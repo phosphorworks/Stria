@@ -128,11 +128,13 @@ bool isPlainImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::I32:
     case TypeKind::I64:
     case TypeKind::ISize:
+    case TypeKind::I128:
     case TypeKind::U8:
     case TypeKind::U16:
     case TypeKind::U32:
     case TypeKind::U64:
     case TypeKind::USize:
+    case TypeKind::U128:
     case TypeKind::F32:
     case TypeKind::F64:
     case TypeKind::Str:
@@ -515,11 +517,13 @@ bool isSendImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::I32:
     case TypeKind::I64:
     case TypeKind::ISize:
+    case TypeKind::I128:
     case TypeKind::U8:
     case TypeKind::U16:
     case TypeKind::U32:
     case TypeKind::U64:
     case TypeKind::USize:
+    case TypeKind::U128:
     case TypeKind::F32:
     case TypeKind::F64:
     case TypeKind::U16Le:
@@ -638,11 +642,13 @@ bool isShareImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::I32:
     case TypeKind::I64:
     case TypeKind::ISize:
+    case TypeKind::I128:
     case TypeKind::U8:
     case TypeKind::U16:
     case TypeKind::U32:
     case TypeKind::U64:
     case TypeKind::USize:
+    case TypeKind::U128:
     case TypeKind::F32:
     case TypeKind::F64:
     case TypeKind::Str:
@@ -1211,6 +1217,9 @@ TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& acti
     case TypeKind::ISize:
     case TypeKind::USize:
         return TypeLayout{sizeof(size_t), alignof(size_t), false, true};
+    case TypeKind::I128:
+    case TypeKind::U128:
+        return TypeLayout{16, 16, false, true};
     case TypeKind::U64Le:
     case TypeKind::U64Be:
     case TypeKind::I64Le:
@@ -1368,11 +1377,13 @@ bool isBitValidImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::I32:
     case TypeKind::I64:
     case TypeKind::ISize:
+    case TypeKind::I128:
     case TypeKind::U8:
     case TypeKind::U16:
     case TypeKind::U32:
     case TypeKind::U64:
     case TypeKind::USize:
+    case TypeKind::U128:
     case TypeKind::F32:
     case TypeKind::F64:
     case TypeKind::U16Le:
@@ -1438,11 +1449,13 @@ bool isZeroValidImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::I32:
     case TypeKind::I64:
     case TypeKind::ISize:
+    case TypeKind::I128:
     case TypeKind::U8:
     case TypeKind::U16:
     case TypeKind::U32:
     case TypeKind::U64:
     case TypeKind::USize:
+    case TypeKind::U128:
     case TypeKind::F32:
     case TypeKind::F64:
     case TypeKind::U16Le:
@@ -1636,6 +1649,8 @@ TypePool::TypePool()
     pushType(TypeKind::String); // 32
     pushType(TypeKind::BumpArena); // 33
     pushType(TypeKind::TempStr); // 34
+    pushType(TypeKind::I128); // 35
+    pushType(TypeKind::U128); // 36
 }
 
 TypeId TypePool::pushType(TypeKind kind, uint32_t payloadIdx)
@@ -1675,6 +1690,7 @@ bool TypePool::isSignedInt(TypeId id) const
     case TypeKind::I32:
     case TypeKind::I64:
     case TypeKind::ISize:
+    case TypeKind::I128:
         return true;
     default:
         return false;
@@ -1689,6 +1705,7 @@ bool TypePool::isUnsignedInt(TypeId id) const
     case TypeKind::U32:
     case TypeKind::U64:
     case TypeKind::USize:
+    case TypeKind::U128:
         return true;
     default:
         return false;
@@ -1856,11 +1873,13 @@ bool TypePool::isPlain(TypeId id) const
     case TypeKind::I32:
     case TypeKind::I64:
     case TypeKind::ISize:
+    case TypeKind::I128:
     case TypeKind::U8:
     case TypeKind::U16:
     case TypeKind::U32:
     case TypeKind::U64:
     case TypeKind::USize:
+    case TypeKind::U128:
     case TypeKind::F32:
     case TypeKind::F64:
     case TypeKind::Str:
@@ -2940,6 +2959,8 @@ std::string TypePool::format(TypeId id, const StringPool& strings) const
         return "i64";
     case TypeKind::ISize:
         return "isize";
+    case TypeKind::I128:
+        return "i128";
     case TypeKind::U8:
         return "u8";
     case TypeKind::U16:
@@ -2950,6 +2971,8 @@ std::string TypePool::format(TypeId id, const StringPool& strings) const
         return "u64";
     case TypeKind::USize:
         return "usize";
+    case TypeKind::U128:
+        return "u128";
     case TypeKind::F32:
         return "f32";
     case TypeKind::F64:

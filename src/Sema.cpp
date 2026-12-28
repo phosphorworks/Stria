@@ -235,9 +235,9 @@ TypeId parseNumericSuffixType(std::string_view text, TypePool* types = nullptr)
         TypeId tid;
     };
     static constexpr SuffixEntry kSuffixes[] = {
-        {"usize", kUSizeType}, {"isize", kISizeType}, {"u64", kU64Type}, {"u32", kU32Type},
-        {"u16", kU16Type},     {"u8", kU8Type},       {"i64", kI64Type}, {"i32", kI32Type},
-        {"i16", kI16Type},     {"i8", kI8Type},       {"f64", kF64Type}, {"f32", kF32Type},
+        {"usize", kUSizeType}, {"isize", kISizeType}, {"u128", kU128Type}, {"i128", kI128Type}, {"u64", kU64Type},
+        {"u32", kU32Type},     {"u16", kU16Type},     {"u8", kU8Type},     {"i64", kI64Type},   {"i32", kI32Type},
+        {"i16", kI16Type},     {"i8", kI8Type},       {"f64", kF64Type},   {"f32", kF32Type},
     };
     const bool isHex = text.size() >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
     for (const auto& e : kSuffixes) {
@@ -277,6 +277,8 @@ TypeId lookupPrimitiveType(std::string_view name)
         return kI64Type;
     if (name == "isize")
         return kISizeType;
+    if (name == "i128")
+        return kI128Type;
     if (name == "u8")
         return kU8Type;
     if (name == "u16")
@@ -287,6 +289,8 @@ TypeId lookupPrimitiveType(std::string_view name)
         return kU64Type;
     if (name == "usize")
         return kUSizeType;
+    if (name == "u128")
+        return kU128Type;
     if (name == "f32")
         return kF32Type;
     if (name == "f64")
@@ -2978,10 +2982,112 @@ private:
         out.emplace_back(lid, colIndex);
         if (const auto it = m_localBorrowOrigins.find(lid); it != m_localBorrowOrigins.end()) {
             for (const auto& orig : it->second) {
-                const uint32_t effCol = (colIndex == std::numeric_limits<uint32_t>::max()) ? orig.colIndex : colIndex;
+                const uint32_t effCol =
+                    (orig.colIndex != std::numeric_limits<uint32_t>::max()) ? orig.colIndex : colIndex;
                 collectAffectedOwners(orig.ownerLocalId, effCol, out, visited);
             }
         }
+    }
+
+    bool borrowOriginsConflictWithAffected(const std::vector<std::pair<uint32_t, uint32_t>>& affected,
+                                           uint32_t borrowLid, const std::vector<BorrowOrigin>& origins,
+                                           bool isMutAccess, uint32_t& conflictOwnerOut) const
+    {
+        // If borrowLid itself is an ancestor of ownerLid (e.g., parent slice of a nested split_at_mut),
+        // mutating/reading the child always conflicts with the parent slice.
+        for (const auto& [affLid, affCol] : affected) {
+            (void)affCol;
+            if (affLid == borrowLid) {
+                conflictOwnerOut = borrowLid;
+                return true;
+            }
+        }
+        // Check shared ancestors. If there is a common ancestor where every (orig, aff) pair
+        // holds distinct non-max split/column tags, the two borrows come from disjoint halves.
+        bool hasDisjointAncestor = false;
+        bool hasOverlap = false;
+        uint32_t overlapOwner = 0;
+        for (const auto& [affLid, affCol] : affected) {
+            bool sawOwner = false;
+            bool ownerOverlaps = false;
+            bool ownerAllDisjoint = true;
+            for (const auto& orig : origins) {
+                if (orig.ownerLocalId != affLid) {
+                    continue;
+                }
+                sawOwner = true;
+                if (borrowColsOverlap(orig.colIndex, affCol)) {
+                    ownerAllDisjoint = false;
+                    if (isMutAccess || orig.isMut) {
+                        ownerOverlaps = true;
+                    }
+                }
+            }
+            if (sawOwner) {
+                if (ownerAllDisjoint) {
+                    hasDisjointAncestor = true;
+                } else if (ownerOverlaps) {
+                    hasOverlap = true;
+                    if (overlapOwner == 0) {
+                        overlapOwner = affLid;
+                    }
+                }
+            }
+        }
+        if (hasDisjointAncestor) {
+            return false;
+        }
+        if (hasOverlap) {
+            conflictOwnerOut = overlapOwner;
+            return true;
+        }
+        return false;
+    }
+
+    bool isSplitSliceLocal(uint32_t lid) const
+    {
+        const auto it = m_localBorrowOrigins.find(lid);
+        if (it == m_localBorrowOrigins.end() || it->second.empty()) {
+            return false;
+        }
+        for (const auto& orig : it->second) {
+            if (orig.colIndex != std::numeric_limits<uint32_t>::max()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool localsAliasWithSplits(uint32_t aLid, uint32_t bLid) const
+    {
+        if (aLid == 0 || bLid == 0) {
+            return false;
+        }
+        if (aLid == bLid) {
+            return true;
+        }
+        std::vector<std::pair<uint32_t, uint32_t>> aAffected;
+        std::unordered_set<uint32_t> aVisited;
+        collectAffectedOwners(aLid, std::numeric_limits<uint32_t>::max(), aAffected, aVisited);
+        std::vector<BorrowOrigin> bOrigins;
+        bOrigins.push_back(BorrowOrigin{bLid, std::numeric_limits<uint32_t>::max(), true});
+        if (const auto bit = m_localBorrowOrigins.find(bLid); bit != m_localBorrowOrigins.end()) {
+            bOrigins.insert(bOrigins.end(), bit->second.begin(), bit->second.end());
+        }
+        uint32_t dummy = 0;
+        if (borrowOriginsConflictWithAffected(aAffected, bLid, bOrigins, /*isMutAccess=*/true, dummy)) {
+            return true;
+        }
+        // Check symmetric ancestor relationship (aLid is an ancestor of bLid).
+        std::vector<std::pair<uint32_t, uint32_t>> bAffected;
+        std::unordered_set<uint32_t> bVisited;
+        collectAffectedOwners(bLid, std::numeric_limits<uint32_t>::max(), bAffected, bVisited);
+        std::vector<BorrowOrigin> aOrigins;
+        aOrigins.push_back(BorrowOrigin{aLid, std::numeric_limits<uint32_t>::max(), true});
+        if (const auto ait = m_localBorrowOrigins.find(aLid); ait != m_localBorrowOrigins.end()) {
+            aOrigins.insert(aOrigins.end(), ait->second.begin(), ait->second.end());
+        }
+        return borrowOriginsConflictWithAffected(bAffected, aLid, aOrigins, /*isMutAccess=*/true, dummy);
     }
 
     void markBorrowsInvalidatedIn(BorrowInvMap& target, uint32_t ownerLid, uint32_t colIndex, bool isMutAccess, Span sp,
@@ -3007,24 +3113,8 @@ private:
             if (hasLocalScopeDepth(borrowLid) && localScopeDepthOf(borrowLid) > m_scopes.size()) {
                 continue;
             }
-            bool conflict = false;
             uint32_t conflictOwner = ownerLid;
-            for (const auto& orig : origins) {
-                if (!isMutAccess && !orig.isMut) {
-                    continue;
-                }
-                for (const auto& [affLid, affCol] : affected) {
-                    if (orig.ownerLocalId == affLid && borrowColsOverlap(orig.colIndex, affCol)) {
-                        conflict = true;
-                        conflictOwner = affLid;
-                        break;
-                    }
-                }
-                if (conflict) {
-                    break;
-                }
-            }
-            if (conflict) {
+            if (borrowOriginsConflictWithAffected(affected, borrowLid, origins, isMutAccess, conflictOwner)) {
                 target.emplace(borrowLid, BorrowInvalidation{true, conflictOwner, sp, std::string(reason)});
             }
         }
@@ -3609,9 +3699,276 @@ private:
         }
     }
 
+    struct PlaceEscapeState
+    {
+        uint32_t scratchReg = 0;
+        size_t closureDepth = 0;
+        std::vector<LambdaCapture> closureCaps;
+        size_t allocDepth = 0;
+        uint32_t srcRoot = 0;
+        std::vector<BorrowOrigin> borrowOrigins;
+    };
+
+    PlaceEscapeState snapshotExprEscapeState(NodeId expr, uint32_t lid) const
+    {
+        PlaceEscapeState st;
+        st.srcRoot = lid;
+        if (expr != kInvalidNode) {
+            st.scratchReg = nodeScratchRegion(expr);
+            st.closureDepth = nodeClosureDepth(expr);
+            collectClosureCapturesFromExpr(expr, st.closureCaps);
+            st.allocDepth = isStatelessOrLocalLambdaExpr(expr) ? m_scopes.size() : minAllocOriginDepthOfExpr(expr);
+            if (const auto bit = m_nodeBorrowOrigins.find(expr); bit != m_nodeBorrowOrigins.end()) {
+                st.borrowOrigins = bit->second;
+            }
+        }
+        if (lid != 0) {
+            st.scratchReg = deeperScratchRegion(st.scratchReg, localScratchRegionOf(lid));
+            st.closureDepth = std::max(st.closureDepth, localClosureCapDepthOf(lid));
+            if (st.closureCaps.empty()) {
+                if (const auto cit = m_localClosureCaptures.find(lid); cit != m_localClosureCaptures.end()) {
+                    st.closureCaps = cit->second;
+                }
+            }
+            if (st.borrowOrigins.empty()) {
+                if (const auto lit = m_localBorrowOrigins.find(lid); lit != m_localBorrowOrigins.end()) {
+                    st.borrowOrigins = lit->second;
+                }
+            }
+        }
+        return st;
+    }
+
+    void applyPlaceEscapeStateToResultNode(NodeId resNode, TypeId resTy, const PlaceEscapeState& st)
+    {
+        if (resNode == kInvalidNode || resTy == kErrorType || resTy == kNeverType) {
+            return;
+        }
+        if (containsAnyView(resTy) && !st.borrowOrigins.empty()) {
+            setNodeBorrowOrigins(resNode, st.borrowOrigins);
+        }
+        if ((containsAnyView(resTy) || containsTempArena(resTy)) && st.scratchReg != 0) {
+            mergeNodeScratchRegion(resNode, st.scratchReg);
+        }
+        if (containsNonEscapingFn(resTy) && st.closureDepth > 0) {
+            setNodeClosureDepth(resNode, st.closureDepth);
+        }
+    }
+
+    bool isInConcreteNonGenericFn() const
+    {
+        return m_curFnIdx != std::numeric_limits<uint32_t>::max() && m_curFnIdx < m_out.fns.size()
+            && !m_out.fns[m_curFnIdx].isGenericInst;
+    }
+
+    void checkConcreteInoutMutSliceParamRebind(uint32_t destRoot, TypeId dstTy, const PlaceEscapeState& srcState,
+                                               Span errSpan)
+    {
+        if (!isInConcreteNonGenericFn() || destRoot == 0 || destRoot >= m_out.locals.size()) {
+            return;
+        }
+        const auto& destLoc = m_out.locals[destRoot];
+        if (!destLoc.isInoutParam || !destLoc.isParam || !hasLocalScopeDepth(destRoot)
+            || localScopeDepthOf(destRoot) != 1) {
+            return;
+        }
+        if (m_out.types.kindOf(dstTy) != TypeKind::ViewSlice || !m_out.types.viewSliceInfo(dstTy).isMut) {
+            return;
+        }
+        auto checkOrigin = [&](uint32_t origLid) {
+            if (origLid != 0 && origLid != destRoot && origLid < m_out.locals.size() && m_out.locals[origLid].isParam) {
+                m_diags.error("E_SEMA_VIEW_ESCAPE", errSpan,
+                              "cannot rebind 'inout' mutable slice parameter '"
+                                  + std::string(m_strings.view(destLoc.name)) + "' from another parameter '"
+                                  + std::string(m_strings.view(m_out.locals[origLid].name)) + "'");
+                return true;
+            }
+            return false;
+        };
+        if (!srcState.borrowOrigins.empty()) {
+            for (const auto& orig : srcState.borrowOrigins) {
+                if (checkOrigin(orig.ownerLocalId)) {
+                    return;
+                }
+            }
+        } else {
+            checkOrigin(srcState.srcRoot);
+        }
+    }
+
+    void checkWriteEscapeIntoPlace(uint32_t destRoot, bool destIsBareIdent, const PlaceEscapeState& srcState,
+                                   TypeId srcTy, Span errSpan, bool replaceOrigins)
+    {
+        if (destRoot == 0 || srcTy == kErrorType || srcTy == kNeverType) {
+            return;
+        }
+        const bool isRefAliasBinding =
+            destRoot < m_out.locals.size() && m_out.locals[destRoot].isInoutParam && !m_out.locals[destRoot].isParam;
+        const size_t destDepth =
+            (destRoot < m_out.locals.size() && m_out.locals[destRoot].isInoutParam) ? 0 : localScopeDepthOf(destRoot);
+
+        if (containsNonEscapingFn(srcTy) && hasLocalScopeDepth(destRoot)) {
+            if (srcState.closureDepth > destDepth) {
+                m_diags.error("E_SEMA_VIEW_ESCAPE", errSpan,
+                              "cannot store non-escaping closure into outer variable '"
+                                  + std::string(m_strings.view(m_out.locals[destRoot].name))
+                                  + "' because it captures a shorter-lived local or capability");
+            } else {
+                raiseLocalClosureCapDepth(destRoot, srcState.closureDepth);
+                if (!srcState.closureCaps.empty()) {
+                    auto& dst = m_localClosureCaptures[destRoot];
+                    dst.insert(dst.end(), srcState.closureCaps.begin(), srcState.closureCaps.end());
+                } else if (destIsBareIdent && replaceOrigins) {
+                    m_localClosureCaptures.erase(destRoot);
+                }
+            }
+        }
+        if (containsFnType(srcTy) || containsMutViewOfHeapAlloc(srcTy)) {
+            const size_t curDepth = effectiveAllocDepthOfLocal(destRoot);
+            m_localAllocOriginDepth[destRoot] = std::min(curDepth, srcState.allocDepth);
+        }
+        if (containsScopeOrTask(srcTy) && hasLocalScopeDepth(destRoot) && !m_scopeBlocks.empty()
+            && localScopeDepthOf(destRoot) < m_scopeBlocks.back().scopeBlockDepth) {
+            m_diags.error("E_SEMA_VIEW_ESCAPE", errSpan,
+                          "cannot store 'ScopeHandle' or 'Task' into variable '"
+                              + std::string(m_strings.view(m_out.locals[destRoot].name))
+                              + "' outside its defining 'scope' block");
+        }
+        if (hasLocalScopeDepth(destRoot)) {
+            if (srcState.scratchReg != 0) {
+                const size_t regDepth = scratchRegionDepth(srcState.scratchReg);
+                if (destDepth < regDepth) {
+                    m_diags.error("E_SEMA_VIEW_ESCAPE", errSpan,
+                                  "cannot store scratch arena value into outer variable '"
+                                      + std::string(m_strings.view(m_out.locals[destRoot].name))
+                                      + "' outside its 'with Scratch' block");
+                } else if (destIsBareIdent && replaceOrigins) {
+                    setLocalScratchRegion(destRoot, srcState.scratchReg);
+                } else {
+                    mergeLocalScratchRegion(destRoot, srcState.scratchReg);
+                }
+            } else if (destIsBareIdent && replaceOrigins) {
+                setLocalScratchRegion(destRoot, 0);
+            }
+        }
+        if (containsAnyView(srcTy) && hasLocalScopeDepth(destRoot)) {
+            for (const auto& orig : srcState.borrowOrigins) {
+                if (orig.ownerLocalId != 0 && orig.ownerLocalId < m_out.locals.size()
+                    && !m_out.locals[orig.ownerLocalId].isParam && hasLocalScopeDepth(orig.ownerLocalId)
+                    && localScopeDepthOf(orig.ownerLocalId) > destDepth) {
+                    m_diags.error("E_SEMA_VIEW_ESCAPE", errSpan,
+                                  "cannot store view borrowing shorter-lived local '"
+                                      + std::string(m_strings.view(m_out.locals[orig.ownerLocalId].name))
+                                      + "' into outer variable '"
+                                      + std::string(m_strings.view(m_out.locals[destRoot].name)) + "'");
+                    break;
+                }
+            }
+            if (destIsBareIdent && destRoot < m_out.locals.size()) {
+                checkConcreteInoutMutSliceParamRebind(destRoot, m_out.locals[destRoot].type, srcState, errSpan);
+            }
+        }
+        if (!srcState.borrowOrigins.empty()) {
+            if (destIsBareIdent && !isRefAliasBinding && replaceOrigins) {
+                m_localBorrowOrigins[destRoot] = srcState.borrowOrigins;
+                m_borrowInvalidated.erase(destRoot);
+            } else {
+                unionLocalBorrowOrigins(destRoot, srcState.borrowOrigins);
+            }
+        } else if (destIsBareIdent && !isRefAliasBinding && replaceOrigins) {
+            m_localBorrowOrigins.erase(destRoot);
+            m_borrowInvalidated.erase(destRoot);
+        }
+    }
+
+    void checkInoutArgViewEscapes(uint32_t argStart, uint32_t argCount, bool isConcreteNonGenericFn)
+    {
+        for (uint32_t i = 0; i < argCount; ++i) {
+            const NodeId dstArg = listItem(argStart, i);
+            if ((m_ast.flags[dstArg] & kFlagInout) == 0) {
+                continue;
+            }
+            const NodeId dstExpr = m_ast.a[dstArg];
+            const TypeId dstTy =
+                (dstExpr != kInvalidNode && dstExpr < m_out.nodeTypes.size()) ? m_out.nodeTypes[dstExpr] : kErrorType;
+            const uint32_t dstRoot = rootLocalOf(dstExpr);
+            if (dstRoot == 0 || !hasLocalScopeDepth(dstRoot) || dstTy == kErrorType || dstTy == kNeverType) {
+                continue;
+            }
+            const bool dstCanStore = containsAnyView(dstTy) || containsTempArena(dstTy) || containsNonEscapingFn(dstTy)
+                || containsScopeOrTask(dstTy);
+            if (!dstCanStore) {
+                continue;
+            }
+            const size_t dstDepth = m_out.locals[dstRoot].isInoutParam ? 0 : localScopeDepthOf(dstRoot);
+            for (uint32_t j = 0; j < argCount; ++j) {
+                if (i == j) {
+                    continue;
+                }
+                const NodeId srcArg = listItem(argStart, j);
+                const NodeId srcExpr = m_ast.a[srcArg];
+                const TypeId srcTy = (srcExpr != kInvalidNode && srcExpr < m_out.nodeTypes.size())
+                    ? m_out.nodeTypes[srcExpr]
+                    : kErrorType;
+                if (srcTy == kErrorType || srcTy == kNeverType) {
+                    continue;
+                }
+                const bool typeMatches = (dstTy == srcTy)
+                    || (m_out.types.kindOf(dstTy) == TypeKind::Option && m_out.types.optionInfo(dstTy).inner == srcTy);
+                if (!typeMatches) {
+                    continue;
+                }
+                const PlaceEscapeState srcState = snapshotExprEscapeState(srcExpr, rootLocalOf(srcExpr));
+                if (srcState.scratchReg != 0 && dstDepth < scratchRegionDepth(srcState.scratchReg)) {
+                    m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[srcArg],
+                                  "cannot store scratch arena value into outer 'inout' argument '"
+                                      + std::string(m_strings.view(m_out.locals[dstRoot].name))
+                                      + "' outside its 'with Scratch' block");
+                }
+                if (containsNonEscapingFn(srcTy) && srcState.closureDepth > dstDepth) {
+                    m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[srcArg],
+                                  "cannot store non-escaping closure into outer 'inout' argument '"
+                                      + std::string(m_strings.view(m_out.locals[dstRoot].name)) + "'");
+                }
+                if (containsScopeOrTask(srcTy) && !m_scopeBlocks.empty()
+                    && dstDepth < m_scopeBlocks.back().scopeBlockDepth) {
+                    m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[srcArg],
+                                  "cannot store 'ScopeHandle' or 'Task' into outer 'inout' argument '"
+                                      + std::string(m_strings.view(m_out.locals[dstRoot].name)) + "'");
+                }
+                const bool isConcreteMutSliceBuf = isConcreteNonGenericFn
+                    && (m_out.types.kindOf(dstTy) == TypeKind::ViewSlice && m_out.types.viewSliceInfo(dstTy).isMut);
+                if (containsAnyView(srcTy) && !isConcreteMutSliceBuf) {
+                    for (const auto& orig : srcState.borrowOrigins) {
+                        if (orig.ownerLocalId != 0 && orig.ownerLocalId < m_out.locals.size()
+                            && !m_out.locals[orig.ownerLocalId].isParam && hasLocalScopeDepth(orig.ownerLocalId)
+                            && localScopeDepthOf(orig.ownerLocalId) > dstDepth) {
+                            m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[srcArg],
+                                          "cannot store view borrowing shorter-lived local '"
+                                              + std::string(m_strings.view(m_out.locals[orig.ownerLocalId].name))
+                                              + "' into outer 'inout' argument '"
+                                              + std::string(m_strings.view(m_out.locals[dstRoot].name)) + "'");
+                            break;
+                        }
+                    }
+                    checkConcreteInoutMutSliceParamRebind(dstRoot, dstTy, srcState, m_ast.spans[srcArg]);
+                }
+            }
+        }
+    }
+
     void propagateCallResultBorrowsAndScratch(NodeId callId, TypeId resTy, uint32_t argStart, uint32_t argCount,
                                               bool calleeNeedsScratch, NodeId calleeNode = kInvalidNode)
     {
+        bool isConcreteNonGenericFn = false;
+        if (callId != kInvalidNode && callId < m_out.nodeTargetKinds.size()
+            && m_out.nodeTargetKinds[callId] == TargetKind::Fn) {
+            const uint32_t fidx = m_out.nodeTargets[callId];
+            if (fidx < m_out.fns.size() && !m_out.fns[fidx].isGenericInst) {
+                isConcreteNonGenericFn = true;
+            }
+        }
+        checkInoutArgViewEscapes(argStart, argCount, isConcreteNonGenericFn);
         if (callId == kInvalidNode || resTy == kErrorType || resTy == kNeverType) {
             return;
         }
@@ -8587,6 +8944,9 @@ private:
         case TypeKind::ISize:
         case TypeKind::USize:
             return static_cast<uint32_t>(sizeof(size_t) * 8U);
+        case TypeKind::I128:
+        case TypeKind::U128:
+            return 128;
         case TypeKind::BitUInt:
             return m_out.types.bitUIntBits(ty);
         default:
@@ -8656,6 +9016,7 @@ private:
         case TypeKind::I32:
         case TypeKind::I64:
         case TypeKind::ISize:
+        case TypeKind::I128:
         case TypeKind::I16Le:
         case TypeKind::I32Le:
         case TypeKind::I64Le:
@@ -8670,6 +9031,7 @@ private:
         case TypeKind::U32:
         case TypeKind::U64:
         case TypeKind::USize:
+        case TypeKind::U128:
         case TypeKind::BitUInt:
         case TypeKind::U16Le:
         case TypeKind::U32Le:
@@ -8832,6 +9194,73 @@ private:
                 out.unsignedVal = m_out.nodeTargets[id];
                 return true;
             }
+            if (tk == TargetKind::NumericConst) {
+                const TypeId primTy = m_out.nodeTargets[id];
+                const std::string_view cname = m_strings.view(m_ast.names[id]);
+                if (cname == "BITS") {
+                    out.kind = ConstValue::Kind::Unsigned;
+                    out.unsignedVal = m_out.types.isFloat(primTy) ? (primTy == kF32Type ? 32ULL : 64ULL)
+                                                                  : static_cast<uint64_t>(intBitWidth(primTy));
+                    return true;
+                }
+                if (m_out.types.isSignedInt(primTy)) {
+                    const uint32_t bits = intBitWidth(primTy);
+                    int64_t lo = 0;
+                    int64_t hi = 0;
+                    if (signedRangeForBits(bits, lo, hi)) {
+                        out.kind = ConstValue::Kind::Signed;
+                        out.signedVal = (cname == "MIN") ? lo : hi;
+                        return true;
+                    }
+                    return false;
+                }
+                if (m_out.types.isUnsignedInt(primTy)) {
+                    const uint32_t bits = intBitWidth(primTy);
+                    if (bits <= 64U) {
+                        out.kind = ConstValue::Kind::Unsigned;
+                        out.unsignedVal = (cname == "MIN") ? 0ULL : maskForBits(bits);
+                        return true;
+                    }
+                    if (cname == "MIN") {
+                        out.kind = ConstValue::Kind::Unsigned;
+                        out.unsignedVal = 0ULL;
+                        return true;
+                    }
+                    return false;
+                }
+                if (m_out.types.isFloat(primTy)) {
+                    out.kind = ConstValue::Kind::Float;
+                    const bool isF32 = (primTy == kF32Type);
+                    if (cname == "MIN") {
+                        out.floatVal = isF32 ? static_cast<double>(-std::numeric_limits<float>::max())
+                                             : -std::numeric_limits<double>::max();
+                        return true;
+                    }
+                    if (cname == "MAX") {
+                        out.floatVal = isF32 ? static_cast<double>(std::numeric_limits<float>::max())
+                                             : std::numeric_limits<double>::max();
+                        return true;
+                    }
+                    if (cname == "EPSILON") {
+                        out.floatVal = isF32 ? static_cast<double>(std::numeric_limits<float>::epsilon())
+                                             : std::numeric_limits<double>::epsilon();
+                        return true;
+                    }
+                    if (cname == "INFINITY") {
+                        out.floatVal = std::numeric_limits<double>::infinity();
+                        return true;
+                    }
+                    if (cname == "NEG_INFINITY") {
+                        out.floatVal = -std::numeric_limits<double>::infinity();
+                        return true;
+                    }
+                    if (cname == "NAN") {
+                        out.floatVal = std::numeric_limits<double>::quiet_NaN();
+                        return true;
+                    }
+                }
+                return false;
+            }
             return false;
         }
         case NodeKind::IdentExpr:
@@ -8855,6 +9284,73 @@ private:
                 out.kind = ConstValue::Kind::Enum;
                 out.unsignedVal = m_out.nodeTargets[id];
                 return true;
+            }
+            if (tk == TargetKind::NumericConst) {
+                const TypeId primTy = m_out.nodeTargets[id];
+                const std::string_view cname = m_strings.view(m_ast.names[id]);
+                if (cname == "BITS") {
+                    out.kind = ConstValue::Kind::Unsigned;
+                    out.unsignedVal = m_out.types.isFloat(primTy) ? (primTy == kF32Type ? 32ULL : 64ULL)
+                                                                  : static_cast<uint64_t>(intBitWidth(primTy));
+                    return true;
+                }
+                if (m_out.types.isSignedInt(primTy)) {
+                    const uint32_t bits = intBitWidth(primTy);
+                    int64_t lo = 0;
+                    int64_t hi = 0;
+                    if (signedRangeForBits(bits, lo, hi)) {
+                        out.kind = ConstValue::Kind::Signed;
+                        out.signedVal = (cname == "MIN") ? lo : hi;
+                        return true;
+                    }
+                    return false;
+                }
+                if (m_out.types.isUnsignedInt(primTy)) {
+                    const uint32_t bits = intBitWidth(primTy);
+                    if (bits <= 64U) {
+                        out.kind = ConstValue::Kind::Unsigned;
+                        out.unsignedVal = (cname == "MIN") ? 0ULL : maskForBits(bits);
+                        return true;
+                    }
+                    if (cname == "MIN") {
+                        out.kind = ConstValue::Kind::Unsigned;
+                        out.unsignedVal = 0ULL;
+                        return true;
+                    }
+                    return false;
+                }
+                if (m_out.types.isFloat(primTy)) {
+                    out.kind = ConstValue::Kind::Float;
+                    const bool isF32 = (primTy == kF32Type);
+                    if (cname == "MIN") {
+                        out.floatVal = isF32 ? static_cast<double>(-std::numeric_limits<float>::max())
+                                             : -std::numeric_limits<double>::max();
+                        return true;
+                    }
+                    if (cname == "MAX") {
+                        out.floatVal = isF32 ? static_cast<double>(std::numeric_limits<float>::max())
+                                             : std::numeric_limits<double>::max();
+                        return true;
+                    }
+                    if (cname == "EPSILON") {
+                        out.floatVal = isF32 ? static_cast<double>(std::numeric_limits<float>::epsilon())
+                                             : std::numeric_limits<double>::epsilon();
+                        return true;
+                    }
+                    if (cname == "INFINITY") {
+                        out.floatVal = std::numeric_limits<double>::infinity();
+                        return true;
+                    }
+                    if (cname == "NEG_INFINITY") {
+                        out.floatVal = -std::numeric_limits<double>::infinity();
+                        return true;
+                    }
+                    if (cname == "NAN") {
+                        out.floatVal = std::numeric_limits<double>::quiet_NaN();
+                        return true;
+                    }
+                }
+                return false;
             }
             if (tk == TargetKind::Const) {
                 const uint32_t cid = m_out.nodeTargets[id];
@@ -9728,7 +10224,8 @@ private:
         }
         if (m_ast.kinds[id] == NodeKind::FieldExpr || m_ast.kinds[id] == NodeKind::TupleIndexExpr) {
             const TargetKind tk = m_out.nodeTargetKinds[id];
-            if (tk == TargetKind::IdNull || tk == TargetKind::OptionNone || tk == TargetKind::EnumVariant) {
+            if (tk == TargetKind::IdNull || tk == TargetKind::OptionNone || tk == TargetKind::EnumVariant
+                || tk == TargetKind::NumericConst) {
                 return;
             }
             const size_t errBefore = m_diags.diagnostics().size();
@@ -11188,7 +11685,21 @@ private:
             consumeValueIfAffine(init);
             bindPattern(pat, bindTy, false);
             if (const auto bit = m_nodeBorrowOrigins.find(init); bit != m_nodeBorrowOrigins.end()) {
-                propagatePatternBorrowOrigins(pat, bit->second);
+                if (init != kInvalidNode && m_out.nodeTargetKinds[init] == TargetKind::SliceSplitAtMut
+                    && m_ast.kinds[pat] == NodeKind::PatternTuple && m_ast.b[pat] == 2) {
+                    for (uint32_t ti = 0; ti < 2; ++ti) {
+                        auto partOrigins = bit->second;
+                        const uint32_t splitTag = 0x80000000u | ((init & 0x3FFFFFFFu) << 1u) | ti;
+                        for (auto& orig : partOrigins) {
+                            if (orig.colIndex == std::numeric_limits<uint32_t>::max()) {
+                                orig.colIndex = splitTag;
+                            }
+                        }
+                        propagatePatternBorrowOrigins(listItem(m_ast.a[pat], ti), partOrigins);
+                    }
+                } else {
+                    propagatePatternBorrowOrigins(pat, bit->second);
+                }
             }
             if (const uint32_t sreg = nodeScratchRegion(init); sreg != 0) {
                 propagatePatternScratchRegion(pat, sreg);
@@ -11349,6 +11860,11 @@ private:
                 } else if (isBareIdent) {
                     setLocalScratchRegion(rootLocal, 0);
                 }
+            }
+
+            if (isBareIdent && rhsTy != kErrorType && rhsTy != kNeverType && containsAnyView(rhsTy) && rootLocal != 0) {
+                const PlaceEscapeState rhsState = snapshotExprEscapeState(rhs, rootLocalOf(rhs));
+                checkConcreteInoutMutSliceParamRebind(rootLocal, lhsTy, rhsState, m_ast.spans[rhs]);
             }
 
             checkPinnedBorrowConflict(rootLocal, std::numeric_limits<uint32_t>::max(), /*isMut=*/true,
@@ -15227,6 +15743,36 @@ private:
             }
         }
 
+        // Primitive numeric associated constants: `u64.MAX`, `i32.MIN`, `f64.INFINITY`, `Self.MAX`, `T.BITS`, etc.
+        if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::IdentExpr && lookupLocal(m_ast.names[base]) == 0) {
+            const SymId bsym = m_ast.names[base];
+            const std::string_view bname = m_strings.view(bsym);
+            TypeId numTy = resolveBuiltinTypeName(bname);
+            if (numTy == kErrorType && m_selfType != kErrorType && bsym == m_selfSym) {
+                numTy = m_selfType;
+            }
+            if (numTy == kErrorType) {
+                if (const auto tit = curMod().typeByName.find(bsym); tit != curMod().typeByName.end()) {
+                    numTy = tit->second;
+                }
+            }
+            if (numTy != kErrorType && (m_out.types.isInt(numTy) || m_out.types.isFloat(numTy))) {
+                const bool isIntConst = (fname == "MIN" || fname == "MAX" || fname == "BITS");
+                const bool isFloatExtra =
+                    (fname == "INFINITY" || fname == "NEG_INFINITY" || fname == "NAN" || fname == "EPSILON");
+                if (isIntConst || (m_out.types.isFloat(numTy) && isFloatExtra)) {
+                    setNode(base, numTy, TargetKind::TypeName, numTy);
+                    const TypeId resTy = (fname == "BITS") ? kU32Type : numTy;
+                    setNode(id, resTy, TargetKind::NumericConst, numTy);
+                    return resTy;
+                }
+                m_diags.error("E_SEMA_NO_FIELD", m_ast.spans[id],
+                              "type '" + m_out.types.format(numTy, m_strings) + "' has no associated constant '"
+                                  + std::string(fname) + "'");
+                return kErrorType;
+            }
+        }
+
         // Enum unit variant, Option.None, or Id.NULL: `MyEnum.Variant`, `Self.Variant`, `Self.None`, `Self.NULL`.
         TypeId enumTargetTy = kErrorType;
         if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::IdentExpr && lookupLocal(m_ast.names[base]) == 0) {
@@ -16000,6 +16546,8 @@ private:
 
         std::unordered_set<uint32_t> readRoots;
         std::unordered_set<uint32_t> mutRoots;
+        std::unordered_set<uint32_t> directMutRoots;
+        std::vector<uint32_t> splitInoutLids;
         bool anyDiverged = false;
         const uint32_t n = std::min(argCount, static_cast<uint32_t>(paramNodes.size()));
         std::vector<TypeId> argTypes(n, kErrorType);
@@ -16162,26 +16710,50 @@ private:
                 }
                 const uint32_t lid = checkMutablePlace(argExpr);
                 inoutArgLids[i] = lid;
+                const bool lidIsSplit = (lid != 0 && isSplitSliceLocal(lid));
                 std::unordered_set<uint32_t> lidOriginMutLocals;
                 if (lid != 0) {
-                    if (mutRoots.contains(lid) || readRoots.contains(lid)) {
+                    bool lidConflict = directMutRoots.contains(lid) || readRoots.contains(lid);
+                    if (!lidConflict) {
+                        for (uint32_t prevSplit : splitInoutLids) {
+                            if (localsAliasWithSplits(prevSplit, lid)) {
+                                lidConflict = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!lidConflict && !lidIsSplit && mutRoots.contains(lid)) {
+                        lidConflict = true;
+                    }
+                    if (lidConflict) {
                         m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
                                       "conflicting 'inout' borrow of '"
                                           + std::string(m_strings.view(m_out.locals[lid].name)) + "' in the same call");
                     }
                     mutRoots.insert(lid);
+                    if (lidIsSplit) {
+                        splitInoutLids.push_back(lid);
+                    } else {
+                        directMutRoots.insert(lid);
+                    }
                     CallArgTracker lidOrigins{m_out.locals.size(), {}, {}, {}, false};
                     expandTrackedOrigins(lid, /*asMut=*/true, lidOrigins);
                     lidOriginMutLocals = std::move(lidOrigins.mutLocals);
                     for (uint32_t ml : lidOriginMutLocals) {
                         if (ml != lid && !argMutLocals.contains(ml)) {
-                            if (mutRoots.contains(ml) || readRoots.contains(ml)) {
+                            const bool origConflict = lidIsSplit
+                                ? (directMutRoots.contains(ml) || readRoots.contains(ml))
+                                : (mutRoots.contains(ml) || readRoots.contains(ml));
+                            if (origConflict) {
                                 m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
                                               "conflicting mutable borrow of '"
                                                   + std::string(m_strings.view(m_out.locals[ml].name))
                                                   + "' in the same call");
                             }
                             mutRoots.insert(ml);
+                            if (!lidIsSplit) {
+                                directMutRoots.insert(ml);
+                            }
                         }
                     }
                     checkPinnedBorrowConflict(lid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true,
@@ -16190,12 +16762,23 @@ private:
                     recordLambdaCapture(lid, CaptureMode::Inout, m_ast.spans[argNode]);
                 }
                 for (uint32_t ml : argMutLocals) {
+                    if (lidIsSplit && (ml == lid || lidOriginMutLocals.contains(ml))) {
+                        if (directMutRoots.contains(ml) || readRoots.contains(ml)) {
+                            m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
+                                          "conflicting mutable capture or borrow of '"
+                                              + std::string(m_strings.view(m_out.locals[ml].name))
+                                              + "' in the same call");
+                        }
+                        mutRoots.insert(ml);
+                        continue;
+                    }
                     if (mutRoots.contains(ml) || readRoots.contains(ml)) {
                         m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
                                       "conflicting mutable capture or borrow of '"
                                           + std::string(m_strings.view(m_out.locals[ml].name)) + "' in the same call");
                     }
                     mutRoots.insert(ml);
+                    directMutRoots.insert(ml);
                 }
                 for (uint32_t rl : argLocals) {
                     if (rl == lid || argMutLocals.contains(rl) || lidOriginMutLocals.contains(rl)) {
@@ -16229,6 +16812,7 @@ private:
                                           + std::string(m_strings.view(m_out.locals[ml].name)) + "' in the same call");
                     }
                     mutRoots.insert(ml);
+                    directMutRoots.insert(ml);
                 }
                 for (uint32_t rl : argLocals) {
                     if (argMutLocals.contains(rl)) {
@@ -18127,6 +18711,322 @@ private:
             setNode(id, res, TargetKind::VecResize, vt);
             return res;
         }
+        if (mname == "first" || mname == "last") {
+            const bool isFirst = (mname == "first");
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'Vec." + std::string(mname) + "' takes 1 argument");
+                return kErrorType;
+            }
+            const NodeId arg = listItem(s, 0);
+            rejectUnexpectedInout(arg, "Vec." + std::string(mname));
+            const TypeId vt = checkExpr(m_ast.a[arg], kErrorType);
+            if (vt == kNeverType) {
+                setNode(id, kNeverType, isFirst ? TargetKind::VecFirst : TargetKind::VecLast, vt);
+                return kNeverType;
+            }
+            if (m_out.types.kindOf(vt) != TypeKind::Vec) {
+                if (vt != kErrorType) {
+                    m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg],
+                                  "'Vec." + std::string(mname) + "' expects a Vec, got '"
+                                      + m_out.types.format(vt, m_strings) + "'");
+                }
+                return kErrorType;
+            }
+            const TypeId elem = m_out.types.vecInfo(vt).elem;
+            if (!m_out.types.isPlain(elem)) {
+                m_diags.error("E_SEMA_NOT_PLAIN", m_ast.spans[arg],
+                              "'Vec." + std::string(mname) + "' requires a 'Plain' element type, got '"
+                                  + m_out.types.format(elem, m_strings) + "'");
+            }
+            const TypeId retTy = m_out.types.internOption(elem);
+            setNode(id, retTy, isFirst ? TargetKind::VecFirst : TargetKind::VecLast, vt);
+            applyPlaceEscapeStateToResultNode(id, retTy,
+                                              snapshotExprEscapeState(m_ast.a[arg], rootLocalOf(m_ast.a[arg])));
+            return retTy;
+        }
+        if (mname == "get") {
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'Vec.get' takes 2 arguments: `Vec.get(v, idx)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kErrorType;
+            }
+            const NodeId vArg = listItem(s, 0);
+            const NodeId iArg = listItem(s, 1);
+            rejectUnexpectedInout(vArg, "Vec.get");
+            rejectUnexpectedInout(iArg, "Vec.get");
+            const TypeId vt = checkExpr(m_ast.a[vArg], kErrorType);
+            const TypeId it = checkExpr(m_ast.a[iArg], kUSizeType);
+            checkAssignable(kUSizeType, it, m_ast.spans[iArg], "'Vec.get' index");
+            if (vt == kNeverType || it == kNeverType) {
+                setNode(id, kNeverType, TargetKind::VecGet, vt);
+                return kNeverType;
+            }
+            if (m_out.types.kindOf(vt) != TypeKind::Vec) {
+                if (vt != kErrorType) {
+                    m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[vArg],
+                                  "'Vec.get' expects a Vec, got '" + m_out.types.format(vt, m_strings) + "'");
+                }
+                return kErrorType;
+            }
+            const TypeId elem = m_out.types.vecInfo(vt).elem;
+            if (!m_out.types.isPlain(elem)) {
+                m_diags.error("E_SEMA_NOT_PLAIN", m_ast.spans[vArg],
+                              "'Vec.get' requires a 'Plain' element type, got '" + m_out.types.format(elem, m_strings)
+                                  + "'");
+            }
+            const TypeId retTy = m_out.types.internOption(elem);
+            setNode(id, retTy, TargetKind::VecGet, vt);
+            applyPlaceEscapeStateToResultNode(id, retTy,
+                                              snapshotExprEscapeState(m_ast.a[vArg], rootLocalOf(m_ast.a[vArg])));
+            return retTy;
+        }
+        if (mname == "insert") {
+            checkNeedsSatisfied({kCapAlloc}, m_ast.spans[id], "Vec.insert");
+            if (c != 3) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'Vec.insert' takes 3 arguments: `Vec.insert(inout v, idx, val)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kUnitType;
+            }
+            const NodeId vArg = listItem(s, 0);
+            const NodeId iArg = listItem(s, 1);
+            const NodeId valArg = listItem(s, 2);
+            if ((m_ast.flags[vArg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[vArg],
+                              "first argument to 'Vec.insert' must be passed as `inout`");
+            }
+            const NodeId vExpr = m_ast.a[vArg];
+            const TypeId vt = checkExpr(vExpr, kErrorType);
+            const uint32_t vLid = checkMutablePlace(vExpr);
+            checkPinnedBorrowConflict(vLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[vArg]);
+            recordMutatedLocal(vLid, m_ast.spans[vArg]);
+            recordLambdaCapture(vLid, CaptureMode::Inout, m_ast.spans[vArg]);
+            TypeId elem = kErrorType;
+            if (m_out.types.kindOf(vt) == TypeKind::Vec) {
+                elem = m_out.types.vecInfo(vt).elem;
+            } else if (vt != kErrorType && vt != kNeverType) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[vArg],
+                              "'Vec.insert' expects a mutable Vec as first argument");
+            }
+            std::unordered_set<uint32_t> mutRoots;
+            std::unordered_set<uint32_t> readRoots;
+            if (vLid != 0) {
+                mutRoots.insert(vLid);
+            }
+            const TypeId it = checkTrackedValueArg(iArg, kUSizeType, "Vec.insert", mutRoots, readRoots);
+            checkAssignable(kUSizeType, it, m_ast.spans[iArg], "'Vec.insert' index");
+            const TypeId valTy = checkTrackedValueArg(valArg, elem, "Vec.insert", mutRoots, readRoots);
+            if (elem != kErrorType) {
+                checkAssignable(elem, valTy, m_ast.spans[valArg], "'Vec.insert' element");
+            }
+            consumeValueIfAffine(m_ast.a[valArg]);
+            const TypeId res = (vt == kNeverType || it == kNeverType || valTy == kNeverType) ? kNeverType : kUnitType;
+            setNode(id, res, TargetKind::VecInsert, vt);
+            return res;
+        }
+        if (mname == "remove" || mname == "swap_remove") {
+            const bool isSwap = (mname == "swap_remove");
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'Vec." + std::string(mname) + "' takes 2 arguments: `Vec." + std::string(mname)
+                                  + "(inout v, idx)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kErrorType;
+            }
+            const NodeId vArg = listItem(s, 0);
+            const NodeId iArg = listItem(s, 1);
+            if ((m_ast.flags[vArg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[vArg],
+                              "first argument to 'Vec." + std::string(mname) + "' must be passed as `inout`");
+            }
+            const NodeId vExpr = m_ast.a[vArg];
+            const TypeId vt = checkExpr(vExpr, kErrorType);
+            const uint32_t vLid = checkMutablePlace(vExpr);
+            checkPinnedBorrowConflict(vLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[vArg]);
+            recordMutatedLocal(vLid, m_ast.spans[vArg]);
+            recordLambdaCapture(vLid, CaptureMode::Inout, m_ast.spans[vArg]);
+            std::unordered_set<uint32_t> mutRoots;
+            std::unordered_set<uint32_t> readRoots;
+            if (vLid != 0) {
+                mutRoots.insert(vLid);
+            }
+            const TypeId it = checkTrackedValueArg(iArg, kUSizeType, "Vec." + std::string(mname), mutRoots, readRoots);
+            checkAssignable(kUSizeType, it, m_ast.spans[iArg], "'Vec." + std::string(mname) + "' index");
+            const TargetKind tk = isSwap ? TargetKind::VecSwapRemove : TargetKind::VecRemove;
+            if (vt == kNeverType || it == kNeverType) {
+                setNode(id, kNeverType, tk, vt);
+                return kNeverType;
+            }
+            if (m_out.types.kindOf(vt) != TypeKind::Vec) {
+                if (vt != kErrorType) {
+                    m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[vArg],
+                                  "'Vec." + std::string(mname) + "' expects a mutable Vec as first argument");
+                }
+                return kErrorType;
+            }
+            const TypeId elem = m_out.types.vecInfo(vt).elem;
+            setNode(id, elem, tk, vt);
+            return elem;
+        }
+        if (mname == "truncate") {
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'Vec.truncate' takes 2 arguments: `Vec.truncate(inout v, new_len)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kUnitType;
+            }
+            const NodeId vArg = listItem(s, 0);
+            const NodeId nArg = listItem(s, 1);
+            if ((m_ast.flags[vArg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[vArg],
+                              "first argument to 'Vec.truncate' must be passed as `inout`");
+            }
+            const NodeId vExpr = m_ast.a[vArg];
+            const TypeId vt = checkExpr(vExpr, kErrorType);
+            const uint32_t vLid = checkMutablePlace(vExpr);
+            checkPinnedBorrowConflict(vLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[vArg]);
+            recordMutatedLocal(vLid, m_ast.spans[vArg]);
+            recordLambdaCapture(vLid, CaptureMode::Inout, m_ast.spans[vArg]);
+            if (vt != kErrorType && vt != kNeverType && m_out.types.kindOf(vt) != TypeKind::Vec) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[vArg],
+                              "'Vec.truncate' expects a mutable Vec as first argument");
+            }
+            std::unordered_set<uint32_t> mutRoots;
+            std::unordered_set<uint32_t> readRoots;
+            if (vLid != 0) {
+                mutRoots.insert(vLid);
+            }
+            const TypeId nt = checkTrackedValueArg(nArg, kUSizeType, "Vec.truncate", mutRoots, readRoots);
+            checkAssignable(kUSizeType, nt, m_ast.spans[nArg], "'Vec.truncate' length");
+            const TypeId res = (vt == kNeverType || nt == kNeverType) ? kNeverType : kUnitType;
+            setNode(id, res, TargetKind::VecTruncate, vt);
+            return res;
+        }
+        if (mname == "retain") {
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'Vec.retain' takes 2 arguments: `Vec.retain(inout v, pred)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kUnitType;
+            }
+            const NodeId vArg = listItem(s, 0);
+            const NodeId pArg = listItem(s, 1);
+            if ((m_ast.flags[vArg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[vArg],
+                              "first argument to 'Vec.retain' must be passed as `inout`");
+            }
+            const NodeId vExpr = m_ast.a[vArg];
+            const TypeId vt = checkExpr(vExpr, kErrorType);
+            const uint32_t vLid = checkMutablePlace(vExpr);
+            checkPinnedBorrowConflict(vLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[vArg]);
+            recordMutatedLocal(vLid, m_ast.spans[vArg]);
+            recordLambdaCapture(vLid, CaptureMode::Inout, m_ast.spans[vArg]);
+            TypeId expFnTy = kErrorType;
+            if (m_out.types.kindOf(vt) == TypeKind::Vec) {
+                const TypeId elem = m_out.types.vecInfo(vt).elem;
+                FnTypeInfo fti;
+                fti.kind = ClosureKind::FnMut;
+                fti.paramTypes = {elem};
+                fti.paramModes = {ParamMode::InBorrow};
+                fti.retType = kBoolType;
+                expFnTy = m_out.types.internFnType(fti);
+            } else if (vt != kErrorType && vt != kNeverType) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[vArg],
+                              "'Vec.retain' expects a mutable Vec as first argument");
+            }
+            std::unordered_set<uint32_t> mutRoots;
+            std::unordered_set<uint32_t> readRoots;
+            if (vLid != 0) {
+                mutRoots.insert(vLid);
+            }
+            const TypeId pt = checkTrackedValueArg(pArg, expFnTy, "Vec.retain", mutRoots, readRoots);
+            if (expFnTy != kErrorType) {
+                checkAssignable(expFnTy, pt, m_ast.spans[pArg], "'Vec.retain' predicate");
+            }
+            const TypeId res = (vt == kNeverType || pt == kNeverType) ? kNeverType : kUnitType;
+            setNode(id, res, TargetKind::VecRetain, vt);
+            return res;
+        }
+        if (mname == "shrink_to_fit") {
+            checkNeedsSatisfied({kCapAlloc}, m_ast.spans[id], "Vec.shrink_to_fit");
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'Vec.shrink_to_fit' takes 1 argument");
+                return kUnitType;
+            }
+            const NodeId arg = listItem(s, 0);
+            if ((m_ast.flags[arg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[arg],
+                              "argument to 'Vec.shrink_to_fit' must be passed as `inout`");
+            }
+            const NodeId argExpr = m_ast.a[arg];
+            const TypeId vt = checkExpr(argExpr, kErrorType);
+            const uint32_t lid = checkMutablePlace(argExpr);
+            checkPinnedBorrowConflict(lid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[arg]);
+            recordMutatedLocal(lid, m_ast.spans[arg]);
+            recordLambdaCapture(lid, CaptureMode::Inout, m_ast.spans[arg]);
+            if (vt != kErrorType && vt != kNeverType && m_out.types.kindOf(vt) != TypeKind::Vec) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg],
+                              "'Vec.shrink_to_fit' expects a mutable Vec, got '" + m_out.types.format(vt, m_strings)
+                                  + "'");
+            }
+            const TypeId res = (vt == kNeverType) ? kNeverType : kUnitType;
+            setNode(id, res, TargetKind::VecShrinkToFit, vt);
+            return res;
+        }
+        if (mname == "try_push") {
+            checkNeedsSatisfied({kCapAlloc}, m_ast.spans[id], "Vec.try_push");
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'Vec.try_push' takes 2 arguments: `Vec.try_push(inout v, val)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kBoolType;
+            }
+            const NodeId vArg = listItem(s, 0);
+            const NodeId aArg = listItem(s, 1);
+            if ((m_ast.flags[vArg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[vArg],
+                              "first argument to 'Vec.try_push' must be passed as `inout`");
+            }
+            const NodeId vExpr = m_ast.a[vArg];
+            const TypeId vt = checkExpr(vExpr, kErrorType);
+            const uint32_t vLid = checkMutablePlace(vExpr);
+            checkPinnedBorrowConflict(vLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[vArg]);
+            recordMutatedLocal(vLid, m_ast.spans[vArg]);
+            recordLambdaCapture(vLid, CaptureMode::Inout, m_ast.spans[vArg]);
+            TypeId elem = kErrorType;
+            if (m_out.types.kindOf(vt) == TypeKind::Vec) {
+                elem = m_out.types.vecInfo(vt).elem;
+            } else if (vt != kErrorType && vt != kNeverType) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[vArg],
+                              "'Vec.try_push' expects a mutable Vec as first argument");
+            }
+            std::unordered_set<uint32_t> mutRoots;
+            std::unordered_set<uint32_t> readRoots;
+            if (vLid != 0) {
+                mutRoots.insert(vLid);
+            }
+            const TypeId at = checkTrackedValueArg(aArg, elem, "Vec.try_push", mutRoots, readRoots);
+            if (elem != kErrorType) {
+                checkAssignable(elem, at, m_ast.spans[aArg], "'Vec.try_push' element");
+            }
+            consumeValueIfAffine(m_ast.a[aArg]);
+            const TypeId res = (vt == kNeverType || at == kNeverType) ? kNeverType : kBoolType;
+            setNode(id, res, TargetKind::VecTryPush, vt);
+            return res;
+        }
         m_diags.error("E_SEMA_UNKNOWN_MEMBER", m_ast.spans[id], "'Vec' has no method '" + std::string(mname) + "'");
         return kErrorType;
     }
@@ -18263,6 +19163,168 @@ private:
             recordLambdaCapture(lid, CaptureMode::Inout, m_ast.spans[arg]);
             const TypeId res = (st == kNeverType) ? kNeverType : kUnitType;
             setNode(id, res, TargetKind::StringClear, 0);
+            return res;
+        }
+        if (mname == "capacity") {
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'String.capacity' takes 1 argument");
+                return kUSizeType;
+            }
+            const NodeId arg = listItem(s, 0);
+            rejectUnexpectedInout(arg, "String.capacity");
+            const TypeId st = checkExpr(m_ast.a[arg], kStringType);
+            checkAssignable(kStringType, st, m_ast.spans[arg], "'String.capacity' argument");
+            const TypeId res = (st == kNeverType) ? kNeverType : kUSizeType;
+            setNode(id, res, TargetKind::StringCapacity, 0);
+            return res;
+        }
+        if (mname == "push_char") {
+            checkNeedsSatisfied({kCapAlloc}, m_ast.spans[id], "String.push_char");
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'String.push_char' takes 2 arguments: `String.push_char(inout s, cp)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kUnitType;
+            }
+            const NodeId sArg = listItem(s, 0);
+            const NodeId cArg = listItem(s, 1);
+            if ((m_ast.flags[sArg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[sArg],
+                              "first argument to 'String.push_char' must be passed as `inout`");
+            }
+            const NodeId sExpr = m_ast.a[sArg];
+            const TypeId st = checkExpr(sExpr, kStringType);
+            checkAssignable(kStringType, st, m_ast.spans[sArg], "'String.push_char' target");
+            const uint32_t sLid = checkMutablePlace(sExpr);
+            checkPinnedBorrowConflict(sLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[sArg]);
+            recordMutatedLocal(sLid, m_ast.spans[sArg]);
+            recordLambdaCapture(sLid, CaptureMode::Inout, m_ast.spans[sArg]);
+            std::unordered_set<uint32_t> mutRoots;
+            std::unordered_set<uint32_t> readRoots;
+            if (sLid != 0) {
+                mutRoots.insert(sLid);
+            }
+            const TypeId ct = checkTrackedValueArg(cArg, kU32Type, "String.push_char", mutRoots, readRoots);
+            checkAssignable(kU32Type, ct, m_ast.spans[cArg], "'String.push_char' codepoint");
+            const TypeId res = (st == kNeverType || ct == kNeverType) ? kNeverType : kUnitType;
+            setNode(id, res, TargetKind::StringPushChar, 0);
+            return res;
+        }
+        if (mname == "from_utf8") {
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'String.from_utf8' takes 1 argument");
+                return m_out.types.internOption(kStringType);
+            }
+            const NodeId arg = listItem(s, 0);
+            rejectUnexpectedInout(arg, "String.from_utf8");
+            const TypeId vecU8 = m_out.types.internVec(kU8Type);
+            const NodeId argExpr = m_ast.a[arg];
+            const TypeId bt = checkExpr(argExpr, vecU8);
+            checkAssignable(vecU8, bt, m_ast.spans[arg], "'String.from_utf8' bytes");
+            consumeValueIfAffine(argExpr);
+            const TypeId retTy = m_out.types.internOption(kStringType);
+            const TypeId res = (bt == kNeverType) ? kNeverType : retTy;
+            setNode(id, res, TargetKind::StringFromUtf8, vecU8);
+            return res;
+        }
+        if (mname == "into_bytes") {
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'String.into_bytes' takes 1 argument");
+                return m_out.types.internVec(kU8Type);
+            }
+            const NodeId arg = listItem(s, 0);
+            rejectUnexpectedInout(arg, "String.into_bytes");
+            const NodeId argExpr = m_ast.a[arg];
+            const TypeId st = checkExpr(argExpr, kStringType);
+            checkAssignable(kStringType, st, m_ast.spans[arg], "'String.into_bytes' argument");
+            consumeValueIfAffine(argExpr);
+            const TypeId vecU8 = m_out.types.internVec(kU8Type);
+            const TypeId res = (st == kNeverType) ? kNeverType : vecU8;
+            setNode(id, res, TargetKind::StringIntoBytes, vecU8);
+            return res;
+        }
+        if (mname == "reserve" || mname == "truncate") {
+            const bool isReserve = (mname == "reserve");
+            if (isReserve) {
+                checkNeedsSatisfied({kCapAlloc}, m_ast.spans[id], "String.reserve");
+            }
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'String." + std::string(mname) + "' takes 2 arguments");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kUnitType;
+            }
+            const NodeId sArg = listItem(s, 0);
+            const NodeId nArg = listItem(s, 1);
+            if ((m_ast.flags[sArg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[sArg],
+                              "first argument to 'String." + std::string(mname) + "' must be passed as `inout`");
+            }
+            const NodeId sExpr = m_ast.a[sArg];
+            const TypeId st = checkExpr(sExpr, kStringType);
+            checkAssignable(kStringType, st, m_ast.spans[sArg], "'String." + std::string(mname) + "' target");
+            const uint32_t sLid = checkMutablePlace(sExpr);
+            checkPinnedBorrowConflict(sLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[sArg]);
+            recordMutatedLocal(sLid, m_ast.spans[sArg]);
+            recordLambdaCapture(sLid, CaptureMode::Inout, m_ast.spans[sArg]);
+            std::unordered_set<uint32_t> mutRoots;
+            std::unordered_set<uint32_t> readRoots;
+            if (sLid != 0) {
+                mutRoots.insert(sLid);
+            }
+            const TypeId nt =
+                checkTrackedValueArg(nArg, kUSizeType, "String." + std::string(mname), mutRoots, readRoots);
+            checkAssignable(kUSizeType, nt, m_ast.spans[nArg], "'String." + std::string(mname) + "' count");
+            const TypeId res = (st == kNeverType || nt == kNeverType) ? kNeverType : kUnitType;
+            setNode(id, res, isReserve ? TargetKind::StringReserve : TargetKind::StringTruncate, 0);
+            return res;
+        }
+        if (mname == "shrink_to_fit") {
+            checkNeedsSatisfied({kCapAlloc}, m_ast.spans[id], "String.shrink_to_fit");
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'String.shrink_to_fit' takes 1 argument");
+                return kUnitType;
+            }
+            const NodeId arg = listItem(s, 0);
+            if ((m_ast.flags[arg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[arg],
+                              "argument to 'String.shrink_to_fit' must be passed as `inout`");
+            }
+            const NodeId argExpr = m_ast.a[arg];
+            const TypeId st = checkExpr(argExpr, kStringType);
+            checkAssignable(kStringType, st, m_ast.spans[arg], "'String.shrink_to_fit' argument");
+            const uint32_t lid = checkMutablePlace(argExpr);
+            checkPinnedBorrowConflict(lid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[arg]);
+            recordMutatedLocal(lid, m_ast.spans[arg]);
+            recordLambdaCapture(lid, CaptureMode::Inout, m_ast.spans[arg]);
+            const TypeId res = (st == kNeverType) ? kNeverType : kUnitType;
+            setNode(id, res, TargetKind::StringShrinkToFit, 0);
+            return res;
+        }
+        if (mname == "pop") {
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'String.pop' takes 1 argument");
+                return m_out.types.internOption(kU32Type);
+            }
+            const NodeId arg = listItem(s, 0);
+            if ((m_ast.flags[arg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[arg],
+                              "argument to 'String.pop' must be passed as `inout`");
+            }
+            const NodeId argExpr = m_ast.a[arg];
+            const TypeId st = checkExpr(argExpr, kStringType);
+            checkAssignable(kStringType, st, m_ast.spans[arg], "'String.pop' argument");
+            const uint32_t lid = checkMutablePlace(argExpr);
+            checkPinnedBorrowConflict(lid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[arg]);
+            recordMutatedLocal(lid, m_ast.spans[arg]);
+            recordLambdaCapture(lid, CaptureMode::Inout, m_ast.spans[arg]);
+            const TypeId retTy = m_out.types.internOption(kU32Type);
+            const TypeId res = (st == kNeverType) ? kNeverType : retTy;
+            setNode(id, res, TargetKind::StringPop, 0);
             return res;
         }
         m_diags.error("E_SEMA_UNKNOWN_MEMBER", m_ast.spans[id], "'String' has no method '" + std::string(mname) + "'");
@@ -18594,6 +19656,109 @@ private:
             setNode(id, res, TargetKind::TempStrLen, 0);
             return res;
         }
+        if (mname == "is_empty" || mname == "capacity") {
+            const bool isEmpty = (mname == "is_empty");
+            const TypeId retTy = isEmpty ? kBoolType : kUSizeType;
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'TempStr." + std::string(mname) + "' takes 1 argument");
+                return retTy;
+            }
+            const NodeId arg = listItem(s, 0);
+            rejectUnexpectedInout(arg, "TempStr." + std::string(mname));
+            const TypeId st = checkExpr(m_ast.a[arg], kTempStrType);
+            checkAssignable(kTempStrType, st, m_ast.spans[arg], "'TempStr." + std::string(mname) + "' argument");
+            const TypeId res = (st == kNeverType) ? kNeverType : retTy;
+            setNode(id, res, isEmpty ? TargetKind::TempStrIsEmpty : TargetKind::TempStrCapacity, 0);
+            return res;
+        }
+        if (mname == "as_bytes") {
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'TempStr.as_bytes' takes 1 argument");
+                return kStrType;
+            }
+            const NodeId arg = listItem(s, 0);
+            rejectUnexpectedInout(arg, "TempStr.as_bytes");
+            const NodeId argExpr = m_ast.a[arg];
+            const TypeId st = checkExpr(argExpr, kTempStrType);
+            checkAssignable(kTempStrType, st, m_ast.spans[arg], "'TempStr.as_bytes' argument");
+            const TypeId res = (st == kNeverType) ? kNeverType : kStrType;
+            setNode(id, res, TargetKind::TempStrAsBytes, 0);
+            setNodeBorrowOrigins(id, collectExprBorrowOrigins(argExpr, /*forceMut=*/false, /*forceImmut=*/true));
+            if (const uint32_t sreg = nodeScratchRegion(argExpr); sreg != 0) {
+                setNodeScratchRegion(id, sreg);
+            }
+            return res;
+        }
+        if (mname == "clear" || mname == "pop") {
+            const bool isPop = (mname == "pop");
+            const TypeId retTy = isPop ? m_out.types.internOption(kU32Type) : kUnitType;
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'TempStr." + std::string(mname) + "' takes 1 argument");
+                return retTy;
+            }
+            const NodeId arg = listItem(s, 0);
+            if ((m_ast.flags[arg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[arg],
+                              "argument to 'TempStr." + std::string(mname) + "' must be passed as `inout`");
+            }
+            const NodeId argExpr = m_ast.a[arg];
+            const TypeId st = checkExpr(argExpr, kTempStrType);
+            checkAssignable(kTempStrType, st, m_ast.spans[arg], "'TempStr." + std::string(mname) + "' argument");
+            const uint32_t lid = checkMutablePlace(argExpr);
+            checkPinnedBorrowConflict(lid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[arg]);
+            recordMutatedLocal(lid, m_ast.spans[arg]);
+            recordLambdaCapture(lid, CaptureMode::Inout, m_ast.spans[arg]);
+            const TypeId res = (st == kNeverType) ? kNeverType : retTy;
+            setNode(id, res, isPop ? TargetKind::TempStrPop : TargetKind::TempStrClear, 0);
+            return res;
+        }
+        if (mname == "push_char" || mname == "truncate") {
+            const bool isPushChar = (mname == "push_char");
+            if (isPushChar) {
+                checkNeedsSatisfied({kCapScratch}, m_ast.spans[id], "TempStr.push_char");
+            }
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'TempStr." + std::string(mname) + "' takes 2 arguments");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kUnitType;
+            }
+            const NodeId sArg = listItem(s, 0);
+            const NodeId vArg = listItem(s, 1);
+            if ((m_ast.flags[sArg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[sArg],
+                              "first argument to 'TempStr." + std::string(mname) + "' must be passed as `inout`");
+            }
+            const NodeId sExpr = m_ast.a[sArg];
+            const TypeId st = checkExpr(sExpr, kTempStrType);
+            checkAssignable(kTempStrType, st, m_ast.spans[sArg], "'TempStr." + std::string(mname) + "' target");
+            const uint32_t sLid = checkMutablePlace(sExpr);
+            checkPinnedBorrowConflict(sLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[sArg]);
+            recordMutatedLocal(sLid, m_ast.spans[sArg]);
+            recordLambdaCapture(sLid, CaptureMode::Inout, m_ast.spans[sArg]);
+            if (isPushChar) {
+                if (const uint32_t sSreg = localScratchRegionOf(sLid);
+                    sSreg != 0 && m_activeScratchRegion != 0 && sSreg != m_activeScratchRegion) {
+                    m_diags.error("E_SEMA_SCRATCH_REGION", m_ast.spans[sArg],
+                                  "cannot mutate outer-region 'TempStr' inside an inner 'with Scratch' block");
+                }
+            }
+            std::unordered_set<uint32_t> mutRoots;
+            std::unordered_set<uint32_t> readRoots;
+            if (sLid != 0) {
+                mutRoots.insert(sLid);
+            }
+            const TypeId expArg = isPushChar ? kU32Type : kUSizeType;
+            const TypeId vt = checkTrackedValueArg(vArg, expArg, "TempStr." + std::string(mname), mutRoots, readRoots);
+            checkAssignable(expArg, vt, m_ast.spans[vArg], "'TempStr." + std::string(mname) + "' argument");
+            const TypeId res = (st == kNeverType || vt == kNeverType) ? kNeverType : kUnitType;
+            setNode(id, res, isPushChar ? TargetKind::TempStrPushChar : TargetKind::TempStrTruncate, 0);
+            return res;
+        }
         m_diags.error("E_SEMA_UNKNOWN_MEMBER", m_ast.spans[id], "'TempStr' has no method '" + std::string(mname) + "'");
         return kErrorType;
     }
@@ -18601,14 +19766,18 @@ private:
     static bool isBuiltinStringMethod(std::string_view m)
     {
         return m == "fmt" || m == "new" || m == "with_capacity" || m == "from_str" || m == "push_str" || m == "as_str"
-            || m == "as_bytes" || m == "len" || m == "is_empty" || m == "clear";
+            || m == "as_bytes" || m == "len" || m == "is_empty" || m == "clear" || m == "push_char" || m == "from_utf8"
+            || m == "into_bytes" || m == "capacity" || m == "reserve" || m == "shrink_to_fit" || m == "truncate"
+            || m == "pop";
     }
 
     static bool isBuiltinVecMethod(std::string_view m)
     {
         return m == "new" || m == "with_capacity" || m == "push" || m == "pop" || m == "len" || m == "capacity"
             || m == "is_empty" || m == "clear" || m == "reserve" || m == "resize" || m == "extend_from_slice"
-            || m == "as_slice" || m == "as_mut_slice";
+            || m == "as_slice" || m == "as_mut_slice" || m == "first" || m == "last" || m == "get" || m == "insert"
+            || m == "remove" || m == "swap_remove" || m == "truncate" || m == "retain" || m == "shrink_to_fit"
+            || m == "try_push";
     }
 
     static bool isBuiltinTempVecMethod(std::string_view m)
@@ -18619,7 +19788,409 @@ private:
 
     static bool isBuiltinTempStrMethod(std::string_view m)
     {
-        return m == "fmt" || m == "new" || m == "from_str" || m == "push_str" || m == "as_str" || m == "len";
+        return m == "fmt" || m == "new" || m == "from_str" || m == "push_str" || m == "as_str" || m == "len"
+            || m == "is_empty" || m == "as_bytes" || m == "capacity" || m == "clear" || m == "push_char"
+            || m == "truncate" || m == "pop";
+    }
+
+    TypeId checkOptionBuiltinCall(NodeId id, TypeId explicitOptTy, std::string_view mname, uint32_t s, uint32_t c)
+    {
+        if (mname == "take") {
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'Option.take' takes 1 argument: `Option.take(inout opt)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return explicitOptTy;
+            }
+            const NodeId arg = listItem(s, 0);
+            if ((m_ast.flags[arg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[arg],
+                              "argument to 'Option.take' must be passed as `inout`");
+            }
+            const NodeId argExpr = m_ast.a[arg];
+            const TypeId ot = checkExpr(argExpr, explicitOptTy);
+            const uint32_t lid = checkMutablePlace(argExpr);
+            const PlaceEscapeState prevOptState = snapshotExprEscapeState(argExpr, lid);
+            checkPinnedBorrowConflict(lid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[arg]);
+            recordMutatedLocal(lid, m_ast.spans[arg]);
+            recordLambdaCapture(lid, CaptureMode::Inout, m_ast.spans[arg]);
+            if (ot == kNeverType) {
+                setNode(id, kNeverType, TargetKind::OptionTake, explicitOptTy);
+                return kNeverType;
+            }
+            if (m_out.types.kindOf(ot) != TypeKind::Option) {
+                if (ot != kErrorType) {
+                    m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg],
+                                  "'Option.take' expects a mutable Option, got '" + m_out.types.format(ot, m_strings)
+                                      + "'");
+                }
+                return kErrorType;
+            }
+            if (explicitOptTy != kErrorType) {
+                checkAssignable(explicitOptTy, ot, m_ast.spans[arg], "'Option.take' target");
+            }
+            setNode(id, ot, TargetKind::OptionTake, ot);
+            applyPlaceEscapeStateToResultNode(id, ot, prevOptState);
+            return ot;
+        }
+        if (mname == "replace") {
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'Option.replace' takes 2 arguments: `Option.replace(inout opt, val)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return explicitOptTy;
+            }
+            const NodeId oArg = listItem(s, 0);
+            const NodeId vArg = listItem(s, 1);
+            if ((m_ast.flags[oArg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[oArg],
+                              "first argument to 'Option.replace' must be passed as `inout`");
+            }
+            const NodeId oExpr = m_ast.a[oArg];
+            const TypeId ot = checkExpr(oExpr, explicitOptTy);
+            const uint32_t oLid = checkMutablePlace(oExpr);
+            const PlaceEscapeState prevOptState = snapshotExprEscapeState(oExpr, oLid);
+            checkPinnedBorrowConflict(oLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[oArg]);
+            recordMutatedLocal(oLid, m_ast.spans[oArg]);
+            recordLambdaCapture(oLid, CaptureMode::Inout, m_ast.spans[oArg]);
+            TypeId inner = kErrorType;
+            if (m_out.types.kindOf(ot) == TypeKind::Option) {
+                inner = m_out.types.optionInfo(ot).inner;
+                if (explicitOptTy != kErrorType) {
+                    checkAssignable(explicitOptTy, ot, m_ast.spans[oArg], "'Option.replace' target");
+                }
+            } else if (ot != kErrorType && ot != kNeverType) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[oArg],
+                              "'Option.replace' expects a mutable Option, got '" + m_out.types.format(ot, m_strings)
+                                  + "'");
+            }
+            std::unordered_set<uint32_t> mutRoots;
+            std::unordered_set<uint32_t> readRoots;
+            if (oLid != 0) {
+                mutRoots.insert(oLid);
+            }
+            const TypeId vt = checkTrackedValueArg(vArg, inner, "Option.replace", mutRoots, readRoots);
+            if (inner != kErrorType) {
+                checkAssignable(inner, vt, m_ast.spans[vArg], "'Option.replace' value");
+            }
+            consumeValueIfAffine(m_ast.a[vArg]);
+            const NodeId vExpr = m_ast.a[vArg];
+            const PlaceEscapeState valState = snapshotExprEscapeState(vExpr, rootLocalOf(vExpr));
+            checkWriteEscapeIntoPlace(oLid, m_ast.kinds[oExpr] == NodeKind::IdentExpr, valState, vt, m_ast.spans[vArg],
+                                      /*replaceOrigins=*/true);
+            if (ot == kNeverType || vt == kNeverType) {
+                setNode(id, kNeverType, TargetKind::OptionReplace, ot);
+                return kNeverType;
+            }
+            if (m_out.types.kindOf(ot) != TypeKind::Option) {
+                return kErrorType;
+            }
+            setNode(id, ot, TargetKind::OptionReplace, ot);
+            applyPlaceEscapeStateToResultNode(id, ot, prevOptState);
+            return ot;
+        }
+        return kErrorType;
+    }
+
+    TypeId checkMemIntrinsicCall(NodeId id, bool isSwap, uint32_t s, uint32_t c)
+    {
+        const std::string_view fnName = isSwap ? "mem_swap" : "mem_replace";
+        if (c != 2) {
+            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'" + std::string(fnName) + "' takes 2 arguments");
+            for (uint32_t i = 0; i < c; ++i) {
+                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+            }
+            return isSwap ? kUnitType : kErrorType;
+        }
+        const NodeId aArg = listItem(s, 0);
+        const NodeId bArg = listItem(s, 1);
+        if ((m_ast.flags[aArg] & kFlagInout) == 0) {
+            m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[aArg],
+                          "first argument to '" + std::string(fnName) + "' must be passed as `inout`");
+        }
+        const NodeId aExpr = m_ast.a[aArg];
+        m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
+        const TypeId at = checkExpr(aExpr, kErrorType);
+        const auto aTracked = std::move(m_callArgTrackers.back());
+        m_callArgTrackers.pop_back();
+        const uint32_t aLid = checkMutablePlace(aExpr);
+        const PlaceEscapeState prevAState = snapshotExprEscapeState(aExpr, aLid);
+        checkPinnedBorrowConflict(aLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[aArg]);
+        recordMutatedLocal(aLid, m_ast.spans[aArg]);
+        recordLambdaCapture(aLid, CaptureMode::Inout, m_ast.spans[aArg]);
+        std::unordered_set<uint32_t> mutRoots;
+        std::unordered_set<uint32_t> readRoots;
+        if (aLid != 0) {
+            mutRoots.insert(aLid);
+        }
+        if (isSwap) {
+            if ((m_ast.flags[bArg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[bArg],
+                              "second argument to 'mem_swap' must be passed as `inout`");
+            }
+            const NodeId bExpr = m_ast.a[bArg];
+            m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
+            const TypeId bt = checkExpr(bExpr, at);
+            const auto bTracked = std::move(m_callArgTrackers.back());
+            m_callArgTrackers.pop_back();
+            const uint32_t bLid = checkMutablePlace(bExpr);
+            const PlaceEscapeState prevBState = snapshotExprEscapeState(bExpr, bLid);
+            checkPinnedBorrowConflict(bLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[bArg]);
+            recordMutatedLocal(bLid, m_ast.spans[bArg]);
+            recordLambdaCapture(bLid, CaptureMode::Inout, m_ast.spans[bArg]);
+            bool swapConflict = localsAliasWithSplits(aLid, bLid);
+            if (!swapConflict && aLid != 0) {
+                for (uint32_t rl : bTracked.locals) {
+                    if (rl != bLid && localsAliasWithSplits(aLid, rl)) {
+                        swapConflict = true;
+                        break;
+                    }
+                }
+            }
+            if (!swapConflict && bLid != 0) {
+                for (uint32_t rl : aTracked.locals) {
+                    if (rl != aLid && localsAliasWithSplits(bLid, rl)) {
+                        swapConflict = true;
+                        break;
+                    }
+                }
+            }
+            if (swapConflict) {
+                m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[bArg],
+                              "conflicting mutable borrow of aliased variables in 'mem_swap'");
+            }
+            if (at != kErrorType && bt != kErrorType && at != kNeverType && bt != kNeverType && at != bt) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[bArg],
+                              "'mem_swap' requires matching types, got '" + m_out.types.format(at, m_strings)
+                                  + "' and '" + m_out.types.format(bt, m_strings) + "'");
+            }
+            checkWriteEscapeIntoPlace(aLid, m_ast.kinds[aExpr] == NodeKind::IdentExpr, prevBState, bt,
+                                      m_ast.spans[bArg], /*replaceOrigins=*/true);
+            checkWriteEscapeIntoPlace(bLid, m_ast.kinds[bExpr] == NodeKind::IdentExpr, prevAState, at,
+                                      m_ast.spans[aArg], /*replaceOrigins=*/true);
+            const TypeId res = (at == kNeverType || bt == kNeverType) ? kNeverType : kUnitType;
+            setNode(id, res, TargetKind::MemSwap, at);
+            return res;
+        }
+        const TypeId bt = checkTrackedValueArg(bArg, at, "mem_replace", mutRoots, readRoots);
+        if (at != kErrorType) {
+            checkAssignable(at, bt, m_ast.spans[bArg], "'mem_replace' value");
+        }
+        consumeValueIfAffine(m_ast.a[bArg]);
+        const NodeId bExpr = m_ast.a[bArg];
+        const PlaceEscapeState srcState = snapshotExprEscapeState(bExpr, rootLocalOf(bExpr));
+        checkWriteEscapeIntoPlace(aLid, m_ast.kinds[aExpr] == NodeKind::IdentExpr, srcState, bt, m_ast.spans[bArg],
+                                  /*replaceOrigins=*/true);
+        const TypeId res = (at == kNeverType || bt == kNeverType) ? kNeverType : at;
+        setNode(id, res, TargetKind::MemReplace, at);
+        applyPlaceEscapeStateToResultNode(id, res, prevAState);
+        return res;
+    }
+
+    TypeId widenMulType(TypeId ty) const
+    {
+        switch (m_out.types.kindOf(ty)) {
+        case TypeKind::U8:
+            return kU16Type;
+        case TypeKind::U16:
+            return kU32Type;
+        case TypeKind::U32:
+            return kU64Type;
+        case TypeKind::U64:
+            return kU128Type;
+        case TypeKind::I8:
+            return kI16Type;
+        case TypeKind::I16:
+            return kI32Type;
+        case TypeKind::I32:
+            return kI64Type;
+        case TypeKind::I64:
+            return kI128Type;
+        default:
+            return kErrorType;
+        }
+    }
+
+    bool isBuiltinNumericCallName(TypeId primTarget, std::string_view mname) const
+    {
+        if (m_out.types.isInt(primTarget)) {
+            if (mname == "try_from" || mname == "clz" || mname == "ctz" || mname == "popcnt" || mname == "rotl"
+                || mname == "rotr" || mname == "bswap" || mname == "reverse_bits" || mname == "ilog2"
+                || mname == "checked_add" || mname == "checked_sub" || mname == "checked_mul" || mname == "checked_div"
+                || mname == "checked_rem" || mname == "div_ceil" || mname == "div_euclid" || mname == "rem_euclid") {
+                return true;
+            }
+            if (mname == "next_power_of_two" && m_out.types.isUnsignedInt(primTarget)) {
+                return true;
+            }
+            if (mname == "mul_wide" && widenMulType(primTarget) != kErrorType) {
+                return true;
+            }
+        }
+        if (m_out.types.isFloat(primTarget)) {
+            if (mname == "to_bits" || mname == "from_bits" || mname == "is_nan" || mname == "is_infinite"
+                || mname == "is_finite" || mname == "floor" || mname == "ceil" || mname == "round") {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    TypeId checkExtraNumericBuiltinCall(NodeId id, TypeId primTarget, std::string_view qname, std::string_view mname,
+                                        uint32_t s, uint32_t c)
+    {
+        if (mname == "try_from" && m_out.types.isInt(primTarget)) {
+            const TypeId optTy = m_out.types.internOption(primTarget);
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'" + std::string(qname) + ".try_from' takes 1 argument");
+                return optTy;
+            }
+            const NodeId arg = listItem(s, 0);
+            rejectUnexpectedInout(arg, std::string(qname) + ".try_from");
+            const TypeId srcTy = checkExpr(m_ast.a[arg], kErrorType);
+            if (srcTy != kErrorType && srcTy != kNeverType && !m_out.types.isInt(srcTy)
+                && !m_out.types.isBitUInt(srcTy)) {
+                m_diags.error("E_SEMA_INVALID_CAST", m_ast.spans[arg],
+                              "cannot try_from '" + m_out.types.format(srcTy, m_strings) + "' to '" + std::string(qname)
+                                  + "'");
+            }
+            const TypeId res = (srcTy == kNeverType) ? kNeverType : optTy;
+            setNode(id, res, TargetKind::BuiltinCastTryFrom, primTarget);
+            return res;
+        }
+        if (m_out.types.isInt(primTarget)
+            && (mname == "clz" || mname == "ctz" || mname == "popcnt" || mname == "bswap" || mname == "reverse_bits"
+                || mname == "next_power_of_two" || mname == "ilog2")) {
+            const bool returnsU32 = (mname == "clz" || mname == "ctz" || mname == "popcnt" || mname == "ilog2");
+            const TypeId retTy = returnsU32 ? kU32Type : primTarget;
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'" + std::string(qname) + "." + std::string(mname) + "' takes 1 argument");
+                return retTy;
+            }
+            const NodeId arg = listItem(s, 0);
+            rejectUnexpectedInout(arg, std::string(qname) + "." + std::string(mname));
+            const TypeId at = checkExpr(m_ast.a[arg], primTarget);
+            checkAssignable(primTarget, at, m_ast.spans[arg],
+                            "'" + std::string(qname) + "." + std::string(mname) + "' argument");
+            const TypeId res = (at == kNeverType) ? kNeverType : retTy;
+            setNode(id, res, TargetKind::IntBitOp, primTarget);
+            return res;
+        }
+        if (m_out.types.isInt(primTarget) && (mname == "rotl" || mname == "rotr")) {
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'" + std::string(qname) + "." + std::string(mname) + "' takes 2 arguments");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return primTarget;
+            }
+            const NodeId a0 = listItem(s, 0);
+            const NodeId a1 = listItem(s, 1);
+            rejectUnexpectedInout(a0, std::string(qname) + "." + std::string(mname));
+            rejectUnexpectedInout(a1, std::string(qname) + "." + std::string(mname));
+            const TypeId t0 = checkExpr(m_ast.a[a0], primTarget);
+            const TypeId t1 = checkExpr(m_ast.a[a1], kU32Type);
+            checkAssignable(primTarget, t0, m_ast.spans[a0],
+                            "'" + std::string(qname) + "." + std::string(mname) + "' value");
+            checkAssignable(kU32Type, t1, m_ast.spans[a1],
+                            "'" + std::string(qname) + "." + std::string(mname) + "' shift");
+            const TypeId res = (t0 == kNeverType || t1 == kNeverType) ? kNeverType : primTarget;
+            setNode(id, res, TargetKind::IntBitOp, primTarget);
+            return res;
+        }
+        if (m_out.types.isInt(primTarget)
+            && (mname == "checked_add" || mname == "checked_sub" || mname == "checked_mul" || mname == "checked_div"
+                || mname == "checked_rem" || mname == "div_ceil" || mname == "div_euclid" || mname == "rem_euclid"
+                || mname == "mul_wide")) {
+            const bool isChecked = mname.starts_with("checked_");
+            const bool isMulWide = (mname == "mul_wide");
+            const TypeId retTy = isChecked ? m_out.types.internOption(primTarget)
+                : isMulWide                ? widenMulType(primTarget)
+                                           : primTarget;
+            const TargetKind tk = isChecked ? TargetKind::IntCheckedOp
+                : isMulWide                 ? TargetKind::IntMulWide
+                                            : TargetKind::IntDivOp;
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'" + std::string(qname) + "." + std::string(mname) + "' takes 2 arguments");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], primTarget);
+                }
+                return retTy;
+            }
+            const NodeId a0 = listItem(s, 0);
+            const NodeId a1 = listItem(s, 1);
+            rejectUnexpectedInout(a0, std::string(qname) + "." + std::string(mname));
+            rejectUnexpectedInout(a1, std::string(qname) + "." + std::string(mname));
+            const TypeId t0 = checkExpr(m_ast.a[a0], primTarget);
+            const TypeId t1 = checkExpr(m_ast.a[a1], primTarget);
+            checkAssignable(primTarget, t0, m_ast.spans[a0],
+                            "'" + std::string(qname) + "." + std::string(mname) + "' lhs");
+            checkAssignable(primTarget, t1, m_ast.spans[a1],
+                            "'" + std::string(qname) + "." + std::string(mname) + "' rhs");
+            const TypeId res = (t0 == kNeverType || t1 == kNeverType) ? kNeverType : retTy;
+            setNode(id, res, tk, primTarget);
+            return res;
+        }
+        if (m_out.types.isFloat(primTarget)) {
+            const TypeId bitsTy = (primTarget == kF32Type) ? kU32Type : kU64Type;
+            if (mname == "to_bits" || mname == "from_bits") {
+                const bool isTo = (mname == "to_bits");
+                const TypeId argTy = isTo ? primTarget : bitsTy;
+                const TypeId retTy = isTo ? bitsTy : primTarget;
+                if (c != 1) {
+                    m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                  "'" + std::string(qname) + "." + std::string(mname) + "' takes 1 argument");
+                    return retTy;
+                }
+                const NodeId arg = listItem(s, 0);
+                rejectUnexpectedInout(arg, std::string(qname) + "." + std::string(mname));
+                const TypeId at = checkExpr(m_ast.a[arg], argTy);
+                checkAssignable(argTy, at, m_ast.spans[arg],
+                                "'" + std::string(qname) + "." + std::string(mname) + "' argument");
+                const TypeId res = (at == kNeverType) ? kNeverType : retTy;
+                setNode(id, res, TargetKind::FloatBitsOp, primTarget);
+                return res;
+            }
+            if (mname == "is_nan" || mname == "is_infinite" || mname == "is_finite") {
+                if (c != 1) {
+                    m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                  "'" + std::string(qname) + "." + std::string(mname) + "' takes 1 argument");
+                    return kBoolType;
+                }
+                const NodeId arg = listItem(s, 0);
+                rejectUnexpectedInout(arg, std::string(qname) + "." + std::string(mname));
+                const TypeId at = checkExpr(m_ast.a[arg], primTarget);
+                checkAssignable(primTarget, at, m_ast.spans[arg],
+                                "'" + std::string(qname) + "." + std::string(mname) + "' argument");
+                const TypeId res = (at == kNeverType) ? kNeverType : kBoolType;
+                setNode(id, res, TargetKind::FloatClassifyOp, primTarget);
+                return res;
+            }
+            if (mname == "floor" || mname == "ceil" || mname == "round") {
+                if (c != 1) {
+                    m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                  "'" + std::string(qname) + "." + std::string(mname) + "' takes 1 argument");
+                    return primTarget;
+                }
+                const NodeId arg = listItem(s, 0);
+                rejectUnexpectedInout(arg, std::string(qname) + "." + std::string(mname));
+                const TypeId at = checkExpr(m_ast.a[arg], primTarget);
+                checkAssignable(primTarget, at, m_ast.spans[arg],
+                                "'" + std::string(qname) + "." + std::string(mname) + "' argument");
+                const TypeId res = (at == kNeverType) ? kNeverType : primTarget;
+                setNode(id, res, TargetKind::FloatRoundOp, primTarget);
+                return res;
+            }
+        }
+        return kErrorType;
     }
 
     static bool isBuiltinBumpArenaMethod(std::string_view m)
@@ -19503,6 +21074,9 @@ private:
             if (sv == "div_or" || sv == "rem_or") {
                 return checkDivOrRemOrCall(id, sv == "rem_or", s, c, expected);
             }
+            if (sv == "mem_swap" || sv == "mem_replace") {
+                return checkMemIntrinsicCall(id, sv == "mem_swap", s, c);
+            }
             if (sv == "assert") {
                 if (c != 1) {
                     m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'assert' takes 1 argument");
@@ -19662,6 +21236,12 @@ private:
                     if (nk == TypeKind::TempVec && isBuiltinTempVecMethod(mname)) {
                         return checkTempVecCall(id, nt, mname, s, c, expected);
                     }
+                    if (nk == TypeKind::Option && (mname == "take" || mname == "replace")) {
+                        return checkOptionBuiltinCall(id, nt, mname, s, c);
+                    }
+                    if ((m_out.types.isInt(nt) || m_out.types.isFloat(nt)) && isBuiltinNumericCallName(nt, mname)) {
+                        return checkExtraNumericBuiltinCall(id, nt, "Self", mname, s, c);
+                    }
                     if (nk == TypeKind::Option && mname == "Some") {
                         if (c != 1) {
                             m_diags.error("E_SEMA_VARIANT_ARITY", m_ast.spans[id], "'Option.Some' takes 1 argument");
@@ -19739,6 +21319,10 @@ private:
                     const TypeId res = (at == kNeverType) ? kNeverType : kUnitType;
                     setNode(id, res, (mname == "println") ? TargetKind::BuiltinPrintln : TargetKind::BuiltinPrint, 0);
                     return res;
+                }
+
+                if (qname == "Option" && (mname == "take" || mname == "replace")) {
+                    return checkOptionBuiltinCall(id, kErrorType, mname, s, c);
                 }
 
                 if (qname == "Option" && mname == "Some") {
@@ -20169,6 +21753,193 @@ private:
                         setNode(id, res, TargetKind::SliceFill, dst.elemType);
                         return res;
                     }
+                    if (mname == "is_empty") {
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'Slice.is_empty' takes 1 argument");
+                            return kBoolType;
+                        }
+                        const NodeId arg = listItem(s, 0);
+                        rejectUnexpectedInout(arg, "Slice.is_empty");
+                        const TypeId st = checkExpr(m_ast.a[arg], kErrorType);
+                        const TypeKind sk = m_out.types.kindOf(st);
+                        if (st != kErrorType && st != kNeverType && st != kStrType && sk != TypeKind::ViewSlice
+                            && sk != TypeKind::Array) {
+                            m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg],
+                                          "'Slice.is_empty' expects a slice, Str or array, got '"
+                                              + m_out.types.format(st, m_strings) + "'");
+                        }
+                        const TypeId res = (st == kNeverType) ? kNeverType : kBoolType;
+                        setNode(id, res, TargetKind::SliceIsEmpty, st);
+                        return res;
+                    }
+                    if (mname == "first" || mname == "last") {
+                        const bool isFirst = (mname == "first");
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'Slice." + std::string(mname) + "' takes 1 argument");
+                            return kErrorType;
+                        }
+                        const NodeId arg = listItem(s, 0);
+                        rejectUnexpectedInout(arg, "Slice." + std::string(mname));
+                        const TypeId st = checkExpr(m_ast.a[arg], kErrorType);
+                        if (st == kNeverType) {
+                            setNode(id, kNeverType, isFirst ? TargetKind::SliceFirst : TargetKind::SliceLast, st);
+                            return kNeverType;
+                        }
+                        const TypeId elem = extractReadableSliceElem(arg, st, "Slice." + std::string(mname));
+                        if (elem == kErrorType) {
+                            return kErrorType;
+                        }
+                        if (!m_out.types.isPlain(elem)) {
+                            m_diags.error("E_SEMA_NOT_PLAIN", m_ast.spans[arg],
+                                          "'Slice." + std::string(mname) + "' requires a 'Plain' element type, got '"
+                                              + m_out.types.format(elem, m_strings) + "'");
+                        }
+                        const TypeId retTy = m_out.types.internOption(elem);
+                        setNode(id, retTy, isFirst ? TargetKind::SliceFirst : TargetKind::SliceLast, elem);
+                        applyPlaceEscapeStateToResultNode(
+                            id, retTy, snapshotExprEscapeState(m_ast.a[arg], rootLocalOf(m_ast.a[arg])));
+                        return retTy;
+                    }
+                    if (mname == "get") {
+                        if (c != 2) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'Slice.get' takes 2 arguments: `Slice.get(s, idx)`");
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return kErrorType;
+                        }
+                        const NodeId sArg = listItem(s, 0);
+                        const NodeId iArg = listItem(s, 1);
+                        rejectUnexpectedInout(sArg, "Slice.get");
+                        rejectUnexpectedInout(iArg, "Slice.get");
+                        const TypeId st = checkExpr(m_ast.a[sArg], kErrorType);
+                        const TypeId it = checkExpr(m_ast.a[iArg], kUSizeType);
+                        checkAssignable(kUSizeType, it, m_ast.spans[iArg], "'Slice.get' index");
+                        if (st == kNeverType || it == kNeverType) {
+                            setNode(id, kNeverType, TargetKind::SliceGet, st);
+                            return kNeverType;
+                        }
+                        const TypeId elem = extractReadableSliceElem(sArg, st, "Slice.get");
+                        if (elem == kErrorType) {
+                            return kErrorType;
+                        }
+                        if (!m_out.types.isPlain(elem)) {
+                            m_diags.error("E_SEMA_NOT_PLAIN", m_ast.spans[sArg],
+                                          "'Slice.get' requires a 'Plain' element type, got '"
+                                              + m_out.types.format(elem, m_strings) + "'");
+                        }
+                        const TypeId retTy = m_out.types.internOption(elem);
+                        setNode(id, retTy, TargetKind::SliceGet, elem);
+                        applyPlaceEscapeStateToResultNode(
+                            id, retTy, snapshotExprEscapeState(m_ast.a[sArg], rootLocalOf(m_ast.a[sArg])));
+                        return retTy;
+                    }
+                    if (mname == "split_at") {
+                        if (c != 2) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'Slice.split_at' takes 2 arguments: `Slice.split_at(s, mid)`");
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return kErrorType;
+                        }
+                        const NodeId sArg = listItem(s, 0);
+                        const NodeId mArg = listItem(s, 1);
+                        rejectUnexpectedInout(sArg, "Slice.split_at");
+                        rejectUnexpectedInout(mArg, "Slice.split_at");
+                        const NodeId sExpr = m_ast.a[sArg];
+                        const TypeId st = checkExpr(sExpr, kErrorType);
+                        const TypeId mt = checkExpr(m_ast.a[mArg], kUSizeType);
+                        checkAssignable(kUSizeType, mt, m_ast.spans[mArg], "'Slice.split_at' mid");
+                        if (st == kNeverType || mt == kNeverType) {
+                            setNode(id, kNeverType, TargetKind::SliceSplitAt, st);
+                            return kNeverType;
+                        }
+                        const TypeId elem = extractReadableSliceElem(sArg, st, "Slice.split_at");
+                        if (elem == kErrorType) {
+                            return kErrorType;
+                        }
+                        const TypeId viewTy = (elem == kU8Type) ? kStrType : m_out.types.internViewSlice(elem, false);
+                        const TypeId tupTy = m_out.types.internTuple({viewTy, viewTy});
+                        setNode(id, tupTy, TargetKind::SliceSplitAt, viewTy);
+                        setNodeBorrowOrigins(id,
+                                             collectExprBorrowOrigins(sExpr, /*forceMut=*/false, /*forceImmut=*/true));
+                        setNodeScratchRegion(id, nodeScratchRegion(sExpr));
+                        return tupTy;
+                    }
+                    if (mname == "split_at_mut") {
+                        if (c != 2) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'Slice.split_at_mut' takes 2 arguments: `Slice.split_at_mut(inout s, mid)`");
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return kErrorType;
+                        }
+                        std::unordered_set<uint32_t> mutRoots;
+                        std::unordered_set<uint32_t> readRoots;
+                        const NodeId sArg = listItem(s, 0);
+                        const NodeId mArg = listItem(s, 1);
+                        const SliceDstCheckResult dst =
+                            checkMutSliceOrArrayDstArg(sArg, "Slice.split_at_mut", mutRoots, readRoots);
+                        const TypeId mt =
+                            checkTrackedValueArg(mArg, kUSizeType, "Slice.split_at_mut", mutRoots, readRoots);
+                        checkAssignable(kUSizeType, mt, m_ast.spans[mArg], "'Slice.split_at_mut' mid");
+                        if (dst.diverged || mt == kNeverType) {
+                            setNode(id, kNeverType, TargetKind::SliceSplitAtMut, dst.elemType);
+                            return kNeverType;
+                        }
+                        if (dst.elemType == kErrorType) {
+                            return kErrorType;
+                        }
+                        const TypeId mutTy = m_out.types.internViewSlice(dst.elemType, true);
+                        const TypeId tupTy = m_out.types.internTuple({mutTy, mutTy});
+                        setNode(id, tupTy, TargetKind::SliceSplitAtMut, mutTy);
+                        setNodeBorrowOrigins(
+                            id, collectExprBorrowOrigins(m_ast.a[sArg], /*forceMut=*/true, /*forceImmut=*/false));
+                        setNodeScratchRegion(id, nodeScratchRegion(m_ast.a[sArg]));
+                        return tupTy;
+                    }
+                    if (mname == "copy_within") {
+                        if (c != 4) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'Slice.copy_within' takes 4 arguments: `Slice.copy_within(inout s, "
+                                          "src_start, src_end, dst)`");
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return kUnitType;
+                        }
+                        std::unordered_set<uint32_t> mutRoots;
+                        std::unordered_set<uint32_t> readRoots;
+                        const NodeId sArg = listItem(s, 0);
+                        const NodeId a1 = listItem(s, 1);
+                        const NodeId a2 = listItem(s, 2);
+                        const NodeId a3 = listItem(s, 3);
+                        const SliceDstCheckResult dst =
+                            checkMutSliceOrArrayDstArg(sArg, "Slice.copy_within", mutRoots, readRoots);
+                        if (dst.elemType != kErrorType && !m_out.types.isPlain(dst.elemType)) {
+                            m_diags.error("E_SEMA_NOT_PLAIN", m_ast.spans[sArg],
+                                          "'Slice.copy_within' requires a 'Plain' element type, got '"
+                                              + m_out.types.format(dst.elemType, m_strings) + "'");
+                        }
+                        const TypeId t1 =
+                            checkTrackedValueArg(a1, kUSizeType, "Slice.copy_within", mutRoots, readRoots);
+                        const TypeId t2 =
+                            checkTrackedValueArg(a2, kUSizeType, "Slice.copy_within", mutRoots, readRoots);
+                        const TypeId t3 =
+                            checkTrackedValueArg(a3, kUSizeType, "Slice.copy_within", mutRoots, readRoots);
+                        checkAssignable(kUSizeType, t1, m_ast.spans[a1], "'Slice.copy_within' src_start");
+                        checkAssignable(kUSizeType, t2, m_ast.spans[a2], "'Slice.copy_within' src_end");
+                        checkAssignable(kUSizeType, t3, m_ast.spans[a3], "'Slice.copy_within' dst");
+                        const TypeId res = (dst.diverged || t1 == kNeverType || t2 == kNeverType || t3 == kNeverType)
+                            ? kNeverType
+                            : kUnitType;
+                        setNode(id, res, TargetKind::SliceCopyWithin, dst.elemType);
+                        return res;
+                    }
                 }
 
                 if (qname == "vec") {
@@ -20444,9 +22215,17 @@ private:
                                               + std::string(qname) + "'");
                         }
                         const TypeId res = (srcTy == kNeverType) ? kNeverType : primTarget;
-                        setNode(id, res, (mname == "from") ? TargetKind::BuiltinCastFrom : TargetKind::BuiltinCastTrunc,
-                                primTarget);
+                        if (mname == "trunc" && m_out.types.isFloat(primTarget) && srcTy == primTarget) {
+                            setNode(id, res, TargetKind::FloatRoundOp, primTarget);
+                        } else {
+                            setNode(id, res,
+                                    (mname == "from") ? TargetKind::BuiltinCastFrom : TargetKind::BuiltinCastTrunc,
+                                    primTarget);
+                        }
                         return res;
+                    }
+                    if (isBuiltinNumericCallName(primTarget, mname)) {
+                        return checkExtraNumericBuiltinCall(id, primTarget, qname, mname, s, c);
                     }
                     if ((primTarget == kF32Type && mname == "to_i32_sat")
                         || (primTarget == kF64Type && mname == "to_i64_sat")) {
@@ -21087,6 +22866,9 @@ private:
                     }
                     return kErrorType;
                 }
+                if (m_out.types.kindOf(nt) == TypeKind::Option && (mname == "take" || mname == "replace")) {
+                    return checkOptionBuiltinCall(id, nt, mname, s, c);
+                }
                 if (m_out.types.kindOf(nt) == TypeKind::Option && mname == "Some") {
                     if (c != 1) {
                         m_diags.error("E_SEMA_VARIANT_ARITY", m_ast.spans[id], "'Option.Some' takes 1 argument");
@@ -21423,12 +23205,15 @@ private:
 
         std::unordered_set<uint32_t> readRoots;
         std::unordered_set<uint32_t> mutRoots;
+        std::unordered_set<uint32_t> directMutRoots;
+        std::vector<uint32_t> splitInoutLids;
         if (initialMutRoots != nullptr) {
             mutRoots = *initialMutRoots;
         }
         if (initialReadRoots != nullptr) {
             readRoots = *initialReadRoots;
         }
+        directMutRoots = mutRoots;
         bool anyDiverged = false;
 
         const uint32_t n = std::min(argCount, static_cast<uint32_t>(params.size()));
@@ -21476,27 +23261,51 @@ private:
                                   "cannot take contiguous 'inout' borrow of strided '@layout(std140)' array");
                 }
                 const uint32_t lid = checkMutablePlace(argExpr);
+                const bool lidIsSplit = (lid != 0 && isSplitSliceLocal(lid));
                 std::unordered_set<uint32_t> lidOriginMutLocals;
                 if (lid != 0) {
-                    if (mutRoots.contains(lid) || readRoots.contains(lid)) {
+                    bool lidConflict = directMutRoots.contains(lid) || readRoots.contains(lid);
+                    if (!lidConflict) {
+                        for (uint32_t prevSplit : splitInoutLids) {
+                            if (localsAliasWithSplits(prevSplit, lid)) {
+                                lidConflict = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!lidConflict && !lidIsSplit && mutRoots.contains(lid)) {
+                        lidConflict = true;
+                    }
+                    if (lidConflict) {
                         m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
                                       "conflicting 'inout' borrow of '"
                                           + std::string(m_strings.view(m_out.locals[lid].name)) + "' in the same call");
                     }
                     mutRoots.insert(lid);
+                    if (lidIsSplit) {
+                        splitInoutLids.push_back(lid);
+                    } else {
+                        directMutRoots.insert(lid);
+                    }
                     // If `lid` itself is a borrowed view/slice, mutating it also mutably borrows its owner(s).
                     CallArgTracker lidOrigins{m_out.locals.size(), {}, {}, {}, false};
                     expandTrackedOrigins(lid, /*asMut=*/true, lidOrigins);
                     lidOriginMutLocals = std::move(lidOrigins.mutLocals);
                     for (uint32_t ml : lidOriginMutLocals) {
                         if (ml != lid && !argMutLocals.contains(ml)) {
-                            if (mutRoots.contains(ml) || readRoots.contains(ml)) {
+                            const bool origConflict = lidIsSplit
+                                ? (directMutRoots.contains(ml) || readRoots.contains(ml))
+                                : (mutRoots.contains(ml) || readRoots.contains(ml));
+                            if (origConflict) {
                                 m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
                                               "conflicting mutable borrow of '"
                                                   + std::string(m_strings.view(m_out.locals[ml].name))
                                                   + "' in the same call");
                             }
                             mutRoots.insert(ml);
+                            if (!lidIsSplit) {
+                                directMutRoots.insert(ml);
+                            }
                         }
                     }
                     checkPinnedBorrowConflict(lid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true,
@@ -21514,12 +23323,23 @@ private:
                     }
                 }
                 for (uint32_t ml : argMutLocals) {
+                    if (lidIsSplit && (ml == lid || lidOriginMutLocals.contains(ml))) {
+                        if (directMutRoots.contains(ml) || readRoots.contains(ml)) {
+                            m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
+                                          "conflicting mutable capture or borrow of '"
+                                              + std::string(m_strings.view(m_out.locals[ml].name))
+                                              + "' in the same call");
+                        }
+                        mutRoots.insert(ml);
+                        continue;
+                    }
                     if (mutRoots.contains(ml) || readRoots.contains(ml)) {
                         m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
                                       "conflicting mutable capture or borrow of '"
                                           + std::string(m_strings.view(m_out.locals[ml].name)) + "' in the same call");
                     }
                     mutRoots.insert(ml);
+                    directMutRoots.insert(ml);
                 }
                 for (uint32_t other : argLocals) {
                     if (other == lid || argMutLocals.contains(other) || lidOriginMutLocals.contains(other)) {
@@ -21554,6 +23374,7 @@ private:
                                           + std::string(m_strings.view(m_out.locals[ml].name)) + "' in the same call");
                     }
                     mutRoots.insert(ml);
+                    directMutRoots.insert(ml);
                 }
                 for (uint32_t usedLid : argLocals) {
                     if (argMutLocals.contains(usedLid)) {
@@ -23444,6 +25265,8 @@ private:
             return "int64_t";
         case TypeKind::ISize:
             return "ptrdiff_t";
+        case TypeKind::I128:
+            return "stria_i128";
         case TypeKind::U8:
             return "uint8_t";
         case TypeKind::U16:
@@ -23454,6 +25277,8 @@ private:
             return "uint64_t";
         case TypeKind::USize:
             return "size_t";
+        case TypeKind::U128:
+            return "stria_u128";
         case TypeKind::F32:
             return "float";
         case TypeKind::F64:
@@ -24531,6 +26356,8 @@ private:
             return "int64_t";
         case TypeKind::ISize:
             return "ptrdiff_t";
+        case TypeKind::I128:
+            return "stria_i128";
         case TypeKind::U8:
             return "uint8_t";
         case TypeKind::U16:
@@ -24541,6 +26368,8 @@ private:
             return "uint64_t";
         case TypeKind::USize:
             return "size_t";
+        case TypeKind::U128:
+            return "stria_u128";
         case TypeKind::F32:
             return "float";
         case TypeKind::F64:

@@ -846,3 +846,337 @@ pub fn emit_table_remove(
     x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
     x86_64.bind_label(inout em.cb, done_lbl)
 }
+
+pub fn emit_slice_copy_within_from_slots(
+    inout em: emit_native_model.NativeEmitter,
+    dsl: emit_native_model.SliceSlots,
+    ss_slot: i32,
+    se_slot: i32,
+    ds_slot: i32,
+    esz: u64,
+) needs Alloc {
+    let rt = em.rt
+    let done_lbl = x86_64.new_label(inout em.cb)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, ss_slot) // ss
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, se_slot) // se
+    x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, dsl.len_slot) // len
+    x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+    emit_native_model.emit_jcc_cold_oob(inout em, x86_64.CC_A)
+    x86_64.cmp_rr64(inout em.cb, x86_64.RCX, x86_64.R8)
+    emit_native_model.emit_jcc_cold_oob(inout em, x86_64.CC_A)
+    x86_64.sub_rr64(inout em.cb, x86_64.RCX, x86_64.RAX) // cnt = se - ss
+    x86_64.mov_rm64(inout em.cb, x86_64.R9, x86_64.RBP, ds_slot) // ds
+    x86_64.cmp_rr64(inout em.cb, x86_64.R9, x86_64.R8)
+    emit_native_model.emit_jcc_cold_oob(inout em, x86_64.CC_A)
+    x86_64.sub_rr64(inout em.cb, x86_64.R8, x86_64.R9) // len - ds
+    x86_64.cmp_rr64(inout em.cb, x86_64.RCX, x86_64.R8)
+    emit_native_model.emit_jcc_cold_oob(inout em, x86_64.CC_A)
+    x86_64.test_rr64(inout em.cb, x86_64.RCX, x86_64.RCX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, done_lbl)
+    if esz != 1u64 {
+        x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(esz))
+        x86_64.imul_rri64(inout em.cb, x86_64.R9, x86_64.R9, i32.trunc(esz))
+        x86_64.imul_rri64(inout em.cb, x86_64.RCX, x86_64.RCX, i32.trunc(esz))
+    }
+    x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, dsl.ptr_slot)
+    x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RSI)
+    x86_64.add_rr64(inout em.cb, x86_64.RDI, x86_64.R9)
+    x86_64.add_rr64(inout em.cb, x86_64.RSI, x86_64.RAX)
+    x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RCX)
+    x86_64.call_label(inout em.cb, rt.memmove)
+    x86_64.bind_label(inout em.cb, done_lbl)
+}
+
+pub fn emit_vec_insert_from_slots(
+    inout em: emit_native_model.NativeEmitter,
+    in sr: sema.SemaResult,
+    et: u32,
+    esz: u64,
+    vp_slot: i32,
+    idx_slot: i32,
+    val_slot: i32,
+) needs Alloc {
+    let rt = em.rt
+    let _ = Vec.len(sr.types.kinds)
+    let _ = et
+    x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, vp_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RDI, 8) // len
+    x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+    emit_native_model.emit_jcc_cold_oob(inout em, x86_64.CC_A)
+    x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RCX, 1)
+    x86_64.mov_ri64(inout em.cb, x86_64.RDX, esz)
+    emit_native_model.call_label_preserving_xmm(inout em, rt.vec_reserve)
+    // Reload v, idx, len.
+    x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, vp_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.R8, 8) // old len
+    let skip_shift = x86_64.new_label(inout em.cb)
+    x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_AE, skip_shift)
+    x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RCX)
+    x86_64.sub_rr64(inout em.cb, x86_64.RDX, x86_64.RAX) // count = len - idx
+    if esz != 1u64 {
+        x86_64.imul_rri64(inout em.cb, x86_64.RDX, x86_64.RDX, i32.trunc(esz))
+        x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(esz))
+    }
+    x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.R8, 0)
+    x86_64.add_rr64(inout em.cb, x86_64.RSI, x86_64.RAX)
+    x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RSI, i32.trunc(esz))
+    x86_64.call_label(inout em.cb, rt.memmove)
+    x86_64.bind_label(inout em.cb, skip_shift)
+    x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, vp_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
+    if esz != 1u64 { x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(esz)) }
+    x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.R8, 0)
+    x86_64.add_rr64(inout em.cb, x86_64.RDI, x86_64.RAX)
+    x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, val_slot)
+    emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, esz)
+    x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, vp_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.R8, 8)
+    x86_64.add_ri64(inout em.cb, x86_64.RCX, 1)
+    x86_64.mov_mr64(inout em.cb, x86_64.R8, 8, x86_64.RCX)
+}
+
+pub fn emit_vec_remove_from_slots(
+    inout em: emit_native_model.NativeEmitter,
+    in sr: sema.SemaResult,
+    et: u32,
+    esz: u64,
+    is_swap: bool,
+    vp_slot: i32,
+    idx_slot: i32,
+) needs Alloc {
+    let rt = em.rt
+    let out_slot = emit_native_model.alloc_slot(inout em, esz, emit_native_model.type_align(sr.types, et))
+    x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, vp_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.R8, 8) // len
+    x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+    emit_native_model.emit_jcc_cold_oob(inout em, x86_64.CC_AE)
+    // Copy element at idx into out_slot.
+    x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RAX)
+    if esz != 1u64 { x86_64.imul_rri64(inout em.cb, x86_64.RDX, x86_64.RDX, i32.trunc(esz)) }
+    x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.R8, 0)
+    x86_64.add_rr64(inout em.cb, x86_64.RSI, x86_64.RDX)
+    x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot)
+    emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, esz)
+    // Decrement len.
+    x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, vp_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.R8, 8)
+    x86_64.sub_ri64(inout em.cb, x86_64.RCX, 1)
+    x86_64.mov_mr64(inout em.cb, x86_64.R8, 8, x86_64.RCX)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
+    let skip_move = x86_64.new_label(inout em.cb)
+    x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_AE, skip_move)
+    if is_swap {
+        if esz != 1u64 {
+            x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(esz))
+            x86_64.imul_rri64(inout em.cb, x86_64.RCX, x86_64.RCX, i32.trunc(esz))
+        }
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.R8, 0)
+        x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.RDI)
+        x86_64.add_rr64(inout em.cb, x86_64.RDI, x86_64.RAX)
+        x86_64.add_rr64(inout em.cb, x86_64.RSI, x86_64.RCX)
+        emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, esz)
+    } else {
+        x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RCX)
+        x86_64.sub_rr64(inout em.cb, x86_64.RDX, x86_64.RAX) // new_len - idx
+        if esz != 1u64 {
+            x86_64.imul_rri64(inout em.cb, x86_64.RDX, x86_64.RDX, i32.trunc(esz))
+            x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(esz))
+        }
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.R8, 0)
+        x86_64.add_rr64(inout em.cb, x86_64.RDI, x86_64.RAX)
+        x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RDI, i32.trunc(esz))
+        x86_64.call_label(inout em.cb, rt.memmove)
+    }
+    x86_64.bind_label(inout em.cb, skip_move)
+    x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, out_slot)
+    emit_native_model.emit_load_from_addr(inout em, sr.types, et, x86_64.RAX)
+}
+
+pub fn emit_vec_truncate_from_slots(
+    inout em: emit_native_model.NativeEmitter,
+    in sr: sema.SemaResult,
+    elem_ty: u32,
+    esz: u64,
+    vp_slot: i32,
+    nlen_slot: i32,
+) needs Alloc {
+    let done_lbl = x86_64.new_label(inout em.cb)
+    x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, vp_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, nlen_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RDI, 8) // old_len
+    x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_AE, done_lbl)
+    if types.needs_drop(sr.types, elem_ty) {
+        let idx_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let tmp_slot = emit_native_model.alloc_slot(inout em, esz, emit_native_model.type_align(sr.types, elem_ty))
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, x86_64.RCX) // i = old_len
+        let lp = x86_64.new_label(inout em.cb)
+        let dn = x86_64.new_label(inout em.cb)
+        x86_64.bind_label(inout em.cb, lp)
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
+        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, nlen_slot)
+        x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_BE, dn)
+        x86_64.sub_ri64(inout em.cb, x86_64.RAX, 1)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, x86_64.RAX)
+        if esz != 1u64 { x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(esz)) }
+        x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, vp_slot)
+        x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RDX, 0)
+        x86_64.add_rr64(inout em.cb, x86_64.RSI, x86_64.RAX)
+        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, tmp_slot)
+        emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, esz)
+        emit_native_data.emit_drop_at_slot(inout em, sr, elem_ty, tmp_slot)
+        x86_64.jmp_label(inout em.cb, lp)
+        x86_64.bind_label(inout em.cb, dn)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, vp_slot)
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, nlen_slot)
+    }
+    x86_64.mov_mr64(inout em.cb, x86_64.RDI, 8, x86_64.RAX)
+    x86_64.bind_label(inout em.cb, done_lbl)
+}
+
+pub fn emit_vec_try_push_from_slots(
+    inout em: emit_native_model.NativeEmitter,
+    in sr: sema.SemaResult,
+    elem_ty: u32,
+    esz: u64,
+    vp_slot: i32,
+    val_slot: i32,
+) needs Alloc {
+    let rt = em.rt
+    let has_cap = x86_64.new_label(inout em.cb)
+    let fail_lbl = x86_64.new_label(inout em.cb)
+    let done_lbl = x86_64.new_label(inout em.cb)
+    x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, vp_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RDI, 8) // len
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RDI, 16) // cap
+    x86_64.cmp_rr64(inout em.cb, x86_64.RSI, x86_64.RCX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_B, has_cap)
+    x86_64.add_ri64(inout em.cb, x86_64.RSI, 1)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_B, fail_lbl)
+    x86_64.mov_ri64(inout em.cb, x86_64.RDX, esz)
+    emit_native_model.call_label_preserving_xmm(inout em, rt.vec_try_reserve)
+    x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, fail_lbl)
+    x86_64.bind_label(inout em.cb, has_cap)
+    x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, vp_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.R8, 8) // len
+    x86_64.lea_rm64(inout em.cb, x86_64.RDX, x86_64.RCX, 1)
+    x86_64.mov_mr64(inout em.cb, x86_64.R8, 8, x86_64.RDX)
+    if esz != 1u64 { x86_64.imul_rri64(inout em.cb, x86_64.RCX, x86_64.RCX, i32.trunc(esz)) }
+    x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.R8, 0)
+    x86_64.add_rr64(inout em.cb, x86_64.RDI, x86_64.RCX)
+    x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, val_slot)
+    emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, esz)
+    x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
+    x86_64.jmp_label(inout em.cb, done_lbl)
+    x86_64.bind_label(inout em.cb, fail_lbl)
+    if types.needs_drop(sr.types, elem_ty) {
+        emit_native_data.emit_drop_at_slot(inout em, sr, elem_ty, val_slot)
+    }
+    x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.bind_label(inout em.cb, done_lbl)
+}
+
+pub fn emit_vec_retain_from_slots(
+    inout em: emit_native_model.NativeEmitter,
+    in sr: sema.SemaResult,
+    elem_ty: u32,
+    esz: u64,
+    vp_slot: i32,
+    clos_slot: i32,
+    pred_by_ptr: bool,
+) needs Alloc {
+    let w_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+    let r_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+    let tmp_slot = if types.needs_drop(sr.types, elem_ty) {
+        emit_native_model.alloc_slot(inout em, esz, emit_native_model.type_align(sr.types, elem_ty))
+    } else {
+        0
+    }
+    x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, w_slot, x86_64.RAX)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, r_slot, x86_64.RAX)
+    let lp = x86_64.new_label(inout em.cb)
+    let dn = x86_64.new_label(inout em.cb)
+    let drop_el = x86_64.new_label(inout em.cb)
+    let next_it = x86_64.new_label(inout em.cb)
+    let no_copy = x86_64.new_label(inout em.cb)
+    x86_64.bind_label(inout em.cb, lp)
+    x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, vp_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, r_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.R8, 8) // len
+    x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_AE, dn)
+    // Compute &v->data[r] in RSI.
+    if esz != 1u64 { x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(esz)) }
+    x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.R8, 0)
+    x86_64.add_rr64(inout em.cb, x86_64.RSI, x86_64.RAX)
+    // Pass arg to closure predicate.
+    emit_native_model.emit_save_call_xmm(inout em)
+    if pred_by_ptr or emit_native_model.is_aggregate(sr.types, elem_ty) {
+        x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RSI)
+    } else if emit_native_model.is_scalar_float(sr.types, elem_ty) {
+        if types.kind_of(sr.types, elem_ty) == types.TK_F32 {
+            x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RSI, 0)
+        } else {
+            x86_64.movsd_xm(inout em.cb, x86_64.XMM0, x86_64.RSI, 0)
+        }
+    } else if emit_native_model.is_simd_128(sr.types, elem_ty) {
+        x86_64.movdqu_xm(inout em.cb, x86_64.XMM0, x86_64.RSI, 0)
+    } else if !emit_native_model.is_unit_or_never(sr.types, elem_ty) {
+        emit_native_model.emit_load_from_addr(inout em, sr.types, elem_ty, x86_64.RSI)
+        x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RAX)
+    }
+    x86_64.mov_rm64(inout em.cb, x86_64.R11, x86_64.RBP, clos_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, clos_slot + 8)
+    x86_64.call_r(inout em.cb, x86_64.R11)
+    emit_native_model.emit_restore_call_xmm(inout em)
+    x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, drop_el)
+    // Keep: if w != r, move data[r] -> data[w].
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, w_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, r_slot)
+    x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, no_copy)
+    x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, vp_slot)
+    if esz != 1u64 {
+        x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(esz))
+        x86_64.imul_rri64(inout em.cb, x86_64.RCX, x86_64.RCX, i32.trunc(esz))
+    }
+    x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.R8, 0)
+    x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.RDI)
+    x86_64.add_rr64(inout em.cb, x86_64.RDI, x86_64.RAX)
+    x86_64.add_rr64(inout em.cb, x86_64.RSI, x86_64.RCX)
+    emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, esz)
+    x86_64.bind_label(inout em.cb, no_copy)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, w_slot)
+    x86_64.add_ri64(inout em.cb, x86_64.RAX, 1)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, w_slot, x86_64.RAX)
+    x86_64.jmp_label(inout em.cb, next_it)
+    x86_64.bind_label(inout em.cb, drop_el)
+    if types.needs_drop(sr.types, elem_ty) {
+        x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, vp_slot)
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, r_slot)
+        if esz != 1u64 { x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(esz)) }
+        x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.R8, 0)
+        x86_64.add_rr64(inout em.cb, x86_64.RSI, x86_64.RAX)
+        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, tmp_slot)
+        emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, esz)
+        emit_native_data.emit_drop_at_slot(inout em, sr, elem_ty, tmp_slot)
+    }
+    x86_64.bind_label(inout em.cb, next_it)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, r_slot)
+    x86_64.add_ri64(inout em.cb, x86_64.RAX, 1)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, r_slot, x86_64.RAX)
+    x86_64.jmp_label(inout em.cb, lp)
+    x86_64.bind_label(inout em.cb, dn)
+    x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, vp_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, w_slot)
+    x86_64.mov_mr64(inout em.cb, x86_64.R8, 8, x86_64.RAX)
+}

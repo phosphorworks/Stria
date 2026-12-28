@@ -166,6 +166,43 @@ fn parse_unsigned_magnitude(raw: Str) -> Option[u64] needs Alloc {
     Option.[u64].Some(acc)
 }
 
+pub fn parse_u128_magnitude(raw: Str) -> (bool, u64, u64) needs Alloc {
+    let num = strip_numeric_literal(raw)
+    let s = String.as_str(num)
+    let n = Slice.len(s)
+    if n == 0usize { return (false, 0u64, 0u64) }
+    var base: u64 = 10u64
+    var start: usize = 0usize
+    if (n >= 2usize) and (s[0usize] == 48u8) and ((s[1usize] == 120u8) or (s[1usize] == 88u8)) {
+        base = 16u64
+        start = 2usize
+    } else if (n >= 2usize) and (s[0usize] == 48u8) and ((s[1usize] == 98u8) or (s[1usize] == 66u8)) {
+        base = 2u64
+        start = 2usize
+    }
+    if start >= n { return (false, 0u64, 0u64) }
+    var hi: u64 = 0u64
+    var lo: u64 = 0u64
+    for i in start..n {
+        let dv = hex_digit_val(s[i])
+        if (dv < 0) or (u64.from(dv) >= base) {
+            return (false, 0u64, 0u64)
+        }
+        let d = u64.from(dv)
+        let lo_l = lo & 4294967295u64
+        let lo_h = lo >> 32u64
+        let p0 = (lo_l * base) + d
+        let p1 = (lo_h * base) + (p0 >> 32u64)
+        let carry = p1 >> 32u64
+        if hi > ((18446744073709551615u64 - carry) / base) {
+            return (false, 0u64, 0u64)
+        }
+        hi = (hi * base) + carry
+        lo = (p0 & 4294967295u64) | ((p1 & 4294967295u64) << 32u64)
+    }
+    (true, hi, lo)
+}
+
 fn unquote_string_lit(raw: Str) -> Option[String] needs Alloc {
     let n = Slice.len(raw)
     if (n >= 3usize) and (raw[0usize] == 114u8) {
@@ -321,11 +358,13 @@ pub fn type_short_tag(k: u8) -> Str {
     if k == types.TK_I16 { return "i16" }
     if k == types.TK_I32 { return "i32" }
     if k == types.TK_I64 { return "i64" }
+    if k == types.TK_I128 { return "i128" }
     if k == types.TK_ISIZE { return "isize" }
     if k == types.TK_U8 { return "u8" }
     if k == types.TK_U16 { return "u16" }
     if k == types.TK_U32 { return "u32" }
     if k == types.TK_U64 { return "u64" }
+    if k == types.TK_U128 { return "u128" }
     if k == types.TK_USIZE { return "usize" }
     if k == types.TK_F32 { return "f32" }
     if k == types.TK_F64 { return "f64" }
@@ -336,6 +375,7 @@ pub fn unsigned_c_type_for_int_kind(k: u8) -> Str {
     if (k == types.TK_I8) or (k == types.TK_U8) { return "uint8_t" }
     if (k == types.TK_I16) or (k == types.TK_U16) { return "uint16_t" }
     if (k == types.TK_I32) or (k == types.TK_U32) { return "uint32_t" }
+    if (k == types.TK_I128) or (k == types.TK_U128) { return "stria_u128" }
     "uint64_t"
 }
 
@@ -343,6 +383,7 @@ pub fn signed_min_macro_for_kind(k: u8) -> Str {
     if k == types.TK_I8 { return "INT8_MIN" }
     if k == types.TK_I16 { return "INT16_MIN" }
     if k == types.TK_I32 { return "INT32_MIN" }
+    if k == types.TK_I128 { return "STRIA_I128_MIN" }
     if k == types.TK_ISIZE { return "PTRDIFF_MIN" }
     "INT64_MIN"
 }
@@ -351,6 +392,7 @@ pub fn signed_max_macro_for_kind(k: u8) -> Str {
     if k == types.TK_I8 { return "INT8_MAX" }
     if k == types.TK_I16 { return "INT16_MAX" }
     if k == types.TK_I32 { return "INT32_MAX" }
+    if k == types.TK_I128 { return "STRIA_I128_MAX" }
     if k == types.TK_ISIZE { return "PTRDIFF_MAX" }
     "INT64_MAX"
 }
@@ -359,8 +401,66 @@ pub fn unsigned_max_macro_for_kind(k: u8) -> Str {
     if k == types.TK_U8 { return "UINT8_MAX" }
     if k == types.TK_U16 { return "UINT16_MAX" }
     if k == types.TK_U32 { return "UINT32_MAX" }
+    if k == types.TK_U128 { return "STRIA_U128_MAX" }
     if k == types.TK_USIZE { return "SIZE_MAX" }
     "UINT64_MAX"
+}
+
+pub fn emit_numeric_const_expr(in tp: types.TypePool, prim_ty: u32, cname: Str) -> String needs Alloc {
+    let k = types.kind_of(tp, prim_ty)
+    if cname == "BITS" {
+        if (k == types.TK_I8) or (k == types.TK_U8) { return String.from_str("((uint32_t)8u)") }
+        if (k == types.TK_I16) or (k == types.TK_U16) { return String.from_str("((uint32_t)16u)") }
+        if (k == types.TK_I32) or (k == types.TK_U32) or (k == types.TK_F32) { return String.from_str("((uint32_t)32u)") }
+        if (k == types.TK_I64) or (k == types.TK_U64) or (k == types.TK_F64) { return String.from_str("((uint32_t)64u)") }
+        if (k == types.TK_ISIZE) or (k == types.TK_USIZE) { return String.from_str("((uint32_t)(sizeof(size_t) * 8u))") }
+        if (k == types.TK_I128) or (k == types.TK_U128) { return String.from_str("((uint32_t)128u)") }
+    }
+    if cname == "MIN" {
+        if k == types.TK_I8 { return String.from_str("((int8_t)INT8_MIN)") }
+        if k == types.TK_I16 { return String.from_str("((int16_t)INT16_MIN)") }
+        if k == types.TK_I32 { return String.from_str("((int32_t)INT32_MIN)") }
+        if k == types.TK_I64 { return String.from_str("((int64_t)INT64_MIN)") }
+        if k == types.TK_ISIZE { return String.from_str("((ptrdiff_t)PTRDIFF_MIN)") }
+        if k == types.TK_I128 { return String.from_str("STRIA_I128_MIN") }
+        if k == types.TK_U8 { return String.from_str("((uint8_t)0u)") }
+        if k == types.TK_U16 { return String.from_str("((uint16_t)0u)") }
+        if k == types.TK_U32 { return String.from_str("((uint32_t)0u)") }
+        if k == types.TK_U64 { return String.from_str("((uint64_t)0ULL)") }
+        if k == types.TK_USIZE { return String.from_str("((size_t)0u)") }
+        if k == types.TK_U128 { return String.from_str("((stria_u128)0u)") }
+        if k == types.TK_F32 { return String.from_str("((float)(-FLT_MAX))") }
+        if k == types.TK_F64 { return String.from_str("((double)(-DBL_MAX))") }
+    }
+    if cname == "MAX" {
+        if k == types.TK_I8 { return String.from_str("((int8_t)INT8_MAX)") }
+        if k == types.TK_I16 { return String.from_str("((int16_t)INT16_MAX)") }
+        if k == types.TK_I32 { return String.from_str("((int32_t)INT32_MAX)") }
+        if k == types.TK_I64 { return String.from_str("((int64_t)INT64_MAX)") }
+        if k == types.TK_ISIZE { return String.from_str("((ptrdiff_t)PTRDIFF_MAX)") }
+        if k == types.TK_I128 { return String.from_str("STRIA_I128_MAX") }
+        if k == types.TK_U8 { return String.from_str("((uint8_t)UINT8_MAX)") }
+        if k == types.TK_U16 { return String.from_str("((uint16_t)UINT16_MAX)") }
+        if k == types.TK_U32 { return String.from_str("((uint32_t)UINT32_MAX)") }
+        if k == types.TK_U64 { return String.from_str("((uint64_t)UINT64_MAX)") }
+        if k == types.TK_USIZE { return String.from_str("((size_t)SIZE_MAX)") }
+        if k == types.TK_U128 { return String.from_str("STRIA_U128_MAX") }
+        if k == types.TK_F32 { return String.from_str("((float)FLT_MAX)") }
+        if k == types.TK_F64 { return String.from_str("((double)DBL_MAX)") }
+    }
+    if cname == "INFINITY" {
+        return String.from_str(if k == types.TK_F32 { "((float)INFINITY)" } else { "((double)INFINITY)" })
+    }
+    if cname == "NEG_INFINITY" {
+        return String.from_str(if k == types.TK_F32 { "((float)(-INFINITY))" } else { "((double)(-INFINITY))" })
+    }
+    if cname == "NAN" {
+        return String.from_str(if k == types.TK_F32 { "((float)NAN)" } else { "((double)NAN)" })
+    }
+    if cname == "EPSILON" {
+        return String.from_str(if k == types.TK_F32 { "((float)FLT_EPSILON)" } else { "((double)DBL_EPSILON)" })
+    }
+    String.from_str("0")
 }
 
 pub fn elem_bits_for_simd_kind(k: u8) -> u32 {
@@ -853,11 +953,13 @@ pub fn c_type(in tp: types.TypePool, in strings: intern.StringInterner, tid: u32
     if k == types.TK_I16 { return String.from_str("int16_t") }
     if k == types.TK_I32 { return String.from_str("int32_t") }
     if k == types.TK_I64 { return String.from_str("int64_t") }
+    if k == types.TK_I128 { return String.from_str("stria_i128") }
     if k == types.TK_ISIZE { return String.from_str("ptrdiff_t") }
     if k == types.TK_U8 { return String.from_str("uint8_t") }
     if k == types.TK_U16 { return String.from_str("uint16_t") }
     if k == types.TK_U32 { return String.from_str("uint32_t") }
     if k == types.TK_U64 { return String.from_str("uint64_t") }
+    if k == types.TK_U128 { return String.from_str("stria_u128") }
     if k == types.TK_USIZE { return String.from_str("size_t") }
     if k == types.TK_F32 { return String.from_str("float") }
     if k == types.TK_F64 { return String.from_str("double") }
@@ -1401,6 +1503,16 @@ pub fn emit_literal(in pool: ast.AstPool, in sr: sema.SemaResult, in strings: in
     if tk == token.TOK_INT_LIT {
         let num = strip_numeric_literal(raw)
         let ct = c_type(sr.types, strings, ty)
+        let k = types.kind_of(sr.types, ty)
+        if (k == types.TK_I128) or (k == types.TK_U128) {
+            let p128 = parse_u128_magnitude(raw)
+            if p128.0 {
+                if p128.1 == 0u64 {
+                    return String.fmt("(({}){}ULL)", String.as_str(ct), p128.2)
+                }
+                return String.fmt("(({})((((stria_u128){}ULL) << 64) | (stria_u128){}ULL))", String.as_str(ct), p128.1, p128.2)
+            }
+        }
         if types.is_bit_uint(sr.types, ty) {
             let bits = types.bit_uint_bits(sr.types, ty)
             let mask = if bits < 64u8 { (1u64 << u64.from(bits)) - 1u64 } else { 18446744073709551615u64 }
@@ -1425,6 +1537,18 @@ pub fn emit_literal(in pool: ast.AstPool, in sr: sema.SemaResult, in strings: in
 
 pub fn emit_signed_neg_int_literal(in tp: types.TypePool, in strings: intern.StringInterner, raw: Str, ty: u32) -> String needs Alloc {
     let k = types.kind_of(tp, ty)
+    if k == types.TK_I128 {
+        let p128 = parse_u128_magnitude(raw)
+        if p128.0 {
+            if (p128.1 == 9223372036854775808u64) and (p128.2 == 0u64) {
+                return String.from_str("STRIA_I128_MIN")
+            }
+            if p128.1 == 0u64 {
+                return String.fmt("((stria_i128)(-(stria_i128){}ULL))", p128.2)
+            }
+            return String.fmt("(-(stria_i128)((((stria_u128){}ULL) << 64) | (stria_u128){}ULL))", p128.1, p128.2)
+        }
+    }
     match parse_unsigned_magnitude(raw) {
         .Some(mag) => {
             if (k == types.TK_I8) and (mag == 128u64) { return String.from_str("INT8_MIN") }
@@ -1471,13 +1595,21 @@ fn emit_const_expr(
         }
         return emit_literal(pool, sr, strings, id, ty)
     }
+    if (k == ast.NODE_FIELD_EXPR) and (node_tk(sr, id) == sema.TGT_NUMERIC_CONST) {
+        return emit_numeric_const_expr(sr.types, node_tgt(sr, id), intern.get(strings, pool.names[idx]))
+    }
     if ((k == ast.NODE_IDENT_EXPR) or (k == ast.NODE_FIELD_EXPR)) and (node_tk(sr, id) == sema.TGT_CONST) {
         let target_cid = usize.from(node_tgt(sr, id))
+        let init_node = pool.b[usize.from(sr.consts[target_cid].decl_node)]
+        if (init_node != ast.INVALID_NODE) and (pool.kinds[usize.from(init_node)] == ast.NODE_FIELD_EXPR) and
+            (node_tk(sr, init_node) == sema.TGT_NUMERIC_CONST) {
+            return emit_numeric_const_expr(sr.types, node_tgt(sr, init_node), intern.get(strings, pool.names[usize.from(init_node)]))
+        }
         let vid = sr.consts[target_cid].val_idx
         if (usize.from(vid) < Vec.len(sr.const_vals)) and (sr.const_vals[usize.from(vid)].kind != sema.CV_INVALID) {
             return format_folded_const(sr, strings, vid, sr.consts[target_cid].ty)
         }
-        return emit_const_expr(pool, sr, strings, pool.b[usize.from(sr.consts[target_cid].decl_node)])
+        return emit_const_expr(pool, sr, strings, init_node)
     }
     if (k == ast.NODE_IDENT_EXPR) and (node_tk(sr, id) == sema.TGT_CONST_PARAM) {
         let val = sr.const_param_values[usize.from(node_tgt(sr, id))]
@@ -1563,13 +1695,16 @@ pub fn emit_consts(inout em: Emitter, in pool: ast.AstPool, in sr: sema.SemaResu
         let cty = sr.consts[cid].ty
         let cty_s = c_type(sr.types, strings, cty)
         let vid = sr.consts[cid].val_idx
-        let has_folded = (usize.from(vid) < Vec.len(sr.const_vals)) and (sr.const_vals[usize.from(vid)].kind != sema.CV_INVALID)
-        if has_folded {
+        let init_node = if !sr.consts[cid].is_synthetic { pool.b[usize.from(sr.consts[cid].decl_node)] } else { ast.INVALID_NODE }
+        if (init_node != ast.INVALID_NODE) and (pool.kinds[usize.from(init_node)] == ast.NODE_FIELD_EXPR) and
+            (node_tk(sr, init_node) == sema.TGT_NUMERIC_CONST) {
+            let fv = emit_numeric_const_expr(sr.types, node_tgt(sr, init_node), intern.get(strings, pool.names[usize.from(init_node)]))
+            push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static const {} {} = {};\n", String.as_str(cty_s), String.as_str(cname), String.as_str(fv)))
+        } else if (usize.from(vid) < Vec.len(sr.const_vals)) and (sr.const_vals[usize.from(vid)].kind != sema.CV_INVALID) {
             let fv = format_folded_const(sr, strings, vid, cty)
             push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static const {} {} = {};\n", String.as_str(cty_s), String.as_str(cname), String.as_str(fv)))
         } else if !sr.consts[cid].is_synthetic {
-            let init = pool.b[usize.from(sr.consts[cid].decl_node)]
-            let fv = emit_const_expr(pool, sr, strings, init)
+            let fv = emit_const_expr(pool, sr, strings, init_node)
             push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static const {} {} = {};\n", String.as_str(cty_s), String.as_str(cname), String.as_str(fv)))
         }
     }
@@ -1821,7 +1956,7 @@ pub fn is_place_expr(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, allo
         }
         if k == ast.NODE_FIELD_EXPR {
             if tk == sema.TGT_CONST { return allow_const }
-            if (tk == sema.TGT_OPTION_NONE) or (tk == sema.TGT_ENUM_VARIANT) or (tk == sema.TGT_TABLE_COL_FIELD) or (tk == sema.TGT_ID_NULL) or (tk == sema.TGT_FN_VALUE) {
+            if (tk == sema.TGT_OPTION_NONE) or (tk == sema.TGT_ENUM_VARIANT) or (tk == sema.TGT_TABLE_COL_FIELD) or (tk == sema.TGT_ID_NULL) or (tk == sema.TGT_FN_VALUE) or (tk == sema.TGT_NUMERIC_CONST) {
                 return false
             }
             cur = pool.a[usize.from(cur)]

@@ -83,8 +83,9 @@ inline bool isStackPromoInit(TargetKind tk)
 inline bool isSafeReadOnlyContainerCall(TargetKind tk)
 {
     return tk == TargetKind::VecLen || tk == TargetKind::VecCapacity || tk == TargetKind::VecIsEmpty
-        || tk == TargetKind::VecAsSlice || tk == TargetKind::StringLen || tk == TargetKind::StringIsEmpty
-        || tk == TargetKind::StringAsStr || tk == TargetKind::StringAsBytes;
+        || tk == TargetKind::VecAsSlice || tk == TargetKind::VecFirst || tk == TargetKind::VecLast
+        || tk == TargetKind::VecGet || tk == TargetKind::StringLen || tk == TargetKind::StringCapacity
+        || tk == TargetKind::StringIsEmpty || tk == TargetKind::StringAsStr || tk == TargetKind::StringAsBytes;
 }
 
 inline bool isSafeMutatingContainerCall(TargetKind tk)
