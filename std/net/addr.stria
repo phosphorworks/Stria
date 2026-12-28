@@ -3,7 +3,56 @@
 
 module std/net/addr
 
+// Portable IPv4, IPv6 (RFC 4291 and RFC 5952), and dual-stack socket address types.
+
+import std/mem as mem
 import std/traits as traits
+
+// Classifies failures when parsing an IP or socket address string.
+@flat
+pub enum AddrParseError {
+    Empty,
+    InvalidIpv4,
+    InvalidIpv6,
+    InvalidPort,
+    InvalidSocketAddr,
+}
+
+impl traits.Eq for AddrParseError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Empty => match b { .Empty => true, _ => false },
+            .InvalidIpv4 => match b { .InvalidIpv4 => true, _ => false },
+            .InvalidIpv6 => match b { .InvalidIpv6 => true, _ => false },
+            .InvalidPort => match b { .InvalidPort => true, _ => false },
+            .InvalidSocketAddr => match b { .InvalidSocketAddr => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for AddrParseError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Empty => String.push_str(inout out, "empty address"),
+            .InvalidIpv4 => String.push_str(inout out, "invalid IPv4 address"),
+            .InvalidIpv6 => String.push_str(inout out, "invalid IPv6 address"),
+            .InvalidPort => String.push_str(inout out, "invalid port number"),
+            .InvalidSocketAddr => String.push_str(inout out, "invalid socket address"),
+        }
+    }
+}
+
+impl traits.Debug for AddrParseError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Empty => String.push_str(inout out, "AddrParseError.Empty"),
+            .InvalidIpv4 => String.push_str(inout out, "AddrParseError.InvalidIpv4"),
+            .InvalidIpv6 => String.push_str(inout out, "AddrParseError.InvalidIpv6"),
+            .InvalidPort => String.push_str(inout out, "AddrParseError.InvalidPort"),
+            .InvalidSocketAddr => String.push_str(inout out, "AddrParseError.InvalidSocketAddr"),
+        }
+    }
+}
 
 @flat
 pub struct IpV4 {
@@ -13,10 +62,83 @@ pub struct IpV4 {
     d: u8,
 }
 
+pub type Ipv4Addr = IpV4
+
+@flat
+pub struct Ipv6Addr {
+    octets: [u8; 16],
+}
+
+pub type IpV6 = Ipv6Addr
+
+@flat
+pub enum IpAddr {
+    V4(IpV4),
+    V6(Ipv6Addr),
+}
+
 @flat
 pub struct SocketAddrV4 {
     ip: IpV4,
     port: u16,
+}
+
+@flat
+pub struct SocketAddrV6 {
+    ip: Ipv6Addr,
+    port: u16,
+    flowinfo: u32,
+    scope_id: u32,
+}
+
+@flat
+pub enum SocketAddr {
+    V4(SocketAddrV4),
+    V6(SocketAddrV6),
+}
+
+pub const IPV4_LOCALHOST: IpV4 = IpV4.{ a: 127u8, b: 0u8, c: 0u8, d: 1u8 }
+pub const IPV4_UNSPECIFIED: IpV4 = IpV4.{ a: 0u8, b: 0u8, c: 0u8, d: 0u8 }
+pub const IPV6_LOCALHOST: Ipv6Addr = Ipv6Addr.{
+    octets: [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+    ],
+}
+pub const IPV6_UNSPECIFIED: Ipv6Addr = Ipv6Addr.{
+    octets: [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ],
+}
+
+fn push_byte_addr(inout out: String, b: u8) needs Alloc {
+    var one: [u8; 1] = [b]
+    String.push_str(inout out, Slice.as_view(one))
+}
+
+fn push_u16_lower_hex(inout out: String, v: u16) needs Alloc {
+    let hex: Str = "0123456789abcdef"
+    if v == 0u16 {
+        push_byte_addr(inout out, '0')
+        return
+    }
+    var buf: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    var len: usize = 0usize
+    var cur = v
+    loop {
+        if cur == 0u16 {
+            break
+        }
+        buf[len] = hex[usize.from(cur & 0x0Fu16)]
+        len = len + 1usize
+        cur = cur >> 4u16
+    }
+    var rev: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    for i in 0usize..len {
+        rev[i] = buf[(len - 1usize) - i]
+    }
+    String.push_str(inout out, Slice.sub(Slice.as_view(rev), 0usize, len))
 }
 
 fn parse_u32_decimal_range(s: Str, start: usize, end: usize, max_val: u32) -> Option[u32] {
@@ -44,10 +166,55 @@ fn parse_u32_decimal_range(s: Str, start: usize, end: usize, max_val: u32) -> Op
     Option.[u32].Some(acc)
 }
 
+fn hex_nibble(ch: u8) -> Option[u16] {
+    if (ch >= '0') and (ch <= '9') {
+        return Option.[u16].Some(u16.from(ch - '0'))
+    }
+    if (ch >= 'a') and (ch <= 'f') {
+        return Option.[u16].Some(u16.from((ch - 'a') + 10u8))
+    }
+    if (ch >= 'A') and (ch <= 'F') {
+        return Option.[u16].Some(u16.from((ch - 'A') + 10u8))
+    }
+    Option.[u16].None
+}
+
+fn parse_hextet(s: Str, start: usize, end: usize) -> Option[u16] {
+    if start >= end {
+        return Option.[u16].None
+    }
+    let len = end - start
+    if len > 4usize {
+        return Option.[u16].None
+    }
+    var acc: u16 = 0u16
+    for i in start..end {
+        match hex_nibble(s[i]) {
+            .Some(d) => {
+                acc = (acc << 4u16) | d
+            }
+            .None => {
+                return Option.[u16].None
+            }
+        }
+    }
+    Option.[u16].Some(acc)
+}
+
 impl IpV4 {
     // Constructs an IPv4 address from four octets.
     pub fn new(a: u8, b: u8, c: u8, d: u8) -> Self {
         Self.{ a: a, b: b, c: c, d: d }
+    }
+
+    // Constructs an IPv4 address from a four-byte array.
+    pub fn from_octets(o: [u8; 4]) -> Self {
+        Self.{ a: o[0usize], b: o[1usize], c: o[2usize], d: o[3usize] }
+    }
+
+    // Returns the four octets of ip in network byte order.
+    pub fn octets(ip: Self) -> [u8; 4] {
+        [ip.a, ip.b, ip.c, ip.d]
     }
 
     // Returns the IPv4 loopback address 127.0.0.1.
@@ -58,6 +225,42 @@ impl IpV4 {
     // Returns the unspecified IPv4 address 0.0.0.0.
     pub fn unspecified() -> Self {
         Self.{ a: 0u8, b: 0u8, c: 0u8, d: 0u8 }
+    }
+
+    // Reports whether ip is 0.0.0.0.
+    pub fn is_unspecified(ip: Self) -> bool {
+        (ip.a == 0u8) and (ip.b == 0u8) and (ip.c == 0u8) and (ip.d == 0u8)
+    }
+
+    // Reports whether ip falls inside 127.0.0.0/8.
+    pub fn is_loopback(ip: Self) -> bool {
+        ip.a == 127u8
+    }
+
+    // Reports whether ip falls inside 224.0.0.0/4.
+    pub fn is_multicast(ip: Self) -> bool {
+        (ip.a & 0xF0u8) == 0xE0u8
+    }
+
+    // Reports whether ip falls inside RFC 1918 private ranges.
+    pub fn is_private(ip: Self) -> bool {
+        if ip.a == 10u8 {
+            return true
+        }
+        if (ip.a == 172u8) and ((ip.b & 0xF0u8) == 16u8) {
+            return true
+        }
+        (ip.a == 192u8) and (ip.b == 168u8)
+    }
+
+    // Reports whether ip falls inside 169.254.0.0/16.
+    pub fn is_link_local(ip: Self) -> bool {
+        (ip.a == 169u8) and (ip.b == 254u8)
+    }
+
+    // Reports whether ip is the limited broadcast address 255.255.255.255.
+    pub fn is_broadcast(ip: Self) -> bool {
+        (ip.a == 255u8) and (ip.b == 255u8) and (ip.c == 255u8) and (ip.d == 255u8)
     }
 
     // Packs an IPv4 address into a big-endian u32 with octet a in the highest byte.
@@ -144,6 +347,519 @@ impl traits.Hash for IpV4 {
     }
 }
 
+impl traits.Display for IpV4 {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        let s = IpV4.format(self)
+        String.push_str(inout out, String.as_str(s))
+    }
+}
+
+impl traits.Debug for IpV4 {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "IpV4(")
+        let s = IpV4.format(self)
+        String.push_str(inout out, String.as_str(s))
+        push_byte_addr(inout out, ')')
+    }
+}
+
+impl Ipv6Addr {
+    // Constructs an IPv6 address from eight 16-bit segments.
+    pub fn new(a: u16, b: u16, c: u16, d: u16, e: u16, f: u16, g: u16, h: u16) -> Self {
+        Self.from_segments([a, b, c, d, e, f, g, h])
+    }
+
+    // Constructs an IPv6 address from 16 octets in network byte order.
+    pub fn from_octets(octets: [u8; 16]) -> Self {
+        Self.{ octets: octets }
+    }
+
+    // Constructs an IPv6 address from eight 16-bit big-endian segments.
+    pub fn from_segments(s: [u16; 8]) -> Self {
+        var o: [u8; 16] = [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ]
+        for i in 0usize..8usize {
+            let seg = s[i]
+            o[i * 2usize] = u8.trunc((seg >> 8u16) & 0xFFu16)
+            o[(i * 2usize) + 1usize] = u8.trunc(seg & 0xFFu16)
+        }
+        Self.{ octets: o }
+    }
+
+    // Constructs an IPv6 address from high and low big-endian 64-bit halves.
+    pub fn from_u64_pair(hi: u64, lo: u64) -> Self {
+        var o: [u8; 16] = [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ]
+        for i in 0usize..8usize {
+            let shift = u64.from((7usize - i) * 8usize)
+            o[i] = u8.trunc((hi >> shift) & 0xFFu64)
+            o[8usize + i] = u8.trunc((lo >> shift) & 0xFFu64)
+        }
+        Self.{ octets: o }
+    }
+
+    // Returns the high and low big-endian 64-bit halves of a.
+    pub fn to_u64_pair(in a: Self) -> (u64, u64) {
+        var hi: u64 = 0u64
+        var lo: u64 = 0u64
+        for i in 0usize..8usize {
+            hi = (hi << 8u64) | u64.from(a.octets[i])
+            lo = (lo << 8u64) | u64.from(a.octets[8usize + i])
+        }
+        (hi, lo)
+    }
+
+    // Returns the IPv6 loopback address ::1.
+    pub fn localhost() -> Self {
+        IPV6_LOCALHOST
+    }
+
+    // Returns the IPv6 loopback address ::1.
+    pub fn loopback() -> Self {
+        IPV6_LOCALHOST
+    }
+
+    // Returns the unspecified IPv6 address ::.
+    pub fn unspecified() -> Self {
+        IPV6_UNSPECIFIED
+    }
+
+    // Returns the 16 octets of a in network byte order.
+    pub fn octets(in a: Self) -> [u8; 16] {
+        a.octets
+    }
+
+    // Returns the eight 16-bit segments of a.
+    pub fn segments(in a: Self) -> [u16; 8] {
+        var segs: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        for i in 0usize..8usize {
+            segs[i] = (u16.from(a.octets[i * 2usize]) << 8u16) | u16.from(a.octets[(i * 2usize) + 1usize])
+        }
+        segs
+    }
+
+    // Reports whether a is the unspecified address ::.
+    pub fn is_unspecified(in a: Self) -> bool {
+        let (hi, lo) = Self.to_u64_pair(in a)
+        (hi == 0u64) and (lo == 0u64)
+    }
+
+    // Reports whether a is the loopback address ::1.
+    pub fn is_loopback(in a: Self) -> bool {
+        let (hi, lo) = Self.to_u64_pair(in a)
+        (hi == 0u64) and (lo == 1u64)
+    }
+
+    // Reports whether a falls inside ff00::/8.
+    pub fn is_multicast(in a: Self) -> bool {
+        a.octets[0usize] == 0xFFu8
+    }
+
+    // Reports whether a falls inside fc00::/7 (RFC 4193 unique local).
+    pub fn is_unique_local(in a: Self) -> bool {
+        (a.octets[0usize] & 0xFEu8) == 0xFCu8
+    }
+
+    // Reports whether a falls inside fe80::/10 (RFC 4291 unicast link-local).
+    pub fn is_unicast_link_local(in a: Self) -> bool {
+        (a.octets[0usize] == 0xFEu8) and ((a.octets[1usize] & 0xC0u8) == 0x80u8)
+    }
+
+    // Reports whether a is an IPv4-mapped IPv6 address (::ffff:0:0/96).
+    pub fn is_ipv4_mapped(in a: Self) -> bool {
+        for i in 0usize..10usize {
+            if a.octets[i] != 0u8 {
+                return false
+            }
+        }
+        (a.octets[10usize] == 0xFFu8) and (a.octets[11usize] == 0xFFu8)
+    }
+
+    // Extracts the embedded IPv4 address when a is IPv4-mapped.
+    pub fn to_ipv4_mapped(in a: Self) -> Option[Ipv4Addr] {
+        if !Self.is_ipv4_mapped(in a) {
+            return Option.[Ipv4Addr].None
+        }
+        Option.[Ipv4Addr].Some(IpV4.new(
+            a.octets[12usize],
+            a.octets[13usize],
+            a.octets[14usize],
+            a.octets[15usize],
+        ))
+    }
+
+    // Constructs the IPv4-mapped IPv6 address ::ffff:a.b.c.d from v4.
+    pub fn from_ipv4_mapped(v4: Ipv4Addr) -> Self {
+        Self.{
+            octets: [
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                0u8, 0u8, 0xFFu8, 0xFFu8, v4.a, v4.b, v4.c, v4.d,
+            ],
+        }
+    }
+
+    // Parses a strict RFC 4291 IPv6 address string including :: compression and mixed IPv4 tails.
+    pub fn parse(s: Str) -> Self fails AddrParseError {
+        let n = Slice.len(s)
+        if n == 0usize {
+            fail AddrParseError.Empty
+        }
+
+        var before: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        var after: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        var before_len: usize = 0usize
+        var after_len: usize = 0usize
+        var has_compress = false
+        var pos: usize = 0usize
+
+        // Handle leading "::" and reject a leading single ":".
+        if s[0usize] == ':' {
+            if (n < 2usize) or (s[1usize] != ':') {
+                fail AddrParseError.InvalidIpv6
+            }
+            has_compress = true
+            pos = 2usize
+            if (pos < n) and (s[pos] == ':') {
+                fail AddrParseError.InvalidIpv6
+            }
+        }
+
+        loop {
+            if pos >= n {
+                break
+            }
+
+            // Scan until ':' or end of string while checking for a mixed IPv4 tail.
+            var tok_end = pos
+            var has_dot = false
+            loop {
+                if (tok_end >= n) or (s[tok_end] == ':') {
+                    break
+                }
+                if s[tok_end] == '.' {
+                    has_dot = true
+                }
+                tok_end = tok_end + 1usize
+            }
+
+            if has_dot {
+                // Mixed IPv4 tail must consume the remainder of the string with no trailing colon.
+                let v4 = match IpV4.parse(Slice.sub(s, pos, n)) {
+                    .Some(v) => v,
+                    .None => fail AddrParseError.InvalidIpv6,
+                }
+                if (before_len + after_len + 2usize) > 8usize {
+                    fail AddrParseError.InvalidIpv6
+                }
+                let hi_seg = (u16.from(v4.a) << 8u16) | u16.from(v4.b)
+                let lo_seg = (u16.from(v4.c) << 8u16) | u16.from(v4.d)
+                if has_compress {
+                    after[after_len] = hi_seg
+                    after[after_len + 1usize] = lo_seg
+                    after_len = after_len + 2usize
+                } else {
+                    before[before_len] = hi_seg
+                    before[before_len + 1usize] = lo_seg
+                    before_len = before_len + 2usize
+                }
+                break
+            }
+
+            let seg = match parse_hextet(s, pos, tok_end) {
+                .Some(v) => v,
+                .None => fail AddrParseError.InvalidIpv6,
+            }
+            if (before_len + after_len + 1usize) > 8usize {
+                fail AddrParseError.InvalidIpv6
+            }
+            if has_compress {
+                after[after_len] = seg
+                after_len = after_len + 1usize
+            } else {
+                before[before_len] = seg
+                before_len = before_len + 1usize
+            }
+
+            if tok_end == n {
+                break
+            }
+
+            // tok_end points to ':'. Check for "::" compression or single ':' separator.
+            if ((tok_end + 1usize) < n) and (s[tok_end + 1usize] == ':') {
+                if has_compress {
+                    fail AddrParseError.InvalidIpv6
+                }
+                has_compress = true
+                pos = tok_end + 2usize
+                if (pos < n) and (s[pos] == ':') {
+                    fail AddrParseError.InvalidIpv6
+                }
+            } else {
+                pos = tok_end + 1usize
+                if pos >= n {
+                    fail AddrParseError.InvalidIpv6
+                }
+            }
+        }
+
+        var segs: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        if has_compress {
+            if (before_len + after_len) >= 8usize {
+                fail AddrParseError.InvalidIpv6
+            }
+            for i in 0usize..before_len {
+                segs[i] = before[i]
+            }
+            let after_start = 8usize - after_len
+            for i in 0usize..after_len {
+                segs[after_start + i] = after[i]
+            }
+        } else {
+            if before_len != 8usize {
+                fail AddrParseError.InvalidIpv6
+            }
+            for i in 0usize..8usize {
+                segs[i] = before[i]
+            }
+        }
+        Self.from_segments(segs)
+    }
+
+    // Formats an IPv6 address in canonical RFC 5952 lowercase compressed notation.
+    pub fn format(in a: Self) -> String needs Alloc {
+        match Self.to_ipv4_mapped(in a) {
+            .Some(v4) => {
+                var out = String.with_capacity(22usize)
+                String.push_str(inout out, "::ffff:")
+                let v4_s = IpV4.format(v4)
+                String.push_str(inout out, String.as_str(v4_s))
+                return move out
+            }
+            .None => {},
+        }
+
+        let segs = Self.segments(in a)
+        var best_start: usize = 8usize
+        var best_len: usize = 0usize
+        var cur_start: usize = 0usize
+        var cur_len: usize = 0usize
+        for i in 0usize..8usize {
+            if segs[i] == 0u16 {
+                if cur_len == 0usize {
+                    cur_start = i
+                }
+                cur_len = cur_len + 1usize
+                if cur_len > best_len {
+                    best_start = cur_start
+                    best_len = cur_len
+                }
+            } else {
+                cur_len = 0usize
+            }
+        }
+        if best_len < 2usize {
+            best_start = 8usize
+            best_len = 0usize
+        }
+
+        var out = String.with_capacity(39usize)
+        var i: usize = 0usize
+        loop {
+            if i >= 8usize {
+                break
+            }
+            if (best_len >= 2usize) and (i == best_start) {
+                String.push_str(inout out, "::")
+                i = i + best_len
+                continue
+            }
+            if (i > 0usize) and (!((best_len >= 2usize) and (i == (best_start + best_len)))) {
+                push_byte_addr(inout out, ':')
+            }
+            push_u16_lower_hex(inout out, segs[i])
+            i = i + 1usize
+        }
+        move out
+    }
+}
+
+impl traits.Eq for Ipv6Addr {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        let (ahi, alo) = Ipv6Addr.to_u64_pair(in a)
+        let (bhi, blo) = Ipv6Addr.to_u64_pair(in b)
+        (ahi == bhi) and (alo == blo)
+    }
+}
+
+impl traits.Ord for Ipv6Addr {
+    pub fn cmp(in a: Self, in b: Self) -> i32 {
+        let (ahi, alo) = Ipv6Addr.to_u64_pair(in a)
+        let (bhi, blo) = Ipv6Addr.to_u64_pair(in b)
+        let c = u64.cmp(ahi, bhi)
+        if c != 0 {
+            return c
+        }
+        u64.cmp(alo, blo)
+    }
+}
+
+impl traits.Hash for Ipv6Addr {
+    pub fn hash(in v: Self) -> u64 {
+        let (hi, lo) = Ipv6Addr.to_u64_pair(in v)
+        traits.hash_combine(u64.hash(hi), u64.hash(lo))
+    }
+}
+
+impl traits.Display for Ipv6Addr {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        let s = Ipv6Addr.format(in self)
+        String.push_str(inout out, String.as_str(s))
+    }
+}
+
+impl traits.Debug for Ipv6Addr {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "Ipv6Addr(")
+        let s = Ipv6Addr.format(in self)
+        String.push_str(inout out, String.as_str(s))
+        push_byte_addr(inout out, ')')
+    }
+}
+
+impl IpAddr {
+    // Parses either an IPv4 or IPv6 address string.
+    pub fn parse(s: Str) -> Self fails AddrParseError {
+        if Slice.len(s) == 0usize {
+            fail AddrParseError.Empty
+        }
+        match IpV4.parse(s) {
+            .Some(v4) => {
+                return Self.V4(v4)
+            }
+            .None => {},
+        }
+        let v6 = Ipv6Addr.parse(s)?
+        Self.V6(v6)
+    }
+
+    // Formats ip in canonical IPv4 or RFC 5952 IPv6 text notation.
+    pub fn format(in ip: Self) -> String needs Alloc {
+        match ip {
+            .V4(v4) => IpV4.format(v4),
+            .V6(v6) => Ipv6Addr.format(in v6),
+        }
+    }
+
+    // Reports whether ip is a loopback address.
+    pub fn is_loopback(in ip: Self) -> bool {
+        match ip {
+            .V4(v4) => IpV4.is_loopback(v4),
+            .V6(v6) => Ipv6Addr.is_loopback(in v6),
+        }
+    }
+
+    // Reports whether ip is the unspecified address.
+    pub fn is_unspecified(in ip: Self) -> bool {
+        match ip {
+            .V4(v4) => IpV4.is_unspecified(v4),
+            .V6(v6) => Ipv6Addr.is_unspecified(in v6),
+        }
+    }
+
+    // Reports whether ip is a multicast address.
+    pub fn is_multicast(in ip: Self) -> bool {
+        match ip {
+            .V4(v4) => IpV4.is_multicast(v4),
+            .V6(v6) => Ipv6Addr.is_multicast(in v6),
+        }
+    }
+
+    // Reports whether ip holds an IPv4 address.
+    pub fn is_ipv4(in ip: Self) -> bool {
+        match ip {
+            .V4(_) => true,
+            .V6(_) => false,
+        }
+    }
+
+    // Reports whether ip holds an IPv6 address.
+    pub fn is_ipv6(in ip: Self) -> bool {
+        match ip {
+            .V4(_) => false,
+            .V6(_) => true,
+        }
+    }
+}
+
+impl traits.Eq for IpAddr {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .V4(av4) => match b {
+                .V4(bv4) => IpV4.eq(in av4, in bv4),
+                .V6(_) => false,
+            },
+            .V6(av6) => match b {
+                .V4(_) => false,
+                .V6(bv6) => Ipv6Addr.eq(in av6, in bv6),
+            },
+        }
+    }
+}
+
+impl traits.Ord for IpAddr {
+    pub fn cmp(in a: Self, in b: Self) -> i32 {
+        match a {
+            .V4(av4) => match b {
+                .V4(bv4) => IpV4.cmp(in av4, in bv4),
+                .V6(_) => -1,
+            },
+            .V6(av6) => match b {
+                .V4(_) => 1,
+                .V6(bv6) => Ipv6Addr.cmp(in av6, in bv6),
+            },
+        }
+    }
+}
+
+impl traits.Hash for IpAddr {
+    pub fn hash(in v: Self) -> u64 {
+        match v {
+            .V4(v4) => traits.hash_combine(4u64, IpV4.hash(in v4)),
+            .V6(v6) => traits.hash_combine(6u64, Ipv6Addr.hash(in v6)),
+        }
+    }
+}
+
+impl traits.Display for IpAddr {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        let s = IpAddr.format(in self)
+        String.push_str(inout out, String.as_str(s))
+    }
+}
+
+impl traits.Debug for IpAddr {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .V4(v4) => {
+                String.push_str(inout out, "IpAddr.V4(")
+                let s = IpV4.format(v4)
+                String.push_str(inout out, String.as_str(s))
+                push_byte_addr(inout out, ')')
+            }
+            .V6(v6) => {
+                String.push_str(inout out, "IpAddr.V6(")
+                let s = Ipv6Addr.format(in v6)
+                String.push_str(inout out, String.as_str(s))
+                push_byte_addr(inout out, ')')
+            }
+        }
+    }
+}
+
 impl SocketAddrV4 {
     // Constructs a SocketAddrV4 from an IpV4 and a host-order port.
     pub fn new(ip: IpV4, port: u16) -> Self {
@@ -215,11 +931,310 @@ impl traits.Hash for SocketAddrV4 {
     }
 }
 
+impl traits.Display for SocketAddrV4 {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        let s = SocketAddrV4.format(self)
+        String.push_str(inout out, String.as_str(s))
+    }
+}
+
+impl traits.Debug for SocketAddrV4 {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "SocketAddrV4(")
+        let s = SocketAddrV4.format(self)
+        String.push_str(inout out, String.as_str(s))
+        push_byte_addr(inout out, ')')
+    }
+}
+
+impl SocketAddrV6 {
+    // Constructs a SocketAddrV6 from an IPv6 address, port, flowinfo, and scope_id.
+    pub fn new(ip: Ipv6Addr, port: u16, flowinfo: u32, scope_id: u32) -> Self {
+        Self.{
+            ip: ip,
+            port: port,
+            flowinfo: flowinfo,
+            scope_id: scope_id,
+        }
+    }
+
+    // Constructs a SocketAddrV6 bound to ::1 on port with zero flowinfo and scope_id.
+    pub fn localhost(port: u16) -> Self {
+        Self.{
+            ip: IPV6_LOCALHOST,
+            port: port,
+            flowinfo: 0u32,
+            scope_id: 0u32,
+        }
+    }
+
+    // Parses a bracketed IPv6 socket address string formatted as "[ipv6]:port".
+    pub fn parse(s: Str) -> Self fails AddrParseError {
+        let n = Slice.len(s)
+        if n == 0usize {
+            fail AddrParseError.Empty
+        }
+        if s[0usize] != '[' {
+            fail AddrParseError.InvalidSocketAddr
+        }
+        var close_idx: usize = n
+        for i in 1usize..n {
+            if s[i] == ']' {
+                close_idx = i
+                break
+            }
+        }
+        if (close_idx == n) or ((close_idx + 2usize) > n) or (s[close_idx + 1usize] != ':') {
+            fail AddrParseError.InvalidSocketAddr
+        }
+        if close_idx == 1usize {
+            fail AddrParseError.InvalidIpv6
+        }
+        let ip = Ipv6Addr.parse(Slice.sub(s, 1usize, close_idx))?
+        let port_u32 = match parse_u32_decimal_range(s, close_idx + 2usize, n, 65535u32) {
+            .Some(p) => p,
+            .None => fail AddrParseError.InvalidPort,
+        }
+        Self.{
+            ip: ip,
+            port: u16.trunc(port_u32),
+            flowinfo: 0u32,
+            scope_id: 0u32,
+        }
+    }
+
+    // Formats a SocketAddrV6 as "[ipv6]:port" using canonical RFC 5952 notation.
+    pub fn format(in sa: Self) -> String needs Alloc {
+        var out = String.with_capacity(48usize)
+        push_byte_addr(inout out, '[')
+        let ip_s = Ipv6Addr.format(in sa.ip)
+        String.push_str(inout out, String.as_str(ip_s))
+        String.push_str(inout out, "]:")
+        u16.fmt_display(in sa.port, inout out)
+        move out
+    }
+}
+
+impl traits.Eq for SocketAddrV6 {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        Ipv6Addr.eq(in a.ip, in b.ip) and
+            (a.port == b.port) and
+            (a.flowinfo == b.flowinfo) and
+            (a.scope_id == b.scope_id)
+    }
+}
+
+impl traits.Ord for SocketAddrV6 {
+    pub fn cmp(in a: Self, in b: Self) -> i32 {
+        let c1 = Ipv6Addr.cmp(in a.ip, in b.ip)
+        if c1 != 0 {
+            return c1
+        }
+        let c2 = u16.cmp(a.port, b.port)
+        if c2 != 0 {
+            return c2
+        }
+        let c3 = u32.cmp(a.flowinfo, b.flowinfo)
+        if c3 != 0 {
+            return c3
+        }
+        u32.cmp(a.scope_id, b.scope_id)
+    }
+}
+
+impl traits.Hash for SocketAddrV6 {
+    pub fn hash(in v: Self) -> u64 {
+        let h1 = traits.hash_combine(Ipv6Addr.hash(in v.ip), u16.hash(v.port))
+        let h2 = traits.hash_combine(h1, u32.hash(v.flowinfo))
+        traits.hash_combine(h2, u32.hash(v.scope_id))
+    }
+}
+
+impl traits.Display for SocketAddrV6 {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        let s = SocketAddrV6.format(in self)
+        String.push_str(inout out, String.as_str(s))
+    }
+}
+
+impl traits.Debug for SocketAddrV6 {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "SocketAddrV6(")
+        let s = SocketAddrV6.format(in self)
+        String.push_str(inout out, String.as_str(s))
+        if (self.flowinfo != 0u32) or (self.scope_id != 0u32) {
+            String.push_str(inout out, ", flowinfo=")
+            u32.fmt_display(in self.flowinfo, inout out)
+            String.push_str(inout out, ", scope_id=")
+            u32.fmt_display(in self.scope_id, inout out)
+        }
+        push_byte_addr(inout out, ')')
+    }
+}
+
+impl SocketAddr {
+    // Parses either an IPv4 ("a.b.c.d:port") or bracketed IPv6 ("[ipv6]:port") socket address.
+    pub fn parse(s: Str) -> Self fails AddrParseError {
+        let n = Slice.len(s)
+        if n == 0usize {
+            fail AddrParseError.Empty
+        }
+        if s[0usize] == '[' {
+            let v6 = SocketAddrV6.parse(s)?
+            return Self.V6(v6)
+        }
+        match SocketAddrV4.parse(s) {
+            .Some(v4) => Self.V4(v4),
+            .None => fail AddrParseError.InvalidSocketAddr,
+        }
+    }
+
+    // Formats sa as "a.b.c.d:port" or "[ipv6]:port".
+    pub fn format(in sa: Self) -> String needs Alloc {
+        match sa {
+            .V4(v4) => SocketAddrV4.format(v4),
+            .V6(v6) => SocketAddrV6.format(in v6),
+        }
+    }
+
+    // Returns the IP address component of sa.
+    pub fn ip(in sa: Self) -> IpAddr {
+        match sa {
+            .V4(v4) => IpAddr.V4(v4.ip),
+            .V6(v6) => IpAddr.V6(v6.ip),
+        }
+    }
+
+    // Returns the port component of sa.
+    pub fn port(in sa: Self) -> u16 {
+        match sa {
+            .V4(v4) => v4.port,
+            .V6(v6) => v6.port,
+        }
+    }
+}
+
+impl traits.Eq for SocketAddr {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .V4(av4) => match b {
+                .V4(bv4) => SocketAddrV4.eq(in av4, in bv4),
+                .V6(_) => false,
+            },
+            .V6(av6) => match b {
+                .V4(_) => false,
+                .V6(bv6) => SocketAddrV6.eq(in av6, in bv6),
+            },
+        }
+    }
+}
+
+impl traits.Ord for SocketAddr {
+    pub fn cmp(in a: Self, in b: Self) -> i32 {
+        match a {
+            .V4(av4) => match b {
+                .V4(bv4) => SocketAddrV4.cmp(in av4, in bv4),
+                .V6(_) => -1,
+            },
+            .V6(av6) => match b {
+                .V4(_) => 1,
+                .V6(bv6) => SocketAddrV6.cmp(in av6, in bv6),
+            },
+        }
+    }
+}
+
+impl traits.Hash for SocketAddr {
+    pub fn hash(in v: Self) -> u64 {
+        match v {
+            .V4(v4) => traits.hash_combine(4u64, SocketAddrV4.hash(in v4)),
+            .V6(v6) => traits.hash_combine(6u64, SocketAddrV6.hash(in v6)),
+        }
+    }
+}
+
+impl traits.Display for SocketAddr {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        let s = SocketAddr.format(in self)
+        String.push_str(inout out, String.as_str(s))
+    }
+}
+
+impl traits.Debug for SocketAddr {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .V4(v4) => {
+                String.push_str(inout out, "SocketAddr.V4(")
+                let s = SocketAddrV4.format(v4)
+                String.push_str(inout out, String.as_str(s))
+                push_byte_addr(inout out, ')')
+            }
+            .V6(v6) => {
+                String.push_str(inout out, "SocketAddr.V6(")
+                let s = SocketAddrV6.format(in v6)
+                String.push_str(inout out, String.as_str(s))
+                push_byte_addr(inout out, ')')
+            }
+        }
+    }
+}
+
+fn assert_str_eq(s: String, expected: Str) {
+    assert(String.as_str(s) == expected)
+}
+
+fn verify_addr_allocs() needs Alloc {
+    let v4 = IpV4.new(192u8, 168u8, 1u8, 10u8)
+    assert_str_eq(IpV4.format(v4), "192.168.1.10")
+    assert_str_eq(traits.to_display_string(in v4), "192.168.1.10")
+    assert_str_eq(traits.to_debug_string(in v4), "IpV4(192.168.1.10)")
+
+    let v6 = Ipv6Addr.parse("2001:0DB8:0000:0000:0001:0000:0000:0001") catch |_| {
+        assert(false)
+        IPV6_UNSPECIFIED
+    }
+    assert_str_eq(Ipv6Addr.format(in v6), "2001:db8::1:0:0:1")
+    assert_str_eq(traits.to_display_string(in v6), "2001:db8::1:0:0:1")
+    assert_str_eq(traits.to_debug_string(in v6), "Ipv6Addr(2001:db8::1:0:0:1)")
+
+    let ip_v6 = IpAddr.parse("::ffff:192.0.2.128") catch |_| {
+        assert(false)
+        IpAddr.V6(IPV6_UNSPECIFIED)
+    }
+    assert_str_eq(IpAddr.format(in ip_v6), "::ffff:192.0.2.128")
+    assert_str_eq(traits.to_display_string(in ip_v6), "::ffff:192.0.2.128")
+    assert_str_eq(traits.to_debug_string(in ip_v6), "IpAddr.V6(::ffff:192.0.2.128)")
+
+    let sa4 = SocketAddr.parse("127.0.0.1:8080") catch |_| {
+        assert(false)
+        SocketAddr.V4(SocketAddrV4.localhost(0u16))
+    }
+    assert_str_eq(SocketAddr.format(in sa4), "127.0.0.1:8080")
+    assert_str_eq(traits.to_display_string(in sa4), "127.0.0.1:8080")
+    assert_str_eq(traits.to_debug_string(in sa4), "SocketAddr.V4(127.0.0.1:8080)")
+
+    let sa6 = SocketAddr.parse("[::1]:8443") catch |_| {
+        assert(false)
+        SocketAddr.V6(SocketAddrV6.localhost(0u16))
+    }
+    assert_str_eq(SocketAddr.format(in sa6), "[::1]:8443")
+    assert_str_eq(traits.to_display_string(in sa6), "[::1]:8443")
+    assert_str_eq(traits.to_debug_string(in sa6), "SocketAddr.V6([::1]:8443)")
+}
+
 test "ipv4 and socket addr parse format and conversions" {
     let lo = SocketAddrV4.localhost(8080u16)
     assert(lo.ip.a == 127u8)
     assert(lo.ip.d == 1u8)
     assert(lo.port == 8080u16)
+    assert(IpV4.is_loopback(lo.ip))
+    assert(IpV4.is_unspecified(IPV4_UNSPECIFIED))
+    assert(IpV4.is_multicast(IpV4.new(224u8, 0u8, 0u8, 1u8)))
+    assert(IpV4.is_private(IpV4.new(10u8, 0u8, 0u8, 1u8)))
+    assert(IpV4.is_private(IpV4.new(172u8, 16u8, 0u8, 1u8)))
+    assert(IpV4.is_private(IpV4.new(192u8, 168u8, 0u8, 1u8)))
+    assert(IpV4.is_link_local(IpV4.new(169u8, 254u8, 1u8, 2u8)))
+    assert(IpV4.is_broadcast(IpV4.new(255u8, 255u8, 255u8, 255u8)))
 
     let packed = IpV4.to_u32_be(lo.ip)
     assert(packed == 0x7F000001u32)
@@ -266,4 +1281,213 @@ test "ipv4 and socket addr parse format and conversions" {
         .Some(_) => assert(false),
         .None => {},
     }
+}
+
+test "ipv6 rfc4291 parsing rfc5952 formatting classification and dual stack socket addresses" {
+    // Constructors and classification predicates.
+    assert(Ipv6Addr.is_loopback(in IPV6_LOCALHOST))
+    assert(!Ipv6Addr.is_unspecified(in IPV6_LOCALHOST))
+    assert(Ipv6Addr.is_unspecified(in IPV6_UNSPECIFIED))
+    assert(!Ipv6Addr.is_loopback(in IPV6_UNSPECIFIED))
+
+    let ula = Ipv6Addr.parse("fd12:3456:789a::1") catch |_| {
+        assert(false)
+        IPV6_UNSPECIFIED
+    }
+    assert(Ipv6Addr.is_unique_local(in ula))
+    assert(!Ipv6Addr.is_unicast_link_local(in ula))
+    assert(!Ipv6Addr.is_multicast(in ula))
+
+    let ll = Ipv6Addr.parse("fe80::1ff:fe23:4567:890a") catch |_| {
+        assert(false)
+        IPV6_UNSPECIFIED
+    }
+    assert(Ipv6Addr.is_unicast_link_local(in ll))
+    assert(!Ipv6Addr.is_unique_local(in ll))
+
+    let mc = Ipv6Addr.parse("ff02::1") catch |_| {
+        assert(false)
+        IPV6_UNSPECIFIED
+    }
+    assert(Ipv6Addr.is_multicast(in mc))
+
+    // IPv4-mapped conversions and canonical RFC 5952 formatting.
+    let v4_sample = IpV4.new(192u8, 0u8, 2u8, 128u8)
+    let mapped = Ipv6Addr.from_ipv4_mapped(v4_sample)
+    assert(Ipv6Addr.is_ipv4_mapped(in mapped))
+    match Ipv6Addr.to_ipv4_mapped(in mapped) {
+        .Some(v4) => assert(IpV4.eq(in v4, in v4_sample)),
+        .None => assert(false),
+    }
+    match Ipv6Addr.to_ipv4_mapped(in IPV6_LOCALHOST) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    assert_str_eq(Ipv6Addr.format(in mapped), "::ffff:192.0.2.128")
+
+    let mapped_parsed = Ipv6Addr.parse("::FFFF:192.0.2.128") catch |_| {
+        assert(false)
+        IPV6_UNSPECIFIED
+    }
+    assert(Ipv6Addr.eq(in mapped, in mapped_parsed))
+
+    // Mixed IPv4 tail with non-mapped prefix.
+    let mixed = Ipv6Addr.parse("2001:db8::192.0.2.1") catch |_| {
+        assert(false)
+        IPV6_UNSPECIFIED
+    }
+    let mixed_segs = Ipv6Addr.segments(in mixed)
+    assert((mixed_segs[0usize] == 0x2001u16) and (mixed_segs[1usize] == 0x0DB8u16))
+    assert((mixed_segs[6usize] == 0xC000u16) and (mixed_segs[7usize] == 0x0201u16))
+    assert_str_eq(Ipv6Addr.format(in mixed), "2001:db8::c000:201")
+
+    // Segment and u64-pair round-trip.
+    let (hi, lo) = Ipv6Addr.to_u64_pair(in mixed)
+    let rebuilt = Ipv6Addr.from_u64_pair(hi, lo)
+    assert(Ipv6Addr.eq(in mixed, in rebuilt))
+    assert(Ipv6Addr.hash(in mixed) == Ipv6Addr.hash(in rebuilt))
+
+    // RFC 5952 canonical formatting checks.
+    // 1. All-zero and loopback.
+    assert_str_eq(Ipv6Addr.format(in IPV6_UNSPECIFIED), "::")
+    assert_str_eq(Ipv6Addr.format(in IPV6_LOCALHOST), "::1")
+    // 2. Formatter keeps a single zero hextet uncompressed.
+    let single_zero = Ipv6Addr.parse("2001:0db8:0:1:1:1:1:1") catch |_| {
+        assert(false)
+        IPV6_UNSPECIFIED
+    }
+    assert_str_eq(Ipv6Addr.format(in single_zero), "2001:db8:0:1:1:1:1:1")
+    // 3. Longest run wins over shorter earlier run.
+    let longer_right = Ipv6Addr.parse("2001:0db8:0:0:1:0:0:0") catch |_| {
+        assert(false)
+        IPV6_UNSPECIFIED
+    }
+    assert_str_eq(Ipv6Addr.format(in longer_right), "2001:db8:0:0:1::")
+    // 4. Ties break to the leftmost run.
+    let tie_runs = Ipv6Addr.parse("2001:0DB8:0:0:1:0:0:1") catch |_| {
+        assert(false)
+        IPV6_UNSPECIFIED
+    }
+    assert_str_eq(Ipv6Addr.format(in tie_runs), "2001:db8::1:0:0:1")
+    // 5. Trailing compression.
+    let trail_zero = Ipv6Addr.parse("fe80::") catch |_| {
+        assert(false)
+        IPV6_UNSPECIFIED
+    }
+    assert_str_eq(Ipv6Addr.format(in trail_zero), "fe80::")
+
+    // Strict RFC 4291 rejections.
+    let bad_v6: [Str; 16] = [
+        "",
+        ":",
+        ":::",
+        ":1:2",
+        "1:2:",
+        "1::2::3",
+        "12345::1",
+        "1:2:3:4:5:6:7",
+        "1:2:3:4:5:6:7:8:9",
+        "1:2:3:4:5:6:7::8",
+        "1:2:3:4:5:6:7:192.0.2.1",
+        "2001:db8::1g",
+        "2001:db8:::1",
+        "::ffff:256.0.0.1",
+        "::ffff:01.2.3.4",
+        "::192.0.2.1:2",
+    ]
+    for i in 0usize..16usize {
+        var failed = false
+        let _ = Ipv6Addr.parse(bad_v6[i]) catch |_| {
+            failed = true
+            IPV6_UNSPECIFIED
+        }
+        assert(failed)
+    }
+
+    // Dual-stack IpAddr and SocketAddr parsing, ordering, hashing, and formatting.
+    let ip4 = IpAddr.parse("127.0.0.1") catch |_| {
+        assert(false)
+        IpAddr.V4(IPV4_UNSPECIFIED)
+    }
+    let ip6 = IpAddr.parse("::1") catch |_| {
+        assert(false)
+        IpAddr.V6(IPV6_UNSPECIFIED)
+    }
+    assert(IpAddr.is_ipv4(in ip4) and (!IpAddr.is_ipv6(in ip4)) and IpAddr.is_loopback(in ip4))
+    assert(IpAddr.is_ipv6(in ip6) and (!IpAddr.is_ipv4(in ip6)) and IpAddr.is_loopback(in ip6))
+    assert(IpAddr.cmp(in ip4, in ip6) < 0)
+    assert(IpAddr.cmp(in ip6, in ip4) > 0)
+    assert(!IpAddr.eq(in ip4, in ip6))
+
+    let sa6 = SocketAddrV6.parse("[2001:0DB8::1]:8080") catch |_| {
+        assert(false)
+        SocketAddrV6.localhost(0u16)
+    }
+    assert(sa6.port == 8080u16)
+    assert_str_eq(SocketAddrV6.format(in sa6), "[2001:db8::1]:8080")
+
+    let bad_sa6: [Str; 9] = [
+        "",
+        "::1:8080",
+        "[::1]",
+        "[::1]:",
+        "[::1]:65536",
+        "[::1]8080",
+        "[]:80",
+        "[::1]:+80",
+        "[::1]: 80",
+    ]
+    for i in 0usize..9usize {
+        var failed = false
+        let _ = SocketAddrV6.parse(bad_sa6[i]) catch |_| {
+            failed = true
+            SocketAddrV6.localhost(0u16)
+        }
+        assert(failed)
+    }
+
+    // Empty bracketed IPv6 inside SocketAddrV6 fails with InvalidIpv6, not Empty.
+    var saw_empty_bracket_v6 = false
+    let _ = SocketAddrV6.parse("[]:80") catch |e| {
+        saw_empty_bracket_v6 = AddrParseError.eq(in e, in AddrParseError.InvalidIpv6)
+        SocketAddrV6.localhost(0u16)
+    }
+    assert(saw_empty_bracket_v6)
+
+    // SocketAddrV6 Debug includes non-zero flowinfo and scope_id.
+    let scoped_sa6 = SocketAddrV6.new(ll, 80u16, 7u32, 2u32)
+    assert_str_eq(
+        traits.to_debug_string(in scoped_sa6),
+        "SocketAddrV6([fe80::1ff:fe23:4567:890a]:80, flowinfo=7, scope_id=2)",
+    )
+
+    let ds4 = SocketAddr.parse("10.0.0.1:80") catch |_| {
+        assert(false)
+        SocketAddr.V4(SocketAddrV4.localhost(0u16))
+    }
+    let ds6 = SocketAddr.parse("[::1]:443") catch |_| {
+        assert(false)
+        SocketAddr.V6(SocketAddrV6.localhost(0u16))
+    }
+    assert(SocketAddr.port(in ds4) == 80u16)
+    assert(SocketAddr.port(in ds6) == 443u16)
+    assert(IpAddr.is_ipv4(in SocketAddr.ip(in ds4)))
+    assert(IpAddr.is_ipv6(in SocketAddr.ip(in ds6)))
+    assert(SocketAddr.cmp(in ds4, in ds6) < 0)
+    assert(SocketAddr.hash(in ds6) == SocketAddr.hash(in SocketAddr.V6(SocketAddrV6.localhost(443u16))))
+}
+
+test "addr formatting and trait helpers have zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(65536usize, 512usize)
+    with Alloc = ta {
+        verify_addr_allocs()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

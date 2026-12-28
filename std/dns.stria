@@ -5,6 +5,7 @@ module std/dns
 
 // Wire encoding and decoding are portable. The query_udp helper targets Linux x86-64 via std/net/udp.
 
+import std/mem as mem
 import std/net/addr as addr
 import std/net/udp as udp
 import std/text/str as str
@@ -32,6 +33,7 @@ pub enum DnsError {
     TruncatedPacket,
     CompressionLoop,
     InvalidHeader,
+    InvalidRdata,
     ResponseMismatch,
     NetworkError,
 }
@@ -82,6 +84,35 @@ pub struct Message {
     answers: Vec[Record],
     authorities: Vec[Record],
     additionals: Vec[Record],
+}
+
+// Decoded DNS MX resource record payload.
+pub struct MxRecord {
+    preference: u16,
+    exchange: String,
+}
+
+// Decoded DNS SRV resource record payload.
+pub struct SrvRecord {
+    priority: u16,
+    weight: u16,
+    port: u16,
+    target: String,
+}
+
+// Single IP-to-hostnames mapping parsed from a hosts file.
+pub struct HostEntry {
+    ip: addr.IpAddr,
+    hostnames: Vec[String],
+}
+
+// Resolver configuration parsed from resolv.conf text.
+pub struct ResolvConfig {
+    nameservers: Vec[addr.IpAddr],
+    search: Vec[String],
+    ndots: u32,
+    timeout_secs: u32,
+    attempts: u32,
 }
 
 @flat
@@ -252,11 +283,14 @@ pub fn decode_name(pkt: view [u8], offset: usize) -> (String, usize) needs Alloc
             if ptr >= pkt_len {
                 fail DnsError.TruncatedPacket
             }
+            if (offset >= DNS_HEADER_LEN) and (ptr < DNS_HEADER_LEN) {
+                fail DnsError.InvalidName
+            }
             if !jumped {
                 end_pos = pos + 2usize
                 jumped = true
             }
-            if (ptr == pos) or vec_contains_usize(in visited, ptr) {
+            if (ptr >= pos) or vec_contains_usize(in visited, ptr) {
                 fail DnsError.CompressionLoop
             }
             jumps = jumps + 1usize
@@ -578,6 +612,17 @@ impl Record {
         ))
     }
 
+    // Extracts an IPv6 address from a TYPE_AAAA record with 16 bytes of RDATA.
+    pub fn as_ipv6(in rec: Record) -> Option[addr.Ipv6Addr] {
+        if (rec.rtype != TYPE_AAAA) or (Vec.len(rec.rdata) != 16usize) {
+            return Option.[addr.Ipv6Addr].None
+        }
+        let v6 = parse_aaaa(Vec.as_slice(rec.rdata)) catch |_| {
+            return Option.[addr.Ipv6Addr].None
+        }
+        Option.[addr.Ipv6Addr].Some(v6)
+    }
+
     // Extracts and concatenates RFC 1035 character-strings from a TYPE_TXT record.
     // Returns an empty string for non-TXT records and stops if a length byte exceeds remaining RDATA.
     pub fn as_txt(in rec: Record) -> String needs Alloc {
@@ -600,6 +645,364 @@ impl Record {
             pos = pos + seg_len
         }
         String.from_str(Vec.as_slice(out))
+    }
+}
+
+fn check_rdata_bounds(msg: view [u8], rdata_off: usize, rdata_len: usize, min_len: usize) fails DnsError {
+    let total = Slice.len(msg)
+    if (rdata_off > total) or (rdata_len > (total - rdata_off)) {
+        fail DnsError.TruncatedPacket
+    }
+    if rdata_len < min_len {
+        fail DnsError.InvalidRdata
+    }
+}
+
+// Decodes a 16-byte AAAA record RDATA slice into an IPv6 address.
+pub fn parse_aaaa(rdata: view [u8]) -> addr.Ipv6Addr fails DnsError {
+    if Slice.len(rdata) != 16usize {
+        fail DnsError.InvalidRdata
+    }
+    var o: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    for i in 0usize..16usize {
+        o[i] = rdata[i]
+    }
+    addr.Ipv6Addr.from_octets(o)
+}
+
+// Encodes an IPv6 address as 16-byte AAAA record RDATA.
+pub fn encode_aaaa(in ip: addr.Ipv6Addr) -> Vec[u8] needs Alloc {
+    var out = Vec.[u8].with_capacity(16usize)
+    let o = addr.Ipv6Addr.octets(in ip)
+    Vec.extend_from_slice(inout out, Slice.as_view(o))
+    move out
+}
+
+// Decodes an MX record payload at rdata_off with RFC 1035 compression pointer support.
+pub fn parse_mx(msg: view [u8], rdata_off: usize, rdata_len: usize) -> MxRecord needs Alloc fails DnsError {
+    check_rdata_bounds(msg, rdata_off, rdata_len, 3usize)?
+    let preference = read_u16_be(msg, rdata_off)?
+    let bounded = Slice.sub(msg, 0usize, rdata_off + rdata_len)
+    let (exchange, end_pos) = decode_name(bounded, rdata_off + 2usize)?
+    if end_pos != (rdata_off + rdata_len) {
+        fail DnsError.InvalidRdata
+    }
+    MxRecord.{
+        preference: preference,
+        exchange: move exchange,
+    }
+}
+
+// Encodes an MX record payload from preference and exchange domain name.
+pub fn encode_mx(preference: u16, exchange: Str) -> Vec[u8] needs Alloc fails DnsError {
+    let name_wire = encode_name(exchange)?
+    var out = Vec.[u8].with_capacity(2usize + Vec.len(name_wire))
+    push_u16_be(inout out, preference)
+    Vec.extend_from_slice(inout out, Vec.as_slice(name_wire))
+    move out
+}
+
+// Decodes an SRV record payload at rdata_off with RFC 1035 compression pointer support.
+pub fn parse_srv(msg: view [u8], rdata_off: usize, rdata_len: usize) -> SrvRecord needs Alloc fails DnsError {
+    check_rdata_bounds(msg, rdata_off, rdata_len, 7usize)?
+    let priority = read_u16_be(msg, rdata_off)?
+    let weight = read_u16_be(msg, rdata_off + 2usize)?
+    let port = read_u16_be(msg, rdata_off + 4usize)?
+    let bounded = Slice.sub(msg, 0usize, rdata_off + rdata_len)
+    let (target, end_pos) = decode_name(bounded, rdata_off + 6usize)?
+    if end_pos != (rdata_off + rdata_len) {
+        fail DnsError.InvalidRdata
+    }
+    SrvRecord.{
+        priority: priority,
+        weight: weight,
+        port: port,
+        target: move target,
+    }
+}
+
+// Encodes an SRV record payload from priority, weight, port, and target domain name.
+pub fn encode_srv(priority: u16, weight: u16, port: u16, target: Str) -> Vec[u8] needs Alloc fails DnsError {
+    let name_wire = encode_name(target)?
+    var out = Vec.[u8].with_capacity(6usize + Vec.len(name_wire))
+    push_u16_be(inout out, priority)
+    push_u16_be(inout out, weight)
+    push_u16_be(inout out, port)
+    Vec.extend_from_slice(inout out, Vec.as_slice(name_wire))
+    move out
+}
+
+// Decodes length-prefixed RFC 1035 character-strings from TXT record RDATA.
+pub fn parse_txt(rdata: view [u8]) -> Vec[String] needs Alloc fails DnsError {
+    let n = Slice.len(rdata)
+    if n == 0usize {
+        fail DnsError.InvalidRdata
+    }
+    var out = Vec.[String].new()
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let seg_len = usize.from(rdata[pos])
+        pos = pos + 1usize
+        if seg_len > (n - pos) {
+            fail DnsError.TruncatedPacket
+        }
+        Vec.push(inout out, String.from_str(Slice.sub(rdata, pos, pos + seg_len)))
+        pos = pos + seg_len
+    }
+    move out
+}
+
+// Encodes one or more strings (each at most 255 bytes) as TXT record RDATA.
+pub fn encode_txt(parts: view [Str]) -> Vec[u8] needs Alloc fails DnsError {
+    let count = Slice.len(parts)
+    if count == 0usize {
+        fail DnsError.InvalidRdata
+    }
+    var out = Vec.[u8].new()
+    for i in 0usize..count {
+        let p = parts[i]
+        let plen = Slice.len(p)
+        if plen > 255usize {
+            fail DnsError.InvalidRdata
+        }
+        if (Vec.len(out) + 1usize + plen) > 65535usize {
+            fail DnsError.InvalidRdata
+        }
+        Vec.push(inout out, u8.trunc(plen))
+        Vec.extend_from_slice(inout out, p)
+    }
+    move out
+}
+
+// Decodes a domain-name RDATA payload (such as CNAME, PTR, or NS) with compression pointer checks.
+pub fn parse_name_rdata(msg: view [u8], rdata_off: usize, rdata_len: usize) -> String needs Alloc fails DnsError {
+    check_rdata_bounds(msg, rdata_off, rdata_len, 1usize)?
+    let bounded = Slice.sub(msg, 0usize, rdata_off + rdata_len)
+    let (name, end_pos) = decode_name(bounded, rdata_off)?
+    if end_pos != (rdata_off + rdata_len) {
+        fail DnsError.InvalidRdata
+    }
+    move name
+}
+
+fn is_cfg_space(b: u8) -> bool {
+    (b == ' ') or (b == '\t')
+}
+
+fn split_cfg_tokens(line: Str) -> Vec[str.StrSpan] needs Alloc {
+    var out = Vec.[str.StrSpan].new()
+    let n = Slice.len(line)
+    var pos: usize = 0usize
+    loop {
+        loop {
+            if (pos >= n) or (!is_cfg_space(line[pos])) {
+                break
+            }
+            pos = pos + 1usize
+        }
+        if pos >= n {
+            break
+        }
+        let start = pos
+        loop {
+            if (pos >= n) or is_cfg_space(line[pos]) {
+                break
+            }
+            pos = pos + 1usize
+        }
+        Vec.push(inout out, str.StrSpan.{ start: start, end: pos })
+    }
+    move out
+}
+
+fn strip_comment_byte(line: Str, allow_semicolon: bool) -> Str {
+    let n = Slice.len(line)
+    for i in 0usize..n {
+        let b = line[i]
+        if (b == '#') or (allow_semicolon and (b == ';')) {
+            return Slice.sub(line, 0usize, i)
+        }
+    }
+    line
+}
+
+fn parse_u32_saturating(s: Str) -> Option[u32] {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return Option.[u32].None
+    }
+    var acc: u64 = 0u64
+    var saturated = false
+    for i in 0usize..n {
+        let ch = s[i]
+        if (ch < '0') or (ch > '9') {
+            return Option.[u32].None
+        }
+        if !saturated {
+            acc = (acc * 10u64) + u64.from(ch - '0')
+            if acc >= 0xFFFFFFFFu64 {
+                acc = 0xFFFFFFFFu64
+                saturated = true
+            }
+        }
+    }
+    Option.[u32].Some(u32.trunc(acc))
+}
+
+// Parses /etc/hosts formatted text into IPv4 and IPv6 host entries, skipping comments and invalid lines.
+pub fn parse_hosts_file(text: Str) -> Vec[HostEntry] needs Alloc {
+    var entries = Vec.[HostEntry].new()
+    let lines = str.split_lines(text)
+    let line_count = Vec.len(lines)
+    for i in 0usize..line_count {
+        let raw_line = str.span_slice(text, lines[i])
+        let clean = str.trim(strip_comment_byte(raw_line, false))
+        if Slice.len(clean) == 0usize {
+            continue
+        }
+        let toks = split_cfg_tokens(clean)
+        let tcount = Vec.len(toks)
+        if tcount < 2usize {
+            continue
+        }
+        let ip_tok = str.span_slice(clean, toks[0usize])
+        var ok = true
+        let ip = addr.IpAddr.parse(ip_tok) catch |_| {
+            ok = false
+            addr.IpAddr.V4(addr.IPV4_UNSPECIFIED)
+        }
+        if !ok {
+            continue
+        }
+        var names = Vec.[String].with_capacity(tcount - 1usize)
+        for j in 1usize..tcount {
+            Vec.push(inout names, String.from_str(str.span_slice(clean, toks[j])))
+        }
+        Vec.push(inout entries, HostEntry.{
+            ip: ip,
+            hostnames: move names,
+        })
+    }
+    move entries
+}
+
+// Finds all IP addresses matching hostname in entries using ASCII case-insensitive comparison.
+pub fn lookup_hosts(entries: view [HostEntry], hostname: Str) -> Vec[addr.IpAddr] needs Alloc {
+    var out = Vec.[addr.IpAddr].new()
+    let target = strip_trailing_dot(hostname)
+    if Slice.len(target) == 0usize {
+        return move out
+    }
+    let n = Slice.len(entries)
+    for i in 0usize..n {
+        let hcount = Vec.len(entries[i].hostnames)
+        for j in 0usize..hcount {
+            let candidate = strip_trailing_dot(String.as_str(entries[i].hostnames[j]))
+            if str.eq_ignore_ascii_case(candidate, target) {
+                Vec.push(inout out, entries[i].ip)
+                break
+            }
+        }
+    }
+    move out
+}
+
+// Parses /etc/resolv.conf text into nameservers, search domains, and resolver options.
+pub fn parse_resolv_conf(text: Str) -> ResolvConfig needs Alloc {
+    var nameservers = Vec.[addr.IpAddr].new()
+    var search = Vec.[String].new()
+    var ndots: u32 = 1u32
+    var timeout_secs: u32 = 5u32
+    var attempts: u32 = 2u32
+
+    let lines = str.split_lines(text)
+    let line_count = Vec.len(lines)
+    for i in 0usize..line_count {
+        let raw_line = str.span_slice(text, lines[i])
+        let clean = str.trim(strip_comment_byte(raw_line, true))
+        if Slice.len(clean) == 0usize {
+            continue
+        }
+        let toks = split_cfg_tokens(clean)
+        let tcount = Vec.len(toks)
+        if tcount < 2usize {
+            continue
+        }
+        let kw = str.span_slice(clean, toks[0usize])
+        if kw == "nameserver" {
+            let ip_tok = str.span_slice(clean, toks[1usize])
+            var ok = true
+            let ip = addr.IpAddr.parse(ip_tok) catch |_| {
+                ok = false
+                addr.IpAddr.V4(addr.IPV4_UNSPECIFIED)
+            }
+            if ok {
+                Vec.push(inout nameservers, ip)
+            }
+        } else if kw == "search" {
+            Vec.clear(inout search)
+            for j in 1usize..tcount {
+                Vec.push(inout search, String.from_str(str.span_slice(clean, toks[j])))
+            }
+        } else if kw == "domain" {
+            Vec.clear(inout search)
+            Vec.push(inout search, String.from_str(str.span_slice(clean, toks[1usize])))
+        } else if kw == "options" {
+            for j in 1usize..tcount {
+                let opt = str.span_slice(clean, toks[j])
+                match str.strip_prefix(opt, "ndots:") {
+                    .Some(vstr) => match parse_u32_saturating(vstr) {
+                        .Some(v) => {
+                            ndots = if v > 15u32 { 15u32 } else { v }
+                        }
+                        .None => {},
+                    },
+                    .None => match str.strip_prefix(opt, "timeout:") {
+                        .Some(vstr) => match parse_u32_saturating(vstr) {
+                            .Some(v) => {
+                                timeout_secs = if v == 0u32 {
+                                    1u32
+                                } else if v > 30u32 {
+                                    30u32
+                                } else {
+                                    v
+                                }
+                            }
+                            .None => {},
+                        },
+                        .None => match str.strip_prefix(opt, "attempts:") {
+                            .Some(vstr) => match parse_u32_saturating(vstr) {
+                                .Some(v) => {
+                                    attempts = if v == 0u32 {
+                                        1u32
+                                    } else if v > 5u32 {
+                                        5u32
+                                    } else {
+                                        v
+                                    }
+                                }
+                                .None => {},
+                            },
+                            .None => {},
+                        },
+                    },
+                }
+            }
+        }
+    }
+
+    ResolvConfig.{
+        nameservers: move nameservers,
+        search: move search,
+        ndots: ndots,
+        timeout_secs: timeout_secs,
+        attempts: attempts,
     }
 }
 
@@ -1044,4 +1447,462 @@ test "dns wire codec compression pointers loop rejection record types and loopba
     }
     assert(udp.UdpSocket.close(inout spoof) == 0)
     assert(udp.UdpSocket.close(inout srv2) == 0)
+}
+
+fn assert_str_eq_dns(s: String, expected: Str) {
+    assert(String.as_str(s) == expected)
+}
+
+fn verify_dns_extended_allocs() needs Alloc {
+    // AAAA encode and decode round-trip.
+    let v6 = addr.Ipv6Addr.parse("2001:db8::42") catch |_| {
+        assert(false)
+        addr.IPV6_UNSPECIFIED
+    }
+    let aaaa_wire = encode_aaaa(in v6)
+    let aaaa_dec = parse_aaaa(Vec.as_slice(aaaa_wire)) catch |_| {
+        assert(false)
+        addr.IPV6_UNSPECIFIED
+    }
+    assert(addr.Ipv6Addr.eq(in v6, in aaaa_dec))
+
+    // MX, SRV, and TXT round-trip.
+    let mx_wire = encode_mx(10u16, "mail.example.com") catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let mx = parse_mx(Vec.as_slice(mx_wire), 0usize, Vec.len(mx_wire)) catch |_| {
+        assert(false)
+        MxRecord.{ preference: 0u16, exchange: String.new() }
+    }
+    assert((mx.preference == 10u16) and (String.as_str(mx.exchange) == "mail.example.com"))
+
+    let srv_wire = encode_srv(5u16, 20u16, 443u16, "svc.example.com") catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let srv = parse_srv(Vec.as_slice(srv_wire), 0usize, Vec.len(srv_wire)) catch |_| {
+        assert(false)
+        SrvRecord.{ priority: 0u16, weight: 0u16, port: 0u16, target: String.new() }
+    }
+    assert((srv.priority == 5u16) and (srv.weight == 20u16) and (srv.port == 443u16))
+    assert(String.as_str(srv.target) == "svc.example.com")
+
+    let txt_parts: [Str; 2] = ["v=spf1", " include:example.com -all"]
+    let txt_wire = encode_txt(Slice.as_view(txt_parts)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let txt_dec = parse_txt(Vec.as_slice(txt_wire)) catch |_| {
+        assert(false)
+        Vec.[String].new()
+    }
+    assert(Vec.len(txt_dec) == 2usize)
+    assert(String.as_str(txt_dec[0usize]) == "v=spf1")
+    assert(String.as_str(txt_dec[1usize]) == " include:example.com -all")
+
+    // Hosts and resolv.conf parsing.
+    let hosts_text: Str = "# comment\n127.0.0.1 localhost app.local\n::1 localhost\n"
+    let hosts = parse_hosts_file(hosts_text)
+    let found = lookup_hosts(Vec.as_slice(hosts), "LOCALHOST")
+    assert(Vec.len(found) == 2usize)
+
+    let resolv_text: Str = "nameserver 1.1.1.1\nnameserver 2606:4700:4700::1111\ndomain old.local\nsearch corp.local lab.local\noptions ndots:3 timeout:4 attempts:3\n"
+    let cfg = parse_resolv_conf(resolv_text)
+    assert(Vec.len(cfg.nameservers) == 2usize)
+    assert(Vec.len(cfg.search) == 2usize)
+    assert((cfg.ndots == 3u32) and (cfg.timeout_secs == 4u32) and (cfg.attempts == 3u32))
+
+    // Exercise error-path unwinds under TestingAllocator.
+    let _ = parse_txt("") catch |_| { Vec.[String].new() }
+    let bad_txt_err: [u8; 3] = [10u8, 'a', 'b']
+    let _ = parse_txt(Slice.as_view(bad_txt_err)) catch |_| { Vec.[String].new() }
+    var mx_bad = Vec.[u8].new()
+    for _ in 0usize..12usize {
+        Vec.push(inout mx_bad, 0u8)
+    }
+    push_u16_be(inout mx_bad, 10u16)
+    Vec.push(inout mx_bad, 0xC0u8)
+    Vec.push(inout mx_bad, 0x0Eu8)
+    let _ = parse_mx(Vec.as_slice(mx_bad), 12usize, 4usize) catch |_| {
+        MxRecord.{ preference: 0u16, exchange: String.new() }
+    }
+}
+
+test "dns extended records compression pointers hosts file and resolv conf parsers" {
+    // AAAA validation and Record.as_ipv6.
+    let v6_ref = addr.Ipv6Addr.parse("2001:db8::1") catch |_| {
+        assert(false)
+        addr.IPV6_UNSPECIFIED
+    }
+    let aaaa_bytes = encode_aaaa(in v6_ref)
+    assert(Vec.len(aaaa_bytes) == 16usize)
+    let aaaa_parsed = parse_aaaa(Vec.as_slice(aaaa_bytes)) catch |_| {
+        assert(false)
+        addr.IPV6_UNSPECIFIED
+    }
+    assert(addr.Ipv6Addr.eq(in aaaa_parsed, in v6_ref))
+
+    let rec_aaaa = Record.{
+        name: String.from_str("v6.example.com"),
+        rtype: TYPE_AAAA,
+        rclass: CLASS_IN,
+        ttl: 60u32,
+        rdata: move aaaa_bytes,
+    }
+    match Record.as_ipv6(in rec_aaaa) {
+        .Some(ip6) => assert(addr.Ipv6Addr.eq(in ip6, in v6_ref)),
+        .None => assert(false),
+    }
+
+    var saw_bad_aaaa = false
+    let _ = parse_aaaa("short") catch |e| {
+        match e {
+            .InvalidRdata => { saw_bad_aaaa = true },
+            _ => {},
+        }
+        addr.IPV6_UNSPECIFIED
+    }
+    assert(saw_bad_aaaa)
+
+    // Compressed MX, SRV, CNAME, and PTR payloads referencing "example.com" at offset 12.
+    var pkt = Vec.[u8].new()
+    for _ in 0usize..12usize {
+        Vec.push(inout pkt, 0u8)
+    }
+    let base_domain = encode_name("example.com") catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    Vec.extend_from_slice(inout pkt, Vec.as_slice(base_domain))
+
+    // MX RDATA carrying preference 20 and "mx1." pointing to offset 12.
+    let mx_off = Vec.len(pkt)
+    push_u16_be(inout pkt, 20u16)
+    Vec.push(inout pkt, 3u8)
+    Vec.extend_from_slice(inout pkt, "mx1")
+    Vec.push(inout pkt, 0xC0u8)
+    Vec.push(inout pkt, 0x0Cu8)
+    let mx_len = Vec.len(pkt) - mx_off
+
+    // SRV RDATA carrying priority 10, weight 50, port 5060, and "sip." pointing to offset 12.
+    let srv_off = Vec.len(pkt)
+    push_u16_be(inout pkt, 10u16)
+    push_u16_be(inout pkt, 50u16)
+    push_u16_be(inout pkt, 5060u16)
+    Vec.push(inout pkt, 3u8)
+    Vec.extend_from_slice(inout pkt, "sip")
+    Vec.push(inout pkt, 0xC0u8)
+    Vec.push(inout pkt, 0x0Cu8)
+    let srv_len = Vec.len(pkt) - srv_off
+
+    // CNAME and PTR RDATA carrying "cdn." pointing to offset 12.
+    let cname_off = Vec.len(pkt)
+    Vec.push(inout pkt, 3u8)
+    Vec.extend_from_slice(inout pkt, "cdn")
+    Vec.push(inout pkt, 0xC0u8)
+    Vec.push(inout pkt, 0x0Cu8)
+    let cname_len = Vec.len(pkt) - cname_off
+
+    let mx_dec = parse_mx(Vec.as_slice(pkt), mx_off, mx_len) catch |_| {
+        assert(false)
+        MxRecord.{ preference: 0u16, exchange: String.new() }
+    }
+    assert((mx_dec.preference == 20u16) and (String.as_str(mx_dec.exchange) == "mx1.example.com"))
+
+    let srv_dec = parse_srv(Vec.as_slice(pkt), srv_off, srv_len) catch |_| {
+        assert(false)
+        SrvRecord.{ priority: 0u16, weight: 0u16, port: 0u16, target: String.new() }
+    }
+    assert((srv_dec.priority == 10u16) and (srv_dec.weight == 50u16) and (srv_dec.port == 5060u16))
+    assert(String.as_str(srv_dec.target) == "sip.example.com")
+
+    let cname_dec = parse_name_rdata(Vec.as_slice(pkt), cname_off, cname_len) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(cname_dec) == "cdn.example.com")
+
+    // Pointer loops inside MX, SRV, and name RDATA fail with CompressionLoop.
+    var loop_pkt = Vec.[u8].new()
+    for _ in 0usize..12usize {
+        Vec.push(inout loop_pkt, 0u8)
+    }
+    let mx_loop_off = Vec.len(loop_pkt)
+    push_u16_be(inout loop_pkt, 10u16)
+    Vec.push(inout loop_pkt, 0xC0u8)
+    Vec.push(inout loop_pkt, 0x0Eu8)
+    var saw_mx_loop = false
+    let _ = parse_mx(Vec.as_slice(loop_pkt), mx_loop_off, 4usize) catch |e| {
+        match e {
+            .CompressionLoop => { saw_mx_loop = true },
+            _ => {},
+        }
+        MxRecord.{ preference: 0u16, exchange: String.new() }
+    }
+    assert(saw_mx_loop)
+
+    var srv_loop_pkt = Vec.[u8].new()
+    for _ in 0usize..12usize {
+        Vec.push(inout srv_loop_pkt, 0u8)
+    }
+    push_u16_be(inout srv_loop_pkt, 1u16)
+    push_u16_be(inout srv_loop_pkt, 2u16)
+    push_u16_be(inout srv_loop_pkt, 80u16)
+    Vec.push(inout srv_loop_pkt, 0xC0u8)
+    Vec.push(inout srv_loop_pkt, 0x12u8)
+    var saw_srv_loop = false
+    let _ = parse_srv(Vec.as_slice(srv_loop_pkt), 12usize, 8usize) catch |e| {
+        match e {
+            .CompressionLoop => { saw_srv_loop = true },
+            _ => {},
+        }
+        SrvRecord.{ priority: 0u16, weight: 0u16, port: 0u16, target: String.new() }
+    }
+    assert(saw_srv_loop)
+
+    var saw_name_loop = false
+    let _ = parse_name_rdata(Vec.as_slice(loop_pkt), 14usize, 2usize) catch |e| {
+        match e {
+            .CompressionLoop => { saw_name_loop = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_name_loop)
+
+    // Forward pointer, header pointer (ptr < 12), truncated pointer, out-of-bounds pointer, and trailing RDATA bytes fail.
+    var fwd_pkt = Vec.[u8].new()
+    for _ in 0usize..12usize {
+        Vec.push(inout fwd_pkt, 0u8)
+    }
+    Vec.push(inout fwd_pkt, 0xC0u8)
+    Vec.push(inout fwd_pkt, 0x0Eu8)
+    Vec.push(inout fwd_pkt, 0u8)
+    var saw_fwd_ptr = false
+    let _ = decode_name(Vec.as_slice(fwd_pkt), 12usize) catch |e| {
+        match e {
+            .CompressionLoop => { saw_fwd_ptr = true },
+            _ => {},
+        }
+        (String.new(), 0usize)
+    }
+    assert(saw_fwd_ptr)
+
+    var hdr_ptr_pkt = Vec.[u8].new()
+    for _ in 0usize..12usize {
+        Vec.push(inout hdr_ptr_pkt, 0u8)
+    }
+    Vec.push(inout hdr_ptr_pkt, 0xC0u8)
+    Vec.push(inout hdr_ptr_pkt, 0x04u8)
+    var saw_hdr_ptr = false
+    let _ = decode_name(Vec.as_slice(hdr_ptr_pkt), 12usize) catch |e| {
+        match e {
+            .InvalidName => { saw_hdr_ptr = true },
+            _ => {},
+        }
+        (String.new(), 0usize)
+    }
+    assert(saw_hdr_ptr)
+
+    var trunc_ptr_pkt = Vec.[u8].new()
+    for _ in 0usize..12usize {
+        Vec.push(inout trunc_ptr_pkt, 0u8)
+    }
+    Vec.push(inout trunc_ptr_pkt, 0xC0u8)
+    var saw_trunc_ptr = false
+    let _ = decode_name(Vec.as_slice(trunc_ptr_pkt), 12usize) catch |e| {
+        match e {
+            .TruncatedPacket => { saw_trunc_ptr = true },
+            _ => {},
+        }
+        (String.new(), 0usize)
+    }
+    assert(saw_trunc_ptr)
+
+    var oob_ptr_pkt = Vec.[u8].new()
+    for _ in 0usize..12usize {
+        Vec.push(inout oob_ptr_pkt, 0u8)
+    }
+    Vec.push(inout oob_ptr_pkt, 0xC0u8)
+    Vec.push(inout oob_ptr_pkt, 0xFFu8)
+    var saw_oob_ptr = false
+    let _ = decode_name(Vec.as_slice(oob_ptr_pkt), 12usize) catch |e| {
+        match e {
+            .TruncatedPacket => { saw_oob_ptr = true },
+            _ => {},
+        }
+        (String.new(), 0usize)
+    }
+    assert(saw_oob_ptr)
+
+    // Trailing bytes inside MX, SRV, and name RDATA fail with InvalidRdata.
+    var trailing_pkt = Vec.[u8].new()
+    for _ in 0usize..12usize {
+        Vec.push(inout trailing_pkt, 0u8)
+    }
+    let tr_mx_off = Vec.len(trailing_pkt)
+    push_u16_be(inout trailing_pkt, 10u16)
+    Vec.push(inout trailing_pkt, 1u8)
+    Vec.push(inout trailing_pkt, 'a')
+    Vec.push(inout trailing_pkt, 0u8)
+    Vec.push(inout trailing_pkt, 0x99u8)
+    var saw_mx_trail = false
+    let _ = parse_mx(Vec.as_slice(trailing_pkt), tr_mx_off, 6usize) catch |e| {
+        match e {
+            .InvalidRdata => { saw_mx_trail = true },
+            _ => {},
+        }
+        MxRecord.{ preference: 0u16, exchange: String.new() }
+    }
+    assert(saw_mx_trail)
+
+    let tr_srv_off = Vec.len(trailing_pkt)
+    push_u16_be(inout trailing_pkt, 1u16)
+    push_u16_be(inout trailing_pkt, 2u16)
+    push_u16_be(inout trailing_pkt, 443u16)
+    Vec.push(inout trailing_pkt, 0u8)
+    Vec.push(inout trailing_pkt, 0x77u8)
+    var saw_srv_trail = false
+    let _ = parse_srv(Vec.as_slice(trailing_pkt), tr_srv_off, 8usize) catch |e| {
+        match e {
+            .InvalidRdata => { saw_srv_trail = true },
+            _ => {},
+        }
+        SrvRecord.{ priority: 0u16, weight: 0u16, port: 0u16, target: String.new() }
+    }
+    assert(saw_srv_trail)
+
+    let tr_name_off = Vec.len(trailing_pkt)
+    Vec.push(inout trailing_pkt, 0u8)
+    Vec.push(inout trailing_pkt, 0x55u8)
+    var saw_name_trail = false
+    let _ = parse_name_rdata(Vec.as_slice(trailing_pkt), tr_name_off, 2usize) catch |e| {
+        match e {
+            .InvalidRdata => { saw_name_trail = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_name_trail)
+
+    // RDATA upper bound stops name decoding from reading into the next RR.
+    var overread_pkt = Vec.[u8].new()
+    for _ in 0usize..12usize {
+        Vec.push(inout overread_pkt, 0u8)
+    }
+    Vec.push(inout overread_pkt, 3u8)
+    Vec.extend_from_slice(inout overread_pkt, "abc")
+    Vec.push(inout overread_pkt, 0u8)
+    var saw_rdata_overread = false
+    let _ = parse_name_rdata(Vec.as_slice(overread_pkt), 12usize, 3usize) catch |e| {
+        match e {
+            .TruncatedPacket => { saw_rdata_overread = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_rdata_overread)
+
+    // Truncated TXT RDATA fails with TruncatedPacket, and empty or oversized TXT fails with InvalidRdata.
+    let bad_txt: [u8; 3] = [10u8, 'a', 'b']
+    var saw_bad_txt = false
+    let _ = parse_txt(Slice.as_view(bad_txt)) catch |e| {
+        match e {
+            .TruncatedPacket => { saw_bad_txt = true },
+            _ => {},
+        }
+        Vec.[String].new()
+    }
+    assert(saw_bad_txt)
+
+    var saw_empty_txt = false
+    let _ = parse_txt("") catch |e| {
+        match e {
+            .InvalidRdata => { saw_empty_txt = true },
+            _ => {},
+        }
+        Vec.[String].new()
+    }
+    assert(saw_empty_txt)
+
+    let dummy_parts: [Str; 1] = [""]
+    var saw_empty_enc_txt = false
+    let _ = encode_txt(Slice.sub(Slice.as_view(dummy_parts), 0usize, 0usize)) catch |e| {
+        match e {
+            .InvalidRdata => { saw_empty_enc_txt = true },
+            _ => {},
+        }
+        Vec.[u8].new()
+    }
+    assert(saw_empty_enc_txt)
+
+    var long_txt_str = String.with_capacity(260usize)
+    for _ in 0usize..256usize {
+        String.push_str(inout long_txt_str, "x")
+    }
+    let long_parts: [Str; 1] = [String.as_str(long_txt_str)]
+    var saw_long_txt = false
+    let _ = encode_txt(Slice.as_view(long_parts)) catch |e| {
+        match e {
+            .InvalidRdata => { saw_long_txt = true },
+            _ => {},
+        }
+        Vec.[u8].new()
+    }
+    assert(saw_long_txt)
+
+    // Hosts parser handles comments, blank lines, tabs, IPv4, IPv6, and case-insensitive lookup.
+    let hosts_src: Str = "# Loopback entries\n\n127.0.0.1\tlocalhost localhost.localdomain # inline\n::1 localhost ip6-localhost\nnot-an-ip ignored.local\n192.168.1.50 Api.Internal\n2001:db8::50 api.internal\n"
+    let entries = parse_hosts_file(hosts_src)
+    assert(Vec.len(entries) == 4usize)
+
+    let lo_ips = lookup_hosts(Vec.as_slice(entries), "LocalHost")
+    assert(Vec.len(lo_ips) == 2usize)
+    assert(addr.IpAddr.is_ipv4(in lo_ips[0usize]) and addr.IpAddr.is_loopback(in lo_ips[0usize]))
+    assert(addr.IpAddr.is_ipv6(in lo_ips[1usize]) and addr.IpAddr.is_loopback(in lo_ips[1usize]))
+
+    let api_ips = lookup_hosts(Vec.as_slice(entries), "api.internal.")
+    assert(Vec.len(api_ips) == 2usize)
+    assert_str_eq_dns(addr.IpAddr.format(in api_ips[0usize]), "192.168.1.50")
+    assert_str_eq_dns(addr.IpAddr.format(in api_ips[1usize]), "2001:db8::50")
+
+    let missing_ips = lookup_hosts(Vec.as_slice(entries), "missing.local")
+    assert(Vec.len(missing_ips) == 0usize)
+
+    // Resolv.conf parser applies defaults, comments, search precedence, and resolv.conf(5) option clamps.
+    let empty_cfg = parse_resolv_conf("# empty\n; semicolon comment\n")
+    assert(Vec.len(empty_cfg.nameservers) == 0usize)
+    assert((empty_cfg.ndots == 1u32) and (empty_cfg.timeout_secs == 5u32) and (empty_cfg.attempts == 2u32))
+
+    let resolv_src: Str = "# generated\nnameserver 8.8.8.8\nnameserver 2001:4860:4860::8888\nnameserver fe80::1%eth0\nnameserver invalid-ip\ndomain old.local\nsearch alpha.local beta.local # comment\noptions ndots:2 timeout:3 attempts:4\n"
+    let rcfg = parse_resolv_conf(resolv_src)
+    assert(Vec.len(rcfg.nameservers) == 2usize)
+    assert_str_eq_dns(addr.IpAddr.format(in rcfg.nameservers[0usize]), "8.8.8.8")
+    assert_str_eq_dns(addr.IpAddr.format(in rcfg.nameservers[1usize]), "2001:4860:4860::8888")
+    assert(Vec.len(rcfg.search) == 2usize)
+    assert((String.as_str(rcfg.search[0usize]) == "alpha.local") and (String.as_str(rcfg.search[1usize]) == "beta.local"))
+    assert((rcfg.ndots == 2u32) and (rcfg.timeout_secs == 3u32) and (rcfg.attempts == 4u32))
+
+    // Option clamping for zero, above-max, and u32-overflowing digit strings.
+    let clamp_zero = parse_resolv_conf("options ndots:0 timeout:0 attempts:0\n")
+    assert((clamp_zero.ndots == 0u32) and (clamp_zero.timeout_secs == 1u32) and (clamp_zero.attempts == 1u32))
+
+    let clamp_high = parse_resolv_conf("options ndots:99 timeout:99999999999 attempts:99999999999\n")
+    assert((clamp_high.ndots == 15u32) and (clamp_high.timeout_secs == 30u32) and (clamp_high.attempts == 5u32))
+}
+
+test "dns extended records and config parsers have zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(131072usize, 2048usize)
+    with Alloc = ta {
+        verify_dns_extended_allocs()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }
