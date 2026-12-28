@@ -15,6 +15,7 @@ import sema
 import source
 import std/collections/stable_vec as stable_vec
 import std/collections/str_map as str_map
+import sys/os as os
 import token
 import types
 import x86_64
@@ -210,6 +211,10 @@ pub struct NativeEmitter {
     cb: x86_64.CodeBuf,
     rodata: Vec[u8],
     ro_strs: str_map.StrMap[RodataStrEntry],
+    ro_f32_bits: Vec[u32],
+    ro_f32_offs: Vec[u32],
+    ro_f64_bits: Vec[u64],
+    ro_f64_offs: Vec[u32],
     fn_labels: Vec[u32],
     const_rodata_offs: Vec[u32],
     rt: RuntimeLabels,
@@ -237,6 +242,8 @@ pub struct NativeEmitter {
     last_emitted_tailcall: bool,
     cur_used_regs: Vec[u8],
     cur_unused_caller_gp: Vec[u8],
+    cur_call_saved_xmm_regs: Vec[u8],
+    cur_call_saved_xmm_slots: Vec[i32],
     wild_for_nodes: Vec[u32],
     wild_for_vlids: Vec[u32],
     cur_fn_idx: usize,
@@ -688,6 +695,80 @@ pub fn add_rodata_u64(inout em: NativeEmitter, v: u64) -> u32 needs Alloc {
     off
 }
 
+// Returns a deduplicated .rodata offset for an IEEE-754 f32 bit pattern.
+pub fn add_rodata_f32_dedup(inout em: NativeEmitter, bits: u32) -> u32 needs Alloc {
+    let n = Vec.len(em.ro_f32_bits)
+    for i in 0usize..n {
+        if em.ro_f32_bits[i] == bits {
+            return em.ro_f32_offs[i]
+        }
+    }
+    let off = add_rodata_u32(inout em, bits)
+    Vec.push(inout em.ro_f32_bits, bits)
+    Vec.push(inout em.ro_f32_offs, off)
+    off
+}
+
+// Returns a deduplicated .rodata offset for an IEEE-754 f64 bit pattern.
+pub fn add_rodata_f64_dedup(inout em: NativeEmitter, bits: u64) -> u32 needs Alloc {
+    let n = Vec.len(em.ro_f64_bits)
+    for i in 0usize..n {
+        if em.ro_f64_bits[i] == bits {
+            return em.ro_f64_offs[i]
+        }
+    }
+    let off = add_rodata_u64(inout em, bits)
+    Vec.push(inout em.ro_f64_bits, bits)
+    Vec.push(inout em.ro_f64_offs, off)
+    off
+}
+
+// Loads a compile-time f32 or f64 bit pattern into dst_xmm without clobbering GP registers.
+pub fn emit_load_const_float_xmm(inout em: NativeEmitter, is_f32: bool, bits: u64, dst_xmm: u8) needs Alloc {
+    if bits == 0u64 {
+        if is_f32 {
+            x86_64.xorps(inout em.cb, dst_xmm, dst_xmm)
+        } else {
+            x86_64.xorpd(inout em.cb, dst_xmm, dst_xmm)
+        }
+        return
+    }
+    if is_f32 {
+        let off = add_rodata_f32_dedup(inout em, u32.trunc(bits))
+        x86_64.movss_rip_rodata(inout em.cb, dst_xmm, off)
+    } else {
+        let off = add_rodata_f64_dedup(inout em, bits)
+        x86_64.movsd_rip_rodata(inout em.cb, dst_xmm, off)
+    }
+}
+
+// Saves call-crossing allocated XMM registers to their frame save slots before a call.
+pub fn emit_save_call_xmm(inout em: NativeEmitter) needs Alloc {
+    let n = Vec.len(em.cur_call_saved_xmm_regs)
+    for i in 0usize..n {
+        let slot = em.cur_call_saved_xmm_slots[i]
+        let reg = em.cur_call_saved_xmm_regs[i]
+        x86_64.movdqu_mx(inout em.cb, x86_64.RBP, slot, reg)
+    }
+}
+
+// Restores call-crossing allocated XMM registers from their frame save slots after a call.
+pub fn emit_restore_call_xmm(inout em: NativeEmitter) needs Alloc {
+    let n = Vec.len(em.cur_call_saved_xmm_regs)
+    for i in 0usize..n {
+        let slot = em.cur_call_saved_xmm_slots[i]
+        let reg = em.cur_call_saved_xmm_regs[i]
+        x86_64.movdqu_xm(inout em.cb, reg, x86_64.RBP, slot)
+    }
+}
+
+// Calls lbl while preserving any call-crossing allocated XMM registers in the current function.
+pub fn call_label_preserving_xmm(inout em: NativeEmitter, lbl: u32) needs Alloc {
+    emit_save_call_xmm(inout em)
+    x86_64.call_label(inout em.cb, lbl)
+    emit_restore_call_xmm(inout em)
+}
+
 fn add_rodata_u128_pair(inout em: NativeEmitter, lo: u64, hi: u64) -> u32 needs Alloc {
     align_rodata(inout em, 16usize)
     let off = u32.trunc(Vec.len(em.rodata))
@@ -1050,6 +1131,80 @@ pub fn is_pure_trivial_expr(in pool: ast.AstPool, in sr: sema.SemaResult, id: u3
 
 pub fn is_callee_saved_gp(reg: u8) -> bool {
     (reg == x86_64.RBX) or (reg == x86_64.R12) or (reg == x86_64.R13) or (reg == x86_64.R14) or (reg == x86_64.R15)
+}
+
+@flat
+pub struct FloatConst {
+    valid: bool,
+    is_f32: bool,
+    bits: u64,
+}
+
+fn try_eval_const_float_depth(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    depth: u32,
+) -> FloatConst {
+    let invalid = FloatConst.{ valid: false, is_f32: false, bits: 0u64 }
+    if (id == ast.INVALID_NODE) or (depth > 8u32) { return invalid }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    let ty = unwrap_distinct(sr.types, node_ty(sr, id))
+    if !is_scalar_float(sr.types, ty) {
+        return invalid
+    }
+    let is_f32 = types.kind_of(sr.types, ty) == types.TK_F32
+    if nk == ast.NODE_LITERAL_EXPR {
+        let ltk = u8.trunc(pool.c[idx])
+        if ltk == token.TOK_FLOAT_LIT {
+            let fv = os.parse_f64(intern.get(strings, pool.names[idx]))
+            let bits = if is_f32 { u64.from(bitcast.[u32](f32.trunc(fv))) } else { bitcast.[u64](fv) }
+            return FloatConst.{ valid: true, is_f32: is_f32, bits: bits }
+        }
+        if ltk == token.TOK_INT_LIT {
+            let v = captures.parse_u64_lit(intern.get(strings, pool.names[idx]))
+            let fv = f64.from(v)
+            let bits = if is_f32 { u64.from(bitcast.[u32](f32.trunc(fv))) } else { bitcast.[u64](fv) }
+            return FloatConst.{ valid: true, is_f32: is_f32, bits: bits }
+        }
+        return invalid
+    }
+    if ((nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_FIELD_EXPR)) and (node_tk(sr, id) == sema.TGT_CONST) {
+        let ci = usize.from(node_tgt(sr, id))
+        let vi = sr.consts[ci].val_idx
+        if usize.from(vi) < Vec.len(sr.const_vals) {
+            let cv = sr.const_vals[usize.from(vi)]
+            if cv.kind == sema.CV_FLOAT {
+                let bits = if is_f32 { u64.from(bitcast.[u32](f32.trunc(cv.float_val))) } else { bitcast.[u64](cv.float_val) }
+                return FloatConst.{ valid: true, is_f32: is_f32, bits: bits }
+            }
+        }
+        return invalid
+    }
+    if nk == ast.NODE_UNARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        if op == token.TOK_MINUS {
+            let inner = try_eval_const_float_depth(pool, sr, strings, pool.a[idx], depth + 1u32)
+            if inner.valid and (inner.is_f32 == is_f32) {
+                let flipped = if is_f32 { inner.bits ^ 0x80000000u64 } else { inner.bits ^ 0x8000000000000000u64 }
+                return FloatConst.{ valid: true, is_f32: is_f32, bits: flipped }
+            }
+        }
+        return invalid
+    }
+    invalid
+}
+
+// Evaluates a side-effect-free scalar f32 or f64 compile-time constant expression if possible.
+pub fn try_eval_const_float(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+) -> FloatConst {
+    try_eval_const_float_depth(pool, sr, strings, id, 0u32)
 }
 
 // Evaluates a side-effect-free scalar GP compile-time constant expression if possible.
@@ -1962,6 +2117,10 @@ pub fn new_native_emitter_for_os(
         cb: move cb,
         rodata: Vec.[u8].with_capacity(512usize),
         ro_strs: str_map.StrMap.[RodataStrEntry].with_seed(0u64),
+        ro_f32_bits: Vec.[u32].with_capacity(16usize),
+        ro_f32_offs: Vec.[u32].with_capacity(16usize),
+        ro_f64_bits: Vec.[u64].with_capacity(16usize),
+        ro_f64_offs: Vec.[u32].with_capacity(16usize),
         fn_labels: move fn_labels,
         const_rodata_offs: move const_rodata_offs,
         rt: rt,
@@ -1987,6 +2146,8 @@ pub fn new_native_emitter_for_os(
         last_emitted_tailcall: false,
         cur_used_regs: Vec.[u8].with_capacity(5usize),
         cur_unused_caller_gp: Vec.[u8].with_capacity(6usize),
+        cur_call_saved_xmm_regs: Vec.[u8].with_capacity(8usize),
+        cur_call_saved_xmm_slots: Vec.[i32].with_capacity(8usize),
         wild_for_nodes: Vec.[u32].new(),
         wild_for_vlids: Vec.[u32].new(),
         cur_fn_idx: 0usize,

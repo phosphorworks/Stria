@@ -2230,6 +2230,1171 @@ fn main() -> i32 { 0 }
     }
 }
 
+TEST(NativeOptimizerTest, XmmRegallocAndFpParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_xmm_fp_parity");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& nativeCompiler = selfHost->native;
+
+    constexpr std::string_view kXmmParitySrc = R"(
+module xmm_fp_parity
+
+import std/io as io
+import std/mem as mem
+
+const K_SCALE_F32: f32 = 1.25f32
+const K_NEG_ZERO_F32: f32 = -0.0f32
+const K_NEG_ZERO_F64: f64 = -0.0
+
+table XmmRow {
+    id: u32,
+    weight: f32,
+}
+
+struct XmmClobberAlloc {
+    inner: mem.FixedBufferAllocator,
+    noise: f64,
+    alloc_calls: usize,
+    realloc_calls: usize,
+    free_calls: usize,
+}
+
+impl XmmClobberAlloc {
+    pub fn new(byte_cap: usize) -> XmmClobberAlloc needs Alloc {
+        XmmClobberAlloc.{
+            inner: mem.FixedBufferAllocator.new(byte_cap),
+            noise: 0.75,
+            alloc_calls: 0usize,
+            realloc_calls: 0usize,
+            free_calls: 0usize,
+        }
+    }
+}
+
+impl mem.Allocator for XmmClobberAlloc {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> mem.AllocBlock fails mem.AllocError {
+        self.alloc_calls = self.alloc_calls + 1usize
+        self.noise = (self.noise * 0.25) + (clobber_xmms(self.noise + 0.5, 0) * 0.0009765625)
+        mem.FixedBufferAllocator.alloc(inout self.inner, size, align)?
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: mem.AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> mem.AllocBlock fails mem.AllocError {
+        self.realloc_calls = self.realloc_calls + 1usize
+        self.noise = (self.noise * 0.25) + (clobber_xmms(self.noise + 1.0, 0) * 0.0009765625)
+        mem.FixedBufferAllocator.realloc(inout self.inner, block, new_size, new_align)?
+    }
+
+    pub fn free(inout self: Self, block: mem.AllocBlock) fails mem.AllocError {
+        self.free_calls = self.free_calls + 1usize
+        self.noise = (self.noise * 0.25) + (clobber_xmms(self.noise + 1.5, 0) * 0.0009765625)
+        mem.FixedBufferAllocator.free(inout self.inner, block)?
+    }
+
+    pub fn read_bytes(in self: Self, block: mem.AllocBlock, offset: usize, inout dst: view mut [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.read_bytes(in self.inner, block, offset, inout dst)?
+    }
+
+    pub fn write_bytes(inout self: Self, block: mem.AllocBlock, offset: usize, src: view [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.write_bytes(inout self.inner, block, offset, src)?
+    }
+}
+
+// Leaf function with high f32 XMM register pressure and 10 float parameters (8 reg + 2 stack).
+fn leaf_ten_params_f32(
+    a0: f32, a1: f32, a2: f32, a3: f32, a4: f32,
+    a5: f32, a6: f32, a7: f32, a8: f32, a9: f32,
+    n: usize,
+) -> f32 {
+    var x0: f32 = a0 + 0.5f32
+    var x1: f32 = a1 - 0.25f32
+    var x2: f32 = a2 * K_SCALE_F32
+    var x3: f32 = a3 + a8
+    var x4: f32 = a4 + a9
+    var x5: f32 = a5 - a0
+    var x6: f32 = a6 + a1
+    var x7: f32 = a7 * 0.5f32
+    var x8: f32 = a8 * a9
+    var x9: f32 = a9 - a2
+    var x10: f32 = a0 + a3
+    var x11: f32 = a1 + a4
+    var x12: f32 = a2 + a5
+    var x13: f32 = a6 - a7
+    var x14: f32 = a8 + 1.0f32
+    var x15: f32 = a9 + 2.0f32
+    for i in 0usize..n {
+        let fi = f32.trunc(f64.from(i))
+        x0 = x0 + (x1 * 0.125f32)
+        x1 = x1 + (x2 * 0.0625f32)
+        x2 = x2 - (x3 * 0.03125f32)
+        x3 = x3 + (x4 * 0.015625f32)
+        x4 = x4 - (x5 * 0.0625f32)
+        x5 = x5 + (x6 * 0.03125f32)
+        x6 = x6 + (x7 * 0.015625f32)
+        x7 = x7 - (x8 * 0.0078125f32)
+        x8 = x8 + (x9 * 0.0078125f32)
+        x9 = x9 + (x10 * 0.00390625f32)
+        x10 = x10 - (x11 * 0.00390625f32)
+        x11 = x11 + (x12 * 0.001953125f32)
+        x12 = x12 + (x13 * 0.001953125f32)
+        x13 = x13 - (x14 * 0.0009765625f32)
+        x14 = x14 + (x15 * 0.0009765625f32)
+        x15 = x15 + (fi * 0.00048828125f32)
+        if x0 > 50.0f32 {
+            x0 = x0 - 25.0f32
+        }
+        if x1 < -50.0f32 {
+            x1 = x1 + 25.0f32
+        }
+    }
+    ((((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7))) +
+     (((x8 + x9) + (x10 + x11)) + ((x12 + x13) + (x14 + x15))))
+}
+
+// Non-inlineable helper that clobbers many XMM registers internally.
+fn clobber_xmms(seed: f64, depth: i64) -> f64 {
+    var a0: f64 = seed + 1.125
+    var a1: f64 = seed + 2.25
+    var a2: f64 = seed + 3.375
+    var a3: f64 = seed + 4.5
+    var a4: f64 = seed + 5.625
+    var a5: f64 = seed + 6.75
+    var a6: f64 = seed + 7.875
+    var a7: f64 = seed + 8.125
+    var a8: f64 = seed + 9.25
+    var a9: f64 = seed + 10.375
+    var a10: f64 = seed + 11.5
+    var a11: f64 = seed + 12.625
+    var a12: f64 = seed + 13.75
+    var a13: f64 = seed + 14.875
+    var i: i64 = 0
+    loop {
+        if i >= 4 { break }
+        a0 = a0 + (a1 * 0.25)
+        a1 = a1 - (a2 * 0.125)
+        a2 = a2 + (a3 * 0.0625)
+        a3 = a3 + (a4 * 0.03125)
+        a4 = a4 - (a5 * 0.0625)
+        a5 = a5 + (a6 * 0.03125)
+        a6 = a6 + (a7 * 0.015625)
+        a7 = a7 - (a8 * 0.015625)
+        a8 = a8 + (a9 * 0.0078125)
+        a9 = a9 + (a10 * 0.0078125)
+        a10 = a10 - (a11 * 0.00390625)
+        a11 = a11 + (a12 * 0.00390625)
+        a12 = a12 + (a13 * 0.001953125)
+        a13 = a13 + 0.125
+        i = i + 1
+    }
+    let cur = (((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7))) +
+              (((a8 + a9) + (a10 + a11)) + (a12 + a13))
+    if depth <= 0 {
+        return cur
+    }
+    let sub = clobber_xmms(seed * 0.5 + 0.25, depth - 1)
+    (cur * 0.25) + (sub * 0.5)
+}
+
+// Non-leaf function with 14 live f32/f64 locals crossing nested and recursive calls plus Vec growth.
+fn non_leaf_call_crossing(n: usize) -> u64 needs Alloc {
+    var d0: f64 = 1.5
+    var d1: f64 = -2.25
+    var d2: f64 = 3.75
+    var d3: f64 = 0.125
+    var d4: f64 = 7.5
+    var d5: f64 = -4.5
+    var f0: f32 = 1.25f32
+    var f1: f32 = -0.75f32
+    var f2: f32 = 2.5f32
+    var f3: f32 = 4.25f32
+    var f4: f32 = -3.5f32
+    var f5: f32 = 0.5f32
+    var f6: f32 = 8.0f32
+    var f7: f32 = 1.75f32
+    var log = Vec.[f32].new()
+    for i in 0usize..n {
+        let c = clobber_xmms(d0 + d1, 2)
+        d0 = d0 + (d2 * 0.125) + (c * 0.0009765625)
+        d1 = d1 - (d3 * 0.25)
+        d2 = d2 + (d4 * 0.0625)
+        d3 = d3 + (d5 * 0.03125)
+        d4 = d4 - (d0 * 0.015625)
+        d5 = d5 + (d1 * 0.015625)
+        f0 = f0 + (f1 * 0.25f32)
+        f1 = f1 - (f2 * 0.125f32)
+        f2 = f2 + (f3 * 0.0625f32)
+        f3 = f3 + (f4 * 0.03125f32)
+        f4 = f4 - (f5 * 0.0625f32)
+        f5 = f5 + (f6 * 0.03125f32)
+        f6 = f6 - (f7 * 0.015625f32)
+        f7 = f7 + (f0 * 0.015625f32)
+        Vec.push(inout log, f0 + f7)
+        if i == 3usize {
+            continue
+        }
+        d0 = d0 + 0.0625
+        if d0 > 1000.0 {
+            break
+        }
+    }
+    var sum_v: f32 = 0.0f32
+    let ln = Vec.len(log)
+    for j in 0usize..ln {
+        sum_v = sum_v + log[j]
+    }
+    let d_all = ((d0 + d1) + (d2 + d3)) + (d4 + d5)
+    let f_all = (((f0 + f1) + (f2 + f3)) + ((f4 + f5) + (f6 + f7))) + sum_v
+    bitcast.[u64](d_all) ^ u64.from(bitcast.[u32](f_all))
+}
+
+// Tests mutable float LHS last-use liveness across calls with loop-weighted XMM locals.
+fn mut_lhs_last_use_across_call(seed: f64) -> u64 {
+    var x: f64 = seed + 12.5
+    var y: f64 = seed * 3.5 + 1.25
+    var xf: f32 = f32.trunc(seed) + 9.5f32
+    var yf: f32 = f32.trunc(seed) + 21.25f32
+    for i in 0usize..4usize {
+        let step = f64.from(i) * 0.25
+        x = x + 1.0 + step
+        y = y + 50.0 + step
+        xf = xf + 0.5f32
+        yf = yf + 1.5f32
+    }
+
+    // Last use of mutable x as LHS across a call that clobbers XMM registers.
+    let r_call_f64 = x + clobber_xmms(seed + 0.5, 1)
+
+    // Last use of mutable y as LHS of a branch condition across a call.
+    var r_call_br64: u64 = 0u64
+    if y > clobber_xmms(seed + 1.5, 1) {
+        r_call_br64 = 17u64
+    } else {
+        r_call_br64 = 53u64
+    }
+
+    // Last use of mutable xf and yf as LHS across calls.
+    let r_call_f32 = xf + f32.trunc(clobber_xmms(seed + 2.5, 1))
+    var r_call_br32: u64 = 0u64
+    if yf >= f32.trunc(clobber_xmms(seed + 3.5, 1)) {
+        r_call_br32 = 71u64
+    } else {
+        r_call_br32 = 97u64
+    }
+
+    bitcast.[u64](r_call_f64) ^ u64.from(bitcast.[u32](r_call_f32)) ^ r_call_br64 ^ r_call_br32
+}
+
+// Tests mutable float LHS last-use liveness across XMM-saturating RHS blocks in a call-free function.
+fn mut_lhs_last_use_across_block(seed: f64) -> u64 {
+    var z: f64 = seed + 47.75
+    var b: f64 = seed + 19.25
+    var wf: f32 = f32.trunc(seed) + 9.5f32
+    var bf: f32 = f32.trunc(seed) + 21.25f32
+    z = z + 3.5
+    b = b + 2.5
+    wf = wf + 1.25f32
+    bf = bf + 3.75f32
+
+    // Last use of mutable z as LHS across an RHS block that saturates all 13 XMM registers.
+    let r_blk_f64 = z + {
+        var t0: f64 = seed + 1.0
+        var t1: f64 = seed + 2.0
+        var t2: f64 = seed + 3.0
+        var t3: f64 = seed + 4.0
+        var t4: f64 = seed + 5.0
+        var t5: f64 = seed + 6.0
+        var t6: f64 = seed + 7.0
+        var t7: f64 = seed + 8.0
+        var t8: f64 = seed + 9.0
+        var t9: f64 = seed + 10.0
+        var t10: f64 = seed + 11.0
+        var t11: f64 = seed + 12.0
+        var t12: f64 = seed + 13.0
+        var t13: f64 = seed + 14.0
+        t0 = t0 * t1
+        t2 = t2 * t3
+        t4 = t4 * t5
+        t6 = t6 * t7
+        t8 = t8 * t9
+        t10 = t10 * t11
+        t12 = t12 * t13
+        (((t0 + t2) + (t4 + t6)) + ((t8 + t10) + t12)) * 0.125
+    }
+
+    // Last use of mutable b as LHS of a branch across an XMM-saturating RHS block.
+    var r_blk_br: u64 = 0u64
+    if b > {
+        var u0: f64 = seed + 0.5
+        var u1: f64 = seed + 1.5
+        var u2: f64 = seed + 2.5
+        var u3: f64 = seed + 3.5
+        var u4: f64 = seed + 4.5
+        var u5: f64 = seed + 5.5
+        var u6: f64 = seed + 6.5
+        var u7: f64 = seed + 7.5
+        var u8: f64 = seed + 8.5
+        var u9: f64 = seed + 9.5
+        var u10: f64 = seed + 10.5
+        var u11: f64 = seed + 11.5
+        var u12: f64 = seed + 12.5
+        var u13: f64 = seed + 13.5
+        (((u0 + u1) + (u2 + u3)) + ((u4 + u5) + (u6 + u7))) +
+            (((u8 + u9) + (u10 + u11)) + (u12 + u13)) - 80.0
+    } {
+        r_blk_br = 101u64
+    } else {
+        r_blk_br = 202u64
+    }
+
+    // Last use of mutable f32 locals across an XMM-saturating block and branch.
+    let r_blk_f32 = wf + {
+        var s0: f32 = 1.25f32
+        var s1: f32 = 2.25f32
+        var s2: f32 = 3.25f32
+        var s3: f32 = 4.25f32
+        var s4: f32 = 5.25f32
+        var s5: f32 = 6.25f32
+        var s6: f32 = 7.25f32
+        var s7: f32 = 8.25f32
+        var s8: f32 = 9.25f32
+        var s9: f32 = 10.25f32
+        var s10: f32 = 11.25f32
+        var s11: f32 = 12.25f32
+        var s12: f32 = 13.25f32
+        var s13: f32 = 14.25f32
+        (((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))) +
+            (((s8 + s9) + (s10 + s11)) + (s12 + s13))
+    }
+    var r_f32_br: u64 = 0u64
+    if bf >= {
+        var q0: f32 = 1.0f32
+        var q1: f32 = 2.0f32
+        var q2: f32 = 3.0f32
+        var q3: f32 = 4.0f32
+        var q4: f32 = 5.0f32
+        var q5: f32 = 6.0f32
+        var q6: f32 = 7.0f32
+        var q7: f32 = 8.0f32
+        var q8: f32 = 9.0f32
+        var q9: f32 = 10.0f32
+        var q10: f32 = 11.0f32
+        var q11: f32 = 12.0f32
+        var q12: f32 = 13.0f32
+        var q13: f32 = 14.0f32
+        (((q0 + q1) + (q2 + q3)) + ((q4 + q5) + (q6 + q7))) +
+            (((q8 + q9) + (q10 + q11)) + (q12 + q13)) - 90.0f32
+    } {
+        r_f32_br = 303u64
+    } else {
+        r_f32_br = 404u64
+    }
+
+    bitcast.[u64](r_blk_f64) ^ u64.from(bitcast.[u32](r_blk_f32)) ^ r_blk_br ^ r_f32_br
+}
+
+// Preserves 14 live float locals across Vec, String, Table, and drop callbacks in a custom allocator.
+fn custom_alloc_xmm_preservation() -> u64 needs Alloc {
+    var d0: f64 = 1.125
+    var d1: f64 = -2.375
+    var d2: f64 = 3.625
+    var d3: f64 = 4.875
+    var d4: f64 = -5.25
+    var d5: f64 = 6.75
+    var d6: f64 = -7.125
+    var f0: f32 = 1.5f32
+    var f1: f32 = -2.25f32
+    var f2: f32 = 3.75f32
+    var f3: f32 = -4.125f32
+    var f4: f32 = 5.625f32
+    var f5: f32 = -6.875f32
+    var f6: f32 = 7.375f32
+
+    var clob_alloc = XmmClobberAlloc.new(65536usize)
+    let inner_hash: u64 = {
+        with Alloc = clob_alloc {
+            var v = Vec.[f32].new()
+            for i in 0usize..20usize {
+                Vec.push(inout v, f0 + f32.trunc(f64.from(i)) * 0.25f32)
+            }
+            var s = String.fmt("v={} n={}", Vec.len(v), 42usize)
+            String.push_str(inout s, "-grown-string-payload-to-force-realloc-on-custom-allocator")
+            var tbl = XmmRow.new(4usize)
+            for k in 0usize..6usize {
+                let _ = Table.insert(inout tbl, XmmRow.{ id: u32.trunc(k + 1usize), weight: f1 + f32.trunc(f64.from(k)) })
+            }
+            var vsum: f32 = 0.0f32
+            for j in 0usize..Vec.len(v) {
+                vsum = vsum + v[j]
+            }
+            u64.from(bitcast.[u32](vsum)) ^ u64.from(String.len(s)) ^ (u64.from(Table.len(tbl)) << 16u64)
+        }
+    }
+
+    // Weight all 14 live float locals above 2 * total_call_w so all 13 XMM pool regs allocate across the with Alloc block.
+    for o in 0usize..2usize {
+        for t in 0usize..2usize {
+            let delta64 = f64.from(o + t) * 0.0625
+            let delta32 = f32.trunc(delta64)
+            d0 = d0 + 0.125 + delta64
+            d1 = d1 - 0.0625
+            d2 = d2 + 0.25
+            d3 = d3 - 0.125
+            d4 = d4 + 0.0625
+            d5 = d5 - 0.25
+            d6 = d6 + 0.125
+            f0 = f0 + 0.125f32 + delta32
+            f1 = f1 - 0.0625f32
+            f2 = f2 + 0.25f32
+            f3 = f3 - 0.125f32
+            f4 = f4 + 0.0625f32
+            f5 = f5 - 0.25f32
+            f6 = f6 + 0.125f32
+        }
+    }
+
+    assert(clob_alloc.alloc_calls >= 4usize)
+    assert(clob_alloc.realloc_calls >= 2usize)
+    assert(clob_alloc.free_calls >= 4usize)
+    assert(clob_alloc.noise > 0.0)
+    var h: u64 = inner_hash
+    h = (h *% 131u64) +% bitcast.[u64](d0)
+    h = (h *% 131u64) +% bitcast.[u64](d1)
+    h = (h *% 131u64) +% bitcast.[u64](d2)
+    h = (h *% 131u64) +% bitcast.[u64](d3)
+    h = (h *% 131u64) +% bitcast.[u64](d4)
+    h = (h *% 131u64) +% bitcast.[u64](d5)
+    h = (h *% 131u64) +% bitcast.[u64](d6)
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](f0))
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](f1))
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](f2))
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](f3))
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](f4))
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](f5))
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](f6))
+    h
+}
+
+// Preserves 14 live float locals (including XMM3) across auto-vectorized scalar-broadcast loops.
+fn autovec_scalar_broadcast_preserves_xmm3(
+    inout dst32: view mut [f32],
+    src32: view [f32],
+    scale32: f32,
+    inout dst64: view mut [f64],
+    src64: view [f64],
+    scale64: f64,
+) -> u64 {
+    var d0: f64 = 1.25
+    var d1: f64 = -2.5
+    var d2: f64 = 3.75
+    var d3: f64 = -4.125
+    var d4: f64 = 5.375
+    var d5: f64 = -6.625
+    var d6: f64 = 7.875
+    var f0: f32 = 1.125f32
+    var f1: f32 = -2.25f32
+    var f2: f32 = 3.375f32
+    var f3: f32 = -4.5f32
+    var f4: f32 = 5.625f32
+    var f5: f32 = -6.75f32
+    var f6: f32 = 7.875f32
+
+    let n32 = Slice.len(dst32)
+    for i in 0usize..n32 {
+        dst32[i] = src32[i] * scale32
+    }
+    let n64 = Slice.len(dst64)
+    for j in 0usize..n64 {
+        dst64[j] = src64[j] * scale64
+    }
+
+    var h: u64 = 0u64
+    h = (h *% 131u64) +% bitcast.[u64](d0)
+    h = (h *% 131u64) +% bitcast.[u64](d1)
+    h = (h *% 131u64) +% bitcast.[u64](d2)
+    h = (h *% 131u64) +% bitcast.[u64](d3)
+    h = (h *% 131u64) +% bitcast.[u64](d4)
+    h = (h *% 131u64) +% bitcast.[u64](d5)
+    h = (h *% 131u64) +% bitcast.[u64](d6)
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](f0))
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](f1))
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](f2))
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](f3))
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](f4))
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](f5))
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](f6))
+    for k in 0usize..n32 {
+        h = (h *% 131u64) +% u64.from(bitcast.[u32](dst32[k]))
+    }
+    for m in 0usize..n64 {
+        h = (h *% 131u64) +% bitcast.[u64](dst64[m])
+    }
+    h
+}
+
+fn mutate_inout_f32(inout x: f32, in scale: f32) {
+    x = (x * scale) + 1.5f32
+}
+
+// Mixes f32, f64, u8x16 SIMD, inout address-taken floats, and closure-captured floats.
+fn mixed_simd_inout_closure() -> u64 {
+    var addr_f: f32 = 2.5f32
+    var cap_f: f64 = 3.25
+    let scale_in: f32 = 2.0f32
+    var live_a: f32 = 1.5f32
+    var live_b: f64 = 4.5
+    var v: u8x16 = u8x16.splat(10u8)
+    let bump: fn(f64) -> f64 = |delta: f64| -> f64 {
+        cap_f = cap_f + delta
+        cap_f * 2.0
+    }
+    for i in 0usize..6usize {
+        mutate_inout_f32(inout addr_f, scale_in)
+        let r = bump(live_b * 0.25)
+        live_a = live_a + addr_f
+        live_b = live_b + (r * 0.125)
+        v = v +% u8x16.splat(u8.trunc(i + 1usize))
+        v = v -| u8x16.splat(2u8)
+    }
+    var buf: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    var sl = Slice.as_mut(inout buf)
+    u8x16.store(inout sl, 0usize, v)
+    var ssum: u64 = 0u64
+    for k in 0usize..16usize {
+        ssum = ssum +% u64.from(buf[k])
+    }
+    (bitcast.[u64](live_b) ^ bitcast.[u64](cap_f)) ^ (u64.from(bitcast.[u32](live_a)) ^ u64.from(bitcast.[u32](addr_f))) ^ ssum
+}
+
+// Checks ordered IEEE-754 comparisons (<, <=, >, >= and negations) in branch and value forms.
+fn cmp_ord_mask_f32(a: f32, b: f32) -> u64 {
+    var m: u64 = 0u64
+    if a < b { m = m | 1u64 }
+    if a <= b { m = m | 2u64 }
+    if a > b { m = m | 4u64 }
+    if a >= b { m = m | 8u64 }
+    if !(a < b) { m = m | 64u64 }
+    if !(a <= b) { m = m | 128u64 }
+    if !(a > b) { m = m | 256u64 }
+    if !(a >= b) { m = m | 512u64 }
+    if a < 0.0f32 { m = m | 4096u64 }
+    if a <= 0.0f32 { m = m | 8192u64 }
+    if a > 0.0f32 { m = m | 16384u64 }
+    if a >= 0.0f32 { m = m | 32768u64 }
+    if a < 1.5f32 { m = m | (1u64 << 26u64) }
+    if a <= -1.5f32 { m = m | (1u64 << 27u64) }
+    if a > 1.5f32 { m = m | (1u64 << 28u64) }
+    if a >= -1.5f32 { m = m | (1u64 << 29u64) }
+    if 1.5f32 < a { m = m | (1u64 << 30u64) }
+    if -0.0f32 <= a { m = m | (1u64 << 31u64) }
+    if 1.5f32 > a { m = m | (1u64 << 32u64) }
+    if 0.0f32 >= a { m = m | (1u64 << 33u64) }
+    if (a < b) and (b >= 0.0f32) { m = m | 262144u64 }
+    let v_lt = a < b
+    let v_le = a <= b
+    let v_gt = a > b
+    let v_ge = a >= b
+    if v_lt { m = m | (1u64 << 20u64) }
+    if v_le { m = m | (1u64 << 21u64) }
+    if v_gt { m = m | (1u64 << 22u64) }
+    if v_ge { m = m | (1u64 << 23u64) }
+    m
+}
+
+// Checks equality IEEE-754 comparisons (==, != and negations) in branch and value forms.
+// Kept separate from cmp_ord_mask_f32 to avoid a GCC 16 -O2 NaN jump-threading bug in the C11 oracle.
+fn cmp_eq_mask_f32(a: f32, b: f32) -> u64 {
+    var m: u64 = 0u64
+    if a == b { m = m | 16u64 }
+    if a != b { m = m | 32u64 }
+    if !(a == b) { m = m | 1024u64 }
+    if !(a != b) { m = m | 2048u64 }
+    if a == 0.0f32 { m = m | 65536u64 }
+    if a != 0.0f32 { m = m | 131072u64 }
+    if a == 1.5f32 { m = m | (1u64 << 34u64) }
+    if a != -1.5f32 { m = m | (1u64 << 35u64) }
+    if 1.5f32 == a { m = m | (1u64 << 36u64) }
+    if 0.0f32 != a { m = m | (1u64 << 37u64) }
+    if (a == b) or (a != b) { m = m | 524288u64 }
+    let v_eq = a == b
+    let v_ne = a != b
+    if v_eq { m = m | (1u64 << 24u64) }
+    if v_ne { m = m | (1u64 << 25u64) }
+    m
+}
+
+fn cmp_ord_mask_f64(a: f64, b: f64) -> u64 {
+    var m: u64 = 0u64
+    if a < b { m = m | 1u64 }
+    if a <= b { m = m | 2u64 }
+    if a > b { m = m | 4u64 }
+    if a >= b { m = m | 8u64 }
+    if !(a < b) { m = m | 64u64 }
+    if !(a <= b) { m = m | 128u64 }
+    if !(a > b) { m = m | 256u64 }
+    if !(a >= b) { m = m | 512u64 }
+    if a < -0.0 { m = m | 4096u64 }
+    if a <= 1.5 { m = m | 8192u64 }
+    if a > -1.5 { m = m | 16384u64 }
+    if a >= 0.0 { m = m | 32768u64 }
+    if 1.5 < a { m = m | (1u64 << 30u64) }
+    if -0.0 <= a { m = m | (1u64 << 31u64) }
+    if 1.5 > a { m = m | (1u64 << 32u64) }
+    if 0.0 >= a { m = m | (1u64 << 33u64) }
+    if (a < b) and (b >= 0.0) { m = m | 262144u64 }
+    let v_lt = a < b
+    let v_le = a <= b
+    let v_gt = a > b
+    let v_ge = a >= b
+    if v_lt { m = m | (1u64 << 20u64) }
+    if v_le { m = m | (1u64 << 21u64) }
+    if v_gt { m = m | (1u64 << 22u64) }
+    if v_ge { m = m | (1u64 << 23u64) }
+    m
+}
+
+fn cmp_eq_mask_f64(a: f64, b: f64) -> u64 {
+    var m: u64 = 0u64
+    if a == b { m = m | 16u64 }
+    if a != b { m = m | 32u64 }
+    if !(a == b) { m = m | 1024u64 }
+    if !(a != b) { m = m | 2048u64 }
+    if a == -0.0 { m = m | 65536u64 }
+    if a != 0.0 { m = m | 131072u64 }
+    if 1.5 == a { m = m | (1u64 << 36u64) }
+    if -0.0 != a { m = m | (1u64 << 37u64) }
+    if (a == b) or (a != b) { m = m | 524288u64 }
+    let v_eq = a == b
+    let v_ne = a != b
+    if v_eq { m = m | (1u64 << 24u64) }
+    if v_ne { m = m | (1u64 << 25u64) }
+    m
+}
+
+// Checks rotated-loop ordered FP break guards and negated break guards for f32.
+fn cmp_loop_ord_mask_f32(a: f32, b: f32) -> u64 {
+    var m: u64 = 0u64
+    var k0: i64 = 0
+    loop {
+        if a < b { break }
+        m = m | 1u64
+        k0 = k0 + 1
+        if k0 >= 1 { break }
+    }
+    var k1: i64 = 0
+    loop {
+        if a <= b { break }
+        m = m | 2u64
+        k1 = k1 + 1
+        if k1 >= 1 { break }
+    }
+    var k2: i64 = 0
+    loop {
+        if a > b { break }
+        m = m | 4u64
+        k2 = k2 + 1
+        if k2 >= 1 { break }
+    }
+    var k3: i64 = 0
+    loop {
+        if a >= b { break }
+        m = m | 8u64
+        k3 = k3 + 1
+        if k3 >= 1 { break }
+    }
+    var k4: i64 = 0
+    loop {
+        if !(a < b) { break }
+        m = m | 64u64
+        k4 = k4 + 1
+        if k4 >= 1 { break }
+    }
+    var k5: i64 = 0
+    loop {
+        if !(a <= b) { break }
+        m = m | 128u64
+        k5 = k5 + 1
+        if k5 >= 1 { break }
+    }
+    var k6: i64 = 0
+    loop {
+        if !(a > b) { break }
+        m = m | 256u64
+        k6 = k6 + 1
+        if k6 >= 1 { break }
+    }
+    var k7: i64 = 0
+    loop {
+        if !(a >= b) { break }
+        m = m | 512u64
+        k7 = k7 + 1
+        if k7 >= 1 { break }
+    }
+    m
+}
+
+// Checks rotated-loop equality FP break guards and negated break guards for f32.
+fn cmp_loop_eq_mask_f32(a: f32, b: f32) -> u64 {
+    var m: u64 = 0u64
+    var k0: i64 = 0
+    loop {
+        if a == b { break }
+        m = m | 16u64
+        k0 = k0 + 1
+        if k0 >= 1 { break }
+    }
+    var k1: i64 = 0
+    loop {
+        if a != b { break }
+        m = m | 32u64
+        k1 = k1 + 1
+        if k1 >= 1 { break }
+    }
+    var k2: i64 = 0
+    loop {
+        if !(a == b) { break }
+        m = m | 1024u64
+        k2 = k2 + 1
+        if k2 >= 1 { break }
+    }
+    var k3: i64 = 0
+    loop {
+        if !(a != b) { break }
+        m = m | 2048u64
+        k3 = k3 + 1
+        if k3 >= 1 { break }
+    }
+    m
+}
+
+// Checks rotated-loop ordered FP break guards and negated break guards for f64.
+fn cmp_loop_ord_mask_f64(a: f64, b: f64) -> u64 {
+    var m: u64 = 0u64
+    var k0: i64 = 0
+    loop {
+        if a < b { break }
+        m = m | 1u64
+        k0 = k0 + 1
+        if k0 >= 1 { break }
+    }
+    var k1: i64 = 0
+    loop {
+        if a <= b { break }
+        m = m | 2u64
+        k1 = k1 + 1
+        if k1 >= 1 { break }
+    }
+    var k2: i64 = 0
+    loop {
+        if a > b { break }
+        m = m | 4u64
+        k2 = k2 + 1
+        if k2 >= 1 { break }
+    }
+    var k3: i64 = 0
+    loop {
+        if a >= b { break }
+        m = m | 8u64
+        k3 = k3 + 1
+        if k3 >= 1 { break }
+    }
+    var k4: i64 = 0
+    loop {
+        if !(a < b) { break }
+        m = m | 64u64
+        k4 = k4 + 1
+        if k4 >= 1 { break }
+    }
+    var k5: i64 = 0
+    loop {
+        if !(a <= b) { break }
+        m = m | 128u64
+        k5 = k5 + 1
+        if k5 >= 1 { break }
+    }
+    var k6: i64 = 0
+    loop {
+        if !(a > b) { break }
+        m = m | 256u64
+        k6 = k6 + 1
+        if k6 >= 1 { break }
+    }
+    var k7: i64 = 0
+    loop {
+        if !(a >= b) { break }
+        m = m | 512u64
+        k7 = k7 + 1
+        if k7 >= 1 { break }
+    }
+    m
+}
+
+// Checks rotated-loop equality FP break guards and negated break guards for f64.
+fn cmp_loop_eq_mask_f64(a: f64, b: f64) -> u64 {
+    var m: u64 = 0u64
+    var k0: i64 = 0
+    loop {
+        if a == b { break }
+        m = m | 16u64
+        k0 = k0 + 1
+        if k0 >= 1 { break }
+    }
+    var k1: i64 = 0
+    loop {
+        if a != b { break }
+        m = m | 32u64
+        k1 = k1 + 1
+        if k1 >= 1 { break }
+    }
+    var k2: i64 = 0
+    loop {
+        if !(a == b) { break }
+        m = m | 1024u64
+        k2 = k2 + 1
+        if k2 >= 1 { break }
+    }
+    var k3: i64 = 0
+    loop {
+        if !(a != b) { break }
+        m = m | 2048u64
+        k3 = k3 + 1
+        if k3 >= 1 { break }
+    }
+    m
+}
+
+fn test_ieee_edge_cases() -> u64 {
+    let pz32: f32 = 0.0f32
+    let nz32: f32 = -0.0f32
+    let nan32: f32 = pz32 / pz32
+    let pinf32: f32 = 1.0f32 / pz32
+    let ninf32: f32 = 1.0f32 / nz32
+    let sub32: f32 = bitcast.[f32](1u32)
+
+    let pz64: f64 = 0.0
+    let nz64: f64 = -0.0
+    let nan64: f64 = pz64 / pz64
+    let pinf64: f64 = 1.0 / pz64
+    let ninf64: f64 = 1.0 / nz64
+    let sub64: f64 = bitcast.[f64](1u64)
+
+    var h: u64 = 0u64
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](pz32))
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](nz32))
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](K_NEG_ZERO_F32))
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](pinf32))
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](ninf32))
+    h = (h *% 131u64) +% bitcast.[u64](pz64)
+    h = (h *% 131u64) +% bitcast.[u64](nz64)
+    h = (h *% 131u64) +% bitcast.[u64](K_NEG_ZERO_F64)
+    h = (h *% 131u64) +% bitcast.[u64](pinf64)
+    h = (h *% 131u64) +% bitcast.[u64](ninf64)
+    h = (h *% 131u64) +% u64.from(bitcast.[u32](f32.sqrt(9.0f32)))
+    h = (h *% 131u64) +% bitcast.[u64](f64.sqrt(16.0))
+
+    let vals32: [f32; 8] = [ninf32, -1.5f32, nz32, pz32, sub32, 1.5f32, pinf32, nan32]
+    for i in 0usize..8usize {
+        for j in 0usize..8usize {
+            h = (h *% 131u64) +% (cmp_ord_mask_f32(vals32[i], vals32[j]) | cmp_eq_mask_f32(vals32[i], vals32[j]))
+            h = (h *% 131u64) +% (cmp_loop_ord_mask_f32(vals32[i], vals32[j]) | cmp_loop_eq_mask_f32(vals32[i], vals32[j]))
+        }
+    }
+    let vals64: [f64; 8] = [ninf64, -1.5, nz64, pz64, sub64, 1.5, pinf64, nan64]
+    for i in 0usize..8usize {
+        for j in 0usize..8usize {
+            h = (h *% 131u64) +% (cmp_ord_mask_f64(vals64[i], vals64[j]) | cmp_eq_mask_f64(vals64[i], vals64[j]))
+            h = (h *% 131u64) +% (cmp_loop_ord_mask_f64(vals64[i], vals64[j]) | cmp_loop_eq_mask_f64(vals64[i], vals64[j]))
+        }
+    }
+    h
+}
+
+fn early_return_loop_fp(xs: view [f32], thresh: f32) -> f32 {
+    var acc: f32 = 0.0f32
+    let n = Slice.len(xs)
+    for i in 0usize..n {
+        let v = xs[i]
+        if v < 0.0f32 { continue }
+        acc = acc + f32.sqrt(v + 1.0f32)
+        if acc >= thresh {
+            return acc
+        }
+    }
+    acc
+}
+
+fn main() -> i32 needs Alloc {
+    let r1 = leaf_ten_params_f32(
+        1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32,
+        6.0f32, 7.0f32, 8.0f32, 9.0f32, 10.0f32,
+        25usize,
+    )
+    io.println(u64.from(bitcast.[u32](r1)))
+    io.println(non_leaf_call_crossing(10usize))
+    io.println(mut_lhs_last_use_across_call(3.25))
+    io.println(mut_lhs_last_use_across_block(3.25))
+    io.println(custom_alloc_xmm_preservation())
+    var src32 = Vec.[f32].new()
+    var dst32 = Vec.[f32].new()
+    for i in 0usize..40usize {
+        Vec.push(inout src32, f32.trunc(f64.from(i)) * 0.5f32 + 1.0f32)
+        Vec.push(inout dst32, 0.0f32)
+    }
+    var src64 = Vec.[f64].new()
+    var dst64 = Vec.[f64].new()
+    for i in 0usize..36usize {
+        Vec.push(inout src64, f64.from(i) * 0.25 + 2.0)
+        Vec.push(inout dst64, 0.0)
+    }
+    var dst32_sl = Vec.as_mut_slice(inout dst32)
+    var dst64_sl = Vec.as_mut_slice(inout dst64)
+    io.println(autovec_scalar_broadcast_preserves_xmm3(
+        inout dst32_sl,
+        Vec.as_slice(src32),
+        1.75f32,
+        inout dst64_sl,
+        Vec.as_slice(src64),
+        -0.625,
+    ))
+    io.println(mixed_simd_inout_closure())
+    io.println(test_ieee_edge_cases())
+    let arr: [f32; 6] = [-2.0f32, 3.0f32, 8.0f32, 15.0f32, -1.0f32, 24.0f32]
+    let r5 = early_return_loop_fp(Slice.as_view(arr), 8.5f32)
+    io.println(u64.from(bitcast.[u32](r5)))
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "xmm_fp_parity.stria";
+    const auto cPath = guard.path() / "xmm_fp_parity.c";
+    const auto cBin = guard.path() / "xmm_fp_parity_c";
+    const auto natBin = guard.path() / "xmm_fp_parity_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kXmmParitySrc));
+
+    const ProcResult emitC = runCommand({nativeCompiler.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
+    ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+    std::string cBuildErr;
+    ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(cPath, compilers[0], cBin, cBuildErr)) << cBuildErr;
+    const ProcResult runC = runCommand({cBin.string()});
+    ASSERT_EQ(runC.exitCode, 0) << runC.stderrText;
+
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildNative =
+            runCommand({nativeCompiler.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(buildNative.exitCode, 0) << buildNative.stderrText;
+    }
+    const ProcResult runNative = runCommand({natBin.string()});
+    EXPECT_EQ(runNative.exitCode, runC.exitCode) << "stderr:\n" << runNative.stderrText;
+    EXPECT_EQ(runNative.stdoutText, runC.stdoutText);
+}
+
+TEST(NativeOptimizerTest, XmmFpBranchFusionAndCallSpillDisassembly)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_xmm_fp_disasm");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& nativeCompiler = selfHost->native;
+
+    if (!StriaTest::hasExecutableInPath("objdump")) {
+        GTEST_SKIP() << "objdump is unavailable";
+    }
+
+    const auto hasLineWithBoth = [](std::string_view text, std::string_view a, std::string_view b) -> bool {
+        size_t pos = 0U;
+        while (pos < text.size()) {
+            const size_t nl = text.find('\n', pos);
+            const std::string_view line =
+                (nl == std::string_view::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+            if ((line.find(a) != std::string_view::npos) && (line.find(b) != std::string_view::npos)) {
+                return true;
+            }
+            if (nl == std::string_view::npos) {
+                break;
+            }
+            pos = nl + 1U;
+        }
+        return false;
+    };
+
+    // 1. Verify fused ucomiss+jcc branches, RIP-relative float constants, and xorps zero in a leaf FP loop.
+    constexpr std::string_view kFpBranchProbeSrc = R"(
+module fp_branch_probe
+
+fn fp_loop_step(xs: view [f32], bound: f32) -> f32 {
+    var acc: f32 = 0.0f32
+    let n = Slice.len(xs)
+    for i in 0usize..n {
+        let v = xs[i]
+        if v > bound {
+            acc = acc + (v * 0.5f32)
+        } else if v < -bound {
+            acc = acc - (v * 0.25f32)
+        }
+    }
+    f32.sqrt(acc + 1.0f32)
+}
+
+fn main() -> i32 {
+    let arr: [f32; 4] = [3.0f32, -4.0f32, 0.5f32, 11.0f32]
+    let r = fp_loop_step(Slice.as_view(arr), 1.0f32)
+    if bitcast.[u32](r) == 0x40400000u32 { 0 } else { 1 }
+}
+)";
+    const auto brSrc = guard.path() / "fp_branch_probe.stria";
+    const auto brC = guard.path() / "fp_branch_probe.c";
+    const auto brCBin = guard.path() / "fp_branch_probe_c";
+    const auto brBin = guard.path() / "fp_branch_probe_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(brSrc, kFpBranchProbeSrc));
+    {
+        const ProcResult emitBrC = runCommand({nativeCompiler.string(), "emit-c", brSrc.string(), "-o", brC.string()});
+        ASSERT_EQ(emitBrC.exitCode, 0) << emitBrC.stderrText;
+        std::string cErr;
+        ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(brC, compilers[0], brCBin, cErr)) << cErr;
+    }
+    EXPECT_EQ(runCommand({brCBin.string()}).exitCode, 0);
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult bBr =
+            runCommand({nativeCompiler.string(), "build-native", brSrc.string(), "-o", brBin.string()});
+        ASSERT_EQ(bBr.exitCode, 0) << bBr.stderrText;
+    }
+    EXPECT_EQ(runCommand({brBin.string()}).exitCode, 0);
+    const std::string brDis = disassembleElfExecSegment(brBin, guard.path(), "fp_branch_probe");
+    ASSERT_FALSE(brDis.empty());
+    const size_t brMainPush = brDis.rfind("push   rbp");
+    ASSERT_NE(brMainPush, std::string::npos);
+    ASSERT_GT(brMainPush, 0U);
+    const size_t brFnPush = brDis.rfind("push   rbp", brMainPush - 1U);
+    ASSERT_NE(brFnPush, std::string::npos);
+    const std::string_view brFnAsm = std::string_view(brDis).substr(brFnPush, brMainPush - brFnPush);
+    EXPECT_NE(brFnAsm.find("ucomiss"), std::string_view::npos) << brFnAsm;
+    EXPECT_NE(brFnAsm.find("sqrtss"), std::string_view::npos) << brFnAsm;
+    EXPECT_NE(brFnAsm.find("xorps"), std::string_view::npos) << brFnAsm;
+    const bool hasFusedFpBranch = (brFnAsm.find("\tjbe ") != std::string_view::npos)
+        || (brFnAsm.find("\tjae ") != std::string_view::npos) || (brFnAsm.find("\tja ") != std::string_view::npos)
+        || (brFnAsm.find("\tjb ") != std::string_view::npos);
+    EXPECT_TRUE(hasFusedFpBranch) << "fp_loop_step must emit fused ucomiss+jcc branch:\n" << brFnAsm;
+    const bool hasRipFloatConst =
+        hasLineWithBoth(brFnAsm, "mulss", "[rip+") || hasLineWithBoth(brFnAsm, "addss", "[rip+");
+    EXPECT_TRUE(hasRipFloatConst) << "fp_loop_step must reference RIP-relative rodata float constants on mulss/addss:\n"
+                                  << brFnAsm;
+    EXPECT_EQ(brFnAsm.find("seta"), std::string_view::npos)
+        << "fp_loop_step must fuse float comparisons directly into jcc without seta/setae:\n"
+        << brFnAsm;
+    EXPECT_EQ(brFnAsm.find("setb"), std::string_view::npos)
+        << "fp_loop_step must fuse float comparisons directly into jcc without setb/setbe:\n"
+        << brFnAsm;
+    EXPECT_EQ(brFnAsm.find("sete"), std::string_view::npos)
+        << "fp_loop_step must fuse float comparisons directly into jcc without sete:\n"
+        << brFnAsm;
+    EXPECT_EQ(brFnAsm.find("setne"), std::string_view::npos)
+        << "fp_loop_step must fuse float comparisons directly into jcc without setne:\n"
+        << brFnAsm;
+
+    // 2. Verify non-leaf hot FP locals stay in XMM registers and save/restore via movdqu around calls.
+    constexpr std::string_view kFpCallProbeSrc = R"(
+module fp_call_probe
+
+fn non_inline_sink(x: f64) -> f64 {
+    var a: f64 = x + 1.0
+    var b: f64 = x + 2.0
+    var c: f64 = x + 3.0
+    var d: f64 = x + 4.0
+    var i: i64 = 0
+    loop {
+        if i >= 3 { break }
+        a = a + (b * 0.5)
+        b = b + (c * 0.25)
+        c = c + (d * 0.125)
+        d = d + (a * 0.0625)
+        i = i + 1
+    }
+    let s = (a + b) + (c + d)
+    if s > 1000000.0 {
+        return non_inline_sink(x * 0.5)
+    }
+    s
+}
+
+fn non_leaf_hot_fp(n: usize) -> f64 {
+    var acc: f64 = 1.0
+    var step: f64 = 0.5
+    let seed = non_inline_sink(2.0)
+    for i in 0usize..n {
+        acc = acc + (step * seed)
+        step = step + 0.125
+        if acc > 500.0 {
+            acc = acc - 250.0
+        }
+    }
+    acc + step
+}
+
+fn main() -> i32 {
+    if bitcast.[u64](non_leaf_hot_fp(30usize)) == 0x40776a2f80000000u64 { 0 } else { 1 }
+}
+)";
+    const auto callSrc = guard.path() / "fp_call_probe.stria";
+    const auto callC = guard.path() / "fp_call_probe.c";
+    const auto callCBin = guard.path() / "fp_call_probe_c";
+    const auto callBin = guard.path() / "fp_call_probe_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(callSrc, kFpCallProbeSrc));
+    {
+        const ProcResult emitCallC =
+            runCommand({nativeCompiler.string(), "emit-c", callSrc.string(), "-o", callC.string()});
+        ASSERT_EQ(emitCallC.exitCode, 0) << emitCallC.stderrText;
+        std::string cErr;
+        ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(callC, compilers[0], callCBin, cErr)) << cErr;
+    }
+    EXPECT_EQ(runCommand({callCBin.string()}).exitCode, 0);
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult bCall =
+            runCommand({nativeCompiler.string(), "build-native", callSrc.string(), "-o", callBin.string()});
+        ASSERT_EQ(bCall.exitCode, 0) << bCall.stderrText;
+    }
+    EXPECT_EQ(runCommand({callBin.string()}).exitCode, 0);
+    const std::string callDis = disassembleElfExecSegment(callBin, guard.path(), "fp_call_probe");
+    ASSERT_FALSE(callDis.empty());
+    const size_t callMainPush = callDis.rfind("push   rbp");
+    ASSERT_NE(callMainPush, std::string::npos);
+    ASSERT_GT(callMainPush, 0U);
+    const size_t callFnPush = callDis.rfind("push   rbp", callMainPush - 1U);
+    ASSERT_NE(callFnPush, std::string::npos);
+    const std::string_view callFnAsm = std::string_view(callDis).substr(callFnPush, callMainPush - callFnPush);
+    const size_t callPos = callFnAsm.find("\tcall ");
+    ASSERT_NE(callPos, std::string_view::npos) << callFnAsm;
+    EXPECT_NE(callFnAsm.substr(0U, callPos).find("movdqu"), std::string_view::npos)
+        << "non_leaf_hot_fp must save call-crossing XMM registers with movdqu before call:\n"
+        << callFnAsm;
+    EXPECT_NE(callFnAsm.substr(callPos).find("movdqu"), std::string_view::npos)
+        << "non_leaf_hot_fp must restore call-crossing XMM registers with movdqu after call:\n"
+        << callFnAsm;
+    EXPECT_NE(callFnAsm.find("xmm4"), std::string_view::npos)
+        << "non_leaf_hot_fp must allocate call-crossing FP locals into XMM4..XMM15:\n"
+        << callFnAsm;
+}
+
 #endif
 
 } // namespace NativeOptimizerDetail
