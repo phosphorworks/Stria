@@ -3,37 +3,74 @@
 
 module std/collections/binary_heap
 
+import std/mem as mem
 import std/traits as traits
 
+const NO_SLOT: u32 = 0xFFFF_FFFFu32
+
 // Array-backed binary max-heap ordered by traits.Ord or a caller-supplied comparator.
-pub struct BinaryHeap[T: Plain] {
-    data: Vec[T],
+// Uses a u32 handle array over slot storage so sift operations move handles rather than Affine values.
+pub struct BinaryHeap[T] {
+    heap: Vec[u32],
+    slots: Vec[Vec[T]],
+    next_free: Vec[u32],
+    free_head: u32,
 }
 
-fn sift_up[T: Plain](inout data: Vec[T], start: usize, cmp: fn(T, T) -> i32) {
-    let val = data[start]
+fn alloc_slot[T](inout h: BinaryHeap[T], move val: T) -> u32 needs Alloc {
+    if h.free_head != NO_SLOT {
+        let s = h.free_head
+        let idx = usize.from(s)
+        h.free_head = h.next_free[idx]
+        h.next_free[idx] = NO_SLOT
+        if Vec.capacity(h.slots[idx]) == 0usize {
+            Vec.reserve(inout h.slots[idx], 1usize)
+        }
+        Vec.push(inout h.slots[idx], move val)
+        return s
+    }
+    let idx = Vec.len(h.slots)
+    assert(idx < 0xFFFF_FFFFusize)
+    var slot = Vec.[T].with_capacity(1usize)
+    Vec.push(inout slot, move val)
+    Vec.push(inout h.slots, move slot)
+    Vec.push(inout h.next_free, NO_SLOT)
+    u32.trunc(idx)
+}
+
+fn release_slot_handle[T](inout h: BinaryHeap[T], s: u32) {
+    let idx = usize.from(s)
+    h.next_free[idx] = h.free_head
+    h.free_head = s
+}
+
+fn sift_up[T](inout h: BinaryHeap[T], start: usize, cmp: fn(in T, in T) -> i32) {
+    let moved_slot = h.heap[start]
+    let moved_idx = usize.from(moved_slot)
     var idx = start
     loop {
         if idx == 0usize {
             break
         }
         let parent = (idx - 1usize) / 2usize
-        if cmp(val, data[parent]) > 0 {
-            data[idx] = data[parent]
+        let parent_slot = h.heap[parent]
+        if cmp(in h.slots[moved_idx][0usize], in h.slots[usize.from(parent_slot)][0usize]) > 0 {
+            h.heap[idx] = parent_slot
             idx = parent
         } else {
             break
         }
     }
-    data[idx] = val
+    h.heap[idx] = moved_slot
 }
 
-fn sift_down[T: Plain](inout data: Vec[T], start: usize, cmp: fn(T, T) -> i32) {
-    let n = Vec.len(data)
+fn sift_down[T](inout h: BinaryHeap[T], start: usize, cmp: fn(in T, in T) -> i32) {
+    let n = Vec.len(h.heap)
     if start >= n {
         return
     }
-    let val = data[start]
+    let moved_slot = h.heap[start]
+    let moved_idx = usize.from(moved_slot)
     let half = n / 2usize
     var idx = start
     loop {
@@ -43,129 +80,402 @@ fn sift_down[T: Plain](inout data: Vec[T], start: usize, cmp: fn(T, T) -> i32) {
         let left = (idx * 2usize) + 1usize
         var best = left
         let right = left + 1usize
-        if (right < n) and (cmp(data[right], data[left]) > 0) {
-            best = right
+        if right < n {
+            let r_idx = usize.from(h.heap[right])
+            let l_idx = usize.from(h.heap[left])
+            if cmp(in h.slots[r_idx][0usize], in h.slots[l_idx][0usize]) > 0 {
+                best = right
+            }
         }
-        if cmp(data[best], val) > 0 {
-            data[idx] = data[best]
+        let best_slot = h.heap[best]
+        if cmp(in h.slots[usize.from(best_slot)][0usize], in h.slots[moved_idx][0usize]) > 0 {
+            h.heap[idx] = best_slot
             idx = best
         } else {
             break
         }
     }
-    data[idx] = val
+    h.heap[idx] = moved_slot
 }
 
-impl[T: Plain] BinaryHeap[T] {
+fn heapify_all[T](inout h: BinaryHeap[T], cmp: fn(in T, in T) -> i32) {
+    let n = Vec.len(h.heap)
+    if n <= 1usize {
+        return
+    }
+    var i = n / 2usize
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        sift_down(inout h, i, cmp)
+    }
+}
+
+impl[T] BinaryHeap[T] {
     // Creates an empty BinaryHeap with zero initial allocation.
     pub fn new() -> Self {
-        Self.{ data: Vec.[T].new() }
+        Self.{
+            heap: Vec.[u32].new(),
+            slots: Vec.[Vec[T]].new(),
+            next_free: Vec.[u32].new(),
+            free_head: NO_SLOT,
+        }
     }
 
     // Creates an empty BinaryHeap with reserved element capacity.
     pub fn with_capacity(capacity: usize) -> Self needs Alloc {
-        Self.{ data: Vec.[T].with_capacity(capacity) }
+        Self.{
+            heap: Vec.[u32].with_capacity(capacity),
+            slots: Vec.[Vec[T]].with_capacity(capacity),
+            next_free: Vec.[u32].with_capacity(capacity),
+            free_head: NO_SLOT,
+        }
     }
 
     // Returns the number of elements in the heap.
     pub fn len(in h: Self) -> usize {
-        Vec.len(h.data)
+        Vec.len(h.heap)
+    }
+
+    // Returns the current element capacity of the heap array.
+    pub fn capacity(in h: Self) -> usize {
+        Vec.capacity(h.heap)
     }
 
     // Reports whether the heap contains zero elements.
     pub fn is_empty(in h: Self) -> bool {
-        Vec.is_empty(h.data)
+        Vec.is_empty(h.heap)
+    }
+
+    // Reserves capacity for at least additional more elements.
+    pub fn reserve(inout h: Self, additional: usize) needs Alloc {
+        if additional == 0usize {
+            return
+        }
+        Vec.reserve(inout h.heap, additional)
+        let free_slots = Vec.len(h.slots) - Vec.len(h.heap)
+        if additional > free_slots {
+            let slot_extra = additional - free_slots
+            Vec.reserve(inout h.slots, slot_extra)
+            Vec.reserve(inout h.next_free, slot_extra)
+        }
+    }
+
+    // Compacts the slot storage to fit live elements, freeing all buffers when empty.
+    pub fn shrink_to_fit(inout h: Self) needs Alloc {
+        let n = Vec.len(h.heap)
+        if n == 0usize {
+            h.heap = Vec.[u32].new()
+            h.slots = Vec.[Vec[T]].new()
+            h.next_free = Vec.[u32].new()
+            h.free_head = NO_SLOT
+            return
+        }
+        var new_heap = Vec.[u32].with_capacity(n)
+        var new_slots = Vec.[Vec[T]].with_capacity(n)
+        var new_next = Vec.[u32].with_capacity(n)
+        for i in 0usize..n {
+            let old_idx = usize.from(h.heap[i])
+            match Vec.pop(inout h.slots[old_idx]) {
+                .Some(val) => {
+                    var slot = Vec.[T].with_capacity(1usize)
+                    Vec.push(inout slot, move val)
+                    Vec.push(inout new_slots, move slot)
+                    Vec.push(inout new_next, NO_SLOT)
+                    Vec.push(inout new_heap, u32.trunc(i))
+                },
+                .None => {},
+            }
+        }
+        h.heap = move new_heap
+        h.slots = move new_slots
+        h.next_free = move new_next
+        h.free_head = NO_SLOT
     }
 
     // Removes all elements from the heap while keeping allocated capacity.
     pub fn clear(inout h: Self) {
-        Vec.clear(inout h.data)
+        let n = Vec.len(h.heap)
+        for i in 0usize..n {
+            let s = h.heap[i]
+            Vec.clear(inout h.slots[usize.from(s)])
+            release_slot_handle(inout h, s)
+        }
+        Vec.clear(inout h.heap)
     }
 
-    // Returns the greatest element without removing it, or None if empty.
-    pub fn peek(in h: Self) -> Option[T] {
-        if Vec.is_empty(h.data) {
-            return Option.[T].None
+    // Runs f with a shared borrow of the greatest element, or returns None when empty.
+    pub fn peek_with[R](in h: Self, move f: fn mut(in T) -> R needs ..) -> Option[R] needs .. {
+        if Vec.is_empty(h.heap) {
+            return Option.[R].None
         }
-        Option.[T].Some(h.data[0usize])
+        let top_idx = usize.from(h.heap[0usize])
+        Option.[R].Some(f(in h.slots[top_idx][0usize]))
+    }
+
+    // Runs f with mutable access to the top element and restores the heap invariant under cmp.
+    pub fn peek_mut_by[R](
+        inout h: Self,
+        cmp: fn(in T, in T) -> i32,
+        move f: fn mut(inout T) -> R needs ..
+    ) -> Option[R] needs .. {
+        if Vec.is_empty(h.heap) {
+            return Option.[R].None
+        }
+        let top_idx = usize.from(h.heap[0usize])
+        let res = f(inout h.slots[top_idx][0usize])
+        sift_down(inout h, 0usize, cmp)
+        Option.[R].Some(move res)
     }
 
     // Inserts val into the heap in O(log n) time using comparator cmp.
-    pub fn push_by(inout h: Self, val: T, cmp: fn(T, T) -> i32) needs Alloc {
-        Vec.push(inout h.data, val)
-        let last = Vec.len(h.data) - 1usize
-        sift_up(inout h.data, last, cmp)
+    pub fn push_by(inout h: Self, move val: T, cmp: fn(in T, in T) -> i32) needs Alloc {
+        let slot = alloc_slot(inout h, move val)
+        Vec.push(inout h.heap, slot)
+        let last = Vec.len(h.heap) - 1usize
+        sift_up(inout h, last, cmp)
     }
 
     // Removes and returns the greatest element under cmp, or None if empty.
-    pub fn pop_by(inout h: Self, cmp: fn(T, T) -> i32) -> Option[T] {
-        let n = Vec.len(h.data)
+    pub fn pop_by(inout h: Self, cmp: fn(in T, in T) -> i32) -> Option[T] {
+        let n = Vec.len(h.heap)
         if n == 0usize {
             return Option.[T].None
         }
-        let top = h.data[0usize]
-        match Vec.pop(inout h.data) {
-            .Some(last) => {
-                if !Vec.is_empty(h.data) {
-                    h.data[0usize] = last
-                    sift_down(inout h.data, 0usize, cmp)
+        let top_slot = h.heap[0usize]
+        match Vec.pop(inout h.heap) {
+            .Some(last_slot) => {
+                if !Vec.is_empty(h.heap) {
+                    h.heap[0usize] = last_slot
+                    sift_down(inout h, 0usize, cmp)
                 }
             },
             .None => {},
         }
-        Option.[T].Some(top)
+        let val = Vec.pop(inout h.slots[usize.from(top_slot)])
+        release_slot_handle(inout h, top_slot)
+        move val
     }
 
     // Replaces the top element with val under cmp in one sift-down and returns the prior top.
-    pub fn replace_top_by(inout h: Self, val: T, cmp: fn(T, T) -> i32) -> Option[T] needs Alloc {
-        if Vec.is_empty(h.data) {
-            Vec.push(inout h.data, val)
+    pub fn replace_top_by(inout h: Self, move val: T, cmp: fn(in T, in T) -> i32) -> Option[T] needs Alloc {
+        if Vec.is_empty(h.heap) {
+            Self.push_by(inout h, move val, cmp)
             return Option.[T].None
         }
-        let prev = h.data[0usize]
-        h.data[0usize] = val
-        sift_down(inout h.data, 0usize, cmp)
-        Option.[T].Some(prev)
+        let top_idx = usize.from(h.heap[0usize])
+        let prev = Vec.pop(inout h.slots[top_idx])
+        Vec.push(inout h.slots[top_idx], move val)
+        sift_down(inout h, 0usize, cmp)
+        move prev
     }
 
-    // Builds a BinaryHeap from a slice in O(n) time using Floyd bottom-up heapify.
-    pub fn from_slice_by(src: view [T], cmp: fn(T, T) -> i32) -> Self needs Alloc {
-        let n = Slice.len(src)
-        var data = Vec.[T].with_capacity(n)
-        Vec.extend_from_slice(inout data, src)
-        if n > 1usize {
-            var i = n / 2usize
-            loop {
-                if i == 0usize {
-                    break
+    // Pushes val and pops the greatest element in a single operation (returns val if it is greatest).
+    pub fn push_pop_by(inout h: Self, move val: T, cmp: fn(in T, in T) -> i32) -> T needs Alloc {
+        if Vec.is_empty(h.heap) {
+            return move val
+        }
+        let top_idx = usize.from(h.heap[0usize])
+        if cmp(in val, in h.slots[top_idx][0usize]) >= 0 {
+            return move val
+        }
+        match Self.replace_top_by(inout h, move val, cmp) {
+            .Some(prev) => move prev,
+            .None => {
+                assert(false)
+                loop {}
+            },
+        }
+    }
+
+    // Visits every live element in heap array order with a shared borrow.
+    pub fn each(in h: Self, move f: fn mut(in T) needs ..) needs .. {
+        let n = Vec.len(h.heap)
+        for i in 0usize..n {
+            let idx = usize.from(h.heap[i])
+            f(in h.slots[idx][0usize])
+        }
+    }
+
+    // Keeps only elements for which pred returns true and rebuilds the heap in O(n) time.
+    pub fn retain_by(inout h: Self, cmp: fn(in T, in T) -> i32, move pred: fn mut(in T) -> bool needs ..) needs .. {
+        let n = Vec.len(h.heap)
+        var write_idx: usize = 0usize
+        for read_idx in 0usize..n {
+            let s = h.heap[read_idx]
+            let s_idx = usize.from(s)
+            if pred(in h.slots[s_idx][0usize]) {
+                if write_idx != read_idx {
+                    h.heap[write_idx] = s
                 }
-                i = i - 1usize
-                sift_down(inout data, i, cmp)
+                write_idx = write_idx + 1usize
+            } else {
+                Vec.clear(inout h.slots[s_idx])
+                release_slot_handle(inout h, s)
             }
         }
-        Self.{ data: move data }
+        loop {
+            if Vec.len(h.heap) <= write_idx {
+                break
+            }
+            let _ = Vec.pop(inout h.heap)
+        }
+        heapify_all(inout h, cmp)
+    }
+
+    // Moves all elements from other into h and restores the heap invariant in O(n) time.
+    pub fn append_by(inout h: Self, move other: Self, cmp: fn(in T, in T) -> i32) needs Alloc {
+        var src = move other
+        let sn = Vec.len(src.heap)
+        if sn == 0usize {
+            return
+        }
+        Self.reserve(inout h, sn)
+        loop {
+            match Vec.pop(inout src.heap) {
+                .Some(s) => match Vec.pop(inout src.slots[usize.from(s)]) {
+                    .Some(val) => {
+                        let dst = alloc_slot(inout h, move val)
+                        Vec.push(inout h.heap, dst)
+                    },
+                    .None => {},
+                },
+                .None => { break },
+            }
+        }
+        heapify_all(inout h, cmp)
+    }
+
+    // Consumes the heap and returns all elements sorted in ascending order under cmp.
+    pub fn into_sorted_vec_by(move h: Self, cmp: fn(in T, in T) -> i32) -> Vec[T] needs Alloc {
+        var src = move h
+        let n = Vec.len(src.heap)
+        var desc = Vec.[T].with_capacity(n)
+        loop {
+            match Self.pop_by(inout src, cmp) {
+                .Some(v) => Vec.push(inout desc, move v),
+                .None => { break },
+            }
+        }
+        var asc = Vec.[T].with_capacity(n)
+        loop {
+            match Vec.pop(inout desc) {
+                .Some(v) => Vec.push(inout asc, move v),
+                .None => { break },
+            }
+        }
+        move asc
     }
 }
 
-impl[T: Plain + traits.Ord] BinaryHeap[T] {
+impl[T: Plain] BinaryHeap[T] {
+    // Returns a copy of the greatest element without removing it, or None if empty.
+    pub fn peek(in h: Self) -> Option[T] {
+        if Vec.is_empty(h.heap) {
+            return Option.[T].None
+        }
+        Option.[T].Some(h.slots[usize.from(h.heap[0usize])][0usize])
+    }
+
+    // Builds a BinaryHeap from a slice in O(n) time using Floyd bottom-up heapify.
+    pub fn from_slice_by(src: view [T], cmp: fn(in T, in T) -> i32) -> Self needs Alloc {
+        let n = Slice.len(src)
+        var h = Self.with_capacity(n)
+        for i in 0usize..n {
+            let slot = alloc_slot(inout h, src[i])
+            Vec.push(inout h.heap, slot)
+        }
+        heapify_all(inout h, cmp)
+        move h
+    }
+}
+
+impl[T: traits.Ord] BinaryHeap[T] {
     // Inserts val into the max-heap in O(log n) time using traits.Ord.
-    pub fn push(inout h: Self, val: T) needs Alloc {
-        Self.push_by(inout h, val, |a, b| T.cmp(a, b))
+    pub fn push(inout h: Self, move val: T) needs Alloc {
+        Self.push_by(inout h, move val, |in a, in b| T.cmp(in a, in b))
     }
 
     // Removes and returns the greatest element using traits.Ord, or None if empty.
     pub fn pop(inout h: Self) -> Option[T] {
-        Self.pop_by(inout h, |a, b| T.cmp(a, b))
+        Self.pop_by(inout h, |in a, in b| T.cmp(in a, in b))
     }
 
     // Replaces the top element with val using traits.Ord and returns the prior top.
-    pub fn replace_top(inout h: Self, val: T) -> Option[T] needs Alloc {
-        Self.replace_top_by(inout h, val, |a, b| T.cmp(a, b))
+    pub fn replace_top(inout h: Self, move val: T) -> Option[T] needs Alloc {
+        Self.replace_top_by(inout h, move val, |in a, in b| T.cmp(in a, in b))
     }
 
+    // Pushes val and pops the greatest element using traits.Ord in a single operation.
+    pub fn push_pop(inout h: Self, move val: T) -> T needs Alloc {
+        Self.push_pop_by(inout h, move val, |in a, in b| T.cmp(in a, in b))
+    }
+
+    // Runs f with mutable access to the top element and restores max-heap order under traits.Ord.
+    pub fn peek_mut[R](inout h: Self, move f: fn mut(inout T) -> R) -> Option[R] {
+        if Vec.is_empty(h.heap) {
+            return Option.[R].None
+        }
+        let top_idx = usize.from(h.heap[0usize])
+        let res = f(inout h.slots[top_idx][0usize])
+        sift_down(inout h, 0usize, |in a, in b| T.cmp(in a, in b))
+        Option.[R].Some(move res)
+    }
+
+    // Runs an allocating closure f with mutable access to the top element and restores max-heap order.
+    pub fn peek_mut_alloc[R](inout h: Self, move f: fn mut(inout T) -> R needs Alloc) -> Option[R] needs Alloc {
+        if Vec.is_empty(h.heap) {
+            return Option.[R].None
+        }
+        let top_idx = usize.from(h.heap[0usize])
+        let res = f(inout h.slots[top_idx][0usize])
+        sift_down(inout h, 0usize, |in a, in b| T.cmp(in a, in b))
+        Option.[R].Some(move res)
+    }
+
+    // Keeps only elements matching pred and restores max-heap order under traits.Ord.
+    pub fn retain(inout h: Self, move pred: fn mut(in T) -> bool) {
+        let n = Vec.len(h.heap)
+        var write_idx: usize = 0usize
+        for read_idx in 0usize..n {
+            let s = h.heap[read_idx]
+            let s_idx = usize.from(s)
+            if pred(in h.slots[s_idx][0usize]) {
+                if write_idx != read_idx {
+                    h.heap[write_idx] = s
+                }
+                write_idx = write_idx + 1usize
+            } else {
+                Vec.clear(inout h.slots[s_idx])
+                release_slot_handle(inout h, s)
+            }
+        }
+        loop {
+            if Vec.len(h.heap) <= write_idx {
+                break
+            }
+            let _ = Vec.pop(inout h.heap)
+        }
+        heapify_all(inout h, |in a, in b| T.cmp(in a, in b))
+    }
+
+    // Moves all elements from other into h and restores max-heap order under traits.Ord.
+    pub fn append(inout h: Self, move other: Self) needs Alloc {
+        Self.append_by(inout h, move other, |in a, in b| T.cmp(in a, in b))
+    }
+
+    // Consumes the heap and returns all elements sorted ascending under traits.Ord.
+    pub fn into_sorted_vec(move h: Self) -> Vec[T] needs Alloc {
+        Self.into_sorted_vec_by(move h, |in a, in b| T.cmp(in a, in b))
+    }
+}
+
+impl[T: Plain + traits.Ord] BinaryHeap[T] {
     // Builds a BinaryHeap from a slice in O(n) time using traits.Ord.
     pub fn from_slice(src: view [T]) -> Self needs Alloc {
-        Self.from_slice_by(src, |a, b| T.cmp(a, b))
+        Self.from_slice_by(src, |in a, in b| T.cmp(in a, in b))
     }
 }
 
@@ -275,4 +585,87 @@ test "binary heap max min replace_top and floyd heapify" {
         .None => assert(false),
     }
     assert(BinaryHeap.is_empty(in one_h))
+}
+
+fn verify_binary_heap_affine() needs Alloc {
+    var h = BinaryHeap.[String].new()
+    BinaryHeap.reserve(inout h, 8usize)
+    BinaryHeap.push(inout h, String.from_str("delta"))
+    BinaryHeap.push(inout h, String.from_str("alpha"))
+    BinaryHeap.push(inout h, String.from_str("omega"))
+    BinaryHeap.push(inout h, String.from_str("gamma"))
+
+    match BinaryHeap.peek_with.[bool](in h, |in s| String.as_str(s) == "omega") {
+        .Some(ok) => assert(ok),
+        .None => assert(false),
+    }
+
+    // push_pop with greater element returns it directly without changing heap.
+    let top_out = BinaryHeap.push_pop(inout h, String.from_str("zeta"))
+    assert(String.as_str(top_out) == "zeta")
+    // push_pop with smaller element pops omega and inserts beta.
+    let popped = BinaryHeap.push_pop(inout h, String.from_str("beta"))
+    assert(String.as_str(popped) == "omega")
+
+    // peek_mut_alloc lowers top ("gamma") to "aaa" and sifts down so "delta" becomes top.
+    let _ = BinaryHeap.peek_mut_alloc.[usize](inout h, |inout s| {
+        s = String.from_str("aaa")
+        String.len(s)
+    })
+    match BinaryHeap.peek_with.[bool](in h, |in s| String.as_str(s) == "delta") {
+        .Some(ok) => assert(ok),
+        .None => assert(false),
+    }
+
+    BinaryHeap.retain(inout h, |in s| String.as_str(s) != "aaa")
+    assert(BinaryHeap.len(in h) == 3usize)
+    BinaryHeap.shrink_to_fit(inout h)
+
+    var extra = BinaryHeap.[String].new()
+    BinaryHeap.push(inout extra, String.from_str("epsilon"))
+    BinaryHeap.append(inout h, move extra)
+    assert(BinaryHeap.len(in h) == 4usize)
+
+    var seen: usize = 0usize
+    BinaryHeap.each(in h, |in _s| {
+        seen = seen + 1usize
+    })
+    assert(seen == 4usize)
+
+    let sorted = BinaryHeap.into_sorted_vec(move h)
+    assert(Vec.len(sorted) == 4usize)
+    assert(String.as_str(sorted[0usize]) == "alpha")
+    assert(String.as_str(sorted[1usize]) == "beta")
+    assert(String.as_str(sorted[2usize]) == "delta")
+    assert(String.as_str(sorted[3usize]) == "epsilon")
+
+    // Clear with live Affine values, then re-push and verify reserve handles free slots cleanly.
+    var h2 = BinaryHeap.[String].new()
+    BinaryHeap.push(inout h2, String.from_str("one"))
+    BinaryHeap.push(inout h2, String.from_str("two"))
+    BinaryHeap.clear(inout h2)
+    assert(BinaryHeap.is_empty(in h2))
+    BinaryHeap.reserve(inout h2, 4usize)
+    BinaryHeap.push(inout h2, String.from_str("three"))
+    match BinaryHeap.pop(inout h2) {
+        .Some(s) => assert(String.as_str(s) == "three"),
+        .None => assert(false),
+    }
+    BinaryHeap.shrink_to_fit(inout h2)
+    assert(BinaryHeap.capacity(in h2) == 0usize)
+}
+
+test "BinaryHeap supports Affine String push_pop peek_mut retain append into_sorted_vec and zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        verify_binary_heap_affine()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

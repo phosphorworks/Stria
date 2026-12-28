@@ -3,6 +3,8 @@
 
 module std/collections/small_vec
 
+import std/mem as mem
+
 // Stack-backed vector storing up to N elements inline before spilling to a heap Vec.
 pub struct SmallVec[T: Plain + ZeroValid, const N: usize] {
     inline_buf: [T; N],
@@ -20,6 +22,13 @@ impl[T: Plain + ZeroValid, const N: usize] SmallVec[T, N] {
             on_heap: false,
             ..zeroed
         }
+    }
+
+    // Builds a SmallVec from src, staying inline whenever Slice.len(src) <= N.
+    pub fn from_slice(src: view [T]) -> Self needs Alloc {
+        var sv = Self.new()
+        Self.extend_from_slice(inout sv, src)
+        move sv
     }
 
     // Returns the number of elements stored in sv.
@@ -50,6 +59,63 @@ impl[T: Plain + ZeroValid, const N: usize] SmallVec[T, N] {
         sv.on_heap
     }
 
+    // Ensures capacity for at least additional more elements, spilling to the heap if needed.
+    pub fn reserve(inout sv: Self, additional: usize) needs Alloc {
+        if additional == 0usize {
+            return
+        }
+        let cur_len = Self.len(in sv)
+        assert(additional <= ((~0usize) - cur_len))
+        if sv.on_heap {
+            Vec.reserve(inout sv.heap, additional)
+            return
+        }
+        let needed = cur_len + additional
+        let inline_cap: usize = N
+        if needed <= inline_cap {
+            return
+        }
+        var h = Vec.[T].with_capacity(needed)
+        for i in 0usize..sv.inline_len {
+            Vec.push(inout h, sv.inline_buf[i])
+        }
+        sv.heap = move h
+        sv.inline_len = 0usize
+        sv.on_heap = true
+    }
+
+    // Resizes sv to new_len elements, filling new slots with fill.
+    pub fn resize(inout sv: Self, new_len: usize, fill: T) needs Alloc {
+        let cur = Self.len(in sv)
+        if new_len <= cur {
+            Self.truncate(inout sv, new_len)
+            return
+        }
+        Self.reserve(inout sv, new_len - cur)
+        if sv.on_heap {
+            Vec.resize(inout sv.heap, new_len, fill)
+        } else {
+            for i in sv.inline_len..new_len {
+                sv.inline_buf[i] = fill
+            }
+            sv.inline_len = new_len
+        }
+    }
+
+    // Shortens sv to at most new_len elements.
+    pub fn truncate(inout sv: Self, new_len: usize) {
+        if sv.on_heap {
+            loop {
+                if Vec.len(sv.heap) <= new_len {
+                    break
+                }
+                let _ = Vec.pop(inout sv.heap)
+            }
+        } else if new_len < sv.inline_len {
+            sv.inline_len = new_len
+        }
+    }
+
     // Appends val to sv, spilling inline elements to the heap if length exceeds N.
     pub fn push(inout sv: Self, val: T) needs Alloc {
         if sv.on_heap {
@@ -72,6 +138,60 @@ impl[T: Plain + ZeroValid, const N: usize] SmallVec[T, N] {
         sv.heap = move h
         sv.inline_len = 0usize
         sv.on_heap = true
+    }
+
+    // Inserts val at idx, shifting later elements right. Traps if idx > len.
+    pub fn insert(inout sv: Self, idx: usize, val: T) needs Alloc {
+        let cur = Self.len(in sv)
+        assert(idx <= cur)
+        Self.push(inout sv, val)
+        var s = Self.as_mut_slice(inout sv)
+        var i = cur
+        loop {
+            if i <= idx {
+                break
+            }
+            s[i] = s[i - 1usize]
+            i = i - 1usize
+        }
+        s[idx] = val
+    }
+
+    // Removes and returns the element at idx, shifting later elements left. Traps if idx >= len.
+    pub fn remove(inout sv: Self, idx: usize) -> T {
+        let cur = Self.len(in sv)
+        assert(idx < cur)
+        let removed = if sv.on_heap { sv.heap[idx] } else { sv.inline_buf[idx] }
+        {
+            var s = Self.as_mut_slice(inout sv)
+            var i = idx
+            loop {
+                if (i + 1usize) >= cur {
+                    break
+                }
+                s[i] = s[i + 1usize]
+                i = i + 1usize
+            }
+        }
+        Self.truncate(inout sv, cur - 1usize)
+        removed
+    }
+
+    // Removes and returns the element at idx in O(1) time by moving the last element into its place.
+    pub fn swap_remove(inout sv: Self, idx: usize) -> T {
+        let cur = Self.len(in sv)
+        assert(idx < cur)
+        let last = cur - 1usize
+        let removed = if sv.on_heap { sv.heap[idx] } else { sv.inline_buf[idx] }
+        if idx != last {
+            if sv.on_heap {
+                sv.heap[idx] = sv.heap[last]
+            } else {
+                sv.inline_buf[idx] = sv.inline_buf[last]
+            }
+        }
+        Self.truncate(inout sv, last)
+        removed
     }
 
     // Removes and returns the last element, or None if sv is empty.
@@ -98,6 +218,38 @@ impl[T: Plain + ZeroValid, const N: usize] SmallVec[T, N] {
             return Option.[T].Some(sv.inline_buf[idx])
         }
         Option.[T].None
+    }
+
+    // Returns the first element of sv, or None if empty.
+    pub fn first(in sv: Self) -> Option[T] {
+        Self.get(in sv, 0usize)
+    }
+
+    // Returns the last element of sv, or None if empty.
+    pub fn last(in sv: Self) -> Option[T] {
+        let n = Self.len(in sv)
+        if n == 0usize {
+            return Option.[T].None
+        }
+        Self.get(in sv, n - 1usize)
+    }
+
+    // Runs f with a shared borrow of element idx, or returns None when out of bounds.
+    pub fn with_ref[R](in sv: Self, idx: usize, move f: fn mut(in T) -> R needs ..) -> Option[R] needs .. {
+        let s = Self.as_slice(in sv)
+        if idx >= Slice.len(s) {
+            return Option.[R].None
+        }
+        Option.[R].Some(f(in s[idx]))
+    }
+
+    // Runs f with exclusive mutable access to element idx, or returns None when out of bounds.
+    pub fn with_mut[R](inout sv: Self, idx: usize, move f: fn mut(inout T) -> R needs ..) -> Option[R] needs .. {
+        var s = Self.as_mut_slice(inout sv)
+        if idx >= Slice.len(s) {
+            return Option.[R].None
+        }
+        Option.[R].Some(f(inout s[idx]))
     }
 
     // Overwrites the element at idx with val. Traps if idx is out of bounds.
@@ -128,6 +280,70 @@ impl[T: Plain + ZeroValid, const N: usize] SmallVec[T, N] {
             let n = sv.inline_len
             Slice.sub(Slice.as_mut(inout sv.inline_buf), 0usize, n)
         }
+    }
+
+    // Visits every element in index order with a shared borrow.
+    pub fn each(in sv: Self, move f: fn mut(in T) needs ..) needs .. {
+        let s = Self.as_slice(in sv)
+        for i in 0usize..Slice.len(s) {
+            f(in s[i])
+        }
+    }
+
+    // Visits every element in index order with exclusive mutable access.
+    pub fn each_mut(inout sv: Self, move f: fn mut(inout T) needs ..) needs .. {
+        var s = Self.as_mut_slice(inout sv)
+        for i in 0usize..Slice.len(s) {
+            f(inout s[i])
+        }
+    }
+
+    // Keeps only elements for which pred returns true, preserving order.
+    pub fn retain(inout sv: Self, move pred: fn mut(inout T) -> bool needs ..) needs .. {
+        let n = Self.len(in sv)
+        var write_idx: usize = 0usize
+        {
+            var s = Self.as_mut_slice(inout sv)
+            for read_idx in 0usize..n {
+                if pred(inout s[read_idx]) {
+                    if write_idx != read_idx {
+                        s[write_idx] = s[read_idx]
+                    }
+                    write_idx = write_idx + 1usize
+                }
+            }
+        }
+        Self.truncate(inout sv, write_idx)
+    }
+
+    // Moves heap elements back inline when len <= N, releasing the heap buffer.
+    pub fn shrink_to_fit(inout sv: Self) {
+        if !sv.on_heap {
+            return
+        }
+        let n = Vec.len(sv.heap)
+        let inline_cap: usize = N
+        if n <= inline_cap {
+            for i in 0usize..n {
+                sv.inline_buf[i] = sv.heap[i]
+            }
+            sv.inline_len = n
+            sv.heap = Vec.[T].new()
+            sv.on_heap = false
+        }
+    }
+
+    // Consumes sv and returns its elements as an owned Vec.
+    pub fn into_vec(move sv: Self) -> Vec[T] needs Alloc {
+        if sv.on_heap {
+            var owned = move sv
+            var out = Vec.[T].with_capacity(Vec.len(owned.heap))
+            Vec.extend_from_slice(inout out, Vec.as_slice(owned.heap))
+            return move out
+        }
+        var out = Vec.[T].with_capacity(sv.inline_len)
+        Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(sv.inline_buf), 0usize, sv.inline_len))
+        move out
     }
 
     // Removes all elements from sv while keeping its active storage buffer.
@@ -290,4 +506,78 @@ test "small vec inline storage spill transition and slices" {
     SmallVec.extend_from_slice(inout sv0_ext, Slice.as_view(pair))
     assert(SmallVec.is_spilled(in sv0_ext))
     assert(SmallVec.len(in sv0_ext) == 2usize)
+}
+
+fn verify_small_vec_ops() needs Alloc {
+    let init: [i32; 3] = [10, 30, 40]
+    var sv = SmallVec.[i32, 4].from_slice(Slice.as_view(init))
+    assert(!SmallVec.is_spilled(in sv))
+    match SmallVec.first(in sv) {
+        .Some(v) => assert(v == 10),
+        .None => assert(false),
+    }
+    match SmallVec.last(in sv) {
+        .Some(v) => assert(v == 40),
+        .None => assert(false),
+    }
+    match SmallVec.with_ref.[bool](in sv, 1usize, |in x| x == 30) {
+        .Some(ok) => assert(ok),
+        .None => assert(false),
+    }
+    let _ = SmallVec.with_mut.[i32](inout sv, 1usize, |inout x| {
+        x = 30
+        x
+    })
+
+    // Inline reserve within N keeps inline storage, and inline into_vec copies without spilling.
+    SmallVec.reserve(inout sv, 1usize)
+    assert(!SmallVec.is_spilled(in sv))
+    var inline_only = SmallVec.[i32, 4].from_slice(Slice.as_view(init))
+    let from_inline = SmallVec.into_vec(move inline_only)
+    assert((Vec.len(from_inline) == 3usize) and (from_inline[0usize] == 10) and (from_inline[2usize] == 40))
+
+    SmallVec.insert(inout sv, 1usize, 20)
+    assert(!SmallVec.is_spilled(in sv))
+    SmallVec.insert(inout sv, 4usize, 50)
+    assert(SmallVec.is_spilled(in sv))
+    SmallVec.reserve(inout sv, 6usize)
+    assert(SmallVec.capacity(in sv) >= 11usize)
+    assert(SmallVec.remove(inout sv, 2usize) == 30)
+    assert(SmallVec.swap_remove(inout sv, 0usize) == 10)
+    assert(SmallVec.len(in sv) == 3usize)
+
+    // Unspill back into inline storage when len <= N.
+    SmallVec.shrink_to_fit(inout sv)
+    assert(!SmallVec.is_spilled(in sv))
+    assert(SmallVec.len(in sv) == 3usize)
+
+    var sum_before: i32 = 0
+    SmallVec.each(in sv, |in x| {
+        sum_before = sum_before + x
+    })
+    assert(sum_before == 110)
+    SmallVec.each_mut(inout sv, |inout x| {
+        x = x + 1
+    })
+    SmallVec.retain(inout sv, |inout x| x > 25)
+    assert(SmallVec.len(in sv) == 2usize)
+    SmallVec.resize(inout sv, 5usize, 7)
+    assert(SmallVec.is_spilled(in sv))
+    let out = SmallVec.into_vec(move sv)
+    assert((Vec.len(out) == 5usize) and (out[4usize] == 7))
+}
+
+test "small vec insert remove swap_remove retain unspill and into_vec under TestingAllocator" {
+    var ta = mem.TestingAllocator.with_capacity(65536usize, 512usize)
+    with Alloc = ta {
+        verify_small_vec_ops()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

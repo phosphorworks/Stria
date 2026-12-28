@@ -4,6 +4,7 @@
 module std/collections/str_set
 
 import std/collections/str_map as str_map
+import std/mem as mem
 
 pub struct StrSet {
     inner: str_map.StrMap[u8],
@@ -32,22 +33,32 @@ impl StrSet {
 
     // Returns the hash seed of s.
     pub fn seed(in s: Self) -> u64 {
-        str_map.StrMap.seed(s.inner)
+        str_map.StrMap.seed(in s.inner)
     }
 
     // Returns the number of keys stored in s.
     pub fn len(in s: Self) -> usize {
-        str_map.StrMap.len(s.inner)
+        str_map.StrMap.len(in s.inner)
     }
 
     // Returns true when s contains no keys.
     pub fn is_empty(in s: Self) -> bool {
-        str_map.StrMap.is_empty(s.inner)
+        str_map.StrMap.is_empty(in s.inner)
     }
 
     // Returns the current slot capacity of s.
     pub fn capacity(in s: Self) -> usize {
-        str_map.StrMap.capacity(s.inner)
+        str_map.StrMap.capacity(in s.inner)
+    }
+
+    // Reserves capacity for at least additional more keys without rehashing.
+    pub fn reserve(inout s: Self, additional: usize) needs Alloc {
+        str_map.StrMap.reserve(inout s.inner, additional)
+    }
+
+    // Rebuilds s to the minimum capacity needed for its live keys.
+    pub fn shrink_to_fit(inout s: Self) needs Alloc {
+        str_map.StrMap.shrink_to_fit(inout s.inner)
     }
 
     // Removes all keys from s while retaining allocated capacity.
@@ -65,7 +76,7 @@ impl StrSet {
 
     // Returns true when key is present in s.
     pub fn contains(in s: Self, key: Str) -> bool {
-        str_map.StrMap.contains(s.inner, key)
+        str_map.StrMap.contains(in s.inner, key)
     }
 
     // Removes key from s and returns true when key was present.
@@ -74,6 +85,157 @@ impl StrSet {
             .Some(_) => true,
             .None => false,
         }
+    }
+
+    // Visits every key in s.
+    pub fn each(in s: Self, move f: fn mut(Str) needs ..) needs .. {
+        let slot_count = s.inner.capacity
+        for i in 0usize..slot_count {
+            if s.inner.states[i] == 1u8 {
+                let off = s.inner.key_offs[i]
+                let klen = s.inner.key_lens[i]
+                let k = Slice.sub(Vec.as_slice(s.inner.key_bytes), off, off + klen)
+                f(k)
+            }
+        }
+    }
+
+    // Keeps only keys for which pred returns true.
+    pub fn retain(inout s: Self, move pred: fn mut(Str) -> bool needs ..) needs .. {
+        let slot_count = s.inner.capacity
+        for i in 0usize..slot_count {
+            if s.inner.states[i] == 1u8 {
+                let off = s.inner.key_offs[i]
+                let klen = s.inner.key_lens[i]
+                let keep = pred(Slice.sub(Vec.as_slice(s.inner.key_bytes), off, off + klen))
+                if !keep {
+                    Vec.clear(inout s.inner.vals[i])
+                    s.inner.states[i] = 2u8
+                    s.inner.live_key_bytes = s.inner.live_key_bytes - klen
+                    s.inner.len = s.inner.len - 1usize
+                    s.inner.tombstones = s.inner.tombstones + 1usize
+                }
+            }
+        }
+    }
+
+    // Collects owned copies of all keys in s.
+    pub fn to_vec(in s: Self) -> Vec[String] needs Alloc {
+        str_map.StrMap.keys(in s.inner)
+    }
+
+    // Moves all keys from other into s.
+    pub fn extend(inout s: Self, move other: Self) needs Alloc {
+        let src = move other
+        if Self.is_empty(in src) {
+            return
+        }
+        Self.reserve(inout s, Self.len(in src))
+        let slot_count = src.inner.capacity
+        for i in 0usize..slot_count {
+            if src.inner.states[i] == 1u8 {
+                let off = src.inner.key_offs[i]
+                let klen = src.inner.key_lens[i]
+                let k = Slice.sub(Vec.as_slice(src.inner.key_bytes), off, off + klen)
+                let _ = Self.insert(inout s, k)
+            }
+        }
+    }
+
+    // Returns true when every key in s is also present in other.
+    pub fn is_subset(in s: Self, in other: Self) -> bool {
+        if Self.len(in s) > Self.len(in other) {
+            return false
+        }
+        var ok = true
+        Self.each(in s, |k| {
+            if ok and (!Self.contains(in other, k)) {
+                ok = false
+            }
+        })
+        ok
+    }
+
+    // Returns true when s contains every key of other.
+    pub fn is_superset(in s: Self, in other: Self) -> bool {
+        Self.is_subset(in other, in s)
+    }
+
+    // Returns true when s and other share no common keys.
+    pub fn is_disjoint(in s: Self, in other: Self) -> bool {
+        var disjoint = true
+        if Self.len(in s) <= Self.len(in other) {
+            Self.each(in s, |k| {
+                if disjoint and Self.contains(in other, k) {
+                    disjoint = false
+                }
+            })
+        } else {
+            Self.each(in other, |k| {
+                if disjoint and Self.contains(in s, k) {
+                    disjoint = false
+                }
+            })
+        }
+        disjoint
+    }
+
+    // Returns a new StrSet containing keys from either a or b.
+    pub fn union(in a: Self, in b: Self) -> Self needs Alloc {
+        var out = Self.with_capacity(Self.len(in a) + Self.len(in b))
+        Self.each(in a, |k| {
+            let _ = Self.insert(inout out, k)
+        })
+        Self.each(in b, |k| {
+            let _ = Self.insert(inout out, k)
+        })
+        move out
+    }
+
+    // Returns a new StrSet containing keys present in both a and b.
+    pub fn intersection(in a: Self, in b: Self) -> Self needs Alloc {
+        var out = Self.new()
+        if Self.len(in a) <= Self.len(in b) {
+            Self.each(in a, |k| {
+                if Self.contains(in b, k) {
+                    let _ = Self.insert(inout out, k)
+                }
+            })
+        } else {
+            Self.each(in b, |k| {
+                if Self.contains(in a, k) {
+                    let _ = Self.insert(inout out, k)
+                }
+            })
+        }
+        move out
+    }
+
+    // Returns a new StrSet containing keys in a but not in b.
+    pub fn difference(in a: Self, in b: Self) -> Self needs Alloc {
+        var out = Self.new()
+        Self.each(in a, |k| {
+            if !Self.contains(in b, k) {
+                let _ = Self.insert(inout out, k)
+            }
+        })
+        move out
+    }
+
+    // Returns a new StrSet containing keys in exactly one of a or b.
+    pub fn symmetric_difference(in a: Self, in b: Self) -> Self needs Alloc {
+        var out = Self.new()
+        Self.each(in a, |k| {
+            if !Self.contains(in b, k) {
+                let _ = Self.insert(inout out, k)
+            }
+        })
+        Self.each(in b, |k| {
+            if !Self.contains(in a, k) {
+                let _ = Self.insert(inout out, k)
+            }
+        })
+        move out
     }
 }
 
@@ -120,4 +282,46 @@ test "StrSet seeds from OS entropy by default and supports with_seed" {
     StrSet.clear(inout d2)
     assert(StrSet.seed(d2) == 55u64)
     assert(StrSet.is_empty(d2))
+}
+
+fn verify_str_set_ops() needs Alloc {
+    var a = StrSet.new()
+    var b = StrSet.new()
+    let _ = StrSet.insert(inout a, "red")
+    let _ = StrSet.insert(inout a, "green")
+    let _ = StrSet.insert(inout b, "green")
+    let _ = StrSet.insert(inout b, "blue")
+
+    let u = StrSet.union(in a, in b)
+    let u_vec = StrSet.to_vec(in u)
+    assert((StrSet.len(in u) == 3usize) and (Vec.len(u_vec) == 3usize))
+    let inter = StrSet.intersection(in a, in b)
+    assert((StrSet.len(in inter) == 1usize) and StrSet.contains(in inter, "green"))
+    let diff = StrSet.difference(in a, in b)
+    assert((StrSet.len(in diff) == 1usize) and StrSet.contains(in diff, "red"))
+    let sym = StrSet.symmetric_difference(in a, in b)
+    assert((StrSet.len(in sym) == 2usize) and StrSet.contains(in sym, "red") and StrSet.contains(in sym, "blue"))
+    assert(StrSet.is_subset(in inter, in a) and StrSet.is_superset(in b, in inter))
+    assert(StrSet.is_disjoint(in diff, in b))
+
+    StrSet.retain(inout a, |k| k == "red")
+    assert(StrSet.len(in a) == 1usize)
+    StrSet.extend(inout a, move b)
+    assert(StrSet.len(in a) == 3usize)
+    StrSet.shrink_to_fit(inout a)
+}
+
+test "StrSet set operations retain extend and zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        verify_str_set_ops()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

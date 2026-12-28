@@ -5,61 +5,93 @@ module std/collections/str_map
 
 import std/collections/hash_seed as hash_seed
 import std/hash/wyhash as wyhash
+import std/mem as mem
 
 const STATE_EMPTY: u8 = 0u8
 const STATE_OCCUPIED: u8 = 1u8
 const STATE_TOMBSTONE: u8 = 2u8
 const MIN_MAP_CAP: usize = 16usize
+const MAX_USIZE: usize = ~0usize
+const MAX_POW2_CAP: usize = (MAX_USIZE >> 1usize) + 1usize
 
 fn next_pow2_min(n: usize, min_cap: usize) -> usize {
+    assert(n <= MAX_POW2_CAP)
     var capacity = min_cap
     loop {
         if capacity >= n {
             return capacity
         }
+        assert(capacity <= (MAX_USIZE / 2usize))
         capacity = capacity * 2usize
     }
+}
+
+fn max_load_for_cap(capacity: usize) -> usize {
+    ((capacity / 10usize) * 7usize) + (((capacity % 10usize) * 7usize) / 10usize)
 }
 
 fn map_cap_for_items(n: usize) -> usize {
     if n == 0usize {
         return 0usize
     }
-    next_pow2_min(((n * 10usize) / 7usize) + 1usize, MIN_MAP_CAP)
+    let q = n / 7usize
+    let r = n % 7usize
+    let rem_slots = (r * 10usize) / 7usize
+    assert(q <= ((MAX_USIZE - 1usize - rem_slots) / 10usize))
+    let min_slots = (q * 10usize) + rem_slots + 1usize
+    next_pow2_min(min_slots, MIN_MAP_CAP)
 }
 
 fn needs_rehash(len: usize, tombstones: usize, capacity: usize) -> bool {
     if capacity == 0usize {
         return true
     }
-    ((len + tombstones + 1usize) * 10usize) > (capacity * 7usize)
+    let max_load = max_load_for_cap(capacity)
+    (len + tombstones) >= max_load
 }
 
 fn next_rehash_cap(len: usize, capacity: usize) -> usize {
     if capacity == 0usize {
         return MIN_MAP_CAP
     }
-    if (len * 10usize) <= (capacity * 3usize) {
+    let low_load = ((capacity / 10usize) * 3usize) + (((capacity % 10usize) * 3usize) / 10usize)
+    if len <= low_load {
         return capacity
     }
+    assert(capacity <= (MAX_USIZE / 2usize))
     capacity * 2usize
 }
 
-pub struct StrMap[V: Plain] {
+fn alloc_empty_val_slots[V](slot_count: usize) -> Vec[Vec[V]] needs Alloc {
+    var vals = Vec.[Vec[V]].with_capacity(slot_count)
+    for _ in 0usize..slot_count {
+        Vec.push(inout vals, Vec.[V].new())
+    }
+    move vals
+}
+
+fn put_val_slot[V](inout slot: Vec[V], move val: V) needs Alloc {
+    if Vec.capacity(slot) == 0usize {
+        Vec.reserve(inout slot, 1usize)
+    }
+    Vec.push(inout slot, move val)
+}
+
+pub struct StrMap[V] {
     states: Vec[u8],
     hashes: Vec[u64],
     key_offs: Vec[usize],
     key_lens: Vec[usize],
     key_bytes: Vec[u8],
     live_key_bytes: usize,
-    vals: Vec[Option[V]],
+    vals: Vec[Vec[V]],
     len: usize,
     tombstones: usize,
     capacity: usize,
     seed: u64,
 }
 
-fn slot_eq[V: Plain](in m: StrMap[V], idx: usize, key: Str) -> bool {
+fn slot_eq[V](in m: StrMap[V], idx: usize, key: Str) -> bool {
     let klen = m.key_lens[idx]
     if klen != Slice.len(key) {
         return false
@@ -69,29 +101,58 @@ fn slot_eq[V: Plain](in m: StrMap[V], idx: usize, key: Str) -> bool {
     Slice.sub(pool, off, off + klen) == key
 }
 
-fn rehash[V: Plain](inout m: StrMap[V], new_cap: usize) needs Alloc {
+fn slot_key[V](in m: StrMap[V], idx: usize) -> Str {
+    let off = m.key_offs[idx]
+    let klen = m.key_lens[idx]
+    Slice.sub(Vec.as_slice(m.key_bytes), off, off + klen)
+}
+
+fn find_slot[V](in m: StrMap[V], key: Str) -> Option[usize] {
+    if (m.capacity == 0usize) or (m.len == 0usize) {
+        return Option.[usize].None
+    }
+    let h = wyhash.hash_bytes(key, m.seed)
+    let mask = m.capacity - 1usize
+    var idx = usize.trunc(h) & mask
+    loop {
+        let st = m.states[idx]
+        if st == STATE_EMPTY {
+            return Option.[usize].None
+        }
+        if (st == STATE_OCCUPIED) and (m.hashes[idx] == h) and slot_eq(in m, idx, key) {
+            return Option.[usize].Some(idx)
+        }
+        idx = (idx + 1usize) & mask
+    }
+}
+
+fn rehash[V](inout m: StrMap[V], new_cap: usize) needs Alloc {
     var new_states = Vec.[u8].with_capacity(new_cap)
     var new_hashes = Vec.[u64].with_capacity(new_cap)
     var new_offs = Vec.[usize].with_capacity(new_cap)
     var new_lens = Vec.[usize].with_capacity(new_cap)
-    var new_vals = Vec.[Option[V]].with_capacity(new_cap)
+    var new_vals = alloc_empty_val_slots.[V](new_cap)
     var new_bytes = Vec.[u8].with_capacity(m.live_key_bytes)
     Vec.resize(inout new_states, new_cap, STATE_EMPTY)
     Vec.resize(inout new_hashes, new_cap, 0u64)
     Vec.resize(inout new_offs, new_cap, 0usize)
     Vec.resize(inout new_lens, new_cap, 0usize)
-    Vec.resize(inout new_vals, new_cap, Option.[V].None)
 
-    let old_pool = Vec.as_slice(m.key_bytes)
     let mask = new_cap - 1usize
     var new_live: usize = 0usize
-    for i in 0usize..m.capacity {
+    var i = m.capacity
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        let popped = Vec.pop(inout m.vals)
         if m.states[i] == STATE_OCCUPIED {
             let h = m.hashes[i]
             let off = m.key_offs[i]
             let klen = m.key_lens[i]
             let new_off = Vec.len(new_bytes)
-            Vec.extend_from_slice(inout new_bytes, Slice.sub(old_pool, off, off + klen))
+            Vec.extend_from_slice(inout new_bytes, Slice.sub(Vec.as_slice(m.key_bytes), off, off + klen))
             new_live = new_live + klen
             var idx = usize.trunc(h) & mask
             loop {
@@ -100,7 +161,12 @@ fn rehash[V: Plain](inout m: StrMap[V], new_cap: usize) needs Alloc {
                     new_hashes[idx] = h
                     new_offs[idx] = new_off
                     new_lens[idx] = klen
-                    new_vals[idx] = m.vals[i]
+                    match move popped {
+                        .Some(slot) => {
+                            new_vals[idx] = move slot
+                        },
+                        .None => {},
+                    }
                     break
                 }
                 idx = (idx + 1usize) & mask
@@ -118,7 +184,49 @@ fn rehash[V: Plain](inout m: StrMap[V], new_cap: usize) needs Alloc {
     m.capacity = new_cap
 }
 
-impl[V: Plain] StrMap[V] {
+fn ensure_insert_capacity[V](inout m: StrMap[V]) needs Alloc {
+    if needs_rehash(m.len, m.tombstones, m.capacity) {
+        let new_cap = next_rehash_cap(m.len, m.capacity)
+        rehash(inout m, new_cap)
+    } else if Vec.len(m.key_bytes) > ((m.live_key_bytes * 2usize) + 256usize) {
+        let cur_cap = m.capacity
+        rehash(inout m, cur_cap)
+    }
+}
+
+fn insert_absent_slot[V](inout m: StrMap[V], key: Str, move val: V) -> usize needs Alloc {
+    ensure_insert_capacity(inout m)
+    let h = wyhash.hash_bytes(key, m.seed)
+    let mask = m.capacity - 1usize
+    var idx = usize.trunc(h) & mask
+    var first_tomb = m.capacity
+    loop {
+        let st = m.states[idx]
+        if st == STATE_EMPTY {
+            let dst = if first_tomb < m.capacity { first_tomb } else { idx }
+            if first_tomb < m.capacity {
+                m.tombstones = m.tombstones - 1usize
+            }
+            let off = Vec.len(m.key_bytes)
+            let klen = Slice.len(key)
+            Vec.extend_from_slice(inout m.key_bytes, key)
+            m.live_key_bytes = m.live_key_bytes + klen
+            m.states[dst] = STATE_OCCUPIED
+            m.hashes[dst] = h
+            m.key_offs[dst] = off
+            m.key_lens[dst] = klen
+            put_val_slot(inout m.vals[dst], move val)
+            m.len = m.len + 1usize
+            return dst
+        }
+        if (st == STATE_TOMBSTONE) and (first_tomb == m.capacity) {
+            first_tomb = idx
+        }
+        idx = (idx + 1usize) & mask
+    }
+}
+
+impl[V] StrMap[V] {
     // Creates an empty StrMap with a fresh random seed and no allocated storage.
     pub fn new() -> Self {
         Self.with_seed(hash_seed.default_hash_seed())
@@ -133,7 +241,7 @@ impl[V: Plain] StrMap[V] {
             key_lens: Vec.[usize].new(),
             key_bytes: Vec.[u8].new(),
             live_key_bytes: 0usize,
-            vals: Vec.[Option[V]].new(),
+            vals: Vec.[Vec[V]].new(),
             len: 0usize,
             tombstones: 0usize,
             capacity: 0usize,
@@ -155,7 +263,7 @@ impl[V: Plain] StrMap[V] {
             Vec.resize(inout m.hashes, capacity, 0u64)
             Vec.resize(inout m.key_offs, capacity, 0usize)
             Vec.resize(inout m.key_lens, capacity, 0usize)
-            Vec.resize(inout m.vals, capacity, Option.[V].None)
+            m.vals = alloc_empty_val_slots.[V](capacity)
             m.capacity = capacity
         }
         move m
@@ -181,11 +289,50 @@ impl[V: Plain] StrMap[V] {
         m.capacity
     }
 
+    // Reserves enough slot capacity so at least additional more entries can be inserted without rehashing.
+    pub fn reserve(inout m: Self, additional: usize) needs Alloc {
+        if additional == 0usize {
+            return
+        }
+        assert(additional <= (MAX_USIZE - m.len))
+        let target_items = m.len + additional
+        let target_cap = map_cap_for_items(target_items)
+        if target_cap > m.capacity {
+            rehash(inout m, target_cap)
+        } else if m.capacity > 0usize {
+            let max_load = max_load_for_cap(m.capacity)
+            if (target_items > max_load) or (m.tombstones > (max_load - target_items)) {
+                let cur_cap = m.capacity
+                rehash(inout m, cur_cap)
+            }
+        }
+    }
+
+    // Rebuilds m to the minimum slot capacity required for its live entries, freeing storage when empty.
+    pub fn shrink_to_fit(inout m: Self) needs Alloc {
+        if m.len == 0usize {
+            m.states = Vec.[u8].new()
+            m.hashes = Vec.[u64].new()
+            m.key_offs = Vec.[usize].new()
+            m.key_lens = Vec.[usize].new()
+            m.key_bytes = Vec.[u8].new()
+            m.vals = Vec.[Vec[V]].new()
+            m.live_key_bytes = 0usize
+            m.tombstones = 0usize
+            m.capacity = 0usize
+            return
+        }
+        let target_cap = map_cap_for_items(m.len)
+        if (target_cap < m.capacity) or (m.tombstones > 0usize) or (Vec.len(m.key_bytes) > m.live_key_bytes) {
+            rehash(inout m, target_cap)
+        }
+    }
+
     // Removes all entries from m while retaining allocated capacity.
     pub fn clear(inout m: Self) {
         for i in 0usize..m.capacity {
             m.states[i] = STATE_EMPTY
-            m.vals[i] = Option.[V].None
+            Vec.clear(inout m.vals[i])
         }
         Vec.clear(inout m.key_bytes)
         m.live_key_bytes = 0usize
@@ -194,14 +341,8 @@ impl[V: Plain] StrMap[V] {
     }
 
     // Inserts key and val into m and returns the previous value when key already existed.
-    pub fn insert(inout m: Self, key: Str, val: V) -> Option[V] needs Alloc {
-        if needs_rehash(m.len, m.tombstones, m.capacity) {
-            let new_cap = next_rehash_cap(m.len, m.capacity)
-            rehash(inout m, new_cap)
-        } else if Vec.len(m.key_bytes) > ((m.live_key_bytes * 2usize) + 256usize) {
-            let cur_cap = m.capacity
-            rehash(inout m, cur_cap)
-        }
+    pub fn insert(inout m: Self, key: Str, move val: V) -> Option[V] needs Alloc {
+        ensure_insert_capacity(inout m)
         let h = wyhash.hash_bytes(key, m.seed)
         let mask = m.capacity - 1usize
         var idx = usize.trunc(h) & mask
@@ -221,7 +362,7 @@ impl[V: Plain] StrMap[V] {
                 m.hashes[dst] = h
                 m.key_offs[dst] = off
                 m.key_lens[dst] = klen
-                m.vals[dst] = Option.[V].Some(val)
+                put_val_slot(inout m.vals[dst], move val)
                 m.len = m.len + 1usize
                 return Option.[V].None
             }
@@ -229,30 +370,10 @@ impl[V: Plain] StrMap[V] {
                 if first_tomb == m.capacity {
                     first_tomb = idx
                 }
-            } else if (m.hashes[idx] == h) and slot_eq(m, idx, key) {
-                let prev = m.vals[idx]
-                m.vals[idx] = Option.[V].Some(val)
-                return prev
-            }
-            idx = (idx + 1usize) & mask
-        }
-    }
-
-    // Looks up key in m and returns its value, or None.
-    pub fn get(in m: Self, key: Str) -> Option[V] {
-        if (m.capacity == 0usize) or (m.len == 0usize) {
-            return Option.[V].None
-        }
-        let h = wyhash.hash_bytes(key, m.seed)
-        let mask = m.capacity - 1usize
-        var idx = usize.trunc(h) & mask
-        loop {
-            let st = m.states[idx]
-            if st == STATE_EMPTY {
-                return Option.[V].None
-            }
-            if (st == STATE_OCCUPIED) and (m.hashes[idx] == h) and slot_eq(m, idx, key) {
-                return m.vals[idx]
+            } else if (m.hashes[idx] == h) and slot_eq(in m, idx, key) {
+                let prev = Vec.pop(inout m.vals[idx])
+                put_val_slot(inout m.vals[idx], move val)
+                return move prev
             }
             idx = (idx + 1usize) & mask
         }
@@ -260,37 +381,206 @@ impl[V: Plain] StrMap[V] {
 
     // Returns true when key is present in m.
     pub fn contains(in m: Self, key: Str) -> bool {
-        match Self.get(m, key) {
+        match find_slot(in m, key) {
             .Some(_) => true,
             .None => false,
         }
     }
 
+    // Runs f with a shared borrow of the value stored at key, or returns None when absent.
+    pub fn with_ref[R](in m: Self, key: Str, move f: fn mut(in V) -> R needs ..) -> Option[R] needs .. {
+        match find_slot(in m, key) {
+            .Some(idx) => Option.[R].Some(f(in m.vals[idx][0usize])),
+            .None => Option.[R].None,
+        }
+    }
+
+    // Runs f with exclusive mutable access to the value stored at key, or returns None when absent.
+    pub fn with_mut[R](inout m: Self, key: Str, move f: fn mut(inout V) -> R needs ..) -> Option[R] needs .. {
+        match find_slot(in m, key) {
+            .Some(idx) => Option.[R].Some(f(inout m.vals[idx][0usize])),
+            .None => Option.[R].None,
+        }
+    }
+
+    // Ensures key is present (inserting default_val if absent), then invokes f with exclusive mutable access.
+    pub fn with_or_insert[R](
+        inout m: Self,
+        key: Str,
+        move default_val: V,
+        move f: fn mut(inout V) -> R needs ..
+    ) -> R needs Alloc, .. {
+        match find_slot(in m, key) {
+            .Some(idx) => f(inout m.vals[idx][0usize]),
+            .None => {
+                let dst = insert_absent_slot(inout m, key, move default_val)
+                f(inout m.vals[dst][0usize])
+            },
+        }
+    }
+
+    // Ensures key is present (computing a value with make_val only if absent), then invokes f with exclusive access.
+    pub fn with_or_insert_with[R](
+        inout m: Self,
+        key: Str,
+        move make_val: (fn mut() -> V needs Alloc),
+        move f: fn mut(inout V) -> R needs ..
+    ) -> R needs Alloc, .. {
+        match find_slot(in m, key) {
+            .Some(idx) => f(inout m.vals[idx][0usize]),
+            .None => {
+                let v = make_val()
+                let dst = insert_absent_slot(inout m, key, move v)
+                f(inout m.vals[dst][0usize])
+            },
+        }
+    }
+
     // Removes key from m and returns its previous value, or None.
     pub fn remove(inout m: Self, key: Str) -> Option[V] {
-        if (m.capacity == 0usize) or (m.len == 0usize) {
-            return Option.[V].None
-        }
-        let h = wyhash.hash_bytes(key, m.seed)
-        let mask = m.capacity - 1usize
-        var idx = usize.trunc(h) & mask
-        loop {
-            let st = m.states[idx]
-            if st == STATE_EMPTY {
-                return Option.[V].None
-            }
-            if (st == STATE_OCCUPIED) and (m.hashes[idx] == h) and slot_eq(m, idx, key) {
-                let prev = m.vals[idx]
+        match find_slot(in m, key) {
+            .Some(idx) => {
+                let prev = Vec.pop(inout m.vals[idx])
                 m.states[idx] = STATE_TOMBSTONE
-                m.vals[idx] = Option.[V].None
                 m.live_key_bytes = m.live_key_bytes - m.key_lens[idx]
                 m.len = m.len - 1usize
                 m.tombstones = m.tombstones + 1usize
-                return prev
-            }
-            idx = (idx + 1usize) & mask
+                move prev
+            },
+            .None => Option.[V].None,
         }
     }
+
+    // Visits every live entry in m with a borrowed key and shared borrow of its value.
+    pub fn each(in m: Self, move f: fn mut(Str, in V) needs ..) needs .. {
+        for i in 0usize..m.capacity {
+            if m.states[i] == STATE_OCCUPIED {
+                f(slot_key(in m, i), in m.vals[i][0usize])
+            }
+        }
+    }
+
+    // Visits every live entry in m with a borrowed key and exclusive mutable access to its value.
+    pub fn each_mut(inout m: Self, move f: fn mut(Str, inout V) needs ..) needs Alloc, .. {
+        for i in 0usize..m.capacity {
+            if m.states[i] == STATE_OCCUPIED {
+                match Vec.pop(inout m.vals[i]) {
+                    .Some(val) => {
+                        var v = move val
+                        let k = slot_key(in m, i)
+                        f(k, inout v)
+                        Vec.push(inout m.vals[i], move v)
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+
+    // Collects owned copies of all live keys in m.
+    pub fn keys(in m: Self) -> Vec[String] needs Alloc {
+        var out = Vec.[String].with_capacity(m.len)
+        for i in 0usize..m.capacity {
+            if m.states[i] == STATE_OCCUPIED {
+                Vec.push(inout out, String.from_str(slot_key(in m, i)))
+            }
+        }
+        move out
+    }
+
+    // Keeps only entries for which pred returns true, dropping removed values in place.
+    pub fn retain(inout m: Self, move pred: fn mut(Str, inout V) -> bool needs ..) needs Alloc, .. {
+        for i in 0usize..m.capacity {
+            if m.states[i] == STATE_OCCUPIED {
+                let klen = m.key_lens[i]
+                match Vec.pop(inout m.vals[i]) {
+                    .Some(val) => {
+                        var v = move val
+                        let keep = pred(slot_key(in m, i), inout v)
+                        if keep {
+                            Vec.push(inout m.vals[i], move v)
+                        } else {
+                            m.states[i] = STATE_TOMBSTONE
+                            m.live_key_bytes = m.live_key_bytes - klen
+                            m.len = m.len - 1usize
+                            m.tombstones = m.tombstones + 1usize
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+
+    // Moves all entries from other into m, overwriting existing keys.
+    pub fn extend(inout m: Self, move other: Self) needs Alloc {
+        var src = move other
+        if src.len == 0usize {
+            return
+        }
+        Self.reserve(inout m, src.len)
+        var i = src.capacity
+        loop {
+            if i == 0usize {
+                break
+            }
+            i = i - 1usize
+            let popped = Vec.pop(inout src.vals)
+            if src.states[i] == STATE_OCCUPIED {
+                let off = src.key_offs[i]
+                let klen = src.key_lens[i]
+                let key = Slice.sub(Vec.as_slice(src.key_bytes), off, off + klen)
+                match move popped {
+                    .Some(slot_val) => {
+                        var s = move slot_val
+                        match Vec.pop(inout s) {
+                            .Some(v) => {
+                                let _ = Self.insert(inout m, key, move v)
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+}
+
+impl[V: Plain] StrMap[V] {
+    // Looks up key in m and returns a copy of its value, or None.
+    pub fn get(in m: Self, key: Str) -> Option[V] {
+        match find_slot(in m, key) {
+            .Some(idx) => Option.[V].Some(m.vals[idx][0usize]),
+            .None => Option.[V].None,
+        }
+    }
+
+    // Collects copies of all live values in m.
+    pub fn values(in m: Self) -> Vec[V] needs Alloc {
+        var out = Vec.[V].with_capacity(m.len)
+        for i in 0usize..m.capacity {
+            if m.states[i] == STATE_OCCUPIED {
+                Vec.push(inout out, m.vals[i][0usize])
+            }
+        }
+        move out
+    }
+
+    // Returns the existing value for key, or inserts and returns default_val.
+    pub fn get_or_insert(inout m: Self, key: Str, default_val: V) -> V needs Alloc {
+        Self.with_or_insert.[V](inout m, key, default_val, |inout v| v)
+    }
+
+    // Returns the existing value for key, or computes, inserts, and returns a value from f.
+    pub fn get_or_insert_with(inout m: Self, key: Str, move f: fn mut() -> V needs Alloc) -> V needs Alloc {
+        Self.with_or_insert_with.[V](inout m, key, move f, |inout v| v)
+    }
+}
+
+struct OwnedBundle {
+    tag: u32,
+    items: Vec[i32],
 }
 
 test "StrMap handles rehash and compacts key_bytes under churn" {
@@ -372,4 +662,132 @@ test "StrMap seeds from OS entropy by default and keeps deterministic with_seed"
     StrMap.clear(inout d3)
     assert(StrMap.seed(d3) == 77u64)
     assert(StrMap.is_empty(d3))
+}
+
+fn verify_str_map_affine() needs Alloc {
+    var m = StrMap.[String].new()
+    StrMap.reserve(inout m, 24usize)
+    assert(StrMap.capacity(in m) >= 32usize)
+    for i in 0u32..30u32 {
+        let k = String.fmt("k{}", i)
+        let v = String.fmt("val-{}", i)
+        let prev = StrMap.insert(inout m, String.as_str(k), move v)
+        match move prev {
+            .Some(_) => assert(false),
+            .None => {},
+        }
+    }
+    assert(StrMap.len(in m) == 30usize)
+
+    // Overwrite returns previous owned String.
+    match StrMap.insert(inout m, "k5", String.from_str("val-5-new")) {
+        .Some(old) => assert(String.as_str(old) == "val-5"),
+        .None => assert(false),
+    }
+    match StrMap.with_ref.[bool](in m, "k5", |in s| String.as_str(s) == "val-5-new") {
+        .Some(ok) => assert(ok),
+        .None => assert(false),
+    }
+
+    // with_mut mutates String in place, including allocating growth.
+    match StrMap.with_mut.[usize](inout m, "k5", |inout s| {
+        String.push_str(inout s, "-edited")
+        String.len(s)
+    }) {
+        .Some(n) => assert(n == 16usize),
+        .None => assert(false),
+    }
+
+    // with_or_insert and with_or_insert_with.
+    let l1 = StrMap.with_or_insert.[usize](inout m, "fresh", String.from_str("seed"), |inout s| {
+        String.push_str(inout s, "!")
+        String.len(s)
+    })
+    assert(l1 == 5usize)
+    let l2 = StrMap.with_or_insert_with.[usize](inout m, "fresh", || String.from_str("unused"), |inout s| String.len(s))
+    assert(l2 == 5usize)
+    let l3 = StrMap.with_or_insert_with.[usize](inout m, "lazy", || String.from_str("made"), |inout s| String.len(s))
+    assert(l3 == 4usize)
+
+    // each, each_mut, keys, retain, shrink_to_fit, extend, clear.
+    var visited: usize = 0usize
+    StrMap.each(in m, |_k, in _v| {
+        visited = visited + 1usize
+    })
+    assert(visited == 32usize)
+
+    var mut_visited: usize = 0usize
+    StrMap.each_mut(inout m, |k, inout v| {
+        if k == "lazy" {
+            String.push_str(inout v, "-mut")
+        }
+        mut_visited = mut_visited + 1usize
+    })
+    assert(mut_visited == 32usize)
+    match StrMap.with_ref.[bool](in m, "lazy", |in s| String.as_str(s) == "made-mut") {
+        .Some(ok) => assert(ok),
+        .None => assert(false),
+    }
+
+    let ks = StrMap.keys(in m)
+    assert(Vec.len(ks) == 32usize)
+
+    StrMap.retain(inout m, |k, inout _v| (k == "k5") or (k == "fresh") or (k == "lazy"))
+    assert(StrMap.len(in m) == 3usize)
+    StrMap.shrink_to_fit(inout m)
+    assert(StrMap.capacity(in m) == MIN_MAP_CAP)
+
+    var extra = StrMap.[String].new()
+    let _ = StrMap.insert(inout extra, "extra1", String.from_str("one"))
+    let _ = StrMap.insert(inout extra, "lazy", String.from_str("overwritten"))
+    StrMap.extend(inout m, move extra)
+    assert(StrMap.len(in m) == 4usize)
+    match StrMap.with_ref.[bool](in m, "lazy", |in s| String.as_str(s) == "overwritten") {
+        .Some(ok) => assert(ok),
+        .None => assert(false),
+    }
+    StrMap.clear(inout m)
+    assert(StrMap.is_empty(in m))
+    let _ = StrMap.insert(inout m, "after_clear", String.from_str("ok"))
+    assert(StrMap.len(in m) == 1usize)
+
+    // Move-only struct containing Vec[i32].
+    var bundles = StrMap.[OwnedBundle].new()
+    var xs = Vec.[i32].new()
+    Vec.push(inout xs, 10)
+    Vec.push(inout xs, 20)
+    let _ = StrMap.insert(inout bundles, "b0", OwnedBundle.{ tag: 7u32, items: move xs })
+    let _ = StrMap.with_mut.[usize](inout bundles, "b0", |inout b| {
+        Vec.push(inout b.items, 30)
+        Vec.len(b.items)
+    })
+    match StrMap.remove(inout bundles, "b0") {
+        .Some(b) => assert((b.tag == 7u32) and (Vec.len(b.items) == 3usize) and (b.items[2usize] == 30)),
+        .None => assert(false),
+    }
+    StrMap.shrink_to_fit(inout bundles)
+    assert(StrMap.capacity(in bundles) == 0usize)
+
+    // Plain get_or_insert / values.
+    var counts = StrMap.[i32].new()
+    assert(StrMap.get_or_insert(inout counts, "a", 10) == 10)
+    assert(StrMap.get_or_insert(inout counts, "a", 99) == 10)
+    assert(StrMap.get_or_insert_with(inout counts, "b", || 20) == 20)
+    let vals = StrMap.values(in counts)
+    assert(Vec.len(vals) == 2usize)
+}
+
+test "StrMap supports Affine String Vec and struct values with iteration retain and zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        verify_str_map_affine()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }
