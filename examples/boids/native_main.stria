@@ -1,0 +1,315 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Linux x86-64 native and C11 runner for the SoA boids flocking simulation.
+// Runs headless benchmark mode by default, or an ANSI Unicode preview with --term.
+
+module native_main
+
+import sim
+import std/os/linux as linux
+
+const DEFAULT_COUNT: usize = 2000usize
+const DEFAULT_STEPS: u32 = 200u32
+const DEFAULT_SEED: u64 = 42u64
+const DEFAULT_WIDTH: u32 = 800u32
+const DEFAULT_HEIGHT: u32 = 600u32
+const DEFAULT_DT: f32 = 0.016f32
+
+const MAX_U32_U64: u64 = 4294967295u64
+const TERM_COLS: usize = 80usize
+const TERM_ROWS: usize = 28usize
+const TERM_FRAME_NS: i64 = 33_000_000i64
+
+fn parse_u64_strict(s: Str) -> Option[u64] {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return Option.[u64].None
+    }
+    var acc: u64 = 0u64
+    for i in 0usize..n {
+        let ch = s[i]
+        if (ch < 48u8) or (ch > 57u8) {
+            return Option.[u64].None
+        }
+        let digit = u64.from(ch - 48u8)
+        if acc > ((18446744073709551615u64 - digit) / 10u64) {
+            return Option.[u64].None
+        }
+        acc = (acc * 10u64) + digit
+    }
+    Option.[u64].Some(acc)
+}
+
+fn direction_code(vx: f32, vy: f32) -> u8 {
+    let ax = if vx < 0.0f32 { -vx } else { vx }
+    let ay = if vy < 0.0f32 { -vy } else { vy }
+    if ax > (ay * 2.0f32) {
+        if vx >= 0.0f32 { 1u8 } else { 5u8 }
+    } else if ay > (ax * 2.0f32) {
+        if vy >= 0.0f32 { 3u8 } else { 7u8 }
+    } else if vx >= 0.0f32 {
+        if vy >= 0.0f32 { 2u8 } else { 8u8 }
+    } else {
+        if vy >= 0.0f32 { 4u8 } else { 6u8 }
+    }
+}
+
+fn glyph_for_code(code: u8) -> Str {
+    if code == 1u8 {
+        "→"
+    } else if code == 2u8 {
+        "↘"
+    } else if code == 3u8 {
+        "↓"
+    } else if code == 4u8 {
+        "↙"
+    } else if code == 5u8 {
+        "←"
+    } else if code == 6u8 {
+        "↖"
+    } else if code == 7u8 {
+        "↑"
+    } else if code == 8u8 {
+        "↗"
+    } else {
+        " "
+    }
+}
+
+fn write_stderr_line(msg: Str) {
+    let _ = linux.write(2, msg)
+    let _ = linux.write(2, "\n")
+}
+
+fn push_padded_3(inout out: String, v: u64) needs Alloc {
+    if v < 10u64 {
+        String.push_str(inout out, "00")
+    } else if v < 100u64 {
+        String.push_str(inout out, "0")
+    }
+    let s = String.fmt("{}", v)
+    String.push_str(inout out, String.as_str(s))
+}
+
+fn step_flock_native(inout flock: sim.BoidsSim, dt: f32) {
+    let eff_dt = sim.step_flock_prepare(inout flock, dt)
+    if eff_dt == 0.0f32 {
+        return
+    }
+    let n = flock.count
+    for i in 0usize..n {
+        flock.px[i] = (flock.vx[i] * eff_dt) + flock.px[i]
+    }
+    for i in 0usize..n {
+        flock.py[i] = (flock.vy[i] * eff_dt) + flock.py[i]
+    }
+    let w = flock.world_w
+    let h = flock.world_h
+    var px_sl = Vec.as_mut_slice(inout flock.px)
+    independent for inout x in px_sl {
+        if x < 0.0f32 {
+            x = x + w
+            if x >= w {
+                x = 0.0f32
+            }
+        } else if x >= w {
+            x = x - w
+            if x >= w {
+                x = 0.0f32
+            }
+        }
+    }
+    var py_sl = Vec.as_mut_slice(inout flock.py)
+    independent for inout y in py_sl {
+        if y < 0.0f32 {
+            y = y + h
+            if y >= h {
+                y = 0.0f32
+            }
+        } else if y >= h {
+            y = y - h
+            if y >= h {
+                y = 0.0f32
+            }
+        }
+    }
+    flock.frame = flock.frame + 1u32
+}
+
+fn run_term_preview(inout flock: sim.BoidsSim, steps: u32) needs Alloc {
+    let cell_count = TERM_COLS * TERM_ROWS
+    var grid_dir = Vec.[u8].with_capacity(cell_count)
+    Vec.resize(inout grid_dir, cell_count, 0u8)
+
+    var frame_buf = String.with_capacity((cell_count * 4usize) + 256usize)
+    io.print("\x1b[2J\x1b[?25l")
+
+    for step_idx in 0u32..steps {
+        step_flock_native(inout flock, DEFAULT_DT)
+
+        var dir_sl = Vec.as_mut_slice(inout grid_dir)
+        Slice.fill(inout dir_sl, 0u8)
+
+        let px = Vec.as_slice(flock.px)
+        let py = Vec.as_slice(flock.py)
+        let vx = Vec.as_slice(flock.vx)
+        let vy = Vec.as_slice(flock.vy)
+        let sx = f32.from(TERM_COLS) / flock.world_w
+        let sy = f32.from(TERM_ROWS) / flock.world_h
+
+        for i in 0usize..flock.count {
+            let fx = px[i] * sx
+            let fy = py[i] * sy
+            if (fx >= 0.0f32) and (fy >= 0.0f32) and (fx < f32.from(TERM_COLS)) and
+                (fy < f32.from(TERM_ROWS)) {
+                let ux = usize.from(i32.trunc(fx))
+                let uy = usize.from(i32.trunc(fy))
+                if (ux < TERM_COLS) and (uy < TERM_ROWS) {
+                    dir_sl[(uy * TERM_COLS) + ux] = direction_code(vx[i], vy[i])
+                }
+            }
+        }
+
+        String.clear(inout frame_buf)
+        String.push_str(inout frame_buf, "\x1b[H")
+        let hdr = String.fmt(
+            "Stria SoA Boids | count={} | frame={}/{}\n",
+            flock.count,
+            step_idx + 1u32,
+            steps,
+        )
+        String.push_str(inout frame_buf, String.as_str(hdr))
+
+        for row in 0usize..TERM_ROWS {
+            let base = row * TERM_COLS
+            for col in 0usize..TERM_COLS {
+                String.push_str(inout frame_buf, glyph_for_code(dir_sl[base + col]))
+            }
+            String.push_str(inout frame_buf, "\n")
+        }
+        io.print(String.as_str(frame_buf))
+        let _ = linux.nanosleep_ns(TERM_FRAME_NS)
+    }
+
+    io.print("\x1b[?25h")
+}
+
+fn main(args: view [Str]) -> i32 needs Alloc {
+    var count: usize = DEFAULT_COUNT
+    var steps: u32 = DEFAULT_STEPS
+    var seed: u64 = DEFAULT_SEED
+    var width: u32 = DEFAULT_WIDTH
+    var height: u32 = DEFAULT_HEIGHT
+    var term_mode = false
+
+    let argc = Slice.len(args)
+    var i: usize = 1usize
+    loop {
+        if i >= argc {
+            break
+        }
+        let arg = args[i]
+        if arg == "--term" {
+            term_mode = true
+            i = i + 1usize
+        } else if (arg == "--count") or (arg == "--steps") or (arg == "--seed") or
+            (arg == "--width") or (arg == "--height") {
+            if (i + 1usize) >= argc {
+                let msg = String.fmt("error: missing value for '{}'", arg)
+                write_stderr_line(String.as_str(msg))
+                return 1
+            }
+            let val_str = args[i + 1usize]
+            var parsed: u64 = 0u64
+            var ok = false
+            match parse_u64_strict(val_str) {
+                .Some(v) => {
+                    parsed = v
+                    ok = true
+                }
+                .None => {}
+            }
+            if !ok {
+                let msg = String.fmt("error: invalid integer '{}' for '{}'", val_str, arg)
+                write_stderr_line(String.as_str(msg))
+                return 1
+            }
+            if arg == "--count" {
+                if parsed > u64.from(sim.MAX_BOID_COUNT) {
+                    write_stderr_line("error: --count exceeds maximum of 1000000")
+                    return 1
+                }
+                count = usize.trunc(parsed)
+            } else if arg == "--steps" {
+                if parsed > MAX_U32_U64 {
+                    write_stderr_line("error: --steps exceeds u32 maximum")
+                    return 1
+                }
+                steps = u32.trunc(parsed)
+            } else if arg == "--seed" {
+                seed = parsed
+            } else if arg == "--width" {
+                if (parsed == 0u64) or (parsed > u64.from(sim.MAX_FB_DIM)) {
+                    write_stderr_line("error: --width must be in 1..8192")
+                    return 1
+                }
+                width = u32.trunc(parsed)
+            } else {
+                if (parsed == 0u64) or (parsed > u64.from(sim.MAX_FB_DIM)) {
+                    write_stderr_line("error: --height must be in 1..8192")
+                    return 1
+                }
+                height = u32.trunc(parsed)
+            }
+            i = i + 2usize
+        } else {
+            let msg = String.fmt("error: unknown argument '{}'", arg)
+            write_stderr_line(String.as_str(msg))
+            return 1
+        }
+    }
+
+    var flock = sim.init_flock(count, f32.from(width), f32.from(height), seed)
+    if term_mode {
+        run_term_preview(inout flock, steps)
+        let term_sum = sim.flock_checksum(flock)
+        let term_line = String.fmt("boids={} steps={} checksum={}", flock.count, steps, term_sum)
+        io.println(String.as_str(term_line))
+        return 0
+    }
+
+    let t0 = linux.clock_monotonic_ns()
+    for _ in 0u32..steps {
+        step_flock_native(inout flock, DEFAULT_DT)
+    }
+    let t1 = linux.clock_monotonic_ns()
+
+    let elapsed_ns: u64 = if t1 > t0 { u64.trunc(t1 - t0) } else { 1u64 }
+    let elapsed_us = elapsed_ns / 1000u64
+    let ms_whole = elapsed_us / 1000u64
+    let ms_frac = elapsed_us % 1000u64
+    let total_updates = f64.from(flock.count) * f64.from(steps)
+    let ups_f = (total_updates * 1000000000.0) / f64.from(elapsed_ns)
+    let updates_per_sec: u64 = if !(ups_f >= 0.0) {
+        0u64
+    } else if ups_f >= 18446744073709551616.0 {
+        18446744073709551615u64
+    } else {
+        u64.trunc(ups_f)
+    }
+    let checksum = sim.flock_checksum(flock)
+
+    var out = String.fmt(
+        "boids={} steps={} checksum={} elapsed_ms={}.",
+        flock.count,
+        steps,
+        checksum,
+        ms_whole,
+    )
+    push_padded_3(inout out, ms_frac)
+    let tail = String.fmt(" updates_per_sec={}", updates_per_sec)
+    String.push_str(inout out, String.as_str(tail))
+    io.println(String.as_str(out))
+    0
+}

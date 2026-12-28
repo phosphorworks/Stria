@@ -3711,4 +3711,199 @@ ffi_modules = ["wasm_persistent_soa_sim"]
 #endif
 }
 
+std::string extractKeyValueToken(std::string_view text, std::string_view key)
+{
+    const std::string needle = std::string(key) + "=";
+    const size_t pos = text.find(needle);
+    if (pos == std::string_view::npos) {
+        return {};
+    }
+    const size_t start = pos + needle.size();
+    size_t end = start;
+    while (end < text.size() && text[end] != ' ' && text[end] != '\n' && text[end] != '\r') {
+        ++end;
+    }
+    return std::string(text.substr(start, end - start));
+}
+
+void runNodeBoidsWasm(const std::filesystem::path& wasmPath, const std::filesystem::path& workDir,
+                      std::string& outChecksum)
+{
+    if (!StriaTest::hasExecutableInPath("node")) {
+        return;
+    }
+    const auto scriptPath = workDir / "verify_boids_wasm32.mjs";
+    const std::string js =
+        "import fs from 'node:fs';\n"
+        "const bytes = fs.readFileSync(process.argv[2]);\n"
+        "if (!WebAssembly.validate(bytes)) { console.error('WebAssembly.validate failed'); process.exit(2); }\n"
+        "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
+        "const ex = instance.exports;\n"
+        "if (ex.main() !== 0) { console.error('main() returned non-zero'); process.exit(3); }\n"
+        "const W = 160, H = 120, N = 130, SEED = 42;\n"
+        "const stateSize = ex.state_size() >>> 0;\n"
+        "if (stateSize < 32) { console.error(`unexpected state_size=${stateSize}`); process.exit(3); }\n"
+        "const ptr = ex.__stria_alloc(stateSize, 16) >>> 0;\n"
+        "if (ptr < 131072) { console.error(`heap ptr collided with stack: ${ptr}`); process.exit(3); }\n"
+        "new Uint8Array(ex.memory.buffer, ptr, stateSize).fill(0);\n"
+        "ex.init(ptr, N, W, H, SEED);\n"
+        "if ((ex.boid_count(ptr) >>> 0) !== N) { console.error('boid_count mismatch'); process.exit(3); }\n"
+        "if ((ex.fb_len(ptr) >>> 0) !== W * H * 4) { console.error('fb_len mismatch'); process.exit(3); }\n"
+        "for (let i = 0; i < 10; ++i) { ex.step(ptr, 0.016); }\n"
+        "const ck10 = BigInt.asUintN(64, ex.checksum(ptr)).toString();\n"
+        "if (ck10 === '0') { console.error('zero checksum'); process.exit(3); }\n"
+        "ex.render(ptr);\n"
+        "const fbOff = Number(BigInt.asUintN(64, ex.fb_ptr(ptr)));\n"
+        "const fbLen = ex.fb_len(ptr) >>> 0;\n"
+        "const fb = new Uint8ClampedArray(ex.memory.buffer, fbOff, fbLen);\n"
+        "let nonBg = 0;\n"
+        "for (let i = 0; i < fbLen; i += 4) {\n"
+        "    if (fb[i + 3] !== 255) { console.error(`alpha!=255 at ${i}`); process.exit(3); }\n"
+        "    if (fb[i] !== 11 || fb[i + 1] !== 16 || fb[i + 2] !== 28) { nonBg += 1; }\n"
+        "}\n"
+        "if (nonBg < N) { console.error(`too few rendered pixels: ${nonBg}`); process.exit(3); }\n"
+        "const memBefore = ex.memory.buffer.byteLength;\n"
+        "for (let f = 0; f < 30; ++f) { ex.step(ptr, 0.016); ex.render(ptr); }\n"
+        "const memAfter = ex.memory.buffer.byteLength;\n"
+        "if (memAfter !== memBefore) {\n"
+        "    console.error(`wasm memory grew: ${memBefore} -> ${memAfter}`);\n"
+        "    process.exit(3);\n"
+        "}\n"
+        "const ck40 = BigInt.asUintN(64, ex.checksum(ptr)).toString();\n"
+        "if (ck40 === ck10) { console.error('flock did not advance over 30 frames'); process.exit(3); }\n"
+        "// Reinit with non-multiple-of-16 pixel count (161 x 121 => fb_len % 16 === 4) to exercise scalar fade tail.\n"
+        "const W2 = 161, H2 = 121;\n"
+        "ex.reinit(ptr, N, W2, H2, 99);\n"
+        "if ((ex.boid_count(ptr) >>> 0) !== N) { console.error('reinit boid_count mismatch'); process.exit(3); }\n"
+        "const fbLen2 = ex.fb_len(ptr) >>> 0;\n"
+        "if (fbLen2 !== W2 * H2 * 4 || (fbLen2 % 16) !== 4) { console.error(`bad odd fbLen2=${fbLen2}`); "
+        "process.exit(3); }\n"
+        "ex.step(ptr, 0.016);\n"
+        "ex.render(ptr);\n"
+        "const memAfterReinit = ex.memory.buffer.byteLength;\n"
+        "for (let f = 0; f < 10; ++f) { ex.step(ptr, 0.016); ex.render(ptr); }\n"
+        "if (ex.memory.buffer.byteLength !== memAfterReinit) { console.error('memory grew after reinit'); "
+        "process.exit(3); }\n"
+        "const fbOff2 = Number(BigInt.asUintN(64, ex.fb_ptr(ptr)));\n"
+        "const fb2 = new Uint8ClampedArray(ex.memory.buffer, fbOff2, fbLen2);\n"
+        "let nonBg2 = 0;\n"
+        "for (let i = 0; i < fbLen2; i += 4) {\n"
+        "    if (fb2[i + 3] !== 255) { console.error(`reinit alpha!=255 at ${i}`); process.exit(3); }\n"
+        "    if (fb2[i] !== 11 || fb2[i + 1] !== 16 || fb2[i + 2] !== 28) { nonBg2 += 1; }\n"
+        "}\n"
+        "if (nonBg2 < N) { console.error(`reinit too few rendered pixels: ${nonBg2}`); process.exit(3); }\n"
+        "ex.destroy(ptr);\n"
+        "ex.__stria_free(ptr);\n"
+        "if (ex.memory.buffer.byteLength !== memAfterReinit) { console.error('memory grew on destroy'); "
+        "process.exit(3); }\n"
+        "console.log(`BOIDS_WASM_OK checksum=${ck10}`);\n";
+    ASSERT_TRUE(StriaTest::writeTextFile(scriptPath, js));
+    const ProcResult run = runCommand({"node", scriptPath.string(), wasmPath.string()});
+    ASSERT_EQ(run.exitCode, 0) << "stdout:\n" << run.stdoutText << "\nstderr:\n" << run.stderrText;
+    EXPECT_NE(run.stdoutText.find("BOIDS_WASM_OK"), std::string::npos) << run.stdoutText;
+    outChecksum = extractKeyValueToken(run.stdoutText, "checksum");
+    ASSERT_FALSE(outChecksum.empty()) << run.stdoutText;
+}
+
+TEST(NativeTargetsTest, BoidsFlagshipDemoWasmNativeAndC11Parity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_boids_flagship");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto boidsDir = std::filesystem::path(STRIA_SOURCE_DIR) / "examples" / "boids";
+    const auto wasmMainSrc = boidsDir / "wasm_main.stria";
+    const auto nativeMainSrc = boidsDir / "native_main.stria";
+    const auto benchCSrc = boidsDir / "bench_c.c";
+
+    const std::vector<std::string> expectedWasmExports = {
+        "memory", "main",       "state_size", "init",    "reinit",        "step",         "render",          "fb_ptr",
+        "fb_len", "boid_count", "checksum",   "destroy", "__stria_alloc", "__stria_free", "__stria_realloc",
+    };
+
+    // 1. Compile examples/boids/wasm_main.stria to wasm32 via stria-bootstrap and verify live under Node.js.
+    const auto bootWasm = guard.path() / "boids_boot.wasm";
+    const ProcResult bootRes = runCommand(
+        {STRIA_BIN_PATH, "build-native", wasmMainSrc.string(), "--target", "wasm32", "-o", bootWasm.string()});
+    ASSERT_EQ(bootRes.exitCode, 0) << bootRes.stderrText;
+    EXPECT_TRUE(bootRes.stderrText.empty()) << bootRes.stderrText;
+    std::string bootBytes;
+    ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(bootWasm, bootBytes, expectedWasmExports, false));
+    ASSERT_NO_FATAL_FAILURE(runOptionalWasmValidate(bootWasm));
+    std::string wasmBootChecksum;
+    ASSERT_NO_FATAL_FAILURE(runNodeBoidsWasm(bootWasm, guard.path(), wasmBootChecksum));
+
+    // 2. Compile examples/boids/native_main.stria via strict C11 and compile/run portable examples/boids/bench_c.c.
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+
+    const auto emittedC = guard.path() / "boids_native_main.c";
+    const ProcResult emitCRes = runCommand({STRIA_BIN_PATH, "emit-c", nativeMainSrc.string(), "-o", emittedC.string()});
+    ASSERT_EQ(emitCRes.exitCode, 0) << emitCRes.stderrText;
+    EXPECT_TRUE(emitCRes.stderrText.empty()) << emitCRes.stderrText;
+
+    const auto c11Bin = guard.path() / "boids_stria_c11";
+    const ProcResult ccStria = runCommand({compilers[0], "-std=c11", "-O2", "-ffp-contract=off", "-Wall", "-Wextra",
+                                           "-Werror", "-pthread", emittedC.string(), "-o", c11Bin.string(), "-lm"});
+    ASSERT_EQ(ccStria.exitCode, 0) << ccStria.stderrText;
+
+    const auto refCBin = guard.path() / "boids_bench_c";
+    const ProcResult ccRef = runCommand({compilers[0], "-std=c11", "-O3", "-ffp-contract=off", "-Wall", "-Wextra",
+                                         "-Werror", benchCSrc.string(), "-o", refCBin.string(), "-lm"});
+    ASSERT_EQ(ccRef.exitCode, 0) << ccRef.stderrText;
+    const ProcResult runRefC = runCommand(
+        {refCBin.string(), "--count", "130", "--steps", "10", "--width", "160", "--height", "120", "--seed", "42"});
+    ASSERT_EQ(runRefC.exitCode, 0) << runRefC.stderrText;
+    const std::string refCChecksum = extractKeyValueToken(runRefC.stdoutText, "checksum");
+    ASSERT_FALSE(refCChecksum.empty()) << runRefC.stdoutText;
+    if (!wasmBootChecksum.empty()) {
+        EXPECT_EQ(refCChecksum, wasmBootChecksum);
+    }
+
+#if defined(__linux__) && defined(__x86_64__)
+    // 3. Execute Linux x86-64 C11 binary and verify self-hosted native compiler parity (wasm32 + native x86-64).
+    const ProcResult runC11 = runCommand(
+        {c11Bin.string(), "--count", "130", "--steps", "10", "--width", "160", "--height", "120", "--seed", "42"});
+    ASSERT_EQ(runC11.exitCode, 0) << runC11.stderrText;
+    const std::string striaC11Checksum = extractKeyValueToken(runC11.stdoutText, "checksum");
+    ASSERT_FALSE(striaC11Checksum.empty()) << runC11.stdoutText;
+    EXPECT_EQ(striaC11Checksum, refCChecksum);
+
+    const auto selfHostNative = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHostNative.has_value()) << selfHostNative.error();
+
+    const auto selfWasm = guard.path() / "boids_self.wasm";
+    const ProcResult selfWasmRes = runCommand({selfHostNative->native.string(), "build-native", wasmMainSrc.string(),
+                                               "--target", "wasm32", "-o", selfWasm.string()});
+    ASSERT_EQ(selfWasmRes.exitCode, 0) << selfWasmRes.stderrText;
+    EXPECT_TRUE(selfWasmRes.stderrText.empty()) << selfWasmRes.stderrText;
+    std::string selfBytes;
+    ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(selfWasm, selfBytes, expectedWasmExports, false));
+    ASSERT_NO_FATAL_FAILURE(runOptionalWasmValidate(selfWasm));
+    std::string wasmSelfChecksum;
+    ASSERT_NO_FATAL_FAILURE(runNodeBoidsWasm(selfWasm, guard.path(), wasmSelfChecksum));
+    if (!wasmSelfChecksum.empty()) {
+        EXPECT_EQ(wasmSelfChecksum, refCChecksum);
+    }
+
+    const auto nativeExe = guard.path() / "boids_native_x64";
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult nativeBuild = runCommand(
+            {selfHostNative->native.string(), "build-native", nativeMainSrc.string(), "-o", nativeExe.string()});
+        ASSERT_EQ(nativeBuild.exitCode, 0) << nativeBuild.stderrText;
+        EXPECT_TRUE(nativeBuild.stderrText.empty()) << nativeBuild.stderrText;
+    }
+
+    const ProcResult runNative = runCommand(
+        {nativeExe.string(), "--count", "130", "--steps", "10", "--width", "160", "--height", "120", "--seed", "42"});
+    ASSERT_EQ(runNative.exitCode, 0) << runNative.stderrText;
+    EXPECT_TRUE(runNative.stderrText.empty()) << runNative.stderrText;
+    const std::string nativeChecksum = extractKeyValueToken(runNative.stdoutText, "checksum");
+    ASSERT_FALSE(nativeChecksum.empty()) << runNative.stdoutText;
+    EXPECT_EQ(nativeChecksum, refCChecksum);
+#endif
+}
+
 } // namespace NativeTargetsDetail

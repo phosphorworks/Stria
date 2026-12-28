@@ -1,0 +1,110 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Browser WebAssembly entrypoint for the SoA boids flocking simulation.
+// Holds persistent linear-memory simulation state and RGBA8888 framebuffer across frames
+// with zero per-frame allocations and Wasm 2.0 v128 SIMD integration and trail decay.
+
+module wasm_main
+
+import sim
+
+// Persistent linear-memory state owned by the WebAssembly host between frames.
+pub struct WasmApp {
+    sim: sim.BoidsSim,
+}
+
+// Returns the byte size of WasmApp so the host allocates persistent storage with __stria_alloc.
+pub fn state_size() -> usize {
+    size_of.[WasmApp]()
+}
+
+// Initializes a persistent flock and RGBA8888 framebuffer in linear memory.
+pub fn init(count: usize, width: u32, height: u32, seed: u32) -> WasmApp needs Alloc {
+    var flock = sim.init_flock(count, f32.from(width), f32.from(height), u64.from(seed))
+    sim.init_framebuffer(inout flock, width, height)
+    WasmApp.{ sim: move flock }
+}
+
+// Re-initializes an existing WasmApp in place, dropping previous heap buffers cleanly.
+pub fn reinit(inout app: WasmApp, count: usize, width: u32, height: u32, seed: u32) needs Alloc {
+    var flock = sim.init_flock(count, f32.from(width), f32.from(height), u64.from(seed))
+    sim.init_framebuffer(inout flock, width, height)
+    app.sim = move flock
+}
+
+// Advances the flock by dt seconds using Wasm 2.0 f32x4 SIMD position integration.
+pub fn step(inout app: WasmApp, dt: f32) {
+    let eff_dt = sim.step_flock_prepare(inout app.sim, dt)
+    if eff_dt == 0.0f32 {
+        return
+    }
+    let n = app.sim.count
+    let dt4 = f32x4.splat(eff_dt)
+    var i: usize = 0usize
+    loop {
+        if (i + 4usize) > n {
+            break
+        }
+        let px4 = f32x4.load(Vec.as_slice(app.sim.px), i)
+        let vx4 = f32x4.load(Vec.as_slice(app.sim.vx), i)
+        let npx4 = (vx4 * dt4) + px4
+        var px_mut = Vec.as_mut_slice(inout app.sim.px)
+        f32x4.store(inout px_mut, i, npx4)
+
+        let py4 = f32x4.load(Vec.as_slice(app.sim.py), i)
+        let vy4 = f32x4.load(Vec.as_slice(app.sim.vy), i)
+        let npy4 = (vy4 * dt4) + py4
+        var py_mut = Vec.as_mut_slice(inout app.sim.py)
+        f32x4.store(inout py_mut, i, npy4)
+        i = i + 4usize
+    }
+    loop {
+        if i >= n {
+            break
+        }
+        app.sim.px[i] = (app.sim.vx[i] * eff_dt) + app.sim.px[i]
+        app.sim.py[i] = (app.sim.vy[i] * eff_dt) + app.sim.py[i]
+        i = i + 1usize
+    }
+    sim.wrap_positions(inout app.sim)
+}
+
+// Renders fading trails and directional boids into the persistent RGBA8888 framebuffer.
+pub fn render(inout app: WasmApp) {
+    sim.render_rgba(inout app.sim)
+}
+
+// Returns the linear-memory byte offset of the RGBA8888 framebuffer.
+pub fn fb_ptr(in app: WasmApp) -> i64 {
+    Sys.slice_ptr(Vec.as_slice(app.sim.fb))
+}
+
+// Returns the byte length of the RGBA8888 framebuffer.
+pub fn fb_len(in app: WasmApp) -> usize {
+    Vec.len(app.sim.fb)
+}
+
+// Returns the active boid count from the live SoA storage.
+pub fn boid_count(in app: WasmApp) -> usize {
+    Vec.len(app.sim.px)
+}
+
+// Returns the deterministic 64-bit FNV-1a checksum of the current flock state.
+pub fn checksum(in app: WasmApp) -> u64 {
+    sim.flock_checksum(app.sim)
+}
+
+// Drops all owned heap buffers inside app before the host calls __stria_free.
+pub fn destroy(move app: WasmApp) {}
+
+fn main() -> i32 needs Alloc {
+    var app = init(64usize, 160u32, 120u32, 42u32)
+    step(inout app, 0.016f32)
+    render(inout app)
+    if (boid_count(app) == 64usize) and (checksum(app) != 0u64) {
+        0
+    } else {
+        1
+    }
+}
