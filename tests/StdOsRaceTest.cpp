@@ -854,7 +854,8 @@ fn main() {
 
 void verifyPlatformOsModule(const std::string& modShortName, std::string_view consumerSource,
                             std::string_view spoofSource, const std::vector<std::string>& expectedPassLines,
-                            const std::vector<std::string>& expectedEmittedCSubstrings = {})
+                            const std::vector<std::string>& expectedEmittedCSubstrings = {},
+                            const std::vector<std::string>& forbiddenEmittedCSubstrings = {})
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const std::string dirPrefix = "stria_std_os_" + modShortName;
@@ -917,12 +918,16 @@ fn main() -> i32 {
         ASSERT_EQ(emitRes.exitCode, 0) << "stdout:\n" << emitRes.stdoutText << "\nstderr:\n" << emitRes.stderrText;
         EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
 
-        if (!expectedEmittedCSubstrings.empty()) {
+        if (!expectedEmittedCSubstrings.empty() || !forbiddenEmittedCSubstrings.empty()) {
             std::string cText;
             ASSERT_TRUE(StriaSelfHost::readFileBytes(emittedC, cText)) << emittedC;
             for (const auto& needle : expectedEmittedCSubstrings) {
                 EXPECT_NE(cText.find(needle), std::string::npos)
                     << "missing expected C11 snippet '" << needle << "' in " << emittedC;
+            }
+            for (const auto& needle : forbiddenEmittedCSubstrings) {
+                EXPECT_EQ(cText.find(needle), std::string::npos)
+                    << "unexpected forbidden C11 snippet '" << needle << "' in " << emittedC;
             }
         }
 
@@ -1032,6 +1037,9 @@ fn main() -> i32 needs Alloc {
     if (size_of.[windows.Overlapped]() != 32usize) or (size_of.[windows.ConsoleScreenBufferInfo]() != 22usize) {
         return 2
     }
+    if (size_of.[windows.StartupInfoW]() != 104usize) or (size_of.[windows.StartupInfoExW]() != 112usize) {
+        return 2
+    }
     let w = windows.utf8_to_wide_nul("hello") catch |_| {
         return 3
     }
@@ -1044,6 +1052,12 @@ fn main() -> i32 needs Alloc {
     let (wf_rc, wf_n) = windows.write_file(0x100usize, "")
     if (wf_rc != windows.ERROR_SUCCESS) or (wf_n != 0u32) {
         return 6
+    }
+    let packed = windows.pack_coord(80u16, 24u16) catch |_| {
+        return 7
+    }
+    if packed != 0x0018_0050u32 {
+        return 8
     }
     if false {
         let _ = windows.get_std_handle(windows.STD_OUTPUT_HANDLE)
@@ -1058,6 +1072,43 @@ fn main() -> i32 needs Alloc {
         let _ = windows.wsa_startup(windows.WINSOCK_VERSION_2_2)
         let _ = windows.wsa_cleanup()
         let _ = windows.socket(windows.AF_INET, windows.SOCK_STREAM, windows.IPPROTO_TCP)
+        var pty = windows.ConPty.open(80u16, 24u16) catch |_| {
+            return 9
+        }
+        let _ = (windows.ConPty.resize(inout pty, 100u16, 30u16) catch |_| {})
+        var buf: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        var bm = Slice.as_mut(inout buf)
+        let _ = (windows.ConPty.read(in pty, inout bm) catch |_| 0usize)
+        let _ = (windows.ConPty.write(in pty, "hi") catch |_| 0usize)
+        let _ = (windows.ConPty.peek_available(in pty) catch |_| 0u32)
+        var opts = windows.ConPtySpawnOptions.new("cmd.exe")
+        windows.ConPtySpawnOptions.arg(inout opts, "/C")
+        windows.ConPtySpawnOptions.arg(inout opts, "echo ok")
+        windows.ConPtySpawnOptions.env(inout opts, "TERM", "xterm-256color")
+        windows.ConPtySpawnOptions.work_dir(inout opts, "C:\\Windows")
+        var child = windows.ConPty.spawn(move pty, in opts) catch |_| {
+            return 10
+        }
+        let _ = (windows.ConPtyChild.read(in child, inout bm) catch |_| 0usize)
+        let _ = (windows.ConPtyChild.write(in child, "x") catch |_| 0usize)
+        let _ = (windows.ConPtyChild.write_all(in child, "exit\r\n") catch |_| {})
+        let _ = (windows.ConPtyChild.peek_available(in child) catch |_| 0u32)
+        let _ = (windows.ConPtyChild.resize(inout child, 120u16, 40u16) catch |_| {})
+        let _ = (windows.ConPtyChild.try_wait(inout child) catch |_| Option.[u32].None)
+        let _ = (windows.ConPtyChild.send_ctrl_c(in child) catch |_| {})
+        let _ = windows.generate_console_ctrl_event(windows.CTRL_BREAK_EVENT, 0u32)
+        let _ = (windows.ConPtyChild.terminate(in child, 1u32) catch |_| {})
+        let _ = (windows.ConPtyChild.wait(inout child) catch |_| 0u32)
+        let _ = windows.ConPtyChild.close(inout child)
+        var cleared_opts = windows.ConPtySpawnOptions.new("cmd.exe")
+        windows.ConPtySpawnOptions.clear_env(inout cleared_opts)
+        var pty2 = windows.ConPty.open_with_flags(80u16, 24u16, windows.PSEUDOCONSOLE_INHERIT_CURSOR) catch |_| {
+            return 11
+        }
+        var child2 = windows.ConPty.spawn(move pty2, in cleared_opts) catch |_| {
+            return 12
+        }
+        let _ = windows.ConPtyChild.close(inout child2)
     }
     0
 }
@@ -1069,12 +1120,38 @@ fn main() -> i32 {
     0
 }
 )";
-    verifyPlatformOsModule("windows", kUseWindowsSource, kSpoofWindowsSource,
-                           {
-                               "PASS std/os/windows::windows win64 struct layouts and constants match specification",
-                               "PASS std/os/windows::windows utf16 wide strings sockaddr_in helpers and pure guards "
-                               "work without win32 calls",
-                           });
+    verifyPlatformOsModule(
+        "windows", kUseWindowsSource, kSpoofWindowsSource,
+        {
+            "PASS std/os/windows::windows win64 struct layouts and constants match specification",
+            "PASS std/os/windows::windows utf16 wide strings sockaddr_in helpers and pure guards "
+            "work without win32 calls",
+            "PASS std/os/windows::windows conpty coord packing cmdline quoting env blocks and "
+            "lifecycle guards",
+        },
+        {
+            "extern int32_t CreatePipe(size_t*, size_t*, void*, uint32_t);",
+            "extern int32_t SetHandleInformation(size_t, uint32_t, uint32_t);",
+            "extern int32_t PeekNamedPipe(size_t, void*, uint32_t, uint32_t*, uint32_t*, uint32_t*);",
+            "extern int32_t CreatePseudoConsole(uint32_t, size_t, size_t, uint32_t, size_t*);",
+            "extern int32_t ResizePseudoConsole(size_t, uint32_t);",
+            "extern void ClosePseudoConsole(size_t);",
+            "extern int32_t InitializeProcThreadAttributeList(void*, uint32_t, uint32_t, size_t*);",
+            "extern int32_t UpdateProcThreadAttribute(void*, uint32_t, size_t, void*, size_t, void*, void*);",
+            "extern void DeleteProcThreadAttributeList(void*);",
+            "extern int32_t CreateProcessW(void const*, void*, void*, void*, int32_t, uint32_t, void const*, "
+            "void const*, void*, void*);",
+            "extern uint32_t WaitForSingleObject(size_t, uint32_t);",
+            "extern int32_t GetExitCodeProcess(size_t, uint32_t*);",
+            "extern int32_t TerminateProcess(size_t, uint32_t);",
+            "extern int32_t GenerateConsoleCtrlEvent(uint32_t, uint32_t);",
+            "extern void* GetEnvironmentStringsW(void);",
+            "extern int32_t FreeEnvironmentStringsW(void*);",
+            "extern void RtlMoveMemory(void*, void const*, size_t);",
+        },
+        {
+            "#include <windows.h>",
+        });
 }
 
 TEST(StdOsRaceTest, ExternCSymbolValidationVariadicAndCPtrAddrQuarantine)
