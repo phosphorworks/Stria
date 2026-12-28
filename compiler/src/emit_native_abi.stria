@@ -103,19 +103,29 @@ pub fn emit_lambda_prologue_and_params(
         em.local_slots[li] = 0
         em.local_is_ptr[li] = 0u8
     }
-    for li in 0usize..Vec.len(em.sroa_kind) {
+    for ci in 0usize..Vec.len(em.prev_sroa_lids) {
+        let li = usize.from(em.prev_sroa_lids[ci])
         em.sroa_kind[li] = rvsdg_native.SROA_NONE
         em.sroa_fcount[li] = 0u8
         em.sroa_vbase[li] = 0u32
     }
-    for li in 0usize..Vec.len(em.sroa_alias_lid) {
-        em.sroa_alias_lid[li] = 0u32
-    }
-    for li in 0usize..Vec.len(em.local_const_valid) {
+    Vec.clear(inout em.prev_sroa_lids)
+    for ci in 0usize..Vec.len(em.prev_const_lids) {
+        let li = usize.from(em.prev_const_lids[ci])
         em.local_const_valid[li] = 0u8
         em.local_const_val[li] = 0u64
     }
-    Vec.clear(inout em.len_alias_virtual)
+    Vec.clear(inout em.prev_const_lids)
+    for ci in 0usize..Vec.len(em.prev_captured_lids) {
+        em.local_captured[usize.from(em.prev_captured_lids[ci])] = 0u8
+    }
+    Vec.clear(inout em.prev_captured_lids)
+    for ci in 0usize..Vec.len(em.prev_len_alias_lids) {
+        let li = usize.from(em.prev_len_alias_lids[ci])
+        em.len_alias_virtual[li] = 0u32
+        em.sroa_alias_lid[li] = 0u32
+    }
+    Vec.clear(inout em.prev_len_alias_lids)
     Vec.clear(inout em.diff_alias_dst)
     Vec.clear(inout em.diff_alias_base)
     Vec.clear(inout em.diff_alias_delta)
@@ -123,7 +133,6 @@ pub fn emit_lambda_prologue_and_params(
     rvsdg_native.gvn_clear(inout em.gvn)
     Vec.clear(inout em.active_iv_ptrs)
     em.has_closures = true
-    Vec.clear(inout em.local_captured)
     Vec.clear(inout em.local_known_lambda)
     let lk_body = pool.extra[usize.from(expr)]
     let lk_map = rvsdg_native.analyze_known_closures(pool, sr, lk_body, sema.local_count(sr))
@@ -326,14 +335,15 @@ pub fn emit_function_prologue_and_params(
     }
     let ret_is_agg = emit_native_model.is_aggregate(sr.types, ret_ty) or (err_ty != types.TY_ERROR)
 
-    em.cur_inline_plan = rvsdg_native.compute_caller_inline_plan(pool, sr, inline_info, fidx, emit_native_model.MAX_CALLER_INLINE_NODES)
+    let caller_plan = rvsdg_native.compute_caller_inline_plan(pool, sr, inline_info, fidx, emit_native_model.MAX_CALLER_INLINE_NODES)
     Vec.clear(inout em.inline_stack)
     Vec.push(inout em.inline_stack, fidx)
     Vec.clear(inout em.cur_cold_traps)
     em.cur_tail_pos = false
     em.last_emitted_tailcall = false
 
-    emit_native_regalloc.analyze_function_regalloc(inout em, pool, sr, strings, fidx)
+    emit_native_regalloc.analyze_function_regalloc(inout em, pool, sr, strings, inline_info.cands, caller_plan, fidx)
+    em.cur_inline_plan = move caller_plan
     let saved_n = Vec.len(em.cur_used_regs)
 
     let fn_lbl = em.fn_labels[fidx]
@@ -370,8 +380,10 @@ pub fn emit_function_prologue_and_params(
     let fn_esc = escape.analyze_function(pool, sr, body, fidx, true)
     emit_native_data.install_promoted_locals(inout em, fn_esc)
     Vec.clear(inout em.local_known_lambda)
-    let fn_known_lams = rvsdg_native.analyze_known_closures(pool, sr, body, sema.local_count(sr))
-    Vec.extend_from_slice(inout em.local_known_lambda, Vec.as_slice(fn_known_lams))
+    if em.has_closures {
+        let fn_known_lams = rvsdg_native.analyze_known_closures(pool, sr, body, sema.local_count(sr))
+        Vec.extend_from_slice(inout em.local_known_lambda, Vec.as_slice(fn_known_lams))
+    }
     em.cur_ret_ty = ret_ty
     em.cur_err_ty = err_ty
     em.cur_sret_slot = 0
@@ -390,10 +402,9 @@ pub fn emit_function_prologue_and_params(
     Vec.clear(inout em.diff_alias_dst)
     Vec.clear(inout em.diff_alias_base)
     Vec.clear(inout em.diff_alias_delta)
-    let alias_n = Vec.len(em.sroa_alias_lid)
-    let lav_n = Vec.len(em.len_alias_virtual)
-    for ai in 0usize..alias_n {
-        em.sroa_alias_lid[ai] = if ai < lav_n { em.len_alias_virtual[ai] } else { 0u32 }
+    for ai in 0usize..Vec.len(em.prev_len_alias_lids) {
+        let li = usize.from(em.prev_len_alias_lids[ai])
+        em.sroa_alias_lid[li] = em.len_alias_virtual[li]
     }
 
     // Store incoming parameters into their local slots/registers (with SROA unpacking & cycle-safe pmove).
@@ -446,20 +457,44 @@ pub fn emit_function_prologue_and_params(
             continue
         }
         if by_ptr {
-            let pslot = if em.local_slots[usize.from(lid)] != 0 {
-                em.local_slots[usize.from(lid)]
-            } else {
-                emit_native_model.alloc_slot(inout em, 8u64, 8u64)
-            }
-            em.local_slots[usize.from(lid)] = pslot
             em.local_is_ptr[usize.from(lid)] = 1u8
-            if gp_idx < 6usize {
-                x86_64.mov_mr64(inout em.cb, x86_64.RBP, pslot, emit_native_model.gp_arg_reg(gp_idx))
+            let preg = em.local_reg[usize.from(lid)]
+            if (preg != emit_native_model.REG_NONE) and emit_native_model.is_callee_saved_gp(preg) {
+                if gp_idx < 6usize {
+                    let areg = emit_native_model.gp_arg_reg(gp_idx)
+                    if preg != areg {
+                        x86_64.mov_rr64(inout em.cb, preg, areg)
+                    }
+                    gp_idx = gp_idx + 1usize
+                } else {
+                    x86_64.mov_rm64(inout em.cb, preg, x86_64.RBP, 16 + i32.trunc(cur_stk_off))
+                    cur_stk_off = cur_stk_off + 8u32
+                }
+            } else if (preg != emit_native_model.REG_NONE) and (gp_idx < 6usize) and (!has_large_agg_param) {
+                Vec.push(inout pmove_regs, rvsdg_native.RegMove.{ dst: preg, src: emit_native_model.gp_arg_reg(gp_idx), is_xmm: false, width: 8u8 })
                 gp_idx = gp_idx + 1usize
             } else {
-                x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, 16 + i32.trunc(cur_stk_off))
-                x86_64.mov_mr64(inout em.cb, x86_64.RBP, pslot, x86_64.RAX)
-                cur_stk_off = cur_stk_off + 8u32
+                let pslot = if preg != emit_native_model.REG_NONE {
+                    emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+                } else if em.local_slots[usize.from(lid)] != 0 {
+                    em.local_slots[usize.from(lid)]
+                } else {
+                    emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+                }
+                if preg == emit_native_model.REG_NONE {
+                    em.local_slots[usize.from(lid)] = pslot
+                }
+                if gp_idx < 6usize {
+                    x86_64.mov_mr64(inout em.cb, x86_64.RBP, pslot, emit_native_model.gp_arg_reg(gp_idx))
+                    gp_idx = gp_idx + 1usize
+                } else {
+                    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, 16 + i32.trunc(cur_stk_off))
+                    x86_64.mov_mr64(inout em.cb, x86_64.RBP, pslot, x86_64.RAX)
+                    cur_stk_off = cur_stk_off + 8u32
+                }
+                if preg != emit_native_model.REG_NONE {
+                    Vec.push(inout deferred_params, emit_native_model.DeferredParamMove.{ lid: lid, ty: types.TY_U64, slot: pslot, reg: preg, is_xmm: false })
+                }
             }
         } else if (p_sroa == rvsdg_native.SROA_SLICE) or (p_sroa == rvsdg_native.SROA_STRUCT) {
             em.local_is_ptr[usize.from(lid)] = 0u8

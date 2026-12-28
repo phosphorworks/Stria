@@ -107,6 +107,16 @@ pub struct CodeBuf {
     rodata_fixups: stable_vec.StableVec[RodataFixup],
     rw_fixups: stable_vec.StableVec[RwFixup],
     has_error: bool,
+    // Enables consecutive [RBP+disp] store-to-load forwarding. Forwarded scalar
+    // float loads emit movaps_xx and preserve the source register's upper XMM lanes.
+    peephole_enabled: bool,
+    last_rbp_store_valid: bool,
+    last_rbp_store_disp: i32,
+    last_rbp_store_reg: u8,
+    last_rbp_store_width: u8,
+    last_rbp_store_zext: bool,
+    last_zext8_valid: bool,
+    last_zext8_reg: u8,
 }
 
 pub fn new_buf() -> CodeBuf needs Alloc {
@@ -117,6 +127,14 @@ pub fn new_buf() -> CodeBuf needs Alloc {
         rodata_fixups: stable_vec.StableVec.[RodataFixup].with_capacity(32usize),
         rw_fixups: stable_vec.StableVec.[RwFixup].new(),
         has_error: false,
+        peephole_enabled: false,
+        last_rbp_store_valid: false,
+        last_rbp_store_disp: 0,
+        last_rbp_store_reg: 0u8,
+        last_rbp_store_width: 0u8,
+        last_rbp_store_zext: false,
+        last_zext8_valid: false,
+        last_zext8_reg: 0u8,
     }
 }
 
@@ -131,6 +149,8 @@ pub fn new_label(inout cb: CodeBuf) -> u32 needs Alloc {
 }
 
 pub fn bind_label(inout cb: CodeBuf, lbl: u32) {
+    cb.last_rbp_store_valid = false
+    cb.last_zext8_valid = false
     let idx = usize.from(lbl)
     if idx < Vec.len(cb.labels) {
         cb.labels[idx] = pos(cb)
@@ -138,15 +158,21 @@ pub fn bind_label(inout cb: CodeBuf, lbl: u32) {
 }
 
 pub fn emit_u8(inout cb: CodeBuf, b: u8) needs Alloc {
+    cb.last_rbp_store_valid = false
+    cb.last_zext8_valid = false
     Vec.push(inout cb.bytes, b)
 }
 
 pub fn emit_u16(inout cb: CodeBuf, v: u16) needs Alloc {
+    cb.last_rbp_store_valid = false
+    cb.last_zext8_valid = false
     Vec.push(inout cb.bytes, u8.trunc(v & 0xFFu16))
     Vec.push(inout cb.bytes, u8.trunc((v >> 8u16) & 0xFFu16))
 }
 
 pub fn emit_u32(inout cb: CodeBuf, v: u32) needs Alloc {
+    cb.last_rbp_store_valid = false
+    cb.last_zext8_valid = false
     Vec.push(inout cb.bytes, u8.trunc(v & 0xFFu32))
     Vec.push(inout cb.bytes, u8.trunc((v >> 8u32) & 0xFFu32))
     Vec.push(inout cb.bytes, u8.trunc((v >> 16u32) & 0xFFu32))
@@ -338,6 +364,12 @@ pub fn mov_ri64_fast(inout cb: CodeBuf, dst: u8, imm: u64) needs Alloc {
 }
 
 pub fn mov_rm64(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    if cb.peephole_enabled and cb.last_rbp_store_valid and (base == RBP) and (disp == cb.last_rbp_store_disp) and (cb.last_rbp_store_width == 8u8) {
+        let sreg = cb.last_rbp_store_reg
+        if dst == sreg { return }
+        mov_rr64(inout cb, dst, sreg)
+        return
+    }
     emit_rex(inout cb, true, dst, 0u8, base, false)
     emit_u8(inout cb, 0x8Bu8)
     emit_mem_disp(inout cb, dst, base, disp)
@@ -347,9 +379,21 @@ pub fn mov_mr64(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc {
     emit_rex(inout cb, true, src, 0u8, base, false)
     emit_u8(inout cb, 0x89u8)
     emit_mem_disp(inout cb, src, base, disp)
+    if cb.peephole_enabled and (base == RBP) {
+        cb.last_rbp_store_valid = true
+        cb.last_rbp_store_disp = disp
+        cb.last_rbp_store_reg = src
+        cb.last_rbp_store_width = 8u8
+        cb.last_rbp_store_zext = true
+    }
 }
 
 pub fn mov_rm32(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    if cb.peephole_enabled and cb.last_rbp_store_valid and (base == RBP) and (disp == cb.last_rbp_store_disp) and (cb.last_rbp_store_width == 4u8) {
+        let sreg = cb.last_rbp_store_reg
+        mov_rr32(inout cb, dst, sreg)
+        return
+    }
     emit_rex(inout cb, false, dst, 0u8, base, false)
     emit_u8(inout cb, 0x8Bu8)
     emit_mem_disp(inout cb, dst, base, disp)
@@ -359,6 +403,13 @@ pub fn mov_mr32(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc {
     emit_rex(inout cb, false, src, 0u8, base, false)
     emit_u8(inout cb, 0x89u8)
     emit_mem_disp(inout cb, src, base, disp)
+    if cb.peephole_enabled and (base == RBP) {
+        cb.last_rbp_store_valid = true
+        cb.last_rbp_store_disp = disp
+        cb.last_rbp_store_reg = src
+        cb.last_rbp_store_width = 4u8
+        cb.last_rbp_store_zext = false
+    }
 }
 
 pub fn mov_mr16(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc {
@@ -366,13 +417,28 @@ pub fn mov_mr16(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc {
     emit_rex(inout cb, false, src, 0u8, base, false)
     emit_u8(inout cb, 0x89u8)
     emit_mem_disp(inout cb, src, base, disp)
+    if cb.peephole_enabled and (base == RBP) {
+        cb.last_rbp_store_valid = true
+        cb.last_rbp_store_disp = disp
+        cb.last_rbp_store_reg = src
+        cb.last_rbp_store_width = 2u8
+        cb.last_rbp_store_zext = false
+    }
 }
 
 pub fn mov_mr8(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc {
+    let was_zext8 = cb.last_zext8_valid and (cb.last_zext8_reg == src)
     let need_rex = (src >= 4u8) and (src <= 7u8)
     emit_rex(inout cb, false, src, 0u8, base, need_rex)
     emit_u8(inout cb, 0x88u8)
     emit_mem_disp(inout cb, src, base, disp)
+    if cb.peephole_enabled and (base == RBP) {
+        cb.last_rbp_store_valid = true
+        cb.last_rbp_store_disp = disp
+        cb.last_rbp_store_reg = src
+        cb.last_rbp_store_width = 1u8
+        cb.last_rbp_store_zext = was_zext8
+    }
 }
 
 pub fn mov_rm64_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
@@ -388,10 +454,30 @@ pub fn mov_mr64_sib(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, 
 }
 
 pub fn movzx_r64_m8(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    if cb.peephole_enabled and cb.last_rbp_store_valid and (base == RBP) and (disp == cb.last_rbp_store_disp) and (cb.last_rbp_store_width == 1u8) {
+        let sreg = cb.last_rbp_store_reg
+        let szext = cb.last_rbp_store_zext
+        if szext {
+            if dst != sreg {
+                mov_rr64(inout cb, dst, sreg)
+            }
+            cb.last_zext8_valid = true
+            cb.last_zext8_reg = dst
+            return
+        }
+        movzx_r64_r8(inout cb, dst, sreg)
+        cb.last_zext8_valid = true
+        cb.last_zext8_reg = dst
+        return
+    }
     emit_rex(inout cb, false, dst, 0u8, base, false)
     emit_u8(inout cb, 0x0Fu8)
     emit_u8(inout cb, 0xB6u8)
     emit_mem_disp(inout cb, dst, base, disp)
+    if cb.peephole_enabled {
+        cb.last_zext8_valid = true
+        cb.last_zext8_reg = dst
+    }
 }
 
 pub fn movzx_r64_m8_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
@@ -399,6 +485,10 @@ pub fn movzx_r64_m8_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8
     emit_u8(inout cb, 0x0Fu8)
     emit_u8(inout cb, 0xB6u8)
     emit_mem_sib(inout cb, dst, base, idx, scale, disp)
+    if cb.peephole_enabled {
+        cb.last_zext8_valid = true
+        cb.last_zext8_reg = dst
+    }
 }
 
 pub fn mov_mr8_sib(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, src: u8) needs Alloc {
@@ -484,6 +574,11 @@ pub fn movsx_r64_m32_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u
 }
 
 pub fn movzx_r64_m16(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    if cb.peephole_enabled and cb.last_rbp_store_valid and (base == RBP) and (disp == cb.last_rbp_store_disp) and (cb.last_rbp_store_width == 2u8) {
+        let sreg = cb.last_rbp_store_reg
+        movzx_r64_r16(inout cb, dst, sreg)
+        return
+    }
     emit_rex(inout cb, false, dst, 0u8, base, false)
     emit_u8(inout cb, 0x0Fu8)
     emit_u8(inout cb, 0xB7u8)
@@ -491,6 +586,11 @@ pub fn movzx_r64_m16(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Allo
 }
 
 pub fn movsx_r64_m8(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    if cb.peephole_enabled and cb.last_rbp_store_valid and (base == RBP) and (disp == cb.last_rbp_store_disp) and (cb.last_rbp_store_width == 1u8) {
+        let sreg = cb.last_rbp_store_reg
+        movsx_r64_r8(inout cb, dst, sreg)
+        return
+    }
     emit_rex(inout cb, true, dst, 0u8, base, false)
     emit_u8(inout cb, 0x0Fu8)
     emit_u8(inout cb, 0xBEu8)
@@ -498,6 +598,11 @@ pub fn movsx_r64_m8(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc
 }
 
 pub fn movsx_r64_m16(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    if cb.peephole_enabled and cb.last_rbp_store_valid and (base == RBP) and (disp == cb.last_rbp_store_disp) and (cb.last_rbp_store_width == 2u8) {
+        let sreg = cb.last_rbp_store_reg
+        movsx_r64_r16(inout cb, dst, sreg)
+        return
+    }
     emit_rex(inout cb, true, dst, 0u8, base, false)
     emit_u8(inout cb, 0x0Fu8)
     emit_u8(inout cb, 0xBFu8)
@@ -505,6 +610,11 @@ pub fn movsx_r64_m16(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Allo
 }
 
 pub fn movsx_r64_m32(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    if cb.peephole_enabled and cb.last_rbp_store_valid and (base == RBP) and (disp == cb.last_rbp_store_disp) and (cb.last_rbp_store_width == 4u8) {
+        let sreg = cb.last_rbp_store_reg
+        movsx_r64_r32(inout cb, dst, sreg)
+        return
+    }
     emit_rex(inout cb, true, dst, 0u8, base, false)
     emit_u8(inout cb, 0x63u8)
     emit_mem_disp(inout cb, dst, base, disp)
@@ -900,6 +1010,13 @@ pub fn cmp_rm64(inout cb: CodeBuf, lhs: u8, base: u8, disp: i32) needs Alloc {
     emit_mem_disp(inout cb, lhs, base, disp)
 }
 
+pub fn bsr_rr64(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    emit_rex(inout cb, true, dst, 0u8, src, false)
+    emit_u8(inout cb, 0x0Fu8)
+    emit_u8(inout cb, 0xBDu8)
+    emit_modrm(inout cb, 3u8, dst, src)
+}
+
 pub fn test_ri64(inout cb: CodeBuf, lhs: u8, imm: i32) needs Alloc {
     emit_rex(inout cb, true, 0u8, 0u8, lhs, false)
     emit_u8(inout cb, 0xF7u8)
@@ -1137,20 +1254,59 @@ fn emit_sse_rip_rodata(inout cb: CodeBuf, prefix: u8, opcode: u8, xmm_reg: u8, r
     )
 }
 
+pub fn movaps_xx(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    if dst == src { return }
+    emit_sse_xx(inout cb, 0u8, 0x28u8, dst, src)
+}
+
 pub fn movss_xx(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
     if dst == src { return }
     emit_sse_xx(inout cb, 0xF3u8, 0x10u8, dst, src)
 }
-pub fn movss_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0xF3u8, 0x10u8, dst, base, disp) }
-pub fn movss_mx(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc { emit_sse_xm(inout cb, 0xF3u8, 0x11u8, src, base, disp) }
+pub fn movss_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    if cb.peephole_enabled and cb.last_rbp_store_valid and (base == RBP) and (disp == cb.last_rbp_store_disp) and (cb.last_rbp_store_width == 14u8) {
+        let sreg = cb.last_rbp_store_reg
+        if dst == sreg { return }
+        movaps_xx(inout cb, dst, sreg)
+        return
+    }
+    emit_sse_xm(inout cb, 0xF3u8, 0x10u8, dst, base, disp)
+}
+pub fn movss_mx(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc {
+    emit_sse_xm(inout cb, 0xF3u8, 0x11u8, src, base, disp)
+    if cb.peephole_enabled and (base == RBP) {
+        cb.last_rbp_store_valid = true
+        cb.last_rbp_store_disp = disp
+        cb.last_rbp_store_reg = src
+        cb.last_rbp_store_width = 14u8
+        cb.last_rbp_store_zext = false
+    }
+}
 pub fn movss_rip_rodata(inout cb: CodeBuf, dst: u8, rodata_off: u32) needs Alloc { emit_sse_rip_rodata(inout cb, 0xF3u8, 0x10u8, dst, rodata_off) }
 
 pub fn movsd_xx(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
     if dst == src { return }
     emit_sse_xx(inout cb, 0xF2u8, 0x10u8, dst, src)
 }
-pub fn movsd_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0xF2u8, 0x10u8, dst, base, disp) }
-pub fn movsd_mx(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc { emit_sse_xm(inout cb, 0xF2u8, 0x11u8, src, base, disp) }
+pub fn movsd_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
+    if cb.peephole_enabled and cb.last_rbp_store_valid and (base == RBP) and (disp == cb.last_rbp_store_disp) and (cb.last_rbp_store_width == 18u8) {
+        let sreg = cb.last_rbp_store_reg
+        if dst == sreg { return }
+        movaps_xx(inout cb, dst, sreg)
+        return
+    }
+    emit_sse_xm(inout cb, 0xF2u8, 0x10u8, dst, base, disp)
+}
+pub fn movsd_mx(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc {
+    emit_sse_xm(inout cb, 0xF2u8, 0x11u8, src, base, disp)
+    if cb.peephole_enabled and (base == RBP) {
+        cb.last_rbp_store_valid = true
+        cb.last_rbp_store_disp = disp
+        cb.last_rbp_store_reg = src
+        cb.last_rbp_store_width = 18u8
+        cb.last_rbp_store_zext = false
+    }
+}
 pub fn movsd_rip_rodata(inout cb: CodeBuf, dst: u8, rodata_off: u32) needs Alloc { emit_sse_rip_rodata(inout cb, 0xF2u8, 0x10u8, dst, rodata_off) }
 
 pub fn movd_xr(inout cb: CodeBuf, dst_xmm: u8, src_r32: u8) needs Alloc {
@@ -1946,4 +2102,137 @@ test "x86_64 cmovcc, emit_align_nop, movzx32, lea_scaled_disp, and self-move eli
         assert(fx.next_ip_offset == (exp_patch[fi] + 4u32))
         assert(fx.rodata_offset == exp_ro[fi])
     }
+
+    // Verify bsr_rr64 encodings, including asymmetric REX.R and REX.B combinations.
+    var bs = new_buf()
+    bsr_rr64(inout bs, RCX, RAX)
+    bsr_rr64(inout bs, R8, R9)
+    bsr_rr64(inout bs, R8, RAX)
+    bsr_rr64(inout bs, RAX, R9)
+    let exp_bs: [u8; 16] = [
+        0x48u8, 0x0Fu8, 0xBDu8, 0xC8u8,
+        0x4Du8, 0x0Fu8, 0xBDu8, 0xC1u8,
+        0x4Cu8, 0x0Fu8, 0xBDu8, 0xC0u8,
+        0x49u8, 0x0Fu8, 0xBDu8, 0xC1u8,
+    ]
+    assert(Vec.len(bs.bytes) == 16usize)
+    for i in 0usize..16usize {
+        assert(bs.bytes[i] == exp_bs[i])
+    }
+}
+
+test "x86_64 rbp store-to-load forwarding peephole positive and negative cases" {
+    // 1. 64-bit store-to-load forwarding (same reg elides load, different reg forwards via mov_rr64).
+    var b1 = new_buf()
+    b1.peephole_enabled = true
+    mov_mr64(inout b1, RBP, -8, RAX)
+    let p_after_st64 = Vec.len(b1.bytes)
+    mov_rm64(inout b1, RAX, RBP, -8)
+    assert(Vec.len(b1.bytes) == p_after_st64)
+    mov_mr64(inout b1, RBP, -8, RAX)
+    let p_before_fwd64 = Vec.len(b1.bytes)
+    mov_rm64(inout b1, RCX, RBP, -8)
+    assert((Vec.len(b1.bytes) - p_before_fwd64) == 3usize)
+    assert((b1.bytes[p_before_fwd64] == 0x48u8) and (b1.bytes[p_before_fwd64 + 1usize] == 0x89u8) and (b1.bytes[p_before_fwd64 + 2usize] == 0xC1u8))
+
+    // 2. 32-bit store-to-load forwarding emits mov_rr32 (zero-extending into 64-bit dst).
+    var b2 = new_buf()
+    b2.peephole_enabled = true
+    mov_mr32(inout b2, RBP, -12, RAX)
+    let p_before_fwd32 = Vec.len(b2.bytes)
+    mov_rm32(inout b2, RCX, RBP, -12)
+    assert((Vec.len(b2.bytes) - p_before_fwd32) == 2usize)
+    assert((b2.bytes[p_before_fwd32] == 0x89u8) and (b2.bytes[p_before_fwd32 + 1usize] == 0xC1u8))
+
+    // 3. 8-bit movzx forwarding with and without last_zext8_valid.
+    var b3 = new_buf()
+    b3.peephole_enabled = true
+    // Without zext8: mov_mr8 followed by movzx_r64_m8 must emit movzx_r64_r8 (0F B6 C8).
+    mov_mr8(inout b3, RBP, -1, RAX)
+    let p_nz = Vec.len(b3.bytes)
+    movzx_r64_m8(inout b3, RCX, RBP, -1)
+    assert((Vec.len(b3.bytes) - p_nz) == 3usize)
+    assert((b3.bytes[p_nz] == 0x0Fu8) and (b3.bytes[p_nz + 1usize] == 0xB6u8) and (b3.bytes[p_nz + 2usize] == 0xC8u8))
+    // With zext8 (just set on RCX by movzx_r64_m8): same-reg elides load, diff-reg emits mov_rr64.
+    mov_mr8(inout b3, RBP, -2, RCX)
+    let p_zsame = Vec.len(b3.bytes)
+    movzx_r64_m8(inout b3, RCX, RBP, -2)
+    assert(Vec.len(b3.bytes) == p_zsame)
+    mov_mr8(inout b3, RBP, -2, RCX)
+    let p_zdiff = Vec.len(b3.bytes)
+    movzx_r64_m8(inout b3, RDX, RBP, -2)
+    assert((Vec.len(b3.bytes) - p_zdiff) == 3usize)
+    assert((b3.bytes[p_zdiff] == 0x48u8) and (b3.bytes[p_zdiff + 1usize] == 0x89u8) and (b3.bytes[p_zdiff + 2usize] == 0xCAu8))
+
+    // 4. Sign-extending forwarding (movsx_r64_m8, movsx_r64_m16, movsx_r64_m32).
+    var b4 = new_buf()
+    b4.peephole_enabled = true
+    mov_mr8(inout b4, RBP, -4, RAX)
+    let ps8 = Vec.len(b4.bytes)
+    movsx_r64_m8(inout b4, RCX, RBP, -4)
+    assert((Vec.len(b4.bytes) - ps8) == 4usize)
+    assert((b4.bytes[ps8] == 0x48u8) and (b4.bytes[ps8 + 1usize] == 0x0Fu8) and (b4.bytes[ps8 + 2usize] == 0xBEu8) and (b4.bytes[ps8 + 3usize] == 0xC8u8))
+    mov_mr16(inout b4, RBP, -6, RAX)
+    let ps16 = Vec.len(b4.bytes)
+    movsx_r64_m16(inout b4, RCX, RBP, -6)
+    assert((Vec.len(b4.bytes) - ps16) == 4usize)
+    assert((b4.bytes[ps16] == 0x48u8) and (b4.bytes[ps16 + 1usize] == 0x0Fu8) and (b4.bytes[ps16 + 2usize] == 0xBFu8) and (b4.bytes[ps16 + 3usize] == 0xC8u8))
+    mov_mr32(inout b4, RBP, -16, RAX)
+    let ps32 = Vec.len(b4.bytes)
+    movsx_r64_m32(inout b4, RCX, RBP, -16)
+    assert((Vec.len(b4.bytes) - ps32) == 3usize)
+    assert((b4.bytes[ps32] == 0x48u8) and (b4.bytes[ps32 + 1usize] == 0x63u8) and (b4.bytes[ps32 + 2usize] == 0xC8u8))
+
+    // 5. Scalar float forwarding emits movaps_xx (0F 28 /r) on different reg and elides on same reg.
+    var b5 = new_buf()
+    b5.peephole_enabled = true
+    movss_mx(inout b5, RBP, -8, XMM0)
+    let p_ss_same = Vec.len(b5.bytes)
+    movss_xm(inout b5, XMM0, RBP, -8)
+    assert(Vec.len(b5.bytes) == p_ss_same)
+    movss_mx(inout b5, RBP, -8, XMM0)
+    let p_ss_diff = Vec.len(b5.bytes)
+    movss_xm(inout b5, XMM1, RBP, -8)
+    assert((Vec.len(b5.bytes) - p_ss_diff) == 3usize)
+    assert((b5.bytes[p_ss_diff] == 0x0Fu8) and (b5.bytes[p_ss_diff + 1usize] == 0x28u8) and (b5.bytes[p_ss_diff + 2usize] == 0xC8u8))
+    movsd_mx(inout b5, RBP, -16, XMM2)
+    let p_sd_same = Vec.len(b5.bytes)
+    movsd_xm(inout b5, XMM2, RBP, -16)
+    assert(Vec.len(b5.bytes) == p_sd_same)
+    movsd_mx(inout b5, RBP, -16, XMM2)
+    let p_sd_diff = Vec.len(b5.bytes)
+    movsd_xm(inout b5, XMM3, RBP, -16)
+    assert((Vec.len(b5.bytes) - p_sd_diff) == 3usize)
+    assert((b5.bytes[p_sd_diff] == 0x0Fu8) and (b5.bytes[p_sd_diff + 1usize] == 0x28u8) and (b5.bytes[p_sd_diff + 2usize] == 0xDAu8))
+
+    // 6. Negative cases: bind_label, intervening write, width mismatch, and peephole disabled must emit full load.
+    var b6 = new_buf()
+    b6.peephole_enabled = true
+    let lbl = new_label(inout b6)
+    mov_mr64(inout b6, RBP, -8, RAX)
+    bind_label(inout b6, lbl)
+    let p_lbl = Vec.len(b6.bytes)
+    mov_rm64(inout b6, RAX, RBP, -8)
+    assert((Vec.len(b6.bytes) - p_lbl) == 4usize)
+    assert((b6.bytes[p_lbl] == 0x48u8) and (b6.bytes[p_lbl + 1usize] == 0x8Bu8))
+
+    mov_mr64(inout b6, RBP, -8, RAX)
+    add_ri64(inout b6, RAX, 1)
+    let p_inter = Vec.len(b6.bytes)
+    mov_rm64(inout b6, RAX, RBP, -8)
+    assert((Vec.len(b6.bytes) - p_inter) == 4usize)
+    assert((b6.bytes[p_inter] == 0x48u8) and (b6.bytes[p_inter + 1usize] == 0x8Bu8))
+
+    mov_mr64(inout b6, RBP, -8, RAX)
+    let p_wmis = Vec.len(b6.bytes)
+    mov_rm32(inout b6, RCX, RBP, -8)
+    assert((Vec.len(b6.bytes) - p_wmis) == 3usize)
+    assert(b6.bytes[p_wmis] == 0x8Bu8)
+
+    b6.peephole_enabled = false
+    mov_mr64(inout b6, RBP, -8, RAX)
+    let p_off = Vec.len(b6.bytes)
+    mov_rm64(inout b6, RAX, RBP, -8)
+    assert((Vec.len(b6.bytes) - p_off) == 4usize)
+    assert((b6.bytes[p_off] == 0x48u8) and (b6.bytes[p_off + 1usize] == 0x8Bu8))
 }
