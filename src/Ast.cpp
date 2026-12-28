@@ -353,7 +353,6 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
     case NodeKind::PatternTuple:
     case NodeKind::PatternStruct:
     case NodeKind::PatternOr:
-    case NodeKind::OverlayDecl:
     case NodeKind::CapDecl:
     case NodeKind::CapsetDecl:
     case NodeKind::TraitDecl:
@@ -363,6 +362,15 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
     case NodeKind::TableDecl:
     case NodeKind::EnumDecl:
         dumpList(ast.a[id], ast.b[id]);
+        break;
+    case NodeKind::OverlayDecl:
+        dumpList(ast.c[id], ast.d[id]);
+        dumpList(ast.a[id], ast.b[id]);
+        break;
+    case NodeKind::ImportDecl:
+    case NodeKind::CImportDecl:
+    case NodeKind::CppImportDecl:
+        dumpList(ast.c[id], ast.d[id]);
         break;
     case NodeKind::FnDecl:
     case NodeKind::ImplDecl:
@@ -412,7 +420,11 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
     case NodeKind::CoalesceExpr:
     case NodeKind::IndexExpr:
     case NodeKind::TypeArray:
+        dumpNode(ast, ast.a[id], strings, out, depth + 1);
+        dumpNode(ast, ast.b[id], strings, out, depth + 1);
+        break;
     case NodeKind::ConstDecl:
+        dumpList(ast.c[id], ast.d[id]);
         dumpNode(ast, ast.a[id], strings, out, depth + 1);
         dumpNode(ast, ast.b[id], strings, out, depth + 1);
         break;
@@ -437,8 +449,6 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
     case NodeKind::LoopExpr:
     case NodeKind::TrustExpr:
     case NodeKind::ScopeStmt:
-    case NodeKind::TestDecl:
-    case NodeKind::StaticAssertDecl:
     case NodeKind::CallArg:
     case NodeKind::FieldDecl:
     case NodeKind::ColDecl:
@@ -452,6 +462,11 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
     case NodeKind::AttrArg:
     case NodeKind::FailsItem:
     case NodeKind::PatternField:
+        dumpNode(ast, ast.a[id], strings, out, depth + 1);
+        break;
+    case NodeKind::TestDecl:
+    case NodeKind::StaticAssertDecl:
+        dumpList(ast.c[id], ast.d[id]);
         dumpNode(ast, ast.a[id], strings, out, depth + 1);
         break;
     default:
@@ -515,7 +530,6 @@ NodeId cloneSubtreeImpl(AstPool& ast, NodeId root, std::vector<NodeId>& scratch)
     case NodeKind::PatternTuple:
     case NodeKind::PatternStruct:
     case NodeKind::PatternOr:
-    case NodeKind::OverlayDecl:
     case NodeKind::CapDecl:
     case NodeKind::CapsetDecl:
     case NodeKind::TraitDecl:
@@ -528,6 +542,23 @@ NodeId cloneSubtreeImpl(AstPool& ast, NodeId root, std::vector<NodeId>& scratch)
         const NodeList nl = cloneList(fa, fb);
         fa = nl.start;
         fb = nl.count;
+        break;
+    }
+    case NodeKind::OverlayDecl: {
+        const NodeList nl = cloneList(fa, fb);
+        fa = nl.start;
+        fb = nl.count;
+        const NodeList al = cloneList(fc, fd);
+        fc = al.start;
+        fd = al.count;
+        break;
+    }
+    case NodeKind::ImportDecl:
+    case NodeKind::CImportDecl:
+    case NodeKind::CppImportDecl: {
+        const NodeList al = cloneList(fc, fd);
+        fc = al.start;
+        fd = al.count;
         break;
     }
     case NodeKind::FnDecl:
@@ -580,11 +611,18 @@ NodeId cloneSubtreeImpl(AstPool& ast, NodeId root, std::vector<NodeId>& scratch)
     case NodeKind::AssignStmt:
     case NodeKind::CoalesceExpr:
     case NodeKind::IndexExpr:
-    case NodeKind::TypeArray:
-    case NodeKind::ConstDecl: {
+    case NodeKind::TypeArray: {
         // BinaryExpr stores TokenKind in c; CatchExpr stores SymIds in c/d; leave fc/fd untouched.
         fa = cloneSubtreeImpl(ast, fa, scratch);
         fb = cloneSubtreeImpl(ast, fb, scratch);
+        break;
+    }
+    case NodeKind::ConstDecl: {
+        fa = cloneSubtreeImpl(ast, fa, scratch);
+        fb = cloneSubtreeImpl(ast, fb, scratch);
+        const NodeList al = cloneList(fc, fd);
+        fc = al.start;
+        fd = al.count;
         break;
     }
     case NodeKind::UnaryExpr:
@@ -599,8 +637,6 @@ NodeId cloneSubtreeImpl(AstPool& ast, NodeId root, std::vector<NodeId>& scratch)
     case NodeKind::LoopExpr:
     case NodeKind::TrustExpr:
     case NodeKind::ScopeStmt:
-    case NodeKind::TestDecl:
-    case NodeKind::StaticAssertDecl:
     case NodeKind::CallArg:
     case NodeKind::FieldDecl:
     case NodeKind::ColDecl:
@@ -616,6 +652,14 @@ NodeId cloneSubtreeImpl(AstPool& ast, NodeId root, std::vector<NodeId>& scratch)
     case NodeKind::PatternField: {
         // UnaryExpr stores TokenKind in c; leave fc untouched.
         fa = cloneSubtreeImpl(ast, fa, scratch);
+        break;
+    }
+    case NodeKind::TestDecl:
+    case NodeKind::StaticAssertDecl: {
+        fa = cloneSubtreeImpl(ast, fa, scratch);
+        const NodeList al = cloneList(fc, fd);
+        fc = al.start;
+        fd = al.count;
         break;
     }
     default:

@@ -104,9 +104,16 @@ pub const F_SETFL: i64 = 4i64
 pub const F_DUPFD_CLOEXEC: i64 = 17i64
 pub const FD_CLOEXEC: i32 = 1
 
-// Process wait and resource limit constants for FreeBSD 14.
+// Process wait, resource limit, and sysctl MIB constants for FreeBSD 14.
 pub const WNOHANG: i32 = 1
 pub const RLIMIT_NOFILE: i32 = 8
+pub const CTL_KERN: i32 = 1
+pub const CTL_HW: i32 = 6
+pub const HW_NCPU: i32 = 3
+pub const KERN_PROC: i32 = 14
+pub const KERN_PROC_ARGS: i32 = 7
+pub const KERN_PROC_PATHNAME: i32 = 12
+pub const KERN_PROC_ENV: i32 = 35
 
 // close_range flags for FreeBSD 14 (<unistd.h>).
 pub const CLOSE_RANGE_CLOEXEC: u32 = 4u32
@@ -1679,6 +1686,127 @@ pub fn sysctl(mib: view [i32], inout old_buf: view mut [u8]) -> i64 {
         return r
     }
     bitcast.[i64](read_le_u64(Slice.as_view(oldlen_buf.bytes), 0usize))
+}
+
+// Reads the running executable path via CTL_KERN / KERN_PROC_PATHNAME into buf.
+// Returns the byte length without trailing NUL, or negative errno on error.
+pub fn read_exe_path(inout buf: view mut [u8]) -> i64 {
+    if Slice.len(buf) == 0usize {
+        return EINVAL_NEG
+    }
+    let mib: [i32; 4] = [CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1]
+    let got = sysctl(Slice.as_view(mib), inout buf)
+    if got < 0i64 {
+        return got
+    }
+    var n = usize.trunc(got)
+    if n > Slice.len(buf) {
+        n = Slice.len(buf)
+    }
+    if (n > 0usize) and (buf[n - 1usize] == 0u8) {
+        n = n - 1usize
+    }
+    i64.trunc(n)
+}
+
+fn read_sysctl_vec(mib: view [i32]) -> (i32, Vec[u8]) needs Alloc {
+    var empty = Vec.[u8].new()
+    var es = Vec.as_mut_slice(inout empty)
+    let est = sysctl(mib, inout es)
+    if est < 0i64 {
+        return (i32.trunc(est), Vec.[u8].new())
+    }
+    var buf_cap = usize.trunc(est)
+    if buf_cap == 0usize {
+        return (0, Vec.[u8].new())
+    }
+    if buf_cap > 1_048_576usize {
+        return (-ENOMEM, Vec.[u8].new())
+    }
+    var attempts: u32 = 0u32
+    loop {
+        var buf = Vec.[u8].new()
+        Vec.resize(inout buf, buf_cap, 0u8)
+        var bs = Vec.as_mut_slice(inout buf)
+        let got = sysctl(mib, inout bs)
+        if got >= 0i64 {
+            let used = usize.trunc(got)
+            if used < Vec.len(buf) {
+                Vec.resize(inout buf, used, 0u8)
+            }
+            return (0, move buf)
+        }
+        let code = i32.trunc(got)
+        if (code == -ENOMEM) and (attempts < 4u32) and (buf_cap < 1_048_576usize) {
+            buf_cap = buf_cap * 2usize
+            if buf_cap > 1_048_576usize {
+                buf_cap = 1_048_576usize
+            }
+            attempts = attempts + 1u32
+            continue
+        }
+        return (code, Vec.[u8].new())
+    }
+}
+
+// Reads NUL-delimited process command-line arguments via KERN_PROC_ARGS.
+pub fn read_cmdline_raw() -> (i32, Vec[u8]) needs Alloc {
+    let mib: [i32; 4] = [CTL_KERN, KERN_PROC, KERN_PROC_ARGS, -1]
+    read_sysctl_vec(Slice.as_view(mib))
+}
+
+// Reads NUL-delimited process environment entries via KERN_PROC_ENV.
+pub fn read_environ_checked() -> (i32, Vec[u8]) needs Alloc {
+    let mib: [i32; 4] = [CTL_KERN, KERN_PROC, KERN_PROC_ENV, -1]
+    read_sysctl_vec(Slice.as_view(mib))
+}
+
+// Looks up environment variable name from the FreeBSD process environment.
+pub fn read_env(name: Str) -> Option[String] needs Alloc {
+    let nlen = Slice.len(name)
+    if nlen == 0usize {
+        return Option.[String].None
+    }
+    let (rc, raw) = read_environ_checked()
+    if rc < 0 {
+        return Option.[String].None
+    }
+    let bytes = Vec.as_slice(raw)
+    let total = Slice.len(bytes)
+    var pos: usize = 0usize
+    loop {
+        if pos >= total {
+            break
+        }
+        var end = pos
+        loop {
+            if (end >= total) or (bytes[end] == 0u8) {
+                break
+            }
+            end = end + 1usize
+        }
+        if ((end - pos) > nlen) and (bytes[pos + nlen] == '=') and (Slice.sub(bytes, pos, pos + nlen) == name) {
+            return Option.[String].Some(String.from_str(Slice.sub(bytes, pos + nlen + 1usize, end)))
+        }
+        pos = end + 1usize
+    }
+    Option.[String].None
+}
+
+// Queries the logical CPU count via CTL_HW / HW_NCPU, returning at least 1.
+pub fn logical_cores() -> u32 {
+    let mib: [i32; 2] = [CTL_HW, HW_NCPU]
+    var buf = IntBuf.{ ..zeroed }
+    var bm = Slice.as_mut(inout buf.bytes)
+    let got = sysctl(Slice.as_view(mib), inout bm)
+    if got < 4i64 {
+        return 1u32
+    }
+    let n = read_le_i32(Slice.as_view(buf.bytes), 0usize)
+    if n <= 0 {
+        return 1u32
+    }
+    u32.trunc(n)
 }
 
 // Creates a kqueue descriptor and returns the descriptor or negative errno.

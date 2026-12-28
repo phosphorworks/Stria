@@ -8,6 +8,7 @@
 #include "Lexer.h"
 #include "Manifest.h"
 #include "Source.h"
+#include "TargetInfo.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -23,6 +24,7 @@ struct LoadOptions
     std::unordered_map<std::string, std::filesystem::path> depOverrides;
     bool offline = false;
     std::unordered_map<std::string, std::string> fileOverlays;
+    TargetInfo target = hostTargetInfo();
 };
 
 struct ModuleImport
@@ -61,6 +63,7 @@ struct Program
     // Topologically ordered: imported dependencies appear before their importers.
     std::vector<LoadedModule> modules;
     uint32_t entryModuleId = 0;
+    TargetInfo target = hostTargetInfo();
 };
 
 // Load an entry `.stria` file (or project directory containing `stria.toml`) and recursively load all

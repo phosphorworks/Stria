@@ -17,6 +17,7 @@ import sema_ownership
 import sema_traits
 import source
 import std/collections/stable_vec as stable_vec
+import target_info
 import token
 import types
 
@@ -1232,8 +1233,9 @@ fn check_ident_expr(
     }
 
     let name_str = intern.get(strings, sym)
-    if name_str == "Sys" {
-        diag.error(inout diags, "E_SEMA_NOT_A_VALUE", sp, "'Sys' is a namespace, not a value")
+    if (name_str == "Sys") or (name_str == "target") {
+        let msg = String.fmt("'{}' is a namespace, not a value", name_str)
+        diag.error(inout diags, "E_SEMA_NOT_A_VALUE", sp, String.as_str(msg))
         sema_model.set_node_ty(inout ck, expr, types.TY_ERROR)
         return types.TY_ERROR
     }
@@ -1740,7 +1742,8 @@ fn check_expr(
         let is_cmp_op = (op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ) or (op == token.TOK_LT) or
             (op == token.TOK_LT_EQ) or (op == token.TOK_GT) or (op == token.TOK_GT_EQ)
         let op_hint = if is_cmp_op { types.TY_ERROR } else { hint }
-        let lhs_lit = (lhs != ast.INVALID_NODE) and (pool.kinds[usize.from(lhs)] == ast.NODE_LITERAL_EXPR)
+        let lhs_lit = (lhs != ast.INVALID_NODE) and
+            ((pool.kinds[usize.from(lhs)] == ast.NODE_LITERAL_EXPR) or (pool.kinds[usize.from(lhs)] == ast.NODE_DOT_VARIANT_EXPR))
         let rhs_lit = (rhs != ast.INVALID_NODE) and (pool.kinds[usize.from(rhs)] == ast.NODE_LITERAL_EXPR)
         var lt = types.TY_ERROR
         var rt = types.TY_ERROR
@@ -1828,7 +1831,8 @@ fn check_expr(
     if nk == ast.NODE_RANGE_EXPR {
         let lhs = pool.a[usize.from(expr)]
         let rhs = pool.b[usize.from(expr)]
-        let lhs_lit = (lhs != ast.INVALID_NODE) and (pool.kinds[usize.from(lhs)] == ast.NODE_LITERAL_EXPR)
+        let lhs_lit = (lhs != ast.INVALID_NODE) and
+            ((pool.kinds[usize.from(lhs)] == ast.NODE_LITERAL_EXPR) or (pool.kinds[usize.from(lhs)] == ast.NODE_DOT_VARIANT_EXPR))
         let rhs_lit = (rhs != ast.INVALID_NODE) and (pool.kinds[usize.from(rhs)] == ast.NODE_LITERAL_EXPR)
         var lt = types.TY_ERROR
         var rt = types.TY_ERROR
@@ -2439,8 +2443,55 @@ fn check_field_expr(
             .None => {}
         }
 
-        // Enum.Variant in current module, or Self.Variant / Self.None / Self.NULL inside impl.
+        // Enum.Variant in current module, target.os / target.arch, TargetOs / TargetArch, or Self.* inside impl.
         if sema_ownership.lookup_local(ck, bsym) == 0u32 {
+            if bstr == "target" {
+                if fstr == "os" {
+                    sema_model.set_node_ty(inout ck, base, types.TY_UNIT)
+                    let tos_ty = ck.out[0usize].target_os_type
+                    sema_model.set_node(inout ck, expr, tos_ty, sema_model.TGT_ENUM_VARIANT, u32.from(prog.target.os))
+                    return tos_ty
+                }
+                if fstr == "arch" {
+                    sema_model.set_node_ty(inout ck, base, types.TY_UNIT)
+                    let tarch_ty = ck.out[0usize].target_arch_type
+                    sema_model.set_node(inout ck, expr, tarch_ty, sema_model.TGT_ENUM_VARIANT, u32.from(prog.target.arch))
+                    return tarch_ty
+                }
+                let msg = String.fmt("builtin 'target' has no member '{}'", fstr)
+                diag.error(inout diags, "E_SEMA_NO_FIELD", sp, String.as_str(msg))
+                return types.TY_ERROR
+            }
+            if bstr == "TargetOs" {
+                let tos_ty = ck.out[0usize].target_os_type
+                match target_info.os_from_variant_name(fstr) {
+                    .Some(v) => {
+                        sema_model.set_node(inout ck, base, tos_ty, sema_model.TGT_TYPE_NAME, tos_ty)
+                        sema_model.set_node(inout ck, expr, tos_ty, sema_model.TGT_ENUM_VARIANT, u32.from(v))
+                        return tos_ty
+                    }
+                    .None => {
+                        let msg = String.fmt("enum 'TargetOs' has no variant '{}'", fstr)
+                        diag.error(inout diags, "E_SEMA_UNKNOWN_VARIANT", sp, String.as_str(msg))
+                        return types.TY_ERROR
+                    }
+                }
+            }
+            if bstr == "TargetArch" {
+                let tarch_ty = ck.out[0usize].target_arch_type
+                match target_info.arch_from_variant_name(fstr) {
+                    .Some(v) => {
+                        sema_model.set_node(inout ck, base, tarch_ty, sema_model.TGT_TYPE_NAME, tarch_ty)
+                        sema_model.set_node(inout ck, expr, tarch_ty, sema_model.TGT_ENUM_VARIANT, u32.from(v))
+                        return tarch_ty
+                    }
+                    .None => {
+                        let msg = String.fmt("enum 'TargetArch' has no variant '{}'", fstr)
+                        diag.error(inout diags, "E_SEMA_UNKNOWN_VARIANT", sp, String.as_str(msg))
+                        return types.TY_ERROR
+                    }
+                }
+            }
             if (ck.self_type != types.TY_ERROR) and (bsym == ck.self_sym) {
                 let st_ty = ck.self_type
                 let sk = types.kind_of(ck.out[0usize].types, st_ty)
@@ -8475,6 +8526,838 @@ fn check_generic_type_method_call(
     types.TY_ERROR
 }
 
+const TEVAL_NONE: u8 = 0u8
+const TEVAL_ERROR: u8 = 1u8
+const TEVAL_BOOL: u8 = 2u8
+const TEVAL_TARGET_OS: u8 = 3u8
+const TEVAL_TARGET_ARCH: u8 = 4u8
+
+@flat
+struct TargetEvalVal {
+    kind: u8,
+    bool_val: bool,
+    variant_val: u32,
+    used_target: bool,
+}
+
+fn empty_teval() -> TargetEvalVal {
+    TargetEvalVal.{ kind: TEVAL_NONE, bool_val: false, variant_val: 0u32, used_target: false }
+}
+
+fn rewrite_node_from(inout pool: ast.AstPool, dst: u32, src: u32) {
+    if dst == src {
+        return
+    }
+    let di = usize.from(dst)
+    let si = usize.from(src)
+    pool.kinds[di] = pool.kinds[si]
+    pool.names[di] = pool.names[si]
+    pool.a[di] = pool.a[si]
+    pool.b[di] = pool.b[si]
+    pool.c[di] = pool.c[si]
+    pool.flags[di] = pool.flags[si]
+    pool.span_file[di] = pool.span_file[si]
+    pool.span_off[di] = pool.span_off[si]
+    pool.span_len[di] = pool.span_len[si]
+    pool.extra[di] = pool.extra[si]
+    // Clear orphaned source node so linear span scans do not see duplicate spans.
+    pool.kinds[si] = ast.NODE_ERROR
+    pool.names[si] = intern.INVALID_SYM
+    pool.a[si] = 0u32
+    pool.b[si] = 0u32
+    pool.c[si] = 0u32
+    pool.flags[si] = 0u32
+    pool.span_file[si] = 0u32
+    pool.span_off[si] = 0u32
+    pool.span_len[si] = 0u32
+    pool.extra[si] = 0u32
+}
+
+fn append_trailing_unit_stmt(inout pool: ast.AstPool, blk: u32) needs Alloc {
+    let bi = usize.from(blk)
+    if (blk == ast.INVALID_NODE) or (bi >= Vec.len(pool.kinds)) or (pool.kinds[bi] != ast.NODE_BLOCK) {
+        return
+    }
+    let s = pool.a[bi]
+    let c = pool.b[bi]
+    var items = Vec.[u32].with_capacity(usize.from(c) + 1usize)
+    for i in 0u32..c {
+        Vec.push(inout items, sema_model.list_item(pool, s, i))
+    }
+    let unit_blk = ast.add(inout pool, ast.NODE_BLOCK, source.span_invalid(), intern.INVALID_SYM, 0u32, 0u32, 0u32, 0u32, 0u32)
+    let unit_stmt = ast.add(inout pool, ast.NODE_EXPR_STMT, source.span_invalid(), intern.INVALID_SYM, 0u32, unit_blk, 0u32, 0u32, 0u32)
+    Vec.push(inout items, unit_stmt)
+    let nl = ast.add_list(inout pool, Vec.as_slice(items))
+    pool.a[bi] = nl.start
+    pool.b[bi] = nl.count
+}
+
+fn rewrite_node_to_empty_block(inout pool: ast.AstPool, dst: u32) {
+    let di = usize.from(dst)
+    pool.kinds[di] = ast.NODE_BLOCK
+    pool.names[di] = intern.INVALID_SYM
+    pool.flags[di] = 0u32
+    pool.a[di] = 0u32
+    pool.b[di] = 0u32
+    pool.c[di] = 0u32
+    pool.extra[di] = 0u32
+}
+
+fn collect_pattern_bind_syms(in pool: ast.AstPool, in strings: intern.StringInterner, pat: u32, inout out: Vec[u32]) needs Alloc {
+    let idx = usize.from(pat)
+    if (pat == ast.INVALID_NODE) or (idx >= Vec.len(pool.kinds)) {
+        return
+    }
+    let pk = pool.kinds[idx]
+    if pk == ast.NODE_PATTERN_PATH {
+        if (pool.b[idx] == 0u32) and (pool.names[idx] != intern.INVALID_SYM) {
+            let sv = intern.get(strings, pool.names[idx])
+            match sema_model.find_dot_pos(sv) {
+                .Some(_) => {}
+                .None => { Vec.push(inout out, pool.names[idx]) }
+            }
+        }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            collect_pattern_bind_syms(pool, strings, sema_model.list_item(pool, s, i), inout out)
+        }
+        return
+    }
+    if (pk == ast.NODE_PATTERN_TUPLE) or (pk == ast.NODE_PATTERN_OR) or
+        (pk == ast.NODE_PATTERN_STRUCT) or (pk == ast.NODE_PATTERN_DOT_VARIANT) {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            collect_pattern_bind_syms(pool, strings, sema_model.list_item(pool, s, i), inout out)
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_FIELD {
+        collect_pattern_bind_syms(pool, strings, pool.a[idx], inout out)
+    }
+}
+
+fn eval_target_const_for_prune(
+    in pool: ast.AstPool,
+    in ck: sema_model.Checker,
+    in prog: modules.Program,
+    in const_tevals: Vec[TargetEvalVal],
+    expr: u32,
+    mod_id: u32,
+    in shadowed: Vec[u32],
+    inout visiting_consts: Vec[u32],
+    report_errors: bool,
+    expected_enum: u8,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> TargetEvalVal needs Alloc {
+    let idx = usize.from(expr)
+    if (expr == ast.INVALID_NODE) or (idx >= Vec.len(pool.kinds)) {
+        return empty_teval()
+    }
+    let k = pool.kinds[idx]
+    if k == ast.NODE_LITERAL_EXPR {
+        let tk = u8.trunc(pool.c[idx])
+        if tk == token.TOK_KW_TRUE {
+            return TargetEvalVal.{ kind: TEVAL_BOOL, bool_val: true, variant_val: 0u32, used_target: false }
+        }
+        if tk == token.TOK_KW_FALSE {
+            return TargetEvalVal.{ kind: TEVAL_BOOL, bool_val: false, variant_val: 0u32, used_target: false }
+        }
+        return empty_teval()
+    }
+    if k == ast.NODE_DOT_VARIANT_EXPR {
+        if (expected_enum != TEVAL_TARGET_OS) and (expected_enum != TEVAL_TARGET_ARCH) {
+            return empty_teval()
+        }
+        let vname = if pool.names[idx] != intern.INVALID_SYM { intern.get(strings, pool.names[idx]) } else { "" }
+        if expected_enum == TEVAL_TARGET_OS {
+            match target_info.os_from_variant_name(vname) {
+                .Some(v) => { return TargetEvalVal.{ kind: TEVAL_TARGET_OS, bool_val: false, variant_val: u32.from(v), used_target: false } }
+                .None => {
+                    if report_errors {
+                        let msg = String.fmt("enum 'TargetOs' has no variant '{}'", vname)
+                        diag.error(inout diags, "E_SEMA_UNKNOWN_VARIANT", ast.span_of(pool, expr), String.as_str(msg))
+                    }
+                    return TargetEvalVal.{ kind: TEVAL_ERROR, bool_val: false, variant_val: 0u32, used_target: true }
+                }
+            }
+        }
+        match target_info.arch_from_variant_name(vname) {
+            .Some(v) => { return TargetEvalVal.{ kind: TEVAL_TARGET_ARCH, bool_val: false, variant_val: u32.from(v), used_target: false } }
+            .None => {
+                if report_errors {
+                    let msg = String.fmt("enum 'TargetArch' has no variant '{}'", vname)
+                    diag.error(inout diags, "E_SEMA_UNKNOWN_VARIANT", ast.span_of(pool, expr), String.as_str(msg))
+                }
+                return TargetEvalVal.{ kind: TEVAL_ERROR, bool_val: false, variant_val: 0u32, used_target: true }
+            }
+        }
+    }
+    if k == ast.NODE_FIELD_EXPR {
+        let base = pool.a[idx]
+        let field_sym = pool.names[idx]
+        let fname = if field_sym != intern.INVALID_SYM { intern.get(strings, field_sym) } else { "" }
+        let bidx = usize.from(base)
+        if (base != ast.INVALID_NODE) and (bidx < Vec.len(pool.kinds)) and (pool.kinds[bidx] == ast.NODE_IDENT_EXPR) {
+            let bsym = pool.names[bidx]
+            if !sema_model.vec_contains_u32(shadowed, bsym) {
+                match sema_model.find_import_target(prog, mod_id, bsym) {
+                    .Some(tmod) => {
+                        match sema_model.find_const_in_env(ck.envs[usize.from(tmod)], field_sym) {
+                            .Some(cid) => {
+                                let ci_is_syn = ck.out[0usize].consts[usize.from(cid)].is_synthetic
+                                let ci_is_pub = ck.out[0usize].consts[usize.from(cid)].is_pub
+                                let ci_decl = ck.out[0usize].consts[usize.from(cid)].decl_node
+                                let ci_mod = ck.out[0usize].consts[usize.from(cid)].module_id
+                                if (!ci_is_syn) and ((tmod == mod_id) or ci_is_pub) {
+                                    let cidx = usize.from(cid)
+                                    if (cidx < Vec.len(const_tevals)) and const_tevals[cidx].used_target and (const_tevals[cidx].kind != TEVAL_NONE) {
+                                        return const_tevals[cidx]
+                                    }
+                                    if !sema_model.vec_contains_u32(visiting_consts, cid) {
+                                        Vec.push(inout visiting_consts, cid)
+                                        let empty_sh = Vec.[u32].new()
+                                        let sub = eval_target_const_for_prune(pool, ck, prog, const_tevals, pool.b[usize.from(ci_decl)], ci_mod, empty_sh, inout visiting_consts, false, TEVAL_NONE, strings, inout diags)
+                                        let _ = Vec.pop(inout visiting_consts)
+                                        return sub
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                        return empty_teval()
+                    }
+                    .None => {}
+                }
+                let bname = if bsym != intern.INVALID_SYM { intern.get(strings, bsym) } else { "" }
+                if bname == "target" {
+                    if fname == "os" {
+                        return TargetEvalVal.{ kind: TEVAL_TARGET_OS, bool_val: false, variant_val: u32.from(prog.target.os), used_target: true }
+                    }
+                    if fname == "arch" {
+                        return TargetEvalVal.{ kind: TEVAL_TARGET_ARCH, bool_val: false, variant_val: u32.from(prog.target.arch), used_target: true }
+                    }
+                    if report_errors {
+                        let msg = String.fmt("builtin 'target' has no member '{}'", fname)
+                        diag.error(inout diags, "E_SEMA_NO_FIELD", ast.span_of(pool, expr), String.as_str(msg))
+                    }
+                    return TargetEvalVal.{ kind: TEVAL_ERROR, bool_val: false, variant_val: 0u32, used_target: true }
+                }
+                if bname == "TargetOs" {
+                    match target_info.os_from_variant_name(fname) {
+                        .Some(v) => { return TargetEvalVal.{ kind: TEVAL_TARGET_OS, bool_val: false, variant_val: u32.from(v), used_target: false } }
+                        .None => {
+                            if report_errors {
+                                let msg = String.fmt("enum 'TargetOs' has no variant '{}'", fname)
+                                diag.error(inout diags, "E_SEMA_UNKNOWN_VARIANT", ast.span_of(pool, expr), String.as_str(msg))
+                            }
+                            return TargetEvalVal.{ kind: TEVAL_ERROR, bool_val: false, variant_val: 0u32, used_target: true }
+                        }
+                    }
+                }
+                if bname == "TargetArch" {
+                    match target_info.arch_from_variant_name(fname) {
+                        .Some(v) => { return TargetEvalVal.{ kind: TEVAL_TARGET_ARCH, bool_val: false, variant_val: u32.from(v), used_target: false } }
+                        .None => {
+                            if report_errors {
+                                let msg = String.fmt("enum 'TargetArch' has no variant '{}'", fname)
+                                diag.error(inout diags, "E_SEMA_UNKNOWN_VARIANT", ast.span_of(pool, expr), String.as_str(msg))
+                            }
+                            return TargetEvalVal.{ kind: TEVAL_ERROR, bool_val: false, variant_val: 0u32, used_target: true }
+                        }
+                    }
+                }
+            }
+        }
+        return empty_teval()
+    }
+    if k == ast.NODE_IDENT_EXPR {
+        let sym = pool.names[idx]
+        if !sema_model.vec_contains_u32(shadowed, sym) {
+            match sema_model.find_const_in_env(ck.envs[usize.from(mod_id)], sym) {
+                .Some(cid) => {
+                    let ci_is_syn = ck.out[0usize].consts[usize.from(cid)].is_synthetic
+                    let ci_decl = ck.out[0usize].consts[usize.from(cid)].decl_node
+                    let ci_mod = ck.out[0usize].consts[usize.from(cid)].module_id
+                    if !ci_is_syn {
+                        let cidx = usize.from(cid)
+                        if (cidx < Vec.len(const_tevals)) and const_tevals[cidx].used_target and (const_tevals[cidx].kind != TEVAL_NONE) {
+                            return const_tevals[cidx]
+                        }
+                        if !sema_model.vec_contains_u32(visiting_consts, cid) {
+                            Vec.push(inout visiting_consts, cid)
+                            let empty_sh = Vec.[u32].new()
+                            let sub = eval_target_const_for_prune(pool, ck, prog, const_tevals, pool.b[usize.from(ci_decl)], ci_mod, empty_sh, inout visiting_consts, false, TEVAL_NONE, strings, inout diags)
+                            let _ = Vec.pop(inout visiting_consts)
+                            return sub
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        return empty_teval()
+    }
+    if k == ast.NODE_UNARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        if op == token.TOK_BANG {
+            let sub = eval_target_const_for_prune(pool, ck, prog, const_tevals, pool.a[idx], mod_id, shadowed, inout visiting_consts, report_errors, TEVAL_NONE, strings, inout diags)
+            if sub.kind == TEVAL_ERROR { return sub }
+            if sub.kind == TEVAL_BOOL {
+                return TargetEvalVal.{ kind: TEVAL_BOOL, bool_val: !sub.bool_val, variant_val: 0u32, used_target: sub.used_target }
+            }
+        }
+        return empty_teval()
+    }
+    if k == ast.NODE_BINARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        let lhs = pool.a[idx]
+        let rhs = pool.b[idx]
+        if (op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ) {
+            var lv = empty_teval()
+            var rv = empty_teval()
+            if (lhs != ast.INVALID_NODE) and (pool.kinds[usize.from(lhs)] == ast.NODE_DOT_VARIANT_EXPR) {
+                rv = eval_target_const_for_prune(pool, ck, prog, const_tevals, rhs, mod_id, shadowed, inout visiting_consts, report_errors, TEVAL_NONE, strings, inout diags)
+                if rv.kind == TEVAL_ERROR { return rv }
+                let hint = if (rv.kind == TEVAL_TARGET_OS) or (rv.kind == TEVAL_TARGET_ARCH) { rv.kind } else { TEVAL_NONE }
+                lv = eval_target_const_for_prune(pool, ck, prog, const_tevals, lhs, mod_id, shadowed, inout visiting_consts, report_errors, hint, strings, inout diags)
+            } else {
+                lv = eval_target_const_for_prune(pool, ck, prog, const_tevals, lhs, mod_id, shadowed, inout visiting_consts, report_errors, TEVAL_NONE, strings, inout diags)
+                if lv.kind == TEVAL_ERROR { return lv }
+                let hint = if (lv.kind == TEVAL_TARGET_OS) or (lv.kind == TEVAL_TARGET_ARCH) { lv.kind } else { TEVAL_NONE }
+                rv = eval_target_const_for_prune(pool, ck, prog, const_tevals, rhs, mod_id, shadowed, inout visiting_consts, report_errors, hint, strings, inout diags)
+            }
+            if (lv.kind == TEVAL_ERROR) or (rv.kind == TEVAL_ERROR) {
+                return TargetEvalVal.{ kind: TEVAL_ERROR, bool_val: false, variant_val: 0u32, used_target: lv.used_target or rv.used_target }
+            }
+            if ((lv.kind == TEVAL_TARGET_OS) and (rv.kind == TEVAL_TARGET_OS)) or
+                ((lv.kind == TEVAL_TARGET_ARCH) and (rv.kind == TEVAL_TARGET_ARCH)) {
+                let eq = lv.variant_val == rv.variant_val
+                return TargetEvalVal.{ kind: TEVAL_BOOL, bool_val: if op == token.TOK_EQ_EQ { eq } else { !eq }, variant_val: 0u32, used_target: lv.used_target or rv.used_target }
+            }
+            if (lv.kind == TEVAL_BOOL) and (rv.kind == TEVAL_BOOL) {
+                let eq = lv.bool_val == rv.bool_val
+                return TargetEvalVal.{ kind: TEVAL_BOOL, bool_val: if op == token.TOK_EQ_EQ { eq } else { !eq }, variant_val: 0u32, used_target: lv.used_target or rv.used_target }
+            }
+            return empty_teval()
+        }
+        if (op == token.TOK_KW_AND) or (op == token.TOK_KW_OR) {
+            let lv = eval_target_const_for_prune(pool, ck, prog, const_tevals, lhs, mod_id, shadowed, inout visiting_consts, report_errors, TEVAL_NONE, strings, inout diags)
+            if lv.kind == TEVAL_ERROR { return lv }
+            let rv = eval_target_const_for_prune(pool, ck, prog, const_tevals, rhs, mod_id, shadowed, inout visiting_consts, report_errors, TEVAL_NONE, strings, inout diags)
+            if rv.kind == TEVAL_ERROR { return rv }
+            if (lv.kind == TEVAL_BOOL) and (rv.kind == TEVAL_BOOL) {
+                let b = if op == token.TOK_KW_AND { lv.bool_val and rv.bool_val } else { lv.bool_val or rv.bool_val }
+                return TargetEvalVal.{ kind: TEVAL_BOOL, bool_val: b, variant_val: 0u32, used_target: lv.used_target or rv.used_target }
+            }
+            if (lv.kind == TEVAL_BOOL) and lv.used_target {
+                if (op == token.TOK_KW_AND) and (!lv.bool_val) {
+                    return TargetEvalVal.{ kind: TEVAL_BOOL, bool_val: false, variant_val: 0u32, used_target: true }
+                }
+                if (op == token.TOK_KW_OR) and lv.bool_val {
+                    return TargetEvalVal.{ kind: TEVAL_BOOL, bool_val: true, variant_val: 0u32, used_target: true }
+                }
+            }
+            return empty_teval()
+        }
+        return empty_teval()
+    }
+    if (k == ast.NODE_BLOCK) and (pool.b[idx] == 1u32) {
+        let only = sema_model.list_item(pool, pool.a[idx], 0u32)
+        if (only != ast.INVALID_NODE) and (pool.kinds[usize.from(only)] == ast.NODE_EXPR_STMT) {
+            return eval_target_const_for_prune(pool, ck, prog, const_tevals, pool.a[usize.from(only)], mod_id, shadowed, inout visiting_consts, report_errors, expected_enum, strings, inout diags)
+        }
+    }
+    if k == ast.NODE_IF_EXPR {
+        let cv = eval_target_const_for_prune(pool, ck, prog, const_tevals, pool.a[idx], mod_id, shadowed, inout visiting_consts, report_errors, TEVAL_NONE, strings, inout diags)
+        if (cv.kind == TEVAL_BOOL) and cv.used_target {
+            let chosen = if cv.bool_val { pool.b[idx] } else { pool.c[idx] }
+            if chosen != ast.INVALID_NODE {
+                var res = eval_target_const_for_prune(pool, ck, prog, const_tevals, chosen, mod_id, shadowed, inout visiting_consts, report_errors, expected_enum, strings, inout diags)
+                res.used_target = true
+                return res
+            }
+        }
+    }
+    if k == ast.NODE_MATCH_EXPR {
+        let sv = eval_target_const_for_prune(pool, ck, prog, const_tevals, pool.c[idx], mod_id, shadowed, inout visiting_consts, report_errors, TEVAL_NONE, strings, inout diags)
+        if ((sv.kind == TEVAL_TARGET_OS) or (sv.kind == TEVAL_TARGET_ARCH)) and sv.used_target {
+            let arm_start = pool.a[idx]
+            let arm_count = pool.b[idx]
+            for i in 0u32..arm_count {
+                let arm = sema_model.list_item(pool, arm_start, i)
+                let pat = pool.a[usize.from(arm)]
+                let guard = pool.b[usize.from(arm)]
+                let body = pool.c[usize.from(arm)]
+                let pe = eval_target_match_pattern(pool, strings, pat, sv.kind, sv.variant_val, false, inout diags)
+                if (!pe.valid) or pe.has_binding {
+                    return empty_teval()
+                }
+                if pe.matched {
+                    if guard != ast.INVALID_NODE {
+                        let gval = eval_target_const_for_prune(pool, ck, prog, const_tevals, guard, mod_id, shadowed, inout visiting_consts, report_errors, TEVAL_NONE, strings, inout diags)
+                        if gval.kind != TEVAL_BOOL {
+                            return empty_teval()
+                        }
+                        if !gval.bool_val {
+                            continue
+                        }
+                    }
+                    var res = eval_target_const_for_prune(pool, ck, prog, const_tevals, body, mod_id, shadowed, inout visiting_consts, report_errors, expected_enum, strings, inout diags)
+                    res.used_target = true
+                    return res
+                }
+            }
+        }
+    }
+    empty_teval()
+}
+
+@flat
+struct TargetPatEval {
+    valid: bool,
+    covered_mask: u32,
+    matched: bool,
+    has_binding: bool,
+}
+
+fn eval_target_match_pattern(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    pat: u32,
+    scrut_kind: u8,
+    active_variant: u32,
+    report_errors: bool,
+    inout diags: diag.DiagBag,
+) -> TargetPatEval needs Alloc {
+    let idx = usize.from(pat)
+    if (pat == ast.INVALID_NODE) or (idx >= Vec.len(pool.kinds)) {
+        return TargetPatEval.{ valid: false, covered_mask: 0u32, matched: false, has_binding: false }
+    }
+    let pk = pool.kinds[idx]
+    let all_mask: u32 = if scrut_kind == TEVAL_TARGET_OS { 31u32 } else { 15u32 }
+    if pk == ast.NODE_PATTERN_WILD {
+        return TargetPatEval.{ valid: true, covered_mask: all_mask, matched: true, has_binding: false }
+    }
+    if pk == ast.NODE_PATTERN_OR {
+        var mask: u32 = 0u32
+        var any_matched = false
+        var any_bind = false
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let sub = eval_target_match_pattern(pool, strings, sema_model.list_item(pool, s, i), scrut_kind, active_variant, report_errors, inout diags)
+            if !sub.valid {
+                return TargetPatEval.{ valid: false, covered_mask: 0u32, matched: false, has_binding: false }
+            }
+            mask = mask | sub.covered_mask
+            any_matched = any_matched or sub.matched
+            any_bind = any_bind or sub.has_binding
+        }
+        return TargetPatEval.{ valid: true, covered_mask: mask, matched: any_matched, has_binding: any_bind }
+    }
+    if pk == ast.NODE_PATTERN_DOT_VARIANT {
+        let vname = if pool.names[idx] != intern.INVALID_SYM { intern.get(strings, pool.names[idx]) } else { "" }
+        if pool.b[idx] != 0u32 {
+            if report_errors {
+                let msg = String.fmt("variant '{}' takes no payload bindings", vname)
+                diag.error(inout diags, "E_SEMA_PATTERN_ARITY", ast.span_of(pool, pat), String.as_str(msg))
+            }
+            return TargetPatEval.{ valid: false, covered_mask: 0u32, matched: false, has_binding: false }
+        }
+        if scrut_kind == TEVAL_TARGET_OS {
+            match target_info.os_from_variant_name(vname) {
+                .Some(v) => {
+                    let vu = u32.from(v)
+                    return TargetPatEval.{ valid: true, covered_mask: 1u32 << vu, matched: vu == active_variant, has_binding: false }
+                }
+                .None => {
+                    if report_errors {
+                        let msg = String.fmt("enum 'TargetOs' has no variant '{}'", vname)
+                        diag.error(inout diags, "E_SEMA_UNKNOWN_VARIANT", ast.span_of(pool, pat), String.as_str(msg))
+                    }
+                    return TargetPatEval.{ valid: false, covered_mask: 0u32, matched: false, has_binding: false }
+                }
+            }
+        }
+        match target_info.arch_from_variant_name(vname) {
+            .Some(v) => {
+                let vu = u32.from(v)
+                return TargetPatEval.{ valid: true, covered_mask: 1u32 << vu, matched: vu == active_variant, has_binding: false }
+            }
+            .None => {
+                if report_errors {
+                    let msg = String.fmt("enum 'TargetArch' has no variant '{}'", vname)
+                    diag.error(inout diags, "E_SEMA_UNKNOWN_VARIANT", ast.span_of(pool, pat), String.as_str(msg))
+                }
+                return TargetPatEval.{ valid: false, covered_mask: 0u32, matched: false, has_binding: false }
+            }
+        }
+    }
+    if pk == ast.NODE_PATTERN_PATH {
+        let text = if pool.names[idx] != intern.INVALID_SYM { intern.get(strings, pool.names[idx]) } else { "" }
+        match sema_model.find_dot_pos(text) {
+            .Some(dot) => {
+                let prefix = Slice.sub(text, 0usize, dot)
+                let vname = Slice.sub(text, dot + 1usize, Slice.len(text))
+                if pool.b[idx] != 0u32 {
+                    if report_errors {
+                        let msg = String.fmt("variant '{}' takes no payload bindings", vname)
+                        diag.error(inout diags, "E_SEMA_PATTERN_ARITY", ast.span_of(pool, pat), String.as_str(msg))
+                    }
+                    return TargetPatEval.{ valid: false, covered_mask: 0u32, matched: false, has_binding: false }
+                }
+                if (scrut_kind == TEVAL_TARGET_OS) and (prefix == "TargetOs") {
+                    match target_info.os_from_variant_name(vname) {
+                        .Some(v) => {
+                            let vu = u32.from(v)
+                            return TargetPatEval.{ valid: true, covered_mask: 1u32 << vu, matched: vu == active_variant, has_binding: false }
+                        }
+                        .None => {
+                            if report_errors {
+                                let msg = String.fmt("enum 'TargetOs' has no variant '{}'", vname)
+                                diag.error(inout diags, "E_SEMA_UNKNOWN_VARIANT", ast.span_of(pool, pat), String.as_str(msg))
+                            }
+                            return TargetPatEval.{ valid: false, covered_mask: 0u32, matched: false, has_binding: false }
+                        }
+                    }
+                }
+                if (scrut_kind == TEVAL_TARGET_ARCH) and (prefix == "TargetArch") {
+                    match target_info.arch_from_variant_name(vname) {
+                        .Some(v) => {
+                            let vu = u32.from(v)
+                            return TargetPatEval.{ valid: true, covered_mask: 1u32 << vu, matched: vu == active_variant, has_binding: false }
+                        }
+                        .None => {
+                            if report_errors {
+                                let msg = String.fmt("enum 'TargetArch' has no variant '{}'", vname)
+                                diag.error(inout diags, "E_SEMA_UNKNOWN_VARIANT", ast.span_of(pool, pat), String.as_str(msg))
+                            }
+                            return TargetPatEval.{ valid: false, covered_mask: 0u32, matched: false, has_binding: false }
+                        }
+                    }
+                }
+                if report_errors {
+                    let msg = String.fmt("unknown variant pattern '{}'", text)
+                    diag.error(inout diags, "E_SEMA_UNKNOWN_VARIANT", ast.span_of(pool, pat), String.as_str(msg))
+                }
+                return TargetPatEval.{ valid: false, covered_mask: 0u32, matched: false, has_binding: false }
+            }
+            .None => {
+                if pool.b[idx] == 0u32 {
+                    return TargetPatEval.{ valid: true, covered_mask: all_mask, matched: true, has_binding: true }
+                }
+            }
+        }
+    }
+    if report_errors {
+        let tname = if scrut_kind == TEVAL_TARGET_OS { "TargetOs" } else { "TargetArch" }
+        let msg = String.fmt("pattern cannot match type '{}'", tname)
+        diag.error(inout diags, "E_SEMA_PATTERN_MISMATCH", ast.span_of(pool, pat), String.as_str(msg))
+    }
+    TargetPatEval.{ valid: false, covered_mask: 0u32, matched: false, has_binding: false }
+}
+
+fn prune_target_branches(
+    inout pool: ast.AstPool,
+    in ck: sema_model.Checker,
+    in prog: modules.Program,
+    in const_tevals: Vec[TargetEvalVal],
+    node: u32,
+    mod_id: u32,
+    inout shadowed: Vec[u32],
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let idx = usize.from(node)
+    if (node == ast.INVALID_NODE) or (idx >= Vec.len(pool.kinds)) {
+        return
+    }
+    let k = pool.kinds[idx]
+    if k == ast.NODE_IF_EXPR {
+        var vc = Vec.[u32].new()
+        let cond_val = eval_target_const_for_prune(pool, ck, prog, const_tevals, pool.a[idx], mod_id, shadowed, inout vc, true, TEVAL_NONE, strings, inout diags)
+        if (cond_val.kind == TEVAL_ERROR) and cond_val.used_target {
+            rewrite_node_to_empty_block(inout pool, node)
+            return
+        }
+        if (cond_val.kind == TEVAL_BOOL) and cond_val.used_target {
+            let then_blk = pool.b[idx]
+            let else_node = pool.c[idx]
+            if cond_val.bool_val {
+                rewrite_node_from(inout pool, node, then_blk)
+                prune_target_branches(inout pool, ck, prog, const_tevals, node, mod_id, inout shadowed, strings, inout diags)
+                if else_node == ast.INVALID_NODE {
+                    append_trailing_unit_stmt(inout pool, node)
+                }
+                return
+            }
+            if else_node == ast.INVALID_NODE {
+                rewrite_node_to_empty_block(inout pool, node)
+                return
+            }
+            rewrite_node_from(inout pool, node, else_node)
+            prune_target_branches(inout pool, ck, prog, const_tevals, node, mod_id, inout shadowed, strings, inout diags)
+            return
+        }
+        let if_cond = pool.a[idx]
+        let if_then = pool.b[idx]
+        let if_else = pool.c[idx]
+        prune_target_branches(inout pool, ck, prog, const_tevals, if_cond, mod_id, inout shadowed, strings, inout diags)
+        prune_target_branches(inout pool, ck, prog, const_tevals, if_then, mod_id, inout shadowed, strings, inout diags)
+        prune_target_branches(inout pool, ck, prog, const_tevals, if_else, mod_id, inout shadowed, strings, inout diags)
+        return
+    }
+    if k == ast.NODE_MATCH_EXPR {
+        let scrut = pool.c[idx]
+        var vc = Vec.[u32].new()
+        let sv = eval_target_const_for_prune(pool, ck, prog, const_tevals, scrut, mod_id, shadowed, inout vc, true, TEVAL_NONE, strings, inout diags)
+        if (sv.kind == TEVAL_ERROR) and sv.used_target {
+            rewrite_node_to_empty_block(inout pool, node)
+            return
+        }
+        if ((sv.kind == TEVAL_TARGET_OS) or (sv.kind == TEVAL_TARGET_ARCH)) and sv.used_target {
+            let arm_start = pool.a[idx]
+            let arm_count = pool.b[idx]
+            var covered_mask: u32 = 0u32
+            var any_error = false
+            var any_runtime = false
+            var matched_body: u32 = ast.INVALID_NODE
+            for i in 0u32..arm_count {
+                let arm = sema_model.list_item(pool, arm_start, i)
+                let pat = pool.a[usize.from(arm)]
+                let guard = pool.b[usize.from(arm)]
+                let body = pool.c[usize.from(arm)]
+                let pe = eval_target_match_pattern(pool, strings, pat, sv.kind, sv.variant_val, true, inout diags)
+                if !pe.valid {
+                    any_error = true
+                    continue
+                }
+                if guard == ast.INVALID_NODE {
+                    covered_mask = covered_mask | pe.covered_mask
+                }
+                if pe.has_binding and (matched_body == ast.INVALID_NODE) {
+                    any_runtime = true
+                }
+                if pe.matched and (matched_body == ast.INVALID_NODE) {
+                    if guard != ast.INVALID_NODE {
+                        var gvc = Vec.[u32].new()
+                        let gval = eval_target_const_for_prune(pool, ck, prog, const_tevals, guard, mod_id, shadowed, inout gvc, true, TEVAL_NONE, strings, inout diags)
+                        if gval.kind == TEVAL_ERROR {
+                            any_error = true
+                        } else if gval.kind == TEVAL_BOOL {
+                            if gval.bool_val {
+                                matched_body = body
+                            }
+                        } else {
+                            any_runtime = true
+                        }
+                    } else {
+                        matched_body = body
+                    }
+                }
+            }
+            let all_mask: u32 = if sv.kind == TEVAL_TARGET_OS { 31u32 } else { 15u32 }
+            if (!any_error) and ((covered_mask & all_mask) != all_mask) {
+                let tname = if sv.kind == TEVAL_TARGET_OS { "TargetOs" } else { "TargetArch" }
+                let msg = String.fmt("non-exhaustive 'match' on '{}'", tname)
+                diag.error(inout diags, "E_SEMA_NON_EXHAUSTIVE_MATCH", ast.span_of(pool, node), String.as_str(msg))
+                any_error = true
+            }
+            if any_error {
+                rewrite_node_to_empty_block(inout pool, node)
+                return
+            }
+            if (!any_runtime) and (matched_body != ast.INVALID_NODE) {
+                rewrite_node_from(inout pool, node, matched_body)
+                prune_target_branches(inout pool, ck, prog, const_tevals, node, mod_id, inout shadowed, strings, inout diags)
+                return
+            }
+        }
+        prune_target_branches(inout pool, ck, prog, const_tevals, scrut, mod_id, inout shadowed, strings, inout diags)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arm = sema_model.list_item(pool, s, i)
+            let sh_mark = Vec.len(shadowed)
+            collect_pattern_bind_syms(pool, strings, pool.a[usize.from(arm)], inout shadowed)
+            let arm_guard = pool.b[usize.from(arm)]
+            let arm_body = pool.c[usize.from(arm)]
+            prune_target_branches(inout pool, ck, prog, const_tevals, arm_guard, mod_id, inout shadowed, strings, inout diags)
+            prune_target_branches(inout pool, ck, prog, const_tevals, arm_body, mod_id, inout shadowed, strings, inout diags)
+            Vec.resize(inout shadowed, sh_mark, 0u32)
+        }
+        return
+    }
+    if k == ast.NODE_BLOCK {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        let sh_mark = Vec.len(shadowed)
+        for i in 0u32..c {
+            let stmt = sema_model.list_item(pool, s, i)
+            prune_target_branches(inout pool, ck, prog, const_tevals, stmt, mod_id, inout shadowed, strings, inout diags)
+            if stmt != ast.INVALID_NODE {
+                let sk = pool.kinds[usize.from(stmt)]
+                if sk == ast.NODE_VAR_STMT {
+                    let vsym = pool.names[usize.from(stmt)]
+                    if vsym != intern.INVALID_SYM {
+                        Vec.push(inout shadowed, vsym)
+                    }
+                } else if sk == ast.NODE_LET_STMT {
+                    collect_pattern_bind_syms(pool, strings, pool.a[usize.from(stmt)], inout shadowed)
+                }
+            }
+        }
+        Vec.resize(inout shadowed, sh_mark, 0u32)
+        return
+    }
+    if k == ast.NODE_FOR_STMT {
+        let iter_node = pool.b[idx]
+        prune_target_branches(inout pool, ck, prog, const_tevals, iter_node, mod_id, inout shadowed, strings, inout diags)
+        let sh_mark = Vec.len(shadowed)
+        collect_pattern_bind_syms(pool, strings, pool.a[idx], inout shadowed)
+        let body_node = pool.c[idx]
+        prune_target_branches(inout pool, ck, prog, const_tevals, body_node, mod_id, inout shadowed, strings, inout diags)
+        Vec.resize(inout shadowed, sh_mark, 0u32)
+        return
+    }
+    if k == ast.NODE_LAMBDA_EXPR {
+        let sh_mark = Vec.len(shadowed)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let it = sema_model.list_item(pool, s, i)
+            if (it != ast.INVALID_NODE) and (pool.kinds[usize.from(it)] == ast.NODE_PARAM) {
+                let psym = pool.names[usize.from(it)]
+                if psym != intern.INVALID_SYM {
+                    Vec.push(inout shadowed, psym)
+                }
+            }
+        }
+        let body_node = pool.extra[idx]
+        prune_target_branches(inout pool, ck, prog, const_tevals, body_node, mod_id, inout shadowed, strings, inout diags)
+        Vec.resize(inout shadowed, sh_mark, 0u32)
+        return
+    }
+    if k == ast.NODE_SCOPE_STMT {
+        let sh_mark = Vec.len(shadowed)
+        if pool.names[idx] != intern.INVALID_SYM {
+            Vec.push(inout shadowed, pool.names[idx])
+        }
+        let body_node = pool.a[idx]
+        prune_target_branches(inout pool, ck, prog, const_tevals, body_node, mod_id, inout shadowed, strings, inout diags)
+        Vec.resize(inout shadowed, sh_mark, 0u32)
+        return
+    }
+    if k == ast.NODE_WEAK_STMT {
+        let wa = pool.a[idx]
+        let wb = pool.b[idx]
+        prune_target_branches(inout pool, ck, prog, const_tevals, wa, mod_id, inout shadowed, strings, inout diags)
+        prune_target_branches(inout pool, ck, prog, const_tevals, wb, mod_id, inout shadowed, strings, inout diags)
+        let sh_mark = Vec.len(shadowed)
+        if pool.names[idx] != intern.INVALID_SYM {
+            Vec.push(inout shadowed, pool.names[idx])
+        }
+        let wc = pool.c[idx]
+        prune_target_branches(inout pool, ck, prog, const_tevals, wc, mod_id, inout shadowed, strings, inout diags)
+        Vec.resize(inout shadowed, sh_mark, 0u32)
+        return
+    }
+    if k == ast.NODE_CATCH_EXPR {
+        let ca = pool.a[idx]
+        prune_target_branches(inout pool, ck, prog, const_tevals, ca, mod_id, inout shadowed, strings, inout diags)
+        let sh_mark = Vec.len(shadowed)
+        if pool.c[idx] != intern.INVALID_SYM {
+            Vec.push(inout shadowed, pool.c[idx])
+        }
+        if pool.extra[idx] != intern.INVALID_SYM {
+            Vec.push(inout shadowed, pool.extra[idx])
+        }
+        let cb = pool.b[idx]
+        prune_target_branches(inout pool, ck, prog, const_tevals, cb, mod_id, inout shadowed, strings, inout diags)
+        Vec.resize(inout shadowed, sh_mark, 0u32)
+        return
+    }
+    if (k == ast.NODE_TUPLE_EXPR) or (k == ast.NODE_ARRAY_EXPR) {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let it = sema_model.list_item(pool, s, i)
+            prune_target_branches(inout pool, ck, prog, const_tevals, it, mod_id, inout shadowed, strings, inout diags)
+        }
+        return
+    }
+    if (k == ast.NODE_CALL_EXPR) or (k == ast.NODE_STRUCT_LIT_EXPR) or (k == ast.NODE_GENERIC_APPLY_EXPR) or (k == ast.NODE_WITH_STMT) {
+        let target_c = pool.c[idx]
+        prune_target_branches(inout pool, ck, prog, const_tevals, target_c, mod_id, inout shadowed, strings, inout diags)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let it = sema_model.list_item(pool, s, i)
+            prune_target_branches(inout pool, ck, prog, const_tevals, it, mod_id, inout shadowed, strings, inout diags)
+        }
+        return
+    }
+    if k == ast.NODE_LET_STMT {
+        let init_node = pool.c[idx]
+        prune_target_branches(inout pool, ck, prog, const_tevals, init_node, mod_id, inout shadowed, strings, inout diags)
+        return
+    }
+    if k == ast.NODE_VAR_STMT {
+        let init_node = pool.b[idx]
+        prune_target_branches(inout pool, ck, prog, const_tevals, init_node, mod_id, inout shadowed, strings, inout diags)
+        return
+    }
+    if (k == ast.NODE_BINARY_EXPR) or (k == ast.NODE_RANGE_EXPR) or (k == ast.NODE_ASSIGN_STMT) or
+        (k == ast.NODE_COALESCE_EXPR) or (k == ast.NODE_INDEX_EXPR) {
+        let lhs_node = pool.a[idx]
+        let rhs_node = pool.b[idx]
+        prune_target_branches(inout pool, ck, prog, const_tevals, lhs_node, mod_id, inout shadowed, strings, inout diags)
+        prune_target_branches(inout pool, ck, prog, const_tevals, rhs_node, mod_id, inout shadowed, strings, inout diags)
+        return
+    }
+    if (k == ast.NODE_UNARY_EXPR) or (k == ast.NODE_MOVE_EXPR) or (k == ast.NODE_FAIL_EXPR) or
+        (k == ast.NODE_TRY_EXPR) or (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) or
+        (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or
+        (k == ast.NODE_LOOP_EXPR) or (k == ast.NODE_TRUST_EXPR) or (k == ast.NODE_CALL_ARG) or
+        (k == ast.NODE_FIELD_EXPR) or (k == ast.NODE_TUPLE_INDEX_EXPR) or (k == ast.NODE_FIELD_INIT) or
+        (k == ast.NODE_CAP_BIND) {
+        let child_node = pool.a[idx]
+        prune_target_branches(inout pool, ck, prog, const_tevals, child_node, mod_id, inout shadowed, strings, inout diags)
+    }
+}
+
+fn prune_target_branches_for_fn(
+    inout pool: ast.AstPool,
+    in ck: sema_model.Checker,
+    in prog: modules.Program,
+    in const_tevals: Vec[TargetEvalVal],
+    fn_idx: u32,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let fi = usize.from(fn_idx)
+    if (fi >= Vec.len(ck.out[0usize].fns)) or (!ck.out[0usize].fns[fi].has_body) {
+        return
+    }
+    let decl = ck.out[0usize].fns[fi].decl_node
+    if decl == ast.INVALID_NODE {
+        return
+    }
+    var shadowed = Vec.[u32].new()
+    let pn = Vec.len(ck.out[0usize].fns[fi].params)
+    for pi in 0usize..pn {
+        let psym = ck.out[0usize].fns[fi].params[pi].name
+        if psym != intern.INVALID_SYM {
+            Vec.push(inout shadowed, psym)
+        }
+    }
+    let body_node = pool.extra[usize.from(decl)]
+    prune_target_branches(inout pool, ck, prog, const_tevals, body_node, ck.out[0usize].fns[fi].module_id, inout shadowed, strings, inout diags)
+}
+
 pub fn check_program(
     inout pool: ast.AstPool,
     in prog: modules.Program,
@@ -8551,8 +9434,36 @@ pub fn check_program(
     // Detect cyclic value types.
     sema_decls.check_cyclic_types(ck, pool, strings, inout diags)
 
+    // Pre-evaluate target-dependent constants before in-place pruning mutates their initializers.
+    let const_count = Vec.len(ck.out[0usize].consts)
+    var const_tevals = Vec.[TargetEvalVal].with_capacity(const_count)
+    for _ in 0usize..const_count {
+        Vec.push(inout const_tevals, empty_teval())
+    }
+    for ci in 0usize..const_count {
+        if !ck.out[0usize].consts[ci].is_synthetic {
+            let cdecl = ck.out[0usize].consts[ci].decl_node
+            let cmod = ck.out[0usize].consts[ci].module_id
+            let cinit = pool.b[usize.from(cdecl)]
+            let empty_sh = Vec.[u32].new()
+            var vc = Vec.[u32].new()
+            Vec.push(inout vc, u32.trunc(ci))
+            let tv = eval_target_const_for_prune(pool, ck, prog, const_tevals, cinit, cmod, empty_sh, inout vc, false, TEVAL_NONE, strings, inout diags)
+            if tv.used_target and (tv.kind != TEVAL_NONE) and (tv.kind != TEVAL_ERROR) {
+                const_tevals[ci] = tv
+            }
+        }
+    }
+
     // Evaluate all constants and top-level static_assert declarations.
-    for ci in 0usize..Vec.len(ck.out[0usize].consts) {
+    for ci in 0usize..const_count {
+        if !ck.out[0usize].consts[ci].is_synthetic {
+            let cdecl = ck.out[0usize].consts[ci].decl_node
+            let cmod = ck.out[0usize].consts[ci].module_id
+            let cinit = pool.b[usize.from(cdecl)]
+            var sh = Vec.[u32].new()
+            prune_target_branches(inout pool, ck, prog, const_tevals, cinit, cmod, inout sh, strings, inout diags)
+        }
         sema_ownership.reset_fn_local_state(inout ck)
         let _ = sema_decls.eval_const_decl(inout ck, pool, prog, u32.trunc(ci), inout strings, inout diags)
     }
@@ -8564,6 +9475,12 @@ pub fn check_program(
         for i in 0u32..c {
             let decl = sema_model.list_item(pool, s, i)
             if (decl != ast.INVALID_NODE) and (pool.kinds[usize.from(decl)] == ast.NODE_STATIC_ASSERT_DECL) {
+                if !target_info.eval_decl_target_attrs(pool, strings, decl, prog.target, false, inout diags) {
+                    continue
+                }
+                let sa_cond = pool.a[usize.from(decl)]
+                var sh = Vec.[u32].new()
+                prune_target_branches(inout pool, ck, prog, const_tevals, sa_cond, u32.trunc(mi), inout sh, strings, inout diags)
                 sema_ownership.reset_fn_local_state(inout ck)
                 sema_decls.check_static_assert(inout ck, pool, prog, pool.a[usize.from(decl)], ast.span_of(pool, decl), inout strings, inout diags)
             }
@@ -8575,10 +9492,16 @@ pub fn check_program(
     for fi in 0usize..non_gen_fns {
         let prev_self = ck.self_type
         ck.self_type = lookup_fn_self_type(ck, u32.trunc(fi))
+        prune_target_branches_for_fn(inout pool, ck, prog, const_tevals, u32.trunc(fi), strings, inout diags)
         check_fn_body(inout ck, pool, prog, u32.trunc(fi), inout strings, inout diags)
         ck.self_type = prev_self
     }
     for ti in 0usize..Vec.len(ck.out[0usize].tests) {
+        let tdecl = ck.out[0usize].tests[ti].decl_node
+        let tmod = ck.out[0usize].tests[ti].module_id
+        let tbody = pool.a[usize.from(tdecl)]
+        var sh = Vec.[u32].new()
+        prune_target_branches(inout pool, ck, prog, const_tevals, tbody, tmod, inout sh, strings, inout diags)
         check_test_body(inout ck, pool, prog, ti, inout strings, inout diags)
     }
 
@@ -8615,6 +9538,7 @@ pub fn check_program(
             Vec.push(inout ck.gen_gp_nodes, ggp)
             Vec.push(inout ck.gen_gp_mods, gmod)
         }
+        prune_target_branches_for_fn(inout pool, ck, prog, const_tevals, fn_idx, strings, inout diags)
         check_fn_body(inout ck, pool, prog, fn_idx, inout strings, inout diags)
         ck.self_type = prev_self
         ck.inst_depth = prev_depth

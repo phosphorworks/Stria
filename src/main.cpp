@@ -773,6 +773,7 @@ struct IncrementalCheckState
 };
 
 IncrementalCheckState computeIncrementalCheckState(const Stria::Program& program, const Stria::AstPool& ast,
+                                                   const Stria::StringPool& strings,
                                                    const Stria::SourceManager& sources, std::string_view buildStamp)
 {
     IncrementalCheckState st;
@@ -813,7 +814,8 @@ IncrementalCheckState computeIncrementalCheckState(const Stria::Program& program
                 const Stria::NodeId decl = ast.listPool[static_cast<size_t>(idx)];
                 if (decl < ast.kinds.size()
                     && (ast.kinds[decl] == Stria::NodeKind::CImportDecl
-                        || ast.kinds[decl] == Stria::NodeKind::CppImportDecl)) {
+                        || ast.kinds[decl] == Stria::NodeKind::CppImportDecl)
+                    && Stria::evalDeclTargetAttrs(ast, strings, decl, program.target, nullptr)) {
                     st.hasExternalHeaders = true;
                 }
             }
@@ -1430,6 +1432,9 @@ std::vector<std::string> collectDepfileInputs(const Stria::Program& program, con
                 if (nk != Stria::NodeKind::CImportDecl && nk != Stria::NodeKind::CppImportDecl) {
                     continue;
                 }
+                if (!Stria::evalDeclTargetAttrs(ast, strings, decl, program.target, nullptr)) {
+                    continue;
+                }
                 const Stria::SymId sym = ast.names[decl];
                 if (sym == Stria::kInvalidSym) {
                     continue;
@@ -1593,7 +1598,9 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
     Stria::DiagSink diags;
     Stria::AstPool ast;
     Stria::Program program;
-    if (!Stria::loadProgram(inputPath, sources, strings, ast, diags, program, loadOpts)) {
+    Stria::LoadOptions nativeLoadOpts = loadOpts;
+    nativeLoadOpts.target = Stria::nativeTargetInfo(target);
+    if (!Stria::loadProgram(inputPath, sources, strings, ast, diags, program, nativeLoadOpts)) {
         std::cerr << diags.renderHuman(sources);
         return 1;
     }
@@ -1757,6 +1764,24 @@ int main(int argc, char** argv)
                 }
             } else if (arg.starts_with("--cache-dir=")) {
                 cacheDirArg = std::string(arg.substr(12));
+            } else if (arg == "--target") {
+                if (i + 1 >= argc) {
+                    diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--target'");
+                } else {
+                    auto parsedTarget = Stria::parseTargetTriple(argv[++i]);
+                    if (!parsedTarget) {
+                        diags.error("E_TARGET_UNSUPPORTED", Stria::Span{}, parsedTarget.error());
+                    } else {
+                        loadOpts.target = *parsedTarget;
+                    }
+                }
+            } else if (arg.starts_with("--target=")) {
+                auto parsedTarget = Stria::parseTargetTriple(arg.substr(9));
+                if (!parsedTarget) {
+                    diags.error("E_TARGET_UNSUPPORTED", Stria::Span{}, parsedTarget.error());
+                } else {
+                    loadOpts.target = *parsedTarget;
+                }
             } else if (arg.starts_with("-")) {
                 diags.error("E_CLI_UNKNOWN_FLAG", Stria::Span{}, "unknown flag '" + std::string(arg) + "'");
             } else {
@@ -1770,7 +1795,8 @@ int main(int argc, char** argv)
         const auto t0 = std::chrono::steady_clock::now();
         size_t totalCached = 0;
         size_t totalChecked = 0;
-        const std::string buildStamp = incremental ? compilerBuildStamp() : std::string{};
+        const std::string buildStamp =
+            incremental ? (compilerBuildStamp() + ":" + Stria::targetCacheKey(loadOpts.target)) : std::string{};
 
         if (!diags.hasErrors()) {
             // Expand virtual [workspace] inputs into their declared member directories.
@@ -1826,7 +1852,7 @@ int main(int argc, char** argv)
 
                     if (incremental) {
                         const IncrementalCheckState curState =
-                            computeIncrementalCheckState(program, ast, sources, buildStamp);
+                            computeIncrementalCheckState(program, ast, strings, sources, buildStamp);
                         std::error_code canonEc;
                         const auto canonInput = std::filesystem::weakly_canonical(std::filesystem::path(path), canonEc);
                         const std::string inputKey = Stria::formatHexU64(
@@ -1872,6 +1898,7 @@ int main(int argc, char** argv)
                     } else {
                         Stria::BuildCacheRequest checkReq;
                         checkReq.command = "check";
+                        checkReq.targetTriple = Stria::targetCacheKey(loadOpts.target);
                         checkReq.offline = loadOpts.offline;
                         checkReq.depOverrides = loadOpts.depOverrides;
                         const auto checkKey =
@@ -1984,6 +2011,24 @@ int main(int argc, char** argv)
             } else if (arg.starts_with("--depfile=")) {
                 depfileFlag = true;
                 depfilePath = std::string(arg.substr(10));
+            } else if (arg == "--target") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria emit-c: missing value for '--target'\n";
+                    return 1;
+                }
+                auto parsedTarget = Stria::parseTargetTriple(argv[++i]);
+                if (!parsedTarget) {
+                    std::cerr << "stria emit-c: " << parsedTarget.error() << '\n';
+                    return 1;
+                }
+                loadOpts.target = *parsedTarget;
+            } else if (arg.starts_with("--target=")) {
+                auto parsedTarget = Stria::parseTargetTriple(arg.substr(9));
+                if (!parsedTarget) {
+                    std::cerr << "stria emit-c: " << parsedTarget.error() << '\n';
+                    return 1;
+                }
+                loadOpts.target = *parsedTarget;
             } else if (arg.starts_with("-")) {
                 std::cerr << "stria emit-c: unknown flag '" << arg << "'\n";
                 return 1;
@@ -2629,6 +2674,24 @@ int main(int argc, char** argv)
                 } else {
                     cc = argv[++i];
                 }
+            } else if (arg == "--target") {
+                if (i + 1 >= argc) {
+                    diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--target'");
+                } else {
+                    auto parsedTarget = Stria::parseTargetTriple(argv[++i]);
+                    if (!parsedTarget) {
+                        diags.error("E_TARGET_UNSUPPORTED", Stria::Span{}, parsedTarget.error());
+                    } else {
+                        loadOpts.target = *parsedTarget;
+                    }
+                }
+            } else if (arg.starts_with("--target=")) {
+                auto parsedTarget = Stria::parseTargetTriple(arg.substr(9));
+                if (!parsedTarget) {
+                    diags.error("E_TARGET_UNSUPPORTED", Stria::Span{}, parsedTarget.error());
+                } else {
+                    loadOpts.target = *parsedTarget;
+                }
             } else if (arg == "--cache-dir") {
                 if (i + 1 >= argc) {
                     diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--cache-dir'");
@@ -2859,6 +2922,9 @@ int main(int argc, char** argv)
                     }
                     const Stria::NodeId decl = ast.listPool[static_cast<size_t>(idx)];
                     if (decl >= ast.kinds.size() || ast.kinds[decl] != Stria::NodeKind::TestDecl) {
+                        continue;
+                    }
+                    if (!Stria::evalDeclTargetAttrs(ast, strings, decl, program.target, nullptr)) {
                         continue;
                     }
                     programHasAnyTest = true;
@@ -3393,6 +3459,7 @@ int main(int argc, char** argv)
         bool fixMode = false;
         bool dryRun = false;
         bool jsonMode = false;
+        Stria::TargetInfo lintTarget = Stria::hostTargetInfo();
         std::vector<std::string> inputs;
 
         for (int i = 2; i < argc; ++i) {
@@ -3403,6 +3470,24 @@ int main(int argc, char** argv)
                 dryRun = true;
             } else if (arg == "--json") {
                 jsonMode = true;
+            } else if (arg == "--target") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria lint: missing value for '--target'\n";
+                    return 1;
+                }
+                auto parsedTarget = Stria::parseTargetTriple(argv[++i]);
+                if (!parsedTarget) {
+                    std::cerr << "stria lint: " << parsedTarget.error() << '\n';
+                    return 1;
+                }
+                lintTarget = *parsedTarget;
+            } else if (arg.starts_with("--target=")) {
+                auto parsedTarget = Stria::parseTargetTriple(arg.substr(9));
+                if (!parsedTarget) {
+                    std::cerr << "stria lint: " << parsedTarget.error() << '\n';
+                    return 1;
+                }
+                lintTarget = *parsedTarget;
             } else if (arg.starts_with("-")) {
                 std::cerr << "stria lint: unknown flag '" << arg << "'\n";
                 return 1;
@@ -3433,7 +3518,7 @@ int main(int argc, char** argv)
                 std::cerr << "stria lint: " << ioErr << '\n';
                 return 1;
             }
-            Stria::LintFileResult res = Stria::lintStriaSource(file.string(), original, applyFixes);
+            Stria::LintFileResult res = Stria::lintStriaSource(file.string(), original, applyFixes, lintTarget);
             if (applyFixes && !res.hasSyntaxErrors && res.contentChanged) {
                 if (!writeFileText(file, res.updatedContent, ioErr)) {
                     std::cerr << "stria lint: " << ioErr << '\n';
@@ -3773,11 +3858,33 @@ int main(int argc, char** argv)
     }
 
     if (cmd == "lsp") {
-        if (argc > 2) {
-            std::cerr << "stria lsp: unexpected argument '" << argv[2] << "'\n";
-            return 1;
+        Stria::TargetInfo lspTarget = Stria::hostTargetInfo();
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "--target") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria lsp: missing value for '--target'\n";
+                    return 1;
+                }
+                auto parsedTarget = Stria::parseTargetTriple(argv[++i]);
+                if (!parsedTarget) {
+                    std::cerr << "stria lsp: " << parsedTarget.error() << '\n';
+                    return 1;
+                }
+                lspTarget = *parsedTarget;
+            } else if (arg.starts_with("--target=")) {
+                auto parsedTarget = Stria::parseTargetTriple(arg.substr(9));
+                if (!parsedTarget) {
+                    std::cerr << "stria lsp: " << parsedTarget.error() << '\n';
+                    return 1;
+                }
+                lspTarget = *parsedTarget;
+            } else {
+                std::cerr << "stria lsp: unexpected argument '" << arg << "'\n";
+                return 1;
+            }
         }
-        return Stria::runLspServer(std::cin, std::cout);
+        return Stria::runLspServer(std::cin, std::cout, lspTarget);
     }
 
     if (cmd == "mcp") {

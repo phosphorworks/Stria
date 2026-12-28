@@ -403,6 +403,7 @@ fn parse_import_decl(
     inout strings: intern.StringInterner,
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
+    attrs: ast.NodeList,
 ) -> u32 needs Alloc {
     let start = cur_span(st, tokens)
     let kw = peek(st, tokens, 0u32)
@@ -428,7 +429,17 @@ fn parse_import_decl(
             alias = expect_ident(inout st, tokens, inout diags, "after 'as'")
         }
     }
-    ast.add(inout pool, nk, source.span_merge(start, prev_span(st, tokens)), target, 0u32, alias, 0u32, 0u32, 0u32)
+    ast.add(
+        inout pool,
+        nk,
+        source.span_merge(start, prev_span(st, tokens)),
+        target,
+        0u32,
+        alias,
+        0u32,
+        attrs.start,
+        attrs.count,
+    )
 }
 
 fn parse_attrs_into_scratch(
@@ -1307,6 +1318,7 @@ fn parse_const_decl(
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
     flag_bits: u32,
+    attrs: ast.NodeList,
 ) -> u32 needs Alloc {
     let start = cur_span(st, tokens)
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_KW_CONST, "at const declaration")
@@ -1323,8 +1335,8 @@ fn parse_const_decl(
         flag_bits,
         ty,
         val,
-        0u32,
-        0u32,
+        attrs.start,
+        attrs.count,
     )
 }
 
@@ -1336,6 +1348,7 @@ fn parse_test_decl(
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
     flag_bits: u32,
+    attrs: ast.NodeList,
 ) -> u32 needs Alloc {
     let start = cur_span(st, tokens)
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_KW_TEST, "at test declaration")
@@ -1355,8 +1368,8 @@ fn parse_test_decl(
         flag_bits,
         body,
         0u32,
-        0u32,
-        0u32,
+        attrs.start,
+        attrs.count,
     )
 }
 
@@ -1368,6 +1381,7 @@ fn parse_overlay_decl(
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
     in_flags: u32,
+    attrs: ast.NodeList,
 ) -> u32 needs Alloc {
     let start = cur_span(st, tokens)
     var flag_bits = in_flags
@@ -1466,8 +1480,8 @@ fn parse_overlay_decl(
         flag_bits,
         list.start,
         list.count,
-        0u32,
-        0u32,
+        attrs.start,
+        attrs.count,
     )
 }
 
@@ -1483,7 +1497,6 @@ fn parse_top_decl(
     let attr_mark = Vec.len(st.scratch)
     parse_attrs_into_scratch(inout st, tokens, sm, inout strings, inout pool, inout diags)
     let attr_end = Vec.len(st.scratch)
-    let has_attrs = attr_end > attr_mark
 
     var flag_bits: u32 = 0u32
     if match_tok(inout st, tokens, token.TOK_KW_PUB) {
@@ -1501,11 +1514,31 @@ fn parse_top_decl(
         let _ = advance(inout st, tokens)
     }
 
+    if check(st, tokens, token.TOK_KW_IMPORT) or
+        check(st, tokens, token.TOK_KW_CIMPORT) or
+        check(st, tokens, token.TOK_KW_CPPIMPORT) {
+        if (flag_bits & ast.FLAG_PUB) != 0u32 {
+            error_here(st, tokens, inout diags, "E_PARSE_UNEXPECTED_ATTR", "'import' declaration cannot be 'pub'")
+        }
+        let attrs = flush_scratch(inout st, inout pool, attr_mark)
+        return parse_import_decl(inout st, tokens, inout strings, inout pool, inout diags, attrs)
+    }
+
     if check_ident_text(st, tokens, strings, "static_assert", 0u32) and check_next(st, tokens, token.TOK_LPAREN) {
-        if has_attrs or ((flag_bits & ast.FLAG_PUB) != 0u32) {
+        var has_non_target_attr = false
+        for ai in attr_mark..attr_end {
+            let anode = st.scratch[ai]
+            let aidx = usize.from(anode)
+            if (pool.kinds[aidx] != ast.NODE_ATTR) or (pool.names[aidx] == intern.INVALID_SYM) or
+                (intern.get(strings, pool.names[aidx]) != "target") {
+                has_non_target_attr = true
+                break
+            }
+        }
+        if has_non_target_attr or ((flag_bits & ast.FLAG_PUB) != 0u32) {
             error_here(st, tokens, inout diags, "E_PARSE_UNEXPECTED_ATTR", "'static_assert' declaration cannot have attributes or 'pub'")
         }
-        truncate_scratch(inout st, attr_mark)
+        let attrs = flush_scratch(inout st, inout pool, attr_mark)
         let _ = advance(inout st, tokens)
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_LPAREN, "opening 'static_assert' condition")
         st.group_depth = st.group_depth + 1u32
@@ -1520,8 +1553,8 @@ fn parse_top_decl(
             0u32,
             cond,
             0u32,
-            0u32,
-            0u32,
+            attrs.start,
+            attrs.count,
         )
     }
 
@@ -1571,16 +1604,19 @@ fn parse_top_decl(
     if k == token.TOK_KW_IMPL {
         return parse_impl_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, attr_mark)
     }
-    truncate_scratch(inout st, attr_mark)
     if k == token.TOK_KW_CONST {
-        return parse_const_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits)
+        let attrs = flush_scratch(inout st, inout pool, attr_mark)
+        return parse_const_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, attrs)
     }
     if k == token.TOK_KW_TEST {
-        return parse_test_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits)
+        let attrs = flush_scratch(inout st, inout pool, attr_mark)
+        return parse_test_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, attrs)
     }
     if k == token.TOK_KW_OVERLAY {
-        return parse_overlay_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits)
+        let attrs = flush_scratch(inout st, inout pool, attr_mark)
+        return parse_overlay_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, attrs)
     }
+    truncate_scratch(inout st, attr_mark)
 
     let msg = String.fmt("expected top-level declaration, found {}", token.kind_name(k))
     error_here(st, tokens, inout diags, "E_PARSE_EXPECTED_DECL", String.as_str(msg))
@@ -3785,7 +3821,8 @@ pub fn parse_file(
         if check(st, tokens, token.TOK_KW_IMPORT) or
             check(st, tokens, token.TOK_KW_CIMPORT) or
             check(st, tokens, token.TOK_KW_CPPIMPORT) {
-            let imp_node = parse_import_decl(inout st, tokens, inout strings, inout pool, inout diags)
+            let empty_attrs = ast.NodeList.{ start: 0u32, count: 0u32 }
+            let imp_node = parse_import_decl(inout st, tokens, inout strings, inout pool, inout diags, empty_attrs)
             Vec.push(inout st.scratch, imp_node)
         } else {
             let before = st.pos

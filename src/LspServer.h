@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "TargetInfo.h"
+
 #include <cstddef>
 #include <expected>
 #include <filesystem>
@@ -22,6 +24,6 @@ std::string encodeFileUri(const std::filesystem::path& path);
 
 // Run the stdio LSP JSON-RPC 2.0 server with Content-Length framing.
 // Returns 0 when `exit` follows `shutdown`, or 1 if `exit` arrives before `shutdown`.
-int runLspServer(std::istream& in, std::ostream& out);
+int runLspServer(std::istream& in, std::ostream& out, TargetInfo target = hostTargetInfo());
 
 } // namespace Stria

@@ -708,6 +708,8 @@ struct SemaResult
     uint32_t cidxCacheHits = 0;
     TypeId cErrorType = kErrorType;
     TypeId cppErrorType = kErrorType;
+    TypeId targetOsType = kErrorType;
+    TypeId targetArchType = kErrorType;
     std::vector<uint32_t> coercedFnValues; // Unique fnIdx values coerced to FnType.
     std::unordered_map<NodeId, TypeId> fallibleErrTypes; // Error type produced by a fallible CallExpr.
     std::unordered_set<NodeId> tailCallNodes; // Verified self-tail-call CallExpr nodes inside @tailcall functions.
@@ -727,7 +729,8 @@ struct SemaResult
     uint32_t entryMainFnIdx = std::numeric_limits<uint32_t>::max();
 };
 
-SemaResult checkModule(AstPool& ast, NodeId fileRoot, StringPool& strings, DiagSink& diags);
+SemaResult checkModule(AstPool& ast, NodeId fileRoot, StringPool& strings, DiagSink& diags,
+                       TargetInfo target = hostTargetInfo());
 SemaResult checkProgram(AstPool& ast, const Program& program, StringPool& strings, DiagSink& diags);
 
 } // namespace Stria

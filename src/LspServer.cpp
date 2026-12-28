@@ -1052,6 +1052,26 @@ constexpr std::array<BuiltinMember, 2> kOptionMembers = {{
     {"None", 20, "Option[T]"},
 }};
 
+constexpr std::array<BuiltinMember, 2> kTargetMembers = {{
+    {"os", 21, "const os: TargetOs"},
+    {"arch", 21, "const arch: TargetArch"},
+}};
+
+constexpr std::array<BuiltinMember, 5> kTargetOsMembers = {{
+    {"Linux", 20, "TargetOs"},
+    {"FreeBSD", 20, "TargetOs"},
+    {"MacOS", 20, "TargetOs"},
+    {"Windows", 20, "TargetOs"},
+    {"Wasi", 20, "TargetOs"},
+}};
+
+constexpr std::array<BuiltinMember, 4> kTargetArchMembers = {{
+    {"X86_64", 20, "TargetArch"},
+    {"Aarch64", 20, "TargetArch"},
+    {"Wasm32", 20, "TargetArch"},
+    {"Wasm64", 20, "TargetArch"},
+}};
+
 constexpr std::array<BuiltinMember, 8> kTableMethods = {{
     {"len", 2, "fn len(tbl: Table) -> usize"},
     {"push", 2, "fn push(inout tbl: Table, row: Row) -> usize"},
@@ -1287,6 +1307,15 @@ std::span<const BuiltinMember> builtinNamespaceMembers(std::string_view name)
     }
     if (name == "vec") {
         return kSimdNamespaceMethods;
+    }
+    if (name == "target") {
+        return kTargetMembers;
+    }
+    if (name == "TargetOs") {
+        return kTargetOsMembers;
+    }
+    if (name == "TargetArch") {
+        return kTargetArchMembers;
     }
     if (isBuiltinSimdTypeName(name)) {
         return kSimdTypeMethods;
@@ -3055,6 +3084,11 @@ public:
         return m_exitRequested;
     }
 
+    void setTarget(TargetInfo target)
+    {
+        m_target = target;
+    }
+
     int exitCode() const
     {
         return m_exitCode;
@@ -3214,6 +3248,7 @@ private:
     bool m_shutdownRequested = false;
     bool m_exitRequested = false;
     int m_exitCode = 0;
+    TargetInfo m_target = hostTargetInfo();
     uint64_t m_overlayGen = 0;
     std::unordered_map<std::string, std::string> m_overlays;
     std::unordered_map<std::string, std::string> m_uriToCanonPath;
@@ -3301,6 +3336,7 @@ private:
         const std::string canonTarget = targetPath.string();
 
         LoadOptions loadOpts;
+        loadOpts.target = m_target;
         for (const auto& [ovUri, ovText] : m_overlays) {
             const auto pathIt = m_uriToCanonPath.find(ovUri);
             if (pathIt != m_uriToCanonPath.end() && !pathIt->second.empty()) {
@@ -5741,11 +5777,12 @@ private:
 
             // 4. Built-in types, built-in functions, and canonical lexer keywords.
             static constexpr const char* kTypes[] = {
-                "bool",  "i8",     "i16",     "i32",        "i64",       "u8",    "u16",   "u32",    "u64",
-                "f32",   "f64",    "isize",   "usize",      "str",       "Str",   "CStr",  "Option", "Vec",
-                "Slice", "String", "TempVec", "TempStr",    "BumpArena", "Table", "Id",    "Atomic", "WeakLock",
-                "CPtr",  "Scope",  "Task",    "ErrorTrace", "Sys",       "fmt",   "io",    "Kernel", "f32x2",
-                "f32x4", "f64x2",  "i32x4",   "u32x4",      "u8x16",     "i8x16", "i16x8", "u16x8",
+                "bool",   "i8",     "i16",      "i32",    "i64",      "u8",         "u16",        "u32",
+                "u64",    "f32",    "f64",      "isize",  "usize",    "str",        "Str",        "CStr",
+                "Option", "Vec",    "Slice",    "String", "TempVec",  "TempStr",    "BumpArena",  "Table",
+                "Id",     "Atomic", "WeakLock", "CPtr",   "Scope",    "Task",       "ErrorTrace", "Sys",
+                "fmt",    "io",     "Kernel",   "target", "TargetOs", "TargetArch", "f32x2",      "f32x4",
+                "f64x2",  "i32x4",  "u32x4",    "u8x16",  "i8x16",    "i16x8",      "u16x8",
             };
             for (const char* t : kTypes) {
                 addItem(t, 25 /* TypeParameter */, "type");
@@ -6287,12 +6324,13 @@ std::string encodeFileUri(const std::filesystem::path& path)
     return out;
 }
 
-int runLspServer(std::istream& in, std::ostream& out)
+int runLspServer(std::istream& in, std::ostream& out, TargetInfo target)
 {
     constexpr size_t kMaxHeadersPerFrame = 64U;
     constexpr size_t kMaxHeaderLineBytes = 8192U;
 
     LspDetail::LspSession session;
+    session.setTarget(target);
     std::string line;
     bool exceeded = false;
 

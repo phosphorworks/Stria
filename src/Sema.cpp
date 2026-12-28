@@ -409,11 +409,13 @@ public:
         m_fnLocalBase = 1;
         initBuiltinCaps();
         initBuiltinFfiTypes();
+        initBuiltinTargetTypes();
     }
 
     void checkProgram(const Program& program)
     {
         m_selfSym = m_strings.intern("Self");
+        m_target = program.target;
         m_out.entryModuleId = program.entryModuleId;
         m_entryMod = program.entryModuleId;
         m_hasManifest = program.manifest.has_value();
@@ -457,10 +459,16 @@ public:
             const uint32_t count = m_ast.b[root];
             for (uint32_t i = 0; i < count; ++i) {
                 const NodeId decl = listItem(start, i);
+                const NodeKind dk = m_ast.kinds[decl];
+                if (dk != NodeKind::ImportDecl && dk != NodeKind::CImportDecl && dk != NodeKind::CppImportDecl) {
+                    if (!evalDeclTargetAttrs(m_ast, m_strings, decl, m_target, &m_diags)) {
+                        continue;
+                    }
+                }
                 m_modules[modId].topDecls.push_back(decl);
                 m_out.topDecls.push_back(decl);
                 const bool isPub = (m_ast.flags[decl] & kFlagPub) != 0;
-                switch (m_ast.kinds[decl]) {
+                switch (dk) {
                 case NodeKind::StructDecl: {
                     const SymId name = m_ast.names[decl];
                     if (!checkDuplicateType(name, m_ast.spans[decl])) {
@@ -1059,6 +1067,21 @@ public:
         validateResolvedTypes();
         const uint32_t typesAfterResolution = m_out.types.count();
 
+        // Pre-evaluate target-dependent constants before in-place pruning mutates their initializers.
+        for (uint32_t cid = 0; cid < m_out.consts.size(); ++cid) {
+            if (m_out.consts[cid].isSynthetic) {
+                continue;
+            }
+            const auto& ci = m_out.consts[cid];
+            std::unordered_set<SymId> emptyShadow;
+            std::unordered_set<uint32_t> visiting{cid};
+            const TargetEvalVal tv = evalTargetConstForPrune(m_ast.b[ci.declNode], ci.moduleId, emptyShadow, visiting,
+                                                             /*reportErrors=*/false);
+            if (tv.usedTarget && tv.kind != TargetEvalKind::None && tv.kind != TargetEvalKind::Error) {
+                m_constTargetEvalCache[cid] = tv;
+            }
+        }
+
         // Check constant initializers and non-generic function bodies.
         for (uint32_t cid = 0; cid < m_out.consts.size(); ++cid) {
             if (m_out.consts[cid].isSynthetic) {
@@ -1067,6 +1090,9 @@ public:
             resetFnLocalState();
             m_curMod = m_out.consts[cid].moduleId;
             const NodeId decl = m_out.consts[cid].declNode;
+            std::unordered_set<SymId> emptyShadow;
+            pruneTargetBranches(m_ast.b[decl], m_curMod, emptyShadow);
+            ensureNodeCapacity();
             const TypeId expected = m_out.consts[cid].type;
             if (expected != kErrorType && m_out.types.needsDrop(expected)) {
                 m_diags.error("E_SEMA_CONST_TYPE", m_ast.spans[decl],
@@ -1102,6 +1128,8 @@ public:
             for (NodeId decl : m_modules[modId].topDecls) {
                 if (m_ast.kinds[decl] == NodeKind::StaticAssertDecl) {
                     resetFnLocalState();
+                    std::unordered_set<SymId> emptyShadow;
+                    pruneTargetBranches(m_ast.a[decl], modId, emptyShadow);
                     checkStaticAssertCond(m_ast.a[decl], m_ast.spans[decl]);
                 }
             }
@@ -1125,6 +1153,8 @@ public:
 
         for (uint32_t testIdx = 0; testIdx < m_out.tests.size(); ++testIdx) {
             m_curMod = m_out.tests[testIdx].moduleId;
+            std::unordered_set<SymId> emptyShadow;
+            pruneTargetBranches(m_ast.a[m_out.tests[testIdx].declNode], m_curMod, emptyShadow);
             checkTestBody(testIdx);
         }
 
@@ -1817,6 +1847,24 @@ private:
     std::unordered_map<SymId, std::vector<TraitId>> m_curGenParamBounds;
     TypeId m_selfType = kErrorType;
     SymId m_selfSym = kInvalidSym;
+    enum class TargetEvalKind : uint8_t {
+        None = 0,
+        Error,
+        Bool,
+        TargetOs,
+        TargetArch,
+    };
+
+    struct TargetEvalVal
+    {
+        TargetEvalKind kind = TargetEvalKind::None;
+        bool boolVal = false;
+        uint32_t variantVal = 0;
+        bool usedTarget = false;
+    };
+
+    TargetInfo m_target = hostTargetInfo();
+    std::unordered_map<uint32_t, TargetEvalVal> m_constTargetEvalCache;
     std::vector<ImplEntry> m_inherentImpls;
     std::vector<ImplEntry> m_traitImpls;
     std::unordered_map<uint32_t, TypeId> m_fnSelfTypes;
@@ -6456,6 +6504,12 @@ private:
             if (name == "CppError") {
                 return finish(typeToPattern(m_out.cppErrorType));
             }
+            if (name == "TargetOs") {
+                return finish(typeToPattern(m_out.targetOsType));
+            }
+            if (name == "TargetArch") {
+                return finish(typeToPattern(m_out.targetArchType));
+            }
 
             // Look up local or imported generic type template or concrete type.
             const GenericTemplate* tmpl = nullptr;
@@ -7415,6 +7469,9 @@ private:
                     for (uint32_t i = 0; i < c; ++i) {
                         const NodeId item = listItem(s, i);
                         if (item == kInvalidNode || m_ast.kinds[item] != NodeKind::FnDecl) {
+                            continue;
+                        }
+                        if (!evalDeclTargetAttrs(m_ast, m_strings, item, m_target, &m_diags)) {
                             continue;
                         }
                         const SymId mname = m_ast.names[item];
@@ -10829,6 +10886,20 @@ private:
                 setNode(node, m_out.cppErrorType, TargetKind::TypeName, m_out.cppErrorType);
                 return m_out.cppErrorType;
             }
+            if (name == "TargetOs") {
+                if (argCount != 0) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node], "'TargetOs' takes no generic arguments");
+                }
+                setNode(node, m_out.targetOsType, TargetKind::TypeName, m_out.targetOsType);
+                return m_out.targetOsType;
+            }
+            if (name == "TargetArch") {
+                if (argCount != 0) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node], "'TargetArch' takes no generic arguments");
+                }
+                setNode(node, m_out.targetArchType, TargetKind::TypeName, m_out.targetArchType);
+                return m_out.targetArchType;
+            }
             if (name == "CPtr" || name == "CPtrMut") {
                 (void)checkFfiAccess(m_curMod, m_ast.spans[node], "'CPtr' raw pointer type");
                 if (argCount != 1) {
@@ -11154,8 +11225,818 @@ private:
                           + "'");
     }
 
+    void rewriteNodeFrom(NodeId dst, NodeId src)
+    {
+        if (dst == src) {
+            return;
+        }
+        m_ast.kinds[dst] = m_ast.kinds[src];
+        m_ast.spans[dst] = m_ast.spans[src];
+        m_ast.names[dst] = m_ast.names[src];
+        m_ast.flags[dst] = m_ast.flags[src];
+        m_ast.a[dst] = m_ast.a[src];
+        m_ast.b[dst] = m_ast.b[src];
+        m_ast.c[dst] = m_ast.c[src];
+        m_ast.d[dst] = m_ast.d[src];
+        // Clear orphaned source node so linear span scans (e.g., LSP hover) do not see duplicates.
+        m_ast.kinds[src] = NodeKind::ErrorNode;
+        m_ast.spans[src] = Span{};
+        m_ast.names[src] = kInvalidSym;
+        m_ast.flags[src] = 0;
+        m_ast.a[src] = 0;
+        m_ast.b[src] = 0;
+        m_ast.c[src] = 0;
+        m_ast.d[src] = 0;
+    }
+
+    void appendTrailingUnitStmt(NodeId blk)
+    {
+        if (blk == kInvalidNode || blk >= m_ast.kinds.size() || m_ast.kinds[blk] != NodeKind::Block) {
+            return;
+        }
+        const uint32_t s = m_ast.a[blk];
+        const uint32_t c = m_ast.b[blk];
+        std::vector<NodeId> items;
+        items.reserve(static_cast<size_t>(c) + 1U);
+        for (uint32_t i = 0U; i < c; ++i) {
+            items.push_back(listItem(s, i));
+        }
+        const NodeId unitBlk = m_ast.add(NodeKind::Block, Span{}, kInvalidSym, 0U, 0U, 0U, 0U, 0U);
+        const NodeId unitStmt = m_ast.add(NodeKind::ExprStmt, Span{}, kInvalidSym, 0U, unitBlk, 0U, 0U, 0U);
+        items.push_back(unitStmt);
+        const NodeList nl = m_ast.addList(items);
+        m_ast.a[blk] = nl.start;
+        m_ast.b[blk] = nl.count;
+        ensureNodeCapacity();
+    }
+
+    void rewriteNodeToEmptyBlock(NodeId dst)
+    {
+        m_ast.kinds[dst] = NodeKind::Block;
+        m_ast.names[dst] = kInvalidSym;
+        m_ast.flags[dst] = 0;
+        m_ast.a[dst] = 0;
+        m_ast.b[dst] = 0;
+        m_ast.c[dst] = 0;
+        m_ast.d[dst] = 0;
+    }
+
+    void collectPatternBindSyms(NodeId pat, std::vector<SymId>& out) const
+    {
+        if (pat == kInvalidNode || pat >= m_ast.kinds.size()) {
+            return;
+        }
+        switch (m_ast.kinds[pat]) {
+        case NodeKind::PatternPath: {
+            if (m_ast.b[pat] == 0U && m_ast.names[pat] != kInvalidSym) {
+                const std::string_view sv = m_strings.view(m_ast.names[pat]);
+                if (sv.find('.') == std::string_view::npos) {
+                    out.push_back(m_ast.names[pat]);
+                }
+            }
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            for (uint32_t i = 0U; i < c; ++i) {
+                collectPatternBindSyms(listItem(s, i), out);
+            }
+            break;
+        }
+        case NodeKind::PatternTuple:
+        case NodeKind::PatternOr:
+        case NodeKind::PatternStruct:
+        case NodeKind::PatternDotVariant: {
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            for (uint32_t i = 0U; i < c; ++i) {
+                collectPatternBindSyms(listItem(s, i), out);
+            }
+            break;
+        }
+        case NodeKind::PatternField:
+            collectPatternBindSyms(m_ast.a[pat], out);
+            break;
+        default:
+            break;
+        }
+    }
+
+    TargetEvalVal evalTargetConstForPrune(NodeId expr, uint32_t modId, const std::unordered_set<SymId>& shadowed,
+                                          std::unordered_set<uint32_t>& visitingConsts, bool reportErrors,
+                                          TargetEvalKind expectedEnum = TargetEvalKind::None)
+    {
+        if (expr == kInvalidNode || expr >= m_ast.kinds.size()) {
+            return TargetEvalVal{};
+        }
+        const NodeKind k = m_ast.kinds[expr];
+        if (k == NodeKind::LiteralExpr) {
+            const auto tk = static_cast<TokenKind>(m_ast.c[expr]);
+            if (tk == TokenKind::KwTrue) {
+                return TargetEvalVal{TargetEvalKind::Bool, true, 0, false};
+            }
+            if (tk == TokenKind::KwFalse) {
+                return TargetEvalVal{TargetEvalKind::Bool, false, 0, false};
+            }
+            return TargetEvalVal{};
+        }
+        if (k == NodeKind::DotVariantExpr) {
+            if (expectedEnum != TargetEvalKind::TargetOs && expectedEnum != TargetEvalKind::TargetArch) {
+                return TargetEvalVal{};
+            }
+            const std::string_view vname =
+                (m_ast.names[expr] != kInvalidSym) ? m_strings.view(m_ast.names[expr]) : std::string_view{};
+            if (expectedEnum == TargetEvalKind::TargetOs) {
+                if (const auto v = targetOsFromVariantName(vname)) {
+                    return TargetEvalVal{TargetEvalKind::TargetOs, false, static_cast<uint32_t>(*v), false};
+                }
+                if (reportErrors) {
+                    m_diags.error("E_SEMA_UNKNOWN_VARIANT", m_ast.spans[expr],
+                                  "enum 'TargetOs' has no variant '" + std::string(vname) + "'");
+                }
+                return TargetEvalVal{TargetEvalKind::Error, false, 0, true};
+            }
+            if (const auto v = targetArchFromVariantName(vname)) {
+                return TargetEvalVal{TargetEvalKind::TargetArch, false, static_cast<uint32_t>(*v), false};
+            }
+            if (reportErrors) {
+                m_diags.error("E_SEMA_UNKNOWN_VARIANT", m_ast.spans[expr],
+                              "enum 'TargetArch' has no variant '" + std::string(vname) + "'");
+            }
+            return TargetEvalVal{TargetEvalKind::Error, false, 0, true};
+        }
+        if (k == NodeKind::FieldExpr) {
+            const NodeId base = m_ast.a[expr];
+            const SymId fieldSym = m_ast.names[expr];
+            const std::string_view fname = (fieldSym != kInvalidSym) ? m_strings.view(fieldSym) : std::string_view{};
+            if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::IdentExpr) {
+                const SymId bsym = m_ast.names[base];
+                const std::string_view bname = (bsym != kInvalidSym) ? m_strings.view(bsym) : std::string_view{};
+                if (!shadowed.contains(bsym)) {
+                    if (const auto ait = m_modules[modId].importAliasToModId.find(bsym);
+                        ait != m_modules[modId].importAliasToModId.end()) {
+                        const uint32_t tmod = ait->second;
+                        if (const auto cit = m_modules[tmod].constByName.find(fieldSym);
+                            cit != m_modules[tmod].constByName.end()) {
+                            const uint32_t cid = cit->second;
+                            const auto& ci = m_out.consts[cid];
+                            if (!ci.isSynthetic && (tmod == modId || ci.isPub)) {
+                                if (const auto cached = m_constTargetEvalCache.find(cid);
+                                    cached != m_constTargetEvalCache.end()) {
+                                    return cached->second;
+                                }
+                                if (visitingConsts.insert(cid).second) {
+                                    const std::unordered_set<SymId> emptyShadow;
+                                    const TargetEvalVal sub = evalTargetConstForPrune(
+                                        m_ast.b[ci.declNode], ci.moduleId, emptyShadow, visitingConsts, false);
+                                    visitingConsts.erase(cid);
+                                    return sub;
+                                }
+                            }
+                        }
+                        return TargetEvalVal{};
+                    }
+                    if (bname == "target") {
+                        if (fname == "os") {
+                            return TargetEvalVal{TargetEvalKind::TargetOs, false, static_cast<uint32_t>(m_target.os),
+                                                 true};
+                        }
+                        if (fname == "arch") {
+                            return TargetEvalVal{TargetEvalKind::TargetArch, false,
+                                                 static_cast<uint32_t>(m_target.arch), true};
+                        }
+                        if (reportErrors) {
+                            m_diags.error("E_SEMA_NO_FIELD", m_ast.spans[expr],
+                                          "builtin 'target' has no member '" + std::string(fname) + "'");
+                        }
+                        return TargetEvalVal{TargetEvalKind::Error, false, 0, true};
+                    }
+                    if (bname == "TargetOs") {
+                        if (const auto v = targetOsFromVariantName(fname)) {
+                            return TargetEvalVal{TargetEvalKind::TargetOs, false, static_cast<uint32_t>(*v), false};
+                        }
+                        if (reportErrors) {
+                            m_diags.error("E_SEMA_UNKNOWN_VARIANT", m_ast.spans[expr],
+                                          "enum 'TargetOs' has no variant '" + std::string(fname) + "'");
+                        }
+                        return TargetEvalVal{TargetEvalKind::Error, false, 0, true};
+                    }
+                    if (bname == "TargetArch") {
+                        if (const auto v = targetArchFromVariantName(fname)) {
+                            return TargetEvalVal{TargetEvalKind::TargetArch, false, static_cast<uint32_t>(*v), false};
+                        }
+                        if (reportErrors) {
+                            m_diags.error("E_SEMA_UNKNOWN_VARIANT", m_ast.spans[expr],
+                                          "enum 'TargetArch' has no variant '" + std::string(fname) + "'");
+                        }
+                        return TargetEvalVal{TargetEvalKind::Error, false, 0, true};
+                    }
+                }
+            }
+            return TargetEvalVal{};
+        }
+        if (k == NodeKind::IdentExpr) {
+            const SymId sym = m_ast.names[expr];
+            if (!shadowed.contains(sym)) {
+                if (const auto cit = m_modules[modId].constByName.find(sym);
+                    cit != m_modules[modId].constByName.end()) {
+                    const uint32_t cid = cit->second;
+                    const auto& ci = m_out.consts[cid];
+                    if (!ci.isSynthetic) {
+                        if (const auto cached = m_constTargetEvalCache.find(cid);
+                            cached != m_constTargetEvalCache.end()) {
+                            return cached->second;
+                        }
+                        if (visitingConsts.insert(cid).second) {
+                            const std::unordered_set<SymId> emptyShadow;
+                            const TargetEvalVal sub = evalTargetConstForPrune(m_ast.b[ci.declNode], ci.moduleId,
+                                                                              emptyShadow, visitingConsts, false);
+                            visitingConsts.erase(cid);
+                            return sub;
+                        }
+                    }
+                }
+            }
+            return TargetEvalVal{};
+        }
+        if (k == NodeKind::UnaryExpr) {
+            const auto op = static_cast<TokenKind>(m_ast.c[expr]);
+            if (op == TokenKind::Bang) {
+                const TargetEvalVal sub =
+                    evalTargetConstForPrune(m_ast.a[expr], modId, shadowed, visitingConsts, reportErrors);
+                if (sub.kind == TargetEvalKind::Error) {
+                    return sub;
+                }
+                if (sub.kind == TargetEvalKind::Bool) {
+                    return TargetEvalVal{TargetEvalKind::Bool, !sub.boolVal, 0, sub.usedTarget};
+                }
+            }
+            return TargetEvalVal{};
+        }
+        if (k == NodeKind::BinaryExpr) {
+            const auto op = static_cast<TokenKind>(m_ast.c[expr]);
+            const NodeId lhs = m_ast.a[expr];
+            const NodeId rhs = m_ast.b[expr];
+            if (op == TokenKind::EqEq || op == TokenKind::BangEq) {
+                TargetEvalVal lv;
+                TargetEvalVal rv;
+                if (lhs != kInvalidNode && m_ast.kinds[lhs] == NodeKind::DotVariantExpr) {
+                    rv = evalTargetConstForPrune(rhs, modId, shadowed, visitingConsts, reportErrors);
+                    if (rv.kind == TargetEvalKind::Error) {
+                        return rv;
+                    }
+                    const TargetEvalKind hint =
+                        (rv.kind == TargetEvalKind::TargetOs || rv.kind == TargetEvalKind::TargetArch)
+                        ? rv.kind
+                        : TargetEvalKind::None;
+                    lv = evalTargetConstForPrune(lhs, modId, shadowed, visitingConsts, reportErrors, hint);
+                } else {
+                    lv = evalTargetConstForPrune(lhs, modId, shadowed, visitingConsts, reportErrors);
+                    if (lv.kind == TargetEvalKind::Error) {
+                        return lv;
+                    }
+                    const TargetEvalKind hint =
+                        (lv.kind == TargetEvalKind::TargetOs || lv.kind == TargetEvalKind::TargetArch)
+                        ? lv.kind
+                        : TargetEvalKind::None;
+                    rv = evalTargetConstForPrune(rhs, modId, shadowed, visitingConsts, reportErrors, hint);
+                }
+                if (lv.kind == TargetEvalKind::Error || rv.kind == TargetEvalKind::Error) {
+                    return TargetEvalVal{TargetEvalKind::Error, false, 0, lv.usedTarget || rv.usedTarget};
+                }
+                if ((lv.kind == TargetEvalKind::TargetOs && rv.kind == TargetEvalKind::TargetOs)
+                    || (lv.kind == TargetEvalKind::TargetArch && rv.kind == TargetEvalKind::TargetArch)) {
+                    const bool eq = (lv.variantVal == rv.variantVal);
+                    return TargetEvalVal{TargetEvalKind::Bool, (op == TokenKind::EqEq) ? eq : !eq, 0,
+                                         lv.usedTarget || rv.usedTarget};
+                }
+                if (lv.kind == TargetEvalKind::Bool && rv.kind == TargetEvalKind::Bool) {
+                    const bool eq = (lv.boolVal == rv.boolVal);
+                    return TargetEvalVal{TargetEvalKind::Bool, (op == TokenKind::EqEq) ? eq : !eq, 0,
+                                         lv.usedTarget || rv.usedTarget};
+                }
+                return TargetEvalVal{};
+            }
+            if (op == TokenKind::KwAnd || op == TokenKind::KwOr) {
+                const TargetEvalVal lv = evalTargetConstForPrune(lhs, modId, shadowed, visitingConsts, reportErrors);
+                if (lv.kind == TargetEvalKind::Error) {
+                    return lv;
+                }
+                const TargetEvalVal rv = evalTargetConstForPrune(rhs, modId, shadowed, visitingConsts, reportErrors);
+                if (rv.kind == TargetEvalKind::Error) {
+                    return rv;
+                }
+                if (lv.kind == TargetEvalKind::Bool && rv.kind == TargetEvalKind::Bool) {
+                    const bool val = (op == TokenKind::KwAnd) ? (lv.boolVal && rv.boolVal) : (lv.boolVal || rv.boolVal);
+                    return TargetEvalVal{TargetEvalKind::Bool, val, 0, lv.usedTarget || rv.usedTarget};
+                }
+                if (lv.kind == TargetEvalKind::Bool && lv.usedTarget) {
+                    if (op == TokenKind::KwAnd && !lv.boolVal) {
+                        return TargetEvalVal{TargetEvalKind::Bool, false, 0, true};
+                    }
+                    if (op == TokenKind::KwOr && lv.boolVal) {
+                        return TargetEvalVal{TargetEvalKind::Bool, true, 0, true};
+                    }
+                }
+                return TargetEvalVal{};
+            }
+            return TargetEvalVal{};
+        }
+        if (k == NodeKind::Block && m_ast.b[expr] == 1U) {
+            const NodeId only = listItem(m_ast.a[expr], 0U);
+            if (only != kInvalidNode && m_ast.kinds[only] == NodeKind::ExprStmt) {
+                return evalTargetConstForPrune(m_ast.a[only], modId, shadowed, visitingConsts, reportErrors,
+                                               expectedEnum);
+            }
+        }
+        if (k == NodeKind::IfExpr) {
+            const TargetEvalVal cv =
+                evalTargetConstForPrune(m_ast.a[expr], modId, shadowed, visitingConsts, reportErrors);
+            if (cv.kind == TargetEvalKind::Bool && cv.usedTarget) {
+                const NodeId chosen = cv.boolVal ? m_ast.b[expr] : m_ast.c[expr];
+                if (chosen != kInvalidNode) {
+                    TargetEvalVal res =
+                        evalTargetConstForPrune(chosen, modId, shadowed, visitingConsts, reportErrors, expectedEnum);
+                    res.usedTarget = true;
+                    return res;
+                }
+            }
+        }
+        if (k == NodeKind::MatchExpr) {
+            const TargetEvalVal sv =
+                evalTargetConstForPrune(m_ast.c[expr], modId, shadowed, visitingConsts, reportErrors);
+            if ((sv.kind == TargetEvalKind::TargetOs || sv.kind == TargetEvalKind::TargetArch) && sv.usedTarget) {
+                const uint32_t armStart = m_ast.a[expr];
+                const uint32_t armCount = m_ast.b[expr];
+                for (uint32_t i = 0U; i < armCount; ++i) {
+                    const NodeId arm = listItem(armStart, i);
+                    const NodeId pat = m_ast.a[arm];
+                    const NodeId guard = m_ast.b[arm];
+                    const NodeId body = m_ast.c[arm];
+                    uint32_t armMask = 0U;
+                    bool armMatched = false;
+                    bool armHasBind = false;
+                    if (!evalTargetMatchPattern(pat, sv.kind, sv.variantVal, armMask, armMatched, armHasBind,
+                                                /*reportErrors=*/false)) {
+                        return TargetEvalVal{};
+                    }
+                    if (armHasBind) {
+                        return TargetEvalVal{};
+                    }
+                    if (armMatched) {
+                        if (guard != kInvalidNode) {
+                            const TargetEvalVal gval =
+                                evalTargetConstForPrune(guard, modId, shadowed, visitingConsts, reportErrors);
+                            if (gval.kind != TargetEvalKind::Bool) {
+                                return TargetEvalVal{};
+                            }
+                            if (!gval.boolVal) {
+                                continue;
+                            }
+                        }
+                        TargetEvalVal res =
+                            evalTargetConstForPrune(body, modId, shadowed, visitingConsts, reportErrors, expectedEnum);
+                        res.usedTarget = true;
+                        return res;
+                    }
+                }
+            }
+        }
+        return TargetEvalVal{};
+    }
+
+    bool evalTargetMatchPattern(NodeId pat, TargetEvalKind scrutKind, uint32_t activeVariant, uint32_t& coveredMask,
+                                bool& matchedOut, bool& hasBindingOut, bool reportErrors = true)
+    {
+        if (pat == kInvalidNode || pat >= m_ast.kinds.size()) {
+            return false;
+        }
+        const NodeKind pk = m_ast.kinds[pat];
+        const uint32_t allMask = (scrutKind == TargetEvalKind::TargetOs) ? 0x1FU : 0x0FU;
+        if (pk == NodeKind::PatternWild) {
+            coveredMask |= allMask;
+            matchedOut = true;
+            return true;
+        }
+        if (pk == NodeKind::PatternOr) {
+            bool anyMatched = false;
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            for (uint32_t i = 0U; i < c; ++i) {
+                bool subMatch = false;
+                if (!evalTargetMatchPattern(listItem(s, i), scrutKind, activeVariant, coveredMask, subMatch,
+                                            hasBindingOut, reportErrors)) {
+                    return false;
+                }
+                anyMatched = anyMatched || subMatch;
+            }
+            matchedOut = anyMatched;
+            return true;
+        }
+        if (pk == NodeKind::PatternDotVariant) {
+            const std::string_view vname =
+                (m_ast.names[pat] != kInvalidSym) ? m_strings.view(m_ast.names[pat]) : std::string_view{};
+            if (m_ast.b[pat] != 0U) {
+                if (reportErrors) {
+                    m_diags.error("E_SEMA_PATTERN_ARITY", m_ast.spans[pat],
+                                  "variant '" + std::string(vname) + "' takes no payload bindings");
+                }
+                return false;
+            }
+            if (scrutKind == TargetEvalKind::TargetOs) {
+                const auto v = targetOsFromVariantName(vname);
+                if (!v) {
+                    if (reportErrors) {
+                        m_diags.error("E_SEMA_UNKNOWN_VARIANT", m_ast.spans[pat],
+                                      "enum 'TargetOs' has no variant '" + std::string(vname) + "'");
+                    }
+                    return false;
+                }
+                const auto idx = static_cast<uint32_t>(*v);
+                coveredMask |= (1U << idx);
+                matchedOut = (idx == activeVariant);
+                return true;
+            }
+            const auto v = targetArchFromVariantName(vname);
+            if (!v) {
+                if (reportErrors) {
+                    m_diags.error("E_SEMA_UNKNOWN_VARIANT", m_ast.spans[pat],
+                                  "enum 'TargetArch' has no variant '" + std::string(vname) + "'");
+                }
+                return false;
+            }
+            const auto idx = static_cast<uint32_t>(*v);
+            coveredMask |= (1U << idx);
+            matchedOut = (idx == activeVariant);
+            return true;
+        }
+        if (pk == NodeKind::PatternPath) {
+            const std::string_view text =
+                (m_ast.names[pat] != kInvalidSym) ? m_strings.view(m_ast.names[pat]) : std::string_view{};
+            const size_t dot = text.rfind('.');
+            if (dot != std::string_view::npos) {
+                const std::string_view prefix = text.substr(0, dot);
+                const std::string_view vname = text.substr(dot + 1U);
+                if (m_ast.b[pat] != 0U) {
+                    if (reportErrors) {
+                        m_diags.error("E_SEMA_PATTERN_ARITY", m_ast.spans[pat],
+                                      "variant '" + std::string(vname) + "' takes no payload bindings");
+                    }
+                    return false;
+                }
+                if (scrutKind == TargetEvalKind::TargetOs && prefix == "TargetOs") {
+                    const auto v = targetOsFromVariantName(vname);
+                    if (!v) {
+                        if (reportErrors) {
+                            m_diags.error("E_SEMA_UNKNOWN_VARIANT", m_ast.spans[pat],
+                                          "enum 'TargetOs' has no variant '" + std::string(vname) + "'");
+                        }
+                        return false;
+                    }
+                    const auto idx = static_cast<uint32_t>(*v);
+                    coveredMask |= (1U << idx);
+                    matchedOut = (idx == activeVariant);
+                    return true;
+                }
+                if (scrutKind == TargetEvalKind::TargetArch && prefix == "TargetArch") {
+                    const auto v = targetArchFromVariantName(vname);
+                    if (!v) {
+                        if (reportErrors) {
+                            m_diags.error("E_SEMA_UNKNOWN_VARIANT", m_ast.spans[pat],
+                                          "enum 'TargetArch' has no variant '" + std::string(vname) + "'");
+                        }
+                        return false;
+                    }
+                    const auto idx = static_cast<uint32_t>(*v);
+                    coveredMask |= (1U << idx);
+                    matchedOut = (idx == activeVariant);
+                    return true;
+                }
+                if (reportErrors) {
+                    m_diags.error("E_SEMA_UNKNOWN_VARIANT", m_ast.spans[pat],
+                                  "unknown variant pattern '" + std::string(text) + "'");
+                }
+                return false;
+            }
+            if (m_ast.b[pat] == 0U) {
+                hasBindingOut = true;
+                coveredMask |= allMask;
+                matchedOut = true;
+                return true;
+            }
+        }
+        if (reportErrors) {
+            m_diags.error("E_SEMA_PATTERN_MISMATCH", m_ast.spans[pat],
+                          std::string("pattern cannot match type '")
+                              + ((scrutKind == TargetEvalKind::TargetOs) ? "TargetOs" : "TargetArch") + "'");
+        }
+        return false;
+    }
+
+    void pruneTargetBranches(NodeId node, uint32_t modId, std::unordered_set<SymId>& shadowed)
+    {
+        if (node == kInvalidNode || node >= m_ast.kinds.size()) {
+            return;
+        }
+        const NodeKind k = m_ast.kinds[node];
+        if (k == NodeKind::IfExpr) {
+            std::unordered_set<uint32_t> visitingConsts;
+            const TargetEvalVal condVal = evalTargetConstForPrune(m_ast.a[node], modId, shadowed, visitingConsts, true);
+            if (condVal.kind == TargetEvalKind::Error && condVal.usedTarget) {
+                rewriteNodeToEmptyBlock(node);
+                return;
+            }
+            if (condVal.kind == TargetEvalKind::Bool && condVal.usedTarget) {
+                const NodeId thenBlk = m_ast.b[node];
+                const NodeId elseNode = m_ast.c[node];
+                if (condVal.boolVal) {
+                    rewriteNodeFrom(node, thenBlk);
+                    pruneTargetBranches(node, modId, shadowed);
+                    if (elseNode == kInvalidNode) {
+                        appendTrailingUnitStmt(node);
+                    }
+                    return;
+                }
+                if (elseNode == kInvalidNode) {
+                    rewriteNodeToEmptyBlock(node);
+                    return;
+                }
+                rewriteNodeFrom(node, elseNode);
+                pruneTargetBranches(node, modId, shadowed);
+                return;
+            }
+            pruneTargetBranches(m_ast.a[node], modId, shadowed);
+            pruneTargetBranches(m_ast.b[node], modId, shadowed);
+            pruneTargetBranches(m_ast.c[node], modId, shadowed);
+            return;
+        }
+        if (k == NodeKind::MatchExpr) {
+            const NodeId scrut = m_ast.c[node];
+            std::unordered_set<uint32_t> visitingConsts;
+            const TargetEvalVal sv = evalTargetConstForPrune(scrut, modId, shadowed, visitingConsts, true);
+            if (sv.kind == TargetEvalKind::Error && sv.usedTarget) {
+                rewriteNodeToEmptyBlock(node);
+                return;
+            }
+            if ((sv.kind == TargetEvalKind::TargetOs || sv.kind == TargetEvalKind::TargetArch) && sv.usedTarget) {
+                const uint32_t armStart = m_ast.a[node];
+                const uint32_t armCount = m_ast.b[node];
+                uint32_t coveredMask = 0U;
+                bool anyError = false;
+                bool anyRuntimeGuardOrBind = false;
+                NodeId matchedBody = kInvalidNode;
+                for (uint32_t i = 0U; i < armCount; ++i) {
+                    const NodeId arm = listItem(armStart, i);
+                    const NodeId pat = m_ast.a[arm];
+                    const NodeId guard = m_ast.b[arm];
+                    const NodeId body = m_ast.c[arm];
+                    uint32_t armMask = 0U;
+                    bool armMatched = false;
+                    bool armHasBind = false;
+                    if (!evalTargetMatchPattern(pat, sv.kind, sv.variantVal, armMask, armMatched, armHasBind, true)) {
+                        anyError = true;
+                        continue;
+                    }
+                    if (guard == kInvalidNode) {
+                        coveredMask |= armMask;
+                    }
+                    if (armHasBind && matchedBody == kInvalidNode) {
+                        anyRuntimeGuardOrBind = true;
+                    }
+                    if (armMatched && matchedBody == kInvalidNode) {
+                        if (guard != kInvalidNode) {
+                            std::unordered_set<uint32_t> gv;
+                            const TargetEvalVal gval = evalTargetConstForPrune(guard, modId, shadowed, gv, true);
+                            if (gval.kind == TargetEvalKind::Error) {
+                                anyError = true;
+                            } else if (gval.kind == TargetEvalKind::Bool) {
+                                if (gval.boolVal) {
+                                    matchedBody = body;
+                                }
+                            } else {
+                                anyRuntimeGuardOrBind = true;
+                            }
+                        } else {
+                            matchedBody = body;
+                        }
+                    }
+                }
+                const uint32_t allMask = (sv.kind == TargetEvalKind::TargetOs) ? 0x1FU : 0x0FU;
+                if (!anyError && (coveredMask & allMask) != allMask) {
+                    m_diags.error("E_SEMA_NON_EXHAUSTIVE_MATCH", m_ast.spans[node],
+                                  std::string("non-exhaustive 'match' on '")
+                                      + ((sv.kind == TargetEvalKind::TargetOs) ? "TargetOs" : "TargetArch") + "'");
+                    anyError = true;
+                }
+                if (anyError) {
+                    rewriteNodeToEmptyBlock(node);
+                    return;
+                }
+                if (!anyRuntimeGuardOrBind && matchedBody != kInvalidNode) {
+                    rewriteNodeFrom(node, matchedBody);
+                    pruneTargetBranches(node, modId, shadowed);
+                    return;
+                }
+            }
+            pruneTargetBranches(scrut, modId, shadowed);
+            const uint32_t s = m_ast.a[node];
+            const uint32_t c = m_ast.b[node];
+            for (uint32_t i = 0U; i < c; ++i) {
+                const NodeId arm = listItem(s, i);
+                std::vector<SymId> added;
+                collectPatternBindSyms(m_ast.a[arm], added);
+                std::vector<SymId> inserted;
+                for (SymId sym : added) {
+                    if (shadowed.insert(sym).second) {
+                        inserted.push_back(sym);
+                    }
+                }
+                pruneTargetBranches(m_ast.b[arm], modId, shadowed);
+                pruneTargetBranches(m_ast.c[arm], modId, shadowed);
+                for (SymId sym : inserted) {
+                    shadowed.erase(sym);
+                }
+            }
+            return;
+        }
+        if (k == NodeKind::Block) {
+            const uint32_t s = m_ast.a[node];
+            const uint32_t c = m_ast.b[node];
+            std::vector<SymId> inserted;
+            for (uint32_t i = 0U; i < c; ++i) {
+                const NodeId stmt = listItem(s, i);
+                pruneTargetBranches(stmt, modId, shadowed);
+                if (stmt != kInvalidNode && m_ast.kinds[stmt] == NodeKind::VarStmt) {
+                    const SymId vsym = m_ast.names[stmt];
+                    if (vsym != kInvalidSym && shadowed.insert(vsym).second) {
+                        inserted.push_back(vsym);
+                    }
+                } else if (stmt != kInvalidNode && m_ast.kinds[stmt] == NodeKind::LetStmt) {
+                    std::vector<SymId> binds;
+                    collectPatternBindSyms(m_ast.a[stmt], binds);
+                    for (SymId bsym : binds) {
+                        if (shadowed.insert(bsym).second) {
+                            inserted.push_back(bsym);
+                        }
+                    }
+                }
+            }
+            for (SymId sym : inserted) {
+                shadowed.erase(sym);
+            }
+            return;
+        }
+        if (k == NodeKind::ForStmt) {
+            pruneTargetBranches(m_ast.b[node], modId, shadowed);
+            std::vector<SymId> binds;
+            collectPatternBindSyms(m_ast.a[node], binds);
+            std::vector<SymId> inserted;
+            for (SymId sym : binds) {
+                if (shadowed.insert(sym).second) {
+                    inserted.push_back(sym);
+                }
+            }
+            pruneTargetBranches(m_ast.c[node], modId, shadowed);
+            for (SymId sym : inserted) {
+                shadowed.erase(sym);
+            }
+            return;
+        }
+        if (k == NodeKind::LambdaExpr) {
+            std::vector<SymId> inserted;
+            const uint32_t s = m_ast.a[node];
+            const uint32_t c = m_ast.b[node];
+            for (uint32_t i = 0U; i < c; ++i) {
+                const NodeId item = listItem(s, i);
+                if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::Param && m_ast.names[item] != kInvalidSym) {
+                    if (shadowed.insert(m_ast.names[item]).second) {
+                        inserted.push_back(m_ast.names[item]);
+                    }
+                }
+            }
+            pruneTargetBranches(m_ast.d[node], modId, shadowed);
+            for (SymId sym : inserted) {
+                shadowed.erase(sym);
+            }
+            return;
+        }
+        if (k == NodeKind::ScopeStmt) {
+            std::vector<SymId> inserted;
+            if (m_ast.names[node] != kInvalidSym && shadowed.insert(m_ast.names[node]).second) {
+                inserted.push_back(m_ast.names[node]);
+            }
+            pruneTargetBranches(m_ast.a[node], modId, shadowed);
+            for (SymId sym : inserted) {
+                shadowed.erase(sym);
+            }
+            return;
+        }
+        if (k == NodeKind::WeakStmt) {
+            pruneTargetBranches(m_ast.a[node], modId, shadowed);
+            pruneTargetBranches(m_ast.b[node], modId, shadowed);
+            std::vector<SymId> inserted;
+            if (m_ast.names[node] != kInvalidSym && shadowed.insert(m_ast.names[node]).second) {
+                inserted.push_back(m_ast.names[node]);
+            }
+            pruneTargetBranches(m_ast.c[node], modId, shadowed);
+            for (SymId sym : inserted) {
+                shadowed.erase(sym);
+            }
+            return;
+        }
+        if (k == NodeKind::CatchExpr) {
+            pruneTargetBranches(m_ast.a[node], modId, shadowed);
+            std::vector<SymId> inserted;
+            if (m_ast.c[node] != kInvalidSym && shadowed.insert(m_ast.c[node]).second) {
+                inserted.push_back(m_ast.c[node]);
+            }
+            if (m_ast.d[node] != kInvalidSym && shadowed.insert(m_ast.d[node]).second) {
+                inserted.push_back(m_ast.d[node]);
+            }
+            pruneTargetBranches(m_ast.b[node], modId, shadowed);
+            for (SymId sym : inserted) {
+                shadowed.erase(sym);
+            }
+            return;
+        }
+
+        // Generic traversal over all child expressions/statements.
+        switch (k) {
+        case NodeKind::TupleExpr:
+        case NodeKind::ArrayExpr:
+        case NodeKind::RaceExpr: {
+            const uint32_t s = m_ast.a[node];
+            const uint32_t c = m_ast.b[node];
+            for (uint32_t i = 0U; i < c; ++i) {
+                pruneTargetBranches(listItem(s, i), modId, shadowed);
+            }
+            break;
+        }
+        case NodeKind::CallExpr:
+        case NodeKind::StructLitExpr:
+        case NodeKind::GenericApplyExpr:
+        case NodeKind::WithStmt: {
+            pruneTargetBranches(m_ast.c[node], modId, shadowed);
+            const uint32_t s = m_ast.a[node];
+            const uint32_t c = m_ast.b[node];
+            for (uint32_t i = 0U; i < c; ++i) {
+                pruneTargetBranches(listItem(s, i), modId, shadowed);
+            }
+            break;
+        }
+        case NodeKind::LetStmt:
+            pruneTargetBranches(m_ast.c[node], modId, shadowed);
+            break;
+        case NodeKind::VarStmt:
+            pruneTargetBranches(m_ast.b[node], modId, shadowed);
+            break;
+        case NodeKind::BinaryExpr:
+        case NodeKind::RangeExpr:
+        case NodeKind::AssignStmt:
+        case NodeKind::CoalesceExpr:
+        case NodeKind::IndexExpr:
+            pruneTargetBranches(m_ast.a[node], modId, shadowed);
+            pruneTargetBranches(m_ast.b[node], modId, shadowed);
+            break;
+        case NodeKind::UnaryExpr:
+        case NodeKind::MoveExpr:
+        case NodeKind::FailExpr:
+        case NodeKind::TryExpr:
+        case NodeKind::DeferStmt:
+        case NodeKind::ErrDeferStmt:
+        case NodeKind::ReturnStmt:
+        case NodeKind::BreakStmt:
+        case NodeKind::ExprStmt:
+        case NodeKind::LoopExpr:
+        case NodeKind::TrustExpr:
+        case NodeKind::CallArg:
+        case NodeKind::FieldExpr:
+        case NodeKind::TupleIndexExpr:
+        case NodeKind::FieldInit:
+        case NodeKind::CapBind:
+            pruneTargetBranches(m_ast.a[node], modId, shadowed);
+            break;
+        default:
+            break;
+        }
+    }
+
+    void pruneTargetBranchesForFn(uint32_t fnIdx)
+    {
+        const auto& fn = m_out.fns[fnIdx];
+        if (!fn.hasBody || fn.declNode == kInvalidNode) {
+            return;
+        }
+        std::unordered_set<SymId> shadowed;
+        for (const auto& p : fn.params) {
+            if (p.name != kInvalidSym) {
+                shadowed.insert(p.name);
+            }
+        }
+        pruneTargetBranches(m_ast.d[fn.declNode], fn.moduleId, shadowed);
+    }
+
     void checkFnBody(uint32_t fnIdx)
     {
+        pruneTargetBranchesForFn(fnIdx);
         resetFnLocalState();
         m_curFnIdx = fnIdx;
         m_inKernel = m_out.fns[fnIdx].isKernel;
@@ -13364,7 +14245,8 @@ private:
                 || sv == "Slice" || sv == "ErrorTrace" || sv == "vec" || sv == "Atomic" || sv == "WeakLock"
                 || sv == "Scope" || sv == "Task" || sv == "CPtr" || sv == "CError" || sv == "CppError" || sv == "Vec"
                 || sv == "String" || sv == "BumpArena" || sv == "TempVec" || sv == "TempStr" || sv == "Id"
-                || sv == "fmt" || sv == "Kernel" || sv == "Sys" || lookupBuiltinCap(sv) != kInvalidCap
+                || sv == "fmt" || sv == "Kernel" || sv == "Sys" || sv == "target" || sv == "TargetOs"
+                || sv == "TargetArch" || lookupBuiltinCap(sv) != kInvalidCap
                 || resolveBuiltinTypeName(sv) != kErrorType) {
                 m_diags.error("E_SEMA_NOT_A_VALUE", m_ast.spans[id],
                               "'" + std::string(sv) + "' is a type, module or function, not a value");
@@ -14238,7 +15120,8 @@ private:
         }
 
         const TypeId opHint = isCmp ? kErrorType : expected;
-        const bool lhsUntyped = isUnsuffixedIntLit(lhs) || isUnsuffixedFloatLit(lhs);
+        const bool lhsUntyped = isUnsuffixedIntLit(lhs) || isUnsuffixedFloatLit(lhs)
+            || (lhs != kInvalidNode && m_ast.kinds[lhs] == NodeKind::DotVariantExpr);
         const bool rhsUntyped = isUnsuffixedIntLit(rhs) || isUnsuffixedFloatLit(rhs);
         TypeId lt = kErrorType;
         TypeId rt = kErrorType;
@@ -15773,6 +16656,25 @@ private:
             }
         }
 
+        // Built-in target namespace: `target.os`, `target.arch`.
+        if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::IdentExpr && lookupLocal(m_ast.names[base]) == 0
+            && !curMod().importAliasToModId.contains(m_ast.names[base])
+            && m_strings.view(m_ast.names[base]) == "target") {
+            if (fname == "os") {
+                setNode(base, kUnitType);
+                setNode(id, m_out.targetOsType, TargetKind::EnumVariant, static_cast<uint32_t>(m_target.os));
+                return m_out.targetOsType;
+            }
+            if (fname == "arch") {
+                setNode(base, kUnitType);
+                setNode(id, m_out.targetArchType, TargetKind::EnumVariant, static_cast<uint32_t>(m_target.arch));
+                return m_out.targetArchType;
+            }
+            m_diags.error("E_SEMA_NO_FIELD", m_ast.spans[id],
+                          "builtin 'target' has no member '" + std::string(fname) + "'");
+            return kErrorType;
+        }
+
         // Enum unit variant, Option.None, or Id.NULL: `MyEnum.Variant`, `Self.Variant`, `Self.None`, `Self.NULL`.
         TypeId enumTargetTy = kErrorType;
         if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::IdentExpr && lookupLocal(m_ast.names[base]) == 0) {
@@ -15790,6 +16692,12 @@ private:
                     setNode(id, m_selfType, TargetKind::IdNull, m_selfType);
                     return m_selfType;
                 }
+            } else if (m_strings.view(m_ast.names[base]) == "TargetOs") {
+                enumTargetTy = m_out.targetOsType;
+                setNode(base, enumTargetTy, TargetKind::TypeName, enumTargetTy);
+            } else if (m_strings.view(m_ast.names[base]) == "TargetArch") {
+                enumTargetTy = m_out.targetArchType;
+                setNode(base, enumTargetTy, TargetKind::TypeName, enumTargetTy);
             } else if (const auto tit = curMod().typeByName.find(m_ast.names[base]);
                        tit != curMod().typeByName.end() && m_out.types.kindOf(tit->second) == TypeKind::Enum) {
                 enumTargetTy = tit->second;
@@ -24192,6 +25100,10 @@ private:
                         if (curMod().genericTypes.at(gsit->second).declNode == ei.declNode) {
                             patEnumTy = scrutTy;
                         }
+                    } else if (qpart == "TargetOs") {
+                        patEnumTy = m_out.targetOsType;
+                    } else if (qpart == "TargetArch") {
+                        patEnumTy = m_out.targetArchType;
                     } else if (const auto sit = curMod().typeSymByStr.find(qpart); sit != curMod().typeSymByStr.end()) {
                         patEnumTy = curMod().typeByName[sit->second];
                     }
@@ -24338,6 +25250,33 @@ private:
             cppe.fields.push_back(FieldInfo{m_strings.intern("msg"), msgArr, false});
             cppe.fields.push_back(FieldInfo{m_strings.intern("len"), kU16Type, false});
             m_out.cppErrorType = m_out.types.addStruct(std::move(cppe));
+        }
+    }
+
+    void initBuiltinTargetTypes()
+    {
+        {
+            EnumInfo osEnum;
+            osEnum.name = m_strings.intern("TargetOs");
+            osEnum.isPub = true;
+            osEnum.isFlat = true;
+            osEnum.variants.push_back(VariantInfo{m_strings.intern("Linux"), {}, 0, false});
+            osEnum.variants.push_back(VariantInfo{m_strings.intern("FreeBSD"), {}, 1, false});
+            osEnum.variants.push_back(VariantInfo{m_strings.intern("MacOS"), {}, 2, false});
+            osEnum.variants.push_back(VariantInfo{m_strings.intern("Windows"), {}, 3, false});
+            osEnum.variants.push_back(VariantInfo{m_strings.intern("Wasi"), {}, 4, false});
+            m_out.targetOsType = m_out.types.addEnum(std::move(osEnum));
+        }
+        {
+            EnumInfo archEnum;
+            archEnum.name = m_strings.intern("TargetArch");
+            archEnum.isPub = true;
+            archEnum.isFlat = true;
+            archEnum.variants.push_back(VariantInfo{m_strings.intern("X86_64"), {}, 0, false});
+            archEnum.variants.push_back(VariantInfo{m_strings.intern("Aarch64"), {}, 1, false});
+            archEnum.variants.push_back(VariantInfo{m_strings.intern("Wasm32"), {}, 2, false});
+            archEnum.variants.push_back(VariantInfo{m_strings.intern("Wasm64"), {}, 3, false});
+            m_out.targetArchType = m_out.types.addEnum(std::move(archEnum));
         }
     }
 
@@ -25118,6 +26057,9 @@ private:
                 if (nk != NodeKind::CImportDecl && nk != NodeKind::CppImportDecl) {
                     continue;
                 }
+                if (!evalDeclTargetAttrs(m_ast, m_strings, decl, m_target, &m_diags)) {
+                    continue;
+                }
                 const bool isCpp = (nk == NodeKind::CppImportDecl);
                 if (!checkFfiAccess(modId, m_ast.spans[decl],
                                     isCpp ? "'cppimport' declaration" : "'cimport' declaration")) {
@@ -25208,6 +26150,12 @@ private:
         }
         if (name == "CppError") {
             return m_out.cppErrorType;
+        }
+        if (name == "TargetOs") {
+            return m_out.targetOsType;
+        }
+        if (name == "TargetArch") {
+            return m_out.targetArchType;
         }
         if (const auto tit = m_modules[modId].typeSymByStr.find(name); tit != m_modules[modId].typeSymByStr.end()) {
             return m_modules[modId].typeByName.at(tit->second);
@@ -26666,9 +27614,10 @@ private:
 
 } // namespace
 
-SemaResult checkModule(AstPool& ast, NodeId fileRoot, StringPool& strings, DiagSink& diags)
+SemaResult checkModule(AstPool& ast, NodeId fileRoot, StringPool& strings, DiagSink& diags, TargetInfo target)
 {
     Program prog;
+    prog.target = target;
     LoadedModule mod;
     mod.id = 0;
     mod.fileRoot = fileRoot;

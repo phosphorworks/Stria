@@ -15,6 +15,7 @@ import sema_model
 import source
 import std/collections/stable_vec as stable_vec
 import sys/os as os
+import target_info
 import token
 import types
 
@@ -1165,6 +1166,27 @@ fn eval_const_expr(
         return sema_model.empty_const_val()
     }
 
+    if nk == ast.NODE_DOT_VARIANT_EXPR {
+        let vname = intern.get(strings, pool.names[usize.from(expr)])
+        if types.kind_of(ck.out[0usize].types, hint_ty) == types.TK_ENUM {
+            let ep = usize.from(types.payload_of(ck.out[0usize].types, hint_ty))
+            let vn = Vec.len(ck.out[0usize].types.enums[ep].variants)
+            for vi in 0usize..vn {
+                if ck.out[0usize].types.enums[ep].variants[vi].name == pool.names[usize.from(expr)] {
+                    var cv = sema_model.empty_const_val()
+                    cv.kind = sema_model.CV_ENUM
+                    cv.unsigned_val = u64.from(vi)
+                    cv.signed_val = i64.from(hint_ty)
+                    return cv
+                }
+            }
+            let ename = intern.get(strings, ck.out[0usize].types.enums[ep].name)
+            let msg = String.fmt("enum '{}' has no variant '{}'", ename, vname)
+            diag.error(inout diags, "E_SEMA_UNKNOWN_VARIANT", sp, String.as_str(msg))
+        }
+        return sema_model.empty_const_val()
+    }
+
     if nk == ast.NODE_FIELD_EXPR {
         let base = pool.a[usize.from(expr)]
         let fname = pool.names[usize.from(expr)]
@@ -1207,7 +1229,61 @@ fn eval_const_expr(
                         .None => {}
                     }
                 }
-                .None => {}
+                .None => {
+                    let bstr = intern.get(strings, bsym)
+                    let fstr = intern.get(strings, fname)
+                    if bstr == "target" {
+                        if fstr == "os" {
+                            var cv = sema_model.empty_const_val()
+                            cv.kind = sema_model.CV_ENUM
+                            cv.unsigned_val = u64.from(prog.target.os)
+                            cv.signed_val = i64.from(ck.out[0usize].target_os_type)
+                            return cv
+                        }
+                        if fstr == "arch" {
+                            var cv = sema_model.empty_const_val()
+                            cv.kind = sema_model.CV_ENUM
+                            cv.unsigned_val = u64.from(prog.target.arch)
+                            cv.signed_val = i64.from(ck.out[0usize].target_arch_type)
+                            return cv
+                        }
+                        let msg = String.fmt("builtin 'target' has no member '{}'", fstr)
+                        diag.error(inout diags, "E_SEMA_NO_FIELD", sp, String.as_str(msg))
+                        return sema_model.empty_const_val()
+                    }
+                    if bstr == "TargetOs" {
+                        match target_info.os_from_variant_name(fstr) {
+                            .Some(v) => {
+                                var cv = sema_model.empty_const_val()
+                                cv.kind = sema_model.CV_ENUM
+                                cv.unsigned_val = u64.from(v)
+                                cv.signed_val = i64.from(ck.out[0usize].target_os_type)
+                                return cv
+                            }
+                            .None => {
+                                let msg = String.fmt("enum 'TargetOs' has no variant '{}'", fstr)
+                                diag.error(inout diags, "E_SEMA_UNKNOWN_VARIANT", sp, String.as_str(msg))
+                                return sema_model.empty_const_val()
+                            }
+                        }
+                    }
+                    if bstr == "TargetArch" {
+                        match target_info.arch_from_variant_name(fstr) {
+                            .Some(v) => {
+                                var cv = sema_model.empty_const_val()
+                                cv.kind = sema_model.CV_ENUM
+                                cv.unsigned_val = u64.from(v)
+                                cv.signed_val = i64.from(ck.out[0usize].target_arch_type)
+                                return cv
+                            }
+                            .None => {
+                                let msg = String.fmt("enum 'TargetArch' has no variant '{}'", fstr)
+                                diag.error(inout diags, "E_SEMA_UNKNOWN_VARIANT", sp, String.as_str(msg))
+                                return sema_model.empty_const_val()
+                            }
+                        }
+                    }
+                }
             }
         }
         // Struct constant field access (e.g. SIM.steps or CONFIG.arena_bytes).
@@ -1384,11 +1460,74 @@ fn eval_const_expr(
         return sema_model.empty_const_val()
     }
 
+    if (nk == ast.NODE_BLOCK) and (pool.b[usize.from(expr)] == 1u32) {
+        let only = sema_model.list_item(pool, pool.a[usize.from(expr)], 0u32)
+        if (only != ast.INVALID_NODE) and (pool.kinds[usize.from(only)] == ast.NODE_EXPR_STMT) {
+            return eval_const_expr(inout ck, pool, prog, pool.a[usize.from(only)], hint_ty, inout strings, inout diags)
+        }
+        return sema_model.empty_const_val()
+    }
+
+    if nk == ast.NODE_IF_EXPR {
+        let cond_cv = eval_const_expr(inout ck, pool, prog, pool.a[usize.from(expr)], types.TY_BOOL, inout strings, inout diags)
+        if cond_cv.kind == sema_model.CV_BOOL {
+            let chosen = if cond_cv.bool_val { pool.b[usize.from(expr)] } else { pool.c[usize.from(expr)] }
+            return eval_const_expr(inout ck, pool, prog, chosen, hint_ty, inout strings, inout diags)
+        }
+        return sema_model.empty_const_val()
+    }
+
     if nk == ast.NODE_BINARY_EXPR {
         let op = u8.trunc(pool.c[usize.from(expr)])
-        let lhs = eval_const_expr(inout ck, pool, prog, pool.a[usize.from(expr)], hint_ty, inout strings, inout diags)
-        let rhs = eval_const_expr(inout ck, pool, prog, pool.b[usize.from(expr)], hint_ty, inout strings, inout diags)
+        let lhs_n = pool.a[usize.from(expr)]
+        let rhs_n = pool.b[usize.from(expr)]
+        if (op == token.TOK_KW_AND) or (op == token.TOK_KW_OR) {
+            let lhs = eval_const_expr(inout ck, pool, prog, lhs_n, types.TY_BOOL, inout strings, inout diags)
+            if lhs.kind != sema_model.CV_BOOL {
+                return sema_model.empty_const_val()
+            }
+            if (op == token.TOK_KW_AND) and (!lhs.bool_val) {
+                var cv = sema_model.empty_const_val()
+                cv.kind = sema_model.CV_BOOL
+                cv.bool_val = false
+                return cv
+            }
+            if (op == token.TOK_KW_OR) and lhs.bool_val {
+                var cv = sema_model.empty_const_val()
+                cv.kind = sema_model.CV_BOOL
+                cv.bool_val = true
+                return cv
+            }
+            let rhs = eval_const_expr(inout ck, pool, prog, rhs_n, types.TY_BOOL, inout strings, inout diags)
+            if rhs.kind != sema_model.CV_BOOL {
+                return sema_model.empty_const_val()
+            }
+            var cv = sema_model.empty_const_val()
+            cv.kind = sema_model.CV_BOOL
+            cv.bool_val = if op == token.TOK_KW_AND { lhs.bool_val and rhs.bool_val } else { lhs.bool_val or rhs.bool_val }
+            return cv
+        }
+        var lhs = sema_model.empty_const_val()
+        var rhs = sema_model.empty_const_val()
+        if ((op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ)) and
+            (lhs_n != ast.INVALID_NODE) and (pool.kinds[usize.from(lhs_n)] == ast.NODE_DOT_VARIANT_EXPR) {
+            rhs = eval_const_expr(inout ck, pool, prog, rhs_n, types.TY_ERROR, inout strings, inout diags)
+            let lhint = if rhs.kind == sema_model.CV_ENUM { u32.trunc(rhs.signed_val) } else { hint_ty }
+            lhs = eval_const_expr(inout ck, pool, prog, lhs_n, lhint, inout strings, inout diags)
+        } else {
+            let lhint = if (op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ) { types.TY_ERROR } else { hint_ty }
+            lhs = eval_const_expr(inout ck, pool, prog, lhs_n, lhint, inout strings, inout diags)
+            let rhint = if lhs.kind == sema_model.CV_ENUM { u32.trunc(lhs.signed_val) } else { lhint }
+            rhs = eval_const_expr(inout ck, pool, prog, rhs_n, rhint, inout strings, inout diags)
+        }
         if (lhs.kind == sema_model.CV_INVALID) or (rhs.kind == sema_model.CV_INVALID) {
+            return sema_model.empty_const_val()
+        }
+        if (lhs.kind == sema_model.CV_ENUM) and (rhs.kind == sema_model.CV_ENUM) and (lhs.signed_val == rhs.signed_val) {
+            var cv = sema_model.empty_const_val()
+            cv.kind = sema_model.CV_BOOL
+            if op == token.TOK_EQ_EQ { cv.bool_val = lhs.unsigned_val == rhs.unsigned_val return cv }
+            if op == token.TOK_BANG_EQ { cv.bool_val = lhs.unsigned_val != rhs.unsigned_val return cv }
             return sema_model.empty_const_val()
         }
         if (lhs.kind == sema_model.CV_BOOL) and (rhs.kind == sema_model.CV_BOOL) {
@@ -1644,6 +1783,9 @@ pub fn register_module_decls(
         if decl == ast.INVALID_NODE { continue }
         let dk = pool.kinds[usize.from(decl)]
         if dk == ast.NODE_CIMPORT_DECL {
+            if !target_info.eval_decl_target_attrs(pool, strings, decl, prog.target, true, inout diags) {
+                continue
+            }
             if !sema_model.check_ffi_quarantine(prog, mod_id, ast.span_of(pool, decl), "cimport", inout diags) {
                 continue
             }
@@ -1698,6 +1840,9 @@ pub fn register_module_decls(
                 }
             }
         } else if dk == ast.NODE_CPPIMPORT_DECL {
+            if !target_info.eval_decl_target_attrs(pool, strings, decl, prog.target, true, inout diags) {
+                continue
+            }
             let _ = sema_model.check_ffi_quarantine(prog, mod_id, ast.span_of(pool, decl), "cppimport", inout diags)
         }
     }
@@ -1706,6 +1851,9 @@ pub fn register_module_decls(
     for i in 0u32..c {
         let decl = sema_model.list_item(pool, s, i)
         if (decl == ast.INVALID_NODE) or (pool.kinds[usize.from(decl)] != ast.NODE_OVERLAY_DECL) { continue }
+        if !target_info.eval_decl_target_attrs(pool, strings, decl, prog.target, true, inout diags) {
+            continue
+        }
         let is_cpp = (pool.flags[usize.from(decl)] & ast.FLAG_CPP) != 0u32
         let what = if is_cpp { "overlay cpp" } else { "overlay c" }
         if !sema_model.check_ffi_quarantine(prog, mod_id, ast.span_of(pool, decl), what, inout diags) {
@@ -1722,6 +1870,12 @@ pub fn register_module_decls(
         let decl = sema_model.list_item(pool, s, i)
         if decl == ast.INVALID_NODE { continue }
         let dk = pool.kinds[usize.from(decl)]
+        if (dk != ast.NODE_IMPORT_DECL) and (dk != ast.NODE_CIMPORT_DECL) and
+            (dk != ast.NODE_CPPIMPORT_DECL) and (dk != ast.NODE_OVERLAY_DECL) {
+            if !target_info.eval_decl_target_attrs(pool, strings, decl, prog.target, true, inout diags) {
+                continue
+            }
+        }
         let name_sym = pool.names[usize.from(decl)]
         let is_pub = (pool.flags[usize.from(decl)] & ast.FLAG_PUB) != 0u32
         let sp = ast.span_of(pool, decl)

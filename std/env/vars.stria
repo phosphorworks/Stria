@@ -3,13 +3,25 @@
 
 module std/env/vars
 
-// Targets Linux x86-64 via std/os/linux.
+// Dispatches across Linux, FreeBSD, macOS, Windows, and WASI at compile time.
 
 import std/algo as algo
 import std/collections/str_map as str_map
 import std/fs/path as path
 import std/mem as mem
+
+@target(os = .Linux)
 import std/os/linux as linux
+
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+
+@target(os = .MacOS)
+import std/os/macos as macos
+
+@target(os = .Windows)
+import std/os/windows as windows
+
 import std/traits as traits
 
 const INIT_PATH_CAP: usize = 4096usize
@@ -39,16 +51,58 @@ pub struct EnvMap {
 
 fn map_env_errno(code: i32) -> EnvError {
     let pos = if code < 0 { -code } else { code }
-    if pos == linux.ENOENT {
-        return EnvError.NotFound
+    match target.os {
+        .Linux => {
+            if pos == linux.ENOENT {
+                return EnvError.NotFound
+            }
+            if (pos == linux.EACCES) or (pos == linux.EPERM) {
+                return EnvError.PermissionDenied
+            }
+            if pos == linux.ENAMETOOLONG {
+                return EnvError.NameTooLong
+            }
+            EnvError.Other(pos)
+        }
+        .FreeBSD => {
+            if pos == freebsd.ENOENT {
+                return EnvError.NotFound
+            }
+            if (pos == freebsd.EACCES) or (pos == freebsd.EPERM) {
+                return EnvError.PermissionDenied
+            }
+            if pos == freebsd.ENAMETOOLONG {
+                return EnvError.NameTooLong
+            }
+            EnvError.Other(pos)
+        }
+        .MacOS => {
+            if pos == macos.ENOENT {
+                return EnvError.NotFound
+            }
+            if (pos == macos.EACCES) or (pos == macos.EPERM) {
+                return EnvError.PermissionDenied
+            }
+            if pos == macos.ENAMETOOLONG {
+                return EnvError.NameTooLong
+            }
+            EnvError.Other(pos)
+        }
+        .Windows => {
+            let wcode = u32.trunc(pos)
+            if (wcode == windows.ERROR_FILE_NOT_FOUND) or (wcode == windows.ERROR_PATH_NOT_FOUND) {
+                return EnvError.NotFound
+            }
+            if wcode == windows.ERROR_ACCESS_DENIED {
+                return EnvError.PermissionDenied
+            }
+            if wcode == windows.ERROR_INSUFFICIENT_BUFFER {
+                return EnvError.NameTooLong
+            }
+            EnvError.Other(pos)
+        }
+        .Wasi => EnvError.Other(pos),
     }
-    if (pos == linux.EACCES) or (pos == linux.EPERM) {
-        return EnvError.PermissionDenied
-    }
-    if pos == linux.ENAMETOOLONG {
-        return EnvError.NameTooLong
-    }
-    EnvError.Other(pos)
 }
 
 fn has_byte(s: Str, target: u8) -> bool {
@@ -121,12 +175,18 @@ impl traits.Debug for EnvError {
 
 // Returns the value of environment variable name, or None when absent.
 pub fn get(name: Str) -> Option[String] needs Alloc {
-    linux.read_env(name)
+    match target.os {
+        .Linux => linux.read_env(name),
+        .FreeBSD => freebsd.read_env(name),
+        .MacOS => macos.read_env(name),
+        .Windows => windows.read_env(name),
+        .Wasi => Option.[String].None,
+    }
 }
 
 // Returns true when environment variable name is defined.
 pub fn exists(name: Str) -> bool needs Alloc {
-    match linux.read_env(name) {
+    match get(name) {
         .Some(_) => true,
         .None => false,
     }
@@ -134,18 +194,38 @@ pub fn exists(name: Str) -> bool needs Alloc {
 
 // Returns the current working directory of the process.
 pub fn cwd() -> String needs Alloc fails i32 {
+    if target.os == .Windows {
+        let dir = windows.getcwd() catch |e| fail i32.trunc(e)
+        return move dir
+    }
+    if target.os == .Wasi {
+        fail 1
+    }
     var capacity: usize = INIT_PATH_CAP
     loop {
         var buf = Vec.[u8].new()
         Vec.resize(inout buf, capacity, 0u8)
         var s = Vec.as_mut_slice(inout buf)
-        let n = linux.getcwd(inout s)
+        let n = match target.os {
+            .Linux => linux.getcwd(inout s),
+            .FreeBSD => freebsd.getcwd(inout s),
+            .MacOS => macos.getcwd(inout s),
+            .Windows => -1i64,
+            .Wasi => -1i64,
+        }
         if n >= 0i64 {
             let got = usize.trunc(n)
             return String.from_str(Slice.sub(Vec.as_slice(buf), 0usize, got))
         }
         let code = i32.trunc(-n)
-        if (code == linux.ERANGE) and (capacity < MAX_PATH_CAP) {
+        let erange = match target.os {
+            .Linux => linux.ERANGE,
+            .FreeBSD => freebsd.ERANGE,
+            .MacOS => macos.ERANGE,
+            .Windows => 34,
+            .Wasi => 34,
+        }
+        if (code == erange) and (capacity < MAX_PATH_CAP) {
             capacity = capacity * 2usize
             continue
         }
@@ -155,32 +235,73 @@ pub fn cwd() -> String needs Alloc fails i32 {
 
 // Changes the current working directory and returns 0 or a negative error number.
 pub fn chdir(p: Str) -> i32 {
-    linux.chdir(p)
+    match target.os {
+        .Linux => linux.chdir(p),
+        .FreeBSD => freebsd.chdir(p),
+        .MacOS => macos.chdir(p),
+        .Windows => {
+            let rc = windows.chdir(p)
+            if rc == windows.ERROR_SUCCESS { 0 } else { -i32.trunc(rc) }
+        }
+        .Wasi => -1,
+    }
 }
 
-// Returns the canonical path of the running executable via /proc/self/exe.
+// Returns the canonical path of the running executable.
 pub fn exe_path() -> String needs Alloc fails i32 {
+    if target.os == .Windows {
+        let ep = windows.exe_path() catch |e| fail i32.trunc(e)
+        return move ep
+    }
+    if target.os == .Wasi {
+        fail 1
+    }
     var capacity: usize = INIT_PATH_CAP
     loop {
         var buf = Vec.[u8].new()
         Vec.resize(inout buf, capacity, 0u8)
         var s = Vec.as_mut_slice(inout buf)
-        let n = linux.readlink_self(inout s)
+        let n = match target.os {
+            .Linux => linux.readlink_self(inout s),
+            .FreeBSD => freebsd.read_exe_path(inout s),
+            .MacOS => macos.read_exe_path(inout s),
+            .Windows => -1i64,
+            .Wasi => -1i64,
+        }
         if n < 0i64 {
-            fail i32.trunc(-n)
+            let code = i32.trunc(-n)
+            let retry_code = match target.os {
+                .Linux => linux.ERANGE,
+                .FreeBSD => freebsd.ENOMEM,
+                .MacOS => macos.ERANGE,
+                .Windows => 34,
+                .Wasi => 34,
+            }
+            if (code == retry_code) and (capacity < MAX_PATH_CAP) {
+                capacity = capacity * 2usize
+                continue
+            }
+            fail code
         }
         let got = usize.trunc(n)
         if got < capacity {
             return String.from_str(Slice.sub(Vec.as_slice(buf), 0usize, got))
         }
         if capacity >= MAX_PATH_CAP {
-            fail linux.ENAMETOOLONG
+            let too_long = match target.os {
+                .Linux => linux.ENAMETOOLONG,
+                .FreeBSD => freebsd.ENAMETOOLONG,
+                .MacOS => macos.ENAMETOOLONG,
+                .Windows => 36,
+                .Wasi => 36,
+            }
+            fail too_long
         }
         capacity = capacity * 2usize
     }
 }
 
-// Splits a NUL-delimited /proc/self/cmdline byte buffer into argument strings.
+// Splits a NUL-delimited process command-line byte buffer into argument strings.
 pub fn parse_cmdline_bytes(raw: view [u8]) -> Vec[String] needs Alloc {
     var out = Vec.[String].new()
     let total = Slice.len(raw)
@@ -202,7 +323,7 @@ pub fn parse_cmdline_bytes(raw: view [u8]) -> Vec[String] needs Alloc {
     move out
 }
 
-// Splits a NUL-delimited /proc/self/environ byte buffer into key-value EnvVar entries.
+// Splits a NUL-delimited process environment byte buffer into key-value EnvVar entries.
 pub fn parse_environ_bytes(raw: view [u8]) -> Vec[EnvVar] needs Alloc {
     var out = Vec.[EnvVar].new()
     let total = Slice.len(raw)
@@ -241,22 +362,76 @@ pub fn parse_environ_bytes(raw: view [u8]) -> Vec[EnvVar] needs Alloc {
     move out
 }
 
-// Reads the process command-line arguments from /proc/self/cmdline without libc.
+// Reads the process command-line arguments.
 pub fn args() -> Vec[String] needs Alloc fails EnvError {
-    let (rc, raw) = linux.read_cmdline_raw()
-    if rc < 0 {
-        fail map_env_errno(rc)
+    match target.os {
+        .Linux => {
+            let (rc, raw) = linux.read_cmdline_raw()
+            if rc < 0 {
+                fail map_env_errno(rc)
+            }
+            parse_cmdline_bytes(Vec.as_slice(raw))
+        }
+        .FreeBSD => {
+            let (rc, raw) = freebsd.read_cmdline_raw()
+            if rc < 0 {
+                fail map_env_errno(rc)
+            }
+            parse_cmdline_bytes(Vec.as_slice(raw))
+        }
+        .MacOS => {
+            let (rc, raw) = macos.read_cmdline_raw()
+            if rc < 0 {
+                fail map_env_errno(rc)
+            }
+            parse_cmdline_bytes(Vec.as_slice(raw))
+        }
+        .Windows => windows.read_cmdline_args() catch |e| fail map_env_errno(i32.trunc(e)),
+        .Wasi => fail EnvError.Other(1),
     }
-    parse_cmdline_bytes(Vec.as_slice(raw))
 }
 
-// Reads all key-value environment variables from /proc/self/environ without libc.
+// Reads all key-value environment variables of the current process.
 pub fn vars() -> Vec[EnvVar] needs Alloc fails EnvError {
-    let (rc, raw) = linux.read_environ_checked()
-    if rc < 0 {
-        fail map_env_errno(rc)
+    match target.os {
+        .Linux => {
+            let (rc, raw) = linux.read_environ_checked()
+            if rc < 0 {
+                fail map_env_errno(rc)
+            }
+            parse_environ_bytes(Vec.as_slice(raw))
+        }
+        .FreeBSD => {
+            let (rc, raw) = freebsd.read_environ_checked()
+            if rc < 0 {
+                fail map_env_errno(rc)
+            }
+            parse_environ_bytes(Vec.as_slice(raw))
+        }
+        .MacOS => {
+            let (rc, raw) = macos.read_environ_checked()
+            if rc < 0 {
+                fail map_env_errno(rc)
+            }
+            parse_environ_bytes(Vec.as_slice(raw))
+        }
+        .Windows => {
+            let entries = windows.read_env_entries() catch |e| fail map_env_errno(i32.trunc(e))
+            let n = Vec.len(entries)
+            var out = Vec.[EnvVar].with_capacity(n)
+            for i in 0usize..n {
+                Vec.push(
+                    inout out,
+                    EnvVar.{
+                        key: String.from_str(String.as_str(entries[i].key)),
+                        value: String.from_str(String.as_str(entries[i].val)),
+                    },
+                )
+            }
+            move out
+        }
+        .Wasi => fail EnvError.Other(1),
     }
-    parse_environ_bytes(Vec.as_slice(raw))
 }
 
 // Returns the current working directory of the process with typed EnvError reporting.
@@ -275,34 +450,66 @@ pub fn set_current_dir(p: Str) fails EnvError {
     }
 }
 
-// Returns the canonical executable path via /proc/self/exe with typed EnvError reporting.
+// Returns the canonical executable path with typed EnvError reporting.
 pub fn current_exe() -> String needs Alloc fails EnvError {
     exe_path() catch |code| fail map_env_errno(code)
 }
 
-// Returns TMPDIR when set and non-empty, or "/tmp" as the POSIX fallback.
+// Returns the platform temporary directory (TEMP/TMP on Windows, TMPDIR or "/tmp" on POSIX).
 pub fn temp_dir() -> String needs Alloc {
+    if target.os == .Windows {
+        match get("TEMP") {
+            .Some(v) => {
+                if String.len(v) > 0usize {
+                    return move v
+                }
+            }
+            .None => {},
+        }
+        match get("TMP") {
+            .Some(v) => {
+                if String.len(v) > 0usize {
+                    return move v
+                }
+            }
+            .None => {},
+        }
+        return String.from_str("C:\\Windows\\Temp")
+    }
     match get("TMPDIR") {
         .Some(v) => if String.len(v) > 0usize { move v } else { String.from_str("/tmp") },
         .None => String.from_str("/tmp"),
     }
 }
 
-// Returns HOME when set and absolute, or None when unset or relative.
+// Returns the user home directory (USERPROFILE on Windows, absolute HOME on POSIX).
 pub fn home_dir() -> Option[String] needs Alloc {
-    match get("HOME") {
-        .Some(h) => {
-            if path.is_absolute(String.as_str(h)) {
-                return Option.[String].Some(move h)
+    if target.os == .Windows {
+        match get("USERPROFILE") {
+            .Some(h) => {
+                if String.len(h) > 0usize {
+                    return Option.[String].Some(move h)
+                }
+                Option.[String].None
             }
-            Option.[String].None
+            .None => Option.[String].None,
         }
-        .None => Option.[String].None,
+    } else {
+        match get("HOME") {
+            .Some(h) => {
+                if path.is_absolute(String.as_str(h)) {
+                    return Option.[String].Some(move h)
+                }
+                Option.[String].None
+            }
+            .None => Option.[String].None,
+        }
     }
 }
 
-// Splits a POSIX colon-separated path list into individual path entries.
+// Splits a platform path list into entries (';' on Windows, ':' on POSIX).
 pub fn split_paths(s: Str) -> Vec[String] needs Alloc {
+    let sep: u8 = if target.os == .Windows { ';' } else { ':' }
     var out = Vec.[String].new()
     let n = Slice.len(s)
     if n == 0usize {
@@ -310,7 +517,7 @@ pub fn split_paths(s: Str) -> Vec[String] needs Alloc {
     }
     var start: usize = 0usize
     for i in 0usize..n {
-        if s[i] == ':' {
+        if s[i] == sep {
             Vec.push(inout out, String.from_str(Slice.sub(s, start, i)))
             start = i + 1usize
         }
@@ -319,8 +526,10 @@ pub fn split_paths(s: Str) -> Vec[String] needs Alloc {
     move out
 }
 
-// Joins path entries with POSIX ':' separators, rejecting entries containing ':' or NUL.
+// Joins path entries with the platform separator (';' on Windows, ':' on POSIX), rejecting separator or NUL bytes.
 pub fn join_paths(paths: view [Str]) -> String needs Alloc fails EnvError {
+    let sep: u8 = if target.os == .Windows { ';' } else { ':' }
+    let sep_str = if target.os == .Windows { ";" } else { ":" }
     let count = Slice.len(paths)
     if count == 0usize {
         return String.new()
@@ -328,7 +537,7 @@ pub fn join_paths(paths: view [Str]) -> String needs Alloc fails EnvError {
     var total_cap: usize = count - 1usize
     for i in 0usize..count {
         let entry = paths[i]
-        if has_byte(entry, ':') or has_byte(entry, 0u8) {
+        if has_byte(entry, sep) or has_byte(entry, 0u8) {
             fail EnvError.InvalidValue
         }
         total_cap = total_cap + Slice.len(entry)
@@ -336,7 +545,7 @@ pub fn join_paths(paths: view [Str]) -> String needs Alloc fails EnvError {
     var out = String.with_capacity(total_cap)
     for i in 0usize..count {
         if i > 0usize {
-            String.push_str(inout out, ":")
+            String.push_str(inout out, sep_str)
         }
         String.push_str(inout out, paths[i])
     }
@@ -364,13 +573,46 @@ impl EnvMap {
         move map
     }
 
-    // Snapshots the current process environment from /proc/self/environ.
+    // Snapshots the current process environment.
     pub fn from_current() -> EnvMap needs Alloc fails EnvError {
-        let (rc, raw) = linux.read_environ_checked()
-        if rc < 0 {
-            fail map_env_errno(rc)
+        if target.os == .Windows {
+            let pairs = vars()?
+            var map = EnvMap.new()
+            let n = Vec.len(pairs)
+            for i in 0usize..n {
+                let k = String.as_str(pairs[i].key)
+                if !str_map.StrMap.contains(in map.entries, k) {
+                    let v = String.from_str(String.as_str(pairs[i].value))
+                    let _ = str_map.StrMap.insert(inout map.entries, k, move v)
+                }
+            }
+            return move map
         }
-        EnvMap.from_environ_bytes(Vec.as_slice(raw))
+        match target.os {
+            .Linux => {
+                let (rc, raw) = linux.read_environ_checked()
+                if rc < 0 {
+                    fail map_env_errno(rc)
+                }
+                EnvMap.from_environ_bytes(Vec.as_slice(raw))
+            }
+            .FreeBSD => {
+                let (rc, raw) = freebsd.read_environ_checked()
+                if rc < 0 {
+                    fail map_env_errno(rc)
+                }
+                EnvMap.from_environ_bytes(Vec.as_slice(raw))
+            }
+            .MacOS => {
+                let (rc, raw) = macos.read_environ_checked()
+                if rc < 0 {
+                    fail map_env_errno(rc)
+                }
+                EnvMap.from_environ_bytes(Vec.as_slice(raw))
+            }
+            .Windows => fail EnvError.Other(1),
+            .Wasi => fail EnvError.Other(1),
+        }
     }
 
     // Returns the number of variables stored in m.
@@ -473,22 +715,25 @@ test "env vars get exists cwd chdir and exe_path" {
         String.new()
     }
     assert(String.len(orig) > 0usize)
-    assert(String.as_str(orig)[0usize] == '/')
-
-    assert(chdir("/") == 0)
-    let at_root = cwd() catch |_| {
-        assert(false)
-        String.new()
+    if target.os != .Windows {
+        assert(String.as_str(orig)[0usize] == '/')
+        assert(chdir("/") == 0)
+        let at_root = cwd() catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(at_root) == "/")
+        assert(chdir(String.as_str(orig)) == 0)
     }
-    assert(String.as_str(at_root) == "/")
-    assert(chdir(String.as_str(orig)) == 0)
 
     let exe = exe_path() catch |_| {
         assert(false)
         String.new()
     }
     assert(String.len(exe) > 0usize)
-    assert(String.as_str(exe)[0usize] == '/')
+    if target.os != .Windows {
+        assert(String.as_str(exe)[0usize] == '/')
+    }
 }
 
 test "env args vars current_dir current_exe temp_dir home_dir split_paths join_paths and EnvMap" {
@@ -562,24 +807,45 @@ test "env args vars current_dir current_exe temp_dir home_dir split_paths join_p
 
     // split_paths and join_paths.
     assert(Vec.len(split_paths("")) == 0usize)
-    let sp = split_paths("/usr/bin::/bin")
-    assert(Vec.len(sp) == 3usize)
-    assert((String.as_str(sp[0usize]) == "/usr/bin") and (String.as_str(sp[1usize]) == "") and (String.as_str(sp[2usize]) == "/bin"))
+    if target.os == .Windows {
+        let sp = split_paths("C:\\bin;;D:\\bin")
+        assert(Vec.len(sp) == 3usize)
+        assert((String.as_str(sp[0usize]) == "C:\\bin") and (String.as_str(sp[1usize]) == "") and (String.as_str(sp[2usize]) == "D:\\bin"))
 
-    let jp_parts: [Str; 2] = ["/usr/bin", "/bin"]
-    let joined = join_paths(Slice.as_view(jp_parts)) catch |_| {
-        assert(false)
-        String.new()
+        let jp_parts: [Str; 2] = ["C:\\bin", "D:\\bin"]
+        let joined = join_paths(Slice.as_view(jp_parts)) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(joined) == "C:\\bin;D:\\bin")
+
+        let bad_jp: [Str; 1] = ["C:\\a;b"]
+        var saw_bad_jp = false
+        let _ = (join_paths(Slice.as_view(bad_jp)) catch |e| {
+            saw_bad_jp = EnvError.eq(e, EnvError.InvalidValue)
+            String.new()
+        })
+        assert(saw_bad_jp)
+    } else {
+        let sp = split_paths("/usr/bin::/bin")
+        assert(Vec.len(sp) == 3usize)
+        assert((String.as_str(sp[0usize]) == "/usr/bin") and (String.as_str(sp[1usize]) == "") and (String.as_str(sp[2usize]) == "/bin"))
+
+        let jp_parts: [Str; 2] = ["/usr/bin", "/bin"]
+        let joined = join_paths(Slice.as_view(jp_parts)) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(joined) == "/usr/bin:/bin")
+
+        let bad_jp: [Str; 1] = ["/a:b"]
+        var saw_bad_jp = false
+        let _ = (join_paths(Slice.as_view(bad_jp)) catch |e| {
+            saw_bad_jp = EnvError.eq(e, EnvError.InvalidValue)
+            String.new()
+        })
+        assert(saw_bad_jp)
     }
-    assert(String.as_str(joined) == "/usr/bin:/bin")
-
-    let bad_jp: [Str; 1] = ["/a:b"]
-    var saw_bad_jp = false
-    let _ = (join_paths(Slice.as_view(bad_jp)) catch |e| {
-        saw_bad_jp = EnvError.eq(e, EnvError.InvalidValue)
-        String.new()
-    })
-    assert(saw_bad_jp)
 
     // EnvMap snapshot preserves first-wins precedence on duplicate keys, plus set, get, remove, validation, and envp export.
     var em = EnvMap.from_environ_bytes(Vec.as_slice(raw_env))
@@ -665,13 +931,14 @@ test "env vars passes strict TestingAllocator leak checks" {
             false
         }
         assert(removed_ok)
-        let _ = split_paths("/a:/b:/c")
+        let expected_joined = if target.os == .Windows { "/a;/b" } else { "/a:/b" }
+        let _ = split_paths(expected_joined)
         let p_in: [Str; 2] = ["/a", "/b"]
         let joined = join_paths(Slice.as_view(p_in)) catch |_| {
             assert(false)
             String.new()
         }
-        assert(String.as_str(joined) == "/a:/b")
+        assert(String.as_str(joined) == expected_joined)
         let err_s = traits.to_display_string(EnvError.InvalidKey)
         assert(String.len(err_s) > 0usize)
     }

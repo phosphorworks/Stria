@@ -335,6 +335,22 @@ struct ProcessInfoBytes {
     bytes: [u8; 24],
 }
 
+// Win64 SYSTEM_INFO is 48 bytes aligned to 8 bytes (dwNumberOfProcessors u32 at offset 32).
+@flat @align(8)
+struct SystemInfoBytes {
+    bytes: [u8; 48],
+}
+
+@flat @align(4)
+struct FileTimeBytes {
+    bytes: [u8; 8],
+}
+
+@flat @align(2)
+struct WidePathBuf {
+    bytes: [u8; 8192],
+}
+
 // Raw Win32 kernel32.dll declarations.
 @extern("C", symbol = "GetLastError")
 fn win_get_last_error() -> u32 needs Ffi
@@ -510,6 +526,24 @@ fn win_free_environment_strings_w(env_block: CPtr[mut ()]) -> i32 needs Ffi
 
 @extern("C", symbol = "RtlMoveMemory")
 fn win_rtl_move_memory(dst: CPtr[mut ()], src: CPtr[()], length: usize) needs Ffi
+
+@extern("C", symbol = "GetSystemTimeAsFileTime")
+fn win_get_system_time_as_file_time(file_time: CPtr[mut ()]) needs Ffi
+
+@extern("C", symbol = "GetCurrentDirectoryW")
+fn win_get_current_directory_w(buf_len: u32, buf: CPtr[mut ()]) -> u32 needs Ffi
+
+@extern("C", symbol = "SetCurrentDirectoryW")
+fn win_set_current_directory_w(path: CPtr[()]) -> i32 needs Ffi
+
+@extern("C", symbol = "GetModuleFileNameW")
+fn win_get_module_file_name_w(module_handle: HANDLE, filename: CPtr[mut ()], size: u32) -> u32 needs Ffi
+
+@extern("C", symbol = "GetSystemInfo")
+fn win_get_system_info(sys_info: CPtr[mut ()]) needs Ffi
+
+@extern("C", symbol = "GetCommandLineW")
+fn win_get_command_line_w() -> CPtr[()] needs Ffi
 
 // Raw bcrypt.dll declaration.
 @extern("C", symbol = "BCryptGenRandom")
@@ -1169,6 +1203,376 @@ pub fn sleep_ms(ms: u32) {
     trust("Sleep suspends the calling thread") {
         win_sleep(ms)
     }
+}
+
+// Returns a monotonic timestamp in nanoseconds via QueryPerformanceCounter.
+pub fn clock_monotonic_ns() -> i64 {
+    let (rc_c, ticks) = query_performance_counter()
+    let (rc_f, freq) = query_performance_frequency()
+    if (rc_c != ERROR_SUCCESS) or (rc_f != ERROR_SUCCESS) or (freq <= 0i64) {
+        return 0i64
+    }
+    qpc_delta_ns(ticks, freq)
+}
+
+// Returns wall-clock nanoseconds since the Unix epoch via GetSystemTimeAsFileTime.
+pub fn clock_realtime_ns() -> i64 {
+    var ft = FileTimeBytes.{ ..zeroed }
+    let ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout ft.bytes))))
+    trust("ft is an 8-byte, 4-byte aligned FILETIME output buffer") {
+        win_get_system_time_as_file_time(ptr)
+    }
+    let v = Slice.as_view(ft.bytes)
+    let ticks_100ns = filetime_to_u64(FileTime.{
+        dw_low_date_time: read_le_u32(v, 0usize),
+        dw_high_date_time: read_le_u32(v, 4usize),
+    })
+    let unix_epoch_100ns: u64 = 116_444_736_000_000_000u64
+    if ticks_100ns <= unix_epoch_100ns {
+        return 0i64
+    }
+    let since_unix_100ns = ticks_100ns - unix_epoch_100ns
+    let max_safe_100ns: u64 = 92_233_720_368_547_758u64
+    if since_unix_100ns >= max_safe_100ns {
+        return 0x7FFF_FFFF_FFFF_FFFFi64
+    }
+    bitcast.[i64](since_unix_100ns * 100u64)
+}
+
+// Suspends the current thread for at least ns nanoseconds via Win32 Sleep.
+pub fn sleep_ns(ns: i64) {
+    if ns <= 0i64 {
+        return
+    }
+    let ns_u = u64.trunc(ns)
+    var rem_ms = (ns_u / 1_000_000u64) + (if (ns_u % 1_000_000u64) > 0u64 { 1u64 } else { 0u64 })
+    let max_step: u64 = 0x7FFF_FFFFu64
+    loop {
+        if rem_ms == 0u64 {
+            break
+        }
+        let step = if rem_ms > max_step { max_step } else { rem_ms }
+        sleep_ms(u32.trunc(step))
+        rem_ms = rem_ms - step
+    }
+}
+
+// Returns the current working directory as UTF-8 via GetCurrentDirectoryW.
+pub fn getcwd() -> String needs Alloc fails u32 {
+    let needed = trust("GetCurrentDirectoryW(0, NULL) queries the required UTF-16 buffer length") {
+        win_get_current_directory_w(0u32, CPtr.null_mut.[()]())
+    }
+    if needed == 0u32 {
+        fail get_last_error()
+    }
+    let cap_units = usize.from(needed)
+    var raw = Vec.[u8].new()
+    Vec.resize(inout raw, (cap_units * 2usize) + 2usize, 0u8)
+    let base_addr = u64.trunc(Sys.mut_slice_ptr(Vec.as_mut_slice(inout raw)))
+    let pad = usize.trunc(base_addr & 1u64)
+    let ptr = CPtr.from_addr_mut.[()](base_addr +% u64.from(pad))
+    let written = trust("aligned raw slice holds cap_units UTF-16 code units for GetCurrentDirectoryW") {
+        win_get_current_directory_w(needed, ptr)
+    }
+    if (written == 0u32) or (written >= needed) {
+        let code = get_last_error()
+        fail if code != ERROR_SUCCESS { code } else { ERROR_INSUFFICIENT_BUFFER }
+    }
+    let byte_len = usize.from(written) * 2usize
+    wide_le_to_utf8(Slice.sub(Vec.as_slice(raw), pad, pad + byte_len)) catch |_| {
+        fail ERROR_INVALID_PARAMETER
+    }
+}
+
+fn encode_utf8_to_wide_le_stack(s: Str, inout dst: WidePathBuf) -> u32 {
+    let n = Slice.len(s)
+    var i: usize = 0usize
+    var out_units: usize = 0usize
+    let max_units: usize = 4095usize
+    loop {
+        if i >= n {
+            break
+        }
+        let b0 = s[i]
+        if b0 == 0u8 {
+            return ERROR_INVALID_PARAMETER
+        }
+        var cp: u32 = 0u32
+        if b0 < 0x80u8 {
+            cp = u32.from(b0)
+            i = i + 1usize
+        } else if (b0 & 0xE0u8) == 0xC0u8 {
+            if (i + 1usize) >= n {
+                return ERROR_INVALID_PARAMETER
+            }
+            let b1 = s[i + 1usize]
+            if (b1 & 0xC0u8) != 0x80u8 {
+                return ERROR_INVALID_PARAMETER
+            }
+            cp = (u32.from(b0 & 0x1Fu8) << 6u32) | u32.from(b1 & 0x3Fu8)
+            if cp < 0x80u32 {
+                return ERROR_INVALID_PARAMETER
+            }
+            i = i + 2usize
+        } else if (b0 & 0xF0u8) == 0xE0u8 {
+            if (i + 2usize) >= n {
+                return ERROR_INVALID_PARAMETER
+            }
+            let b1 = s[i + 1usize]
+            let b2 = s[i + 2usize]
+            if ((b1 & 0xC0u8) != 0x80u8) or ((b2 & 0xC0u8) != 0x80u8) {
+                return ERROR_INVALID_PARAMETER
+            }
+            cp = (u32.from(b0 & 0x0Fu8) << 12u32) | (u32.from(b1 & 0x3Fu8) << 6u32) | u32.from(b2 & 0x3Fu8)
+            if (cp < 0x800u32) or ((cp >= 0xD800u32) and (cp <= 0xDFFFu32)) {
+                return ERROR_INVALID_PARAMETER
+            }
+            i = i + 3usize
+        } else if (b0 & 0xF8u8) == 0xF0u8 {
+            if (i + 3usize) >= n {
+                return ERROR_INVALID_PARAMETER
+            }
+            let b1 = s[i + 1usize]
+            let b2 = s[i + 2usize]
+            let b3 = s[i + 3usize]
+            if ((b1 & 0xC0u8) != 0x80u8) or ((b2 & 0xC0u8) != 0x80u8) or ((b3 & 0xC0u8) != 0x80u8) {
+                return ERROR_INVALID_PARAMETER
+            }
+            cp = (u32.from(b0 & 0x07u8) << 18u32) | (u32.from(b1 & 0x3Fu8) << 12u32) |
+            (u32.from(b2 & 0x3Fu8) << 6u32) | u32.from(b3 & 0x3Fu8)
+            if (cp < 0x10000u32) or (cp > 0x10FFFFu32) {
+                return ERROR_INVALID_PARAMETER
+            }
+            i = i + 4usize
+        } else {
+            return ERROR_INVALID_PARAMETER
+        }
+        if cp <= 0xFFFFu32 {
+            if out_units >= max_units {
+                return ERROR_INSUFFICIENT_BUFFER
+            }
+            dst.bytes[out_units * 2usize] = u8.trunc(cp & 0xFFu32)
+            dst.bytes[(out_units * 2usize) + 1usize] = u8.trunc((cp >> 8u32) & 0xFFu32)
+            out_units = out_units + 1usize
+        } else {
+            if (out_units + 1usize) >= max_units {
+                return ERROR_INSUFFICIENT_BUFFER
+            }
+            let adj = cp - 0x10000u32
+            let hi = 0xD800u32 + (adj >> 10u32)
+            let lo = 0xDC00u32 + (adj & 0x3FFu32)
+            dst.bytes[out_units * 2usize] = u8.trunc(hi & 0xFFu32)
+            dst.bytes[(out_units * 2usize) + 1usize] = u8.trunc((hi >> 8u32) & 0xFFu32)
+            dst.bytes[(out_units + 1usize) * 2usize] = u8.trunc(lo & 0xFFu32)
+            dst.bytes[((out_units + 1usize) * 2usize) + 1usize] = u8.trunc((lo >> 8u32) & 0xFFu32)
+            out_units = out_units + 2usize
+        }
+    }
+    dst.bytes[out_units * 2usize] = 0u8
+    dst.bytes[(out_units * 2usize) + 1usize] = 0u8
+    ERROR_SUCCESS
+}
+
+// Changes the current working directory via SetCurrentDirectoryW and returns ERROR_SUCCESS or Win32 error.
+pub fn chdir(path: Str) -> u32 {
+    var wide = WidePathBuf.{ ..zeroed }
+    let enc = encode_utf8_to_wide_le_stack(path, inout wide)
+    if enc != ERROR_SUCCESS {
+        return enc
+    }
+    let ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(wide.bytes))))
+    let ok = trust("wide holds a NUL-terminated UTF-16 path for SetCurrentDirectoryW") {
+        win_set_current_directory_w(ptr)
+    }
+    if ok == 0 {
+        return get_last_error()
+    }
+    ERROR_SUCCESS
+}
+
+// Returns the running executable path as UTF-8 via GetModuleFileNameW.
+pub fn exe_path() -> String needs Alloc fails u32 {
+    var cap_units: usize = 512usize
+    loop {
+        var raw = Vec.[u8].new()
+        Vec.resize(inout raw, (cap_units * 2usize) + 2usize, 0u8)
+        let base_addr = u64.trunc(Sys.mut_slice_ptr(Vec.as_mut_slice(inout raw)))
+        let pad = usize.trunc(base_addr & 1u64)
+        let ptr = CPtr.from_addr_mut.[()](base_addr +% u64.from(pad))
+        let written = trust("aligned raw slice holds cap_units UTF-16 code units for GetModuleFileNameW") {
+            win_get_module_file_name_w(0usize, ptr, u32.trunc(cap_units))
+        }
+        if written == 0u32 {
+            fail get_last_error()
+        }
+        if usize.from(written) < cap_units {
+            let byte_len = usize.from(written) * 2usize
+            return wide_le_to_utf8(Slice.sub(Vec.as_slice(raw), pad, pad + byte_len)) catch |_| {
+                fail ERROR_INVALID_PARAMETER
+            }
+        }
+        if cap_units >= 32768usize {
+            fail ERROR_INSUFFICIENT_BUFFER
+        }
+        cap_units = cap_units * 2usize
+    }
+}
+
+// Queries the logical CPU count via GetSystemInfo, returning at least 1.
+pub fn logical_cores() -> u32 {
+    var info = SystemInfoBytes.{ ..zeroed }
+    let ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout info.bytes))))
+    trust("info is a 48-byte, 8-byte aligned Win64 SYSTEM_INFO output buffer") {
+        win_get_system_info(ptr)
+    }
+    let n = read_le_u32(Slice.as_view(info.bytes), 32usize)
+    if n == 0u32 { 1u32 } else { n }
+}
+
+// Parses a Windows command-line UTF-16 slice according to Win32 CommandLineToArgvW rules.
+pub fn parse_windows_cmdline(units: view [u16]) -> Vec[String] needs Alloc {
+    var out = Vec.[String].new()
+    let n = Slice.len(units)
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        let u = units[i]
+        if (u != 0x20u16) and (u != 0x09u16) {
+            break
+        }
+        i = i + 1usize
+    }
+    if i >= n {
+        return move out
+    }
+    // Parse argv[0] using Win32 executable quoting rules (quotes toggle, no backslash escaping).
+    var arg0 = Vec.[u16].new()
+    var in_q0 = false
+    loop {
+        if i >= n {
+            break
+        }
+        let u = units[i]
+        if u == 0x22u16 {
+            in_q0 = !in_q0
+            i = i + 1usize
+        } else if (!in_q0) and ((u == 0x20u16) or (u == 0x09u16)) {
+            break
+        } else {
+            Vec.push(inout arg0, u)
+            i = i + 1usize
+        }
+    }
+    Vec.push(inout out, wide_to_utf8_lossy(Vec.as_slice(arg0)))
+    // Parse remaining arguments with backslash-quote escaping rules.
+    loop {
+        loop {
+            if i >= n {
+                break
+            }
+            let u = units[i]
+            if (u != 0x20u16) and (u != 0x09u16) {
+                break
+            }
+            i = i + 1usize
+        }
+        if i >= n {
+            break
+        }
+        var cur = Vec.[u16].new()
+        var in_quotes = false
+        loop {
+            if i >= n {
+                break
+            }
+            let u = units[i]
+            if (!in_quotes) and ((u == 0x20u16) or (u == 0x09u16)) {
+                break
+            }
+            if u == 0x5Cu16 {
+                var bs: usize = 0usize
+                loop {
+                    if (i >= n) or (units[i] != 0x5Cu16) {
+                        break
+                    }
+                    bs = bs + 1usize
+                    i = i + 1usize
+                }
+                if (i < n) and (units[i] == 0x22u16) {
+                    let half = bs / 2usize
+                    for _ in 0usize..half {
+                        Vec.push(inout cur, 0x5Cu16)
+                    }
+                    if (bs % 2usize) != 0usize {
+                        Vec.push(inout cur, 0x22u16)
+                        i = i + 1usize
+                    } else {
+                        if in_quotes and ((i + 1usize) < n) and (units[i + 1usize] == 0x22u16) {
+                            Vec.push(inout cur, 0x22u16)
+                            i = i + 2usize
+                        } else {
+                            in_quotes = !in_quotes
+                            i = i + 1usize
+                        }
+                    }
+                } else {
+                    for _ in 0usize..bs {
+                        Vec.push(inout cur, 0x5Cu16)
+                    }
+                }
+            } else if u == 0x22u16 {
+                if in_quotes and ((i + 1usize) < n) and (units[i + 1usize] == 0x22u16) {
+                    Vec.push(inout cur, 0x22u16)
+                    i = i + 2usize
+                } else {
+                    in_quotes = !in_quotes
+                    i = i + 1usize
+                }
+            } else {
+                Vec.push(inout cur, u)
+                i = i + 1usize
+            }
+        }
+        Vec.push(inout out, wide_to_utf8_lossy(Vec.as_slice(cur)))
+    }
+    move out
+}
+
+// Reads and parses the current Windows process command-line arguments via GetCommandLineW.
+pub fn read_cmdline_args() -> Vec[String] needs Alloc fails u32 {
+    let p = trust("GetCommandLineW returns a NUL-terminated UTF-16 command line string") {
+        win_get_command_line_w()
+    }
+    if CPtr.is_null(p) {
+        fail ERROR_INVALID_PARAMETER
+    }
+    let addr = CPtr.to_addr(p)
+    let max_units: usize = 65536usize
+    var units = Vec.[u16].new()
+    var ubuf = WideUnitBuf.{ ..zeroed }
+    let dst_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout ubuf.bytes))))
+    var off: usize = 0usize
+    loop {
+        if off >= max_units {
+            break
+        }
+        let src_addr = addr +% u64.from(off * 2usize)
+        if (src_addr < addr) or ((src_addr +% 1u64) < src_addr) {
+            break
+        }
+        trust("RtlMoveMemory copies one UTF-16 code unit from GetCommandLineW into ubuf") {
+            win_rtl_move_memory(dst_ptr, CPtr.from_addr.[()](src_addr), 2usize)
+        }
+        let u = read_le_u16(Slice.as_view(ubuf.bytes), 0usize)
+        if u == 0u16 {
+            break
+        }
+        Vec.push(inout units, u)
+        off = off + 1usize
+    }
+    parse_windows_cmdline(Vec.as_slice(units))
 }
 
 // Returns the calling process identifier.
@@ -2030,6 +2434,43 @@ fn read_parent_env_entries() -> Vec[ConPtyEnvVar] needs Alloc fails u32 {
         win_free_environment_strings_w(p)
     }
     parse_windows_env_block(Vec.as_slice(units))
+}
+
+// Returns all inherited environment variable entries for the current Windows process.
+pub fn read_env_entries() -> Vec[ConPtyEnvVar] needs Alloc fails u32 {
+    read_parent_env_entries()?
+}
+
+fn ascii_eq_ignore_case(a: Str, b: Str) -> bool {
+    let n = Slice.len(a)
+    if n != Slice.len(b) {
+        return false
+    }
+    for i in 0usize..n {
+        let ca = if (a[i] >= 'A') and (a[i] <= 'Z') { a[i] + 32u8 } else { a[i] }
+        let cb = if (b[i] >= 'A') and (b[i] <= 'Z') { b[i] + 32u8 } else { b[i] }
+        if ca != cb {
+            return false
+        }
+    }
+    true
+}
+
+// Looks up environment variable name case-insensitively in the Windows process environment.
+pub fn read_env(name: Str) -> Option[String] needs Alloc {
+    if Slice.len(name) == 0usize {
+        return Option.[String].None
+    }
+    let entries = read_parent_env_entries() catch |_| {
+        return Option.[String].None
+    }
+    let n = Vec.len(entries)
+    for i in 0usize..n {
+        if ascii_eq_ignore_case(String.as_str(entries[i].key), name) {
+            return Option.[String].Some(String.from_str(String.as_str(entries[i].val)))
+        }
+    }
+    Option.[String].None
 }
 
 impl ConPtySpawnOptions {

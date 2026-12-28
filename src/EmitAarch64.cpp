@@ -1797,6 +1797,13 @@ private:
             return emitCall(id, ty);
         case NodeKind::FieldExpr:
             return emitField(id, ty);
+        case NodeKind::DotVariantExpr:
+            if (m_sema.nodeTargetKinds[id] == TargetKind::EnumVariant) {
+                m_cb.movImm64(kX0, m_sema.nodeTargets[id]);
+                return true;
+            }
+            fail(m_ast.spans[id], "unsupported dot-variant expression in AArch64 lowering");
+            return false;
         case NodeKind::IndexExpr:
             return emitIndex(id, ty);
         case NodeKind::StructLitExpr:
@@ -2837,6 +2844,10 @@ private:
 
     bool emitField(NodeId id, TypeId ty)
     {
+        if (m_sema.nodeTargetKinds[id] == TargetKind::EnumVariant) {
+            m_cb.movImm64(kX0, m_sema.nodeTargets[id]);
+            return true;
+        }
         const NodeId base = m_ast.a[id];
         if (m_sema.nodeTargetKinds[id] == TargetKind::SimdLane) {
             const uint8_t lane = static_cast<uint8_t>(m_sema.nodeTargets[id]);

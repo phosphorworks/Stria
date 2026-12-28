@@ -12,6 +12,7 @@ import parser
 import source
 import std/text/str as tstr
 import sys/os as os
+import target_info
 import token
 
 pub struct LintEdit {
@@ -356,7 +357,7 @@ fn sort_diags(inout diags: Vec[LintDiag]) needs Alloc {
     diags = move sorted
 }
 
-fn run_single_lint_pass(file_path: Str, content: Str, inout out: Vec[LintDiag]) -> bool needs Alloc {
+fn run_single_lint_pass(file_path: Str, content: Str, active_target: target_info.TargetInfo, inout out: Vec[LintDiag]) -> bool needs Alloc {
     Vec.clear(inout out)
     var sm = source.new()
     var strings = intern.new()
@@ -477,6 +478,10 @@ fn run_single_lint_pass(file_path: Str, content: Str, inout out: Vec[LintDiag]) 
             let decl = pool.lists[lidx]
             let didx = usize.from(decl)
             if (decl == ast.INVALID_NODE) or (didx >= Vec.len(pool.kinds)) or (pool.kinds[didx] != ast.NODE_IMPORT_DECL) {
+                continue
+            }
+            var dummy_diags = diag.new()
+            if !target_info.eval_decl_target_attrs(pool, strings, decl, active_target, false, inout dummy_diags) {
                 continue
             }
             let name_sym = pool.names[didx]
@@ -923,14 +928,19 @@ fn apply_selected_edits(
     next_buf
 }
 
-pub fn lint_stria_source(file_path: Str, content: Str, apply_fixes: bool) -> LintFileResult needs Alloc {
+pub fn lint_stria_source_for_target(
+    file_path: Str,
+    content: Str,
+    apply_fixes: bool,
+    active_target: target_info.TargetInfo,
+) -> LintFileResult needs Alloc {
     var updated = String.from_str(content)
     var content_changed = false
     var fixed_count: u32 = 0u32
 
     if !apply_fixes {
         var pass_diags = Vec.[LintDiag].new()
-        let has_syn = run_single_lint_pass(file_path, content, inout pass_diags)
+        let has_syn = run_single_lint_pass(file_path, content, active_target, inout pass_diags)
         return LintFileResult.{
             diagnostics: move pass_diags,
             updated_content: move updated,
@@ -942,7 +952,7 @@ pub fn lint_stria_source(file_path: Str, content: Str, apply_fixes: bool) -> Lin
 
     for pass_idx in 0u32..4u32 {
         var pass_diags = Vec.[LintDiag].new()
-        let has_syn = run_single_lint_pass(file_path, String.as_str(updated), inout pass_diags)
+        let has_syn = run_single_lint_pass(file_path, String.as_str(updated), active_target, inout pass_diags)
         if has_syn {
             if pass_idx == 0u32 {
                 content_changed = false
@@ -1010,7 +1020,7 @@ pub fn lint_stria_source(file_path: Str, content: Str, apply_fixes: bool) -> Lin
     }
 
     var final_diags = Vec.[LintDiag].new()
-    let final_syn = run_single_lint_pass(file_path, String.as_str(updated), inout final_diags)
+    let final_syn = run_single_lint_pass(file_path, String.as_str(updated), active_target, inout final_diags)
     LintFileResult.{
         diagnostics: move final_diags,
         updated_content: move updated,
@@ -1018,6 +1028,10 @@ pub fn lint_stria_source(file_path: Str, content: Str, apply_fixes: bool) -> Lin
         has_syntax_errors: final_syn,
         fixed_count: fixed_count,
     }
+}
+
+pub fn lint_stria_source(file_path: Str, content: Str, apply_fixes: bool) -> LintFileResult needs Alloc {
+    lint_stria_source_for_target(file_path, content, apply_fixes, target_info.host_target_info())
 }
 
 pub fn render_lint_human(in diags: Vec[LintDiag], dry_run: bool) -> String needs Alloc {
@@ -1088,21 +1102,50 @@ pub fn run_lint(args: view [Str]) -> i32 needs Alloc {
     var fix_mode = false
     var dry_run = false
     var json_mode = false
+    var lint_target = target_info.host_target_info()
     var inputs = Vec.[String].new()
-    for i in 2usize..argc {
+    var i: usize = 2usize
+    loop {
+        if i >= argc { break }
         let arg = args[i]
         if arg == "--fix" {
             fix_mode = true
+            i = i + 1usize
         } else if arg == "--dry-run" {
             dry_run = true
+            i = i + 1usize
         } else if arg == "--json" {
             json_mode = true
+            i = i + 1usize
+        } else if arg == "--target" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria lint: missing value for '--target'\n")
+                return 1
+            }
+            let parsed = target_info.parse_target_triple(args[i + 1usize])
+            if !parsed.ok {
+                let msg = String.fmt("stria lint: {}\n", String.as_str(parsed.error))
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+            lint_target = parsed.info
+            i = i + 2usize
+        } else if (Slice.len(arg) >= 9usize) and (Slice.sub(arg, 0usize, 9usize) == "--target=") {
+            let parsed = target_info.parse_target_triple(Slice.sub(arg, 9usize, Slice.len(arg)))
+            if !parsed.ok {
+                let msg = String.fmt("stria lint: {}\n", String.as_str(parsed.error))
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+            lint_target = parsed.info
+            i = i + 1usize
         } else if (Slice.len(arg) > 0usize) and (arg[0usize] == '-') {
             let msg = String.fmt("stria lint: unknown flag '{}'\n", arg)
             let _ = os.write_stderr(String.as_str(msg))
             return 1
         } else {
             Vec.push(inout inputs, String.from_str(arg))
+            i = i + 1usize
         }
     }
     if Vec.len(inputs) == 0usize {
@@ -1133,7 +1176,7 @@ pub fn run_lint(args: view [Str]) -> i32 needs Alloc {
                 return 1
             }
         }
-        let res = lint_stria_source(file, String.as_str(original), apply_fixes)
+        let res = lint_stria_source_for_target(file, String.as_str(original), apply_fixes, lint_target)
         if apply_fixes and (!res.has_syntax_errors) and res.content_changed {
             if !os.write_file_atomic(file, String.as_str(res.updated_content)) {
                 let msg = String.fmt("stria lint: failed to write '{}'\n", file)
@@ -1178,7 +1221,7 @@ pub fn run_lint(args: view [Str]) -> i32 needs Alloc {
 
 test "lint detects all 5 rules renders json and safely autofixes preserving literals" {
     let dirty =
-        "module lint_case\n\nimport std/core\nimport std/core\n\nfn check_flags(a: bool, b: bool) -> i32 {   \n\tlet literal_tab = \"a\tb\"\n    let _ = literal_tab\n    if a == true {\n        let _ = 1\n    } else {}\n    if (a and b) == false {\n        return 1\n    }\n    if false == b {\n        return 2\n    }\n    0\n}\n"
+    "module lint_case\n\nimport std/core\nimport std/core\n\nfn check_flags(a: bool, b: bool) -> i32 {   \n\tlet literal_tab = \"a\tb\"\n    let _ = literal_tab\n    if a == true {\n        let _ = 1\n    } else {}\n    if (a and b) == false {\n        return 1\n    }\n    if false == b {\n        return 2\n    }\n    0\n}\n"
 
     let dry = lint_stria_source("lint_case.stria", dirty, false)
     assert(!dry.has_syntax_errors)
@@ -1205,7 +1248,7 @@ test "lint detects all 5 rules renders json and safely autofixes preserving lite
 
 test "lint balances parens with comments and refuses syntax-broken files" {
     let paren_src =
-        "module paren_cases\nfn f(a: bool, b: bool) -> i32 {\n    if ((a) and b) == false {\n        return 1\n    }\n    if false == ((a) and b) {\n        return 2\n    }\n    if a {\n        return 3\n    } else { // keep comment\n    }\n    0\n}\n"
+    "module paren_cases\nfn f(a: bool, b: bool) -> i32 {\n    if ((a) and b) == false {\n        return 1\n    }\n    if false == ((a) and b) {\n        return 2\n    }\n    if a {\n        return 3\n    } else { // keep comment\n    }\n    0\n}\n"
     let res = lint_stria_source("paren_cases.stria", paren_src, true)
     assert(!res.has_syntax_errors)
     assert(Vec.len(res.diagnostics) == 0usize)

@@ -633,6 +633,9 @@ bool programHasExternalFfi(const Program& program, const AstPool& ast, const Str
             if (decl == kInvalidNode || decl >= ast.kinds.size()) {
                 continue;
             }
+            if (!evalDeclTargetAttrs(ast, strings, decl, program.target, nullptr)) {
+                continue;
+            }
             const NodeKind kind = ast.kinds[decl];
             if (kind == NodeKind::CImportDecl || kind == NodeKind::CppImportDecl || kind == NodeKind::OverlayDecl) {
                 return true;

@@ -3280,6 +3280,9 @@ QueryResult queryHeader(const HeaderQueryOptions& opts)
                     || (opts.lang == CIndexLang::Cpp && nk != NodeKind::CppImportDecl)) {
                     continue;
                 }
+                if (!evalDeclTargetAttrs(ast, strings, decl, program.target, nullptr)) {
+                    continue;
+                }
                 std::string hdrName;
                 if (ast.names[decl] == kInvalidSym || !unquoteSimpleString(strings.view(ast.names[decl]), hdrName)
                     || hdrName.empty()) {

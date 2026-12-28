@@ -1551,6 +1551,13 @@ private:
             return emitCall(id, ty);
         case NodeKind::FieldExpr:
             return emitField(id, ty);
+        case NodeKind::DotVariantExpr:
+            if (m_sema.nodeTargetKinds[id] == TargetKind::EnumVariant) {
+                m_cb.movRI32(kRax, m_sema.nodeTargets[id]);
+                return true;
+            }
+            fail(m_ast.spans[id], "unsupported dot-variant expression in x86-64 lowering");
+            return false;
         case NodeKind::IndexExpr:
             return emitIndex(id, ty);
         case NodeKind::StructLitExpr:
@@ -2523,6 +2530,10 @@ private:
 
     bool emitField(NodeId id, TypeId ty)
     {
+        if (m_sema.nodeTargetKinds[id] == TargetKind::EnumVariant) {
+            m_cb.movRI32(kRax, m_sema.nodeTargets[id]);
+            return true;
+        }
         if (!emitPlaceAddr(id, kR10)) {
             return false;
         }
@@ -2626,10 +2637,11 @@ std::expected<NativeTarget, std::string> parseNativeTarget(std::string_view name
     if (name == "aarch64-freebsd-elf") {
         return NativeTarget::Aarch64FreeBsdElf;
     }
-    if (name == "wasm32") {
+    if (name == "wasm32" || name == "wasm32-unknown-unknown" || name == "wasm32-wasi" || name == "wasm32-wasip1"
+        || name == "wasm32-wasip2") {
         return NativeTarget::Wasm32;
     }
-    if (name == "wasm64") {
+    if (name == "wasm64" || name == "wasm64-unknown-unknown" || name == "wasm64-wasi") {
         return NativeTarget::Wasm64;
     }
     if (name == "x86_64-windows-pe") {
@@ -2675,6 +2687,32 @@ std::string_view nativeTargetName(NativeTarget target)
         return "x86_64-macos-macho";
     }
     return "unknown";
+}
+
+TargetInfo nativeTargetInfo(NativeTarget target)
+{
+    switch (target) {
+    case NativeTarget::X86_64LinuxElf:
+        return TargetInfo{TargetOs::Linux, TargetArch::X86_64};
+    case NativeTarget::Aarch64LinuxElf:
+        return TargetInfo{TargetOs::Linux, TargetArch::Aarch64};
+    case NativeTarget::X86_64FreeBsdElf:
+        return TargetInfo{TargetOs::FreeBSD, TargetArch::X86_64};
+    case NativeTarget::Aarch64FreeBsdElf:
+        return TargetInfo{TargetOs::FreeBSD, TargetArch::Aarch64};
+    case NativeTarget::Wasm32:
+        return TargetInfo{TargetOs::Wasi, TargetArch::Wasm32};
+    case NativeTarget::Wasm64:
+        return TargetInfo{TargetOs::Wasi, TargetArch::Wasm64};
+    case NativeTarget::X86_64WindowsPe:
+    case NativeTarget::X86_64WindowsCoff:
+        return TargetInfo{TargetOs::Windows, TargetArch::X86_64};
+    case NativeTarget::Aarch64MacosMacho:
+        return TargetInfo{TargetOs::MacOS, TargetArch::Aarch64};
+    case NativeTarget::X86_64MacosMacho:
+        return TargetInfo{TargetOs::MacOS, TargetArch::X86_64};
+    }
+    return hostTargetInfo();
 }
 
 bool isExecutableOutput(NativeTarget target, bool emitObj)

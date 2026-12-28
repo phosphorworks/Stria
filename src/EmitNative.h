@@ -37,6 +37,7 @@ struct NativeEmitOptions
 
 std::expected<NativeTarget, std::string> parseNativeTarget(std::string_view name);
 std::string_view nativeTargetName(NativeTarget target);
+TargetInfo nativeTargetInfo(NativeTarget target);
 bool isExecutableOutput(NativeTarget target, bool emitObj);
 
 std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool& ast, const StringPool& strings,

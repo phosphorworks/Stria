@@ -443,7 +443,7 @@ private:
         return m_strings.intern(full);
     }
 
-    NodeId parseImportDecl()
+    NodeId parseImportDecl(NodeList attrs = NodeList{0, 0})
     {
         const Span start = curSpan();
         const TokenKind kw = peek();
@@ -467,7 +467,7 @@ private:
                 alias = expectIdent("after 'as'");
             }
         }
-        return m_ast.add(nk, mergeSpans(start, prevSpan()), target, 0, alias);
+        return m_ast.add(nk, mergeSpans(start, prevSpan()), target, 0, alias, 0, attrs.start, attrs.count);
     }
 
     void parseAttrsIntoScratch()
@@ -516,7 +516,6 @@ private:
         ScratchFrame declFrame(m_scratch);
         parseAttrsIntoScratch();
         const size_t attrEnd = m_scratch.size();
-        const bool hasAttrs = attrEnd > declFrame.mark;
 
         uint32_t flagBits = 0;
         if (match(TokenKind::KwPub)) {
@@ -530,18 +529,36 @@ private:
             advance();
         }
 
+        if (check(TokenKind::KwImport) || check(TokenKind::KwCImport) || check(TokenKind::KwCppImport)) {
+            if ((flagBits & kFlagPub) != 0) {
+                errorHere("E_PARSE_UNEXPECTED_ATTR", "'import' declaration cannot be 'pub'");
+            }
+            const NodeList attrs = flushScratch(declFrame.mark);
+            return parseImportDecl(attrs);
+        }
+
         if (checkIdentText("static_assert") && checkNext(TokenKind::LParen)) {
-            if (hasAttrs || (flagBits & kFlagPub) != 0) {
+            bool hasNonTargetAttr = false;
+            for (size_t ai = declFrame.mark; ai < attrEnd; ++ai) {
+                const NodeId attrNode = m_scratch[ai];
+                if (m_ast.kinds[attrNode] != NodeKind::Attr || m_ast.names[attrNode] == kInvalidSym
+                    || m_strings.view(m_ast.names[attrNode]) != "target") {
+                    hasNonTargetAttr = true;
+                    break;
+                }
+            }
+            if (hasNonTargetAttr || (flagBits & kFlagPub) != 0) {
                 errorHere("E_PARSE_UNEXPECTED_ATTR", "'static_assert' declaration cannot have attributes or 'pub'");
             }
-            m_scratch.resize(declFrame.mark);
+            const NodeList attrs = flushScratch(declFrame.mark);
             advance(); // static_assert
             expect(TokenKind::LParen, "opening 'static_assert' condition");
             ++m_groupDepth;
             const NodeId cond = parseExpr(false);
             --m_groupDepth;
             expect(TokenKind::RParen, "closing 'static_assert' condition");
-            return m_ast.add(NodeKind::StaticAssertDecl, mergeSpans(start, prevSpan()), kInvalidSym, 0, cond);
+            return m_ast.add(NodeKind::StaticAssertDecl, mergeSpans(start, prevSpan()), kInvalidSym, 0, cond, 0,
+                             attrs.start, attrs.count);
         }
 
         switch (peek()) {
@@ -586,14 +603,11 @@ private:
         case TokenKind::KwImpl:
             return parseImplDecl(flagBits, declFrame.mark);
         case TokenKind::KwConst:
-            m_scratch.resize(declFrame.mark);
-            return parseConstDecl(flagBits);
+            return parseConstDecl(flagBits, flushScratch(declFrame.mark));
         case TokenKind::KwTest:
-            m_scratch.resize(declFrame.mark);
-            return parseTestDecl(flagBits);
+            return parseTestDecl(flagBits, flushScratch(declFrame.mark));
         case TokenKind::KwOverlay:
-            m_scratch.resize(declFrame.mark);
-            return parseOverlayDecl(flagBits);
+            return parseOverlayDecl(flagBits, flushScratch(declFrame.mark));
         default:
             break;
         }
@@ -1037,7 +1051,7 @@ private:
                          list.count, targetType, traitNode);
     }
 
-    NodeId parseConstDecl(uint32_t flagBits)
+    NodeId parseConstDecl(uint32_t flagBits, NodeList attrs = NodeList{0, 0})
     {
         const Span start = curSpan();
         expect(TokenKind::KwConst, "at const declaration");
@@ -1046,10 +1060,11 @@ private:
         const NodeId ty = parseType(false);
         expect(TokenKind::Eq, "in const declaration");
         const NodeId val = parseExpr(false);
-        return m_ast.add(NodeKind::ConstDecl, mergeSpans(start, prevSpan()), name, flagBits, ty, val);
+        return m_ast.add(NodeKind::ConstDecl, mergeSpans(start, prevSpan()), name, flagBits, ty, val, attrs.start,
+                         attrs.count);
     }
 
-    NodeId parseTestDecl(uint32_t flagBits)
+    NodeId parseTestDecl(uint32_t flagBits, NodeList attrs = NodeList{0, 0})
     {
         const Span start = curSpan();
         expect(TokenKind::KwTest, "at test declaration");
@@ -1058,10 +1073,11 @@ private:
             errorHere("E_PARSE_EXPECTED_STRING", "expected test name string literal");
         }
         const NodeId body = parseBlock();
-        return m_ast.add(NodeKind::TestDecl, mergeSpans(start, prevSpan()), name, flagBits, body);
+        return m_ast.add(NodeKind::TestDecl, mergeSpans(start, prevSpan()), name, flagBits, body, 0, attrs.start,
+                         attrs.count);
     }
 
-    NodeId parseOverlayDecl(uint32_t flagBits)
+    NodeId parseOverlayDecl(uint32_t flagBits, NodeList attrs = NodeList{0, 0})
     {
         const Span start = curSpan();
         expect(TokenKind::KwOverlay, "at overlay declaration");
@@ -1121,7 +1137,8 @@ private:
             expect(TokenKind::RBrace, "closing overlay block");
         }
         const NodeList list = flushScratch(itemsFrame.mark);
-        return m_ast.add(NodeKind::OverlayDecl, mergeSpans(start, prevSpan()), hdr, flagBits, list.start, list.count);
+        return m_ast.add(NodeKind::OverlayDecl, mergeSpans(start, prevSpan()), hdr, flagBits, list.start, list.count,
+                         attrs.start, attrs.count);
     }
 
     NodeId parseType(bool inRetType)
