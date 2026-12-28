@@ -34,6 +34,12 @@ pub fn reset_fn_local_state(inout ck: sema_model.Checker) {
     Vec.clear(inout ck.alloc_scope_depths)
     ck.alloc_return_boundary = 0usize
     Vec.clear(inout ck.active_pins)
+    Vec.clear(inout ck.active_pin_is_mut)
+    Vec.clear(inout ck.cur_lambda_cap_lids)
+    Vec.clear(inout ck.cur_lambda_cap_muts)
+    Vec.clear(inout ck.cap_origin_nodes)
+    Vec.clear(inout ck.cap_origin_lids)
+    Vec.clear(inout ck.cap_origin_muts)
     ck.defer_depth = 0u32
     ck.defer_outer_limit = 0u32
     ck.fn_scope_floor = 0u32
@@ -580,7 +586,26 @@ fn chains_alias_with_splits(in ck: sema_model.Checker, a: u32, b: u32, walk_a: b
     false
 }
 
+pub fn record_lambda_capture(inout ck: sema_model.Checker, lid: u32, is_mut: u8) needs Alloc {
+    if (!ck.in_lambda) or (lid == 0u32) { return }
+    if local_scope_depth_of(ck, lid) > ck.fn_scope_floor { return }
+    let n = Vec.len(ck.cur_lambda_cap_lids)
+    for i in 0usize..n {
+        if ck.cur_lambda_cap_lids[i] == lid {
+            if is_mut != 0u8 {
+                ck.cur_lambda_cap_muts[i] = 1u8
+            }
+            return
+        }
+    }
+    Vec.push(inout ck.cur_lambda_cap_lids, lid)
+    Vec.push(inout ck.cur_lambda_cap_muts, is_mut)
+}
+
 pub fn invalidate_borrows_of(inout ck: sema_model.Checker, owner_lid: u32, walk_origins: bool) needs Alloc {
+    if owner_lid != 0u32 {
+        record_lambda_capture(inout ck, owner_lid, 1u8)
+    }
     let bn = Vec.len(ck.fn_borrow_locals)
     if (owner_lid == 0u32) or (ck.defer_depth > 0u32) or (bn == 0usize) {
         return
@@ -869,6 +894,7 @@ pub fn inspect_place(in ck: sema_model.Checker, in pool: ast.AstPool, expr: u32)
 pub fn check_active_pin_conflict(
     in ck: sema_model.Checker,
     lid: u32,
+    is_mut_access: bool,
     sp: source.Span,
     in strings: intern.StringInterner,
     inout diags: diag.DiagBag,
@@ -876,10 +902,13 @@ pub fn check_active_pin_conflict(
     if lid == 0u32 { return }
     for pi in 0usize..Vec.len(ck.active_pins) {
         if ck.active_pins[pi] == lid {
-            let lname = intern.get(strings, sema_model.local_at(ck.out[0usize], usize.from(lid)).name)
-            let msg = String.fmt("cannot access '{}' while it is borrowed by 'with Alloc'", lname)
-            diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", sp, String.as_str(msg))
-            return
+            let pin_mut = (pi < Vec.len(ck.active_pin_is_mut)) and (ck.active_pin_is_mut[pi] != 0u8)
+            if is_mut_access or pin_mut {
+                let lname = intern.get(strings, sema_model.local_at(ck.out[0usize], usize.from(lid)).name)
+                let msg = String.fmt("cannot access '{}' while it is borrowed by an active 'with' binding", lname)
+                diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", sp, String.as_str(msg))
+                return
+            }
         }
     }
 }
@@ -1113,7 +1142,7 @@ pub fn check_mutable_place_ext(
             )
         }
     }
-    check_active_pin_conflict(ck, info.root_local, sp, strings, inout diags)
+    check_active_pin_conflict(ck, info.root_local, true, sp, strings, inout diags)
     if (!allow_outer_alloc_bind) and (Vec.len(ck.alloc_scope_depths) > 0usize) and
         (usize.from(place) < Vec.len(ck.out[0usize].node_types)) {
         let alloc_depth = ck.alloc_scope_depths[Vec.len(ck.alloc_scope_depths) - 1usize]
@@ -1183,7 +1212,7 @@ pub fn consume_value_if_affine(
                 let msg = String.fmt("cannot move out of borrowed value '{}'", lname)
                 diag.error(inout diags, "E_SEMA_MOVE_FROM_IN", sp, String.as_str(msg))
             } else {
-                check_active_pin_conflict(ck, lid, sp, strings, inout diags)
+                check_active_pin_conflict(ck, lid, true, sp, strings, inout diags)
                 if (Vec.len(ck.alloc_scope_depths) > 0usize) and
                     sema_model.contains_heap_alloc(ck.out[0usize].types, ty) {
                     let alloc_depth = ck.alloc_scope_depths[Vec.len(ck.alloc_scope_depths) - 1usize]
@@ -1218,6 +1247,10 @@ pub fn check_returned_view_escape(
         let ts = types.format_type(ck.out[0usize].types, ty, strings)
         let msg = String.fmt("cannot return heap-allocated value of type '{}' out of a 'with Alloc' block", String.as_str(ts))
         diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", sp, String.as_str(msg))
+    }
+    if sema_model.contains_non_escaping_fn(ck.out[0usize].types, ty) {
+        diag.error(inout diags, "E_SEMA_VIEW_ESCAPE", sp, "cannot return non-escaping closure or capability handler from function")
+        return
     }
     if !types.is_view(ck.out[0usize].types, ty) {
         return

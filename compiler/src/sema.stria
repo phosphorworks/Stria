@@ -358,7 +358,19 @@ fn check_block(
         ck.node_origin_root[usize.from(blk)] = ck.node_origin_root[usize.from(result_expr)]
         ck.node_origin_is_temp[usize.from(blk)] = ck.node_origin_is_temp[usize.from(result_expr)]
         ck.node_scratch_region[usize.from(blk)] = ck.node_scratch_region[usize.from(result_expr)]
-        ck.node_closure_depth[usize.from(blk)] = ck.node_closure_depth[usize.from(result_expr)]
+        var tail_cdep = ck.node_closure_depth[usize.from(result_expr)]
+        if (!diverged) and (result_ty != types.TY_ERROR) and
+            sema_model.contains_non_escaping_fn(ck.out[0usize].types, result_ty) {
+            let blk_depth = sema_ownership.current_scope_depth(ck)
+            if tail_cdep >= blk_depth {
+                let is_alloc_blk = (Vec.len(ck.alloc_scope_depths) > 0usize) and
+                    (blk_depth == ck.alloc_scope_depths[Vec.len(ck.alloc_scope_depths) - 1usize])
+                let code = if is_alloc_blk { "E_SEMA_ALLOC_ESCAPE" } else { "E_SEMA_VIEW_ESCAPE" }
+                diag.error(inout diags, code, ast.span_of(pool, result_expr), "non-escaping closure captures a local or capability that does not outlive this block")
+                tail_cdep = 0u32
+            }
+        }
+        ck.node_closure_depth[usize.from(blk)] = tail_cdep
     }
 
     sema_ownership.pop_scope(inout ck, !diverged, strings, inout diags)
@@ -780,6 +792,13 @@ fn check_stmt(
             let _ = sema_decls.resolve_cap_by_path(ck, prog, pool.names[usize.from(bind)], ast.span_of(pool, bind), inout strings, inout diags, inout resolved_caps)
             let val_expr = pool.a[usize.from(bind)]
             let is_inout_bind = (pool.flags[usize.from(bind)] & ast.FLAG_INOUT) != 0u32
+            if Vec.len(resolved_caps) > 1usize {
+                let cname = intern.get(strings, pool.names[usize.from(bind)])
+                let msg = String.fmt("capset '{}' expands to {} capabilities. Use a single capability.", cname, Vec.len(resolved_caps))
+                diag.error(inout diags, "E_SEMA_UNKNOWN_CAP", ast.span_of(pool, bind), String.as_str(msg))
+                let _ = check_expr(inout ck, pool, prog, val_expr, types.TY_ERROR, inout strings, inout diags)
+                continue
+            }
             for ci in 0usize..Vec.len(resolved_caps) {
                 let cid = resolved_caps[ci]
                 if cid == sema_model.CAP_ALLOC {
@@ -798,6 +817,7 @@ fn check_stmt(
                     sema_ownership.invalidate_borrows_of(inout ck, alid, true)
                     if alid != 0u32 {
                         Vec.push(inout ck.active_pins, alid)
+                        Vec.push(inout ck.active_pin_is_mut, 1u8)
                         pushed_pins = pushed_pins + 1usize
                     }
                     let bind_idx = resolve_with_alloc_bind(inout ck, pool, prog, vt, ast.span_of(pool, val_expr), inout strings, inout diags)
@@ -833,6 +853,49 @@ fn check_stmt(
                     if !ck.out[0usize].caps[usize.from(cid)].is_builtin {
                         sema_model.check_assignable(ck, hty, vt, ast.span_of(pool, val_expr), "'with' capability handler", strings, inout diags)
                     }
+                    var pin_lids = Vec.[u32].new()
+                    var pin_muts = Vec.[u8].new()
+                    let co_n = Vec.len(ck.cap_origin_nodes)
+                    for oi in 0usize..co_n {
+                        if ck.cap_origin_nodes[oi] == val_expr {
+                            let olid = ck.cap_origin_lids[oi]
+                            let omut = ck.cap_origin_muts[oi]
+                            if olid != 0u32 {
+                                var found_p = false
+                                for pj in 0usize..Vec.len(pin_lids) {
+                                    if pin_lids[pj] == olid {
+                                        if omut != 0u8 {
+                                            pin_muts[pj] = 1u8
+                                        }
+                                        found_p = true
+                                        break
+                                    }
+                                }
+                                if !found_p {
+                                    Vec.push(inout pin_lids, olid)
+                                    Vec.push(inout pin_muts, omut)
+                                }
+                            }
+                        }
+                    }
+                    if (Vec.len(pin_lids) == 0usize) and (val_expr != ast.INVALID_NODE) and (usize.from(val_expr) < Vec.len(ck.node_origin_root)) {
+                        let oroot = ck.node_origin_root[usize.from(val_expr)]
+                        if oroot != 0u32 {
+                            Vec.push(inout pin_lids, oroot)
+                            Vec.push(inout pin_muts, 0u8)
+                        }
+                    }
+                    for pj in 0usize..Vec.len(pin_lids) {
+                        let olid = pin_lids[pj]
+                        let omut = pin_muts[pj]
+                        sema_ownership.check_active_pin_conflict(ck, olid, omut != 0u8, ast.span_of(pool, val_expr), strings, inout diags)
+                        if omut != 0u8 {
+                            sema_ownership.invalidate_borrows_of(inout ck, olid, true)
+                        }
+                        Vec.push(inout ck.active_pins, olid)
+                        Vec.push(inout ck.active_pin_is_mut, omut)
+                        pushed_pins = pushed_pins + 1usize
+                    }
                     sema_model.add_active_cap(inout ck, cid)
                     sema_model.set_cap_scope_depth(inout ck, cid, with_depth)
                     sema_model.set_node(inout ck, bind, types.TY_UNIT, sema_model.TGT_NONE, cid)
@@ -864,6 +927,7 @@ fn check_stmt(
         }
         for _ in 0usize..pushed_pins {
             let _ = Vec.pop(inout ck.active_pins)
+            let _ = Vec.pop(inout ck.active_pin_is_mut)
         }
         ck.active_scratch_region = saved_scratch
         ck.active_caps = move saved_caps
@@ -1166,7 +1230,7 @@ fn check_ident_expr(
         let skip_move_check = ck.for_place_write_ident
         ck.for_place_write_ident = false
         if !skip_move_check {
-            sema_ownership.check_active_pin_conflict(ck, lid, sp, strings, inout diags)
+            sema_ownership.check_active_pin_conflict(ck, lid, false, sp, strings, inout diags)
             if sema_ownership.local_moved_of(ck, lid) {
                 let lname = intern.get(strings, sym)
                 let msg = String.fmt("use of moved value '{}'", lname)
@@ -1181,6 +1245,7 @@ fn check_ident_expr(
                 diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", sp, String.as_str(msg))
             }
         }
+        sema_ownership.record_lambda_capture(inout ck, lid, 0u8)
         let ty = sema_model.local_at(ck.out[0usize], li).ty
         if ck.in_lambda and (Vec.len(ck.alloc_scope_depths) > 0usize) and
             (sema_ownership.local_scope_depth_of(ck, lid) <= ck.fn_scope_floor) {
@@ -2110,6 +2175,7 @@ fn check_expr(
 
     if nk == ast.NODE_STRUCT_LIT_EXPR {
         let target = pool.c[usize.from(expr)]
+        let diag_before = Vec.len(diags.items)
         var sty = types.TY_ERROR
         if (target != ast.INVALID_NODE) and (pool.kinds[usize.from(target)] == ast.NODE_IDENT_EXPR) {
             let tname = intern.get(strings, pool.names[usize.from(target)])
@@ -2130,18 +2196,174 @@ fn check_expr(
         if sk == types.TK_CAP_HANDLER {
             let cp = usize.from(types.payload_of(ck.out[0usize].types, sty))
             let cid = ck.out[0usize].types.cap_handlers[cp].cap_id
+            let ci_u = usize.from(cid)
+            let cap_name = String.from_str(String.as_str(ck.out[0usize].caps[ci_u].name_str))
+            let is_par_cap = ck.out[0usize].caps[ci_u].is_par
+            if is_zeroed {
+                let zmsg = String.fmt("capability handler '{}' cannot use '..zeroed'", String.as_str(cap_name))
+                diag.error(inout diags, "E_SEMA_CAP_HANDLER", sp, String.as_str(zmsg))
+            }
+            let mn = Vec.len(ck.out[0usize].caps[ci_u].methods)
+            var seen = Vec.[u8].new()
+            Vec.resize(inout seen, mn, 0u8)
             for i in 0u32..ic {
                 let fi = sema_model.list_item(pool, is_, i)
-                if fi != ast.INVALID_NODE {
-                    let vnode = pool.a[usize.from(fi)]
-                    let vty = check_expr(inout ck, pool, prog, vnode, types.TY_ERROR, inout strings, inout diags)
-                    if (vnode != ast.INVALID_NODE) and (usize.from(vnode) < Vec.len(ck.out[0usize].node_target_kinds)) {
-                        let vtk = ck.out[0usize].node_target_kinds[usize.from(vnode)]
-                        if (vtk == sema_model.TGT_FN_VALUE) or (vtk == sema_model.TGT_FN) {
-                            let vfidx = ck.out[0usize].node_targets[usize.from(vnode)]
-                            sema_model.set_node(inout ck, fi, vty, sema_model.TGT_FN_VALUE, vfidx)
+                if fi == ast.INVALID_NODE { continue }
+                let fname_sym = pool.names[usize.from(fi)]
+                let fname_owned = String.from_str(intern.get(strings, fname_sym))
+                let fname = String.as_str(fname_owned)
+                var found_mi = mn
+                for mi in 0usize..mn {
+                    if ck.out[0usize].caps[ci_u].methods[mi].name == fname_sym {
+                        found_mi = mi
+                        break
+                    }
+                }
+                if found_mi == mn {
+                    let umsg = String.fmt("capability '{}' has no method '{}'", String.as_str(cap_name), fname)
+                    diag.error(inout diags, "E_SEMA_UNKNOWN_FIELD", ast.span_of(pool, fi), String.as_str(umsg))
+                    continue
+                }
+                if seen[found_mi] != 0u8 {
+                    let dmsg = String.fmt("duplicate method handler '{}' in capability '{}'", fname, String.as_str(cap_name))
+                    diag.error(inout diags, "E_SEMA_DUPLICATE_FIELD_INIT", ast.span_of(pool, fi), String.as_str(dmsg))
+                    continue
+                }
+                seen[found_mi] = 1u8
+                let is_mut_m = ck.out[0usize].caps[ci_u].methods[found_mi].is_mut
+                let ckind = if is_par_cap {
+                    types.CLOSURE_PAR_FN
+                } else if is_mut_m {
+                    types.CLOSURE_FN_MUT
+                } else {
+                    types.CLOSURE_FN
+                }
+                let pn = Vec.len(ck.out[0usize].caps[ci_u].methods[found_mi].params)
+                var ptys = Vec.[u32].with_capacity(pn)
+                var pmodes = Vec.[u8].with_capacity(pn)
+                for pi in 0usize..pn {
+                    Vec.push(inout ptys, ck.out[0usize].caps[ci_u].methods[found_mi].params[pi].ty)
+                    Vec.push(inout pmodes, ck.out[0usize].caps[ci_u].methods[found_mi].params[pi].mode)
+                }
+                let rty_m = ck.out[0usize].caps[ci_u].methods[found_mi].return_type
+                let ety_m = ck.out[0usize].caps[ci_u].methods[found_mi].error_type
+                let fhint = types.intern_fn_type(
+                    inout ck.out[0usize].types,
+                    types.FnTypeInfo.{
+                        kind: ckind,
+                        param_types: move ptys,
+                        param_modes: move pmodes,
+                        ret_type: rty_m,
+                        needs_caps: Vec.[u32].new(),
+                        error_type: ety_m,
+                    },
+                )
+                let val_node = pool.a[usize.from(fi)]
+                let val_sp = ast.span_of(pool, val_node)
+                let is_lam = (val_node != ast.INVALID_NODE) and (pool.kinds[usize.from(val_node)] == ast.NODE_LAMBDA_EXPR)
+                if is_par_cap and is_lam and ((pool.flags[usize.from(val_node)] & ast.FLAG_PAR) == 0u32) {
+                    let pmsg = String.fmt("handler for 'par cap' method '{}.{}' must be a 'par' closure", String.as_str(cap_name), fname)
+                    diag.error_with_hint(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(pmsg), "prefix the closure with `par`")
+                }
+                let vty = check_expr(inout ck, pool, prog, val_node, fhint, inout strings, inout diags)
+                let is_fn_val = (val_node != ast.INVALID_NODE) and
+                    (usize.from(val_node) < Vec.len(ck.out[0usize].node_target_kinds)) and
+                    (ck.out[0usize].node_target_kinds[usize.from(val_node)] == sema_model.TGT_FN_VALUE)
+                if is_fn_val {
+                    let fidx = usize.from(ck.out[0usize].node_targets[usize.from(val_node)])
+                    if !ck.out[0usize].fns[fidx].has_body {
+                        let fn_name = intern.get(strings, ck.out[0usize].fns[fidx].name)
+                        let emsg = String.fmt("capability handler function '{}' has no body", fn_name)
+                        diag.error(inout diags, "E_SEMA_EXTERN_FN_UNSUPPORTED", val_sp, String.as_str(emsg))
+                    }
+                }
+                if (vty != types.TY_ERROR) and (vty != types.TY_NEVER) {
+                    if types.kind_of(ck.out[0usize].types, vty) != types.TK_FN_TYPE {
+                        let hmsg = String.fmt("handler for '{}.{}' must be a concrete function name or closure", String.as_str(cap_name), fname)
+                        diag.error(inout diags, "E_SEMA_CAP_HANDLER", val_sp, String.as_str(hmsg))
+                    } else {
+                        let fti_p = usize.from(types.payload_of(ck.out[0usize].types, vty))
+                        let fkind = ck.out[0usize].types.fn_types[fti_p].kind
+                        if !is_fn_val {
+                            if is_par_cap {
+                                if fkind != types.CLOSURE_PAR_FN {
+                                    let kmsg = String.fmt("handler for 'par cap' method '{}.{}' must be a 'par fn' closure", String.as_str(cap_name), fname)
+                                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(kmsg))
+                                }
+                            } else if is_mut_m {
+                                if (fkind == types.CLOSURE_PAR_FN_ONCE) or (fkind == types.CLOSURE_OWN_FN_ONCE) {
+                                    let kmsg = String.fmt("single-shot closure cannot implement capability method '{}.{}'", String.as_str(cap_name), fname)
+                                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(kmsg))
+                                }
+                            } else {
+                                if (fkind != types.CLOSURE_FN) and (fkind != types.CLOSURE_PAR_FN) and (fkind != types.CLOSURE_OWN_FN) {
+                                    let kmsg = String.fmt("immutable capability method '{}.{}' cannot use a mutable or single-shot closure", String.as_str(cap_name), fname)
+                                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(kmsg))
+                                }
+                            }
+                        }
+                        if Vec.len(ck.out[0usize].types.fn_types[fti_p].needs_caps) > 0usize {
+                            let nmsg = String.fmt("capability handler for '{}.{}' cannot declare additional 'needs' capabilities", String.as_str(cap_name), fname)
+                            diag.error(inout diags, "E_SEMA_CAP_HANDLER_NEEDS", val_sp, String.as_str(nmsg))
+                        }
+                        let fpn = Vec.len(ck.out[0usize].types.fn_types[fti_p].param_types)
+                        if fpn != pn {
+                            let cmsg = String.fmt("handler expects {} parameters, but '{}.{}' requires {}", fpn, String.as_str(cap_name), fname, pn)
+                            diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(cmsg))
+                        } else {
+                            for pi in 0usize..pn {
+                                let mpty = ck.out[0usize].caps[ci_u].methods[found_mi].params[pi].ty
+                                let mpm = ck.out[0usize].caps[ci_u].methods[found_mi].params[pi].mode
+                                let fpty = ck.out[0usize].types.fn_types[fti_p].param_types[pi]
+                                let fpm = if pi < Vec.len(ck.out[0usize].types.fn_types[fti_p].param_modes) {
+                                    ck.out[0usize].types.fn_types[fti_p].param_modes[pi]
+                                } else {
+                                    types.PARAM_IN
+                                }
+                                if (!sema_model.param_modes_abi_compat(ck.out[0usize].types, mpty, fpm, mpm)) or
+                                    (!sema_model.types_compatible(ck.out[0usize].types, mpty, fpty)) {
+                                    let pmsg = String.fmt("parameter {} of handler does not match '{}.{}'", pi + 1usize, String.as_str(cap_name), fname)
+                                    diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(pmsg))
+                                }
+                            }
+                        }
+                        if !sema_model.types_compatible(ck.out[0usize].types, rty_m, ck.out[0usize].types.fn_types[fti_p].ret_type) {
+                            let rmsg = String.fmt("return type of handler does not match '{}.{}'", String.as_str(cap_name), fname)
+                            diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(rmsg))
+                        }
+                        let fety = ck.out[0usize].types.fn_types[fti_p].error_type
+                        let err_match = ((ety_m == types.TY_ERROR) and (fety == types.TY_ERROR)) or
+                            ((ety_m != types.TY_ERROR) and (fety != types.TY_ERROR) and
+                                sema_model.types_compatible(ck.out[0usize].types, ety_m, fety))
+                        if !err_match {
+                            let emsg = String.fmt("'fails' clause of handler does not match '{}.{}'", String.as_str(cap_name), fname)
+                            diag.error(inout diags, "E_SEMA_CAP_HANDLER_SIG", val_sp, String.as_str(emsg))
                         }
                     }
+                }
+                sema_ownership.merge_node_origin(inout ck, expr, val_node)
+                let cur_co_n = Vec.len(ck.cap_origin_nodes)
+                for oi in 0usize..cur_co_n {
+                    if ck.cap_origin_nodes[oi] == val_node {
+                        let olid = ck.cap_origin_lids[oi]
+                        let omut = ck.cap_origin_muts[oi]
+                        Vec.push(inout ck.cap_origin_nodes, expr)
+                        Vec.push(inout ck.cap_origin_lids, olid)
+                        Vec.push(inout ck.cap_origin_muts, omut)
+                    }
+                }
+                if is_fn_val {
+                    let vfidx = ck.out[0usize].node_targets[usize.from(val_node)]
+                    sema_model.set_node(inout ck, fi, vty, sema_model.TGT_FN_VALUE, vfidx)
+                } else {
+                    sema_model.set_node(inout ck, fi, vty, sema_model.TGT_NONE, 0u32)
+                }
+            }
+            for mi in 0usize..mn {
+                if seen[mi] == 0u8 {
+                    let mname = intern.get(strings, ck.out[0usize].caps[ci_u].methods[mi].name)
+                    let mmsg = String.fmt("missing handler for method '{}' in capability '{}'", mname, String.as_str(cap_name))
+                    diag.error(inout diags, "E_SEMA_MISSING_FIELD", sp, String.as_str(mmsg))
                 }
             }
             sema_model.set_node(inout ck, expr, sty, sema_model.TGT_CAP_HANDLER_LIT, cid)
@@ -2243,6 +2465,8 @@ fn check_expr(
 
         if sty != types.TY_ERROR {
             diag.error(inout diags, "E_SEMA_UNKNOWN_STRUCT", sp, "target of struct literal is not a struct or table")
+        } else if Vec.len(diags.items) == diag_before {
+            diag.error(inout diags, "E_SEMA_UNKNOWN_STRUCT", sp, "unknown struct or table type in literal")
         }
         return types.TY_ERROR
     }
@@ -2878,6 +3102,8 @@ fn check_lambda_expr(
     let prev_in_lambda = ck.in_lambda
     let prev_lambda_alloc_escape = ck.cur_lambda_alloc_escape
     let prev_alloc_boundary = ck.alloc_return_boundary
+    let prev_lam_cap_lids = sema_model.copy_vec_u32(ck.cur_lambda_cap_lids)
+    let prev_lam_cap_muts = sema_model.copy_vec_u8(ck.cur_lambda_cap_muts)
 
     ck.cur_return_type = if r_hint != types.TY_ERROR { r_hint } else { types.TY_UNIT }
     ck.cur_fail_types = sema_model.copy_vec_u32(lam_fail_types)
@@ -2887,6 +3113,8 @@ fn check_lambda_expr(
     ck.in_contract = false
     ck.in_lambda = true
     ck.cur_lambda_alloc_escape = false
+    Vec.clear(inout ck.cur_lambda_cap_lids)
+    Vec.clear(inout ck.cur_lambda_cap_muts)
     ck.alloc_return_boundary = Vec.len(ck.alloc_scope_depths)
     ck.infer_lambda_fails = (!has_explicit_fails) and prev_poly_hint
     Vec.clear(inout ck.inferred_lambda_fails)
@@ -2919,6 +3147,8 @@ fn check_lambda_expr(
     }
 
     let lam_alloc_escape = ck.cur_lambda_alloc_escape
+    let lam_cap_lids = sema_model.copy_vec_u32(ck.cur_lambda_cap_lids)
+    let lam_cap_muts = sema_model.copy_vec_u8(ck.cur_lambda_cap_muts)
     ck.cur_return_type = prev_ret
     ck.cur_fail_types = move prev_fails
     ck.cur_error_type = prev_err
@@ -2929,11 +3159,20 @@ fn check_lambda_expr(
     ck.in_lambda = prev_in_lambda
     ck.cur_lambda_alloc_escape = prev_lambda_alloc_escape
     ck.alloc_return_boundary = prev_alloc_boundary
+    ck.cur_lambda_cap_lids = move prev_lam_cap_lids
+    ck.cur_lambda_cap_muts = move prev_lam_cap_muts
     ck.infer_lambda_fails = prev_infer_fails
     ck.inferred_lambda_fails = move prev_inferred
     sema_ownership.pop_scope(inout ck, body_ty != types.TY_NEVER, strings, inout diags)
     ck.fn_scope_floor = prev_scope_floor
 
+    var any_mut_cap = false
+    for ci_l in 0usize..Vec.len(lam_cap_muts) {
+        if lam_cap_muts[ci_l] != 0u8 {
+            any_mut_cap = true
+            break
+        }
+    }
     var ckind = if (lf & ast.FLAG_PAR) != 0u32 {
         if has_hint_fn and (ck.out[0usize].types.fn_types[hint_fn_p].kind == types.CLOSURE_PAR_FN_ONCE) {
             types.CLOSURE_PAR_FN_ONCE
@@ -2946,6 +3185,8 @@ fn check_lambda_expr(
         } else {
             types.CLOSURE_OWN_FN
         }
+    } else if any_mut_cap {
+        types.CLOSURE_FN_MUT
     } else if has_hint_fn {
         ck.out[0usize].types.fn_types[hint_fn_p].kind
     } else {
@@ -2981,13 +3222,44 @@ fn check_lambda_expr(
         },
     )
     sema_model.set_node(inout ck, expr, fn_ty, sema_model.TGT_LAMBDA, lam_id)
+    if (ckind != types.CLOSURE_OWN_FN) and (ckind != types.CLOSURE_OWN_FN_ONCE) {
+        sema_model.ensure_node_slots(inout ck, expr)
+        let eidx = usize.from(expr)
+        for ci_l in 0usize..Vec.len(lam_cap_lids) {
+            let clid = lam_cap_lids[ci_l]
+            let cmut = lam_cap_muts[ci_l]
+            Vec.push(inout ck.cap_origin_nodes, expr)
+            Vec.push(inout ck.cap_origin_lids, clid)
+            Vec.push(inout ck.cap_origin_muts, cmut)
+            let cdep = sema_ownership.local_scope_depth_of(ck, clid)
+            if cdep > ck.node_closure_depth[eidx] {
+                ck.node_closure_depth[eidx] = cdep
+            }
+            if ck.node_origin_root[eidx] == 0u32 {
+                ck.node_origin_root[eidx] = clid
+            } else {
+                let d_param = sema_ownership.is_origin_from_param(ck, ck.node_origin_root[eidx])
+                let s_param = sema_ownership.is_origin_from_param(ck, clid)
+                if d_param and (!s_param) {
+                    ck.node_origin_root[eidx] = clid
+                } else if (!d_param) and (!s_param) and (cdep > sema_ownership.local_scope_depth_of(ck, ck.node_origin_root[eidx])) {
+                    ck.node_origin_root[eidx] = clid
+                }
+            }
+            if prev_in_lambda {
+                sema_ownership.record_lambda_capture(inout ck, clid, cmut)
+            }
+        }
+    }
     if Vec.len(ck.alloc_scope_depths) > 0usize {
         let cur_alloc_d = ck.alloc_scope_depths[Vec.len(ck.alloc_scope_depths) - 1usize]
         if lam_alloc_escape or
             ((ret_ty != types.TY_ERROR) and sema_model.contains_heap_alloc(ck.out[0usize].types, ret_ty)) or
             sema_model.vec_contains_u32(ck.out[0usize].lambdas[usize.from(lam_id)].needs_caps, sema_model.CAP_ALLOC) {
             sema_model.ensure_node_slots(inout ck, expr)
-            ck.node_closure_depth[usize.from(expr)] = cur_alloc_d
+            if cur_alloc_d > ck.node_closure_depth[usize.from(expr)] {
+                ck.node_closure_depth[usize.from(expr)] = cur_alloc_d
+            }
         }
     }
     fn_ty
@@ -4797,6 +5069,10 @@ fn check_call_expr(
                 match sema_model.lookup_named_type_in_mod(ck, ck.cur_mod, bsym, sp, strings, inout diags) {
                     .Some(tid) => {
                         let tk = types.kind_of(ck.out[0usize].types, tid)
+                        if tk == types.TK_CAP_HANDLER {
+                            let cid = ck.out[0usize].types.cap_handlers[usize.from(types.payload_of(ck.out[0usize].types, tid))].cap_id
+                            return check_cap_method_call(inout ck, pool, prog, expr, cid, m_sym, arg_start, arg_count, sp, inout strings, inout diags)
+                        }
                         if (tk == types.TK_TABLE) and (mname == "new") {
                             sema_model.require_cap(inout ck, sema_model.CAP_ALLOC, sp, "'Table.new'", inout diags)
                             if arg_count == 1u32 {
@@ -4898,6 +5174,10 @@ fn check_call_expr(
                         match sema_model.lookup_named_type_in_mod(ck, tmod, tname_sym, sp, strings, inout diags) {
                             .Some(nt) => {
                                 let nk = types.kind_of(ck.out[0usize].types, nt)
+                                if nk == types.TK_CAP_HANDLER {
+                                    let cid = ck.out[0usize].types.cap_handlers[usize.from(types.payload_of(ck.out[0usize].types, nt))].cap_id
+                                    return check_cap_method_call(inout ck, pool, prog, expr, cid, m_sym, arg_start, arg_count, sp, inout strings, inout diags)
+                                }
                                 if (nk == types.TK_ENUM) and enum_has_variant_named(ck, nt, m_sym) {
                                     return check_enum_variant_call(inout ck, pool, prog, expr, nt, m_sym, arg_start, arg_count, sp, inout strings, inout diags)
                                 }
@@ -6985,7 +7265,7 @@ fn validate_own_lambda_captures_rec(
                     } else if sema_ownership.local_moved_of(ck, lid) {
                         diag.error(inout diags, "E_SEMA_USE_AFTER_MOVE", csp, "cannot move already-moved value into 'own' closure")
                     } else {
-                        sema_ownership.check_active_pin_conflict(ck, lid, csp, strings, inout diags)
+                        sema_ownership.check_active_pin_conflict(ck, lid, true, csp, strings, inout diags)
                         sema_ownership.set_local_moved(inout ck, lid, 1u8)
                         sema_ownership.invalidate_borrows_of(inout ck, lid, true)
                     }
@@ -7433,7 +7713,7 @@ fn check_arc_box_op_call(
         }
         if is_mut {
             let mlid = sema_ownership.check_mutable_place(ck, pool, a_expr, strings, inout diags)
-            sema_ownership.check_active_pin_conflict(ck, mlid, ast.span_of(pool, a_arg), strings, inout diags)
+            sema_ownership.check_active_pin_conflict(ck, mlid, true, ast.span_of(pool, a_arg), strings, inout diags)
             sema_ownership.invalidate_borrows_of(inout ck, mlid, true)
             if Vec.len(ck.alloc_scope_depths) > 0usize {
                 let adepth = ck.alloc_scope_depths[Vec.len(ck.alloc_scope_depths) - 1usize]

@@ -1891,6 +1891,8 @@ fn emit_stmt(
         }
         emit_c_model.push_indent(inout dst, ind)
         String.push_str(inout dst, "{\n")
+        emit_c_model.push_scope(inout em)
+        let outer_with_depth = Vec.len(em.scopes) - 1usize
         var staged_cids = Vec.[u32].new()
         var staged_ptrs = Vec.[String].new()
         var restore_ptrs = Vec.[String].new()
@@ -2001,7 +2003,11 @@ fn emit_stmt(
                 emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout dst, with_depth, ind + 1u32, false, inout diags)
             }
             emit_c_model.pop_scope(inout em)
+            if emit_c_model.node_ty(sr, body) != types.TY_NEVER {
+                emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout dst, outer_with_depth, ind + 1u32, false, inout diags)
+            }
         }
+        emit_c_model.pop_scope(inout em)
         emit_c_model.push_indent(inout dst, ind)
         String.push_str(inout dst, "}\n")
         em.cap_ids = move saved_cids
@@ -3108,7 +3114,55 @@ fn emit_expr(
         let s = pool.a[idx]
         let c = pool.b[idx]
         if emit_c_model.node_tk(sr, id) == sema.TGT_CAP_HANDLER_LIT {
-            return emit_c_builtins.emit_cap_handler_lit(inout em, pool, sr, strings, emit_c_model.node_tgt(sr, id), s, c, inout dst, ind)
+            let cid = emit_c_model.node_tgt(sr, id)
+            let ci_u = usize.from(cid)
+            let mn = Vec.len(sr.caps[ci_u].methods)
+            var slot_calls = Vec.[String].with_capacity(mn)
+            var slot_envs = Vec.[String].with_capacity(mn)
+            for _ in 0usize..mn {
+                Vec.push(inout slot_calls, String.from_str("NULL"))
+                Vec.push(inout slot_envs, String.from_str("NULL"))
+            }
+            var cap_diverged = false
+            for j in 0u32..c {
+                let fi_node = emit_c_model.list_item(pool, s, j)
+                let fsym = pool.names[usize.from(fi_node)]
+                let val_node = pool.a[usize.from(fi_node)]
+                let fv = emit_expr(inout em, pool, sr, rm, sm, strings, val_node, inout dst, ind, inout diags)
+                let ft = emit_c_model.node_ty(sr, val_node)
+                if (ft == types.TY_NEVER) or String.is_empty(fv) {
+                    cap_diverged = true
+                    break
+                }
+                let fn_tmp = emit_c_model.fresh_tmp(inout em)
+                let fct = emit_c_model.c_type(sr.types, strings, ft)
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(fct), String.as_str(fn_tmp), String.as_str(fv)))
+                for mi in 0usize..mn {
+                    if sr.caps[ci_u].methods[mi].name == fsym {
+                        slot_calls[mi] = String.fmt("{}.call", String.as_str(fn_tmp))
+                        slot_envs[mi] = String.fmt("{}.env", String.as_str(fn_tmp))
+                        break
+                    }
+                }
+            }
+            if cap_diverged { return String.new() }
+            let tmp = emit_c_model.fresh_tmp(inout em)
+            let cct = emit_c_model.cap_c_type(cid)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {{ ", String.as_str(cct), String.as_str(tmp)))
+            if mn == 0usize {
+                String.push_str(inout dst, "0")
+            } else {
+                for mi in 0usize..mn {
+                    if mi > 0usize { String.push_str(inout dst, ", ") }
+                    String.push_str(inout dst, String.as_str(slot_calls[mi]))
+                    String.push_str(inout dst, ", ")
+                    String.push_str(inout dst, String.as_str(slot_envs[mi]))
+                }
+            }
+            String.push_str(inout dst, " };\n")
+            return tmp
         }
         emit_c_model.push_scope(inout em)
         var vals = Vec.[String].with_capacity(usize.from(c))
@@ -5773,9 +5827,9 @@ fn emit_call_expr(
         if diverged { return String.new() }
         let cap_ptr = emit_c_model.get_cap_var(em, cc.cap_id)
         let mnm = intern.get(strings, sr.caps[ci].methods[mi].name)
-        var call_s = String.fmt("{}->m_{}(", String.as_str(cap_ptr), mnm)
+        var call_s = String.fmt("{}->m_{}({}->m_{}_env", String.as_str(cap_ptr), mnm, String.as_str(cap_ptr), mnm)
         for i in 0usize..Vec.len(args) {
-            if i > 0usize { String.push_str(inout call_s, ", ") }
+            String.push_str(inout call_s, ", ")
             String.push_str(inout call_s, String.as_str(args[i]))
         }
         String.push_str(inout call_s, ")")

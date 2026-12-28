@@ -749,17 +749,43 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
         if tk == sema.TGT_CLOSURE_CALL {
             scan_expr_regalloc(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, pool.c[idx])
             scan_record_scratch_gp(inout rs)
+        } else if tk == sema.TGT_CAP_CALL {
+            scan_record_scratch_gp(inout rs)
         }
         for ai in 0u32..c {
             let arg_node = emit_native_model.list_item(pool, s, ai)
             let ae = pool.a[usize.from(arg_node)]
-            if (pool.flags[usize.from(arg_node)] & ast.FLAG_INOUT) != 0u32 {
+            var is_ptr_arg = (pool.flags[usize.from(arg_node)] & ast.FLAG_INOUT) != 0u32
+            if (tk == sema.TGT_CAP_CALL) and (usize.from(target) < Vec.len(sr.cap_calls)) {
+                let cc = sr.cap_calls[usize.from(target)]
+                let cci = usize.from(cc.cap_id)
+                let cmi = usize.from(cc.method_idx)
+                if (cci < Vec.len(sr.caps)) and (cmi < Vec.len(sr.caps[cci].methods)) and
+                    (usize.from(ai) < Vec.len(sr.caps[cci].methods[cmi].params)) {
+                    let param = sr.caps[cci].methods[cmi].params[usize.from(ai)]
+                    let pty = emit_native_model.unwrap_distinct(sr.types, param.ty)
+                    if types.is_param_passed_by_ptr(sr.types, pty, param.mode) {
+                        is_ptr_arg = true
+                    }
+                }
+            }
+            if is_ptr_arg {
                 if (tk == sema.TGT_SIMD_OP) and (ae != ast.INVALID_NODE) and (pool.kinds[usize.from(ae)] == ast.NODE_IDENT_EXPR) and
                     (emit_native_model.node_tk(sr, ae) == sema.TGT_LOCAL) and (usize.from(emit_native_model.node_tgt(sr, ae)) < rs.real_local_count) and
                     (rs.sroa.local_kind[usize.from(emit_native_model.node_tgt(sr, ae))] == rvsdg_native.SROA_SLICE) {
                     scan_touch_sroa_all(inout rs, emit_native_model.node_tgt(sr, ae))
                 } else {
                     scan_mark_place_addr_taken(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, ae)
+                    if tk == sema.TGT_CAP_CALL {
+                        let root_ae = emit_native_model.byptr_temp_root(pool, sr, ae)
+                        if root_ae != ast.INVALID_NODE {
+                            let rty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, root_ae))
+                            scan_record_scratch_gp(inout rs)
+                            if emit_native_model.type_size(sr.types, rty) > 32u64 {
+                                scan_record_call(inout rs)
+                            }
+                        }
+                    }
                 }
             } else {
                 if (tk == sema.TGT_SLICE_LEN) and (ae != ast.INVALID_NODE) and (pool.kinds[usize.from(ae)] == ast.NODE_IDENT_EXPR) and
@@ -1171,7 +1197,13 @@ fn scan_stmt_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
         for bi in 0u32..bc {
             let bind = emit_native_model.list_item(pool, bs, bi)
             if (bind != ast.INVALID_NODE) and (pool.kinds[usize.from(bind)] == ast.NODE_CAP_BIND) {
-                scan_mark_place_addr_taken(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, pool.a[usize.from(bind)])
+                let btk = emit_native_model.node_tk(sr, bind)
+                let cid = emit_native_model.node_tgt(sr, bind)
+                if (btk == sema.TGT_WITH_ALLOC_BIND) or (cid == sema.CAP_SCRATCH) {
+                    scan_mark_place_addr_taken(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, pool.a[usize.from(bind)])
+                } else {
+                    scan_expr_regalloc(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, pool.a[usize.from(bind)])
+                }
             }
         }
         scan_block_regalloc(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, pool.c[si])

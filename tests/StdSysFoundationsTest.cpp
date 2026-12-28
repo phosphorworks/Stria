@@ -122,7 +122,8 @@ TEST(StdSysFoundationsTest, NewStdSysModulesPassStriaTest)
     const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
 
     const char* portableModules[] = {
-        "mem.stria", "fs/path.stria", "time/duration.stria", "net/addr.stria", "sync/atomic.stria", "sync/mutex.stria",
+        "mem.stria",           "fs/path.stria",  "fs/vfs.stria",      "os/memfs.stria",   "testing/layers.stria",
+        "time/duration.stria", "net/addr.stria", "sync/atomic.stria", "sync/mutex.stria",
     };
     for (const char* mod : portableModules) {
         SCOPED_TRACE(mod);
@@ -483,7 +484,9 @@ TEST(StdSysFoundationsTest, SelfHostGen2TypechecksAllNewStdSysModules)
     const char* modules[] = {
         "mem.stria",
         "os/linux.stria",
+        "os/memfs.stria",
         "fs/path.stria",
+        "fs/vfs.stria",
         "fs/ops.stria",
         "fs.stria",
         "io/buf_reader.stria",
@@ -511,6 +514,7 @@ TEST(StdSysFoundationsTest, SelfHostGen2TypechecksAllNewStdSysModules)
         "net/udp.stria",
         "net/unix.stria",
         "sys/slab.stria",
+        "testing/layers.stria",
         "testing/temp_dir.stria",
     };
     for (const char* mod : modules) {
@@ -3666,6 +3670,701 @@ fn main() needs Alloc {
         ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
         EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
         EXPECT_EQ(rNat.stdoutText, "fs-env-native-ok\n");
+    }
+}
+
+TEST(StdSysFoundationsTest, UnifiedFsCapabilityContractBootstrapSelfHostAndNative)
+{
+    const auto stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+    const auto tmpRoot = StriaTest::makeUniqueTempDir("stria_fs_cap_td");
+    ASSERT_FALSE(tmpRoot.empty());
+    const StriaTest::TempDirGuard tmpGuard(tmpRoot);
+    const ScopedSetEnv setTmp("TMPDIR", tmpGuard.path().string());
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_fs_cap_e2e");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "fscape2e"
+version = "0.1.0"
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", R"(
+module main
+
+import std/fs as fs
+import std/fs/vfs as fsvfs
+import std/fs/ops as ops
+import std/io as io
+import std/mem as mem
+import std/os/memfs as memfs
+import std/testing/layers as layers
+import std/testing/temp_dir as temp_dir
+
+// Shared capability-polymorphic workflow calling unified Fs across re-exported aliases.
+fn shared_workflow(root: Str) -> String needs fs.Fs, Alloc fails fsvfs.FsError {
+    let dir_p = fs.join(root, "shared_wf")
+    let dir_s = String.as_str(dir_p)
+    fsvfs.mkdir_all(dir_s)?
+    let f1 = fs.join(dir_s, "msg.txt")
+    let f1_s = String.as_str(f1)
+    memfs.Fs.write_file(f1_s, "unified")?
+    ops.Fs.append_file(f1_s, "-fs")?
+    fs.Fs.set_permissions(f1_s, 384u32)?
+    let m: memfs.Metadata = ops.Fs.stat(f1_s)?
+    let k: fs.FileKind = m.kind
+    assert(fsvfs.FileKind.eq(in k, in fsvfs.FileKind.Regular))
+    assert(fsvfs.Metadata.permissions(in m) == 384u32)
+    let out = fs.Fs.read_to_string(f1_s)?
+    fsvfs.remove_dir_all(dir_s)?
+    move out
+}
+
+fn check_type_identity(e: ops.FsError) -> memfs.FsError {
+    let as_fs: fs.FsError = e
+    let as_cap: fsvfs.FsError = as_fs
+    as_cap
+}
+
+@flat
+struct SmallBox {
+    x: i32,
+    y: i32,
+}
+
+cap CalcCap {
+    fn mix(in a: i32, in b: SmallBox) -> i32
+}
+
+fn call_calc_cap(v: i32, box_v: SmallBox) -> i32 needs CalcCap {
+    CalcCap.mix(in v, in box_v)
+}
+
+fn nested_fs_early_return(in inner: WeakLock[memfs.MemFs]) -> String needs fs.Fs, Alloc {
+    memfs.with_fs(in inner, || -> String {
+        let _ = (fs.Fs.write_file("/inner_only.txt", "inner") catch |_| assert(false))
+        return fs.Fs.read_to_string("/inner_only.txt") catch |_| String.new()
+    })
+}
+
+fn nested_fs_try_unwind(in inner: WeakLock[memfs.MemFs]) -> String needs fs.Fs, Alloc fails fsvfs.FsError {
+    memfs.with_fs(in inner, || -> String {
+        let _ = (fs.Fs.write_file("/inner_fail.txt", "before") catch |_| assert(false))
+        fs.Fs.read_to_string("/missing_inside_inner.txt") catch |e| {
+            return String.from_str(if fsvfs.FsError.eq(in e, in fsvfs.FsError.NotFound) { "caught-inner" } else { "bad" })
+        }
+    })
+}
+
+fn nested_direct_with_early_return(flag: bool) -> i32 needs CalcCap {
+    with CalcCap = CalcCap.{
+        mix: |in a, in b| (a * 100) + b.x + b.y,
+    } {
+        let sb = SmallBox.{ x: 1, y: 2 }
+        if flag {
+            return CalcCap.mix(in 2, in sb)
+        }
+    }
+    0
+}
+
+fn nested_fs_try_propagate(in inner: WeakLock[memfs.MemFs]) -> String needs fs.Fs, Alloc fails fsvfs.FsError {
+    with fs.Fs = fsvfs.Fs.{
+        read_file: |p| fails fsvfs.FsError {
+            var out = Vec.[u8].new()
+            var fail_opt = Option.[fsvfs.FsError].None
+            weak_section(inner) {
+            } upgrade |inout m| {
+                out = memfs.MemFs.read_file(in m, p) catch |e| {
+                    fail_opt = Option.[fsvfs.FsError].Some(e)
+                    Vec.[u8].new()
+                }
+            }
+            match fail_opt {
+                .Some(e) => fail e,
+                .None => move out,
+            }
+        },
+        read_file_bounded: |p, mb| fails fsvfs.FsError {
+            let _ = p
+            let _ = mb
+            fail fsvfs.FsError.NotFound
+        },
+        read_to_string: |p| fails fsvfs.FsError {
+            let _ = p
+            fail fsvfs.FsError.NotFound
+        },
+        write_file: |p, d| fails fsvfs.FsError {
+            let _ = p
+            let _ = d
+            fail fsvfs.FsError.NotFound
+        },
+        append_file: |p, d| fails fsvfs.FsError {
+            let _ = p
+            let _ = d
+            fail fsvfs.FsError.NotFound
+        },
+        exists: |p| {
+            let _ = p
+            false
+        },
+        is_file: |p| {
+            let _ = p
+            false
+        },
+        is_dir: |p| {
+            let _ = p
+            false
+        },
+        stat: |p| fails fsvfs.FsError {
+            let _ = p
+            fail fsvfs.FsError.NotFound
+        },
+        lstat: |p| fails fsvfs.FsError {
+            let _ = p
+            fail fsvfs.FsError.NotFound
+        },
+        mkdir: |p| fails fsvfs.FsError {
+            let _ = p
+            fail fsvfs.FsError.NotFound
+        },
+        mkdir_all: |p| fails fsvfs.FsError {
+            let _ = p
+            fail fsvfs.FsError.NotFound
+        },
+        read_dir: |p| fails fsvfs.FsError {
+            let _ = p
+            fail fsvfs.FsError.NotFound
+        },
+        remove_file: |p| fails fsvfs.FsError {
+            let _ = p
+            fail fsvfs.FsError.NotFound
+        },
+        remove_dir: |p| fails fsvfs.FsError {
+            let _ = p
+            fail fsvfs.FsError.NotFound
+        },
+        remove_dir_all: |p| fails fsvfs.FsError {
+            let _ = p
+            fail fsvfs.FsError.NotFound
+        },
+        rename: |a, b| fails fsvfs.FsError {
+            let _ = a
+            let _ = b
+            fail fsvfs.FsError.NotFound
+        },
+        copy_file: |a, b| fails fsvfs.FsError {
+            let _ = a
+            let _ = b
+            fail fsvfs.FsError.NotFound
+        },
+        symlink: |a, b| fails fsvfs.FsError {
+            let _ = a
+            let _ = b
+            fail fsvfs.FsError.NotFound
+        },
+        read_link: |p| fails fsvfs.FsError {
+            let _ = p
+            fail fsvfs.FsError.NotFound
+        },
+        hard_link: |a, b| fails fsvfs.FsError {
+            let _ = a
+            let _ = b
+            fail fsvfs.FsError.NotFound
+        },
+        canonicalize: |p| fails fsvfs.FsError {
+            let _ = p
+            fail fsvfs.FsError.NotFound
+        },
+        set_permissions: |p, m| fails fsvfs.FsError {
+            let _ = p
+            let _ = m
+            fail fsvfs.FsError.NotFound
+        },
+    } {
+        fs.Fs.read_to_string("/force_unwind")?
+    }
+}
+
+fn run_nested_fs_and_weaklock_suite() needs Alloc {
+    let outer = WeakLock.new(memfs.MemFs.new())
+    let inner = WeakLock.new(memfs.MemFs.new())
+    memfs.with_fs(in outer, || {
+        let _ = (fs.Fs.write_file("/outer.txt", "outer-val") catch |_| assert(false))
+        // Normal nested save/restore.
+        memfs.with_fs(in inner, || {
+            assert(!fs.Fs.exists("/outer.txt"))
+            let _ = (fs.Fs.write_file("/inner_norm.txt", "norm") catch |_| assert(false))
+        })
+        assert(fs.Fs.is_file("/outer.txt") and !fs.Fs.exists("/inner_norm.txt"))
+
+        // Early return unwind inside nested with Fs.
+        let r1 = nested_fs_early_return(in inner)
+        assert(String.as_str(r1) == "inner")
+        assert(fs.Fs.is_file("/outer.txt") and !fs.Fs.exists("/inner_only.txt"))
+
+        // Catch + ? error unwind inside nested with Fs restores outer Fs.
+        let r2 = nested_fs_try_unwind(in inner) catch |_| String.new()
+        assert(String.as_str(r2) == "caught-inner")
+        assert(fs.Fs.is_file("/outer.txt"))
+
+        var unwound_not_found = false
+        let _ = (nested_fs_try_propagate(in inner) catch |e| {
+            unwound_not_found = fsvfs.FsError.eq(in e, in fsvfs.FsError.NotFound)
+            String.new()
+        })
+        assert(unwound_not_found)
+        let outer_after = fs.Fs.read_to_string("/outer.txt") catch |_| String.new()
+        assert(String.as_str(outer_after) == "outer-val")
+    })
+
+    // WeakLock rvalue temporary drop (zero leaks) and fast_blk unlocked execution before upgrade.
+    var trace: i32 = 0
+    weak_section(WeakLock.new(String.from_str("rvalue-temp"))) {
+        trace = 10
+    } upgrade |inout s| {
+        assert((trace == 10) and (String.as_str(s) == "rvalue-temp"))
+        String.push_str(inout s, "-done")
+        trace = 20
+    }
+    assert(trace == 20)
+
+    // User-cap method taking in scalar + in small struct (tests regalloc/SROA by-ptr arg handling)
+    // and direct nested `with` early-return unwinding (`CLEANUP_USER_CAP`).
+    let sb = SmallBox.{ x: 3, y: 7 }
+    let mixed = {
+        with CalcCap = CalcCap.{
+            mix: |in a, in b| (a * 10) + b.x + b.y,
+        } {
+            let early = nested_direct_with_early_return(true)
+            assert(early == 203)
+            call_calc_cap(4, sb)
+        }
+    }
+    assert(mixed == 50)
+}
+
+fn run_memfs_contract_suite() needs Alloc {
+    let shared = WeakLock.new(memfs.MemFs.new())
+    let mem_res = memfs.with_fs(in shared, || {
+        layers.fs_contract("/")
+        shared_workflow("/") catch |_| {
+            assert(false)
+            String.new()
+        }
+    })
+    assert(String.as_str(mem_res) == "unified-fs")
+    weak_section(shared) {
+    } upgrade |inout m| {
+        assert(memfs.MemFs.entry_count(in m) == 0usize)
+    }
+    run_nested_fs_and_weaklock_suite()
+}
+
+fn main() needs Alloc {
+    let id_err = check_type_identity(fs.FsError.Loop)
+    assert(fsvfs.FsError.eq(in id_err, in memfs.FsError.Loop))
+
+    // 1. Run shared workflow + full fs_contract against MemFs with strict leak verification.
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 8192usize)
+    with Alloc = ta {
+        run_memfs_contract_suite()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
+
+    // 2. Run the exact same shared workflow + full fs_contract against real OS TempDir via with_os_fs.
+    let td = temp_dir.TempDir.new("stria_fs_cap_os") catch |_| {
+        assert(false)
+        return
+    }
+    let td_root = temp_dir.TempDir.path(in td)
+    let os_res = fs.with_os_fs(|| {
+        layers.fs_contract(td_root)
+        shared_workflow(td_root) catch |_| {
+            assert(false)
+            String.new()
+        }
+    })
+    assert(String.as_str(os_res) == "unified-fs")
+    temp_dir.TempDir.cleanup(move td)
+
+    io.println("fs-cap-unify-ok")
+}
+)"));
+
+    // 1. Bootstrap C11 compiler with STRIA_STD_DIR pinned directly to source std/.
+    const auto bootCPath = guard.path() / "fscap_boot.c";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDir);
+        const ProcResult bootEmit =
+            runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", bootCPath.string()});
+        ASSERT_EQ(bootEmit.exitCode, 0) << bootEmit.stderrText;
+        EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
+    }
+    compileAndRunStrictC11(bootCPath, guard.path(), "fs-cap-unify-ok\n", "fscap_boot_cc");
+
+    // 2. Self-hosted C11 emitter via selfHost->native with STRIA_STD_DIR pinned to source std/.
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto selfCPath = guard.path() / "fscap_self.c";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDir);
+        const ProcResult selfEmit =
+            runCommand({selfHost->native.string(), "emit-c", guard.path().string(), "-o", selfCPath.string()});
+        ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stderrText;
+        EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
+    }
+    compileAndRunStrictC11(selfCPath, guard.path(), "fs-cap-unify-ok\n", "fscap_self_cc");
+
+    // 3. Self-hosted zero-libc native Linux x86-64 ELF64 binary with PATH="" and STRIA_STD_DIR pinned to source std/.
+    const auto nativeBin = guard.path() / "fscap_native";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDir);
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult bNat =
+            runCommand({selfHost->native.string(), "build-native", guard.path().string(), "-o", nativeBin.string()});
+        ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+        EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+    }
+    {
+        const ProcResult rNat = runCommand({nativeBin.string()});
+        ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+        EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+        EXPECT_EQ(rNat.stdoutText, "fs-cap-unify-ok\n");
+    }
+}
+
+TEST(StdSysFoundationsTest, UnifiedFsCapSemaRejectionsDualCompiler)
+{
+    const auto stdDir = (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_fs_cap_neg");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    struct NegCase
+    {
+        const char* name;
+        const char* code;
+        const char* expectedBootDiag;
+        const char* expectedSelfDiag;
+    };
+
+    const NegCase cases[] = {
+        {
+            "multi_capset_with",
+            R"(module neg
+cap A { fn a() -> i32 }
+cap B { fn b() -> i32 }
+capset AB = A, B
+fn f() {
+    with AB = 1 {}
+}
+)",
+            "E_SEMA_UNKNOWN_CAP",
+            "E_SEMA_UNKNOWN_CAP",
+        },
+        {
+            "multi_capset_handler_lit",
+            R"(module neg
+cap A { fn a() -> i32 }
+cap B { fn b() -> i32 }
+capset AB = A, B
+fn f() {
+    let _ = AB.{ a: || 1 }
+}
+)",
+            "E_SEMA_UNKNOWN_STRUCT",
+            "E_SEMA_UNKNOWN_STRUCT",
+        },
+        {
+            "multi_capset_method_call",
+            R"(module neg
+cap A { fn a() -> i32 }
+cap B { fn b() -> i32 }
+capset AB = A, B
+fn f() -> i32 needs AB {
+    AB.a()
+}
+)",
+            "E_SEMA_NOT_A_VALUE",
+            "E_SEMA_UNKNOWN_",
+        },
+        {
+            "cap_handler_zeroed",
+            R"(module neg
+cap C { fn get() -> i32 }
+fn f() {
+    with C = C.{ ..zeroed } {}
+}
+)",
+            "E_SEMA_CAP_HANDLER",
+            "E_SEMA_CAP_HANDLER",
+        },
+        {
+            "cap_handler_missing_method",
+            R"(module neg
+cap C {
+    fn a() -> i32
+    fn b() -> i32
+}
+fn f() {
+    with C = C.{ a: || 1 } {}
+}
+)",
+            "E_SEMA_MISSING_FIELD",
+            "E_SEMA_MISSING_FIELD",
+        },
+        {
+            "cap_handler_duplicate_method",
+            R"(module neg
+cap C { fn a() -> i32 }
+fn f() {
+    with C = C.{ a: || 1, a: || 2 } {}
+}
+)",
+            "E_SEMA_DUPLICATE_FIELD_INIT",
+            "E_SEMA_DUPLICATE_FIELD_INIT",
+        },
+        {
+            "cap_handler_unknown_method",
+            R"(module neg
+cap C { fn a() -> i32 }
+fn f() {
+    with C = C.{ a: || 1, bogus: || 2 } {}
+}
+)",
+            "E_SEMA_UNKNOWN_FIELD",
+            "E_SEMA_UNKNOWN_FIELD",
+        },
+        {
+            "cap_handler_non_fn_value",
+            R"(module neg
+cap C { fn a() -> i32 }
+fn f() {
+    with C = C.{ a: 42 } {}
+}
+)",
+            "E_SEMA_CAP_HANDLER",
+            "E_SEMA_CAP_HANDLER",
+        },
+        {
+            "cap_handler_extra_needs",
+            R"(module neg
+cap C { fn a() -> i32 }
+cap D { fn d() -> i32 }
+fn helper() -> i32 needs D { D.d() }
+fn f() needs D {
+    with C = C.{ a: helper } {}
+}
+)",
+            "E_SEMA_CAP_HANDLER_NEEDS",
+            "E_SEMA_CAP_HANDLER_NEEDS",
+        },
+        {
+            "cap_handler_sig_mismatch_param",
+            R"(module neg
+cap C { fn a(x: i32) -> i32 }
+fn f() {
+    with C = C.{ a: |x: i64| i32.trunc(x) } {}
+}
+)",
+            "E_SEMA_CAP_HANDLER_SIG",
+            "E_SEMA_CAP_HANDLER_SIG",
+        },
+        {
+            "cap_handler_sig_mismatch_fails",
+            R"(module neg
+enum E1 { A }
+enum E2 { B }
+cap C { fn a() -> i32 fails E1 }
+fn bad() -> i32 fails E2 {
+    fail E2.B
+}
+fn f() {
+    with C = C.{ a: bad } {}
+}
+)",
+            "E_SEMA_CAP_HANDLER_SIG",
+            "E_SEMA_CAP_HANDLER_SIG",
+        },
+        {
+            "cap_handler_immut_mut_closure",
+            R"(module neg
+cap C { fn a() -> i32 }
+fn f() {
+    var x: i32 = 0
+    with C = C.{
+        a: || {
+            x = x + 1
+            x
+        },
+    } {}
+}
+)",
+            "E_SEMA_CLOSURE_MUT_CAPTURE",
+            "E_SEMA_CAP_HANDLER_SIG",
+        },
+        {
+            "cap_handler_immut_fn_mut_var",
+            R"(module neg
+cap C { fn a() -> i32 }
+fn f() {
+    var x: i32 = 0
+    let m: fn mut() -> i32 = || {
+        x = x + 1
+        x
+    }
+    with C = C.{ a: m } {}
+}
+)",
+            "E_SEMA_CAP_HANDLER_SIG",
+            "E_SEMA_CAP_HANDLER_SIG",
+        },
+        {
+            "cap_handler_par_cap_non_par_closure",
+            R"(module neg
+par cap C { fn a() -> i32 }
+fn f() {
+    with C = C.{ a: || 1 } {}
+}
+)",
+            "E_SEMA_CAP_HANDLER_SIG",
+            "E_SEMA_CAP_HANDLER_SIG",
+        },
+        {
+            "cap_handler_escape_with_alloc",
+            R"(module neg
+import std/mem as mem
+cap C { fn a() -> i32 }
+fn f() {
+    var ta = mem.TestingAllocator.with_capacity(4096usize, 64usize)
+    let _ = {
+        with Alloc = ta {
+            let local_x: i32 = 7
+            C.{ a: || local_x }
+        }
+    }
+}
+)",
+            "E_SEMA_ALLOC_ESCAPE",
+            "E_SEMA_ALLOC_ESCAPE",
+        },
+        {
+            "cap_handler_escape_block",
+            R"(module neg
+cap C { fn a() -> i32 }
+fn f() {
+    let _ = {
+        let local_x: i32 = 7
+        C.{ a: || local_x }
+    }
+}
+)",
+            "E_SEMA_VIEW_ESCAPE",
+            "E_SEMA_VIEW_ESCAPE",
+        },
+        {
+            "cap_handler_pin_conflict",
+            R"(module neg
+cap C { mut fn bump() -> i32 }
+fn f() {
+    var x: i32 = 0
+    with C = C.{
+        bump: || {
+            x = x + 1
+            x
+        },
+    } {
+        x = 99
+    }
+}
+)",
+            "E_SEMA_ALIAS_CONFLICT",
+            "E_SEMA_ALIAS_CONFLICT",
+        },
+    };
+
+    for (const auto& tc : cases) {
+        SCOPED_TRACE(tc.name);
+        const auto filePath = guard.path() / (std::string(tc.name) + ".stria");
+        ASSERT_TRUE(StriaTest::writeTextFile(filePath, tc.code));
+
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDir);
+        const ProcResult bootRes = runCommand({STRIA_BIN_PATH, "check", "--json", filePath.string()});
+        EXPECT_NE(bootRes.exitCode, 0) << "bootstrap unexpectedly accepted " << tc.name << "\n" << bootRes.stdoutText;
+        EXPECT_NE(bootRes.stdoutText.find(tc.expectedBootDiag), std::string::npos)
+            << "bootstrap missing " << tc.expectedBootDiag << " for " << tc.name << "\nstdout:\n"
+            << bootRes.stdoutText << "\nstderr:\n"
+            << bootRes.stderrText;
+
+        const ProcResult selfRes = runCommand({selfHost->native.string(), "check", "--json", filePath.string()});
+        EXPECT_NE(selfRes.exitCode, 0) << "self-hosted unexpectedly accepted " << tc.name << "\n" << selfRes.stdoutText;
+        EXPECT_NE(selfRes.stdoutText.find(tc.expectedSelfDiag), std::string::npos)
+            << "self-hosted missing " << tc.expectedSelfDiag << " for " << tc.name << "\nstdout:\n"
+            << selfRes.stdoutText << "\nstderr:\n"
+            << selfRes.stderrText;
+
+        if (std::string_view(tc.name) == "multi_capset_with") {
+            EXPECT_NE(bootRes.stdoutText.find("Use a single capability."), std::string::npos) << bootRes.stdoutText;
+            EXPECT_NE(selfRes.stdoutText.find("Use a single capability."), std::string::npos) << selfRes.stdoutText;
+            EXPECT_EQ(bootRes.stdoutText.find(';'), std::string::npos) << bootRes.stdoutText;
+            EXPECT_EQ(selfRes.stdoutText.find(';'), std::string::npos) << selfRes.stdoutText;
+        }
+    }
+
+    // Native backend rejects recursive decorator handlers calling the same bound capability.
+    const auto recDir = guard.path() / "rec_cap_decorator";
+    ASSERT_TRUE(StriaTest::writeTextFile(recDir / "stria.toml", R"(
+[package]
+name = "reccapdec"
+version = "0.1.0"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(recDir / "src/main.stria", R"(
+module main
+
+cap C {
+    fn f() -> i32
+}
+
+fn wrap() -> i32 needs C {
+    with C = C.{
+        f: || {
+            let v = C.f()
+            v + 1
+        },
+    } {
+        C.f()
+    }
+}
+
+fn main() {
+    with C = C.{
+        f: || 1,
+    } {
+        let _ = wrap()
+    }
+}
+)"));
+    const auto recOut = guard.path() / "rec_cap_native";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDir);
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult bNat =
+            runCommand({selfHost->native.string(), "build-native", recDir.string(), "-o", recOut.string()});
+        EXPECT_NE(bNat.exitCode, 0) << "native backend unexpectedly accepted recursive same-cap decorator\nstdout:\n"
+                                    << bNat.stdoutText << "\nstderr:\n"
+                                    << bNat.stderrText;
+        const std::string combined = bNat.stdoutText + "\n" + bNat.stderrText;
+        EXPECT_NE(combined.find("E_EMIT_NATIVE"), std::string::npos) << combined;
     }
 }
 #endif

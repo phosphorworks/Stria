@@ -3,9 +3,10 @@
 
 module std/fs
 
-// Facade re-exporting filesystem operations from std/fs/ops and path utilities from std/fs/path.
+// Facade re-exporting filesystem capability, operations from std/fs/ops, and path utilities from std/fs/path.
 // Targets Linux x86-64 via std/fs/ops.
 
+import std/fs/vfs as fsvfs
 import std/fs/ops as ops
 import std/fs/path as path
 import std/io/stream as stream
@@ -13,13 +14,19 @@ import std/mem as mem
 import std/os/linux as linux
 import std/rand/entropy as entropy
 
-// ---- Filesystem types ----
-pub type FsError = ops.FsError
-pub type FileKind = ops.FileKind
-pub type Metadata = ops.Metadata
+// ---- Filesystem types and capability ----
+pub type FsError = fsvfs.FsError
+pub type FileKind = fsvfs.FileKind
+pub type Metadata = fsvfs.Metadata
 pub type OpenOptions = ops.OpenOptions
 pub type File = ops.File
-pub type WalkEntry = ops.WalkEntry
+pub type WalkEntry = fsvfs.WalkEntry
+pub capset Fs = fsvfs.Fs
+
+// Executes f with the unified Fs capability bound to real OS filesystem operations.
+pub fn with_os_fs[R](f: fn mut() -> R needs Fs, Alloc) -> R needs Alloc {
+    ops.with_os_fs(f)
+}
 
 // ---- Metadata and query operations ----
 pub fn stat(p: Str) -> Metadata fails FsError { ops.stat(p)? }
@@ -42,6 +49,7 @@ pub fn symlink(target: Str, link_path: Str) fails FsError { ops.symlink(target, 
 pub fn hard_link(src: Str, dst: Str) fails FsError { ops.hard_link(src, dst)? }
 pub fn read_link(p: Str) -> String needs Alloc fails FsError { ops.read_link(p)? }
 pub fn set_permissions(p: Str, mode: u32) fails FsError { ops.set_permissions(p, mode)? }
+pub fn chmod(p: Str, mode: u32) fails FsError { ops.chmod(p, mode)? }
 pub fn canonicalize(p: Str) -> String needs Alloc fails FsError { ops.canonicalize(p)? }
 pub fn mkdir(p: Str) fails FsError { ops.mkdir(p)? }
 pub fn mkdir_all(p: Str) fails FsError { ops.mkdir_all(p)? }
@@ -103,6 +111,23 @@ fn make_facade_test_root() -> String needs Alloc {
     }
     let leaf = String.fmt("stria_fs_facade_{}_{}", i64.from(linux.getpid()), r)
     join(String.as_str(base), String.as_str(leaf))
+}
+
+fn run_facade_cap_check() needs Alloc {
+    let cap_root = make_facade_test_root()
+    let cap_root_s = String.as_str(cap_root)
+    let cap_read = with_os_fs(|| {
+        let _ = (Fs.mkdir_all(cap_root_s) catch |_| assert(false))
+        let cf = join(cap_root_s, "cap.txt")
+        let _ = (Fs.write_file(String.as_str(cf), "facade-cap") catch |_| assert(false))
+        let txt = Fs.read_to_string(String.as_str(cf)) catch |_| {
+            assert(false)
+            String.new()
+        }
+        let _ = (Fs.remove_dir_all(cap_root_s) catch |_| assert(false))
+        move txt
+    })
+    assert(String.as_str(cap_read) == "facade-cap")
 }
 
 test "std fs facade re-exports ops and path end to end" {
@@ -188,6 +213,8 @@ test "std fs facade re-exports ops and path end to end" {
         }
         assert(copied_n == 6u64)
         let _ = (set_permissions(String.as_str(f2), 420u32) catch |_| assert(false))
+        let _ = (chmod(String.as_str(f2), 384u32) catch |_| assert(false))
+        let _ = (chmod(String.as_str(f2), 420u32) catch |_| assert(false))
 
         let hl = join(String.as_str(sub), "hard.txt")
         let _ = (hard_link(String.as_str(f1), String.as_str(hl)) catch |_| assert(false))
@@ -277,6 +304,9 @@ test "std fs facade re-exports ops and path end to end" {
         let _ = (remove_dir(String.as_str(empty_d)) catch |_| assert(false))
         let _ = (remove_file(String.as_str(f3_renamed)) catch |_| assert(false))
         let _ = (remove_dir_all(root_s) catch |_| assert(false))
+
+        // Unified Fs capability facade check via with_os_fs.
+        run_facade_cap_check()
     }
     let st = mem.TestingAllocator.stats(in ta)
     assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
