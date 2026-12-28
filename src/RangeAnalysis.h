@@ -1926,8 +1926,8 @@ inline bool isBinopOverflowFree(const RangeState& st, const AstPool& ast, const 
             return checkedSubI64(rl.loS, rr.hiS, lo) && checkedSubI64(rl.hiS, rr.loS, hi) && lo >= typeMinI64(pbits)
                 && hi <= typeMaxI64(pbits);
         }
-        uint64_t lo = 0, hi = 0;
-        return checkedSubU64(rl.loU, rr.hiU, lo) && checkedSubU64(rl.hiU, rr.loU, hi) && hi <= typeMaxU64(pbits);
+        uint64_t lo = 0;
+        return checkedSubU64(rl.loU, rr.hiU, lo);
     }
     if (op == TokenKind::Star) {
         if (isSigned) {
