@@ -8,6 +8,7 @@
 #if defined(__linux__) && defined(__x86_64__)
 #include "SelfHostTestHelpers.h"
 
+#include <sched.h>
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -33,6 +34,21 @@ bool writeFileBytes(const std::filesystem::path& path, std::string_view data)
     std::ofstream out(path, std::ios::binary);
     out.write(data.data(), static_cast<std::streamsize>(data.size()));
     return out.good();
+}
+
+int findFirstAllowedCpu()
+{
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) != 0) {
+        return -1;
+    }
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &set)) {
+            return cpu;
+        }
+    }
+    return -1;
 }
 
 uint32_t countRbpMemoryAccesses(std::string_view disasm)
@@ -3850,6 +3866,532 @@ __attribute__((destructor)) static void check_zero_allocs(void) {
                 << "expected zero mmap heap allocations in native zero_heap_proof:\n"
                 << traceRes.stderrText;
         }
+    }
+}
+
+TEST(NativePerfParityTest, IndependentForAndTableParEachWorkstealingParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_par_ws");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kParSrc = R"(module par_ws_test
+
+table Particle {
+    px: f32,
+    vx: f32,
+    energy: u64,
+}
+
+fn mix_u64(x: u64, salt: u64) -> u64 {
+    var v = x ^ salt
+    v = (v ^ (v >> 30u64)) *% 0xbf58476d1ce4e5b9u64
+    v = (v ^ (v >> 27u64)) *% 0x94d049bb133111ebu64
+    v ^ (v >> 31u64)
+}
+
+fn transform_row(inout row: Vec[u64], salt: u64) {
+    var row_sl = Vec.as_mut_slice(inout row)
+    independent for inout cell in row_sl {
+        cell = mix_u64(cell, salt)
+    }
+}
+
+fn sroa_len_capture_helper(
+    s0: view [u64],
+    s1: view [u64],
+    s2: view [f32],
+    inout out_v: Vec[u64],
+) -> u64 {
+    let n0 = Slice.len(s0)
+    let n1 = Slice.len(s1)
+    let n2 = Slice.len(s2)
+    let k0 = u64.from(n0) +% 11u64
+    let k1 = u64.from(n1) +% 23u64
+    let k2 = u64.from(n2) +% 37u64
+    let k3 = k0 ^ k1
+    let k4 = k1 ^ k2
+    let k5 = k2 ^ k0
+    let k6 = k3 +% k4
+    let k7 = k4 +% k5
+    var out_sl = Vec.as_mut_slice(inout out_v)
+    independent for inout x in out_sl {
+        x = x ^ u64.from(n0) ^ u64.from(n1) ^ u64.from(n2) ^ k0 ^ k1 ^ k2 ^ k3 ^ k4 ^ k5 ^ k6 ^ k7
+    }
+    u64.from(n0 + n1 + n2) ^ k6 ^ k7
+}
+
+fn fnv_u64(xs: view [u64]) -> u64 {
+    var h: u64 = 14695981039346656037u64
+    for i in 0usize..Slice.len(xs) {
+        h = (h ^ xs[i]) *% 1099511628211u64
+    }
+    h
+}
+
+fn fnv_f32(xs: view [f32]) -> u64 {
+    var h: u64 = 14695981039346656037u64
+    for i in 0usize..Slice.len(xs) {
+        let bits = bitcast.[u32](xs[i])
+        h = (h ^ u64.from(bits)) *% 1099511628211u64
+    }
+    h
+}
+
+fn main() -> i32 needs Alloc, Tasks {
+    // 1. Large float slice transform with captured scalars, inner loop, and continue.
+    let n: usize = 32768usize
+    var dst_f = Vec.[f32].with_capacity(n)
+    Vec.resize(inout dst_f, n, 0.0f32)
+    for i in 0usize..n {
+        dst_f[i] = f32.from(i32.trunc(i % 997usize)) * 0.25f32 - 50.0f32
+    }
+    let alpha: f32 = 1.75f32
+    let beta: f32 = 12.5f32
+    var dst_m1 = Vec.as_mut_slice(inout dst_f)
+    independent for inout x in dst_m1 {
+        if x < -45.0f32 {
+            x = x + 1.0f32
+            continue
+        }
+        var acc = x * alpha + beta
+        for _ in 0u32..4u32 {
+            acc = acc * 0.995f32 + 0.125f32
+        }
+        x = acc
+    }
+
+    // 2. Slice `independent for inout` wrap-around (same shape as boids).
+    let world_w: f32 = 100.0f32
+    var dst_m2 = Vec.as_mut_slice(inout dst_f)
+    independent for inout x in dst_m2 {
+        if x < 0.0f32 {
+            x = x + world_w
+            if x >= world_w {
+                x = 0.0f32
+            }
+        } else if x >= world_w {
+            x = x - world_w
+            if x >= world_w {
+                x = 0.0f32
+            }
+        }
+    }
+
+    // 3. Large integer Vec transform calling a pure Stria helper.
+    var ints = Vec.[u64].with_capacity(n)
+    Vec.resize(inout ints, n, 0u64)
+    for i in 0usize..n {
+        ints[i] = u64.from(i)
+    }
+    let salt: u64 = 0x9e3779b97f4a7c15u64
+    var ints_m1 = Vec.as_mut_slice(inout ints)
+    independent for inout v in ints_m1 {
+        v = mix_u64(v, salt)
+    }
+
+    // 4. Nested 2D `independent for` runs the inner loop serially without deadlock.
+    let rows: usize = 32usize
+    let cols: usize = 128usize
+    var grid = Vec.[Vec[u64]].with_capacity(rows)
+    for r in 0usize..rows {
+        var row_v = Vec.[u64].with_capacity(cols)
+        Vec.resize(inout row_v, cols, 0u64)
+        for c in 0usize..cols {
+            row_v[c] = u64.from(r * 1000usize + c)
+        }
+        Vec.push(inout grid, move row_v)
+    }
+    let grid_salt: u64 = 0x12345678u64
+    var grid_sl = Vec.as_mut_slice(inout grid)
+    independent for inout row in grid_sl {
+        transform_row(inout row, grid_salt)
+    }
+    var grid_hash: u64 = 14695981039346656037u64
+    for r in 0usize..rows {
+        for c in 0usize..cols {
+            grid_hash = (grid_hash ^ grid[r][c]) *% 1099511628211u64
+        }
+    }
+
+    // 5. Edge cases cover tiny loops, empty ranges, single elements, and signed or offset ranges.
+    var tiny = [10u64, 20u64, 30u64, 40u64]
+    let k_mul: u64 = 3u64
+    independent for inout v in tiny {
+        v = v * k_mul
+    }
+    var single_arr = [42u64]
+    independent for inout v in single_arr {
+        v = v + 8u64
+    }
+    var ro_buf = Vec.[u64].with_capacity(512usize)
+    Vec.resize(inout ro_buf, 512usize, 0u64)
+    for i in 0usize..256usize {
+        ro_buf[i] = u64.from(i) + 72u64
+    }
+    for i in 300usize..500usize {
+        ro_buf[i] = u64.from(i * 3usize + 1usize)
+    }
+    let ro_v = Vec.as_slice(ro_buf)
+    let empty_a: usize = 10usize
+    let empty_b: usize = 10usize
+    let empty_lo: usize = 5usize
+    independent for _ in empty_a..empty_b {
+        assert(false)
+    }
+    independent for _ in empty_a..empty_lo {
+        assert(false)
+    }
+    let neg_hi: i64 = -2i64
+    let neg_lo: i64 = -10i64
+    independent for _ in neg_hi..neg_lo {
+        assert(false)
+    }
+    // Single-element inclusive range.
+    let single_ran = Atomic.new(0u32)
+    independent for i in 7usize..=7usize {
+        assert(i == 7usize)
+        Atomic.store(single_ran, 1u32, .release)
+    }
+    assert(Atomic.load(single_ran, .acquire) == 1u32)
+    // Verify negative inclusive range -128..=127 against ro_v.
+    let neg_ran = Atomic.new(0u32)
+    independent for v in -128i64..=127i64 {
+        let slot = usize.from(v + 128i64)
+        assert(ro_v[slot] == u64.from(v + 200i64))
+        if v == 127i64 {
+            Atomic.store(neg_ran, 1u32, .release)
+        }
+    }
+    assert(Atomic.load(neg_ran, .acquire) == 1u32)
+    // Verify non-zero start exclusive range 300..500 against ro_v.
+    let nz_ran = Atomic.new(0u32)
+    independent for i in 300usize..500usize {
+        assert(ro_v[i] == u64.from(i * 3usize + 1usize))
+        if i == 499usize {
+            Atomic.store(nz_ran, 1u32, .release)
+        }
+    }
+    assert(Atomic.load(nz_ran, .acquire) == 1u32)
+
+    // 6. Table.par_each with sparse tombstones, captured scalar, and early lambda return.
+    let tn: usize = 4096usize
+    var tbl = Particle.new(tn)
+    var ids = Vec.[Id[Particle]].with_capacity(tn)
+    for i in 0usize..tn {
+        let id = Table.insert(inout tbl, Particle.{
+            px: f32.from(i32.trunc(i % 251usize)),
+            vx: 1.5f32,
+            energy: u64.from(i + 1usize),
+        })
+        Vec.push(inout ids, id)
+    }
+    for i in 0usize..tn {
+        if (i % 7usize) == 0usize {
+            let _ = Table.remove(inout tbl, ids[i])
+        }
+    }
+    let dt: f32 = 0.5f32
+    Table.par_each(inout tbl.col.px, in tbl.col.vx, inout tbl.col.energy, par |idx, inout p, v, inout e| {
+        if (idx % 13usize) == 0usize {
+            return
+        }
+        p = p + (v * dt)
+        e = mix_u64(e, u64.from(idx))
+    })
+    var tbl_hash: u64 = 14695981039346656037u64
+    Table.each(in tbl.col.px, in tbl.col.energy, |idx, p, e| {
+        let pb = u64.from(bitcast.[u32](p))
+        tbl_hash = (tbl_hash ^ (u64.from(idx) ^ pb ^ e)) *% 1099511628211u64
+    })
+
+    // 7. Sequential reuse of the same worker pool across another parallel loop.
+    let salt2: u64 = 0x517cc1b727220a95u64
+    var ints_m2 = Vec.as_mut_slice(inout ints)
+    independent for inout v in ints_m2 {
+        v = mix_u64(v, salt2)
+    }
+
+    // 8. Capture virtual SROA Slice.len aliases under high register pressure inside independent for.
+    let sroa_len_hash = sroa_len_capture_helper(
+        Vec.as_slice(ro_buf),
+        Slice.as_view(tiny),
+        Vec.as_slice(dst_f),
+        inout ints,
+    )
+
+    io.println(fnv_f32(Vec.as_slice(dst_f)))
+    io.println(fnv_u64(Vec.as_slice(ints)))
+    io.println(grid_hash)
+    io.println(tiny[0usize] + tiny[1usize] + tiny[2usize] + tiny[3usize] + single_arr[0usize])
+    io.println(tbl_hash)
+    io.println(sroa_len_hash)
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "par_ws.stria";
+    const auto natBin = guard.path() / "par_ws_native";
+    const auto cBin = guard.path() / "par_ws_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kParSrc));
+
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult natBuild =
+            runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+        EXPECT_TRUE(natBuild.stderrText.empty()) << natBuild.stderrText;
+    }
+
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+    EXPECT_TRUE(cBuild.stderrText.empty()) << cBuild.stderrText;
+
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_TRUE(cRun.stderrText.empty()) << cRun.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText) << "multi-core native output diverged from C11 reference";
+
+    const int allowedCpu = findFirstAllowedCpu();
+    if (allowedCpu >= 0 && StriaTest::hasExecutableInPath("taskset")) {
+        const ProcResult singleCoreRun = runCommand({"taskset", "-c", std::to_string(allowedCpu), natBin.string()});
+        ASSERT_EQ(singleCoreRun.exitCode, 0) << singleCoreRun.stderrText;
+        EXPECT_TRUE(singleCoreRun.stderrText.empty()) << singleCoreRun.stderrText;
+        EXPECT_EQ(singleCoreRun.stdoutText, cRun.stdoutText) << "single-core taskset native output diverged from C11";
+    }
+
+    // Verify the parallel binary emits lock xadd work-stealing and a non-parallel binary omits the pool entirely.
+    constexpr std::string_view kPlainSrc = R"(module plain_no_par
+fn main() -> i32 {
+    var acc: i32 = 0
+    for i in 0..100 {
+        acc = acc + i
+    }
+    if acc == 4950 { 0 } else { 1 }
+}
+)";
+    const auto plainSrc = guard.path() / "plain.stria";
+    const auto plainBin = guard.path() / "plain_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(plainSrc, kPlainSrc));
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult plainBuild =
+            runCommand({selfHost->native.string(), "build-native", plainSrc.string(), "-o", plainBin.string()});
+        ASSERT_EQ(plainBuild.exitCode, 0) << plainBuild.stderrText;
+        EXPECT_TRUE(plainBuild.stderrText.empty()) << plainBuild.stderrText;
+    }
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult parDis = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", natBin.string()});
+        ASSERT_EQ(parDis.exitCode, 0) << parDis.stderrText;
+        EXPECT_NE(parDis.stdoutText.find("lock xadd QWORD PTR"), std::string::npos)
+            << "expected 64-bit lock xadd work-stealing in parallel native binary";
+        EXPECT_NE(parDis.stdoutText.find("0x50f00"), std::string::npos)
+            << "expected Linux clone thread flags in parallel native binary";
+
+        const ProcResult plainDis = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                                "--adjust-vma=0x400000", plainBin.string()});
+        ASSERT_EQ(plainDis.exitCode, 0) << plainDis.stderrText;
+        EXPECT_EQ(plainDis.stdoutText.find("0x50f00"), std::string::npos)
+            << "non-parallel binary must not emit Linux worker pool runtime";
+        EXPECT_EQ(plainDis.stdoutText.find("lock xadd QWORD PTR"), std::string::npos)
+            << "non-parallel binary must not emit work-stealing lock xadd";
+    }
+}
+
+TEST(NativePerfParityTest, FreeBsdParallelLoopsFallbackSeriallyWithoutLinuxClone)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_fbsd_par_fallback");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kFbsdParSrc = R"(module fbsd_par
+
+table Item {
+    val: i64,
+}
+
+fn main() -> i32 needs Alloc, Tasks {
+    var xs = Vec.[i64].with_capacity(256usize)
+    Vec.resize(inout xs, 256usize, 1i64)
+    var sl = Vec.as_mut_slice(inout xs)
+    independent for i in 0usize..256usize {
+        sl[i] = i64.from(i) * 2i64
+    }
+    independent for inout x in sl {
+        x = x + 1i64
+    }
+    var tbl = Item.new(128usize)
+    for i in 0usize..128usize {
+        let _ = Table.push(inout tbl, Item.{ val: i64.from(i) })
+    }
+    Table.par_each(inout tbl.col.val, par |_, inout v| {
+        v = v * 3i64
+    })
+    var sum: i64 = 0i64
+    Table.each(in tbl.col.val, |_, v| {
+        sum = sum + v
+    })
+    if (sl[10usize] == 21i64) and (sum == 24384i64) { 0 } else { 1 }
+}
+)";
+    const auto srcPath = guard.path() / "fbsd_par.stria";
+    const auto outPath = guard.path() / "fbsd_par.elf";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kFbsdParSrc));
+
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult buildRes =
+            runCommand({selfHost->native.string(), "build-native", "--target=x86_64-freebsd-elf", srcPath.string(),
+                        "-o", outPath.string()});
+        ASSERT_EQ(buildRes.exitCode, 0) << buildRes.stderrText;
+        EXPECT_TRUE(buildRes.stderrText.empty()) << buildRes.stderrText;
+    }
+
+    std::string elfBytes;
+    ASSERT_TRUE(readFileBytes(outPath, elfBytes));
+    ASSERT_GE(elfBytes.size(), 64U);
+    EXPECT_EQ(static_cast<unsigned char>(elfBytes[0]), 0x7FU);
+    EXPECT_EQ(elfBytes[1], 'E');
+    EXPECT_EQ(elfBytes[2], 'L');
+    EXPECT_EQ(elfBytes[3], 'F');
+    EXPECT_EQ(static_cast<unsigned char>(elfBytes[7]), 9U) << "expected ELFOSABI_FREEBSD (9)";
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", outPath.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+        EXPECT_EQ(disRes.stdoutText.find("0x50f00"), std::string::npos)
+            << "FreeBSD ELF must never emit Linux CLONE_THREAD flags";
+        EXPECT_EQ(disRes.stdoutText.find("lock xadd QWORD PTR"), std::string::npos)
+            << "FreeBSD ELF must fall back serially without Linux work-stealing runtime";
+    }
+}
+
+TEST(NativePerfParityTest, ParallelLoopRejectsUnsafeDropAndWithAllocCallees)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_par_unsafe_callee");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDir.string());
+
+    constexpr std::string_view kUnsafeCalleeSrc = R"(module par_unsafe_callee
+
+import std/mem as mem
+
+fn use_with_alloc_indirect(inout fba: mem.FixedBufferAllocator) {
+    with Alloc = fba {
+        var tmp = Vec.[u64].with_capacity(8usize)
+        Vec.push(inout tmp, 42u64)
+        Vec.push(inout tmp, 99u64)
+    }
+}
+
+fn wrap_with_alloc(inout fba: mem.FixedBufferAllocator) {
+    use_with_alloc_indirect(inout fba)
+}
+
+fn mutate_and_drop_vec(inout row: Vec[u64]) {
+    let _ = Vec.pop(inout row)
+    Vec.clear(inout row)
+}
+
+fn local_drop_helper(inout v: u64) {
+    var empty_v = Vec.[u64].new()
+    var empty_s = String.new()
+    v = v + u64.from(Vec.len(empty_v)) + u64.from(String.len(empty_s)) + 1u64
+}
+
+fn main() -> i32 needs Alloc {
+    let n: usize = 128usize
+    var allocs = Vec.[mem.FixedBufferAllocator].with_capacity(n)
+    for _ in 0usize..n {
+        Vec.push(inout allocs, mem.FixedBufferAllocator.new(4096usize))
+    }
+    var alloc_sl = Vec.as_mut_slice(inout allocs)
+    independent for inout fba in alloc_sl {
+        wrap_with_alloc(inout fba)
+    }
+
+    var rows = Vec.[Vec[u64]].with_capacity(n)
+    for i in 0usize..n {
+        var r = Vec.[u64].with_capacity(4usize)
+        Vec.push(inout r, u64.from(i))
+        Vec.push(inout r, u64.from(i + 1usize))
+        Vec.push(inout rows, move r)
+    }
+    var rows_sl = Vec.as_mut_slice(inout rows)
+    independent for inout row in rows_sl {
+        mutate_and_drop_vec(inout row)
+    }
+
+    var nums = Vec.[u64].with_capacity(n)
+    Vec.resize(inout nums, n, 10u64)
+    var nums_sl = Vec.as_mut_slice(inout nums)
+    independent for inout x in nums_sl {
+        local_drop_helper(inout x)
+    }
+
+    var total: u64 = 0u64
+    for i in 0usize..n {
+        total = total + nums[i] + u64.from(Vec.len(rows[i]))
+    }
+    io.println(total)
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "unsafe_callee.stria";
+    const auto natBin = guard.path() / "unsafe_callee_native";
+    const auto cBin = guard.path() / "unsafe_callee_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kUnsafeCalleeSrc));
+
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult natBuild =
+            runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+        EXPECT_TRUE(natBuild.stderrText.empty()) << natBuild.stderrText;
+    }
+
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+    EXPECT_TRUE(cBuild.stderrText.empty()) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+    EXPECT_TRUE(cRun.stderrText.empty()) << cRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", natBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+        EXPECT_EQ(disRes.stdoutText.find("0x50f00"), std::string::npos)
+            << "unsafe callees must fall back serially and omit the worker pool";
+        EXPECT_EQ(disRes.stdoutText.find("lock xadd QWORD PTR"), std::string::npos)
+            << "unsafe callees must fall back serially and omit work-stealing";
     }
 }
 
