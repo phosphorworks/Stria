@@ -1,0 +1,493 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/collections/slot_map
+
+import std/hash/wyhash as wyhash
+import std/mem as mem
+import std/traits as traits
+
+const FREE_NONE: u32 = 0xFFFF_FFFFu32
+const GEN_MAX: u32 = 0xFFFF_FFFFu32
+const SLOT_KEY_HASH_SEED: u64 = 0x9E3779B97F4A7C15u64
+
+// Generational handle referencing a slot inside a SlotMap.
+// A key with gen == 0 is the null sentinel and never refers to a live entry.
+@flat @zero_pad
+pub struct SlotKey {
+    index: u32,
+    gen: u32,
+}
+
+impl SlotKey {
+    // Returns the null SlotKey sentinel.
+    pub fn null() -> Self {
+        Self.{ index: 0u32, gen: 0u32 }
+    }
+
+    // Reports whether k is the null sentinel.
+    pub fn is_null(k: Self) -> bool {
+        k.gen == 0u32
+    }
+
+    // Returns the slot index component of k.
+    pub fn index(k: Self) -> u32 {
+        k.index
+    }
+
+    // Returns the generation counter component of k.
+    pub fn gen(k: Self) -> u32 {
+        k.gen
+    }
+}
+
+impl traits.Eq for SlotKey {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        (a.index == b.index) and (a.gen == b.gen)
+    }
+}
+
+impl traits.Ord for SlotKey {
+    pub fn cmp(in a: Self, in b: Self) -> i32 {
+        let ci = u32.cmp(a.index, b.index)
+        if ci != 0 {
+            return ci
+        }
+        u32.cmp(a.gen, b.gen)
+    }
+}
+
+impl traits.Hash for SlotKey {
+    pub fn hash(in v: Self) -> u64 {
+        let packed = (u64.from(v.gen) << 32u64) | u64.from(v.index)
+        wyhash.hash_u64(packed, SLOT_KEY_HASH_SEED)
+    }
+}
+
+// Generational arena map with dense value storage and O(1) insert, lookup, and removal.
+// Supports both Plain and Affine T and retires slots cleanly at generation u32.MAX to prevent ABA wrap-around.
+pub struct SlotMap[T] {
+    gens: Vec[u32],
+    slot_dense: Vec[u32],
+    occupied: Vec[u8],
+    free_head: u32,
+    dense_vals: Vec[T],
+    dense_slots: Vec[u32],
+}
+
+fn slot_resolve[T](in m: SlotMap[T], key: SlotKey) -> Option[usize] {
+    if key.gen == 0u32 {
+        return Option.[usize].None
+    }
+    let idx = usize.from(key.index)
+    if idx >= Vec.len(m.gens) {
+        return Option.[usize].None
+    }
+    if (m.occupied[idx] == 0u8) or (m.gens[idx] != key.gen) {
+        return Option.[usize].None
+    }
+    Option.[usize].Some(usize.from(m.slot_dense[idx]))
+}
+
+fn release_slot[T](inout m: SlotMap[T], slot_u32: u32) {
+    let idx = usize.from(slot_u32)
+    m.occupied[idx] = 0u8
+    if m.gens[idx] < GEN_MAX {
+        m.gens[idx] = m.gens[idx] + 1u32
+        m.slot_dense[idx] = m.free_head
+        m.free_head = slot_u32
+    } else {
+        // Retire the slot permanently once its generation reaches u32.MAX so stale keys can never alias.
+        m.slot_dense[idx] = FREE_NONE
+    }
+}
+
+impl[T] SlotMap[T] {
+    // Creates an empty SlotMap with zero heap allocations.
+    pub fn new() -> Self {
+        Self.{
+            gens: Vec.[u32].new(),
+            slot_dense: Vec.[u32].new(),
+            occupied: Vec.[u8].new(),
+            free_head: FREE_NONE,
+            dense_vals: Vec.[T].new(),
+            dense_slots: Vec.[u32].new(),
+        }
+    }
+
+    // Creates an empty SlotMap with preallocated storage for at least initial_cap entries.
+    pub fn with_capacity(initial_cap: usize) -> Self needs Alloc {
+        Self.{
+            gens: Vec.[u32].with_capacity(initial_cap),
+            slot_dense: Vec.[u32].with_capacity(initial_cap),
+            occupied: Vec.[u8].with_capacity(initial_cap),
+            free_head: FREE_NONE,
+            dense_vals: Vec.[T].with_capacity(initial_cap),
+            dense_slots: Vec.[u32].with_capacity(initial_cap),
+        }
+    }
+
+    // Returns the number of live entries in m.
+    pub fn len(in m: Self) -> usize {
+        Vec.len(m.dense_vals)
+    }
+
+    // Reports whether m contains zero live entries.
+    pub fn is_empty(in m: Self) -> bool {
+        Vec.is_empty(m.dense_vals)
+    }
+
+    // Returns the allocated dense value capacity of m.
+    pub fn capacity(in m: Self) -> usize {
+        Vec.capacity(m.dense_vals)
+    }
+
+    // Reserves capacity for at least additional more live entries.
+    pub fn reserve(inout m: Self, additional: usize) needs Alloc {
+        if additional == 0usize {
+            return
+        }
+        Vec.reserve(inout m.dense_vals, additional)
+        Vec.reserve(inout m.dense_slots, additional)
+        Vec.reserve(inout m.gens, additional)
+        Vec.reserve(inout m.slot_dense, additional)
+        Vec.reserve(inout m.occupied, additional)
+    }
+
+    // Inserts val into m and returns its unique generational SlotKey.
+    pub fn insert(inout m: Self, move val: T) -> SlotKey needs Alloc {
+        let dense_idx = Vec.len(m.dense_vals)
+        assert(dense_idx < usize.from(FREE_NONE))
+        if m.free_head != FREE_NONE {
+            let slot_u32 = m.free_head
+            let idx = usize.from(slot_u32)
+            m.free_head = m.slot_dense[idx]
+            m.slot_dense[idx] = u32.trunc(dense_idx)
+            m.occupied[idx] = 1u8
+            Vec.push(inout m.dense_vals, move val)
+            Vec.push(inout m.dense_slots, slot_u32)
+            return SlotKey.{ index: slot_u32, gen: m.gens[idx] }
+        }
+        let slot_idx = Vec.len(m.gens)
+        assert(slot_idx < usize.from(FREE_NONE))
+        let slot_u32 = u32.trunc(slot_idx)
+        Vec.push(inout m.gens, 1u32)
+        Vec.push(inout m.slot_dense, u32.trunc(dense_idx))
+        Vec.push(inout m.occupied, 1u8)
+        Vec.push(inout m.dense_vals, move val)
+        Vec.push(inout m.dense_slots, slot_u32)
+        SlotKey.{ index: slot_u32, gen: 1u32 }
+    }
+
+    // Reports whether key currently refers to a live entry in m.
+    pub fn contains_key(in m: Self, key: SlotKey) -> bool {
+        match slot_resolve(in m, key) {
+            .Some(_) => true,
+            .None => false,
+        }
+    }
+
+    // Runs f with a shared borrow of the value for key, or returns None when key is stale or null.
+    pub fn with_ref[R](in m: Self, key: SlotKey, move f: fn mut(in T) -> R needs ..) -> Option[R] needs .. {
+        match slot_resolve(in m, key) {
+            .Some(d) => Option.[R].Some(f(in m.dense_vals[d])),
+            .None => Option.[R].None,
+        }
+    }
+
+    // Runs f with exclusive mutable access to the value for key, or returns None when key is stale or null.
+    pub fn with_mut[R](inout m: Self, key: SlotKey, move f: fn mut(inout T) -> R needs ..) -> Option[R] needs .. {
+        match slot_resolve(in m, key) {
+            .Some(d) => Option.[R].Some(f(inout m.dense_vals[d])),
+            .None => Option.[R].None,
+        }
+    }
+
+    // Removes key from m in O(1) time and returns its stored value, or None if stale or null.
+    pub fn remove(inout m: Self, key: SlotKey) -> Option[T] {
+        let d = match slot_resolve(in m, key) {
+            .Some(pos) => pos,
+            .None => {
+                return Option.[T].None
+            },
+        }
+        let last_d = Vec.len(m.dense_vals) - 1usize
+        let removed = Vec.swap_remove(inout m.dense_vals, d)
+        let _ = Vec.swap_remove(inout m.dense_slots, d)
+        if d != last_d {
+            let moved_slot = usize.from(m.dense_slots[d])
+            m.slot_dense[moved_slot] = u32.trunc(d)
+        }
+        release_slot(inout m, key.index)
+        Option.[T].Some(move removed)
+    }
+
+    // Removes all live entries from m, advancing generations and retaining allocated storage for reuse.
+    pub fn clear(inout m: Self) {
+        loop {
+            match Vec.pop(inout m.dense_slots) {
+                .Some(slot_u32) => {
+                    let _ = Vec.pop(inout m.dense_vals)
+                    release_slot(inout m, slot_u32)
+                },
+                .None => {
+                    break
+                },
+            }
+        }
+    }
+
+    // Removes every live entry and passes each (SlotKey, T) by value to f.
+    pub fn drain(inout m: Self, move f: fn mut(SlotKey, move T) needs ..) needs .. {
+        loop {
+            match Vec.pop(inout m.dense_slots) {
+                .Some(slot_u32) => {
+                    let idx = usize.from(slot_u32)
+                    let key = SlotKey.{ index: slot_u32, gen: m.gens[idx] }
+                    release_slot(inout m, slot_u32)
+                    match Vec.pop(inout m.dense_vals) {
+                        .Some(val) => f(key, move val),
+                        .None => {},
+                    }
+                },
+                .None => {
+                    break
+                },
+            }
+        }
+    }
+
+    // Keeps only live entries for which pred returns true, releasing removed slots cleanly.
+    pub fn retain(inout m: Self, move pred: fn mut(SlotKey, inout T) -> bool needs ..) needs .. {
+        var d: usize = 0usize
+        loop {
+            if d >= Vec.len(m.dense_vals) {
+                break
+            }
+            let slot_u32 = m.dense_slots[d]
+            let key = SlotKey.{ index: slot_u32, gen: m.gens[usize.from(slot_u32)] }
+            if pred(key, inout m.dense_vals[d]) {
+                d = d + 1usize
+            } else {
+                let _ = Self.remove(inout m, key)
+            }
+        }
+    }
+
+    // Visits every live (SlotKey, value) pair in dense order with a shared borrow.
+    pub fn each(in m: Self, move f: fn mut(SlotKey, in T) needs ..) needs .. {
+        let n = Vec.len(m.dense_vals)
+        for d in 0usize..n {
+            let slot_u32 = m.dense_slots[d]
+            let key = SlotKey.{ index: slot_u32, gen: m.gens[usize.from(slot_u32)] }
+            f(key, in m.dense_vals[d])
+        }
+    }
+
+    // Visits every live (SlotKey, value) pair in dense order with exclusive mutable access.
+    pub fn each_mut(inout m: Self, move f: fn mut(SlotKey, inout T) needs ..) needs .. {
+        let n = Vec.len(m.dense_vals)
+        for d in 0usize..n {
+            let slot_u32 = m.dense_slots[d]
+            let key = SlotKey.{ index: slot_u32, gen: m.gens[usize.from(slot_u32)] }
+            f(key, inout m.dense_vals[d])
+        }
+    }
+
+    // Returns an immutable dense slice of all currently live values.
+    pub fn values(in m: Self) -> view [T] {
+        Vec.as_slice(m.dense_vals)
+    }
+
+    // Returns a mutable dense slice of all currently live values.
+    pub fn values_mut(inout m: Self) -> view mut [T] {
+        Vec.as_mut_slice(inout m.dense_vals)
+    }
+}
+
+impl[T: Plain] SlotMap[T] {
+    // Returns a copy of the value for key, or None when key is stale or null.
+    pub fn get(in m: Self, key: SlotKey) -> Option[T] {
+        match slot_resolve(in m, key) {
+            .Some(d) => Option.[T].Some(m.dense_vals[d]),
+            .None => Option.[T].None,
+        }
+    }
+}
+
+test "SlotKey null sentinel Eq Ord and Hash" {
+    let n = SlotKey.null()
+    assert(SlotKey.is_null(n))
+    assert((SlotKey.index(n) == 0u32) and (SlotKey.gen(n) == 0u32))
+
+    let a = SlotKey.{ index: 1u32, gen: 1u32 }
+    let b = SlotKey.{ index: 1u32, gen: 2u32 }
+    let c = SlotKey.{ index: 2u32, gen: 1u32 }
+    assert(!SlotKey.is_null(a))
+    assert(SlotKey.eq(in a, in a))
+    assert(!SlotKey.eq(in a, in b))
+    assert(SlotKey.cmp(in a, in b) < 0)
+    assert(SlotKey.cmp(in b, in c) < 0)
+    assert(SlotKey.cmp(in c, in a) > 0)
+    assert(SlotKey.hash(in a) != SlotKey.hash(in b))
+}
+
+test "SlotMap Plain insert reuse stale key rejection and generation wrap retirement" {
+    var sm = SlotMap.[i32].with_capacity(8usize)
+    assert(SlotMap.is_empty(in sm))
+    assert(SlotMap.capacity(in sm) >= 8usize)
+    assert(!SlotMap.contains_key(in sm, SlotKey.null()))
+
+    let k0 = SlotMap.insert(inout sm, 100)
+    let k1 = SlotMap.insert(inout sm, 200)
+    let k2 = SlotMap.insert(inout sm, 300)
+    assert(SlotMap.len(in sm) == 3usize)
+    assert((SlotKey.index(k0) == 0u32) and (SlotKey.gen(k0) == 1u32))
+    assert((SlotKey.index(k1) == 1u32) and (SlotKey.gen(k1) == 1u32))
+    assert((SlotKey.index(k2) == 2u32) and (SlotKey.gen(k2) == 1u32))
+
+    match SlotMap.get(in sm, k1) {
+        .Some(v) => assert(v == 200),
+        .None => assert(false),
+    }
+
+    // Remove middle slot k1 and verify reuse bumps generation while rejecting stale k1.
+    match SlotMap.remove(inout sm, k1) {
+        .Some(v) => assert(v == 200),
+        .None => assert(false),
+    }
+    assert(SlotMap.len(in sm) == 2usize)
+    assert(!SlotMap.contains_key(in sm, k1))
+    match SlotMap.remove(inout sm, k1) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    let k1_new = SlotMap.insert(inout sm, 222)
+    assert(SlotKey.index(k1_new) == SlotKey.index(k1))
+    assert(SlotKey.gen(k1_new) == 2u32)
+    assert(!SlotMap.contains_key(in sm, k1))
+    assert(SlotMap.contains_key(in sm, k1_new))
+    match SlotMap.get(in sm, k1_new) {
+        .Some(v) => assert(v == 222),
+        .None => assert(false),
+    }
+    match SlotMap.get(in sm, k2) {
+        .Some(v) => assert(v == 300),
+        .None => assert(false),
+    }
+
+    // Simulate generation exhaustion at u32.MAX. The slot retires permanently instead of wrapping to 0.
+    let idx0 = usize.from(SlotKey.index(k0))
+    sm.gens[idx0] = GEN_MAX
+    let k0_max = SlotKey.{ index: SlotKey.index(k0), gen: GEN_MAX }
+    assert(SlotMap.contains_key(in sm, k0_max))
+    match SlotMap.remove(inout sm, k0_max) {
+        .Some(v) => assert(v == 100),
+        .None => assert(false),
+    }
+    assert(!SlotMap.contains_key(in sm, k0_max))
+    assert(!SlotMap.contains_key(in sm, k0))
+
+    let k_fresh = SlotMap.insert(inout sm, 400)
+    assert(SlotKey.index(k_fresh) != SlotKey.index(k0))
+    assert(SlotKey.gen(k_fresh) == 1u32)
+    assert(!SlotMap.contains_key(in sm, k0_max))
+
+    // Re-inserting after clear reuses slots with bumped generations and rejects all pre-clear keys.
+    SlotMap.clear(inout sm)
+    assert(SlotMap.is_empty(in sm))
+    assert(!SlotMap.contains_key(in sm, k1_new))
+    assert(!SlotMap.contains_key(in sm, k2))
+    assert(!SlotMap.contains_key(in sm, k_fresh))
+    let k_reborn = SlotMap.insert(inout sm, 999)
+    assert(SlotKey.gen(k_reborn) >= 2u32)
+    assert(!SlotMap.contains_key(in sm, k1_new))
+    assert(!SlotMap.contains_key(in sm, k2))
+    assert(!SlotMap.contains_key(in sm, k_fresh))
+    match SlotMap.get(in sm, k_reborn) {
+        .Some(v) => assert(v == 999),
+        .None => assert(false),
+    }
+}
+
+fn verify_slot_map_affine() needs Alloc {
+    var sm = SlotMap.[String].new()
+    SlotMap.reserve(inout sm, 16usize)
+
+    let ka = SlotMap.insert(inout sm, String.from_str("alpha"))
+    let kb = SlotMap.insert(inout sm, String.from_str("beta"))
+    let kc = SlotMap.insert(inout sm, String.from_str("gamma"))
+    let kd = SlotMap.insert(inout sm, String.from_str("delta"))
+    assert(SlotMap.len(in sm) == 4usize)
+
+    let _ = SlotMap.with_mut.[usize](inout sm, kb, |inout s| {
+        String.push_str(inout s, "-edited")
+        String.len(s)
+    })
+    match SlotMap.with_ref.[bool](in sm, kb, |in s| String.as_str(s) == "beta-edited") {
+        .Some(ok) => assert(ok),
+        .None => assert(false),
+    }
+
+    match SlotMap.remove(inout sm, ka) {
+        .Some(s) => assert(String.as_str(s) == "alpha"),
+        .None => assert(false),
+    }
+    assert(!SlotMap.contains_key(in sm, ka))
+
+    let ke = SlotMap.insert(inout sm, String.from_str("epsilon"))
+    assert((SlotKey.index(ke) == SlotKey.index(ka)) and (SlotKey.gen(ke) == 2u32))
+
+    SlotMap.each_mut(inout sm, |_k, inout s| {
+        String.push_str(inout s, "!")
+    })
+
+    // Retain keeps only entries whose length exceeds 6 bytes ("beta-edited!" and "epsilon!").
+    SlotMap.retain(inout sm, |_k, inout s| String.len(s) > 6usize)
+    assert(SlotMap.len(in sm) == 2usize)
+    assert(SlotMap.contains_key(in sm, kb))
+    assert(SlotMap.contains_key(in sm, ke))
+    assert(!SlotMap.contains_key(in sm, kc))
+    assert(!SlotMap.contains_key(in sm, kd))
+
+    var drained_bytes: usize = 0usize
+    var drained_count: usize = 0usize
+    SlotMap.drain(inout sm, |_k, move s| {
+        drained_bytes = drained_bytes + String.len(s)
+        drained_count = drained_count + 1usize
+    })
+    assert((drained_count == 2usize) and (drained_bytes == 20usize))
+    assert(SlotMap.is_empty(in sm))
+    assert(!SlotMap.contains_key(in sm, kb))
+    assert(!SlotMap.contains_key(in sm, ke))
+
+    let kf = SlotMap.insert(inout sm, String.from_str("final"))
+    assert(SlotMap.len(in sm) == 1usize)
+    var visited: usize = 0usize
+    SlotMap.each(in sm, |k, in s| {
+        assert(SlotKey.eq(in k, in kf))
+        assert(String.as_str(s) == "final")
+        visited = visited + 1usize
+    })
+    assert(visited == 1usize)
+
+    SlotMap.clear(inout sm)
+    assert(SlotMap.is_empty(in sm))
+    assert(!SlotMap.contains_key(in sm, kf))
+}
+
+test "SlotMap supports Affine String values retain drain and zero leaks under TestingAllocator" {
+    var ta = mem.TestingAllocator.with_capacity(131072usize, 2048usize)
+    with Alloc = ta {
+        verify_slot_map_affine()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}

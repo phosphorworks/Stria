@@ -1,0 +1,1211 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/collections/index_map
+
+import std/algo as algo
+import std/collections/hash_seed as hash_seed
+import std/core as core
+import std/hash/wyhash as wyhash
+import std/mem as mem
+import std/traits as traits
+
+const BUCKET_EMPTY: u8 = 0u8
+const BUCKET_OCCUPIED: u8 = 1u8
+const BUCKET_TOMBSTONE: u8 = 2u8
+const MIN_BUCKET_CAP: usize = 16usize
+const MAX_USIZE: usize = ~0usize
+const MAX_POW2_CAP: usize = (MAX_USIZE >> 1usize) + 1usize
+
+fn next_pow2_min(n: usize, min_cap: usize) -> usize {
+    assert(n <= MAX_POW2_CAP)
+    var capacity = min_cap
+    loop {
+        if capacity >= n {
+            return capacity
+        }
+        assert(capacity <= (MAX_USIZE / 2usize))
+        capacity = capacity * 2usize
+    }
+}
+
+fn max_load_for_cap(capacity: usize) -> usize {
+    ((capacity / 10usize) * 7usize) + (((capacity % 10usize) * 7usize) / 10usize)
+}
+
+fn bucket_cap_for_items(n: usize) -> usize {
+    if n == 0usize {
+        return 0usize
+    }
+    let q = n / 7usize
+    let r = n % 7usize
+    let rem_slots = (r * 10usize) / 7usize
+    assert(q <= ((MAX_USIZE - 1usize - rem_slots) / 10usize))
+    let min_slots = (q * 10usize) + rem_slots + 1usize
+    next_pow2_min(min_slots, MIN_BUCKET_CAP)
+}
+
+fn needs_rehash(len: usize, tombstones: usize, bucket_cap: usize) -> bool {
+    if bucket_cap == 0usize {
+        return true
+    }
+    let max_load = max_load_for_cap(bucket_cap)
+    (len + tombstones) >= max_load
+}
+
+fn next_rehash_cap(len: usize, bucket_cap: usize) -> usize {
+    if bucket_cap == 0usize {
+        return MIN_BUCKET_CAP
+    }
+    let low_load = ((bucket_cap / 10usize) * 3usize) + (((bucket_cap % 10usize) * 3usize) / 10usize)
+    if len <= low_load {
+        return bucket_cap
+    }
+    assert(bucket_cap <= (MAX_USIZE / 2usize))
+    bucket_cap * 2usize
+}
+
+fn swap_vec_elems[T](inout v: Vec[T], a: usize, b: usize) {
+    if a == b {
+        return
+    }
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    var s = Vec.as_mut_slice(inout v)
+    let (left, right) = Slice.split_at_mut(inout s, hi)
+    core.swap(inout left[lo], inout right[0usize])
+}
+
+// Insertion-ordered hash map backed by dense entry vectors and an open-addressed hash index table.
+// Supports both Plain and Affine keys and values with randomized default seeds or deterministic with_seed.
+pub struct IndexMap[K, V] {
+    keys: Vec[K],
+    vals: Vec[V],
+    entry_hashes: Vec[u64],
+    buckets: Vec[usize],
+    states: Vec[u8],
+    tombstones: usize,
+    bucket_cap: usize,
+    seed: u64,
+}
+
+fn find_bucket_by[K, V](
+    in m: IndexMap[K, V],
+    in key: K,
+    hash_fn: fn(in K) -> u64,
+    eq_fn: fn(in K, in K) -> bool,
+) -> Option[usize] {
+    if (m.bucket_cap == 0usize) or Vec.is_empty(m.keys) {
+        return Option.[usize].None
+    }
+    let h = wyhash.hash_u64(hash_fn(in key), m.seed)
+    let mask = m.bucket_cap - 1usize
+    var b = usize.trunc(h) & mask
+    loop {
+        let st = m.states[b]
+        if st == BUCKET_EMPTY {
+            return Option.[usize].None
+        }
+        if st == BUCKET_OCCUPIED {
+            let entry_idx = m.buckets[b]
+            if (m.entry_hashes[entry_idx] == h) and eq_fn(in m.keys[entry_idx], in key) {
+                return Option.[usize].Some(b)
+            }
+        }
+        b = (b + 1usize) & mask
+    }
+}
+
+fn find_bucket_for_entry[K, V](in m: IndexMap[K, V], entry_idx: usize, h: u64) -> usize {
+    let mask = m.bucket_cap - 1usize
+    var b = usize.trunc(h) & mask
+    loop {
+        if (m.states[b] == BUCKET_OCCUPIED) and (m.buckets[b] == entry_idx) {
+            return b
+        }
+        assert(m.states[b] != BUCKET_EMPTY)
+        b = (b + 1usize) & mask
+    }
+}
+
+fn rebuild_index_in_place[K, V](inout m: IndexMap[K, V]) {
+    if m.bucket_cap == 0usize {
+        m.tombstones = 0usize
+        return
+    }
+    var st_slice = Vec.as_mut_slice(inout m.states)
+    Slice.fill(inout st_slice, BUCKET_EMPTY)
+    m.tombstones = 0usize
+    let mask = m.bucket_cap - 1usize
+    let n = Vec.len(m.entry_hashes)
+    for entry_idx in 0usize..n {
+        let h = m.entry_hashes[entry_idx]
+        var b = usize.trunc(h) & mask
+        loop {
+            if m.states[b] == BUCKET_EMPTY {
+                m.states[b] = BUCKET_OCCUPIED
+                m.buckets[b] = entry_idx
+                break
+            }
+            b = (b + 1usize) & mask
+        }
+    }
+}
+
+fn rehash_table[K, V](inout m: IndexMap[K, V], new_cap: usize) needs Alloc {
+    var new_buckets = Vec.[usize].with_capacity(new_cap)
+    var new_states = Vec.[u8].with_capacity(new_cap)
+    Vec.resize(inout new_buckets, new_cap, 0usize)
+    Vec.resize(inout new_states, new_cap, BUCKET_EMPTY)
+    let mask = new_cap - 1usize
+    let n = Vec.len(m.entry_hashes)
+    for entry_idx in 0usize..n {
+        let h = m.entry_hashes[entry_idx]
+        var b = usize.trunc(h) & mask
+        loop {
+            if new_states[b] == BUCKET_EMPTY {
+                new_states[b] = BUCKET_OCCUPIED
+                new_buckets[b] = entry_idx
+                break
+            }
+            b = (b + 1usize) & mask
+        }
+    }
+    m.buckets = move new_buckets
+    m.states = move new_states
+    m.tombstones = 0usize
+    m.bucket_cap = new_cap
+}
+
+fn apply_permutation[K, V](inout m: IndexMap[K, V], move order_in: Vec[usize]) {
+    var order = move order_in
+    let n = Vec.len(order)
+    for i in 0usize..n {
+        if order[i] == i {
+            continue
+        }
+        var cur = i
+        var next = order[cur]
+        loop {
+            if next == i {
+                order[cur] = cur
+                break
+            }
+            swap_vec_elems.[K](inout m.keys, cur, next)
+            swap_vec_elems.[V](inout m.vals, cur, next)
+            let tmp_h = m.entry_hashes[cur]
+            m.entry_hashes[cur] = m.entry_hashes[next]
+            m.entry_hashes[next] = tmp_h
+            order[cur] = cur
+            cur = next
+            next = order[cur]
+        }
+    }
+    rebuild_index_in_place(inout m)
+}
+
+impl[K, V] IndexMap[K, V] {
+    // Creates an empty IndexMap with a fresh OS entropy seed and zero heap allocation.
+    pub fn new() -> Self {
+        Self.with_seed(hash_seed.default_hash_seed())
+    }
+
+    // Creates an empty IndexMap with an explicit deterministic hash seed and zero heap allocation.
+    pub fn with_seed(seed: u64) -> Self {
+        Self.{
+            keys: Vec.[K].new(),
+            vals: Vec.[V].new(),
+            entry_hashes: Vec.[u64].new(),
+            buckets: Vec.[usize].new(),
+            states: Vec.[u8].new(),
+            tombstones: 0usize,
+            bucket_cap: 0usize,
+            seed: seed,
+        }
+    }
+
+    // Creates an empty IndexMap with a fresh random seed sized for at least items entries.
+    pub fn with_capacity(items: usize) -> Self needs Alloc {
+        Self.with_capacity_and_seed(items, hash_seed.default_hash_seed())
+    }
+
+    // Creates an empty IndexMap with an explicit seed sized for at least items entries.
+    pub fn with_capacity_and_seed(items: usize, seed: u64) -> Self needs Alloc {
+        let bcap = bucket_cap_for_items(items)
+        var m = Self.with_seed(seed)
+        if items > 0usize {
+            Vec.reserve(inout m.keys, items)
+            Vec.reserve(inout m.vals, items)
+            Vec.reserve(inout m.entry_hashes, items)
+        }
+        if bcap > 0usize {
+            Vec.resize(inout m.buckets, bcap, 0usize)
+            Vec.resize(inout m.states, bcap, BUCKET_EMPTY)
+            m.bucket_cap = bcap
+        }
+        move m
+    }
+
+    // Returns the hash seed of m.
+    pub fn seed(in m: Self) -> u64 {
+        m.seed
+    }
+
+    // Returns the number of live entries in m.
+    pub fn len(in m: Self) -> usize {
+        Vec.len(m.keys)
+    }
+
+    // Reports whether m contains zero live entries.
+    pub fn is_empty(in m: Self) -> bool {
+        Vec.is_empty(m.keys)
+    }
+
+    // Returns the current hash bucket capacity of m.
+    pub fn capacity(in m: Self) -> usize {
+        m.bucket_cap
+    }
+
+    // Removes all entries from m while retaining allocated capacity.
+    pub fn clear(inout m: Self) {
+        Vec.clear(inout m.keys)
+        Vec.clear(inout m.vals)
+        Vec.clear(inout m.entry_hashes)
+        if m.bucket_cap > 0usize {
+            var st_slice = Vec.as_mut_slice(inout m.states)
+            Slice.fill(inout st_slice, BUCKET_EMPTY)
+        }
+        m.tombstones = 0usize
+    }
+
+    // Reserves capacity for at least additional more entries without rehashing.
+    pub fn reserve(inout m: Self, additional: usize) needs Alloc {
+        if additional == 0usize {
+            return
+        }
+        let cur_len = Vec.len(m.keys)
+        assert(additional <= (MAX_USIZE - cur_len))
+        Vec.reserve(inout m.keys, additional)
+        Vec.reserve(inout m.vals, additional)
+        Vec.reserve(inout m.entry_hashes, additional)
+        let target_items = cur_len + additional
+        let target_cap = bucket_cap_for_items(target_items)
+        if target_cap > m.bucket_cap {
+            rehash_table(inout m, target_cap)
+        } else if m.bucket_cap > 0usize {
+            let max_load = max_load_for_cap(m.bucket_cap)
+            if (target_items > max_load) or (m.tombstones > (max_load - target_items)) {
+                let cur_cap = m.bucket_cap
+                rehash_table(inout m, cur_cap)
+            }
+        }
+    }
+
+    // Shrinks entry vectors and hash buckets to fit the live entry count, releasing memory when empty.
+    pub fn shrink_to_fit(inout m: Self) needs Alloc {
+        Vec.shrink_to_fit(inout m.keys)
+        Vec.shrink_to_fit(inout m.vals)
+        Vec.shrink_to_fit(inout m.entry_hashes)
+        let n = Vec.len(m.keys)
+        if n == 0usize {
+            m.buckets = Vec.[usize].new()
+            m.states = Vec.[u8].new()
+            m.tombstones = 0usize
+            m.bucket_cap = 0usize
+            return
+        }
+        let target_cap = bucket_cap_for_items(n)
+        if (target_cap < m.bucket_cap) or (m.tombstones > 0usize) {
+            rehash_table(inout m, target_cap)
+        }
+    }
+
+    // Inserts key and val using hash_fn and eq_fn, updating in place without changing order if present.
+    pub fn insert_by(
+        inout m: Self,
+        move key: K,
+        move val: V,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) -> Option[V] needs Alloc {
+        let cur_len = Vec.len(m.keys)
+        if needs_rehash(cur_len, m.tombstones, m.bucket_cap) {
+            let new_cap = next_rehash_cap(cur_len, m.bucket_cap)
+            rehash_table(inout m, new_cap)
+        }
+        let h = wyhash.hash_u64(hash_fn(in key), m.seed)
+        let mask = m.bucket_cap - 1usize
+        var b = usize.trunc(h) & mask
+        var first_tomb = m.bucket_cap
+        loop {
+            let st = m.states[b]
+            if st == BUCKET_EMPTY {
+                let dst = if first_tomb < m.bucket_cap { first_tomb } else { b }
+                if first_tomb < m.bucket_cap {
+                    m.tombstones = m.tombstones - 1usize
+                }
+                let entry_idx = Vec.len(m.keys)
+                Vec.push(inout m.keys, move key)
+                Vec.push(inout m.vals, move val)
+                Vec.push(inout m.entry_hashes, h)
+                m.states[dst] = BUCKET_OCCUPIED
+                m.buckets[dst] = entry_idx
+                return Option.[V].None
+            }
+            if st == BUCKET_TOMBSTONE {
+                if first_tomb == m.bucket_cap {
+                    first_tomb = b
+                }
+            } else {
+                let entry_idx = m.buckets[b]
+                if (m.entry_hashes[entry_idx] == h) and eq_fn(in m.keys[entry_idx], in key) {
+                    let prev = core.replace(inout m.vals[entry_idx], move val)
+                    return Option.[V].Some(move prev)
+                }
+            }
+            b = (b + 1usize) & mask
+        }
+    }
+
+    // Returns the dense insertion-order index of key using hash_fn and eq_fn, or None.
+    pub fn get_index_of_by(
+        in m: Self,
+        in key: K,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) -> Option[usize] {
+        match find_bucket_by(in m, in key, hash_fn, eq_fn) {
+            .Some(b) => Option.[usize].Some(m.buckets[b]),
+            .None => Option.[usize].None,
+        }
+    }
+
+    // Reports whether key is present in m using hash_fn and eq_fn.
+    pub fn contains_key_by(
+        in m: Self,
+        in key: K,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) -> bool {
+        match find_bucket_by(in m, in key, hash_fn, eq_fn) {
+            .Some(_) => true,
+            .None => false,
+        }
+    }
+
+    // Runs f with a shared borrow of the value for key, or returns None when absent.
+    pub fn with_ref_by[R](
+        in m: Self,
+        in key: K,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+        move f: fn mut(in V) -> R needs ..
+    ) -> Option[R] needs .. {
+        match find_bucket_by(in m, in key, hash_fn, eq_fn) {
+            .Some(b) => Option.[R].Some(f(in m.vals[m.buckets[b]])),
+            .None => Option.[R].None,
+        }
+    }
+
+    // Runs f with exclusive mutable access to the value for key, or returns None when absent.
+    pub fn with_mut_by[R](
+        inout m: Self,
+        in key: K,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+        move f: fn mut(inout V) -> R needs ..
+    ) -> Option[R] needs .. {
+        match find_bucket_by(in m, in key, hash_fn, eq_fn) {
+            .Some(b) => {
+                let entry_idx = m.buckets[b]
+                Option.[R].Some(f(inout m.vals[entry_idx]))
+            },
+            .None => Option.[R].None,
+        }
+    }
+
+    // Runs f with shared borrows of the key and value at dense index idx, or returns None if out of bounds.
+    pub fn with_index_ref[R](in m: Self, idx: usize, move f: fn mut(in K, in V) -> R needs ..) -> Option[R] needs .. {
+        if idx >= Vec.len(m.keys) {
+            return Option.[R].None
+        }
+        Option.[R].Some(f(in m.keys[idx], in m.vals[idx]))
+    }
+
+    // Runs f with a shared key borrow and mutable value access at dense index idx, or returns None if out of bounds.
+    pub fn with_index_mut[R](inout m: Self, idx: usize, move f: fn mut(in K, inout V) -> R needs ..) -> Option[R] needs .. {
+        if idx >= Vec.len(m.keys) {
+            return Option.[R].None
+        }
+        var vals = core.replace(inout m.vals, Vec.[V].new())
+        let res = f(in m.keys[idx], inout vals[idx])
+        m.vals = move vals
+        Option.[R].Some(move res)
+    }
+
+    // Removes the entry at dense index idx in O(1) time by swapping the last entry into its slot.
+    pub fn swap_remove_index(inout m: Self, idx: usize) -> Option[(K, V)] {
+        let n = Vec.len(m.keys)
+        if idx >= n {
+            return Option.[(K, V)].None
+        }
+        let h = m.entry_hashes[idx]
+        let b = find_bucket_for_entry(in m, idx, h)
+        m.states[b] = BUCKET_TOMBSTONE
+        m.tombstones = m.tombstones + 1usize
+
+        let last_idx = n - 1usize
+        let removed_k = Vec.swap_remove(inout m.keys, idx)
+        let removed_v = Vec.swap_remove(inout m.vals, idx)
+        let _ = Vec.swap_remove(inout m.entry_hashes, idx)
+        if idx != last_idx {
+            let moved_h = m.entry_hashes[idx]
+            let moved_b = find_bucket_for_entry(in m, last_idx, moved_h)
+            m.buckets[moved_b] = idx
+        }
+        Option.[(K, V)].Some((move removed_k, move removed_v))
+    }
+
+    // Removes the entry at dense index idx while preserving the relative order of all remaining entries.
+    pub fn shift_remove_index(inout m: Self, idx: usize) -> Option[(K, V)] {
+        let n = Vec.len(m.keys)
+        if idx >= n {
+            return Option.[(K, V)].None
+        }
+        let h = m.entry_hashes[idx]
+        let b = find_bucket_for_entry(in m, idx, h)
+        m.states[b] = BUCKET_TOMBSTONE
+        m.tombstones = m.tombstones + 1usize
+
+        let removed_k = Vec.remove(inout m.keys, idx)
+        let removed_v = Vec.remove(inout m.vals, idx)
+        let _ = Vec.remove(inout m.entry_hashes, idx)
+        for slot in 0usize..m.bucket_cap {
+            if (m.states[slot] == BUCKET_OCCUPIED) and (m.buckets[slot] > idx) {
+                m.buckets[slot] = m.buckets[slot] - 1usize
+            }
+        }
+        Option.[(K, V)].Some((move removed_k, move removed_v))
+    }
+
+    // Removes key in O(1) time by swapping the last entry into its slot, returning its previous value.
+    pub fn swap_remove_by(
+        inout m: Self,
+        in key: K,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) -> Option[V] {
+        match find_bucket_by(in m, in key, hash_fn, eq_fn) {
+            .Some(b) => {
+                let entry_idx = m.buckets[b]
+                match Self.swap_remove_index(inout m, entry_idx) {
+                    .Some((_k, v)) => Option.[V].Some(move v),
+                    .None => Option.[V].None,
+                }
+            },
+            .None => Option.[V].None,
+        }
+    }
+
+    // Removes key while preserving the relative order of remaining entries, returning its previous value.
+    pub fn shift_remove_by(
+        inout m: Self,
+        in key: K,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) -> Option[V] {
+        match find_bucket_by(in m, in key, hash_fn, eq_fn) {
+            .Some(b) => {
+                let entry_idx = m.buckets[b]
+                match Self.shift_remove_index(inout m, entry_idx) {
+                    .Some((_k, v)) => Option.[V].Some(move v),
+                    .None => Option.[V].None,
+                }
+            },
+            .None => Option.[V].None,
+        }
+    }
+
+    // Removes and returns the last inserted (key, value) pair in O(1) time, or None if empty.
+    pub fn pop(inout m: Self) -> Option[(K, V)] {
+        let n = Vec.len(m.keys)
+        if n == 0usize {
+            return Option.[(K, V)].None
+        }
+        Self.swap_remove_index(inout m, n - 1usize)
+    }
+
+    // Visits every entry in insertion order with shared borrows of key and value.
+    pub fn each(in m: Self, move f: fn mut(in K, in V) needs ..) needs .. {
+        let n = Vec.len(m.keys)
+        for i in 0usize..n {
+            f(in m.keys[i], in m.vals[i])
+        }
+    }
+
+    // Visits every entry in insertion order with a shared key borrow and mutable value access.
+    pub fn each_mut(inout m: Self, move f: fn mut(in K, inout V) needs ..) needs .. {
+        var vals = core.replace(inout m.vals, Vec.[V].new())
+        let n = Vec.len(m.keys)
+        for i in 0usize..n {
+            f(in m.keys[i], inout vals[i])
+        }
+        m.vals = move vals
+    }
+
+    // Returns an immutable slice of all keys in insertion order.
+    pub fn keys(in m: Self) -> view [K] {
+        Vec.as_slice(m.keys)
+    }
+
+    // Returns an immutable slice of all values in insertion order.
+    pub fn values(in m: Self) -> view [V] {
+        Vec.as_slice(m.vals)
+    }
+
+    // Returns a mutable slice of all values in insertion order.
+    pub fn values_mut(inout m: Self) -> view mut [V] {
+        Vec.as_mut_slice(inout m.vals)
+    }
+
+    // Keeps only entries for which pred returns true, preserving relative order and rebuilding the index in place.
+    pub fn retain(inout m: Self, move pred: fn mut(in K, inout V) -> bool needs ..) needs .. {
+        var vals = core.replace(inout m.vals, Vec.[V].new())
+        let n = Vec.len(m.keys)
+        var write_idx: usize = 0usize
+        for read_idx in 0usize..n {
+            if pred(in m.keys[read_idx], inout vals[read_idx]) {
+                if write_idx != read_idx {
+                    swap_vec_elems.[K](inout m.keys, write_idx, read_idx)
+                    swap_vec_elems.[V](inout vals, write_idx, read_idx)
+                    m.entry_hashes[write_idx] = m.entry_hashes[read_idx]
+                }
+                write_idx = write_idx + 1usize
+            }
+        }
+        if write_idx < n {
+            Vec.truncate(inout m.keys, write_idx)
+            Vec.truncate(inout vals, write_idx)
+            Vec.truncate(inout m.entry_hashes, write_idx)
+            rebuild_index_in_place(inout m)
+        }
+        m.vals = move vals
+    }
+
+    // Stably sorts entries in place according to cmp(k1, v1, k2, v2) and updates the hash index.
+    pub fn sort_by(inout m: Self, cmp: fn(in K, in V, in K, in V) -> i32) needs Alloc {
+        let n = Vec.len(m.keys)
+        if n <= 1usize {
+            return
+        }
+        var order = Vec.[usize].with_capacity(n)
+        for i in 0usize..n {
+            Vec.push(inout order, i)
+        }
+        {
+            var os = Vec.as_mut_slice(inout order)
+            algo.sort_stable_by(inout os, |a, b| cmp(in m.keys[a], in m.vals[a], in m.keys[b], in m.vals[b]))
+        }
+        apply_permutation(inout m, move order)
+    }
+}
+
+impl[K: Plain, V: Plain] IndexMap[K, V] {
+    // Returns copies of the (key, value) pair at dense index idx, or None if out of bounds.
+    pub fn get_index(in m: Self, idx: usize) -> Option[(K, V)] {
+        if idx >= Vec.len(m.keys) {
+            return Option.[(K, V)].None
+        }
+        Option.[(K, V)].Some((m.keys[idx], m.vals[idx]))
+    }
+}
+
+impl[K, V: Plain] IndexMap[K, V] {
+    // Looks up key using hash_fn and eq_fn, returning a copy of its value or None.
+    pub fn get_by(
+        in m: Self,
+        in key: K,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) -> Option[V] {
+        match find_bucket_by(in m, in key, hash_fn, eq_fn) {
+            .Some(b) => Option.[V].Some(m.vals[m.buckets[b]]),
+            .None => Option.[V].None,
+        }
+    }
+}
+
+impl[K: traits.Ord, V] IndexMap[K, V] {
+    // Stably sorts entries in ascending traits.Ord order of their keys.
+    pub fn sort_keys(inout m: Self) needs Alloc {
+        let n = Vec.len(m.keys)
+        if n <= 1usize {
+            return
+        }
+        var order = Vec.[usize].with_capacity(n)
+        for i in 0usize..n {
+            Vec.push(inout order, i)
+        }
+        {
+            var os = Vec.as_mut_slice(inout order)
+            algo.sort_stable_by(inout os, |a, b| K.cmp(in m.keys[a], in m.keys[b]))
+        }
+        apply_permutation(inout m, move order)
+    }
+}
+
+impl[K: traits.Eq + traits.Hash, V] IndexMap[K, V] {
+    // Inserts key and val, updating in place without changing order if key is already present.
+    pub fn insert(inout m: Self, move key: K, move val: V) -> Option[V] needs Alloc {
+        Self.insert_by(inout m, move key, move val, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+    }
+
+    // Returns the dense insertion-order index of key, or None when absent.
+    pub fn get_index_of(in m: Self, in key: K) -> Option[usize] {
+        Self.get_index_of_by(in m, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+    }
+
+    // Reports whether key is present in m.
+    pub fn contains_key(in m: Self, in key: K) -> bool {
+        Self.contains_key_by(in m, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+    }
+
+    // Runs f with a shared borrow of the value for key, or returns None when absent.
+    pub fn with_ref[R](in m: Self, in key: K, move f: fn mut(in V) -> R needs ..) -> Option[R] needs .. {
+        match find_bucket_by(in m, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b)) {
+            .Some(b) => Option.[R].Some(f(in m.vals[m.buckets[b]])),
+            .None => Option.[R].None,
+        }
+    }
+
+    // Runs f with exclusive mutable access to the value for key, or returns None when absent.
+    pub fn with_mut[R](inout m: Self, in key: K, move f: fn mut(inout V) -> R needs ..) -> Option[R] needs .. {
+        match find_bucket_by(in m, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b)) {
+            .Some(b) => {
+                let entry_idx = m.buckets[b]
+                Option.[R].Some(f(inout m.vals[entry_idx]))
+            },
+            .None => Option.[R].None,
+        }
+    }
+
+    // Removes key in O(1) time by swapping the last entry into its slot, returning its previous value.
+    pub fn swap_remove(inout m: Self, in key: K) -> Option[V] {
+        Self.swap_remove_by(inout m, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+    }
+
+    // Removes key while preserving the relative order of remaining entries, returning its previous value.
+    pub fn shift_remove(inout m: Self, in key: K) -> Option[V] {
+        Self.shift_remove_by(inout m, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+    }
+}
+
+impl[K: traits.Eq + traits.Hash, V: Plain] IndexMap[K, V] {
+    // Looks up key and returns a copy of its value, or None when absent.
+    pub fn get(in m: Self, in key: K) -> Option[V] {
+        Self.get_by(in m, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+    }
+}
+
+// Insertion-ordered hash set backed by IndexMap[K, u8], supporting Plain and Affine keys.
+pub struct IndexSet[K] {
+    inner: IndexMap[K, u8],
+}
+
+impl[K] IndexSet[K] {
+    // Creates an empty IndexSet with a fresh OS entropy seed and zero heap allocation.
+    pub fn new() -> Self {
+        Self.{ inner: IndexMap.[K, u8].new() }
+    }
+
+    // Creates an empty IndexSet with an explicit deterministic seed and zero heap allocation.
+    pub fn with_seed(seed: u64) -> Self {
+        Self.{ inner: IndexMap.[K, u8].with_seed(seed) }
+    }
+
+    // Creates an empty IndexSet with a fresh random seed sized for at least items keys.
+    pub fn with_capacity(items: usize) -> Self needs Alloc {
+        Self.{ inner: IndexMap.[K, u8].with_capacity(items) }
+    }
+
+    // Creates an empty IndexSet with an explicit seed sized for at least items keys.
+    pub fn with_capacity_and_seed(items: usize, seed: u64) -> Self needs Alloc {
+        Self.{ inner: IndexMap.[K, u8].with_capacity_and_seed(items, seed) }
+    }
+
+    // Returns the hash seed of s.
+    pub fn seed(in s: Self) -> u64 {
+        IndexMap.seed(in s.inner)
+    }
+
+    // Returns the number of keys stored in s.
+    pub fn len(in s: Self) -> usize {
+        IndexMap.len(in s.inner)
+    }
+
+    // Reports whether s contains zero keys.
+    pub fn is_empty(in s: Self) -> bool {
+        IndexMap.is_empty(in s.inner)
+    }
+
+    // Returns the current hash bucket capacity of s.
+    pub fn capacity(in s: Self) -> usize {
+        IndexMap.capacity(in s.inner)
+    }
+
+    // Removes all keys from s while retaining allocated capacity.
+    pub fn clear(inout s: Self) {
+        IndexMap.clear(inout s.inner)
+    }
+
+    // Reserves capacity for at least additional more keys without rehashing.
+    pub fn reserve(inout s: Self, additional: usize) needs Alloc {
+        IndexMap.reserve(inout s.inner, additional)
+    }
+
+    // Shrinks storage to fit the live key count, freeing memory when empty.
+    pub fn shrink_to_fit(inout s: Self) needs Alloc {
+        IndexMap.shrink_to_fit(inout s.inner)
+    }
+
+    // Inserts key using hash_fn and eq_fn, returning true when key was newly inserted.
+    pub fn insert_by(
+        inout s: Self,
+        move key: K,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) -> bool needs Alloc {
+        match IndexMap.insert_by(inout s.inner, move key, 1u8, hash_fn, eq_fn) {
+            .Some(_) => false,
+            .None => true,
+        }
+    }
+
+    // Reports whether key is present in s using hash_fn and eq_fn.
+    pub fn contains_by(
+        in s: Self,
+        in key: K,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) -> bool {
+        IndexMap.contains_key_by(in s.inner, in key, hash_fn, eq_fn)
+    }
+
+    // Returns the dense insertion-order index of key using hash_fn and eq_fn, or None.
+    pub fn get_index_of_by(
+        in s: Self,
+        in key: K,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) -> Option[usize] {
+        IndexMap.get_index_of_by(in s.inner, in key, hash_fn, eq_fn)
+    }
+
+    // Runs f with a shared borrow of the key at dense index idx, or returns None if out of bounds.
+    pub fn with_index_ref[R](in s: Self, idx: usize, move f: fn mut(in K) -> R needs ..) -> Option[R] needs .. {
+        if idx >= Vec.len(s.inner.keys) {
+            return Option.[R].None
+        }
+        Option.[R].Some(f(in s.inner.keys[idx]))
+    }
+
+    // Removes key in O(1) time by swapping the last key into its slot, returning true if present.
+    pub fn swap_remove_by(
+        inout s: Self,
+        in key: K,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) -> bool {
+        match IndexMap.swap_remove_by(inout s.inner, in key, hash_fn, eq_fn) {
+            .Some(_) => true,
+            .None => false,
+        }
+    }
+
+    // Removes key while preserving relative order of remaining keys, returning true if present.
+    pub fn shift_remove_by(
+        inout s: Self,
+        in key: K,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) -> bool {
+        match IndexMap.shift_remove_by(inout s.inner, in key, hash_fn, eq_fn) {
+            .Some(_) => true,
+            .None => false,
+        }
+    }
+
+    // Removes and returns the key at dense index idx in O(1) time via swap-remove.
+    pub fn swap_remove_index(inout s: Self, idx: usize) -> Option[K] {
+        match IndexMap.swap_remove_index(inout s.inner, idx) {
+            .Some((k, _v)) => Option.[K].Some(move k),
+            .None => Option.[K].None,
+        }
+    }
+
+    // Removes and returns the key at dense index idx while preserving order.
+    pub fn shift_remove_index(inout s: Self, idx: usize) -> Option[K] {
+        match IndexMap.shift_remove_index(inout s.inner, idx) {
+            .Some((k, _v)) => Option.[K].Some(move k),
+            .None => Option.[K].None,
+        }
+    }
+
+    // Removes and returns the last inserted key in O(1) time, or None if empty.
+    pub fn pop(inout s: Self) -> Option[K] {
+        match IndexMap.pop(inout s.inner) {
+            .Some((k, _v)) => Option.[K].Some(move k),
+            .None => Option.[K].None,
+        }
+    }
+
+    // Visits every key in insertion order with a shared borrow.
+    pub fn each(in s: Self, move f: fn mut(in K) needs ..) needs .. {
+        let n = Vec.len(s.inner.keys)
+        for i in 0usize..n {
+            f(in s.inner.keys[i])
+        }
+    }
+
+    // Returns an immutable slice of all keys in insertion order.
+    pub fn as_slice(in s: Self) -> view [K] {
+        IndexMap.keys(in s.inner)
+    }
+
+    // Keeps only keys for which pred returns true, preserving relative order.
+    pub fn retain(inout s: Self, move pred: fn mut(in K) -> bool needs ..) needs .. {
+        let n = Vec.len(s.inner.keys)
+        var write_idx: usize = 0usize
+        for read_idx in 0usize..n {
+            if pred(in s.inner.keys[read_idx]) {
+                if write_idx != read_idx {
+                    swap_vec_elems.[K](inout s.inner.keys, write_idx, read_idx)
+                    s.inner.entry_hashes[write_idx] = s.inner.entry_hashes[read_idx]
+                }
+                write_idx = write_idx + 1usize
+            }
+        }
+        if write_idx < n {
+            Vec.truncate(inout s.inner.keys, write_idx)
+            Vec.truncate(inout s.inner.vals, write_idx)
+            Vec.truncate(inout s.inner.entry_hashes, write_idx)
+            rebuild_index_in_place(inout s.inner)
+        }
+    }
+
+    // Stably sorts keys in place according to cmp and updates the hash index.
+    pub fn sort_by(inout s: Self, cmp: fn(in K, in K) -> i32) needs Alloc {
+        IndexMap.sort_by(inout s.inner, |in k1, in _v1, in k2, in _v2| cmp(in k1, in k2))
+    }
+}
+
+impl[K: Plain] IndexSet[K] {
+    // Returns a copy of the key at dense index idx, or None if out of bounds.
+    pub fn get_index(in s: Self, idx: usize) -> Option[K] {
+        if idx >= Vec.len(s.inner.keys) {
+            return Option.[K].None
+        }
+        Option.[K].Some(s.inner.keys[idx])
+    }
+}
+
+impl[K: traits.Ord] IndexSet[K] {
+    // Stably sorts keys in ascending traits.Ord order.
+    pub fn sort(inout s: Self) needs Alloc {
+        IndexMap.sort_keys(inout s.inner)
+    }
+}
+
+impl[K: traits.Eq + traits.Hash] IndexSet[K] {
+    // Inserts key into s, returning true when key was newly inserted.
+    pub fn insert(inout s: Self, move key: K) -> bool needs Alloc {
+        Self.insert_by(inout s, move key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+    }
+
+    // Reports whether key is present in s.
+    pub fn contains(in s: Self, in key: K) -> bool {
+        Self.contains_by(in s, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+    }
+
+    // Returns the dense insertion-order index of key, or None when absent.
+    pub fn get_index_of(in s: Self, in key: K) -> Option[usize] {
+        Self.get_index_of_by(in s, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+    }
+
+    // Removes key in O(1) time by swapping the last key into its slot, returning true if present.
+    pub fn swap_remove(inout s: Self, in key: K) -> bool {
+        Self.swap_remove_by(inout s, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+    }
+
+    // Removes key while preserving relative order of remaining keys, returning true if present.
+    pub fn shift_remove(inout s: Self, in key: K) -> bool {
+        Self.shift_remove_by(inout s, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+    }
+}
+
+test "IndexMap preserves insertion order updates in place and supports swap_remove shift_remove pop sort and seeds" {
+    let r1 = IndexMap.[i32, i32].new()
+    let r2 = IndexMap.[i32, i32].new()
+    assert(IndexMap.seed(in r1) != IndexMap.seed(in r2))
+
+    var m = IndexMap.[i32, i32].with_capacity_and_seed(8usize, 42u64)
+    assert(IndexMap.seed(in m) == 42u64)
+    assert(IndexMap.is_empty(in m))
+
+    match IndexMap.insert(inout m, 30, 300) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    let _ = IndexMap.insert(inout m, 10, 100)
+    let _ = IndexMap.insert(inout m, 20, 200)
+    let _ = IndexMap.insert(inout m, 40, 400)
+    assert(IndexMap.len(in m) == 4usize)
+
+    // Updating an existing key returns previous value and preserves insertion order.
+    match IndexMap.insert(inout m, 10, 111) {
+        .Some(prev) => assert(prev == 100),
+        .None => assert(false),
+    }
+    match IndexMap.get(in m, 10) {
+        .Some(v) => assert(v == 111),
+        .None => assert(false),
+    }
+    match IndexMap.get_index_of(in m, 10) {
+        .Some(idx) => assert(idx == 1usize),
+        .None => assert(false),
+    }
+    match IndexMap.get_index(in m, 1usize) {
+        .Some((k, v)) => assert((k == 10) and (v == 111)),
+        .None => assert(false),
+    }
+
+    {
+        let ks = IndexMap.keys(in m)
+        let vs = IndexMap.values(in m)
+        assert((Slice.len(ks) == 4usize) and (ks[0usize] == 30) and (ks[1usize] == 10) and (ks[2usize] == 20) and (ks[3usize] == 40))
+        assert((vs[0usize] == 300) and (vs[1usize] == 111) and (vs[2usize] == 200) and (vs[3usize] == 400))
+    }
+
+    // swap_remove swaps last entry (40) into index 1 (where 10 was).
+    match IndexMap.swap_remove(inout m, 10) {
+        .Some(v) => assert(v == 111),
+        .None => assert(false),
+    }
+    assert((IndexMap.len(in m) == 3usize) and (!IndexMap.contains_key(in m, 10)))
+    match IndexMap.get_index_of(in m, 40) {
+        .Some(idx) => assert(idx == 1usize),
+        .None => assert(false),
+    }
+
+    // shift_remove preserves order of remaining entries: [30, 40, 20] -> remove 30 -> [40, 20].
+    match IndexMap.shift_remove(inout m, 30) {
+        .Some(v) => assert(v == 300),
+        .None => assert(false),
+    }
+    {
+        let ks = IndexMap.keys(in m)
+        assert((Slice.len(ks) == 2usize) and (ks[0usize] == 40) and (ks[1usize] == 20))
+    }
+    match IndexMap.get_index_of(in m, 20) {
+        .Some(idx) => assert(idx == 1usize),
+        .None => assert(false),
+    }
+
+    // pop removes last entry (20).
+    match IndexMap.pop(inout m) {
+        .Some((k, v)) => assert((k == 20) and (v == 200)),
+        .None => assert(false),
+    }
+    assert(IndexMap.len(in m) == 1usize)
+
+    let _ = IndexMap.insert(inout m, 5, 50)
+    let _ = IndexMap.insert(inout m, 25, 250)
+    let _ = IndexMap.insert(inout m, 15, 150)
+    IndexMap.sort_keys(inout m)
+    {
+        let ks = IndexMap.keys(in m)
+        assert((ks[0usize] == 5) and (ks[1usize] == 15) and (ks[2usize] == 25) and (ks[3usize] == 40))
+    }
+    for i in 0usize..4usize {
+        let k = IndexMap.keys(in m)[i]
+        match IndexMap.get_index_of(in m, k) {
+            .Some(idx) => assert(idx == i),
+            .None => assert(false),
+        }
+    }
+
+    IndexMap.clear(inout m)
+    assert(IndexMap.is_empty(in m))
+    IndexMap.shrink_to_fit(inout m)
+    assert(IndexMap.capacity(in m) == 0usize)
+
+    // Direct swap_remove_index(last), shift_remove_index(last), and OOB index checks.
+    var idx_m = IndexMap.[i32, i32].with_seed(11u64)
+    let _ = IndexMap.insert(inout idx_m, 1, 10)
+    let _ = IndexMap.insert(inout idx_m, 2, 20)
+    let _ = IndexMap.insert(inout idx_m, 3, 30)
+    match IndexMap.swap_remove_index(inout idx_m, 3usize) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match IndexMap.shift_remove_index(inout idx_m, 3usize) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match IndexMap.swap_remove_index(inout idx_m, 2usize) {
+        .Some((k, v)) => assert((k == 3) and (v == 30)),
+        .None => assert(false),
+    }
+    match IndexMap.shift_remove_index(inout idx_m, 1usize) {
+        .Some((k, v)) => assert((k == 2) and (v == 20)),
+        .None => assert(false),
+    }
+    assert((IndexMap.len(in idx_m) == 1usize) and IndexMap.contains_key(in idx_m, 1))
+
+    // Tombstone-churn stress (> bucket_cap insert+remove cycles) triggers clean rehash without probing stall.
+    var churn = IndexMap.[i32, i32].with_capacity_and_seed(4usize, 77u64)
+    for i in 0..80 {
+        let _ = IndexMap.insert(inout churn, i, i * 2)
+        if i >= 4 {
+            match IndexMap.swap_remove(inout churn, i - 4) {
+                .Some(v) => assert(v == ((i - 4) * 2)),
+                .None => assert(false),
+            }
+        }
+    }
+    assert(IndexMap.len(in churn) == 4usize)
+    for i in 76..80 {
+        match IndexMap.get(in churn, i) {
+            .Some(v) => assert(v == (i * 2)),
+            .None => assert(false),
+        }
+    }
+    assert(!IndexMap.contains_key(in churn, 0))
+}
+
+fn verify_index_map_and_set_affine() needs Alloc {
+    var m = IndexMap.[String, Vec[i32]].with_seed(1234u64)
+    IndexMap.reserve(inout m, 8usize)
+
+    var v1 = Vec.[i32].new()
+    Vec.push(inout v1, 1)
+    let _ = IndexMap.insert(inout m, String.from_str("zeta"), move v1)
+
+    var v2 = Vec.[i32].new()
+    Vec.push(inout v2, 2)
+    let _ = IndexMap.insert(inout m, String.from_str("alpha"), move v2)
+
+    var v3 = Vec.[i32].new()
+    Vec.push(inout v3, 3)
+    let _ = IndexMap.insert(inout m, String.from_str("mid"), move v3)
+
+    var v4 = Vec.[i32].new()
+    Vec.push(inout v4, 4)
+    let _ = IndexMap.insert(inout m, String.from_str("beta"), move v4)
+
+    // Mutate in place via with_mut with an allocating closure.
+    let k_alpha = String.from_str("alpha")
+    match IndexMap.with_mut.[usize](inout m, in k_alpha, |inout vec| {
+        Vec.push(inout vec, 20)
+        Vec.len(vec)
+    }) {
+        .Some(n) => assert(n == 2usize),
+        .None => assert(false),
+    }
+
+    // Update existing key in place without changing insertion order.
+    var v2_new = Vec.[i32].new()
+    Vec.push(inout v2_new, 200)
+    match IndexMap.insert(inout m, String.from_str("alpha"), move v2_new) {
+        .Some(prev) => assert((Vec.len(prev) == 2usize) and (prev[1usize] == 20)),
+        .None => assert(false),
+    }
+    match IndexMap.get_index_of(in m, in k_alpha) {
+        .Some(idx) => assert(idx == 1usize),
+        .None => assert(false),
+    }
+
+    // each_mut and sort_keys on Affine String keys and Vec values.
+    IndexMap.each_mut(inout m, |_k, inout vec| {
+        Vec.push(inout vec, 99)
+    })
+    IndexMap.sort_keys(inout m)
+    {
+        let ks = IndexMap.keys(in m)
+        assert(String.as_str(ks[0usize]) == "alpha")
+        assert(String.as_str(ks[1usize]) == "beta")
+        assert(String.as_str(ks[2usize]) == "mid")
+        assert(String.as_str(ks[3usize]) == "zeta")
+    }
+
+    // retain preserves relative order of kept Affine entries and rebuilds hash index.
+    IndexMap.retain(inout m, |in k, inout _v| String.as_str(k) != "beta")
+    assert(IndexMap.len(in m) == 3usize)
+    let k_mid = String.from_str("mid")
+    match IndexMap.get_index_of(in m, in k_mid) {
+        .Some(idx) => assert(idx == 1usize),
+        .None => assert(false),
+    }
+
+    // shift_remove and swap_remove on Affine entries.
+    match IndexMap.shift_remove(inout m, in k_alpha) {
+        .Some(v) => assert((Vec.len(v) == 2usize) and (v[0usize] == 200) and (v[1usize] == 99)),
+        .None => assert(false),
+    }
+    assert((IndexMap.len(in m) == 2usize) and (!IndexMap.contains_key(in m, in k_alpha)))
+
+    // sort_by ascending value[0] places zeta (1) before mid (3), then descending places mid (3) first.
+    IndexMap.sort_by(inout m, |in _k1, in a, in _k2, in b| i32.cmp(a[0usize], b[0usize]))
+    assert(String.as_str(IndexMap.keys(in m)[0usize]) == "zeta")
+    assert(String.as_str(IndexMap.keys(in m)[1usize]) == "mid")
+    let k_zeta = String.from_str("zeta")
+    match IndexMap.get_index_of(in m, in k_zeta) {
+        .Some(idx) => assert(idx == 0usize),
+        .None => assert(false),
+    }
+    IndexMap.sort_by(inout m, |in _k1, in a, in _k2, in b| i32.cmp(b[0usize], a[0usize]))
+    assert(String.as_str(IndexMap.keys(in m)[0usize]) == "mid")
+    assert(String.as_str(IndexMap.keys(in m)[1usize]) == "zeta")
+    IndexMap.shrink_to_fit(inout m)
+
+    // IndexSet with Affine String keys.
+    var set = IndexSet.[String].with_seed(99u64)
+    assert(IndexSet.insert(inout set, String.from_str("charlie")))
+    assert(!IndexSet.insert(inout set, String.from_str("charlie")))
+    assert(IndexSet.insert(inout set, String.from_str("alice")))
+    assert(IndexSet.insert(inout set, String.from_str("bob")))
+    assert(IndexSet.len(in set) == 3usize)
+
+    IndexSet.sort(inout set)
+    {
+        let sl = IndexSet.as_slice(in set)
+        assert((String.as_str(sl[0usize]) == "alice") and (String.as_str(sl[1usize]) == "bob") and (String.as_str(sl[2usize]) == "charlie"))
+    }
+    let k_bob = String.from_str("bob")
+    assert(IndexSet.shift_remove(inout set, in k_bob))
+    assert((IndexSet.len(in set) == 2usize) and (!IndexSet.contains(in set, in k_bob)))
+    match IndexSet.pop(inout set) {
+        .Some(last) => assert(String.as_str(last) == "charlie"),
+        .None => assert(false),
+    }
+    IndexSet.retain(inout set, |in k| String.len(k) > 0usize)
+    assert(IndexSet.len(in set) == 1usize)
+    IndexSet.clear(inout set)
+    IndexSet.shrink_to_fit(inout set)
+    assert(IndexSet.is_empty(in set))
+}
+
+test "IndexMap and IndexSet support Affine keys and values with zero leaks under TestingAllocator" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        verify_index_map_and_set_affine()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}

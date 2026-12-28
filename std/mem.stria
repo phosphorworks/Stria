@@ -66,6 +66,53 @@ pub fn copy_bytes(inout dst: view mut [u8], src: view [u8]) -> usize {
     Slice.copy(inout dst, src)
 }
 
+// Copies bytes within buf from [src_start..src_end) to dst_start, handling overlapping ranges safely.
+pub fn copy_overlapping(inout buf: view mut [u8], src_start: usize, src_end: usize, dst_start: usize) {
+    Slice.copy_within(inout buf, src_start, src_end, dst_start)
+}
+
+// Lexicographically compares unsigned byte slices a and b, returning -1, 0, or 1.
+pub fn compare_bytes(a: view [u8], b: view [u8]) -> i32 {
+    let al = Slice.len(a)
+    let bl = Slice.len(b)
+    let n = if al < bl { al } else { bl }
+    for i in 0usize..n {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+    }
+    if al < bl { -1 } else if al > bl { 1 } else { 0 }
+}
+
+// Returns the index of the first occurrence of needle in haystack, or None when absent.
+pub fn find_byte(haystack: view [u8], needle: u8) -> Option[usize] {
+    let n = Slice.len(haystack)
+    for i in 0usize..n {
+        if haystack[i] == needle {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+// Returns the index of the last occurrence of needle in haystack, or None when absent.
+pub fn rfind_byte(haystack: view [u8], needle: u8) -> Option[usize] {
+    var i = Slice.len(haystack)
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        if haystack[i] == needle {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
 @flat
 struct OneByteScratch {
     bytes: [u8; 1],
@@ -285,20 +332,8 @@ fn copy_buf_overlap(inout buf: Vec[u8], dst_off: usize, src_off: usize, len: usi
     if (len == 0usize) or (dst_off == src_off) {
         return
     }
-    if (dst_off > src_off) and (dst_off < (src_off + len)) {
-        var rem = len
-        loop {
-            if rem == 0usize {
-                break
-            }
-            rem = rem - 1usize
-            buf[dst_off + rem] = buf[src_off + rem]
-        }
-    } else {
-        for i in 0usize..len {
-            buf[dst_off + i] = buf[src_off + i]
-        }
-    }
+    var s = Vec.as_mut_slice(inout buf)
+    Slice.copy_within(inout s, src_off, src_off + len, dst_off)
 }
 
 fn record_stats_alloc(inout stats: AllocStats, size: usize) {
@@ -1082,6 +1117,1118 @@ impl Allocator for TestingAllocator {
     }
 }
 
+// Allocator serving allocations from an inline N-byte stack buffer and spilling to fallback A when full.
+pub struct StackFallbackAllocator[A: Allocator, const N: usize] {
+    inline_buf: [u8; N],
+    inline_base: usize,
+    inline_offset: usize,
+    last_start: usize,
+    last_end: usize,
+    last_prev_offset: usize,
+    has_last: bool,
+    inline_live_allocs: usize,
+    inline_live_bytes: usize,
+    inline_allocs: usize,
+    fallback_allocs: usize,
+    stats: AllocStats,
+    fallback: A,
+}
+
+fn sfa_live_base[A: Allocator, const N: usize](inout a: StackFallbackAllocator[A, N]) -> usize {
+    let inline_cap: usize = N
+    if inline_cap == 0usize {
+        return 0usize
+    }
+    let addr = usize.trunc(u64.trunc(Sys.slice_ptr(Slice.as_view(a.inline_buf))))
+    if (a.inline_base == 0usize) or (a.inline_live_allocs == 0usize) {
+        if a.inline_base != addr {
+            a.inline_offset = 0usize
+            a.last_start = 0usize
+            a.last_end = 0usize
+            a.last_prev_offset = 0usize
+            a.has_last = false
+        }
+        a.inline_base = addr
+    } else {
+        assert(a.inline_base == addr)
+    }
+    a.inline_base
+}
+
+fn sfa_maybe_reclaim_empty[A: Allocator, const N: usize](inout a: StackFallbackAllocator[A, N]) {
+    if a.inline_live_allocs == 0usize {
+        a.inline_offset = 0usize
+        a.last_start = 0usize
+        a.last_end = 0usize
+        a.last_prev_offset = 0usize
+        a.has_last = false
+        a.inline_base = 0usize
+        a.inline_live_bytes = 0usize
+    }
+}
+
+fn sfa_update_inline_live_bytes[A: Allocator, const N: usize](
+    inout a: StackFallbackAllocator[A, N],
+    old_size: usize,
+    new_size: usize,
+) {
+    if a.inline_live_bytes >= old_size {
+        a.inline_live_bytes = (a.inline_live_bytes - old_size) + new_size
+    } else {
+        a.inline_live_bytes = new_size
+    }
+}
+
+fn sfa_is_inline_ptr[A: Allocator, const N: usize](in a: StackFallbackAllocator[A, N], ptr: usize) -> bool {
+    let inline_cap: usize = N
+    if (inline_cap == 0usize) or (a.inline_base == 0usize) {
+        return false
+    }
+    (ptr >= a.inline_base) and ((ptr - a.inline_base) < inline_cap)
+}
+
+fn sfa_validate_inline[A: Allocator, const N: usize](in a: StackFallbackAllocator[A, N], block: AllocBlock) -> usize fails AllocError {
+    if block.size == 0usize {
+        fail AllocError.InvalidSize
+    }
+    if !is_power_of_two(block.align) {
+        fail AllocError.InvalidAlign
+    }
+    let base = a.inline_base
+    if (base == 0usize) or (block.ptr < base) or ((block.ptr & (block.align - 1usize)) != 0usize) {
+        fail AllocError.InvalidPointer
+    }
+    let off = block.ptr - base
+    if (off > a.inline_offset) or (block.size > (a.inline_offset - off)) {
+        fail AllocError.InvalidPointer
+    }
+    off
+}
+
+impl[A: Allocator, const N: usize] StackFallbackAllocator[A, N] {
+    // Creates a StackFallbackAllocator with an inline N-byte buffer and backing fallback allocator.
+    pub fn new(move fallback: A) -> Self {
+        Self.{
+            inline_base: 0usize,
+            inline_offset: 0usize,
+            last_start: 0usize,
+            last_end: 0usize,
+            last_prev_offset: 0usize,
+            has_last: false,
+            inline_live_allocs: 0usize,
+            inline_live_bytes: 0usize,
+            inline_allocs: 0usize,
+            fallback_allocs: 0usize,
+            stats: AllocStats.zero(),
+            fallback: move fallback,
+            ..zeroed
+        }
+    }
+
+    // Consumes the allocator and returns its backing fallback allocator.
+    pub fn into_fallback(move a: Self) -> A {
+        let StackFallbackAllocator { fallback, .. } = move a
+        move fallback
+    }
+
+    // Returns the inline buffer capacity N in bytes.
+    pub fn inline_capacity(in _a: Self) -> usize {
+        N
+    }
+
+    // Returns the number of inline bytes currently occupied.
+    pub fn inline_used_bytes(in a: Self) -> usize {
+        a.inline_offset
+    }
+
+    // Returns the remaining free bytes at the tail of the inline buffer.
+    pub fn inline_remaining_bytes(in a: Self) -> usize {
+        let inline_cap: usize = N
+        inline_cap - a.inline_offset
+    }
+
+    // Returns how many allocations were served from the inline buffer.
+    pub fn inline_alloc_count(in a: Self) -> usize {
+        a.inline_allocs
+    }
+
+    // Returns how many allocations spilled to the fallback allocator.
+    pub fn fallback_alloc_count(in a: Self) -> usize {
+        a.fallback_allocs
+    }
+
+    // Reports whether block resides in the inline stack buffer.
+    pub fn is_inline_block(in a: Self, block: AllocBlock) -> bool {
+        sfa_is_inline_ptr(in a, block.ptr)
+    }
+
+    // Resets only the inline bump cursor to 0 without affecting fallback allocations.
+    pub fn reset_inline(inout a: Self) {
+        if a.stats.live_allocs >= a.inline_live_allocs {
+            a.stats.live_allocs = a.stats.live_allocs - a.inline_live_allocs
+        } else {
+            a.stats.live_allocs = 0usize
+        }
+        if a.stats.live_bytes >= a.inline_live_bytes {
+            a.stats.live_bytes = a.stats.live_bytes - a.inline_live_bytes
+        } else {
+            a.stats.live_bytes = 0usize
+        }
+        a.inline_live_allocs = 0usize
+        a.inline_live_bytes = 0usize
+        a.inline_base = 0usize
+        a.inline_offset = 0usize
+        a.last_start = 0usize
+        a.last_end = 0usize
+        a.last_prev_offset = 0usize
+        a.has_last = false
+    }
+
+    // Returns a snapshot of allocator statistics across inline and fallback allocations.
+    pub fn stats(in a: Self) -> AllocStats {
+        a.stats
+    }
+
+    // Runs f with a shared borrow of the backing fallback allocator.
+    pub fn with_fallback_ref[R](in a: Self, move f: fn mut(in A) -> R needs ..) -> R needs .. {
+        f(in a.fallback)
+    }
+
+    // Runs f with mutable access to the backing fallback allocator.
+    pub fn with_fallback_mut[R](inout a: Self, move f: fn mut(inout A) -> R needs ..) -> R needs .. {
+        f(inout a.fallback)
+    }
+}
+
+impl[A: Allocator, const N: usize] Allocator for StackFallbackAllocator[A, N] {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> AllocBlock fails AllocError {
+        if size == 0usize {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.InvalidSize
+        }
+        if !is_power_of_two(align) {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.InvalidAlign
+        }
+        let inline_cap: usize = N
+        let base = sfa_live_base(inout self)
+        if (inline_cap > 0usize) and (base != 0usize) and (self.inline_offset <= (MAX_USIZE - base)) {
+            match checked_align_up(base + self.inline_offset, align) {
+                .Some(aligned_addr) => {
+                    let aligned_off = aligned_addr - base
+                    if (aligned_off <= inline_cap) and (size <= (inline_cap - aligned_off)) {
+                        let prev = self.inline_offset
+                        self.inline_offset = aligned_off + size
+                        self.last_start = aligned_off
+                        self.last_end = aligned_off + size
+                        self.last_prev_offset = prev
+                        self.has_last = true
+                        self.inline_live_allocs = self.inline_live_allocs + 1usize
+                        self.inline_live_bytes = self.inline_live_bytes + size
+                        self.inline_allocs = self.inline_allocs + 1usize
+                        record_stats_alloc(inout self.stats, size)
+                        return AllocBlock.{ ptr: aligned_addr, size: size, align: align }
+                    }
+                },
+                .None => {},
+            }
+        }
+        var failed = false
+        var alloc_err = AllocError.OutOfMemory
+        let blk = A.alloc(inout self.fallback, size, align) catch |e| {
+            failed = true
+            alloc_err = e
+            AllocBlock.empty()
+        }
+        if failed {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail alloc_err
+        }
+        self.fallback_allocs = self.fallback_allocs + 1usize
+        record_stats_alloc(inout self.stats, size)
+        blk
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> AllocBlock fails AllocError {
+        if new_size == 0usize {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.InvalidSize
+        }
+        if !is_power_of_two(new_align) {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.InvalidAlign
+        }
+        if !sfa_is_inline_ptr(in self, block.ptr) {
+            var failed = false
+            var alloc_err = AllocError.OutOfMemory
+            let next_blk = A.realloc(inout self.fallback, block, new_size, new_align) catch |e| {
+                failed = true
+                alloc_err = e
+                AllocBlock.empty()
+            }
+            if failed {
+                self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+                fail alloc_err
+            }
+            record_stats_realloc(inout self.stats, block.size, new_size)
+            return next_blk
+        }
+
+        let old_off = sfa_validate_inline(in self, block)?
+        let inline_cap: usize = N
+        let base = sfa_live_base(inout self)
+        let is_last = self.has_last and (old_off == self.last_start) and ((old_off + block.size) == self.last_end)
+        if is_last {
+            if ((block.ptr & (new_align - 1usize)) == 0usize) and (new_size <= (inline_cap - old_off)) {
+                self.inline_offset = old_off + new_size
+                self.last_end = old_off + new_size
+                sfa_update_inline_live_bytes(inout self, block.size, new_size)
+                record_stats_realloc(inout self.stats, block.size, new_size)
+                return AllocBlock.{ ptr: block.ptr, size: new_size, align: new_align }
+            }
+            if ((block.ptr & (new_align - 1usize)) != 0usize) and (self.last_prev_offset <= (MAX_USIZE - base)) {
+                match checked_align_up(base + self.last_prev_offset, new_align) {
+                    .Some(reloc_addr) => {
+                        let reloc_off = reloc_addr - base
+                        if (reloc_off <= inline_cap) and (new_size <= (inline_cap - reloc_off)) {
+                            let copy_len = if block.size < new_size { block.size } else { new_size }
+                            var ms = Slice.as_mut(inout self.inline_buf)
+                            Slice.copy_within(inout ms, old_off, old_off + copy_len, reloc_off)
+                            self.inline_offset = reloc_off + new_size
+                            self.last_start = reloc_off
+                            self.last_end = reloc_off + new_size
+                            sfa_update_inline_live_bytes(inout self, block.size, new_size)
+                            record_stats_realloc(inout self.stats, block.size, new_size)
+                            return AllocBlock.{ ptr: reloc_addr, size: new_size, align: new_align }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        if (new_size <= block.size) and ((block.ptr & (new_align - 1usize)) == 0usize) {
+            sfa_update_inline_live_bytes(inout self, block.size, new_size)
+            record_stats_realloc(inout self.stats, block.size, new_size)
+            return AllocBlock.{ ptr: block.ptr, size: new_size, align: new_align }
+        }
+        if self.inline_offset <= (MAX_USIZE - base) {
+            match checked_align_up(base + self.inline_offset, new_align) {
+                .Some(new_addr) => {
+                    let new_off = new_addr - base
+                    if (new_off <= inline_cap) and (new_size <= (inline_cap - new_off)) {
+                        let copy_len = if block.size < new_size { block.size } else { new_size }
+                        var ms = Slice.as_mut(inout self.inline_buf)
+                        Slice.copy_within(inout ms, old_off, old_off + copy_len, new_off)
+                        let prev = self.inline_offset
+                        self.inline_offset = new_off + new_size
+                        self.last_start = new_off
+                        self.last_end = new_off + new_size
+                        self.last_prev_offset = prev
+                        self.has_last = true
+                        sfa_update_inline_live_bytes(inout self, block.size, new_size)
+                        record_stats_realloc(inout self.stats, block.size, new_size)
+                        return AllocBlock.{ ptr: new_addr, size: new_size, align: new_align }
+                    }
+                },
+                .None => {},
+            }
+        }
+
+        // When the inline buffer cannot hold the resized block, spill to the fallback allocator.
+        var spill_failed = false
+        var spill_err = AllocError.OutOfMemory
+        let spilled = A.alloc(inout self.fallback, new_size, new_align) catch |e| {
+            spill_failed = true
+            spill_err = e
+            AllocBlock.empty()
+        }
+        if spill_failed {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail spill_err
+        }
+        let copy_len = if block.size < new_size { block.size } else { new_size }
+        var tmp = ZeroChunk64.{ ..zeroed }
+        var done: usize = 0usize
+        var write_failed = false
+        var write_err = AllocError.OutOfBounds
+        loop {
+            if done >= copy_len {
+                break
+            }
+            let rem = copy_len - done
+            let step = if rem > 64usize { 64usize } else { rem }
+            for i in 0usize..step {
+                tmp.bytes[i] = self.inline_buf[old_off + done + i]
+            }
+            let src_view = Slice.sub(Slice.as_view(tmp.bytes), 0usize, step)
+            let _ = (A.write_bytes(inout self.fallback, spilled, done, src_view) catch |e| {
+                write_failed = true
+                write_err = e
+            })
+            if write_failed {
+                break
+            }
+            done = done + step
+        }
+        if write_failed {
+            let _ = (A.free(inout self.fallback, spilled) catch |_| {})
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail write_err
+        }
+        if is_last {
+            self.inline_offset = self.last_prev_offset
+            self.last_start = 0usize
+            self.last_end = 0usize
+            self.last_prev_offset = 0usize
+            self.has_last = false
+        }
+        if self.inline_live_allocs > 0usize {
+            self.inline_live_allocs = self.inline_live_allocs - 1usize
+        }
+        if self.inline_live_bytes >= block.size {
+            self.inline_live_bytes = self.inline_live_bytes - block.size
+        } else {
+            self.inline_live_bytes = 0usize
+        }
+        sfa_maybe_reclaim_empty(inout self)
+        self.fallback_allocs = self.fallback_allocs + 1usize
+        record_stats_realloc(inout self.stats, block.size, new_size)
+        spilled
+    }
+
+    pub fn free(inout self: Self, block: AllocBlock) fails AllocError {
+        if sfa_is_inline_ptr(in self, block.ptr) {
+            let _ = sfa_live_base(inout self)
+            let off = sfa_validate_inline(in self, block)?
+            let is_last = self.has_last and (off == self.last_start) and ((off + block.size) == self.last_end)
+            if is_last {
+                self.inline_offset = self.last_prev_offset
+                self.last_start = 0usize
+                self.last_end = 0usize
+                self.last_prev_offset = 0usize
+                self.has_last = false
+            }
+            if self.inline_live_allocs > 0usize {
+                self.inline_live_allocs = self.inline_live_allocs - 1usize
+            }
+            if self.inline_live_bytes >= block.size {
+                self.inline_live_bytes = self.inline_live_bytes - block.size
+            } else {
+                self.inline_live_bytes = 0usize
+            }
+            sfa_maybe_reclaim_empty(inout self)
+            record_stats_free(inout self.stats, block.size)
+            return
+        }
+        A.free(inout self.fallback, block)?
+        record_stats_free(inout self.stats, block.size)
+    }
+
+    pub fn read_bytes(in self: Self, block: AllocBlock, offset: usize, inout dst: view mut [u8]) fails AllocError {
+        if sfa_is_inline_ptr(in self, block.ptr) {
+            let base_off = sfa_validate_inline(in self, block)?
+            let n = Slice.len(dst)
+            if (offset > block.size) or (n > (block.size - offset)) {
+                fail AllocError.OutOfBounds
+            }
+            let start = base_off + offset
+            for i in 0usize..n {
+                dst[i] = self.inline_buf[start + i]
+            }
+            return
+        }
+        A.read_bytes(in self.fallback, block, offset, inout dst)?
+    }
+
+    pub fn write_bytes(inout self: Self, block: AllocBlock, offset: usize, src: view [u8]) fails AllocError {
+        if sfa_is_inline_ptr(in self, block.ptr) {
+            let _ = sfa_live_base(inout self)
+            let base_off = sfa_validate_inline(in self, block)?
+            let n = Slice.len(src)
+            if (offset > block.size) or (n > (block.size - offset)) {
+                fail AllocError.OutOfBounds
+            }
+            let start = base_off + offset
+            for i in 0usize..n {
+                self.inline_buf[start + i] = src[i]
+            }
+            return
+        }
+        A.write_bytes(inout self.fallback, block, offset, src)?
+    }
+}
+
+const ARENA_MAX_CHUNKS: usize = 64usize
+const ARENA_DEFAULT_CHUNK_ALIGN: usize = 16usize
+
+@flat
+struct ArenaChunk {
+    block: AllocBlock,
+    used: usize,
+    last_start: usize,
+    last_end: usize,
+    last_prev_used: usize,
+    has_last: bool,
+}
+
+// Growing bump arena over any backing Allocator with chunk chaining, O(1) reset reuse, and bulk deinit.
+pub struct ArenaAllocator[A: Allocator] {
+    backing: A,
+    chunks: [ArenaChunk; 64],
+    chunk_count: usize,
+    active_chunk: usize,
+    initial_chunk_size: usize,
+    stats: AllocStats,
+}
+
+fn arena_validate_block[A: Allocator](in a: ArenaAllocator[A], block: AllocBlock) -> (usize, usize) fails AllocError {
+    if block.size == 0usize {
+        fail AllocError.InvalidSize
+    }
+    if !is_power_of_two(block.align) {
+        fail AllocError.InvalidAlign
+    }
+    if (block.ptr & (block.align - 1usize)) != 0usize {
+        fail AllocError.InvalidPointer
+    }
+    for i in 0usize..a.chunk_count {
+        let ch = a.chunks[i]
+        let base = ch.block.ptr
+        if (base != 0usize) and (block.ptr >= base) {
+            let off = block.ptr - base
+            if (off <= ch.used) and (block.size <= (ch.used - off)) {
+                return (i, off)
+            }
+        }
+    }
+    fail AllocError.InvalidPointer
+}
+
+fn arena_try_bump_chunk[A: Allocator](
+    inout a: ArenaAllocator[A],
+    chunk_idx: usize,
+    size: usize,
+    align: usize,
+) -> Option[AllocBlock] {
+    let ch = a.chunks[chunk_idx]
+    let base = ch.block.ptr
+    if (base == 0usize) or (ch.used > (MAX_USIZE - base)) {
+        return Option.[AllocBlock].None
+    }
+    let aligned_addr = match checked_align_up(base + ch.used, align) {
+        .Some(v) => v,
+        .None => {
+            return Option.[AllocBlock].None
+        },
+    }
+    let aligned_off = aligned_addr - base
+    if (aligned_off > ch.block.size) or (size > (ch.block.size - aligned_off)) {
+        return Option.[AllocBlock].None
+    }
+    let prev = ch.used
+    a.chunks[chunk_idx].used = aligned_off + size
+    a.chunks[chunk_idx].last_start = aligned_off
+    a.chunks[chunk_idx].last_end = aligned_off + size
+    a.chunks[chunk_idx].last_prev_used = prev
+    a.chunks[chunk_idx].has_last = true
+    a.active_chunk = chunk_idx
+    Option.[AllocBlock].Some(AllocBlock.{ ptr: aligned_addr, size: size, align: align })
+}
+
+fn arena_alloc_chunk[A: Allocator](inout a: ArenaAllocator[A], min_size: usize, align: usize) -> usize fails AllocError {
+    if a.chunk_count >= ARENA_MAX_CHUNKS {
+        fail AllocError.OutOfMemory
+    }
+    let chunk_align = if align > ARENA_DEFAULT_CHUNK_ALIGN { align } else { ARENA_DEFAULT_CHUNK_ALIGN }
+    var target_size = if a.chunk_count == 0usize {
+        if a.initial_chunk_size > 0usize { a.initial_chunk_size } else { 256usize }
+    } else {
+        let prev_size = a.chunks[a.chunk_count - 1usize].block.size
+        if prev_size <= (MAX_USIZE / 2usize) { prev_size * 2usize } else { prev_size }
+    }
+    if target_size < min_size {
+        target_size = min_size
+    }
+    var need_retry = false
+    var first_err = AllocError.OutOfMemory
+    var blk = A.alloc(inout a.backing, target_size, chunk_align) catch |e| {
+        if (e == AllocError.OutOfMemory) and (target_size > min_size) {
+            need_retry = true
+        } else {
+            first_err = e
+        }
+        AllocBlock.empty()
+    }
+    if need_retry {
+        blk = A.alloc(inout a.backing, min_size, chunk_align)?
+    } else if blk.size == 0usize {
+        fail first_err
+    }
+    let idx = a.chunk_count
+    a.chunks[idx] = ArenaChunk.{
+        block: blk,
+        used: 0usize,
+        last_start: 0usize,
+        last_end: 0usize,
+        last_prev_used: 0usize,
+        has_last: false,
+    }
+    a.chunk_count = idx + 1usize
+    idx
+}
+
+fn arena_alloc_raw[A: Allocator](
+    inout a: ArenaAllocator[A],
+    size: usize,
+    align: usize,
+) -> (usize, AllocBlock) fails AllocError {
+    for i in a.active_chunk..a.chunk_count {
+        match arena_try_bump_chunk(inout a, i, size, align) {
+            .Some(blk) => {
+                return (i, blk)
+            },
+            .None => {},
+        }
+    }
+    for i in 0usize..a.active_chunk {
+        match arena_try_bump_chunk(inout a, i, size, align) {
+            .Some(blk) => {
+                return (i, blk)
+            },
+            .None => {},
+        }
+    }
+    let new_idx = arena_alloc_chunk(inout a, size, align)?
+    match arena_try_bump_chunk(inout a, new_idx, size, align) {
+        .Some(blk) => (new_idx, blk),
+        .None => fail AllocError.OutOfMemory,
+    }
+}
+
+impl[A: Allocator] ArenaAllocator[A] {
+    // Creates an empty ArenaAllocator over backing with an initial chunk size hint.
+    pub fn new(move backing: A, initial_chunk_size: usize) -> Self {
+        Self.{
+            backing: move backing,
+            chunk_count: 0usize,
+            active_chunk: 0usize,
+            initial_chunk_size: initial_chunk_size,
+            stats: AllocStats.zero(),
+            ..zeroed
+        }
+    }
+
+    // Resets all chunk bump cursors to 0 while keeping allocated chunks for fast reuse.
+    pub fn reset(inout a: Self) {
+        for i in 0usize..a.chunk_count {
+            a.chunks[i].used = 0usize
+            a.chunks[i].last_start = 0usize
+            a.chunks[i].last_end = 0usize
+            a.chunks[i].last_prev_used = 0usize
+            a.chunks[i].has_last = false
+        }
+        a.active_chunk = 0usize
+        a.stats.live_allocs = 0usize
+        a.stats.live_bytes = 0usize
+    }
+
+    // Releases every allocated chunk back to the backing allocator.
+    pub fn deinit(inout a: Self) fails AllocError {
+        var idx = a.chunk_count
+        loop {
+            if idx == 0usize {
+                break
+            }
+            idx = idx - 1usize
+            let blk = a.chunks[idx].block
+            A.free(inout a.backing, blk)?
+            a.chunks[idx] = ArenaChunk.{ ..zeroed }
+            a.chunk_count = idx
+            if a.active_chunk >= idx {
+                a.active_chunk = 0usize
+            }
+        }
+        a.active_chunk = 0usize
+        a.stats.live_allocs = 0usize
+        a.stats.live_bytes = 0usize
+    }
+
+    // Releases every allocated chunk and returns the backing allocator by value.
+    pub fn into_backing(move a: Self) -> A fails AllocError {
+        var owned = move a
+        Self.deinit(inout owned)?
+        let ArenaAllocator { backing, .. } = move owned
+        move backing
+    }
+
+    // Returns the number of chunks currently held by the arena.
+    pub fn chunk_count(in a: Self) -> usize {
+        a.chunk_count
+    }
+
+    // Returns the total byte capacity summed across all currently held chunks.
+    pub fn total_capacity(in a: Self) -> usize {
+        var total: usize = 0usize
+        for i in 0usize..a.chunk_count {
+            total = total + a.chunks[i].block.size
+        }
+        total
+    }
+
+    // Returns the total used bytes summed across all currently held chunks.
+    pub fn used_bytes(in a: Self) -> usize {
+        var total: usize = 0usize
+        for i in 0usize..a.chunk_count {
+            total = total + a.chunks[i].used
+        }
+        total
+    }
+
+    // Returns a snapshot of allocator statistics for the arena.
+    pub fn stats(in a: Self) -> AllocStats {
+        a.stats
+    }
+
+    // Runs f with a shared borrow of the backing allocator.
+    pub fn with_backing_ref[R](in a: Self, move f: fn mut(in A) -> R needs ..) -> R needs .. {
+        f(in a.backing)
+    }
+
+    // Runs f with mutable access to the backing allocator.
+    pub fn with_backing_mut[R](inout a: Self, move f: fn mut(inout A) -> R needs ..) -> R needs .. {
+        f(inout a.backing)
+    }
+}
+
+impl[A: Allocator] Allocator for ArenaAllocator[A] {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> AllocBlock fails AllocError {
+        if size == 0usize {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.InvalidSize
+        }
+        if !is_power_of_two(align) {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.InvalidAlign
+        }
+        var failed = false
+        var alloc_err = AllocError.OutOfMemory
+        let (_ci, blk) = arena_alloc_raw(inout self, size, align) catch |e| {
+            failed = true
+            alloc_err = e
+            (0usize, AllocBlock.empty())
+        }
+        if failed {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail alloc_err
+        }
+        record_stats_alloc(inout self.stats, size)
+        blk
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> AllocBlock fails AllocError {
+        if new_size == 0usize {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.InvalidSize
+        }
+        if !is_power_of_two(new_align) {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.InvalidAlign
+        }
+        var val_failed = false
+        var val_err = AllocError.InvalidPointer
+        let (ci, old_off) = arena_validate_block(in self, block) catch |e| {
+            val_failed = true
+            val_err = e
+            (0usize, 0usize)
+        }
+        if val_failed {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail val_err
+        }
+        let ch = self.chunks[ci]
+        let is_last = ch.has_last and (old_off == ch.last_start) and ((old_off + block.size) == ch.last_end)
+        if is_last and ((block.ptr & (new_align - 1usize)) == 0usize) and (new_size <= (ch.block.size - old_off)) {
+            self.chunks[ci].used = old_off + new_size
+            self.chunks[ci].last_end = old_off + new_size
+            record_stats_realloc(inout self.stats, block.size, new_size)
+            return AllocBlock.{ ptr: block.ptr, size: new_size, align: new_align }
+        }
+        if (new_size <= block.size) and ((block.ptr & (new_align - 1usize)) == 0usize) {
+            record_stats_realloc(inout self.stats, block.size, new_size)
+            return AllocBlock.{ ptr: block.ptr, size: new_size, align: new_align }
+        }
+
+        // Allocate a fresh block in the arena and copy payload via a small stack staging buffer.
+        var raw_failed = false
+        var raw_err = AllocError.OutOfMemory
+        let (new_ci, new_blk) = arena_alloc_raw(inout self, new_size, new_align) catch |e| {
+            raw_failed = true
+            raw_err = e
+            (0usize, AllocBlock.empty())
+        }
+        if raw_failed {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail raw_err
+        }
+        let copy_len = if block.size < new_size { block.size } else { new_size }
+        var tmp = ZeroChunk64.{ ..zeroed }
+        var done: usize = 0usize
+        var copy_failed = false
+        var copy_err = AllocError.OutOfBounds
+        loop {
+            if done >= copy_len {
+                break
+            }
+            let rem = copy_len - done
+            let step = if rem > 64usize { 64usize } else { rem }
+            var dst_s = Slice.sub(Slice.as_mut(inout tmp.bytes), 0usize, step)
+            let _ = (Self.read_bytes(in self, block, done, inout dst_s) catch |e| {
+                copy_failed = true
+                copy_err = e
+            })
+            if copy_failed {
+                break
+            }
+            let src_s = Slice.sub(Slice.as_view(tmp.bytes), 0usize, step)
+            let _ = (Self.write_bytes(inout self, new_blk, done, src_s) catch |e| {
+                copy_failed = true
+                copy_err = e
+            })
+            if copy_failed {
+                break
+            }
+            done = done + step
+        }
+        if copy_failed {
+            let nch = self.chunks[new_ci]
+            let new_off = new_blk.ptr - nch.block.ptr
+            if nch.has_last and (new_off == nch.last_start) and ((new_off + new_blk.size) == nch.last_end) {
+                self.chunks[new_ci].used = nch.last_prev_used
+                self.chunks[new_ci].last_start = 0usize
+                self.chunks[new_ci].last_end = 0usize
+                self.chunks[new_ci].last_prev_used = 0usize
+                self.chunks[new_ci].has_last = false
+            }
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail copy_err
+        }
+        if is_last and (new_ci != ci) {
+            self.chunks[ci].used = ch.last_prev_used
+            self.chunks[ci].last_start = 0usize
+            self.chunks[ci].last_end = 0usize
+            self.chunks[ci].last_prev_used = 0usize
+            self.chunks[ci].has_last = false
+        }
+        record_stats_realloc(inout self.stats, block.size, new_size)
+        new_blk
+    }
+
+    pub fn free(inout self: Self, block: AllocBlock) fails AllocError {
+        let (ci, off) = arena_validate_block(in self, block)?
+        let ch = self.chunks[ci]
+        let is_last = ch.has_last and (off == ch.last_start) and ((off + block.size) == ch.last_end)
+        if is_last {
+            self.chunks[ci].used = ch.last_prev_used
+            self.chunks[ci].last_start = 0usize
+            self.chunks[ci].last_end = 0usize
+            self.chunks[ci].last_prev_used = 0usize
+            self.chunks[ci].has_last = false
+        }
+        record_stats_free(inout self.stats, block.size)
+    }
+
+    pub fn read_bytes(in self: Self, block: AllocBlock, offset: usize, inout dst: view mut [u8]) fails AllocError {
+        let (ci, base_off) = arena_validate_block(in self, block)?
+        let n = Slice.len(dst)
+        if (offset > block.size) or (n > (block.size - offset)) {
+            fail AllocError.OutOfBounds
+        }
+        A.read_bytes(in self.backing, self.chunks[ci].block, base_off + offset, inout dst)?
+    }
+
+    pub fn write_bytes(inout self: Self, block: AllocBlock, offset: usize, src: view [u8]) fails AllocError {
+        let (ci, base_off) = arena_validate_block(in self, block)?
+        let n = Slice.len(src)
+        if (offset > block.size) or (n > (block.size - offset)) {
+            fail AllocError.OutOfBounds
+        }
+        let chunk_blk = self.chunks[ci].block
+        A.write_bytes(inout self.backing, chunk_blk, base_off + offset, src)?
+    }
+}
+
+const LOG_EVENT_CAP: usize = 256usize
+const ALLOC_OP_ALLOC: u8 = 0u8
+const ALLOC_OP_REALLOC: u8 = 1u8
+const ALLOC_OP_FREE: u8 = 2u8
+
+// Kind of operation recorded in an AllocEvent by LoggingAllocator.
+pub enum AllocOp {
+    Alloc,
+    Realloc,
+    Free,
+}
+
+impl traits.Eq for AllocOp {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        a == b
+    }
+}
+
+// Single allocation lifecycle event captured by LoggingAllocator.
+@flat
+pub struct AllocEvent {
+    op_kind: u8,
+    succeeded: bool,
+    ptr: usize,
+    old_size: usize,
+    new_size: usize,
+    align: usize,
+}
+
+impl AllocEvent {
+    // Returns the typed AllocOp enum for this event.
+    pub fn op(in e: Self) -> AllocOp {
+        if e.op_kind == ALLOC_OP_ALLOC {
+            AllocOp.Alloc
+        } else if e.op_kind == ALLOC_OP_REALLOC {
+            AllocOp.Realloc
+        } else {
+            AllocOp.Free
+        }
+    }
+}
+
+impl traits.Eq for AllocEvent {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        (a.op_kind == b.op_kind) and (a.succeeded == b.succeeded) and (a.ptr == b.ptr) and
+            (a.old_size == b.old_size) and (a.new_size == b.new_size) and (a.align == b.align)
+    }
+}
+
+// Wrapper allocator that records alloc, realloc, and free events and tracks peak live bytes over any backing Allocator.
+pub struct LoggingAllocator[A: Allocator] {
+    backing: A,
+    events: [AllocEvent; 256],
+    event_count: usize,
+    total_events: usize,
+    stats: AllocStats,
+}
+
+fn logging_push_event[A: Allocator](inout a: LoggingAllocator[A], ev: AllocEvent) {
+    a.total_events = a.total_events + 1usize
+    if a.event_count < LOG_EVENT_CAP {
+        a.events[a.event_count] = ev
+        a.event_count = a.event_count + 1usize
+    }
+}
+
+impl[A: Allocator] LoggingAllocator[A] {
+    // Creates a LoggingAllocator wrapping backing with an empty event log and zeroed statistics.
+    pub fn new(move backing: A) -> Self {
+        Self.{
+            backing: move backing,
+            event_count: 0usize,
+            total_events: 0usize,
+            stats: AllocStats.zero(),
+            ..zeroed
+        }
+    }
+
+    // Consumes the logger and returns its wrapped backing allocator.
+    pub fn into_backing(move a: Self) -> A {
+        let LoggingAllocator { backing, .. } = move a
+        move backing
+    }
+
+    // Returns a snapshot of allocator statistics including high-water mark in peak_bytes.
+    pub fn stats(in a: Self) -> AllocStats {
+        a.stats
+    }
+
+    // Returns the peak live byte count observed across all allocations and reallocations.
+    pub fn high_water_mark(in a: Self) -> usize {
+        a.stats.peak_bytes
+    }
+
+    // Returns the number of events stored in the bounded log buffer.
+    pub fn event_count(in a: Self) -> usize {
+        a.event_count
+    }
+
+    // Returns the total number of events observed since creation or clear_log.
+    pub fn total_events(in a: Self) -> usize {
+        a.total_events
+    }
+
+    // Returns the recorded event at idx, or None if out of bounds.
+    pub fn event_at(in a: Self, idx: usize) -> Option[AllocEvent] {
+        if idx < a.event_count {
+            Option.[AllocEvent].Some(a.events[idx])
+        } else {
+            Option.[AllocEvent].None
+        }
+    }
+
+    // Returns an immutable slice view of all stored events.
+    pub fn events(inout a: Self) -> view [AllocEvent] {
+        let n = a.event_count
+        Slice.sub(Slice.as_view(a.events), 0usize, n)
+    }
+
+    // Clears recorded events while preserving cumulative allocator statistics.
+    pub fn clear_log(inout a: Self) {
+        a.event_count = 0usize
+        a.total_events = 0usize
+    }
+
+    // Runs f with a shared borrow of the wrapped backing allocator.
+    pub fn with_backing_ref[R](in a: Self, move f: fn mut(in A) -> R needs ..) -> R needs .. {
+        f(in a.backing)
+    }
+
+    // Runs f with mutable access to the wrapped backing allocator.
+    pub fn with_backing_mut[R](inout a: Self, move f: fn mut(inout A) -> R needs ..) -> R needs .. {
+        f(inout a.backing)
+    }
+}
+
+impl[A: Allocator] Allocator for LoggingAllocator[A] {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> AllocBlock fails AllocError {
+        var failed = false
+        var alloc_err = AllocError.OutOfMemory
+        let blk = A.alloc(inout self.backing, size, align) catch |e| {
+            failed = true
+            alloc_err = e
+            AllocBlock.empty()
+        }
+        if failed {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            logging_push_event(
+                inout self,
+                AllocEvent.{
+                    op_kind: ALLOC_OP_ALLOC,
+                    succeeded: false,
+                    ptr: 0usize,
+                    old_size: 0usize,
+                    new_size: size,
+                    align: align,
+                },
+            )
+            fail alloc_err
+        }
+        record_stats_alloc(inout self.stats, size)
+        logging_push_event(
+            inout self,
+            AllocEvent.{
+                op_kind: ALLOC_OP_ALLOC,
+                succeeded: true,
+                ptr: blk.ptr,
+                old_size: 0usize,
+                new_size: size,
+                align: align,
+            },
+        )
+        blk
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> AllocBlock fails AllocError {
+        var failed = false
+        var alloc_err = AllocError.OutOfMemory
+        let next_blk = A.realloc(inout self.backing, block, new_size, new_align) catch |e| {
+            failed = true
+            alloc_err = e
+            AllocBlock.empty()
+        }
+        if failed {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            logging_push_event(
+                inout self,
+                AllocEvent.{
+                    op_kind: ALLOC_OP_REALLOC,
+                    succeeded: false,
+                    ptr: block.ptr,
+                    old_size: block.size,
+                    new_size: new_size,
+                    align: new_align,
+                },
+            )
+            fail alloc_err
+        }
+        record_stats_realloc(inout self.stats, block.size, new_size)
+        logging_push_event(
+            inout self,
+            AllocEvent.{
+                op_kind: ALLOC_OP_REALLOC,
+                succeeded: true,
+                ptr: next_blk.ptr,
+                old_size: block.size,
+                new_size: new_size,
+                align: new_align,
+            },
+        )
+        next_blk
+    }
+
+    pub fn free(inout self: Self, block: AllocBlock) fails AllocError {
+        var failed = false
+        var alloc_err = AllocError.InvalidPointer
+        let _ = (A.free(inout self.backing, block) catch |e| {
+            failed = true
+            alloc_err = e
+        })
+        if failed {
+            logging_push_event(
+                inout self,
+                AllocEvent.{
+                    op_kind: ALLOC_OP_FREE,
+                    succeeded: false,
+                    ptr: block.ptr,
+                    old_size: block.size,
+                    new_size: 0usize,
+                    align: block.align,
+                },
+            )
+            fail alloc_err
+        }
+        record_stats_free(inout self.stats, block.size)
+        logging_push_event(
+            inout self,
+            AllocEvent.{
+                op_kind: ALLOC_OP_FREE,
+                succeeded: true,
+                ptr: block.ptr,
+                old_size: block.size,
+                new_size: 0usize,
+                align: block.align,
+            },
+        )
+    }
+
+    pub fn read_bytes(in self: Self, block: AllocBlock, offset: usize, inout dst: view mut [u8]) fails AllocError {
+        A.read_bytes(in self.backing, block, offset, inout dst)?
+    }
+
+    pub fn write_bytes(inout self: Self, block: AllocBlock, offset: usize, src: view [u8]) fails AllocError {
+        A.write_bytes(inout self.backing, block, offset, src)?
+    }
+}
+
 @flat
 struct TestBuf64 {
     data: [u8; 64],
@@ -1667,4 +2814,317 @@ test "testing allocator prevents overlap after gap reuse shrinks in place preser
     assert(eq_bytes(Slice.sub(Slice.as_view(rbuf.data), 0usize, 16usize), "stays-intact!!!!"))
     let _ = (TestingAllocator.free(inout ta3, live_blk) catch |_| { assert(false) })
     let _ = (TestingAllocator.check_leaks(in ta3) catch |_| { assert(false) })
+}
+
+test "copy_overlapping compare_bytes find_byte and rfind_byte" {
+    var b1 = TestBuf8.{ ..zeroed }
+    var s1 = Slice.as_mut(inout b1.data)
+    let _ = copy_bytes(inout s1, "abcdef00")
+    copy_overlapping(inout s1, 0usize, 5usize, 2usize)
+    assert(eq_bytes(Slice.as_view(s1), "ababcde0"))
+
+    let _ = copy_bytes(inout s1, "01234567")
+    copy_overlapping(inout s1, 3usize, 7usize, 1usize)
+    assert(eq_bytes(Slice.as_view(s1), "03456567"))
+
+    assert(compare_bytes("abc", "abc") == 0)
+    assert(compare_bytes("abc", "abd") < 0)
+    assert(compare_bytes("abd", "abc") > 0)
+    assert(compare_bytes("ab", "abc") < 0)
+    assert(compare_bytes("abc", "ab") > 0)
+
+    match find_byte("abracadabra", 'a') {
+        .Some(idx) => assert(idx == 0usize),
+        .None => assert(false),
+    }
+    match rfind_byte("abracadabra", 'a') {
+        .Some(idx) => assert(idx == 10usize),
+        .None => assert(false),
+    }
+    match find_byte("abracadabra", 'z') {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match rfind_byte("abracadabra", 'z') {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+}
+
+test "StackFallbackAllocator ArenaAllocator and LoggingAllocator with zero leaks" {
+    // 1. StackFallbackAllocator serves inline first, then spills cleanly to TestingAllocator on alloc and realloc.
+    var sfa = StackFallbackAllocator.[TestingAllocator, 64].new(TestingAllocator.with_capacity(4096usize, 64usize))
+    assert(StackFallbackAllocator.inline_capacity(in sfa) == 64usize)
+    let in1 = StackFallbackAllocator.alloc(inout sfa, 24usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(StackFallbackAllocator.is_inline_block(in sfa, in1))
+    assert(StackFallbackAllocator.inline_alloc_count(in sfa) == 1usize)
+    assert(StackFallbackAllocator.fallback_alloc_count(in sfa) == 0usize)
+    let _ = (StackFallbackAllocator.write_bytes(inout sfa, in1, 0usize, "inline-payload-24bytes!!") catch |_| {
+        assert(false)
+    })
+
+    // Realloc past 64 bytes spills inline block to fallback and preserves bytes.
+    let spilled = StackFallbackAllocator.realloc(inout sfa, in1, 96usize, 16usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(!StackFallbackAllocator.is_inline_block(in sfa, spilled))
+    assert((spilled.ptr & 15usize) == 0usize)
+    assert(StackFallbackAllocator.fallback_alloc_count(in sfa) == 1usize)
+    var rbuf = TestBuf64.{ ..zeroed }
+    var rs = Slice.sub(Slice.as_mut(inout rbuf.data), 0usize, 24usize)
+    let _ = (StackFallbackAllocator.read_bytes(in sfa, spilled, 0usize, inout rs) catch |_| {
+        assert(false)
+    })
+    assert(eq_bytes(Slice.sub(Slice.as_view(rbuf.data), 0usize, 24usize), "inline-payload-24bytes!!"))
+
+    // Generic Allocator contract exercise over StackFallbackAllocator.
+    let _ = (generic_exercise_allocator.[StackFallbackAllocator[TestingAllocator, 64]](inout sfa) catch |_| {
+        assert(false)
+    })
+    let _ = (StackFallbackAllocator.free(inout sfa, spilled) catch |_| {
+        assert(false)
+    })
+    let ta_back = StackFallbackAllocator.into_fallback(move sfa)
+    let _ = (TestingAllocator.check_leaks(in ta_back) catch |_| {
+        assert(false)
+    })
+
+    // 2. ArenaAllocator chains chunks over TestingAllocator, reuses chunks on reset, and frees all on into_backing.
+    var arena = ArenaAllocator.[TestingAllocator].new(TestingAllocator.with_capacity(8192usize, 64usize), 64usize)
+    let a1 = ArenaAllocator.alloc(inout arena, 48usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    let _ = (ArenaAllocator.write_bytes(inout arena, a1, 0usize, "chunk-0-data") catch |_| {
+        assert(false)
+    })
+    let a2 = ArenaAllocator.alloc(inout arena, 100usize, 16usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(ArenaAllocator.chunk_count(in arena) == 2usize)
+    assert(ArenaAllocator.total_capacity(in arena) >= 192usize)
+    let a1_grown = ArenaAllocator.realloc(inout arena, a1, 80usize, 16usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    var a_out = TestBuf64.{ ..zeroed }
+    var a_s = Slice.sub(Slice.as_mut(inout a_out.data), 0usize, 12usize)
+    let _ = (ArenaAllocator.read_bytes(in arena, a1_grown, 0usize, inout a_s) catch |_| {
+        assert(false)
+    })
+    assert(eq_bytes(Slice.sub(Slice.as_view(a_out.data), 0usize, 12usize), "chunk-0-data"))
+    let _ = (ArenaAllocator.free(inout arena, a2) catch |_| { assert(false) })
+
+    // Reset reuses existing chunks without allocating new chunks from backing.
+    let chunks_before_reset = ArenaAllocator.chunk_count(in arena)
+    ArenaAllocator.reset(inout arena)
+    assert(ArenaAllocator.used_bytes(in arena) == 0usize)
+    let a3 = ArenaAllocator.alloc(inout arena, 32usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(ArenaAllocator.chunk_count(in arena) == chunks_before_reset)
+    let _ = (ArenaAllocator.free(inout arena, a3) catch |_| { assert(false) })
+
+    let ta_arena = ArenaAllocator.into_backing(move arena) catch |_| {
+        assert(false)
+        TestingAllocator.with_capacity(64usize, 4usize)
+    }
+    let _ = (TestingAllocator.check_leaks(in ta_arena) catch |_| {
+        assert(false)
+    })
+
+    // 3. LoggingAllocator records alloc, realloc, free events and high-water mark over TestingAllocator.
+    var logger = LoggingAllocator.[TestingAllocator].new(TestingAllocator.with_capacity(8192usize, 64usize))
+    let l1 = LoggingAllocator.alloc(inout logger, 32usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    let l2 = LoggingAllocator.alloc(inout logger, 64usize, 16usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    let l1_big = LoggingAllocator.realloc(inout logger, l1, 128usize, 16usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(LoggingAllocator.high_water_mark(in logger) == 192usize)
+    let _ = (LoggingAllocator.free(inout logger, l2) catch |_| { assert(false) })
+    let _ = (LoggingAllocator.free(inout logger, l1_big) catch |_| { assert(false) })
+    assert(LoggingAllocator.event_count(in logger) == 5usize)
+    assert(LoggingAllocator.total_events(in logger) == 5usize)
+    match LoggingAllocator.event_at(in logger, 0usize) {
+        .Some(ev) => assert(AllocOp.eq(in AllocEvent.op(in ev), in AllocOp.Alloc) and ev.succeeded and (ev.new_size == 32usize)),
+        .None => assert(false),
+    }
+    match LoggingAllocator.event_at(in logger, 2usize) {
+        .Some(ev) => assert(AllocOp.eq(in AllocEvent.op(in ev), in AllocOp.Realloc) and (ev.old_size == 32usize) and (ev.new_size == 128usize)),
+        .None => assert(false),
+    }
+    match LoggingAllocator.event_at(in logger, 4usize) {
+        .Some(ev) => assert(AllocOp.eq(in AllocEvent.op(in ev), in AllocOp.Free) and ev.succeeded),
+        .None => assert(false),
+    }
+    LoggingAllocator.clear_log(inout logger)
+    assert(LoggingAllocator.event_count(in logger) == 0usize)
+    assert(LoggingAllocator.high_water_mark(in logger) == 192usize)
+
+    let ta_log = LoggingAllocator.into_backing(move logger)
+    let _ = (TestingAllocator.check_leaks(in ta_log) catch |_| {
+        assert(false)
+    })
+
+    // 4. Verify with Alloc = ... integration for StackFallbackAllocator, ArenaAllocator, and LoggingAllocator.
+    var sfa_hook = StackFallbackAllocator.[TestingAllocator, 128].new(TestingAllocator.with_capacity(8192usize, 128usize))
+    with Alloc = sfa_hook {
+        var nums = Vec.[u64].new()
+        for i in 0u64..40u64 {
+            Vec.push(inout nums, i * 3u64)
+        }
+        assert((Vec.len(nums) == 40usize) and (nums[39usize] == 117u64))
+    }
+    assert(StackFallbackAllocator.inline_alloc_count(in sfa_hook) > 0usize)
+    assert(StackFallbackAllocator.fallback_alloc_count(in sfa_hook) > 0usize)
+    let sfa_hook_ta = StackFallbackAllocator.into_fallback(move sfa_hook)
+    let _ = (TestingAllocator.check_leaks(in sfa_hook_ta) catch |_| {
+        assert(false)
+    })
+
+    var log_hook = LoggingAllocator.[TestingAllocator].new(TestingAllocator.with_capacity(8192usize, 128usize))
+    with Alloc = log_hook {
+        var msg = String.from_str("hello")
+        String.push_str(inout msg, "-logging-allocator")
+        assert(String.as_str(msg) == "hello-logging-allocator")
+    }
+    assert(LoggingAllocator.high_water_mark(in log_hook) > 0usize)
+    assert(LoggingAllocator.event_count(in log_hook) >= 2usize)
+    assert(LoggingAllocator.stats(in log_hook).live_bytes == 0usize)
+    let log_hook_ta = LoggingAllocator.into_backing(move log_hook)
+    let _ = (TestingAllocator.check_leaks(in log_hook_ta) catch |_| {
+        assert(false)
+    })
+
+    var arena_hook = ArenaAllocator.[TestingAllocator].new(TestingAllocator.with_capacity(16384usize, 128usize), 128usize)
+    with Alloc = arena_hook {
+        var xs = Vec.[i32].new()
+        for i in 0..80 {
+            Vec.push(inout xs, i)
+        }
+        assert((Vec.len(xs) == 80usize) and (xs[79usize] == 79))
+    }
+    assert(ArenaAllocator.chunk_count(in arena_hook) >= 2usize)
+    let arena_hook_ta = ArenaAllocator.into_backing(move arena_hook) catch |_| {
+        assert(false)
+        TestingAllocator.with_capacity(64usize, 4usize)
+    }
+    let _ = (TestingAllocator.check_leaks(in arena_hook_ta) catch |_| {
+        assert(false)
+    })
+}
+
+fn make_sfa_after_inline_cycle[A: Allocator](move backing: A) -> StackFallbackAllocator[A, 64] {
+    var sfa = StackFallbackAllocator.[A, 64].new(move backing)
+    let tmp = StackFallbackAllocator.alloc(inout sfa, 16usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(StackFallbackAllocator.is_inline_block(in sfa, tmp))
+    let _ = (StackFallbackAllocator.free(inout sfa, tmp) catch |_| {
+        assert(false)
+    })
+    assert(StackFallbackAllocator.inline_used_bytes(in sfa) == 0usize)
+    move sfa
+}
+
+test "StackFallbackAllocator move safety reset_inline stats LIFO align realloc and ArenaAllocator edge cases" {
+    // 1. Moving StackFallbackAllocator after freeing inline blocks rebinds inline_base to the new stack frame.
+    var moved = make_sfa_after_inline_cycle.[TestingAllocator](TestingAllocator.with_capacity(2048usize, 32usize))
+    let b1 = StackFallbackAllocator.alloc(inout moved, 12usize, 1usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(StackFallbackAllocator.is_inline_block(in moved, b1))
+    let _ = (StackFallbackAllocator.write_bytes(inout moved, b1, 0usize, "moved-inline") catch |_| {
+        assert(false)
+    })
+    // LIFO realloc with higher alignment relocates within inline buffer and preserves bytes.
+    let b1_aligned = StackFallbackAllocator.realloc(inout moved, b1, 20usize, 16usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(StackFallbackAllocator.is_inline_block(in moved, b1_aligned))
+    assert((b1_aligned.ptr & 15usize) == 0usize)
+    var rbuf = TestBuf64.{ ..zeroed }
+    var rs = Slice.sub(Slice.as_mut(inout rbuf.data), 0usize, 12usize)
+    let _ = (StackFallbackAllocator.read_bytes(in moved, b1_aligned, 0usize, inout rs) catch |_| {
+        assert(false)
+    })
+    assert(eq_bytes(Slice.sub(Slice.as_view(rbuf.data), 0usize, 12usize), "moved-inline"))
+
+    // reset_inline subtracts only inline live stats while preserving fallback live stats.
+    let fb_blk = StackFallbackAllocator.alloc(inout moved, 128usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(!StackFallbackAllocator.is_inline_block(in moved, fb_blk))
+    StackFallbackAllocator.reset_inline(inout moved)
+    let st_after_reset = StackFallbackAllocator.stats(in moved)
+    assert((st_after_reset.live_allocs == 1usize) and (st_after_reset.live_bytes == 128usize))
+    let _ = (StackFallbackAllocator.free(inout moved, fb_blk) catch |_| {
+        assert(false)
+    })
+    let st_final = StackFallbackAllocator.stats(in moved)
+    assert((st_final.live_allocs == 0usize) and (st_final.live_bytes == 0usize))
+    let ta1 = StackFallbackAllocator.into_fallback(move moved)
+    let _ = (TestingAllocator.check_leaks(in ta1) catch |_| {
+        assert(false)
+    })
+
+    // 2. ArenaAllocator probes earlier chunks, retries min_size when doubling hits OOM, and reports exact error codes.
+    var tight_arena = ArenaAllocator.[TestingAllocator].new(TestingAllocator.with_capacity(224usize, 8usize), 128usize)
+    let c0 = ArenaAllocator.alloc(inout tight_arena, 64usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    // Second chunk doubling (256) exceeds total backing capacity (224), so retry with min_size (72) succeeds.
+    let c1 = ArenaAllocator.alloc(inout tight_arena, 72usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(ArenaAllocator.chunk_count(in tight_arena) == 2usize)
+    // Smaller 32-byte allocation fits in earlier chunk 0 without allocating a third chunk.
+    let c2 = ArenaAllocator.alloc(inout tight_arena, 32usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(ArenaAllocator.chunk_count(in tight_arena) == 2usize)
+    let _ = (ArenaAllocator.free(inout tight_arena, c2) catch |_| { assert(false) })
+    let _ = (ArenaAllocator.free(inout tight_arena, c1) catch |_| { assert(false) })
+    let _ = (ArenaAllocator.free(inout tight_arena, c0) catch |_| { assert(false) })
+
+    var saw_inv_sz = false
+    let _ = (ArenaAllocator.free(inout tight_arena, AllocBlock.{ ptr: 16usize, size: 0usize, align: 8usize }) catch |e| {
+        assert(e == AllocError.InvalidSize)
+        saw_inv_sz = true
+    })
+    assert(saw_inv_sz)
+    var saw_inv_al = false
+    let _ = (ArenaAllocator.free(inout tight_arena, AllocBlock.{ ptr: 16usize, size: 8usize, align: 3usize }) catch |e| {
+        assert(e == AllocError.InvalidAlign)
+        saw_inv_al = true
+    })
+    assert(saw_inv_al)
+
+    let ta2 = ArenaAllocator.into_backing(move tight_arena) catch |_| {
+        assert(false)
+        TestingAllocator.with_capacity(64usize, 4usize)
+    }
+    let _ = (TestingAllocator.check_leaks(in ta2) catch |_| {
+        assert(false)
+    })
 }
