@@ -126,6 +126,123 @@ pub struct RodataStrEntry {
     len: u32,
 }
 
+// Persistent scratch buffers reused across functions during regalloc to avoid O(F * L) allocations.
+pub struct RegScanScratch {
+    sroa: rvsdg_native.SroaScratch,
+    first_pos: Vec[u32],
+    last_pos: Vec[u32],
+    weight: Vec[u32],
+    touch_count: Vec[u32],
+    addr_taken: Vec[u8],
+    local_class: Vec[u8],
+    len_alias_virtual: Vec[u32],
+    gp_hint: Vec[u32],
+    gp_abi_hint: Vec[u8],
+    xmm_hint: Vec[u32],
+    xmm_abi_hint: Vec[u8],
+    const_valid: Vec[u8],
+    const_val: Vec[u64],
+    local_captured: Vec[u8],
+    for_inout_local: Vec[u8],
+    param_by_ptr: Vec[u8],
+    param_by_ptr_agg: Vec[u8],
+    seen_locals: Vec[u32],
+    dirty_len_alias: Vec[u32],
+    dirty_hints: Vec[u32],
+    dirty_consts: Vec[u32],
+    dirty_captured: Vec[u32],
+    dirty_for_inout: Vec[u32],
+    dirty_params: Vec[u32],
+    wild_for_nodes: Vec[u32],
+    wild_for_vlids: Vec[u32],
+    call_clobbers: Vec[u32],
+    call_weights: Vec[u32],
+    r89_clobbers: Vec[u32],
+    scratch_gp_clobbers: Vec[u32],
+    real_local_count: usize,
+    pos: u32,
+    loop_depth: u32,
+    branch_depth: u32,
+    uses_scratch: bool,
+    has_closures: bool,
+}
+
+pub fn new_reg_scan_scratch(local_count: usize) -> RegScanScratch needs Alloc {
+    var first_pos = Vec.[u32].with_capacity(local_count)
+    Vec.resize(inout first_pos, local_count, x86_64.INVALID_POS)
+    var last_pos = Vec.[u32].with_capacity(local_count)
+    Vec.resize(inout last_pos, local_count, 0u32)
+    var weight = Vec.[u32].with_capacity(local_count)
+    Vec.resize(inout weight, local_count, 0u32)
+    var touch_count = Vec.[u32].with_capacity(local_count)
+    Vec.resize(inout touch_count, local_count, 0u32)
+    var addr_taken = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout addr_taken, local_count, 0u8)
+    var local_class = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout local_class, local_count, 0u8)
+    var len_alias_virtual = Vec.[u32].with_capacity(local_count)
+    Vec.resize(inout len_alias_virtual, local_count, 0u32)
+    var gp_hint = Vec.[u32].with_capacity(local_count)
+    Vec.resize(inout gp_hint, local_count, 0u32)
+    var gp_abi_hint = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout gp_abi_hint, local_count, REG_NONE)
+    var xmm_hint = Vec.[u32].with_capacity(local_count)
+    Vec.resize(inout xmm_hint, local_count, 0u32)
+    var xmm_abi_hint = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout xmm_abi_hint, local_count, REG_NONE)
+    var const_valid = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout const_valid, local_count, 0u8)
+    var const_val = Vec.[u64].with_capacity(local_count)
+    Vec.resize(inout const_val, local_count, 0u64)
+    var local_captured = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout local_captured, local_count, 0u8)
+    var for_inout_local = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout for_inout_local, local_count, 0u8)
+    var param_by_ptr = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout param_by_ptr, local_count, 0u8)
+    var param_by_ptr_agg = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout param_by_ptr_agg, local_count, 0u8)
+    RegScanScratch.{
+        sroa: rvsdg_native.new_sroa_scratch(local_count),
+        first_pos: move first_pos,
+        last_pos: move last_pos,
+        weight: move weight,
+        touch_count: move touch_count,
+        addr_taken: move addr_taken,
+        local_class: move local_class,
+        len_alias_virtual: move len_alias_virtual,
+        gp_hint: move gp_hint,
+        gp_abi_hint: move gp_abi_hint,
+        xmm_hint: move xmm_hint,
+        xmm_abi_hint: move xmm_abi_hint,
+        const_valid: move const_valid,
+        const_val: move const_val,
+        local_captured: move local_captured,
+        for_inout_local: move for_inout_local,
+        param_by_ptr: move param_by_ptr,
+        param_by_ptr_agg: move param_by_ptr_agg,
+        seen_locals: Vec.[u32].with_capacity(64usize),
+        dirty_len_alias: Vec.[u32].with_capacity(8usize),
+        dirty_hints: Vec.[u32].with_capacity(16usize),
+        dirty_consts: Vec.[u32].with_capacity(16usize),
+        dirty_captured: Vec.[u32].with_capacity(8usize),
+        dirty_for_inout: Vec.[u32].with_capacity(8usize),
+        dirty_params: Vec.[u32].with_capacity(16usize),
+        wild_for_nodes: Vec.[u32].new(),
+        wild_for_vlids: Vec.[u32].new(),
+        call_clobbers: Vec.[u32].with_capacity(32usize),
+        call_weights: Vec.[u32].with_capacity(32usize),
+        r89_clobbers: Vec.[u32].with_capacity(16usize),
+        scratch_gp_clobbers: Vec.[u32].with_capacity(32usize),
+        real_local_count: local_count,
+        pos: 0u32,
+        loop_depth: 0u32,
+        branch_depth: 0u32,
+        uses_scratch: false,
+        has_closures: false,
+    }
+}
+
 @flat
 pub struct RuntimeLabels {
     start_lbl: u32,
@@ -153,6 +270,10 @@ pub struct RuntimeLabels {
     realloc: u32,
     memcpy: u32,
     memset: u32,
+    fill_u16: u32,
+    fill_u32: u32,
+    fill_u64: u32,
+    fill_elem: u32,
     memcmp: u32,
     str_eq: u32,
     fmt_u64: u32,
@@ -171,6 +292,8 @@ pub struct RuntimeLabels {
     temp_append: u32,
     vec_reserve: u32,
     vec_reserve_stack: u32,
+    vec_resize_scalar: u32,
+    vec_resize_scalar_stack: u32,
     temp_vec_reserve: u32,
     idiv64: u32,
     irem64: u32,
@@ -217,6 +340,8 @@ pub struct NativeEmitter {
     ro_f64_offs: Vec[u32],
     fn_labels: Vec[u32],
     const_rodata_offs: Vec[u32],
+    drop_fn_labels: Vec[u32],
+    drop_fn_worklist: Vec[u32],
     rt: RuntimeLabels,
 
     // Per-function codegen state.
@@ -276,6 +401,11 @@ pub struct NativeEmitter {
     promo_init_caps: Vec[u64],
     cur_promo_lids: Vec[u32],
     param_unused: Vec[u8],
+    reg_scratch: RegScanScratch,
+    prev_sroa_lids: Vec[u32],
+    prev_const_lids: Vec[u32],
+    prev_captured_lids: Vec[u32],
+    prev_len_alias_lids: Vec[u32],
     failed: bool,
 }
 
@@ -1073,6 +1203,13 @@ pub fn emit_normalize_int_rax_from32(inout em: NativeEmitter, in pool: types.Typ
     emit_normalize_int_reg(inout em, pool, ty, x86_64.RAX)
 }
 
+// Normalizes reg after a 32-bit operation that already zero-extended the low 32 bits into reg.
+pub fn emit_normalize_int_reg_from32(inout em: NativeEmitter, in pool: types.TypePool, ty: u32, reg: u8) needs Alloc {
+    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    if (k == types.TK_U32) or (k == types.TK_ENUM) { return }
+    emit_normalize_int_reg(inout em, pool, ty, reg)
+}
+
 pub fn invert_cc(cc: u8) -> u8 {
     cc ^ 1u8
 }
@@ -1651,6 +1788,26 @@ pub fn emit_sroa_cmp_len(inout em: NativeEmitter, lid: u32, lhs_reg: u8) needs A
     x86_64.cmp_rm64(inout em.cb, lhs_reg, x86_64.RBP, sl)
 }
 
+pub fn local_ptr_reg_of(in em: NativeEmitter, lid: u32) -> u8 {
+    let li = usize.from(lid)
+    if (li < Vec.len(em.local_is_ptr)) and (em.local_is_ptr[li] != 0u8) and (li < Vec.len(em.local_reg)) {
+        return em.local_reg[li]
+    }
+    REG_NONE
+}
+
+pub fn emit_load_local_ptr(inout em: NativeEmitter, in sr: sema.SemaResult, lid: u32, dst_reg: u8) needs Alloc {
+    let preg = local_ptr_reg_of(em, lid)
+    if preg != REG_NONE {
+        if dst_reg != preg {
+            x86_64.mov_rr64(inout em.cb, dst_reg, preg)
+        }
+        return
+    }
+    let slot = ensure_local_slot(inout em, sr, lid)
+    x86_64.mov_rm64(inout em.cb, dst_reg, x86_64.RBP, slot)
+}
+
 pub fn local_reg_of(in em: NativeEmitter, in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) -> u8 {
     if id == ast.INVALID_NODE { return REG_NONE }
     let idx = usize.from(id)
@@ -1658,7 +1815,7 @@ pub fn local_reg_of(in em: NativeEmitter, in pool: ast.AstPool, in sr: sema.Sema
     if (nk == ast.NODE_IDENT_EXPR) and (node_tk(sr, id) == sema.TGT_LOCAL) {
         let lid = resolve_sroa_lid(em, node_tgt(sr, id))
         let li = usize.from(lid)
-        if li < Vec.len(em.local_reg) {
+        if (li < Vec.len(em.local_reg)) and ((li >= Vec.len(em.local_is_ptr)) or (em.local_is_ptr[li] == 0u8)) {
             return em.local_reg[li]
         }
     }
@@ -1981,6 +2138,7 @@ pub fn new_native_emitter_for_os(
     target_os: u8,
 ) -> NativeEmitter needs Alloc {
     var cb = x86_64.new_buf()
+    cb.peephole_enabled = true
     let rt = RuntimeLabels.{
         start_lbl: x86_64.new_label(inout cb),
         write_all: x86_64.new_label(inout cb),
@@ -2007,6 +2165,10 @@ pub fn new_native_emitter_for_os(
         realloc: x86_64.new_label(inout cb),
         memcpy: x86_64.new_label(inout cb),
         memset: x86_64.new_label(inout cb),
+        fill_u16: x86_64.new_label(inout cb),
+        fill_u32: x86_64.new_label(inout cb),
+        fill_u64: x86_64.new_label(inout cb),
+        fill_elem: x86_64.new_label(inout cb),
         memcmp: x86_64.new_label(inout cb),
         str_eq: x86_64.new_label(inout cb),
         fmt_u64: x86_64.new_label(inout cb),
@@ -2025,6 +2187,8 @@ pub fn new_native_emitter_for_os(
         temp_append: x86_64.new_label(inout cb),
         vec_reserve: x86_64.new_label(inout cb),
         vec_reserve_stack: x86_64.new_label(inout cb),
+        vec_resize_scalar: x86_64.new_label(inout cb),
+        vec_resize_scalar_stack: x86_64.new_label(inout cb),
         temp_vec_reserve: x86_64.new_label(inout cb),
         idiv64: x86_64.new_label(inout cb),
         irem64: x86_64.new_label(inout cb),
@@ -2097,6 +2261,10 @@ pub fn new_native_emitter_for_os(
     Vec.resize(inout sroa_vbase, local_count, 0u32)
     var sroa_alias_lid = Vec.[u32].with_capacity(local_count)
     Vec.resize(inout sroa_alias_lid, local_count, 0u32)
+    var len_alias_virtual = Vec.[u32].with_capacity(local_count)
+    Vec.resize(inout len_alias_virtual, local_count, 0u32)
+    var local_captured = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout local_captured, local_count, 0u8)
     var local_const_valid = Vec.[u8].with_capacity(local_count)
     Vec.resize(inout local_const_valid, local_count, 0u8)
     var local_const_val = Vec.[u64].with_capacity(local_count)
@@ -2123,6 +2291,8 @@ pub fn new_native_emitter_for_os(
         ro_f64_offs: Vec.[u32].with_capacity(16usize),
         fn_labels: move fn_labels,
         const_rodata_offs: move const_rodata_offs,
+        drop_fn_labels: Vec.[u32].new(),
+        drop_fn_worklist: Vec.[u32].new(),
         rt: rt,
         local_slots: move local_slots,
         local_is_ptr: move local_is_ptr,
@@ -2132,7 +2302,7 @@ pub fn new_native_emitter_for_os(
         sroa_fcount: move sroa_fcount,
         sroa_vbase: move sroa_vbase,
         sroa_alias_lid: move sroa_alias_lid,
-        len_alias_virtual: Vec.[u32].new(),
+        len_alias_virtual: move len_alias_virtual,
         diff_alias_dst: Vec.[u32].new(),
         diff_alias_base: Vec.[u32].new(),
         diff_alias_delta: Vec.[u32].new(),
@@ -2171,7 +2341,7 @@ pub fn new_native_emitter_for_os(
         bce: rvsdg_native.new_bce_state(),
         gvn: rvsdg_native.new_gvn_state(),
         has_closures: false,
-        local_captured: Vec.[u8].new(),
+        local_captured: move local_captured,
         local_known_lambda: Vec.[u32].new(),
         hot_slot_lids: Vec.[u32].new(),
         hot_slot_sizes: Vec.[u64].new(),
@@ -2180,6 +2350,11 @@ pub fn new_native_emitter_for_os(
         promo_init_caps: move promo_init_caps,
         cur_promo_lids: Vec.[u32].with_capacity(4usize),
         param_unused: Vec.[u8].new(),
+        reg_scratch: new_reg_scan_scratch(local_count),
+        prev_sroa_lids: Vec.[u32].with_capacity(32usize),
+        prev_const_lids: Vec.[u32].with_capacity(16usize),
+        prev_captured_lids: Vec.[u32].with_capacity(8usize),
+        prev_len_alias_lids: Vec.[u32].with_capacity(8usize),
         failed: false,
     }
 

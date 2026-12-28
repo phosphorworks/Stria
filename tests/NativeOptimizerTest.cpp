@@ -13,6 +13,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -3393,6 +3394,815 @@ fn main() -> i32 {
     EXPECT_NE(callFnAsm.find("xmm4"), std::string_view::npos)
         << "non_leaf_hot_fp must allocate call-crossing FP locals into XMM4..XMM15:\n"
         << callFnAsm;
+}
+
+TEST(NativeOptimizerTest, AllocatorCacheMremapVectorFillAndWithAllocParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_alloc_vec_parity");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& nativeCompiler = selfHost->native;
+
+    constexpr std::string_view kParitySrc = R"(
+module alloc_vec_parity
+
+import std/mem as mem
+
+@flat
+struct Entry24 {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+fn hash_bytes(xs: view [u8]) -> u64 {
+    var h: u64 = 14695981039346656037u64
+    let n = Slice.len(xs)
+    for i in 0usize..n {
+        h = (h ^ u64.from(xs[i])) *% 1099511628211u64
+    }
+    h
+}
+
+fn hash_str(s: Str, n: usize) -> u64 {
+    var h: u64 = 14695981039346656037u64
+    for i in 0usize..n {
+        h = (h ^ u64.from(s[i])) *% 1099511628211u64
+    }
+    h
+}
+
+fn check_boundary_fills_and_copies() -> u64 needs Alloc {
+    let lens: [usize; 24] = [
+        0usize, 1usize, 2usize, 3usize, 4usize, 7usize, 8usize, 15usize,
+        16usize, 17usize, 31usize, 32usize, 33usize, 63usize, 64usize, 65usize,
+        127usize, 128usize, 129usize, 255usize, 256usize, 257usize, 513usize, 4097usize,
+    ]
+    var f0: f64 = 1.25
+    var f1: f64 = 2.5
+    var f2: f64 = 3.75
+    var f3: f64 = 5.0
+    var f4: f64 = 6.25
+    var f5: f64 = 7.5
+    var f6: f64 = 8.75
+    var f7: f64 = 10.0
+    var f8: f64 = 11.25
+    var f9: f64 = 12.5
+    var f10: f64 = 13.75
+    var f11: f64 = 15.0
+    var f12: f64 = 16.25
+    var acc: u64 = 0u64
+    for li in 0usize..24usize {
+        let n = lens[li]
+        var v8 = Vec.[u8].new()
+        let fill8 = u8.trunc((li * 13usize) + 5usize)
+        Vec.resize(inout v8, n, fill8)
+        for i in 0usize..n {
+            if v8[i] != fill8 { return 1u64 }
+        }
+        var v8_s = Vec.as_mut_slice(inout v8)
+        Slice.fill(inout v8_s, u8.trunc(fill8 ^ 0x5Au8))
+        for i in 0usize..n {
+            if v8[i] != u8.trunc(fill8 ^ 0x5Au8) { return 1u64 }
+            v8[i] = u8.trunc(((i *% 31usize) +% (li *% 7usize)) +% 1usize)
+        }
+        var dst8 = Vec.[u8].new()
+        Vec.resize(inout dst8, n, 0u8)
+        if n > 0usize {
+            var dst_s = Vec.as_mut_slice(inout dst8)
+            let _ = Slice.copy(inout dst_s, Vec.as_slice(v8))
+            for i in 0usize..n {
+                if dst8[i] != v8[i] { return 2u64 }
+            }
+        }
+        acc = acc ^ hash_bytes(Vec.as_slice(dst8))
+
+        var v16 = Vec.[u16].new()
+        let fill16 = u16.trunc(0x3100usize + li)
+        Vec.resize(inout v16, n, fill16)
+        for i in 0usize..n {
+            if v16[i] != fill16 { return 3u64 }
+        }
+        let fill16_b = u16.trunc(0x4200usize + li)
+        var s16 = Vec.as_mut_slice(inout v16)
+        Slice.fill(inout s16, fill16_b)
+        for i in 0usize..n {
+            if v16[i] != fill16_b { return 3u64 }
+        }
+        if n > 0usize {
+            acc = acc +% u64.from(v16[n / 2usize])
+        }
+
+        var v32 = Vec.[u32].new()
+        let fill32 = u32.trunc(0x55AA0000usize + li)
+        Vec.resize(inout v32, n, fill32)
+        for i in 0usize..n {
+            if v32[i] != fill32 { return 4u64 }
+        }
+        let fill32_b = u32.trunc(0x77CC0000usize + li)
+        var s32 = Vec.as_mut_slice(inout v32)
+        Slice.fill(inout s32, fill32_b)
+        for i in 0usize..n {
+            if v32[i] != fill32_b { return 4u64 }
+        }
+        if n > 0usize {
+            acc = acc +% u64.from(v32[n / 2usize])
+        }
+
+        var v64 = Vec.[u64].new()
+        let fill64 = 0x1122334455660000u64 | u64.from(li)
+        Vec.resize(inout v64, n, fill64)
+        for i in 0usize..n {
+            if v64[i] != fill64 { return 5u64 }
+        }
+        let fill64_b = 0x8899AABBCCDD0000u64 | u64.from(li)
+        var s64 = Vec.as_mut_slice(inout v64)
+        Slice.fill(inout s64, fill64_b)
+        for i in 0usize..n {
+            if v64[i] != fill64_b { return 5u64 }
+        }
+        if n > 0usize {
+            acc = acc ^ v64[n - 1usize]
+        }
+
+        f0 = f0 + 0.5
+        f1 = f1 + 0.25
+        f2 = f2 + 0.125
+        f3 = f3 + 0.5
+        f4 = f4 + 0.25
+        f5 = f5 + 0.125
+        f6 = f6 + 0.5
+        f7 = f7 + 0.25
+        f8 = f8 + 0.125
+        f9 = f9 + 0.5
+        f10 = f10 + 0.25
+        f11 = f11 + 0.125
+        f12 = f12 + 0.5
+    }
+
+    // Exercise struct element resize and Slice.fill (24-byte Entry24) plus shrink and regrow.
+    var vs = Vec.[Entry24].new()
+    Vec.resize(inout vs, 130usize, Entry24.{ a: 11u64, b: 22u64, c: 33u64 })
+    for i in 0usize..130usize {
+        if (vs[i].a != 11u64) or (vs[i].b != 22u64) or (vs[i].c != 33u64) { return 6u64 }
+    }
+    Vec.resize(inout vs, 10usize, Entry24.{ a: 0u64, b: 0u64, c: 0u64 })
+    Vec.resize(inout vs, 70usize, Entry24.{ a: 44u64, b: 55u64, c: 66u64 })
+    if (vs[9usize].b != 22u64) or (vs[69usize].b != 55u64) { return 7u64 }
+    var vs_s = Vec.as_mut_slice(inout vs)
+    Slice.fill(inout vs_s, Entry24.{ a: 77u64, b: 88u64, c: 99u64 })
+    for i in 0usize..70usize {
+        if (vs[i].a != 77u64) or (vs[i].b != 88u64) or (vs[i].c != 99u64) { return 8u64 }
+    }
+    let fp_sum = (((f0 + f1) + (f2 + f3)) + ((f4 + f5) + (f6 + f7))) + (((f8 + f9) + (f10 + f11)) + f12)
+    acc +% vs[69usize].c +% bitcast.[u64](fp_sum)
+}
+
+fn check_large_cache_and_mremap() -> u64 needs Alloc {
+    var acc: u64 = 0u64
+    // Allocate and release an 8 MiB block, then repeatedly reuse smaller 4 KiB..512 KiB bins.
+    for round in 0usize..3usize {
+        var big = Vec.[u8].new()
+        Vec.resize(inout big, 8388608usize, u8.trunc(0x40usize + round))
+        if (big[0usize] != u8.trunc(0x40usize + round)) or (big[8388607usize] != u8.trunc(0x40usize + round)) {
+            return 10u64
+        }
+        acc = acc +% u64.from(big[4096usize])
+    }
+    let classes: [usize; 6] = [4096usize, 8192usize, 16384usize, 65536usize, 262144usize, 1048576usize]
+    for _ in 0usize..8usize {
+        for ci in 0usize..6usize {
+            var buf = Vec.[u8].new()
+            let sz = classes[ci]
+            let tag = u8.trunc(ci + 17usize)
+            Vec.resize(inout buf, sz, tag)
+            if (buf[0usize] != tag) or (buf[sz - 1usize] != tag) { return 11u64 }
+            acc = acc +% u64.from(buf[sz / 2usize])
+        }
+    }
+    // Grow a single Vec past 2 MiB -> 4 MiB -> 8 MiB to exercise Linux mremap growth.
+    var grow = Vec.[u64].with_capacity(300000usize)
+    for i in 0u64..300000u64 {
+        Vec.push(inout grow, i *% 3u64 +% 7u64)
+    }
+    for i in 300000u64..1100000u64 {
+        Vec.push(inout grow, i *% 3u64 +% 7u64)
+    }
+    if (grow[0usize] != 7u64) or (grow[299999usize] != (299999u64 *% 3u64 +% 7u64)) or
+        (grow[1099999usize] != (1099999u64 *% 3u64 +% 7u64)) {
+        return 12u64
+    }
+    acc +% grow[1099999usize]
+}
+
+fn check_strings_and_tempstr() -> u64 needs Alloc, Scratch {
+    var s = String.with_capacity(8usize)
+    String.push_str(inout s, "")
+    for i in 0usize..200usize {
+        if (i & 1usize) == 0usize {
+            String.push_str(inout s, "alpha_")
+        } else {
+            String.push_str(inout s, "beta0123456789_")
+        }
+    }
+    var ts = TempStr.from_str("")
+    TempStr.push_str(inout ts, "")
+    for i in 0usize..64usize {
+        TempStr.push_str(inout ts, "chunk")
+        if (i & 3usize) == 0usize {
+            TempStr.push_str(inout ts, "_0123456789abcdef")
+        }
+    }
+    hash_bytes(String.as_bytes(s)) ^ hash_str(TempStr.as_str(ts), TempStr.len(ts))
+}
+
+fn check_with_alloc_hook() -> u64 needs Alloc {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 2048usize)
+    var out: u64 = 0u64
+    with Alloc = ta {
+        var v = Vec.[u64].new()
+        for i in 0u64..2000u64 {
+            Vec.push(inout v, i +% 1u64)
+        }
+        Vec.resize(inout v, 4096usize, 99u64)
+        var s = String.new()
+        for _ in 0usize..120usize {
+            String.push_str(inout s, "custom_alloc_segment_")
+        }
+        out = v[0usize] +% v[4095usize] +% u64.from(String.len(s))
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    if st.alloc_count == 0usize { return 20u64 }
+    if st.free_count != st.alloc_count { return 21u64 }
+    if st.live_allocs != 0usize { return 22u64 }
+    if st.live_bytes != 0usize { return 23u64 }
+    if mem.TestingAllocator.double_free_count(in ta) != 0usize { return 24u64 }
+    if mem.TestingAllocator.invalid_free_count(in ta) != 0usize { return 25u64 }
+    out
+}
+
+pub fn main() -> i32 needs Alloc {
+    let a = check_boundary_fills_and_copies()
+    let b = check_large_cache_and_mremap()
+    var arena = BumpArena.new(65536usize)
+    var c: u64 = 0u64
+    with Scratch = inout arena {
+        c = check_strings_and_tempstr()
+    }
+    let d = check_with_alloc_hook()
+    let total = (a ^ b) +% (c ^ d)
+    if total == 0u64 { 1 } else { i32.trunc((total % 100u64) + 10u64) }
+}
+)";
+
+    const auto srcPath = guard.path() / "alloc_vec_parity.stria";
+    const auto cPath = guard.path() / "alloc_vec_parity.c";
+    const auto cBin = guard.path() / "alloc_vec_parity_c";
+    const auto natBin = guard.path() / "alloc_vec_parity_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kParitySrc));
+
+    {
+        const ProcResult emitC =
+            runCommand({nativeCompiler.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
+        ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+        std::string cErr;
+        ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(cPath, compilers[0], cBin, cErr)) << cErr;
+    }
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildNat =
+            runCommand({nativeCompiler.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+    }
+
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    EXPECT_GE(runC.exitCode, 10) << "unexpected sentinel failure code: " << runC.exitCode;
+    EXPECT_EQ(runNat.exitCode, runC.exitCode) << "stderr:\n" << runNat.stderrText;
+
+    // Verify capacity overflow traps cleanly instead of wrapping allocation size.
+    constexpr std::string_view kOomTrapSrc = R"(
+module oom_trap_probe
+
+pub fn main() -> i32 needs Alloc {
+    let huge: usize = 0x4000000000000000usize
+    let v = Vec.[u64].with_capacity(huge)
+    i32.trunc(Vec.len(v))
+}
+)";
+    const auto trapSrc = guard.path() / "oom_trap_probe.stria";
+    const auto trapBin = guard.path() / "oom_trap_probe_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(trapSrc, kOomTrapSrc));
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult bTrap =
+            runCommand({nativeCompiler.string(), "build-native", trapSrc.string(), "-o", trapBin.string()});
+        ASSERT_EQ(bTrap.exitCode, 0) << bTrap.stderrText;
+    }
+    const ProcResult runTrap = runCommand({trapBin.string()});
+    EXPECT_NE(runTrap.exitCode, 0) << "overflowing Vec.with_capacity must trap";
+
+    // Verify FreeBSD x86-64 target emits cleanly without Linux SYS_mremap (25).
+    const auto fbsdBin = guard.path() / "alloc_vec_parity_freebsd";
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildFbsd = runCommand({nativeCompiler.string(), "build-native", srcPath.string(),
+                                                 "--target=x86_64-freebsd-elf", "-o", fbsdBin.string()});
+        ASSERT_EQ(buildFbsd.exitCode, 0) << buildFbsd.stderrText;
+    }
+    std::ifstream fbsdIn(fbsdBin, std::ios::binary);
+    ASSERT_TRUE(fbsdIn.is_open());
+    const std::string fbsdBytes((std::istreambuf_iterator<char>(fbsdIn)), std::istreambuf_iterator<char>());
+    ASSERT_GE(fbsdBytes.size(), 4096U);
+    const std::string linuxMremapSeq("\xB8\x19\x00\x00\x00\x0F\x05", 7U);
+    EXPECT_EQ(fbsdBytes.find(linuxMremapSeq), std::string::npos)
+        << "FreeBSD x86-64 binary must not emit Linux SYS_mremap syscall sequence";
+}
+
+TEST(NativeOptimizerTest, ByPtrRegallocInlineVecPushAndOutlinedDropGlue)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_byptr_drop_glue");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& nativeCompiler = selfHost->native;
+
+    constexpr std::string_view kSrc = R"(
+module byptr_drop_glue
+
+import std/mem as mem
+
+struct WorkCtx {
+    xs: Vec[u64],
+    ys: Vec[u64],
+    tag: String,
+    items: Vec[String],
+}
+
+struct Wrapper {
+    inner: String,
+    id: u32,
+}
+
+enum Payload {
+    Empty,
+    Text(String),
+    Pair(String, Vec[u32]),
+}
+
+struct Composite {
+    a: String,
+    b: Vec[String],
+    c: Option[String],
+    d: Payload,
+    e: [String; 2],
+    w: Wrapper,
+}
+
+// Exercises Vec.pop zero_before_args on a register-allocated by_ptr struct param.
+fn pop_last_item_len(inout ctx: WorkCtx) -> usize {
+    match Vec.pop(inout ctx.items) {
+        .Some(s) => String.len(s),
+        .None => 0usize,
+    }
+}
+
+// Exercises full reassignment of a register-allocated inout aggregate parameter.
+fn replace_string(inout out: String, seed: u64) needs Alloc {
+    if (seed & 1u64) == 0u64 {
+        out = String.from_str("even_replaced_value")
+    } else {
+        out = String.from_str("odd_replaced_value_longer")
+    }
+}
+
+// Exercises tail recursion carrying a by_ptr aggregate parameter.
+@tailcall
+fn sum_ctx_tco(in ctx: WorkCtx, idx: usize, acc: u64) -> u64 {
+    if idx >= Vec.len(ctx.xs) {
+        return acc
+    }
+    let next_acc = acc +% ctx.xs[idx] +% ctx.ys[idx]
+    sum_ctx_tco(in ctx, idx + 1usize, next_acc)
+}
+
+// Exercises inline scalar GP Vec.push across multiple widths and live XMM locals across grow.
+fn push_scalars_with_live_fp(n: usize) -> u64 needs Alloc {
+    var acc_f: f64 = 1.25
+    var v8 = Vec.[u8].new()
+    var v16 = Vec.[u16].new()
+    var v32 = Vec.[u32].new()
+    var v64 = Vec.[u64].new()
+    for i in 0usize..n {
+        Vec.push(inout v8, u8.trunc(i))
+        Vec.push(inout v16, u16.trunc(i * 3usize))
+        Vec.push(inout v32, u32.trunc(i * 7usize))
+        Vec.push(inout v64, u64.from(i * 11usize))
+        acc_f = acc_f + 0.5
+    }
+    var sum: u64 = 0u64
+    for i in 0usize..n {
+        sum = sum +% u64.from(v8[i]) +% u64.from(v16[i]) +% u64.from(v32[i]) +% v64[i]
+    }
+    sum +% bitcast.[u64](acc_f)
+}
+
+fn make_composite(kind: u32) -> Composite needs Alloc {
+    var b = Vec.[String].new()
+    Vec.push(inout b, String.from_str("item_zero"))
+    Vec.push(inout b, String.from_str("item_one"))
+    let c = if (kind & 1u32) == 0u32 {
+        Option.[String].Some(String.from_str("opt_present"))
+    } else {
+        Option.[String].None
+    }
+    let d = if kind == 0u32 {
+        Payload.Empty
+    } else if kind == 1u32 {
+        Payload.Text(String.from_str("enum_text"))
+    } else {
+        var nums = Vec.[u32].new()
+        Vec.push(inout nums, 10u32)
+        Vec.push(inout nums, 20u32)
+        Payload.Pair(String.from_str("enum_pair"), move nums)
+    }
+    Composite.{
+        a: String.from_str("root_a"),
+        b: move b,
+        c: move c,
+        d: move d,
+        e: [String.from_str("arr_0"), String.from_str("arr_1")],
+        w: Wrapper.{ inner: String.from_str("wrap_inner"), id: kind },
+    }
+}
+
+struct FpClobberAlloc {
+    inner: mem.TestingAllocator,
+    fp_acc: f64,
+}
+
+impl mem.Allocator for FpClobberAlloc {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> mem.AllocBlock fails mem.AllocError {
+        mem.TestingAllocator.alloc(inout self.inner, size, align)?
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: mem.AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> mem.AllocBlock fails mem.AllocError {
+        mem.TestingAllocator.realloc(inout self.inner, block, new_size, new_align)?
+    }
+
+    pub fn free(inout self: Self, block: mem.AllocBlock) fails mem.AllocError {
+        var x0: f64 = self.fp_acc + 1.125
+        var x1: f64 = self.fp_acc + 2.25
+        var x2: f64 = self.fp_acc + 3.375
+        var x3: f64 = self.fp_acc + 4.5
+        var x4: f64 = self.fp_acc + 5.625
+        var x5: f64 = self.fp_acc + 6.75
+        var x6: f64 = self.fp_acc + 7.875
+        var x7: f64 = self.fp_acc + 9.0
+        var x8: f64 = self.fp_acc + 10.125
+        var x9: f64 = self.fp_acc + 11.25
+        var x10: f64 = self.fp_acc + 12.375
+        var x11: f64 = self.fp_acc + 13.5
+        var x12: f64 = self.fp_acc + 14.625
+        for _ in 0usize..3usize {
+            x0 = x0 * 1.0625 + x1
+            x1 = x1 * 1.0625 + x2
+            x2 = x2 * 1.0625 + x3
+            x3 = x3 * 1.0625 + x4
+            x4 = x4 * 1.0625 + x5
+            x5 = x5 * 1.0625 + x6
+            x6 = x6 * 1.0625 + x7
+            x7 = x7 * 1.0625 + x8
+            x8 = x8 * 1.0625 + x9
+            x9 = x9 * 1.0625 + x10
+            x10 = x10 * 1.0625 + x11
+            x11 = x11 * 1.0625 + x12
+            x12 = x12 * 1.0625 + x0
+        }
+        self.fp_acc = (((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7))) + (((x8 + x9) + (x10 + x11)) + x12)
+        mem.TestingAllocator.free(inout self.inner, block)?
+    }
+
+    pub fn read_bytes(in self: Self, block: mem.AllocBlock, offset: usize, inout dst: view mut [u8]) fails mem.AllocError {
+        mem.TestingAllocator.read_bytes(in self.inner, block, offset, inout dst)?
+    }
+
+    pub fn write_bytes(inout self: Self, block: mem.AllocBlock, offset: usize, src: view [u8]) fails mem.AllocError {
+        mem.TestingAllocator.write_bytes(inout self.inner, block, offset, src)?
+    }
+}
+
+// Exercises live XMM3..XMM15 preservation across outlined drops whose allocator free() clobbers FP regs.
+fn exercise_drops_with_live_xmm(rounds: usize) -> u64 needs Alloc {
+    var f0: f64 = 1.5
+    var f1: f64 = 2.5
+    var f2: f64 = 3.5
+    var f3: f64 = 4.5
+    var f4: f64 = 5.5
+    var f5: f64 = 6.5
+    var f6: f64 = 7.5
+    var f7: f64 = 8.5
+    var f8: f64 = 9.5
+    var f9: f64 = 10.5
+    var f10: f64 = 11.5
+    var f11: f64 = 12.5
+    var f12: f64 = 13.5
+    var acc: u64 = 0u64
+    for r in 0usize..rounds {
+        let c = make_composite(u32.trunc(r % 3usize))
+        acc = acc +% u64.from(String.len(c.a) + Vec.len(c.b))
+        f0 = f0 + 0.25
+        f1 = f1 + 0.5
+        f2 = f2 + 0.75
+        f3 = f3 + 1.0
+        f4 = f4 + 0.25
+        f5 = f5 + 0.5
+        f6 = f6 + 0.75
+        f7 = f7 + 1.0
+        f8 = f8 + 0.25
+        f9 = f9 + 0.5
+        f10 = f10 + 0.75
+        f11 = f11 + 1.0
+        f12 = f12 + 0.25
+    }
+    let total = (((f0 + f1) + (f2 + f3)) + ((f4 + f5) + (f6 + f7))) + (((f8 + f9) + (f10 + f11)) + f12)
+    acc +% bitcast.[u64](total)
+}
+
+fn mutate_via_inout(inout x: u64, delta: u64) {
+    x = x +% delta
+}
+
+// Exercises [RBP+disp] forwarding invalidation across a label join, aliasing inout store, and source overwrite.
+fn rbp_forwarding_negative_cases(cond: bool, seed: u64) -> u64 {
+    var slot: u64 = seed
+    if cond {
+        slot = seed +% 17u64
+    }
+    let after_join = slot
+    mutate_via_inout(inout slot, 29u64)
+    let after_alias = slot
+    var src = seed ^ 0x55AAu64
+    slot = src
+    src = src +% 101u64
+    let after_overwrite = slot
+    after_join +% after_alias +% after_overwrite +% src
+}
+
+// Exercises outlined drop glue across multiple early returns and composite types under TestingAllocator.
+fn exercise_outlined_drops(branch: u32) -> usize needs Alloc {
+    let c0 = make_composite(0u32)
+    if branch == 0u32 {
+        return String.len(c0.a) + Vec.len(c0.b)
+    }
+    let c1 = make_composite(1u32)
+    if branch == 1u32 {
+        return String.len(c0.a) + String.len(c1.a)
+    }
+    let c2 = make_composite(2u32)
+    let tup = (String.from_str("tup_s"), move c2)
+    String.len(c0.a) + String.len(c1.a) + String.len(tup.0) + String.len(tup.1.w.inner)
+}
+
+pub fn main() -> i32 needs Alloc {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 4096usize)
+    var check: u64 = 0u64
+    with Alloc = ta {
+        var ctx = WorkCtx.{
+            xs: Vec.[u64].new(),
+            ys: Vec.[u64].new(),
+            tag: String.from_str("init"),
+            items: Vec.[String].new(),
+        }
+        Vec.resize(inout ctx.xs, 64usize, 0u64)
+        Vec.resize(inout ctx.ys, 64usize, 0u64)
+        for i in 0usize..64usize {
+            ctx.xs[i] = u64.from(i + 1usize)
+            ctx.ys[i] = u64.from((i * 2usize) + 3usize)
+        }
+        Vec.push(inout ctx.items, String.from_str("first"))
+        Vec.push(inout ctx.items, String.from_str("second_item"))
+        let popped = pop_last_item_len(inout ctx)
+        replace_string(inout ctx.tag, 2u64)
+        let s1 = String.len(ctx.tag)
+        replace_string(inout ctx.tag, 3u64)
+        let s2 = String.len(ctx.tag)
+        let tco = sum_ctx_tco(in ctx, 0usize, 0u64)
+        let pushed = push_scalars_with_live_fp(130usize)
+        let d0 = exercise_outlined_drops(0u32)
+        let d1 = exercise_outlined_drops(1u32)
+        let d2 = exercise_outlined_drops(2u32)
+        let neg0 = rbp_forwarding_negative_cases(true, 41u64)
+        let neg1 = rbp_forwarding_negative_cases(false, 73u64)
+        check = u64.from(popped + s1 + s2 + d0 + d1 + d2) +% tco +% pushed +% neg0 +% neg1
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    if st.alloc_count == 0usize { return 1 }
+    if st.free_count != st.alloc_count { return 2 }
+    if st.live_allocs != 0usize { return 3 }
+    if st.live_bytes != 0usize { return 4 }
+    if mem.TestingAllocator.double_free_count(in ta) != 0usize { return 5 }
+    if mem.TestingAllocator.invalid_free_count(in ta) != 0usize { return 6 }
+
+    var fpa = FpClobberAlloc.{
+        inner: mem.TestingAllocator.with_capacity(524288usize, 4096usize),
+        fp_acc: 0.25,
+    }
+    var xmm_check: u64 = 0u64
+    with Alloc = fpa {
+        xmm_check = exercise_drops_with_live_xmm(6usize)
+    }
+    let fst = mem.TestingAllocator.stats(in fpa.inner)
+    if fst.alloc_count == 0usize { return 7 }
+    if fst.free_count != fst.alloc_count { return 8 }
+    if fst.live_allocs != 0usize { return 9 }
+    if fst.live_bytes != 0usize { return 1 }
+    if mem.TestingAllocator.double_free_count(in fpa.inner) != 0usize { return 2 }
+    if mem.TestingAllocator.invalid_free_count(in fpa.inner) != 0usize { return 3 }
+    i32.trunc(((check +% xmm_check) % 100u64) + 10u64)
+}
+)";
+
+    const auto srcPath = guard.path() / "byptr_drop_glue.stria";
+    const auto cPath = guard.path() / "byptr_drop_glue.c";
+    const auto cBin = guard.path() / "byptr_drop_glue_c";
+    const auto natBin = guard.path() / "byptr_drop_glue_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    {
+        const ProcResult emitC =
+            runCommand({nativeCompiler.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
+        ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+        std::string cErr;
+        ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(cPath, compilers[0], cBin, cErr)) << cErr;
+    }
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildNat =
+            runCommand({nativeCompiler.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+    }
+
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    EXPECT_GE(runC.exitCode, 10) << "unexpected failure code: " << runC.exitCode;
+    EXPECT_EQ(runNat.exitCode, runC.exitCode) << "stderr:\n" << runNat.stderrText;
+
+    // Disassembly check: verify by_ptr aggregate param stays in a GP register inside a hot loop
+    // and outlined drop glue shares one drop helper across multiple drop sites.
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        constexpr std::string_view kDisasmProbeSrc = R"(
+module byptr_disasm_probe
+
+struct PairVecs {
+    a: Vec[u64],
+    b: Vec[u64],
+}
+
+fn sum_pair_vecs(in p: PairVecs, n: usize) -> u64 {
+    var acc: u64 = 0u64
+    for i in 0usize..n {
+        acc = acc +% p.a[i] +% p.b[i]
+    }
+    acc
+}
+
+pub fn main() -> i32 needs Alloc {
+    var p = PairVecs.{ a: Vec.[u64].new(), b: Vec.[u64].new() }
+    for i in 0u64..16u64 {
+        Vec.push(inout p.a, i)
+        Vec.push(inout p.b, i +% 1u64)
+    }
+    let s = sum_pair_vecs(in p, 16usize)
+    if s == 256u64 { 0 } else { 1 }
+}
+)";
+        const auto dpSrc = guard.path() / "byptr_disasm_probe.stria";
+        const auto dpBin = guard.path() / "byptr_disasm_probe_native";
+        ASSERT_TRUE(StriaTest::writeTextFile(dpSrc, kDisasmProbeSrc));
+        {
+            const ScopedEnvValue emptyPath("PATH", "");
+            const ProcResult bDp =
+                runCommand({nativeCompiler.string(), "build-native", dpSrc.string(), "-o", dpBin.string()});
+            ASSERT_EQ(bDp.exitCode, 0) << bDp.stderrText;
+        }
+        EXPECT_EQ(runCommand({dpBin.string()}).exitCode, 0);
+        const std::string dis = disassembleElfExecSegment(dpBin, guard.path(), "byptr_disasm_probe");
+        ASSERT_FALSE(dis.empty());
+        const size_t mainPush = dis.rfind("push   rbp");
+        ASSERT_NE(mainPush, std::string::npos);
+        ASSERT_GT(mainPush, 0U);
+        const size_t fnPush = dis.rfind("push   rbp", mainPush - 1U);
+        ASSERT_NE(fnPush, std::string::npos);
+        const std::string_view fnAsm = std::string_view(dis).substr(fnPush, mainPush - fnPush);
+        // p.b is at struct offset +0x18 (data) and +0x20 (len), loaded directly from p's GP register.
+        EXPECT_NE(fnAsm.find("+0x18]"), std::string_view::npos)
+            << "sum_pair_vecs must address p.b directly via register-allocated by_ptr param:\n"
+            << fnAsm;
+
+        // Verify multiple drop sites of one composite struct share a single outlined drop helper address.
+        constexpr std::string_view kDropProbeSrc = R"(
+module drop_glue_disasm_probe
+
+struct MultiDrop {
+    a: String,
+    b: String,
+    c: Vec[u64],
+}
+
+fn drop_three_paths(branch: u32) -> usize needs Alloc {
+    let x = MultiDrop.{
+        a: String.from_str("alpha"),
+        b: String.from_str("beta"),
+        c: Vec.[u64].new(),
+    }
+    if branch == 0u32 {
+        return String.len(x.a)
+    }
+    if branch == 1u32 {
+        return String.len(x.b)
+    }
+    if branch == 2u32 {
+        return Vec.len(x.c)
+    }
+    String.len(x.a) + String.len(x.b)
+}
+
+pub fn main() -> i32 needs Alloc {
+    let s = drop_three_paths(0u32) + drop_three_paths(1u32) + drop_three_paths(2u32) + drop_three_paths(3u32)
+    if s == 18usize { 0 } else { 1 }
+}
+)";
+        const auto dgSrc = guard.path() / "drop_glue_disasm_probe.stria";
+        const auto dgBin = guard.path() / "drop_glue_disasm_probe_native";
+        ASSERT_TRUE(StriaTest::writeTextFile(dgSrc, kDropProbeSrc));
+        {
+            const ScopedEnvValue emptyPath("PATH", "");
+            const ProcResult bDg =
+                runCommand({nativeCompiler.string(), "build-native", dgSrc.string(), "-o", dgBin.string()});
+            ASSERT_EQ(bDg.exitCode, 0) << bDg.stderrText;
+        }
+        EXPECT_EQ(runCommand({dgBin.string()}).exitCode, 0);
+        const std::string dgDis = disassembleElfExecSegment(dgBin, guard.path(), "drop_glue_disasm_probe");
+        ASSERT_FALSE(dgDis.empty());
+        const size_t dgMainPush = dgDis.rfind("push   rbp");
+        ASSERT_NE(dgMainPush, std::string::npos);
+        ASSERT_GT(dgMainPush, 0U);
+        const size_t dgMainLineStart = dgDis.rfind('\n', dgMainPush);
+        const std::string_view dgMainLine =
+            std::string_view(dgDis).substr(dgMainLineStart == std::string::npos ? 0U : dgMainLineStart + 1U, 32U);
+        const size_t colonPos = dgMainLine.find(':');
+        ASSERT_NE(colonPos, std::string_view::npos);
+        const uint64_t dgMainAddr = std::stoull(std::string(dgMainLine.substr(0U, colonPos)), nullptr, 16);
+        const size_t dgFnPush = dgDis.rfind("push   rbp", dgMainPush - 1U);
+        ASSERT_NE(dgFnPush, std::string::npos);
+        const std::string_view dgFnAsm = std::string_view(dgDis).substr(dgFnPush, dgMainPush - dgFnPush);
+        std::vector<uint64_t> outlinedTargets;
+        size_t scanPos = 0U;
+        while ((scanPos = dgFnAsm.find("\tcall ", scanPos)) != std::string_view::npos) {
+            const size_t hexPos = dgFnAsm.find("0x", scanPos);
+            if (hexPos != std::string_view::npos) {
+                const size_t lineEnd = dgFnAsm.find('\n', hexPos);
+                if ((lineEnd == std::string_view::npos) || (hexPos < lineEnd)) {
+                    const uint64_t tgt = std::stoull(std::string(dgFnAsm.substr(hexPos + 2U, 16U)), nullptr, 16);
+                    if (tgt > dgMainAddr) {
+                        outlinedTargets.push_back(tgt);
+                    }
+                }
+            }
+            scanPos += 6U;
+        }
+        size_t maxSharedCalls = 0U;
+        for (const uint64_t t : outlinedTargets) {
+            size_t count = 0U;
+            for (const uint64_t u : outlinedTargets) {
+                if (u == t) {
+                    ++count;
+                }
+            }
+            if (count > maxSharedCalls) {
+                maxSharedCalls = count;
+            }
+        }
+        EXPECT_GE(maxSharedCalls, 3U) << "drop_three_paths must share one outlined drop helper across early returns:\n"
+                                      << dgFnAsm;
+    }
 }
 
 #endif

@@ -221,33 +221,34 @@ pub fn emit_slice_copy_at_from_slots(
     x86_64.bind_label(inout em.cb, copy_done)
 }
 
-// Emits Slice.fill loop from evaluated slice slots and fill value slot.
+// Emits vectorized Slice.fill via shared runtime fill stubs from evaluated slice and value slots.
 pub fn emit_slice_fill_from_slots(
     inout em: emit_native_model.NativeEmitter,
     dsl: emit_native_model.SliceSlots,
     val_slot: i32,
     esz: u64,
 ) needs Alloc {
-    let idx_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
-    x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
-    x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, x86_64.RAX)
-    let fl = x86_64.new_label(inout em.cb)
-    let fd = x86_64.new_label(inout em.cb)
-    x86_64.bind_label(inout em.cb, fl)
-    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
-    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, dsl.len_slot)
-    x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
-    x86_64.jcc_label(inout em.cb, x86_64.CC_AE, fd)
-    if esz != 1u64 { x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(esz)) }
+    let rt = em.rt
+    if esz == 0u64 { return }
     x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, dsl.ptr_slot)
-    x86_64.add_rr64(inout em.cb, x86_64.RDI, x86_64.RAX)
-    x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, val_slot)
-    emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, esz)
-    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
-    x86_64.add_ri64(inout em.cb, x86_64.RAX, 1)
-    x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, x86_64.RAX)
-    x86_64.jmp_label(inout em.cb, fl)
-    x86_64.bind_label(inout em.cb, fd)
+    x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, dsl.len_slot)
+    if esz == 1u64 {
+        x86_64.movzx_r64_m8(inout em.cb, x86_64.RSI, x86_64.RBP, val_slot)
+        x86_64.call_label(inout em.cb, rt.memset)
+    } else if esz == 2u64 {
+        x86_64.movzx_r64_m16(inout em.cb, x86_64.RSI, x86_64.RBP, val_slot)
+        x86_64.call_label(inout em.cb, rt.fill_u16)
+    } else if esz == 4u64 {
+        x86_64.mov_rm32(inout em.cb, x86_64.RSI, x86_64.RBP, val_slot)
+        x86_64.call_label(inout em.cb, rt.fill_u32)
+    } else if esz == 8u64 {
+        x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, val_slot)
+        x86_64.call_label(inout em.cb, rt.fill_u64)
+    } else {
+        x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, val_slot)
+        x86_64.mov_ri64(inout em.cb, x86_64.RCX, esz)
+        x86_64.call_label(inout em.cb, rt.fill_elem)
+    }
 }
 
 // Emits Vec.pop from a Vec address in RAX into pre-allocated opt_slot.
@@ -328,6 +329,29 @@ pub fn emit_vec_resize_from_slots(
     fval_slot: i32,
 ) needs Alloc {
     let rt = em.rt
+    let pbuf_rsz = emit_native_data.promoted_buf_slot_of_node(em, pool, sr, v_arg)
+    if (!types.needs_drop(sr.types, et)) and ((esz == 1u64) or (esz == 2u64) or (esz == 4u64) or (esz == 8u64)) {
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, vp_slot)
+        x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, nlen_slot)
+        if esz == 1u64 {
+            x86_64.movzx_r64_m8(inout em.cb, x86_64.RDX, x86_64.RBP, fval_slot)
+        } else if esz == 2u64 {
+            x86_64.movzx_r64_m16(inout em.cb, x86_64.RDX, x86_64.RBP, fval_slot)
+        } else if esz == 4u64 {
+            x86_64.mov_rm32(inout em.cb, x86_64.RDX, x86_64.RBP, fval_slot)
+        } else {
+            x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, fval_slot)
+        }
+        x86_64.mov_ri32(inout em.cb, x86_64.RCX, u32.trunc(esz))
+        if pbuf_rsz != 0 {
+            x86_64.lea_rm64(inout em.cb, x86_64.R8, x86_64.RBP, pbuf_rsz)
+            emit_native_model.call_label_preserving_xmm(inout em, rt.vec_resize_scalar_stack)
+        } else {
+            emit_native_model.call_label_preserving_xmm(inout em, rt.vec_resize_scalar)
+        }
+        return
+    }
+
     let grow_lbl = x86_64.new_label(inout em.cb)
     let done_lbl = x86_64.new_label(inout em.cb)
     x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, vp_slot)
@@ -366,41 +390,32 @@ pub fn emit_vec_resize_from_slots(
     x86_64.mov_mr64(inout em.cb, x86_64.R8, 8, x86_64.RCX)
     x86_64.jmp_label(inout em.cb, done_lbl)
 
-    // Grow: reserve new_len, fill [old_len..new_len), then set len = new_len.
+    // Reserves new_len, updates vec.len, and fills [old_len..new_len) via rt.fill_elem.
     x86_64.bind_label(inout em.cb, grow_lbl)
     let gidx_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
     x86_64.mov_mr64(inout em.cb, x86_64.RBP, gidx_slot, x86_64.RAX) // old_len
     x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, vp_slot)
     x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, nlen_slot)
     x86_64.mov_ri64(inout em.cb, x86_64.RDX, esz)
-    let pbuf_rsz = emit_native_data.promoted_buf_slot_of_node(em, pool, sr, v_arg)
     if pbuf_rsz != 0 {
         x86_64.lea_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, pbuf_rsz)
         emit_native_model.call_label_preserving_xmm(inout em, rt.vec_reserve_stack)
     } else {
         emit_native_model.call_label_preserving_xmm(inout em, rt.vec_reserve)
     }
-    let glp = x86_64.new_label(inout em.cb)
-    let gdn = x86_64.new_label(inout em.cb)
-    x86_64.bind_label(inout em.cb, glp)
-    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, gidx_slot)
-    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, nlen_slot)
-    x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
-    x86_64.jcc_label(inout em.cb, x86_64.CC_AE, gdn)
-    if esz != 1u64 { x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(esz)) }
     x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, vp_slot)
-    x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.R8, 0)
-    x86_64.add_rr64(inout em.cb, x86_64.RDI, x86_64.RAX)
-    x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, fval_slot)
-    emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, esz)
-    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, gidx_slot)
-    x86_64.add_ri64(inout em.cb, x86_64.RAX, 1)
-    x86_64.mov_mr64(inout em.cb, x86_64.RBP, gidx_slot, x86_64.RAX)
-    x86_64.jmp_label(inout em.cb, glp)
-    x86_64.bind_label(inout em.cb, gdn)
-    x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, vp_slot)
-    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, nlen_slot)
-    x86_64.mov_mr64(inout em.cb, x86_64.R8, 8, x86_64.RCX)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, gidx_slot) // old_len
+    x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, nlen_slot) // new_len
+    x86_64.mov_mr64(inout em.cb, x86_64.R8, 8, x86_64.RDX)
+    x86_64.sub_rr64(inout em.cb, x86_64.RDX, x86_64.RAX) // count = new_len - old_len
+    if esz != 0u64 {
+        if esz != 1u64 { x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(esz)) }
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.R8, 0)
+        x86_64.add_rr64(inout em.cb, x86_64.RDI, x86_64.RAX)
+        x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, fval_slot)
+        x86_64.mov_ri64(inout em.cb, x86_64.RCX, esz)
+        x86_64.call_label(inout em.cb, rt.fill_elem)
+    }
     x86_64.bind_label(inout em.cb, done_lbl)
 }
 

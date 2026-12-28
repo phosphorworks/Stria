@@ -18,6 +18,46 @@ pub struct SroaAnalysis {
     total_virtuals: u32,
 }
 
+pub struct SroaScratch {
+    local_kind: Vec[u8],
+    ro_param_slice: Vec[u8],
+    field_count: Vec[u8],
+    virtual_base: Vec[u32],
+    cand_lids: Vec[u32],
+    ro_lids: Vec[u32],
+    total_virtuals: u32,
+}
+
+pub fn new_sroa_scratch(local_count: usize) -> SroaScratch needs Alloc {
+    var kinds = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout kinds, local_count, native_common.SROA_NONE)
+    var ro_param_slice = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout ro_param_slice, local_count, 0u8)
+    var fcounts = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout fcounts, local_count, 0u8)
+    var vbase = Vec.[u32].with_capacity(local_count)
+    Vec.resize(inout vbase, local_count, 0u32)
+    SroaScratch.{
+        local_kind: move kinds,
+        ro_param_slice: move ro_param_slice,
+        field_count: move fcounts,
+        virtual_base: move vbase,
+        cand_lids: Vec.[u32].with_capacity(32usize),
+        ro_lids: Vec.[u32].with_capacity(8usize),
+        total_virtuals: 0u32,
+    }
+}
+
+fn sroa_mark_cand(inout sc: SroaScratch, lid: u32, kind: u8) needs Alloc {
+    let li = usize.from(lid)
+    if (lid != 0u32) and (li < Vec.len(sc.local_kind)) {
+        if sc.local_kind[li] == native_common.SROA_NONE {
+            Vec.push(inout sc.cand_lids, lid)
+        }
+        sc.local_kind[li] = kind
+    }
+}
+
 fn is_readonly_view_slice_ty(in pool: types.TypePool, ty: u32) -> bool {
     let u = native_common.unwrap_distinct(pool, ty)
     let k = types.kind_of(pool, u)
@@ -38,85 +78,86 @@ fn is_slice_descriptor_readonly_call(tk: u8) -> bool {
         (tk == sema.TGT_SYS_MUT_SLICE_PTR)
 }
 
-fn sroa_disqualify(inout kinds: Vec[u8], lid: u32) {
+fn sroa_disqualify(inout sc: SroaScratch, lid: u32) {
     let li = usize.from(lid)
-    if (lid != 0u32) and (li < Vec.len(kinds)) {
-        kinds[li] = native_common.SROA_NONE
+    if (lid != 0u32) and (li < Vec.len(sc.local_kind)) {
+        sc.local_kind[li] = native_common.SROA_NONE
     }
 }
 
-fn sroa_disqualify_structs_and_views(inout kinds: Vec[u8]) {
-    let n = Vec.len(kinds)
+fn sroa_disqualify_structs_and_views(inout sc: SroaScratch) {
+    let n = Vec.len(sc.cand_lids)
     for i in 0usize..n {
-        if (kinds[i] == native_common.SROA_STRUCT) or (kinds[i] == native_common.SROA_REF_VIEW) {
-            kinds[i] = native_common.SROA_NONE
+        let li = usize.from(sc.cand_lids[i])
+        if (sc.local_kind[li] == native_common.SROA_STRUCT) or (sc.local_kind[li] == native_common.SROA_REF_VIEW) {
+            sc.local_kind[li] = native_common.SROA_NONE
         }
     }
 }
 
-fn sroa_disqualify_all(inout kinds: Vec[u8]) {
-    let n = Vec.len(kinds)
+fn sroa_disqualify_all(inout sc: SroaScratch) {
+    let n = Vec.len(sc.cand_lids)
     for i in 0usize..n {
-        kinds[i] = native_common.SROA_NONE
+        sc.local_kind[usize.from(sc.cand_lids[i])] = native_common.SROA_NONE
     }
 }
 
-fn sroa_disqualify_all_locals_in_expr(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, inout kinds: Vec[u8]) {
+fn sroa_disqualify_all_locals_in_expr(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, inout sc: SroaScratch) {
     if id == ast.INVALID_NODE { return }
     let idx = usize.from(id)
     let nk = pool.kinds[idx]
     if nk == ast.NODE_IDENT_EXPR {
         if native_common.node_tk(sr, id) == sema.TGT_LOCAL {
-            sroa_disqualify(inout kinds, native_common.node_tgt(sr, id))
+            sroa_disqualify(inout sc, native_common.node_tgt(sr, id))
         }
         return
     }
     if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) { return }
     if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
         (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
-        sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[idx], inout kinds)
+        sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[idx], inout sc)
         return
     }
     if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or (nk == ast.NODE_RANGE_EXPR) or
         (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_CATCH_EXPR) {
-        sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[idx], inout kinds)
-        sroa_disqualify_all_locals_in_expr(pool, sr, pool.b[idx], inout kinds)
+        sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[idx], inout sc)
+        sroa_disqualify_all_locals_in_expr(pool, sr, pool.b[idx], inout sc)
         return
     }
     if (nk == ast.NODE_TRUST_EXPR) or (nk == ast.NODE_LOOP_EXPR) {
-        sroa_disqualify_all_locals_in_block(pool, sr, pool.a[idx], inout kinds)
+        sroa_disqualify_all_locals_in_block(pool, sr, pool.a[idx], inout sc)
         return
     }
     if nk == ast.NODE_BLOCK {
-        sroa_disqualify_all_locals_in_block(pool, sr, id, inout kinds)
+        sroa_disqualify_all_locals_in_block(pool, sr, id, inout sc)
         return
     }
     if nk == ast.NODE_IF_EXPR {
-        sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[idx], inout kinds)
-        sroa_disqualify_all_locals_in_block(pool, sr, pool.b[idx], inout kinds)
+        sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[idx], inout sc)
+        sroa_disqualify_all_locals_in_block(pool, sr, pool.b[idx], inout sc)
         let en = pool.c[idx]
         if en != ast.INVALID_NODE {
             if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
-                sroa_disqualify_all_locals_in_block(pool, sr, en, inout kinds)
+                sroa_disqualify_all_locals_in_block(pool, sr, en, inout sc)
             } else {
-                sroa_disqualify_all_locals_in_expr(pool, sr, en, inout kinds)
+                sroa_disqualify_all_locals_in_expr(pool, sr, en, inout sc)
             }
         }
         return
     }
     if nk == ast.NODE_MATCH_EXPR {
-        sroa_disqualify_all_locals_in_expr(pool, sr, pool.c[idx], inout kinds)
+        sroa_disqualify_all_locals_in_expr(pool, sr, pool.c[idx], inout sc)
         let as_ = pool.a[idx]
         let ac = pool.b[idx]
         for ai in 0u32..ac {
             let arm = native_common.list_item(pool, as_, ai)
-            sroa_disqualify_all_locals_in_expr(pool, sr, pool.b[usize.from(arm)], inout kinds)
+            sroa_disqualify_all_locals_in_expr(pool, sr, pool.b[usize.from(arm)], inout sc)
             let body = pool.c[usize.from(arm)]
             if body != ast.INVALID_NODE {
                 if pool.kinds[usize.from(body)] == ast.NODE_BLOCK {
-                    sroa_disqualify_all_locals_in_block(pool, sr, body, inout kinds)
+                    sroa_disqualify_all_locals_in_block(pool, sr, body, inout sc)
                 } else {
-                    sroa_disqualify_all_locals_in_expr(pool, sr, body, inout kinds)
+                    sroa_disqualify_all_locals_in_expr(pool, sr, body, inout sc)
                 }
             }
         }
@@ -127,7 +168,7 @@ fn sroa_disqualify_all_locals_in_expr(in pool: ast.AstPool, in sr: sema.SemaResu
         let fc = pool.b[idx]
         for fi in 0u32..fc {
             let finit = native_common.list_item(pool, fs, fi)
-            sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[usize.from(finit)], inout kinds)
+            sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[usize.from(finit)], inout sc)
         }
         return
     }
@@ -135,39 +176,39 @@ fn sroa_disqualify_all_locals_in_expr(in pool: ast.AstPool, in sr: sema.SemaResu
         let es = pool.a[idx]
         let ec = pool.b[idx]
         for ei in 0u32..ec {
-            sroa_disqualify_all_locals_in_expr(pool, sr, native_common.list_item(pool, es, ei), inout kinds)
+            sroa_disqualify_all_locals_in_expr(pool, sr, native_common.list_item(pool, es, ei), inout sc)
         }
         return
     }
     if nk == ast.NODE_GENERIC_APPLY_EXPR {
-        sroa_disqualify_all_locals_in_expr(pool, sr, pool.c[idx], inout kinds)
+        sroa_disqualify_all_locals_in_expr(pool, sr, pool.c[idx], inout sc)
         return
     }
     if nk == ast.NODE_LAMBDA_EXPR {
         let lbody = pool.extra[idx]
         if lbody != ast.INVALID_NODE {
             if pool.kinds[usize.from(lbody)] == ast.NODE_BLOCK {
-                sroa_disqualify_all_locals_in_block(pool, sr, lbody, inout kinds)
+                sroa_disqualify_all_locals_in_block(pool, sr, lbody, inout sc)
             } else {
-                sroa_disqualify_all_locals_in_expr(pool, sr, lbody, inout kinds)
+                sroa_disqualify_all_locals_in_expr(pool, sr, lbody, inout sc)
             }
         }
         return
     }
     if nk == ast.NODE_CALL_EXPR {
-        sroa_disqualify_all_locals_in_expr(pool, sr, pool.c[idx], inout kinds)
+        sroa_disqualify_all_locals_in_expr(pool, sr, pool.c[idx], inout sc)
         let s = pool.a[idx]
         let c = pool.b[idx]
         for ai in 0u32..c {
             let arg = native_common.list_item(pool, s, ai)
-            sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[usize.from(arg)], inout kinds)
+            sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[usize.from(arg)], inout sc)
         }
         return
     }
-    sroa_disqualify_all(inout kinds)
+    sroa_disqualify_all(inout sc)
 }
 
-fn sroa_disqualify_all_locals_in_block(in pool: ast.AstPool, in sr: sema.SemaResult, blk: u32, inout kinds: Vec[u8]) {
+fn sroa_disqualify_all_locals_in_block(in pool: ast.AstPool, in sr: sema.SemaResult, blk: u32, inout sc: SroaScratch) {
     if blk == ast.INVALID_NODE { return }
     let bi = usize.from(blk)
     let st_s = pool.a[bi]
@@ -177,33 +218,33 @@ fn sroa_disqualify_all_locals_in_block(in pool: ast.AstPool, in sr: sema.SemaRes
         let si = usize.from(st)
         let k = pool.kinds[si]
         if k == ast.NODE_LET_STMT {
-            sroa_disqualify_all_locals_in_expr(pool, sr, pool.c[si], inout kinds)
+            sroa_disqualify_all_locals_in_expr(pool, sr, pool.c[si], inout sc)
         } else if k == ast.NODE_VAR_STMT {
-            sroa_disqualify_all_locals_in_expr(pool, sr, pool.b[si], inout kinds)
+            sroa_disqualify_all_locals_in_expr(pool, sr, pool.b[si], inout sc)
         } else if k == ast.NODE_ASSIGN_STMT {
-            sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[si], inout kinds)
-            sroa_disqualify_all_locals_in_expr(pool, sr, pool.b[si], inout kinds)
+            sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[si], inout sc)
+            sroa_disqualify_all_locals_in_expr(pool, sr, pool.b[si], inout sc)
         } else if k == ast.NODE_FOR_STMT {
-            sroa_disqualify_all_locals_in_expr(pool, sr, pool.b[si], inout kinds)
-            sroa_disqualify_all_locals_in_block(pool, sr, pool.c[si], inout kinds)
+            sroa_disqualify_all_locals_in_expr(pool, sr, pool.b[si], inout sc)
+            sroa_disqualify_all_locals_in_block(pool, sr, pool.c[si], inout sc)
         } else if k == ast.NODE_WITH_STMT {
             let bs = pool.a[si]
             let bc = pool.b[si]
             for bi2 in 0u32..bc {
                 let bind = native_common.list_item(pool, bs, bi2)
-                sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[usize.from(bind)], inout kinds)
+                sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[usize.from(bind)], inout sc)
             }
-            sroa_disqualify_all_locals_in_block(pool, sr, pool.c[si], inout kinds)
+            sroa_disqualify_all_locals_in_block(pool, sr, pool.c[si], inout sc)
         } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or
             (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) {
-            sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[si], inout kinds)
+            sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[si], inout sc)
         } else if (k == ast.NODE_SCOPE_STMT) or (k == ast.NODE_WEAK_STMT) {
-            sroa_disqualify_all_locals_in_block(pool, sr, pool.a[si], inout kinds)
-            sroa_disqualify_all_locals_in_block(pool, sr, pool.b[si], inout kinds)
+            sroa_disqualify_all_locals_in_block(pool, sr, pool.a[si], inout sc)
+            sroa_disqualify_all_locals_in_block(pool, sr, pool.b[si], inout sc)
         } else if k == ast.NODE_BLOCK {
-            sroa_disqualify_all_locals_in_block(pool, sr, st, inout kinds)
+            sroa_disqualify_all_locals_in_block(pool, sr, st, inout sc)
         } else if k != ast.NODE_CONTINUE_STMT {
-            sroa_disqualify_all(inout kinds)
+            sroa_disqualify_all(inout sc)
         }
     }
 }
@@ -213,11 +254,10 @@ fn sroa_scan_expr(
     in sr: sema.SemaResult,
     in inline_cands: Vec[u8],
     in inline_plan: native_inline.CallerInlinePlan,
-    in ro_param_slice: Vec[u8],
     cur_fn: usize,
     id: u32,
-    inout kinds: Vec[u8],
-) {
+    inout sc: SroaScratch,
+) needs Alloc {
     if id == ast.INVALID_NODE { return }
     let idx = usize.from(id)
     let nk = pool.kinds[idx]
@@ -229,9 +269,9 @@ fn sroa_scan_expr(
         if native_common.node_tk(sr, id) == sema.TGT_LOCAL {
             let lid = native_common.node_tgt(sr, id)
             let li = usize.from(lid)
-            if (lid != 0u32) and (li < Vec.len(kinds)) {
-                if (kinds[li] == native_common.SROA_STRUCT) or (kinds[li] == native_common.SROA_REF_VIEW) {
-                    kinds[li] = native_common.SROA_NONE
+            if (lid != 0u32) and (li < Vec.len(sc.local_kind)) {
+                if (sc.local_kind[li] == native_common.SROA_STRUCT) or (sc.local_kind[li] == native_common.SROA_REF_VIEW) {
+                    sc.local_kind[li] = native_common.SROA_NONE
                 }
             }
         }
@@ -246,71 +286,71 @@ fn sroa_scan_expr(
             (native_common.node_tk(sr, base) == sema.TGT_LOCAL) {
             let lid = native_common.node_tgt(sr, base)
             let li = usize.from(lid)
-            if (lid != 0u32) and (li < Vec.len(kinds)) {
-                if (kinds[li] == native_common.SROA_STRUCT) or (kinds[li] == native_common.SROA_REF_VIEW) {
+            if (lid != 0u32) and (li < Vec.len(sc.local_kind)) {
+                if (sc.local_kind[li] == native_common.SROA_STRUCT) or (sc.local_kind[li] == native_common.SROA_REF_VIEW) {
                     // Direct field read is valid for SROA_STRUCT and SROA_REF_VIEW.
                     return
                 }
             }
         }
-        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, base, inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, base, inout sc)
         return
     }
     if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or
         (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
-        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, pool.a[idx], inout sc)
         return
     }
     if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or (nk == ast.NODE_RANGE_EXPR) or
         (nk == ast.NODE_CATCH_EXPR) {
-        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
-        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.b[idx], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, pool.a[idx], inout sc)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, pool.b[idx], inout sc)
         return
     }
     if nk == ast.NODE_INDEX_EXPR {
         // Indexing a slice only reads its ptr and len.
-        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
-        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.b[idx], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, pool.a[idx], inout sc)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, pool.b[idx], inout sc)
         return
     }
     if nk == ast.NODE_TRUST_EXPR {
-        sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
+        sroa_scan_block(pool, sr, inline_cands, inline_plan, cur_fn, pool.a[idx], inout sc)
         return
     }
     if nk == ast.NODE_BLOCK {
-        sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, id, inout kinds)
+        sroa_scan_block(pool, sr, inline_cands, inline_plan, cur_fn, id, inout sc)
         return
     }
     if nk == ast.NODE_LOOP_EXPR {
-        sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
+        sroa_scan_block(pool, sr, inline_cands, inline_plan, cur_fn, pool.a[idx], inout sc)
         return
     }
     if nk == ast.NODE_IF_EXPR {
-        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
-        sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.b[idx], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, pool.a[idx], inout sc)
+        sroa_scan_block(pool, sr, inline_cands, inline_plan, cur_fn, pool.b[idx], inout sc)
         let en = pool.c[idx]
         if en != ast.INVALID_NODE {
             if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
-                sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, en, inout kinds)
+                sroa_scan_block(pool, sr, inline_cands, inline_plan, cur_fn, en, inout sc)
             } else {
-                sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, en, inout kinds)
+                sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, en, inout sc)
             }
         }
         return
     }
     if nk == ast.NODE_MATCH_EXPR {
-        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.c[idx], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, pool.c[idx], inout sc)
         let as_ = pool.a[idx]
         let ac = pool.b[idx]
         for ai in 0u32..ac {
             let arm = native_common.list_item(pool, as_, ai)
-            sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.b[usize.from(arm)], inout kinds)
+            sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, pool.b[usize.from(arm)], inout sc)
             let body = pool.c[usize.from(arm)]
             if body != ast.INVALID_NODE {
                 if pool.kinds[usize.from(body)] == ast.NODE_BLOCK {
-                    sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, body, inout kinds)
+                    sroa_scan_block(pool, sr, inline_cands, inline_plan, cur_fn, body, inout sc)
                 } else {
-                    sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, body, inout kinds)
+                    sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, body, inout sc)
                 }
             }
         }
@@ -321,7 +361,7 @@ fn sroa_scan_expr(
         let fc = pool.b[idx]
         for fi in 0u32..fc {
             let finit = native_common.list_item(pool, fs, fi)
-            sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[usize.from(finit)], inout kinds)
+            sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, pool.a[usize.from(finit)], inout sc)
         }
         return
     }
@@ -329,12 +369,12 @@ fn sroa_scan_expr(
         let es = pool.a[idx]
         let ec = pool.b[idx]
         for ei in 0u32..ec {
-            sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, native_common.list_item(pool, es, ei), inout kinds)
+            sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, native_common.list_item(pool, es, ei), inout sc)
         }
         return
     }
     if nk == ast.NODE_GENERIC_APPLY_EXPR {
-        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.c[idx], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, pool.c[idx], inout sc)
         return
     }
     if nk == ast.NODE_LAMBDA_EXPR {
@@ -342,15 +382,15 @@ fn sroa_scan_expr(
         let lbody = pool.extra[idx]
         if lbody != ast.INVALID_NODE {
             if pool.kinds[usize.from(lbody)] == ast.NODE_BLOCK {
-                sroa_disqualify_all_locals_in_block(pool, sr, lbody, inout kinds)
+                sroa_disqualify_all_locals_in_block(pool, sr, lbody, inout sc)
             } else {
-                sroa_disqualify_all_locals_in_expr(pool, sr, lbody, inout kinds)
+                sroa_disqualify_all_locals_in_expr(pool, sr, lbody, inout sc)
             }
         }
         return
     }
     if nk == ast.NODE_CALL_EXPR {
-        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.c[idx], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, pool.c[idx], inout sc)
         let tk = native_common.node_tk(sr, id)
         let tgt = native_common.node_tgt(sr, id)
         let s = pool.a[idx]
@@ -378,39 +418,39 @@ fn sroa_scan_expr(
                     (native_common.node_tk(sr, ae) == sema.TGT_LOCAL) {
                     let lid = native_common.node_tgt(sr, ae)
                     let li = usize.from(lid)
-                    if (lid != 0u32) and (li < Vec.len(kinds)) {
-                        if (kinds[li] == native_common.SROA_SLICE) and is_slice_descriptor_readonly_call(tk) {
+                    if (lid != 0u32) and (li < Vec.len(sc.local_kind)) {
+                        if (sc.local_kind[li] == native_common.SROA_SLICE) and is_slice_descriptor_readonly_call(tk) {
                             continue
                         }
-                        if (kinds[li] == native_common.SROA_STRUCT) and is_inlined_fn {
+                        if (sc.local_kind[li] == native_common.SROA_STRUCT) and is_inlined_fn {
                             continue
                         }
-                        sroa_disqualify(inout kinds, lid)
+                        sroa_disqualify(inout sc, lid)
                         continue
                     }
                 }
                 let root = native_common.place_root_local(pool, sr, ae)
                 if root != 0u32 {
-                    sroa_disqualify(inout kinds, root)
+                    sroa_disqualify(inout sc, root)
                 }
-                sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, ae, inout kinds)
+                sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, ae, inout sc)
             } else {
                 // Allow Slice.as_view(ref_view.field) where ref_view is SROA_REF_VIEW.
-                sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, ae, inout kinds)
+                sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, ae, inout sc)
             }
         }
         if tk == sema.TGT_TABLE_EACH {
             let ti = usize.from(tgt)
             if ti < Vec.len(sr.table_eaches) {
-                sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, sr.table_eaches[ti].table_expr, inout kinds)
+                sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, sr.table_eaches[ti].table_expr, inout sc)
                 let lam = sr.table_eaches[ti].lambda_expr
                 if (lam != ast.INVALID_NODE) and (native_common.node_tk(sr, lam) == sema.TGT_LAMBDA) {
                     let lbody = pool.extra[usize.from(sr.lambdas[usize.from(native_common.node_tgt(sr, lam))].expr_node)]
                     if lbody != ast.INVALID_NODE {
                         if pool.kinds[usize.from(lbody)] == ast.NODE_BLOCK {
-                            sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, lbody, inout kinds)
+                            sroa_scan_block(pool, sr, inline_cands, inline_plan, cur_fn, lbody, inout sc)
                         } else {
-                            sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, lbody, inout kinds)
+                            sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, lbody, inout sc)
                         }
                     }
                 }
@@ -419,7 +459,7 @@ fn sroa_scan_expr(
         return
     }
     // Fail closed on any unhandled expression node kind.
-    sroa_disqualify_structs_and_views(inout kinds)
+    sroa_disqualify_structs_and_views(inout sc)
 }
 
 fn sroa_scan_block(
@@ -427,11 +467,10 @@ fn sroa_scan_block(
     in sr: sema.SemaResult,
     in inline_cands: Vec[u8],
     in inline_plan: native_inline.CallerInlinePlan,
-    in ro_param_slice: Vec[u8],
     cur_fn: usize,
     blk: u32,
-    inout kinds: Vec[u8],
-) {
+    inout sc: SroaScratch,
+) needs Alloc {
     if blk == ast.INVALID_NODE { return }
     let bi = usize.from(blk)
     let st_s = pool.a[bi]
@@ -450,9 +489,9 @@ fn sroa_scan_block(
                 let pty = native_common.unwrap_distinct(sr.types, loc.ty)
                 if (!loc.is_passed_by_ptr) and (!loc.is_inout_param) {
                     if native_common.is_slice_sroa_type(sr.types, pty) {
-                        kinds[li] = native_common.SROA_SLICE
+                        sroa_mark_cand(inout sc, lid, native_common.SROA_SLICE)
                     } else if native_common.is_struct_sroa_type(sr.types, pty) {
-                        kinds[li] = native_common.SROA_STRUCT
+                        sroa_mark_cand(inout sc, lid, native_common.SROA_STRUCT)
                     } else if (!loc.is_mut) and native_common.is_aggregate_ty(sr.types, pty) and
                         (!types.needs_drop(sr.types, pty)) and (init != ast.INVALID_NODE) and
                         (pool.kinds[usize.from(init)] == ast.NODE_INDEX_EXPR) {
@@ -462,14 +501,14 @@ fn sroa_scan_block(
                         let base_is_ro_param = (base_n != ast.INVALID_NODE) and
                             (pool.kinds[usize.from(base_n)] == ast.NODE_IDENT_EXPR) and
                             (native_common.node_tk(sr, base_n) == sema.TGT_LOCAL) and
-                            (usize.from(native_common.node_tgt(sr, base_n)) < Vec.len(ro_param_slice)) and
-                            (ro_param_slice[usize.from(native_common.node_tgt(sr, base_n))] != 0u8)
+                            (usize.from(native_common.node_tgt(sr, base_n)) < Vec.len(sc.ro_param_slice)) and
+                            (sc.ro_param_slice[usize.from(native_common.node_tgt(sr, base_n))] != 0u8)
                         let base_is_ro_const = (base_n != ast.INVALID_NODE) and
                             ((pool.kinds[usize.from(base_n)] == ast.NODE_IDENT_EXPR) or
                                 (pool.kinds[usize.from(base_n)] == ast.NODE_FIELD_EXPR)) and
                             (native_common.node_tk(sr, base_n) == sema.TGT_CONST)
                         if base_is_ro_param or base_is_ro_const {
-                            kinds[li] = native_common.SROA_REF_VIEW
+                            sroa_mark_cand(inout sc, lid, native_common.SROA_REF_VIEW)
                         }
                     }
                 }
@@ -478,9 +517,9 @@ fn sroa_scan_block(
             let init_is_struct_local = (init != ast.INVALID_NODE) and
                 (pool.kinds[usize.from(init)] == ast.NODE_IDENT_EXPR) and
                 (native_common.node_tk(sr, init) == sema.TGT_LOCAL) and
-                (kinds[usize.from(native_common.node_tgt(sr, init))] == native_common.SROA_STRUCT)
+                (sc.local_kind[usize.from(native_common.node_tgt(sr, init))] == native_common.SROA_STRUCT)
             if !init_is_struct_local {
-                sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, init, inout kinds)
+                sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, init, inout sc)
             }
         } else if k == ast.NODE_VAR_STMT {
             let lid = native_common.node_tgt(sr, st)
@@ -488,18 +527,18 @@ fn sroa_scan_block(
             let vty = native_common.unwrap_distinct(sr.types, sema.local_at(sr, li).ty)
             if (!sema.local_at(sr, li).is_passed_by_ptr) and (!sema.local_at(sr, li).is_inout_param) {
                 if native_common.is_slice_sroa_type(sr.types, vty) {
-                    kinds[li] = native_common.SROA_SLICE
+                    sroa_mark_cand(inout sc, lid, native_common.SROA_SLICE)
                 } else if native_common.is_struct_sroa_type(sr.types, vty) {
-                    kinds[li] = native_common.SROA_STRUCT
+                    sroa_mark_cand(inout sc, lid, native_common.SROA_STRUCT)
                 }
             }
             let init = pool.b[si]
             let init_is_struct_local = (init != ast.INVALID_NODE) and
                 (pool.kinds[usize.from(init)] == ast.NODE_IDENT_EXPR) and
                 (native_common.node_tk(sr, init) == sema.TGT_LOCAL) and
-                (kinds[usize.from(native_common.node_tgt(sr, init))] == native_common.SROA_STRUCT)
+                (sc.local_kind[usize.from(native_common.node_tgt(sr, init))] == native_common.SROA_STRUCT)
             if !init_is_struct_local {
-                sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, init, inout kinds)
+                sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, init, inout sc)
             }
         } else if k == ast.NODE_ASSIGN_STMT {
             let lhs = pool.a[si]
@@ -511,26 +550,26 @@ fn sroa_scan_block(
             //   sroa_struct.field = expr
             //   sroa_slice[idx] = expr
             let lhs_is_sroa_local = (lk == ast.NODE_IDENT_EXPR) and (native_common.node_tk(sr, lhs) == sema.TGT_LOCAL) and
-                ((kinds[usize.from(native_common.node_tgt(sr, lhs))] == native_common.SROA_SLICE) or
-                    (kinds[usize.from(native_common.node_tgt(sr, lhs))] == native_common.SROA_STRUCT))
+                ((sc.local_kind[usize.from(native_common.node_tgt(sr, lhs))] == native_common.SROA_SLICE) or
+                    (sc.local_kind[usize.from(native_common.node_tgt(sr, lhs))] == native_common.SROA_STRUCT))
             let lhs_is_sroa_field = (lk == ast.NODE_FIELD_EXPR) and
                 (pool.a[usize.from(lhs)] != ast.INVALID_NODE) and
                 (pool.kinds[usize.from(pool.a[usize.from(lhs)])] == ast.NODE_IDENT_EXPR) and
                 (native_common.node_tk(sr, pool.a[usize.from(lhs)]) == sema.TGT_LOCAL) and
-                (kinds[usize.from(native_common.node_tgt(sr, pool.a[usize.from(lhs)]))] == native_common.SROA_STRUCT)
+                (sc.local_kind[usize.from(native_common.node_tgt(sr, pool.a[usize.from(lhs)]))] == native_common.SROA_STRUCT)
             let rhs_is_sroa_struct = (rhs != ast.INVALID_NODE) and
                 (pool.kinds[usize.from(rhs)] == ast.NODE_IDENT_EXPR) and
                 (native_common.node_tk(sr, rhs) == sema.TGT_LOCAL) and
-                (kinds[usize.from(native_common.node_tgt(sr, rhs))] == native_common.SROA_STRUCT)
+                (sc.local_kind[usize.from(native_common.node_tgt(sr, rhs))] == native_common.SROA_STRUCT)
             if (!lhs_is_sroa_local) and (!lhs_is_sroa_field) {
-                sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, lhs, inout kinds)
+                sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, lhs, inout sc)
             }
             if !rhs_is_sroa_struct {
-                sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, rhs, inout kinds)
+                sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, rhs, inout sc)
             }
         } else if k == ast.NODE_FOR_STMT {
-            sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.b[si], inout kinds)
-            sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.c[si], inout kinds)
+            sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, pool.b[si], inout sc)
+            sroa_scan_block(pool, sr, inline_cands, inline_plan, cur_fn, pool.c[si], inout sc)
         } else if k == ast.NODE_WITH_STMT {
             let bs = pool.a[si]
             let bc = pool.b[si]
@@ -540,43 +579,58 @@ fn sroa_scan_block(
                     let btk = native_common.node_tk(sr, bind)
                     let vn = pool.a[usize.from(bind)]
                     if (btk == sema.TGT_WITH_ALLOC_BIND) or (native_common.node_tgt(sr, bind) == sema.CAP_SCRATCH) {
-                        sroa_disqualify_all_locals_in_expr(pool, sr, vn, inout kinds)
+                        sroa_disqualify_all_locals_in_expr(pool, sr, vn, inout sc)
                     } else {
-                        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, vn, inout kinds)
+                        sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, vn, inout sc)
                     }
                 }
             }
-            sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.c[si], inout kinds)
+            sroa_scan_block(pool, sr, inline_cands, inline_plan, cur_fn, pool.c[si], inout sc)
         } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or
             (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) {
-            sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[si], inout kinds)
+            sroa_scan_expr(pool, sr, inline_cands, inline_plan, cur_fn, pool.a[si], inout sc)
         } else if (k == ast.NODE_SCOPE_STMT) or (k == ast.NODE_WEAK_STMT) {
-            sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[si], inout kinds)
-            sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.b[si], inout kinds)
+            sroa_scan_block(pool, sr, inline_cands, inline_plan, cur_fn, pool.a[si], inout sc)
+            sroa_scan_block(pool, sr, inline_cands, inline_plan, cur_fn, pool.b[si], inout sc)
         } else if k == ast.NODE_CONTINUE_STMT {
             // No subexpressions.
         } else if k == ast.NODE_BLOCK {
-            sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, st, inout kinds)
+            sroa_scan_block(pool, sr, inline_cands, inline_plan, cur_fn, st, inout sc)
         } else {
-            sroa_disqualify_structs_and_views(inout kinds)
+            sroa_disqualify_structs_and_views(inout sc)
         }
     }
 }
 
-// Identifies non-escaping slice locals ({ptr, len}), small flat scalar structs (<= 4 fields),
-// and immutable aggregate element references eligible for SROA.
-pub fn analyze_function_sroa(
+// Reuses persistent scratch tables across functions so SROA work scales with function size, not total locals.
+pub fn analyze_function_sroa_into(
+    inout sc: SroaScratch,
     in pool: ast.AstPool,
     in sr: sema.SemaResult,
     in inline_cands: Vec[u8],
     in inline_plan: native_inline.CallerInlinePlan,
     fidx: usize,
-) -> SroaAnalysis needs Alloc {
+) -> u32 needs Alloc {
     let local_count = sema.local_count(sr)
-    var kinds = Vec.[u8].with_capacity(local_count)
-    Vec.resize(inout kinds, local_count, native_common.SROA_NONE)
-    var ro_param_slice = Vec.[u8].with_capacity(local_count)
-    Vec.resize(inout ro_param_slice, local_count, 0u8)
+    if Vec.len(sc.local_kind) < local_count {
+        Vec.resize(inout sc.local_kind, local_count, native_common.SROA_NONE)
+        Vec.resize(inout sc.ro_param_slice, local_count, 0u8)
+        Vec.resize(inout sc.field_count, local_count, 0u8)
+        Vec.resize(inout sc.virtual_base, local_count, 0u32)
+    }
+    let prev_cn = Vec.len(sc.cand_lids)
+    for ci in 0usize..prev_cn {
+        let li = usize.from(sc.cand_lids[ci])
+        sc.local_kind[li] = native_common.SROA_NONE
+        sc.field_count[li] = 0u8
+        sc.virtual_base[li] = 0u32
+    }
+    let prev_rn = Vec.len(sc.ro_lids)
+    for ri in 0usize..prev_rn {
+        sc.ro_param_slice[usize.from(sc.ro_lids[ri])] = 0u8
+    }
+    Vec.clear(inout sc.cand_lids)
+    Vec.clear(inout sc.ro_lids)
 
     // Seed eligible by-value slice and small flat struct parameters.
     // Skip parameter SROA for @tailcall functions because TCO overwrites parameter slots directly.
@@ -589,13 +643,16 @@ pub fn analyze_function_sroa(
             let pty = native_common.unwrap_distinct(sr.types, param.ty)
             let by_ptr = types.is_param_passed_by_ptr(sr.types, pty, param.mode)
             if (!sema.local_at(sr, li).is_mut) and (!sema.local_at(sr, li).is_inout_param) and is_readonly_view_slice_ty(sr.types, pty) {
-                ro_param_slice[li] = 1u8
+                if sc.ro_param_slice[li] == 0u8 {
+                    sc.ro_param_slice[li] = 1u8
+                    Vec.push(inout sc.ro_lids, lid)
+                }
             }
             if !by_ptr {
                 if native_common.is_slice_sroa_type(sr.types, pty) {
-                    kinds[li] = native_common.SROA_SLICE
+                    sroa_mark_cand(inout sc, lid, native_common.SROA_SLICE)
                 } else if native_common.is_struct_sroa_type(sr.types, pty) {
-                    kinds[li] = native_common.SROA_STRUCT
+                    sroa_mark_cand(inout sc, lid, native_common.SROA_STRUCT)
                 }
             }
         }
@@ -604,43 +661,79 @@ pub fn analyze_function_sroa(
     let decl = sr.fns[fidx].decl_node
     let body = pool.extra[usize.from(decl)]
     for ri in 0usize..Vec.len(sr.fns[fidx].requires_exprs) {
-        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, fidx, sr.fns[fidx].requires_exprs[ri], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, fidx, sr.fns[fidx].requires_exprs[ri], inout sc)
     }
-    sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, fidx, body, inout kinds)
+    sroa_scan_block(pool, sr, inline_cands, inline_plan, fidx, body, inout sc)
     for ei in 0usize..Vec.len(sr.fns[fidx].ensures_exprs) {
-        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, fidx, sr.fns[fidx].ensures_exprs[ei], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, fidx, sr.fns[fidx].ensures_exprs[ei], inout sc)
     }
 
-    var fcounts = Vec.[u8].with_capacity(local_count)
-    Vec.resize(inout fcounts, local_count, 0u8)
-    var vbase = Vec.[u32].with_capacity(local_count)
-    Vec.resize(inout vbase, local_count, 0u32)
-    var next_v: u32 = u32.trunc(local_count)
+    // Sort candidate lids ascending to match deterministic 0..local_count virtual-id assignment.
+    let cn = Vec.len(sc.cand_lids)
+    for i in 1usize..cn {
+        let key = sc.cand_lids[i]
+        var j = i
+        loop {
+            if j == 0usize { break }
+            if sc.cand_lids[j - 1usize] <= key { break }
+            sc.cand_lids[j] = sc.cand_lids[j - 1usize]
+            j = j - 1usize
+        }
+        sc.cand_lids[j] = key
+    }
 
-    for li in 0usize..local_count {
-        let k = kinds[li]
+    var next_v: u32 = u32.trunc(local_count)
+    var prev_lid: u32 = 0u32
+    for ci in 0usize..cn {
+        let lid = sc.cand_lids[ci]
+        if lid == prev_lid { continue }
+        prev_lid = lid
+        let li = usize.from(lid)
+        let k = sc.local_kind[li]
         if k == native_common.SROA_SLICE {
-            fcounts[li] = 2u8
-            vbase[li] = next_v
+            sc.field_count[li] = 2u8
+            sc.virtual_base[li] = next_v
             next_v = next_v + 2u32
         } else if k == native_common.SROA_STRUCT {
             let u = native_common.unwrap_distinct(sr.types, sema.local_at(sr, li).ty)
             let sp = usize.from(types.payload_of(sr.types, u))
             let fn_n = u8.trunc(Vec.len(sr.types.structs[sp].fields))
-            fcounts[li] = fn_n
-            vbase[li] = next_v
+            sc.field_count[li] = fn_n
+            sc.virtual_base[li] = next_v
             next_v = next_v + u32.from(fn_n)
         } else if k == native_common.SROA_REF_VIEW {
-            fcounts[li] = 1u8
-            vbase[li] = next_v
+            sc.field_count[li] = 1u8
+            sc.virtual_base[li] = next_v
             next_v = next_v + 1u32
         }
     }
 
+    sc.total_virtuals = next_v - u32.trunc(local_count)
+    sc.total_virtuals
+}
+
+// Identifies non-escaping slice locals ({ptr, len}), small flat scalar structs (<= 4 fields),
+// and immutable aggregate element references eligible for SROA.
+pub fn analyze_function_sroa(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in inline_cands: Vec[u8],
+    in inline_plan: native_inline.CallerInlinePlan,
+    fidx: usize,
+) -> SroaAnalysis needs Alloc {
+    let local_count = sema.local_count(sr)
+    var sc = new_sroa_scratch(local_count)
+    let total_v = analyze_function_sroa_into(inout sc, pool, sr, inline_cands, inline_plan, fidx)
+    var kinds = Vec.[u8].with_capacity(local_count)
+    Vec.extend_from_slice(inout kinds, Vec.as_slice(sc.local_kind))
+    var fcounts = Vec.[u8].with_capacity(local_count)
+    Vec.extend_from_slice(inout fcounts, Vec.as_slice(sc.field_count))
+    var vbase = Vec.[u32].with_capacity(local_count)
+    Vec.extend_from_slice(inout vbase, Vec.as_slice(sc.virtual_base))
     SroaAnalysis.{
         local_kind: move kinds,
         field_count: move fcounts,
         virtual_base: move vbase,
-        total_virtuals: next_v - u32.trunc(local_count),
+        total_virtuals: total_v,
     }
 }

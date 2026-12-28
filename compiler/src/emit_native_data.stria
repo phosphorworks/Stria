@@ -358,232 +358,366 @@ pub fn emit_drop_promoted_at_slot(
     emit_drop_at_slot(inout em, sr, ty, base_slot)
 }
 
-pub fn emit_drop_at_slot(inout em: emit_native_model.NativeEmitter, in sr: sema.SemaResult, ty: u32, base_slot: i32) needs Alloc {
-    let rt = em.rt
-    if !types.needs_drop(sr.types, ty) { return }
-    rvsdg_native.gvn_invalidate_caller_saved_regs(inout em.gvn)
-    rvsdg_native.gvn_bump_mem_epoch(inout em.gvn)
+// Returns the label of the drop helper for `ty`, queuing a type-indexed helper when needed.
+pub fn get_or_queue_drop_fn(inout em: emit_native_model.NativeEmitter, in sr: sema.SemaResult, ty: u32) -> u32 needs Alloc {
     let u = emit_native_model.unwrap_distinct(sr.types, ty)
     let k = types.kind_of(sr.types, u)
     if (k == types.TK_STRING) or (k == types.TK_BUMP_ARENA) {
-        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, base_slot)
-        emit_native_model.call_label_preserving_xmm(inout em, rt.drop_buf)
-        return
+        return em.rt.drop_buf
     }
     if k == types.TK_VEC {
         let elem_ty = sr.types.vecs[usize.from(types.payload_of(sr.types, u))]
-        if types.needs_drop(sr.types, elem_ty) {
-            let esz = emit_native_model.type_size(sr.types, elem_ty)
-            let idx_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
-            let tmp_slot = emit_native_model.alloc_slot(inout em, esz, emit_native_model.type_align(sr.types, elem_ty))
-            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
-            x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, x86_64.RAX)
-            let lp = x86_64.new_label(inout em.cb)
-            let dn = x86_64.new_label(inout em.cb)
-            x86_64.bind_label(inout em.cb, lp)
-            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
-            x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, base_slot + 8) // len
-            x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
-            x86_64.jcc_label(inout em.cb, x86_64.CC_AE, dn)
-            x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(esz))
-            x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, base_slot) // data
-            x86_64.add_rr64(inout em.cb, x86_64.RSI, x86_64.RAX)
-            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, tmp_slot)
-            emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, esz)
-            emit_drop_at_slot(inout em, sr, elem_ty, tmp_slot)
-            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
-            x86_64.add_ri64(inout em.cb, x86_64.RAX, 1)
-            x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, x86_64.RAX)
-            x86_64.jmp_label(inout em.cb, lp)
-            x86_64.bind_label(inout em.cb, dn)
+        if !types.needs_drop(sr.types, elem_ty) {
+            return em.rt.drop_buf
         }
-        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, base_slot)
-        emit_native_model.call_label_preserving_xmm(inout em, rt.drop_buf)
-        return
-    }
-    if k == types.TK_TABLE {
-        let tp = usize.from(types.payload_of(sr.types, u))
-        let cn = Vec.len(sr.types.tables[tp].cols)
-        var any_drop = false
-        for ci in 0usize..cn {
-            if types.needs_drop(sr.types, sr.types.tables[tp].cols[ci].ty) {
-                any_drop = true
-            }
-        }
-        if any_drop {
-            let idx_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
-            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
-            x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, x86_64.RAX)
-            let lp = x86_64.new_label(inout em.cb)
-            let sk = x86_64.new_label(inout em.cb)
-            let dn = x86_64.new_label(inout em.cb)
-            x86_64.bind_label(inout em.cb, lp)
-            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
-            x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, base_slot) // len
-            x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
-            x86_64.jcc_label(inout em.cb, x86_64.CC_AE, dn)
-            x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, base_slot + 40) // _alive
-            x86_64.test_rr64(inout em.cb, x86_64.RDX, x86_64.RDX)
-            x86_64.jcc_label(inout em.cb, x86_64.CC_E, sk)
-            x86_64.movzx_r64_m8_sib(inout em.cb, x86_64.R8, x86_64.RDX, x86_64.RAX, 1u8, 0)
-            x86_64.test_rr32(inout em.cb, x86_64.R8, x86_64.R8)
-            x86_64.jcc_label(inout em.cb, x86_64.CC_E, sk)
-            for ci in 0usize..cn {
-                let cty = sr.types.tables[tp].cols[ci].ty
-                if types.needs_drop(sr.types, cty) {
-                    let csz = emit_native_model.type_size(sr.types, cty)
-                    let tmp_slot = emit_native_model.alloc_slot(inout em, csz, emit_native_model.type_align(sr.types, cty))
-                    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
-                    if csz != 1u64 { x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(csz)) }
-                    x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, base_slot + 72 + i32.trunc(ci * 8usize))
-                    x86_64.add_rr64(inout em.cb, x86_64.RSI, x86_64.RAX)
-                    x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, tmp_slot)
-                    emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, csz)
-                    emit_drop_at_slot(inout em, sr, cty, tmp_slot)
-                }
-            }
-            x86_64.bind_label(inout em.cb, sk)
-            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
-            x86_64.add_ri64(inout em.cb, x86_64.RAX, 1)
-            x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, x86_64.RAX)
-            x86_64.jmp_label(inout em.cb, lp)
-            x86_64.bind_label(inout em.cb, dn)
-        }
-        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, base_slot + 32)
-        emit_native_model.call_label_preserving_xmm(inout em, rt.free)
-        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, base_slot + 40)
-        emit_native_model.call_label_preserving_xmm(inout em, rt.free)
-        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, base_slot + 48)
-        emit_native_model.call_label_preserving_xmm(inout em, rt.free)
-        for ci in 0usize..cn {
-            x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, base_slot + 72 + i32.trunc(ci * 8usize))
-            emit_native_model.call_label_preserving_xmm(inout em, rt.free)
-        }
-        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, base_slot)
-        emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, 72u64 + (u64.from(cn) * 8u64))
-        return
     }
     if k == types.TK_STRUCT {
         let p = usize.from(types.payload_of(sr.types, u))
         let sl = types.struct_layout_of(sr.types, u)
-        var i = Vec.len(sr.types.structs[p].fields)
-        loop {
-            if i == 0usize { break }
-            i = i - 1usize
-            let ft = sr.types.structs[p].fields[i].ty
-            if types.needs_drop(sr.types, ft) {
-                emit_drop_at_slot(inout em, sr, ft, base_slot + i32.trunc(sl.fields[i].byte_offset))
+        if sl.valid and (!sr.types.structs[p].is_union) {
+            var drop_cnt: usize = 0usize
+            var single_ft: u32 = types.TY_UNIT
+            var single_off: u64 = 0u64
+            for fi in 0usize..Vec.len(sr.types.structs[p].fields) {
+                let ft = sr.types.structs[p].fields[fi].ty
+                if types.needs_drop(sr.types, ft) {
+                    drop_cnt = drop_cnt + 1usize
+                    single_ft = ft
+                    single_off = sl.fields[fi].byte_offset
+                }
+            }
+            if (drop_cnt == 1usize) and (single_off == 0u64) {
+                return get_or_queue_drop_fn(inout em, sr, single_ft)
             }
         }
-        return
     }
     if k == types.TK_TUPLE {
         let p = usize.from(types.payload_of(sr.types, u))
-        var i = Vec.len(sr.types.tuples[p].elems)
-        loop {
-            if i == 0usize { break }
-            i = i - 1usize
-            let et = sr.types.tuples[p].elems[i]
+        var drop_cnt: usize = 0usize
+        var single_et: u32 = types.TY_UNIT
+        var single_off: u64 = 0u64
+        for ei in 0usize..Vec.len(sr.types.tuples[p].elems) {
+            let et = sr.types.tuples[p].elems[ei]
             if types.needs_drop(sr.types, et) {
-                let off = emit_native_model.tuple_elem_offset(sr.types, u, i)
-                emit_drop_at_slot(inout em, sr, et, base_slot + i32.trunc(off))
+                drop_cnt = drop_cnt + 1usize
+                single_et = et
+                single_off = emit_native_model.tuple_elem_offset(sr.types, u, ei)
             }
         }
-        return
-    }
-    if k == types.TK_OPTION {
-        let inner = sr.types.options[usize.from(types.payload_of(sr.types, u))]
-        if types.needs_drop(sr.types, inner) {
-            let skip = x86_64.new_label(inout em.cb)
-            x86_64.cmp_m8_i8(inout em.cb, x86_64.RBP, base_slot, 0u8)
-            x86_64.jcc_label(inout em.cb, x86_64.CC_E, skip)
-            let poff = emit_native_model.option_payload_offset(sr.types, u)
-            emit_drop_at_slot(inout em, sr, inner, base_slot + i32.trunc(poff))
-            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
-            x86_64.mov_mr8(inout em.cb, x86_64.RBP, base_slot, x86_64.RAX)
-            x86_64.bind_label(inout em.cb, skip)
+        if (drop_cnt == 1usize) and (single_off == 0u64) {
+            return get_or_queue_drop_fn(inout em, sr, single_et)
         }
-        return
     }
-    if k == types.TK_ENUM {
-        let ep = usize.from(types.payload_of(sr.types, u))
-        let vn = Vec.len(sr.types.enums[ep].variants)
-        let done = x86_64.new_label(inout em.cb)
-        for vi in 0usize..vn {
-            let pn = Vec.len(sr.types.enums[ep].variants[vi].payloads)
+    let ui = usize.from(u)
+    if ui >= Vec.len(em.drop_fn_labels) {
+        Vec.resize(inout em.drop_fn_labels, ui + 1usize, x86_64.INVALID_POS)
+    }
+    if em.drop_fn_labels[ui] == x86_64.INVALID_POS {
+        let lbl = x86_64.new_label(inout em.cb)
+        em.drop_fn_labels[ui] = lbl
+        Vec.push(inout em.drop_fn_worklist, u)
+    }
+    em.drop_fn_labels[ui]
+}
+
+fn emit_call_drop_from_rbx(inout em: emit_native_model.NativeEmitter, in sr: sema.SemaResult, ty: u32, off: u64) needs Alloc {
+    let lbl = get_or_queue_drop_fn(inout em, sr, ty)
+    if off == 0u64 {
+        x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RBX)
+    } else if off <= 2147483647u64 {
+        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBX, i32.trunc(off))
+    } else {
+        x86_64.mov_ri64(inout em.cb, x86_64.RAX, off)
+        x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RBX)
+        x86_64.add_rr64(inout em.cb, x86_64.RDI, x86_64.RAX)
+    }
+    x86_64.call_label(inout em.cb, lbl)
+}
+
+pub fn emit_drop_at_slot(inout em: emit_native_model.NativeEmitter, in sr: sema.SemaResult, ty: u32, base_slot: i32) needs Alloc {
+    if !types.needs_drop(sr.types, ty) { return }
+    rvsdg_native.gvn_invalidate_caller_saved_regs(inout em.gvn)
+    rvsdg_native.gvn_bump_mem_epoch(inout em.gvn)
+    let lbl = get_or_queue_drop_fn(inout em, sr, ty)
+    x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, base_slot)
+    emit_native_model.call_label_preserving_xmm(inout em, lbl)
+}
+
+// Emits one outlined SysV ABI drop helper per referenced composite droppable type (ptr in RDI).
+pub fn emit_all_drop_glue_fns(inout em: emit_native_model.NativeEmitter, in sr: sema.SemaResult) needs Alloc {
+    let rt = em.rt
+    Vec.clear(inout em.cur_call_saved_xmm_regs)
+    Vec.clear(inout em.cur_call_saved_xmm_slots)
+    var wi: usize = 0usize
+    loop {
+        if wi >= Vec.len(em.drop_fn_worklist) { break }
+        let u = em.drop_fn_worklist[wi]
+        wi = wi + 1usize
+        let lbl = em.drop_fn_labels[usize.from(u)]
+        x86_64.align_code(inout em.cb, 16u32)
+        x86_64.bind_label(inout em.cb, lbl)
+        let k = types.kind_of(sr.types, u)
+        if k == types.TK_VEC {
+            let elem_ty = sr.types.vecs[usize.from(types.payload_of(sr.types, u))]
+            let esz = emit_native_model.type_size(sr.types, elem_ty)
+            let elbl = get_or_queue_drop_fn(inout em, sr, elem_ty)
+            x86_64.push_r(inout em.cb, x86_64.RBX)
+            x86_64.push_r(inout em.cb, x86_64.R12)
+            x86_64.push_r(inout em.cb, x86_64.R13)
+            x86_64.mov_rr64(inout em.cb, x86_64.RBX, x86_64.RDI)
+            x86_64.mov_rm64(inout em.cb, x86_64.R13, x86_64.RBX, 8)
+            let free_buf = x86_64.new_label(inout em.cb)
+            x86_64.test_rr64(inout em.cb, x86_64.R13, x86_64.R13)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, free_buf)
+            x86_64.mov_rm64(inout em.cb, x86_64.R12, x86_64.RBX, 0)
+            x86_64.test_rr64(inout em.cb, x86_64.R12, x86_64.R12)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, free_buf)
+            let lp = x86_64.new_label(inout em.cb)
+            x86_64.bind_label(inout em.cb, lp)
+            x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.R12)
+            x86_64.call_label(inout em.cb, elbl)
+            if esz <= 2147483647u64 {
+                if esz != 0u64 {
+                    x86_64.add_ri64(inout em.cb, x86_64.R12, i32.trunc(esz))
+                }
+            } else {
+                x86_64.mov_ri64(inout em.cb, x86_64.RAX, esz)
+                x86_64.add_rr64(inout em.cb, x86_64.R12, x86_64.RAX)
+            }
+            x86_64.sub_ri64(inout em.cb, x86_64.R13, 1)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_NE, lp)
+            x86_64.bind_label(inout em.cb, free_buf)
+            x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RBX)
+            x86_64.pop_r(inout em.cb, x86_64.R13)
+            x86_64.pop_r(inout em.cb, x86_64.R12)
+            x86_64.pop_r(inout em.cb, x86_64.RBX)
+            x86_64.jmp_label(inout em.cb, rt.drop_buf)
+            continue
+        }
+        if k == types.TK_TABLE {
+            let tp = usize.from(types.payload_of(sr.types, u))
+            let cn = Vec.len(sr.types.tables[tp].cols)
             var any_drop = false
-            for pi in 0usize..pn {
-                if types.needs_drop(sr.types, sr.types.enums[ep].variants[vi].payloads[pi]) {
+            for ci in 0usize..cn {
+                if types.needs_drop(sr.types, sr.types.tables[tp].cols[ci].ty) {
                     any_drop = true
                 }
             }
-            if !any_drop { continue }
-            let next_v = x86_64.new_label(inout em.cb)
-            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, base_slot)
-            x86_64.cmp_ri32(inout em.cb, x86_64.RAX, i32.trunc(vi))
-            x86_64.jcc_label(inout em.cb, x86_64.CC_NE, next_v)
-            var pi = pn
+            x86_64.push_r(inout em.cb, x86_64.RBX)
+            x86_64.push_r(inout em.cb, x86_64.R12)
+            x86_64.push_r(inout em.cb, x86_64.R13)
+            x86_64.mov_rr64(inout em.cb, x86_64.RBX, x86_64.RDI)
+            if any_drop {
+                x86_64.xor_rr32(inout em.cb, x86_64.R12, x86_64.R12)
+                x86_64.mov_rm64(inout em.cb, x86_64.R13, x86_64.RBX, 0)
+                let lp = x86_64.new_label(inout em.cb)
+                let sk = x86_64.new_label(inout em.cb)
+                let dn = x86_64.new_label(inout em.cb)
+                x86_64.bind_label(inout em.cb, lp)
+                x86_64.cmp_rr64(inout em.cb, x86_64.R12, x86_64.R13)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_AE, dn)
+                x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RBX, 40)
+                x86_64.test_rr64(inout em.cb, x86_64.RDX, x86_64.RDX)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_E, sk)
+                x86_64.movzx_r64_m8_sib(inout em.cb, x86_64.R8, x86_64.RDX, x86_64.R12, 1u8, 0)
+                x86_64.test_rr32(inout em.cb, x86_64.R8, x86_64.R8)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_E, sk)
+                for ci in 0usize..cn {
+                    let cty = sr.types.tables[tp].cols[ci].ty
+                    if types.needs_drop(sr.types, cty) {
+                        let csz = emit_native_model.type_size(sr.types, cty)
+                        let clbl = get_or_queue_drop_fn(inout em, sr, cty)
+                        x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.R12)
+                        if csz != 1u64 {
+                            if csz <= 2147483647u64 {
+                                x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(csz))
+                            } else {
+                                x86_64.mov_ri64(inout em.cb, x86_64.RCX, csz)
+                                x86_64.imul_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+                            }
+                        }
+                        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBX, 72 + i32.trunc(ci * 8usize))
+                        x86_64.add_rr64(inout em.cb, x86_64.RDI, x86_64.RAX)
+                        x86_64.call_label(inout em.cb, clbl)
+                    }
+                }
+                x86_64.bind_label(inout em.cb, sk)
+                x86_64.add_ri64(inout em.cb, x86_64.R12, 1)
+                x86_64.jmp_label(inout em.cb, lp)
+                x86_64.bind_label(inout em.cb, dn)
+            }
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBX, 32)
+            x86_64.call_label(inout em.cb, rt.free)
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBX, 40)
+            x86_64.call_label(inout em.cb, rt.free)
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBX, 48)
+            x86_64.call_label(inout em.cb, rt.free)
+            for ci in 0usize..cn {
+                x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBX, 72 + i32.trunc(ci * 8usize))
+                x86_64.call_label(inout em.cb, rt.free)
+            }
+            x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RBX)
+            emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, 72u64 + (u64.from(cn) * 8u64))
+            x86_64.pop_r(inout em.cb, x86_64.R13)
+            x86_64.pop_r(inout em.cb, x86_64.R12)
+            x86_64.pop_r(inout em.cb, x86_64.RBX)
+            x86_64.ret(inout em.cb)
+            continue
+        }
+        if k == types.TK_STRUCT {
+            let p = usize.from(types.payload_of(sr.types, u))
+            let sl = types.struct_layout_of(sr.types, u)
+            if sl.valid and (!sr.types.structs[p].is_union) {
+                x86_64.push_r(inout em.cb, x86_64.RBX)
+                x86_64.mov_rr64(inout em.cb, x86_64.RBX, x86_64.RDI)
+                var i = Vec.len(sr.types.structs[p].fields)
+                loop {
+                    if i == 0usize { break }
+                    i = i - 1usize
+                    let ft = sr.types.structs[p].fields[i].ty
+                    if types.needs_drop(sr.types, ft) {
+                        emit_call_drop_from_rbx(inout em, sr, ft, sl.fields[i].byte_offset)
+                    }
+                }
+                x86_64.pop_r(inout em.cb, x86_64.RBX)
+            }
+            x86_64.ret(inout em.cb)
+            continue
+        }
+        if k == types.TK_TUPLE {
+            let p = usize.from(types.payload_of(sr.types, u))
+            x86_64.push_r(inout em.cb, x86_64.RBX)
+            x86_64.mov_rr64(inout em.cb, x86_64.RBX, x86_64.RDI)
+            var i = Vec.len(sr.types.tuples[p].elems)
             loop {
-                if pi == 0usize { break }
-                pi = pi - 1usize
-                let pt = sr.types.enums[ep].variants[vi].payloads[pi]
-                if types.needs_drop(sr.types, pt) {
-                    let poff = emit_native_model.enum_variant_payload_offset(sr.types, u, vi, pi)
-                    emit_drop_at_slot(inout em, sr, pt, base_slot + i32.trunc(poff))
+                if i == 0usize { break }
+                i = i - 1usize
+                let et = sr.types.tuples[p].elems[i]
+                if types.needs_drop(sr.types, et) {
+                    let off = emit_native_model.tuple_elem_offset(sr.types, u, i)
+                    emit_call_drop_from_rbx(inout em, sr, et, off)
                 }
             }
-            x86_64.jmp_label(inout em.cb, done)
-            x86_64.bind_label(inout em.cb, next_v)
+            x86_64.pop_r(inout em.cb, x86_64.RBX)
+            x86_64.ret(inout em.cb)
+            continue
         }
-        x86_64.bind_label(inout em.cb, done)
-        return
-    }
-    if k == types.TK_ERROR_UNION {
-        let ep = usize.from(types.payload_of(sr.types, u))
-        let vn = Vec.len(sr.types.error_unions[ep].variants)
-        let poff = emit_native_model.error_union_payload_offset(sr.types, u)
-        let done = x86_64.new_label(inout em.cb)
-        for vi in 0usize..vn {
-            let vt = sr.types.error_unions[ep].variants[vi]
-            if !types.needs_drop(sr.types, vt) { continue }
-            let next_v = x86_64.new_label(inout em.cb)
-            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, base_slot)
-            x86_64.cmp_ri32(inout em.cb, x86_64.RAX, i32.trunc(vi))
-            x86_64.jcc_label(inout em.cb, x86_64.CC_NE, next_v)
-            emit_drop_at_slot(inout em, sr, vt, base_slot + i32.trunc(poff))
-            x86_64.jmp_label(inout em.cb, done)
-            x86_64.bind_label(inout em.cb, next_v)
+        if k == types.TK_OPTION {
+            let inner = sr.types.options[usize.from(types.payload_of(sr.types, u))]
+            let skip = x86_64.new_label(inout em.cb)
+            x86_64.cmp_m8_i8(inout em.cb, x86_64.RDI, 0, 0u8)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, skip)
+            x86_64.push_r(inout em.cb, x86_64.RBX)
+            x86_64.mov_rr64(inout em.cb, x86_64.RBX, x86_64.RDI)
+            let poff = emit_native_model.option_payload_offset(sr.types, u)
+            emit_call_drop_from_rbx(inout em, sr, inner, poff)
+            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.mov_mr8(inout em.cb, x86_64.RBX, 0, x86_64.RAX)
+            x86_64.pop_r(inout em.cb, x86_64.RBX)
+            x86_64.bind_label(inout em.cb, skip)
+            x86_64.ret(inout em.cb)
+            continue
         }
-        x86_64.bind_label(inout em.cb, done)
-        return
-    }
-    if k == types.TK_ARRAY {
-        let ap = usize.from(types.payload_of(sr.types, u))
-        let elem_ty = sr.types.arrays[ap].elem
-        let arr_len = sr.types.arrays[ap].length
-        if types.needs_drop(sr.types, elem_ty) and (arr_len > 0u64) {
-            let esz = emit_native_model.type_size(sr.types, elem_ty)
-            let idx_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
-            let tmp_slot = emit_native_model.alloc_slot(inout em, esz, emit_native_model.type_align(sr.types, elem_ty))
-            x86_64.mov_ri64(inout em.cb, x86_64.RAX, arr_len)
-            x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, x86_64.RAX)
-            let lp = x86_64.new_label(inout em.cb)
-            let dn = x86_64.new_label(inout em.cb)
-            x86_64.bind_label(inout em.cb, lp)
-            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
-            x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
-            x86_64.jcc_label(inout em.cb, x86_64.CC_E, dn)
-            x86_64.sub_ri64(inout em.cb, x86_64.RAX, 1)
-            x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, x86_64.RAX)
-            x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(esz))
-            x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, base_slot)
-            x86_64.add_rr64(inout em.cb, x86_64.RSI, x86_64.RAX)
-            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, tmp_slot)
-            emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, esz)
-            emit_drop_at_slot(inout em, sr, elem_ty, tmp_slot)
-            x86_64.jmp_label(inout em.cb, lp)
-            x86_64.bind_label(inout em.cb, dn)
+        if k == types.TK_ENUM {
+            let ep = usize.from(types.payload_of(sr.types, u))
+            let vn = Vec.len(sr.types.enums[ep].variants)
+            x86_64.push_r(inout em.cb, x86_64.RBX)
+            x86_64.mov_rr64(inout em.cb, x86_64.RBX, x86_64.RDI)
+            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBX, 0)
+            let done = x86_64.new_label(inout em.cb)
+            for vi in 0usize..vn {
+                let pn = Vec.len(sr.types.enums[ep].variants[vi].payloads)
+                var any_drop = false
+                for pi in 0usize..pn {
+                    if types.needs_drop(sr.types, sr.types.enums[ep].variants[vi].payloads[pi]) {
+                        any_drop = true
+                    }
+                }
+                if !any_drop { continue }
+                let next_v = x86_64.new_label(inout em.cb)
+                x86_64.cmp_ri32(inout em.cb, x86_64.RAX, i32.trunc(vi))
+                x86_64.jcc_label(inout em.cb, x86_64.CC_NE, next_v)
+                var pi = pn
+                loop {
+                    if pi == 0usize { break }
+                    pi = pi - 1usize
+                    let pt = sr.types.enums[ep].variants[vi].payloads[pi]
+                    if types.needs_drop(sr.types, pt) {
+                        let poff = emit_native_model.enum_variant_payload_offset(sr.types, u, vi, pi)
+                        emit_call_drop_from_rbx(inout em, sr, pt, poff)
+                    }
+                }
+                x86_64.jmp_label(inout em.cb, done)
+                x86_64.bind_label(inout em.cb, next_v)
+            }
+            x86_64.bind_label(inout em.cb, done)
+            x86_64.pop_r(inout em.cb, x86_64.RBX)
+            x86_64.ret(inout em.cb)
+            continue
         }
+        if k == types.TK_ERROR_UNION {
+            let ep = usize.from(types.payload_of(sr.types, u))
+            let vn = Vec.len(sr.types.error_unions[ep].variants)
+            let poff = emit_native_model.error_union_payload_offset(sr.types, u)
+            x86_64.push_r(inout em.cb, x86_64.RBX)
+            x86_64.mov_rr64(inout em.cb, x86_64.RBX, x86_64.RDI)
+            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBX, 0)
+            let done = x86_64.new_label(inout em.cb)
+            for vi in 0usize..vn {
+                let vt = sr.types.error_unions[ep].variants[vi]
+                if !types.needs_drop(sr.types, vt) { continue }
+                let next_v = x86_64.new_label(inout em.cb)
+                x86_64.cmp_ri32(inout em.cb, x86_64.RAX, i32.trunc(vi))
+                x86_64.jcc_label(inout em.cb, x86_64.CC_NE, next_v)
+                emit_call_drop_from_rbx(inout em, sr, vt, poff)
+                x86_64.jmp_label(inout em.cb, done)
+                x86_64.bind_label(inout em.cb, next_v)
+            }
+            x86_64.bind_label(inout em.cb, done)
+            x86_64.pop_r(inout em.cb, x86_64.RBX)
+            x86_64.ret(inout em.cb)
+            continue
+        }
+        if k == types.TK_ARRAY {
+            let ap = usize.from(types.payload_of(sr.types, u))
+            let elem_ty = sr.types.arrays[ap].elem
+            let arr_len = sr.types.arrays[ap].length
+            if types.needs_drop(sr.types, elem_ty) and (arr_len > 0u64) {
+                let esz = emit_native_model.type_size(sr.types, elem_ty)
+                let elbl = get_or_queue_drop_fn(inout em, sr, elem_ty)
+                x86_64.push_r(inout em.cb, x86_64.RBX)
+                x86_64.push_r(inout em.cb, x86_64.R12)
+                x86_64.push_r(inout em.cb, x86_64.R13)
+                x86_64.mov_rr64(inout em.cb, x86_64.RBX, x86_64.RDI)
+                x86_64.mov_ri64(inout em.cb, x86_64.R12, arr_len)
+                let lp = x86_64.new_label(inout em.cb)
+                let dn = x86_64.new_label(inout em.cb)
+                x86_64.bind_label(inout em.cb, lp)
+                x86_64.test_rr64(inout em.cb, x86_64.R12, x86_64.R12)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_E, dn)
+                x86_64.sub_ri64(inout em.cb, x86_64.R12, 1)
+                x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.R12)
+                if esz != 1u64 {
+                    if esz <= 2147483647u64 {
+                        x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(esz))
+                    } else {
+                        x86_64.mov_ri64(inout em.cb, x86_64.RCX, esz)
+                        x86_64.imul_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+                    }
+                }
+                x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RBX)
+                x86_64.add_rr64(inout em.cb, x86_64.RDI, x86_64.RAX)
+                x86_64.call_label(inout em.cb, elbl)
+                x86_64.jmp_label(inout em.cb, lp)
+                x86_64.bind_label(inout em.cb, dn)
+                x86_64.pop_r(inout em.cb, x86_64.R13)
+                x86_64.pop_r(inout em.cb, x86_64.R12)
+                x86_64.pop_r(inout em.cb, x86_64.RBX)
+            }
+            x86_64.ret(inout em.cb)
+            continue
+        }
+        x86_64.ret(inout em.cb)
     }
 }
 
