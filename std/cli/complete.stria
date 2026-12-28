@@ -4,6 +4,9 @@
 module std/cli/complete
 
 import std/cli/parser as parser
+import std/collections/str_map as smap
+import std/mem as mem
+import std/text/str as tstr
 
 fn push_byte(inout out: String, b: u8) needs Alloc {
     var one: [u8; 1] = [b]
@@ -38,6 +41,10 @@ fn is_safe_shell_word(s: Str) -> bool {
 
 fn flag_is_empty(in f: parser.FlagSpec) -> bool {
     (f.short_ch == 0u8) and (String.len(f.long_name) == 0usize)
+}
+
+fn flag_is_visible(in f: parser.FlagSpec) -> bool {
+    (!f.hidden) and (!flag_is_empty(in f))
 }
 
 fn sanitize_ident(name: Str) -> String needs Alloc {
@@ -141,6 +148,30 @@ fn push_zsh_short_opt_escaped(inout out: String, ch: u8) needs Alloc {
     push_zsh_opt_escaped(inout out, Slice.as_view(tok))
 }
 
+// Appends one possible_value word escaped for zsh _arguments :(...) eval.
+fn push_zsh_action_word(inout out: String, s: Str) needs Alloc {
+    let n = Slice.len(s)
+    if n == 0usize {
+        String.push_str(inout out, "\"\"")
+        return
+    }
+    for i in 0usize..n {
+        let b = s[i]
+        let safe = is_ident_byte(b) or (b == '-') or (b == '.') or (b == '/') or (b == '+') or (b == '@') or (b >= 0x80u8)
+        if safe {
+            push_byte(inout out, b)
+        } else if b == '\'' {
+            // Inside outer single quotes, \'\'' yields \' so zsh eval produces literal '.
+            String.push_str(inout out, "\\'\\''")
+        } else if is_control_byte(b) {
+            String.push_str(inout out, "\\ ")
+        } else {
+            push_byte(inout out, '\\')
+            push_byte(inout out, b)
+        }
+    }
+}
+
 // Appends text escaped for a single-quoted zsh _arguments description.
 fn push_zsh_desc_escaped(inout out: String, s: Str) needs Alloc {
     let n = Slice.len(s)
@@ -201,14 +232,75 @@ fn push_fish_word(inout out: String, s: Str) needs Alloc {
     String.push_str(inout out, "'")
 }
 
-fn spec_has_global_long(in s: parser.Spec, name: Str) -> bool {
-    let n = Vec.len(s.flags)
-    for i in 0usize..n {
-        if (!s.flags[i].has_subcmd) and (String.as_str(s.flags[i].long_name) == name) {
-            return true
+// Appends a single word as a fish -a argument, double-quoting unsafe words so fish does not evaluate them on Tab.
+fn push_fish_arg_word(inout out: String, w: Str) needs Alloc {
+    if is_safe_shell_word(w) {
+        push_fish_word(inout out, w)
+        return
+    }
+    var inner = String.with_capacity(Slice.len(w) + 4usize)
+    push_fish_word(inout inner, w)
+    push_fish_word(inout out, String.as_str(inner))
+}
+
+// Appends a list of candidate words as a fish -a argument, quoting unsafe words inside the inner string.
+fn push_fish_arg_list(inout out: String, in vals: Vec[String]) needs Alloc {
+    var inner = String.new()
+    let n = Vec.len(vals)
+    for k in 0usize..n {
+        if k > 0usize {
+            String.push_str(inout inner, " ")
+        }
+        let w = String.as_str(vals[k])
+        if is_safe_shell_word(w) {
+            String.push_str(inout inner, w)
+        } else {
+            push_fish_word(inout inner, w)
         }
     }
-    false
+    push_fish_word(inout out, String.as_str(inner))
+}
+
+// Appends text escaped for a PowerShell single-quoted string literal.
+fn push_ps_sq_escaped(inout out: String, s: Str) needs Alloc {
+    let n = Slice.len(s)
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        let b = s[i]
+        if b == '\'' {
+            String.push_str(inout out, "''")
+            i = i + 1usize
+        } else if (b == 0xE2u8) and (i + 2usize < n) and (s[i + 1usize] == 0x80u8) and (s[i + 2usize] >= 0x98u8) and (s[i + 2usize] <= 0x9Bu8) {
+            // Double Unicode smart single quotes (U+2018..U+201B) so PowerShell keeps them inside single quotes.
+            let q = s[i + 2usize]
+            push_byte(inout out, 0xE2u8)
+            push_byte(inout out, 0x80u8)
+            push_byte(inout out, q)
+            push_byte(inout out, 0xE2u8)
+            push_byte(inout out, 0x80u8)
+            push_byte(inout out, q)
+            i = i + 3usize
+        } else if is_control_byte(b) {
+            push_byte(inout out, ' ')
+            i = i + 1usize
+        } else {
+            push_byte(inout out, b)
+            i = i + 1usize
+        }
+    }
+}
+
+fn push_ps_string(inout out: String, s: Str) needs Alloc {
+    String.push_str(inout out, "'")
+    push_ps_sq_escaped(inout out, s)
+    String.push_str(inout out, "'")
+}
+
+fn spec_has_global_long(in s: parser.Spec, name: Str) -> bool {
+    smap.StrMap.contains(in s.global_long_index, name)
 }
 
 fn spec_has_global_short(in s: parser.Spec, ch: u8) -> bool {
@@ -221,8 +313,42 @@ fn spec_has_global_short(in s: parser.Spec, ch: u8) -> bool {
     false
 }
 
+fn subspec_has_short(in node: parser.SubSpec, ch: u8) -> bool {
+    let n = Vec.len(node.flags)
+    for i in 0usize..n {
+        if node.flags[i].short_ch == ch {
+            return true
+        }
+    }
+    false
+}
+
+fn ps_root_emits_short_h(in s: parser.Spec) -> bool {
+    if !spec_has_global_short(in s, 'h') {
+        return true
+    }
+    for i in 0usize..Vec.len(s.flags) {
+        if (!s.flags[i].has_subcmd) and (s.flags[i].short_ch == 'h') and flag_is_visible(in s.flags[i]) {
+            return true
+        }
+    }
+    false
+}
+
+fn ps_root_emits_long_help(in s: parser.Spec) -> bool {
+    if !spec_has_global_long(in s, "help") {
+        return true
+    }
+    for i in 0usize..Vec.len(s.flags) {
+        if (!s.flags[i].has_subcmd) and flag_is_visible(in s.flags[i]) and (String.as_str(s.flags[i].long_name) == "help") {
+            return true
+        }
+    }
+    false
+}
+
 fn push_bash_flag_array_items(inout dst: String, in f: parser.FlagSpec, inout first: bool) needs Alloc {
-    if flag_is_empty(in f) {
+    if !flag_is_visible(in f) {
         return
     }
     if f.short_ch != 0u8 {
@@ -239,20 +365,232 @@ fn push_bash_flag_array_items(inout dst: String, in f: parser.FlagSpec, inout fi
         push_bash_long_token(inout dst, String.as_str(f.long_name))
         first = false
     }
+    for ai in 0usize..Vec.len(f.aliases) {
+        if !first {
+            String.push_str(inout dst, " ")
+        }
+        push_bash_long_token(inout dst, String.as_str(f.aliases[ai]))
+        first = false
+    }
 }
 
 fn push_bash_value_case_pattern(inout out: String, in f: parser.FlagSpec) needs Alloc {
-    let has_short = f.short_ch != 0u8
-    let has_long = String.len(f.long_name) > 0usize
-    if has_short {
+    var any = false
+    if f.short_ch != 0u8 {
         push_bash_short_token(inout out, f.short_ch)
+        any = true
     }
-    if has_short and has_long {
-        String.push_str(inout out, "|")
-    }
-    if has_long {
+    if String.len(f.long_name) > 0usize {
+        if any {
+            String.push_str(inout out, "|")
+        }
         push_bash_long_token(inout out, String.as_str(f.long_name))
+        any = true
     }
+    for ai in 0usize..Vec.len(f.aliases) {
+        if any {
+            String.push_str(inout out, "|")
+        }
+        push_bash_long_token(inout out, String.as_str(f.aliases[ai]))
+        any = true
+    }
+}
+
+fn push_bash_value_reply(inout out: String, in f: parser.FlagSpec, indent: Str) needs Alloc {
+    let pv_n = Vec.len(f.possible_values)
+    if pv_n > 0usize {
+        String.push_str(inout out, indent)
+        String.push_str(inout out, "local -a pv=(")
+        for k in 0usize..pv_n {
+            if k > 0usize {
+                String.push_str(inout out, " ")
+            }
+            push_shell_word(inout out, String.as_str(f.possible_values[k]))
+        }
+        String.push_str(inout out, ")\n")
+        String.push_str(inout out, indent)
+        String.push_str(inout out, "COMPREPLY=()\n")
+        String.push_str(inout out, indent)
+        String.push_str(inout out, "for w in \"${pv[@]}\"; do\n")
+        String.push_str(inout out, indent)
+        String.push_str(inout out, "    if [[ \"${w}\" == \"${cur}\"* ]]; then COMPREPLY+=(\"${w}\"); fi\n")
+        String.push_str(inout out, indent)
+        String.push_str(inout out, "done\n")
+        String.push_str(inout out, indent)
+        String.push_str(inout out, "return 0\n")
+    } else {
+        String.push_str(inout out, indent)
+        String.push_str(inout out, "mapfile -t COMPREPLY < <(compgen -f -- \"${cur}\")\n")
+        String.push_str(inout out, indent)
+        String.push_str(inout out, "return 0\n")
+    }
+}
+
+fn push_bash_nested_dispatch(
+    inout out: String,
+    in s: parser.Spec,
+    node_idx: usize,
+    path_key: Str,
+) needs Alloc {
+    let cn = Vec.len(s.nested_specs[node_idx].child_indices)
+    if cn == 0usize {
+        return
+    }
+    String.push_str(inout out, "            ")
+    push_shell_word(inout out, path_key)
+    String.push_str(inout out, ")\n")
+    String.push_str(inout out, "                case \"${COMP_WORDS[idx]}\" in\n")
+    for ci in 0usize..cn {
+        let cidx = s.nested_specs[node_idx].child_indices[ci]
+        if s.nested_specs[cidx].hidden {
+            continue
+        }
+        let cname = String.as_str(s.nested_specs[cidx].name)
+        var child_path = String.from_str(path_key)
+        String.push_str(inout child_path, "/")
+        String.push_str(inout child_path, cname)
+        String.push_str(inout out, "                    ")
+        push_shell_word(inout out, cname)
+        for ai in 0usize..Vec.len(s.nested_specs[cidx].aliases) {
+            String.push_str(inout out, "|")
+            push_shell_word(inout out, String.as_str(s.nested_specs[cidx].aliases[ai]))
+        }
+        String.push_str(inout out, ")\n")
+        String.push_str(inout out, "                        active_cmd=")
+        push_shell_word(inout out, String.as_str(child_path))
+        String.push_str(inout out, "\n")
+        String.push_str(inout out, "                        ;;\n")
+    }
+    String.push_str(inout out, "                esac\n")
+    String.push_str(inout out, "                ;;\n")
+    for ci in 0usize..cn {
+        let cidx = s.nested_specs[node_idx].child_indices[ci]
+        if s.nested_specs[cidx].hidden {
+            continue
+        }
+        var child_path = String.from_str(path_key)
+        String.push_str(inout child_path, "/")
+        String.push_str(inout child_path, String.as_str(s.nested_specs[cidx].name))
+        push_bash_nested_dispatch(inout out, in s, cidx, String.as_str(child_path))
+    }
+}
+
+fn push_bash_nested_val_cases(
+    inout out: String,
+    in s: parser.Spec,
+    node_idx: usize,
+    path_key: Str,
+) needs Alloc {
+    let fn_len = Vec.len(s.nested_specs[node_idx].flags)
+    var has_val = false
+    for j in 0usize..fn_len {
+        if s.nested_specs[node_idx].flags[j].takes_value and flag_is_visible(in s.nested_specs[node_idx].flags[j]) {
+            has_val = true
+            break
+        }
+    }
+    if has_val {
+        String.push_str(inout out, "            ")
+        push_shell_word(inout out, path_key)
+        String.push_str(inout out, ")\n")
+        String.push_str(inout out, "                case \"${prev}\" in\n")
+        for j in 0usize..fn_len {
+            if s.nested_specs[node_idx].flags[j].takes_value and flag_is_visible(in s.nested_specs[node_idx].flags[j]) {
+                String.push_str(inout out, "                    ")
+                push_bash_value_case_pattern(inout out, in s.nested_specs[node_idx].flags[j])
+                String.push_str(inout out, ")\n")
+                push_bash_value_reply(inout out, in s.nested_specs[node_idx].flags[j], "                        ")
+                String.push_str(inout out, "                        ;;\n")
+            }
+        }
+        String.push_str(inout out, "                esac\n")
+        String.push_str(inout out, "                ;;\n")
+    }
+    let cn = Vec.len(s.nested_specs[node_idx].child_indices)
+    for ci in 0usize..cn {
+        let cidx = s.nested_specs[node_idx].child_indices[ci]
+        if s.nested_specs[cidx].hidden {
+            continue
+        }
+        var child_path = String.from_str(path_key)
+        String.push_str(inout child_path, "/")
+        String.push_str(inout child_path, String.as_str(s.nested_specs[cidx].name))
+        push_bash_nested_val_cases(inout out, in s, cidx, String.as_str(child_path))
+    }
+}
+
+fn push_bash_nested_candidate_cases(
+    inout out: String,
+    in s: parser.Spec,
+    node_idx: usize,
+    path_key: Str,
+) needs Alloc {
+    var sc_opts = String.new()
+    var sc_first = true
+    let cn = Vec.len(s.nested_specs[node_idx].child_indices)
+    for ci in 0usize..cn {
+        let cidx = s.nested_specs[node_idx].child_indices[ci]
+        if s.nested_specs[cidx].hidden {
+            continue
+        }
+        if !sc_first {
+            String.push_str(inout sc_opts, " ")
+        }
+        push_shell_word(inout sc_opts, String.as_str(s.nested_specs[cidx].name))
+        sc_first = false
+    }
+    let fn_len = Vec.len(s.nested_specs[node_idx].flags)
+    for j in 0usize..fn_len {
+        push_bash_flag_array_items(inout sc_opts, in s.nested_specs[node_idx].flags[j], inout sc_first)
+    }
+    String.push_str(inout out, "            ")
+    push_shell_word(inout out, path_key)
+    String.push_str(inout out, ")\n")
+    if String.len(sc_opts) > 0usize {
+        String.push_str(inout out, "                sub_opts=(")
+        String.push_str(inout out, String.as_str(sc_opts))
+        String.push_str(inout out, ")\n")
+    }
+    String.push_str(inout out, "                ;;\n")
+    for ci in 0usize..cn {
+        let cidx = s.nested_specs[node_idx].child_indices[ci]
+        if s.nested_specs[cidx].hidden {
+            continue
+        }
+        var child_path = String.from_str(path_key)
+        String.push_str(inout child_path, "/")
+        String.push_str(inout child_path, String.as_str(s.nested_specs[cidx].name))
+        push_bash_nested_candidate_cases(inout out, in s, cidx, String.as_str(child_path))
+    }
+}
+
+fn nested_tree_has_val_opts(in s: parser.Spec, node_idx: usize) -> bool {
+    let fn_len = Vec.len(s.nested_specs[node_idx].flags)
+    for j in 0usize..fn_len {
+        if s.nested_specs[node_idx].flags[j].takes_value and flag_is_visible(in s.nested_specs[node_idx].flags[j]) {
+            return true
+        }
+    }
+    let cn = Vec.len(s.nested_specs[node_idx].child_indices)
+    for ci in 0usize..cn {
+        let cidx = s.nested_specs[node_idx].child_indices[ci]
+        if (!s.nested_specs[cidx].hidden) and nested_tree_has_val_opts(in s, cidx) {
+            return true
+        }
+    }
+    false
+}
+
+fn has_any_nested_subcmds(in s: parser.Spec) -> bool {
+    let sc_n = Vec.len(s.subcmds)
+    for i in 0usize..sc_n {
+        if (!s.subcmds[i].hidden) and s.subcmds[i].has_nested {
+            if Vec.len(s.nested_specs[s.subcmds[i].nested_idx].child_indices) > 0usize {
+                return true
+            }
+        }
+    }
+    false
 }
 
 // Generates a bash completion script for the given CLI specification.
@@ -274,7 +612,7 @@ pub fn bash(in s: parser.Spec) -> String needs Alloc {
     String.push_str(inout out, "        prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n")
     String.push_str(inout out, "    fi\n")
 
-    // Collect global options as a bash array of safely quoted literals.
+    // Collect visible global options as a bash array of safely quoted literals.
     var global_opts = String.new()
     var first_opt = true
     let flag_count = Vec.len(s.flags)
@@ -319,76 +657,138 @@ pub fn bash(in s: parser.Spec) -> String needs Alloc {
     String.push_str(inout out, ")\n")
 
     let sub_count = Vec.len(s.subcmds)
-    if sub_count > 0usize {
+    var visible_subs: usize = 0usize
+    for i in 0usize..sub_count {
+        if !s.subcmds[i].hidden {
+            visible_subs = visible_subs + 1usize
+        }
+    }
+    let has_nested_depth = has_any_nested_subcmds(in s)
+
+    if visible_subs > 0usize {
         var sub_words = String.new()
+        var first_sub = true
         for i in 0usize..sub_count {
-            if i > 0usize {
+            if s.subcmds[i].hidden {
+                continue
+            }
+            if !first_sub {
                 String.push_str(inout sub_words, " ")
             }
             push_shell_word(inout sub_words, String.as_str(s.subcmds[i].name))
+            first_sub = false
         }
         String.push_str(inout out, "    local -a subcmds=(")
         String.push_str(inout out, String.as_str(sub_words))
         String.push_str(inout out, ")\n")
 
-        // Resolve the active subcommand before inspecting value-taking options.
+        // Resolve the active subcommand (or nested subcommand path) before inspecting value-taking options.
         String.push_str(inout out, "    local active_cmd=\"\"\n")
         String.push_str(inout out, "    local idx\n")
         String.push_str(inout out, "    for (( idx = 1; idx < COMP_CWORD; idx++ )); do\n")
-        String.push_str(inout out, "        case \"${COMP_WORDS[idx]}\" in\n")
-        for i in 0usize..sub_count {
-            String.push_str(inout out, "            ")
-            push_shell_word(inout out, String.as_str(s.subcmds[i].name))
-            String.push_str(inout out, ")\n")
-            String.push_str(inout out, "                active_cmd=\"${COMP_WORDS[idx]}\"\n")
-            String.push_str(inout out, "                break\n")
+        if has_nested_depth {
+            String.push_str(inout out, "        case \"${active_cmd}\" in\n")
+            String.push_str(inout out, "            \"\")\n")
+            String.push_str(inout out, "                case \"${COMP_WORDS[idx]}\" in\n")
+            for i in 0usize..sub_count {
+                if s.subcmds[i].hidden {
+                    continue
+                }
+                let sname = String.as_str(s.subcmds[i].name)
+                String.push_str(inout out, "                    ")
+                push_shell_word(inout out, sname)
+                for ai in 0usize..Vec.len(s.subcmds[i].aliases) {
+                    String.push_str(inout out, "|")
+                    push_shell_word(inout out, String.as_str(s.subcmds[i].aliases[ai]))
+                }
+                String.push_str(inout out, ")\n")
+                String.push_str(inout out, "                        active_cmd=")
+                push_shell_word(inout out, sname)
+                String.push_str(inout out, "\n")
+                String.push_str(inout out, "                        ;;\n")
+            }
+            String.push_str(inout out, "                esac\n")
             String.push_str(inout out, "                ;;\n")
+            for i in 0usize..sub_count {
+                if (!s.subcmds[i].hidden) and s.subcmds[i].has_nested {
+                    push_bash_nested_dispatch(
+                        inout out,
+                        in s,
+                        s.subcmds[i].nested_idx,
+                        String.as_str(s.subcmds[i].name),
+                    )
+                }
+            }
+            String.push_str(inout out, "        esac\n")
+        } else {
+            String.push_str(inout out, "        case \"${COMP_WORDS[idx]}\" in\n")
+            for i in 0usize..sub_count {
+                if s.subcmds[i].hidden {
+                    continue
+                }
+                let sname = String.as_str(s.subcmds[i].name)
+                String.push_str(inout out, "            ")
+                push_shell_word(inout out, sname)
+                for ai in 0usize..Vec.len(s.subcmds[i].aliases) {
+                    String.push_str(inout out, "|")
+                    push_shell_word(inout out, String.as_str(s.subcmds[i].aliases[ai]))
+                }
+                String.push_str(inout out, ")\n")
+                if Vec.len(s.subcmds[i].aliases) > 0usize {
+                    String.push_str(inout out, "                active_cmd=")
+                    push_shell_word(inout out, sname)
+                    String.push_str(inout out, "\n")
+                } else {
+                    String.push_str(inout out, "                active_cmd=\"${COMP_WORDS[idx]}\"\n")
+                }
+                String.push_str(inout out, "                break\n")
+                String.push_str(inout out, "                ;;\n")
+            }
+            String.push_str(inout out, "        esac\n")
         }
-        String.push_str(inout out, "        esac\n")
         String.push_str(inout out, "    done\n")
     }
 
-    // Complete file arguments after global value-taking options.
-    var has_global_val_opts = false
-    for i in 0usize..flag_count {
-        if (!s.flags[i].has_subcmd) and s.flags[i].takes_value and (!flag_is_empty(in s.flags[i])) {
-            has_global_val_opts = true
-            break
-        }
-    }
-    if has_global_val_opts {
-        String.push_str(inout out, "    case \"${prev}\" in\n")
-        for i in 0usize..flag_count {
-            if (!s.flags[i].has_subcmd) and s.flags[i].takes_value and (!flag_is_empty(in s.flags[i])) {
-                String.push_str(inout out, "        ")
-                push_bash_value_case_pattern(inout out, in s.flags[i])
-                String.push_str(inout out, ")\n")
-                String.push_str(inout out, "            mapfile -t COMPREPLY < <(compgen -f -- \"${cur}\")\n")
-                String.push_str(inout out, "            return 0\n")
-                String.push_str(inout out, "            ;;\n")
-            }
-        }
-        String.push_str(inout out, "    esac\n")
-    }
-
-    // Handle active subcommand completion when the spec defines subcommands.
-    if sub_count > 0usize {
+    // Check active subcommand value-taking options before global value-taking options.
+    if visible_subs > 0usize {
         var has_sub_val_opts = false
         for i in 0usize..flag_count {
-            if s.flags[i].has_subcmd and s.flags[i].takes_value and (!flag_is_empty(in s.flags[i])) {
-                has_sub_val_opts = true
-                break
+            if s.flags[i].has_subcmd and s.flags[i].takes_value and flag_is_visible(in s.flags[i]) {
+                if !s.subcmds[s.flags[i].subcmd_idx].hidden {
+                    has_sub_val_opts = true
+                    break
+                }
+            }
+        }
+        if !has_sub_val_opts {
+            for i in 0usize..sub_count {
+                if (!s.subcmds[i].hidden) and s.subcmds[i].has_nested and nested_tree_has_val_opts(in s, s.subcmds[i].nested_idx) {
+                    has_sub_val_opts = true
+                    break
+                }
             }
         }
         if has_sub_val_opts {
             String.push_str(inout out, "    if [[ -n \"${active_cmd}\" ]]; then\n")
             String.push_str(inout out, "        case \"${active_cmd}\" in\n")
             for i in 0usize..sub_count {
+                if s.subcmds[i].hidden {
+                    continue
+                }
+                if s.subcmds[i].has_nested {
+                    push_bash_nested_val_cases(
+                        inout out,
+                        in s,
+                        s.subcmds[i].nested_idx,
+                        String.as_str(s.subcmds[i].name),
+                    )
+                    continue
+                }
                 let fi_len = Vec.len(s.subcmds[i].flag_indices)
                 var sc_has_val = false
                 for j in 0usize..fi_len {
                     let fidx = s.subcmds[i].flag_indices[j]
-                    if s.flags[fidx].takes_value and (!flag_is_empty(in s.flags[fidx])) {
+                    if s.flags[fidx].takes_value and flag_is_visible(in s.flags[fidx]) {
                         sc_has_val = true
                         break
                     }
@@ -400,12 +800,11 @@ pub fn bash(in s: parser.Spec) -> String needs Alloc {
                     String.push_str(inout out, "                case \"${prev}\" in\n")
                     for j in 0usize..fi_len {
                         let fidx = s.subcmds[i].flag_indices[j]
-                        if s.flags[fidx].takes_value and (!flag_is_empty(in s.flags[fidx])) {
+                        if s.flags[fidx].takes_value and flag_is_visible(in s.flags[fidx]) {
                             String.push_str(inout out, "                    ")
                             push_bash_value_case_pattern(inout out, in s.flags[fidx])
                             String.push_str(inout out, ")\n")
-                            String.push_str(inout out, "                        mapfile -t COMPREPLY < <(compgen -f -- \"${cur}\")\n")
-                            String.push_str(inout out, "                        return 0\n")
+                            push_bash_value_reply(inout out, in s.flags[fidx], "                        ")
                             String.push_str(inout out, "                        ;;\n")
                         }
                     }
@@ -416,12 +815,50 @@ pub fn bash(in s: parser.Spec) -> String needs Alloc {
             String.push_str(inout out, "        esac\n")
             String.push_str(inout out, "    fi\n")
         }
+    }
+
+    // Complete values or file arguments after global value-taking options.
+    var has_global_val_opts = false
+    for i in 0usize..flag_count {
+        if (!s.flags[i].has_subcmd) and s.flags[i].takes_value and flag_is_visible(in s.flags[i]) {
+            has_global_val_opts = true
+            break
+        }
+    }
+    if has_global_val_opts {
+        String.push_str(inout out, "    case \"${prev}\" in\n")
+        for i in 0usize..flag_count {
+            if (!s.flags[i].has_subcmd) and s.flags[i].takes_value and flag_is_visible(in s.flags[i]) {
+                String.push_str(inout out, "        ")
+                push_bash_value_case_pattern(inout out, in s.flags[i])
+                String.push_str(inout out, ")\n")
+                push_bash_value_reply(inout out, in s.flags[i], "            ")
+                String.push_str(inout out, "            ;;\n")
+            }
+        }
+        String.push_str(inout out, "    esac\n")
+    }
+
+    // Handle active subcommand completion when the spec defines visible subcommands.
+    if visible_subs > 0usize {
 
         String.push_str(inout out, "    local -a candidates=()\n")
         String.push_str(inout out, "    if [[ -n \"${active_cmd}\" ]]; then\n")
         String.push_str(inout out, "        local -a sub_opts=()\n")
         String.push_str(inout out, "        case \"${active_cmd}\" in\n")
         for i in 0usize..sub_count {
+            if s.subcmds[i].hidden {
+                continue
+            }
+            if s.subcmds[i].has_nested {
+                push_bash_nested_candidate_cases(
+                    inout out,
+                    in s,
+                    s.subcmds[i].nested_idx,
+                    String.as_str(s.subcmds[i].name),
+                )
+                continue
+            }
             var sc_opts = String.new()
             var sc_first = true
             let fi_len = Vec.len(s.subcmds[i].flag_indices)
@@ -460,25 +897,54 @@ pub fn bash(in s: parser.Spec) -> String needs Alloc {
     String.push_str(inout out, "}\n")
     String.push_str(inout out, "complete -F _")
     String.push_str(inout out, ident_str)
-    String.push_str(inout out, "_completions ")
+    String.push_str(inout out, "_completions -- ")
     push_shell_word(inout out, cmd_name)
     String.push_str(inout out, "\n")
 
     move out
 }
 
+fn push_zsh_value_action(inout out: String, in f: parser.FlagSpec) needs Alloc {
+    if !f.takes_value {
+        return
+    }
+    String.push_str(inout out, ":")
+    if String.len(f.val_name) > 0usize {
+        push_zsh_desc_escaped(inout out, String.as_str(f.val_name))
+    } else {
+        String.push_str(inout out, "VALUE")
+    }
+    let pv_n = Vec.len(f.possible_values)
+    if pv_n > 0usize {
+        String.push_str(inout out, ":(")
+        for k in 0usize..pv_n {
+            if k > 0usize {
+                String.push_str(inout out, " ")
+            }
+            push_zsh_action_word(inout out, String.as_str(f.possible_values[k]))
+        }
+        String.push_str(inout out, ")")
+    } else {
+        String.push_str(inout out, ":_files")
+    }
+}
+
 fn push_zsh_flag_spec(inout out: String, in f: parser.FlagSpec) needs Alloc {
-    if flag_is_empty(in f) {
+    if !flag_is_visible(in f) {
         return
     }
     let has_short = f.short_ch != 0u8
     let has_long = String.len(f.long_name) > 0usize
     if has_short and has_long {
-        String.push_str(inout out, "'(")
-        push_zsh_short_opt_escaped(inout out, f.short_ch)
-        String.push_str(inout out, " --")
-        push_zsh_opt_escaped(inout out, String.as_str(f.long_name))
-        String.push_str(inout out, ")'{'")
+        if f.multiple {
+            String.push_str(inout out, "'*'{'")
+        } else {
+            String.push_str(inout out, "'(")
+            push_zsh_short_opt_escaped(inout out, f.short_ch)
+            String.push_str(inout out, " --")
+            push_zsh_opt_escaped(inout out, String.as_str(f.long_name))
+            String.push_str(inout out, ")'{'")
+        }
         push_zsh_short_opt_escaped(inout out, f.short_ch)
         String.push_str(inout out, "','--")
         push_zsh_opt_escaped(inout out, String.as_str(f.long_name))
@@ -486,37 +952,58 @@ fn push_zsh_flag_spec(inout out: String, in f: parser.FlagSpec) needs Alloc {
         push_zsh_desc_escaped(inout out, String.as_str(f.help))
         String.push_str(inout out, "]")
     } else if has_short {
-        String.push_str(inout out, "'")
+        if f.multiple {
+            String.push_str(inout out, "'*")
+        } else {
+            String.push_str(inout out, "'")
+        }
         push_zsh_short_opt_escaped(inout out, f.short_ch)
         String.push_str(inout out, "[")
         push_zsh_desc_escaped(inout out, String.as_str(f.help))
         String.push_str(inout out, "]")
     } else {
-        String.push_str(inout out, "'--")
+        if f.multiple {
+            String.push_str(inout out, "'*--")
+        } else {
+            String.push_str(inout out, "'--")
+        }
         push_zsh_opt_escaped(inout out, String.as_str(f.long_name))
         String.push_str(inout out, "[")
         push_zsh_desc_escaped(inout out, String.as_str(f.help))
         String.push_str(inout out, "]")
     }
-    if f.takes_value {
-        String.push_str(inout out, ":")
-        if String.len(f.val_name) > 0usize {
-            push_zsh_desc_escaped(inout out, String.as_str(f.val_name))
-        } else {
-            String.push_str(inout out, "VALUE")
-        }
-        String.push_str(inout out, ":_files")
-    }
+    push_zsh_value_action(inout out, in f)
     String.push_str(inout out, "'")
+}
+
+fn push_zsh_flag_with_aliases(inout out: String, in f: parser.FlagSpec, indent: Str) needs Alloc {
+    if !flag_is_visible(in f) {
+        return
+    }
+    String.push_str(inout out, indent)
+    push_zsh_flag_spec(inout out, in f)
+    String.push_str(inout out, " \\\n")
+    for ai in 0usize..Vec.len(f.aliases) {
+        String.push_str(inout out, indent)
+        if f.multiple {
+            String.push_str(inout out, "'*--")
+        } else {
+            String.push_str(inout out, "'--")
+        }
+        push_zsh_opt_escaped(inout out, String.as_str(f.aliases[ai]))
+        String.push_str(inout out, "[")
+        push_zsh_desc_escaped(inout out, String.as_str(f.help))
+        String.push_str(inout out, "]")
+        push_zsh_value_action(inout out, in f)
+        String.push_str(inout out, "' \\\n")
+    }
 }
 
 fn push_zsh_global_flags(inout out: String, in s: parser.Spec, indent: Str) needs Alloc {
     let flag_count = Vec.len(s.flags)
     for i in 0usize..flag_count {
-        if (!s.flags[i].has_subcmd) and (!flag_is_empty(in s.flags[i])) {
-            String.push_str(inout out, indent)
-            push_zsh_flag_spec(inout out, in s.flags[i])
-            String.push_str(inout out, " \\\n")
+        if (!s.flags[i].has_subcmd) and flag_is_visible(in s.flags[i]) {
+            push_zsh_flag_with_aliases(inout out, in s.flags[i], indent)
         }
     }
     let show_h = !spec_has_global_short(in s, 'h')
@@ -547,26 +1034,146 @@ fn push_zsh_global_flags(inout out: String, in s: parser.Spec, indent: Str) need
     }
 }
 
+fn push_zsh_nested_fn(
+    inout out: String,
+    in s: parser.Spec,
+    node_idx: usize,
+    fn_prefix: Str,
+) needs Alloc {
+    let cn = Vec.len(s.nested_specs[node_idx].child_indices)
+    var vis_children: usize = 0usize
+    for ci in 0usize..cn {
+        let cidx = s.nested_specs[node_idx].child_indices[ci]
+        if !s.nested_specs[cidx].hidden {
+            vis_children = vis_children + 1usize
+        }
+    }
+
+    // Emit child functions first so callers reference defined helpers.
+    for ci in 0usize..cn {
+        let cidx = s.nested_specs[node_idx].child_indices[ci]
+        if s.nested_specs[cidx].hidden {
+            continue
+        }
+        let child_ident = sanitize_ident(String.as_str(s.nested_specs[cidx].name))
+        var child_fn = String.from_str(fn_prefix)
+        String.push_str(inout child_fn, "_")
+        String.push_str(inout child_fn, String.as_str(child_ident))
+        push_zsh_nested_fn(inout out, in s, cidx, String.as_str(child_fn))
+    }
+
+    let node_suffix = String.fmt("_{}", node_idx)
+    String.push_str(inout out, fn_prefix)
+    String.push_str(inout out, String.as_str(node_suffix))
+    String.push_str(inout out, "() {\n")
+    String.push_str(inout out, "    local context state state_descr line\n")
+    String.push_str(inout out, "    typeset -A opt_args\n")
+    if vis_children > 0usize {
+        String.push_str(inout out, "    local -a commands\n")
+        String.push_str(inout out, "    commands=(\n")
+        for ci in 0usize..cn {
+            let cidx = s.nested_specs[node_idx].child_indices[ci]
+            if s.nested_specs[cidx].hidden {
+                continue
+            }
+            String.push_str(inout out, "        '")
+            push_zsh_cmd_desc_escaped(inout out, String.as_str(s.nested_specs[cidx].name))
+            String.push_str(inout out, ":")
+            push_zsh_cmd_desc_escaped(inout out, String.as_str(s.nested_specs[cidx].about))
+            String.push_str(inout out, "'\n")
+        }
+        String.push_str(inout out, "    )\n")
+    }
+    String.push_str(inout out, "    _arguments -C \\\n")
+    push_zsh_global_flags(inout out, in s, "        ")
+    let fn_len = Vec.len(s.nested_specs[node_idx].flags)
+    for j in 0usize..fn_len {
+        push_zsh_flag_with_aliases(inout out, in s.nested_specs[node_idx].flags[j], "        ")
+    }
+    if vis_children > 0usize {
+        String.push_str(inout out, "        '1: :->cmds' \\\n")
+        String.push_str(inout out, "        '*::arg:->args'\n")
+        String.push_str(inout out, "    case \"$state\" in\n")
+        String.push_str(inout out, "        cmds)\n")
+        String.push_str(inout out, "            _describe 'command' commands\n")
+        String.push_str(inout out, "            ;;\n")
+        String.push_str(inout out, "        args)\n")
+        String.push_str(inout out, "            case \"$line[1]\" in\n")
+        for ci in 0usize..cn {
+            let cidx = s.nested_specs[node_idx].child_indices[ci]
+            if s.nested_specs[cidx].hidden {
+                continue
+            }
+            let cname = String.as_str(s.nested_specs[cidx].name)
+            let child_ident = sanitize_ident(cname)
+            let child_suffix = String.fmt("_{}", cidx)
+            String.push_str(inout out, "                ")
+            push_shell_word(inout out, cname)
+            for ai in 0usize..Vec.len(s.nested_specs[cidx].aliases) {
+                String.push_str(inout out, "|")
+                push_shell_word(inout out, String.as_str(s.nested_specs[cidx].aliases[ai]))
+            }
+            String.push_str(inout out, ")\n")
+            String.push_str(inout out, "                    ")
+            String.push_str(inout out, fn_prefix)
+            String.push_str(inout out, "_")
+            String.push_str(inout out, String.as_str(child_ident))
+            String.push_str(inout out, String.as_str(child_suffix))
+            String.push_str(inout out, "\n")
+            String.push_str(inout out, "                    ;;\n")
+        }
+        String.push_str(inout out, "            esac\n")
+        String.push_str(inout out, "            ;;\n")
+        String.push_str(inout out, "    esac\n")
+    } else {
+        String.push_str(inout out, "        '*:file:_files'\n")
+    }
+    String.push_str(inout out, "}\n\n")
+}
+
 // Generates a zsh completion script for the given CLI specification.
 pub fn zsh(in s: parser.Spec) -> String needs Alloc {
     let cmd_name = String.as_str(s.name)
     let ident = sanitize_ident(cmd_name)
     let ident_str = String.as_str(ident)
     let sub_count = Vec.len(s.subcmds)
+    var visible_subs: usize = 0usize
+    for i in 0usize..sub_count {
+        if !s.subcmds[i].hidden {
+            visible_subs = visible_subs + 1usize
+        }
+    }
 
     var out = String.with_capacity(1024usize)
     String.push_str(inout out, "#compdef ")
     push_compdef_word(inout out, cmd_name)
-    String.push_str(inout out, "\n\n_")
+    String.push_str(inout out, "\n\n")
+
+    // Emit recursive helper functions for any nested subcommand specs.
+    for i in 0usize..sub_count {
+        if (!s.subcmds[i].hidden) and s.subcmds[i].has_nested {
+            let sub_ident = sanitize_ident(String.as_str(s.subcmds[i].name))
+            var fn_name = String.from_str("_")
+            String.push_str(inout fn_name, ident_str)
+            String.push_str(inout fn_name, "_")
+            String.push_str(inout fn_name, String.as_str(sub_ident))
+            push_zsh_nested_fn(inout out, in s, s.subcmds[i].nested_idx, String.as_str(fn_name))
+        }
+    }
+
+    String.push_str(inout out, "_")
     String.push_str(inout out, ident_str)
     String.push_str(inout out, "() {\n")
     String.push_str(inout out, "    local context state state_descr line\n")
     String.push_str(inout out, "    typeset -A opt_args\n")
 
-    if sub_count > 0usize {
+    if visible_subs > 0usize {
         String.push_str(inout out, "    local -a commands\n")
         String.push_str(inout out, "    commands=(\n")
         for i in 0usize..sub_count {
+            if s.subcmds[i].hidden {
+                continue
+            }
             String.push_str(inout out, "        '")
             push_zsh_cmd_desc_escaped(inout out, String.as_str(s.subcmds[i].name))
             String.push_str(inout out, ":")
@@ -579,7 +1186,7 @@ pub fn zsh(in s: parser.Spec) -> String needs Alloc {
     String.push_str(inout out, "    _arguments -C \\\n")
     push_zsh_global_flags(inout out, in s, "        ")
 
-    if sub_count > 0usize {
+    if visible_subs > 0usize {
         String.push_str(inout out, "        '1: :->cmds' \\\n")
         String.push_str(inout out, "        '*::arg:->args'\n")
         String.push_str(inout out, "    case \"$state\" in\n")
@@ -589,22 +1196,40 @@ pub fn zsh(in s: parser.Spec) -> String needs Alloc {
         String.push_str(inout out, "        args)\n")
         String.push_str(inout out, "            case \"$line[1]\" in\n")
         for i in 0usize..sub_count {
-            let fi_len = Vec.len(s.subcmds[i].flag_indices)
-            String.push_str(inout out, "                ")
-            push_shell_word(inout out, String.as_str(s.subcmds[i].name))
-            String.push_str(inout out, ")\n")
-            String.push_str(inout out, "                    _arguments \\\n")
-            push_zsh_global_flags(inout out, in s, "                        ")
-            for j in 0usize..fi_len {
-                let fidx = s.subcmds[i].flag_indices[j]
-                if !flag_is_empty(in s.flags[fidx]) {
-                    String.push_str(inout out, "                        ")
-                    push_zsh_flag_spec(inout out, in s.flags[fidx])
-                    String.push_str(inout out, " \\\n")
-                }
+            if s.subcmds[i].hidden {
+                continue
             }
-            String.push_str(inout out, "                        '*:file:_files'\n")
-            String.push_str(inout out, "                    ;;\n")
+            let sname = String.as_str(s.subcmds[i].name)
+            String.push_str(inout out, "                ")
+            push_shell_word(inout out, sname)
+            for ai in 0usize..Vec.len(s.subcmds[i].aliases) {
+                String.push_str(inout out, "|")
+                push_shell_word(inout out, String.as_str(s.subcmds[i].aliases[ai]))
+            }
+            String.push_str(inout out, ")\n")
+            if s.subcmds[i].has_nested {
+                let sub_ident = sanitize_ident(sname)
+                let sub_suffix = String.fmt("_{}", s.subcmds[i].nested_idx)
+                String.push_str(inout out, "                    _")
+                String.push_str(inout out, ident_str)
+                String.push_str(inout out, "_")
+                String.push_str(inout out, String.as_str(sub_ident))
+                String.push_str(inout out, String.as_str(sub_suffix))
+                String.push_str(inout out, "\n")
+                String.push_str(inout out, "                    ;;\n")
+            } else {
+                let fi_len = Vec.len(s.subcmds[i].flag_indices)
+                String.push_str(inout out, "                    _arguments \\\n")
+                push_zsh_global_flags(inout out, in s, "                        ")
+                for j in 0usize..fi_len {
+                    let fidx = s.subcmds[i].flag_indices[j]
+                    if flag_is_visible(in s.flags[fidx]) {
+                        push_zsh_flag_with_aliases(inout out, in s.flags[fidx], "                        ")
+                    }
+                }
+                String.push_str(inout out, "                        '*:file:_files'\n")
+                String.push_str(inout out, "                    ;;\n")
+            }
         }
         String.push_str(inout out, "            esac\n")
         String.push_str(inout out, "            ;;\n")
@@ -620,18 +1245,15 @@ pub fn zsh(in s: parser.Spec) -> String needs Alloc {
     move out
 }
 
-fn push_fish_flag_line(inout out: String, cmd_name: Str, subcmd_cond: Str, in f: parser.FlagSpec) needs Alloc {
-    if flag_is_empty(in f) {
+fn push_fish_flag_line_with_cond(inout out: String, cmd_name: Str, cond: Str, in f: parser.FlagSpec) needs Alloc {
+    if !flag_is_visible(in f) {
         return
     }
     String.push_str(inout out, "complete -c ")
     push_fish_word(inout out, cmd_name)
-    if Slice.len(subcmd_cond) > 0usize {
-        var inner_cond = String.with_capacity(32usize + Slice.len(subcmd_cond))
-        String.push_str(inout inner_cond, "__fish_seen_subcommand_from ")
-        push_fish_word(inout inner_cond, subcmd_cond)
+    if Slice.len(cond) > 0usize {
         String.push_str(inout out, " -n ")
-        push_fish_word(inout out, String.as_str(inner_cond))
+        push_fish_word(inout out, cond)
     }
     if f.short_ch != 0u8 {
         var short_buf: [u8; 1] = [f.short_ch]
@@ -644,12 +1266,97 @@ fn push_fish_flag_line(inout out: String, cmd_name: Str, subcmd_cond: Str, in f:
     }
     if f.takes_value {
         String.push_str(inout out, " -r")
+        if Vec.len(f.possible_values) > 0usize {
+            String.push_str(inout out, " -f -a ")
+            push_fish_arg_list(inout out, in f.possible_values)
+        }
     }
     if String.len(f.help) > 0usize {
         String.push_str(inout out, " -d ")
         push_fish_word(inout out, String.as_str(f.help))
     }
     String.push_str(inout out, "\n")
+
+    for ai in 0usize..Vec.len(f.aliases) {
+        String.push_str(inout out, "complete -c ")
+        push_fish_word(inout out, cmd_name)
+        if Slice.len(cond) > 0usize {
+            String.push_str(inout out, " -n ")
+            push_fish_word(inout out, cond)
+        }
+        String.push_str(inout out, " -l ")
+        push_fish_word(inout out, String.as_str(f.aliases[ai]))
+        if f.takes_value {
+            String.push_str(inout out, " -r")
+            if Vec.len(f.possible_values) > 0usize {
+                String.push_str(inout out, " -f -a ")
+                push_fish_arg_list(inout out, in f.possible_values)
+            }
+        }
+        if String.len(f.help) > 0usize {
+            String.push_str(inout out, " -d ")
+            push_fish_word(inout out, String.as_str(f.help))
+        }
+        String.push_str(inout out, "\n")
+    }
+}
+
+fn push_fish_seen_subcmd_cond(inout cond: String, name: Str, in aliases: Vec[String]) needs Alloc {
+    String.push_str(inout cond, "__fish_seen_subcommand_from ")
+    push_fish_word(inout cond, name)
+    for ai in 0usize..Vec.len(aliases) {
+        String.push_str(inout cond, " ")
+        push_fish_word(inout cond, String.as_str(aliases[ai]))
+    }
+}
+
+fn push_fish_flag_line(inout out: String, cmd_name: Str, subcmd_cond: Str, in f: parser.FlagSpec) needs Alloc {
+    if Slice.len(subcmd_cond) > 0usize {
+        var inner_cond = String.with_capacity(32usize + Slice.len(subcmd_cond))
+        String.push_str(inout inner_cond, "__fish_seen_subcommand_from ")
+        push_fish_word(inout inner_cond, subcmd_cond)
+        push_fish_flag_line_with_cond(inout out, cmd_name, String.as_str(inner_cond), in f)
+    } else {
+        push_fish_flag_line_with_cond(inout out, cmd_name, "", in f)
+    }
+}
+
+fn push_fish_nested_node(
+    inout out: String,
+    in s: parser.Spec,
+    cmd_name: Str,
+    node_idx: usize,
+    parent_cond: Str,
+) needs Alloc {
+    let fn_len = Vec.len(s.nested_specs[node_idx].flags)
+    for j in 0usize..fn_len {
+        push_fish_flag_line_with_cond(inout out, cmd_name, parent_cond, in s.nested_specs[node_idx].flags[j])
+    }
+    let cn = Vec.len(s.nested_specs[node_idx].child_indices)
+    for ci in 0usize..cn {
+        let cidx = s.nested_specs[node_idx].child_indices[ci]
+        if s.nested_specs[cidx].hidden {
+            continue
+        }
+        let cname = String.as_str(s.nested_specs[cidx].name)
+        let cabout = String.as_str(s.nested_specs[cidx].about)
+        String.push_str(inout out, "complete -c ")
+        push_fish_word(inout out, cmd_name)
+        String.push_str(inout out, " -f -n ")
+        push_fish_word(inout out, parent_cond)
+        String.push_str(inout out, " -a ")
+        push_fish_arg_word(inout out, cname)
+        if Slice.len(cabout) > 0usize {
+            String.push_str(inout out, " -d ")
+            push_fish_word(inout out, cabout)
+        }
+        String.push_str(inout out, "\n")
+
+        var child_cond = String.from_str(parent_cond)
+        String.push_str(inout child_cond, "; and ")
+        push_fish_seen_subcmd_cond(inout child_cond, cname, in s.nested_specs[cidx].aliases)
+        push_fish_nested_node(inout out, in s, cmd_name, cidx, String.as_str(child_cond))
+    }
 }
 
 // Generates a fish completion script for the given CLI specification.
@@ -700,44 +1407,375 @@ pub fn fish(in s: parser.Spec) -> String needs Alloc {
     }
 
     for i in 0usize..sub_count {
+        if s.subcmds[i].hidden {
+            continue
+        }
         let sname = String.as_str(s.subcmds[i].name)
         let sabout = String.as_str(s.subcmds[i].about)
         String.push_str(inout out, "complete -c ")
         push_fish_word(inout out, cmd_name)
         String.push_str(inout out, " -f -n '__fish_use_subcommand' -a ")
-        push_fish_word(inout out, sname)
+        push_fish_arg_word(inout out, sname)
         if Slice.len(sabout) > 0usize {
             String.push_str(inout out, " -d ")
             push_fish_word(inout out, sabout)
         }
         String.push_str(inout out, "\n")
 
-        let fi_len = Vec.len(s.subcmds[i].flag_indices)
-        for j in 0usize..fi_len {
-            let fidx = s.subcmds[i].flag_indices[j]
-            push_fish_flag_line(inout out, cmd_name, sname, in s.flags[fidx])
+        var cond = String.new()
+        push_fish_seen_subcmd_cond(inout cond, sname, in s.subcmds[i].aliases)
+        if s.subcmds[i].has_nested {
+            push_fish_nested_node(inout out, in s, cmd_name, s.subcmds[i].nested_idx, String.as_str(cond))
+        } else {
+            let fi_len = Vec.len(s.subcmds[i].flag_indices)
+            for j in 0usize..fi_len {
+                let fidx = s.subcmds[i].flag_indices[j]
+                push_fish_flag_line_with_cond(inout out, cmd_name, String.as_str(cond), in s.flags[fidx])
+            }
         }
     }
 
     move out
 }
 
-fn str_contains(haystack: Str, needle: Str) -> bool {
-    let hlen = Slice.len(haystack)
-    let nlen = Slice.len(needle)
-    if nlen == 0usize {
-        return true
+fn push_ps_completion_item(inout out: String, text: Str, kind: Str, tip: Str, indent: Str) needs Alloc {
+    String.push_str(inout out, indent)
+    String.push_str(inout out, "[System.Management.Automation.CompletionResult]::new(")
+    push_ps_string(inout out, text)
+    String.push_str(inout out, ", ")
+    push_ps_string(inout out, text)
+    String.push_str(inout out, ", [System.Management.Automation.CompletionResultType]::")
+    String.push_str(inout out, kind)
+    String.push_str(inout out, ", ")
+    if Slice.len(tip) > 0usize {
+        push_ps_string(inout out, tip)
+    } else {
+        push_ps_string(inout out, text)
     }
-    if nlen > hlen {
-        return false
+    String.push_str(inout out, ")\n")
+}
+
+fn push_ps_flag_items(inout out: String, in f: parser.FlagSpec, indent: Str) needs Alloc {
+    if !flag_is_visible(in f) {
+        return
     }
-    let limit = (hlen - nlen) + 1usize
-    for i in 0usize..limit {
-        if Slice.sub(haystack, i, i + nlen) == needle {
-            return true
+    let tip = String.as_str(f.help)
+    if f.short_ch != 0u8 {
+        var tok: [u8; 2] = ['-', f.short_ch]
+        push_ps_completion_item(inout out, Slice.as_view(tok), "ParameterName", tip, indent)
+    }
+    if String.len(f.long_name) > 0usize {
+        var tok = String.with_capacity(2usize + String.len(f.long_name))
+        String.push_str(inout tok, "--")
+        String.push_str(inout tok, String.as_str(f.long_name))
+        push_ps_completion_item(inout out, String.as_str(tok), "ParameterName", tip, indent)
+    }
+    for ai in 0usize..Vec.len(f.aliases) {
+        var tok = String.with_capacity(2usize + String.len(f.aliases[ai]))
+        String.push_str(inout tok, "--")
+        String.push_str(inout tok, String.as_str(f.aliases[ai]))
+        push_ps_completion_item(inout out, String.as_str(tok), "ParameterName", tip, indent)
+    }
+}
+
+fn push_ps_value_case(inout out: String, in f: parser.FlagSpec, indent: Str) needs Alloc {
+    let pv_n = Vec.len(f.possible_values)
+    if (!f.takes_value) or (!flag_is_visible(in f)) or (pv_n == 0usize) {
+        return
+    }
+    String.push_str(inout out, indent)
+    String.push_str(inout out, "if ($prev -cin @(")
+    var first = true
+    if f.short_ch != 0u8 {
+        var tok: [u8; 2] = ['-', f.short_ch]
+        push_ps_string(inout out, Slice.as_view(tok))
+        first = false
+    }
+    if String.len(f.long_name) > 0usize {
+        if !first {
+            String.push_str(inout out, ", ")
+        }
+        var tok = String.with_capacity(2usize + String.len(f.long_name))
+        String.push_str(inout tok, "--")
+        String.push_str(inout tok, String.as_str(f.long_name))
+        push_ps_string(inout out, String.as_str(tok))
+        first = false
+    }
+    for ai in 0usize..Vec.len(f.aliases) {
+        if !first {
+            String.push_str(inout out, ", ")
+        }
+        var tok = String.with_capacity(2usize + String.len(f.aliases[ai]))
+        String.push_str(inout tok, "--")
+        String.push_str(inout tok, String.as_str(f.aliases[ai]))
+        push_ps_string(inout out, String.as_str(tok))
+        first = false
+    }
+    String.push_str(inout out, ")) {\n")
+    String.push_str(inout out, indent)
+    String.push_str(inout out, "    $vals = @(")
+    for k in 0usize..pv_n {
+        if k > 0usize {
+            String.push_str(inout out, ", ")
+        }
+        push_ps_string(inout out, String.as_str(f.possible_values[k]))
+    }
+    String.push_str(inout out, ")\n")
+    String.push_str(inout out, indent)
+    String.push_str(inout out, "    return $vals | Where-Object { $_.StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object {\n")
+    String.push_str(inout out, indent)
+    String.push_str(inout out, "        [System.Management.Automation.CompletionResult]::new($_, $_, [System.Management.Automation.CompletionResultType]::ParameterValue, $_)\n")
+    String.push_str(inout out, indent)
+    String.push_str(inout out, "    }\n")
+    String.push_str(inout out, indent)
+    String.push_str(inout out, "}\n")
+}
+
+fn push_ps_nested_transitions(inout out: String, in s: parser.Spec, node_idx: usize, path_key: Str) needs Alloc {
+    let cn = Vec.len(s.nested_specs[node_idx].child_indices)
+    if cn == 0usize {
+        return
+    }
+    String.push_str(inout out, "            ")
+    push_ps_string(inout out, path_key)
+    String.push_str(inout out, " {\n")
+    String.push_str(inout out, "                switch -Exact -CaseSensitive ($w) {\n")
+    for ci in 0usize..cn {
+        let cidx = s.nested_specs[node_idx].child_indices[ci]
+        if s.nested_specs[cidx].hidden {
+            continue
+        }
+        let cname = String.as_str(s.nested_specs[cidx].name)
+        var child_path = String.from_str(path_key)
+        String.push_str(inout child_path, "/")
+        String.push_str(inout child_path, cname)
+        String.push_str(inout out, "                    ")
+        push_ps_string(inout out, cname)
+        String.push_str(inout out, " { $cmdPath = ")
+        push_ps_string(inout out, String.as_str(child_path))
+        String.push_str(inout out, " }\n")
+        for ai in 0usize..Vec.len(s.nested_specs[cidx].aliases) {
+            String.push_str(inout out, "                    ")
+            push_ps_string(inout out, String.as_str(s.nested_specs[cidx].aliases[ai]))
+            String.push_str(inout out, " { $cmdPath = ")
+            push_ps_string(inout out, String.as_str(child_path))
+            String.push_str(inout out, " }\n")
         }
     }
-    false
+    String.push_str(inout out, "                }\n")
+    String.push_str(inout out, "            }\n")
+    for ci in 0usize..cn {
+        let cidx = s.nested_specs[node_idx].child_indices[ci]
+        if s.nested_specs[cidx].hidden {
+            continue
+        }
+        var child_path = String.from_str(path_key)
+        String.push_str(inout child_path, "/")
+        String.push_str(inout child_path, String.as_str(s.nested_specs[cidx].name))
+        push_ps_nested_transitions(inout out, in s, cidx, String.as_str(child_path))
+    }
+}
+
+fn push_ps_nested_cases(inout out: String, in s: parser.Spec, node_idx: usize, path_key: Str) needs Alloc {
+    String.push_str(inout out, "        ")
+    push_ps_string(inout out, path_key)
+    String.push_str(inout out, " {\n")
+    let fn_len = Vec.len(s.nested_specs[node_idx].flags)
+    for j in 0usize..fn_len {
+        push_ps_value_case(inout out, in s.nested_specs[node_idx].flags[j], "            ")
+    }
+    String.push_str(inout out, "            $items += @(\n")
+    let cn = Vec.len(s.nested_specs[node_idx].child_indices)
+    for ci in 0usize..cn {
+        let cidx = s.nested_specs[node_idx].child_indices[ci]
+        if s.nested_specs[cidx].hidden {
+            continue
+        }
+        push_ps_completion_item(
+            inout out,
+            String.as_str(s.nested_specs[cidx].name),
+            "Command",
+            String.as_str(s.nested_specs[cidx].about),
+            "                ",
+        )
+    }
+    for j in 0usize..fn_len {
+        push_ps_flag_items(inout out, in s.nested_specs[node_idx].flags[j], "                ")
+    }
+    if (!ps_root_emits_short_h(in s)) and (!subspec_has_short(in s.nested_specs[node_idx], 'h')) {
+        push_ps_completion_item(inout out, "-h", "ParameterName", "Print help information", "                ")
+    }
+    if (!ps_root_emits_long_help(in s)) and (!smap.StrMap.contains(in s.nested_specs[node_idx].long_index, "help")) {
+        push_ps_completion_item(inout out, "--help", "ParameterName", "Print help information", "                ")
+    }
+    String.push_str(inout out, "            )\n")
+    String.push_str(inout out, "        }\n")
+
+    for ci in 0usize..cn {
+        let cidx = s.nested_specs[node_idx].child_indices[ci]
+        if s.nested_specs[cidx].hidden {
+            continue
+        }
+        var child_path = String.from_str(path_key)
+        String.push_str(inout child_path, "/")
+        String.push_str(inout child_path, String.as_str(s.nested_specs[cidx].name))
+        push_ps_nested_cases(inout out, in s, cidx, String.as_str(child_path))
+    }
+}
+
+// Generates a PowerShell completion script for the given CLI specification.
+pub fn generate_powershell(in spec: parser.Spec) -> String needs Alloc {
+    let cmd_name = String.as_str(spec.name)
+    let flag_count = Vec.len(spec.flags)
+    let sub_count = Vec.len(spec.subcmds)
+
+    var out = String.with_capacity(1536usize)
+    String.push_str(inout out, "# PowerShell completion script for ")
+    push_comment_safe(inout out, cmd_name)
+    String.push_str(inout out, "\nRegister-ArgumentCompleter -Native -CommandName ")
+    push_ps_string(inout out, cmd_name)
+    String.push_str(inout out, " -ScriptBlock {\n")
+    String.push_str(inout out, "    param($wordToComplete, $commandAst, $cursorPosition)\n")
+    String.push_str(inout out, "    $elements = $commandAst.CommandElements\n")
+    String.push_str(inout out, "    $prev = ''\n")
+    String.push_str(inout out, "    if ($elements.Count -ge 2) {\n")
+    String.push_str(inout out, "        $last = $elements[$elements.Count - 1].Extent.Text\n")
+    String.push_str(inout out, "        if ($last -ceq $wordToComplete -and $elements.Count -ge 2) {\n")
+    String.push_str(inout out, "            $prev = $elements[$elements.Count - 2].Extent.Text\n")
+    String.push_str(inout out, "        } else {\n")
+    String.push_str(inout out, "            $prev = $last\n")
+    String.push_str(inout out, "        }\n")
+    String.push_str(inout out, "    }\n")
+
+    // Track active subcommand path across arbitrary depth.
+    String.push_str(inout out, "    $cmdPath = ''\n")
+    var visible_subs: usize = 0usize
+    for i in 0usize..sub_count {
+        if !spec.subcmds[i].hidden {
+            visible_subs = visible_subs + 1usize
+        }
+    }
+    if visible_subs > 0usize {
+        String.push_str(inout out, "    for ($i = 1; $i -lt $elements.Count; $i++) {\n")
+        String.push_str(inout out, "        $w = $elements[$i].Extent.Text\n")
+        String.push_str(inout out, "        if ($w -ceq $wordToComplete -and $i -eq ($elements.Count - 1)) { break }\n")
+        String.push_str(inout out, "        switch -Exact -CaseSensitive ($cmdPath) {\n")
+        String.push_str(inout out, "            '' {\n")
+        String.push_str(inout out, "                switch -Exact -CaseSensitive ($w) {\n")
+        for i in 0usize..sub_count {
+            if spec.subcmds[i].hidden {
+                continue
+            }
+            let sname = String.as_str(spec.subcmds[i].name)
+            String.push_str(inout out, "                    ")
+            push_ps_string(inout out, sname)
+            String.push_str(inout out, " { $cmdPath = ")
+            push_ps_string(inout out, sname)
+            String.push_str(inout out, " }\n")
+            for ai in 0usize..Vec.len(spec.subcmds[i].aliases) {
+                String.push_str(inout out, "                    ")
+                push_ps_string(inout out, String.as_str(spec.subcmds[i].aliases[ai]))
+                String.push_str(inout out, " { $cmdPath = ")
+                push_ps_string(inout out, sname)
+                String.push_str(inout out, " }\n")
+            }
+        }
+        String.push_str(inout out, "                }\n")
+        String.push_str(inout out, "            }\n")
+        for i in 0usize..sub_count {
+            if (!spec.subcmds[i].hidden) and spec.subcmds[i].has_nested {
+                push_ps_nested_transitions(
+                    inout out,
+                    in spec,
+                    spec.subcmds[i].nested_idx,
+                    String.as_str(spec.subcmds[i].name),
+                )
+            }
+        }
+        String.push_str(inout out, "        }\n")
+        String.push_str(inout out, "    }\n")
+    }
+
+    // Collect global flag items.
+    String.push_str(inout out, "    $items = @(\n")
+    for i in 0usize..flag_count {
+        if !spec.flags[i].has_subcmd {
+            push_ps_flag_items(inout out, in spec.flags[i], "        ")
+        }
+    }
+    if !spec_has_global_short(in spec, 'h') {
+        push_ps_completion_item(inout out, "-h", "ParameterName", "Print help information", "        ")
+    }
+    if !spec_has_global_long(in spec, "help") {
+        push_ps_completion_item(inout out, "--help", "ParameterName", "Print help information", "        ")
+    }
+    if String.len(spec.version) > 0usize {
+        if !spec_has_global_short(in spec, 'V') {
+            push_ps_completion_item(inout out, "-V", "ParameterName", "Print version information", "        ")
+        }
+        if !spec_has_global_long(in spec, "version") {
+            push_ps_completion_item(inout out, "--version", "ParameterName", "Print version information", "        ")
+        }
+    }
+    String.push_str(inout out, "    )\n")
+
+    // Check active subcommand value options and collect subcommand items before global value fallback.
+    if visible_subs > 0usize {
+        String.push_str(inout out, "    switch -Exact -CaseSensitive ($cmdPath) {\n")
+        String.push_str(inout out, "        '' {\n")
+        String.push_str(inout out, "            $items += @(\n")
+        for i in 0usize..sub_count {
+            if spec.subcmds[i].hidden {
+                continue
+            }
+            push_ps_completion_item(
+                inout out,
+                String.as_str(spec.subcmds[i].name),
+                "Command",
+                String.as_str(spec.subcmds[i].about),
+                "                ",
+            )
+        }
+        String.push_str(inout out, "            )\n")
+        String.push_str(inout out, "        }\n")
+        for i in 0usize..sub_count {
+            if spec.subcmds[i].hidden {
+                continue
+            }
+            if spec.subcmds[i].has_nested {
+                push_ps_nested_cases(inout out, in spec, spec.subcmds[i].nested_idx, String.as_str(spec.subcmds[i].name))
+                continue
+            }
+            String.push_str(inout out, "        ")
+            push_ps_string(inout out, String.as_str(spec.subcmds[i].name))
+            String.push_str(inout out, " {\n")
+            let fi_len = Vec.len(spec.subcmds[i].flag_indices)
+            for j in 0usize..fi_len {
+                let fidx = spec.subcmds[i].flag_indices[j]
+                push_ps_value_case(inout out, in spec.flags[fidx], "            ")
+            }
+            String.push_str(inout out, "            $items += @(\n")
+            for j in 0usize..fi_len {
+                let fidx = spec.subcmds[i].flag_indices[j]
+                push_ps_flag_items(inout out, in spec.flags[fidx], "                ")
+            }
+            String.push_str(inout out, "            )\n")
+            String.push_str(inout out, "        }\n")
+        }
+        String.push_str(inout out, "    }\n")
+    }
+
+    // Check global option possible_values as fallback when the active subcommand did not match.
+    for i in 0usize..flag_count {
+        if !spec.flags[i].has_subcmd {
+            push_ps_value_case(inout out, in spec.flags[i], "    ")
+        }
+    }
+
+    String.push_str(inout out, "    $items | Where-Object { $_.CompletionText.StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase) }\n")
+    String.push_str(inout out, "}\n")
+
+    move out
 }
 
 test "bash zsh and fish completions include flags subcommands and escaping" {
@@ -751,37 +1789,37 @@ test "bash zsh and fish completions include flags subcommands and escaping" {
 
     let b_script = bash(in spec)
     let b = String.as_str(b_script)
-    assert(str_contains(b, "_my_cli_completions()"))
-    assert(str_contains(b, "complete -F _my_cli_completions my-cli"))
-    assert(str_contains(b, "local -a global_opts=(-v --verbose -o --output -h --help -V --version)"))
-    assert(str_contains(b, "local -a subcmds=(build test)"))
-    assert(str_contains(b, "mapfile -t COMPREPLY < <(compgen -f -- \"${cur}\")"))
-    assert(!str_contains(b, "compgen -W"))
-    assert(str_contains(b, "-o|--output)"))
-    assert(str_contains(b, "sub_opts=(-r --release)"))
+    assert(tstr.contains(b, "_my_cli_completions()"))
+    assert(tstr.contains(b, "complete -F _my_cli_completions -- my-cli"))
+    assert(tstr.contains(b, "local -a global_opts=(-v --verbose -o --output -h --help -V --version)"))
+    assert(tstr.contains(b, "local -a subcmds=(build test)"))
+    assert(tstr.contains(b, "mapfile -t COMPREPLY < <(compgen -f -- \"${cur}\")"))
+    assert(!tstr.contains(b, "compgen -W"))
+    assert(tstr.contains(b, "-o|--output)"))
+    assert(tstr.contains(b, "sub_opts=(-r --release)"))
 
     let z_script = zsh(in spec)
     let z = String.as_str(z_script)
-    assert(str_contains(z, "#compdef my-cli"))
-    assert(str_contains(z, "_arguments -C"))
-    assert(str_contains(z, "'(-v --verbose)'{'-v','--verbose'}"))
-    assert(str_contains(z, "user'\\''s \\[debug\\]\\: \\$HOME logs"))
-    assert(str_contains(z, "path\\\\file"))
-    assert(str_contains(z, ":FILE:_files"))
-    assert(str_contains(z, "'build:Compile target\\: fast'\\''s mode'"))
-    assert(str_contains(z, "'(-r --release)'{'-r','--release'}'[Optimize output]'"))
+    assert(tstr.contains(z, "#compdef my-cli"))
+    assert(tstr.contains(z, "_arguments -C"))
+    assert(tstr.contains(z, "'(-v --verbose)'{'-v','--verbose'}"))
+    assert(tstr.contains(z, "user'\\''s \\[debug\\]\\: \\$HOME logs"))
+    assert(tstr.contains(z, "path\\\\file"))
+    assert(tstr.contains(z, ":FILE:_files"))
+    assert(tstr.contains(z, "'build:Compile target\\: fast'\\''s mode'"))
+    assert(tstr.contains(z, "'(-r --release)'{'-r','--release'}'[Optimize output]'"))
     // Subcommand with zero scoped flags still emits a case arm with global flags.
-    assert(str_contains(z, "                test)\n                    _arguments \\\n"))
-    assert(str_contains(z, "_my_cli \"$@\""))
+    assert(tstr.contains(z, "                test)\n                    _arguments \\\n"))
+    assert(tstr.contains(z, "_my_cli \"$@\""))
 
     let f_script = fish(in spec)
     let f = String.as_str(f_script)
-    assert(str_contains(f, "complete -c 'my-cli' -s 'v' -l 'verbose' -d 'Print user\\'s [debug]: $HOME logs'"))
-    assert(str_contains(f, "complete -c 'my-cli' -s 'o' -l 'output' -r -d 'Write path\\\\file'"))
-    assert(str_contains(f, "complete -c 'my-cli' -s 'h' -l 'help'"))
-    assert(str_contains(f, "complete -c 'my-cli' -s 'V' -l 'version'"))
-    assert(str_contains(f, "complete -c 'my-cli' -f -n '__fish_use_subcommand' -a 'build' -d 'Compile target: fast\\'s mode'"))
-    assert(str_contains(f, "complete -c 'my-cli' -n '__fish_seen_subcommand_from \\'build\\'' -s 'r' -l 'release' -d 'Optimize output'"))
+    assert(tstr.contains(f, "complete -c 'my-cli' -s 'v' -l 'verbose' -d 'Print user\\'s [debug]: $HOME logs'"))
+    assert(tstr.contains(f, "complete -c 'my-cli' -s 'o' -l 'output' -r -d 'Write path\\\\file'"))
+    assert(tstr.contains(f, "complete -c 'my-cli' -s 'h' -l 'help'"))
+    assert(tstr.contains(f, "complete -c 'my-cli' -s 'V' -l 'version'"))
+    assert(tstr.contains(f, "complete -c 'my-cli' -f -n '__fish_use_subcommand' -a 'build' -d 'Compile target: fast\\'s mode'"))
+    assert(tstr.contains(f, "complete -c 'my-cli' -n '__fish_seen_subcommand_from \\'build\\'' -s 'r' -l 'release' -d 'Optimize output'"))
 }
 
 test "completions handle partial help shadowing and adversarial inputs safely" {
@@ -796,29 +1834,226 @@ test "completions handle partial help shadowing and adversarial inputs safely" {
 
     let b_script = bash(in spec)
     let b = String.as_str(b_script)
-    assert(str_contains(b, "# Bash completion script for bad name $(id)\n"))
-    assert(str_contains(b, "'-)' '--evil$(x)' --help --version)"))
-    assert(str_contains(b, "'-)'|'--evil$(x)')"))
-    assert(str_contains(b, "'-*'|--arg)"))
-    assert(str_contains(b, "'sub; echo '\\''pwn'\\'''"))
+    assert(tstr.contains(b, "# Bash completion script for bad name $(id)\n"))
+    assert(tstr.contains(b, "'-)' '--evil$(x)' --help --version)"))
+    assert(tstr.contains(b, "'-)'|'--evil$(x)')"))
+    assert(tstr.contains(b, "'-*'|--arg)"))
+    assert(tstr.contains(b, "'sub; echo '\\''pwn'\\'''"))
 
     let z_script = zsh(in spec)
     let z = String.as_str(z_script)
-    assert(str_contains(z, "#compdef bad_name_$(id)\n"))
-    assert(str_contains(z, "'--help[Print help information]'"))
-    assert(!str_contains(z, "'-h','--help'"))
-    assert(str_contains(z, "'--version[Print version information]'"))
-    assert(!str_contains(z, "'-V','--version'"))
-    assert(str_contains(z, "{'-\\)','--evil\\$\\(x\\)'}"))
+    assert(tstr.contains(z, "#compdef bad_name_$(id)\n"))
+    assert(tstr.contains(z, "'--help[Print help information]'"))
+    assert(!tstr.contains(z, "'-h','--help'"))
+    assert(tstr.contains(z, "'--version[Print version information]'"))
+    assert(!tstr.contains(z, "'-V','--version'"))
+    assert(tstr.contains(z, "{'-\\)','--evil\\$\\(x\\)'}"))
 
     let f_script = fish(in spec)
     let f = String.as_str(f_script)
-    assert(str_contains(f, "# Fish completion script for bad name $(id)\n"))
-    assert(str_contains(f, "complete -c 'bad name $(id)' -l 'help' -d 'Print help information'\n"))
-    assert(!str_contains(f, "-s 'h' -l 'help'"))
-    assert(str_contains(f, "complete -c 'bad name $(id)' -l 'version' -d 'Print version information'\n"))
-    assert(!str_contains(f, "-s 'V' -l 'version'"))
-    assert(str_contains(f, "-n '__fish_seen_subcommand_from \\'sub; echo \\\\\\'pwn\\\\\\'\\''"))
-    assert(str_contains(f, "-s ')'"))
-    assert(str_contains(f, "-s '*'"))
+    assert(tstr.contains(f, "# Fish completion script for bad name $(id)\n"))
+    assert(tstr.contains(f, "complete -c 'bad name $(id)' -l 'help' -d 'Print help information'\n"))
+    assert(!tstr.contains(f, "-s 'h' -l 'help'"))
+    assert(tstr.contains(f, "complete -c 'bad name $(id)' -l 'version' -d 'Print version information'\n"))
+    assert(!tstr.contains(f, "-s 'V' -l 'version'"))
+    assert(tstr.contains(f, "-n '__fish_seen_subcommand_from \\'sub; echo \\\\\\'pwn\\\\\\'\\''"))
+    assert(tstr.contains(f, "-s ')'"))
+    assert(tstr.contains(f, "-s '*'"))
+}
+
+test "completions respect hidden aliases possible_values nested subcommands and powershell" {
+    var add_spec = parser.Spec.new("add", "Add a remote")
+    parser.Spec.add_flag(inout add_spec, "fetch", 'f', "Fetch immediately")
+    parser.Spec.add_flag(inout add_spec, "internal-add", 0u8, "Hidden add flag")
+    assert(parser.Spec.hidden(inout add_spec, "internal-add"))
+
+    var remote_spec = parser.Spec.new("remote", "Manage remotes")
+    parser.Spec.add_flag(inout remote_spec, "verbose", 'v', "Verbose remote output")
+    assert(parser.Spec.subcommand_spec(inout remote_spec, move add_spec))
+    assert(parser.Spec.alias(inout remote_spec, "add", "create"))
+
+    var spec = parser.Spec.new("gitx", "Nested tool")
+    parser.Spec.set_version(inout spec, "1.0.0")
+    parser.Spec.option_with_default(inout spec, "mode", 'm', "MODE", "debug", "Build's mode")
+    let modes: [Str; 2] = ["debug", "release"]
+    assert(parser.Spec.option_possible_values(inout spec, "mode", Slice.as_view(modes)))
+    assert(parser.Spec.alias(inout spec, "mode", "profile"))
+    parser.Spec.add_flag(inout spec, "secret-flag", 0u8, "Do not show")
+    assert(parser.Spec.hidden(inout spec, "secret-flag"))
+    parser.Spec.add_subcommand(inout spec, "secret-cmd", "Hidden command")
+    assert(parser.Spec.hidden(inout spec, "secret-cmd"))
+    assert(parser.Spec.subcommand_spec(inout spec, move remote_spec))
+    assert(parser.Spec.alias(inout spec, "remote", "rem"))
+
+    let b = bash(in spec)
+    let bs = String.as_str(b)
+    assert(!tstr.contains(bs, "secret-flag"))
+    assert(!tstr.contains(bs, "secret-cmd"))
+    assert(!tstr.contains(bs, "internal-add"))
+    assert(tstr.contains(bs, "--profile"))
+    assert(tstr.contains(bs, "local -a pv=(debug release)"))
+    assert(tstr.contains(bs, "remote/add"))
+    assert(tstr.contains(bs, "remote|rem)"))
+    assert(tstr.contains(bs, "add|create)"))
+    assert(!tstr.contains(bs, "compgen -W"))
+
+    let z = zsh(in spec)
+    let zs = String.as_str(z)
+    assert(!tstr.contains(zs, "secret-flag"))
+    assert(!tstr.contains(zs, "secret-cmd"))
+    assert(!tstr.contains(zs, "internal-add"))
+    assert(tstr.contains(zs, ":MODE:(debug release)"))
+    assert(tstr.contains(zs, "--profile"))
+    assert(tstr.contains(zs, "_gitx_remote_add_1()"))
+
+    let f = fish(in spec)
+    let fs = String.as_str(f)
+    assert(!tstr.contains(fs, "secret-flag"))
+    assert(!tstr.contains(fs, "secret-cmd"))
+    assert(!tstr.contains(fs, "internal-add"))
+    assert(tstr.contains(fs, "-l 'profile'"))
+    assert(tstr.contains(fs, "-f -a 'debug release'"))
+    assert(tstr.contains(fs, "__fish_seen_subcommand_from \\'remote\\' \\'rem\\'; and __fish_seen_subcommand_from \\'add\\' \\'create\\'"))
+
+    let ps = generate_powershell(in spec)
+    let pss = String.as_str(ps)
+    assert(tstr.contains(pss, "Register-ArgumentCompleter -Native -CommandName 'gitx' -ScriptBlock"))
+    assert(tstr.contains(pss, "Build''s mode"))
+    assert(tstr.contains(pss, "if ($prev -cin @('-m', '--mode', '--profile'))"))
+    assert(tstr.contains(pss, "$vals = @('debug', 'release')"))
+    assert(tstr.contains(pss, "StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase)"))
+    assert(tstr.contains(pss, "switch -Exact -CaseSensitive ($cmdPath)"))
+    assert(tstr.contains(pss, "'remote/add'"))
+    assert(tstr.contains(pss, "'rem' { $cmdPath = 'remote' }"))
+    assert(tstr.contains(pss, "'create' { $cmdPath = 'remote/add' }"))
+    assert(!tstr.contains(pss, "-like "))
+    assert(!tstr.contains(pss, "secret-flag"))
+    assert(!tstr.contains(pss, "secret-cmd"))
+    assert(!tstr.contains(pss, "internal-add"))
+}
+
+test "adversarial fish zsh and powershell completion escaping and precedence" {
+    // Fish -a command/var injection, Zsh :(...) eval injection, and PowerShell smart-quote breakout.
+    var spec = parser.Spec.new("sec-cli", "Security test")
+    parser.Spec.add_option(inout spec, "target", 't', "TARGET", "", false, "Target mode")
+    let bad_vals: [Str; 7] = [
+        "(echo INJECTED)",
+        "$HOME",
+        "'a'b'",
+        "a;b",
+        "a>b",
+        "a'b",
+        "a b",
+    ]
+    assert(parser.Spec.option_possible_values(inout spec, "target", Slice.as_view(bad_vals)))
+    parser.Spec.multi_option(inout spec, "include", 'I', "DIR", "Include directory")
+    parser.Spec.add_flag(inout spec, "verbose", 'v', "Lowercase v")
+    parser.Spec.add_flag(inout spec, "upper-v", 'V', "Uppercase V")
+
+    // Smart quote U+2019 (0xE2 0x80 0x99) plus PowerShell metacharacters in description.
+    let smart_desc_bytes: [u8; 31] = [
+        '\'', '"', '`', '$', 'H', 'O', 'M', 'E', ' ', '$', '(', 'i', 'd', ')', '\n',
+        0xE2u8, 0x80u8, 0x99u8,
+        ';', ' ', 'w', 'r', 'i', 't', 'e', '-', 'h', 'o', 's', 't', ' ',
+    ]
+    parser.Spec.add_flag(inout spec, "tricky", 0u8, Slice.as_view(smart_desc_bytes))
+
+    // Subcommand shadowing global --target with its own possible_values and an adversarial subcommand name.
+    parser.Spec.add_subcommand(inout spec, "sub(id)", "Adversarial subcommand")
+    assert(parser.Spec.add_subcommand_option(inout spec, "sub(id)", "target", 't', "SUBTARGET", "", false, "Sub target"))
+    var nested = parser.Spec.new("deploy", "Deploy")
+    parser.Spec.add_option(inout nested, "target", 't', "ENV", "", false, "Deploy target")
+    let envs: [Str; 2] = ["staging", "prod"]
+    assert(parser.Spec.option_possible_values(inout nested, "target", Slice.as_view(envs)))
+    assert(parser.Spec.subcommand_spec(inout spec, move nested))
+
+    // Fish -a must double-quote unsafe values and unsafe subcommand names.
+    let f = fish(in spec)
+    let fs = String.as_str(f)
+    assert(tstr.contains(fs, "\\'(echo INJECTED)\\'"))
+    assert(tstr.contains(fs, "\\'$HOME\\'"))
+    assert(tstr.contains(fs, "\\'\\\\\\'a\\\\\\'b\\\\\\'\\'"))
+    assert(tstr.contains(fs, "-a '\\'sub(id)\\''"))
+
+    // Zsh :(...) must backslash-escape metacharacters and single quotes for eval, and mark multi_option with *.
+    let z = zsh(in spec)
+    let zs = String.as_str(z)
+    assert(tstr.contains(zs, "a\\;b"))
+    assert(tstr.contains(zs, "a\\>b"))
+    assert(tstr.contains(zs, "a\\'\\''b"))
+    assert(tstr.contains(zs, "a\\ b"))
+    assert(tstr.contains(zs, "'*'{'-I','--include'}'[Include directory]:DIR:_files'"))
+
+    // Bash must put subcommand value cases before global value cases and use -- before command name.
+    let b = bash(in spec)
+    let bs = String.as_str(b)
+    assert(tstr.contains(bs, "complete -F _sec_cli_completions -- sec-cli"))
+    let sub_pos = match tstr.find(bs, "staging prod") {
+        .Some(p) => p,
+        .None => 999999usize,
+    }
+    let glob_pos = match tstr.find(bs, "'(echo INJECTED)'") {
+        .Some(p) => p,
+        .None => 0usize,
+    }
+    assert(sub_pos < glob_pos)
+
+    // PowerShell must double U+2019 smart quote, keep -cin/-ceq/case-sensitive switch,
+    // avoid duplicate -h/--help in nested cases, and check subcommand values before global values.
+    let ps = generate_powershell(in spec)
+    let pss = String.as_str(ps)
+    let doubled_smart: [u8; 6] = [0xE2u8, 0x80u8, 0x99u8, 0xE2u8, 0x80u8, 0x99u8]
+    assert(tstr.contains(pss, Slice.as_view(doubled_smart)))
+    assert(tstr.contains(pss, "''\"`$HOME $(id) "))
+    assert(tstr.contains(pss, "if ($prev -cin @("))
+    assert(tstr.contains(pss, "$last -ceq $wordToComplete"))
+    assert(tstr.contains(pss, "switch -Exact -CaseSensitive ($cmdPath)"))
+    let ps_sub_pos = match tstr.find(pss, "$vals = @('staging', 'prod')") {
+        .Some(p) => p,
+        .None => 999999usize,
+    }
+    let ps_glob_pos = match tstr.find(pss, "$vals = @('(echo INJECTED)'") {
+        .Some(p) => p,
+        .None => 0usize,
+    }
+    assert(ps_sub_pos < ps_glob_pos)
+    // Verify -h appears exactly once (not duplicated by nested deploy case).
+    let first_h = match tstr.find(pss, "CompletionResult]::new('-h'") {
+        .Some(p) => p,
+        .None => 0usize,
+    }
+    assert(first_h > 0usize)
+    let rest_after_h = Slice.sub(pss, first_h + 1usize, Slice.len(pss))
+    assert(!tstr.contains(rest_after_h, "CompletionResult]::new('-h'"))
+}
+
+fn verify_complete_alloc_lifecycle() needs Alloc {
+    var sub = parser.Spec.new("push", "Push branch")
+    parser.Spec.add_flag(inout sub, "force", 'f', "Force push")
+    var spec = parser.Spec.new("repo", "Repo tool")
+    parser.Spec.set_version(inout spec, "1.0.0")
+    parser.Spec.option_with_default(inout spec, "fmt", 0u8, "FMT", "json", "Output format")
+    let fmts: [Str; 2] = ["json", "text"]
+    assert(parser.Spec.option_possible_values(inout spec, "fmt", Slice.as_view(fmts)))
+    assert(parser.Spec.subcommand_spec(inout spec, move sub))
+
+    let _ = bash(in spec)
+    let _ = zsh(in spec)
+    let _ = fish(in spec)
+    let _ = generate_powershell(in spec)
+}
+
+test "cli complete passes strict TestingAllocator leak checks" {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 8192usize)
+    with Alloc = ta {
+        verify_complete_alloc_lifecycle()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }
