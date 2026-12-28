@@ -20500,10 +20500,12 @@ private:
                         m_diags.error("E_SEMA_KERNEL_UNSUPPORTED_CALL", m_ast.spans[id],
                                       "'Sys." + std::string(mname) + "' is not allowed inside @kernel");
                     }
-                    const bool isPtrIntrinsic = (mname == "slice_ptr" || mname == "mut_slice_ptr");
+                    const bool isPtrIntrinsic =
+                        (mname == "slice_ptr" || mname == "mut_slice_ptr" || mname == "cstr_ptr");
+                    const bool allowStdMemIntrinsic = isPtrIntrinsic || (mname == "raw_copy_from");
                     (void)checkSysIntrinsicAccess(m_curMod, m_ast.spans[id], "'Sys." + std::string(mname) + "'",
-                                                  /*allowStdMemPointer=*/isPtrIntrinsic);
-                    if (!isPtrIntrinsic && mname != "cstr_ptr") {
+                                                  /*allowStdMemPointer=*/allowStdMemIntrinsic);
+                    if (!isPtrIntrinsic && mname != "raw_copy_from" && mname != "raw_copy_to") {
                         m_out.usesSyscall = true;
                     }
                     const bool allowFirstInout = (mname == "raw_copy_from" || mname == "os_entropy");

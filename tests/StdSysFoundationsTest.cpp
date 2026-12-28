@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1904,19 +1906,28 @@ fn main() needs Alloc {
     assert(st.live_bytes == 0usize)
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| { assert(false) })
 
-    // 4. Direct recursive function containing `with Alloc`.
+    // 4. Direct recursive function containing `with Alloc` and zero-libc c_strlen.
     let rsum = recursive_with_alloc(4i64, inout ta)
     assert(rsum == 10i64)
+    assert(mem.c_strlen("stria") == 5usize)
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| { assert(false) })
 
     io.println("portable-scoped-alloc-ok")
 }
 )"));
 
+    const auto readFile = [](const std::filesystem::path& p) -> std::string {
+        std::ifstream ifs(p, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+    };
+
     const auto c11Path = guard.path() / "portable.c";
     const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", c11Path.string()});
     ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
     EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+    const std::string bootC = readFile(c11Path);
+    EXPECT_EQ(bootC.find("#include <windows.h>"), std::string::npos) << "std/mem must not pull OS syscall headers";
+    EXPECT_EQ(bootC.find("<sys/syscall.h>"), std::string::npos) << "std/mem must not pull OS syscall headers";
     compileAndRunStrictC11(c11Path, guard.path(), "portable-scoped-alloc-ok\n", "portable_scoped_cc");
 
 #if defined(__linux__) && defined(__x86_64__)
@@ -1930,6 +1941,9 @@ fn main() needs Alloc {
         ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stderrText;
         EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
     }
+    const std::string selfC = readFile(selfCPath);
+    EXPECT_EQ(selfC.find("#include <windows.h>"), std::string::npos) << "std/mem must not pull OS syscall headers";
+    EXPECT_EQ(selfC.find("<sys/syscall.h>"), std::string::npos) << "std/mem must not pull OS syscall headers";
     compileAndRunStrictC11(selfCPath, guard.path(), "portable-scoped-alloc-ok\n", "portable_scoped_self_cc");
 
     const auto natBin = guard.path() / "portable_native";

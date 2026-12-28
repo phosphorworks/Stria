@@ -5014,6 +5014,16 @@ private:
             }
             return true;
         }
+        if (tk == TargetKind::SysCStrPtr && argCount == 1U) {
+            const NodeId argExpr = m_ast.a[m_ast.listPool[argStart]];
+            if (!emitExpr(argExpr, true)) {
+                return false;
+            }
+            if (!m_isMemory64) {
+                op(0xADU); // i64.extend_i32_u
+            }
+            return true;
+        }
         if ((tk == TargetKind::SysRawCopyFrom || tk == TargetKind::SysRawCopyTo) && argCount == 3U) {
             const bool isFrom = (tk == TargetKind::SysRawCopyFrom);
             const NodeId sliceExpr = m_ast.a[m_ast.listPool[argStart + (isFrom ? 0U : 1U)]];
