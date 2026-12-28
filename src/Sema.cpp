@@ -2075,7 +2075,7 @@ private:
             const auto& env = m_modules[modId];
             if (env.isStd
                 && (env.pathStr == "std/os/linux" || env.pathStr == "std/os/freebsd" || env.pathStr == "std/os/macos"
-                    || env.pathStr == "std/os/windows" || env.pathStr == "std/os/signals"
+                    || env.pathStr == "std/os/windows" || env.pathStr == "std/os/signals" || env.pathStr == "std/os/dl"
                     || env.pathStr == "std/sys/io_uring" || env.pathStr == "std/sys/mmap"
                     || env.pathStr == "std/rand/entropy" || (allowStdMemPointer && env.pathStr == "std/mem"))) {
                 return true;

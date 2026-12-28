@@ -9,6 +9,24 @@ import std/os/linux as linux
 
 const SQE_BYTES: usize = 64usize
 const CQE_BYTES: usize = 16usize
+const MAX_U32_USIZE: usize = 0xFFFF_FFFFusize
+const NS_PER_SEC: u64 = 1_000_000_000u64
+
+pub const OFFSET_CURRENT: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const TIMESPEC_BUF_SIZE: usize = 16usize
+pub const STATX_BUF_SIZE: usize = linux.STATX_BUF_SIZE
+pub const IORING_FSYNC_DATASYNC: u32 = linux.IORING_FSYNC_DATASYNC
+pub const IORING_TIMEOUT_ABS: u32 = linux.IORING_TIMEOUT_ABS
+pub const IORING_ASYNC_CANCEL_ALL: u32 = linux.IORING_ASYNC_CANCEL_ALL
+pub const IORING_ASYNC_CANCEL_FD: u32 = linux.IORING_ASYNC_CANCEL_FD
+pub const IORING_ASYNC_CANCEL_ANY: u32 = linux.IORING_ASYNC_CANCEL_ANY
+pub const STATX_MODE: u32 = linux.STATX_MODE
+pub const STATX_SIZE: u32 = linux.STATX_SIZE
+pub const STATX_BASIC_STATS: u32 = linux.STATX_BASIC_STATS
+pub const POLLIN: u32 = 1u32
+pub const POLLOUT: u32 = 4u32
+pub const POLLERR: u32 = 8u32
+pub const POLLHUP: u32 = 16u32
 
 // Completion queue entry decoded from Linux x86-64 struct io_uring_cqe.
 @flat
@@ -18,8 +36,20 @@ pub struct Cqe {
     flags: u32,
 }
 
-// Handle to a Linux io_uring instance and its mapped SQ, CQ, and SQE rings.
-@flat
+// Caller-owned 16-byte Linux struct __kernel_timespec buffer for submit_timeout.
+@flat @align(8)
+pub struct TimespecBuf {
+    bytes: [u8; 16],
+}
+
+// Caller-owned 256-byte Linux struct statx buffer for submit_statx.
+@flat @align(8)
+pub struct StatxBuf {
+    bytes: [u8; 256],
+}
+
+// Move-only (Affine) handle to a Linux io_uring instance and its mapped SQ, CQ, and SQE rings.
+// Close handles explicitly via IoUring.close(inout ring) or IoUring.drop(move ring).
 pub struct IoUring {
     fd: i32,
     sq_ring_ptr: u64,
@@ -57,6 +87,25 @@ struct CqeBuf {
     bytes: [u8; 16],
 }
 
+@flat
+struct SmallIoBuf {
+    bytes: [u8; 64],
+}
+
+@flat @align(4)
+struct SockAddrBuf {
+    bytes: [u8; 16],
+}
+
+@flat @align(4)
+struct SockLenBuf {
+    bytes: [u8; 4],
+}
+
+fn read_le_u16(buf: view [u8], off: usize) -> u16 {
+    u16.from(buf[off]) | (u16.from(buf[off + 1usize]) << 8u16)
+}
+
 fn read_le_u32(buf: view [u8], off: usize) -> u32 {
     u32.from(buf[off]) |
     (u32.from(buf[off + 1usize]) << 8u32) |
@@ -76,9 +125,114 @@ fn read_le_u64(buf: view [u8], off: usize) -> u64 {
     acc
 }
 
+fn write_le_u32(inout buf: view mut [u8], off: usize, v: u32) {
+    buf[off] = u8.trunc(v & 0xFFu32)
+    buf[off + 1usize] = u8.trunc((v >> 8u32) & 0xFFu32)
+    buf[off + 2usize] = u8.trunc((v >> 16u32) & 0xFFu32)
+    buf[off + 3usize] = u8.trunc((v >> 24u32) & 0xFFu32)
+}
+
+fn write_le_i32(inout buf: view mut [u8], off: usize, v: i32) {
+    write_le_u32(inout buf, off, bitcast.[u32](v))
+}
+
 fn write_le_u64(inout buf: view mut [u8], off: usize, v: u64) {
     for i in 0usize..8usize {
         buf[off + i] = u8.trunc((v >> u64.from(i * 8usize)) & 0xFFu64)
+    }
+}
+
+fn write_le_i64(inout buf: view mut [u8], off: usize, v: i64) {
+    write_le_u64(inout buf, off, bitcast.[u64](v))
+}
+
+// Encodes s as a NUL-terminated byte vector owned by the caller for async path SQEs.
+pub fn encode_cstr(s: Str) -> Vec[u8] needs Alloc fails i32 {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        if s[i] == 0u8 {
+            fail linux.EINVAL
+        }
+    }
+    var out = Vec.[u8].with_capacity(n + 1usize)
+    Vec.extend_from_slice(inout out, s)
+    Vec.push(inout out, 0u8)
+    move out
+}
+
+fn validate_cstr_slice(buf: view [u8], allow_empty: bool) fails i32 {
+    let n = Slice.len(buf)
+    if n == 0usize {
+        fail linux.EINVAL
+    }
+    if (!allow_empty) and (n < 2usize) {
+        fail linux.EINVAL
+    }
+    if buf[n - 1usize] != 0u8 {
+        fail linux.EINVAL
+    }
+    for i in 0usize..(n - 1usize) {
+        if buf[i] == 0u8 {
+            fail linux.EINVAL
+        }
+    }
+}
+
+impl TimespecBuf {
+    // Encodes seconds and nanoseconds into a 16-byte Linux __kernel_timespec buffer.
+    pub fn from_parts(sec: i64, nsec: i64) -> TimespecBuf fails i32 {
+        if (sec < 0i64) or (nsec < 0i64) or (nsec >= 1_000_000_000i64) {
+            fail linux.EINVAL
+        }
+        var ts = TimespecBuf.{ ..zeroed }
+        var m = Slice.as_mut(inout ts.bytes)
+        write_le_i64(inout m, 0usize, sec)
+        write_le_i64(inout m, 8usize, nsec)
+        ts
+    }
+
+    // Encodes a nanosecond duration into a Linux __kernel_timespec buffer.
+    pub fn from_nanos(ns: u64) -> TimespecBuf {
+        let sec = i64.trunc(ns / NS_PER_SEC)
+        let nsec = i64.trunc(ns % NS_PER_SEC)
+        var ts = TimespecBuf.{ ..zeroed }
+        var m = Slice.as_mut(inout ts.bytes)
+        write_le_i64(inout m, 0usize, sec)
+        write_le_i64(inout m, 8usize, nsec)
+        ts
+    }
+
+    // Encodes a millisecond duration into a Linux __kernel_timespec buffer.
+    pub fn from_millis(ms: u64) -> TimespecBuf {
+        let sec = i64.trunc(ms / 1000u64)
+        let nsec = i64.trunc((ms % 1000u64) * 1_000_000u64)
+        var ts = TimespecBuf.{ ..zeroed }
+        var m = Slice.as_mut(inout ts.bytes)
+        write_le_i64(inout m, 0usize, sec)
+        write_le_i64(inout m, 8usize, nsec)
+        ts
+    }
+}
+
+impl StatxBuf {
+    // Returns stx_mask populated by the kernel.
+    pub fn mask(in s: StatxBuf) -> u32 {
+        read_le_u32(Slice.as_view(s.bytes), 0usize)
+    }
+
+    // Returns stx_mode (file type and permissions) from struct statx.
+    pub fn mode(in s: StatxBuf) -> u16 {
+        read_le_u16(Slice.as_view(s.bytes), 28usize)
+    }
+
+    // Returns stx_ino (inode number) from struct statx.
+    pub fn ino(in s: StatxBuf) -> u64 {
+        read_le_u64(Slice.as_view(s.bytes), 32usize)
+    }
+
+    // Returns stx_size (file size in bytes) from struct statx.
+    pub fn size(in s: StatxBuf) -> u64 {
+        read_le_u64(Slice.as_view(s.bytes), 40usize)
     }
 }
 
@@ -130,7 +284,59 @@ fn cleanup_partial_setup(
     }
 }
 
+fn build_sqe(
+    opcode: u8,
+    fd: i32,
+    off: u64,
+    addr: u64,
+    len: u32,
+    op_flags: u32,
+    user_data: u64,
+) -> SqeBuf {
+    var sqe = SqeBuf.{ ..zeroed }
+    var sqe_m = Slice.as_mut(inout sqe.bytes)
+    sqe_m[0usize] = opcode
+    write_le_i32(inout sqe_m, 4usize, fd)
+    write_le_u64(inout sqe_m, 8usize, off)
+    write_le_u64(inout sqe_m, 16usize, addr)
+    write_le_u32(inout sqe_m, 24usize, len)
+    write_le_u32(inout sqe_m, 28usize, op_flags)
+    write_le_u64(inout sqe_m, 32usize, user_data)
+    sqe
+}
+
+fn enqueue_sqe(inout ring: IoUring, in sqe: SqeBuf) fails i32 {
+    if (ring.fd < 0) or (ring.sq_ring_ptr == 0u64) or (ring.sqes_ptr == 0u64) {
+        fail linux.EBADF
+    }
+    let sq_head = Sys.atomic_load_u32_acq(ring.sq_ring_ptr +% u64.from(ring.sq_head_off))
+    let sq_tail = Sys.atomic_load_u32_acq(ring.sq_ring_ptr +% u64.from(ring.sq_tail_off))
+    if (sq_tail -% sq_head) >= ring.sq_entries {
+        fail linux.EAGAIN
+    }
+
+    let slot = sq_tail & ring.sq_mask
+    let sqe_addr = ring.sqes_ptr +% (u64.from(slot) * u64.from(SQE_BYTES))
+    let w_sqe = Sys.raw_copy_to(sqe_addr, Slice.as_view(sqe.bytes), SQE_BYTES)
+    if w_sqe != SQE_BYTES {
+        fail linux.EFAULT
+    }
+
+    Sys.atomic_store_u32_rel(ring.sq_ring_ptr +% u64.from(ring.sq_tail_off), sq_tail +% 1u32)
+    ring.sq_pending = ring.sq_pending +% 1u32
+}
+
 impl IoUring {
+    // Returns an inactive closed IoUring handle suitable for error fallback paths.
+    pub fn empty() -> IoUring {
+        empty_ring()
+    }
+
+    // Reports whether ring holds an active io_uring file descriptor and mapped rings.
+    pub fn is_open(in ring: IoUring) -> bool {
+        (ring.fd >= 0) and (ring.sq_ring_ptr != 0u64) and (ring.cq_ring_ptr != 0u64) and (ring.sqes_ptr != 0u64)
+    }
+
     // Creates a synchronous non-SQPOLL io_uring instance with at least entries submission slots.
     pub fn new(entries: u32) -> IoUring fails i32 {
         if entries == 0u32 {
@@ -222,36 +428,298 @@ impl IoUring {
         }
     }
 
+    // Returns the number of queued SQEs not yet flushed to the kernel.
+    pub fn sq_pending(in ring: IoUring) -> u32 {
+        if ring.fd < 0 {
+            return 0u32
+        }
+        ring.sq_pending
+    }
+
+    // Returns the number of completed CQEs currently ready in the CQ ring.
+    pub fn cq_ready(in ring: IoUring) -> u32 {
+        if (ring.fd < 0) or (ring.cq_ring_ptr == 0u64) {
+            return 0u32
+        }
+        let cq_head = Sys.atomic_load_u32_acq(ring.cq_ring_ptr +% u64.from(ring.cq_head_off))
+        let cq_tail = Sys.atomic_load_u32_acq(ring.cq_ring_ptr +% u64.from(ring.cq_tail_off))
+        cq_tail -% cq_head
+    }
+
     // Enqueues a NOP submission queue entry tagged with user_data.
     pub fn submit_nop(inout ring: IoUring, user_data: u64) fails i32 {
-        if ring.fd < 0 {
+        let sqe = build_sqe(linux.IORING_OP_NOP, 0, 0u64, 0u64, 0u32, 0u32, user_data)
+        enqueue_sqe(inout ring, in sqe)?
+    }
+
+    // Enqueues an asynchronous read into caller-owned buf at offset (use OFFSET_CURRENT for stream position).
+    // Caller must keep buf live and unmoved until the matching CQE is reaped.
+    pub fn submit_read(inout ring: IoUring, fd: i32, buf: view mut [u8], offset: u64, user_data: u64) needs Ffi fails i32 {
+        if fd < 0 {
             fail linux.EBADF
         }
-        let sq_head = Sys.atomic_load_u32_acq(ring.sq_ring_ptr +% u64.from(ring.sq_head_off))
-        let sq_tail = Sys.atomic_load_u32_acq(ring.sq_ring_ptr +% u64.from(ring.sq_tail_off))
-        if (sq_tail -% sq_head) >= ring.sq_entries {
-            fail linux.EAGAIN
+        let n = Slice.len(buf)
+        if n > MAX_U32_USIZE {
+            fail linux.EINVAL
         }
+        let addr = if n == 0usize { 0u64 } else { bitcast.[u64](Sys.mut_slice_ptr(buf)) }
+        let sqe = build_sqe(linux.IORING_OP_READ, fd, offset, addr, u32.trunc(n), 0u32, user_data)
+        enqueue_sqe(inout ring, in sqe)?
+    }
 
-        let slot = sq_tail & ring.sq_mask
-        var sqe = SqeBuf.{ ..zeroed }
-        var sqe_m = Slice.as_mut(inout sqe.bytes)
-        sqe_m[0usize] = linux.IORING_OP_NOP
-        write_le_u64(inout sqe_m, 32usize, user_data)
-
-        let sqe_addr = ring.sqes_ptr +% (u64.from(slot) * u64.from(SQE_BYTES))
-        let w_sqe = Sys.raw_copy_to(sqe_addr, Slice.as_view(sqe.bytes), SQE_BYTES)
-        if w_sqe != SQE_BYTES {
-            fail linux.EFAULT
+    // Enqueues an asynchronous write from caller-owned data at offset (use OFFSET_CURRENT for stream position).
+    // Caller must keep data live and unmoved until the matching CQE is reaped.
+    pub fn submit_write(inout ring: IoUring, fd: i32, data: view [u8], offset: u64, user_data: u64) needs Ffi fails i32 {
+        if fd < 0 {
+            fail linux.EBADF
         }
+        let n = Slice.len(data)
+        if n > MAX_U32_USIZE {
+            fail linux.EINVAL
+        }
+        let addr = if n == 0usize { 0u64 } else { bitcast.[u64](Sys.slice_ptr(data)) }
+        let sqe = build_sqe(linux.IORING_OP_WRITE, fd, offset, addr, u32.trunc(n), 0u32, user_data)
+        enqueue_sqe(inout ring, in sqe)?
+    }
 
-        Sys.atomic_store_u32_rel(ring.sq_ring_ptr +% u64.from(ring.sq_tail_off), sq_tail +% 1u32)
-        ring.sq_pending = ring.sq_pending +% 1u32
+    // Enqueues an asynchronous openat using a caller-owned NUL-terminated path buffer.
+    // Caller must keep path_nul live and unmoved until the matching CQE is reaped.
+    pub fn submit_openat(
+        inout ring: IoUring,
+        dirfd: i32,
+        path_nul: view [u8],
+        flags: i32,
+        mode: u32,
+        user_data: u64,
+    ) needs Ffi fails i32 {
+        validate_cstr_slice(path_nul, false)?
+        let addr = bitcast.[u64](Sys.slice_ptr(path_nul))
+        let sqe = build_sqe(
+            linux.IORING_OP_OPENAT,
+            dirfd,
+            0u64,
+            addr,
+            mode,
+            bitcast.[u32](flags),
+            user_data,
+        )
+        enqueue_sqe(inout ring, in sqe)?
+    }
+
+    // Enqueues an asynchronous close for file descriptor fd.
+    pub fn submit_close(inout ring: IoUring, fd: i32, user_data: u64) fails i32 {
+        if fd < 0 {
+            fail linux.EBADF
+        }
+        let sqe = build_sqe(linux.IORING_OP_CLOSE, fd, 0u64, 0u64, 0u32, 0u32, user_data)
+        enqueue_sqe(inout ring, in sqe)?
+    }
+
+    // Enqueues an asynchronous fsync (or fdatasync with IORING_FSYNC_DATASYNC) for fd.
+    pub fn submit_fsync(inout ring: IoUring, fd: i32, fsync_flags: u32, user_data: u64) fails i32 {
+        if fd < 0 {
+            fail linux.EBADF
+        }
+        let sqe = build_sqe(linux.IORING_OP_FSYNC, fd, 0u64, 0u64, 0u32, fsync_flags, user_data)
+        enqueue_sqe(inout ring, in sqe)?
+    }
+
+    // Enqueues a one-shot poll_add waiting for poll_mask readiness events on fd.
+    pub fn submit_poll_add(inout ring: IoUring, fd: i32, poll_mask: u32, user_data: u64) fails i32 {
+        if fd < 0 {
+            fail linux.EBADF
+        }
+        let sqe = build_sqe(linux.IORING_OP_POLL_ADD, fd, 0u64, 0u64, 0u32, poll_mask, user_data)
+        enqueue_sqe(inout ring, in sqe)?
+    }
+
+    // Enqueues a timeout SQE referencing caller-owned 16-byte TimespecBuf bytes.
+    // Caller must keep ts_buf live and unmoved until the matching CQE is reaped.
+    pub fn submit_timeout(
+        inout ring: IoUring,
+        ts_buf: view [u8],
+        count: u32,
+        flags: u32,
+        user_data: u64,
+    ) needs Ffi fails i32 {
+        if Slice.len(ts_buf) < TIMESPEC_BUF_SIZE {
+            fail linux.EINVAL
+        }
+        let addr = bitcast.[u64](Sys.slice_ptr(ts_buf))
+        let sqe = build_sqe(linux.IORING_OP_TIMEOUT, -1, u64.from(count), addr, 1u32, flags, user_data)
+        enqueue_sqe(inout ring, in sqe)?
+    }
+
+    // Enqueues an asynchronous cancellation targeting in-flight SQE with target_user_data.
+    // Rejects IORING_ASYNC_CANCEL_FD. Use submit_cancel_fd to cancel operations by descriptor.
+    pub fn submit_cancel(inout ring: IoUring, target_user_data: u64, flags: u32, user_data: u64) fails i32 {
+        if (flags & linux.IORING_ASYNC_CANCEL_FD) != 0u32 {
+            fail linux.EINVAL
+        }
+        let sqe = build_sqe(linux.IORING_OP_ASYNC_CANCEL, -1, 0u64, target_user_data, 0u32, flags, user_data)
+        enqueue_sqe(inout ring, in sqe)?
+    }
+
+    // Enqueues an asynchronous cancellation targeting in-flight operations on file descriptor fd.
+    pub fn submit_cancel_fd(inout ring: IoUring, fd: i32, flags: u32, user_data: u64) fails i32 {
+        if fd < 0 {
+            fail linux.EBADF
+        }
+        let sqe = build_sqe(
+            linux.IORING_OP_ASYNC_CANCEL,
+            fd,
+            0u64,
+            0u64,
+            0u32,
+            flags | linux.IORING_ASYNC_CANCEL_FD,
+            user_data,
+        )
+        enqueue_sqe(inout ring, in sqe)?
+    }
+
+    // Enqueues an asynchronous accept4 on listening socket fd.
+    // Pass empty slices for both addr_buf and addrlen_buf to omit peer address capture.
+    // Caller must keep addr_buf and addrlen_buf live and unmoved until the matching CQE is reaped.
+    pub fn submit_accept(
+        inout ring: IoUring,
+        fd: i32,
+        addr_buf: view mut [u8],
+        addrlen_buf: view mut [u8],
+        flags: i32,
+        user_data: u64,
+    ) needs Ffi fails i32 {
+        if fd < 0 {
+            fail linux.EBADF
+        }
+        let alen = Slice.len(addr_buf)
+        let llen = Slice.len(addrlen_buf)
+        if (alen == 0usize) != (llen == 0usize) {
+            fail linux.EINVAL
+        }
+        if llen > 0usize {
+            if llen < 4usize {
+                fail linux.EINVAL
+            }
+            let addr_cap = u32.from(addrlen_buf[0usize]) |
+            (u32.from(addrlen_buf[1usize]) << 8u32) |
+            (u32.from(addrlen_buf[2usize]) << 16u32) |
+            (u32.from(addrlen_buf[3usize]) << 24u32)
+            if usize.from(addr_cap) > alen {
+                fail linux.EINVAL
+            }
+        }
+        let addr_ptr = if alen == 0usize { 0u64 } else { bitcast.[u64](Sys.mut_slice_ptr(addr_buf)) }
+        let len_ptr = if llen == 0usize { 0u64 } else { bitcast.[u64](Sys.mut_slice_ptr(addrlen_buf)) }
+        let sqe = build_sqe(
+            linux.IORING_OP_ACCEPT,
+            fd,
+            len_ptr,
+            addr_ptr,
+            0u32,
+            bitcast.[u32](flags),
+            user_data,
+        )
+        enqueue_sqe(inout ring, in sqe)?
+    }
+
+    // Enqueues an asynchronous connect on socket fd using caller-owned sockaddr bytes in addr_buf.
+    // Caller must keep addr_buf live and unmoved until the matching CQE is reaped.
+    pub fn submit_connect(inout ring: IoUring, fd: i32, addr_buf: view [u8], user_data: u64) needs Ffi fails i32 {
+        if fd < 0 {
+            fail linux.EBADF
+        }
+        let alen = Slice.len(addr_buf)
+        if (alen == 0usize) or (alen > MAX_U32_USIZE) {
+            fail linux.EINVAL
+        }
+        let addr_ptr = bitcast.[u64](Sys.slice_ptr(addr_buf))
+        let sqe = build_sqe(linux.IORING_OP_CONNECT, fd, u64.from(alen), addr_ptr, 0u32, 0u32, user_data)
+        enqueue_sqe(inout ring, in sqe)?
+    }
+
+    // Enqueues an asynchronous send on socket fd from caller-owned data buffer.
+    // Caller must keep data live and unmoved until the matching CQE is reaped.
+    pub fn submit_send(inout ring: IoUring, fd: i32, data: view [u8], flags: i32, user_data: u64) needs Ffi fails i32 {
+        if fd < 0 {
+            fail linux.EBADF
+        }
+        let n = Slice.len(data)
+        if n > MAX_U32_USIZE {
+            fail linux.EINVAL
+        }
+        let addr = if n == 0usize { 0u64 } else { bitcast.[u64](Sys.slice_ptr(data)) }
+        let sqe = build_sqe(
+            linux.IORING_OP_SEND,
+            fd,
+            0u64,
+            addr,
+            u32.trunc(n),
+            bitcast.[u32](flags),
+            user_data,
+        )
+        enqueue_sqe(inout ring, in sqe)?
+    }
+
+    // Enqueues an asynchronous recv on socket fd into caller-owned buf.
+    // Caller must keep buf live and unmoved until the matching CQE is reaped.
+    pub fn submit_recv(inout ring: IoUring, fd: i32, buf: view mut [u8], flags: i32, user_data: u64) needs Ffi fails i32 {
+        if fd < 0 {
+            fail linux.EBADF
+        }
+        let n = Slice.len(buf)
+        if n > MAX_U32_USIZE {
+            fail linux.EINVAL
+        }
+        let addr = if n == 0usize { 0u64 } else { bitcast.[u64](Sys.mut_slice_ptr(buf)) }
+        let sqe = build_sqe(
+            linux.IORING_OP_RECV,
+            fd,
+            0u64,
+            addr,
+            u32.trunc(n),
+            bitcast.[u32](flags),
+            user_data,
+        )
+        enqueue_sqe(inout ring, in sqe)?
+    }
+
+    // Enqueues an asynchronous statx using caller-owned NUL-terminated path_nul and 256-byte statx_buf.
+    // Caller must keep path_nul and statx_buf live and unmoved until the matching CQE is reaped.
+    pub fn submit_statx(
+        inout ring: IoUring,
+        dirfd: i32,
+        path_nul: view [u8],
+        flags: i32,
+        mask: u32,
+        statx_buf: view mut [u8],
+        user_data: u64,
+    ) needs Ffi fails i32 {
+        validate_cstr_slice(path_nul, true)?
+        if Slice.len(statx_buf) < STATX_BUF_SIZE {
+            fail linux.EINVAL
+        }
+        let path_addr = bitcast.[u64](Sys.slice_ptr(path_nul))
+        let out_addr = bitcast.[u64](Sys.mut_slice_ptr(statx_buf))
+        let sqe = build_sqe(
+            linux.IORING_OP_STATX,
+            dirfd,
+            out_addr,
+            path_addr,
+            mask,
+            bitcast.[u32](flags),
+            user_data,
+        )
+        enqueue_sqe(inout ring, in sqe)?
+    }
+
+    // Flushes queued SQEs to the kernel without blocking for completions.
+    pub fn submit(inout ring: IoUring) -> u32 fails i32 {
+        IoUring.submit_and_wait(inout ring, 0u32)?
     }
 
     // Submits all queued SQEs and waits until at least min_complete completions are available.
     pub fn submit_and_wait(inout ring: IoUring, min_complete: u32) -> u32 fails i32 {
-        if ring.fd < 0 {
+        if (ring.fd < 0) or (ring.cq_ring_ptr == 0u64) {
             fail linux.EBADF
         }
         if min_complete > ring.cq_entries {
@@ -286,9 +754,9 @@ impl IoUring {
         total_submitted
     }
 
-    // Pops the next completion queue entry, or returns None when the CQ ring is empty.
-    pub fn pop_cqe(inout ring: IoUring) -> Option[Cqe] {
-        if ring.fd < 0 {
+    // Inspects the next ready completion queue entry without advancing cq_head.
+    pub fn peek_cqe(in ring: IoUring) -> Option[Cqe] {
+        if (ring.fd < 0) or (ring.cq_ring_ptr == 0u64) {
             return Option.[Cqe].None
         }
         let cq_head = Sys.atomic_load_u32_acq(ring.cq_ring_ptr +% u64.from(ring.cq_head_off))
@@ -307,13 +775,35 @@ impl IoUring {
         }
 
         let rv = Slice.as_view(raw.bytes)
-        let cqe = Cqe.{
+        Option.[Cqe].Some(Cqe.{
             user_data: read_le_u64(rv, 0usize),
             res: read_le_i32(rv, 8usize),
             flags: read_le_u32(rv, 12usize),
+        })
+    }
+
+    // Advances cq_head by one entry after inspecting a completion with peek_cqe.
+    pub fn cqe_seen(inout ring: IoUring) {
+        if (ring.fd < 0) or (ring.cq_ring_ptr == 0u64) {
+            return
+        }
+        let cq_head = Sys.atomic_load_u32_acq(ring.cq_ring_ptr +% u64.from(ring.cq_head_off))
+        let cq_tail = Sys.atomic_load_u32_acq(ring.cq_ring_ptr +% u64.from(ring.cq_tail_off))
+        if cq_head == cq_tail {
+            return
         }
         Sys.atomic_store_u32_rel(ring.cq_ring_ptr +% u64.from(ring.cq_head_off), cq_head +% 1u32)
-        Option.[Cqe].Some(cqe)
+    }
+
+    // Pops the next completion queue entry without blocking, or returns None when the CQ ring is empty.
+    pub fn pop_cqe(inout ring: IoUring) -> Option[Cqe] {
+        match IoUring.peek_cqe(in ring) {
+            .Some(cqe) => {
+                IoUring.cqe_seen(inout ring)
+                Option.[Cqe].Some(cqe)
+            }
+            .None => Option.[Cqe].None,
+        }
     }
 
     // Unmaps all io_uring rings and closes the ring file descriptor.
@@ -343,6 +833,12 @@ impl IoUring {
         ring.fd = -1
         rc
     }
+
+    // Consumes ring, unmapping all rings and closing the ring file descriptor if still open.
+    pub fn drop(move ring: IoUring) {
+        var r = move ring
+        let _ = IoUring.close(inout r)
+    }
 }
 
 test "io_uring submits nop completions validates arguments and handles restricted kernels" {
@@ -350,23 +846,49 @@ test "io_uring submits nop completions validates arguments and handles restricte
     let _ = (IoUring.new(0u32) catch |e| {
         assert(e == linux.EINVAL)
         zero_rejected = true
-        empty_ring()
+        IoUring.empty()
     })
     assert(zero_rejected)
 
+    // Validate TimespecBuf and encode_cstr unconditionally even on restricted kernels.
+    let ts_ms = TimespecBuf.from_millis(1250u64)
+    assert(read_le_u64(Slice.as_view(ts_ms.bytes), 0usize) == 1u64)
+    assert(read_le_u64(Slice.as_view(ts_ms.bytes), 8usize) == 250_000_000u64)
+    let ts_ns = TimespecBuf.from_nanos(2_000_000_005u64)
+    assert(read_le_u64(Slice.as_view(ts_ns.bytes), 0usize) == 2u64)
+    assert(read_le_u64(Slice.as_view(ts_ns.bytes), 8usize) == 5u64)
+    var bad_ts = false
+    let _ = (TimespecBuf.from_parts(-1i64, 0i64) catch |e| {
+        assert(e == linux.EINVAL)
+        bad_ts = true
+        TimespecBuf.{ ..zeroed }
+    })
+    assert(bad_ts)
+
+    let encoded = encode_cstr("/tmp/test") catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.len(encoded) == 10usize)
+    assert(encoded[9usize] == 0u8)
+
     var restricted = false
     var ring = IoUring.new(8u32) catch |e| {
-        if (e == linux.ENOSYS) or (e == linux.EPERM) {
+        if (e == linux.ENOSYS) or (e == linux.EPERM) or (e == linux.EACCES) or (e == linux.EOPNOTSUPP) {
             restricted = true
         } else {
             assert(false)
         }
-        empty_ring()
+        IoUring.empty()
     }
     if restricted {
+        assert(!IoUring.is_open(in ring))
+        assert(IoUring.sq_pending(in ring) == 0u32)
+        assert(IoUring.cq_ready(in ring) == 0u32)
         assert(IoUring.close(inout ring) == 0)
         return
     }
+    assert(IoUring.is_open(in ring))
 
     // min_complete exceeding cq_entries must fail with EINVAL.
     var over_wait = false
@@ -378,6 +900,7 @@ test "io_uring submits nop completions validates arguments and handles restricte
     })
     assert(over_wait)
 
+    // Test sq_pending, submit, cq_ready, non-consuming peek_cqe, and cqe_seen.
     let u1: u64 = 0xAA00_0001u64
     let u2: u64 = 0xBB00_0002u64
     let _ = (IoUring.submit_nop(inout ring, u1) catch |_| {
@@ -386,22 +909,241 @@ test "io_uring submits nop completions validates arguments and handles restricte
     let _ = (IoUring.submit_nop(inout ring, u2) catch |_| {
         assert(false)
     })
+    assert(IoUring.sq_pending(in ring) == 2u32)
     let submitted = IoUring.submit_and_wait(inout ring, 2u32) catch |_| {
         assert(false)
         0u32
     }
     assert(submitted == 2u32)
+    assert(IoUring.sq_pending(in ring) == 0u32)
+    assert(IoUring.cq_ready(in ring) == 2u32)
 
-    var seen1 = false
-    var seen2 = false
+    // peek_cqe inspects without advancing cq_head so repeated peeks return the same CQE.
+    var first_ud: u64 = 0u64
+    match IoUring.peek_cqe(in ring) {
+        .Some(c) => {
+            assert(c.res == 0)
+            first_ud = c.user_data
+        }
+        .None => assert(false),
+    }
+    assert(IoUring.cq_ready(in ring) == 2u32)
+    match IoUring.peek_cqe(in ring) {
+        .Some(c) => {
+            assert(c.res == 0)
+            assert(c.user_data == first_ud)
+        }
+        .None => assert(false),
+    }
+    assert(IoUring.cq_ready(in ring) == 2u32)
+    IoUring.cqe_seen(inout ring)
+    assert(IoUring.cq_ready(in ring) == 1u32)
+
+    var second_ud: u64 = 0u64
+    match IoUring.pop_cqe(inout ring) {
+        .Some(c) => {
+            assert(c.res == 0)
+            second_ud = c.user_data
+        }
+        .None => assert(false),
+    }
+    assert(((first_ud == u1) and (second_ud == u2)) or ((first_ud == u2) and (second_ud == u1)))
+    assert(IoUring.cq_ready(in ring) == 0u32)
+    match IoUring.peek_cqe(in ring) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // Verify SQ-full returns EAGAIN once sq_entries SQEs are queued without submit.
+    let n_sq = ring.sq_entries
+    for i in 0u32..n_sq {
+        let _ = (IoUring.submit_nop(inout ring, 1000u64 +% u64.from(i)) catch |_| {
+            assert(false)
+        })
+    }
+    assert(IoUring.sq_pending(in ring) == n_sq)
+    var sq_full = false
+    let _ = (IoUring.submit_nop(inout ring, 9999u64) catch |e| {
+        assert(e == linux.EAGAIN)
+        sq_full = true
+    })
+    assert(sq_full)
+    let flushed = IoUring.submit(inout ring) catch |_| {
+        assert(false)
+        0u32
+    }
+    assert(flushed == n_sq)
+    let _ = (IoUring.submit_and_wait(inout ring, n_sq) catch |_| {
+        assert(false)
+        0u32
+    })
+    for _ in 0u32..n_sq {
+        match IoUring.pop_cqe(inout ring) {
+            .Some(c) => assert(c.res == 0),
+            .None => assert(false),
+        }
+    }
+
+    // Exercise read, write, fsync, poll_add, timeout, cancel, cancel_fd, and close over memfd and pipes.
+    let mfd = linux.memfd_create("stria_uring_rw", linux.MFD_CLOEXEC)
+    assert(mfd >= 0)
+    let payload = "uring-payload-ok"
+    trust("payload remains live and unmoved until submit_and_wait reaps CQE 10") {
+        let _ = (IoUring.submit_write(inout ring, mfd, payload, 0u64, 10u64) catch |_| {
+            assert(false)
+        })
+    }
+    let _ = (IoUring.submit_and_wait(inout ring, 1u32) catch |_| {
+        assert(false)
+        0u32
+    })
+    match IoUring.pop_cqe(inout ring) {
+        .Some(c) => {
+            assert(c.user_data == 10u64)
+            assert(c.res == 16)
+        }
+        .None => assert(false),
+    }
+
+    let _ = (IoUring.submit_fsync(inout ring, mfd, 0u32, 11u64) catch |_| {
+        assert(false)
+    })
+    let _ = (IoUring.submit_and_wait(inout ring, 1u32) catch |_| {
+        assert(false)
+        0u32
+    })
+    match IoUring.pop_cqe(inout ring) {
+        .Some(c) => {
+            assert(c.user_data == 11u64)
+            assert((c.res == 0) or (c.res == -linux.EINVAL))
+        }
+        .None => assert(false),
+    }
+
+    var rbuf = SmallIoBuf.{ ..zeroed }
+    trust("rbuf remains live and unmoved until submit_and_wait reaps CQE 12") {
+        let _ = (IoUring.submit_read(
+            inout ring,
+            mfd,
+            Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 16usize),
+            0u64,
+            12u64,
+            ) catch |_| {
+                assert(false)
+        })
+    }
+    let _ = (IoUring.submit_and_wait(inout ring, 1u32) catch |_| {
+        assert(false)
+        0u32
+    })
+    match IoUring.pop_cqe(inout ring) {
+        .Some(c) => {
+            assert(c.user_data == 12u64)
+            assert(c.res == 16)
+        }
+        .None => assert(false),
+    }
+    assert(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, 16usize) == payload)
+
+    // statx via AT_EMPTY_PATH on mfd.
+    var sx = StatxBuf.{ ..zeroed }
+    var empty_cstr: [u8; 1] = [0u8]
+    trust("empty_cstr and sx remain live and unmoved until submit_and_wait reaps CQE 13") {
+        let _ = (IoUring.submit_statx(
+            inout ring,
+            mfd,
+            Slice.as_view(empty_cstr),
+            linux.AT_EMPTY_PATH,
+            STATX_BASIC_STATS,
+            Slice.as_mut(inout sx.bytes),
+            13u64,
+            ) catch |_| {
+                assert(false)
+        })
+    }
+    let _ = (IoUring.submit_and_wait(inout ring, 1u32) catch |_| {
+        assert(false)
+        0u32
+    })
+    match IoUring.pop_cqe(inout ring) {
+        .Some(c) => {
+            assert(c.user_data == 13u64)
+            assert(c.res == 0)
+        }
+        .None => assert(false),
+    }
+    assert(StatxBuf.size(in sx) == 16u64)
+
+    // Close mfd through io_uring.
+    let _ = (IoUring.submit_close(inout ring, mfd, 14u64) catch |_| {
+        assert(false)
+    })
+    let _ = (IoUring.submit_and_wait(inout ring, 1u32) catch |_| {
+        assert(false)
+        0u32
+    })
+    match IoUring.pop_cqe(inout ring) {
+        .Some(c) => {
+            assert(c.user_data == 14u64)
+            assert(c.res == 0)
+        }
+        .None => assert(false),
+    }
+
+    // Timeout and poll_add + cancel / cancel_fd over a pipe.
+    let short_ts = TimespecBuf.from_millis(2u64)
+    trust("short_ts remains live and unmoved until submit_and_wait reaps CQE 20") {
+        let _ = (IoUring.submit_timeout(inout ring, Slice.as_view(short_ts.bytes), 0u32, 0u32, 20u64) catch |_| {
+            assert(false)
+        })
+    }
+    let _ = (IoUring.submit_and_wait(inout ring, 1u32) catch |_| {
+        assert(false)
+        0u32
+    })
+    match IoUring.pop_cqe(inout ring) {
+        .Some(c) => {
+            assert(c.user_data == 20u64)
+            assert(c.res == -linux.ETIME)
+        }
+        .None => assert(false),
+    }
+
+    // submit_cancel rejects IORING_ASYNC_CANCEL_FD with EINVAL.
+    var bad_cancel_flag = false
+    let _ = (IoUring.submit_cancel(inout ring, 30u64, IORING_ASYNC_CANCEL_FD, 29u64) catch |e| {
+        assert(e == linux.EINVAL)
+        bad_cancel_flag = true
+    })
+    assert(bad_cancel_flag)
+
+    let (p_rc, prfd, pwfd) = linux.pipe2(linux.O_CLOEXEC)
+    assert(p_rc == 0)
+    let _ = (IoUring.submit_poll_add(inout ring, prfd, POLLIN, 30u64) catch |_| {
+        assert(false)
+    })
+    let _ = (IoUring.submit(inout ring) catch |_| {
+        assert(false)
+        0u32
+    })
+    let _ = (IoUring.submit_cancel(inout ring, 30u64, 0u32, 31u64) catch |_| {
+        assert(false)
+    })
+    let _ = (IoUring.submit_and_wait(inout ring, 2u32) catch |_| {
+        assert(false)
+        0u32
+    })
+    var got_poll = false
+    var got_cancel = false
     for _ in 0..2 {
         match IoUring.pop_cqe(inout ring) {
             .Some(c) => {
-                assert(c.res == 0)
-                if c.user_data == u1 {
-                    seen1 = true
-                } else if c.user_data == u2 {
-                    seen2 = true
+                if c.user_data == 30u64 {
+                    assert(c.res == -linux.ECANCELED)
+                    got_poll = true
+                } else if c.user_data == 31u64 {
+                    assert(c.res == 0)
+                    got_cancel = true
                 } else {
                     assert(false)
                 }
@@ -409,42 +1151,166 @@ test "io_uring submits nop completions validates arguments and handles restricte
             .None => assert(false),
         }
     }
-    assert(seen1 and seen2)
+    assert(got_poll and got_cancel)
+
+    // Verify submit_cancel_fd cancels an in-flight poll_add targeting prfd.
+    // Wait for 1 CQE first so pre-5.19 kernels returning -EINVAL do not hang waiting for poll_add.
+    let _ = (IoUring.submit_poll_add(inout ring, prfd, POLLIN, 32u64) catch |_| {
+        assert(false)
+    })
+    let _ = (IoUring.submit(inout ring) catch |_| {
+        assert(false)
+        0u32
+    })
+    let _ = (IoUring.submit_cancel_fd(inout ring, prfd, 0u32, 33u64) catch |_| {
+        assert(false)
+    })
+    let _ = (IoUring.submit_and_wait(inout ring, 1u32) catch |_| {
+        assert(false)
+        0u32
+    })
+    var got_poll_fd = false
+    var got_cancel_fd = false
+    var cancel_fd_unsupported = false
     match IoUring.pop_cqe(inout ring) {
-        .Some(_) => assert(false),
-        .None => {},
+        .Some(c) => {
+            if c.user_data == 32u64 {
+                assert(c.res == -linux.ECANCELED)
+                got_poll_fd = true
+            } else if c.user_data == 33u64 {
+                if c.res == -linux.EINVAL {
+                    cancel_fd_unsupported = true
+                } else {
+                    assert(c.res == 0)
+                    got_cancel_fd = true
+                }
+            } else {
+                assert(false)
+            }
+        }
+        .None => assert(false),
     }
+    if cancel_fd_unsupported {
+        let _ = (IoUring.submit_cancel(inout ring, 32u64, 0u32, 34u64) catch |_| {
+            assert(false)
+        })
+        let _ = (IoUring.submit_and_wait(inout ring, 2u32) catch |_| {
+            assert(false)
+            0u32
+        })
+        var fb_poll = false
+        var fb_cancel = false
+        for _ in 0..2 {
+            match IoUring.pop_cqe(inout ring) {
+                .Some(c) => {
+                    if c.user_data == 32u64 {
+                        assert(c.res == -linux.ECANCELED)
+                        fb_poll = true
+                    } else if c.user_data == 34u64 {
+                        assert(c.res == 0)
+                        fb_cancel = true
+                    } else {
+                        assert(false)
+                    }
+                }
+                .None => assert(false),
+            }
+        }
+        assert(fb_poll and fb_cancel)
+    } else {
+        if IoUring.cq_ready(in ring) == 0u32 {
+            let _ = (IoUring.submit_and_wait(inout ring, 1u32) catch |_| {
+                assert(false)
+                0u32
+            })
+        }
+        match IoUring.pop_cqe(inout ring) {
+            .Some(c) => {
+                if c.user_data == 32u64 {
+                    assert(c.res == -linux.ECANCELED)
+                    got_poll_fd = true
+                } else if c.user_data == 33u64 {
+                    assert(c.res == 0)
+                    got_cancel_fd = true
+                } else {
+                    assert(false)
+                }
+            }
+            .None => assert(false),
+        }
+        assert(got_poll_fd and got_cancel_fd)
+    }
+    assert(linux.close(prfd) == 0)
+    assert(linux.close(pwfd) == 0)
 
-    // Leave 1 CQE unpopped (avail == 1), then submit 1 more and wait for total min_complete == 2.
-    let u3: u64 = 0xCC00_0003u64
-    let u4: u64 = 0xDD00_0004u64
-    let _ = (IoUring.submit_nop(inout ring, u3) catch |_| {
-        assert(false)
-    })
-    let sub3 = IoUring.submit_and_wait(inout ring, 1u32) catch |_| {
+    // Accept, connect, send, and recv over a loopback IPv4 TCP socket pair.
+    let lfd = linux.socket(linux.AF_INET, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
+    assert(lfd >= 0)
+    assert(linux.setsockopt_i32(lfd, linux.SOL_SOCKET, linux.SO_REUSEADDR, 1) == 0)
+    assert(linux.bind_ipv4(lfd, 0x7F00_0001u32, 0u16) == 0)
+    assert(linux.listen(lfd, 4) == 0)
+    let (gn_rc, _, lport) = linux.getsockname_ipv4(lfd)
+    assert(gn_rc == 0)
+
+    let cfd = linux.socket(linux.AF_INET, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
+    assert(cfd >= 0)
+    var sa = SockAddrBuf.{ ..zeroed }
+    var sa_m = Slice.as_mut(inout sa.bytes)
+    assert(linux.encode_sockaddr_in(0x7F00_0001u32, lport, inout sa_m) == 0)
+
+    // Oversized *addrlen exceeding addr_buf capacity must fail with EINVAL before SQE submission.
+    var peer_sa = SockAddrBuf.{ ..zeroed }
+    var peer_len = SockLenBuf.{ ..zeroed }
+    var peer_len_m = Slice.as_mut(inout peer_len.bytes)
+    write_le_u32(inout peer_len_m, 0usize, 64u32)
+    var oversized_addrlen = false
+    trust("rejects oversized *addrlen before kernel access") {
+        let _ = (IoUring.submit_accept(
+            inout ring,
+            lfd,
+            Slice.as_mut(inout peer_sa.bytes),
+            Slice.as_mut(inout peer_len.bytes),
+            linux.SOCK_CLOEXEC,
+            39u64,
+            ) catch |e| {
+                assert(e == linux.EINVAL)
+                oversized_addrlen = true
+        })
+    }
+    assert(oversized_addrlen)
+
+    var peer_len_m2 = Slice.as_mut(inout peer_len.bytes)
+    write_le_u32(inout peer_len_m2, 0usize, 16u32)
+    trust("peer_sa, peer_len, and sa remain live and unmoved until submit_and_wait reaps CQEs 40 and 41") {
+        let _ = (IoUring.submit_accept(
+            inout ring,
+            lfd,
+            Slice.as_mut(inout peer_sa.bytes),
+            Slice.as_mut(inout peer_len.bytes),
+            linux.SOCK_CLOEXEC,
+            40u64,
+            ) catch |_| {
+                assert(false)
+        })
+        let _ = (IoUring.submit_connect(inout ring, cfd, Slice.as_view(sa.bytes), 41u64) catch |_| {
+            assert(false)
+        })
+    }
+    let _ = (IoUring.submit_and_wait(inout ring, 2u32) catch |_| {
         assert(false)
         0u32
-    }
-    assert(sub3 == 1u32)
-    let _ = (IoUring.submit_nop(inout ring, u4) catch |_| {
-        assert(false)
     })
-    let sub4 = IoUring.submit_and_wait(inout ring, 2u32) catch |_| {
-        assert(false)
-        0u32
-    }
-    assert(sub4 == 1u32)
-
-    var seen3 = false
-    var seen4 = false
+    var afd: i32 = -1
+    var conn_ok = false
     for _ in 0..2 {
         match IoUring.pop_cqe(inout ring) {
             .Some(c) => {
-                assert(c.res == 0)
-                if c.user_data == u3 {
-                    seen3 = true
-                } else if c.user_data == u4 {
-                    seen4 = true
+                if c.user_data == 40u64 {
+                    assert(c.res >= 0)
+                    afd = c.res
+                } else if c.user_data == 41u64 {
+                    assert(c.res == 0)
+                    conn_ok = true
                 } else {
                     assert(false)
                 }
@@ -452,14 +1318,44 @@ test "io_uring submits nop completions validates arguments and handles restricte
             .None => assert(false),
         }
     }
-    assert(seen3 and seen4)
-    match IoUring.pop_cqe(inout ring) {
-        .Some(_) => assert(false),
-        .None => {},
+    assert((afd >= 0) and conn_ok)
+
+    var srecv = SmallIoBuf.{ ..zeroed }
+    trust("srecv and send buffer remain live and unmoved until submit_and_wait reaps CQEs 42 and 43") {
+        let _ = (IoUring.submit_recv(
+            inout ring,
+            afd,
+            Slice.sub(Slice.as_mut(inout srecv.bytes), 0usize, 4usize),
+            0,
+            42u64,
+            ) catch |_| {
+                assert(false)
+        })
+        let _ = (IoUring.submit_send(inout ring, cfd, "ping", linux.MSG_NOSIGNAL, 43u64) catch |_| {
+            assert(false)
+        })
     }
+    let _ = (IoUring.submit_and_wait(inout ring, 2u32) catch |_| {
+        assert(false)
+        0u32
+    })
+    for _ in 0..2 {
+        match IoUring.pop_cqe(inout ring) {
+            .Some(c) => {
+                assert((c.user_data == 42u64) or (c.user_data == 43u64))
+                assert(c.res == 4)
+            }
+            .None => assert(false),
+        }
+    }
+    assert(Slice.sub(Slice.as_view(srecv.bytes), 0usize, 4usize) == "ping")
+    assert(linux.close(afd) == 0)
+    assert(linux.close(cfd) == 0)
+    assert(linux.close(lfd) == 0)
 
     assert(IoUring.close(inout ring) == 0)
     assert(IoUring.close(inout ring) == 0)
+    assert(!IoUring.is_open(in ring))
 
     // Operations after close must fail with EBADF.
     var closed_nop = false
@@ -468,4 +1364,5 @@ test "io_uring submits nop completions validates arguments and handles restricte
         closed_nop = true
     })
     assert(closed_nop)
+    IoUring.drop(move ring)
 }

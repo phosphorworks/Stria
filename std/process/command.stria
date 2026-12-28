@@ -5,7 +5,30 @@ module std/process/command
 
 // Targets Linux x86-64 via std/os/linux.
 
+import std/fs/ops as fs
+import std/io/stream as stream
 import std/os/linux as linux
+import std/traits as traits
+
+const DEV_NULL_PATH: Str = "/dev/null"
+const STDIN_WRITE_CHUNK: usize = 4096usize
+const NS_PER_MS: i64 = 1_000_000i64
+const MAX_I64: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
+const MAX_POLL_TIMEOUT_MS: i64 = 2_147_483_647i64
+
+// Standard stream redirection policy for a spawned child process.
+@flat
+pub enum Stdio {
+    Inherit,
+    Null,
+    Piped,
+}
+
+// Decoded wait status returned by Child.wait, Child.try_wait, and Child.wait_timeout.
+@flat @zero_pad
+pub struct ExitStatus {
+    raw_status: i32,
+}
 
 pub struct EnvPair {
     key: String,
@@ -16,18 +39,193 @@ pub struct Command {
     program: String,
     args: Vec[String],
     envs: Vec[EnvPair],
+    removed_envs: Vec[String],
+    clear_env: bool,
     work_dir: String,
+    stdin_cfg: Stdio,
+    stdout_cfg: Stdio,
+    stderr_cfg: Stdio,
+    merge_stderr_flag: bool,
+    stdin_data: Vec[u8],
+    has_stdin_data: bool,
 }
 
 pub struct Output {
     exit_code: i32,
+    signal: Option[i32],
     stdout: Vec[u8],
     stderr: Vec[u8],
+}
+
+// Move-only (Affine) handle to a running or reaped child process.
+// Reap via Child.wait / Child.try_wait / Child.wait_timeout and release untaken pipes via Child.close_pipes or Child.drop.
+pub struct Child {
+    pid: i32,
+    stdin_fd: i32,
+    stdout_fd: i32,
+    stderr_fd: i32,
+    reaped: bool,
+    status: ExitStatus,
 }
 
 @flat
 struct PipeChunkBuf {
     bytes: [u8; 4096],
+}
+
+@flat
+struct SpawnFds {
+    parent_in_w: i32,
+    parent_out_r: i32,
+    parent_err_r: i32,
+    child_in_r: i32,
+    child_out_w: i32,
+    child_err_w: i32,
+    null_r: i32,
+    null_w: i32,
+    spawn_in: i32,
+    spawn_out: i32,
+    spawn_err: i32,
+}
+
+impl traits.Eq for Stdio {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Inherit => match b { .Inherit => true, _ => false },
+            .Null => match b { .Null => true, _ => false },
+            .Piped => match b { .Piped => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for Stdio {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Inherit => String.push_str(inout out, "inherit"),
+            .Null => String.push_str(inout out, "null"),
+            .Piped => String.push_str(inout out, "piped"),
+        }
+    }
+}
+
+impl traits.Debug for Stdio {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Inherit => String.push_str(inout out, "Stdio.Inherit"),
+            .Null => String.push_str(inout out, "Stdio.Null"),
+            .Piped => String.push_str(inout out, "Stdio.Piped"),
+        }
+    }
+}
+
+impl traits.Eq for ExitStatus {
+    fn eq(in a: Self, in b: Self) -> bool {
+        a.raw_status == b.raw_status
+    }
+}
+
+impl traits.Display for ExitStatus {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match ExitStatus.code(in self) {
+            .Some(c) => {
+                String.push_str(inout out, "exit code ")
+                i32.fmt_display(in c, inout out)
+            }
+            .None => match ExitStatus.signal(in self) {
+                .Some(sig) => {
+                    String.push_str(inout out, "signal ")
+                    i32.fmt_display(in sig, inout out)
+                }
+                .None => {
+                    String.push_str(inout out, "raw status ")
+                    i32.fmt_display(in self.raw_status, inout out)
+                }
+            },
+        }
+    }
+}
+
+impl traits.Debug for ExitStatus {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "ExitStatus(")
+        i32.fmt_debug(in self.raw_status, inout out)
+        String.push_str(inout out, ")")
+    }
+}
+
+impl ExitStatus {
+    // Wraps a raw Linux wait4/waitpid wstatus word.
+    pub fn from_raw(raw_status: i32) -> ExitStatus {
+        ExitStatus.{ raw_status: raw_status }
+    }
+
+    // Returns the normal exit code (0..255) when the child exited voluntarily, or None if terminated by signal.
+    pub fn code(in st: ExitStatus) -> Option[i32] {
+        if (st.raw_status & 0x7F) == 0 {
+            return Option.[i32].Some((st.raw_status >> 8) & 0xFF)
+        }
+        Option.[i32].None
+    }
+
+    // Returns the terminating signal number when the child was killed by a signal, or None otherwise.
+    pub fn signal(in st: ExitStatus) -> Option[i32] {
+        let sig = st.raw_status & 0x7F
+        if (sig > 0) and (sig < 0x7F) {
+            return Option.[i32].Some(sig)
+        }
+        Option.[i32].None
+    }
+
+    // Returns true when the child exited normally with exit code 0.
+    pub fn success(in st: ExitStatus) -> bool {
+        ((st.raw_status & 0x7F) == 0) and (((st.raw_status >> 8) & 0xFF) == 0)
+    }
+
+    // Decodes a shell-compatible exit code: exit status on normal exit, 128 + signal on signal termination.
+    pub fn exit_code(in st: ExitStatus) -> i32 {
+        match ExitStatus.code(in st) {
+            .Some(c) => c,
+            .None => match ExitStatus.signal(in st) {
+                .Some(sig) => 128 + sig,
+                .None => -1,
+            },
+        }
+    }
+}
+
+impl Output {
+    // Returns an empty sentinel Output suitable for catch fallback branches.
+    pub fn empty() -> Output {
+        Output.{
+            exit_code: -1,
+            signal: Option.[i32].None,
+            stdout: Vec.[u8].new(),
+            stderr: Vec.[u8].new(),
+        }
+    }
+
+    // Reports whether the command exited normally with code 0 and no terminating signal.
+    pub fn success(in out: Output) -> bool {
+        (out.exit_code == 0) and match out.signal {
+            .None => true,
+            .Some(_) => false,
+        }
+    }
+}
+
+// Returns the process identifier of the calling process.
+pub fn pid() -> i32 {
+    linux.getpid()
+}
+
+// Returns the parent process identifier of the calling process.
+pub fn ppid() -> i32 {
+    linux.getppid()
+}
+
+// Terminates all threads in the calling process immediately with exit code.
+pub fn exit(code: i32) -> Never {
+    linux.exit_group(code)
 }
 
 fn has_byte(s: Str, target: u8) -> bool {
@@ -38,6 +236,12 @@ fn has_byte(s: Str, target: u8) -> bool {
         }
     }
     false
+}
+
+fn validate_env_key(k: Str) fails i32 {
+    if (Slice.len(k) == 0usize) or has_byte(k, 0u8) or has_byte(k, '=') {
+        fail linux.EINVAL
+    }
 }
 
 fn validate_command(in c: Command) fails i32 {
@@ -53,11 +257,14 @@ fn validate_command(in c: Command) fails i32 {
     }
     let env_n = Vec.len(c.envs)
     for i in 0usize..env_n {
-        let k = String.as_str(c.envs[i].key)
-        let v = String.as_str(c.envs[i].val)
-        if (Slice.len(k) == 0usize) or has_byte(k, 0u8) or has_byte(k, '=') or has_byte(v, 0u8) {
+        validate_env_key(String.as_str(c.envs[i].key))?
+        if has_byte(String.as_str(c.envs[i].val), 0u8) {
             fail linux.EINVAL
         }
+    }
+    let rem_n = Vec.len(c.removed_envs)
+    for i in 0usize..rem_n {
+        validate_env_key(String.as_str(c.removed_envs[i]))?
     }
     if has_byte(String.as_str(c.work_dir), 0u8) {
         fail linux.EINVAL
@@ -73,6 +280,16 @@ fn has_env_override(in envs: Vec[EnvPair], key: Str) -> bool {
     let n = Vec.len(envs)
     for i in 0usize..n {
         if String.as_str(envs[i].key) == key {
+            return true
+        }
+    }
+    false
+}
+
+fn has_env_removal(in removed: Vec[String], key: Str) -> bool {
+    let n = Vec.len(removed)
+    for i in 0usize..n {
+        if String.as_str(removed[i]) == key {
             return true
         }
     }
@@ -100,8 +317,22 @@ fn build_argv_nul(in c: Command) -> Vec[u8] needs Alloc {
 }
 
 fn build_envp_nul(in c: Command) -> Vec[u8] needs Alloc {
+    if c.clear_env {
+        var out = Vec.[u8].new()
+        let env_n = Vec.len(c.envs)
+        for i in 0usize..env_n {
+            let k = String.as_str(c.envs[i].key)
+            if !has_later_env_key(in c.envs, i + 1usize, k) {
+                Vec.extend_from_slice(inout out, k)
+                Vec.push(inout out, '=')
+                Vec.extend_from_slice(inout out, String.as_str(c.envs[i].val))
+                Vec.push(inout out, 0u8)
+            }
+        }
+        return move out
+    }
     var base = linux.read_environ_raw()
-    if Vec.len(c.envs) == 0usize {
+    if (Vec.len(c.envs) == 0usize) and (Vec.len(c.removed_envs) == 0usize) {
         let n = Vec.len(base)
         if (n > 0usize) and (base[n - 1usize] != 0u8) {
             Vec.push(inout base, 0u8)
@@ -124,16 +355,18 @@ fn build_envp_nul(in c: Command) -> Vec[u8] needs Alloc {
             end = end + 1usize
         }
         if end > pos {
-            var eq = pos
+            let entry = Slice.sub(base_s, pos, end)
+            let elen = Slice.len(entry)
+            var eq: usize = 0usize
             loop {
-                if (eq >= end) or (base_s[eq] == '=') {
+                if (eq >= elen) or (entry[eq] == '=') {
                     break
                 }
                 eq = eq + 1usize
             }
-            let key = Slice.sub(base_s, pos, eq)
-            if !has_env_override(in c.envs, key) {
-                Vec.extend_from_slice(inout out, Slice.sub(base_s, pos, end))
+            let (key, _) = Slice.split_at(entry, eq)
+            if (!has_env_override(in c.envs, key)) and (!has_env_removal(in c.removed_envs, key)) {
+                Vec.extend_from_slice(inout out, entry)
                 Vec.push(inout out, 0u8)
             }
         }
@@ -152,12 +385,169 @@ fn build_envp_nul(in c: Command) -> Vec[u8] needs Alloc {
     move out
 }
 
-fn decode_wait_status(wstatus: i32) -> i32 {
-    let sig = wstatus & 0x7F
-    if sig == 0 {
-        return (wstatus >> 8) & 0xFF
+fn close_fd_if_open(inout fd: i32) {
+    if fd >= 0 {
+        let _ = linux.close(fd)
+        fd = -1
     }
-    128 + sig
+}
+
+fn empty_spawn_fds() -> SpawnFds {
+    SpawnFds.{
+        parent_in_w: -1,
+        parent_out_r: -1,
+        parent_err_r: -1,
+        child_in_r: -1,
+        child_out_w: -1,
+        child_err_w: -1,
+        null_r: -1,
+        null_w: -1,
+        spawn_in: -1,
+        spawn_out: -1,
+        spawn_err: -1,
+    }
+}
+
+fn close_child_side_fds(inout fds: SpawnFds) {
+    close_fd_if_open(inout fds.child_in_r)
+    close_fd_if_open(inout fds.child_out_w)
+    close_fd_if_open(inout fds.child_err_w)
+    close_fd_if_open(inout fds.null_r)
+    close_fd_if_open(inout fds.null_w)
+}
+
+fn close_all_spawn_fds(inout fds: SpawnFds) {
+    close_child_side_fds(inout fds)
+    close_fd_if_open(inout fds.parent_in_w)
+    close_fd_if_open(inout fds.parent_out_r)
+    close_fd_if_open(inout fds.parent_err_r)
+}
+
+fn prepare_spawn_fds(
+    in_cfg: Stdio,
+    out_cfg: Stdio,
+    err_cfg: Stdio,
+    merge_stderr: bool,
+) -> SpawnFds fails i32 {
+    var fds = empty_spawn_fds()
+
+    match in_cfg {
+        .Inherit => {},
+        .Null => {
+            let nfd = linux.openat(linux.AT_FDCWD, DEV_NULL_PATH, linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
+            if nfd < 0 {
+                close_all_spawn_fds(inout fds)
+                fail -nfd
+            }
+            fds.null_r = nfd
+            fds.spawn_in = nfd
+        }
+        .Piped => {
+            let (rc, rfd, wfd) = linux.pipe2(linux.O_CLOEXEC)
+            if rc < 0 {
+                close_all_spawn_fds(inout fds)
+                fail -rc
+            }
+            fds.child_in_r = rfd
+            fds.parent_in_w = wfd
+            fds.spawn_in = rfd
+        }
+    }
+
+    match out_cfg {
+        .Inherit => {},
+        .Null => {
+            let nfd = linux.openat(linux.AT_FDCWD, DEV_NULL_PATH, linux.O_WRONLY | linux.O_CLOEXEC, 0u32)
+            if nfd < 0 {
+                close_all_spawn_fds(inout fds)
+                fail -nfd
+            }
+            fds.null_w = nfd
+            fds.spawn_out = nfd
+        }
+        .Piped => {
+            let (rc, rfd, wfd) = linux.pipe2(linux.O_CLOEXEC)
+            if rc < 0 {
+                close_all_spawn_fds(inout fds)
+                fail -rc
+            }
+            fds.parent_out_r = rfd
+            fds.child_out_w = wfd
+            fds.spawn_out = wfd
+        }
+    }
+
+    if merge_stderr {
+        fds.spawn_err = if fds.spawn_out >= 0 { fds.spawn_out } else { 1 }
+    } else {
+        match err_cfg {
+            .Inherit => {},
+            .Null => {
+                if fds.null_w < 0 {
+                    let nfd = linux.openat(linux.AT_FDCWD, DEV_NULL_PATH, linux.O_WRONLY | linux.O_CLOEXEC, 0u32)
+                    if nfd < 0 {
+                        close_all_spawn_fds(inout fds)
+                        fail -nfd
+                    }
+                    fds.null_w = nfd
+                }
+                fds.spawn_err = fds.null_w
+            }
+            .Piped => {
+                let (rc, rfd, wfd) = linux.pipe2(linux.O_CLOEXEC)
+                if rc < 0 {
+                    close_all_spawn_fds(inout fds)
+                    fail -rc
+                }
+                fds.parent_err_r = rfd
+                fds.child_err_w = wfd
+                fds.spawn_err = wfd
+            }
+        }
+    }
+
+    fds
+}
+
+// Writes data into non-blocking pipe fd_in via poll1 until all bytes are written or the read end closes.
+fn pump_stdin_only(inout fd_in: i32, data: view [u8]) {
+    if fd_in < 0 {
+        return
+    }
+    let total = Slice.len(data)
+    if total == 0usize {
+        close_fd_if_open(inout fd_in)
+        return
+    }
+    let _ = linux.set_nonblocking(fd_in, true)
+    var off: usize = 0usize
+    let err_mask = linux.POLLERR | linux.POLLHUP | linux.POLLNVAL
+    loop {
+        if off >= total {
+            break
+        }
+        let (prc, rev) = linux.poll1(fd_in, linux.POLLOUT, -1)
+        if prc < 0 {
+            break
+        }
+        if (rev & err_mask) != 0 {
+            break
+        }
+        if (rev & linux.POLLOUT) != 0 {
+            let rem = Slice.sub(data, off, total)
+            let step = if Slice.len(rem) > STDIN_WRITE_CHUNK { STDIN_WRITE_CHUNK } else { Slice.len(rem) }
+            let (chunk, _) = Slice.split_at(rem, step)
+            let nw = linux.write_nosigpipe(fd_in, chunk)
+            if nw > 0i64 {
+                off = off + usize.trunc(nw)
+            } else if nw == -i64.from(linux.EAGAIN) {
+                continue
+            } else {
+                break
+            }
+        }
+    }
+    close_fd_if_open(inout fd_in)
 }
 
 fn append_capped(inout dst: Vec[u8], chunk: view [u8], max_bytes: usize) needs Alloc {
@@ -179,59 +569,92 @@ fn output_impl(in c: Command, capped: bool, max_bytes: usize) -> Output needs Al
     let envp_nul = build_envp_nul(in c)
     let cwd_str = String.as_str(c.work_dir)
 
-    let (o_rc, out_r, out_w) = linux.pipe2(linux.O_CLOEXEC)
-    if o_rc < 0 {
-        fail -o_rc
+    let in_cfg = if c.has_stdin_data { Stdio.Piped } else { c.stdin_cfg }
+    let out_cfg = match c.stdout_cfg {
+        .Null => Stdio.Null,
+        _ => Stdio.Piped,
     }
-    let (e_rc, err_r, err_w) = linux.pipe2(linux.O_CLOEXEC)
-    if e_rc < 0 {
-        let _ = linux.close(out_r)
-        let _ = linux.close(out_w)
-        fail -e_rc
+    let err_cfg = if c.merge_stderr_flag {
+        Stdio.Inherit
+    } else {
+        match c.stderr_cfg {
+            .Null => Stdio.Null,
+            _ => Stdio.Piped,
+        }
     }
 
-    let (pid, spawn_err) = linux.spawn_exec(
+    var fds = prepare_spawn_fds(in_cfg, out_cfg, err_cfg, c.merge_stderr_flag)?
+
+    let (child_pid, spawn_err) = linux.spawn_exec(
         String.as_str(c.program),
         Vec.as_slice(argv_nul),
         Vec.as_slice(envp_nul),
         cwd_str,
-        -1,
-        out_w,
-        err_w,
+        fds.spawn_in,
+        fds.spawn_out,
+        fds.spawn_err,
     )
-    let _ = linux.close(out_w)
-    let _ = linux.close(err_w)
-    if pid < 0 {
-        let _ = linux.close(out_r)
-        let _ = linux.close(err_r)
+    close_child_side_fds(inout fds)
+    if child_pid < 0 {
+        close_all_spawn_fds(inout fds)
         fail spawn_err
+    }
+
+    var fd_in = fds.parent_in_w
+    var fd_out = fds.parent_out_r
+    var fd_err = fds.parent_err_r
+    let stdin_slice = Vec.as_slice(c.stdin_data)
+    let in_total = Slice.len(stdin_slice)
+    var in_off: usize = 0usize
+
+    if fd_in >= 0 {
+        if (!c.has_stdin_data) or (in_total == 0usize) {
+            close_fd_if_open(inout fd_in)
+        } else {
+            let _ = linux.set_nonblocking(fd_in, true)
+        }
     }
 
     var stdout_buf = Vec.[u8].new()
     var stderr_buf = Vec.[u8].new()
     var chunk = PipeChunkBuf.{ ..zeroed }
-    var fd_out = out_r
-    var fd_err = err_r
-    let ready_mask = linux.POLLIN | linux.POLLHUP | linux.POLLERR | linux.POLLNVAL
+    let read_ready_mask = linux.POLLIN | linux.POLLHUP | linux.POLLERR | linux.POLLNVAL
+    let write_err_mask = linux.POLLERR | linux.POLLHUP | linux.POLLNVAL
 
     loop {
-        if (fd_out < 0) and (fd_err < 0) {
+        if (fd_in < 0) and (fd_out < 0) and (fd_err < 0) {
             break
         }
-        let ev0 = if fd_out >= 0 { linux.POLLIN } else { 0 }
-        let ev1 = if fd_err >= 0 { linux.POLLIN } else { 0 }
-        let (prc, rev0, rev1) = linux.poll2(fd_out, ev0, fd_err, ev1, -1)
+        let ev_in = if fd_in >= 0 { linux.POLLOUT } else { 0 }
+        let ev_out = if fd_out >= 0 { linux.POLLIN } else { 0 }
+        let ev_err = if fd_err >= 0 { linux.POLLIN } else { 0 }
+        let (prc, rev_in, rev_out, rev_err) = linux.poll3(fd_in, ev_in, fd_out, ev_out, fd_err, ev_err, -1)
         if prc < 0 {
-            if fd_out >= 0 {
-                let _ = linux.close(fd_out)
-            }
-            if fd_err >= 0 {
-                let _ = linux.close(fd_err)
-            }
-            let _ = linux.wait4(pid, 0)
+            close_fd_if_open(inout fd_in)
+            close_fd_if_open(inout fd_out)
+            close_fd_if_open(inout fd_err)
+            let _ = linux.wait4(child_pid, 0)
             fail -prc
         }
-        if (fd_out >= 0) and ((rev0 & ready_mask) != 0) {
+        if fd_in >= 0 {
+            if (rev_in & write_err_mask) != 0 {
+                close_fd_if_open(inout fd_in)
+            } else if (rev_in & linux.POLLOUT) != 0 {
+                let rem = Slice.sub(stdin_slice, in_off, in_total)
+                let step = if Slice.len(rem) > STDIN_WRITE_CHUNK { STDIN_WRITE_CHUNK } else { Slice.len(rem) }
+                let (part, _) = Slice.split_at(rem, step)
+                let nw = linux.write_nosigpipe(fd_in, part)
+                if nw > 0i64 {
+                    in_off = in_off + usize.trunc(nw)
+                    if in_off >= in_total {
+                        close_fd_if_open(inout fd_in)
+                    }
+                } else if nw != -i64.from(linux.EAGAIN) {
+                    close_fd_if_open(inout fd_in)
+                }
+            }
+        }
+        if (fd_out >= 0) and ((rev_out & read_ready_mask) != 0) {
             let nr = linux.read(fd_out, Slice.as_mut(inout chunk.bytes))
             if nr > 0i64 {
                 let got = Slice.sub(Slice.as_view(chunk.bytes), 0usize, usize.trunc(nr))
@@ -241,11 +664,10 @@ fn output_impl(in c: Command, capped: bool, max_bytes: usize) -> Output needs Al
                     Vec.extend_from_slice(inout stdout_buf, got)
                 }
             } else {
-                let _ = linux.close(fd_out)
-                fd_out = -1
+                close_fd_if_open(inout fd_out)
             }
         }
-        if (fd_err >= 0) and ((rev1 & ready_mask) != 0) {
+        if (fd_err >= 0) and ((rev_err & read_ready_mask) != 0) {
             let nr = linux.read(fd_err, Slice.as_mut(inout chunk.bytes))
             if nr > 0i64 {
                 let got = Slice.sub(Slice.as_view(chunk.bytes), 0usize, usize.trunc(nr))
@@ -255,20 +677,232 @@ fn output_impl(in c: Command, capped: bool, max_bytes: usize) -> Output needs Al
                     Vec.extend_from_slice(inout stderr_buf, got)
                 }
             } else {
-                let _ = linux.close(fd_err)
-                fd_err = -1
+                close_fd_if_open(inout fd_err)
             }
         }
     }
 
-    let (wrc, wstatus) = linux.wait4(pid, 0)
+    let (wrc, wstatus) = linux.wait4(child_pid, 0)
     if wrc < 0 {
         fail -wrc
     }
+    let st = ExitStatus.from_raw(wstatus)
     Output.{
-        exit_code: decode_wait_status(wstatus),
+        exit_code: ExitStatus.exit_code(in st),
+        signal: ExitStatus.signal(in st),
         stdout: move stdout_buf,
         stderr: move stderr_buf,
+    }
+}
+
+impl Child {
+    // Returns an inactive reaped sentinel Child suitable for catch fallback branches.
+    pub fn empty() -> Child {
+        Child.{
+            pid: -1,
+            stdin_fd: -1,
+            stdout_fd: -1,
+            stderr_fd: -1,
+            reaped: true,
+            status: ExitStatus.{ raw_status: 0 },
+        }
+    }
+
+    // Returns the OS process identifier of the child process.
+    pub fn id(in ch: Child) -> i32 {
+        ch.pid
+    }
+
+    // Takes ownership of the child's piped stdin handle as a std/fs/ops.File implementing stream.Write.
+    pub fn take_stdin(inout ch: Child) -> Option[fs.File] {
+        if ch.stdin_fd < 0 {
+            return Option.[fs.File].None
+        }
+        let fd = ch.stdin_fd
+        ch.stdin_fd = -1
+        Option.[fs.File].Some(fs.File.from_raw_fd(fd))
+    }
+
+    // Takes ownership of the child's piped stdout handle as a std/fs/ops.File implementing stream.Read.
+    pub fn take_stdout(inout ch: Child) -> Option[fs.File] {
+        if ch.stdout_fd < 0 {
+            return Option.[fs.File].None
+        }
+        let fd = ch.stdout_fd
+        ch.stdout_fd = -1
+        Option.[fs.File].Some(fs.File.from_raw_fd(fd))
+    }
+
+    // Takes ownership of the child's piped stderr handle as a std/fs/ops.File implementing stream.Read.
+    pub fn take_stderr(inout ch: Child) -> Option[fs.File] {
+        if ch.stderr_fd < 0 {
+            return Option.[fs.File].None
+        }
+        let fd = ch.stderr_fd
+        ch.stderr_fd = -1
+        Option.[fs.File].Some(fs.File.from_raw_fd(fd))
+    }
+
+    // Closes any untaken pipe descriptors still owned by ch.
+    pub fn close_pipes(inout ch: Child) {
+        close_fd_if_open(inout ch.stdin_fd)
+        close_fd_if_open(inout ch.stdout_fd)
+        close_fd_if_open(inout ch.stderr_fd)
+    }
+
+    // Consumes ch and closes any remaining owned pipe descriptors.
+    pub fn drop(move ch: Child) {
+        let Child { stdin_fd, stdout_fd, stderr_fd, .. } = move ch
+        var f0 = stdin_fd
+        var f1 = stdout_fd
+        var f2 = stderr_fd
+        close_fd_if_open(inout f0)
+        close_fd_if_open(inout f1)
+        close_fd_if_open(inout f2)
+    }
+
+    // Checks without blocking whether the child has exited and reaps it once if so.
+    pub fn try_wait(inout ch: Child) -> Option[ExitStatus] fails i32 {
+        if ch.pid <= 0 {
+            fail linux.ECHILD
+        }
+        if ch.reaped {
+            return Option.[ExitStatus].Some(ch.status)
+        }
+        let (wrc, wstatus) = linux.wait4(ch.pid, linux.WNOHANG)
+        if wrc < 0 {
+            fail -wrc
+        }
+        if wrc == 0 {
+            return Option.[ExitStatus].None
+        }
+        ch.reaped = true
+        ch.status = ExitStatus.from_raw(wstatus)
+        Option.[ExitStatus].Some(ch.status)
+    }
+
+    // Closes any untaken stdin pipe, waits for the child to exit (retrying EINTR), and caches the reaped ExitStatus.
+    pub fn wait(inout ch: Child) -> ExitStatus fails i32 {
+        close_fd_if_open(inout ch.stdin_fd)
+        if ch.pid <= 0 {
+            fail linux.ECHILD
+        }
+        if ch.reaped {
+            return ch.status
+        }
+        let (wrc, wstatus) = linux.wait4(ch.pid, 0)
+        if wrc < 0 {
+            fail -wrc
+        }
+        ch.reaped = true
+        ch.status = ExitStatus.from_raw(wstatus)
+        ch.status
+    }
+
+    // Waits up to timeout_ms milliseconds for the child to exit, returning Some(ExitStatus) if reaped or None on timeout.
+    pub fn wait_timeout(inout ch: Child, timeout_ms: u64) -> Option[ExitStatus] fails i32 {
+        match Child.try_wait(inout ch)? {
+            .Some(st) => {
+                return Option.[ExitStatus].Some(st)
+            }
+            .None => {},
+        }
+        if timeout_ms == 0u64 {
+            return Option.[ExitStatus].None
+        }
+
+        let start_ns = linux.clock_monotonic_ns()
+        if start_ns < 0i64 {
+            fail linux.EIO
+        }
+        let max_add_ms = u64.trunc((MAX_I64 - start_ns) / NS_PER_MS)
+        let deadline_ns = if timeout_ms >= max_add_ms {
+            MAX_I64
+        } else {
+            start_ns + (i64.trunc(timeout_ms) * NS_PER_MS)
+        }
+
+        // Prefer pidfd_open + poll1 for immediate wakeup without polling loops.
+        var pfd = linux.pidfd_open(ch.pid, linux.PIDFD_NONBLOCK)
+        if pfd == -linux.EINVAL {
+            pfd = linux.pidfd_open(ch.pid, 0u32)
+        }
+        if pfd >= 0 {
+            loop {
+                match Child.try_wait(inout ch) catch |e| {
+                    close_fd_if_open(inout pfd)
+                    fail e
+                } {
+                    .Some(st) => {
+                        close_fd_if_open(inout pfd)
+                        return Option.[ExitStatus].Some(st)
+                    }
+                    .None => {},
+                }
+                let now = linux.clock_monotonic_ns()
+                if (now < 0i64) or (now >= deadline_ns) {
+                    close_fd_if_open(inout pfd)
+                    return Option.[ExitStatus].None
+                }
+                let rem_ns = deadline_ns - now
+                let rem_ms_i64 = (rem_ns / NS_PER_MS) + (if (rem_ns % NS_PER_MS) > 0i64 { 1i64 } else { 0i64 })
+                let wait_ms = if rem_ms_i64 > MAX_POLL_TIMEOUT_MS {
+                    i32.trunc(MAX_POLL_TIMEOUT_MS)
+                } else if rem_ms_i64 < 1i64 {
+                    1
+                } else {
+                    i32.trunc(rem_ms_i64)
+                }
+                let (prc, _) = linux.poll1(pfd, linux.POLLIN, wait_ms)
+                if prc < 0 {
+                    close_fd_if_open(inout pfd)
+                    fail -prc
+                }
+            }
+        }
+
+        // Fallback when pidfd_open is unavailable or child exited just before pidfd_open.
+        var sleep_ns: i64 = 1_000_000i64
+        loop {
+            match Child.try_wait(inout ch)? {
+                .Some(st) => {
+                    return Option.[ExitStatus].Some(st)
+                }
+                .None => {},
+            }
+            let now = linux.clock_monotonic_ns()
+            if (now < 0i64) or (now >= deadline_ns) {
+                return Option.[ExitStatus].None
+            }
+            let rem_ns = deadline_ns - now
+            let step = if rem_ns < sleep_ns { rem_ns } else { sleep_ns }
+            let _ = linux.nanosleep_ns(step)
+            if sleep_ns < 8_000_000i64 {
+                sleep_ns = sleep_ns * 2i64
+            }
+        }
+    }
+
+    // Sends signal sig to the child process. Never signals a reaped PID, failing with ESRCH instead.
+    pub fn signal(inout ch: Child, sig: i32) fails i32 {
+        if sig < 0 {
+            fail linux.EINVAL
+        }
+        if ch.reaped or (ch.pid <= 0) {
+            fail linux.ESRCH
+        }
+        let rc = linux.kill(ch.pid, sig)
+        if rc < 0 {
+            fail -rc
+        }
+    }
+
+    // Sends SIGKILL to the child process if not yet reaped. No-op when already reaped.
+    pub fn kill(inout ch: Child) fails i32 {
+        if ch.reaped {
+            return
+        }
+        Child.signal(inout ch, linux.SIGKILL)?
     }
 }
 
@@ -279,7 +913,15 @@ impl Command {
             program: String.from_str(program),
             args: Vec.[String].new(),
             envs: Vec.[EnvPair].new(),
+            removed_envs: Vec.[String].new(),
+            clear_env: false,
             work_dir: String.new(),
+            stdin_cfg: Stdio.Inherit,
+            stdout_cfg: Stdio.Inherit,
+            stderr_cfg: Stdio.Inherit,
+            merge_stderr_flag: false,
+            stdin_data: Vec.[u8].new(),
+            has_stdin_data: false,
         }
     }
 
@@ -298,15 +940,143 @@ impl Command {
 
     // Sets or overrides environment variable k with value v for command c.
     pub fn env(inout c: Command, k: Str, v: Str) needs Alloc {
+        Vec.retain(inout c.removed_envs, |in rk| String.as_str(rk) != k)
+        Vec.retain(inout c.envs, |in pair| String.as_str(pair.key) != k)
         Vec.push(inout c.envs, EnvPair.{
             key: String.from_str(k),
             val: String.from_str(v),
         })
     }
 
+    // Clears all inherited and previously configured environment variables for command c.
+    pub fn env_clear(inout c: Command) {
+        c.clear_env = true
+        Vec.clear(inout c.envs)
+        Vec.clear(inout c.removed_envs)
+    }
+
+    // Removes environment variable k from the child environment for command c.
+    pub fn env_remove(inout c: Command, k: Str) needs Alloc {
+        Vec.retain(inout c.envs, |in pair| String.as_str(pair.key) != k)
+        if !c.clear_env {
+            if !has_env_removal(in c.removed_envs, k) {
+                Vec.push(inout c.removed_envs, String.from_str(k))
+            }
+        }
+    }
+
     // Sets the working directory for command c.
     pub fn cwd(inout c: Command, dir: Str) needs Alloc {
         c.work_dir = String.from_str(dir)
+    }
+
+    // Configures how child standard input is connected.
+    pub fn stdin_mode(inout c: Command, mode: Stdio) {
+        c.stdin_cfg = mode
+        if mode != Stdio.Piped {
+            c.has_stdin_data = false
+            Vec.clear(inout c.stdin_data)
+        }
+    }
+
+    // Configures how child standard output is connected.
+    pub fn stdout_mode(inout c: Command, mode: Stdio) {
+        c.stdout_cfg = mode
+    }
+
+    // Configures how child standard error is connected, clearing any prior merge_stderr setting.
+    pub fn stderr_mode(inout c: Command, mode: Stdio) {
+        c.stderr_cfg = mode
+        c.merge_stderr_flag = false
+    }
+
+    // Configures child stdin to receive a copy of data over a pipe, followed by EOF.
+    pub fn stdin_bytes(inout c: Command, data: view [u8]) needs Alloc {
+        c.stdin_cfg = Stdio.Piped
+        c.has_stdin_data = true
+        Vec.clear(inout c.stdin_data)
+        Vec.extend_from_slice(inout c.stdin_data, data)
+    }
+
+    // Redirects child standard input to /dev/null.
+    pub fn stdin_null(inout c: Command) {
+        c.stdin_cfg = Stdio.Null
+        c.has_stdin_data = false
+        Vec.clear(inout c.stdin_data)
+    }
+
+    // Configures child standard output to inherit the parent descriptor.
+    pub fn stdout_inherit(inout c: Command) {
+        c.stdout_cfg = Stdio.Inherit
+    }
+
+    // Configures child standard error to inherit the parent descriptor.
+    pub fn stderr_inherit(inout c: Command) {
+        c.stderr_cfg = Stdio.Inherit
+        c.merge_stderr_flag = false
+    }
+
+    // Redirects child standard error to the same destination as child standard output.
+    pub fn merge_stderr(inout c: Command) {
+        c.merge_stderr_flag = true
+    }
+
+    // Spawns command c without waiting for exit and returns an Affine Child handle.
+    // Fails with EINVAL when stdin_bytes exceeds 4096 bytes. Use Child.take_stdin() or Command.output() for larger payloads.
+    pub fn spawn(in c: Command) -> Child needs Alloc fails i32 {
+        validate_command(in c)?
+        let stdin_slice = Vec.as_slice(c.stdin_data)
+        if c.has_stdin_data and (Slice.len(stdin_slice) > STDIN_WRITE_CHUNK) {
+            fail linux.EINVAL
+        }
+        let argv_nul = build_argv_nul(in c)
+        let envp_nul = build_envp_nul(in c)
+        let cwd_str = String.as_str(c.work_dir)
+
+        let in_cfg = if c.has_stdin_data { Stdio.Piped } else { c.stdin_cfg }
+        var fds = prepare_spawn_fds(in_cfg, c.stdout_cfg, c.stderr_cfg, c.merge_stderr_flag)?
+
+        // Pre-fill stdin_bytes up to 4096 bytes before fork while the read end stays open so write cannot block or SIGPIPE.
+        if c.has_stdin_data and (fds.parent_in_w >= 0) {
+            let n = Slice.len(stdin_slice)
+            var off: usize = 0usize
+            loop {
+                if off >= n {
+                    break
+                }
+                let nw = linux.write_nosigpipe(fds.parent_in_w, Slice.sub(stdin_slice, off, n))
+                if nw <= 0i64 {
+                    close_all_spawn_fds(inout fds)
+                    fail if nw < 0i64 { i32.trunc(-nw) } else { linux.EIO }
+                }
+                off = off + usize.trunc(nw)
+            }
+            close_fd_if_open(inout fds.parent_in_w)
+        }
+
+        let (child_pid, spawn_err) = linux.spawn_exec(
+            String.as_str(c.program),
+            Vec.as_slice(argv_nul),
+            Vec.as_slice(envp_nul),
+            cwd_str,
+            fds.spawn_in,
+            fds.spawn_out,
+            fds.spawn_err,
+        )
+        close_child_side_fds(inout fds)
+        if child_pid < 0 {
+            close_all_spawn_fds(inout fds)
+            fail spawn_err
+        }
+
+        Child.{
+            pid: child_pid,
+            stdin_fd: fds.parent_in_w,
+            stdout_fd: fds.parent_out_r,
+            stderr_fd: fds.parent_err_r,
+            reaped: false,
+            status: ExitStatus.{ raw_status: 0 },
+        }
     }
 
     // Executes command c, captures stdout and stderr without pipe deadlock, and waits for exit.
@@ -319,33 +1089,64 @@ impl Command {
         output_impl(in c, true, max_bytes)?
     }
 
-    // Executes command c inheriting standard streams and returns its exit code.
+    // Executes command c with its configured stdio policy and returns its decoded exit code.
     pub fn status(in c: Command) -> i32 needs Alloc fails i32 {
         validate_command(in c)?
         let argv_nul = build_argv_nul(in c)
         let envp_nul = build_envp_nul(in c)
         let cwd_str = String.as_str(c.work_dir)
-        let (pid, spawn_err) = linux.spawn_exec(
+
+        let in_cfg = if c.has_stdin_data { Stdio.Piped } else { c.stdin_cfg }
+        let out_cfg = match c.stdout_cfg {
+            .Piped => Stdio.Null,
+            _ => c.stdout_cfg,
+        }
+        let err_cfg = if c.merge_stderr_flag {
+            Stdio.Inherit
+        } else {
+            match c.stderr_cfg {
+                .Piped => Stdio.Null,
+                _ => c.stderr_cfg,
+            }
+        }
+        var fds = prepare_spawn_fds(in_cfg, out_cfg, err_cfg, c.merge_stderr_flag)?
+
+        let (child_pid, spawn_err) = linux.spawn_exec(
             String.as_str(c.program),
             Vec.as_slice(argv_nul),
             Vec.as_slice(envp_nul),
             cwd_str,
-            -1,
-            -1,
-            -1,
+            fds.spawn_in,
+            fds.spawn_out,
+            fds.spawn_err,
         )
-        if pid < 0 {
+        close_child_side_fds(inout fds)
+        if child_pid < 0 {
+            close_all_spawn_fds(inout fds)
             fail spawn_err
         }
-        let (wrc, wstatus) = linux.wait4(pid, 0)
+
+        close_fd_if_open(inout fds.parent_out_r)
+        close_fd_if_open(inout fds.parent_err_r)
+        if c.has_stdin_data {
+            pump_stdin_only(inout fds.parent_in_w, Vec.as_slice(c.stdin_data))
+        } else {
+            close_fd_if_open(inout fds.parent_in_w)
+        }
+
+        let (wrc, wstatus) = linux.wait4(child_pid, 0)
         if wrc < 0 {
             fail -wrc
         }
-        decode_wait_status(wstatus)
+        let st = ExitStatus.from_raw(wstatus)
+        ExitStatus.exit_code(in st)
     }
 }
 
 test "command status and output run sh exit codes echo env cwd and validation" {
+    assert(pid() > 0)
+    assert(ppid() > 0)
+
     var cmd_true = Command.new("/bin/sh")
     Command.arg(inout cmd_true, "-c")
     Command.arg(inout cmd_true, "exit 0")
@@ -369,9 +1170,10 @@ test "command status and output run sh exit codes echo env cwd and validation" {
     Command.args(inout cmd_echo, Slice.as_view(extra))
     let res_echo = Command.output(in cmd_echo) catch |_| {
         assert(false)
-        Output.{ exit_code: -1, stdout: Vec.[u8].new(), stderr: Vec.[u8].new() }
+        Output.empty()
     }
     assert(res_echo.exit_code == 0)
+    assert(Output.success(in res_echo))
     assert(Vec.as_slice(res_echo.stdout) == "hello stria\n")
     assert(Vec.len(res_echo.stderr) == 0usize)
 
@@ -382,7 +1184,7 @@ test "command status and output run sh exit codes echo env cwd and validation" {
     Command.cwd(inout cmd_sh, "/tmp")
     let res_sh = Command.output(in cmd_sh) catch |_| {
         assert(false)
-        Output.{ exit_code: -1, stdout: Vec.[u8].new(), stderr: Vec.[u8].new() }
+        Output.empty()
     }
     assert(res_sh.exit_code == 0)
     assert(Vec.as_slice(res_sh.stdout) == "ok42|/tmp")
@@ -431,7 +1233,7 @@ test "command output_capped truncates streams while draining pipes to EOF" {
     Command.arg(inout cmd_cap, "printf 'abcdefghij'; printf '0123456789' >&2")
     let res = Command.output_capped(in cmd_cap, 5usize) catch |_| {
         assert(false)
-        Output.{ exit_code: -1, stdout: Vec.[u8].new(), stderr: Vec.[u8].new() }
+        Output.empty()
     }
     assert(res.exit_code == 0)
     assert(Vec.as_slice(res.stdout) == "abcde")
@@ -443,7 +1245,7 @@ test "command output_capped truncates streams while draining pipes to EOF" {
     Command.arg(inout cmd_big, "dd if=/dev/zero bs=4096 count=32 2>/dev/null | tr '\\0' 'x'")
     let big = Command.output_capped(in cmd_big, 8usize) catch |_| {
         assert(false)
-        Output.{ exit_code: -1, stdout: Vec.[u8].new(), stderr: Vec.[u8].new() }
+        Output.empty()
     }
     assert(big.exit_code == 0)
     assert(Vec.as_slice(big.stdout) == "xxxxxxxx")
@@ -451,7 +1253,7 @@ test "command output_capped truncates streams while draining pipes to EOF" {
     // Cap at zero bytes while draining both streams to EOF.
     let zero_cap = Command.output_capped(in cmd_cap, 0usize) catch |_| {
         assert(false)
-        Output.{ exit_code: -1, stdout: Vec.[u8].new(), stderr: Vec.[u8].new() }
+        Output.empty()
     }
     assert(zero_cap.exit_code == 0)
     assert(Vec.len(zero_cap.stdout) == 0usize)
@@ -463,7 +1265,7 @@ test "command output_capped truncates streams while draining pipes to EOF" {
     Command.arg(inout cmd_big_err, "dd if=/dev/zero bs=4096 count=32 2>/dev/null | tr '\\0' 'e' >&2; printf 'ok'")
     let big_err = Command.output_capped(in cmd_big_err, 8usize) catch |_| {
         assert(false)
-        Output.{ exit_code: -1, stdout: Vec.[u8].new(), stderr: Vec.[u8].new() }
+        Output.empty()
     }
     assert(big_err.exit_code == 0)
     assert(Vec.as_slice(big_err.stdout) == "ok")
@@ -488,4 +1290,238 @@ test "command output_capped truncates streams while draining pipes to EOF" {
         -44
     }
     assert(nul_prog_err == -44)
+}
+
+test "command spawn pipes merge_stderr stdin_bytes env_clear wait_timeout and signals" {
+    // 1. Streaming stdin/stdout/stderr via Child.spawn + File Read/Write.
+    var cmd_pipe = Command.new("/bin/sh")
+    Command.arg(inout cmd_pipe, "-c")
+    Command.arg(inout cmd_pipe, "cat; printf 'err-stream' >&2")
+    Command.stdin_mode(inout cmd_pipe, Stdio.Piped)
+    Command.stdout_mode(inout cmd_pipe, Stdio.Piped)
+    Command.stderr_mode(inout cmd_pipe, Stdio.Piped)
+    var child = Command.spawn(in cmd_pipe) catch |_| {
+        assert(false)
+        Child.empty()
+    }
+    assert(Child.id(in child) > 0)
+
+    match Child.take_stdin(inout child) {
+        .Some(stdin_f) => {
+            var wf = move stdin_f
+            let _ = (stream.write_all(inout wf, "hello-from-pipe") catch |_| {
+                assert(false)
+            })
+            let _ = (fs.File.close(move wf) catch |_| {
+                assert(false)
+            })
+        }
+        .None => assert(false),
+    }
+    // Second take_stdin returns None.
+    match Child.take_stdin(inout child) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    var got_out = Vec.[u8].new()
+    match Child.take_stdout(inout child) {
+        .Some(stdout_f) => {
+            var rf = move stdout_f
+            let _ = (stream.read_to_end(inout rf, inout got_out) catch |_| {
+                assert(false)
+                0usize
+            })
+            let _ = (fs.File.close(move rf) catch |_| {
+                assert(false)
+            })
+        }
+        .None => assert(false),
+    }
+    var got_err = Vec.[u8].new()
+    match Child.take_stderr(inout child) {
+        .Some(stderr_f) => {
+            var ef = move stderr_f
+            let _ = (stream.read_to_end(inout ef, inout got_err) catch |_| {
+                assert(false)
+                0usize
+            })
+            let _ = (fs.File.close(move ef) catch |_| {
+                assert(false)
+            })
+        }
+        .None => assert(false),
+    }
+    let st = Child.wait(inout child) catch |_| {
+        assert(false)
+        ExitStatus.from_raw(-1)
+    }
+    assert(ExitStatus.success(in st))
+    match ExitStatus.code(in st) {
+        .Some(c) => assert(c == 0),
+        .None => assert(false),
+    }
+    match ExitStatus.signal(in st) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    assert(Vec.as_slice(got_out) == "hello-from-pipe")
+    assert(Vec.as_slice(got_err) == "err-stream")
+
+    // Repeated wait on a reaped child returns the cached status. Signal returns ESRCH.
+    let st_again = Child.wait(inout child) catch |_| {
+        assert(false)
+        ExitStatus.from_raw(-1)
+    }
+    assert(st_again == st)
+    var sig_reaped = false
+    let _ = (Child.signal(inout child, linux.SIGTERM) catch |e| {
+        assert(e == linux.ESRCH)
+        sig_reaped = true
+    })
+    assert(sig_reaped)
+    Child.drop(move child)
+
+    // Waiting on Child.empty() must fail with ECHILD instead of returning ExitStatus(0).
+    var empty_ch = Child.empty()
+    var empty_wait_err = false
+    let _ = (Child.wait(inout empty_ch) catch |e| {
+        assert(e == linux.ECHILD)
+        empty_wait_err = true
+        ExitStatus.from_raw(0)
+    })
+    assert(empty_wait_err)
+    var empty_try_err = false
+    let _ = (Child.try_wait(inout empty_ch) catch |e| {
+        assert(e == linux.ECHILD)
+        empty_try_err = true
+        Option.[ExitStatus].None
+    })
+    assert(empty_try_err)
+    Child.drop(move empty_ch)
+
+    // 2. merge_stderr + stdin_bytes + env_clear + env_remove.
+    var cmd_merge = Command.new("/bin/sh")
+    Command.arg(inout cmd_merge, "-c")
+    Command.arg(inout cmd_merge, "cat; printf '|err' >&2")
+    Command.stdin_bytes(inout cmd_merge, "in-data")
+    Command.merge_stderr(inout cmd_merge)
+    let out_merge = Command.output(in cmd_merge) catch |_| {
+        assert(false)
+        Output.empty()
+    }
+    assert(Output.success(in out_merge))
+    assert(Vec.as_slice(out_merge.stdout) == "in-data|err")
+    assert(Vec.len(out_merge.stderr) == 0usize)
+
+    var cmd_null = Command.new("/bin/sh")
+    Command.arg(inout cmd_null, "-c")
+    Command.arg(inout cmd_null, "cat")
+    Command.stdin_null(inout cmd_null)
+    let out_null = Command.output(in cmd_null) catch |_| {
+        assert(false)
+        Output.empty()
+    }
+    assert(Output.success(in out_null))
+    assert(Vec.len(out_null.stdout) == 0usize)
+
+    var cmd_env = Command.new("/bin/sh")
+    Command.arg(inout cmd_env, "-c")
+    Command.arg(inout cmd_env, "printf '%s|%s|%s|%s' \"$ONLY_KEEP\" \"$DROP_ME\" \"$BEFORE_CLEAR\" \"$HOME\"")
+    Command.env(inout cmd_env, "BEFORE_CLEAR", "stale")
+    Command.env_clear(inout cmd_env)
+    Command.env(inout cmd_env, "ONLY_KEEP", "yes")
+    Command.env(inout cmd_env, "DROP_ME", "no")
+    Command.env_remove(inout cmd_env, "DROP_ME")
+    let out_env = Command.output(in cmd_env) catch |_| {
+        assert(false)
+        Output.empty()
+    }
+    assert(Output.success(in out_env))
+    assert(Vec.as_slice(out_env.stdout) == "yes|||")
+
+    // Verify env_remove strips an inherited variable without env_clear.
+    var cmd_rm = Command.new("/bin/sh")
+    Command.arg(inout cmd_rm, "-c")
+    Command.arg(inout cmd_rm, "printf '%s|%s' \"$KEEP_LOCAL\" \"$HOME\"")
+    Command.env(inout cmd_rm, "KEEP_LOCAL", "ok")
+    Command.env_remove(inout cmd_rm, "HOME")
+    let out_rm = Command.output(in cmd_rm) catch |_| {
+        assert(false)
+        Output.empty()
+    }
+    assert(Output.success(in out_rm))
+    assert(Vec.as_slice(out_rm.stdout) == "ok|")
+
+    // 3. SIGPIPE safety and oversized stdin_bytes handling.
+    var big_stdin = Vec.[u8].new()
+    Vec.resize(inout big_stdin, 131072usize, 'A')
+
+    // Parent must survive writing large stdin_bytes when the child exits immediately without reading.
+    var cmd_epipe = Command.new("/bin/sh")
+    Command.arg(inout cmd_epipe, "-c")
+    Command.arg(inout cmd_epipe, "exit 0")
+    Command.stdin_bytes(inout cmd_epipe, Vec.as_slice(big_stdin))
+    let out_epipe = Command.output(in cmd_epipe) catch |_| {
+        assert(false)
+        Output.empty()
+    }
+    assert(Output.success(in out_epipe))
+    let st_epipe = Command.status(in cmd_epipe) catch |_| {
+        assert(false)
+        -1
+    }
+    assert(st_epipe == 0)
+
+    // Command.spawn rejects stdin_bytes exceeding 4096 bytes with EINVAL to avoid pipe deadlock.
+    var spawn_too_big = false
+    let _ = (Command.spawn(in cmd_epipe) catch |e| {
+        assert(e == linux.EINVAL)
+        spawn_too_big = true
+        Child.empty()
+    })
+    assert(spawn_too_big)
+
+    // 4. try_wait, wait_timeout, and signal/kill -> ExitStatus.signal.
+    var cmd_sleep = Command.new("/bin/sh")
+    Command.arg(inout cmd_sleep, "-c")
+    Command.arg(inout cmd_sleep, "exec sleep 10")
+    Command.stdin_null(inout cmd_sleep)
+    Command.stdout_mode(inout cmd_sleep, Stdio.Null)
+    Command.stderr_mode(inout cmd_sleep, Stdio.Null)
+    var sleeper = Command.spawn(in cmd_sleep) catch |_| {
+        assert(false)
+        Child.empty()
+    }
+    match Child.try_wait(inout sleeper) catch |_| {
+        assert(false)
+        Option.[ExitStatus].None
+    } {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match Child.wait_timeout(inout sleeper, 15u64) catch |_| {
+        assert(false)
+        Option.[ExitStatus].None
+    } {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    let _ = (Child.kill(inout sleeper) catch |_| {
+        assert(false)
+    })
+    let killed_st = Child.wait(inout sleeper) catch |_| {
+        assert(false)
+        ExitStatus.from_raw(0)
+    }
+    assert(!ExitStatus.success(in killed_st))
+    match ExitStatus.code(in killed_st) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match ExitStatus.signal(in killed_st) {
+        .Some(sig) => assert(sig == linux.SIGKILL),
+        .None => assert(false),
+    }
+    Child.drop(move sleeper)
 }

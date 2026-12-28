@@ -288,7 +288,7 @@ fn main() needs Alloc, Tasks {
     cmd.Command.arg(inout c, "printf 'stria-sys\\n'")
     let out = cmd.Command.output(in c) catch |_| {
         assert(false)
-        cmd.Output.{ exit_code: -1, stdout: Vec.[u8].new(), stderr: Vec.[u8].new() }
+        cmd.Output.empty()
     }
     assert(out.exit_code == 0)
     assert(Vec.as_slice(out.stdout) == "stria-sys\n")
