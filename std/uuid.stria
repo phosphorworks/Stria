@@ -3,11 +3,12 @@
 
 module std/uuid
 
-// RFC 9562 UUID helpers. Functions new_v4 and new_v7 target Linux x86-64 via std/rand/entropy and std/time/instant.
+// RFC 9562 UUID helpers. Functions new_v4 and new_v7 target Linux x86-64 via std/rand/entropy and std/time/system.
 
 import std/hash/wyhash as wyhash
+import std/mem as mem
 import std/rand/entropy as entropy
-import std/time/instant as instant
+import std/time/system as system
 import std/traits as traits
 
 const UUID_HASH_SEED: u64 = 0x9E3779B97F4A7C15u64
@@ -66,6 +67,40 @@ impl Uuid {
             u.bytes[i] = 0xFFu8
         }
         u
+    }
+
+    // Reports whether u is the all-zero Nil UUID.
+    pub fn is_nil(u: Self) -> bool {
+        for i in 0usize..16usize {
+            if u.bytes[i] != 0u8 {
+                return false
+            }
+        }
+        true
+    }
+
+    // Reports whether u is the all-ones Max UUID.
+    pub fn is_max(u: Self) -> bool {
+        for i in 0usize..16usize {
+            if u.bytes[i] != 0xFFu8 {
+                return false
+            }
+        }
+        true
+    }
+
+    // Extracts the 48-bit Unix millisecond timestamp from a version 7 RFC 9562 UUID, or None otherwise.
+    pub fn timestamp_ms(u: Self) -> Option[u64] {
+        if (Self.version(u) != 7u8) or (Self.variant(u) != 2u8) {
+            return Option.[u64].None
+        }
+        let ms = (u64.from(u.bytes[0usize]) << 40u64) |
+        (u64.from(u.bytes[1usize]) << 32u64) |
+        (u64.from(u.bytes[2usize]) << 24u64) |
+        (u64.from(u.bytes[3usize]) << 16u64) |
+        (u64.from(u.bytes[4usize]) << 8u64) |
+        u64.from(u.bytes[5usize])
+        Option.[u64].Some(ms)
     }
 
     // Constructs a UUID directly from 16 raw bytes.
@@ -167,6 +202,24 @@ impl Uuid {
         String.from_str(Vec.as_slice(buf))
     }
 
+    // Formats u as a 32-character lowercase hexadecimal string without hyphens.
+    pub fn format_simple(u: Self) -> String needs Alloc {
+        let digits = "0123456789abcdef"
+        var buf = Vec.[u8].with_capacity(32usize)
+        for i in 0usize..16usize {
+            let b = u.bytes[i]
+            Vec.push(inout buf, digits[usize.from(b >> 4u8)])
+            Vec.push(inout buf, digits[usize.from(b & 0x0Fu8)])
+        }
+        String.from_str(Vec.as_slice(buf))
+    }
+
+    // Formats u as an RFC 9562 URN ("urn:uuid:xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx").
+    pub fn format_urn(u: Self) -> String needs Alloc {
+        let canon = Self.format(u)
+        String.fmt("urn:uuid:{}", String.as_str(canon))
+    }
+
     // Generates a random RFC 9562 version 4 UUID using operating system entropy.
     pub fn new_v4() -> Self fails UuidError {
         var raw = Buf16.{ ..zeroed }
@@ -177,10 +230,10 @@ impl Uuid {
         Self.from_v4_bytes(raw.bytes)
     }
 
-    // Generates a time-ordered RFC 9562 version 7 UUID using CLOCK_REALTIME and OS entropy.
+    // Generates a time-ordered RFC 9562 version 7 UUID using SystemTime.now() and OS entropy.
     pub fn new_v7() -> Self fails UuidError {
-        let ns = instant.unix_epoch_ns()
-        let ms = if ns > 0i64 { u64.trunc(ns / 1000000i64) } else { 0u64 }
+        let ms_i = system.SystemTime.unix_millis(system.SystemTime.now())
+        let ms = if ms_i > 0i64 { u64.trunc(ms_i) } else { 0u64 }
         var raw = Buf10.{ ..zeroed }
         var s = Slice.as_mut(inout raw.bytes)
         if !entropy.fill(inout s) {
@@ -354,10 +407,57 @@ test "uuid nil max v4 v7 parse format ordering and validation" {
     // Default, Clone, Display, and Debug protocol traits on Uuid.
     let def_u = Uuid.default()
     assert(Uuid.eq(in def_u, in z))
+    assert(Uuid.is_nil(z) and (!Uuid.is_max(z)))
+    assert(Uuid.is_max(m) and (!Uuid.is_nil(m)))
+    assert((!Uuid.is_nil(u7_a)) and (!Uuid.is_max(u7_a)))
+
+    match Uuid.timestamp_ms(u7_a) {
+        .Some(ts) => assert(ts == 0x017F22E279B0u64),
+        .None => assert(false),
+    }
+    match Uuid.timestamp_ms(u4) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match Uuid.timestamp_ms(live7) {
+        .Some(ts) => assert(ts > 1577836800000u64),
+        .None => assert(false),
+    }
+
     let cloned = Uuid.clone(in m)
     assert(Uuid.eq(in cloned, in m))
     let z_disp = traits.to_display_string(in z)
     assert(String.as_str(z_disp) == "00000000-0000-0000-0000-000000000000")
     let z_dbg = traits.to_debug_string(in z)
     assert(String.as_str(z_dbg) == "Uuid(00000000-0000-0000-0000-000000000000)")
+    let simple7 = Uuid.format_simple(u7_a)
+    assert(String.as_str(simple7) == "017f22e279b07a11bb22334455667788")
+    let urn7 = Uuid.format_urn(u7_a)
+    assert(String.as_str(urn7) == "urn:uuid:017f22e2-79b0-7a11-bb22-334455667788")
+}
+
+fn verify_uuid_format_allocs() needs Alloc {
+    let r10: [u8; 10] = [0xFAu8, 0x11u8, 0xFBu8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8]
+    let u7 = Uuid.from_v7_parts(0x017F22E279B0u64, r10)
+    let s_canon = Uuid.format(u7)
+    assert(String.as_str(s_canon) == "017f22e2-79b0-7a11-bb22-334455667788")
+    let s_simple = Uuid.format_simple(u7)
+    assert(String.as_str(s_simple) == "017f22e279b07a11bb22334455667788")
+    let s_urn = Uuid.format_urn(u7)
+    assert(String.as_str(s_urn) == "urn:uuid:017f22e2-79b0-7a11-bb22-334455667788")
+}
+
+test "uuid formatting helpers have zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(65536usize, 512usize)
+    with Alloc = ta {
+        verify_uuid_format_allocs()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

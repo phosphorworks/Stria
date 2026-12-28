@@ -1,0 +1,1195 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/time/civil
+
+// Pure portable civil calendar (Date, Time, DateTime) and RFC 3339 parsing and formatting.
+
+import std/mem as mem
+import std/traits as traits
+
+pub const SECONDS_PER_MINUTE: i64 = 60i64
+pub const SECONDS_PER_HOUR: i64 = 3600i64
+pub const SECONDS_PER_DAY: i64 = 86400i64
+pub const NANOS_PER_SEC: i64 = 1000000000i64
+pub const MAX_OFFSET_SECS: i32 = 86340
+
+const MAX_UNIX_SECS_FOR_I64_NANOS: i64 = 9223372036i64
+const MAX_UNIX_SUBSEC_FOR_I64_NANOS: u32 = 854775807u32
+const MIN_UNIX_SECS_FOR_I64_NANOS: i64 = -9223372037i64
+const MIN_UNIX_SUBSEC_FOR_I64_NANOS: u32 = 145224192u32
+const I64_MAX_VAL: i64 = 9223372036854775807i64
+const I64_MIN_VAL: i64 = -9223372036854775807i64 - 1i64
+
+// Error returned when constructing or parsing civil date, time, or RFC 3339 values.
+@flat
+pub enum CivilError {
+    InvalidDate,
+    InvalidTime,
+    InvalidOffset,
+    InvalidFormat,
+    Overflow,
+}
+
+impl traits.Eq for CivilError {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .InvalidDate => match b { .InvalidDate => true, _ => false },
+            .InvalidTime => match b { .InvalidTime => true, _ => false },
+            .InvalidOffset => match b { .InvalidOffset => true, _ => false },
+            .InvalidFormat => match b { .InvalidFormat => true, _ => false },
+            .Overflow => match b { .Overflow => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for CivilError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .InvalidDate => String.push_str(inout out, "invalid calendar date"),
+            .InvalidTime => String.push_str(inout out, "invalid time of day"),
+            .InvalidOffset => String.push_str(inout out, "invalid UTC offset"),
+            .InvalidFormat => String.push_str(inout out, "invalid RFC 3339 format"),
+            .Overflow => String.push_str(inout out, "timestamp overflow"),
+        }
+    }
+}
+
+impl traits.Debug for CivilError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .InvalidDate => String.push_str(inout out, "CivilError.InvalidDate"),
+            .InvalidTime => String.push_str(inout out, "CivilError.InvalidTime"),
+            .InvalidOffset => String.push_str(inout out, "CivilError.InvalidOffset"),
+            .InvalidFormat => String.push_str(inout out, "CivilError.InvalidFormat"),
+            .Overflow => String.push_str(inout out, "CivilError.Overflow"),
+        }
+    }
+}
+
+// Day of the week ordered Monday through Sunday.
+@flat
+pub enum Weekday {
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+
+impl Weekday {
+    // Returns 0 for Monday through 6 for Sunday.
+    pub fn zero_from_monday(w: Self) -> u8 {
+        match w {
+            .Monday => 0u8,
+            .Tuesday => 1u8,
+            .Wednesday => 2u8,
+            .Thursday => 3u8,
+            .Friday => 4u8,
+            .Saturday => 5u8,
+            .Sunday => 6u8,
+        }
+    }
+
+    // Returns 1 for Monday through 7 for Sunday (ISO 8601).
+    pub fn number_from_monday(w: Self) -> u8 {
+        Self.zero_from_monday(w) + 1u8
+    }
+
+    // Returns 0 for Sunday through 6 for Saturday.
+    pub fn zero_from_sunday(w: Self) -> u8 {
+        match w {
+            .Sunday => 0u8,
+            .Monday => 1u8,
+            .Tuesday => 2u8,
+            .Wednesday => 3u8,
+            .Thursday => 4u8,
+            .Friday => 5u8,
+            .Saturday => 6u8,
+        }
+    }
+
+    // Returns 1 for Sunday through 7 for Saturday.
+    pub fn number_from_sunday(w: Self) -> u8 {
+        Self.zero_from_sunday(w) + 1u8
+    }
+
+    // Returns the full English weekday name.
+    pub fn name(w: Self) -> Str {
+        match w {
+            .Monday => "Monday",
+            .Tuesday => "Tuesday",
+            .Wednesday => "Wednesday",
+            .Thursday => "Thursday",
+            .Friday => "Friday",
+            .Saturday => "Saturday",
+            .Sunday => "Sunday",
+        }
+    }
+
+    // Returns the three-letter English weekday abbreviation.
+    pub fn short_name(w: Self) -> Str {
+        match w {
+            .Monday => "Mon",
+            .Tuesday => "Tue",
+            .Wednesday => "Wed",
+            .Thursday => "Thu",
+            .Friday => "Fri",
+            .Saturday => "Sat",
+            .Sunday => "Sun",
+        }
+    }
+}
+
+impl traits.Eq for Weekday {
+    fn eq(in a: Self, in b: Self) -> bool {
+        Weekday.zero_from_monday(a) == Weekday.zero_from_monday(b)
+    }
+}
+
+impl traits.Ord for Weekday {
+    fn cmp(in a: Self, in b: Self) -> i32 {
+        u8.cmp(Weekday.zero_from_monday(a), Weekday.zero_from_monday(b))
+    }
+}
+
+impl traits.Display for Weekday {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, Weekday.name(self))
+    }
+}
+
+impl traits.Debug for Weekday {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "Weekday.")
+        String.push_str(inout out, Weekday.name(self))
+    }
+}
+
+// Proleptic Gregorian calendar date.
+@flat
+pub struct Date {
+    year: i32,
+    month: u8,
+    day: u8,
+}
+
+// Wall-clock time of day with nanosecond precision.
+@flat
+pub struct Time {
+    hour: u8,
+    minute: u8,
+    second: u8,
+    nanosecond: u32,
+}
+
+// Civil date and time paired with a fixed UTC offset in seconds.
+@flat
+pub struct DateTime {
+    date: Date,
+    time: Time,
+    offset_secs: i32,
+}
+
+fn div_euclid_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+fn rem_euclid_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0i64 { r + b } else { r }
+}
+
+fn push_byte(inout out: String, b: u8) needs Alloc {
+    var one: [u8; 1] = [b]
+    String.push_str(inout out, Slice.as_view(one))
+}
+
+fn push_two_digits(inout out: String, v: u8) needs Alloc {
+    var buf: [u8; 2] = ['0' + (v / 10u8), '0' + (v % 10u8)]
+    String.push_str(inout out, Slice.as_view(buf))
+}
+
+fn push_four_digit_year(inout out: String, year: i32) needs Alloc {
+    var mag: u64 = 0u64
+    if year < 0 {
+        push_byte(inout out, '-')
+        mag = 0u64 -% u64.trunc(i64.from(year))
+    } else {
+        mag = u64.from(year)
+    }
+    if mag <= 9999u64 {
+        let d0 = u8.trunc((mag / 1000u64) % 10u64)
+        let d1 = u8.trunc((mag / 100u64) % 10u64)
+        let d2 = u8.trunc((mag / 10u64) % 10u64)
+        let d3 = u8.trunc(mag % 10u64)
+        var buf: [u8; 4] = ['0' + d0, '0' + d1, '0' + d2, '0' + d3]
+        String.push_str(inout out, Slice.as_view(buf))
+        return
+    }
+    u64.fmt_display(in mag, inout out)
+}
+
+fn push_nanos_digits(inout out: String, nanos: u32, trim_trailing: bool) needs Alloc {
+    var buf: [u8; 9] = ['0', '0', '0', '0', '0', '0', '0', '0', '0']
+    var v = nanos
+    var i: usize = 9usize
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        buf[i] = '0' + u8.trunc(v % 10u32)
+        v = v / 10u32
+    }
+    var end: usize = 9usize
+    if trim_trailing {
+        loop {
+            if (end == 0usize) or (buf[end - 1usize] != '0') {
+                break
+            }
+            end = end - 1usize
+        }
+    }
+    if end > 0usize {
+        push_byte(inout out, '.')
+        String.push_str(inout out, Slice.sub(Slice.as_view(buf), 0usize, end))
+    }
+}
+
+fn parse_digit(ch: u8) -> u32 fails CivilError {
+    if (ch < '0') or (ch > '9') {
+        fail CivilError.InvalidFormat
+    }
+    u32.from(ch - '0')
+}
+
+fn parse_2_digits(s: Str, off: usize) -> u8 fails CivilError {
+    let d0 = parse_digit(s[off])?
+    let d1 = parse_digit(s[off + 1usize])?
+    u8.trunc((d0 * 10u32) + d1)
+}
+
+fn parse_4_digits(s: Str, off: usize) -> i32 fails CivilError {
+    let d0 = parse_digit(s[off])?
+    let d1 = parse_digit(s[off + 1usize])?
+    let d2 = parse_digit(s[off + 2usize])?
+    let d3 = parse_digit(s[off + 3usize])?
+    i32.trunc((d0 * 1000u32) + (d1 * 100u32) + (d2 * 10u32) + d3)
+}
+
+// Reports whether year is a leap year in the proleptic Gregorian calendar.
+pub fn is_leap_year(year: i32) -> bool {
+    ((year % 4) == 0) and (((year % 100) != 0) or ((year % 400) == 0))
+}
+
+// Returns the number of days in month (1..=12) for year, or 0 for an out-of-range month.
+pub fn days_in_month(year: i32, month: u8) -> u8 {
+    if (month == 1u8) or (month == 3u8) or (month == 5u8) or (month == 7u8) or
+        (month == 8u8) or (month == 10u8) or (month == 12u8) {
+        return 31u8
+    }
+    if (month == 4u8) or (month == 6u8) or (month == 9u8) or (month == 11u8) {
+        return 30u8
+    }
+    if month == 2u8 {
+        return if is_leap_year(year) { 29u8 } else { 28u8 }
+    }
+    0u8
+}
+
+impl Date {
+    // Creates a validated calendar Date, failing with InvalidDate when month or day is out of range.
+    pub fn new(year: i32, month: u8, day: u8) -> Self fails CivilError {
+        let max_day = days_in_month(year, month)
+        if (max_day == 0u8) or (day < 1u8) or (day > max_day) {
+            fail CivilError.InvalidDate
+        }
+        Self.{ year: year, month: month, day: day }
+    }
+
+    // Reports whether d holds a valid Gregorian calendar date.
+    pub fn is_valid(d: Self) -> bool {
+        let max_day = days_in_month(d.year, d.month)
+        (max_day != 0u8) and (d.day >= 1u8) and (d.day <= max_day)
+    }
+
+    // Converts signed days since 1970-01-01 to a civil Date using Howard Hinnant's algorithm.
+    // Valid for all day counts whose Gregorian year fits in i32 (about +/- 7.8e11 days).
+    pub fn from_unix_days(days: i64) -> Self {
+        let z = days + 719468i64
+        let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+        let doe = z - (era * 146097i64)
+        let yoe = (doe - (doe / 1460i64) + (doe / 36524i64) - (doe / 146096i64)) / 365i64
+        let y = yoe + (era * 400i64)
+        let doy = doe - ((365i64 * yoe) + (yoe / 4i64) - (yoe / 100i64))
+        let mp = ((5i64 * doy) + 2i64) / 153i64
+        let day = doy - (((153i64 * mp) + 2i64) / 5i64) + 1i64
+        let month = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+        let year = y + (if month <= 2i64 { 1i64 } else { 0i64 })
+        Self.{
+            year: i32.trunc(year),
+            month: u8.trunc(month),
+            day: u8.trunc(day),
+        }
+    }
+
+    // Converts a civil Date to signed days since 1970-01-01 using Howard Hinnant's algorithm.
+    pub fn to_unix_days(d: Self) -> i64 {
+        let y = i64.from(d.year) - (if d.month <= 2u8 { 1i64 } else { 0i64 })
+        let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+        let yoe = y - (era * 400i64)
+        let m = i64.from(d.month)
+        let shifted_m = m + (if m > 2i64 { -3i64 } else { 9i64 })
+        let doy = (((153i64 * shifted_m) + 2i64) / 5i64) + i64.from(d.day) - 1i64
+        let doe = (yoe * 365i64) + (yoe / 4i64) - (yoe / 100i64) + doy
+        (era * 146097i64) + doe - 719468i64
+    }
+
+    // Returns the day of the week for d (1970-01-01 is Thursday).
+    pub fn weekday(d: Self) -> Weekday {
+        let idx = rem_euclid_i64(Self.to_unix_days(d) + 3i64, 7i64)
+        if idx == 0i64 {
+            return Weekday.Monday
+        }
+        if idx == 1i64 {
+            return Weekday.Tuesday
+        }
+        if idx == 2i64 {
+            return Weekday.Wednesday
+        }
+        if idx == 3i64 {
+            return Weekday.Thursday
+        }
+        if idx == 4i64 {
+            return Weekday.Friday
+        }
+        if idx == 5i64 {
+            return Weekday.Saturday
+        }
+        Weekday.Sunday
+    }
+
+    // Returns the 1-based ordinal day of the year (1..=366).
+    pub fn day_of_year(d: Self) -> u16 {
+        let jan1 = Self.{ year: d.year, month: 1u8, day: 1u8 }
+        u16.trunc((Self.to_unix_days(d) - Self.to_unix_days(jan1)) + 1i64)
+    }
+
+    // Formats d as "YYYY-MM-DD".
+    pub fn format_iso(d: Self) -> String needs Alloc {
+        var out = String.with_capacity(10usize)
+        push_four_digit_year(inout out, d.year)
+        push_byte(inout out, '-')
+        push_two_digits(inout out, d.month)
+        push_byte(inout out, '-')
+        push_two_digits(inout out, d.day)
+        move out
+    }
+
+    // Parses a strict "YYYY-MM-DD" date string.
+    pub fn parse_iso(s: Str) -> Self fails CivilError {
+        if Slice.len(s) != 10usize {
+            fail CivilError.InvalidFormat
+        }
+        if (s[4usize] != '-') or (s[7usize] != '-') {
+            fail CivilError.InvalidFormat
+        }
+        let year = parse_4_digits(s, 0usize)?
+        let month = parse_2_digits(s, 5usize)?
+        let day = parse_2_digits(s, 8usize)?
+        Self.new(year, month, day)?
+    }
+}
+
+impl traits.Eq for Date {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        (a.year == b.year) and (a.month == b.month) and (a.day == b.day)
+    }
+}
+
+impl traits.Ord for Date {
+    pub fn cmp(in a: Self, in b: Self) -> i32 {
+        let yc = i32.cmp(a.year, b.year)
+        if yc != 0 {
+            return yc
+        }
+        let mc = u8.cmp(a.month, b.month)
+        if mc != 0 {
+            return mc
+        }
+        u8.cmp(a.day, b.day)
+    }
+}
+
+impl traits.Hash for Date {
+    pub fn hash(in v: Self) -> u64 {
+        i64.hash(Date.to_unix_days(v))
+    }
+}
+
+impl traits.Default for Date {
+    fn default() -> Self {
+        Date.{ year: 1970, month: 1u8, day: 1u8 }
+    }
+}
+
+impl traits.Clone for Date {
+    fn clone(in self: Self) -> Self needs Alloc {
+        self
+    }
+}
+
+impl traits.Display for Date {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        let s = Date.format_iso(self)
+        String.push_str(inout out, String.as_str(s))
+    }
+}
+
+impl traits.Debug for Date {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "Date(")
+        let s = Date.format_iso(self)
+        String.push_str(inout out, String.as_str(s))
+        push_byte(inout out, ')')
+    }
+}
+
+impl Time {
+    // Creates a validated Time of day (POSIX 0..=59 seconds, no leap second 60).
+    pub fn new(hour: u8, minute: u8, second: u8, nanosecond: u32) -> Self fails CivilError {
+        if (hour > 23u8) or (minute > 59u8) or (second > 59u8) or (nanosecond >= 1000000000u32) {
+            fail CivilError.InvalidTime
+        }
+        Self.{
+            hour: hour,
+            minute: minute,
+            second: second,
+            nanosecond: nanosecond,
+        }
+    }
+
+    // Creates a validated Time with zero nanoseconds.
+    pub fn hms(hour: u8, minute: u8, second: u8) -> Self fails CivilError {
+        Self.new(hour, minute, second, 0u32)?
+    }
+
+    // Returns midnight (00:00:00.000000000).
+    pub fn midnight() -> Self {
+        Self.{ hour: 0u8, minute: 0u8, second: 0u8, nanosecond: 0u32 }
+    }
+
+    // Reports whether t holds valid time-of-day field bounds.
+    pub fn is_valid(t: Self) -> bool {
+        (t.hour <= 23u8) and (t.minute <= 59u8) and (t.second <= 59u8) and (t.nanosecond < 1000000000u32)
+    }
+
+    // Returns whole seconds elapsed since midnight (0..=86399).
+    pub fn seconds_since_midnight(t: Self) -> u32 {
+        (u32.from(t.hour) * 3600u32) + (u32.from(t.minute) * 60u32) + u32.from(t.second)
+    }
+
+    // Returns total nanoseconds elapsed since midnight.
+    pub fn nanos_since_midnight(t: Self) -> u64 {
+        (u64.from(Self.seconds_since_midnight(t)) * 1000000000u64) + u64.from(t.nanosecond)
+    }
+
+    // Formats t as "HH:MM:SS" or "HH:MM:SS.frac" when nanoseconds are nonzero.
+    pub fn format_iso(t: Self) -> String needs Alloc {
+        var out = String.with_capacity(18usize)
+        push_two_digits(inout out, t.hour)
+        push_byte(inout out, ':')
+        push_two_digits(inout out, t.minute)
+        push_byte(inout out, ':')
+        push_two_digits(inout out, t.second)
+        if t.nanosecond != 0u32 {
+            push_nanos_digits(inout out, t.nanosecond, true)
+        }
+        move out
+    }
+
+    // Parses a strict "HH:MM:SS" or "HH:MM:SS.frac" (1..=9 digits) time string.
+    pub fn parse_iso(s: Str) -> Self fails CivilError {
+        let n = Slice.len(s)
+        if n < 8usize {
+            fail CivilError.InvalidFormat
+        }
+        if (s[2usize] != ':') or (s[5usize] != ':') {
+            fail CivilError.InvalidFormat
+        }
+        let hour = parse_2_digits(s, 0usize)?
+        let minute = parse_2_digits(s, 3usize)?
+        let second = parse_2_digits(s, 6usize)?
+        var nanos: u32 = 0u32
+        if n > 8usize {
+            if s[8usize] != '.' {
+                fail CivilError.InvalidFormat
+            }
+            let frac_len = n - 9usize
+            if (frac_len == 0usize) or (frac_len > 9usize) {
+                fail CivilError.InvalidFormat
+            }
+            var scale: u32 = 100000000u32
+            for i in 0usize..frac_len {
+                let d = parse_digit(s[9usize + i])?
+                nanos = nanos + (d * scale)
+                scale = scale / 10u32
+            }
+        }
+        Self.new(hour, minute, second, nanos)?
+    }
+}
+
+impl traits.Eq for Time {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        (a.hour == b.hour) and (a.minute == b.minute) and
+            (a.second == b.second) and (a.nanosecond == b.nanosecond)
+    }
+}
+
+impl traits.Ord for Time {
+    pub fn cmp(in a: Self, in b: Self) -> i32 {
+        u64.cmp(Time.nanos_since_midnight(a), Time.nanos_since_midnight(b))
+    }
+}
+
+impl traits.Hash for Time {
+    pub fn hash(in v: Self) -> u64 {
+        u64.hash(Time.nanos_since_midnight(v))
+    }
+}
+
+impl traits.Default for Time {
+    fn default() -> Self {
+        Time.midnight()
+    }
+}
+
+impl traits.Clone for Time {
+    fn clone(in self: Self) -> Self needs Alloc {
+        self
+    }
+}
+
+impl traits.Display for Time {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        let s = Time.format_iso(self)
+        String.push_str(inout out, String.as_str(s))
+    }
+}
+
+impl traits.Debug for Time {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "Time(")
+        let s = Time.format_iso(self)
+        String.push_str(inout out, String.as_str(s))
+        push_byte(inout out, ')')
+    }
+}
+
+fn format_datetime_impl(dt: DateTime, always_nanos: bool) -> String needs Alloc {
+    var out = String.with_capacity(35usize)
+    push_four_digit_year(inout out, dt.date.year)
+    push_byte(inout out, '-')
+    push_two_digits(inout out, dt.date.month)
+    push_byte(inout out, '-')
+    push_two_digits(inout out, dt.date.day)
+    push_byte(inout out, 'T')
+    push_two_digits(inout out, dt.time.hour)
+    push_byte(inout out, ':')
+    push_two_digits(inout out, dt.time.minute)
+    push_byte(inout out, ':')
+    push_two_digits(inout out, dt.time.second)
+    if always_nanos {
+        push_nanos_digits(inout out, dt.time.nanosecond, false)
+    } else if dt.time.nanosecond != 0u32 {
+        push_nanos_digits(inout out, dt.time.nanosecond, true)
+    }
+    if dt.offset_secs == 0 {
+        push_byte(inout out, 'Z')
+    } else {
+        let abs_off = if dt.offset_secs < 0 {
+            push_byte(inout out, '-')
+            0u32 -% u32.trunc(dt.offset_secs)
+        } else {
+            push_byte(inout out, '+')
+            u32.from(dt.offset_secs)
+        }
+        let off_h = u8.trunc(abs_off / 3600u32)
+        let off_m = u8.trunc((abs_off % 3600u32) / 60u32)
+        push_two_digits(inout out, off_h)
+        push_byte(inout out, ':')
+        push_two_digits(inout out, off_m)
+    }
+    move out
+}
+
+fn datetime_from_local_secs(local_secs: i64, nanosecond: u32, offset_secs: i32) -> DateTime {
+    let days = div_euclid_i64(local_secs, SECONDS_PER_DAY)
+    let sod = u32.trunc(rem_euclid_i64(local_secs, SECONDS_PER_DAY))
+    let hour = u8.trunc(sod / 3600u32)
+    let minute = u8.trunc((sod % 3600u32) / 60u32)
+    let second = u8.trunc(sod % 60u32)
+    DateTime.{
+        date: Date.from_unix_days(days),
+        time: Time.{
+            hour: hour,
+            minute: minute,
+            second: second,
+            nanosecond: nanosecond,
+        },
+        offset_secs: offset_secs,
+    }
+}
+
+impl DateTime {
+    // Creates a validated DateTime with a whole-minute UTC offset in seconds (within +/- 23:59).
+    pub fn new(date: Date, time: Time, offset_secs: i32) -> Self fails CivilError {
+        if !Date.is_valid(date) {
+            fail CivilError.InvalidDate
+        }
+        if !Time.is_valid(time) {
+            fail CivilError.InvalidTime
+        }
+        if (offset_secs < -MAX_OFFSET_SECS) or (offset_secs > MAX_OFFSET_SECS) or ((offset_secs % 60) != 0) {
+            fail CivilError.InvalidOffset
+        }
+        Self.{ date: date, time: time, offset_secs: offset_secs }
+    }
+
+    // Creates a validated UTC DateTime (offset_secs == 0).
+    pub fn utc(date: Date, time: Time) -> Self fails CivilError {
+        Self.new(date, time, 0)?
+    }
+
+    // Converts signed Unix seconds since 1970-01-01T00:00:00Z to a UTC DateTime.
+    pub fn from_unix_secs(secs: i64) -> Self {
+        datetime_from_local_secs(secs, 0u32, 0)
+    }
+
+    // Converts signed Unix nanoseconds since 1970-01-01T00:00:00Z to a UTC DateTime.
+    pub fn from_unix_nanos(nanos: i64) -> Self {
+        let secs = div_euclid_i64(nanos, NANOS_PER_SEC)
+        let sub_ns = u32.trunc(rem_euclid_i64(nanos, NANOS_PER_SEC))
+        datetime_from_local_secs(secs, sub_ns, 0)
+    }
+
+    // Returns signed Unix seconds corresponding to dt.
+    pub fn to_unix_secs(dt: Self) -> i64 {
+        let days = Date.to_unix_days(dt.date)
+        let sod = i64.from(Time.seconds_since_midnight(dt.time))
+        ((days * SECONDS_PER_DAY) + sod) - i64.from(dt.offset_secs)
+    }
+
+    // Returns signed Unix nanoseconds corresponding to dt, or None if outside i64 nanosecond bounds.
+    pub fn checked_to_unix_nanos(dt: Self) -> Option[i64] {
+        let secs = Self.to_unix_secs(dt)
+        let ns = dt.time.nanosecond
+        if (secs > MAX_UNIX_SECS_FOR_I64_NANOS) or
+            ((secs == MAX_UNIX_SECS_FOR_I64_NANOS) and (ns > MAX_UNIX_SUBSEC_FOR_I64_NANOS)) {
+            return Option.[i64].None
+        }
+        if (secs < MIN_UNIX_SECS_FOR_I64_NANOS) or
+            ((secs == MIN_UNIX_SECS_FOR_I64_NANOS) and (ns < MIN_UNIX_SUBSEC_FOR_I64_NANOS)) {
+            return Option.[i64].None
+        }
+        if secs == MIN_UNIX_SECS_FOR_I64_NANOS {
+            let base = (-MAX_UNIX_SECS_FOR_I64_NANOS) * NANOS_PER_SEC
+            let delta = NANOS_PER_SEC - i64.from(ns)
+            return Option.[i64].Some(base - delta)
+        }
+        Option.[i64].Some((secs * NANOS_PER_SEC) + i64.from(ns))
+    }
+
+    // Returns signed Unix nanoseconds corresponding to dt, saturating at i64 bounds when out of range.
+    pub fn to_unix_nanos(dt: Self) -> i64 {
+        match Self.checked_to_unix_nanos(dt) {
+            .Some(v) => v,
+            .None => if Self.to_unix_secs(dt) >= 0i64 { I64_MAX_VAL } else { I64_MIN_VAL },
+        }
+    }
+
+    // Converts dt to UTC (offset_secs == 0) representing the exact same instant.
+    pub fn to_utc(dt: Self) -> Self {
+        if dt.offset_secs == 0 {
+            return dt
+        }
+        let secs = Self.to_unix_secs(dt)
+        datetime_from_local_secs(secs, dt.time.nanosecond, 0)
+    }
+
+    // Converts dt to a whole-minute UTC offset in seconds (within +/- 23:59) representing the same instant.
+    pub fn with_offset_secs(dt: Self, offset_secs: i32) -> Self fails CivilError {
+        if (offset_secs < -MAX_OFFSET_SECS) or (offset_secs > MAX_OFFSET_SECS) or ((offset_secs % 60) != 0) {
+            fail CivilError.InvalidOffset
+        }
+        let utc_secs = Self.to_unix_secs(dt)
+        let local_secs = utc_secs + i64.from(offset_secs)
+        datetime_from_local_secs(local_secs, dt.time.nanosecond, offset_secs)
+    }
+
+    // Formats dt as an RFC 3339 timestamp (4-digit zero-padded years for 0..=9999, fractional digits if nonzero).
+    pub fn format_rfc3339(dt: Self) -> String needs Alloc {
+        format_datetime_impl(dt, false)
+    }
+
+    // Formats dt as an RFC 3339 timestamp with a fixed 9-digit nanosecond fraction (years 0..=9999 are 4-digit).
+    pub fn format_rfc3339_nanos(dt: Self) -> String needs Alloc {
+        format_datetime_impl(dt, true)
+    }
+
+    // Parses a strict RFC 3339 timestamp string.
+    pub fn parse_rfc3339(s: Str) -> Self fails CivilError {
+        parse_rfc3339(s)?
+    }
+}
+
+impl traits.Eq for DateTime {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        (DateTime.to_unix_secs(a) == DateTime.to_unix_secs(b)) and
+            (a.time.nanosecond == b.time.nanosecond)
+    }
+}
+
+impl traits.Ord for DateTime {
+    pub fn cmp(in a: Self, in b: Self) -> i32 {
+        let sc = i64.cmp(DateTime.to_unix_secs(a), DateTime.to_unix_secs(b))
+        if sc != 0 {
+            return sc
+        }
+        u32.cmp(a.time.nanosecond, b.time.nanosecond)
+    }
+}
+
+impl traits.Hash for DateTime {
+    pub fn hash(in v: Self) -> u64 {
+        let h1 = i64.hash(DateTime.to_unix_secs(v))
+        let h2 = u32.hash(v.time.nanosecond)
+        (h1 *% 0x9E3779B97F4A7C15u64) ^ h2
+    }
+}
+
+impl traits.Default for DateTime {
+    fn default() -> Self {
+        DateTime.{
+            date: Date.default(),
+            time: Time.midnight(),
+            offset_secs: 0,
+        }
+    }
+}
+
+impl traits.Clone for DateTime {
+    fn clone(in self: Self) -> Self needs Alloc {
+        self
+    }
+}
+
+impl traits.Display for DateTime {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        let s = DateTime.format_rfc3339(self)
+        String.push_str(inout out, String.as_str(s))
+    }
+}
+
+impl traits.Debug for DateTime {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "DateTime(")
+        let s = DateTime.format_rfc3339(self)
+        String.push_str(inout out, String.as_str(s))
+        push_byte(inout out, ')')
+    }
+}
+
+// Formats dt as an RFC 3339 timestamp with Z for UTC or +/-HH:MM for non-zero offsets.
+pub fn format_rfc3339(dt: DateTime) -> String needs Alloc {
+    DateTime.format_rfc3339(dt)
+}
+
+// Formats dt as an RFC 3339 timestamp with fixed 9-digit nanosecond precision.
+pub fn format_rfc3339_nanos(dt: DateTime) -> String needs Alloc {
+    DateTime.format_rfc3339_nanos(dt)
+}
+
+// Parses a strict RFC 3339 timestamp accepting T/t/space separator, Z/z or +/-HH:MM offset, and 1..=9 fractional digits.
+pub fn parse_rfc3339(s: Str) -> DateTime fails CivilError {
+    let n = Slice.len(s)
+    if n < 20usize {
+        fail CivilError.InvalidFormat
+    }
+    if (s[4usize] != '-') or (s[7usize] != '-') or (s[13usize] != ':') or (s[16usize] != ':') {
+        fail CivilError.InvalidFormat
+    }
+    let sep = s[10usize]
+    if (sep != 'T') and (sep != 't') and (sep != ' ') {
+        fail CivilError.InvalidFormat
+    }
+
+    let year = parse_4_digits(s, 0usize)?
+    let month = parse_2_digits(s, 5usize)?
+    let day = parse_2_digits(s, 8usize)?
+    let date = Date.new(year, month, day)?
+
+    let hour = parse_2_digits(s, 11usize)?
+    let minute = parse_2_digits(s, 14usize)?
+    let second = parse_2_digits(s, 17usize)?
+
+    var pos: usize = 19usize
+    var nanos: u32 = 0u32
+    if (pos < n) and (s[pos] == '.') {
+        pos = pos + 1usize
+        let frac_start = pos
+        var scale: u32 = 100000000u32
+        loop {
+            if pos >= n {
+                break
+            }
+            let ch = s[pos]
+            if (ch < '0') or (ch > '9') {
+                break
+            }
+            let count = pos - frac_start
+            if count >= 9usize {
+                fail CivilError.InvalidFormat
+            }
+            nanos = nanos + (u32.from(ch - '0') * scale)
+            scale = scale / 10u32
+            pos = pos + 1usize
+        }
+        if pos == frac_start {
+            fail CivilError.InvalidFormat
+        }
+    }
+    let time = Time.new(hour, minute, second, nanos)?
+
+    if pos >= n {
+        fail CivilError.InvalidFormat
+    }
+    let tz = s[pos]
+    var offset_secs: i32 = 0
+    if (tz == 'Z') or (tz == 'z') {
+        if (pos + 1usize) != n {
+            fail CivilError.InvalidFormat
+        }
+        offset_secs = 0
+    } else if (tz == '+') or (tz == '-') {
+        if (pos + 6usize) != n {
+            fail CivilError.InvalidFormat
+        }
+        if s[pos + 3usize] != ':' {
+            fail CivilError.InvalidFormat
+        }
+        let off_h = parse_2_digits(s, pos + 1usize)?
+        let off_m = parse_2_digits(s, pos + 4usize)?
+        if (off_h > 23u8) or (off_m > 59u8) {
+            fail CivilError.InvalidOffset
+        }
+        let mag = (i32.from(off_h) * 3600) + (i32.from(off_m) * 60)
+        offset_secs = if tz == '-' { -mag } else { mag }
+    } else {
+        fail CivilError.InvalidFormat
+    }
+
+    DateTime.new(date, time, offset_secs)?
+}
+
+fn assert_str_eq(s: String, expected: Str) {
+    assert(String.as_str(s) == expected)
+}
+
+fn verify_civil_allocs() needs Alloc {
+    // Epoch, pre-epoch, leap years, and offset conversions.
+    let epoch = DateTime.from_unix_secs(0i64)
+    assert_str_eq(format_rfc3339(epoch), "1970-01-01T00:00:00Z")
+    assert_str_eq(format_rfc3339_nanos(epoch), "1970-01-01T00:00:00.000000000Z")
+    assert_str_eq(traits.to_display_string(in epoch), "1970-01-01T00:00:00Z")
+    assert_str_eq(traits.to_debug_string(in epoch), "DateTime(1970-01-01T00:00:00Z)")
+
+    let pre_epoch = DateTime.from_unix_nanos(-1i64)
+    assert_str_eq(format_rfc3339(pre_epoch), "1969-12-31T23:59:59.999999999Z")
+    assert(DateTime.to_unix_nanos(pre_epoch) == -1i64)
+    assert(DateTime.to_unix_secs(pre_epoch) == -1i64)
+
+    let shifted = DateTime.with_offset_secs(epoch, 19800) catch |_| {
+        assert(false)
+        DateTime.default()
+    }
+    assert_str_eq(format_rfc3339(shifted), "1970-01-01T05:30:00+05:30")
+    assert(DateTime.eq(in epoch, in shifted))
+    assert(DateTime.cmp(in epoch, in shifted) == 0)
+    assert(DateTime.hash(in epoch) == DateTime.hash(in shifted))
+
+    let neg_shift = DateTime.with_offset_secs(epoch, -18000) catch |_| {
+        assert(false)
+        DateTime.default()
+    }
+    assert_str_eq(format_rfc3339(neg_shift), "1969-12-31T19:00:00-05:00")
+    let back_utc = DateTime.to_utc(neg_shift)
+    assert(back_utc.offset_secs == 0)
+    assert_str_eq(format_rfc3339(back_utc), "1970-01-01T00:00:00Z")
+
+    // RFC 3339 parsing: T/t/space, Z/z/+HH:MM/-HH:MM, 1..=9 fractional digits.
+    let p1 = parse_rfc3339("2024-02-29T23:59:59.5Z") catch |_| {
+        assert(false)
+        DateTime.default()
+    }
+    assert((p1.date.year == 2024) and (p1.date.month == 2u8) and (p1.date.day == 29u8))
+    assert(p1.time.nanosecond == 500000000u32)
+    assert_str_eq(format_rfc3339(p1), "2024-02-29T23:59:59.5Z")
+    assert_str_eq(format_rfc3339_nanos(p1), "2024-02-29T23:59:59.500000000Z")
+
+    let p2 = parse_rfc3339("2026-12-28 08:41:07.001002003-04:00") catch |_| {
+        assert(false)
+        DateTime.default()
+    }
+    assert((p2.time.nanosecond == 1002003u32) and (p2.offset_secs == -14400))
+    assert_str_eq(format_rfc3339(p2), "2026-12-28T08:41:07.001002003-04:00")
+    assert_str_eq(format_rfc3339(DateTime.to_utc(p2)), "2026-12-28T12:41:07.001002003Z")
+
+    let p3 = parse_rfc3339("2026-06-15t00:00:00z") catch |_| {
+        assert(false)
+        DateTime.default()
+    }
+    assert_str_eq(format_rfc3339(p3), "2026-06-15T00:00:00Z")
+
+    // Display and Debug for Date, Time, and Weekday.
+    let d = Date.parse_iso("2026-12-28") catch |_| {
+        assert(false)
+        Date.default()
+    }
+    assert_str_eq(traits.to_display_string(in d), "2026-12-28")
+    assert_str_eq(traits.to_debug_string(in d), "Date(2026-12-28)")
+    let t = Time.parse_iso("09:05:03.25") catch |_| {
+        assert(false)
+        Time.midnight()
+    }
+    assert_str_eq(traits.to_display_string(in t), "09:05:03.25")
+    assert_str_eq(traits.to_debug_string(in t), "Time(09:05:03.25)")
+    assert_str_eq(traits.to_display_string(Date.weekday(d)), "Monday")
+    assert_str_eq(traits.to_debug_string(Date.weekday(d)), "Weekday.Monday")
+
+    // Valid minute-aligned offsets including +/- 23:59 and +/- 03:30 round-trip cleanly.
+    let valid_offs: [i32; 5] = [19800, -12600, 0, 86340, -86340]
+    for i in 0usize..5usize {
+        let dt_off = DateTime.with_offset_secs(epoch, valid_offs[i]) catch |_| {
+            assert(false)
+            DateTime.default()
+        }
+        let s_off = format_rfc3339(dt_off)
+        let rep = parse_rfc3339(String.as_str(s_off)) catch |_| {
+            assert(false)
+            DateTime.default()
+        }
+        assert(DateTime.eq(in rep, in epoch))
+        assert(rep.offset_secs == valid_offs[i])
+    }
+}
+
+test "civil calendar leap years hinnant roundtrip weekday and strict rfc3339 validation" {
+    assert(is_leap_year(2000))
+    assert(is_leap_year(2024))
+    assert(is_leap_year(0))
+    assert(is_leap_year(-4))
+    assert(is_leap_year(-400))
+    assert(!is_leap_year(-100))
+    assert(!is_leap_year(1900))
+    assert(!is_leap_year(2100))
+    assert(!is_leap_year(2025))
+    assert(days_in_month(2024, 2u8) == 29u8)
+    assert(days_in_month(2100, 2u8) == 28u8)
+    assert(days_in_month(0, 2u8) == 29u8)
+    assert(days_in_month(-100, 2u8) == 28u8)
+    assert(days_in_month(2025, 2u8) == 28u8)
+    assert(days_in_month(2025, 4u8) == 30u8)
+    assert(days_in_month(2025, 12u8) == 31u8)
+    assert(days_in_month(2025, 0u8) == 0u8)
+    assert(days_in_month(2025, 13u8) == 0u8)
+
+    // Hinnant round-trip across 1970, pre-epoch, 2000 leap day, BCE years, and date/time rollover.
+    let d1970 = Date.new(1970, 1u8, 1u8) catch |_| {
+        assert(false)
+        Date.default()
+    }
+    assert(Date.to_unix_days(d1970) == 0i64)
+    assert(Weekday.eq(Date.weekday(d1970), Weekday.Thursday))
+    assert(Weekday.number_from_monday(Date.weekday(d1970)) == 4u8)
+    assert(Weekday.number_from_sunday(Date.weekday(d1970)) == 5u8)
+    assert(Date.day_of_year(d1970) == 1u16)
+
+    let d1969 = Date.from_unix_days(-1i64)
+    assert((d1969.year == 1969) and (d1969.month == 12u8) and (d1969.day == 31u8))
+    assert(Date.to_unix_days(d1969) == -1i64)
+    assert(Weekday.eq(Date.weekday(d1969), Weekday.Wednesday))
+    assert(Date.day_of_year(d1969) == 365u16)
+
+    let dt_minus_day = DateTime.from_unix_secs(-86400i64)
+    assert(Date.eq(in dt_minus_day.date, in d1969))
+    assert(Time.eq(in dt_minus_day.time, in Time.midnight()))
+    assert(DateTime.to_unix_secs(dt_minus_day) == -86400i64)
+
+    // Date and time rollover across year boundary (1999-12-31T23:59:59Z + 1s -> 2000-01-01T00:00:00Z).
+    let y1999_end = DateTime.utc(
+        Date.new(1999, 12u8, 31u8) catch |_| {
+            assert(false)
+            Date.default()
+        },
+        Time.hms(23u8, 59u8, 59u8) catch |_| {
+            assert(false)
+            Time.midnight()
+        }
+    ) catch |_| {
+        assert(false)
+        DateTime.default()
+    }
+    let y2000_start = DateTime.from_unix_secs(DateTime.to_unix_secs(y1999_end) + 1i64)
+    assert((y2000_start.date.year == 2000) and (y2000_start.date.month == 1u8) and (y2000_start.date.day == 1u8))
+    assert(Time.eq(in y2000_start.time, in Time.midnight()))
+
+    // Proleptic Gregorian BCE / year-0 round-trips.
+    let d_zero_leap = Date.new(0, 2u8, 29u8) catch |_| {
+        assert(false)
+        Date.default()
+    }
+    assert(Date.eq(in Date.from_unix_days(Date.to_unix_days(d_zero_leap)), in d_zero_leap))
+    let d_bce = Date.new(-400, 2u8, 29u8) catch |_| {
+        assert(false)
+        Date.default()
+    }
+    assert(Date.eq(in Date.from_unix_days(Date.to_unix_days(d_bce)), in d_bce))
+    let d_bce_nonleap = Date.new(-100, 2u8, 28u8) catch |_| {
+        assert(false)
+        Date.default()
+    }
+    assert(Date.eq(in Date.from_unix_days(Date.to_unix_days(d_bce_nonleap)), in d_bce_nonleap))
+
+    let d2000 = Date.new(2000, 2u8, 29u8) catch |_| {
+        assert(false)
+        Date.default()
+    }
+    assert(Date.to_unix_days(d2000) == 11016i64)
+    assert(Date.eq(in Date.from_unix_days(11016i64), in d2000))
+    assert(Weekday.eq(Date.weekday(d2000), Weekday.Tuesday))
+    assert(Date.day_of_year(d2000) == 60u16)
+
+    let d2024_end = Date.new(2024, 12u8, 31u8) catch |_| {
+        assert(false)
+        Date.default()
+    }
+    assert(Date.day_of_year(d2024_end) == 366u16)
+
+    // Sub-minute UTC offsets must be rejected by both DateTime.new and DateTime.with_offset_secs.
+    let bad_offsets: [i32; 5] = [30, -1, -59, 61, -61]
+    let epoch_dt = DateTime.from_unix_secs(0i64)
+    for i in 0usize..5usize {
+        var new_err = false
+        let _ = DateTime.new(d1970, Time.midnight(), bad_offsets[i]) catch |e| {
+            new_err = CivilError.eq(e, CivilError.InvalidOffset)
+            DateTime.default()
+        }
+        assert(new_err)
+
+        var with_err = false
+        let _ = DateTime.with_offset_secs(epoch_dt, bad_offsets[i]) catch |e| {
+            with_err = CivilError.eq(e, CivilError.InvalidOffset)
+            DateTime.default()
+        }
+        assert(with_err)
+    }
+
+    // Continuous 800-day round-trip crossing leap boundaries.
+    var day: i64 = -400i64
+    loop {
+        if day > 400i64 {
+            break
+        }
+        let dt = Date.from_unix_days(day)
+        assert(Date.is_valid(dt))
+        assert(Date.to_unix_days(dt) == day)
+        day = day + 1i64
+    }
+
+    // Strict RFC 3339 negative cases.
+    let bad_inputs: [Str; 11] = [
+        "2025-02-29T00:00:00Z",
+        "2024-04-31T00:00:00Z",
+        "2024-13-01T00:00:00Z",
+        "2024-01-01T24:00:00Z",
+        "2024-01-01T00:60:00Z",
+        "2024-01-01T00:00:60Z",
+        "2024-01-01T00:00:00.Z",
+        "2024-01-01T00:00:00.1234567890Z",
+        "2024-01-01T00:00:00+24:00",
+        "2024-01-01T00:00:00+00:60",
+        "2024-01-01T00:00:00",
+    ]
+    for i in 0usize..11usize {
+        var failed = false
+        let _ = parse_rfc3339(bad_inputs[i]) catch |_| {
+            failed = true
+            DateTime.default()
+        }
+        assert(failed)
+    }
+
+    // Verify exact i64 nanosecond bounds around year 2262 and 1677, plus overflow and underflow.
+    let min_dt = DateTime.from_unix_nanos(I64_MIN_VAL)
+    match DateTime.checked_to_unix_nanos(min_dt) {
+        .Some(v) => assert(v == I64_MIN_VAL),
+        .None => assert(false),
+    }
+    let max_dt = DateTime.from_unix_nanos(I64_MAX_VAL)
+    match DateTime.checked_to_unix_nanos(max_dt) {
+        .Some(v) => assert(v == I64_MAX_VAL),
+        .None => assert(false),
+    }
+    let far_future = DateTime.utc(
+        Date.new(3000, 1u8, 1u8) catch |_| {
+            assert(false)
+            Date.default()
+        },
+        Time.midnight()
+    ) catch |_| {
+        assert(false)
+        DateTime.default()
+    }
+    match DateTime.checked_to_unix_nanos(far_future) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    let pre_1677 = DateTime.utc(
+        Date.new(1600, 1u8, 1u8) catch |_| {
+            assert(false)
+            Date.default()
+        },
+        Time.midnight()
+    ) catch |_| {
+        assert(false)
+        DateTime.default()
+    }
+    match DateTime.checked_to_unix_nanos(pre_1677) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    assert(DateTime.to_unix_nanos(pre_1677) == I64_MIN_VAL)
+    assert(DateTime.to_unix_nanos(far_future) == I64_MAX_VAL)
+}
+
+test "civil formatting and parsing have zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(65536usize, 1024usize)
+    with Alloc = ta {
+        verify_civil_allocs()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}

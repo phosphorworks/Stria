@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace StdOrderedLogPerfDetail {
 
@@ -24,8 +25,14 @@ constexpr const char* kStdSubmodules[] = {
     "collections/binary_heap.stria",
     "collections/btree_map.stria",
     "collections/btree_set.stria",
+    "encoding/csv.stria",
+    "encoding/pem.stria",
+    "encoding/semver.stria",
     "log.stria",
     "perf.stria",
+    "testing/layers.stria",
+    "time/civil.stria",
+    "time/duration.stria",
 };
 
 constexpr std::string_view kCombinedUserProgram = R"stria(
@@ -534,6 +541,354 @@ TEST(StdOrderedLogPerfTest, StableVecNativeX86PointerStability)
     EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
     EXPECT_EQ(runRes.stdoutText, "stable_vec ok\n");
 }
+
+TEST(StdOrderedLogPerfTest, SystemTimeInlineTestsAndTimestampedLogWorkOnLinux)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+    const ProcResult sysTest = runCommand({
+        STRIA_BIN_PATH,
+        "test",
+        (stdDir / "time" / "system.stria").string(),
+        "--filter",
+        "std/time/system::",
+        "--no-tests=error",
+    });
+    ASSERT_EQ(sysTest.exitCode, 0) << "stdout:\n" << sysTest.stdoutText << "\nstderr:\n" << sysTest.stderrText;
+    EXPECT_TRUE(sysTest.stderrText.empty()) << sysTest.stderrText;
+    EXPECT_NE(sysTest.stdoutText.find("PASS std/time/system::"), std::string::npos) << sysTest.stdoutText;
+    EXPECT_NE(sysTest.stdoutText.find("0 failed"), std::string::npos) << sysTest.stdoutText;
+
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const ProcResult sysCheck = runCommand({
+        selfHost->native.string(),
+        "check",
+        "--json",
+        (selfHost->stdDir / "time" / "system.stria").string(),
+    });
+    ASSERT_EQ(sysCheck.exitCode, 0) << "stdout:\n" << sysCheck.stdoutText << "\nstderr:\n" << sysCheck.stderrText;
+    EXPECT_TRUE(sysCheck.stderrText.empty()) << sysCheck.stderrText;
+    EXPECT_NE(sysCheck.stdoutText.find("\"ok\":true"), std::string::npos) << sysCheck.stdoutText;
+    EXPECT_NE(sysCheck.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << sysCheck.stdoutText;
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_std_systime_log_linux");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "systimelog"
+version = "0.1.0"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", R"(
+module main
+
+import std/log as log
+import std/testing/layers as layers
+import std/time/civil as civil
+import std/time/system as system
+import std/uuid as uuid
+
+fn main() -> i32 needs Alloc {
+    let now_t = system.SystemTime.now()
+    assert(system.SystemTime.unix_secs(now_t) > 1577836800i64)
+
+    // Verify portable FakeClock bridges cleanly into Linux SystemTime.
+    let fclk = layers.FakeClock.new(1700000000500000000i64)
+    let from_fake_sec = system.SystemTime.from_unix_secs(layers.FakeClock.now_unix_secs(in fclk))
+    assert(system.SystemTime.unix_secs(from_fake_sec) == 1700000000i64)
+    let from_fake_ns = system.SystemTime.from_unix_nanos(layers.FakeClock.now_ns(in fclk))
+    assert(system.SystemTime.unix_millis(from_fake_ns) == 1700000000500i64)
+
+    let u7 = uuid.Uuid.new_v7() catch |_| {
+        assert(false)
+        uuid.Uuid.nil()
+    }
+    match uuid.Uuid.timestamp_ms(u7) {
+        .Some(ms) => assert(ms > 1577836800000u64),
+        .None => assert(false),
+    }
+
+    let u7_simple = uuid.Uuid.format_simple(u7)
+    var fields = Vec.[log.LogField].new()
+    Vec.push(inout fields, log.LogField.str("uuid", String.as_str(u7_simple)))
+    var logger = log.Logger.with_timestamps(log.Logger.with_capture(log.Level.Info), true)
+    log.Logger.info_fields(inout logger, "sys", "booted", Vec.as_slice(fields))
+    assert(log.Logger.captured_len(in logger) == 1usize)
+    match log.Logger.captured_at(in logger, 0usize) {
+        .Some(line) => {
+            assert(Slice.len(line) > 30usize)
+            assert(line[4usize] == '-')
+            assert(line[10usize] == 'T')
+            let now_rfc = civil.format_rfc3339(system.SystemTime.to_utc_datetime(now_t))
+            let _ = (civil.parse_rfc3339(String.as_str(now_rfc)) catch |_| {
+                assert(false)
+                civil.DateTime.default()
+            })
+        }
+        .None => assert(false),
+    }
+    io.println("linux-systime-ok")
+    0
+}
+)"));
+
+    const auto binPath = guard.path() / "systime_native";
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult buildRes = runCommand({
+            selfHost->native.string(),
+            "build",
+            guard.path().string(),
+            "--backend=native",
+            "-o",
+            binPath.string(),
+        });
+        ASSERT_EQ(buildRes.exitCode, 0) << "stdout:\n" << buildRes.stdoutText << "\nstderr:\n" << buildRes.stderrText;
+        EXPECT_TRUE(buildRes.stderrText.empty()) << buildRes.stderrText;
+    }
+    const ProcResult execRes = runCommand({binPath.string()});
+    ASSERT_EQ(execRes.exitCode, 0) << execRes.stderrText;
+    EXPECT_TRUE(execRes.stderrText.empty()) << execRes.stderrText;
+    EXPECT_EQ(execRes.stdoutText, "linux-systime-ok\n");
+}
 #endif
+
+void compileAndRunStrictC11Parity(const std::filesystem::path& cPath, const std::filesystem::path& workDir,
+                                  std::string_view expectedStdout, const std::string& binPrefix)
+{
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
+
+    for (size_t i = 0; i < compilers.size(); ++i) {
+        const auto outBin = workDir / (binPrefix + "_" + std::to_string(i));
+        std::vector<std::string> ccArgs = {
+            compilers[i], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O1",
+        };
+        StriaSelfHost::addActiveSanitizerFlags(ccArgs);
+        ccArgs.push_back(cPath.string());
+        ccArgs.emplace_back("-o");
+        ccArgs.push_back(outBin.string());
+        ccArgs.emplace_back("-lm");
+
+        const ProcResult ccRes = runCommand(ccArgs);
+        EXPECT_EQ(ccRes.exitCode, 0) << compilers[i] << ":\n" << ccRes.stderrText;
+        if (ccRes.exitCode != 0) {
+            continue;
+        }
+        const ProcResult ccRun = runCommand({outBin.string()});
+        EXPECT_EQ(ccRun.exitCode, 0) << compilers[i] << ":\n" << ccRun.stderrText;
+        EXPECT_TRUE(ccRun.stderrText.empty()) << compilers[i] << ":\n" << ccRun.stderrText;
+        EXPECT_EQ(ccRun.stdoutText, expectedStdout) << compilers[i];
+    }
+}
+
+TEST(StdOrderedLogPerfTest, TimeCivilLayersLogAndEncodingsThreeBackendParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_std_time_layers_enc");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "timelayersenc"
+version = "0.1.0"
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", R"(
+module main
+
+import std/encoding/csv as csv
+import std/encoding/pem as pem
+import std/encoding/semver as semver
+import std/io/stream as stream
+import std/log as log
+import std/mem as mem
+import std/testing/layers as layers
+import std/time/civil as civil
+import std/time/duration as duration
+import std/traits as traits
+
+fn check_all() needs Alloc {
+    // 1. Duration helpers and traits.
+    let d1 = duration.Duration.from_hours(1u64)
+    let d2 = duration.Duration.from_mins(30u64)
+    let d_sum = duration.Duration.checked_add(d1, d2) ?? duration.ZERO
+    assert(duration.Duration.as_secs(d_sum) == 5400u64)
+    let d_half = duration.Duration.div_u32(d_sum, 2u32) ?? duration.ZERO
+    assert(duration.Duration.as_secs(d_half) == 2700u64)
+    let d_f = duration.Duration.from_secs_f64(2.5) ?? duration.ZERO
+    let d_f_disp = traits.to_display_string(in d_f)
+    assert(String.as_str(d_f_disp) == "2.5s")
+
+    // 2. Civil calendar and strict RFC 3339.
+    let dt = civil.parse_rfc3339("2024-02-29T12:30:45.25+02:00") catch |_| {
+        assert(false)
+        civil.DateTime.default()
+    }
+    assert(civil.Weekday.eq(civil.Date.weekday(dt.date), civil.Weekday.Thursday))
+    assert(civil.Date.day_of_year(dt.date) == 60u16)
+    let dt_utc = civil.DateTime.to_utc(dt)
+    let dt_utc_str = civil.format_rfc3339(dt_utc)
+    assert(String.as_str(dt_utc_str) == "2024-02-29T10:30:45.25Z")
+    var rejected_leap = false
+    let _ = civil.parse_rfc3339("2025-02-29T00:00:00Z") catch |_| {
+        rejected_leap = true
+        civil.DateTime.default()
+    }
+    assert(rejected_leap)
+
+    // 3. Testable layers + structured log dogfooding TestStdio and FakeClock.
+    var clk = layers.FakeClock.new(1700000000000000000i64)
+    layers.FakeClock.advance_duration(inout clk, duration.Duration.from_secs(60u64))
+    let sim_dt = layers.FakeClock.now_datetime_utc(in clk)
+
+    var rng_a = layers.SeededRng.new(99u64)
+    var rng_b = layers.SeededRng.new(99u64)
+    assert(layers.SeededRng.next_u64(inout rng_a) == layers.SeededRng.next_u64(inout rng_b))
+
+    var env = layers.TestEnv.new()
+    layers.TestEnv.set(inout env, "APP_ENV", "staging")
+    layers.TestEnv.set(inout env, "APP_PORT", "8443")
+    assert(layers.TestEnv.len(in env) == 2usize)
+    let env_vars = layers.TestEnv.vars(in env)
+    assert(String.as_str(env_vars[0usize].key) == "APP_ENV")
+
+    var fields = Vec.[log.LogField].new()
+    Vec.push(inout fields, log.LogField.str("env", "staging"))
+    Vec.push(inout fields, log.LogField.uint("port", 8443u64))
+
+    var cap_io = layers.TestStdio.capture()
+    let logger = log.Logger.with_json(log.Logger.with_capture(log.Level.Info), true)
+    let _ = (log.Logger.write_to_sink_at(
+        in logger,
+        inout cap_io,
+        Option.[civil.DateTime].Some(sim_dt),
+        log.Level.Info,
+        "server",
+        "ready",
+        Vec.as_slice(fields)
+    ) catch |_| assert(false))
+    assert(
+        layers.TestStdio.written_str(in cap_io) ==
+            "{\"ts\":\"2023-11-14T22:14:20Z\",\"level\":\"INFO\",\"target\":\"server\",\"msg\":\"ready\",\"fields\":{\"env\":\"staging\",\"port\":\"8443\"}}\n"
+    )
+
+    var bp_io = layers.TestStdio.broken_pipe()
+    var saw_bp = false
+    let _ = (log.Logger.write_to_sink_at(
+        in logger,
+        inout bp_io,
+        Option.[civil.DateTime].Some(sim_dt),
+        log.Level.Error,
+        "server",
+        "pipe",
+        Vec.as_slice(fields)
+    ) catch |e| {
+        saw_bp = stream.IoError.eq(e, stream.IoError.BrokenPipe)
+    })
+    assert(saw_bp)
+
+    var full_io = layers.TestStdio.full(10usize)
+    var saw_full = false
+    let _ = (log.Logger.write_to_sink_at(
+        in logger,
+        inout full_io,
+        Option.[civil.DateTime].Some(sim_dt),
+        log.Level.Error,
+        "server",
+        "disk full",
+        Vec.as_slice(fields)
+    ) catch |e| {
+        saw_full = stream.IoError.eq(e, stream.IoError.OsError(28))
+    })
+    assert(saw_full and (layers.TestStdio.bytes_written(in full_io) == 10usize))
+
+    // 4. CSV, PEM, and SemVer round-trips.
+    let parsed_csv = csv.parse("k,v\r\n\"a,b\",\"c\"\"d\"\r\n") catch |_| Vec.[Vec[String]].new()
+    assert((Vec.len(parsed_csv) == 2usize) and (String.as_str(parsed_csv[1usize][1usize]) == "c\"d"))
+    let csv_out = csv.format_table(in parsed_csv, csv.CsvOptions.unix()) catch |_| String.new()
+    assert(String.as_str(csv_out) == "k,v\n\"a,b\",\"c\"\"d\"\n")
+
+    let pblk = pem.PemBlock.from_bytes("PUBLIC KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    let pem_txt = pem.encode(in pblk) catch |_| String.new()
+    let pdec = pem.decode(String.as_str(pem_txt)) catch |_| pem.PemBlock.from_bytes("ERR", "")
+    assert(pem.PemBlock.eq(in pblk, in pdec))
+
+    let v1 = semver.parse("1.2.3-beta.2+build.1") catch |_| semver.Version.new(0u64, 0u64, 0u64)
+    let v2 = semver.parse("1.2.3-beta.11+build.2") catch |_| semver.Version.new(0u64, 0u64, 0u64)
+    let v3 = semver.parse("1.2.3") catch |_| semver.Version.new(0u64, 0u64, 0u64)
+    assert(semver.cmp(in v1, in v2) < 0)
+    assert(semver.cmp(in v2, in v3) < 0)
+    let req = semver.Req.parse("^1.2.0, <2.0.0") catch |_| {
+        assert(false)
+        semver.Req.any()
+    }
+    assert(semver.Req.matches(in req, in v3))
+    assert(!semver.Req.matches(in req, in v1))
+}
+
+fn main() -> i32 needs Alloc {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 8192usize)
+    with Alloc = ta {
+        check_all()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+    io.println("time-layers-enc-ok")
+    0
+}
+)"));
+
+    // 1. Bootstrap C11 backend under strict -Wall -Wextra -Wpedantic -Werror.
+    const auto bootCPath = guard.path() / "timelayersenc_boot.c";
+    const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", bootCPath.string()});
+    ASSERT_EQ(bootEmit.exitCode, 0) << "stdout:\n" << bootEmit.stdoutText << "\nstderr:\n" << bootEmit.stderrText;
+    EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
+    compileAndRunStrictC11Parity(bootCPath, guard.path(), "time-layers-enc-ok\n", "timelayersenc_boot");
+
+#if defined(__linux__) && defined(__x86_64__)
+    // 2. Self-hosted C11 backend under strict -Wall -Wextra -Wpedantic -Werror.
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto selfCPath = guard.path() / "timelayersenc_self.c";
+    const ProcResult selfEmit =
+        runCommand({selfHost->native.string(), "emit-c", guard.path().string(), "-o", selfCPath.string()});
+    ASSERT_EQ(selfEmit.exitCode, 0) << "stdout:\n" << selfEmit.stdoutText << "\nstderr:\n" << selfEmit.stderrText;
+    EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
+    compileAndRunStrictC11Parity(selfCPath, guard.path(), "time-layers-enc-ok\n", "timelayersenc_self");
+
+    // 3. Self-hosted native x86-64 ELF64 backend with PATH="".
+    const auto nativeBin = guard.path() / "timelayersenc_native";
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult nativeBuild = runCommand({
+            selfHost->native.string(),
+            "build",
+            guard.path().string(),
+            "--backend=native",
+            "-o",
+            nativeBin.string(),
+        });
+        ASSERT_EQ(nativeBuild.exitCode, 0) << "stdout:\n"
+                                           << nativeBuild.stdoutText << "\nstderr:\n"
+                                           << nativeBuild.stderrText;
+        EXPECT_TRUE(nativeBuild.stderrText.empty()) << nativeBuild.stderrText;
+    }
+    const ProcResult nativeRun = runCommand({nativeBin.string()});
+    EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stderrText;
+    EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
+    EXPECT_EQ(nativeRun.stdoutText, "time-layers-enc-ok\n");
+#endif
+}
 
 } // namespace StdOrderedLogPerfDetail

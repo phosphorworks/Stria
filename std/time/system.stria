@@ -1,0 +1,265 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/time/system
+
+// Wall-clock SystemTime targeting Linux x86-64 via std/os/linux.clock_realtime_ns.
+
+import std/mem as mem
+import std/os/linux as linux
+import std/time/civil as civil
+import std/time/duration as duration
+import std/traits as traits
+
+const NS_PER_MILLI: i64 = 1000000i64
+const NS_PER_SEC: i64 = 1000000000i64
+const I64_MAX_VAL: i64 = 9223372036854775807i64
+const I64_MIN_VAL: i64 = -9223372036854775807i64 - 1i64
+const MAX_SECS_I64: i64 = 9223372036i64
+const MIN_SECS_I64: i64 = -9223372036i64
+
+// Wall-clock timestamp stored as signed nanoseconds since 1970-01-01T00:00:00Z.
+@flat
+pub struct SystemTime {
+    unix_nanos: i64,
+}
+
+pub const UNIX_EPOCH: SystemTime = SystemTime.{ unix_nanos: 0i64 }
+
+fn div_floor_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+impl SystemTime {
+    // Returns the current wall-clock timestamp from CLOCK_REALTIME.
+    pub fn now() -> Self {
+        Self.{ unix_nanos: linux.clock_realtime_ns() }
+    }
+
+    // Constructs a SystemTime from signed Unix seconds, returning None on i64 nanosecond overflow.
+    pub fn checked_from_unix_secs(secs: i64) -> Option[Self] {
+        if (secs > MAX_SECS_I64) or (secs < MIN_SECS_I64) {
+            return Option.[Self].None
+        }
+        Option.[Self].Some(Self.{ unix_nanos: secs * NS_PER_SEC })
+    }
+
+    // Constructs a SystemTime from signed Unix seconds, saturating at i64 nanosecond limits.
+    pub fn from_unix_secs(secs: i64) -> Self {
+        if secs > MAX_SECS_I64 {
+            return Self.{ unix_nanos: I64_MAX_VAL }
+        }
+        if secs < MIN_SECS_I64 {
+            return Self.{ unix_nanos: I64_MIN_VAL }
+        }
+        Self.{ unix_nanos: secs * NS_PER_SEC }
+    }
+
+    // Constructs a SystemTime directly from signed Unix nanoseconds.
+    pub fn from_unix_nanos(nanos: i64) -> Self {
+        Self.{ unix_nanos: nanos }
+    }
+
+    // Returns whole floor-rounded Unix seconds since 1970-01-01T00:00:00Z.
+    pub fn unix_secs(t: Self) -> i64 {
+        div_floor_i64(t.unix_nanos, NS_PER_SEC)
+    }
+
+    // Returns whole floor-rounded Unix milliseconds since 1970-01-01T00:00:00Z.
+    pub fn unix_millis(t: Self) -> i64 {
+        div_floor_i64(t.unix_nanos, NS_PER_MILLI)
+    }
+
+    // Returns signed Unix nanoseconds since 1970-01-01T00:00:00Z.
+    pub fn unix_nanos(t: Self) -> i64 {
+        t.unix_nanos
+    }
+
+    // Returns the elapsed Duration from earlier to later, or None if earlier is later than later.
+    pub fn duration_since(later: Self, earlier: Self) -> Option[duration.Duration] {
+        if later.unix_nanos < earlier.unix_nanos {
+            return Option.[duration.Duration].None
+        }
+        let diff: u64 = u64.trunc(later.unix_nanos) -% u64.trunc(earlier.unix_nanos)
+        Option.[duration.Duration].Some(duration.Duration.from_nanos(diff))
+    }
+
+    // Returns the Duration elapsed since t according to SystemTime.now(), or None if clock moved backward.
+    pub fn elapsed(t: Self) -> Option[duration.Duration] {
+        Self.duration_since(Self.now(), t)
+    }
+
+    // Adds d to t, returning None on i64 nanosecond overflow.
+    pub fn checked_add(t: Self, d: duration.Duration) -> Option[Self] {
+        let add_ns = duration.Duration.as_nanos(d)
+        let room: u64 = u64.trunc(I64_MAX_VAL) -% u64.trunc(t.unix_nanos)
+        if add_ns > room {
+            return Option.[Self].None
+        }
+        Option.[Self].Some(Self.{ unix_nanos: bitcast.[i64](u64.trunc(t.unix_nanos) +% add_ns) })
+    }
+
+    // Subtracts d from t, returning None on i64 nanosecond underflow.
+    pub fn checked_sub(t: Self, d: duration.Duration) -> Option[Self] {
+        let sub_ns = duration.Duration.as_nanos(d)
+        let room: u64 = u64.trunc(t.unix_nanos) -% u64.trunc(I64_MIN_VAL)
+        if sub_ns > room {
+            return Option.[Self].None
+        }
+        Option.[Self].Some(Self.{ unix_nanos: bitcast.[i64](u64.trunc(t.unix_nanos) -% sub_ns) })
+    }
+
+    // Converts t to a UTC civil DateTime.
+    pub fn to_utc_datetime(t: Self) -> civil.DateTime {
+        civil.DateTime.from_unix_nanos(t.unix_nanos)
+    }
+}
+
+impl traits.Eq for SystemTime {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        a.unix_nanos == b.unix_nanos
+    }
+}
+
+impl traits.Ord for SystemTime {
+    pub fn cmp(in a: Self, in b: Self) -> i32 {
+        i64.cmp(a.unix_nanos, b.unix_nanos)
+    }
+}
+
+impl traits.Hash for SystemTime {
+    pub fn hash(in v: Self) -> u64 {
+        i64.hash(v.unix_nanos)
+    }
+}
+
+impl traits.Default for SystemTime {
+    fn default() -> Self {
+        UNIX_EPOCH
+    }
+}
+
+impl traits.Clone for SystemTime {
+    fn clone(in self: Self) -> Self needs Alloc {
+        self
+    }
+}
+
+impl traits.Display for SystemTime {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        let s = civil.DateTime.format_rfc3339(SystemTime.to_utc_datetime(self))
+        String.push_str(inout out, String.as_str(s))
+    }
+}
+
+impl traits.Debug for SystemTime {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "SystemTime(")
+        let s = civil.DateTime.format_rfc3339(SystemTime.to_utc_datetime(self))
+        String.push_str(inout out, String.as_str(s))
+        String.push_str(inout out, ")")
+    }
+}
+
+fn verify_system_time_allocs() needs Alloc {
+    let ep = UNIX_EPOCH
+    let ep_disp = traits.to_display_string(in ep)
+    assert(String.as_str(ep_disp) == "1970-01-01T00:00:00Z")
+    let ep_dbg = traits.to_debug_string(in ep)
+    assert(String.as_str(ep_dbg) == "SystemTime(1970-01-01T00:00:00Z)")
+    let now_t = SystemTime.now()
+    let now_dt = SystemTime.to_utc_datetime(now_t)
+    assert(now_dt.date.year >= 2020)
+    let formatted = civil.format_rfc3339(now_dt)
+    assert(String.len(formatted) >= 20usize)
+    let cloned = SystemTime.clone(in now_t)
+    assert(SystemTime.eq(in cloned, in now_t))
+}
+
+test "system time epoch arithmetic duration_since and live clock" {
+    assert(SystemTime.unix_nanos(UNIX_EPOCH) == 0i64)
+    assert(SystemTime.unix_secs(UNIX_EPOCH) == 0i64)
+    assert(SystemTime.unix_millis(UNIX_EPOCH) == 0i64)
+    assert(SystemTime.eq(in SystemTime.default(), in UNIX_EPOCH))
+
+    let t_neg = SystemTime.from_unix_nanos(-1i64)
+    assert(SystemTime.unix_secs(t_neg) == -1i64)
+    assert(SystemTime.unix_millis(t_neg) == -1i64)
+    let dt_neg = SystemTime.to_utc_datetime(t_neg)
+    assert((dt_neg.date.year == 1969) and (dt_neg.date.month == 12u8) and (dt_neg.date.day == 31u8))
+    assert(dt_neg.time.nanosecond == 999999999u32)
+
+    let t1 = SystemTime.from_unix_secs(100i64)
+    let t2 = SystemTime.checked_add(t1, duration.Duration.from_millis(2500u64)) ?? UNIX_EPOCH
+    assert(SystemTime.unix_millis(t2) == 102500i64)
+    match SystemTime.duration_since(t2, t1) {
+        .Some(d) => assert(duration.Duration.as_millis(d) == 2500u64),
+        .None => assert(false),
+    }
+    match SystemTime.duration_since(t1, t2) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // Span across negative to positive without signed overflow.
+    let before = SystemTime.from_unix_secs(-10i64)
+    let after = SystemTime.from_unix_secs(15i64)
+    match SystemTime.duration_since(after, before) {
+        .Some(d) => assert(duration.Duration.as_secs(d) == 25u64),
+        .None => assert(false),
+    }
+    match SystemTime.checked_sub(after, duration.Duration.from_secs(25u64)) {
+        .Some(t) => assert(SystemTime.eq(in t, in before)),
+        .None => assert(false),
+    }
+
+    // Boundary overflow checks.
+    let t_max = SystemTime.from_unix_nanos(I64_MAX_VAL)
+    let t_min = SystemTime.from_unix_nanos(I64_MIN_VAL)
+    match SystemTime.checked_add(t_max, duration.Duration.from_nanos(1u64)) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match SystemTime.checked_sub(t_min, duration.Duration.from_nanos(1u64)) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match SystemTime.checked_from_unix_secs(MAX_SECS_I64 + 1i64) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match SystemTime.checked_from_unix_secs(MIN_SECS_I64 - 1i64) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    assert(SystemTime.unix_nanos(SystemTime.from_unix_secs(MAX_SECS_I64 + 1i64)) == I64_MAX_VAL)
+    assert(SystemTime.unix_nanos(SystemTime.from_unix_secs(MIN_SECS_I64 - 1i64)) == I64_MIN_VAL)
+
+    // Live wall clock checks.
+    let now_a = SystemTime.now()
+    assert(SystemTime.unix_secs(now_a) > 1577836800i64)
+    assert(SystemTime.unix_millis(now_a) > 1577836800000i64)
+    match SystemTime.elapsed(UNIX_EPOCH) {
+        .Some(d) => assert(duration.Duration.as_secs(d) > 1577836800u64),
+        .None => assert(false),
+    }
+    assert(SystemTime.cmp(in UNIX_EPOCH, in now_a) < 0)
+    assert(SystemTime.hash(in now_a) == SystemTime.hash(in now_a))
+}
+
+test "system time display debug and clone have zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(65536usize, 512usize)
+    with Alloc = ta {
+        verify_system_time_allocs()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
