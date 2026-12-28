@@ -626,6 +626,79 @@ fn main() needs Alloc {
     let (evens, odds) = xs |> iter.partition(|x| (x % 2) == 0)
     assert((Vec.len(evens) == 2usize) and (Vec.len(odds) == 3usize))
 
+    // Exercise extended slice combinators including filter_map, try_fold, try_for_each, find_map,
+    // rposition, rev_each, take, skip, chunks_each, windows_each, group_by_each, min/max, product, unzip, and intersperse.
+    let fm_vals = xs |> iter.filter_map(|in x| if (x % 2) == 1 { Option.[i32].Some(x * 10) } else { Option.[i32].None })
+    assert((Vec.len(fm_vals) == 3usize) and ((Vec.as_slice(fm_vals) |> iter.sum()) == 90))
+    let fm_folded = xs |> iter.filter_map_fold(
+        0,
+        |in x| if x >= 3 { Option.[i32].Some(x) } else { Option.[i32].None },
+        |acc, v| acc + v,
+    )
+    assert(fm_folded == 12)
+    let found_m = xs |> iter.find_map(|in x| if x > 3 { Option.[i32].Some(x * 2) } else { Option.[i32].None })
+    assert((found_m |> iter.opt_unwrap_or(0)) == 8)
+    assert((xs |> iter.rposition(|in x| x <= 4) |> iter.opt_unwrap_or(99usize)) == 3usize)
+
+    var rev_num = 0
+    xs |> iter.rev_each(|in x| { rev_num = (rev_num * 10) + x })
+    assert(rev_num == 54321)
+
+    let tf_err = (xs |> iter.try_fold(0, |acc, in x| -> i32 fails CustomErr {
+        if x == 4 { fail CustomErr.BadItem(x) }
+        acc + x
+    })) catch |e| {
+        match e { .BadItem(v) => v }
+    }
+    assert(tf_err == 4)
+
+    var tfe_seen = 0
+    var saw_tfe_err = false
+    let _ = (xs |> iter.try_for_each(|in x| fails CustomErr {
+        if x == 3 { fail CustomErr.BadItem(x) }
+        tfe_seen = tfe_seen + 1
+    })) catch |e| {
+        match e {
+            .BadItem(v) => {
+                assert(v == 3)
+                saw_tfe_err = true
+            }
+        }
+    }
+    assert(saw_tfe_err)
+    assert(tfe_seen == 2)
+
+    assert((xs |> iter.skip(1usize) |> iter.take(3usize) |> iter.product()) == 24)
+    assert((xs |> iter.take_while(|in x| x < 4) |> iter.sum()) == 6)
+    assert((xs |> iter.skip_while(|in x| x < 4) |> iter.sum()) == 9)
+
+    var chunk_total: usize = 0usize
+    xs |> iter.chunks_each(2usize, |c| { chunk_total = chunk_total + Slice.len(c) })
+    assert(chunk_total == 5usize)
+    var win_cnt: usize = 0usize
+    xs |> iter.windows_each(3usize, |_| { win_cnt = win_cnt + 1usize })
+    assert(win_cnt == 3usize)
+
+    let grp_arr: [i32; 6] = [1, 1, 2, 2, 2, 3]
+    var grp_cnt: usize = 0usize
+    Slice.as_view(grp_arr) |> iter.group_by_each(|in a, in b| a == b, |_| { grp_cnt = grp_cnt + 1usize })
+    assert(grp_cnt == 3usize)
+
+    assert((xs |> iter.min_by(|in a, in b| i32.cmp(in a, in b)) |> iter.opt_unwrap_or(0)) == 1)
+    assert((xs |> iter.max_by(|in a, in b| i32.cmp(in a, in b)) |> iter.opt_unwrap_or(0)) == 5)
+    assert((xs |> iter.min_by_key(|in x| (x - 3) * (x - 3)) |> iter.opt_unwrap_or(0)) == 3)
+    assert((xs |> iter.max_by_key(|in x| x * 2) |> iter.opt_unwrap_or(0)) == 5)
+
+    let stepped = xs |> iter.step_by(2usize)
+    assert((Vec.len(stepped) == 3usize) and (stepped[2usize] == 5))
+    let chained = iter.chain(xs, Vec.as_slice(stepped))
+    assert(Vec.len(chained) == 8usize)
+    let inter = xs |> iter.intersperse(0)
+    assert((Vec.len(inter) == 9usize) and (inter[1usize] == 0))
+    let zipped_p = iter.zip(xs, Vec.as_slice(stepped))
+    let (uz_a, uz_b) = Vec.as_slice(zipped_p) |> iter.unzip()
+    assert((Vec.len(uz_a) == 3usize) and (Vec.len(uz_b) == 3usize) and (uz_b[1usize] == 3))
+
     io.println("effect-iter-ok")
 }
 )stria";
@@ -1158,6 +1231,7 @@ TEST(FunctionalIterTest, SelfHostNativeBackendParity)
         const auto binPath = guard.path() / (std::string(pc.name) + "_native");
         ASSERT_TRUE(StriaTest::writeTextFile(srcPath, pc.src));
 
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
         const ProcResult buildRes =
             runCommand({bins->native.string(), "build-native", srcPath.string(), "-o", binPath.string()});
         EXPECT_EQ(buildRes.exitCode, 0) << "stdout:\n" << buildRes.stdoutText << "\nstderr:\n" << buildRes.stderrText;
@@ -1174,6 +1248,24 @@ TEST(FunctionalIterTest, SelfHostNativeBackendParity)
         EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
         EXPECT_EQ(runRes.stdoutText, pc.expected);
     }
+
+    // Verify std/iter inline tests pass under self-hosted native (PATH="") and self-hosted C backend.
+    const auto stdIter = bins->stdDir / "iter.stria";
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult nativeIterRes =
+            runCommand({bins->native.string(), "test", stdIter.string(), "--filter", "std/iter::", "--no-tests=error"});
+        EXPECT_EQ(nativeIterRes.exitCode, 0) << nativeIterRes.stdoutText << "\n" << nativeIterRes.stderrText;
+        EXPECT_TRUE(nativeIterRes.stderrText.empty()) << nativeIterRes.stderrText;
+        EXPECT_NE(nativeIterRes.stdoutText.find("PASS std/iter::"), std::string::npos) << nativeIterRes.stdoutText;
+        EXPECT_NE(nativeIterRes.stdoutText.find("0 failed"), std::string::npos) << nativeIterRes.stdoutText;
+    }
+    const ProcResult cIterRes = runCommand(
+        {bins->native.string(), "test", "--backend=c", stdIter.string(), "--filter", "std/iter::", "--no-tests=error"});
+    EXPECT_EQ(cIterRes.exitCode, 0) << cIterRes.stdoutText << "\n" << cIterRes.stderrText;
+    EXPECT_TRUE(cIterRes.stderrText.empty()) << cIterRes.stderrText;
+    EXPECT_NE(cIterRes.stdoutText.find("PASS std/iter::"), std::string::npos) << cIterRes.stdoutText;
+    EXPECT_NE(cIterRes.stdoutText.find("0 failed"), std::string::npos) << cIterRes.stdoutText;
 }
 
 #endif // defined(__linux__) && defined(__x86_64__)

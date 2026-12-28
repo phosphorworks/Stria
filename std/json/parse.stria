@@ -4,12 +4,15 @@
 module std/json/parse
 
 import std/hash/fnv as fnv
+import std/io/stream as stream
 import std/json/doc as jdoc
+import std/mem as mem
 import std/text/parse as tparse
 import std/text/utf8 as utf8
 
 const MAX_DEPTH: usize = 256usize
 const OBJECT_HASH_THRESHOLD: usize = 16usize
+const READ_SCRATCH_SIZE: usize = 4096usize
 
 pub enum JsonError {
     UnexpectedEof,
@@ -21,17 +24,82 @@ pub enum JsonError {
     TrailingTokens,
 }
 
+@flat
+pub enum JsonReadError {
+    Io(stream.IoError),
+    Parse(JsonError),
+    InputTooLarge,
+}
+
+// Maps a JsonError variant to a numeric code for single-source message lookup.
+pub fn error_code(e: JsonError) -> u32 {
+    match e {
+        .UnexpectedEof => 0u32,
+        .UnexpectedToken => 1u32,
+        .InvalidString => 2u32,
+        .InvalidEscape => 3u32,
+        .InvalidNumber => 4u32,
+        .MaxDepthExceeded => 5u32,
+        .TrailingTokens => 6u32,
+    }
+}
+
+// Returns a human-readable description for a numeric JsonError code.
+pub fn error_message_by_code(code: u32) -> Str {
+    if code == 0u32 {
+        return "unexpected end of JSON input"
+    }
+    if code == 1u32 {
+        return "unexpected token in JSON input"
+    }
+    if code == 2u32 {
+        return "invalid JSON string"
+    }
+    if code == 3u32 {
+        return "invalid escape sequence in JSON string"
+    }
+    if code == 4u32 {
+        return "invalid JSON number"
+    }
+    if code == 5u32 {
+        return "JSON nesting depth exceeds limit"
+    }
+    "unexpected trailing tokens after JSON value"
+}
+
 // Returns a human-readable description for e.
 pub fn error_message(e: JsonError) -> Str {
+    error_message_by_code(error_code(e))
+}
+
+// Maps a JsonReadError variant to a numeric code for single-source message lookup.
+pub fn read_error_code(e: JsonReadError) -> u32 {
     match e {
-        .UnexpectedEof => "unexpected end of JSON input",
-        .UnexpectedToken => "unexpected token in JSON input",
-        .InvalidString => "invalid JSON string",
-        .InvalidEscape => "invalid escape sequence in JSON string",
-        .InvalidNumber => "invalid JSON number",
-        .MaxDepthExceeded => "JSON nesting depth exceeds limit",
-        .TrailingTokens => "unexpected trailing tokens after JSON value",
+        .Io(_) => 100u32,
+        .Parse(pe) => error_code(pe),
+        .InputTooLarge => 101u32,
     }
+}
+
+// Returns a human-readable description for a numeric JsonReadError code.
+pub fn read_error_message_by_code(code: u32) -> Str {
+    if code == 100u32 {
+        return "stream I/O error while reading JSON input"
+    }
+    if code == 101u32 {
+        return "JSON input exceeds max_bytes limit"
+    }
+    error_message_by_code(code)
+}
+
+// Returns a human-readable description for a streaming JSON read error.
+pub fn read_error_message(e: JsonReadError) -> Str {
+    read_error_message_by_code(read_error_code(e))
+}
+
+@flat
+struct ReadScratch4096 {
+    bytes: [u8; 4096],
 }
 
 @flat
@@ -488,6 +556,64 @@ pub fn parse(input: Str) -> jdoc.JsonDoc needs Alloc fails JsonError {
     parse_with_max_depth(input, MAX_DEPTH)?
 }
 
+fn read_bounded_bytes[R: stream.Read](inout r: R, max_bytes: usize) -> Vec[u8] needs Alloc fails JsonReadError {
+    var buf = Vec.[u8].new()
+    var scratch = ReadScratch4096.{ ..zeroed }
+    loop {
+        let have = Vec.len(buf)
+        let at_limit = have >= max_bytes
+        let step = if at_limit {
+            1usize
+        } else {
+            let rem = max_bytes - have
+            if rem < READ_SCRATCH_SIZE { rem } else { READ_SCRATCH_SIZE }
+        }
+        var interrupted = false
+        var dst = Slice.sub(Slice.as_mut(inout scratch.bytes), 0usize, step)
+        let nr = R.read(inout r, inout dst) catch |e| {
+            match e {
+                .Interrupted => {
+                    interrupted = true
+                    0usize
+                }
+                _ => {
+                    fail JsonReadError.Io(e)
+                }
+            }
+        }
+        if interrupted {
+            continue
+        }
+        if nr == 0usize {
+            return move buf
+        }
+        if nr > step {
+            fail JsonReadError.Io(stream.IoError.InvalidData)
+        }
+        if at_limit {
+            fail JsonReadError.InputTooLarge
+        }
+        Vec.extend_from_slice(inout buf, Slice.sub(Slice.as_view(scratch.bytes), 0usize, nr))
+    }
+}
+
+// Reads up to max_bytes from r and parses a JSON document using an explicit nesting depth limit.
+pub fn parse_reader_with_max_depth[R: stream.Read](
+    inout r: R,
+    max_bytes: usize,
+    max_depth: usize,
+) -> jdoc.JsonDoc needs Alloc fails JsonReadError {
+    let raw = read_bounded_bytes(inout r, max_bytes)?
+    parse_with_max_depth(Vec.as_slice(raw), max_depth) catch |e| {
+        fail JsonReadError.Parse(e)
+    }
+}
+
+// Reads up to max_bytes from r and parses an RFC 8259 JSON document.
+pub fn parse_reader[R: stream.Read](inout r: R, max_bytes: usize) -> jdoc.JsonDoc needs Alloc fails JsonReadError {
+    parse_reader_with_max_depth(inout r, max_bytes, MAX_DEPTH)?
+}
+
 test "json parse handles escapes surrogate pairs and nested values" {
     let raw: Str = " { \"name\" : \"stria\\n\\t\\\"ok\\\"\", \"flag\" : true, \"empty\" : null, \"num\" : -12.5e1, \"emoji\" : \"\\uD83D\\uDE00\", \"arr\" : [1, false, \"\\u0041\"] } "
     let doc = parse(raw) catch |_| {
@@ -763,4 +889,201 @@ test "json parse exact i64 u64 floats non-finite rejection and custom depth" {
     // Original first entry stays k0 in insertion order.
     let first_eidx = jdoc.JsonDoc.object_head(big_doc, big_r)
     assert(jdoc.JsonDoc.object_entry_key(big_doc, first_eidx) == "k0")
+}
+
+// Reader that emits endless spaces to verify parse_reader caps memory at max_bytes.
+@flat
+struct EndlessSpaceReader {
+    emitted: usize,
+}
+
+impl stream.Read for EndlessSpaceReader {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        let n = Slice.len(dst)
+        for i in 0usize..n {
+            dst[i] = ' '
+        }
+        self.emitted = self.emitted + n
+        n
+    }
+}
+
+// Reader that always fails with BrokenPipe.
+@flat
+struct BrokenReader {
+    tag: u8,
+}
+
+impl stream.Read for BrokenReader {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        let _ = self.tag
+        let _ = Slice.len(dst)
+        fail stream.IoError.BrokenPipe
+    }
+}
+
+// Reader that emits one Interrupted before streaming bytes from a Cursor.
+struct FlakyJsonReader {
+    inner: stream.Cursor,
+    interrupted_once: bool,
+}
+
+impl stream.Read for FlakyJsonReader {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        if !self.interrupted_once {
+            self.interrupted_once = true
+            fail stream.IoError.Interrupted
+        }
+        stream.Cursor.read(inout self.inner, inout dst)?
+    }
+}
+
+// Reader that over-reports bytes read beyond dst length to exercise invalid count protection.
+@flat
+struct OverReportingJsonReader {
+    tag: u8,
+}
+
+impl stream.Read for OverReportingJsonReader {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        let _ = self.tag
+        Slice.len(dst) + 1usize
+    }
+}
+
+test "json parse_reader enforces max_bytes handles errors and passes TestingAllocator" {
+    var ta = mem.TestingAllocator.new()
+    with Alloc = ta {
+        // Exact boundary where len equals max_bytes succeeds.
+        let payload: Str = "{\"ok\":true,\"n\":7}"
+        var cur_exact = stream.Cursor.from_str(payload)
+        let doc = parse_reader(inout cur_exact, Slice.len(payload)) catch |_| {
+            assert(false)
+            jdoc.JsonDoc.new()
+        }
+        assert(match jdoc.JsonDoc.get_i64(in doc, jdoc.JsonDoc.root(in doc), "n") { .Some(v) => v == 7i64, .None => false })
+
+        // Unbounded max_bytes (~0usize) parses without overflow.
+        var cur_max = stream.Cursor.from_str(payload)
+        let doc_max = parse_reader(inout cur_max, ~0usize) catch |_| {
+            assert(false)
+            jdoc.JsonDoc.new()
+        }
+        assert(jdoc.doc_equals(in doc, jdoc.JsonDoc.root(in doc), in doc_max, jdoc.JsonDoc.root(in doc_max)))
+
+        // Zero max_bytes rejects non-empty input with InputTooLarge and empty input with UnexpectedEof.
+        var cur_zero_nonempty = stream.Cursor.from_str("1")
+        var saw_zero_large = false
+        let _ = parse_reader(inout cur_zero_nonempty, 0usize) catch |e| {
+            match e {
+                .InputTooLarge => { saw_zero_large = true },
+                _ => {},
+            }
+            jdoc.JsonDoc.new()
+        }
+        assert(saw_zero_large)
+
+        var cur_zero_empty = stream.Empty.new()
+        var saw_zero_eof = false
+        let _ = parse_reader(inout cur_zero_empty, 0usize) catch |e| {
+            match e {
+                .Parse(pe) => match pe {
+                    .UnexpectedEof => { saw_zero_eof = true },
+                    _ => {},
+                },
+                _ => {},
+            }
+            jdoc.JsonDoc.new()
+        }
+        assert(saw_zero_eof)
+
+        // Interrupted reads retry transparently.
+        var flaky = FlakyJsonReader.{ inner: stream.Cursor.from_str(payload), interrupted_once: false }
+        let doc_flaky = parse_reader(inout flaky, 128usize) catch |_| {
+            assert(false)
+            jdoc.JsonDoc.new()
+        }
+        assert(jdoc.doc_equals(in doc, jdoc.JsonDoc.root(in doc), in doc_flaky, jdoc.JsonDoc.root(in doc_flaky)))
+
+        // Over-reporting reader fails with IoError.InvalidData.
+        var over = OverReportingJsonReader.{ tag: 0u8 }
+        var saw_over = false
+        let _ = parse_reader(inout over, 64usize) catch |e| {
+            match e {
+                .Io(ioe) => { saw_over = stream.IoError.eq(ioe, stream.IoError.InvalidData) },
+                _ => {},
+            }
+            jdoc.JsonDoc.new()
+        }
+        assert(saw_over)
+
+        // Buffered reader over Cursor succeeds.
+        var br = stream.BufStreamReader.[stream.Cursor].with_capacity(stream.Cursor.from_str(payload), 4usize)
+        let doc_br = parse_reader(inout br, 128usize) catch |_| {
+            assert(false)
+            jdoc.JsonDoc.new()
+        }
+        assert(jdoc.doc_equals(in doc, jdoc.JsonDoc.root(in doc), in doc_br, jdoc.JsonDoc.root(in doc_br)))
+
+        // One byte below payload length fails InputTooLarge.
+        var cur_short = stream.Cursor.from_str(payload)
+        var saw_too_large = false
+        let _ = parse_reader(inout cur_short, Slice.len(payload) - 1usize) catch |e| {
+            match e {
+                .InputTooLarge => { saw_too_large = true },
+                _ => {},
+            }
+            jdoc.JsonDoc.new()
+        }
+        assert(saw_too_large)
+
+        // Endless hostile stream stops immediately at max_bytes + 1 without OOM.
+        var hostile = EndlessSpaceReader.{ emitted: 0usize }
+        var saw_hostile = false
+        let _ = parse_reader(inout hostile, 64usize) catch |e| {
+            match e {
+                .InputTooLarge => { saw_hostile = true },
+                _ => {},
+            }
+            jdoc.JsonDoc.new()
+        }
+        assert(saw_hostile)
+        assert(hostile.emitted == 65usize)
+
+        // Stream I/O error forwards as JsonReadError.Io.
+        var broken = BrokenReader.{ tag: 0u8 }
+        var saw_io = false
+        let _ = parse_reader(inout broken, 64usize) catch |e| {
+            match e {
+                .Io(_) => { saw_io = true },
+                _ => {},
+            }
+            jdoc.JsonDoc.new()
+        }
+        assert(saw_io)
+
+        // Invalid JSON syntax forwards as JsonReadError.Parse.
+        var bad_cur = stream.Cursor.from_str("{\"a\":}")
+        var saw_parse = false
+        let _ = parse_reader(inout bad_cur, 64usize) catch |e| {
+            match e {
+                .Parse(_) => { saw_parse = true },
+                _ => {},
+            }
+            jdoc.JsonDoc.new()
+        }
+        assert(saw_parse)
+        assert(read_error_message(JsonReadError.Parse(JsonError.UnexpectedEof)) == error_message(JsonError.UnexpectedEof))
+        assert(Slice.len(read_error_message(JsonReadError.InputTooLarge)) > 0usize)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

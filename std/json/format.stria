@@ -4,10 +4,15 @@
 module std/json/format
 
 import std/fmt as fmt
+import std/io/stream as stream
 import std/json/doc as jdoc
 import std/json/parse as jparse
+import std/mem as mem
 import std/strconv as strconv
 import std/text/str as str
+
+const MAX_FORMAT_DEPTH: usize = 1024usize
+const MAX_PRETTY_INDENT: usize = 256usize
 
 @flat
 struct NumScratch32 {
@@ -77,7 +82,7 @@ fn append_number(inout out: Vec[u8], v: f64) needs Alloc {
 }
 
 fn serialize_node(in doc: jdoc.JsonDoc, id: u32, inout out: Vec[u8], pretty: bool, indent_step: usize, level: usize) needs Alloc {
-    if id == jdoc.JSON_NONE {
+    if (level > MAX_FORMAT_DEPTH) or (id == jdoc.JSON_NONE) {
         Vec.extend_from_slice(inout out, "null")
         return
     }
@@ -192,11 +197,240 @@ pub fn to_string(in doc: jdoc.JsonDoc) -> String needs Alloc {
     node_to_string(doc, doc.root)
 }
 
-// Serializes doc into pretty-printed JSON text using indent_spaces per nesting level.
+// Serializes doc into pretty-printed JSON text using indent_spaces per nesting level (clamped to 256).
 pub fn to_pretty_string(in doc: jdoc.JsonDoc, indent_spaces: usize) -> String needs Alloc {
+    let eff_indent = if indent_spaces > MAX_PRETTY_INDENT { MAX_PRETTY_INDENT } else { indent_spaces }
     var out = Vec.[u8].new()
-    serialize_node(doc, doc.root, inout out, true, indent_spaces, 0usize)
+    serialize_node(doc, doc.root, inout out, true, eff_indent, 0usize)
     String.from_str(Vec.as_slice(out))
+}
+
+// Serializes doc into compact RFC 8259 JSON text.
+pub fn format_compact(in doc: jdoc.JsonDoc) -> String needs Alloc {
+    to_string(in doc)
+}
+
+// Serializes doc into pretty-printed JSON text using indent spaces per nesting level.
+pub fn format_pretty(in doc: jdoc.JsonDoc, indent: usize) -> String needs Alloc {
+    to_pretty_string(in doc, indent)
+}
+
+fn write_indent[W: stream.Write](inout w: W, spaces: usize) needs Alloc fails stream.IoError {
+    let chunk: Str = "                                                                "
+    var rem = spaces
+    loop {
+        if rem == 0usize {
+            return
+        }
+        let step = if rem < 64usize { rem } else { 64usize }
+        stream.write_all(inout w, Slice.sub(chunk, 0usize, step))?
+        rem = rem - step
+    }
+}
+
+fn write_escaped_str[W: stream.Write](inout w: W, s: Str) needs Alloc fails stream.IoError {
+    let hex: Str = "0123456789abcdef"
+    stream.write_str(inout w, "\"")?
+    let n = Slice.len(s)
+    var run_start: usize = 0usize
+    for i in 0usize..n {
+        let ch = s[i]
+        let needs_esc = (ch == '"') or (ch == '\\') or (ch < 0x20u8)
+        if needs_esc {
+            if i > run_start {
+                stream.write_all(inout w, Slice.sub(s, run_start, i))?
+            }
+            if ch == '"' {
+                stream.write_str(inout w, "\\\"")?
+            } else if ch == '\\' {
+                stream.write_str(inout w, "\\\\")?
+            } else if ch == 0x08u8 {
+                stream.write_str(inout w, "\\b")?
+            } else if ch == 0x0Cu8 {
+                stream.write_str(inout w, "\\f")?
+            } else if ch == '\n' {
+                stream.write_str(inout w, "\\n")?
+            } else if ch == '\r' {
+                stream.write_str(inout w, "\\r")?
+            } else if ch == '\t' {
+                stream.write_str(inout w, "\\t")?
+            } else {
+                var esc: [u8; 6] = [
+                    '\\',
+                    'u',
+                    '0',
+                    '0',
+                    hex[usize.from(ch >> 4u8)],
+                    hex[usize.from(ch & 0x0Fu8)],
+                ]
+                stream.write_all(inout w, Slice.as_view(esc))?
+            }
+            run_start = i + 1usize
+        }
+    }
+    if run_start < n {
+        stream.write_all(inout w, Slice.sub(s, run_start, n))?
+    }
+    stream.write_str(inout w, "\"")?
+}
+
+fn write_u64_decimal[W: stream.Write](inout w: W, n: u64) needs Alloc fails stream.IoError {
+    var scratch = NumScratch32.{ ..zeroed }
+    var s = Slice.as_mut(inout scratch.bytes)
+    let written = fmt.format_u64(n, inout s)
+    stream.write_all(inout w, Slice.sub(Slice.as_view(scratch.bytes), 0usize, written))?
+}
+
+fn write_i64_decimal[W: stream.Write](inout w: W, n: i64) needs Alloc fails stream.IoError {
+    var scratch = NumScratch32.{ ..zeroed }
+    var s = Slice.as_mut(inout scratch.bytes)
+    let written = fmt.format_i64(n, inout s)
+    stream.write_all(inout w, Slice.sub(Slice.as_view(scratch.bytes), 0usize, written))?
+}
+
+fn write_f64_number[W: stream.Write](inout w: W, v: f64) needs Alloc fails stream.IoError {
+    let bits = bitcast.[u64](v)
+    let biased_exp = (bits >> 52u64) & 0x7FFu64
+    if biased_exp == 0x7FFu64 {
+        stream.write_str(inout w, "null")?
+        return
+    }
+    let formatted = strconv.format_f64_general(v)
+    stream.write_all(inout w, String.as_bytes(formatted))?
+}
+
+fn write_node[W: stream.Write](
+    inout w: W,
+    in doc: jdoc.JsonDoc,
+    id: u32,
+    pretty: bool,
+    indent_step: usize,
+    level: usize,
+) needs Alloc fails stream.IoError {
+    if level > MAX_FORMAT_DEPTH {
+        fail stream.IoError.InvalidData
+    }
+    if id == jdoc.JSON_NONE {
+        stream.write_str(inout w, "null")?
+        return
+    }
+    let node = match jdoc.JsonDoc.node_at(in doc, id) {
+        .Some(n) => n,
+        .None => {
+            stream.write_str(inout w, "null")?
+            return
+        }
+    }
+    match node.kind {
+        .Null => stream.write_str(inout w, "null")?,
+        .Bool => {
+            if node.bool_val {
+                stream.write_str(inout w, "true")?
+            } else {
+                stream.write_str(inout w, "false")?
+            }
+        }
+        .Number => match node.num_kind {
+            .Int => {
+                if (node.int_val == 0i64) and ((bitcast.[u64](node.num_val) >> 63u64) != 0u64) {
+                    stream.write_str(inout w, "-0")?
+                } else {
+                    write_i64_decimal(inout w, node.int_val)?
+                }
+            }
+            .Uint => write_u64_decimal(inout w, node.uint_val)?,
+            .Float => write_f64_number(inout w, node.num_val)?,
+        },
+        .String => {
+            let s = Slice.sub(Vec.as_slice(doc.strings), node.str_off, node.str_off + node.str_len)
+            write_escaped_str(inout w, s)?
+        }
+        .Array => {
+            stream.write_str(inout w, "[")?
+            if node.count > 0usize {
+                var cur = node.head
+                var first = true
+                loop {
+                    if cur == jdoc.JSON_NONE {
+                        break
+                    }
+                    if !first {
+                        stream.write_str(inout w, ",")?
+                    }
+                    first = false
+                    if pretty {
+                        stream.write_str(inout w, "\n")?
+                        write_indent(inout w, (level + 1usize) * indent_step)?
+                    }
+                    let val_id = jdoc.JsonDoc.array_item_val(in doc, cur)
+                    write_node(inout w, in doc, val_id, pretty, indent_step, level + 1usize)?
+                    cur = jdoc.JsonDoc.array_item_next(in doc, cur)
+                }
+                if pretty {
+                    stream.write_str(inout w, "\n")?
+                    write_indent(inout w, level * indent_step)?
+                }
+            }
+            stream.write_str(inout w, "]")?
+        }
+        .Object => {
+            stream.write_str(inout w, "{")?
+            if node.count > 0usize {
+                var cur = node.head
+                var first = true
+                loop {
+                    if cur == jdoc.JSON_NONE {
+                        break
+                    }
+                    if !first {
+                        stream.write_str(inout w, ",")?
+                    }
+                    first = false
+                    if pretty {
+                        stream.write_str(inout w, "\n")?
+                        write_indent(inout w, (level + 1usize) * indent_step)?
+                    }
+                    let key = jdoc.JsonDoc.object_entry_key(in doc, cur)
+                    write_escaped_str(inout w, key)?
+                    if pretty {
+                        stream.write_str(inout w, ": ")?
+                    } else {
+                        stream.write_str(inout w, ":")?
+                    }
+                    let val_id = jdoc.JsonDoc.object_entry_val(in doc, cur)
+                    write_node(inout w, in doc, val_id, pretty, indent_step, level + 1usize)?
+                    cur = jdoc.JsonDoc.object_entry_next(in doc, cur)
+                }
+                if pretty {
+                    stream.write_str(inout w, "\n")?
+                    write_indent(inout w, level * indent_step)?
+                }
+            }
+            stream.write_str(inout w, "}")?
+        }
+    }
+}
+
+// Streams compact RFC 8259 JSON for node root into writer w.
+pub fn write_compact[W: stream.Write](
+    inout w: W,
+    in doc: jdoc.JsonDoc,
+    root: u32,
+) needs Alloc fails stream.IoError {
+    write_node(inout w, in doc, root, false, 0usize, 0usize)?
+}
+
+// Streams pretty-printed JSON for node root into writer w using indent spaces per nesting level.
+pub fn write_pretty[W: stream.Write](
+    inout w: W,
+    in doc: jdoc.JsonDoc,
+    root: u32,
+    indent: usize,
+) needs Alloc fails stream.IoError {
+    if indent > MAX_PRETTY_INDENT {
+        fail stream.IoError.InvalidInput
+    }
+    write_node(inout w, in doc, root, true, indent, 0usize)?
 }
 
 test "json format compact pretty and string escaping round-trip" {
@@ -350,4 +584,102 @@ test "json format preserves large integers and full precision floats across roun
     assert(String.as_str(oob_s) == "null")
     let none_s = node_to_string(exact_doc, jdoc.JSON_NONE)
     assert(String.as_str(none_s) == "null")
+}
+
+// Writer that returns 0 bytes after a fixed budget to exercise stream error propagation.
+struct BudgetWriter {
+    rem: usize,
+}
+
+impl stream.Write for BudgetWriter {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        if self.rem == 0usize {
+            return 0usize
+        }
+        let n = Slice.len(src)
+        let take = if n < self.rem { n } else { self.rem }
+        self.rem = self.rem - take
+        take
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {
+        let _ = self.rem
+    }
+}
+
+test "json format streaming write_compact write_pretty parity and TestingAllocator" {
+    var ta = mem.TestingAllocator.new()
+    with Alloc = ta {
+        let raw: Str = "{\"a\":[1,-0,9007199254740993,18446744073709551615,3.5,true,false,null],\"esc\":\"hi\\n\\t\\r\\b\\f\\\"\\\\\\u0007\",\"empty\":{}}"
+        let doc = jparse.parse(raw) catch |_| {
+            assert(false)
+            jdoc.JsonDoc.new()
+        }
+        let root = jdoc.JsonDoc.root(in doc)
+
+        let expected_compact = format_compact(in doc)
+        var cur_c = stream.Cursor.new()
+        let _ = (write_compact(inout cur_c, in doc, root) catch |_| assert(false))
+        assert(stream.Cursor.as_str(in cur_c) == String.as_str(expected_compact))
+
+        let expected_pretty = format_pretty(in doc, 2usize)
+        var bw = stream.BufStreamWriter.[stream.Cursor].with_capacity(stream.Cursor.new(), 16usize)
+        let _ = (write_pretty(inout bw, in doc, root, 2usize) catch |_| assert(false))
+        let flushed = stream.BufStreamWriter.[stream.Cursor].into_inner(move bw) catch |_| {
+            assert(false)
+            stream.Cursor.new()
+        }
+        assert(stream.Cursor.as_str(in flushed) == String.as_str(expected_pretty))
+
+        // Sink counts exact compact byte length.
+        var sink = stream.Sink.new()
+        let _ = (write_compact(inout sink, in doc, root) catch |_| assert(false))
+        assert(stream.Sink.bytes_written(in sink) == u64.from(String.len(expected_compact)))
+
+        // Failing writer propagates IoError.WriteZero.
+        var limited = BudgetWriter.{ rem: 5usize }
+        var saw_wz = false
+        let _ = (write_compact(inout limited, in doc, root) catch |e| {
+            saw_wz = stream.IoError.eq(e, stream.IoError.WriteZero)
+        })
+        assert(saw_wz)
+
+        // Large indent rejects cleanly in write_pretty and clamps without overflow in format_pretty.
+        var indent_cur = stream.Cursor.new()
+        var saw_bad_indent = false
+        let _ = (write_pretty(inout indent_cur, in doc, root, ~0usize) catch |e| {
+            saw_bad_indent = stream.IoError.eq(e, stream.IoError.InvalidInput)
+        })
+        assert(saw_bad_indent)
+        let small_doc = jparse.parse("[1]") catch |_| {
+            assert(false)
+            jdoc.JsonDoc.new()
+        }
+        let clamped_pretty = format_pretty(in small_doc, ~0usize)
+        assert(String.len(clamped_pretty) > 256usize)
+
+        // Cyclic container trips depth guard with IoError.InvalidData in write_compact without stack overflow.
+        var cyc = jdoc.JsonDoc.new()
+        let cyc_arr = jdoc.JsonDoc.add_array(inout cyc)
+        jdoc.JsonDoc.array_push(inout cyc, cyc_arr, cyc_arr)
+        jdoc.JsonDoc.set_root(inout cyc, cyc_arr)
+        var cyc_sink = stream.Sink.new()
+        var saw_depth_err = false
+        let _ = (write_compact(inout cyc_sink, in cyc, cyc_arr) catch |e| {
+            saw_depth_err = stream.IoError.eq(e, stream.IoError.InvalidData)
+        })
+        assert(saw_depth_err)
+        let cyc_str = to_string(in cyc)
+        assert(String.len(cyc_str) > 0usize)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

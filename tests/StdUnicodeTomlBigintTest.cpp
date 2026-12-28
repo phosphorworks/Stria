@@ -648,4 +648,275 @@ TEST(StdUnicodeTomlBigintTest, StdRegexCompleteDualCompilerParity)
 #endif
 }
 
+constexpr const char* kJsonTomlModules[] = {
+    "json/doc.stria", "json/parse.stria", "json/format.stria", "json.stria", "toml.stria",
+};
+
+constexpr std::string_view kJsonTomlCompleteParitySrc = R"stria(
+module main
+
+import std/io/stream as stream
+import std/json as json
+import std/mem as mem
+import std/toml as toml
+
+fn main() needs Alloc {
+    var ta = mem.TestingAllocator.new()
+    with Alloc = ta {
+        // Exercise every std/json facade export across module boundaries.
+        let src_json: Str = "{\"a\":{\"b\":\"c\",\"~1\":\"tilde_one\"},\"arr\":[10,20]}"
+        var jcur = stream.Cursor.from_str(src_json)
+        var jdoc_val: json.Doc = json.parse_reader(inout jcur, 256usize) catch |_| {
+            assert(false)
+            json.new_doc()
+        }
+        var jcur_d = stream.Cursor.from_str(src_json)
+        let jdoc_rd: json.JsonDoc = json.parse_reader_with_max_depth(inout jcur_d, 256usize, 8usize) catch |_| {
+            assert(false)
+            json.new_doc()
+        }
+        let jdoc_pd = json.parse_with_max_depth(src_json, 8usize) catch |_| {
+            assert(false)
+            json.new_doc()
+        }
+        let jroot: json.NodeId = json.JsonDoc.root(in jdoc_val)
+        assert(jroot != json.JSON_NONE)
+        assert(json.doc_equals(in jdoc_val, jroot, in jdoc_rd, json.JsonDoc.root(in jdoc_rd)))
+        assert(json.doc_equals(in jdoc_val, jroot, in jdoc_pd, json.JsonDoc.root(in jdoc_pd)))
+
+        let jroot_kind: json.NodeKind = json.JsonDoc.node_kind(in jdoc_val, jroot)
+        let jkind_alias: json.JsonKind = jroot_kind
+        assert(jkind_alias == json.JsonKind.Object)
+        match json.JsonDoc.node_at(in jdoc_val, jroot) {
+            .Some(n) => {
+                let node_copy: json.JsonNode = n
+                let num_k: json.JsonNumKind = node_copy.num_kind
+                assert(num_k == json.JsonNumKind.Float)
+            }
+            .None => assert(false),
+        }
+
+        let p_tilde01 = json.pointer_get(in jdoc_val, jroot, "/a/~01") catch |_| {
+            assert(false)
+            Option.[json.NodeId].None
+        }
+        assert(match p_tilde01 {
+            .Some(id) => match json.JsonDoc.as_str(in jdoc_val, id) {
+                .Some(s) => s == "tilde_one",
+                .None => false,
+            },
+            .None => false,
+        })
+        let p_arr1 = json.pointer_get(in jdoc_val, jroot, "/arr/1") catch |_| {
+            assert(false)
+            Option.[json.NodeId].None
+        }
+        assert(match p_arr1 {
+            .Some(id) => match json.JsonDoc.as_i64(in jdoc_val, id) {
+                .Some(v) => v == 20i64,
+                .None => false,
+            },
+            .None => false,
+        })
+        let tok_esc = json.escape_pointer_token("a/b~1")
+        assert(String.as_str(tok_esc) == "a~1b~01")
+        let tok_unesc = json.unescape_pointer_token(String.as_str(tok_esc)) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(tok_unesc) == "a/b~1")
+
+        let pe: json.ParseError = json.ParseError.UnexpectedEof
+        let je: json.JsonError = pe
+        let re: json.ReadError = json.ReadError.InputTooLarge
+        let jre: json.JsonReadError = json.ReadError.Parse(je)
+        let pte: json.PointerError = json.PointerError.PastEndIndex
+        assert(json.error_message(pe) == json.error_message(je))
+        assert(json.read_error_message(jre) == json.error_message(je))
+        assert(Slice.len(json.read_error_message(re)) > 0usize)
+        assert(Slice.len(json.pointer_error_message(pte)) > 0usize)
+
+        var cloned_doc = json.new_doc()
+        let cloned_root = json.clone_subtree(inout cloned_doc, in jdoc_val, jroot)
+        json.JsonDoc.set_root(inout cloned_doc, cloned_root)
+        assert(json.doc_equals(in jdoc_val, jroot, in cloned_doc, cloned_root))
+
+        let patch_doc = json.parse("{\"a\":{\"b\":\"d\",\"~1\":null},\"added\":true}") catch |_| {
+            assert(false)
+            json.new_doc()
+        }
+        let expected_doc = json.parse("{\"a\":{\"b\":\"d\"},\"arr\":[10,20],\"added\":true}") catch |_| {
+            assert(false)
+            json.new_doc()
+        }
+        let merged = json.merge_patch(inout jdoc_val, jroot, in patch_doc, json.JsonDoc.root(in patch_doc))
+        json.JsonDoc.set_root(inout jdoc_val, merged)
+        assert(json.doc_equals(in jdoc_val, merged, in expected_doc, json.JsonDoc.root(in expected_doc)))
+
+        var out_c = stream.Cursor.new()
+        let _ = (json.write_compact(inout out_c, in jdoc_val, merged) catch |_| assert(false))
+        let fmt_c = json.format_compact(in jdoc_val)
+        let to_s = json.to_string(in jdoc_val)
+        let node_s = json.node_to_string(in jdoc_val, merged)
+        assert(stream.Cursor.as_str(in out_c) == String.as_str(fmt_c))
+        assert(String.as_str(to_s) == String.as_str(fmt_c))
+        assert(String.as_str(node_s) == String.as_str(fmt_c))
+
+        var out_p = stream.Cursor.new()
+        let _ = (json.write_pretty(inout out_p, in jdoc_val, merged, 2usize) catch |_| assert(false))
+        let fmt_p = json.format_pretty(in jdoc_val, 2usize)
+        let to_ps = json.to_pretty_string(in jdoc_val, 2usize)
+        assert(stream.Cursor.as_str(in out_p) == String.as_str(fmt_p))
+        assert(String.as_str(to_ps) == String.as_str(fmt_p))
+
+        // Exercise TOML builder, quoted dotted paths, streaming write_doc, parse_reader, and doc_equals round-trip.
+        var tdoc = toml.TomlDoc.new()
+        let troot = toml.TomlDoc.root(in tdoc)
+        let tbl = toml.TomlDoc.add_table(inout tdoc) catch |_| {
+            assert(false)
+            toml.TOML_NONE
+        }
+        let sv = toml.TomlDoc.add_string(inout tdoc, "hello\n\"toml\"") catch |_| {
+            assert(false)
+            toml.TOML_NONE
+        }
+        let iv = toml.TomlDoc.add_i64(inout tdoc, 8080i64) catch |_| {
+            assert(false)
+            toml.TOML_NONE
+        }
+        let fv = toml.TomlDoc.add_f64(inout tdoc, 12.0) catch |_| {
+            assert(false)
+            toml.TOML_NONE
+        }
+        let bv = toml.TomlDoc.add_bool(inout tdoc, true) catch |_| {
+            assert(false)
+            toml.TOML_NONE
+        }
+        let _ = (toml.TomlDoc.table_set(inout tdoc, tbl, "host name", sv) catch |_| assert(false))
+        let _ = (toml.TomlDoc.table_set(inout tdoc, tbl, "port", iv) catch |_| assert(false))
+        let _ = (toml.TomlDoc.table_set(inout tdoc, tbl, "rate", fv) catch |_| assert(false))
+        let _ = (toml.TomlDoc.table_set(inout tdoc, tbl, "tls", bv) catch |_| assert(false))
+        let _ = (toml.TomlDoc.table_set(inout tdoc, troot, "srv", tbl) catch |_| assert(false))
+
+        var tcur_out = stream.Cursor.new()
+        let _ = (toml.write_doc(inout tcur_out, in tdoc) catch |_| assert(false))
+        let tfmt = toml.format_doc(in tdoc)
+        assert(stream.Cursor.as_str(in tcur_out) == String.as_str(tfmt))
+
+        var tcur_in = stream.Cursor.from_str(String.as_str(tfmt))
+        let treparsed = toml.parse_reader(inout tcur_in, 1024usize) catch |_| {
+            assert(false)
+            toml.TomlDoc.new()
+        }
+        assert(toml.doc_equals(in tdoc, in treparsed))
+        assert(match toml.get_str_path(in treparsed, "srv.\"host name\"") { .Some(s) => s == "hello\n\"toml\"", .None => false })
+        assert(match toml.get_i64_path(in treparsed, "srv.port") { .Some(v) => v == 8080i64, .None => false })
+        assert(match toml.get_f64_path(in treparsed, "srv.rate") { .Some(v) => v == 12.0, .None => false })
+        assert(match toml.get_bool_path(in treparsed, "srv.tls") { .Some(v) => v, .None => false })
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+
+    io.println("json toml complete parity ok")
+}
+)stria";
+
+TEST(StdUnicodeTomlBigintTest, StdJsonAndTomlInlineTestsPassAllBackends)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+
+    for (const char* mod : kJsonTomlModules) {
+        SCOPED_TRACE(mod);
+        const std::string modFilter = moduleFilterForRelPath(mod);
+        const ProcResult res =
+            runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--filter", modFilter, "--no-tests=error"});
+        EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
+        EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+        EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << res.stdoutText;
+        EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
+    }
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+
+    for (const char* mod : kJsonTomlModules) {
+        SCOPED_TRACE(mod);
+        const std::string modFilter = moduleFilterForRelPath(mod);
+        const auto modPath = selfHost->stdDir / mod;
+        {
+            const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+            const ProcResult nativeRes = runCommand(
+                {selfHost->native.string(), "test", modPath.string(), "--filter", modFilter, "--no-tests=error"});
+            EXPECT_EQ(nativeRes.exitCode, 0) << nativeRes.stdoutText << "\n" << nativeRes.stderrText;
+            EXPECT_TRUE(nativeRes.stderrText.empty()) << nativeRes.stderrText;
+            EXPECT_NE(nativeRes.stdoutText.find("PASS " + modFilter), std::string::npos) << nativeRes.stdoutText;
+            EXPECT_NE(nativeRes.stdoutText.find("0 failed"), std::string::npos) << nativeRes.stdoutText;
+        }
+        const ProcResult cRes = runCommand({selfHost->native.string(), "test", "--backend=c", modPath.string(),
+                                            "--filter", modFilter, "--no-tests=error"});
+        EXPECT_EQ(cRes.exitCode, 0) << cRes.stdoutText << "\n" << cRes.stderrText;
+        EXPECT_TRUE(cRes.stderrText.empty()) << cRes.stderrText;
+        EXPECT_NE(cRes.stdoutText.find("PASS " + modFilter), std::string::npos) << cRes.stdoutText;
+        EXPECT_NE(cRes.stdoutText.find("0 failed"), std::string::npos) << cRes.stdoutText;
+    }
+#endif
+}
+
+TEST(StdUnicodeTomlBigintTest, StdJsonAndTomlCompleteThreeBackendParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_std_json_toml_parity");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto mainPath = guard.path() / "main.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(mainPath, kJsonTomlCompleteParitySrc));
+
+    // 1. Bootstrap C11 emission and strict C11 execution.
+    const auto bootC = guard.path() / "json_toml_boot.c";
+    const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", mainPath.string(), "-o", bootC.string()});
+    ASSERT_EQ(bootEmit.exitCode, 0) << bootEmit.stderrText;
+    EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
+    compileAndRunStrictC11(bootC, guard.path(), "json toml complete parity ok\n", "json_toml_boot_cc");
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+
+    // 2. Self-hosted C11 emission and strict C11 execution.
+    const auto selfC = guard.path() / "json_toml_self.c";
+    const ProcResult selfEmit =
+        runCommand({selfHost->native.string(), "emit-c", mainPath.string(), "-o", selfC.string()});
+    ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stdoutText << "\n" << selfEmit.stderrText;
+    EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
+    compileAndRunStrictC11(selfC, guard.path(), "json toml complete parity ok\n", "json_toml_self_cc");
+
+    // 3. Self-hosted standalone native build and execution with empty PATH.
+    const auto nativeBin = guard.path() / "json_toml_native";
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult buildRes =
+            runCommand({selfHost->native.string(), "build-native", mainPath.string(), "-o", nativeBin.string()});
+        ASSERT_EQ(buildRes.exitCode, 0) << buildRes.stdoutText << "\n" << buildRes.stderrText;
+        EXPECT_TRUE(buildRes.stderrText.empty()) << buildRes.stderrText;
+
+        const ProcResult nativeRun = runCommand({nativeBin.string()});
+        EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stdoutText << "\n" << nativeRun.stderrText;
+        EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
+        EXPECT_EQ(nativeRun.stdoutText, "json toml complete parity ok\n");
+    }
+#endif
+}
+
 } // namespace StdUnicodeTomlBigintDetail

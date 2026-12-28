@@ -4,8 +4,64 @@
 module std/json/doc
 
 import std/collections/stable_vec as svec
+import std/iter as iter
+import std/mem as mem
+import std/traits as traits
 
 pub const JSON_NONE: u32 = 0xFFFFFFFFu32
+
+const MAX_USIZE: usize = ~0usize
+const MAX_DOC_DEPTH: usize = 1024usize
+
+pub type NodeId = u32
+
+@flat
+pub enum PointerError {
+    MissingLeadingSlash,
+    InvalidEscape,
+    InvalidArrayIndex,
+    PastEndIndex,
+}
+
+impl traits.Eq for PointerError {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .MissingLeadingSlash => match b { .MissingLeadingSlash => true, _ => false },
+            .InvalidEscape => match b { .InvalidEscape => true, _ => false },
+            .InvalidArrayIndex => match b { .InvalidArrayIndex => true, _ => false },
+            .PastEndIndex => match b { .PastEndIndex => true, _ => false },
+        }
+    }
+}
+
+// Maps a PointerError variant to a numeric code for zero-duplication message lookup.
+pub fn pointer_error_code(e: PointerError) -> u32 {
+    match e {
+        .MissingLeadingSlash => 0u32,
+        .InvalidEscape => 1u32,
+        .InvalidArrayIndex => 2u32,
+        .PastEndIndex => 3u32,
+    }
+}
+
+// Returns a human-readable description for a numeric PointerError code.
+pub fn pointer_error_message_by_code(code: u32) -> Str {
+    if code == 0u32 {
+        return "non-empty JSON Pointer must start with '/'"
+    }
+    if code == 1u32 {
+        return "invalid '~' escape sequence in JSON Pointer"
+    }
+    if code == 2u32 {
+        return "invalid array index in JSON Pointer"
+    }
+    "JSON Pointer '-' references past-end array element"
+}
+
+// Returns a human-readable description for a JSON Pointer error.
+pub fn pointer_error_message(e: PointerError) -> Str {
+    pointer_error_message_by_code(pointer_error_code(e))
+}
 
 pub enum JsonKind {
     Null,
@@ -427,7 +483,7 @@ impl JsonDoc {
         }
     }
 
-    // Sets key on object node obj_id to val_id, updating an existing entry in place when present.
+    // Sets key on object node obj_id to val_id, updating the first matching entry and removing duplicates.
     pub fn object_set(inout doc: JsonDoc, obj_id: u32, key: Str, val_id: u32) needs Alloc {
         let idx = usize.from(obj_id)
         let obj_node = match svec.StableVec.get(in doc.nodes, idx) {
@@ -438,6 +494,8 @@ impl JsonDoc {
             }
         }
         assert(obj_node.kind == JsonKind.Object)
+        var found = false
+        var prev = JSON_NONE
         var cur = obj_node.head
         loop {
             if cur == JSON_NONE {
@@ -450,14 +508,89 @@ impl JsonDoc {
                     break
                 }
             }
+            let next_id = entry.next
             if entry_key_eq(doc, entry, key) {
-                var es = svec.StableVec.elem_mut_slice(inout doc.object_entries, eidx)
-                es[0usize].val = val_id
-                return
+                if !found {
+                    var es = svec.StableVec.elem_mut_slice(inout doc.object_entries, eidx)
+                    es[0usize].val = val_id
+                    found = true
+                    prev = cur
+                } else {
+                    {
+                        var ps = svec.StableVec.elem_mut_slice(inout doc.object_entries, usize.from(prev))
+                        ps[0usize].next = next_id
+                    }
+                    {
+                        var ns = svec.StableVec.elem_mut_slice(inout doc.nodes, idx)
+                        if next_id == JSON_NONE {
+                            ns[0usize].tail = prev
+                        }
+                        ns[0usize].count = ns[0usize].count - 1usize
+                    }
+                }
+            } else {
+                prev = cur
             }
-            cur = entry.next
+            cur = next_id
         }
-        let _ = JsonDoc.object_append_entry(inout doc, obj_id, key, val_id)
+        if !found {
+            let _ = JsonDoc.object_append_entry(inout doc, obj_id, key, val_id)
+        }
+    }
+
+    // Removes key from object node obj_id and returns true when it removes an entry.
+    pub fn object_remove(inout doc: JsonDoc, obj_id: u32, key: Str) -> bool {
+        let idx = usize.from(obj_id)
+        let obj_node = match svec.StableVec.get(in doc.nodes, idx) {
+            .Some(n) => n,
+            .None => {
+                return false
+            }
+        }
+        if obj_node.kind != JsonKind.Object {
+            return false
+        }
+        var removed = false
+        var prev = JSON_NONE
+        var cur = obj_node.head
+        loop {
+            if cur == JSON_NONE {
+                return removed
+            }
+            let entry = match svec.StableVec.get(in doc.object_entries, usize.from(cur)) {
+                .Some(e) => e,
+                .None => {
+                    return removed
+                }
+            }
+            let next_id = entry.next
+            if entry_key_eq(doc, entry, key) {
+                if prev == JSON_NONE {
+                    var ns = svec.StableVec.elem_mut_slice(inout doc.nodes, idx)
+                    ns[0usize].head = next_id
+                    if next_id == JSON_NONE {
+                        ns[0usize].tail = JSON_NONE
+                    }
+                    ns[0usize].count = ns[0usize].count - 1usize
+                } else {
+                    {
+                        var ps = svec.StableVec.elem_mut_slice(inout doc.object_entries, usize.from(prev))
+                        ps[0usize].next = next_id
+                    }
+                    {
+                        var ns = svec.StableVec.elem_mut_slice(inout doc.nodes, idx)
+                        if next_id == JSON_NONE {
+                            ns[0usize].tail = prev
+                        }
+                        ns[0usize].count = ns[0usize].count - 1usize
+                    }
+                }
+                removed = true
+            } else {
+                prev = cur
+            }
+            cur = next_id
+        }
     }
 
     // Returns the number of key-value entries in object node obj_id.
@@ -704,6 +837,485 @@ impl JsonDoc {
             .None => Option.[f64].None,
         }
     }
+
+    // Evaluates an RFC 6901 JSON Pointer starting at the document root.
+    pub fn pointer_get(in doc: JsonDoc, ptr: Str) -> Option[u32] needs Alloc fails PointerError {
+        pointer_get(in doc, doc.root, ptr)?
+    }
+}
+
+// ============================================================================
+// RFC 6901 JSON Pointer
+// ============================================================================
+
+// Encodes a single reference token for RFC 6901 JSON Pointer ('~' -> "~0", '/' -> "~1").
+pub fn escape_pointer_token(token: Str) -> String needs Alloc {
+    let n = Slice.len(token)
+    var out = String.with_capacity(n)
+    var run_start: usize = 0usize
+    for i in 0usize..n {
+        let ch = token[i]
+        if (ch == '~') or (ch == '/') {
+            if i > run_start {
+                String.push_str(inout out, Slice.sub(token, run_start, i))
+            }
+            if ch == '~' {
+                String.push_str(inout out, "~0")
+            } else {
+                String.push_str(inout out, "~1")
+            }
+            run_start = i + 1usize
+        }
+    }
+    if run_start < n {
+        String.push_str(inout out, Slice.sub(token, run_start, n))
+    }
+    out
+}
+
+// Decodes a single RFC 6901 reference token, replacing "~1" with '/' and "~0" with '~' in one pass.
+pub fn unescape_pointer_token(token: Str) -> String needs Alloc fails PointerError {
+    let n = Slice.len(token)
+    var out = String.with_capacity(n)
+    var i: usize = 0usize
+    var run_start: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        if token[i] == '~' {
+            if (i + 1usize) >= n {
+                fail PointerError.InvalidEscape
+            }
+            if i > run_start {
+                String.push_str(inout out, Slice.sub(token, run_start, i))
+            }
+            let nxt = token[i + 1usize]
+            if nxt == '0' {
+                String.push_str(inout out, "~")
+            } else if nxt == '1' {
+                String.push_str(inout out, "/")
+            } else {
+                fail PointerError.InvalidEscape
+            }
+            i = i + 2usize
+            run_start = i
+        } else {
+            i = i + 1usize
+        }
+    }
+    if run_start < n {
+        String.push_str(inout out, Slice.sub(token, run_start, n))
+    }
+    out
+}
+
+fn validate_pointer_syntax(ptr: Str) fails PointerError {
+    let n = Slice.len(ptr)
+    if n == 0usize {
+        return
+    }
+    if ptr[0usize] != '/' {
+        fail PointerError.MissingLeadingSlash
+    }
+    var i: usize = 1usize
+    loop {
+        if i >= n {
+            return
+        }
+        if ptr[i] == '~' {
+            if (i + 1usize) >= n {
+                fail PointerError.InvalidEscape
+            }
+            let nxt = ptr[i + 1usize]
+            if (nxt != '0') and (nxt != '1') {
+                fail PointerError.InvalidEscape
+            }
+            i = i + 2usize
+        } else {
+            i = i + 1usize
+        }
+    }
+}
+
+fn parse_pointer_array_index(token: Str) -> usize fails PointerError {
+    let n = Slice.len(token)
+    if n == 0usize {
+        fail PointerError.InvalidArrayIndex
+    }
+    if (n == 1usize) and (token[0usize] == '-') {
+        fail PointerError.PastEndIndex
+    }
+    if (n > 1usize) and (token[0usize] == '0') {
+        fail PointerError.InvalidArrayIndex
+    }
+    iter.try_fold.[u8, usize](token, 0usize, |acc, in ch| -> usize fails PointerError {
+        if (ch < '0') or (ch > '9') {
+            fail PointerError.InvalidArrayIndex
+        }
+        let d = usize.from(ch - '0')
+        if acc > ((MAX_USIZE - d) / 10usize) {
+            fail PointerError.InvalidArrayIndex
+        }
+        (acc * 10usize) + d
+    })?
+}
+
+fn pointer_step(in doc: JsonDoc, cur: u32, key: Str) -> Option[u32] fails PointerError {
+    let node = match JsonDoc.node_at(in doc, cur) {
+        .Some(n) => n,
+        .None => {
+            return Option.[u32].None
+        }
+    }
+    match node.kind {
+        .Object => JsonDoc.object_get(in doc, cur, key),
+        .Array => {
+            let idx = parse_pointer_array_index(key)?
+            JsonDoc.array_get(in doc, cur, idx)
+        }
+        _ => Option.[u32].None,
+    }
+}
+
+// Evaluates an RFC 6901 JSON Pointer against doc starting at root.
+pub fn pointer_get(in doc: JsonDoc, root: u32, ptr: Str) -> Option[u32] needs Alloc fails PointerError {
+    validate_pointer_syntax(ptr)?
+    let n = Slice.len(ptr)
+    if n == 0usize {
+        return match JsonDoc.node_at(in doc, root) {
+            .Some(_) => Option.[u32].Some(root),
+            .None => Option.[u32].None,
+        }
+    }
+    var cur = root
+    var pos: usize = 1usize
+    loop {
+        var end = pos
+        loop {
+            if (end >= n) or (ptr[end] == '/') {
+                break
+            }
+            end = end + 1usize
+        }
+        let raw_tok = Slice.sub(ptr, pos, end)
+        let next_opt = if iter.any.[u8](raw_tok, |b| b == '~') {
+            let decoded = unescape_pointer_token(raw_tok)?
+            pointer_step(in doc, cur, String.as_str(decoded))?
+        } else {
+            pointer_step(in doc, cur, raw_tok)?
+        }
+        match next_opt {
+            .Some(next_id) => {
+                cur = next_id
+            }
+            .None => {
+                return Option.[u32].None
+            }
+        }
+        if end >= n {
+            return Option.[u32].Some(cur)
+        }
+        pos = end + 1usize
+    }
+}
+
+// ============================================================================
+// Subtree Cloning, Structural Equality, and RFC 7396 Merge Patch
+// ============================================================================
+
+fn clone_subtree_depth(inout dst: JsonDoc, in src: JsonDoc, src_id: u32, depth: usize) -> u32 needs Alloc {
+    if depth > MAX_DOC_DEPTH {
+        return JSON_NONE
+    }
+    let node = match JsonDoc.node_at(in src, src_id) {
+        .Some(n) => n,
+        .None => {
+            return JSON_NONE
+        }
+    }
+    match node.kind {
+        .Null => JsonDoc.add_null(inout dst),
+        .Bool => JsonDoc.add_bool(inout dst, node.bool_val),
+        .Number => match node.num_kind {
+            .Int => {
+                if (node.int_val == 0i64) and ((bitcast.[u64](node.num_val) >> 63u64) != 0u64) {
+                    JsonDoc.add_neg_zero(inout dst)
+                } else {
+                    JsonDoc.add_i64(inout dst, node.int_val)
+                }
+            }
+            .Uint => JsonDoc.add_u64(inout dst, node.uint_val),
+            .Float => JsonDoc.add_number(inout dst, node.num_val),
+        },
+        .String => {
+            let s = Slice.sub(Vec.as_slice(src.strings), node.str_off, node.str_off + node.str_len)
+            JsonDoc.add_string(inout dst, s)
+        }
+        .Array => {
+            let arr_id = JsonDoc.add_array(inout dst)
+            var cur = node.head
+            loop {
+                if cur == JSON_NONE {
+                    break
+                }
+                let child_src = JsonDoc.array_item_val(in src, cur)
+                let child_dst = clone_subtree_depth(inout dst, in src, child_src, depth + 1usize)
+                JsonDoc.array_push(inout dst, arr_id, child_dst)
+                cur = JsonDoc.array_item_next(in src, cur)
+            }
+            arr_id
+        }
+        .Object => {
+            let obj_id = JsonDoc.add_object(inout dst)
+            var cur = node.head
+            loop {
+                if cur == JSON_NONE {
+                    break
+                }
+                let key = JsonDoc.object_entry_key(in src, cur)
+                let val_src = JsonDoc.object_entry_val(in src, cur)
+                let val_dst = clone_subtree_depth(inout dst, in src, val_src, depth + 1usize)
+                let _ = JsonDoc.object_append_entry(inout dst, obj_id, key, val_dst)
+                cur = JsonDoc.object_entry_next(in src, cur)
+            }
+            obj_id
+        }
+    }
+}
+
+// Deep-copies the JSON subtree rooted at src_id in src into dst and returns the new node identifier.
+pub fn clone_subtree(inout dst: JsonDoc, in src: JsonDoc, src_id: u32) -> u32 needs Alloc {
+    clone_subtree_depth(inout dst, in src, src_id, 0usize)
+}
+
+fn float_equals_i64(fv: f64, iv: i64) -> bool {
+    if (fv != fv) or (fv < -9223372036854775808.0) or (fv >= 9223372036854775808.0) {
+        return false
+    }
+    let ti = i64.trunc(fv)
+    (f64.from(ti) == fv) and (ti == iv)
+}
+
+fn float_equals_u64(fv: f64, uv: u64) -> bool {
+    if (fv != fv) or (fv < 0.0) or (fv >= 18446744073709551616.0) {
+        return false
+    }
+    let tu = u64.trunc(fv)
+    (f64.from(tu) == fv) and (tu == uv)
+}
+
+fn number_nodes_equal(na: JsonNode, nb: JsonNode) -> bool {
+    match na.num_kind {
+        .Int => match nb.num_kind {
+            .Int => na.int_val == nb.int_val,
+            .Uint => (na.int_val >= 0i64) and (u64.trunc(na.int_val) == nb.uint_val),
+            .Float => float_equals_i64(nb.num_val, na.int_val),
+        },
+        .Uint => match nb.num_kind {
+            .Int => (nb.int_val >= 0i64) and (na.uint_val == u64.trunc(nb.int_val)),
+            .Uint => na.uint_val == nb.uint_val,
+            .Float => float_equals_u64(nb.num_val, na.uint_val),
+        },
+        .Float => match nb.num_kind {
+            .Int => float_equals_i64(na.num_val, nb.int_val),
+            .Uint => float_equals_u64(na.num_val, nb.uint_val),
+            .Float => na.num_val == nb.num_val,
+        },
+    }
+}
+
+fn count_key_before(in doc: JsonDoc, head: u32, stop_entry: u32, key: Str) -> usize {
+    var occ: usize = 0usize
+    var cur = head
+    loop {
+        if (cur == JSON_NONE) or (cur == stop_entry) {
+            return occ
+        }
+        if JsonDoc.object_entry_key(in doc, cur) == key {
+            occ = occ + 1usize
+        }
+        cur = JsonDoc.object_entry_next(in doc, cur)
+    }
+}
+
+fn count_key_all(in doc: JsonDoc, head: u32, key: Str) -> usize {
+    var total: usize = 0usize
+    var cur = head
+    loop {
+        if cur == JSON_NONE {
+            return total
+        }
+        if JsonDoc.object_entry_key(in doc, cur) == key {
+            total = total + 1usize
+        }
+        cur = JsonDoc.object_entry_next(in doc, cur)
+    }
+}
+
+fn get_key_nth(in doc: JsonDoc, head: u32, key: Str, target_occ: usize) -> Option[u32] {
+    var seen: usize = 0usize
+    var cur = head
+    loop {
+        if cur == JSON_NONE {
+            return Option.[u32].None
+        }
+        if JsonDoc.object_entry_key(in doc, cur) == key {
+            if seen == target_occ {
+                return Option.[u32].Some(JsonDoc.object_entry_val(in doc, cur))
+            }
+            seen = seen + 1usize
+        }
+        cur = JsonDoc.object_entry_next(in doc, cur)
+    }
+}
+
+fn doc_equals_depth(in a: JsonDoc, a_node: u32, in b: JsonDoc, b_node: u32, depth: usize) -> bool {
+    if depth > MAX_DOC_DEPTH {
+        return false
+    }
+    let opt_a = JsonDoc.node_at(in a, a_node)
+    let opt_b = JsonDoc.node_at(in b, b_node)
+    let na = match opt_a {
+        .Some(n) => n,
+        .None => {
+            return match opt_b {
+                .Some(_) => false,
+                .None => true,
+            }
+        }
+    }
+    let nb = match opt_b {
+        .Some(n) => n,
+        .None => {
+            return false
+        }
+    }
+    if na.kind != nb.kind {
+        return false
+    }
+    match na.kind {
+        .Null => true,
+        .Bool => na.bool_val == nb.bool_val,
+        .Number => number_nodes_equal(na, nb),
+        .String => {
+            let sa = Slice.sub(Vec.as_slice(a.strings), na.str_off, na.str_off + na.str_len)
+            let sb = Slice.sub(Vec.as_slice(b.strings), nb.str_off, nb.str_off + nb.str_len)
+            sa == sb
+        }
+        .Array => {
+            if na.count != nb.count {
+                return false
+            }
+            var ca = na.head
+            var cb = nb.head
+            loop {
+                if (ca == JSON_NONE) or (cb == JSON_NONE) {
+                    return (ca == JSON_NONE) and (cb == JSON_NONE)
+                }
+                let va = JsonDoc.array_item_val(in a, ca)
+                let vb = JsonDoc.array_item_val(in b, cb)
+                if !doc_equals_depth(in a, va, in b, vb, depth + 1usize) {
+                    return false
+                }
+                ca = JsonDoc.array_item_next(in a, ca)
+                cb = JsonDoc.array_item_next(in b, cb)
+            }
+        }
+        .Object => {
+            if na.count != nb.count {
+                return false
+            }
+            var ca = na.head
+            loop {
+                if ca == JSON_NONE {
+                    return true
+                }
+                let key = JsonDoc.object_entry_key(in a, ca)
+                let va = JsonDoc.object_entry_val(in a, ca)
+                let occ = count_key_before(in a, na.head, ca, key)
+                if occ == 0usize {
+                    if count_key_all(in a, na.head, key) != count_key_all(in b, nb.head, key) {
+                        return false
+                    }
+                }
+                match get_key_nth(in b, nb.head, key, occ) {
+                    .Some(vb) => {
+                        if !doc_equals_depth(in a, va, in b, vb, depth + 1usize) {
+                            return false
+                        }
+                    }
+                    .None => {
+                        return false
+                    }
+                }
+                ca = JsonDoc.object_entry_next(in a, ca)
+            }
+        }
+    }
+}
+
+// Returns true when JSON subtrees a_node in a and b_node in b are structurally equal.
+pub fn doc_equals(in a: JsonDoc, a_node: u32, in b: JsonDoc, b_node: u32) -> bool {
+    doc_equals_depth(in a, a_node, in b, b_node, 0usize)
+}
+
+fn merge_patch_depth(
+    inout target_doc: JsonDoc,
+    target: u32,
+    in patch_doc: JsonDoc,
+    patch: u32,
+    depth: usize,
+) -> u32 needs Alloc {
+    if depth > MAX_DOC_DEPTH {
+        return JsonDoc.add_null(inout target_doc)
+    }
+    let patch_node = match JsonDoc.node_at(in patch_doc, patch) {
+        .Some(n) => n,
+        .None => {
+            return JsonDoc.add_null(inout target_doc)
+        }
+    }
+    if patch_node.kind != JsonKind.Object {
+        return clone_subtree_depth(inout target_doc, in patch_doc, patch, depth)
+    }
+    var result_obj = target
+    let target_is_obj = match JsonDoc.node_at(in target_doc, target) {
+        .Some(tn) => tn.kind == JsonKind.Object,
+        .None => false,
+    }
+    if !target_is_obj {
+        result_obj = JsonDoc.add_object(inout target_doc)
+    }
+    var cur = patch_node.head
+    loop {
+        if cur == JSON_NONE {
+            break
+        }
+        let key = JsonDoc.object_entry_key(in patch_doc, cur)
+        let val_id = JsonDoc.object_entry_val(in patch_doc, cur)
+        let val_is_null = match JsonDoc.node_at(in patch_doc, val_id) {
+            .Some(vn) => vn.kind == JsonKind.Null,
+            .None => true,
+        }
+        if val_is_null {
+            let _ = JsonDoc.object_remove(inout target_doc, result_obj, key)
+        } else {
+            let existing = match JsonDoc.object_get(in target_doc, result_obj, key) {
+                .Some(ev) => ev,
+                .None => JSON_NONE,
+            }
+            let merged = merge_patch_depth(inout target_doc, existing, in patch_doc, val_id, depth + 1usize)
+            JsonDoc.object_set(inout target_doc, result_obj, key, merged)
+        }
+        cur = JsonDoc.object_entry_next(in patch_doc, cur)
+    }
+    result_obj
+}
+
+// Applies an RFC 7396 JSON Merge Patch from patch_doc onto target in target_doc and returns the resulting node identifier.
+pub fn merge_patch(inout target_doc: JsonDoc, target: u32, in patch_doc: JsonDoc, patch: u32) -> u32 needs Alloc {
+    merge_patch_depth(inout target_doc, target, in patch_doc, patch, 0usize)
 }
 
 test "json doc builder accessors and in-place object update" {
@@ -880,4 +1492,252 @@ test "json doc stable vec multi-chunk growth keeps chunk capacities fixed" {
         .Some(n) => assert((n.kind == JsonKind.Object) and (n.count == 200usize)),
         .None => assert(false),
     }
+}
+
+test "json doc object_remove pointer_get clone_subtree doc_equals merge_patch and leak check" {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 2048usize)
+    with Alloc = ta {
+        // object_remove handles head, middle, tail, sole entry, missing key, and invalid node.
+        var rm_doc = JsonDoc.new()
+        let rm_obj = JsonDoc.add_object(inout rm_doc)
+        let v1 = JsonDoc.add_i64(inout rm_doc, 1i64)
+        let v2 = JsonDoc.add_i64(inout rm_doc, 2i64)
+        let v3 = JsonDoc.add_i64(inout rm_doc, 3i64)
+        JsonDoc.object_set(inout rm_doc, rm_obj, "first", v1)
+        JsonDoc.object_set(inout rm_doc, rm_obj, "mid", v2)
+        JsonDoc.object_set(inout rm_doc, rm_obj, "last", v3)
+        assert(!JsonDoc.object_remove(inout rm_doc, rm_obj, "missing"))
+        assert(!JsonDoc.object_remove(inout rm_doc, JSON_NONE, "first"))
+        assert(JsonDoc.object_remove(inout rm_doc, rm_obj, "mid"))
+        assert(JsonDoc.object_len(rm_doc, rm_obj) == 2usize)
+        assert(JsonDoc.object_remove(inout rm_doc, rm_obj, "first"))
+        assert(JsonDoc.object_len(rm_doc, rm_obj) == 1usize)
+        assert(JsonDoc.object_remove(inout rm_doc, rm_obj, "last"))
+        assert(JsonDoc.object_len(rm_doc, rm_obj) == 0usize)
+        assert(JsonDoc.object_head(rm_doc, rm_obj) == JSON_NONE)
+        let v4 = JsonDoc.add_i64(inout rm_doc, 4i64)
+        JsonDoc.object_set(inout rm_doc, rm_obj, "reborn", v4)
+        assert((JsonDoc.object_len(rm_doc, rm_obj) == 1usize) and (match JsonDoc.get_i64(rm_doc, rm_obj, "reborn") { .Some(v) => v == 4i64, .None => false }))
+
+        // Verify RFC 6901 escape and unescape ordering so "~01" becomes "~1" instead of "/".
+        let esc = escape_pointer_token("a/b~c~1")
+        assert(String.as_str(esc) == "a~1b~0c~01")
+        let unesc = unescape_pointer_token(String.as_str(esc)) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(unesc) == "a/b~c~1")
+        let critical = unescape_pointer_token("~01") catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(critical) == "~1")
+
+        // Build RFC 6901 Section 5 document and verify all pointer lookups and error cases.
+        var pdoc = JsonDoc.new()
+        let root = JsonDoc.add_object(inout pdoc)
+        let foo = JsonDoc.add_array(inout pdoc)
+        let s_bar = JsonDoc.add_string(inout pdoc, "bar")
+        let s_baz = JsonDoc.add_string(inout pdoc, "baz")
+        JsonDoc.array_push(inout pdoc, foo, s_bar)
+        JsonDoc.array_push(inout pdoc, foo, s_baz)
+        let n0 = JsonDoc.add_i64(inout pdoc, 0i64)
+        let n1 = JsonDoc.add_i64(inout pdoc, 1i64)
+        let n8 = JsonDoc.add_i64(inout pdoc, 8i64)
+        let n9 = JsonDoc.add_i64(inout pdoc, 9i64)
+        JsonDoc.object_set(inout pdoc, root, "foo", foo)
+        JsonDoc.object_set(inout pdoc, root, "", n0)
+        JsonDoc.object_set(inout pdoc, root, "a/b", n1)
+        JsonDoc.object_set(inout pdoc, root, "m~n", n8)
+        JsonDoc.object_set(inout pdoc, root, "~1", n9)
+        JsonDoc.set_root(inout pdoc, root)
+
+        let p_root = JsonDoc.pointer_get(in pdoc, "") catch |_| {
+            assert(false)
+            Option.[u32].None
+        }
+        assert(match p_root { .Some(id) => id == root, .None => false })
+        let p_bar = pointer_get(in pdoc, root, "/foo/0") catch |_| {
+            assert(false)
+            Option.[u32].None
+        }
+        assert(match p_bar { .Some(id) => match JsonDoc.as_str(in pdoc, id) { .Some(s) => s == "bar", .None => false }, .None => false })
+        let p_empty_k = pointer_get(in pdoc, root, "/") catch |_| {
+            assert(false)
+            Option.[u32].None
+        }
+        assert(match p_empty_k { .Some(id) => match JsonDoc.as_i64(in pdoc, id) { .Some(v) => v == 0i64, .None => false }, .None => false })
+        let p_slash = pointer_get(in pdoc, root, "/a~1b") catch |_| {
+            assert(false)
+            Option.[u32].None
+        }
+        assert(match p_slash { .Some(id) => match JsonDoc.as_i64(in pdoc, id) { .Some(v) => v == 1i64, .None => false }, .None => false })
+        let p_tilde = pointer_get(in pdoc, root, "/m~0n") catch |_| {
+            assert(false)
+            Option.[u32].None
+        }
+        assert(match p_tilde { .Some(id) => match JsonDoc.as_i64(in pdoc, id) { .Some(v) => v == 8i64, .None => false }, .None => false })
+        let p_tilde01 = pointer_get(in pdoc, root, "/~01") catch |_| {
+            assert(false)
+            Option.[u32].None
+        }
+        assert(match p_tilde01 { .Some(id) => match JsonDoc.as_i64(in pdoc, id) { .Some(v) => v == 9i64, .None => false }, .None => false })
+        let p_oob = pointer_get(in pdoc, root, "/foo/5") catch |_| {
+            assert(false)
+            Option.[u32].Some(0u32)
+        }
+        assert(match p_oob { .None => true, .Some(_) => false })
+
+        // Typed PointerError cases including invalid escape after a missing segment.
+        var err_no_slash = false
+        let _ = pointer_get(in pdoc, root, "foo") catch |e| {
+            err_no_slash = PointerError.eq(e, PointerError.MissingLeadingSlash)
+            Option.[u32].None
+        }
+        assert(err_no_slash)
+
+        var err_bad_esc = false
+        let _ = pointer_get(in pdoc, root, "/a~2b") catch |e| {
+            err_bad_esc = PointerError.eq(e, PointerError.InvalidEscape)
+            Option.[u32].None
+        }
+        assert(err_bad_esc)
+
+        var err_missing_bad_esc = false
+        let _ = pointer_get(in pdoc, root, "/missing/~2") catch |e| {
+            err_missing_bad_esc = PointerError.eq(e, PointerError.InvalidEscape)
+            Option.[u32].None
+        }
+        assert(err_missing_bad_esc)
+
+        var err_lead_zero = false
+        let _ = pointer_get(in pdoc, root, "/foo/01") catch |e| {
+            err_lead_zero = PointerError.eq(e, PointerError.InvalidArrayIndex)
+            Option.[u32].None
+        }
+        assert(err_lead_zero)
+
+        var err_past_end = false
+        let _ = pointer_get(in pdoc, root, "/foo/-") catch |e| {
+            err_past_end = PointerError.eq(e, PointerError.PastEndIndex)
+            Option.[u32].None
+        }
+        assert(err_past_end)
+
+        assert(Slice.len(pointer_error_message(PointerError.PastEndIndex)) > 0usize)
+
+        // clone_subtree, doc_equals, and numeric edge cases.
+        var cloned = JsonDoc.new()
+        let croot = clone_subtree(inout cloned, in pdoc, root)
+        JsonDoc.set_root(inout cloned, croot)
+        assert(doc_equals(in pdoc, root, in cloned, croot))
+
+        var num_a = JsonDoc.new()
+        let na_i = JsonDoc.add_i64(inout num_a, 42i64)
+        let na_neg1 = JsonDoc.add_i64(inout num_a, -1i64)
+        let na_big = JsonDoc.add_i64(inout num_a, 9007199254740993i64)
+        let na_ubig = JsonDoc.add_u64(inout num_a, 9007199254740993u64)
+        let na_neg0 = JsonDoc.add_number(inout num_a, bitcast.[f64](0x8000000000000000u64))
+        let na_nan = JsonDoc.add_number(inout num_a, bitcast.[f64](0x7FF8000000000000u64))
+        var num_b = JsonDoc.new()
+        let nb_f = JsonDoc.add_number(inout num_b, 42.0)
+        let nb_u = JsonDoc.add_u64(inout num_b, 42u64)
+        let nb_umax = JsonDoc.add_u64(inout num_b, 18446744073709551615u64)
+        let nb_bigf = JsonDoc.add_number(inout num_b, 9007199254740992.0)
+        let nb_pos0 = JsonDoc.add_number(inout num_b, 0.0)
+        let nb_nan = JsonDoc.add_number(inout num_b, bitcast.[f64](0x7FF8000000000000u64))
+        assert(doc_equals(in num_a, na_i, in num_b, nb_f))
+        assert(doc_equals(in num_a, na_i, in num_b, nb_u))
+        assert(!doc_equals(in num_a, na_neg1, in num_b, nb_umax))
+        assert(!doc_equals(in num_b, nb_umax, in num_a, na_neg1))
+        assert(!doc_equals(in num_a, na_big, in num_b, nb_bigf))
+        assert(!doc_equals(in num_a, na_ubig, in num_b, nb_bigf))
+        assert(doc_equals(in num_a, na_neg0, in num_b, nb_pos0))
+        assert(!doc_equals(in num_a, na_nan, in num_b, nb_nan))
+
+        // Symmetric duplicate-key doc_equals and duplicate cleanup in object_remove, object_set, and merge_patch.
+        var dup_a = JsonDoc.new()
+        let da_obj = JsonDoc.add_object(inout dup_a)
+        let da_1a = JsonDoc.add_i64(inout dup_a, 1i64)
+        let da_1b = JsonDoc.add_i64(inout dup_a, 1i64)
+        let _ = JsonDoc.object_append_entry(inout dup_a, da_obj, "x", da_1a)
+        let _ = JsonDoc.object_append_entry(inout dup_a, da_obj, "x", da_1b)
+
+        var dup_b = JsonDoc.new()
+        let db_obj = JsonDoc.add_object(inout dup_b)
+        let db_1 = JsonDoc.add_i64(inout dup_b, 1i64)
+        let db_2 = JsonDoc.add_i64(inout dup_b, 2i64)
+        let _ = JsonDoc.object_append_entry(inout dup_b, db_obj, "x", db_1)
+        let _ = JsonDoc.object_append_entry(inout dup_b, db_obj, "y", db_2)
+        assert(!doc_equals(in dup_a, da_obj, in dup_b, db_obj))
+        assert(!doc_equals(in dup_b, db_obj, in dup_a, da_obj))
+
+        var dup_c = JsonDoc.new()
+        let dc_obj = JsonDoc.add_object(inout dup_c)
+        let dc_1 = JsonDoc.add_i64(inout dup_c, 1i64)
+        let dc_2 = JsonDoc.add_i64(inout dup_c, 2i64)
+        let _ = JsonDoc.object_append_entry(inout dup_c, dc_obj, "x", dc_1)
+        let _ = JsonDoc.object_append_entry(inout dup_c, dc_obj, "x", dc_2)
+        assert(!doc_equals(in dup_a, da_obj, in dup_c, dc_obj))
+        assert(!doc_equals(in dup_c, dc_obj, in dup_a, da_obj))
+
+        // object_set updates the first match and removes trailing duplicates.
+        let dc_9 = JsonDoc.add_i64(inout dup_c, 9i64)
+        JsonDoc.object_set(inout dup_c, dc_obj, "x", dc_9)
+        assert(JsonDoc.object_len(in dup_c, dc_obj) == 1usize)
+        assert(match JsonDoc.get_i64(in dup_c, dc_obj, "x") { .Some(v) => v == 9i64, .None => false })
+
+        // object_remove removes every duplicate matching key.
+        assert(JsonDoc.object_remove(inout dup_a, da_obj, "x"))
+        assert((JsonDoc.object_len(in dup_a, da_obj) == 0usize) and (JsonDoc.object_head(in dup_a, da_obj) == JSON_NONE))
+
+        // merge_patch removes duplicate keys on null and treats JSON_NONE entries as null.
+        var dup_target = JsonDoc.new()
+        let dt_obj = JsonDoc.add_object(inout dup_target)
+        let dt_1 = JsonDoc.add_i64(inout dup_target, 1i64)
+        let dt_2 = JsonDoc.add_i64(inout dup_target, 2i64)
+        let dt_k = JsonDoc.add_i64(inout dup_target, 3i64)
+        let _ = JsonDoc.object_append_entry(inout dup_target, dt_obj, "a", dt_1)
+        let _ = JsonDoc.object_append_entry(inout dup_target, dt_obj, "a", dt_2)
+        let _ = JsonDoc.object_append_entry(inout dup_target, dt_obj, "ghost", dt_k)
+        var null_patch = JsonDoc.new()
+        let np_obj = JsonDoc.add_object(inout null_patch)
+        let np_null = JsonDoc.add_null(inout null_patch)
+        JsonDoc.object_set(inout null_patch, np_obj, "a", np_null)
+        let _ = JsonDoc.object_append_entry(inout null_patch, np_obj, "ghost", JSON_NONE)
+        let dt_res = merge_patch(inout dup_target, dt_obj, in null_patch, np_obj)
+        assert(JsonDoc.object_len(in dup_target, dt_res) == 0usize)
+
+        // Cyclic container depth guard prevents stack overflow in doc_equals, clone_subtree, and merge_patch.
+        var cyc_a = JsonDoc.new()
+        let ca_arr = JsonDoc.add_array(inout cyc_a)
+        JsonDoc.array_push(inout cyc_a, ca_arr, ca_arr)
+        var cyc_b = JsonDoc.new()
+        let cb_arr = JsonDoc.add_array(inout cyc_b)
+        JsonDoc.array_push(inout cyc_b, cb_arr, cb_arr)
+        assert(!doc_equals(in cyc_a, ca_arr, in cyc_b, cb_arr))
+        var cyc_dst = JsonDoc.new()
+        let _ = clone_subtree(inout cyc_dst, in cyc_a, ca_arr)
+
+        var patch_doc = JsonDoc.new()
+        let p_root_obj = JsonDoc.add_object(inout patch_doc)
+        let p_null = JsonDoc.add_null(inout patch_doc)
+        let p_new = JsonDoc.add_string(inout patch_doc, "patched")
+        JsonDoc.object_set(inout patch_doc, p_root_obj, "m~n", p_null)
+        JsonDoc.object_set(inout patch_doc, p_root_obj, "added", p_new)
+        let merged = merge_patch(inout cloned, croot, in patch_doc, p_root_obj)
+        assert(match JsonDoc.object_get(in cloned, merged, "m~n") { .None => true, .Some(_) => false })
+        assert(match JsonDoc.get_str(in cloned, merged, "added") { .Some(s) => s == "patched", .None => false })
+        assert(!doc_equals(in pdoc, root, in cloned, merged))
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }
