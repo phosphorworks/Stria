@@ -1,0 +1,118 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sync/thread
+
+// Operating system thread helpers targeting Linux x86-64 via raw syscalls.
+// Spawn threads directly with `Thread.spawn(own || { ... })` and join via `JoinHandle.join(move h)`.
+
+import std/os/linux as linux
+import std/time/duration as duration
+
+const MAX_SLEEP_CHUNK_NS: u64 = 9000000000000000000u64
+
+// Returns the number of logical CPUs available to this process from its affinity mask.
+pub fn available_parallelism() -> usize {
+    linux.sched_getaffinity_count()
+}
+
+// Returns the operating system thread identifier of the calling thread.
+pub fn current_tid() -> u64 {
+    linux.gettid()
+}
+
+// Yields the processor to another runnable thread.
+pub fn yield_now() {
+    let _ = linux.sched_yield()
+}
+
+// Suspends the calling thread for at least ns nanoseconds.
+pub fn sleep_ns(ns: u64) {
+    if ns == 0u64 {
+        return
+    }
+    var rem = ns
+    loop {
+        if rem == 0u64 {
+            break
+        }
+        let chunk = if rem > MAX_SLEEP_CHUNK_NS { MAX_SLEEP_CHUNK_NS } else { rem }
+        let _ = linux.nanosleep_ns(i64.trunc(chunk))
+        rem = rem - chunk
+    }
+}
+
+// Suspends the calling thread for at least dur.
+pub fn sleep(dur: duration.Duration) {
+    sleep_ns(duration.Duration.as_nanos(dur))
+}
+
+// Emits a processor spin-wait hint for busy-wait loops.
+pub fn spin_loop_hint() {
+    Atomic.spin_loop_hint()
+}
+
+// Thread configuration metadata carrier for naming and stack-size hints.
+pub struct Builder {
+    name: String,
+    stack_size: usize,
+}
+
+impl Builder {
+    // Creates a thread Builder with default settings.
+    pub fn new() -> Self {
+        Self.{
+            name: String.new(),
+            stack_size: 0usize,
+        }
+    }
+
+    // Sets the logical thread name on builder b and returns the updated builder.
+    pub fn name(move b: Self, name: Str) -> Self needs Alloc {
+        var out = move b
+        out.name = String.from_str(name)
+        move out
+    }
+
+    // Sets the requested stack size in bytes on builder b and returns the updated builder.
+    pub fn stack_size(move b: Self, bytes: usize) -> Self {
+        var out = move b
+        out.stack_size = bytes
+        move out
+    }
+
+    // Returns the configured logical thread name.
+    pub fn get_name(in b: Self) -> Str {
+        String.as_str(b.name)
+    }
+
+    // Returns the configured stack size in bytes, or 0 for the platform default.
+    pub fn get_stack_size(in b: Self) -> usize {
+        b.stack_size
+    }
+}
+
+test "thread helpers report parallelism tid yield sleep and spawn joins cleanly" {
+    let cpus = available_parallelism()
+    assert(cpus >= 1usize)
+
+    let main_tid = current_tid()
+    assert(main_tid > 0u64)
+
+    yield_now()
+    spin_loop_hint()
+    sleep_ns(0u64)
+    sleep(duration.Duration.from_micros(50u64))
+
+    let b = Builder.stack_size(Builder.name(Builder.new(), "worker-0"), 262144usize)
+    assert(Builder.get_name(in b) == "worker-0")
+    assert(Builder.get_stack_size(in b) == 262144usize)
+
+    let h = Thread.spawn(own || -> u64 {
+        yield_now()
+        current_tid()
+    })
+    let child_tid = JoinHandle.join(move h)
+    assert(child_tid > 0u64)
+    assert(child_tid != main_tid)
+}

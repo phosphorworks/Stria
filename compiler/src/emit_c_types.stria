@@ -691,6 +691,39 @@ fn emit_type_def_recursive(
         emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n    _Atomic({}) v;\n}};\nSTRIA_MAYBE_UNUSED static inline {} {}_new({} val) {{\n    {} a;\n    atomic_init(&a.v, val);\n    return a;\n}}\n\n", String.as_str(ct), String.as_str(ce), String.as_str(ct), String.as_str(ct), String.as_str(ce), String.as_str(ct)))
         return
     }
+    if k == types.TK_WEAK_LOCK {
+        emitted[idx] = 1u8
+        let inner = tp.weak_locks[p]
+        emit_type_def_recursive(inout em, tp, strings, inner, inout emitted)
+        let ct = emit_c_model.c_type(tp, strings, tid)
+        let ic = emit_c_model.c_type(tp, strings, inner)
+        emit_c_model.push_owned(inout em.out, String.fmt("struct {}_inner {{\n    pthread_mutex_t mu;\n    {} val;\n}};\nstruct {} {{\n    struct {}_inner* inner;\n}};\nSTRIA_MAYBE_UNUSED static inline {} {}_new({} val) {{\n    struct {}_inner* in = (struct {}_inner*)stria_alloc(sizeof(struct {}_inner), _Alignof(struct {}_inner));\n    if (!in) stria_trap(\"out of memory\");\n    pthread_mutexattr_t attr;\n    if (pthread_mutexattr_init(&attr) != 0) {{ stria_free(in, sizeof(struct {}_inner), _Alignof(struct {}_inner)); stria_trap(\"mutex attr init failed\"); }}\n    if (pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK) != 0 || pthread_mutex_init(&in->mu, &attr) != 0) {{\n        pthread_mutexattr_destroy(&attr);\n        stria_free(in, sizeof(struct {}_inner), _Alignof(struct {}_inner));\n        stria_trap(\"mutex init failed\");\n    }}\n    pthread_mutexattr_destroy(&attr);\n    in->val = val;\n    return ({}){{ in }};\n}}\n\n", String.as_str(ct), String.as_str(ic), String.as_str(ct), String.as_str(ct), String.as_str(ct), String.as_str(ct), String.as_str(ic), String.as_str(ct), String.as_str(ct), String.as_str(ct), String.as_str(ct), String.as_str(ct), String.as_str(ct), String.as_str(ct), String.as_str(ct), String.as_str(ct)))
+        return
+    }
+    if k == types.TK_JOIN_HANDLE {
+        emitted[idx] = 1u8
+        let ji = tp.join_handles[p]
+        emit_type_def_recursive(inout em, tp, strings, ji.ret, inout emitted)
+        let ct = emit_c_model.c_type(tp, strings, tid)
+        emit_c_model.push_owned(inout em.out, String.fmt("struct stria_thread_node_{};\nSTRIA_MAYBE_UNUSED static void stria_thread_drop_node_{}(struct stria_thread_node_{}* _n);\nstruct {} {{\n    struct stria_thread_node_{}* node;\n}};\n\n", tid, tid, tid, String.as_str(ct), tid))
+        return
+    }
+    if k == types.TK_ARC_BOX {
+        emitted[idx] = 1u8
+        let inner = tp.arc_boxes[p]
+        emit_type_def_recursive(inout em, tp, strings, inner, inout emitted)
+        let ct = emit_c_model.c_type(tp, strings, tid)
+        emit_c_model.push_owned(inout em.out, String.fmt("struct stria_arc_cb_{};\nstruct {} {{\n    struct stria_arc_cb_{}* cb;\n}};\n\n", inner, String.as_str(ct), inner))
+        return
+    }
+    if k == types.TK_WEAK_BOX {
+        emitted[idx] = 1u8
+        let inner = tp.weak_boxes[p]
+        emit_type_def_recursive(inout em, tp, strings, inner, inout emitted)
+        let ct = emit_c_model.c_type(tp, strings, tid)
+        emit_c_model.push_owned(inout em.out, String.fmt("struct stria_arc_cb_{};\nstruct {} {{\n    struct stria_arc_cb_{}* cb;\n}};\n\n", inner, String.as_str(ct), inner))
+        return
+    }
     if k == types.TK_ERROR_UNION {
         emitted[idx] = 1u8
         let vn = Vec.len(tp.error_unions[p].variants)
@@ -811,7 +844,9 @@ pub fn emit_type_defs(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, in
             }
         } else if (k == types.TK_DISTINCT) or (k == types.TK_TUPLE) or (k == types.TK_OPTION) or
             (k == types.TK_ARRAY) or (k == types.TK_VIEW_SLICE) or (k == types.TK_ERROR_UNION) or
-            (k == types.TK_SIMD_VEC) or (k == types.TK_ATOMIC) or (k == types.TK_VEC) or (k == types.TK_TEMP_VEC) {
+            (k == types.TK_SIMD_VEC) or (k == types.TK_ATOMIC) or (k == types.TK_WEAK_LOCK) or
+            (k == types.TK_JOIN_HANDLE) or (k == types.TK_ARC_BOX) or (k == types.TK_WEAK_BOX) or
+            (k == types.TK_VEC) or (k == types.TK_TEMP_VEC) {
             let ct = emit_c_model.c_type(sr.types, strings, tid)
             emit_c_model.push_owned(inout em.out, String.fmt("typedef struct {} {};\n", String.as_str(ct), String.as_str(ct)))
             any_fwd = true
@@ -871,6 +906,35 @@ pub fn emit_type_defs(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, in
     Vec.resize(inout emitted, usize.from(tc), 0u8)
     for tid in 1u32..tc {
         emit_type_def_recursive(inout em, sr.types, strings, tid, inout emitted)
+    }
+
+    // Deduplicated ArcBox/WeakBox control blocks keyed by inner TypeId.
+    var emitted_arc_cbs = Vec.[u32].new()
+    for i in 0usize..Vec.len(sr.types.arc_box_types) {
+        let tid = sr.types.arc_box_types[i]
+        let inner = sr.types.arc_boxes[usize.from(types.payload_of(sr.types, tid))]
+        var seen_cb = false
+        for j in 0usize..Vec.len(emitted_arc_cbs) {
+            if emitted_arc_cbs[j] == inner { seen_cb = true break }
+        }
+        if !seen_cb {
+            Vec.push(inout emitted_arc_cbs, inner)
+            let ic = emit_c_model.c_type(sr.types, strings, inner)
+            emit_c_model.push_owned(inout em.out, String.fmt("struct stria_arc_cb_{} {{\n    _Atomic(size_t) strong;\n    _Atomic(size_t) weak;\n    {} value;\n}};\n\n", inner, String.as_str(ic)))
+        }
+    }
+    for i in 0usize..Vec.len(sr.types.weak_box_types) {
+        let tid = sr.types.weak_box_types[i]
+        let inner = sr.types.weak_boxes[usize.from(types.payload_of(sr.types, tid))]
+        var seen_cb = false
+        for j in 0usize..Vec.len(emitted_arc_cbs) {
+            if emitted_arc_cbs[j] == inner { seen_cb = true break }
+        }
+        if !seen_cb {
+            Vec.push(inout emitted_arc_cbs, inner)
+            let ic = emit_c_model.c_type(sr.types, strings, inner)
+            emit_c_model.push_owned(inout em.out, String.fmt("struct stria_arc_cb_{} {{\n    _Atomic(size_t) strong;\n    _Atomic(size_t) weak;\n    {} value;\n}};\n\n", inner, String.as_str(ic)))
+        }
     }
 
     for ri in 0usize..Vec.len(res_ok) {
@@ -997,6 +1061,39 @@ fn emit_drop_helper_recursive(
     }
     if k == types.TK_BUMP_ARENA {
         emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}(stria_bump_arena* a) {{\n    stria_bump_arena_drop(a);\n}}\n\n", String.as_str(dfn)))
+        return
+    }
+    if k == types.TK_WEAK_LOCK {
+        let inner = tp.weak_locks[p]
+        emit_drop_helper_recursive(inout em, tp, strings, inner, inout emitted)
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}({}* w) {{\n    if (!w || !w->inner) return;\n    struct {}_inner* in = w->inner;\n    w->inner = NULL;\n", String.as_str(dfn), String.as_str(ct), String.as_str(ct)))
+        if types.needs_drop(tp, inner) {
+            let idf = emit_c_model.drop_fn_name(inner)
+            emit_c_model.push_owned(inout em.out, String.fmt("    {}(&in->val);\n", String.as_str(idf)))
+        }
+        emit_c_model.push_owned(inout em.out, String.fmt("    pthread_mutex_destroy(&in->mu);\n    stria_free(in, sizeof(struct {}_inner), _Alignof(struct {}_inner));\n}}\n\n", String.as_str(ct), String.as_str(ct)))
+        return
+    }
+    if k == types.TK_JOIN_HANDLE {
+        let ji = tp.join_handles[p]
+        emit_drop_helper_recursive(inout em, tp, strings, ji.ret, inout emitted)
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}({}* h) {{\n    if (!h || !h->node) return;\n    stria_thread_drop_node_{}(h->node);\n    h->node = NULL;\n}}\n\n", String.as_str(dfn), String.as_str(ct), tid))
+        return
+    }
+    if k == types.TK_ARC_BOX {
+        let inner = tp.arc_boxes[p]
+        emit_drop_helper_recursive(inout em, tp, strings, inner, inout emitted)
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}({}* a) {{\n    if (!a || !a->cb) return;\n    struct stria_arc_cb_{}* cb = a->cb;\n    a->cb = NULL;\n    if (atomic_fetch_sub_explicit(&cb->strong, 1u, memory_order_release) == 1u) {{\n        atomic_thread_fence(memory_order_acquire);\n", String.as_str(dfn), String.as_str(ct), inner))
+        if types.needs_drop(tp, inner) {
+            let idf = emit_c_model.drop_fn_name(inner)
+            emit_c_model.push_owned(inout em.out, String.fmt("        {}(&cb->value);\n", String.as_str(idf)))
+        }
+        emit_c_model.push_owned(inout em.out, String.fmt("        if (atomic_fetch_sub_explicit(&cb->weak, 1u, memory_order_release) == 1u) {{\n            atomic_thread_fence(memory_order_acquire);\n            stria_free(cb, sizeof(struct stria_arc_cb_{}), _Alignof(struct stria_arc_cb_{}));\n        }}\n    }}\n}}\n\n", inner, inner))
+        return
+    }
+    if k == types.TK_WEAK_BOX {
+        let inner = tp.weak_boxes[p]
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}({}* w) {{\n    if (!w || !w->cb) return;\n    struct stria_arc_cb_{}* cb = w->cb;\n    w->cb = NULL;\n    if (atomic_fetch_sub_explicit(&cb->weak, 1u, memory_order_release) == 1u) {{\n        atomic_thread_fence(memory_order_acquire);\n        stria_free(cb, sizeof(struct stria_arc_cb_{}), _Alignof(struct stria_arc_cb_{}));\n    }}\n}}\n\n", String.as_str(dfn), String.as_str(ct), inner, inner, inner))
         return
     }
     if k == types.TK_VEC {
@@ -1176,6 +1273,143 @@ pub fn emit_drop_helpers(inout em: emit_c_model.Emitter, in sr: sema.SemaResult,
             }
         }
         String.push_str(inout em.out, "}\n\n")
+    }
+}
+
+pub fn emit_arc_helpers(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, in strings: intern.StringInterner) needs Alloc {
+    for i in 0usize..Vec.len(sr.types.arc_box_types) {
+        let tid = sr.types.arc_box_types[i]
+        let inner = sr.types.arc_boxes[usize.from(types.payload_of(sr.types, tid))]
+        let ct_s = emit_c_model.c_type(sr.types, strings, tid)
+        let ic_s = emit_c_model.c_type(sr.types, strings, inner)
+        let ct = String.as_str(ct_s)
+        let ic = String.as_str(ic_s)
+
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_new({} val) {{\n    struct stria_arc_cb_{}* cb = (struct stria_arc_cb_{}*)stria_alloc(sizeof(struct stria_arc_cb_{}), _Alignof(struct stria_arc_cb_{}));\n    if (!cb) stria_trap(\"out of memory\");\n    atomic_init(&cb->strong, (size_t)1u);\n    atomic_init(&cb->weak, (size_t)1u);\n    cb->value = val;\n    return ({}){{ cb }};\n}}\n", ct, ct, ic, inner, inner, inner, inner, ct))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_clone(const {}* a) {{\n    if (!a || !a->cb) stria_trap(\"null ArcBox\");\n    size_t prev = atomic_fetch_add_explicit(&a->cb->strong, 1u, memory_order_relaxed);\n    if (STRIA_UNLIKELY(prev == 0u || prev > (SIZE_MAX / 2u))) {{ stria_trap(\"ArcBox strong reference count overflow\"); }}\n    return ({}){{ a->cb }};\n}}\n", ct, ct, ct, ct))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline size_t {}_strong_count(const {}* a) {{\n    if (!a || !a->cb) return 0u;\n    return atomic_load_explicit(&a->cb->strong, memory_order_acquire);\n}}\n", ct, ct))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline size_t {}_weak_count(const {}* a) {{\n    if (!a || !a->cb) return 0u;\n    size_t w = atomic_load_explicit(&a->cb->weak, memory_order_acquire);\n    if (w == SIZE_MAX) return 0u;\n    return (w > 0u) ? (w - 1u) : 0u;\n}}\n", ct, ct))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline bool {}_is_unique({}* a) {{\n    if (!a || !a->cb) return false;\n    size_t w = 1u;\n    if (!atomic_compare_exchange_strong_explicit(&a->cb->weak, &w, SIZE_MAX, memory_order_acquire, memory_order_relaxed)) {{\n        return false;\n    }}\n    bool uniq = (atomic_load_explicit(&a->cb->strong, memory_order_acquire) == 1u);\n    atomic_store_explicit(&a->cb->weak, 1u, memory_order_release);\n    return uniq;\n}}\n", ct, ct))
+
+        // Emit downgrade if WeakBox[inner] is interned.
+        for wi in 0usize..Vec.len(sr.types.weak_box_types) {
+            let wtid = sr.types.weak_box_types[wi]
+            if sr.types.weak_boxes[usize.from(types.payload_of(sr.types, wtid))] == inner {
+                let wct_s = emit_c_model.c_type(sr.types, strings, wtid)
+                let wct = String.as_str(wct_s)
+                emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_downgrade(const {}* a) {{\n    if (!a || !a->cb) stria_trap(\"null ArcBox\");\n    size_t cur = atomic_load_explicit(&a->cb->weak, memory_order_relaxed);\n    for (;;) {{\n        if (cur == SIZE_MAX) {{ stria_spin_loop_hint(); cur = atomic_load_explicit(&a->cb->weak, memory_order_relaxed); continue; }}\n        if (STRIA_UNLIKELY(cur > (SIZE_MAX / 2u))) {{ stria_trap(\"ArcBox weak reference count overflow\"); }}\n        if (atomic_compare_exchange_weak_explicit(&a->cb->weak, &cur, cur + 1u, memory_order_acquire, memory_order_relaxed)) {{\n            return ({}){{ a->cb }};\n        }}\n    }}\n}}\n", wct, ct, ct, wct))
+                break
+            }
+        }
+
+        // Emit try_unwrap if Option[inner] is interned.
+        let opt_tid = find_interned_option(sr.types, inner)
+        if opt_tid != types.TY_ERROR {
+            let oct_s = emit_c_model.c_type(sr.types, strings, opt_tid)
+            let oct = String.as_str(oct_s)
+            let dfn = emit_c_model.drop_fn_name(tid)
+            emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_try_unwrap({} a) {{\n    {} out;\n    memset(&out, 0, sizeof(out));\n    if (!a.cb) return out;\n    size_t expected = 1u;\n    if (!atomic_compare_exchange_strong_explicit(&a.cb->strong, &expected, 0u, memory_order_acq_rel, memory_order_relaxed)) {{\n        {}(&a);\n        return out;\n    }}\n    struct stria_arc_cb_{}* cb = a.cb;\n    a.cb = NULL;\n    out.has_value = true;\n    out.value = cb->value;\n    if (atomic_fetch_sub_explicit(&cb->weak, 1u, memory_order_release) == 1u) {{\n        atomic_thread_fence(memory_order_acquire);\n        stria_free(cb, sizeof(struct stria_arc_cb_{}), _Alignof(struct stria_arc_cb_{}));\n    }}\n    return out;\n}}\n", oct, ct, ct, oct, String.as_str(dfn), inner, inner, inner))
+        }
+        String.push_str(inout em.out, "\n")
+    }
+
+    for i in 0usize..Vec.len(sr.types.weak_box_types) {
+        let tid = sr.types.weak_box_types[i]
+        let inner = sr.types.weak_boxes[usize.from(types.payload_of(sr.types, tid))]
+        let ct_s = emit_c_model.c_type(sr.types, strings, tid)
+        let ct = String.as_str(ct_s)
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_clone(const {}* w) {{\n    if (!w || !w->cb) return ({}){{ NULL }};\n    size_t prev = atomic_fetch_add_explicit(&w->cb->weak, 1u, memory_order_relaxed);\n    if (STRIA_UNLIKELY(prev == 0u || prev > (SIZE_MAX / 2u))) {{ stria_trap(\"WeakBox reference count overflow\"); }}\n    return ({}){{ w->cb }};\n}}\n", ct, ct, ct, ct, ct))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline size_t {}_strong_count(const {}* w) {{\n    if (!w || !w->cb) return 0u;\n    return atomic_load_explicit(&w->cb->strong, memory_order_acquire);\n}}\n", ct, ct))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline size_t {}_weak_count(const {}* w) {{\n    if (!w || !w->cb) return 0u;\n    size_t s = atomic_load_explicit(&w->cb->strong, memory_order_acquire);\n    size_t wc = atomic_load_explicit(&w->cb->weak, memory_order_acquire);\n    if (s == 0u) return 0u;\n    if (wc == SIZE_MAX) return 0u;\n    return (wc > 0u) ? (wc - 1u) : 0u;\n}}\n", ct, ct))
+
+        // Emit upgrade if ArcBox[inner] and Option[ArcBox[inner]] are interned.
+        for ai in 0usize..Vec.len(sr.types.arc_box_types) {
+            let atid = sr.types.arc_box_types[ai]
+            if sr.types.arc_boxes[usize.from(types.payload_of(sr.types, atid))] == inner {
+                let opt_tid = find_interned_option(sr.types, atid)
+                if opt_tid != types.TY_ERROR {
+                    let act_s = emit_c_model.c_type(sr.types, strings, atid)
+                    let oct_s = emit_c_model.c_type(sr.types, strings, opt_tid)
+                    emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_upgrade(const {}* w) {{\n    {} out;\n    memset(&out, 0, sizeof(out));\n    if (!w || !w->cb) return out;\n    size_t cur = atomic_load_explicit(&w->cb->strong, memory_order_relaxed);\n    for (;;) {{\n        if (cur == 0u) return out;\n        if (STRIA_UNLIKELY(cur > (SIZE_MAX / 2u))) {{ stria_trap(\"ArcBox strong reference count overflow\"); }}\n        if (atomic_compare_exchange_weak_explicit(&w->cb->strong, &cur, cur + 1u, memory_order_acquire, memory_order_relaxed)) {{\n            out.has_value = true;\n            out.value = ({}){{ w->cb }};\n            return out;\n        }}\n    }}\n}}\n", String.as_str(oct_s), ct, ct, String.as_str(oct_s), String.as_str(act_s)))
+                }
+                break
+            }
+        }
+        String.push_str(inout em.out, "\n")
+    }
+}
+
+pub fn emit_concurrency_helpers(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, in strings: intern.StringInterner) needs Alloc {
+    for i in 0usize..Vec.len(sr.types.join_handle_types) {
+        let tid = sr.types.join_handle_types[i]
+        let ji = sr.types.join_handles[usize.from(types.payload_of(sr.types, tid))]
+        let ret_ty = ji.ret
+        let has_val = (ret_ty != types.TY_UNIT) and (ret_ty != types.TY_NEVER)
+        let rct_s = emit_c_model.c_type(sr.types, strings, ret_ty)
+        let hct_s = emit_c_model.c_type(sr.types, strings, tid)
+        let rct = String.as_str(rct_s)
+        let hct = String.as_str(hct_s)
+
+        emit_c_model.push_owned(inout em.out, String.fmt("struct stria_thread_node_{} {{\n    pthread_t thread;\n    void (*run)(struct stria_thread_node_{}*);\n    void* env;\n    void (*free_env)(void*);\n    _Atomic(bool) done;\n    bool joined;\n", tid, tid))
+        if has_val {
+            emit_c_model.push_owned(inout em.out, String.fmt("    {} result;\n", rct))
+        }
+        emit_c_model.push_owned(inout em.out, String.fmt("}};\nSTRIA_MAYBE_UNUSED static void* stria_thread_trampoline_{}(void* _p) {{\n    struct stria_thread_node_{}* _n = (struct stria_thread_node_{}*)_p;\n    _n->run(_n);\n    atomic_store_explicit(&_n->done, true, memory_order_release);\n    return NULL;\n}}\n", tid, tid, tid))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static void stria_thread_drop_node_{}(struct stria_thread_node_{}* _n) {{\n    if (!_n) return;\n    if (!_n->joined) {{\n        pthread_join(_n->thread, NULL);\n        _n->joined = true;\n", tid, tid))
+        if has_val and types.needs_drop(sr.types, ret_ty) {
+            let rdf = emit_c_model.drop_fn_name(ret_ty)
+            emit_c_model.push_owned(inout em.out, String.fmt("        {}(&_n->result);\n", String.as_str(rdf)))
+        }
+        emit_c_model.push_owned(inout em.out, String.fmt("    }}\n    if (_n->free_env && _n->env) {{ _n->free_env(_n->env); _n->env = NULL; }}\n    free(_n);\n}}\n"))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline bool stria_thread_is_finished_{}(const {}* _h) {{\n    if (!_h || !_h->node) return true;\n    return atomic_load_explicit(&_h->node->done, memory_order_acquire);\n}}\n", tid, hct))
+        let join_ret = if has_val { rct } else { "void" }
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} stria_thread_join_{}({} _h) {{\n    struct stria_thread_node_{}* _n = _h.node;\n    if (!_n) stria_trap(\"JoinHandle already joined\");\n    if (!_n->joined) {{\n        pthread_join(_n->thread, NULL);\n        _n->joined = true;\n    }}\n", join_ret, tid, hct, tid))
+        if has_val {
+            emit_c_model.push_owned(inout em.out, String.fmt("    {} _res = _n->result;\n    if (_n->free_env && _n->env) {{ _n->free_env(_n->env); _n->env = NULL; }}\n    free(_n);\n    return _res;\n}}\n\n", rct))
+        } else {
+            emit_c_model.push_owned(inout em.out, String.fmt("    if (_n->free_env && _n->env) {{ _n->free_env(_n->env); _n->env = NULL; }}\n    free(_n);\n}}\n\n"))
+        }
+    }
+
+    for si in 0usize..Vec.len(sr.thread_spawns) {
+        let sp = sr.thread_spawns[si]
+        let htid = sp.handle_type
+        if types.kind_of(sr.types, htid) != types.TK_JOIN_HANDLE { continue }
+        let ji = sr.types.join_handles[usize.from(types.payload_of(sr.types, htid))]
+        let ret_ty = ji.ret
+        let has_val = (ret_ty != types.TY_UNIT) and (ret_ty != types.TY_NEVER)
+        let lam_node = sp.lambda_expr
+        if (lam_node == ast.INVALID_NODE) or (usize.from(lam_node) >= Vec.len(sr.node_targets)) { continue }
+        let lam_id = sr.node_targets[usize.from(lam_node)]
+        let li = usize.from(lam_id)
+        if li >= Vec.len(sr.lambdas) { continue }
+        let has_drop_move = emit_c_model.lambda_has_drop_move(em, sr, li)
+        emit_c_model.push_owned(inout em.out, String.fmt("struct stria_tspawn_ctx_{} {{\n    stria_env_{} env;\n", si, lam_id))
+        for ci in 0usize..Vec.len(sr.lambdas[li].needs_caps) {
+            let cid = sr.lambdas[li].needs_caps[ci]
+            if emit_c_model.cap_has_handler(sr, cid) {
+                let cpt = emit_c_model.cap_ptr_c_type(cid)
+                emit_c_model.push_owned(inout em.out, String.fmt("    {} cap_{};\n", String.as_str(cpt), cid))
+            }
+        }
+        emit_c_model.push_owned(inout em.out, String.fmt("}};\nSTRIA_MAYBE_UNUSED static void stria_tspawn_free_{}(void* _p) {{\n    struct stria_tspawn_ctx_{}* _c = (struct stria_tspawn_ctx_{}*)_p;\n", si, si, si))
+        if has_drop_move {
+            emit_c_model.push_owned(inout em.out, String.fmt("    stria_env_drop_{}(&_c->env);\n", lam_id))
+        }
+        String.push_str(inout em.out, "    free(_c);\n}\n")
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static void stria_tspawn_run_{}(struct stria_thread_node_{}* _n) {{\n    struct stria_tspawn_ctx_{}* _c = (struct stria_tspawn_ctx_{}*)_n->env;\n    (void)_c;\n", si, htid, si, si))
+        if has_val {
+            emit_c_model.push_owned(inout em.out, String.fmt("    _n->result = stria_lam_{}(&_c->env", lam_id))
+        } else {
+            emit_c_model.push_owned(inout em.out, String.fmt("    stria_lam_{}(&_c->env", lam_id))
+        }
+        for ci in 0usize..Vec.len(sr.lambdas[li].needs_caps) {
+            let cid = sr.lambdas[li].needs_caps[ci]
+            if emit_c_model.cap_has_handler(sr, cid) {
+                emit_c_model.push_owned(inout em.out, String.fmt(", _c->cap_{}", cid))
+            }
+        }
+        String.push_str(inout em.out, ");\n}\n\n")
     }
 }
 

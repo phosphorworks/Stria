@@ -219,6 +219,9 @@ bool isPlainImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::WeakLock:
     case TypeKind::ScopeHandle:
     case TypeKind::Task:
+    case TypeKind::JoinHandle:
+    case TypeKind::ArcBox:
+    case TypeKind::WeakBox:
     case TypeKind::String:
     case TypeKind::BumpArena:
     case TypeKind::TempStr:
@@ -367,6 +370,9 @@ bool needsDropImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
         return needsDropImpl(pool, pool.distinctInfo(id).underlying, active);
     case TypeKind::Table:
     case TypeKind::WeakLock:
+    case TypeKind::JoinHandle:
+    case TypeKind::ArcBox:
+    case TypeKind::WeakBox:
     case TypeKind::String:
     case TypeKind::BumpArena:
     case TypeKind::Vec:
@@ -563,6 +569,19 @@ bool isSendImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
         const TypeId inner = pool.weakLockInfo(id).inner;
         return !pool.isView(inner) && isSendImpl(pool, inner, active);
     }
+    case TypeKind::JoinHandle: {
+        const auto& jh = pool.joinHandleInfo(id);
+        return !pool.isView(jh.ret) && isSendImpl(pool, jh.ret, active)
+            && (jh.err == kErrorType || isSendImpl(pool, jh.err, active));
+    }
+    case TypeKind::ArcBox: {
+        const TypeId inner = pool.arcBoxInfo(id).inner;
+        return !pool.isView(inner) && isSendImpl(pool, inner, active) && pool.isShare(inner);
+    }
+    case TypeKind::WeakBox: {
+        const TypeId inner = pool.weakBoxInfo(id).inner;
+        return !pool.isView(inner) && isSendImpl(pool, inner, active) && pool.isShare(inner);
+    }
     case TypeKind::Distinct:
         return isSendImpl(pool, pool.distinctInfo(id).underlying, active);
     case TypeKind::Struct: {
@@ -675,6 +694,16 @@ bool isShareImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::WeakLock: {
         const TypeId inner = pool.weakLockInfo(id).inner;
         return !pool.isView(inner) && pool.isSend(inner);
+    }
+    case TypeKind::JoinHandle:
+        return true;
+    case TypeKind::ArcBox: {
+        const TypeId inner = pool.arcBoxInfo(id).inner;
+        return !pool.isView(inner) && pool.isSend(inner) && isShareImpl(pool, inner, active);
+    }
+    case TypeKind::WeakBox: {
+        const TypeId inner = pool.weakBoxInfo(id).inner;
+        return !pool.isView(inner) && pool.isSend(inner) && isShareImpl(pool, inner, active);
     }
     case TypeKind::ViewSlice: {
         const auto& vs = pool.viewSliceInfo(id);
@@ -1231,6 +1260,9 @@ TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& acti
     case TypeKind::CStr:
         return TypeLayout{sizeof(const char*), alignof(const char*), false, true};
     case TypeKind::CPtr:
+    case TypeKind::JoinHandle:
+    case TypeKind::ArcBox:
+    case TypeKind::WeakBox:
         return TypeLayout{sizeof(void*), alignof(void*), false, true};
     case TypeKind::Id:
         return TypeLayout{8, 4, false, true};
@@ -1911,6 +1943,9 @@ bool TypePool::isPlain(TypeId id) const
     case TypeKind::WeakLock:
     case TypeKind::ScopeHandle:
     case TypeKind::Task:
+    case TypeKind::JoinHandle:
+    case TypeKind::ArcBox:
+    case TypeKind::WeakBox:
     case TypeKind::String:
     case TypeKind::BumpArena:
     case TypeKind::TempStr:
@@ -2019,6 +2054,9 @@ bool TypePool::needsDrop(TypeId id) const
     switch (kindOf(id)) {
     case TypeKind::Table:
     case TypeKind::WeakLock:
+    case TypeKind::JoinHandle:
+    case TypeKind::ArcBox:
+    case TypeKind::WeakBox:
     case TypeKind::String:
     case TypeKind::BumpArena:
     case TypeKind::Vec:
@@ -2436,6 +2474,16 @@ uint64_t TypePool::abiHashOf(TypeId id, const StringPool& strings) const
             self(self, taskInfo(tid).ret);
             self(self, taskInfo(tid).err);
             break;
+        case TypeKind::JoinHandle:
+            self(self, joinHandleInfo(tid).ret);
+            self(self, joinHandleInfo(tid).err);
+            break;
+        case TypeKind::ArcBox:
+            self(self, arcBoxInfo(tid).inner);
+            break;
+        case TypeKind::WeakBox:
+            self(self, weakBoxInfo(tid).inner);
+            break;
         case TypeKind::CPtr: {
             const auto& cp = cPtrInfo(tid);
             mixByte(cp.isMut ? 1U : 0U);
@@ -2731,6 +2779,49 @@ TypeId TypePool::internTask(TypeId ret, TypeId err)
     return id;
 }
 
+TypeId TypePool::internJoinHandle(TypeId ret, TypeId err)
+{
+    for (TypeId tid : m_joinHandleTypes) {
+        const auto& jh = m_joinHandles[m_payload[tid]];
+        if (jh.ret == ret && jh.err == err) {
+            return tid;
+        }
+    }
+    const auto idx = static_cast<uint32_t>(m_joinHandles.size());
+    m_joinHandles.push_back(JoinHandleInfo{ret, err});
+    const TypeId id = pushType(TypeKind::JoinHandle, idx);
+    m_joinHandleTypes.push_back(id);
+    return id;
+}
+
+TypeId TypePool::internArcBox(TypeId inner)
+{
+    for (TypeId tid : m_arcBoxTypes) {
+        if (m_arcBoxes[m_payload[tid]].inner == inner) {
+            return tid;
+        }
+    }
+    const auto idx = static_cast<uint32_t>(m_arcBoxes.size());
+    m_arcBoxes.push_back(ArcBoxInfo{inner});
+    const TypeId id = pushType(TypeKind::ArcBox, idx);
+    m_arcBoxTypes.push_back(id);
+    return id;
+}
+
+TypeId TypePool::internWeakBox(TypeId inner)
+{
+    for (TypeId tid : m_weakBoxTypes) {
+        if (m_weakBoxes[m_payload[tid]].inner == inner) {
+            return tid;
+        }
+    }
+    const auto idx = static_cast<uint32_t>(m_weakBoxes.size());
+    m_weakBoxes.push_back(WeakBoxInfo{inner});
+    const TypeId id = pushType(TypeKind::WeakBox, idx);
+    m_weakBoxTypes.push_back(id);
+    return id;
+}
+
 TypeId TypePool::internCPtr(TypeId pointee, bool isMut)
 {
     for (TypeId tid : m_cPtrTypes) {
@@ -2912,6 +3003,24 @@ const TaskInfo& TypePool::taskInfo(TypeId id) const
 {
     assert(kindOf(id) == TypeKind::Task);
     return m_tasks[m_payload[id]];
+}
+
+const JoinHandleInfo& TypePool::joinHandleInfo(TypeId id) const
+{
+    assert(kindOf(id) == TypeKind::JoinHandle);
+    return m_joinHandles[m_payload[id]];
+}
+
+const ArcBoxInfo& TypePool::arcBoxInfo(TypeId id) const
+{
+    assert(kindOf(id) == TypeKind::ArcBox);
+    return m_arcBoxes[m_payload[id]];
+}
+
+const WeakBoxInfo& TypePool::weakBoxInfo(TypeId id) const
+{
+    assert(kindOf(id) == TypeKind::WeakBox);
+    return m_weakBoxes[m_payload[id]];
 }
 
 const CPtrInfo& TypePool::cPtrInfo(TypeId id) const
@@ -3131,6 +3240,18 @@ std::string TypePool::format(TypeId id, const StringPool& strings) const
         }
         return out;
     }
+    case TypeKind::JoinHandle: {
+        const auto& jh = joinHandleInfo(id);
+        std::string out = "JoinHandle[" + format(jh.ret, strings) + "]";
+        if (jh.err != kErrorType) {
+            out += " fails " + format(jh.err, strings);
+        }
+        return out;
+    }
+    case TypeKind::ArcBox:
+        return "ArcBox[" + format(arcBoxInfo(id).inner, strings) + "]";
+    case TypeKind::WeakBox:
+        return "WeakBox[" + format(weakBoxInfo(id).inner, strings) + "]";
     case TypeKind::CPtr: {
         const auto& cp = cPtrInfo(id);
         const std::string inner = (cp.pointee == kUnitType) ? "()" : format(cp.pointee, strings);

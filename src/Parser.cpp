@@ -1455,7 +1455,13 @@ private:
             --m_groupDepth;
             expect(TokenKind::RParen, "closing weak_section lock");
             const NodeId fastBlock = parseBlock();
-            expect(TokenKind::KwUpgrade, "after weak_section fast block");
+            if (check(TokenKind::Ident) && m_strings.view(m_tokens.syms[m_pos]) == "upgrade") {
+                advance();
+            } else {
+                errorHere("E_PARSE_EXPECTED",
+                          std::string("expected 'upgrade' after weak_section fast block, found ")
+                              + tokenKindName(peek()));
+            }
             expect(TokenKind::Pipe, "after 'upgrade'");
             expect(TokenKind::KwInout, "before upgrade binding");
             const SymId dataName = expectIdent("as upgrade binding");

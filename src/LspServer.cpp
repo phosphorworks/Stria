@@ -1105,15 +1105,26 @@ constexpr std::array<BuiltinMember, 2> kIoMethods = {{
     {"print", 3, "fn print(value)"},
 }};
 
-constexpr std::array<BuiltinMember, 7> kAtomicAllMethods = {{
+constexpr std::array<BuiltinMember, 16> kAtomicAllMethods = {{
     {"new", 2, "fn new(val: T) -> Atomic[T]"},
     {"load", 2, "fn load(in a: Atomic[T], ord: AtomicOrder) -> T"},
     {"store", 2, "fn store(in a: Atomic[T], val: T, ord: AtomicOrder)"},
     {"swap", 2, "fn swap(in a: Atomic[T], val: T, ord: AtomicOrder) -> T"},
     {"fetch_add", 2, "fn fetch_add(in a: Atomic[T], val: T, ord: AtomicOrder) -> T"},
     {"fetch_sub", 2, "fn fetch_sub(in a: Atomic[T], val: T, ord: AtomicOrder) -> T"},
+    {"fetch_and", 2, "fn fetch_and(in a: Atomic[T], val: T, ord: AtomicOrder) -> T"},
+    {"fetch_or", 2, "fn fetch_or(in a: Atomic[T], val: T, ord: AtomicOrder) -> T"},
+    {"fetch_xor", 2, "fn fetch_xor(in a: Atomic[T], val: T, ord: AtomicOrder) -> T"},
+    {"fetch_min", 2, "fn fetch_min(in a: Atomic[T], val: T, ord: AtomicOrder) -> T"},
+    {"fetch_max", 2, "fn fetch_max(in a: Atomic[T], val: T, ord: AtomicOrder) -> T"},
     {"compare_exchange", 2,
      "fn compare_exchange(in a: Atomic[T], expected: T, desired: T, succ: AtomicOrder, fail: AtomicOrder) -> bool"},
+    {"compare_exchange_weak", 2,
+     "fn compare_exchange_weak(in a: Atomic[T], expected: T, desired: T, succ: AtomicOrder, fail: AtomicOrder) -> "
+     "bool"},
+    {"fence", 2, "fn fence(ord: AtomicOrder)"},
+    {"compiler_fence", 2, "fn compiler_fence(ord: AtomicOrder)"},
+    {"spin_loop_hint", 2, "fn spin_loop_hint()"},
 }};
 
 constexpr std::array<BuiltinMember, 1> kWeakLockMethods = {{
@@ -1128,6 +1139,36 @@ constexpr std::array<BuiltinMember, 3> kScopeMethods = {{
 
 constexpr std::array<BuiltinMember, 1> kTaskMethods = {{
     {"join", 2, "fn join(move t: Task[T]) -> T"},
+}};
+
+constexpr std::array<BuiltinMember, 1> kThreadMethods = {{
+    {"spawn", 2, "fn spawn(body: own fn once() -> T) -> JoinHandle[T] needs Threads"},
+}};
+
+constexpr std::array<BuiltinMember, 2> kJoinHandleMethods = {{
+    {"join", 2, "fn join(move h: JoinHandle[T]) -> T"},
+    {"is_finished", 2, "fn is_finished(in h: JoinHandle[T]) -> bool"},
+}};
+
+constexpr std::array<BuiltinMember, 9> kArcBoxMethods = {{
+    {"new", 2, "fn new(val: T) -> ArcBox[T] needs Alloc"},
+    {"clone", 2, "fn clone(in a: ArcBox[T]) -> ArcBox[T]"},
+    {"downgrade", 2, "fn downgrade(in a: ArcBox[T]) -> WeakBox[T]"},
+    {"strong_count", 2, "fn strong_count(in a: ArcBox[T]) -> usize"},
+    {"weak_count", 2, "fn weak_count(in a: ArcBox[T]) -> usize"},
+    {"ptr_eq", 2, "fn ptr_eq(in a: ArcBox[T], in b: ArcBox[T]) -> bool"},
+    {"try_unwrap", 2, "fn try_unwrap(move a: ArcBox[T]) -> Option[T]"},
+    {"with_ref", 2, "fn with_ref(in a: ArcBox[T], f: fn(in T) -> R) -> R"},
+    {"with_mut", 2, "fn with_mut(inout a: ArcBox[T], f: fn mut(inout T) -> R) -> Option[R]"},
+}};
+
+constexpr std::array<BuiltinMember, 6> kWeakBoxMethods = {{
+    {"new", 2, "fn new() -> WeakBox[T]"},
+    {"clone", 2, "fn clone(in w: WeakBox[T]) -> WeakBox[T]"},
+    {"upgrade", 2, "fn upgrade(in w: WeakBox[T]) -> Option[ArcBox[T]]"},
+    {"strong_count", 2, "fn strong_count(in w: WeakBox[T]) -> usize"},
+    {"weak_count", 2, "fn weak_count(in w: WeakBox[T]) -> usize"},
+    {"ptr_eq", 2, "fn ptr_eq(in a: WeakBox[T], in b: WeakBox[T]) -> bool"},
 }};
 
 constexpr std::array<BuiltinMember, 3> kKernelMethods = {{
@@ -1292,6 +1333,18 @@ std::span<const BuiltinMember> builtinNamespaceMembers(std::string_view name)
     }
     if (name == "Task") {
         return kTaskMethods;
+    }
+    if (name == "Thread") {
+        return kThreadMethods;
+    }
+    if (name == "JoinHandle") {
+        return kJoinHandleMethods;
+    }
+    if (name == "ArcBox") {
+        return kArcBoxMethods;
+    }
+    if (name == "WeakBox") {
+        return kWeakBoxMethods;
     }
     if (name == "Kernel") {
         return kKernelMethods;
@@ -2430,7 +2483,8 @@ LexScopeResult scanLexicalScope(std::string_view content, uint32_t cursorOffset,
                 continue;
             }
 
-            if (k == TokenKind::KwUpgrade) {
+            if (k == TokenKind::Ident && scratchStrings.view(toks.syms[i]) == "upgrade" && i + 1U <= n
+                && toks.kinds[i + 1U] == TokenKind::Pipe) {
                 pendingBlockHeaderOffset = toks.offsets[i];
                 uint32_t cur = i + 1U;
                 pendingBlockLocals.clear();
@@ -4587,6 +4641,15 @@ private:
         case TypeKind::Task:
             addSpan(kTaskMethods);
             break;
+        case TypeKind::JoinHandle:
+            addSpan(kJoinHandleMethods);
+            break;
+        case TypeKind::ArcBox:
+            addSpan(kArcBoxMethods);
+            break;
+        case TypeKind::WeakBox:
+            addSpan(kWeakBoxMethods);
+            break;
         case TypeKind::ErrorTrace:
             addSpan(kErrorTraceMethods);
             break;
@@ -5777,12 +5840,13 @@ private:
 
             // 4. Built-in types, built-in functions, and canonical lexer keywords.
             static constexpr const char* kTypes[] = {
-                "bool",   "i8",     "i16",      "i32",    "i64",      "u8",         "u16",        "u32",
-                "u64",    "f32",    "f64",      "isize",  "usize",    "str",        "Str",        "CStr",
-                "Option", "Vec",    "Slice",    "String", "TempVec",  "TempStr",    "BumpArena",  "Table",
-                "Id",     "Atomic", "WeakLock", "CPtr",   "Scope",    "Task",       "ErrorTrace", "Sys",
-                "fmt",    "io",     "Kernel",   "target", "TargetOs", "TargetArch", "f32x2",      "f32x4",
-                "f64x2",  "i32x4",  "u32x4",    "u8x16",  "i8x16",    "i16x8",      "u16x8",
+                "bool",     "i8",         "i16",        "i32",    "i64",     "u8",      "u16",       "u32",
+                "u64",      "f32",        "f64",        "isize",  "usize",   "str",     "Str",       "CStr",
+                "Option",   "Vec",        "Slice",      "String", "TempVec", "TempStr", "BumpArena", "Table",
+                "Id",       "Atomic",     "WeakLock",   "CPtr",   "Scope",   "Task",    "Thread",    "JoinHandle",
+                "ArcBox",   "WeakBox",    "ErrorTrace", "Sys",    "fmt",     "io",      "Kernel",    "target",
+                "TargetOs", "TargetArch", "f32x2",      "f32x4",  "f64x2",   "i32x4",   "u32x4",     "u8x16",
+                "i8x16",    "i16x8",      "u16x8",
             };
             for (const char* t : kTypes) {
                 addItem(t, 25 /* TypeParameter */, "type");

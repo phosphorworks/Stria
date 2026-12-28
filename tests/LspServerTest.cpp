@@ -778,7 +778,7 @@ TEST(LspServerTest, KeywordsStaySynchronizedWithLexer)
 
     // Verify every keyword in `Stria::allKeywords()` appears in completions and lexes as a keyword.
     const auto keywords = Stria::allKeywords();
-    EXPECT_GE(keywords.size(), 60U);
+    EXPECT_GE(keywords.size(), 59U);
 
     Stria::SourceManager sm;
     Stria::StringPool strings;

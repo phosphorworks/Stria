@@ -105,6 +105,9 @@ pub const TK_TEMP_VEC: u8 = 54u8
 pub const TK_ID: u8 = 55u8
 pub const TK_I128: u8 = 56u8
 pub const TK_U128: u8 = 57u8
+pub const TK_JOIN_HANDLE: u8 = 58u8
+pub const TK_ARC_BOX: u8 = 59u8
+pub const TK_WEAK_BOX: u8 = 60u8
 
 // Struct layout kinds
 pub const LAYOUT_DEFAULT: u8 = 0u8
@@ -354,6 +357,12 @@ pub struct TaskInfo {
 }
 
 @flat
+pub struct JoinHandleInfo {
+    ret: u32,
+    err_ty: u32,
+}
+
+@flat
 pub struct CPtrInfo {
     pointee: u32,
     is_mut: bool,
@@ -414,6 +423,9 @@ pub struct TypePool {
     atomics: Vec[u32],
     weak_locks: Vec[u32],
     tasks: Vec[TaskInfo],
+    join_handles: Vec[JoinHandleInfo],
+    arc_boxes: Vec[u32],
+    weak_boxes: Vec[u32],
     c_ptrs: Vec[CPtrInfo],
     vecs: Vec[u32],
     temp_vecs: Vec[u32],
@@ -436,6 +448,9 @@ pub struct TypePool {
     atomic_types: Vec[u32],
     weak_lock_types: Vec[u32],
     task_types: Vec[u32],
+    join_handle_types: Vec[u32],
+    arc_box_types: Vec[u32],
+    weak_box_types: Vec[u32],
     c_ptr_types: Vec[u32],
     vec_types: Vec[u32],
     temp_vec_types: Vec[u32],
@@ -473,6 +488,9 @@ pub fn new() -> TypePool needs Alloc {
         atomics: Vec.[u32].new(),
         weak_locks: Vec.[u32].new(),
         tasks: Vec.[TaskInfo].new(),
+        join_handles: Vec.[JoinHandleInfo].new(),
+        arc_boxes: Vec.[u32].new(),
+        weak_boxes: Vec.[u32].new(),
         c_ptrs: Vec.[CPtrInfo].new(),
         vecs: Vec.[u32].new(),
         temp_vecs: Vec.[u32].new(),
@@ -494,6 +512,9 @@ pub fn new() -> TypePool needs Alloc {
         atomic_types: Vec.[u32].new(),
         weak_lock_types: Vec.[u32].new(),
         task_types: Vec.[u32].new(),
+        join_handle_types: Vec.[u32].new(),
+        arc_box_types: Vec.[u32].new(),
+        weak_box_types: Vec.[u32].new(),
         c_ptr_types: Vec.[u32].new(),
         vec_types: Vec.[u32].new(),
         temp_vec_types: Vec.[u32].new(),
@@ -1006,6 +1027,52 @@ pub fn intern_task(inout pool: TypePool, ret: u32, err_ty: u32) -> u32 needs All
     id
 }
 
+pub fn intern_join_handle(inout pool: TypePool, ret: u32, err_ty: u32) -> u32 needs Alloc {
+    let n = Vec.len(pool.join_handle_types)
+    for i in 0usize..n {
+        let tid = pool.join_handle_types[i]
+        let ji = pool.join_handles[usize.from(payload_of(pool, tid))]
+        if (ji.ret == ret) and (ji.err_ty == err_ty) {
+            return tid
+        }
+    }
+    let pidx = u32.trunc(Vec.len(pool.join_handles))
+    Vec.push(inout pool.join_handles, JoinHandleInfo.{ ret: ret, err_ty: err_ty })
+    let id = push_type(inout pool, TK_JOIN_HANDLE, pidx)
+    Vec.push(inout pool.join_handle_types, id)
+    id
+}
+
+pub fn intern_arc_box(inout pool: TypePool, inner: u32) -> u32 needs Alloc {
+    let n = Vec.len(pool.arc_box_types)
+    for i in 0usize..n {
+        let tid = pool.arc_box_types[i]
+        if pool.arc_boxes[usize.from(payload_of(pool, tid))] == inner {
+            return tid
+        }
+    }
+    let pidx = u32.trunc(Vec.len(pool.arc_boxes))
+    Vec.push(inout pool.arc_boxes, inner)
+    let id = push_type(inout pool, TK_ARC_BOX, pidx)
+    Vec.push(inout pool.arc_box_types, id)
+    id
+}
+
+pub fn intern_weak_box(inout pool: TypePool, inner: u32) -> u32 needs Alloc {
+    let n = Vec.len(pool.weak_box_types)
+    for i in 0usize..n {
+        let tid = pool.weak_box_types[i]
+        if pool.weak_boxes[usize.from(payload_of(pool, tid))] == inner {
+            return tid
+        }
+    }
+    let pidx = u32.trunc(Vec.len(pool.weak_boxes))
+    Vec.push(inout pool.weak_boxes, inner)
+    let id = push_type(inout pool, TK_WEAK_BOX, pidx)
+    Vec.push(inout pool.weak_box_types, id)
+    id
+}
+
 pub fn intern_c_ptr(inout pool: TypePool, pointee: u32, is_mut: bool) -> u32 needs Alloc {
     let n = Vec.len(pool.c_ptr_types)
     for i in 0usize..n {
@@ -1111,7 +1178,8 @@ fn is_plain_fast(in pool: TypePool, id: u32) -> u8 {
     }
     if (k == TK_TABLE) or (k == TK_ERROR_TRACE) or (k == TK_CSTR) or (k == TK_CAP_HANDLER) or
         (k == TK_FN_TYPE) or (k == TK_ATOMIC) or (k == TK_WEAK_LOCK) or (k == TK_SCOPE_HANDLE) or
-        (k == TK_TASK) or (k == TK_STRING) or (k == TK_BUMP_ARENA) or (k == TK_TEMP_STR) or
+        (k == TK_TASK) or (k == TK_JOIN_HANDLE) or (k == TK_ARC_BOX) or (k == TK_WEAK_BOX) or
+        (k == TK_STRING) or (k == TK_BUMP_ARENA) or (k == TK_TEMP_STR) or
         (k == TK_VEC) or (k == TK_TEMP_VEC) {
         return 1u8
     }
@@ -1498,7 +1566,8 @@ pub fn is_affine_cached(inout pool: TypePool, id: u32) -> bool needs Alloc {
 
 fn needs_drop_fast(in pool: TypePool, id: u32) -> u8 {
     let k = kind_of(pool, id)
-    if (k == TK_TABLE) or (k == TK_WEAK_LOCK) or (k == TK_STRING) or (k == TK_BUMP_ARENA) or (k == TK_VEC) {
+    if (k == TK_TABLE) or (k == TK_WEAK_LOCK) or (k == TK_JOIN_HANDLE) or (k == TK_ARC_BOX) or
+        (k == TK_WEAK_BOX) or (k == TK_STRING) or (k == TK_BUMP_ARENA) or (k == TK_VEC) {
         return 2u8
     }
     if k == TK_FN_TYPE {
@@ -1822,7 +1891,8 @@ fn is_send_fast(in pool: TypePool, id: u32) -> u8 {
         (k == TK_ID) or (k == TK_I128) or (k == TK_U128) {
         return 2u8
     }
-    if (k == TK_VEC) or (k == TK_WEAK_LOCK) or (k == TK_DISTINCT) or (k == TK_STRUCT) or
+    if (k == TK_VEC) or (k == TK_WEAK_LOCK) or (k == TK_JOIN_HANDLE) or (k == TK_ARC_BOX) or
+        (k == TK_WEAK_BOX) or (k == TK_DISTINCT) or (k == TK_STRUCT) or
         (k == TK_ENUM) or (k == TK_TABLE) or (k == TK_TABLE_ROW) or (k == TK_TUPLE) or
         (k == TK_ARRAY) or (k == TK_OPTION) or (k == TK_ERROR_UNION) {
         return 0u8
@@ -1838,6 +1908,20 @@ fn is_send_body(in pool: TypePool, id: u32, inout active: FixedTypeSet) -> bool 
     if k == TK_WEAK_LOCK {
         let inner = pool.weak_locks[usize.from(payload_of(pool, id))]
         return (!is_view(pool, inner)) and is_send_impl(pool, inner, inout active)
+    }
+    if k == TK_JOIN_HANDLE {
+        let ji = pool.join_handles[usize.from(payload_of(pool, id))]
+        let ret_ok = (!is_view(pool, ji.ret)) and is_send_impl(pool, ji.ret, inout active)
+        let err_ok = (ji.err_ty == TY_ERROR) or is_send_impl(pool, ji.err_ty, inout active)
+        return ret_ok and err_ok
+    }
+    if k == TK_ARC_BOX {
+        let inner = pool.arc_boxes[usize.from(payload_of(pool, id))]
+        return (!is_view(pool, inner)) and is_send_impl(pool, inner, inout active) and is_share(pool, inner)
+    }
+    if k == TK_WEAK_BOX {
+        let inner = pool.weak_boxes[usize.from(payload_of(pool, id))]
+        return (!is_view(pool, inner)) and is_send_impl(pool, inner, inout active) and is_share(pool, inner)
     }
     if k == TK_DISTINCT {
         return is_send_impl(pool, pool.distincts[usize.from(payload_of(pool, id))].underlying, inout active)
@@ -1969,13 +2053,15 @@ pub fn is_send_cached(inout pool: TypePool, id: u32) -> bool needs Alloc {
 fn is_share_fast(in pool: TypePool, id: u32) -> u8 {
     let k = kind_of(pool, id)
     if (k <= TK_I64_BE) or (k == TK_BIT_UINT) or (k == TK_SIMD_VEC) or (k == TK_ATOMIC) or
-        (k == TK_STRING) or (k == TK_ID) or (k == TK_I128) or (k == TK_U128) {
+        (k == TK_STRING) or (k == TK_ID) or (k == TK_I128) or (k == TK_U128) or
+        (k == TK_JOIN_HANDLE) {
         return 2u8
     }
     if k == TK_FN_TYPE {
         return if pool.fn_types[usize.from(payload_of(pool, id))].kind == CLOSURE_PAR_FN { 2u8 } else { 1u8 }
     }
-    if (k == TK_VEC) or (k == TK_WEAK_LOCK) or (k == TK_VIEW_SLICE) or (k == TK_DISTINCT) or
+    if (k == TK_VEC) or (k == TK_WEAK_LOCK) or (k == TK_ARC_BOX) or (k == TK_WEAK_BOX) or
+        (k == TK_VIEW_SLICE) or (k == TK_DISTINCT) or
         (k == TK_STRUCT) or (k == TK_ENUM) or (k == TK_TABLE) or (k == TK_TABLE_ROW) or
         (k == TK_TUPLE) or (k == TK_ARRAY) or (k == TK_OPTION) or (k == TK_ERROR_UNION) {
         return 0u8
@@ -1991,6 +2077,14 @@ fn is_share_body(in pool: TypePool, id: u32, inout active: FixedTypeSet) -> bool
     if k == TK_WEAK_LOCK {
         let inner = pool.weak_locks[usize.from(payload_of(pool, id))]
         return (!is_view(pool, inner)) and is_send(pool, inner)
+    }
+    if k == TK_ARC_BOX {
+        let inner = pool.arc_boxes[usize.from(payload_of(pool, id))]
+        return (!is_view(pool, inner)) and is_send(pool, inner) and is_share_impl(pool, inner, inout active)
+    }
+    if k == TK_WEAK_BOX {
+        let inner = pool.weak_boxes[usize.from(payload_of(pool, id))]
+        return (!is_view(pool, inner)) and is_send(pool, inner) and is_share_impl(pool, inner, inout active)
     }
     if k == TK_VIEW_SLICE {
         let vs = pool.view_slices[usize.from(payload_of(pool, id))]
@@ -2664,7 +2758,9 @@ fn layout_primitive_fast(in pool: TypePool, id: u32, k: u8, ptr_size: u64) -> Op
     }
     let ptr_sz = effective_ptr_size(ptr_size)
     let ptr_al = ptr_sz
-    if (k == TK_ISIZE) or (k == TK_USIZE) or (k == TK_CSTR) or (k == TK_CPTR) {
+    if (k == TK_ISIZE) or (k == TK_USIZE) or (k == TK_CSTR) or (k == TK_CPTR) or
+        (k == TK_WEAK_LOCK) or (k == TK_TASK) or (k == TK_SCOPE_HANDLE) or
+        (k == TK_JOIN_HANDLE) or (k == TK_ARC_BOX) or (k == TK_WEAK_BOX) {
         return Option.[TypeLayout].Some(TypeLayout.{ size: ptr_sz, align: ptr_al, has_padding: false, valid: true })
     }
     if (k == TK_U64_LE) or (k == TK_U64_BE) or (k == TK_I64_LE) or (k == TK_I64_BE) {
@@ -3428,6 +3524,13 @@ fn abi_hash_type_rec(
     } else if k == TK_TASK {
         abi_hash_type_rec(pool, pool.tasks[p].ret, strings, inout h, inout active)
         abi_hash_type_rec(pool, pool.tasks[p].err_ty, strings, inout h, inout active)
+    } else if k == TK_JOIN_HANDLE {
+        abi_hash_type_rec(pool, pool.join_handles[p].ret, strings, inout h, inout active)
+        abi_hash_type_rec(pool, pool.join_handles[p].err_ty, strings, inout h, inout active)
+    } else if k == TK_ARC_BOX {
+        abi_hash_type_rec(pool, pool.arc_boxes[p], strings, inout h, inout active)
+    } else if k == TK_WEAK_BOX {
+        abi_hash_type_rec(pool, pool.weak_boxes[p], strings, inout h, inout active)
     } else if k == TK_CPTR {
         let cp = pool.c_ptrs[p]
         abi_mix_byte(inout h, if cp.is_mut { 1u8 } else { 0u8 })
@@ -3650,6 +3753,30 @@ fn format_type_rec(in pool: TypePool, id: u32, in strings: intern.StringInterner
         let ti = pool.tasks[usize.from(payload_of(pool, id))]
         var out = String.from_str("Task[")
         let es = format_type_rec(pool, ti.ret, strings, depth + 1u32)
+        String.push_str(inout out, String.as_str(es))
+        String.push_str(inout out, "]")
+        return out
+    }
+    if k == TK_JOIN_HANDLE {
+        let ji = pool.join_handles[usize.from(payload_of(pool, id))]
+        var out = String.from_str("JoinHandle[")
+        let es = format_type_rec(pool, ji.ret, strings, depth + 1u32)
+        String.push_str(inout out, String.as_str(es))
+        String.push_str(inout out, "]")
+        return out
+    }
+    if k == TK_ARC_BOX {
+        let inner = pool.arc_boxes[usize.from(payload_of(pool, id))]
+        var out = String.from_str("ArcBox[")
+        let es = format_type_rec(pool, inner, strings, depth + 1u32)
+        String.push_str(inout out, String.as_str(es))
+        String.push_str(inout out, "]")
+        return out
+    }
+    if k == TK_WEAK_BOX {
+        let inner = pool.weak_boxes[usize.from(payload_of(pool, id))]
+        var out = String.from_str("WeakBox[")
+        let es = format_type_rec(pool, inner, strings, depth + 1u32)
         String.push_str(inout out, String.as_str(es))
         String.push_str(inout out, "]")
         return out

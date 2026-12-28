@@ -1281,6 +1281,16 @@ private:
                             }
                         }
                     }
+                } else if (tk == TargetKind::ThreadSpawn) {
+                    recordDirect(kCapThreads, "Thread.spawn", sp);
+                    if (target < m_sema.threadSpawns.size()) {
+                        const auto& ts = m_sema.threadSpawns[target];
+                        if (m_sema.types.kindOf(ts.fnType) == TypeKind::FnType) {
+                            for (CapId cid : m_sema.types.fnTypeInfo(ts.fnType).needsCaps) {
+                                recordDirect(cid, "Thread.spawn callback", sp);
+                            }
+                        }
+                    }
                 } else if (tk == TargetKind::ClosureCall) {
                     const TypeId fty = target;
                     if (m_sema.types.kindOf(fty) == TypeKind::FnType) {

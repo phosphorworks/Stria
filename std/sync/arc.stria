@@ -1,0 +1,283 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sync/arc
+
+// Thread-safe atomic reference-counted smart pointers Arc[T] and Weak[T].
+// Backed by compiler-managed ArcBox[T] and WeakBox[T] with Release/Acquire fences
+// and automatic leak-free reclamation tracked by Alloc.
+
+import std/mem as mem
+
+pub struct Arc[T: Send + Share] {
+    inner: ArcBox[T],
+}
+
+pub struct Weak[T: Send + Share] {
+    inner: WeakBox[T],
+}
+
+impl[T: Send + Share] Arc[T] {
+    // Allocates a new Arc control block owning val with strong count 1 and weak count 0.
+    pub fn new(move val: T) -> Self needs Alloc {
+        Self.{ inner: ArcBox.[T].new(move val) }
+    }
+
+    // Increments the strong reference count and returns a new Arc sharing the same value.
+    pub fn clone(in a: Self) -> Self {
+        Self.{ inner: ArcBox.clone(in a.inner) }
+    }
+
+    // Explicit alias for clone to highlight reference-count increments at call sites.
+    pub fn clone_ref(in a: Self) -> Self {
+        Self.{ inner: ArcBox.clone(in a.inner) }
+    }
+
+    // Consumes a and decrements its strong count immediately, dropping the value when it reaches 0.
+    pub fn release(move a: Self) {
+        let _ = move a
+    }
+
+    // Creates a non-owning Weak reference pointing to the same control block.
+    pub fn downgrade(in a: Self) -> Weak[T] {
+        Weak.[T].{ inner: ArcBox.downgrade(in a.inner) }
+    }
+
+    // Returns the number of live strong Arc handles sharing this allocation.
+    pub fn strong_count(in a: Self) -> usize {
+        ArcBox.strong_count(in a.inner)
+    }
+
+    // Returns the number of live Weak handles sharing this allocation.
+    pub fn weak_count(in a: Self) -> usize {
+        ArcBox.weak_count(in a.inner)
+    }
+
+    // Returns true when a and b point to the same underlying control block.
+    pub fn ptr_eq(in a: Self, in b: Self) -> bool {
+        ArcBox.ptr_eq(in a.inner, in b.inner)
+    }
+
+    // Consumes a and returns Some(T) when it is the sole strong reference, otherwise None.
+    pub fn try_unwrap(move a: Self) -> Option[T] {
+        let Self { inner } = move a
+        ArcBox.try_unwrap(move inner)
+    }
+
+    // Runs f with a shared immutable borrow of the inner value and returns its result.
+    pub fn with_ref[R](in a: Self, f: fn(in T) -> R) -> R {
+        ArcBox.with_ref(in a.inner, f)
+    }
+
+    // Runs an allocating closure f with a shared immutable borrow of the inner value.
+    pub fn with_ref_alloc[R](in a: Self, f: fn(in T) -> R needs Alloc) -> R needs Alloc {
+        ArcBox.with_ref(in a.inner, f)
+    }
+
+    // Runs f with mutable access when a is uniquely owned (strong_count == 1 and weak_count == 0).
+    pub fn get_mut[R](inout a: Self, f: fn mut(inout T) -> R) -> Option[R] {
+        ArcBox.with_mut(inout a.inner, f)
+    }
+
+    // Runs an allocating closure f with mutable access when a is uniquely owned.
+    pub fn get_mut_alloc[R](inout a: Self, f: fn mut(inout T) -> R needs Alloc) -> Option[R] needs Alloc {
+        ArcBox.with_mut(inout a.inner, f)
+    }
+}
+
+impl[T: Plain + Send + Share] Arc[T] {
+    // Copies and returns the Plain value inside a.
+    pub fn get(in a: Self) -> T {
+        ArcBox.with_ref(in a.inner, |in v| v)
+    }
+}
+
+impl[T: Send + Share] Weak[T] {
+    // Constructs an empty Weak handle whose upgrade always returns None.
+    pub fn new() -> Self {
+        Self.{ inner: WeakBox.[T].new() }
+    }
+
+    // Increments the weak reference count and returns a new Weak handle.
+    pub fn clone(in w: Self) -> Self {
+        Self.{ inner: WeakBox.clone(in w.inner) }
+    }
+
+    // Explicit alias for clone to highlight weak reference-count increments at call sites.
+    pub fn clone_ref(in w: Self) -> Self {
+        Self.{ inner: WeakBox.clone(in w.inner) }
+    }
+
+    // Consumes w and decrements its weak count immediately.
+    pub fn release(move w: Self) {
+        let _ = move w
+    }
+
+    // Attempts to upgrade w to a strong Arc handle, returning None after the value is dropped.
+    pub fn upgrade(in w: Self) -> Option[Arc[T]] {
+        match WeakBox.upgrade(in w.inner) {
+            .Some(box_val) => Option.[Arc[T]].Some(Arc.[T].{ inner: move box_val }),
+            .None => Option.[Arc[T]].None,
+        }
+    }
+
+    // Returns the number of live strong references for this control block, or 0 if empty or dropped.
+    pub fn strong_count(in w: Self) -> usize {
+        WeakBox.strong_count(in w.inner)
+    }
+
+    // Returns the number of live weak references for this control block, or 0 if empty or dropped.
+    pub fn weak_count(in w: Self) -> usize {
+        WeakBox.weak_count(in w.inner)
+    }
+
+    // Returns true when a and b point to the same control block (or are both empty).
+    pub fn ptr_eq(in a: Self, in b: Self) -> bool {
+        WeakBox.ptr_eq(in a.inner, in b.inner)
+    }
+}
+
+fn verify_arc_lifecycle_alloc() needs Alloc {
+    var a = Arc.[i64].new(42i64)
+    assert(Arc.strong_count(in a) == 1usize)
+    assert(Arc.weak_count(in a) == 0usize)
+    assert(Arc.get(in a) == 42i64)
+
+    // Unique Arc permits get_mut.
+    let m1 = Arc.get_mut.[i64](inout a, |inout v| {
+        v = v + 8i64
+        v
+    })
+    match m1 {
+        .Some(v) => assert(v == 50i64),
+        .None => assert(false),
+    }
+    assert(Arc.get(in a) == 50i64)
+
+    // Live weak reference blocks get_mut until dropped.
+    let w1 = Arc.downgrade(in a)
+    assert(Arc.strong_count(in a) == 1usize)
+    assert(Arc.weak_count(in a) == 1usize)
+    assert(Weak.strong_count(in w1) == 1usize)
+    assert(Weak.weak_count(in w1) == 1usize)
+    let m2 = Arc.get_mut.[i64](inout a, |inout v| {
+        v = 99i64
+        v
+    })
+    match m2 {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // Cloned Arc shares pointer identity and prevents try_unwrap.
+    let a2 = Arc.clone_ref(in a)
+    assert(Arc.ptr_eq(in a, in a2))
+    assert(Arc.strong_count(in a) == 2usize)
+    let fail_unwrap = Arc.try_unwrap(move a2)
+    match fail_unwrap {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    assert(Arc.strong_count(in a) == 1usize)
+
+    // Upgrade succeeds while strong_count > 0.
+    match Weak.upgrade(in w1) {
+        .Some(up) => {
+            assert(Arc.ptr_eq(in a, in up))
+            assert(Arc.strong_count(in a) == 2usize)
+            Arc.release(move up)
+        }
+        .None => assert(false),
+    }
+    assert(Arc.strong_count(in a) == 1usize)
+
+    // Sole strong Arc succeeds on try_unwrap even when a Weak exists.
+    match Arc.try_unwrap(move a) {
+        .Some(v) => assert(v == 50i64),
+        .None => assert(false),
+    }
+    assert(Weak.strong_count(in w1) == 0usize)
+    match Weak.upgrade(in w1) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    Weak.release(move w1)
+
+    // Empty Weak never upgrades and matches another empty Weak.
+    let ew1 = Weak.[i64].new()
+    let ew2 = Weak.clone(in ew1)
+    assert(Weak.ptr_eq(in ew1, in ew2))
+    assert(Weak.strong_count(in ew1) == 0usize)
+    match Weak.upgrade(in ew1) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // Drop of non-Plain payload frees inner Vec cleanly.
+    var xs = Vec.[i32].new()
+    Vec.push(inout xs, 10)
+    Vec.push(inout xs, 20)
+    let av = Arc.[Vec[i32]].new(move xs)
+    let total = Arc.with_ref.[i32](in av, |in v| v[0usize] + v[1usize])
+    assert(total == 30)
+    Arc.release(move av)
+}
+
+test "arc and weak lifecycle refcounts try_unwrap get_mut and zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(65536usize, 512usize)
+    with Alloc = ta {
+        verify_arc_lifecycle_alloc()
+    }
+    assert(!mem.TestingAllocator.has_leaks(in ta))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+}
+
+test "arc concurrent clone downgrade upgrade and release across threads" {
+    let shared = Arc.[Atomic[u64]].new(Atomic.new(0u64))
+    let weak_root = Arc.downgrade(in shared)
+    var handles = Vec.[JoinHandle[u64]].new()
+    for _ in 0..4 {
+        let c = Arc.clone(in shared)
+        let w = Weak.clone(in weak_root)
+        let h = Thread.spawn(own || -> u64 {
+            var local_sum: u64 = 0u64
+            for _ in 0..100 {
+                let c2 = Arc.clone_ref(in c)
+                let _ = Arc.with_ref.[u64](in c2, |in a| Atomic.fetch_add(in a, 1u64, .relaxed))
+                Arc.release(move c2)
+                match Weak.upgrade(in w) {
+                    .Some(up) => {
+                        local_sum = local_sum + 1u64
+                        Arc.release(move up)
+                    }
+                    .None => assert(false),
+                }
+            }
+            local_sum
+        })
+        Vec.push(inout handles, move h)
+    }
+    var upgraded_total: u64 = 0u64
+    loop {
+        match Vec.pop(inout handles) {
+            .Some(h) => {
+                upgraded_total = upgraded_total + JoinHandle.join(move h)
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    assert(upgraded_total == 400u64)
+    assert(Arc.strong_count(in shared) == 1usize)
+    assert(Arc.weak_count(in shared) == 1usize)
+    let final_val = Arc.with_ref.[u64](in shared, |in a| Atomic.load(in a, .acquire))
+    assert(final_val == 400u64)
+    Arc.release(move shared)
+    assert(Weak.strong_count(in weak_root) == 0usize)
+    match Weak.upgrade(in weak_root) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+}

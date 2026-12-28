@@ -289,16 +289,51 @@ pub fn emit_lambda_prologue_and_params(
         }
     }
 
-    // Bind captured outer locals as pointer slots pointing into caller's stack frame.
+    // Bind captured outer locals. OwnFnOnce copies or moves values from the heap env into stack slots.
+    // Borrowed closures bind pointer slots pointing into the caller's stack frame.
     let cap_lids = captures.collect_lambda_capture_locals(pool, sr, lam_id)
-    for ci in 0usize..Vec.len(cap_lids) {
-        let clid = cap_lids[ci]
-        let pslot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
-        em.local_slots[usize.from(clid)] = pslot
-        em.local_is_ptr[usize.from(clid)] = 1u8
-        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, env_ptr_slot)
-        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RAX, i32.trunc(ci * 8usize))
-        x86_64.mov_mr64(inout em.cb, x86_64.RBP, pslot, x86_64.RCX)
+    let fty_p = usize.from(types.payload_of(sr.types, sr.lambdas[lam_id].fn_type))
+    let is_own_once = (types.kind_of(sr.types, sr.lambdas[lam_id].fn_type) == types.TK_FN_TYPE) and
+        (sr.types.fn_types[fty_p].kind == types.CLOSURE_OWN_FN_ONCE)
+    if is_own_once {
+        for ci in 0usize..Vec.len(cap_lids) {
+            let clid = cap_lids[ci]
+            let cty = emit_native_model.unwrap_distinct(sr.types, sema.local_at(sr, usize.from(clid)).ty)
+            let csz = emit_native_model.type_size(sr.types, cty)
+            let coff = emit_native_model.own_lambda_capture_offset(sr, cap_lids, ci)
+            let lslot = emit_native_model.ensure_local_slot(inout em, sr, clid)
+            em.local_is_ptr[usize.from(clid)] = 0u8
+            x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, env_ptr_slot)
+            if coff > 0u64 {
+                x86_64.add_ri64(inout em.cb, x86_64.RSI, i32.trunc(coff))
+            }
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, lslot)
+            emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, csz)
+            if types.needs_drop(sr.types, cty) {
+                Vec.push(
+                    inout em.cleanups,
+                    emit_native_model.CleanupItem.{
+                        kind: emit_native_model.CLEANUP_DROP,
+                        expr_node: ast.INVALID_NODE,
+                        local_id: clid,
+                        ty: cty,
+                        saved_r15_slot: 0,
+                        saved_arena_slot: 0,
+                        saved_mark_slot: 0,
+                    },
+                )
+            }
+        }
+    } else {
+        for ci in 0usize..Vec.len(cap_lids) {
+            let clid = cap_lids[ci]
+            let pslot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            em.local_slots[usize.from(clid)] = pslot
+            em.local_is_ptr[usize.from(clid)] = 1u8
+            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, env_ptr_slot)
+            x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RAX, i32.trunc(ci * 8usize))
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, pslot, x86_64.RCX)
+        }
     }
     frame_patch_off
 }

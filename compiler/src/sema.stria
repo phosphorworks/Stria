@@ -186,6 +186,24 @@ pub const TGT_OPTION_TAKE: u8 = sema_model.TGT_OPTION_TAKE
 pub const TGT_OPTION_REPLACE: u8 = sema_model.TGT_OPTION_REPLACE
 pub const TGT_MEM_SWAP: u8 = sema_model.TGT_MEM_SWAP
 pub const TGT_MEM_REPLACE: u8 = sema_model.TGT_MEM_REPLACE
+pub const TGT_THREAD_SPAWN: u8 = sema_model.TGT_THREAD_SPAWN
+pub const TGT_JOIN_HANDLE_JOIN: u8 = sema_model.TGT_JOIN_HANDLE_JOIN
+pub const TGT_JOIN_HANDLE_IS_FINISHED: u8 = sema_model.TGT_JOIN_HANDLE_IS_FINISHED
+pub const TGT_ARC_BOX_NEW: u8 = sema_model.TGT_ARC_BOX_NEW
+pub const TGT_ARC_BOX_CLONE: u8 = sema_model.TGT_ARC_BOX_CLONE
+pub const TGT_ARC_BOX_DOWNGRADE: u8 = sema_model.TGT_ARC_BOX_DOWNGRADE
+pub const TGT_ARC_BOX_STRONG_COUNT: u8 = sema_model.TGT_ARC_BOX_STRONG_COUNT
+pub const TGT_ARC_BOX_WEAK_COUNT: u8 = sema_model.TGT_ARC_BOX_WEAK_COUNT
+pub const TGT_ARC_BOX_PTR_EQ: u8 = sema_model.TGT_ARC_BOX_PTR_EQ
+pub const TGT_ARC_BOX_TRY_UNWRAP: u8 = sema_model.TGT_ARC_BOX_TRY_UNWRAP
+pub const TGT_ARC_BOX_WITH_REF: u8 = sema_model.TGT_ARC_BOX_WITH_REF
+pub const TGT_ARC_BOX_WITH_MUT: u8 = sema_model.TGT_ARC_BOX_WITH_MUT
+pub const TGT_WEAK_BOX_NEW: u8 = sema_model.TGT_WEAK_BOX_NEW
+pub const TGT_WEAK_BOX_CLONE: u8 = sema_model.TGT_WEAK_BOX_CLONE
+pub const TGT_WEAK_BOX_UPGRADE: u8 = sema_model.TGT_WEAK_BOX_UPGRADE
+pub const TGT_WEAK_BOX_STRONG_COUNT: u8 = sema_model.TGT_WEAK_BOX_STRONG_COUNT
+pub const TGT_WEAK_BOX_WEAK_COUNT: u8 = sema_model.TGT_WEAK_BOX_WEAK_COUNT
+pub const TGT_WEAK_BOX_PTR_EQ: u8 = sema_model.TGT_WEAK_BOX_PTR_EQ
 pub const KPARAM_GLOBAL_ID_VEC3: u8 = sema_model.KPARAM_GLOBAL_ID_VEC3
 pub const KPARAM_GLOBAL_ID_U32: u8 = sema_model.KPARAM_GLOBAL_ID_U32
 pub const KPARAM_PUSH_CONSTANT: u8 = sema_model.KPARAM_PUSH_CONSTANT
@@ -979,7 +997,7 @@ fn check_stmt(
         sema_ownership.set_local_alloc_origin_depth(inout ck, data_lid, lock_alloc_depth)
         let _ = check_block(inout ck, pool, prog, upg_blk, types.TY_UNIT, inout strings, inout diags)
         sema_ownership.pop_scope(inout ck, true, strings, inout diags)
-        sema_model.set_node_ty(inout ck, stmt, types.TY_UNIT)
+        sema_model.set_node(inout ck, stmt, types.TY_UNIT, sema_model.TGT_LOCAL, data_lid)
         return types.TY_UNIT
     }
 
@@ -2092,7 +2110,18 @@ fn check_expr(
 
     if nk == ast.NODE_STRUCT_LIT_EXPR {
         let target = pool.c[usize.from(expr)]
-        let sty = sema_decls.resolve_type_target_expr(inout ck, pool, prog, target, inout strings, inout diags)
+        var sty = types.TY_ERROR
+        if (target != ast.INVALID_NODE) and (pool.kinds[usize.from(target)] == ast.NODE_IDENT_EXPR) {
+            let tname = intern.get(strings, pool.names[usize.from(target)])
+            if tname == "Clock" {
+                sty = ck.out[0usize].caps[usize.from(sema_model.CAP_CLOCK)].handler_type
+            } else if tname == "Rng" {
+                sty = ck.out[0usize].caps[usize.from(sema_model.CAP_RNG)].handler_type
+            }
+        }
+        if sty == types.TY_ERROR {
+            sty = sema_decls.resolve_type_target_expr(inout ck, pool, prog, target, inout strings, inout diags)
+        }
         let is_zeroed = (pool.flags[usize.from(expr)] & ast.FLAG_ZEROED) != 0u32
         let is_ = pool.a[usize.from(expr)]
         let ic = pool.b[usize.from(expr)]
@@ -2104,7 +2133,15 @@ fn check_expr(
             for i in 0u32..ic {
                 let fi = sema_model.list_item(pool, is_, i)
                 if fi != ast.INVALID_NODE {
-                    let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(fi)], types.TY_ERROR, inout strings, inout diags)
+                    let vnode = pool.a[usize.from(fi)]
+                    let vty = check_expr(inout ck, pool, prog, vnode, types.TY_ERROR, inout strings, inout diags)
+                    if (vnode != ast.INVALID_NODE) and (usize.from(vnode) < Vec.len(ck.out[0usize].node_target_kinds)) {
+                        let vtk = ck.out[0usize].node_target_kinds[usize.from(vnode)]
+                        if (vtk == sema_model.TGT_FN_VALUE) or (vtk == sema_model.TGT_FN) {
+                            let vfidx = ck.out[0usize].node_targets[usize.from(vnode)]
+                            sema_model.set_node(inout ck, fi, vty, sema_model.TGT_FN_VALUE, vfidx)
+                        }
+                    }
                 }
             }
             sema_model.set_node(inout ck, expr, sty, sema_model.TGT_CAP_HANDLER_LIT, cid)
@@ -2307,6 +2344,35 @@ fn check_expr(
                     return types.TY_ERROR
                 }
                 let tid = types.intern_atomic(inout ck.out[0usize].types, elem)
+                sema_model.set_node(inout ck, expr, tid, sema_model.TGT_TYPE_NAME, tid)
+                return tid
+            }
+            if (bname == "WeakLock") and (gcount == 1u32) {
+                let inner = sema_decls.resolve_type(inout ck, pool, prog, sema_model.list_item(pool, gstart, 0u32), inout strings, inout diags)
+                let tid = types.intern_weak_lock(inout ck.out[0usize].types, inner)
+                sema_model.set_node(inout ck, expr, tid, sema_model.TGT_TYPE_NAME, tid)
+                return tid
+            }
+            if (bname == "JoinHandle") and (gcount == 1u32) {
+                let inner = sema_decls.resolve_type(inout ck, pool, prog, sema_model.list_item(pool, gstart, 0u32), inout strings, inout diags)
+                if (inner != types.TY_ERROR) and (types.is_view(ck.out[0usize].types, inner) or types.is_linear(ck.out[0usize].types, inner) or (!types.is_send(ck.out[0usize].types, inner))) {
+                    diag.error(inout diags, "E_SEMA_NOT_SEND", sp, "'JoinHandle[T]' requires a non-view, non-linear Send return type")
+                }
+                let tid = types.intern_join_handle(inout ck.out[0usize].types, inner, types.TY_ERROR)
+                sema_model.set_node(inout ck, expr, tid, sema_model.TGT_TYPE_NAME, tid)
+                return tid
+            }
+            if ((bname == "ArcBox") or (bname == "WeakBox")) and (gcount == 1u32) {
+                let is_arc_box = bname == "ArcBox"
+                let inner = sema_decls.resolve_type(inout ck, pool, prog, sema_model.list_item(pool, gstart, 0u32), inout strings, inout diags)
+                if (inner != types.TY_ERROR) and (types.is_view(ck.out[0usize].types, inner) or types.is_linear(ck.out[0usize].types, inner) or (!types.is_send(ck.out[0usize].types, inner)) or (!types.is_share(ck.out[0usize].types, inner))) {
+                    diag.error(inout diags, "E_SEMA_NOT_SEND", sp, "'ArcBox[T]'/'WeakBox[T]' requires a non-view, non-linear Send + Share type")
+                }
+                let tid = if is_arc_box {
+                    types.intern_arc_box(inout ck.out[0usize].types, inner)
+                } else {
+                    types.intern_weak_box(inout ck.out[0usize].types, inner)
+                }
                 sema_model.set_node(inout ck, expr, tid, sema_model.TGT_TYPE_NAME, tid)
                 return tid
             }
@@ -2704,6 +2770,11 @@ fn check_lambda_expr(
     inout diags: diag.DiagBag,
 ) -> u32 needs Alloc {
     let lf = pool.flags[usize.from(expr)]
+    let allow_own_here = ck.allow_direct_own_lambda
+    ck.allow_direct_own_lambda = false
+    if ((lf & ast.FLAG_OWN) != 0u32) and (!allow_own_here) {
+        diag.error(inout diags, "E_SEMA_UNSUPPORTED", ast.span_of(pool, expr), "'own' closures are only supported directly inside 'Thread.spawn'")
+    }
     if ((lf & ast.FLAG_PAR) != 0u32) and (Vec.len(ck.alloc_scope_depths) > 0usize) {
         diag.error(inout diags, "E_SEMA_ALLOC_CONCURRENT", ast.span_of(pool, expr), "'par' closures are forbidden inside a 'with Alloc' block")
     }
@@ -2870,7 +2941,11 @@ fn check_lambda_expr(
             types.CLOSURE_PAR_FN
         }
     } else if (lf & ast.FLAG_OWN) != 0u32 {
-        types.CLOSURE_OWN_FN
+        if allow_own_here {
+            types.CLOSURE_OWN_FN_ONCE
+        } else {
+            types.CLOSURE_OWN_FN
+        }
     } else if has_hint_fn {
         ck.out[0usize].types.fn_types[hint_fn_p].kind
     } else {
@@ -4325,8 +4400,24 @@ fn check_call_expr(
                 let ae = pool.a[usize.from(sema_model.list_item(pool, arg_start, 0u32))]
                 let at = check_expr(inout ck, pool, prog, ae, elem, inout strings, inout diags)
                 sema_model.check_assignable(ck, elem, at, ast.span_of(pool, ae), "'Atomic.new' initial value", strings, inout diags)
+                ck.out[0usize].uses_atomics = true
                 sema_model.set_node(inout ck, expr, gty, sema_model.TGT_ATOMIC_OP, gty)
                 return gty
+            }
+            if (gk == types.TK_WEAK_LOCK) and (mname == "new") and (arg_count == 1u32) {
+                let inner = ck.out[0usize].types.weak_locks[usize.from(types.payload_of(ck.out[0usize].types, gty))]
+                let ae = pool.a[usize.from(sema_model.list_item(pool, arg_start, 0u32))]
+                let at = check_expr(inout ck, pool, prog, ae, inner, inout strings, inout diags)
+                sema_model.check_assignable(ck, inner, at, ast.span_of(pool, ae), "'WeakLock.new' initial value", strings, inout diags)
+                sema_ownership.consume_value_if_affine(inout ck, pool, ae, strings, inout diags)
+                sema_model.set_node(inout ck, expr, gty, sema_model.TGT_WEAK_LOCK_NEW, gty)
+                return gty
+            }
+            if gk == types.TK_ARC_BOX {
+                return check_arc_box_op_call(inout ck, pool, prog, expr, gty, mname, arg_start, arg_count, hint, sp, inout strings, inout diags)
+            }
+            if gk == types.TK_WEAK_BOX {
+                return check_weak_box_op_call(inout ck, pool, prog, expr, gty, mname, arg_start, arg_count, hint, sp, inout strings, inout diags)
             }
             if (gk == types.TK_ENUM) and enum_has_variant_named(ck, gty, m_sym) {
                 return check_enum_variant_call(inout ck, pool, prog, expr, gty, m_sym, arg_start, arg_count, sp, inout strings, inout diags)
@@ -4462,8 +4553,15 @@ fn check_call_expr(
                     let ae = pool.a[usize.from(sema_model.list_item(pool, arg_start, 0u32))]
                     let at = check_expr(inout ck, pool, prog, ae, elem, inout strings, inout diags)
                     sema_model.check_assignable(ck, elem, at, ast.span_of(pool, ae), "'Atomic.new' initial value", strings, inout diags)
+                    ck.out[0usize].uses_atomics = true
                     sema_model.set_node(inout ck, expr, st, sema_model.TGT_ATOMIC_OP, st)
                     return st
+                }
+                if sk == types.TK_ARC_BOX {
+                    return check_arc_box_op_call(inout ck, pool, prog, expr, st, mname, arg_start, arg_count, hint, sp, inout strings, inout diags)
+                }
+                if sk == types.TK_WEAK_BOX {
+                    return check_weak_box_op_call(inout ck, pool, prog, expr, st, mname, arg_start, arg_count, hint, sp, inout strings, inout diags)
                 }
                 if is_builtin_type_op(ck.out[0usize].types, st, mname) {
                     return check_builtin_type_op(inout ck, pool, prog, expr, st, mname, arg_start, arg_count, sp, inout strings, inout diags)
@@ -4633,11 +4731,12 @@ fn check_call_expr(
                     (mname == "store") or (mname == "lane")) {
                 return check_simd_vec_ns_builtin(inout ck, pool, prog, expr, mname, arg_start, arg_count, sp, inout strings, inout diags)
             }
-            // Atomic.* / WeakLock.new / Scope.spawn / Task.join / CPtr.* / Kernel.* / Clock.* / Rng.* / Sys.*
+            // Atomic.* / WeakLock.new / Scope.spawn / Task.join / Thread.spawn / JoinHandle.* / ArcBox.* / WeakBox.* / CPtr.* / Kernel.* / Clock.* / Rng.* / Sys.*
             if (bname == "Atomic") or (bname == "WeakLock") or (bname == "Scope") or (bname == "Task") or
+                (bname == "Thread") or (bname == "JoinHandle") or (bname == "ArcBox") or (bname == "WeakBox") or
                 (bname == "CPtr") or (bname == "Kernel") or (bname == "ErrorTrace") or (bname == "Clock") or
                 (bname == "Rng") or (bname == "Sys") {
-                return check_runtime_ns_builtin(inout ck, pool, prog, expr, bname, mname, arg_start, arg_count, sp, inout strings, inout diags)
+                return check_runtime_ns_builtin(inout ck, pool, prog, expr, bname, mname, arg_start, arg_count, hint, sp, inout strings, inout diags)
             }
 
             // Explicit numeric casts / float math / SIMD type ops (e.g. `u64.from(x)`, `f32.to_i32_sat(x)`, `u8x16.splat(x)`).
@@ -6852,6 +6951,684 @@ fn check_simd_vec_ns_builtin(
     rty
 }
 
+fn validate_own_lambda_captures_rec(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    nid: u32,
+    lam_local_base: u32,
+    inout checked_lids: Vec[u32],
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    if nid == ast.INVALID_NODE { return }
+    let idx = usize.from(nid)
+    let k = pool.kinds[idx]
+    if k == ast.NODE_IDENT_EXPR {
+        if (idx < Vec.len(ck.out[0usize].node_target_kinds)) and
+            (ck.out[0usize].node_target_kinds[idx] == sema_model.TGT_LOCAL) {
+            let lid = ck.out[0usize].node_targets[idx]
+            if (lid >= ck.fn_local_base) and (lid < lam_local_base) and (!sema_model.vec_contains_u32(checked_lids, lid)) {
+                Vec.push(inout checked_lids, lid)
+                let li = sema_model.local_at(ck.out[0usize], usize.from(lid))
+                let cap_ty = li.ty
+                let csp = ast.span_of(pool, nid)
+                if types.is_view(ck.out[0usize].types, cap_ty) {
+                    diag.error(inout diags, "E_SEMA_VIEW_ESCAPE", csp, "'own' closure cannot capture non-escaping view")
+                } else if types.is_linear(ck.out[0usize].types, cap_ty) {
+                    diag.error(inout diags, "E_SEMA_CLOSURE_LINEAR_CAPTURE", csp, "'own' closure cannot capture linear value")
+                } else if !types.is_send(ck.out[0usize].types, cap_ty) {
+                    diag.error(inout diags, "E_SEMA_NOT_SEND", csp, "'own' closure cannot capture non-Send value")
+                }
+                if !types.is_plain(ck.out[0usize].types, cap_ty) {
+                    if li.is_inout_param or li.is_in_borrow or (li.is_param and (!li.is_mut)) {
+                        diag.error(inout diags, "E_SEMA_MOVE_FROM_BORROW", csp, "cannot move borrowed parameter into 'own' closure")
+                    } else if sema_ownership.local_moved_of(ck, lid) {
+                        diag.error(inout diags, "E_SEMA_USE_AFTER_MOVE", csp, "cannot move already-moved value into 'own' closure")
+                    } else {
+                        sema_ownership.check_active_pin_conflict(ck, lid, csp, strings, inout diags)
+                        sema_ownership.set_local_moved(inout ck, lid, 1u8)
+                        sema_ownership.invalidate_borrows_of(inout ck, lid, true)
+                    }
+                }
+            }
+        }
+        return
+    }
+    if (k == ast.NODE_BLOCK) or (k == ast.NODE_TUPLE_EXPR) or (k == ast.NODE_ARRAY_EXPR) {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            validate_own_lambda_captures_rec(inout ck, pool, sema_model.list_item(pool, s, i), lam_local_base, inout checked_lids, strings, inout diags)
+        }
+        return
+    }
+    if k == ast.NODE_LET_STMT {
+        validate_own_lambda_captures_rec(inout ck, pool, pool.c[idx], lam_local_base, inout checked_lids, strings, inout diags)
+        return
+    }
+    if k == ast.NODE_VAR_STMT {
+        validate_own_lambda_captures_rec(inout ck, pool, pool.b[idx], lam_local_base, inout checked_lids, strings, inout diags)
+        return
+    }
+    if (k == ast.NODE_ASSIGN_STMT) or (k == ast.NODE_BINARY_EXPR) or (k == ast.NODE_RANGE_EXPR) or
+        (k == ast.NODE_COALESCE_EXPR) or (k == ast.NODE_INDEX_EXPR) or (k == ast.NODE_CATCH_EXPR) {
+        validate_own_lambda_captures_rec(inout ck, pool, pool.a[idx], lam_local_base, inout checked_lids, strings, inout diags)
+        validate_own_lambda_captures_rec(inout ck, pool, pool.b[idx], lam_local_base, inout checked_lids, strings, inout diags)
+        return
+    }
+    if (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) or (k == ast.NODE_EXPR_STMT) or
+        (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_TRUST_EXPR) or
+        (k == ast.NODE_LOOP_EXPR) or (k == ast.NODE_MOVE_EXPR) or (k == ast.NODE_UNARY_EXPR) or
+        (k == ast.NODE_FAIL_EXPR) or (k == ast.NODE_TRY_EXPR) or (k == ast.NODE_FIELD_EXPR) or
+        (k == ast.NODE_TUPLE_INDEX_EXPR) or (k == ast.NODE_SCOPE_STMT) {
+        validate_own_lambda_captures_rec(inout ck, pool, pool.a[idx], lam_local_base, inout checked_lids, strings, inout diags)
+        return
+    }
+    if k == ast.NODE_FOR_STMT {
+        validate_own_lambda_captures_rec(inout ck, pool, pool.b[idx], lam_local_base, inout checked_lids, strings, inout diags)
+        validate_own_lambda_captures_rec(inout ck, pool, pool.c[idx], lam_local_base, inout checked_lids, strings, inout diags)
+        return
+    }
+    if (k == ast.NODE_IF_EXPR) or (k == ast.NODE_WEAK_STMT) {
+        validate_own_lambda_captures_rec(inout ck, pool, pool.a[idx], lam_local_base, inout checked_lids, strings, inout diags)
+        validate_own_lambda_captures_rec(inout ck, pool, pool.b[idx], lam_local_base, inout checked_lids, strings, inout diags)
+        validate_own_lambda_captures_rec(inout ck, pool, pool.c[idx], lam_local_base, inout checked_lids, strings, inout diags)
+        return
+    }
+    if k == ast.NODE_WITH_STMT {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let bind = sema_model.list_item(pool, s, i)
+            if bind != ast.INVALID_NODE {
+                validate_own_lambda_captures_rec(inout ck, pool, pool.a[usize.from(bind)], lam_local_base, inout checked_lids, strings, inout diags)
+            }
+        }
+        validate_own_lambda_captures_rec(inout ck, pool, pool.c[idx], lam_local_base, inout checked_lids, strings, inout diags)
+        return
+    }
+    if k == ast.NODE_MATCH_EXPR {
+        validate_own_lambda_captures_rec(inout ck, pool, pool.c[idx], lam_local_base, inout checked_lids, strings, inout diags)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arm = sema_model.list_item(pool, s, i)
+            if arm != ast.INVALID_NODE {
+                validate_own_lambda_captures_rec(inout ck, pool, pool.b[usize.from(arm)], lam_local_base, inout checked_lids, strings, inout diags)
+                validate_own_lambda_captures_rec(inout ck, pool, pool.c[usize.from(arm)], lam_local_base, inout checked_lids, strings, inout diags)
+            }
+        }
+        return
+    }
+    if k == ast.NODE_STRUCT_LIT_EXPR {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let fi = sema_model.list_item(pool, s, i)
+            if fi != ast.INVALID_NODE {
+                validate_own_lambda_captures_rec(inout ck, pool, pool.a[usize.from(fi)], lam_local_base, inout checked_lids, strings, inout diags)
+            }
+        }
+        if pool.c[idx] != ast.INVALID_NODE {
+            validate_own_lambda_captures_rec(inout ck, pool, pool.c[idx], lam_local_base, inout checked_lids, strings, inout diags)
+        }
+        return
+    }
+    if k == ast.NODE_CALL_EXPR {
+        if pool.c[idx] != ast.INVALID_NODE {
+            let ck_callee = pool.kinds[usize.from(pool.c[idx])]
+            if (ck_callee != ast.NODE_IDENT_EXPR) or
+                ((usize.from(pool.c[idx]) < Vec.len(ck.out[0usize].node_target_kinds)) and
+                    (ck.out[0usize].node_target_kinds[usize.from(pool.c[idx])] == sema_model.TGT_LOCAL)) {
+                validate_own_lambda_captures_rec(inout ck, pool, pool.c[idx], lam_local_base, inout checked_lids, strings, inout diags)
+            }
+        }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arg = sema_model.list_item(pool, s, i)
+            if arg != ast.INVALID_NODE {
+                validate_own_lambda_captures_rec(inout ck, pool, pool.a[usize.from(arg)], lam_local_base, inout checked_lids, strings, inout diags)
+            }
+        }
+        return
+    }
+    if k == ast.NODE_LAMBDA_EXPR {
+        validate_own_lambda_captures_rec(inout ck, pool, pool.extra[idx], lam_local_base, inout checked_lids, strings, inout diags)
+    }
+}
+
+fn check_thread_spawn_call(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    expr: u32,
+    arg_start: u32,
+    arg_count: u32,
+    sp: source.Span,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    if ck.in_kernel {
+        diag.error(inout diags, "E_SEMA_KERNEL_UNSUPPORTED_CALL", sp, "'Thread.spawn' is not allowed inside @kernel")
+    }
+    if Vec.len(ck.alloc_scope_depths) > 0usize {
+        diag.error(inout diags, "E_SEMA_ALLOC_CONCURRENT", sp, "'Thread.spawn' is forbidden inside a 'with Alloc' block")
+    }
+    sema_model.require_cap(inout ck, sema_model.CAP_THREADS, sp, "'Thread.spawn'", inout diags)
+    ck.out[0usize].uses_threads = true
+    ck.out[0usize].uses_atomics = true
+    if arg_count != 1u32 {
+        diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'Thread.spawn' takes 1 argument: `Thread.spawn(own || { ... })`")
+        return types.TY_ERROR
+    }
+    let fn_arg = sema_model.list_item(pool, arg_start, 0u32)
+    if (pool.flags[usize.from(fn_arg)] & ast.FLAG_INOUT) != 0u32 {
+        diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, fn_arg), "closure argument to 'Thread.spawn' cannot be 'inout'")
+    }
+    let fn_expr = pool.a[usize.from(fn_arg)]
+    var raw_fn = fn_expr
+    loop {
+        if (raw_fn == ast.INVALID_NODE) or (pool.kinds[usize.from(raw_fn)] != ast.NODE_MOVE_EXPR) { break }
+        raw_fn = pool.a[usize.from(raw_fn)]
+    }
+    let is_direct_lam = (raw_fn != ast.INVALID_NODE) and (pool.kinds[usize.from(raw_fn)] == ast.NODE_LAMBDA_EXPR)
+    if is_direct_lam and ((pool.flags[usize.from(raw_fn)] & ast.FLAG_OWN) == 0u32) {
+        diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, raw_fn), "'Thread.spawn' requires an `own || { ... }` closure")
+    }
+    let lam_local_base = u32.trunc(sema_model.local_count(ck.out[0usize]))
+    let prev_allow = ck.allow_direct_own_lambda
+    if is_direct_lam {
+        ck.allow_direct_own_lambda = true
+    }
+    ck.forbid_thread_caps_depth = ck.forbid_thread_caps_depth + 1u32
+    let fn_ty = if is_direct_lam {
+        check_expr(inout ck, pool, prog, raw_fn, types.TY_ERROR, inout strings, inout diags)
+    } else {
+        check_expr(inout ck, pool, prog, fn_expr, types.TY_ERROR, inout strings, inout diags)
+    }
+    ck.forbid_thread_caps_depth = ck.forbid_thread_caps_depth - 1u32
+    ck.allow_direct_own_lambda = prev_allow
+    if is_direct_lam and (raw_fn != fn_expr) {
+        sema_model.set_node_ty(inout ck, fn_expr, fn_ty)
+    }
+    if (!is_direct_lam) and (fn_ty != types.TY_NEVER) {
+        diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, fn_arg), "'Thread.spawn' requires a direct `own || { ... }` closure expression")
+    }
+    if fn_ty == types.TY_NEVER {
+        sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+        return types.TY_NEVER
+    }
+    if (fn_ty == types.TY_ERROR) or (types.kind_of(ck.out[0usize].types, fn_ty) != types.TK_FN_TYPE) {
+        return types.TY_ERROR
+    }
+    let fp = usize.from(types.payload_of(ck.out[0usize].types, fn_ty))
+    let fck = ck.out[0usize].types.fn_types[fp].kind
+    let rty = ck.out[0usize].types.fn_types[fp].ret_type
+    let ety = ck.out[0usize].types.fn_types[fp].error_type
+    let pcount = Vec.len(ck.out[0usize].types.fn_types[fp].param_types)
+    if fck != types.CLOSURE_OWN_FN_ONCE {
+        diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, fn_arg), "'Thread.spawn' requires `own fn once()`")
+    }
+    if pcount != 0usize {
+        diag.error(inout diags, "E_SEMA_CALL_ARITY", ast.span_of(pool, fn_arg), "'Thread.spawn' thread closure must take 0 parameters")
+    }
+    if ety != types.TY_ERROR {
+        diag.error(inout diags, "E_SEMA_UNSUPPORTED", ast.span_of(pool, fn_arg), "'Thread.spawn' thread closure cannot be fallible")
+    }
+    if is_direct_lam {
+        var checked_lids = Vec.[u32].new()
+        validate_own_lambda_captures_rec(inout ck, pool, pool.extra[usize.from(raw_fn)], lam_local_base, inout checked_lids, strings, inout diags)
+    }
+    if (rty != types.TY_ERROR) and (rty != types.TY_NEVER) {
+        if types.is_view(ck.out[0usize].types, rty) or types.is_linear(ck.out[0usize].types, rty) or (!types.is_send(ck.out[0usize].types, rty)) {
+            diag.error(inout diags, "E_SEMA_NOT_SEND", sp, "'Thread.spawn' return type must be a non-view, non-linear Send type")
+        }
+    }
+    let nc = Vec.len(ck.out[0usize].types.fn_types[fp].needs_caps)
+    for ci in 0usize..nc {
+        let cid = ck.out[0usize].types.fn_types[fp].needs_caps[ci]
+        let cidx = usize.from(cid)
+        let bad_user = (cidx < Vec.len(ck.out[0usize].caps)) and
+            ((!ck.out[0usize].caps[cidx].is_par) or ck.out[0usize].caps[cidx].has_mut_method)
+        if (cid == sema_model.CAP_SCRATCH) or (cid == sema_model.CAP_RNG) or bad_user {
+            diag.error(inout diags, "E_SEMA_THREAD_FORBIDDEN_CAP", sp, "capability is forbidden inside a spawned thread")
+        } else {
+            sema_model.require_cap(inout ck, cid, sp, "'Thread.spawn'", inout diags)
+        }
+    }
+    let handle_ty = types.intern_join_handle(inout ck.out[0usize].types, rty, types.TY_ERROR)
+    let spawn_idx = u32.trunc(Vec.len(ck.out[0usize].thread_spawns))
+    Vec.push(
+        inout ck.out[0usize].thread_spawns,
+        sema_model.ThreadSpawnInfo.{
+            handle_type: handle_ty,
+            fn_type: fn_ty,
+            lambda_expr: raw_fn,
+        },
+    )
+    sema_model.set_node(inout ck, expr, handle_ty, sema_model.TGT_THREAD_SPAWN, spawn_idx)
+    handle_ty
+}
+
+fn check_join_handle_op_call(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    expr: u32,
+    mname: Str,
+    arg_start: u32,
+    arg_count: u32,
+    sp: source.Span,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    if (mname != "join") and (mname != "is_finished") {
+        diag.error(inout diags, "E_SEMA_UNKNOWN_FN", sp, "unknown 'JoinHandle' operation")
+        return types.TY_ERROR
+    }
+    if arg_count != 1u32 {
+        diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'JoinHandle' operation takes 1 argument")
+        return types.TY_ERROR
+    }
+    let arg_node = sema_model.list_item(pool, arg_start, 0u32)
+    if (pool.flags[usize.from(arg_node)] & ast.FLAG_INOUT) != 0u32 {
+        diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, arg_node), "'JoinHandle' argument cannot be 'inout'")
+    }
+    let ae = pool.a[usize.from(arg_node)]
+    if (mname == "is_finished") and (ae != ast.INVALID_NODE) and (pool.kinds[usize.from(ae)] == ast.NODE_MOVE_EXPR) {
+        diag.error(inout diags, "E_SEMA_MOVE_INTO_IN", ast.span_of(pool, ae), "cannot 'move' JoinHandle into 'JoinHandle.is_finished'")
+    }
+    let ht = check_expr(inout ck, pool, prog, ae, types.TY_ERROR, inout strings, inout diags)
+    if ht == types.TY_NEVER {
+        sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+        return types.TY_NEVER
+    }
+    if types.kind_of(ck.out[0usize].types, ht) != types.TK_JOIN_HANDLE {
+        if ht != types.TY_ERROR {
+            diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, arg_node), "'JoinHandle' operation expects a 'JoinHandle[T]'")
+        }
+        return types.TY_ERROR
+    }
+    if mname == "join" {
+        if Vec.len(ck.alloc_scope_depths) > 0usize {
+            let adepth = ck.alloc_scope_depths[Vec.len(ck.alloc_scope_depths) - 1usize]
+            if sema_ownership.min_alloc_origin_depth_of_expr(ck, pool, ae) < adepth {
+                diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", ast.span_of(pool, arg_node), "cannot join outer 'JoinHandle' inside a 'with Alloc' block")
+            }
+        }
+        sema_ownership.consume_value_if_affine(inout ck, pool, ae, strings, inout diags)
+        let rty = ck.out[0usize].types.join_handles[usize.from(types.payload_of(ck.out[0usize].types, ht))].ret
+        sema_model.set_node(inout ck, expr, rty, sema_model.TGT_JOIN_HANDLE_JOIN, ht)
+        return rty
+    }
+    sema_model.set_node(inout ck, expr, types.TY_BOOL, sema_model.TGT_JOIN_HANDLE_IS_FINISHED, ht)
+    types.TY_BOOL
+}
+
+fn check_arc_box_op_call(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    expr: u32,
+    explicit_arc_ty: u32,
+    mname: Str,
+    arg_start: u32,
+    arg_count: u32,
+    hint: u32,
+    sp: source.Span,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    ck.out[0usize].uses_atomics = true
+    if mname == "new" {
+        sema_model.require_cap(inout ck, sema_model.CAP_ALLOC, sp, "'ArcBox.new'", inout diags)
+        if arg_count != 1u32 {
+            diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'ArcBox.new' takes 1 argument")
+            return types.TY_ERROR
+        }
+        let arg_node = sema_model.list_item(pool, arg_start, 0u32)
+        if (pool.flags[usize.from(arg_node)] & ast.FLAG_INOUT) != 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, arg_node), "'ArcBox.new' argument is not 'inout'")
+        }
+        let ae = pool.a[usize.from(arg_node)]
+        var inner_hint = types.TY_ERROR
+        if (explicit_arc_ty != types.TY_ERROR) and (types.kind_of(ck.out[0usize].types, explicit_arc_ty) == types.TK_ARC_BOX) {
+            inner_hint = ck.out[0usize].types.arc_boxes[usize.from(types.payload_of(ck.out[0usize].types, explicit_arc_ty))]
+        } else if types.kind_of(ck.out[0usize].types, hint) == types.TK_ARC_BOX {
+            inner_hint = ck.out[0usize].types.arc_boxes[usize.from(types.payload_of(ck.out[0usize].types, hint))]
+        }
+        let vt = check_expr(inout ck, pool, prog, ae, inner_hint, inout strings, inout diags)
+        if vt == types.TY_NEVER {
+            sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+            return types.TY_NEVER
+        }
+        let inner = if inner_hint != types.TY_ERROR { inner_hint } else { vt }
+        if (inner_hint != types.TY_ERROR) and (vt != types.TY_ERROR) {
+            sema_model.check_assignable(ck, inner_hint, vt, ast.span_of(pool, ae), "'ArcBox.new' initial value", strings, inout diags)
+        }
+        if (inner != types.TY_ERROR) and (types.is_view(ck.out[0usize].types, inner) or types.is_linear(ck.out[0usize].types, inner) or (!types.is_send(ck.out[0usize].types, inner)) or (!types.is_share(ck.out[0usize].types, inner))) {
+            diag.error(inout diags, "E_SEMA_NOT_SEND", ast.span_of(pool, ae), "'ArcBox[T]' requires a non-view, non-linear Send + Share type")
+        }
+        sema_ownership.consume_value_if_affine(inout ck, pool, ae, strings, inout diags)
+        let at = if inner == types.TY_ERROR { types.TY_ERROR } else { types.intern_arc_box(inout ck.out[0usize].types, inner) }
+        sema_model.set_node(inout ck, expr, at, sema_model.TGT_ARC_BOX_NEW, at)
+        return at
+    }
+    if (mname == "clone") or (mname == "downgrade") or (mname == "strong_count") or (mname == "weak_count") or (mname == "try_unwrap") {
+        if arg_count != 1u32 {
+            diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'ArcBox' operation takes 1 argument")
+            return types.TY_ERROR
+        }
+        let arg_node = sema_model.list_item(pool, arg_start, 0u32)
+        if (pool.flags[usize.from(arg_node)] & ast.FLAG_INOUT) != 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, arg_node), "'ArcBox' argument is not 'inout'")
+        }
+        let ae = pool.a[usize.from(arg_node)]
+        if (mname != "try_unwrap") and (ae != ast.INVALID_NODE) and (pool.kinds[usize.from(ae)] == ast.NODE_MOVE_EXPR) {
+            diag.error(inout diags, "E_SEMA_MOVE_INTO_IN", ast.span_of(pool, ae), "cannot 'move' ArcBox into borrowed 'ArcBox' operation")
+        }
+        let at = check_expr(inout ck, pool, prog, ae, explicit_arc_ty, inout strings, inout diags)
+        if at == types.TY_NEVER {
+            sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+            return types.TY_NEVER
+        }
+        if types.kind_of(ck.out[0usize].types, at) != types.TK_ARC_BOX {
+            if at != types.TY_ERROR {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, arg_node), "'ArcBox' operation expects 'ArcBox[T]'")
+            }
+            return types.TY_ERROR
+        }
+        if ((mname == "clone") or (mname == "downgrade") or (mname == "try_unwrap")) and (Vec.len(ck.alloc_scope_depths) > 0usize) {
+            let adepth = ck.alloc_scope_depths[Vec.len(ck.alloc_scope_depths) - 1usize]
+            if sema_ownership.min_alloc_origin_depth_of_expr(ck, pool, ae) < adepth {
+                diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", ast.span_of(pool, arg_node), "cannot clone, downgrade, or unwrap outer 'ArcBox' inside a 'with Alloc' block")
+            }
+        }
+        let inner = ck.out[0usize].types.arc_boxes[usize.from(types.payload_of(ck.out[0usize].types, at))]
+        if mname == "clone" {
+            sema_model.set_node(inout ck, expr, at, sema_model.TGT_ARC_BOX_CLONE, at)
+            return at
+        }
+        if mname == "downgrade" {
+            let wt = types.intern_weak_box(inout ck.out[0usize].types, inner)
+            sema_model.set_node(inout ck, expr, wt, sema_model.TGT_ARC_BOX_DOWNGRADE, at)
+            return wt
+        }
+        if mname == "strong_count" {
+            sema_model.set_node(inout ck, expr, types.TY_USIZE, sema_model.TGT_ARC_BOX_STRONG_COUNT, at)
+            return types.TY_USIZE
+        }
+        if mname == "weak_count" {
+            sema_model.set_node(inout ck, expr, types.TY_USIZE, sema_model.TGT_ARC_BOX_WEAK_COUNT, at)
+            return types.TY_USIZE
+        }
+        sema_ownership.consume_value_if_affine(inout ck, pool, ae, strings, inout diags)
+        let opt_ty = types.intern_option(inout ck.out[0usize].types, inner)
+        sema_model.set_node(inout ck, expr, opt_ty, sema_model.TGT_ARC_BOX_TRY_UNWRAP, at)
+        return opt_ty
+    }
+    if mname == "ptr_eq" {
+        if arg_count != 2u32 {
+            diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'ArcBox.ptr_eq' takes 2 arguments")
+            return types.TY_BOOL
+        }
+        let a0_arg = sema_model.list_item(pool, arg_start, 0u32)
+        let a1_arg = sema_model.list_item(pool, arg_start, 1u32)
+        if (pool.flags[usize.from(a0_arg)] & ast.FLAG_INOUT) != 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, a0_arg), "'ArcBox.ptr_eq' argument is not 'inout'")
+        }
+        if (pool.flags[usize.from(a1_arg)] & ast.FLAG_INOUT) != 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, a1_arg), "'ArcBox.ptr_eq' argument is not 'inout'")
+        }
+        let a0 = pool.a[usize.from(a0_arg)]
+        let a1 = pool.a[usize.from(a1_arg)]
+        if (a0 != ast.INVALID_NODE) and (pool.kinds[usize.from(a0)] == ast.NODE_MOVE_EXPR) {
+            diag.error(inout diags, "E_SEMA_MOVE_INTO_IN", ast.span_of(pool, a0), "cannot 'move' ArcBox into 'ArcBox.ptr_eq'")
+        }
+        if (a1 != ast.INVALID_NODE) and (pool.kinds[usize.from(a1)] == ast.NODE_MOVE_EXPR) {
+            diag.error(inout diags, "E_SEMA_MOVE_INTO_IN", ast.span_of(pool, a1), "cannot 'move' ArcBox into 'ArcBox.ptr_eq'")
+        }
+        let t0 = check_expr(inout ck, pool, prog, a0, explicit_arc_ty, inout strings, inout diags)
+        let t1 = check_expr(inout ck, pool, prog, a1, t0, inout strings, inout diags)
+        if (types.kind_of(ck.out[0usize].types, t0) != types.TK_ARC_BOX) or (t0 != t1) {
+            if (t0 != types.TY_ERROR) and (t1 != types.TY_ERROR) {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", sp, "'ArcBox.ptr_eq' expects matching 'ArcBox[T]' arguments")
+            }
+        }
+        sema_model.set_node(inout ck, expr, types.TY_BOOL, sema_model.TGT_ARC_BOX_PTR_EQ, t0)
+        return types.TY_BOOL
+    }
+    if (mname == "with_ref") or (mname == "with_mut") {
+        let is_mut = mname == "with_mut"
+        if arg_count != 2u32 {
+            diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'ArcBox.with_ref'/'with_mut' takes 2 arguments")
+            return types.TY_ERROR
+        }
+        let a_arg = sema_model.list_item(pool, arg_start, 0u32)
+        let f_arg = sema_model.list_item(pool, arg_start, 1u32)
+        let a_is_inout = (pool.flags[usize.from(a_arg)] & ast.FLAG_INOUT) != 0u32
+        if is_mut and (!a_is_inout) {
+            diag.error(inout diags, "E_SEMA_INOUT_REQUIRED", ast.span_of(pool, a_arg), "'ArcBox.with_mut' requires 'inout' on its first argument")
+        } else if (!is_mut) and a_is_inout {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, a_arg), "'ArcBox.with_ref' first argument is not 'inout'")
+        }
+        if (pool.flags[usize.from(f_arg)] & ast.FLAG_INOUT) != 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, f_arg), "callback argument to 'ArcBox' cannot be 'inout'")
+        }
+        let a_expr = pool.a[usize.from(a_arg)]
+        if (a_expr != ast.INVALID_NODE) and (pool.kinds[usize.from(a_expr)] == ast.NODE_MOVE_EXPR) {
+            diag.error(inout diags, "E_SEMA_MOVE_INTO_IN", ast.span_of(pool, a_expr), "cannot 'move' ArcBox into 'ArcBox.with_ref'/'with_mut'")
+        }
+        let at = check_expr(inout ck, pool, prog, a_expr, explicit_arc_ty, inout strings, inout diags)
+        if at == types.TY_NEVER {
+            sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+            return types.TY_NEVER
+        }
+        if types.kind_of(ck.out[0usize].types, at) != types.TK_ARC_BOX {
+            if at != types.TY_ERROR {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a_arg), "'ArcBox' callback operation expects 'ArcBox[T]'")
+            }
+            return types.TY_ERROR
+        }
+        if is_mut {
+            let mlid = sema_ownership.check_mutable_place(ck, pool, a_expr, strings, inout diags)
+            sema_ownership.check_active_pin_conflict(ck, mlid, ast.span_of(pool, a_arg), strings, inout diags)
+            sema_ownership.invalidate_borrows_of(inout ck, mlid, true)
+            if Vec.len(ck.alloc_scope_depths) > 0usize {
+                let adepth = ck.alloc_scope_depths[Vec.len(ck.alloc_scope_depths) - 1usize]
+                if sema_ownership.min_alloc_origin_depth_of_expr(ck, pool, a_expr) < adepth {
+                    diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", ast.span_of(pool, a_arg), "cannot mutate outer 'ArcBox' inside a 'with Alloc' block")
+                }
+            }
+        }
+        let inner = ck.out[0usize].types.arc_boxes[usize.from(types.payload_of(ck.out[0usize].types, at))]
+        var ptypes = Vec.[u32].new()
+        Vec.push(inout ptypes, inner)
+        var pmodes = Vec.[u8].new()
+        Vec.push(inout pmodes, if is_mut { types.PARAM_INOUT } else { types.PARAM_IN_BORROW })
+        let cb_hint = types.intern_fn_type(
+            inout ck.out[0usize].types,
+            types.FnTypeInfo.{
+                kind: if is_mut { types.CLOSURE_FN_MUT } else { types.CLOSURE_FN },
+                param_types: move ptypes,
+                param_modes: move pmodes,
+                ret_type: types.TY_ERROR,
+                needs_caps: Vec.[u32].new(),
+                error_type: types.TY_ERROR,
+            },
+        )
+        let fn_ty = check_expr(inout ck, pool, prog, pool.a[usize.from(f_arg)], cb_hint, inout strings, inout diags)
+        if fn_ty == types.TY_NEVER {
+            sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+            return types.TY_NEVER
+        }
+        if types.kind_of(ck.out[0usize].types, fn_ty) != types.TK_FN_TYPE {
+            if fn_ty != types.TY_ERROR {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, f_arg), "'ArcBox' callback operation expects a closure")
+            }
+            return types.TY_ERROR
+        }
+        let fp = usize.from(types.payload_of(ck.out[0usize].types, fn_ty))
+        if Vec.len(ck.out[0usize].types.fn_types[fp].param_types) != 1usize {
+            diag.error(inout diags, "E_SEMA_CALL_ARITY", ast.span_of(pool, f_arg), "'ArcBox' callback must take 1 parameter")
+        } else {
+            if ck.out[0usize].types.fn_types[fp].param_types[0usize] != inner {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, f_arg), "'ArcBox' callback parameter type mismatch")
+            }
+            let pm = if Vec.len(ck.out[0usize].types.fn_types[fp].param_modes) > 0usize {
+                ck.out[0usize].types.fn_types[fp].param_modes[0usize]
+            } else {
+                types.PARAM_IN
+            }
+            if is_mut and (pm != types.PARAM_INOUT) {
+                diag.error(inout diags, "E_SEMA_INOUT_REQUIRED", ast.span_of(pool, f_arg), "'ArcBox.with_mut' callback parameter must be 'inout'")
+            } else if (!is_mut) and ((pm == types.PARAM_INOUT) or (pm == types.PARAM_MOVE)) {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, f_arg), "'ArcBox.with_ref' callback parameter must be 'in'")
+            }
+        }
+        if ck.out[0usize].types.fn_types[fp].error_type != types.TY_ERROR {
+            diag.error(inout diags, "E_SEMA_UNSUPPORTED", ast.span_of(pool, f_arg), "'ArcBox' callback cannot be fallible")
+        }
+        let cb_nc = Vec.len(ck.out[0usize].types.fn_types[fp].needs_caps)
+        for ci in 0usize..cb_nc {
+            let cid = ck.out[0usize].types.fn_types[fp].needs_caps[ci]
+            sema_model.require_cap(inout ck, cid, sp, "'ArcBox' callback", inout diags)
+        }
+        sema_ownership.consume_value_if_affine(inout ck, pool, pool.a[usize.from(f_arg)], strings, inout diags)
+        let cb_ret = ck.out[0usize].types.fn_types[fp].ret_type
+        let rty = if is_mut { types.intern_option(inout ck.out[0usize].types, cb_ret) } else { cb_ret }
+        let widx = u32.trunc(Vec.len(ck.out[0usize].arc_box_withs))
+        Vec.push(
+            inout ck.out[0usize].arc_box_withs,
+            sema_model.ArcBoxWithInfo.{
+                arc_box_type: at,
+                fn_type: fn_ty,
+                ret_type: rty,
+                is_mut: is_mut,
+            },
+        )
+        sema_model.set_node(inout ck, expr, rty, if is_mut { sema_model.TGT_ARC_BOX_WITH_MUT } else { sema_model.TGT_ARC_BOX_WITH_REF }, widx)
+        return rty
+    }
+    diag.error(inout diags, "E_SEMA_UNKNOWN_FN", sp, "unknown 'ArcBox' operation")
+    types.TY_ERROR
+}
+
+fn check_weak_box_op_call(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    expr: u32,
+    explicit_weak_ty: u32,
+    mname: Str,
+    arg_start: u32,
+    arg_count: u32,
+    hint: u32,
+    sp: source.Span,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    ck.out[0usize].uses_atomics = true
+    if mname == "new" {
+        if arg_count != 0u32 {
+            diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'WeakBox.new' takes 0 arguments")
+            return types.TY_ERROR
+        }
+        var wt = explicit_weak_ty
+        if (wt == types.TY_ERROR) and (types.kind_of(ck.out[0usize].types, hint) == types.TK_WEAK_BOX) {
+            wt = hint
+        }
+        if (wt == types.TY_ERROR) or (types.kind_of(ck.out[0usize].types, wt) != types.TK_WEAK_BOX) {
+            diag.error(inout diags, "E_SEMA_TYPE_INFER", sp, "cannot infer type for 'WeakBox.new'; use WeakBox.[T].new()")
+            return types.TY_ERROR
+        }
+        sema_model.set_node(inout ck, expr, wt, sema_model.TGT_WEAK_BOX_NEW, wt)
+        return wt
+    }
+    if (mname == "clone") or (mname == "upgrade") or (mname == "strong_count") or (mname == "weak_count") {
+        if arg_count != 1u32 {
+            diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'WeakBox' operation takes 1 argument")
+            return types.TY_ERROR
+        }
+        let arg_node = sema_model.list_item(pool, arg_start, 0u32)
+        if (pool.flags[usize.from(arg_node)] & ast.FLAG_INOUT) != 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, arg_node), "'WeakBox' argument is not 'inout'")
+        }
+        let we = pool.a[usize.from(arg_node)]
+        if (we != ast.INVALID_NODE) and (pool.kinds[usize.from(we)] == ast.NODE_MOVE_EXPR) {
+            diag.error(inout diags, "E_SEMA_MOVE_INTO_IN", ast.span_of(pool, we), "cannot 'move' WeakBox into 'WeakBox' operation")
+        }
+        let wt = check_expr(inout ck, pool, prog, we, explicit_weak_ty, inout strings, inout diags)
+        if wt == types.TY_NEVER {
+            sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+            return types.TY_NEVER
+        }
+        if types.kind_of(ck.out[0usize].types, wt) != types.TK_WEAK_BOX {
+            if wt != types.TY_ERROR {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, arg_node), "'WeakBox' operation expects 'WeakBox[T]'")
+            }
+            return types.TY_ERROR
+        }
+        if ((mname == "clone") or (mname == "upgrade")) and (Vec.len(ck.alloc_scope_depths) > 0usize) {
+            let adepth = ck.alloc_scope_depths[Vec.len(ck.alloc_scope_depths) - 1usize]
+            if sema_ownership.min_alloc_origin_depth_of_expr(ck, pool, we) < adepth {
+                diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", ast.span_of(pool, arg_node), "cannot clone or upgrade outer 'WeakBox' inside a 'with Alloc' block")
+            }
+        }
+        let inner = ck.out[0usize].types.weak_boxes[usize.from(types.payload_of(ck.out[0usize].types, wt))]
+        if mname == "clone" {
+            sema_model.set_node(inout ck, expr, wt, sema_model.TGT_WEAK_BOX_CLONE, wt)
+            return wt
+        }
+        if mname == "upgrade" {
+            let at = types.intern_arc_box(inout ck.out[0usize].types, inner)
+            let opt_ty = types.intern_option(inout ck.out[0usize].types, at)
+            sema_model.set_node(inout ck, expr, opt_ty, sema_model.TGT_WEAK_BOX_UPGRADE, wt)
+            return opt_ty
+        }
+        if mname == "strong_count" {
+            sema_model.set_node(inout ck, expr, types.TY_USIZE, sema_model.TGT_WEAK_BOX_STRONG_COUNT, wt)
+            return types.TY_USIZE
+        }
+        sema_model.set_node(inout ck, expr, types.TY_USIZE, sema_model.TGT_WEAK_BOX_WEAK_COUNT, wt)
+        return types.TY_USIZE
+    }
+    if mname == "ptr_eq" {
+        if arg_count != 2u32 {
+            diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'WeakBox.ptr_eq' takes 2 arguments")
+            return types.TY_BOOL
+        }
+        let a0_arg = sema_model.list_item(pool, arg_start, 0u32)
+        let a1_arg = sema_model.list_item(pool, arg_start, 1u32)
+        if (pool.flags[usize.from(a0_arg)] & ast.FLAG_INOUT) != 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, a0_arg), "'WeakBox.ptr_eq' argument is not 'inout'")
+        }
+        if (pool.flags[usize.from(a1_arg)] & ast.FLAG_INOUT) != 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, a1_arg), "'WeakBox.ptr_eq' argument is not 'inout'")
+        }
+        let a0 = pool.a[usize.from(a0_arg)]
+        let a1 = pool.a[usize.from(a1_arg)]
+        if (a0 != ast.INVALID_NODE) and (pool.kinds[usize.from(a0)] == ast.NODE_MOVE_EXPR) {
+            diag.error(inout diags, "E_SEMA_MOVE_INTO_IN", ast.span_of(pool, a0), "cannot 'move' WeakBox into 'WeakBox.ptr_eq'")
+        }
+        if (a1 != ast.INVALID_NODE) and (pool.kinds[usize.from(a1)] == ast.NODE_MOVE_EXPR) {
+            diag.error(inout diags, "E_SEMA_MOVE_INTO_IN", ast.span_of(pool, a1), "cannot 'move' WeakBox into 'WeakBox.ptr_eq'")
+        }
+        let t0 = check_expr(inout ck, pool, prog, a0, explicit_weak_ty, inout strings, inout diags)
+        let t1 = check_expr(inout ck, pool, prog, a1, t0, inout strings, inout diags)
+        if (types.kind_of(ck.out[0usize].types, t0) != types.TK_WEAK_BOX) or (t0 != t1) {
+            if (t0 != types.TY_ERROR) and (t1 != types.TY_ERROR) {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", sp, "'WeakBox.ptr_eq' expects matching 'WeakBox[T]' arguments")
+            }
+        }
+        sema_model.set_node(inout ck, expr, types.TY_BOOL, sema_model.TGT_WEAK_BOX_PTR_EQ, t0)
+        return types.TY_BOOL
+    }
+    diag.error(inout diags, "E_SEMA_UNKNOWN_FN", sp, "unknown 'WeakBox' operation")
+    types.TY_ERROR
+}
+
 fn check_runtime_ns_builtin(
     inout ck: sema_model.Checker,
     in pool: ast.AstPool,
@@ -6861,6 +7638,7 @@ fn check_runtime_ns_builtin(
     mname: Str,
     arg_start: u32,
     arg_count: u32,
+    hint: u32,
     sp: source.Span,
     inout strings: intern.StringInterner,
     inout diags: diag.DiagBag,
@@ -6880,6 +7658,7 @@ fn check_runtime_ns_builtin(
         return types.TY_U64
     }
     if bname == "Atomic" {
+        ck.out[0usize].uses_atomics = true
         if mname == "new" {
             if arg_count != 1u32 {
                 diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'Atomic.new' takes 1 argument")
@@ -6894,11 +7673,43 @@ fn check_runtime_ns_builtin(
             sema_model.set_node(inout ck, expr, at, sema_model.TGT_ATOMIC_OP, at)
             return at
         }
+        if (mname == "fence") or (mname == "compiler_fence") {
+            if arg_count != 1u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "wrong argument count for 'Atomic' fence")
+                return types.TY_UNIT
+            }
+            let ae = pool.a[usize.from(sema_model.list_item(pool, arg_start, 0u32))]
+            var ord_valid = false
+            if (ae != ast.INVALID_NODE) and (pool.kinds[usize.from(ae)] == ast.NODE_DOT_VARIANT_EXPR) {
+                let onm = intern.get(strings, pool.names[usize.from(ae)])
+                if (onm == "acquire") or (onm == "release") or (onm == "acq_rel") or (onm == "seq_cst") {
+                    ord_valid = true
+                } else if onm == "relaxed" {
+                    diag.error(inout diags, "E_SEMA_ATOMIC_ORDERING", ast.span_of(pool, ae), "'Atomic' fence forbids '.relaxed' memory ordering")
+                    ord_valid = true
+                }
+            }
+            if !ord_valid {
+                diag.error(inout diags, "E_SEMA_ATOMIC_ORDERING", ast.span_of(pool, ae), "expected a valid atomic memory ordering")
+            }
+            sema_model.set_node(inout ck, expr, types.TY_UNIT, sema_model.TGT_ATOMIC_OP, types.TY_UNIT)
+            return types.TY_UNIT
+        }
+        if mname == "spin_loop_hint" {
+            if arg_count != 0u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'Atomic.spin_loop_hint' takes 0 arguments")
+            }
+            sema_model.set_node(inout ck, expr, types.TY_UNIT, sema_model.TGT_ATOMIC_OP, types.TY_UNIT)
+            return types.TY_UNIT
+        }
+        let is_int_rmw = (mname == "fetch_add") or (mname == "fetch_sub") or (mname == "fetch_and") or
+            (mname == "fetch_or") or (mname == "fetch_xor") or (mname == "fetch_min") or (mname == "fetch_max")
+        let is_cas = (mname == "compare_exchange") or (mname == "compare_exchange_weak")
         let expected_arity: u32 = if mname == "load" {
             2u32
-        } else if (mname == "store") or (mname == "swap") or (mname == "fetch_add") or (mname == "fetch_sub") {
+        } else if (mname == "store") or (mname == "swap") or is_int_rmw {
             3u32
-        } else if mname == "compare_exchange" {
+        } else if is_cas {
             5u32
         } else {
             diag.error(inout diags, "E_SEMA_UNKNOWN_FN", sp, "unknown 'Atomic' operation")
@@ -6906,7 +7717,7 @@ fn check_runtime_ns_builtin(
         }
         if arg_count != expected_arity {
             diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "wrong argument count for 'Atomic' operation")
-            return if mname == "store" { types.TY_UNIT } else if mname == "compare_exchange" { types.TY_BOOL } else { types.TY_ERROR }
+            return if mname == "store" { types.TY_UNIT } else if is_cas { types.TY_BOOL } else { types.TY_ERROR }
         }
         let at = check_expr(inout ck, pool, prog, pool.a[usize.from(sema_model.list_item(pool, arg_start, 0u32))], types.TY_ERROR, inout strings, inout diags)
         if (at != types.TY_ERROR) and (types.kind_of(ck.out[0usize].types, at) != types.TK_ATOMIC) {
@@ -6918,10 +7729,10 @@ fn check_runtime_ns_builtin(
         } else {
             types.TY_ERROR
         }
-        if ((mname == "fetch_add") or (mname == "fetch_sub")) and (elem != types.TY_ERROR) and (!types.is_int(ck.out[0usize].types, elem)) {
+        if is_int_rmw and (elem != types.TY_ERROR) and (!types.is_int(ck.out[0usize].types, elem)) {
             diag.error(inout diags, "E_SEMA_ATOMIC_INVALID", sp, "'Atomic' arithmetic requires an integer element type")
         }
-        let ord_start: u32 = if mname == "load" { 1u32 } else if mname == "compare_exchange" { 3u32 } else { 2u32 }
+        let ord_start: u32 = if mname == "load" { 1u32 } else if is_cas { 3u32 } else { 2u32 }
         var succ_ord_str = String.new()
         var i: u32 = 1u32
         loop {
@@ -6942,14 +7753,14 @@ fn check_runtime_ns_builtin(
                             diag.error(inout diags, "E_SEMA_ATOMIC_ORDERING", ast.span_of(pool, ae), "'Atomic.load' forbids '.release' and '.acq_rel'")
                         } else if (mname == "store") and ((onm == "acquire") or (onm == "acq_rel")) {
                             diag.error(inout diags, "E_SEMA_ATOMIC_ORDERING", ast.span_of(pool, ae), "'Atomic.store' forbids '.acquire' and '.acq_rel'")
-                        } else if (mname == "compare_exchange") and (i == 3u32) {
+                        } else if is_cas and (i == 3u32) {
                             String.push_str(inout succ_ord_str, onm)
-                        } else if (mname == "compare_exchange") and (i == 4u32) {
+                        } else if is_cas and (i == 4u32) {
                             let s_ord = String.as_str(succ_ord_str)
                             let stronger_fail = (((s_ord == "relaxed") or (s_ord == "release")) and (onm != "relaxed")) or
                                 (((s_ord == "acquire") or (s_ord == "acq_rel")) and (onm == "seq_cst"))
                             if (onm == "release") or (onm == "acq_rel") or stronger_fail {
-                                diag.error(inout diags, "E_SEMA_ATOMIC_ORDERING", ast.span_of(pool, ae), "invalid failure ordering for 'Atomic.compare_exchange'")
+                                diag.error(inout diags, "E_SEMA_ATOMIC_ORDERING", ast.span_of(pool, ae), "invalid failure ordering for 'Atomic' compare_exchange")
                             }
                         }
                     }
@@ -6960,7 +7771,7 @@ fn check_runtime_ns_builtin(
             }
             i = i + 1u32
         }
-        let rty = if mname == "store" { types.TY_UNIT } else if mname == "compare_exchange" { types.TY_BOOL } else { elem }
+        let rty = if mname == "store" { types.TY_UNIT } else if is_cas { types.TY_BOOL } else { elem }
         sema_model.set_node(inout ck, expr, rty, sema_model.TGT_ATOMIC_OP, at)
         return rty
     }
@@ -6996,6 +7807,18 @@ fn check_runtime_ns_builtin(
         }
         sema_model.set_node(inout ck, expr, rty, sema_model.TGT_TASK_JOIN, tt)
         return rty
+    }
+    if (bname == "Thread") and (mname == "spawn") {
+        return check_thread_spawn_call(inout ck, pool, prog, expr, arg_start, arg_count, sp, inout strings, inout diags)
+    }
+    if bname == "JoinHandle" {
+        return check_join_handle_op_call(inout ck, pool, prog, expr, mname, arg_start, arg_count, sp, inout strings, inout diags)
+    }
+    if bname == "ArcBox" {
+        return check_arc_box_op_call(inout ck, pool, prog, expr, types.TY_ERROR, mname, arg_start, arg_count, hint, sp, inout strings, inout diags)
+    }
+    if bname == "WeakBox" {
+        return check_weak_box_op_call(inout ck, pool, prog, expr, types.TY_ERROR, mname, arg_start, arg_count, hint, sp, inout strings, inout diags)
     }
     if bname == "Sys" {
         let construct = String.fmt("'Sys.{}'", mname)

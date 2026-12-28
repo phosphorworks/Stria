@@ -429,6 +429,108 @@ pub fn emit_atomic_xchg_at_slot(
     }
 }
 
+// Emits lock xadd for atomic fetch_add or fetch_sub from s_ptr and delta in RAX, returning old value in RAX.
+pub fn emit_atomic_xadd_at_slot(
+    inout em: emit_native_model.NativeEmitter,
+    in sr: sema.SemaResult,
+    s_ptr: i32,
+    elem_ty: u32,
+    esz: u64,
+    is_sub: bool,
+) needs Alloc {
+    if is_sub {
+        x86_64.neg_r64(inout em.cb, x86_64.RAX)
+    }
+    x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.RAX)
+    x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, s_ptr)
+    if esz == 1u64 {
+        x86_64.lock_xadd_mr8(inout em.cb, x86_64.RDI, 0, x86_64.RSI)
+    } else if esz == 2u64 {
+        x86_64.lock_xadd_mr16(inout em.cb, x86_64.RDI, 0, x86_64.RSI)
+    } else if esz == 4u64 {
+        x86_64.lock_xadd_mr32(inout em.cb, x86_64.RDI, 0, x86_64.RSI)
+    } else {
+        x86_64.lock_xadd_mr64(inout em.cb, x86_64.RDI, 0, x86_64.RSI)
+    }
+    x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.RSI)
+    emit_native_model.emit_normalize_int_rax(inout em, sr.types, elem_ty)
+}
+
+// Emits lock cmpxchg retry loop for fetch_and (0), fetch_or (1), fetch_xor (2), fetch_min (3), fetch_max (4).
+// Expects operand in RAX and atomic address in s_ptr. Returns previous value normalized in RAX.
+pub fn emit_atomic_cas_rmw_at_slot(
+    inout em: emit_native_model.NativeEmitter,
+    in sr: sema.SemaResult,
+    s_ptr: i32,
+    elem_ty: u32,
+    esz: u64,
+    op_kind: u8,
+) needs Alloc {
+    x86_64.mov_rr64(inout em.cb, x86_64.R8, x86_64.RAX)
+    if (op_kind == 3u8) or (op_kind == 4u8) {
+        emit_native_model.emit_normalize_int_reg(inout em, sr.types, elem_ty, x86_64.R8)
+    }
+    x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, s_ptr)
+    emit_native_model.emit_load_scalar_gp(inout em, sr.types, elem_ty, x86_64.RAX, x86_64.RDI, 0)
+    let retry_lbl = x86_64.new_label(inout em.cb)
+    x86_64.bind_label(inout em.cb, retry_lbl)
+    if (op_kind == 3u8) or (op_kind == 4u8) {
+        emit_native_model.emit_normalize_int_rax(inout em, sr.types, elem_ty)
+    }
+    x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
+    if op_kind == 0u8 {
+        x86_64.and_rr64(inout em.cb, x86_64.RCX, x86_64.R8)
+    } else if op_kind == 1u8 {
+        x86_64.or_rr64(inout em.cb, x86_64.RCX, x86_64.R8)
+    } else if op_kind == 2u8 {
+        x86_64.xor_rr64(inout em.cb, x86_64.RCX, x86_64.R8)
+    } else {
+        let is_signed = types.is_signed_int(sr.types, elem_ty)
+        let cc = if op_kind == 3u8 {
+            if is_signed { x86_64.CC_L } else { x86_64.CC_B }
+        } else {
+            if is_signed { x86_64.CC_G } else { x86_64.CC_A }
+        }
+        x86_64.cmp_rr64(inout em.cb, x86_64.R8, x86_64.RAX)
+        x86_64.cmovcc64(inout em.cb, cc, x86_64.RCX, x86_64.R8)
+    }
+    if esz == 1u64 {
+        x86_64.lock_cmpxchg_mr8(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+    } else if esz == 2u64 {
+        x86_64.lock_cmpxchg_mr16(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+    } else if esz == 4u64 {
+        x86_64.lock_cmpxchg_mr32(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+    } else {
+        x86_64.lock_cmpxchg_mr64(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+    }
+    x86_64.jcc_label(inout em.cb, x86_64.CC_NE, retry_lbl)
+    emit_native_model.emit_normalize_int_rax(inout em, sr.types, elem_ty)
+}
+
+// Emits lock cmpxchg for compare_exchange/compare_exchange_weak with ptr in s_ptr, expected in s_exp, desired in RAX.
+// Returns 1 in RAX on success, 0 on failure.
+pub fn emit_atomic_cmpxchg_at_slot(
+    inout em: emit_native_model.NativeEmitter,
+    s_ptr: i32,
+    s_exp: i32,
+    esz: u64,
+) needs Alloc {
+    x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, s_exp)
+    x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, s_ptr)
+    if esz == 1u64 {
+        x86_64.lock_cmpxchg_mr8(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+    } else if esz == 2u64 {
+        x86_64.lock_cmpxchg_mr16(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+    } else if esz == 4u64 {
+        x86_64.lock_cmpxchg_mr32(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+    } else {
+        x86_64.lock_cmpxchg_mr64(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+    }
+    x86_64.setcc(inout em.cb, x86_64.CC_E, x86_64.RAX)
+    x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
+}
+
 // Emits io.print / io.println / io.eprintln dispatch for an evaluated argument in RAX or XMM0.
 pub fn emit_io_print_arg(
     inout em: emit_native_model.NativeEmitter,
