@@ -3903,6 +3903,207 @@ TEST(NativeTargetsTest, BoidsFlagshipDemoWasmNativeAndC11Parity)
     const std::string nativeChecksum = extractKeyValueToken(runNative.stdoutText, "checksum");
     ASSERT_FALSE(nativeChecksum.empty()) << runNative.stdoutText;
     EXPECT_EQ(nativeChecksum, refCChecksum);
+
+    // 4. Verify Kitty Graphics Protocol, multi-chunk framing, half-block SGR, auto-detect, and CLI errors.
+    const ProcResult runHeadlessSmall =
+        runCommand({nativeExe.string(), "--count", "64", "--steps", "2", "--width", "160", "--height", "120"});
+    ASSERT_EQ(runHeadlessSmall.exitCode, 0) << runHeadlessSmall.stderrText;
+    const std::string headlessSmallChecksum = extractKeyValueToken(runHeadlessSmall.stdoutText, "checksum");
+    ASSERT_FALSE(headlessSmallChecksum.empty()) << runHeadlessSmall.stdoutText;
+
+    auto countOccurrences = [](std::string_view haystack, std::string_view needle) {
+        size_t count = 0U;
+        size_t pos = 0U;
+        while ((pos = haystack.find(needle, pos)) != std::string_view::npos) {
+            ++count;
+            pos += needle.size();
+        }
+        return count;
+    };
+    auto isBase64DataChar = [](unsigned char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/';
+    };
+    auto verifyKittyStream = [&](std::string_view output, std::string_view expectedSize, size_t expectedFrames,
+                                 bool expectZlib, bool requireContinuations) {
+        const size_t hidePos = output.find("\x1b[?25l");
+        const size_t showPos = output.rfind("\x1b[?25h");
+        ASSERT_NE(hidePos, std::string_view::npos);
+        ASSERT_NE(showPos, std::string_view::npos);
+        EXPECT_LT(hidePos, showPos);
+        EXPECT_EQ(countOccurrences(output, "\x1b[?2026h"), expectedFrames);
+        EXPECT_EQ(countOccurrences(output, "\x1b[?2026l"), expectedFrames);
+
+        size_t starts = 0U;
+        size_t ends = 0U;
+        size_t continuationChunks = 0U;
+        size_t payloadBytes = 0U;
+        bool inChunkedTransfer = false;
+        size_t apcPos = 0U;
+        while ((apcPos = output.find("\x1b_G", apcPos)) != std::string_view::npos) {
+            const size_t bodyStart = apcPos + 3U;
+            const size_t stPos = output.find("\x1b\\", bodyStart);
+            ASSERT_NE(stPos, std::string_view::npos) << "unterminated Kitty Graphics APC sequence";
+            const std::string_view apcBody = output.substr(bodyStart, stPos - bodyStart);
+            const size_t semi = apcBody.find(';');
+            const std::string_view keys = semi == std::string_view::npos ? apcBody : apcBody.substr(0U, semi);
+            const std::string_view payload =
+                semi == std::string_view::npos ? std::string_view{} : apcBody.substr(semi + 1U);
+
+            if (keys.find("a=d") != std::string_view::npos) {
+                EXPECT_FALSE(inChunkedTransfer);
+                apcPos = stPos + 2U;
+                continue;
+            }
+
+            const bool isStart = keys.find("a=T") != std::string_view::npos;
+            const bool hasMore1 = keys.find("m=1") != std::string_view::npos;
+            const bool hasMore0 = keys.find("m=0") != std::string_view::npos;
+            ASSERT_NE(hasMore1, hasMore0) << keys;
+
+            if (isStart) {
+                EXPECT_FALSE(inChunkedTransfer) << "new transmit started before previous transfer finished";
+                ++starts;
+                EXPECT_NE(keys.find("f=24"), std::string_view::npos) << keys;
+                if (expectZlib) {
+                    EXPECT_NE(keys.find("o=z"), std::string_view::npos) << keys;
+                }
+                EXPECT_NE(keys.find(expectedSize), std::string_view::npos) << keys;
+                EXPECT_NE(keys.find("i=1"), std::string_view::npos) << keys;
+                EXPECT_NE(keys.find("p=1"), std::string_view::npos) << keys;
+                EXPECT_NE(keys.find("q=2"), std::string_view::npos) << keys;
+                EXPECT_NE(keys.find("C=1"), std::string_view::npos) << keys;
+                inChunkedTransfer = hasMore1;
+            } else {
+                EXPECT_TRUE(inChunkedTransfer) << "unexpected continuation chunk: " << keys;
+                EXPECT_NE(keys.find("q=2"), std::string_view::npos) << keys;
+                ++continuationChunks;
+                if (hasMore0) {
+                    inChunkedTransfer = false;
+                }
+            }
+            if (hasMore0) {
+                ++ends;
+            }
+
+            ASSERT_FALSE(payload.empty()) << keys;
+            EXPECT_LE(payload.size(), 4096U);
+            EXPECT_EQ(payload.size() % 4U, 0U);
+            size_t padCount = 0U;
+            for (size_t idx = 0U; idx < payload.size(); ++idx) {
+                const unsigned char ch = static_cast<unsigned char>(payload[idx]);
+                if (ch == '=') {
+                    ++padCount;
+                } else {
+                    ASSERT_EQ(padCount, 0U) << "non-trailing '=' padding in Kitty base64 payload";
+                    ASSERT_TRUE(isBase64DataChar(ch)) << "invalid base64 char in Kitty payload";
+                }
+            }
+            if (hasMore1) {
+                EXPECT_EQ(padCount, 0U) << "non-final chunk must not carry base64 padding";
+            } else {
+                EXPECT_LE(padCount, 2U);
+            }
+            payloadBytes += payload.size();
+            apcPos = stPos + 2U;
+        }
+        EXPECT_FALSE(inChunkedTransfer);
+        EXPECT_EQ(starts, expectedFrames);
+        EXPECT_EQ(ends, expectedFrames);
+        EXPECT_GT(payloadBytes, 0U);
+        if (requireContinuations) {
+            EXPECT_GT(continuationChunks, 0U);
+        }
+    };
+
+    const ProcResult runKitty = runCommand({nativeExe.string(), "--term=kitty", "--count", "64", "--steps", "2",
+                                            "--width", "160", "--height", "120", "--fps", "0"});
+    ASSERT_EQ(runKitty.exitCode, 0) << runKitty.stderrText;
+    EXPECT_TRUE(runKitty.stderrText.empty()) << runKitty.stderrText;
+    ASSERT_NO_FATAL_FAILURE(verifyKittyStream(runKitty.stdoutText, "s=160,v=120", 2U, true, false));
+    const std::string kittyChecksum = extractKeyValueToken(runKitty.stdoutText, "checksum");
+    ASSERT_FALSE(kittyChecksum.empty()) << runKitty.stdoutText;
+    EXPECT_EQ(kittyChecksum, headlessSmallChecksum);
+
+    // Denser Kitty frame must span multiple 4096-byte base64 chunks (m=1 -> m=0).
+    const ProcResult runKittyChunked = runCommand({nativeExe.string(), "--term=kitty", "--count", "400", "--steps", "1",
+                                                   "--width", "400", "--height", "300", "--fps", "0"});
+    ASSERT_EQ(runKittyChunked.exitCode, 0) << runKittyChunked.stderrText;
+    EXPECT_TRUE(runKittyChunked.stderrText.empty()) << runKittyChunked.stderrText;
+    ASSERT_NO_FATAL_FAILURE(verifyKittyStream(runKittyChunked.stdoutText, "s=400,v=300", 1U, true, true));
+
+    const ProcResult runHalf = runCommand({nativeExe.string(), "--term=halfblock", "--count", "64", "--steps", "2",
+                                           "--width", "160", "--height", "120", "--fps", "0"});
+    ASSERT_EQ(runHalf.exitCode, 0) << runHalf.stderrText;
+    EXPECT_TRUE(runHalf.stderrText.empty()) << runHalf.stderrText;
+    const size_t halfHide = runHalf.stdoutText.find("\x1b[?25l");
+    const size_t halfShow = runHalf.stdoutText.rfind("\x1b[?25h");
+    ASSERT_NE(halfHide, std::string::npos);
+    ASSERT_NE(halfShow, std::string::npos);
+    EXPECT_LT(halfHide, halfShow);
+    EXPECT_EQ(countOccurrences(runHalf.stdoutText, "\x1b[?2026h"), 2U);
+    EXPECT_EQ(countOccurrences(runHalf.stdoutText, "\x1b[?2026l"), 2U);
+    EXPECT_NE(runHalf.stdoutText.find("\x1b[38;2;"), std::string::npos);
+    EXPECT_NE(runHalf.stdoutText.find("\x1b[48;2;"), std::string::npos);
+    EXPECT_NE(runHalf.stdoutText.find("\x1b[0m\n"), std::string::npos);
+    EXPECT_NE(runHalf.stdoutText.find("\xe2\x96\x80"), std::string::npos);
+    const std::string halfChecksum = extractKeyValueToken(runHalf.stdoutText, "checksum");
+    ASSERT_FALSE(halfChecksum.empty()) << runHalf.stdoutText;
+    EXPECT_EQ(halfChecksum, headlessSmallChecksum);
+
+    // Verify --term auto-detection across Afterglow, Kitty, and generic terminals.
+    {
+        const StriaTest::ScopedSetEnv setTp("TERM_PROGRAM", "afterglow");
+        const StriaTest::ScopedUnsetEnv unsetKw("KITTY_WINDOW_ID");
+        const StriaTest::ScopedSetEnv setTerm("TERM", "xterm-256color");
+        const ProcResult autoAfterglow = runCommand({nativeExe.string(), "--term", "--count", "32", "--steps", "1",
+                                                     "--width", "160", "--height", "120", "--fps", "0"});
+        ASSERT_EQ(autoAfterglow.exitCode, 0) << autoAfterglow.stderrText;
+        EXPECT_NE(autoAfterglow.stdoutText.find("[kitty]"), std::string::npos);
+        EXPECT_NE(autoAfterglow.stdoutText.find("\x1b_G"), std::string::npos);
+    }
+    {
+        const StriaTest::ScopedUnsetEnv unsetTp("TERM_PROGRAM");
+        const StriaTest::ScopedSetEnv setKw("KITTY_WINDOW_ID", "7");
+        const StriaTest::ScopedSetEnv setTerm("TERM", "xterm-256color");
+        const ProcResult autoKittyId = runCommand({nativeExe.string(), "--term", "--count", "32", "--steps", "1",
+                                                   "--width", "160", "--height", "120", "--fps", "0"});
+        ASSERT_EQ(autoKittyId.exitCode, 0) << autoKittyId.stderrText;
+        EXPECT_NE(autoKittyId.stdoutText.find("[kitty]"), std::string::npos);
+    }
+    {
+        const StriaTest::ScopedUnsetEnv unsetTp("TERM_PROGRAM");
+        const StriaTest::ScopedUnsetEnv unsetKw("KITTY_WINDOW_ID");
+        const StriaTest::ScopedSetEnv setTerm("TERM", "xterm-kitty");
+        const ProcResult autoTermKitty = runCommand({nativeExe.string(), "--term", "--count", "32", "--steps", "1",
+                                                     "--width", "160", "--height", "120", "--fps", "0"});
+        ASSERT_EQ(autoTermKitty.exitCode, 0) << autoTermKitty.stderrText;
+        EXPECT_NE(autoTermKitty.stdoutText.find("[kitty]"), std::string::npos);
+    }
+    {
+        const StriaTest::ScopedUnsetEnv unsetTp("TERM_PROGRAM");
+        const StriaTest::ScopedUnsetEnv unsetKw("KITTY_WINDOW_ID");
+        const StriaTest::ScopedSetEnv setTerm("TERM", "afterglow");
+        const ProcResult autoTermAfterglow = runCommand({nativeExe.string(), "--term", "--count", "32", "--steps", "1",
+                                                         "--width", "160", "--height", "120", "--fps", "0"});
+        ASSERT_EQ(autoTermAfterglow.exitCode, 0) << autoTermAfterglow.stderrText;
+        EXPECT_NE(autoTermAfterglow.stdoutText.find("[kitty]"), std::string::npos);
+    }
+    {
+        const StriaTest::ScopedUnsetEnv unsetTp("TERM_PROGRAM");
+        const StriaTest::ScopedUnsetEnv unsetKw("KITTY_WINDOW_ID");
+        const StriaTest::ScopedSetEnv setTerm("TERM", "xterm-256color");
+        const ProcResult autoFallback = runCommand({nativeExe.string(), "--term", "--count", "32", "--steps", "1",
+                                                    "--width", "160", "--height", "120", "--fps", "0"});
+        ASSERT_EQ(autoFallback.exitCode, 0) << autoFallback.stderrText;
+        EXPECT_NE(autoFallback.stdoutText.find("[halfblock]"), std::string::npos);
+        EXPECT_EQ(autoFallback.stdoutText.find("\x1b_G"), std::string::npos);
+    }
+
+    // Verify invalid --term and --fps arguments fail cleanly with exit code 1.
+    EXPECT_EQ(runCommand({nativeExe.string(), "--term="}).exitCode, 1);
+    EXPECT_EQ(runCommand({nativeExe.string(), "--term=unknown"}).exitCode, 1);
+    EXPECT_EQ(runCommand({nativeExe.string(), "--fps"}).exitCode, 1);
+    EXPECT_EQ(runCommand({nativeExe.string(), "--fps", "abc"}).exitCode, 1);
 #endif
 }
 

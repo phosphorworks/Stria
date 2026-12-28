@@ -2,24 +2,52 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Linux x86-64 native and C11 runner for the SoA boids flocking simulation.
-// Runs headless benchmark mode by default, or an ANSI Unicode preview with --term.
+// Runs headless benchmark mode by default, or live terminal rendering with --term.
 
 module native_main
 
 import sim
+import std/compress/deflate as deflate
+import std/encoding/base64 as base64
+import std/env/vars as env
 import std/os/linux as linux
+import std/os/signals as signals
+import std/sys/term as term
+import std/text/str as str
 
 const DEFAULT_COUNT: usize = 2000usize
 const DEFAULT_STEPS: u32 = 200u32
 const DEFAULT_SEED: u64 = 42u64
 const DEFAULT_WIDTH: u32 = 800u32
 const DEFAULT_HEIGHT: u32 = 600u32
+const DEFAULT_KITTY_WIDTH: u32 = 640u32
+const DEFAULT_KITTY_HEIGHT: u32 = 400u32
 const DEFAULT_DT: f32 = 0.016f32
+const DEFAULT_TERM_FPS: u32 = 30u32
 
 const MAX_U32_U64: u64 = 4294967295u64
-const TERM_COLS: usize = 80usize
-const TERM_ROWS: usize = 28usize
-const TERM_FRAME_NS: i64 = 33_000_000i64
+const ASCII_COLS: usize = 80usize
+const ASCII_ROWS: usize = 28usize
+const DEFAULT_HALFBLOCK_COLS: usize = 100usize
+const DEFAULT_HALFBLOCK_ROWS: usize = 30usize
+const MAX_HALFBLOCK_COLS: usize = 512usize
+const MAX_HALFBLOCK_ROWS: usize = 256usize
+const KITTY_B64_CHUNK: usize = 4096usize
+const NS_PER_SEC: i64 = 1_000_000_000i64
+const WRITE_POLL_TIMEOUT_MS: i32 = 10
+const MAX_WRITE_EAGAIN_RETRIES: u32 = 200u32
+
+enum TermMode {
+    None,
+    Kitty,
+    HalfBlock,
+    Ascii,
+}
+
+struct TermSignals {
+    sigint: signals.SignalFlag,
+    sigterm: signals.SignalFlag,
+}
 
 fn parse_u64_strict(s: Str) -> Option[u64] {
     let n = Slice.len(s)
@@ -82,6 +110,51 @@ fn write_stderr_line(msg: Str) {
     let _ = linux.write(2, "\n")
 }
 
+// Writes all bytes to stdout, waiting via poll on EAGAIN and returning false on fatal error.
+fn write_stdout_all(data: view [u8]) -> bool {
+    let total = Slice.len(data)
+    let neg_eagain = -i64.from(linux.EAGAIN)
+    let poll_fatal = linux.POLLERR | linux.POLLHUP | linux.POLLNVAL
+    var off: usize = 0usize
+    var eagain_retries: u32 = 0u32
+    loop {
+        if off >= total {
+            return true
+        }
+        let nw = linux.write(1, Slice.sub(data, off, total))
+        if nw > 0i64 {
+            off = off + usize.trunc(nw)
+            eagain_retries = 0u32
+        } else if nw == neg_eagain {
+            if eagain_retries >= MAX_WRITE_EAGAIN_RETRIES {
+                return false
+            }
+            eagain_retries = eagain_retries + 1u32
+            let (prc, rev0, _) = linux.poll2(1, linux.POLLOUT, -1, 0, WRITE_POLL_TIMEOUT_MS)
+            if (prc < 0) or ((rev0 & poll_fatal) != 0) {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+}
+
+fn install_term_signals() -> TermSignals {
+    let sigint = signals.SignalFlag.install(signals.SIGINT) catch |_| signals.SignalFlag.new()
+    let sigterm = signals.SignalFlag.install(signals.SIGTERM) catch |_| signals.SignalFlag.new()
+    TermSignals.{ sigint: move sigint, sigterm: move sigterm }
+}
+
+fn is_interrupted(in sigs: TermSignals) -> bool {
+    signals.SignalFlag.is_set(in sigs.sigint) or signals.SignalFlag.is_set(in sigs.sigterm)
+}
+
+fn restore_term_signals(inout sigs: TermSignals) {
+    let _ = signals.SignalFlag.restore(inout sigs.sigint)
+    let _ = signals.SignalFlag.restore(inout sigs.sigterm)
+}
+
 fn push_padded_3(inout out: String, v: u64) needs Alloc {
     if v < 10u64 {
         String.push_str(inout out, "00")
@@ -90,6 +163,101 @@ fn push_padded_3(inout out: String, v: u64) needs Alloc {
     }
     let s = String.fmt("{}", v)
     String.push_str(inout out, String.as_str(s))
+}
+
+fn push_u8_dec(inout out: Vec[u8], v: u8) needs Alloc {
+    if v >= 100u8 {
+        Vec.push(inout out, '0' + (v / 100u8))
+        Vec.push(inout out, '0' + ((v / 10u8) % 10u8))
+        Vec.push(inout out, '0' + (v % 10u8))
+    } else if v >= 10u8 {
+        Vec.push(inout out, '0' + (v / 10u8))
+        Vec.push(inout out, '0' + (v % 10u8))
+    } else {
+        Vec.push(inout out, '0' + v)
+    }
+}
+
+fn push_sgr_rgb(inout out: Vec[u8], r: u8, g: u8, b: u8) needs Alloc {
+    push_u8_dec(inout out, r)
+    Vec.push(inout out, ';')
+    push_u8_dec(inout out, g)
+    Vec.push(inout out, ';')
+    push_u8_dec(inout out, b)
+}
+
+fn push_header_line(inout out: Vec[u8], text: Str, limit_cols: bool, max_cols: usize) needs Alloc {
+    let n = Slice.len(text)
+    let keep = if limit_cols and (n > max_cols) { max_cols } else { n }
+    Vec.extend_from_slice(inout out, Slice.sub(text, 0usize, keep))
+    Vec.extend_from_slice(inout out, "\x1b[K\n")
+}
+
+fn frame_budget_ns(fps: u32) -> i64 {
+    if fps == 0u32 {
+        0i64
+    } else {
+        NS_PER_SEC / i64.from(fps)
+    }
+}
+
+fn pace_frame(t_start: i64, budget_ns: i64) {
+    if (budget_ns <= 0i64) or (t_start < 0i64) {
+        return
+    }
+    let t_end = linux.clock_monotonic_ns()
+    if t_end < 0i64 {
+        return
+    }
+    let elapsed = t_end - t_start
+    if (elapsed >= 0i64) and (elapsed < budget_ns) {
+        let _ = linux.nanosleep_ns(budget_ns - elapsed)
+    }
+}
+
+fn detect_term_mode() -> TermMode needs Alloc {
+    match env.get("TERM_PROGRAM") {
+        .Some(tp) => {
+            if str.eq_ignore_ascii_case(String.as_str(tp), "afterglow") {
+                return TermMode.Kitty
+            }
+        }
+        .None => {}
+    }
+    match env.get("KITTY_WINDOW_ID") {
+        .Some(kw) => {
+            if String.len(kw) > 0usize {
+                return TermMode.Kitty
+            }
+        }
+        .None => {}
+    }
+    match env.get("TERM") {
+        .Some(tv) => {
+            let lower = str.to_ascii_lower(String.as_str(tv))
+            let lower_s = String.as_str(lower)
+            if str.contains(lower_s, "kitty") or str.contains(lower_s, "afterglow") {
+                return TermMode.Kitty
+            }
+        }
+        .None => {}
+    }
+    TermMode.HalfBlock
+}
+
+fn probe_term_size(fallback_cols: usize, fallback_rows: usize) -> (bool, usize, usize) {
+    if !term.is_tty(1) {
+        return (false, fallback_cols, fallback_rows)
+    }
+    var ok = true
+    let ws = term.window_size(1) catch |_| {
+        ok = false
+        term.WindowSize.{ rows: 0u16, cols: 0u16, xpixel: 0u16, ypixel: 0u16 }
+    }
+    if (!ok) or (ws.cols == 0u16) or (ws.rows == 0u16) {
+        return (false, fallback_cols, fallback_rows)
+    }
+    (true, usize.from(ws.cols), usize.from(ws.rows))
 }
 
 fn step_flock_native(inout flock: sim.BoidsSim, dt: f32) {
@@ -137,62 +305,405 @@ fn step_flock_native(inout flock: sim.BoidsSim, dt: f32) {
     flock.frame = flock.frame + 1u32
 }
 
-fn run_term_preview(inout flock: sim.BoidsSim, steps: u32) needs Alloc {
-    let cell_count = TERM_COLS * TERM_ROWS
+fn pack_rgba_to_rgb24(src: view [u8], pixel_count: usize, inout dst: Vec[u8]) {
+    if (Slice.len(src) < (pixel_count * 4usize)) or (Vec.len(dst) < (pixel_count * 3usize)) {
+        return
+    }
+    var out = Vec.as_mut_slice(inout dst)
+    for p in 0usize..pixel_count {
+        let s_off = p * 4usize
+        let d_off = p * 3usize
+        out[d_off + 0usize] = src[s_off + 0usize]
+        out[d_off + 1usize] = src[s_off + 1usize]
+        out[d_off + 2usize] = src[s_off + 2usize]
+    }
+}
+
+// Downsamples the RGBA8888 trail framebuffer into RGB24 by selecting the brightest pixel per tile.
+// This keeps luminous boids and trails crisp against the dark slate background.
+fn downsample_rgba_peak(
+    src: view [u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    inout dst: Vec[u8],
+) {
+    if (src_w == 0usize) or (src_h == 0usize) or (dst_w == 0usize) or (dst_h == 0usize) {
+        return
+    }
+    let src_need = (src_w * src_h) * 4usize
+    let dst_need = (dst_w * dst_h) * 3usize
+    if (Slice.len(src) < src_need) or (Vec.len(dst) < dst_need) {
+        return
+    }
+    var out = Vec.as_mut_slice(inout dst)
+    for dy in 0usize..dst_h {
+        let y0 = (dy * src_h) / dst_h
+        var y1 = ((dy + 1usize) * src_h) / dst_h
+        if y1 <= y0 {
+            y1 = y0 + 1usize
+        }
+        if y1 > src_h {
+            y1 = src_h
+        }
+        let dst_row = dy * dst_w
+        for dx in 0usize..dst_w {
+            let x0 = (dx * src_w) / dst_w
+            var x1 = ((dx + 1usize) * src_w) / dst_w
+            if x1 <= x0 {
+                x1 = x0 + 1usize
+            }
+            if x1 > src_w {
+                x1 = src_w
+            }
+            var best_r = sim.BG_R
+            var best_g = sim.BG_G
+            var best_b = sim.BG_B
+            var best_lum: u32 = 0u32
+            var first = true
+            for sy in y0..y1 {
+                let row_off = sy * src_w
+                for sx in x0..x1 {
+                    let off = (row_off + sx) * 4usize
+                    let r = src[off + 0usize]
+                    let g = src[off + 1usize]
+                    let b = src[off + 2usize]
+                    let lum = u32.from(r) + u32.from(g) + u32.from(b)
+                    if first or (lum > best_lum) {
+                        best_r = r
+                        best_g = g
+                        best_b = b
+                        best_lum = lum
+                        first = false
+                    }
+                }
+            }
+            let d_off = (dst_row + dx) * 3usize
+            out[d_off + 0usize] = best_r
+            out[d_off + 1usize] = best_g
+            out[d_off + 2usize] = best_b
+        }
+    }
+}
+
+fn append_kitty_image(
+    inout frame_buf: Vec[u8],
+    b64_bytes: view [u8],
+    width: u32,
+    height: u32,
+    compressed: bool,
+    scale_cells: bool,
+    cell_cols: usize,
+    cell_rows: usize,
+) needs Alloc {
+    let b64_len = Slice.len(b64_bytes)
+    let first_end = if b64_len < KITTY_B64_CHUNK { b64_len } else { KITTY_B64_CHUNK }
+    let multi = b64_len > KITTY_B64_CHUNK
+
+    let comp_kv = if compressed { ",o=z" } else { "" }
+    let first_more = if multi { "1" } else { "0" }
+    let first_hdr = if scale_cells {
+        String.fmt(
+            "\x1b_Ga=T,f=24{},s={},v={},i=1,p=1,q=2,C=1,c={},r={},m={};",
+            comp_kv,
+            width,
+            height,
+            cell_cols,
+            cell_rows,
+            first_more,
+        )
+    } else {
+        String.fmt(
+            "\x1b_Ga=T,f=24{},s={},v={},i=1,p=1,q=2,C=1,m={};",
+            comp_kv,
+            width,
+            height,
+            first_more,
+        )
+    }
+    Vec.extend_from_slice(inout frame_buf, String.as_str(first_hdr))
+    Vec.extend_from_slice(inout frame_buf, Slice.sub(b64_bytes, 0usize, first_end))
+    Vec.extend_from_slice(inout frame_buf, "\x1b\\")
+
+    var off = first_end
+    loop {
+        if off >= b64_len {
+            break
+        }
+        let next_end = if (off + KITTY_B64_CHUNK) < b64_len { off + KITTY_B64_CHUNK } else { b64_len }
+        let is_last = next_end >= b64_len
+        if is_last {
+            Vec.extend_from_slice(inout frame_buf, "\x1b_Gm=0,q=2;")
+        } else {
+            Vec.extend_from_slice(inout frame_buf, "\x1b_Gm=1,q=2;")
+        }
+        Vec.extend_from_slice(inout frame_buf, Slice.sub(b64_bytes, off, next_end))
+        Vec.extend_from_slice(inout frame_buf, "\x1b\\")
+        off = next_end
+    }
+}
+
+fn run_term_kitty(inout flock: sim.BoidsSim, width: u32, height: u32, steps: u32, fps: u32) needs Alloc {
+    sim.init_framebuffer(inout flock, width, height)
+    let pixel_count = usize.from(flock.fb_width) * usize.from(flock.fb_height)
+    var rgb_buf = Vec.[u8].with_capacity(pixel_count * 3usize)
+    Vec.resize(inout rgb_buf, pixel_count * 3usize, 0u8)
+
+    let (is_tty, term_cols, term_rows) = probe_term_size(DEFAULT_HALFBLOCK_COLS, DEFAULT_HALFBLOCK_ROWS)
+    let img_cols = term_cols
+    let img_rows = if term_rows > 2usize { term_rows - 2usize } else { 1usize }
+    let exit_row = if term_rows > 2usize { term_rows } else { 3usize }
+    let budget_ns = frame_budget_ns(fps)
+
+    var sigs = install_term_signals()
+    var frame_buf = Vec.[u8].with_capacity(131072usize)
+    if write_stdout_all("\x1b[2J\x1b[H\x1b[?25l\x1b_Ga=d,d=I,i=1,q=2\x1b\\") {
+        for step_idx in 0u32..steps {
+            if is_interrupted(in sigs) {
+                break
+            }
+            let t_start = if budget_ns > 0i64 { linux.clock_monotonic_ns() } else { 0i64 }
+            step_flock_native(inout flock, DEFAULT_DT)
+            sim.render_rgba(inout flock)
+
+            pack_rgba_to_rgb24(Vec.as_slice(flock.fb), pixel_count, inout rgb_buf)
+            let compressed = deflate.zlib_compress(Vec.as_slice(rgb_buf))
+            let use_zlib = (Vec.len(compressed) > 0usize) and (Vec.len(compressed) < Vec.len(rgb_buf))
+            let b64 = if use_zlib {
+                base64.encode(Vec.as_slice(compressed))
+            } else {
+                base64.encode(Vec.as_slice(rgb_buf))
+            }
+
+            Vec.clear(inout frame_buf)
+            Vec.extend_from_slice(inout frame_buf, "\x1b[?2026h\x1b[H")
+            let hdr = String.fmt(
+                "Stria SoA Boids [kitty] | count={} | {}x{} | frame={}/{}",
+                flock.count,
+                flock.fb_width,
+                flock.fb_height,
+                step_idx + 1u32,
+                steps,
+            )
+            push_header_line(inout frame_buf, String.as_str(hdr), is_tty, term_cols)
+            append_kitty_image(
+                inout frame_buf,
+                String.as_str(b64),
+                flock.fb_width,
+                flock.fb_height,
+                use_zlib,
+                is_tty,
+                img_cols,
+                img_rows,
+            )
+            Vec.extend_from_slice(inout frame_buf, "\x1b[?2026l")
+
+            if !write_stdout_all(Vec.as_slice(frame_buf)) {
+                break
+            }
+            if is_interrupted(in sigs) {
+                break
+            }
+            pace_frame(t_start, budget_ns)
+        }
+    }
+
+    if is_tty {
+        let exit_seq = String.fmt("\x1b[{};1H\x1b[?25h", exit_row)
+        let _ = write_stdout_all(String.as_str(exit_seq))
+    } else {
+        let _ = write_stdout_all("\x1b[?25h\n")
+    }
+    restore_term_signals(inout sigs)
+}
+
+fn run_term_halfblock(inout flock: sim.BoidsSim, width: u32, height: u32, steps: u32, fps: u32) needs Alloc {
+    sim.init_framebuffer(inout flock, width, height)
+    let src_w = usize.from(flock.fb_width)
+    let src_h = usize.from(flock.fb_height)
+
+    let (is_tty, raw_cols, raw_rows) = probe_term_size(DEFAULT_HALFBLOCK_COLS, DEFAULT_HALFBLOCK_ROWS)
+    var cols = DEFAULT_HALFBLOCK_COLS
+    var cell_rows = DEFAULT_HALFBLOCK_ROWS
+    if is_tty {
+        cols = if raw_cols > MAX_HALFBLOCK_COLS { MAX_HALFBLOCK_COLS } else { raw_cols }
+        let avail_rows = if raw_rows > 2usize { raw_rows - 2usize } else { 1usize }
+        cell_rows = if avail_rows > MAX_HALFBLOCK_ROWS { MAX_HALFBLOCK_ROWS } else { avail_rows }
+    }
+    let pix_w = cols
+    let pix_h = cell_rows * 2usize
+    let budget_ns = frame_budget_ns(fps)
+
+    var scaled_rgb = Vec.[u8].with_capacity((pix_w * pix_h) * 3usize)
+    Vec.resize(inout scaled_rgb, (pix_w * pix_h) * 3usize, 0u8)
+
+    var sigs = install_term_signals()
+    var frame_buf = Vec.[u8].with_capacity((cols * cell_rows * 16usize) + 512usize)
+    if write_stdout_all("\x1b[2J\x1b[H\x1b[?25l") {
+        for step_idx in 0u32..steps {
+            if is_interrupted(in sigs) {
+                break
+            }
+            let t_start = if budget_ns > 0i64 { linux.clock_monotonic_ns() } else { 0i64 }
+            step_flock_native(inout flock, DEFAULT_DT)
+            sim.render_rgba(inout flock)
+
+            downsample_rgba_peak(Vec.as_slice(flock.fb), src_w, src_h, pix_w, pix_h, inout scaled_rgb)
+            let rgb = Vec.as_slice(scaled_rgb)
+
+            Vec.clear(inout frame_buf)
+            Vec.extend_from_slice(inout frame_buf, "\x1b[?2026h\x1b[H")
+            let hdr = String.fmt(
+                "Stria SoA Boids [halfblock] | count={} | {}x{}px | frame={}/{}",
+                flock.count,
+                pix_w,
+                pix_h,
+                step_idx + 1u32,
+                steps,
+            )
+            push_header_line(inout frame_buf, String.as_str(hdr), is_tty, raw_cols)
+
+            for row in 0usize..cell_rows {
+                let top_row = (row * 2usize) * pix_w
+                let bot_row = ((row * 2usize) + 1usize) * pix_w
+                var has_prev = false
+                var prev_r1: u8 = 0u8
+                var prev_g1: u8 = 0u8
+                var prev_b1: u8 = 0u8
+                var prev_r2: u8 = 0u8
+                var prev_g2: u8 = 0u8
+                var prev_b2: u8 = 0u8
+
+                for col in 0usize..cols {
+                    let top_off = (top_row + col) * 3usize
+                    let bot_off = (bot_row + col) * 3usize
+                    let r1 = rgb[top_off + 0usize]
+                    let g1 = rgb[top_off + 1usize]
+                    let b1 = rgb[top_off + 2usize]
+                    let r2 = rgb[bot_off + 0usize]
+                    let g2 = rgb[bot_off + 1usize]
+                    let b2 = rgb[bot_off + 2usize]
+
+                    let fg_same = has_prev and (r1 == prev_r1) and (g1 == prev_g1) and (b1 == prev_b1)
+                    let bg_same = has_prev and (r2 == prev_r2) and (g2 == prev_g2) and (b2 == prev_b2)
+                    if (!fg_same) and (!bg_same) {
+                        Vec.extend_from_slice(inout frame_buf, "\x1b[38;2;")
+                        push_sgr_rgb(inout frame_buf, r1, g1, b1)
+                        Vec.extend_from_slice(inout frame_buf, ";48;2;")
+                        push_sgr_rgb(inout frame_buf, r2, g2, b2)
+                        Vec.push(inout frame_buf, 'm')
+                    } else if !fg_same {
+                        Vec.extend_from_slice(inout frame_buf, "\x1b[38;2;")
+                        push_sgr_rgb(inout frame_buf, r1, g1, b1)
+                        Vec.push(inout frame_buf, 'm')
+                    } else if !bg_same {
+                        Vec.extend_from_slice(inout frame_buf, "\x1b[48;2;")
+                        push_sgr_rgb(inout frame_buf, r2, g2, b2)
+                        Vec.push(inout frame_buf, 'm')
+                    }
+                    Vec.extend_from_slice(inout frame_buf, "▀")
+                    prev_r1 = r1
+                    prev_g1 = g1
+                    prev_b1 = b1
+                    prev_r2 = r2
+                    prev_g2 = g2
+                    prev_b2 = b2
+                    has_prev = true
+                }
+                if (row + 1usize) < cell_rows {
+                    Vec.extend_from_slice(inout frame_buf, "\x1b[0m\n")
+                } else {
+                    Vec.extend_from_slice(inout frame_buf, "\x1b[0m")
+                }
+            }
+            Vec.extend_from_slice(inout frame_buf, "\x1b[?2026l")
+
+            if !write_stdout_all(Vec.as_slice(frame_buf)) {
+                break
+            }
+            if is_interrupted(in sigs) {
+                break
+            }
+            pace_frame(t_start, budget_ns)
+        }
+    }
+
+    let _ = write_stdout_all("\x1b[0m\x1b[?25h\n")
+    restore_term_signals(inout sigs)
+}
+
+fn run_term_ascii(inout flock: sim.BoidsSim, steps: u32, fps: u32) needs Alloc {
+    let cell_count = ASCII_COLS * ASCII_ROWS
     var grid_dir = Vec.[u8].with_capacity(cell_count)
     Vec.resize(inout grid_dir, cell_count, 0u8)
 
-    var frame_buf = String.with_capacity((cell_count * 4usize) + 256usize)
-    io.print("\x1b[2J\x1b[?25l")
+    let (is_tty, term_cols, _) = probe_term_size(ASCII_COLS, ASCII_ROWS)
+    let budget_ns = frame_budget_ns(fps)
+    var sigs = install_term_signals()
+    var frame_buf = Vec.[u8].with_capacity((cell_count * 4usize) + 256usize)
+    if write_stdout_all("\x1b[2J\x1b[H\x1b[?25l") {
+        for step_idx in 0u32..steps {
+            if is_interrupted(in sigs) {
+                break
+            }
+            let t_start = if budget_ns > 0i64 { linux.clock_monotonic_ns() } else { 0i64 }
+            step_flock_native(inout flock, DEFAULT_DT)
 
-    for step_idx in 0u32..steps {
-        step_flock_native(inout flock, DEFAULT_DT)
+            var dir_sl = Vec.as_mut_slice(inout grid_dir)
+            Slice.fill(inout dir_sl, 0u8)
 
-        var dir_sl = Vec.as_mut_slice(inout grid_dir)
-        Slice.fill(inout dir_sl, 0u8)
+            let px = Vec.as_slice(flock.px)
+            let py = Vec.as_slice(flock.py)
+            let vx = Vec.as_slice(flock.vx)
+            let vy = Vec.as_slice(flock.vy)
+            let sx = f32.from(ASCII_COLS) / flock.world_w
+            let sy = f32.from(ASCII_ROWS) / flock.world_h
 
-        let px = Vec.as_slice(flock.px)
-        let py = Vec.as_slice(flock.py)
-        let vx = Vec.as_slice(flock.vx)
-        let vy = Vec.as_slice(flock.vy)
-        let sx = f32.from(TERM_COLS) / flock.world_w
-        let sy = f32.from(TERM_ROWS) / flock.world_h
-
-        for i in 0usize..flock.count {
-            let fx = px[i] * sx
-            let fy = py[i] * sy
-            if (fx >= 0.0f32) and (fy >= 0.0f32) and (fx < f32.from(TERM_COLS)) and
-                (fy < f32.from(TERM_ROWS)) {
-                let ux = usize.from(i32.trunc(fx))
-                let uy = usize.from(i32.trunc(fy))
-                if (ux < TERM_COLS) and (uy < TERM_ROWS) {
-                    dir_sl[(uy * TERM_COLS) + ux] = direction_code(vx[i], vy[i])
+            for i in 0usize..flock.count {
+                let fx = px[i] * sx
+                let fy = py[i] * sy
+                if (fx >= 0.0f32) and (fy >= 0.0f32) and (fx < f32.from(ASCII_COLS)) and
+                    (fy < f32.from(ASCII_ROWS)) {
+                    let ux = usize.from(i32.trunc(fx))
+                    let uy = usize.from(i32.trunc(fy))
+                    if (ux < ASCII_COLS) and (uy < ASCII_ROWS) {
+                        dir_sl[(uy * ASCII_COLS) + ux] = direction_code(vx[i], vy[i])
+                    }
                 }
             }
-        }
 
-        String.clear(inout frame_buf)
-        String.push_str(inout frame_buf, "\x1b[H")
-        let hdr = String.fmt(
-            "Stria SoA Boids | count={} | frame={}/{}\n",
-            flock.count,
-            step_idx + 1u32,
-            steps,
-        )
-        String.push_str(inout frame_buf, String.as_str(hdr))
+            Vec.clear(inout frame_buf)
+            Vec.extend_from_slice(inout frame_buf, "\x1b[?2026h\x1b[H")
+            let hdr = String.fmt(
+                "Stria SoA Boids [ascii] | count={} | frame={}/{}",
+                flock.count,
+                step_idx + 1u32,
+                steps,
+            )
+            push_header_line(inout frame_buf, String.as_str(hdr), is_tty, term_cols)
 
-        for row in 0usize..TERM_ROWS {
-            let base = row * TERM_COLS
-            for col in 0usize..TERM_COLS {
-                String.push_str(inout frame_buf, glyph_for_code(dir_sl[base + col]))
+            for row in 0usize..ASCII_ROWS {
+                let base = row * ASCII_COLS
+                for col in 0usize..ASCII_COLS {
+                    Vec.extend_from_slice(inout frame_buf, glyph_for_code(dir_sl[base + col]))
+                }
+                Vec.push(inout frame_buf, '\n')
             }
-            String.push_str(inout frame_buf, "\n")
+            Vec.extend_from_slice(inout frame_buf, "\x1b[?2026l")
+
+            if !write_stdout_all(Vec.as_slice(frame_buf)) {
+                break
+            }
+            if is_interrupted(in sigs) {
+                break
+            }
+            pace_frame(t_start, budget_ns)
         }
-        io.print(String.as_str(frame_buf))
-        let _ = linux.nanosleep_ns(TERM_FRAME_NS)
     }
 
-    io.print("\x1b[?25h")
+    let _ = write_stdout_all("\x1b[?25h")
+    restore_term_signals(inout sigs)
 }
 
 fn main(args: view [Str]) -> i32 needs Alloc {
@@ -201,7 +712,10 @@ fn main(args: view [Str]) -> i32 needs Alloc {
     var seed: u64 = DEFAULT_SEED
     var width: u32 = DEFAULT_WIDTH
     var height: u32 = DEFAULT_HEIGHT
-    var term_mode = false
+    var has_width = false
+    var has_height = false
+    var term_mode = TermMode.None
+    var fps: u32 = DEFAULT_TERM_FPS
 
     let argc = Slice.len(args)
     var i: usize = 1usize
@@ -211,10 +725,27 @@ fn main(args: view [Str]) -> i32 needs Alloc {
         }
         let arg = args[i]
         if arg == "--term" {
-            term_mode = true
+            term_mode = detect_term_mode()
+            i = i + 1usize
+        } else if str.starts_with(arg, "--term=") {
+            let mode_str = Slice.sub(arg, 7usize, Slice.len(arg))
+            if mode_str == "kitty" {
+                term_mode = TermMode.Kitty
+            } else if mode_str == "halfblock" {
+                term_mode = TermMode.HalfBlock
+            } else if mode_str == "ascii" {
+                term_mode = TermMode.Ascii
+            } else {
+                let msg = String.fmt(
+                    "error: invalid terminal mode '{}' (expected kitty, halfblock, or ascii)",
+                    mode_str,
+                )
+                write_stderr_line(String.as_str(msg))
+                return 1
+            }
             i = i + 1usize
         } else if (arg == "--count") or (arg == "--steps") or (arg == "--seed") or
-            (arg == "--width") or (arg == "--height") {
+            (arg == "--width") or (arg == "--height") or (arg == "--fps") {
             if (i + 1usize) >= argc {
                 let msg = String.fmt("error: missing value for '{}'", arg)
                 write_stderr_line(String.as_str(msg))
@@ -255,12 +786,20 @@ fn main(args: view [Str]) -> i32 needs Alloc {
                     return 1
                 }
                 width = u32.trunc(parsed)
-            } else {
+                has_width = true
+            } else if arg == "--height" {
                 if (parsed == 0u64) or (parsed > u64.from(sim.MAX_FB_DIM)) {
                     write_stderr_line("error: --height must be in 1..8192")
                     return 1
                 }
                 height = u32.trunc(parsed)
+                has_height = true
+            } else {
+                if parsed > MAX_U32_U64 {
+                    write_stderr_line("error: --fps exceeds u32 maximum")
+                    return 1
+                }
+                fps = u32.trunc(parsed)
             }
             i = i + 2usize
         } else {
@@ -270,13 +809,42 @@ fn main(args: view [Str]) -> i32 needs Alloc {
         }
     }
 
+    match term_mode {
+        .Kitty => {
+            if !has_width {
+                width = DEFAULT_KITTY_WIDTH
+            }
+            if !has_height {
+                height = DEFAULT_KITTY_HEIGHT
+            }
+        }
+        _ => {}
+    }
+
     var flock = sim.init_flock(count, f32.from(width), f32.from(height), seed)
-    if term_mode {
-        run_term_preview(inout flock, steps)
-        let term_sum = sim.flock_checksum(flock)
-        let term_line = String.fmt("boids={} steps={} checksum={}", flock.count, steps, term_sum)
-        io.println(String.as_str(term_line))
-        return 0
+    match term_mode {
+        .Kitty => {
+            run_term_kitty(inout flock, width, height, steps, fps)
+            let term_sum = sim.flock_checksum(flock)
+            let term_line = String.fmt("boids={} steps={} checksum={}", flock.count, steps, term_sum)
+            io.println(String.as_str(term_line))
+            return 0
+        }
+        .HalfBlock => {
+            run_term_halfblock(inout flock, width, height, steps, fps)
+            let term_sum = sim.flock_checksum(flock)
+            let term_line = String.fmt("boids={} steps={} checksum={}", flock.count, steps, term_sum)
+            io.println(String.as_str(term_line))
+            return 0
+        }
+        .Ascii => {
+            run_term_ascii(inout flock, steps, fps)
+            let term_sum = sim.flock_checksum(flock)
+            let term_line = String.fmt("boids={} steps={} checksum={}", flock.count, steps, term_sum)
+            io.println(String.as_str(term_line))
+            return 0
+        }
+        .None => {}
     }
 
     let t0 = linux.clock_monotonic_ns()
