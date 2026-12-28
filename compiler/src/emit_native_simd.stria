@@ -221,19 +221,21 @@ fn emit_vectorized_loop_core(
     let has_src2 = (plan_kind == rvsdg_native.VEC_KIND_MAP_BIN) or (plan_kind == rvsdg_native.VEC_KIND_MAP_AFFINE)
     let has_scalar = (plan_kind == rvsdg_native.VEC_KIND_MAP_SCALAR) or (plan_kind == rvsdg_native.VEC_KIND_MAP_AFFINE)
 
-    // Save borrowed GP registers so all live outer locals remain untouched.
+    // Save borrowed GP registers and XMM3 so all live outer locals remain untouched.
     let sv_rsi = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
     let sv_rdi = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
     let sv_r8 = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
     let sv_r9 = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
     let sv_r10 = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
     let sv_r11 = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+    let sv_xmm3 = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
     x86_64.mov_mr64(inout em.cb, x86_64.RBP, sv_rsi, x86_64.RSI)
     x86_64.mov_mr64(inout em.cb, x86_64.RBP, sv_rdi, x86_64.RDI)
     x86_64.mov_mr64(inout em.cb, x86_64.RBP, sv_r8, x86_64.R8)
     x86_64.mov_mr64(inout em.cb, x86_64.RBP, sv_r9, x86_64.R9)
     x86_64.mov_mr64(inout em.cb, x86_64.RBP, sv_r10, x86_64.R10)
     x86_64.mov_mr64(inout em.cb, x86_64.RBP, sv_r11, x86_64.R11)
+    x86_64.movdqu_mx(inout em.cb, x86_64.RBP, sv_xmm3, x86_64.XMM3)
 
     if !is_reduce {
         x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, dst_ptr_slot)
@@ -521,13 +523,14 @@ fn emit_vectorized_loop_core(
     x86_64.mov_mr64(inout em.cb, x86_64.RBP, rem_slot, x86_64.R9)
     x86_64.mov_mr64(inout em.cb, x86_64.RBP, done_cnt_slot, x86_64.R10)
 
-    // Restore all borrowed GP registers.
+    // Restore all borrowed GP registers and XMM3.
     x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, sv_rsi)
     x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, sv_rdi)
     x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, sv_r8)
     x86_64.mov_rm64(inout em.cb, x86_64.R9, x86_64.RBP, sv_r9)
     x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, sv_r10)
     x86_64.mov_rm64(inout em.cb, x86_64.R11, x86_64.RBP, sv_r11)
+    x86_64.movdqu_xm(inout em.cb, x86_64.XMM3, x86_64.RBP, sv_xmm3)
 }
 
 @flat
@@ -1093,4 +1096,84 @@ pub fn emit_simd_u8x16_sum_xmm0(inout em: emit_native_model.NativeEmitter, v_slo
         x86_64.add_rr32(inout em.cb, x86_64.RAX, x86_64.RCX)
     }
     x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
+}
+
+// Emits IEEE-754 branch jumps after ucomiss/ucomisd(lhs, rhs) in EFLAGS.
+pub fn emit_float_cmp_jcc_flags(
+    inout em: emit_native_model.NativeEmitter,
+    op: u8,
+    target_lbl: u32,
+    branch_on_true: bool,
+) needs Alloc {
+    if op == token.TOK_GT {
+        x86_64.jcc_label(inout em.cb, if branch_on_true { x86_64.CC_A } else { x86_64.CC_BE }, target_lbl)
+        return
+    }
+    if op == token.TOK_GT_EQ {
+        x86_64.jcc_label(inout em.cb, if branch_on_true { x86_64.CC_AE } else { x86_64.CC_B }, target_lbl)
+        return
+    }
+    if op == token.TOK_LT {
+        if branch_on_true {
+            let skip = x86_64.new_label(inout em.cb)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_P, skip)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_B, target_lbl)
+            x86_64.bind_label(inout em.cb, skip)
+        } else {
+            x86_64.jcc_label(inout em.cb, x86_64.CC_P, target_lbl)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_AE, target_lbl)
+        }
+        return
+    }
+    if op == token.TOK_LT_EQ {
+        if branch_on_true {
+            let skip = x86_64.new_label(inout em.cb)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_P, skip)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_BE, target_lbl)
+            x86_64.bind_label(inout em.cb, skip)
+        } else {
+            x86_64.jcc_label(inout em.cb, x86_64.CC_P, target_lbl)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_A, target_lbl)
+        }
+        return
+    }
+    let want_eq = ((op == token.TOK_EQ_EQ) and branch_on_true) or ((op == token.TOK_BANG_EQ) and (!branch_on_true))
+    if want_eq {
+        let skip = x86_64.new_label(inout em.cb)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_P, skip)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, target_lbl)
+        x86_64.bind_label(inout em.cb, skip)
+    } else {
+        x86_64.jcc_label(inout em.cb, x86_64.CC_P, target_lbl)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, target_lbl)
+    }
+}
+
+// Emits a fused IEEE-754 register-register float comparison and conditional branch.
+pub fn emit_float_cmp_jcc(
+    inout em: emit_native_model.NativeEmitter,
+    op: u8,
+    is_f32: bool,
+    lhs_xmm: u8,
+    rhs_xmm: u8,
+    target_lbl: u32,
+    branch_on_true: bool,
+) needs Alloc {
+    // Swap operands for < and <= so a single ja/jbe/jae/jb handles ordered and NaN cases.
+    if (op == token.TOK_LT) or (op == token.TOK_LT_EQ) {
+        if is_f32 {
+            x86_64.ucomiss(inout em.cb, rhs_xmm, lhs_xmm)
+        } else {
+            x86_64.ucomisd(inout em.cb, rhs_xmm, lhs_xmm)
+        }
+        let swapped_op = if op == token.TOK_LT { token.TOK_GT } else { token.TOK_GT_EQ }
+        emit_float_cmp_jcc_flags(inout em, swapped_op, target_lbl, branch_on_true)
+        return
+    }
+    if is_f32 {
+        x86_64.ucomiss(inout em.cb, lhs_xmm, rhs_xmm)
+    } else {
+        x86_64.ucomisd(inout em.cb, lhs_xmm, rhs_xmm)
+    }
+    emit_float_cmp_jcc_flags(inout em, op, target_lbl, branch_on_true)
 }

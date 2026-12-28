@@ -43,6 +43,7 @@ struct RegScan {
     gp_hint: Vec[u32],
     gp_abi_hint: Vec[u8],
     xmm_hint: Vec[u32],
+    xmm_abi_hint: Vec[u8],
     const_valid: Vec[u8],
     const_val: Vec[u64],
     inline_plan_all: bool,
@@ -52,6 +53,7 @@ struct RegScan {
     real_local_count: usize,
     seen_locals: Vec[u32],
     call_clobbers: Vec[u32],
+    call_weights: Vec[u32],
     r89_clobbers: Vec[u32],
     scratch_gp_clobbers: Vec[u32],
     pos: u32,
@@ -83,6 +85,11 @@ fn scan_record_call(inout rs: RegScan) needs Alloc {
     let p = rs.pos + 1u32
     rs.pos = p
     Vec.push(inout rs.call_clobbers, p)
+    let lsh = rs.loop_depth * 3u32
+    let bpen = rs.branch_depth * 2u32
+    let eff = if lsh > bpen { lsh - bpen } else { 0u32 }
+    let sh = if eff > 18u32 { 18u32 } else { eff }
+    Vec.push(inout rs.call_weights, 1u32 << sh)
 }
 
 fn scan_record_r89(inout rs: RegScan) needs Alloc {
@@ -410,14 +417,15 @@ fn scan_expr_regalloc(inout rs: RegScan, in pool: ast.AstPool, in sr: sema.SemaR
         let rhs = pool.b[idx]
         scan_expr_regalloc(inout rs, pool, sr, strings, inline_cands, cur_fn, lhs)
         scan_expr_regalloc(inout rs, pool, sr, strings, inline_cands, cur_fn, rhs)
-        // Extend immutable LHS local liveness past RHS because binary codegen reads lreg/lxreg after evaluating RHS.
+        // Extend LHS local liveness past RHS when binary codegen reads lreg/lxreg after evaluating RHS.
         if (nk == ast.NODE_BINARY_EXPR) and (lhs != ast.INVALID_NODE) and
             (pool.kinds[usize.from(lhs)] == ast.NODE_IDENT_EXPR) and
             (emit_native_model.node_tk(sr, lhs) == sema.TGT_LOCAL) {
             let lid = emit_native_model.node_tgt(sr, lhs)
             let li = usize.from(lid)
             if (lid != 0u32) and (li < Vec.len(rs.last_pos)) and
-                (rs.first_pos[li] != x86_64.INVALID_POS) and (!sema.local_at(sr, li).is_mut) {
+                (rs.first_pos[li] != x86_64.INVALID_POS) and
+                ((!sema.local_at(sr, li).is_mut) or emit_native_model.is_scalar_float(sr.types, sema.local_at(sr, li).ty)) {
                 rs.pos = rs.pos + 1u32
                 if rs.pos > rs.last_pos[li] {
                     rs.last_pos[li] = rs.pos
@@ -1254,11 +1262,11 @@ fn find_reg_pool_idx(in pool: [u8; 11], reg: u8) -> usize {
     11usize
 }
 
-fn find_xmm_pool_idx(in pool: [u8; 12], reg: u8) -> usize {
-    for ri in 0usize..12usize {
+fn find_xmm_pool_idx(in pool: [u8; 13], reg: u8) -> usize {
+    for ri in 0usize..13usize {
         if pool[ri] == reg { return ri }
     }
-    12usize
+    13usize
 }
 
 // Runs loop-weighted priority linear-scan register allocation with move coalescing
@@ -1272,6 +1280,8 @@ pub fn analyze_function_regalloc(
 ) needs Alloc {
     Vec.clear(inout em.cur_used_regs)
     Vec.clear(inout em.cur_unused_caller_gp)
+    Vec.clear(inout em.cur_call_saved_xmm_regs)
+    Vec.clear(inout em.cur_call_saved_xmm_slots)
     Vec.clear(inout em.wild_for_nodes)
     Vec.clear(inout em.wild_for_vlids)
     let local_count = sema.local_count(sr)
@@ -1342,6 +1352,8 @@ pub fn analyze_function_regalloc(
     Vec.resize(inout rs_gp_abi_hint, local_count, emit_native_model.REG_NONE)
     var rs_xmm_hint = Vec.[u32].with_capacity(total_count)
     Vec.resize(inout rs_xmm_hint, total_count, 0u32)
+    var rs_xmm_abi_hint = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout rs_xmm_abi_hint, local_count, emit_native_model.REG_NONE)
     var rs_const_valid = Vec.[u8].with_capacity(local_count)
     Vec.resize(inout rs_const_valid, local_count, 0u8)
     var rs_const_val = Vec.[u64].with_capacity(local_count)
@@ -1355,7 +1367,7 @@ pub fn analyze_function_regalloc(
     var rs_inline_nodes = Vec.[u32].with_capacity(Vec.len(em.cur_inline_plan.approved_call_nodes))
     Vec.extend_from_slice(inout rs_inline_nodes, Vec.as_slice(em.cur_inline_plan.approved_call_nodes))
 
-    // Compute ABI incoming register hints for 64-bit scalar GP parameters when no large aggregate param exists.
+    // Compute ABI incoming register hints for 64-bit scalar GP and float/SIMD XMM parameters when no large aggregate param exists.
     let pcount = Vec.len(sr.fns[fidx].params)
     let ret_ty_p = emit_native_model.unwrap_distinct(sr.types, sr.fns[fidx].return_type)
     let ret_is_agg_p = emit_native_model.is_aggregate(sr.types, ret_ty_p) or (sr.fns[fidx].error_type != types.TY_ERROR)
@@ -1371,13 +1383,19 @@ pub fn analyze_function_regalloc(
         }
     }
     var abi_gp_idx: usize = if ret_is_agg_p { 1usize } else { 0usize }
+    var abi_xmm_idx: usize = 0usize
     for pi in 0usize..pcount {
         let param = sr.fns[fidx].params[pi]
         let pty = emit_native_model.unwrap_distinct(sr.types, param.ty)
         let by_ptr = types.is_param_passed_by_ptr(sr.types, pty, param.mode)
         if by_ptr or emit_native_model.is_aggregate(sr.types, pty) {
             abi_gp_idx = abi_gp_idx + 1usize
-        } else if (!emit_native_model.is_scalar_float(sr.types, pty)) and (!emit_native_model.is_simd_128(sr.types, pty)) and (!emit_native_model.is_unit_or_never(sr.types, pty)) {
+        } else if emit_native_model.is_scalar_float(sr.types, pty) or emit_native_model.is_simd_128(sr.types, pty) {
+            if (!has_large_agg_p) and (abi_xmm_idx >= 3usize) and (abi_xmm_idx < 8usize) {
+                rs_xmm_abi_hint[usize.from(param.local_id)] = u8.trunc(abi_xmm_idx)
+            }
+            abi_xmm_idx = abi_xmm_idx + 1usize
+        } else if !emit_native_model.is_unit_or_never(sr.types, pty) {
             if (!has_large_agg_p) and (abi_gp_idx < 6usize) and (emit_native_model.int_bit_width(sr.types, pty) == 64u32) {
                 let areg = emit_native_model.gp_arg_reg(abi_gp_idx)
                 if (areg == x86_64.RDI) or (areg == x86_64.RSI) or (areg == x86_64.R8) or (areg == x86_64.R9) {
@@ -1402,6 +1420,7 @@ pub fn analyze_function_regalloc(
         gp_hint: move rs_gp_hint,
         gp_abi_hint: move rs_gp_abi_hint,
         xmm_hint: move rs_xmm_hint,
+        xmm_abi_hint: move rs_xmm_abi_hint,
         const_valid: move rs_const_valid,
         const_val: move rs_const_val,
         inline_plan_all: em.cur_inline_plan.all_approved,
@@ -1411,6 +1430,7 @@ pub fn analyze_function_regalloc(
         real_local_count: local_count,
         seen_locals: Vec.[u32].new(),
         call_clobbers: Vec.[u32].new(),
+        call_weights: Vec.[u32].new(),
         r89_clobbers: Vec.[u32].new(),
         scratch_gp_clobbers: Vec.[u32].new(),
         pos: 0u32,
@@ -1470,6 +1490,10 @@ pub fn analyze_function_regalloc(
     }
 
     // Clear previous register assignments, finalize rematerializable constants, and partition intervals.
+    var total_call_w: u32 = 0u32
+    for ci in 0usize..Vec.len(rs.call_weights) {
+        total_call_w = total_call_w +| rs.call_weights[ci]
+    }
     let seen_n = Vec.len(rs.seen_locals)
     var gp_intervals = Vec.[LiveInterval].new()
     var xmm_intervals = Vec.[LiveInterval].new()
@@ -1511,20 +1535,25 @@ pub fn analyze_function_regalloc(
                         crosses_scratch: x_scr,
                     },
                 )
-            } else if (rs.local_class[li] == 2u8) and (!x_call) {
-                Vec.push(
-                    inout xmm_intervals,
-                    LiveInterval.{
-                        lid: lid,
-                        first_pos: fp,
-                        last_pos: lp,
-                        weight: rs.weight[li],
-                        reg: emit_native_model.REG_NONE,
-                        crosses_call: false,
-                        crosses_r89: false,
-                        crosses_scratch: false,
-                    },
-                )
+            } else if rs.local_class[li] == 2u8 {
+                let xmm_profitable = (!x_call) or
+                    (rs.weight[li] > (total_call_w +| total_call_w)) or
+                    ((rs.weight[li] > rs.touch_count[li]) and (rs.weight[li] >= total_call_w))
+                if xmm_profitable {
+                    Vec.push(
+                        inout xmm_intervals,
+                        LiveInterval.{
+                            lid: lid,
+                            first_pos: fp,
+                            last_pos: lp,
+                            weight: rs.weight[li],
+                            reg: emit_native_model.REG_NONE,
+                            crosses_call: x_call,
+                            crosses_r89: false,
+                            crosses_scratch: false,
+                        },
+                    )
+                }
             }
         }
     }
@@ -1662,7 +1691,8 @@ pub fn analyze_function_regalloc(
         Vec.push(inout em.cur_unused_caller_gp, x86_64.RSI)
     }
 
-    // 2. Loop-weighted priority call-free XMM allocation over XMM4..XMM15 (XMM0..XMM3 stay scratch).
+    // 2. Loop-weighted priority XMM allocation over XMM4..XMM15 and XMM3 (XMM0..XMM2 stay scratch).
+    // Preserve call-crossing intervals around calls in dedicated 16-byte frame save slots.
     let xmm_count = Vec.len(xmm_intervals)
     if xmm_count > 0usize {
         for i in 1usize..xmm_count {
@@ -1676,6 +1706,8 @@ pub fn analyze_function_regalloc(
                 var before = false
                 if key.weight != prev.weight {
                     before = key.weight > prev.weight
+                } else if key.crosses_call != prev.crosses_call {
+                    before = key.crosses_call
                 } else if k_span != p_span {
                     before = k_span < p_span
                 } else if key.first_pos != prev.first_pos {
@@ -1690,16 +1722,18 @@ pub fn analyze_function_regalloc(
             xmm_intervals[j] = key
         }
 
-        var xmm_pool: [u8; 12] = [
+        var xmm_pool: [u8; 13] = [
             x86_64.XMM4, x86_64.XMM5, x86_64.XMM6, x86_64.XMM7,
             x86_64.XMM8, x86_64.XMM9, x86_64.XMM10, x86_64.XMM11,
             x86_64.XMM12, x86_64.XMM13, x86_64.XMM14, x86_64.XMM15,
+            x86_64.XMM3,
         ]
+        var xmm_call_saved: [u8; 13] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
 
         for ii in 0usize..xmm_count {
             let cur = xmm_intervals[ii]
             let cli = usize.from(cur.lid)
-            var chosen_ri: usize = 12usize
+            var chosen_ri: usize = 13usize
 
             // Forward 2-address / copy XMM coalescing hint.
             if (cli < Vec.len(rs.xmm_hint)) and (rs.xmm_hint[cli] != 0u32) {
@@ -1713,7 +1747,7 @@ pub fn analyze_function_regalloc(
                 }
             }
             // Reverse XMM coalescing hint.
-            if chosen_ri == 12usize {
+            if chosen_ri == 13usize {
                 for k in 0usize..ii {
                     let oreg = xmm_intervals[k].reg
                     let oli = usize.from(xmm_intervals[k].lid)
@@ -1724,8 +1758,15 @@ pub fn analyze_function_regalloc(
                     }
                 }
             }
-            if chosen_ri == 12usize {
-                for ri in 0usize..12usize {
+            // Incoming SysV ABI float/SIMD parameter register hint (XMM3..XMM7).
+            if (chosen_ri == 13usize) and (cli < local_count) and (rs.xmm_abi_hint[cli] != emit_native_model.REG_NONE) {
+                let areg = rs.xmm_abi_hint[cli]
+                if !interval_reg_conflicts(xmm_intervals, ii, areg, cur.first_pos, cur.last_pos) {
+                    chosen_ri = find_xmm_pool_idx(xmm_pool, areg)
+                }
+            }
+            if chosen_ri == 13usize {
+                for ri in 0usize..13usize {
                     let cand = xmm_pool[ri]
                     if !interval_reg_conflicts(xmm_intervals, ii, cand, cur.first_pos, cur.last_pos) {
                         chosen_ri = ri
@@ -1734,10 +1775,19 @@ pub fn analyze_function_regalloc(
                 }
             }
 
-            if chosen_ri < 12usize {
+            if chosen_ri < 13usize {
                 let assigned = xmm_pool[chosen_ri]
                 em.local_xmm_reg[cli] = assigned
                 xmm_intervals[ii].reg = assigned
+                if cur.crosses_call {
+                    xmm_call_saved[chosen_ri] = 1u8
+                }
+            }
+        }
+
+        for ri in 0usize..13usize {
+            if xmm_call_saved[ri] != 0u8 {
+                Vec.push(inout em.cur_call_saved_xmm_regs, xmm_pool[ri])
             }
         }
     }
