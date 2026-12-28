@@ -1,0 +1,3950 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/crypto/tls13
+
+// Pure portable RFC 8446 TLS 1.3 record layer, key schedule, and Client/Server state machines.
+
+import std/crypto/aes_gcm as aes_gcm
+import std/crypto/chacha20 as chacha20
+import std/crypto/ct as ct
+import std/crypto/ed25519 as ed25519
+import std/crypto/hkdf as hkdf
+import std/crypto/hmac as hmac
+import std/crypto/p256 as p256
+import std/crypto/sha256 as sha256
+import std/crypto/x25519 as x25519
+import std/crypto/x509 as x509
+import std/encoding/bin as bin
+import std/io/stream as stream
+import std/mem as mem
+import std/net/addr as addr
+import std/rand/csprng as csprng
+import std/time/civil as civil
+import std/traits as traits
+
+// RFC 8446 wire constants.
+pub const TLS_VERSION_1_2: u16 = 0x0303u16
+pub const TLS_VERSION_1_3: u16 = 0x0304u16
+
+pub const CIPHER_AES_128_GCM_SHA256: u16 = 0x1301u16
+pub const CIPHER_CHACHA20_POLY1305_SHA256: u16 = 0x1303u16
+
+pub const GROUP_SECP256R1: u16 = 0x0017u16
+pub const GROUP_X25519: u16 = 0x001Du16
+
+pub const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403u16
+pub const SIG_ED25519: u16 = 0x0807u16
+
+pub const CT_CHANGE_CIPHER_SPEC: u8 = 20u8
+pub const CT_ALERT: u8 = 21u8
+pub const CT_HANDSHAKE: u8 = 22u8
+pub const CT_APPLICATION_DATA: u8 = 23u8
+
+pub const HS_CLIENT_HELLO: u8 = 1u8
+pub const HS_SERVER_HELLO: u8 = 2u8
+pub const HS_NEW_SESSION_TICKET: u8 = 4u8
+pub const HS_ENCRYPTED_EXTENSIONS: u8 = 8u8
+pub const HS_CERTIFICATE: u8 = 11u8
+pub const HS_CERTIFICATE_VERIFY: u8 = 15u8
+pub const HS_FINISHED: u8 = 20u8
+pub const HS_KEY_UPDATE: u8 = 24u8
+
+pub const EXT_SERVER_NAME: u16 = 0x0000u16
+pub const EXT_SUPPORTED_GROUPS: u16 = 0x000Au16
+pub const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000Du16
+pub const EXT_SUPPORTED_VERSIONS: u16 = 0x002Bu16
+pub const EXT_KEY_SHARE: u16 = 0x0033u16
+
+pub const ALERT_WARNING: u8 = 1u8
+pub const ALERT_FATAL: u8 = 2u8
+pub const ALERT_CLOSE_NOTIFY: u8 = 0u8
+pub const ALERT_UNEXPECTED_MESSAGE: u8 = 10u8
+pub const ALERT_BAD_RECORD_MAC: u8 = 20u8
+pub const ALERT_RECORD_OVERFLOW: u8 = 22u8
+pub const ALERT_HANDSHAKE_FAILURE: u8 = 40u8
+pub const ALERT_BAD_CERTIFICATE: u8 = 42u8
+pub const ALERT_ILLEGAL_PARAMETER: u8 = 47u8
+pub const ALERT_DECODE_ERROR: u8 = 50u8
+pub const ALERT_DECRYPT_ERROR: u8 = 51u8
+pub const ALERT_PROTOCOL_VERSION: u8 = 70u8
+pub const ALERT_MISSING_EXTENSION: u8 = 109u8
+
+pub const MAX_PLAINTEXT_LEN: usize = 16384usize
+pub const MAX_CIPHERTEXT_LEN: usize = 16640usize
+pub const MAX_HANDSHAKE_MSG_LEN: usize = 131072usize
+pub const MAX_RECORD_SEQ: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+const MAX_CONSECUTIVE_CCS: usize = 2usize
+const MAX_ZERO_APP_RECORDS: usize = 32usize
+const MAX_DNS_NAME_LEN: usize = 253usize
+
+// RFC 8446 Section 4.1.3 downgrade detection sentinels (last 8 bytes of ServerHello.random).
+const DOWNGRADE_TLS12: [u8; 8] = [0x44u8, 0x4Fu8, 0x57u8, 0x4Eu8, 0x47u8, 0x52u8, 0x44u8, 0x01u8]
+const DOWNGRADE_TLS11: [u8; 8] = [0x44u8, 0x4Fu8, 0x57u8, 0x4Eu8, 0x47u8, 0x52u8, 0x44u8, 0x00u8]
+const HRR_RANDOM: [u8; 32] = [
+    0xCFu8, 0x21u8, 0xADu8, 0x74u8, 0xE5u8, 0x9Au8, 0x61u8, 0x11u8,
+    0xBEu8, 0x1Du8, 0x8Cu8, 0x02u8, 0x1Eu8, 0x65u8, 0xB8u8, 0x91u8,
+    0xC2u8, 0xA2u8, 0x11u8, 0x16u8, 0x7Au8, 0xBBu8, 0x8Cu8, 0x5Eu8,
+    0x07u8, 0x9Eu8, 0x09u8, 0xE2u8, 0xC8u8, 0xA8u8, 0x33u8, 0x9Cu8,
+]
+const SERVER_CERT_VERIFY_CONTEXT: Str = "TLS 1.3, server CertificateVerify"
+
+@flat
+pub enum CipherSuite {
+    Aes128GcmSha256,
+    ChaCha20Poly1305Sha256,
+}
+
+impl CipherSuite {
+    pub fn wire_id(c: Self) -> u16 {
+        match c {
+            .Aes128GcmSha256 => CIPHER_AES_128_GCM_SHA256,
+            .ChaCha20Poly1305Sha256 => CIPHER_CHACHA20_POLY1305_SHA256,
+        }
+    }
+
+    pub fn from_wire_id(id: u16) -> Option[Self] {
+        if id == CIPHER_AES_128_GCM_SHA256 {
+            return Option.[Self].Some(Self.Aes128GcmSha256)
+        }
+        if id == CIPHER_CHACHA20_POLY1305_SHA256 {
+            return Option.[Self].Some(Self.ChaCha20Poly1305Sha256)
+        }
+        Option.[Self].None
+    }
+
+    pub fn key_len(c: Self) -> usize {
+        match c {
+            .Aes128GcmSha256 => 16usize,
+            .ChaCha20Poly1305Sha256 => 32usize,
+        }
+    }
+}
+
+impl traits.Eq for CipherSuite {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        CipherSuite.wire_id(a) == CipherSuite.wire_id(b)
+    }
+}
+
+@flat
+pub enum NamedGroup {
+    X25519,
+    Secp256r1,
+}
+
+impl NamedGroup {
+    pub fn wire_id(g: Self) -> u16 {
+        match g {
+            .X25519 => GROUP_X25519,
+            .Secp256r1 => GROUP_SECP256R1,
+        }
+    }
+
+    pub fn from_wire_id(id: u16) -> Option[Self] {
+        if id == GROUP_X25519 {
+            return Option.[Self].Some(Self.X25519)
+        }
+        if id == GROUP_SECP256R1 {
+            return Option.[Self].Some(Self.Secp256r1)
+        }
+        Option.[Self].None
+    }
+}
+
+impl traits.Eq for NamedGroup {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        NamedGroup.wire_id(a) == NamedGroup.wire_id(b)
+    }
+}
+
+@flat
+pub enum SignatureScheme {
+    Ed25519,
+    EcdsaSecp256r1Sha256,
+}
+
+impl SignatureScheme {
+    pub fn wire_id(s: Self) -> u16 {
+        match s {
+            .Ed25519 => SIG_ED25519,
+            .EcdsaSecp256r1Sha256 => SIG_ECDSA_SECP256R1_SHA256,
+        }
+    }
+
+    pub fn from_wire_id(id: u16) -> Option[Self] {
+        if id == SIG_ED25519 {
+            return Option.[Self].Some(Self.Ed25519)
+        }
+        if id == SIG_ECDSA_SECP256R1_SHA256 {
+            return Option.[Self].Some(Self.EcdsaSecp256r1Sha256)
+        }
+        Option.[Self].None
+    }
+}
+
+impl traits.Eq for SignatureScheme {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        SignatureScheme.wire_id(a) == SignatureScheme.wire_id(b)
+    }
+}
+
+@flat
+pub enum ServerPrivateKey {
+    Ed25519([u8; 32]),
+    P256([u8; 32]),
+}
+
+impl ServerPrivateKey {
+    pub fn scheme(in k: Self) -> SignatureScheme {
+        match k {
+            .Ed25519(_) => SignatureScheme.Ed25519,
+            .P256(_) => SignatureScheme.EcdsaSecp256r1Sha256,
+        }
+    }
+
+    pub fn zeroize(inout k: Self) {
+        match k {
+            .Ed25519(seed) => {
+                var s = seed
+                var sm = Slice.as_mut(inout s)
+                ct.zeroize(inout sm)
+                k = ServerPrivateKey.Ed25519(s)
+            }
+            .P256(sec) => {
+                var s = sec
+                var sm = Slice.as_mut(inout s)
+                ct.zeroize(inout sm)
+                k = ServerPrivateKey.P256(s)
+            }
+        }
+    }
+}
+
+// Error returned by TLS 1.3 key schedule, record layer, and handshake operations.
+@flat
+pub enum TlsError {
+    Io(stream.IoError),
+    InvalidRecord,
+    RecordOverflow,
+    DecryptError,
+    SequenceOverflow,
+    ProtocolVersion,
+    DowngradeDetected,
+    HandshakeFailure,
+    UnexpectedMessage,
+    MissingExtension,
+    UnsupportedCipherSuite,
+    UnsupportedGroup,
+    UnsupportedSignatureScheme,
+    BadCertificate(x509.X509Error),
+    BadCertificateVerify,
+    BadFinished,
+    AlertReceived(u8),
+    Closed,
+    InvalidKeyUpdate,
+    InvalidConfig,
+}
+
+impl traits.Eq for TlsError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Io(ea) => match b { .Io(eb) => stream.IoError.eq(in ea, in eb), _ => false },
+            .InvalidRecord => match b { .InvalidRecord => true, _ => false },
+            .RecordOverflow => match b { .RecordOverflow => true, _ => false },
+            .DecryptError => match b { .DecryptError => true, _ => false },
+            .SequenceOverflow => match b { .SequenceOverflow => true, _ => false },
+            .ProtocolVersion => match b { .ProtocolVersion => true, _ => false },
+            .DowngradeDetected => match b { .DowngradeDetected => true, _ => false },
+            .HandshakeFailure => match b { .HandshakeFailure => true, _ => false },
+            .UnexpectedMessage => match b { .UnexpectedMessage => true, _ => false },
+            .MissingExtension => match b { .MissingExtension => true, _ => false },
+            .UnsupportedCipherSuite => match b { .UnsupportedCipherSuite => true, _ => false },
+            .UnsupportedGroup => match b { .UnsupportedGroup => true, _ => false },
+            .UnsupportedSignatureScheme => match b { .UnsupportedSignatureScheme => true, _ => false },
+            .BadCertificate(ea) => match b { .BadCertificate(eb) => x509.X509Error.eq(in ea, in eb), _ => false },
+            .BadCertificateVerify => match b { .BadCertificateVerify => true, _ => false },
+            .BadFinished => match b { .BadFinished => true, _ => false },
+            .AlertReceived(da) => match b { .AlertReceived(db) => da == db, _ => false },
+            .Closed => match b { .Closed => true, _ => false },
+            .InvalidKeyUpdate => match b { .InvalidKeyUpdate => true, _ => false },
+            .InvalidConfig => match b { .InvalidConfig => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for TlsError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Io(e) => {
+                String.push_str(inout out, "TLS I/O error: ")
+                stream.IoError.fmt_display(in e, inout out)
+            }
+            .InvalidRecord => String.push_str(inout out, "invalid TLS record"),
+            .RecordOverflow => String.push_str(inout out, "TLS record overflow"),
+            .DecryptError => String.push_str(inout out, "TLS record decryption failed"),
+            .SequenceOverflow => String.push_str(inout out, "TLS record sequence number overflow"),
+            .ProtocolVersion => String.push_str(inout out, "unsupported TLS protocol version"),
+            .DowngradeDetected => String.push_str(inout out, "TLS downgrade sentinel detected"),
+            .HandshakeFailure => String.push_str(inout out, "TLS handshake failure"),
+            .UnexpectedMessage => String.push_str(inout out, "unexpected TLS message"),
+            .MissingExtension => String.push_str(inout out, "missing required TLS extension"),
+            .UnsupportedCipherSuite => String.push_str(inout out, "unsupported TLS cipher suite"),
+            .UnsupportedGroup => String.push_str(inout out, "unsupported TLS key exchange group"),
+            .UnsupportedSignatureScheme => String.push_str(inout out, "unsupported TLS signature scheme"),
+            .BadCertificate(e) => {
+                String.push_str(inout out, "certificate verification failed: ")
+                x509.X509Error.fmt_display(in e, inout out)
+            }
+            .BadCertificateVerify => String.push_str(inout out, "invalid CertificateVerify signature"),
+            .BadFinished => String.push_str(inout out, "invalid Finished verify_data"),
+            .AlertReceived(desc) => {
+                String.push_str(inout out, "TLS alert received: ")
+                u8.fmt_display(in desc, inout out)
+            }
+            .Closed => String.push_str(inout out, "TLS session closed"),
+            .InvalidKeyUpdate => String.push_str(inout out, "invalid TLS KeyUpdate message"),
+            .InvalidConfig => String.push_str(inout out, "invalid TLS configuration"),
+        }
+    }
+}
+
+@flat
+struct Buf5 {
+    bytes: [u8; 5],
+}
+
+@flat
+struct Buf12 {
+    bytes: [u8; 12],
+}
+
+@flat
+struct Buf16 {
+    bytes: [u8; 16],
+}
+
+@flat
+struct Buf32 {
+    bytes: [u8; 32],
+}
+
+@flat
+struct Buf64 {
+    bytes: [u8; 64],
+}
+
+// ---- RFC 8446 Section 7.1 Key Schedule ----
+
+// Computes RFC 8446 HKDF-Expand-Label(Secret, Label, Context, Length) with SHA-256.
+pub fn hkdf_expand_label(
+    secret: [u8; 32],
+    label: Str,
+    context: view [u8],
+    out_len: usize,
+) -> Vec[u8] needs Alloc fails TlsError {
+    let full_label_len = 6usize + Slice.len(label)
+    let ctx_len = Slice.len(context)
+    if (out_len > 65535usize) or (full_label_len > 255usize) or (ctx_len > 255usize) {
+        fail TlsError.HandshakeFailure
+    }
+    var info = Vec.[u8].with_capacity(4usize + full_label_len + ctx_len)
+    Vec.push(inout info, u8.trunc((out_len >> 8usize) & 0xFFusize))
+    Vec.push(inout info, u8.trunc(out_len & 0xFFusize))
+    Vec.push(inout info, u8.trunc(full_label_len))
+    Vec.extend_from_slice(inout info, "tls13 ")
+    Vec.extend_from_slice(inout info, label)
+    Vec.push(inout info, u8.trunc(ctx_len))
+    Vec.extend_from_slice(inout info, context)
+    let okm = hkdf.expand(Slice.as_view(secret), Vec.as_slice(info), out_len) catch |_| {
+        fail TlsError.HandshakeFailure
+    }
+    move okm
+}
+
+// Computes RFC 8446 Derive-Secret(Secret, Label, Transcript-Hash) with SHA-256.
+pub fn derive_secret(
+    secret: [u8; 32],
+    label: Str,
+    transcript_hash: [u8; 32],
+) -> [u8; 32] needs Alloc fails TlsError {
+    var okm = hkdf_expand_label(secret, label, Slice.as_view(transcript_hash), 32usize)?
+    var out = Buf32.{ ..zeroed }
+    for i in 0usize..32usize {
+        out.bytes[i] = okm[i]
+    }
+    var om = Vec.as_mut_slice(inout okm)
+    ct.zeroize(inout om)
+    out.bytes
+}
+
+// Computes RFC 8446 Early Secret with no PSK: HKDF-Extract(0^32, 0^32).
+pub fn early_secret_no_psk() -> [u8; 32] {
+    let zeros = Buf32.{ ..zeroed }
+    hkdf.extract(Slice.as_view(zeros.bytes), Slice.as_view(zeros.bytes))
+}
+
+// Computes RFC 8446 Handshake Secret from Early Secret and ECDH shared secret.
+pub fn handshake_secret(early: [u8; 32], shared_secret: view [u8]) -> [u8; 32] needs Alloc fails TlsError {
+    let empty_hash = sha256.hash("")
+    var derived = derive_secret(early, "derived", empty_hash)?
+    let hs = hkdf.extract(Slice.as_view(derived), shared_secret)
+    var dm = Slice.as_mut(inout derived)
+    ct.zeroize(inout dm)
+    hs
+}
+
+// Computes RFC 8446 Master Secret from Handshake Secret.
+pub fn master_secret(hs: [u8; 32]) -> [u8; 32] needs Alloc fails TlsError {
+    let empty_hash = sha256.hash("")
+    var derived = derive_secret(hs, "derived", empty_hash)?
+    let zeros = Buf32.{ ..zeroed }
+    let master = hkdf.extract(Slice.as_view(derived), Slice.as_view(zeros.bytes))
+    var dm = Slice.as_mut(inout derived)
+    ct.zeroize(inout dm)
+    master
+}
+
+// Computes the next application traffic secret for RFC 8446 Section 7.2 KeyUpdate.
+pub fn next_traffic_secret(secret: [u8; 32]) -> [u8; 32] needs Alloc fails TlsError {
+    var okm = hkdf_expand_label(secret, "traffic upd", "", 32usize)?
+    var out = Buf32.{ ..zeroed }
+    for i in 0usize..32usize {
+        out.bytes[i] = okm[i]
+    }
+    var om = Vec.as_mut_slice(inout okm)
+    ct.zeroize(inout om)
+    out.bytes
+}
+
+// Computes RFC 8446 Section 4.4.4 Finished verify_data = HMAC(finished_key, transcript_hash).
+pub fn finished_verify_data(base_secret: [u8; 32], transcript_hash: [u8; 32]) -> [u8; 32] needs Alloc fails TlsError {
+    var fkey = hkdf_expand_label(base_secret, "finished", "", 32usize)?
+    let mac = hmac.sha256(Vec.as_slice(fkey), Slice.as_view(transcript_hash))
+    var fm = Vec.as_mut_slice(inout fkey)
+    ct.zeroize(inout fm)
+    mac
+}
+
+@flat
+pub struct TrafficKeys {
+    suite: CipherSuite,
+    key: [u8; 32],
+    iv: [u8; 12],
+}
+
+impl TrafficKeys {
+    pub fn zeroize(inout k: Self) {
+        {
+            var km = Slice.as_mut(inout k.key)
+            ct.zeroize(inout km)
+        }
+        {
+            var im = Slice.as_mut(inout k.iv)
+            ct.zeroize(inout im)
+        }
+    }
+}
+
+// Derives AEAD write_key and write_iv from a 32-byte traffic secret.
+pub fn derive_traffic_keys(suite: CipherSuite, secret: [u8; 32]) -> TrafficKeys needs Alloc fails TlsError {
+    let klen = CipherSuite.key_len(suite)
+    var k_vec = hkdf_expand_label(secret, "key", "", klen)?
+    var iv_vec = hkdf_expand_label(secret, "iv", "", 12usize)?
+    var key = Buf32.{ ..zeroed }
+    var iv = Buf12.{ ..zeroed }
+    for i in 0usize..klen {
+        key.bytes[i] = k_vec[i]
+    }
+    for i in 0usize..12usize {
+        iv.bytes[i] = iv_vec[i]
+    }
+    var km = Vec.as_mut_slice(inout k_vec)
+    var im = Vec.as_mut_slice(inout iv_vec)
+    ct.zeroize(inout km)
+    ct.zeroize(inout im)
+    TrafficKeys.{
+        suite: suite,
+        key: key.bytes,
+        iv: iv.bytes,
+    }
+}
+
+// ---- RFC 8446 Section 5 Record Layer ----
+
+@flat
+pub struct RecordCipher {
+    active: bool,
+    suite: CipherSuite,
+    secret: [u8; 32],
+    key: [u8; 32],
+    iv: [u8; 12],
+    seq: u64,
+}
+
+fn build_record_nonce(iv: [u8; 12], seq: u64) -> [u8; 12] {
+    var nonce = Buf12.{ bytes: iv }
+    for i in 0usize..8usize {
+        let shift = u64.from((7usize - i) * 8usize)
+        nonce.bytes[4usize + i] = nonce.bytes[4usize + i] ^ u8.trunc((seq >> shift) & 0xFFu64)
+    }
+    nonce.bytes
+}
+
+impl RecordCipher {
+    pub fn inactive() -> Self {
+        Self.{
+            active: false,
+            suite: CipherSuite.Aes128GcmSha256,
+            secret: (Buf32.{ ..zeroed }).bytes,
+            key: (Buf32.{ ..zeroed }).bytes,
+            iv: (Buf12.{ ..zeroed }).bytes,
+            seq: 0u64,
+        }
+    }
+
+    pub fn zeroize(inout c: Self) {
+        {
+            var sm = Slice.as_mut(inout c.secret)
+            ct.zeroize(inout sm)
+        }
+        {
+            var km = Slice.as_mut(inout c.key)
+            ct.zeroize(inout km)
+        }
+        {
+            var im = Slice.as_mut(inout c.iv)
+            ct.zeroize(inout im)
+        }
+        c.seq = 0u64
+        c.active = false
+    }
+
+    pub fn install_secret(inout c: Self, suite: CipherSuite, new_secret: [u8; 32]) needs Alloc fails TlsError {
+        var tk = derive_traffic_keys(suite, new_secret)?
+        Self.zeroize(inout c)
+        c.active = true
+        c.suite = suite
+        c.secret = new_secret
+        c.key = tk.key
+        c.iv = tk.iv
+        c.seq = 0u64
+        TrafficKeys.zeroize(inout tk)
+    }
+
+    pub fn rotate_secret(inout c: Self) needs Alloc fails TlsError {
+        if !c.active {
+            fail TlsError.InvalidKeyUpdate
+        }
+        let suite = c.suite
+        var next_s = next_traffic_secret(c.secret)?
+        Self.install_secret(inout c, suite, next_s) catch |e| {
+            zeroize_32(inout next_s)
+            fail e
+        }
+        zeroize_32(inout next_s)
+    }
+
+    // Encrypts content_type and payload into a complete 5-byte-header + AEAD TLSCiphertext record.
+    pub fn encrypt_record(inout c: Self, content_type: u8, payload: view [u8]) -> Vec[u8] needs Alloc fails TlsError {
+        if !c.active {
+            fail TlsError.Closed
+        }
+        let plen = Slice.len(payload)
+        if plen > MAX_PLAINTEXT_LEN {
+            fail TlsError.RecordOverflow
+        }
+        if c.seq >= MAX_RECORD_SEQ {
+            fail TlsError.SequenceOverflow
+        }
+        var inner = Vec.[u8].with_capacity(plen + 1usize)
+        Vec.extend_from_slice(inout inner, payload)
+        Vec.push(inout inner, content_type)
+
+        let ct_total_len = Vec.len(inner) + 16usize
+        var aad = Buf5.{ ..zeroed }
+        aad.bytes[0usize] = CT_APPLICATION_DATA
+        aad.bytes[1usize] = 0x03u8
+        aad.bytes[2usize] = 0x03u8
+        aad.bytes[3usize] = u8.trunc((ct_total_len >> 8usize) & 0xFFusize)
+        aad.bytes[4usize] = u8.trunc(ct_total_len & 0xFFusize)
+
+        let nonce = build_record_nonce(c.iv, c.seq)
+        let (ct_vec, tag) = match c.suite {
+            .Aes128GcmSha256 => {
+                var k16 = Buf16.{ ..zeroed }
+                for i in 0usize..16usize {
+                    k16.bytes[i] = c.key[i]
+                }
+                let res = aes_gcm.seal_128(k16.bytes, nonce, Slice.as_view(aad.bytes), Vec.as_slice(inner)) catch |_| {
+                    var km = Slice.as_mut(inout k16.bytes)
+                    ct.zeroize(inout km)
+                    fail TlsError.HandshakeFailure
+                }
+                var km = Slice.as_mut(inout k16.bytes)
+                ct.zeroize(inout km)
+                move res
+            }
+            .ChaCha20Poly1305Sha256 => {
+                chacha20.seal(c.key, nonce, Slice.as_view(aad.bytes), Vec.as_slice(inner)) catch |_| {
+                    fail TlsError.HandshakeFailure
+                }
+            }
+        }
+        c.seq = c.seq + 1u64
+
+        var rec = Vec.[u8].with_capacity(5usize + ct_total_len)
+        Vec.extend_from_slice(inout rec, Slice.as_view(aad.bytes))
+        Vec.extend_from_slice(inout rec, Vec.as_slice(ct_vec))
+        Vec.extend_from_slice(inout rec, Slice.as_view(tag))
+        move rec
+    }
+
+    // Decrypts a TLSCiphertext record body against its 5-byte outer header and returns (inner_type, plaintext).
+    pub fn decrypt_record(inout c: Self, header: [u8; 5], body: view [u8]) -> (u8, Vec[u8]) needs Alloc fails TlsError {
+        if !c.active {
+            fail TlsError.Closed
+        }
+        if (header[0usize] != CT_APPLICATION_DATA) or (header[1usize] != 0x03u8) or (header[2usize] != 0x03u8) {
+            fail TlsError.InvalidRecord
+        }
+        let blen = Slice.len(body)
+        if (blen < 17usize) or (blen > MAX_CIPHERTEXT_LEN) {
+            fail TlsError.RecordOverflow
+        }
+        if c.seq >= MAX_RECORD_SEQ {
+            fail TlsError.SequenceOverflow
+        }
+        let ct_len = blen - 16usize
+        var tag = Buf16.{ ..zeroed }
+        for i in 0usize..16usize {
+            tag.bytes[i] = body[ct_len + i]
+        }
+        let nonce = build_record_nonce(c.iv, c.seq)
+        var inner = match c.suite {
+            .Aes128GcmSha256 => {
+                var k16 = Buf16.{ ..zeroed }
+                for i in 0usize..16usize {
+                    k16.bytes[i] = c.key[i]
+                }
+                let res = aes_gcm.open_128(k16.bytes, nonce, Slice.as_view(header), Slice.sub(body, 0usize, ct_len), tag.bytes) catch |_| {
+                    var km = Slice.as_mut(inout k16.bytes)
+                    ct.zeroize(inout km)
+                    fail TlsError.DecryptError
+                }
+                var km = Slice.as_mut(inout k16.bytes)
+                ct.zeroize(inout km)
+                move res
+            }
+            .ChaCha20Poly1305Sha256 => {
+                chacha20.open(c.key, nonce, Slice.as_view(header), Slice.sub(body, 0usize, ct_len), tag.bytes) catch |_| {
+                    fail TlsError.DecryptError
+                }
+            }
+        }
+        c.seq = c.seq + 1u64
+
+        // Strip trailing zero padding bytes to recover inner ContentType.
+        var end = Vec.len(inner)
+        loop {
+            if end == 0usize {
+                fail TlsError.UnexpectedMessage
+            }
+            if inner[end - 1usize] != 0u8 {
+                break
+            }
+            end = end - 1usize
+        }
+        let inner_type = inner[end - 1usize]
+        let pt_len = end - 1usize
+        if pt_len > MAX_PLAINTEXT_LEN {
+            fail TlsError.RecordOverflow
+        }
+        var pt = Vec.[u8].with_capacity(pt_len)
+        Vec.extend_from_slice(inout pt, Slice.sub(Vec.as_slice(inner), 0usize, pt_len))
+        (inner_type, move pt)
+    }
+}
+
+// ---- Wire Helpers ----
+
+fn zeroize_32(inout b: [u8; 32]) {
+    var m = Slice.as_mut(inout b)
+    ct.zeroize(inout m)
+}
+
+fn push_u16_be(inout buf: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout buf, u8.trunc((v >> 8u16) & 0xFFu16))
+    Vec.push(inout buf, u8.trunc(v & 0xFFu16))
+}
+
+fn push_u24_be(inout buf: Vec[u8], v: usize) needs Alloc {
+    Vec.push(inout buf, u8.trunc((v >> 16usize) & 0xFFusize))
+    Vec.push(inout buf, u8.trunc((v >> 8usize) & 0xFFusize))
+    Vec.push(inout buf, u8.trunc(v & 0xFFusize))
+}
+
+fn read_u24_be(buf: view [u8], off: usize) -> usize {
+    (usize.from(buf[off]) << 16usize) |
+    (usize.from(buf[off + 1usize]) << 8usize) |
+    usize.from(buf[off + 2usize])
+}
+
+fn wrap_handshake_msg(msg_type: u8, body: view [u8]) -> Vec[u8] needs Alloc {
+    let n = Slice.len(body)
+    var out = Vec.[u8].with_capacity(4usize + n)
+    Vec.push(inout out, msg_type)
+    push_u24_be(inout out, n)
+    Vec.extend_from_slice(inout out, body)
+    move out
+}
+
+fn write_all_tls[W: stream.Write](inout writer: W, data: view [u8]) needs Alloc fails TlsError {
+    stream.write_all(inout writer, data) catch |e| {
+        fail TlsError.Io(e)
+    }
+}
+
+fn read_exact_tls[R: stream.Read](inout reader: R, inout dst: view mut [u8]) fails TlsError {
+    stream.read_exact(inout reader, inout dst) catch |e| {
+        fail TlsError.Io(e)
+    }
+}
+
+fn send_record[W: stream.Write](
+    inout writer: W,
+    inout cipher: RecordCipher,
+    content_type: u8,
+    payload: view [u8],
+) needs Alloc fails TlsError {
+    let total = Slice.len(payload)
+    if total == 0usize {
+        if cipher.active {
+            let rec = RecordCipher.encrypt_record(inout cipher, content_type, "")?
+            write_all_tls(inout writer, Vec.as_slice(rec))?
+        } else {
+            var hdr = Buf5.{ ..zeroed }
+            hdr.bytes[0usize] = content_type
+            hdr.bytes[1usize] = 0x03u8
+            hdr.bytes[2usize] = 0x03u8
+            write_all_tls(inout writer, Slice.as_view(hdr.bytes))?
+        }
+        return
+    }
+    var off: usize = 0usize
+    loop {
+        if off >= total {
+            break
+        }
+        let rem = total - off
+        let step = if rem < MAX_PLAINTEXT_LEN { rem } else { MAX_PLAINTEXT_LEN }
+        let chunk = Slice.sub(payload, off, off + step)
+        if cipher.active {
+            let rec = RecordCipher.encrypt_record(inout cipher, content_type, chunk)?
+            write_all_tls(inout writer, Vec.as_slice(rec))?
+        } else {
+            var hdr = Buf5.{ ..zeroed }
+            hdr.bytes[0usize] = content_type
+            hdr.bytes[1usize] = 0x03u8
+            hdr.bytes[2usize] = 0x03u8
+            hdr.bytes[3usize] = u8.trunc((step >> 8usize) & 0xFFusize)
+            hdr.bytes[4usize] = u8.trunc(step & 0xFFusize)
+            write_all_tls(inout writer, Slice.as_view(hdr.bytes))?
+            write_all_tls(inout writer, chunk)?
+        }
+        off = off + step
+    }
+}
+
+fn has_seen_u16(seen: view [u16], val: u16) -> bool {
+    let n = Slice.len(seen)
+    for i in 0usize..n {
+        if seen[i] == val {
+            return true
+        }
+    }
+    false
+}
+
+fn read_record[R: stream.Read](
+    inout reader: R,
+    inout cipher: RecordCipher,
+    allow_ccs: bool,
+    allow_plaintext_alert: bool,
+    allow_v10: bool,
+) -> (u8, Vec[u8]) needs Alloc fails TlsError {
+    var ccs_count: usize = 0usize
+    loop {
+        var hdr = Buf5.{ ..zeroed }
+        {
+            var hm = Slice.as_mut(inout hdr.bytes)
+            read_exact_tls(inout reader, inout hm)?
+        }
+        let rec_type = hdr.bytes[0usize]
+        if hdr.bytes[1usize] != 0x03u8 {
+            fail TlsError.InvalidRecord
+        }
+        if allow_v10 {
+            if (hdr.bytes[2usize] != 0x03u8) and (hdr.bytes[2usize] != 0x01u8) {
+                fail TlsError.InvalidRecord
+            }
+        } else if hdr.bytes[2usize] != 0x03u8 {
+            fail TlsError.InvalidRecord
+        }
+        let rec_len = usize.from(bin.read_u16_be(Slice.as_view(hdr.bytes), 3usize))
+        let max_len = if cipher.active { MAX_CIPHERTEXT_LEN } else { MAX_PLAINTEXT_LEN }
+        if rec_len > max_len {
+            fail TlsError.RecordOverflow
+        }
+        var body = Vec.[u8].with_capacity(rec_len)
+        for _ in 0usize..rec_len {
+            Vec.push(inout body, 0u8)
+        }
+        if rec_len > 0usize {
+            var bm = Vec.as_mut_slice(inout body)
+            read_exact_tls(inout reader, inout bm)?
+        }
+
+        // RFC 8446 Section 5: allow bounded middlebox compatibility ChangeCipherSpec only during handshake.
+        if rec_type == CT_CHANGE_CIPHER_SPEC {
+            if (!allow_ccs) or (rec_len != 1usize) or (body[0usize] != 0x01u8) {
+                fail TlsError.UnexpectedMessage
+            }
+            ccs_count = ccs_count + 1usize
+            if ccs_count > MAX_CONSECUTIVE_CCS {
+                fail TlsError.UnexpectedMessage
+            }
+            continue
+        }
+
+        if cipher.active {
+            if rec_type == CT_ALERT {
+                // Only accept a plaintext alert during handshake before any encrypted record has been decrypted.
+                if allow_plaintext_alert and (cipher.seq == 0u64) and (rec_len == 2usize) {
+                    fail TlsError.AlertReceived(body[1usize])
+                }
+                fail TlsError.InvalidRecord
+            }
+            if rec_type != CT_APPLICATION_DATA {
+                fail TlsError.InvalidRecord
+            }
+            return RecordCipher.decrypt_record(inout cipher, hdr.bytes, Vec.as_slice(body))?
+        }
+
+        if rec_type == CT_ALERT {
+            if rec_len == 2usize {
+                fail TlsError.AlertReceived(body[1usize])
+            }
+            fail TlsError.InvalidRecord
+        }
+        return (rec_type, move body)
+    }
+}
+
+fn read_handshake_msg[R: stream.Read](
+    inout reader: R,
+    inout cipher: RecordCipher,
+    inout hs_buf: Vec[u8],
+    inout hs_pos: usize,
+    allow_ccs: bool,
+    allow_plaintext_alert: bool,
+    allow_v10: bool,
+) -> (u8, Vec[u8]) needs Alloc fails TlsError {
+    loop {
+        let avail = Vec.len(hs_buf) - hs_pos
+        if avail >= 4usize {
+            let msg_type = hs_buf[hs_pos]
+            let msg_len = read_u24_be(Vec.as_slice(hs_buf), hs_pos + 1usize)
+            if msg_len > MAX_HANDSHAKE_MSG_LEN {
+                fail TlsError.RecordOverflow
+            }
+            let total = 4usize + msg_len
+            if avail >= total {
+                var raw = Vec.[u8].with_capacity(total)
+                Vec.extend_from_slice(inout raw, Slice.sub(Vec.as_slice(hs_buf), hs_pos, hs_pos + total))
+                hs_pos = hs_pos + total
+                if hs_pos == Vec.len(hs_buf) {
+                    Vec.clear(inout hs_buf)
+                    hs_pos = 0usize
+                }
+                return (msg_type, move raw)
+            }
+        }
+        let (ct_type, rec_payload) = read_record(
+            inout reader,
+            inout cipher,
+            allow_ccs,
+            allow_plaintext_alert,
+            allow_v10,
+        )?
+        if ct_type == CT_ALERT {
+            if Vec.len(rec_payload) == 2usize {
+                fail TlsError.AlertReceived(rec_payload[1usize])
+            }
+            fail TlsError.InvalidRecord
+        }
+        if ct_type != CT_HANDSHAKE {
+            fail TlsError.UnexpectedMessage
+        }
+        if Vec.is_empty(rec_payload) {
+            fail TlsError.UnexpectedMessage
+        }
+        if ((Vec.len(hs_buf) - hs_pos) + Vec.len(rec_payload)) > (MAX_HANDSHAKE_MSG_LEN + 4usize) {
+            fail TlsError.RecordOverflow
+        }
+        Vec.extend_from_slice(inout hs_buf, Vec.as_slice(rec_payload))
+    }
+}
+
+fn build_cert_verify_input(transcript_hash: [u8; 32]) -> Vec[u8] needs Alloc {
+    var out = Vec.[u8].with_capacity(64usize + Slice.len(SERVER_CERT_VERIFY_CONTEXT) + 1usize + 32usize)
+    for _ in 0usize..64usize {
+        Vec.push(inout out, 0x20u8)
+    }
+    Vec.extend_from_slice(inout out, SERVER_CERT_VERIFY_CONTEXT)
+    Vec.push(inout out, 0x00u8)
+    Vec.extend_from_slice(inout out, Slice.as_view(transcript_hash))
+    move out
+}
+
+fn has_downgrade_sentinel(random: view [u8]) -> bool {
+    let tail = Slice.sub(random, 24usize, 32usize)
+    (tail == Slice.as_view(DOWNGRADE_TLS12)) or (tail == Slice.as_view(DOWNGRADE_TLS11))
+}
+
+fn is_ip_literal(s: Str) -> bool {
+    var ok = true
+    let _ = addr.IpAddr.parse(s) catch |_| {
+        ok = false
+        addr.IpAddr.V4(addr.IPV4_UNSPECIFIED)
+    }
+    ok
+}
+
+// ---- Client & Server Configuration ----
+
+pub struct ClientConfig {
+    server_name: String,
+    trust_anchors: Vec[x509.Certificate],
+    now_unix_secs: i64,
+    preferred_group: NamedGroup,
+    preferred_cipher: CipherSuite,
+}
+
+impl ClientConfig {
+    pub fn new(server_name: Str, now_unix_secs: i64) -> Self needs Alloc fails TlsError {
+        let sn_len = Slice.len(server_name)
+        if sn_len == 0usize {
+            fail TlsError.InvalidConfig
+        }
+        if (!is_ip_literal(server_name)) and (sn_len > MAX_DNS_NAME_LEN) {
+            fail TlsError.InvalidConfig
+        }
+        Self.{
+            server_name: String.from_str(server_name),
+            trust_anchors: Vec.[x509.Certificate].new(),
+            now_unix_secs: now_unix_secs,
+            preferred_group: NamedGroup.X25519,
+            preferred_cipher: CipherSuite.ChaCha20Poly1305Sha256,
+        }
+    }
+
+    pub fn add_trust_anchor(inout cfg: Self, move cert: x509.Certificate) needs Alloc {
+        Vec.push(inout cfg.trust_anchors, move cert)
+    }
+
+    pub fn set_preferred_group(inout cfg: Self, group: NamedGroup) {
+        cfg.preferred_group = group
+    }
+
+    pub fn set_preferred_cipher(inout cfg: Self, cipher: CipherSuite) {
+        cfg.preferred_cipher = cipher
+    }
+}
+
+pub struct ServerConfig {
+    cert_chain_der: Vec[Vec[u8]],
+    private_key: ServerPrivateKey,
+    preferred_cipher: CipherSuite,
+}
+
+impl ServerConfig {
+    pub fn new(move leaf_cert_der: Vec[u8], private_key: ServerPrivateKey) -> Self needs Alloc {
+        var chain = Vec.[Vec[u8]].new()
+        Vec.push(inout chain, move leaf_cert_der)
+        Self.{
+            cert_chain_der: move chain,
+            private_key: private_key,
+            preferred_cipher: CipherSuite.ChaCha20Poly1305Sha256,
+        }
+    }
+
+    pub fn add_chain_cert(inout cfg: Self, move cert_der: Vec[u8]) needs Alloc {
+        Vec.push(inout cfg.cert_chain_der, move cert_der)
+    }
+
+    pub fn set_preferred_cipher(inout cfg: Self, cipher: CipherSuite) {
+        cfg.preferred_cipher = cipher
+    }
+
+    pub fn zeroize_key(inout cfg: Self) {
+        ServerPrivateKey.zeroize(inout cfg.private_key)
+    }
+}
+
+// ---- Established TLS 1.3 Session (Transport-Agnostic State Machine) ----
+
+pub struct TlsSession {
+    is_server: bool,
+    cipher_suite: CipherSuite,
+    negotiated_group: NamedGroup,
+    peer_sni: String,
+    read_cipher: RecordCipher,
+    write_cipher: RecordCipher,
+    app_read_buf: Vec[u8],
+    app_read_pos: usize,
+    post_hs_buf: Vec[u8],
+    post_hs_pos: usize,
+    peer_closed: bool,
+    self_closed: bool,
+    failed: bool,
+    key_updates_received: u32,
+    key_updates_sent: u32,
+}
+
+impl TlsSession {
+    pub fn cipher_suite(in s: Self) -> CipherSuite {
+        s.cipher_suite
+    }
+
+    pub fn negotiated_group(in s: Self) -> NamedGroup {
+        s.negotiated_group
+    }
+
+    pub fn peer_sni(in s: Self) -> Str {
+        String.as_str(s.peer_sni)
+    }
+
+    pub fn key_updates_received(in s: Self) -> u32 {
+        s.key_updates_received
+    }
+
+    pub fn key_updates_sent(in s: Self) -> u32 {
+        s.key_updates_sent
+    }
+
+    pub fn is_peer_closed(in s: Self) -> bool {
+        s.peer_closed
+    }
+
+    pub fn is_failed(in s: Self) -> bool {
+        s.failed
+    }
+
+    // Zeroizes all active traffic secrets, keys, IVs, and buffered plaintext, and closes the session.
+    pub fn zeroize(inout s: Self) {
+        RecordCipher.zeroize(inout s.read_cipher)
+        RecordCipher.zeroize(inout s.write_cipher)
+        if !Vec.is_empty(s.app_read_buf) {
+            var bm = Vec.as_mut_slice(inout s.app_read_buf)
+            ct.zeroize(inout bm)
+            Vec.clear(inout s.app_read_buf)
+        }
+        s.app_read_pos = 0usize
+        if !Vec.is_empty(s.post_hs_buf) {
+            var pm = Vec.as_mut_slice(inout s.post_hs_buf)
+            ct.zeroize(inout pm)
+            Vec.clear(inout s.post_hs_buf)
+        }
+        s.post_hs_pos = 0usize
+        s.self_closed = true
+        s.peer_closed = true
+        s.failed = true
+    }
+
+    fn abort_session(inout s: Self) {
+        Self.zeroize(inout s)
+    }
+
+    // Encrypts application data into one or more wire TLSCiphertext records.
+    fn encode_app_records(inout s: Self, data: view [u8]) -> Vec[u8] needs Alloc fails TlsError {
+        if s.failed or s.self_closed {
+            fail TlsError.Closed
+        }
+        let total = Slice.len(data)
+        var out = Vec.[u8].with_capacity(total + 32usize)
+        var off: usize = 0usize
+        loop {
+            if off >= total {
+                break
+            }
+            let rem = total - off
+            let step = if rem < MAX_PLAINTEXT_LEN { rem } else { MAX_PLAINTEXT_LEN }
+            let rec = RecordCipher.encrypt_record(inout s.write_cipher, CT_APPLICATION_DATA, Slice.sub(data, off, off + step)) catch |e| {
+                Self.abort_session(inout s)
+                fail e
+            }
+            Vec.extend_from_slice(inout out, Vec.as_slice(rec))
+            off = off + step
+        }
+        move out
+    }
+
+    // Encrypts and sends application data over writer.
+    pub fn write_app[W: stream.Write](inout s: Self, inout writer: W, data: view [u8]) -> usize needs Alloc fails TlsError {
+        if s.failed or s.self_closed {
+            fail TlsError.Closed
+        }
+        let n = Slice.len(data)
+        if n == 0usize {
+            return 0usize
+        }
+        let wire = Self.encode_app_records(inout s, data)?
+        write_all_tls(inout writer, Vec.as_slice(wire)) catch |e| {
+            Self.abort_session(inout s)
+            fail e
+        }
+        n
+    }
+
+    // Builds an encrypted KeyUpdate record and rotates our write traffic secret.
+    fn encode_key_update(inout s: Self, request_peer_update: bool) -> Vec[u8] needs Alloc fails TlsError {
+        if s.failed or s.self_closed {
+            fail TlsError.Closed
+        }
+        let req_byte: [u8; 1] = [if request_peer_update { 1u8 } else { 0u8 }]
+        let ku_msg = wrap_handshake_msg(HS_KEY_UPDATE, Slice.as_view(req_byte))
+        let rec = RecordCipher.encrypt_record(inout s.write_cipher, CT_HANDSHAKE, Vec.as_slice(ku_msg)) catch |e| {
+            Self.abort_session(inout s)
+            fail e
+        }
+        RecordCipher.rotate_secret(inout s.write_cipher) catch |e| {
+            Self.abort_session(inout s)
+            fail e
+        }
+        s.key_updates_sent = s.key_updates_sent + 1u32
+        move rec
+    }
+
+    // Initiates an RFC 8446 Section 4.6.3 KeyUpdate and rotates our write traffic secret.
+    pub fn send_key_update[W: stream.Write](inout s: Self, inout writer: W, request_peer_update: bool) needs Alloc fails TlsError {
+        let rec = Self.encode_key_update(inout s, request_peer_update)?
+        write_all_tls(inout writer, Vec.as_slice(rec)) catch |e| {
+            Self.abort_session(inout s)
+            fail e
+        }
+    }
+
+    // Builds an encrypted close_notify alert record (or empty if already cleanly closed).
+    fn encode_close_notify(inout s: Self) -> Vec[u8] needs Alloc fails TlsError {
+        if s.failed {
+            fail TlsError.Closed
+        }
+        if s.self_closed {
+            return Vec.[u8].new()
+        }
+        let alert: [u8; 2] = [ALERT_WARNING, ALERT_CLOSE_NOTIFY]
+        let rec = RecordCipher.encrypt_record(inout s.write_cipher, CT_ALERT, Slice.as_view(alert)) catch |e| {
+            Self.abort_session(inout s)
+            fail e
+        }
+        s.self_closed = true
+        move rec
+    }
+
+    // Sends an encrypted close_notify alert to gracefully terminate the write half.
+    pub fn send_close_notify[W: stream.Write](inout s: Self, inout writer: W) needs Alloc fails TlsError {
+        let rec = Self.encode_close_notify(inout s)?
+        if !Vec.is_empty(rec) {
+            write_all_tls(inout writer, Vec.as_slice(rec)) catch |e| {
+                Self.abort_session(inout s)
+                fail e
+            }
+            W.flush(inout writer) catch |e| {
+                Self.abort_session(inout s)
+                fail TlsError.Io(e)
+            }
+        }
+    }
+
+    fn drain_app_buf(inout s: Self, inout dst: view mut [u8]) -> usize {
+        let buffered = Vec.len(s.app_read_buf) - s.app_read_pos
+        if buffered == 0usize {
+            return 0usize
+        }
+        let want = Slice.len(dst)
+        let take = if buffered < want { buffered } else { want }
+        for i in 0usize..take {
+            dst[i] = s.app_read_buf[s.app_read_pos + i]
+        }
+        s.app_read_pos = s.app_read_pos + take
+        if s.app_read_pos == Vec.len(s.app_read_buf) {
+            var bm = Vec.as_mut_slice(inout s.app_read_buf)
+            ct.zeroize(inout bm)
+            Vec.clear(inout s.app_read_buf)
+            s.app_read_pos = 0usize
+        }
+        take
+    }
+
+    fn ingest_decrypted_record(
+        inout s: Self,
+        inner_type: u8,
+        payload: view [u8],
+        inout pending_ku_rec: Vec[u8],
+    ) -> bool needs Alloc fails TlsError {
+        if inner_type == CT_APPLICATION_DATA {
+            if Vec.len(s.post_hs_buf) > s.post_hs_pos {
+                Self.abort_session(inout s)
+                fail TlsError.UnexpectedMessage
+            }
+            if Slice.len(payload) > 0usize {
+                Vec.extend_from_slice(inout s.app_read_buf, payload)
+            }
+            return false
+        }
+        if inner_type == CT_ALERT {
+            if Vec.len(s.post_hs_buf) > s.post_hs_pos {
+                Self.abort_session(inout s)
+                fail TlsError.UnexpectedMessage
+            }
+            if Slice.len(payload) != 2usize {
+                Self.abort_session(inout s)
+                fail TlsError.InvalidRecord
+            }
+            let desc = payload[1usize]
+            if desc == ALERT_CLOSE_NOTIFY {
+                s.peer_closed = true
+                return true
+            }
+            Self.abort_session(inout s)
+            fail TlsError.AlertReceived(desc)
+        }
+        if inner_type == CT_HANDSHAKE {
+            let plen = Slice.len(payload)
+            if plen == 0usize {
+                Self.abort_session(inout s)
+                fail TlsError.UnexpectedMessage
+            }
+            let cur_rem = Vec.len(s.post_hs_buf) - s.post_hs_pos
+            if (cur_rem + plen) > (MAX_HANDSHAKE_MSG_LEN + 4usize) {
+                Self.abort_session(inout s)
+                fail TlsError.RecordOverflow
+            }
+            Vec.extend_from_slice(inout s.post_hs_buf, payload)
+            loop {
+                let avail = Vec.len(s.post_hs_buf) - s.post_hs_pos
+                if avail < 4usize {
+                    break
+                }
+                let hs_type = s.post_hs_buf[s.post_hs_pos]
+                let hs_len = read_u24_be(Vec.as_slice(s.post_hs_buf), s.post_hs_pos + 1usize)
+                if hs_len > MAX_HANDSHAKE_MSG_LEN {
+                    Self.abort_session(inout s)
+                    fail TlsError.RecordOverflow
+                }
+                let msg_total = 4usize + hs_len
+                if avail < msg_total {
+                    break
+                }
+                let msg_off = s.post_hs_pos
+                s.post_hs_pos = s.post_hs_pos + msg_total
+                if hs_type == HS_KEY_UPDATE {
+                    if hs_len != 1usize {
+                        Self.abort_session(inout s)
+                        fail TlsError.InvalidKeyUpdate
+                    }
+                    let req = s.post_hs_buf[msg_off + 4usize]
+                    if (req != 0u8) and (req != 1u8) {
+                        Self.abort_session(inout s)
+                        fail TlsError.InvalidKeyUpdate
+                    }
+                    // RFC 8446 Section 5.1: KeyUpdate must not be coalesced with following handshake bytes.
+                    if s.post_hs_pos != Vec.len(s.post_hs_buf) {
+                        Self.abort_session(inout s)
+                        fail TlsError.UnexpectedMessage
+                    }
+                    Vec.clear(inout s.post_hs_buf)
+                    s.post_hs_pos = 0usize
+                    RecordCipher.rotate_secret(inout s.read_cipher) catch |e| {
+                        Self.abort_session(inout s)
+                        fail e
+                    }
+                    s.key_updates_received = s.key_updates_received + 1u32
+                    if (req == 1u8) and (!s.self_closed) {
+                        let rec = Self.encode_key_update(inout s, false)?
+                        Vec.extend_from_slice(inout pending_ku_rec, Vec.as_slice(rec))
+                    }
+                    return false
+                }
+                if hs_type == HS_NEW_SESSION_TICKET {
+                    if s.is_server {
+                        Self.abort_session(inout s)
+                        fail TlsError.UnexpectedMessage
+                    }
+                    continue
+                }
+                Self.abort_session(inout s)
+                fail TlsError.UnexpectedMessage
+            }
+            if s.post_hs_pos == Vec.len(s.post_hs_buf) {
+                Vec.clear(inout s.post_hs_buf)
+                s.post_hs_pos = 0usize
+            }
+            return false
+        }
+        Self.abort_session(inout s)
+        fail TlsError.UnexpectedMessage
+    }
+
+    // Reads decrypted application data into dst, transparently handling KeyUpdate, NewSessionTicket, and close_notify.
+    pub fn read_app[R: stream.Read, W: stream.Write](
+        inout s: Self,
+        inout reader: R,
+        inout writer: W,
+        inout dst: view mut [u8],
+    ) -> usize needs Alloc fails TlsError {
+        if s.failed {
+            fail TlsError.Closed
+        }
+        if Slice.len(dst) == 0usize {
+            return 0usize
+        }
+        var pending = Vec.[u8].new()
+        var zero_app_count: usize = 0usize
+        loop {
+            let got = Self.drain_app_buf(inout s, inout dst)
+            if got > 0usize {
+                return got
+            }
+            if s.peer_closed {
+                return 0usize
+            }
+            let (inner_type, payload) = read_record(inout reader, inout s.read_cipher, false, false, false) catch |e| {
+                Self.abort_session(inout s)
+                fail e
+            }
+            let eof = Self.ingest_decrypted_record(inout s, inner_type, Vec.as_slice(payload), inout pending)?
+            if !Vec.is_empty(pending) {
+                write_all_tls(inout writer, Vec.as_slice(pending)) catch |e| {
+                    Self.abort_session(inout s)
+                    fail e
+                }
+                W.flush(inout writer) catch |e| {
+                    Self.abort_session(inout s)
+                    fail TlsError.Io(e)
+                }
+                Vec.clear(inout pending)
+            }
+            if eof {
+                return 0usize
+            }
+            let got_after = Self.drain_app_buf(inout s, inout dst)
+            if got_after > 0usize {
+                return got_after
+            }
+            zero_app_count = zero_app_count + 1usize
+            if zero_app_count > MAX_ZERO_APP_RECORDS {
+                Self.abort_session(inout s)
+                fail TlsError.UnexpectedMessage
+            }
+        }
+    }
+}
+
+// ---- Step-Driven Client & Server Handshakes ----
+
+pub struct ClientHandshake {
+    group: NamedGroup,
+    preferred_cipher: CipherSuite,
+    ephemeral_secret: [u8; 32],
+    session_id: [u8; 32],
+    transcript: Vec[u8],
+    server_name: String,
+    now_unix_secs: i64,
+    sent_ch: bool,
+    sent_sni: bool,
+    completed: bool,
+    failed: bool,
+}
+
+impl ClientHandshake {
+    pub fn new(in cfg: ClientConfig, inout rng: csprng.Csprng) -> Self needs Alloc {
+        var eph = Buf32.{ ..zeroed }
+        var sid = Buf32.{ ..zeroed }
+        {
+            var sm = Slice.as_mut(inout sid.bytes)
+            csprng.Csprng.fill_bytes(inout rng, inout sm)
+        }
+        match cfg.preferred_group {
+            .X25519 => {
+                var em = Slice.as_mut(inout eph.bytes)
+                csprng.Csprng.fill_bytes(inout rng, inout em)
+            }
+            .Secp256r1 => {
+                var kp = p256.generate_keypair(inout rng)
+                eph.bytes = kp.secret
+                p256.KeyPair.zeroize_secret(inout kp)
+            }
+        }
+        Self.{
+            group: cfg.preferred_group,
+            preferred_cipher: cfg.preferred_cipher,
+            ephemeral_secret: eph.bytes,
+            session_id: sid.bytes,
+            transcript: Vec.[u8].with_capacity(512usize),
+            server_name: String.from_str(String.as_str(cfg.server_name)),
+            now_unix_secs: cfg.now_unix_secs,
+            sent_ch: false,
+            sent_sni: false,
+            completed: false,
+            failed: false,
+        }
+    }
+
+    pub fn zeroize(inout hs: Self) {
+        var em = Slice.as_mut(inout hs.ephemeral_secret)
+        ct.zeroize(inout em)
+    }
+
+    fn abort_handshake(inout hs: Self) {
+        Self.zeroize(inout hs)
+        hs.failed = true
+    }
+
+    // Flight 1: serializes and writes ClientHello.
+    pub fn write_client_hello[W: stream.Write](inout hs: Self, inout writer: W, inout rng: csprng.Csprng) needs Alloc fails TlsError {
+        if hs.failed or hs.completed or hs.sent_ch {
+            Self.abort_handshake(inout hs)
+            fail TlsError.UnexpectedMessage
+        }
+        let sni = String.as_str(hs.server_name)
+        let sni_len = Slice.len(sni)
+        let sni_is_ip = is_ip_literal(sni)
+        if (sni_len == 0usize) or ((!sni_is_ip) and (sni_len > MAX_DNS_NAME_LEN)) {
+            Self.abort_handshake(inout hs)
+            fail TlsError.InvalidConfig
+        }
+
+        var client_random = Buf32.{ ..zeroed }
+        {
+            var rm = Slice.as_mut(inout client_random.bytes)
+            csprng.Csprng.fill_bytes(inout rng, inout rm)
+        }
+
+        var body = Vec.[u8].with_capacity(256usize)
+        push_u16_be(inout body, TLS_VERSION_1_2)
+        Vec.extend_from_slice(inout body, Slice.as_view(client_random.bytes))
+        Vec.push(inout body, 32u8)
+        Vec.extend_from_slice(inout body, Slice.as_view(hs.session_id))
+
+        // Cipher suites (preferred first, both supported).
+        push_u16_be(inout body, 4u16)
+        match hs.preferred_cipher {
+            .Aes128GcmSha256 => {
+                push_u16_be(inout body, CIPHER_AES_128_GCM_SHA256)
+                push_u16_be(inout body, CIPHER_CHACHA20_POLY1305_SHA256)
+            }
+            .ChaCha20Poly1305Sha256 => {
+                push_u16_be(inout body, CIPHER_CHACHA20_POLY1305_SHA256)
+                push_u16_be(inout body, CIPHER_AES_128_GCM_SHA256)
+            }
+        }
+        // legacy_compression_methods = [0]
+        Vec.push(inout body, 1u8)
+        Vec.push(inout body, 0u8)
+
+        // Extensions.
+        var exts = Vec.[u8].with_capacity(160usize)
+        // 1. SNI (only for DNS hostnames, never IP literals per RFC 6066).
+        if !sni_is_ip {
+            push_u16_be(inout exts, EXT_SERVER_NAME)
+            push_u16_be(inout exts, u16.trunc(sni_len + 5usize))
+            push_u16_be(inout exts, u16.trunc(sni_len + 3usize))
+            Vec.push(inout exts, 0u8) // host_name
+            push_u16_be(inout exts, u16.trunc(sni_len))
+            Vec.extend_from_slice(inout exts, sni)
+            hs.sent_sni = true
+        }
+        // 2. supported_versions = [TLS 1.3]
+        push_u16_be(inout exts, EXT_SUPPORTED_VERSIONS)
+        push_u16_be(inout exts, 3u16)
+        Vec.push(inout exts, 2u8)
+        push_u16_be(inout exts, TLS_VERSION_1_3)
+        // 3. supported_groups
+        push_u16_be(inout exts, EXT_SUPPORTED_GROUPS)
+        push_u16_be(inout exts, 6u16)
+        push_u16_be(inout exts, 4u16)
+        match hs.group {
+            .X25519 => {
+                push_u16_be(inout exts, GROUP_X25519)
+                push_u16_be(inout exts, GROUP_SECP256R1)
+            }
+            .Secp256r1 => {
+                push_u16_be(inout exts, GROUP_SECP256R1)
+                push_u16_be(inout exts, GROUP_X25519)
+            }
+        }
+        // 4. signature_algorithms
+        push_u16_be(inout exts, EXT_SIGNATURE_ALGORITHMS)
+        push_u16_be(inout exts, 6u16)
+        push_u16_be(inout exts, 4u16)
+        push_u16_be(inout exts, SIG_ED25519)
+        push_u16_be(inout exts, SIG_ECDSA_SECP256R1_SHA256)
+        // 5. key_share
+        push_u16_be(inout exts, EXT_KEY_SHARE)
+        match hs.group {
+            .X25519 => {
+                let pub32 = x25519.public_key(hs.ephemeral_secret)
+                push_u16_be(inout exts, 38u16)
+                push_u16_be(inout exts, 36u16)
+                push_u16_be(inout exts, GROUP_X25519)
+                push_u16_be(inout exts, 32u16)
+                Vec.extend_from_slice(inout exts, Slice.as_view(pub32))
+            }
+            .Secp256r1 => {
+                let pub65 = p256.public_key_from_scalar(hs.ephemeral_secret) catch |_| {
+                    Self.abort_handshake(inout hs)
+                    fail TlsError.HandshakeFailure
+                }
+                push_u16_be(inout exts, 71u16)
+                push_u16_be(inout exts, 69u16)
+                push_u16_be(inout exts, GROUP_SECP256R1)
+                push_u16_be(inout exts, 65u16)
+                Vec.extend_from_slice(inout exts, Slice.as_view(pub65))
+            }
+        }
+
+        if Vec.len(exts) > 65535usize {
+            Self.abort_handshake(inout hs)
+            fail TlsError.InvalidConfig
+        }
+        push_u16_be(inout body, u16.trunc(Vec.len(exts)))
+        Vec.extend_from_slice(inout body, Vec.as_slice(exts))
+
+        let ch_msg = wrap_handshake_msg(HS_CLIENT_HELLO, Vec.as_slice(body))
+        Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(ch_msg))
+
+        var plain = RecordCipher.inactive()
+        send_record(inout writer, inout plain, CT_HANDSHAKE, Vec.as_slice(ch_msg)) catch |e| {
+            Self.abort_handshake(inout hs)
+            fail e
+        }
+        W.flush(inout writer) catch |e| {
+            Self.abort_handshake(inout hs)
+            fail TlsError.Io(e)
+        }
+        hs.sent_ch = true
+    }
+
+    // Processes ServerHello..ServerFinished from reader and returns (session, encrypted_client_finished_record).
+    fn process_server_flight[R: stream.Read](
+        inout hs: Self,
+        inout reader: R,
+        trust_anchors: view [x509.Certificate],
+    ) -> (TlsSession, Vec[u8]) needs Alloc fails TlsError {
+        if hs.failed or hs.completed or (!hs.sent_ch) {
+            Self.abort_handshake(inout hs)
+            fail TlsError.UnexpectedMessage
+        }
+        let res = Self.process_server_flight_inner(inout hs, inout reader, trust_anchors) catch |e| {
+            Self.abort_handshake(inout hs)
+            fail e
+        }
+        hs.completed = true
+        move res
+    }
+
+    fn process_server_flight_inner[R: stream.Read](
+        inout hs: Self,
+        inout reader: R,
+        trust_anchors: view [x509.Certificate],
+    ) -> (TlsSession, Vec[u8]) needs Alloc fails TlsError {
+        var read_c = RecordCipher.inactive()
+        var hs_buf = Vec.[u8].new()
+        var hs_pos: usize = 0usize
+
+        // 1. Read ServerHello (plaintext, legacy record version must be 0x0303).
+        let (sh_type, sh_raw) = read_handshake_msg(inout reader, inout read_c, inout hs_buf, inout hs_pos, true, true, false)?
+        if sh_type != HS_SERVER_HELLO {
+            fail TlsError.UnexpectedMessage
+        }
+        // RFC 8446 5.1: no coalesced plaintext handshake messages past key change.
+        if !Vec.is_empty(hs_buf) {
+            fail TlsError.UnexpectedMessage
+        }
+        let sh_body = Slice.sub(Vec.as_slice(sh_raw), 4usize, Vec.len(sh_raw))
+        let sh_len = Slice.len(sh_body)
+        if sh_len < 39usize {
+            fail TlsError.InvalidRecord
+        }
+        let sh_ver = bin.read_u16_be(sh_body, 0usize)
+        if sh_ver != TLS_VERSION_1_2 {
+            fail TlsError.ProtocolVersion
+        }
+        let sh_random = Slice.sub(sh_body, 2usize, 34usize)
+        if sh_random == Slice.as_view(HRR_RANDOM) {
+            fail TlsError.HandshakeFailure
+        }
+        if has_downgrade_sentinel(sh_random) {
+            fail TlsError.DowngradeDetected
+        }
+        let sid_len = usize.from(sh_body[34usize])
+        var pos = 35usize
+        if (pos + sid_len + 5usize) > sh_len {
+            fail TlsError.InvalidRecord
+        }
+        let sid_echo = Slice.sub(sh_body, pos, pos + sid_len)
+        if sid_echo != Slice.as_view(hs.session_id) {
+            fail TlsError.HandshakeFailure
+        }
+        pos = pos + sid_len
+        let suite_id = bin.read_u16_be(sh_body, pos)
+        pos = pos + 2usize
+        let cipher_suite = match CipherSuite.from_wire_id(suite_id) {
+            .Some(cs) => cs,
+            .None => fail TlsError.UnsupportedCipherSuite,
+        }
+        if sh_body[pos] != 0u8 {
+            fail TlsError.HandshakeFailure
+        }
+        pos = pos + 1usize
+        let exts_len = usize.from(bin.read_u16_be(sh_body, pos))
+        pos = pos + 2usize
+        if (pos + exts_len) != sh_len {
+            fail TlsError.InvalidRecord
+        }
+
+        var saw_tls13 = false
+        var saw_key_share = false
+        var seen_exts = Vec.[u16].new()
+        var peer_key_share = Vec.[u8].new()
+        let exts_end = pos + exts_len
+        loop {
+            if pos >= exts_end {
+                break
+            }
+            if (pos + 4usize) > exts_end {
+                fail TlsError.InvalidRecord
+            }
+            let etype = bin.read_u16_be(sh_body, pos)
+            let elen = usize.from(bin.read_u16_be(sh_body, pos + 2usize))
+            pos = pos + 4usize
+            if (pos + elen) > exts_end {
+                fail TlsError.InvalidRecord
+            }
+            if has_seen_u16(Vec.as_slice(seen_exts), etype) {
+                fail TlsError.InvalidRecord
+            }
+            Vec.push(inout seen_exts, etype)
+            let edata = Slice.sub(sh_body, pos, pos + elen)
+            pos = pos + elen
+            if etype == EXT_SUPPORTED_VERSIONS {
+                if (elen != 2usize) or (bin.read_u16_be(edata, 0usize) != TLS_VERSION_1_3) {
+                    fail TlsError.ProtocolVersion
+                }
+                saw_tls13 = true
+            } else if etype == EXT_KEY_SHARE {
+                if elen < 4usize {
+                    fail TlsError.InvalidRecord
+                }
+                let grp_id = bin.read_u16_be(edata, 0usize)
+                let klen = usize.from(bin.read_u16_be(edata, 2usize))
+                if ((4usize + klen) != elen) or (grp_id != NamedGroup.wire_id(hs.group)) {
+                    fail TlsError.UnsupportedGroup
+                }
+                Vec.clear(inout peer_key_share)
+                Vec.extend_from_slice(inout peer_key_share, Slice.sub(edata, 4usize, elen))
+                saw_key_share = true
+            } else {
+                // RFC 8446 Section 4.1.3/4.2: reject unsolicited ServerHello extensions.
+                fail TlsError.UnexpectedMessage
+            }
+        }
+        if (!saw_tls13) or (!saw_key_share) {
+            fail TlsError.MissingExtension
+        }
+
+        // Compute ECDH shared secret and zeroize ephemeral secret.
+        var shared_sec = Buf32.{ ..zeroed }
+        match hs.group {
+            .X25519 => {
+                if Vec.len(peer_key_share) != 32usize {
+                    Self.zeroize(inout hs)
+                    fail TlsError.UnsupportedGroup
+                }
+                var peer32 = Buf32.{ ..zeroed }
+                for i in 0usize..32usize {
+                    peer32.bytes[i] = peer_key_share[i]
+                }
+                shared_sec.bytes = x25519.diffie_hellman(hs.ephemeral_secret, peer32.bytes) catch |_| {
+                    Self.zeroize(inout hs)
+                    fail TlsError.HandshakeFailure
+                }
+            }
+            .Secp256r1 => {
+                // RFC 8446 Section 4.2.8.2: P-256 key share must be 65-byte uncompressed (0x04 || X || Y).
+                if (Vec.len(peer_key_share) != 65usize) or (peer_key_share[0usize] != 0x04u8) {
+                    Self.zeroize(inout hs)
+                    fail TlsError.UnsupportedGroup
+                }
+                shared_sec.bytes = p256.ecdh(hs.ephemeral_secret, Vec.as_slice(peer_key_share)) catch |_| {
+                    Self.zeroize(inout hs)
+                    fail TlsError.HandshakeFailure
+                }
+            }
+        }
+        Self.zeroize(inout hs)
+
+        Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(sh_raw))
+        let ch_sh_hash = sha256.hash(Vec.as_slice(hs.transcript))
+
+        // Derive handshake secrets and switch ciphers.
+        var early_s = early_secret_no_psk()
+        var hs_s = handshake_secret(early_s, Slice.as_view(shared_sec.bytes)) catch |e| {
+            zeroize_32(inout shared_sec.bytes)
+            zeroize_32(inout early_s)
+            fail e
+        }
+        zeroize_32(inout shared_sec.bytes)
+        zeroize_32(inout early_s)
+        var c_hs_s = derive_secret(hs_s, "c hs traffic", ch_sh_hash) catch |e| {
+            zeroize_32(inout hs_s)
+            fail e
+        }
+        var s_hs_s = derive_secret(hs_s, "s hs traffic", ch_sh_hash) catch |e| {
+            zeroize_32(inout hs_s)
+            zeroize_32(inout c_hs_s)
+            fail e
+        }
+        let res = Self.finish_client_encrypted_flight(
+            inout hs,
+            inout reader,
+            trust_anchors,
+            cipher_suite,
+            hs_s,
+            c_hs_s,
+            s_hs_s,
+        ) catch |e| {
+            zeroize_32(inout hs_s)
+            zeroize_32(inout c_hs_s)
+            zeroize_32(inout s_hs_s)
+            fail e
+        }
+        zeroize_32(inout hs_s)
+        zeroize_32(inout c_hs_s)
+        zeroize_32(inout s_hs_s)
+        move res
+    }
+
+    fn finish_client_encrypted_flight[R: stream.Read](
+        inout hs: Self,
+        inout reader: R,
+        trust_anchors: view [x509.Certificate],
+        cipher_suite: CipherSuite,
+        hs_s: [u8; 32],
+        c_hs_s: [u8; 32],
+        s_hs_s: [u8; 32],
+    ) -> (TlsSession, Vec[u8]) needs Alloc fails TlsError {
+        var read_c = RecordCipher.inactive()
+        var write_c = RecordCipher.inactive()
+        RecordCipher.install_secret(inout read_c, cipher_suite, s_hs_s) catch |e| {
+            RecordCipher.zeroize(inout read_c)
+            fail e
+        }
+        RecordCipher.install_secret(inout write_c, cipher_suite, c_hs_s) catch |e| {
+            RecordCipher.zeroize(inout read_c)
+            RecordCipher.zeroize(inout write_c)
+            fail e
+        }
+        let res = Self.run_client_encrypted_flight(
+            inout hs,
+            inout reader,
+            inout read_c,
+            inout write_c,
+            trust_anchors,
+            cipher_suite,
+            hs_s,
+            c_hs_s,
+            s_hs_s,
+        ) catch |e| {
+            RecordCipher.zeroize(inout read_c)
+            RecordCipher.zeroize(inout write_c)
+            fail e
+        }
+        move res
+    }
+
+    fn run_client_encrypted_flight[R: stream.Read](
+        inout hs: Self,
+        inout reader: R,
+        inout read_c: RecordCipher,
+        inout write_c: RecordCipher,
+        trust_anchors: view [x509.Certificate],
+        cipher_suite: CipherSuite,
+        hs_s: [u8; 32],
+        c_hs_s: [u8; 32],
+        s_hs_s: [u8; 32],
+    ) -> (TlsSession, Vec[u8]) needs Alloc fails TlsError {
+        var hs_buf = Vec.[u8].new()
+        var hs_pos: usize = 0usize
+
+        // 2. Read and strictly validate EncryptedExtensions.
+        let (ee_type, ee_raw) = read_handshake_msg(inout reader, inout read_c, inout hs_buf, inout hs_pos, true, true, false)?
+        if ee_type != HS_ENCRYPTED_EXTENSIONS {
+            fail TlsError.UnexpectedMessage
+        }
+        let ee_body = Slice.sub(Vec.as_slice(ee_raw), 4usize, Vec.len(ee_raw))
+        let ee_len = Slice.len(ee_body)
+        if ee_len < 2usize {
+            fail TlsError.InvalidRecord
+        }
+        let ee_ext_len = usize.from(bin.read_u16_be(ee_body, 0usize))
+        if (2usize + ee_ext_len) != ee_len {
+            fail TlsError.InvalidRecord
+        }
+        var ee_pos: usize = 2usize
+        var ee_seen = Vec.[u16].new()
+        loop {
+            if ee_pos >= ee_len {
+                break
+            }
+            if (ee_pos + 4usize) > ee_len {
+                fail TlsError.InvalidRecord
+            }
+            let etype = bin.read_u16_be(ee_body, ee_pos)
+            let elen = usize.from(bin.read_u16_be(ee_body, ee_pos + 2usize))
+            ee_pos = ee_pos + 4usize
+            if (ee_pos + elen) > ee_len {
+                fail TlsError.InvalidRecord
+            }
+            if has_seen_u16(Vec.as_slice(ee_seen), etype) {
+                fail TlsError.InvalidRecord
+            }
+            Vec.push(inout ee_seen, etype)
+            // Only empty server_name acknowledgement (if SNI was sent) is permitted among offered extensions.
+            if (etype == EXT_SERVER_NAME) and hs.sent_sni and (elen == 0usize) {
+                ee_pos = ee_pos + elen
+            } else {
+                fail TlsError.UnexpectedMessage
+            }
+        }
+        Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(ee_raw))
+
+        // 3. Read Certificate and verify X.509 chain.
+        let (cert_type, cert_raw) = read_handshake_msg(inout reader, inout read_c, inout hs_buf, inout hs_pos, true, false, false)?
+        if cert_type != HS_CERTIFICATE {
+            fail TlsError.UnexpectedMessage
+        }
+        let cert_body = Slice.sub(Vec.as_slice(cert_raw), 4usize, Vec.len(cert_raw))
+        let cblen = Slice.len(cert_body)
+        if cblen < 4usize {
+            fail TlsError.InvalidRecord
+        }
+        let ctx_len = usize.from(cert_body[0usize])
+        if (ctx_len != 0usize) or ((1usize + ctx_len + 3usize) > cblen) {
+            fail TlsError.InvalidRecord
+        }
+        let list_len = read_u24_be(cert_body, 1usize)
+        if (4usize + list_len) != cblen {
+            fail TlsError.InvalidRecord
+        }
+        var cpos = 4usize
+        var parsed_chain = Vec.[x509.Certificate].new()
+        loop {
+            if cpos >= cblen {
+                break
+            }
+            if (cpos + 3usize) > cblen {
+                fail TlsError.InvalidRecord
+            }
+            let clen = read_u24_be(cert_body, cpos)
+            cpos = cpos + 3usize
+            if (cpos + clen + 2usize) > cblen {
+                fail TlsError.InvalidRecord
+            }
+            let cder = Slice.sub(cert_body, cpos, cpos + clen)
+            cpos = cpos + clen
+            let cext_len = usize.from(bin.read_u16_be(cert_body, cpos))
+            cpos = cpos + 2usize
+            if (cpos + cext_len) > cblen {
+                fail TlsError.InvalidRecord
+            }
+            if cext_len != 0usize {
+                fail TlsError.UnexpectedMessage
+            }
+            let parsed_c = x509.parse_der(cder) catch |e| {
+                fail TlsError.BadCertificate(e)
+            }
+            Vec.push(inout parsed_chain, move parsed_c)
+        }
+        if Vec.is_empty(parsed_chain) {
+            fail TlsError.BadCertificate(x509.X509Error.EmptyChain)
+        }
+        let expected_host = Option.[Str].Some(String.as_str(hs.server_name))
+        x509.verify_chain(
+            Vec.as_slice(parsed_chain),
+            trust_anchors,
+            hs.now_unix_secs,
+            expected_host,
+            true,
+        ) catch |e| {
+            fail TlsError.BadCertificate(e)
+        }
+        let leaf_pub = x509.Certificate.public_key(in parsed_chain[0usize])
+
+        Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(cert_raw))
+        let ch_cert_hash = sha256.hash(Vec.as_slice(hs.transcript))
+
+        // 4. Read and verify CertificateVerify.
+        let (cv_type, cv_raw) = read_handshake_msg(inout reader, inout read_c, inout hs_buf, inout hs_pos, true, false, false)?
+        if cv_type != HS_CERTIFICATE_VERIFY {
+            fail TlsError.UnexpectedMessage
+        }
+        let cv_body = Slice.sub(Vec.as_slice(cv_raw), 4usize, Vec.len(cv_raw))
+        if Slice.len(cv_body) < 4usize {
+            fail TlsError.BadCertificateVerify
+        }
+        let scheme_id = bin.read_u16_be(cv_body, 0usize)
+        let sig_len = usize.from(bin.read_u16_be(cv_body, 2usize))
+        if (4usize + sig_len) != Slice.len(cv_body) {
+            fail TlsError.BadCertificateVerify
+        }
+        let sig_bytes = Slice.sub(cv_body, 4usize, 4usize + sig_len)
+        let signed_input = build_cert_verify_input(ch_cert_hash)
+        let cv_ok = match leaf_pub {
+            .Ed25519(pk) => {
+                if (scheme_id != SIG_ED25519) or (sig_len != 64usize) {
+                    false
+                } else {
+                    var sig64 = Buf64.{ ..zeroed }
+                    for i in 0usize..64usize {
+                        sig64.bytes[i] = sig_bytes[i]
+                    }
+                    ed25519.verify(pk, Vec.as_slice(signed_input), sig64.bytes)
+                }
+            }
+            .P256(pk) => {
+                if scheme_id != SIG_ECDSA_SECP256R1_SHA256 {
+                    false
+                } else {
+                    p256.verify_der(Slice.as_view(pk), Vec.as_slice(signed_input), sig_bytes)
+                }
+            }
+        }
+        if !cv_ok {
+            fail TlsError.BadCertificateVerify
+        }
+        Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(cv_raw))
+        let ch_cv_hash = sha256.hash(Vec.as_slice(hs.transcript))
+
+        // 5. Read and verify Server Finished in constant time.
+        let (sf_type, sf_raw) = read_handshake_msg(inout reader, inout read_c, inout hs_buf, inout hs_pos, true, false, false)?
+        if sf_type != HS_FINISHED {
+            fail TlsError.UnexpectedMessage
+        }
+        // RFC 8446 5.1: no coalesced handshake messages past key change.
+        if !Vec.is_empty(hs_buf) {
+            fail TlsError.UnexpectedMessage
+        }
+        let sf_body = Slice.sub(Vec.as_slice(sf_raw), 4usize, Vec.len(sf_raw))
+        let expected_sf = finished_verify_data(s_hs_s, ch_cv_hash)?
+        if !ct.eq_bytes(sf_body, Slice.as_view(expected_sf)) {
+            fail TlsError.BadFinished
+        }
+        Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(sf_raw))
+        let ch_sf_hash = sha256.hash(Vec.as_slice(hs.transcript))
+
+        // 6. Encrypt Client Finished under client handshake key.
+        let client_fin_data = finished_verify_data(c_hs_s, ch_sf_hash)?
+        let cf_msg = wrap_handshake_msg(HS_FINISHED, Slice.as_view(client_fin_data))
+        let cf_rec = RecordCipher.encrypt_record(inout write_c, CT_HANDSHAKE, Vec.as_slice(cf_msg))?
+
+        // 7. Derive application traffic secrets and zeroize intermediate secret material.
+        var master_s = master_secret(hs_s)?
+        var c_ap_s = derive_secret(master_s, "c ap traffic", ch_sf_hash) catch |e| {
+            zeroize_32(inout master_s)
+            fail e
+        }
+        var s_ap_s = derive_secret(master_s, "s ap traffic", ch_sf_hash) catch |e| {
+            zeroize_32(inout master_s)
+            zeroize_32(inout c_ap_s)
+            fail e
+        }
+        zeroize_32(inout master_s)
+        RecordCipher.install_secret(inout read_c, cipher_suite, s_ap_s) catch |e| {
+            zeroize_32(inout c_ap_s)
+            zeroize_32(inout s_ap_s)
+            fail e
+        }
+        RecordCipher.install_secret(inout write_c, cipher_suite, c_ap_s) catch |e| {
+            zeroize_32(inout c_ap_s)
+            zeroize_32(inout s_ap_s)
+            fail e
+        }
+        zeroize_32(inout c_ap_s)
+        zeroize_32(inout s_ap_s)
+
+        let rc_out = read_c
+        let wc_out = write_c
+        read_c = RecordCipher.inactive()
+        write_c = RecordCipher.inactive()
+
+        let sess = TlsSession.{
+            is_server: false,
+            cipher_suite: cipher_suite,
+            negotiated_group: hs.group,
+            peer_sni: String.from_str(String.as_str(hs.server_name)),
+            read_cipher: rc_out,
+            write_cipher: wc_out,
+            app_read_buf: Vec.[u8].new(),
+            app_read_pos: 0usize,
+            post_hs_buf: Vec.[u8].new(),
+            post_hs_pos: 0usize,
+            peer_closed: false,
+            self_closed: false,
+            failed: false,
+            key_updates_received: 0u32,
+            key_updates_sent: 0u32,
+        }
+        (move sess, move cf_rec)
+    }
+
+    // Flight 2 + 3: receives and verifies ServerHello..ServerFinished, writes ClientFinished, returns TlsSession.
+    pub fn read_server_flight_and_finish[R: stream.Read, W: stream.Write](
+        inout hs: Self,
+        inout reader: R,
+        inout writer: W,
+        trust_anchors: view [x509.Certificate],
+    ) -> TlsSession needs Alloc fails TlsError {
+        let (sess_raw, cf_rec) = Self.process_server_flight(inout hs, inout reader, trust_anchors)?
+        var sess = move sess_raw
+        write_all_tls(inout writer, Vec.as_slice(cf_rec)) catch |e| {
+            TlsSession.zeroize(inout sess)
+            fail e
+        }
+        W.flush(inout writer) catch |e| {
+            TlsSession.zeroize(inout sess)
+            fail TlsError.Io(e)
+        }
+        move sess
+    }
+}
+
+pub struct ServerHandshake {
+    cipher_suite: CipherSuite,
+    negotiated_group: NamedGroup,
+    peer_sni: String,
+    client_hs_secret: [u8; 32],
+    client_ap_secret: [u8; 32],
+    ch_sf_hash: [u8; 32],
+    read_cipher: RecordCipher,
+    write_cipher: RecordCipher,
+    sent_flight: bool,
+    completed: bool,
+    failed: bool,
+}
+
+impl ServerHandshake {
+    pub fn new() -> Self {
+        Self.{
+            cipher_suite: CipherSuite.ChaCha20Poly1305Sha256,
+            negotiated_group: NamedGroup.X25519,
+            peer_sni: String.new(),
+            client_hs_secret: (Buf32.{ ..zeroed }).bytes,
+            client_ap_secret: (Buf32.{ ..zeroed }).bytes,
+            ch_sf_hash: (Buf32.{ ..zeroed }).bytes,
+            read_cipher: RecordCipher.inactive(),
+            write_cipher: RecordCipher.inactive(),
+            sent_flight: false,
+            completed: false,
+            failed: false,
+        }
+    }
+
+    pub fn zeroize(inout hs: Self) {
+        {
+            var chm = Slice.as_mut(inout hs.client_hs_secret)
+            ct.zeroize(inout chm)
+        }
+        {
+            var cam = Slice.as_mut(inout hs.client_ap_secret)
+            ct.zeroize(inout cam)
+        }
+        RecordCipher.zeroize(inout hs.read_cipher)
+        RecordCipher.zeroize(inout hs.write_cipher)
+    }
+
+    fn abort_handshake(inout hs: Self) {
+        Self.zeroize(inout hs)
+        hs.failed = true
+    }
+
+    // Reads ClientHello from reader and produces Flight 2 bytes to write to peer.
+    fn process_client_hello[R: stream.Read](
+        inout hs: Self,
+        inout reader: R,
+        in cfg: ServerConfig,
+        inout rng: csprng.Csprng,
+    ) -> Vec[u8] needs Alloc fails TlsError {
+        if hs.failed or hs.completed or hs.sent_flight or Vec.is_empty(cfg.cert_chain_der) {
+            Self.abort_handshake(inout hs)
+            fail TlsError.InvalidConfig
+        }
+        let flight = Self.process_client_hello_inner(inout hs, inout reader, in cfg, inout rng) catch |e| {
+            Self.abort_handshake(inout hs)
+            fail e
+        }
+        move flight
+    }
+
+    fn process_client_hello_inner[R: stream.Read](
+        inout hs: Self,
+        inout reader: R,
+        in cfg: ServerConfig,
+        inout rng: csprng.Csprng,
+    ) -> Vec[u8] needs Alloc fails TlsError {
+        var transcript = Vec.[u8].with_capacity(1024usize)
+        var rc = RecordCipher.inactive()
+        var wc = RecordCipher.inactive()
+        var local_hs_buf = Vec.[u8].new()
+        var local_hs_pos: usize = 0usize
+
+        // 1. Read ClientHello (allow legacy record version 0x0301 or 0x0303, disallow CCS before CH).
+        let (ch_type, ch_raw) = read_handshake_msg(inout reader, inout rc, inout local_hs_buf, inout local_hs_pos, false, true, true)?
+        if ch_type != HS_CLIENT_HELLO {
+            fail TlsError.UnexpectedMessage
+        }
+        if !Vec.is_empty(local_hs_buf) {
+            fail TlsError.UnexpectedMessage
+        }
+        let ch_body = Slice.sub(Vec.as_slice(ch_raw), 4usize, Vec.len(ch_raw))
+        let ch_len = Slice.len(ch_body)
+        if ch_len < 42usize {
+            fail TlsError.InvalidRecord
+        }
+        if bin.read_u16_be(ch_body, 0usize) != TLS_VERSION_1_2 {
+            fail TlsError.ProtocolVersion
+        }
+        let sid_len = usize.from(ch_body[34usize])
+        var pos = 35usize
+        if (sid_len > 32usize) or ((pos + sid_len + 4usize) > ch_len) {
+            fail TlsError.InvalidRecord
+        }
+        let sid = Slice.sub(ch_body, pos, pos + sid_len)
+        pos = pos + sid_len
+
+        // Cipher suites list.
+        let cs_len = usize.from(bin.read_u16_be(ch_body, pos))
+        pos = pos + 2usize
+        if (cs_len == 0usize) or ((cs_len % 2usize) != 0usize) or ((pos + cs_len) > ch_len) {
+            fail TlsError.InvalidRecord
+        }
+        var client_has_aes = false
+        var client_has_chacha = false
+        var cs_off = pos
+        loop {
+            if cs_off >= (pos + cs_len) {
+                break
+            }
+            let id = bin.read_u16_be(ch_body, cs_off)
+            if id == CIPHER_AES_128_GCM_SHA256 {
+                client_has_aes = true
+            } else if id == CIPHER_CHACHA20_POLY1305_SHA256 {
+                client_has_chacha = true
+            }
+            cs_off = cs_off + 2usize
+        }
+        pos = pos + cs_len
+        let chosen_cipher = match cfg.preferred_cipher {
+            .ChaCha20Poly1305Sha256 => {
+                if client_has_chacha {
+                    CipherSuite.ChaCha20Poly1305Sha256
+                } else if client_has_aes {
+                    CipherSuite.Aes128GcmSha256
+                } else {
+                    fail TlsError.UnsupportedCipherSuite
+                }
+            }
+            .Aes128GcmSha256 => {
+                if client_has_aes {
+                    CipherSuite.Aes128GcmSha256
+                } else if client_has_chacha {
+                    CipherSuite.ChaCha20Poly1305Sha256
+                } else {
+                    fail TlsError.UnsupportedCipherSuite
+                }
+            }
+        }
+
+        // RFC 8446 Section 4.1.2: legacy_compression_methods must be exactly [0x00].
+        if (pos + 2usize) > ch_len {
+            fail TlsError.InvalidRecord
+        }
+        let comp_len = usize.from(ch_body[pos])
+        pos = pos + 1usize
+        if (comp_len != 1usize) or ((pos + comp_len + 2usize) > ch_len) {
+            fail TlsError.InvalidRecord
+        }
+        if ch_body[pos] != 0u8 {
+            fail TlsError.HandshakeFailure
+        }
+        pos = pos + comp_len
+
+        // Extensions.
+        let exts_len = usize.from(bin.read_u16_be(ch_body, pos))
+        pos = pos + 2usize
+        if (pos + exts_len) != ch_len {
+            fail TlsError.InvalidRecord
+        }
+        let exts_end = pos + exts_len
+        var saw_tls13 = false
+        var saw_sig_alg = false
+        var saw_supported_groups = false
+        var saw_key_share = false
+        var seen_exts = Vec.[u16].new()
+        var supported_groups = Vec.[u16].new()
+        var chosen_group = NamedGroup.X25519
+        var client_key_share = Vec.[u8].new()
+        let want_sig_id = SignatureScheme.wire_id(ServerPrivateKey.scheme(in cfg.private_key))
+
+        loop {
+            if pos >= exts_end {
+                break
+            }
+            if (pos + 4usize) > exts_end {
+                fail TlsError.InvalidRecord
+            }
+            let etype = bin.read_u16_be(ch_body, pos)
+            let elen = usize.from(bin.read_u16_be(ch_body, pos + 2usize))
+            pos = pos + 4usize
+            if (pos + elen) > exts_end {
+                fail TlsError.InvalidRecord
+            }
+            if has_seen_u16(Vec.as_slice(seen_exts), etype) {
+                fail TlsError.InvalidRecord
+            }
+            Vec.push(inout seen_exts, etype)
+            let edata = Slice.sub(ch_body, pos, pos + elen)
+            pos = pos + elen
+
+            if etype == EXT_SUPPORTED_VERSIONS {
+                if elen < 3usize {
+                    fail TlsError.ProtocolVersion
+                }
+                let vlen = usize.from(edata[0usize])
+                if (vlen == 0usize) or ((1usize + vlen) != elen) or ((vlen % 2usize) != 0usize) {
+                    fail TlsError.ProtocolVersion
+                }
+                var vo = 1usize
+                loop {
+                    if vo >= elen {
+                        break
+                    }
+                    if bin.read_u16_be(edata, vo) == TLS_VERSION_1_3 {
+                        saw_tls13 = true
+                    }
+                    vo = vo + 2usize
+                }
+            } else if etype == EXT_SERVER_NAME {
+                if elen < 5usize {
+                    fail TlsError.InvalidRecord
+                }
+                let list_l = usize.from(bin.read_u16_be(edata, 0usize))
+                if ((2usize + list_l) != elen) or (edata[2usize] != 0u8) {
+                    fail TlsError.InvalidRecord
+                }
+                let nlen = usize.from(bin.read_u16_be(edata, 3usize))
+                if (nlen == 0usize) or (nlen > MAX_DNS_NAME_LEN) or ((5usize + nlen) != elen) {
+                    fail TlsError.InvalidRecord
+                }
+                hs.peer_sni = String.from_str(Slice.sub(edata, 5usize, 5usize + nlen))
+            } else if etype == EXT_SUPPORTED_GROUPS {
+                if elen < 4usize {
+                    fail TlsError.InvalidRecord
+                }
+                let glen = usize.from(bin.read_u16_be(edata, 0usize))
+                if (glen == 0usize) or ((2usize + glen) != elen) or ((glen % 2usize) != 0usize) {
+                    fail TlsError.InvalidRecord
+                }
+                var go = 2usize
+                loop {
+                    if go >= elen {
+                        break
+                    }
+                    Vec.push(inout supported_groups, bin.read_u16_be(edata, go))
+                    go = go + 2usize
+                }
+                saw_supported_groups = true
+            } else if etype == EXT_SIGNATURE_ALGORITHMS {
+                if elen < 4usize {
+                    fail TlsError.InvalidRecord
+                }
+                let slen = usize.from(bin.read_u16_be(edata, 0usize))
+                if (slen == 0usize) or ((2usize + slen) != elen) or ((slen % 2usize) != 0usize) {
+                    fail TlsError.InvalidRecord
+                }
+                var so = 2usize
+                loop {
+                    if so >= elen {
+                        break
+                    }
+                    if bin.read_u16_be(edata, so) == want_sig_id {
+                        saw_sig_alg = true
+                    }
+                    so = so + 2usize
+                }
+            } else if etype == EXT_KEY_SHARE {
+                if elen < 2usize {
+                    fail TlsError.InvalidRecord
+                }
+                let klist_len = usize.from(bin.read_u16_be(edata, 0usize))
+                if (2usize + klist_len) != elen {
+                    fail TlsError.InvalidRecord
+                }
+                var seen_ks_groups = Vec.[u16].new()
+                var ko = 2usize
+                loop {
+                    if ko >= elen {
+                        break
+                    }
+                    if (ko + 4usize) > elen {
+                        fail TlsError.InvalidRecord
+                    }
+                    let grp_id = bin.read_u16_be(edata, ko)
+                    let klen = usize.from(bin.read_u16_be(edata, ko + 2usize))
+                    ko = ko + 4usize
+                    if (klen == 0usize) or ((ko + klen) > elen) {
+                        fail TlsError.InvalidRecord
+                    }
+                    if has_seen_u16(Vec.as_slice(seen_ks_groups), grp_id) {
+                        fail TlsError.InvalidRecord
+                    }
+                    Vec.push(inout seen_ks_groups, grp_id)
+                    let share_slice = Slice.sub(edata, ko, ko + klen)
+                    match NamedGroup.from_wire_id(grp_id) {
+                        .Some(g) => {
+                            match g {
+                                .X25519 => {
+                                    if klen != 32usize {
+                                        fail TlsError.InvalidRecord
+                                    }
+                                }
+                                .Secp256r1 => {
+                                    if (klen != 65usize) or (share_slice[0usize] != 0x04u8) {
+                                        fail TlsError.InvalidRecord
+                                    }
+                                }
+                            }
+                            if !saw_key_share {
+                                chosen_group = g
+                                Vec.clear(inout client_key_share)
+                                Vec.extend_from_slice(inout client_key_share, share_slice)
+                                saw_key_share = true
+                            }
+                        }
+                        .None => {},
+                    }
+                    ko = ko + klen
+                }
+            }
+        }
+        if !saw_tls13 {
+            fail TlsError.ProtocolVersion
+        }
+        if !saw_sig_alg {
+            fail TlsError.UnsupportedSignatureScheme
+        }
+        if (!saw_supported_groups) or (!saw_key_share) {
+            fail TlsError.UnsupportedGroup
+        }
+        if !has_seen_u16(Vec.as_slice(supported_groups), NamedGroup.wire_id(chosen_group)) {
+            fail TlsError.UnsupportedGroup
+        }
+
+        Vec.extend_from_slice(inout transcript, Vec.as_slice(ch_raw))
+
+        // 2. Generate ephemeral key share and compute ECDH shared secret.
+        var server_pub_share = Vec.[u8].new()
+        var shared_sec = Buf32.{ ..zeroed }
+        match chosen_group {
+            .X25519 => {
+                var eph = Buf32.{ ..zeroed }
+                {
+                    var em = Slice.as_mut(inout eph.bytes)
+                    csprng.Csprng.fill_bytes(inout rng, inout em)
+                }
+                let pub32 = x25519.public_key(eph.bytes)
+                Vec.extend_from_slice(inout server_pub_share, Slice.as_view(pub32))
+                var peer32 = Buf32.{ ..zeroed }
+                for i in 0usize..32usize {
+                    peer32.bytes[i] = client_key_share[i]
+                }
+                shared_sec.bytes = x25519.diffie_hellman(eph.bytes, peer32.bytes) catch |_| {
+                    var em = Slice.as_mut(inout eph.bytes)
+                    ct.zeroize(inout em)
+                    fail TlsError.HandshakeFailure
+                }
+                var em = Slice.as_mut(inout eph.bytes)
+                ct.zeroize(inout em)
+            }
+            .Secp256r1 => {
+                var kp = p256.generate_keypair(inout rng)
+                Vec.extend_from_slice(inout server_pub_share, Slice.as_view(kp.public_key))
+                shared_sec.bytes = p256.ecdh(kp.secret, Vec.as_slice(client_key_share)) catch |_| {
+                    p256.KeyPair.zeroize_secret(inout kp)
+                    fail TlsError.HandshakeFailure
+                }
+                p256.KeyPair.zeroize_secret(inout kp)
+            }
+        }
+
+        // 3. Build and send ServerHello (plaintext).
+        var server_random = Buf32.{ ..zeroed }
+        loop {
+            {
+                var rm = Slice.as_mut(inout server_random.bytes)
+                csprng.Csprng.fill_bytes(inout rng, inout rm)
+            }
+            let rview = Slice.as_view(server_random.bytes)
+            if (rview != Slice.as_view(HRR_RANDOM)) and (!has_downgrade_sentinel(rview)) {
+                break
+            }
+        }
+        var sh_body = Vec.[u8].with_capacity(128usize)
+        push_u16_be(inout sh_body, TLS_VERSION_1_2)
+        Vec.extend_from_slice(inout sh_body, Slice.as_view(server_random.bytes))
+        Vec.push(inout sh_body, u8.trunc(sid_len))
+        Vec.extend_from_slice(inout sh_body, sid)
+        push_u16_be(inout sh_body, CipherSuite.wire_id(chosen_cipher))
+        Vec.push(inout sh_body, 0u8)
+
+        var sh_exts = Vec.[u8].with_capacity(96usize)
+        push_u16_be(inout sh_exts, EXT_SUPPORTED_VERSIONS)
+        push_u16_be(inout sh_exts, 2u16)
+        push_u16_be(inout sh_exts, TLS_VERSION_1_3)
+        push_u16_be(inout sh_exts, EXT_KEY_SHARE)
+        push_u16_be(inout sh_exts, u16.trunc(4usize + Vec.len(server_pub_share)))
+        push_u16_be(inout sh_exts, NamedGroup.wire_id(chosen_group))
+        push_u16_be(inout sh_exts, u16.trunc(Vec.len(server_pub_share)))
+        Vec.extend_from_slice(inout sh_exts, Vec.as_slice(server_pub_share))
+
+        push_u16_be(inout sh_body, u16.trunc(Vec.len(sh_exts)))
+        Vec.extend_from_slice(inout sh_body, Vec.as_slice(sh_exts))
+
+        let sh_msg = wrap_handshake_msg(HS_SERVER_HELLO, Vec.as_slice(sh_body))
+        var out_flight = MemPipe.new()
+        send_record(inout out_flight, inout wc, CT_HANDSHAKE, Vec.as_slice(sh_msg))?
+        Vec.extend_from_slice(inout transcript, Vec.as_slice(sh_msg))
+        let ch_sh_hash = sha256.hash(Vec.as_slice(transcript))
+
+        // 4. Derive handshake secrets and activate handshake ciphers.
+        var early_s = early_secret_no_psk()
+        var hs_s = handshake_secret(early_s, Slice.as_view(shared_sec.bytes)) catch |e| {
+            zeroize_32(inout shared_sec.bytes)
+            zeroize_32(inout early_s)
+            fail e
+        }
+        zeroize_32(inout shared_sec.bytes)
+        zeroize_32(inout early_s)
+        var c_hs_s = derive_secret(hs_s, "c hs traffic", ch_sh_hash) catch |e| {
+            zeroize_32(inout hs_s)
+            fail e
+        }
+        var s_hs_s = derive_secret(hs_s, "s hs traffic", ch_sh_hash) catch |e| {
+            zeroize_32(inout hs_s)
+            zeroize_32(inout c_hs_s)
+            fail e
+        }
+        Self.finish_server_encrypted_flight(
+            inout hs,
+            inout out_flight,
+            inout transcript,
+            in cfg,
+            chosen_cipher,
+            chosen_group,
+            hs_s,
+            c_hs_s,
+            s_hs_s,
+        ) catch |e| {
+            zeroize_32(inout hs_s)
+            zeroize_32(inout c_hs_s)
+            zeroize_32(inout s_hs_s)
+            fail e
+        }
+        zeroize_32(inout hs_s)
+        zeroize_32(inout c_hs_s)
+        zeroize_32(inout s_hs_s)
+        let MemPipe { buf, .. } = move out_flight
+        move buf
+    }
+
+    fn finish_server_encrypted_flight(
+        inout hs: Self,
+        inout out_flight: MemPipe,
+        inout transcript: Vec[u8],
+        in cfg: ServerConfig,
+        chosen_cipher: CipherSuite,
+        chosen_group: NamedGroup,
+        hs_s: [u8; 32],
+        c_hs_s: [u8; 32],
+        s_hs_s: [u8; 32],
+    ) needs Alloc fails TlsError {
+        var rc = RecordCipher.inactive()
+        var wc = RecordCipher.inactive()
+        RecordCipher.install_secret(inout rc, chosen_cipher, c_hs_s) catch |e| {
+            RecordCipher.zeroize(inout rc)
+            fail e
+        }
+        RecordCipher.install_secret(inout wc, chosen_cipher, s_hs_s) catch |e| {
+            RecordCipher.zeroize(inout rc)
+            RecordCipher.zeroize(inout wc)
+            fail e
+        }
+        Self.run_server_encrypted_flight(
+            inout hs,
+            inout out_flight,
+            inout transcript,
+            inout rc,
+            inout wc,
+            in cfg,
+            chosen_cipher,
+            chosen_group,
+            hs_s,
+            c_hs_s,
+            s_hs_s,
+        ) catch |e| {
+            RecordCipher.zeroize(inout rc)
+            RecordCipher.zeroize(inout wc)
+            fail e
+        }
+    }
+
+    fn run_server_encrypted_flight(
+        inout hs: Self,
+        inout out_flight: MemPipe,
+        inout transcript: Vec[u8],
+        inout rc: RecordCipher,
+        inout wc: RecordCipher,
+        in cfg: ServerConfig,
+        chosen_cipher: CipherSuite,
+        chosen_group: NamedGroup,
+        hs_s: [u8; 32],
+        c_hs_s: [u8; 32],
+        s_hs_s: [u8; 32],
+    ) needs Alloc fails TlsError {
+        // 5. Send EncryptedExtensions.
+        let ee_empty: [u8; 2] = [0u8, 0u8]
+        let ee_msg = wrap_handshake_msg(HS_ENCRYPTED_EXTENSIONS, Slice.as_view(ee_empty))
+        send_record(inout out_flight, inout wc, CT_HANDSHAKE, Vec.as_slice(ee_msg))?
+        Vec.extend_from_slice(inout transcript, Vec.as_slice(ee_msg))
+
+        // 6. Send Certificate.
+        var cert_entries = Vec.[u8].new()
+        let chain_n = Vec.len(cfg.cert_chain_der)
+        for i in 0usize..chain_n {
+            let cbytes = Vec.as_slice(cfg.cert_chain_der[i])
+            push_u24_be(inout cert_entries, Slice.len(cbytes))
+            Vec.extend_from_slice(inout cert_entries, cbytes)
+            push_u16_be(inout cert_entries, 0u16)
+        }
+        var cert_body = Vec.[u8].with_capacity(4usize + Vec.len(cert_entries))
+        Vec.push(inout cert_body, 0u8)
+        push_u24_be(inout cert_body, Vec.len(cert_entries))
+        Vec.extend_from_slice(inout cert_body, Vec.as_slice(cert_entries))
+        let cert_msg = wrap_handshake_msg(HS_CERTIFICATE, Vec.as_slice(cert_body))
+        send_record(inout out_flight, inout wc, CT_HANDSHAKE, Vec.as_slice(cert_msg))?
+        Vec.extend_from_slice(inout transcript, Vec.as_slice(cert_msg))
+        let ch_cert_hash = sha256.hash(Vec.as_slice(transcript))
+
+        // 7. Send CertificateVerify.
+        let cv_input = build_cert_verify_input(ch_cert_hash)
+        var cv_body = Vec.[u8].with_capacity(80usize)
+        match cfg.private_key {
+            .Ed25519(seed) => {
+                let sig = ed25519.sign(seed, Vec.as_slice(cv_input))
+                push_u16_be(inout cv_body, SIG_ED25519)
+                push_u16_be(inout cv_body, 64u16)
+                Vec.extend_from_slice(inout cv_body, Slice.as_view(sig))
+            }
+            .P256(sec) => {
+                let sig_der = p256.sign_der(sec, Vec.as_slice(cv_input)) catch |_| {
+                    fail TlsError.HandshakeFailure
+                }
+                push_u16_be(inout cv_body, SIG_ECDSA_SECP256R1_SHA256)
+                push_u16_be(inout cv_body, u16.trunc(Vec.len(sig_der)))
+                Vec.extend_from_slice(inout cv_body, Vec.as_slice(sig_der))
+            }
+        }
+        let cv_msg = wrap_handshake_msg(HS_CERTIFICATE_VERIFY, Vec.as_slice(cv_body))
+        send_record(inout out_flight, inout wc, CT_HANDSHAKE, Vec.as_slice(cv_msg))?
+        Vec.extend_from_slice(inout transcript, Vec.as_slice(cv_msg))
+        let ch_cv_hash = sha256.hash(Vec.as_slice(transcript))
+
+        // 8. Send Server Finished.
+        let sf_data = finished_verify_data(s_hs_s, ch_cv_hash)?
+        let sf_msg = wrap_handshake_msg(HS_FINISHED, Slice.as_view(sf_data))
+        send_record(inout out_flight, inout wc, CT_HANDSHAKE, Vec.as_slice(sf_msg))?
+        Vec.extend_from_slice(inout transcript, Vec.as_slice(sf_msg))
+        let ch_sf_hash = sha256.hash(Vec.as_slice(transcript))
+
+        // 9. Derive application traffic secrets and switch server write cipher immediately.
+        var master_s = master_secret(hs_s)?
+        var c_ap_s = derive_secret(master_s, "c ap traffic", ch_sf_hash) catch |e| {
+            zeroize_32(inout master_s)
+            fail e
+        }
+        var s_ap_s = derive_secret(master_s, "s ap traffic", ch_sf_hash) catch |e| {
+            zeroize_32(inout master_s)
+            zeroize_32(inout c_ap_s)
+            fail e
+        }
+        zeroize_32(inout master_s)
+        RecordCipher.install_secret(inout wc, chosen_cipher, s_ap_s) catch |e| {
+            zeroize_32(inout c_ap_s)
+            zeroize_32(inout s_ap_s)
+            fail e
+        }
+        zeroize_32(inout s_ap_s)
+
+        hs.read_cipher = rc
+        hs.write_cipher = wc
+        rc = RecordCipher.inactive()
+        wc = RecordCipher.inactive()
+        hs.cipher_suite = chosen_cipher
+        hs.negotiated_group = chosen_group
+        hs.client_hs_secret = c_hs_s
+        hs.client_ap_secret = c_ap_s
+        zeroize_32(inout c_ap_s)
+        hs.ch_sf_hash = ch_sf_hash
+        hs.sent_flight = true
+    }
+
+    // Flight 1 + 2: reads ClientHello, sends ServerHello..ServerFinished, installs server app write key.
+    pub fn read_client_hello_and_write_flight[R: stream.Read, W: stream.Write](
+        inout hs: Self,
+        inout reader: R,
+        inout writer: W,
+        in cfg: ServerConfig,
+        inout rng: csprng.Csprng,
+    ) needs Alloc fails TlsError {
+        let flight = Self.process_client_hello(inout hs, inout reader, in cfg, inout rng)?
+        write_all_tls(inout writer, Vec.as_slice(flight)) catch |e| {
+            Self.abort_handshake(inout hs)
+            fail e
+        }
+        W.flush(inout writer) catch |e| {
+            Self.abort_handshake(inout hs)
+            fail TlsError.Io(e)
+        }
+    }
+
+    // Flight 3: reads and verifies Client Finished, switches read cipher to client app traffic secret.
+    pub fn read_client_finish[R: stream.Read](inout hs: Self, inout reader: R) -> TlsSession needs Alloc fails TlsError {
+        if hs.failed or hs.completed or (!hs.sent_flight) {
+            Self.abort_handshake(inout hs)
+            fail TlsError.UnexpectedMessage
+        }
+        let sess = Self.read_client_finish_inner(inout hs, inout reader) catch |e| {
+            Self.abort_handshake(inout hs)
+            fail e
+        }
+        hs.completed = true
+        move sess
+    }
+
+    fn read_client_finish_inner[R: stream.Read](inout hs: Self, inout reader: R) -> TlsSession needs Alloc fails TlsError {
+        var rc = hs.read_cipher
+        hs.read_cipher = RecordCipher.inactive()
+        var local_hs_buf = Vec.[u8].new()
+        var local_hs_pos: usize = 0usize
+        let (cf_type, cf_raw) = read_handshake_msg(inout reader, inout rc, inout local_hs_buf, inout local_hs_pos, true, true, false) catch |e| {
+            RecordCipher.zeroize(inout rc)
+            fail e
+        }
+        if cf_type != HS_FINISHED {
+            RecordCipher.zeroize(inout rc)
+            fail TlsError.UnexpectedMessage
+        }
+        if !Vec.is_empty(local_hs_buf) {
+            RecordCipher.zeroize(inout rc)
+            fail TlsError.UnexpectedMessage
+        }
+        let cf_body = Slice.sub(Vec.as_slice(cf_raw), 4usize, Vec.len(cf_raw))
+        let expected_cf = finished_verify_data(hs.client_hs_secret, hs.ch_sf_hash) catch |e| {
+            RecordCipher.zeroize(inout rc)
+            fail e
+        }
+        if !ct.eq_bytes(cf_body, Slice.as_view(expected_cf)) {
+            RecordCipher.zeroize(inout rc)
+            fail TlsError.BadFinished
+        }
+        let suite = hs.cipher_suite
+        var cap_s = hs.client_ap_secret
+        RecordCipher.install_secret(inout rc, suite, cap_s) catch |e| {
+            zeroize_32(inout cap_s)
+            RecordCipher.zeroize(inout rc)
+            fail e
+        }
+        zeroize_32(inout cap_s)
+
+        {
+            var chm = Slice.as_mut(inout hs.client_hs_secret)
+            ct.zeroize(inout chm)
+        }
+        {
+            var cam = Slice.as_mut(inout hs.client_ap_secret)
+            ct.zeroize(inout cam)
+        }
+
+        let wc = hs.write_cipher
+        hs.write_cipher = RecordCipher.inactive()
+
+        TlsSession.{
+            is_server: true,
+            cipher_suite: suite,
+            negotiated_group: hs.negotiated_group,
+            peer_sni: String.from_str(String.as_str(hs.peer_sni)),
+            read_cipher: rc,
+            write_cipher: wc,
+            app_read_buf: Vec.[u8].new(),
+            app_read_pos: 0usize,
+            post_hs_buf: Vec.[u8].new(),
+            post_hs_pos: 0usize,
+            peer_closed: false,
+            self_closed: false,
+            failed: false,
+            key_updates_received: 0u32,
+            key_updates_sent: 0u32,
+        }
+    }
+}
+
+// ---- High-Level Generic TLS 1.3 Stream over any Read + Write transport ----
+
+pub struct TlsStream[S: stream.Read + stream.Write] {
+    inner: S,
+    session: TlsSession,
+}
+
+impl[S: stream.Read + stream.Write] TlsStream[S] {
+    // Runs a complete synchronous TLS 1.3 client handshake over inner.
+    pub fn connect(move inner: S, in cfg: ClientConfig, inout rng: csprng.Csprng) -> Self needs Alloc fails TlsError {
+        var transport = move inner
+        var hs = ClientHandshake.new(in cfg, inout rng)
+        ClientHandshake.write_client_hello(inout hs, inout transport, inout rng)?
+        let (session_raw, cf_rec) = ClientHandshake.process_server_flight(
+            inout hs,
+            inout transport,
+            Vec.as_slice(cfg.trust_anchors),
+        )?
+        var session = move session_raw
+        write_all_tls(inout transport, Vec.as_slice(cf_rec)) catch |e| {
+            TlsSession.zeroize(inout session)
+            fail e
+        }
+        S.flush(inout transport) catch |e| {
+            TlsSession.zeroize(inout session)
+            fail TlsError.Io(e)
+        }
+        Self.{
+            inner: move transport,
+            session: move session,
+        }
+    }
+
+    // Runs a complete synchronous TLS 1.3 server handshake over inner.
+    pub fn accept(move inner: S, in cfg: ServerConfig, inout rng: csprng.Csprng) -> Self needs Alloc fails TlsError {
+        var transport = move inner
+        var hs = ServerHandshake.new()
+        let flight = ServerHandshake.process_client_hello(inout hs, inout transport, in cfg, inout rng)?
+        write_all_tls(inout transport, Vec.as_slice(flight)) catch |e| {
+            ServerHandshake.abort_handshake(inout hs)
+            fail e
+        }
+        S.flush(inout transport) catch |e| {
+            ServerHandshake.abort_handshake(inout hs)
+            fail TlsError.Io(e)
+        }
+        let session = ServerHandshake.read_client_finish(inout hs, inout transport)?
+        Self.{
+            inner: move transport,
+            session: move session,
+        }
+    }
+
+    // Wraps an already-established TlsSession with a transport stream.
+    pub fn from_session(move inner: S, move session: TlsSession) -> Self {
+        Self.{
+            inner: move inner,
+            session: move session,
+        }
+    }
+
+    pub fn cipher_suite(in self: Self) -> CipherSuite {
+        TlsSession.cipher_suite(in self.session)
+    }
+
+    pub fn peer_sni(in self: Self) -> Str {
+        TlsSession.peer_sni(in self.session)
+    }
+
+    pub fn read_app(inout self: Self, inout dst: view mut [u8]) -> usize needs Alloc fails TlsError {
+        if self.session.failed {
+            fail TlsError.Closed
+        }
+        if Slice.len(dst) == 0usize {
+            return 0usize
+        }
+        var pending = Vec.[u8].new()
+        var zero_app_count: usize = 0usize
+        loop {
+            let got = TlsSession.drain_app_buf(inout self.session, inout dst)
+            if got > 0usize {
+                return got
+            }
+            if self.session.peer_closed {
+                return 0usize
+            }
+            var rc = self.session.read_cipher
+            let (inner_type, payload) = read_record(inout self.inner, inout rc, false, false, false) catch |e| {
+                RecordCipher.zeroize(inout rc)
+                TlsSession.abort_session(inout self.session)
+                fail e
+            }
+            self.session.read_cipher = rc
+            let eof = TlsSession.ingest_decrypted_record(inout self.session, inner_type, Vec.as_slice(payload), inout pending)?
+            if !Vec.is_empty(pending) {
+                write_all_tls(inout self.inner, Vec.as_slice(pending)) catch |e| {
+                    TlsSession.abort_session(inout self.session)
+                    fail e
+                }
+                S.flush(inout self.inner) catch |e| {
+                    TlsSession.abort_session(inout self.session)
+                    fail TlsError.Io(e)
+                }
+                Vec.clear(inout pending)
+            }
+            if eof {
+                return 0usize
+            }
+            let got_after = TlsSession.drain_app_buf(inout self.session, inout dst)
+            if got_after > 0usize {
+                return got_after
+            }
+            zero_app_count = zero_app_count + 1usize
+            if zero_app_count > MAX_ZERO_APP_RECORDS {
+                TlsSession.abort_session(inout self.session)
+                fail TlsError.UnexpectedMessage
+            }
+        }
+    }
+
+    pub fn write_app(inout self: Self, data: view [u8]) -> usize needs Alloc fails TlsError {
+        if self.session.failed or self.session.self_closed {
+            fail TlsError.Closed
+        }
+        let n = Slice.len(data)
+        if n == 0usize {
+            return 0usize
+        }
+        let wire = TlsSession.encode_app_records(inout self.session, data)?
+        write_all_tls(inout self.inner, Vec.as_slice(wire)) catch |e| {
+            TlsSession.abort_session(inout self.session)
+            fail e
+        }
+        n
+    }
+
+    pub fn flush(inout self: Self) needs Alloc fails TlsError {
+        if self.session.failed {
+            fail TlsError.Closed
+        }
+        S.flush(inout self.inner) catch |e| {
+            TlsSession.abort_session(inout self.session)
+            fail TlsError.Io(e)
+        }
+    }
+
+    pub fn key_update(inout self: Self, request_peer_update: bool) needs Alloc fails TlsError {
+        let rec = TlsSession.encode_key_update(inout self.session, request_peer_update)?
+        write_all_tls(inout self.inner, Vec.as_slice(rec)) catch |e| {
+            TlsSession.abort_session(inout self.session)
+            fail e
+        }
+        Self.flush(inout self)?
+    }
+
+    pub fn close_notify(inout self: Self) needs Alloc fails TlsError {
+        let rec = TlsSession.encode_close_notify(inout self.session)?
+        if !Vec.is_empty(rec) {
+            write_all_tls(inout self.inner, Vec.as_slice(rec)) catch |e| {
+                TlsSession.abort_session(inout self.session)
+                fail e
+            }
+            Self.flush(inout self)?
+        }
+    }
+
+    pub fn zeroize(inout self: Self) {
+        TlsSession.zeroize(inout self.session)
+    }
+
+    pub fn into_inner(move self: Self) -> S {
+        var s = move self
+        TlsSession.zeroize(inout s.session)
+        let Self { inner, .. } = move s
+        move inner
+    }
+}
+
+// ---- Inline Tests (RFC 8448 Key Schedule + Full In-Memory Handshake, KeyUpdate, CloseNotify, Tampering) ----
+
+fn hex_nibble_tls(ch: u8) -> u8 {
+    if (ch >= '0') and (ch <= '9') {
+        return ch - '0'
+    }
+    if (ch >= 'a') and (ch <= 'f') {
+        return (ch - 'a') + 10u8
+    }
+    (ch - 'A') + 10u8
+}
+
+fn from_hex_32_tls(s: Str) -> [u8; 32] {
+    var out = Buf32.{ ..zeroed }
+    for i in 0usize..32usize {
+        let hi = hex_nibble_tls(s[i * 2usize])
+        let lo = hex_nibble_tls(s[(i * 2usize) + 1usize])
+        out.bytes[i] = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
+    }
+    out.bytes
+}
+
+fn assert_hex_eq_tls(actual: view [u8], expected: Str) {
+    let n = Slice.len(actual)
+    assert(Slice.len(expected) == (n * 2usize))
+    for i in 0usize..n {
+        let hi = hex_nibble_tls(expected[i * 2usize])
+        let lo = hex_nibble_tls(expected[(i * 2usize) + 1usize])
+        let want = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
+        assert(actual[i] == want)
+    }
+}
+
+// In-memory single-direction pipe implementing stream.Read and stream.Write.
+struct MemPipe {
+    buf: Vec[u8],
+    pos: usize,
+}
+
+impl MemPipe {
+    fn new() -> Self {
+        Self.{
+            buf: Vec.[u8].new(),
+            pos: 0usize,
+        }
+    }
+
+    fn as_mut_bytes(inout p: Self) -> view mut [u8] {
+        Vec.as_mut_slice(inout p.buf)
+    }
+}
+
+impl stream.Read for MemPipe {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        let avail = Vec.len(self.buf) - self.pos
+        if avail == 0usize {
+            return 0usize
+        }
+        let want = Slice.len(dst)
+        let take = if avail < want { avail } else { want }
+        for i in 0usize..take {
+            dst[i] = self.buf[self.pos + i]
+        }
+        self.pos = self.pos + take
+        if self.pos == Vec.len(self.buf) {
+            Vec.clear(inout self.buf)
+            self.pos = 0usize
+        }
+        take
+    }
+}
+
+impl stream.Write for MemPipe {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        Vec.extend_from_slice(inout self.buf, src)
+        Slice.len(src)
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {}
+}
+
+fn fill_seed_tls(base: u8) -> [u8; 32] {
+    var out = Buf32.{ ..zeroed }
+    for i in 0usize..32usize {
+        out.bytes[i] = base +% u8.trunc((i * 5usize) + 7usize)
+    }
+    out.bytes
+}
+
+fn verify_rfc8448_key_schedule() needs Alloc fails TlsError {
+    let early = early_secret_no_psk()
+    assert_hex_eq_tls(
+        Slice.as_view(early),
+        "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a",
+    )
+
+    let shared = from_hex_32_tls("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d")
+    let hs = handshake_secret(early, Slice.as_view(shared))?
+    assert_hex_eq_tls(
+        Slice.as_view(hs),
+        "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac",
+    )
+
+    let ch_sh = from_hex_32_tls("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")
+    let c_hs = derive_secret(hs, "c hs traffic", ch_sh)?
+    let s_hs = derive_secret(hs, "s hs traffic", ch_sh)?
+    assert_hex_eq_tls(
+        Slice.as_view(c_hs),
+        "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21",
+    )
+    assert_hex_eq_tls(
+        Slice.as_view(s_hs),
+        "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38",
+    )
+
+    var s_hs_k = derive_traffic_keys(CipherSuite.Aes128GcmSha256, s_hs)?
+    assert_hex_eq_tls(Slice.sub(Slice.as_view(s_hs_k.key), 0usize, 16usize), "3fce516009c21727d0f2e4e86ee403bc")
+    assert_hex_eq_tls(Slice.as_view(s_hs_k.iv), "5d313eb2671276ee13000b30")
+    TrafficKeys.zeroize(inout s_hs_k)
+
+    let master = master_secret(hs)?
+    assert_hex_eq_tls(
+        Slice.as_view(master),
+        "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919",
+    )
+
+    let ch_sf = from_hex_32_tls("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13")
+    let c_ap = derive_secret(master, "c ap traffic", ch_sf)?
+    let s_ap = derive_secret(master, "s ap traffic", ch_sf)?
+    assert_hex_eq_tls(
+        Slice.as_view(c_ap),
+        "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5",
+    )
+    assert_hex_eq_tls(
+        Slice.as_view(s_ap),
+        "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643",
+    )
+    var s_ap_k = derive_traffic_keys(CipherSuite.Aes128GcmSha256, s_ap)?
+    assert_hex_eq_tls(Slice.sub(Slice.as_view(s_ap_k.key), 0usize, 16usize), "9f02283b6c9c07efc26bb9f2ac92e356")
+    assert_hex_eq_tls(Slice.as_view(s_ap_k.iv), "cf782b88dd83549aadf1e984")
+    TrafficKeys.zeroize(inout s_ap_k)
+}
+
+fn dummy_closed_session() -> TlsSession {
+    TlsSession.{
+        is_server: false,
+        cipher_suite: CipherSuite.Aes128GcmSha256,
+        negotiated_group: NamedGroup.X25519,
+        peer_sni: String.new(),
+        read_cipher: RecordCipher.inactive(),
+        write_cipher: RecordCipher.inactive(),
+        app_read_buf: Vec.[u8].new(),
+        app_read_pos: 0usize,
+        post_hs_buf: Vec.[u8].new(),
+        post_hs_pos: 0usize,
+        peer_closed: true,
+        self_closed: true,
+        failed: true,
+        key_updates_received: 0u32,
+        key_updates_sent: 0u32,
+    }
+}
+
+fn build_test_server_hello(
+    session_id: view [u8],
+    server_eph_pub: view [u8],
+    extra_ext_type: u16,
+    add_extra_ext: bool,
+) -> Vec[u8] needs Alloc {
+    var sh_body = Vec.[u8].with_capacity(128usize)
+    push_u16_be(inout sh_body, TLS_VERSION_1_2)
+    for i in 0usize..32usize {
+        Vec.push(inout sh_body, u8.trunc(0x40usize + i))
+    }
+    Vec.push(inout sh_body, u8.trunc(Slice.len(session_id)))
+    Vec.extend_from_slice(inout sh_body, session_id)
+    push_u16_be(inout sh_body, CIPHER_CHACHA20_POLY1305_SHA256)
+    Vec.push(inout sh_body, 0u8)
+
+    var exts = Vec.[u8].with_capacity(64usize)
+    push_u16_be(inout exts, EXT_SUPPORTED_VERSIONS)
+    push_u16_be(inout exts, 2u16)
+    push_u16_be(inout exts, TLS_VERSION_1_3)
+
+    push_u16_be(inout exts, EXT_KEY_SHARE)
+    push_u16_be(inout exts, u16.trunc(4usize + Slice.len(server_eph_pub)))
+    push_u16_be(inout exts, GROUP_X25519)
+    push_u16_be(inout exts, u16.trunc(Slice.len(server_eph_pub)))
+    Vec.extend_from_slice(inout exts, server_eph_pub)
+
+    if add_extra_ext {
+        push_u16_be(inout exts, extra_ext_type)
+        if extra_ext_type == EXT_SUPPORTED_VERSIONS {
+            push_u16_be(inout exts, 2u16)
+            push_u16_be(inout exts, TLS_VERSION_1_3)
+        } else {
+            push_u16_be(inout exts, 0u16)
+        }
+    }
+
+    push_u16_be(inout sh_body, u16.trunc(Vec.len(exts)))
+    Vec.extend_from_slice(inout sh_body, Vec.as_slice(exts))
+    wrap_handshake_msg(HS_SERVER_HELLO, Vec.as_slice(sh_body))
+}
+
+fn verify_tls13_handshake_and_attacks() needs Alloc fails TlsError {
+    let t_start = civil.DateTime.utc(
+        civil.Date.new(2025, 1u8, 1u8) catch |_| civil.Date.default(),
+        civil.Time.hms(0u8, 0u8, 0u8) catch |_| civil.Time.midnight(),
+    ) catch |_| civil.DateTime.default()
+    let t_end = civil.DateTime.utc(
+        civil.Date.new(2030, 1u8, 1u8) catch |_| civil.Date.default(),
+        civil.Time.hms(0u8, 0u8, 0u8) catch |_| civil.Time.midnight(),
+    ) catch |_| civil.DateTime.default()
+    let now_valid = civil.DateTime.to_unix_secs(
+        civil.DateTime.utc(
+            civil.Date.new(2026, 12u8, 28u8) catch |_| civil.Date.default(),
+            civil.Time.hms(12u8, 0u8, 0u8) catch |_| civil.Time.midnight(),
+        ) catch |_| civil.DateTime.default(),
+    )
+
+    // Build CA + Ed25519 leaf and P-256 leaf certs.
+    let ca_seed = fill_seed_tls(0x11u8)
+    let ca_pub = x509.PublicKey.Ed25519(ed25519.public_key(ca_seed))
+    let ca_params = x509.CertParams.ca(1u64, "TLS Test CA", "TLS Test CA", t_start, t_end, true, 1u32)
+    let ca_der = x509.build_certificate_ed25519(in ca_params, ca_pub, ca_seed) catch |e| {
+        fail TlsError.BadCertificate(e)
+    }
+
+    let srv_ed_seed = fill_seed_tls(0x22u8)
+    let srv_ed_pub = x509.PublicKey.Ed25519(ed25519.public_key(srv_ed_seed))
+    var srv_ed_params = x509.CertParams.leaf(2u64, "tls.example.test", "TLS Test CA", t_start, t_end)
+    x509.CertParams.add_dns(inout srv_ed_params, "tls.example.test")
+    let srv_ed_der = x509.build_certificate_ed25519(in srv_ed_params, srv_ed_pub, ca_seed) catch |e| {
+        fail TlsError.BadCertificate(e)
+    }
+
+    let srv_p256_sec = fill_seed_tls(0x33u8)
+    let srv_p256_pub = x509.PublicKey.P256(p256.public_key_from_scalar(srv_p256_sec) catch |_| {
+        fail TlsError.HandshakeFailure
+    })
+    var srv_p256_params = x509.CertParams.leaf(3u64, "p256.example.test", "TLS Test CA", t_start, t_end)
+    x509.CertParams.add_dns(inout srv_p256_params, "p256.example.test")
+    let srv_p256_der = x509.build_certificate_ed25519(in srv_p256_params, srv_p256_pub, ca_seed) catch |e| {
+        fail TlsError.BadCertificate(e)
+    }
+
+    // 0. Config validation and inactive cipher protection.
+    {
+        var saw_empty_sni = false
+        let _ = ClientConfig.new("", now_valid) catch |e| {
+            saw_empty_sni = TlsError.eq(in e, in TlsError.InvalidConfig)
+            ClientConfig.{
+                server_name: String.new(),
+                trust_anchors: Vec.[x509.Certificate].new(),
+                now_unix_secs: 0i64,
+                preferred_group: NamedGroup.X25519,
+                preferred_cipher: CipherSuite.ChaCha20Poly1305Sha256,
+            }
+        }
+        assert(saw_empty_sni)
+
+        var long_sni = Vec.[u8].with_capacity(260usize)
+        for _ in 0usize..260usize {
+            Vec.push(inout long_sni, 'a')
+        }
+        var saw_long_sni = false
+        let _ = ClientConfig.new(Vec.as_slice(long_sni), now_valid) catch |e| {
+            saw_long_sni = TlsError.eq(in e, in TlsError.InvalidConfig)
+            ClientConfig.{
+                server_name: String.new(),
+                trust_anchors: Vec.[x509.Certificate].new(),
+                now_unix_secs: 0i64,
+                preferred_group: NamedGroup.X25519,
+                preferred_cipher: CipherSuite.ChaCha20Poly1305Sha256,
+            }
+        }
+        assert(saw_long_sni)
+
+        var inactive = RecordCipher.inactive()
+        var saw_closed_enc = false
+        let _ = RecordCipher.encrypt_record(inout inactive, CT_APPLICATION_DATA, "hi") catch |e| {
+            saw_closed_enc = TlsError.eq(in e, in TlsError.Closed)
+            Vec.[u8].new()
+        }
+        assert(saw_closed_enc)
+        let dummy_hdr: [u8; 5] = [CT_APPLICATION_DATA, 0x03u8, 0x03u8, 0u8, 17u8]
+        let dummy_body = Buf32.{ ..zeroed }
+        var saw_closed_dec = false
+        let _ = RecordCipher.decrypt_record(inout inactive, dummy_hdr, Slice.sub(Slice.as_view(dummy_body.bytes), 0usize, 17usize)) catch |e| {
+            saw_closed_dec = TlsError.eq(in e, in TlsError.Closed)
+            (0u8, Vec.[u8].new())
+        }
+        assert(saw_closed_dec)
+    }
+
+    // 1. Full handshake: X25519 + ChaCha20-Poly1305 + Ed25519 cert + bidirectional app data + KeyUpdate + tampered fail-closed.
+    {
+        var c_rng = csprng.Csprng.from_seed(fill_seed_tls(0x41u8))
+        var s_rng = csprng.Csprng.from_seed(fill_seed_tls(0x52u8))
+        var c2s = MemPipe.new()
+        var s2c = MemPipe.new()
+
+        var c_cfg = ClientConfig.new("tls.example.test", now_valid)?
+        let ca_cert = x509.parse_der(Vec.as_slice(ca_der)) catch |e| {
+            fail TlsError.BadCertificate(e)
+        }
+        ClientConfig.add_trust_anchor(inout c_cfg, move ca_cert)
+        ClientConfig.set_preferred_group(inout c_cfg, NamedGroup.X25519)
+        ClientConfig.set_preferred_cipher(inout c_cfg, CipherSuite.ChaCha20Poly1305Sha256)
+
+        var srv_der_copy = Vec.[u8].with_capacity(Vec.len(srv_ed_der))
+        Vec.extend_from_slice(inout srv_der_copy, Vec.as_slice(srv_ed_der))
+        var s_cfg = ServerConfig.new(move srv_der_copy, ServerPrivateKey.Ed25519(srv_ed_seed))
+        ServerConfig.set_preferred_cipher(inout s_cfg, CipherSuite.ChaCha20Poly1305Sha256)
+
+        var c_hs = ClientHandshake.new(in c_cfg, inout c_rng)
+        var s_hs = ServerHandshake.new()
+
+        ClientHandshake.write_client_hello(inout c_hs, inout c2s, inout c_rng)?
+        ServerHandshake.read_client_hello_and_write_flight(inout s_hs, inout c2s, inout s2c, in s_cfg, inout s_rng)?
+        var c_sess = ClientHandshake.read_server_flight_and_finish(
+            inout c_hs,
+            inout s2c,
+            inout c2s,
+            Vec.as_slice(c_cfg.trust_anchors),
+        )?
+        var s_sess = ServerHandshake.read_client_finish(inout s_hs, inout c2s)?
+
+        assert(CipherSuite.eq(in c_sess.cipher_suite, in CipherSuite.ChaCha20Poly1305Sha256))
+        assert(TlsSession.peer_sni(in s_sess) == "tls.example.test")
+
+        // Bidirectional application data.
+        let nw1 = TlsSession.write_app(inout c_sess, inout c2s, "ping from stria tls13 client")?
+        assert(nw1 == 28usize)
+        var rbuf = Buf64.{ ..zeroed }
+        var nr1: usize = 0usize
+        {
+            var rm = Slice.as_mut(inout rbuf.bytes)
+            nr1 = TlsSession.read_app(inout s_sess, inout c2s, inout s2c, inout rm)?
+        }
+        assert(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, nr1) == "ping from stria tls13 client")
+
+        // KeyUpdate with request_peer_update = true from server, followed by encrypted exchange.
+        TlsSession.send_key_update(inout s_sess, inout s2c, true)?
+        let _ = TlsSession.write_app(inout s_sess, inout s2c, "pong after key update")?
+        var nr2: usize = 0usize
+        {
+            var rm = Slice.as_mut(inout rbuf.bytes)
+            nr2 = TlsSession.read_app(inout c_sess, inout s2c, inout c2s, inout rm)?
+        }
+        assert(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, nr2) == "pong after key update")
+        assert((TlsSession.key_updates_received(in c_sess) == 1u32) and (TlsSession.key_updates_sent(in c_sess) == 1u32))
+
+        // Client replies under its rotated write key, and server reads KeyUpdate response and app data.
+        let _ = TlsSession.write_app(inout c_sess, inout c2s, "client post-rotation")?
+        var nr3: usize = 0usize
+        {
+            var rm = Slice.as_mut(inout rbuf.bytes)
+            nr3 = TlsSession.read_app(inout s_sess, inout c2s, inout s2c, inout rm)?
+        }
+        assert(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, nr3) == "client post-rotation")
+        assert(TlsSession.key_updates_received(in s_sess) == 1u32)
+
+        // Tampered ciphertext byte must fail with DecryptError and fail-close the server session.
+        let _ = TlsSession.write_app(inout c_sess, inout c2s, "secret")?
+        {
+            let wire = MemPipe.as_mut_bytes(inout c2s)
+            let last = Slice.len(wire) - 1usize
+            wire[last] = wire[last] ^ 0x01u8
+        }
+        var saw_decrypt_err = false
+        {
+            var rm = Slice.as_mut(inout rbuf.bytes)
+            let _ = TlsSession.read_app(inout s_sess, inout c2s, inout s2c, inout rm) catch |e| {
+                saw_decrypt_err = TlsError.eq(in e, in TlsError.DecryptError)
+                0usize
+            }
+        }
+        assert(saw_decrypt_err and TlsSession.is_failed(in s_sess))
+
+        // Fail-closed: subsequent write_app, read_app, and send_close_notify on failed session return Closed.
+        var saw_closed_write = false
+        let _ = TlsSession.write_app(inout s_sess, inout s2c, "after-fail") catch |e| {
+            saw_closed_write = TlsError.eq(in e, in TlsError.Closed)
+            0usize
+        }
+        assert(saw_closed_write)
+        var saw_closed_read = false
+        {
+            var rm = Slice.as_mut(inout rbuf.bytes)
+            let _ = TlsSession.read_app(inout s_sess, inout c2s, inout s2c, inout rm) catch |e| {
+                saw_closed_read = TlsError.eq(in e, in TlsError.Closed)
+                0usize
+            }
+        }
+        assert(saw_closed_read)
+        var saw_closed_cn = false
+        TlsSession.send_close_notify(inout s_sess, inout s2c) catch |e| {
+            saw_closed_cn = TlsError.eq(in e, in TlsError.Closed)
+        }
+        assert(saw_closed_cn)
+
+        TlsSession.zeroize(inout c_sess)
+        var saw_zeroized_write = false
+        let _ = TlsSession.write_app(inout c_sess, inout c2s, "after-zeroize") catch |e| {
+            saw_zeroized_write = TlsError.eq(in e, in TlsError.Closed)
+            0usize
+        }
+        assert(saw_zeroized_write)
+
+        TlsSession.zeroize(inout s_sess)
+        ServerConfig.zeroize_key(inout s_cfg)
+        csprng.Csprng.zeroize(inout c_rng)
+        csprng.Csprng.zeroize(inout s_rng)
+    }
+
+    // 2. Full handshake: P-256 key share + AES-128-GCM + P-256 CertificateVerify + standalone KeyUpdate(1) + close_notify.
+    {
+        var c_rng = csprng.Csprng.from_seed(fill_seed_tls(0x61u8))
+        var s_rng = csprng.Csprng.from_seed(fill_seed_tls(0x72u8))
+        var c2s = MemPipe.new()
+        var s2c = MemPipe.new()
+
+        var c_cfg = ClientConfig.new("p256.example.test", now_valid)?
+        let ca_cert = x509.parse_der(Vec.as_slice(ca_der)) catch |e| {
+            fail TlsError.BadCertificate(e)
+        }
+        ClientConfig.add_trust_anchor(inout c_cfg, move ca_cert)
+        ClientConfig.set_preferred_group(inout c_cfg, NamedGroup.Secp256r1)
+        ClientConfig.set_preferred_cipher(inout c_cfg, CipherSuite.Aes128GcmSha256)
+
+        var srv_der_copy = Vec.[u8].with_capacity(Vec.len(srv_p256_der))
+        Vec.extend_from_slice(inout srv_der_copy, Vec.as_slice(srv_p256_der))
+        var s_cfg = ServerConfig.new(move srv_der_copy, ServerPrivateKey.P256(srv_p256_sec))
+        ServerConfig.set_preferred_cipher(inout s_cfg, CipherSuite.Aes128GcmSha256)
+
+        var c_hs = ClientHandshake.new(in c_cfg, inout c_rng)
+        var s_hs = ServerHandshake.new()
+        ClientHandshake.write_client_hello(inout c_hs, inout c2s, inout c_rng)?
+        ServerHandshake.read_client_hello_and_write_flight(inout s_hs, inout c2s, inout s2c, in s_cfg, inout s_rng)?
+        var c_sess = ClientHandshake.read_server_flight_and_finish(
+            inout c_hs,
+            inout s2c,
+            inout c2s,
+            Vec.as_slice(c_cfg.trust_anchors),
+        )?
+        var s_sess = ServerHandshake.read_client_finish(inout s_hs, inout c2s)?
+
+        assert(CipherSuite.eq(in c_sess.cipher_suite, in CipherSuite.Aes128GcmSha256))
+        assert(NamedGroup.eq(in c_sess.negotiated_group, in NamedGroup.Secp256r1))
+
+        let _ = TlsSession.write_app(inout c_sess, inout c2s, "p256+aes128gcm works")?
+        var rbuf = Buf64.{ ..zeroed }
+        var nr: usize = 0usize
+        {
+            var rm = Slice.as_mut(inout rbuf.bytes)
+            nr = TlsSession.read_app(inout s_sess, inout c2s, inout s2c, inout rm)?
+        }
+        assert(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, nr) == "p256+aes128gcm works")
+
+        // Standalone KeyUpdate(req=1) followed immediately by close_notify must flush client's KeyUpdate(0) reply before EOF.
+        TlsSession.send_key_update(inout s_sess, inout s2c, true)?
+        TlsSession.send_close_notify(inout s_sess, inout s2c)?
+        var nr_eof: usize = 1usize
+        {
+            var rm = Slice.as_mut(inout rbuf.bytes)
+            nr_eof = TlsSession.read_app(inout c_sess, inout s2c, inout c2s, inout rm)?
+        }
+        assert((nr_eof == 0usize) and TlsSession.is_peer_closed(in c_sess))
+        assert((TlsSession.key_updates_received(in c_sess) == 1u32) and (TlsSession.key_updates_sent(in c_sess) == 1u32))
+        // Client's KeyUpdate(0) was already flushed to c2s. Send app data under rotated key and verify server reads it.
+        let _ = TlsSession.write_app(inout c_sess, inout c2s, "after standalone ku")?
+        var nr_after: usize = 0usize
+        {
+            var rm = Slice.as_mut(inout rbuf.bytes)
+            nr_after = TlsSession.read_app(inout s_sess, inout c2s, inout s2c, inout rm)?
+        }
+        assert(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, nr_after) == "after standalone ku")
+        assert(TlsSession.key_updates_received(in s_sess) == 1u32)
+
+        TlsSession.zeroize(inout c_sess)
+        TlsSession.zeroize(inout s_sess)
+        ServerConfig.zeroize_key(inout s_cfg)
+        csprng.Csprng.zeroize(inout c_rng)
+        csprng.Csprng.zeroize(inout s_rng)
+    }
+
+    // 3. Reject downgrade sentinel injected into ServerHello.random.
+    {
+        var c_rng = csprng.Csprng.from_seed(fill_seed_tls(0x81u8))
+        var s_rng = csprng.Csprng.from_seed(fill_seed_tls(0x82u8))
+        var c2s = MemPipe.new()
+        var s2c = MemPipe.new()
+        var c_cfg = ClientConfig.new("tls.example.test", now_valid)?
+        ClientConfig.add_trust_anchor(inout c_cfg, x509.parse_der(Vec.as_slice(ca_der)) catch |e| {
+            fail TlsError.BadCertificate(e)
+        })
+        var srv_der_copy = Vec.[u8].with_capacity(Vec.len(srv_ed_der))
+        Vec.extend_from_slice(inout srv_der_copy, Vec.as_slice(srv_ed_der))
+        var s_cfg = ServerConfig.new(move srv_der_copy, ServerPrivateKey.Ed25519(srv_ed_seed))
+        var c_hs = ClientHandshake.new(in c_cfg, inout c_rng)
+        var s_hs = ServerHandshake.new()
+        ClientHandshake.write_client_hello(inout c_hs, inout c2s, inout c_rng)?
+        ServerHandshake.read_client_hello_and_write_flight(inout s_hs, inout c2s, inout s2c, in s_cfg, inout s_rng)?
+        // Overwrite last 8 bytes of ServerHello.random (offset = 5 rec hdr + 4 hs hdr + 2 ver + 24 = 35).
+        {
+            let wire = MemPipe.as_mut_bytes(inout s2c)
+            for i in 0usize..8usize {
+                wire[35usize + i] = DOWNGRADE_TLS12[i]
+            }
+        }
+        var saw_downgrade = false
+        let _ = ClientHandshake.read_server_flight_and_finish(
+            inout c_hs,
+            inout s2c,
+            inout c2s,
+            Vec.as_slice(c_cfg.trust_anchors),
+        ) catch |e| {
+            saw_downgrade = TlsError.eq(in e, in TlsError.DowngradeDetected)
+            dummy_closed_session()
+        }
+        assert(saw_downgrade)
+        ServerHandshake.zeroize(inout s_hs)
+        ServerConfig.zeroize_key(inout s_cfg)
+        csprng.Csprng.zeroize(inout c_rng)
+        csprng.Csprng.zeroize(inout s_rng)
+    }
+
+    // 4. Reject HelloRetryRequest magic random in ServerHello.random with HandshakeFailure.
+    {
+        var c_rng = csprng.Csprng.from_seed(fill_seed_tls(0x85u8))
+        var s_rng = csprng.Csprng.from_seed(fill_seed_tls(0x86u8))
+        var c2s = MemPipe.new()
+        var s2c = MemPipe.new()
+        var c_cfg = ClientConfig.new("tls.example.test", now_valid)?
+        ClientConfig.add_trust_anchor(inout c_cfg, x509.parse_der(Vec.as_slice(ca_der)) catch |e| {
+            fail TlsError.BadCertificate(e)
+        })
+        var srv_der_copy = Vec.[u8].with_capacity(Vec.len(srv_ed_der))
+        Vec.extend_from_slice(inout srv_der_copy, Vec.as_slice(srv_ed_der))
+        var s_cfg = ServerConfig.new(move srv_der_copy, ServerPrivateKey.Ed25519(srv_ed_seed))
+        var c_hs = ClientHandshake.new(in c_cfg, inout c_rng)
+        var s_hs = ServerHandshake.new()
+        ClientHandshake.write_client_hello(inout c_hs, inout c2s, inout c_rng)?
+        ServerHandshake.read_client_hello_and_write_flight(inout s_hs, inout c2s, inout s2c, in s_cfg, inout s_rng)?
+        // Overwrite 32-byte ServerHello.random (offset = 5 rec hdr + 4 hs hdr + 2 ver = 11) with HRR_RANDOM.
+        {
+            let wire = MemPipe.as_mut_bytes(inout s2c)
+            for i in 0usize..32usize {
+                wire[11usize + i] = HRR_RANDOM[i]
+            }
+        }
+        var saw_hrr = false
+        let _ = ClientHandshake.read_server_flight_and_finish(
+            inout c_hs,
+            inout s2c,
+            inout c2s,
+            Vec.as_slice(c_cfg.trust_anchors),
+        ) catch |e| {
+            saw_hrr = TlsError.eq(in e, in TlsError.HandshakeFailure)
+            dummy_closed_session()
+        }
+        assert(saw_hrr)
+        ServerHandshake.zeroize(inout s_hs)
+        ServerConfig.zeroize_key(inout s_cfg)
+        csprng.Csprng.zeroize(inout c_rng)
+        csprng.Csprng.zeroize(inout s_rng)
+    }
+
+    // 5. Reject wrong-hostname certificate.
+    {
+        var c_rng = csprng.Csprng.from_seed(fill_seed_tls(0x91u8))
+        var s_rng = csprng.Csprng.from_seed(fill_seed_tls(0x92u8))
+        var c2s = MemPipe.new()
+        var s2c = MemPipe.new()
+        var c_cfg = ClientConfig.new("wrong.example.test", now_valid)?
+        ClientConfig.add_trust_anchor(inout c_cfg, x509.parse_der(Vec.as_slice(ca_der)) catch |e| {
+            fail TlsError.BadCertificate(e)
+        })
+        var srv_der_copy = Vec.[u8].with_capacity(Vec.len(srv_ed_der))
+        Vec.extend_from_slice(inout srv_der_copy, Vec.as_slice(srv_ed_der))
+        var s_cfg = ServerConfig.new(move srv_der_copy, ServerPrivateKey.Ed25519(srv_ed_seed))
+        var c_hs = ClientHandshake.new(in c_cfg, inout c_rng)
+        var s_hs = ServerHandshake.new()
+        ClientHandshake.write_client_hello(inout c_hs, inout c2s, inout c_rng)?
+        ServerHandshake.read_client_hello_and_write_flight(inout s_hs, inout c2s, inout s2c, in s_cfg, inout s_rng)?
+        var saw_bad_host = false
+        let _ = ClientHandshake.read_server_flight_and_finish(
+            inout c_hs,
+            inout s2c,
+            inout c2s,
+            Vec.as_slice(c_cfg.trust_anchors),
+        ) catch |e| {
+            saw_bad_host = TlsError.eq(in e, in TlsError.BadCertificate(x509.X509Error.HostnameMismatch))
+            dummy_closed_session()
+        }
+        assert(saw_bad_host)
+        ServerHandshake.zeroize(inout s_hs)
+        ServerConfig.zeroize_key(inout s_cfg)
+        csprng.Csprng.zeroize(inout c_rng)
+        csprng.Csprng.zeroize(inout s_rng)
+    }
+
+    // 6. Reject duplicate and unsolicited extensions in ServerHello.
+    {
+        var c_rng = csprng.Csprng.from_seed(fill_seed_tls(0x95u8))
+        var c2s = MemPipe.new()
+        var s2c = MemPipe.new()
+        var c_cfg = ClientConfig.new("tls.example.test", now_valid)?
+        ClientConfig.add_trust_anchor(inout c_cfg, x509.parse_der(Vec.as_slice(ca_der)) catch |e| {
+            fail TlsError.BadCertificate(e)
+        })
+        var c_hs = ClientHandshake.new(in c_cfg, inout c_rng)
+        ClientHandshake.write_client_hello(inout c_hs, inout c2s, inout c_rng)?
+        let srv_eph = x25519.public_key(fill_seed_tls(0x96u8))
+        let dup_sh = build_test_server_hello(Slice.as_view(c_hs.session_id), Slice.as_view(srv_eph), EXT_SUPPORTED_VERSIONS, true)
+        var plain = RecordCipher.inactive()
+        send_record(inout s2c, inout plain, CT_HANDSHAKE, Vec.as_slice(dup_sh))?
+        var saw_dup_ext = false
+        let _ = ClientHandshake.read_server_flight_and_finish(
+            inout c_hs,
+            inout s2c,
+            inout c2s,
+            Vec.as_slice(c_cfg.trust_anchors),
+        ) catch |e| {
+            saw_dup_ext = TlsError.eq(in e, in TlsError.InvalidRecord)
+            dummy_closed_session()
+        }
+        assert(saw_dup_ext)
+
+        var c2s2 = MemPipe.new()
+        var s2c2 = MemPipe.new()
+        var c_hs2 = ClientHandshake.new(in c_cfg, inout c_rng)
+        ClientHandshake.write_client_hello(inout c_hs2, inout c2s2, inout c_rng)?
+        let unsol_sh = build_test_server_hello(Slice.as_view(c_hs2.session_id), Slice.as_view(srv_eph), EXT_SERVER_NAME, true)
+        send_record(inout s2c2, inout plain, CT_HANDSHAKE, Vec.as_slice(unsol_sh))?
+        var saw_unsol_ext = false
+        let _ = ClientHandshake.read_server_flight_and_finish(
+            inout c_hs2,
+            inout s2c2,
+            inout c2s2,
+            Vec.as_slice(c_cfg.trust_anchors),
+        ) catch |e| {
+            saw_unsol_ext = TlsError.eq(in e, in TlsError.UnexpectedMessage)
+            dummy_closed_session()
+        }
+        assert(saw_unsol_ext)
+        csprng.Csprng.zeroize(inout c_rng)
+    }
+
+    // 7. Reject malformed EncryptedExtensions and tampered CertificateVerify under forged server handshake keys.
+    {
+        var c_rng = csprng.Csprng.from_seed(fill_seed_tls(0x98u8))
+        var c_cfg = ClientConfig.new("tls.example.test", now_valid)?
+        ClientConfig.add_trust_anchor(inout c_cfg, x509.parse_der(Vec.as_slice(ca_der)) catch |e| {
+            fail TlsError.BadCertificate(e)
+        })
+        let srv_eph_sec = fill_seed_tls(0x99u8)
+        let srv_eph_pub = x25519.public_key(srv_eph_sec)
+
+        // 7a. Unsolicited extension in EncryptedExtensions -> UnexpectedMessage.
+        {
+            var c2s = MemPipe.new()
+            var s2c = MemPipe.new()
+            var c_hs = ClientHandshake.new(in c_cfg, inout c_rng)
+            ClientHandshake.write_client_hello(inout c_hs, inout c2s, inout c_rng)?
+            let c_pub = x25519.public_key(c_hs.ephemeral_secret)
+            let sh_msg = build_test_server_hello(Slice.as_view(c_hs.session_id), Slice.as_view(srv_eph_pub), 0u16, false)
+            var plain = RecordCipher.inactive()
+            send_record(inout s2c, inout plain, CT_HANDSHAKE, Vec.as_slice(sh_msg))?
+            var tr = Vec.[u8].new()
+            Vec.extend_from_slice(inout tr, Vec.as_slice(c_hs.transcript))
+            Vec.extend_from_slice(inout tr, Vec.as_slice(sh_msg))
+            let sh_hash = sha256.hash(Vec.as_slice(tr))
+            let shared = x25519.diffie_hellman(srv_eph_sec, c_pub) catch |_| {
+                fail TlsError.HandshakeFailure
+            }
+            let hs_s = handshake_secret(early_secret_no_psk(), Slice.as_view(shared))?
+            let s_hs_s = derive_secret(hs_s, "s hs traffic", sh_hash)?
+            var forge_wc = RecordCipher.inactive()
+            RecordCipher.install_secret(inout forge_wc, CipherSuite.ChaCha20Poly1305Sha256, s_hs_s)?
+            // EncryptedExtensions containing an unsolicited ALPN (0x0010) extension.
+            let bad_ee: [u8; 6] = [0x00u8, 0x04u8, 0x00u8, 0x10u8, 0x00u8, 0x00u8]
+            let ee_msg = wrap_handshake_msg(HS_ENCRYPTED_EXTENSIONS, Slice.as_view(bad_ee))
+            send_record(inout s2c, inout forge_wc, CT_HANDSHAKE, Vec.as_slice(ee_msg))?
+            RecordCipher.zeroize(inout forge_wc)
+
+            var saw_bad_ee = false
+            let _ = ClientHandshake.read_server_flight_and_finish(
+                inout c_hs,
+                inout s2c,
+                inout c2s,
+                Vec.as_slice(c_cfg.trust_anchors),
+            ) catch |e| {
+                saw_bad_ee = TlsError.eq(in e, in TlsError.UnexpectedMessage)
+                dummy_closed_session()
+            }
+            assert(saw_bad_ee)
+        }
+
+        // 7b. Valid EncryptedExtensions + Certificate + tampered CertificateVerify -> BadCertificateVerify.
+        {
+            var c2s = MemPipe.new()
+            var s2c = MemPipe.new()
+            var c_hs = ClientHandshake.new(in c_cfg, inout c_rng)
+            ClientHandshake.write_client_hello(inout c_hs, inout c2s, inout c_rng)?
+            let c_pub = x25519.public_key(c_hs.ephemeral_secret)
+            let sh_msg = build_test_server_hello(Slice.as_view(c_hs.session_id), Slice.as_view(srv_eph_pub), 0u16, false)
+            var plain = RecordCipher.inactive()
+            send_record(inout s2c, inout plain, CT_HANDSHAKE, Vec.as_slice(sh_msg))?
+            var tr = Vec.[u8].new()
+            Vec.extend_from_slice(inout tr, Vec.as_slice(c_hs.transcript))
+            Vec.extend_from_slice(inout tr, Vec.as_slice(sh_msg))
+            let sh_hash = sha256.hash(Vec.as_slice(tr))
+            let shared = x25519.diffie_hellman(srv_eph_sec, c_pub) catch |_| {
+                fail TlsError.HandshakeFailure
+            }
+            let hs_s = handshake_secret(early_secret_no_psk(), Slice.as_view(shared))?
+            let s_hs_s = derive_secret(hs_s, "s hs traffic", sh_hash)?
+            var forge_wc = RecordCipher.inactive()
+            RecordCipher.install_secret(inout forge_wc, CipherSuite.ChaCha20Poly1305Sha256, s_hs_s)?
+
+            let ee_empty: [u8; 2] = [0u8, 0u8]
+            let ee_msg = wrap_handshake_msg(HS_ENCRYPTED_EXTENSIONS, Slice.as_view(ee_empty))
+            send_record(inout s2c, inout forge_wc, CT_HANDSHAKE, Vec.as_slice(ee_msg))?
+
+            var cert_entries = Vec.[u8].new()
+            push_u24_be(inout cert_entries, Vec.len(srv_ed_der))
+            Vec.extend_from_slice(inout cert_entries, Vec.as_slice(srv_ed_der))
+            push_u16_be(inout cert_entries, 0u16)
+            var cert_body = Vec.[u8].new()
+            Vec.push(inout cert_body, 0u8)
+            push_u24_be(inout cert_body, Vec.len(cert_entries))
+            Vec.extend_from_slice(inout cert_body, Vec.as_slice(cert_entries))
+            let cert_msg = wrap_handshake_msg(HS_CERTIFICATE, Vec.as_slice(cert_body))
+            send_record(inout s2c, inout forge_wc, CT_HANDSHAKE, Vec.as_slice(cert_msg))?
+
+            var bad_cv = Vec.[u8].new()
+            push_u16_be(inout bad_cv, SIG_ED25519)
+            push_u16_be(inout bad_cv, 64u16)
+            for _ in 0usize..64usize {
+                Vec.push(inout bad_cv, 0x5Au8)
+            }
+            let cv_msg = wrap_handshake_msg(HS_CERTIFICATE_VERIFY, Vec.as_slice(bad_cv))
+            send_record(inout s2c, inout forge_wc, CT_HANDSHAKE, Vec.as_slice(cv_msg))?
+            RecordCipher.zeroize(inout forge_wc)
+
+            var saw_bad_cv = false
+            let _ = ClientHandshake.read_server_flight_and_finish(
+                inout c_hs,
+                inout s2c,
+                inout c2s,
+                Vec.as_slice(c_cfg.trust_anchors),
+            ) catch |e| {
+                saw_bad_cv = TlsError.eq(in e, in TlsError.BadCertificateVerify)
+                dummy_closed_session()
+            }
+            assert(saw_bad_cv)
+        }
+        csprng.Csprng.zeroize(inout c_rng)
+    }
+
+    // 8. Sequence number overflow and all-zero decrypted inner plaintext rejection in RecordCipher.
+    {
+        var rc = RecordCipher.inactive()
+        RecordCipher.install_secret(inout rc, CipherSuite.ChaCha20Poly1305Sha256, fill_seed_tls(0xAAu8))?
+        // Construct a valid AEAD record whose inner plaintext is all zeros [0x00, 0x00].
+        let nonce0 = build_record_nonce(rc.iv, 0u64)
+        let hdr0: [u8; 5] = [CT_APPLICATION_DATA, 0x03u8, 0x03u8, 0u8, 18u8]
+        let zero_pt: [u8; 2] = [0u8, 0u8]
+        let (z_ct, z_tag) = chacha20.seal(rc.key, nonce0, Slice.as_view(hdr0), Slice.as_view(zero_pt)) catch |_| {
+            fail TlsError.HandshakeFailure
+        }
+        var z_body = Vec.[u8].with_capacity(18usize)
+        Vec.extend_from_slice(inout z_body, Vec.as_slice(z_ct))
+        Vec.extend_from_slice(inout z_body, Slice.as_view(z_tag))
+        var saw_zero_inner = false
+        let _ = RecordCipher.decrypt_record(inout rc, hdr0, Vec.as_slice(z_body)) catch |e| {
+            saw_zero_inner = TlsError.eq(in e, in TlsError.UnexpectedMessage)
+            (0u8, Vec.[u8].new())
+        }
+        assert(saw_zero_inner)
+
+        rc.seq = MAX_RECORD_SEQ
+        var saw_seq_overflow = false
+        let _ = RecordCipher.encrypt_record(inout rc, CT_APPLICATION_DATA, "hi") catch |e| {
+            saw_seq_overflow = TlsError.eq(in e, in TlsError.SequenceOverflow)
+            Vec.[u8].new()
+        }
+        assert(saw_seq_overflow)
+        RecordCipher.zeroize(inout rc)
+    }
+
+    // 9. Reject tampered Client Finished verify_data (valid AEAD record, wrong HMAC) with BadFinished.
+    {
+        var c_rng = csprng.Csprng.from_seed(fill_seed_tls(0xA1u8))
+        var s_rng = csprng.Csprng.from_seed(fill_seed_tls(0xA2u8))
+        var c2s = MemPipe.new()
+        var s2c = MemPipe.new()
+        var c_cfg = ClientConfig.new("tls.example.test", now_valid)?
+        ClientConfig.add_trust_anchor(inout c_cfg, x509.parse_der(Vec.as_slice(ca_der)) catch |e| {
+            fail TlsError.BadCertificate(e)
+        })
+        var srv_der_copy = Vec.[u8].with_capacity(Vec.len(srv_ed_der))
+        Vec.extend_from_slice(inout srv_der_copy, Vec.as_slice(srv_ed_der))
+        var s_cfg = ServerConfig.new(move srv_der_copy, ServerPrivateKey.Ed25519(srv_ed_seed))
+        var c_hs = ClientHandshake.new(in c_cfg, inout c_rng)
+        var s_hs = ServerHandshake.new()
+        ClientHandshake.write_client_hello(inout c_hs, inout c2s, inout c_rng)?
+        ServerHandshake.read_client_hello_and_write_flight(inout s_hs, inout c2s, inout s2c, in s_cfg, inout s_rng)?
+        var bad_fin = Buf32.{ ..zeroed }
+        bad_fin.bytes[0usize] = 0x5Au8
+        let bad_cf_msg = wrap_handshake_msg(HS_FINISHED, Slice.as_view(bad_fin.bytes))
+        var forge_c = RecordCipher.inactive()
+        RecordCipher.install_secret(inout forge_c, s_hs.cipher_suite, s_hs.client_hs_secret)?
+        send_record(inout c2s, inout forge_c, CT_HANDSHAKE, Vec.as_slice(bad_cf_msg))?
+        RecordCipher.zeroize(inout forge_c)
+        var saw_bad_fin = false
+        let _ = ServerHandshake.read_client_finish(inout s_hs, inout c2s) catch |e| {
+            saw_bad_fin = TlsError.eq(in e, in TlsError.BadFinished)
+            dummy_closed_session()
+        }
+        assert(saw_bad_fin)
+        ClientHandshake.zeroize(inout c_hs)
+        ServerHandshake.zeroize(inout s_hs)
+        ServerConfig.zeroize_key(inout s_cfg)
+        csprng.Csprng.zeroize(inout c_rng)
+        csprng.Csprng.zeroize(inout s_rng)
+    }
+
+    // 10. Post-handshake attack rejections: plaintext alert, post-handshake CCS, client NewSessionTicket, fatal encrypted alert.
+    {
+        var c_rng = csprng.Csprng.from_seed(fill_seed_tls(0xA5u8))
+        var s_rng = csprng.Csprng.from_seed(fill_seed_tls(0xA6u8))
+        var c_cfg = ClientConfig.new("tls.example.test", now_valid)?
+        ClientConfig.add_trust_anchor(inout c_cfg, x509.parse_der(Vec.as_slice(ca_der)) catch |e| {
+            fail TlsError.BadCertificate(e)
+        })
+
+        // 10a. Post-handshake plaintext CT_ALERT -> InvalidRecord + fail-closed.
+        {
+            var c2s = MemPipe.new()
+            var s2c = MemPipe.new()
+            var srv_der_copy = Vec.[u8].with_capacity(Vec.len(srv_ed_der))
+            Vec.extend_from_slice(inout srv_der_copy, Vec.as_slice(srv_ed_der))
+            var s_cfg = ServerConfig.new(move srv_der_copy, ServerPrivateKey.Ed25519(srv_ed_seed))
+            var c_hs = ClientHandshake.new(in c_cfg, inout c_rng)
+            var s_hs = ServerHandshake.new()
+            ClientHandshake.write_client_hello(inout c_hs, inout c2s, inout c_rng)?
+            ServerHandshake.read_client_hello_and_write_flight(inout s_hs, inout c2s, inout s2c, in s_cfg, inout s_rng)?
+            var c_sess = ClientHandshake.read_server_flight_and_finish(inout c_hs, inout s2c, inout c2s, Vec.as_slice(c_cfg.trust_anchors))?
+            var s_sess = ServerHandshake.read_client_finish(inout s_hs, inout c2s)?
+
+            let plain_alert: [u8; 7] = [CT_ALERT, 0x03u8, 0x03u8, 0u8, 2u8, ALERT_FATAL, 20u8]
+            write_all_tls(inout s2c, Slice.as_view(plain_alert))?
+            var rbuf = Buf64.{ ..zeroed }
+            var saw_plain_alert = false
+            {
+                var rm = Slice.as_mut(inout rbuf.bytes)
+                let _ = TlsSession.read_app(inout c_sess, inout s2c, inout c2s, inout rm) catch |e| {
+                    saw_plain_alert = TlsError.eq(in e, in TlsError.InvalidRecord)
+                    0usize
+                }
+            }
+            assert(saw_plain_alert and TlsSession.is_failed(in c_sess))
+            TlsSession.zeroize(inout c_sess)
+            TlsSession.zeroize(inout s_sess)
+            ServerConfig.zeroize_key(inout s_cfg)
+        }
+
+        // 10b. Post-handshake ChangeCipherSpec -> UnexpectedMessage + fail-closed.
+        {
+            var c2s = MemPipe.new()
+            var s2c = MemPipe.new()
+            var srv_der_copy = Vec.[u8].with_capacity(Vec.len(srv_ed_der))
+            Vec.extend_from_slice(inout srv_der_copy, Vec.as_slice(srv_ed_der))
+            var s_cfg = ServerConfig.new(move srv_der_copy, ServerPrivateKey.Ed25519(srv_ed_seed))
+            var c_hs = ClientHandshake.new(in c_cfg, inout c_rng)
+            var s_hs = ServerHandshake.new()
+            ClientHandshake.write_client_hello(inout c_hs, inout c2s, inout c_rng)?
+            ServerHandshake.read_client_hello_and_write_flight(inout s_hs, inout c2s, inout s2c, in s_cfg, inout s_rng)?
+            var c_sess = ClientHandshake.read_server_flight_and_finish(inout c_hs, inout s2c, inout c2s, Vec.as_slice(c_cfg.trust_anchors))?
+            var s_sess = ServerHandshake.read_client_finish(inout s_hs, inout c2s)?
+
+            let ccs_rec: [u8; 6] = [CT_CHANGE_CIPHER_SPEC, 0x03u8, 0x03u8, 0u8, 1u8, 1u8]
+            write_all_tls(inout s2c, Slice.as_view(ccs_rec))?
+            var rbuf = Buf64.{ ..zeroed }
+            var saw_ccs = false
+            {
+                var rm = Slice.as_mut(inout rbuf.bytes)
+                let _ = TlsSession.read_app(inout c_sess, inout s2c, inout c2s, inout rm) catch |e| {
+                    saw_ccs = TlsError.eq(in e, in TlsError.UnexpectedMessage)
+                    0usize
+                }
+            }
+            assert(saw_ccs and TlsSession.is_failed(in c_sess))
+            TlsSession.zeroize(inout c_sess)
+            TlsSession.zeroize(inout s_sess)
+            ServerConfig.zeroize_key(inout s_cfg)
+        }
+
+        // 10c. Client sending HS_NEW_SESSION_TICKET to server -> UnexpectedMessage, and fatal encrypted alert -> AlertReceived.
+        {
+            var c2s = MemPipe.new()
+            var s2c = MemPipe.new()
+            var srv_der_copy = Vec.[u8].with_capacity(Vec.len(srv_ed_der))
+            Vec.extend_from_slice(inout srv_der_copy, Vec.as_slice(srv_ed_der))
+            var s_cfg = ServerConfig.new(move srv_der_copy, ServerPrivateKey.Ed25519(srv_ed_seed))
+            var c_hs = ClientHandshake.new(in c_cfg, inout c_rng)
+            var s_hs = ServerHandshake.new()
+            ClientHandshake.write_client_hello(inout c_hs, inout c2s, inout c_rng)?
+            ServerHandshake.read_client_hello_and_write_flight(inout s_hs, inout c2s, inout s2c, in s_cfg, inout s_rng)?
+            var c_sess = ClientHandshake.read_server_flight_and_finish(inout c_hs, inout s2c, inout c2s, Vec.as_slice(c_cfg.trust_anchors))?
+            var s_sess = ServerHandshake.read_client_finish(inout s_hs, inout c2s)?
+
+            let nst_body: [u8; 2] = [0u8, 0u8]
+            let nst_msg = wrap_handshake_msg(HS_NEW_SESSION_TICKET, Slice.as_view(nst_body))
+            let nst_rec = RecordCipher.encrypt_record(inout c_sess.write_cipher, CT_HANDSHAKE, Vec.as_slice(nst_msg))?
+            write_all_tls(inout c2s, Vec.as_slice(nst_rec))?
+            var rbuf = Buf64.{ ..zeroed }
+            var saw_nst_reject = false
+            {
+                var rm = Slice.as_mut(inout rbuf.bytes)
+                let _ = TlsSession.read_app(inout s_sess, inout c2s, inout s2c, inout rm) catch |e| {
+                    saw_nst_reject = TlsError.eq(in e, in TlsError.UnexpectedMessage)
+                    0usize
+                }
+            }
+            assert(saw_nst_reject and TlsSession.is_failed(in s_sess))
+
+            // Verify failed server session refuses further record encryption with Closed.
+            let fatal_alert: [u8; 2] = [ALERT_FATAL, 20u8]
+            var saw_srv_closed = false
+            let _ = RecordCipher.encrypt_record(inout s_sess.write_cipher, CT_ALERT, Slice.as_view(fatal_alert)) catch |e| {
+                saw_srv_closed = TlsError.eq(in e, in TlsError.Closed)
+                Vec.[u8].new()
+            }
+            assert(saw_srv_closed)
+            TlsSession.zeroize(inout c_sess)
+            TlsSession.zeroize(inout s_sess)
+            ServerConfig.zeroize_key(inout s_cfg)
+        }
+
+        // 10d. Fatal encrypted alert received by healthy client -> AlertReceived(20) + fail-closed.
+        {
+            var c2s = MemPipe.new()
+            var s2c = MemPipe.new()
+            var srv_der_copy = Vec.[u8].with_capacity(Vec.len(srv_ed_der))
+            Vec.extend_from_slice(inout srv_der_copy, Vec.as_slice(srv_ed_der))
+            var s_cfg = ServerConfig.new(move srv_der_copy, ServerPrivateKey.Ed25519(srv_ed_seed))
+            var c_hs = ClientHandshake.new(in c_cfg, inout c_rng)
+            var s_hs = ServerHandshake.new()
+            ClientHandshake.write_client_hello(inout c_hs, inout c2s, inout c_rng)?
+            ServerHandshake.read_client_hello_and_write_flight(inout s_hs, inout c2s, inout s2c, in s_cfg, inout s_rng)?
+            var c_sess = ClientHandshake.read_server_flight_and_finish(inout c_hs, inout s2c, inout c2s, Vec.as_slice(c_cfg.trust_anchors))?
+            var s_sess = ServerHandshake.read_client_finish(inout s_hs, inout c2s)?
+
+            let fatal_alert: [u8; 2] = [ALERT_FATAL, 20u8]
+            let alert_rec = RecordCipher.encrypt_record(inout s_sess.write_cipher, CT_ALERT, Slice.as_view(fatal_alert))?
+            write_all_tls(inout s2c, Vec.as_slice(alert_rec))?
+            var rbuf = Buf64.{ ..zeroed }
+            var saw_fatal = false
+            {
+                var rm = Slice.as_mut(inout rbuf.bytes)
+                let _ = TlsSession.read_app(inout c_sess, inout s2c, inout c2s, inout rm) catch |e| {
+                    saw_fatal = TlsError.eq(in e, in TlsError.AlertReceived(20u8))
+                    0usize
+                }
+            }
+            assert(saw_fatal and TlsSession.is_failed(in c_sess))
+            TlsSession.zeroize(inout c_sess)
+            TlsSession.zeroize(inout s_sess)
+            ServerConfig.zeroize_key(inout s_cfg)
+        }
+
+        csprng.Csprng.zeroize(inout c_rng)
+        csprng.Csprng.zeroize(inout s_rng)
+    }
+
+    // 11. Generic TlsStream[S: Read + Write] wrapper exercise over MemPipe.
+    {
+        var c_rng = csprng.Csprng.from_seed(fill_seed_tls(0xB1u8))
+        var s_rng = csprng.Csprng.from_seed(fill_seed_tls(0xB2u8))
+        var c2s = MemPipe.new()
+        var s2c = MemPipe.new()
+        var c_cfg = ClientConfig.new("tls.example.test", now_valid)?
+        ClientConfig.add_trust_anchor(inout c_cfg, x509.parse_der(Vec.as_slice(ca_der)) catch |e| {
+            fail TlsError.BadCertificate(e)
+        })
+        var srv_der_copy = Vec.[u8].with_capacity(Vec.len(srv_ed_der))
+        Vec.extend_from_slice(inout srv_der_copy, Vec.as_slice(srv_ed_der))
+        var s_cfg = ServerConfig.new(move srv_der_copy, ServerPrivateKey.Ed25519(srv_ed_seed))
+        var c_hs = ClientHandshake.new(in c_cfg, inout c_rng)
+        var s_hs = ServerHandshake.new()
+        ClientHandshake.write_client_hello(inout c_hs, inout c2s, inout c_rng)?
+        ServerHandshake.read_client_hello_and_write_flight(inout s_hs, inout c2s, inout s2c, in s_cfg, inout s_rng)?
+        let c_sess = ClientHandshake.read_server_flight_and_finish(
+            inout c_hs,
+            inout s2c,
+            inout c2s,
+            Vec.as_slice(c_cfg.trust_anchors),
+        )?
+        let s_sess = ServerHandshake.read_client_finish(inout s_hs, inout c2s)?
+
+        var tls_client = TlsStream.[MemPipe].from_session(move c2s, move c_sess)
+        let _ = TlsStream.[MemPipe].write_app(inout tls_client, "via TlsStream")?
+        TlsStream.[MemPipe].close_notify(inout tls_client)?
+        let wire_pipe = TlsStream.[MemPipe].into_inner(move tls_client)
+
+        var tls_server = TlsStream.[MemPipe].from_session(move wire_pipe, move s_sess)
+        var rbuf = Buf64.{ ..zeroed }
+        var nr: usize = 0usize
+        {
+            var rm = Slice.as_mut(inout rbuf.bytes)
+            nr = TlsStream.[MemPipe].read_app(inout tls_server, inout rm)?
+        }
+        assert(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, nr) == "via TlsStream")
+        var eof_n: usize = 1usize
+        {
+            var rm = Slice.as_mut(inout rbuf.bytes)
+            eof_n = TlsStream.[MemPipe].read_app(inout tls_server, inout rm)?
+        }
+        assert(eof_n == 0usize)
+        let _ = TlsStream.[MemPipe].into_inner(move tls_server)
+        ServerConfig.zeroize_key(inout s_cfg)
+        csprng.Csprng.zeroize(inout c_rng)
+        csprng.Csprng.zeroize(inout s_rng)
+    }
+}
+
+test "tls13 rfc8448 key schedule full handshake key update close_notify and attack rejections with zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(2097152usize, 16384usize)
+    with Alloc = ta {
+        verify_rfc8448_key_schedule() catch |_| {
+            assert(false)
+        }
+        verify_tls13_handshake_and_attacks() catch |_| {
+            assert(false)
+        }
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
