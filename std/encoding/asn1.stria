@@ -1,0 +1,1868 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/encoding/asn1
+
+// Strict portable ASN.1 DER (ITU-T X.690) decoder and encoder.
+
+import std/mem as mem
+import std/text/utf8 as utf8
+import std/time/civil as civil
+import std/traits as traits
+
+pub const MAX_DEPTH: usize = 64usize
+
+pub const TAG_BOOLEAN: u8 = 0x01u8
+pub const TAG_INTEGER: u8 = 0x02u8
+pub const TAG_BIT_STRING: u8 = 0x03u8
+pub const TAG_OCTET_STRING: u8 = 0x04u8
+pub const TAG_NULL: u8 = 0x05u8
+pub const TAG_OID: u8 = 0x06u8
+pub const TAG_UTF8_STRING: u8 = 0x0Cu8
+pub const TAG_PRINTABLE_STRING: u8 = 0x13u8
+pub const TAG_T61_STRING: u8 = 0x14u8
+pub const TAG_IA5_STRING: u8 = 0x16u8
+pub const TAG_UTC_TIME: u8 = 0x17u8
+pub const TAG_GENERALIZED_TIME: u8 = 0x18u8
+pub const TAG_BMP_STRING: u8 = 0x1Eu8
+pub const TAG_SEQUENCE: u8 = 0x30u8
+pub const TAG_SET: u8 = 0x31u8
+
+const CLASS_SHIFT: u8 = 6u8
+const CONSTRUCTED_BIT: u8 = 0x20u8
+const TAG_NUM_MASK: u8 = 0x1Fu8
+const MAX_U64_DIV_128: u64 = 0x01FF_FFFF_FFFF_FFFFu64
+const MAX_U32_DIV_128: u32 = 0x01FF_FFFFu32
+const MAX_OID_ARCS: usize = 128usize
+const MAX_USIZE_VAL: usize = ~0usize
+
+// ASN.1 identifier class (ITU-T X.690 Section 8.1.2).
+@flat
+pub enum TagClass {
+    Universal,
+    Application,
+    ContextSpecific,
+    Private,
+}
+
+impl TagClass {
+    pub fn to_bits(c: Self) -> u8 {
+        match c {
+            .Universal => 0u8,
+            .Application => 1u8,
+            .ContextSpecific => 2u8,
+            .Private => 3u8,
+        }
+    }
+
+    pub fn from_bits(bits: u8) -> Self {
+        let masked = bits & 0x03u8
+        if masked == 0u8 {
+            return Self.Universal
+        }
+        if masked == 1u8 {
+            return Self.Application
+        }
+        if masked == 2u8 {
+            return Self.ContextSpecific
+        }
+        Self.Private
+    }
+}
+
+impl traits.Eq for TagClass {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        TagClass.to_bits(a) == TagClass.to_bits(b)
+    }
+}
+
+impl traits.Display for TagClass {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Universal => String.push_str(inout out, "UNIVERSAL"),
+            .Application => String.push_str(inout out, "APPLICATION"),
+            .ContextSpecific => String.push_str(inout out, "CONTEXT"),
+            .Private => String.push_str(inout out, "PRIVATE"),
+        }
+    }
+}
+
+impl traits.Debug for TagClass {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Universal => String.push_str(inout out, "TagClass.Universal"),
+            .Application => String.push_str(inout out, "TagClass.Application"),
+            .ContextSpecific => String.push_str(inout out, "TagClass.ContextSpecific"),
+            .Private => String.push_str(inout out, "TagClass.Private"),
+        }
+    }
+}
+
+// Error returned when decoding or encoding strict ASN.1 DER values.
+@flat
+pub enum Asn1Error {
+    UnexpectedEof,
+    TrailingData,
+    InvalidTag,
+    UnexpectedTag,
+    IndefiniteLength,
+    NonMinimalLength,
+    LengthOverflow,
+    InvalidBoolean,
+    InvalidInteger,
+    InvalidBitString,
+    InvalidNull,
+    InvalidOid,
+    InvalidTime,
+    InvalidString,
+    DepthExceeded,
+}
+
+impl traits.Eq for Asn1Error {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .UnexpectedEof => match b { .UnexpectedEof => true, _ => false },
+            .TrailingData => match b { .TrailingData => true, _ => false },
+            .InvalidTag => match b { .InvalidTag => true, _ => false },
+            .UnexpectedTag => match b { .UnexpectedTag => true, _ => false },
+            .IndefiniteLength => match b { .IndefiniteLength => true, _ => false },
+            .NonMinimalLength => match b { .NonMinimalLength => true, _ => false },
+            .LengthOverflow => match b { .LengthOverflow => true, _ => false },
+            .InvalidBoolean => match b { .InvalidBoolean => true, _ => false },
+            .InvalidInteger => match b { .InvalidInteger => true, _ => false },
+            .InvalidBitString => match b { .InvalidBitString => true, _ => false },
+            .InvalidNull => match b { .InvalidNull => true, _ => false },
+            .InvalidOid => match b { .InvalidOid => true, _ => false },
+            .InvalidTime => match b { .InvalidTime => true, _ => false },
+            .InvalidString => match b { .InvalidString => true, _ => false },
+            .DepthExceeded => match b { .DepthExceeded => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for Asn1Error {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .UnexpectedEof => String.push_str(inout out, "unexpected end of DER input"),
+            .TrailingData => String.push_str(inout out, "trailing bytes after DER element"),
+            .InvalidTag => String.push_str(inout out, "invalid DER identifier tag"),
+            .UnexpectedTag => String.push_str(inout out, "unexpected DER tag"),
+            .IndefiniteLength => String.push_str(inout out, "indefinite length is forbidden in DER"),
+            .NonMinimalLength => String.push_str(inout out, "non-minimal DER length encoding"),
+            .LengthOverflow => String.push_str(inout out, "DER length exceeds platform bounds"),
+            .InvalidBoolean => String.push_str(inout out, "invalid DER BOOLEAN encoding"),
+            .InvalidInteger => String.push_str(inout out, "invalid DER INTEGER encoding"),
+            .InvalidBitString => String.push_str(inout out, "invalid DER BIT STRING encoding"),
+            .InvalidNull => String.push_str(inout out, "invalid DER NULL encoding"),
+            .InvalidOid => String.push_str(inout out, "invalid DER OBJECT IDENTIFIER encoding"),
+            .InvalidTime => String.push_str(inout out, "invalid DER time value"),
+            .InvalidString => String.push_str(inout out, "invalid DER string encoding"),
+            .DepthExceeded => String.push_str(inout out, "DER nesting depth limit exceeded"),
+        }
+    }
+}
+
+impl traits.Debug for Asn1Error {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .UnexpectedEof => String.push_str(inout out, "Asn1Error.UnexpectedEof"),
+            .TrailingData => String.push_str(inout out, "Asn1Error.TrailingData"),
+            .InvalidTag => String.push_str(inout out, "Asn1Error.InvalidTag"),
+            .UnexpectedTag => String.push_str(inout out, "Asn1Error.UnexpectedTag"),
+            .IndefiniteLength => String.push_str(inout out, "Asn1Error.IndefiniteLength"),
+            .NonMinimalLength => String.push_str(inout out, "Asn1Error.NonMinimalLength"),
+            .LengthOverflow => String.push_str(inout out, "Asn1Error.LengthOverflow"),
+            .InvalidBoolean => String.push_str(inout out, "Asn1Error.InvalidBoolean"),
+            .InvalidInteger => String.push_str(inout out, "Asn1Error.InvalidInteger"),
+            .InvalidBitString => String.push_str(inout out, "Asn1Error.InvalidBitString"),
+            .InvalidNull => String.push_str(inout out, "Asn1Error.InvalidNull"),
+            .InvalidOid => String.push_str(inout out, "Asn1Error.InvalidOid"),
+            .InvalidTime => String.push_str(inout out, "Asn1Error.InvalidTime"),
+            .InvalidString => String.push_str(inout out, "Asn1Error.InvalidString"),
+            .DepthExceeded => String.push_str(inout out, "Asn1Error.DepthExceeded"),
+        }
+    }
+}
+
+// Decoded ASN.1 DER tag header.
+@flat
+pub struct Tag {
+    tag_class: TagClass,
+    constructed: bool,
+    number: u32,
+}
+
+impl Tag {
+    pub fn new(tag_class: TagClass, constructed: bool, number: u32) -> Self {
+        Self.{
+            tag_class: tag_class,
+            constructed: constructed,
+            number: number,
+        }
+    }
+
+    pub fn universal(number: u32, constructed: bool) -> Self {
+        Self.new(TagClass.Universal, constructed, number)
+    }
+
+    pub fn application(number: u32, constructed: bool) -> Self {
+        Self.new(TagClass.Application, constructed, number)
+    }
+
+    pub fn context(number: u32, constructed: bool) -> Self {
+        Self.new(TagClass.ContextSpecific, constructed, number)
+    }
+
+    pub fn private(number: u32, constructed: bool) -> Self {
+        Self.new(TagClass.Private, constructed, number)
+    }
+
+    // Decodes a single-octet DER tag byte (tag numbers 0..=30).
+    pub fn from_short_byte(b: u8) -> Self fails Asn1Error {
+        let num = b & TAG_NUM_MASK
+        if num == TAG_NUM_MASK {
+            fail Asn1Error.InvalidTag
+        }
+        Self.{
+            tag_class: TagClass.from_bits(b >> CLASS_SHIFT),
+            constructed: (b & CONSTRUCTED_BIT) != 0u8,
+            number: u32.from(num),
+        }
+    }
+}
+
+impl traits.Eq for Tag {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        TagClass.eq(in a.tag_class, in b.tag_class) and
+            (a.constructed == b.constructed) and
+            (a.number == b.number)
+    }
+}
+
+// Byte offsets of a single DER TLV element within its backing buffer.
+@flat
+pub struct TlvSpan {
+    tag: Tag,
+    start: usize,
+    value_start: usize,
+    value_end: usize,
+}
+
+impl TlvSpan {
+    pub fn value_len(in s: Self) -> usize {
+        s.value_end - s.value_start
+    }
+
+    pub fn encoded_len(in s: Self) -> usize {
+        s.value_end - s.start
+    }
+}
+
+// Decoded DER BIT STRING with validated unused-bit count (0..=7).
+pub struct BitString {
+    unused_bits: u8,
+    bytes: Vec[u8],
+}
+
+impl BitString {
+    pub fn new(unused_bits: u8, move bytes: Vec[u8]) -> Self fails Asn1Error {
+        if unused_bits > 7u8 {
+            fail Asn1Error.InvalidBitString
+        }
+        let n = Vec.len(bytes)
+        if n == 0usize {
+            if unused_bits != 0u8 {
+                fail Asn1Error.InvalidBitString
+            }
+        } else if unused_bits > 0u8 {
+            let mask = u8.trunc((1u32 << u32.from(unused_bits)) - 1u32)
+            if (bytes[n - 1usize] & mask) != 0u8 {
+                fail Asn1Error.InvalidBitString
+            }
+        }
+        Self.{
+            unused_bits: unused_bits,
+            bytes: move bytes,
+        }
+    }
+
+    pub fn unused_bits(in b: Self) -> u8 {
+        b.unused_bits
+    }
+
+    pub fn as_bytes(in b: Self) -> view [u8] {
+        Vec.as_slice(b.bytes)
+    }
+
+    pub fn bit_len(in b: Self) -> usize {
+        let n = Vec.len(b.bytes)
+        if n == 0usize {
+            return 0usize
+        }
+        (n * 8usize) - usize.from(b.unused_bits)
+    }
+
+    // Returns whether bit idx (0 = MSB of byte 0 per X.690 / RFC 5280 KeyUsage) is set.
+    pub fn bit_at(in b: Self, idx: usize) -> bool {
+        if idx >= Self.bit_len(in b) {
+            return false
+        }
+        let byte_idx = idx / 8usize
+        let bit_shift = u8.trunc(7usize - (idx % 8usize))
+        ((b.bytes[byte_idx] >> bit_shift) & 1u8) != 0u8
+    }
+}
+
+// ASN.1 OBJECT IDENTIFIER stored as validated decimal arcs.
+pub struct Oid {
+    arcs: Vec[u64],
+}
+
+fn validate_oid_arcs(arcs: view [u64]) fails Asn1Error {
+    let n = Slice.len(arcs)
+    if (n < 2usize) or (n > MAX_OID_ARCS) {
+        fail Asn1Error.InvalidOid
+    }
+    let a0 = arcs[0usize]
+    let a1 = arcs[1usize]
+    if a0 > 2u64 {
+        fail Asn1Error.InvalidOid
+    }
+    if (a0 < 2u64) and (a1 >= 40u64) {
+        fail Asn1Error.InvalidOid
+    }
+    if (a0 == 2u64) and (a1 > (18446744073709551615u64 - 80u64)) {
+        fail Asn1Error.InvalidOid
+    }
+}
+
+impl Oid {
+    pub fn from_slice(arcs: view [u64]) -> Self needs Alloc fails Asn1Error {
+        validate_oid_arcs(arcs)?
+        var out = Vec.[u64].with_capacity(Slice.len(arcs))
+        Vec.extend_from_slice(inout out, arcs)
+        Self.{ arcs: move out }
+    }
+
+    pub fn parse(dotted: Str) -> Self needs Alloc fails Asn1Error {
+        let n = Slice.len(dotted)
+        if n == 0usize {
+            fail Asn1Error.InvalidOid
+        }
+        var arcs = Vec.[u64].new()
+        var pos: usize = 0usize
+        loop {
+            if pos >= n {
+                fail Asn1Error.InvalidOid
+            }
+            let start = pos
+            var val: u64 = 0u64
+            loop {
+                if (pos >= n) or (dotted[pos] == '.') {
+                    break
+                }
+                let ch = dotted[pos]
+                if (ch < '0') or (ch > '9') {
+                    fail Asn1Error.InvalidOid
+                }
+                if (pos > start) and (dotted[start] == '0') {
+                    fail Asn1Error.InvalidOid
+                }
+                let d = u64.from(ch - '0')
+                if val > ((18446744073709551615u64 - d) / 10u64) {
+                    fail Asn1Error.InvalidOid
+                }
+                val = (val * 10u64) + d
+                pos = pos + 1usize
+            }
+            if pos == start {
+                fail Asn1Error.InvalidOid
+            }
+            if Vec.len(arcs) >= MAX_OID_ARCS {
+                fail Asn1Error.InvalidOid
+            }
+            Vec.push(inout arcs, val)
+            if pos == n {
+                break
+            }
+            pos = pos + 1usize
+        }
+        validate_oid_arcs(Vec.as_slice(arcs))?
+        Self.{ arcs: move arcs }
+    }
+
+    pub fn arcs(in self: Self) -> view [u64] {
+        Vec.as_slice(self.arcs)
+    }
+
+    pub fn eq_slice(in self: Self, expected: view [u64]) -> bool {
+        let a = Vec.as_slice(self.arcs)
+        let n = Slice.len(a)
+        if n != Slice.len(expected) {
+            return false
+        }
+        for i in 0usize..n {
+            if a[i] != expected[i] {
+                return false
+            }
+        }
+        true
+    }
+
+    pub fn to_dotted(in self: Self) -> String needs Alloc {
+        var out = String.new()
+        let n = Vec.len(self.arcs)
+        for i in 0usize..n {
+            if i > 0usize {
+                String.push_str(inout out, ".")
+            }
+            let v = self.arcs[i]
+            u64.fmt_display(in v, inout out)
+        }
+        move out
+    }
+}
+
+impl traits.Eq for Oid {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        Oid.eq_slice(in a, Vec.as_slice(b.arcs))
+    }
+}
+
+impl traits.Clone for Oid {
+    fn clone(in self: Self) -> Self needs Alloc {
+        var out = Vec.[u64].with_capacity(Vec.len(self.arcs))
+        Vec.extend_from_slice(inout out, Vec.as_slice(self.arcs))
+        Oid.{ arcs: move out }
+    }
+}
+
+impl traits.Display for Oid {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        let s = Oid.to_dotted(in self)
+        String.push_str(inout out, String.as_str(s))
+    }
+}
+
+impl traits.Debug for Oid {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "Oid(")
+        let s = Oid.to_dotted(in self)
+        String.push_str(inout out, String.as_str(s))
+        String.push_str(inout out, ")")
+    }
+}
+
+// Strict DER reader tracking cursor offset and nesting depth.
+pub view struct DerReader {
+    data: view [u8],
+    pos: usize,
+    depth: usize,
+}
+
+fn parse_tag_at(data: view [u8], inout pos: usize) -> Tag fails Asn1Error {
+    let n = Slice.len(data)
+    if pos >= n {
+        fail Asn1Error.UnexpectedEof
+    }
+    let first = data[pos]
+    pos = pos + 1usize
+    let tag_class = TagClass.from_bits(first >> CLASS_SHIFT)
+    let constructed = (first & CONSTRUCTED_BIT) != 0u8
+    let low = first & TAG_NUM_MASK
+    if low < TAG_NUM_MASK {
+        return Tag.{
+            tag_class: tag_class,
+            constructed: constructed,
+            number: u32.from(low),
+        }
+    }
+    // High-tag-number form: base-128 minimal encoding, value MUST be >= 31.
+    if pos >= n {
+        fail Asn1Error.UnexpectedEof
+    }
+    let first_sub = data[pos]
+    // X.690 8.1.2.4.2(c): leading 7 bits cannot be all zero (0x80 or 0x00).
+    if (first_sub & 0x7Fu8) == 0u8 {
+        fail Asn1Error.InvalidTag
+    }
+    var num: u32 = 0u32
+    var done = false
+    loop {
+        if pos >= n {
+            fail Asn1Error.UnexpectedEof
+        }
+        let b = data[pos]
+        pos = pos + 1usize
+        if num > MAX_U32_DIV_128 {
+            fail Asn1Error.InvalidTag
+        }
+        num = (num << 7u32) | u32.from(b & 0x7Fu8)
+        if (b & 0x80u8) == 0u8 {
+            done = true
+            break
+        }
+    }
+    if (!done) or (num < 31u32) {
+        fail Asn1Error.InvalidTag
+    }
+    Tag.{
+        tag_class: tag_class,
+        constructed: constructed,
+        number: num,
+    }
+}
+
+fn parse_length_at(data: view [u8], inout pos: usize) -> usize fails Asn1Error {
+    let n = Slice.len(data)
+    if pos >= n {
+        fail Asn1Error.UnexpectedEof
+    }
+    let first = data[pos]
+    pos = pos + 1usize
+    if (first & 0x80u8) == 0u8 {
+        return usize.from(first)
+    }
+    if first == 0x80u8 {
+        fail Asn1Error.IndefiniteLength
+    }
+    if first == 0xFFu8 {
+        fail Asn1Error.InvalidTag
+    }
+    let num_octets = usize.from(first & 0x7Fu8)
+    if num_octets > (n - pos) {
+        fail Asn1Error.UnexpectedEof
+    }
+    // Strict DER: no leading zero byte in long-form length.
+    if data[pos] == 0u8 {
+        fail Asn1Error.NonMinimalLength
+    }
+    if num_octets > 8usize {
+        fail Asn1Error.LengthOverflow
+    }
+    var val: u64 = 0u64
+    for i in 0usize..num_octets {
+        val = (val << 8u64) | u64.from(data[pos + i])
+    }
+    pos = pos + num_octets
+    // Strict DER: lengths < 128 must use short form.
+    if val < 128u64 {
+        fail Asn1Error.NonMinimalLength
+    }
+    if val > u64.from(MAX_USIZE_VAL) {
+        fail Asn1Error.LengthOverflow
+    }
+    usize.trunc(val)
+}
+
+fn parse_ascii_digit(ch: u8) -> u32 fails Asn1Error {
+    if (ch < '0') or (ch > '9') {
+        fail Asn1Error.InvalidTime
+    }
+    u32.from(ch - '0')
+}
+
+fn parse_two_digits_asn1(bytes: view [u8], off: usize) -> u8 fails Asn1Error {
+    let d0 = parse_ascii_digit(bytes[off])?
+    let d1 = parse_ascii_digit(bytes[off + 1usize])?
+    u8.trunc((d0 * 10u32) + d1)
+}
+
+fn parse_four_digits_asn1(bytes: view [u8], off: usize) -> i32 fails Asn1Error {
+    let d0 = parse_ascii_digit(bytes[off])?
+    let d1 = parse_ascii_digit(bytes[off + 1usize])?
+    let d2 = parse_ascii_digit(bytes[off + 2usize])?
+    let d3 = parse_ascii_digit(bytes[off + 3usize])?
+    i32.trunc((d0 * 1000u32) + (d1 * 100u32) + (d2 * 10u32) + d3)
+}
+
+fn is_printable_char(b: u8) -> bool {
+    if (b >= 'A') and (b <= 'Z') {
+        return true
+    }
+    if (b >= 'a') and (b <= 'z') {
+        return true
+    }
+    if (b >= '0') and (b <= '9') {
+        return true
+    }
+    (b == ' ') or (b == '\'') or (b == '(') or (b == ')') or (b == '+') or
+        (b == ',') or (b == '-') or (b == '.') or (b == '/') or (b == ':') or
+        (b == '=') or (b == '?')
+}
+
+fn push_utf8_codepoint(inout out: String, cp: u32) needs Alloc {
+    if cp < 0x80u32 {
+        var b: [u8; 1] = [u8.trunc(cp)]
+        String.push_str(inout out, Slice.as_view(b))
+        return
+    }
+    if cp < 0x800u32 {
+        var b: [u8; 2] = [
+            u8.trunc(0xC0u32 | (cp >> 6u32)),
+            u8.trunc(0x80u32 | (cp & 0x3Fu32)),
+        ]
+        String.push_str(inout out, Slice.as_view(b))
+        return
+    }
+    var b: [u8; 3] = [
+        u8.trunc(0xE0u32 | (cp >> 12u32)),
+        u8.trunc(0x80u32 | ((cp >> 6u32) & 0x3Fu32)),
+        u8.trunc(0x80u32 | (cp & 0x3Fu32)),
+    ]
+    String.push_str(inout out, Slice.as_view(b))
+}
+
+fn decode_der_integer_check(val: view [u8]) fails Asn1Error {
+    let n = Slice.len(val)
+    if n == 0usize {
+        fail Asn1Error.InvalidInteger
+    }
+    if n > 1usize {
+        let b0 = val[0usize]
+        let b1 = val[1usize]
+        // X.690 8.3.2: first 9 bits cannot be all 0 or all 1.
+        if (b0 == 0x00u8) and ((b1 & 0x80u8) == 0u8) {
+            fail Asn1Error.InvalidInteger
+        }
+        if (b0 == 0xFFu8) and ((b1 & 0x80u8) != 0u8) {
+            fail Asn1Error.InvalidInteger
+        }
+    }
+}
+
+fn decode_oid_value(val: view [u8]) -> Oid needs Alloc fails Asn1Error {
+    let n = Slice.len(val)
+    if n == 0usize {
+        fail Asn1Error.InvalidOid
+    }
+    var pos: usize = 0usize
+    var arcs = Vec.[u64].new()
+
+    // First subidentifier encodes (first * 40 + second) in base-128.
+    var first_sub: u64 = 0u64
+    if val[pos] == 0x80u8 {
+        fail Asn1Error.InvalidOid
+    }
+    var finished_first = false
+    loop {
+        if pos >= n {
+            fail Asn1Error.InvalidOid
+        }
+        let b = val[pos]
+        pos = pos + 1usize
+        if first_sub > MAX_U64_DIV_128 {
+            fail Asn1Error.InvalidOid
+        }
+        first_sub = (first_sub << 7u64) | u64.from(b & 0x7Fu8)
+        if (b & 0x80u8) == 0u8 {
+            finished_first = true
+            break
+        }
+    }
+    if !finished_first {
+        fail Asn1Error.InvalidOid
+    }
+    if first_sub < 40u64 {
+        Vec.push(inout arcs, 0u64)
+        Vec.push(inout arcs, first_sub)
+    } else if first_sub < 80u64 {
+        Vec.push(inout arcs, 1u64)
+        Vec.push(inout arcs, first_sub - 40u64)
+    } else {
+        Vec.push(inout arcs, 2u64)
+        Vec.push(inout arcs, first_sub - 80u64)
+    }
+
+    loop {
+        if pos >= n {
+            break
+        }
+        if Vec.len(arcs) >= MAX_OID_ARCS {
+            fail Asn1Error.InvalidOid
+        }
+        if val[pos] == 0x80u8 {
+            fail Asn1Error.InvalidOid
+        }
+        var sub: u64 = 0u64
+        var done = false
+        loop {
+            if pos >= n {
+                fail Asn1Error.InvalidOid
+            }
+            let b = val[pos]
+            pos = pos + 1usize
+            if sub > MAX_U64_DIV_128 {
+                fail Asn1Error.InvalidOid
+            }
+            sub = (sub << 7u64) | u64.from(b & 0x7Fu8)
+            if (b & 0x80u8) == 0u8 {
+                done = true
+                break
+            }
+        }
+        if !done {
+            fail Asn1Error.InvalidOid
+        }
+        Vec.push(inout arcs, sub)
+    }
+
+    Oid.{ arcs: move arcs }
+}
+
+fn decode_utc_time_value(val: view [u8]) -> civil.DateTime fails Asn1Error {
+    // Strict DER UTCTime: YYMMDDHHMMSSZ (13 bytes, UTC only).
+    if Slice.len(val) != 13usize {
+        fail Asn1Error.InvalidTime
+    }
+    if val[12usize] != 'Z' {
+        fail Asn1Error.InvalidTime
+    }
+    let yy = parse_two_digits_asn1(val, 0usize)?
+    let year = if yy >= 50u8 { 1900 + i32.from(yy) } else { 2000 + i32.from(yy) }
+    let month = parse_two_digits_asn1(val, 2usize)?
+    let day = parse_two_digits_asn1(val, 4usize)?
+    let hour = parse_two_digits_asn1(val, 6usize)?
+    let minute = parse_two_digits_asn1(val, 8usize)?
+    let second = parse_two_digits_asn1(val, 10usize)?
+    let date = civil.Date.new(year, month, day) catch |_| {
+        fail Asn1Error.InvalidTime
+    }
+    let time = civil.Time.hms(hour, minute, second) catch |_| {
+        fail Asn1Error.InvalidTime
+    }
+    civil.DateTime.utc(date, time) catch |_| {
+        fail Asn1Error.InvalidTime
+    }
+}
+
+fn decode_generalized_time_value(val: view [u8]) -> civil.DateTime fails Asn1Error {
+    // Strict DER GeneralizedTime: YYYYMMDDHHMMSSZ or YYYYMMDDHHMMSS.<frac>Z (no trailing fractional zero).
+    let n = Slice.len(val)
+    if (n < 15usize) or (val[n - 1usize] != 'Z') {
+        fail Asn1Error.InvalidTime
+    }
+    let year = parse_four_digits_asn1(val, 0usize)?
+    let month = parse_two_digits_asn1(val, 4usize)?
+    let day = parse_two_digits_asn1(val, 6usize)?
+    let hour = parse_two_digits_asn1(val, 8usize)?
+    let minute = parse_two_digits_asn1(val, 10usize)?
+    let second = parse_two_digits_asn1(val, 12usize)?
+    var nanos: u32 = 0u32
+    if n > 15usize {
+        if val[14usize] != '.' {
+            fail Asn1Error.InvalidTime
+        }
+        let frac_len = (n - 1usize) - 15usize
+        if (frac_len == 0usize) or (frac_len > 9usize) {
+            fail Asn1Error.InvalidTime
+        }
+        // X.690 11.7.3: trailing fractional zeros are forbidden in DER.
+        if val[n - 2usize] == '0' {
+            fail Asn1Error.InvalidTime
+        }
+        var scale: u32 = 100000000u32
+        for i in 0usize..frac_len {
+            let d = parse_ascii_digit(val[15usize + i])?
+            nanos = nanos + (d * scale)
+            scale = scale / 10u32
+        }
+    }
+    let date = civil.Date.new(year, month, day) catch |_| {
+        fail Asn1Error.InvalidTime
+    }
+    let time = civil.Time.new(hour, minute, second, nanos) catch |_| {
+        fail Asn1Error.InvalidTime
+    }
+    civil.DateTime.utc(date, time) catch |_| {
+        fail Asn1Error.InvalidTime
+    }
+}
+
+impl DerReader {
+    pub fn new(data: view [u8]) -> Self {
+        Self.{
+            data: data,
+            pos: 0usize,
+            depth: 0usize,
+        }
+    }
+
+    pub fn with_depth(data: view [u8], depth: usize) -> Self fails Asn1Error {
+        if depth > MAX_DEPTH {
+            fail Asn1Error.DepthExceeded
+        }
+        Self.{
+            data: data,
+            pos: 0usize,
+            depth: depth,
+        }
+    }
+
+    pub fn pos(in r: Self) -> usize {
+        r.pos
+    }
+
+    pub fn depth(in r: Self) -> usize {
+        r.depth
+    }
+
+    pub fn remaining(in r: Self) -> usize {
+        Slice.len(r.data) - r.pos
+    }
+
+    pub fn is_empty(in r: Self) -> bool {
+        r.pos >= Slice.len(r.data)
+    }
+
+    pub fn expect_end(in r: Self) fails Asn1Error {
+        if r.pos < Slice.len(r.data) {
+            fail Asn1Error.TrailingData
+        }
+    }
+
+    pub fn slice_of(in r: Self, span: TlvSpan) -> view [u8] {
+        Slice.sub(r.data, span.value_start, span.value_end)
+    }
+
+    pub fn encoded_of(in r: Self, span: TlvSpan) -> view [u8] {
+        Slice.sub(r.data, span.start, span.value_end)
+    }
+
+    pub fn sub_reader(in r: Self, span: TlvSpan) -> Self fails Asn1Error {
+        let next_depth = r.depth + 1usize
+        if next_depth > MAX_DEPTH {
+            fail Asn1Error.DepthExceeded
+        }
+        Self.{
+            data: Slice.sub(r.data, span.value_start, span.value_end),
+            pos: 0usize,
+            depth: next_depth,
+        }
+    }
+
+    pub fn peek_tag(in r: Self) -> Tag fails Asn1Error {
+        var tmp_pos = r.pos
+        parse_tag_at(r.data, inout tmp_pos)?
+    }
+
+    pub fn read_tlv(inout r: Self) -> TlvSpan fails Asn1Error {
+        let start = r.pos
+        var cur = r.pos
+        let tag = parse_tag_at(r.data, inout cur)?
+        let len = parse_length_at(r.data, inout cur)?
+        if len > (Slice.len(r.data) - cur) {
+            fail Asn1Error.UnexpectedEof
+        }
+        let value_start = cur
+        let value_end = cur + len
+        r.pos = value_end
+        TlvSpan.{
+            tag: tag,
+            start: start,
+            value_start: value_start,
+            value_end: value_end,
+        }
+    }
+
+    pub fn expect_tag(inout r: Self, expected: Tag) -> TlvSpan fails Asn1Error {
+        let span = Self.read_tlv(inout r)?
+        if !Tag.eq(in span.tag, in expected) {
+            fail Asn1Error.UnexpectedTag
+        }
+        span
+    }
+
+    pub fn read_sequence(inout r: Self) -> TlvSpan fails Asn1Error {
+        Self.expect_tag(inout r, Tag.universal(16u32, true))?
+    }
+
+    pub fn read_set(inout r: Self) -> TlvSpan fails Asn1Error {
+        Self.expect_tag(inout r, Tag.universal(17u32, true))?
+    }
+
+    pub fn read_boolean(inout r: Self) -> bool fails Asn1Error {
+        let span = Self.expect_tag(inout r, Tag.universal(1u32, false))?
+        let val = Self.slice_of(in r, span)
+        if Slice.len(val) != 1usize {
+            fail Asn1Error.InvalidBoolean
+        }
+        if val[0usize] == 0x00u8 {
+            return false
+        }
+        if val[0usize] == 0xFFu8 {
+            return true
+        }
+        fail Asn1Error.InvalidBoolean
+    }
+
+    pub fn read_integer_span(inout r: Self) -> TlvSpan fails Asn1Error {
+        let span = Self.expect_tag(inout r, Tag.universal(2u32, false))?
+        let val = Self.slice_of(in r, span)
+        decode_der_integer_check(val)?
+        span
+    }
+
+    pub fn read_integer_u64(inout r: Self) -> u64 fails Asn1Error {
+        let span = Self.read_integer_span(inout r)?
+        let val = Self.slice_of(in r, span)
+        if (val[0usize] & 0x80u8) != 0u8 {
+            fail Asn1Error.InvalidInteger
+        }
+        var start: usize = 0usize
+        if val[0usize] == 0x00u8 {
+            start = 1usize
+        }
+        let mag_len = Slice.len(val) - start
+        if mag_len > 8usize {
+            fail Asn1Error.InvalidInteger
+        }
+        var acc: u64 = 0u64
+        for i in start..Slice.len(val) {
+            acc = (acc << 8u64) | u64.from(val[i])
+        }
+        acc
+    }
+
+    pub fn read_integer_i64(inout r: Self) -> i64 fails Asn1Error {
+        let span = Self.read_integer_span(inout r)?
+        let val = Self.slice_of(in r, span)
+        let n = Slice.len(val)
+        if n > 8usize {
+            fail Asn1Error.InvalidInteger
+        }
+        let neg = (val[0usize] & 0x80u8) != 0u8
+        var acc: u64 = if neg { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 }
+        for i in 0usize..n {
+            acc = (acc << 8u64) | u64.from(val[i])
+        }
+        bitcast.[i64](acc)
+    }
+
+    // Reads a non-negative DER INTEGER as big-endian unsigned magnitude bytes (leading 0x00 stripped).
+    pub fn read_positive_uint_bytes(inout r: Self) -> Vec[u8] needs Alloc fails Asn1Error {
+        let span = Self.read_integer_span(inout r)?
+        let val = Self.slice_of(in r, span)
+        if (val[0usize] & 0x80u8) != 0u8 {
+            fail Asn1Error.InvalidInteger
+        }
+        let n = Slice.len(val)
+        var start: usize = 0usize
+        if (n > 1usize) and (val[0usize] == 0x00u8) {
+            start = 1usize
+        }
+        var out = Vec.[u8].with_capacity(n - start)
+        Vec.extend_from_slice(inout out, Slice.sub(val, start, n))
+        move out
+    }
+
+    pub fn read_bit_string(inout r: Self) -> BitString needs Alloc fails Asn1Error {
+        let span = Self.expect_tag(inout r, Tag.universal(3u32, false))?
+        let val = Self.slice_of(in r, span)
+        let n = Slice.len(val)
+        if n == 0usize {
+            fail Asn1Error.InvalidBitString
+        }
+        let unused = val[0usize]
+        if unused > 7u8 {
+            fail Asn1Error.InvalidBitString
+        }
+        if n == 1usize {
+            if unused != 0u8 {
+                fail Asn1Error.InvalidBitString
+            }
+            return BitString.{
+                unused_bits: 0u8,
+                bytes: Vec.[u8].new(),
+            }
+        }
+        if unused > 0u8 {
+            let mask = u8.trunc((1u32 << u32.from(unused)) - 1u32)
+            if (val[n - 1usize] & mask) != 0u8 {
+                fail Asn1Error.InvalidBitString
+            }
+        }
+        var out = Vec.[u8].with_capacity(n - 1usize)
+        Vec.extend_from_slice(inout out, Slice.sub(val, 1usize, n))
+        BitString.{
+            unused_bits: unused,
+            bytes: move out,
+        }
+    }
+
+    pub fn read_octet_string(inout r: Self) -> Vec[u8] needs Alloc fails Asn1Error {
+        let span = Self.expect_tag(inout r, Tag.universal(4u32, false))?
+        let val = Self.slice_of(in r, span)
+        var out = Vec.[u8].with_capacity(Slice.len(val))
+        Vec.extend_from_slice(inout out, val)
+        move out
+    }
+
+    pub fn read_null(inout r: Self) fails Asn1Error {
+        let span = Self.expect_tag(inout r, Tag.universal(5u32, false))?
+        if TlvSpan.value_len(in span) != 0usize {
+            fail Asn1Error.InvalidNull
+        }
+    }
+
+    pub fn read_oid(inout r: Self) -> Oid needs Alloc fails Asn1Error {
+        let span = Self.expect_tag(inout r, Tag.universal(6u32, false))?
+        decode_oid_value(Self.slice_of(in r, span))?
+    }
+
+    pub fn read_string(inout r: Self) -> String needs Alloc fails Asn1Error {
+        let span = Self.read_tlv(inout r)?
+        if (!TagClass.eq(in span.tag.tag_class, in TagClass.Universal)) or span.tag.constructed {
+            fail Asn1Error.UnexpectedTag
+        }
+        let val = Self.slice_of(in r, span)
+        let num = span.tag.number
+        if num == 12u32 {
+            // UTF8String
+            if !utf8.is_valid_utf8(val) {
+                fail Asn1Error.InvalidString
+            }
+            return String.from_str(val)
+        }
+        if num == 19u32 {
+            // PrintableString
+            let n = Slice.len(val)
+            for i in 0usize..n {
+                if !is_printable_char(val[i]) {
+                    fail Asn1Error.InvalidString
+                }
+            }
+            return String.from_str(val)
+        }
+        if num == 22u32 {
+            // IA5String (7-bit ASCII)
+            let n = Slice.len(val)
+            for i in 0usize..n {
+                if val[i] > 0x7Fu8 {
+                    fail Asn1Error.InvalidString
+                }
+            }
+            return String.from_str(val)
+        }
+        if num == 20u32 {
+            // T61String / TeletexString (Latin-1 bytes converted to UTF-8)
+            var out = String.with_capacity(Slice.len(val))
+            let n = Slice.len(val)
+            for i in 0usize..n {
+                push_utf8_codepoint(inout out, u32.from(val[i]))
+            }
+            return move out
+        }
+        if num == 30u32 {
+            // BMPString (UCS-2 / UTF-16BE without surrogates)
+            let n = Slice.len(val)
+            if (n % 2usize) != 0usize {
+                fail Asn1Error.InvalidString
+            }
+            var out = String.with_capacity(n)
+            var i: usize = 0usize
+            loop {
+                if i >= n {
+                    break
+                }
+                let cp = (u32.from(val[i]) << 8u32) | u32.from(val[i + 1usize])
+                if (cp >= 0xD800u32) and (cp <= 0xDFFFu32) {
+                    fail Asn1Error.InvalidString
+                }
+                push_utf8_codepoint(inout out, cp)
+                i = i + 2usize
+            }
+            return move out
+        }
+        fail Asn1Error.UnexpectedTag
+    }
+
+    pub fn read_utc_time(inout r: Self) -> civil.DateTime fails Asn1Error {
+        let span = Self.expect_tag(inout r, Tag.universal(23u32, false))?
+        decode_utc_time_value(Self.slice_of(in r, span))?
+    }
+
+    pub fn read_generalized_time(inout r: Self) -> civil.DateTime fails Asn1Error {
+        let span = Self.expect_tag(inout r, Tag.universal(24u32, false))?
+        decode_generalized_time_value(Self.slice_of(in r, span))?
+    }
+
+    pub fn read_time(inout r: Self) -> civil.DateTime fails Asn1Error {
+        let tag = Self.peek_tag(in r)?
+        if Tag.eq(in tag, in Tag.universal(23u32, false)) {
+            return Self.read_utc_time(inout r)?
+        }
+        if Tag.eq(in tag, in Tag.universal(24u32, false)) {
+            return Self.read_generalized_time(inout r)?
+        }
+        fail Asn1Error.UnexpectedTag
+    }
+}
+
+fn validate_oid_value(val: view [u8]) fails Asn1Error {
+    let n = Slice.len(val)
+    if n == 0usize {
+        fail Asn1Error.InvalidOid
+    }
+    var pos: usize = 0usize
+    var arc_count: usize = 1usize
+    loop {
+        if pos >= n {
+            break
+        }
+        if arc_count >= MAX_OID_ARCS {
+            fail Asn1Error.InvalidOid
+        }
+        if val[pos] == 0x80u8 {
+            fail Asn1Error.InvalidOid
+        }
+        var sub: u64 = 0u64
+        var done = false
+        loop {
+            if pos >= n {
+                fail Asn1Error.InvalidOid
+            }
+            let b = val[pos]
+            pos = pos + 1usize
+            if sub > MAX_U64_DIV_128 {
+                fail Asn1Error.InvalidOid
+            }
+            sub = (sub << 7u64) | u64.from(b & 0x7Fu8)
+            if (b & 0x80u8) == 0u8 {
+                done = true
+                break
+            }
+        }
+        if !done {
+            fail Asn1Error.InvalidOid
+        }
+        arc_count = arc_count + 1usize
+    }
+}
+
+// Validates primitive BIT STRING value bytes (unused_bits byte + payload bytes).
+pub fn validate_bit_string_contents(val: view [u8]) fails Asn1Error {
+    let n = Slice.len(val)
+    if (n == 0usize) or (val[0usize] > 7u8) {
+        fail Asn1Error.InvalidBitString
+    }
+    if (n == 1usize) and (val[0usize] != 0u8) {
+        fail Asn1Error.InvalidBitString
+    }
+    if (n > 1usize) and (val[0usize] > 0u8) {
+        let mask = u8.trunc((1u32 << u32.from(val[0usize])) - 1u32)
+        if (val[n - 1usize] & mask) != 0u8 {
+            fail Asn1Error.InvalidBitString
+        }
+    }
+}
+
+fn is_primitive_only_universal(num: u32) -> bool {
+    (num == 1u32) or (num == 2u32) or (num == 3u32) or (num == 4u32) or (num == 5u32) or
+        (num == 6u32) or (num == 12u32) or (num == 19u32) or (num == 20u32) or
+        (num == 22u32) or (num == 23u32) or (num == 24u32) or (num == 30u32)
+}
+
+fn validate_der_at(data: view [u8], depth: usize) fails Asn1Error {
+    if depth > MAX_DEPTH {
+        fail Asn1Error.DepthExceeded
+    }
+    var r = DerReader.{ data: data, pos: 0usize, depth: depth }
+    loop {
+        if DerReader.is_empty(in r) {
+            break
+        }
+        let span = DerReader.read_tlv(inout r)?
+        let is_univ = TagClass.eq(in span.tag.tag_class, in TagClass.Universal)
+        let num = span.tag.number
+        if span.tag.constructed {
+            if is_univ and is_primitive_only_universal(num) {
+                fail Asn1Error.InvalidTag
+            }
+            validate_der_at(DerReader.slice_of(in r, span), depth + 1usize)?
+        } else if is_univ {
+            if (num == 16u32) or (num == 17u32) {
+                fail Asn1Error.InvalidTag
+            }
+            let val = DerReader.slice_of(in r, span)
+            if num == 1u32 {
+                if (Slice.len(val) != 1usize) or ((val[0usize] != 0x00u8) and (val[0usize] != 0xFFu8)) {
+                    fail Asn1Error.InvalidBoolean
+                }
+            } else if num == 2u32 {
+                decode_der_integer_check(val)?
+            } else if num == 3u32 {
+                validate_bit_string_contents(val)?
+            } else if num == 5u32 {
+                if Slice.len(val) != 0usize {
+                    fail Asn1Error.InvalidNull
+                }
+            } else if num == 6u32 {
+                validate_oid_value(val)?
+            } else if num == 12u32 {
+                if !utf8.is_valid_utf8(val) {
+                    fail Asn1Error.InvalidString
+                }
+            } else if num == 19u32 {
+                for i in 0usize..Slice.len(val) {
+                    if !is_printable_char(val[i]) {
+                        fail Asn1Error.InvalidString
+                    }
+                }
+            } else if num == 22u32 {
+                for i in 0usize..Slice.len(val) {
+                    if val[i] > 0x7Fu8 {
+                        fail Asn1Error.InvalidString
+                    }
+                }
+            } else if num == 23u32 {
+                let _ = decode_utc_time_value(val)?
+            } else if num == 24u32 {
+                let _ = decode_generalized_time_value(val)?
+            } else if num == 30u32 {
+                let bn = Slice.len(val)
+                if (bn % 2usize) != 0usize {
+                    fail Asn1Error.InvalidString
+                }
+                var bi: usize = 0usize
+                loop {
+                    if bi >= bn {
+                        break
+                    }
+                    let cp = (u32.from(val[bi]) << 8u32) | u32.from(val[bi + 1usize])
+                    if (cp >= 0xD800u32) and (cp <= 0xDFFFu32) {
+                        fail Asn1Error.InvalidString
+                    }
+                    bi = bi + 2usize
+                }
+            }
+        }
+    }
+}
+
+// Validates that data contains exactly one structurally valid strict DER element within MAX_DEPTH.
+pub fn validate_der(data: view [u8]) fails Asn1Error {
+    var r = DerReader.new(data)
+    let span = DerReader.read_tlv(inout r)?
+    DerReader.expect_end(in r)?
+    validate_der_at(DerReader.encoded_of(in r, span), 0usize)?
+}
+
+// ---- Strict DER Encoder ----
+
+pub struct DerWriter {
+    buf: Vec[u8],
+}
+
+fn write_base128_u64(inout buf: Vec[u8], v: u64) needs Alloc {
+    if v < 128u64 {
+        Vec.push(inout buf, u8.trunc(v))
+        return
+    }
+    var tmp: [u8; 10] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var count: usize = 0usize
+    var cur = v
+    loop {
+        if cur == 0u64 {
+            break
+        }
+        tmp[count] = u8.trunc(cur & 0x7Fu64)
+        count = count + 1usize
+        cur = cur >> 7u64
+    }
+    var i = count
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        let b = if i > 0usize { tmp[i] | 0x80u8 } else { tmp[i] }
+        Vec.push(inout buf, b)
+    }
+}
+
+fn push_two_digits_vec(inout buf: Vec[u8], v: u8) needs Alloc {
+    Vec.push(inout buf, '0' + (v / 10u8))
+    Vec.push(inout buf, '0' + (v % 10u8))
+}
+
+impl DerWriter {
+    pub fn new() -> Self {
+        Self.{ buf: Vec.[u8].new() }
+    }
+
+    pub fn with_capacity(initial_cap: usize) -> Self needs Alloc {
+        Self.{ buf: Vec.[u8].with_capacity(initial_cap) }
+    }
+
+    pub fn len(in w: Self) -> usize {
+        Vec.len(w.buf)
+    }
+
+    pub fn as_slice(in w: Self) -> view [u8] {
+        Vec.as_slice(w.buf)
+    }
+
+    pub fn clear(inout w: Self) {
+        Vec.clear(inout w.buf)
+    }
+
+    pub fn into_vec(move w: Self) -> Vec[u8] {
+        let Self { buf } = move w
+        move buf
+    }
+
+    pub fn write_tag(inout w: Self, tag: Tag) needs Alloc {
+        let prefix = (TagClass.to_bits(tag.tag_class) << CLASS_SHIFT) |
+        (if tag.constructed { CONSTRUCTED_BIT } else { 0u8 })
+        if tag.number < 31u32 {
+            Vec.push(inout w.buf, prefix | u8.trunc(tag.number))
+            return
+        }
+        Vec.push(inout w.buf, prefix | TAG_NUM_MASK)
+        write_base128_u64(inout w.buf, u64.from(tag.number))
+    }
+
+    pub fn write_length(inout w: Self, len: usize) needs Alloc {
+        if len < 128usize {
+            Vec.push(inout w.buf, u8.trunc(len))
+            return
+        }
+        var tmp: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        var count: usize = 0usize
+        var cur = u64.from(len)
+        loop {
+            if cur == 0u64 {
+                break
+            }
+            tmp[count] = u8.trunc(cur & 0xFFu64)
+            count = count + 1usize
+            cur = cur >> 8u64
+        }
+        Vec.push(inout w.buf, 0x80u8 | u8.trunc(count))
+        var i = count
+        loop {
+            if i == 0usize {
+                break
+            }
+            i = i - 1usize
+            Vec.push(inout w.buf, tmp[i])
+        }
+    }
+
+    pub fn write_tlv(inout w: Self, tag: Tag, value: view [u8]) needs Alloc {
+        Self.write_tag(inout w, tag)
+        Self.write_length(inout w, Slice.len(value))
+        Vec.extend_from_slice(inout w.buf, value)
+    }
+
+    // Appends pre-encoded DER bytes directly to w.
+    pub fn write_raw(inout w: Self, raw: view [u8]) needs Alloc {
+        Vec.extend_from_slice(inout w.buf, raw)
+    }
+
+    pub fn write_boolean(inout w: Self, v: bool) needs Alloc {
+        let b: [u8; 1] = [if v { 0xFFu8 } else { 0x00u8 }]
+        Self.write_tlv(inout w, Tag.universal(1u32, false), Slice.as_view(b))
+    }
+
+    pub fn write_integer_u64(inout w: Self, v: u64) needs Alloc {
+        var bytes: [u8; 9] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        for i in 0usize..8usize {
+            bytes[1usize + i] = u8.trunc((v >> u64.from((7usize - i) * 8usize)) & 0xFFu64)
+        }
+        var start: usize = 1usize
+        loop {
+            if (start >= 8usize) or (bytes[start] != 0u8) {
+                break
+            }
+            start = start + 1usize
+        }
+        if (bytes[start] & 0x80u8) != 0u8 {
+            start = start - 1usize
+        }
+        Self.write_tlv(inout w, Tag.universal(2u32, false), Slice.sub(Slice.as_view(bytes), start, 9usize))
+    }
+
+    pub fn write_integer_i64(inout w: Self, v: i64) needs Alloc {
+        let raw = bitcast.[u64](v)
+        var bytes: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        for i in 0usize..8usize {
+            bytes[i] = u8.trunc((raw >> u64.from((7usize - i) * 8usize)) & 0xFFu64)
+        }
+        var start: usize = 0usize
+        loop {
+            if start >= 7usize {
+                break
+            }
+            let b0 = bytes[start]
+            let b1 = bytes[start + 1usize]
+            if ((b0 == 0x00u8) and ((b1 & 0x80u8) == 0u8)) or
+                ((b0 == 0xFFu8) and ((b1 & 0x80u8) != 0u8)) {
+                start = start + 1usize
+            } else {
+                break
+            }
+        }
+        Self.write_tlv(inout w, Tag.universal(2u32, false), Slice.sub(Slice.as_view(bytes), start, 8usize))
+    }
+
+    // Encodes an unsigned big-endian integer magnitude as a minimal non-negative DER INTEGER.
+    pub fn write_positive_uint_bytes(inout w: Self, mag_be: view [u8]) needs Alloc {
+        let n = Slice.len(mag_be)
+        var start: usize = 0usize
+        loop {
+            if (start >= n) or (mag_be[start] != 0u8) {
+                break
+            }
+            start = start + 1usize
+        }
+        if start == n {
+            let zero_b: [u8; 1] = [0u8]
+            Self.write_tlv(inout w, Tag.universal(2u32, false), Slice.as_view(zero_b))
+            return
+        }
+        let body = Slice.sub(mag_be, start, n)
+        let need_pad = (body[0usize] & 0x80u8) != 0u8
+        let total = Slice.len(body) + (if need_pad { 1usize } else { 0usize })
+        Self.write_tag(inout w, Tag.universal(2u32, false))
+        Self.write_length(inout w, total)
+        if need_pad {
+            Vec.push(inout w.buf, 0u8)
+        }
+        Vec.extend_from_slice(inout w.buf, body)
+    }
+
+    pub fn write_bit_string(inout w: Self, data: view [u8], unused_bits: u8) needs Alloc fails Asn1Error {
+        if unused_bits > 7u8 {
+            fail Asn1Error.InvalidBitString
+        }
+        let n = Slice.len(data)
+        if (n == 0usize) and (unused_bits != 0u8) {
+            fail Asn1Error.InvalidBitString
+        }
+        if (n > 0usize) and (unused_bits > 0u8) {
+            let mask = u8.trunc((1u32 << u32.from(unused_bits)) - 1u32)
+            if (data[n - 1usize] & mask) != 0u8 {
+                fail Asn1Error.InvalidBitString
+            }
+        }
+        Self.write_tag(inout w, Tag.universal(3u32, false))
+        Self.write_length(inout w, n + 1usize)
+        Vec.push(inout w.buf, unused_bits)
+        Vec.extend_from_slice(inout w.buf, data)
+    }
+
+    pub fn write_octet_string(inout w: Self, data: view [u8]) needs Alloc {
+        Self.write_tlv(inout w, Tag.universal(4u32, false), data)
+    }
+
+    pub fn write_null(inout w: Self) needs Alloc {
+        Self.write_tag(inout w, Tag.universal(5u32, false))
+        Self.write_length(inout w, 0usize)
+    }
+
+    pub fn write_oid(inout w: Self, in oid: Oid) needs Alloc fails Asn1Error {
+        let arcs = Vec.as_slice(oid.arcs)
+        validate_oid_arcs(arcs)?
+        var body = Vec.[u8].with_capacity(Slice.len(arcs) * 2usize)
+        let first_sub = (arcs[0usize] * 40u64) + arcs[1usize]
+        write_base128_u64(inout body, first_sub)
+        for i in 2usize..Slice.len(arcs) {
+            write_base128_u64(inout body, arcs[i])
+        }
+        Self.write_tlv(inout w, Tag.universal(6u32, false), Vec.as_slice(body))
+    }
+
+    pub fn write_utf8_string(inout w: Self, s: Str) needs Alloc {
+        Self.write_tlv(inout w, Tag.universal(12u32, false), s)
+    }
+
+    pub fn write_printable_string(inout w: Self, s: Str) needs Alloc fails Asn1Error {
+        let n = Slice.len(s)
+        for i in 0usize..n {
+            if !is_printable_char(s[i]) {
+                fail Asn1Error.InvalidString
+            }
+        }
+        Self.write_tlv(inout w, Tag.universal(19u32, false), s)
+    }
+
+    pub fn write_ia5_string(inout w: Self, s: Str) needs Alloc fails Asn1Error {
+        let n = Slice.len(s)
+        for i in 0usize..n {
+            if s[i] > 0x7Fu8 {
+                fail Asn1Error.InvalidString
+            }
+        }
+        Self.write_tlv(inout w, Tag.universal(22u32, false), s)
+    }
+
+    pub fn write_utc_time(inout w: Self, dt: civil.DateTime) needs Alloc fails Asn1Error {
+        let u = civil.DateTime.to_utc(dt)
+        if (u.date.year < 1950) or (u.date.year > 2049) {
+            fail Asn1Error.InvalidTime
+        }
+        var body = Vec.[u8].with_capacity(13usize)
+        push_two_digits_vec(inout body, u8.trunc(u.date.year % 100))
+        push_two_digits_vec(inout body, u.date.month)
+        push_two_digits_vec(inout body, u.date.day)
+        push_two_digits_vec(inout body, u.time.hour)
+        push_two_digits_vec(inout body, u.time.minute)
+        push_two_digits_vec(inout body, u.time.second)
+        Vec.push(inout body, 'Z')
+        Self.write_tlv(inout w, Tag.universal(23u32, false), Vec.as_slice(body))
+    }
+
+    pub fn write_generalized_time(inout w: Self, dt: civil.DateTime) needs Alloc fails Asn1Error {
+        let u = civil.DateTime.to_utc(dt)
+        if (u.date.year < 0) or (u.date.year > 9999) {
+            fail Asn1Error.InvalidTime
+        }
+        var body = Vec.[u8].with_capacity(15usize)
+        let y = u32.from(u.date.year)
+        Vec.push(inout body, '0' + u8.trunc((y / 1000u32) % 10u32))
+        Vec.push(inout body, '0' + u8.trunc((y / 100u32) % 10u32))
+        Vec.push(inout body, '0' + u8.trunc((y / 10u32) % 10u32))
+        Vec.push(inout body, '0' + u8.trunc(y % 10u32))
+        push_two_digits_vec(inout body, u.date.month)
+        push_two_digits_vec(inout body, u.date.day)
+        push_two_digits_vec(inout body, u.time.hour)
+        push_two_digits_vec(inout body, u.time.minute)
+        push_two_digits_vec(inout body, u.time.second)
+        Vec.push(inout body, 'Z')
+        Self.write_tlv(inout w, Tag.universal(24u32, false), Vec.as_slice(body))
+    }
+
+    pub fn write_sequence(inout w: Self, body: view [u8]) needs Alloc {
+        Self.write_tlv(inout w, Tag.universal(16u32, true), body)
+    }
+
+    pub fn write_set(inout w: Self, body: view [u8]) needs Alloc {
+        Self.write_tlv(inout w, Tag.universal(17u32, true), body)
+    }
+
+    pub fn write_context_explicit(inout w: Self, num: u32, body: view [u8]) needs Alloc {
+        Self.write_tlv(inout w, Tag.context(num, true), body)
+    }
+
+    pub fn write_context_implicit(inout w: Self, num: u32, constructed: bool, body: view [u8]) needs Alloc {
+        Self.write_tlv(inout w, Tag.context(num, constructed), body)
+    }
+}
+
+fn verify_asn1_all() needs Alloc {
+    // 1. Round-trip primitives: BOOLEAN, INTEGER, BIT STRING, OCTET STRING, NULL, OID, strings, times, high tags.
+    var inner = DerWriter.new()
+    DerWriter.write_boolean(inout inner, true)
+    DerWriter.write_boolean(inout inner, false)
+    DerWriter.write_integer_u64(inout inner, 0u64)
+    DerWriter.write_integer_u64(inout inner, 127u64)
+    DerWriter.write_integer_u64(inout inner, 128u64)
+    DerWriter.write_integer_u64(inout inner, 0x0102_0304_0506_0708u64)
+    DerWriter.write_integer_i64(inout inner, -1i64)
+    DerWriter.write_integer_i64(inout inner, -128i64)
+    DerWriter.write_integer_i64(inout inner, -129i64)
+    let big_pos: [u8; 4] = [0x00u8, 0x80u8, 0x11u8, 0x22u8]
+    DerWriter.write_positive_uint_bytes(inout inner, Slice.as_view(big_pos))
+    let bits_in: [u8; 2] = [0xA5u8, 0xF0u8]
+    DerWriter.write_bit_string(inout inner, Slice.as_view(bits_in), 4u8) catch |_| {
+        assert(false)
+    }
+    DerWriter.write_octet_string(inout inner, "hello")
+    DerWriter.write_null(inout inner)
+    let oid_p256 = Oid.parse("1.2.840.10045.3.1.7") catch |_| {
+        assert(false)
+        Oid.{ arcs: Vec.[u64].new() }
+    }
+    DerWriter.write_oid(inout inner, in oid_p256) catch |_| {
+        assert(false)
+    }
+    DerWriter.write_utf8_string(inout inner, "stria-ca")
+    DerWriter.write_printable_string(inout inner, "US") catch |_| {
+        assert(false)
+    }
+    DerWriter.write_ia5_string(inout inner, "example.com") catch |_| {
+        assert(false)
+    }
+    let dt_utc = civil.DateTime.utc(
+        civil.Date.new(2026, 12u8, 28u8) catch |_| civil.Date.default(),
+        civil.Time.hms(15u8, 30u8, 45u8) catch |_| civil.Time.midnight(),
+    ) catch |_| civil.DateTime.default()
+    DerWriter.write_utc_time(inout inner, dt_utc) catch |_| {
+        assert(false)
+    }
+    let dt_gen = civil.DateTime.utc(
+        civil.Date.new(2055, 1u8, 2u8) catch |_| civil.Date.default(),
+        civil.Time.hms(3u8, 4u8, 5u8) catch |_| civil.Time.midnight(),
+    ) catch |_| civil.DateTime.default()
+    DerWriter.write_generalized_time(inout inner, dt_gen) catch |_| {
+        assert(false)
+    }
+    // High tag number (APPLICATION 42) and long-form length (> 127 bytes).
+    DerWriter.write_tlv(inout inner, Tag.application(42u32, false), "hi")
+    var outer = DerWriter.new()
+    DerWriter.write_sequence(inout outer, DerWriter.as_slice(inner))
+    let der = DerWriter.into_vec(move outer)
+
+    validate_der(Vec.as_slice(der)) catch |_| {
+        assert(false)
+    }
+
+    var r = DerReader.new(Vec.as_slice(der))
+    let seq_span = DerReader.read_sequence(inout r) catch |_| {
+        assert(false)
+        TlvSpan.{ tag: Tag.universal(16u32, true), start: 0usize, value_start: 0usize, value_end: 0usize }
+    }
+    DerReader.expect_end(in r) catch |_| {
+        assert(false)
+    }
+    var sr = DerReader.sub_reader(in r, seq_span) catch |_| {
+        assert(false)
+        DerReader.new("")
+    }
+    assert(DerReader.read_boolean(inout sr) catch |_| false)
+    assert(!(DerReader.read_boolean(inout sr) catch |_| true))
+    assert((DerReader.read_integer_u64(inout sr) catch |_| 99u64) == 0u64)
+    assert((DerReader.read_integer_u64(inout sr) catch |_| 99u64) == 127u64)
+    assert((DerReader.read_integer_u64(inout sr) catch |_| 99u64) == 128u64)
+    assert((DerReader.read_integer_u64(inout sr) catch |_| 0u64) == 0x0102_0304_0506_0708u64)
+    assert((DerReader.read_integer_i64(inout sr) catch |_| 0i64) == -1i64)
+    assert((DerReader.read_integer_i64(inout sr) catch |_| 0i64) == -128i64)
+    assert((DerReader.read_integer_i64(inout sr) catch |_| 0i64) == -129i64)
+    let pos_bytes = DerReader.read_positive_uint_bytes(inout sr) catch |_| Vec.[u8].new()
+    assert((Vec.len(pos_bytes) == 3usize) and (pos_bytes[0usize] == 0x80u8) and (pos_bytes[2usize] == 0x22u8))
+    let bs = DerReader.read_bit_string(inout sr) catch |_| BitString.{ unused_bits: 0u8, bytes: Vec.[u8].new() }
+    assert((BitString.unused_bits(in bs) == 4u8) and (BitString.bit_len(in bs) == 12usize))
+    assert(BitString.bit_at(in bs, 0usize) and (!BitString.bit_at(in bs, 1usize)) and BitString.bit_at(in bs, 2usize))
+    let oct = DerReader.read_octet_string(inout sr) catch |_| Vec.[u8].new()
+    assert(Vec.as_slice(oct) == "hello")
+    DerReader.read_null(inout sr) catch |_| {
+        assert(false)
+    }
+    let dec_oid = DerReader.read_oid(inout sr) catch |_| Oid.{ arcs: Vec.[u64].new() }
+    assert(Oid.eq(in dec_oid, in oid_p256))
+    let oid_txt = Oid.to_dotted(in dec_oid)
+    assert(String.as_str(oid_txt) == "1.2.840.10045.3.1.7")
+    let s1 = DerReader.read_string(inout sr) catch |_| String.new()
+    let s2 = DerReader.read_string(inout sr) catch |_| String.new()
+    let s3 = DerReader.read_string(inout sr) catch |_| String.new()
+    assert((String.as_str(s1) == "stria-ca") and (String.as_str(s2) == "US") and (String.as_str(s3) == "example.com"))
+    let t1 = DerReader.read_time(inout sr) catch |_| civil.DateTime.default()
+    let t2 = DerReader.read_time(inout sr) catch |_| civil.DateTime.default()
+    assert(civil.DateTime.eq(in t1, in dt_utc))
+    assert(civil.DateTime.eq(in t2, in dt_gen))
+    let app_span = DerReader.expect_tag(inout sr, Tag.application(42u32, false)) catch |_| {
+        assert(false)
+        TlvSpan.{ tag: Tag.universal(0u32, false), start: 0usize, value_start: 0usize, value_end: 0usize }
+    }
+    assert(DerReader.slice_of(in sr, app_span) == "hi")
+    DerReader.expect_end(in sr) catch |_| {
+        assert(false)
+    }
+
+    // 2. Strict DER rejections:
+    // 2a. Indefinite length (0x30 0x80 0x00 0x00).
+    let indef: [u8; 4] = [0x30u8, 0x80u8, 0x00u8, 0x00u8]
+    var saw_indef = false
+    validate_der(Slice.as_view(indef)) catch |e| {
+        saw_indef = Asn1Error.eq(in e, in Asn1Error.IndefiniteLength)
+    }
+    assert(saw_indef)
+
+    // 2b. Non-minimal long-form length for < 128 (0x04 0x81 0x01 0xAA).
+    let nonmin_len: [u8; 4] = [0x04u8, 0x81u8, 0x01u8, 0xAAu8]
+    var saw_nonmin = false
+    validate_der(Slice.as_view(nonmin_len)) catch |e| {
+        saw_nonmin = Asn1Error.eq(in e, in Asn1Error.NonMinimalLength)
+    }
+    assert(saw_nonmin)
+
+    // 2c. Leading zero byte in long-form length (0x04 0x82 0x00 0x80 ...).
+    let leadzero_len: [u8; 4] = [0x04u8, 0x82u8, 0x00u8, 0x80u8]
+    var saw_leadzero = false
+    validate_der(Slice.as_view(leadzero_len)) catch |e| {
+        saw_leadzero = Asn1Error.eq(in e, in Asn1Error.NonMinimalLength)
+    }
+    assert(saw_leadzero)
+
+    // 2d. Invalid BOOLEAN != 0x00 / 0xFF (0x01 0x01 0x01).
+    let bad_bool: [u8; 3] = [0x01u8, 0x01u8, 0x01u8]
+    var saw_bad_bool = false
+    validate_der(Slice.as_view(bad_bool)) catch |e| {
+        saw_bad_bool = Asn1Error.eq(in e, in Asn1Error.InvalidBoolean)
+    }
+    assert(saw_bad_bool)
+
+    // 2e. Non-minimal positive INTEGER (0x02 0x02 0x00 0x01) and negative INTEGER (0x02 0x02 0xFF 0x80).
+    let bad_int_pos: [u8; 4] = [0x02u8, 0x02u8, 0x00u8, 0x01u8]
+    var saw_bad_pos = false
+    validate_der(Slice.as_view(bad_int_pos)) catch |e| {
+        saw_bad_pos = Asn1Error.eq(in e, in Asn1Error.InvalidInteger)
+    }
+    assert(saw_bad_pos)
+    let bad_int_neg: [u8; 4] = [0x02u8, 0x02u8, 0xFFu8, 0x80u8]
+    var saw_bad_neg = false
+    validate_der(Slice.as_view(bad_int_neg)) catch |e| {
+        saw_bad_neg = Asn1Error.eq(in e, in Asn1Error.InvalidInteger)
+    }
+    assert(saw_bad_neg)
+
+    // 2f. Invalid BIT STRING unused bits > 7 and non-zero trailing padded bits.
+    let bad_bs_unused: [u8; 4] = [0x03u8, 0x02u8, 0x08u8, 0x00u8]
+    var saw_bad_bs1 = false
+    validate_der(Slice.as_view(bad_bs_unused)) catch |e| {
+        saw_bad_bs1 = Asn1Error.eq(in e, in Asn1Error.InvalidBitString)
+    }
+    assert(saw_bad_bs1)
+    let bad_bs_pad: [u8; 4] = [0x03u8, 0x02u8, 0x04u8, 0x01u8]
+    var saw_bad_bs2 = false
+    validate_der(Slice.as_view(bad_bs_pad)) catch |e| {
+        saw_bad_bs2 = Asn1Error.eq(in e, in Asn1Error.InvalidBitString)
+    }
+    assert(saw_bad_bs2)
+
+    // 2g. Invalid OID subidentifier with non-minimal leading 0x80.
+    let bad_oid: [u8; 5] = [0x06u8, 0x03u8, 0x2Au8, 0x80u8, 0x01u8]
+    var r_oid = DerReader.new(Slice.as_view(bad_oid))
+    var saw_bad_oid = false
+    let _ = DerReader.read_oid(inout r_oid) catch |e| {
+        saw_bad_oid = Asn1Error.eq(in e, in Asn1Error.InvalidOid)
+        Oid.{ arcs: Vec.[u64].new() }
+    }
+    assert(saw_bad_oid)
+
+    // 2h. Invalid UTCTime missing trailing Z and GeneralizedTime trailing fractional zero.
+    let bad_utc: [u8; 15] = [
+        0x17u8, 0x0Du8, '2', '6', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', '+',
+    ]
+    var saw_bad_utc = false
+    validate_der(Slice.as_view(bad_utc)) catch |e| {
+        saw_bad_utc = Asn1Error.eq(in e, in Asn1Error.InvalidTime)
+    }
+    assert(saw_bad_utc)
+    let bad_gen: [u8; 20] = [
+        0x18u8, 0x12u8, '2', '0', '2', '6', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', '.', '5', '0', 'Z',
+    ]
+    var saw_bad_gen = false
+    validate_der(Slice.as_view(bad_gen)) catch |e| {
+        saw_bad_gen = Asn1Error.eq(in e, in Asn1Error.InvalidTime)
+    }
+    assert(saw_bad_gen)
+
+    // 2i. Depth limit enforcement (nested SEQUENCE exceeding MAX_DEPTH).
+    var nested = Vec.[u8].new()
+    for _ in 0usize..(MAX_DEPTH + 2usize) {
+        var w = DerWriter.new()
+        DerWriter.write_sequence(inout w, Vec.as_slice(nested))
+        nested = DerWriter.into_vec(move w)
+    }
+    var saw_depth = false
+    validate_der(Vec.as_slice(nested)) catch |e| {
+        saw_depth = Asn1Error.eq(in e, in Asn1Error.DepthExceeded)
+    }
+    assert(saw_depth)
+
+    // 2j. Constructed primitive universal tags and primitive SEQUENCE/SET must fail InvalidTag.
+    let constr_oct: [u8; 4] = [0x24u8, 0x02u8, 0x04u8, 0x00u8]
+    var saw_constr_oct = false
+    validate_der(Slice.as_view(constr_oct)) catch |e| {
+        saw_constr_oct = Asn1Error.eq(in e, in Asn1Error.InvalidTag)
+    }
+    assert(saw_constr_oct)
+
+    let prim_seq: [u8; 2] = [0x10u8, 0x00u8]
+    var saw_prim_seq = false
+    validate_der(Slice.as_view(prim_seq)) catch |e| {
+        saw_prim_seq = Asn1Error.eq(in e, in Asn1Error.InvalidTag)
+    }
+    assert(saw_prim_seq)
+
+    let prim_set: [u8; 2] = [0x11u8, 0x00u8]
+    var saw_prim_set = false
+    validate_der(Slice.as_view(prim_set)) catch |e| {
+        saw_prim_set = Asn1Error.eq(in e, in Asn1Error.InvalidTag)
+    }
+    assert(saw_prim_set)
+
+    // 2k. Trailing data, empty BIT STRING with nonzero unused bits, non-minimal high-tag-number, invalid leap-year, bad strings.
+    let trailing: [u8; 3] = [0x05u8, 0x00u8, 0x00u8]
+    var saw_trailing = false
+    validate_der(Slice.as_view(trailing)) catch |e| {
+        saw_trailing = Asn1Error.eq(in e, in Asn1Error.TrailingData)
+    }
+    assert(saw_trailing)
+
+    let empty_bs_bad: [u8; 3] = [0x03u8, 0x01u8, 0x01u8]
+    var saw_empty_bs = false
+    validate_der(Slice.as_view(empty_bs_bad)) catch |e| {
+        saw_empty_bs = Asn1Error.eq(in e, in Asn1Error.InvalidBitString)
+    }
+    assert(saw_empty_bs)
+
+    let nonmin_htag1: [u8; 3] = [0x1Fu8, 0x1Eu8, 0x00u8]
+    var saw_htag1 = false
+    validate_der(Slice.as_view(nonmin_htag1)) catch |e| {
+        saw_htag1 = Asn1Error.eq(in e, in Asn1Error.InvalidTag)
+    }
+    assert(saw_htag1)
+
+    let nonmin_htag2: [u8; 4] = [0x1Fu8, 0x80u8, 0x1Fu8, 0x00u8]
+    var saw_htag2 = false
+    validate_der(Slice.as_view(nonmin_htag2)) catch |e| {
+        saw_htag2 = Asn1Error.eq(in e, in Asn1Error.InvalidTag)
+    }
+    assert(saw_htag2)
+
+    let bad_leap: [u8; 15] = [
+        0x17u8, 0x0Du8, '2', '5', '0', '2', '2', '9', '0', '0', '0', '0', '0', '0', 'Z',
+    ]
+    var saw_bad_leap = false
+    validate_der(Slice.as_view(bad_leap)) catch |e| {
+        saw_bad_leap = Asn1Error.eq(in e, in Asn1Error.InvalidTime)
+    }
+    assert(saw_bad_leap)
+
+    let good_leap: [u8; 15] = [
+        0x17u8, 0x0Du8, '2', '4', '0', '2', '2', '9', '0', '0', '0', '0', '0', '0', 'Z',
+    ]
+    validate_der(Slice.as_view(good_leap)) catch |_| {
+        assert(false)
+    }
+
+    let bad_utf8: [u8; 4] = [0x0Cu8, 0x02u8, 0xFFu8, 0xFEu8]
+    var saw_bad_utf8 = false
+    validate_der(Slice.as_view(bad_utf8)) catch |e| {
+        saw_bad_utf8 = Asn1Error.eq(in e, in Asn1Error.InvalidString)
+    }
+    assert(saw_bad_utf8)
+
+    let bad_ia5: [u8; 3] = [0x16u8, 0x01u8, 0x80u8]
+    var saw_bad_ia5 = false
+    validate_der(Slice.as_view(bad_ia5)) catch |e| {
+        saw_bad_ia5 = Asn1Error.eq(in e, in Asn1Error.InvalidString)
+    }
+    assert(saw_bad_ia5)
+
+    let bad_bmp_surr: [u8; 4] = [0x1Eu8, 0x02u8, 0xD8u8, 0x00u8]
+    var saw_bad_bmp = false
+    validate_der(Slice.as_view(bad_bmp_surr)) catch |e| {
+        saw_bad_bmp = Asn1Error.eq(in e, in Asn1Error.InvalidString)
+    }
+    assert(saw_bad_bmp)
+}
+
+test "asn1 strict der encode decode validation and rejections with zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        verify_asn1_all()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}

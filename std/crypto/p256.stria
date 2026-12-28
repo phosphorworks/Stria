@@ -1,0 +1,1214 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/crypto/p256
+
+// Constant-time NIST P-256 (secp256r1) field/curve arithmetic, ECDHE, and RFC 6979 ECDSA-SHA256.
+
+import std/crypto/ct as ct
+import std/crypto/hmac as hmac
+import std/crypto/sha256 as sha256
+import std/encoding/asn1 as asn1
+import std/mem as mem
+import std/rand/csprng as csprng
+import std/traits as traits
+
+// Error returned by NIST P-256 key validation, ECDH, and ECDSA operations.
+@flat
+pub enum P256Error {
+    InvalidScalar,
+    InvalidPublicKey,
+    PointAtInfinity,
+    InvalidSignature,
+    InvalidDer,
+}
+
+impl traits.Eq for P256Error {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .InvalidScalar => match b { .InvalidScalar => true, _ => false },
+            .InvalidPublicKey => match b { .InvalidPublicKey => true, _ => false },
+            .PointAtInfinity => match b { .PointAtInfinity => true, _ => false },
+            .InvalidSignature => match b { .InvalidSignature => true, _ => false },
+            .InvalidDer => match b { .InvalidDer => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for P256Error {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .InvalidScalar => String.push_str(inout out, "invalid P-256 scalar"),
+            .InvalidPublicKey => String.push_str(inout out, "invalid P-256 public key"),
+            .PointAtInfinity => String.push_str(inout out, "P-256 point at infinity"),
+            .InvalidSignature => String.push_str(inout out, "invalid P-256 ECDSA signature"),
+            .InvalidDer => String.push_str(inout out, "invalid DER ECDSA signature"),
+        }
+    }
+}
+
+impl traits.Debug for P256Error {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .InvalidScalar => String.push_str(inout out, "P256Error.InvalidScalar"),
+            .InvalidPublicKey => String.push_str(inout out, "P256Error.InvalidPublicKey"),
+            .PointAtInfinity => String.push_str(inout out, "P256Error.PointAtInfinity"),
+            .InvalidSignature => String.push_str(inout out, "P256Error.InvalidSignature"),
+            .InvalidDer => String.push_str(inout out, "P256Error.InvalidDer"),
+        }
+    }
+}
+
+// Ephemeral or static NIST P-256 keypair with uncompressed 65-byte SEC1 public key.
+@flat
+pub struct KeyPair {
+    secret: [u8; 32],
+    public_key: [u8; 65],
+}
+
+impl KeyPair {
+    pub fn zeroize_secret(inout kp: Self) {
+        var sm = Slice.as_mut(inout kp.secret)
+        ct.zeroize(inout sm)
+    }
+}
+
+// Unsigned 256-bit integer stored as eight little-endian base-2^32 limbs.
+@flat
+struct U256 {
+    limbs: [u32; 8],
+}
+
+// Projective point (X : Y : Z) with coordinates in Montgomery form modulo p.
+@flat
+struct ProjPoint {
+    x: U256,
+    y: U256,
+    z: U256,
+}
+
+@flat
+struct Buf32 {
+    bytes: [u8; 32],
+}
+
+@flat
+struct Buf64 {
+    bytes: [u8; 64],
+}
+
+@flat
+struct Buf65 {
+    bytes: [u8; 65],
+}
+
+@flat
+struct Buf97 {
+    bytes: [u8; 97],
+}
+
+@flat
+struct Buf33 {
+    bytes: [u8; 33],
+}
+
+// NIST P-256 field prime p = 2^256 - 2^224 + 2^192 + 2^96 - 1.
+const P_LIMBS: [u32; 8] = [
+    0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0x00000000u32,
+    0x00000000u32, 0x00000000u32, 0x00000001u32, 0xFFFFFFFFu32,
+]
+const P_MINUS_2: [u32; 8] = [
+    0xFFFFFFFDu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0x00000000u32,
+    0x00000000u32, 0x00000000u32, 0x00000001u32, 0xFFFFFFFFu32,
+]
+const P_PLUS_1_DIV_4: [u32; 8] = [
+    0x00000000u32, 0x00000000u32, 0x40000000u32, 0x00000000u32,
+    0x00000000u32, 0x40000000u32, 0xC0000000u32, 0x3FFFFFFFu32,
+]
+const P0_INV: u32 = 0x00000001u32
+const P_R: [u32; 8] = [
+    0x00000001u32, 0x00000000u32, 0x00000000u32, 0xFFFFFFFFu32,
+    0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFEu32, 0x00000000u32,
+]
+const P_R2: [u32; 8] = [
+    0x00000003u32, 0x00000000u32, 0xFFFFFFFFu32, 0xFFFFFFFBu32,
+    0xFFFFFFFEu32, 0xFFFFFFFFu32, 0xFFFFFFFDu32, 0x00000004u32,
+]
+const P_B_MONT: [u32; 8] = [
+    0x29C4BDDFu32, 0xD89CDF62u32, 0x78843090u32, 0xACF005CDu32,
+    0xF7212ED6u32, 0xE5A220ABu32, 0x04874834u32, 0xDC30061Du32,
+]
+const P_GX_MONT: [u32; 8] = [
+    0x18A9143Cu32, 0x79E730D4u32, 0x5FEDB601u32, 0x75BA95FCu32,
+    0x77622510u32, 0x79FB732Bu32, 0xA53755C6u32, 0x18905F76u32,
+]
+const P_GY_MONT: [u32; 8] = [
+    0xCE95560Au32, 0xDDF25357u32, 0xBA19E45Cu32, 0x8B4AB8E4u32,
+    0xDD21F325u32, 0xD2E88688u32, 0x25885D85u32, 0x8571FF18u32,
+]
+
+// Group order n of NIST P-256.
+const N_LIMBS: [u32; 8] = [
+    0xFC632551u32, 0xF3B9CAC2u32, 0xA7179E84u32, 0xBCE6FAADu32,
+    0xFFFFFFFFu32, 0xFFFFFFFFu32, 0x00000000u32, 0xFFFFFFFFu32,
+]
+const N_MINUS_2: [u32; 8] = [
+    0xFC63254Fu32, 0xF3B9CAC2u32, 0xA7179E84u32, 0xBCE6FAADu32,
+    0xFFFFFFFFu32, 0xFFFFFFFFu32, 0x00000000u32, 0xFFFFFFFFu32,
+]
+const N_HALF: [u32; 8] = [
+    0x7E3192A8u32, 0x79DCE561u32, 0xD38BCF42u32, 0xDE737D56u32,
+    0xFFFFFFFFu32, 0x7FFFFFFFu32, 0x80000000u32, 0x7FFFFFFFu32,
+]
+const N0_INV: u32 = 0xEE00BC4Fu32
+const N_R: [u32; 8] = [
+    0x039CDAAFu32, 0x0C46353Du32, 0x58E8617Bu32, 0x43190552u32,
+    0x00000000u32, 0x00000000u32, 0xFFFFFFFFu32, 0x00000000u32,
+]
+const N_R2: [u32; 8] = [
+    0xBE79EEA2u32, 0x83244C95u32, 0x49BD6FA6u32, 0x4699799Cu32,
+    0x2B6BEC59u32, 0x2845B239u32, 0xF3D95620u32, 0x66E12D94u32,
+]
+
+fn u256_from_limbs(limbs: [u32; 8]) -> U256 {
+    U256.{ limbs: limbs }
+}
+
+fn u256_zero() -> U256 {
+    U256.{ ..zeroed }
+}
+
+fn u256_one() -> U256 {
+    var r = U256.{ ..zeroed }
+    r.limbs[0usize] = 1u32
+    r
+}
+
+fn u256_is_zero(a: U256) -> u32 {
+    var acc: u32 = 0u32
+    for i in 0usize..8usize {
+        acc = acc | a.limbs[i]
+    }
+    ct.eq_u32(acc, 0u32)
+}
+
+fn u256_eq(a: U256, b: U256) -> u32 {
+    var diff: u32 = 0u32
+    for i in 0usize..8usize {
+        diff = diff | (a.limbs[i] ^ b.limbs[i])
+    }
+    ct.eq_u32(diff, 0u32)
+}
+
+fn u256_select(cond: u32, a: U256, b: U256) -> U256 {
+    var r = U256.{ ..zeroed }
+    for i in 0usize..8usize {
+        r.limbs[i] = ct.select_u32(cond, a.limbs[i], b.limbs[i])
+    }
+    r
+}
+
+fn u256_add_raw(a: U256, b: U256) -> (U256, u32) {
+    var out = U256.{ ..zeroed }
+    var carry: u64 = 0u64
+    for i in 0usize..8usize {
+        let sum = u64.from(a.limbs[i]) + u64.from(b.limbs[i]) + carry
+        out.limbs[i] = u32.trunc(sum & 0xFFFF_FFFFu64)
+        carry = sum >> 32u64
+    }
+    (out, u32.trunc(carry))
+}
+
+fn u256_sub_raw(a: U256, b: U256) -> (U256, u32) {
+    var out = U256.{ ..zeroed }
+    var borrow: u64 = 0u64
+    for i in 0usize..8usize {
+        let ai = u64.from(a.limbs[i])
+        let bi = u64.from(b.limbs[i]) + borrow
+        let diff = ai -% bi
+        out.limbs[i] = u32.trunc(diff & 0xFFFF_FFFFu64)
+        borrow = (diff >> 63u64) & 1u64
+    }
+    (out, u32.trunc(borrow))
+}
+
+fn u256_lt(a: U256, b: U256) -> u32 {
+    let (_, borrow) = u256_sub_raw(a, b)
+    borrow
+}
+
+fn u256_gt(a: U256, b: U256) -> u32 {
+    u256_lt(b, a)
+}
+
+fn u256_from_be_slice(bytes: view [u8]) -> U256 {
+    var r = U256.{ ..zeroed }
+    for i in 0usize..8usize {
+        let off = (7usize - i) * 4usize
+        r.limbs[i] = (u32.from(bytes[off]) << 24u32) |
+        (u32.from(bytes[off + 1usize]) << 16u32) |
+        (u32.from(bytes[off + 2usize]) << 8u32) |
+        u32.from(bytes[off + 3usize])
+    }
+    r
+}
+
+fn u256_to_be(a: U256) -> [u8; 32] {
+    var out = Buf32.{ ..zeroed }
+    for i in 0usize..8usize {
+        let w = a.limbs[7usize - i]
+        let off = i * 4usize
+        out.bytes[off] = u8.trunc((w >> 24u32) & 0xFFu32)
+        out.bytes[off + 1usize] = u8.trunc((w >> 16u32) & 0xFFu32)
+        out.bytes[off + 2usize] = u8.trunc((w >> 8u32) & 0xFFu32)
+        out.bytes[off + 3usize] = u8.trunc(w & 0xFFu32)
+    }
+    out.bytes
+}
+
+fn u256_zeroize(inout a: U256) {
+    let barrier = Atomic.[u32].new(0u32)
+    let z = Atomic.load(barrier, .seq_cst)
+    for i in 0usize..8usize {
+        a.limbs[i] = z
+    }
+    var acc: u32 = 0u32
+    for i in 0usize..8usize {
+        acc = acc | a.limbs[i]
+    }
+    Atomic.store(barrier, acc, .seq_cst)
+    let _ = Atomic.load(barrier, .seq_cst)
+}
+
+fn mod_add(a: U256, b: U256, m: U256) -> U256 {
+    let (sum, carry) = u256_add_raw(a, b)
+    let (diff, borrow) = u256_sub_raw(sum, m)
+    let use_diff = carry | (1u32 -% borrow)
+    u256_select(use_diff, diff, sum)
+}
+
+fn mod_sub(a: U256, b: U256, m: U256) -> U256 {
+    let (diff, borrow) = u256_sub_raw(a, b)
+    let (fixed, _) = u256_add_raw(diff, m)
+    u256_select(borrow, fixed, diff)
+}
+
+fn mod_neg(a: U256, m: U256) -> U256 {
+    let nz = 1u32 -% u256_is_zero(a)
+    let (neg, _) = u256_sub_raw(m, a)
+    u256_select(nz, neg, u256_zero())
+}
+
+// Constant-time CIOS 256-bit Montgomery multiplication: computes a * b * R^-1 mod m.
+fn mont_mul(a: U256, b: U256, m: U256, m0_inv: u32) -> U256 {
+    var t: [u32; 10] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    for i in 0usize..8usize {
+        let ai = u64.from(a.limbs[i])
+        var carry: u64 = 0u64
+        for j in 0usize..8usize {
+            let prod = (ai * u64.from(b.limbs[j])) + u64.from(t[j]) + carry
+            t[j] = u32.trunc(prod & 0xFFFF_FFFFu64)
+            carry = prod >> 32u64
+        }
+        let s1 = u64.from(t[8usize]) + carry
+        t[8usize] = u32.trunc(s1 & 0xFFFF_FFFFu64)
+        t[9usize] = u32.trunc(s1 >> 32u64)
+
+        let u = u64.from(t[0usize] *% m0_inv)
+        var c2: u64 = (u64.from(t[0usize]) + (u * u64.from(m.limbs[0usize]))) >> 32u64
+        for j in 1usize..8usize {
+            let prod2 = (u * u64.from(m.limbs[j])) + u64.from(t[j]) + c2
+            t[j - 1usize] = u32.trunc(prod2 & 0xFFFF_FFFFu64)
+            c2 = prod2 >> 32u64
+        }
+        let s2 = u64.from(t[8usize]) + c2
+        t[7usize] = u32.trunc(s2 & 0xFFFF_FFFFu64)
+        t[8usize] = t[9usize] +% u32.trunc(s2 >> 32u64)
+        t[9usize] = 0u32
+    }
+    let res = U256.{
+        limbs: [
+            t[0usize], t[1usize], t[2usize], t[3usize],
+            t[4usize], t[5usize], t[6usize], t[7usize],
+        ],
+    }
+    let (diff, borrow) = u256_sub_raw(res, m)
+    let use_diff = t[8usize] | (1u32 -% borrow)
+    u256_select(use_diff, diff, res)
+}
+
+// Constant-time square-and-always-multiply modular exponentiation in Montgomery form.
+fn mont_pow(base: U256, exp: U256, one_mont: U256, m: U256, m0_inv: u32) -> U256 {
+    var acc = one_mont
+    for i in 0usize..256usize {
+        let bit_idx = 255usize - i
+        let word_idx = bit_idx / 32usize
+        let bit_off = u32.trunc(bit_idx % 32usize)
+        let bit = (exp.limbs[word_idx] >> bit_off) & 1u32
+        acc = mont_mul(acc, acc, m, m0_inv)
+        let prod = mont_mul(acc, base, m, m0_inv)
+        acc = u256_select(bit, prod, acc)
+    }
+    acc
+}
+
+// ---- Field GF(p) operations (in Montgomery form) ----
+
+fn fe_add(a: U256, b: U256) -> U256 {
+    mod_add(a, b, u256_from_limbs(P_LIMBS))
+}
+
+fn fe_sub(a: U256, b: U256) -> U256 {
+    mod_sub(a, b, u256_from_limbs(P_LIMBS))
+}
+
+fn fe_neg(a: U256) -> U256 {
+    mod_neg(a, u256_from_limbs(P_LIMBS))
+}
+
+fn fe_mul(a: U256, b: U256) -> U256 {
+    mont_mul(a, b, u256_from_limbs(P_LIMBS), P0_INV)
+}
+
+fn fe_sq(a: U256) -> U256 {
+    fe_mul(a, a)
+}
+
+fn fe_to_mont(a: U256) -> U256 {
+    fe_mul(a, u256_from_limbs(P_R2))
+}
+
+fn fe_from_mont(a: U256) -> U256 {
+    fe_mul(a, u256_one())
+}
+
+fn fe_inv(a: U256) -> U256 {
+    mont_pow(a, u256_from_limbs(P_MINUS_2), u256_from_limbs(P_R), u256_from_limbs(P_LIMBS), P0_INV)
+}
+
+fn fe_sqrt(a: U256) -> U256 {
+    mont_pow(a, u256_from_limbs(P_PLUS_1_DIV_4), u256_from_limbs(P_R), u256_from_limbs(P_LIMBS), P0_INV)
+}
+
+// ---- Scalar field GF(n) operations ----
+
+fn sc_reduce(a: U256) -> U256 {
+    let m = u256_from_limbs(N_LIMBS)
+    let (diff, borrow) = u256_sub_raw(a, m)
+    u256_select(1u32 -% borrow, diff, a)
+}
+
+fn sc_add(a: U256, b: U256) -> U256 {
+    mod_add(a, b, u256_from_limbs(N_LIMBS))
+}
+
+fn sc_neg(a: U256) -> U256 {
+    mod_neg(a, u256_from_limbs(N_LIMBS))
+}
+
+fn sc_to_mont(a: U256) -> U256 {
+    mont_mul(a, u256_from_limbs(N_R2), u256_from_limbs(N_LIMBS), N0_INV)
+}
+
+fn sc_from_mont(a: U256) -> U256 {
+    mont_mul(a, u256_one(), u256_from_limbs(N_LIMBS), N0_INV)
+}
+
+fn sc_mul(a: U256, b: U256) -> U256 {
+    let am = sc_to_mont(a)
+    let bm = sc_to_mont(b)
+    let pm = mont_mul(am, bm, u256_from_limbs(N_LIMBS), N0_INV)
+    sc_from_mont(pm)
+}
+
+fn sc_inv(a: U256) -> U256 {
+    let am = sc_to_mont(a)
+    let invm = mont_pow(am, u256_from_limbs(N_MINUS_2), u256_from_limbs(N_R), u256_from_limbs(N_LIMBS), N0_INV)
+    sc_from_mont(invm)
+}
+
+fn is_scalar_in_range(s: U256) -> u32 {
+    let nz = 1u32 -% u256_is_zero(s)
+    let lt_n = u256_lt(s, u256_from_limbs(N_LIMBS))
+    nz & lt_n
+}
+
+// ---- Complete projective curve arithmetic (Renes-Costello-Batina 2015, a = -3) ----
+
+fn point_identity() -> ProjPoint {
+    ProjPoint.{
+        x: u256_zero(),
+        y: u256_from_limbs(P_R),
+        z: u256_zero(),
+    }
+}
+
+fn point_generator() -> ProjPoint {
+    ProjPoint.{
+        x: u256_from_limbs(P_GX_MONT),
+        y: u256_from_limbs(P_GY_MONT),
+        z: u256_from_limbs(P_R),
+    }
+}
+
+fn point_select(cond: u32, a: ProjPoint, b: ProjPoint) -> ProjPoint {
+    ProjPoint.{
+        x: u256_select(cond, a.x, b.x),
+        y: u256_select(cond, a.y, b.y),
+        z: u256_select(cond, a.z, b.z),
+    }
+}
+
+// Complete projective point addition for a = -3 (handles identity, doubling, and inverse without branches).
+fn point_add(p: ProjPoint, q: ProjPoint) -> ProjPoint {
+    let b = u256_from_limbs(P_B_MONT)
+    var t0 = fe_mul(p.x, q.x)
+    var t1 = fe_mul(p.y, q.y)
+    var t2 = fe_mul(p.z, q.z)
+    var t3 = fe_add(p.x, p.y)
+    var t4 = fe_add(q.x, q.y)
+    t3 = fe_mul(t3, t4)
+    t4 = fe_add(t0, t1)
+    t3 = fe_sub(t3, t4)
+    t4 = fe_add(p.y, p.z)
+    var x3 = fe_add(q.y, q.z)
+    t4 = fe_mul(t4, x3)
+    x3 = fe_add(t1, t2)
+    t4 = fe_sub(t4, x3)
+    x3 = fe_add(p.x, p.z)
+    var y3 = fe_add(q.x, q.z)
+    x3 = fe_mul(x3, y3)
+    y3 = fe_add(t0, t2)
+    y3 = fe_sub(x3, y3)
+    var z3 = fe_mul(b, t2)
+    x3 = fe_sub(y3, z3)
+    z3 = fe_add(x3, x3)
+    x3 = fe_add(x3, z3)
+    z3 = fe_sub(t1, x3)
+    x3 = fe_add(t1, x3)
+    y3 = fe_mul(b, y3)
+    t1 = fe_add(t2, t2)
+    t2 = fe_add(t1, t2)
+    y3 = fe_sub(y3, t2)
+    y3 = fe_sub(y3, t0)
+    t1 = fe_add(y3, y3)
+    y3 = fe_add(t1, y3)
+    t1 = fe_add(t0, t0)
+    t0 = fe_add(t1, t0)
+    t0 = fe_sub(t0, t2)
+    t1 = fe_mul(t4, y3)
+    t2 = fe_mul(t0, y3)
+    y3 = fe_mul(x3, z3)
+    y3 = fe_add(y3, t2)
+    x3 = fe_mul(t3, x3)
+    x3 = fe_sub(x3, t1)
+    z3 = fe_mul(t4, z3)
+    t1 = fe_mul(t3, t0)
+    z3 = fe_add(z3, t1)
+    ProjPoint.{ x: x3, y: y3, z: z3 }
+}
+
+// Complete projective point doubling for a = -3.
+fn point_double(p: ProjPoint) -> ProjPoint {
+    let b = u256_from_limbs(P_B_MONT)
+    var t0 = fe_sq(p.x)
+    var t1 = fe_sq(p.y)
+    var t2 = fe_sq(p.z)
+    var t3 = fe_mul(p.x, p.y)
+    t3 = fe_add(t3, t3)
+    var z3 = fe_mul(p.x, p.z)
+    z3 = fe_add(z3, z3)
+    var y3 = fe_mul(b, t2)
+    y3 = fe_sub(y3, z3)
+    var x3 = fe_add(y3, y3)
+    y3 = fe_add(x3, y3)
+    x3 = fe_sub(t1, y3)
+    y3 = fe_add(t1, y3)
+    y3 = fe_mul(x3, y3)
+    x3 = fe_mul(x3, t3)
+    t3 = fe_add(t2, t2)
+    t2 = fe_add(t2, t3)
+    z3 = fe_mul(b, z3)
+    z3 = fe_sub(z3, t2)
+    z3 = fe_sub(z3, t0)
+    t3 = fe_add(z3, z3)
+    z3 = fe_add(z3, t3)
+    t3 = fe_add(t0, t0)
+    t0 = fe_add(t3, t0)
+    t0 = fe_sub(t0, t2)
+    t0 = fe_mul(t0, z3)
+    y3 = fe_add(y3, t0)
+    t0 = fe_mul(p.y, p.z)
+    t0 = fe_add(t0, t0)
+    z3 = fe_mul(t0, z3)
+    x3 = fe_sub(x3, z3)
+    z3 = fe_mul(t0, t1)
+    z3 = fe_add(z3, z3)
+    z3 = fe_add(z3, z3)
+    ProjPoint.{ x: x3, y: y3, z: z3 }
+}
+
+// Constant-time double-and-always-add scalar multiplication k * base.
+fn point_mul(scalar: U256, base: ProjPoint) -> ProjPoint {
+    var acc = point_identity()
+    for i in 0usize..256usize {
+        let bit_idx = 255usize - i
+        let word_idx = bit_idx / 32usize
+        let bit_off = u32.trunc(bit_idx % 32usize)
+        let bit = (scalar.limbs[word_idx] >> bit_off) & 1u32
+        acc = point_double(acc)
+        let added = point_add(acc, base)
+        acc = point_select(bit, added, acc)
+    }
+    acc
+}
+
+fn point_to_affine(p: ProjPoint) -> (U256, U256) fails P256Error {
+    if u256_is_zero(p.z) == 1u32 {
+        fail P256Error.PointAtInfinity
+    }
+    let z_inv = fe_inv(p.z)
+    let x_aff = fe_from_mont(fe_mul(p.x, z_inv))
+    let y_aff = fe_from_mont(fe_mul(p.y, z_inv))
+    (x_aff, y_aff)
+}
+
+fn point_is_on_curve_mont(xm: U256, ym: U256) -> bool {
+    let lhs = fe_sq(ym)
+    let x2 = fe_sq(xm)
+    let x3 = fe_mul(x2, xm)
+    let two_x = fe_add(xm, xm)
+    let three_x = fe_add(two_x, xm)
+    let rhs = fe_add(fe_sub(x3, three_x), u256_from_limbs(P_B_MONT))
+    u256_eq(lhs, rhs) == 1u32
+}
+
+fn encode_uncompressed(x: U256, y: U256) -> [u8; 65] {
+    let xb = u256_to_be(x)
+    let yb = u256_to_be(y)
+    var out = Buf65.{ ..zeroed }
+    out.bytes[0usize] = 0x04u8
+    for i in 0usize..32usize {
+        out.bytes[1usize + i] = xb[i]
+        out.bytes[33usize + i] = yb[i]
+    }
+    out.bytes
+}
+
+fn decode_point(pub_bytes: view [u8]) -> ProjPoint fails P256Error {
+    let n = Slice.len(pub_bytes)
+    let p_lim = u256_from_limbs(P_LIMBS)
+    if n == 65usize {
+        if pub_bytes[0usize] != 0x04u8 {
+            fail P256Error.InvalidPublicKey
+        }
+        let x = u256_from_be_slice(Slice.sub(pub_bytes, 1usize, 33usize))
+        let y = u256_from_be_slice(Slice.sub(pub_bytes, 33usize, 65usize))
+        if (u256_lt(x, p_lim) == 0u32) or (u256_lt(y, p_lim) == 0u32) {
+            fail P256Error.InvalidPublicKey
+        }
+        let xm = fe_to_mont(x)
+        let ym = fe_to_mont(y)
+        if !point_is_on_curve_mont(xm, ym) {
+            fail P256Error.InvalidPublicKey
+        }
+        return ProjPoint.{ x: xm, y: ym, z: u256_from_limbs(P_R) }
+    }
+    if n == 33usize {
+        let tag = pub_bytes[0usize]
+        if (tag != 0x02u8) and (tag != 0x03u8) {
+            fail P256Error.InvalidPublicKey
+        }
+        let x = u256_from_be_slice(Slice.sub(pub_bytes, 1usize, 33usize))
+        if u256_lt(x, p_lim) == 0u32 {
+            fail P256Error.InvalidPublicKey
+        }
+        let xm = fe_to_mont(x)
+        let x3 = fe_mul(fe_sq(xm), xm)
+        let three_x = fe_add(fe_add(xm, xm), xm)
+        let rhs = fe_add(fe_sub(x3, three_x), u256_from_limbs(P_B_MONT))
+        let root_m = fe_sqrt(rhs)
+        if u256_eq(fe_sq(root_m), rhs) == 0u32 {
+            fail P256Error.InvalidPublicKey
+        }
+        let root_aff = fe_from_mont(root_m)
+        let want_odd = if tag == 0x03u8 { 1u32 } else { 0u32 }
+        let is_odd = root_aff.limbs[0usize] & 1u32
+        let flip = is_odd ^ want_odd
+        let ym = u256_select(flip, fe_neg(root_m), root_m)
+        return ProjPoint.{ x: xm, y: ym, z: u256_from_limbs(P_R) }
+    }
+    fail P256Error.InvalidPublicKey
+}
+
+// ---- Public API ----
+
+// Reports whether secret encodes a valid P-256 scalar in [1, n - 1].
+pub fn is_valid_scalar(secret: [u8; 32]) -> bool {
+    var s = u256_from_be_slice(Slice.as_view(secret))
+    let ok = is_scalar_in_range(s) == 1u32
+    u256_zeroize(inout s)
+    ok
+}
+
+// Generates a NIST P-256 keypair from rng via rejection sampling in [1, n - 1].
+pub fn generate_keypair(inout rng: csprng.Csprng) -> KeyPair {
+    var sec = Buf32.{ ..zeroed }
+    loop {
+        {
+            var sm = Slice.as_mut(inout sec.bytes)
+            csprng.Csprng.fill_bytes(inout rng, inout sm)
+        }
+        if is_valid_scalar(sec.bytes) {
+            break
+        }
+    }
+    let pub_key = public_key_from_scalar(sec.bytes) catch |_| {
+        assert(false)
+        (Buf65.{ ..zeroed }).bytes
+    }
+    let kp = KeyPair.{
+        secret: sec.bytes,
+        public_key: pub_key,
+    }
+    var sm = Slice.as_mut(inout sec.bytes)
+    ct.zeroize(inout sm)
+    kp
+}
+
+// Derives the uncompressed 65-byte SEC1 public key from a 32-byte big-endian secret scalar.
+pub fn public_key_from_scalar(secret: [u8; 32]) -> [u8; 65] fails P256Error {
+    var d = u256_from_be_slice(Slice.as_view(secret))
+    if is_scalar_in_range(d) == 0u32 {
+        u256_zeroize(inout d)
+        fail P256Error.InvalidScalar
+    }
+    let pt = point_mul(d, point_generator())
+    u256_zeroize(inout d)
+    let (x, y) = point_to_affine(pt)?
+    encode_uncompressed(x, y)
+}
+
+// Validates a 65-byte uncompressed or 33-byte compressed SEC1 P-256 public key and returns canonical uncompressed bytes.
+pub fn validate_public_key(pub_bytes: view [u8]) -> [u8; 65] fails P256Error {
+    let pt = decode_point(pub_bytes)?
+    let (x, y) = point_to_affine(pt)?
+    encode_uncompressed(x, y)
+}
+
+// Computes the 32-byte big-endian ECDH shared x-coordinate for secret and peer_pub.
+pub fn ecdh(secret: [u8; 32], peer_pub: view [u8]) -> [u8; 32] fails P256Error {
+    var d = u256_from_be_slice(Slice.as_view(secret))
+    if is_scalar_in_range(d) == 0u32 {
+        u256_zeroize(inout d)
+        fail P256Error.InvalidScalar
+    }
+    let peer_pt = decode_point(peer_pub) catch |e| {
+        u256_zeroize(inout d)
+        fail e
+    }
+    var shared_pt = point_mul(d, peer_pt)
+    u256_zeroize(inout d)
+    let (sx_val, sy_val) = point_to_affine(shared_pt) catch |e| {
+        u256_zeroize(inout shared_pt.x)
+        u256_zeroize(inout shared_pt.y)
+        u256_zeroize(inout shared_pt.z)
+        fail e
+    }
+    u256_zeroize(inout shared_pt.x)
+    u256_zeroize(inout shared_pt.y)
+    u256_zeroize(inout shared_pt.z)
+    var sx = sx_val
+    var sy = sy_val
+    let out = u256_to_be(sx)
+    u256_zeroize(inout sx)
+    u256_zeroize(inout sy)
+    out
+}
+
+// Signs msg with RFC 6979 deterministic ECDSA-SHA256, returning fixed 64-byte big-endian (r || s).
+fn sign_impl(secret: [u8; 32], msg: view [u8], normalize_low_s: bool) -> [u8; 64] fails P256Error {
+    var d = u256_from_be_slice(Slice.as_view(secret))
+    if is_scalar_in_range(d) == 0u32 {
+        u256_zeroize(inout d)
+        fail P256Error.InvalidScalar
+    }
+    let digest = sha256.hash(msg)
+    let z = sc_reduce(u256_from_be_slice(Slice.as_view(digest)))
+    let z_be = u256_to_be(z)
+
+    // RFC 6979 Section 3.2 initialization with HMAC-SHA256.
+    var v = Buf32.{ ..zeroed }
+    var k_hmac = Buf32.{ ..zeroed }
+    for i in 0usize..32usize {
+        v.bytes[i] = 0x01u8
+    }
+
+    var msg97 = Buf97.{ ..zeroed }
+    for i in 0usize..32usize {
+        msg97.bytes[i] = v.bytes[i]
+        msg97.bytes[33usize + i] = secret[i]
+        msg97.bytes[65usize + i] = z_be[i]
+    }
+    msg97.bytes[32usize] = 0x00u8
+    k_hmac.bytes = hmac.sha256(Slice.as_view(k_hmac.bytes), Slice.as_view(msg97.bytes))
+    v.bytes = hmac.sha256(Slice.as_view(k_hmac.bytes), Slice.as_view(v.bytes))
+
+    for i in 0usize..32usize {
+        msg97.bytes[i] = v.bytes[i]
+    }
+    msg97.bytes[32usize] = 0x01u8
+    k_hmac.bytes = hmac.sha256(Slice.as_view(k_hmac.bytes), Slice.as_view(msg97.bytes))
+    v.bytes = hmac.sha256(Slice.as_view(k_hmac.bytes), Slice.as_view(v.bytes))
+
+    var sig = Buf64.{ ..zeroed }
+    var retry33 = Buf33.{ ..zeroed }
+    loop {
+        v.bytes = hmac.sha256(Slice.as_view(k_hmac.bytes), Slice.as_view(v.bytes))
+        var k_cand = u256_from_be_slice(Slice.as_view(v.bytes))
+        if is_scalar_in_range(k_cand) == 1u32 {
+            let r_pt = point_mul(k_cand, point_generator())
+            let (rx, _) = point_to_affine(r_pt) catch |_| {
+                u256_zeroize(inout k_cand)
+                (u256_zero(), u256_zero())
+            }
+            let r = sc_reduce(rx)
+            if u256_is_zero(r) == 0u32 {
+                var k_inv = sc_inv(k_cand)
+                var rd = sc_mul(r, d)
+                var s = sc_mul(k_inv, sc_add(z, rd))
+                u256_zeroize(inout k_inv)
+                u256_zeroize(inout rd)
+                if u256_is_zero(s) == 0u32 {
+                    if normalize_low_s {
+                        let is_high = u256_gt(s, u256_from_limbs(N_HALF))
+                        s = u256_select(is_high, sc_neg(s), s)
+                    }
+                    let rb = u256_to_be(r)
+                    let sb = u256_to_be(s)
+                    for i in 0usize..32usize {
+                        sig.bytes[i] = rb[i]
+                        sig.bytes[32usize + i] = sb[i]
+                    }
+                    u256_zeroize(inout k_cand)
+                    break
+                }
+            }
+        }
+        u256_zeroize(inout k_cand)
+        for i in 0usize..32usize {
+            retry33.bytes[i] = v.bytes[i]
+        }
+        retry33.bytes[32usize] = 0x00u8
+        k_hmac.bytes = hmac.sha256(Slice.as_view(k_hmac.bytes), Slice.as_view(retry33.bytes))
+        v.bytes = hmac.sha256(Slice.as_view(k_hmac.bytes), Slice.as_view(v.bytes))
+    }
+
+    u256_zeroize(inout d)
+    var vm = Slice.as_mut(inout v.bytes)
+    var km = Slice.as_mut(inout k_hmac.bytes)
+    var m97 = Slice.as_mut(inout msg97.bytes)
+    var r33 = Slice.as_mut(inout retry33.bytes)
+    ct.zeroize(inout vm)
+    ct.zeroize(inout km)
+    ct.zeroize(inout m97)
+    ct.zeroize(inout r33)
+    sig.bytes
+}
+
+// Signs msg using RFC 6979 deterministic ECDSA-SHA256.
+pub fn sign(secret: [u8; 32], msg: view [u8]) -> [u8; 64] fails P256Error {
+    sign_impl(secret, msg, false)?
+}
+
+// Signs msg using RFC 6979 deterministic ECDSA-SHA256 with low-S normalization (s <= (n - 1) / 2).
+pub fn sign_low_s(secret: [u8; 32], msg: view [u8]) -> [u8; 64] fails P256Error {
+    sign_impl(secret, msg, true)?
+}
+
+fn verify_impl(pub_key: view [u8], msg: view [u8], sig: [u8; 64], require_low_s: bool) -> bool {
+    let q_pt = decode_point(pub_key) catch |_| {
+        return false
+    }
+    let r = u256_from_be_slice(Slice.sub(Slice.as_view(sig), 0usize, 32usize))
+    let s = u256_from_be_slice(Slice.sub(Slice.as_view(sig), 32usize, 64usize))
+    if (is_scalar_in_range(r) == 0u32) or (is_scalar_in_range(s) == 0u32) {
+        return false
+    }
+    if require_low_s and (u256_gt(s, u256_from_limbs(N_HALF)) == 1u32) {
+        return false
+    }
+    let digest = sha256.hash(msg)
+    let z = sc_reduce(u256_from_be_slice(Slice.as_view(digest)))
+    let w = sc_inv(s)
+    let u1 = sc_mul(z, w)
+    let u2 = sc_mul(r, w)
+    let p1 = point_mul(u1, point_generator())
+    let p2 = point_mul(u2, q_pt)
+    let sum = point_add(p1, p2)
+    let (rx, _) = point_to_affine(sum) catch |_| {
+        return false
+    }
+    let v = sc_reduce(rx)
+    u256_eq(v, r) == 1u32
+}
+
+// Verifies an ECDSA-SHA256 fixed 64-byte signature (r || s) with strict (r, s) in [1, n - 1].
+pub fn verify(pub_key: view [u8], msg: view [u8], sig: [u8; 64]) -> bool {
+    verify_impl(pub_key, msg, sig, false)
+}
+
+// Verifies an ECDSA-SHA256 fixed 64-byte signature requiring low-S (s <= (n - 1) / 2).
+pub fn verify_low_s(pub_key: view [u8], msg: view [u8], sig: [u8; 64]) -> bool {
+    verify_impl(pub_key, msg, sig, true)
+}
+
+// Encodes a valid 64-byte (r || s) signature as strict ASN.1 DER SEQUENCE { INTEGER r, INTEGER s }.
+pub fn encode_signature_der(sig: [u8; 64]) -> Vec[u8] needs Alloc fails P256Error {
+    let r = u256_from_be_slice(Slice.sub(Slice.as_view(sig), 0usize, 32usize))
+    let s = u256_from_be_slice(Slice.sub(Slice.as_view(sig), 32usize, 64usize))
+    if (is_scalar_in_range(r) == 0u32) or (is_scalar_in_range(s) == 0u32) {
+        fail P256Error.InvalidSignature
+    }
+    var body = asn1.DerWriter.with_capacity(72usize)
+    asn1.DerWriter.write_positive_uint_bytes(inout body, Slice.sub(Slice.as_view(sig), 0usize, 32usize))
+    asn1.DerWriter.write_positive_uint_bytes(inout body, Slice.sub(Slice.as_view(sig), 32usize, 64usize))
+    var out = asn1.DerWriter.with_capacity(asn1.DerWriter.len(in body) + 4usize)
+    asn1.DerWriter.write_sequence(inout out, asn1.DerWriter.as_slice(in body))
+    asn1.DerWriter.into_vec(move out)
+}
+
+// Decodes a strict ASN.1 DER ECDSA signature into fixed 64-byte big-endian (r || s), rejecting invalid values.
+pub fn decode_signature_der(der: view [u8]) -> [u8; 64] needs Alloc fails P256Error {
+    var reader = asn1.DerReader.new(der)
+    let seq_span = asn1.DerReader.read_sequence(inout reader) catch |_| {
+        fail P256Error.InvalidDer
+    }
+    asn1.DerReader.expect_end(in reader) catch |_| {
+        fail P256Error.InvalidDer
+    }
+    var sub = asn1.DerReader.sub_reader(in reader, seq_span) catch |_| {
+        fail P256Error.InvalidDer
+    }
+    let r_bytes = asn1.DerReader.read_positive_uint_bytes(inout sub) catch |_| {
+        fail P256Error.InvalidDer
+    }
+    let s_bytes = asn1.DerReader.read_positive_uint_bytes(inout sub) catch |_| {
+        fail P256Error.InvalidDer
+    }
+    asn1.DerReader.expect_end(in sub) catch |_| {
+        fail P256Error.InvalidDer
+    }
+    let rn = Vec.len(r_bytes)
+    let sn = Vec.len(s_bytes)
+    if (rn == 0usize) or (rn > 32usize) or (sn == 0usize) or (sn > 32usize) {
+        fail P256Error.InvalidSignature
+    }
+    var sig = Buf64.{ ..zeroed }
+    let r_off = 32usize - rn
+    for i in 0usize..rn {
+        sig.bytes[r_off + i] = r_bytes[i]
+    }
+    let s_off = 64usize - sn
+    for i in 0usize..sn {
+        sig.bytes[s_off + i] = s_bytes[i]
+    }
+    let r = u256_from_be_slice(Slice.sub(Slice.as_view(sig.bytes), 0usize, 32usize))
+    let s = u256_from_be_slice(Slice.sub(Slice.as_view(sig.bytes), 32usize, 64usize))
+    if (is_scalar_in_range(r) == 0u32) or (is_scalar_in_range(s) == 0u32) {
+        fail P256Error.InvalidSignature
+    }
+    sig.bytes
+}
+
+// Signs msg with RFC 6979 deterministic ECDSA-SHA256 and encodes the result in strict DER.
+pub fn sign_der(secret: [u8; 32], msg: view [u8]) -> Vec[u8] needs Alloc fails P256Error {
+    let raw = sign_low_s(secret, msg)?
+    encode_signature_der(raw)?
+}
+
+// Verifies a strict DER-encoded ECDSA-SHA256 signature against pub_key and msg.
+pub fn verify_der(pub_key: view [u8], msg: view [u8], der_sig: view [u8]) -> bool needs Alloc {
+    let raw = decode_signature_der(der_sig) catch |_| {
+        return false
+    }
+    verify(pub_key, msg, raw)
+}
+
+fn hex_nibble_p256(ch: u8) -> u8 {
+    if (ch >= '0') and (ch <= '9') {
+        return ch - '0'
+    }
+    if (ch >= 'a') and (ch <= 'f') {
+        return (ch - 'a') + 10u8
+    }
+    (ch - 'A') + 10u8
+}
+
+fn from_hex_32(hex_s: Str) -> [u8; 32] {
+    assert(Slice.len(hex_s) == 64usize)
+    var out = Buf32.{ ..zeroed }
+    for i in 0usize..32usize {
+        let hi = hex_nibble_p256(hex_s[i * 2usize])
+        let lo = hex_nibble_p256(hex_s[(i * 2usize) + 1usize])
+        out.bytes[i] = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
+    }
+    out.bytes
+}
+
+fn assert_hex_eq_p256(actual: view [u8], expected_hex: Str) {
+    let n = Slice.len(actual)
+    assert(Slice.len(expected_hex) == (n * 2usize))
+    for i in 0usize..n {
+        let hi = hex_nibble_p256(expected_hex[i * 2usize])
+        let lo = hex_nibble_p256(expected_hex[(i * 2usize) + 1usize])
+        let expected = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
+        assert(actual[i] == expected)
+    }
+}
+
+fn verify_p256_all() needs Alloc {
+    // 1. Official RFC 5903 Section 8.1 NIST P-256 ECDH test vector.
+    let di = from_hex_32("C88F01F510D9AC3F70A292DAA2316DE544E9AAB8AFE84049C62A9C57862D1433")
+    let dr = from_hex_32("C6EF9C5D78AE012A011164ACB397CE2088685D8F06BF9BE0B283AB46476BEE53")
+    let pi = public_key_from_scalar(di) catch |_| {
+        assert(false)
+        (Buf65.{ ..zeroed }).bytes
+    }
+    let pr = public_key_from_scalar(dr) catch |_| {
+        assert(false)
+        (Buf65.{ ..zeroed }).bytes
+    }
+    assert(pi[0usize] == 0x04u8)
+    assert_hex_eq_p256(
+        Slice.sub(Slice.as_view(pi), 1usize, 33usize),
+        "DAD0B65394221CF9B051E1FECA5787D098DFE637FC90B9EF945D0C3772581180",
+    )
+    assert_hex_eq_p256(
+        Slice.sub(Slice.as_view(pi), 33usize, 65usize),
+        "5271A0461CDB8252D61F1C456FA3E59AB1F45B33ACCF5F58389E0577B8990BB3",
+    )
+    assert_hex_eq_p256(
+        Slice.sub(Slice.as_view(pr), 1usize, 33usize),
+        "D12DFB5289C8D4F81208B70270398C342296970A0BCCB74C736FC7554494BF63",
+    )
+    assert_hex_eq_p256(
+        Slice.sub(Slice.as_view(pr), 33usize, 65usize),
+        "56FBF3CA366CC23E8157854C13C58D6AAC23F046ADA30F8353E74F33039872AB",
+    )
+    let shared_i = ecdh(di, Slice.as_view(pr)) catch |_| {
+        assert(false)
+        (Buf32.{ ..zeroed }).bytes
+    }
+    let shared_r = ecdh(dr, Slice.as_view(pi)) catch |_| {
+        assert(false)
+        (Buf32.{ ..zeroed }).bytes
+    }
+    assert_hex_eq_p256(
+        Slice.as_view(shared_i),
+        "D6840F6B42F6EDAFD13116E0E12565202FEF8E9ECE7DCE03812464D04B9442DE",
+    )
+    assert(ct.eq_bytes(Slice.as_view(shared_i), Slice.as_view(shared_r)))
+
+    // Compressed SEC1 public key decompression round-trip.
+    var comp_pi = Buf33.{ ..zeroed }
+    comp_pi.bytes[0usize] = if (pi[64usize] & 1u8) != 0u8 { 0x03u8 } else { 0x02u8 }
+    for i in 0usize..32usize {
+        comp_pi.bytes[1usize + i] = pi[1usize + i]
+    }
+    let decomp_pi = validate_public_key(Slice.as_view(comp_pi.bytes)) catch |_| {
+        assert(false)
+        (Buf65.{ ..zeroed }).bytes
+    }
+    assert(ct.eq_bytes(Slice.as_view(decomp_pi), Slice.as_view(pi)))
+
+    // 2. Official RFC 6979 Appendix A.2.5 (ECDSA, P-256, SHA-256) test vectors.
+    let rfc_x = from_hex_32("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721")
+    let rfc_pub = public_key_from_scalar(rfc_x) catch |_| {
+        assert(false)
+        (Buf65.{ ..zeroed }).bytes
+    }
+    assert_hex_eq_p256(
+        Slice.sub(Slice.as_view(rfc_pub), 1usize, 33usize),
+        "60FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB6",
+    )
+    assert_hex_eq_p256(
+        Slice.sub(Slice.as_view(rfc_pub), 33usize, 65usize),
+        "7903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299",
+    )
+
+    let sig_sample = sign(rfc_x, "sample") catch |_| {
+        assert(false)
+        (Buf64.{ ..zeroed }).bytes
+    }
+    assert_hex_eq_p256(
+        Slice.sub(Slice.as_view(sig_sample), 0usize, 32usize),
+        "EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716",
+    )
+    assert_hex_eq_p256(
+        Slice.sub(Slice.as_view(sig_sample), 32usize, 64usize),
+        "F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8",
+    )
+    assert(verify(Slice.as_view(rfc_pub), "sample", sig_sample))
+    // "sample" RFC 6979 s is > (n-1)/2, so verify_low_s must reject it while sign_low_s passes verify_low_s.
+    assert(!verify_low_s(Slice.as_view(rfc_pub), "sample", sig_sample))
+    let sig_sample_low = sign_low_s(rfc_x, "sample") catch |_| {
+        assert(false)
+        (Buf64.{ ..zeroed }).bytes
+    }
+    assert(verify_low_s(Slice.as_view(rfc_pub), "sample", sig_sample_low))
+
+    let sig_test = sign(rfc_x, "test") catch |_| {
+        assert(false)
+        (Buf64.{ ..zeroed }).bytes
+    }
+    assert_hex_eq_p256(
+        Slice.sub(Slice.as_view(sig_test), 0usize, 32usize),
+        "F1ABB023518351CD71D881567B1EA663ED3EFCF6C5132B354F28D3B0B7D38367",
+    )
+    assert_hex_eq_p256(
+        Slice.sub(Slice.as_view(sig_test), 32usize, 64usize),
+        "019F4113742A2B14BD25926B49C649155F267E60D3814B4C0CC84250E46F0083",
+    )
+    assert(verify_low_s(Slice.as_view(rfc_pub), "test", sig_test))
+    assert(!verify(Slice.as_view(rfc_pub), "test!", sig_test))
+
+    // 3. DER signature encode/decode round-trip and malformed rejections.
+    let der_sig = sign_der(rfc_x, "der message") catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(verify_der(Slice.as_view(rfc_pub), "der message", Vec.as_slice(der_sig)))
+    assert(!verify_der(Slice.as_view(rfc_pub), "tampered", Vec.as_slice(der_sig)))
+
+    // Trailing byte after DER signature must be rejected.
+    var trailing_sig = Vec.[u8].with_capacity(Vec.len(der_sig) + 1usize)
+    Vec.extend_from_slice(inout trailing_sig, Vec.as_slice(der_sig))
+    Vec.push(inout trailing_sig, 0x00u8)
+    assert(!verify_der(Slice.as_view(rfc_pub), "der message", Vec.as_slice(trailing_sig)))
+
+    // Non-minimal INTEGER padding in DER signature must be rejected.
+    let bad_der: [u8; 9] = [0x30u8, 0x07u8, 0x02u8, 0x02u8, 0x00u8, 0x01u8, 0x02u8, 0x01u8, 0x01u8]
+    assert(!verify_der(Slice.as_view(rfc_pub), "der message", Slice.as_view(bad_der)))
+
+    // 4. Wycheproof-style invalid scalar, invalid curve point, and zero (r, s) rejections.
+    let zero_scalar = (Buf32.{ ..zeroed }).bytes
+    let n_scalar = from_hex_32("FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551")
+    assert(!is_valid_scalar(zero_scalar))
+    assert(!is_valid_scalar(n_scalar))
+    var bad_sc = false
+    let _ = public_key_from_scalar(zero_scalar) catch |e| {
+        bad_sc = P256Error.eq(in e, in P256Error.InvalidScalar)
+        (Buf65.{ ..zeroed }).bytes
+    }
+    assert(bad_sc)
+
+    var off_curve = pi
+    off_curve[64usize] = off_curve[64usize] ^ 0x01u8
+    var bad_pt = false
+    let _ = ecdh(dr, Slice.as_view(off_curve)) catch |e| {
+        bad_pt = P256Error.eq(in e, in P256Error.InvalidPublicKey)
+        (Buf32.{ ..zeroed }).bytes
+    }
+    assert(bad_pt)
+
+    let zero_sig = (Buf64.{ ..zeroed }).bytes
+    assert(!verify(Slice.as_view(rfc_pub), "test", zero_sig))
+
+    // Reject x >= p, y >= p, infinity (0x00), non-QR compressed point (x = 1), r >= n, s >= n, and extra DER elements.
+    var x_ge_p = pi
+    let p_be = from_hex_32("FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF")
+    for i in 0usize..32usize {
+        x_ge_p[1usize + i] = p_be[i]
+    }
+    var saw_x_ge_p = false
+    let _ = validate_public_key(Slice.as_view(x_ge_p)) catch |e| {
+        saw_x_ge_p = P256Error.eq(in e, in P256Error.InvalidPublicKey)
+        (Buf65.{ ..zeroed }).bytes
+    }
+    assert(saw_x_ge_p)
+
+    var y_ge_p = pi
+    for i in 0usize..32usize {
+        y_ge_p[33usize + i] = p_be[i]
+    }
+    var saw_y_ge_p = false
+    let _ = validate_public_key(Slice.as_view(y_ge_p)) catch |e| {
+        saw_y_ge_p = P256Error.eq(in e, in P256Error.InvalidPublicKey)
+        (Buf65.{ ..zeroed }).bytes
+    }
+    assert(saw_y_ge_p)
+
+    let inf_byte: [u8; 1] = [0x00u8]
+    var saw_inf = false
+    let _ = validate_public_key(Slice.as_view(inf_byte)) catch |e| {
+        saw_inf = P256Error.eq(in e, in P256Error.InvalidPublicKey)
+        (Buf65.{ ..zeroed }).bytes
+    }
+    assert(saw_inf)
+
+    var non_qr = Buf33.{ ..zeroed }
+    non_qr.bytes[0usize] = 0x02u8
+    non_qr.bytes[32usize] = 0x01u8
+    var saw_non_qr = false
+    let _ = validate_public_key(Slice.as_view(non_qr.bytes)) catch |e| {
+        saw_non_qr = P256Error.eq(in e, in P256Error.InvalidPublicKey)
+        (Buf65.{ ..zeroed }).bytes
+    }
+    assert(saw_non_qr)
+
+    var r_ge_n = Buf64.{ ..zeroed }
+    for i in 0usize..32usize {
+        r_ge_n.bytes[i] = n_scalar[i]
+    }
+    r_ge_n.bytes[63usize] = 1u8
+    assert(!verify(Slice.as_view(rfc_pub), "test", r_ge_n.bytes))
+    var s_ge_n = Buf64.{ ..zeroed }
+    s_ge_n.bytes[31usize] = 1u8
+    for i in 0usize..32usize {
+        s_ge_n.bytes[32usize + i] = n_scalar[i]
+    }
+    assert(!verify(Slice.as_view(rfc_pub), "test", s_ge_n.bytes))
+
+    let extra_der: [u8; 11] = [
+        0x30u8, 0x09u8, 0x02u8, 0x01u8, 0x01u8, 0x02u8, 0x01u8, 0x01u8, 0x02u8, 0x01u8, 0x01u8,
+    ]
+    var saw_extra_der = false
+    let _ = decode_signature_der(Slice.as_view(extra_der)) catch |e| {
+        saw_extra_der = P256Error.eq(in e, in P256Error.InvalidDer)
+        (Buf64.{ ..zeroed }).bytes
+    }
+    assert(saw_extra_der)
+
+    // 5. Keypair generation via CSPRNG.
+    var rng = csprng.Csprng.from_seed(di)
+    var kp1 = generate_keypair(inout rng)
+    var kp2 = generate_keypair(inout rng)
+    let sh1 = ecdh(kp1.secret, Slice.as_view(kp2.public_key)) catch |_| {
+        assert(false)
+        (Buf32.{ ..zeroed }).bytes
+    }
+    let sh2 = ecdh(kp2.secret, Slice.as_view(kp1.public_key)) catch |_| {
+        assert(false)
+        (Buf32.{ ..zeroed }).bytes
+    }
+    assert(ct.eq_bytes(Slice.as_view(sh1), Slice.as_view(sh2)))
+    KeyPair.zeroize_secret(inout kp1)
+    KeyPair.zeroize_secret(inout kp2)
+    csprng.Csprng.zeroize(inout rng)
+}
+
+test "p256 rfc5903 ecdh rfc6979 ecdsa der and edge rejections with zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        verify_p256_all()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
