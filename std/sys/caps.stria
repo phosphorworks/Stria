@@ -1,0 +1,280 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sys/caps
+
+// Runtime Linux kernel capability probing via safe, non-destructive syscalls (zero-libc via std/os/linux).
+
+import std/os/linux as linux
+import std/traits as traits
+
+// Runtime support classification for a probed OS kernel capability.
+@flat
+pub enum CapSupport {
+    Yes,
+    No,
+    Denied,
+}
+
+// Snapshot of probed Linux kernel capabilities.
+@flat @zero_pad
+pub struct OsCaps {
+    io_uring: CapSupport,
+    membarrier: CapSupport,
+    landlock: CapSupport,
+    seccomp: CapSupport,
+    pidfd: CapSupport,
+    epoll: CapSupport,
+    getrandom: CapSupport,
+    memfd: CapSupport,
+}
+
+@flat @align(8)
+struct UringProbeParams {
+    bytes: [u8; 120],
+}
+
+@flat
+struct OneByteBuf {
+    bytes: [u8; 1],
+}
+
+impl traits.Eq for CapSupport {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Yes => match b { .Yes => true, _ => false },
+            .No => match b { .No => true, _ => false },
+            .Denied => match b { .Denied => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for CapSupport {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Yes => String.push_str(inout out, "yes"),
+            .No => String.push_str(inout out, "no"),
+            .Denied => String.push_str(inout out, "denied"),
+        }
+    }
+}
+
+impl traits.Debug for CapSupport {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Yes => String.push_str(inout out, "CapSupport.Yes"),
+            .No => String.push_str(inout out, "CapSupport.No"),
+            .Denied => String.push_str(inout out, "CapSupport.Denied"),
+        }
+    }
+}
+
+impl traits.Eq for OsCaps {
+    fn eq(in a: Self, in b: Self) -> bool {
+        (a.io_uring == b.io_uring) and
+            (a.membarrier == b.membarrier) and
+            (a.landlock == b.landlock) and
+            (a.seccomp == b.seccomp) and
+            (a.pidfd == b.pidfd) and
+            (a.epoll == b.epoll) and
+            (a.getrandom == b.getrandom) and
+            (a.memfd == b.memfd)
+    }
+}
+
+fn classify_errno(neg_rc: i32) -> CapSupport {
+    let code = if neg_rc < 0 { -neg_rc } else { neg_rc }
+    if (code == linux.ENOSYS) or (code == linux.EOPNOTSUPP) {
+        return CapSupport.No
+    }
+    if (code == linux.EPERM) or (code == linux.EACCES) {
+        return CapSupport.Denied
+    }
+    CapSupport.No
+}
+
+// Probes Linux io_uring availability by creating and immediately closing a minimal 1-entry ring.
+pub fn probe_io_uring() -> CapSupport {
+    var params = UringProbeParams.{ ..zeroed }
+    var pm = Slice.as_mut(inout params.bytes)
+    let fd = linux.io_uring_setup(1u32, inout pm)
+    if fd >= 0 {
+        let _ = linux.close(fd)
+        return CapSupport.Yes
+    }
+    classify_errno(fd)
+}
+
+// Probes Linux membarrier availability via MEMBARRIER_CMD_QUERY without side effects.
+pub fn probe_membarrier() -> CapSupport {
+    let rc = linux.membarrier_query()
+    if rc > 0 {
+        return CapSupport.Yes
+    }
+    if rc == 0 {
+        return CapSupport.No
+    }
+    classify_errno(rc)
+}
+
+// Probes Linux Landlock LSM availability via LANDLOCK_CREATE_RULESET_VERSION without side effects.
+pub fn probe_landlock() -> CapSupport {
+    let rc = linux.landlock_abi_version()
+    if rc >= 0 {
+        return CapSupport.Yes
+    }
+    classify_errno(rc)
+}
+
+// Probes Linux seccomp availability via SECCOMP_GET_ACTION_AVAIL without installing a filter.
+pub fn probe_seccomp() -> CapSupport {
+    let rc = linux.seccomp_action_avail(linux.SECCOMP_RET_ALLOW)
+    if (rc >= 0) or (rc == -linux.EINVAL) {
+        return CapSupport.Yes
+    }
+    classify_errno(rc)
+}
+
+// Probes Linux pidfd_open availability on the current process and closes the probe descriptor.
+pub fn probe_pidfd() -> CapSupport {
+    let self_pid = linux.getpid()
+    let fd = linux.pidfd_open(self_pid, linux.PIDFD_NONBLOCK)
+    if fd >= 0 {
+        let _ = linux.close(fd)
+        return CapSupport.Yes
+    }
+    if fd == -linux.EINVAL {
+        let fd2 = linux.pidfd_open(self_pid, 0u32)
+        if fd2 >= 0 {
+            let _ = linux.close(fd2)
+            return CapSupport.Yes
+        }
+        return classify_errno(fd2)
+    }
+    classify_errno(fd)
+}
+
+// Probes Linux epoll_create1 availability and closes the probe descriptor.
+pub fn probe_epoll() -> CapSupport {
+    let fd = linux.epoll_create1(linux.EPOLL_CLOEXEC)
+    if fd >= 0 {
+        let _ = linux.close(fd)
+        return CapSupport.Yes
+    }
+    classify_errno(fd)
+}
+
+// Probes Linux getrandom availability using a non-blocking 1-byte read.
+pub fn probe_getrandom() -> CapSupport {
+    var b = OneByteBuf.{ ..zeroed }
+    var bm = Slice.as_mut(inout b.bytes)
+    let rc = linux.getrandom(inout bm, linux.GRND_NONBLOCK)
+    if (rc >= 0i64) or (rc == -i64.from(linux.EAGAIN)) {
+        return CapSupport.Yes
+    }
+    classify_errno(i32.trunc(rc))
+}
+
+// Probes Linux memfd_create availability and closes the probe descriptor.
+pub fn probe_memfd() -> CapSupport {
+    let fd = linux.memfd_create("stria_cap_probe", linux.MFD_CLOEXEC)
+    if fd >= 0 {
+        let _ = linux.close(fd)
+        return CapSupport.Yes
+    }
+    classify_errno(fd)
+}
+
+impl OsCaps {
+    // Probes all tracked Linux kernel capabilities at runtime.
+    pub fn probe() -> OsCaps {
+        OsCaps.{
+            io_uring: probe_io_uring(),
+            membarrier: probe_membarrier(),
+            landlock: probe_landlock(),
+            seccomp: probe_seccomp(),
+            pidfd: probe_pidfd(),
+            epoll: probe_epoll(),
+            getrandom: probe_getrandom(),
+            memfd: probe_memfd(),
+        }
+    }
+
+    // Returns an OsCaps snapshot with every capability marked CapSupport.No.
+    pub fn empty() -> OsCaps {
+        OsCaps.{
+            io_uring: CapSupport.No,
+            membarrier: CapSupport.No,
+            landlock: CapSupport.No,
+            seccomp: CapSupport.No,
+            pidfd: CapSupport.No,
+            epoll: CapSupport.No,
+            getrandom: CapSupport.No,
+            memfd: CapSupport.No,
+        }
+    }
+
+    // Returns an OsCaps snapshot with every capability marked CapSupport.Denied.
+    pub fn all_denied() -> OsCaps {
+        OsCaps.{
+            io_uring: CapSupport.Denied,
+            membarrier: CapSupport.Denied,
+            landlock: CapSupport.Denied,
+            seccomp: CapSupport.Denied,
+            pidfd: CapSupport.Denied,
+            epoll: CapSupport.Denied,
+            getrandom: CapSupport.Denied,
+            memfd: CapSupport.Denied,
+        }
+    }
+}
+
+test "sys caps probes runtime linux capabilities cleanly without leaking fds" {
+    assert(CapSupport.Yes == CapSupport.Yes)
+    assert(CapSupport.No == CapSupport.No)
+    assert(CapSupport.Denied == CapSupport.Denied)
+    assert(CapSupport.Yes != CapSupport.No)
+    assert(CapSupport.Yes != CapSupport.Denied)
+    assert(CapSupport.No != CapSupport.Denied)
+
+    let empty = OsCaps.empty()
+    assert(empty.io_uring == CapSupport.No)
+    assert(empty.membarrier == CapSupport.No)
+    assert(empty.landlock == CapSupport.No)
+    assert(empty.seccomp == CapSupport.No)
+    assert(empty.pidfd == CapSupport.No)
+    assert(empty.epoll == CapSupport.No)
+    assert(empty.getrandom == CapSupport.No)
+    assert(empty.memfd == CapSupport.No)
+
+    let denied = OsCaps.all_denied()
+    assert(denied.io_uring == CapSupport.Denied)
+    assert(denied.membarrier == CapSupport.Denied)
+    assert(denied.landlock == CapSupport.Denied)
+    assert(denied.seccomp == CapSupport.Denied)
+    assert(denied.pidfd == CapSupport.Denied)
+    assert(denied.epoll == CapSupport.Denied)
+    assert(denied.getrandom == CapSupport.Denied)
+    assert(denied.memfd == CapSupport.Denied)
+    assert(empty != denied)
+
+    assert(probe_epoll() == CapSupport.Yes)
+    assert(probe_getrandom() == CapSupport.Yes)
+    assert(probe_memfd() == CapSupport.Yes)
+
+    // Probe repeatedly and verify descriptor numbers do not advance (zero FD leaks).
+    let fd_before = linux.openat(linux.AT_FDCWD, "/dev/null", linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
+    assert(fd_before >= 0)
+    assert(linux.close(fd_before) == 0)
+
+    let caps1 = OsCaps.probe()
+    let caps2 = OsCaps.probe()
+    assert(caps1 == caps2)
+    assert(caps1.epoll == CapSupport.Yes)
+    assert(caps1.getrandom == CapSupport.Yes)
+    assert(caps1.memfd == CapSupport.Yes)
+
+    let fd_after = linux.openat(linux.AT_FDCWD, "/dev/null", linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
+    assert(fd_after == fd_before)
+    assert(linux.close(fd_after) == 0)
+}

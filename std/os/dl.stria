@@ -1,0 +1,349 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/os/dl
+
+// POSIX dynamic library loading (dlopen, dlsym, dlclose, dlerror) via @extern("C").
+// This module requires the C11 backend linked against libc (plus -ldl on glibc older than 2.34).
+// The static zero-libc build-native backend does not support dynamic library loading.
+
+import std/traits as traits
+
+// Dynamic linker resolution and visibility flags (Linux/glibc values).
+pub const RTLD_LAZY: i32 = 0x00001
+pub const RTLD_NOW: i32 = 0x00002
+pub const RTLD_LOCAL: i32 = 0x00000
+pub const RTLD_GLOBAL: i32 = 0x00100
+
+const MAX_DLERROR_BYTES: usize = 4096usize
+
+@flat
+struct OneByteBuf {
+    bytes: [u8; 1],
+}
+
+@extern("C", symbol = "dlopen")
+fn c_dlopen(filename: CStr, flags: i32) -> CPtr[mut ()] needs Ffi
+
+@extern("C", symbol = "dlsym")
+fn c_dlsym(handle: CPtr[mut ()], symbol: CStr) -> CPtr[mut ()] needs Ffi
+
+@extern("C", symbol = "dlclose")
+fn c_dlclose(handle: CPtr[mut ()]) -> i32 needs Ffi
+
+@extern("C", symbol = "dlerror")
+fn c_dlerror() -> CPtr[u8] needs Ffi
+
+// Error returned by dynamic library loading and symbol lookup operations.
+pub struct DlError {
+    message: String,
+}
+
+// Move-only (Affine) handle to a dynamically loaded shared object.
+// Close handles explicitly via Library.close(inout lib) or Library.drop(move lib).
+pub struct Library {
+    handle: u64,
+}
+
+impl DlError {
+    // Creates a DlError holding a copy of msg.
+    pub fn new(msg: Str) -> DlError needs Alloc {
+        DlError.{ message: String.from_str(msg) }
+    }
+
+    // Returns the diagnostic message captured from dlerror or validation.
+    pub fn message(in e: DlError) -> Str {
+        String.as_str(e.message)
+    }
+}
+
+impl traits.Eq for DlError {
+    fn eq(in a: Self, in b: Self) -> bool {
+        String.as_str(a.message) == String.as_str(b.message)
+    }
+}
+
+impl traits.Display for DlError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, String.as_str(self.message))
+    }
+}
+
+impl traits.Debug for DlError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "DlError(\"")
+        String.push_str(inout out, String.as_str(self.message))
+        String.push_str(inout out, "\")")
+    }
+}
+
+fn has_nul_byte(s: Str) -> bool {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        if s[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+fn make_cstr_buf(s: Str, what: Str) -> Vec[u8] needs Alloc fails DlError {
+    if Slice.len(s) == 0usize {
+        var msg = String.from_str(what)
+        String.push_str(inout msg, " cannot be empty")
+        fail DlError.{ message: move msg }
+    }
+    if has_nul_byte(s) {
+        var msg = String.from_str(what)
+        String.push_str(inout msg, " contains NUL byte")
+        fail DlError.{ message: move msg }
+    }
+    var out = Vec.[u8].with_capacity(Slice.len(s) + 1usize)
+    Vec.extend_from_slice(inout out, s)
+    Vec.push(inout out, 0u8)
+    move out
+}
+
+fn copy_cstr_ptr(p: CPtr[u8]) -> String needs Alloc {
+    if CPtr.is_null(p) {
+        return String.new()
+    }
+    let base = CPtr.to_addr(p)
+    var out = Vec.[u8].with_capacity(64usize)
+    var scratch = OneByteBuf.{ ..zeroed }
+    var sb = Slice.as_mut(inout scratch.bytes)
+    for i in 0usize..MAX_DLERROR_BYTES {
+        let addr = base +% u64.from(i)
+        if addr < base {
+            break
+        }
+        if Sys.raw_copy_from(inout sb, addr, 1usize) != 1usize {
+            break
+        }
+        let b = sb[0usize]
+        if b == 0u8 {
+            break
+        }
+        Vec.push(inout out, b)
+    }
+    String.from_str(Vec.as_slice(out))
+}
+
+fn capture_dlerror(fallback: Str) -> DlError needs Alloc {
+    let err_ptr = trust("dlerror returns a valid NUL-terminated error string or NULL") {
+        c_dlerror()
+    }
+    if CPtr.is_null(err_ptr) {
+        return DlError.new(fallback)
+    }
+    let msg = copy_cstr_ptr(err_ptr)
+    if String.len(msg) == 0usize {
+        return DlError.new(fallback)
+    }
+    DlError.{ message: move msg }
+}
+
+fn clear_dlerror() {
+    let _ = trust("dlerror clears any stale thread-local dynamic linker error state") {
+        c_dlerror()
+    }
+}
+
+impl Library {
+    // Returns a closed Library handle suitable for error fallback paths.
+    pub fn empty() -> Library {
+        Library.{ handle: 0u64 }
+    }
+
+    // Opens the shared library at path with RTLD_NOW | RTLD_LOCAL.
+    pub fn open(path: Str) -> Library needs Alloc fails DlError {
+        Library.open_with_flags(path, RTLD_NOW | RTLD_LOCAL)?
+    }
+
+    // Opens a handle to the current executable's global symbol table via dlopen(NULL, RTLD_NOW | RTLD_LOCAL).
+    pub fn open_self() -> Library needs Alloc fails DlError {
+        clear_dlerror()
+        let null_path = CPtr.as_cstr(CPtr.null.[()]())
+        let h = trust("dlopen(NULL, flags) opens the calling process symbol table") {
+            c_dlopen(null_path, RTLD_NOW | RTLD_LOCAL)
+        }
+        if CPtr.is_null(h) {
+            fail capture_dlerror("dlopen(NULL) failed")
+        }
+        Library.{ handle: CPtr.to_addr(h) }
+    }
+
+    // Opens the shared library at path with explicit dlopen flags.
+    pub fn open_with_flags(path: Str, flags: i32) -> Library needs Alloc fails DlError {
+        if (flags & (RTLD_LAZY | RTLD_NOW)) == 0 {
+            fail DlError.new("dlopen flags must include RTLD_LAZY or RTLD_NOW")
+        }
+        let cbuf = make_cstr_buf(path, "library path")?
+        let cpath = CPtr.as_cstr(CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Vec.as_slice(cbuf)))))
+        clear_dlerror()
+        let h = trust("dlopen receives a validated NUL-terminated path buffer") {
+            c_dlopen(cpath, flags)
+        }
+        if CPtr.is_null(h) {
+            fail capture_dlerror("dlopen failed")
+        }
+        Library.{ handle: CPtr.to_addr(h) }
+    }
+
+    // Looks up symbol name in lib, checking dlerror after dlsym so NULL-valued symbols succeed cleanly.
+    pub fn symbol(in lib: Library, name: Str) -> CPtr[u8] needs Alloc fails DlError {
+        if lib.handle == 0u64 {
+            fail DlError.new("library handle is closed")
+        }
+        let cbuf = make_cstr_buf(name, "symbol name")?
+        let cname = CPtr.as_cstr(CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Vec.as_slice(cbuf)))))
+        let raw_h = CPtr.from_addr_mut.[()](lib.handle)
+        clear_dlerror()
+        let sym = trust("dlsym receives a live dlopen handle and validated NUL-terminated symbol name") {
+            c_dlsym(raw_h, cname)
+        }
+        let err_ptr = trust("dlerror distinguishes a missing symbol from a valid NULL symbol") {
+            c_dlerror()
+        }
+        if !CPtr.is_null(err_ptr) {
+            let msg = copy_cstr_ptr(err_ptr)
+            if String.len(msg) == 0usize {
+                fail DlError.new("dlsym failed")
+            }
+            fail DlError.{ message: move msg }
+        }
+        CPtr.from_addr.[u8](CPtr.to_addr(sym))
+    }
+
+    // Looks up symbol name in lib and returns its address as u64.
+    pub fn symbol_addr(in lib: Library, name: Str) -> u64 needs Alloc fails DlError {
+        let p = Library.symbol(in lib, name)?
+        CPtr.to_addr(p)
+    }
+
+    // Reports whether lib currently holds an open dynamic library handle.
+    pub fn is_open(in lib: Library) -> bool {
+        lib.handle != 0u64
+    }
+
+    // Closes lib via dlclose if open. Calling close on an already closed Library is a safe no-op.
+    pub fn close(inout lib: Library) needs Alloc fails DlError {
+        if lib.handle == 0u64 {
+            return
+        }
+        let raw_h = CPtr.from_addr_mut.[()](lib.handle)
+        lib.handle = 0u64
+        clear_dlerror()
+        let rc = trust("dlclose receives an open dlopen handle exactly once") {
+            c_dlclose(raw_h)
+        }
+        if rc != 0 {
+            fail capture_dlerror("dlclose failed")
+        }
+    }
+
+    // Consumes lib and closes its underlying handle via dlclose when non-null.
+    pub fn drop(move lib: Library) {
+        let Library { handle } = move lib
+        if handle == 0u64 {
+            return
+        }
+        let raw_h = CPtr.from_addr_mut.[()](handle)
+        let rc = trust("dlclose receives an open dlopen handle during Library.drop") {
+            c_dlclose(raw_h)
+        }
+        if rc != 0 {
+            clear_dlerror()
+        }
+    }
+}
+
+test "os dl open_self symbol lookup error handling nul rejection double close and drop" {
+    var lib = Library.open_self() catch |_| {
+        assert(false)
+        Library.empty()
+    }
+    assert(Library.is_open(in lib))
+
+    // Look up a standard C symbol present in the process image.
+    let sym = Library.symbol(in lib, "strlen") catch |_| {
+        assert(false)
+        CPtr.null.[u8]()
+    }
+    assert(!CPtr.is_null(sym))
+    assert(CPtr.to_addr(sym) != 0u64)
+
+    // Missing symbol must fail with a non-empty DlError message.
+    var missing_err = false
+    let _ = (Library.symbol(in lib, "__stria_definitely_missing_dl_symbol_xyz__") catch |e| {
+        assert(Slice.len(DlError.message(in e)) > 0usize)
+        missing_err = true
+        CPtr.null.[u8]()
+    })
+    assert(missing_err)
+
+    // Reject a NUL byte in the symbol name before calling dlsym.
+    var bad_sym = Vec.[u8].new()
+    Vec.push(inout bad_sym, 's')
+    Vec.push(inout bad_sym, 0u8)
+    Vec.push(inout bad_sym, 't')
+    var nul_sym_err = false
+    let _ = (Library.symbol(in lib, Vec.as_slice(bad_sym)) catch |e| {
+        assert(Slice.len(DlError.message(in e)) > 0usize)
+        nul_sym_err = true
+        CPtr.null.[u8]()
+    })
+    assert(nul_sym_err)
+
+    // Reject empty and NUL-containing paths cleanly.
+    var empty_path_err = false
+    let _ = (Library.open("") catch |e| {
+        assert(Slice.len(DlError.message(in e)) > 0usize)
+        empty_path_err = true
+        Library.empty()
+    })
+    assert(empty_path_err)
+
+    var nul_path_err = false
+    let _ = (Library.open(Vec.as_slice(bad_sym)) catch |e| {
+        assert(Slice.len(DlError.message(in e)) > 0usize)
+        nul_path_err = true
+        Library.empty()
+    })
+    assert(nul_path_err)
+
+    // Nonexistent library path must fail with DlError.
+    var no_lib_err = false
+    let _ = (Library.open("/nonexistent_stria_lib_xyz_12345.so") catch |e| {
+        assert(Slice.len(DlError.message(in e)) > 0usize)
+        no_lib_err = true
+        Library.empty()
+    })
+    assert(no_lib_err)
+
+    // Double close must be safe, and symbol lookup on a closed handle must fail.
+    let _ = (Library.close(inout lib) catch |_| {
+        assert(false)
+    })
+    assert(!Library.is_open(in lib))
+    let _ = (Library.close(inout lib) catch |_| {
+        assert(false)
+    })
+
+    var closed_lookup_err = false
+    let _ = (Library.symbol(in lib, "strlen") catch |e| {
+        assert(Slice.len(DlError.message(in e)) > 0usize)
+        closed_lookup_err = true
+        CPtr.null.[u8]()
+    })
+    assert(closed_lookup_err)
+
+    // Library.drop on both open and closed handles must succeed safely.
+    let lib2 = Library.open_self() catch |_| {
+        assert(false)
+        Library.empty()
+    }
+    assert(Library.is_open(in lib2))
+    Library.drop(move lib2)
+    Library.drop(move lib)
+}
