@@ -26,6 +26,8 @@ std::string moduleFilterForRelPath(std::string_view relPath)
 }
 
 constexpr const char* kPortableModules[] = {
+    "net/addr.stria",
+    "mime.stria",
     "url.stria",
     "ws.stria",
 };
@@ -37,10 +39,7 @@ constexpr const char* kLinuxModules[] = {
 };
 
 constexpr const char* kAllModules[] = {
-    "url.stria",
-    "dns.stria",
-    "http.stria",
-    "ws.stria",
+    "net/addr.stria", "mime.stria", "url.stria", "dns.stria", "http.stria", "ws.stria",
 };
 
 constexpr std::string_view kCombinedMainSrc = R"(
@@ -523,6 +522,162 @@ fn main() needs Alloc {
 }
 )stria";
 
+constexpr std::string_view kIpv6DnsHttpMimeMainSrc = R"stria(
+module main
+
+import std/dns as dns
+import std/http as http
+import std/io/stream as stream
+import std/mime as mime
+import std/net/addr as addr
+import std/traits as traits
+
+fn assert_str_eq(s: String, expected: Str) {
+    assert(String.as_str(s) == expected)
+}
+
+fn main() needs Alloc {
+    // 1. IPv6 RFC 4291 parsing, RFC 5952 canonical formatting, and dual-stack SocketAddr.
+    let v6 = addr.Ipv6Addr.parse("2001:0DB8:0:0:1:0:0:1") catch |_| {
+        assert(false)
+        return
+    }
+    assert_str_eq(addr.Ipv6Addr.format(in v6), "2001:db8::1:0:0:1")
+    let mapped = addr.Ipv6Addr.parse("::FFFF:192.0.2.128") catch |_| {
+        assert(false)
+        return
+    }
+    assert(addr.Ipv6Addr.is_ipv4_mapped(in mapped))
+    assert_str_eq(addr.Ipv6Addr.format(in mapped), "::ffff:192.0.2.128")
+    let sa = addr.SocketAddr.parse("[2001:0db8::42]:8443") catch |_| {
+        assert(false)
+        return
+    }
+    assert(addr.SocketAddr.port(in sa) == 8443u16)
+    assert_str_eq(traits.to_display_string(in sa), "[2001:db8::42]:8443")
+
+    // 2. DNS extended record codecs and pure hosts/resolv.conf parsers.
+    let aaaa_wire = dns.encode_aaaa(in v6)
+    let aaaa_back = dns.parse_aaaa(Vec.as_slice(aaaa_wire)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(addr.Ipv6Addr.eq(in v6, in aaaa_back))
+
+    let mx_wire = dns.encode_mx(10u16, "mx.example.com") catch |_| {
+        assert(false)
+        return
+    }
+    let mx = dns.parse_mx(Vec.as_slice(mx_wire), 0usize, Vec.len(mx_wire)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((mx.preference == 10u16) and (String.as_str(mx.exchange) == "mx.example.com"))
+
+    let srv_wire = dns.encode_srv(5u16, 10u16, 443u16, "api.example.com") catch |_| {
+        assert(false)
+        return
+    }
+    let srv = dns.parse_srv(Vec.as_slice(srv_wire), 0usize, Vec.len(srv_wire)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((srv.priority == 5u16) and (srv.weight == 10u16) and (srv.port == 443u16))
+    assert(String.as_str(srv.target) == "api.example.com")
+
+    let hosts = dns.parse_hosts_file("# comment\n127.0.0.1 localhost\n::1 localhost\n")
+    let lo_ips = dns.lookup_hosts(Vec.as_slice(hosts), "LOCALHOST")
+    assert(Vec.len(lo_ips) == 2usize)
+
+    let rcfg = dns.parse_resolv_conf("nameserver 9.9.9.9\nnameserver 2620:fe::fe\nsearch svc.local\noptions ndots:2 timeout:3 attempts:4\n")
+    assert((Vec.len(rcfg.nameservers) == 2usize) and (Vec.len(rcfg.search) == 1usize))
+    assert((rcfg.ndots == 2u32) and (rcfg.timeout_secs == 3u32) and (rcfg.attempts == 4u32))
+
+    // 3. std/mime MediaType and RFC 7578 multipart/form-data streaming round-trip.
+    var mt = mime.MediaType.parse("Text/Plain; Charset=\"utf-8\"") catch |_| {
+        assert(false)
+        return
+    }
+    assert_str_eq(mime.MediaType.essence(in mt), mime.TEXT_PLAIN)
+    mime.MediaType.add_param(inout mt, "Format", "flowed") catch |_| { assert(false) }
+    let mt_fmt = mime.MediaType.format(in mt) catch |_| {
+        assert(false)
+        return
+    }
+    assert(String.as_str(mt_fmt) == "text/plain; charset=utf-8; format=flowed")
+    assert(mime.from_extension(".json") == mime.APPLICATION_JSON)
+
+    var mw = mime.MultipartWriter.[stream.Cursor].new(stream.Cursor.new(), "e2e-boundary-1") catch |_| {
+        assert(false)
+        return
+    }
+    mime.MultipartWriter.[stream.Cursor].write_field(inout mw, "title", "stria-net") catch |_| { assert(false) }
+    mime.MultipartWriter.[stream.Cursor].write_file(inout mw, "file", "a.txt", mime.TEXT_PLAIN, "hello multipart") catch |_| {
+        assert(false)
+    }
+    let mp_cur = mime.MultipartWriter.[stream.Cursor].finish(move mw) catch |_| {
+        assert(false)
+        return
+    }
+    let parts = mime.parse_multipart(stream.Cursor.as_slice(in mp_cur), "e2e-boundary-1", 8usize) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Vec.len(parts) == 2usize)
+    assert(Vec.as_slice(parts[1usize].body) == "hello multipart")
+
+    // 4. std/http IMF-fixdate, cookies, Range headers, and streaming write parity.
+    let dt = http.parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT") catch |_| {
+        assert(false)
+        return
+    }
+    assert_str_eq(http.format_http_date(in dt), "Sun, 06 Nov 1994 08:49:37 GMT")
+
+    let pairs = http.parse_cookie_header("a=1; b=two")
+    assert((Vec.len(pairs) == 2usize) and (String.as_str(pairs[1usize].value) == "two"))
+    var ck = http.Cookie.new("sid", "xyz")
+    ck.secure = true
+    ck.http_only = true
+    ck.same_site = Option.[http.SameSite].Some(http.SameSite.Lax)
+    let sc = http.format_set_cookie(in ck) catch |_| {
+        assert(false)
+        return
+    }
+    assert(String.as_str(sc) == "sid=xyz; Secure; HttpOnly; SameSite=Lax")
+
+    let rngs = http.parse_range_header("bytes=0-99, -50") catch |_| {
+        assert(false)
+        return
+    }
+    assert(Vec.len(rngs) == 2usize)
+    match http.resolve_byte_range(rngs[1usize], 200u64) {
+        .Some((s, e)) => assert((s == 150u64) and (e == 199u64)),
+        .None => assert(false),
+    }
+
+    var req_hdrs = Vec.[http.Header].new()
+    http.set_header(inout req_hdrs, "Host", "example.com") catch |_| { assert(false) }
+    var req_body = Vec.[u8].new()
+    Vec.extend_from_slice(inout req_body, "stream-body")
+    let req = http.Request.{
+        method: String.from_str("POST"),
+        target: String.from_str("/items"),
+        version: String.from_str("HTTP/1.1"),
+        headers: move req_hdrs,
+        body: move req_body,
+    }
+    let fmt_req = http.Request.format(in req) catch |_| {
+        assert(false)
+        return
+    }
+    var req_cur = stream.Cursor.new()
+    http.write_request(inout req_cur, in req) catch |_| { assert(false) }
+    assert(stream.Cursor.as_slice(in req_cur) == Vec.as_slice(fmt_req))
+
+    io.println("ipv6 dns http mime ok")
+}
+)stria";
+
 void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::filesystem::path& workDir,
                             std::string_view expectedStdout, const std::string& binPrefix)
 {
@@ -690,6 +845,60 @@ version = "0.1.0"
     EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stdoutText << "\n" << nativeRun.stderrText;
     EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
     EXPECT_EQ(nativeRun.stdoutText, "http regex and stable dom ok\n");
+}
+
+TEST(StdNetProtocolsTest, Ipv6DnsHttpMimeEndToEndAllThreeBackends)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_ipv6_dns_http_mime");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "ipv6dnshttpmime"
+version = "0.1.0"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", kIpv6DnsHttpMimeMainSrc));
+
+    // 1. Bootstrap compiler (C11).
+    const ProcResult runRes = runCommand({STRIA_BIN_PATH, "run", guard.path().string()});
+    ASSERT_EQ(runRes.exitCode, 0) << "stderr:\n" << runRes.stderrText;
+    EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
+    EXPECT_EQ(runRes.stdoutText, "ipv6 dns http mime ok\n");
+
+    const auto cPath = guard.path() / "ipv6dnshttpmime_boot.c";
+    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", cPath.string()});
+    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+    compileAndRunStrictC11(cPath, guard.path(), "ipv6 dns http mime ok\n", "ipv6dnshttpmime_boot_cc");
+
+    // 2. Self-hosted compiler C11 backend (stria emit-c).
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+    const auto selfCPath = guard.path() / "ipv6dnshttpmime_self.c";
+    const ProcResult selfEmitRes =
+        runCommand({selfHost->native.string(), "emit-c", guard.path().string(), "-o", selfCPath.string()});
+    ASSERT_EQ(selfEmitRes.exitCode, 0) << selfEmitRes.stdoutText << "\n" << selfEmitRes.stderrText;
+    EXPECT_TRUE(selfEmitRes.stderrText.empty()) << selfEmitRes.stderrText;
+    compileAndRunStrictC11(selfCPath, guard.path(), "ipv6 dns http mime ok\n", "ipv6dnshttpmime_self_cc");
+
+    // 3. Self-hosted native x86-64 backend under empty PATH.
+    const auto nativeBin = guard.path() / "ipv6dnshttpmime_native";
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult buildRes =
+            runCommand({selfHost->native.string(), "build-native", guard.path().string(), "-o", nativeBin.string()});
+        ASSERT_EQ(buildRes.exitCode, 0) << buildRes.stdoutText << "\n" << buildRes.stderrText;
+        EXPECT_TRUE(buildRes.stderrText.empty()) << buildRes.stderrText;
+    }
+
+    const ProcResult nativeRun = runCommand({nativeBin.string()});
+    EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stdoutText << "\n" << nativeRun.stderrText;
+    EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
+    EXPECT_EQ(nativeRun.stdoutText, "ipv6 dns http mime ok\n");
 }
 #endif
 

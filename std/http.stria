@@ -6,15 +6,21 @@ module std/http
 // Framing, parsing, serialization, and chunked codecs are portable. The TCP helpers target Linux x86-64 via std/net/tcp.
 
 import std/fmt as fmt
+import std/io/stream as stream
+import std/mem as mem
 import std/net/addr as addr
 import std/net/tcp as tcp
 import std/regex as regex
 import std/text/str as str
+import std/time/civil as civil
+import std/traits as traits
 
 pub const MAX_HEADERS: usize = 128usize
+pub const MAX_COOKIES: usize = 128usize
 pub const MAX_HEADER_BYTES: usize = 65536usize
 pub const DEFAULT_MAX_BODY: usize = 1048576usize
 
+@flat
 pub enum HttpError {
     InvalidRequestLine,
     InvalidStatusLine,
@@ -27,6 +33,83 @@ pub enum HttpError {
     UnsupportedVersion,
     UnexpectedEof,
     NetworkError,
+    InvalidDate,
+    InvalidCookie,
+    InvalidRange,
+    Io(stream.IoError),
+}
+
+impl traits.Eq for HttpError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .InvalidRequestLine => match b { .InvalidRequestLine => true, _ => false },
+            .InvalidStatusLine => match b { .InvalidStatusLine => true, _ => false },
+            .InvalidHeader => match b { .InvalidHeader => true, _ => false },
+            .HeaderInjection => match b { .HeaderInjection => true, _ => false },
+            .TooManyHeaders => match b { .TooManyHeaders => true, _ => false },
+            .HeaderTooLarge => match b { .HeaderTooLarge => true, _ => false },
+            .BodyTooLarge => match b { .BodyTooLarge => true, _ => false },
+            .InvalidChunked => match b { .InvalidChunked => true, _ => false },
+            .UnsupportedVersion => match b { .UnsupportedVersion => true, _ => false },
+            .UnexpectedEof => match b { .UnexpectedEof => true, _ => false },
+            .NetworkError => match b { .NetworkError => true, _ => false },
+            .InvalidDate => match b { .InvalidDate => true, _ => false },
+            .InvalidCookie => match b { .InvalidCookie => true, _ => false },
+            .InvalidRange => match b { .InvalidRange => true, _ => false },
+            .Io(ia) => match b { .Io(ib) => stream.IoError.eq(in ia, in ib), _ => false },
+        }
+    }
+}
+
+impl traits.Display for HttpError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .InvalidRequestLine => String.push_str(inout out, "invalid HTTP request line"),
+            .InvalidStatusLine => String.push_str(inout out, "invalid HTTP status line"),
+            .InvalidHeader => String.push_str(inout out, "invalid HTTP header"),
+            .HeaderInjection => String.push_str(inout out, "HTTP header injection rejected"),
+            .TooManyHeaders => String.push_str(inout out, "too many HTTP headers"),
+            .HeaderTooLarge => String.push_str(inout out, "HTTP header block too large"),
+            .BodyTooLarge => String.push_str(inout out, "HTTP body exceeds limit"),
+            .InvalidChunked => String.push_str(inout out, "invalid chunked transfer encoding"),
+            .UnsupportedVersion => String.push_str(inout out, "unsupported HTTP version"),
+            .UnexpectedEof => String.push_str(inout out, "unexpected end of HTTP message"),
+            .NetworkError => String.push_str(inout out, "HTTP network error"),
+            .InvalidDate => String.push_str(inout out, "invalid HTTP IMF-fixdate"),
+            .InvalidCookie => String.push_str(inout out, "invalid HTTP cookie"),
+            .InvalidRange => String.push_str(inout out, "invalid HTTP Range header"),
+            .Io(io_e) => {
+                String.push_str(inout out, "HTTP stream I/O error: ")
+                stream.IoError.fmt_display(in io_e, inout out)
+            }
+        }
+    }
+}
+
+impl traits.Debug for HttpError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .InvalidRequestLine => String.push_str(inout out, "HttpError.InvalidRequestLine"),
+            .InvalidStatusLine => String.push_str(inout out, "HttpError.InvalidStatusLine"),
+            .InvalidHeader => String.push_str(inout out, "HttpError.InvalidHeader"),
+            .HeaderInjection => String.push_str(inout out, "HttpError.HeaderInjection"),
+            .TooManyHeaders => String.push_str(inout out, "HttpError.TooManyHeaders"),
+            .HeaderTooLarge => String.push_str(inout out, "HttpError.HeaderTooLarge"),
+            .BodyTooLarge => String.push_str(inout out, "HttpError.BodyTooLarge"),
+            .InvalidChunked => String.push_str(inout out, "HttpError.InvalidChunked"),
+            .UnsupportedVersion => String.push_str(inout out, "HttpError.UnsupportedVersion"),
+            .UnexpectedEof => String.push_str(inout out, "HttpError.UnexpectedEof"),
+            .NetworkError => String.push_str(inout out, "HttpError.NetworkError"),
+            .InvalidDate => String.push_str(inout out, "HttpError.InvalidDate"),
+            .InvalidCookie => String.push_str(inout out, "HttpError.InvalidCookie"),
+            .InvalidRange => String.push_str(inout out, "HttpError.InvalidRange"),
+            .Io(io_e) => {
+                String.push_str(inout out, "HttpError.Io(")
+                stream.IoError.fmt_debug(in io_e, inout out)
+                String.push_str(inout out, ")")
+            }
+        }
+    }
 }
 
 pub struct Header {
@@ -1367,6 +1450,732 @@ impl Router {
     }
 }
 
+// ---- RFC 9110 IMF-fixdate ----
+
+fn push_byte_http(inout out: String, b: u8) needs Alloc {
+    var one: [u8; 1] = [b]
+    String.push_str(inout out, Slice.as_view(one))
+}
+
+fn push_2_digits_http(inout out: String, v: u8) needs Alloc {
+    var buf: [u8; 2] = ['0' + (v / 10u8), '0' + (v % 10u8)]
+    String.push_str(inout out, Slice.as_view(buf))
+}
+
+fn push_4_digits_http(inout out: String, year: i32) needs Alloc {
+    let y = if year < 0 { 0u32 } else if year > 9999 { 9999u32 } else { u32.from(year) }
+    var buf: [u8; 4] = [
+        '0' + u8.trunc((y / 1000u32) % 10u32),
+        '0' + u8.trunc((y / 100u32) % 10u32),
+        '0' + u8.trunc((y / 10u32) % 10u32),
+        '0' + u8.trunc(y % 10u32),
+    ]
+    String.push_str(inout out, Slice.as_view(buf))
+}
+
+fn month_short_name(month: u8) -> Str {
+    if month == 1u8 { return "Jan" }
+    if month == 2u8 { return "Feb" }
+    if month == 3u8 { return "Mar" }
+    if month == 4u8 { return "Apr" }
+    if month == 5u8 { return "May" }
+    if month == 6u8 { return "Jun" }
+    if month == 7u8 { return "Jul" }
+    if month == 8u8 { return "Aug" }
+    if month == 9u8 { return "Sep" }
+    if month == 10u8 { return "Oct" }
+    if month == 11u8 { return "Nov" }
+    "Dec"
+}
+
+fn parse_weekday_short(s: Str) -> civil.Weekday fails HttpError {
+    if s == "Mon" { return civil.Weekday.Monday }
+    if s == "Tue" { return civil.Weekday.Tuesday }
+    if s == "Wed" { return civil.Weekday.Wednesday }
+    if s == "Thu" { return civil.Weekday.Thursday }
+    if s == "Fri" { return civil.Weekday.Friday }
+    if s == "Sat" { return civil.Weekday.Saturday }
+    if s == "Sun" { return civil.Weekday.Sunday }
+    fail HttpError.InvalidDate
+}
+
+fn parse_month_short(s: Str) -> u8 fails HttpError {
+    if s == "Jan" { return 1u8 }
+    if s == "Feb" { return 2u8 }
+    if s == "Mar" { return 3u8 }
+    if s == "Apr" { return 4u8 }
+    if s == "May" { return 5u8 }
+    if s == "Jun" { return 6u8 }
+    if s == "Jul" { return 7u8 }
+    if s == "Aug" { return 8u8 }
+    if s == "Sep" { return 9u8 }
+    if s == "Oct" { return 10u8 }
+    if s == "Nov" { return 11u8 }
+    if s == "Dec" { return 12u8 }
+    fail HttpError.InvalidDate
+}
+
+fn parse_date_digit(ch: u8) -> u32 fails HttpError {
+    if (ch < '0') or (ch > '9') {
+        fail HttpError.InvalidDate
+    }
+    u32.from(ch - '0')
+}
+
+fn parse_date_2(s: Str, off: usize) -> u8 fails HttpError {
+    let d0 = parse_date_digit(s[off])?
+    let d1 = parse_date_digit(s[off + 1usize])?
+    u8.trunc((d0 * 10u32) + d1)
+}
+
+fn parse_date_4(s: Str, off: usize) -> i32 fails HttpError {
+    let d0 = parse_date_digit(s[off])?
+    let d1 = parse_date_digit(s[off + 1usize])?
+    let d2 = parse_date_digit(s[off + 2usize])?
+    let d3 = parse_date_digit(s[off + 3usize])?
+    i32.trunc((d0 * 1000u32) + (d1 * 100u32) + (d2 * 10u32) + d3)
+}
+
+// Formats dt in RFC 9110 Section 5.6.7 IMF-fixdate form ("Sun, 06 Nov 1994 08:49:37 GMT").
+pub fn format_http_date(in dt: civil.DateTime) -> String needs Alloc {
+    let utc = civil.DateTime.to_utc(dt)
+    let clamped_year = if utc.date.year < 0 { 0 } else if utc.date.year > 9999 { 9999 } else { utc.date.year }
+    let max_day = civil.days_in_month(clamped_year, utc.date.month)
+    let clamped_day = if (max_day != 0u8) and (utc.date.day > max_day) { max_day } else { utc.date.day }
+    let eff_date = civil.Date.{ year: clamped_year, month: utc.date.month, day: clamped_day }
+    let wd = civil.Date.weekday(eff_date)
+    var out = String.with_capacity(29usize)
+    String.push_str(inout out, civil.Weekday.short_name(wd))
+    String.push_str(inout out, ", ")
+    push_2_digits_http(inout out, eff_date.day)
+    push_byte_http(inout out, ' ')
+    String.push_str(inout out, month_short_name(eff_date.month))
+    push_byte_http(inout out, ' ')
+    push_4_digits_http(inout out, eff_date.year)
+    push_byte_http(inout out, ' ')
+    push_2_digits_http(inout out, utc.time.hour)
+    push_byte_http(inout out, ':')
+    push_2_digits_http(inout out, utc.time.minute)
+    push_byte_http(inout out, ':')
+    push_2_digits_http(inout out, utc.time.second)
+    String.push_str(inout out, " GMT")
+    move out
+}
+
+// Parses a strict RFC 9110 IMF-fixdate string and validates its calendar date and day of week.
+pub fn parse_http_date(s: Str) -> civil.DateTime fails HttpError {
+    if Slice.len(s) != 29usize {
+        fail HttpError.InvalidDate
+    }
+    if (s[3usize] != ',') or (s[4usize] != ' ') or (s[7usize] != ' ') or
+        (s[11usize] != ' ') or (s[16usize] != ' ') or (s[19usize] != ':') or
+        (s[22usize] != ':') or (Slice.sub(s, 25usize, 29usize) != " GMT") {
+        fail HttpError.InvalidDate
+    }
+
+    let expected_wd = parse_weekday_short(Slice.sub(s, 0usize, 3usize))?
+    let day = parse_date_2(s, 5usize)?
+    let month = parse_month_short(Slice.sub(s, 8usize, 11usize))?
+    let year = parse_date_4(s, 12usize)?
+    let hour = parse_date_2(s, 17usize)?
+    let minute = parse_date_2(s, 20usize)?
+    let second = parse_date_2(s, 23usize)?
+
+    let date = civil.Date.new(year, month, day) catch |_| {
+        fail HttpError.InvalidDate
+    }
+    let time = civil.Time.hms(hour, minute, second) catch |_| {
+        fail HttpError.InvalidDate
+    }
+    let actual_wd = civil.Date.weekday(date)
+    if !civil.Weekday.eq(in actual_wd, in expected_wd) {
+        fail HttpError.InvalidDate
+    }
+    civil.DateTime.utc(date, time) catch |_| {
+        fail HttpError.InvalidDate
+    }
+}
+
+// ---- RFC 6265 Cookies ----
+
+// SameSite attribute for Set-Cookie headers.
+@flat
+pub enum SameSite {
+    None,
+    Lax,
+    Strict,
+}
+
+impl traits.Eq for SameSite {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .None => match b { .None => true, _ => false },
+            .Lax => match b { .Lax => true, _ => false },
+            .Strict => match b { .Strict => true, _ => false },
+        }
+    }
+}
+
+// Single name-value pair parsed from a Cookie request header.
+pub struct CookiePair {
+    name: String,
+    value: String,
+}
+
+// Structured Set-Cookie response header value.
+pub struct Cookie {
+    name: String,
+    value: String,
+    has_path: bool,
+    path: String,
+    has_domain: bool,
+    domain: String,
+    max_age: Option[i64],
+    secure: bool,
+    http_only: bool,
+    same_site: Option[SameSite],
+}
+
+impl Cookie {
+    // Constructs a Cookie with name and value and all optional attributes unset.
+    pub fn new(name: Str, value: Str) -> Self needs Alloc {
+        Self.{
+            name: String.from_str(name),
+            value: String.from_str(value),
+            has_path: false,
+            path: String.new(),
+            has_domain: false,
+            domain: String.new(),
+            max_age: Option.[i64].None,
+            secure: false,
+            http_only: false,
+            same_site: Option.[SameSite].None,
+        }
+    }
+
+    // Returns the cookie Path attribute if present.
+    pub fn path_str(in self: Self) -> Option[Str] {
+        if self.has_path {
+            Option.[Str].Some(String.as_str(self.path))
+        } else {
+            Option.[Str].None
+        }
+    }
+
+    // Returns the cookie Domain attribute if present.
+    pub fn domain_str(in self: Self) -> Option[Str] {
+        if self.has_domain {
+            Option.[Str].Some(String.as_str(self.domain))
+        } else {
+            Option.[Str].None
+        }
+    }
+
+    // Sets the Path attribute on self.
+    pub fn set_path(inout self: Self, path: Str) needs Alloc {
+        self.has_path = true
+        self.path = String.from_str(path)
+    }
+
+    // Sets the Domain attribute on self.
+    pub fn set_domain(inout self: Self, domain: Str) needs Alloc {
+        self.has_domain = true
+        self.domain = String.from_str(domain)
+    }
+}
+
+fn is_cookie_octet(b: u8) -> bool {
+    (b == 0x21u8) or
+        ((b >= 0x23u8) and (b <= 0x2Bu8)) or
+        ((b >= 0x2Du8) and (b <= 0x3Au8)) or
+        ((b >= 0x3Cu8) and (b <= 0x5Bu8)) or
+        ((b >= 0x5Du8) and (b <= 0x7Eu8))
+}
+
+fn validate_cookie_name(name: Str) fails HttpError {
+    if has_injection_byte(name) {
+        fail HttpError.HeaderInjection
+    }
+    let n = Slice.len(name)
+    if n == 0usize {
+        fail HttpError.InvalidCookie
+    }
+    for i in 0usize..n {
+        if !is_tchar(name[i]) {
+            fail HttpError.InvalidCookie
+        }
+    }
+}
+
+fn validate_cookie_value(val: Str) fails HttpError {
+    if has_injection_byte(val) {
+        fail HttpError.HeaderInjection
+    }
+    let n = Slice.len(val)
+    var start: usize = 0usize
+    var end = n
+    if (n >= 2usize) and (val[0usize] == '"') and (val[n - 1usize] == '"') {
+        start = 1usize
+        end = n - 1usize
+    }
+    for i in start..end {
+        if !is_cookie_octet(val[i]) {
+            fail HttpError.InvalidCookie
+        }
+    }
+}
+
+fn validate_cookie_attr(val: Str, allow_space: bool) fails HttpError {
+    if has_injection_byte(val) {
+        fail HttpError.HeaderInjection
+    }
+    let n = Slice.len(val)
+    if n == 0usize {
+        fail HttpError.InvalidCookie
+    }
+    for i in 0usize..n {
+        let b = val[i]
+        if (b < 0x20u8) or (b >= 0x7Fu8) or (b == ';') {
+            fail HttpError.InvalidCookie
+        }
+        if (!allow_space) and (b == ' ') {
+            fail HttpError.InvalidCookie
+        }
+    }
+}
+
+fn validate_cookie_domain(val: Str) fails HttpError {
+    if has_injection_byte(val) {
+        fail HttpError.HeaderInjection
+    }
+    let n = Slice.len(val)
+    if n == 0usize {
+        fail HttpError.InvalidCookie
+    }
+    var start: usize = 0usize
+    if val[0usize] == '.' {
+        if n == 1usize {
+            fail HttpError.InvalidCookie
+        }
+        start = 1usize
+    }
+    if val[n - 1usize] == '.' {
+        fail HttpError.InvalidCookie
+    }
+    var label_len: usize = 0usize
+    for i in start..n {
+        let b = val[i]
+        if b == '.' {
+            if label_len == 0usize {
+                fail HttpError.InvalidCookie
+            }
+            label_len = 0usize
+        } else if ((b >= 'A') and (b <= 'Z')) or ((b >= 'a') and (b <= 'z')) or ((b >= '0') and (b <= '9')) or (b == '-') {
+            label_len = label_len + 1usize
+        } else {
+            fail HttpError.InvalidCookie
+        }
+    }
+    if label_len == 0usize {
+        fail HttpError.InvalidCookie
+    }
+}
+
+fn is_valid_cookie_name_str(name: Str) -> bool {
+    let n = Slice.len(name)
+    if n == 0usize {
+        return false
+    }
+    for i in 0usize..n {
+        if !is_tchar(name[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_valid_cookie_value_str(val: Str) -> bool {
+    if has_injection_byte(val) {
+        return false
+    }
+    let n = Slice.len(val)
+    var start: usize = 0usize
+    var end = n
+    if (n >= 2usize) and (val[0usize] == '"') and (val[n - 1usize] == '"') {
+        start = 1usize
+        end = n - 1usize
+    }
+    for i in start..end {
+        if !is_cookie_octet(val[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// Parses an RFC 6265 Cookie request header string into validated name-value pairs capped at MAX_COOKIES.
+pub fn parse_cookie_header(s: Str) -> Vec[CookiePair] needs Alloc {
+    var out = Vec.[CookiePair].new()
+    let n = Slice.len(s)
+    var pos: usize = 0usize
+    loop {
+        if (pos >= n) or (Vec.len(out) >= MAX_COOKIES) {
+            break
+        }
+        var semi = pos
+        loop {
+            if (semi >= n) or (s[semi] == ';') {
+                break
+            }
+            semi = semi + 1usize
+        }
+        let seg = trim_ows(Slice.sub(s, pos, semi))
+        let slen = Slice.len(seg)
+        if slen > 0usize {
+            var eq_idx = slen
+            for i in 0usize..slen {
+                if seg[i] == '=' {
+                    eq_idx = i
+                    break
+                }
+            }
+            if eq_idx < slen {
+                let cname = trim_ows(Slice.sub(seg, 0usize, eq_idx))
+                let cval = trim_ows(Slice.sub(seg, eq_idx + 1usize, slen))
+                if is_valid_cookie_name_str(cname) and is_valid_cookie_value_str(cval) {
+                    Vec.push(inout out, CookiePair.{
+                        name: String.from_str(cname),
+                        value: String.from_str(cval),
+                    })
+                }
+            }
+        }
+        if semi >= n {
+            break
+        }
+        pos = semi + 1usize
+    }
+    move out
+}
+
+// Formats a Set-Cookie header value after rejecting header injection and invalid cookie syntax.
+pub fn format_set_cookie(in c: Cookie) -> String needs Alloc fails HttpError {
+    let cname = String.as_str(c.name)
+    let cval = String.as_str(c.value)
+    validate_cookie_name(cname)?
+    validate_cookie_value(cval)?
+
+    var out = String.with_capacity(64usize + Slice.len(cname) + Slice.len(cval))
+    String.push_str(inout out, cname)
+    push_byte_http(inout out, '=')
+    String.push_str(inout out, cval)
+
+    if c.has_path {
+        let ps = String.as_str(c.path)
+        validate_cookie_attr(ps, true)?
+        String.push_str(inout out, "; Path=")
+        String.push_str(inout out, ps)
+    }
+    if c.has_domain {
+        let ds = String.as_str(c.domain)
+        validate_cookie_domain(ds)?
+        String.push_str(inout out, "; Domain=")
+        String.push_str(inout out, ds)
+    }
+    match c.max_age {
+        .Some(age) => {
+            String.push_str(inout out, "; Max-Age=")
+            i64.fmt_display(in age, inout out)
+        }
+        .None => {},
+    }
+    if c.secure {
+        String.push_str(inout out, "; Secure")
+    }
+    if c.http_only {
+        String.push_str(inout out, "; HttpOnly")
+    }
+    match c.same_site {
+        .Some(ss) => {
+            String.push_str(inout out, "; SameSite=")
+            match ss {
+                .None => String.push_str(inout out, "None"),
+                .Lax => String.push_str(inout out, "Lax"),
+                .Strict => String.push_str(inout out, "Strict"),
+            }
+        }
+        .None => {},
+    }
+
+    move out
+}
+
+// ---- RFC 9110 Range Header ----
+
+// Single byte range specifier parsed from an HTTP Range header.
+@flat
+pub enum ByteRange {
+    StartEnd(u64, u64),
+    FromStart(u64),
+    Suffix(u64),
+}
+
+impl traits.Eq for ByteRange {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .StartEnd(as0, ae0) => match b { .StartEnd(bs0, be0) => (as0 == bs0) and (ae0 == be0), _ => false },
+            .FromStart(as0) => match b { .FromStart(bs0) => as0 == bs0, _ => false },
+            .Suffix(an0) => match b { .Suffix(bn0) => an0 == bn0, _ => false },
+        }
+    }
+}
+
+fn parse_range_u64(s: Str) -> u64 fails HttpError {
+    let n = Slice.len(s)
+    if n == 0usize {
+        fail HttpError.InvalidRange
+    }
+    for i in 0usize..n {
+        let ch = s[i]
+        if (ch < '0') or (ch > '9') {
+            fail HttpError.InvalidRange
+        }
+    }
+    fmt.parse_u64(s) catch |_| {
+        fail HttpError.InvalidRange
+    }
+}
+
+// Parses an RFC 9110 bytes Range header value such as "bytes=0-499, -100, 1000-".
+pub fn parse_range_header(s: Str) -> Vec[ByteRange] needs Alloc fails HttpError {
+    let trimmed = trim_ows(s)
+    let n = Slice.len(trimmed)
+    if n < 7usize {
+        fail HttpError.InvalidRange
+    }
+    if (!str.eq_ignore_ascii_case(Slice.sub(trimmed, 0usize, 5usize), "bytes")) or (trimmed[5usize] != '=') {
+        fail HttpError.InvalidRange
+    }
+    let spec_str = Slice.sub(trimmed, 6usize, n)
+    let slen = Slice.len(spec_str)
+    if (slen == 0usize) or (spec_str[0usize] == ' ') or (spec_str[0usize] == '\t') {
+        fail HttpError.InvalidRange
+    }
+
+    var out = Vec.[ByteRange].new()
+    var pos: usize = 0usize
+    loop {
+        if Vec.len(out) >= MAX_HEADERS {
+            fail HttpError.InvalidRange
+        }
+        var comma = pos
+        loop {
+            if (comma >= slen) or (spec_str[comma] == ',') {
+                break
+            }
+            comma = comma + 1usize
+        }
+        let item = trim_ows(Slice.sub(spec_str, pos, comma))
+        let ilen = Slice.len(item)
+        if ilen == 0usize {
+            fail HttpError.InvalidRange
+        }
+        var dash = ilen
+        for i in 0usize..ilen {
+            if item[i] == '-' {
+                dash = i
+                break
+            }
+        }
+        if dash == ilen {
+            fail HttpError.InvalidRange
+        }
+        let lhs = Slice.sub(item, 0usize, dash)
+        let rhs = Slice.sub(item, dash + 1usize, ilen)
+        let l_empty = Slice.len(lhs) == 0usize
+        let r_empty = Slice.len(rhs) == 0usize
+        if l_empty and r_empty {
+            fail HttpError.InvalidRange
+        } else if l_empty {
+            let suf = parse_range_u64(rhs)?
+            Vec.push(inout out, ByteRange.Suffix(suf))
+        } else if r_empty {
+            let st = parse_range_u64(lhs)?
+            Vec.push(inout out, ByteRange.FromStart(st))
+        } else {
+            let st = parse_range_u64(lhs)?
+            let en = parse_range_u64(rhs)?
+            if en < st {
+                fail HttpError.InvalidRange
+            }
+            Vec.push(inout out, ByteRange.StartEnd(st, en))
+        }
+
+        if comma >= slen {
+            break
+        }
+        pos = comma + 1usize
+        if pos >= slen {
+            fail HttpError.InvalidRange
+        }
+    }
+    move out
+}
+
+// Resolves a parsed ByteRange against total_len into inclusive (first, last) byte offsets.
+pub fn resolve_byte_range(r: ByteRange, total_len: u64) -> Option[(u64, u64)] {
+    if total_len == 0u64 {
+        return Option.[(u64, u64)].None
+    }
+    let max_idx = total_len - 1u64
+    match r {
+        .StartEnd(start, end) => {
+            if (start > end) or (start >= total_len) {
+                return Option.[(u64, u64)].None
+            }
+            let clamped_end = if end > max_idx { max_idx } else { end }
+            Option.[(u64, u64)].Some((start, clamped_end))
+        }
+        .FromStart(start) => {
+            if start >= total_len {
+                return Option.[(u64, u64)].None
+            }
+            Option.[(u64, u64)].Some((start, max_idx))
+        }
+        .Suffix(suffix_len) => {
+            if suffix_len == 0u64 {
+                return Option.[(u64, u64)].None
+            }
+            if suffix_len >= total_len {
+                return Option.[(u64, u64)].Some((0u64, max_idx))
+            }
+            Option.[(u64, u64)].Some((total_len - suffix_len, max_idx))
+        }
+    }
+}
+
+// ---- Streaming HTTP/1.1 Serialization ----
+
+fn write_http_bytes[W: stream.Write](inout writer: W, src: view [u8]) needs Alloc fails HttpError {
+    stream.write_all(inout writer, src) catch |e| {
+        fail HttpError.Io(e)
+    }
+}
+
+fn write_chunked_body_to[W: stream.Write](inout writer: W, body: view [u8]) needs Alloc fails HttpError {
+    let n = Slice.len(body)
+    if n > 0usize {
+        var scratch = HexScratch.{ ..zeroed }
+        var s = Slice.as_mut(inout scratch.bytes)
+        let hlen = fmt.format_hex_u64(u64.from(n), inout s)
+        write_http_bytes(inout writer, Slice.sub(Slice.as_view(scratch.bytes), 0usize, hlen))?
+        write_http_bytes(inout writer, "\r\n")?
+        write_http_bytes(inout writer, body)?
+        write_http_bytes(inout writer, "\r\n")?
+    }
+    write_http_bytes(inout writer, "0\r\n\r\n")?
+}
+
+// Validates and streams an HTTP/1.1 request directly into any std/io/stream.Write sink.
+pub fn write_request[W: stream.Write](inout writer: W, in req: Request) needs Alloc fails HttpError {
+    let method_s = String.as_str(req.method)
+    let target_s = String.as_str(req.target)
+    let version_s = String.as_str(req.version)
+    validate_method(method_s)?
+    validate_target(target_s)?
+    validate_version(version_s, false)?
+
+    let hcount = Vec.len(req.headers)
+    if hcount > MAX_HEADERS {
+        fail HttpError.TooManyHeaders
+    }
+    for i in 0usize..hcount {
+        validate_header_name(String.as_str(req.headers[i].name))?
+        validate_header_value(String.as_str(req.headers[i].value))?
+    }
+    let framing = inspect_framing(in req.headers)?
+    if framing.has_content_length and (framing.content_length != u64.from(Vec.len(req.body))) {
+        fail HttpError.InvalidHeader
+    }
+
+    write_http_bytes(inout writer, method_s)?
+    write_http_bytes(inout writer, " ")?
+    write_http_bytes(inout writer, target_s)?
+    write_http_bytes(inout writer, " ")?
+    write_http_bytes(inout writer, version_s)?
+    write_http_bytes(inout writer, "\r\n")?
+
+    for i in 0usize..hcount {
+        write_http_bytes(inout writer, String.as_str(req.headers[i].name))?
+        write_http_bytes(inout writer, ": ")?
+        write_http_bytes(inout writer, String.as_str(req.headers[i].value))?
+        write_http_bytes(inout writer, "\r\n")?
+    }
+
+    if (!framing.is_chunked) and (!framing.has_content_length) and (Vec.len(req.body) > 0usize) {
+        let cl_line = String.fmt("Content-Length: {}\r\n", u64.from(Vec.len(req.body)))
+        write_http_bytes(inout writer, String.as_str(cl_line))?
+    }
+    write_http_bytes(inout writer, "\r\n")?
+
+    if framing.is_chunked {
+        write_chunked_body_to(inout writer, Vec.as_slice(req.body))?
+    } else if Vec.len(req.body) > 0usize {
+        write_http_bytes(inout writer, Vec.as_slice(req.body))?
+    }
+}
+
+// Validates and streams an HTTP/1.1 response directly into any std/io/stream.Write sink.
+pub fn write_response[W: stream.Write](inout writer: W, in resp: Response) needs Alloc fails HttpError {
+    let version_s = String.as_str(resp.version)
+    let reason_s = String.as_str(resp.reason)
+    validate_version(version_s, true)?
+    if (resp.status < 100u16) or (resp.status > 599u16) {
+        fail HttpError.InvalidStatusLine
+    }
+    validate_reason(reason_s)?
+
+    let hcount = Vec.len(resp.headers)
+    if hcount > MAX_HEADERS {
+        fail HttpError.TooManyHeaders
+    }
+    for i in 0usize..hcount {
+        validate_header_name(String.as_str(resp.headers[i].name))?
+        validate_header_value(String.as_str(resp.headers[i].value))?
+    }
+    let framing = inspect_framing(in resp.headers)?
+    let no_body_status = (resp.status < 200u16) or (resp.status == 204u16) or (resp.status == 304u16)
+    if no_body_status {
+        if framing.is_chunked or (Vec.len(resp.body) > 0usize) or (framing.has_content_length and (framing.content_length != 0u64)) {
+            fail HttpError.InvalidHeader
+        }
+    } else if framing.has_content_length and (framing.content_length != u64.from(Vec.len(resp.body))) {
+        fail HttpError.InvalidHeader
+    }
+
+    let status_line = String.fmt("{} {} {}\r\n", version_s, u64.from(resp.status), reason_s)
+    write_http_bytes(inout writer, String.as_str(status_line))?
+
+    for i in 0usize..hcount {
+        write_http_bytes(inout writer, String.as_str(resp.headers[i].name))?
+        write_http_bytes(inout writer, ": ")?
+        write_http_bytes(inout writer, String.as_str(resp.headers[i].value))?
+        write_http_bytes(inout writer, "\r\n")?
+    }
+
+    if (!no_body_status) and (!framing.is_chunked) and (!framing.has_content_length) {
+        let cl_line = String.fmt("Content-Length: {}\r\n", u64.from(Vec.len(resp.body)))
+        write_http_bytes(inout writer, String.as_str(cl_line))?
+    }
+    write_http_bytes(inout writer, "\r\n")?
+
+    if framing.is_chunked {
+        write_chunked_body_to(inout writer, Vec.as_slice(resp.body))?
+    } else if Vec.len(resp.body) > 0usize {
+        write_http_bytes(inout writer, Vec.as_slice(resp.body))?
+    }
+}
+
 fn empty_request() -> Request {
     Request.{
         method: String.new(),
@@ -1985,4 +2794,316 @@ test "http router literal and regex dispatch captures priority 404 errors and re
         }
         .None => assert(false),
     }
+}
+
+@flat
+struct FailingHttpWriter {
+    fail_err: stream.IoError,
+}
+
+impl stream.Write for FailingHttpWriter {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        let _ = Slice.len(src)
+        fail self.fail_err
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {
+        fail self.fail_err
+    }
+}
+
+fn assert_str_eq_http(s: String, expected: Str) {
+    assert(String.as_str(s) == expected)
+}
+
+fn verify_http_helpers_allocs() needs Alloc {
+    let dt = parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT") catch |_| {
+        assert(false)
+        civil.DateTime.default()
+    }
+    let dt_s = format_http_date(in dt)
+    assert(String.as_str(dt_s) == "Sun, 06 Nov 1994 08:49:37 GMT")
+
+    let pairs = parse_cookie_header("session=abc123; theme=dark")
+    assert(Vec.len(pairs) == 2usize)
+
+    var ck = Cookie.new("session", "abc123")
+    Cookie.set_path(inout ck, "/")
+    ck.max_age = Option.[i64].Some(3600i64)
+    ck.secure = true
+    ck.http_only = true
+    ck.same_site = Option.[SameSite].Some(SameSite.Lax)
+    let set_ck = format_set_cookie(in ck) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(set_ck) == "session=abc123; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=Lax")
+
+    let ranges = parse_range_header("bytes=0-499, -100, 900-") catch |_| {
+        assert(false)
+        Vec.[ByteRange].new()
+    }
+    assert(Vec.len(ranges) == 3usize)
+
+    var req = empty_request()
+    req.method = String.from_str("POST")
+    req.target = String.from_str("/stream")
+    req.version = String.from_str("HTTP/1.1")
+    set_header(inout req.headers, "Host", "example.com") catch |_| { assert(false) }
+    Vec.extend_from_slice(inout req.body, "payload-123")
+    let req_fmt = Request.format(in req) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    var req_cur = stream.Cursor.new()
+    write_request(inout req_cur, in req) catch |_| { assert(false) }
+    assert(stream.Cursor.as_slice(in req_cur) == Vec.as_slice(req_fmt))
+
+    // Exercise error-path unwinds under TestingAllocator.
+    let _ = parse_range_header("bytes= 0-10") catch |_| { Vec.[ByteRange].new() }
+    let bad_ck = Cookie.new("bad\r\nname", "v")
+    let _ = format_set_cookie(in bad_ck) catch |_| { String.new() }
+    var fhw = FailingHttpWriter.{ fail_err: stream.IoError.BrokenPipe }
+    write_request(inout fhw, in req) catch |_| {}
+}
+
+test "http imf fixdate cookies range headers and streaming writer parity" {
+    // RFC 9110 IMF-fixdate round-trip including non-UTC offset conversion to GMT.
+    let parsed_dt = parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT") catch |_| {
+        assert(false)
+        civil.DateTime.default()
+    }
+    assert((parsed_dt.date.year == 1994) and (parsed_dt.date.month == 11u8) and (parsed_dt.date.day == 6u8))
+    assert((parsed_dt.time.hour == 8u8) and (parsed_dt.time.minute == 49u8) and (parsed_dt.time.second == 37u8))
+    assert_str_eq_http(format_http_date(in parsed_dt), "Sun, 06 Nov 1994 08:49:37 GMT")
+
+    let shifted_dt = civil.DateTime.with_offset_secs(parsed_dt, 7200) catch |_| {
+        assert(false)
+        civil.DateTime.default()
+    }
+    assert_str_eq_http(format_http_date(in shifted_dt), "Sun, 06 Nov 1994 08:49:37 GMT")
+
+    // Wrong weekday (Mon instead of Sun for 1994-11-06), invalid calendar date, and bad timezone must fail.
+    let bad_dates: [Str; 7] = [
+        "Mon, 06 Nov 1994 08:49:37 GMT",
+        "Sun, 06 Nov 1994 08:49:37 UTC",
+        "sun, 06 Nov 1994 08:49:37 GMT",
+        "Sat, 29 Feb 2025 00:00:00 GMT",
+        "Sun, 06 Nov 1994 24:00:00 GMT",
+        "Sun, 6 Nov 1994 08:49:37 GMT",
+        "",
+    ]
+    for i in 0usize..7usize {
+        var saw_bad_date = false
+        let _ = parse_http_date(bad_dates[i]) catch |e| {
+            saw_bad_date = HttpError.eq(in e, in HttpError.InvalidDate)
+            civil.DateTime.default()
+        }
+        assert(saw_bad_date)
+    }
+
+    // RFC 6265 Cookie header parsing skips invalid names/CTL values and enforces MAX_COOKIES.
+    let c_pairs = parse_cookie_header("a=1; bad name=9; b=hello=world; ; empty=; inj=bad\r\nval; valid_3=ok")
+    assert(Vec.len(c_pairs) == 4usize)
+    assert((String.as_str(c_pairs[0usize].name) == "a") and (String.as_str(c_pairs[0usize].value) == "1"))
+    assert((String.as_str(c_pairs[1usize].name) == "b") and (String.as_str(c_pairs[1usize].value) == "hello=world"))
+    assert((String.as_str(c_pairs[2usize].name) == "empty") and (String.as_str(c_pairs[2usize].value) == ""))
+    assert((String.as_str(c_pairs[3usize].name) == "valid_3") and (String.as_str(c_pairs[3usize].value) == "ok"))
+
+    var many_cookies = String.with_capacity(1024usize)
+    for i in 0usize..(MAX_COOKIES + 10usize) {
+        if i > 0usize {
+            String.push_str(inout many_cookies, "; ")
+        }
+        String.push_str(inout many_cookies, "k=v")
+    }
+    let capped_pairs = parse_cookie_header(String.as_str(many_cookies))
+    assert(Vec.len(capped_pairs) == MAX_COOKIES)
+
+    var ck = Cookie.new("sid", "tok_42")
+    Cookie.set_path(inout ck, "/api")
+    Cookie.set_domain(inout ck, "example.com")
+    ck.max_age = Option.[i64].Some(-1i64)
+    ck.secure = true
+    ck.http_only = true
+    ck.same_site = Option.[SameSite].Some(SameSite.Strict)
+    let sc = format_set_cookie(in ck) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(sc) == "sid=tok_42; Path=/api; Domain=example.com; Max-Age=-1; Secure; HttpOnly; SameSite=Strict")
+
+    // Invalid cookie Domain attributes fail with InvalidCookie.
+    let bad_domains: [Str; 5] = [".", "..", "a..b", "example.com.", "bad/domain"]
+    for i in 0usize..5usize {
+        var bd_ck = Cookie.new("sid", "ok")
+        Cookie.set_domain(inout bd_ck, bad_domains[i])
+        var saw_bad_dom = false
+        let _ = format_set_cookie(in bd_ck) catch |e| {
+            saw_bad_dom = HttpError.eq(in e, in HttpError.InvalidCookie)
+            String.new()
+        }
+        assert(saw_bad_dom)
+    }
+
+    // Cookie header injection rejection in name, value, path, and domain.
+    let bad_name_ck = Cookie.new("sid\r\nX-Evil", "ok")
+    var saw_ck_inj1 = false
+    let _ = format_set_cookie(in bad_name_ck) catch |e| {
+        saw_ck_inj1 = HttpError.eq(in e, in HttpError.HeaderInjection)
+        String.new()
+    }
+    assert(saw_ck_inj1)
+
+    let bad_val_ck = Cookie.new("sid", "ok\r\nSet-Cookie: pwn=1")
+    var saw_ck_inj2 = false
+    let _ = format_set_cookie(in bad_val_ck) catch |e| {
+        saw_ck_inj2 = HttpError.eq(in e, in HttpError.HeaderInjection)
+        String.new()
+    }
+    assert(saw_ck_inj2)
+
+    var bad_path_ck = Cookie.new("sid", "ok")
+    Cookie.set_path(inout bad_path_ck, "/; Secure")
+    var saw_ck_semi = false
+    let _ = format_set_cookie(in bad_path_ck) catch |e| {
+        saw_ck_semi = HttpError.eq(in e, in HttpError.InvalidCookie)
+        String.new()
+    }
+    assert(saw_ck_semi)
+
+    // RFC 9110 Range header parsing and overflow-safe resolution.
+    let rs = parse_range_header("bytes=0-499, 500-999, -200, 800-") catch |_| {
+        assert(false)
+        Vec.[ByteRange].new()
+    }
+    assert(Vec.len(rs) == 4usize)
+    assert(ByteRange.eq(in rs[0usize], in ByteRange.StartEnd(0u64, 499u64)))
+    assert(ByteRange.eq(in rs[1usize], in ByteRange.StartEnd(500u64, 999u64)))
+    assert(ByteRange.eq(in rs[2usize], in ByteRange.Suffix(200u64)))
+    assert(ByteRange.eq(in rs[3usize], in ByteRange.FromStart(800u64)))
+
+    match resolve_byte_range(rs[0usize], 1000u64) {
+        .Some((s, e)) => assert((s == 0u64) and (e == 499u64)),
+        .None => assert(false),
+    }
+    match resolve_byte_range(rs[1usize], 750u64) {
+        .Some((s, e)) => assert((s == 500u64) and (e == 749u64)),
+        .None => assert(false),
+    }
+    match resolve_byte_range(rs[2usize], 1000u64) {
+        .Some((s, e)) => assert((s == 800u64) and (e == 999u64)),
+        .None => assert(false),
+    }
+    match resolve_byte_range(ByteRange.Suffix(5000u64), 100u64) {
+        .Some((s, e)) => assert((s == 0u64) and (e == 99u64)),
+        .None => assert(false),
+    }
+    match resolve_byte_range(ByteRange.Suffix(0u64), 100u64) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match resolve_byte_range(ByteRange.StartEnd(0u64, 10u64), 0u64) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match resolve_byte_range(ByteRange.FromStart(100u64), 100u64) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    let bad_ranges: [Str; 10] = [
+        "",
+        "items=0-10",
+        "bytes=",
+        "bytes= 0-10",
+        "bytes=\t0-10",
+        "bytes=-",
+        "bytes=10-5",
+        "bytes=0-10,",
+        "bytes=abc-def",
+        "bytes=0-999999999999999999999",
+    ]
+    for i in 0usize..10usize {
+        var saw_bad_r = false
+        let _ = parse_range_header(bad_ranges[i]) catch |e| {
+            saw_bad_r = HttpError.eq(in e, in HttpError.InvalidRange)
+            Vec.[ByteRange].new()
+        }
+        assert(saw_bad_r)
+    }
+
+    // Streaming write_request and write_response match format byte-for-byte (plain + chunked).
+    var sreq = empty_request()
+    sreq.method = String.from_str("PUT")
+    sreq.target = String.from_str("/upload")
+    sreq.version = String.from_str("HTTP/1.1")
+    set_header(inout sreq.headers, "Host", "localhost") catch |_| { assert(false) }
+    set_header(inout sreq.headers, "Transfer-Encoding", "chunked") catch |_| { assert(false) }
+    Vec.extend_from_slice(inout sreq.body, "chunked-request-data")
+    let fmt_req = Request.format(in sreq) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    var cur_req = stream.Cursor.new()
+    write_request(inout cur_req, in sreq) catch |_| { assert(false) }
+    assert(stream.Cursor.as_slice(in cur_req) == Vec.as_slice(fmt_req))
+
+    var sresp = empty_response()
+    sresp.version = String.from_str("HTTP/1.1")
+    sresp.status = 200u16
+    sresp.reason = String.from_str("OK")
+    set_header(inout sresp.headers, "Content-Type", "text/plain") catch |_| { assert(false) }
+    Vec.extend_from_slice(inout sresp.body, "streamed-response-body")
+    let fmt_resp = Response.format(in sresp) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    var cur_resp = stream.Cursor.new()
+    write_response(inout cur_resp, in sresp) catch |_| { assert(false) }
+    assert(stream.Cursor.as_slice(in cur_resp) == Vec.as_slice(fmt_resp))
+
+    var sresp_ch = empty_response()
+    sresp_ch.version = String.from_str("HTTP/1.1")
+    sresp_ch.status = 200u16
+    sresp_ch.reason = String.from_str("OK")
+    set_header(inout sresp_ch.headers, "Transfer-Encoding", "chunked") catch |_| { assert(false) }
+    Vec.extend_from_slice(inout sresp_ch.body, "chunked-resp")
+    let fmt_resp_ch = Response.format(in sresp_ch) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    var cur_resp_ch = stream.Cursor.new()
+    write_response(inout cur_resp_ch, in sresp_ch) catch |_| { assert(false) }
+    assert(stream.Cursor.as_slice(in cur_resp_ch) == Vec.as_slice(fmt_resp_ch))
+
+    // Failing stream.Write sink propagates HttpError.Io for both write_request and write_response.
+    var fw_req = FailingHttpWriter.{ fail_err: stream.IoError.BrokenPipe }
+    var saw_req_io = false
+    write_request(inout fw_req, in sreq) catch |e| {
+        saw_req_io = HttpError.eq(in e, in HttpError.Io(stream.IoError.BrokenPipe))
+    }
+    assert(saw_req_io)
+
+    var fw_resp = FailingHttpWriter.{ fail_err: stream.IoError.WriteZero }
+    var saw_resp_io = false
+    write_response(inout fw_resp, in sresp) catch |e| {
+        saw_resp_io = HttpError.eq(in e, in HttpError.Io(stream.IoError.WriteZero))
+    }
+    assert(saw_resp_io)
+}
+
+test "http date cookie range and streaming helpers have zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(131072usize, 2048usize)
+    with Alloc = ta {
+        verify_http_helpers_allocs()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }
