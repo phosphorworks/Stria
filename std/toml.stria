@@ -6,8 +6,10 @@ module std/toml
 import std/algo as algo
 import std/collections/stable_vec as svec
 import std/fmt as fmt
-import std/json/doc as jdoc
-import std/json/format as jfmt
+import std/io/stream as stream
+import std/iter as iter
+import std/mem as mem
+import std/strconv as strconv
 import std/text/parse as tparse
 import std/text/utf8 as utf8
 import std/traits as traits
@@ -15,6 +17,7 @@ import std/traits as traits
 pub const TOML_NONE: u32 = 0xFFFFFFFFu32
 
 const MAX_DEPTH: usize = 128usize
+const READ_SCRATCH_SIZE: usize = 4096usize
 
 const TBL_IMPLICIT: u8 = 0u8
 const TBL_EXPLICIT: u8 = 1u8
@@ -42,6 +45,27 @@ pub enum TomlError {
     MaxDepthExceeded,
     CapacityExceeded,
     InvalidUtf8,
+}
+
+@flat
+pub enum TomlReadError {
+    Io(stream.IoError),
+    Parse(TomlError),
+    InputTooLarge,
+}
+
+// Returns a human-readable description for a streaming TOML read error.
+pub fn read_error_message(e: TomlReadError) -> Str {
+    match e {
+        .Io(_) => "stream I/O error while reading TOML input",
+        .Parse(_) => "TOML parse error",
+        .InputTooLarge => "TOML input exceeds max_bytes limit",
+    }
+}
+
+@flat
+struct ReadScratch4096 {
+    bytes: [u8; 4096],
 }
 
 @flat
@@ -317,7 +341,112 @@ fn table_insert_new(inout doc: TomlDoc, table_id: u32, key: Str, val_id: u32) ne
     }
 }
 
+fn quoted_basic_eq(inner: Str, target: Str) -> bool {
+    let n = Slice.len(inner)
+    let tlen = Slice.len(target)
+    var i: usize = 0usize
+    var j: usize = 0usize
+    loop {
+        if i >= n {
+            return j == tlen
+        }
+        let ch = inner[i]
+        if ch == '\\' {
+            i = i + 1usize
+            if i >= n {
+                return false
+            }
+            let esc = inner[i]
+            i = i + 1usize
+            if (esc == 'u') or (esc == 'U') {
+                let digits = if esc == 'u' { 4usize } else { 8usize }
+                var ok = true
+                let cp = parse_hex_n(inner, i, digits) catch |_| {
+                    ok = false
+                    0u32
+                }
+                if !ok {
+                    return false
+                }
+                i = i + digits
+                if ((cp >= 0xD800u32) and (cp <= 0xDFFFu32)) or (cp > 0x10FFFFu32) {
+                    return false
+                }
+                var scratch = Utf8Scratch4.{ ..zeroed }
+                var ms = Slice.as_mut(inout scratch.bytes)
+                let w = utf8.encode_char(cp, inout ms)
+                if (w == 0usize) or ((j + w) > tlen) {
+                    return false
+                }
+                for k in 0usize..w {
+                    if target[j + k] != scratch.bytes[k] {
+                        return false
+                    }
+                }
+                j = j + w
+            } else {
+                var decoded: u8 = 0u8
+                if esc == 'b' {
+                    decoded = 0x08u8
+                } else if esc == 't' {
+                    decoded = '\t'
+                } else if esc == 'n' {
+                    decoded = '\n'
+                } else if esc == 'f' {
+                    decoded = 0x0Cu8
+                } else if esc == 'r' {
+                    decoded = '\r'
+                } else if esc == '"' {
+                    decoded = '"'
+                } else if esc == '\\' {
+                    decoded = '\\'
+                } else {
+                    return false
+                }
+                if (j >= tlen) or (target[j] != decoded) {
+                    return false
+                }
+                j = j + 1usize
+            }
+        } else {
+            if (j >= tlen) or (target[j] != ch) {
+                return false
+            }
+            i = i + 1usize
+            j = j + 1usize
+        }
+    }
+}
+
+fn get_key_quoted_basic(in doc: TomlDoc, table_id: u32, inner: Str) -> Option[u32] {
+    let node = match svec.StableVec.get(in doc.nodes, usize.from(table_id)) {
+        .Some(n) => n,
+        .None => {
+            return Option.[u32].None
+        }
+    }
+    if node.kind != ValKind.Table {
+        return Option.[u32].None
+    }
+    var cur = node.head
+    loop {
+        if cur == TOML_NONE {
+            return Option.[u32].None
+        }
+        let entry = table_entry_at(doc, cur)
+        if quoted_basic_eq(inner, entry_key_slice(doc, entry)) {
+            return Option.[u32].Some(entry.val)
+        }
+        cur = entry.next
+    }
+}
+
 impl TomlDoc {
+    // Creates a new empty TOML document with an empty root table.
+    pub fn new() -> TomlDoc needs Alloc {
+        doc_new()
+    }
+
     // Returns the root table node identifier of doc.
     pub fn root(in doc: TomlDoc) -> u32 {
         doc.root
@@ -326,6 +455,95 @@ impl TomlDoc {
     // Returns the ValKind of node id.
     pub fn kind(in doc: TomlDoc, id: u32) -> ValKind {
         node_at(doc, id).kind
+    }
+
+    // Appends a TOML boolean node and returns its node identifier.
+    pub fn add_bool(inout doc: TomlDoc, v: bool) -> u32 needs Alloc fails TomlError {
+        add_bool(inout doc, v)?
+    }
+
+    // Appends a TOML signed 64-bit integer node and returns its node identifier.
+    pub fn add_i64(inout doc: TomlDoc, v: i64) -> u32 needs Alloc fails TomlError {
+        add_int(inout doc, v)?
+    }
+
+    // Appends a TOML 64-bit float node and returns its node identifier.
+    pub fn add_f64(inout doc: TomlDoc, v: f64) -> u32 needs Alloc fails TomlError {
+        add_float(inout doc, v)?
+    }
+
+    // Appends a TOML UTF-8 string node and returns its node identifier.
+    pub fn add_string(inout doc: TomlDoc, s: Str) -> u32 needs Alloc fails TomlError {
+        add_string(inout doc, s)?
+    }
+
+    // Appends an empty TOML array node and returns its node identifier.
+    pub fn add_array(inout doc: TomlDoc) -> u32 needs Alloc fails TomlError {
+        add_array(inout doc, false)?
+    }
+
+    // Appends an empty TOML table node and returns its node identifier.
+    pub fn add_table(inout doc: TomlDoc) -> u32 needs Alloc fails TomlError {
+        add_table(inout doc, TBL_EXPLICIT)?
+    }
+
+    // Appends elem_id to array node arr_id, validating both nodes and rejecting direct self-cycles.
+    pub fn array_push(inout doc: TomlDoc, arr_id: u32, elem_id: u32) needs Alloc fails TomlError {
+        if elem_id == arr_id {
+            fail TomlError.UnexpectedToken
+        }
+        let node = match svec.StableVec.get(in doc.nodes, usize.from(arr_id)) {
+            .Some(n) => n,
+            .None => {
+                fail TomlError.UnexpectedToken
+            }
+        }
+        if node.kind != ValKind.Array {
+            fail TomlError.UnexpectedToken
+        }
+        match svec.StableVec.get(in doc.nodes, usize.from(elem_id)) {
+            .Some(_) => {},
+            .None => {
+                fail TomlError.UnexpectedToken
+            }
+        }
+        array_push(inout doc, arr_id, elem_id)?
+    }
+
+    // Sets key on table node table_id to val_id, validating both nodes and rejecting direct self-cycles.
+    pub fn table_set(inout doc: TomlDoc, table_id: u32, key: Str, val_id: u32) needs Alloc fails TomlError {
+        if val_id == table_id {
+            fail TomlError.UnexpectedToken
+        }
+        let node = match svec.StableVec.get(in doc.nodes, usize.from(table_id)) {
+            .Some(n) => n,
+            .None => {
+                fail TomlError.UnexpectedToken
+            }
+        }
+        if node.kind != ValKind.Table {
+            fail TomlError.UnexpectedToken
+        }
+        match svec.StableVec.get(in doc.nodes, usize.from(val_id)) {
+            .Some(_) => {},
+            .None => {
+                fail TomlError.UnexpectedToken
+            }
+        }
+        var cur = node.head
+        loop {
+            if cur == TOML_NONE {
+                break
+            }
+            let entry = table_entry_at(doc, cur)
+            if entry_key_slice(doc, entry) == key {
+                var es = svec.StableVec.elem_mut_slice(inout doc.table_entries, usize.from(cur))
+                es[0usize].val = val_id
+                return
+            }
+            cur = entry.next
+        }
+        table_insert_new(inout doc, table_id, key, val_id)?
     }
 
     // Looks up key in table node table_id and returns its value node identifier, or None.
@@ -352,24 +570,94 @@ impl TomlDoc {
         }
     }
 
-    // Looks up a dot-separated key path starting from the root table of doc.
+    // Looks up a dot-separated key path (including basic "..." and literal '...' quoted segments) from root.
     pub fn get_path(in doc: TomlDoc, path: Str) -> Option[u32] {
         let n = Slice.len(path)
         if (n == 0usize) or (doc.root == TOML_NONE) {
             return Option.[u32].None
         }
         var cur = doc.root
-        var start: usize = 0usize
+        var pos: usize = 0usize
         loop {
-            var end = start
-            loop {
-                if (end >= n) or (path[end] == '.') {
-                    break
-                }
-                end = end + 1usize
+            skip_ws(path, inout pos)
+            if pos >= n {
+                return Option.[u32].None
             }
-            let seg = Slice.sub(path, start, end)
-            match TomlDoc.get_key(doc, cur, seg) {
+            let ch = path[pos]
+            var next_opt = Option.[u32].None
+            if ch == '"' {
+                pos = pos + 1usize
+                let inner_start = pos
+                var closed = false
+                loop {
+                    if pos >= n {
+                        break
+                    }
+                    let b = path[pos]
+                    if (b == '\n') or (b == '\r') or is_bad_ctrl(b) {
+                        return Option.[u32].None
+                    }
+                    if b == '\\' {
+                        if (pos + 1usize) >= n {
+                            return Option.[u32].None
+                        }
+                        let esc_b = path[pos + 1usize]
+                        if (esc_b == '\n') or (esc_b == '\r') or is_bad_ctrl(esc_b) {
+                            return Option.[u32].None
+                        }
+                        pos = pos + 2usize
+                    } else if b == '"' {
+                        closed = true
+                        break
+                    } else {
+                        pos = pos + 1usize
+                    }
+                }
+                if !closed {
+                    return Option.[u32].None
+                }
+                let inner = Slice.sub(path, inner_start, pos)
+                pos = pos + 1usize
+                next_opt = get_key_quoted_basic(in doc, cur, inner)
+            } else if ch == '\'' {
+                pos = pos + 1usize
+                let inner_start = pos
+                var closed = false
+                loop {
+                    if pos >= n {
+                        break
+                    }
+                    let b = path[pos]
+                    if (b == '\n') or (b == '\r') or is_bad_ctrl(b) {
+                        return Option.[u32].None
+                    }
+                    if b == '\'' {
+                        closed = true
+                        break
+                    }
+                    pos = pos + 1usize
+                }
+                if !closed {
+                    return Option.[u32].None
+                }
+                let inner = Slice.sub(path, inner_start, pos)
+                pos = pos + 1usize
+                next_opt = TomlDoc.get_key(in doc, cur, inner)
+            } else {
+                let seg_start = pos
+                loop {
+                    if (pos >= n) or (!is_bare_key_char(path[pos])) {
+                        break
+                    }
+                    pos = pos + 1usize
+                }
+                if pos == seg_start {
+                    return Option.[u32].None
+                }
+                let seg = Slice.sub(path, seg_start, pos)
+                next_opt = TomlDoc.get_key(in doc, cur, seg)
+            }
+            match next_opt {
                 .Some(next_id) => {
                     cur = next_id
                 }
@@ -377,10 +665,49 @@ impl TomlDoc {
                     return Option.[u32].None
                 }
             }
-            if end >= n {
+            skip_ws(path, inout pos)
+            if pos >= n {
                 return Option.[u32].Some(cur)
             }
-            start = end + 1usize
+            if path[pos] != '.' {
+                return Option.[u32].None
+            }
+            pos = pos + 1usize
+            if pos >= n {
+                return Option.[u32].None
+            }
+        }
+    }
+
+    // Looks up path from root and borrows its String value, or None.
+    pub fn get_str_path(in doc: TomlDoc, path: Str) -> Option[Str] {
+        match TomlDoc.get_path(in doc, path) {
+            .Some(id) => TomlDoc.as_str(in doc, id),
+            .None => Option.[Str].None,
+        }
+    }
+
+    // Looks up path from root and returns its i64 value, or None.
+    pub fn get_i64_path(in doc: TomlDoc, path: Str) -> Option[i64] {
+        match TomlDoc.get_path(in doc, path) {
+            .Some(id) => TomlDoc.as_i64(in doc, id),
+            .None => Option.[i64].None,
+        }
+    }
+
+    // Looks up path from root and returns its f64 value, or None.
+    pub fn get_f64_path(in doc: TomlDoc, path: Str) -> Option[f64] {
+        match TomlDoc.get_path(in doc, path) {
+            .Some(id) => TomlDoc.as_f64(in doc, id),
+            .None => Option.[f64].None,
+        }
+    }
+
+    // Looks up path from root and returns its bool value, or None.
+    pub fn get_bool_path(in doc: TomlDoc, path: Str) -> Option[bool] {
+        match TomlDoc.get_path(in doc, path) {
+            .Some(id) => TomlDoc.as_bool(in doc, id),
+            .None => Option.[bool].None,
         }
     }
 
@@ -539,14 +866,216 @@ impl TomlDoc {
         parse_doc(src)?
     }
 
+    // Reads up to max_bytes from r and parses a TOML v1.0 document.
+    pub fn parse_reader[R: stream.Read](inout r: R, max_bytes: usize) -> TomlDoc needs Alloc fails TomlReadError {
+        parse_reader(inout r, max_bytes)?
+    }
+
     // Serializes doc into deterministic TOML v1.0 text with sorted keys.
     pub fn format(in doc: TomlDoc) -> String needs Alloc {
         var out = Vec.[u8].new()
         if doc.root != TOML_NONE {
-            format_table_body(doc, doc.root, "", inout out)
+            format_table_body(doc, doc.root, "", inout out, 0usize)
         }
         String.from_str(Vec.as_slice(out))
     }
+
+    // Streams doc into writer w as deterministic TOML v1.0 text with sorted keys.
+    pub fn write[W: stream.Write](in doc: TomlDoc, inout w: W) needs Alloc fails stream.IoError {
+        write_doc(inout w, in doc)?
+    }
+}
+
+// Top-level convenience wrappers for dotted-path lookup, parsing, formatting, streaming, and equality.
+
+// Parses a TOML v1.0 document into a chunked-pool TomlDoc.
+pub fn parse(src: Str) -> TomlDoc needs Alloc fails TomlError {
+    parse_doc(src)?
+}
+
+fn read_bounded_bytes[R: stream.Read](inout r: R, max_bytes: usize) -> Vec[u8] needs Alloc fails TomlReadError {
+    var buf = Vec.[u8].new()
+    var scratch = ReadScratch4096.{ ..zeroed }
+    loop {
+        let have = Vec.len(buf)
+        let at_limit = have >= max_bytes
+        let step = if at_limit {
+            1usize
+        } else {
+            let rem = max_bytes - have
+            if rem < READ_SCRATCH_SIZE { rem } else { READ_SCRATCH_SIZE }
+        }
+        var interrupted = false
+        var dst = Slice.sub(Slice.as_mut(inout scratch.bytes), 0usize, step)
+        let nr = R.read(inout r, inout dst) catch |e| {
+            match e {
+                .Interrupted => {
+                    interrupted = true
+                    0usize
+                }
+                _ => {
+                    fail TomlReadError.Io(e)
+                }
+            }
+        }
+        if interrupted {
+            continue
+        }
+        if nr == 0usize {
+            return move buf
+        }
+        if nr > step {
+            fail TomlReadError.Io(stream.IoError.InvalidData)
+        }
+        if at_limit {
+            fail TomlReadError.InputTooLarge
+        }
+        Vec.extend_from_slice(inout buf, Slice.sub(Slice.as_view(scratch.bytes), 0usize, nr))
+    }
+}
+
+// Reads up to max_bytes from r and parses a TOML v1.0 document.
+pub fn parse_reader[R: stream.Read](inout r: R, max_bytes: usize) -> TomlDoc needs Alloc fails TomlReadError {
+    let raw = read_bounded_bytes(inout r, max_bytes)?
+    parse_doc(Vec.as_slice(raw)) catch |e| {
+        fail TomlReadError.Parse(e)
+    }
+}
+
+// Looks up a dot-separated key path starting from the root table of doc.
+pub fn get_path(in doc: TomlDoc, path: Str) -> Option[u32] {
+    TomlDoc.get_path(in doc, path)
+}
+
+// Looks up a dot-separated key path and borrows its String value, or None.
+pub fn get_str_path(in doc: TomlDoc, path: Str) -> Option[Str] {
+    TomlDoc.get_str_path(in doc, path)
+}
+
+// Looks up a dot-separated key path and returns its i64 value, or None.
+pub fn get_i64_path(in doc: TomlDoc, path: Str) -> Option[i64] {
+    TomlDoc.get_i64_path(in doc, path)
+}
+
+// Looks up a dot-separated key path and returns its f64 value, or None.
+pub fn get_f64_path(in doc: TomlDoc, path: Str) -> Option[f64] {
+    TomlDoc.get_f64_path(in doc, path)
+}
+
+// Looks up a dot-separated key path and returns its bool value, or None.
+pub fn get_bool_path(in doc: TomlDoc, path: Str) -> Option[bool] {
+    TomlDoc.get_bool_path(in doc, path)
+}
+
+// Serializes doc into deterministic TOML v1.0 text with sorted keys.
+pub fn format_doc(in doc: TomlDoc) -> String needs Alloc {
+    TomlDoc.format(in doc)
+}
+
+// Streams doc into writer w as deterministic TOML v1.0 text with sorted keys.
+pub fn write_doc[W: stream.Write](inout w: W, in doc: TomlDoc) needs Alloc fails stream.IoError {
+    if doc.root != TOML_NONE {
+        var wrote_any = false
+        write_table_body(inout w, in doc, doc.root, "", inout wrote_any, 0usize)?
+    }
+}
+
+fn toml_floats_equal(a: f64, b: f64) -> bool {
+    if (a != a) and (b != b) {
+        let sign_a = (bitcast.[u64](a) >> 63u64) != 0u64
+        let sign_b = (bitcast.[u64](b) >> 63u64) != 0u64
+        return sign_a == sign_b
+    }
+    a == b
+}
+
+fn node_equals_depth(in a: TomlDoc, a_id: u32, in b: TomlDoc, b_id: u32, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false
+    }
+    let opt_a = svec.StableVec.get(in a.nodes, usize.from(a_id))
+    let opt_b = svec.StableVec.get(in b.nodes, usize.from(b_id))
+    let na = match opt_a {
+        .Some(n) => n,
+        .None => {
+            return match opt_b {
+                .Some(_) => false,
+                .None => true,
+            }
+        }
+    }
+    let nb = match opt_b {
+        .Some(n) => n,
+        .None => {
+            return false
+        }
+    }
+    if na.kind != nb.kind {
+        return false
+    }
+    match na.kind {
+        .Bool => na.bool_val == nb.bool_val,
+        .Int => na.int_val == nb.int_val,
+        .Float => toml_floats_equal(na.float_val, nb.float_val),
+        .String => {
+            let sa = Slice.sub(Vec.as_slice(a.strings), na.str_off, na.str_off + na.str_len)
+            let sb = Slice.sub(Vec.as_slice(b.strings), nb.str_off, nb.str_off + nb.str_len)
+            sa == sb
+        }
+        .Array => {
+            if na.count != nb.count {
+                return false
+            }
+            var ca = na.head
+            var cb = nb.head
+            loop {
+                if (ca == TOML_NONE) or (cb == TOML_NONE) {
+                    return (ca == TOML_NONE) and (cb == TOML_NONE)
+                }
+                let ia = array_item_at(in a, ca)
+                let ib = array_item_at(in b, cb)
+                if !node_equals_depth(in a, ia.val, in b, ib.val, depth + 1usize) {
+                    return false
+                }
+                ca = ia.next
+                cb = ib.next
+            }
+        }
+        .Table => {
+            if na.count != nb.count {
+                return false
+            }
+            var ca = na.head
+            loop {
+                if ca == TOML_NONE {
+                    return true
+                }
+                let ea = table_entry_at(in a, ca)
+                let key = entry_key_slice(in a, ea)
+                match TomlDoc.get_key(in b, b_id, key) {
+                    .Some(vb) => {
+                        if !node_equals_depth(in a, ea.val, in b, vb, depth + 1usize) {
+                            return false
+                        }
+                    }
+                    .None => {
+                        return false
+                    }
+                }
+                ca = ea.next
+            }
+        }
+    }
+}
+
+// Returns true when TOML nodes a_id in a and b_id in b are structurally equal.
+pub fn node_equals(in a: TomlDoc, a_id: u32, in b: TomlDoc, b_id: u32) -> bool {
+    node_equals_depth(in a, a_id, in b, b_id, 0usize)
+}
+
+// Returns true when two TOML documents are structurally equal.
+pub fn doc_equals(in a: TomlDoc, in b: TomlDoc) -> bool {
+    node_equals(in a, a.root, in b, b.root)
 }
 
 fn is_ws(b: u8) -> bool {
@@ -1566,16 +2095,7 @@ fn sorted_table_entries(in doc: TomlDoc, table_id: u32) -> Vec[u32] needs Alloc 
 }
 
 fn can_be_bare_key(s: Str) -> bool {
-    let n = Slice.len(s)
-    if n == 0usize {
-        return false
-    }
-    for i in 0usize..n {
-        if !is_bare_key_char(s[i]) {
-            return false
-        }
-    }
-    true
+    (Slice.len(s) > 0usize) and iter.all.[u8](s, |b| is_bare_key_char(b))
 }
 
 fn append_escaped_str(inout out: Vec[u8], s: Str) needs Alloc {
@@ -1643,19 +2163,10 @@ fn append_f64(inout out: Vec[u8], v: f64) needs Alloc {
         }
         return
     }
-    var tmp = jdoc.JsonDoc.new()
-    let nid = jdoc.JsonDoc.add_number(inout tmp, v)
-    jdoc.JsonDoc.set_root(inout tmp, nid)
-    let formatted = jfmt.to_string(tmp)
+    let formatted = strconv.format_f64_general(v)
     let fs = String.as_str(formatted)
     Vec.extend_from_slice(inout out, fs)
-    var has_marker = false
-    for i in 0usize..Slice.len(fs) {
-        if (fs[i] == '.') or (fs[i] == 'e') or (fs[i] == 'E') {
-            has_marker = true
-            break
-        }
-    }
+    let has_marker = iter.any.[u8](fs, |c| (c == '.') or (c == 'e') or (c == 'E'))
     if !has_marker {
         Vec.extend_from_slice(inout out, ".0")
     }
@@ -1680,7 +2191,10 @@ fn is_array_of_tables(in doc: TomlDoc, arr_id: u32) -> bool {
     true
 }
 
-fn format_inline_value(in doc: TomlDoc, id: u32, inout out: Vec[u8]) needs Alloc {
+fn format_inline_value(in doc: TomlDoc, id: u32, inout out: Vec[u8], depth: usize) needs Alloc {
+    if depth > MAX_DEPTH {
+        return
+    }
     let node = node_at(doc, id)
     match node.kind {
         .Bool => {
@@ -1709,7 +2223,7 @@ fn format_inline_value(in doc: TomlDoc, id: u32, inout out: Vec[u8]) needs Alloc
                 }
                 first = false
                 let item = array_item_at(doc, cur)
-                format_inline_value(doc, item.val, inout out)
+                format_inline_value(doc, item.val, inout out, depth + 1usize)
                 cur = item.next
             }
             Vec.push(inout out, ']')
@@ -1727,7 +2241,7 @@ fn format_inline_value(in doc: TomlDoc, id: u32, inout out: Vec[u8]) needs Alloc
                     let entry = table_entry_at(doc, entries[i])
                     append_toml_key(inout out, entry_key_slice(doc, entry))
                     Vec.extend_from_slice(inout out, " = ")
-                    format_inline_value(doc, entry.val, inout out)
+                    format_inline_value(doc, entry.val, inout out, depth + 1usize)
                 }
                 Vec.push(inout out, ' ')
             }
@@ -1746,7 +2260,10 @@ fn build_child_path(prefix: Str, key: Str) -> Vec[u8] needs Alloc {
     move path
 }
 
-fn format_table_body(in doc: TomlDoc, table_id: u32, prefix: Str, inout out: Vec[u8]) needs Alloc {
+fn format_table_body(in doc: TomlDoc, table_id: u32, prefix: Str, inout out: Vec[u8], depth: usize) needs Alloc {
+    if depth > MAX_DEPTH {
+        return
+    }
     let entries = sorted_table_entries(doc, table_id)
     let count = Vec.len(entries)
 
@@ -1758,7 +2275,7 @@ fn format_table_body(in doc: TomlDoc, table_id: u32, prefix: Str, inout out: Vec
         if !is_sub {
             append_toml_key(inout out, entry_key_slice(doc, entry))
             Vec.extend_from_slice(inout out, " = ")
-            format_inline_value(doc, entry.val, inout out)
+            format_inline_value(doc, entry.val, inout out, depth + 1usize)
             Vec.push(inout out, '\n')
         }
     }
@@ -1776,7 +2293,7 @@ fn format_table_body(in doc: TomlDoc, table_id: u32, prefix: Str, inout out: Vec
             Vec.push(inout out, '[')
             Vec.extend_from_slice(inout out, Vec.as_slice(child_path))
             Vec.extend_from_slice(inout out, "]\n")
-            format_table_body(doc, entry.val, Vec.as_slice(child_path), inout out)
+            format_table_body(doc, entry.val, Vec.as_slice(child_path), inout out, depth + 1usize)
         } else if is_array_of_tables(doc, entry.val) {
             let child_path = build_child_path(prefix, key_str)
             var cur = val_node.head
@@ -1791,11 +2308,230 @@ fn format_table_body(in doc: TomlDoc, table_id: u32, prefix: Str, inout out: Vec
                 Vec.extend_from_slice(inout out, "[[")
                 Vec.extend_from_slice(inout out, Vec.as_slice(child_path))
                 Vec.extend_from_slice(inout out, "]]\n")
-                format_table_body(doc, item.val, Vec.as_slice(child_path), inout out)
+                format_table_body(doc, item.val, Vec.as_slice(child_path), inout out, depth + 1usize)
                 cur = item.next
             }
         }
     }
+}
+
+fn write_escaped_str[W: stream.Write](inout w: W, s: Str) needs Alloc fails stream.IoError {
+    let hex: Str = "0123456789abcdef"
+    stream.write_str(inout w, "\"")?
+    let n = Slice.len(s)
+    var run_start: usize = 0usize
+    for i in 0usize..n {
+        let ch = s[i]
+        let needs_esc = (ch == '"') or (ch == '\\') or (ch < 0x20u8) or (ch == 0x7Fu8)
+        if needs_esc {
+            if i > run_start {
+                stream.write_all(inout w, Slice.sub(s, run_start, i))?
+            }
+            if ch == '"' {
+                stream.write_str(inout w, "\\\"")?
+            } else if ch == '\\' {
+                stream.write_str(inout w, "\\\\")?
+            } else if ch == 0x08u8 {
+                stream.write_str(inout w, "\\b")?
+            } else if ch == 0x0Cu8 {
+                stream.write_str(inout w, "\\f")?
+            } else if ch == '\n' {
+                stream.write_str(inout w, "\\n")?
+            } else if ch == '\r' {
+                stream.write_str(inout w, "\\r")?
+            } else if ch == '\t' {
+                stream.write_str(inout w, "\\t")?
+            } else {
+                var esc: [u8; 6] = [
+                    '\\',
+                    'u',
+                    '0',
+                    '0',
+                    hex[usize.from(ch >> 4u8)],
+                    hex[usize.from(ch & 0x0Fu8)],
+                ]
+                stream.write_all(inout w, Slice.as_view(esc))?
+            }
+            run_start = i + 1usize
+        }
+    }
+    if run_start < n {
+        stream.write_all(inout w, Slice.sub(s, run_start, n))?
+    }
+    stream.write_str(inout w, "\"")?
+}
+
+fn write_toml_key[W: stream.Write](inout w: W, key: Str) needs Alloc fails stream.IoError {
+    if can_be_bare_key(key) {
+        stream.write_all(inout w, key)?
+    } else {
+        write_escaped_str(inout w, key)?
+    }
+}
+
+fn write_i64[W: stream.Write](inout w: W, v: i64) needs Alloc fails stream.IoError {
+    var scratch = NumScratch32.{ ..zeroed }
+    var ms = Slice.as_mut(inout scratch.bytes)
+    let written = fmt.format_i64(v, inout ms)
+    stream.write_all(inout w, Slice.sub(Slice.as_view(scratch.bytes), 0usize, written))?
+}
+
+fn write_f64[W: stream.Write](inout w: W, v: f64) needs Alloc fails stream.IoError {
+    let bits = bitcast.[u64](v)
+    let neg = (bits >> 63u64) != 0u64
+    let exp = (bits >> 52u64) & 0x7FFu64
+    let frac = bits & 0x000FFFFFFFFFFFFFu64
+    if exp == 0x7FFu64 {
+        if frac != 0u64 {
+            if neg {
+                stream.write_str(inout w, "-nan")?
+            } else {
+                stream.write_str(inout w, "nan")?
+            }
+        } else if neg {
+            stream.write_str(inout w, "-inf")?
+        } else {
+            stream.write_str(inout w, "inf")?
+        }
+        return
+    }
+    let formatted = strconv.format_f64_general(v)
+    let fs = String.as_str(formatted)
+    stream.write_all(inout w, fs)?
+    if !iter.any.[u8](fs, |c| (c == '.') or (c == 'e') or (c == 'E')) {
+        stream.write_str(inout w, ".0")?
+    }
+}
+
+fn write_inline_value[W: stream.Write](
+    inout w: W,
+    in doc: TomlDoc,
+    id: u32,
+    depth: usize,
+) needs Alloc fails stream.IoError {
+    if depth > MAX_DEPTH {
+        fail stream.IoError.InvalidData
+    }
+    let node = node_at(in doc, id)
+    match node.kind {
+        .Bool => {
+            if node.bool_val {
+                stream.write_str(inout w, "true")?
+            } else {
+                stream.write_str(inout w, "false")?
+            }
+        }
+        .Int => write_i64(inout w, node.int_val)?,
+        .Float => write_f64(inout w, node.float_val)?,
+        .String => {
+            let s = Slice.sub(Vec.as_slice(doc.strings), node.str_off, node.str_off + node.str_len)
+            write_escaped_str(inout w, s)?
+        }
+        .Array => {
+            stream.write_str(inout w, "[")?
+            var cur = node.head
+            var first = true
+            loop {
+                if cur == TOML_NONE {
+                    break
+                }
+                if !first {
+                    stream.write_str(inout w, ", ")?
+                }
+                first = false
+                let item = array_item_at(in doc, cur)
+                write_inline_value(inout w, in doc, item.val, depth + 1usize)?
+                cur = item.next
+            }
+            stream.write_str(inout w, "]")?
+        }
+        .Table => {
+            stream.write_str(inout w, "{")?
+            let entries = sorted_table_entries(in doc, id)
+            let count = Vec.len(entries)
+            if count > 0usize {
+                stream.write_str(inout w, " ")?
+                var first = true
+                iter.try_for_each(Vec.as_slice(entries), |in eid| needs Alloc fails stream.IoError {
+                    if !first {
+                        stream.write_str(inout w, ", ")?
+                    }
+                    first = false
+                    let entry = table_entry_at(in doc, eid)
+                    write_toml_key(inout w, entry_key_slice(in doc, entry))?
+                    stream.write_str(inout w, " = ")?
+                    write_inline_value(inout w, in doc, entry.val, depth + 1usize)?
+                })?
+                stream.write_str(inout w, " ")?
+            }
+            stream.write_str(inout w, "}")?
+        }
+    }
+}
+
+fn write_table_body[W: stream.Write](
+    inout w: W,
+    in doc: TomlDoc,
+    table_id: u32,
+    prefix: Str,
+    inout wrote_any: bool,
+    depth: usize,
+) needs Alloc fails stream.IoError {
+    if depth > MAX_DEPTH {
+        fail stream.IoError.InvalidData
+    }
+    let entries = sorted_table_entries(in doc, table_id)
+    let entry_slice = Vec.as_slice(entries)
+
+    // Emit direct scalar and non-table-array entries first.
+    iter.try_for_each(entry_slice, |in eid| needs Alloc fails stream.IoError {
+        let entry = table_entry_at(in doc, eid)
+        let val_node = node_at(in doc, entry.val)
+        let is_sub = (val_node.kind == ValKind.Table) or is_array_of_tables(in doc, entry.val)
+        if !is_sub {
+            write_toml_key(inout w, entry_key_slice(in doc, entry))?
+            stream.write_str(inout w, " = ")?
+            write_inline_value(inout w, in doc, entry.val, depth + 1usize)?
+            stream.write_str(inout w, "\n")?
+            wrote_any = true
+        }
+    })?
+
+    // Emit child tables and arrays of tables in sorted key order.
+    iter.try_for_each(entry_slice, |in eid| needs Alloc fails stream.IoError {
+        let entry = table_entry_at(in doc, eid)
+        let val_node = node_at(in doc, entry.val)
+        let key_str = entry_key_slice(in doc, entry)
+        if val_node.kind == ValKind.Table {
+            let child_path = build_child_path(prefix, key_str)
+            if wrote_any {
+                stream.write_str(inout w, "\n")?
+            }
+            stream.write_str(inout w, "[")?
+            stream.write_all(inout w, Vec.as_slice(child_path))?
+            stream.write_str(inout w, "]\n")?
+            wrote_any = true
+            write_table_body(inout w, in doc, entry.val, Vec.as_slice(child_path), inout wrote_any, depth + 1usize)?
+        } else if is_array_of_tables(in doc, entry.val) {
+            let child_path = build_child_path(prefix, key_str)
+            var cur = val_node.head
+            loop {
+                if cur == TOML_NONE {
+                    break
+                }
+                let item = array_item_at(in doc, cur)
+                if wrote_any {
+                    stream.write_str(inout w, "\n")?
+                }
+                stream.write_str(inout w, "[[")?
+                stream.write_all(inout w, Vec.as_slice(child_path))?
+                stream.write_str(inout w, "]]\n")?
+                wrote_any = true
+                write_table_body(inout w, in doc, item.val, Vec.as_slice(child_path), inout wrote_any, depth + 1usize)?
+                cur = item.next
+            }
+        }
+    })?
 }
 
 test "toml parse covers tables dotted keys aot inline tables strings numbers and round-trip" {
@@ -2127,4 +2863,387 @@ test "toml stable vec multi-chunk growth keeps chunk capacities fixed" {
         },
         .None => assert(false),
     }
+}
+
+// Reader that emits endless comment bytes to verify parse_reader caps memory at max_bytes.
+@flat
+struct EndlessTomlReader {
+    emitted: usize,
+}
+
+impl stream.Read for EndlessTomlReader {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        let n = Slice.len(dst)
+        for i in 0usize..n {
+            dst[i] = '#'
+        }
+        self.emitted = self.emitted + n
+        n
+    }
+}
+
+// Reader that emits one Interrupted before streaming bytes from a Cursor.
+struct FlakyTomlReader {
+    inner: stream.Cursor,
+    interrupted_once: bool,
+}
+
+impl stream.Read for FlakyTomlReader {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        if !self.interrupted_once {
+            self.interrupted_once = true
+            fail stream.IoError.Interrupted
+        }
+        stream.Cursor.read(inout self.inner, inout dst)?
+    }
+}
+
+// Reader that over-reports bytes read beyond dst length to exercise invalid count protection.
+@flat
+struct OverReportingTomlReader {
+    tag: u8,
+}
+
+impl stream.Read for OverReportingTomlReader {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        let _ = self.tag
+        Slice.len(dst) + 1usize
+    }
+}
+
+test "toml typed dotted paths quoted keys builder streaming write_doc parse_reader and leak check" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 2048usize)
+    with Alloc = ta {
+        // Build a rich TOML document programmatically with builder methods.
+        var built = TomlDoc.new()
+        let root = TomlDoc.root(in built)
+        let s_esc = TomlDoc.add_string(inout built, "line1\n\t\"quote\"\\path\x08\x0C\r\x01") catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let n_int = TomlDoc.add_i64(inout built, -42i64) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let n_whole = TomlDoc.add_f64(inout built, 7.0) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let n_neg0 = TomlDoc.add_f64(inout built, bitcast.[f64](0x8000000000000000u64)) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let n_inf = TomlDoc.add_f64(inout built, bitcast.[f64](0x7FF0000000000000u64)) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let n_ninf = TomlDoc.add_f64(inout built, bitcast.[f64](0xFFF0000000000000u64)) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let n_nan = TomlDoc.add_f64(inout built, bitcast.[f64](0x7FF8000000000000u64)) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let n_bool = TomlDoc.add_bool(inout built, true) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let _ = (TomlDoc.table_set(inout built, root, "msg", s_esc) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, root, "count", n_int) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, root, "whole", n_whole) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, root, "neg_zero", n_neg0) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, root, "pos_inf", n_inf) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, root, "neg_inf", n_ninf) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, root, "not_a_num", n_nan) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, root, "enabled", n_bool) catch |_| assert(false))
+
+        // Nested table with non-bare keys (dots, spaces, quotes, Unicode, empty key), empty table, and empty array.
+        let sub = TomlDoc.add_table(inout built) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let s_host = TomlDoc.add_string(inout built, "db.internal") catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let s_dot = TomlDoc.add_string(inout built, "dotted-val") catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let s_q = TomlDoc.add_string(inout built, "quoted-val") catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let s_empty = TomlDoc.add_string(inout built, "empty-key-val") catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let s_cafe = TomlDoc.add_string(inout built, "espresso") catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let empty_tbl = TomlDoc.add_table(inout built) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let empty_arr = TomlDoc.add_array(inout built) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let _ = (TomlDoc.table_set(inout built, sub, "host name", s_host) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, sub, "a.b", s_dot) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, sub, "say \"hi\"", s_q) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, sub, "", s_empty) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, sub, "caf\xC3\xA9", s_cafe) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, sub, "empty_tbl", empty_tbl) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, sub, "empty_arr", empty_arr) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, root, "service", sub) catch |_| assert(false))
+
+        // Top-level quoted dotted table key for testing "\"a.b\".c" and "'a.b'.c".
+        let dotted_tbl = TomlDoc.add_table(inout built) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let dotted_c = TomlDoc.add_i64(inout built, 99i64) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let _ = (TomlDoc.table_set(inout built, dotted_tbl, "c", dotted_c) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, root, "a.b", dotted_tbl) catch |_| assert(false))
+
+        // Array of tables plus an inline table inside a nested array of arrays.
+        let aot = TomlDoc.add_array(inout built) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let item0 = TomlDoc.add_table(inout built) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let item1 = TomlDoc.add_table(inout built) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let i0_name = TomlDoc.add_string(inout built, "one") catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let i1_name = TomlDoc.add_string(inout built, "two") catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let _ = (TomlDoc.table_set(inout built, item0, "name", i0_name) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, item1, "name", i1_name) catch |_| assert(false))
+        let _ = (TomlDoc.array_push(inout built, aot, item0) catch |_| assert(false))
+        let _ = (TomlDoc.array_push(inout built, aot, item1) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, root, "workers", aot) catch |_| assert(false))
+
+        let outer_arr = TomlDoc.add_array(inout built) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let inner_arr = TomlDoc.add_array(inout built) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let inline_t = TomlDoc.add_table(inout built) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let inline_k = TomlDoc.add_i64(inout built, 5i64) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let _ = (TomlDoc.table_set(inout built, inline_t, "k", inline_k) catch |_| assert(false))
+        let _ = (TomlDoc.array_push(inout built, inner_arr, inline_t) catch |_| assert(false))
+        let _ = (TomlDoc.array_push(inout built, outer_arr, inner_arr) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, root, "matrix", outer_arr) catch |_| assert(false))
+
+        // Builder rejects TOML_NONE, out-of-range node IDs, and direct self-cycles.
+        var bad_push_none = false
+        let _ = (TomlDoc.array_push(inout built, outer_arr, TOML_NONE) catch |_| { bad_push_none = true })
+        assert(bad_push_none)
+        var bad_push_oob = false
+        let _ = (TomlDoc.array_push(inout built, outer_arr, 999999u32) catch |_| { bad_push_oob = true })
+        assert(bad_push_oob)
+        var bad_push_self = false
+        let _ = (TomlDoc.array_push(inout built, outer_arr, outer_arr) catch |_| { bad_push_self = true })
+        assert(bad_push_self)
+
+        var bad_set_none = false
+        let _ = (TomlDoc.table_set(inout built, root, "x", TOML_NONE) catch |_| { bad_set_none = true })
+        assert(bad_set_none)
+        var bad_set_oob = false
+        let _ = (TomlDoc.table_set(inout built, root, "x", 999999u32) catch |_| { bad_set_oob = true })
+        assert(bad_set_oob)
+        var bad_set_self = false
+        let _ = (TomlDoc.table_set(inout built, root, "x", root) catch |_| { bad_set_self = true })
+        assert(bad_set_self)
+
+        // Format and stream write_doc produce identical output and round-trip into a structurally equal doc.
+        let formatted = format_doc(in built)
+        var cur_out = stream.Cursor.new()
+        let _ = (write_doc(inout cur_out, in built) catch |_| assert(false))
+        assert(stream.Cursor.as_str(in cur_out) == String.as_str(formatted))
+
+        var bw = stream.BufStreamWriter.[stream.Cursor].with_capacity(stream.Cursor.new(), 12usize)
+        let _ = (TomlDoc.write(in built, inout bw) catch |_| assert(false))
+        let bw_inner = stream.BufStreamWriter.[stream.Cursor].into_inner(move bw) catch |_| {
+            assert(false)
+            stream.Cursor.new()
+        }
+        assert(stream.Cursor.as_str(in bw_inner) == String.as_str(formatted))
+
+        let reparsed = parse(String.as_str(formatted)) catch |_| {
+            assert(false)
+            doc_new()
+        }
+        assert(doc_equals(in built, in reparsed))
+        match get_f64_path(in reparsed, "neg_zero") {
+            .Some(v) => assert(bitcast.[u64](v) == 0x8000000000000000u64),
+            .None => assert(false),
+        }
+
+        // Typed inequality in doc_equals between i64(1) and f64(1.0).
+        let int_doc = parse("v = 1\n") catch |_| {
+            assert(false)
+            doc_new()
+        }
+        let flt_doc = parse("v = 1.0\n") catch |_| {
+            assert(false)
+            doc_new()
+        }
+        assert(!doc_equals(in int_doc, in flt_doc))
+
+        // Typed dotted-path getters including spaces around dots, quoted keys, and Unicode escapes.
+        assert(match get_str_path(in reparsed, "msg") { .Some(s) => s == "line1\n\t\"quote\"\\path\x08\x0C\r\x01", .None => false })
+        assert(match get_i64_path(in reparsed, "count") { .Some(v) => v == -42i64, .None => false })
+        assert(match get_f64_path(in reparsed, "whole") { .Some(v) => v == 7.0, .None => false })
+        assert(match get_bool_path(in reparsed, "enabled") { .Some(v) => v, .None => false })
+        assert(match get_str_path(in reparsed, "service.\"host name\"") { .Some(s) => s == "db.internal", .None => false })
+        assert(match get_str_path(in reparsed, "service . 'a.b' ") { .Some(s) => s == "dotted-val", .None => false })
+        assert(match get_str_path(in reparsed, "service.\"say \\\"hi\\\"\"") { .Some(s) => s == "quoted-val", .None => false })
+        assert(match get_str_path(in reparsed, "service.\"caf\\u00E9\"") { .Some(s) => s == "espresso", .None => false })
+        assert(match get_str_path(in reparsed, "service.\"\"") { .Some(s) => s == "empty-key-val", .None => false })
+        assert(match get_str_path(in reparsed, "service.''") { .Some(s) => s == "empty-key-val", .None => false })
+        assert(match get_i64_path(in reparsed, "\"a.b\".c") { .Some(v) => v == 99i64, .None => false })
+        assert(match get_i64_path(in reparsed, "'a.b' . c") { .Some(v) => v == 99i64, .None => false })
+
+        // Type mismatch and malformed paths return None cleanly.
+        assert(match get_i64_path(in reparsed, "msg") { .None => true, .Some(_) => false })
+        assert(match get_path(in reparsed, "service.") { .None => true, .Some(_) => false })
+        assert(match get_path(in reparsed, ".service") { .None => true, .Some(_) => false })
+        assert(match get_path(in reparsed, "service.\"unterminated") { .None => true, .Some(_) => false })
+        assert(match get_path(in reparsed, "service.\"a\"extra") { .None => true, .Some(_) => false })
+        assert(match get_path(in reparsed, "service.a\"b") { .None => true, .Some(_) => false })
+        assert(match get_path(in reparsed, "service.\"bad\nkey\"") { .None => true, .Some(_) => false })
+        assert(match get_path(in reparsed, "service.'bad\nkey'") { .None => true, .Some(_) => false })
+        assert(match get_path(in reparsed, "service.\"trail\\") { .None => true, .Some(_) => false })
+
+        // Depth guard rejects over-deep TOML trees in write_doc and doc_equals without stack overflow.
+        var deep_a = TomlDoc.new()
+        var cur_a = TomlDoc.root(in deep_a)
+        for _ in 0usize..135usize {
+            let child = TomlDoc.add_table(inout deep_a) catch |_| {
+                assert(false)
+                TOML_NONE
+            }
+            let _ = (TomlDoc.table_set(inout deep_a, cur_a, "n", child) catch |_| assert(false))
+            cur_a = child
+        }
+        var deep_sink = stream.Sink.new()
+        var saw_deep_io = false
+        let _ = (write_doc(inout deep_sink, in deep_a) catch |e| {
+            saw_deep_io = stream.IoError.eq(e, stream.IoError.InvalidData)
+        })
+        assert(saw_deep_io)
+        assert(!doc_equals(in deep_a, in deep_a))
+
+        // parse_reader exact boundary, ~0usize, 0usize, Interrupted retry, over-reporting guard, and endless cap.
+        let src_str = String.as_str(formatted)
+        var r_exact = stream.Cursor.from_str(src_str)
+        let from_stream = parse_reader(inout r_exact, Slice.len(src_str)) catch |_| {
+            assert(false)
+            doc_new()
+        }
+        assert(doc_equals(in built, in from_stream))
+
+        var r_max = stream.Cursor.from_str(src_str)
+        let from_max = parse_reader(inout r_max, ~0usize) catch |_| {
+            assert(false)
+            doc_new()
+        }
+        assert(doc_equals(in built, in from_max))
+
+        var r_zero_empty = stream.Empty.new()
+        let empty_doc = parse_reader(inout r_zero_empty, 0usize) catch |_| {
+            assert(false)
+            doc_new()
+        }
+        assert(TomlDoc.table_len(in empty_doc, TomlDoc.root(in empty_doc)) == 0usize)
+
+        var r_zero_nonempty = stream.Cursor.from_str("a = 1\n")
+        var saw_zero_large = false
+        let _ = parse_reader(inout r_zero_nonempty, 0usize) catch |e| {
+            match e {
+                .InputTooLarge => { saw_zero_large = true },
+                _ => {},
+            }
+            doc_new()
+        }
+        assert(saw_zero_large)
+
+        var flaky = FlakyTomlReader.{ inner: stream.Cursor.from_str(src_str), interrupted_once: false }
+        let from_flaky = parse_reader(inout flaky, Slice.len(src_str) + 64usize) catch |_| {
+            assert(false)
+            doc_new()
+        }
+        assert(doc_equals(in built, in from_flaky))
+
+        var over = OverReportingTomlReader.{ tag: 0u8 }
+        var saw_over = false
+        let _ = parse_reader(inout over, 64usize) catch |e| {
+            match e {
+                .Io(ioe) => { saw_over = stream.IoError.eq(ioe, stream.IoError.InvalidData) },
+                _ => {},
+            }
+            doc_new()
+        }
+        assert(saw_over)
+
+        var r_short = stream.Cursor.from_str(src_str)
+        var saw_too_large = false
+        let _ = TomlDoc.parse_reader(inout r_short, Slice.len(src_str) - 1usize) catch |e| {
+            match e {
+                .InputTooLarge => { saw_too_large = true },
+                _ => {},
+            }
+            doc_new()
+        }
+        assert(saw_too_large)
+
+        var hostile = EndlessTomlReader.{ emitted: 0usize }
+        var saw_hostile = false
+        let _ = parse_reader(inout hostile, 32usize) catch |e| {
+            match e {
+                .InputTooLarge => { saw_hostile = true },
+                _ => {},
+            }
+            doc_new()
+        }
+        assert(saw_hostile)
+        assert(hostile.emitted == 33usize)
+        assert(Slice.len(read_error_message(TomlReadError.InputTooLarge)) > 0usize)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }
