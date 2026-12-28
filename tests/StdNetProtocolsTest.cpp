@@ -34,12 +34,13 @@ constexpr const char* kPortableModules[] = {
 
 #if defined(__linux__) && defined(__x86_64__)
 constexpr const char* kLinuxModules[] = {
-    "dns.stria", "http.stria", "net/tcp.stria", "net/udp.stria", "net/unix.stria", "net/resolve.stria", "net.stria",
+    "dns.stria",     "http.stria",     "http/client.stria", "net/tcp.stria",
+    "net/udp.stria", "net/unix.stria", "net/resolve.stria", "net.stria",
 };
 
 constexpr const char* kAllModules[] = {
     "net/addr.stria", "net/tcp.stria", "net/udp.stria", "net/unix.stria", "net/resolve.stria", "net.stria",
-    "mime.stria",     "url.stria",     "dns.stria",     "http.stria",     "ws.stria",
+    "mime.stria",     "url.stria",     "dns.stria",     "http.stria",     "http/client.stria", "ws.stria",
 };
 
 constexpr std::string_view kCombinedMainSrc = R"(
@@ -1050,6 +1051,893 @@ fn main() needs Alloc {
 }
 )stria";
 
+constexpr std::string_view kHttpWsUrlClientMainSrc = R"stria(
+module main
+
+import std/compress/gzip as gzip
+import std/compress/zstd as zstd
+import std/crypto/ed25519 as ed25519
+import std/crypto/tls13 as tls13
+import std/crypto/x509 as x509
+import std/http as http
+import std/http/client as http_client
+import std/io/stream as stream
+import std/net/addr as addr
+import std/net/tcp as tcp
+import std/os/linux as linux
+import std/rand/csprng as csprng
+import std/time/civil as civil
+import std/url as url
+import std/ws as ws
+
+struct E2eWsMemStream {
+    rx: Vec[u8],
+    rx_pos: usize,
+    tx: Vec[u8],
+}
+
+impl E2eWsMemStream {
+    fn from_rx(data: view [u8]) -> Self needs Alloc {
+        var rx = Vec.[u8].with_capacity(Slice.len(data))
+        if Slice.len(data) > 0usize {
+            Vec.extend_from_slice(inout rx, data)
+        }
+        Self.{
+            rx: move rx,
+            rx_pos: 0usize,
+            tx: Vec.[u8].new(),
+        }
+    }
+
+    fn take_tx(inout self: Self) -> Vec[u8] needs Alloc {
+        var out = Vec.[u8].with_capacity(Vec.len(self.tx))
+        if !Vec.is_empty(self.tx) {
+            Vec.extend_from_slice(inout out, Vec.as_slice(self.tx))
+            Vec.clear(inout self.tx)
+        }
+        move out
+    }
+}
+
+impl stream.Read for E2eWsMemStream {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        let avail = Vec.len(self.rx) - self.rx_pos
+        if avail == 0usize {
+            return 0usize
+        }
+        let want = Slice.len(dst)
+        let take = if avail < want { avail } else { want }
+        for i in 0usize..take {
+            dst[i] = self.rx[self.rx_pos + i]
+        }
+        self.rx_pos = self.rx_pos + take
+        take
+    }
+}
+
+impl stream.Write for E2eWsMemStream {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        Vec.extend_from_slice(inout self.tx, src)
+        Slice.len(src)
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {}
+}
+
+fn fill_seed(tag: u8) -> [u8; 32] {
+    var out: [u8; 32] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    for i in 0usize..32usize {
+        out[i] = tag +% u8.trunc((i * 5usize) + 11usize)
+    }
+    out
+}
+
+fn empty_http_req() -> http.Request {
+    http.Request.{
+        method: String.new(),
+        target: String.new(),
+        version: String.new(),
+        headers: Vec.[http.Header].new(),
+        body: Vec.[u8].new(),
+    }
+}
+
+fn empty_http_resp() -> http.Response {
+    http.Response.{
+        version: String.new(),
+        status: 0u16,
+        reason: String.new(),
+        headers: Vec.[http.Header].new(),
+        body: Vec.[u8].new(),
+    }
+}
+
+fn test_url_builder_and_helpers() needs Alloc {
+    var b = url.UrlBuilder.new("https")
+    url.UrlBuilder.set_host(inout b, "2001:db8::1")
+    url.UrlBuilder.set_port(inout b, 8443u16)
+    url.UrlBuilder.push_path_segment(inout b, "api")
+    url.UrlBuilder.push_path_segment(inout b, "v1")
+    url.UrlBuilder.append_query_param(inout b, "tag", "alpha")
+    url.UrlBuilder.append_query_param(inout b, "tag", "beta one")
+    url.UrlBuilder.set_fragment(inout b, "top")
+    let u = url.UrlBuilder.build(in b) catch |_| {
+        assert(false)
+        return
+    }
+    assert(url.Url.is_special_scheme(in u))
+    assert(url.Url.host_unbracketed(in u) == "2001:db8::1")
+    let o1 = url.Url.origin(in u)
+    assert(String.as_str(o1) == "https://[2001:db8::1]:8443")
+    match url.Url.query_get(in u, "tag") {
+        .Some(v) => assert(v == "alpha"),
+        .None => assert(false),
+    }
+    let all_tags = url.Url.query_get_all(in u, "tag") catch |_| {
+        assert(false)
+        Vec.[String].new()
+    }
+    assert(Vec.len(all_tags) == 2usize)
+    assert(String.as_str(all_tags[0usize]) == "alpha")
+    assert(String.as_str(all_tags[1usize]) == "beta one")
+
+    var b2 = url.UrlBuilder.from_url(in u)
+    url.UrlBuilder.set_host(inout b2, "example.com")
+    url.UrlBuilder.clear_port(inout b2)
+    url.UrlBuilder.clear_query(inout b2)
+    url.UrlBuilder.clear_fragment(inout b2)
+    let u2 = url.UrlBuilder.build(in b2) catch |_| {
+        assert(false)
+        return
+    }
+    let o2 = url.Url.origin(in u2)
+    assert(String.as_str(o2) == "https://example.com")
+
+    let opaque = url.Url.parse("data:text/plain,hello") catch |_| {
+        assert(false)
+        return
+    }
+    assert(!url.Url.is_special_scheme(in opaque))
+    let o3 = url.Url.origin(in opaque)
+    assert(String.as_str(o3) == "null")
+
+    let fu = url.Url.from_file_path("/tmp/a b/c.txt") catch |_| {
+        assert(false)
+        return
+    }
+    let fp = url.Url.to_file_path(in fu) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(fp) == "/tmp/a b/c.txt")
+
+    var saw_rel_err = false
+    let _ = url.Url.from_file_path("rel/file.txt") catch |e| {
+        saw_rel_err = url.UrlError.eq(in e, in url.UrlError.InvalidPath)
+        url.UrlBuilder.build(in b2) catch |_| {
+            assert(false)
+            return
+        }
+    }
+    assert(saw_rel_err)
+
+    // Regression: push_path_segment encodes "..", username rejects ":", and to_file_path rejects %2F/query/fragment.
+    var seg_b = url.UrlBuilder.new("https")
+    url.UrlBuilder.set_host(inout seg_b, "example.com")
+    url.UrlBuilder.push_path_segment(inout seg_b, "files")
+    url.UrlBuilder.push_path_segment(inout seg_b, "..")
+    let seg_u = url.UrlBuilder.build(in seg_b) catch |_| {
+        assert(false)
+        return
+    }
+    assert(String.as_str(seg_u.path) == "/files/%2E%2E")
+
+    var bad_u = url.UrlBuilder.new("https")
+    url.UrlBuilder.set_host(inout bad_u, "example.com")
+    url.UrlBuilder.set_username(inout bad_u, "a:b")
+    var saw_colon_user = false
+    let _ = url.UrlBuilder.build(in bad_u) catch |e| {
+        saw_colon_user = url.UrlError.eq(in e, in url.UrlError.InvalidInput)
+        url.UrlBuilder.build(in b2) catch |_| {
+            assert(false)
+            return
+        }
+    }
+    assert(saw_colon_user)
+
+    let fp_enc = url.Url.parse("file:///tmp/a%2Fb") catch |_| {
+        assert(false)
+        return
+    }
+    var saw_enc_slash = false
+    let _ = url.Url.to_file_path(in fp_enc) catch |e| {
+        saw_enc_slash = url.UrlError.eq(in e, in url.UrlError.InvalidPath)
+        String.new()
+    }
+    assert(saw_enc_slash)
+}
+
+fn test_ws_in_memory_and_protocol_rejections() needs Alloc {
+    let cli_protos: [Str; 2] = ["chat", "json"]
+    let srv_protos: [Str; 1] = ["json"]
+    let key: Str = "dGhlIHNhbXBsZSBub25jZQ=="
+    let req_wire = ws.build_handshake_request_with_protocols("echo.test", "/ws", key, Slice.as_view(cli_protos)) catch |_| {
+        assert(false)
+        return
+    }
+    var srv_conn = ws.WsConn.[E2eWsMemStream].server_handshake_with_rng(
+        E2eWsMemStream.from_rx(String.as_str(req_wire)),
+        Slice.as_view(srv_protos),
+        ws.WsConfig.default(),
+        csprng.Csprng.from_seed(fill_seed(0x11u8)),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    assert(ws.WsConn.[E2eWsMemStream].negotiated_protocol(in srv_conn) == "json")
+    var srv_io = ws.WsConn.[E2eWsMemStream].into_inner(move srv_conn)
+    let resp_wire = E2eWsMemStream.take_tx(inout srv_io)
+    assert(ws.verify_handshake_response(Vec.as_slice(resp_wire), key))
+
+    // Unmasked client frame rejected by server with InvalidMask.
+    let unmasked_cli = ws.Frame.text("bad-client", false, [0u8, 0u8, 0u8, 0u8])
+    let wire_unmasked = ws.Frame.encode(in unmasked_cli) catch |_| {
+        assert(false)
+        return
+    }
+    var srv_strict = ws.WsConn.[E2eWsMemStream].from_stream(
+        E2eWsMemStream.from_rx(Vec.as_slice(wire_unmasked)),
+        false,
+        csprng.Csprng.from_seed(fill_seed(0x12u8)),
+        ws.WsConfig.default(),
+    )
+    var saw_unmasked = false
+    let _ = ws.WsConn.[E2eWsMemStream].recv_message(inout srv_strict) catch |e| {
+        saw_unmasked = ws.WsError.eq(in e, in ws.WsError.InvalidMask)
+        ws.Message.Ping(Vec.[u8].new())
+    }
+    assert(saw_unmasked and ws.WsConn.[E2eWsMemStream].is_failed(in srv_strict))
+
+    // Masked server frame rejected by client with InvalidMask.
+    let masked_srv = ws.Frame.text("bad-server", true, [1u8, 2u8, 3u8, 4u8])
+    let wire_masked = ws.Frame.encode(in masked_srv) catch |_| {
+        assert(false)
+        return
+    }
+    var cli_strict = ws.WsConn.[E2eWsMemStream].from_stream(
+        E2eWsMemStream.from_rx(Vec.as_slice(wire_masked)),
+        true,
+        csprng.Csprng.from_seed(fill_seed(0x13u8)),
+        ws.WsConfig.default(),
+    )
+    var saw_masked = false
+    let _ = ws.WsConn.[E2eWsMemStream].recv_message(inout cli_strict) catch |e| {
+        saw_masked = ws.WsError.eq(in e, in ws.WsError.InvalidMask)
+        ws.Message.Ping(Vec.[u8].new())
+    }
+    assert(saw_masked and ws.WsConn.[E2eWsMemStream].is_failed(in cli_strict))
+
+    // Interleaved data frame inside fragmentation rejected with ProtocolError.
+    var inter = Vec.[u8].new()
+    var p1 = Vec.[u8].new()
+    Vec.extend_from_slice(inout p1, "one")
+    let f1 = ws.Frame.{ fin: false, opcode: ws.OP_TEXT, masked: false, mask_key: [0u8, 0u8, 0u8, 0u8], payload: move p1 }
+    let w1 = ws.Frame.encode(in f1) catch |_| Vec.[u8].new()
+    var p2 = Vec.[u8].new()
+    Vec.extend_from_slice(inout p2, "two")
+    let f2 = ws.Frame.{ fin: true, opcode: ws.OP_TEXT, masked: false, mask_key: [0u8, 0u8, 0u8, 0u8], payload: move p2 }
+    let w2 = ws.Frame.encode(in f2) catch |_| Vec.[u8].new()
+    Vec.extend_from_slice(inout inter, Vec.as_slice(w1))
+    Vec.extend_from_slice(inout inter, Vec.as_slice(w2))
+    var cli_inter = ws.WsConn.[E2eWsMemStream].from_stream(
+        E2eWsMemStream.from_rx(Vec.as_slice(inter)),
+        true,
+        csprng.Csprng.from_seed(fill_seed(0x14u8)),
+        ws.WsConfig.default(),
+    )
+    var saw_inter = false
+    let _ = ws.WsConn.[E2eWsMemStream].recv_message(inout cli_inter) catch |e| {
+        saw_inter = ws.WsError.eq(in e, in ws.WsError.ProtocolError)
+        ws.Message.Ping(Vec.[u8].new())
+    }
+    assert(saw_inter)
+
+    // Unsolicited Sec-WebSocket-Extensions rejected.
+    let ext_resp: Str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+    assert(!ws.verify_handshake_response(ext_resp, key))
+
+    // max_message_size < max_frame_size rejects oversized header before buffering payload.
+    var cap_cfg = ws.WsConfig.default()
+    cap_cfg.max_frame_size = 65536usize
+    cap_cfg.max_message_size = 8usize
+    let huge_hdr: [u8; 4] = [0x82u8, 126u8, 0x27u8, 0x10u8]
+    var cli_cap = ws.WsConn.[E2eWsMemStream].from_stream(
+        E2eWsMemStream.from_rx(Slice.as_view(huge_hdr)),
+        true,
+        csprng.Csprng.from_seed(fill_seed(0x15u8)),
+        cap_cfg,
+    )
+    var saw_cap = false
+    let _ = ws.WsConn.[E2eWsMemStream].recv_message(inout cli_cap) catch |e| {
+        saw_cap = ws.WsError.eq(in e, in ws.WsError.MessageTooLarge)
+        ws.Message.Ping(Vec.[u8].new())
+    }
+    assert(saw_cap)
+}
+
+fn set_child_stream_timeouts(in s: tcp.TcpStream) {
+    tcp.TcpStream.set_read_timeout_ms(in s, 5000u64) catch |_| { assert(false) }
+    tcp.TcpStream.set_write_timeout_ms(in s, 5000u64) catch |_| { assert(false) }
+}
+
+fn run_child_servers(
+    in leaf_der: Vec[u8],
+    srv_seed: [u8; 32],
+    port2: u16,
+    wss_lis_in: tcp.TcpListener,
+    http_lis1_in: tcp.TcpListener,
+    http_lis2_in: tcp.TcpListener,
+    https_lis_in: tcp.TcpListener,
+) -> i32 needs Alloc {
+    var wss_lis = wss_lis_in
+    var http_lis1 = http_lis1_in
+    var http_lis2 = http_lis2_in
+    var https_lis = https_lis_in
+    // Bound every child listener so a parent failure cannot leave an orphaned child hanging test pipes.
+    tcp.TcpListener.set_read_timeout_ms(in wss_lis, 5000u64) catch |_| { assert(false) }
+    tcp.TcpListener.set_read_timeout_ms(in http_lis1, 5000u64) catch |_| { assert(false) }
+    tcp.TcpListener.set_read_timeout_ms(in http_lis2, 5000u64) catch |_| { assert(false) }
+    tcp.TcpListener.set_read_timeout_ms(in https_lis, 5000u64) catch |_| { assert(false) }
+    var leaf_copy = Vec.[u8].with_capacity(Vec.len(leaf_der))
+    Vec.extend_from_slice(inout leaf_copy, Vec.as_slice(leaf_der))
+    var tls_srv_cfg = tls13.ServerConfig.new(move leaf_copy, tls13.ServerPrivateKey.Ed25519(srv_seed))
+    var srv_rng = csprng.Csprng.from_seed(fill_seed(0xC3u8))
+
+    // A. Real loopback wss:// server over tls13.TlsStream[tcp.TcpStream] using leak-free handshakes.
+    let (wss_raw0, _) = tcp.TcpListener.accept(in wss_lis) catch |_| {
+        assert(false)
+        return 1
+    }
+    var wss_raw = wss_raw0
+    set_child_stream_timeouts(in wss_raw)
+    let wss_sess = tls13.perform_server_handshake(inout wss_raw, in tls_srv_cfg, inout srv_rng) catch |_| {
+        let _ = tcp.TcpStream.close(inout wss_raw)
+        assert(false)
+        return 2
+    }
+    var wss_tls = tls13.TlsStream.[tcp.TcpStream].from_session(move wss_raw, move wss_sess)
+    let wss_protos: [Str; 1] = ["proto-v1"]
+    let wss_hs = ws.perform_server_handshake(inout wss_tls, Slice.as_view(wss_protos)) catch |_| {
+        var tcp_err = tls13.TlsStream.[tcp.TcpStream].into_inner(move wss_tls)
+        let _ = tcp.TcpStream.close(inout tcp_err)
+        assert(false)
+        return 3
+    }
+    var wss_srv = ws.WsConn.[tls13.TlsStream[tcp.TcpStream]].from_handshaked_stream_os(
+        move wss_tls,
+        move wss_hs,
+        ws.WsConfig.default(),
+    ) catch |_| {
+        assert(false)
+        return 3
+    }
+    assert(ws.WsConn.[tls13.TlsStream[tcp.TcpStream]].negotiated_protocol(in wss_srv) == "proto-v1")
+
+    let wm1 = ws.WsConn.[tls13.TlsStream[tcp.TcpStream]].recv_message(inout wss_srv) catch |_| {
+        assert(false)
+        return 4
+    }
+    match wm1 {
+        .Text(s) => assert(String.as_str(s) == "fragmented-wss-payload"),
+        _ => assert(false),
+    }
+    let wm2 = ws.WsConn.[tls13.TlsStream[tcp.TcpStream]].recv_message(inout wss_srv) catch |_| {
+        assert(false)
+        return 5
+    }
+    match wm2 {
+        .Binary(b) => assert(Vec.as_slice(b) == "bin-wss"),
+        _ => assert(false),
+    }
+    // Client sends Ping then Close. recv_message echoes Pong automatically and returns Close.
+    ws.WsConn.[tls13.TlsStream[tcp.TcpStream]].send_fragmented_text(inout wss_srv, "wss-server-reply", 5usize) catch |_| {
+        assert(false)
+        return 6
+    }
+    let wm3 = ws.WsConn.[tls13.TlsStream[tcp.TcpStream]].recv_message(inout wss_srv) catch |_| {
+        assert(false)
+        return 7
+    }
+    match wm3 {
+        .Close(code, reason) => assert((code == ws.CLOSE_NORMAL) and (String.as_str(reason) == "done")),
+        _ => assert(false),
+    }
+    var wss_tls_back = ws.WsConn.[tls13.TlsStream[tcp.TcpStream]].into_inner(move wss_srv)
+    let _ = (tls13.TlsStream.[tcp.TcpStream].close_notify(inout wss_tls_back) catch |_| {})
+    var wss_tcp_back = tls13.TlsStream.[tcp.TcpStream].into_inner(move wss_tls_back)
+    let _ = tcp.TcpStream.close(inout wss_tcp_back)
+    let _ = tcp.TcpListener.close(inout wss_lis)
+
+    // B. Loopback HTTP/1.1 server 1: keep-alive CookieJar + gzip + zstd.
+    let (hc1_0, _) = tcp.TcpListener.accept(in http_lis1) catch |_| {
+        assert(false)
+        return 10
+    }
+    var hc1 = hc1_0
+    set_child_stream_timeouts(in hc1)
+    var hbuf1 = Vec.[u8].new()
+    let hr1 = http.read_request_buffered(inout hc1, inout hbuf1, 4096usize) catch |_| {
+        assert(false)
+        empty_http_req()
+    }
+    assert((String.as_str(hr1.method) == "GET") and (String.as_str(hr1.target) == "/cookie-gzip"))
+    var hh1 = Vec.[http.Header].new()
+    http.add_header(inout hh1, "Set-Cookie", "sid=e2e42; Path=/") catch |_| { assert(false) }
+    http.set_header(inout hh1, "Content-Encoding", "gzip") catch |_| { assert(false) }
+    let gz1 = gzip.compress("hello-gzip-cookie")
+    http.write_response(inout hc1, in http.Response.{
+        version: String.from_str("HTTP/1.1"),
+        status: http.STATUS_OK,
+        reason: String.from_str("OK"),
+        headers: move hh1,
+        body: move gz1,
+    }) catch |_| { assert(false) }
+
+    let hr2 = http.read_request_buffered(inout hc1, inout hbuf1, 4096usize) catch |_| {
+        assert(false)
+        empty_http_req()
+    }
+    assert((String.as_str(hr2.method) == "POST") and (String.as_str(hr2.target) == "/zstd-echo"))
+    assert(Vec.as_slice(hr2.body) == "post-payload")
+    match http.get_header(in hr2.headers, "Cookie") {
+        .Some(cv) => assert(cv == "sid=e2e42"),
+        .None => assert(false),
+    }
+    var hh2 = Vec.[http.Header].new()
+    http.set_header(inout hh2, "Content-Encoding", "zstd") catch |_| { assert(false) }
+    http.set_header(inout hh2, "Connection", "close") catch |_| { assert(false) }
+    let zs2 = zstd.compress_with_checksum("zstd-echo-ok")
+    http.write_response(inout hc1, in http.Response.{
+        version: String.from_str("HTTP/1.1"),
+        status: http.STATUS_OK,
+        reason: String.from_str("OK"),
+        headers: move hh2,
+        body: move zs2,
+    }) catch |_| { assert(false) }
+    let _ = tcp.TcpStream.close(inout hc1)
+
+    // C. Cross-origin 302 redirect from port1 -> port2 stripping Authorization and Cookie.
+    let (hc2_0, _) = tcp.TcpListener.accept(in http_lis1) catch |_| {
+        assert(false)
+        return 11
+    }
+    var hc2 = hc2_0
+    set_child_stream_timeouts(in hc2)
+    let hr3 = http.read_request(inout hc2, 4096usize) catch |_| {
+        assert(false)
+        empty_http_req()
+    }
+    assert((String.as_str(hr3.method) == "POST") and (Vec.as_slice(hr3.body) == "secret-body"))
+    match http.get_header(in hr3.headers, "Authorization") {
+        .Some(av) => assert(av == "Bearer secret-tok"),
+        .None => assert(false),
+    }
+    match http.get_header(in hr3.headers, "Cookie") {
+        .Some(cv) => assert(cv == "manual=1"),
+        .None => assert(false),
+    }
+    var hh3 = Vec.[http.Header].new()
+    let loc_s = String.fmt("http://127.0.0.1:{}/landed", u64.from(port2))
+    http.set_header(inout hh3, "Location", String.as_str(loc_s)) catch |_| { assert(false) }
+    http.set_header(inout hh3, "Connection", "close") catch |_| { assert(false) }
+    http.write_response(inout hc2, in http.Response.{
+        version: String.from_str("HTTP/1.1"),
+        status: http.STATUS_FOUND,
+        reason: String.from_str("Found"),
+        headers: move hh3,
+        body: Vec.[u8].new(),
+    }) catch |_| { assert(false) }
+    let _ = tcp.TcpStream.close(inout hc2)
+
+    let (hc_dest_0, _) = tcp.TcpListener.accept(in http_lis2) catch |_| {
+        assert(false)
+        return 12
+    }
+    var hc_dest = hc_dest_0
+    set_child_stream_timeouts(in hc_dest)
+    let hr_dest = http.read_request(inout hc_dest, 4096usize) catch |_| {
+        assert(false)
+        empty_http_req()
+    }
+    assert((String.as_str(hr_dest.method) == "GET") and (String.as_str(hr_dest.target) == "/landed") and Vec.is_empty(hr_dest.body))
+    match http.get_header(in hr_dest.headers, "Authorization") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match http.get_header(in hr_dest.headers, "Cookie") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    var hh_dest = Vec.[http.Header].new()
+    http.set_header(inout hh_dest, "Connection", "close") catch |_| { assert(false) }
+    var hb_dest = Vec.[u8].new()
+    Vec.extend_from_slice(inout hb_dest, "redirect-clean")
+    http.write_response(inout hc_dest, in http.Response.{
+        version: String.from_str("HTTP/1.1"),
+        status: http.STATUS_OK,
+        reason: String.from_str("OK"),
+        headers: move hh_dest,
+        body: move hb_dest,
+    }) catch |_| { assert(false) }
+    let _ = tcp.TcpStream.close(inout hc_dest)
+    let _ = tcp.TcpListener.close(inout http_lis2)
+
+    // D. Gzip decompression-bomb response (4096 bytes compressed to tiny body).
+    let (hc_bomb_0, _) = tcp.TcpListener.accept(in http_lis1) catch |_| {
+        assert(false)
+        return 13
+    }
+    var hc_bomb = hc_bomb_0
+    set_child_stream_timeouts(in hc_bomb)
+    let hr_bomb = http.read_request(inout hc_bomb, 4096usize) catch |_| {
+        assert(false)
+        empty_http_req()
+    }
+    assert(String.as_str(hr_bomb.target) == "/bomb")
+    var big_plain = Vec.[u8].with_capacity(4096usize)
+    for _ in 0usize..4096usize {
+        Vec.push(inout big_plain, 'Z')
+    }
+    let bomb_gz = gzip.compress(Vec.as_slice(big_plain))
+    var hh_bomb = Vec.[http.Header].new()
+    http.set_header(inout hh_bomb, "Content-Encoding", "gzip") catch |_| { assert(false) }
+    http.set_header(inout hh_bomb, "Connection", "close") catch |_| { assert(false) }
+    http.write_response(inout hc_bomb, in http.Response.{
+        version: String.from_str("HTTP/1.1"),
+        status: http.STATUS_OK,
+        reason: String.from_str("OK"),
+        headers: move hh_bomb,
+        body: move bomb_gz,
+    }) catch |_| { assert(false) }
+    let _ = tcp.TcpStream.close(inout hc_bomb)
+    let _ = tcp.TcpListener.close(inout http_lis1)
+
+    // E. Real loopback HTTPS/TLS 1.3 server: relative same-origin redirect over keep-alive TLS + gzip, then untrusted rejection.
+    let (tls_raw1_0, _) = tcp.TcpListener.accept(in https_lis) catch |_| {
+        assert(false)
+        return 14
+    }
+    var tls_raw1 = tls_raw1_0
+    set_child_stream_timeouts(in tls_raw1)
+    let ts1_sess = tls13.perform_server_handshake(inout tls_raw1, in tls_srv_cfg, inout srv_rng) catch |_| {
+        let _ = tcp.TcpStream.close(inout tls_raw1)
+        assert(false)
+        return 15
+    }
+    var ts1 = tls13.TlsStream.[tcp.TcpStream].from_session(move tls_raw1, move ts1_sess)
+    var tbuf1 = Vec.[u8].new()
+    let tr1 = http.read_request_buffered(inout ts1, inout tbuf1, 4096usize) catch |_| {
+        assert(false)
+        empty_http_req()
+    }
+    assert((String.as_str(tr1.method) == "GET") and (String.as_str(tr1.target) == "/tls-home"))
+    var th1 = Vec.[http.Header].new()
+    http.set_header(inout th1, "Location", "/tls-final") catch |_| { assert(false) }
+    http.write_response(inout ts1, in http.Response.{
+        version: String.from_str("HTTP/1.1"),
+        status: http.STATUS_FOUND,
+        reason: String.from_str("Found"),
+        headers: move th1,
+        body: Vec.[u8].new(),
+    }) catch |_| { assert(false) }
+
+    let tr2 = http.read_request_buffered(inout ts1, inout tbuf1, 4096usize) catch |_| {
+        assert(false)
+        empty_http_req()
+    }
+    assert((String.as_str(tr2.method) == "GET") and (String.as_str(tr2.target) == "/tls-final"))
+    match http.get_header(in tr2.headers, "Authorization") {
+        .Some(av) => assert(av == "Bearer keep-same-origin"),
+        .None => assert(false),
+    }
+    var th2 = Vec.[http.Header].new()
+    http.set_header(inout th2, "Content-Encoding", "gzip") catch |_| { assert(false) }
+    http.set_header(inout th2, "Connection", "close") catch |_| { assert(false) }
+    let tgz2 = gzip.compress("https-e2e-ok")
+    http.write_response(inout ts1, in http.Response.{
+        version: String.from_str("HTTP/1.1"),
+        status: http.STATUS_OK,
+        reason: String.from_str("OK"),
+        headers: move th2,
+        body: move tgz2,
+    }) catch |_| { assert(false) }
+    let _ = (tls13.TlsStream.[tcp.TcpStream].close_notify(inout ts1) catch |_| {})
+    var ts1_tcp = tls13.TlsStream.[tcp.TcpStream].into_inner(move ts1)
+    let _ = tcp.TcpStream.close(inout ts1_tcp)
+
+    // Untrusted client rejects cert during handshake.
+    let (tls_raw2, _) = tcp.TcpListener.accept(in https_lis) catch |_| {
+        assert(false)
+        return 16
+    }
+    var raw2_m = tls_raw2
+    set_child_stream_timeouts(in raw2_m)
+    let _ = (tls13.perform_server_handshake(inout raw2_m, in tls_srv_cfg, inout srv_rng) catch |_| {
+        let _ = tcp.TcpStream.close(inout raw2_m)
+        let _ = tcp.TcpListener.close(inout https_lis)
+        tls13.ServerConfig.zeroize_key(inout tls_srv_cfg)
+        csprng.Csprng.zeroize(inout srv_rng)
+        return 0
+    })
+    let _ = tcp.TcpStream.close(inout raw2_m)
+    let _ = tcp.TcpListener.close(inout https_lis)
+    tls13.ServerConfig.zeroize_key(inout tls_srv_cfg)
+    csprng.Csprng.zeroize(inout srv_rng)
+    0
+}
+
+fn test_loopback_wss_and_http_https() needs Alloc {
+    let t_start = civil.DateTime.utc(
+        civil.Date.new(2025, 1u8, 1u8) catch |_| civil.Date.default(),
+        civil.Time.hms(0u8, 0u8, 0u8) catch |_| civil.Time.midnight(),
+    ) catch |_| civil.DateTime.default()
+    let t_end = civil.DateTime.utc(
+        civil.Date.new(2030, 1u8, 1u8) catch |_| civil.Date.default(),
+        civil.Time.hms(0u8, 0u8, 0u8) catch |_| civil.Time.midnight(),
+    ) catch |_| civil.DateTime.default()
+    let now_valid = civil.DateTime.to_unix_secs(
+        civil.DateTime.utc(
+            civil.Date.new(2026, 6u8, 15u8) catch |_| civil.Date.default(),
+            civil.Time.hms(12u8, 0u8, 0u8) catch |_| civil.Time.midnight(),
+        ) catch |_| civil.DateTime.default(),
+    )
+
+    let ca_seed = fill_seed(0xA1u8)
+    let ca_pub = x509.PublicKey.Ed25519(ed25519.public_key(ca_seed))
+    let ca_params = x509.CertParams.ca(1u64, "Stria E2E CA", "Stria E2E CA", t_start, t_end, true, 0u32)
+    let ca_der = x509.build_certificate_ed25519(in ca_params, ca_pub, ca_seed) catch |_| {
+        assert(false)
+        return
+    }
+
+    let srv_seed = fill_seed(0xB2u8)
+    let srv_pub = x509.PublicKey.Ed25519(ed25519.public_key(srv_seed))
+    var leaf_params = x509.CertParams.leaf(2u64, "127.0.0.1", "Stria E2E CA", t_start, t_end)
+    x509.CertParams.add_ip(inout leaf_params, addr.IpAddr.V4(addr.IPV4_LOCALHOST))
+    let leaf_der = x509.build_certificate_ed25519(in leaf_params, srv_pub, ca_seed) catch |_| {
+        assert(false)
+        return
+    }
+
+    var wss_lis = tcp.TcpListener.bind(addr.SocketAddrV4.localhost(0u16)) catch |_| {
+        assert(false)
+        return
+    }
+    let wss_port = tcp.TcpListener.local_port(in wss_lis) catch |_| {
+        assert(false)
+        0u16
+    }
+
+    var http_lis1 = tcp.TcpListener.bind(addr.SocketAddrV4.localhost(0u16)) catch |_| {
+        assert(false)
+        return
+    }
+    let port1 = tcp.TcpListener.local_port(in http_lis1) catch |_| {
+        assert(false)
+        0u16
+    }
+
+    var http_lis2 = tcp.TcpListener.bind(addr.SocketAddrV4.localhost(0u16)) catch |_| {
+        assert(false)
+        return
+    }
+    let port2 = tcp.TcpListener.local_port(in http_lis2) catch |_| {
+        assert(false)
+        0u16
+    }
+
+    var https_lis = tcp.TcpListener.bind(addr.SocketAddrV4.localhost(0u16)) catch |_| {
+        assert(false)
+        return
+    }
+    let tls_port = tcp.TcpListener.local_port(in https_lis) catch |_| {
+        assert(false)
+        0u16
+    }
+
+    let pid = linux.fork()
+    assert(pid >= 0)
+    if pid == 0 {
+        let rc = run_child_servers(in leaf_der, srv_seed, port2, wss_lis, http_lis1, http_lis2, https_lis)
+        linux.exit_group(rc)
+    }
+
+    // Parent process closes server listening FDs and runs wss:// and HttpClient checks.
+    assert(tcp.TcpListener.close(inout wss_lis) == 0)
+    assert(tcp.TcpListener.close(inout http_lis1) == 0)
+    assert(tcp.TcpListener.close(inout http_lis2) == 0)
+    assert(tcp.TcpListener.close(inout https_lis) == 0)
+
+    // A. Client wss:// over tls13.TlsStream[tcp.TcpStream] using leak-free handshakes.
+    var wss_tcp = tcp.TcpStream.connect_addr_timeout_ms(
+        addr.SocketAddr.V4(addr.SocketAddrV4.localhost(wss_port)),
+        5000u64,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    set_child_stream_timeouts(in wss_tcp)
+    var tls_cli_cfg = tls13.ClientConfig.new("127.0.0.1", now_valid) catch |_| {
+        let _ = tcp.TcpStream.close(inout wss_tcp)
+        assert(false)
+        return
+    }
+    let wss_anchor = x509.parse_der(Vec.as_slice(ca_der)) catch |_| {
+        let _ = tcp.TcpStream.close(inout wss_tcp)
+        assert(false)
+        return
+    }
+    tls13.ClientConfig.add_trust_anchor(inout tls_cli_cfg, move wss_anchor)
+    var cli_rng = csprng.Csprng.from_seed(fill_seed(0xD4u8))
+    let wss_cli_sess = tls13.perform_client_handshake(inout wss_tcp, in tls_cli_cfg, inout cli_rng) catch |_| {
+        csprng.Csprng.zeroize(inout cli_rng)
+        let _ = tcp.TcpStream.close(inout wss_tcp)
+        assert(false)
+        return
+    }
+    csprng.Csprng.zeroize(inout cli_rng)
+    var wss_cli_tls = tls13.TlsStream.[tcp.TcpStream].from_session(move wss_tcp, move wss_cli_sess)
+    let req_protos: [Str; 2] = ["proto-v2", "proto-v1"]
+    let wss_cli_hs = ws.perform_client_handshake(inout wss_cli_tls, "127.0.0.1", "/wss", Slice.as_view(req_protos)) catch |_| {
+        var tcp_err = tls13.TlsStream.[tcp.TcpStream].into_inner(move wss_cli_tls)
+        let _ = tcp.TcpStream.close(inout tcp_err)
+        assert(false)
+        return
+    }
+    var wss_cli = ws.WsConn.[tls13.TlsStream[tcp.TcpStream]].from_handshaked_stream_os(
+        move wss_cli_tls,
+        move wss_cli_hs,
+        ws.WsConfig.default(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    assert(ws.WsConn.[tls13.TlsStream[tcp.TcpStream]].negotiated_protocol(in wss_cli) == "proto-v1")
+    ws.WsConn.[tls13.TlsStream[tcp.TcpStream]].send_fragmented_text(inout wss_cli, "fragmented-wss-payload", 6usize) catch |_| {
+        assert(false)
+    }
+    ws.WsConn.[tls13.TlsStream[tcp.TcpStream]].send_binary(inout wss_cli, "bin-wss") catch |_| {
+        assert(false)
+    }
+    ws.WsConn.[tls13.TlsStream[tcp.TcpStream]].send_ping(inout wss_cli, "hi-wss") catch |_| {
+        assert(false)
+    }
+    let cm1 = ws.WsConn.[tls13.TlsStream[tcp.TcpStream]].recv_message(inout wss_cli) catch |_| {
+        assert(false)
+        ws.Message.Ping(Vec.[u8].new())
+    }
+    match cm1 {
+        .Text(s) => assert(String.as_str(s) == "wss-server-reply"),
+        _ => assert(false),
+    }
+    let cm2 = ws.WsConn.[tls13.TlsStream[tcp.TcpStream]].recv_message(inout wss_cli) catch |_| {
+        assert(false)
+        ws.Message.Ping(Vec.[u8].new())
+    }
+    match cm2 {
+        .Pong(p) => assert(Vec.as_slice(p) == "hi-wss"),
+        _ => assert(false),
+    }
+    ws.WsConn.[tls13.TlsStream[tcp.TcpStream]].send_close(inout wss_cli, ws.CLOSE_NORMAL, "done") catch |_| {
+        assert(false)
+    }
+    let cm3 = ws.WsConn.[tls13.TlsStream[tcp.TcpStream]].recv_message(inout wss_cli) catch |_| {
+        assert(false)
+        ws.Message.Ping(Vec.[u8].new())
+    }
+    match cm3 {
+        .Close(code, _) => assert(code == ws.CLOSE_NORMAL),
+        _ => assert(false),
+    }
+    var wss_cli_tls_back = ws.WsConn.[tls13.TlsStream[tcp.TcpStream]].into_inner(move wss_cli)
+    let _ = (tls13.TlsStream.[tcp.TcpStream].close_notify(inout wss_cli_tls_back) catch |_| {})
+    var wss_cli_tcp_back = tls13.TlsStream.[tcp.TcpStream].into_inner(move wss_cli_tls_back)
+    let _ = tcp.TcpStream.close(inout wss_cli_tcp_back)
+
+    // B & C. HttpClient over loopback HTTP: CookieJar, gzip, zstd, keep-alive, cross-origin 302 redirect.
+    var cli = http_client.HttpClient.new()
+    let u1 = String.fmt("http://127.0.0.1:{}/cookie-gzip", u64.from(port1))
+    let r1 = http_client.HttpClient.get(inout cli, String.as_str(u1)) catch |_| {
+        assert(false)
+        empty_http_resp()
+    }
+    assert((r1.status == http.STATUS_OK) and (Vec.as_slice(r1.body) == "hello-gzip-cookie"))
+    assert(http_client.HttpClient.cookie_count(in cli) == 1usize)
+
+    let u2 = String.fmt("http://127.0.0.1:{}/zstd-echo", u64.from(port1))
+    let r2 = http_client.HttpClient.post(inout cli, String.as_str(u2), "text/plain", "post-payload") catch |_| {
+        assert(false)
+        empty_http_resp()
+    }
+    assert((r2.status == http.STATUS_OK) and (Vec.as_slice(r2.body) == "zstd-echo-ok"))
+    assert(http_client.HttpClient.connections_reused(in cli) == 1u64)
+
+    http_client.HttpClient.clear_cookies(inout cli)
+    var redir_hdrs = Vec.[http.Header].new()
+    http.set_header(inout redir_hdrs, "Authorization", "Bearer secret-tok") catch |_| { assert(false) }
+    http.set_header(inout redir_hdrs, "Cookie", "manual=1") catch |_| { assert(false) }
+    let u3 = String.fmt("http://127.0.0.1:{}/redir", u64.from(port1))
+    let r3 = http_client.HttpClient.request(inout cli, "POST", String.as_str(u3), in redir_hdrs, "secret-body") catch |_| {
+        assert(false)
+        empty_http_resp()
+    }
+    assert((r3.status == http.STATUS_OK) and (Vec.as_slice(r3.body) == "redirect-clean"))
+    http_client.HttpClient.close(inout cli)
+
+    // D. Decompression-bomb cap rejection.
+    var bomb_cfg = http_client.ClientConfig.default()
+    http_client.ClientConfig.set_max_body_size(inout bomb_cfg, 512usize)
+    var bomb_cli = http_client.HttpClient.with_config(move bomb_cfg)
+    let u_bomb = String.fmt("http://127.0.0.1:{}/bomb", u64.from(port1))
+    var saw_bomb = false
+    let _ = http_client.HttpClient.get(inout bomb_cli, String.as_str(u_bomb)) catch |e| {
+        saw_bomb = http_client.ClientError.eq(in e, in http_client.ClientError.BodyTooLarge)
+        empty_http_resp()
+    }
+    assert(saw_bomb)
+    http_client.HttpClient.close(inout bomb_cli)
+
+    // E. Real loopback HTTPS/TLS 1.3 trusted relative redirect (reusing TLS conn) + untrusted rejection.
+    var https_cfg = http_client.ClientConfig.default()
+    http_client.ClientConfig.set_now_unix_secs(inout https_cfg, now_valid)
+    let https_anchor = x509.parse_der(Vec.as_slice(ca_der)) catch |_| {
+        assert(false)
+        return
+    }
+    http_client.ClientConfig.add_trust_anchor(inout https_cfg, move https_anchor)
+    var https_cli = http_client.HttpClient.with_config(move https_cfg)
+    var same_hdrs = Vec.[http.Header].new()
+    http.set_header(inout same_hdrs, "Authorization", "Bearer keep-same-origin") catch |_| { assert(false) }
+    let u_tls = String.fmt("https://127.0.0.1:{}/tls-home", u64.from(tls_port))
+    let r_tls = http_client.HttpClient.request(inout https_cli, "GET", String.as_str(u_tls), in same_hdrs, "") catch |_| {
+        assert(false)
+        empty_http_resp()
+    }
+    assert((r_tls.status == http.STATUS_OK) and (Vec.as_slice(r_tls.body) == "https-e2e-ok"))
+    assert(http_client.HttpClient.connections_reused(in https_cli) == 1u64)
+    http_client.HttpClient.close(inout https_cli)
+
+    var untrusted_cfg = http_client.ClientConfig.default()
+    http_client.ClientConfig.set_now_unix_secs(inout untrusted_cfg, now_valid)
+    var untrusted_cli = http_client.HttpClient.with_config(move untrusted_cfg)
+    var saw_untrusted = false
+    let _ = http_client.HttpClient.get(inout untrusted_cli, String.as_str(u_tls)) catch |e| {
+        saw_untrusted = http_client.ClientError.eq(
+            in e,
+            in http_client.ClientError.TlsFailed(tls13.TlsError.BadCertificate(x509.X509Error.UntrustedRoot)),
+        )
+        empty_http_resp()
+    }
+    assert(saw_untrusted)
+    http_client.HttpClient.close(inout untrusted_cli)
+
+    let (wpid, wstatus) = linux.wait4(pid, 0)
+    assert((wpid == pid) and (wstatus == 0))
+}
+
+fn main() needs Alloc {
+    test_url_builder_and_helpers()
+    test_ws_in_memory_and_protocol_rejections()
+    test_loopback_wss_and_http_https()
+    io.println("http ws url client ok")
+}
+)stria";
+
 void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::filesystem::path& workDir,
                             std::string_view expectedStdout, const std::string& binPrefix)
 {
@@ -1315,6 +2203,62 @@ version = "0.1.0"
 
     // 3. Self-hosted native x86-64 backend under empty PATH.
     const auto nativeBin = guard.path() / "dualstacknete2e_native";
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult buildRes =
+            runCommand({selfHost->native.string(), "build-native", guard.path().string(), "-o", nativeBin.string()});
+        ASSERT_EQ(buildRes.exitCode, 0) << buildRes.stdoutText << "\n" << buildRes.stderrText;
+        EXPECT_TRUE(buildRes.stderrText.empty()) << buildRes.stderrText;
+    }
+
+    const ProcResult nativeRun = runCommand({nativeBin.string()});
+    EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stdoutText << "\n" << nativeRun.stderrText;
+    EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
+    EXPECT_EQ(nativeRun.stdoutText, kExpected);
+}
+
+TEST(StdNetProtocolsTest, HttpWsUrlClientEndToEndAllThreeBackends)
+{
+    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDir.string());
+    const auto dir = StriaTest::makeUniqueTempDir("stria_http_ws_url_client_e2e");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "httpwsurlcliente2e"
+version = "0.1.0"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", kHttpWsUrlClientMainSrc));
+
+    constexpr std::string_view kExpected = "http ws url client ok\n";
+
+    // 1. Bootstrap compiler (C11).
+    const ProcResult runRes = runCommand({STRIA_BIN_PATH, "run", guard.path().string()});
+    ASSERT_EQ(runRes.exitCode, 0) << "stderr:\n" << runRes.stderrText;
+    EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
+    EXPECT_EQ(runRes.stdoutText, kExpected);
+
+    const auto cPath = guard.path() / "httpwsurlcliente2e_boot.c";
+    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", cPath.string()});
+    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+    compileAndRunStrictC11(cPath, guard.path(), kExpected, "httpwsurlcliente2e_boot_cc");
+
+    // 2. Self-hosted compiler C11 backend (stria emit-c).
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto selfCPath = guard.path() / "httpwsurlcliente2e_self.c";
+    const ProcResult selfEmitRes =
+        runCommand({selfHost->native.string(), "emit-c", guard.path().string(), "-o", selfCPath.string()});
+    ASSERT_EQ(selfEmitRes.exitCode, 0) << selfEmitRes.stdoutText << "\n" << selfEmitRes.stderrText;
+    EXPECT_TRUE(selfEmitRes.stderrText.empty()) << selfEmitRes.stderrText;
+    compileAndRunStrictC11(selfCPath, guard.path(), kExpected, "httpwsurlcliente2e_self_cc");
+
+    // 3. Self-hosted native x86-64 backend under empty PATH.
+    const auto nativeBin = guard.path() / "httpwsurlcliente2e_native";
     {
         const StriaTest::ScopedSetEnv emptyPath("PATH", "");
         const ProcResult buildRes =

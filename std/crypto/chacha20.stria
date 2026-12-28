@@ -448,6 +448,29 @@ pub fn open(
     move pt_buf
 }
 
+// Verifies the RFC 8439 ChaCha20-Poly1305 tag in constant time and decrypts buf in place without heap allocation.
+pub fn open_in_place(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: view [u8],
+    inout buf: view mut [u8],
+    tag: [u8; 16],
+) fails AeadError {
+    let n = Slice.len(buf)
+    if u64.from(n) > (0xFFFF_FFFFu64 * 64u64) {
+        fail AeadError.InputTooLong
+    }
+    var expected = poly1305_aead_tag(key, nonce, aad, Slice.as_view(buf))
+    let ok = ct.eq_bytes(Slice.as_view(expected), Slice.as_view(tag))
+    var exp_mut = Slice.as_mut(inout expected)
+    ct.zeroize(inout exp_mut)
+    if !ok {
+        ct.zeroize(inout buf)
+        fail AeadError.AuthFailed
+    }
+    xor_stream(key, nonce, 1u32, inout buf)?
+}
+
 fn zeroize_u32_16(inout words: [u32; 16]) {
     let barrier = Atomic.[u32].new(0u32)
     let z = Atomic.load(barrier, .seq_cst)
@@ -726,6 +749,30 @@ test "chacha20 poly1305 and aead match rfc 8439 vectors and reject tampering" {
         Vec.[u8].new()
     }
     assert(rejected_ct)
+
+    // In-place open_in_place: valid decrypt and tamper zeroization.
+    var ip_ok = Vec.[u8].with_capacity(Vec.len(ct_out))
+    Vec.extend_from_slice(inout ip_ok, Vec.as_slice(ct_out))
+    var ip_ok_m = Vec.as_mut_slice(inout ip_ok)
+    open_in_place(aead_k.bytes, aead_n.bytes, Slice.as_view(aead_aad.bytes), inout ip_ok_m, tag_out) catch |_| {
+        assert(false)
+    }
+    assert(Vec.as_slice(ip_ok) == pt)
+
+    var ip_bad = Vec.[u8].with_capacity(Vec.len(ct_out))
+    Vec.extend_from_slice(inout ip_bad, Vec.as_slice(ct_out))
+    var ip_bad_m = Vec.as_mut_slice(inout ip_bad)
+    var rej_ip = false
+    open_in_place(aead_k.bytes, aead_n.bytes, Slice.as_view(aead_aad.bytes), inout ip_bad_m, bad_tag) catch |e| {
+        match e {
+            .AuthFailed => { rej_ip = true },
+            .InputTooLong => { assert(false) },
+        }
+    }
+    assert(rej_ip)
+    for i in 0usize..Vec.len(ip_bad) {
+        assert(ip_bad[i] == 0u8)
+    }
 
     // Tampered AAD rejection.
     var bad_aad = aead_aad
