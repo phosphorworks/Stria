@@ -1577,6 +1577,25 @@ private:
                     }
                     return targetEnv.capByName.at(sit->second);
                 }
+                if (const auto csit = targetEnv.capsetSymByStr.find(cname); csit != targetEnv.capsetSymByStr.end()) {
+                    if (targetMod != m_curMod && !targetEnv.capsetIsPub.at(csit->second)) {
+                        m_diags.error("E_SEMA_PRIVATE_ITEM", sp,
+                                      "capset '" + std::string(cname) + "' in module '" + targetEnv.pathStr
+                                          + "' is private",
+                                      "mark the declaration `pub` to export it");
+                    }
+                    std::vector<CapId> expanded;
+                    (void)resolveCapsetInModule(targetMod, csit->second, &expanded);
+                    if (expanded.size() == 1) {
+                        return expanded[0];
+                    }
+                    if (reportUnknown) {
+                        m_diags.error("E_SEMA_UNKNOWN_CAP", sp,
+                                      "capset '" + std::string(path) + "' expands to " + std::to_string(expanded.size())
+                                          + " capabilities. Use a single capability.");
+                    }
+                    return kInvalidCap;
+                }
             }
             if (reportUnknown) {
                 m_diags.error("E_SEMA_UNKNOWN_CAP", sp, "unknown capability '" + std::string(path) + "'");
@@ -1585,6 +1604,19 @@ private:
         }
         if (const auto sit = curMod().capSymByStr.find(path); sit != curMod().capSymByStr.end()) {
             return curMod().capByName.at(sit->second);
+        }
+        if (const auto csit = curMod().capsetSymByStr.find(path); csit != curMod().capsetSymByStr.end()) {
+            std::vector<CapId> expanded;
+            (void)resolveCapsetInModule(m_curMod, csit->second, &expanded);
+            if (expanded.size() == 1) {
+                return expanded[0];
+            }
+            if (reportUnknown) {
+                m_diags.error("E_SEMA_UNKNOWN_CAP", sp,
+                              "capset '" + std::string(path) + "' expands to " + std::to_string(expanded.size())
+                                  + " capabilities. Use a single capability.");
+            }
+            return kInvalidCap;
         }
         if (reportUnknown) {
             m_diags.error("E_SEMA_UNKNOWN_CAP", sp, "unknown capability '" + std::string(path) + "'");
@@ -16512,6 +16544,15 @@ private:
                 setNode(pathNode, m_out.caps[cit->second].handlerType, TargetKind::CapHandlerLit, cit->second);
                 return checkCapHandlerLit(id, cit->second);
             }
+            if (const auto csit = curMod().capsetByName.find(psym); csit != curMod().capsetByName.end()) {
+                std::vector<CapId> expanded;
+                (void)resolveCapsetInModule(m_curMod, psym, &expanded);
+                if (expanded.size() == 1) {
+                    const CapId cid = expanded[0];
+                    setNode(pathNode, m_out.caps[cid].handlerType, TargetKind::CapHandlerLit, cid);
+                    return checkCapHandlerLit(id, cid);
+                }
+            }
             if (psv == "CError") {
                 ty = m_out.cErrorType;
                 setNode(pathNode, ty, TargetKind::TypeName, ty);
@@ -16557,6 +16598,22 @@ private:
                         const CapId cid = targetEnv.capByName.at(csit->second);
                         setNode(pathNode, m_out.caps[cid].handlerType, TargetKind::CapHandlerLit, cid);
                         return checkCapHandlerLit(id, cid);
+                    }
+                    if (const auto csit = targetEnv.capsetSymByStr.find(tname);
+                        csit != targetEnv.capsetSymByStr.end()) {
+                        if (ait->second != m_curMod && !targetEnv.capsetIsPub.at(csit->second)) {
+                            m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[pathNode],
+                                          "capset '" + std::string(tname) + "' in module '" + targetEnv.pathStr
+                                              + "' is private",
+                                          "mark the declaration `pub` to export it");
+                        }
+                        std::vector<CapId> expanded;
+                        (void)resolveCapsetInModule(ait->second, csit->second, &expanded);
+                        if (expanded.size() == 1) {
+                            const CapId cid = expanded[0];
+                            setNode(pathNode, m_out.caps[cid].handlerType, TargetKind::CapHandlerLit, cid);
+                            return checkCapHandlerLit(id, cid);
+                        }
                     }
                     if (const GenericTemplate* tmpl = lookupGenericTypeTemplate(
                             ait->second, tname, m_ast.spans[pathNode], /*reportMissing=*/false)) {
@@ -24297,6 +24354,13 @@ private:
                 if (const auto cit = curMod().capByName.find(qsym); cit != curMod().capByName.end()) {
                     return checkCapMethodCall(id, cit->second, mname, s, c, allowFallible);
                 }
+                if (const auto csit = curMod().capsetByName.find(qsym); csit != curMod().capsetByName.end()) {
+                    std::vector<CapId> expanded;
+                    (void)resolveCapsetInModule(m_curMod, qsym, &expanded);
+                    if (expanded.size() == 1) {
+                        return checkCapMethodCall(id, expanded[0], mname, s, c, allowFallible);
+                    }
+                }
 
                 // Imported module function call: `alias.fn(...)`
                 if (const auto ait = curMod().importAliasToModId.find(qsym); ait != curMod().importAliasToModId.end()) {
@@ -24463,6 +24527,20 @@ private:
                             }
                             return checkCapMethodCall(id, targetEnv.capByName.at(csit->second), mname, s, c,
                                                       allowFallible);
+                        }
+                        if (const auto csit = targetEnv.capsetSymByStr.find(tname);
+                            csit != targetEnv.capsetSymByStr.end()) {
+                            if (ait->second != m_curMod && !targetEnv.capsetIsPub.at(csit->second)) {
+                                m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[qual],
+                                              "capset '" + std::string(tname) + "' in module '" + targetEnv.pathStr
+                                                  + "' is private",
+                                              "mark the declaration `pub` to export it");
+                            }
+                            std::vector<CapId> expanded;
+                            (void)resolveCapsetInModule(ait->second, csit->second, &expanded);
+                            if (expanded.size() == 1) {
+                                return checkCapMethodCall(id, expanded[0], mname, s, c, allowFallible);
+                            }
                         }
                         if (const GenericTemplate* gtmpl = lookupGenericTypeTemplate(
                                 ait->second, tname, m_ast.spans[qual], /*reportMissing=*/false)) {

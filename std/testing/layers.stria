@@ -3,16 +3,31 @@
 
 module std/testing/layers
 
-// Deterministic in-memory test capability layers: FakeClock, SeededRng, TestEnv, and TestStdio.
+// Deterministic in-memory test capability layers: FakeClock, SeededRng, TestEnv, TestStdio, and MemFs/Fs contract.
 
 import std/algo as algo
 import std/collections/str_map as str_map
+import std/fs/vfs as fsvfs
+import std/fs/path as fs_path
 import std/io/stream as stream
 import std/mem as mem
+import std/os/memfs as memfs
 import std/rand/xoshiro256 as xoshiro
 import std/time/civil as civil
 import std/time/duration as duration
 import std/traits as traits
+
+pub type FsError = fsvfs.FsError
+pub type FileKind = fsvfs.FileKind
+pub type Metadata = fsvfs.Metadata
+pub type WalkEntry = fsvfs.WalkEntry
+pub type MemFs = memfs.MemFs
+pub capset Fs = fsvfs.Fs
+
+// Executes f with the unified Fs capability bound to shared MemFs.
+pub fn with_mem_fs[R](in shared: WeakLock[MemFs], f: fn mut() -> R needs Fs, Alloc) -> R needs Alloc {
+    memfs.with_mem_fs(in shared, f)
+}
 
 const NS_PER_MILLI: i64 = 1000000i64
 const NS_PER_SEC: i64 = 1000000000i64
@@ -648,10 +663,530 @@ fn verify_layers_allocs() needs Alloc {
     assert(TestStdio.bytes_written(in full_io) == 5usize)
 }
 
+// Runs the shared filesystem contract suite against the active Fs capability under root.
+// Callers may bind Fs to MemFs via with_mem_fs or to the OS filesystem inside a TempDir via with_os_fs.
+pub fn fs_contract(root: Str) needs Fs, Alloc {
+    let work = fs_path.join(root, "contract_work")
+    let work_s = String.as_str(work)
+    let sub = fs_path.join(work_s, "a/b")
+    let sub_s = String.as_str(sub)
+
+    // 1. Directory creation, existence, and kind queries.
+    let _ = (fsvfs.mkdir_all(sub_s) catch |_| assert(false))
+    assert(fsvfs.exists(work_s) and fsvfs.is_dir(work_s) and !fsvfs.is_file(work_s))
+    assert(fsvfs.exists(sub_s) and fsvfs.is_dir(sub_s))
+
+    // 2. File write, append, read, read_file_bounded, and read_to_string.
+    let f1 = fs_path.join(sub_s, "hello.txt")
+    let f1_s = String.as_str(f1)
+    let _ = (fsvfs.write_file(f1_s, "hello") catch |_| assert(false))
+    let _ = (fsvfs.append_file(f1_s, " world") catch |_| assert(false))
+    assert(fsvfs.exists(f1_s) and fsvfs.is_file(f1_s) and !fsvfs.is_dir(f1_s))
+
+    let raw = fsvfs.read_file(f1_s) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(raw) == "hello world")
+
+    let bnd = fsvfs.read_file_bounded(f1_s, 11usize) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(bnd) == "hello world")
+
+    var saw_too_large = false
+    let _ = (fsvfs.read_file_bounded(f1_s, 10usize) catch |e| {
+        saw_too_large = FsError.eq(in e, in FsError.FileTooLarge)
+        Vec.[u8].new()
+    })
+    assert(saw_too_large)
+
+    let txt = fsvfs.read_to_string(f1_s) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(txt) == "hello world")
+
+    // 3. stat, chmod/set_permissions, and copy_file (including permission narrowing and same-file no-op).
+    let _ = (fsvfs.chmod(f1_s, 384u32) catch |_| assert(false))
+    let m1 = fsvfs.stat(f1_s) catch |_| {
+        assert(false)
+        Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    assert(Metadata.is_file(in m1) and (Metadata.len(in m1) == 11u64) and (Metadata.permissions(in m1) == 384u32))
+
+    let f2 = fs_path.join(sub_s, "copy.txt")
+    let f2_s = String.as_str(f2)
+    let _ = (fsvfs.write_file(f2_s, "old-longer-content") catch |_| assert(false))
+    let _ = (fsvfs.set_permissions(f2_s, 420u32) catch |_| assert(false))
+    let copied_n = fsvfs.copy_file(f1_s, f2_s) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert(copied_n == 11u64)
+    let m2 = fsvfs.stat(f2_s) catch |_| {
+        assert(false)
+        Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    assert((Metadata.len(in m2) == 11u64) and (Metadata.permissions(in m2) == 384u32))
+    let copy_txt = fsvfs.read_to_string(f2_s) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(copy_txt) == "hello world")
+
+    let same_n = fsvfs.copy_file(f1_s, f1_s) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert(same_n == 11u64)
+    let still_ok = fsvfs.read_to_string(f1_s) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(still_ok) == "hello world")
+
+    // 4. hard_link shares data across writes and survives removal of original name.
+    let hl = fs_path.join(sub_s, "hard.txt")
+    let hl_s = String.as_str(hl)
+    let _ = (fsvfs.hard_link(f1_s, hl_s) catch |_| assert(false))
+    let _ = (fsvfs.append_file(hl_s, "!") catch |_| assert(false))
+    let via_orig = fsvfs.read_to_string(f1_s) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(via_orig) == "hello world!")
+    let same_ino_n = fsvfs.copy_file(f1_s, hl_s) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert(same_ino_n == 12u64)
+    let _ = (fsvfs.remove_file(f1_s) catch |_| assert(false))
+    assert(!fsvfs.exists(f1_s))
+    let after_rm = fsvfs.read_to_string(hl_s) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(after_rm) == "hello world!")
+
+    // 5. symlink, read_link, stat vs lstat, and canonicalize.
+    let sl = fs_path.join(work_s, "link_hard")
+    let sl_s = String.as_str(sl)
+    let _ = (fsvfs.symlink(hl_s, sl_s) catch |_| assert(false))
+    let sl_target = fsvfs.read_link(sl_s) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(sl_target) == hl_s)
+
+    let lm = fsvfs.lstat(sl_s) catch |_| {
+        assert(false)
+        Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    let sm = fsvfs.symlink_metadata(sl_s) catch |_| {
+        assert(false)
+        Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    let fm = fsvfs.stat(sl_s) catch |_| {
+        assert(false)
+        Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    assert(Metadata.is_symlink(in lm) and Metadata.eq(in lm, in sm) and Metadata.is_file(in fm))
+
+    let c_sl = fsvfs.canonicalize(sl_s) catch |_| {
+        assert(false)
+        String.new()
+    }
+    let c_hl = fsvfs.canonicalize(hl_s) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(fs_path.is_absolute(String.as_str(c_sl)) and (String.as_str(c_sl) == String.as_str(c_hl)))
+
+    // Trailing slash on regular file fails NotADirectory in canonicalize.
+    let hl_slash = String.fmt("{}/", hl_s)
+    var saw_canon_not_dir = false
+    let _ = (fsvfs.canonicalize(String.as_str(hl_slash)) catch |e| {
+        saw_canon_not_dir = FsError.eq(in e, in FsError.NotADirectory)
+        String.new()
+    })
+    assert(saw_canon_not_dir)
+
+    // 6. rename (file + directory subtree) and read_dir.
+    let f2_moved = fs_path.join(sub_s, "moved.txt")
+    let _ = (fsvfs.rename(f2_s, String.as_str(f2_moved)) catch |_| assert(false))
+    assert(!fsvfs.exists(f2_s) and fsvfs.is_file(String.as_str(f2_moved)))
+
+    var names = fsvfs.read_dir(sub_s) catch |_| {
+        assert(false)
+        Vec.[String].new()
+    }
+    algo.sort_vec.[String](inout names)
+    assert(Vec.len(names) == 2usize)
+    assert((String.as_str(names[0usize]) == "hard.txt") and (String.as_str(names[1usize]) == "moved.txt"))
+
+    let a_old = fs_path.join(work_s, "a")
+    let a_new = fs_path.join(work_s, "a2")
+    let _ = (fsvfs.rename(String.as_str(a_old), String.as_str(a_new)) catch |_| assert(false))
+    let moved_in_a2 = fs_path.join(String.as_str(a_new), "b/moved.txt")
+    assert(fsvfs.is_file(String.as_str(moved_in_a2)))
+
+    // 7. walk_dir does not follow directory symlinks and honors max_depth and early stop.
+    let back_link = fs_path.join(String.as_str(a_new), "back_to_work")
+    let _ = (fsvfs.symlink(work_s, String.as_str(back_link)) catch |_| assert(false))
+    var walked = Vec.[WalkEntry].new()
+    let _ = (fsvfs.walk_dir(work_s, inout walked) catch |_| assert(false))
+    // Entries: a2, a2/b, a2/b/hard.txt, a2/b/moved.txt, a2/back_to_work, link_hard.
+    assert(Vec.len(walked) == 6usize)
+    assert((String.as_str(walked[0usize].name) == "a2") and (walked[0usize].depth == 1usize))
+    assert((String.as_str(walked[4usize].name) == "back_to_work") and FileKind.eq(in walked[4usize].kind, in FileKind.Symlink))
+
+    var d1 = Vec.[WalkEntry].new()
+    let _ = (fsvfs.walk_dir_with_max_depth(work_s, 1usize, inout d1) catch |_| assert(false))
+    assert(Vec.len(d1) == 2usize)
+
+    var early_cnt: usize = 0usize
+    let _ = (fsvfs.walk_dir_each(work_s, Option.[usize].None, |in _e| {
+        early_cnt = early_cnt + 1usize
+        early_cnt < 2usize
+        }) catch |_| assert(false))
+    assert(early_cnt == 2usize)
+
+    // 8. Trailing-slash symlink removal preserves target directory.
+    let dir_target = fs_path.join(work_s, "keep_dir")
+    let _ = (fsvfs.mkdir(String.as_str(dir_target)) catch |_| assert(false))
+    let keep_file = fs_path.join(String.as_str(dir_target), "keep.txt")
+    let _ = (fsvfs.write_file(String.as_str(keep_file), "ok") catch |_| assert(false))
+    let dir_link = fs_path.join(work_s, "dir_link")
+    let _ = (fsvfs.symlink(String.as_str(dir_target), String.as_str(dir_link)) catch |_| assert(false))
+    let dir_link_slash = String.fmt("{}/", String.as_str(dir_link))
+    let _ = (fsvfs.remove_dir_all(String.as_str(dir_link_slash)) catch |_| assert(false))
+    assert(!fsvfs.exists(String.as_str(dir_link)) and fsvfs.is_file(String.as_str(keep_file)))
+
+    // 9. Error-case parity across MemFs and real OS.
+    let missing = fs_path.join(work_s, "no_such_entry")
+    var saw_not_found = false
+    let _ = (fsvfs.stat(String.as_str(missing)) catch |e| {
+        saw_not_found = FsError.eq(in e, in FsError.NotFound)
+        Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    })
+    assert(saw_not_found)
+
+    var saw_already_exists = false
+    let _ = (fsvfs.mkdir(String.as_str(dir_target)) catch |e| {
+        saw_already_exists = FsError.eq(in e, in FsError.AlreadyExists)
+    })
+    assert(saw_already_exists)
+
+    var saw_not_empty = false
+    let _ = (fsvfs.remove_dir(String.as_str(dir_target)) catch |e| {
+        saw_not_empty = FsError.eq(in e, in FsError.DirectoryNotEmpty)
+    })
+    assert(saw_not_empty)
+
+    var saw_is_dir = false
+    let _ = (fsvfs.read_file(String.as_str(dir_target)) catch |e| {
+        saw_is_dir = FsError.eq(in e, in FsError.IsADirectory)
+        Vec.[u8].new()
+    })
+    assert(saw_is_dir)
+
+    var saw_rm_file_dir = false
+    let _ = (fsvfs.remove_file(String.as_str(dir_target)) catch |e| {
+        saw_rm_file_dir = FsError.eq(in e, in FsError.IsADirectory)
+    })
+    assert(saw_rm_file_dir)
+
+    var saw_not_dir_rd = false
+    let _ = (fsvfs.read_dir(String.as_str(keep_file)) catch |e| {
+        saw_not_dir_rd = FsError.eq(in e, in FsError.NotADirectory)
+        Vec.[String].new()
+    })
+    assert(saw_not_dir_rd)
+
+    var saw_not_dir_rmd = false
+    let _ = (fsvfs.remove_dir(String.as_str(keep_file)) catch |e| {
+        saw_not_dir_rmd = FsError.eq(in e, in FsError.NotADirectory)
+    })
+    assert(saw_not_dir_rmd)
+
+    var saw_rl_invalid = false
+    let _ = (fsvfs.read_link(String.as_str(keep_file)) catch |e| {
+        saw_rl_invalid = FsError.eq(in e, in FsError.InvalidInput)
+        String.new()
+    })
+    assert(saw_rl_invalid)
+
+    var saw_empty_mkdir = false
+    let _ = (fsvfs.mkdir_all("") catch |e| {
+        saw_empty_mkdir = FsError.eq(in e, in FsError.InvalidInput)
+    })
+    assert(saw_empty_mkdir)
+
+    var saw_rm_root = false
+    let _ = (fsvfs.remove_dir_all("/") catch |e| {
+        saw_rm_root = FsError.eq(in e, in FsError.InvalidInput)
+    })
+    assert(saw_rm_root)
+
+    let missing_parent_f = fs_path.join(work_s, "absent_parent/file.txt")
+    var saw_missing_parent = false
+    let _ = (fsvfs.write_file(String.as_str(missing_parent_f), "x") catch |e| {
+        saw_missing_parent = FsError.eq(in e, in FsError.NotFound)
+    })
+    assert(saw_missing_parent)
+
+    let desc_dst = fs_path.join(String.as_str(dir_target), "child")
+    var saw_rename_desc = false
+    let _ = (fsvfs.rename(String.as_str(dir_target), String.as_str(desc_dst)) catch |e| {
+        saw_rename_desc = FsError.eq(in e, in FsError.InvalidInput)
+    })
+    assert(saw_rename_desc)
+
+    let loop_a = fs_path.join(work_s, "loop_a")
+    let loop_b = fs_path.join(work_s, "loop_b")
+    let _ = (fsvfs.symlink(String.as_str(loop_b), String.as_str(loop_a)) catch |_| assert(false))
+    let _ = (fsvfs.symlink(String.as_str(loop_a), String.as_str(loop_b)) catch |_| assert(false))
+    var saw_loop = false
+    let _ = (fsvfs.stat(String.as_str(loop_a)) catch |e| {
+        saw_loop = FsError.eq(in e, in FsError.Loop)
+        Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    })
+    assert(saw_loop)
+
+    // 10. Hard-link same-inode rename no-op, symlink + .. traversal, rename/copy/trailing-slash parity, and remove_dir_all hard-link preservation.
+    let parity_dir = fs_path.join(work_s, "parity")
+    let parity_s = String.as_str(parity_dir)
+    let _ = (fsvfs.mkdir(parity_s) catch |_| assert(false))
+
+    // 10a. Same-inode hard-link rename is a POSIX no-op leaving both links intact.
+    let hl_a = fs_path.join(parity_s, "hl_a.txt")
+    let hl_b = fs_path.join(parity_s, "hl_b.txt")
+    let _ = (fsvfs.write_file(String.as_str(hl_a), "same-inode") catch |_| assert(false))
+    let _ = (fsvfs.hard_link(String.as_str(hl_a), String.as_str(hl_b)) catch |_| assert(false))
+    let _ = (fsvfs.rename(String.as_str(hl_a), String.as_str(hl_b)) catch |_| assert(false))
+    assert(fsvfs.is_file(String.as_str(hl_a)) and fsvfs.is_file(String.as_str(hl_b)))
+    let hl_a_txt = fsvfs.read_to_string(String.as_str(hl_a)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(hl_a_txt) == "same-inode")
+
+    // 10b. Symlink + .. traversal resolves the symlink before applying .., and rejects non-dir / missing .. parents.
+    let sym_tree = fs_path.join(parity_s, "sym_tree")
+    let sym_sub = fs_path.join(String.as_str(sym_tree), "sub")
+    let _ = (fsvfs.mkdir_all(String.as_str(sym_sub)) catch |_| assert(false))
+    let sib_file = fs_path.join(String.as_str(sym_tree), "sibling.txt")
+    let _ = (fsvfs.write_file(String.as_str(sib_file), "from-sibling") catch |_| assert(false))
+    let sub_link = fs_path.join(parity_s, "sub_link")
+    let _ = (fsvfs.symlink(String.as_str(sym_sub), String.as_str(sub_link)) catch |_| assert(false))
+    let via_dotdot = String.fmt("{}/../sibling.txt", String.as_str(sub_link))
+    let sib_txt = fsvfs.read_to_string(String.as_str(via_dotdot)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(sib_txt) == "from-sibling")
+
+    let file_dotdot = String.fmt("{}/../hl_b.txt", String.as_str(hl_a))
+    var saw_file_dotdot_not_dir = false
+    let _ = (fsvfs.stat(String.as_str(file_dotdot)) catch |e| {
+        saw_file_dotdot_not_dir = FsError.eq(in e, in FsError.NotADirectory)
+        Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    })
+    assert(saw_file_dotdot_not_dir)
+
+    let missing_dotdot = String.fmt("{}/absent_mid/../hl_a.txt", parity_s)
+    var saw_missing_dotdot = false
+    let _ = (fsvfs.stat(String.as_str(missing_dotdot)) catch |e| {
+        saw_missing_dotdot = FsError.eq(in e, in FsError.NotFound)
+        Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    })
+    assert(saw_missing_dotdot)
+
+    let dangling_link = fs_path.join(parity_s, "dangling")
+    let dangling_tgt = fs_path.join(parity_s, "dangling_target_missing")
+    let _ = (fsvfs.symlink(String.as_str(dangling_tgt), String.as_str(dangling_link)) catch |_| assert(false))
+    let dangling_sub = fs_path.join(String.as_str(dangling_link), "child")
+    var saw_dangling_mkdir = false
+    let _ = (fsvfs.mkdir_all(String.as_str(dangling_sub)) catch |e| {
+        saw_dangling_mkdir = FsError.eq(in e, in FsError.AlreadyExists)
+    })
+    assert(saw_dangling_mkdir)
+
+    // 10c. Rename overwrite parity: file->file, dir->empty dir, reject non-empty dir and file/dir mismatches.
+    let ov_src = fs_path.join(parity_s, "ov_src.txt")
+    let ov_dst = fs_path.join(parity_s, "ov_dst.txt")
+    let _ = (fsvfs.write_file(String.as_str(ov_src), "new-data") catch |_| assert(false))
+    let _ = (fsvfs.write_file(String.as_str(ov_dst), "old-data") catch |_| assert(false))
+    let _ = (fsvfs.rename(String.as_str(ov_src), String.as_str(ov_dst)) catch |_| assert(false))
+    assert(!fsvfs.exists(String.as_str(ov_src)))
+    let ov_txt = fsvfs.read_to_string(String.as_str(ov_dst)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(ov_txt) == "new-data")
+
+    let d_src = fs_path.join(parity_s, "d_src")
+    let d_empty = fs_path.join(parity_s, "d_empty")
+    let d_full = fs_path.join(parity_s, "d_full")
+    let _ = (fsvfs.mkdir(String.as_str(d_src)) catch |_| assert(false))
+    let _ = (fsvfs.mkdir(String.as_str(d_empty)) catch |_| assert(false))
+    let _ = (fsvfs.mkdir(String.as_str(d_full)) catch |_| assert(false))
+    let d_src_f = fs_path.join(String.as_str(d_src), "in_src.txt")
+    let d_full_f = fs_path.join(String.as_str(d_full), "in_full.txt")
+    let _ = (fsvfs.write_file(String.as_str(d_src_f), "moved-dir") catch |_| assert(false))
+    let _ = (fsvfs.write_file(String.as_str(d_full_f), "blocker") catch |_| assert(false))
+
+    var saw_ren_nonempty = false
+    let _ = (fsvfs.rename(String.as_str(d_src), String.as_str(d_full)) catch |e| {
+        saw_ren_nonempty = FsError.eq(in e, in FsError.DirectoryNotEmpty)
+    })
+    assert(saw_ren_nonempty)
+
+    var saw_ren_file_to_dir = false
+    let _ = (fsvfs.rename(String.as_str(ov_dst), String.as_str(d_empty)) catch |e| {
+        saw_ren_file_to_dir = FsError.eq(in e, in FsError.IsADirectory)
+    })
+    assert(saw_ren_file_to_dir)
+
+    var saw_ren_dir_to_file = false
+    let _ = (fsvfs.rename(String.as_str(d_src), String.as_str(ov_dst)) catch |e| {
+        saw_ren_dir_to_file = FsError.eq(in e, in FsError.NotADirectory)
+    })
+    assert(saw_ren_dir_to_file)
+
+    let _ = (fsvfs.rename(String.as_str(d_src), String.as_str(d_empty)) catch |_| assert(false))
+    let moved_dir_f = fs_path.join(String.as_str(d_empty), "in_src.txt")
+    assert(!fsvfs.exists(String.as_str(d_src)) and fsvfs.is_file(String.as_str(moved_dir_f)))
+
+    // 10d. copy_file error parity and trailing-slash error parity.
+    var saw_copy_dir = false
+    let _ = (fsvfs.copy_file(String.as_str(d_full), String.as_str(ov_dst)) catch |e| {
+        saw_copy_dir = FsError.eq(in e, in FsError.IsADirectory)
+        0u64
+    })
+    assert(saw_copy_dir)
+
+    let ov_dst_slash = String.fmt("{}/", String.as_str(ov_dst))
+    let d_full_slash = String.fmt("{}/", String.as_str(d_full))
+    let missing_slash = String.fmt("{}/no_such_copy_src/", parity_s)
+
+    var saw_copy_missing_first = false
+    let _ = (fsvfs.copy_file(String.as_str(missing_slash), String.as_str(ov_dst_slash)) catch |e| {
+        saw_copy_missing_first = FsError.eq(in e, in FsError.NotFound)
+        0u64
+    })
+    assert(saw_copy_missing_first)
+
+    var saw_copy_file_slash = false
+    let _ = (fsvfs.copy_file(String.as_str(ov_dst_slash), String.as_str(hl_b)) catch |e| {
+        saw_copy_file_slash = FsError.eq(in e, in FsError.NotADirectory)
+        0u64
+    })
+    assert(saw_copy_file_slash)
+
+    var saw_stat_file_slash = false
+    let _ = (fsvfs.stat(String.as_str(ov_dst_slash)) catch |e| {
+        saw_stat_file_slash = FsError.eq(in e, in FsError.NotADirectory)
+        Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    })
+    assert(saw_stat_file_slash)
+
+    var saw_read_file_slash = false
+    let _ = (fsvfs.read_file(String.as_str(ov_dst_slash)) catch |e| {
+        saw_read_file_slash = FsError.eq(in e, in FsError.NotADirectory)
+        Vec.[u8].new()
+    })
+    assert(saw_read_file_slash)
+
+    var saw_readlink_file_slash = false
+    let _ = (fsvfs.read_link(String.as_str(ov_dst_slash)) catch |e| {
+        saw_readlink_file_slash = FsError.eq(in e, in FsError.NotADirectory)
+        String.new()
+    })
+    assert(saw_readlink_file_slash)
+
+    var saw_readlink_dir_slash = false
+    let _ = (fsvfs.read_link(String.as_str(d_full_slash)) catch |e| {
+        saw_readlink_dir_slash = FsError.eq(in e, in FsError.InvalidInput)
+        String.new()
+    })
+    assert(saw_readlink_dir_slash)
+
+    var saw_rm_file_slash = false
+    let _ = (fsvfs.remove_file(String.as_str(ov_dst_slash)) catch |e| {
+        saw_rm_file_slash = FsError.eq(in e, in FsError.NotADirectory)
+    })
+    assert(saw_rm_file_slash)
+
+    var saw_rm_dir_slash = false
+    let _ = (fsvfs.remove_file(String.as_str(d_full_slash)) catch |e| {
+        saw_rm_dir_slash = FsError.eq(in e, in FsError.IsADirectory)
+    })
+    assert(saw_rm_dir_slash)
+
+    let fresh_dst = fs_path.join(parity_s, "fresh_dst")
+    let fresh_dst_slash = String.fmt("{}/", String.as_str(fresh_dst))
+    var saw_ren_src_slash = false
+    let _ = (fsvfs.rename(String.as_str(ov_dst_slash), String.as_str(fresh_dst)) catch |e| {
+        saw_ren_src_slash = FsError.eq(in e, in FsError.NotADirectory)
+    })
+    assert(saw_ren_src_slash)
+
+    var saw_ren_dst_slash = false
+    let _ = (fsvfs.rename(String.as_str(ov_dst), String.as_str(fresh_dst_slash)) catch |e| {
+        saw_ren_dst_slash = FsError.eq(in e, in FsError.NotADirectory)
+    })
+    assert(saw_ren_dst_slash)
+
+    var saw_hl_src_slash = false
+    let _ = (fsvfs.hard_link(String.as_str(ov_dst_slash), String.as_str(fresh_dst)) catch |e| {
+        saw_hl_src_slash = FsError.eq(in e, in FsError.NotADirectory)
+    })
+    assert(saw_hl_src_slash)
+
+    // 10e. remove_dir_all preserves an external hard-linked sibling.
+    let ext_sib = fs_path.join(parity_s, "ext_sibling.txt")
+    let rm_tree = fs_path.join(parity_s, "rm_tree")
+    let _ = (fsvfs.mkdir(String.as_str(rm_tree)) catch |_| assert(false))
+    let inner_hl = fs_path.join(String.as_str(rm_tree), "inner_link.txt")
+    let _ = (fsvfs.write_file(String.as_str(inner_hl), "survives-rm-tree") catch |_| assert(false))
+    let _ = (fsvfs.hard_link(String.as_str(inner_hl), String.as_str(ext_sib)) catch |_| assert(false))
+    let _ = (fsvfs.remove_dir_all(String.as_str(rm_tree)) catch |_| assert(false))
+    assert(!fsvfs.exists(String.as_str(rm_tree)) and fsvfs.is_file(String.as_str(ext_sib)))
+    let ext_txt = fsvfs.read_to_string(String.as_str(ext_sib)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(ext_txt) == "survives-rm-tree")
+
+    // 11. Clean up empty dir and whole contract tree.
+    let empty_d = fs_path.join(work_s, "empty_dir")
+    let _ = (fsvfs.mkdir(String.as_str(empty_d)) catch |_| assert(false))
+    let _ = (fsvfs.remove_dir(String.as_str(empty_d)) catch |_| assert(false))
+    assert(!fsvfs.exists(String.as_str(empty_d)))
+
+    let _ = (fsvfs.remove_dir_all(work_s) catch |_| assert(false))
+    assert(!fsvfs.exists(work_s))
+}
+
+fn verify_memfs_contract_allocs() needs Alloc {
+    let shared = WeakLock.new(MemFs.new())
+    with_mem_fs(in shared, || {
+        fs_contract("/")
+    })
+    weak_section(shared) {
+    } upgrade |inout m| {
+        assert(MemFs.entry_count(in m) == 0usize)
+    }
+}
+
 test "testing layers FakeClock SeededRng TestEnv TestStdio with zero leaks" {
-    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 8192usize)
     with Alloc = ta {
         verify_layers_allocs()
+        verify_memfs_contract_allocs()
     }
     let st = mem.TestingAllocator.stats(in ta)
     assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))

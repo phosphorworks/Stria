@@ -1,0 +1,635 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/fs/vfs
+
+// Portable filesystem types, unified Fs capability, and capability-using helpers.
+// Contains no platform-specific or extern declarations.
+
+import std/algo as algo
+import std/fs/path as path
+import std/mem as mem
+import std/traits as traits
+
+// Classifies filesystem operation errors across OS and in-memory backends.
+@flat
+pub enum FsError {
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    NotADirectory,
+    IsADirectory,
+    DirectoryNotEmpty,
+    InvalidInput,
+    NameTooLong,
+    FileTooLarge,
+    Loop,
+    Other(i32),
+}
+
+// Classifies the entry kind reported by filesystem metadata queries.
+@flat
+pub enum FileKind {
+    Regular,
+    Directory,
+    Symlink,
+    Other,
+}
+
+// Holds portable metadata for a filesystem entry.
+@flat
+pub struct Metadata {
+    kind: FileKind,
+    size: u64,
+    mode: u32,
+    mtime_ns: i64,
+}
+
+// Holds one directory tree entry produced by walk_dir or walk_dir_each.
+pub struct WalkEntry {
+    path: String,
+    name: String,
+    kind: FileKind,
+    depth: usize,
+}
+
+// Unified capability interface for OS and in-memory filesystem handlers.
+pub cap Fs {
+    fn read_file(p: Str) -> Vec[u8] fails FsError
+    fn read_file_bounded(p: Str, max_bytes: usize) -> Vec[u8] fails FsError
+    fn read_to_string(p: Str) -> String fails FsError
+    fn write_file(p: Str, data: view [u8]) fails FsError
+    fn append_file(p: Str, data: view [u8]) fails FsError
+    fn exists(p: Str) -> bool
+    fn is_file(p: Str) -> bool
+    fn is_dir(p: Str) -> bool
+    fn stat(p: Str) -> Metadata fails FsError
+    fn lstat(p: Str) -> Metadata fails FsError
+    fn mkdir(p: Str) fails FsError
+    fn mkdir_all(p: Str) fails FsError
+    fn read_dir(p: Str) -> Vec[String] fails FsError
+    fn remove_file(p: Str) fails FsError
+    fn remove_dir(p: Str) fails FsError
+    fn remove_dir_all(p: Str) fails FsError
+    fn rename(from: Str, to: Str) fails FsError
+    fn copy_file(src: Str, dst: Str) -> u64 fails FsError
+    fn symlink(target: Str, link_path: Str) fails FsError
+    fn read_link(p: Str) -> String fails FsError
+    fn hard_link(src: Str, dst: Str) fails FsError
+    fn canonicalize(p: Str) -> String fails FsError
+    fn set_permissions(p: Str, mode: u32) fails FsError
+}
+
+impl traits.Eq for FileKind {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Regular => match b { .Regular => true, _ => false },
+            .Directory => match b { .Directory => true, _ => false },
+            .Symlink => match b { .Symlink => true, _ => false },
+            .Other => match b { .Other => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for FileKind {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Regular => String.push_str(inout out, "regular"),
+            .Directory => String.push_str(inout out, "directory"),
+            .Symlink => String.push_str(inout out, "symlink"),
+            .Other => String.push_str(inout out, "other"),
+        }
+    }
+}
+
+impl traits.Debug for FileKind {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Regular => String.push_str(inout out, "FileKind.Regular"),
+            .Directory => String.push_str(inout out, "FileKind.Directory"),
+            .Symlink => String.push_str(inout out, "FileKind.Symlink"),
+            .Other => String.push_str(inout out, "FileKind.Other"),
+        }
+    }
+}
+
+impl traits.Eq for FsError {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .NotFound => match b { .NotFound => true, _ => false },
+            .PermissionDenied => match b { .PermissionDenied => true, _ => false },
+            .AlreadyExists => match b { .AlreadyExists => true, _ => false },
+            .NotADirectory => match b { .NotADirectory => true, _ => false },
+            .IsADirectory => match b { .IsADirectory => true, _ => false },
+            .DirectoryNotEmpty => match b { .DirectoryNotEmpty => true, _ => false },
+            .InvalidInput => match b { .InvalidInput => true, _ => false },
+            .NameTooLong => match b { .NameTooLong => true, _ => false },
+            .FileTooLarge => match b { .FileTooLarge => true, _ => false },
+            .Loop => match b { .Loop => true, _ => false },
+            .Other(ca) => match b { .Other(cb) => ca == cb, _ => false },
+        }
+    }
+}
+
+impl traits.Display for FsError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .NotFound => String.push_str(inout out, "entity not found"),
+            .PermissionDenied => String.push_str(inout out, "permission denied"),
+            .AlreadyExists => String.push_str(inout out, "entity already exists"),
+            .NotADirectory => String.push_str(inout out, "not a directory"),
+            .IsADirectory => String.push_str(inout out, "is a directory"),
+            .DirectoryNotEmpty => String.push_str(inout out, "directory not empty"),
+            .InvalidInput => String.push_str(inout out, "invalid input"),
+            .NameTooLong => String.push_str(inout out, "name too long"),
+            .FileTooLarge => String.push_str(inout out, "file too large"),
+            .Loop => String.push_str(inout out, "too many levels of symbolic links"),
+            .Other(code) => {
+                String.push_str(inout out, "os error ")
+                i32.fmt_display(in code, inout out)
+            }
+        }
+    }
+}
+
+impl traits.Debug for FsError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .NotFound => String.push_str(inout out, "FsError.NotFound"),
+            .PermissionDenied => String.push_str(inout out, "FsError.PermissionDenied"),
+            .AlreadyExists => String.push_str(inout out, "FsError.AlreadyExists"),
+            .NotADirectory => String.push_str(inout out, "FsError.NotADirectory"),
+            .IsADirectory => String.push_str(inout out, "FsError.IsADirectory"),
+            .DirectoryNotEmpty => String.push_str(inout out, "FsError.DirectoryNotEmpty"),
+            .InvalidInput => String.push_str(inout out, "FsError.InvalidInput"),
+            .NameTooLong => String.push_str(inout out, "FsError.NameTooLong"),
+            .FileTooLarge => String.push_str(inout out, "FsError.FileTooLarge"),
+            .Loop => String.push_str(inout out, "FsError.Loop"),
+            .Other(code) => {
+                String.push_str(inout out, "FsError.Other(")
+                i32.fmt_debug(in code, inout out)
+                String.push_str(inout out, ")")
+            }
+        }
+    }
+}
+
+impl Metadata {
+    // Returns true when metadata describes a regular file.
+    pub fn is_file(in m: Metadata) -> bool {
+        match m.kind {
+            .Regular => true,
+            _ => false,
+        }
+    }
+
+    // Returns true when metadata describes a directory.
+    pub fn is_dir(in m: Metadata) -> bool {
+        match m.kind {
+            .Directory => true,
+            _ => false,
+        }
+    }
+
+    // Returns true when metadata describes a symbolic link.
+    pub fn is_symlink(in m: Metadata) -> bool {
+        match m.kind {
+            .Symlink => true,
+            _ => false,
+        }
+    }
+
+    // Returns the byte length recorded in metadata.
+    pub fn len(in m: Metadata) -> u64 {
+        m.size
+    }
+
+    // Returns the lower 9 POSIX permission bits of metadata.
+    pub fn permissions(in m: Metadata) -> u32 {
+        m.mode & 0x1FFu32
+    }
+}
+
+impl traits.Eq for Metadata {
+    fn eq(in a: Self, in b: Self) -> bool {
+        FileKind.eq(in a.kind, in b.kind) and (a.size == b.size) and (a.mode == b.mode) and (a.mtime_ns == b.mtime_ns)
+    }
+}
+
+// ---- Capability-using filesystem free functions ----
+
+// Queries metadata for p via the active Fs capability, following symbolic links.
+pub fn stat(p: Str) -> Metadata needs Fs fails FsError {
+    Fs.stat(p)?
+}
+
+// Queries metadata for p via the active Fs capability without following a final symbolic link.
+pub fn lstat(p: Str) -> Metadata needs Fs fails FsError {
+    Fs.lstat(p)?
+}
+
+// Queries metadata for p via the active Fs capability without following a final symbolic link.
+pub fn symlink_metadata(p: Str) -> Metadata needs Fs fails FsError {
+    Fs.lstat(p)?
+}
+
+// Returns true when p resolves to an existing entry in the active Fs capability.
+pub fn exists(p: Str) -> bool needs Fs {
+    Fs.exists(p)
+}
+
+// Returns true when p resolves to a regular file in the active Fs capability.
+pub fn is_file(p: Str) -> bool needs Fs {
+    Fs.is_file(p)
+}
+
+// Returns true when p resolves to a directory in the active Fs capability.
+pub fn is_dir(p: Str) -> bool needs Fs {
+    Fs.is_dir(p)
+}
+
+// Reads the complete byte contents of p via the active Fs capability.
+pub fn read_file(p: Str) -> Vec[u8] needs Fs fails FsError {
+    Fs.read_file(p)?
+}
+
+// Reads p into memory via the active Fs capability, failing with FileTooLarge above max_bytes.
+pub fn read_file_bounded(p: Str, max_bytes: usize) -> Vec[u8] needs Fs fails FsError {
+    Fs.read_file_bounded(p, max_bytes)?
+}
+
+// Reads the complete contents of p into a String via the active Fs capability.
+pub fn read_to_string(p: Str) -> String needs Fs fails FsError {
+    Fs.read_to_string(p)?
+}
+
+// Creates or truncates p and writes all bytes of data via the active Fs capability.
+pub fn write_file(p: Str, data: view [u8]) needs Fs fails FsError {
+    Fs.write_file(p, data)?
+}
+
+// Opens or creates p in append mode and writes all bytes of data via the active Fs capability.
+pub fn append_file(p: Str, data: view [u8]) needs Fs fails FsError {
+    Fs.append_file(p, data)?
+}
+
+// Creates a single directory at p via the active Fs capability.
+pub fn mkdir(p: Str) needs Fs fails FsError {
+    Fs.mkdir(p)?
+}
+
+// Creates directory p and all missing parent directories via the active Fs capability.
+pub fn mkdir_all(p: Str) needs Fs fails FsError {
+    Fs.mkdir_all(p)?
+}
+
+// Reads immediate directory entry names inside p via the active Fs capability.
+pub fn read_dir(p: Str) -> Vec[String] needs Fs fails FsError {
+    Fs.read_dir(p)?
+}
+
+// Removes a regular file or symbolic link at p via the active Fs capability.
+pub fn remove_file(p: Str) needs Fs fails FsError {
+    Fs.remove_file(p)?
+}
+
+// Removes an empty directory at p via the active Fs capability.
+pub fn remove_dir(p: Str) needs Fs fails FsError {
+    Fs.remove_dir(p)?
+}
+
+// Removes a file, symbolic link, or directory subtree at p via the active Fs capability.
+pub fn remove_dir_all(p: Str) needs Fs fails FsError {
+    Fs.remove_dir_all(p)?
+}
+
+// Renames or moves an entry from `from` to `to` via the active Fs capability.
+pub fn rename(from: Str, to: Str) needs Fs fails FsError {
+    Fs.rename(from, to)?
+}
+
+// Copies regular file src to dst via the active Fs capability and returns the byte count copied.
+pub fn copy_file(src: Str, dst: Str) -> u64 needs Fs fails FsError {
+    Fs.copy_file(src, dst)?
+}
+
+// Creates a symbolic link at link_path pointing to target via the active Fs capability.
+pub fn symlink(target: Str, link_path: Str) needs Fs fails FsError {
+    Fs.symlink(target, link_path)?
+}
+
+// Reads the target path stored in symbolic link p via the active Fs capability.
+pub fn read_link(p: Str) -> String needs Fs fails FsError {
+    Fs.read_link(p)?
+}
+
+// Creates a hard link at dst referencing src via the active Fs capability.
+pub fn hard_link(src: Str, dst: Str) needs Fs fails FsError {
+    Fs.hard_link(src, dst)?
+}
+
+// Resolves p to a canonical absolute path via the active Fs capability.
+pub fn canonicalize(p: Str) -> String needs Fs fails FsError {
+    Fs.canonicalize(p)?
+}
+
+// Sets POSIX permission bits on p via the active Fs capability.
+pub fn set_permissions(p: Str, mode: u32) needs Fs fails FsError {
+    Fs.set_permissions(p, mode)?
+}
+
+// Sets POSIX permission bits on p via the active Fs capability.
+pub fn chmod(p: Str, mode: u32) needs Fs fails FsError {
+    Fs.set_permissions(p, mode)?
+}
+
+fn strip_trailing_slashes(p: Str) -> Str {
+    let n = Slice.len(p)
+    if n <= 1usize {
+        return p
+    }
+    var end = n
+    loop {
+        if (end <= 1usize) or (p[end - 1usize] != '/') {
+            break
+        }
+        end = end - 1usize
+    }
+    Slice.sub(p, 0usize, end)
+}
+
+fn can_descend(depth: usize, max_depth: Option[usize]) -> bool {
+    match max_depth {
+        .None => true,
+        .Some(limit) => depth < limit,
+    }
+}
+
+fn push_sorted_cap_children(
+    dir_path: Str,
+    depth: usize,
+    inout stack: Vec[WalkEntry],
+) needs Fs, Alloc fails FsError {
+    var names = Fs.read_dir(dir_path)?
+    algo.sort_vec.[String](inout names)
+    var i = Vec.len(names)
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        let name_s = String.as_str(names[i])
+        let child_p = path.join(dir_path, name_s)
+        var vanished = false
+        let meta = Fs.lstat(String.as_str(child_p)) catch |e| {
+            match e {
+                .NotFound => {
+                    vanished = true
+                    Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+                }
+                _ => fail e,
+            }
+        }
+        if vanished {
+            continue
+        }
+        Vec.push(
+            inout stack,
+            WalkEntry.{
+                path: move child_p,
+                name: String.from_str(name_s),
+                kind: meta.kind,
+                depth: depth,
+            },
+        )
+    }
+}
+
+// Walks directory root in deterministic sorted pre-order via Fs without following directory symlinks.
+pub fn walk_dir_each(
+    root: Str,
+    max_depth: Option[usize],
+    move f: fn mut(in WalkEntry) -> bool needs ..
+) needs Fs, Alloc, .. fails FsError {
+    var cb = move f
+    let root_clean = strip_trailing_slashes(root)
+    match max_depth {
+        .Some(limit) => {
+            if limit == 0usize {
+                let m = Fs.stat(root_clean)?
+                if !Metadata.is_dir(in m) {
+                    fail FsError.NotADirectory
+                }
+                return
+            }
+        }
+        .None => {},
+    }
+    var stack = Vec.[WalkEntry].new()
+    push_sorted_cap_children(root_clean, 1usize, inout stack)?
+    loop {
+        match Vec.pop(inout stack) {
+            .None => {
+                return
+            }
+            .Some(entry) => {
+                let keep_going = cb(in entry)
+                if !keep_going {
+                    return
+                }
+                let is_dir_entry = match entry.kind {
+                    .Directory => true,
+                    _ => false,
+                }
+                if is_dir_entry and can_descend(entry.depth, max_depth) {
+                    let _ = (push_sorted_cap_children(String.as_str(entry.path), entry.depth + 1usize, inout stack) catch |e| {
+                        match e {
+                            .NotFound | .Loop | .NotADirectory => {},
+                            _ => fail e,
+                        }
+                    })
+                }
+            }
+        }
+    }
+}
+
+// Collects all entries under directory root in deterministic sorted pre-order via Fs.
+pub fn walk_dir(root: Str, inout entries: Vec[WalkEntry]) needs Fs, Alloc fails FsError {
+    walk_dir_each(root, Option.[usize].None, |in entry| {
+        Vec.push(
+            inout entries,
+            WalkEntry.{
+                path: String.from_str(String.as_str(entry.path)),
+                name: String.from_str(String.as_str(entry.name)),
+                kind: entry.kind,
+                depth: entry.depth,
+            },
+        )
+        true
+    })?
+}
+
+// Collects entries under directory root up to max_depth levels via Fs.
+pub fn walk_dir_with_max_depth(root: Str, max_depth: usize, inout entries: Vec[WalkEntry]) needs Fs, Alloc fails FsError {
+    walk_dir_each(root, Option.[usize].Some(max_depth), |in entry| {
+        Vec.push(
+            inout entries,
+            WalkEntry.{
+                path: String.from_str(String.as_str(entry.path)),
+                name: String.from_str(String.as_str(entry.name)),
+                kind: entry.kind,
+                depth: entry.depth,
+            },
+        )
+        true
+    })?
+}
+
+fn exercise_cap_helpers() needs Fs, Alloc fails FsError {
+    assert(exists("/demo"))
+    assert(is_file("/demo/file.txt"))
+    assert(is_dir("/demo"))
+    let m = stat("/demo/file.txt")?
+    assert(Metadata.is_file(in m) and (Metadata.len(in m) == 4u64) and (Metadata.permissions(in m) == 420u32))
+    let lm = lstat("/demo/link")?
+    let sm = symlink_metadata("/demo/link")?
+    assert(Metadata.is_symlink(in lm) and Metadata.eq(in lm, in sm))
+    let raw = read_file("/demo/file.txt")?
+    assert(Vec.as_slice(raw) == "data")
+    let bnd = read_file_bounded("/demo/file.txt", 4usize)?
+    assert(Vec.as_slice(bnd) == "data")
+    let txt = read_to_string("/demo/file.txt")?
+    assert(String.as_str(txt) == "data")
+    write_file("/demo/out.txt", "ab")?
+    append_file("/demo/out.txt", "cd")?
+    mkdir("/demo/sub")?
+    mkdir_all("/demo/a/b")?
+    let names = read_dir("/demo")?
+    assert(Vec.len(names) == 2usize)
+    assert(copy_file("/demo/file.txt", "/demo/copy.txt")? == 4u64)
+    symlink("/demo/file.txt", "/demo/sym")?
+    let tgt = read_link("/demo/link")?
+    assert(String.as_str(tgt) == "/demo/file.txt")
+    hard_link("/demo/file.txt", "/demo/hard.txt")?
+    let canon = canonicalize("/demo/link")?
+    assert(String.as_str(canon) == "/demo/file.txt")
+    set_permissions("/demo/file.txt", 384u32)?
+    chmod("/demo/file.txt", 420u32)?
+    rename("/demo/a", "/demo/a2")?
+    remove_file("/demo/out.txt")?
+    remove_dir("/demo/sub")?
+    remove_dir_all("/demo/a2")?
+
+    var walked = Vec.[WalkEntry].new()
+    walk_dir("/demo", inout walked)?
+    assert(Vec.len(walked) == 2usize)
+    assert((String.as_str(walked[0usize].name) == "file.txt") and FileKind.eq(in walked[0usize].kind, in FileKind.Regular))
+    assert((String.as_str(walked[1usize].name) == "link") and FileKind.eq(in walked[1usize].kind, in FileKind.Symlink))
+
+    var d0 = Vec.[WalkEntry].new()
+    walk_dir_with_max_depth("/demo", 0usize, inout d0)?
+    assert(Vec.len(d0) == 0usize)
+}
+
+fn run_vfs_cap_self_test() needs Alloc {
+    // FileKind and FsError traits.
+    assert(FileKind.eq(in FileKind.Regular, in FileKind.Regular))
+    assert(!FileKind.eq(in FileKind.Regular, in FileKind.Directory))
+    let fk_disp = traits.to_display_string(FileKind.Symlink)
+    assert(String.as_str(fk_disp) == "symlink")
+    let fk_dbg = traits.to_debug_string(FileKind.Other)
+    assert(String.as_str(fk_dbg) == "FileKind.Other")
+
+    assert(FsError.eq(in FsError.Loop, in FsError.Loop))
+    assert(FsError.eq(in FsError.Other(2), in FsError.Other(2)))
+    assert(!FsError.eq(in FsError.Other(2), in FsError.Other(3)))
+    let err_nf = traits.to_display_string(FsError.NotFound)
+    assert(String.as_str(err_nf) == "entity not found")
+    let err_loop = traits.to_display_string(FsError.Loop)
+    assert(String.as_str(err_loop) == "too many levels of symbolic links")
+    let err_dbg = traits.to_debug_string(FsError.FileTooLarge)
+    assert(String.as_str(err_dbg) == "FsError.FileTooLarge")
+
+    let m_dir = Metadata.{ kind: FileKind.Directory, size: 0u64, mode: 493u32, mtime_ns: 1i64 }
+    assert(Metadata.is_dir(in m_dir) and !Metadata.is_file(in m_dir) and (Metadata.permissions(in m_dir) == 493u32))
+
+    with Fs = Fs.{
+        read_file: |_p| fails FsError {
+            var v = Vec.[u8].new()
+            Vec.extend_from_slice(inout v, "data")
+            move v
+        },
+        read_file_bounded: |_p, max_b| fails FsError {
+            if max_b < 4usize {
+                fail FsError.FileTooLarge
+            }
+            var v = Vec.[u8].new()
+            Vec.extend_from_slice(inout v, "data")
+            move v
+        },
+        read_to_string: |_p| fails FsError { String.from_str("data") },
+        write_file: |_p, _d| fails FsError {},
+        append_file: |_p, _d| fails FsError {},
+        exists: |p| (p == "/demo") or (p == "/demo/file.txt") or (p == "/demo/link"),
+        is_file: |p| p == "/demo/file.txt",
+        is_dir: |p| p == "/demo",
+        stat: |p| fails FsError {
+            if p == "/demo" {
+                return Metadata.{ kind: FileKind.Directory, size: 0u64, mode: 493u32, mtime_ns: 1i64 }
+            }
+            if (p == "/demo/file.txt") or (p == "/demo/link") {
+                return Metadata.{ kind: FileKind.Regular, size: 4u64, mode: 420u32, mtime_ns: 2i64 }
+            }
+            fail FsError.NotFound
+        },
+        lstat: |p| fails FsError {
+            if p == "/demo" {
+                return Metadata.{ kind: FileKind.Directory, size: 0u64, mode: 493u32, mtime_ns: 1i64 }
+            }
+            if p == "/demo/file.txt" {
+                return Metadata.{ kind: FileKind.Regular, size: 4u64, mode: 420u32, mtime_ns: 2i64 }
+            }
+            if p == "/demo/link" {
+                return Metadata.{ kind: FileKind.Symlink, size: 14u64, mode: 511u32, mtime_ns: 3i64 }
+            }
+            fail FsError.NotFound
+        },
+        mkdir: |_p| fails FsError {},
+        mkdir_all: |_p| fails FsError {},
+        read_dir: |p| fails FsError {
+            if p != "/demo" {
+                fail FsError.NotFound
+            }
+            var out = Vec.[String].new()
+            Vec.push(inout out, String.from_str("link"))
+            Vec.push(inout out, String.from_str("file.txt"))
+            move out
+        },
+        remove_file: |_p| fails FsError {},
+        remove_dir: |_p| fails FsError {},
+        remove_dir_all: |_p| fails FsError {},
+        rename: |_from, _to| fails FsError {},
+        copy_file: |_src, _dst| fails FsError { 4u64 },
+        symlink: |_target, _lp| fails FsError {},
+        read_link: |_p| fails FsError { String.from_str("/demo/file.txt") },
+        hard_link: |_src, _dst| fails FsError {},
+        canonicalize: |_p| fails FsError { String.from_str("/demo/file.txt") },
+        set_permissions: |_p, _mode| fails FsError {},
+    } {
+        let _ = (exercise_cap_helpers() catch |_| assert(false))
+    }
+}
+
+test "std fs vfs canonical types traits and capability helpers" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        run_vfs_cap_self_test()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
+}
