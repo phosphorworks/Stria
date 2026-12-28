@@ -1,0 +1,152 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/rand
+
+import std/math as math
+import std/mem as mem
+import std/rand/csprng as csprng
+import std/rand/dist as dist
+import std/rand/entropy as entropy
+import std/rand/pcg32 as pcg32
+import std/rand/xoshiro256 as xoshiro256
+
+// ---- Re-exported generator and error types ----
+pub type Pcg32 = pcg32.Pcg32
+pub type Xoshiro256 = xoshiro256.Xoshiro256
+pub type Csprng = csprng.Csprng
+pub type EntropyError = csprng.EntropyError
+
+// ---- OS entropy helper ----
+pub fn fill_os_entropy(inout buf: view mut [u8]) -> bool {
+    entropy.fill(inout buf)
+}
+
+// ---- Generator constructors ----
+pub fn pcg32_new(seed: u64, seq: u64) -> Pcg32 {
+    pcg32.Pcg32.new(seed, seq)
+}
+
+pub fn xoshiro256_from_seed(seed: u64) -> Xoshiro256 {
+    xoshiro256.Xoshiro256.from_seed(seed)
+}
+
+pub fn csprng_from_seed(seed: [u8; 32]) -> Csprng {
+    csprng.Csprng.from_seed(seed)
+}
+
+pub fn csprng_from_os_entropy() -> Csprng fails EntropyError {
+    csprng.Csprng.from_os_entropy()?
+}
+
+// ---- Distribution and sampling helpers ----
+pub fn range_u64[R: dist.RngCore](inout rng: R, bound: u64) -> u64 {
+    dist.range_u64(inout rng, bound)
+}
+
+pub fn uniform_range_u64[R: dist.RngCore](inout rng: R, lo: u64, hi: u64) -> u64 {
+    dist.uniform_range_u64(inout rng, lo, hi)
+}
+
+pub fn uniform_range_i64[R: dist.RngCore](inout rng: R, lo: i64, hi: i64) -> i64 {
+    dist.uniform_range_i64(inout rng, lo, hi)
+}
+
+pub fn uniform_f64[R: dist.RngCore](inout rng: R) -> f64 {
+    dist.uniform_f64(inout rng)
+}
+
+pub fn uniform_range_f64[R: dist.RngCore](inout rng: R, lo: f64, hi: f64) -> f64 {
+    dist.uniform_range_f64(inout rng, lo, hi)
+}
+
+pub fn bernoulli[R: dist.RngCore](inout rng: R, p: f64) -> bool {
+    dist.bernoulli(inout rng, p)
+}
+
+pub fn normal_f64[R: dist.RngCore](inout rng: R, mean: f64, stddev: f64) -> f64 {
+    dist.normal_f64(inout rng, mean, stddev)
+}
+
+pub fn exponential_f64[R: dist.RngCore](inout rng: R, lambda: f64) -> f64 {
+    dist.exponential_f64(inout rng, lambda)
+}
+
+pub fn shuffle[R: dist.RngCore, T: Plain](inout rng: R, inout xs: view mut [T]) {
+    dist.shuffle(inout rng, inout xs)
+}
+
+pub fn choose[R: dist.RngCore, T: Plain](inout rng: R, xs: view [T]) -> Option[T] {
+    dist.choose(inout rng, xs)
+}
+
+pub fn sample_indices[R: dist.RngCore](inout rng: R, n: usize, k: usize) -> Vec[usize] needs Alloc {
+    dist.sample_indices(inout rng, n, k)
+}
+
+@flat
+struct RandSeed32 {
+    b: [u8; 32],
+}
+
+test "std rand facade combines generators entropy and distributions without leaks" {
+    var ta = mem.TestingAllocator.with_capacity(65536usize, 1024usize)
+    with Alloc = ta {
+        var seed = RandSeed32.{ ..zeroed }
+        {
+            var sm = Slice.as_mut(inout seed.b)
+            assert(fill_os_entropy(inout sm))
+        }
+
+        var pcg = pcg32_new(7u64, 13u64)
+        var xosh = xoshiro256_from_seed(99u64)
+        var cs = csprng_from_seed(seed.b)
+        var cs_os = csprng_from_os_entropy() catch |_| {
+            assert(false)
+            csprng_from_seed(seed.b)
+        }
+
+        let r_b = range_u64(inout pcg, 19u64)
+        assert(r_b < 19u64)
+        let r_u = uniform_range_u64(inout pcg, 5u64, 15u64)
+        assert((r_u >= 5u64) and (r_u < 15u64))
+        let r_i = uniform_range_i64(inout xosh, -10i64, 10i64)
+        assert((r_i >= -10i64) and (r_i < 10i64))
+        let r_f = uniform_f64(inout cs)
+        assert((r_f >= 0.0) and (r_f < 1.0))
+        let r_fr = uniform_range_f64(inout xosh, -2.5, 3.5)
+        assert(math.is_finite(r_fr) and (r_fr >= -2.5) and (r_fr < 3.5))
+        assert(bernoulli(inout cs_os, 1.0))
+        let n_val = normal_f64(inout xosh, 0.0, 1.0)
+        assert(math.is_finite(n_val))
+        let e_val = exponential_f64(inout pcg, 1.5)
+        assert(math.is_finite(e_val) and (e_val >= 0.0))
+
+        var items = Vec.[u32].with_capacity(8usize)
+        for i in 0u32..8u32 {
+            Vec.push(inout items, i)
+        }
+        {
+            var im = Vec.as_mut_slice(inout items)
+            shuffle(inout cs, inout im)
+        }
+        let pick = choose(inout pcg, Vec.as_slice(items))
+        match pick {
+            .Some(v) => { assert(v < 8u32) },
+            .None => { assert(false) },
+        }
+        let sampled = sample_indices(inout xosh, 20usize, 5usize)
+        assert(Vec.len(sampled) == 5usize)
+
+        csprng.Csprng.zeroize(inout cs)
+        csprng.Csprng.zeroize(inout cs_os)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
