@@ -10,7 +10,7 @@ This example implements a data-oriented boids flocking simulation in Stria. The 
 | File | Purpose |
 | --- | --- |
 | `sim.stria` | Portable SoA boids simulation, uniform spatial grid, SIMD trail decay, RGBA8888 renderer, and FNV-1a checksum. |
-| `native_main.stria` | Linux x86-64 native and C11 runner with headless benchmark mode and optional `--term` ANSI preview. |
+| `native_main.stria` | Linux x86-64 native and C11 runner with headless benchmark mode and live `--term` terminal rendering. |
 | `wasm_main.stria` | Portable WebAssembly entrypoint with persistent linear-memory state and `f32x4` SIMD integration. |
 | `index.html` | Self-contained HTML5 `<canvas>` viewer that blits the Wasm RGBA8888 framebuffer directly. |
 | `bench_c.c` | Portable C11 reference implementation for direct throughput and checksum comparison. |
@@ -35,11 +35,19 @@ Build Stria first so `./build/stria` is available from the repository root.
    /tmp/boids_native --count 4000 --steps 400 --seed 42
    ```
 
-3. Add `--term` to render a live ANSI Unicode preview in a terminal.
+3. Add `--term` to render the simulation live in a terminal.
 
    ```sh
-   /tmp/boids_native --term --count 250 --steps 200
+   /tmp/boids_native --term --count 1000 --steps 300 --fps 30
    ```
+
+| Option | Behavior |
+| --- | --- |
+| `--term` | Selects `kitty` when `TERM_PROGRAM=afterglow`, `KITTY_WINDOW_ID` is non-empty, or `TERM` contains `kitty` or `afterglow`. Otherwise selects `halfblock`. |
+| `--term=kitty` | Streams the trail framebuffer as zlib-compressed RGB24 with Kitty Graphics Protocol (`640x400` pixels default) and DEC 2026 synchronized output. |
+| `--term=halfblock` | Renders the trail framebuffer with 24-bit true-color `▀` half-blocks sized to the terminal window (`100x30` cells when piped). |
+| `--term=ascii` | Renders directional Unicode arrows on an `80x28` character grid. |
+| `--fps <N>` | Caps terminal playback at `N` frames per second (`30` by default). Set `0` for uncapped playback. |
 
 ### Browser WebAssembly
 
