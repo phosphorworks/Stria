@@ -14,6 +14,7 @@
 
 #if defined(__linux__) && defined(__x86_64__)
 #include "SelfHostTestHelpers.h"
+#include <fstream>
 #include <sys/stat.h>
 #endif
 
@@ -414,10 +415,6 @@ TEST(NativeX86BackendTest, StandaloneNativeElf64ProgramsTrapsSyscallsAndDetermin
             "unsup_packed_struct",
             "module unsup_packed\n@packed\nstruct P { a: u8, b: u32 }\n"
             "fn main() -> i32 {\n    let p = P.{ a: 1u8, b: 2u32 }\n    i32.trunc(p.b)\n}\n",
-        },
-        {
-            "unsup_float_fma",
-            "module unsup_fma\nfn main() -> i32 {\n    f32.to_i32_sat(f32.fma(2.0f32, 3.0f32, 1.0f32))\n}\n",
         },
         {
             "unsup_float_match_pat",
@@ -1162,6 +1159,119 @@ fn main() {
             EXPECT_NE(rn.stderrText.find("stria trap:"), std::string::npos) << rn.stderrText;
         }
     }
+}
+
+TEST(NativeX86BackendTest, ScalarFloatFmaMatchesC11AcrossHardwareAndSoftwarePaths)
+{
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_scalar_fma");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+    constexpr std::string_view kFmaSrc = R"(module scalar_fma_test
+import std/io as io
+
+fn fma_loop_f32(n: usize) -> u32 {
+    var acc: f32 = 0.25f32
+    var keep_a: u64 = 17u64
+    var keep_b: u64 = 31u64
+    for i in 0usize..n {
+        let x = 1.0000001f32 + (f32.from(i) * 0.0001f32)
+        let y = 1.0000001f32 - (f32.from(i) * 0.00005f32)
+        acc = f32.fma(x, y, acc - 1.0f32)
+        keep_a = keep_a +% u64.from(i)
+        keep_b = keep_b ^ (keep_a *% 3u64)
+    }
+    bitcast.[u32](acc) ^ u32.trunc(keep_a +% keep_b)
+}
+
+fn fma_loop_f64(n: usize) -> u64 {
+    var acc: f64 = 0.125
+    var keep_a: u64 = 19u64
+    var keep_b: u64 = 43u64
+    for i in 0usize..n {
+        let x = 1.0000000000000002 + (f64.from(i) * 0.00001)
+        let y = 1.0000000000000002 - (f64.from(i) * 0.000005)
+        acc = f64.fma(x, y, acc - 1.0)
+        keep_a = keep_a +% u64.from(i)
+        keep_b = keep_b ^ (keep_a *% 5u64)
+    }
+    bitcast.[u64](acc) ^ (keep_a +% keep_b)
+}
+
+fn main() -> i32 {
+    io.println(bitcast.[u32](f32.fma(1.0000001f32, 1.0000001f32, -1.0f32)))
+    io.println(bitcast.[u32](f32.fma(2.5f32, -4.25f32, 0.125f32)))
+    io.println(bitcast.[u32](f32.fma(1.0e-20f32, 1.0e-20f32, 1.0e-40f32)))
+    io.println(bitcast.[u32](f32.fma(-0.0f32, 1.0f32, -0.0f32)))
+    io.println(fma_loop_f32(16usize))
+
+    io.println(bitcast.[u64](f64.fma(1.0000000000000002, 1.0000000000000002, -1.0)))
+    io.println(bitcast.[u64](f64.fma(1.0e154, 1.0e154, -1.0e308)))
+    io.println(bitcast.[u64](f64.fma(-0.0, 1.0, -0.0)))
+    let nan_val = f64.fma(0.0, 1.0 / 0.0, 1.0)
+    io.println(nan_val != nan_val)
+    io.println(fma_loop_f64(16usize))
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "scalar_fma.stria";
+    const auto natBin = guard.path() / "scalar_fma_nat";
+    const auto softBin = guard.path() / "scalar_fma_soft";
+    const auto cBin = guard.path() / "scalar_fma_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kFmaSrc));
+
+    const ScopedEnvValue pinStd("STRIA_STD_DIR", (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string());
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult natBuild =
+            runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+        EXPECT_TRUE(natBuild.stderrText.empty()) << natBuild.stderrText;
+    }
+
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", natBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+        EXPECT_NE(disRes.stdoutText.find("\tvfmadd231ss "), std::string::npos);
+        EXPECT_NE(disRes.stdoutText.find("\tvfmadd231sd "), std::string::npos);
+    }
+
+    // Force the software FMA fallback by patching the CPUID AVX2/FMA store in _start from 1 to 0.
+    std::ifstream inFile(natBin, std::ios::binary);
+    ASSERT_TRUE(inFile.is_open());
+    std::string elfBytes((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
+    inFile.close();
+    const std::string kCpuidStore("\x41\xC6\x81\x80\x00\x00\x00\x01", 8U);
+    const size_t patchPos = elfBytes.find(kCpuidStore);
+    ASSERT_NE(patchPos, std::string::npos) << "expected CPUID AVX2/FMA flag store in _start";
+    EXPECT_EQ(elfBytes.find(kCpuidStore, patchPos + 1U), std::string::npos);
+    elfBytes[patchPos + 7U] = '\x00';
+    {
+        std::ofstream outFile(softBin, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(outFile.is_open());
+        outFile.write(elfBytes.data(), static_cast<std::streamsize>(elfBytes.size()));
+        ASSERT_TRUE(outFile.good());
+    }
+    std::filesystem::permissions(softBin,
+                                 std::filesystem::perms::owner_read | std::filesystem::perms::owner_write
+                                     | std::filesystem::perms::owner_exec);
+
+    const ProcResult softRun = runCommand({softBin.string()});
+    ASSERT_EQ(softRun.exitCode, 0) << softRun.stderrText;
+    EXPECT_EQ(softRun.stdoutText, cRun.stdoutText);
 }
 
 #endif

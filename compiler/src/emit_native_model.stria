@@ -39,35 +39,6 @@ pub const CLEANUP_ALLOC: u8 = 4u8
 // Sentinel indicating a local lives on the stack rather than in a GP register.
 pub const REG_NONE: u8 = 0xFFu8
 
-// Per-function outlined cold-trap kinds (deduplicated per function after ret).
-const COLD_TRAP_OVERFLOW: u8 = 1u8
-
-const COLD_TRAP_DIV0: u8 = 2u8
-
-const COLD_TRAP_OOB: u8 = 3u8
-
-const COLD_TRAP_ASSERT: u8 = 4u8
-
-const COLD_TRAP_UNREACHABLE: u8 = 5u8
-
-const COLD_TRAP_RANGE: u8 = 6u8
-
-const COLD_TRAP_SYS_ADDR: u8 = 7u8
-
-const COLD_TRAP_ALLOC: u8 = 8u8
-
-const COLD_TRAP_REQUIRES: u8 = 9u8
-
-const COLD_TRAP_ENSURES: u8 = 10u8
-
-@flat
-pub struct ColdTrap {
-    label: u32,
-    msg_off: u32,
-    msg_len: u32,
-    kind: u8,
-}
-
 // Maximum total inlined AST nodes allowed in a single caller function.
 pub const MAX_CALLER_INLINE_NODES: u32 = 384u32
 
@@ -290,6 +261,8 @@ pub struct RuntimeLabels {
     trap_unreachable: u32,
     trap_range: u32,
     trap_sys_addr: u32,
+    trap_requires: u32,
+    trap_ensures: u32,
     raw_copy: u32,
     os_entropy: u32,
     sig_flag_handler: u32,
@@ -411,7 +384,6 @@ pub struct NativeEmitter {
     inline_stack: Vec[usize],
     local_const_valid: Vec[u8],
     local_const_val: Vec[u64],
-    cur_cold_traps: Vec[ColdTrap],
     cur_tail_pos: bool,
     last_emitted_tailcall: bool,
     cur_used_regs: Vec[u8],
@@ -457,6 +429,8 @@ pub struct NativeEmitter {
     prev_len_alias_lids: Vec[u32],
     par_for_lbl: u32,
     used_par_runtime: bool,
+    used_trap_requires: bool,
+    used_trap_ensures: bool,
     par_thunks: Vec[ParThunkJob],
     struct_vec_dom_active: bool,
     struct_vec_dom_checked: bool,
@@ -1913,103 +1887,70 @@ pub fn is_rematerializable_const_u64(val: u64) -> bool {
     (s >= -2147483648i64) and (s <= 2147483647i64)
 }
 
-fn get_cold_trap_label(inout em: NativeEmitter, kind: u8, msg: Str) -> u32 needs Alloc {
-    let n = Vec.len(em.cur_cold_traps)
-    for i in 0usize..n {
-        if em.cur_cold_traps[i].kind == kind {
-            return em.cur_cold_traps[i].label
-        }
+pub fn cold_trap_assert(inout em: NativeEmitter) -> u32 {
+    em.rt.trap_assert
+}
+
+pub fn cold_trap_requires(inout em: NativeEmitter) -> u32 {
+    em.used_trap_requires = true
+    em.rt.trap_requires
+}
+
+pub fn cold_trap_ensures(inout em: NativeEmitter) -> u32 {
+    em.used_trap_ensures = true
+    em.rt.trap_ensures
+}
+
+pub fn emit_lazy_contract_trap_stubs(inout em: NativeEmitter) needs Alloc {
+    let rt = em.rt
+    if em.used_trap_requires {
+        let ro = add_rodata_cstr(inout em, "stria trap: precondition failed\n")
+        x86_64.bind_label(inout em.cb, rt.trap_requires)
+        x86_64.lea_rip_rodata(inout em.cb, x86_64.RDI, ro.off)
+        x86_64.mov_ri32(inout em.cb, x86_64.RSI, ro.len)
+        x86_64.jmp_label(inout em.cb, rt.trap_common)
     }
-    let lbl = x86_64.new_label(inout em.cb)
-    let ro = add_rodata_cstr(inout em, msg)
-    Vec.push(
-        inout em.cur_cold_traps,
-        ColdTrap.{ label: lbl, msg_off: ro.off, msg_len: ro.len, kind: kind },
-    )
-    lbl
+    if em.used_trap_ensures {
+        let ro = add_rodata_cstr(inout em, "stria trap: postcondition failed\n")
+        x86_64.bind_label(inout em.cb, rt.trap_ensures)
+        x86_64.lea_rip_rodata(inout em.cb, x86_64.RDI, ro.off)
+        x86_64.mov_ri32(inout em.cb, x86_64.RSI, ro.len)
+        x86_64.jmp_label(inout em.cb, rt.trap_common)
+    }
 }
 
-fn cold_trap_oob(inout em: NativeEmitter) -> u32 needs Alloc {
-    get_cold_trap_label(inout em, COLD_TRAP_OOB, "stria trap: index out of bounds\n")
-}
-
-fn cold_trap_overflow(inout em: NativeEmitter) -> u32 needs Alloc {
-    get_cold_trap_label(inout em, COLD_TRAP_OVERFLOW, "stria trap: integer overflow\n")
-}
-
-fn cold_trap_div0(inout em: NativeEmitter) -> u32 needs Alloc {
-    get_cold_trap_label(inout em, COLD_TRAP_DIV0, "stria trap: division by zero\n")
-}
-
-fn cold_trap_range(inout em: NativeEmitter) -> u32 needs Alloc {
-    get_cold_trap_label(inout em, COLD_TRAP_RANGE, "stria trap: slice range invalid\n")
-}
-
-pub fn cold_trap_assert(inout em: NativeEmitter) -> u32 needs Alloc {
-    get_cold_trap_label(inout em, COLD_TRAP_ASSERT, "stria trap: assertion failed\n")
-}
-
-pub fn cold_trap_requires(inout em: NativeEmitter) -> u32 needs Alloc {
-    get_cold_trap_label(inout em, COLD_TRAP_REQUIRES, "stria trap: precondition failed\n")
-}
-
-pub fn cold_trap_ensures(inout em: NativeEmitter) -> u32 needs Alloc {
-    get_cold_trap_label(inout em, COLD_TRAP_ENSURES, "stria trap: postcondition failed\n")
-}
-
-pub fn cold_trap_unreachable(inout em: NativeEmitter) -> u32 needs Alloc {
-    get_cold_trap_label(inout em, COLD_TRAP_UNREACHABLE, "stria trap: unreachable\n")
-}
-
-fn cold_trap_sys_addr(inout em: NativeEmitter) -> u32 needs Alloc {
-    get_cold_trap_label(inout em, COLD_TRAP_SYS_ADDR, "stria trap: invalid raw address\n")
-}
-
-fn cold_trap_alloc(inout em: NativeEmitter) -> u32 needs Alloc {
-    get_cold_trap_label(inout em, COLD_TRAP_ALLOC, "stria trap: allocation failed\n")
+pub fn cold_trap_unreachable(inout em: NativeEmitter) -> u32 {
+    em.rt.trap_unreachable
 }
 
 pub fn emit_jcc_cold_oob(inout em: NativeEmitter, cc: u8) needs Alloc {
-    let lbl = cold_trap_oob(inout em)
+    let lbl = em.rt.trap_oob
     x86_64.jcc_label(inout em.cb, cc, lbl)
 }
 
 pub fn emit_jcc_cold_overflow(inout em: NativeEmitter, cc: u8) needs Alloc {
-    let lbl = cold_trap_overflow(inout em)
+    let lbl = em.rt.trap_overflow
     x86_64.jcc_label(inout em.cb, cc, lbl)
 }
 
 pub fn emit_jcc_cold_div0(inout em: NativeEmitter, cc: u8) needs Alloc {
-    let lbl = cold_trap_div0(inout em)
+    let lbl = em.rt.trap_div0
     x86_64.jcc_label(inout em.cb, cc, lbl)
 }
 
 pub fn emit_jcc_cold_range(inout em: NativeEmitter, cc: u8) needs Alloc {
-    let lbl = cold_trap_range(inout em)
+    let lbl = em.rt.trap_range
     x86_64.jcc_label(inout em.cb, cc, lbl)
 }
 
 pub fn emit_jcc_cold_sys_addr(inout em: NativeEmitter, cc: u8) needs Alloc {
-    let lbl = cold_trap_sys_addr(inout em)
+    let lbl = em.rt.trap_sys_addr
     x86_64.jcc_label(inout em.cb, cc, lbl)
 }
 
 pub fn emit_jcc_cold_alloc(inout em: NativeEmitter, cc: u8) needs Alloc {
-    let lbl = cold_trap_alloc(inout em)
+    let lbl = em.rt.trap_alloc
     x86_64.jcc_label(inout em.cb, cc, lbl)
-}
-
-pub fn emit_function_cold_traps(inout em: NativeEmitter) needs Alloc {
-    let rt = em.rt
-    let n = Vec.len(em.cur_cold_traps)
-    for i in 0usize..n {
-        let ct = em.cur_cold_traps[i]
-        x86_64.bind_label(inout em.cb, ct.label)
-        x86_64.lea_rip_rodata(inout em.cb, x86_64.RDI, ct.msg_off)
-        x86_64.mov_ri32(inout em.cb, x86_64.RSI, ct.msg_len)
-        x86_64.jmp_label(inout em.cb, rt.trap_common)
-    }
-    Vec.clear(inout em.cur_cold_traps)
 }
 
 pub fn vec_contains_usize(in v: Vec[usize], x: usize) -> bool {
@@ -2472,6 +2413,8 @@ pub fn new_native_emitter_for_os(
         trap_unreachable: x86_64.new_label(inout cb),
         trap_range: x86_64.new_label(inout cb),
         trap_sys_addr: x86_64.new_label(inout cb),
+        trap_requires: x86_64.new_label(inout cb),
+        trap_ensures: x86_64.new_label(inout cb),
         raw_copy: x86_64.new_label(inout cb),
         os_entropy: x86_64.new_label(inout cb),
         sig_flag_handler: x86_64.new_label(inout cb),
@@ -2647,7 +2590,6 @@ pub fn new_native_emitter_for_os(
         inline_stack: Vec.[usize].with_capacity(8usize),
         local_const_valid: move local_const_valid,
         local_const_val: move local_const_val,
-        cur_cold_traps: Vec.[ColdTrap].with_capacity(4usize),
         cur_tail_pos: false,
         last_emitted_tailcall: false,
         cur_used_regs: Vec.[u8].with_capacity(5usize),
@@ -2693,6 +2635,8 @@ pub fn new_native_emitter_for_os(
         prev_len_alias_lids: Vec.[u32].with_capacity(8usize),
         par_for_lbl: 0u32,
         used_par_runtime: false,
+        used_trap_requires: false,
+        used_trap_ensures: false,
         par_thunks: Vec.[ParThunkJob].new(),
         struct_vec_dom_active: false,
         struct_vec_dom_checked: false,
