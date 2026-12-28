@@ -499,15 +499,22 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
         scan_expr_regalloc(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, pool.a[idx])
         rs.branch_depth = rs.branch_depth + 1u32
         scan_block_regalloc(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, pool.b[idx])
+        rs.branch_depth = rs.branch_depth - 1u32
         let en = pool.c[idx]
         if en != ast.INVALID_NODE {
-            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
-                scan_block_regalloc(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, en)
-            } else {
+            if pool.kinds[usize.from(en)] == ast.NODE_IF_EXPR {
+                // Keep `else if` condition at the enclosing branch depth so chain guards outrank cold bodies.
                 scan_expr_regalloc(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, en)
+            } else {
+                rs.branch_depth = rs.branch_depth + 1u32
+                if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                    scan_block_regalloc(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, en)
+                } else {
+                    scan_expr_regalloc(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, en)
+                }
+                rs.branch_depth = rs.branch_depth - 1u32
             }
         }
-        rs.branch_depth = rs.branch_depth - 1u32
         let ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, id))
         if (!emit_native_model.is_unit_or_never(sr.types, ty)) and (!emit_native_model.is_scalar_gp(sr.types, ty)) {
             scan_record_scratch_gp(inout rs)
@@ -646,6 +653,7 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
             let fidx = usize.from(target)
             let pcount = Vec.len(sr.fns[fidx].params)
             let will_inline = scan_is_call_inlined(inline_cands, inline_plan, id, fidx, cur_fn)
+            var has_post_drop = false
             for ai in 0u32..c {
                 let arg_node = emit_native_model.list_item(pool, s, ai)
                 let ae = pool.a[usize.from(arg_node)]
@@ -668,6 +676,17 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
                         }
                     } else {
                         scan_mark_place_addr_taken(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, ae)
+                        let root_ae = emit_native_model.byptr_temp_root(pool, sr, ae)
+                        if root_ae != ast.INVALID_NODE {
+                            let rty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, root_ae))
+                            scan_record_scratch_gp(inout rs)
+                            if emit_native_model.type_size(sr.types, rty) > 32u64 {
+                                scan_record_call(inout rs)
+                            }
+                            if types.needs_drop(sr.types, rty) {
+                                has_post_drop = true
+                            }
+                        }
                     }
                 } else {
                     scan_expr_regalloc(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, ae)
@@ -681,7 +700,7 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
                     }
                 }
             }
-            if !will_inline {
+            if (!will_inline) or has_post_drop {
                 scan_record_call(inout rs)
             }
             return
