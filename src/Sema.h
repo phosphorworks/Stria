@@ -84,12 +84,39 @@ enum class TargetKind : uint8_t {
     AtomicSwap,
     AtomicFetchAdd,
     AtomicFetchSub,
+    AtomicFetchAnd,
+    AtomicFetchOr,
+    AtomicFetchXor,
+    AtomicFetchMin,
+    AtomicFetchMax,
     AtomicCompareExchange,
+    AtomicCompareExchangeWeak,
+    AtomicFence,
+    AtomicCompilerFence,
+    AtomicSpinLoopHint,
     WeakLockNew,
     ScopeSpawn,
     ScopeCancel,
     ScopeCancelled,
     TaskJoin,
+    ThreadSpawn,
+    JoinHandleJoin,
+    JoinHandleIsFinished,
+    ArcBoxNew,
+    ArcBoxClone,
+    ArcBoxDowngrade,
+    ArcBoxStrongCount,
+    ArcBoxWeakCount,
+    ArcBoxPtrEq,
+    ArcBoxTryUnwrap,
+    ArcBoxWithRef,
+    ArcBoxWithMut,
+    WeakBoxNew,
+    WeakBoxClone,
+    WeakBoxUpgrade,
+    WeakBoxStrongCount,
+    WeakBoxWeakCount,
+    WeakBoxPtrEq,
     TableEach,
     TableParEach,
     TableInsert,
@@ -537,6 +564,22 @@ struct ScopeSpawnInfo
     uint32_t directLambdaId = std::numeric_limits<uint32_t>::max();
 };
 
+struct ThreadSpawnInfo
+{
+    TypeId handleType = kErrorType;
+    TypeId fnType = kErrorType;
+    NodeId fnArgExpr = kInvalidNode;
+    uint32_t directLambdaId = std::numeric_limits<uint32_t>::max();
+};
+
+struct ArcBoxWithInfo
+{
+    TypeId arcBoxType = kErrorType;
+    TypeId fnType = kErrorType;
+    TypeId optionRetType = kErrorType;
+    bool isMut = false;
+};
+
 struct RaceBranchInfo
 {
     TypeId fnType = kErrorType;
@@ -683,6 +726,8 @@ struct SemaResult
     std::vector<AtomicOpInfo> atomicOps; // Indexed by nodeTargets for Atomic* ops.
     std::vector<ScopeStmtInfo> scopeStmts; // Indexed by nodeTargets on ScopeStmt nodes.
     std::vector<ScopeSpawnInfo> scopeSpawns; // Indexed by nodeTargets when TargetKind::ScopeSpawn.
+    std::vector<ThreadSpawnInfo> threadSpawns; // Indexed by nodeTargets when TargetKind::ThreadSpawn.
+    std::vector<ArcBoxWithInfo> arcBoxWiths; // Indexed by nodeTargets for ArcBoxWithRef / ArcBoxWithMut.
     std::vector<RaceExprInfo> raceExprs; // Indexed by nodeTargets on RaceExpr nodes.
     std::vector<WeakStmtInfo> weakStmts; // Indexed by nodeTargets on WeakStmt nodes.
     std::vector<TableEachInfo> tableEaches; // Indexed by nodeTargets for TableEach / TableParEach.

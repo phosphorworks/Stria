@@ -308,6 +308,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/LspServerTest.cpp
         tests/StdCoreFoundationsTest.cpp
         tests/StdSysFoundationsTest.cpp
+        tests/StdSyncTest.cpp
         tests/StdCompressUuidTest.cpp
         tests/StdLinuxSysTest.cpp
         tests/StdOrderedLogPerfTest.cpp

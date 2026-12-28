@@ -109,7 +109,6 @@ enum class TokenKind : uint8_t {
     KwScope,
     KwRace,
     KwWeakSection,
-    KwUpgrade,
     KwTrust,
     KwCatch,
     KwAnd,

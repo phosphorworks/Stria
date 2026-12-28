@@ -86,7 +86,7 @@ struct KeywordEntry
 
 // Canonical reserved keyword table sorted by (length, text).
 // Both `classifyKeyword()` and `allKeywords()` derive directly from this array.
-constexpr std::array<KeywordEntry, 60> kKeywordEntries = {{
+constexpr std::array<KeywordEntry, 59> kKeywordEntries = {{
     {"as", TokenKind::KwAs},
     {"fn", TokenKind::KwFn},
     {"if", TokenKind::KwIf},
@@ -139,7 +139,6 @@ constexpr std::array<KeywordEntry, 60> kKeywordEntries = {{
     {"cimport", TokenKind::KwCImport},
     {"ensures", TokenKind::KwEnsures},
     {"overlay", TokenKind::KwOverlay},
-    {"upgrade", TokenKind::KwUpgrade},
     {"continue", TokenKind::KwContinue},
     {"distinct", TokenKind::KwDistinct},
     {"errdefer", TokenKind::KwErrDefer},
@@ -500,8 +499,6 @@ const char* tokenKindName(TokenKind kind)
         return "'race'";
     case TokenKind::KwWeakSection:
         return "'weak_section'";
-    case TokenKind::KwUpgrade:
-        return "'upgrade'";
     case TokenKind::KwTrust:
         return "'trust'";
     case TokenKind::KwCatch:

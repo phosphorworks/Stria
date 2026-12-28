@@ -1230,6 +1230,7 @@ private:
         bool polyNeeds = false;
         bool polyFails = false;
         bool inferKind = false;
+        bool allowDirectOwnLambda = false;
     };
 
     struct GenericTemplate
@@ -1295,6 +1296,9 @@ private:
             TempVec,
             Atomic,
             WeakLock,
+            JoinHandle,
+            ArcBox,
+            WeakBox,
             CPtr,
             Id,
             SimdVec,
@@ -2928,6 +2932,9 @@ private:
             if (lid >= it->outerLocalLimit) {
                 break;
             }
+            if (it->kind == ClosureKind::OwnFnOnce) {
+                mode = CaptureMode::Move;
+            }
             auto found = it->captures.find(lid);
             if (found == it->captures.end()) {
                 it->captures[lid] = mode;
@@ -4116,6 +4123,9 @@ private:
         case TypeKind::BumpArena:
         case TypeKind::WeakLock:
         case TypeKind::Task:
+        case TypeKind::JoinHandle:
+        case TypeKind::ArcBox:
+        case TypeKind::WeakBox:
             return true;
         case TypeKind::FnType: {
             const ClosureKind ck = m_out.types.fnTypeInfo(tid).kind;
@@ -4182,6 +4192,9 @@ private:
         case TypeKind::BumpArena:
         case TypeKind::WeakLock:
         case TypeKind::Task:
+        case TypeKind::JoinHandle:
+        case TypeKind::ArcBox:
+        case TypeKind::WeakBox:
             return true;
         case TypeKind::FnType: {
             const ClosureKind ck = m_out.types.fnTypeInfo(tid).kind;
@@ -4216,6 +4229,10 @@ private:
         }
         case TypeKind::WeakLock:
             return containsHeapAlloc(m_out.types.weakLockInfo(tid).inner);
+        case TypeKind::ArcBox:
+        case TypeKind::WeakBox:
+        case TypeKind::JoinHandle:
+            return true;
         case TypeKind::Struct:
             for (const auto& f : m_out.types.structInfo(tid).fields) {
                 if (containsMutViewOfHeapAllocImpl(f.type, visited)) {
@@ -6231,6 +6248,21 @@ private:
             p.ctorKind = TypePattern::CtorKind::WeakLock;
             p.args.push_back(typeToPattern(m_out.types.weakLockInfo(tid).inner));
             return p;
+        case TypeKind::JoinHandle:
+            p.kind = TypePattern::Kind::GenericApp;
+            p.ctorKind = TypePattern::CtorKind::JoinHandle;
+            p.args.push_back(typeToPattern(m_out.types.joinHandleInfo(tid).ret));
+            return p;
+        case TypeKind::ArcBox:
+            p.kind = TypePattern::Kind::GenericApp;
+            p.ctorKind = TypePattern::CtorKind::ArcBox;
+            p.args.push_back(typeToPattern(m_out.types.arcBoxInfo(tid).inner));
+            return p;
+        case TypeKind::WeakBox:
+            p.kind = TypePattern::Kind::GenericApp;
+            p.ctorKind = TypePattern::CtorKind::WeakBox;
+            p.args.push_back(typeToPattern(m_out.types.weakBoxInfo(tid).inner));
+            return p;
         case TypeKind::CPtr:
             p.kind = TypePattern::Kind::GenericApp;
             p.ctorKind = TypePattern::CtorKind::CPtr;
@@ -6471,6 +6503,15 @@ private:
             }
             if (name == "WeakLock") {
                 return finish(buildUnaryBuiltin(TypePattern::CtorKind::WeakLock));
+            }
+            if (name == "JoinHandle") {
+                return finish(buildUnaryBuiltin(TypePattern::CtorKind::JoinHandle));
+            }
+            if (name == "ArcBox") {
+                return finish(buildUnaryBuiltin(TypePattern::CtorKind::ArcBox));
+            }
+            if (name == "WeakBox") {
+                return finish(buildUnaryBuiltin(TypePattern::CtorKind::WeakBox));
             }
             if (name == "Id") {
                 return finish(buildUnaryBuiltin(TypePattern::CtorKind::Id));
@@ -7045,6 +7086,18 @@ private:
         case TypePattern::CtorKind::WeakLock:
             return tk == TypeKind::WeakLock && pat.args.size() == 1
                 && matchPatternToConcreteImpl(pat.args[0], m_out.types.weakLockInfo(concreteTy).inner, boundTypes,
+                                              boundConsts);
+        case TypePattern::CtorKind::JoinHandle:
+            return tk == TypeKind::JoinHandle && pat.args.size() == 1
+                && matchPatternToConcreteImpl(pat.args[0], m_out.types.joinHandleInfo(concreteTy).ret, boundTypes,
+                                              boundConsts);
+        case TypePattern::CtorKind::ArcBox:
+            return tk == TypeKind::ArcBox && pat.args.size() == 1
+                && matchPatternToConcreteImpl(pat.args[0], m_out.types.arcBoxInfo(concreteTy).inner, boundTypes,
+                                              boundConsts);
+        case TypePattern::CtorKind::WeakBox:
+            return tk == TypeKind::WeakBox && pat.args.size() == 1
+                && matchPatternToConcreteImpl(pat.args[0], m_out.types.weakBoxInfo(concreteTy).inner, boundTypes,
                                               boundConsts);
         case TypePattern::CtorKind::CPtr:
             return tk == TypeKind::CPtr && m_out.types.cPtrInfo(concreteTy).isMut == pat.flagBit && pat.args.size() == 1
@@ -10932,6 +10985,48 @@ private:
                 setNode(node, tt);
                 return tt;
             }
+            if (name == "JoinHandle") {
+                if (argCount != 1) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node], "'JoinHandle' requires 1 type argument");
+                    return kErrorType;
+                }
+                const TypeId ret = resolveType(listItem(argStart, 0));
+                if (ret != kErrorType
+                    && (m_out.types.isView(ret) || m_out.types.isLinear(ret) || !m_out.types.isSend(ret))) {
+                    m_diags.error("E_SEMA_NOT_SEND", m_ast.spans[node],
+                                  "'JoinHandle[T]' requires a non-view, non-linear Send type, got '"
+                                      + m_out.types.format(ret, m_strings) + "'");
+                    return kErrorType;
+                }
+                m_out.usesConcurrency = true;
+                m_out.usesAtomics = true;
+                const TypeId jh = (ret == kErrorType) ? kErrorType : m_out.types.internJoinHandle(ret);
+                setNode(node, jh);
+                return jh;
+            }
+            if (name == "ArcBox" || name == "WeakBox") {
+                if (argCount != 1) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
+                                  "'" + std::string(name) + "' requires 1 type argument");
+                    return kErrorType;
+                }
+                const TypeId inner = resolveType(listItem(argStart, 0));
+                if (inner != kErrorType
+                    && (m_out.types.isView(inner) || m_out.types.isLinear(inner) || !m_out.types.isSend(inner)
+                        || !m_out.types.isShare(inner))) {
+                    m_diags.error("E_SEMA_NOT_SEND", m_ast.spans[node],
+                                  "'" + std::string(name)
+                                      + "[T]' requires a non-view, non-linear Send + Share type, got '"
+                                      + m_out.types.format(inner, m_strings) + "'");
+                    return kErrorType;
+                }
+                m_out.usesAtomics = true;
+                const TypeId bt = (inner == kErrorType)
+                    ? kErrorType
+                    : ((name == "ArcBox") ? m_out.types.internArcBox(inner) : m_out.types.internWeakBox(inner));
+                setNode(node, bt);
+                return bt;
+            }
             if (const size_t dot = name.find('.'); dot != std::string_view::npos) {
                 const std::string_view alias = name.substr(0, dot);
                 const std::string_view tname = name.substr(dot + 1);
@@ -14243,7 +14338,8 @@ private:
                 || curMod().capByName.contains(name) || curMod().capsetByName.contains(name)
                 || curMod().importAliasToModId.contains(name) || sv == "io" || sv == "Table" || sv == "Option"
                 || sv == "Slice" || sv == "ErrorTrace" || sv == "vec" || sv == "Atomic" || sv == "WeakLock"
-                || sv == "Scope" || sv == "Task" || sv == "CPtr" || sv == "CError" || sv == "CppError" || sv == "Vec"
+                || sv == "Scope" || sv == "Task" || sv == "Thread" || sv == "JoinHandle" || sv == "ArcBox"
+                || sv == "WeakBox" || sv == "CPtr" || sv == "CError" || sv == "CppError" || sv == "Vec"
                 || sv == "String" || sv == "BumpArena" || sv == "TempVec" || sv == "TempStr" || sv == "Id"
                 || sv == "fmt" || sv == "Kernel" || sv == "Sys" || sv == "target" || sv == "TargetOs"
                 || sv == "TargetArch" || lookupBuiltinCap(sv) != kInvalidCap
@@ -15505,7 +15601,9 @@ private:
             return kErrorType;
         }
         const uint32_t lf = m_ast.flags[id];
-        if ((lf & kFlagOwn) != 0) {
+        const bool hasOwn = (lf & kFlagOwn) != 0;
+        const bool allowDirectOwn = (partialHint != nullptr && partialHint->allowDirectOwnLambda);
+        if (hasOwn && !allowDirectOwn) {
             m_diags.error("E_SEMA_UNSUPPORTED", m_ast.spans[id], "escaping 'own' heap closures are not yet supported");
             return kErrorType;
         }
@@ -15523,13 +15621,16 @@ private:
         }
 
         const bool hasPar = (lf & kFlagPar) != 0;
-        if (hasPar && !m_allocScopeDepths.empty()) {
+        if ((hasPar || hasOwn) && !m_allocScopeDepths.empty()) {
             m_diags.error("E_SEMA_ALLOC_CONCURRENT", m_ast.spans[id],
-                          "'par' closures are forbidden inside a 'with Alloc' block");
+                          hasOwn ? "'own' thread closures are forbidden inside a 'with Alloc' block"
+                                 : "'par' closures are forbidden inside a 'with Alloc' block");
         }
         ClosureKind kind = ClosureKind::Fn;
         bool kindIsInferred = false;
-        if (hasExpFn && !inferKindHint) {
+        if (hasOwn) {
+            kind = ClosureKind::OwnFnOnce;
+        } else if (hasExpFn && !inferKindHint) {
             if (hasPar) {
                 kind = (expCopy.kind == ClosureKind::ParFnOnce) ? ClosureKind::ParFnOnce : ClosureKind::ParFn;
             } else {
@@ -15842,10 +15943,32 @@ private:
                     && (m_out.locals[lid].isParam || m_out.locals[lid].isInBorrow)) {
                     m_diags.error("E_SEMA_CONTRACT_MOVE", csp,
                                   "cannot move out of parameter or 'result' '" + lname + "' inside a contract");
-                } else if (frame.kind != ClosureKind::ParFnOnce) {
+                } else if (frame.kind != ClosureKind::ParFnOnce && frame.kind != ClosureKind::OwnFnOnce) {
                     m_diags.error("E_SEMA_CLOSURE_MOVE_CAPTURE", csp,
                                   "multi-call closure cannot move outer value '" + lname + "'",
-                                  "use `par fn once` for single-shot move captures");
+                                  "use `par fn once` or `own fn once` for single-shot move captures");
+                } else if (frame.kind == ClosureKind::OwnFnOnce) {
+                    const TypeId capTy = m_out.locals[lid].type;
+                    if (m_out.types.isView(capTy)) {
+                        m_diags.error("E_SEMA_VIEW_ESCAPE", csp,
+                                      "'own' closure cannot capture non-escaping view '" + lname + "' of type '"
+                                          + m_out.types.format(capTy, m_strings) + "'");
+                    } else if (!m_out.types.isSend(capTy)) {
+                        m_diags.error("E_SEMA_NOT_SEND", csp,
+                                      "'own' closure cannot capture non-Send '" + lname + "' of type '"
+                                          + m_out.types.format(capTy, m_strings) + "'");
+                    }
+                    if (!m_out.types.isPlain(capTy)) {
+                        if (m_out.locals[lid].isInoutParam || m_out.locals[lid].isInBorrow
+                            || (m_out.locals[lid].isParam && !m_out.locals[lid].isMut)) {
+                            m_diags.error("E_SEMA_MOVE_FROM_BORROW", csp,
+                                          "cannot move borrowed parameter '" + lname + "' into 'own' closure");
+                        } else if (lid >= m_fnLocalBase && static_cast<size_t>(lid - m_fnLocalBase) < m_moved.size()) {
+                            checkPinnedBorrowConflict(lid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, csp);
+                            setLocalMoved(lid, true);
+                            recordMutatedLocal(lid, csp);
+                        }
+                    }
                 } else if (lid >= m_fnLocalBase && static_cast<size_t>(lid - m_fnLocalBase) < m_moved.size()) {
                     setLocalMoved(lid, true);
                     recordMutatedLocal(lid, csp);
@@ -15864,7 +15987,7 @@ private:
             const auto& cap = m_out.caps[cid];
             if ((!cap.isPar || cap.hasMutMethod)
                 && (frame.kind == ClosureKind::Fn || frame.kind == ClosureKind::ParFn
-                    || frame.kind == ClosureKind::ParFnOnce)) {
+                    || frame.kind == ClosureKind::ParFnOnce || frame.kind == ClosureKind::OwnFnOnce)) {
                 m_diags.error("E_SEMA_CLOSURE_MUT_CAP", frame.capFirstSpan[cid],
                               "immutable or parallel closure cannot capture non-Share or mutable capability '"
                                   + cap.nameStr + "'",
@@ -16085,6 +16208,52 @@ private:
                 }
                 m_out.usesConcurrency = true;
                 return (inner == kErrorType) ? kErrorType : m_out.types.internWeakLock(inner);
+            }
+            if (bname == "JoinHandle") {
+                if (argCount != 1) {
+                    if (reportErrors) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[id], "'JoinHandle' requires 1 type argument");
+                    }
+                    return kErrorType;
+                }
+                const TypeId ret = resolveType(listItem(argStart, 0));
+                if (ret != kErrorType
+                    && (m_out.types.isView(ret) || m_out.types.isLinear(ret) || !m_out.types.isSend(ret))) {
+                    if (reportErrors) {
+                        m_diags.error("E_SEMA_NOT_SEND", m_ast.spans[id],
+                                      "'JoinHandle[T]' requires a non-view, non-linear Send type, got '"
+                                          + m_out.types.format(ret, m_strings) + "'");
+                    }
+                    return kErrorType;
+                }
+                m_out.usesConcurrency = true;
+                m_out.usesAtomics = true;
+                return (ret == kErrorType) ? kErrorType : m_out.types.internJoinHandle(ret);
+            }
+            if (bname == "ArcBox" || bname == "WeakBox") {
+                if (argCount != 1) {
+                    if (reportErrors) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[id],
+                                      "'" + std::string(bname) + "' requires 1 type argument");
+                    }
+                    return kErrorType;
+                }
+                const TypeId inner = resolveType(listItem(argStart, 0));
+                if (inner != kErrorType
+                    && (m_out.types.isView(inner) || m_out.types.isLinear(inner) || !m_out.types.isSend(inner)
+                        || !m_out.types.isShare(inner))) {
+                    if (reportErrors) {
+                        m_diags.error("E_SEMA_NOT_SEND", m_ast.spans[id],
+                                      "'" + std::string(bname)
+                                          + "[T]' requires a non-view, non-linear Send + Share type, got '"
+                                          + m_out.types.format(inner, m_strings) + "'");
+                    }
+                    return kErrorType;
+                }
+                m_out.usesAtomics = true;
+                return (inner == kErrorType)
+                    ? kErrorType
+                    : ((bname == "ArcBox") ? m_out.types.internArcBox(inner) : m_out.types.internWeakBox(inner));
             }
             if (const auto git = curMod().genericTypes.find(bsym); git != curMod().genericTypes.end()) {
                 std::vector<TypeId> tArgs;
@@ -18070,7 +18239,38 @@ private:
             setNode(id, kUnitType, TargetKind::AtomicStore, opIdx);
             return kUnitType;
         }
-        if (mname == "swap" || mname == "fetch_add" || mname == "fetch_sub") {
+        if (mname == "fence" || mname == "compiler_fence") {
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'Atomic." + std::string(mname) + "' takes 1 argument: `Atomic." + std::string(mname)
+                                  + "(.ord)`");
+                return kUnitType;
+            }
+            AtomicOrder ord = AtomicOrder::SeqCst;
+            if (parseAtomicOrderArg(listItem(s, 0), ord)) {
+                if (ord == AtomicOrder::Relaxed) {
+                    m_diags.error("E_SEMA_ATOMIC_ORDERING", m_ast.spans[listItem(s, 0)],
+                                  "'Atomic." + std::string(mname) + "' forbids '.relaxed' memory ordering");
+                }
+            }
+            const auto opIdx = static_cast<uint32_t>(m_out.atomicOps.size());
+            m_out.atomicOps.push_back(AtomicOpInfo{kErrorType, ord, AtomicOrder::Relaxed});
+            setNode(id, kUnitType, (mname == "fence") ? TargetKind::AtomicFence : TargetKind::AtomicCompilerFence,
+                    opIdx);
+            return kUnitType;
+        }
+        if (mname == "spin_loop_hint") {
+            if (c != 0) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'Atomic.spin_loop_hint' takes 0 arguments");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+            }
+            setNode(id, kUnitType, TargetKind::AtomicSpinLoopHint, 0);
+            return kUnitType;
+        }
+        if (mname == "swap" || mname == "fetch_add" || mname == "fetch_sub" || mname == "fetch_and"
+            || mname == "fetch_or" || mname == "fetch_xor" || mname == "fetch_min" || mname == "fetch_max") {
             if (c != 3) {
                 m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
                               "'Atomic." + std::string(mname) + "' takes 3 arguments");
@@ -18078,7 +18278,7 @@ private:
             }
             TypeId elemTy = kErrorType;
             const TypeId at = checkAtomicTargetArg(listItem(s, 0), elemTy);
-            if ((mname == "fetch_add" || mname == "fetch_sub") && elemTy != kErrorType && !m_out.types.isInt(elemTy)) {
+            if (mname != "swap" && elemTy != kErrorType && !m_out.types.isInt(elemTy)) {
                 m_diags.error("E_SEMA_ATOMIC_INVALID", m_ast.spans[listItem(s, 0)],
                               "'Atomic." + std::string(mname) + "' requires an integer Atomic[T], got '"
                                   + m_out.types.format(at, m_strings) + "'");
@@ -18103,17 +18303,31 @@ private:
             }
             const auto opIdx = static_cast<uint32_t>(m_out.atomicOps.size());
             m_out.atomicOps.push_back(AtomicOpInfo{at, ord, AtomicOrder::Relaxed});
-            const TargetKind tk = (mname == "swap")
-                ? TargetKind::AtomicSwap
-                : ((mname == "fetch_add") ? TargetKind::AtomicFetchAdd : TargetKind::AtomicFetchSub);
+            TargetKind tk = TargetKind::AtomicSwap;
+            if (mname == "fetch_add") {
+                tk = TargetKind::AtomicFetchAdd;
+            } else if (mname == "fetch_sub") {
+                tk = TargetKind::AtomicFetchSub;
+            } else if (mname == "fetch_and") {
+                tk = TargetKind::AtomicFetchAnd;
+            } else if (mname == "fetch_or") {
+                tk = TargetKind::AtomicFetchOr;
+            } else if (mname == "fetch_xor") {
+                tk = TargetKind::AtomicFetchXor;
+            } else if (mname == "fetch_min") {
+                tk = TargetKind::AtomicFetchMin;
+            } else if (mname == "fetch_max") {
+                tk = TargetKind::AtomicFetchMax;
+            }
             setNode(id, elemTy, tk, opIdx);
             return elemTy;
         }
-        if (mname == "compare_exchange") {
+        if (mname == "compare_exchange" || mname == "compare_exchange_weak") {
+            const bool isWeak = (mname == "compare_exchange_weak");
             if (c != 5) {
                 m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
-                              "'Atomic.compare_exchange' takes 5 arguments: "
-                              "`Atomic.compare_exchange(a, expected, desired, .succ, .fail)`");
+                              "'Atomic." + std::string(mname) + "' takes 5 arguments: `Atomic." + std::string(mname)
+                                  + "(a, expected, desired, .succ, .fail)`");
                 return kBoolType;
             }
             TypeId elemTy = kErrorType;
@@ -18122,13 +18336,13 @@ private:
             const NodeId desArg = listItem(s, 2);
             if ((m_ast.flags[expArg] & kFlagInout) != 0 || (m_ast.flags[desArg] & kFlagInout) != 0) {
                 m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[id],
-                              "'Atomic.compare_exchange' operands are not 'inout'");
+                              "'Atomic." + std::string(mname) + "' operands are not 'inout'");
             }
             const TypeId et = checkExpr(m_ast.a[expArg], elemTy);
             const TypeId dt = checkExpr(m_ast.a[desArg], elemTy);
             if (elemTy != kErrorType) {
-                checkAssignable(elemTy, et, m_ast.spans[expArg], "'Atomic.compare_exchange' expected");
-                checkAssignable(elemTy, dt, m_ast.spans[desArg], "'Atomic.compare_exchange' desired");
+                checkAssignable(elemTy, et, m_ast.spans[expArg], "'Atomic." + std::string(mname) + "' expected");
+                checkAssignable(elemTy, dt, m_ast.spans[desArg], "'Atomic." + std::string(mname) + "' desired");
             }
             AtomicOrder succOrd = AtomicOrder::SeqCst;
             AtomicOrder failOrd = AtomicOrder::Relaxed;
@@ -18148,8 +18362,9 @@ private:
                 }
                 if (!validFail) {
                     m_diags.error("E_SEMA_ATOMIC_ORDERING", m_ast.spans[listItem(s, 4)],
-                                  "invalid failure ordering for 'Atomic.compare_exchange': must be '.relaxed', "
-                                  "'.acquire' or '.seq_cst' and no stronger than success ordering");
+                                  "invalid failure ordering for 'Atomic." + std::string(mname)
+                                      + "': must be '.relaxed', '.acquire' or '.seq_cst' and no stronger than success "
+                                        "ordering");
                 }
             }
             if (at == kNeverType || et == kNeverType || dt == kNeverType) {
@@ -18161,7 +18376,8 @@ private:
             }
             const auto opIdx = static_cast<uint32_t>(m_out.atomicOps.size());
             m_out.atomicOps.push_back(AtomicOpInfo{at, succOrd, failOrd});
-            setNode(id, kBoolType, TargetKind::AtomicCompareExchange, opIdx);
+            setNode(id, kBoolType, isWeak ? TargetKind::AtomicCompareExchangeWeak : TargetKind::AtomicCompareExchange,
+                    opIdx);
             return kBoolType;
         }
         m_diags.error("E_SEMA_UNKNOWN_FN", m_ast.spans[id], "'Atomic' has no operation '" + std::string(mname) + "'");
@@ -18758,6 +18974,520 @@ private:
         }
         setNode(id, ti.ret, TargetKind::TaskJoin, tt);
         return ti.ret;
+    }
+
+    TypeId checkThreadSpawnCall(NodeId id, uint32_t s, uint32_t c)
+    {
+        if (m_inKernel) {
+            m_diags.error("E_SEMA_KERNEL_UNSUPPORTED_CALL", m_ast.spans[id],
+                          "'Thread.spawn' is not allowed inside @kernel");
+        }
+        if (!m_allocScopeDepths.empty()) {
+            m_diags.error("E_SEMA_ALLOC_CONCURRENT", m_ast.spans[id],
+                          "'Thread.spawn' is forbidden inside a 'with Alloc' block");
+        }
+        checkNeedsSatisfied({kCapThreads}, m_ast.spans[id], "Thread.spawn");
+        m_out.usesConcurrency = true;
+        m_out.usesAtomics = true;
+        if (c != 1) {
+            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                          "'Thread.spawn' takes 1 argument: `Thread.spawn(own || { ... })`");
+            return kErrorType;
+        }
+        const NodeId fnArg = listItem(s, 0);
+        if ((m_ast.flags[fnArg] & kFlagInout) != 0) {
+            m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[fnArg],
+                          "closure argument to 'Thread.spawn' cannot be 'inout'");
+        }
+        const NodeId fnExpr = m_ast.a[fnArg];
+        NodeId rawFnExpr = fnExpr;
+        while (rawFnExpr != kInvalidNode && m_ast.kinds[rawFnExpr] == NodeKind::MoveExpr) {
+            rawFnExpr = m_ast.a[rawFnExpr];
+        }
+        FnTypeInfo hint;
+        hint.kind = ClosureKind::OwnFnOnce;
+        hint.retType = kErrorType;
+        const bool isDirectLambda = (rawFnExpr != kInvalidNode && m_ast.kinds[rawFnExpr] == NodeKind::LambdaExpr);
+        if (isDirectLambda && (m_ast.flags[rawFnExpr] & kFlagOwn) == 0) {
+            m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[rawFnExpr],
+                          "'Thread.spawn' requires an `own || { ... }` closure", "prefix the closure with `own`");
+        }
+        m_forbiddenCapStack.push_back(ForbiddenCapFrame{{kCapScratch, kCapRng},
+                                                        "E_SEMA_THREAD_FORBIDDEN_CAP",
+                                                        "inside a spawned thread",
+                                                        /*forbidMutUserCaps=*/true});
+        PartialFnHint pHint;
+        pHint.info = hint;
+        pHint.allowDirectOwnLambda = true;
+        const TypeId fnTy = isDirectLambda ? checkExpr(rawFnExpr, kErrorType, false, false, false, false, false, &pHint)
+                                           : checkExpr(fnExpr, kErrorType);
+        if (isDirectLambda && rawFnExpr != fnExpr) {
+            setNode(fnExpr, fnTy);
+        }
+        m_forbiddenCapStack.pop_back();
+
+        if (!isDirectLambda && fnTy != kNeverType) {
+            m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[fnArg],
+                          "'Thread.spawn' requires a direct `own || { ... }` closure expression",
+                          "pass the `own || { ... }` closure directly to `Thread.spawn`");
+        }
+        if (fnTy == kNeverType) {
+            setNode(id, kNeverType);
+            return kNeverType;
+        }
+        if (fnTy == kErrorType) {
+            return kErrorType;
+        }
+        if (m_out.types.kindOf(fnTy) != TypeKind::FnType) {
+            m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[fnArg],
+                          "'Thread.spawn' expects an `own fn once()` closure, got '"
+                              + m_out.types.format(fnTy, m_strings) + "'");
+            return kErrorType;
+        }
+        const FnTypeInfo fti = m_out.types.fnTypeInfo(fnTy);
+        if (fti.kind != ClosureKind::OwnFnOnce) {
+            m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[fnArg],
+                          "'Thread.spawn' requires `own fn once()`, got '" + m_out.types.format(fnTy, m_strings) + "'");
+        }
+        if (!fti.paramTypes.empty()) {
+            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[fnArg],
+                          "'Thread.spawn' thread closure must take 0 parameters");
+        }
+        for (CapId cid : fti.needsCaps) {
+            if (cid == kCapScratch || cid == kCapRng
+                || (cid < m_out.caps.size() && (!m_out.caps[cid].isPar || m_out.caps[cid].hasMutMethod))) {
+                m_diags.error("E_SEMA_THREAD_FORBIDDEN_CAP", m_ast.spans[fnArg],
+                              "capability '" + m_out.caps[cid].nameStr + "' is forbidden inside a spawned thread");
+            }
+        }
+        checkNeedsSatisfied(fti.needsCaps, m_ast.spans[id], "Thread.spawn");
+
+        if (fti.retType != kErrorType
+            && (m_out.types.isView(fti.retType) || m_out.types.isLinear(fti.retType)
+                || !m_out.types.isSend(fti.retType))) {
+            m_diags.error("E_SEMA_NOT_SEND", m_ast.spans[fnArg],
+                          "spawned thread return type '" + m_out.types.format(fti.retType, m_strings)
+                              + "' must be a non-view, non-linear Send type");
+        }
+        if (fti.errorType != kErrorType) {
+            m_diags.error("E_SEMA_UNSUPPORTED", m_ast.spans[fnArg], "'Thread.spawn' thread closure cannot be fallible");
+        }
+
+        uint32_t directLamId = std::numeric_limits<uint32_t>::max();
+        if (isDirectLambda && m_out.nodeTargetKinds[rawFnExpr] == TargetKind::Lambda) {
+            directLamId = m_out.nodeTargets[rawFnExpr];
+        } else {
+            consumeValueIfAffine(fnExpr);
+        }
+
+        const TypeId handleTy = m_out.types.internJoinHandle(fti.retType, fti.errorType);
+        const auto spawnIdx = static_cast<uint32_t>(m_out.threadSpawns.size());
+        m_out.threadSpawns.push_back(ThreadSpawnInfo{handleTy, fnTy, rawFnExpr, directLamId});
+        setNode(id, handleTy, TargetKind::ThreadSpawn, spawnIdx);
+        return handleTy;
+    }
+
+    TypeId checkJoinHandleJoinCall(NodeId id, uint32_t s, uint32_t c, bool allowFallible)
+    {
+        if (c != 1) {
+            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                          "'JoinHandle.join' takes 1 argument: `JoinHandle.join(move h)`");
+            return kErrorType;
+        }
+        const NodeId argNode = listItem(s, 0);
+        if ((m_ast.flags[argNode] & kFlagInout) != 0) {
+            m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[argNode],
+                          "'JoinHandle.join' argument cannot be 'inout'");
+        }
+        const NodeId argExpr = m_ast.a[argNode];
+        const TypeId ht = checkExpr(argExpr, kErrorType);
+        if (ht == kNeverType) {
+            setNode(id, kNeverType);
+            return kNeverType;
+        }
+        if (ht == kErrorType) {
+            return kErrorType;
+        }
+        if (m_out.types.kindOf(ht) != TypeKind::JoinHandle) {
+            m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[argNode],
+                          "'JoinHandle.join' expects 'JoinHandle[T]', got '" + m_out.types.format(ht, m_strings) + "'");
+            return kErrorType;
+        }
+        if (!m_allocScopeDepths.empty() && minAllocOriginDepthOfExpr(argExpr) < m_allocScopeDepths.back()) {
+            m_diags.error("E_SEMA_ALLOC_ESCAPE", m_ast.spans[argNode],
+                          "cannot join outer 'JoinHandle' inside a 'with Alloc' block");
+        }
+        consumeValueIfAffine(argExpr);
+        const auto& jh = m_out.types.joinHandleInfo(ht);
+        if (jh.err != kErrorType) {
+            if (!allowFallible) {
+                m_diags.error("E_SEMA_UNHANDLED_FAIL", m_ast.spans[id],
+                              "joining a fallible thread must be handled with `?` or `catch`");
+            }
+            m_out.fallibleErrTypes[id] = jh.err;
+        }
+        setNode(id, jh.ret, TargetKind::JoinHandleJoin, ht);
+        return jh.ret;
+    }
+
+    TypeId checkJoinHandleIsFinishedCall(NodeId id, uint32_t s, uint32_t c)
+    {
+        if (c != 1) {
+            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                          "'JoinHandle.is_finished' takes 1 argument: `JoinHandle.is_finished(in h)`");
+            return kBoolType;
+        }
+        const NodeId argNode = listItem(s, 0);
+        if ((m_ast.flags[argNode] & kFlagInout) != 0) {
+            m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[argNode],
+                          "'JoinHandle.is_finished' borrows the handle as `in`, not `inout`");
+        }
+        const NodeId argExpr = m_ast.a[argNode];
+        if (argExpr != kInvalidNode && m_ast.kinds[argExpr] == NodeKind::MoveExpr) {
+            m_diags.error("E_SEMA_MOVE_INTO_IN", m_ast.spans[argExpr],
+                          "cannot 'move' JoinHandle into 'JoinHandle.is_finished'");
+        }
+        const TypeId ht = checkExpr(argExpr, kErrorType);
+        if (ht == kNeverType) {
+            setNode(id, kNeverType);
+            return kNeverType;
+        }
+        if (ht != kErrorType && m_out.types.kindOf(ht) != TypeKind::JoinHandle) {
+            m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[argNode],
+                          "'JoinHandle.is_finished' expects 'JoinHandle[T]', got '" + m_out.types.format(ht, m_strings)
+                              + "'");
+            return kBoolType;
+        }
+        setNode(id, kBoolType, TargetKind::JoinHandleIsFinished, ht);
+        return kBoolType;
+    }
+
+    TypeId checkArcBoxNewCall(NodeId id, TypeId explicitArcTy, uint32_t s, uint32_t c, TypeId expected)
+    {
+        m_out.usesAtomics = true;
+        checkNeedsSatisfied({kCapAlloc}, m_ast.spans[id], "ArcBox.new");
+        if (c != 1) {
+            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'ArcBox.new' takes 1 argument");
+            return explicitArcTy != kErrorType ? explicitArcTy : kErrorType;
+        }
+        const NodeId argNode = listItem(s, 0);
+        if ((m_ast.flags[argNode] & kFlagInout) != 0) {
+            m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[argNode], "'ArcBox.new' argument is not 'inout'");
+        }
+        TypeId innerHint = kErrorType;
+        if (explicitArcTy != kErrorType && m_out.types.kindOf(explicitArcTy) == TypeKind::ArcBox) {
+            innerHint = m_out.types.arcBoxInfo(explicitArcTy).inner;
+        } else if (m_out.types.kindOf(expected) == TypeKind::ArcBox) {
+            innerHint = m_out.types.arcBoxInfo(expected).inner;
+        }
+        const NodeId valExpr = m_ast.a[argNode];
+        const TypeId vt = checkExpr(valExpr, innerHint);
+        if (vt == kNeverType) {
+            setNode(id, kNeverType);
+            return kNeverType;
+        }
+        if (vt == kErrorType) {
+            return kErrorType;
+        }
+        if (innerHint != kErrorType) {
+            checkAssignable(innerHint, vt, m_ast.spans[valExpr], "'ArcBox.new' initial value");
+        }
+        const TypeId finalInner = (innerHint != kErrorType) ? innerHint : vt;
+        if (m_out.types.isView(finalInner) || m_out.types.isLinear(finalInner) || !m_out.types.isSend(finalInner)
+            || !m_out.types.isShare(finalInner)) {
+            m_diags.error("E_SEMA_NOT_SEND", m_ast.spans[valExpr],
+                          "'ArcBox[T]' requires a non-view, non-linear Send + Share type, got '"
+                              + m_out.types.format(finalInner, m_strings) + "'");
+            return kErrorType;
+        }
+        consumeValueIfAffine(valExpr);
+        const TypeId arcTy = m_out.types.internArcBox(finalInner);
+        setNode(id, arcTy, TargetKind::ArcBoxNew, arcTy);
+        return arcTy;
+    }
+
+    TypeId checkArcBoxOpCall(NodeId id, TypeId explicitArcTy, std::string_view mname, uint32_t s, uint32_t c,
+                             TypeId expected, bool allowFallible)
+    {
+        if (mname == "new") {
+            return checkArcBoxNewCall(id, explicitArcTy, s, c, expected);
+        }
+        m_out.usesAtomics = true;
+        auto checkArcArg = [&](NodeId aArg, bool requireInout, bool allowMove) -> TypeId {
+            const bool isInout = (m_ast.flags[aArg] & kFlagInout) != 0;
+            if (requireInout && !isInout) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[aArg],
+                              "'ArcBox." + std::string(mname) + "' requires `inout` on first argument");
+            } else if (!requireInout && isInout) {
+                m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[aArg],
+                              "'ArcBox." + std::string(mname) + "' argument is not 'inout'");
+            }
+            const NodeId aExpr = m_ast.a[aArg];
+            if (!allowMove && aExpr != kInvalidNode && m_ast.kinds[aExpr] == NodeKind::MoveExpr) {
+                m_diags.error("E_SEMA_MOVE_INTO_IN", m_ast.spans[aExpr],
+                              "cannot 'move' ArcBox into 'ArcBox." + std::string(mname) + "'");
+            }
+            const TypeId at = checkExpr(aExpr, kErrorType);
+            if (at == kNeverType || at == kErrorType) {
+                return at;
+            }
+            if (m_out.types.kindOf(at) != TypeKind::ArcBox) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[aArg],
+                              "'ArcBox." + std::string(mname) + "' expects 'ArcBox[T]', got '"
+                                  + m_out.types.format(at, m_strings) + "'");
+                return kErrorType;
+            }
+            if (requireInout) {
+                const uint32_t lid = checkMutablePlace(aExpr);
+                checkPinnedBorrowConflict(lid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[aArg]);
+                recordMutatedLocal(lid, m_ast.spans[aArg]);
+                recordLambdaCapture(lid, CaptureMode::Inout, m_ast.spans[aArg]);
+            }
+            return at;
+        };
+
+        if (mname == "clone" || mname == "downgrade" || mname == "strong_count" || mname == "weak_count"
+            || mname == "try_unwrap") {
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'ArcBox." + std::string(mname) + "' takes 1 argument");
+                return kErrorType;
+            }
+            const bool isUnwrap = (mname == "try_unwrap");
+            const TypeId at = checkArcArg(listItem(s, 0), /*requireInout=*/false, /*allowMove=*/isUnwrap);
+            if (at == kNeverType) {
+                setNode(id, kNeverType);
+                return kNeverType;
+            }
+            if (at == kErrorType) {
+                return kErrorType;
+            }
+            const TypeId inner = m_out.types.arcBoxInfo(at).inner;
+            if ((isUnwrap || mname == "clone" || mname == "downgrade") && !m_allocScopeDepths.empty()
+                && minAllocOriginDepthOfExpr(m_ast.a[listItem(s, 0)]) < m_allocScopeDepths.back()) {
+                m_diags.error("E_SEMA_ALLOC_ESCAPE", m_ast.spans[listItem(s, 0)],
+                              "cannot '" + std::string(mname) + "' outer 'ArcBox' inside a 'with Alloc' block");
+            }
+            if (isUnwrap) {
+                consumeValueIfAffine(m_ast.a[listItem(s, 0)]);
+                const TypeId optTy = m_out.types.internOption(inner);
+                setNode(id, optTy, TargetKind::ArcBoxTryUnwrap, at);
+                return optTy;
+            }
+            if (mname == "clone") {
+                setNode(id, at, TargetKind::ArcBoxClone, at);
+                return at;
+            }
+            if (mname == "downgrade") {
+                const TypeId wt = m_out.types.internWeakBox(inner);
+                setNode(id, wt, TargetKind::ArcBoxDowngrade, at);
+                return wt;
+            }
+            const TargetKind tk =
+                (mname == "strong_count") ? TargetKind::ArcBoxStrongCount : TargetKind::ArcBoxWeakCount;
+            setNode(id, kUSizeType, tk, at);
+            return kUSizeType;
+        }
+        if (mname == "ptr_eq") {
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'ArcBox.ptr_eq' takes 2 arguments");
+                return kBoolType;
+            }
+            const TypeId at0 = checkArcArg(listItem(s, 0), false, false);
+            const TypeId at1 = checkArcArg(listItem(s, 1), false, false);
+            if (at0 == kNeverType || at1 == kNeverType) {
+                setNode(id, kNeverType);
+                return kNeverType;
+            }
+            if (at0 != kErrorType && at1 != kErrorType && at0 != at1) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 1)],
+                              "'ArcBox.ptr_eq' expects matching 'ArcBox[T]' types");
+            }
+            setNode(id, kBoolType, TargetKind::ArcBoxPtrEq, at0);
+            return kBoolType;
+        }
+        if (mname == "with_ref" || mname == "with_mut") {
+            const bool isMut = (mname == "with_mut");
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'ArcBox." + std::string(mname) + "' takes 2 arguments");
+                return kErrorType;
+            }
+            const TypeId at = checkArcArg(listItem(s, 0), /*requireInout=*/isMut, /*allowMove=*/false);
+            if (isMut && !m_allocScopeDepths.empty()
+                && minAllocOriginDepthOfExpr(m_ast.a[listItem(s, 0)]) < m_allocScopeDepths.back()) {
+                m_diags.error("E_SEMA_ALLOC_ESCAPE", m_ast.spans[listItem(s, 0)],
+                              "cannot mutate outer 'ArcBox' inside a 'with Alloc' block");
+            }
+            const TypeId inner = (at != kErrorType && at != kNeverType) ? m_out.types.arcBoxInfo(at).inner : kErrorType;
+            const NodeId fnArg = listItem(s, 1);
+            if ((m_ast.flags[fnArg] & kFlagInout) != 0) {
+                m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[fnArg],
+                              "callback argument to 'ArcBox." + std::string(mname) + "' cannot be 'inout'");
+            }
+            FnTypeInfo fHint;
+            fHint.kind = ClosureKind::FnMut;
+            fHint.paramTypes = {inner};
+            fHint.paramModes = {isMut ? ParamMode::Inout : ParamMode::InBorrow};
+            fHint.retType = kErrorType;
+            PartialFnHint pHint;
+            pHint.info = fHint;
+            pHint.polyNeeds = true;
+            pHint.polyFails = true;
+            pHint.inferKind = true;
+            const NodeId fnExpr = m_ast.a[fnArg];
+            const TypeId fnTy = checkExpr(fnExpr, kErrorType, false, false, false, false, false, &pHint);
+            if (at == kNeverType || fnTy == kNeverType) {
+                setNode(id, kNeverType);
+                return kNeverType;
+            }
+            if (at == kErrorType || fnTy == kErrorType) {
+                return kErrorType;
+            }
+            if (m_out.types.kindOf(fnTy) != TypeKind::FnType) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[fnArg],
+                              "'ArcBox." + std::string(mname) + "' expects a closure as second argument");
+                return kErrorType;
+            }
+            const FnTypeInfo fti = m_out.types.fnTypeInfo(fnTy);
+            if (fti.paramTypes.size() != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[fnArg],
+                              "'ArcBox." + std::string(mname) + "' callback must take 1 parameter");
+            } else {
+                if (fti.paramTypes[0] != inner) {
+                    m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[fnArg],
+                                  "'ArcBox." + std::string(mname) + "' callback parameter type mismatch");
+                }
+                const ParamMode pm = fti.paramModes[0];
+                if (isMut && pm != ParamMode::Inout) {
+                    m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[fnArg],
+                                  "'ArcBox.with_mut' callback parameter must be `inout`");
+                } else if (!isMut && (pm == ParamMode::Inout || pm == ParamMode::Move)) {
+                    m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[fnArg],
+                                  "'ArcBox.with_ref' callback parameter must be `in`");
+                }
+            }
+            checkNeedsSatisfied(fti.needsCaps, m_ast.spans[id], isMut ? "ArcBox.with_mut" : "ArcBox.with_ref");
+            (void)allowFallible;
+            if (fti.errorType != kErrorType) {
+                m_diags.error("E_SEMA_UNSUPPORTED", m_ast.spans[fnArg],
+                              "'ArcBox." + std::string(mname) + "' callback cannot be fallible");
+            }
+            consumeValueIfAffine(fnExpr);
+            const TypeId retTy = isMut ? m_out.types.internOption(fti.retType) : fti.retType;
+            const auto withIdx = static_cast<uint32_t>(m_out.arcBoxWiths.size());
+            m_out.arcBoxWiths.push_back(ArcBoxWithInfo{at, fnTy, isMut ? retTy : kErrorType, isMut});
+            setNode(id, retTy, isMut ? TargetKind::ArcBoxWithMut : TargetKind::ArcBoxWithRef, withIdx);
+            return retTy;
+        }
+        m_diags.error("E_SEMA_UNKNOWN_FN", m_ast.spans[id], "'ArcBox' has no operation '" + std::string(mname) + "'");
+        for (uint32_t i = 0; i < c; ++i) {
+            (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+        }
+        return kErrorType;
+    }
+
+    TypeId checkWeakBoxOpCall(NodeId id, TypeId explicitWeakTy, std::string_view mname, uint32_t s, uint32_t c,
+                              TypeId expected)
+    {
+        m_out.usesAtomics = true;
+        if (mname == "new") {
+            if (c != 0) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'WeakBox.new' takes 0 arguments");
+                return explicitWeakTy != kErrorType ? explicitWeakTy : kErrorType;
+            }
+            TypeId wt = explicitWeakTy;
+            if (wt == kErrorType && m_out.types.kindOf(expected) == TypeKind::WeakBox) {
+                wt = expected;
+            }
+            if (wt == kErrorType || m_out.types.kindOf(wt) != TypeKind::WeakBox) {
+                m_diags.error("E_SEMA_INFER_TYPE", m_ast.spans[id],
+                              "cannot infer element type for 'WeakBox.new'; use `WeakBox.[T].new()`");
+                return kErrorType;
+            }
+            setNode(id, wt, TargetKind::WeakBoxNew, wt);
+            return wt;
+        }
+        auto checkWeakArg = [&](NodeId aArg) -> TypeId {
+            if ((m_ast.flags[aArg] & kFlagInout) != 0) {
+                m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[aArg],
+                              "'WeakBox." + std::string(mname) + "' argument is not 'inout'");
+            }
+            const NodeId aExpr = m_ast.a[aArg];
+            if (aExpr != kInvalidNode && m_ast.kinds[aExpr] == NodeKind::MoveExpr) {
+                m_diags.error("E_SEMA_MOVE_INTO_IN", m_ast.spans[aExpr],
+                              "cannot 'move' WeakBox into 'WeakBox." + std::string(mname) + "'");
+            }
+            const TypeId wt = checkExpr(aExpr, kErrorType);
+            if (wt == kNeverType || wt == kErrorType) {
+                return wt;
+            }
+            if (m_out.types.kindOf(wt) != TypeKind::WeakBox) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[aArg],
+                              "'WeakBox." + std::string(mname) + "' expects 'WeakBox[T]', got '"
+                                  + m_out.types.format(wt, m_strings) + "'");
+                return kErrorType;
+            }
+            return wt;
+        };
+        if (mname == "clone" || mname == "upgrade" || mname == "strong_count" || mname == "weak_count") {
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'WeakBox." + std::string(mname) + "' takes 1 argument");
+                return kErrorType;
+            }
+            const TypeId wt = checkWeakArg(listItem(s, 0));
+            if (wt == kNeverType) {
+                setNode(id, kNeverType);
+                return kNeverType;
+            }
+            if (wt == kErrorType) {
+                return kErrorType;
+            }
+            const TypeId inner = m_out.types.weakBoxInfo(wt).inner;
+            if ((mname == "clone" || mname == "upgrade") && !m_allocScopeDepths.empty()
+                && minAllocOriginDepthOfExpr(m_ast.a[listItem(s, 0)]) < m_allocScopeDepths.back()) {
+                m_diags.error("E_SEMA_ALLOC_ESCAPE", m_ast.spans[listItem(s, 0)],
+                              "cannot '" + std::string(mname) + "' outer 'WeakBox' inside a 'with Alloc' block");
+            }
+            if (mname == "clone") {
+                setNode(id, wt, TargetKind::WeakBoxClone, wt);
+                return wt;
+            }
+            if (mname == "upgrade") {
+                const TypeId arcTy = m_out.types.internArcBox(inner);
+                const TypeId optTy = m_out.types.internOption(arcTy);
+                setNode(id, optTy, TargetKind::WeakBoxUpgrade, wt);
+                return optTy;
+            }
+            const TargetKind tk =
+                (mname == "strong_count") ? TargetKind::WeakBoxStrongCount : TargetKind::WeakBoxWeakCount;
+            setNode(id, kUSizeType, tk, wt);
+            return kUSizeType;
+        }
+        if (mname == "ptr_eq") {
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'WeakBox.ptr_eq' takes 2 arguments");
+                return kBoolType;
+            }
+            const TypeId wt0 = checkWeakArg(listItem(s, 0));
+            const TypeId wt1 = checkWeakArg(listItem(s, 1));
+            if (wt0 == kNeverType || wt1 == kNeverType) {
+                setNode(id, kNeverType);
+                return kNeverType;
+            }
+            if (wt0 != kErrorType && wt1 != kErrorType && wt0 != wt1) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 1)],
+                              "'WeakBox.ptr_eq' expects matching 'WeakBox[T]' types");
+            }
+            setNode(id, kBoolType, TargetKind::WeakBoxPtrEq, wt0);
+            return kBoolType;
+        }
+        m_diags.error("E_SEMA_UNKNOWN_FN", m_ast.spans[id], "'WeakBox' has no operation '" + std::string(mname) + "'");
+        for (uint32_t i = 0; i < c; ++i) {
+            (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+        }
+        return kErrorType;
     }
 
     TypeId checkTableEachCall(NodeId id, bool isPar, uint32_t s, uint32_t c)
@@ -22185,6 +22915,12 @@ private:
                     if (nk == TypeKind::WeakLock && mname == "new") {
                         return checkWeakLockNewCall(id, nt, s, c, expected);
                     }
+                    if (nk == TypeKind::ArcBox) {
+                        return checkArcBoxOpCall(id, nt, mname, s, c, expected, allowFallible);
+                    }
+                    if (nk == TypeKind::WeakBox) {
+                        return checkWeakBoxOpCall(id, nt, mname, s, c, expected);
+                    }
                     if (nk == TypeKind::SimdVec) {
                         if (mname == "new" || mname == "splat") {
                             return checkSimdCtorCall(id, nt, "Self", mname, s, c);
@@ -22369,6 +23105,23 @@ private:
                 }
                 if (qname == "Task" && mname == "join") {
                     return checkTaskJoinCall(id, s, c, allowFallible);
+                }
+                if (qname == "Thread" && mname == "spawn") {
+                    return checkThreadSpawnCall(id, s, c);
+                }
+                if (qname == "JoinHandle") {
+                    if (mname == "join") {
+                        return checkJoinHandleJoinCall(id, s, c, allowFallible);
+                    }
+                    if (mname == "is_finished") {
+                        return checkJoinHandleIsFinishedCall(id, s, c);
+                    }
+                }
+                if (qname == "ArcBox") {
+                    return checkArcBoxOpCall(id, kErrorType, mname, s, c, expected, allowFallible);
+                }
+                if (qname == "WeakBox") {
+                    return checkWeakBoxOpCall(id, kErrorType, mname, s, c, expected);
                 }
 
                 if (qname == "Kernel") {
@@ -23821,6 +24574,12 @@ private:
                 }
                 if (m_out.types.kindOf(nt) == TypeKind::WeakLock && mname == "new") {
                     return checkWeakLockNewCall(id, nt, s, c, expected);
+                }
+                if (m_out.types.kindOf(nt) == TypeKind::ArcBox) {
+                    return checkArcBoxOpCall(id, nt, mname, s, c, expected, allowFallible);
+                }
+                if (m_out.types.kindOf(nt) == TypeKind::WeakBox) {
+                    return checkWeakBoxOpCall(id, nt, mname, s, c, expected);
                 }
                 if (m_out.types.kindOf(nt) == TypeKind::Vec && isBuiltinVecMethod(mname)) {
                     return checkVecCall(id, nt, mname, s, c, expected);

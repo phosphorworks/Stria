@@ -104,6 +104,9 @@ enum class TypeKind : uint8_t {
     WeakLock,
     ScopeHandle,
     Task,
+    JoinHandle,
+    ArcBox,
+    WeakBox,
     CPtr,
     String,
     BumpArena,
@@ -148,6 +151,22 @@ struct TaskInfo
 {
     TypeId ret = kUnitType;
     TypeId err = kErrorType;
+};
+
+struct JoinHandleInfo
+{
+    TypeId ret = kUnitType;
+    TypeId err = kErrorType;
+};
+
+struct ArcBoxInfo
+{
+    TypeId inner = kErrorType;
+};
+
+struct WeakBoxInfo
+{
+    TypeId inner = kErrorType;
 };
 
 struct CPtrInfo
@@ -412,6 +431,9 @@ public:
     TypeId internAtomic(TypeId elem);
     TypeId internWeakLock(TypeId inner);
     TypeId internTask(TypeId ret, TypeId err = kErrorType);
+    TypeId internJoinHandle(TypeId ret, TypeId err = kErrorType);
+    TypeId internArcBox(TypeId inner);
+    TypeId internWeakBox(TypeId inner);
     TypeId internCPtr(TypeId pointee, bool isMut);
     TypeId internVec(TypeId elem);
     TypeId internTempVec(TypeId elem);
@@ -438,6 +460,9 @@ public:
     const AtomicInfo& atomicInfo(TypeId id) const;
     const WeakLockInfo& weakLockInfo(TypeId id) const;
     const TaskInfo& taskInfo(TypeId id) const;
+    const JoinHandleInfo& joinHandleInfo(TypeId id) const;
+    const ArcBoxInfo& arcBoxInfo(TypeId id) const;
+    const WeakBoxInfo& weakBoxInfo(TypeId id) const;
     const CPtrInfo& cPtrInfo(TypeId id) const;
     const VecInfo& vecInfo(TypeId id) const;
     const TempVecInfo& tempVecInfo(TypeId id) const;
@@ -491,6 +516,18 @@ public:
     {
         return m_taskTypes;
     }
+    const std::vector<TypeId>& allJoinHandleTypes() const
+    {
+        return m_joinHandleTypes;
+    }
+    const std::vector<TypeId>& allArcBoxTypes() const
+    {
+        return m_arcBoxTypes;
+    }
+    const std::vector<TypeId>& allWeakBoxTypes() const
+    {
+        return m_weakBoxTypes;
+    }
     const std::vector<TypeId>& allCPtrTypes() const
     {
         return m_cPtrTypes;
@@ -537,6 +574,9 @@ private:
     std::vector<AtomicInfo> m_atomics;
     std::vector<WeakLockInfo> m_weakLocks;
     std::vector<TaskInfo> m_tasks;
+    std::vector<JoinHandleInfo> m_joinHandles;
+    std::vector<ArcBoxInfo> m_arcBoxes;
+    std::vector<WeakBoxInfo> m_weakBoxes;
     std::vector<CPtrInfo> m_cPtrs;
     std::vector<VecInfo> m_vecs;
     std::vector<TempVecInfo> m_tempVecs;
@@ -559,6 +599,9 @@ private:
     std::vector<TypeId> m_atomicTypes;
     std::vector<TypeId> m_weakLockTypes;
     std::vector<TypeId> m_taskTypes;
+    std::vector<TypeId> m_joinHandleTypes;
+    std::vector<TypeId> m_arcBoxTypes;
+    std::vector<TypeId> m_weakBoxTypes;
     std::vector<TypeId> m_cPtrTypes;
     std::vector<TypeId> m_vecTypes;
     std::vector<TypeId> m_tempVecTypes;

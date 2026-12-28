@@ -180,6 +180,24 @@ pub const TGT_OPTION_TAKE: u8 = 159u8
 pub const TGT_OPTION_REPLACE: u8 = 160u8
 pub const TGT_MEM_SWAP: u8 = 161u8
 pub const TGT_MEM_REPLACE: u8 = 162u8
+pub const TGT_THREAD_SPAWN: u8 = 163u8
+pub const TGT_JOIN_HANDLE_JOIN: u8 = 164u8
+pub const TGT_JOIN_HANDLE_IS_FINISHED: u8 = 165u8
+pub const TGT_ARC_BOX_NEW: u8 = 166u8
+pub const TGT_ARC_BOX_CLONE: u8 = 167u8
+pub const TGT_ARC_BOX_DOWNGRADE: u8 = 168u8
+pub const TGT_ARC_BOX_STRONG_COUNT: u8 = 169u8
+pub const TGT_ARC_BOX_WEAK_COUNT: u8 = 170u8
+pub const TGT_ARC_BOX_PTR_EQ: u8 = 171u8
+pub const TGT_ARC_BOX_TRY_UNWRAP: u8 = 172u8
+pub const TGT_ARC_BOX_WITH_REF: u8 = 173u8
+pub const TGT_ARC_BOX_WITH_MUT: u8 = 174u8
+pub const TGT_WEAK_BOX_NEW: u8 = 175u8
+pub const TGT_WEAK_BOX_CLONE: u8 = 176u8
+pub const TGT_WEAK_BOX_UPGRADE: u8 = 177u8
+pub const TGT_WEAK_BOX_STRONG_COUNT: u8 = 178u8
+pub const TGT_WEAK_BOX_WEAK_COUNT: u8 = 179u8
+pub const TGT_WEAK_BOX_PTR_EQ: u8 = 180u8
 
 // Kernel parameter binding kinds.
 pub const KPARAM_GLOBAL_ID_VEC3: u8 = 0u8
@@ -377,6 +395,9 @@ pub const CTOR_TUPLE: u8 = 10u8
 pub const CTOR_VIEW_SLICE: u8 = 11u8
 pub const CTOR_FN_TYPE: u8 = 12u8
 pub const CTOR_ERROR_UNION: u8 = 13u8
+pub const CTOR_JOIN_HANDLE: u8 = 14u8
+pub const CTOR_ARC_BOX: u8 = 15u8
+pub const CTOR_WEAK_BOX: u8 = 16u8
 
 @flat
 pub struct PatNode {
@@ -551,6 +572,21 @@ pub struct WithAllocBindInfo {
     free_fn_idx: u32,
 }
 
+@flat
+pub struct ThreadSpawnInfo {
+    handle_type: u32,
+    fn_type: u32,
+    lambda_expr: u32,
+}
+
+@flat
+pub struct ArcBoxWithInfo {
+    arc_box_type: u32,
+    fn_type: u32,
+    ret_type: u32,
+    is_mut: bool,
+}
+
 pub struct SemaResult {
     types: types.TypePool,
     node_types: Vec[u32],
@@ -580,6 +616,8 @@ pub struct SemaResult {
     table_eaches: Vec[TableEachInfo],
     fmt_calls: stable_vec.StableVec[FmtCallInfo],
     with_alloc_binds: Vec[WithAllocBindInfo],
+    thread_spawns: Vec[ThreadSpawnInfo],
+    arc_box_withs: Vec[ArcBoxWithInfo],
     kernels: Vec[KernelInfo],
     tests: Vec[TestInfo],
 
@@ -589,6 +627,8 @@ pub struct SemaResult {
     entry_module_id: u32,
     entry_main_fn_idx: u32,
     uses_syscall: bool,
+    uses_atomics: bool,
+    uses_threads: bool,
 }
 
 pub fn local_count(in sr: SemaResult) -> usize {
@@ -673,6 +713,8 @@ pub fn make_sema_result(node_count: usize, entry_mod: u32) -> SemaResult needs A
         table_eaches: Vec.[TableEachInfo].new(),
         fmt_calls: stable_vec.StableVec.[FmtCallInfo].new(),
         with_alloc_binds: Vec.[WithAllocBindInfo].new(),
+        thread_spawns: Vec.[ThreadSpawnInfo].new(),
+        arc_box_withs: Vec.[ArcBoxWithInfo].new(),
         kernels: Vec.[KernelInfo].new(),
         tests: Vec.[TestInfo].new(),
         c_error_type: types.TY_ERROR,
@@ -681,6 +723,8 @@ pub fn make_sema_result(node_count: usize, entry_mod: u32) -> SemaResult needs A
         entry_module_id: entry_mod,
         entry_main_fn_idx: INVALID_INDEX,
         uses_syscall: false,
+        uses_atomics: false,
+        uses_threads: false,
     }
 }
 
@@ -899,6 +943,8 @@ pub struct Checker {
     in_contract: bool,
     contract_local_limit: u32,
     in_lambda: bool,
+    allow_direct_own_lambda: bool,
+    forbid_thread_caps_depth: u32,
     cur_lambda_alloc_escape: bool,
     fn_moved_on_return: Vec[u32],
     fn_scope_floor: u32,
@@ -968,6 +1014,7 @@ pub fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout st
     // Register the 8 built-in capabilities (ids 0..7).
     let cap_names: [Str; 8] = ["Alloc", "Scratch", "Tasks", "Threads", "Blocking", "Clock", "Rng", "Ffi"]
     let cap_par: [bool; 8] = [true, false, true, true, true, true, false, true]
+    let cap_mut: [bool; 8] = [false, true, false, false, false, false, true, false]
     for ci in 0usize..8usize {
         let cname = cap_names[ci]
         let csym = intern.intern(inout strings, cname)
@@ -983,12 +1030,38 @@ pub fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout st
                 is_pub: true,
                 is_par: cap_par[ci],
                 is_builtin: true,
-                has_mut_method: false,
+                has_mut_method: cap_mut[ci],
                 handler_type: hty,
                 methods: Vec.[CapMethodInfo].new(),
             },
         )
     }
+    let now_ns_sym = intern.intern(inout strings, "now_ns")
+    Vec.push(
+        inout out.caps[usize.from(CAP_CLOCK)].methods,
+        CapMethodInfo.{
+            name: now_ns_sym,
+            decl_node: ast.INVALID_NODE,
+            params: Vec.[FnParamInfo].new(),
+            return_type: types.TY_U64,
+            fail_types: Vec.[u32].new(),
+            error_type: types.TY_ERROR,
+            is_mut: false,
+        },
+    )
+    let next_u64_sym = intern.intern(inout strings, "next_u64")
+    Vec.push(
+        inout out.caps[usize.from(CAP_RNG)].methods,
+        CapMethodInfo.{
+            name: next_u64_sym,
+            decl_node: ast.INVALID_NODE,
+            params: Vec.[FnParamInfo].new(),
+            return_type: types.TY_U64,
+            fail_types: Vec.[u32].new(),
+            error_type: types.TY_ERROR,
+            is_mut: true,
+        },
+    )
 
     // Register built-in CError struct for overlay c error(...) wrappers.
     let cerr_sym = intern.intern(inout strings, "CError")
@@ -1125,6 +1198,8 @@ pub fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout st
         in_contract: false,
         contract_local_limit: 0u32,
         in_lambda: false,
+        allow_direct_own_lambda: false,
+        forbid_thread_caps_depth: 0u32,
         cur_lambda_alloc_escape: false,
         fn_moved_on_return: Vec.[u32].new(),
         fn_scope_floor: 0u32,
@@ -1267,6 +1342,21 @@ pub fn is_outer_unsafe_user_cap_for_alloc(in ck: Checker, cid: u32) -> bool {
 }
 
 pub fn require_cap(inout ck: Checker, cid: u32, sp: source.Span, what: Str, inout diags: diag.DiagBag) needs Alloc {
+    if ck.forbid_thread_caps_depth > 0u32 {
+        let ci = usize.from(cid)
+        let forbidden_user = (ci < Vec.len(ck.out[0usize].caps)) and
+            ((!ck.out[0usize].caps[ci].is_par) or ck.out[0usize].caps[ci].has_mut_method)
+        if (cid == CAP_SCRATCH) or (cid == CAP_RNG) or forbidden_user {
+            let cname = if ci < Vec.len(ck.out[0usize].caps) {
+                String.as_str(ck.out[0usize].caps[ci].name_str)
+            } else {
+                "<cap>"
+            }
+            let msg = String.fmt("capability '{}' used by {} is forbidden inside a spawned thread", cname, what)
+            diag.error(inout diags, "E_SEMA_THREAD_FORBIDDEN_CAP", sp, String.as_str(msg))
+            return
+        }
+    }
     if (Vec.len(ck.alloc_scope_depths) > 0usize) and ((cid == CAP_TASKS) or (cid == CAP_THREADS)) {
         let cname = if usize.from(cid) < Vec.len(ck.out[0usize].caps) {
             String.as_str(ck.out[0usize].caps[usize.from(cid)].name_str)
@@ -1554,7 +1644,8 @@ fn contains_heap_alloc_impl(in pool: types.TypePool, ty: u32, inout visited: Sem
     if ty == types.TY_ERROR { return false }
     let k = types.kind_of(pool, ty)
     if (k == types.TK_VEC) or (k == types.TK_STRING) or (k == types.TK_TABLE) or
-        (k == types.TK_BUMP_ARENA) or (k == types.TK_WEAK_LOCK) or (k == types.TK_TASK) {
+        (k == types.TK_BUMP_ARENA) or (k == types.TK_WEAK_LOCK) or (k == types.TK_TASK) or
+        (k == types.TK_JOIN_HANDLE) or (k == types.TK_ARC_BOX) or (k == types.TK_WEAK_BOX) {
         return true
     }
     if k == types.TK_FN_TYPE {
@@ -1633,7 +1724,8 @@ fn contains_heap_alloc_impl(in pool: types.TypePool, ty: u32, inout visited: Sem
 pub fn contains_heap_alloc(in pool: types.TypePool, ty: u32) -> bool {
     let k = types.kind_of(pool, ty)
     if (k == types.TK_VEC) or (k == types.TK_STRING) or (k == types.TK_TABLE) or
-        (k == types.TK_BUMP_ARENA) or (k == types.TK_WEAK_LOCK) or (k == types.TK_TASK) {
+        (k == types.TK_BUMP_ARENA) or (k == types.TK_WEAK_LOCK) or (k == types.TK_TASK) or
+        (k == types.TK_JOIN_HANDLE) or (k == types.TK_ARC_BOX) or (k == types.TK_WEAK_BOX) {
         return true
     }
     if k == types.TK_FN_TYPE {
@@ -1658,6 +1750,9 @@ fn contains_mut_view_of_heap_alloc_impl(in pool: types.TypePool, ty: u32, inout 
     }
     if k == types.TK_WEAK_LOCK {
         return contains_heap_alloc(pool, pool.weak_locks[usize.from(types.payload_of(pool, ty))])
+    }
+    if (k == types.TK_ARC_BOX) or (k == types.TK_WEAK_BOX) or (k == types.TK_JOIN_HANDLE) {
+        return true
     }
     if (k != types.TK_OPTION) and (k != types.TK_TUPLE) and (k != types.TK_STRUCT) and
         (k != types.TK_TABLE_ROW) and (k != types.TK_ARRAY) and (k != types.TK_DISTINCT) and

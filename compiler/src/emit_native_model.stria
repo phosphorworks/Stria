@@ -36,6 +36,8 @@ pub const CLEANUP_DROP_SLOT: u8 = 3u8
 
 pub const CLEANUP_ALLOC: u8 = 4u8
 
+pub const CLEANUP_UNLOCK_WEAK: u8 = 5u8
+
 // Sentinel indicating a local lives on the stack rather than in a GP register.
 pub const REG_NONE: u8 = 0xFFu8
 
@@ -349,6 +351,24 @@ pub struct RuntimeLabels {
     ro_vdso_clock_gettime_off: u32,
     ro_vdso_gettimeofday_off: u32,
     ro_vdso_getcpu_off: u32,
+    trap_concurrency: u32,
+    alloc_hook_find: u32,
+    alloc_hook_acquire: u32,
+    thread_spawn: u32,
+    thread_join: u32,
+    thread_drop: u32,
+    thread_is_finished: u32,
+    weak_lock_lock: u32,
+    weak_lock_unlock: u32,
+    arc_clone: u32,
+    arc_downgrade: u32,
+    arc_strong_count: u32,
+    arc_weak_count: u32,
+    arc_is_unique: u32,
+    weak_clone: u32,
+    weak_upgrade: u32,
+    weak_weak_count: u32,
+    weak_drop: u32,
 }
 
 pub struct NativeEmitter {
@@ -402,6 +422,7 @@ pub struct NativeEmitter {
     cur_err_ty: u32,
     cur_return_cleanup_floor: u32,
     lam_labels: Vec[u32],
+    thread_thunk_labels: Vec[u32],
     with_alloc_tramp_alloc: Vec[u32],
     with_alloc_tramp_realloc: Vec[u32],
     with_alloc_tramp_free: Vec[u32],
@@ -444,7 +465,7 @@ pub struct NativeEmitter {
     failed: bool,
 }
 
-fn align_up_u64(v: u64, al: u64) -> u64 {
+pub fn align_up_u64(v: u64, al: u64) -> u64 {
     let a = if al == 0u64 { 1u64 } else { al }
     let rem = v % a
     if rem == 0u64 { v } else { v + (a - rem) }
@@ -588,6 +609,34 @@ pub fn table_row_col_offset(in pool: types.TypePool, row_ty: u32, col_idx: usize
         off = align_up_u64(off, type_align(pool, pool.tables[tp].cols[col_idx].ty))
     }
     off
+}
+
+pub fn own_lambda_capture_offset(in sr: sema.SemaResult, in cap_lids: Vec[u32], idx: usize) -> u64 needs Alloc {
+    var off: u64 = 0u64
+    for i in 0usize..Vec.len(cap_lids) {
+        let cty = unwrap_distinct(sr.types, sema.local_at(sr, usize.from(cap_lids[i])).ty)
+        var al = type_align(sr.types, cty)
+        if al < 8u64 { al = 8u64 }
+        off = align_up_u64(off, al)
+        if i == idx {
+            return off
+        }
+        off = off + type_size(sr.types, cty)
+    }
+    off
+}
+
+pub fn own_lambda_env_size(in sr: sema.SemaResult, in cap_lids: Vec[u32]) -> u64 needs Alloc {
+    let n = Vec.len(cap_lids)
+    if n == 0usize { return 0u64 }
+    var off: u64 = 0u64
+    for i in 0usize..n {
+        let cty = unwrap_distinct(sr.types, sema.local_at(sr, usize.from(cap_lids[i])).ty)
+        var al = type_align(sr.types, cty)
+        if al < 8u64 { al = 8u64 }
+        off = align_up_u64(off, al) + type_size(sr.types, cty)
+    }
+    align_up_u64(off, 16u64)
 }
 
 pub fn type_size(in pool: types.TypePool, ty: u32) -> u64 needs Alloc {
@@ -2501,6 +2550,24 @@ pub fn new_native_emitter_for_os(
         ro_vdso_clock_gettime_off: 0u32,
         ro_vdso_gettimeofday_off: 0u32,
         ro_vdso_getcpu_off: 0u32,
+        trap_concurrency: x86_64.new_label(inout cb),
+        alloc_hook_find: x86_64.new_label(inout cb),
+        alloc_hook_acquire: x86_64.new_label(inout cb),
+        thread_spawn: x86_64.new_label(inout cb),
+        thread_join: x86_64.new_label(inout cb),
+        thread_drop: x86_64.new_label(inout cb),
+        thread_is_finished: x86_64.new_label(inout cb),
+        weak_lock_lock: x86_64.new_label(inout cb),
+        weak_lock_unlock: x86_64.new_label(inout cb),
+        arc_clone: x86_64.new_label(inout cb),
+        arc_downgrade: x86_64.new_label(inout cb),
+        arc_strong_count: x86_64.new_label(inout cb),
+        arc_weak_count: x86_64.new_label(inout cb),
+        arc_is_unique: x86_64.new_label(inout cb),
+        weak_clone: x86_64.new_label(inout cb),
+        weak_upgrade: x86_64.new_label(inout cb),
+        weak_weak_count: x86_64.new_label(inout cb),
+        weak_drop: x86_64.new_label(inout cb),
     }
 
     let fn_count = Vec.len(sr.fns)
@@ -2512,6 +2579,11 @@ pub fn new_native_emitter_for_os(
     var lam_labels = Vec.[u32].with_capacity(lam_count)
     for _ in 0usize..lam_count {
         Vec.push(inout lam_labels, x86_64.new_label(inout cb))
+    }
+    let tsp_count = Vec.len(sr.thread_spawns)
+    var thread_thunk_labels = Vec.[u32].with_capacity(tsp_count)
+    for _ in 0usize..tsp_count {
+        Vec.push(inout thread_thunk_labels, x86_64.new_label(inout cb))
     }
     let wab_count = Vec.len(sr.with_alloc_binds)
     var with_alloc_tramp_alloc = Vec.[u32].with_capacity(wab_count)
@@ -2608,6 +2680,7 @@ pub fn new_native_emitter_for_os(
         cur_err_ty: types.TY_ERROR,
         cur_return_cleanup_floor: 0u32,
         lam_labels: move lam_labels,
+        thread_thunk_labels: move thread_thunk_labels,
         with_alloc_tramp_alloc: move with_alloc_tramp_alloc,
         with_alloc_tramp_realloc: move with_alloc_tramp_realloc,
         with_alloc_tramp_free: move with_alloc_tramp_free,

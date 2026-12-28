@@ -820,6 +820,12 @@ private:
             return "stria_scope";
         case TypeKind::Task:
             return "stria_task_" + std::to_string(tid);
+        case TypeKind::JoinHandle:
+            return "stria_jhandle_" + std::to_string(tid);
+        case TypeKind::ArcBox:
+            return "stria_arc_" + std::to_string(tid);
+        case TypeKind::WeakBox:
+            return "stria_weak_" + std::to_string(tid);
         case TypeKind::CPtr: {
             const auto& cp = m_sema.types.cPtrInfo(tid);
             if (cp.pointee == kUnitType) {
@@ -1451,6 +1457,17 @@ private:
                    "a2, int64_t a3, int64_t a4, int64_t a5) { (void)nr; (void)a0; (void)a1; (void)a2; (void)a3; "
                    "(void)a4; (void)a5; stria_trap(\"Sys.syscall requires Linux or FreeBSD\"); }\n"
                 << "#endif\n\n";
+        }
+        if (m_sema.usesAtomics || m_sema.usesConcurrency) {
+            m_out << "STRIA_MAYBE_UNUSED static inline void stria_spin_loop_hint(void) {\n"
+                  << "#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))\n"
+                  << "    __builtin_ia32_pause();\n"
+                  << "#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))\n"
+                  << "    __asm__ volatile(\"yield\" ::: \"memory\");\n"
+                  << "#else\n"
+                  << "    atomic_signal_fence(memory_order_seq_cst);\n"
+                  << "#endif\n"
+                  << "}\n\n";
         }
         if (m_sema.usesConcurrency) {
             m_out << "typedef struct stria_cancel_node stria_cancel_node;\n"
@@ -3174,6 +3191,32 @@ private:
             m_out << "struct " << cType(tid) << " {\n"
                   << "    struct stria_task_node_" << tid << "* node;\n"
                   << "};\n\n";
+        } else if (k == TypeKind::JoinHandle) {
+            emitted.insert(tid);
+            const auto& jh = m_sema.types.joinHandleInfo(tid);
+            emitTypeDefRecursive(jh.ret, emitted);
+            if (jh.err != kErrorType) {
+                emitTypeDefRecursive(jh.err, emitted);
+            }
+            m_out << "struct " << cType(tid) << " {\n"
+                  << "    struct stria_thread_node_" << tid << "* node;\n"
+                  << "};\n"
+                  << "STRIA_MAYBE_UNUSED static void stria_thread_drop_node_" << tid << "(struct stria_thread_node_"
+                  << tid << "* _n);\n\n";
+        } else if (k == TypeKind::ArcBox) {
+            emitted.insert(tid);
+            const TypeId inner = m_sema.types.arcBoxInfo(tid).inner;
+            emitTypeDefRecursive(inner, emitted);
+            m_out << "struct " << cType(tid) << " {\n"
+                  << "    struct stria_arc_cb_" << inner << "* cb;\n"
+                  << "};\n\n";
+        } else if (k == TypeKind::WeakBox) {
+            emitted.insert(tid);
+            const TypeId inner = m_sema.types.weakBoxInfo(tid).inner;
+            emitTypeDefRecursive(inner, emitted);
+            m_out << "struct " << cType(tid) << " {\n"
+                  << "    struct stria_arc_cb_" << inner << "* cb;\n"
+                  << "};\n\n";
         } else if (k == TypeKind::ErrorUnion) {
             emitted.insert(tid);
             const auto& eu = m_sema.types.errorUnionInfo(tid);
@@ -3297,6 +3340,13 @@ private:
                 m_out << "typedef struct stria_task_node_" << tid << " stria_task_node_" << tid << ";\n";
                 m_out << "typedef struct " << cType(tid) << " " << cType(tid) << ";\n";
                 anyFwd = true;
+            } else if (k == TypeKind::JoinHandle) {
+                m_out << "typedef struct stria_thread_node_" << tid << " stria_thread_node_" << tid << ";\n";
+                m_out << "typedef struct " << cType(tid) << " " << cType(tid) << ";\n";
+                anyFwd = true;
+            } else if (k == TypeKind::ArcBox || k == TypeKind::WeakBox) {
+                m_out << "typedef struct " << cType(tid) << " " << cType(tid) << ";\n";
+                anyFwd = true;
             } else if (k == TypeKind::FnType) {
                 const TypeId cid = fnTypeCanon[tid];
                 if (cid == tid) {
@@ -3348,6 +3398,27 @@ private:
         std::unordered_set<TypeId> emitted;
         for (TypeId tid = 1; tid < m_sema.types.count(); ++tid) {
             emitTypeDefRecursive(tid, emitted);
+        }
+
+        // Emit deduplicated ArcBox/WeakBox control block definitions after all inner types exist.
+        {
+            std::unordered_set<TypeId> arcInnerEmitted;
+            auto emitArcCb = [&](TypeId inner) {
+                if (!arcInnerEmitted.insert(inner).second) {
+                    return;
+                }
+                m_out << "typedef struct stria_arc_cb_" << inner << " {\n"
+                      << "    _Atomic(size_t) strong;\n"
+                      << "    _Atomic(size_t) weak;\n"
+                      << "    " << cType(inner) << " val;\n"
+                      << "} stria_arc_cb_" << inner << ";\n\n";
+            };
+            for (TypeId aid : m_sema.types.allArcBoxTypes()) {
+                emitArcCb(m_sema.types.arcBoxInfo(aid).inner);
+            }
+            for (TypeId wid : m_sema.types.allWeakBoxTypes()) {
+                emitArcCb(m_sema.types.weakBoxInfo(wid).inner);
+            }
         }
 
         for (const auto& pair : resPairs) {
@@ -3607,6 +3678,49 @@ private:
             m_out << "    pthread_mutex_destroy(&in->mu);\n"
                   << "    stria_free(in, sizeof(" << cType(tid) << "_inner), _Alignof(" << cType(tid)
                   << "_inner));\n}\n\n";
+        } else if (k == TypeKind::JoinHandle) {
+            const auto& jh = m_sema.types.joinHandleInfo(tid);
+            emitDropHelperRecursive(jh.ret, emitted);
+            if (jh.err != kErrorType) {
+                emitDropHelperRecursive(jh.err, emitted);
+            }
+            m_out << "STRIA_MAYBE_UNUSED static inline void " << dropFnName(tid) << "(" << cType(tid) << "* _h) {\n"
+                  << "    if (!_h || !_h->node) return;\n"
+                  << "    stria_thread_node_" << tid << "* _n = _h->node;\n"
+                  << "    _h->node = NULL;\n"
+                  << "    stria_thread_drop_node_" << tid << "(_n);\n"
+                  << "}\n\n";
+        } else if (k == TypeKind::ArcBox) {
+            const TypeId inner = m_sema.types.arcBoxInfo(tid).inner;
+            emitDropHelperRecursive(inner, emitted);
+            m_out << "STRIA_MAYBE_UNUSED static inline void " << dropFnName(tid) << "(" << cType(tid) << "* _a) {\n"
+                  << "    if (!_a || !_a->cb) return;\n"
+                  << "    stria_arc_cb_" << inner << "* _cb = _a->cb;\n"
+                  << "    _a->cb = NULL;\n"
+                  << "    if (atomic_fetch_sub_explicit(&_cb->strong, (size_t)1u, memory_order_release) == 1u) {\n"
+                  << "        atomic_thread_fence(memory_order_acquire);\n";
+            if (m_sema.types.needsDrop(inner)) {
+                m_out << "        " << dropFnName(inner) << "(&_cb->val);\n";
+            }
+            m_out << "        if (atomic_fetch_sub_explicit(&_cb->weak, (size_t)1u, memory_order_release) == 1u) {\n"
+                  << "            atomic_thread_fence(memory_order_acquire);\n"
+                  << "            stria_free(_cb, sizeof(stria_arc_cb_" << inner << "), _Alignof(stria_arc_cb_" << inner
+                  << "));\n"
+                  << "        }\n"
+                  << "    }\n"
+                  << "}\n\n";
+        } else if (k == TypeKind::WeakBox) {
+            const TypeId inner = m_sema.types.weakBoxInfo(tid).inner;
+            m_out << "STRIA_MAYBE_UNUSED static inline void " << dropFnName(tid) << "(" << cType(tid) << "* _w) {\n"
+                  << "    if (!_w || !_w->cb) return;\n"
+                  << "    stria_arc_cb_" << inner << "* _cb = _w->cb;\n"
+                  << "    _w->cb = NULL;\n"
+                  << "    if (atomic_fetch_sub_explicit(&_cb->weak, (size_t)1u, memory_order_release) == 1u) {\n"
+                  << "        atomic_thread_fence(memory_order_acquire);\n"
+                  << "        stria_free(_cb, sizeof(stria_arc_cb_" << inner << "), _Alignof(stria_arc_cb_" << inner
+                  << "));\n"
+                  << "    }\n"
+                  << "}\n\n";
         } else if (k == TypeKind::ErrorUnion) {
             const auto& eu = m_sema.types.errorUnionInfo(tid);
             for (TypeId vt : eu.variants) {
@@ -5237,6 +5351,272 @@ private:
                 }
             }
             m_out << ");\n}\n\n";
+        }
+
+        // Thread.spawn / JoinHandle helpers.
+        for (TypeId tid : m_sema.types.allJoinHandleTypes()) {
+            const auto& jh = m_sema.types.joinHandleInfo(tid);
+            const std::string retCty = cFnReturnType(jh.ret, jh.err);
+            const bool hasResult = (retCty != "void");
+            m_out << "struct stria_thread_node_" << tid << " {\n"
+                  << "    pthread_t thread;\n"
+                  << "    _Atomic(uint8_t) finished;\n"
+                  << "    void (*run)(stria_thread_node_" << tid << "*);\n"
+                  << "    void* ctx;\n"
+                  << "    void (*ctx_drop)(void*);\n";
+            if (hasResult) {
+                m_out << "    " << retCty << " result;\n";
+            }
+            m_out << "};\n"
+                  << "STRIA_MAYBE_UNUSED static void* stria_thread_trampoline_" << tid << "(void* _arg) {\n"
+                  << "    stria_thread_node_" << tid << "* _n = (stria_thread_node_" << tid << "*)_arg;\n"
+                  << "    _n->run(_n);\n"
+                  << "    atomic_store_explicit(&_n->finished, (uint8_t)1u, memory_order_release);\n"
+                  << "    return NULL;\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static void stria_thread_drop_node_" << tid << "(stria_thread_node_" << tid
+                  << "* _n) {\n"
+                  << "    if (!_n) return;\n"
+                  << "    pthread_join(_n->thread, NULL);\n"
+                  << "    if (_n->ctx) {\n"
+                  << "        if (_n->ctx_drop) { _n->ctx_drop(_n->ctx); }\n"
+                  << "        free(_n->ctx);\n"
+                  << "        _n->ctx = NULL;\n"
+                  << "    }\n";
+            if (jh.err != kErrorType) {
+                const bool dropOk = m_sema.types.needsDrop(jh.ret);
+                const bool dropErr = m_sema.types.needsDrop(jh.err);
+                if (dropOk || dropErr) {
+                    m_out << "    if (_n->result.is_err) {\n";
+                    if (dropErr) {
+                        m_out << "        " << dropFnName(jh.err) << "(&_n->result.u.err);\n";
+                    }
+                    m_out << "    } else {\n";
+                    if (dropOk) {
+                        m_out << "        " << dropFnName(jh.ret) << "(&_n->result.u.ok);\n";
+                    }
+                    m_out << "    }\n";
+                }
+            } else if (hasResult && m_sema.types.needsDrop(jh.ret)) {
+                m_out << "    " << dropFnName(jh.ret) << "(&_n->result);\n";
+            }
+            m_out << "    free(_n);\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << retCty << " stria_thread_join_" << tid << "(" << cType(tid)
+                  << " _h) {\n"
+                  << "    stria_thread_node_" << tid << "* _n = _h.node;\n"
+                  << "    if (!_n) { stria_trap(\"join on null JoinHandle\"); }\n"
+                  << "    pthread_join(_n->thread, NULL);\n"
+                  << "    if (_n->ctx) {\n"
+                  << "        if (_n->ctx_drop) { _n->ctx_drop(_n->ctx); }\n"
+                  << "        free(_n->ctx);\n"
+                  << "        _n->ctx = NULL;\n"
+                  << "    }\n";
+            if (hasResult) {
+                m_out << "    " << retCty << " _out = _n->result;\n"
+                      << "    memset(&_n->result, 0, sizeof(_n->result));\n"
+                      << "    free(_n);\n"
+                      << "    return _out;\n";
+            } else {
+                m_out << "    free(_n);\n";
+            }
+            m_out << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline bool stria_thread_is_finished_" << tid << "(const " << cType(tid)
+                  << "* _h) {\n"
+                  << "    if (!_h || !_h->node) return true;\n"
+                  << "    return atomic_load_explicit(&_h->node->finished, memory_order_acquire) != 0u;\n"
+                  << "}\n\n";
+        }
+
+        for (size_t spawnIdx = 0; spawnIdx < m_sema.threadSpawns.size(); ++spawnIdx) {
+            const auto& sp = m_sema.threadSpawns[spawnIdx];
+            const auto& jh = m_sema.types.joinHandleInfo(sp.handleType);
+            const auto& fti = m_sema.types.fnTypeInfo(sp.fnType);
+            const std::string retCty = cFnReturnType(jh.ret, jh.err);
+            const bool hasResult = (retCty != "void");
+            const bool isDirect = (sp.directLambdaId != std::numeric_limits<uint32_t>::max());
+
+            m_out << "typedef struct stria_tspawn_ctx_" << spawnIdx << " {\n";
+            if (isDirect) {
+                m_out << "    stria_env_" << sp.directLambdaId << " env;\n";
+            } else {
+                m_out << "    " << cType(sp.fnType) << " fn;\n";
+            }
+            for (CapId cid : fti.needsCaps) {
+                if (capHasHandler(cid)) {
+                    m_out << "    " << capPtrCType(cid) << " cap_" << cid << ";\n";
+                }
+            }
+            m_out << "} stria_tspawn_ctx_" << spawnIdx << ";\n";
+
+            if (isDirect && lambdaHasDropMove(m_sema.lambdas[sp.directLambdaId])) {
+                m_out << "STRIA_MAYBE_UNUSED static void stria_tspawn_ctx_drop_" << spawnIdx << "(void* _p) {\n"
+                      << "    stria_tspawn_ctx_" << spawnIdx << "* _c = (stria_tspawn_ctx_" << spawnIdx << "*)_p;\n"
+                      << "    stria_env_drop_" << sp.directLambdaId << "(&_c->env);\n"
+                      << "}\n";
+            }
+
+            m_out << "STRIA_MAYBE_UNUSED static void stria_tspawn_run_" << spawnIdx << "(stria_thread_node_"
+                  << sp.handleType << "* _n) {\n"
+                  << "    stria_tspawn_ctx_" << spawnIdx << "* _c = (stria_tspawn_ctx_" << spawnIdx << "*)_n->ctx;\n"
+                  << "    (void)_c;\n"
+                  << "    ";
+            if (hasResult) {
+                m_out << "_n->result = ";
+            }
+            if (isDirect) {
+                m_out << "stria_lam_" << sp.directLambdaId << "(&_c->env";
+            } else {
+                m_out << "_c->fn.call(_c->fn.env";
+            }
+            for (CapId cid : fti.needsCaps) {
+                if (capHasHandler(cid)) {
+                    m_out << ", _c->cap_" << cid;
+                }
+            }
+            m_out << ");\n}\n\n";
+        }
+
+        // ArcBox / WeakBox helpers.
+        for (TypeId aid : m_sema.types.allArcBoxTypes()) {
+            const TypeId inner = m_sema.types.arcBoxInfo(aid).inner;
+            const std::string act = cType(aid);
+            const std::string ict = cType(inner);
+            m_out << "STRIA_MAYBE_UNUSED static inline " << act << " " << act << "_new(" << ict << " val) {\n"
+                  << "    stria_arc_cb_" << inner << "* cb = (stria_arc_cb_" << inner
+                  << "*)stria_alloc(sizeof(stria_arc_cb_" << inner << "), _Alignof(stria_arc_cb_" << inner << "));\n"
+                  << "    atomic_init(&cb->strong, (size_t)1u);\n"
+                  << "    atomic_init(&cb->weak, (size_t)1u);\n"
+                  << "    cb->val = val;\n"
+                  << "    return (" << act << "){ cb };\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << act << " " << act << "_clone(const " << act << "* a) {\n"
+                  << "    if (!a || !a->cb) return (" << act << "){ NULL };\n"
+                  << "    size_t old = atomic_fetch_add_explicit(&a->cb->strong, (size_t)1u, memory_order_relaxed);\n"
+                  << "    if (STRIA_UNLIKELY(old > (SIZE_MAX / 2u))) { stria_trap(\"Arc strong reference count "
+                     "overflow\"); }\n"
+                  << "    return (" << act << "){ a->cb };\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline size_t " << act << "_strong_count(const " << act << "* a) {\n"
+                  << "    if (!a || !a->cb) return 0u;\n"
+                  << "    return atomic_load_explicit(&a->cb->strong, memory_order_acquire);\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline size_t " << act << "_weak_count(const " << act << "* a) {\n"
+                  << "    if (!a || !a->cb) return 0u;\n"
+                  << "    size_t w = atomic_load_explicit(&a->cb->weak, memory_order_acquire);\n"
+                  << "    return (w == SIZE_MAX || w == 0u) ? 0u : (w - 1u);\n"
+                  << "}\n";
+            // Downgrade helper if corresponding WeakBox[inner] exists.
+            for (TypeId wid : m_sema.types.allWeakBoxTypes()) {
+                if (m_sema.types.weakBoxInfo(wid).inner == inner) {
+                    const std::string wct = cType(wid);
+                    m_out << "STRIA_MAYBE_UNUSED static inline " << wct << " " << act << "_downgrade(const " << act
+                          << "* a) {\n"
+                          << "    if (!a || !a->cb) return (" << wct << "){ NULL };\n"
+                          << "    size_t cur = atomic_load_explicit(&a->cb->weak, memory_order_relaxed);\n"
+                          << "    for (;;) {\n"
+                          << "        if (cur == SIZE_MAX) { stria_spin_loop_hint(); cur = "
+                             "atomic_load_explicit(&a->cb->weak, memory_order_relaxed); continue; }\n"
+                          << "        if (STRIA_UNLIKELY(cur > (SIZE_MAX / 2u))) { stria_trap(\"Arc weak reference "
+                             "count overflow\"); }\n"
+                          << "        if (atomic_compare_exchange_weak_explicit(&a->cb->weak, &cur, cur + 1u, "
+                             "memory_order_acquire, memory_order_relaxed)) { break; }\n"
+                          << "    }\n"
+                          << "    return (" << wct << "){ a->cb };\n"
+                          << "}\n";
+                    break;
+                }
+            }
+            // try_unwrap helper if Option[inner] exists.
+            for (TypeId oid : m_sema.types.allOptionTypes()) {
+                if (m_sema.types.optionInfo(oid).inner == inner) {
+                    const std::string oct = cType(oid);
+                    m_out << "STRIA_MAYBE_UNUSED static inline " << oct << " " << act << "_try_unwrap(" << act
+                          << " a) {\n"
+                          << "    " << oct << " out;\n"
+                          << "    memset(&out, 0, sizeof(out));\n"
+                          << "    if (!a.cb) return out;\n"
+                          << "    size_t exp = 1u;\n"
+                          << "    if (atomic_compare_exchange_strong_explicit(&a.cb->strong, &exp, (size_t)0u, "
+                             "memory_order_acquire, memory_order_relaxed)) {\n"
+                          << "        stria_arc_cb_" << inner << "* cb = a.cb;\n"
+                          << "        a.cb = NULL;\n"
+                          << "        out.has_value = true;\n"
+                          << "        out.value = cb->val;\n"
+                          << "        memset(&cb->val, 0, sizeof(cb->val));\n"
+                          << "        if (atomic_fetch_sub_explicit(&cb->weak, (size_t)1u, memory_order_release) == "
+                             "1u) {\n"
+                          << "            atomic_thread_fence(memory_order_acquire);\n"
+                          << "            stria_free(cb, sizeof(stria_arc_cb_" << inner << "), _Alignof(stria_arc_cb_"
+                          << inner << "));\n"
+                          << "        }\n"
+                          << "        return out;\n"
+                          << "    }\n"
+                          << "    " << dropFnName(aid) << "(&a);\n"
+                          << "    return out;\n"
+                          << "}\n";
+                    break;
+                }
+            }
+            m_out << "\n";
+        }
+        for (TypeId wid : m_sema.types.allWeakBoxTypes()) {
+            const TypeId inner = m_sema.types.weakBoxInfo(wid).inner;
+            const std::string wct = cType(wid);
+            m_out << "STRIA_MAYBE_UNUSED static inline " << wct << " " << wct << "_clone(const " << wct << "* w) {\n"
+                  << "    if (!w || !w->cb) return (" << wct << "){ NULL };\n"
+                  << "    size_t cur = atomic_load_explicit(&w->cb->weak, memory_order_relaxed);\n"
+                  << "    for (;;) {\n"
+                  << "        if (cur == SIZE_MAX) { stria_spin_loop_hint(); cur = atomic_load_explicit(&w->cb->weak, "
+                     "memory_order_relaxed); continue; }\n"
+                  << "        if (STRIA_UNLIKELY(cur > (SIZE_MAX / 2u))) { stria_trap(\"Weak reference count "
+                     "overflow\"); }\n"
+                  << "        if (atomic_compare_exchange_weak_explicit(&w->cb->weak, &cur, cur + 1u, "
+                     "memory_order_relaxed, memory_order_relaxed)) { break; }\n"
+                  << "    }\n"
+                  << "    return (" << wct << "){ w->cb };\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline size_t " << wct << "_strong_count(const " << wct << "* w) {\n"
+                  << "    if (!w || !w->cb) return 0u;\n"
+                  << "    return atomic_load_explicit(&w->cb->strong, memory_order_acquire);\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline size_t " << wct << "_weak_count(const " << wct << "* w) {\n"
+                  << "    if (!w || !w->cb) return 0u;\n"
+                  << "    if (atomic_load_explicit(&w->cb->strong, memory_order_acquire) == 0u) return 0u;\n"
+                  << "    size_t wk = atomic_load_explicit(&w->cb->weak, memory_order_acquire);\n"
+                  << "    return (wk == SIZE_MAX || wk == 0u) ? 0u : (wk - 1u);\n"
+                  << "}\n";
+            // Upgrade helper if Option[ArcBox[inner]] exists.
+            for (TypeId aid : m_sema.types.allArcBoxTypes()) {
+                if (m_sema.types.arcBoxInfo(aid).inner == inner) {
+                    for (TypeId oid : m_sema.types.allOptionTypes()) {
+                        if (m_sema.types.optionInfo(oid).inner == aid) {
+                            const std::string oct = cType(oid);
+                            m_out << "STRIA_MAYBE_UNUSED static inline " << oct << " " << wct << "_upgrade(const "
+                                  << wct << "* w) {\n"
+                                  << "    " << oct << " out;\n"
+                                  << "    memset(&out, 0, sizeof(out));\n"
+                                  << "    if (!w || !w->cb) return out;\n"
+                                  << "    size_t cur = atomic_load_explicit(&w->cb->strong, memory_order_relaxed);\n"
+                                  << "    for (;;) {\n"
+                                  << "        if (cur == 0u) return out;\n"
+                                  << "        if (STRIA_UNLIKELY(cur > (SIZE_MAX / 2u))) { stria_trap(\"Arc strong "
+                                     "reference count overflow\"); }\n"
+                                  << "        if (atomic_compare_exchange_weak_explicit(&w->cb->strong, &cur, cur + "
+                                     "1u, memory_order_acquire, memory_order_relaxed)) {\n"
+                                  << "            out.has_value = true;\n"
+                                  << "            out.value.cb = w->cb;\n"
+                                  << "            return out;\n"
+                                  << "        }\n"
+                                  << "    }\n"
+                                  << "}\n";
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            m_out << "\n";
         }
 
         for (size_t eachIdx = 0; eachIdx < m_sema.tableEaches.size(); ++eachIdx) {
@@ -12948,9 +13328,28 @@ private:
             }
             return cType(static_cast<TypeId>(target)) + "_new(" + vv + ")";
         }
+        if (tk == TargetKind::AtomicFence) {
+            const auto& op = m_sema.atomicOps[target];
+            indent(out, ind);
+            out << "atomic_thread_fence(" << cMemoryOrder(op.order) << ");\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::AtomicCompilerFence) {
+            const auto& op = m_sema.atomicOps[target];
+            indent(out, ind);
+            out << "atomic_signal_fence(" << cMemoryOrder(op.order) << ");\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::AtomicSpinLoopHint) {
+            indent(out, ind);
+            out << "stria_spin_loop_hint();\n";
+            return "((stria_unit){0})";
+        }
         if (tk == TargetKind::AtomicLoad || tk == TargetKind::AtomicStore || tk == TargetKind::AtomicSwap
-            || tk == TargetKind::AtomicFetchAdd || tk == TargetKind::AtomicFetchSub
-            || tk == TargetKind::AtomicCompareExchange) {
+            || tk == TargetKind::AtomicFetchAdd || tk == TargetKind::AtomicFetchSub || tk == TargetKind::AtomicFetchAnd
+            || tk == TargetKind::AtomicFetchOr || tk == TargetKind::AtomicFetchXor || tk == TargetKind::AtomicFetchMin
+            || tk == TargetKind::AtomicFetchMax || tk == TargetKind::AtomicCompareExchange
+            || tk == TargetKind::AtomicCompareExchangeWeak) {
             const auto& op = m_sema.atomicOps[target];
             const TypeId elemTy = m_sema.types.atomicInfo(op.atomicType).elem;
             const NodeId aExpr = m_ast.a[listItem(s, 0)];
@@ -12995,7 +13394,9 @@ private:
                     << cMemoryOrder(op.order) << ");\n";
                 return "((stria_unit){0})";
             }
-            if (tk == TargetKind::AtomicSwap || tk == TargetKind::AtomicFetchAdd || tk == TargetKind::AtomicFetchSub) {
+            if (tk == TargetKind::AtomicSwap || tk == TargetKind::AtomicFetchAdd || tk == TargetKind::AtomicFetchSub
+                || tk == TargetKind::AtomicFetchAnd || tk == TargetKind::AtomicFetchOr
+                || tk == TargetKind::AtomicFetchXor) {
                 const NodeId valExpr = m_ast.a[listItem(s, 1)];
                 const std::string vv = emitExpr(valExpr, out, ind);
                 if (m_sema.nodeTypes[valExpr] == kNeverType || vv.empty()) {
@@ -13003,16 +13404,54 @@ private:
                     out << "(void)" << aPtr << ";\n";
                     return {};
                 }
-                const char* fn = (tk == TargetKind::AtomicSwap)
-                    ? "atomic_exchange_explicit"
-                    : ((tk == TargetKind::AtomicFetchAdd) ? "atomic_fetch_add_explicit" : "atomic_fetch_sub_explicit");
+                const char* fn = "atomic_exchange_explicit";
+                if (tk == TargetKind::AtomicFetchAdd) {
+                    fn = "atomic_fetch_add_explicit";
+                } else if (tk == TargetKind::AtomicFetchSub) {
+                    fn = "atomic_fetch_sub_explicit";
+                } else if (tk == TargetKind::AtomicFetchAnd) {
+                    fn = "atomic_fetch_and_explicit";
+                } else if (tk == TargetKind::AtomicFetchOr) {
+                    fn = "atomic_fetch_or_explicit";
+                } else if (tk == TargetKind::AtomicFetchXor) {
+                    fn = "atomic_fetch_xor_explicit";
+                }
                 const std::string res = freshTmp();
                 indent(out, ind);
                 out << cType(elemTy) << " " << res << " = " << fn << "(&" << aPtr << "->v, (" << cType(elemTy) << ")("
                     << vv << "), " << cMemoryOrder(op.order) << ");\n";
                 return res;
             }
-            // AtomicCompareExchange
+            if (tk == TargetKind::AtomicFetchMin || tk == TargetKind::AtomicFetchMax) {
+                const NodeId valExpr = m_ast.a[listItem(s, 1)];
+                const std::string vv = emitExpr(valExpr, out, ind);
+                if (m_sema.nodeTypes[valExpr] == kNeverType || vv.empty()) {
+                    indent(out, ind);
+                    out << "(void)" << aPtr << ";\n";
+                    return {};
+                }
+                const std::string ect = cType(elemTy);
+                const std::string valTmp = freshTmp();
+                const std::string curTmp = freshTmp();
+                const std::string nextTmp = freshTmp();
+                const char* cmpOp = (tk == TargetKind::AtomicFetchMin) ? "<" : ">";
+                indent(out, ind);
+                out << ect << " " << valTmp << " = (" << ect << ")(" << vv << ");\n";
+                indent(out, ind);
+                out << ect << " " << curTmp << " = atomic_load_explicit(&" << aPtr << "->v, memory_order_relaxed);\n";
+                indent(out, ind);
+                out << "for (;;) {\n";
+                indent(out, ind + 1);
+                out << ect << " " << nextTmp << " = (" << valTmp << " " << cmpOp << " " << curTmp << ") ? " << valTmp
+                    << " : " << curTmp << ";\n";
+                indent(out, ind + 1);
+                out << "if (atomic_compare_exchange_weak_explicit(&" << aPtr << "->v, &" << curTmp << ", " << nextTmp
+                    << ", " << cMemoryOrder(op.order) << ", memory_order_relaxed)) { break; }\n";
+                indent(out, ind);
+                out << "}\n";
+                return curTmp;
+            }
+            // AtomicCompareExchange / AtomicCompareExchangeWeak
             const NodeId expExpr = m_ast.a[listItem(s, 1)];
             const NodeId desExpr = m_ast.a[listItem(s, 2)];
             const std::string ev = emitExpr(expExpr, out, ind);
@@ -13031,10 +13470,12 @@ private:
                 return {};
             }
             const std::string okTmp = freshTmp();
+            const char* casFn = (tk == TargetKind::AtomicCompareExchangeWeak)
+                ? "atomic_compare_exchange_weak_explicit"
+                : "atomic_compare_exchange_strong_explicit";
             indent(out, ind);
-            out << "bool " << okTmp << " = atomic_compare_exchange_strong_explicit(&" << aPtr << "->v, &" << expTmp
-                << ", (" << cType(elemTy) << ")(" << dv << "), " << cMemoryOrder(op.order) << ", "
-                << cMemoryOrder(op.failOrder) << ");\n";
+            out << "bool " << okTmp << " = " << casFn << "(&" << aPtr << "->v, &" << expTmp << ", (" << cType(elemTy)
+                << ")(" << dv << "), " << cMemoryOrder(op.order) << ", " << cMemoryOrder(op.failOrder) << ");\n";
             return okTmp;
         }
         if (tk == TargetKind::WeakLockNew) {
@@ -13191,6 +13632,366 @@ private:
             indent(out, ind);
             out << retCty << " " << tmp << " = " << call << ";\n";
             return tmp;
+        }
+        if (tk == TargetKind::ThreadSpawn) {
+            const auto& sp = m_sema.threadSpawns[target];
+            const auto& fti = m_sema.types.fnTypeInfo(sp.fnType);
+            const std::string ctxVar = freshTmp();
+            indent(out, ind);
+            out << "stria_tspawn_ctx_" << target << "* " << ctxVar << " = (stria_tspawn_ctx_" << target
+                << "*)calloc(1u, sizeof(stria_tspawn_ctx_" << target << "));\n";
+            indent(out, ind);
+            out << "if (!" << ctxVar << ") { stria_trap(\"out of memory\"); }\n";
+
+            const bool isDirect = (sp.directLambdaId != std::numeric_limits<uint32_t>::max());
+            if (isDirect) {
+                const auto& lam = m_sema.lambdas[sp.directLambdaId];
+                const bool hasDropMove = lambdaHasDropMove(lam);
+                if (hasDropMove) {
+                    indent(out, ind);
+                    out << ctxVar << "->env._consumed = true;\n";
+                }
+                for (const auto& cap : lam.captures) {
+                    const TypeId cty = m_sema.locals[cap.localId].type;
+                    const std::string ref = localRef(cap.localId);
+                    indent(out, ind);
+                    out << ctxVar << "->env.c_" << cap.localId << " = " << ref << ";\n";
+                    if (m_sema.types.needsDrop(cty)) {
+                        indent(out, ind);
+                        out << "memset(&(" << ref << "), 0, sizeof(" << ref << "));\n";
+                    }
+                }
+                for (CapId cid : lam.capturedCaps) {
+                    if (capHasHandler(cid)) {
+                        indent(out, ind);
+                        out << ctxVar << "->env.cap_" << cid << " = " << m_capVarNames.at(cid) << ";\n";
+                    }
+                }
+                if (hasDropMove) {
+                    indent(out, ind);
+                    out << ctxVar << "->env._consumed = false;\n";
+                }
+            } else {
+                const std::string fv = emitMoveOrExpr(sp.fnArgExpr, out, ind);
+                if (m_sema.nodeTypes[sp.fnArgExpr] == kNeverType || fv.empty()) {
+                    indent(out, ind);
+                    out << "free(" << ctxVar << ");\n";
+                    return {};
+                }
+                indent(out, ind);
+                out << ctxVar << "->fn = " << fv << ";\n";
+            }
+            for (CapId cid : fti.needsCaps) {
+                if (capHasHandler(cid)) {
+                    indent(out, ind);
+                    out << ctxVar << "->cap_" << cid << " = " << m_capVarNames.at(cid) << ";\n";
+                }
+            }
+
+            const std::string nodeVar = freshTmp();
+            indent(out, ind);
+            out << "stria_thread_node_" << sp.handleType << "* " << nodeVar << " = (stria_thread_node_" << sp.handleType
+                << "*)calloc(1u, sizeof(stria_thread_node_" << sp.handleType << "));\n";
+            indent(out, ind);
+            out << "if (!" << nodeVar << ") { ";
+            if (isDirect && lambdaHasDropMove(m_sema.lambdas[sp.directLambdaId])) {
+                out << "stria_tspawn_ctx_drop_" << target << "(" << ctxVar << "); ";
+            }
+            out << "free(" << ctxVar << "); stria_trap(\"out of memory\"); }\n";
+            indent(out, ind);
+            out << "atomic_init(&" << nodeVar << "->finished, (uint8_t)0u);\n";
+            indent(out, ind);
+            out << nodeVar << "->run = stria_tspawn_run_" << target << ";\n";
+            indent(out, ind);
+            out << nodeVar << "->ctx = " << ctxVar << ";\n";
+            indent(out, ind);
+            if (isDirect && lambdaHasDropMove(m_sema.lambdas[sp.directLambdaId])) {
+                out << nodeVar << "->ctx_drop = stria_tspawn_ctx_drop_" << target << ";\n";
+            } else {
+                out << nodeVar << "->ctx_drop = NULL;\n";
+            }
+            indent(out, ind);
+            out << "if (pthread_create(&" << nodeVar << "->thread, NULL, stria_thread_trampoline_" << sp.handleType
+                << ", " << nodeVar << ") != 0) {\n";
+            indent(out, ind + 1);
+            out << "if (" << nodeVar << "->ctx_drop) { " << nodeVar << "->ctx_drop(" << nodeVar << "->ctx); } free("
+                << nodeVar << "->ctx); free(" << nodeVar << "); stria_trap(\"Thread.spawn thread creation failed\");\n";
+            indent(out, ind);
+            out << "}\n";
+            return "((" + cType(sp.handleType) + "){ " + nodeVar + " })";
+        }
+        if (tk == TargetKind::JoinHandleJoin) {
+            const TypeId handleTy = static_cast<TypeId>(target);
+            const auto& jh = m_sema.types.joinHandleInfo(handleTy);
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string hv = emitMoveOrExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || hv.empty()) {
+                return {};
+            }
+            const std::string retCty = cFnReturnType(jh.ret, jh.err);
+            const std::string call = "stria_thread_join_" + std::to_string(handleTy) + "(" + hv + ")";
+            if (retCty == "void") {
+                indent(out, ind);
+                out << call << ";\n";
+                return "((stria_unit){0})";
+            }
+            const std::string tmp = freshTmp();
+            indent(out, ind);
+            out << retCty << " " << tmp << " = " << call << ";\n";
+            return tmp;
+        }
+        if (tk == TargetKind::JoinHandleIsFinished) {
+            const TypeId handleTy = static_cast<TypeId>(target);
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            std::string hPtr;
+            if (isPlaceExpr(argExpr)) {
+                const std::string place = emitPlace(argExpr, out, ind, /*isReadOnly=*/true);
+                if (m_sema.nodeTypes[argExpr] == kNeverType || place.empty()) {
+                    return {};
+                }
+                hPtr = "&(" + place + ")";
+            } else {
+                const std::string hv = emitExpr(argExpr, out, ind);
+                if (m_sema.nodeTypes[argExpr] == kNeverType || hv.empty()) {
+                    return {};
+                }
+                const std::string hold = freshTmp();
+                indent(out, ind);
+                out << cType(handleTy) << " " << hold << " = " << hv << ";\n";
+                m_scopes.back().push_back(CleanupItem::makeDropTmp(hold, handleTy));
+                hPtr = "&" + hold;
+            }
+            const std::string tmp = freshTmp();
+            indent(out, ind);
+            out << "bool " << tmp << " = stria_thread_is_finished_" << handleTy << "(" << hPtr << ");\n";
+            return tmp;
+        }
+        if (tk == TargetKind::ArcBoxNew) {
+            const TypeId arcTy = static_cast<TypeId>(target);
+            const NodeId valExpr = m_ast.a[listItem(s, 0)];
+            const std::string vv = emitMoveOrExpr(valExpr, out, ind);
+            if (m_sema.nodeTypes[valExpr] == kNeverType || vv.empty()) {
+                return {};
+            }
+            return cType(arcTy) + "_new(" + vv + ")";
+        }
+        if (tk == TargetKind::WeakBoxNew) {
+            const TypeId weakTy = static_cast<TypeId>(target);
+            return "((" + cType(weakTy) + "){ NULL })";
+        }
+        if (tk == TargetKind::ArcBoxClone || tk == TargetKind::ArcBoxDowngrade || tk == TargetKind::ArcBoxStrongCount
+            || tk == TargetKind::ArcBoxWeakCount || tk == TargetKind::WeakBoxClone || tk == TargetKind::WeakBoxUpgrade
+            || tk == TargetKind::WeakBoxStrongCount || tk == TargetKind::WeakBoxWeakCount) {
+            const TypeId boxTy = static_cast<TypeId>(target);
+            const NodeId aExpr = m_ast.a[listItem(s, 0)];
+            std::string bPtr;
+            if (isPlaceExpr(aExpr)) {
+                const std::string place = emitPlace(aExpr, out, ind, /*isReadOnly=*/true);
+                if (m_sema.nodeTypes[aExpr] == kNeverType || place.empty()) {
+                    return {};
+                }
+                bPtr = "&(" + place + ")";
+            } else {
+                const std::string bv = emitExpr(aExpr, out, ind);
+                if (m_sema.nodeTypes[aExpr] == kNeverType || bv.empty()) {
+                    return {};
+                }
+                const std::string hold = freshTmp();
+                indent(out, ind);
+                out << cType(boxTy) << " " << hold << " = " << bv << ";\n";
+                m_scopes.back().push_back(CleanupItem::makeDropTmp(hold, boxTy));
+                bPtr = "&" + hold;
+            }
+            const char* suffix = "_clone";
+            if (tk == TargetKind::ArcBoxDowngrade) {
+                suffix = "_downgrade";
+            } else if (tk == TargetKind::ArcBoxStrongCount || tk == TargetKind::WeakBoxStrongCount) {
+                suffix = "_strong_count";
+            } else if (tk == TargetKind::ArcBoxWeakCount || tk == TargetKind::WeakBoxWeakCount) {
+                suffix = "_weak_count";
+            } else if (tk == TargetKind::WeakBoxUpgrade) {
+                suffix = "_upgrade";
+            }
+            const std::string tmp = freshTmp();
+            indent(out, ind);
+            out << cType(ty) << " " << tmp << " = " << cType(boxTy) << suffix << "(" << bPtr << ");\n";
+            return tmp;
+        }
+        if (tk == TargetKind::ArcBoxTryUnwrap) {
+            const TypeId arcTy = static_cast<TypeId>(target);
+            const NodeId aExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitMoveOrExpr(aExpr, out, ind);
+            if (m_sema.nodeTypes[aExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            const std::string tmp = freshTmp();
+            indent(out, ind);
+            out << cType(ty) << " " << tmp << " = " << cType(arcTy) << "_try_unwrap(" << av << ");\n";
+            return tmp;
+        }
+        if (tk == TargetKind::ArcBoxPtrEq || tk == TargetKind::WeakBoxPtrEq) {
+            const TypeId boxTy = static_cast<TypeId>(target);
+            const NodeId e0 = m_ast.a[listItem(s, 0)];
+            const NodeId e1 = m_ast.a[listItem(s, 1)];
+            auto emitBoxCbExpr = [&](NodeId e) -> std::string {
+                if (isPlaceExpr(e)) {
+                    const std::string place = emitPlace(e, out, ind, /*isReadOnly=*/true);
+                    if (m_sema.nodeTypes[e] == kNeverType || place.empty()) {
+                        return {};
+                    }
+                    return "(" + place + ").cb";
+                }
+                const std::string bv = emitExpr(e, out, ind);
+                if (m_sema.nodeTypes[e] == kNeverType || bv.empty()) {
+                    return {};
+                }
+                const std::string hold = freshTmp();
+                indent(out, ind);
+                out << cType(boxTy) << " " << hold << " = " << bv << ";\n";
+                m_scopes.back().push_back(CleanupItem::makeDropTmp(hold, boxTy));
+                return hold + ".cb";
+            };
+            const std::string p0 = emitBoxCbExpr(e0);
+            if (p0.empty()) {
+                return {};
+            }
+            const std::string p1 = emitBoxCbExpr(e1);
+            if (p1.empty()) {
+                return {};
+            }
+            const std::string tmp = freshTmp();
+            indent(out, ind);
+            out << "bool " << tmp << " = ((" << p0 << ") == (" << p1 << "));\n";
+            return tmp;
+        }
+        if (tk == TargetKind::ArcBoxWithRef || tk == TargetKind::ArcBoxWithMut) {
+            const auto& info = m_sema.arcBoxWiths[target];
+            const TypeId arcTy = info.arcBoxType;
+            const TypeId inner = m_sema.types.arcBoxInfo(arcTy).inner;
+            const auto& fti = m_sema.types.fnTypeInfo(info.fnType);
+            const NodeId aExpr = m_ast.a[listItem(s, 0)];
+            const NodeId fnExpr = m_ast.a[listItem(s, 1)];
+            std::string aPtr;
+            if (isPlaceExpr(aExpr)) {
+                const std::string place = emitPlace(aExpr, out, ind, /*isReadOnly=*/!info.isMut);
+                if (m_sema.nodeTypes[aExpr] == kNeverType || place.empty()) {
+                    return {};
+                }
+                aPtr = freshTmp();
+                indent(out, ind);
+                out << (info.isMut ? "" : "const ") << cType(arcTy) << "* " << aPtr << " = &(" << place << ");\n";
+            } else {
+                const std::string av = emitExpr(aExpr, out, ind);
+                if (m_sema.nodeTypes[aExpr] == kNeverType || av.empty()) {
+                    return {};
+                }
+                const std::string hold = freshTmp();
+                indent(out, ind);
+                out << cType(arcTy) << " " << hold << " = " << av << ";\n";
+                m_scopes.back().push_back(CleanupItem::makeDropTmp(hold, arcTy));
+                aPtr = freshTmp();
+                indent(out, ind);
+                out << (info.isMut ? "" : "const ") << cType(arcTy) << "* " << aPtr << " = &" << hold << ";\n";
+            }
+            const std::string fv = emitMoveOrExpr(fnExpr, out, ind);
+            if (m_sema.nodeTypes[fnExpr] == kNeverType || fv.empty()) {
+                indent(out, ind);
+                out << "(void)" << aPtr << ";\n";
+                return {};
+            }
+            const std::string fnTmp = freshTmp();
+            indent(out, ind);
+            out << cType(info.fnType) << " " << fnTmp << " = " << fv << ";\n";
+            const ParamMode pm =
+                fti.paramModes.empty() ? (info.isMut ? ParamMode::Inout : ParamMode::InBorrow) : fti.paramModes[0];
+            const bool byPtr = passParamByPtr(inner, pm);
+            std::string callExpr =
+                fnTmp + ".call(" + fnTmp + ".env, " + (byPtr ? ("&" + aPtr + "->cb->val") : (aPtr + "->cb->val"));
+            for (CapId cid : fti.needsCaps) {
+                if (capHasHandler(cid)) {
+                    callExpr += ", " + m_capVarNames.at(cid);
+                }
+            }
+            callExpr += ")";
+            if (!info.isMut) {
+                indent(out, ind);
+                out << "if (STRIA_UNLIKELY(!" << aPtr << "->cb)) { stria_trap(\"ArcBox is empty\"); }\n";
+                const std::string retCty = cFnReturnType(fti.retType, fti.errorType);
+                if (retCty == "void") {
+                    indent(out, ind);
+                    out << callExpr << ";\n";
+                    return "((stria_unit){0})";
+                }
+                const std::string resTmp = freshTmp();
+                indent(out, ind);
+                out << retCty << " " << resTmp << " = " << callExpr << ";\n";
+                return resTmp;
+            }
+            // ArcBox.with_mut
+            const std::string wkTmp = freshTmp();
+            const bool isFallible = (fti.errorType != kErrorType);
+            const std::string optCty = cType(info.optionRetType);
+            const std::string outCty = isFallible ? resultCType(info.optionRetType, fti.errorType) : optCty;
+            const std::string outTmp = freshTmp();
+            indent(out, ind);
+            out << outCty << " " << outTmp << ";\n";
+            indent(out, ind);
+            out << "memset(&" << outTmp << ", 0, sizeof(" << outTmp << "));\n";
+            indent(out, ind);
+            out << "if (" << aPtr << "->cb) {\n";
+            indent(out, ind + 1);
+            out << "size_t " << wkTmp << " = 1u;\n";
+            indent(out, ind + 1);
+            out << "if (atomic_compare_exchange_strong_explicit(&" << aPtr << "->cb->weak, &" << wkTmp
+                << ", SIZE_MAX, memory_order_acquire, memory_order_relaxed)) {\n";
+            indent(out, ind + 2);
+            out << "if (atomic_load_explicit(&" << aPtr << "->cb->strong, memory_order_acquire) == 1u) {\n";
+            if (isFallible) {
+                const std::string cbRes = freshTmp();
+                indent(out, ind + 3);
+                out << resultCType(fti.retType, fti.errorType) << " " << cbRes << " = " << callExpr << ";\n";
+                indent(out, ind + 3);
+                out << "atomic_store_explicit(&" << aPtr << "->cb->weak, (size_t)1u, memory_order_release);\n";
+                indent(out, ind + 3);
+                out << "if (" << cbRes << ".is_err) {\n";
+                indent(out, ind + 4);
+                out << outTmp << ".is_err = true; " << outTmp << ".u.err = " << cbRes << ".u.err;\n";
+                indent(out, ind + 3);
+                out << "} else {\n";
+                indent(out, ind + 4);
+                out << outTmp << ".u.ok.has_value = true; " << outTmp << ".u.ok.value = " << cbRes << ".u.ok;\n";
+                indent(out, ind + 3);
+                out << "}\n";
+            } else {
+                const std::string cbRetCty = cFnReturnType(fti.retType, kErrorType);
+                if (cbRetCty == "void") {
+                    indent(out, ind + 3);
+                    out << callExpr << ";\n";
+                    indent(out, ind + 3);
+                    out << "atomic_store_explicit(&" << aPtr << "->cb->weak, (size_t)1u, memory_order_release);\n";
+                    indent(out, ind + 3);
+                    out << outTmp << ".has_value = true;\n";
+                } else {
+                    const std::string cbRes = freshTmp();
+                    indent(out, ind + 3);
+                    out << cbRetCty << " " << cbRes << " = " << callExpr << ";\n";
+                    indent(out, ind + 3);
+                    out << "atomic_store_explicit(&" << aPtr << "->cb->weak, (size_t)1u, memory_order_release);\n";
+                    indent(out, ind + 3);
+                    out << outTmp << ".has_value = true; " << outTmp << ".value = " << cbRes << ";\n";
+                }
+            }
+            indent(out, ind + 2);
+            out << "} else {\n";
+            indent(out, ind + 3);
+            out << "atomic_store_explicit(&" << aPtr << "->cb->weak, (size_t)1u, memory_order_release);\n";
+            indent(out, ind + 2);
+            out << "}\n";
+            indent(out, ind + 1);
+            out << "}\n";
+            indent(out, ind);
+            out << "}\n";
+            return outTmp;
         }
         if (tk == TargetKind::TableEach || tk == TargetKind::TableParEach) {
             const auto& te = m_sema.tableEaches[target];
