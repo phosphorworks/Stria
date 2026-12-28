@@ -2750,14 +2750,31 @@ fn main(args: view [Str]) -> i32 {
     uint64_t natX64ArgsEnd = 0ULL;
     ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(natX64ArgsPath, 62U, natX64ArgsBytes, natX64ArgsOff, natX64ArgsEnd));
 
-    // Self-hosted --emit-obj on both FreeBSD ELF targets must fail closed cleanly.
-    for (const char* tgt : {"x86_64-freebsd-elf", "aarch64-freebsd-elf"}) {
-        const auto natObjBad = guard.path() / (std::string("nat_") + tgt + "_bad.o");
-        const ProcResult rNatObj = runCommand({selfHostNative->native.string(), "build-native", srcPath.string(),
-                                               std::string("--target=") + tgt, "--emit-obj", "-o", natObjBad.string()});
-        EXPECT_NE(rNatObj.exitCode, 0);
-        EXPECT_NE(rNatObj.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << rNatObj.stderrText;
-        EXPECT_FALSE(std::filesystem::exists(natObjBad));
+    // Self-hosted --emit-obj on both FreeBSD ELF targets emits valid ET_REL objects with EI_OSABI = 9.
+    for (const std::pair<const char*, uint16_t> entry :
+         std::vector<std::pair<const char*, uint16_t>>{{"x86_64-freebsd-elf", 62U}, {"aarch64-freebsd-elf", 183U}}) {
+        const auto natObj = guard.path() / (std::string("nat_") + entry.first + ".o");
+        ProcResult rNatObj;
+        {
+            const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+            rNatObj = runCommand({selfHostNative->native.string(), "build-native", minSrcPath.string(),
+                                  std::string("--target=") + entry.first, "--emit-obj", "-o", natObj.string()});
+        }
+        ASSERT_EQ(rNatObj.exitCode, 0) << rNatObj.stderrText;
+        EXPECT_TRUE(rNatObj.stderrText.empty()) << rNatObj.stderrText;
+        std::string objBytes;
+        ASSERT_TRUE(readBinaryFile(natObj, objBytes));
+        ASSERT_GE(objBytes.size(), 64U);
+        EXPECT_EQ(static_cast<uint8_t>(objBytes[0]), 0x7FU);
+        EXPECT_EQ(objBytes[1], 'E');
+        EXPECT_EQ(objBytes[2], 'L');
+        EXPECT_EQ(objBytes[3], 'F');
+        EXPECT_EQ(static_cast<uint8_t>(objBytes[7]), 9U);
+        EXPECT_EQ(readLe16(objBytes, 16U), 1U); // ET_REL
+        EXPECT_EQ(readLe16(objBytes, 18U), entry.second);
+        struct stat st{};
+        ASSERT_EQ(::stat(natObj.c_str(), &st), 0);
+        EXPECT_EQ(st.st_mode & S_IXUSR, 0U);
     }
 #endif
 }
@@ -4106,5 +4123,654 @@ TEST(NativeTargetsTest, BoidsFlagshipDemoWasmNativeAndC11Parity)
     EXPECT_EQ(runCommand({nativeExe.string(), "--fps", "abc"}).exitCode, 1);
 #endif
 }
+
+#if defined(__linux__) && defined(__x86_64__)
+void verifyElf64RelocatableObject(const std::filesystem::path& objPath, uint16_t expectedMachine, uint8_t expectedOsAbi,
+                                  const std::vector<std::string>& expectedDefinedGlobals,
+                                  const std::vector<std::string>& expectedUndefGlobals,
+                                  const std::vector<std::string>& expectedLocals,
+                                  const std::vector<uint32_t>& expectedRelocTypes)
+{
+    std::string b;
+    ASSERT_TRUE(readBinaryFile(objPath, b)) << "cannot read " << objPath;
+    ASSERT_GE(b.size(), 64U);
+
+    EXPECT_EQ(static_cast<uint8_t>(b[0]), 0x7FU);
+    EXPECT_EQ(b[1], 'E');
+    EXPECT_EQ(b[2], 'L');
+    EXPECT_EQ(b[3], 'F');
+    EXPECT_EQ(static_cast<uint8_t>(b[4]), 2U); // ELFCLASS64
+    EXPECT_EQ(static_cast<uint8_t>(b[5]), 1U); // ELFDATA2LSB
+    EXPECT_EQ(static_cast<uint8_t>(b[6]), 1U); // EV_CURRENT
+    EXPECT_EQ(static_cast<uint8_t>(b[7]), expectedOsAbi);
+    EXPECT_EQ(readLe16(b, 16U), 1U); // ET_REL
+    EXPECT_EQ(readLe16(b, 18U), expectedMachine);
+    EXPECT_EQ(readLe16(b, 56U), 0U); // e_phnum == 0
+
+    const uint64_t shoff = readLe64(b, 40U);
+    const uint16_t shentsize = readLe16(b, 58U);
+    const uint16_t shnum = readLe16(b, 60U);
+    const uint16_t shstrndx = readLe16(b, 62U);
+    EXPECT_EQ(shentsize, 64U);
+    ASSERT_GE(shnum, 6U);
+    ASSERT_LT(shstrndx, shnum);
+    ASSERT_LE(shoff + (static_cast<uint64_t>(shnum) * 64ULL), static_cast<uint64_t>(b.size()));
+
+    const size_t shstrHdr = static_cast<size_t>(shoff) + (static_cast<size_t>(shstrndx) * 64U);
+    const uint64_t shstrOff = readLe64(b, shstrHdr + 24U);
+    const uint64_t shstrSize = readLe64(b, shstrHdr + 32U);
+    ASSERT_LE(shstrOff + shstrSize, static_cast<uint64_t>(b.size()));
+
+    auto readCStringAt = [&](uint64_t baseOff, uint64_t tableSize, uint32_t nameOff) -> std::string {
+        if (nameOff >= tableSize) {
+            return {};
+        }
+        const char* p = b.data() + static_cast<size_t>(baseOff) + static_cast<size_t>(nameOff);
+        return std::string(p, strnlen(p, static_cast<size_t>(tableSize - nameOff)));
+    };
+
+    bool sawText = false;
+    bool sawRodata = false;
+    bool sawNoteGnuStack = false;
+    uint16_t textIdx = 0U;
+    uint16_t symtabIdx = 0U;
+    uint16_t strtabIdx = 0U;
+    uint64_t symtabOff = 0U;
+    uint64_t symtabSize = 0U;
+    uint32_t symtabLink = 0U;
+    uint32_t symtabInfo = 0U;
+    uint64_t strtabOff = 0U;
+    uint64_t strtabSize = 0U;
+    uint64_t relaOff = 0U;
+    uint64_t relaSize = 0U;
+    uint32_t relaLink = 0U;
+    uint32_t relaInfo = 0U;
+
+    for (uint16_t i = 0; i < shnum; ++i) {
+        const size_t sh = static_cast<size_t>(shoff) + (static_cast<size_t>(i) * 64U);
+        const uint32_t shName = readLe32(b, sh);
+        const uint32_t shType = readLe32(b, sh + 4U);
+        const uint64_t shFlags = readLe64(b, sh + 8U);
+        const uint64_t shOffset = readLe64(b, sh + 24U);
+        const uint64_t shSize = readLe64(b, sh + 32U);
+        const uint32_t shLink = readLe32(b, sh + 40U);
+        const uint32_t shInfo = readLe32(b, sh + 44U);
+        const uint64_t shAlign = readLe64(b, sh + 48U);
+        const uint64_t shEntsize = readLe64(b, sh + 56U);
+        if (shType != 0U) {
+            ASSERT_LE(shOffset + shSize, static_cast<uint64_t>(b.size()));
+        }
+        const std::string name = readCStringAt(shstrOff, shstrSize, shName);
+        if (name == ".text") {
+            sawText = true;
+            textIdx = i;
+            EXPECT_EQ(shType, 1U); // SHT_PROGBITS
+            EXPECT_EQ(shFlags, 6ULL); // SHF_ALLOC | SHF_EXECINSTR
+            EXPECT_EQ(shAlign, 16ULL);
+            EXPECT_GT(shSize, 0ULL);
+        } else if (name == ".rodata") {
+            sawRodata = true;
+            EXPECT_EQ(shType, 1U);
+            EXPECT_EQ(shFlags, 2ULL); // SHF_ALLOC
+            EXPECT_EQ(shAlign, 8ULL);
+        } else if (name == ".note.GNU-stack") {
+            sawNoteGnuStack = true;
+            EXPECT_EQ(shType, 1U);
+            EXPECT_EQ(shFlags, 0ULL); // Non-executable stack
+            EXPECT_EQ(shSize, 0ULL);
+        } else if (name == ".symtab") {
+            symtabIdx = i;
+            symtabOff = shOffset;
+            symtabSize = shSize;
+            symtabLink = shLink;
+            symtabInfo = shInfo;
+            EXPECT_EQ(shType, 2U); // SHT_SYMTAB
+            EXPECT_EQ(shEntsize, 24ULL);
+        } else if (name == ".strtab") {
+            strtabIdx = i;
+            strtabOff = shOffset;
+            strtabSize = shSize;
+            EXPECT_EQ(shType, 3U); // SHT_STRTAB
+        } else if (name == ".rela.text") {
+            relaOff = shOffset;
+            relaSize = shSize;
+            relaLink = shLink;
+            relaInfo = shInfo;
+            EXPECT_EQ(shType, 4U); // SHT_RELA
+            EXPECT_EQ(shFlags, 0x40ULL); // SHF_INFO_LINK
+            EXPECT_EQ(shEntsize, 24ULL);
+        }
+    }
+
+    EXPECT_TRUE(sawText);
+    EXPECT_TRUE(sawNoteGnuStack);
+    ASSERT_NE(symtabIdx, 0U);
+    ASSERT_NE(strtabIdx, 0U);
+    EXPECT_EQ(symtabLink, static_cast<uint32_t>(strtabIdx));
+    ASSERT_EQ(symtabSize % 24ULL, 0ULL);
+
+    const uint32_t symCount = static_cast<uint32_t>(symtabSize / 24ULL);
+    ASSERT_LE(symtabInfo, symCount);
+    ASSERT_GE(symtabInfo, 2U); // At least STN_UNDEF + .text section sym.
+
+    std::vector<std::string> foundDefGlobals;
+    std::vector<std::string> foundUndefGlobals;
+    std::vector<std::string> foundLocals;
+    for (uint32_t si = 0U; si < symCount; ++si) {
+        const size_t pos = static_cast<size_t>(symtabOff) + (static_cast<size_t>(si) * 24U);
+        const uint32_t stName = readLe32(b, pos);
+        const uint8_t stInfo = static_cast<uint8_t>(b[pos + 4U]);
+        const uint8_t bind = static_cast<uint8_t>(stInfo >> 4U);
+        const uint16_t stShndx = readLe16(b, pos + 6U);
+        if (si < symtabInfo) {
+            EXPECT_EQ(bind, 0U) << "symbol " << si << " below sh_info must be STB_LOCAL";
+        } else {
+            EXPECT_EQ(bind, 1U) << "symbol " << si << " at/above sh_info must be STB_GLOBAL";
+        }
+        if (stName != 0U) {
+            const std::string symName = readCStringAt(strtabOff, strtabSize, stName);
+            if (bind == 0U) {
+                foundLocals.push_back(symName);
+            } else if (stShndx == 0U) {
+                foundUndefGlobals.push_back(symName);
+            } else {
+                foundDefGlobals.push_back(symName);
+            }
+        }
+    }
+
+    auto countStr = [](const std::vector<std::string>& v, const std::string& want) {
+        size_t cnt = 0U;
+        for (const auto& s : v) {
+            if (s == want) {
+                ++cnt;
+            }
+        }
+        return cnt;
+    };
+    auto hasLocalSym = [](const std::vector<std::string>& v, const std::string& want) {
+        const std::string suffix = "_" + want;
+        for (const auto& s : v) {
+            if (s == want) {
+                return true;
+            }
+            if (s.rfind("stria_m", 0U) == 0U && s.size() > suffix.size()
+                && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (const auto& g : expectedDefinedGlobals) {
+        EXPECT_EQ(countStr(foundDefGlobals, g), 1U) << "expected single defined global ELF symbol: " << g;
+    }
+    for (const auto& u : expectedUndefGlobals) {
+        EXPECT_EQ(countStr(foundUndefGlobals, u), 1U) << "expected single undefined global ELF symbol: " << u;
+    }
+    for (const auto& l : expectedLocals) {
+        EXPECT_TRUE(hasLocalSym(foundLocals, l)) << "missing local ELF symbol: " << l;
+    }
+
+    if (!expectedRelocTypes.empty()) {
+        EXPECT_TRUE(sawRodata || !expectedUndefGlobals.empty());
+        ASSERT_GT(relaSize, 0ULL) << "expected non-empty .rela.text";
+        EXPECT_EQ(relaLink, static_cast<uint32_t>(symtabIdx));
+        EXPECT_EQ(relaInfo, static_cast<uint32_t>(textIdx));
+        ASSERT_EQ(relaSize % 24ULL, 0ULL);
+
+        std::vector<uint32_t> foundRTypes;
+        const size_t nrel = static_cast<size_t>(relaSize / 24ULL);
+        for (size_t ri = 0U; ri < nrel; ++ri) {
+            const size_t pos = static_cast<size_t>(relaOff) + (ri * 24U);
+            const uint64_t rInfo = readLe64(b, pos + 8U);
+            const uint32_t rSym = static_cast<uint32_t>(rInfo >> 32U);
+            const uint32_t rType = static_cast<uint32_t>(rInfo & 0xFFFFFFFFULL);
+            EXPECT_LT(rSym, symCount);
+            foundRTypes.push_back(rType);
+        }
+        for (const uint32_t wantType : expectedRelocTypes) {
+            bool found = false;
+            for (const uint32_t got : foundRTypes) {
+                if (got == wantType) {
+                    found = true;
+                    break;
+                }
+            }
+            EXPECT_TRUE(found) << "missing expected ELF relocation type: " << wantType;
+        }
+    }
+
+    struct stat st{};
+    ASSERT_EQ(::stat(objPath.c_str(), &st), 0);
+    EXPECT_EQ(st.st_mode & S_IXUSR, 0U) << "ET_REL object must not be marked executable";
+}
+
+constexpr std::string_view kElfObjectLibManifest = R"([package]
+name = "elf_obj_lib"
+version = "0.1.0"
+edition = "2026"
+entry = "src/lib.stria"
+ffi_modules = ["elf_obj_lib"]
+)";
+
+constexpr std::string_view kElfObjectHelperSource = R"(module helper
+
+pub fn compute_with_c(x: i32) -> i32 {
+    x + 100
+}
+
+pub fn helper_bump(x: i32) -> i32 {
+    x + 1
+}
+)";
+
+constexpr std::string_view kElfObjectLibSource = R"(module elf_obj_lib
+
+import helper
+
+@extern("C")
+fn c_scale_add(x: i32, y: i32) -> i32
+
+@extern("C", symbol = "c_aliased_mul")
+fn aliased_a(x: i32, y: i32) -> i32
+
+@extern("C", symbol = "c_aliased_mul")
+fn aliased_b(x: i32, y: i32) -> i32
+
+@extern("C")
+fn c_dirty_false() -> bool
+
+@flat
+pub struct Acc {
+    sum: i32,
+    count: i32,
+}
+
+fn local_double(v: i32) -> i32 {
+    v * 2
+}
+
+pub fn compute_with_c(a: i32, b: i32) -> i32 needs Ffi {
+    c_scale_add(local_double(a), helper.helper_bump(b)) + 7
+}
+
+pub fn aliased_sum(a: i32, b: i32) -> i32 needs Ffi {
+    aliased_a(a, b) + aliased_b(b, a) + helper.compute_with_c(1)
+}
+
+pub fn check_dirty_bool() -> i32 needs Ffi {
+    if c_dirty_false() { 1 } else { 0 }
+}
+
+pub fn bump_acc(inout acc: Acc, delta: i32) -> i32 {
+    acc.sum = acc.sum + delta
+    acc.count = acc.count + 1
+    acc.sum
+}
+
+pub fn banner_cstr() -> CStr {
+    "stria-elf64-ok"
+}
+
+pub fn str_checksum() -> i32 {
+    let s: Str = "ABCD"
+    var total: i32 = i32.trunc(Slice.len(s))
+    for i in 0usize..Slice.len(s) {
+        total = total + i32.from(s[i])
+    }
+    total
+}
+)";
+
+constexpr std::string_view kElfObjectCDriver = R"(#include <stdint.h>
+#include <stdio.h>
+
+typedef struct {
+    int32_t sum;
+    int32_t count;
+} Acc;
+
+extern int32_t compute_with_c(int32_t a, int32_t b);
+extern int32_t aliased_sum(int32_t a, int32_t b);
+extern int32_t check_dirty_bool(void);
+extern int32_t bump_acc(Acc* acc, int32_t delta);
+extern const char* banner_cstr(void);
+extern int32_t str_checksum(void);
+
+int32_t c_scale_add(int32_t x, int32_t y)
+{
+    return (x * 3) + y;
+}
+
+int32_t c_aliased_mul(int32_t x, int32_t y)
+{
+    return x * y;
+}
+
+uint32_t c_dirty_false(void)
+{
+    return 0x12345600U;
+}
+
+int main(void)
+{
+    int32_t v = compute_with_c(5, 4);
+    int32_t al = aliased_sum(3, 4);
+    int32_t db = check_dirty_bool();
+    Acc acc = {10, 1};
+    int32_t s = bump_acc(&acc, 19);
+    const char* msg = banner_cstr();
+    int32_t ck = str_checksum();
+    printf("%d %d %d %d %d %s %d\n", v, al, db, s, acc.count, msg, ck);
+    return 0;
+}
+)";
+
+TEST(NativeTargetsTest, Elf64RelocatableObjectLinksAndExecutesWithC)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_elf64_obj");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto pkgDir = guard.path() / "pkg";
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "stria.toml", kElfObjectLibManifest));
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "src" / "helper.stria", kElfObjectHelperSource));
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "src" / "lib.stria", kElfObjectLibSource));
+
+    const auto objPath = guard.path() / "elf_obj_lib.o";
+    ProcResult emitRes;
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        emitRes = runCommand({selfHost->native.string(), "build-native", pkgDir.string(), "--target",
+                              "x86_64-linux-elf", "--emit-obj", "-o", objPath.string()});
+    }
+    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+
+    ASSERT_NO_FATAL_FAILURE(verifyElf64RelocatableObject(
+        objPath, 62U, 0U,
+        {"compute_with_c", "aliased_sum", "check_dirty_bool", "bump_acc", "banner_cstr", "str_checksum"},
+        {"c_scale_add", "c_aliased_mul", "c_dirty_false"}, {"local_double", "helper_bump", "compute_with_c"},
+        {2U, 4U}));
+
+    if (StriaTest::hasExecutableInPath("readelf")) {
+        const ProcResult re = runCommand({"readelf", "-W", "-h", "-S", "-s", "-r", objPath.string()});
+        ASSERT_EQ(re.exitCode, 0) << re.stderrText;
+        EXPECT_NE(re.stdoutText.find("REL (Relocatable file)"), std::string::npos) << re.stdoutText;
+        EXPECT_NE(re.stdoutText.find("Advanced Micro Devices X86-64"), std::string::npos) << re.stdoutText;
+        EXPECT_NE(re.stdoutText.find(".note.GNU-stack"), std::string::npos) << re.stdoutText;
+        EXPECT_NE(re.stdoutText.find("R_X86_64_PC32"), std::string::npos) << re.stdoutText;
+        EXPECT_NE(re.stdoutText.find("R_X86_64_PLT32"), std::string::npos) << re.stdoutText;
+        EXPECT_NE(re.stdoutText.find("c_scale_add"), std::string::npos) << re.stdoutText;
+        EXPECT_NE(re.stdoutText.find("c_aliased_mul"), std::string::npos) << re.stdoutText;
+        EXPECT_NE(re.stdoutText.find("c_dirty_false"), std::string::npos) << re.stdoutText;
+        EXPECT_NE(re.stdoutText.find("local_double"), std::string::npos) << re.stdoutText;
+        EXPECT_NE(re.stdoutText.find("helper_bump"), std::string::npos) << re.stdoutText;
+    }
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult od = runCommand({"objdump", "-dr", objPath.string()});
+        ASSERT_EQ(od.exitCode, 0) << od.stderrText;
+        EXPECT_NE(od.stdoutText.find("<compute_with_c>:"), std::string::npos) << od.stdoutText;
+        EXPECT_NE(od.stdoutText.find("R_X86_64_PLT32"), std::string::npos) << od.stdoutText;
+        EXPECT_NE(od.stdoutText.find("R_X86_64_PC32"), std::string::npos) << od.stdoutText;
+    }
+
+    const auto cMainPath = guard.path() / "main.c";
+    const auto linkedBin = guard.path() / "linked_from_obj";
+    ASSERT_TRUE(StriaTest::writeTextFile(cMainPath, kElfObjectCDriver));
+
+    const ProcResult linkRes = runCommand({compilers[0], "-std=c11", "-Wall", "-Wextra", "-Werror", cMainPath.string(),
+                                           objPath.string(), "-o", linkedBin.string()});
+    ASSERT_EQ(linkRes.exitCode, 0) << "link stderr:\n" << linkRes.stderrText;
+    EXPECT_EQ(linkRes.stderrText.find("executable stack"), std::string::npos) << linkRes.stderrText;
+
+    const ProcResult runRes = runCommand({linkedBin.string()});
+    ASSERT_EQ(runRes.exitCode, 0) << runRes.stderrText;
+    EXPECT_EQ(runRes.stdoutText, "42 125 0 29 2 stria-elf64-ok 270\n");
+}
+
+TEST(NativeTargetsTest, Elf64StaticArchiveLinksWithoutRanlibAndExecutes)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_elf64_ar");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto pkgDir = guard.path() / "pkg";
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "stria.toml", kElfObjectLibManifest));
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "src" / "helper.stria", kElfObjectHelperSource));
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "src" / "lib.stria", kElfObjectLibSource));
+
+    const auto arPath1 = guard.path() / "libelf_obj_lib_1.a";
+    const auto arPath2 = guard.path() / "libelf_obj_lib_2.a";
+    ProcResult r1;
+    ProcResult r2;
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        r1 = runCommand({selfHost->native.string(), "build-native", pkgDir.string(), "--target", "x86_64-linux-elf",
+                         "--emit-staticlib", "-o", arPath1.string()});
+        r2 = runCommand({selfHost->native.string(), "build", pkgDir.string(), "--target=x86_64-linux-elf",
+                         "--emit-staticlib", "-o", arPath2.string()});
+    }
+    ASSERT_EQ(r1.exitCode, 0) << r1.stderrText;
+    EXPECT_TRUE(r1.stderrText.empty()) << r1.stderrText;
+    ASSERT_EQ(r2.exitCode, 0) << r2.stderrText;
+    EXPECT_TRUE(r2.stderrText.empty()) << r2.stderrText;
+
+    std::string arBytes1;
+    std::string arBytes2;
+    ASSERT_TRUE(readBinaryFile(arPath1, arBytes1));
+    ASSERT_TRUE(readBinaryFile(arPath2, arBytes2));
+    ASSERT_GE(arBytes1.size(), 8U);
+    EXPECT_EQ(arBytes1.substr(0, 8), "!<arch>\n");
+    EXPECT_EQ(arBytes1, arBytes2) << "native ar archive output must be byte-for-byte deterministic";
+
+    struct stat st{};
+    ASSERT_EQ(::stat(arPath1.c_str(), &st), 0);
+    EXPECT_EQ(st.st_mode & S_IXUSR, 0U);
+
+    if (StriaTest::hasExecutableInPath("ar")) {
+        const ProcResult arT = runCommand({"ar", "t", arPath1.string()});
+        ASSERT_EQ(arT.exitCode, 0) << arT.stderrText;
+        EXPECT_NE(arT.stdoutText.find("elf_obj_lib.o"), std::string::npos) << arT.stdoutText;
+    }
+
+    if (StriaTest::hasExecutableInPath("nm")) {
+        const ProcResult nmS = runCommand({"nm", "-s", arPath1.string()});
+        ASSERT_EQ(nmS.exitCode, 0) << nmS.stderrText;
+        EXPECT_NE(nmS.stdoutText.find("compute_with_c in elf_obj_lib.o"), std::string::npos) << nmS.stdoutText;
+        EXPECT_NE(nmS.stdoutText.find("aliased_sum in elf_obj_lib.o"), std::string::npos) << nmS.stdoutText;
+        EXPECT_NE(nmS.stdoutText.find("check_dirty_bool in elf_obj_lib.o"), std::string::npos) << nmS.stdoutText;
+        EXPECT_NE(nmS.stdoutText.find("bump_acc in elf_obj_lib.o"), std::string::npos) << nmS.stdoutText;
+        EXPECT_NE(nmS.stdoutText.find("banner_cstr in elf_obj_lib.o"), std::string::npos) << nmS.stdoutText;
+        EXPECT_NE(nmS.stdoutText.find("str_checksum in elf_obj_lib.o"), std::string::npos) << nmS.stdoutText;
+        EXPECT_EQ(nmS.stdoutText.find("c_scale_add in elf_obj_lib.o"), std::string::npos) << nmS.stdoutText;
+        EXPECT_EQ(nmS.stdoutText.find("local_double in elf_obj_lib.o"), std::string::npos) << nmS.stdoutText;
+        EXPECT_EQ(nmS.stdoutText.find("helper_bump in elf_obj_lib.o"), std::string::npos) << nmS.stdoutText;
+    }
+
+    // Link directly against libelf_obj_lib_1.a WITHOUT running ranlib, then execute.
+    const auto cMainPath = guard.path() / "main.c";
+    const auto linkedBin = guard.path() / "linked_from_ar";
+    ASSERT_TRUE(StriaTest::writeTextFile(cMainPath, kElfObjectCDriver));
+
+    const ProcResult linkRes = runCommand({compilers[0], "-std=c11", "-Wall", "-Wextra", "-Werror", cMainPath.string(),
+                                           arPath1.string(), "-o", linkedBin.string()});
+    ASSERT_EQ(linkRes.exitCode, 0) << "link stderr:\n" << linkRes.stderrText;
+    EXPECT_EQ(linkRes.stderrText.find("executable stack"), std::string::npos) << linkRes.stderrText;
+
+    const ProcResult runRes = runCommand({linkedBin.string()});
+    ASSERT_EQ(runRes.exitCode, 0) << runRes.stderrText;
+    EXPECT_EQ(runRes.stdoutText, "42 125 0 29 2 stria-elf64-ok 270\n");
+
+    // Verify negative CLI combinations fail closed cleanly for both build-native and build.
+    const auto badOut = guard.path() / "bad.a";
+    const ProcResult badTarget = runCommand({selfHost->native.string(), "build-native", pkgDir.string(), "--target",
+                                             "wasm32", "--emit-staticlib", "-o", badOut.string()});
+    EXPECT_NE(badTarget.exitCode, 0);
+    EXPECT_NE(badTarget.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << badTarget.stderrText;
+    EXPECT_FALSE(std::filesystem::exists(badOut));
+
+    const ProcResult badBoth =
+        runCommand({selfHost->native.string(), "build-native", pkgDir.string(), "--target", "x86_64-linux-elf",
+                    "--emit-obj", "--emit-staticlib", "-o", badOut.string()});
+    EXPECT_NE(badBoth.exitCode, 0);
+    EXPECT_NE(badBoth.stderrText.find("cannot be combined"), std::string::npos) << badBoth.stderrText;
+    EXPECT_FALSE(std::filesystem::exists(badOut));
+
+    const ProcResult badBuildBackendC = runCommand({selfHost->native.string(), "build", pkgDir.string(), "--backend=c",
+                                                    "--emit-staticlib", "-o", badOut.string()});
+    EXPECT_NE(badBuildBackendC.exitCode, 0);
+    EXPECT_NE(badBuildBackendC.stderrText.find("cannot be combined"), std::string::npos) << badBuildBackendC.stderrText;
+    EXPECT_FALSE(std::filesystem::exists(badOut));
+
+    const ProcResult badBuildKeepC =
+        runCommand({selfHost->native.string(), "build", pkgDir.string(), "--target=x86_64-linux-elf",
+                    "--emit-staticlib", "--keep-c", "-o", badOut.string()});
+    EXPECT_NE(badBuildKeepC.exitCode, 0);
+    EXPECT_NE(badBuildKeepC.stderrText.find("cannot be combined"), std::string::npos) << badBuildKeepC.stderrText;
+    EXPECT_FALSE(std::filesystem::exists(badOut));
+
+    const ProcResult badBuildWinTarget =
+        runCommand({selfHost->native.string(), "build", pkgDir.string(), "--target=x86_64-windows-pe",
+                    "--emit-staticlib", "-o", badOut.string()});
+    EXPECT_NE(badBuildWinTarget.exitCode, 0);
+    EXPECT_NE(badBuildWinTarget.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos)
+        << badBuildWinTarget.stderrText;
+    EXPECT_FALSE(std::filesystem::exists(badOut));
+}
+
+TEST(NativeTargetsTest, Elf64CrossTargetObjectsAarch64AndFreeBsd)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_elf64_cross");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto pkgDir = guard.path() / "pkg";
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "stria.toml", kElfObjectLibManifest));
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "src" / "helper.stria", kElfObjectHelperSource));
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "src" / "lib.stria", R"(module elf_obj_lib
+
+import helper
+
+@extern("C")
+fn c_scale_add(x: i32, y: i32) -> i32
+
+@extern("C", symbol = "c_aliased_mul")
+fn aliased_a(x: i32, y: i32) -> i32
+
+@extern("C", symbol = "c_aliased_mul")
+fn aliased_b(x: i32, y: i32) -> i32
+
+fn local_double(v: i32) -> i32 {
+    v * 2
+}
+
+pub fn compute_with_c(a: i32, b: i32) -> i32 needs Ffi {
+    c_scale_add(local_double(a), helper.helper_bump(b)) + aliased_a(a, b) + aliased_b(b, a) + helper.compute_with_c(1)
+}
+
+pub fn banner_cstr() -> CStr {
+    "cross-elf64-ok"
+}
+)"));
+
+    struct TargetCase
+    {
+        const char* triple;
+        uint16_t machine;
+        uint8_t osabi;
+        std::vector<uint32_t> relocTypes;
+        const char* readelfMachine;
+        const char* readelfOsAbi;
+    };
+    const std::vector<TargetCase> cases = {
+        {"aarch64-linux-elf", 183U, 0U, {275U, 277U, 283U}, "AArch64", "UNIX - System V"},
+        {"x86_64-freebsd-elf", 62U, 9U, {2U, 4U}, "Advanced Micro Devices X86-64", "UNIX - FreeBSD"},
+        {"aarch64-freebsd-elf", 183U, 9U, {275U, 277U, 283U}, "AArch64", "UNIX - FreeBSD"},
+    };
+
+    for (const auto& tc : cases) {
+        const auto objPath = guard.path() / (std::string(tc.triple) + ".o");
+        ProcResult rObj;
+        {
+            const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+            rObj = runCommand({selfHost->native.string(), "build-native", pkgDir.string(), "--target", tc.triple,
+                               "--emit-obj", "-o", objPath.string()});
+        }
+        ASSERT_EQ(rObj.exitCode, 0) << tc.triple << " stderr:\n" << rObj.stderrText;
+        EXPECT_TRUE(rObj.stderrText.empty()) << rObj.stderrText;
+
+        ASSERT_NO_FATAL_FAILURE(verifyElf64RelocatableObject(
+            objPath, tc.machine, tc.osabi, {"compute_with_c", "banner_cstr"}, {"c_scale_add", "c_aliased_mul"},
+            {"local_double", "helper_bump", "compute_with_c"}, tc.relocTypes));
+
+        if (StriaTest::hasExecutableInPath("readelf")) {
+            const ProcResult re = runCommand({"readelf", "-W", "-h", "-S", "-s", "-r", objPath.string()});
+            ASSERT_EQ(re.exitCode, 0) << tc.triple << " readelf stderr:\n" << re.stderrText;
+            EXPECT_NE(re.stdoutText.find("REL (Relocatable file)"), std::string::npos) << re.stdoutText;
+            EXPECT_NE(re.stdoutText.find(tc.readelfMachine), std::string::npos) << re.stdoutText;
+            EXPECT_NE(re.stdoutText.find(tc.readelfOsAbi), std::string::npos) << re.stdoutText;
+            EXPECT_NE(re.stdoutText.find(".note.GNU-stack"), std::string::npos) << re.stdoutText;
+            if (tc.machine == 183U) {
+                EXPECT_NE(re.stdoutText.find("R_AARCH64_CALL26"), std::string::npos) << re.stdoutText;
+                EXPECT_NE(re.stdoutText.find("R_AARCH64_ADR_PREL_PG_HI"), std::string::npos) << re.stdoutText;
+                EXPECT_NE(re.stdoutText.find("R_AARCH64_ADD_ABS_LO12_N"), std::string::npos) << re.stdoutText;
+            } else {
+                EXPECT_NE(re.stdoutText.find("R_X86_64_PLT32"), std::string::npos) << re.stdoutText;
+                EXPECT_NE(re.stdoutText.find("R_X86_64_PC32"), std::string::npos) << re.stdoutText;
+            }
+        }
+
+        if (tc.machine == 183U && StriaTest::hasExecutableInPath("aarch64-linux-gnu-objdump")) {
+            const ProcResult dis = runCommand({"aarch64-linux-gnu-objdump", "-dr", objPath.string()});
+            ASSERT_EQ(dis.exitCode, 0) << dis.stderrText;
+            EXPECT_NE(dis.stdoutText.find("R_AARCH64_CALL26"), std::string::npos) << dis.stdoutText;
+        } else if (tc.machine == 183U && StriaTest::hasExecutableInPath("llvm-objdump")) {
+            const ProcResult dis = runCommand({"llvm-objdump", "-dr", objPath.string()});
+            ASSERT_EQ(dis.exitCode, 0) << dis.stderrText;
+            EXPECT_NE(dis.stdoutText.find("R_AARCH64_CALL26"), std::string::npos) << dis.stdoutText;
+            EXPECT_NE(dis.stdoutText.find("R_AARCH64_ADR_PREL_PG_HI21"), std::string::npos) << dis.stdoutText;
+            EXPECT_NE(dis.stdoutText.find("R_AARCH64_ADD_ABS_LO12_NC"), std::string::npos) << dis.stdoutText;
+        }
+
+        // Also verify --emit-staticlib emits a valid ar archive for every cross ELF target.
+        const auto arPath = guard.path() / (std::string("lib_") + tc.triple + ".a");
+        ProcResult rAr;
+        {
+            const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+            rAr = runCommand({selfHost->native.string(), "build-native", pkgDir.string(), "--target", tc.triple,
+                              "--emit-staticlib", "-o", arPath.string()});
+        }
+        ASSERT_EQ(rAr.exitCode, 0) << tc.triple << " staticlib stderr:\n" << rAr.stderrText;
+        EXPECT_TRUE(rAr.stderrText.empty()) << rAr.stderrText;
+        struct stat arSt{};
+        ASSERT_EQ(::stat(arPath.c_str(), &arSt), 0);
+        EXPECT_EQ(arSt.st_mode & S_IXUSR, 0U);
+        std::string arBytes;
+        ASSERT_TRUE(readBinaryFile(arPath, arBytes));
+        ASSERT_GE(arBytes.size(), 8U);
+        EXPECT_EQ(arBytes.substr(0, 8), "!<arch>\n");
+    }
+}
+#endif
 
 } // namespace NativeTargetsDetail

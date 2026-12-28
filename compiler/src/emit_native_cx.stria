@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Standalone x86-64 container payload emitter for PE32+, COFF, and Mach-O targets.
+// Standalone x86-64 container payload emitter for PE32+, COFF, Mach-O, and Linux/FreeBSD ELF64 objects.
 
 module emit_native_cx
 
@@ -13,6 +13,8 @@ import intern
 import obj_formats
 import sema
 import source
+import std/collections/stable_vec as stable_vec
+import std/collections/str_map as str_map
 import sys/os as os
 import token
 import types
@@ -24,6 +26,12 @@ struct CxLoop {
     break_lbl: u32,
     cont_lbl: u32,
     pushed_bytes: u32,
+}
+
+@flat
+struct CxExternReloc {
+    patch_offset: u32,
+    fn_idx: u32,
 }
 
 struct CxEmitter {
@@ -39,9 +47,11 @@ struct CxEmitter {
     sret_slot: i32,
     has_sret: bool,
     is_win64: bool,
+    allow_extern_calls: bool,
     is_entry_main: bool,
     cur_ret_ty: u32,
     loops: Vec[CxLoop],
+    extern_relocs: Vec[CxExternReloc],
     failed: bool,
 }
 
@@ -166,6 +176,7 @@ fn cx_emit_narrow(inout cx: CxEmitter, in ts: types.TypePool, ty: u32) needs All
     else if k == types.TK_I32 { x86_64.movsx_r64_r32(inout cx.cb, x86_64.RAX, x86_64.RAX) }
     else if (k == types.TK_U32) or (k == types.TK_ENUM) { x86_64.mov_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX) }
     else if k == types.TK_BOOL {
+        x86_64.movzx_r64_r8(inout cx.cb, x86_64.RAX, x86_64.RAX)
         x86_64.test_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)
         x86_64.setcc(inout cx.cb, x86_64.CC_NE, x86_64.RAX)
         x86_64.movzx_r64_r8(inout cx.cb, x86_64.RAX, x86_64.RAX)
@@ -311,8 +322,21 @@ fn cx_collect_locals(inout cx: CxEmitter, in pool: ast.AstPool, in sr: sema.Sema
     }
     if k == ast.NODE_LITERAL_EXPR {
         if u8.trunc(pool.c[idx]) == token.TOK_STRING_LIT {
-            let ssl = cx_alloc_slot(inout cx, 16u32)
-            cx.expr_slots[idx] = ssl
+            let ty = emit_native_model.unwrap_distinct(sr.types, sr.node_types[idx])
+            if types.kind_of(sr.types, ty) != types.TK_CSTR {
+                let ssl = cx_alloc_slot(inout cx, 16u32)
+                cx.expr_slots[idx] = ssl
+            }
+        }
+        return
+    }
+    if k == ast.NODE_IDENT_EXPR {
+        if sr.node_target_kinds[idx] == sema.TGT_CONST {
+            let ty = emit_native_model.unwrap_distinct(sr.types, sr.node_types[idx])
+            if types.kind_of(sr.types, ty) == types.TK_STR {
+                let ssl = cx_alloc_slot(inout cx, 16u32)
+                cx.expr_slots[idx] = ssl
+            }
         }
         return
     }
@@ -445,7 +469,28 @@ fn cx_emit_place_addr(
     if k == ast.NODE_INDEX_EXPR {
         let base = pool.a[idx]
         let bty = emit_native_model.unwrap_distinct(sr.types, sr.node_types[usize.from(base)])
-        if types.kind_of(sr.types, bty) != types.TK_ARRAY {
+        let bk = types.kind_of(sr.types, bty)
+        if bk == types.TK_STR {
+            if !cx_emit_expr(inout cx, pool, sr, strings, base, true, inout diags) { return false }
+            cx_push_aligned(inout cx, x86_64.RAX)
+            if !cx_emit_expr(inout cx, pool, sr, strings, pool.b[idx], true, inout diags) { return false }
+            let ity = emit_native_model.unwrap_distinct(sr.types, sr.node_types[usize.from(pool.b[idx])])
+            if !cx_is_int64(sr.types, ity) {
+                if types.is_signed_int(sr.types, ity) { x86_64.movsx_r64_r32(inout cx.cb, x86_64.RAX, x86_64.RAX) }
+                else { x86_64.mov_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX) }
+            }
+            cx_pop_aligned(inout cx, x86_64.R10)
+            x86_64.mov_rm64(inout cx.cb, x86_64.R11, x86_64.R10, 8)
+            let ok_lbl = x86_64.new_label(inout cx.cb)
+            x86_64.cmp_rr64(inout cx.cb, x86_64.RAX, x86_64.R11)
+            x86_64.jcc_label(inout cx.cb, x86_64.CC_B, ok_lbl)
+            x86_64.ud2(inout cx.cb)
+            x86_64.bind_label(inout cx.cb, ok_lbl)
+            x86_64.mov_rm64(inout cx.cb, dst, x86_64.R10, 0)
+            x86_64.add_rr64(inout cx.cb, dst, x86_64.RAX)
+            return true
+        }
+        if bk != types.TK_ARRAY {
             cx.failed = true
             diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "unsupported index target in x86-64 container emitter")
             return false
@@ -1116,14 +1161,49 @@ fn cx_emit_call(
         return true
     }
 
+    if tk == sema.TGT_SLICE_LEN {
+        if cnt != 1u32 {
+            cx.failed = true
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "Slice.len requires one argument")
+            return false
+        }
+        let arg = pool.a[usize.from(pool.lists[usize.from(st)])]
+        let aty = emit_native_model.unwrap_distinct(sr.types, sr.node_types[usize.from(arg)])
+        let ak = types.kind_of(sr.types, aty)
+        if ak == types.TK_STR {
+            if !cx_emit_expr(inout cx, pool, sr, strings, arg, true, inout diags) { return false }
+            x86_64.mov_rm64(inout cx.cb, x86_64.RAX, x86_64.RAX, 8)
+            return true
+        }
+        if ak == types.TK_ARRAY {
+            let arr = sr.types.arrays[usize.from(types.payload_of(sr.types, aty))]
+            x86_64.mov_ri64(inout cx.cb, x86_64.RAX, arr.length)
+            return true
+        }
+        cx.failed = true
+        diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "unsupported Slice.len target in x86-64 container emitter")
+        return false
+    }
+
     if (tk != sema.TGT_FN) or (usize.from(target) >= Vec.len(sr.fns)) {
         cx.failed = true
-        diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "unsupported call target on non-Linux x86-64 target")
+        diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "unsupported call target in x86-64 container emitter")
         return false
     }
 
     let fn_idx = usize.from(target)
+    let is_extern = sr.fns[fn_idx].is_extern_c
+    if is_extern and (!cx.allow_extern_calls) {
+        cx.failed = true
+        diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "extern C call is not supported on this x86-64 container target")
+        return false
+    }
     let need_sret = cx_is_aggregate(sr.types, ty)
+    if is_extern and need_sret {
+        cx.failed = true
+        diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "extern C call returning an aggregate by value is not supported in ELF64 object emission")
+        return false
+    }
     let max_args: usize = if cx.is_win64 { 4usize } else { 6usize }
 
     var arg_kinds = Vec.[u8].with_capacity(usize.from(cnt))
@@ -1133,12 +1213,27 @@ fn cx_emit_call(
     for i in 0u32..cnt {
         let arg = pool.lists[usize.from(st + i)]
         let expr_id = pool.a[usize.from(arg)]
-        let pm = sr.fns[fn_idx].params[usize.from(i)].mode
-        let pty = emit_native_model.unwrap_distinct(sr.types, sr.fns[fn_idx].params[usize.from(i)].ty)
+        let has_param = usize.from(i) < Vec.len(sr.fns[fn_idx].params)
+        let pm = if has_param { sr.fns[fn_idx].params[usize.from(i)].mode } else { types.PARAM_IN }
+        let pty = if has_param {
+            emit_native_model.unwrap_distinct(sr.types, sr.fns[fn_idx].params[usize.from(i)].ty)
+        } else {
+            emit_native_model.unwrap_distinct(sr.types, sr.node_types[usize.from(expr_id)])
+        }
+        if is_extern and (pm != types.PARAM_INOUT) and cx_is_aggregate(sr.types, pty) {
+            cx.failed = true
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, arg), "extern C call with by-value aggregate parameter is not supported in ELF64 object emission")
+            return false
+        }
         let by_ptr = (pm == types.PARAM_INOUT) or cx_is_aggregate(sr.types, pty)
         if (!by_ptr) and cx_is_float(sr.types, pty) {
             if !cx_emit_expr(inout cx, pool, sr, strings, expr_id, true, inout diags) { return false }
-            let is64 = types.kind_of(sr.types, pty) == types.TK_F64
+            let is_var_f32 = is_extern and (sr.fns[fn_idx].extern_variadic_after > 0u32) and
+                (i >= sr.fns[fn_idx].extern_variadic_after) and (types.kind_of(sr.types, pty) == types.TK_F32)
+            if is_var_f32 {
+                x86_64.cvtss2sd(inout cx.cb, x86_64.XMM0, x86_64.XMM0)
+            }
+            let is64 = is_var_f32 or (types.kind_of(sr.types, pty) == types.TK_F64)
             cx_push_xmm_aligned(inout cx, x86_64.XMM0, is64)
             Vec.push(inout arg_kinds, if is64 { 2u8 } else { 1u8 })
             fp_cnt = fp_cnt + 1usize
@@ -1199,13 +1294,29 @@ fn cx_emit_call(
         x86_64.lea_rm64(inout cx.cb, sret_reg, x86_64.RBP, sret_off)
     }
 
-    let flbl = cx.fn_labels[fn_idx]
-    if cx.is_win64 {
-        x86_64.sub_ri64(inout cx.cb, x86_64.RSP, 32)
-        x86_64.call_label(inout cx.cb, flbl)
-        x86_64.add_ri64(inout cx.cb, x86_64.RSP, 32)
+    if is_extern {
+        // SysV x86-64 ABI passes the XMM register count in AL for variadic C callees.
+        if fp_cnt == 0usize {
+            x86_64.xor_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+        } else {
+            x86_64.mov_ri32(inout cx.cb, x86_64.RAX, u32.trunc(fp_cnt))
+        }
+        x86_64.emit_u8(inout cx.cb, 0xE8u8)
+        let patch_off = x86_64.pos(cx.cb)
+        x86_64.emit_u32(inout cx.cb, 0u32)
+        Vec.push(inout cx.extern_relocs, CxExternReloc.{ patch_offset: patch_off, fn_idx: u32.trunc(fn_idx) })
+        if (!need_sret) and (!cx_is_unit_or_never(sr.types, ty)) and (!cx_is_float(sr.types, ty)) {
+            cx_emit_narrow(inout cx, sr.types, ty)
+        }
     } else {
-        x86_64.call_label(inout cx.cb, flbl)
+        let flbl = cx.fn_labels[fn_idx]
+        if cx.is_win64 {
+            x86_64.sub_ri64(inout cx.cb, x86_64.RSP, 32)
+            x86_64.call_label(inout cx.cb, flbl)
+            x86_64.add_ri64(inout cx.cb, x86_64.RSP, 32)
+        } else {
+            x86_64.call_label(inout cx.cb, flbl)
+        }
     }
     if need_sret {
         let sret_off = cx.expr_slots[idx]
@@ -1493,6 +1604,10 @@ fn cx_emit_expr(
         if tk == token.TOK_STRING_LIT {
             let dec = captures.decode_string_lit(raw)
             let ro_off = cx_add_rodata(inout cx, String.as_str(dec))
+            if types.kind_of(sr.types, ty) == types.TK_CSTR {
+                x86_64.lea_rip_rodata(inout cx.cb, x86_64.RAX, ro_off)
+                return true
+            }
             let ssl = cx.expr_slots[idx]
             x86_64.lea_rip_rodata(inout cx.cb, x86_64.R10, ro_off)
             x86_64.mov_ri64(inout cx.cb, x86_64.R11, u64.from(String.len(dec)))
@@ -1549,6 +1664,25 @@ fn cx_emit_expr(
                     x86_64.mov_ri64(inout cx.cb, x86_64.RAX, bitcast.[u64](cv.float_val))
                     x86_64.movq_xr(inout cx.cb, x86_64.XMM0, x86_64.RAX)
                 }
+                return true
+            }
+            if cv.kind == sema.CV_STR {
+                let s = if usize.from(cv.str_idx) < Vec.len(sr.const_strs) {
+                    String.as_str(sr.const_strs[usize.from(cv.str_idx)])
+                } else {
+                    ""
+                }
+                let ro_off = cx_add_rodata(inout cx, s)
+                if types.kind_of(sr.types, ty) == types.TK_CSTR {
+                    x86_64.lea_rip_rodata(inout cx.cb, x86_64.RAX, ro_off)
+                    return true
+                }
+                let ssl = cx.expr_slots[idx]
+                x86_64.lea_rip_rodata(inout cx.cb, x86_64.R10, ro_off)
+                x86_64.mov_ri64(inout cx.cb, x86_64.R11, u64.from(Slice.len(s)))
+                x86_64.mov_mr64(inout cx.cb, x86_64.RBP, ssl, x86_64.R10)
+                x86_64.mov_mr64(inout cx.cb, x86_64.RBP, ssl + 8, x86_64.R11)
+                x86_64.lea_rm64(inout cx.cb, x86_64.RAX, x86_64.RBP, ssl)
                 return true
             }
         }
@@ -1734,6 +1868,11 @@ fn cx_emit_function(
     let pcnt = Vec.len(sr.fns[fi].params)
     let ret_ty = emit_native_model.unwrap_distinct(sr.types, sr.fns[fi].return_type)
     let decl_node = sr.fns[fi].decl_node
+    if Vec.len(sr.fns[fi].fail_types) > 0usize {
+        cx.failed = true
+        diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, decl_node), "failing functions are not supported in x86-64 container emitter")
+        return false
+    }
     if !cx_is_supported_type(sr.types, ret_ty) {
         cx.failed = true
         diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, decl_node), "unsupported return type in x86-64 container emitter")
@@ -1869,15 +2008,12 @@ fn cx_emit_function(
     true
 }
 
-// Emits standalone x86-64 machine code payload for Win64 PE32+/COFF and SysV macOS Mach-O 64 containers.
-pub fn emit_program_x86_64_container_payload(
+fn init_cx_emitter(
     in pool: ast.AstPool,
-    in strings: intern.StringInterner,
     in sr: sema.SemaResult,
     is_win64: bool,
-    emit_win_entry: bool,
-    inout diags: diag.DiagBag,
-) -> Option[obj_formats.MachinePayload] needs Alloc {
+    allow_extern_calls: bool,
+) -> CxEmitter needs Alloc {
     var cb = x86_64.new_buf()
     let fn_count = Vec.len(sr.fns)
     var fn_labels = Vec.[u32].with_capacity(fn_count)
@@ -1894,7 +2030,7 @@ pub fn emit_program_x86_64_container_payload(
     var expr_slots = Vec.[i32].with_capacity(node_count)
     Vec.resize(inout expr_slots, node_count, 0)
 
-    var cx = CxEmitter.{
+    CxEmitter.{
         cb: move cb,
         rodata: Vec.[u8].with_capacity(128usize),
         fn_labels: move fn_labels,
@@ -1907,11 +2043,26 @@ pub fn emit_program_x86_64_container_payload(
         sret_slot: 0,
         has_sret: false,
         is_win64: is_win64,
+        allow_extern_calls: allow_extern_calls,
         is_entry_main: false,
         cur_ret_ty: types.TY_UNIT,
         loops: Vec.[CxLoop].new(),
+        extern_relocs: Vec.[CxExternReloc].new(),
         failed: false,
     }
+}
+
+// Emits standalone x86-64 machine code payload for Win64 PE32+/COFF and SysV macOS Mach-O 64 containers.
+pub fn emit_program_x86_64_container_payload(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    is_win64: bool,
+    emit_win_entry: bool,
+    inout diags: diag.DiagBag,
+) -> Option[obj_formats.MachinePayload] needs Alloc {
+    let fn_count = Vec.len(sr.fns)
+    var cx = init_cx_emitter(pool, sr, is_win64, false)
 
     var entry_offset: u32 = 0u32
     if emit_win_entry {
@@ -1958,4 +2109,152 @@ pub fn emit_program_x86_64_container_payload(
     var payload = emit_native_model.build_x86_64_payload(cx.cb, Vec.as_slice(cx.rodata), 0u64, entry_offset)
     payload.symbols = move symbols
     Option.[obj_formats.MachinePayload].Some(move payload)
+}
+
+// Emits a relocatable SysV x86-64 object payload for Linux and FreeBSD ELF64 ET_REL objects.
+// Supports public exports, local helpers, .rodata references, and external C function imports.
+pub fn emit_program_x86_64_object_payload(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    inout diags: diag.DiagBag,
+) -> Option[obj_formats.ObjectPayload] needs Alloc {
+    let fn_count = Vec.len(sr.fns)
+    var cx = init_cx_emitter(pool, sr, false, true)
+    var symbols = Vec.[obj_formats.ObjectSymbol].new()
+    var defined_globals = str_map.StrMap.[u8].with_seed(0u64)
+
+    for fi in 0usize..fn_count {
+        if sr.fns[fi].is_extern_c {
+            continue
+        }
+        if !sr.fns[fi].has_body {
+            continue
+        }
+        if sr.fns[fi].is_overlay_wrapper or sr.fns[fi].is_kernel {
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, sr.fns[fi].decl_node), "kernel or overlay function is not supported in ELF64 object emission")
+            return Option.[obj_formats.ObjectPayload].None
+        }
+        let fn_off = x86_64.pos(cx.cb)
+        if !cx_emit_function(inout cx, pool, sr, strings, fi, inout diags) {
+            return Option.[obj_formats.ObjectPayload].None
+        }
+        let fn_end = x86_64.pos(cx.cb)
+        let is_main = (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (fi == usize.from(sr.entry_main_fn_idx))
+        let is_exported = is_main or ((sr.fns[fi].module_id == sr.entry_module_id) and sr.fns[fi].is_pub and
+            (!sr.fns[fi].is_generic_inst) and (!sr.fns[fi].is_impl_method))
+        let raw_name = intern.get(strings, sr.fns[fi].name)
+        let sym_name = if is_exported {
+            let _ = str_map.StrMap.insert(inout defined_globals, raw_name, 1u8)
+            String.from_str(raw_name)
+        } else {
+            String.fmt("stria_m{}_fn_{}_{}", sr.fns[fi].module_id, fi, raw_name)
+        }
+        Vec.push(
+            inout symbols,
+            obj_formats.ObjectSymbol.{
+                name: move sym_name,
+                section: obj_formats.OBJ_SEC_TEXT,
+                offset: u64.from(fn_off),
+                size: u64.from(fn_end - fn_off),
+                is_global: is_exported,
+                is_func: true,
+            },
+        )
+    }
+
+    if cx.failed or diag.has_errors(diags) {
+        return Option.[obj_formats.ObjectPayload].None
+    }
+    if !x86_64.patch_labels(inout cx.cb) {
+        diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "cannot resolve internal branch labels")
+        return Option.[obj_formats.ObjectPayload].None
+    }
+
+    var relocs = Vec.[obj_formats.ObjectReloc].with_capacity(
+        stable_vec.StableVec.len(cx.cb.rodata_fixups) + Vec.len(cx.extern_relocs),
+    )
+
+    // Emit R_X86_64_PC32 relocations against the .rodata section symbol.
+    let rnc = stable_vec.StableVec.chunk_count(cx.cb.rodata_fixups)
+    for ci in 0usize..rnc {
+        let cs = stable_vec.StableVec.chunk_slice(cx.cb.rodata_fixups, ci)
+        let clen = Slice.len(cs)
+        for i in 0usize..clen {
+            let fx = cs[i]
+            let disp_to_next = i64.from(fx.next_ip_offset) - i64.from(fx.patch_offset)
+            let addend = i64.from(fx.rodata_offset) - disp_to_next
+            Vec.push(
+                inout relocs,
+                obj_formats.ObjectReloc.{
+                    offset: u64.from(fx.patch_offset),
+                    kind: obj_formats.RELOC_X86_64_PC32,
+                    target_sec: obj_formats.OBJ_SEC_RODATA,
+                    sym_index: obj_formats.OBJ_RELOC_SECTION_SYM,
+                    addend: addend,
+                },
+            )
+        }
+    }
+
+    // Deduplicate referenced external C symbols by resolved C name and emit R_X86_64_PLT32 relocations.
+    var ext_sym_by_name = str_map.StrMap.[u32].with_seed(0u64)
+    let n_ext = Vec.len(cx.extern_relocs)
+    for i in 0usize..n_ext {
+        let er = cx.extern_relocs[i]
+        let fidx = usize.from(er.fn_idx)
+        let ext_name = if !String.is_empty(sr.fns[fidx].extern_symbol) {
+            String.as_str(sr.fns[fidx].extern_symbol)
+        } else {
+            intern.get(strings, sr.fns[fidx].name)
+        }
+        match str_map.StrMap.get(defined_globals, ext_name) {
+            .Some(_) => {
+                diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, sr.fns[fidx].decl_node), "extern C symbol collides with a defined global symbol")
+                return Option.[obj_formats.ObjectPayload].None
+            }
+            .None => {}
+        }
+        let sidx = match str_map.StrMap.get(ext_sym_by_name, ext_name) {
+            .Some(existing) => existing,
+            .None => {
+                let new_idx = u32.trunc(Vec.len(symbols))
+                let _ = str_map.StrMap.insert(inout ext_sym_by_name, ext_name, new_idx)
+                Vec.push(
+                    inout symbols,
+                    obj_formats.ObjectSymbol.{
+                        name: String.from_str(ext_name),
+                        section: obj_formats.OBJ_SEC_UNDEF,
+                        offset: 0u64,
+                        size: 0u64,
+                        is_global: true,
+                        is_func: false,
+                    },
+                )
+                new_idx
+            }
+        }
+        Vec.push(
+            inout relocs,
+            obj_formats.ObjectReloc.{
+                offset: u64.from(er.patch_offset),
+                kind: obj_formats.RELOC_X86_64_PLT32,
+                target_sec: obj_formats.OBJ_SEC_UNDEF,
+                sym_index: sidx,
+                addend: -4i64,
+            },
+        )
+    }
+
+    var text_copy = Vec.[u8].with_capacity(Vec.len(cx.cb.bytes))
+    Vec.extend_from_slice(inout text_copy, Vec.as_slice(cx.cb.bytes))
+    var rodata_copy = Vec.[u8].with_capacity(Vec.len(cx.rodata))
+    Vec.extend_from_slice(inout rodata_copy, Vec.as_slice(cx.rodata))
+
+    Option.[obj_formats.ObjectPayload].Some(obj_formats.ObjectPayload.{
+        text: move text_copy,
+        rodata: move rodata_copy,
+        symbols: move symbols,
+        relocs: move relocs,
+    })
 }

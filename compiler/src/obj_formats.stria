@@ -3,6 +3,7 @@
 
 module obj_formats
 
+import std/collections/str_map as str_map
 import std/encoding/bin as bin
 
 pub const ARCH_X86_64: u8 = 0u8
@@ -21,6 +22,7 @@ pub const TEXT_FILE_OFF_3SEG: u32 = 240u32
 // Exact .text file offset for a 4-segment FreeBSD ELF64 executable (PT_NOTE + code, rodata, rw/bss): align_up(64 + 4*56 + 24, 16) = 320.
 pub const TEXT_FILE_OFF_FREEBSD_4SEG: u32 = 320u32
 
+pub const ELF_ET_REL: u16 = 1u16
 pub const ELF_ET_EXEC: u16 = 2u16
 pub const ELF_EM_X86_64: u16 = 62u16
 pub const ELF_EM_AARCH64: u16 = 183u16
@@ -30,6 +32,77 @@ pub const ELF_PT_NOTE: u32 = 4u32
 pub const ELF_PF_X: u32 = 1u32
 pub const ELF_PF_W: u32 = 2u32
 pub const ELF_PF_R: u32 = 4u32
+
+pub const ELF_SHDR_SIZE: u64 = 64u64
+pub const ELF_SYM_SIZE: u64 = 24u64
+pub const ELF_RELA_SIZE: u64 = 24u64
+
+pub const ELF_SHT_NULL: u32 = 0u32
+pub const ELF_SHT_PROGBITS: u32 = 1u32
+pub const ELF_SHT_SYMTAB: u32 = 2u32
+pub const ELF_SHT_STRTAB: u32 = 3u32
+pub const ELF_SHT_RELA: u32 = 4u32
+
+pub const ELF_SHF_WRITE: u64 = 0x1u64
+pub const ELF_SHF_ALLOC: u64 = 0x2u64
+pub const ELF_SHF_EXECINSTR: u64 = 0x4u64
+pub const ELF_SHF_INFO_LINK: u64 = 0x40u64
+
+pub const ELF_STB_LOCAL: u8 = 0u8
+pub const ELF_STB_GLOBAL: u8 = 1u8
+pub const ELF_STT_NOTYPE: u8 = 0u8
+pub const ELF_STT_OBJECT: u8 = 1u8
+pub const ELF_STT_FUNC: u8 = 2u8
+pub const ELF_STT_SECTION: u8 = 3u8
+pub const ELF_SHN_UNDEF: u16 = 0u16
+
+pub const R_X86_64_64: u32 = 1u32
+pub const R_X86_64_PC32: u32 = 2u32
+pub const R_X86_64_PLT32: u32 = 4u32
+
+pub const R_AARCH64_ABS64: u32 = 257u32
+pub const R_AARCH64_ADR_PREL_PG_HI21: u32 = 275u32
+pub const R_AARCH64_ADD_ABS_LO12_NC: u32 = 277u32
+pub const R_AARCH64_CALL26: u32 = 283u32
+
+pub const OBJ_SEC_UNDEF: u8 = 0u8
+pub const OBJ_SEC_TEXT: u8 = 1u8
+pub const OBJ_SEC_RODATA: u8 = 2u8
+
+pub const RELOC_X86_64_64: u8 = 1u8
+pub const RELOC_X86_64_PC32: u8 = 2u8
+pub const RELOC_X86_64_PLT32: u8 = 3u8
+pub const RELOC_AARCH64_ABS64: u8 = 4u8
+pub const RELOC_AARCH64_ADR_PREL_PG_HI21: u8 = 5u8
+pub const RELOC_AARCH64_ADD_ABS_LO12_NC: u8 = 6u8
+pub const RELOC_AARCH64_CALL26: u8 = 7u8
+
+pub const OBJ_RELOC_SECTION_SYM: u32 = 0xFFFFFFFFu32
+
+pub struct ObjectSymbol {
+    name: String,
+    section: u8,
+    offset: u64,
+    size: u64,
+    is_global: bool,
+    is_func: bool,
+}
+
+@flat
+pub struct ObjectReloc {
+    offset: u64,
+    kind: u8,
+    target_sec: u8,
+    sym_index: u32,
+    addend: i64,
+}
+
+pub struct ObjectPayload {
+    text: Vec[u8],
+    rodata: Vec[u8],
+    symbols: Vec[ObjectSymbol],
+    relocs: Vec[ObjectReloc],
+}
 
 pub struct ObjSymbol {
     name: String,
@@ -96,6 +169,10 @@ fn align_up(v: u64, align: u64) -> u64 {
 
 fn fits_u32(v: u64) -> bool {
     v <= 0xFFFFFFFFu64
+}
+
+fn fits_usize(v: u64) -> bool {
+    v <= u64.from(~0usize)
 }
 
 fn validate_arch_fixups(in payload: MachinePayload) -> bool {
@@ -1251,6 +1328,749 @@ pub fn build_macho64_object(in payload: MachinePayload) -> Option[Vec[u8]] needs
     Option.[Vec[u8]].Some(bin.BinWriter.to_vec(out))
 }
 
+fn checked_add_u64(a: u64, b: u64) -> Option[u64] {
+    if a > (0xFFFFFFFFFFFFFFFFu64 - b) {
+        return Option.[u64].None
+    }
+    Option.[u64].Some(a + b)
+}
+
+fn str_has_nul(s: Str) -> bool {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        if s[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+fn push_elf_strtab(inout tab: bin.BinWriter, s: Str) -> Option[u32] needs Alloc {
+    let off = u64.from(bin.BinWriter.len(tab))
+    if !fits_u32(off) {
+        return Option.[u32].None
+    }
+    bin.BinWriter.write_bytes(inout tab, s)
+    bin.BinWriter.write_u8(inout tab, 0u8)
+    if !fits_u32(u64.from(bin.BinWriter.len(tab))) {
+        return Option.[u32].None
+    }
+    Option.[u32].Some(u32.trunc(off))
+}
+
+fn push_elf64_sym(
+    inout symtab: bin.BinWriter,
+    st_name: u32,
+    bind: u8,
+    sym_type: u8,
+    st_shndx: u16,
+    st_value: u64,
+    st_size: u64,
+) needs Alloc {
+    bin.BinWriter.write_u32_le(inout symtab, st_name)
+    bin.BinWriter.write_u8(inout symtab, ((bind & 0xFu8) << 4u8) | (sym_type & 0xFu8))
+    bin.BinWriter.write_u8(inout symtab, 0u8) // STV_DEFAULT
+    bin.BinWriter.write_u16_le(inout symtab, st_shndx)
+    bin.BinWriter.write_u64_le(inout symtab, st_value)
+    bin.BinWriter.write_u64_le(inout symtab, st_size)
+}
+
+fn push_elf64_shdr(
+    inout out: bin.BinWriter,
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u64,
+    sh_entsize: u64,
+) needs Alloc {
+    bin.BinWriter.write_u32_le(inout out, sh_name)
+    bin.BinWriter.write_u32_le(inout out, sh_type)
+    bin.BinWriter.write_u64_le(inout out, sh_flags)
+    bin.BinWriter.write_u64_le(inout out, 0u64) // sh_addr
+    bin.BinWriter.write_u64_le(inout out, sh_offset)
+    bin.BinWriter.write_u64_le(inout out, sh_size)
+    bin.BinWriter.write_u32_le(inout out, sh_link)
+    bin.BinWriter.write_u32_le(inout out, sh_info)
+    bin.BinWriter.write_u64_le(inout out, sh_addralign)
+    bin.BinWriter.write_u64_le(inout out, sh_entsize)
+}
+
+fn elf64_reloc_type(machine: u16, kind: u8) -> u32 {
+    if machine == ELF_EM_X86_64 {
+        if kind == RELOC_X86_64_64 { return R_X86_64_64 }
+        if kind == RELOC_X86_64_PC32 { return R_X86_64_PC32 }
+        if kind == RELOC_X86_64_PLT32 { return R_X86_64_PLT32 }
+        return 0u32
+    }
+    if machine == ELF_EM_AARCH64 {
+        if kind == RELOC_AARCH64_ABS64 { return R_AARCH64_ABS64 }
+        if kind == RELOC_AARCH64_ADR_PREL_PG_HI21 { return R_AARCH64_ADR_PREL_PG_HI21 }
+        if kind == RELOC_AARCH64_ADD_ABS_LO12_NC { return R_AARCH64_ADD_ABS_LO12_NC }
+        if kind == RELOC_AARCH64_CALL26 { return R_AARCH64_CALL26 }
+        return 0u32
+    }
+    0u32
+}
+
+// Collects defined global symbol names from an ObjectPayload for archive indexing.
+pub fn collect_exported_symbols(in p: ObjectPayload) -> Vec[String] needs Alloc {
+    let n = Vec.len(p.symbols)
+    var out = Vec.[String].with_capacity(n)
+    for i in 0usize..n {
+        if p.symbols[i].is_global and (p.symbols[i].section != OBJ_SEC_UNDEF) {
+            Vec.push(inout out, String.from_str(String.as_str(p.symbols[i].name)))
+        }
+    }
+    out
+}
+
+// Builds a relocatable ELF64 object (ET_REL) for x86-64 or AArch64 on Linux or FreeBSD.
+// Places all STB_LOCAL symbols before STB_GLOBAL symbols and emits a non-executable .note.GNU-stack section.
+pub fn build_elf64_object(in p: ObjectPayload, machine: u16, osabi: u8) -> Option[Vec[u8]] needs Alloc {
+    if (machine != ELF_EM_X86_64) and (machine != ELF_EM_AARCH64) {
+        return Option.[Vec[u8]].None
+    }
+    if (osabi != ELF_OSABI_SYSV) and (osabi != ELF_OSABI_FREEBSD) {
+        return Option.[Vec[u8]].None
+    }
+    let text_len = u64.from(Vec.len(p.text))
+    if text_len == 0u64 {
+        return Option.[Vec[u8]].None
+    }
+    if (machine == ELF_EM_AARCH64) and ((text_len & 3u64) != 0u64) {
+        return Option.[Vec[u8]].None
+    }
+
+    let rodata_len = u64.from(Vec.len(p.rodata))
+    let has_rodata = rodata_len > 0u64
+    let nrelocs = Vec.len(p.relocs)
+    let has_relocs = nrelocs > 0usize
+    let nsyms_in = Vec.len(p.symbols)
+
+    // Assign section indices in canonical order.
+    var next_sec: u16 = 1u16
+    let sec_text = next_sec
+    next_sec = next_sec + 1u16
+
+    var sec_rodata: u16 = 0u16
+    if has_rodata {
+        sec_rodata = next_sec
+        next_sec = next_sec + 1u16
+    }
+
+    var sec_rela_text: u16 = 0u16
+    if has_relocs {
+        sec_rela_text = next_sec
+        next_sec = next_sec + 1u16
+    }
+
+    let sec_note_gnustack = next_sec
+    next_sec = next_sec + 1u16
+
+    let sec_symtab = next_sec
+    next_sec = next_sec + 1u16
+
+    let sec_strtab = next_sec
+    next_sec = next_sec + 1u16
+
+    let sec_shstrtab = next_sec
+    next_sec = next_sec + 1u16
+    let shnum = next_sec
+
+    // Validate all input symbols before emitting any tables.
+    var seen_globals = str_map.StrMap.[u8].with_seed(0u64)
+    for i in 0usize..nsyms_in {
+        let sname = String.as_str(p.symbols[i].name)
+        if (Slice.len(sname) == 0usize) or str_has_nul(sname) {
+            return Option.[Vec[u8]].None
+        }
+        if p.symbols[i].is_global {
+            match str_map.StrMap.get(seen_globals, sname) {
+                .Some(_) => { return Option.[Vec[u8]].None }
+                .None => {
+                    let _ = str_map.StrMap.insert(inout seen_globals, sname, 1u8)
+                }
+            }
+        }
+        let sec = p.symbols[i].section
+        if sec == OBJ_SEC_UNDEF {
+            if (!p.symbols[i].is_global) or (p.symbols[i].offset != 0u64) or (p.symbols[i].size != 0u64) {
+                return Option.[Vec[u8]].None
+            }
+        } else if sec == OBJ_SEC_TEXT {
+            if (p.symbols[i].offset > text_len) or (p.symbols[i].size > (text_len - p.symbols[i].offset)) {
+                return Option.[Vec[u8]].None
+            }
+        } else if sec == OBJ_SEC_RODATA {
+            if (!has_rodata) or (p.symbols[i].offset > rodata_len) or (p.symbols[i].size > (rodata_len - p.symbols[i].offset)) {
+                return Option.[Vec[u8]].None
+            }
+        } else {
+            return Option.[Vec[u8]].None
+        }
+    }
+
+    // Build .shstrtab with all section names.
+    var shstrtab = bin.BinWriter.with_capacity(96usize)
+    bin.BinWriter.write_u8(inout shstrtab, 0u8)
+    let shname_text = match push_elf_strtab(inout shstrtab, ".text") {
+        .Some(v) => v,
+        .None => { return Option.[Vec[u8]].None }
+    }
+    var shname_rodata: u32 = 0u32
+    if has_rodata {
+        shname_rodata = match push_elf_strtab(inout shstrtab, ".rodata") {
+            .Some(v) => v,
+            .None => { return Option.[Vec[u8]].None }
+        }
+    }
+    var shname_rela_text: u32 = 0u32
+    if has_relocs {
+        shname_rela_text = match push_elf_strtab(inout shstrtab, ".rela.text") {
+            .Some(v) => v,
+            .None => { return Option.[Vec[u8]].None }
+        }
+    }
+    let shname_note_gnustack = match push_elf_strtab(inout shstrtab, ".note.GNU-stack") {
+        .Some(v) => v,
+        .None => { return Option.[Vec[u8]].None }
+    }
+    let shname_symtab = match push_elf_strtab(inout shstrtab, ".symtab") {
+        .Some(v) => v,
+        .None => { return Option.[Vec[u8]].None }
+    }
+    let shname_strtab = match push_elf_strtab(inout shstrtab, ".strtab") {
+        .Some(v) => v,
+        .None => { return Option.[Vec[u8]].None }
+    }
+    let shname_shstrtab = match push_elf_strtab(inout shstrtab, ".shstrtab") {
+        .Some(v) => v,
+        .None => { return Option.[Vec[u8]].None }
+    }
+
+    // Build .symtab and .strtab with all STB_LOCAL symbols before all STB_GLOBAL symbols.
+    var strtab = bin.BinWriter.with_capacity(128usize)
+    bin.BinWriter.write_u8(inout strtab, 0u8)
+
+    let sec_sym_count: usize = if has_rodata { 3usize } else { 2usize }
+    var symtab = bin.BinWriter.with_capacity((sec_sym_count + nsyms_in) * 24usize)
+    var sym_map = Vec.[u32].with_capacity(nsyms_in)
+    Vec.resize(inout sym_map, nsyms_in, 0u32)
+
+    // Emit index 0 as the STN_UNDEF null symbol.
+    push_elf64_sym(inout symtab, 0u32, ELF_STB_LOCAL, ELF_STT_NOTYPE, ELF_SHN_UNDEF, 0u64, 0u64)
+    // Emit index 1 as the .text section symbol.
+    let text_sec_sym_idx: u32 = 1u32
+    push_elf64_sym(inout symtab, 0u32, ELF_STB_LOCAL, ELF_STT_SECTION, sec_text, 0u64, 0u64)
+    var next_sym_idx: u64 = 2u64
+    var rodata_sec_sym_idx: u32 = 0u32
+    if has_rodata {
+        rodata_sec_sym_idx = 2u32
+        push_elf64_sym(inout symtab, 0u32, ELF_STB_LOCAL, ELF_STT_SECTION, sec_rodata, 0u64, 0u64)
+        next_sym_idx = 3u64
+    }
+
+    // Emit all STB_LOCAL symbols first.
+    for i in 0usize..nsyms_in {
+        if p.symbols[i].is_global {
+            continue
+        }
+        if !fits_u32(next_sym_idx) {
+            return Option.[Vec[u8]].None
+        }
+        let st_name = match push_elf_strtab(inout strtab, String.as_str(p.symbols[i].name)) {
+            .Some(v) => v,
+            .None => { return Option.[Vec[u8]].None }
+        }
+        let st_shndx = if p.symbols[i].section == OBJ_SEC_RODATA { sec_rodata } else { sec_text }
+        let st_type = if p.symbols[i].is_func { ELF_STT_FUNC } else { ELF_STT_OBJECT }
+        push_elf64_sym(inout symtab, st_name, ELF_STB_LOCAL, st_type, st_shndx, p.symbols[i].offset, p.symbols[i].size)
+        sym_map[i] = u32.trunc(next_sym_idx)
+        next_sym_idx = next_sym_idx + 1u64
+    }
+
+    if !fits_u32(next_sym_idx) {
+        return Option.[Vec[u8]].None
+    }
+    let first_global_sym_idx = u32.trunc(next_sym_idx)
+
+    // Emit all STB_GLOBAL symbols (defined exports and SHN_UNDEF imports).
+    for i in 0usize..nsyms_in {
+        if !p.symbols[i].is_global {
+            continue
+        }
+        if !fits_u32(next_sym_idx) {
+            return Option.[Vec[u8]].None
+        }
+        let st_name = match push_elf_strtab(inout strtab, String.as_str(p.symbols[i].name)) {
+            .Some(v) => v,
+            .None => { return Option.[Vec[u8]].None }
+        }
+        let sec = p.symbols[i].section
+        let st_shndx = if sec == OBJ_SEC_UNDEF {
+            ELF_SHN_UNDEF
+        } else if sec == OBJ_SEC_RODATA {
+            sec_rodata
+        } else {
+            sec_text
+        }
+        let st_type = if sec == OBJ_SEC_UNDEF {
+            ELF_STT_NOTYPE
+        } else if p.symbols[i].is_func {
+            ELF_STT_FUNC
+        } else {
+            ELF_STT_OBJECT
+        }
+        push_elf64_sym(inout symtab, st_name, ELF_STB_GLOBAL, st_type, st_shndx, p.symbols[i].offset, p.symbols[i].size)
+        sym_map[i] = u32.trunc(next_sym_idx)
+        next_sym_idx = next_sym_idx + 1u64
+    }
+
+    // Validate relocations, zero/mask placeholders in .text, and build .rela.text.
+    var text = copy_bytes(Vec.as_slice(p.text))
+    var text_mut = Vec.as_mut_slice(inout text)
+    var rela_buf = bin.BinWriter.with_capacity(nrelocs * 24usize)
+    for i in 0usize..nrelocs {
+        let rel = p.relocs[i]
+        let r_type = elf64_reloc_type(machine, rel.kind)
+        if r_type == 0u32 {
+            return Option.[Vec[u8]].None
+        }
+        if (rel.kind == RELOC_X86_64_64) or (rel.kind == RELOC_AARCH64_ABS64) {
+            if (rel.offset > text_len) or ((text_len - rel.offset) < 8u64) {
+                return Option.[Vec[u8]].None
+            }
+            bin.write_u64_le(inout text_mut, usize.trunc(rel.offset), 0u64)
+        } else if (rel.kind == RELOC_X86_64_PC32) or (rel.kind == RELOC_X86_64_PLT32) {
+            if (rel.offset > text_len) or ((text_len - rel.offset) < 4u64) {
+                return Option.[Vec[u8]].None
+            }
+            bin.write_u32_le(inout text_mut, usize.trunc(rel.offset), 0u32)
+        } else {
+            // Require 4-byte alignment for AArch64 32-bit instruction relocations and mask immediate bits.
+            if ((rel.offset & 3u64) != 0u64) or (rel.offset > text_len) or ((text_len - rel.offset) < 4u64) {
+                return Option.[Vec[u8]].None
+            }
+            let off_u = usize.trunc(rel.offset)
+            let word = bin.read_u32_le(Slice.as_view(text_mut), off_u)
+            if rel.kind == RELOC_AARCH64_ADR_PREL_PG_HI21 {
+                bin.write_u32_le(inout text_mut, off_u, word & 0x9F00001Fu32)
+            } else if rel.kind == RELOC_AARCH64_ADD_ABS_LO12_NC {
+                bin.write_u32_le(inout text_mut, off_u, word & 0xFFC003FFu32)
+            } else {
+                bin.write_u32_le(inout text_mut, off_u, word & 0xFC000000u32)
+            }
+        }
+
+        var elf_sym_idx: u32 = 0u32
+        if rel.sym_index == OBJ_RELOC_SECTION_SYM {
+            if rel.target_sec == OBJ_SEC_TEXT {
+                elf_sym_idx = text_sec_sym_idx
+            } else if (rel.target_sec == OBJ_SEC_RODATA) and has_rodata {
+                elf_sym_idx = rodata_sec_sym_idx
+            } else {
+                return Option.[Vec[u8]].None
+            }
+        } else {
+            if usize.from(rel.sym_index) >= nsyms_in {
+                return Option.[Vec[u8]].None
+            }
+            elf_sym_idx = sym_map[usize.from(rel.sym_index)]
+        }
+
+        let r_info = (u64.from(elf_sym_idx) << 32u64) | u64.from(r_type)
+        bin.BinWriter.write_u64_le(inout rela_buf, rel.offset)
+        bin.BinWriter.write_u64_le(inout rela_buf, r_info)
+        bin.BinWriter.write_u64_le(inout rela_buf, bitcast.[u64](rel.addend))
+    }
+
+    // Compute aligned file offsets for all sections and the section header table.
+    let text_off = ELF_EHDR_SIZE
+    var cursor = match checked_add_u64(text_off, text_len) {
+        .Some(v) => v,
+        .None => { return Option.[Vec[u8]].None }
+    }
+
+    var rodata_off: u64 = 0u64
+    if has_rodata {
+        rodata_off = match checked_align_up(cursor, 8u64) {
+            .Some(v) => v,
+            .None => { return Option.[Vec[u8]].None }
+        }
+        cursor = match checked_add_u64(rodata_off, rodata_len) {
+            .Some(v) => v,
+            .None => { return Option.[Vec[u8]].None }
+        }
+    }
+
+    let rela_len = u64.from(bin.BinWriter.len(rela_buf))
+    var rela_off: u64 = 0u64
+    if has_relocs {
+        rela_off = match checked_align_up(cursor, 8u64) {
+            .Some(v) => v,
+            .None => { return Option.[Vec[u8]].None }
+        }
+        cursor = match checked_add_u64(rela_off, rela_len) {
+            .Some(v) => v,
+            .None => { return Option.[Vec[u8]].None }
+        }
+    }
+
+    let note_off = cursor
+
+    let symtab_len = u64.from(bin.BinWriter.len(symtab))
+    let symtab_off = match checked_align_up(cursor, 8u64) {
+        .Some(v) => v,
+        .None => { return Option.[Vec[u8]].None }
+    }
+    cursor = match checked_add_u64(symtab_off, symtab_len) {
+        .Some(v) => v,
+        .None => { return Option.[Vec[u8]].None }
+    }
+
+    let strtab_len = u64.from(bin.BinWriter.len(strtab))
+    let strtab_off = cursor
+    cursor = match checked_add_u64(strtab_off, strtab_len) {
+        .Some(v) => v,
+        .None => { return Option.[Vec[u8]].None }
+    }
+
+    let shstrtab_len = u64.from(bin.BinWriter.len(shstrtab))
+    let shstrtab_off = cursor
+    cursor = match checked_add_u64(shstrtab_off, shstrtab_len) {
+        .Some(v) => v,
+        .None => { return Option.[Vec[u8]].None }
+    }
+
+    let shoff = match checked_align_up(cursor, 8u64) {
+        .Some(v) => v,
+        .None => { return Option.[Vec[u8]].None }
+    }
+    let total_size = match checked_add_u64(shoff, u64.from(shnum) * ELF_SHDR_SIZE) {
+        .Some(v) => v,
+        .None => { return Option.[Vec[u8]].None }
+    }
+    if !fits_usize(total_size) {
+        return Option.[Vec[u8]].None
+    }
+
+    var out = bin.BinWriter.with_capacity(usize.trunc(total_size))
+    // Elf64_Ehdr (64 bytes).
+    bin.BinWriter.write_u8(inout out, 0x7Fu8)
+    bin.BinWriter.write_u8(inout out, 'E')
+    bin.BinWriter.write_u8(inout out, 'L')
+    bin.BinWriter.write_u8(inout out, 'F')
+    bin.BinWriter.write_u8(inout out, 2u8) // ELFCLASS64
+    bin.BinWriter.write_u8(inout out, 1u8) // ELFDATA2LSB
+    bin.BinWriter.write_u8(inout out, 1u8) // EV_CURRENT
+    bin.BinWriter.write_u8(inout out, osabi) // EI_OSABI
+    for _ in 0usize..8usize {
+        bin.BinWriter.write_u8(inout out, 0u8)
+    }
+    bin.BinWriter.write_u16_le(inout out, ELF_ET_REL)
+    bin.BinWriter.write_u16_le(inout out, machine)
+    bin.BinWriter.write_u32_le(inout out, 1u32) // EV_CURRENT
+    bin.BinWriter.write_u64_le(inout out, 0u64) // e_entry
+    bin.BinWriter.write_u64_le(inout out, 0u64) // e_phoff
+    bin.BinWriter.write_u64_le(inout out, shoff) // e_shoff
+    bin.BinWriter.write_u32_le(inout out, 0u32) // e_flags
+    bin.BinWriter.write_u16_le(inout out, u16.trunc(ELF_EHDR_SIZE))
+    bin.BinWriter.write_u16_le(inout out, 0u16) // e_phentsize
+    bin.BinWriter.write_u16_le(inout out, 0u16) // e_phnum
+    bin.BinWriter.write_u16_le(inout out, u16.trunc(ELF_SHDR_SIZE))
+    bin.BinWriter.write_u16_le(inout out, shnum)
+    bin.BinWriter.write_u16_le(inout out, sec_shstrtab)
+
+    // Section payloads.
+    pad_to(inout out, usize.trunc(text_off))
+    bin.BinWriter.write_bytes(inout out, Vec.as_slice(text))
+    if has_rodata {
+        pad_to(inout out, usize.trunc(rodata_off))
+        bin.BinWriter.write_bytes(inout out, Vec.as_slice(p.rodata))
+    }
+    if has_relocs {
+        pad_to(inout out, usize.trunc(rela_off))
+        bin.BinWriter.write_bytes(inout out, bin.BinWriter.as_slice(rela_buf))
+    }
+    pad_to(inout out, usize.trunc(symtab_off))
+    bin.BinWriter.write_bytes(inout out, bin.BinWriter.as_slice(symtab))
+    bin.BinWriter.write_bytes(inout out, bin.BinWriter.as_slice(strtab))
+    bin.BinWriter.write_bytes(inout out, bin.BinWriter.as_slice(shstrtab))
+
+    // Section header table.
+    pad_to(inout out, usize.trunc(shoff))
+    // Section 0: SHT_NULL.
+    push_elf64_shdr(inout out, 0u32, ELF_SHT_NULL, 0u64, 0u64, 0u64, 0u32, 0u32, 0u64, 0u64)
+    // Section 1: .text.
+    push_elf64_shdr(
+        inout out,
+        shname_text,
+        ELF_SHT_PROGBITS,
+        ELF_SHF_ALLOC | ELF_SHF_EXECINSTR,
+        text_off,
+        text_len,
+        0u32,
+        0u32,
+        16u64,
+        0u64,
+    )
+    if has_rodata {
+        push_elf64_shdr(
+            inout out,
+            shname_rodata,
+            ELF_SHT_PROGBITS,
+            ELF_SHF_ALLOC,
+            rodata_off,
+            rodata_len,
+            0u32,
+            0u32,
+            8u64,
+            0u64,
+        )
+    }
+    if has_relocs {
+        push_elf64_shdr(
+            inout out,
+            shname_rela_text,
+            ELF_SHT_RELA,
+            ELF_SHF_INFO_LINK,
+            rela_off,
+            rela_len,
+            u32.from(sec_symtab),
+            u32.from(sec_text),
+            8u64,
+            ELF_RELA_SIZE,
+        )
+    }
+    // Emit .note.GNU-stack with zero flags so GNU ld and lld mark the stack non-executable.
+    push_elf64_shdr(
+        inout out,
+        shname_note_gnustack,
+        ELF_SHT_PROGBITS,
+        0u64,
+        note_off,
+        0u64,
+        0u32,
+        0u32,
+        1u64,
+        0u64,
+    )
+    push_elf64_shdr(
+        inout out,
+        shname_symtab,
+        ELF_SHT_SYMTAB,
+        0u64,
+        symtab_off,
+        symtab_len,
+        u32.from(sec_strtab),
+        first_global_sym_idx,
+        8u64,
+        ELF_SYM_SIZE,
+    )
+    push_elf64_shdr(
+        inout out,
+        shname_strtab,
+        ELF_SHT_STRTAB,
+        0u64,
+        strtab_off,
+        strtab_len,
+        0u32,
+        0u32,
+        1u64,
+        0u64,
+    )
+    push_elf64_shdr(
+        inout out,
+        shname_shstrtab,
+        ELF_SHT_STRTAB,
+        0u64,
+        shstrtab_off,
+        shstrtab_len,
+        0u32,
+        0u32,
+        1u64,
+        0u64,
+    )
+
+    Option.[Vec[u8]].Some(bin.BinWriter.to_vec(out))
+}
+
+fn push_ar_field(inout out: bin.BinWriter, s: Str, width: usize) needs Alloc {
+    let n = Slice.len(s)
+    for i in 0usize..width {
+        if i < n {
+            bin.BinWriter.write_u8(inout out, s[i])
+        } else {
+            bin.BinWriter.write_u8(inout out, ' ')
+        }
+    }
+}
+
+fn push_ar_header(inout out: bin.BinWriter, name: Str, mode: Str, size: u64) -> bool needs Alloc {
+    let size_str = String.fmt("{}", size)
+    if (Slice.len(name) > 16usize) or (String.len(size_str) > 10usize) {
+        return false
+    }
+    push_ar_field(inout out, name, 16usize)
+    push_ar_field(inout out, "0", 12usize) // mtime = 0 (deterministic)
+    push_ar_field(inout out, "0", 6usize) // uid = 0
+    push_ar_field(inout out, "0", 6usize) // gid = 0
+    push_ar_field(inout out, mode, 8usize)
+    push_ar_field(inout out, String.as_str(size_str), 10usize)
+    bin.BinWriter.write_u8(inout out, 0x60u8) // '`'
+    bin.BinWriter.write_u8(inout out, '\n')
+    true
+}
+
+// Builds a deterministic POSIX/SysV ar static archive containing one object member.
+// Emits a SysV '/' global symbol table when exported_syms is non-empty so linkers resolve symbols without ranlib.
+pub fn build_ar_archive(
+    member_name: Str,
+    in obj_bytes: Vec[u8],
+    in exported_syms: Vec[String],
+) -> Option[Vec[u8]] needs Alloc {
+    let name_len = Slice.len(member_name)
+    let obj_len = u64.from(Vec.len(obj_bytes))
+    let max_ar_field: u64 = 9999999999u64
+    if (name_len == 0usize) or (name_len > 255usize) or (obj_len == 0u64) or (obj_len > max_ar_field) {
+        return Option.[Vec[u8]].None
+    }
+    if (member_name == ".") or (member_name == "..") {
+        return Option.[Vec[u8]].None
+    }
+    for i in 0usize..name_len {
+        let ch = member_name[i]
+        if (ch < 0x20u8) or (ch == 0x7Fu8) or (ch == '/') or (ch == '\\') {
+            return Option.[Vec[u8]].None
+        }
+    }
+
+    let nsyms = Vec.len(exported_syms)
+    var sym_names_bytes: u64 = 0u64
+    for i in 0usize..nsyms {
+        let s = String.as_str(exported_syms[i])
+        let slen = Slice.len(s)
+        if (slen == 0usize) or str_has_nul(s) {
+            return Option.[Vec[u8]].None
+        }
+        sym_names_bytes = match checked_add_u64(sym_names_bytes, u64.from(slen) + 1u64) {
+            .Some(v) => v,
+            .None => { return Option.[Vec[u8]].None }
+        }
+    }
+    if !fits_u32(u64.from(nsyms)) {
+        return Option.[Vec[u8]].None
+    }
+
+    let use_long_names = name_len > 15usize
+    let long_body_len: u64 = if use_long_names { u64.from(name_len) + 2u64 } else { 0u64 }
+    let long_member_total: u64 = if use_long_names {
+        60u64 + long_body_len + (long_body_len & 1u64)
+    } else {
+        0u64
+    }
+
+    var symtab_body_len: u64 = 0u64
+    var symtab_member_total: u64 = 0u64
+    if nsyms > 0usize {
+        let header_and_offs = match checked_add_u64(4u64, u64.from(nsyms) * 4u64) {
+            .Some(v) => v,
+            .None => { return Option.[Vec[u8]].None }
+        }
+        symtab_body_len = match checked_add_u64(header_and_offs, sym_names_bytes) {
+            .Some(v) => v,
+            .None => { return Option.[Vec[u8]].None }
+        }
+        let symtab_padded = match checked_add_u64(symtab_body_len, symtab_body_len & 1u64) {
+            .Some(v) => v,
+            .None => { return Option.[Vec[u8]].None }
+        }
+        symtab_member_total = match checked_add_u64(60u64, symtab_padded) {
+            .Some(v) => v,
+            .None => { return Option.[Vec[u8]].None }
+        }
+    }
+
+    let after_symtab = match checked_add_u64(8u64, symtab_member_total) {
+        .Some(v) => v,
+        .None => { return Option.[Vec[u8]].None }
+    }
+    let member_file_off = match checked_add_u64(after_symtab, long_member_total) {
+        .Some(v) => v,
+        .None => { return Option.[Vec[u8]].None }
+    }
+    if (nsyms > 0usize) and (!fits_u32(member_file_off)) {
+        return Option.[Vec[u8]].None
+    }
+    let obj_padded = match checked_add_u64(obj_len, obj_len & 1u64) {
+        .Some(v) => v,
+        .None => { return Option.[Vec[u8]].None }
+    }
+    let obj_member_total = match checked_add_u64(60u64, obj_padded) {
+        .Some(v) => v,
+        .None => { return Option.[Vec[u8]].None }
+    }
+    let total_size = match checked_add_u64(member_file_off, obj_member_total) {
+        .Some(v) => v,
+        .None => { return Option.[Vec[u8]].None }
+    }
+    if (symtab_body_len > max_ar_field) or (long_body_len > max_ar_field) or (!fits_usize(total_size)) {
+        return Option.[Vec[u8]].None
+    }
+
+    var out = bin.BinWriter.with_capacity(usize.trunc(total_size))
+    bin.BinWriter.write_bytes(inout out, "!<arch>\n")
+
+    if nsyms > 0usize {
+        if !push_ar_header(inout out, "/", "0", symtab_body_len) {
+            return Option.[Vec[u8]].None
+        }
+        bin.BinWriter.write_u32_be(inout out, u32.trunc(nsyms))
+        let off_u32 = u32.trunc(member_file_off)
+        for _ in 0usize..nsyms {
+            bin.BinWriter.write_u32_be(inout out, off_u32)
+        }
+        for i in 0usize..nsyms {
+            bin.BinWriter.write_bytes(inout out, String.as_str(exported_syms[i]))
+            bin.BinWriter.write_u8(inout out, 0u8)
+        }
+        if (symtab_body_len & 1u64) != 0u64 {
+            bin.BinWriter.write_u8(inout out, '\n')
+        }
+    }
+
+    if use_long_names {
+        if !push_ar_header(inout out, "//", "0", long_body_len) {
+            return Option.[Vec[u8]].None
+        }
+        bin.BinWriter.write_bytes(inout out, member_name)
+        bin.BinWriter.write_u8(inout out, '/')
+        bin.BinWriter.write_u8(inout out, '\n')
+        if (long_body_len & 1u64) != 0u64 {
+            bin.BinWriter.write_u8(inout out, '\n')
+        }
+    }
+
+    let hdr_name = if use_long_names {
+        String.from_str("/0")
+    } else {
+        String.fmt("{}/", member_name)
+    }
+    if !push_ar_header(inout out, String.as_str(hdr_name), "100644", obj_len) {
+        return Option.[Vec[u8]].None
+    }
+    bin.BinWriter.write_bytes(inout out, Vec.as_slice(obj_bytes))
+    if (obj_len & 1u64) != 0u64 {
+        bin.BinWriter.write_u8(inout out, '\n')
+    }
+
+    Option.[Vec[u8]].Some(bin.BinWriter.to_vec(out))
+}
+
 test "obj_formats builds valid PE32+, COFF, Mach-O 64, and AArch64 ELF64 images" {
     var x64_text = Vec.[u8].new()
     Vec.push(inout x64_text, 0xB8u8) // mov eax, 42
@@ -1677,6 +2497,450 @@ test "obj_formats emits valid static x86-64 ELF64 headers, rodata, and rw fixups
         arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
     }
     match build_elf64_executable(bss_overflow) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+}
+
+test "obj_formats builds valid ELF64 ET_REL objects for x86-64 and AArch64 on Linux and FreeBSD" {
+    // x86-64 .text: lea rax, [rip+0]; call 0; ret (with non-zero placeholder bytes to verify zeroing).
+    var x64_w = bin.BinWriter.new()
+    bin.BinWriter.write_u8(inout x64_w, 0x48u8)
+    bin.BinWriter.write_u8(inout x64_w, 0x8Du8)
+    bin.BinWriter.write_u8(inout x64_w, 0x05u8)
+    bin.BinWriter.write_u32_le(inout x64_w, 0xDEADBEEFu32) // offset 3: R_X86_64_PC32
+    bin.BinWriter.write_u8(inout x64_w, 0xE8u8)
+    bin.BinWriter.write_u32_le(inout x64_w, 0xCAFEBABEu32) // offset 8: R_X86_64_PLT32
+    bin.BinWriter.write_u8(inout x64_w, 0xC3u8) // offset 12: ret
+    // Deliberately put a global symbol BEFORE a local symbol to verify local-first reordering.
+    var x64_syms = Vec.[ObjectSymbol].new()
+    Vec.push(
+        inout x64_syms,
+        ObjectSymbol.{ name: String.from_str("pub_fn"), section: OBJ_SEC_TEXT, offset: 0u64, size: 13u64, is_global: true, is_func: true },
+    )
+    Vec.push(
+        inout x64_syms,
+        ObjectSymbol.{ name: String.from_str("local_helper"), section: OBJ_SEC_TEXT, offset: 12u64, size: 1u64, is_global: false, is_func: true },
+    )
+    Vec.push(
+        inout x64_syms,
+        ObjectSymbol.{ name: String.from_str("c_helper"), section: OBJ_SEC_UNDEF, offset: 0u64, size: 0u64, is_global: true, is_func: false },
+    )
+    var x64_relocs = Vec.[ObjectReloc].new()
+    Vec.push(
+        inout x64_relocs,
+        ObjectReloc.{ offset: 3u64, kind: RELOC_X86_64_PC32, target_sec: OBJ_SEC_RODATA, sym_index: OBJ_RELOC_SECTION_SYM, addend: 2i64 },
+    )
+    Vec.push(
+        inout x64_relocs,
+        ObjectReloc.{ offset: 8u64, kind: RELOC_X86_64_PLT32, target_sec: OBJ_SEC_UNDEF, sym_index: 2u32, addend: -4i64 },
+    )
+    let x64_obj_payload = ObjectPayload.{
+        text: bin.BinWriter.to_vec(x64_w),
+        rodata: copy_bytes("ABCDEFhello"),
+        symbols: move x64_syms,
+        relocs: move x64_relocs,
+    }
+
+    var x64_obj = Vec.[u8].new()
+    match build_elf64_object(x64_obj_payload, ELF_EM_X86_64, ELF_OSABI_SYSV) {
+        .Some(v) => { x64_obj = move v }
+        .None => assert(false),
+    }
+    let xv = Vec.as_slice(x64_obj)
+    assert((xv[0usize] == 0x7Fu8) and (xv[1usize] == 'E') and (xv[2usize] == 'L') and (xv[3usize] == 'F'))
+    assert((xv[4usize] == 2u8) and (xv[5usize] == 1u8) and (xv[7usize] == ELF_OSABI_SYSV))
+    assert(bin.read_u16_le(xv, 16usize) == ELF_ET_REL)
+    assert(bin.read_u16_le(xv, 18usize) == ELF_EM_X86_64)
+    assert(bin.read_u16_le(xv, 56usize) == 0u16) // e_phnum == 0
+    assert(bin.read_u16_le(xv, 58usize) == 64u16) // e_shentsize
+    let x_shoff = usize.trunc(bin.read_u64_le(xv, 40usize))
+    let x_shnum = usize.from(bin.read_u16_le(xv, 60usize))
+    let x_shstrndx = usize.from(bin.read_u16_le(xv, 62usize))
+    // Sections: null(0), .text(1), .rodata(2), .rela.text(3), .note.GNU-stack(4), .symtab(5), .strtab(6), .shstrtab(7).
+    assert((x_shnum == 8usize) and (x_shstrndx == 7usize))
+
+    // Check that build_elf64_object zeroes placeholders in .text.
+    let x_text_off = usize.trunc(bin.read_u64_le(xv, x_shoff + 64usize + 24usize))
+    assert(bin.read_u32_le(xv, x_text_off + 3usize) == 0u32)
+    assert(bin.read_u32_le(xv, x_text_off + 8usize) == 0u32)
+
+    // Verify collect_exported_symbols returns only defined globals.
+    let x64_exports = collect_exported_symbols(x64_obj_payload)
+    assert((Vec.len(x64_exports) == 1usize) and (String.as_str(x64_exports[0usize]) == "pub_fn"))
+
+    // Verify .note.GNU-stack has SHT_PROGBITS and flags == 0.
+    let note_sh = x_shoff + (4usize * 64usize)
+    assert(bin.read_u32_le(xv, note_sh + 4usize) == ELF_SHT_PROGBITS)
+    assert(bin.read_u64_le(xv, note_sh + 8usize) == 0u64)
+
+    // Verify .symtab sh_info == 4 (null, .text, .rodata, local_helper) and globals start at index 4.
+    let sym_sh = x_shoff + (5usize * 64usize)
+    assert(bin.read_u32_le(xv, sym_sh + 4usize) == ELF_SHT_SYMTAB)
+    assert(bin.read_u32_le(xv, sym_sh + 40usize) == 6u32) // sh_link == .strtab
+    assert(bin.read_u32_le(xv, sym_sh + 44usize) == 4u32) // sh_info == first_global_sym_idx
+    let sym_off = usize.trunc(bin.read_u64_le(xv, sym_sh + 24usize))
+    let sym_sz = usize.trunc(bin.read_u64_le(xv, sym_sh + 32usize))
+    assert(sym_sz == (6usize * 24usize))
+    for si in 0usize..4usize {
+        assert((xv[sym_off + (si * 24usize) + 4usize] >> 4u8) == ELF_STB_LOCAL)
+    }
+    for si in 4usize..6usize {
+        assert((xv[sym_off + (si * 24usize) + 4usize] >> 4u8) == ELF_STB_GLOBAL)
+    }
+    // c_helper is global index 5 with SHN_UNDEF.
+    assert(bin.read_u16_le(xv, sym_off + (5usize * 24usize) + 6usize) == ELF_SHN_UNDEF)
+
+    // Verify .rela.text entries: PC32 targeting .rodata section sym (2) with +2, PLT32 targeting c_helper (5) with -4.
+    let rela_sh = x_shoff + (3usize * 64usize)
+    assert(bin.read_u32_le(xv, rela_sh + 4usize) == ELF_SHT_RELA)
+    assert(bin.read_u32_le(xv, rela_sh + 40usize) == 5u32) // sh_link == .symtab
+    assert(bin.read_u32_le(xv, rela_sh + 44usize) == 1u32) // sh_info == .text
+    let rela_off = usize.trunc(bin.read_u64_le(xv, rela_sh + 24usize))
+    assert(bin.read_u64_le(xv, rela_off) == 3u64)
+    assert(bin.read_u64_le(xv, rela_off + 8usize) == ((2u64 << 32u64) | u64.from(R_X86_64_PC32)))
+    assert(bitcast.[i64](bin.read_u64_le(xv, rela_off + 16usize)) == 2i64)
+    assert(bin.read_u64_le(xv, rela_off + 24usize) == 8u64)
+    assert(bin.read_u64_le(xv, rela_off + 32usize) == ((5u64 << 32u64) | u64.from(R_X86_64_PLT32)))
+    assert(bitcast.[i64](bin.read_u64_le(xv, rela_off + 40usize)) == -4i64)
+
+    // FreeBSD x86-64 sets EI_OSABI = 9.
+    match build_elf64_object(x64_obj_payload, ELF_EM_X86_64, ELF_OSABI_FREEBSD) {
+        .Some(fb) => {
+            assert((fb[7usize] == ELF_OSABI_FREEBSD) and (bin.read_u16_le(Vec.as_slice(fb), 18usize) == ELF_EM_X86_64))
+        }
+        .None => assert(false),
+    }
+
+    // AArch64 Linux & FreeBSD ELF64 ET_REL with ADRP/ADD/CALL26 relocations.
+    var arm_w = bin.BinWriter.new()
+    bin.BinWriter.write_u32_le(inout arm_w, 0x90000020u32) // adrp x0, ... (dirty imm)
+    bin.BinWriter.write_u32_le(inout arm_w, 0x91004000u32) // add x0, x0, #16 (dirty imm12)
+    bin.BinWriter.write_u32_le(inout arm_w, 0x94000007u32) // bl ... (dirty imm26)
+    bin.BinWriter.write_u32_le(inout arm_w, 0xD65F03C0u32) // ret
+    var arm_syms = Vec.[ObjectSymbol].new()
+    Vec.push(
+        inout arm_syms,
+        ObjectSymbol.{ name: String.from_str("arm_entry"), section: OBJ_SEC_TEXT, offset: 0u64, size: 16u64, is_global: true, is_func: true },
+    )
+    Vec.push(
+        inout arm_syms,
+        ObjectSymbol.{ name: String.from_str("ext_fn"), section: OBJ_SEC_UNDEF, offset: 0u64, size: 0u64, is_global: true, is_func: false },
+    )
+    var arm_relocs = Vec.[ObjectReloc].new()
+    Vec.push(
+        inout arm_relocs,
+        ObjectReloc.{ offset: 0u64, kind: RELOC_AARCH64_ADR_PREL_PG_HI21, target_sec: OBJ_SEC_RODATA, sym_index: OBJ_RELOC_SECTION_SYM, addend: 4i64 },
+    )
+    Vec.push(
+        inout arm_relocs,
+        ObjectReloc.{ offset: 4u64, kind: RELOC_AARCH64_ADD_ABS_LO12_NC, target_sec: OBJ_SEC_RODATA, sym_index: OBJ_RELOC_SECTION_SYM, addend: 4i64 },
+    )
+    Vec.push(
+        inout arm_relocs,
+        ObjectReloc.{ offset: 8u64, kind: RELOC_AARCH64_CALL26, target_sec: OBJ_SEC_UNDEF, sym_index: 1u32, addend: 0i64 },
+    )
+    let arm_obj_payload = ObjectPayload.{
+        text: bin.BinWriter.to_vec(arm_w),
+        rodata: copy_bytes("ABCDhi"),
+        symbols: move arm_syms,
+        relocs: move arm_relocs,
+    }
+    var arm_obj = Vec.[u8].new()
+    match build_elf64_object(arm_obj_payload, ELF_EM_AARCH64, ELF_OSABI_FREEBSD) {
+        .Some(v) => { arm_obj = move v }
+        .None => assert(false),
+    }
+    let av = Vec.as_slice(arm_obj)
+    assert((av[7usize] == ELF_OSABI_FREEBSD) and (bin.read_u16_le(av, 16usize) == ELF_ET_REL) and (bin.read_u16_le(av, 18usize) == ELF_EM_AARCH64))
+    let a_shoff = usize.trunc(bin.read_u64_le(av, 40usize))
+    let a_text_off = usize.trunc(bin.read_u64_le(av, a_shoff + 64usize + 24usize))
+    assert(bin.read_u32_le(av, a_text_off) == 0x90000000u32)
+    assert(bin.read_u32_le(av, a_text_off + 4usize) == 0x91000000u32)
+    assert(bin.read_u32_le(av, a_text_off + 8usize) == 0x94000000u32)
+    let a_rela_off = usize.trunc(bin.read_u64_le(av, a_shoff + (3usize * 64usize) + 24usize))
+    assert(bin.read_u64_le(av, a_rela_off + 8usize) == ((2u64 << 32u64) | u64.from(R_AARCH64_ADR_PREL_PG_HI21)))
+    assert(bin.read_u64_le(av, a_rela_off + 24usize + 8usize) == ((2u64 << 32u64) | u64.from(R_AARCH64_ADD_ABS_LO12_NC)))
+    assert(bin.read_u64_le(av, a_rela_off + 48usize + 8usize) == ((4u64 << 32u64) | u64.from(R_AARCH64_CALL26)))
+
+    // Verify AArch64 Linux sets EI_OSABI = 0.
+    match build_elf64_object(arm_obj_payload, ELF_EM_AARCH64, ELF_OSABI_SYSV) {
+        .Some(al) => {
+            assert((al[7usize] == ELF_OSABI_SYSV) and (bin.read_u16_le(Vec.as_slice(al), 18usize) == ELF_EM_AARCH64))
+        }
+        .None => assert(false),
+    }
+
+    // Verify minimal object with empty .rodata and empty .rela.text has 6 sections.
+    var min_text = Vec.[u8].new()
+    Vec.push(inout min_text, 0xC3u8)
+    var min_syms = Vec.[ObjectSymbol].new()
+    Vec.push(
+        inout min_syms,
+        ObjectSymbol.{ name: String.from_str("ret_only"), section: OBJ_SEC_TEXT, offset: 0u64, size: 1u64, is_global: true, is_func: true },
+    )
+    let min_obj = ObjectPayload.{
+        text: move min_text,
+        rodata: Vec.[u8].new(),
+        symbols: move min_syms,
+        relocs: Vec.[ObjectReloc].new(),
+    }
+    match build_elf64_object(min_obj, ELF_EM_X86_64, ELF_OSABI_SYSV) {
+        .Some(mo) => {
+            let mv = Vec.as_slice(mo)
+            assert((bin.read_u16_le(mv, 60usize) == 6u16) and (bin.read_u16_le(mv, 62usize) == 5u16))
+            let m_shoff = usize.trunc(bin.read_u64_le(mv, 40usize))
+            let m_sym_sh = m_shoff + (3usize * 64usize)
+            assert(bin.read_u32_le(mv, m_sym_sh + 4usize) == ELF_SHT_SYMTAB)
+            assert(bin.read_u32_le(mv, m_sym_sh + 44usize) == 2u32) // STN_UNDEF + .text
+        }
+        .None => assert(false),
+    }
+
+    // Reject invalid machine, invalid osabi, unaligned AArch64 .text, cross-arch relocs, and empty text.
+    match build_elf64_object(x64_obj_payload, 999u16, ELF_OSABI_SYSV) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match build_elf64_object(x64_obj_payload, ELF_EM_X86_64, 77u8) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    // 13-byte unaligned .text fails AArch64 alignment validation.
+    match build_elf64_object(x64_obj_payload, ELF_EM_AARCH64, ELF_OSABI_SYSV) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    // Cross-arch relocation kind on 4-byte-aligned .text fails elf64_reloc_type validation.
+    match build_elf64_object(arm_obj_payload, ELF_EM_X86_64, ELF_OSABI_SYSV) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    var x64_aligned_text = Vec.[u8].new()
+    Vec.resize(inout x64_aligned_text, 16usize, 0x90u8)
+    var x64_aligned_relocs = Vec.[ObjectReloc].new()
+    Vec.push(
+        inout x64_aligned_relocs,
+        ObjectReloc.{ offset: 0u64, kind: RELOC_X86_64_PC32, target_sec: OBJ_SEC_TEXT, sym_index: OBJ_RELOC_SECTION_SYM, addend: -4i64 },
+    )
+    let x64_aligned_obj = ObjectPayload.{
+        text: move x64_aligned_text,
+        rodata: Vec.[u8].new(),
+        symbols: Vec.[ObjectSymbol].new(),
+        relocs: move x64_aligned_relocs,
+    }
+    match build_elf64_object(x64_aligned_obj, ELF_EM_AARCH64, ELF_OSABI_SYSV) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    let empty_obj = ObjectPayload.{
+        text: Vec.[u8].new(),
+        rodata: Vec.[u8].new(),
+        symbols: Vec.[ObjectSymbol].new(),
+        relocs: Vec.[ObjectReloc].new(),
+    }
+    match build_elf64_object(empty_obj, ELF_EM_X86_64, ELF_OSABI_SYSV) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+
+    // Reject out-of-bounds reloc offset, unaligned AArch64 reloc offset, out-of-bounds sym_index,
+    // .rodata section reloc without .rodata, and duplicate STB_GLOBAL symbol names.
+    var bad_off_relocs = Vec.[ObjectReloc].new()
+    Vec.push(
+        inout bad_off_relocs,
+        ObjectReloc.{ offset: 14u64, kind: RELOC_X86_64_PC32, target_sec: OBJ_SEC_TEXT, sym_index: OBJ_RELOC_SECTION_SYM, addend: 0i64 },
+    )
+    var t16 = Vec.[u8].new()
+    Vec.resize(inout t16, 16usize, 0x90u8)
+    let bad_off_obj = ObjectPayload.{
+        text: copy_bytes(Vec.as_slice(t16)),
+        rodata: Vec.[u8].new(),
+        symbols: Vec.[ObjectSymbol].new(),
+        relocs: move bad_off_relocs,
+    }
+    match build_elf64_object(bad_off_obj, ELF_EM_X86_64, ELF_OSABI_SYSV) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+
+    var bad_arm_align = Vec.[ObjectReloc].new()
+    Vec.push(
+        inout bad_arm_align,
+        ObjectReloc.{ offset: 2u64, kind: RELOC_AARCH64_CALL26, target_sec: OBJ_SEC_TEXT, sym_index: OBJ_RELOC_SECTION_SYM, addend: 0i64 },
+    )
+    let bad_arm_align_obj = ObjectPayload.{
+        text: copy_bytes(Vec.as_slice(t16)),
+        rodata: Vec.[u8].new(),
+        symbols: Vec.[ObjectSymbol].new(),
+        relocs: move bad_arm_align,
+    }
+    match build_elf64_object(bad_arm_align_obj, ELF_EM_AARCH64, ELF_OSABI_SYSV) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+
+    var bad_sym_idx = Vec.[ObjectReloc].new()
+    Vec.push(
+        inout bad_sym_idx,
+        ObjectReloc.{ offset: 0u64, kind: RELOC_X86_64_PLT32, target_sec: OBJ_SEC_UNDEF, sym_index: 99u32, addend: -4i64 },
+    )
+    let bad_sym_idx_obj = ObjectPayload.{
+        text: copy_bytes(Vec.as_slice(t16)),
+        rodata: Vec.[u8].new(),
+        symbols: Vec.[ObjectSymbol].new(),
+        relocs: move bad_sym_idx,
+    }
+    match build_elf64_object(bad_sym_idx_obj, ELF_EM_X86_64, ELF_OSABI_SYSV) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+
+    var bad_ro_reloc = Vec.[ObjectReloc].new()
+    Vec.push(
+        inout bad_ro_reloc,
+        ObjectReloc.{ offset: 0u64, kind: RELOC_X86_64_PC32, target_sec: OBJ_SEC_RODATA, sym_index: OBJ_RELOC_SECTION_SYM, addend: -4i64 },
+    )
+    let bad_ro_obj = ObjectPayload.{
+        text: copy_bytes(Vec.as_slice(t16)),
+        rodata: Vec.[u8].new(),
+        symbols: Vec.[ObjectSymbol].new(),
+        relocs: move bad_ro_reloc,
+    }
+    match build_elf64_object(bad_ro_obj, ELF_EM_X86_64, ELF_OSABI_SYSV) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+
+    var dup_syms = Vec.[ObjectSymbol].new()
+    Vec.push(
+        inout dup_syms,
+        ObjectSymbol.{ name: String.from_str("dup_fn"), section: OBJ_SEC_TEXT, offset: 0u64, size: 4u64, is_global: true, is_func: true },
+    )
+    Vec.push(
+        inout dup_syms,
+        ObjectSymbol.{ name: String.from_str("dup_fn"), section: OBJ_SEC_UNDEF, offset: 0u64, size: 0u64, is_global: true, is_func: false },
+    )
+    let dup_obj = ObjectPayload.{
+        text: move t16,
+        rodata: Vec.[u8].new(),
+        symbols: move dup_syms,
+        relocs: Vec.[ObjectReloc].new(),
+    }
+    match build_elf64_object(dup_obj, ELF_EM_X86_64, ELF_OSABI_SYSV) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+}
+
+test "obj_formats builds deterministic POSIX ar archives with SysV symbol table" {
+    var payload = Vec.[u8].new()
+    for i in 0u8..13u8 {
+        Vec.push(inout payload, i)
+    }
+    var syms = Vec.[String].new()
+    Vec.push(inout syms, String.from_str("add"))
+    Vec.push(inout syms, String.from_str("scale"))
+
+    var ar1 = Vec.[u8].new()
+    match build_ar_archive("math.o", payload, syms) {
+        .Some(v) => { ar1 = move v }
+        .None => assert(false),
+    }
+    var ar2 = Vec.[u8].new()
+    match build_ar_archive("math.o", payload, syms) {
+        .Some(v) => { ar2 = move v }
+        .None => assert(false),
+    }
+    // Identical bytes across runs.
+    assert(Vec.len(ar1) == Vec.len(ar2))
+    for i in 0usize..Vec.len(ar1) {
+        assert(ar1[i] == ar2[i])
+    }
+
+    let v = Vec.as_slice(ar1)
+    assert(Slice.sub(v, 0usize, 8usize) == "!<arch>\n")
+    // Check '/' symbol table member at offset 8 with 22-byte even body (4 + 2*4 + 4 + 6).
+    assert((v[8usize] == '/') and (v[9usize] == ' ') and (v[66usize] == 0x60u8) and (v[67usize] == '\n'))
+    let sym_count = bin.read_u32_be(v, 68usize)
+    assert(sym_count == 2u32)
+    let mem_off0 = bin.read_u32_be(v, 72usize)
+    let mem_off1 = bin.read_u32_be(v, 76usize)
+    assert((mem_off0 == 90u32) and (mem_off1 == 90u32))
+    assert((Slice.sub(v, 80usize, 83usize) == "add") and (v[83usize] == 0u8))
+    assert((Slice.sub(v, 84usize, 89usize) == "scale") and (v[89usize] == 0u8))
+    // Member header at offset 90: "math.o/         " + odd 13-byte payload + trailing '\n'.
+    assert(Slice.sub(v, 90usize, 97usize) == "math.o/")
+    assert((v[148usize] == 0x60u8) and (v[149usize] == '\n'))
+    assert(Slice.len(v) == 164usize)
+    assert(v[163usize] == '\n')
+
+    // Odd-length symbol table body gets '\n' pad and shifts member offset to next even boundary.
+    var odd_syms = Vec.[String].new()
+    Vec.push(inout odd_syms, String.from_str("ab")) // body = 4 + 4 + 3 = 11 bytes -> padded to 12.
+    match build_ar_archive("a.o", payload, odd_syms) {
+        .Some(ar_odd) => {
+            let ov = Vec.as_slice(ar_odd)
+            assert(bin.read_u32_be(ov, 72usize) == 80u32)
+            assert(ov[79usize] == '\n')
+            assert(Slice.sub(ov, 80usize, 84usize) == "a.o/")
+        }
+        .None => assert(false),
+    }
+
+    // Empty exported_syms omits the '/' symbol table and places the member header at offset 8.
+    match build_ar_archive("nosym.o", payload, Vec.[String].new()) {
+        .Some(ar_nosym) => {
+            let nv = Vec.as_slice(ar_nosym)
+            assert(Slice.sub(nv, 0usize, 8usize) == "!<arch>\n")
+            assert(Slice.sub(nv, 8usize, 16usize) == "nosym.o/")
+            assert(Slice.len(nv) == (8usize + 60usize + 14usize))
+        }
+        .None => assert(false),
+    }
+
+    // Long member name (> 15 chars, odd length 19) emits '//' string table with '\n' pad and '/0' header.
+    match build_ar_archive("long_odd_lib_name.o", payload, syms) {
+        .Some(ar_long) => {
+            let lv = Vec.as_slice(ar_long)
+            assert(Slice.sub(lv, 0usize, 8usize) == "!<arch>\n")
+            // '/' ends at offset 90, then '//' header (60 bytes) + "long_odd_lib_name.o/\n" (21 bytes) + '\n' pad = 82 bytes.
+            assert(Slice.sub(lv, 90usize, 92usize) == "//")
+            assert(Slice.sub(lv, 150usize, 171usize) == "long_odd_lib_name.o/\n")
+            assert(lv[171usize] == '\n')
+            let off_long = usize.from(bin.read_u32_be(lv, 72usize))
+            assert(off_long == 172usize)
+            assert(Slice.sub(lv, off_long, off_long + 2usize) == "/0")
+        }
+        .None => assert(false),
+    }
+
+    // Reject invalid member names (slash, backslash, dot segments, control chars) and empty objects.
+    match build_ar_archive("bad/name.o", payload, syms) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match build_ar_archive("bad\\name.o", payload, syms) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match build_ar_archive(".", payload, syms) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match build_ar_archive("..", payload, syms) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match build_ar_archive("bad\x07.o", payload, syms) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match build_ar_archive("bad\x7f.o", payload, syms) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match build_ar_archive("empty.o", Vec.[u8].new(), syms) {
         .Some(_) => assert(false),
         .None => {}
     }
