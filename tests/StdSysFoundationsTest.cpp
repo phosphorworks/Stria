@@ -138,11 +138,28 @@ TEST(StdSysFoundationsTest, NewStdSysModulesPassStriaTest)
 
 #if defined(__linux__) && defined(__x86_64__)
     const char* linuxModules[] = {
-        "os/linux.stria",         "fs/ops.stria",       "io/buf_reader.stria",   "io/buf_writer.stria",
-        "time/instant.stria",     "env/vars.stria",     "process/command.stria", "sync/futex.stria",
-        "sync/barrier.stria",     "sync/rwlock.stria",  "sync/condvar.stria",    "sync/semaphore.stria",
-        "sync/once_lock.stria",   "sync/channel.stria", "sync/wait_group.stria", "sync.stria",
-        "net/tcp.stria",          "net/udp.stria",      "net/unix.stria",        "sys/slab.stria",
+        "os/linux.stria",
+        "fs/ops.stria",
+        "fs.stria",
+        "io/buf_reader.stria",
+        "io/buf_writer.stria",
+        "time/instant.stria",
+        "env/vars.stria",
+        "env.stria",
+        "process/command.stria",
+        "sync/futex.stria",
+        "sync/barrier.stria",
+        "sync/rwlock.stria",
+        "sync/condvar.stria",
+        "sync/semaphore.stria",
+        "sync/once_lock.stria",
+        "sync/channel.stria",
+        "sync/wait_group.stria",
+        "sync.stria",
+        "net/tcp.stria",
+        "net/udp.stria",
+        "net/unix.stria",
+        "sys/slab.stria",
         "testing/temp_dir.stria",
     };
     for (const char* mod : linuxModules) {
@@ -466,11 +483,13 @@ TEST(StdSysFoundationsTest, SelfHostGen2TypechecksAllNewStdSysModules)
         "os/linux.stria",
         "fs/path.stria",
         "fs/ops.stria",
+        "fs.stria",
         "io/buf_reader.stria",
         "io/buf_writer.stria",
         "time/duration.stria",
         "time/instant.stria",
         "env/vars.stria",
+        "env.stria",
         "process/command.stria",
         "sync/atomic.stria",
         "sync/futex.stria",
@@ -3276,6 +3295,374 @@ fn main() {
     ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
     EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
     EXPECT_EQ(rNat.stdoutText, "sync-futex-native-ok\n");
+}
+
+TEST(StdSysFoundationsTest, FsAndEnvFacadesStreamAndZeroLibcNative)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto tmpRoot = StriaTest::makeUniqueTempDir("stria_fs_env_td");
+    ASSERT_FALSE(tmpRoot.empty());
+    const StriaTest::TempDirGuard tmpGuard(tmpRoot);
+    const ScopedSetEnv setTmp("TMPDIR", tmpGuard.path().string());
+    const ScopedSetEnv setCustom("STRIA_FS_ENV_MARKER", "present=yes");
+    const StriaTest::ScopedUnsetEnv unsetProbe("STRIA_EXPECT_PROBE_ARGS");
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_fs_env_e2e");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "fsenve2e"
+version = "0.1.0"
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", R"(
+module main
+
+import std/env as env
+import std/fs as fs
+import std/io as io
+import std/io/stream as stream
+import std/testing/temp_dir as temp_dir
+
+fn main() needs Alloc {
+    // Full std/env facade coverage: types, queries, parsers, paths, and EnvMap.
+    let argv = env.args() catch |_| {
+        assert(false)
+        Vec.[String].new()
+    }
+    assert(Vec.len(argv) >= 1usize)
+    if env.exists("STRIA_EXPECT_PROBE_ARGS") {
+        assert(Vec.len(argv) == 3usize)
+        assert(String.as_str(argv[1usize]) == "--probe-arg")
+        assert(String.as_str(argv[2usize]) == "123")
+    }
+    assert(env.exists("STRIA_FS_ENV_MARKER"))
+    match env.get("STRIA_FS_ENV_MARKER") {
+        .Some(v) => assert(String.as_str(v) == "present=yes"),
+        .None => assert(false),
+    }
+
+    let exe1 = env.exe_path() catch |_| {
+        assert(false)
+        String.new()
+    }
+    let exe2 = env.current_exe() catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(fs.is_absolute(String.as_str(exe1)))
+    assert(String.as_str(exe1) == String.as_str(exe2))
+
+    let cur1 = env.cwd() catch |_| {
+        assert(false)
+        String.new()
+    }
+    let cur2 = env.current_dir() catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(fs.is_absolute(String.as_str(cur1)))
+    assert(String.as_str(cur1) == String.as_str(cur2))
+    assert(env.chdir(String.as_str(cur1)) == 0)
+    let _ = (env.set_current_dir(String.as_str(cur1)) catch |_| assert(false))
+
+    let all_vars: Vec[env.EnvVar] = env.vars() catch |_| {
+        assert(false)
+        Vec.[env.EnvVar].new()
+    }
+    assert(Vec.len(all_vars) >= 1usize)
+
+    let tmp_d = env.temp_dir()
+    assert(String.len(tmp_d) > 0usize)
+    let maybe_home = env.home_dir()
+    let _ = maybe_home
+
+    var raw_cmd = Vec.[u8].new()
+    Vec.extend_from_slice(inout raw_cmd, "app")
+    Vec.push(inout raw_cmd, 0u8)
+    let p_cmd = env.parse_cmdline_bytes(Vec.as_slice(raw_cmd))
+    assert((Vec.len(p_cmd) == 1usize) and (String.as_str(p_cmd[0usize]) == "app"))
+
+    var raw_env = Vec.[u8].new()
+    Vec.extend_from_slice(inout raw_env, "KEY=VAL")
+    Vec.push(inout raw_env, 0u8)
+    let p_env: Vec[env.EnvVar] = env.parse_environ_bytes(Vec.as_slice(raw_env))
+    assert((Vec.len(p_env) == 1usize) and (String.as_str(p_env[0usize].key) == "KEY"))
+
+    var em = env.EnvMap.from_current() catch |_| {
+        assert(false)
+        env.EnvMap.new()
+    }
+    match env.EnvMap.get(in em, "STRIA_FS_ENV_MARKER") {
+        .Some(v) => assert(String.as_str(v) == "present=yes"),
+        .None => assert(false),
+    }
+    let _ = (env.EnvMap.set(inout em, "STRIA_EXTRA", "ok") catch |_| assert(false))
+    assert(env.EnvMap.contains_key(in em, "STRIA_EXTRA"))
+    let envp = env.EnvMap.to_envp_entries(in em)
+    assert(Vec.len(envp) >= 2usize)
+
+    var saw_env_err = false
+    let _ = (env.EnvMap.set(inout em, "", "bad") catch |e| {
+        let env_err: env.EnvError = e
+        match env_err {
+            .InvalidKey => {
+                saw_env_err = true
+            }
+            _ => assert(false),
+        }
+    })
+    assert(saw_env_err)
+
+    let sp = env.split_paths("/usr/bin:/bin")
+    assert(Vec.len(sp) == 2usize)
+    let join_in: [Str; 2] = ["/usr/bin", "/bin"]
+    let jp = env.join_paths(Slice.as_view(join_in)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(jp) == "/usr/bin:/bin")
+
+    // Full std/fs path facade coverage.
+    assert(fs.is_absolute("/a/b") and fs.is_relative("a/b"))
+    let parts: [Str; 3] = ["/a", "b", "c.tar.gz"]
+    let jm = fs.join_many(Slice.as_view(parts))
+    assert(String.as_str(jm) == "/a/b/c.tar.gz")
+    let nm = fs.normalize("/a/./b/../c")
+    assert(String.as_str(nm) == "/a/c")
+    assert(fs.starts_with_path("/a/b/c.tar.gz", "/a/b"))
+    assert(fs.ends_with_path("/a/b/c.tar.gz", "b/c.tar.gz"))
+    match fs.strip_prefix("/a/b/c.tar.gz", "/a") {
+        .Some(s) => assert(s == "b/c.tar.gz"),
+        .None => assert(false),
+    }
+    match fs.parent("/a/b/c.tar.gz") {
+        .Some(p) => assert(p == "/a/b"),
+        .None => assert(false),
+    }
+    match fs.file_name("/a/b/c.tar.gz") {
+        .Some(fnm) => assert(fnm == "c.tar.gz"),
+        .None => assert(false),
+    }
+    match fs.file_stem("/a/b/c.tar.gz") {
+        .Some(fst) => assert(fst == "c.tar"),
+        .None => assert(false),
+    }
+    match fs.extension("/a/b/c.tar.gz") {
+        .Some(ext) => assert(ext == "gz"),
+        .None => assert(false),
+    }
+    let wfn = fs.with_file_name("/a/b/c.tar.gz", "d.txt")
+    assert(String.as_str(wfn) == "/a/b/d.txt")
+    let wex = fs.with_extension("/a/b/c.tar.gz", ".xz")
+    assert(String.as_str(wex) == "/a/b/c.tar.xz")
+    match fs.relative_to("/a/b/c", "/a/d") {
+        .Some(rel) => assert(String.as_str(rel) == "../b/c"),
+        .None => assert(false),
+    }
+    let comps = fs.split_components("/a/b")
+    assert(Vec.len(comps) == 3usize)
+    var comp_cnt: usize = 0usize
+    fs.components_each("/a/b", |_| {
+        comp_cnt = comp_cnt + 1usize
+    })
+    assert(comp_cnt == 3usize)
+
+    // Full std/fs ops + streaming File + OpenOptions + BufStreamWriter/BufStreamReader coverage.
+    let td = temp_dir.TempDir.new("stria_fs_env_work") catch |_| {
+        assert(false)
+        return
+    }
+    let td_root = temp_dir.TempDir.path(in td)
+    let sub_dir = fs.join(td_root, "nested/sub")
+    let _ = (fs.mkdir_all(String.as_str(sub_dir)) catch |_| assert(false))
+    assert(fs.exists(String.as_str(sub_dir)) and fs.is_dir(String.as_str(sub_dir)))
+
+    let plain_f = fs.join(String.as_str(sub_dir), "plain.txt")
+    let _ = (fs.write_file(String.as_str(plain_f), "abc") catch |_| assert(false))
+    let _ = (fs.append_file(String.as_str(plain_f), "def") catch |_| assert(false))
+    assert(fs.is_file(String.as_str(plain_f)))
+    let raw_bytes = fs.read_file(String.as_str(plain_f)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(raw_bytes) == "abcdef")
+    let bounded_bytes = fs.read_file_bounded(String.as_str(plain_f), 6usize) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(bounded_bytes) == "abcdef")
+    let plain_str = fs.read_to_string(String.as_str(plain_f)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(plain_str) == "abcdef")
+
+    let hl_p = fs.join(String.as_str(sub_dir), "hard.txt")
+    let _ = (fs.hard_link(String.as_str(plain_f), String.as_str(hl_p)) catch |_| assert(false))
+    let _ = (fs.set_permissions(String.as_str(hl_p), 420u32) catch |_| assert(false))
+
+    let fpath = fs.join(td_root, "data.txt")
+    let opts = fs.OpenOptions.create_new(
+        fs.OpenOptions.write(fs.OpenOptions.read(fs.OpenOptions.new(), true), true),
+        true,
+    )
+    let fh = fs.OpenOptions.open(in opts, String.as_str(fpath)) catch |_| {
+        assert(false)
+        fs.File.from_raw_fd(-1)
+    }
+    var bw = stream.BufStreamWriter.[fs.File].with_capacity(move fh, 8usize)
+    let _ = (stream.write_str(inout bw, "hello\nworld\n") catch |_| assert(false))
+    var fh2 = stream.BufStreamWriter.[fs.File].into_inner(move bw) catch |_| {
+        assert(false)
+        fs.File.from_raw_fd(-1)
+    }
+    let _ = (fs.File.sync_data(in fh2) catch |_| assert(false))
+    let wrote_at = fs.File.write_at(in fh2, 6u64, "STRIA") catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(wrote_at == 5usize)
+    let _ = (stream.rewind(inout fh2) catch |_| assert(false))
+    var br = stream.BufStreamReader.[fs.File].with_capacity(move fh2, 4usize)
+    var l1 = String.new()
+    let l1_n = stream.read_line(inout br, inout l1) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert((l1_n == 6usize) and (String.as_str(l1) == "hello\n"))
+    var l2 = String.new()
+    let l2_n = stream.read_line(inout br, inout l2) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert((l2_n == 6usize) and (String.as_str(l2) == "STRIA\n"))
+    let fh3 = stream.BufStreamReader.[fs.File].into_inner(move br)
+    let _ = (fs.File.close(move fh3) catch |_| assert(false))
+
+    let copy_p = fs.join(td_root, "copy.txt")
+    let copied_n = fs.copy_file(String.as_str(fpath), String.as_str(copy_p)) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert(copied_n == 12u64)
+
+    let link_p = fs.join(td_root, "sym.txt")
+    let _ = (fs.symlink(String.as_str(copy_p), String.as_str(link_p)) catch |_| assert(false))
+    let link_target = fs.read_link(String.as_str(link_p)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(link_target) == String.as_str(copy_p))
+
+    let m_stat: fs.Metadata = fs.stat(String.as_str(link_p)) catch |_| {
+        assert(false)
+        fs.Metadata.{ kind: fs.FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    let m_lstat: fs.Metadata = fs.lstat(String.as_str(link_p)) catch |_| {
+        assert(false)
+        fs.Metadata.{ kind: fs.FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    let m_smeta: fs.Metadata = fs.symlink_metadata(String.as_str(link_p)) catch |_| {
+        assert(false)
+        fs.Metadata.{ kind: fs.FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    let k_sym: fs.FileKind = m_smeta.kind
+    assert(fs.Metadata.is_file(in m_stat) and fs.Metadata.is_symlink(in m_lstat) and fs.FileKind.eq(k_sym, fs.FileKind.Symlink))
+
+    let canon_link = fs.canonicalize(String.as_str(link_p)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    let canon_copy = fs.canonicalize(String.as_str(copy_p)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(fs.is_absolute(String.as_str(canon_link)))
+    assert(String.as_str(canon_link) == String.as_str(canon_copy))
+
+    let missing_x = fs.join(td_root, "missing_x")
+    var saw_fs_err = false
+    let _ = (fs.stat(String.as_str(missing_x)) catch |e| {
+        let fs_err: fs.FsError = e
+        match fs_err {
+            .NotFound => {
+                saw_fs_err = true
+            }
+            _ => assert(false),
+        }
+        fs.Metadata.{ kind: fs.FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    })
+    assert(saw_fs_err)
+
+    let renamed_p = fs.join(String.as_str(sub_dir), "hard_moved.txt")
+    let _ = (fs.rename(String.as_str(hl_p), String.as_str(renamed_p)) catch |_| assert(false))
+    let dir_list = fs.read_dir(String.as_str(sub_dir)) catch |_| {
+        assert(false)
+        Vec.[String].new()
+    }
+    assert(Vec.len(dir_list) == 2usize)
+
+    var walked = Vec.[fs.WalkEntry].new()
+    let _ = (fs.walk_dir(td_root, inout walked) catch |_| assert(false))
+    assert(Vec.len(walked) == 7usize)
+
+    var walked_d1 = Vec.[fs.WalkEntry].new()
+    let _ = (fs.walk_dir_with_max_depth(td_root, 1usize, inout walked_d1) catch |_| assert(false))
+    assert(Vec.len(walked_d1) == 4usize)
+
+    var seen_walk: usize = 0usize
+    let _ = (fs.walk_dir_each(td_root, Option.[usize].Some(1usize), |in _e| {
+        seen_walk = seen_walk + 1usize
+        true
+    }) catch |_| assert(false))
+    assert(seen_walk == 4usize)
+
+    let extra_dir = fs.join(td_root, "empty_sub")
+    let _ = (fs.mkdir(String.as_str(extra_dir)) catch |_| assert(false))
+    let _ = (fs.remove_dir(String.as_str(extra_dir)) catch |_| assert(false))
+    let _ = (fs.remove_file(String.as_str(renamed_p)) catch |_| assert(false))
+    let nested_root = fs.join(td_root, "nested")
+    let _ = (fs.remove_dir_all(String.as_str(nested_root)) catch |_| assert(false))
+    assert(!fs.exists(String.as_str(nested_root)))
+
+    temp_dir.TempDir.cleanup(move td)
+    io.println("fs-env-native-ok")
+}
+)"));
+
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto selfCPath = guard.path() / "fs_env_self.c";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const ProcResult selfEmit =
+            runCommand({selfHost->native.string(), "emit-c", guard.path().string(), "-o", selfCPath.string()});
+        ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stderrText;
+        EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
+    }
+    compileAndRunStrictC11(selfCPath, guard.path(), "fs-env-native-ok\n", "fs_env_self_cc");
+
+    const auto nativeBin = guard.path() / "fs_env_native";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult bNat =
+            runCommand({selfHost->native.string(), "build-native", guard.path().string(), "-o", nativeBin.string()});
+        ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+        EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+    }
+
+    {
+        const ScopedSetEnv expectProbe("STRIA_EXPECT_PROBE_ARGS", "1");
+        const ProcResult rNat = runCommand({nativeBin.string(), "--probe-arg", "123"});
+        ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+        EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+        EXPECT_EQ(rNat.stdoutText, "fs-env-native-ok\n");
+    }
 }
 #endif
 

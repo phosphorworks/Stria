@@ -5,10 +5,119 @@ module std/env/vars
 
 // Targets Linux x86-64 via std/os/linux.
 
+import std/algo as algo
+import std/collections/str_map as str_map
+import std/fs/path as path
+import std/mem as mem
 import std/os/linux as linux
+import std/traits as traits
 
 const INIT_PATH_CAP: usize = 4096usize
 const MAX_PATH_CAP: usize = 65536usize
+
+// Process environment and working-directory error classification.
+@flat
+pub enum EnvError {
+    InvalidKey,
+    InvalidValue,
+    NotFound,
+    PermissionDenied,
+    NameTooLong,
+    Other(i32),
+}
+
+// Key-value pair representing one environment variable entry.
+pub struct EnvVar {
+    key: String,
+    value: String,
+}
+
+// Explicit mutable environment map for zero-libc snapshot, lookup, mutation, and child envp construction.
+pub struct EnvMap {
+    entries: str_map.StrMap[String],
+}
+
+fn map_env_errno(code: i32) -> EnvError {
+    let pos = if code < 0 { -code } else { code }
+    if pos == linux.ENOENT {
+        return EnvError.NotFound
+    }
+    if (pos == linux.EACCES) or (pos == linux.EPERM) {
+        return EnvError.PermissionDenied
+    }
+    if pos == linux.ENAMETOOLONG {
+        return EnvError.NameTooLong
+    }
+    EnvError.Other(pos)
+}
+
+fn has_byte(s: Str, target: u8) -> bool {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        if s[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+fn validate_env_key(key: Str) fails EnvError {
+    if (Slice.len(key) == 0usize) or has_byte(key, '=') or has_byte(key, 0u8) {
+        fail EnvError.InvalidKey
+    }
+}
+
+fn validate_env_val(val: Str) fails EnvError {
+    if has_byte(val, 0u8) {
+        fail EnvError.InvalidValue
+    }
+}
+
+impl traits.Eq for EnvError {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .InvalidKey => match b { .InvalidKey => true, _ => false },
+            .InvalidValue => match b { .InvalidValue => true, _ => false },
+            .NotFound => match b { .NotFound => true, _ => false },
+            .PermissionDenied => match b { .PermissionDenied => true, _ => false },
+            .NameTooLong => match b { .NameTooLong => true, _ => false },
+            .Other(ca) => match b { .Other(cb) => ca == cb, _ => false },
+        }
+    }
+}
+
+impl traits.Display for EnvError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .InvalidKey => String.push_str(inout out, "invalid environment variable key"),
+            .InvalidValue => String.push_str(inout out, "invalid environment variable value"),
+            .NotFound => String.push_str(inout out, "path or entry not found"),
+            .PermissionDenied => String.push_str(inout out, "permission denied"),
+            .NameTooLong => String.push_str(inout out, "name too long"),
+            .Other(code) => {
+                String.push_str(inout out, "os error ")
+                i32.fmt_display(in code, inout out)
+            }
+        }
+    }
+}
+
+impl traits.Debug for EnvError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .InvalidKey => String.push_str(inout out, "EnvError.InvalidKey"),
+            .InvalidValue => String.push_str(inout out, "EnvError.InvalidValue"),
+            .NotFound => String.push_str(inout out, "EnvError.NotFound"),
+            .PermissionDenied => String.push_str(inout out, "EnvError.PermissionDenied"),
+            .NameTooLong => String.push_str(inout out, "EnvError.NameTooLong"),
+            .Other(code) => {
+                String.push_str(inout out, "EnvError.Other(")
+                i32.fmt_debug(in code, inout out)
+                String.push_str(inout out, ")")
+            }
+        }
+    }
+}
 
 // Returns the value of environment variable name, or None when absent.
 pub fn get(name: Str) -> Option[String] needs Alloc {
@@ -71,6 +180,287 @@ pub fn exe_path() -> String needs Alloc fails i32 {
     }
 }
 
+// Splits a NUL-delimited /proc/self/cmdline byte buffer into argument strings.
+pub fn parse_cmdline_bytes(raw: view [u8]) -> Vec[String] needs Alloc {
+    var out = Vec.[String].new()
+    let total = Slice.len(raw)
+    var pos: usize = 0usize
+    loop {
+        if pos >= total {
+            break
+        }
+        var end = pos
+        loop {
+            if (end >= total) or (raw[end] == 0u8) {
+                break
+            }
+            end = end + 1usize
+        }
+        Vec.push(inout out, String.from_str(Slice.sub(raw, pos, end)))
+        pos = end + 1usize
+    }
+    move out
+}
+
+// Splits a NUL-delimited /proc/self/environ byte buffer into key-value EnvVar entries.
+pub fn parse_environ_bytes(raw: view [u8]) -> Vec[EnvVar] needs Alloc {
+    var out = Vec.[EnvVar].new()
+    let total = Slice.len(raw)
+    var pos: usize = 0usize
+    loop {
+        if pos >= total {
+            break
+        }
+        var end = pos
+        loop {
+            if (end >= total) or (raw[end] == 0u8) {
+                break
+            }
+            end = end + 1usize
+        }
+        if end > pos {
+            var eq = pos
+            loop {
+                if (eq >= end) or (raw[eq] == '=') {
+                    break
+                }
+                eq = eq + 1usize
+            }
+            if (eq > pos) and (eq < end) {
+                Vec.push(
+                    inout out,
+                    EnvVar.{
+                        key: String.from_str(Slice.sub(raw, pos, eq)),
+                        value: String.from_str(Slice.sub(raw, eq + 1usize, end)),
+                    },
+                )
+            }
+        }
+        pos = end + 1usize
+    }
+    move out
+}
+
+// Reads the process command-line arguments from /proc/self/cmdline without libc.
+pub fn args() -> Vec[String] needs Alloc fails EnvError {
+    let (rc, raw) = linux.read_cmdline_raw()
+    if rc < 0 {
+        fail map_env_errno(rc)
+    }
+    parse_cmdline_bytes(Vec.as_slice(raw))
+}
+
+// Reads all key-value environment variables from /proc/self/environ without libc.
+pub fn vars() -> Vec[EnvVar] needs Alloc fails EnvError {
+    let (rc, raw) = linux.read_environ_checked()
+    if rc < 0 {
+        fail map_env_errno(rc)
+    }
+    parse_environ_bytes(Vec.as_slice(raw))
+}
+
+// Returns the current working directory of the process with typed EnvError reporting.
+pub fn current_dir() -> String needs Alloc fails EnvError {
+    cwd() catch |code| fail map_env_errno(code)
+}
+
+// Changes the current working directory of the process with typed EnvError reporting.
+pub fn set_current_dir(p: Str) fails EnvError {
+    if (Slice.len(p) == 0usize) or has_byte(p, 0u8) {
+        fail EnvError.InvalidValue
+    }
+    let rc = chdir(p)
+    if rc < 0 {
+        fail map_env_errno(rc)
+    }
+}
+
+// Returns the canonical executable path via /proc/self/exe with typed EnvError reporting.
+pub fn current_exe() -> String needs Alloc fails EnvError {
+    exe_path() catch |code| fail map_env_errno(code)
+}
+
+// Returns TMPDIR when set and non-empty, or "/tmp" as the POSIX fallback.
+pub fn temp_dir() -> String needs Alloc {
+    match get("TMPDIR") {
+        .Some(v) => if String.len(v) > 0usize { move v } else { String.from_str("/tmp") },
+        .None => String.from_str("/tmp"),
+    }
+}
+
+// Returns HOME when set and absolute, or None when unset or relative.
+pub fn home_dir() -> Option[String] needs Alloc {
+    match get("HOME") {
+        .Some(h) => {
+            if path.is_absolute(String.as_str(h)) {
+                return Option.[String].Some(move h)
+            }
+            Option.[String].None
+        }
+        .None => Option.[String].None,
+    }
+}
+
+// Splits a POSIX colon-separated path list into individual path entries.
+pub fn split_paths(s: Str) -> Vec[String] needs Alloc {
+    var out = Vec.[String].new()
+    let n = Slice.len(s)
+    if n == 0usize {
+        return move out
+    }
+    var start: usize = 0usize
+    for i in 0usize..n {
+        if s[i] == ':' {
+            Vec.push(inout out, String.from_str(Slice.sub(s, start, i)))
+            start = i + 1usize
+        }
+    }
+    Vec.push(inout out, String.from_str(Slice.sub(s, start, n)))
+    move out
+}
+
+// Joins path entries with POSIX ':' separators, rejecting entries containing ':' or NUL.
+pub fn join_paths(paths: view [Str]) -> String needs Alloc fails EnvError {
+    let count = Slice.len(paths)
+    if count == 0usize {
+        return String.new()
+    }
+    var total_cap: usize = count - 1usize
+    for i in 0usize..count {
+        let entry = paths[i]
+        if has_byte(entry, ':') or has_byte(entry, 0u8) {
+            fail EnvError.InvalidValue
+        }
+        total_cap = total_cap + Slice.len(entry)
+    }
+    var out = String.with_capacity(total_cap)
+    for i in 0usize..count {
+        if i > 0usize {
+            String.push_str(inout out, ":")
+        }
+        String.push_str(inout out, paths[i])
+    }
+    move out
+}
+
+impl EnvMap {
+    // Creates an empty environment map.
+    pub fn new() -> EnvMap {
+        EnvMap.{ entries: str_map.StrMap.[String].new() }
+    }
+
+    // Populates an environment map from a NUL-delimited KEY=VAL byte buffer using first-wins precedence.
+    pub fn from_environ_bytes(raw: view [u8]) -> EnvMap needs Alloc {
+        var map = EnvMap.new()
+        let parsed = parse_environ_bytes(raw)
+        let n = Vec.len(parsed)
+        for i in 0usize..n {
+            let k = String.as_str(parsed[i].key)
+            if !str_map.StrMap.contains(in map.entries, k) {
+                let v = String.from_str(String.as_str(parsed[i].value))
+                let _ = str_map.StrMap.insert(inout map.entries, k, move v)
+            }
+        }
+        move map
+    }
+
+    // Snapshots the current process environment from /proc/self/environ.
+    pub fn from_current() -> EnvMap needs Alloc fails EnvError {
+        let (rc, raw) = linux.read_environ_checked()
+        if rc < 0 {
+            fail map_env_errno(rc)
+        }
+        EnvMap.from_environ_bytes(Vec.as_slice(raw))
+    }
+
+    // Returns the number of variables stored in m.
+    pub fn len(in m: EnvMap) -> usize {
+        str_map.StrMap.len(in m.entries)
+    }
+
+    // Returns true when m contains no environment variables.
+    pub fn is_empty(in m: EnvMap) -> bool {
+        str_map.StrMap.is_empty(in m.entries)
+    }
+
+    // Returns true when key exists in m.
+    pub fn contains_key(in m: EnvMap, key: Str) -> bool {
+        str_map.StrMap.contains(in m.entries, key)
+    }
+
+    // Returns a cloned value for key in m, or None when absent.
+    pub fn get(in m: EnvMap, key: Str) -> Option[String] needs Alloc {
+        str_map.StrMap.with_ref.[String](in m.entries, key, |in v| String.from_str(String.as_str(v)))
+    }
+
+    // Inserts or updates key with val in m, rejecting invalid keys or embedded NUL values.
+    pub fn set(inout m: EnvMap, key: Str, val: Str) needs Alloc fails EnvError {
+        validate_env_key(key)?
+        validate_env_val(val)?
+        let _ = str_map.StrMap.insert(inout m.entries, key, String.from_str(val))
+    }
+
+    // Removes key from m and returns true when m contains key.
+    pub fn remove(inout m: EnvMap, key: Str) -> bool fails EnvError {
+        validate_env_key(key)?
+        match str_map.StrMap.remove(inout m.entries, key) {
+            .Some(_) => true,
+            .None => false,
+        }
+    }
+
+    // Removes all variables from m.
+    pub fn clear(inout m: EnvMap) {
+        str_map.StrMap.clear(inout m.entries)
+    }
+
+    // Exports all entries in m as EnvVar pairs sorted lexicographically by key.
+    pub fn to_vars(in m: EnvMap) -> Vec[EnvVar] needs Alloc {
+        var keys = str_map.StrMap.keys(in m.entries)
+        algo.sort_vec.[String](inout keys)
+        let n = Vec.len(keys)
+        var out = Vec.[EnvVar].with_capacity(n)
+        for i in 0usize..n {
+            let k = String.as_str(keys[i])
+            let val = match EnvMap.get(in m, k) {
+                .Some(v) => move v,
+                .None => String.new(),
+            }
+            Vec.push(inout out, EnvVar.{ key: String.from_str(k), value: move val })
+        }
+        move out
+    }
+
+    // Exports all entries in m as sorted "KEY=VAL" strings.
+    pub fn to_envp_entries(in m: EnvMap) -> Vec[String] needs Alloc {
+        let pairs = EnvMap.to_vars(in m)
+        let n = Vec.len(pairs)
+        var out = Vec.[String].with_capacity(n)
+        for i in 0usize..n {
+            let k = String.as_str(pairs[i].key)
+            let v = String.as_str(pairs[i].value)
+            var entry = String.with_capacity(Slice.len(k) + Slice.len(v) + 1usize)
+            String.push_str(inout entry, k)
+            String.push_str(inout entry, "=")
+            String.push_str(inout entry, v)
+            Vec.push(inout out, move entry)
+        }
+        move out
+    }
+
+    // Exports all entries in m as a NUL-terminated envp byte buffer sorted by key.
+    pub fn to_envp_nul(in m: EnvMap) -> Vec[u8] needs Alloc {
+        let entries = EnvMap.to_envp_entries(in m)
+        let n = Vec.len(entries)
+        var out = Vec.[u8].new()
+        for i in 0usize..n {
+            Vec.extend_from_slice(inout out, String.as_str(entries[i]))
+            Vec.push(inout out, 0u8)
+        }
+        move out
+    }
+}
+
 test "env vars get exists cwd chdir and exe_path" {
     assert(!exists("STRIA_MISSING_ENV_VAR_987654"))
     match get("STRIA_MISSING_ENV_VAR_987654") {
@@ -99,4 +489,198 @@ test "env vars get exists cwd chdir and exe_path" {
     }
     assert(String.len(exe) > 0usize)
     assert(String.as_str(exe)[0usize] == '/')
+}
+
+test "env args vars current_dir current_exe temp_dir home_dir split_paths join_paths and EnvMap" {
+    let argv = args() catch |_| {
+        assert(false)
+        Vec.[String].new()
+    }
+    assert(Vec.len(argv) >= 1usize)
+    assert(String.len(argv[0usize]) > 0usize)
+
+    let all_vars = vars() catch |_| {
+        assert(false)
+        Vec.[EnvVar].new()
+    }
+    let _ = Vec.len(all_vars)
+
+    let cur = current_dir() catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(path.is_absolute(String.as_str(cur)))
+    let _ = (set_current_dir(String.as_str(cur)) catch |_| assert(false))
+    var bad_cd = false
+    let _ = (set_current_dir("") catch |e| {
+        bad_cd = EnvError.eq(e, EnvError.InvalidValue)
+    })
+    assert(bad_cd)
+
+    let exe = current_exe() catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(path.is_absolute(String.as_str(exe)))
+
+    let tmp = temp_dir()
+    assert(String.len(tmp) > 0usize)
+
+    match home_dir() {
+        .Some(h) => assert(path.is_absolute(String.as_str(h))),
+        .None => {},
+    }
+
+    // Pure cmdline and environ parsers including empty args, values with '=', duplicate keys, empty key, and no trailing NUL.
+    var raw_cmd = Vec.[u8].new()
+    Vec.extend_from_slice(inout raw_cmd, "prog")
+    Vec.push(inout raw_cmd, 0u8)
+    Vec.push(inout raw_cmd, 0u8)
+    Vec.extend_from_slice(inout raw_cmd, "--flag=1")
+    Vec.push(inout raw_cmd, 0u8)
+    let parsed_args = parse_cmdline_bytes(Vec.as_slice(raw_cmd))
+    assert(Vec.len(parsed_args) == 3usize)
+    assert(String.as_str(parsed_args[0usize]) == "prog")
+    assert(String.as_str(parsed_args[1usize]) == "")
+    assert(String.as_str(parsed_args[2usize]) == "--flag=1")
+
+    var raw_env = Vec.[u8].new()
+    Vec.extend_from_slice(inout raw_env, "B=two=2")
+    Vec.push(inout raw_env, 0u8)
+    Vec.extend_from_slice(inout raw_env, "A=")
+    Vec.push(inout raw_env, 0u8)
+    Vec.extend_from_slice(inout raw_env, "MALFORMED")
+    Vec.push(inout raw_env, 0u8)
+    Vec.extend_from_slice(inout raw_env, "=empty_key")
+    Vec.push(inout raw_env, 0u8)
+    Vec.extend_from_slice(inout raw_env, "B=shadowed_later")
+    let parsed_env = parse_environ_bytes(Vec.as_slice(raw_env))
+    assert(Vec.len(parsed_env) == 3usize)
+    assert((String.as_str(parsed_env[0usize].key) == "B") and (String.as_str(parsed_env[0usize].value) == "two=2"))
+    assert((String.as_str(parsed_env[1usize].key) == "A") and (String.as_str(parsed_env[1usize].value) == ""))
+    assert((String.as_str(parsed_env[2usize].key) == "B") and (String.as_str(parsed_env[2usize].value) == "shadowed_later"))
+
+    // split_paths and join_paths.
+    assert(Vec.len(split_paths("")) == 0usize)
+    let sp = split_paths("/usr/bin::/bin")
+    assert(Vec.len(sp) == 3usize)
+    assert((String.as_str(sp[0usize]) == "/usr/bin") and (String.as_str(sp[1usize]) == "") and (String.as_str(sp[2usize]) == "/bin"))
+
+    let jp_parts: [Str; 2] = ["/usr/bin", "/bin"]
+    let joined = join_paths(Slice.as_view(jp_parts)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(joined) == "/usr/bin:/bin")
+
+    let bad_jp: [Str; 1] = ["/a:b"]
+    var saw_bad_jp = false
+    let _ = (join_paths(Slice.as_view(bad_jp)) catch |e| {
+        saw_bad_jp = EnvError.eq(e, EnvError.InvalidValue)
+        String.new()
+    })
+    assert(saw_bad_jp)
+
+    // EnvMap snapshot preserves first-wins precedence on duplicate keys, plus set, get, remove, validation, and envp export.
+    var em = EnvMap.from_environ_bytes(Vec.as_slice(raw_env))
+    assert(EnvMap.len(in em) == 2usize)
+    assert(!EnvMap.is_empty(in em))
+    assert(EnvMap.contains_key(in em, "B"))
+    match EnvMap.get(in em, "B") {
+        .Some(v) => assert(String.as_str(v) == "two=2"),
+        .None => assert(false),
+    }
+    let _ = (EnvMap.set(inout em, "C", "three") catch |_| assert(false))
+    assert(EnvMap.len(in em) == 3usize)
+    let removed = EnvMap.remove(inout em, "A") catch |_| {
+        assert(false)
+        false
+    }
+    assert(removed and !EnvMap.contains_key(in em, "A"))
+
+    let entries = EnvMap.to_envp_entries(in em)
+    assert(Vec.len(entries) == 2usize)
+    assert(String.as_str(entries[0usize]) == "B=two=2")
+    assert(String.as_str(entries[1usize]) == "C=three")
+
+    let nul_buf = EnvMap.to_envp_nul(in em)
+    let reparsed = parse_environ_bytes(Vec.as_slice(nul_buf))
+    assert(Vec.len(reparsed) == 2usize)
+    assert((String.as_str(reparsed[0usize].key) == "B") and (String.as_str(reparsed[1usize].key) == "C"))
+
+    // Reject empty key, '=' in key, embedded NUL in key, and NUL in value.
+    var bad_eq_key = false
+    let _ = (EnvMap.set(inout em, "BAD=K", "v") catch |e| {
+        bad_eq_key = EnvError.eq(e, EnvError.InvalidKey)
+    })
+    assert(bad_eq_key)
+
+    var bad_empty_key = false
+    let _ = (EnvMap.set(inout em, "", "v") catch |e| {
+        bad_empty_key = EnvError.eq(e, EnvError.InvalidKey)
+    })
+    assert(bad_empty_key)
+
+    var nul_key = Vec.[u8].new()
+    Vec.push(inout nul_key, 'K')
+    Vec.push(inout nul_key, 0u8)
+    Vec.push(inout nul_key, '2')
+    var bad_nul_key = false
+    let _ = (EnvMap.set(inout em, Vec.as_slice(nul_key), "v") catch |e| {
+        bad_nul_key = EnvError.eq(e, EnvError.InvalidKey)
+    })
+    assert(bad_nul_key)
+
+    var nul_val = Vec.[u8].new()
+    Vec.push(inout nul_val, 'x')
+    Vec.push(inout nul_val, 0u8)
+    var bad_val = false
+    let _ = (EnvMap.set(inout em, "OK", Vec.as_slice(nul_val)) catch |e| {
+        bad_val = EnvError.eq(e, EnvError.InvalidValue)
+    })
+    assert(bad_val)
+
+    EnvMap.clear(inout em)
+    assert(EnvMap.is_empty(in em))
+}
+
+test "env vars passes strict TestingAllocator leak checks" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        let argv = args() catch |_| {
+            assert(false)
+            Vec.[String].new()
+        }
+        assert(Vec.len(argv) >= 1usize)
+        var em = EnvMap.from_current() catch |_| {
+            assert(false)
+            EnvMap.new()
+        }
+        let _ = (EnvMap.set(inout em, "STRIA_TEST_KEY", "ok") catch |_| assert(false))
+        let entries = EnvMap.to_envp_entries(in em)
+        assert(Vec.len(entries) >= 1usize)
+        let _ = EnvMap.to_envp_nul(in em)
+        let removed_ok = EnvMap.remove(inout em, "STRIA_TEST_KEY") catch |_| {
+            assert(false)
+            false
+        }
+        assert(removed_ok)
+        let _ = split_paths("/a:/b:/c")
+        let p_in: [Str; 2] = ["/a", "/b"]
+        let joined = join_paths(Slice.as_view(p_in)) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(joined) == "/a:/b")
+        let err_s = traits.to_display_string(EnvError.InvalidKey)
+        assert(String.len(err_s) > 0usize)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

@@ -3,15 +3,28 @@
 
 module std/fs/path
 
+import std/mem as mem
+
 @flat
 struct Span {
     start: usize,
     end: usize,
 }
 
+@flat
+struct CompCursor {
+    pos: usize,
+    emitted_any: bool,
+}
+
 // Returns true when p begins with a POSIX root slash.
 pub fn is_absolute(p: Str) -> bool {
     (Slice.len(p) > 0usize) and (p[0usize] == '/')
+}
+
+// Returns true when p does not begin with a POSIX root slash.
+pub fn is_relative(p: Str) -> bool {
+    !is_absolute(p)
 }
 
 // Joins base and rel using POSIX path rules.
@@ -30,6 +43,44 @@ pub fn join(base: Str, rel: Str) -> String needs Alloc {
         String.push_str(inout out, "/")
     }
     String.push_str(inout out, rel)
+    move out
+}
+
+// Joins multiple POSIX path parts in order, resetting on any absolute part.
+pub fn join_many(parts: view [Str]) -> String needs Alloc {
+    let count = Slice.len(parts)
+    if count == 0usize {
+        return String.new()
+    }
+    var start_idx: usize = 0usize
+    for i in 0usize..count {
+        if is_absolute(parts[i]) {
+            start_idx = i
+        }
+    }
+    var total_cap: usize = 0usize
+    for i in start_idx..count {
+        let seg_len = Slice.len(parts[i])
+        if seg_len > 0usize {
+            total_cap = total_cap + seg_len + 1usize
+        }
+    }
+    var out = String.with_capacity(total_cap)
+    for i in start_idx..count {
+        let seg = parts[i]
+        let seg_len = Slice.len(seg)
+        if seg_len == 0usize {
+            continue
+        }
+        let out_len = String.len(out)
+        if out_len > 0usize {
+            let out_s = String.as_str(out)
+            if out_s[out_len - 1usize] != '/' {
+                String.push_str(inout out, "/")
+            }
+        }
+        String.push_str(inout out, seg)
+    }
     move out
 }
 
@@ -219,7 +270,18 @@ pub fn extension(p: Str) -> Option[Str] {
     }
 }
 
-// Returns p with its final component extension replaced by ext, or removed when ext is empty.
+// Returns p with its final file name replaced by name, or joins name when p has no file name.
+pub fn with_file_name(p: Str, name: Str) -> String needs Alloc {
+    match file_name_span(p) {
+        .None => join(p, name),
+        .Some(_) => match parent(p) {
+            .Some(parent_dir) => join(parent_dir, name),
+            .None => String.from_str(name),
+        },
+    }
+}
+
+// Returns p with its final component extension replaced by ext (stripping one optional leading dot), or removed when empty.
 pub fn with_extension(p: Str, ext: Str) -> String needs Alloc {
     let name = match file_name(p) {
         .Some(nm) => nm,
@@ -233,7 +295,13 @@ pub fn with_extension(p: Str, ext: Str) -> String needs Alloc {
     }
     let end = trim_trailing_slashes(p)
     let prefix_len = end - Slice.len(name)
-    let ext_len = Slice.len(ext)
+    let raw_ext_len = Slice.len(ext)
+    let clean_ext = if (raw_ext_len > 0usize) and (ext[0usize] == '.') {
+        Slice.sub(ext, 1usize, raw_ext_len)
+    } else {
+        ext
+    }
+    let ext_len = Slice.len(clean_ext)
     var out = String.with_capacity(prefix_len + Slice.len(stem) + ext_len + 1usize)
     if prefix_len > 0usize {
         String.push_str(inout out, Slice.sub(p, 0usize, prefix_len))
@@ -241,9 +309,257 @@ pub fn with_extension(p: Str, ext: Str) -> String needs Alloc {
     String.push_str(inout out, stem)
     if ext_len > 0usize {
         String.push_str(inout out, ".")
-        String.push_str(inout out, ext)
+        String.push_str(inout out, clean_ext)
     }
     move out
+}
+
+fn next_component(p: Str, inout cur: CompCursor) -> Option[Span] {
+    let n = Slice.len(p)
+    if cur.pos >= n {
+        return Option.[Span].None
+    }
+    if !cur.emitted_any and (cur.pos == 0usize) and (p[0usize] == '/') {
+        var next_pos: usize = 1usize
+        loop {
+            if (next_pos >= n) or (p[next_pos] != '/') {
+                break
+            }
+            next_pos = next_pos + 1usize
+        }
+        cur.pos = next_pos
+        cur.emitted_any = true
+        return Option.[Span].Some(Span.{ start: 0usize, end: 1usize })
+    }
+    loop {
+        loop {
+            if (cur.pos >= n) or (p[cur.pos] != '/') {
+                break
+            }
+            cur.pos = cur.pos + 1usize
+        }
+        if cur.pos >= n {
+            return Option.[Span].None
+        }
+        let seg_start = cur.pos
+        loop {
+            if (cur.pos >= n) or (p[cur.pos] == '/') {
+                break
+            }
+            cur.pos = cur.pos + 1usize
+        }
+        let seg = Slice.sub(p, seg_start, cur.pos)
+        if (seg == ".") and cur.emitted_any {
+            continue
+        }
+        cur.emitted_any = true
+        return Option.[Span].Some(Span.{ start: seg_start, end: cur.pos })
+    }
+}
+
+fn count_components(p: Str) -> usize {
+    var cur = CompCursor.{ pos: 0usize, emitted_any: false }
+    var count: usize = 0usize
+    loop {
+        match next_component(p, inout cur) {
+            .Some(_) => {
+                count = count + 1usize
+            }
+            .None => {
+                return count
+            }
+        }
+    }
+}
+
+// Visits each normalized component of p without allocating.
+pub fn components_each(p: Str, move f: fn mut(Str) needs ..) needs .. {
+    var cb = move f
+    var cur = CompCursor.{ pos: 0usize, emitted_any: false }
+    loop {
+        match next_component(p, inout cur) {
+            .Some(sp) => cb(Slice.sub(p, sp.start, sp.end)),
+            .None => {
+                return
+            }
+        }
+    }
+}
+
+// Splits p into owned component strings matching components_each order.
+pub fn split_components(p: Str) -> Vec[String] needs Alloc {
+    var out = Vec.[String].new()
+    components_each(p, |seg| {
+        Vec.push(inout out, String.from_str(seg))
+    })
+    move out
+}
+
+// Returns the suffix of p after removing component prefix base, or None when base is not a prefix.
+pub fn strip_prefix(p: Str, base: Str) -> Option[Str] {
+    var p_cur = CompCursor.{ pos: 0usize, emitted_any: false }
+    var b_cur = CompCursor.{ pos: 0usize, emitted_any: false }
+    var matched_any = false
+    loop {
+        match next_component(base, inout b_cur) {
+            .None => {
+                if !matched_any {
+                    return Option.[Str].Some(p)
+                }
+                match next_component(p, inout p_cur) {
+                    .Some(sp) => {
+                        return Option.[Str].Some(Slice.sub(p, sp.start, Slice.len(p)))
+                    }
+                    .None => {
+                        return Option.[Str].Some("")
+                    }
+                }
+            }
+            .Some(b_sp) => {
+                match next_component(p, inout p_cur) {
+                    .None => {
+                        return Option.[Str].None
+                    }
+                    .Some(p_sp) => {
+                        if Slice.sub(p, p_sp.start, p_sp.end) != Slice.sub(base, b_sp.start, b_sp.end) {
+                            return Option.[Str].None
+                        }
+                        matched_any = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Returns true when p starts with all path components of base.
+pub fn starts_with_path(p: Str, base: Str) -> bool {
+    match strip_prefix(p, base) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+// Returns true when p ends with all path components of suffix.
+pub fn ends_with_path(p: Str, suffix: Str) -> bool {
+    let s_count = count_components(suffix)
+    if s_count == 0usize {
+        return true
+    }
+    let p_count = count_components(p)
+    if s_count > p_count {
+        return false
+    }
+    var p_cur = CompCursor.{ pos: 0usize, emitted_any: false }
+    let skip = p_count - s_count
+    for _ in 0usize..skip {
+        let _ = next_component(p, inout p_cur)
+    }
+    var s_cur = CompCursor.{ pos: 0usize, emitted_any: false }
+    for _ in 0usize..s_count {
+        let p_opt = next_component(p, inout p_cur)
+        let s_opt = next_component(suffix, inout s_cur)
+        match p_opt {
+            .None => {
+                return false
+            }
+            .Some(p_sp) => match s_opt {
+                .None => {
+                    return false
+                }
+                .Some(s_sp) => {
+                    if Slice.sub(p, p_sp.start, p_sp.end) != Slice.sub(suffix, s_sp.start, s_sp.end) {
+                        return false
+                    }
+                }
+            },
+        }
+    }
+    true
+}
+
+fn collect_norm_segments(norm: Str) -> Vec[Span] needs Alloc {
+    var segs = Vec.[Span].new()
+    if (norm == "/") or (norm == ".") or (Slice.len(norm) == 0usize) {
+        return move segs
+    }
+    let n = Slice.len(norm)
+    var i: usize = if norm[0usize] == '/' { 1usize } else { 0usize }
+    loop {
+        if i >= n {
+            break
+        }
+        let start = i
+        loop {
+            if (i >= n) or (norm[i] == '/') {
+                break
+            }
+            i = i + 1usize
+        }
+        if i > start {
+            Vec.push(inout segs, Span.{ start: start, end: i })
+        }
+        if i < n {
+            i = i + 1usize
+        }
+    }
+    move segs
+}
+
+// Computes a lexical relative path from base to p, or None when rootedness differs or base escapes.
+pub fn relative_to(p: Str, base: Str) -> Option[String] needs Alloc {
+    if is_absolute(p) != is_absolute(base) {
+        return Option.[String].None
+    }
+    let np = normalize(p)
+    let nb = normalize(base)
+    let np_s = String.as_str(np)
+    let nb_s = String.as_str(nb)
+    let p_segs = collect_norm_segments(np_s)
+    let b_segs = collect_norm_segments(nb_s)
+    let p_len = Vec.len(p_segs)
+    let b_len = Vec.len(b_segs)
+    let min_len = if p_len < b_len { p_len } else { b_len }
+    var common: usize = 0usize
+    loop {
+        if common >= min_len {
+            break
+        }
+        let ps = Slice.sub(np_s, p_segs[common].start, p_segs[common].end)
+        let bs = Slice.sub(nb_s, b_segs[common].start, b_segs[common].end)
+        if ps != bs {
+            break
+        }
+        common = common + 1usize
+    }
+    for k in common..b_len {
+        let bs = Slice.sub(nb_s, b_segs[k].start, b_segs[k].end)
+        if bs == ".." {
+            return Option.[String].None
+        }
+    }
+    let up_count = b_len - common
+    let tail_count = p_len - common
+    if (up_count == 0usize) and (tail_count == 0usize) {
+        return Option.[String].Some(String.from_str("."))
+    }
+    var out = String.with_capacity((up_count * 3usize) + Slice.len(np_s))
+    var wrote_any = false
+    for _ in 0usize..up_count {
+        if wrote_any {
+            String.push_str(inout out, "/")
+        }
+        String.push_str(inout out, "..")
+        wrote_any = true
+    }
+    for k in common..p_len {
+        if wrote_any {
+            String.push_str(inout out, "/")
+        }
+        String.push_str(inout out, Slice.sub(np_s, p_segs[k].start, p_segs[k].end))
+        wrote_any = true
+    }
+    Option.[String].Some(move out)
 }
 
 test "path join normalize and absolute checks" {
@@ -347,4 +663,173 @@ test "path parent file_name stem extension and with_extension" {
     assert(String.as_str(w4) == "/home/.bashrc.bak")
     let w5 = with_extension("/", "txt")
     assert(String.as_str(w5) == "/")
+    let w6 = with_extension("/a/b/main.c", ".rs")
+    assert(String.as_str(w6) == "/a/b/main.rs")
+    let w7 = with_extension("/a/b/main.c", ".")
+    assert(String.as_str(w7) == "/a/b/main")
+}
+
+test "path is_relative join_many with_file_name components strip_prefix starts_with ends_with relative_to" {
+    assert(is_relative("usr/bin"))
+    assert(is_relative(""))
+    assert(!is_relative("/"))
+    assert(!is_relative("/usr/bin"))
+
+    let p0_backing: [Str; 1] = [""]
+    let jm0 = join_many(Slice.sub(Slice.as_view(p0_backing), 0usize, 0usize))
+    assert(String.as_str(jm0) == "")
+    let p1: [Str; 3] = ["/usr", "local/", "bin"]
+    let jm1 = join_many(Slice.as_view(p1))
+    assert(String.as_str(jm1) == "/usr/local/bin")
+    let p2: [Str; 4] = ["a", "/etc", "", "hosts"]
+    let jm2 = join_many(Slice.as_view(p2))
+    assert(String.as_str(jm2) == "/etc/hosts")
+    let p3: [Str; 3] = ["", "rel", "sub"]
+    let jm3 = join_many(Slice.as_view(p3))
+    assert(String.as_str(jm3) == "rel/sub")
+
+    let wf1 = with_file_name("/a/b/c.txt", "d.rs")
+    assert(String.as_str(wf1) == "/a/b/d.rs")
+    let wf2 = with_file_name("/a/b/", "c")
+    assert(String.as_str(wf2) == "/a/c")
+    let wf3 = with_file_name("/a", "b")
+    assert(String.as_str(wf3) == "/b")
+    let wf4 = with_file_name("/", "b")
+    assert(String.as_str(wf4) == "/b")
+    let wf5 = with_file_name("single.txt", "other.txt")
+    assert(String.as_str(wf5) == "other.txt")
+    let wf6 = with_file_name("", "x")
+    assert(String.as_str(wf6) == "x")
+    let wf7 = with_file_name("/a/b/c.txt", "")
+    assert(String.as_str(wf7) == "/a/b")
+    let wf8 = with_file_name("a/..", "x")
+    assert(String.as_str(wf8) == "a/../x")
+    let wf9 = with_file_name("..", "x")
+    assert(String.as_str(wf9) == "../x")
+    let wf10 = with_file_name(".", "x")
+    assert(String.as_str(wf10) == "./x")
+
+    // Zero-alloc components_each and owned split_components.
+    var count: usize = 0usize
+    components_each("/a/./b//c/", |_| {
+        count = count + 1usize
+    })
+    assert(count == 4usize)
+    let comps = split_components("/a/./b//c/")
+    assert(Vec.len(comps) == 4usize)
+    assert(String.as_str(comps[0usize]) == "/")
+    assert(String.as_str(comps[1usize]) == "a")
+    assert(String.as_str(comps[2usize]) == "b")
+    assert(String.as_str(comps[3usize]) == "c")
+
+    let empty_comps = split_components("")
+    assert(Vec.len(empty_comps) == 0usize)
+    let root_comps = split_components("///")
+    assert((Vec.len(root_comps) == 1usize) and (String.as_str(root_comps[0usize]) == "/"))
+    let rel_comps = split_components("./a/./b")
+    assert(Vec.len(rel_comps) == 3usize)
+    assert((String.as_str(rel_comps[0usize]) == ".") and (String.as_str(rel_comps[1usize]) == "a") and
+        (String.as_str(rel_comps[2usize]) == "b"))
+
+    // strip_prefix, starts_with_path, ends_with_path.
+    match strip_prefix("/a/b/c", "/a") {
+        .Some(v) => assert(v == "b/c"),
+        .None => assert(false),
+    }
+    match strip_prefix("/a/./b/c", "/a/") {
+        .Some(v) => assert(v == "b/c"),
+        .None => assert(false),
+    }
+    match strip_prefix("/a/b/", "/a/b") {
+        .Some(v) => assert(v == ""),
+        .None => assert(false),
+    }
+    match strip_prefix("/a/b", "/") {
+        .Some(v) => assert(v == "a/b"),
+        .None => assert(false),
+    }
+    match strip_prefix("/a/bc", "/a/b") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match strip_prefix("a/b", "/a") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    assert(starts_with_path("/a/b/c", "/a/b"))
+    assert(!starts_with_path("/a/bc", "/a/b"))
+    assert(starts_with_path("/a/b", ""))
+    assert(ends_with_path("/a/b/c.txt", "b/c.txt"))
+    assert(ends_with_path("/a/b/", "b"))
+    assert(!ends_with_path("/a/xb/c.txt", "b/c.txt"))
+    assert(!ends_with_path("/a/b", "/b"))
+    assert(ends_with_path("/a/b", "/a/b"))
+    assert(ends_with_path("/a/b", ""))
+
+    // relative_to.
+    match relative_to("/a/b/c", "/a/b") {
+        .Some(v) => assert(String.as_str(v) == "c"),
+        .None => assert(false),
+    }
+    match relative_to("/a/b/c", "/a/d/e") {
+        .Some(v) => assert(String.as_str(v) == "../../b/c"),
+        .None => assert(false),
+    }
+    match relative_to("/a/b", "/a/b/") {
+        .Some(v) => assert(String.as_str(v) == "."),
+        .None => assert(false),
+    }
+    match relative_to("/", "/a/b") {
+        .Some(v) => assert(String.as_str(v) == "../.."),
+        .None => assert(false),
+    }
+    match relative_to("/a/b", "/") {
+        .Some(v) => assert(String.as_str(v) == "a/b"),
+        .None => assert(false),
+    }
+    match relative_to("a/b", "a/c") {
+        .Some(v) => assert(String.as_str(v) == "../b"),
+        .None => assert(false),
+    }
+    match relative_to("../b/c", "../b") {
+        .Some(v) => assert(String.as_str(v) == "c"),
+        .None => assert(false),
+    }
+    match relative_to("/a/b", "a/b") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match relative_to("a", "../b") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+}
+
+test "path operations pass strict TestingAllocator leak checks" {
+    var ta = mem.TestingAllocator.with_capacity(131072usize, 2048usize)
+    with Alloc = ta {
+        let j = join("/usr/local", "share/stria")
+        let n = normalize("/a/b/../c/./d//")
+        let wf = with_file_name(String.as_str(j), "doc")
+        let we = with_extension("/a/archive.tar.gz", "xz")
+        let parts: [Str; 3] = ["/var", "log", "app.log"]
+        let jm = join_many(Slice.as_view(parts))
+        let comps = split_components(String.as_str(jm))
+        assert(Vec.len(comps) == 4usize)
+        assert(String.as_str(n) == "/a/c/d")
+        assert(String.as_str(wf) == "/usr/local/share/doc")
+        assert(String.as_str(we) == "/a/archive.tar.xz")
+        match relative_to("/var/log/app.log", "/var/cache") {
+            .Some(r) => assert(String.as_str(r) == "../log/app.log"),
+            .None => assert(false),
+        }
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }
