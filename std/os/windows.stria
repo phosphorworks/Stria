@@ -7,10 +7,12 @@ module std/os/windows
 // Windows has no stable raw syscall ABI, so wrappers call Win32/Winsock2/BCrypt APIs via @extern("C").
 // Target builds linking Windows binaries must link kernel32, ws2_32, and bcrypt via toolchain or stria.toml.
 
+import std/unicode/case as ucase
 import std/utf16 as utf16
 
-// Win64 handle and socket types and sentinel values.
+// Win64 handle, pseudoconsole, and socket types and sentinel values.
 pub type HANDLE = usize
+pub type HPCON = usize
 pub type SOCKET = usize
 
 pub const INVALID_HANDLE_VALUE: usize = 0xFFFF_FFFF_FFFF_FFFFusize
@@ -99,6 +101,21 @@ pub const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200u32
 pub const ENABLE_PROCESSED_OUTPUT: u32 = 0x0001u32
 pub const ENABLE_WRAP_AT_EOL_OUTPUT: u32 = 0x0002u32
 pub const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004u32
+
+// ConPTY, process creation, handle inheritance, wait, and console control constants (<consoleapi.h>, <processthreadsapi.h>, <winbase.h>).
+pub const PSEUDOCONSOLE_INHERIT_CURSOR: u32 = 1u32
+pub const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016usize
+pub const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000u32
+pub const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400u32
+pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200u32
+pub const STARTF_USESTDHANDLES: u32 = 0x0000_0100u32
+pub const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001u32
+pub const WAIT_OBJECT_0: u32 = 0x0000_0000u32
+pub const WAIT_ABANDONED: u32 = 0x0000_0080u32
+pub const WAIT_FAILED: u32 = 0xFFFF_FFFFu32
+pub const STILL_ACTIVE: u32 = 259u32
+pub const CTRL_C_EVENT: u32 = 0u32
+pub const CTRL_BREAK_EVENT: u32 = 1u32
 
 // BCrypt, IOCP, and Winsock2 constants.
 pub const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002u32
@@ -217,6 +234,82 @@ pub struct ProcessInformation {
     dw_thread_id: u32,
 }
 
+// Win64 STARTUPINFOW (104 bytes, 8-byte aligned).
+@flat @repr(C) @align(8)
+pub struct StartupInfoW {
+    cb: u32,
+    _pad0: u32,
+    lp_reserved: usize,
+    lp_desktop: usize,
+    lp_title: usize,
+    dw_x: u32,
+    dw_y: u32,
+    dw_x_size: u32,
+    dw_y_size: u32,
+    dw_x_count_chars: u32,
+    dw_y_count_chars: u32,
+    dw_fill_attribute: u32,
+    dw_flags: u32,
+    w_show_window: u16,
+    cb_reserved2: u16,
+    _pad1: u32,
+    lp_reserved2: usize,
+    h_std_input: HANDLE,
+    h_std_output: HANDLE,
+    h_std_error: HANDLE,
+}
+
+// Win64 STARTUPINFOEXW (112 bytes, 8-byte aligned).
+@flat @repr(C) @align(8)
+pub struct StartupInfoExW {
+    startup_info: StartupInfoW,
+    lp_attribute_list: usize,
+}
+
+// Key-value environment variable entry for Windows process creation.
+pub struct ConPtyEnvVar {
+    key: String,
+    val: String,
+}
+
+// Configuration for spawning a child process attached to a Windows ConPTY.
+pub struct ConPtySpawnOptions {
+    program: String,
+    args: Vec[String],
+    envs: Vec[ConPtyEnvVar],
+    clear_env: bool,
+    work_dir: String,
+    creation_flags: u32,
+}
+
+// Owning Windows pseudoconsole (ConPTY) session and parent pipe endpoints.
+pub struct ConPty {
+    hpc: HPCON,
+    in_write: HANDLE,
+    out_read: HANDLE,
+    cols: u16,
+    rows: u16,
+}
+
+// Live ConPTY session paired with its spawned child process.
+pub struct ConPtyChild {
+    pty: ConPty,
+    process: HANDLE,
+    pid: u32,
+    reaped: bool,
+    exit_code: u32,
+}
+
+struct EncodedEnvKey {
+    raw: Vec[u16],
+    folded: Vec[u16],
+}
+
+@flat @align(2)
+struct WideUnitBuf {
+    bytes: [u8; 2],
+}
+
 @flat @align(4)
 struct SockaddrInBytes {
     bytes: [u8; 16],
@@ -230,6 +323,16 @@ struct ConsoleInfoBytes {
 @flat @align(8)
 struct WsaDataBytes {
     bytes: [u8; 408],
+}
+
+@flat @align(8)
+struct StartupInfoExWBytes {
+    bytes: [u8; 112],
+}
+
+@flat @align(8)
+struct ProcessInfoBytes {
+    bytes: [u8; 24],
 }
 
 // Raw Win32 kernel32.dll declarations.
@@ -315,6 +418,99 @@ fn win_get_queued_completion_status(
     milliseconds: u32,
 ) -> i32 needs Ffi
 
+@extern("C", symbol = "CreatePipe")
+fn win_create_pipe(
+    inout read_pipe: HANDLE,
+    inout write_pipe: HANDLE,
+    pipe_attributes: CPtr[mut ()],
+    size: u32,
+) -> i32 needs Ffi
+
+@extern("C", symbol = "SetHandleInformation")
+fn win_set_handle_information(object: HANDLE, mask: u32, flags: u32) -> i32 needs Ffi
+
+@extern("C", symbol = "PeekNamedPipe")
+fn win_peek_named_pipe(
+    pipe: HANDLE,
+    buffer: CPtr[mut ()],
+    buffer_size: u32,
+    inout bytes_read: u32,
+    inout total_bytes_avail: u32,
+    inout bytes_left_this_message: u32,
+) -> i32 needs Ffi
+
+@extern("C", symbol = "CreatePseudoConsole")
+fn win_create_pseudo_console(
+    size: u32,
+    h_input: HANDLE,
+    h_output: HANDLE,
+    flags: u32,
+    inout ph_pc: HPCON,
+) -> i32 needs Ffi
+
+@extern("C", symbol = "ResizePseudoConsole")
+fn win_resize_pseudo_console(h_pc: HPCON, size: u32) -> i32 needs Ffi
+
+@extern("C", symbol = "ClosePseudoConsole")
+fn win_close_pseudo_console(h_pc: HPCON) needs Ffi
+
+@extern("C", symbol = "InitializeProcThreadAttributeList")
+fn win_initialize_proc_thread_attribute_list(
+    attribute_list: CPtr[mut ()],
+    attribute_count: u32,
+    flags: u32,
+    inout size: usize,
+) -> i32 needs Ffi
+
+@extern("C", symbol = "UpdateProcThreadAttribute")
+fn win_update_proc_thread_attribute(
+    attribute_list: CPtr[mut ()],
+    flags: u32,
+    attribute: usize,
+    value: CPtr[mut ()],
+    cb_size: usize,
+    previous_value: CPtr[mut ()],
+    return_size: CPtr[mut ()],
+) -> i32 needs Ffi
+
+@extern("C", symbol = "DeleteProcThreadAttributeList")
+fn win_delete_proc_thread_attribute_list(attribute_list: CPtr[mut ()]) needs Ffi
+
+@extern("C", symbol = "CreateProcessW")
+fn win_create_process_w(
+    application_name: CPtr[()],
+    command_line: CPtr[mut ()],
+    process_attributes: CPtr[mut ()],
+    thread_attributes: CPtr[mut ()],
+    inherit_handles: i32,
+    creation_flags: u32,
+    environment: CPtr[()],
+    current_directory: CPtr[()],
+    startup_info: CPtr[mut ()],
+    process_information: CPtr[mut ()],
+) -> i32 needs Ffi
+
+@extern("C", symbol = "WaitForSingleObject")
+fn win_wait_for_single_object(handle: HANDLE, milliseconds: u32) -> u32 needs Ffi
+
+@extern("C", symbol = "GetExitCodeProcess")
+fn win_get_exit_code_process(process: HANDLE, inout exit_code: u32) -> i32 needs Ffi
+
+@extern("C", symbol = "TerminateProcess")
+fn win_terminate_process(process: HANDLE, exit_code: u32) -> i32 needs Ffi
+
+@extern("C", symbol = "GenerateConsoleCtrlEvent")
+fn win_generate_console_ctrl_event(ctrl_event: u32, process_group_id: u32) -> i32 needs Ffi
+
+@extern("C", symbol = "GetEnvironmentStringsW")
+fn win_get_environment_strings_w() -> CPtr[mut ()] needs Ffi
+
+@extern("C", symbol = "FreeEnvironmentStringsW")
+fn win_free_environment_strings_w(env_block: CPtr[mut ()]) -> i32 needs Ffi
+
+@extern("C", symbol = "RtlMoveMemory")
+fn win_rtl_move_memory(dst: CPtr[mut ()], src: CPtr[()], length: usize) needs Ffi
+
 // Raw bcrypt.dll declaration.
 @extern("C", symbol = "BCryptGenRandom")
 fn win_bcrypt_gen_random(algorithm: CPtr[mut ()], buffer: CPtr[mut ()], count: u32, flags: u32) -> i32 needs Ffi
@@ -364,6 +560,17 @@ fn read_le_i16(buf: view [u8], off: usize) -> i16 {
     bitcast.[i16](read_le_u16(buf, off))
 }
 
+fn read_le_u32(buf: view [u8], off: usize) -> u32 {
+    u32.from(buf[off]) |
+    (u32.from(buf[off + 1usize]) << 8u32) |
+    (u32.from(buf[off + 2usize]) << 16u32) |
+    (u32.from(buf[off + 3usize]) << 24u32)
+}
+
+fn read_le_u64(buf: view [u8], off: usize) -> u64 {
+    u64.from(read_le_u32(buf, off)) | (u64.from(read_le_u32(buf, off + 4usize)) << 32u64)
+}
+
 fn read_be_u16(buf: view [u8], off: usize) -> u16 {
     (u16.from(buf[off]) << 8u16) | u16.from(buf[off + 1usize])
 }
@@ -378,6 +585,44 @@ fn read_be_u32(buf: view [u8], off: usize) -> u32 {
 fn write_le_u16(inout buf: view mut [u8], off: usize, v: u16) {
     buf[off] = u8.trunc(v & 0xFFu16)
     buf[off + 1usize] = u8.trunc((v >> 8u16) & 0xFFu16)
+}
+
+fn write_le_u32(inout buf: view mut [u8], off: usize, v: u32) {
+    buf[off] = u8.trunc(v & 0xFFu32)
+    buf[off + 1usize] = u8.trunc((v >> 8u32) & 0xFFu32)
+    buf[off + 2usize] = u8.trunc((v >> 16u32) & 0xFFu32)
+    buf[off + 3usize] = u8.trunc((v >> 24u32) & 0xFFu32)
+}
+
+fn write_le_u64(inout buf: view mut [u8], off: usize, v: u64) {
+    write_le_u32(inout buf, off, u32.trunc(v & 0xFFFF_FFFFu64))
+    write_le_u32(inout buf, off + 4usize, u32.trunc((v >> 32u64) & 0xFFFF_FFFFu64))
+}
+
+fn align_up_addr(addr: u64, align: u64) -> u64 {
+    let mask = align - 1u64
+    (addr +% mask) & ~mask
+}
+
+fn write_aligned_wide_le(inout buf: Vec[u8], units: view [u16]) -> u64 needs Alloc fails u32 {
+    let n = Slice.len(units)
+    let max_units: usize = 0x7FFF_FFFF_FFFF_FFFEusize
+    if n > max_units {
+        fail ERROR_OUTOFMEMORY
+    }
+    let byte_len = n * 2usize
+    Vec.clear(inout buf)
+    Vec.resize(inout buf, byte_len + 1usize, 0u8)
+    let base = u64.trunc(Sys.mut_slice_ptr(Vec.as_mut_slice(inout buf)))
+    let aligned = align_up_addr(base, 2u64)
+    let pad = usize.trunc(aligned - base)
+    for i in 0usize..n {
+        let u = units[i]
+        let off = pad + (i * 2usize)
+        buf[off] = u8.trunc(u & 0xFFu16)
+        buf[off + 1usize] = u8.trunc((u >> 8u16) & 0xFFu16)
+    }
+    aligned
 }
 
 fn write_be_u16(inout buf: view mut [u8], off: usize, v: u16) {
@@ -600,14 +845,18 @@ pub fn decode_sockaddr_in(src: view [u8]) -> (i32, SockaddrIn) {
     (0, sa)
 }
 
-fn contains_nul_byte(s: Str) -> bool {
+fn contains_byte(s: Str, target: u8) -> bool {
     let n = Slice.len(s)
     for i in 0usize..n {
-        if s[i] == 0u8 {
+        if s[i] == target {
             return true
         }
     }
     false
+}
+
+fn contains_nul_byte(s: Str) -> bool {
+    contains_byte(s, 0u8)
 }
 
 // Encodes a UTF-8 string into a NUL-terminated UTF-16 code unit buffer for Win32 *W APIs.
@@ -1184,6 +1433,1127 @@ pub fn wsa_poll(inout fds_buf: view mut [u8], nfds: u32, timeout_ms: i32) -> i32
     rc
 }
 
+// Converts a Win32 HRESULT value into a Win32 error code.
+pub fn hresult_to_win32(hr: i32) -> u32 {
+    if hr >= 0 {
+        return ERROR_SUCCESS
+    }
+    let bits = bitcast.[u32](hr)
+    if (bits & 0xFFFF_0000u32) == 0x8007_0000u32 {
+        let code = bits & 0x0000_FFFFu32
+        if code != ERROR_SUCCESS {
+            return code
+        }
+    }
+    bits
+}
+
+// Packs console dimensions into a Win64 by-value COORD integer (X in low 16 bits, Y in high 16 bits).
+// Fails with ERROR_INVALID_PARAMETER when cols or rows is 0 or exceeds 32767.
+pub fn pack_coord(cols: u16, rows: u16) -> u32 fails u32 {
+    if (cols == 0u16) or (rows == 0u16) or (cols > 0x7FFFu16) or (rows > 0x7FFFu16) {
+        fail ERROR_INVALID_PARAMETER
+    }
+    (u32.from(rows) << 16u32) | u32.from(cols)
+}
+
+// Unpacks a Win64 packed COORD integer back into a Coord struct.
+pub fn unpack_coord(packed: u32) -> Coord {
+    Coord.{
+        x: bitcast.[i16](u16.trunc(packed & 0xFFFFu32)),
+        y: bitcast.[i16](u16.trunc((packed >> 16u32) & 0xFFFFu32)),
+    }
+}
+
+fn append_quoted_windows_arg(inout out: Vec[u8], arg: Str) needs Alloc fails u32 {
+    if contains_nul_byte(arg) {
+        fail ERROR_INVALID_PARAMETER
+    }
+    let n = Slice.len(arg)
+    var needs_quotes = n == 0usize
+    if !needs_quotes {
+        if arg[n - 1usize] == '\\' {
+            needs_quotes = true
+        }
+    }
+    if !needs_quotes {
+        for i in 0usize..n {
+            let b = arg[i]
+            if (b == ' ') or (b == '\t') or (b == '"') {
+                needs_quotes = true
+                break
+            }
+        }
+    }
+    if !needs_quotes {
+        Vec.extend_from_slice(inout out, arg)
+        return
+    }
+    Vec.push(inout out, '"')
+    var backslashes: usize = 0usize
+    for i in 0usize..n {
+        let b = arg[i]
+        if b == '\\' {
+            backslashes = backslashes + 1usize
+        } else if b == '"' {
+            let emit = (backslashes * 2usize) + 1usize
+            for _ in 0usize..emit {
+                Vec.push(inout out, '\\')
+            }
+            backslashes = 0usize
+            Vec.push(inout out, '"')
+        } else {
+            for _ in 0usize..backslashes {
+                Vec.push(inout out, '\\')
+            }
+            backslashes = 0usize
+            Vec.push(inout out, b)
+        }
+    }
+    let tail = backslashes * 2usize
+    for _ in 0usize..tail {
+        Vec.push(inout out, '\\')
+    }
+    Vec.push(inout out, '"')
+}
+
+// Quotes a single command-line argument according to Win32 CommandLineToArgvW rules.
+pub fn quote_windows_arg(arg: Str) -> String needs Alloc fails u32 {
+    var out = Vec.[u8].with_capacity(Slice.len(arg) + 4usize)
+    append_quoted_windows_arg(inout out, arg)?
+    String.from_str(Vec.as_slice(out))
+}
+
+// Builds a NUL-terminated UTF-16 code-unit command line for CreateProcessW using CommandLineToArgvW quoting.
+// Rejects empty program names and program names containing '"'.
+pub fn build_windows_cmdline(program: Str, args: view [Str]) -> Vec[u16] needs Alloc fails u32 {
+    if (Slice.len(program) == 0usize) or contains_byte(program, '"') {
+        fail ERROR_INVALID_PARAMETER
+    }
+    var utf8_cmd = Vec.[u8].with_capacity(Slice.len(program) + 32usize)
+    append_quoted_windows_arg(inout utf8_cmd, program)?
+    let n = Slice.len(args)
+    for i in 0usize..n {
+        Vec.push(inout utf8_cmd, ' ')
+        append_quoted_windows_arg(inout utf8_cmd, args[i])?
+    }
+    utf8_to_wide_nul(Vec.as_slice(utf8_cmd))?
+}
+
+fn build_windows_cmdline_owned(program: Str, in args: Vec[String]) -> Vec[u16] needs Alloc fails u32 {
+    if (Slice.len(program) == 0usize) or contains_byte(program, '"') {
+        fail ERROR_INVALID_PARAMETER
+    }
+    var utf8_cmd = Vec.[u8].with_capacity(Slice.len(program) + 32usize)
+    append_quoted_windows_arg(inout utf8_cmd, program)?
+    let n = Vec.len(args)
+    for i in 0usize..n {
+        Vec.push(inout utf8_cmd, ' ')
+        append_quoted_windows_arg(inout utf8_cmd, String.as_str(args[i]))?
+    }
+    utf8_to_wide_nul(Vec.as_slice(utf8_cmd))?
+}
+
+fn fold_bmp_upper_u16(u: u16) -> u16 {
+    let up = ucase.to_upper_char(u32.from(u))
+    if up <= 0xFFFFu32 {
+        return u16.trunc(up)
+    }
+    u
+}
+
+fn encode_env_key(key: Str) -> EncodedEnvKey needs Alloc {
+    let raw = utf16.encode(key)
+    let n = Vec.len(raw)
+    var folded = Vec.[u16].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout folded, fold_bmp_upper_u16(raw[i]))
+    }
+    EncodedEnvKey.{ raw: move raw, folded: move folded }
+}
+
+fn compare_u16_slice(a: view [u16], b: view [u16]) -> i32 {
+    let na = Slice.len(a)
+    let nb = Slice.len(b)
+    let lim = if na < nb { na } else { nb }
+    for i in 0usize..lim {
+        let ca = a[i]
+        let cb = b[i]
+        if ca < cb {
+            return -1
+        }
+        if ca > cb {
+            return 1
+        }
+    }
+    if na < nb {
+        return -1
+    }
+    if na > nb {
+        return 1
+    }
+    0
+}
+
+// Parses a double-NUL-terminated UTF-16 Windows environment block into key-value entries.
+// Skips hidden drive-directory pseudo-variables whose key begins with '='.
+pub fn parse_windows_env_block(units: view [u16]) -> Vec[ConPtyEnvVar] needs Alloc {
+    let n = Slice.len(units)
+    var out = Vec.[ConPtyEnvVar].new()
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        if units[pos] == 0u16 {
+            break
+        }
+        var end = pos
+        loop {
+            if (end >= n) or (units[end] == 0u16) {
+                break
+            }
+            end = end + 1usize
+        }
+        var eq = pos
+        loop {
+            if (eq >= end) or (units[eq] == 0x003Du16) {
+                break
+            }
+            eq = eq + 1usize
+        }
+        if (eq > pos) and (eq < end) {
+            let k = utf16.decode_lossy(Slice.sub(units, pos, eq))
+            let v = utf16.decode_lossy(Slice.sub(units, eq + 1usize, end))
+            Vec.push(inout out, ConPtyEnvVar.{ key: move k, val: move v })
+        }
+        pos = end + 1usize
+    }
+    move out
+}
+
+// Merges override environment entries onto base entries with BMP case-insensitive last-write-wins semantics.
+pub fn merge_windows_env_entries(in base: Vec[ConPtyEnvVar], in overrides: Vec[ConPtyEnvVar]) -> Vec[ConPtyEnvVar] needs Alloc {
+    let bn = Vec.len(base)
+    let on = Vec.len(overrides)
+    var base_folded = Vec.[EncodedEnvKey].with_capacity(bn)
+    for i in 0usize..bn {
+        Vec.push(inout base_folded, encode_env_key(String.as_str(base[i].key)))
+    }
+    var over_folded = Vec.[EncodedEnvKey].with_capacity(on)
+    for i in 0usize..on {
+        Vec.push(inout over_folded, encode_env_key(String.as_str(overrides[i].key)))
+    }
+    var merged = Vec.[ConPtyEnvVar].with_capacity(bn + on)
+    for i in 0usize..bn {
+        var shadowed = false
+        for j in (i + 1usize)..bn {
+            if compare_u16_slice(Vec.as_slice(base_folded[i].folded), Vec.as_slice(base_folded[j].folded)) == 0 {
+                shadowed = true
+                break
+            }
+        }
+        if !shadowed {
+            for j in 0usize..on {
+                if compare_u16_slice(Vec.as_slice(base_folded[i].folded), Vec.as_slice(over_folded[j].folded)) == 0 {
+                    shadowed = true
+                    break
+                }
+            }
+        }
+        if !shadowed {
+            Vec.push(
+                inout merged,
+                ConPtyEnvVar.{
+                    key: String.from_str(String.as_str(base[i].key)),
+                    val: String.from_str(String.as_str(base[i].val)),
+                },
+            )
+        }
+    }
+    for i in 0usize..on {
+        var shadowed = false
+        for j in (i + 1usize)..on {
+            if compare_u16_slice(Vec.as_slice(over_folded[i].folded), Vec.as_slice(over_folded[j].folded)) == 0 {
+                shadowed = true
+                break
+            }
+        }
+        if !shadowed {
+            Vec.push(
+                inout merged,
+                ConPtyEnvVar.{
+                    key: String.from_str(String.as_str(overrides[i].key)),
+                    val: String.from_str(String.as_str(overrides[i].val)),
+                },
+            )
+        }
+    }
+    move merged
+}
+
+// Builds a case-insensitively sorted, double-NUL-terminated UTF-16 code-unit environment block for CreateProcessW.
+// Rejects empty keys, keys containing '=', and keys or values containing NUL bytes.
+pub fn build_windows_env_block(in envs: Vec[ConPtyEnvVar]) -> Vec[u16] needs Alloc fails u32 {
+    let n = Vec.len(envs)
+    var keys = Vec.[EncodedEnvKey].with_capacity(n)
+    for i in 0usize..n {
+        let k = String.as_str(envs[i].key)
+        let v = String.as_str(envs[i].val)
+        if (Slice.len(k) == 0usize) or contains_nul_byte(k) or contains_byte(k, '=') or contains_nul_byte(v) {
+            fail ERROR_INVALID_PARAMETER
+        }
+        Vec.push(inout keys, encode_env_key(k))
+    }
+    var order = Vec.[usize].with_capacity(n)
+    for i in 0usize..n {
+        var shadowed = false
+        for j in (i + 1usize)..n {
+            if compare_u16_slice(Vec.as_slice(keys[i].folded), Vec.as_slice(keys[j].folded)) == 0 {
+                shadowed = true
+                break
+            }
+        }
+        if !shadowed {
+            Vec.push(inout order, i)
+        }
+    }
+    let kept = Vec.len(order)
+    if kept > 1usize {
+        for i in 1usize..kept {
+            let cur_idx = order[i]
+            var j = i
+            loop {
+                if j == 0usize {
+                    break
+                }
+                let prev_idx = order[j - 1usize]
+                if compare_u16_slice(Vec.as_slice(keys[prev_idx].folded), Vec.as_slice(keys[cur_idx].folded)) <= 0 {
+                    break
+                }
+                order[j] = prev_idx
+                j = j - 1usize
+            }
+            order[j] = cur_idx
+        }
+    }
+    var out = Vec.[u16].new()
+    if kept == 0usize {
+        Vec.push(inout out, 0u16)
+        Vec.push(inout out, 0u16)
+        return move out
+    }
+    for i in 0usize..kept {
+        let idx = order[i]
+        let vu = utf16.encode(String.as_str(envs[idx].val))
+        Vec.extend_from_slice(inout out, Vec.as_slice(keys[idx].raw))
+        Vec.push(inout out, 0x003Du16)
+        Vec.extend_from_slice(inout out, Vec.as_slice(vu))
+        Vec.push(inout out, 0u16)
+    }
+    Vec.push(inout out, 0u16)
+    move out
+}
+
+// Validates ConPtySpawnOptions before allocating Win32 process resources.
+pub fn validate_conpty_spawn_options(in opts: ConPtySpawnOptions) fails u32 {
+    let prog = String.as_str(opts.program)
+    if (Slice.len(prog) == 0usize) or contains_nul_byte(prog) or contains_byte(prog, '"') {
+        fail ERROR_INVALID_PARAMETER
+    }
+    let arg_n = Vec.len(opts.args)
+    for i in 0usize..arg_n {
+        if contains_nul_byte(String.as_str(opts.args[i])) {
+            fail ERROR_INVALID_PARAMETER
+        }
+    }
+    if contains_nul_byte(String.as_str(opts.work_dir)) {
+        fail ERROR_INVALID_PARAMETER
+    }
+    let env_n = Vec.len(opts.envs)
+    for i in 0usize..env_n {
+        let k = String.as_str(opts.envs[i].key)
+        let v = String.as_str(opts.envs[i].val)
+        if (Slice.len(k) == 0usize) or contains_nul_byte(k) or contains_byte(k, '=') or contains_nul_byte(v) {
+            fail ERROR_INVALID_PARAMETER
+        }
+    }
+}
+
+// Validates ConPTY handle and dimensions for a resize request.
+pub fn validate_conpty_resize(in pty: ConPty, cols: u16, rows: u16) -> u32 {
+    if !is_valid_handle(pty.hpc) {
+        return ERROR_INVALID_HANDLE
+    }
+    let _ = pack_coord(cols, rows) catch |e| {
+        return e
+    }
+    ERROR_SUCCESS
+}
+
+// Validates ConPTY output pipe handle for a read or peek request.
+pub fn validate_conpty_read(in pty: ConPty) -> u32 {
+    if !is_valid_handle(pty.out_read) {
+        return ERROR_INVALID_HANDLE
+    }
+    ERROR_SUCCESS
+}
+
+// Validates ConPTY input pipe handle for a write request.
+pub fn validate_conpty_write(in pty: ConPty) -> u32 {
+    if !is_valid_handle(pty.in_write) {
+        return ERROR_INVALID_HANDLE
+    }
+    ERROR_SUCCESS
+}
+
+// Validates that child holds an active, unreaped process handle before TerminateProcess.
+pub fn validate_conpty_child_terminate(in child: ConPtyChild) -> u32 {
+    if child.reaped or (!is_valid_handle(child.process)) {
+        return ERROR_INVALID_HANDLE
+    }
+    ERROR_SUCCESS
+}
+
+// Validates that child holds an active, unreaped process handle and writable ConPTY pipe before sending Ctrl+C.
+pub fn validate_conpty_child_ctrl_c(in child: ConPtyChild) -> u32 {
+    if child.reaped or (!is_valid_handle(child.process)) {
+        return ERROR_INVALID_HANDLE
+    }
+    validate_conpty_write(in child.pty)
+}
+
+// Validates child handle state before WaitForSingleObject or GetExitCodeProcess.
+pub fn validate_conpty_child_wait(in child: ConPtyChild) -> u32 {
+    if child.reaped {
+        return ERROR_SUCCESS
+    }
+    if !is_valid_handle(child.process) {
+        return ERROR_INVALID_HANDLE
+    }
+    ERROR_SUCCESS
+}
+
+// Creates an anonymous pipe. Returns (ERROR_SUCCESS, read_handle, write_handle) or (error, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE).
+pub fn create_pipe(size: u32) -> (u32, HANDLE, HANDLE) {
+    var read_h: HANDLE = INVALID_HANDLE_VALUE
+    var write_h: HANDLE = INVALID_HANDLE_VALUE
+    let nul_sa = CPtr.null_mut.[()]()
+    let ok = trust("CreatePipe writes two local HANDLE out-parameters") {
+        win_create_pipe(inout read_h, inout write_h, nul_sa, size)
+    }
+    if ok == 0 {
+        return (get_last_error(), INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE)
+    }
+    (ERROR_SUCCESS, read_h, write_h)
+}
+
+// Updates inheritance or protection flags on a Win32 handle. Returns ERROR_SUCCESS or the Win32 error code.
+pub fn set_handle_information(handle: HANDLE, mask: u32, flags: u32) -> u32 {
+    if !is_valid_handle(handle) {
+        return ERROR_INVALID_HANDLE
+    }
+    let ok = trust("SetHandleInformation operates on a validated Win32 handle") {
+        win_set_handle_information(handle, mask, flags)
+    }
+    if ok == 0 {
+        return get_last_error()
+    }
+    ERROR_SUCCESS
+}
+
+// Queries unread bytes available on a pipe handle without blocking. Returns (ERROR_SUCCESS, bytes_avail) or (error, 0).
+pub fn peek_named_pipe_available(handle: HANDLE) -> (u32, u32) {
+    if !is_valid_handle(handle) {
+        return (ERROR_INVALID_HANDLE, 0u32)
+    }
+    var bytes_read: u32 = 0u32
+    var total_avail: u32 = 0u32
+    var bytes_left: u32 = 0u32
+    let nul_buf = CPtr.null_mut.[()]()
+    let ok = trust("PeekNamedPipe queries available byte count into local u32 out-parameters") {
+        win_peek_named_pipe(handle, nul_buf, 0u32, inout bytes_read, inout total_avail, inout bytes_left)
+    }
+    if ok == 0 {
+        return (get_last_error(), 0u32)
+    }
+    (ERROR_SUCCESS, total_avail)
+}
+
+// Creates a Windows pseudoconsole over h_input and h_output. Returns (ERROR_SUCCESS, hpcon) or (error, 0).
+pub fn create_pseudo_console(cols: u16, rows: u16, h_input: HANDLE, h_output: HANDLE, flags: u32) -> (u32, HPCON) {
+    if (!is_valid_handle(h_input)) or (!is_valid_handle(h_output)) {
+        return (ERROR_INVALID_HANDLE, 0usize)
+    }
+    let coord = pack_coord(cols, rows) catch |e| {
+        return (e, 0usize)
+    }
+    var hpc: HPCON = 0usize
+    let hr = trust("CreatePseudoConsole writes a new HPCON handle into a local out-parameter") {
+        win_create_pseudo_console(coord, h_input, h_output, flags, inout hpc)
+    }
+    if hr < 0 {
+        return (hresult_to_win32(hr), 0usize)
+    }
+    if !is_valid_handle(hpc) {
+        return (ERROR_INVALID_HANDLE, 0usize)
+    }
+    (ERROR_SUCCESS, hpc)
+}
+
+// Resizes a Windows pseudoconsole to cols by rows. Returns ERROR_SUCCESS or the Win32 error code.
+pub fn resize_pseudo_console(h_pc: HPCON, cols: u16, rows: u16) -> u32 {
+    if !is_valid_handle(h_pc) {
+        return ERROR_INVALID_HANDLE
+    }
+    let coord = pack_coord(cols, rows) catch |e| {
+        return e
+    }
+    let hr = trust("ResizePseudoConsole operates on a validated HPCON handle") {
+        win_resize_pseudo_console(h_pc, coord)
+    }
+    hresult_to_win32(hr)
+}
+
+// Closes a Windows pseudoconsole handle when valid.
+pub fn close_pseudo_console(h_pc: HPCON) {
+    if !is_valid_handle(h_pc) {
+        return
+    }
+    trust("ClosePseudoConsole closes a validated HPCON handle") {
+        win_close_pseudo_console(h_pc)
+    }
+}
+
+// Waits on a Win32 kernel object handle up to timeout_ms milliseconds.
+// Returns (ERROR_SUCCESS, wait_status) or (error, WAIT_FAILED).
+pub fn wait_for_single_object(handle: HANDLE, timeout_ms: u32) -> (u32, u32) {
+    if !is_valid_handle(handle) {
+        return (ERROR_INVALID_HANDLE, WAIT_FAILED)
+    }
+    let res = trust("WaitForSingleObject waits on a validated Win32 handle") {
+        win_wait_for_single_object(handle, timeout_ms)
+    }
+    if res == WAIT_FAILED {
+        return (get_last_error(), WAIT_FAILED)
+    }
+    (ERROR_SUCCESS, res)
+}
+
+// Reads the termination status of a Win32 process handle. Returns (ERROR_SUCCESS, exit_code) or (error, 0).
+pub fn get_exit_code_process(process: HANDLE) -> (u32, u32) {
+    if !is_valid_handle(process) {
+        return (ERROR_INVALID_HANDLE, 0u32)
+    }
+    var code: u32 = 0u32
+    let ok = trust("GetExitCodeProcess writes to a local u32 out-parameter") {
+        win_get_exit_code_process(process, inout code)
+    }
+    if ok == 0 {
+        return (get_last_error(), 0u32)
+    }
+    (ERROR_SUCCESS, code)
+}
+
+// Terminates a Win32 process handle with exit_code. Returns ERROR_SUCCESS or the Win32 error code.
+pub fn terminate_process(process: HANDLE, exit_code: u32) -> u32 {
+    if !is_valid_handle(process) {
+        return ERROR_INVALID_HANDLE
+    }
+    let ok = trust("TerminateProcess operates on a validated process handle") {
+        win_terminate_process(process, exit_code)
+    }
+    if ok == 0 {
+        return get_last_error()
+    }
+    ERROR_SUCCESS
+}
+
+// Sends CTRL_C_EVENT or CTRL_BREAK_EVENT to processes sharing the calling process console.
+// CTRL_BREAK_EVENT targets a nonzero process_group_id created with CREATE_NEW_PROCESS_GROUP.
+// CTRL_C_EVENT requires process_group_id 0 and does not target separate ConPTY consoles.
+pub fn generate_console_ctrl_event(ctrl_event: u32, process_group_id: u32) -> u32 {
+    if (ctrl_event != CTRL_C_EVENT) and (ctrl_event != CTRL_BREAK_EVENT) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let ok = trust("GenerateConsoleCtrlEvent sends a validated console control signal") {
+        win_generate_console_ctrl_event(ctrl_event, process_group_id)
+    }
+    if ok == 0 {
+        return get_last_error()
+    }
+    ERROR_SUCCESS
+}
+
+fn read_parent_env_entries() -> Vec[ConPtyEnvVar] needs Alloc fails u32 {
+    let p = trust("GetEnvironmentStringsW returns a double-NUL UTF-16 environment block") {
+        win_get_environment_strings_w()
+    }
+    if CPtr.is_null(p) {
+        let ecode = get_last_error()
+        if ecode != ERROR_SUCCESS {
+            fail ecode
+        }
+        fail ERROR_OUTOFMEMORY
+    }
+    let addr = CPtr.to_addr(p)
+    let max_units: usize = 1_048_576usize
+    var units = Vec.[u16].new()
+    var ubuf = WideUnitBuf.{ ..zeroed }
+    let dst_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout ubuf.bytes))))
+    var at_entry_start = true
+    var off: usize = 0usize
+    loop {
+        if off >= max_units {
+            break
+        }
+        let src_addr = addr +% u64.from(off * 2usize)
+        if (src_addr < addr) or ((src_addr +% 1u64) < src_addr) {
+            break
+        }
+        trust("RtlMoveMemory copies one UTF-16 code unit from the live environment block into ubuf") {
+            win_rtl_move_memory(dst_ptr, CPtr.from_addr.[()](src_addr), 2usize)
+        }
+        let u = read_le_u16(Slice.as_view(ubuf.bytes), 0usize)
+        Vec.push(inout units, u)
+        if u == 0u16 {
+            if at_entry_start {
+                break
+            }
+            at_entry_start = true
+        } else {
+            at_entry_start = false
+        }
+        off = off + 1usize
+    }
+    let _ = trust("FreeEnvironmentStringsW releases the block returned by GetEnvironmentStringsW") {
+        win_free_environment_strings_w(p)
+    }
+    parse_windows_env_block(Vec.as_slice(units))
+}
+
+impl ConPtySpawnOptions {
+    // Creates default ConPTY spawn options targeting program with the inherited environment.
+    pub fn new(program: Str) -> Self needs Alloc {
+        Self.{
+            program: String.from_str(program),
+            args: Vec.[String].new(),
+            envs: Vec.[ConPtyEnvVar].new(),
+            clear_env: false,
+            work_dir: String.from_str(""),
+            creation_flags: 0u32,
+        }
+    }
+
+    // Appends one command-line argument to opts.
+    pub fn arg(inout opts: Self, a: Str) needs Alloc {
+        Vec.push(inout opts.args, String.from_str(a))
+    }
+
+    // Appends multiple command-line arguments to opts.
+    pub fn args(inout opts: Self, xs: view [Str]) needs Alloc {
+        let n = Slice.len(xs)
+        for i in 0usize..n {
+            Vec.push(inout opts.args, String.from_str(xs[i]))
+        }
+    }
+
+    // Adds or overrides environment variable key with val on top of the inherited or cleared environment.
+    pub fn env(inout opts: Self, key: Str, val: Str) needs Alloc {
+        Vec.push(inout opts.envs, ConPtyEnvVar.{ key: String.from_str(key), val: String.from_str(val) })
+    }
+
+    // Clears inherited environment variables so the child receives only explicit entries.
+    pub fn clear_env(inout opts: Self) {
+        opts.clear_env = true
+        Vec.clear(inout opts.envs)
+    }
+
+    // Sets the initial working directory for the spawned process.
+    pub fn work_dir(inout opts: Self, dir: Str) needs Alloc {
+        opts.work_dir = String.from_str(dir)
+    }
+
+    // Sets additional CreateProcessW creation flags merged with EXTENDED_STARTUPINFO_PRESENT.
+    pub fn creation_flags(inout opts: Self, flags: u32) {
+        opts.creation_flags = flags
+    }
+}
+
+impl ConPty {
+    // Opens a new ConPTY session with non-inheritable parent pipes and closes slave ends after handoff.
+    pub fn open(cols: u16, rows: u16) -> Self fails u32 {
+        Self.open_with_flags(cols, rows, 0u32)?
+    }
+
+    // Opens a new ConPTY session with explicit CreatePseudoConsole flags such as PSEUDOCONSOLE_INHERIT_CURSOR.
+    pub fn open_with_flags(cols: u16, rows: u16, flags: u32) -> Self fails u32 {
+        let _ = pack_coord(cols, rows)?
+        let (rc1, pty_in_read, in_write) = create_pipe(0u32)
+        if rc1 != ERROR_SUCCESS {
+            fail rc1
+        }
+        let (rc2, out_read, pty_out_write) = create_pipe(0u32)
+        if rc2 != ERROR_SUCCESS {
+            let _ = close_handle(pty_in_read)
+            let _ = close_handle(in_write)
+            fail rc2
+        }
+        let rc3 = set_handle_information(in_write, HANDLE_FLAG_INHERIT, 0u32)
+        if rc3 != ERROR_SUCCESS {
+            let _ = close_handle(pty_in_read)
+            let _ = close_handle(in_write)
+            let _ = close_handle(out_read)
+            let _ = close_handle(pty_out_write)
+            fail rc3
+        }
+        let rc4 = set_handle_information(out_read, HANDLE_FLAG_INHERIT, 0u32)
+        if rc4 != ERROR_SUCCESS {
+            let _ = close_handle(pty_in_read)
+            let _ = close_handle(in_write)
+            let _ = close_handle(out_read)
+            let _ = close_handle(pty_out_write)
+            fail rc4
+        }
+        let (rc5, hpc) = create_pseudo_console(cols, rows, pty_in_read, pty_out_write, flags)
+        let _ = close_handle(pty_in_read)
+        let _ = close_handle(pty_out_write)
+        if rc5 != ERROR_SUCCESS {
+            let _ = close_handle(in_write)
+            let _ = close_handle(out_read)
+            fail rc5
+        }
+        Self.{
+            hpc: hpc,
+            in_write: in_write,
+            out_read: out_read,
+            cols: cols,
+            rows: rows,
+        }
+    }
+
+    // Reports whether all ConPTY and parent pipe handles are valid.
+    pub fn is_open(in p: Self) -> bool {
+        is_valid_handle(p.hpc) and is_valid_handle(p.in_write) and is_valid_handle(p.out_read)
+    }
+
+    // Resizes the ConPTY console buffer to cols by rows within 1..=32767.
+    pub fn resize(inout p: Self, cols: u16, rows: u16) fails u32 {
+        let vrc = validate_conpty_resize(in p, cols, rows)
+        if vrc != ERROR_SUCCESS {
+            fail vrc
+        }
+        let rc = resize_pseudo_console(p.hpc, cols, rows)
+        if rc != ERROR_SUCCESS {
+            fail rc
+        }
+        p.cols = cols
+        p.rows = rows
+    }
+
+    // Reads terminal output bytes from the ConPTY pipe and treats ERROR_BROKEN_PIPE as EOF (0).
+    pub fn read(in p: Self, inout dst: view mut [u8]) -> usize fails u32 {
+        let vrc = validate_conpty_read(in p)
+        if vrc != ERROR_SUCCESS {
+            fail vrc
+        }
+        if Slice.len(dst) == 0usize {
+            return 0usize
+        }
+        let (rc, got) = read_file(p.out_read, inout dst)
+        if rc == ERROR_BROKEN_PIPE {
+            return 0usize
+        }
+        if rc != ERROR_SUCCESS {
+            fail rc
+        }
+        usize.from(got)
+    }
+
+    // Writes terminal input bytes to the ConPTY pipe and returns the byte count written.
+    pub fn write(in p: Self, src: view [u8]) -> usize fails u32 {
+        let vrc = validate_conpty_write(in p)
+        if vrc != ERROR_SUCCESS {
+            fail vrc
+        }
+        if Slice.len(src) == 0usize {
+            return 0usize
+        }
+        let (rc, written) = write_file(p.in_write, src)
+        if rc != ERROR_SUCCESS {
+            fail rc
+        }
+        usize.from(written)
+    }
+
+    // Writes all bytes of src to the ConPTY pipe, looping on partial writes.
+    pub fn write_all(in p: Self, src: view [u8]) fails u32 {
+        let vrc = validate_conpty_write(in p)
+        if vrc != ERROR_SUCCESS {
+            fail vrc
+        }
+        let total = Slice.len(src)
+        var off: usize = 0usize
+        loop {
+            if off >= total {
+                break
+            }
+            let nw = Self.write(in p, Slice.sub(src, off, total))?
+            if nw == 0usize {
+                fail ERROR_BROKEN_PIPE
+            }
+            off = off + nw
+        }
+    }
+
+    // Queries unread output bytes available on the ConPTY pipe without blocking.
+    pub fn peek_available(in p: Self) -> u32 fails u32 {
+        let vrc = validate_conpty_read(in p)
+        if vrc != ERROR_SUCCESS {
+            fail vrc
+        }
+        let (rc, avail) = peek_named_pipe_available(p.out_read)
+        if rc != ERROR_SUCCESS {
+            fail rc
+        }
+        avail
+    }
+
+    // Spawns a child process attached to this ConPTY via PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE.
+    // Closes the moved ConPTY on any failure path and always deletes the attribute list.
+    pub fn spawn(move p: Self, in opts: ConPtySpawnOptions) -> ConPtyChild needs Alloc fails u32 {
+        var pty = move p
+        if !Self.is_open(in pty) {
+            let _ = Self.close(inout pty)
+            fail ERROR_INVALID_HANDLE
+        }
+        var opt_err: u32 = ERROR_SUCCESS
+        let _ = (validate_conpty_spawn_options(in opts) catch |e| {
+            opt_err = e
+        })
+        if opt_err != ERROR_SUCCESS {
+            let _ = Self.close(inout pty)
+            fail opt_err
+        }
+        let cmd_u16 = build_windows_cmdline_owned(String.as_str(opts.program), in opts.args) catch |e| {
+            let _ = Self.close(inout pty)
+            fail e
+        }
+        var cmd_le = Vec.[u8].new()
+        let cmd_addr = write_aligned_wide_le(inout cmd_le, Vec.as_slice(cmd_u16)) catch |e| {
+            let _ = Self.close(inout pty)
+            fail e
+        }
+        let cmd_ptr = CPtr.from_addr_mut.[()](cmd_addr)
+
+        var env_le = Vec.[u8].new()
+        var env_ptr = CPtr.null.[()]()
+        var has_env_block = false
+        if opts.clear_env {
+            let env_u16 = build_windows_env_block(in opts.envs) catch |e| {
+                let _ = Self.close(inout pty)
+                fail e
+            }
+            let env_addr = write_aligned_wide_le(inout env_le, Vec.as_slice(env_u16)) catch |e| {
+                let _ = Self.close(inout pty)
+                fail e
+            }
+            env_ptr = CPtr.from_addr.[()](env_addr)
+            has_env_block = true
+        } else if Vec.len(opts.envs) > 0usize {
+            let parent_env = read_parent_env_entries() catch |e| {
+                let _ = Self.close(inout pty)
+                fail e
+            }
+            let merged_env = merge_windows_env_entries(in parent_env, in opts.envs)
+            let env_u16 = build_windows_env_block(in merged_env) catch |e| {
+                let _ = Self.close(inout pty)
+                fail e
+            }
+            let env_addr = write_aligned_wide_le(inout env_le, Vec.as_slice(env_u16)) catch |e| {
+                let _ = Self.close(inout pty)
+                fail e
+            }
+            env_ptr = CPtr.from_addr.[()](env_addr)
+            has_env_block = true
+        }
+
+        var cwd_le = Vec.[u8].new()
+        var cwd_ptr = CPtr.null.[()]()
+        if Slice.len(String.as_str(opts.work_dir)) > 0usize {
+            let cwd_u16 = utf8_to_wide_nul(String.as_str(opts.work_dir)) catch |e| {
+                let _ = Self.close(inout pty)
+                fail e
+            }
+            let cwd_addr = write_aligned_wide_le(inout cwd_le, Vec.as_slice(cwd_u16)) catch |e| {
+                let _ = Self.close(inout pty)
+                fail e
+            }
+            cwd_ptr = CPtr.from_addr.[()](cwd_addr)
+        }
+
+        var attr_size: usize = 0usize
+        let nul_mut = CPtr.null_mut.[()]()
+        let size_ok = trust("InitializeProcThreadAttributeList queries required byte size") {
+            win_initialize_proc_thread_attribute_list(nul_mut, 1u32, 0u32, inout attr_size)
+        }
+        if size_ok == 0 {
+            let qerr = get_last_error()
+            if (qerr != ERROR_INSUFFICIENT_BUFFER) or (attr_size == 0usize) {
+                let _ = Self.close(inout pty)
+                if qerr != ERROR_SUCCESS {
+                    fail qerr
+                }
+                fail ERROR_INSUFFICIENT_BUFFER
+            }
+        } else if attr_size == 0usize {
+            let _ = Self.close(inout pty)
+            fail ERROR_INSUFFICIENT_BUFFER
+        }
+        let max_attr: usize = 0xFFFF_FFFF_FFFF_FFF8usize
+        if attr_size > max_attr {
+            let _ = Self.close(inout pty)
+            fail ERROR_OUTOFMEMORY
+        }
+        var attr_buf = Vec.[u8].with_capacity(attr_size + 7usize)
+        Vec.resize(inout attr_buf, attr_size + 7usize, 0u8)
+        let attr_base = u64.trunc(Sys.mut_slice_ptr(Vec.as_mut_slice(inout attr_buf)))
+        let attr_aligned = align_up_addr(attr_base, 8u64)
+        let attr_ptr = CPtr.from_addr_mut.[()](attr_aligned)
+        let init_ok = trust("attr_ptr points to an 8-byte-aligned attr_size buffer for one attribute entry") {
+            win_initialize_proc_thread_attribute_list(attr_ptr, 1u32, 0u32, inout attr_size)
+        }
+        if init_ok == 0 {
+            let ecode = get_last_error()
+            let _ = Self.close(inout pty)
+            fail ecode
+        }
+        // PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE takes the HPCON handle value directly in lpValue.
+        let hpc_val = CPtr.from_addr_mut.[()](u64.trunc(pty.hpc))
+        let upd_ok = trust("UpdateProcThreadAttribute binds HPCON into the initialized attribute list") {
+            win_update_proc_thread_attribute(
+                attr_ptr,
+                0u32,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                hpc_val,
+                size_of.[HPCON](),
+                nul_mut,
+                nul_mut,
+            )
+        }
+        if upd_ok == 0 {
+            let ecode = get_last_error()
+            trust("DeleteProcThreadAttributeList releases the initialized attribute list") {
+                win_delete_proc_thread_attribute_list(attr_ptr)
+            }
+            let _ = Self.close(inout pty)
+            fail ecode
+        }
+        var si = StartupInfoExWBytes.{ ..zeroed }
+        var si_m = Slice.as_mut(inout si.bytes)
+        write_le_u32(inout si_m, 0usize, u32.trunc(size_of.[StartupInfoExW]()))
+        write_le_u64(inout si_m, 104usize, attr_aligned)
+        var pi = ProcessInfoBytes.{ ..zeroed }
+        let si_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout si.bytes))))
+        let pi_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout pi.bytes))))
+        var flags = opts.creation_flags | EXTENDED_STARTUPINFO_PRESENT
+        if has_env_block {
+            flags = flags | CREATE_UNICODE_ENVIRONMENT
+        }
+        let cp_ok = trust("CreateProcessW receives aligned wide buffers, STARTUPINFOEXW, and PROCESS_INFORMATION") {
+            win_create_process_w(
+                CPtr.null.[()](),
+                cmd_ptr,
+                nul_mut,
+                nul_mut,
+                0,
+                flags,
+                env_ptr,
+                cwd_ptr,
+                si_ptr,
+                pi_ptr,
+            )
+        }
+        let cp_err = if cp_ok == 0 { get_last_error() } else { ERROR_SUCCESS }
+        trust("DeleteProcThreadAttributeList releases the attribute list after CreateProcessW") {
+            win_delete_proc_thread_attribute_list(attr_ptr)
+        }
+        if cp_ok == 0 {
+            let _ = Self.close(inout pty)
+            fail cp_err
+        }
+        let pi_v = Slice.as_view(pi.bytes)
+        let h_process = usize.trunc(read_le_u64(pi_v, 0usize))
+        let h_thread = usize.trunc(read_le_u64(pi_v, 8usize))
+        let dw_pid = read_le_u32(pi_v, 16usize)
+        if is_valid_handle(h_thread) {
+            let _ = close_handle(h_thread)
+        }
+        ConPtyChild.{
+            pty: move pty,
+            process: h_process,
+            pid: dw_pid,
+            reaped: false,
+            exit_code: 0u32,
+        }
+    }
+
+    // Closes parent pipes before the pseudoconsole so conhost never blocks on a full output pipe.
+    pub fn close(inout p: Self) -> u32 {
+        var first_err: u32 = ERROR_SUCCESS
+        if is_valid_handle(p.out_read) {
+            let rc = close_handle(p.out_read)
+            p.out_read = 0usize
+            if (first_err == ERROR_SUCCESS) and (rc != ERROR_SUCCESS) {
+                first_err = rc
+            }
+        }
+        if is_valid_handle(p.in_write) {
+            let rc = close_handle(p.in_write)
+            p.in_write = 0usize
+            if (first_err == ERROR_SUCCESS) and (rc != ERROR_SUCCESS) {
+                first_err = rc
+            }
+        }
+        if is_valid_handle(p.hpc) {
+            close_pseudo_console(p.hpc)
+            p.hpc = 0usize
+        }
+        first_err
+    }
+}
+
+impl ConPtyChild {
+    // Reports whether the caller already collected the child exit status.
+    pub fn is_reaped(in c: Self) -> bool {
+        c.reaped
+    }
+
+    // Reports whether the child currently holds an open Win32 process handle.
+    pub fn has_process_handle(in c: Self) -> bool {
+        is_valid_handle(c.process)
+    }
+
+    // Reads terminal output bytes from the child ConPTY and treats ERROR_BROKEN_PIPE as EOF (0).
+    pub fn read(in c: Self, inout dst: view mut [u8]) -> usize fails u32 {
+        ConPty.read(in c.pty, inout dst)?
+    }
+
+    // Writes terminal input bytes to the child ConPTY.
+    pub fn write(in c: Self, src: view [u8]) -> usize fails u32 {
+        ConPty.write(in c.pty, src)?
+    }
+
+    // Writes all bytes of src to the child ConPTY.
+    pub fn write_all(in c: Self, src: view [u8]) fails u32 {
+        ConPty.write_all(in c.pty, src)?
+    }
+
+    // Queries unread output bytes available on the child ConPTY pipe without blocking.
+    pub fn peek_available(in c: Self) -> u32 fails u32 {
+        ConPty.peek_available(in c.pty)?
+    }
+
+    // Resizes the child ConPTY console buffer to cols by rows.
+    pub fn resize(inout c: Self, cols: u16, rows: u16) fails u32 {
+        ConPty.resize(inout c.pty, cols, rows)?
+    }
+
+    // Checks for child exit status without blocking.
+    pub fn try_wait(inout c: Self) -> Option[u32] fails u32 {
+        if c.reaped {
+            return Option.[u32].Some(c.exit_code)
+        }
+        let vrc = validate_conpty_child_wait(in c)
+        if vrc != ERROR_SUCCESS {
+            fail vrc
+        }
+        let (werr, wres) = wait_for_single_object(c.process, 0u32)
+        if werr != ERROR_SUCCESS {
+            fail werr
+        }
+        if wres == WAIT_TIMEOUT {
+            return Option.[u32].None
+        }
+        if wres != WAIT_OBJECT_0 {
+            fail ERROR_INVALID_HANDLE
+        }
+        let (eerr, code) = get_exit_code_process(c.process)
+        if eerr != ERROR_SUCCESS {
+            fail eerr
+        }
+        c.exit_code = code
+        c.reaped = true
+        let _ = close_handle(c.process)
+        c.process = 0usize
+        Option.[u32].Some(code)
+    }
+
+    // Blocks until the child process exits and returns its exit code.
+    pub fn wait(inout c: Self) -> u32 fails u32 {
+        if c.reaped {
+            return c.exit_code
+        }
+        let vrc = validate_conpty_child_wait(in c)
+        if vrc != ERROR_SUCCESS {
+            fail vrc
+        }
+        let (werr, wres) = wait_for_single_object(c.process, INFINITE)
+        if werr != ERROR_SUCCESS {
+            fail werr
+        }
+        if wres != WAIT_OBJECT_0 {
+            fail ERROR_INVALID_HANDLE
+        }
+        let (eerr, code) = get_exit_code_process(c.process)
+        if eerr != ERROR_SUCCESS {
+            fail eerr
+        }
+        c.exit_code = code
+        c.reaped = true
+        let _ = close_handle(c.process)
+        c.process = 0usize
+        code
+    }
+
+    // Terminates the child process when still unreaped.
+    pub fn terminate(in c: Self, exit_code: u32) fails u32 {
+        let vrc = validate_conpty_child_terminate(in c)
+        if vrc != ERROR_SUCCESS {
+            fail vrc
+        }
+        let rc = terminate_process(c.process, exit_code)
+        if rc != ERROR_SUCCESS {
+            fail rc
+        }
+    }
+
+    // Writes ETX (0x03) to the ConPTY input pipe so conhost delivers CTRL_C_EVENT to the foreground group.
+    pub fn send_ctrl_c(in c: Self) fails u32 {
+        let vrc = validate_conpty_child_ctrl_c(in c)
+        if vrc != ERROR_SUCCESS {
+            fail vrc
+        }
+        let etx: [u8; 1] = [0x03u8]
+        ConPty.write_all(in c.pty, Slice.as_view(etx))?
+    }
+
+    // Closes the ConPTY and child process handle idempotently and clears the process identifier.
+    pub fn close(inout c: Self) -> u32 {
+        let pty_rc = ConPty.close(inout c.pty)
+        var proc_rc: u32 = ERROR_SUCCESS
+        if is_valid_handle(c.process) {
+            proc_rc = close_handle(c.process)
+            c.process = 0usize
+        }
+        c.pid = 0u32
+        if pty_rc != ERROR_SUCCESS {
+            return pty_rc
+        }
+        proc_rc
+    }
+}
+
 test "windows win64 struct layouts and constants match specification" {
     // Verify exact byte sizes, alignments, and field offsets for Win64 ABI structs.
     assert(size_of.[Overlapped]() == 32usize)
@@ -1255,6 +2625,26 @@ test "windows win64 struct layouts and constants match specification" {
     assert(offset_of.[ProcessInformation, dw_process_id]() == 16usize)
     assert(offset_of.[ProcessInformation, dw_thread_id]() == 20usize)
 
+    assert(size_of.[StartupInfoW]() == 104usize)
+    assert(align_of.[StartupInfoW]() == 8usize)
+    assert(offset_of.[StartupInfoW, cb]() == 0usize)
+    assert(offset_of.[StartupInfoW, lp_reserved]() == 8usize)
+    assert(offset_of.[StartupInfoW, lp_desktop]() == 16usize)
+    assert(offset_of.[StartupInfoW, lp_title]() == 24usize)
+    assert(offset_of.[StartupInfoW, dw_x]() == 32usize)
+    assert(offset_of.[StartupInfoW, dw_flags]() == 60usize)
+    assert(offset_of.[StartupInfoW, w_show_window]() == 64usize)
+    assert(offset_of.[StartupInfoW, cb_reserved2]() == 66usize)
+    assert(offset_of.[StartupInfoW, lp_reserved2]() == 72usize)
+    assert(offset_of.[StartupInfoW, h_std_input]() == 80usize)
+    assert(offset_of.[StartupInfoW, h_std_output]() == 88usize)
+    assert(offset_of.[StartupInfoW, h_std_error]() == 96usize)
+
+    assert(size_of.[StartupInfoExW]() == 112usize)
+    assert(align_of.[StartupInfoExW]() == 8usize)
+    assert(offset_of.[StartupInfoExW, startup_info]() == 0usize)
+    assert(offset_of.[StartupInfoExW, lp_attribute_list]() == 104usize)
+
     // Verify Win32 and Winsock2 constants.
     assert(INVALID_HANDLE_VALUE == 0xFFFF_FFFF_FFFF_FFFFusize)
     assert(INVALID_SOCKET == 0xFFFF_FFFF_FFFF_FFFFusize)
@@ -1297,6 +2687,20 @@ test "windows win64 struct layouts and constants match specification" {
     assert(ENABLE_LINE_INPUT == 0x0002u32)
     assert(ENABLE_ECHO_INPUT == 0x0004u32)
     assert(ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0x0004u32)
+    assert(PSEUDOCONSOLE_INHERIT_CURSOR == 1u32)
+    assert(PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE == 0x0002_0016usize)
+    assert(EXTENDED_STARTUPINFO_PRESENT == 0x0008_0000u32)
+    assert(CREATE_UNICODE_ENVIRONMENT == 0x0000_0400u32)
+    assert(CREATE_NEW_PROCESS_GROUP == 0x0000_0200u32)
+    assert(STARTF_USESTDHANDLES == 0x0000_0100u32)
+    assert(HANDLE_FLAG_INHERIT == 0x0000_0001u32)
+    assert(WAIT_OBJECT_0 == 0x0000_0000u32)
+    assert(WAIT_TIMEOUT == 0x0000_0102u32)
+    assert(WAIT_FAILED == 0xFFFF_FFFFu32)
+    assert(INFINITE == 0xFFFF_FFFFu32)
+    assert(STILL_ACTIVE == 259u32)
+    assert(CTRL_C_EVENT == 0u32)
+    assert(CTRL_BREAK_EVENT == 1u32)
     assert(AF_INET == 2)
     assert(AF_INET6 == 23)
 }
@@ -1416,4 +2820,447 @@ test "windows utf16 wide strings sockaddr_in helpers and pure guards work withou
     assert(validate_wsa_poll_args(0usize, 0u32) == 0)
     assert(validate_wsa_poll_args(16usize, 1u32) == 0)
     assert(validate_wsa_poll_args(15usize, 1u32) == -WSAEINVAL)
+}
+
+test "windows conpty coord packing cmdline quoting env blocks and lifecycle guards" {
+    // Verify pack_coord and unpack_coord bounds and Win64 register layout.
+    let c1 = pack_coord(1u16, 1u16) catch |_| {
+        assert(false)
+        0u32
+    }
+    assert(c1 == 0x0001_0001u32)
+    let c80 = pack_coord(80u16, 24u16) catch |_| {
+        assert(false)
+        0u32
+    }
+    assert(c80 == 0x0018_0050u32)
+    let u80 = unpack_coord(c80)
+    assert((u80.x == 80i16) and (u80.y == 24i16))
+    let cmax = pack_coord(32767u16, 32767u16) catch |_| {
+        assert(false)
+        0u32
+    }
+    assert(cmax == 0x7FFF_7FFFu32)
+    let umax = unpack_coord(cmax)
+    assert((umax.x == 32767i16) and (umax.y == 32767i16))
+
+    let bad_cols: [u16; 6] = [0u16, 80u16, 0u16, 32768u16, 80u16, 65535u16]
+    let bad_rows: [u16; 6] = [24u16, 0u16, 0u16, 24u16, 32768u16, 65535u16]
+    for i in 0usize..6usize {
+        var saw_err = false
+        let _ = pack_coord(bad_cols[i], bad_rows[i]) catch |e| {
+            assert(e == ERROR_INVALID_PARAMETER)
+            saw_err = true
+            0u32
+        }
+        assert(saw_err)
+    }
+
+    // Verify HRESULT to Win32 error conversion.
+    assert(hresult_to_win32(0) == ERROR_SUCCESS)
+    assert(hresult_to_win32(1) == ERROR_SUCCESS)
+    assert(hresult_to_win32(bitcast.[i32](0x8007_0057u32)) == ERROR_INVALID_PARAMETER)
+    assert(hresult_to_win32(bitcast.[i32](0x8007_000Eu32)) == ERROR_OUTOFMEMORY)
+    assert(hresult_to_win32(bitcast.[i32](0x8007_006Du32)) == ERROR_BROKEN_PIPE)
+    assert(hresult_to_win32(bitcast.[i32](0x8007_0000u32)) == 0x8007_0000u32)
+    assert(hresult_to_win32(bitcast.[i32](0xC007_0057u32)) == 0xC007_0057u32)
+    assert(hresult_to_win32(bitcast.[i32](0x8000_4005u32)) == 0x8000_4005u32)
+
+    // Verify address alignment helper for 2-byte wide strings and 8-byte attribute lists.
+    assert(align_up_addr(0x1000u64, 2u64) == 0x1000u64)
+    assert(align_up_addr(0x1001u64, 2u64) == 0x1002u64)
+    assert(align_up_addr(0x1000u64, 8u64) == 0x1000u64)
+    assert(align_up_addr(0x1001u64, 8u64) == 0x1008u64)
+    assert(align_up_addr(0x1007u64, 8u64) == 0x1008u64)
+
+    // Verify CommandLineToArgvW argument quoting edge cases.
+    let q_plain = quote_windows_arg("C:\\Windows\\System32\\cmd.exe") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(q_plain) == "C:\\Windows\\System32\\cmd.exe")
+
+    let q_empty = quote_windows_arg("") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(q_empty) == "\"\"")
+
+    let q_space = quote_windows_arg("hello world") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(q_space) == "\"hello world\"")
+
+    let q_tab = quote_windows_arg("a\tb") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(q_tab) == "\"a\tb\"")
+
+    let q_trail = quote_windows_arg("foo\\") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(q_trail) == "\"foo\\\\\"")
+
+    let q_trail_space = quote_windows_arg("a b\\\\") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(q_trail_space) == "\"a b\\\\\\\\\"")
+
+    let q_bs_quote = quote_windows_arg("a\\\"b") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(q_bs_quote) == "\"a\\\\\\\"b\"")
+
+    let q_bs2_quote = quote_windows_arg("a\\\\\"b") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(q_bs2_quote) == "\"a\\\\\\\\\\\"b\"")
+
+    let q_bare_quote = quote_windows_arg("a\"b") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(q_bare_quote) == "\"a\\\"b\"")
+
+    let q_only_quote = quote_windows_arg("\"") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(q_only_quote) == "\"\\\"\"")
+
+    let q_only_bs = quote_windows_arg("\\") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(q_only_bs) == "\"\\\\\"")
+
+    let q_quote_and_trail = quote_windows_arg("a\\\"b\\") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(q_quote_and_trail) == "\"a\\\\\\\"b\\\\\"")
+
+    // Verify full UTF-16 code-unit command-line construction with spaces, empty arg, quotes, and surrogate pairs.
+    let emoji_bytes: [u8; 8] = [0x68u8, 0x69u8, 0x20u8, 0xE2u8, 0x82u8, 0xACu8, 0xF0u8, 0x9Fu8]
+    var uni_arg = Vec.[u8].new()
+    Vec.extend_from_slice(inout uni_arg, Slice.as_view(emoji_bytes))
+    Vec.push(inout uni_arg, 0x98u8)
+    Vec.push(inout uni_arg, 0x80u8)
+    let cmd_args: [Str; 5] = ["", "a b", "foo\\", "a\\\"b", Vec.as_slice(uni_arg)]
+    let cmd_u16 = build_windows_cmdline("C:\\Program Files\\app.exe", Slice.as_view(cmd_args)) catch |_| {
+        assert(false)
+        Vec.[u16].new()
+    }
+    assert(Vec.len(cmd_u16) > 0usize)
+    assert(cmd_u16[Vec.len(cmd_u16) - 1usize] == 0u16)
+    // Verify that U+1F600 encodes as surrogate pair (0xD83D, 0xDE00) before closing quote and NUL.
+    let clen = Vec.len(cmd_u16)
+    assert(cmd_u16[clen - 4usize] == 0xD83Du16)
+    assert(cmd_u16[clen - 3usize] == 0xDE00u16)
+    assert(cmd_u16[clen - 2usize] == 0x0022u16)
+    assert(cmd_u16[clen - 1usize] == 0u16)
+    let cmd_rt = wide_to_utf8(Vec.as_slice(cmd_u16)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    var expect_cmd = String.from_str("\"C:\\Program Files\\app.exe\" \"\" \"a b\" \"foo\\\\\" \"a\\\\\\\"b\" \"")
+    String.push_str(inout expect_cmd, Vec.as_slice(uni_arg))
+    String.push_str(inout expect_cmd, "\"")
+    assert(String.as_str(cmd_rt) == String.as_str(expect_cmd))
+
+    // Verify command-line construction with zero arguments and rejection of invalid program or NUL bytes.
+    let no_args_arr: [Str; 1] = ["x"]
+    let empty_args = Slice.sub(Slice.as_view(no_args_arr), 0usize, 0usize)
+    let cmd_only_prog = build_windows_cmdline("cmd.exe", empty_args) catch |_| {
+        assert(false)
+        Vec.[u16].new()
+    }
+    assert(Vec.len(cmd_only_prog) == 8usize)
+    assert(cmd_only_prog[7usize] == 0u16)
+    let cmd_only_rt = wide_to_utf8(Vec.as_slice(cmd_only_prog)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(cmd_only_rt) == "cmd.exe")
+
+    var saw_empty_prog = false
+    let _ = build_windows_cmdline("", empty_args) catch |e| {
+        assert(e == ERROR_INVALID_PARAMETER)
+        saw_empty_prog = true
+        Vec.[u16].new()
+    }
+    assert(saw_empty_prog)
+
+    var saw_quote_prog = false
+    let _ = build_windows_cmdline("bad\"prog.exe", empty_args) catch |e| {
+        assert(e == ERROR_INVALID_PARAMETER)
+        saw_quote_prog = true
+        Vec.[u16].new()
+    }
+    assert(saw_quote_prog)
+
+    var nul_arg_buf = Vec.[u8].new()
+    Vec.push(inout nul_arg_buf, 'x')
+    Vec.push(inout nul_arg_buf, 0u8)
+    Vec.push(inout nul_arg_buf, 'y')
+    let bad_args: [Str; 1] = [Vec.as_slice(nul_arg_buf)]
+    var saw_nul_arg = false
+    let _ = build_windows_cmdline("cmd.exe", Slice.as_view(bad_args)) catch |e| {
+        assert(e == ERROR_INVALID_PARAMETER)
+        saw_nul_arg = true
+        Vec.[u16].new()
+    }
+    assert(saw_nul_arg)
+
+    // Verify that an empty Windows Unicode environment block ends with two NUL units.
+    let empty_envs = Vec.[ConPtyEnvVar].new()
+    let empty_block = build_windows_env_block(in empty_envs) catch |_| {
+        assert(false)
+        Vec.[u16].new()
+    }
+    assert(Vec.len(empty_block) == 2usize)
+    assert((empty_block[0usize] == 0u16) and (empty_block[1usize] == 0u16))
+
+    // Verify BMP case-insensitive sorting (where 'B' < '_' and ä/Ä, ü/Ü fold to uppercase), duplicate override, and double-NUL end.
+    let lower_a_uml: [u8; 2] = [0xC3u8, 0xA4u8]
+    let upper_a_uml: [u8; 2] = [0xC3u8, 0x84u8]
+    let lower_u_uml: [u8; 2] = [0xC3u8, 0xBCu8]
+    let upper_u_uml: [u8; 2] = [0xC3u8, 0x9Cu8]
+    var envs = Vec.[ConPtyEnvVar].new()
+    Vec.push(inout envs, ConPtyEnvVar.{ key: String.from_str("z_key"), val: String.from_str("last") })
+    Vec.push(inout envs, ConPtyEnvVar.{ key: String.from_str("Path"), val: String.from_str("old") })
+    Vec.push(inout envs, ConPtyEnvVar.{ key: String.from_str("FOO_BAR"), val: String.from_str("under") })
+    Vec.push(inout envs, ConPtyEnvVar.{ key: String.from_str("foobar"), val: String.from_str("letter") })
+    Vec.push(inout envs, ConPtyEnvVar.{ key: String.from_str("Alpha"), val: String.from_str("first") })
+    Vec.push(inout envs, ConPtyEnvVar.{ key: String.from_str("PATH"), val: String.from_str("C:\\Bin") })
+    Vec.push(inout envs, ConPtyEnvVar.{ key: String.from_str("UNI"), val: String.from_str(Vec.as_slice(uni_arg)) })
+    Vec.push(inout envs, ConPtyEnvVar.{ key: String.from_str(Slice.as_view(lower_u_uml)), val: String.from_str("u_old") })
+    Vec.push(inout envs, ConPtyEnvVar.{ key: String.from_str(Slice.as_view(upper_a_uml)), val: String.from_str("a_old") })
+    Vec.push(inout envs, ConPtyEnvVar.{ key: String.from_str(Slice.as_view(lower_a_uml)), val: String.from_str("a_new") })
+    Vec.push(inout envs, ConPtyEnvVar.{ key: String.from_str(Slice.as_view(upper_u_uml)), val: String.from_str("u_new") })
+    let block = build_windows_env_block(in envs) catch |_| {
+        assert(false)
+        Vec.[u16].new()
+    }
+    let blen = Vec.len(block)
+    assert(blen >= 2usize)
+    assert((block[blen - 2usize] == 0u16) and (block[blen - 1usize] == 0u16))
+
+    // Parse entries out of the double-NUL UTF-16 code-unit block and verify exact sorted order.
+    let parsed_entries = parse_windows_env_block(Vec.as_slice(block))
+    assert(Vec.len(parsed_entries) == 8usize)
+    assert((String.as_str(parsed_entries[0usize].key) == "Alpha") and (String.as_str(parsed_entries[0usize].val) == "first"))
+    assert((String.as_str(parsed_entries[1usize].key) == "foobar") and (String.as_str(parsed_entries[1usize].val) == "letter"))
+    assert((String.as_str(parsed_entries[2usize].key) == "FOO_BAR") and (String.as_str(parsed_entries[2usize].val) == "under"))
+    assert((String.as_str(parsed_entries[3usize].key) == "PATH") and (String.as_str(parsed_entries[3usize].val) == "C:\\Bin"))
+    assert((String.as_str(parsed_entries[4usize].key) == "UNI") and (String.as_str(parsed_entries[4usize].val) == Vec.as_slice(uni_arg)))
+    assert((String.as_str(parsed_entries[5usize].key) == "z_key") and (String.as_str(parsed_entries[5usize].val) == "last"))
+    assert((String.as_str(parsed_entries[6usize].key) == Slice.as_view(lower_a_uml)) and (String.as_str(parsed_entries[6usize].val) == "a_new"))
+    assert((String.as_str(parsed_entries[7usize].key) == Slice.as_view(upper_u_uml)) and (String.as_str(parsed_entries[7usize].val) == "u_new"))
+
+    // Verify parse_windows_env_block skips hidden '=C:' pseudo-variables and merges inherited env with overrides.
+    let raw_parent_u16: [u16; 29] = [
+        0x003Du16, 0x0043u16, 0x003Au16, 0x003Du16, 0x0043u16, 0x003Au16, 0x005Cu16, 0u16,
+        0x0050u16, 0x0061u16, 0x0074u16, 0x0068u16, 0x003Du16, 0x0043u16, 0x003Au16, 0u16,
+        0x004Bu16, 0x0045u16, 0x0045u16, 0x0050u16, 0x003Du16, 0x0031u16, 0x003Du16, 0x0032u16, 0u16,
+        0u16, 0x0058u16, 0x003Du16, 0x0039u16,
+    ]
+    let parent_parsed = parse_windows_env_block(Slice.as_view(raw_parent_u16))
+    assert(Vec.len(parent_parsed) == 2usize)
+    assert((String.as_str(parent_parsed[0usize].key) == "Path") and (String.as_str(parent_parsed[0usize].val) == "C:"))
+    assert((String.as_str(parent_parsed[1usize].key) == "KEEP") and (String.as_str(parent_parsed[1usize].val) == "1=2"))
+    let empty_parsed = parse_windows_env_block(Vec.as_slice(empty_block))
+    assert(Vec.len(empty_parsed) == 0usize)
+
+    var env_overrides = Vec.[ConPtyEnvVar].new()
+    Vec.push(inout env_overrides, ConPtyEnvVar.{ key: String.from_str("PATH"), val: String.from_str("D:\\Tools") })
+    Vec.push(inout env_overrides, ConPtyEnvVar.{ key: String.from_str("TERM"), val: String.from_str("xterm-256color") })
+    let merged_env = merge_windows_env_entries(in parent_parsed, in env_overrides)
+    let merged_block = build_windows_env_block(in merged_env) catch |_| {
+        assert(false)
+        Vec.[u16].new()
+    }
+    let merged_parsed = parse_windows_env_block(Vec.as_slice(merged_block))
+    assert(Vec.len(merged_parsed) == 3usize)
+    assert((String.as_str(merged_parsed[0usize].key) == "KEEP") and (String.as_str(merged_parsed[0usize].val) == "1=2"))
+    assert((String.as_str(merged_parsed[1usize].key) == "PATH") and (String.as_str(merged_parsed[1usize].val) == "D:\\Tools"))
+    assert((String.as_str(merged_parsed[2usize].key) == "TERM") and (String.as_str(merged_parsed[2usize].val) == "xterm-256color"))
+
+    // Verify environment block validation rejects empty keys, '=' in keys, and NUL bytes.
+    var bad_empty_key = Vec.[ConPtyEnvVar].new()
+    Vec.push(inout bad_empty_key, ConPtyEnvVar.{ key: String.from_str(""), val: String.from_str("v") })
+    var saw_empty_key = false
+    let _ = build_windows_env_block(in bad_empty_key) catch |e| {
+        assert(e == ERROR_INVALID_PARAMETER)
+        saw_empty_key = true
+        Vec.[u16].new()
+    }
+    assert(saw_empty_key)
+
+    var bad_eq_key = Vec.[ConPtyEnvVar].new()
+    Vec.push(inout bad_eq_key, ConPtyEnvVar.{ key: String.from_str("A=B"), val: String.from_str("v") })
+    var saw_eq_key = false
+    let _ = build_windows_env_block(in bad_eq_key) catch |e| {
+        assert(e == ERROR_INVALID_PARAMETER)
+        saw_eq_key = true
+        Vec.[u16].new()
+    }
+    assert(saw_eq_key)
+
+    var bad_nul_env = Vec.[ConPtyEnvVar].new()
+    Vec.push(inout bad_nul_env, ConPtyEnvVar.{ key: String.from_str("KEY"), val: String.from_str(Vec.as_slice(nul_arg_buf)) })
+    var saw_nul_env = false
+    let _ = build_windows_env_block(in bad_nul_env) catch |e| {
+        assert(e == ERROR_INVALID_PARAMETER)
+        saw_nul_env = true
+        Vec.[u16].new()
+    }
+    assert(saw_nul_env)
+
+    var bad_nul_key = Vec.[ConPtyEnvVar].new()
+    Vec.push(inout bad_nul_key, ConPtyEnvVar.{ key: String.from_str(Vec.as_slice(nul_arg_buf)), val: String.from_str("v") })
+    var saw_nul_key = false
+    let _ = build_windows_env_block(in bad_nul_key) catch |e| {
+        assert(e == ERROR_INVALID_PARAMETER)
+        saw_nul_key = true
+        Vec.[u16].new()
+    }
+    assert(saw_nul_key)
+
+    // Verify ConPtySpawnOptions builder and validation guards.
+    var opts = ConPtySpawnOptions.new("cmd.exe")
+    ConPtySpawnOptions.arg(inout opts, "/C")
+    let more_args: [Str; 2] = ["echo", "ok"]
+    ConPtySpawnOptions.args(inout opts, Slice.as_view(more_args))
+    ConPtySpawnOptions.env(inout opts, "TERM", "xterm-256color")
+    ConPtySpawnOptions.work_dir(inout opts, "C:\\Windows")
+    ConPtySpawnOptions.creation_flags(inout opts, CREATE_NEW_PROCESS_GROUP)
+    assert(!opts.clear_env)
+    assert(Vec.len(opts.envs) == 1usize)
+    assert(Vec.len(opts.args) == 3usize)
+    assert(opts.creation_flags == CREATE_NEW_PROCESS_GROUP)
+    var valid_err: u32 = ERROR_SUCCESS
+    let _ = (validate_conpty_spawn_options(in opts) catch |e| {
+        valid_err = e
+    })
+    assert(valid_err == ERROR_SUCCESS)
+    ConPtySpawnOptions.clear_env(inout opts)
+    assert(opts.clear_env and (Vec.len(opts.envs) == 0usize))
+
+    let empty_opts = ConPtySpawnOptions.new("")
+    var empty_opt_err: u32 = ERROR_SUCCESS
+    let _ = (validate_conpty_spawn_options(in empty_opts) catch |e| {
+        empty_opt_err = e
+    })
+    assert(empty_opt_err == ERROR_INVALID_PARAMETER)
+
+    let quote_opts = ConPtySpawnOptions.new("bad\"cmd.exe")
+    var quote_opt_err: u32 = ERROR_SUCCESS
+    let _ = (validate_conpty_spawn_options(in quote_opts) catch |e| {
+        quote_opt_err = e
+    })
+    assert(quote_opt_err == ERROR_INVALID_PARAMETER)
+
+    var bad_arg_opts = ConPtySpawnOptions.new("cmd.exe")
+    ConPtySpawnOptions.arg(inout bad_arg_opts, Vec.as_slice(nul_arg_buf))
+    var bad_arg_err: u32 = ERROR_SUCCESS
+    let _ = (validate_conpty_spawn_options(in bad_arg_opts) catch |e| {
+        bad_arg_err = e
+    })
+    assert(bad_arg_err == ERROR_INVALID_PARAMETER)
+
+    var bad_cwd_opts = ConPtySpawnOptions.new("cmd.exe")
+    ConPtySpawnOptions.work_dir(inout bad_cwd_opts, Vec.as_slice(nul_arg_buf))
+    var bad_cwd_err: u32 = ERROR_SUCCESS
+    let _ = (validate_conpty_spawn_options(in bad_cwd_opts) catch |e| {
+        bad_cwd_err = e
+    })
+    assert(bad_cwd_err == ERROR_INVALID_PARAMETER)
+
+    var bad_env_opts = ConPtySpawnOptions.new("cmd.exe")
+    ConPtySpawnOptions.env(inout bad_env_opts, "BAD=KEY", "v")
+    var bad_env_err: u32 = ERROR_SUCCESS
+    let _ = (validate_conpty_spawn_options(in bad_env_opts) catch |e| {
+        bad_env_err = e
+    })
+    assert(bad_env_err == ERROR_INVALID_PARAMETER)
+
+    // Verify move-only ConPty and ConPtyChild closed, reaped, and stale-PID guards without Win32 externs.
+    let closed_pty = ConPty.{ hpc: 0usize, in_write: 0usize, out_read: 0usize, cols: 80u16, rows: 24u16 }
+    assert(!ConPty.is_open(in closed_pty))
+    assert(validate_conpty_resize(in closed_pty, 80u16, 24u16) == ERROR_INVALID_HANDLE)
+    assert(validate_conpty_read(in closed_pty) == ERROR_INVALID_HANDLE)
+    assert(validate_conpty_write(in closed_pty) == ERROR_INVALID_HANDLE)
+
+    let open_pty = ConPty.{ hpc: 0x10usize, in_write: 0x20usize, out_read: 0x30usize, cols: 80u16, rows: 24u16 }
+    assert(ConPty.is_open(in open_pty))
+    assert(validate_conpty_resize(in open_pty, 120u16, 40u16) == ERROR_SUCCESS)
+    assert(validate_conpty_resize(in open_pty, 0u16, 40u16) == ERROR_INVALID_PARAMETER)
+    assert(validate_conpty_resize(in open_pty, 40000u16, 40u16) == ERROR_INVALID_PARAMETER)
+    assert(validate_conpty_read(in open_pty) == ERROR_SUCCESS)
+    assert(validate_conpty_write(in open_pty) == ERROR_SUCCESS)
+
+    let live_child = ConPtyChild.{
+        pty: move open_pty,
+        process: 0x40usize,
+        pid: 4242u32,
+        reaped: false,
+        exit_code: 0u32,
+    }
+    assert(!ConPtyChild.is_reaped(in live_child))
+    assert(ConPtyChild.has_process_handle(in live_child))
+    assert(validate_conpty_child_terminate(in live_child) == ERROR_SUCCESS)
+    assert(validate_conpty_child_wait(in live_child) == ERROR_SUCCESS)
+    assert(validate_conpty_child_ctrl_c(in live_child) == ERROR_SUCCESS)
+
+    let reaped_child = ConPtyChild.{
+        pty: ConPty.{ hpc: 0x10usize, in_write: 0x20usize, out_read: 0x30usize, cols: 80u16, rows: 24u16 },
+        process: 0x40usize,
+        pid: 4242u32,
+        reaped: true,
+        exit_code: 7u32,
+    }
+    assert(ConPtyChild.is_reaped(in reaped_child))
+    assert(validate_conpty_child_terminate(in reaped_child) == ERROR_INVALID_HANDLE)
+    assert(validate_conpty_child_ctrl_c(in reaped_child) == ERROR_INVALID_HANDLE)
+    assert(validate_conpty_child_wait(in reaped_child) == ERROR_SUCCESS)
+
+    let stale_pid_child = ConPtyChild.{
+        pty: ConPty.{ hpc: 0x10usize, in_write: 0x20usize, out_read: 0x30usize, cols: 80u16, rows: 24u16 },
+        process: 0usize,
+        pid: 4242u32,
+        reaped: false,
+        exit_code: 0u32,
+    }
+    assert(!ConPtyChild.has_process_handle(in stale_pid_child))
+    assert(validate_conpty_child_terminate(in stale_pid_child) == ERROR_INVALID_HANDLE)
+    assert(validate_conpty_child_ctrl_c(in stale_pid_child) == ERROR_INVALID_HANDLE)
+    assert(validate_conpty_child_wait(in stale_pid_child) == ERROR_INVALID_HANDLE)
+
+    let closed_pipe_child = ConPtyChild.{
+        pty: move closed_pty,
+        process: 0x40usize,
+        pid: 4242u32,
+        reaped: false,
+        exit_code: 0u32,
+    }
+    assert(validate_conpty_child_ctrl_c(in closed_pipe_child) == ERROR_INVALID_HANDLE)
+
+    let invalid_child = ConPtyChild.{
+        pty: ConPty.{ hpc: 0usize, in_write: 0usize, out_read: 0usize, cols: 80u16, rows: 24u16 },
+        process: INVALID_HANDLE_VALUE,
+        pid: 0u32,
+        reaped: false,
+        exit_code: 0u32,
+    }
+    assert(!ConPtyChild.has_process_handle(in invalid_child))
+    assert(validate_conpty_child_terminate(in invalid_child) == ERROR_INVALID_HANDLE)
+    assert(validate_conpty_child_ctrl_c(in invalid_child) == ERROR_INVALID_HANDLE)
+    assert(validate_conpty_child_wait(in invalid_child) == ERROR_INVALID_HANDLE)
 }
