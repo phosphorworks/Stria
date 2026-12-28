@@ -3,6 +3,7 @@
 
 module std/sys/timer_heap
 
+import std/collections/binary_heap as binary_heap
 import std/collections/u64_set as u64_set
 
 pub type TimerId = u64
@@ -19,135 +20,52 @@ pub struct TimerEntry {
 
 // Min-heap deadline scheduler with monotonic timer identifiers and lazy cancellation.
 pub struct TimerHeap {
-    entries: Vec[TimerEntry],
+    entries: binary_heap.BinaryHeap[TimerEntry],
     live: u64_set.U64Set,
     next_id: TimerId,
 }
 
-// Orders earlier deadlines first, breaking ties by smaller monotonic TimerId.
-fn comes_before(a: TimerEntry, b: TimerEntry) -> bool {
+// Max-heap comparator that orders earlier deadlines (and smaller monotonic TimerId) to the top.
+fn cmp_timer_min(in a: TimerEntry, in b: TimerEntry) -> i32 {
     if a.deadline_ns != b.deadline_ns {
-        return a.deadline_ns < b.deadline_ns
+        return if a.deadline_ns < b.deadline_ns { 1 } else { -1 }
     }
-    a.id < b.id
-}
-
-fn sift_up(inout entries: Vec[TimerEntry], start: usize) {
-    let val = entries[start]
-    var idx = start
-    loop {
-        if idx == 0usize {
-            break
-        }
-        let parent = (idx - 1usize) / 2usize
-        if comes_before(val, entries[parent]) {
-            entries[idx] = entries[parent]
-            idx = parent
-        } else {
-            break
-        }
+    if a.id < b.id {
+        1
+    } else if a.id > b.id {
+        -1
+    } else {
+        0
     }
-    entries[idx] = val
-}
-
-fn sift_down(inout entries: Vec[TimerEntry], start: usize) {
-    let n = Vec.len(entries)
-    if start >= n {
-        return
-    }
-    let val = entries[start]
-    let half = n / 2usize
-    var idx = start
-    loop {
-        if idx >= half {
-            break
-        }
-        let left = (idx * 2usize) + 1usize
-        var best = left
-        let right = left + 1usize
-        if (right < n) and comes_before(entries[right], entries[left]) {
-            best = right
-        }
-        if comes_before(entries[best], val) {
-            entries[idx] = entries[best]
-            idx = best
-        } else {
-            break
-        }
-    }
-    entries[idx] = val
-}
-
-fn heap_pop(inout entries: Vec[TimerEntry]) -> Option[TimerEntry] {
-    let n = Vec.len(entries)
-    if n == 0usize {
-        return Option.[TimerEntry].None
-    }
-    let top = entries[0usize]
-    match Vec.pop(inout entries) {
-        .Some(last) => {
-            if !Vec.is_empty(entries) {
-                entries[0usize] = last
-                sift_down(inout entries, 0usize)
-            }
-        }
-        .None => {},
-    }
-    Option.[TimerEntry].Some(top)
 }
 
 fn prune_canceled_top(inout h: TimerHeap) {
     loop {
-        if Vec.is_empty(h.entries) {
-            break
+        match binary_heap.BinaryHeap.peek(in h.entries) {
+            .Some(top) => {
+                if u64_set.U64Set.contains(in h.live, top.id) {
+                    break
+                }
+                let _ = binary_heap.BinaryHeap.pop_by(inout h.entries, cmp_timer_min)
+            },
+            .None => { break },
         }
-        let top = h.entries[0usize]
-        if u64_set.U64Set.contains(in h.live, top.id) {
-            break
-        }
-        let _ = heap_pop(inout h.entries)
     }
 }
 
-// Compacts canceled interior entries in place and restores min-heap order with Floyd heapify.
+// Compacts canceled interior entries in place and restores min-heap order via BinaryHeap.retain_by.
 fn compact_in_place(inout h: TimerHeap) {
-    let n = Vec.len(h.entries)
-    var write_idx: usize = 0usize
-    for read_idx in 0usize..n {
-        let entry = h.entries[read_idx]
-        if u64_set.U64Set.contains(in h.live, entry.id) {
-            if write_idx != read_idx {
-                h.entries[write_idx] = entry
-            }
-            write_idx = write_idx + 1usize
-        }
-    }
-    loop {
-        if Vec.len(h.entries) <= write_idx {
-            break
-        }
-        let _ = Vec.pop(inout h.entries)
-    }
-    if write_idx > 1usize {
-        var i = write_idx / 2usize
-        loop {
-            if i == 0usize {
-                break
-            }
-            i = i - 1usize
-            sift_down(inout h.entries, i)
-        }
-    }
+    binary_heap.BinaryHeap.retain_by(inout h.entries, cmp_timer_min, |in e| u64_set.U64Set.contains(in h.live, e.id))
 }
 
 fn maybe_reclaim(inout h: TimerHeap) {
     let live_count = u64_set.U64Set.len(in h.live)
     if live_count == 0usize {
-        Vec.clear(inout h.entries)
+        binary_heap.BinaryHeap.clear(inout h.entries)
         u64_set.U64Set.clear(inout h.live)
         return
     }
-    if Vec.len(h.entries) > ((live_count * 2usize) + COMPACT_SLACK) {
+    if binary_heap.BinaryHeap.len(in h.entries) > ((live_count * 2usize) + COMPACT_SLACK) {
         compact_in_place(inout h)
     } else {
         prune_canceled_top(inout h)
@@ -158,7 +76,7 @@ impl TimerHeap {
     // Creates an empty TimerHeap.
     pub fn new() -> TimerHeap {
         TimerHeap.{
-            entries: Vec.[TimerEntry].new(),
+            entries: binary_heap.BinaryHeap.[TimerEntry].new(),
             live: u64_set.U64Set.new(),
             next_id: 1u64,
         }
@@ -179,9 +97,7 @@ impl TimerHeap {
         let id = h.next_id
         h.next_id = h.next_id + 1u64
         let _ = u64_set.U64Set.insert(inout h.live, id)
-        Vec.push(inout h.entries, TimerEntry.{ id: id, deadline_ns: deadline_ns, tag: tag })
-        let last = Vec.len(h.entries) - 1usize
-        sift_up(inout h.entries, last)
+        binary_heap.BinaryHeap.push_by(inout h.entries, TimerEntry.{ id: id, deadline_ns: deadline_ns, tag: tag }, cmp_timer_min)
         id
     }
 
@@ -196,10 +112,13 @@ impl TimerHeap {
 
     // Returns the earliest active deadline in nanoseconds, or None when empty.
     pub fn next_deadline(in h: TimerHeap) -> Option[u64] {
-        if u64_set.U64Set.is_empty(in h.live) or Vec.is_empty(h.entries) {
+        if u64_set.U64Set.is_empty(in h.live) {
             return Option.[u64].None
         }
-        Option.[u64].Some(h.entries[0usize].deadline_ns)
+        match binary_heap.BinaryHeap.peek(in h.entries) {
+            .Some(top) => Option.[u64].Some(top.deadline_ns),
+            .None => Option.[u64].None,
+        }
     }
 
     // Returns nanoseconds remaining until the next active deadline, saturating at 0 if already due.
@@ -209,22 +128,29 @@ impl TimerHeap {
             .Some(dl) => {
                 let rem = if dl <= now_ns { 0u64 } else { dl - now_ns }
                 Option.[u64].Some(rem)
-            }
+            },
         }
     }
 
     // Pops and returns the earliest active timer whose deadline_ns <= now_ns, skipping canceled timers.
     pub fn poll_expired(inout h: TimerHeap, now_ns: u64) -> Option[TimerEntry] {
         prune_canceled_top(inout h)
-        if Vec.is_empty(h.entries) or (h.entries[0usize].deadline_ns > now_ns) {
-            return Option.[TimerEntry].None
+        match binary_heap.BinaryHeap.peek(in h.entries) {
+            .Some(top) => {
+                if top.deadline_ns > now_ns {
+                    return Option.[TimerEntry].None
+                }
+            },
+            .None => {
+                return Option.[TimerEntry].None
+            },
         }
-        match heap_pop(inout h.entries) {
+        match binary_heap.BinaryHeap.pop_by(inout h.entries, cmp_timer_min) {
             .Some(entry) => {
                 let _ = u64_set.U64Set.remove(inout h.live, entry.id)
                 maybe_reclaim(inout h)
                 Option.[TimerEntry].Some(entry)
-            }
+            },
             .None => Option.[TimerEntry].None,
         }
     }
@@ -285,7 +211,7 @@ test "timer heap orders deadlines cancels lazily and computes remaining time" {
     match TimerHeap.poll_expired(inout h, 300u64) {
         .Some(e) => {
             assert((e.id == id2) and (e.deadline_ns == 200u64) and (e.tag == 20u64))
-        }
+        },
         .None => assert(false),
     }
     // Canceling an already-fired timer returns false.
@@ -294,7 +220,7 @@ test "timer heap orders deadlines cancels lazily and computes remaining time" {
     match TimerHeap.poll_expired(inout h, 300u64) {
         .Some(e) => {
             assert((e.id == id4) and (e.deadline_ns == 300u64) and (e.tag == 40u64))
-        }
+        },
         .None => assert(false),
     }
     match TimerHeap.poll_expired(inout h, 300u64) {
@@ -314,7 +240,7 @@ test "timer heap orders deadlines cancels lazily and computes remaining time" {
         .None => assert(false),
     }
     assert(TimerHeap.is_empty(in h))
-    assert(Vec.is_empty(h.entries))
+    assert(binary_heap.BinaryHeap.is_empty(in h.entries))
     match TimerHeap.next_deadline(in h) {
         .Some(_) => assert(false),
         .None => {},
@@ -338,7 +264,7 @@ test "timer heap compacts canceled interior entries and clears storage when empt
     }
     assert(TimerHeap.len(in h) == 2usize)
     // In-place compaction must keep internal heap length bounded.
-    assert(Vec.len(h.entries) <= ((TimerHeap.len(in h) * 2usize) + COMPACT_SLACK))
+    assert(binary_heap.BinaryHeap.len(in h.entries) <= ((TimerHeap.len(in h) * 2usize) + COMPACT_SLACK))
 
     match TimerHeap.poll_expired(inout h, 100u64) {
         .Some(e) => assert((e.id == anchor) and (e.tag == 1u64)),
@@ -349,11 +275,11 @@ test "timer heap compacts canceled interior entries and clears storage when empt
         .None => assert(false),
     }
     assert(TimerHeap.is_empty(in h))
-    assert(Vec.is_empty(h.entries))
+    assert(binary_heap.BinaryHeap.is_empty(in h.entries))
 
     // Timer IDs remain strictly monotonic even after clearing empty storage.
     let next = TimerHeap.schedule(inout h, 900u64, 7u64)
     assert(next > survivor)
     assert(TimerHeap.cancel(inout h, next))
-    assert(Vec.is_empty(h.entries))
+    assert(binary_heap.BinaryHeap.is_empty(in h.entries))
 }

@@ -3,15 +3,17 @@
 
 module std/collections/sparse_set
 
+import std/mem as mem
+
 const SPARSE_EMPTY: u32 = 0xFFFFFFFFu32
 
-pub struct SparseSet[T: Plain] {
+pub struct SparseSet[T] {
     sparse: Vec[u32],
     dense_ids: Vec[u32],
     dense_vals: Vec[T],
 }
 
-impl[T: Plain] SparseSet[T] {
+impl[T] SparseSet[T] {
     // Creates an empty SparseSet without allocating storage.
     pub fn new() -> Self {
         Self.{
@@ -40,6 +42,15 @@ impl[T: Plain] SparseSet[T] {
         Vec.is_empty(s.dense_ids)
     }
 
+    // Reserves capacity for at least additional more dense entries.
+    pub fn reserve(inout s: Self, additional: usize) needs Alloc {
+        if additional == 0usize {
+            return
+        }
+        Vec.reserve(inout s.dense_ids, additional)
+        Vec.reserve(inout s.dense_vals, additional)
+    }
+
     // Returns true when id is present in s.
     pub fn contains(in s: Self, id: u32) -> bool {
         let uid = usize.from(id)
@@ -50,24 +61,14 @@ impl[T: Plain] SparseSet[T] {
         (idx != SPARSE_EMPTY) and (usize.from(idx) < Vec.len(s.dense_ids)) and (s.dense_ids[usize.from(idx)] == id)
     }
 
-    // Returns the value associated with id, or None when absent.
-    pub fn get(in s: Self, id: u32) -> Option[T] {
-        if !Self.contains(s, id) {
-            return Option.[T].None
-        }
-        let dense_idx = usize.from(s.sparse[usize.from(id)])
-        Option.[T].Some(s.dense_vals[dense_idx])
-    }
-
-    // Inserts id and val into s and returns any previous value associated with id.
-    pub fn insert(inout s: Self, id: u32, val: T) -> Option[T] needs Alloc {
+    // Inserts id and val or overwrites an existing entry in place, returning true when newly inserted.
+    pub fn put(inout s: Self, id: u32, move val: T) -> bool needs Alloc {
         assert(id != SPARSE_EMPTY)
         let uid = usize.from(id)
-        if Self.contains(s, id) {
+        if Self.contains(in s, id) {
             let dense_idx = usize.from(s.sparse[uid])
-            let prev = s.dense_vals[dense_idx]
-            s.dense_vals[dense_idx] = val
-            return Option.[T].Some(prev)
+            s.dense_vals[dense_idx] = move val
+            return false
         }
         if uid >= Vec.len(s.sparse) {
             Vec.resize(inout s.sparse, uid + 1usize, SPARSE_EMPTY)
@@ -75,29 +76,96 @@ impl[T: Plain] SparseSet[T] {
         let dense_idx = Vec.len(s.dense_ids)
         s.sparse[uid] = u32.trunc(dense_idx)
         Vec.push(inout s.dense_ids, id)
-        Vec.push(inout s.dense_vals, val)
-        Option.[T].None
+        Vec.push(inout s.dense_vals, move val)
+        true
     }
 
-    // Removes id from s in O(1) via swap-remove and returns its previous value, or None.
-    pub fn remove(inout s: Self, id: u32) -> Option[T] {
-        if !Self.contains(s, id) {
+    // Overwrites the value associated with id in place, returning false when id is absent.
+    pub fn set(inout s: Self, id: u32, move val: T) -> bool {
+        if !Self.contains(in s, id) {
+            return false
+        }
+        let dense_idx = usize.from(s.sparse[usize.from(id)])
+        s.dense_vals[dense_idx] = move val
+        true
+    }
+
+    // Runs f with a shared borrow of the value associated with id, or returns None when absent.
+    pub fn with_ref[R](in s: Self, id: u32, move f: fn mut(in T) -> R needs ..) -> Option[R] needs .. {
+        if !Self.contains(in s, id) {
+            return Option.[R].None
+        }
+        let dense_idx = usize.from(s.sparse[usize.from(id)])
+        Option.[R].Some(f(in s.dense_vals[dense_idx]))
+    }
+
+    // Runs f with exclusive mutable access to the value associated with id, or returns None when absent.
+    pub fn with_mut[R](inout s: Self, id: u32, move f: fn mut(inout T) -> R needs ..) -> Option[R] needs .. {
+        if !Self.contains(in s, id) {
+            return Option.[R].None
+        }
+        let dense_idx = usize.from(s.sparse[usize.from(id)])
+        Option.[R].Some(f(inout s.dense_vals[dense_idx]))
+    }
+
+    // Removes id from s (supporting Affine T) and returns its previous value, or None.
+    pub fn remove_alloc(inout s: Self, id: u32) -> Option[T] needs Alloc {
+        if !Self.contains(in s, id) {
             return Option.[T].None
         }
         let uid = usize.from(id)
         let dense_idx = usize.from(s.sparse[uid])
-        let removed = s.dense_vals[dense_idx]
         let last_idx = Vec.len(s.dense_ids) - 1usize
-        if dense_idx != last_idx {
-            let moved_id = s.dense_ids[last_idx]
-            s.dense_ids[dense_idx] = moved_id
-            s.dense_vals[dense_idx] = s.dense_vals[last_idx]
-            s.sparse[usize.from(moved_id)] = u32.trunc(dense_idx)
+        if dense_idx == last_idx {
+            let _ = Vec.pop(inout s.dense_ids)
+            let removed = Vec.pop(inout s.dense_vals)
+            s.sparse[uid] = SPARSE_EMPTY
+            return move removed
         }
+        let tail_count = last_idx - dense_idx
+        let last_opt = Vec.pop(inout s.dense_vals)
+        var tail = Vec.[T].with_capacity(tail_count - 1usize)
+        for _ in 0usize..(tail_count - 1usize) {
+            match Vec.pop(inout s.dense_vals) {
+                .Some(v) => Vec.push(inout tail, move v),
+                .None => {},
+            }
+        }
+        let removed = Vec.pop(inout s.dense_vals)
+        // Swap-remove places the former last element at dense_idx and restores the middle elements in order.
+        match move last_opt {
+            .Some(last_val) => Vec.push(inout s.dense_vals, move last_val),
+            .None => {},
+        }
+        loop {
+            match Vec.pop(inout tail) {
+                .Some(v) => Vec.push(inout s.dense_vals, move v),
+                .None => { break },
+            }
+        }
+        let moved_id = s.dense_ids[last_idx]
+        s.dense_ids[dense_idx] = moved_id
+        s.sparse[usize.from(moved_id)] = u32.trunc(dense_idx)
         let _ = Vec.pop(inout s.dense_ids)
-        let _ = Vec.pop(inout s.dense_vals)
         s.sparse[uid] = SPARSE_EMPTY
-        Option.[T].Some(removed)
+        move removed
+    }
+
+    // Visits every (id, value) pair in dense order with a shared borrow.
+    pub fn each(in s: Self, move f: fn mut(u32, in T) needs ..) needs .. {
+        let n = Vec.len(s.dense_ids)
+        for i in 0usize..n {
+            f(s.dense_ids[i], in s.dense_vals[i])
+        }
+    }
+
+    // Visits every (id, value) pair in dense order with exclusive mutable access.
+    pub fn each_mut(inout s: Self, move f: fn mut(u32, inout T) needs ..) needs .. {
+        let n = Vec.len(s.dense_ids)
+        for i in 0usize..n {
+            let id = s.dense_ids[i]
+            f(id, inout s.dense_vals[i])
+        }
     }
 
     // Removes all entries from s while retaining allocated capacity.
@@ -119,6 +187,79 @@ impl[T: Plain] SparseSet[T] {
     // Returns a dense slice of all stored values in s.
     pub fn dense_values(in s: Self) -> view [T] {
         Vec.as_slice(s.dense_vals)
+    }
+
+    // Returns a mutable dense slice of all stored values in s.
+    pub fn dense_values_mut(inout s: Self) -> view mut [T] {
+        Vec.as_mut_slice(inout s.dense_vals)
+    }
+}
+
+impl[T: Plain] SparseSet[T] {
+    // Returns a copy of the value associated with id, or None when absent.
+    pub fn get(in s: Self, id: u32) -> Option[T] {
+        if !Self.contains(in s, id) {
+            return Option.[T].None
+        }
+        let dense_idx = usize.from(s.sparse[usize.from(id)])
+        Option.[T].Some(s.dense_vals[dense_idx])
+    }
+
+    // Inserts id and val into s and returns any previous value associated with id.
+    pub fn insert(inout s: Self, id: u32, val: T) -> Option[T] needs Alloc {
+        assert(id != SPARSE_EMPTY)
+        let uid = usize.from(id)
+        if Self.contains(in s, id) {
+            let dense_idx = usize.from(s.sparse[uid])
+            let prev = s.dense_vals[dense_idx]
+            s.dense_vals[dense_idx] = val
+            return Option.[T].Some(prev)
+        }
+        if uid >= Vec.len(s.sparse) {
+            Vec.resize(inout s.sparse, uid + 1usize, SPARSE_EMPTY)
+        }
+        let dense_idx = Vec.len(s.dense_ids)
+        s.sparse[uid] = u32.trunc(dense_idx)
+        Vec.push(inout s.dense_ids, id)
+        Vec.push(inout s.dense_vals, val)
+        Option.[T].None
+    }
+
+    // Removes id from s in O(1) via swap-remove and returns its previous value, or None.
+    pub fn remove(inout s: Self, id: u32) -> Option[T] {
+        if !Self.contains(in s, id) {
+            return Option.[T].None
+        }
+        let uid = usize.from(id)
+        let dense_idx = usize.from(s.sparse[uid])
+        let removed = s.dense_vals[dense_idx]
+        let last_idx = Vec.len(s.dense_ids) - 1usize
+        if dense_idx != last_idx {
+            let moved_id = s.dense_ids[last_idx]
+            s.dense_ids[dense_idx] = moved_id
+            s.dense_vals[dense_idx] = s.dense_vals[last_idx]
+            s.sparse[usize.from(moved_id)] = u32.trunc(dense_idx)
+        }
+        let _ = Vec.pop(inout s.dense_ids)
+        let _ = Vec.pop(inout s.dense_vals)
+        s.sparse[uid] = SPARSE_EMPTY
+        Option.[T].Some(removed)
+    }
+
+    // Keeps only entries for which pred returns true.
+    pub fn retain(inout s: Self, move pred: fn mut(u32, inout T) -> bool needs ..) needs .. {
+        var i: usize = 0usize
+        loop {
+            if i >= Vec.len(s.dense_ids) {
+                break
+            }
+            let id = s.dense_ids[i]
+            if pred(id, inout s.dense_vals[i]) {
+                i = i + 1usize
+            } else {
+                let _ = Self.remove(inout s, id)
+            }
+        }
     }
 }
 
@@ -161,4 +302,93 @@ test "SparseSet insert lookup swap-remove dense slices and clear" {
     SparseSet.clear(inout s)
     assert(SparseSet.is_empty(s))
     assert(!SparseSet.contains(s, 10u32))
+}
+
+fn verify_sparse_set_affine() needs Alloc {
+    var s = SparseSet.[String].new()
+    SparseSet.reserve(inout s, 8usize)
+    assert(SparseSet.put(inout s, 5u32, String.from_str("five")))
+    assert(SparseSet.put(inout s, 12u32, String.from_str("twelve")))
+    assert(SparseSet.put(inout s, 2u32, String.from_str("two")))
+    assert(SparseSet.put(inout s, 8u32, String.from_str("eight")))
+    assert(SparseSet.put(inout s, 1u32, String.from_str("one")))
+    assert(!SparseSet.put(inout s, 12u32, String.from_str("TWELVE")))
+    assert(SparseSet.set(inout s, 2u32, String.from_str("TWO")))
+    assert(!SparseSet.set(inout s, 99u32, String.from_str("absent")))
+
+    let _ = SparseSet.with_mut.[usize](inout s, 5u32, |inout v| {
+        String.push_str(inout v, "!")
+        String.len(v)
+    })
+    match SparseSet.with_ref.[bool](in s, 5u32, |in v| String.as_str(v) == "five!") {
+        .Some(ok) => assert(ok),
+        .None => assert(false),
+    }
+
+    // Remove early index (tail_count == 3 >= 2): last entry (id 1) swaps into index 1, middle order stays intact.
+    match SparseSet.remove_alloc(inout s, 12u32) {
+        .Some(v) => assert(String.as_str(v) == "TWELVE"),
+        .None => assert(false),
+    }
+    assert((SparseSet.len(in s) == 4usize) and (!SparseSet.contains(in s, 12u32)))
+    {
+        let ids = SparseSet.dense_ids(in s)
+        let vals = SparseSet.dense_values(in s)
+        assert((ids[0usize] == 5u32) and (String.as_str(vals[0usize]) == "five!"))
+        assert((ids[1usize] == 1u32) and (String.as_str(vals[1usize]) == "one"))
+        assert((ids[2usize] == 2u32) and (String.as_str(vals[2usize]) == "TWO"))
+        assert((ids[3usize] == 8u32) and (String.as_str(vals[3usize]) == "eight"))
+    }
+
+    // Remove last index directly.
+    match SparseSet.remove_alloc(inout s, 8u32) {
+        .Some(v) => assert(String.as_str(v) == "eight"),
+        .None => assert(false),
+    }
+    assert((SparseSet.len(in s) == 3usize) and (!SparseSet.contains(in s, 8u32)))
+
+    // Mutate via dense_values_mut and each_mut.
+    {
+        var mut_vals = SparseSet.dense_values_mut(inout s)
+        String.push_str(inout mut_vals[1usize], "-dm")
+    }
+    SparseSet.each_mut(inout s, |id, inout v| {
+        if id == 2u32 {
+            String.push_str(inout v, "-em")
+        }
+    })
+    match SparseSet.with_ref.[bool](in s, 1u32, |in v| String.as_str(v) == "one-dm") {
+        .Some(ok) => assert(ok),
+        .None => assert(false),
+    }
+    match SparseSet.with_ref.[bool](in s, 2u32, |in v| String.as_str(v) == "TWO-em") {
+        .Some(ok) => assert(ok),
+        .None => assert(false),
+    }
+
+    var visited: usize = 0usize
+    SparseSet.each(in s, |_id, in _v| {
+        visited = visited + 1usize
+    })
+    assert(visited == 3usize)
+
+    SparseSet.clear(inout s)
+    assert(SparseSet.is_empty(in s))
+    assert(SparseSet.put(inout s, 7u32, String.from_str("seven")))
+    assert(SparseSet.len(in s) == 1usize)
+}
+
+test "SparseSet supports Affine String values dense_values_mut each_mut remove_alloc and zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(65536usize, 1024usize)
+    with Alloc = ta {
+        verify_sparse_set_affine()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

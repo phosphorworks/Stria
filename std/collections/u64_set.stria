@@ -4,6 +4,7 @@
 module std/collections/u64_set
 
 import std/collections/u64_map as u64_map
+import std/mem as mem
 
 pub struct U64Set {
     inner: u64_map.U64Map[u8],
@@ -32,22 +33,32 @@ impl U64Set {
 
     // Returns the hash seed of s.
     pub fn seed(in s: Self) -> u64 {
-        u64_map.U64Map.seed(s.inner)
+        u64_map.U64Map.seed(in s.inner)
     }
 
     // Returns the number of keys stored in s.
     pub fn len(in s: Self) -> usize {
-        u64_map.U64Map.len(s.inner)
+        u64_map.U64Map.len(in s.inner)
     }
 
     // Returns true when s contains no keys.
     pub fn is_empty(in s: Self) -> bool {
-        u64_map.U64Map.is_empty(s.inner)
+        u64_map.U64Map.is_empty(in s.inner)
     }
 
     // Returns the current slot capacity of s.
     pub fn capacity(in s: Self) -> usize {
-        u64_map.U64Map.capacity(s.inner)
+        u64_map.U64Map.capacity(in s.inner)
+    }
+
+    // Reserves capacity for at least additional more keys without rehashing.
+    pub fn reserve(inout s: Self, additional: usize) needs Alloc {
+        u64_map.U64Map.reserve(inout s.inner, additional)
+    }
+
+    // Rebuilds s to the minimum capacity needed for its live keys.
+    pub fn shrink_to_fit(inout s: Self) needs Alloc {
+        u64_map.U64Map.shrink_to_fit(inout s.inner)
     }
 
     // Removes all keys from s while retaining allocated capacity.
@@ -65,7 +76,7 @@ impl U64Set {
 
     // Returns true when key is present in s.
     pub fn contains(in s: Self, key: u64) -> bool {
-        u64_map.U64Map.contains(s.inner, key)
+        u64_map.U64Map.contains(in s.inner, key)
     }
 
     // Removes key from s and returns true when key was present.
@@ -74,6 +85,148 @@ impl U64Set {
             .Some(_) => true,
             .None => false,
         }
+    }
+
+    // Visits every key in s.
+    pub fn each(in s: Self, move f: fn mut(u64) needs ..) needs .. {
+        let slot_count = s.inner.capacity
+        for i in 0usize..slot_count {
+            if s.inner.states[i] == 1u8 {
+                f(s.inner.keys[i])
+            }
+        }
+    }
+
+    // Keeps only keys for which pred returns true.
+    pub fn retain(inout s: Self, move pred: fn mut(u64) -> bool needs ..) needs .. {
+        let slot_count = s.inner.capacity
+        for i in 0usize..slot_count {
+            if s.inner.states[i] == 1u8 {
+                let k = s.inner.keys[i]
+                if !pred(k) {
+                    Vec.clear(inout s.inner.vals[i])
+                    s.inner.states[i] = 2u8
+                    s.inner.len = s.inner.len - 1usize
+                    s.inner.tombstones = s.inner.tombstones + 1usize
+                }
+            }
+        }
+    }
+
+    // Collects all keys in s into a Vec.
+    pub fn to_vec(in s: Self) -> Vec[u64] needs Alloc {
+        u64_map.U64Map.keys(in s.inner)
+    }
+
+    // Moves all keys from other into s.
+    pub fn extend(inout s: Self, move other: Self) needs Alloc {
+        let src = move other
+        if Self.is_empty(in src) {
+            return
+        }
+        Self.reserve(inout s, Self.len(in src))
+        let slot_count = src.inner.capacity
+        for i in 0usize..slot_count {
+            if src.inner.states[i] == 1u8 {
+                let _ = Self.insert(inout s, src.inner.keys[i])
+            }
+        }
+    }
+
+    // Returns true when every key in s is also present in other.
+    pub fn is_subset(in s: Self, in other: Self) -> bool {
+        if Self.len(in s) > Self.len(in other) {
+            return false
+        }
+        var ok = true
+        Self.each(in s, |k| {
+            if ok and (!Self.contains(in other, k)) {
+                ok = false
+            }
+        })
+        ok
+    }
+
+    // Returns true when s contains every key of other.
+    pub fn is_superset(in s: Self, in other: Self) -> bool {
+        Self.is_subset(in other, in s)
+    }
+
+    // Returns true when s and other share no common keys.
+    pub fn is_disjoint(in s: Self, in other: Self) -> bool {
+        var disjoint = true
+        if Self.len(in s) <= Self.len(in other) {
+            Self.each(in s, |k| {
+                if disjoint and Self.contains(in other, k) {
+                    disjoint = false
+                }
+            })
+        } else {
+            Self.each(in other, |k| {
+                if disjoint and Self.contains(in s, k) {
+                    disjoint = false
+                }
+            })
+        }
+        disjoint
+    }
+
+    // Returns a new U64Set containing keys from either a or b.
+    pub fn union(in a: Self, in b: Self) -> Self needs Alloc {
+        var out = Self.with_capacity(Self.len(in a) + Self.len(in b))
+        Self.each(in a, |k| {
+            let _ = Self.insert(inout out, k)
+        })
+        Self.each(in b, |k| {
+            let _ = Self.insert(inout out, k)
+        })
+        move out
+    }
+
+    // Returns a new U64Set containing keys present in both a and b.
+    pub fn intersection(in a: Self, in b: Self) -> Self needs Alloc {
+        var out = Self.new()
+        if Self.len(in a) <= Self.len(in b) {
+            Self.each(in a, |k| {
+                if Self.contains(in b, k) {
+                    let _ = Self.insert(inout out, k)
+                }
+            })
+        } else {
+            Self.each(in b, |k| {
+                if Self.contains(in a, k) {
+                    let _ = Self.insert(inout out, k)
+                }
+            })
+        }
+        move out
+    }
+
+    // Returns a new U64Set containing keys in a but not in b.
+    pub fn difference(in a: Self, in b: Self) -> Self needs Alloc {
+        var out = Self.new()
+        Self.each(in a, |k| {
+            if !Self.contains(in b, k) {
+                let _ = Self.insert(inout out, k)
+            }
+        })
+        move out
+    }
+
+    // Returns a new U64Set containing keys in exactly one of a or b.
+    pub fn symmetric_difference(in a: Self, in b: Self) -> Self needs Alloc {
+        var out = Self.new()
+        Self.each(in a, |k| {
+            if !Self.contains(in b, k) {
+                let _ = Self.insert(inout out, k)
+            }
+        })
+        Self.each(in b, |k| {
+            if !Self.contains(in a, k) {
+                let _ = Self.insert(inout out, k)
+            }
+        })
+        move out
     }
 }
 
@@ -111,4 +264,46 @@ test "U64Set seeds from OS entropy by default and supports with_seed" {
     U64Set.clear(inout d2)
     assert(U64Set.seed(d2) == 88u64)
     assert(U64Set.is_empty(d2))
+}
+
+fn verify_u64_set_ops() needs Alloc {
+    var a = U64Set.new()
+    var b = U64Set.new()
+    let _ = U64Set.insert(inout a, 1u64)
+    let _ = U64Set.insert(inout a, 2u64)
+    let _ = U64Set.insert(inout b, 2u64)
+    let _ = U64Set.insert(inout b, 3u64)
+
+    let u = U64Set.union(in a, in b)
+    let u_vec = U64Set.to_vec(in u)
+    assert((U64Set.len(in u) == 3usize) and (Vec.len(u_vec) == 3usize))
+    let inter = U64Set.intersection(in a, in b)
+    assert((U64Set.len(in inter) == 1usize) and U64Set.contains(in inter, 2u64))
+    let diff = U64Set.difference(in a, in b)
+    assert((U64Set.len(in diff) == 1usize) and U64Set.contains(in diff, 1u64))
+    let sym = U64Set.symmetric_difference(in a, in b)
+    assert((U64Set.len(in sym) == 2usize) and U64Set.contains(in sym, 1u64) and U64Set.contains(in sym, 3u64))
+    assert(U64Set.is_subset(in inter, in a) and U64Set.is_superset(in b, in inter))
+    assert(U64Set.is_disjoint(in diff, in b))
+
+    U64Set.retain(inout a, |k| k == 1u64)
+    assert(U64Set.len(in a) == 1usize)
+    U64Set.extend(inout a, move b)
+    assert(U64Set.len(in a) == 3usize)
+    U64Set.shrink_to_fit(inout a)
+}
+
+test "U64Set set operations retain extend and zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        verify_u64_set_ops()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

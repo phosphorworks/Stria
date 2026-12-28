@@ -5,13 +5,14 @@ module std/collections/hash_set
 
 import std/collections/hash_map as hash_map
 import std/hash/wyhash as wyhash
+import std/mem as mem
 import std/traits as traits
 
-pub struct HashSet[K: Plain] {
+pub struct HashSet[K] {
     inner: hash_map.HashMap[K, u8],
 }
 
-impl[K: Plain] HashSet[K] {
+impl[K] HashSet[K] {
     // Creates an empty generic HashSet with a fresh random seed and no allocated storage.
     pub fn new() -> Self {
         Self.{ inner: hash_map.HashMap.[K, u8].new() }
@@ -34,22 +35,32 @@ impl[K: Plain] HashSet[K] {
 
     // Returns the hash seed of s.
     pub fn seed(in s: Self) -> u64 {
-        hash_map.HashMap.seed(s.inner)
+        hash_map.HashMap.seed(in s.inner)
     }
 
     // Returns the number of keys stored in s.
     pub fn len(in s: Self) -> usize {
-        hash_map.HashMap.len(s.inner)
+        hash_map.HashMap.len(in s.inner)
     }
 
     // Returns true when s contains no keys.
     pub fn is_empty(in s: Self) -> bool {
-        hash_map.HashMap.is_empty(s.inner)
+        hash_map.HashMap.is_empty(in s.inner)
     }
 
     // Returns the current slot capacity of s.
     pub fn capacity(in s: Self) -> usize {
-        hash_map.HashMap.capacity(s.inner)
+        hash_map.HashMap.capacity(in s.inner)
+    }
+
+    // Reserves capacity for at least additional more keys without rehashing.
+    pub fn reserve(inout s: Self, additional: usize) needs Alloc {
+        hash_map.HashMap.reserve(inout s.inner, additional)
+    }
+
+    // Rebuilds s to the minimum capacity needed for its live keys.
+    pub fn shrink_to_fit(inout s: Self) needs Alloc {
+        hash_map.HashMap.shrink_to_fit(inout s.inner)
     }
 
     // Removes all keys from s while retaining allocated capacity.
@@ -60,11 +71,11 @@ impl[K: Plain] HashSet[K] {
     // Inserts key into s using hash_fn and eq_fn, returning true when key was newly inserted.
     pub fn insert_by(
         inout s: Self,
-        key: K,
-        hash_fn: fn(K) -> u64,
-        eq_fn: fn(K, K) -> bool,
+        move key: K,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
     ) -> bool needs Alloc {
-        match hash_map.HashMap.insert_by(inout s.inner, key, 1u8, hash_fn, eq_fn) {
+        match hash_map.HashMap.insert_by(inout s.inner, move key, 1u8, hash_fn, eq_fn) {
             .Some(_) => false,
             .None => true,
         }
@@ -73,38 +84,273 @@ impl[K: Plain] HashSet[K] {
     // Returns true when key is present in s using hash_fn and eq_fn.
     pub fn contains_by(
         in s: Self,
-        key: K,
-        hash_fn: fn(K) -> u64,
-        eq_fn: fn(K, K) -> bool,
+        in key: K,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
     ) -> bool {
-        hash_map.HashMap.contains_by(s.inner, key, hash_fn, eq_fn)
+        hash_map.HashMap.contains_by(in s.inner, in key, hash_fn, eq_fn)
     }
 
     // Removes key from s using hash_fn and eq_fn, returning true when key was present.
     pub fn remove_by(
         inout s: Self,
-        key: K,
-        hash_fn: fn(K) -> u64,
-        eq_fn: fn(K, K) -> bool,
+        in key: K,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
     ) -> bool {
-        match hash_map.HashMap.remove_by(inout s.inner, key, hash_fn, eq_fn) {
+        match hash_map.HashMap.remove_by(inout s.inner, in key, hash_fn, eq_fn) {
             .Some(_) => true,
             .None => false,
         }
     }
+
+    // Visits every key in s with a shared borrow.
+    pub fn each(in s: Self, move f: fn mut(in K) needs ..) needs .. {
+        let slot_count = s.inner.capacity
+        for i in 0usize..slot_count {
+            if s.inner.states[i] == 1u8 {
+                f(in s.inner.keys[i][0usize])
+            }
+        }
+    }
+
+    // Keeps only keys for which pred returns true.
+    pub fn retain(inout s: Self, move pred: fn mut(in K) -> bool needs ..) needs .. {
+        let slot_count = s.inner.capacity
+        for i in 0usize..slot_count {
+            if s.inner.states[i] == 1u8 {
+                let keep = pred(in s.inner.keys[i][0usize])
+                if !keep {
+                    Vec.clear(inout s.inner.keys[i])
+                    Vec.clear(inout s.inner.vals[i])
+                    s.inner.states[i] = 2u8
+                    s.inner.len = s.inner.len - 1usize
+                    s.inner.tombstones = s.inner.tombstones + 1usize
+                }
+            }
+        }
+    }
+
+    // Moves all keys from other into s using hash_fn and eq_fn.
+    pub fn extend_by(
+        inout s: Self,
+        move other: Self,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) needs Alloc {
+        var src = move other
+        if Self.is_empty(in src) {
+            return
+        }
+        Self.reserve(inout s, Self.len(in src))
+        var i = src.inner.capacity
+        loop {
+            if i == 0usize {
+                break
+            }
+            i = i - 1usize
+            let pk = Vec.pop(inout src.inner.keys)
+            if src.inner.states[i] == 1u8 {
+                match move pk {
+                    .Some(ks_val) => {
+                        var ks = move ks_val
+                        match Vec.pop(inout ks) {
+                            .Some(k) => {
+                                let _ = Self.insert_by(inout s, move k, hash_fn, eq_fn)
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+
+    // Returns true when every key of s is also present in other.
+    pub fn is_subset_by(
+        in s: Self,
+        in other: Self,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) -> bool {
+        if Self.len(in s) > Self.len(in other) {
+            return false
+        }
+        var ok = true
+        Self.each(in s, |in k| {
+            if ok and (!Self.contains_by(in other, in k, hash_fn, eq_fn)) {
+                ok = false
+            }
+        })
+        ok
+    }
+
+    // Returns true when s contains every key of other.
+    pub fn is_superset_by(
+        in s: Self,
+        in other: Self,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) -> bool {
+        Self.is_subset_by(in other, in s, hash_fn, eq_fn)
+    }
+
+    // Returns true when s and other share no common keys.
+    pub fn is_disjoint_by(
+        in s: Self,
+        in other: Self,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) -> bool {
+        var disjoint = true
+        if Self.len(in s) <= Self.len(in other) {
+            Self.each(in s, |in k| {
+                if disjoint and Self.contains_by(in other, in k, hash_fn, eq_fn) {
+                    disjoint = false
+                }
+            })
+        } else {
+            Self.each(in other, |in k| {
+                if disjoint and Self.contains_by(in s, in k, hash_fn, eq_fn) {
+                    disjoint = false
+                }
+            })
+        }
+        disjoint
+    }
+}
+
+impl[K: Plain] HashSet[K] {
+    // Collects copies of all keys in s into a Vec.
+    pub fn to_vec(in s: Self) -> Vec[K] needs Alloc {
+        hash_map.HashMap.keys(in s.inner)
+    }
+
+    // Returns a new HashSet containing keys from either a or b.
+    pub fn union_by(
+        in a: Self,
+        in b: Self,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) -> Self needs Alloc {
+        var out = Self.with_capacity(Self.len(in a) + Self.len(in b))
+        Self.each(in a, |in k| {
+            let _ = Self.insert_by(inout out, k, hash_fn, eq_fn)
+        })
+        Self.each(in b, |in k| {
+            let _ = Self.insert_by(inout out, k, hash_fn, eq_fn)
+        })
+        move out
+    }
+
+    // Returns a new HashSet containing keys present in both a and b.
+    pub fn intersection_by(
+        in a: Self,
+        in b: Self,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) -> Self needs Alloc {
+        var out = Self.new()
+        if Self.len(in a) <= Self.len(in b) {
+            Self.each(in a, |in k| {
+                if Self.contains_by(in b, in k, hash_fn, eq_fn) {
+                    let _ = Self.insert_by(inout out, k, hash_fn, eq_fn)
+                }
+            })
+        } else {
+            Self.each(in b, |in k| {
+                if Self.contains_by(in a, in k, hash_fn, eq_fn) {
+                    let _ = Self.insert_by(inout out, k, hash_fn, eq_fn)
+                }
+            })
+        }
+        move out
+    }
+
+    // Returns a new HashSet containing keys present in a but not in b.
+    pub fn difference_by(
+        in a: Self,
+        in b: Self,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) -> Self needs Alloc {
+        var out = Self.new()
+        Self.each(in a, |in k| {
+            if !Self.contains_by(in b, in k, hash_fn, eq_fn) {
+                let _ = Self.insert_by(inout out, k, hash_fn, eq_fn)
+            }
+        })
+        move out
+    }
+
+    // Returns a new HashSet containing keys present in exactly one of a or b.
+    pub fn symmetric_difference_by(
+        in a: Self,
+        in b: Self,
+        hash_fn: fn(in K) -> u64,
+        eq_fn: fn(in K, in K) -> bool,
+    ) -> Self needs Alloc {
+        var out = Self.new()
+        Self.each(in a, |in k| {
+            if !Self.contains_by(in b, in k, hash_fn, eq_fn) {
+                let _ = Self.insert_by(inout out, k, hash_fn, eq_fn)
+            }
+        })
+        Self.each(in b, |in k| {
+            if !Self.contains_by(in a, in k, hash_fn, eq_fn) {
+                let _ = Self.insert_by(inout out, k, hash_fn, eq_fn)
+            }
+        })
+        move out
+    }
+}
+
+impl[K: traits.Hash + traits.Eq] HashSet[K] {
+    pub fn insert(inout s: Self, move key: K) -> bool needs Alloc {
+        Self.insert_by(inout s, move key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+    }
+
+    pub fn contains(in s: Self, in key: K) -> bool {
+        Self.contains_by(in s, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+    }
+
+    pub fn remove(inout s: Self, in key: K) -> bool {
+        Self.remove_by(inout s, in key, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+    }
+
+    pub fn extend(inout s: Self, move other: Self) needs Alloc {
+        Self.extend_by(inout s, move other, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+    }
+
+    pub fn is_subset(in s: Self, in other: Self) -> bool {
+        Self.is_subset_by(in s, in other, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+    }
+
+    pub fn is_superset(in s: Self, in other: Self) -> bool {
+        Self.is_superset_by(in s, in other, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+    }
+
+    pub fn is_disjoint(in s: Self, in other: Self) -> bool {
+        Self.is_disjoint_by(in s, in other, |in k| K.hash(in k), |in a, in b| K.eq(in a, in b))
+    }
 }
 
 impl[K: Plain + traits.Hash + traits.Eq] HashSet[K] {
-    pub fn insert(inout s: Self, key: K) -> bool needs Alloc {
-        Self.insert_by(inout s, key, |k| K.hash(k), |a, b| K.eq(a, b))
+    pub fn union(in a: Self, in b: Self) -> Self needs Alloc {
+        Self.union_by(in a, in b, |in k| K.hash(in k), |in a2, in b2| K.eq(in a2, in b2))
     }
 
-    pub fn contains(in s: Self, key: K) -> bool {
-        Self.contains_by(s, key, |k| K.hash(k), |a, b| K.eq(a, b))
+    pub fn intersection(in a: Self, in b: Self) -> Self needs Alloc {
+        Self.intersection_by(in a, in b, |in k| K.hash(in k), |in a2, in b2| K.eq(in a2, in b2))
     }
 
-    pub fn remove(inout s: Self, key: K) -> bool {
-        Self.remove_by(inout s, key, |k| K.hash(k), |a, b| K.eq(a, b))
+    pub fn difference(in a: Self, in b: Self) -> Self needs Alloc {
+        Self.difference_by(in a, in b, |in k| K.hash(in k), |in a2, in b2| K.eq(in a2, in b2))
+    }
+
+    pub fn symmetric_difference(in a: Self, in b: Self) -> Self needs Alloc {
+        Self.symmetric_difference_by(in a, in b, |in k| K.hash(in k), |in a2, in b2| K.eq(in a2, in b2))
     }
 }
 
@@ -171,4 +417,74 @@ test "HashSet seeds from OS entropy by default and supports with_seed" {
     HashSet.clear(inout d2)
     assert(HashSet.seed(d2) == 99u64)
     assert(HashSet.is_empty(d2))
+}
+
+fn verify_hash_set_ops() needs Alloc {
+    var a = HashSet.[i32].new()
+    var b = HashSet.[i32].new()
+    let _ = HashSet.insert(inout a, 1)
+    let _ = HashSet.insert(inout a, 2)
+    let _ = HashSet.insert(inout a, 3)
+    let _ = HashSet.insert(inout b, 2)
+    let _ = HashSet.insert(inout b, 3)
+    let _ = HashSet.insert(inout b, 4)
+
+    let u = HashSet.union(in a, in b)
+    assert(HashSet.len(in u) == 4usize)
+    let inter = HashSet.intersection(in a, in b)
+    assert((HashSet.len(in inter) == 2usize) and HashSet.contains(in inter, 2) and HashSet.contains(in inter, 3))
+    let diff = HashSet.difference(in a, in b)
+    assert((HashSet.len(in diff) == 1usize) and HashSet.contains(in diff, 1))
+    let sym = HashSet.symmetric_difference(in a, in b)
+    assert((HashSet.len(in sym) == 2usize) and HashSet.contains(in sym, 1) and HashSet.contains(in sym, 4))
+    assert(HashSet.is_subset(in inter, in a))
+    assert(HashSet.is_superset(in a, in inter))
+    assert(HashSet.is_disjoint(in diff, in b))
+    assert(!HashSet.is_disjoint(in a, in b))
+    let u_vec = HashSet.to_vec(in u)
+    assert(Vec.len(u_vec) == 4usize)
+
+    // Affine String keys.
+    var s1 = HashSet.[String].new()
+    HashSet.reserve(inout s1, 16usize)
+    assert(HashSet.insert(inout s1, String.from_str("alpha")))
+    assert(!HashSet.insert(inout s1, String.from_str("alpha")))
+    assert(HashSet.insert(inout s1, String.from_str("beta")))
+    assert(HashSet.insert(inout s1, String.from_str("gamma")))
+
+    var s2 = HashSet.[String].new()
+    assert(HashSet.insert(inout s2, String.from_str("beta")))
+    assert(HashSet.is_subset(in s2, in s1))
+    assert(HashSet.is_superset(in s1, in s2))
+
+    HashSet.retain(inout s1, |in k| String.as_str(k) != "beta")
+    assert(HashSet.len(in s1) == 2usize)
+    assert(HashSet.is_disjoint(in s1, in s2))
+    HashSet.extend(inout s1, move s2)
+    assert(HashSet.len(in s1) == 3usize)
+    let rm_gamma = String.from_str("gamma")
+    assert(HashSet.remove(inout s1, in rm_gamma))
+    assert((HashSet.len(in s1) == 2usize) and (!HashSet.contains(in s1, in rm_gamma)))
+    HashSet.clear(inout s1)
+    assert(HashSet.is_empty(in s1))
+    assert(HashSet.insert(inout s1, String.from_str("reborn")))
+    assert(HashSet.len(in s1) == 1usize)
+    HashSet.clear(inout s1)
+    HashSet.shrink_to_fit(inout s1)
+    assert(HashSet.capacity(in s1) == 0usize)
+}
+
+test "HashSet set algebra and Affine String keys with zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        verify_hash_set_ops()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

@@ -2740,4 +2740,282 @@ TEST(StdSysFoundationsTest, SelfHostPageArenaOversizedFallbackAndCheckSyntaxMixe
 }
 #endif
 
+std::string stdCollectionsAffineProgramSource()
+{
+    return R"(module main
+
+import std/algo as algo
+import std/collections/binary_heap as bheap
+import std/collections/btree_map as btree_map
+import std/collections/btree_set as btree_set
+import std/collections/hash_map as hash_map
+import std/collections/hash_set as hash_set
+import std/collections/ring_buf as ring_buf
+import std/collections/small_vec as small_vec
+import std/collections/sparse_set as sparse_set
+import std/collections/str_map as str_map
+import std/collections/str_set as str_set
+import std/collections/u64_map as u64_map
+import std/collections/u64_set as u64_set
+import std/core as core
+import std/mem as mem
+import std/slice as slice
+import std/traits as traits
+
+struct OwnedRecord {
+    rank: i32,
+    label: String,
+}
+
+fn verify_std_collections_affine() needs Alloc {
+    // 1. std/core Affine and Plain helpers.
+    let lo_str = core.min(String.from_str("zebra"), String.from_str("apple"))
+    assert(String.as_str(lo_str) == "apple")
+    let (a_s, b_s) = core.minmax(String.from_str("pear"), String.from_str("fig"))
+    assert((String.as_str(a_s) == "fig") and (String.as_str(b_s) == "pear"))
+    var slot_v: i32 = 12
+    assert((core.replace.[i32](inout slot_v, 34) == 12) and (slot_v == 34))
+    assert((core.take.[i32](inout slot_v) == 34) and (slot_v == 0))
+    let opt_res = core.unwrap_or_else(
+        core.and_then_option(Option.[String].Some(String.from_str("core")), |move s| {
+            var out = move s
+            String.push_str(inout out, "-ok")
+            Option.[String].Some(move out)
+        }),
+        || String.from_str("bad"),
+    )
+    assert(String.as_str(opt_res) == "core-ok")
+
+    // 2. std/slice & std/algo Affine Vec sort, dedup, rotate, search.
+    var words = Vec.[String].new()
+    Vec.push(inout words, String.from_str("delta"))
+    Vec.push(inout words, String.from_str("alpha"))
+    Vec.push(inout words, String.from_str("delta"))
+    Vec.push(inout words, String.from_str("beta"))
+    algo.sort_vec_stable.[String](inout words)
+    assert(slice.is_sorted(Vec.as_slice(words)))
+    slice.dedup_vec.[String](inout words)
+    assert(Vec.len(words) == 3usize)
+    let needle = String.from_str("beta")
+    let sr = slice.binary_search(Vec.as_slice(words), in needle)
+    assert(sr.found and (sr.index == 1usize))
+    slice.rotate_left_vec.[String](inout words, 1usize)
+    assert(String.as_str(words[0usize]) == "beta")
+    slice.rotate_right_vec.[String](inout words, 1usize)
+    assert(String.as_str(words[0usize]) == "alpha")
+
+    // 3. HashMap[String, Vec[i32]], StrMap[String], U64Map[OwnedRecord].
+    var hm = hash_map.HashMap.[String, Vec[i32]].new()
+    var row0 = Vec.[i32].new()
+    Vec.push(inout row0, 10)
+    let _ = hash_map.HashMap.insert(inout hm, String.from_str("k0"), move row0)
+    let rlen = hash_map.HashMap.with_or_insert_with.[usize](
+        inout hm,
+        String.from_str("k1"),
+        || Vec.[i32].new(),
+        |inout v| {
+            Vec.push(inout v, 20)
+            Vec.push(inout v, 30)
+            Vec.len(v)
+        },
+    )
+    assert(rlen == 2usize)
+    hash_map.HashMap.retain(inout hm, |in k, inout _v| String.as_str(k) == "k1")
+    assert(hash_map.HashMap.len(in hm) == 1usize)
+    let probe_k1 = String.from_str("k1")
+    match hash_map.HashMap.remove_entry(inout hm, in probe_k1) {
+        .Some((k, v)) => assert((String.as_str(k) == "k1") and (Vec.len(v) == 2usize)),
+        .None => assert(false),
+    }
+    hash_map.HashMap.shrink_to_fit(inout hm)
+
+    var sm = str_map.StrMap.[String].new()
+    let _ = str_map.StrMap.insert(inout sm, "host", String.from_str("localhost"))
+    let _ = str_map.StrMap.with_mut.[usize](inout sm, "host", |inout v| {
+        String.push_str(inout v, ":8080")
+        String.len(v)
+    })
+    match str_map.StrMap.with_ref.[bool](in sm, "host", |in v| String.as_str(v) == "localhost:8080") {
+        .Some(ok) => assert(ok),
+        .None => assert(false),
+    }
+
+    var um = u64_map.U64Map.[OwnedRecord].new()
+    let _ = u64_map.U64Map.insert(inout um, 7u64, OwnedRecord.{ rank: 1, label: String.from_str("seven") })
+    match u64_map.U64Map.remove(inout um, 7u64) {
+        .Some(rec) => assert((rec.rank == 1) and (String.as_str(rec.label) == "seven")),
+        .None => assert(false),
+    }
+
+    // 4. HashSet[String], StrSet, U64Set set algebra.
+    var hs = hash_set.HashSet.[String].new()
+    assert(hash_set.HashSet.insert(inout hs, String.from_str("one")))
+    assert(hash_set.HashSet.insert(inout hs, String.from_str("two")))
+    hash_set.HashSet.retain(inout hs, |in s| String.as_str(s) == "two")
+    assert(hash_set.HashSet.len(in hs) == 1usize)
+
+    var ss_a = str_set.StrSet.new()
+    var ss_b = str_set.StrSet.new()
+    let _ = str_set.StrSet.insert(inout ss_a, "x")
+    let _ = str_set.StrSet.insert(inout ss_a, "y")
+    let _ = str_set.StrSet.insert(inout ss_b, "y")
+    let _ = str_set.StrSet.insert(inout ss_b, "z")
+    let ss_u = str_set.StrSet.union(in ss_a, in ss_b)
+    assert(str_set.StrSet.len(in ss_u) == 3usize)
+    let ss_i = str_set.StrSet.intersection(in ss_a, in ss_b)
+    assert((str_set.StrSet.len(in ss_i) == 1usize) and str_set.StrSet.is_subset(in ss_i, in ss_a))
+
+    var us_a = u64_set.U64Set.new()
+    var us_b = u64_set.U64Set.new()
+    let _ = u64_set.U64Set.insert(inout us_a, 1u64)
+    let _ = u64_set.U64Set.insert(inout us_b, 2u64)
+    assert(u64_set.U64Set.is_disjoint(in us_a, in us_b))
+
+    // 5. BTreeMap[String, String] and BTreeSet[String].
+    var bm = btree_map.BTreeMap.[String, String].new()
+    let _ = btree_map.BTreeMap.insert(inout bm, String.from_str("c"), String.from_str("three"))
+    let _ = btree_map.BTreeMap.insert(inout bm, String.from_str("a"), String.from_str("one"))
+    let _ = btree_map.BTreeMap.insert(inout bm, String.from_str("b"), String.from_str("two"))
+    match btree_map.BTreeMap.pop_first(inout bm) {
+        .Some((k, v)) => assert((String.as_str(k) == "a") and (String.as_str(v) == "one")),
+        .None => assert(false),
+    }
+    match btree_map.BTreeMap.pop_last(inout bm) {
+        .Some((k, v)) => assert((String.as_str(k) == "c") and (String.as_str(v) == "three")),
+        .None => assert(false),
+    }
+    assert(btree_map.BTreeMap.len(in bm) == 1usize)
+
+    var bs = btree_set.BTreeSet.[String].new()
+    let _ = btree_set.BTreeSet.insert(inout bs, String.from_str("z"))
+    let _ = btree_set.BTreeSet.insert(inout bs, String.from_str("a"))
+    match btree_set.BTreeSet.pop_first(inout bs) {
+        .Some(k) => assert(String.as_str(k) == "a"),
+        .None => assert(false),
+    }
+
+    // 6. RingBuf[String], BinaryHeap[String], SmallVec[i32, 4], SparseSet[String].
+    var rb = ring_buf.RingBuf.[String].with_capacity(4usize)
+    for i in 0..10 {
+        ring_buf.RingBuf.push_back(inout rb, String.fmt("r{}", i))
+    }
+    ring_buf.RingBuf.rotate_left(inout rb, 3usize)
+    match ring_buf.RingBuf.pop_front(inout rb) {
+        .Some(s) => assert(String.as_str(s) == "r3"),
+        .None => assert(false),
+    }
+    let drained = ring_buf.RingBuf.drain_to_vec(inout rb)
+    assert(Vec.len(drained) == 9usize)
+
+    var bh = bheap.BinaryHeap.[String].new()
+    bheap.BinaryHeap.push(inout bh, String.from_str("beta"))
+    bheap.BinaryHeap.push(inout bh, String.from_str("omega"))
+    bheap.BinaryHeap.push(inout bh, String.from_str("alpha"))
+    let sorted_bh = bheap.BinaryHeap.into_sorted_vec(move bh)
+    assert((Vec.len(sorted_bh) == 3usize) and (String.as_str(sorted_bh[0usize]) == "alpha") and (String.as_str(sorted_bh[2usize]) == "omega"))
+
+    var sv = small_vec.SmallVec.[i32, 4].new()
+    for i in 0..6 {
+        small_vec.SmallVec.push(inout sv, i)
+    }
+    assert(small_vec.SmallVec.is_spilled(in sv))
+    small_vec.SmallVec.truncate(inout sv, 3usize)
+    small_vec.SmallVec.shrink_to_fit(inout sv)
+    assert(!small_vec.SmallVec.is_spilled(in sv))
+
+    var sp = sparse_set.SparseSet.[String].new()
+    assert(sparse_set.SparseSet.put(inout sp, 4u32, String.from_str("four")))
+    assert(sparse_set.SparseSet.put(inout sp, 9u32, String.from_str("nine")))
+    match sparse_set.SparseSet.remove_alloc(inout sp, 4u32) {
+        .Some(s) => assert(String.as_str(s) == "four"),
+        .None => assert(false),
+    }
+    assert(sparse_set.SparseSet.len(in sp) == 1usize)
+}
+
+fn main() needs Alloc {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 8192usize)
+    with Alloc = ta {
+        verify_std_collections_affine()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+    io.println("std-collections-affine-ok")
+}
+)";
+}
+
+TEST(StdSysFoundationsTest, AffineCollectionsAndAlgosPortableC11)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_collections_affine_c11");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "stdcollaffine"
+version = "0.1.0"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", stdCollectionsAffineProgramSource()));
+
+    const auto cPath = guard.path() / "std_collections_affine.c";
+    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", cPath.string()});
+    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+
+    compileAndRunStrictC11(cPath, guard.path(), "std-collections-affine-ok\n", "std_collections_affine_cc");
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+TEST(StdSysFoundationsTest, AffineCollectionsAndAlgosSelfHostC11AndNative)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_collections_affine_self");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "stdcollaffineself"
+version = "0.1.0"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", stdCollectionsAffineProgramSource()));
+
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto selfCPath = guard.path() / "std_collections_affine_self.c";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const ProcResult selfEmit =
+            runCommand({selfHost->native.string(), "emit-c", guard.path().string(), "-o", selfCPath.string()});
+        ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stderrText;
+        EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
+    }
+    compileAndRunStrictC11(selfCPath, guard.path(), "std-collections-affine-ok\n", "std_collections_affine_self_cc");
+
+    const auto nativeBin = guard.path() / "std_collections_affine_native";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult bNat =
+            runCommand({selfHost->native.string(), "build-native", guard.path().string(), "-o", nativeBin.string()});
+        ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+        EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+    }
+
+    const ProcResult rNat = runCommand({nativeBin.string()});
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_EQ(rNat.stdoutText, "std-collections-affine-ok\n");
+}
+#endif
+
 } // namespace StdSysFoundationsDetail
