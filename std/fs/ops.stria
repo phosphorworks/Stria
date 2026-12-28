@@ -5,11 +5,16 @@ module std/fs/ops
 
 // Targets Linux x86-64 via std/os/linux.
 
+import std/algo as algo
 import std/fs/path as path
+import std/io/stream as stream
+import std/mem as mem
 import std/os/linux as linux
 import std/os/posix as posix
 import std/rand/entropy as entropy
+import std/traits as traits
 
+@flat
 pub enum FsError {
     NotFound,
     PermissionDenied,
@@ -20,9 +25,11 @@ pub enum FsError {
     InvalidInput,
     NameTooLong,
     FileTooLarge,
+    Loop,
     Other(i32),
 }
 
+@flat
 pub enum FileKind {
     Regular,
     Directory,
@@ -36,6 +43,34 @@ pub struct Metadata {
     size: u64,
     mode: u32,
     mtime_ns: i64,
+}
+
+// Builder describing how to open or create a File.
+@flat
+pub struct OpenOptions {
+    read_flag: bool,
+    write_flag: bool,
+    append_flag: bool,
+    create_flag: bool,
+    create_new_flag: bool,
+    truncate_flag: bool,
+    file_mode: u32,
+}
+
+// Move-only owning handle for an open file descriptor on Linux x86-64.
+// Dropping File does not close its descriptor because Stria has no user-defined Drop hooks.
+// Close handles via File.close(move f) or defer { let _ = (File.close_mut(inout f) catch |_| {}) } across '?' paths.
+// When wrapping File in BufStreamWriter, call flush before into_inner so flush errors do not leak the descriptor.
+pub struct File {
+    fd: i32,
+}
+
+// One directory tree entry produced by walk_dir or walk_dir_each.
+pub struct WalkEntry {
+    path: String,
+    name: String,
+    kind: FileKind,
+    depth: usize,
 }
 
 @flat
@@ -56,14 +91,19 @@ struct RandSeedBuf {
 const DEFAULT_FILE_MODE: u32 = 420u32
 const DEFAULT_DIR_MODE: u32 = 493u32
 const MAX_REMOVE_DEPTH: usize = 256usize
+const MAX_SYMLINK_DEPTH: usize = 40usize
 const MAX_READ_INIT_CAP: usize = 16777216usize
+const INIT_LINK_CAP: usize = 256usize
+const MAX_LINK_CAP: usize = 65536usize
+const MAX_PATH_BYTES: usize = 4096usize
+const MAX_I64_U64: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
 
 fn map_errno(rc: i32) -> FsError {
     let code = if rc < 0 { -rc } else { rc }
     if code == linux.ENOENT {
         return FsError.NotFound
     }
-    if code == linux.EACCES {
+    if (code == linux.EACCES) or (code == linux.EPERM) {
         return FsError.PermissionDenied
     }
     if code == linux.EEXIST {
@@ -87,7 +127,422 @@ fn map_errno(rc: i32) -> FsError {
     if code == linux.EFBIG {
         return FsError.FileTooLarge
     }
+    if code == linux.ELOOP {
+        return FsError.Loop
+    }
     FsError.Other(code)
+}
+
+impl traits.Eq for FileKind {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Regular => match b { .Regular => true, _ => false },
+            .Directory => match b { .Directory => true, _ => false },
+            .Symlink => match b { .Symlink => true, _ => false },
+            .Other => match b { .Other => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for FileKind {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Regular => String.push_str(inout out, "regular"),
+            .Directory => String.push_str(inout out, "directory"),
+            .Symlink => String.push_str(inout out, "symlink"),
+            .Other => String.push_str(inout out, "other"),
+        }
+    }
+}
+
+impl traits.Debug for FileKind {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Regular => String.push_str(inout out, "FileKind.Regular"),
+            .Directory => String.push_str(inout out, "FileKind.Directory"),
+            .Symlink => String.push_str(inout out, "FileKind.Symlink"),
+            .Other => String.push_str(inout out, "FileKind.Other"),
+        }
+    }
+}
+
+impl traits.Eq for FsError {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .NotFound => match b { .NotFound => true, _ => false },
+            .PermissionDenied => match b { .PermissionDenied => true, _ => false },
+            .AlreadyExists => match b { .AlreadyExists => true, _ => false },
+            .NotADirectory => match b { .NotADirectory => true, _ => false },
+            .IsADirectory => match b { .IsADirectory => true, _ => false },
+            .DirectoryNotEmpty => match b { .DirectoryNotEmpty => true, _ => false },
+            .InvalidInput => match b { .InvalidInput => true, _ => false },
+            .NameTooLong => match b { .NameTooLong => true, _ => false },
+            .FileTooLarge => match b { .FileTooLarge => true, _ => false },
+            .Loop => match b { .Loop => true, _ => false },
+            .Other(ca) => match b { .Other(cb) => ca == cb, _ => false },
+        }
+    }
+}
+
+impl traits.Display for FsError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .NotFound => String.push_str(inout out, "entity not found"),
+            .PermissionDenied => String.push_str(inout out, "permission denied"),
+            .AlreadyExists => String.push_str(inout out, "entity already exists"),
+            .NotADirectory => String.push_str(inout out, "not a directory"),
+            .IsADirectory => String.push_str(inout out, "is a directory"),
+            .DirectoryNotEmpty => String.push_str(inout out, "directory not empty"),
+            .InvalidInput => String.push_str(inout out, "invalid input"),
+            .NameTooLong => String.push_str(inout out, "name too long"),
+            .FileTooLarge => String.push_str(inout out, "file too large"),
+            .Loop => String.push_str(inout out, "too many levels of symbolic links"),
+            .Other(code) => {
+                String.push_str(inout out, "os error ")
+                i32.fmt_display(in code, inout out)
+            }
+        }
+    }
+}
+
+impl traits.Debug for FsError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .NotFound => String.push_str(inout out, "FsError.NotFound"),
+            .PermissionDenied => String.push_str(inout out, "FsError.PermissionDenied"),
+            .AlreadyExists => String.push_str(inout out, "FsError.AlreadyExists"),
+            .NotADirectory => String.push_str(inout out, "FsError.NotADirectory"),
+            .IsADirectory => String.push_str(inout out, "FsError.IsADirectory"),
+            .DirectoryNotEmpty => String.push_str(inout out, "FsError.DirectoryNotEmpty"),
+            .InvalidInput => String.push_str(inout out, "FsError.InvalidInput"),
+            .NameTooLong => String.push_str(inout out, "FsError.NameTooLong"),
+            .FileTooLarge => String.push_str(inout out, "FsError.FileTooLarge"),
+            .Loop => String.push_str(inout out, "FsError.Loop"),
+            .Other(code) => {
+                String.push_str(inout out, "FsError.Other(")
+                i32.fmt_debug(in code, inout out)
+                String.push_str(inout out, ")")
+            }
+        }
+    }
+}
+
+impl Metadata {
+    // Returns true when metadata describes a regular file.
+    pub fn is_file(in m: Metadata) -> bool {
+        match m.kind {
+            .Regular => true,
+            _ => false,
+        }
+    }
+
+    // Returns true when metadata describes a directory.
+    pub fn is_dir(in m: Metadata) -> bool {
+        match m.kind {
+            .Directory => true,
+            _ => false,
+        }
+    }
+
+    // Returns true when metadata describes a symbolic link.
+    pub fn is_symlink(in m: Metadata) -> bool {
+        match m.kind {
+            .Symlink => true,
+            _ => false,
+        }
+    }
+
+    // Returns the byte length recorded in metadata.
+    pub fn len(in m: Metadata) -> u64 {
+        m.size
+    }
+
+    // Returns the lower 9 POSIX permission bits of metadata.
+    pub fn permissions(in m: Metadata) -> u32 {
+        m.mode & 0x1FFu32
+    }
+}
+
+impl OpenOptions {
+    // Creates default OpenOptions with all flags disabled and mode 0644.
+    pub fn new() -> OpenOptions {
+        OpenOptions.{
+            read_flag: false,
+            write_flag: false,
+            append_flag: false,
+            create_flag: false,
+            create_new_flag: false,
+            truncate_flag: false,
+            file_mode: DEFAULT_FILE_MODE,
+        }
+    }
+
+    // Enables or disables read access.
+    pub fn read(opts: OpenOptions, enable: bool) -> OpenOptions {
+        var next = opts
+        next.read_flag = enable
+        next
+    }
+
+    // Enables or disables write access.
+    pub fn write(opts: OpenOptions, enable: bool) -> OpenOptions {
+        var next = opts
+        next.write_flag = enable
+        next
+    }
+
+    // Enables or disables append mode.
+    pub fn append(opts: OpenOptions, enable: bool) -> OpenOptions {
+        var next = opts
+        next.append_flag = enable
+        next
+    }
+
+    // Enables or disables creating a missing file.
+    pub fn create(opts: OpenOptions, enable: bool) -> OpenOptions {
+        var next = opts
+        next.create_flag = enable
+        next
+    }
+
+    // Enables or disables exclusive creation that fails when the file exists.
+    pub fn create_new(opts: OpenOptions, enable: bool) -> OpenOptions {
+        var next = opts
+        next.create_new_flag = enable
+        next
+    }
+
+    // Enables or disables truncating an existing file to zero bytes.
+    pub fn truncate(opts: OpenOptions, enable: bool) -> OpenOptions {
+        var next = opts
+        next.truncate_flag = enable
+        next
+    }
+
+    // Sets the POSIX creation permission mode used when creating a new file.
+    pub fn mode(opts: OpenOptions, perm: u32) -> OpenOptions {
+        var next = opts
+        next.file_mode = perm & 0x0FFFu32
+        next
+    }
+
+    // Opens the file at p using the configured options.
+    pub fn open(in opts: OpenOptions, p: Str) -> File fails FsError {
+        let can_write = opts.write_flag or opts.append_flag
+        if !opts.read_flag and !can_write {
+            fail FsError.InvalidInput
+        }
+        if opts.truncate_flag and !opts.write_flag {
+            fail FsError.InvalidInput
+        }
+        if (opts.create_flag or opts.create_new_flag) and !can_write {
+            fail FsError.InvalidInput
+        }
+        var flags: i32 = if opts.read_flag and can_write {
+            linux.O_RDWR
+        } else if can_write {
+            linux.O_WRONLY
+        } else {
+            linux.O_RDONLY
+        }
+        if opts.create_new_flag {
+            flags = flags | linux.O_CREAT | linux.O_EXCL
+        } else if opts.create_flag {
+            flags = flags | linux.O_CREAT
+        }
+        if opts.append_flag {
+            flags = flags | linux.O_APPEND
+        }
+        if opts.truncate_flag and !opts.create_new_flag {
+            flags = flags | linux.O_TRUNC
+        }
+        flags = flags | linux.O_CLOEXEC
+        let fd = linux.openat(linux.AT_FDCWD, p, flags, opts.file_mode)
+        if fd < 0 {
+            fail map_errno(fd)
+        }
+        File.{ fd: fd }
+    }
+}
+
+impl File {
+    // Opens an existing file at p for reading.
+    pub fn open(p: Str) -> File fails FsError {
+        let opts = OpenOptions.read(OpenOptions.new(), true)
+        OpenOptions.open(in opts, p)?
+    }
+
+    // Creates or truncates the file at p for writing.
+    pub fn create(p: Str) -> File fails FsError {
+        let opts = OpenOptions.truncate(OpenOptions.create(OpenOptions.write(OpenOptions.new(), true), true), true)
+        OpenOptions.open(in opts, p)?
+    }
+
+    // Wraps a raw file descriptor into an owning File handle.
+    pub fn from_raw_fd(fd: i32) -> File {
+        File.{ fd: fd }
+    }
+
+    // Releases ownership of the file descriptor without closing it.
+    pub fn into_raw_fd(move f: File) -> i32 {
+        let File { fd } = move f
+        fd
+    }
+
+    // Returns the underlying raw file descriptor.
+    pub fn raw_fd(in f: File) -> i32 {
+        f.fd
+    }
+
+    // Closes f and consumes the handle, ignoring invalid negative descriptors.
+    pub fn close(move f: File) fails FsError {
+        let File { fd } = move f
+        if fd < 0 {
+            return
+        }
+        let rc = linux.close(fd)
+        if rc < 0 {
+            fail map_errno(rc)
+        }
+    }
+
+    // Closes f in place and sets its descriptor to -1 so repeated calls succeed safely.
+    pub fn close_mut(inout f: File) fails FsError {
+        if f.fd < 0 {
+            return
+        }
+        let fd = f.fd
+        f.fd = -1
+        let rc = linux.close(fd)
+        if rc < 0 {
+            fail map_errno(rc)
+        }
+    }
+
+    // Queries metadata from the open file descriptor via fstat.
+    pub fn metadata(in f: File) -> Metadata fails FsError {
+        let id = linux.fstat_identity(f.fd)
+        if id.rc < 0 {
+            fail map_errno(id.rc)
+        }
+        let size_u = if id.size < 0i64 { 0u64 } else { u64.trunc(id.size) }
+        let mtime_ns = (id.mtime_sec *% 1000000000i64) +% id.mtime_nsec
+        Metadata.{
+            kind: classify_mode(id.mode),
+            size: size_u,
+            mode: id.mode,
+            mtime_ns: mtime_ns,
+        }
+    }
+
+    // Truncates or extends the file to size bytes via ftruncate.
+    pub fn set_len(in f: File, size: u64) fails FsError {
+        if size > MAX_I64_U64 {
+            fail FsError.InvalidInput
+        }
+        let rc = linux.ftruncate(f.fd, i64.trunc(size))
+        if rc < 0 {
+            fail map_errno(rc)
+        }
+    }
+
+    // Synchronizes file data and metadata to storage via fsync.
+    pub fn sync_all(in f: File) fails FsError {
+        let rc = linux.fsync(f.fd)
+        if rc < 0 {
+            fail map_errno(rc)
+        }
+    }
+
+    // Synchronizes file data to storage via fdatasync.
+    pub fn sync_data(in f: File) fails FsError {
+        let rc = linux.fdatasync(f.fd)
+        if rc < 0 {
+            fail map_errno(rc)
+        }
+    }
+
+    // Reads bytes from f at byte offset without changing the file cursor.
+    pub fn read_at(in f: File, offset: u64, inout buf: view mut [u8]) -> usize fails FsError {
+        if offset > MAX_I64_U64 {
+            fail FsError.InvalidInput
+        }
+        let nr = linux.pread(f.fd, inout buf, i64.trunc(offset))
+        if nr < 0i64 {
+            fail map_errno(i32.trunc(nr))
+        }
+        usize.trunc(nr)
+    }
+
+    // Writes bytes to f at byte offset without changing the file cursor.
+    pub fn write_at(in f: File, offset: u64, data: view [u8]) -> usize fails FsError {
+        if offset > MAX_I64_U64 {
+            fail FsError.InvalidInput
+        }
+        let nw = linux.pwrite(f.fd, data, i64.trunc(offset))
+        if nw < 0i64 {
+            fail map_errno(i32.trunc(nw))
+        }
+        usize.trunc(nw)
+    }
+
+    // Updates POSIX permissions on the open file descriptor via fchmod.
+    pub fn set_permissions(in f: File, mode: u32) fails FsError {
+        let rc = linux.fchmod(f.fd, mode)
+        if rc < 0 {
+            fail map_errno(rc)
+        }
+    }
+}
+
+impl stream.Read for File {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        if Slice.len(dst) == 0usize {
+            return 0usize
+        }
+        let nr = linux.read_mut(self.fd, inout dst)
+        if nr < 0i64 {
+            fail stream.io_error_from_linux_errno(i32.trunc(-nr))
+        }
+        usize.trunc(nr)
+    }
+}
+
+impl stream.Write for File {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        if Slice.len(src) == 0usize {
+            return 0usize
+        }
+        let nw = linux.write(self.fd, src)
+        if nw < 0i64 {
+            fail stream.io_error_from_linux_errno(i32.trunc(-nw))
+        }
+        usize.trunc(nw)
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {
+        let _ = self.fd
+    }
+}
+
+impl stream.Seek for File {
+    fn seek(inout self: Self, pos: stream.SeekFrom) -> u64 fails stream.IoError {
+        let (offset, whence) = match pos {
+            .Start(off) => {
+                if off > MAX_I64_U64 {
+                    fail stream.IoError.InvalidInput
+                }
+                (i64.trunc(off), linux.SEEK_SET)
+            }
+            .Current(delta) => (delta, linux.SEEK_CUR),
+            .End(delta) => (delta, linux.SEEK_END),
+        }
+        let next = linux.lseek(self.fd, offset, whence)
+        if (next < 0i64) and (next >= -4095i64) {
+            fail stream.io_error_from_linux_errno(i32.trunc(-next))
+        }
+        u64.trunc(next)
+    }
 }
 
 fn classify_mode(mode: u32) -> FileKind {
@@ -126,6 +581,11 @@ pub fn stat(p: Str) -> Metadata fails FsError {
 // Queries metadata for p without following a final symbolic link.
 pub fn lstat(p: Str) -> Metadata fails FsError {
     stat_impl(p, false)?
+}
+
+// Queries metadata for p without following a final symbolic link.
+pub fn symlink_metadata(p: Str) -> Metadata fails FsError {
+    lstat(p)?
 }
 
 // Returns true when p resolves to an existing filesystem entry.
@@ -445,6 +905,429 @@ pub fn rename(from: Str, to: Str) fails FsError {
     }
 }
 
+// Copies regular file src to dst in 16 KiB streaming chunks, preserving permission bits.
+pub fn copy_file(src: Str, dst: Str) -> u64 fails FsError {
+    let src_fd = linux.openat(linux.AT_FDCWD, src, linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
+    if src_fd < 0 {
+        fail map_errno(src_fd)
+    }
+    let src_id = linux.fstat_identity(src_fd)
+    if src_id.rc < 0 {
+        let _ = linux.close(src_fd)
+        fail map_errno(src_id.rc)
+    }
+    let src_type = src_id.mode & linux.S_IFMT
+    if src_type == linux.S_IFDIR {
+        let _ = linux.close(src_fd)
+        fail FsError.IsADirectory
+    }
+    if src_type != linux.S_IFREG {
+        let _ = linux.close(src_fd)
+        fail FsError.InvalidInput
+    }
+    let (dst_stat_rc, dst_dev, dst_ino) = linux.stat_dev_ino(dst, true)
+    if (dst_stat_rc == 0) and (dst_dev == src_id.dev) and (dst_ino == src_id.ino) {
+        let _ = linux.close(src_fd)
+        return if src_id.size < 0i64 { 0u64 } else { u64.trunc(src_id.size) }
+    }
+    let perm = src_id.mode & 0x1FFu32
+    let dst_flags = linux.O_WRONLY | linux.O_CREAT | linux.O_CLOEXEC
+    let dst_fd = linux.openat(linux.AT_FDCWD, dst, dst_flags, perm)
+    if dst_fd < 0 {
+        let _ = linux.close(src_fd)
+        fail map_errno(dst_fd)
+    }
+    let dst_id = linux.fstat_identity(dst_fd)
+    if dst_id.rc < 0 {
+        let _ = linux.close(dst_fd)
+        let _ = linux.close(src_fd)
+        fail map_errno(dst_id.rc)
+    }
+    if (dst_id.dev == src_id.dev) and (dst_id.ino == src_id.ino) {
+        let _ = linux.close(dst_fd)
+        let _ = linux.close(src_fd)
+        return if src_id.size < 0i64 { 0u64 } else { u64.trunc(src_id.size) }
+    }
+    let chmod_rc = linux.fchmod(dst_fd, perm)
+    if chmod_rc < 0 {
+        let _ = linux.close(dst_fd)
+        let _ = linux.close(src_fd)
+        fail map_errno(chmod_rc)
+    }
+    if (dst_id.mode & linux.S_IFMT) == linux.S_IFREG {
+        let trunc_rc = linux.ftruncate(dst_fd, 0i64)
+        if trunc_rc < 0 {
+            let _ = linux.close(dst_fd)
+            let _ = linux.close(src_fd)
+            fail map_errno(trunc_rc)
+        }
+    }
+    var chunk = IoChunkBuf.{ ..zeroed }
+    var total: u64 = 0u64
+    loop {
+        let nr = linux.read(src_fd, Slice.as_mut(inout chunk.bytes))
+        if nr < 0i64 {
+            let _ = linux.close(dst_fd)
+            let _ = linux.close(src_fd)
+            fail map_errno(i32.trunc(nr))
+        }
+        if nr == 0i64 {
+            break
+        }
+        let got = usize.trunc(nr)
+        let _ = (write_all_fd(dst_fd, Slice.sub(Slice.as_view(chunk.bytes), 0usize, got)) catch |e| {
+            let _ = linux.close(dst_fd)
+            let _ = linux.close(src_fd)
+            fail e
+        })
+        total = total + u64.from(got)
+    }
+    let close_dst = linux.close(dst_fd)
+    let _ = linux.close(src_fd)
+    if close_dst < 0 {
+        fail map_errno(close_dst)
+    }
+    total
+}
+
+// Creates a symbolic link at link_path pointing to target.
+pub fn symlink(target: Str, link_path: Str) fails FsError {
+    let rc = linux.symlinkat(target, linux.AT_FDCWD, link_path)
+    if rc < 0 {
+        fail map_errno(rc)
+    }
+}
+
+// Creates a hard link at dst referencing existing entry src.
+pub fn hard_link(src: Str, dst: Str) fails FsError {
+    let rc = linux.linkat(linux.AT_FDCWD, src, linux.AT_FDCWD, dst, 0)
+    if rc < 0 {
+        fail map_errno(rc)
+    }
+}
+
+// Reads the target path of symbolic link p with a growing buffer to prevent truncation.
+pub fn read_link(p: Str) -> String needs Alloc fails FsError {
+    var capacity: usize = INIT_LINK_CAP
+    loop {
+        var buf = Vec.[u8].new()
+        Vec.resize(inout buf, capacity, 0u8)
+        var s = Vec.as_mut_slice(inout buf)
+        let nr = linux.readlinkat(linux.AT_FDCWD, p, inout s)
+        if nr < 0i64 {
+            fail map_errno(i32.trunc(nr))
+        }
+        let got = usize.trunc(nr)
+        if got < capacity {
+            return String.from_str(Slice.sub(Vec.as_slice(buf), 0usize, got))
+        }
+        if capacity >= MAX_LINK_CAP {
+            fail FsError.NameTooLong
+        }
+        capacity = capacity * 2usize
+    }
+}
+
+// Sets the POSIX permission bits on p via fchmodat.
+pub fn set_permissions(p: Str, mode: u32) fails FsError {
+    let rc = linux.fchmodat(linux.AT_FDCWD, p, mode)
+    if rc < 0 {
+        fail map_errno(rc)
+    }
+}
+
+fn validate_fs_path(p: Str) fails FsError {
+    let n = Slice.len(p)
+    if n == 0usize {
+        fail FsError.InvalidInput
+    }
+    if n >= MAX_PATH_BYTES {
+        fail FsError.NameTooLong
+    }
+    for i in 0usize..n {
+        if p[i] == 0u8 {
+            fail FsError.InvalidInput
+        }
+    }
+}
+
+fn get_cwd_internal() -> String needs Alloc fails FsError {
+    var capacity: usize = MAX_PATH_BYTES
+    loop {
+        var buf = Vec.[u8].new()
+        Vec.resize(inout buf, capacity, 0u8)
+        var s = Vec.as_mut_slice(inout buf)
+        let n = linux.getcwd(inout s)
+        if n >= 0i64 {
+            let got = usize.trunc(n)
+            return String.from_str(Slice.sub(Vec.as_slice(buf), 0usize, got))
+        }
+        let code = i32.trunc(-n)
+        if (code == linux.ERANGE) and (capacity < MAX_LINK_CAP) {
+            capacity = capacity * 2usize
+            continue
+        }
+        fail map_errno(-code)
+    }
+}
+
+// Resolves p to a canonical absolute path by expanding symbolic links and verifying existence.
+pub fn canonicalize(p: Str) -> String needs Alloc fails FsError {
+    validate_fs_path(p)?
+    let p_len = Slice.len(p)
+    var require_dir = (p_len > 1usize) and (p[p_len - 1usize] == '/')
+    var work = if path.is_absolute(p) {
+        String.from_str(p)
+    } else {
+        let cur = get_cwd_internal()?
+        path.join(String.as_str(cur), p)
+    }
+    var resolved = String.from_str("/")
+    var hops: usize = 0usize
+    var pos: usize = 0usize
+
+    loop {
+        var seg_start: usize = 0usize
+        var seg_end: usize = 0usize
+        var seg_kind: i32 = 0
+        {
+            let ws = String.as_str(work)
+            let wn = Slice.len(ws)
+            loop {
+                if (pos >= wn) or (ws[pos] != '/') {
+                    break
+                }
+                pos = pos + 1usize
+            }
+            if pos >= wn {
+                seg_kind = 0
+            } else {
+                seg_start = pos
+                var end = pos
+                loop {
+                    if (end >= wn) or (ws[end] == '/') {
+                        break
+                    }
+                    end = end + 1usize
+                }
+                seg_end = end
+                let seg = Slice.sub(ws, seg_start, seg_end)
+                if seg == "." {
+                    seg_kind = 1
+                } else if seg == ".." {
+                    seg_kind = 2
+                } else {
+                    seg_kind = 3
+                }
+            }
+        }
+        if seg_kind == 0 {
+            break
+        }
+        if seg_kind == 1 {
+            let rm = lstat(String.as_str(resolved))?
+            if !Metadata.is_dir(in rm) {
+                fail FsError.NotADirectory
+            }
+            pos = seg_end
+            continue
+        }
+        if seg_kind == 2 {
+            let rm = lstat(String.as_str(resolved))?
+            if !Metadata.is_dir(in rm) {
+                fail FsError.NotADirectory
+            }
+            let next_par = match path.parent(String.as_str(resolved)) {
+                .Some(parent_dir) => String.from_str(parent_dir),
+                .None => String.from_str("/"),
+            }
+            resolved = move next_par
+            pos = seg_end
+            continue
+        }
+        let candidate = path.join(String.as_str(resolved), Slice.sub(String.as_str(work), seg_start, seg_end))
+        let meta = lstat(String.as_str(candidate))?
+        match meta.kind {
+            .Symlink => {
+                hops = hops + 1usize
+                if hops > MAX_SYMLINK_DEPTH {
+                    fail FsError.Loop
+                }
+                let target = read_link(String.as_str(candidate))?
+                let target_s = String.as_str(target)
+                let target_len = Slice.len(target_s)
+                if target_len == 0usize {
+                    fail FsError.NotFound
+                }
+                var next_work = String.new()
+                var target_abs = false
+                {
+                    let ws = String.as_str(work)
+                    let wn = Slice.len(ws)
+                    let rest = Slice.sub(ws, seg_end, wn)
+                    if (Slice.len(rest) == 0usize) and (target_len > 1usize) and (target_s[target_len - 1usize] == '/') {
+                        require_dir = true
+                    }
+                    target_abs = path.is_absolute(target_s)
+                    next_work = String.with_capacity(target_len + Slice.len(rest))
+                    String.push_str(inout next_work, target_s)
+                    String.push_str(inout next_work, rest)
+                }
+                if target_abs {
+                    resolved = String.from_str("/")
+                }
+                work = move next_work
+                pos = 0usize
+            }
+            _ => {
+                resolved = move candidate
+                pos = seg_end
+            }
+        }
+    }
+
+    let final_meta = lstat(String.as_str(resolved))?
+    if require_dir and !Metadata.is_dir(in final_meta) {
+        fail FsError.NotADirectory
+    }
+    move resolved
+}
+
+fn push_sorted_dir_children(
+    dir_path: Str,
+    depth: usize,
+    extra_flags: i32,
+    inout stack: Vec[WalkEntry],
+) needs Alloc fails FsError {
+    var names = read_dir_with_flags(dir_path, extra_flags)?
+    algo.sort_vec.[String](inout names)
+    var i = Vec.len(names)
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        let name_s = String.as_str(names[i])
+        let child_p = path.join(dir_path, name_s)
+        var vanished = false
+        let meta = lstat(String.as_str(child_p)) catch |e| {
+            match e {
+                .NotFound => {
+                    vanished = true
+                    Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+                }
+                _ => fail e,
+            }
+        }
+        if vanished {
+            continue
+        }
+        Vec.push(
+            inout stack,
+            WalkEntry.{
+                path: move child_p,
+                name: String.from_str(name_s),
+                kind: meta.kind,
+                depth: depth,
+            },
+        )
+    }
+}
+
+fn can_descend(depth: usize, max_depth: Option[usize]) -> bool {
+    match max_depth {
+        .None => true,
+        .Some(limit) => depth < limit,
+    }
+}
+
+// Walks directory root in deterministic sorted pre-order without following directory symlinks.
+// Returning false from f stops traversal early.
+pub fn walk_dir_each(
+    root: Str,
+    max_depth: Option[usize],
+    move f: fn mut(in WalkEntry) -> bool needs ..
+) needs Alloc, .. fails FsError {
+    var cb = move f
+    let root_clean = strip_trailing_slashes(root)
+    match max_depth {
+        .Some(limit) => {
+            if limit == 0usize {
+                let m = stat(root_clean)?
+                if !Metadata.is_dir(in m) {
+                    fail FsError.NotADirectory
+                }
+                return
+            }
+        }
+        .None => {},
+    }
+    var stack = Vec.[WalkEntry].new()
+    push_sorted_dir_children(root_clean, 1usize, 0, inout stack)?
+    loop {
+        match Vec.pop(inout stack) {
+            .None => {
+                return
+            }
+            .Some(entry) => {
+                let keep_going = cb(in entry)
+                if !keep_going {
+                    return
+                }
+                let is_dir_entry = match entry.kind {
+                    .Directory => true,
+                    _ => false,
+                }
+                if is_dir_entry and can_descend(entry.depth, max_depth) {
+                    let _ = (push_sorted_dir_children(
+                        String.as_str(entry.path),
+                        entry.depth + 1usize,
+                        linux.O_NOFOLLOW,
+                        inout stack,
+                        ) catch |e| {
+                            match e {
+                                .NotFound | .Loop | .NotADirectory => {},
+                                _ => fail e,
+                            }
+                    })
+                }
+            }
+        }
+    }
+}
+
+// Collects all entries under directory root in deterministic sorted pre-order without following symlinks.
+pub fn walk_dir(root: Str, inout entries: Vec[WalkEntry]) needs Alloc fails FsError {
+    walk_dir_each(root, Option.[usize].None, |in entry| {
+        Vec.push(
+            inout entries,
+            WalkEntry.{
+                path: String.from_str(String.as_str(entry.path)),
+                name: String.from_str(String.as_str(entry.name)),
+                kind: entry.kind,
+                depth: entry.depth,
+            },
+        )
+        true
+    })?
+}
+
+// Collects entries under directory root up to max_depth levels without following symlinks.
+pub fn walk_dir_with_max_depth(root: Str, max_depth: usize, inout entries: Vec[WalkEntry]) needs Alloc fails FsError {
+    walk_dir_each(root, Option.[usize].Some(max_depth), |in entry| {
+        Vec.push(
+            inout entries,
+            WalkEntry.{
+                path: String.from_str(String.as_str(entry.path)),
+                name: String.from_str(String.as_str(entry.name)),
+                kind: entry.kind,
+                depth: entry.depth,
+            },
+        )
+        true
+    })?
+}
+
 fn make_test_root() -> String needs Alloc {
     let base = match linux.read_env("TMPDIR") {
         .Some(v) => if String.len(v) > 0usize { move v } else { String.from_str("/tmp") },
@@ -716,4 +1599,410 @@ test "fs ops guards remove_dir_all roots and enforces read_file_bounded limit" {
         assert(false)
     })
     assert(!exists(root_s))
+}
+
+@flat
+struct FileScratchBuf {
+    bytes: [u8; 32],
+}
+
+test "File OpenOptions Read Write Seek read_at write_at set_len sync and stream composition" {
+    let root = make_test_root()
+    let root_s = String.as_str(root)
+    let _ = (mkdir(root_s) catch |_| assert(false))
+
+    let fpath = path.join(root_s, "stream.dat")
+    let fpath_s = String.as_str(fpath)
+
+    // Invalid OpenOptions combinations fail with InvalidInput.
+    var bad_opts = false
+    let _ = (OpenOptions.open(in OpenOptions.new(), fpath_s) catch |e| {
+        bad_opts = FsError.eq(e, FsError.InvalidInput)
+        File.from_raw_fd(-1)
+    })
+    assert(bad_opts)
+
+    // Create exclusively with OpenOptions and write via BufStreamWriter[File].
+    let opts_new = OpenOptions.mode(
+        OpenOptions.create_new(OpenOptions.write(OpenOptions.read(OpenOptions.new(), true), true), true),
+        384u32,
+    )
+    let f1 = OpenOptions.open(in opts_new, fpath_s) catch |_| {
+        assert(false)
+        File.from_raw_fd(-1)
+    }
+    assert(File.raw_fd(in f1) >= 0)
+
+    // Second create_new on existing path fails AlreadyExists.
+    var saw_exists = false
+    let _ = (OpenOptions.open(in opts_new, fpath_s) catch |e| {
+        saw_exists = FsError.eq(e, FsError.AlreadyExists)
+        File.from_raw_fd(-1)
+    })
+    assert(saw_exists)
+
+    var bw = stream.BufStreamWriter.[File].with_capacity(move f1, 8usize)
+    let _ = (stream.write_str(inout bw, "alpha\nbeta\ngamma") catch |_| assert(false))
+    var f1_back = stream.BufStreamWriter.[File].into_inner(move bw) catch |_| {
+        assert(false)
+        File.from_raw_fd(-1)
+    }
+    let _ = (File.sync_data(in f1_back) catch |_| assert(false))
+    let _ = (File.sync_all(in f1_back) catch |_| assert(false))
+
+    // Positional write_at and read_at do not disturb the file cursor.
+    let pos_before = stream.stream_position(inout f1_back) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert(pos_before == 16u64)
+    let wrote_at = File.write_at(in f1_back, 6u64, "BETA") catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(wrote_at == 4usize)
+    let pos_after = stream.stream_position(inout f1_back) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert(pos_after == 16u64)
+
+    var pat = FileScratchBuf.{ ..zeroed }
+    var pat_sub = Slice.sub(Slice.as_mut(inout pat.bytes), 0usize, 10usize)
+    let read_at_n = File.read_at(in f1_back, 0u64, inout pat_sub) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(read_at_n == 10usize)
+    assert(Slice.sub(Slice.as_view(pat.bytes), 0usize, 10usize) == "alpha\nBETA")
+
+    // Seek Start, Current, End, and negative seek before start error.
+    let s_start = File.seek(inout f1_back, stream.SeekFrom.Start(6u64)) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert(s_start == 6u64)
+    let s_cur = File.seek(inout f1_back, stream.SeekFrom.Current(5i64)) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert(s_cur == 11u64)
+    let s_end = File.seek(inout f1_back, stream.SeekFrom.End(-5i64)) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert(s_end == 11u64)
+    var bad_seek = false
+    let _ = (File.seek(inout f1_back, stream.SeekFrom.Current(-100i64)) catch |e| {
+        bad_seek = stream.IoError.eq(e, stream.IoError.InvalidInput)
+        0u64
+    })
+    assert(bad_seek)
+
+    // Metadata, set_len, and double-close guard.
+    let meta1 = File.metadata(in f1_back) catch |_| {
+        assert(false)
+        Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    assert(Metadata.is_file(in meta1) and (Metadata.len(in meta1) == 16u64))
+    let _ = (File.set_len(in f1_back, 10u64) catch |_| assert(false))
+    let meta2 = File.metadata(in f1_back) catch |_| {
+        assert(false)
+        Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    assert(Metadata.len(in meta2) == 10u64)
+
+    // Safe double close via close_mut and close.
+    let _ = (File.close_mut(inout f1_back) catch |_| assert(false))
+    assert(File.raw_fd(in f1_back) == -1)
+    let _ = (File.close_mut(inout f1_back) catch |_| assert(false))
+    let _ = (File.close(move f1_back) catch |_| assert(false))
+
+    // Read back via BufStreamReader[File] and stream.copy into File.create.
+    let rf = File.open(fpath_s) catch |_| {
+        assert(false)
+        File.from_raw_fd(-1)
+    }
+    var br = stream.BufStreamReader.[File].with_capacity(move rf, 4usize)
+    var line1 = String.new()
+    let l1_n = stream.read_line(inout br, inout line1) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(l1_n == 6usize)
+    assert(String.as_str(line1) == "alpha\n")
+    let dst_p = path.join(root_s, "copied_tail.dat")
+    var wf = File.create(String.as_str(dst_p)) catch |_| {
+        assert(false)
+        File.from_raw_fd(-1)
+    }
+    let copied = stream.copy(inout br, inout wf) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert(copied == 4u64)
+    let rf_back = stream.BufStreamReader.[File].into_inner(move br)
+    let _ = (File.close(move rf_back) catch |_| assert(false))
+    let _ = (File.close(move wf) catch |_| assert(false))
+    let tail_s = read_to_string(String.as_str(dst_p)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(tail_s) == "BETA")
+
+    // Embedded NUL path fails InvalidInput.
+    var nul_bytes = Vec.[u8].new()
+    Vec.push(inout nul_bytes, 'a')
+    Vec.push(inout nul_bytes, 0u8)
+    Vec.push(inout nul_bytes, 'b')
+    var saw_nul = false
+    let _ = (File.open(Vec.as_slice(nul_bytes)) catch |e| {
+        saw_nul = FsError.eq(e, FsError.InvalidInput)
+        File.from_raw_fd(-1)
+    })
+    assert(saw_nul)
+
+    let _ = (remove_dir_all(root_s) catch |_| assert(false))
+}
+
+test "fs ops copy_file symlink hard_link read_link permissions canonicalize and walk_dir" {
+    let root = make_test_root()
+    let root_s = String.as_str(root)
+    let _ = (mkdir(root_s) catch |_| assert(false))
+
+    let sub_a = path.join(root_s, "a")
+    let sub_b = path.join(root_s, "b")
+    let _ = (mkdir(String.as_str(sub_a)) catch |_| assert(false))
+    let _ = (mkdir(String.as_str(sub_b)) catch |_| assert(false))
+
+    let orig = path.join(String.as_str(sub_a), "orig.txt")
+    let _ = (write_file(String.as_str(orig), "payload-12345") catch |_| assert(false))
+    let _ = (set_permissions(String.as_str(orig), 420u32) catch |_| assert(false))
+    let orig_meta = stat(String.as_str(orig)) catch |_| {
+        assert(false)
+        Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    assert(Metadata.permissions(in orig_meta) == 420u32)
+
+    // copy_file preserves bytes and permissions, narrows permissions on overwrite, and avoids same-file truncation.
+    let copy_dst = path.join(String.as_str(sub_b), "copy.txt")
+    let n_copied = copy_file(String.as_str(orig), String.as_str(copy_dst)) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert(n_copied == 13u64)
+    let copy_s = read_to_string(String.as_str(copy_dst)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(copy_s) == "payload-12345")
+    let same_copied = copy_file(String.as_str(orig), String.as_str(orig)) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert(same_copied == 13u64)
+    let orig_after = read_to_string(String.as_str(orig)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(orig_after) == "payload-12345")
+
+    // Copying a 0600 file onto an existing 0644 file narrows destination permissions to 0600.
+    let secret_src = path.join(String.as_str(sub_a), "secret.txt")
+    let _ = (write_file(String.as_str(secret_src), "secret") catch |_| assert(false))
+    let _ = (set_permissions(String.as_str(secret_src), 384u32) catch |_| assert(false))
+    let wide_dst = path.join(String.as_str(sub_b), "wide.txt")
+    let _ = (write_file(String.as_str(wide_dst), "old-longer-content") catch |_| assert(false))
+    let _ = (set_permissions(String.as_str(wide_dst), 420u32) catch |_| assert(false))
+    let narrow_n = copy_file(String.as_str(secret_src), String.as_str(wide_dst)) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert(narrow_n == 6u64)
+    let wide_meta = stat(String.as_str(wide_dst)) catch |_| {
+        assert(false)
+        Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    assert(Metadata.permissions(in wide_meta) == 384u32)
+    let wide_s = read_to_string(String.as_str(wide_dst)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(wide_s) == "secret")
+    let _ = (remove_file(String.as_str(secret_src)) catch |_| assert(false))
+    let _ = (remove_file(String.as_str(wide_dst)) catch |_| assert(false))
+
+    // hard_link shares content with source.
+    let hl_path = path.join(String.as_str(sub_b), "hard.txt")
+    let _ = (hard_link(String.as_str(orig), String.as_str(hl_path)) catch |_| assert(false))
+    let hl_text = read_to_string(String.as_str(hl_path)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(hl_text) == "payload-12345")
+
+    // symlink, symlink_metadata, read_link (including long target > 256 bytes).
+    let sl_path = path.join(root_s, "link_to_orig")
+    let _ = (symlink(String.as_str(orig), String.as_str(sl_path)) catch |_| assert(false))
+    let sl_meta = symlink_metadata(String.as_str(sl_path)) catch |_| {
+        assert(false)
+        Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    assert(Metadata.is_symlink(in sl_meta))
+    let sl_target = read_link(String.as_str(sl_path)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(sl_target) == String.as_str(orig))
+
+    var long_target = String.new()
+    for _ in 0usize..30usize {
+        String.push_str(inout long_target, "segment_01/")
+    }
+    let long_sl = path.join(root_s, "long_link")
+    let _ = (symlink(String.as_str(long_target), String.as_str(long_sl)) catch |_| assert(false))
+    let read_long = read_link(String.as_str(long_sl)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(read_long) == String.as_str(long_target))
+    let _ = (remove_file(String.as_str(long_sl)) catch |_| assert(false))
+
+    // canonicalize resolves symlinks, relative paths, root parent clamping, and error cases.
+    let canon_root = canonicalize(root_s) catch |_| {
+        assert(false)
+        String.new()
+    }
+    let messy = path.join(String.as_str(sub_b), "../link_to_orig")
+    let canon_orig = canonicalize(String.as_str(messy)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    let expected_canon = path.join(String.as_str(canon_root), "a/orig.txt")
+    assert(String.as_str(canon_orig) == String.as_str(expected_canon))
+
+    // Trailing slash on regular file fails NotADirectory.
+    let file_slash = String.fmt("{}/", String.as_str(orig))
+    var saw_not_dir = false
+    let _ = (canonicalize(String.as_str(file_slash)) catch |e| {
+        saw_not_dir = FsError.eq(e, FsError.NotADirectory)
+        String.new()
+    })
+    assert(saw_not_dir)
+
+    // Dangling symlink fails NotFound.
+    let dangling = path.join(root_s, "dangling_link")
+    let _ = (symlink("does_not_exist_target", String.as_str(dangling)) catch |_| assert(false))
+    var saw_dangling = false
+    let _ = (canonicalize(String.as_str(dangling)) catch |e| {
+        saw_dangling = FsError.eq(e, FsError.NotFound)
+        String.new()
+    })
+    assert(saw_dangling)
+    let _ = (remove_file(String.as_str(dangling)) catch |_| assert(false))
+
+    // Relative path resolves against cwd and ".." above "/" stays at "/".
+    let canon_dot = canonicalize(".") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(path.is_absolute(String.as_str(canon_dot)))
+    let canon_above_root = canonicalize("/../../..") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(canon_above_root) == "/")
+
+    let loop_a = path.join(root_s, "loop_a")
+    let loop_b = path.join(root_s, "loop_b")
+    let _ = (symlink(String.as_str(loop_b), String.as_str(loop_a)) catch |_| assert(false))
+    let _ = (symlink(String.as_str(loop_a), String.as_str(loop_b)) catch |_| assert(false))
+    var saw_loop = false
+    let _ = (canonicalize(String.as_str(loop_a)) catch |e| {
+        saw_loop = FsError.eq(e, FsError.Loop)
+        String.new()
+    })
+    assert(saw_loop)
+    let _ = (remove_file(String.as_str(loop_a)) catch |_| assert(false))
+    let _ = (remove_file(String.as_str(loop_b)) catch |_| assert(false))
+
+    // walk_dir does not follow directory symlinks inside the tree (avoids cycles).
+    let dir_cycle = path.join(String.as_str(sub_a), "back_to_root")
+    let _ = (symlink(root_s, String.as_str(dir_cycle)) catch |_| assert(false))
+
+    var walked = Vec.[WalkEntry].new()
+    let _ = (walk_dir(root_s, inout walked) catch |_| assert(false))
+    // Deterministic pre-order: a, a/back_to_root, a/orig.txt, b, b/copy.txt, b/hard.txt, link_to_orig
+    assert(Vec.len(walked) == 7usize)
+    assert((String.as_str(walked[0usize].name) == "a") and (walked[0usize].depth == 1usize))
+    assert((String.as_str(walked[1usize].name) == "back_to_root") and (walked[1usize].depth == 2usize))
+    assert(FileKind.eq(walked[1usize].kind, FileKind.Symlink))
+    assert((String.as_str(walked[2usize].name) == "orig.txt") and (walked[2usize].depth == 2usize))
+    assert((String.as_str(walked[3usize].name) == "b") and (walked[3usize].depth == 1usize))
+    assert((String.as_str(walked[4usize].name) == "copy.txt") and (walked[4usize].depth == 2usize))
+    assert((String.as_str(walked[5usize].name) == "hard.txt") and (walked[5usize].depth == 2usize))
+    assert((String.as_str(walked[6usize].name) == "link_to_orig") and (walked[6usize].depth == 1usize))
+
+    // max_depth = 0 on directory yields 0 entries, on regular file fails NotADirectory, on missing fails NotFound.
+    var depth0 = Vec.[WalkEntry].new()
+    let _ = (walk_dir_with_max_depth(root_s, 0usize, inout depth0) catch |_| assert(false))
+    assert(Vec.len(depth0) == 0usize)
+
+    var walk_file_err = false
+    let _ = (walk_dir_with_max_depth(String.as_str(orig), 0usize, inout depth0) catch |e| {
+        walk_file_err = FsError.eq(e, FsError.NotADirectory)
+    })
+    assert(walk_file_err)
+
+    let missing_walk_p = path.join(root_s, "missing_dir_for_walk")
+    var walk_missing_err = false
+    let _ = (walk_dir_with_max_depth(String.as_str(missing_walk_p), 0usize, inout depth0) catch |e| {
+        walk_missing_err = FsError.eq(e, FsError.NotFound)
+    })
+    assert(walk_missing_err)
+
+    // max_depth = 1 visits only direct children.
+    var depth1 = Vec.[WalkEntry].new()
+    let _ = (walk_dir_with_max_depth(root_s, 1usize, inout depth1) catch |_| assert(false))
+    assert(Vec.len(depth1) == 3usize)
+
+    // Early stop via walk_dir_each callback returning false.
+    var visited: usize = 0usize
+    let _ = (walk_dir_each(root_s, Option.[usize].None, |in _e| {
+        visited = visited + 1usize
+        visited < 2usize
+        }) catch |_| assert(false))
+    assert(visited == 2usize)
+
+    let _ = (remove_dir_all(root_s) catch |_| assert(false))
+}
+
+test "fs ops passes strict TestingAllocator leak checks" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        let root = make_test_root()
+        let root_s = String.as_str(root)
+        let _ = (mkdir(root_s) catch |_| assert(false))
+        let f = path.join(root_s, "leak_check.txt")
+        let _ = (write_file(String.as_str(f), "clean") catch |_| assert(false))
+        let c = canonicalize(String.as_str(f)) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.len(c) > 0usize)
+        var walked = Vec.[WalkEntry].new()
+        let _ = (walk_dir(root_s, inout walked) catch |_| assert(false))
+        assert(Vec.len(walked) == 1usize)
+        let err_s = traits.to_display_string(FsError.Loop)
+        assert(String.len(err_s) > 0usize)
+        let _ = (remove_dir_all(root_s) catch |_| assert(false))
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

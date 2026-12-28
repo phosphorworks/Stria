@@ -1,0 +1,289 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/fs
+
+// Facade re-exporting filesystem operations from std/fs/ops and path utilities from std/fs/path.
+// Targets Linux x86-64 via std/fs/ops.
+
+import std/fs/ops as ops
+import std/fs/path as path
+import std/io/stream as stream
+import std/mem as mem
+import std/os/linux as linux
+import std/rand/entropy as entropy
+
+// ---- Filesystem types ----
+pub type FsError = ops.FsError
+pub type FileKind = ops.FileKind
+pub type Metadata = ops.Metadata
+pub type OpenOptions = ops.OpenOptions
+pub type File = ops.File
+pub type WalkEntry = ops.WalkEntry
+
+// ---- Metadata and query operations ----
+pub fn stat(p: Str) -> Metadata fails FsError { ops.stat(p)? }
+pub fn lstat(p: Str) -> Metadata fails FsError { ops.lstat(p)? }
+pub fn symlink_metadata(p: Str) -> Metadata fails FsError { ops.symlink_metadata(p)? }
+pub fn exists(p: Str) -> bool { ops.exists(p) }
+pub fn is_file(p: Str) -> bool { ops.is_file(p) }
+pub fn is_dir(p: Str) -> bool { ops.is_dir(p) }
+
+// ---- Whole-file read and write operations ----
+pub fn read_file(p: Str) -> Vec[u8] needs Alloc fails FsError { ops.read_file(p)? }
+pub fn read_file_bounded(p: Str, max_bytes: usize) -> Vec[u8] needs Alloc fails FsError { ops.read_file_bounded(p, max_bytes)? }
+pub fn read_to_string(p: Str) -> String needs Alloc fails FsError { ops.read_to_string(p)? }
+pub fn write_file(p: Str, data: view [u8]) fails FsError { ops.write_file(p, data)? }
+pub fn append_file(p: Str, data: view [u8]) fails FsError { ops.append_file(p, data)? }
+
+// ---- Directory, link, permission, and traversal operations ----
+pub fn copy_file(src: Str, dst: Str) -> u64 fails FsError { ops.copy_file(src, dst)? }
+pub fn symlink(target: Str, link_path: Str) fails FsError { ops.symlink(target, link_path)? }
+pub fn hard_link(src: Str, dst: Str) fails FsError { ops.hard_link(src, dst)? }
+pub fn read_link(p: Str) -> String needs Alloc fails FsError { ops.read_link(p)? }
+pub fn set_permissions(p: Str, mode: u32) fails FsError { ops.set_permissions(p, mode)? }
+pub fn canonicalize(p: Str) -> String needs Alloc fails FsError { ops.canonicalize(p)? }
+pub fn mkdir(p: Str) fails FsError { ops.mkdir(p)? }
+pub fn mkdir_all(p: Str) fails FsError { ops.mkdir_all(p)? }
+pub fn remove_file(p: Str) fails FsError { ops.remove_file(p)? }
+pub fn remove_dir(p: Str) fails FsError { ops.remove_dir(p)? }
+pub fn remove_dir_all(p: Str) needs Alloc fails FsError { ops.remove_dir_all(p)? }
+pub fn rename(from: Str, to: Str) fails FsError { ops.rename(from, to)? }
+pub fn read_dir(p: Str) -> Vec[String] needs Alloc fails FsError { ops.read_dir(p)? }
+pub fn walk_dir(root: Str, inout entries: Vec[WalkEntry]) needs Alloc fails FsError { ops.walk_dir(root, inout entries)? }
+pub fn walk_dir_with_max_depth(root: Str, max_depth: usize, inout entries: Vec[WalkEntry]) needs Alloc fails FsError {
+    ops.walk_dir_with_max_depth(root, max_depth, inout entries)?
+}
+pub fn walk_dir_each(
+    root: Str,
+    max_depth: Option[usize],
+    move f: fn mut(in WalkEntry) -> bool needs ..
+) needs Alloc, .. fails FsError {
+    ops.walk_dir_each(root, max_depth, move f)?
+}
+
+// ---- Portable POSIX path utilities ----
+pub fn is_absolute(p: Str) -> bool { path.is_absolute(p) }
+pub fn is_relative(p: Str) -> bool { path.is_relative(p) }
+pub fn parent(p: Str) -> Option[Str] { path.parent(p) }
+pub fn file_name(p: Str) -> Option[Str] { path.file_name(p) }
+pub fn file_stem(p: Str) -> Option[Str] { path.file_stem(p) }
+pub fn extension(p: Str) -> Option[Str] { path.extension(p) }
+pub fn with_file_name(p: Str, name: Str) -> String needs Alloc { path.with_file_name(p, name) }
+pub fn with_extension(p: Str, ext: Str) -> String needs Alloc { path.with_extension(p, ext) }
+pub fn join(base: Str, rel: Str) -> String needs Alloc { path.join(base, rel) }
+pub fn join_many(parts: view [Str]) -> String needs Alloc { path.join_many(parts) }
+pub fn normalize(p: Str) -> String needs Alloc { path.normalize(p) }
+pub fn strip_prefix(p: Str, base: Str) -> Option[Str] { path.strip_prefix(p, base) }
+pub fn starts_with_path(p: Str, base: Str) -> bool { path.starts_with_path(p, base) }
+pub fn ends_with_path(p: Str, suffix: Str) -> bool { path.ends_with_path(p, suffix) }
+pub fn relative_to(p: Str, base: Str) -> Option[String] needs Alloc { path.relative_to(p, base) }
+pub fn split_components(p: Str) -> Vec[String] needs Alloc { path.split_components(p) }
+pub fn components_each(p: Str, move f: fn mut(Str) needs ..) needs .. { path.components_each(p, move f) }
+
+@flat
+struct FacadeRandBuf {
+    bytes: [u8; 8],
+}
+
+fn make_facade_test_root() -> String needs Alloc {
+    let base = match linux.read_env("TMPDIR") {
+        .Some(v) => if String.len(v) > 0usize { move v } else { String.from_str("/tmp") },
+        .None => String.from_str("/tmp"),
+    }
+    var seed = FacadeRandBuf.{ ..zeroed }
+    var sm = Slice.as_mut(inout seed.bytes)
+    let ok = entropy.fill(inout sm)
+    var r: u64 = 0u64
+    for i in 0usize..8usize {
+        r = (r << 8u64) | u64.from(seed.bytes[i])
+    }
+    if !ok {
+        r = r ^ bitcast.[u64](linux.clock_monotonic_ns())
+    }
+    let leaf = String.fmt("stria_fs_facade_{}_{}", i64.from(linux.getpid()), r)
+    join(String.as_str(base), String.as_str(leaf))
+}
+
+test "std fs facade re-exports ops and path end to end" {
+    // Path facade checks.
+    assert(is_absolute("/a/b") and is_relative("a/b"))
+    let parts: [Str; 3] = ["/a", "b", "c.tar.gz"]
+    let joined = join_many(Slice.as_view(parts))
+    assert(String.as_str(joined) == "/a/b/c.tar.gz")
+    let norm_v = normalize("/a/./b/../c")
+    assert(String.as_str(norm_v) == "/a/c")
+    assert(starts_with_path("/a/b/c.tar.gz", "/a/b"))
+    assert(ends_with_path("/a/b/c.tar.gz", "b/c.tar.gz"))
+    match strip_prefix("/a/b/c.tar.gz", "/a") {
+        .Some(s) => assert(s == "b/c.tar.gz"),
+        .None => assert(false),
+    }
+    match parent("/a/b/c.tar.gz") {
+        .Some(p) => assert(p == "/a/b"),
+        .None => assert(false),
+    }
+    match file_name("/a/b/c.tar.gz") {
+        .Some(nm) => assert(nm == "c.tar.gz"),
+        .None => assert(false),
+    }
+    match file_stem("/a/b/c.tar.gz") {
+        .Some(st) => assert(st == "c.tar"),
+        .None => assert(false),
+    }
+    match extension("/a/b/c.tar.gz") {
+        .Some(ex) => assert(ex == "gz"),
+        .None => assert(false),
+    }
+    let wfn = with_file_name("/a/b/c.tar.gz", "d.txt")
+    assert(String.as_str(wfn) == "/a/b/d.txt")
+    let wex = with_extension("/a/b/c.tar.gz", "xz")
+    assert(String.as_str(wex) == "/a/b/c.tar.xz")
+    match relative_to("/a/b/c", "/a/d") {
+        .Some(rel) => assert(String.as_str(rel) == "../b/c"),
+        .None => assert(false),
+    }
+    let comps = split_components("/a/b")
+    assert(Vec.len(comps) == 3usize)
+    var c_cnt: usize = 0usize
+    components_each("/a/b", |_| {
+        c_cnt = c_cnt + 1usize
+    })
+    assert(c_cnt == 3usize)
+
+    // Filesystem facade checks.
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        let root = make_facade_test_root()
+        let root_s = String.as_str(root)
+        let _ = (mkdir(root_s) catch |_| assert(false))
+        let sub = join(root_s, "dir/nested")
+        let _ = (mkdir_all(String.as_str(sub)) catch |_| assert(false))
+        assert(exists(String.as_str(sub)) and is_dir(String.as_str(sub)))
+
+        let f1 = join(String.as_str(sub), "one.txt")
+        let _ = (write_file(String.as_str(f1), "hello") catch |_| assert(false))
+        let _ = (append_file(String.as_str(f1), "!") catch |_| assert(false))
+        assert(is_file(String.as_str(f1)))
+        let rf_bytes = read_file(String.as_str(f1)) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.as_slice(rf_bytes) == "hello!")
+        let rfb_bytes = read_file_bounded(String.as_str(f1), 6usize) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.as_slice(rfb_bytes) == "hello!")
+        let rts = read_to_string(String.as_str(f1)) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(rts) == "hello!")
+
+        let f2 = join(String.as_str(sub), "two.txt")
+        let copied_n = copy_file(String.as_str(f1), String.as_str(f2)) catch |_| {
+            assert(false)
+            0u64
+        }
+        assert(copied_n == 6u64)
+        let _ = (set_permissions(String.as_str(f2), 420u32) catch |_| assert(false))
+
+        let hl = join(String.as_str(sub), "hard.txt")
+        let _ = (hard_link(String.as_str(f1), String.as_str(hl)) catch |_| assert(false))
+        let sl = join(String.as_str(sub), "sym.txt")
+        let _ = (symlink(String.as_str(f1), String.as_str(sl)) catch |_| assert(false))
+        let sl_target = read_link(String.as_str(sl)) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(sl_target) == String.as_str(f1))
+
+        let sm = symlink_metadata(String.as_str(sl)) catch |_| {
+            assert(false)
+            Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+        }
+        let lm = lstat(String.as_str(sl)) catch |_| {
+            assert(false)
+            Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+        }
+        let st_m = stat(String.as_str(sl)) catch |_| {
+            assert(false)
+            Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+        }
+        assert(Metadata.is_symlink(in sm) and Metadata.is_symlink(in lm) and Metadata.is_file(in st_m))
+
+        let c1 = canonicalize(String.as_str(sl)) catch |_| {
+            assert(false)
+            String.new()
+        }
+        let c2 = canonicalize(String.as_str(f1)) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(is_absolute(String.as_str(c1)))
+        assert(String.as_str(c1) == String.as_str(c2))
+
+        // Instantiate exported FsError type alias via an expected NotFound error.
+        let missing_p = join(root_s, "does_not_exist.txt")
+        var saw_not_found = false
+        let _ = (stat(String.as_str(missing_p)) catch |e| {
+            let fs_err: FsError = e
+            match fs_err {
+                .NotFound => {
+                    saw_not_found = true
+                }
+                _ => assert(false),
+            }
+            Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+        })
+        assert(saw_not_found)
+
+        let opts = OpenOptions.read(OpenOptions.write(OpenOptions.create(OpenOptions.new(), true), true), true)
+        let f3 = join(String.as_str(sub), "stream.txt")
+        var fh = OpenOptions.open(in opts, String.as_str(f3)) catch |_| {
+            assert(false)
+            File.from_raw_fd(-1)
+        }
+        let _ = (stream.write_str(inout fh, "stream-ok") catch |_| assert(false))
+        let _ = (File.close(move fh) catch |_| assert(false))
+
+        let f3_renamed = join(String.as_str(sub), "stream2.txt")
+        let _ = (rename(String.as_str(f3), String.as_str(f3_renamed)) catch |_| assert(false))
+
+        let dir_names = read_dir(String.as_str(sub)) catch |_| {
+            assert(false)
+            Vec.[String].new()
+        }
+        assert(Vec.len(dir_names) == 5usize)
+
+        var entries = Vec.[WalkEntry].new()
+        let _ = (walk_dir(root_s, inout entries) catch |_| assert(false))
+        assert(Vec.len(entries) == 7usize)
+
+        var d1 = Vec.[WalkEntry].new()
+        let _ = (walk_dir_with_max_depth(root_s, 1usize, inout d1) catch |_| assert(false))
+        assert(Vec.len(d1) == 1usize)
+
+        var seen: usize = 0usize
+        let _ = (walk_dir_each(root_s, Option.[usize].Some(1usize), |in _e| {
+            seen = seen + 1usize
+            true
+            }) catch |_| assert(false))
+        assert(seen == 1usize)
+
+        let empty_d = join(root_s, "empty_d")
+        let _ = (mkdir(String.as_str(empty_d)) catch |_| assert(false))
+        let _ = (remove_dir(String.as_str(empty_d)) catch |_| assert(false))
+        let _ = (remove_file(String.as_str(f3_renamed)) catch |_| assert(false))
+        let _ = (remove_dir_all(root_s) catch |_| assert(false))
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
