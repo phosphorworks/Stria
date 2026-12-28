@@ -21,6 +21,7 @@ pub fn reset_fn_local_state(inout ck: sema_model.Checker) {
     Vec.clear(inout ck.local_alloc_origin_depth)
     Vec.clear(inout ck.local_has_alloc_origin_depth)
     Vec.clear(inout ck.local_origin_root)
+    Vec.clear(inout ck.local_origin_col)
     Vec.clear(inout ck.local_origin_is_param)
     Vec.clear(inout ck.fn_linear_locals)
     Vec.clear(inout ck.fn_borrow_locals)
@@ -100,6 +101,57 @@ pub fn set_local_origin_root(inout ck: sema_model.Checker, lid: u32, orig: u32) 
         if (orig > 0u32) and (!sema_model.vec_contains_u32(ck.fn_borrow_locals, lid)) {
             Vec.push(inout ck.fn_borrow_locals, lid)
         }
+    }
+}
+
+pub fn local_origin_col_of(in ck: sema_model.Checker, lid: u32) -> u32 {
+    if (lid == 0u32) or (lid < ck.fn_local_base) { return 0u32 }
+    let idx = usize.from(lid - ck.fn_local_base)
+    if idx < Vec.len(ck.local_origin_col) { ck.local_origin_col[idx] } else { 0u32 }
+}
+
+pub fn set_local_origin_col(inout ck: sema_model.Checker, lid: u32, col: u32) {
+    if (lid == 0u32) or (lid < ck.fn_local_base) { return }
+    let idx = usize.from(lid - ck.fn_local_base)
+    if idx < Vec.len(ck.local_origin_col) {
+        ck.local_origin_col[idx] = col
+    }
+}
+
+pub fn propagate_pattern_origin_col(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    pat: u32,
+    col: u32,
+) {
+    if pat == ast.INVALID_NODE { return }
+    let pi = usize.from(pat)
+    let pk = pool.kinds[pi]
+    if pk == ast.NODE_PATTERN_PATH {
+        if (pi < Vec.len(ck.out[0usize].node_target_kinds)) and
+            (ck.out[0usize].node_target_kinds[pi] == sema_model.TGT_LOCAL) {
+            let lid = ck.out[0usize].node_targets[pi]
+            set_local_origin_col(inout ck, lid, col)
+        } else {
+            let s = pool.a[pi]
+            let c = pool.b[pi]
+            for i in 0u32..c {
+                propagate_pattern_origin_col(inout ck, pool, sema_model.list_item(pool, s, i), col)
+            }
+        }
+        return
+    }
+    if (pk == ast.NODE_PATTERN_DOT_VARIANT) or (pk == ast.NODE_PATTERN_TUPLE) or
+        (pk == ast.NODE_PATTERN_STRUCT) or (pk == ast.NODE_PATTERN_OR) {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        for i in 0u32..c {
+            propagate_pattern_origin_col(inout ck, pool, sema_model.list_item(pool, s, i), col)
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_FIELD {
+        propagate_pattern_origin_col(inout ck, pool, pool.a[pi], col)
     }
 }
 
@@ -372,6 +424,10 @@ pub fn add_local(
         Vec.resize(inout ck.local_origin_root, fn_count, 0u32)
     }
     ck.local_origin_root[idx] = 0u32
+    if Vec.len(ck.local_origin_col) < fn_count {
+        Vec.resize(inout ck.local_origin_col, fn_count, 0u32)
+    }
+    ck.local_origin_col[idx] = 0u32
     if Vec.len(ck.local_origin_is_param) < fn_count {
         Vec.resize(inout ck.local_origin_is_param, fn_count, 0u8)
     }
@@ -468,27 +524,72 @@ pub fn merge_node_origin(inout ck: sema_model.Checker, dst_node: u32, src_node: 
     }
 }
 
+fn chains_alias_with_splits(in ck: sema_model.Checker, a: u32, b: u32, walk_a: bool) -> bool {
+    if (a == 0u32) or (b == 0u32) {
+        return false
+    }
+    if a == b {
+        return true
+    }
+    // Check direct ancestor relationship first: if either local is an ancestor of the other, they always alias.
+    if walk_a {
+        var cur = local_origin_root_of(ck, a)
+        var hops: u32 = 0u32
+        loop {
+            if (cur == 0u32) or (hops >= 64u32) { break }
+            if cur == b { return true }
+            let next = local_origin_root_of(ck, cur)
+            if next == cur { break }
+            cur = next
+            hops = hops + 1u32
+        }
+    }
+    var b_cur = b
+    var b_in_col: u32 = 0u32
+    var b_hops: u32 = 0u32
+    loop {
+        if (b_cur == 0u32) or (b_hops >= 64u32) { break }
+        if b_cur == a {
+            return true
+        }
+        if walk_a {
+            var a_cur = local_origin_root_of(ck, a)
+            var a_in_col = local_origin_col_of(ck, a)
+            var a_hops: u32 = 0u32
+            loop {
+                if (a_cur == 0u32) or (a_hops >= 64u32) { break }
+                if a_cur == b_cur {
+                    if (a_in_col != 0u32) and (b_in_col != 0u32) and (a_in_col != b_in_col) {
+                        return false
+                    }
+                    return true
+                }
+                a_in_col = local_origin_col_of(ck, a_cur)
+                let next_a = local_origin_root_of(ck, a_cur)
+                if next_a == a_cur { break }
+                a_cur = next_a
+                a_hops = a_hops + 1u32
+            }
+        }
+        b_in_col = local_origin_col_of(ck, b_cur)
+        let next_b = local_origin_root_of(ck, b_cur)
+        if next_b == b_cur { break }
+        b_cur = next_b
+        b_hops = b_hops + 1u32
+    }
+    false
+}
+
 pub fn invalidate_borrows_of(inout ck: sema_model.Checker, owner_lid: u32, walk_origins: bool) needs Alloc {
     let bn = Vec.len(ck.fn_borrow_locals)
     if (owner_lid == 0u32) or (ck.defer_depth > 0u32) or (bn == 0usize) {
         return
     }
-    var affected = sema_model.sema_small_set_new()
-    var cur = owner_lid
-    var hops: u32 = 0u32
-    loop {
-        if (cur == 0u32) or (hops >= 64u32) { break }
-        if !sema_model.sema_small_set_insert(inout affected, cur) { break }
-        if !walk_origins { break }
-        cur = local_origin_root_of(ck, cur)
-        hops = hops + 1u32
-    }
     for bi in 0usize..bn {
         let b_lid = ck.fn_borrow_locals[bi]
         if b_lid == owner_lid { continue }
-        let orig = local_origin_root_of(ck, b_lid)
-        if (orig > 0u32) and sema_model.sema_small_set_contains(affected, orig) {
-            set_borrow_invalidated(inout ck, b_lid, orig)
+        if chains_alias_with_splits(ck, owner_lid, b_lid, walk_origins) {
+            set_borrow_invalidated(inout ck, b_lid, owner_lid)
         }
     }
 }
@@ -1140,32 +1241,44 @@ pub fn check_returned_view_escape(
 }
 
 pub fn roots_alias(in ck: sema_model.Checker, a: u32, b: u32) -> bool {
-    if (a == 0u32) or (b == 0u32) {
+    chains_alias_with_splits(ck, a, b, true)
+}
+
+pub fn expr_reads_aliasing_local(in ck: sema_model.Checker, in pool: ast.AstPool, expr: u32, target_lid: u32, skip_lid: u32, depth: u32) -> bool {
+    if (expr == ast.INVALID_NODE) or (target_lid == 0u32) or (depth >= 32u32) {
         return false
     }
-    if a == b {
-        return true
+    let idx = usize.from(expr)
+    let nk = pool.kinds[idx]
+    if nk == ast.NODE_IDENT_EXPR {
+        if (idx < Vec.len(ck.out[0usize].node_target_kinds)) and (ck.out[0usize].node_target_kinds[idx] == sema_model.TGT_LOCAL) {
+            let lid = ck.out[0usize].node_targets[idx]
+            if (lid != 0u32) and (lid != skip_lid) and roots_alias(ck, target_lid, lid) {
+                return true
+            }
+        }
+        return false
     }
-    var a_chain = sema_model.sema_small_set_new()
-    var cur = a
-    var hops: u32 = 0u32
-    loop {
-        if (cur == 0u32) or (hops >= 64u32) { break }
-        if !sema_model.sema_small_set_insert(inout a_chain, cur) { break }
-        cur = local_origin_root_of(ck, cur)
-        hops = hops + 1u32
+    if (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) {
+        return expr_reads_aliasing_local(ck, pool, pool.a[idx], target_lid, skip_lid, depth + 1u32)
     }
-    var b_seen = sema_model.sema_small_set_new()
-    cur = b
-    hops = 0u32
-    loop {
-        if (cur == 0u32) or (hops >= 64u32) { break }
-        if sema_model.sema_small_set_contains(a_chain, cur) {
+    if (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_BINARY_EXPR) {
+        return expr_reads_aliasing_local(ck, pool, pool.a[idx], target_lid, skip_lid, depth + 1u32) or
+            expr_reads_aliasing_local(ck, pool, pool.b[idx], target_lid, skip_lid, depth + 1u32)
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        if expr_reads_aliasing_local(ck, pool, pool.c[idx], target_lid, skip_lid, depth + 1u32) {
             return true
         }
-        if !sema_model.sema_small_set_insert(inout b_seen, cur) { break }
-        cur = local_origin_root_of(ck, cur)
-        hops = hops + 1u32
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arg = sema_model.list_item(pool, s, i)
+            if expr_reads_aliasing_local(ck, pool, pool.a[usize.from(arg)], target_lid, skip_lid, depth + 1u32) {
+                return true
+            }
+        }
+        return false
     }
     false
 }

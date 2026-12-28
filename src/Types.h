@@ -51,6 +51,8 @@ inline constexpr TypeId kScopeHandleType = 31;
 inline constexpr TypeId kStringType = 32;
 inline constexpr TypeId kBumpArenaType = 33;
 inline constexpr TypeId kTempStrType = 34;
+inline constexpr TypeId kI128Type = 35;
+inline constexpr TypeId kU128Type = 36;
 
 enum class TypeKind : uint8_t {
     Error = 0,
@@ -109,6 +111,8 @@ enum class TypeKind : uint8_t {
     Vec,
     TempVec,
     Id,
+    I128,
+    U128,
 };
 
 enum class StructLayoutKind : uint8_t {
