@@ -1368,11 +1368,147 @@ pub fn emit_kernel_spirv_data(
     }
 }
 
-pub fn emit_fn_signature(in sr: sema.SemaResult, in strings: intern.StringInterner, fn_idx: u32, is_proto: bool, library_mode: bool, inout dst: String) needs Alloc {
+fn scan_inline_hint_node(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, self_fn_idx: u32, inout budget: u32) -> bool {
+    if (id == ast.INVALID_NODE) or (usize.from(id) >= Vec.len(pool.kinds)) {
+        return true
+    }
+    if budget == 0u32 {
+        return false
+    }
+    budget = budget - 1u32
+    let idx = usize.from(id)
+    let k = pool.kinds[idx]
+    if (k == ast.NODE_LITERAL_EXPR) or (k == ast.NODE_IDENT_EXPR) or (k == ast.NODE_DOT_VARIANT_EXPR) or (k == ast.NODE_CONTINUE_STMT) {
+        return true
+    }
+    if (k == ast.NODE_FOR_STMT) or (k == ast.NODE_LOOP_EXPR) or (k == ast.NODE_SCOPE_STMT) or (k == ast.NODE_WEAK_STMT) or
+        (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) or (k == ast.NODE_WITH_STMT) or
+        (k == ast.NODE_LAMBDA_EXPR) or (k == ast.NODE_TRUST_EXPR) {
+        return false
+    }
+    if k == ast.NODE_BLOCK {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            if !scan_inline_hint_node(pool, sr, emit_c_model.list_item(pool, s, i), self_fn_idx, inout budget) {
+                return false
+            }
+        }
+        return scan_inline_hint_node(pool, sr, pool.c[idx], self_fn_idx, inout budget)
+    }
+    if k == ast.NODE_LET_STMT {
+        return scan_inline_hint_node(pool, sr, pool.c[idx], self_fn_idx, inout budget)
+    }
+    if k == ast.NODE_VAR_STMT {
+        return scan_inline_hint_node(pool, sr, pool.b[idx], self_fn_idx, inout budget)
+    }
+    if k == ast.NODE_ASSIGN_STMT {
+        return scan_inline_hint_node(pool, sr, pool.a[idx], self_fn_idx, inout budget) and
+            scan_inline_hint_node(pool, sr, pool.b[idx], self_fn_idx, inout budget)
+    }
+    if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or
+        (k == ast.NODE_UNARY_EXPR) or (k == ast.NODE_MOVE_EXPR) or (k == ast.NODE_FIELD_EXPR) or
+        (k == ast.NODE_TUPLE_INDEX_EXPR) or (k == ast.NODE_TRY_EXPR) or (k == ast.NODE_FAIL_EXPR) {
+        return scan_inline_hint_node(pool, sr, pool.a[idx], self_fn_idx, inout budget)
+    }
+    if (k == ast.NODE_BINARY_EXPR) or (k == ast.NODE_COALESCE_EXPR) or (k == ast.NODE_RANGE_EXPR) or
+        (k == ast.NODE_INDEX_EXPR) or (k == ast.NODE_CATCH_EXPR) {
+        return scan_inline_hint_node(pool, sr, pool.a[idx], self_fn_idx, inout budget) and
+            scan_inline_hint_node(pool, sr, pool.b[idx], self_fn_idx, inout budget)
+    }
+    if k == ast.NODE_GENERIC_APPLY_EXPR {
+        return scan_inline_hint_node(pool, sr, pool.c[idx], self_fn_idx, inout budget)
+    }
+    if k == ast.NODE_IF_EXPR {
+        return scan_inline_hint_node(pool, sr, pool.a[idx], self_fn_idx, inout budget) and
+            scan_inline_hint_node(pool, sr, pool.b[idx], self_fn_idx, inout budget) and
+            scan_inline_hint_node(pool, sr, pool.c[idx], self_fn_idx, inout budget)
+    }
+    if k == ast.NODE_MATCH_EXPR {
+        if !scan_inline_hint_node(pool, sr, pool.c[idx], self_fn_idx, inout budget) {
+            return false
+        }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arm = emit_c_model.list_item(pool, s, i)
+            if arm == ast.INVALID_NODE { continue }
+            let ai = usize.from(arm)
+            if (!scan_inline_hint_node(pool, sr, pool.b[ai], self_fn_idx, inout budget)) or
+                (!scan_inline_hint_node(pool, sr, pool.c[ai], self_fn_idx, inout budget)) {
+                return false
+            }
+        }
+        return true
+    }
+    if (k == ast.NODE_TUPLE_EXPR) or (k == ast.NODE_ARRAY_EXPR) {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            if !scan_inline_hint_node(pool, sr, emit_c_model.list_item(pool, s, i), self_fn_idx, inout budget) {
+                return false
+            }
+        }
+        return true
+    }
+    if k == ast.NODE_STRUCT_LIT_EXPR {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let fi = emit_c_model.list_item(pool, s, i)
+            if (fi != ast.INVALID_NODE) and (!scan_inline_hint_node(pool, sr, pool.a[usize.from(fi)], self_fn_idx, inout budget)) {
+                return false
+            }
+        }
+        return true
+    }
+    if k == ast.NODE_CALL_EXPR {
+        if (emit_c_model.node_tk(sr, id) == sema.TGT_FN) and (emit_c_model.node_tgt(sr, id) == self_fn_idx) {
+            return false
+        }
+        if !scan_inline_hint_node(pool, sr, pool.c[idx], self_fn_idx, inout budget) {
+            return false
+        }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arg = emit_c_model.list_item(pool, s, i)
+            if (arg != ast.INVALID_NODE) and (!scan_inline_hint_node(pool, sr, pool.a[usize.from(arg)], self_fn_idx, inout budget)) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn should_emit_inline_hint(in pool: ast.AstPool, in sr: sema.SemaResult, in strings: intern.StringInterner, fn_idx: u32) -> bool {
+    let fi = usize.from(fn_idx)
+    if (!sr.fns[fi].has_body) or sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper or
+        sr.fns[fi].is_kernel or sr.fns[fi].is_tailcall or (sr.fns[fi].decl_node == ast.INVALID_NODE) or
+        (usize.from(sr.fns[fi].decl_node) >= Vec.len(pool.extra)) {
+        return false
+    }
+    if intern.get(strings, sr.fns[fi].name) == "main" {
+        return false
+    }
+    let body = pool.extra[usize.from(sr.fns[fi].decl_node)]
+    if body == ast.INVALID_NODE {
+        return false
+    }
+    var budget: u32 = 128u32
+    scan_inline_hint_node(pool, sr, body, fn_idx, inout budget)
+}
+
+pub fn emit_fn_signature(in pool: ast.AstPool, in sr: sema.SemaResult, in strings: intern.StringInterner, fn_idx: u32, is_proto: bool, library_mode: bool, inout dst: String) needs Alloc {
     let fi = usize.from(fn_idx)
     let is_exact_kernel = sr.fns[fi].is_kernel and (usize.from(sr.fns[fi].kernel_idx) < Vec.len(sr.kernels)) and (!sr.kernels[usize.from(sr.fns[fi].kernel_idx)].is_fast_gpu)
     if library_mode {
-        String.push_str(inout dst, "STRIA_MAYBE_UNUSED static ")
+        if should_emit_inline_hint(pool, sr, strings, fn_idx) {
+            String.push_str(inout dst, "STRIA_MAYBE_UNUSED static inline ")
+        } else {
+            String.push_str(inout dst, "STRIA_MAYBE_UNUSED static ")
+        }
     } else if is_proto {
         String.push_str(inout dst, "extern ")
     }
@@ -1434,7 +1570,7 @@ pub fn emit_lambda_signature(in sr: sema.SemaResult, in strings: intern.StringIn
     String.push_str(inout dst, ")")
 }
 
-pub fn emit_fn_prototypes(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, in strings: intern.StringInterner) needs Alloc {
+pub fn emit_fn_prototypes(inout em: emit_c_model.Emitter, in pool: ast.AstPool, in sr: sema.SemaResult, in strings: intern.StringInterner) needs Alloc {
     var emitted_externs = Vec.[String].new()
     for fi in 0usize..Vec.len(sr.fns) {
         if sr.fns[fi].is_extern_c {
@@ -1475,7 +1611,7 @@ pub fn emit_fn_prototypes(inout em: emit_c_model.Emitter, in sr: sema.SemaResult
         }
         if !sr.fns[fi].has_body { continue }
         let is_lib = em.library_mode
-        emit_fn_signature(sr, strings, u32.trunc(fi), true, is_lib, inout em.out)
+        emit_fn_signature(pool, sr, strings, u32.trunc(fi), true, is_lib, inout em.out)
         String.push_str(inout em.out, ";\n")
     }
     for li in 0usize..Vec.len(sr.lambdas) {
@@ -1489,7 +1625,7 @@ pub fn emit_fn_prototypes(inout em: emit_c_model.Emitter, in sr: sema.SemaResult
         emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static {} stria_fnwrap_{}(void* _env", String.as_str(rct), fn_idx))
         for pi in 0usize..Vec.len(sr.fns[fi].params) {
             String.push_str(inout em.out, ", ")
-            emit_c_model.push_param_c_type(sr.types, strings, sr.fns[fi].params[pi].ty, sr.fns[fi].params[pi].mode, true, inout em.out)
+            emit_c_model.push_param_c_type(sr.types, strings, sr.fns[fi].params[pi].ty, sr.fns[fi].params[pi].mode, !sr.fns[fi].is_extern_c, inout em.out)
             emit_c_model.push_owned(inout em.out, String.fmt(" _p{}", pi))
         }
         for capi in 0usize..Vec.len(sr.fns[fi].needs_caps) {
@@ -1593,13 +1729,13 @@ pub fn emit_with_alloc_trampolines(inout em: emit_c_model.Emitter, in sr: sema.S
     }
 }
 
-pub fn emit_overlay_wrapper_body(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, in strings: intern.StringInterner, fn_idx: u32) needs Alloc {
+pub fn emit_overlay_wrapper_body(inout em: emit_c_model.Emitter, in pool: ast.AstPool, in sr: sema.SemaResult, in strings: intern.StringInterner, fn_idx: u32) needs Alloc {
     let fi = usize.from(fn_idx)
     let wi = usize.from(sr.fns[fi].overlay_wrapper_idx)
     let ov = stable_vec.StableVec.elem_slice(sr.c_overlay_infos, wi)
     let tfi = usize.from(ov[0usize].target_fn_idx)
     let is_lib = em.library_mode
-    emit_fn_signature(sr, strings, fn_idx, false, is_lib, inout em.out)
+    emit_fn_signature(pool, sr, strings, fn_idx, false, is_lib, inout em.out)
     String.push_str(inout em.out, " {\n")
     for pi in 0usize..Vec.len(sr.fns[fi].params) {
         let pnm = emit_c_model.param_c_name(sr, strings, sr.fns[fi].params[pi].local_id, pi)

@@ -464,6 +464,18 @@ pub struct EmittedSliceView {
     ok: bool,
 }
 
+pub struct HoistedContainer {
+    root_lid: u32,
+    field_sym: u32,
+    container_ty: u32,
+    elem_ty: u32,
+    is_vec: bool,
+    is_mut_access: bool,
+    need_range_guard: bool,
+    data_var: String,
+    len_var: String,
+}
+
 pub struct Emitter {
     out: String,
     fn_env_decls: String,
@@ -478,6 +490,8 @@ pub struct Emitter {
     lam_captures: Vec[captures.LambdaCaptureData],
     cur_escape: escape.EscapeResult,
     bce: native_bce.BceState,
+    hoisted_containers: Vec[HoistedContainer],
+    fast_proven_idx_nodes: Vec[u32],
     cur_fn_idx: usize,
     cur_return_type: u32,
     cur_error_type: u32,
@@ -506,6 +520,8 @@ pub fn new_emitter() -> Emitter needs Alloc {
         lam_captures: Vec.[captures.LambdaCaptureData].new(),
         cur_escape: escape.empty_result(),
         bce: native_bce.new_portable_bce_state(),
+        hoisted_containers: Vec.[HoistedContainer].new(),
+        fast_proven_idx_nodes: Vec.[u32].new(),
         cur_fn_idx: usize.from(sema.INVALID_INDEX),
         cur_return_type: types.TY_UNIT,
         cur_error_type: types.TY_ERROR,
@@ -570,6 +586,124 @@ pub fn is_proven_in_bounds(in rm: rvsdg.RvsdgModule, idx_node: u32) -> bool {
     let idx = usize.from(idx_node)
     if idx >= Vec.len(rm.proven_in_bounds_ast) { return false }
     rm.proven_in_bounds_ast[idx] != 0u8
+}
+
+pub fn is_fast_proven_idx(in em: Emitter, idx_node: u32) -> bool {
+    if idx_node == ast.INVALID_NODE { return false }
+    let n = Vec.len(em.fast_proven_idx_nodes)
+    for i in 0usize..n {
+        if em.fast_proven_idx_nodes[i] == idx_node {
+            return true
+        }
+    }
+    false
+}
+
+struct CptrVisitSet {
+    data: [u32; 64],
+    count: usize,
+}
+
+fn cptr_visit_contains(in s: CptrVisitSet, id: u32) -> bool {
+    for i in 0usize..s.count {
+        if s.data[i] == id {
+            return true
+        }
+    }
+    false
+}
+
+fn contains_cptr_impl(in tp: types.TypePool, ty: u32, inout active: CptrVisitSet) -> bool {
+    if (ty == types.TY_ERROR) or (ty == types.TY_NEVER) or (active.count >= 64usize) or cptr_visit_contains(active, ty) {
+        return false
+    }
+    active.data[active.count] = ty
+    active.count = active.count + 1usize
+    let k = types.kind_of(tp, ty)
+    var found = false
+    if k == types.TK_CPTR {
+        found = true
+    } else if k == types.TK_DISTINCT {
+        found = contains_cptr_impl(tp, tp.distincts[usize.from(types.payload_of(tp, ty))].underlying, inout active)
+    } else if k == types.TK_STRUCT {
+        let p = usize.from(types.payload_of(tp, ty))
+        let fn_cnt = Vec.len(tp.structs[p].fields)
+        for i in 0usize..fn_cnt {
+            if contains_cptr_impl(tp, tp.structs[p].fields[i].ty, inout active) {
+                found = true
+                break
+            }
+        }
+    } else if k == types.TK_ENUM {
+        let p = usize.from(types.payload_of(tp, ty))
+        let vn = Vec.len(tp.enums[p].variants)
+        for vi in 0usize..vn {
+            let pn = Vec.len(tp.enums[p].variants[vi].payloads)
+            for pi in 0usize..pn {
+                if contains_cptr_impl(tp, tp.enums[p].variants[vi].payloads[pi], inout active) {
+                    found = true
+                    break
+                }
+            }
+            if found {
+                break
+            }
+        }
+    } else if k == types.TK_TUPLE {
+        let p = usize.from(types.payload_of(tp, ty))
+        let en = Vec.len(tp.tuples[p].elems)
+        for i in 0usize..en {
+            if contains_cptr_impl(tp, tp.tuples[p].elems[i], inout active) {
+                found = true
+                break
+            }
+        }
+    } else if k == types.TK_ARRAY {
+        found = contains_cptr_impl(tp, tp.arrays[usize.from(types.payload_of(tp, ty))].elem, inout active)
+    } else if k == types.TK_VEC {
+        found = contains_cptr_impl(tp, tp.vecs[usize.from(types.payload_of(tp, ty))], inout active)
+    } else if k == types.TK_TEMP_VEC {
+        found = contains_cptr_impl(tp, tp.temp_vecs[usize.from(types.payload_of(tp, ty))], inout active)
+    } else if k == types.TK_VIEW_SLICE {
+        found = contains_cptr_impl(tp, tp.view_slices[usize.from(types.payload_of(tp, ty))].elem, inout active)
+    } else if k == types.TK_OPTION {
+        found = contains_cptr_impl(tp, tp.options[usize.from(types.payload_of(tp, ty))], inout active)
+    } else if k == types.TK_ERROR_UNION {
+        let p = usize.from(types.payload_of(tp, ty))
+        let vn = Vec.len(tp.error_unions[p].variants)
+        for i in 0usize..vn {
+            if contains_cptr_impl(tp, tp.error_unions[p].variants[i], inout active) {
+                found = true
+                break
+            }
+        }
+    } else if k == types.TK_TABLE {
+        let p = usize.from(types.payload_of(tp, ty))
+        let cn = Vec.len(tp.tables[p].cols)
+        for i in 0usize..cn {
+            if contains_cptr_impl(tp, tp.tables[p].cols[i].ty, inout active) {
+                found = true
+                break
+            }
+        }
+    } else if k == types.TK_TABLE_ROW {
+        let tbl_ty = tp.table_row_targets[usize.from(types.payload_of(tp, ty))]
+        let p = usize.from(types.payload_of(tp, tbl_ty))
+        let cn = Vec.len(tp.tables[p].cols)
+        for i in 0usize..cn {
+            if contains_cptr_impl(tp, tp.tables[p].cols[i].ty, inout active) {
+                found = true
+                break
+            }
+        }
+    }
+    active.count = active.count - 1usize
+    found
+}
+
+pub fn is_cptr_type(in tp: types.TypePool, ty: u32) -> bool {
+    var active = CptrVisitSet.{ ..zeroed }
+    contains_cptr_impl(tp, ty, inout active)
 }
 
 pub fn set_cap_var(inout em: Emitter, cid: u32, name: Str) needs Alloc {
@@ -939,7 +1073,8 @@ pub fn push_param_c_type(in tp: types.TypePool, in strings: intern.StringInterne
     String.push_str(inout dst, String.as_str(ct))
     if pass_param_by_ptr(tp, ty, mode) {
         String.push_str(inout dst, "*")
-        if allow_restrict and (mode == types.PARAM_INOUT) and (!types.is_interior_mut(tp, ty)) {
+        if allow_restrict and ((mode == types.PARAM_INOUT) or (mode == types.PARAM_IN_BORROW)) and
+            (!types.is_interior_mut(tp, ty)) and (!is_cptr_type(tp, ty)) {
             String.push_str(inout dst, " restrict")
         }
     }

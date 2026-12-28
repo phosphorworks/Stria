@@ -378,7 +378,22 @@ private:
     bool m_inKernel = false;
     uint32_t m_curFnIdx = std::numeric_limits<uint32_t>::max();
     uint32_t m_curTailCallFnIdx = std::numeric_limits<uint32_t>::max();
+    struct HoistedContainer
+    {
+        uint32_t rootLid = 0;
+        SymId fieldSym = kInvalidSym;
+        TypeId containerTy = kErrorType;
+        TypeId elemTy = kErrorType;
+        bool isVec = false;
+        bool isMutAccess = false;
+        bool needRangeGuard = false;
+        std::string dataVar;
+        std::string lenVar;
+    };
+
     RangeState m_range;
+    std::vector<HoistedContainer> m_hoistedContainers;
+    std::unordered_set<NodeId> m_fastProvenIdxNodes;
     FileId m_lastLineFile = kInvalidFile;
     uint32_t m_lastLineNo = 0;
 
@@ -480,6 +495,104 @@ private:
         return isParamPassedByPtr(m_sema.types, ty, mode);
     }
 
+    bool containsCPtrImpl(TypeId ty, std::vector<TypeId>& active) const
+    {
+        if (ty == kErrorType || ty == kNeverType || active.size() >= 64U) {
+            return false;
+        }
+        if (std::ranges::contains(active, ty)) {
+            return false;
+        }
+        active.push_back(ty);
+        bool found = false;
+        switch (m_sema.types.kindOf(ty)) {
+        case TypeKind::CPtr:
+            found = true;
+            break;
+        case TypeKind::Distinct:
+            found = containsCPtrImpl(m_sema.types.distinctInfo(ty).underlying, active);
+            break;
+        case TypeKind::Struct:
+            for (const auto& f : m_sema.types.structInfo(ty).fields) {
+                if (containsCPtrImpl(f.type, active)) {
+                    found = true;
+                    break;
+                }
+            }
+            break;
+        case TypeKind::Enum:
+            for (const auto& v : m_sema.types.enumInfo(ty).variants) {
+                for (TypeId pt : v.payloads) {
+                    if (containsCPtrImpl(pt, active)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) {
+                    break;
+                }
+            }
+            break;
+        case TypeKind::Tuple:
+            for (TypeId elem : m_sema.types.tupleInfo(ty).elems) {
+                if (containsCPtrImpl(elem, active)) {
+                    found = true;
+                    break;
+                }
+            }
+            break;
+        case TypeKind::Array:
+            found = containsCPtrImpl(m_sema.types.arrayInfo(ty).elem, active);
+            break;
+        case TypeKind::Vec:
+            found = containsCPtrImpl(m_sema.types.vecInfo(ty).elem, active);
+            break;
+        case TypeKind::TempVec:
+            found = containsCPtrImpl(m_sema.types.tempVecInfo(ty).elem, active);
+            break;
+        case TypeKind::ViewSlice:
+            found = containsCPtrImpl(m_sema.types.viewSliceInfo(ty).elem, active);
+            break;
+        case TypeKind::Option:
+            found = containsCPtrImpl(m_sema.types.optionInfo(ty).inner, active);
+            break;
+        case TypeKind::ErrorUnion:
+            for (TypeId v : m_sema.types.errorUnionInfo(ty).variants) {
+                if (containsCPtrImpl(v, active)) {
+                    found = true;
+                    break;
+                }
+            }
+            break;
+        case TypeKind::Table:
+            for (const auto& c : m_sema.types.tableInfo(ty).cols) {
+                if (containsCPtrImpl(c.type, active)) {
+                    found = true;
+                    break;
+                }
+            }
+            break;
+        case TypeKind::TableRow:
+            for (const auto& c : m_sema.types.tableInfo(m_sema.types.tableRowTarget(ty)).cols) {
+                if (containsCPtrImpl(c.type, active)) {
+                    found = true;
+                    break;
+                }
+            }
+            break;
+        default:
+            break;
+        }
+        active.pop_back();
+        return found;
+    }
+
+    bool isCPtrType(TypeId ty) const
+    {
+        std::vector<TypeId> active;
+        return containsCPtrImpl(ty, active);
+    }
+
     bool passParamConstPtr(TypeId ty, ParamMode mode) const
     {
         return mode == ParamMode::InBorrow && !m_sema.types.isInteriorMut(ty) && passParamByPtr(ty, mode);
@@ -493,7 +606,8 @@ private:
         dst << cType(ty);
         if (passParamByPtr(ty, mode)) {
             dst << '*';
-            if (allowRestrict && mode == ParamMode::Inout && !m_sema.types.isInteriorMut(ty)) {
+            if (allowRestrict && (mode == ParamMode::Inout || mode == ParamMode::InBorrow)
+                && !m_sema.types.isInteriorMut(ty) && !isCPtrType(ty)) {
                 dst << " restrict";
             }
         }
@@ -888,11 +1002,13 @@ private:
               << "#define STRIA_MAYBE_UNUSED __attribute__((unused))\n"
               << "#define STRIA_NOINLINE __attribute__((noinline))\n"
               << "#define STRIA_COLD __attribute__((cold))\n"
+              << "#define STRIA_LIKELY(x) __builtin_expect(!!(x), 1)\n"
               << "#define STRIA_UNLIKELY(x) __builtin_expect(!!(x), 0)\n"
               << "#else\n"
               << "#define STRIA_MAYBE_UNUSED\n"
               << "#define STRIA_NOINLINE\n"
               << "#define STRIA_COLD\n"
+              << "#define STRIA_LIKELY(x) (x)\n"
               << "#define STRIA_UNLIKELY(x) (x)\n"
               << "#endif\n\n"
               << "typedef struct { uint8_t _unit; } stria_unit;\n"
@@ -951,11 +1067,13 @@ private:
                   << "        stria_test_err = msg;\n"
                   << "        longjmp(stria_test_jmp, 1);\n"
                   << "    }\n"
+                  << "    fflush(stdout);\n"
                   << "    fprintf(stderr, \"stria trap: %s\\n\", msg);\n"
                   << "    abort();\n"
                   << "}\n\n";
         } else {
             m_out << "STRIA_MAYBE_UNUSED STRIA_COLD static inline _Noreturn void stria_trap(const char* msg) {\n"
+                  << "    fflush(stdout);\n"
                   << "    fprintf(stderr, \"stria trap: %s\\n\", msg);\n"
                   << "    abort();\n"
                   << "}\n\n";
@@ -1509,7 +1627,7 @@ private:
               << "    return s;\n"
               << "}\n"
               << "STRIA_MAYBE_UNUSED static inline stria_str stria_string_as_str(stria_string s) {\n"
-              << "    return (stria_str){ s.data ? (const char*)s.data : \"\", s.len };\n"
+              << "    return s.data ? (stria_str){ (const char*)s.data, s.len } : (stria_str){ \"\", 0u };\n"
               << "}\n"
               << "STRIA_MAYBE_UNUSED static inline bool stria_string_eq(stria_string a, stria_string b) {\n"
               << "    return a.len == b.len && (a.len == 0u || memcmp(a.data, b.data, a.len) == 0);\n"
@@ -1621,7 +1739,7 @@ private:
               << "    return s;\n"
               << "}\n"
               << "STRIA_MAYBE_UNUSED static inline stria_str stria_temp_str_as_str(stria_temp_str s) {\n"
-              << "    return (stria_str){ s.data ? (const char*)s.data : \"\", s.len };\n"
+              << "    return s.data ? (stria_str){ (const char*)s.data, s.len } : (stria_str){ \"\", 0u };\n"
               << "}\n"
               << "STRIA_MAYBE_UNUSED static inline bool stria_temp_str_eq(stria_temp_str a, stria_temp_str b) {\n"
               << "    return a.len == b.len && (a.len == 0u || memcmp(a.data, b.data, a.len) == 0);\n"
@@ -4114,13 +4232,153 @@ private:
         }
     }
 
+    bool scanInlineHintNode(NodeId id, uint32_t selfFnIdx, uint32_t& budget) const
+    {
+        if (id == kInvalidNode || id >= m_ast.kinds.size()) {
+            return true;
+        }
+        if (budget == 0U) {
+            return false;
+        }
+        --budget;
+        switch (m_ast.kinds[id]) {
+        case NodeKind::LiteralExpr:
+        case NodeKind::IdentExpr:
+        case NodeKind::DotVariantExpr:
+        case NodeKind::ContinueStmt:
+            return true;
+        case NodeKind::ForStmt:
+        case NodeKind::LoopExpr:
+        case NodeKind::ScopeStmt:
+        case NodeKind::WeakStmt:
+        case NodeKind::RaceExpr:
+        case NodeKind::DeferStmt:
+        case NodeKind::ErrDeferStmt:
+        case NodeKind::WithStmt:
+        case NodeKind::LambdaExpr:
+        case NodeKind::TrustExpr:
+            return false;
+        case NodeKind::Block: {
+            const uint32_t s = m_ast.a[id];
+            const uint32_t c = m_ast.b[id];
+            for (uint32_t i = 0; i < c; ++i) {
+                if (!scanInlineHintNode(listItem(s, i), selfFnIdx, budget)) {
+                    return false;
+                }
+            }
+            return scanInlineHintNode(m_ast.c[id], selfFnIdx, budget);
+        }
+        case NodeKind::LetStmt:
+            return scanInlineHintNode(m_ast.c[id], selfFnIdx, budget);
+        case NodeKind::VarStmt:
+            return scanInlineHintNode(m_ast.b[id], selfFnIdx, budget);
+        case NodeKind::AssignStmt:
+            return scanInlineHintNode(m_ast.a[id], selfFnIdx, budget)
+                && scanInlineHintNode(m_ast.b[id], selfFnIdx, budget);
+        case NodeKind::ReturnStmt:
+        case NodeKind::BreakStmt:
+        case NodeKind::ExprStmt:
+        case NodeKind::UnaryExpr:
+        case NodeKind::MoveExpr:
+        case NodeKind::FieldExpr:
+        case NodeKind::TupleIndexExpr:
+        case NodeKind::TryExpr:
+        case NodeKind::FailExpr:
+            return scanInlineHintNode(m_ast.a[id], selfFnIdx, budget);
+        case NodeKind::BinaryExpr:
+        case NodeKind::CoalesceExpr:
+        case NodeKind::RangeExpr:
+        case NodeKind::IndexExpr:
+        case NodeKind::CatchExpr:
+            return scanInlineHintNode(m_ast.a[id], selfFnIdx, budget)
+                && scanInlineHintNode(m_ast.b[id], selfFnIdx, budget);
+        case NodeKind::GenericApplyExpr:
+            return scanInlineHintNode(m_ast.c[id], selfFnIdx, budget);
+        case NodeKind::IfExpr:
+            return scanInlineHintNode(m_ast.a[id], selfFnIdx, budget)
+                && scanInlineHintNode(m_ast.b[id], selfFnIdx, budget)
+                && scanInlineHintNode(m_ast.c[id], selfFnIdx, budget);
+        case NodeKind::MatchExpr: {
+            if (!scanInlineHintNode(m_ast.c[id], selfFnIdx, budget)) {
+                return false;
+            }
+            for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
+                const NodeId arm = listItem(m_ast.a[id], i);
+                if (arm == kInvalidNode) {
+                    continue;
+                }
+                if (!scanInlineHintNode(m_ast.b[arm], selfFnIdx, budget)
+                    || !scanInlineHintNode(m_ast.c[arm], selfFnIdx, budget)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case NodeKind::TupleExpr:
+        case NodeKind::ArrayExpr:
+            for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
+                if (!scanInlineHintNode(listItem(m_ast.a[id], i), selfFnIdx, budget)) {
+                    return false;
+                }
+            }
+            return true;
+        case NodeKind::StructLitExpr:
+            for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
+                const NodeId fi = listItem(m_ast.a[id], i);
+                if (fi != kInvalidNode && !scanInlineHintNode(m_ast.a[fi], selfFnIdx, budget)) {
+                    return false;
+                }
+            }
+            return true;
+        case NodeKind::CallExpr: {
+            if (m_sema.nodeTargetKinds[id] == TargetKind::Fn && m_sema.nodeTargets[id] == selfFnIdx) {
+                return false;
+            }
+            if (!scanInlineHintNode(m_ast.c[id], selfFnIdx, budget)) {
+                return false;
+            }
+            for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
+                const NodeId arg = listItem(m_ast.a[id], i);
+                if (arg != kInvalidNode && !scanInlineHintNode(m_ast.a[arg], selfFnIdx, budget)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
+
+    bool shouldEmitInlineHint(uint32_t fnIdx) const
+    {
+        const auto& fn = m_sema.fns[fnIdx];
+        if (!fn.hasBody || fn.isExternC || fn.isCppBridge || fn.isOverlayWrapper || fn.isKernel || fn.isTailCall
+            || fn.declNode == kInvalidNode || fn.declNode >= m_ast.d.size()) {
+            return false;
+        }
+        if (m_strings.view(fn.name) == "main") {
+            return false;
+        }
+        const NodeId body = m_ast.d[fn.declNode];
+        if (body == kInvalidNode) {
+            return false;
+        }
+        uint32_t budget = 128U;
+        return scanInlineHintNode(body, fnIdx, budget);
+    }
+
     void emitFnSignature(uint32_t fnIdx, std::ostringstream& dst, bool isProto)
     {
         const auto& fn = m_sema.fns[fnIdx];
         const bool isExactKernel = fn.isKernel && fn.kernelIdx < m_sema.kernels.size()
             && m_sema.kernels[fn.kernelIdx].fpMode == KernelFpMode::Exact;
         if (m_opts.libraryMode) {
-            dst << "STRIA_MAYBE_UNUSED static ";
+            if (shouldEmitInlineHint(fnIdx)) {
+                dst << "STRIA_MAYBE_UNUSED static inline ";
+            } else {
+                dst << "STRIA_MAYBE_UNUSED static ";
+            }
         } else if (isProto) {
             dst << "extern ";
         }
@@ -4278,7 +4536,8 @@ private:
             m_out << "STRIA_MAYBE_UNUSED static " << retCty << " stria_fnwrap_" << fnIdx << "(void* _env";
             for (size_t i = 0; i < fn.params.size(); ++i) {
                 m_out << ", ";
-                emitParamCType(fn.params[i].type, fn.params[i].mode, m_out, /*allowRestrict=*/true);
+                emitParamCType(fn.params[i].type, fn.params[i].mode, m_out,
+                               /*allowRestrict=*/!fn.isExternC && !fn.isCppBridge);
                 m_out << " _p" << i;
             }
             for (CapId cid : fn.needsCaps) {
@@ -5087,6 +5346,8 @@ private:
             m_inKernel = fn.isKernel;
             m_curTailCallFnIdx = fn.isTailCall ? fnIdx : std::numeric_limits<uint32_t>::max();
             m_range.clear();
+            m_hoistedContainers.clear();
+            m_fastProvenIdxNodes.clear();
             m_scopes.clear();
             m_envDropFloor = 0;
             m_loops.clear();
@@ -5144,7 +5405,7 @@ private:
             if (fn.errorType != kErrorType) {
                 if (m_sema.nodeTypes[body] != kNeverType && (!returnsVal || !tail.empty())) {
                     const std::string resTmp = freshTmp();
-                    bodyCode << "    " << resultCType(fn.returnType, fn.errorType) << " " << resTmp << ";\n"
+                    bodyCode << "    " << resultCType(fn.returnType, fn.errorType) << " " << resTmp << " = {0};\n"
                              << "    " << resTmp << ".is_err = false;\n";
                     if (returnsVal) {
                         bodyCode << "    " << resTmp << ".u.ok = " << tail << ";\n";
@@ -5195,6 +5456,8 @@ private:
             m_curFnName = "<lambda>";
             m_curFnIdx = std::numeric_limits<uint32_t>::max();
             m_range.clear();
+            m_hoistedContainers.clear();
+            m_fastProvenIdxNodes.clear();
             m_scopes.clear();
             m_envDropFloor = 0;
             m_loops.clear();
@@ -5267,7 +5530,7 @@ private:
             if (lam.errorType != kErrorType) {
                 if (m_sema.nodeTypes[body] != kNeverType) {
                     const std::string resTmp = freshTmp();
-                    bodyCode << "    " << resultCType(lam.returnType, lam.errorType) << " " << resTmp << ";\n"
+                    bodyCode << "    " << resultCType(lam.returnType, lam.errorType) << " " << resTmp << " = {0};\n"
                              << "    " << resTmp << ".is_err = false;\n";
                     if (returnsVal) {
                         bodyCode << "    " << resTmp << ".u.ok = " << tail << ";\n";
@@ -6957,7 +7220,8 @@ private:
                         return {};
                     }
                     indent(out, ind);
-                    out << resTy << " " << rt << "; " << rt << ".is_err = false; " << rt << ".u.ok = " << v << ";\n";
+                    out << resTy << " " << rt << " = {0}; " << rt << ".is_err = false; " << rt << ".u.ok = " << v
+                        << ";\n";
                     if (m_curFnIdx != std::numeric_limits<uint32_t>::max()) {
                         emitFnEnsures(m_curFnIdx, valNode, rt + ".u.ok", true, out, ind);
                     }
@@ -6970,7 +7234,7 @@ private:
                         emitDiscardValue(out, v, m_sema.nodeTypes[valNode], ind);
                     }
                     indent(out, ind);
-                    out << resTy << " " << rt << "; " << rt << ".is_err = false; " << rt
+                    out << resTy << " " << rt << " = {0}; " << rt << ".is_err = false; " << rt
                         << ".u.ok = ((stria_unit){0});\n";
                     if (m_curFnIdx != std::numeric_limits<uint32_t>::max()) {
                         emitFnEnsures(m_curFnIdx, kInvalidNode, "", false, out, ind);
@@ -7067,14 +7331,738 @@ private:
         return &m_loops.back();
     }
 
+    bool extractContainerPlace(NodeId expr, uint32_t& rootLid, SymId& fieldSym, TypeId& containerTy, TypeId& elemTy,
+                               bool& isVec) const
+    {
+        if (expr == kInvalidNode || expr >= m_ast.kinds.size()) {
+            return false;
+        }
+        const TypeId ty = m_sema.nodeTypes[expr];
+        const TypeKind tk = m_sema.types.kindOf(ty);
+        if (tk != TypeKind::Vec && tk != TypeKind::TempVec && tk != TypeKind::ViewSlice) {
+            return false;
+        }
+        if (m_ast.kinds[expr] == NodeKind::IdentExpr && m_sema.nodeTargetKinds[expr] == TargetKind::Local) {
+            rootLid = m_sema.nodeTargets[expr];
+            fieldSym = kInvalidSym;
+        } else if (m_ast.kinds[expr] == NodeKind::FieldExpr) {
+            const NodeId obj = m_ast.a[expr];
+            if (obj == kInvalidNode || m_ast.kinds[obj] != NodeKind::IdentExpr
+                || m_sema.nodeTargetKinds[obj] != TargetKind::Local) {
+                return false;
+            }
+            const TypeId objTy = m_sema.nodeTypes[obj];
+            if (m_sema.types.kindOf(objTy) != TypeKind::Struct) {
+                return false;
+            }
+            const auto& si = m_sema.types.structInfo(objTy);
+            if (si.layoutKind == StructLayoutKind::Packed || si.isUnion) {
+                return false;
+            }
+            rootLid = m_sema.nodeTargets[obj];
+            fieldSym = m_ast.names[expr];
+        } else {
+            return false;
+        }
+        containerTy = ty;
+        if (tk == TypeKind::Vec) {
+            elemTy = m_sema.types.vecInfo(ty).elem;
+            isVec = true;
+        } else if (tk == TypeKind::TempVec) {
+            elemTy = m_sema.types.tempVecInfo(ty).elem;
+            isVec = true;
+        } else {
+            elemTy = m_sema.types.viewSliceInfo(ty).elem;
+            isVec = false;
+        }
+        return true;
+    }
+
+    const HoistedContainer* findHoistedContainer(NodeId base) const
+    {
+        if (m_hoistedContainers.empty()) {
+            return nullptr;
+        }
+        uint32_t rootLid = 0;
+        SymId fieldSym = kInvalidSym;
+        TypeId containerTy = kErrorType;
+        TypeId elemTy = kErrorType;
+        bool isVec = false;
+        if (!extractContainerPlace(base, rootLid, fieldSym, containerTy, elemTy, isVec)) {
+            return nullptr;
+        }
+        for (const auto& hc : m_hoistedContainers) {
+            if (hc.rootLid == rootLid && hc.fieldSym == fieldSym) {
+                return &hc;
+            }
+        }
+        return nullptr;
+    }
+
+    std::string containerPlaceCExpr(uint32_t rootLid, SymId fieldSym) const
+    {
+        if (fieldSym == kInvalidSym) {
+            return localRef(rootLid);
+        }
+        const TypeId rootTy = m_sema.locals[rootLid].type;
+        return "(" + localRef(rootLid) + "." + structFieldPrefix(rootTy) + std::string(m_strings.view(fieldSym)) + ")";
+    }
+
+    bool isScalarTypeForRestrict(TypeId ty) const
+    {
+        const TypeKind k = m_sema.types.kindOf(RangeDetail::unwrapDistinct(m_sema.types, ty));
+        return k == TypeKind::Unit || k == TypeKind::Bool || (k >= TypeKind::I8 && k <= TypeKind::F64);
+    }
+
+    struct LoopHoistPlan
+    {
+        std::vector<HoistedContainer> containers;
+        std::unordered_set<NodeId> fastProvenIdxNodes;
+        std::vector<std::pair<uint32_t, uint32_t>> domPairs;
+        bool allowVecRestrict = true;
+    };
+
+    bool analyzeLoopHoist(NodeId body, uint32_t rangeIndLid, LoopHoistPlan& plan) const
+    {
+        if (body == kInvalidNode || rangeIndLid == 0 || m_inKernel || !m_curLambdaCaptures.empty()
+            || !m_hoistedContainers.empty()) {
+            return false;
+        }
+        std::unordered_set<uint32_t> capturedLocals;
+        for (const auto& lam : m_sema.lambdas) {
+            for (const auto& cap : lam.captures) {
+                capturedLocals.insert(cap.localId);
+            }
+        }
+        std::unordered_set<uint32_t> declaredLocals;
+        std::unordered_set<uint32_t> disqualifiedRoots;
+        std::vector<HoistedContainer> candidates;
+        std::vector<std::pair<NodeId, uint32_t>> rangeIdxSites;
+        bool allowRestrict = true;
+        bool abortScan = false;
+        uint32_t budget = 768U;
+
+        auto findOrAddCandidate = [&](NodeId expr, bool isMut) -> int32_t {
+            uint32_t rootLid = 0;
+            SymId fieldSym = kInvalidSym;
+            TypeId containerTy = kErrorType;
+            TypeId elemTy = kErrorType;
+            bool isVec = false;
+            if (!extractContainerPlace(expr, rootLid, fieldSym, containerTy, elemTy, isVec)) {
+                return -1;
+            }
+            if (!isVec) {
+                allowRestrict = false;
+            }
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                if (candidates[i].rootLid == rootLid && candidates[i].fieldSym == fieldSym) {
+                    if (isMut) {
+                        candidates[i].isMutAccess = true;
+                    }
+                    return static_cast<int32_t>(i);
+                }
+            }
+            HoistedContainer hc;
+            hc.rootLid = rootLid;
+            hc.fieldSym = fieldSym;
+            hc.containerTy = containerTy;
+            hc.elemTy = elemTy;
+            hc.isVec = isVec;
+            hc.isMutAccess = isMut;
+            candidates.push_back(std::move(hc));
+            return static_cast<int32_t>(candidates.size() - 1);
+        };
+
+        auto recordPatternLocals = [&](auto& self, NodeId pat) -> void {
+            if (pat == kInvalidNode || pat >= m_ast.kinds.size()) {
+                return;
+            }
+            const NodeKind pk = m_ast.kinds[pat];
+            if (pk == NodeKind::PatternPath && m_sema.nodeTargetKinds[pat] == TargetKind::Local) {
+                declaredLocals.insert(m_sema.nodeTargets[pat]);
+                return;
+            }
+            if (pk == NodeKind::PatternTuple || pk == NodeKind::PatternOr) {
+                for (uint32_t i = 0; i < m_ast.b[pat]; ++i) {
+                    self(self, listItem(m_ast.a[pat], i));
+                }
+                return;
+            }
+            if (pk == NodeKind::PatternStruct) {
+                for (uint32_t i = 0; i < m_ast.b[pat]; ++i) {
+                    const NodeId pf = listItem(m_ast.a[pat], i);
+                    if (pf != kInvalidNode) {
+                        self(self, m_ast.a[pf]);
+                    }
+                }
+            }
+        };
+
+        auto rootLocalThroughIndex = [&](NodeId expr) -> uint32_t {
+            NodeId cur = expr;
+            for (int depth = 0; depth < 32 && cur != kInvalidNode; ++depth) {
+                const NodeKind ck = m_ast.kinds[cur];
+                if (ck == NodeKind::IdentExpr && m_sema.nodeTargetKinds[cur] == TargetKind::Local) {
+                    return m_sema.nodeTargets[cur];
+                }
+                if (ck == NodeKind::FieldExpr || ck == NodeKind::TupleIndexExpr || ck == NodeKind::IndexExpr
+                    || ck == NodeKind::MoveExpr) {
+                    cur = m_ast.a[cur];
+                } else {
+                    break;
+                }
+            }
+            return 0U;
+        };
+
+        auto isUnsafeUnhoistedType = [&](TypeId ty) -> bool {
+            const TypeKind tk = m_sema.types.kindOf(ty);
+            return tk == TypeKind::Vec || tk == TypeKind::TempVec || tk == TypeKind::ViewSlice
+                || m_sema.types.needsDrop(ty) || m_sema.types.isView(ty) || m_sema.types.isInteriorMut(ty)
+                || isCPtrType(ty);
+        };
+
+        auto isPureLocalFieldChain = [&](NodeId expr) -> bool {
+            NodeId cur = expr;
+            for (int depth = 0; depth < 16 && cur != kInvalidNode; ++depth) {
+                const NodeKind ck = m_ast.kinds[cur];
+                if (ck == NodeKind::IdentExpr && m_sema.nodeTargetKinds[cur] == TargetKind::Local) {
+                    return true;
+                }
+                if (ck == NodeKind::FieldExpr || ck == NodeKind::TupleIndexExpr) {
+                    cur = m_ast.a[cur];
+                } else {
+                    return false;
+                }
+            }
+            return false;
+        };
+
+        auto scanNode = [&](auto& self, NodeId id) -> void {
+            if (abortScan || id == kInvalidNode || id >= m_ast.kinds.size()) {
+                return;
+            }
+            if (budget == 0U) {
+                abortScan = true;
+                return;
+            }
+            --budget;
+            switch (m_ast.kinds[id]) {
+            case NodeKind::LiteralExpr:
+            case NodeKind::DotVariantExpr:
+            case NodeKind::ContinueStmt:
+                return;
+            case NodeKind::IdentExpr:
+                if (m_sema.nodeTargetKinds[id] == TargetKind::Local && isUnsafeUnhoistedType(m_sema.nodeTypes[id])) {
+                    disqualifiedRoots.insert(m_sema.nodeTargets[id]);
+                    allowRestrict = false;
+                }
+                return;
+            case NodeKind::LambdaExpr:
+            case NodeKind::ScopeStmt:
+            case NodeKind::WeakStmt:
+            case NodeKind::RaceExpr:
+            case NodeKind::DeferStmt:
+            case NodeKind::ErrDeferStmt:
+            case NodeKind::WithStmt:
+            case NodeKind::TrustExpr:
+                abortScan = true;
+                return;
+            case NodeKind::Block: {
+                for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
+                    self(self, listItem(m_ast.a[id], i));
+                }
+                self(self, m_ast.c[id]);
+                return;
+            }
+            case NodeKind::LetStmt:
+                recordPatternLocals(recordPatternLocals, m_ast.a[id]);
+                self(self, m_ast.c[id]);
+                return;
+            case NodeKind::VarStmt:
+                declaredLocals.insert(m_sema.nodeTargets[id]);
+                self(self, m_ast.b[id]);
+                return;
+            case NodeKind::ForStmt: {
+                recordPatternLocals(recordPatternLocals, m_ast.a[id]);
+                const NodeId iter = m_ast.b[id];
+                if (iter == kInvalidNode || m_ast.kinds[iter] != NodeKind::RangeExpr) {
+                    allowRestrict = false;
+                    const uint32_t root = rootLocalThroughIndex(iter);
+                    if (root != 0U) {
+                        const TypeId itTy = m_sema.nodeTypes[iter];
+                        const TypeKind itTk = m_sema.types.kindOf(itTy);
+                        if ((m_ast.flags[id] & kFlagInout) != 0 || itTk == TypeKind::Vec || itTk == TypeKind::TempVec
+                            || itTk == TypeKind::ViewSlice) {
+                            disqualifiedRoots.insert(root);
+                        }
+                    }
+                }
+                self(self, iter);
+                self(self, m_ast.c[id]);
+                return;
+            }
+            case NodeKind::LoopExpr:
+                self(self, m_ast.a[id]);
+                return;
+            case NodeKind::AssignStmt: {
+                const NodeId lhs = m_ast.a[id];
+                NodeId matchedIdxNode = kInvalidNode;
+                std::vector<NodeId> chainIdxExprs;
+                NodeId cur = lhs;
+                for (int depth = 0; depth < 32 && cur != kInvalidNode; ++depth) {
+                    const NodeKind ck = m_ast.kinds[cur];
+                    if (ck == NodeKind::IndexExpr) {
+                        chainIdxExprs.push_back(m_ast.b[cur]);
+                        uint32_t tmpRoot = 0;
+                        SymId tmpField = kInvalidSym;
+                        TypeId tmpCty = kErrorType;
+                        TypeId tmpEty = kErrorType;
+                        bool tmpIsVec = false;
+                        if (extractContainerPlace(m_ast.a[cur], tmpRoot, tmpField, tmpCty, tmpEty, tmpIsVec)) {
+                            matchedIdxNode = cur;
+                            break;
+                        }
+                        cur = m_ast.a[cur];
+                    } else if (ck == NodeKind::FieldExpr || ck == NodeKind::TupleIndexExpr) {
+                        cur = m_ast.a[cur];
+                    } else {
+                        break;
+                    }
+                }
+                if (matchedIdxNode != kInvalidNode) {
+                    const int32_t ci = findOrAddCandidate(m_ast.a[matchedIdxNode], /*isMut=*/true);
+                    if (ci >= 0) {
+                        const NodeId idxExpr = m_ast.b[matchedIdxNode];
+                        if (idxExpr != kInvalidNode && m_ast.kinds[idxExpr] == NodeKind::IdentExpr
+                            && m_sema.nodeTargetKinds[idxExpr] == TargetKind::Local
+                            && m_sema.nodeTargets[idxExpr] == rangeIndLid && !isProvenInBounds(matchedIdxNode)) {
+                            rangeIdxSites.emplace_back(matchedIdxNode, static_cast<uint32_t>(ci));
+                        }
+                        for (NodeId ie : chainIdxExprs) {
+                            self(self, ie);
+                        }
+                    } else {
+                        self(self, lhs);
+                    }
+                } else {
+                    const uint32_t root = rootLocalThroughIndex(lhs);
+                    if (root != 0U) {
+                        disqualifiedRoots.insert(root);
+                    }
+                    self(self, lhs);
+                }
+                self(self, m_ast.b[id]);
+                return;
+            }
+            case NodeKind::MoveExpr: {
+                const uint32_t root = rootLocalThroughIndex(m_ast.a[id]);
+                if (root != 0U) {
+                    disqualifiedRoots.insert(root);
+                }
+                allowRestrict = false;
+                self(self, m_ast.a[id]);
+                return;
+            }
+            case NodeKind::IndexExpr: {
+                const int32_t ci = findOrAddCandidate(m_ast.a[id], /*isMut=*/false);
+                if (ci >= 0) {
+                    const NodeId idxExpr = m_ast.b[id];
+                    if (idxExpr != kInvalidNode && m_ast.kinds[idxExpr] == NodeKind::IdentExpr
+                        && m_sema.nodeTargetKinds[idxExpr] == TargetKind::Local
+                        && m_sema.nodeTargets[idxExpr] == rangeIndLid && !isProvenInBounds(id)) {
+                        rangeIdxSites.emplace_back(id, static_cast<uint32_t>(ci));
+                    }
+                    self(self, idxExpr);
+                } else {
+                    self(self, m_ast.a[id]);
+                    self(self, m_ast.b[id]);
+                }
+                return;
+            }
+            case NodeKind::CallExpr: {
+                const TargetKind tk = m_sema.nodeTargetKinds[id];
+                if (tk == TargetKind::ClosureCall || tk == TargetKind::CapCall || tk == TargetKind::VecAsSlice
+                    || tk == TargetKind::VecAsMutSlice || tk == TargetKind::TempVecAsSlice
+                    || tk == TargetKind::TempVecAsMutSlice) {
+                    allowRestrict = false;
+                }
+                if (tk == TargetKind::Fn) {
+                    const uint32_t fi = m_sema.nodeTargets[id];
+                    if (fi < m_sema.fns.size() && (m_sema.fns[fi].isExternC || m_sema.fns[fi].isCppBridge)) {
+                        allowRestrict = false;
+                    }
+                }
+                self(self, m_ast.c[id]);
+                for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
+                    const NodeId arg = listItem(m_ast.a[id], i);
+                    if (arg == kInvalidNode) {
+                        continue;
+                    }
+                    const NodeId ae = m_ast.a[arg];
+                    if ((m_ast.flags[arg] & kFlagInout) != 0) {
+                        const uint32_t root = rootLocalThroughIndex(ae);
+                        if (root != 0U) {
+                            disqualifiedRoots.insert(root);
+                        }
+                        allowRestrict = false;
+                    } else if (ae != kInvalidNode && !isScalarTypeForRestrict(m_sema.nodeTypes[ae])) {
+                        allowRestrict = false;
+                    }
+                    self(self, ae);
+                }
+                return;
+            }
+            case NodeKind::FieldExpr:
+            case NodeKind::TupleIndexExpr: {
+                if (isUnsafeUnhoistedType(m_sema.nodeTypes[id])) {
+                    const uint32_t root = rootLocalThroughIndex(id);
+                    if (root != 0U) {
+                        disqualifiedRoots.insert(root);
+                    }
+                    allowRestrict = false;
+                }
+                if (!isPureLocalFieldChain(m_ast.a[id])) {
+                    self(self, m_ast.a[id]);
+                }
+                return;
+            }
+            case NodeKind::ReturnStmt:
+            case NodeKind::BreakStmt:
+            case NodeKind::ExprStmt:
+            case NodeKind::UnaryExpr:
+            case NodeKind::TryExpr:
+            case NodeKind::FailExpr:
+                self(self, m_ast.a[id]);
+                return;
+            case NodeKind::BinaryExpr:
+            case NodeKind::CoalesceExpr:
+            case NodeKind::RangeExpr:
+            case NodeKind::CatchExpr:
+                self(self, m_ast.a[id]);
+                self(self, m_ast.b[id]);
+                return;
+            case NodeKind::GenericApplyExpr:
+                self(self, m_ast.c[id]);
+                return;
+            case NodeKind::IfExpr:
+                self(self, m_ast.a[id]);
+                self(self, m_ast.b[id]);
+                self(self, m_ast.c[id]);
+                return;
+            case NodeKind::MatchExpr: {
+                self(self, m_ast.c[id]);
+                for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
+                    const NodeId arm = listItem(m_ast.a[id], i);
+                    if (arm == kInvalidNode) {
+                        continue;
+                    }
+                    recordPatternLocals(recordPatternLocals, m_ast.a[arm]);
+                    self(self, m_ast.b[arm]);
+                    self(self, m_ast.c[arm]);
+                }
+                return;
+            }
+            case NodeKind::TupleExpr:
+            case NodeKind::ArrayExpr:
+                for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
+                    self(self, listItem(m_ast.a[id], i));
+                }
+                return;
+            case NodeKind::StructLitExpr:
+                for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
+                    const NodeId fi = listItem(m_ast.a[id], i);
+                    if (fi != kInvalidNode) {
+                        self(self, m_ast.a[fi]);
+                    }
+                }
+                return;
+            default:
+                abortScan = true;
+                return;
+            }
+        };
+
+        scanNode(scanNode, body);
+        if (abortScan || candidates.empty()) {
+            return false;
+        }
+
+        // Filter candidates to those rooted outside body and never disqualified or captured.
+        std::vector<int32_t> oldToNew(candidates.size(), -1);
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            const uint32_t r = candidates[i].rootLid;
+            if (r == 0U || declaredLocals.contains(r) || disqualifiedRoots.contains(r) || capturedLocals.contains(r)) {
+                continue;
+            }
+            oldToNew[i] = static_cast<int32_t>(plan.containers.size());
+            plan.containers.push_back(std::move(candidates[i]));
+        }
+        if (plan.containers.empty()) {
+            return false;
+        }
+        plan.allowVecRestrict = allowRestrict;
+
+        for (const auto& [idxNode, oldCi] : rangeIdxSites) {
+            const int32_t nci = oldToNew[oldCi];
+            if (nci >= 0) {
+                plan.containers[static_cast<size_t>(nci)].needRangeGuard = true;
+                plan.fastProvenIdxNodes.insert(idxNode);
+            }
+        }
+
+        // Find the container index in plan.containers for an expression base.
+        auto findPlanContainer = [&](NodeId expr) -> int32_t {
+            uint32_t rootLid = 0;
+            SymId fieldSym = kInvalidSym;
+            TypeId containerTy = kErrorType;
+            TypeId elemTy = kErrorType;
+            bool isVec = false;
+            if (!extractContainerPlace(expr, rootLid, fieldSym, containerTy, elemTy, isVec)) {
+                return -1;
+            }
+            for (size_t i = 0; i < plan.containers.size(); ++i) {
+                if (plan.containers[i].rootLid == rootLid && plan.containers[i].fieldSym == fieldSym) {
+                    return static_cast<int32_t>(i);
+                }
+            }
+            return -1;
+        };
+
+        // Find an unconditionally-evaluated index `A[jLid]` inside an expression (never crossing branches).
+        auto findUncondIndexOnLocal = [&](auto& self, NodeId expr, uint32_t jLid) -> int32_t {
+            if (expr == kInvalidNode || expr >= m_ast.kinds.size()) {
+                return -1;
+            }
+            switch (m_ast.kinds[expr]) {
+            case NodeKind::IndexExpr: {
+                const int32_t ci = findPlanContainer(m_ast.a[expr]);
+                const NodeId idxE = m_ast.b[expr];
+                if (ci >= 0 && idxE != kInvalidNode && m_ast.kinds[idxE] == NodeKind::IdentExpr
+                    && m_sema.nodeTargetKinds[idxE] == TargetKind::Local && m_sema.nodeTargets[idxE] == jLid) {
+                    return ci;
+                }
+                const int32_t sub = self(self, m_ast.a[expr], jLid);
+                return (sub >= 0) ? sub : self(self, m_ast.b[expr], jLid);
+            }
+            case NodeKind::UnaryExpr:
+            case NodeKind::FieldExpr:
+            case NodeKind::TupleIndexExpr:
+            case NodeKind::TryExpr:
+                return self(self, m_ast.a[expr], jLid);
+            case NodeKind::BinaryExpr: {
+                const auto op = static_cast<TokenKind>(m_ast.c[expr]);
+                const int32_t lv = self(self, m_ast.a[expr], jLid);
+                if (lv >= 0 || op == TokenKind::KwAnd || op == TokenKind::KwOr) {
+                    return lv;
+                }
+                return self(self, m_ast.b[expr], jLid);
+            }
+            case NodeKind::CallExpr: {
+                for (uint32_t i = 0; i < m_ast.b[expr]; ++i) {
+                    const NodeId arg = listItem(m_ast.a[expr], i);
+                    if (arg != kInvalidNode) {
+                        const int32_t av = self(self, m_ast.a[arg], jLid);
+                        if (av >= 0) {
+                            return av;
+                        }
+                    }
+                }
+                return -1;
+            }
+            default:
+                return -1;
+            }
+        };
+
+        // Collect all `B[jLid]` index nodes in a subtree that is strictly dominated by `A[jLid]`.
+        auto collectDomIndices = [&](auto& self, NodeId id, uint32_t jLid, uint32_t domCi) -> void {
+            if (id == kInvalidNode || id >= m_ast.kinds.size()) {
+                return;
+            }
+            switch (m_ast.kinds[id]) {
+            case NodeKind::IndexExpr: {
+                const int32_t ci = findPlanContainer(m_ast.a[id]);
+                const NodeId idxE = m_ast.b[id];
+                if (ci >= 0 && idxE != kInvalidNode && m_ast.kinds[idxE] == NodeKind::IdentExpr
+                    && m_sema.nodeTargetKinds[idxE] == TargetKind::Local && m_sema.nodeTargets[idxE] == jLid
+                    && !isProvenInBounds(id)) {
+                    plan.fastProvenIdxNodes.insert(id);
+                    if (static_cast<uint32_t>(ci) != domCi) {
+                        const std::pair<uint32_t, uint32_t> pair{static_cast<uint32_t>(ci), domCi};
+                        if (!std::ranges::contains(plan.domPairs, pair)) {
+                            plan.domPairs.push_back(pair);
+                        }
+                    }
+                }
+                self(self, m_ast.a[id], jLid, domCi);
+                self(self, m_ast.b[id], jLid, domCi);
+                return;
+            }
+            case NodeKind::Block:
+                for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
+                    self(self, listItem(m_ast.a[id], i), jLid, domCi);
+                }
+                self(self, m_ast.c[id], jLid, domCi);
+                return;
+            case NodeKind::LetStmt:
+                self(self, m_ast.c[id], jLid, domCi);
+                return;
+            case NodeKind::VarStmt:
+                self(self, m_ast.b[id], jLid, domCi);
+                return;
+            case NodeKind::AssignStmt:
+            case NodeKind::BinaryExpr:
+            case NodeKind::CoalesceExpr:
+            case NodeKind::CatchExpr:
+                self(self, m_ast.a[id], jLid, domCi);
+                self(self, m_ast.b[id], jLid, domCi);
+                return;
+            case NodeKind::IfExpr:
+                self(self, m_ast.a[id], jLid, domCi);
+                self(self, m_ast.b[id], jLid, domCi);
+                self(self, m_ast.c[id], jLid, domCi);
+                return;
+            case NodeKind::ReturnStmt:
+            case NodeKind::BreakStmt:
+            case NodeKind::ExprStmt:
+            case NodeKind::UnaryExpr:
+            case NodeKind::FieldExpr:
+            case NodeKind::TupleIndexExpr:
+            case NodeKind::TryExpr:
+            case NodeKind::FailExpr:
+            case NodeKind::LoopExpr:
+                self(self, m_ast.a[id], jLid, domCi);
+                return;
+            case NodeKind::ForStmt:
+                self(self, m_ast.b[id], jLid, domCi);
+                self(self, m_ast.c[id], jLid, domCi);
+                return;
+            case NodeKind::CallExpr:
+                self(self, m_ast.c[id], jLid, domCi);
+                for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
+                    const NodeId arg = listItem(m_ast.a[id], i);
+                    if (arg != kInvalidNode) {
+                        self(self, m_ast.a[arg], jLid, domCi);
+                    }
+                }
+                return;
+            case NodeKind::MatchExpr:
+                self(self, m_ast.c[id], jLid, domCi);
+                for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
+                    const NodeId arm = listItem(m_ast.a[id], i);
+                    if (arm != kInvalidNode) {
+                        self(self, m_ast.b[arm], jLid, domCi);
+                        self(self, m_ast.c[arm], jLid, domCi);
+                    }
+                }
+                return;
+            case NodeKind::TupleExpr:
+            case NodeKind::ArrayExpr:
+                for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
+                    self(self, listItem(m_ast.a[id], i), jLid, domCi);
+                }
+                return;
+            case NodeKind::StructLitExpr:
+                for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
+                    const NodeId fi = listItem(m_ast.a[id], i);
+                    if (fi != kInvalidNode) {
+                        self(self, m_ast.a[fi], jLid, domCi);
+                    }
+                }
+                return;
+            default:
+                return;
+            }
+        };
+
+        // Scan any block (and nested for/loop blocks) for immutable locals dominated by an unconditional index.
+        auto scanBlocksForDom = [&](auto& self, NodeId blk) -> void {
+            if (blk == kInvalidNode || m_ast.kinds[blk] != NodeKind::Block) {
+                return;
+            }
+            const uint32_t stS = m_ast.a[blk];
+            const uint32_t stC = m_ast.b[blk];
+            for (uint32_t i = 0; i < stC; ++i) {
+                const NodeId sn = listItem(stS, i);
+                if (sn == kInvalidNode) {
+                    continue;
+                }
+                const NodeKind sk = m_ast.kinds[sn];
+                if (sk == NodeKind::LetStmt) {
+                    const NodeId lpat = m_ast.a[sn];
+                    if (lpat != kInvalidNode && m_ast.kinds[lpat] == NodeKind::PatternPath
+                        && m_sema.nodeTargetKinds[lpat] == TargetKind::Local) {
+                        const uint32_t jLid = m_sema.nodeTargets[lpat];
+                        if (jLid != 0U && jLid < m_sema.locals.size() && !m_sema.locals[jLid].isMut) {
+                            // Walk straight-line statements after let j to find the first unconditional A[j].
+                            for (uint32_t k = i + 1; k < stC; ++k) {
+                                const NodeId kn = listItem(stS, k);
+                                if (kn == kInvalidNode) {
+                                    break;
+                                }
+                                const NodeKind kk = m_ast.kinds[kn];
+                                int32_t domCi = -1;
+                                if (kk == NodeKind::AssignStmt) {
+                                    domCi = findUncondIndexOnLocal(findUncondIndexOnLocal, m_ast.a[kn], jLid);
+                                    if (domCi < 0) {
+                                        domCi = findUncondIndexOnLocal(findUncondIndexOnLocal, m_ast.b[kn], jLid);
+                                    }
+                                } else if (kk == NodeKind::LetStmt) {
+                                    domCi = findUncondIndexOnLocal(findUncondIndexOnLocal, m_ast.c[kn], jLid);
+                                } else if (kk == NodeKind::VarStmt) {
+                                    domCi = findUncondIndexOnLocal(findUncondIndexOnLocal, m_ast.b[kn], jLid);
+                                } else if (kk == NodeKind::ExprStmt) {
+                                    const NodeId inner = m_ast.a[kn];
+                                    if (inner == kInvalidNode || m_ast.kinds[inner] == NodeKind::IfExpr
+                                        || m_ast.kinds[inner] == NodeKind::MatchExpr
+                                        || m_ast.kinds[inner] == NodeKind::LoopExpr) {
+                                        break;
+                                    }
+                                    domCi = findUncondIndexOnLocal(findUncondIndexOnLocal, inner, jLid);
+                                } else {
+                                    break;
+                                }
+                                if (domCi >= 0) {
+                                    for (uint32_t m = k + 1; m < stC; ++m) {
+                                        collectDomIndices(collectDomIndices, listItem(stS, m), jLid,
+                                                          static_cast<uint32_t>(domCi));
+                                    }
+                                    collectDomIndices(collectDomIndices, m_ast.c[blk], jLid,
+                                                      static_cast<uint32_t>(domCi));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else if (sk == NodeKind::ForStmt) {
+                    self(self, m_ast.c[sn]);
+                } else if (sk == NodeKind::ExprStmt) {
+                    const NodeId inner = m_ast.a[sn];
+                    if (inner != kInvalidNode && m_ast.kinds[inner] == NodeKind::LoopExpr) {
+                        self(self, m_ast.a[inner]);
+                    } else if (inner != kInvalidNode && m_ast.kinds[inner] == NodeKind::Block) {
+                        self(self, inner);
+                    }
+                } else if (sk == NodeKind::Block) {
+                    self(self, sn);
+                }
+            }
+            const NodeId tail = m_ast.c[blk];
+            if (tail != kInvalidNode && m_ast.kinds[tail] == NodeKind::LoopExpr) {
+                self(self, m_ast.a[tail]);
+            }
+        };
+
+        scanBlocksForDom(scanBlocksForDom, body);
+        return !plan.fastProvenIdxNodes.empty();
+    }
+
     void emitForStmt(NodeId st, std::ostringstream& out, uint32_t ind)
     {
         const NodeId pat = m_ast.a[st];
         const NodeId iter = m_ast.b[st];
         const NodeId body = m_ast.c[st];
-
-        const std::string brk = freshLabel("brk");
-        const std::string cont = freshLabel("cont");
 
         if (iter != kInvalidNode && m_ast.kinds[iter] == NodeKind::RangeExpr) {
             const TypeId elemTy = m_sema.nodeTypes[iter];
@@ -7111,55 +8099,154 @@ private:
                 out << "(void)(" << lo << ");\n";
                 return;
             }
-            const std::string iv = freshTmp();
-            const std::string hiTmp = freshTmp();
 
+            const TypeKind elemTk = m_sema.types.kindOf(elemTy);
+            const bool isUnsignedRange = elemTk == TypeKind::USize || elemTk == TypeKind::U32 || elemTk == TypeKind::U16
+                || elemTk == TypeKind::U8;
+            LoopHoistPlan hoistPlan;
+            const bool canVersion = !inclusive && isUnsignedRange && analyzeLoopHoist(body, forIndLid, hoistPlan);
+
+            auto emitRangeLoopBody = [&](const std::string& loExpr, const std::string& hiVar, uint32_t loopInd,
+                                         const RangeState& entryRange) {
+                const std::string loopIv = freshTmp();
+                const std::string loopBrk = freshLabel("brk");
+                const std::string loopCont = freshLabel("cont");
+                indent(out, loopInd);
+                out << "for (" << cType(elemTy) << " " << loopIv << " = " << loExpr << "; " << loopIv
+                    << (inclusive ? " <= " : " < ") << hiVar << "; ) {\n";
+
+                m_range = entryRange.cloneCompact();
+                RangeDetail::invalidateMutatedInBlock(m_range, m_ast, m_sema, body, hasClosures);
+                if (forIndLid != 0) {
+                    RangeDetail::recordForRangeFacts(m_range, m_ast, m_sema, forIndLid, loNode, hiNode, inclusive,
+                                                     forStartR, forEndR, forStartMut, forEndMut);
+                }
+                m_scopes.emplace_back();
+                m_loops.push_back(LoopTarget{kInvalidSym, loopBrk, loopCont, m_scopes.size() - 1, false, false});
+                emitBindPattern(pat, loopIv, elemTy, out, loopInd + 1);
+                (void)emitBlock(body, false, out, loopInd + 1);
+                const bool usedBrk = m_loops.back().usedBreak;
+                const bool usedCont = m_loops.back().usedContinue;
+                m_loops.pop_back();
+                emitCleanupsRange(out, m_scopes.size() - 1, loopInd + 1);
+                m_scopes.pop_back();
+
+                if (usedCont) {
+                    indent(out, loopInd);
+                    out << loopCont << ":;\n";
+                }
+                if (inclusive) {
+                    indent(out, loopInd + 1);
+                    out << "if (" << loopIv << " == " << hiVar << ") break;\n";
+                }
+                indent(out, loopInd + 1);
+                out << "++" << loopIv << ";\n";
+                indent(out, loopInd);
+                out << "}\n";
+                if (usedBrk) {
+                    indent(out, loopInd);
+                    out << loopBrk << ":;\n";
+                }
+            };
+
+            const std::string hiTmp = freshTmp();
+            const RangeState savedRange = m_range.cloneCompact();
             indent(out, ind);
             out << "{\n";
             indent(out, ind + 1);
             out << cType(elemTy) << " " << hiTmp << " = " << hi << ";\n";
-            indent(out, ind + 1);
-            out << "for (" << cType(elemTy) << " " << iv << " = " << lo << "; " << iv << (inclusive ? " <= " : " < ")
-                << hiTmp << "; ) {\n";
 
-            RangeState savedRange = m_range.cloneCompact();
-            RangeDetail::invalidateMutatedInBlock(m_range, m_ast, m_sema, body, hasClosures);
-            if (forIndLid != 0) {
-                RangeDetail::recordForRangeFacts(m_range, m_ast, m_sema, forIndLid, loNode, hiNode, inclusive,
-                                                 forStartR, forEndR, forStartMut, forEndMut);
-            }
-            m_scopes.emplace_back();
-            m_loops.push_back(LoopTarget{kInvalidSym, brk, cont, m_scopes.size() - 1, false, false});
-            emitBindPattern(pat, iv, elemTy, out, ind + 2);
-            (void)emitBlock(body, false, out, ind + 2);
-            m_range = std::move(savedRange);
-            RangeDetail::invalidateMutatedInBlock(m_range, m_ast, m_sema, body, hasClosures);
-            const bool usedBrk = m_loops.back().usedBreak;
-            const bool usedCont = m_loops.back().usedContinue;
-            m_loops.pop_back();
-            emitCleanupsRange(out, m_scopes.size() - 1, ind + 2);
-            m_scopes.pop_back();
+            if (canVersion) {
+                const std::string loTmp = freshTmp();
+                indent(out, ind + 1);
+                out << cType(elemTy) << " " << loTmp << " = " << lo << ";\n";
 
-            if (usedCont) {
-                indent(out, ind + 1);
-                out << cont << ":;\n";
+                std::ostringstream guard;
+                bool anyGuard = false;
+                for (const auto& hc : hoistPlan.containers) {
+                    if (!hc.needRangeGuard) {
+                        continue;
+                    }
+                    if (anyGuard) {
+                        guard << " && ";
+                    }
+                    guard << "((size_t)(" << hiTmp << ") <= " << containerPlaceCExpr(hc.rootLid, hc.fieldSym)
+                          << ".len)";
+                    anyGuard = true;
+                }
+                for (const auto& [bCi, aCi] : hoistPlan.domPairs) {
+                    if (anyGuard) {
+                        guard << " && ";
+                    }
+                    const auto& hb = hoistPlan.containers[bCi];
+                    const auto& ha = hoistPlan.containers[aCi];
+                    guard << "(" << containerPlaceCExpr(hb.rootLid, hb.fieldSym)
+                          << ".len >= " << containerPlaceCExpr(ha.rootLid, ha.fieldSym) << ".len)";
+                    anyGuard = true;
+                }
+
+                for (auto& hc : hoistPlan.containers) {
+                    hc.dataVar = freshTmp();
+                    hc.lenVar = freshTmp();
+                }
+
+                auto emitHoistDecls = [&](uint32_t declInd) {
+                    for (const auto& hc : hoistPlan.containers) {
+                        const std::string placeExpr = containerPlaceCExpr(hc.rootLid, hc.fieldSym);
+                        const bool elemIntMut = m_sema.types.isInteriorMut(hc.elemTy);
+                        bool useConst = false;
+                        bool useRestrict = false;
+                        if (hc.isVec) {
+                            useConst = !hc.isMutAccess && !elemIntMut;
+                            useRestrict = hoistPlan.allowVecRestrict && !elemIntMut && !isCPtrType(hc.elemTy)
+                                && !m_sema.types.isView(hc.elemTy);
+                        } else {
+                            const auto& vs = m_sema.types.viewSliceInfo(hc.containerTy);
+                            useConst = !vs.isMut && !elemIntMut;
+                        }
+                        indent(out, declInd);
+                        out << "STRIA_MAYBE_UNUSED " << (useConst ? "const " : "") << cType(hc.elemTy) << "*"
+                            << (useRestrict ? " restrict " : " ") << hc.dataVar << " = " << placeExpr << ".data;\n";
+                        indent(out, declInd);
+                        out << "STRIA_MAYBE_UNUSED const size_t " << hc.lenVar << " = " << placeExpr << ".len;\n";
+                    }
+                };
+
+                if (anyGuard) {
+                    indent(out, ind + 1);
+                    out << "if (STRIA_LIKELY(" << guard.str() << ")) {\n";
+                    emitHoistDecls(ind + 2);
+                    m_hoistedContainers = std::move(hoistPlan.containers);
+                    m_fastProvenIdxNodes = std::move(hoistPlan.fastProvenIdxNodes);
+                    emitRangeLoopBody(loTmp, hiTmp, ind + 2, savedRange);
+                    m_hoistedContainers.clear();
+                    m_fastProvenIdxNodes.clear();
+                    indent(out, ind + 1);
+                    out << "} else {\n";
+                    emitRangeLoopBody(loTmp, hiTmp, ind + 2, savedRange);
+                    indent(out, ind + 1);
+                    out << "}\n";
+                } else {
+                    emitHoistDecls(ind + 1);
+                    m_hoistedContainers = std::move(hoistPlan.containers);
+                    m_fastProvenIdxNodes = std::move(hoistPlan.fastProvenIdxNodes);
+                    emitRangeLoopBody(loTmp, hiTmp, ind + 1, savedRange);
+                    m_hoistedContainers.clear();
+                    m_fastProvenIdxNodes.clear();
+                }
+            } else {
+                emitRangeLoopBody(lo, hiTmp, ind + 1, savedRange);
             }
-            if (inclusive) {
-                indent(out, ind + 2);
-                out << "if (" << iv << " == " << hiTmp << ") break;\n";
-            }
-            indent(out, ind + 2);
-            out << "++" << iv << ";\n";
-            indent(out, ind + 1);
-            out << "}\n";
-            if (usedBrk) {
-                indent(out, ind + 1);
-                out << brk << ":;\n";
-            }
+
+            m_range = savedRange.cloneCompact();
+            RangeDetail::invalidateMutatedInBlock(m_range, m_ast, m_sema, body, hasClosures);
             indent(out, ind);
             out << "}\n";
             return;
         }
+
+        const std::string brk = freshLabel("brk");
+        const std::string cont = freshLabel("cont");
 
         const TypeId iterTy = m_sema.nodeTypes[iter];
         if (iterTy == kNeverType) {
@@ -7168,19 +8255,21 @@ private:
         }
         const TypeKind ik = m_sema.types.kindOf(iterTy);
         const bool isInoutFor = (m_ast.flags[st] & kFlagInout) != 0;
+        const bool isIndependentFor = (m_ast.flags[st] & kFlagIndependent) != 0;
         if (ik == TypeKind::Array || ik == TypeKind::ViewSlice || iterTy == kStrType) {
             const TypeId elemTy = (iterTy == kStrType)
                 ? kU8Type
                 : ((ik == TypeKind::Array) ? m_sema.types.arrayInfo(iterTy).elem
                                            : m_sema.types.viewSliceInfo(iterTy).elem);
+            const bool useRestrict = isIndependentFor && !m_sema.types.isInteriorMut(elemTy) && !isCPtrType(elemTy);
             const std::string cTmp = freshTmp();
             const std::string iv = freshTmp();
 
             indent(out, ind);
             out << "{\n";
             std::string lenExpr;
-            std::string elemPtrExpr;
-            std::string elemValExpr;
+            std::string dataExpr;
+            bool dataIsConst = false;
             std::string aliveExpr;
             bool pushedIterDrop = false;
             if (m_sema.nodeTargetKinds[iter] == TargetKind::TableColField) {
@@ -7199,8 +8288,8 @@ private:
                     indent(out, ind + 1);
                     out << (useConst ? "const " : "") << cType(tblTy) << "* " << cTmp << " = &(" << place << ");\n";
                     lenExpr = cTmp + "->len";
-                    elemPtrExpr = "&" + cTmp + "->" + colName + "[" + iv + "]";
-                    elemValExpr = cTmp + "->" + colName + "[" + iv + "]";
+                    dataExpr = cTmp + "->" + colName;
+                    dataIsConst = !isInoutFor && !m_sema.types.isInteriorMut(elemTy);
                     aliveExpr = cTmp + "->_alive[" + iv + "]";
                 } else {
                     const std::string tblVal = emitExpr(tblNode, out, ind + 1);
@@ -7217,8 +8306,8 @@ private:
                         pushedIterDrop = true;
                     }
                     lenExpr = cTmp + ".len";
-                    elemPtrExpr = "&" + cTmp + "." + colName + "[" + iv + "]";
-                    elemValExpr = cTmp + "." + colName + "[" + iv + "]";
+                    dataExpr = cTmp + "." + colName;
+                    dataIsConst = !isInoutFor && !m_sema.types.isInteriorMut(elemTy);
                     aliveExpr = cTmp + "._alive[" + iv + "]";
                 }
             } else if (isInoutFor && ik == TypeKind::Array) {
@@ -7231,7 +8320,8 @@ private:
                 indent(out, ind + 1);
                 out << cType(iterTy) << "* " << cTmp << " = &(" << place << ");\n";
                 lenExpr = std::to_string(m_sema.types.arrayInfo(iterTy).length) + "u";
-                elemPtrExpr = "&" + cTmp + "->data[" + iv + "]";
+                dataExpr = cTmp + "->data";
+                dataIsConst = false;
             } else {
                 const std::string container = emitExpr(iter, out, ind + 1);
                 if (container.empty()) {
@@ -7243,12 +8333,33 @@ private:
                 out << cType(iterTy) << " " << cTmp << " = " << container << ";\n";
                 lenExpr = (ik == TypeKind::Array) ? (std::to_string(m_sema.types.arrayInfo(iterTy).length) + "u")
                                                   : (cTmp + ".len");
-                elemPtrExpr = "&" + cTmp + ".data[" + iv + "]";
-                elemValExpr =
-                    (iterTy == kStrType) ? ("((uint8_t)" + cTmp + ".data[" + iv + "])") : (cTmp + ".data[" + iv + "]");
+                dataExpr = cTmp + ".data";
+                if (iterTy == kStrType) {
+                    dataIsConst = true;
+                } else if (ik == TypeKind::ViewSlice) {
+                    const auto& vs = m_sema.types.viewSliceInfo(iterTy);
+                    dataIsConst = !vs.isMut && !m_sema.types.isInteriorMut(elemTy);
+                } else {
+                    dataIsConst = !isInoutFor && !m_sema.types.isInteriorMut(elemTy);
+                }
+            }
+            const std::string dataTmp = freshTmp();
+            const std::string lenTmp = freshTmp();
+            indent(out, ind + 1);
+            if (iterTy == kStrType) {
+                out << "STRIA_MAYBE_UNUSED const char*" << (useRestrict ? " restrict " : " ") << dataTmp << " = "
+                    << dataExpr << ";\n";
+            } else {
+                out << "STRIA_MAYBE_UNUSED " << (dataIsConst ? "const " : "") << cType(elemTy) << "*"
+                    << (useRestrict ? " restrict " : " ") << dataTmp << " = " << dataExpr << ";\n";
             }
             indent(out, ind + 1);
-            out << "for (size_t " << iv << " = 0; " << iv << " < " << lenExpr << "; ) {\n";
+            out << "const size_t " << lenTmp << " = " << lenExpr << ";\n";
+            const std::string elemPtrExpr = "&" + dataTmp + "[" + iv + "]";
+            const std::string elemValExpr =
+                (iterTy == kStrType) ? ("((uint8_t)" + dataTmp + "[" + iv + "])") : (dataTmp + "[" + iv + "]");
+            indent(out, ind + 1);
+            out << "for (size_t " << iv << " = 0; " << iv << " < " << lenTmp << "; ) {\n";
             if (!aliveExpr.empty()) {
                 indent(out, ind + 2);
                 out << "if (!" << aliveExpr << ") { ++" << iv << "; continue; }\n";
@@ -7612,6 +8723,21 @@ private:
                 return sPtr + "->f_" + std::string(m_strings.view(m_ast.names[base])) + "[" + iTmp + "].v";
             }
             const TypeId bt = m_sema.nodeTypes[base];
+            if (!m_inKernel) {
+                if (const HoistedContainer* hc = findHoistedContainer(base); hc != nullptr) {
+                    const std::string idx = emitExpr(idxNode, out, ind);
+                    if (m_sema.nodeTypes[idxNode] == kNeverType || idx.empty()) {
+                        return {};
+                    }
+                    if (m_fastProvenIdxNodes.contains(id) || isProvenInBounds(id)) {
+                        return hc->dataVar + "[(size_t)(" + idx + ")]";
+                    }
+                    const std::string iTmp = freshTmp();
+                    indent(out, ind);
+                    out << "size_t " << iTmp << " = stria_bounds_check(" << idx << ", " << hc->lenVar << ");\n";
+                    return hc->dataVar + "[" + iTmp + "]";
+                }
+            }
             if (m_sema.types.kindOf(bt) == TypeKind::ViewSlice) {
                 const std::string b = emitExpr(base, out, ind);
                 if (bt == kNeverType || b.empty()) {
@@ -7662,6 +8788,9 @@ private:
                     indent(out, ind);
                     out << "(void)" << vPtr << ";\n";
                     return {};
+                }
+                if (isProvenInBounds(id)) {
+                    return vPtr + "->data[(size_t)(" + idx + ")]";
                 }
                 const std::string iTmp = freshTmp();
                 indent(out, ind);
@@ -7949,8 +9078,8 @@ private:
             const std::string dstErr = emitWidenError(ev, srcErrTy, m_curErrorType, out, ind);
             const std::string rt = freshTmp();
             indent(out, ind);
-            out << resultCType(m_curReturnType, m_curErrorType) << " " << rt << "; " << rt << ".is_err = true; " << rt
-                << ".u.err = " << dstErr << ";\n";
+            out << resultCType(m_curReturnType, m_curErrorType) << " " << rt << " = {0}; " << rt << ".is_err = true; "
+                << rt << ".u.err = " << dstErr << ";\n";
             emitCleanupsRange(out, 0, ind, /*isErrorExit=*/true);
             indent(out, ind);
             out << "return " << rt << ";\n";
@@ -7975,8 +9104,8 @@ private:
             const std::string dstErr = emitWidenError(resTmp + ".u.err", calleeErrTy, m_curErrorType, out, ind + 1);
             const std::string outRes = freshTmp();
             indent(out, ind + 1);
-            out << resultCType(m_curReturnType, m_curErrorType) << " " << outRes << "; " << outRes << ".is_err = true; "
-                << outRes << ".u.err = " << dstErr << ";\n";
+            out << resultCType(m_curReturnType, m_curErrorType) << " " << outRes << " = {0}; " << outRes
+                << ".is_err = true; " << outRes << ".u.err = " << dstErr << ";\n";
             RangeState savedTryRange = m_range.cloneCompact();
             emitCleanupsRange(out, 0, ind + 1, /*isErrorExit=*/true);
             m_range = std::move(savedTryRange);
@@ -8621,6 +9750,18 @@ private:
                 (void)emitExpr(base, out, ind);
                 return {};
             }
+            if (!m_inKernel) {
+                if (const HoistedContainer* hc = findHoistedContainer(base); hc != nullptr) {
+                    const std::string idx = emitExpr(idxNode, out, ind);
+                    if (m_sema.nodeTypes[idxNode] == kNeverType || idx.empty()) {
+                        return {};
+                    }
+                    if (m_fastProvenIdxNodes.contains(id) || isProvenInBounds(id)) {
+                        return "(" + hc->dataVar + "[(size_t)(" + idx + ")])";
+                    }
+                    return "(" + hc->dataVar + "[stria_bounds_check(" + idx + ", " + hc->lenVar + ")])";
+                }
+            }
             if (m_sema.types.kindOf(bt) == TypeKind::Vec || m_sema.types.kindOf(bt) == TypeKind::TempVec) {
                 if (!isPlaceExpr(base) && m_sema.types.needsDrop(bt)) {
                     const std::string b = emitExpr(base, out, ind);
@@ -8665,6 +9806,9 @@ private:
                         indent(out, ind);
                         out << "(void)" << vPtr << ";\n";
                         return {};
+                    }
+                    if (isProvenInBounds(id)) {
+                        return "(" + vPtr + "->data[(size_t)(" + idx + ")])";
                     }
                     return "(" + vPtr + "->data[stria_bounds_check(" + idx + ", " + vPtr + "->len)])";
                 }
@@ -10287,7 +11431,8 @@ private:
                 lenExpr = vTmp + ".len";
             }
             if (ty == kStrType) {
-                return "((stria_str){ " + ptrExpr + " ? (const char*)" + ptrExpr + " : \"\", " + lenExpr + " })";
+                return "(" + ptrExpr + " ? ((stria_str){ (const char*)" + ptrExpr + ", " + lenExpr
+                    + " }) : ((stria_str){ \"\", 0u }))";
             }
             return "((" + cType(ty) + "){ " + ptrExpr + ", " + lenExpr + " })";
         }
