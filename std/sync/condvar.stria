@@ -1,0 +1,198 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sync/condvar
+
+// Targets Linux x86-64 via std/sync/futex.
+
+import std/sync/futex as futex
+import std/sync/mutex as mutex
+
+const I64_MAX: i64 = 9223372036854775807i64
+
+// Futex sequence-counter condition variable.
+// Callers capture epoch() before unlocking or checking state to avoid lost wakeups.
+pub struct Condvar {
+    waiters: Atomic[u32],
+    wake: futex.Futex,
+}
+
+impl Condvar {
+    // Creates a Condvar with initial sequence epoch zero.
+    pub fn new() -> Self {
+        Self.{
+            waiters: Atomic.[u32].new(0u32),
+            wake: futex.Futex.new(0u32),
+        }
+    }
+
+    // Returns the current notification epoch of cv.
+    pub fn epoch(in cv: Self) -> u32 {
+        futex.Futex.load(in cv.wake)
+    }
+
+    // Blocks until cv is notified after expected_epoch.
+    pub fn wait(in cv: Self, expected_epoch: u32) {
+        let _ = Atomic.fetch_add(cv.waiters, 1u32, .seq_cst)
+        if futex.Futex.load(in cv.wake) == expected_epoch {
+            let _ = futex.Futex.wait(in cv.wake, expected_epoch)
+        }
+        let _ = Atomic.fetch_sub(cv.waiters, 1u32, .acq_rel)
+    }
+
+    // Blocks until cv is notified after expected_epoch or deadline_ns expires.
+    // Returns true when notified or changed, and false on timeout.
+    pub fn wait_deadline_ns(in cv: Self, expected_epoch: u32, deadline_ns: i64) -> bool {
+        let _ = Atomic.fetch_add(cv.waiters, 1u32, .seq_cst)
+        var woke = true
+        if futex.Futex.load(in cv.wake) == expected_epoch {
+            let out = futex.Futex.wait_deadline_ns(in cv.wake, expected_epoch, deadline_ns)
+            if futex.WaitOutcome.is_timed_out(out) {
+                woke = futex.Futex.load(in cv.wake) != expected_epoch
+            }
+        }
+        let _ = Atomic.fetch_sub(cv.waiters, 1u32, .acq_rel)
+        woke
+    }
+
+    // Blocks until cv is notified after expected_epoch or timeout_ns nanoseconds elapse.
+    // Returns true when notified or changed, and false on timeout.
+    pub fn wait_timeout_ns(in cv: Self, expected_epoch: u32, timeout_ns: i64) -> bool {
+        if futex.Futex.load(in cv.wake) != expected_epoch {
+            return true
+        }
+        if timeout_ns <= 0i64 {
+            return false
+        }
+        let now = futex.monotonic_now_ns()
+        if (now < 0i64) or (now > (I64_MAX - timeout_ns)) {
+            Self.wait(in cv, expected_epoch)
+            return true
+        }
+        Self.wait_deadline_ns(in cv, expected_epoch, now + timeout_ns)
+    }
+
+    // Waits on cv while pred(state) returns true, checking under mutex m.
+    pub fn wait_while[T: Send](in cv: Self, in m: mutex.Mutex[T], pred: fn mut(in T) -> bool) {
+        var cb = pred
+        loop {
+            var keep_waiting = false
+            var snap: u32 = 0u32
+            let _ = mutex.Mutex.with_lock.[bool](in m, |inout v| {
+                keep_waiting = cb(in v)
+                if keep_waiting {
+                    snap = futex.Futex.load(in cv.wake)
+                }
+                keep_waiting
+            })
+            if !keep_waiting {
+                return
+            }
+            Self.wait(in cv, snap)
+        }
+    }
+
+    // Waits on cv while pred(state) returns true up to timeout_ns nanoseconds.
+    // Returns true when pred becomes false, and false if the timeout expires first.
+    pub fn wait_while_timeout_ns[T: Send](
+        in cv: Self,
+        in m: mutex.Mutex[T],
+        timeout_ns: i64,
+        pred: fn mut(in T) -> bool,
+    ) -> bool {
+        var cb = pred
+        if timeout_ns <= 0i64 {
+            let keep = mutex.Mutex.with_lock.[bool](in m, |inout v| cb(in v))
+            return !keep
+        }
+        let now = futex.monotonic_now_ns()
+        if (now < 0i64) or (now > (I64_MAX - timeout_ns)) {
+            Self.wait_while.[T](in cv, in m, cb)
+            return true
+        }
+        let deadline = now + timeout_ns
+        loop {
+            var keep_waiting = false
+            var snap: u32 = 0u32
+            let _ = mutex.Mutex.with_lock.[bool](in m, |inout v| {
+                keep_waiting = cb(in v)
+                if keep_waiting {
+                    snap = futex.Futex.load(in cv.wake)
+                }
+                keep_waiting
+            })
+            if !keep_waiting {
+                return true
+            }
+            if !Self.wait_deadline_ns(in cv, snap, deadline) {
+                let still_waiting = mutex.Mutex.with_lock.[bool](in m, |inout v| cb(in v))
+                return !still_waiting
+            }
+        }
+    }
+
+    // Advances the sequence epoch and wakes one waiting thread if any waiters exist.
+    pub fn notify_one(in cv: Self) {
+        let _ = futex.Futex.bump(in cv.wake)
+        if Atomic.fetch_add(cv.waiters, 0u32, .seq_cst) > 0u32 {
+            let _ = futex.Futex.wake_one(in cv.wake)
+        }
+    }
+
+    // Advances the sequence epoch and wakes all waiting threads if any waiters exist.
+    pub fn notify_all(in cv: Self) {
+        let _ = futex.Futex.bump(in cv.wake)
+        if Atomic.fetch_add(cv.waiters, 0u32, .seq_cst) > 0u32 {
+            let _ = futex.Futex.wake_all(in cv.wake)
+        }
+    }
+}
+
+test "condvar producer consumer broadcast and timeout work without lost wakeups" {
+    let cv = Condvar.new()
+    let m = mutex.Mutex.[i64].new(0i64)
+
+    // Timeout returns false when predicate stays true.
+    let e0 = Condvar.epoch(in cv)
+    assert(!Condvar.wait_timeout_ns(in cv, e0, 500000i64))
+    assert(!Condvar.wait_while_timeout_ns.[i64](in cv, in m, 500000i64, |v| v == 0i64))
+
+    // Producer-consumer handoff via wait_while and notify_one.
+    scope |sc| {
+        let _ = Scope.spawn(inout sc, par || {
+            let _ = mutex.Mutex.with_lock.[i64](in m, |inout v| {
+                v = 77i64
+                v
+            })
+            Condvar.notify_one(in cv)
+        })
+        Condvar.wait_while.[i64](in cv, in m, |v| v == 0i64)
+        assert(mutex.Mutex.get(in m) == 77i64)
+    }
+
+    // Broadcast via notify_all wakes all 4 waiting threads.
+    let gate_m = mutex.Mutex.[bool].new(false)
+    let gate_cv = Condvar.new()
+    let waiting = Atomic.[u32].new(0u32)
+    let released = Atomic.[u32].new(0u32)
+
+    scope |sc| {
+        for _ in 0..4 {
+            let _ = Scope.spawn(inout sc, par || {
+                let _ = Atomic.fetch_add(waiting, 1u32, .seq_cst)
+                Condvar.wait_while.[bool](in gate_cv, in gate_m, |open| !open)
+                let _ = Atomic.fetch_add(released, 1u32, .acq_rel)
+            })
+        }
+        loop {
+            if Atomic.load(waiting, .seq_cst) == 4u32 {
+                break
+            }
+            futex.yield_now()
+        }
+        mutex.Mutex.set(in gate_m, true)
+        Condvar.notify_all(in gate_cv)
+    }
+
+    assert(Atomic.load(released, .seq_cst) == 4u32)
+}

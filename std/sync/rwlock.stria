@@ -1,0 +1,557 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sync/rwlock
+
+// Targets Linux x86-64 via std/sync/futex.
+
+import std/sync/barrier as barrier
+import std/sync/futex as futex
+
+const RW_WRITER_ACTIVE: u32 = 0x8000_0000u32
+const RW_WRITER_WAITING: u32 = 0x4000_0000u32
+const RW_READER_WAITING: u32 = 0x2000_0000u32
+const RW_READER_MASK: u32 = 0x1FFF_FFFFu32
+const RW_SPIN_LIMIT: u32 = 16u32
+
+// Futex-backed multi-reader, single-writer lock state with writer preference.
+pub struct RawRwLock {
+    state: Atomic[u32],
+    waiting_writers: Atomic[u32],
+    reader_wake: futex.Futex,
+    writer_wake: futex.Futex,
+}
+
+// Thread-safe multi-reader, single-writer lock protecting a Send value.
+pub struct RwLock[T: Send] {
+    lock: RawRwLock,
+    inner: WeakLock[T],
+}
+
+impl RawRwLock {
+    // Creates an unlocked RawRwLock.
+    pub fn new() -> Self {
+        Self.{
+            state: Atomic.[u32].new(0u32),
+            waiting_writers: Atomic.[u32].new(0u32),
+            reader_wake: futex.Futex.new(0u32),
+            writer_wake: futex.Futex.new(0u32),
+        }
+    }
+
+    // Returns the number of active shared readers.
+    pub fn reader_count(in rw: Self) -> u32 {
+        Atomic.load(rw.state, .acquire) & RW_READER_MASK
+    }
+
+    // Returns true when an exclusive writer holds the lock.
+    pub fn is_write_locked(in rw: Self) -> bool {
+        (Atomic.load(rw.state, .acquire) & RW_WRITER_ACTIVE) != 0u32
+    }
+
+    // Attempts to acquire shared read access without blocking.
+    pub fn try_lock_read(in rw: Self) -> bool {
+        loop {
+            let cur = Atomic.load(rw.state, .acquire)
+            if (cur & (RW_WRITER_ACTIVE | RW_WRITER_WAITING)) != 0u32 {
+                return false
+            }
+            let readers = cur & RW_READER_MASK
+            assert(readers < RW_READER_MASK)
+            if Atomic.compare_exchange(rw.state, cur, cur + 1u32, .acq_rel, .acquire) {
+                return true
+            }
+        }
+    }
+
+    // Acquires shared read access, blocking on a futex while a writer is active or waiting.
+    pub fn lock_read(in rw: Self) {
+        var spins: u32 = 0u32
+        loop {
+            let cur = Atomic.load(rw.state, .acquire)
+            if (cur & (RW_WRITER_ACTIVE | RW_WRITER_WAITING)) == 0u32 {
+                let readers = cur & RW_READER_MASK
+                assert(readers < RW_READER_MASK)
+                if Atomic.compare_exchange(rw.state, cur, cur + 1u32, .acq_rel, .acquire) {
+                    return
+                }
+                continue
+            }
+            if spins < RW_SPIN_LIMIT {
+                spins = spins + 1u32
+                futex.yield_now()
+                continue
+            }
+            let snap = futex.Futex.load(in rw.reader_wake)
+            let cur2 = Atomic.load(rw.state, .acquire)
+            if (cur2 & (RW_WRITER_ACTIVE | RW_WRITER_WAITING)) == 0u32 {
+                continue
+            }
+            if (cur2 & RW_READER_WAITING) == 0u32 {
+                if !Atomic.compare_exchange(rw.state, cur2, cur2 | RW_READER_WAITING, .seq_cst, .acquire) {
+                    continue
+                }
+            }
+            let cur3 = Atomic.load(rw.state, .seq_cst)
+            if (cur3 & (RW_WRITER_ACTIVE | RW_WRITER_WAITING)) == 0u32 {
+                continue
+            }
+            let _ = futex.Futex.wait(in rw.reader_wake, snap)
+        }
+    }
+
+    // Releases shared read access and wakes a waiting writer when the last reader exits.
+    pub fn unlock_read(in rw: Self) {
+        loop {
+            let cur = Atomic.load(rw.state, .acquire)
+            let readers = cur & RW_READER_MASK
+            assert(readers >= 1u32)
+            let next = cur - 1u32
+            if Atomic.compare_exchange(rw.state, cur, next, .seq_cst, .acquire) {
+                if (next & RW_READER_MASK) == 0u32 {
+                    if ((next & RW_WRITER_WAITING) != 0u32) or (Atomic.load(rw.waiting_writers, .seq_cst) > 0u32) {
+                        let _ = futex.Futex.notify_one(in rw.writer_wake)
+                    }
+                }
+                return
+            }
+        }
+    }
+
+    // Attempts exclusive write access without blocking, yielding to already-waiting writers.
+    pub fn try_lock_write(in rw: Self) -> bool {
+        loop {
+            let cur = Atomic.load(rw.state, .acquire)
+            if (cur & (RW_WRITER_ACTIVE | RW_WRITER_WAITING | RW_READER_MASK)) != 0u32 {
+                return false
+            }
+            if Atomic.compare_exchange(rw.state, cur, cur | RW_WRITER_ACTIVE, .acq_rel, .acquire) {
+                return true
+            }
+        }
+    }
+
+    // Acquires exclusive write access, blocking on a futex until all readers and writers exit.
+    pub fn lock_write(in rw: Self) {
+        let cur0 = Atomic.load(rw.state, .acquire)
+        if (cur0 & (RW_WRITER_ACTIVE | RW_WRITER_WAITING | RW_READER_MASK)) == 0u32 {
+            if Atomic.compare_exchange(rw.state, cur0, cur0 | RW_WRITER_ACTIVE, .acq_rel, .acquire) {
+                return
+            }
+        }
+        let _ = Atomic.fetch_add(rw.waiting_writers, 1u32, .seq_cst)
+        loop {
+            let snap = futex.Futex.load(in rw.writer_wake)
+            let cur = Atomic.load(rw.state, .seq_cst)
+            if ((cur & RW_WRITER_ACTIVE) == 0u32) and ((cur & RW_READER_MASK) == 0u32) {
+                if Atomic.compare_exchange(rw.state, cur, cur | RW_WRITER_ACTIVE, .seq_cst, .acquire) {
+                    let _ = Atomic.fetch_sub(rw.waiting_writers, 1u32, .seq_cst)
+                    return
+                }
+                continue
+            }
+            if (cur & RW_WRITER_WAITING) == 0u32 {
+                if !Atomic.compare_exchange(rw.state, cur, cur | RW_WRITER_WAITING, .seq_cst, .acquire) {
+                    continue
+                }
+            }
+            let cur2 = Atomic.load(rw.state, .seq_cst)
+            if ((cur2 & RW_WRITER_ACTIVE) == 0u32) and ((cur2 & RW_READER_MASK) == 0u32) {
+                continue
+            }
+            let _ = futex.Futex.wait(in rw.writer_wake, snap)
+        }
+    }
+
+    // Releases exclusive write access and wakes the next waiting writer or all waiting readers.
+    pub fn unlock_write(in rw: Self) {
+        loop {
+            let cur = Atomic.load(rw.state, .seq_cst)
+            assert((cur & RW_WRITER_ACTIVE) != 0u32)
+            let has_writers = Atomic.load(rw.waiting_writers, .seq_cst) > 0u32
+            var next = cur & ~RW_WRITER_ACTIVE
+            if has_writers {
+                next = next | RW_WRITER_WAITING
+            } else {
+                next = next & ~RW_WRITER_WAITING
+                next = next & ~RW_READER_WAITING
+            }
+            if Atomic.compare_exchange(rw.state, cur, next, .seq_cst, .acquire) {
+                if has_writers {
+                    let _ = futex.Futex.notify_one(in rw.writer_wake)
+                } else {
+                    if Atomic.load(rw.waiting_writers, .seq_cst) > 0u32 {
+                        let _ = futex.Futex.notify_one(in rw.writer_wake)
+                    }
+                    if (cur & RW_READER_WAITING) != 0u32 {
+                        let _ = futex.Futex.notify_all(in rw.reader_wake)
+                    }
+                }
+                return
+            }
+        }
+    }
+
+    // Runs f while holding shared read access on rw.
+    pub fn with_read[R](in rw: Self, f: fn() -> R) -> R {
+        Self.lock_read(in rw)
+        let res = f()
+        Self.unlock_read(in rw)
+        move res
+    }
+
+    // Runs f while holding exclusive write access on rw.
+    pub fn with_write[R](in rw: Self, f: fn mut() -> R) -> R {
+        var cb = f
+        Self.lock_write(in rw)
+        let res = cb()
+        Self.unlock_write(in rw)
+        move res
+    }
+}
+
+impl[T: Send] RwLock[T] {
+    // Wraps val in a thread-safe RwLock.
+    pub fn new(move val: T) -> Self {
+        Self.{
+            lock: RawRwLock.new(),
+            inner: WeakLock.[T].new(move val),
+        }
+    }
+
+    // Returns the number of active shared readers on rw.
+    pub fn reader_count(in rw: Self) -> u32 {
+        RawRwLock.reader_count(in rw.lock)
+    }
+
+    // Returns true when an exclusive writer holds rw.
+    pub fn is_write_locked(in rw: Self) -> bool {
+        RawRwLock.is_write_locked(in rw.lock)
+    }
+
+    // Acquires exclusive write access on rw and runs f with mutable access to the value.
+    pub fn write[R](in rw: Self, f: fn mut(inout T) -> R) -> R {
+        var cb = f
+        var out = Option.[R].None
+        RawRwLock.lock_write(in rw.lock)
+        weak_section(rw.inner) {
+        } upgrade |inout v| {
+            out = Option.[R].Some(cb(inout v))
+        }
+        RawRwLock.unlock_write(in rw.lock)
+        match move out {
+            .Some(res) => move res,
+            .None => {
+                assert(false)
+                loop {}
+            }
+        }
+    }
+
+    // Acquires exclusive write access on rw and runs an allocating closure f.
+    pub fn write_alloc[R](in rw: Self, f: fn mut(inout T) -> R needs Alloc) -> R needs Alloc {
+        var cb = f
+        var out = Option.[R].None
+        RawRwLock.lock_write(in rw.lock)
+        weak_section(rw.inner) {
+        } upgrade |inout v| {
+            out = Option.[R].Some(cb(inout v))
+        }
+        RawRwLock.unlock_write(in rw.lock)
+        match move out {
+            .Some(res) => move res,
+            .None => {
+                assert(false)
+                loop {}
+            }
+        }
+    }
+
+    // Attempts exclusive write access without blocking and runs f when acquired.
+    pub fn try_write[R](in rw: Self, f: fn mut(inout T) -> R) -> Option[R] {
+        if !RawRwLock.try_lock_write(in rw.lock) {
+            return Option.[R].None
+        }
+        var cb = f
+        var out = Option.[R].None
+        weak_section(rw.inner) {
+        } upgrade |inout v| {
+            out = Option.[R].Some(cb(inout v))
+        }
+        RawRwLock.unlock_write(in rw.lock)
+        move out
+    }
+
+    // Replaces the value protected by rw under exclusive write access.
+    pub fn set(in rw: Self, move val: T) {
+        var next = Option.[T].Some(move val)
+        RawRwLock.lock_write(in rw.lock)
+        weak_section(rw.inner) {
+        } upgrade |inout v| {
+            match move next {
+                .Some(nv) => {
+                    v = move nv
+                }
+                .None => {},
+            }
+        }
+        RawRwLock.unlock_write(in rw.lock)
+    }
+
+    // Borrows a non-Plain Send value for reading.
+    // The inner WeakLock serializes non-Plain readers, so f must not synchronize with or re-enter read_borrowed on rw.
+    pub fn read_borrowed[R](in rw: Self, f: fn(in T) -> R) -> R {
+        var out = Option.[R].None
+        RawRwLock.lock_read(in rw.lock)
+        weak_section(rw.inner) {
+        } upgrade |inout v| {
+            out = Option.[R].Some(f(in v))
+        }
+        RawRwLock.unlock_read(in rw.lock)
+        match move out {
+            .Some(res) => move res,
+            .None => {
+                assert(false)
+                loop {}
+            }
+        }
+    }
+
+    // Borrows a non-Plain Send value with allocation for reading.
+    // The inner WeakLock serializes non-Plain readers, so f must not synchronize with or re-enter read_borrowed on rw.
+    pub fn read_borrowed_alloc[R](in rw: Self, f: fn(in T) -> R needs Alloc) -> R needs Alloc {
+        var out = Option.[R].None
+        RawRwLock.lock_read(in rw.lock)
+        weak_section(rw.inner) {
+        } upgrade |inout v| {
+            out = Option.[R].Some(f(in v))
+        }
+        RawRwLock.unlock_read(in rw.lock)
+        match move out {
+            .Some(res) => move res,
+            .None => {
+                assert(false)
+                loop {}
+            }
+        }
+    }
+
+    // Attempts to borrow a non-Plain Send value without blocking.
+    // The inner WeakLock serializes non-Plain readers, so f must not synchronize with or re-enter read_borrowed on rw.
+    pub fn try_read_borrowed[R](in rw: Self, f: fn(in T) -> R) -> Option[R] {
+        if !RawRwLock.try_lock_read(in rw.lock) {
+            return Option.[R].None
+        }
+        var out = Option.[R].None
+        weak_section(rw.inner) {
+        } upgrade |inout v| {
+            out = Option.[R].Some(f(in v))
+        }
+        RawRwLock.unlock_read(in rw.lock)
+        move out
+    }
+}
+
+impl[T: Plain] RwLock[T] {
+    // Acquires shared read access on rw and runs f concurrently with other readers.
+    pub fn read[R](in rw: Self, f: fn(in T) -> R) -> R {
+        RawRwLock.lock_read(in rw.lock)
+        var snap = Option.[T].None
+        weak_section(rw.inner) {
+        } upgrade |inout v| {
+            snap = Option.[T].Some(v)
+        }
+        let res = match snap {
+            .Some(val) => f(in val),
+            .None => {
+                RawRwLock.unlock_read(in rw.lock)
+                assert(false)
+                loop {}
+            }
+        }
+        RawRwLock.unlock_read(in rw.lock)
+        move res
+    }
+
+    // Acquires shared read access on rw and runs an allocating closure f concurrently with other readers.
+    pub fn read_alloc[R](in rw: Self, f: fn(in T) -> R needs Alloc) -> R needs Alloc {
+        RawRwLock.lock_read(in rw.lock)
+        var snap = Option.[T].None
+        weak_section(rw.inner) {
+        } upgrade |inout v| {
+            snap = Option.[T].Some(v)
+        }
+        let res = match snap {
+            .Some(val) => f(in val),
+            .None => {
+                RawRwLock.unlock_read(in rw.lock)
+                assert(false)
+                loop {}
+            }
+        }
+        RawRwLock.unlock_read(in rw.lock)
+        move res
+    }
+
+    // Attempts shared read access without blocking and runs f concurrently when acquired.
+    pub fn try_read[R](in rw: Self, f: fn(in T) -> R) -> Option[R] {
+        if !RawRwLock.try_lock_read(in rw.lock) {
+            return Option.[R].None
+        }
+        var snap = Option.[T].None
+        weak_section(rw.inner) {
+        } upgrade |inout v| {
+            snap = Option.[T].Some(v)
+        }
+        let res = match snap {
+            .Some(val) => Option.[R].Some(f(in val)),
+            .None => Option.[R].None,
+        }
+        RawRwLock.unlock_read(in rw.lock)
+        move res
+    }
+
+    // Copies and returns the Plain value protected by rw under shared read access.
+    pub fn get(in rw: Self) -> T {
+        Self.read.[T](in rw, |v| v)
+    }
+}
+
+test "rwlock allows true concurrent readers and enforces writer exclusivity" {
+    let rw = RwLock.[i64].new(42i64)
+    let both_inside = barrier.Barrier.new(2u32)
+    let release_readers = barrier.Barrier.new(3u32)
+    let entered = barrier.Latch.new(2u32)
+    let overlap_seen = Atomic.[u32].new(0u32)
+
+    // Two readers synchronize on a Barrier while both hold RwLock.read simultaneously.
+    scope |sc| {
+        for _ in 0..2 {
+            let _ = Scope.spawn(inout sc, par || {
+                let got = RwLock.read.[i64](in rw, |v| {
+                    let _ = barrier.Barrier.wait(in both_inside)
+                    assert(RwLock.reader_count(in rw) >= 2u32)
+                    let _ = Atomic.fetch_add(overlap_seen, 1u32, .acq_rel)
+                    barrier.Latch.count_down(in entered)
+                    let _ = barrier.Barrier.wait(in release_readers)
+                    v
+                })
+                assert(got == 42i64)
+            })
+        }
+        let _ = Scope.spawn(inout sc, par || {
+            barrier.Latch.wait(in entered)
+            match RwLock.try_write.[i64](in rw, |inout v| {
+                v = 99i64
+                v
+            }) {
+                .Some(_) => assert(false),
+                .None => {},
+            }
+            match RwLock.try_read.[i64](in rw, |v| v) {
+                .Some(v) => assert(v == 42i64),
+                .None => assert(false),
+            }
+            let _ = barrier.Barrier.wait(in release_readers)
+        })
+    }
+    assert(Atomic.load(overlap_seen, .seq_cst) == 2u32)
+    assert(RwLock.reader_count(in rw) == 0u32)
+    assert(!RwLock.is_write_locked(in rw))
+
+    // Verify writer exclusivity against concurrent readers and writers.
+    let active_readers = Atomic.[u32].new(0u32)
+    let active_writers = Atomic.[u32].new(0u32)
+    let shared = RwLock.[i64].new(0i64)
+
+    scope |sc| {
+        for _ in 0..3 {
+            let _ = Scope.spawn(inout sc, par || {
+                for _ in 0..40 {
+                    let _ = RwLock.write.[i64](in shared, |inout v| {
+                        let w = Atomic.fetch_add(active_writers, 1u32, .seq_cst)
+                        assert(w == 0u32)
+                        assert(Atomic.load(active_readers, .seq_cst) == 0u32)
+                        v = v + 1i64
+                        let _ = Atomic.fetch_sub(active_writers, 1u32, .seq_cst)
+                        v
+                    })
+                }
+            })
+        }
+        for _ in 0..3 {
+            let _ = Scope.spawn(inout sc, par || {
+                for _ in 0..80 {
+                    let _ = RwLock.read.[i64](in shared, |v| {
+                        let _ = Atomic.fetch_add(active_readers, 1u32, .seq_cst)
+                        assert(Atomic.load(active_writers, .seq_cst) == 0u32)
+                        assert(v >= 0i64)
+                        let _ = Atomic.fetch_sub(active_readers, 1u32, .seq_cst)
+                        v
+                    })
+                }
+            })
+        }
+    }
+
+    assert(RwLock.get(in shared) == 120i64)
+
+    // Verify affine Send values work via write_alloc, read_borrowed, and try_read_borrowed.
+    let text_rw = RwLock.[String].new(String.from_str("hello"))
+    let _ = RwLock.write_alloc.[usize](in text_rw, |inout s| {
+        String.push_str(inout s, " world")
+        String.len(s)
+    })
+    let n = RwLock.read_borrowed.[usize](in text_rw, |s| String.len(s))
+    assert(n == 11usize)
+    match RwLock.try_read_borrowed.[usize](in text_rw, |s| String.len(s)) {
+        .Some(len) => assert(len == 11usize),
+        .None => assert(false),
+    }
+}
+
+test "raw_rwlock futex wait queues hand off writer-to-writer then wake readers" {
+    let raw = RawRwLock.new()
+    let waiters_ready = barrier.Latch.new(3u32)
+    let writer2_done = Atomic.[u32].new(0u32)
+    let readers_saw_writer2 = Atomic.[u32].new(0u32)
+
+    RawRwLock.lock_write(in raw)
+    scope |sc| {
+        // Second writer blocks in futex sleep and sets RW_WRITER_WAITING.
+        let _ = Scope.spawn(inout sc, par || {
+            barrier.Latch.count_down(in waiters_ready)
+            RawRwLock.lock_write(in raw)
+            Atomic.store(writer2_done, 1u32, .seq_cst)
+            RawRwLock.unlock_write(in raw)
+        })
+        // Two readers block in futex sleep and set RW_READER_WAITING.
+        for _ in 0..2 {
+            let _ = Scope.spawn(inout sc, par || {
+                barrier.Latch.count_down(in waiters_ready)
+                RawRwLock.lock_read(in raw)
+                if Atomic.load(writer2_done, .seq_cst) == 1u32 {
+                    let _ = Atomic.fetch_add(readers_saw_writer2, 1u32, .acq_rel)
+                }
+                RawRwLock.unlock_read(in raw)
+            })
+        }
+        barrier.Latch.wait(in waiters_ready)
+        // Wait until both waiting flags are set in state so all waiters enter the futex slow path.
+        loop {
+            let st = Atomic.load(raw.state, .seq_cst)
+            if ((st & RW_WRITER_WAITING) != 0u32) and ((st & RW_READER_WAITING) != 0u32) {
+                break
+            }
+            futex.yield_now()
+        }
+        assert(!RawRwLock.try_lock_write(in raw))
+        assert(!RawRwLock.try_lock_read(in raw))
+        RawRwLock.unlock_write(in raw)
+    }
+
+    assert(Atomic.load(writer2_done, .seq_cst) == 1u32)
+    assert(Atomic.load(readers_saw_writer2, .seq_cst) == 2u32)
+    assert(RawRwLock.reader_count(in raw) == 0u32)
+    assert(!RawRwLock.is_write_locked(in raw))
+}
