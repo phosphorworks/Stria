@@ -3,6 +3,7 @@
 
 module std/perf
 
+import std/math as math
 import std/os/linux as linux
 
 // Summary statistics produced by a micro-benchmark run.
@@ -13,6 +14,7 @@ pub struct BenchStats {
     min_ns: u64,
     max_ns: u64,
     mean_ns: f64,
+    stddev_ns: f64,
     median_ns: u64,
     p95_ns: u64,
     ops_per_sec: f64,
@@ -92,6 +94,26 @@ fn sort_u64_in_place(inout data: Vec[u64]) {
     }
 }
 
+// Computes the population standard deviation of a slice of nanosecond durations.
+pub fn compute_stddev_ns(samples_ns: view [u64]) -> f64 {
+    let n = Slice.len(samples_ns)
+    if n < 2usize {
+        return 0.0
+    }
+    let nf = f64.from(n)
+    var sum = 0.0
+    for i in 0usize..n {
+        sum = sum + f64.from(samples_ns[i])
+    }
+    let mean = sum / nf
+    var var_sum = 0.0
+    for i in 0usize..n {
+        let diff = f64.from(samples_ns[i]) - mean
+        var_sum = var_sum + (diff * diff)
+    }
+    math.sqrt(var_sum / nf)
+}
+
 fn stats_from_sorted(
     in sorted: Vec[u64],
     total_iters: u64,
@@ -107,19 +129,18 @@ fn stats_from_sorted(
     let median_v = if (n % 2usize) == 1usize {
         sorted[mid]
     } else {
-        let lo = sorted[mid - 1usize]
-        let hi = sorted[mid]
-        lo + ((hi - lo) / 2u64)
+        math.midpoint_u64(sorted[mid - 1usize], sorted[mid])
     }
     let q = n / 100usize
     let r = n % 100usize
-    let p95_rank = (q * 95usize) + (((r * 95usize) + 99usize) / 100usize)
+    let p95_rank = (q * 95usize) + usize.from(math.div_ceil_u64(u64.from(r) * 95u64, 100u64))
     var p95_idx = if p95_rank > 0usize { p95_rank - 1usize } else { 0usize }
     if p95_idx >= n {
         p95_idx = n - 1usize
     }
     let p95_v = sorted[p95_idx]
     let mean_v = f64.from(total_ns) / f64.from(total_iters)
+    let stddev_v = compute_stddev_ns(Vec.as_slice(sorted))
     let ops = if mean_v > 0.0 { 1000000000.0 / mean_v } else { 0.0 }
     BenchStats.{
         iters: total_iters,
@@ -127,6 +148,7 @@ fn stats_from_sorted(
         min_ns: min_v,
         max_ns: max_v,
         mean_ns: mean_v,
+        stddev_ns: stddev_v,
         median_ns: median_v,
         p95_ns: p95_v,
         ops_per_sec: ops,
@@ -226,7 +248,7 @@ pub fn run(
 // Formats a single-line human-readable benchmark summary.
 pub fn format_summary(name: Str, stats: BenchStats) -> String needs Alloc {
     String.fmt(
-        "{}: iters={} min={}ns median={}ns p95={}ns max={}ns mean={}ns ops/s={}",
+        "{}: iters={} min={}ns median={}ns p95={}ns max={}ns mean={}ns stddev={}ns ops/s={}",
         name,
         stats.iters,
         stats.min_ns,
@@ -234,6 +256,7 @@ pub fn format_summary(name: Str, stats: BenchStats) -> String needs Alloc {
         stats.p95_ns,
         stats.max_ns,
         stats.mean_ns,
+        stats.stddev_ns,
         stats.ops_per_sec,
     )
 }
@@ -247,6 +270,7 @@ test "perf stats black_box summary and deterministic run_samples" {
     var empty_vec = Vec.[u64].new()
     let empty_stats = compute_stats(Vec.as_slice(empty_vec))
     assert((empty_stats.iters == 0u64) and (empty_stats.total_ns == 0u64) and (empty_stats.ops_per_sec == 0.0))
+    assert(compute_stddev_ns(Vec.as_slice(empty_vec)) == 0.0)
 
     // 20 unsorted samples: values 10..200 step 10.
     // Sorted: [10, 20, ..., 100, 110, ..., 190, 200].
@@ -263,6 +287,8 @@ test "perf stats black_box summary and deterministic run_samples" {
     assert(st.median_ns == 105u64)
     assert(st.p95_ns == 190u64)
     assert((st.mean_ns > 104.999) and (st.mean_ns < 105.001))
+    // Population stddev of 10, 20, ..., 200 is sqrt(3325) = 57.66281297335398.
+    assert(math.approx_eq(st.stddev_ns, 57.66281297335398, 1.0e-9))
     assert((st.ops_per_sec > 9523800.0) and (st.ops_per_sec < 9523820.0))
 
     // Odd count median check: [100, 300, 200] -> median 200.
@@ -298,6 +324,7 @@ test "perf stats black_box summary and deterministic run_samples" {
     assert(run_st.p95_ns == 100u64)
     assert(run_st.max_ns == 100u64)
     assert((run_st.mean_ns > 99.999) and (run_st.mean_ns < 100.001))
+    assert(run_st.stddev_ns == 0.0)
     assert((run_st.ops_per_sec > 9999990.0) and (run_st.ops_per_sec < 10000010.0))
 
     let summary = format_summary("fake_bench", run_st)
@@ -309,6 +336,7 @@ test "perf stats black_box summary and deterministic run_samples" {
     let single: [u64; 1] = [42u64]
     let single_st = compute_stats(Slice.as_view(single))
     assert((single_st.iters == 1u64) and (single_st.min_ns == 42u64) and (single_st.median_ns == 42u64) and (single_st.p95_ns == 42u64) and (single_st.max_ns == 42u64))
+    assert(single_st.stddev_ns == 0.0)
 
     let max_u64: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
     let huge: [u64; 2] = [max_u64, max_u64]

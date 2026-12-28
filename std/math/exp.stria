@@ -1,0 +1,1003 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/math/exp
+
+import std/math/scalar as scalar
+
+// Exact IEEE-754 bit patterns for range reduction and double-double log/exp arithmetic.
+const INV_LN2_BITS: u64 = 0x3FF7_1547_652B_82FEu64
+const LN2_HI_BITS: u64 = 0x3FE6_2E42_FEE0_0000u64
+const LN2_LO_BITS: u64 = 0x3DEA_39EF_3579_3C76u64
+const HALF_LN2_BITS: u64 = 0x3FD6_2E42_FEFA_39EFu64
+
+// Full 106-bit double-double constants.
+const LN2_DD_HI_BITS: u64 = 0x3FE6_2E42_FEFA_39EFu64
+const LN2_DD_LO_BITS: u64 = 0x3C7A_BC9E_3B39_803Fu64
+const IVLN2_HI_BITS: u64 = 0x3FF7_1547_652B_82FEu64
+const IVLN2_LO_BITS: u64 = 0x3C77_77D0_FFDA_0D24u64
+const IVLN10_HI_BITS: u64 = 0x3FDB_CB7B_1526_E50Eu64
+const IVLN10_LO_BITS: u64 = 0x3C69_5355_BAAA_FAD3u64
+const LOG10_2_HI_BITS: u64 = 0x3FD3_4413_509F_79FFu64
+const LOG10_2_LO_BITS: u64 = 0xBC49_DC1D_A994_FD21u64
+const TWO_THIRDS_HI_BITS: u64 = 0x3FE5_5555_5555_5555u64
+const TWO_THIRDS_LO_BITS: u64 = 0x3C85_5555_5555_5555u64
+
+// Minimax rational coefficients for exp on [-ln(2)/2, ln(2)/2].
+const EXP_P1_BITS: u64 = 0x3FC5_5555_5555_553Eu64
+const EXP_P2_BITS: u64 = 0xBF66_C16C_16BE_BD93u64
+const EXP_P3_BITS: u64 = 0x3F11_566A_AF25_DE2Cu64
+const EXP_P4_BITS: u64 = 0xBEBB_BD41_C5D2_6BF1u64
+const EXP_P5_BITS: u64 = 0x3E66_3769_72BE_A4D0u64
+
+// Minimax rational coefficients for exp_m1 on [-ln(2)/2, ln(2)/2].
+const EXPM1_Q1_BITS: u64 = 0xBFA1_1111_1111_10F4u64
+const EXPM1_Q2_BITS: u64 = 0x3F5A_01A0_19FE_5585u64
+const EXPM1_Q3_BITS: u64 = 0xBF14_CE19_9EAA_DBB7u64
+const EXPM1_Q4_BITS: u64 = 0x3ED0_CFCA_86E6_5239u64
+const EXPM1_Q5_BITS: u64 = 0xBE8A_FDB7_6E09_C32Du64
+
+// Minimax polynomial coefficients for ln(1 + f) in s = f / (2 + f).
+const LG1_BITS: u64 = 0x3FE5_5555_5555_5593u64
+const LG2_BITS: u64 = 0x3FD9_9999_9997_FA04u64
+const LG3_BITS: u64 = 0x3FD2_4924_9422_9359u64
+const LG4_BITS: u64 = 0x3FCC_71C5_1D8E_78AFu64
+const LG5_BITS: u64 = 0x3FC7_4664_96CB_03DEu64
+const LG6_BITS: u64 = 0x3FC3_9A09_D078_C69Fu64
+const LG7_BITS: u64 = 0x3FC2_F112_DF3E_5244u64
+
+const EXP_OVERFLOW_F64_BITS: u64 = 0x4086_2E42_FEFA_39EFu64
+const EXP_UNDERFLOW_F64_BITS: u64 = 0xC087_4910_D52D_3051u64
+const SINH_COSH_MAX_F64_BITS: u64 = 0x4086_33CE_8FB9_F87Du64
+const TINY_2POW_M54_BITS: u64 = 0x3C90_0000_0000_0000u64
+const TINY_2POW_M28_BITS: u64 = 0x3E30_0000_0000_0000u64
+const BIG_2POW_28_BITS: u64 = 0x41B0_0000_0000_0000u64
+const VELTKAMP_SPLIT_BITS: u64 = 0x41A0_0000_0200_0000u64
+
+fn f64_bits(u: u64) -> f64 {
+    bitcast.[f64](u)
+}
+
+// ---- Exact FMA-free double-double primitives ----
+
+fn split_f64(a: f64) -> (f64, f64) {
+    let c = f64_bits(VELTKAMP_SPLIT_BITS) * a
+    let hi = c - (c - a)
+    (hi, a - hi)
+}
+
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b
+    let v = s - a
+    let lo = (a - (s - v)) + (b - v)
+    (s, lo)
+}
+
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b
+    let (ah, al) = split_f64(a)
+    let (bh, bl) = split_f64(b)
+    let lo = ((((ah * bh) - p) + (ah * bl)) + (al * bh)) + (al * bl)
+    (p, lo)
+}
+
+fn dd_add(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
+    let (sh, sl) = two_sum(ah, bh)
+    let (th, tl) = two_sum(al, bl)
+    let (vh, vl) = two_sum(sh, sl + th)
+    two_sum(vh, vl + tl)
+}
+
+fn dd_mul(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
+    let (ph, pl) = two_prod(ah, bh)
+    let lo = pl + ((ah * bl) + (al * bh))
+    two_sum(ph, lo)
+}
+
+// Evaluates exp(hi - lo) for |hi - lo| <= ln(2)/2 using the fdlibm Pade kernel.
+fn exp_kernel_f64(hi: f64, lo: f64) -> f64 {
+    let r = hi - lo
+    let t = r * r
+    let p1 = f64_bits(EXP_P1_BITS)
+    let p2 = f64_bits(EXP_P2_BITS)
+    let p3 = f64_bits(EXP_P3_BITS)
+    let p4 = f64_bits(EXP_P4_BITS)
+    let p5 = f64_bits(EXP_P5_BITS)
+    let c = r - (t * (p1 + (t * (p2 + (t * (p3 + (t * (p4 + (t * p5)))))))))
+    1.0 - ((lo - ((r * c) / (2.0 - c))) - hi)
+}
+
+// Evaluates ln(1 + f) as a double-double pair accurate to > 70 bits for f in [-0.293, 0.415].
+fn ln1p_dd(f: f64) -> (f64, f64) {
+    let (den_hi, den_lo) = two_sum(2.0, f)
+    let s_hi = f / den_hi
+    let (p_hi, p_lo) = two_prod(s_hi, den_hi)
+    let rem = ((f - p_hi) - p_lo) - (s_hi * den_lo)
+    let s_lo = rem / den_hi
+    let (sh, sl) = two_sum(s_hi, s_lo)
+
+    let (z_hi, z_lo) = dd_mul(sh, sl, sh, sl)
+    let (s3_hi, s3_lo) = dd_mul(sh, sl, z_hi, z_lo)
+    let (t3_hi, t3_lo) = dd_mul(s3_hi, s3_lo, f64_bits(TWO_THIRDS_HI_BITS), f64_bits(TWO_THIRDS_LO_BITS))
+
+    let z = z_hi
+    let z2 = z * z
+    var tail = 2.0 / 23.0
+    tail = (2.0 / 21.0) + (z * tail)
+    tail = (2.0 / 19.0) + (z * tail)
+    tail = (2.0 / 17.0) + (z * tail)
+    tail = (2.0 / 15.0) + (z * tail)
+    tail = (2.0 / 13.0) + (z * tail)
+    tail = (2.0 / 11.0) + (z * tail)
+    tail = (2.0 / 9.0) + (z * tail)
+    tail = (2.0 / 7.0) + (z * tail)
+    tail = (2.0 / 5.0) + (z * tail)
+    let tail_val = sh * z2 * tail
+
+    let (a_hi, a_lo) = dd_add(2.0 * sh, 2.0 * sl, t3_hi, t3_lo)
+    dd_add(a_hi, a_lo, tail_val, 0.0)
+}
+
+// Normalizes positive finite x into (k, f) with x == 2^k * (1 + f) and 1 + f in [sqrt(2)/2, sqrt(2)].
+fn reduce_log_f64(x: f64) -> (i32, f64) {
+    var v = x
+    var k: i32 = 0
+    if scalar.is_subnormal(v) {
+        v = v * bitcast.[f64](0x4350_0000_0000_0000u64)
+        k = -54
+    }
+    let u = bitcast.[u64](v)
+    var hx = u32.trunc(u >> 32u64)
+    let lx = u32.trunc(u & 0xFFFF_FFFFu64)
+    k = k + (i32.trunc(hx >> 20u32) - 1023)
+    hx = hx & 0x000F_FFFFu32
+    let i = (hx + 0x0009_5F64u32) & 0x0010_0000u32
+    hx = hx | (i ^ 0x3FF0_0000u32)
+    k = k + i32.trunc(i >> 20u32)
+    let norm = bitcast.[f64]((u64.from(hx) << 32u64) | u64.from(lx))
+    (k, norm - 1.0)
+}
+
+fn log2_dd_pos(x: f64) -> (f64, f64) {
+    let (k, f) = reduce_log_f64(x)
+    if f == 0.0 {
+        return (f64.from(k), 0.0)
+    }
+    let (l_hi, l_lo) = ln1p_dd(f)
+    let (lg_hi, lg_lo) = dd_mul(l_hi, l_lo, f64_bits(IVLN2_HI_BITS), f64_bits(IVLN2_LO_BITS))
+    dd_add(f64.from(k), 0.0, lg_hi, lg_lo)
+}
+
+// ---- Exponential functions (f64) ----
+
+// Computes e^x in IEEE-754 double precision.
+pub fn exp(x: f64) -> f64 {
+    if scalar.is_nan(x) {
+        return scalar.nan()
+    }
+    if x > f64_bits(EXP_OVERFLOW_F64_BITS) {
+        return scalar.infinity()
+    }
+    if x < f64_bits(EXP_UNDERFLOW_F64_BITS) {
+        return 0.0
+    }
+    if scalar.abs(x) < f64_bits(TINY_2POW_M54_BITS) {
+        return 1.0 + x
+    }
+    let scaled = x * f64_bits(INV_LN2_BITS)
+    let k = f64.to_i64_sat(if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 })
+    let kd = f64.from(k)
+    let hi = x - (kd * f64_bits(LN2_HI_BITS))
+    let lo = kd * f64_bits(LN2_LO_BITS)
+    let y = exp_kernel_f64(hi, lo)
+    scalar.ldexp(y, i32.trunc(k))
+}
+
+// Computes 2^x in IEEE-754 double precision, exact on all integer exponents.
+pub fn exp2(x: f64) -> f64 {
+    if scalar.is_nan(x) {
+        return scalar.nan()
+    }
+    if x >= 1024.0 {
+        return scalar.infinity()
+    }
+    if x <= -1075.0 {
+        return 0.0
+    }
+    let k_f = scalar.round_ties_even(x)
+    let k = f64.to_i64_sat(k_f)
+    let f = x - k_f
+    if f == 0.0 {
+        return scalar.ldexp(1.0, i32.trunc(k))
+    }
+    let (r_hi, r_lo) = dd_mul(f, 0.0, f64_bits(LN2_DD_HI_BITS), f64_bits(LN2_DD_LO_BITS))
+    let y = exp_kernel_f64(r_hi, -r_lo)
+    scalar.ldexp(y, i32.trunc(k))
+}
+
+// Computes e^x - 1 accurately across all ranges including x near zero.
+pub fn exp_m1(x: f64) -> f64 {
+    if scalar.is_nan(x) {
+        return scalar.nan()
+    }
+    if x == 0.0 {
+        return x
+    }
+    if x > f64_bits(EXP_OVERFLOW_F64_BITS) {
+        return scalar.infinity()
+    }
+    if x < -37.42994775023705 {
+        return -1.0
+    }
+    let ax = scalar.abs(x)
+    if ax < f64_bits(TINY_2POW_M54_BITS) {
+        return x
+    }
+    var r = x
+    var c = 0.0
+    var k: i32 = 0
+    if ax > f64_bits(HALF_LN2_BITS) {
+        let scaled = x * f64_bits(INV_LN2_BITS)
+        let ki = f64.to_i64_sat(if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 })
+        k = i32.trunc(ki)
+        let kd = f64.from(ki)
+        let hi = x - (kd * f64_bits(LN2_HI_BITS))
+        let lo = kd * f64_bits(LN2_LO_BITS)
+        r = hi - lo
+        c = (hi - r) - lo
+    }
+
+    let q1 = f64_bits(EXPM1_Q1_BITS)
+    let q2 = f64_bits(EXPM1_Q2_BITS)
+    let q3 = f64_bits(EXPM1_Q3_BITS)
+    let q4 = f64_bits(EXPM1_Q4_BITS)
+    let q5 = f64_bits(EXPM1_Q5_BITS)
+    let hfx = 0.5 * r
+    let hxs = r * hfx
+    let r1 = 1.0 + (hxs * (q1 + (hxs * (q2 + (hxs * (q3 + (hxs * (q4 + (hxs * q5)))))))))
+    let t = 3.0 - (r1 * hfx)
+    var e = hxs * ((r1 - t) / (6.0 - (r * t)))
+
+    if k == 0 {
+        return r - ((r * e) - hxs)
+    }
+    e = ((r * (e - c)) - c) - hxs
+    if k == -1 {
+        return (0.5 * (r - e)) - 0.5
+    }
+    if k == 1 {
+        if r < -0.25 {
+            return -2.0 * (e - (r + 0.5))
+        }
+        return 1.0 + (2.0 * (r - e))
+    }
+    if (k <= -2) or (k > 56) {
+        let y = 1.0 - (e - r)
+        return scalar.ldexp(y, k) - 1.0
+    }
+    if k < 20 {
+        let t_adj = 1.0 - scalar.ldexp(1.0, -k)
+        return scalar.ldexp(t_adj - (e - r), k)
+    }
+    let t_adj = scalar.ldexp(1.0, -k)
+    let y = r - (e + t_adj)
+    scalar.ldexp(y + 1.0, k)
+}
+
+// ---- Logarithmic functions (f64) ----
+
+fn ln_poly_r(s: f64) -> f64 {
+    let z = s * s
+    let w = z * z
+    let lg1 = f64_bits(LG1_BITS)
+    let lg2 = f64_bits(LG2_BITS)
+    let lg3 = f64_bits(LG3_BITS)
+    let lg4 = f64_bits(LG4_BITS)
+    let lg5 = f64_bits(LG5_BITS)
+    let lg6 = f64_bits(LG6_BITS)
+    let lg7 = f64_bits(LG7_BITS)
+    let t1 = w * (lg2 + (w * (lg4 + (w * lg6))))
+    let t2 = z * (lg1 + (w * (lg3 + (w * (lg5 + (w * lg7))))))
+    t2 + t1
+}
+
+// Computes the natural logarithm ln(x) in IEEE-754 double precision.
+pub fn ln(x: f64) -> f64 {
+    if scalar.is_nan(x) or (x < 0.0) {
+        return scalar.nan()
+    }
+    if x == 0.0 {
+        return scalar.neg_infinity()
+    }
+    if scalar.is_infinite(x) {
+        return scalar.infinity()
+    }
+    if x == 1.0 {
+        return 0.0
+    }
+    let (k, f) = reduce_log_f64(x)
+    let s = f / (2.0 + f)
+    let r = ln_poly_r(s)
+    let hfsq = 0.5 * f * f
+    if k == 0 {
+        return f - (hfsq - (s * (hfsq + r)))
+    }
+    let dk = f64.from(k)
+    (dk * f64_bits(LN2_HI_BITS)) - ((hfsq - ((s * (hfsq + r)) + (dk * f64_bits(LN2_LO_BITS)))) - f)
+}
+
+// Computes ln(1 + x) accurately across all ranges including x near zero.
+pub fn ln_1p(x: f64) -> f64 {
+    if scalar.is_nan(x) or (x < -1.0) {
+        return scalar.nan()
+    }
+    if x == -1.0 {
+        return scalar.neg_infinity()
+    }
+    if scalar.is_infinite(x) {
+        return scalar.infinity()
+    }
+    if x == 0.0 {
+        return x
+    }
+    let ax = scalar.abs(x)
+    if ax < f64_bits(TINY_2POW_M54_BITS) {
+        return x
+    }
+    if (x > -0.2928932188134525) and (x < 0.4142135623730950) {
+        let s = x / (2.0 + x)
+        let r = ln_poly_r(s)
+        let hfsq = 0.5 * x * x
+        return x - (hfsq - (s * (hfsq + r)))
+    }
+    if x >= 9007199254740992.0 {
+        return ln(x)
+    }
+    let u = 1.0 + x
+    let c = if ax >= 1.0 { 1.0 - (u - x) } else { x - (u - 1.0) }
+    let (k, f) = reduce_log_f64(u)
+    let s = f / (2.0 + f)
+    let r = ln_poly_r(s)
+    let hfsq = 0.5 * f * f
+    let corr = c / u
+    if k == 0 {
+        return f - (hfsq - ((s * (hfsq + r)) + corr))
+    }
+    let dk = f64.from(k)
+    (dk * f64_bits(LN2_HI_BITS)) - ((hfsq - (((s * (hfsq + r)) + (dk * f64_bits(LN2_LO_BITS))) + corr)) - f)
+}
+
+// Computes the base-2 logarithm log2(x), exact on all powers of two.
+pub fn log2(x: f64) -> f64 {
+    if scalar.is_nan(x) or (x < 0.0) {
+        return scalar.nan()
+    }
+    if x == 0.0 {
+        return scalar.neg_infinity()
+    }
+    if scalar.is_infinite(x) {
+        return scalar.infinity()
+    }
+    if x == 1.0 {
+        return 0.0
+    }
+    let (hi, lo) = log2_dd_pos(x)
+    hi + lo
+}
+
+// Computes the base-10 logarithm log10(x) in IEEE-754 double precision.
+pub fn log10(x: f64) -> f64 {
+    if scalar.is_nan(x) or (x < 0.0) {
+        return scalar.nan()
+    }
+    if x == 0.0 {
+        return scalar.neg_infinity()
+    }
+    if scalar.is_infinite(x) {
+        return scalar.infinity()
+    }
+    if x == 1.0 {
+        return 0.0
+    }
+    let (k, f) = reduce_log_f64(x)
+    let (k_hi, k_lo) = dd_mul(f64.from(k), 0.0, f64_bits(LOG10_2_HI_BITS), f64_bits(LOG10_2_LO_BITS))
+    if f == 0.0 {
+        return k_hi + k_lo
+    }
+    let (l_hi, l_lo) = ln1p_dd(f)
+    let (lg_hi, lg_lo) = dd_mul(l_hi, l_lo, f64_bits(IVLN10_HI_BITS), f64_bits(IVLN10_LO_BITS))
+    let (res_hi, res_lo) = dd_add(k_hi, k_lo, lg_hi, lg_lo)
+    res_hi + res_lo
+}
+
+// Computes the logarithm of x with the given positive base.
+pub fn log(x: f64, base: f64) -> f64 {
+    if scalar.is_nan(x) or scalar.is_nan(base) {
+        return scalar.nan()
+    }
+    ln(x) / ln(base)
+}
+
+// ---- Power and root functions (f64) ----
+
+fn is_integer_f64(v: f64) -> bool {
+    scalar.is_finite(v) and (scalar.trunc(v) == v)
+}
+
+fn is_odd_integer_f64(v: f64) -> bool {
+    if !scalar.is_finite(v) {
+        return false
+    }
+    let u = bitcast.[u64](v) & 0x7FFF_FFFF_FFFF_FFFFu64
+    let exp = i32.trunc(u >> 52u64) - 1023
+    if (exp < 0) or (exp >= 53) {
+        return false
+    }
+    if exp == 0 {
+        return (u & 0x000F_FFFF_FFFF_FFFFu64) == 0u64
+    }
+    if exp == 52 {
+        return (u & 1u64) == 1u64
+    }
+    let shift = u64.from(52 - exp)
+    let frac_mask = (1u64 << shift) - 1u64
+    ((u & frac_mask) == 0u64) and ((u & (1u64 << shift)) != 0u64)
+}
+
+// Computes x^y with complete IEEE-754 special-value handling and double-double precision.
+pub fn pow(x: f64, y: f64) -> f64 {
+    if y == 0.0 {
+        return 1.0
+    }
+    if x == 1.0 {
+        return 1.0
+    }
+    if scalar.is_nan(x) or scalar.is_nan(y) {
+        return scalar.nan()
+    }
+    if (x == -1.0) and scalar.is_infinite(y) {
+        return 1.0
+    }
+    if y == 1.0 {
+        return x
+    }
+    if y == -1.0 {
+        return 1.0 / x
+    }
+    if y == 2.0 {
+        return x * x
+    }
+    if y == 0.5 {
+        if scalar.is_infinite(x) and (x < 0.0) {
+            return scalar.infinity()
+        }
+        if x == 0.0 {
+            return 0.0
+        }
+        return f64.sqrt(x)
+    }
+
+    let x_neg = scalar.is_sign_negative(x)
+    if x == 0.0 {
+        let odd = is_odd_integer_f64(y)
+        if y < 0.0 {
+            return if x_neg and odd { scalar.neg_infinity() } else { scalar.infinity() }
+        }
+        return if x_neg and odd { -0.0 } else { 0.0 }
+    }
+    if scalar.is_infinite(y) {
+        let ax = scalar.abs(x)
+        if y > 0.0 {
+            return if ax > 1.0 { scalar.infinity() } else { 0.0 }
+        }
+        return if ax < 1.0 { scalar.infinity() } else { 0.0 }
+    }
+    if scalar.is_infinite(x) {
+        let odd = is_odd_integer_f64(y)
+        if y > 0.0 {
+            return if x_neg and odd { scalar.neg_infinity() } else { scalar.infinity() }
+        }
+        return if x_neg and odd { -0.0 } else { 0.0 }
+    }
+
+    var neg_res = false
+    var ax = x
+    if x < 0.0 {
+        if !is_integer_f64(y) {
+            return scalar.nan()
+        }
+        neg_res = is_odd_integer_f64(y)
+        ax = -x
+    }
+    if ax == 1.0 {
+        return if neg_res { -1.0 } else { 1.0 }
+    }
+
+    // Extreme exponents beyond 1e20 overflow or underflow for any ax != 1.0.
+    if scalar.abs(y) > 1.0e20 {
+        let grows = (ax > 1.0) == (y > 0.0)
+        let mag = if grows { scalar.infinity() } else { 0.0 }
+        return if neg_res { -mag } else { mag }
+    }
+
+    let (l_hi, l_lo) = log2_dd_pos(ax)
+    let (p_hi, p_lo) = dd_mul(y, 0.0, l_hi, l_lo)
+    if (p_hi > 1024.0) or ((p_hi == 1024.0) and (p_lo >= 0.0)) {
+        return if neg_res { scalar.neg_infinity() } else { scalar.infinity() }
+    }
+    if (p_hi < -1075.0) or ((p_hi == -1075.0) and (p_lo <= 0.0)) {
+        return if neg_res { -0.0 } else { 0.0 }
+    }
+    let n_f = scalar.round_ties_even(p_hi)
+    let n = f64.to_i64_sat(n_f)
+    let (f_hi, f_lo) = dd_add(p_hi - n_f, p_lo, 0.0, 0.0)
+    var mag = 0.0
+    if (f_hi == 0.0) and (f_lo == 0.0) {
+        mag = scalar.ldexp(1.0, i32.trunc(n))
+    } else {
+        let (r_hi, r_lo) = dd_mul(f_hi, f_lo, f64_bits(LN2_DD_HI_BITS), f64_bits(LN2_DD_LO_BITS))
+        mag = scalar.ldexp(exp_kernel_f64(r_hi, -r_lo), i32.trunc(n))
+    }
+    if neg_res { -mag } else { mag }
+}
+
+fn powi_u32(base: f64, exp_mag: u32) -> f64 {
+    var b = base
+    var e = exp_mag
+    var acc = 1.0
+    loop {
+        if (e & 1u32) != 0u32 {
+            acc = acc * b
+        }
+        e = e >> 1u32
+        if e == 0u32 {
+            break
+        }
+        b = b * b
+    }
+    acc
+}
+
+// Raises x to an integer power n using binary exponentiation without premature reciprocal overflow.
+pub fn powi(x: f64, n: i32) -> f64 {
+    if n == 0 {
+        return 1.0
+    }
+    let exp_mag: u32 = if n < 0 { 0u32 -% bitcast.[u32](n) } else { bitcast.[u32](n) }
+    if n > 0 {
+        return powi_u32(x, exp_mag)
+    }
+    if exp_mag == 1u32 {
+        return 1.0 / x
+    }
+    let half = exp_mag >> 1u32
+    let a = 1.0 / powi_u32(x, half)
+    if (exp_mag & 1u32) == 0u32 {
+        a * a
+    } else {
+        (a * a) / x
+    }
+}
+
+// Computes the real cube root of x in IEEE-754 double precision.
+pub fn cbrt(x: f64) -> f64 {
+    if scalar.is_nan(x) or scalar.is_infinite(x) or (x == 0.0) {
+        return x
+    }
+    var ax = scalar.abs(x)
+    var sub_scaled = false
+    if scalar.is_subnormal(ax) {
+        ax = ax * bitcast.[f64](0x4350_0000_0000_0000u64)
+        sub_scaled = true
+    }
+    let hx = u32.trunc(bitcast.[u64](ax) >> 32u64)
+    let th = (hx / 3u32) + 0x2A9F_7893u32
+    var t = bitcast.[f64](u64.from(th) << 32u64)
+
+    // Two overflow-safe Halley steps reach > 48 bits, then one exact 21-bit split refinement.
+    let r0 = (t * t) * (t / ax)
+    t = t * ((r0 + 2.0) / ((r0 + r0) + 1.0))
+    let r1 = (t * t) * (t / ax)
+    t = t * ((r1 + 2.0) / ((r1 + r1) + 1.0))
+
+    let t_hi = bitcast.[f64]((bitcast.[u64](t) + 0x0000_0000_8000_0000u64) & 0xFFFF_FFFF_0000_0000u64)
+    let s = t_hi * t_hi
+    let r = ax / s
+    let w = t_hi + t_hi
+    let d = (r - t_hi) / (w + r)
+    t = t_hi + (t_hi * d)
+
+    if sub_scaled {
+        t = t * bitcast.[f64](0x3ED0_0000_0000_0000u64)
+    }
+    scalar.copysign(t, x)
+}
+
+// ---- Hyperbolic functions (f64) ----
+
+// Computes the hyperbolic sine sinh(x) with cancellation and overflow protection.
+pub fn sinh(x: f64) -> f64 {
+    if scalar.is_nan(x) or scalar.is_infinite(x) or (x == 0.0) {
+        return x
+    }
+    let ax = scalar.abs(x)
+    if ax < f64_bits(TINY_2POW_M28_BITS) {
+        return x
+    }
+    if ax < 22.0 {
+        let t = exp_m1(ax)
+        let res = 0.5 * (t + (t / (t + 1.0)))
+        return scalar.copysign(res, x)
+    }
+    if ax < f64_bits(EXP_OVERFLOW_F64_BITS) {
+        return scalar.copysign(0.5 * exp(ax), x)
+    }
+    if ax <= f64_bits(SINH_COSH_MAX_F64_BITS) {
+        let w = exp(0.5 * ax)
+        return scalar.copysign((0.5 * w) * w, x)
+    }
+    scalar.copysign(scalar.infinity(), x)
+}
+
+// Computes the hyperbolic cosine cosh(x) with cancellation and overflow protection.
+pub fn cosh(x: f64) -> f64 {
+    if scalar.is_nan(x) {
+        return scalar.nan()
+    }
+    if scalar.is_infinite(x) {
+        return scalar.infinity()
+    }
+    let ax = scalar.abs(x)
+    if ax == 0.0 {
+        return 1.0
+    }
+    if ax < f64_bits(HALF_LN2_BITS) {
+        let t = exp_m1(ax)
+        let w = 1.0 + t
+        return 1.0 + ((t * t) / (w + w))
+    }
+    if ax < 22.0 {
+        let t = exp(ax)
+        return (0.5 * t) + (0.5 / t)
+    }
+    if ax < f64_bits(EXP_OVERFLOW_F64_BITS) {
+        return 0.5 * exp(ax)
+    }
+    if ax <= f64_bits(SINH_COSH_MAX_F64_BITS) {
+        let w = exp(0.5 * ax)
+        return (0.5 * w) * w
+    }
+    scalar.infinity()
+}
+
+// Computes the hyperbolic tangent tanh(x) with cancellation protection near zero.
+pub fn tanh(x: f64) -> f64 {
+    if scalar.is_nan(x) {
+        return scalar.nan()
+    }
+    if x == 0.0 {
+        return x
+    }
+    if scalar.is_infinite(x) {
+        return scalar.copysign(1.0, x)
+    }
+    let ax = scalar.abs(x)
+    if ax < f64_bits(TINY_2POW_M28_BITS) {
+        return x
+    }
+    if ax >= 22.0 {
+        return scalar.copysign(1.0, x)
+    }
+    var res = 0.0
+    if ax >= 1.0 {
+        let t = exp_m1(2.0 * ax)
+        res = 1.0 - (2.0 / (t + 2.0))
+    } else {
+        let t = exp_m1(-2.0 * ax)
+        res = (-t) / (t + 2.0)
+    }
+    scalar.copysign(res, x)
+}
+
+// Computes the inverse hyperbolic sine asinh(x) safely across the full finite domain.
+pub fn asinh(x: f64) -> f64 {
+    if scalar.is_nan(x) or scalar.is_infinite(x) or (x == 0.0) {
+        return x
+    }
+    let ax = scalar.abs(x)
+    if ax < f64_bits(TINY_2POW_M28_BITS) {
+        return x
+    }
+    var res = 0.0
+    if ax >= f64_bits(BIG_2POW_28_BITS) {
+        res = ln(ax) + f64_bits(LN2_DD_HI_BITS)
+    } else if ax > 2.0 {
+        res = ln((2.0 * ax) + (1.0 / (f64.sqrt((ax * ax) + 1.0) + ax)))
+    } else {
+        let t = ax * ax
+        res = ln_1p(ax + (t / (1.0 + f64.sqrt(1.0 + t))))
+    }
+    scalar.copysign(res, x)
+}
+
+// Computes the inverse hyperbolic cosine acosh(x) for x >= 1.0.
+pub fn acosh(x: f64) -> f64 {
+    if scalar.is_nan(x) or (x < 1.0) {
+        return scalar.nan()
+    }
+    if scalar.is_infinite(x) {
+        return scalar.infinity()
+    }
+    if x == 1.0 {
+        return 0.0
+    }
+    if x >= f64_bits(BIG_2POW_28_BITS) {
+        return ln(x) + f64_bits(LN2_DD_HI_BITS)
+    }
+    if x > 2.0 {
+        return ln((2.0 * x) - (1.0 / (x + f64.sqrt((x * x) - 1.0))))
+    }
+    let t = x - 1.0
+    ln_1p(t + f64.sqrt((2.0 * t) + (t * t)))
+}
+
+// Computes the inverse hyperbolic tangent atanh(x) for x in [-1.0, 1.0].
+pub fn atanh(x: f64) -> f64 {
+    if scalar.is_nan(x) {
+        return scalar.nan()
+    }
+    if x == 0.0 {
+        return x
+    }
+    let ax = scalar.abs(x)
+    if ax > 1.0 {
+        return scalar.nan()
+    }
+    if ax == 1.0 {
+        return scalar.copysign(scalar.infinity(), x)
+    }
+    if ax < f64_bits(TINY_2POW_M28_BITS) {
+        return x
+    }
+    var res = 0.0
+    if ax < 0.5 {
+        let t = ax + ax
+        res = 0.5 * ln_1p(t + ((t * ax) / (1.0 - ax)))
+    } else {
+        res = 0.5 * ln_1p((ax + ax) / (1.0 - ax))
+    }
+    scalar.copysign(res, x)
+}
+
+// ---- Single-precision exponential, logarithmic, root, and hyperbolic wrappers ----
+
+// Computes e^x in IEEE-754 single precision.
+pub fn exp_f32(x: f32) -> f32 {
+    f32.trunc(exp(f64.from(x)))
+}
+
+// Computes 2^x in IEEE-754 single precision.
+pub fn exp2_f32(x: f32) -> f32 {
+    f32.trunc(exp2(f64.from(x)))
+}
+
+// Computes e^x - 1 in IEEE-754 single precision.
+pub fn exp_m1_f32(x: f32) -> f32 {
+    f32.trunc(exp_m1(f64.from(x)))
+}
+
+// Computes the natural logarithm ln(x) in IEEE-754 single precision.
+pub fn ln_f32(x: f32) -> f32 {
+    f32.trunc(ln(f64.from(x)))
+}
+
+// Computes ln(1 + x) in IEEE-754 single precision.
+pub fn ln_1p_f32(x: f32) -> f32 {
+    f32.trunc(ln_1p(f64.from(x)))
+}
+
+// Computes the base-2 logarithm log2(x) in IEEE-754 single precision.
+pub fn log2_f32(x: f32) -> f32 {
+    f32.trunc(log2(f64.from(x)))
+}
+
+// Computes the base-10 logarithm log10(x) in IEEE-754 single precision.
+pub fn log10_f32(x: f32) -> f32 {
+    f32.trunc(log10(f64.from(x)))
+}
+
+// Computes the logarithm of f32 x with the given positive base.
+pub fn log_f32(x: f32, base: f32) -> f32 {
+    f32.trunc(log(f64.from(x), f64.from(base)))
+}
+
+// Computes x^y in IEEE-754 single precision with full special-value handling.
+pub fn pow_f32(x: f32, y: f32) -> f32 {
+    f32.trunc(pow(f64.from(x), f64.from(y)))
+}
+
+// Raises an f32 base to an integer power n.
+pub fn powi_f32(x: f32, n: i32) -> f32 {
+    f32.trunc(powi(f64.from(x), n))
+}
+
+// Computes the real cube root of an f32 value.
+pub fn cbrt_f32(x: f32) -> f32 {
+    f32.trunc(cbrt(f64.from(x)))
+}
+
+// Computes the hyperbolic sine sinh(x) in IEEE-754 single precision.
+pub fn sinh_f32(x: f32) -> f32 {
+    f32.trunc(sinh(f64.from(x)))
+}
+
+// Computes the hyperbolic cosine cosh(x) in IEEE-754 single precision.
+pub fn cosh_f32(x: f32) -> f32 {
+    f32.trunc(cosh(f64.from(x)))
+}
+
+// Computes the hyperbolic tangent tanh(x) in IEEE-754 single precision.
+pub fn tanh_f32(x: f32) -> f32 {
+    f32.trunc(tanh(f64.from(x)))
+}
+
+// Computes the inverse hyperbolic sine asinh(x) in IEEE-754 single precision.
+pub fn asinh_f32(x: f32) -> f32 {
+    f32.trunc(asinh(f64.from(x)))
+}
+
+// Computes the inverse hyperbolic cosine acosh(x) in IEEE-754 single precision.
+pub fn acosh_f32(x: f32) -> f32 {
+    f32.trunc(acosh(f64.from(x)))
+}
+
+// Computes the inverse hyperbolic tangent atanh(x) in IEEE-754 single precision.
+pub fn atanh_f32(x: f32) -> f32 {
+    f32.trunc(atanh(f64.from(x)))
+}
+
+test "exp log pow cbrt and hyperbolic accuracy and edge cases" {
+    let inf = scalar.infinity()
+    let ninf = scalar.neg_infinity()
+    let qnan = scalar.nan()
+
+    // exp / exp2 / exp_m1.
+    assert(exp(0.0) == 1.0)
+    assert(exp(-0.0) == 1.0)
+    assert(scalar.approx_eq(exp(1.0), scalar.E, 1.0e-15))
+    assert(scalar.approx_eq(exp(scalar.LN_2), 2.0, 1.0e-15))
+    assert(exp(800.0) == inf)
+    assert(exp(-800.0) == 0.0)
+    assert(exp(inf) == inf)
+    assert(exp(ninf) == 0.0)
+    assert(scalar.is_nan(exp(qnan)))
+
+    assert(exp2(0.0) == 1.0)
+    assert(exp2(10.0) == 1024.0)
+    assert(exp2(-10.0) == (1.0 / 1024.0))
+    assert(exp2(-1074.0) == bitcast.[f64](1u64))
+    assert(scalar.approx_eq(exp2(0.5), scalar.SQRT_2, 1.0e-15))
+    assert(exp2(1024.0) == inf)
+    assert(exp2(-1075.0) == 0.0)
+
+    assert(scalar.is_sign_negative(exp_m1(-0.0)))
+    assert(scalar.approx_eq(exp_m1(1.0e-12), 1.0000000000005e-12, 1.0e-27))
+    assert(scalar.approx_eq(exp_m1(-1.0e-12), -9.999999999995e-13, 1.0e-27))
+    assert(scalar.approx_eq(exp_m1(1.0), scalar.E - 1.0, 1.0e-15))
+    assert(exp_m1(ninf) == -1.0)
+    assert(exp_m1(inf) == inf)
+
+    // ln / ln_1p / log2 / log10 / log.
+    assert(ln(1.0) == 0.0)
+    assert(scalar.approx_eq(ln(scalar.E), 1.0, 1.0e-15))
+    assert(scalar.approx_eq(ln(2.0), scalar.LN_2, 1.0e-15))
+    assert(ln(0.0) == ninf)
+    assert(ln(-0.0) == ninf)
+    assert(scalar.is_nan(ln(-1.0)))
+    assert(ln(inf) == inf)
+
+    assert(scalar.is_sign_negative(ln_1p(-0.0)))
+    assert(scalar.approx_eq(ln_1p(1.0e-12), 9.999999999995e-13, 1.0e-27))
+    assert(scalar.approx_eq(ln_1p(-1.0e-12), -1.0000000000005e-12, 1.0e-27))
+    assert(ln_1p(-1.0) == ninf)
+    assert(scalar.is_nan(ln_1p(-1.5)))
+    assert(ln_1p(inf) == inf)
+
+    assert(log2(1.0) == 0.0)
+    assert(log2(1024.0) == 10.0)
+    assert(log2(bitcast.[f64](1u64)) == -1074.0)
+    assert(scalar.approx_eq(log10(1000.0), 3.0, 1.0e-15))
+    assert(scalar.approx_eq(log10(1.0e-6), -6.0, 1.0e-14))
+    assert(scalar.approx_eq(log(81.0, 3.0), 4.0, 1.0e-14))
+
+    // pow IEEE-754 special cases and high-precision general cases.
+    assert(pow(qnan, 0.0) == 1.0)
+    assert(pow(qnan, -0.0) == 1.0)
+    assert(pow(0.0, 0.0) == 1.0)
+    assert(pow(inf, 0.0) == 1.0)
+    assert(pow(1.0, qnan) == 1.0)
+    assert(pow(1.0, inf) == 1.0)
+    assert(pow(-1.0, inf) == 1.0)
+    assert(pow(-1.0, ninf) == 1.0)
+    assert(pow(0.0, -1.0) == inf)
+    assert(pow(-0.0, -3.0) == ninf)
+    assert(pow(-0.0, -2.0) == inf)
+    assert(scalar.is_sign_negative(pow(-0.0, 3.0)) and (pow(-0.0, 3.0) == 0.0))
+    assert(scalar.is_sign_positive(pow(-0.0, 2.0)) and (pow(-0.0, 2.0) == 0.0))
+    assert(scalar.is_sign_positive(pow(-0.0, 0.5)) and (pow(-0.0, 0.5) == 0.0))
+    assert(pow(-2.0, 3.0) == -8.0)
+    assert(pow(-2.0, 4.0) == 16.0)
+    assert(scalar.is_nan(pow(-2.0, 0.5)))
+    assert(pow(ninf, 0.5) == inf)
+    assert(pow(ninf, 3.0) == ninf)
+    assert(pow(ninf, 2.0) == inf)
+    assert(scalar.is_sign_negative(pow(ninf, -3.0)) and (pow(ninf, -3.0) == 0.0))
+    assert(pow(2.0, inf) == inf)
+    assert(pow(0.5, inf) == 0.0)
+    assert(pow(2.0, ninf) == 0.0)
+    assert(pow(0.5, ninf) == inf)
+    assert(scalar.approx_eq(pow(2.0, 10.0), 1024.0, 1.0e-12))
+    assert(scalar.approx_eq(pow(1.00001, 100000.0), scalar.E, 1.0e-4))
+    assert(scalar.is_finite(pow(3.0, bitcast.[f64](0x4084_3093_9835_353Du64))))
+    assert(pow(6.0, bitcast.[f64](0xC079_FDDE_47E3_8026u64)) > 0.0)
+    assert(pow(-2.0, 9007199254740992.0) == inf)
+    assert(pow(-2.0, 1.0e20) == inf)
+    assert(powi(3.0, 4) == 81.0)
+    assert(powi(2.0, -3) == 0.125)
+    assert(powi(qnan, 0) == 1.0)
+    assert(powi(-2.0, 3) == -8.0)
+    assert(powi(-2.0, -3) == -0.125)
+    assert(powi(2.0, -1024) == scalar.ldexp(1.0, -1024))
+    assert(powi(2.0, -1074) == bitcast.[f64](1u64))
+    assert(powi(10.0, -320) > 0.0)
+    let i32_min = bitcast.[i32](0x8000_0000u32)
+    assert(powi(2.0, i32_min) == 0.0)
+    assert(powi(0.5, i32_min) == inf)
+    assert(powi(-1.0, i32_min) == 1.0)
+
+    // cbrt including negative, zero, subnormal, and large magnitudes.
+    assert(cbrt(27.0) == 3.0)
+    assert(cbrt(-27.0) == -3.0)
+    assert(scalar.is_sign_negative(cbrt(-0.0)))
+    assert(cbrt(inf) == inf)
+    assert(cbrt(ninf) == ninf)
+    assert(scalar.is_nan(cbrt(qnan)))
+    assert(scalar.approx_eq(cbrt(1.0e300), 1.0e100, 1.0e86))
+    let sub_c = cbrt(bitcast.[f64](1u64))
+    assert(scalar.approx_eq(sub_c * sub_c * sub_c, bitcast.[f64](1u64), 1.0e-323))
+
+    // Hyperbolics and inverse hyperbolics including overflow-safe and near-zero regimes.
+    assert(scalar.is_sign_negative(sinh(-0.0)))
+    assert(cosh(0.0) == 1.0)
+    assert(scalar.is_sign_negative(tanh(-0.0)))
+    assert(scalar.approx_eq(sinh(1.0), 1.1752011936438014, 1.0e-15))
+    assert(scalar.approx_eq(cosh(1.0), 1.5430806348152437, 1.0e-15))
+    assert(scalar.approx_eq(tanh(1.0), 0.7615941559557649, 1.0e-15))
+    assert(scalar.is_finite(sinh(710.0)) and scalar.is_finite(cosh(710.0)))
+    assert(tanh(inf) == 1.0)
+    assert(tanh(ninf) == -1.0)
+    assert(scalar.approx_eq(asinh(sinh(2.5)), 2.5, 1.0e-14))
+    assert(scalar.approx_eq(asinh(sinh(-1.0e-10)), -1.0e-10, 1.0e-25))
+    assert(scalar.is_finite(asinh(1.0e300)))
+    assert(acosh(1.0) == 0.0)
+    assert(scalar.is_nan(acosh(0.5)))
+    assert(scalar.approx_eq(acosh(cosh(2.5)), 2.5, 1.0e-14))
+    assert(scalar.is_finite(acosh(1.0e300)))
+    assert(scalar.is_sign_negative(atanh(-0.0)))
+    assert(atanh(1.0) == inf)
+    assert(atanh(-1.0) == ninf)
+    assert(scalar.is_nan(atanh(1.5)))
+    assert(scalar.approx_eq(atanh(tanh(0.75)), 0.75, 1.0e-14))
+
+    // f32 parity smoke checks.
+    assert(scalar.approx_eq_f32(exp_f32(1.0f32), scalar.E_F32, 1.0e-6f32))
+    assert(scalar.approx_eq_f32(ln_f32(scalar.E_F32), 1.0f32, 1.0e-6f32))
+    assert(scalar.approx_eq_f32(log_f32(81.0f32, 3.0f32), 4.0f32, 1.0e-5f32))
+    assert(scalar.approx_eq_f32(pow_f32(2.0f32, 8.0f32), 256.0f32, 1.0e-5f32))
+    assert(powi_f32(2.0f32, -149) == bitcast.[f32](1u32))
+    assert(powi_f32(-3.0f32, 3) == -27.0f32)
+    assert(scalar.approx_eq_f32(cbrt_f32(-64.0f32), -4.0f32, 1.0e-6f32))
+    assert(scalar.approx_eq_f32(sinh_f32(1.0f32), 1.1752012f32, 1.0e-6f32))
+    assert(scalar.approx_eq_f32(cosh_f32(1.0f32), 1.5430806f32, 1.0e-6f32))
+    assert(scalar.approx_eq_f32(tanh_f32(1.0f32), 0.7615942f32, 1.0e-6f32))
+}
