@@ -48,8 +48,8 @@ fn print_usage() {
     let _ = os.write_stderr("  stria check-syntax <file1.stria> [file2.stria ...] [--json]\n")
     let _ = os.write_stderr("  stria check <file.stria | dir | stria.toml> [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [--json]\n")
     let _ = os.write_stderr("  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>] [--depfile <out.d>] [--offline] [--override <name>=<path>]\n")
-    let _ = os.write_stderr("  stria build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj] [--depfile <out.d>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n")
-    let _ = os.write_stderr("  stria build [path] [-o <out>] [--backend=native|c] [--target <triple>] [--release] [--emit <exe|staticlib|cdylib>] [--emit-lib] [--emit-header <out.h>] [--depfile <out.d>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n")
+    let _ = os.write_stderr("  stria build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj | --emit-staticlib] [--depfile <out.d>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n")
+    let _ = os.write_stderr("  stria build [path] [-o <out>] [--backend=native|c] [--target <triple>] [--emit-obj | --emit-staticlib] [--release] [--emit <exe|staticlib|cdylib>] [--emit-lib] [--emit-header <out.h>] [--depfile <out.d>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n")
     let _ = os.write_stderr("  stria run [path] [--backend=native|c] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [-- <args>...]\n")
     let _ = os.write_stderr("  stria test [path] [--filter <sub|/regex/> | --filter-regex <regex>] [--list] [--json] [--backend=native|c] [--offline] [--override <name>=<path>]\n")
     let _ = os.write_stderr("  stria lock [project_dir] [--offline]\n")
@@ -638,12 +638,17 @@ fn run_build_native(
     out_path: Str,
     target_triple: Str,
     emit_obj: bool,
+    emit_staticlib: bool,
     depfile_path: Str,
     has_depfile: bool,
     cache_dir_arg: Str,
     no_cache: bool,
     in load_opts: modules.LoadOptions,
 ) -> i32 needs Alloc {
+    if emit_obj and emit_staticlib {
+        let _ = os.write_stderr("error: '--emit-obj' and '--emit-staticlib' cannot be combined\n")
+        return 1
+    }
     if !cli_workflows.is_valid_native_target(target_triple) {
         let msg = String.fmt(
             "error: unknown target '{}' (supported: {})\n",
@@ -655,6 +660,11 @@ fn run_build_native(
     }
     if emit_obj and (!cli_workflows.target_supports_emit_obj(target_triple)) {
         let msg = String.fmt("error: E_TARGET_UNSUPPORTED: target '{}' does not support '--emit-obj'\n", target_triple)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    if emit_staticlib and (!cli_workflows.target_supports_emit_staticlib(target_triple)) {
+        let msg = String.fmt("error: E_TARGET_UNSUPPORTED: target '{}' does not support '--emit-staticlib'\n", target_triple)
         let _ = os.write_stderr(String.as_str(msg))
         return 1
     }
@@ -671,7 +681,7 @@ fn run_build_native(
         return 1
     }
 
-    let req_exec = cli_workflows.target_is_executable(target_triple, emit_obj)
+    let req_exec = cli_workflows.target_is_executable(target_triple, emit_obj or emit_staticlib)
     var has_cache_dir = false
     var cache_dir = String.new()
     match build_cache.resolve_project_cache_dir(prog, target, cache_dir_arg) {
@@ -690,7 +700,7 @@ fn run_build_native(
             command: String.from_str("build-native"),
             backend: String.from_str("native"),
             target_triple: String.from_str(target_triple),
-            emit_kind: String.from_str(if emit_obj { "obj" } else { "exe" }),
+            emit_kind: String.from_str(if emit_staticlib { "staticlib" } else if emit_obj { "obj" } else { "exe" }),
             emit_obj: emit_obj,
             release_mode: false,
             debug_symbols: false,
@@ -735,7 +745,19 @@ fn run_build_native(
     var out_bytes = Vec.[u8].new()
     let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
     if !diag.has_errors(diags) {
-        out_bytes = cli_workflows.emit_native_bytes(pool, strings, sr, target_triple, emit_obj, inout diags)
+        if emit_staticlib {
+            let member_name = cli_workflows.derive_archive_member_name(prog, target)
+            out_bytes = cli_workflows.emit_native_staticlib_bytes(
+                pool,
+                strings,
+                sr,
+                target_triple,
+                String.as_str(member_name),
+                inout diags,
+            )
+        } else {
+            out_bytes = cli_workflows.emit_native_bytes(pool, strings, sr, target_triple, emit_obj, inout diags)
+        }
     }
 
     if diag.has_errors(diags) {
@@ -952,6 +974,7 @@ fn main(args: view [Str]) -> i32 needs Alloc {
         var has_out = false
         var target_triple = "x86_64-linux-elf"
         var emit_obj = false
+        var emit_staticlib = false
         var depfile_path = ""
         var has_depfile = false
         var cache_dir_arg = ""
@@ -982,6 +1005,9 @@ fn main(args: view [Str]) -> i32 needs Alloc {
                 i = i + 1usize
             } else if arg == "--emit-obj" {
                 emit_obj = true
+                i = i + 1usize
+            } else if arg == "--emit-staticlib" {
+                emit_staticlib = true
                 i = i + 1usize
             } else if arg == "--depfile" {
                 if (i + 1usize) >= argc {
@@ -1060,6 +1086,7 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             out_path,
             target_triple,
             emit_obj,
+            emit_staticlib,
             depfile_path,
             has_depfile,
             cache_dir_arg,

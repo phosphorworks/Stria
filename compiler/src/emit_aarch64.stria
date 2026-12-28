@@ -12,6 +12,7 @@ import obj_formats
 import sema
 import source
 import std/collections/stable_vec as stable_vec
+import std/collections/str_map as str_map
 import std/encoding/bin as bin
 import sys/os as os
 import token
@@ -83,6 +84,12 @@ struct LoopTarget {
     pushed_bytes: u32,
 }
 
+@flat
+struct ArmExternReloc {
+    insn_offset: u32,
+    fn_idx: u32,
+}
+
 struct Aarch64Emitter {
     bytes: Vec[u8],
     labels: Vec[u32],
@@ -101,8 +108,10 @@ struct Aarch64Emitter {
     is_entry_main: bool,
     target_os: u8,
     allow_elf_syscalls: bool,
+    allow_extern_calls: bool,
     cur_ret_ty: u32,
     loops: Vec[LoopTarget],
+    extern_relocs: Vec[ArmExternReloc],
     has_encode_error: bool,
     failed: bool,
 }
@@ -824,6 +833,7 @@ fn emit_narrow_scalar(inout em: Aarch64Emitter, in tpool: types.TypePool, ty: u3
     else if dk == types.TK_U8 { a64_uxtb(inout em, X0, X0) }
     else if dk == types.TK_U16 { a64_uxth(inout em, X0, X0) }
     else if dk == types.TK_BOOL {
+        a64_uxtb(inout em, X0, X0)
         a64_cmp_imm12(inout em, X0, 0u16, false)
         a64_cset(inout em, X0, COND_NE)
     }
@@ -1326,6 +1336,10 @@ fn emit_expr(
         if tk == token.TOK_STRING_LIT {
             let dec = captures.decode_string_lit(raw)
             let ro_off = add_rodata_str(inout em, String.as_str(dec))
+            if types.kind_of(sr.types, ty) == types.TK_CSTR {
+                a64_adrp_add_rodata(inout em, X0, ro_off)
+                return true
+            }
             let ssl = em.expr_slots[idx]
             compute_fp_addr(inout em, X16, ssl)
             a64_adrp_add_rodata(inout em, X9, ro_off)
@@ -2325,15 +2339,32 @@ fn emit_call(
             return false
         }
         let callee_idx = usize.from(target)
+        let is_extern = sr.fns[callee_idx].is_extern_c
+        if is_extern and (!em.allow_extern_calls) {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "extern C call is not supported in this AArch64 output mode")
+            return false
+        }
+        if is_extern and is_aggregate(sr.types, sr.fns[callee_idx].return_type) {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "extern C call returning an aggregate by value is not supported in AArch64 ELF64 object emission")
+            return false
+        }
         var arg_is_fp = Vec.[u8].with_capacity(usize.from(c))
         var gp_cnt: u8 = 0u8
         var fp_cnt: u8 = 0u8
         for i in 0u32..c {
-            let ae = pool.a[usize.from(pool.lists[usize.from(s + i)])]
-            let is_inout = (usize.from(i) < Vec.len(sr.fns[callee_idx].params)) and
-                (sr.fns[callee_idx].params[usize.from(i)].mode == types.PARAM_INOUT)
-            let by_ptr = is_inout or ((usize.from(i) < Vec.len(sr.fns[callee_idx].params)) and
-                is_aggregate(sr.types, sr.fns[callee_idx].params[usize.from(i)].ty))
+            let arg_node = pool.lists[usize.from(s + i)]
+            let ae = pool.a[usize.from(arg_node)]
+            let has_param = usize.from(i) < Vec.len(sr.fns[callee_idx].params)
+            let is_inout = has_param and (sr.fns[callee_idx].params[usize.from(i)].mode == types.PARAM_INOUT)
+            let param_ty = if has_param { sr.fns[callee_idx].params[usize.from(i)].ty } else { sr.node_types[usize.from(ae)] }
+            if is_extern and (!is_inout) and is_aggregate(sr.types, param_ty) {
+                em.failed = true
+                diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, arg_node), "extern C call with by-value aggregate parameter is not supported in AArch64 ELF64 object emission")
+                return false
+            }
+            let by_ptr = is_inout or (has_param and is_aggregate(sr.types, sr.fns[callee_idx].params[usize.from(i)].ty))
             if by_ptr {
                 if is_inout {
                     if !emit_place_addr(inout em, pool, sr, strings, ae, X0, inout diags) { return false }
@@ -2347,6 +2378,11 @@ fn emit_call(
                 let aty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(ae)])
                 if !emit_expr(inout em, pool, sr, strings, ae, true, inout diags) { return false }
                 if is_float(sr.types, aty) or types.is_simd_128(sr.types, aty) {
+                    let is_var_f32 = is_extern and (sr.fns[callee_idx].extern_variadic_after > 0u32) and
+                        (i >= sr.fns[callee_idx].extern_variadic_after) and (types.kind_of(sr.types, aty) == types.TK_F32)
+                    if is_var_f32 {
+                        emit32(inout em, 0x1E22C000u32) // fcvt d0, s0
+                    }
                     push_q(inout em, V0)
                     Vec.push(inout arg_is_fp, 1u8)
                     fp_cnt = fp_cnt + 1u8
@@ -2378,8 +2414,18 @@ fn emit_call(
             let rslot = em.expr_slots[idx]
             compute_fp_addr(inout em, X8, rslot)
         }
-        let callee_lbl = em.fn_labels[callee_idx]
-        a64_bl(inout em, callee_lbl)
+        if is_extern {
+            let call_off = pos(em)
+            emit32(inout em, 0x94000000u32) // bl #0 (relocated via R_AARCH64_CALL26)
+            Vec.push(inout em.extern_relocs, ArmExternReloc.{ insn_offset: call_off, fn_idx: u32.trunc(callee_idx) })
+            if (!is_aggregate(sr.types, ty)) and (!is_unit_or_never(sr.types, ty)) and (!is_float(sr.types, ty)) and
+                (!types.is_simd_128(sr.types, ty)) {
+                emit_narrow_scalar(inout em, sr.types, ty)
+            }
+        } else {
+            let callee_lbl = em.fn_labels[callee_idx]
+            a64_bl(inout em, callee_lbl)
+        }
         return true
     }
 
@@ -2416,57 +2462,27 @@ fn patch_branches(inout em: Aarch64Emitter) -> bool {
     true
 }
 
-pub fn emit_program_aarch64_payload_for_os(
+fn emit_aarch64_core(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     in sr: sema.SemaResult,
     target_os: u8,
     emit_obj_only: bool,
+    allow_extern_calls: bool,
+    inout em: Aarch64Emitter,
+    inout obj_symbols: Vec[obj_formats.ObjectSymbol],
+    inout entry_offset: u32,
     inout diags: diag.DiagBag,
-) -> Option[obj_formats.MachinePayload] needs Alloc {
-    if (target_os != TARGET_OS_LINUX) and (target_os != TARGET_OS_FREEBSD) and (target_os != TARGET_OS_MACOS) {
-        diag.error(inout diags, "E_EMIT_AARCH64", source.span_invalid(), "unsupported AArch64 target OS")
-        return Option.[obj_formats.MachinePayload].None
-    }
+) -> bool needs Alloc {
     let fn_count = Vec.len(sr.fns)
-    let local_count = sema.local_count(sr)
-    let node_count = Vec.len(pool.kinds)
     let is_freebsd = target_os == TARGET_OS_FREEBSD
     let emit_elf_start = ((target_os == TARGET_OS_LINUX) or is_freebsd) and (!emit_obj_only)
-
-    var em = Aarch64Emitter.{
-        bytes: Vec.[u8].with_capacity(1024usize),
-        labels: Vec.[u32].with_capacity(64usize),
-        branch_fixups: stable_vec.StableVec.[ArmBranchFixup].with_capacity(64usize),
-        rodata_fixups: stable_vec.StableVec.[obj_formats.Arm64RodataFixup].with_capacity(16usize),
-        rodata: Vec.[u8].with_capacity(128usize),
-        fn_labels: Vec.[u32].with_capacity(fn_count),
-        local_offs: Vec.[u32].with_capacity(local_count),
-        local_is_ptr: Vec.[u8].with_capacity(local_count),
-        expr_slots: Vec.[u32].with_capacity(node_count),
-        frame_bytes: 0u32,
-        pushed_bytes: 0u32,
-        epilogue_lbl: 0u32,
-        sret_slot: 0u32,
-        has_sret: false,
-        is_entry_main: false,
-        target_os: target_os,
-        allow_elf_syscalls: emit_elf_start,
-        cur_ret_ty: types.TY_UNIT,
-        loops: Vec.[LoopTarget].new(),
-        has_encode_error: false,
-        failed: false,
-    }
-    Vec.resize(inout em.local_offs, local_count, 0u32)
-    Vec.resize(inout em.local_is_ptr, local_count, 0u8)
-    Vec.resize(inout em.expr_slots, node_count, 0u32)
 
     for _ in 0usize..fn_count {
         let lbl = new_label(inout em)
         Vec.push(inout em.fn_labels, lbl)
     }
 
-    var entry_offset: u32 = 0u32
     if emit_elf_start {
         if (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (usize.from(sr.entry_main_fn_idx) < fn_count) {
             let main_i = usize.from(sr.entry_main_fn_idx)
@@ -2483,17 +2499,27 @@ pub fn emit_program_aarch64_payload_for_os(
         a64_svc0(inout em)
     }
 
-    var symbols = Vec.[obj_formats.ObjSymbol].new()
     for fi in 0usize..fn_count {
+        if sr.fns[fi].is_extern_c {
+            if !allow_extern_calls {
+                diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, sr.fns[fi].decl_node), "unsupported function kind in AArch64")
+                return false
+            }
+            continue
+        }
         if !sr.fns[fi].has_body { continue }
-        if sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper or sr.fns[fi].is_kernel {
+        if sr.fns[fi].is_overlay_wrapper or sr.fns[fi].is_kernel {
             diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, sr.fns[fi].decl_node), "unsupported function kind in AArch64")
-            return Option.[obj_formats.MachinePayload].None
+            return false
+        }
+        if Vec.len(sr.fns[fi].fail_types) > 0usize {
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, sr.fns[fi].decl_node), "failing functions are not supported in AArch64")
+            return false
         }
         let pcount = Vec.len(sr.fns[fi].params)
         if pcount > 8usize {
             diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, sr.fns[fi].decl_node), "too many params for AArch64")
-            return Option.[obj_formats.MachinePayload].None
+            return false
         }
 
         em.frame_bytes = 0u32
@@ -2532,10 +2558,6 @@ pub fn emit_program_aarch64_payload_for_os(
         let fn_lbl = em.fn_labels[fi]
         bind_label(inout em, fn_lbl)
         let fn_pos = em.labels[usize.from(fn_lbl)]
-        if sr.fns[fi].is_pub or is_main {
-            let fname = intern.get(strings, sr.fns[fi].name)
-            Vec.push(inout symbols, obj_formats.ObjSymbol.{ name: String.from_str(fname), offset: fn_pos, is_global: true })
-        }
         if (target_os == TARGET_OS_MACOS) and is_main {
             entry_offset = fn_pos
         }
@@ -2584,7 +2606,7 @@ pub fn emit_program_aarch64_payload_for_os(
 
         let want_fn_ret = !is_unit_or_never(sr.types, em.cur_ret_ty)
         if !emit_expr(inout em, pool, sr, strings, body, want_fn_ret, inout diags) {
-            return Option.[obj_formats.MachinePayload].None
+            return false
         }
         if em.has_sret and (sr.node_types[usize.from(body)] != types.TY_NEVER) {
             let sslot = em.sret_slot
@@ -2602,14 +2624,126 @@ pub fn emit_program_aarch64_payload_for_os(
         a64_mov_reg(inout em, SP, FP, true)
         a64_ldp_post(inout em, FP, LR, SP, 16)
         a64_ret(inout em)
+
+        let fn_end = pos(em)
+        let is_exported = is_main or ((sr.fns[fi].module_id == sr.entry_module_id) and sr.fns[fi].is_pub and
+            (!sr.fns[fi].is_generic_inst) and (!sr.fns[fi].is_impl_method))
+        let fname = intern.get(strings, sr.fns[fi].name)
+        let sym_name = if is_exported {
+            String.from_str(fname)
+        } else {
+            String.fmt("stria_m{}_fn_{}_{}", sr.fns[fi].module_id, fi, fname)
+        }
+        Vec.push(
+            inout obj_symbols,
+            obj_formats.ObjectSymbol.{
+                name: move sym_name,
+                section: obj_formats.OBJ_SEC_TEXT,
+                offset: u64.from(fn_pos),
+                size: u64.from(fn_end - fn_pos),
+                is_global: is_exported,
+                is_func: true,
+            },
+        )
     }
 
     if em.failed or diag.has_errors(diags) {
-        return Option.[obj_formats.MachinePayload].None
+        return false
     }
     if !patch_branches(inout em) {
         diag.error(inout diags, "E_EMIT_AARCH64", source.span_invalid(), "cannot patch AArch64 branch labels")
+        return false
+    }
+    true
+}
+
+fn init_aarch64_emitter(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    target_os: u8,
+    emit_obj_only: bool,
+    allow_extern_calls: bool,
+) -> Aarch64Emitter needs Alloc {
+    let fn_count = Vec.len(sr.fns)
+    let local_count = sema.local_count(sr)
+    let node_count = Vec.len(pool.kinds)
+    let is_freebsd = target_os == TARGET_OS_FREEBSD
+    let emit_elf_start = ((target_os == TARGET_OS_LINUX) or is_freebsd) and (!emit_obj_only)
+
+    var em = Aarch64Emitter.{
+        bytes: Vec.[u8].with_capacity(1024usize),
+        labels: Vec.[u32].with_capacity(64usize),
+        branch_fixups: stable_vec.StableVec.[ArmBranchFixup].with_capacity(64usize),
+        rodata_fixups: stable_vec.StableVec.[obj_formats.Arm64RodataFixup].with_capacity(16usize),
+        rodata: Vec.[u8].with_capacity(128usize),
+        fn_labels: Vec.[u32].with_capacity(fn_count),
+        local_offs: Vec.[u32].with_capacity(local_count),
+        local_is_ptr: Vec.[u8].with_capacity(local_count),
+        expr_slots: Vec.[u32].with_capacity(node_count),
+        frame_bytes: 0u32,
+        pushed_bytes: 0u32,
+        epilogue_lbl: 0u32,
+        sret_slot: 0u32,
+        has_sret: false,
+        is_entry_main: false,
+        target_os: target_os,
+        allow_elf_syscalls: emit_elf_start,
+        allow_extern_calls: allow_extern_calls,
+        cur_ret_ty: types.TY_UNIT,
+        loops: Vec.[LoopTarget].new(),
+        extern_relocs: Vec.[ArmExternReloc].new(),
+        has_encode_error: false,
+        failed: false,
+    }
+    Vec.resize(inout em.local_offs, local_count, 0u32)
+    Vec.resize(inout em.local_is_ptr, local_count, 0u8)
+    Vec.resize(inout em.expr_slots, node_count, 0u32)
+    em
+}
+
+pub fn emit_program_aarch64_payload_for_os(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    target_os: u8,
+    emit_obj_only: bool,
+    inout diags: diag.DiagBag,
+) -> Option[obj_formats.MachinePayload] needs Alloc {
+    if (target_os != TARGET_OS_LINUX) and (target_os != TARGET_OS_FREEBSD) and (target_os != TARGET_OS_MACOS) {
+        diag.error(inout diags, "E_EMIT_AARCH64", source.span_invalid(), "unsupported AArch64 target OS")
         return Option.[obj_formats.MachinePayload].None
+    }
+    var em = init_aarch64_emitter(pool, sr, target_os, emit_obj_only, false)
+    var obj_symbols = Vec.[obj_formats.ObjectSymbol].new()
+    var entry_offset: u32 = 0u32
+    if !emit_aarch64_core(
+        pool,
+        strings,
+        sr,
+        target_os,
+        emit_obj_only,
+        false,
+        inout em,
+        inout obj_symbols,
+        inout entry_offset,
+        inout diags,
+    ) {
+        return Option.[obj_formats.MachinePayload].None
+    }
+
+    var symbols = Vec.[obj_formats.ObjSymbol].new()
+    let nsyms = Vec.len(obj_symbols)
+    for i in 0usize..nsyms {
+        if obj_symbols[i].is_global {
+            Vec.push(
+                inout symbols,
+                obj_formats.ObjSymbol.{
+                    name: String.from_str(String.as_str(obj_symbols[i].name)),
+                    offset: u32.trunc(obj_symbols[i].offset),
+                    is_global: true,
+                },
+            )
+        }
     }
 
     var text_copy = Vec.[u8].with_capacity(Vec.len(em.bytes))
@@ -2637,6 +2771,138 @@ pub fn emit_program_aarch64_payload_for_os(
         x86_rodata_fixups: Vec.[obj_formats.X86RodataFixup].new(),
         x86_rw_fixups: Vec.[obj_formats.X86RwFixup].new(),
         arm64_rodata_fixups: move rfx_copy,
+    })
+}
+
+// Emits a relocatable AArch64 object payload for Linux and FreeBSD ELF64 ET_REL objects.
+pub fn emit_program_aarch64_object_payload(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    target_os: u8,
+    inout diags: diag.DiagBag,
+) -> Option[obj_formats.ObjectPayload] needs Alloc {
+    if (target_os != TARGET_OS_LINUX) and (target_os != TARGET_OS_FREEBSD) {
+        diag.error(inout diags, "E_EMIT_AARCH64", source.span_invalid(), "unsupported AArch64 ELF object target OS")
+        return Option.[obj_formats.ObjectPayload].None
+    }
+    var em = init_aarch64_emitter(pool, sr, target_os, true, true)
+    var symbols = Vec.[obj_formats.ObjectSymbol].new()
+    var entry_offset: u32 = 0u32
+    if !emit_aarch64_core(
+        pool,
+        strings,
+        sr,
+        target_os,
+        true,
+        true,
+        inout em,
+        inout symbols,
+        inout entry_offset,
+        inout diags,
+    ) {
+        return Option.[obj_formats.ObjectPayload].None
+    }
+
+    let n_ro = stable_vec.StableVec.len(em.rodata_fixups)
+    let n_ext = Vec.len(em.extern_relocs)
+    var relocs = Vec.[obj_formats.ObjectReloc].with_capacity((n_ro * 2usize) + n_ext)
+
+    // Emit ADRP + ADD lo12 relocation pairs targeting the .rodata section symbol.
+    let rnc = stable_vec.StableVec.chunk_count(em.rodata_fixups)
+    for ci in 0usize..rnc {
+        let cs = stable_vec.StableVec.chunk_slice(em.rodata_fixups, ci)
+        let clen = Slice.len(cs)
+        for i in 0usize..clen {
+            let fx = cs[i]
+            Vec.push(
+                inout relocs,
+                obj_formats.ObjectReloc.{
+                    offset: u64.from(fx.adrp_offset),
+                    kind: obj_formats.RELOC_AARCH64_ADR_PREL_PG_HI21,
+                    target_sec: obj_formats.OBJ_SEC_RODATA,
+                    sym_index: obj_formats.OBJ_RELOC_SECTION_SYM,
+                    addend: i64.from(fx.rodata_offset),
+                },
+            )
+            Vec.push(
+                inout relocs,
+                obj_formats.ObjectReloc.{
+                    offset: u64.from(fx.add_offset),
+                    kind: obj_formats.RELOC_AARCH64_ADD_ABS_LO12_NC,
+                    target_sec: obj_formats.OBJ_SEC_RODATA,
+                    sym_index: obj_formats.OBJ_RELOC_SECTION_SYM,
+                    addend: i64.from(fx.rodata_offset),
+                },
+            )
+        }
+    }
+
+    // Deduplicate referenced external C symbols by resolved C name and emit R_AARCH64_CALL26 relocations.
+    var defined_globals = str_map.StrMap.[u8].with_seed(0u64)
+    let ndef = Vec.len(symbols)
+    for i in 0usize..ndef {
+        if symbols[i].is_global {
+            let _ = str_map.StrMap.insert(inout defined_globals, String.as_str(symbols[i].name), 1u8)
+        }
+    }
+    var ext_sym_by_name = str_map.StrMap.[u32].with_seed(0u64)
+    for i in 0usize..n_ext {
+        let er = em.extern_relocs[i]
+        let fidx = usize.from(er.fn_idx)
+        let ext_name = if !String.is_empty(sr.fns[fidx].extern_symbol) {
+            String.as_str(sr.fns[fidx].extern_symbol)
+        } else {
+            intern.get(strings, sr.fns[fidx].name)
+        }
+        match str_map.StrMap.get(defined_globals, ext_name) {
+            .Some(_) => {
+                diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, sr.fns[fidx].decl_node), "extern C symbol collides with a defined global symbol")
+                return Option.[obj_formats.ObjectPayload].None
+            }
+            .None => {}
+        }
+        let sidx = match str_map.StrMap.get(ext_sym_by_name, ext_name) {
+            .Some(existing) => existing,
+            .None => {
+                let new_idx = u32.trunc(Vec.len(symbols))
+                let _ = str_map.StrMap.insert(inout ext_sym_by_name, ext_name, new_idx)
+                Vec.push(
+                    inout symbols,
+                    obj_formats.ObjectSymbol.{
+                        name: String.from_str(ext_name),
+                        section: obj_formats.OBJ_SEC_UNDEF,
+                        offset: 0u64,
+                        size: 0u64,
+                        is_global: true,
+                        is_func: false,
+                    },
+                )
+                new_idx
+            }
+        }
+        Vec.push(
+            inout relocs,
+            obj_formats.ObjectReloc.{
+                offset: u64.from(er.insn_offset),
+                kind: obj_formats.RELOC_AARCH64_CALL26,
+                target_sec: obj_formats.OBJ_SEC_UNDEF,
+                sym_index: sidx,
+                addend: 0i64,
+            },
+        )
+    }
+
+    var text_copy = Vec.[u8].with_capacity(Vec.len(em.bytes))
+    Vec.extend_from_slice(inout text_copy, Vec.as_slice(em.bytes))
+    var rodata_copy = Vec.[u8].with_capacity(Vec.len(em.rodata))
+    Vec.extend_from_slice(inout rodata_copy, Vec.as_slice(em.rodata))
+
+    Option.[obj_formats.ObjectPayload].Some(obj_formats.ObjectPayload.{
+        text: move text_copy,
+        rodata: move rodata_copy,
+        symbols: move symbols,
+        relocs: move relocs,
     })
 }
 
