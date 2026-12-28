@@ -1123,27 +1123,52 @@ fn main() needs Alloc {
         assert(term.PtyChild.close(inout child) == 0)
     }
 
-    // std/hash/xxhash exact reference vectors across XXH64 and XXH3_64bits.
+    // std/hash/xxhash exact reference vectors across XXH32, XXH64, XXH3_64bits, XXH3_128bits, and canonical bytes.
+    let seed32: u32 = 0x9E3779B1u32
     let seed: u64 = 0x9E3779B185EBCA8Du64
     let full = make_sanity(2240usize)
     let fv = Vec.as_slice(full)
 
+    assert(xxhash.xxh32("", 0u32) == 0x02CC5D05u32)
+    assert(xxhash.xxh32(Slice.sub(fv, 0usize, 15usize), 0u32) == 0xAA5D3FEAu32)
+    assert(xxhash.xxh32(Slice.sub(fv, 0usize, 16usize), seed32) == 0x517A1E8Eu32)
+    assert(xxhash.xxh32(fv, 0u32) == 0xFDA52208u32)
+    assert(xxhash.xxh32(fv, seed32) == 0xBA55B83Bu32)
+
+    var h32 = xxhash.Xxh32.new(seed32)
+    xxhash.Xxh32.update(inout h32, Slice.sub(fv, 0usize, 15usize))
+    assert(xxhash.Xxh32.finish(in h32) == 0x03FE0191u32)
+    xxhash.Xxh32.update(inout h32, Slice.sub(fv, 15usize, 101usize))
+    assert(xxhash.Xxh32.finish(in h32) == 0xF7B295FFu32)
+    xxhash.Xxh32.update(inout h32, Slice.sub(fv, 101usize, 2240usize))
+    let d32 = xxhash.Xxh32.finish(in h32)
+    assert(d32 == 0xBA55B83Bu32)
+    let c32 = xxhash.xxh32_canonical(d32)
+    assert((c32[0usize] == 0xBAu8) and (c32[1usize] == 0x55u8) and (c32[2usize] == 0xB8u8) and (c32[3usize] == 0x3Bu8))
+    assert(xxhash.xxh32_from_canonical(Slice.as_view(c32)) == d32)
+    assert(xxhash.xxh32_from_canonical(Slice.sub(Slice.as_view(c32), 0usize, 3usize)) == 0u32)
+
     assert(xxhash.xxh64("", 0u64) == 0xEF46DB3751D8E999u64)
-    assert(xxhash.xxh64(Slice.sub(fv, 0usize, 2240usize), 0u64) == 0x6B4AA7E90F1D0FD3u64)
-    assert(xxhash.xxh64(Slice.sub(fv, 0usize, 2240usize), seed) == 0x84D86FC80C7A5E0Cu64)
+    assert(xxhash.xxh64(fv, 0u64) == 0x6B4AA7E90F1D0FD3u64)
+    assert(xxhash.xxh64(fv, seed) == 0x84D86FC80C7A5E0Cu64)
 
     var h64 = xxhash.Xxh64.new(seed)
     xxhash.Xxh64.update(inout h64, Slice.sub(fv, 0usize, 17usize))
     xxhash.Xxh64.update(inout h64, Slice.sub(fv, 17usize, 512usize))
     xxhash.Xxh64.update(inout h64, Slice.sub(fv, 512usize, 2240usize))
-    assert(xxhash.Xxh64.finish(in h64) == 0x84D86FC80C7A5E0Cu64)
+    let d64 = xxhash.Xxh64.finish(in h64)
+    assert(d64 == 0x84D86FC80C7A5E0Cu64)
+    let c64 = xxhash.xxh64_canonical(d64)
+    assert((c64[0usize] == 0x84u8) and (c64[7usize] == 0x0Cu8))
+    assert(xxhash.xxh64_from_canonical(Slice.as_view(c64)) == d64)
+    assert(xxhash.xxh64_from_canonical(Slice.sub(Slice.as_view(c64), 0usize, 7usize)) == 0u64)
 
     assert(xxhash.xxh3_64("") == 0x2D06800538D394C2u64)
     assert(xxhash.xxh3_64(Slice.sub(fv, 0usize, 14usize)) == 0x5B4842739AE45963u64)
     assert(xxhash.xxh3_64(Slice.sub(fv, 0usize, 240usize)) == 0x5EB2467C8C9E3969u64)
     assert(xxhash.xxh3_64(Slice.sub(fv, 0usize, 256usize)) == 0x1369AAF85F8B805Au64)
-    assert(xxhash.xxh3_64(Slice.sub(fv, 0usize, 2240usize)) == 0x5900F228C434C07Cu64)
-    assert(xxhash.xxh3_64_with_seed(Slice.sub(fv, 0usize, 2240usize), seed) == 0x09ECF29E8997F80Cu64)
+    assert(xxhash.xxh3_64(fv) == 0x5900F228C434C07Cu64)
+    assert(xxhash.xxh3_64_with_seed(fv, seed) == 0x09ECF29E8997F80Cu64)
 
     var h3 = xxhash.Xxh3.with_seed(seed)
     xxhash.Xxh3.update(inout h3, Slice.sub(fv, 0usize, 13usize))
@@ -1151,6 +1176,34 @@ fn main() needs Alloc {
     xxhash.Xxh3.update(inout h3, Slice.sub(fv, 257usize, 1025usize))
     xxhash.Xxh3.update(inout h3, Slice.sub(fv, 1025usize, 2240usize))
     assert(xxhash.Xxh3.finish(in h3) == 0x09ECF29E8997F80Cu64)
+
+    assert(xxhash.Xxh128.eq(xxhash.xxh3_128(""), xxhash.Xxh128.{ lo: 0x6001C324468D497Fu64, hi: 0x99AA06D3014798D8u64 }))
+    assert(xxhash.Xxh128.eq(xxhash.xxh3_128(Slice.sub(fv, 0usize, 3usize)), xxhash.Xxh128.{ lo: 0xE14090F554A5EA90u64, hi: 0x977FCBC0448B49F6u64 }))
+    assert(xxhash.Xxh128.eq(xxhash.xxh3_128(Slice.sub(fv, 0usize, 8usize)), xxhash.Xxh128.{ lo: 0x79D85ADAEEFD615Eu64, hi: 0x7B4966A681F18D57u64 }))
+    assert(xxhash.Xxh128.eq(xxhash.xxh3_128(Slice.sub(fv, 0usize, 16usize)), xxhash.Xxh128.{ lo: 0x37286A19CF622308u64, hi: 0x78E8AB538D3ACAABu64 }))
+    assert(xxhash.Xxh128.eq(xxhash.xxh3_128(Slice.sub(fv, 0usize, 97usize)), xxhash.Xxh128.{ lo: 0xFB99B300B0C8DC93u64, hi: 0xFDFCCA3A469C918Au64 }))
+    assert(xxhash.Xxh128.eq(xxhash.xxh3_128(Slice.sub(fv, 0usize, 240usize)), xxhash.Xxh128.{ lo: 0xB2E6947C477A4AB0u64, hi: 0x640A6149838A7599u64 }))
+    assert(xxhash.Xxh128.eq(xxhash.xxh3_128(fv), xxhash.Xxh128.{ lo: 0x5900F228C434C07Cu64, hi: 0x8630CDC703601135u64 }))
+    let want128 = xxhash.Xxh128.{ lo: 0x09ECF29E8997F80Cu64, hi: 0x201614E0F9727690u64 }
+    assert(xxhash.Xxh128.eq(xxhash.xxh3_128_with_seed(fv, seed), want128))
+
+    var h128 = xxhash.Xxh3_128.with_seed(seed)
+    xxhash.Xxh3_128.update(inout h128, Slice.sub(fv, 0usize, 13usize))
+    xxhash.Xxh3_128.update(inout h128, Slice.sub(fv, 13usize, 257usize))
+    xxhash.Xxh3_128.update(inout h128, Slice.sub(fv, 257usize, 1025usize))
+    assert(xxhash.Xxh128.eq(xxhash.Xxh3_128.finish(in h128), xxhash.Xxh128.{ lo: 0xA9876E3FB1823C61u64, hi: 0xD31BC3202B983658u64 }))
+    xxhash.Xxh3_128.update(inout h128, Slice.sub(fv, 1025usize, 2240usize))
+    let d128 = xxhash.Xxh3_128.finish(in h128)
+    assert(xxhash.Xxh128.eq(d128, want128))
+    let c128 = xxhash.Xxh128.to_canonical(d128)
+    assert((c128[0usize] == 0x20u8) and (c128[7usize] == 0x90u8) and (c128[8usize] == 0x09u8) and (c128[15usize] == 0x0Cu8))
+    assert(xxhash.Xxh128.eq(xxhash.Xxh128.from_canonical(Slice.as_view(c128)), want128))
+    assert(
+        xxhash.Xxh128.eq(
+            xxhash.Xxh128.from_canonical(Slice.sub(Slice.as_view(c128), 0usize, 15usize)),
+            xxhash.Xxh128.{ lo: 0u64, hi: 0u64 },
+        ),
+    )
 
     io.println("pty-scm-xxhash-ok")
 }

@@ -6,6 +6,8 @@ module std/hash/xxhash
 const PRIME32_1: u32 = 0x9E3779B1u32
 const PRIME32_2: u32 = 0x85EBCA77u32
 const PRIME32_3: u32 = 0xC2B2AE3Du32
+const PRIME32_4: u32 = 0x27D4EB2Fu32
+const PRIME32_5: u32 = 0x165667B1u32
 
 const PRIME64_1: u64 = 0x9E3779B185EBCA87u64
 const PRIME64_2: u64 = 0xC2B2AE3D27D4EB4Fu64
@@ -17,6 +19,7 @@ const PRIME_MX1: u64 = 0x165667919E3779F9u64
 const PRIME_MX2: u64 = 0x9FB21C651E98DF25u64
 
 const XXH3_SECRET_SIZE: usize = 192usize
+const XXH3_SECRET_SIZE_MIN: usize = 136usize
 const XXH3_MIDSIZE_MAX: usize = 240usize
 const XXH3_STRIPE_LEN: usize = 64usize
 const XXH3_SECRET_CONSUME_RATE: usize = 8usize
@@ -44,6 +47,19 @@ const XXH3_DEFAULT_SECRET: [u8; 192] = [
     0x45u8, 0xCBu8, 0x3Au8, 0x8Fu8, 0x95u8, 0x16u8, 0x04u8, 0x28u8, 0xAFu8, 0xD7u8, 0xFBu8, 0xCAu8, 0xBBu8, 0x4Bu8, 0x40u8, 0x7Eu8,
 ]
 
+// Streaming XXH32 hasher state.
+@flat
+pub struct Xxh32 {
+    v1: u32,
+    v2: u32,
+    v3: u32,
+    v4: u32,
+    total_len: u32,
+    buf: [u8; 16],
+    buf_len: usize,
+    large_len: bool,
+}
+
 // Streaming XXH64 hasher state.
 @flat
 pub struct Xxh64 {
@@ -55,6 +71,13 @@ pub struct Xxh64 {
     buf: [u8; 32],
     buf_len: usize,
     large_len: bool,
+}
+
+// 128-bit XXH3 digest.
+@flat
+pub struct Xxh128 {
+    lo: u64,
+    hi: u64,
 }
 
 // Streaming XXH3 64-bit hasher state.
@@ -69,6 +92,12 @@ pub struct Xxh3 {
     seed: u64,
 }
 
+// Streaming XXH3 128-bit hasher state.
+@flat
+pub struct Xxh3_128 {
+    inner: Xxh3,
+}
+
 @flat
 struct SecretBuf {
     bytes: [u8; 192],
@@ -80,8 +109,27 @@ struct StripeBuf {
 }
 
 @flat
+struct Canonical4 {
+    bytes: [u8; 4],
+}
+
+@flat
+struct Canonical8 {
+    bytes: [u8; 8],
+}
+
+@flat
+struct Canonical16 {
+    bytes: [u8; 16],
+}
+
+@flat
 struct AccState {
     lanes: [u64; 8],
+}
+
+fn rotl32(x: u32, r: u32) -> u32 {
+    (x << r) | (x >> (32u32 - r))
 }
 
 fn rotl64(x: u64, r: u64) -> u64 {
@@ -118,6 +166,85 @@ fn write_le_u64(inout dst: view mut [u8], off: usize, v: u64) {
     }
 }
 
+fn read_be_u32(data: view [u8], off: usize) -> u32 {
+    (u32.from(data[off]) << 24u32) |
+    (u32.from(data[off + 1usize]) << 16u32) |
+    (u32.from(data[off + 2usize]) << 8u32) |
+    u32.from(data[off + 3usize])
+}
+
+fn read_be_u64(data: view [u8], off: usize) -> u64 {
+    (u64.from(read_be_u32(data, off)) << 32u64) | u64.from(read_be_u32(data, off + 4usize))
+}
+
+fn write_be_u32(inout dst: view mut [u8], off: usize, v: u32) {
+    dst[off] = u8.trunc((v >> 24u32) & 0xFFu32)
+    dst[off + 1usize] = u8.trunc((v >> 16u32) & 0xFFu32)
+    dst[off + 2usize] = u8.trunc((v >> 8u32) & 0xFFu32)
+    dst[off + 3usize] = u8.trunc(v & 0xFFu32)
+}
+
+fn write_be_u64(inout dst: view mut [u8], off: usize, v: u64) {
+    write_be_u32(inout dst, off, u32.trunc(v >> 32u64))
+    write_be_u32(inout dst, off + 4usize, u32.trunc(v))
+}
+
+// Encodes a 32-bit digest in canonical big-endian byte order.
+pub fn xxh32_canonical(h: u32) -> [u8; 4] {
+    var out = Canonical4.{ ..zeroed }
+    var dst = Slice.as_mut(inout out.bytes)
+    write_be_u32(inout dst, 0usize, h)
+    out.bytes
+}
+
+// Decodes a 32-bit digest from canonical big-endian bytes and returns 0 for short slices.
+pub fn xxh32_from_canonical(bytes: view [u8]) -> u32 {
+    if Slice.len(bytes) < 4usize {
+        return 0u32
+    }
+    read_be_u32(bytes, 0usize)
+}
+
+// Encodes a 64-bit digest in canonical big-endian byte order.
+pub fn xxh64_canonical(h: u64) -> [u8; 8] {
+    var out = Canonical8.{ ..zeroed }
+    var dst = Slice.as_mut(inout out.bytes)
+    write_be_u64(inout dst, 0usize, h)
+    out.bytes
+}
+
+// Decodes a 64-bit digest from canonical big-endian bytes and returns 0 for short slices.
+pub fn xxh64_from_canonical(bytes: view [u8]) -> u64 {
+    if Slice.len(bytes) < 8usize {
+        return 0u64
+    }
+    read_be_u64(bytes, 0usize)
+}
+
+impl Xxh128 {
+    // Returns true when both 64-bit halves of a and b are equal.
+    pub fn eq(a: Self, b: Self) -> bool {
+        (a.lo == b.lo) and (a.hi == b.hi)
+    }
+
+    // Encodes a 128-bit digest in canonical big-endian byte order with hi first.
+    pub fn to_canonical(v: Self) -> [u8; 16] {
+        var out = Canonical16.{ ..zeroed }
+        var dst = Slice.as_mut(inout out.bytes)
+        write_be_u64(inout dst, 0usize, v.hi)
+        write_be_u64(inout dst, 8usize, v.lo)
+        out.bytes
+    }
+
+    // Decodes a 128-bit digest from canonical big-endian bytes and returns zero for short slices.
+    pub fn from_canonical(bytes: view [u8]) -> Self {
+        if Slice.len(bytes) < 16usize {
+            return Self.{ lo: 0u64, hi: 0u64 }
+        }
+        Self.{ lo: read_be_u64(bytes, 8usize), hi: read_be_u64(bytes, 0usize) }
+    }
+}
+
 fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
     let a_lo = a & 0xFFFFFFFFu64
     let a_hi = a >> 32u64
@@ -138,6 +265,144 @@ fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
 fn mul128_fold64(lhs: u64, rhs: u64) -> u64 {
     let p = mul_u64_wide(lhs, rhs)
     p.0 ^ p.1
+}
+
+fn xxh32_round(acc: u32, input: u32) -> u32 {
+    rotl32(acc +% (input *% PRIME32_2), 13u32) *% PRIME32_1
+}
+
+fn xxh32_avalanche(h: u32) -> u32 {
+    var x = h ^ (h >> 15u32)
+    x = x *% PRIME32_2
+    x = x ^ (x >> 13u32)
+    x = x *% PRIME32_3
+    x ^ (x >> 16u32)
+}
+
+fn xxh32_finalize_tail(seed_hash: u32, rem: view [u8]) -> u32 {
+    var h = seed_hash
+    let n = Slice.len(rem)
+    var pos: usize = 0usize
+    loop {
+        if (pos + 4usize) > n {
+            break
+        }
+        h = rotl32(h +% (read_le_u32(rem, pos) *% PRIME32_3), 17u32) *% PRIME32_4
+        pos = pos + 4usize
+    }
+    loop {
+        if pos >= n {
+            break
+        }
+        h = rotl32(h +% (u32.from(rem[pos]) *% PRIME32_5), 11u32) *% PRIME32_1
+        pos = pos + 1usize
+    }
+    xxh32_avalanche(h)
+}
+
+impl Xxh32 {
+    // Creates a streaming XXH32 hasher initialized with seed.
+    pub fn new(seed: u32) -> Self {
+        var h = Self.{ ..zeroed }
+        h.v1 = seed +% PRIME32_1 +% PRIME32_2
+        h.v2 = seed +% PRIME32_2
+        h.v3 = seed
+        h.v4 = seed -% PRIME32_1
+        h
+    }
+
+    // Feeds bytes from data into streaming XXH32 hasher h.
+    pub fn update(inout h: Self, data: view [u8]) {
+        let n = Slice.len(data)
+        if n == 0usize {
+            return
+        }
+        h.total_len = h.total_len +% u32.trunc(n)
+        if (h.total_len >= 16u32) or (n >= 16usize) {
+            h.large_len = true
+        }
+        var pos: usize = 0usize
+        if n < (16usize - h.buf_len) {
+            for i in 0usize..n {
+                h.buf[h.buf_len + i] = data[i]
+            }
+            h.buf_len = h.buf_len + n
+            return
+        }
+        if h.buf_len > 0usize {
+            let need = 16usize - h.buf_len
+            for i in 0usize..need {
+                h.buf[h.buf_len + i] = data[i]
+            }
+            let bv = Slice.as_view(h.buf)
+            let k1 = read_le_u32(bv, 0usize)
+            let k2 = read_le_u32(bv, 4usize)
+            let k3 = read_le_u32(bv, 8usize)
+            let k4 = read_le_u32(bv, 12usize)
+            h.v1 = xxh32_round(h.v1, k1)
+            h.v2 = xxh32_round(h.v2, k2)
+            h.v3 = xxh32_round(h.v3, k3)
+            h.v4 = xxh32_round(h.v4, k4)
+            pos = need
+            h.buf_len = 0usize
+        }
+        loop {
+            if (pos + 16usize) > n {
+                break
+            }
+            h.v1 = xxh32_round(h.v1, read_le_u32(data, pos))
+            h.v2 = xxh32_round(h.v2, read_le_u32(data, pos + 4usize))
+            h.v3 = xxh32_round(h.v3, read_le_u32(data, pos + 8usize))
+            h.v4 = xxh32_round(h.v4, read_le_u32(data, pos + 12usize))
+            pos = pos + 16usize
+        }
+        let rem = n - pos
+        for i in 0usize..rem {
+            h.buf[i] = data[pos + i]
+        }
+        h.buf_len = rem
+    }
+
+    // Finalizes a snapshot of streaming XXH32 hasher h and returns the 32-bit digest.
+    pub fn finish(in h: Self) -> u32 {
+        var acc: u32 = 0u32
+        if h.large_len {
+            acc = rotl32(h.v1, 1u32) +% rotl32(h.v2, 7u32) +% rotl32(h.v3, 12u32) +% rotl32(h.v4, 18u32)
+        } else {
+            acc = h.v3 +% PRIME32_5
+        }
+        acc = acc +% h.total_len
+        let rem = Slice.sub(Slice.as_view(h.buf), 0usize, h.buf_len)
+        xxh32_finalize_tail(acc, rem)
+    }
+}
+
+// Computes the one-shot 32-bit XXH32 digest of data with seed.
+pub fn xxh32(data: view [u8], seed: u32) -> u32 {
+    let n = Slice.len(data)
+    var h: u32 = 0u32
+    var pos: usize = 0usize
+    if n >= 16usize {
+        var v1 = seed +% PRIME32_1 +% PRIME32_2
+        var v2 = seed +% PRIME32_2
+        var v3 = seed
+        var v4 = seed -% PRIME32_1
+        loop {
+            if (pos + 16usize) > n {
+                break
+            }
+            v1 = xxh32_round(v1, read_le_u32(data, pos))
+            v2 = xxh32_round(v2, read_le_u32(data, pos + 4usize))
+            v3 = xxh32_round(v3, read_le_u32(data, pos + 8usize))
+            v4 = xxh32_round(v4, read_le_u32(data, pos + 12usize))
+            pos = pos + 16usize
+        }
+        h = rotl32(v1, 1u32) +% rotl32(v2, 7u32) +% rotl32(v3, 12u32) +% rotl32(v4, 18u32)
+    } else {
+        h = seed +% PRIME32_5
+    }
+    h = h +% u32.trunc(n)
+    xxh32_finalize_tail(h, Slice.sub(data, pos, n))
 }
 
 fn xxh64_round(acc: u64, input: u64) -> u64 {
@@ -207,7 +472,7 @@ impl Xxh64 {
             h.large_len = true
         }
         var pos: usize = 0usize
-        if (h.buf_len + n) < 32usize {
+        if n < (32usize - h.buf_len) {
             for i in 0usize..n {
                 h.buf[h.buf_len + i] = data[i]
             }
@@ -474,7 +739,7 @@ fn xxh3_len_129to240(data: view [u8], secret: view [u8], seed: u64) -> u64 {
             seed,
         )
     }
-    acc = acc +% xxh3_mix16b(data, n - 16usize, secret, 136usize - XXH3_MIDSIZE_LASTOFFSET, seed)
+    acc = acc +% xxh3_mix16b(data, n - 16usize, secret, XXH3_SECRET_SIZE_MIN - XXH3_MIDSIZE_LASTOFFSET, seed)
     xxh3_avalanche(acc)
 }
 
@@ -490,7 +755,7 @@ fn xxh3_short_or_mid(data: view [u8], seed: u64) -> u64 {
     xxh3_len_129to240(data, secret, seed)
 }
 
-fn xxh3_long_with_secret(data: view [u8], secret: view [u8]) -> u64 {
+fn xxh3_accumulate_long(data: view [u8], secret: view [u8]) -> AccState {
     let n = Slice.len(data)
     var acc = xxh3_init_acc()
     let nb_blocks = (n - 1usize) / XXH3_BLOCK_LEN
@@ -520,7 +785,167 @@ fn xxh3_long_with_secret(data: view [u8], secret: view [u8]) -> u64 {
     }
     let last_sec_off = (XXH3_SECRET_SIZE - XXH3_STRIPE_LEN) - XXH3_SECRET_LASTACC_START
     xxh3_accumulate_512(inout acc, data, n - XXH3_STRIPE_LEN, secret, last_sec_off)
-    xxh3_merge_accs(in acc, secret, XXH3_SECRET_MERGEACCS_START, u64.from(n) *% PRIME64_1)
+    acc
+}
+
+fn xxh3_long_with_secret(data: view [u8], secret: view [u8]) -> u64 {
+    let acc = xxh3_accumulate_long(data, secret)
+    xxh3_merge_accs(in acc, secret, XXH3_SECRET_MERGEACCS_START, u64.from(Slice.len(data)) *% PRIME64_1)
+}
+
+fn xxh3_finalize_long_128(in acc: AccState, secret: view [u8], total_len: u64) -> Xxh128 {
+    let lo = xxh3_merge_accs(in acc, secret, XXH3_SECRET_MERGEACCS_START, total_len *% PRIME64_1)
+    let hi_sec_off = (XXH3_SECRET_SIZE - XXH3_STRIPE_LEN) - XXH3_SECRET_MERGEACCS_START
+    let hi = xxh3_merge_accs(in acc, secret, hi_sec_off, ~(total_len *% PRIME64_2))
+    Xxh128.{ lo: lo, hi: hi }
+}
+
+fn xxh3_long_128_with_secret(data: view [u8], secret: view [u8]) -> Xxh128 {
+    let acc = xxh3_accumulate_long(data, secret)
+    xxh3_finalize_long_128(in acc, secret, u64.from(Slice.len(data)))
+}
+
+fn xxh128_mix32b(
+    acc: Xxh128,
+    data: view [u8],
+    in1_off: usize,
+    in2_off: usize,
+    secret: view [u8],
+    sec_off: usize,
+    seed: u64,
+) -> Xxh128 {
+    var lo = acc.lo +% xxh3_mix16b(data, in1_off, secret, sec_off, seed)
+    lo = lo ^ (read_le_u64(data, in2_off) +% read_le_u64(data, in2_off + 8usize))
+    var hi = acc.hi +% xxh3_mix16b(data, in2_off, secret, sec_off + 16usize, seed)
+    hi = hi ^ (read_le_u64(data, in1_off) +% read_le_u64(data, in1_off + 8usize))
+    Xxh128.{ lo: lo, hi: hi }
+}
+
+fn xxh3_finalize_mid_128b(acc: Xxh128, n: usize, seed: u64) -> Xxh128 {
+    let lo = xxh3_avalanche(acc.lo +% acc.hi)
+    let hi_raw = (acc.lo *% PRIME64_1) +% (acc.hi *% PRIME64_4) +% ((u64.from(n) -% seed) *% PRIME64_2)
+    let hi = 0u64 -% xxh3_avalanche(hi_raw)
+    Xxh128.{ lo: lo, hi: hi }
+}
+
+fn xxh3_len_0to16_128b(data: view [u8], secret: view [u8], seed: u64) -> Xxh128 {
+    let n = Slice.len(data)
+    if n > 8usize {
+        let bitflipl = (read_le_u64(secret, 32usize) ^ read_le_u64(secret, 40usize)) -% seed
+        let bitfliph = (read_le_u64(secret, 48usize) ^ read_le_u64(secret, 56usize)) +% seed
+        let input_lo = read_le_u64(data, 0usize)
+        let input_hi = read_le_u64(data, n - 8usize)
+        let p1 = mul_u64_wide(input_lo ^ input_hi ^ bitflipl, PRIME64_1)
+        var m_lo = p1.0 +% (u64.from(n - 1usize) << 54u64)
+        let keyed_hi = input_hi ^ bitfliph
+        let m_hi = p1.1 +% keyed_hi +% (u64.from(u32.trunc(keyed_hi)) *% u64.from(PRIME32_2 -% 1u32))
+        m_lo = m_lo ^ bswap64(m_hi)
+        let p2 = mul_u64_wide(m_lo, PRIME64_2)
+        let h_lo = xxh3_avalanche(p2.0)
+        let h_hi = xxh3_avalanche(p2.1 +% (m_hi *% PRIME64_2))
+        return Xxh128.{ lo: h_lo, hi: h_hi }
+    }
+    if n >= 4usize {
+        let s = seed ^ (u64.from(bswap32(u32.trunc(seed))) << 32u64)
+        let input_lo = read_le_u32(data, 0usize)
+        let input_hi = read_le_u32(data, n - 4usize)
+        let input_64 = u64.from(input_lo) +% (u64.from(input_hi) << 32u64)
+        let bitflip = (read_le_u64(secret, 16usize) ^ read_le_u64(secret, 24usize)) +% s
+        let keyed = input_64 ^ bitflip
+        let p = mul_u64_wide(keyed, PRIME64_1 +% (u64.from(n) << 2u64))
+        var m_lo = p.0
+        var m_hi = p.1 +% (m_lo << 1u64)
+        m_lo = m_lo ^ (m_hi >> 3u64)
+        m_lo = m_lo ^ (m_lo >> 35u64)
+        m_lo = m_lo *% PRIME_MX2
+        m_lo = m_lo ^ (m_lo >> 28u64)
+        m_hi = xxh3_avalanche(m_hi)
+        return Xxh128.{ lo: m_lo, hi: m_hi }
+    }
+    if n > 0usize {
+        let c1 = u32.from(data[0usize])
+        let c2 = u32.from(data[n >> 1usize])
+        let c3 = u32.from(data[n - 1usize])
+        let combinedl = (c1 << 16u32) | (c2 << 24u32) | c3 | (u32.trunc(n) << 8u32)
+        let combinedh = rotl32(bswap32(combinedl), 13u32)
+        let bitflipl = u64.from(read_le_u32(secret, 0usize) ^ read_le_u32(secret, 4usize)) +% seed
+        let bitfliph = u64.from(read_le_u32(secret, 8usize) ^ read_le_u32(secret, 12usize)) -% seed
+        let keyed_lo = u64.from(combinedl) ^ bitflipl
+        let keyed_hi = u64.from(combinedh) ^ bitfliph
+        return Xxh128.{ lo: xxh64_avalanche(keyed_lo), hi: xxh64_avalanche(keyed_hi) }
+    }
+    let bitflipl = read_le_u64(secret, 64usize) ^ read_le_u64(secret, 72usize)
+    let bitfliph = read_le_u64(secret, 80usize) ^ read_le_u64(secret, 88usize)
+    Xxh128.{ lo: xxh64_avalanche(seed ^ bitflipl), hi: xxh64_avalanche(seed ^ bitfliph) }
+}
+
+fn xxh3_len_17to128_128b(data: view [u8], secret: view [u8], seed: u64) -> Xxh128 {
+    let n = Slice.len(data)
+    var acc = Xxh128.{ lo: u64.from(n) *% PRIME64_1, hi: 0u64 }
+    if n > 32usize {
+        if n > 64usize {
+            if n > 96usize {
+                acc = xxh128_mix32b(acc, data, 48usize, n - 64usize, secret, 96usize, seed)
+            }
+            acc = xxh128_mix32b(acc, data, 32usize, n - 48usize, secret, 64usize, seed)
+        }
+        acc = xxh128_mix32b(acc, data, 16usize, n - 32usize, secret, 32usize, seed)
+    }
+    acc = xxh128_mix32b(acc, data, 0usize, n - 16usize, secret, 0usize, seed)
+    xxh3_finalize_mid_128b(acc, n, seed)
+}
+
+fn xxh3_len_129to240_128b(data: view [u8], secret: view [u8], seed: u64) -> Xxh128 {
+    let n = Slice.len(data)
+    var acc = Xxh128.{ lo: u64.from(n) *% PRIME64_1, hi: 0u64 }
+    var i: usize = 32usize
+    loop {
+        if i >= 160usize {
+            break
+        }
+        acc = xxh128_mix32b(acc, data, i - 32usize, i - 16usize, secret, i - 32usize, seed)
+        i = i + 32usize
+    }
+    acc.lo = xxh3_avalanche(acc.lo)
+    acc.hi = xxh3_avalanche(acc.hi)
+    i = 160usize
+    loop {
+        if i > n {
+            break
+        }
+        acc = xxh128_mix32b(
+            acc,
+            data,
+            i - 32usize,
+            i - 16usize,
+            secret,
+            (XXH3_MIDSIZE_STARTOFFSET + i) - 160usize,
+            seed,
+        )
+        i = i + 32usize
+    }
+    acc = xxh128_mix32b(
+        acc,
+        data,
+        n - 16usize,
+        n - 32usize,
+        secret,
+        (XXH3_SECRET_SIZE_MIN - XXH3_MIDSIZE_LASTOFFSET) - 16usize,
+        0u64 -% seed,
+    )
+    xxh3_finalize_mid_128b(acc, n, seed)
+}
+
+fn xxh3_short_or_mid_128(data: view [u8], seed: u64) -> Xxh128 {
+    let secret = Slice.as_view(XXH3_DEFAULT_SECRET)
+    let n = Slice.len(data)
+    if n <= 16usize {
+        return xxh3_len_0to16_128b(data, secret, seed)
+    }
+    if n <= 128usize {
+        return xxh3_len_17to128_128b(data, secret, seed)
+    }
+    xxh3_len_129to240_128b(data, secret, seed)
 }
 
 // Computes the one-shot 64-bit XXH3 digest of data with seed 0.
@@ -543,6 +968,61 @@ pub fn xxh3_64_with_seed(data: view [u8], seed: u64) -> u64 {
     var cm = Slice.as_mut(inout custom.bytes)
     xxh3_init_custom_secret(seed, inout cm)
     xxh3_long_with_secret(data, Slice.as_view(custom.bytes))
+}
+
+// Computes the one-shot 128-bit XXH3 digest of data with seed 0.
+pub fn xxh3_128(data: view [u8]) -> Xxh128 {
+    if Slice.len(data) <= XXH3_MIDSIZE_MAX {
+        return xxh3_short_or_mid_128(data, 0u64)
+    }
+    xxh3_long_128_with_secret(data, Slice.as_view(XXH3_DEFAULT_SECRET))
+}
+
+// Computes the one-shot 128-bit XXH3 digest of data with seed.
+pub fn xxh3_128_with_seed(data: view [u8], seed: u64) -> Xxh128 {
+    if Slice.len(data) <= XXH3_MIDSIZE_MAX {
+        return xxh3_short_or_mid_128(data, seed)
+    }
+    if seed == 0u64 {
+        return xxh3_long_128_with_secret(data, Slice.as_view(XXH3_DEFAULT_SECRET))
+    }
+    var custom = SecretBuf.{ ..zeroed }
+    var cm = Slice.as_mut(inout custom.bytes)
+    xxh3_init_custom_secret(seed, inout cm)
+    xxh3_long_128_with_secret(data, Slice.as_view(custom.bytes))
+}
+
+fn xxh3_digest_long_acc(in h: Xxh3) -> AccState {
+    var acc = AccState.{ lanes: h.acc }
+    var nb_stripes = h.nb_stripes
+    let secret = Slice.as_view(h.secret)
+    let last_sec_off = (XXH3_SECRET_SIZE - XXH3_STRIPE_LEN) - XXH3_SECRET_LASTACC_START
+    if h.buf_len >= XXH3_STRIPE_LEN {
+        let full_stripes = (h.buf_len - 1usize) / XXH3_STRIPE_LEN
+        if full_stripes > 0usize {
+            xxh3_consume_stripes(
+                inout acc,
+                inout nb_stripes,
+                Slice.as_view(h.buf),
+                0usize,
+                full_stripes,
+                secret,
+            )
+        }
+        xxh3_accumulate_512(inout acc, Slice.as_view(h.buf), h.buf_len - XXH3_STRIPE_LEN, secret, last_sec_off)
+    } else {
+        var last_stripe = StripeBuf.{ ..zeroed }
+        let prefix_len = XXH3_STRIPE_LEN - h.buf_len
+        let tail_off = (XXH3_INTERNAL_BUF_SIZE - XXH3_STRIPE_LEN) + h.buf_len
+        for i in 0usize..prefix_len {
+            last_stripe.bytes[i] = h.buf[tail_off + i]
+        }
+        for i in 0usize..h.buf_len {
+            last_stripe.bytes[prefix_len + i] = h.buf[i]
+        }
+        xxh3_accumulate_512(inout acc, Slice.as_view(last_stripe.bytes), 0usize, secret, last_sec_off)
+    }
+    acc
 }
 
 impl Xxh3 {
@@ -573,7 +1053,7 @@ impl Xxh3 {
             return
         }
         h.total_len = h.total_len +% u64.from(n)
-        if (h.buf_len + n) <= XXH3_INTERNAL_BUF_SIZE {
+        if n <= (XXH3_INTERNAL_BUF_SIZE - h.buf_len) {
             for i in 0usize..n {
                 h.buf[h.buf_len + i] = data[i]
             }
@@ -636,36 +1116,37 @@ impl Xxh3 {
         if h.total_len <= u64.from(XXH3_MIDSIZE_MAX) {
             return xxh3_short_or_mid(Slice.sub(Slice.as_view(h.buf), 0usize, h.buf_len), h.seed)
         }
-        var acc = AccState.{ lanes: h.acc }
-        var nb_stripes = h.nb_stripes
-        let secret = Slice.as_view(h.secret)
-        let last_sec_off = (XXH3_SECRET_SIZE - XXH3_STRIPE_LEN) - XXH3_SECRET_LASTACC_START
-        if h.buf_len >= XXH3_STRIPE_LEN {
-            let full_stripes = (h.buf_len - 1usize) / XXH3_STRIPE_LEN
-            if full_stripes > 0usize {
-                xxh3_consume_stripes(
-                    inout acc,
-                    inout nb_stripes,
-                    Slice.as_view(h.buf),
-                    0usize,
-                    full_stripes,
-                    secret,
-                )
-            }
-            xxh3_accumulate_512(inout acc, Slice.as_view(h.buf), h.buf_len - XXH3_STRIPE_LEN, secret, last_sec_off)
-        } else {
-            var last_stripe = StripeBuf.{ ..zeroed }
-            let prefix_len = XXH3_STRIPE_LEN - h.buf_len
-            let tail_off = (XXH3_INTERNAL_BUF_SIZE - XXH3_STRIPE_LEN) + h.buf_len
-            for i in 0usize..prefix_len {
-                last_stripe.bytes[i] = h.buf[tail_off + i]
-            }
-            for i in 0usize..h.buf_len {
-                last_stripe.bytes[prefix_len + i] = h.buf[i]
-            }
-            xxh3_accumulate_512(inout acc, Slice.as_view(last_stripe.bytes), 0usize, secret, last_sec_off)
+        let acc = xxh3_digest_long_acc(in h)
+        xxh3_merge_accs(in acc, Slice.as_view(h.secret), XXH3_SECRET_MERGEACCS_START, h.total_len *% PRIME64_1)
+    }
+}
+
+impl Xxh3_128 {
+    // Creates a streaming XXH3 128-bit hasher initialized with seed 0.
+    pub fn new() -> Self {
+        Self.{ inner: Xxh3.new() }
+    }
+
+    // Creates a streaming XXH3 128-bit hasher initialized with seed.
+    pub fn with_seed(seed: u64) -> Self {
+        Self.{ inner: Xxh3.with_seed(seed) }
+    }
+
+    // Feeds bytes from data into streaming XXH3 128-bit hasher h.
+    pub fn update(inout h: Self, data: view [u8]) {
+        Xxh3.update(inout h.inner, data)
+    }
+
+    // Finalizes a snapshot of streaming XXH3 128-bit hasher h and returns the 128-bit digest.
+    pub fn finish(in h: Self) -> Xxh128 {
+        if h.inner.total_len <= u64.from(XXH3_MIDSIZE_MAX) {
+            return xxh3_short_or_mid_128(
+                Slice.sub(Slice.as_view(h.inner.buf), 0usize, h.inner.buf_len),
+                h.inner.seed,
+            )
         }
-        xxh3_merge_accs(in acc, secret, XXH3_SECRET_MERGEACCS_START, h.total_len *% PRIME64_1)
+        let acc = xxh3_digest_long_acc(in h.inner)
+        xxh3_finalize_long_128(in acc, Slice.as_view(h.inner.secret), h.inner.total_len)
     }
 }
 
@@ -676,6 +1157,43 @@ fn make_sanity_buf(n: usize) -> Vec[u8] needs Alloc {
         Vec.push(inout out, u8.trunc(v & 0xFFu64))
     }
     move out
+}
+
+fn verify_xxh32_chunk_size(data: view [u8], seed: u32, chunk: usize, expected: u32) {
+    let n = Slice.len(data)
+    var s = Xxh32.new(seed)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let end = if (pos + chunk) < n { pos + chunk } else { n }
+        Xxh32.update(inout s, Slice.sub(data, pos, end))
+        pos = end
+    }
+    assert(Xxh32.finish(in s) == expected)
+}
+
+fn verify_xxh32_vector(data: view [u8], seed: u32, expected: u32) {
+    assert(xxh32(data, seed) == expected)
+    var s1 = Xxh32.new(seed)
+    Xxh32.update(inout s1, data)
+    assert(Xxh32.finish(in s1) == expected)
+
+    let n = Slice.len(data)
+    var s2 = Xxh32.new(seed)
+    var pos: usize = 0usize
+    var step: usize = 1usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let end = if (pos + step) < n { pos + step } else { n }
+        Xxh32.update(inout s2, Slice.sub(data, pos, end))
+        pos = end
+        step = if step >= 23usize { 1usize } else { step + 3usize }
+    }
+    assert(Xxh32.finish(in s2) == expected)
 }
 
 fn verify_xxh64_vector(data: view [u8], seed: u64, expected: u64) {
@@ -823,4 +1341,284 @@ test "xxh3 64-bit matches reference vectors and streaming chunk invariance" {
     assert(Xxh3.finish(in st) == 0xE99DEF1145F12936u64)
     Xxh3.update(inout st, Slice.sub(fv, 1024usize, 1025usize))
     assert(Xxh3.finish(in st) == want1025)
+}
+
+fn verify_xxh3_128_chunk_size(data: view [u8], seed: u64, chunk: usize, expected: Xxh128) {
+    let n = Slice.len(data)
+    var s = Xxh3_128.with_seed(seed)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let end = if (pos + chunk) < n { pos + chunk } else { n }
+        Xxh3_128.update(inout s, Slice.sub(data, pos, end))
+        pos = end
+    }
+    assert(Xxh128.eq(Xxh3_128.finish(in s), expected))
+}
+
+fn verify_xxh3_128_vector(data: view [u8], seed: u64, expected_lo: u64, expected_hi: u64) {
+    let expected = Xxh128.{ lo: expected_lo, hi: expected_hi }
+    if seed == 0u64 {
+        assert(Xxh128.eq(xxh3_128(data), expected))
+    }
+    assert(Xxh128.eq(xxh3_128_with_seed(data, seed), expected))
+
+    var s1 = Xxh3_128.with_seed(seed)
+    Xxh3_128.update(inout s1, data)
+    assert(Xxh128.eq(Xxh3_128.finish(in s1), expected))
+
+    let n = Slice.len(data)
+    var s2 = Xxh3_128.with_seed(seed)
+    var pos: usize = 0usize
+    var step: usize = 1usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let end = if (pos + step) < n { pos + step } else { n }
+        Xxh3_128.update(inout s2, Slice.sub(data, pos, end))
+        pos = end
+        step = if step >= 113usize { 3usize } else { step + 17usize }
+    }
+    assert(Xxh128.eq(Xxh3_128.finish(in s2), expected))
+}
+
+test "xxh32 matches reference vectors and streaming chunk invariance" {
+    let seed: u32 = 0x9E3779B1u32
+
+    verify_xxh32_vector("", 0u32, 0x02CC5D05u32)
+    verify_xxh32_vector("", seed, 0x36B78AE7u32)
+    verify_xxh32_vector("a", 0u32, 0x550D7456u32)
+    verify_xxh32_vector("a", seed, 0x9E1633E4u32)
+    verify_xxh32_vector("abc", 0u32, 0x32D153FFu32)
+    verify_xxh32_vector("abc", seed, 0xA1AE7709u32)
+    verify_xxh32_vector("The quick brown fox jumps over the lazy dog", 0u32, 0xE85EA4DEu32)
+    verify_xxh32_vector("The quick brown fox jumps over the lazy dog", seed, 0x98C7F3BFu32)
+
+    let full = make_sanity_buf(2240usize)
+    let fv = Vec.as_slice(full)
+
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 0usize), 0u32, 0x02CC5D05u32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 0usize), seed, 0x36B78AE7u32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 1usize), 0u32, 0xCF65B03Eu32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 1usize), seed, 0xB4545AA4u32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 3usize), 0u32, 0x02EF734Bu32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 3usize), seed, 0xE692076Du32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 4usize), 0u32, 0x4A695A27u32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 4usize), seed, 0x91F0A374u32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 14usize), 0u32, 0x6888F42Eu32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 14usize), seed, 0xE5B617F7u32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 15usize), 0u32, 0xAA5D3FEAu32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 15usize), seed, 0x03FE0191u32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 16usize), 0u32, 0x4995D5C5u32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 16usize), seed, 0x517A1E8Eu32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 17usize), 0u32, 0x7D7A2C93u32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 17usize), seed, 0x9CC9118Du32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 32usize), 0u32, 0xC6E5E8D3u32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 32usize), seed, 0xDD4A334Cu32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 101usize), 0u32, 0xEF181C1Cu32)
+    verify_xxh32_vector(Slice.sub(fv, 0usize, 101usize), seed, 0xF7B295FFu32)
+    verify_xxh32_vector(fv, 0u32, 0xFDA52208u32)
+    verify_xxh32_vector(fv, seed, 0xBA55B83Bu32)
+
+    let splits: [usize; 7] = [1usize, 3usize, 7usize, 17usize, 64usize, 257usize, 1025usize]
+    for i in 0usize..7usize {
+        verify_xxh32_chunk_size(fv, 0u32, splits[i], 0xFDA52208u32)
+        verify_xxh32_chunk_size(fv, seed, splits[i], 0xBA55B83Bu32)
+    }
+
+    // Verify non-destructive mid-stream snapshots across the 16-byte threshold.
+    var st = Xxh32.new(seed)
+    assert(Xxh32.finish(in st) == 0x36B78AE7u32)
+    Xxh32.update(inout st, Slice.sub(fv, 0usize, 15usize))
+    assert(Xxh32.finish(in st) == 0x03FE0191u32)
+    Xxh32.update(inout st, Slice.sub(fv, 15usize, 16usize))
+    assert(Xxh32.finish(in st) == 0x517A1E8Eu32)
+    Xxh32.update(inout st, Slice.sub(fv, 16usize, 32usize))
+    assert(Xxh32.finish(in st) == 0xDD4A334Cu32)
+    Xxh32.update(inout st, Slice.sub(fv, 32usize, 101usize))
+    assert(Xxh32.finish(in st) == 0xF7B295FFu32)
+    Xxh32.update(inout st, Slice.sub(fv, 101usize, 2240usize))
+    assert(Xxh32.finish(in st) == 0xBA55B83Bu32)
+}
+
+test "xxh3 128-bit matches reference vectors and streaming chunk invariance" {
+    let seed: u64 = 0x9E3779B185EBCA8Du64
+
+    verify_xxh3_128_vector("", 0u64, 0x6001C324468D497Fu64, 0x99AA06D3014798D8u64)
+    verify_xxh3_128_vector("", 42u64, 0x3C1D09E9FE249164u64, 0x16C20ACD33F7AF2Fu64)
+    verify_xxh3_128_vector("a", 0u64, 0xE6C632B61E964E1Fu64, 0xA96FAF705AF16834u64)
+    verify_xxh3_128_vector("a", 42u64, 0x4C437DD47F0716F4u64, 0x28DF5945863B24B7u64)
+    verify_xxh3_128_vector("abc", 0u64, 0x78AF5F94892F3950u64, 0x06B05AB6733A6185u64)
+    verify_xxh3_128_vector("abc", 42u64, 0xD8438DEF21BBDCC3u64, 0x4BC24859F045E0B4u64)
+    verify_xxh3_128_vector(
+        "The quick brown fox jumps over the lazy dog",
+        0u64,
+        0x24A1CC2E3A8A7651u64,
+        0xDDD650205CA3E7FAu64,
+    )
+    verify_xxh3_128_vector(
+        "The quick brown fox jumps over the lazy dog",
+        42u64,
+        0x72C665DA6E6D93B8u64,
+        0x97FDBC584D4C6984u64,
+    )
+
+    let full = make_sanity_buf(2240usize)
+    let fv = Vec.as_slice(full)
+
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 0usize), seed, 0xA986DFC5D7605BFEu64, 0x00FEAA732A3CE25Eu64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 1usize), 0u64, 0xC44BDFF4074EECDBu64, 0xA6CD5E9392000F6Au64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 1usize), seed, 0x032BE332DD766EF8u64, 0x20E49ABCC53B3842u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 2usize), 0u64, 0xB0A5D4F167A89D5Eu64, 0x5008D8F8CD45F8ECu64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 2usize), seed, 0x9873D3E0738E5A8Au64, 0x5FF67EFDA2A9C1E3u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 3usize), 0u64, 0xE14090F554A5EA90u64, 0x977FCBC0448B49F6u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 3usize), seed, 0x072C000D5CFE809Fu64, 0xA7263802B7D703C5u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 4usize), 0u64, 0x4EE6926F0426173Eu64, 0x4E82B36688C5328Fu64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 4usize), seed, 0x70630E5888B5CCDCu64, 0x47A13B3CF1B82B2Du64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 7usize), 0u64, 0x5669EDE136B8C8B5u64, 0xCB234CB3AD8748A9u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 7usize), seed, 0x9BFB4CE3987A514Au64, 0xB40CEA32A1ABC8A9u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 8usize), 0u64, 0x79D85ADAEEFD615Eu64, 0x7B4966A681F18D57u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 8usize), seed, 0x463909432B28706Au64, 0x63FFF60A6C755D92u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 9usize), 0u64, 0xEE5940D4DF4715AEu64, 0x200D098A7113E15Fu64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 9usize), seed, 0xFEFB4FB03E25F899u64, 0x605CC98C4E74956Du64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 14usize), 0u64, 0xF44DB71BC8150C80u64, 0xDE1D00B456C4AC4Cu64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 14usize), seed, 0xCD2790FE0C394290u64, 0xAF62EF7EE8EAA76Au64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 16usize), 0u64, 0x37286A19CF622308u64, 0x78E8AB538D3ACAABu64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 16usize), seed, 0xF5753E9A6E631943u64, 0xB3D85D0CDAFB6A7Bu64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 17usize), 0u64, 0x33BED349EC1C0CE7u64, 0x1EA709ADA2B9C32Eu64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 17usize), seed, 0xC96AE6415A980126u64, 0x27C1CAC6A19B66BDu64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 32usize), 0u64, 0x34875AE75C27BC73u64, 0x4E9C19033E772DF4u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 32usize), seed, 0xFDFE570F9C2E32E8u64, 0x5130164FD7DDADD7u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 64usize), 0u64, 0xA6E3FFEEDC6985DDu64, 0x5834551911DE3391u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 64usize), seed, 0x4A7EB142CDA4BD6Du64, 0xDF368AFA928F4C7Au64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 96usize), 0u64, 0x5B78A2F5CA076877u64, 0x05431E0D5C95BD49u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 96usize), seed, 0xC2408572E28D4515u64, 0xD665982BD7A40887u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 97usize), 0u64, 0xFB99B300B0C8DC93u64, 0xFDFCCA3A469C918Au64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 97usize), seed, 0xAF4170C3F013A4E3u64, 0x83844AC7FACC902Du64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 128usize), 0u64, 0xE1F0636051CCD2BEu64, 0x5AC741C59C95D36Au64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 128usize), seed, 0x054925CB9DAA1F7Au64, 0x50FA44E674CEB312u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 129usize), 0u64, 0xCFB3FED667226458u64, 0x1240F4D960139642u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 129usize), seed, 0x69F15A40D8BD17F0u64, 0x218306135924FF4Cu64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 160usize), 0u64, 0x4A430A4B144ED2D0u64, 0x934688B34070B900u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 160usize), seed, 0xED330AC83FBA5AFCu64, 0x59A919E130899805u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 240usize), 0u64, 0xB2E6947C477A4AB0u64, 0x640A6149838A7599u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 240usize), seed, 0x752FF291DC4021C1u64, 0xC30D2B0F4065734Eu64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 241usize), 0u64, 0x2D431E984C441F15u64, 0xE817E20E53E42A8Cu64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 241usize), seed, 0x81AADBEFF92A6C78u64, 0x0522D4B6AE996EB4u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 256usize), 0u64, 0x1369AAF85F8B805Au64, 0x96B9C38548DD27EEu64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 256usize), seed, 0x54709C9B17C9B3D7u64, 0x8EB632E7F4D1F7AEu64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 512usize), 0u64, 0xDCFED6EE2883ACD0u64, 0xF67F00B2AC0EA3CDu64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 512usize), seed, 0x4765E23D1BA64AF8u64, 0x1CF52D0A261161CAu64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 1024usize), 0u64, 0xE99DEF1145F12936u64, 0xDF4C8B9FF9715101u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 1024usize), seed, 0xCB6920288F6922A8u64, 0x164D219B3391F153u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 1025usize), 0u64, 0x83CBA9B371E4E7F4u64, 0x63E845AAB7EB695Fu64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 1025usize), seed, 0xA9876E3FB1823C61u64, 0xD31BC3202B983658u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 2048usize), 0u64, 0x53275D58CFBA68FDu64, 0xFB68E3B1BB55B502u64)
+    verify_xxh3_128_vector(Slice.sub(fv, 0usize, 2048usize), seed, 0x8CB8E314A095972Au64, 0x63AAF19727881193u64)
+    verify_xxh3_128_vector(fv, 0u64, 0x5900F228C434C07Cu64, 0x8630CDC703601135u64)
+    verify_xxh3_128_vector(fv, seed, 0x09ECF29E8997F80Cu64, 0x201614E0F9727690u64)
+
+    let want_zero = Xxh128.{ lo: 0x5900F228C434C07Cu64, hi: 0x8630CDC703601135u64 }
+    let want_seed = Xxh128.{ lo: 0x09ECF29E8997F80Cu64, hi: 0x201614E0F9727690u64 }
+    let splits: [usize; 7] = [1usize, 3usize, 7usize, 17usize, 64usize, 257usize, 1025usize]
+    for i in 0usize..7usize {
+        verify_xxh3_128_chunk_size(fv, 0u64, splits[i], want_zero)
+        verify_xxh3_128_chunk_size(fv, seed, splits[i], want_seed)
+    }
+
+    // Verify non-destructive mid-stream snapshots across short, mid, and long boundaries.
+    var st = Xxh3_128.new()
+    assert(Xxh128.eq(Xxh3_128.finish(in st), Xxh128.{ lo: 0x6001C324468D497Fu64, hi: 0x99AA06D3014798D8u64 }))
+    Xxh3_128.update(inout st, Slice.sub(fv, 0usize, 16usize))
+    assert(Xxh128.eq(Xxh3_128.finish(in st), Xxh128.{ lo: 0x37286A19CF622308u64, hi: 0x78E8AB538D3ACAABu64 }))
+    Xxh3_128.update(inout st, Slice.sub(fv, 16usize, 240usize))
+    assert(Xxh128.eq(Xxh3_128.finish(in st), Xxh128.{ lo: 0xB2E6947C477A4AB0u64, hi: 0x640A6149838A7599u64 }))
+    Xxh3_128.update(inout st, Slice.sub(fv, 240usize, 241usize))
+    assert(Xxh128.eq(Xxh3_128.finish(in st), Xxh128.{ lo: 0x2D431E984C441F15u64, hi: 0xE817E20E53E42A8Cu64 }))
+    Xxh3_128.update(inout st, Slice.sub(fv, 241usize, 1024usize))
+    assert(Xxh128.eq(Xxh3_128.finish(in st), Xxh128.{ lo: 0xE99DEF1145F12936u64, hi: 0xDF4C8B9FF9715101u64 }))
+    Xxh3_128.update(inout st, Slice.sub(fv, 1024usize, 1025usize))
+    assert(Xxh128.eq(Xxh3_128.finish(in st), Xxh128.{ lo: 0x83CBA9B371E4E7F4u64, hi: 0x63E845AAB7EB695Fu64 }))
+    Xxh3_128.update(inout st, Slice.sub(fv, 1025usize, 2240usize))
+    assert(Xxh128.eq(Xxh3_128.finish(in st), want_zero))
+
+    assert(!Xxh128.eq(want_zero, Xxh128.{ lo: want_zero.lo ^ 1u64, hi: want_zero.hi }))
+    assert(!Xxh128.eq(want_zero, Xxh128.{ lo: want_zero.lo, hi: want_zero.hi ^ 1u64 }))
+}
+
+test "canonical big-endian encoding round-trips and guards short slices" {
+    let c32 = xxh32_canonical(0x01234567u32)
+    assert(
+        (c32[0usize] == 0x01u8) and
+            (c32[1usize] == 0x23u8) and
+            (c32[2usize] == 0x45u8) and
+            (c32[3usize] == 0x67u8),
+    )
+    assert(xxh32_from_canonical(Slice.as_view(c32)) == 0x01234567u32)
+
+    let c64 = xxh64_canonical(0x0123456789ABCDEFu64)
+    assert(
+        (c64[0usize] == 0x01u8) and
+            (c64[1usize] == 0x23u8) and
+            (c64[2usize] == 0x45u8) and
+            (c64[3usize] == 0x67u8) and
+            (c64[4usize] == 0x89u8) and
+            (c64[5usize] == 0xABu8) and
+            (c64[6usize] == 0xCDu8) and
+            (c64[7usize] == 0xEFu8),
+    )
+    assert(xxh64_from_canonical(Slice.as_view(c64)) == 0x0123456789ABCDEFu64)
+
+    let sample128 = Xxh128.{ lo: 0x8899AABBCCDDEEFFu64, hi: 0x0011223344556677u64 }
+    let c128 = Xxh128.to_canonical(sample128)
+    assert(
+        (c128[0usize] == 0x00u8) and
+            (c128[1usize] == 0x11u8) and
+            (c128[2usize] == 0x22u8) and
+            (c128[3usize] == 0x33u8) and
+            (c128[4usize] == 0x44u8) and
+            (c128[5usize] == 0x55u8) and
+            (c128[6usize] == 0x66u8) and
+            (c128[7usize] == 0x77u8) and
+            (c128[8usize] == 0x88u8) and
+            (c128[9usize] == 0x99u8) and
+            (c128[10usize] == 0xAAu8) and
+            (c128[11usize] == 0xBBu8) and
+            (c128[12usize] == 0xCCu8) and
+            (c128[13usize] == 0xDDu8) and
+            (c128[14usize] == 0xEEu8) and
+            (c128[15usize] == 0xFFu8),
+    )
+    assert(Xxh128.eq(Xxh128.from_canonical(Slice.as_view(c128)), sample128))
+
+    // Round-trip digests from all four xxHash variants.
+    let d32 = xxh32("abc", 0u32)
+    let d32_c = xxh32_canonical(d32)
+    assert(xxh32_from_canonical(Slice.as_view(d32_c)) == d32)
+    let d64 = xxh64("abc", 0u64)
+    let d64_c = xxh64_canonical(d64)
+    assert(xxh64_from_canonical(Slice.as_view(d64_c)) == d64)
+    let d3_64 = xxh3_64("abc")
+    let d3_64_c = xxh64_canonical(d3_64)
+    assert(xxh64_from_canonical(Slice.as_view(d3_64_c)) == d3_64)
+    let d3_128 = xxh3_128("abc")
+    let d3_128_c = Xxh128.to_canonical(d3_128)
+    assert(Xxh128.eq(Xxh128.from_canonical(Slice.as_view(d3_128_c)), d3_128))
+
+    // Guard short slices without out-of-bounds reads.
+    let c128_view = Slice.as_view(c128)
+    assert(xxh32_from_canonical(Slice.sub(c128_view, 0usize, 0usize)) == 0u32)
+    assert(xxh32_from_canonical(Slice.sub(c128_view, 0usize, 3usize)) == 0u32)
+    assert(xxh64_from_canonical(Slice.sub(c128_view, 0usize, 0usize)) == 0u64)
+    assert(xxh64_from_canonical(Slice.sub(c128_view, 0usize, 7usize)) == 0u64)
+    let zero128 = Xxh128.{ lo: 0u64, hi: 0u64 }
+    assert(Xxh128.eq(Xxh128.from_canonical(Slice.sub(c128_view, 0usize, 0usize)), zero128))
+    assert(Xxh128.eq(Xxh128.from_canonical(Slice.sub(c128_view, 0usize, 15usize)), zero128))
+
+    // Accept longer slices by decoding the leading canonical bytes.
+    assert(xxh32_from_canonical(c128_view) == 0x00112233u32)
+    assert(xxh64_from_canonical(c128_view) == 0x0011223344556677u64)
 }
