@@ -1,0 +1,230 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/io/fd
+
+// Zero-libc Linux x86-64 file descriptor streams and standard I/O helpers.
+
+import std/io/stream as stream
+import std/os/linux as linux
+import std/text/utf8 as utf8
+
+pub const STDIN_FD: i32 = 0
+pub const STDOUT_FD: i32 = 1
+pub const STDERR_FD: i32 = 2
+
+@flat
+struct FdScratch {
+    bytes: [u8; 4096],
+}
+
+// Non-owning file descriptor reader implementing stream.Read on Linux x86-64.
+@flat
+pub struct FdReader {
+    fd: i32,
+}
+
+// Non-owning file descriptor writer implementing stream.Write on Linux x86-64.
+@flat
+pub struct FdWriter {
+    fd: i32,
+}
+
+impl FdReader {
+    // Wraps a raw file descriptor without taking ownership.
+    pub fn from_fd(fd: i32) -> Self {
+        Self.{ fd: fd }
+    }
+
+    // Returns the underlying raw file descriptor.
+    pub fn raw_fd(in self: Self) -> i32 {
+        self.fd
+    }
+}
+
+impl FdWriter {
+    // Wraps a raw file descriptor without taking ownership.
+    pub fn from_fd(fd: i32) -> Self {
+        Self.{ fd: fd }
+    }
+
+    // Returns the underlying raw file descriptor.
+    pub fn raw_fd(in self: Self) -> i32 {
+        self.fd
+    }
+}
+
+impl stream.Read for FdReader {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        let want = Slice.len(dst)
+        if want == 0usize {
+            return 0usize
+        }
+        let step = if want < 4096usize { want } else { 4096usize }
+        var tmp = FdScratch.{ ..zeroed }
+        let nr = linux.read(self.fd, Slice.sub(Slice.as_mut(inout tmp.bytes), 0usize, step))
+        if nr < 0i64 {
+            fail stream.io_error_from_linux_errno(i32.trunc(-nr))
+        }
+        let got = usize.trunc(nr)
+        for i in 0usize..got {
+            dst[i] = tmp.bytes[i]
+        }
+        got
+    }
+}
+
+impl stream.Write for FdWriter {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        if Slice.len(src) == 0usize {
+            return 0usize
+        }
+        let nw = linux.write(self.fd, src)
+        if nw < 0i64 {
+            fail stream.io_error_from_linux_errno(i32.trunc(-nw))
+        }
+        usize.trunc(nw)
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {
+        let _ = self.fd
+    }
+}
+
+// Returns a stream.Read handle for standard input (fd 0).
+pub fn stdin() -> FdReader {
+    FdReader.from_fd(STDIN_FD)
+}
+
+// Returns a stream.Write handle for standard output (fd 1).
+pub fn stdout() -> FdWriter {
+    FdWriter.from_fd(STDOUT_FD)
+}
+
+// Returns a stream.Write handle for standard error (fd 2).
+pub fn stderr() -> FdWriter {
+    FdWriter.from_fd(STDERR_FD)
+}
+
+// Writes all bytes of data to fd, retrying EINTR, and returns the byte count written.
+pub fn write_fd_all(fd: i32, data: view [u8]) -> usize fails stream.IoError {
+    let total = Slice.len(data)
+    var written: usize = 0usize
+    loop {
+        if written >= total {
+            return written
+        }
+        let nw = linux.write(fd, Slice.sub(data, written, total))
+        if nw < 0i64 {
+            let code = i32.trunc(-nw)
+            if code == linux.EINTR {
+                continue
+            }
+            fail stream.io_error_from_linux_errno(code)
+        }
+        if nw == 0i64 {
+            fail stream.IoError.WriteZero
+        }
+        written = written + usize.trunc(nw)
+    }
+}
+
+// Writes all bytes of data to standard error (fd 2) via zero-libc syscalls.
+pub fn write_stderr(data: view [u8]) -> usize fails stream.IoError {
+    write_fd_all(STDERR_FD, data)?
+}
+
+// Prints s to standard error (fd 2) without a trailing newline.
+pub fn eprint(s: Str) {
+    let _ = (write_stderr(s) catch |_| 0usize)
+}
+
+// Prints s followed by a newline to standard error (fd 2).
+pub fn eprintln(s: Str) {
+    let _ = (write_stderr(s) catch |_| 0usize)
+    let _ = (write_stderr("\n") catch |_| 0usize)
+}
+
+// Reads one UTF-8 line up to and including '\n' or EOF from fd without over-reading past '\n'.
+pub fn read_fd_line(fd: i32) -> Option[String] needs Alloc fails stream.IoError {
+    var raw = Vec.[u8].new()
+    var one: [u8; 1] = [0u8]
+    loop {
+        let nr = linux.read(fd, Slice.as_mut(inout one))
+        if nr < 0i64 {
+            let code = i32.trunc(-nr)
+            if code == linux.EINTR {
+                continue
+            }
+            fail stream.io_error_from_linux_errno(code)
+        }
+        if nr == 0i64 {
+            break
+        }
+        let b = one[0usize]
+        Vec.push(inout raw, b)
+        if b == '\n' {
+            break
+        }
+    }
+    if Vec.len(raw) == 0usize {
+        return Option.[String].None
+    }
+    let bytes = Vec.as_slice(raw)
+    if !utf8.is_valid_utf8(bytes) {
+        fail stream.IoError.InvalidData
+    }
+    Option.[String].Some(String.from_str(bytes))
+}
+
+// Reads all remaining bytes from fd until EOF.
+pub fn read_fd_all(fd: i32) -> Vec[u8] needs Alloc fails stream.IoError {
+    var r = FdReader.from_fd(fd)
+    var out = Vec.[u8].new()
+    let _ = stream.read_to_end(inout r, inout out)?
+    move out
+}
+
+// Reads one UTF-8 line from standard input (fd 0). Returns None on immediate EOF.
+pub fn read_stdin_line() -> Option[String] needs Alloc fails stream.IoError {
+    read_fd_line(STDIN_FD)?
+}
+
+// Reads all remaining bytes from standard input (fd 0) until EOF.
+pub fn read_stdin_all() -> Vec[u8] needs Alloc fails stream.IoError {
+    read_fd_all(STDIN_FD)?
+}
+
+test "std io fd FdReader FdWriter write_fd_all read_fd_line and read_fd_all over a pipe" {
+    eprint("")
+    let (rc, rfd, wfd) = linux.pipe2(linux.O_CLOEXEC)
+    assert(rc == 0)
+
+    let wrote = write_fd_all(wfd, "first line\nsecond line") catch |_| 0usize
+    assert(wrote == 22usize)
+    var fw = FdWriter.from_fd(wfd)
+    let _ = (stream.write_str(inout fw, "\nthird") catch |_| assert(false))
+    assert(linux.close(wfd) == 0)
+
+    let l1 = read_fd_line(rfd) catch |_| Option.[String].None
+    match move l1 {
+        .Some(s) => assert(String.as_str(s) == "first line\n"),
+        .None => assert(false),
+    }
+
+    let l2 = read_fd_line(rfd) catch |_| Option.[String].None
+    match move l2 {
+        .Some(s) => assert(String.as_str(s) == "second line\n"),
+        .None => assert(false),
+    }
+
+    let rest = read_fd_all(rfd) catch |_| Vec.[u8].new()
+    assert(Vec.as_slice(rest) == "third")
+
+    let eof = read_fd_line(rfd) catch |_| Option.[String].Some(String.new())
+    match move eof {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    assert(linux.close(rfd) == 0)
+}

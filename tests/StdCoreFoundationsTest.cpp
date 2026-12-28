@@ -51,6 +51,10 @@ TEST(StdCoreFoundationsTest, NewStdModulesPassStriaTest)
     const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
 
     const char* portableModules[] = {
+        "strconv.stria",
+        "traits.stria",
+        "io/stream.stria",
+        "fmt.stria",
         "hash/fnv.stria",
         "hash/wyhash.stria",
         "hash/crc32.stria",
@@ -97,7 +101,12 @@ TEST(StdCoreFoundationsTest, NewStdModulesPassStriaTest)
     }
 
 #if defined(__linux__) && defined(__x86_64__)
-    const char* linuxModules[] = {"os/linux.stria"};
+    const char* linuxModules[] = {
+        "os/linux.stria",
+        "io/fd.stria",
+        "io/buf_reader.stria",
+        "io/buf_writer.stria",
+    };
     for (const char* mod : linuxModules) {
         SCOPED_TRACE(mod);
         std::string stem(mod);
@@ -393,6 +402,13 @@ TEST(StdCoreFoundationsTest, SelfHostGen2TypechecksAllNewStdModules)
 
     const char* modules[] = {
         "os/linux.stria",
+        "strconv.stria",
+        "traits.stria",
+        "io/stream.stria",
+        "io/fd.stria",
+        "io/buf_reader.stria",
+        "io/buf_writer.stria",
+        "fmt.stria",
         "hash/fnv.stria",
         "hash/wyhash.stria",
         "hash/crc32.stria",
@@ -629,6 +645,293 @@ fn main() needs Alloc {
                                        << nativeBuild.stdoutText << "\nstderr:\n"
                                        << nativeBuild.stderrText;
     verifyTwoRunsDiffer(nativeBin, "selfhost-native-x86_64");
+}
+#endif
+
+TEST(StdCoreFoundationsTest, CoreTraitsStreamsAndFormattingDualCompilerParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_std_io_traits_fmt");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "iotraitsfmt"
+version = "0.1.0"
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", R"(
+module main
+
+import std/fmt as fmt
+import std/hash/fnv as fnv
+import std/io/stream as stream
+import std/mem as mem
+import std/strconv as strconv
+import std/traits as traits
+
+@flat
+struct SmallBuf8 {
+    bytes: [u8; 8],
+}
+
+struct ZeroWriter {
+    dummy: u8,
+}
+
+impl stream.Write for ZeroWriter {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        let _ = self.dummy
+        let _ = Slice.len(src)
+        0usize
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {
+        let _ = self.dummy
+    }
+}
+
+fn assert_str_eq(s: String, expected: Str) {
+    assert(String.as_str(s) == expected)
+}
+
+fn check_all() needs Alloc {
+    // Protocol traits: Default, Clone, Display, Debug, Hasher.
+    assert(traits.default_of.[i32]() == 0)
+    let orig = String.from_str("stria")
+    let dup = traits.clone_of(in orig)
+    assert(String.as_str(orig) == "stria")
+    assert(String.as_str(dup) == "stria")
+    assert_str_eq(traits.to_display_string(0.25), "0.25")
+    let ab = String.from_str("a\nb")
+    assert_str_eq(traits.to_debug_string(in ab), "\"a\\nb\"")
+
+    var h = fnv.Fnv1aHasher.default()
+    fnv.Fnv1aHasher.write_bytes(inout h, "foo")
+    fnv.Fnv1aHasher.write_bytes(inout h, "bar")
+    assert(fnv.Fnv1aHasher.finish(in h) == fnv.hash_bytes("foobar"))
+
+    // Generic streams: Cursor, Take, Chain, BufStreamReader, BufStreamWriter, Sink, Empty.
+    var empty_r = stream.Empty.default()
+    var eb = SmallBuf8.{ ..zeroed }
+    var edst = Slice.as_mut(inout eb.bytes)
+    assert((stream.Empty.read(inout empty_r, inout edst) catch |_| 99usize) == 0usize)
+
+    let c1 = stream.Cursor.from_str("hello ")
+    let c2 = stream.Cursor.from_str("world!\nline2")
+    let t1 = stream.Take.[stream.Cursor].new(move c1, 6u64)
+    let ch = stream.Chain.[stream.Take[stream.Cursor], stream.Cursor].new(move t1, move c2)
+    var br = stream.BufStreamReader.[stream.Chain[stream.Take[stream.Cursor], stream.Cursor]].with_capacity(move ch, 4usize)
+
+    var line1 = String.new()
+    let n1 = stream.read_line(inout br, inout line1) catch |_| 0usize
+    assert((n1 == 13usize) and (String.as_str(line1) == "hello world!\n"))
+
+    var bw = stream.BufStreamWriter.[stream.Cursor].with_capacity(stream.Cursor.new(), 3usize)
+    let copied = stream.copy(inout br, inout bw) catch |_| 0u64
+    assert(copied == 5u64)
+    let out_cur = stream.BufStreamWriter.[stream.Cursor].into_inner(move bw) catch |_| stream.Cursor.new()
+    assert(stream.Cursor.as_str(in out_cur) == "line2")
+
+    var sink = stream.Sink.default()
+    var seek_cur = stream.Cursor.from_str("0123456789")
+    let pos = stream.Cursor.seek(inout seek_cur, stream.SeekFrom.End(-4i64)) catch |_| 0u64
+    assert(pos == 6u64)
+    let discarded = stream.copy(inout seek_cur, inout sink) catch |_| 0u64
+    assert((discarded == 4u64) and (stream.Sink.bytes_written(in sink) == 4u64))
+
+    // Stream error paths: UnexpectedEof, WriteZero, invalid seek, invalid UTF-8 read_to_string.
+    var short_cur = stream.Cursor.from_str("ab")
+    var dst8 = Slice.as_mut(inout eb.bytes)
+    var saw_eof = false
+    let _ = (stream.read_exact(inout short_cur, inout dst8) catch |e| {
+        saw_eof = stream.IoError.eq(e, stream.IoError.UnexpectedEof)
+    })
+    assert(saw_eof)
+
+    var zw = ZeroWriter.{ dummy: 0u8 }
+    var saw_wz = false
+    let _ = (stream.write_all(inout zw, "x") catch |e| {
+        saw_wz = stream.IoError.eq(e, stream.IoError.WriteZero)
+    })
+    assert(saw_wz)
+
+    var saw_bad_seek = false
+    let _ = (stream.Cursor.seek(inout short_cur, stream.SeekFrom.Current(-50i64)) catch |e| {
+        saw_bad_seek = stream.IoError.eq(e, stream.IoError.InvalidInput)
+        0u64
+    })
+    assert(saw_bad_seek)
+
+    var bad_utf8 = Vec.[u8].new()
+    Vec.push(inout bad_utf8, 0xFFu8)
+    Vec.push(inout bad_utf8, 0xFEu8)
+    var bad_cur = stream.Cursor.from_vec(move bad_utf8)
+    var bad_str = String.new()
+    var saw_bad_utf8 = false
+    let _ = (stream.read_to_string(inout bad_cur, inout bad_str) catch |e| {
+        saw_bad_utf8 = stream.IoError.eq(e, stream.IoError.InvalidData)
+        0usize
+    })
+    assert(saw_bad_utf8)
+
+    // Rich formatting, radix parsing + overflow, extreme floats, and negative zero-pad.
+    assert_str_eq(fmt.format_hex_lower(0xCAFEu64, 10usize, true, true), "0x0000cafe")
+    assert_str_eq(fmt.format_bin(10u64, 8usize, true, true), "0b001010")
+    assert((fmt.parse_i64_radix("-8000000000000000", 16u32) catch |_| 0i64) == -9223372036854775808i64)
+    let i_ovf = fmt.parse_i64_radix("8000000000000000", 16u32) catch |e| match e {
+        .Overflow => -7i64,
+        _ => 0i64,
+    }
+    assert(i_ovf == -7i64)
+    let u_ovf = fmt.parse_u64_radix("10000000000000000", 16u32) catch |e| match e {
+        .Overflow => 9u64,
+        _ => 0u64,
+    }
+    assert(u_ovf == 9u64)
+
+    let neg_zero = bitcast.[f64](0x8000000000000000u64)
+    let pos_inf = bitcast.[f64](0x7FF0000000000000u64)
+    let neg_inf = bitcast.[f64](0xFFF0000000000000u64)
+    let quiet_nan = bitcast.[f64](0x7FF8000000000000u64)
+    assert_str_eq(strconv.format_f64_general(0.1), "0.1")
+    assert_str_eq(strconv.format_f64_general(bitcast.[f64](1u64)), "5e-324")
+    assert_str_eq(strconv.format_f64_general(bitcast.[f64](0x7FEFFFFFFFFFFFFFu64)), "1.7976931348623157e+308")
+    assert_str_eq(strconv.format_f64_general(neg_zero), "-0")
+    assert_str_eq(strconv.format_f64_general(pos_inf), "inf")
+    assert_str_eq(strconv.format_f64_general(neg_inf), "-inf")
+    assert_str_eq(strconv.format_f64_general(quiet_nan), "NaN")
+    assert_str_eq(fmt.format_f64_fixed(2.5, 0u32), "2")
+    assert_str_eq(fmt.format_f64_fixed(9.999, 2u32), "10.00")
+    assert_str_eq(fmt.format_f64_exp(1234.5, 2u32, false), "1.23e+03")
+    assert_str_eq(fmt.format_f32_fixed(1.25f32, 2u32), "1.25")
+
+    match fmt.format_spec("05d") {
+        .Some(sp) => assert_str_eq(fmt.format_i64_spec(-5i64, in sp), "-0005"),
+        .None => assert(false),
+    }
+
+    var out_w = stream.Cursor.new()
+    match fmt.format_spec("#08x") {
+        .Some(sp) => {
+            let _ = (fmt.fmt_write_u64_spec(inout out_w, 0x2Au64, in sp) catch |_| assert(false))
+        }
+        .None => assert(false),
+    }
+    let _ = (fmt.fmt_write_str(inout out_w, ":") catch |_| assert(false))
+    let _ = (fmt.fmt_write_f64(inout out_w, 3.141592653589793) catch |_| assert(false))
+    assert(stream.Cursor.as_str(in out_w) == "0x00002a:3.141592653589793")
+
+    let args: [Str; 2] = ["ok", "7"]
+    let rendered = fmt.format_with("{0:*^6}:{1:0>3}", Slice.as_view(args)) catch |_| String.new()
+    assert(String.as_str(rendered) == "**ok**:007")
+}
+
+fn main() -> i32 needs Alloc {
+    var ta = mem.TestingAllocator.new()
+    with Alloc = ta {
+        check_all()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    io.println("io-traits-fmt-ok")
+    0
+}
+)"));
+
+    // 1. Bootstrap C11 backend under strict -Wall -Wextra -Wpedantic -Werror.
+    const auto bootCPath = guard.path() / "iotraitsfmt_boot.c";
+    const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", bootCPath.string()});
+    ASSERT_EQ(bootEmit.exitCode, 0) << "stdout:\n" << bootEmit.stdoutText << "\nstderr:\n" << bootEmit.stderrText;
+    compileAndRunStrictC11(bootCPath, guard.path(), "io-traits-fmt-ok\n", "iotraitsfmt_boot");
+
+#if defined(__linux__) && defined(__x86_64__)
+    // 2. Self-hosted C11 backend under strict -Wall -Wextra -Wpedantic -Werror.
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto selfCPath = guard.path() / "iotraitsfmt_self.c";
+    const ProcResult selfEmit =
+        runCommand({selfHost->native.string(), "emit-c", guard.path().string(), "-o", selfCPath.string()});
+    ASSERT_EQ(selfEmit.exitCode, 0) << "stdout:\n" << selfEmit.stdoutText << "\nstderr:\n" << selfEmit.stderrText;
+    compileAndRunStrictC11(selfCPath, guard.path(), "io-traits-fmt-ok\n", "iotraitsfmt_self");
+
+    // 3. Self-hosted native x86-64 ELF64 backend with PATH="".
+    const auto nativeBin = guard.path() / "iotraitsfmt_native";
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult nativeBuild = runCommand({
+            selfHost->native.string(),
+            "build",
+            guard.path().string(),
+            "--backend=native",
+            "-o",
+            nativeBin.string(),
+        });
+        ASSERT_EQ(nativeBuild.exitCode, 0) << "stdout:\n"
+                                           << nativeBuild.stdoutText << "\nstderr:\n"
+                                           << nativeBuild.stderrText;
+    }
+    const ProcResult nativeRun = runCommand({nativeBin.string()});
+    EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stderrText;
+    EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
+    EXPECT_EQ(nativeRun.stdoutText, "io-traits-fmt-ok\n");
+#endif
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+TEST(StdCoreFoundationsTest, LogAndFdDefaultNativeBuildNeedsNoFfiUnderEmptyPath)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_log_fd_no_ffi");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "logfdnofii"
+version = "0.1.0"
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", R"(
+module main
+
+import std/io/fd as io_fd
+import std/log as log
+
+fn main() -> i32 needs Alloc {
+    var logger = log.Logger.new(log.Level.Info)
+    log.Logger.info(inout logger, "probe", "stderr-from-log")
+    io_fd.eprintln("stderr-from-fd")
+    io.println("stdout-ok")
+    0
+}
+)"));
+
+    // Default `stria build` (no --backend=native) under PATH="" proves std/log + std/io/fd keep program_uses_ffi()
+    // false.
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto outBin = guard.path() / "log_fd_native";
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult buildRes = runCommand({
+            selfHost->native.string(),
+            "build",
+            guard.path().string(),
+            "-o",
+            outBin.string(),
+        });
+        ASSERT_EQ(buildRes.exitCode, 0) << "stdout:\n" << buildRes.stdoutText << "\nstderr:\n" << buildRes.stderrText;
+    }
+    const ProcResult runRes = runCommand({outBin.string()});
+    EXPECT_EQ(runRes.exitCode, 0) << runRes.stderrText;
+    EXPECT_EQ(runRes.stdoutText, "stdout-ok\n");
+    EXPECT_NE(runRes.stderrText.find("[INFO] probe: stderr-from-log\n"), std::string::npos) << runRes.stderrText;
+    EXPECT_NE(runRes.stderrText.find("stderr-from-fd\n"), std::string::npos) << runRes.stderrText;
 }
 #endif
 

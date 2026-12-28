@@ -3,10 +3,119 @@
 
 module std/fmt
 
+import std/io/stream as stream
+import std/mem as mem
+import std/strconv as strconv
+import std/traits as traits
+
 pub enum ParseError {
     Empty,
     InvalidDigit,
     Overflow,
+}
+
+// Alignment direction for padded formatting.
+pub enum FormatAlign {
+    Default,
+    Left,
+    Right,
+    Center,
+}
+
+// Output representation kind in a FormatSpec.
+pub enum FormatKind {
+    Decimal,
+    LowerHex,
+    UpperHex,
+    Binary,
+    Octal,
+    Fixed,
+    ExpLower,
+    ExpUpper,
+    General,
+}
+
+// Parsed formatting specification for aligned, padded, radix, and floating-point output.
+@flat
+pub struct FormatSpec {
+    fill: u8,
+    align: FormatAlign,
+    sign_plus: bool,
+    alternate: bool,
+    zero_pad: bool,
+    has_width: bool,
+    width: usize,
+    has_precision: bool,
+    precision: u32,
+    kind: FormatKind,
+}
+
+// Error returned when parsing or evaluating a format_with template fails.
+pub enum FormatError {
+    UnmatchedBrace,
+    InvalidSpec,
+    MissingArg,
+}
+
+impl traits.Eq for FormatAlign {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Default => match b { .Default => true, _ => false },
+            .Left => match b { .Left => true, _ => false },
+            .Right => match b { .Right => true, _ => false },
+            .Center => match b { .Center => true, _ => false },
+        }
+    }
+}
+
+impl traits.Eq for FormatKind {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Decimal => match b { .Decimal => true, _ => false },
+            .LowerHex => match b { .LowerHex => true, _ => false },
+            .UpperHex => match b { .UpperHex => true, _ => false },
+            .Binary => match b { .Binary => true, _ => false },
+            .Octal => match b { .Octal => true, _ => false },
+            .Fixed => match b { .Fixed => true, _ => false },
+            .ExpLower => match b { .ExpLower => true, _ => false },
+            .ExpUpper => match b { .ExpUpper => true, _ => false },
+            .General => match b { .General => true, _ => false },
+        }
+    }
+}
+
+impl traits.Eq for FormatError {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .UnmatchedBrace => match b { .UnmatchedBrace => true, _ => false },
+            .InvalidSpec => match b { .InvalidSpec => true, _ => false },
+            .MissingArg => match b { .MissingArg => true, _ => false },
+        }
+    }
+}
+
+impl FormatSpec {
+    // Returns the default unpadded decimal FormatSpec.
+    pub fn default() -> Self {
+        Self.{
+            fill: ' ',
+            align: FormatAlign.Default,
+            sign_plus: false,
+            alternate: false,
+            zero_pad: false,
+            has_width: false,
+            width: 0usize,
+            has_precision: false,
+            precision: 0u32,
+            kind: FormatKind.Decimal,
+        }
+    }
+}
+
+impl traits.Default for FormatSpec {
+    fn default() -> Self {
+        FormatSpec.default()
+    }
 }
 
 struct ScratchDigits {
@@ -163,6 +272,622 @@ pub fn parse_i64(s: view [u8]) -> i64 fails ParseError {
     i64.from(mag)
 }
 
+// ---- FormatSpec parser and rich formatters ----
+
+@flat
+struct PadChunk64 {
+    bytes: [u8; 64],
+}
+
+fn push_repeat_fill(inout out: String, fill: u8, count: usize) needs Alloc {
+    if count == 0usize {
+        return
+    }
+    var chunk = PadChunk64.{ ..zeroed }
+    let init_n = if count < 64usize { count } else { 64usize }
+    for i in 0usize..init_n {
+        chunk.bytes[i] = fill
+    }
+    var rem = count
+    loop {
+        if rem == 0usize {
+            break
+        }
+        let step = if rem < 64usize { rem } else { 64usize }
+        String.push_str(inout out, Slice.sub(Slice.as_view(chunk.bytes), 0usize, step))
+        rem = rem - step
+    }
+}
+
+fn is_align_char(ch: u8) -> bool {
+    (ch == '<') or (ch == '>') or (ch == '^')
+}
+
+fn parse_align_char(ch: u8) -> FormatAlign {
+    if ch == '<' {
+        return FormatAlign.Left
+    }
+    if ch == '>' {
+        return FormatAlign.Right
+    }
+    FormatAlign.Center
+}
+
+// Parses a format specifier string of the form "[[fill]align][+][#][0][width][.precision][type]".
+// Floating-point formatters clamp parsed precision values to 0..=17 fractional digits.
+pub fn format_spec(spec_str: Str) -> Option[FormatSpec] {
+    var spec = FormatSpec.default()
+    let n = Slice.len(spec_str)
+    var i: usize = 0usize
+
+    if ((i + 1usize) < n) and is_align_char(spec_str[i + 1usize]) {
+        spec.fill = spec_str[i]
+        spec.align = parse_align_char(spec_str[i + 1usize])
+        i = i + 2usize
+    } else if (i < n) and is_align_char(spec_str[i]) {
+        spec.fill = ' '
+        spec.align = parse_align_char(spec_str[i])
+        i = i + 1usize
+    }
+
+    if (i < n) and (spec_str[i] == '+') {
+        spec.sign_plus = true
+        i = i + 1usize
+    }
+    if (i < n) and (spec_str[i] == '#') {
+        spec.alternate = true
+        i = i + 1usize
+    }
+    if (i < n) and (spec_str[i] == '0') {
+        spec.zero_pad = true
+        i = i + 1usize
+    }
+
+    if (i < n) and (spec_str[i] >= '0') and (spec_str[i] <= '9') {
+        let start = i
+        loop {
+            if (i >= n) or (spec_str[i] < '0') or (spec_str[i] > '9') {
+                break
+            }
+            i = i + 1usize
+        }
+        let w = parse_u64(Slice.sub(spec_str, start, i)) catch |_| {
+            return Option.[FormatSpec].None
+        }
+        if w > u64.from(~0usize) {
+            return Option.[FormatSpec].None
+        }
+        spec.has_width = true
+        spec.width = usize.trunc(w)
+    }
+
+    if (i < n) and (spec_str[i] == '.') {
+        i = i + 1usize
+        let start = i
+        loop {
+            if (i >= n) or (spec_str[i] < '0') or (spec_str[i] > '9') {
+                break
+            }
+            i = i + 1usize
+        }
+        if i == start {
+            return Option.[FormatSpec].None
+        }
+        let p = parse_u64(Slice.sub(spec_str, start, i)) catch |_| {
+            return Option.[FormatSpec].None
+        }
+        if p > 4294967295u64 {
+            return Option.[FormatSpec].None
+        }
+        spec.has_precision = true
+        spec.precision = u32.trunc(p)
+    }
+
+    if i < n {
+        let ch = spec_str[i]
+        if ch == 'd' {
+            spec.kind = FormatKind.Decimal
+        } else if ch == 'x' {
+            spec.kind = FormatKind.LowerHex
+        } else if ch == 'X' {
+            spec.kind = FormatKind.UpperHex
+        } else if ch == 'b' {
+            spec.kind = FormatKind.Binary
+        } else if ch == 'o' {
+            spec.kind = FormatKind.Octal
+        } else if ch == 'f' {
+            spec.kind = FormatKind.Fixed
+        } else if ch == 'e' {
+            spec.kind = FormatKind.ExpLower
+        } else if ch == 'E' {
+            spec.kind = FormatKind.ExpUpper
+        } else if ch == 'g' {
+            spec.kind = FormatKind.General
+        } else {
+            return Option.[FormatSpec].None
+        }
+        i = i + 1usize
+    }
+
+    if i != n {
+        return Option.[FormatSpec].None
+    }
+    Option.[FormatSpec].Some(spec)
+}
+
+fn append_aligned_parts(
+    inout out: String,
+    prefix: Str,
+    body: Str,
+    in spec: FormatSpec,
+    default_right: bool,
+    allow_zero_pad: bool,
+) needs Alloc {
+    let content_len = Slice.len(prefix) + Slice.len(body)
+    if (!spec.has_width) or (content_len >= spec.width) {
+        String.push_str(inout out, prefix)
+        String.push_str(inout out, body)
+        return
+    }
+    let pad = spec.width - content_len
+    let is_default_align = FormatAlign.eq(spec.align, FormatAlign.Default)
+    if spec.zero_pad and allow_zero_pad and is_default_align {
+        String.push_str(inout out, prefix)
+        push_repeat_fill(inout out, '0', pad)
+        String.push_str(inout out, body)
+        return
+    }
+    let effective = if is_default_align {
+        if default_right { FormatAlign.Right } else { FormatAlign.Left }
+    } else {
+        spec.align
+    }
+    match effective {
+        .Left => {
+            String.push_str(inout out, prefix)
+            String.push_str(inout out, body)
+            push_repeat_fill(inout out, spec.fill, pad)
+        }
+        .Right => {
+            push_repeat_fill(inout out, spec.fill, pad)
+            String.push_str(inout out, prefix)
+            String.push_str(inout out, body)
+        }
+        .Center => {
+            let left_pad = pad / 2usize
+            let right_pad = pad - left_pad
+            push_repeat_fill(inout out, spec.fill, left_pad)
+            String.push_str(inout out, prefix)
+            String.push_str(inout out, body)
+            push_repeat_fill(inout out, spec.fill, right_pad)
+        }
+        .Default => {
+            String.push_str(inout out, prefix)
+            String.push_str(inout out, body)
+        }
+    }
+}
+
+fn format_mag_with_spec(neg: bool, mag: u64, in spec: FormatSpec) -> String needs Alloc {
+    var radix: u32 = 10u32
+    var upper = false
+    var alt_prefix: Str = ""
+    match spec.kind {
+        .LowerHex => {
+            radix = 16u32
+            if spec.alternate {
+                alt_prefix = "0x"
+            }
+        }
+        .UpperHex => {
+            radix = 16u32
+            upper = true
+            if spec.alternate {
+                alt_prefix = "0X"
+            }
+        }
+        .Binary => {
+            radix = 2u32
+            if spec.alternate {
+                alt_prefix = "0b"
+            }
+        }
+        .Octal => {
+            radix = 8u32
+            if spec.alternate {
+                alt_prefix = "0o"
+            }
+        }
+        _ => {
+            radix = 10u32
+        }
+    }
+
+    var prefix = String.new()
+    if neg {
+        String.push_str(inout prefix, "-")
+    } else if spec.sign_plus {
+        String.push_str(inout prefix, "+")
+    }
+    String.push_str(inout prefix, alt_prefix)
+
+    var digits = String.new()
+    strconv.append_u64_radix(inout digits, mag, radix, upper)
+
+    var out = String.new()
+    append_aligned_parts(inout out, String.as_str(prefix), String.as_str(digits), in spec, true, true)
+    out
+}
+
+// Formats an unsigned 64-bit integer in lowercase base radix (2..=36).
+pub fn format_u64_radix(n: u64, radix: u32) -> String needs Alloc {
+    strconv.format_u64_radix(n, radix)
+}
+
+// Formats an unsigned 64-bit integer in uppercase base radix (2..=36).
+pub fn format_u64_radix_upper(n: u64, radix: u32) -> String needs Alloc {
+    strconv.format_u64_radix_upper(n, radix)
+}
+
+// Formats a signed 64-bit integer in lowercase base radix (2..=36).
+pub fn format_i64_radix(n: i64, radix: u32) -> String needs Alloc {
+    strconv.format_i64_radix(n, radix)
+}
+
+// Formats a signed 64-bit integer in uppercase base radix (2..=36).
+pub fn format_i64_radix_upper(n: i64, radix: u32) -> String needs Alloc {
+    strconv.format_i64_radix_upper(n, radix)
+}
+
+// Formats a signed 64-bit integer according to spec.
+pub fn format_i64_spec(n: i64, in spec: FormatSpec) -> String needs Alloc {
+    if n < 0i64 {
+        let mag: u64 = 0u64 -% u64.trunc(n)
+        return format_mag_with_spec(true, mag, in spec)
+    }
+    format_mag_with_spec(false, u64.from(n), in spec)
+}
+
+// Formats an unsigned 64-bit integer according to spec.
+pub fn format_u64_spec(n: u64, in spec: FormatSpec) -> String needs Alloc {
+    format_mag_with_spec(false, n, in spec)
+}
+
+// Formats n as lowercase hexadecimal with minimum total width, optional zero padding, and optional "0x" prefix.
+pub fn format_hex_lower(n: u64, width: usize, zero_pad: bool, alternate: bool) -> String needs Alloc {
+    var spec = FormatSpec.default()
+    spec.kind = FormatKind.LowerHex
+    spec.has_width = width > 0usize
+    spec.width = width
+    spec.zero_pad = zero_pad
+    spec.alternate = alternate
+    format_u64_spec(n, in spec)
+}
+
+// Formats n as uppercase hexadecimal with minimum total width, optional zero padding, and optional "0X" prefix.
+pub fn format_hex_upper(n: u64, width: usize, zero_pad: bool, alternate: bool) -> String needs Alloc {
+    var spec = FormatSpec.default()
+    spec.kind = FormatKind.UpperHex
+    spec.has_width = width > 0usize
+    spec.width = width
+    spec.zero_pad = zero_pad
+    spec.alternate = alternate
+    format_u64_spec(n, in spec)
+}
+
+// Formats n as binary with minimum total width, optional zero padding, and optional "0b" prefix.
+pub fn format_bin(n: u64, width: usize, zero_pad: bool, alternate: bool) -> String needs Alloc {
+    var spec = FormatSpec.default()
+    spec.kind = FormatKind.Binary
+    spec.has_width = width > 0usize
+    spec.width = width
+    spec.zero_pad = zero_pad
+    spec.alternate = alternate
+    format_u64_spec(n, in spec)
+}
+
+// Formats n as octal with minimum total width, optional zero padding, and optional "0o" prefix.
+pub fn format_oct(n: u64, width: usize, zero_pad: bool, alternate: bool) -> String needs Alloc {
+    var spec = FormatSpec.default()
+    spec.kind = FormatKind.Octal
+    spec.has_width = width > 0usize
+    spec.width = width
+    spec.zero_pad = zero_pad
+    spec.alternate = alternate
+    format_u64_spec(n, in spec)
+}
+
+// Parses an unsigned 64-bit integer in base radix (2..=36) with exact overflow checking.
+pub fn parse_u64_radix(s: Str, radix: u32) -> u64 fails strconv.RadixParseError {
+    strconv.parse_u64_radix(s, radix)?
+}
+
+// Parses a signed 64-bit integer in base radix (2..=36) with optional sign and exact overflow checking.
+pub fn parse_i64_radix(s: Str, radix: u32) -> i64 fails strconv.RadixParseError {
+    strconv.parse_i64_radix(s, radix)?
+}
+
+// Parses an unsigned 32-bit integer in base radix (2..=36) with exact overflow checking.
+pub fn parse_u32_radix(s: Str, radix: u32) -> u32 fails strconv.RadixParseError {
+    strconv.parse_u32_radix(s, radix)?
+}
+
+// Parses a signed 32-bit integer in base radix (2..=36) with optional sign and exact overflow checking.
+pub fn parse_i32_radix(s: Str, radix: u32) -> i32 fails strconv.RadixParseError {
+    strconv.parse_i32_radix(s, radix)?
+}
+
+// Formats an f64 in fixed-point notation with precision fractional digits (0..=17).
+pub fn format_f64_fixed(v: f64, precision: u32) -> String needs Alloc {
+    strconv.format_f64_fixed(v, precision)
+}
+
+// Formats an f64 in scientific notation with precision fractional digits (0..=17).
+pub fn format_f64_exp(v: f64, precision: u32, uppercase: bool) -> String needs Alloc {
+    strconv.format_f64_exp(v, precision, uppercase)
+}
+
+// Formats an f64 using its exact shortest round-trip IEEE-754 decimal representation.
+pub fn format_f64_general(v: f64) -> String needs Alloc {
+    strconv.format_f64_general(v)
+}
+
+// Formats an f32 in fixed-point notation with precision fractional digits (0..=17).
+pub fn format_f32_fixed(v: f32, precision: u32) -> String needs Alloc {
+    strconv.format_f32_fixed(v, precision)
+}
+
+// Formats an f32 using its exact shortest round-trip IEEE-754 decimal representation.
+pub fn format_f32_general(v: f32) -> String needs Alloc {
+    strconv.format_f32_general(v)
+}
+
+// Formats an f64 according to spec (width, fill, alignment, sign, precision capped to 0..=17, fixed/exp/general).
+pub fn format_f64_spec(v: f64, in spec: FormatSpec) -> String needs Alloc {
+    let bits = bitcast.[u64](v)
+    let is_neg = (bits >> 63u64) != 0u64
+    let biased_exp = (bits >> 52u64) & 0x7FFu64
+    let frac = bits & 0x000FFFFFFFFFFFFFu64
+    let is_nan = (biased_exp == 0x7FFu64) and (frac != 0u64)
+    let is_inf = (biased_exp == 0x7FFu64) and (frac == 0u64)
+
+    let abs_v = bitcast.[f64](bits & 0x7FFF_FFFF_FFFF_FFFFu64)
+    var prefix: Str = ""
+    if !is_nan {
+        if is_neg {
+            prefix = "-"
+        } else if spec.sign_plus {
+            prefix = "+"
+        }
+    }
+
+    var body = String.new()
+    if is_nan {
+        String.push_str(inout body, "NaN")
+    } else if is_inf {
+        String.push_str(inout body, "inf")
+    } else {
+        let prec = if spec.has_precision { spec.precision } else { 6u32 }
+        match spec.kind {
+            .Fixed => strconv.append_f64_fixed(inout body, abs_v, prec),
+            .ExpLower => strconv.append_f64_exp(inout body, abs_v, prec, false),
+            .ExpUpper => strconv.append_f64_exp(inout body, abs_v, prec, true),
+            .General => strconv.append_f64_general(inout body, abs_v),
+            _ => {
+                if spec.has_precision {
+                    strconv.append_f64_fixed(inout body, abs_v, prec)
+                } else {
+                    strconv.append_f64_general(inout body, abs_v)
+                }
+            }
+        }
+    }
+
+    var out = String.new()
+    let allow_zero = (!is_nan) and (!is_inf)
+    append_aligned_parts(inout out, prefix, String.as_str(body), in spec, true, allow_zero)
+    out
+}
+
+// Appends a decimal unsigned 64-bit integer to out.
+pub fn append_u64(inout out: String, n: u64) needs Alloc {
+    strconv.append_u64_radix(inout out, n, 10u32, false)
+}
+
+// Appends a decimal signed 64-bit integer to out.
+pub fn append_i64(inout out: String, n: i64) needs Alloc {
+    strconv.append_i64_radix(inout out, n, 10u32, false)
+}
+
+// Appends an f64 using its exact shortest round-trip decimal representation to out.
+pub fn append_f64(inout out: String, v: f64) needs Alloc {
+    strconv.append_f64_general(inout out, v)
+}
+
+// Appends text padded and aligned according to spec to out.
+pub fn append_padded(inout out: String, text: Str, in spec: FormatSpec) needs Alloc {
+    append_aligned_parts(inout out, "", text, in spec, false, false)
+}
+
+// Formats any Display value into a new String.
+pub fn format_display[T: traits.Display](in v: T) -> String needs Alloc {
+    traits.to_display_string(in v)
+}
+
+// Formats any Debug value into a new String.
+pub fn format_debug[T: traits.Debug](in v: T) -> String needs Alloc {
+    traits.to_debug_string(in v)
+}
+
+// ---- Generic Write-backed formatting helpers ----
+
+// Writes a UTF-8 string slice to any stream.Write implementation.
+pub fn fmt_write_str[W: stream.Write](inout w: W, s: Str) needs Alloc fails stream.IoError {
+    stream.write_str(inout w, s)?
+}
+
+// Writes text padded and aligned according to spec to any stream.Write implementation.
+pub fn fmt_write_padded[W: stream.Write](inout w: W, text: Str, in spec: FormatSpec) needs Alloc fails stream.IoError {
+    var buf = String.new()
+    append_padded(inout buf, text, in spec)
+    stream.write_str(inout w, String.as_str(buf))?
+}
+
+// Writes a decimal signed 64-bit integer to any stream.Write implementation.
+pub fn fmt_write_i64[W: stream.Write](inout w: W, n: i64) needs Alloc fails stream.IoError {
+    var buf = String.new()
+    append_i64(inout buf, n)
+    stream.write_str(inout w, String.as_str(buf))?
+}
+
+// Writes a decimal unsigned 64-bit integer to any stream.Write implementation.
+pub fn fmt_write_u64[W: stream.Write](inout w: W, n: u64) needs Alloc fails stream.IoError {
+    var buf = String.new()
+    append_u64(inout buf, n)
+    stream.write_str(inout w, String.as_str(buf))?
+}
+
+// Writes an exact shortest f64 representation to any stream.Write implementation.
+pub fn fmt_write_f64[W: stream.Write](inout w: W, v: f64) needs Alloc fails stream.IoError {
+    var buf = String.new()
+    append_f64(inout buf, v)
+    stream.write_str(inout w, String.as_str(buf))?
+}
+
+// Writes a signed 64-bit integer formatted according to spec to any stream.Write implementation.
+pub fn fmt_write_i64_spec[W: stream.Write](
+    inout w: W,
+    n: i64,
+    in spec: FormatSpec,
+) needs Alloc fails stream.IoError {
+    let s = format_i64_spec(n, in spec)
+    stream.write_str(inout w, String.as_str(s))?
+}
+
+// Writes an unsigned 64-bit integer formatted according to spec to any stream.Write implementation.
+pub fn fmt_write_u64_spec[W: stream.Write](
+    inout w: W,
+    n: u64,
+    in spec: FormatSpec,
+) needs Alloc fails stream.IoError {
+    let s = format_u64_spec(n, in spec)
+    stream.write_str(inout w, String.as_str(s))?
+}
+
+// Writes an f64 formatted according to spec to any stream.Write implementation.
+pub fn fmt_write_f64_spec[W: stream.Write](
+    inout w: W,
+    v: f64,
+    in spec: FormatSpec,
+) needs Alloc fails stream.IoError {
+    let s = format_f64_spec(v, in spec)
+    stream.write_str(inout w, String.as_str(s))?
+}
+
+// Writes a Display value to any stream.Write implementation.
+pub fn fmt_write_display[T: traits.Display, W: stream.Write](
+    inout w: W,
+    in v: T,
+) needs Alloc fails stream.IoError {
+    let s = traits.to_display_string(in v)
+    stream.write_str(inout w, String.as_str(s))?
+}
+
+// Writes a Debug value to any stream.Write implementation.
+pub fn fmt_write_debug[T: traits.Debug, W: stream.Write](
+    inout w: W,
+    in v: T,
+) needs Alloc fails stream.IoError {
+    let s = traits.to_debug_string(in v)
+    stream.write_str(inout w, String.as_str(s))?
+}
+
+// Formats a template string with {}, {N}, {:spec}, {N:spec} placeholders and {{ / }} brace escapes.
+pub fn format_with(template: Str, args: view [Str]) -> String needs Alloc fails FormatError {
+    var out = String.with_capacity(Slice.len(template))
+    let n = Slice.len(template)
+    let arg_count = Slice.len(args)
+    var next_arg: usize = 0usize
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        let ch = template[i]
+        if ch == '{' {
+            if ((i + 1usize) < n) and (template[i + 1usize] == '{') {
+                String.push_str(inout out, "{")
+                i = i + 2usize
+                continue
+            }
+            var close = i + 1usize
+            loop {
+                if (close >= n) or (template[close] == '}') {
+                    break
+                }
+                if template[close] == '{' {
+                    fail FormatError.UnmatchedBrace
+                }
+                close = close + 1usize
+            }
+            if close >= n {
+                fail FormatError.UnmatchedBrace
+            }
+            let inner = Slice.sub(template, i + 1usize, close)
+            let inner_len = Slice.len(inner)
+            var colon_idx = inner_len
+            for k in 0usize..inner_len {
+                if inner[k] == ':' {
+                    colon_idx = k
+                    break
+                }
+            }
+            let idx_part = Slice.sub(inner, 0usize, colon_idx)
+            var arg_idx: usize = 0usize
+            if Slice.len(idx_part) == 0usize {
+                arg_idx = next_arg
+                next_arg = next_arg + 1usize
+            } else {
+                let parsed = parse_u64(idx_part) catch |_| fail FormatError.InvalidSpec
+                if parsed >= u64.from(arg_count) {
+                    fail FormatError.MissingArg
+                }
+                arg_idx = usize.trunc(parsed)
+            }
+            if arg_idx >= arg_count {
+                fail FormatError.MissingArg
+            }
+            if colon_idx < inner_len {
+                let spec_part = Slice.sub(inner, colon_idx + 1usize, inner_len)
+                match format_spec(spec_part) {
+                    .Some(sp) => append_padded(inout out, args[arg_idx], in sp),
+                    .None => fail FormatError.InvalidSpec,
+                }
+            } else {
+                String.push_str(inout out, args[arg_idx])
+            }
+            i = close + 1usize
+        } else if ch == '}' {
+            if ((i + 1usize) < n) and (template[i + 1usize] == '}') {
+                String.push_str(inout out, "}")
+                i = i + 2usize
+                continue
+            }
+            fail FormatError.UnmatchedBrace
+        } else {
+            let run_start = i
+            loop {
+                if (i >= n) or (template[i] == '{') or (template[i] == '}') {
+                    break
+                }
+                i = i + 1usize
+            }
+            String.push_str(inout out, Slice.sub(template, run_start, i))
+        }
+    }
+    out
+}
+
 test "format numbers hex and bool" {
     var b = ScratchDigits.{ ..zeroed }
     var s = Slice.as_mut(inout b.data)
@@ -282,4 +1007,119 @@ test "parse u64 and i64 with errors" {
 
     let ineg0 = parse_i64("-0") catch |_| 99i64
     assert(ineg0 == 0i64)
+}
+
+fn assert_fmt_str_eq(s: String, expected: Str) {
+    assert(String.as_str(s) == expected)
+}
+
+test "FormatSpec parsing radix formatting float specifiers and format_with" {
+    match format_spec("#010x") {
+        .Some(sp) => {
+            assert(sp.alternate and sp.zero_pad and sp.has_width and (sp.width == 10usize))
+            assert(FormatKind.eq(sp.kind, FormatKind.LowerHex))
+            assert_fmt_str_eq(format_u64_spec(0x2Au64, in sp), "0x0000002a")
+        }
+        .None => assert(false),
+    }
+
+    match format_spec("*^9d") {
+        .Some(sp) => {
+            assert((sp.fill == '*') and FormatAlign.eq(sp.align, FormatAlign.Center))
+            assert_fmt_str_eq(format_i64_spec(-42i64, in sp), "***-42***")
+        }
+        .None => assert(false),
+    }
+
+    match format_spec("05d") {
+        .Some(sp) => {
+            assert_fmt_str_eq(format_i64_spec(-5i64, in sp), "-0005")
+        }
+        .None => assert(false),
+    }
+
+    match format_spec("+05d") {
+        .Some(sp) => {
+            assert_fmt_str_eq(format_i64_spec(5i64, in sp), "+0005")
+        }
+        .None => assert(false),
+    }
+
+    match format_spec("+08.2f") {
+        .Some(sp) => {
+            assert_fmt_str_eq(format_f64_spec(3.5, in sp), "+0003.50")
+            assert_fmt_str_eq(format_f64_spec(-3.5, in sp), "-0003.50")
+            let nan_v = bitcast.[f64](0x7FF8000000000000u64)
+            let inf_v = bitcast.[f64](0x7FF0000000000000u64)
+            assert_fmt_str_eq(format_f64_spec(nan_v, in sp), "     NaN")
+            assert_fmt_str_eq(format_f64_spec(inf_v, in sp), "    +inf")
+        }
+        .None => assert(false),
+    }
+
+    match format_spec("bad?spec") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    assert_fmt_str_eq(format_hex_lower(0xCAFEu64, 10usize, true, true), "0x0000cafe")
+    assert_fmt_str_eq(format_hex_upper(0xCAFEu64, 8usize, true, true), "0X00CAFE")
+    assert_fmt_str_eq(format_bin(10u64, 8usize, true, true), "0b001010")
+    assert_fmt_str_eq(format_oct(63u64, 6usize, true, true), "0o0077")
+
+    let args: [Str; 2] = ["alpha", "42"]
+    let rendered = format_with("{{ {0:<7} | {1:*>5} | {} }}", Slice.as_view(args)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(rendered) == "{ alpha   | ***42 | alpha }")
+
+    var saw_unmatched = false
+    let _ = (format_with("bad {", Slice.as_view(args)) catch |e| {
+        saw_unmatched = FormatError.eq(e, FormatError.UnmatchedBrace)
+        String.new()
+    })
+    assert(saw_unmatched)
+
+    var saw_missing = false
+    let _ = (format_with("{5}", Slice.as_view(args)) catch |e| {
+        saw_missing = FormatError.eq(e, FormatError.MissingArg)
+        String.new()
+    })
+    assert(saw_missing)
+}
+
+test "fmt_write stream helpers and formatters are leak-free under TestingAllocator" {
+    var ta = mem.TestingAllocator.new()
+    with Alloc = ta {
+        var cur = stream.Cursor.new()
+        let hi_s = String.from_str("hi")
+        let _ = (fmt_write_str(inout cur, "n=") catch |_| assert(false))
+        let _ = (fmt_write_i64(inout cur, -123i64) catch |_| assert(false))
+        let _ = (fmt_write_str(inout cur, " u=") catch |_| assert(false))
+        let _ = (fmt_write_u64(inout cur, 456u64) catch |_| assert(false))
+        let _ = (fmt_write_str(inout cur, " f=") catch |_| assert(false))
+        let _ = (fmt_write_f64(inout cur, 0.25) catch |_| assert(false))
+        let _ = (fmt_write_str(inout cur, " d=") catch |_| assert(false))
+        let _ = (fmt_write_debug(inout cur, in hi_s) catch |_| assert(false))
+        match format_spec(".>6") {
+            .Some(sp) => {
+                let _ = (fmt_write_str(inout cur, " p=") catch |_| assert(false))
+                let _ = (fmt_write_padded(inout cur, "ok", in sp) catch |_| assert(false))
+            }
+            .None => assert(false),
+        }
+        assert(stream.Cursor.as_str(in cur) == "n=-123 u=456 f=0.25 d=\"hi\" p=....ok")
+
+        let disp = format_display(98765u64)
+        assert(String.as_str(disp) == "98765")
+        let ab = String.from_str("a\nb")
+        let dbg = format_debug(in ab)
+        assert(String.as_str(dbg) == "\"a\\nb\"")
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
 }

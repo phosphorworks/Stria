@@ -5,6 +5,7 @@ module std/io/buf_writer
 
 // Targets Linux x86-64 via std/os/linux.
 
+import std/io/stream as stream
 import std/os/linux as linux
 
 const DEFAULT_BUF_CAP: usize = 8192usize
@@ -29,7 +30,11 @@ fn write_all_raw(fd: i32, data: view [u8]) -> (usize, i32) {
         }
         let nw = linux.write(fd, Slice.sub(data, written, total))
         if nw < 0i64 {
-            return (written, i32.trunc(-nw))
+            let code = i32.trunc(-nw)
+            if code == linux.EINTR {
+                continue
+            }
+            return (written, code)
         }
         if nw == 0i64 {
             return (written, linux.EIO)
@@ -57,6 +62,11 @@ impl BufWriter {
     // Returns the number of bytes currently buffered without flushing.
     pub fn buffered(in w: BufWriter) -> usize {
         Vec.len(w.buf)
+    }
+
+    // Returns the internal buffer capacity of w in bytes.
+    pub fn capacity(in w: BufWriter) -> usize {
+        w.capacity
     }
 
     // Flushes all buffered bytes to the underlying file descriptor.
@@ -108,6 +118,67 @@ impl BufWriter {
     pub fn write_str(inout w: BufWriter, s: Str) -> usize needs Alloc fails i32 {
         BufWriter.write(inout w, s)?
     }
+
+    // Writes all bytes of data to the buffered writer, retrying EINTR.
+    pub fn write_all(inout w: BufWriter, data: view [u8]) needs Alloc fails i32 {
+        let total = Slice.len(data)
+        var written: usize = 0usize
+        loop {
+            if written >= total {
+                return
+            }
+            var interrupted = false
+            let nw = BufWriter.write(inout w, Slice.sub(data, written, total)) catch |code| {
+                if code == linux.EINTR {
+                    interrupted = true
+                    0usize
+                } else {
+                    fail code
+                }
+            }
+            if interrupted {
+                continue
+            }
+            if nw == 0usize {
+                fail linux.EIO
+            }
+            written = written + nw
+        }
+    }
+
+    // Writes a single byte to the buffered writer.
+    pub fn write_byte(inout w: BufWriter, b: u8) needs Alloc fails i32 {
+        var one: [u8; 1] = [b]
+        BufWriter.write_all(inout w, Slice.as_view(one))?
+    }
+
+    // Writes s followed by a newline to the buffered writer.
+    pub fn write_line(inout w: BufWriter, s: Str) needs Alloc fails i32 {
+        BufWriter.write_all(inout w, s)?
+        BufWriter.write_byte(inout w, '\n')?
+    }
+}
+
+impl stream.Write for BufWriter {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        let n = Slice.len(src)
+        if n == 0usize {
+            return 0usize
+        }
+        let nw = BufWriter.write(inout self, src) catch |code| {
+            fail stream.io_error_from_linux_errno(code)
+        }
+        if nw == 0usize {
+            fail stream.IoError.WriteZero
+        }
+        nw
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {
+        BufWriter.flush(inout self) catch |code| {
+            fail stream.io_error_from_linux_errno(code)
+        }
+    }
 }
 
 test "buf_writer buffers flushes and writes directly for large chunks" {
@@ -154,4 +225,29 @@ test "buf_writer buffers flushes and writes directly for large chunks" {
     }
     assert(linux.close(rfd) == 0)
     assert(Vec.as_slice(out) == "abc0123456789end")
+}
+
+test "buf_writer implements stream Write over a pipe" {
+    let (rc, rfd, wfd) = linux.pipe2(linux.O_CLOEXEC)
+    assert(rc == 0)
+
+    var w = BufWriter.with_capacity(wfd, 6usize)
+    var src = stream.Cursor.from_str("hello stream writer")
+    let copied = stream.copy(inout src, inout w) catch |_| 0u64
+    assert(copied == 19u64)
+    let _ = (BufWriter.flush(inout w) catch |_| assert(false))
+    assert(linux.close(wfd) == 0)
+
+    var out = Vec.[u8].new()
+    var rbuf = ReadBackBuf.{ ..zeroed }
+    loop {
+        let nr = linux.read(rfd, Slice.as_mut(inout rbuf.bytes))
+        assert(nr >= 0i64)
+        if nr == 0i64 {
+            break
+        }
+        Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(rbuf.bytes), 0usize, usize.trunc(nr)))
+    }
+    assert(linux.close(rfd) == 0)
+    assert(Vec.as_slice(out) == "hello stream writer")
 }

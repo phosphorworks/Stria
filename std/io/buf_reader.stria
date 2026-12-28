@@ -6,6 +6,7 @@ module std/io/buf_reader
 // Targets Linux x86-64 via std/os/linux.
 // Assumes a blocking file descriptor. Non-blocking descriptors fail with EAGAIN on empty reads.
 
+import std/io/stream as stream
 import std/os/linux as linux
 
 const DEFAULT_BUF_CAP: usize = 8192usize
@@ -61,6 +62,101 @@ impl BufReader {
     // Returns the internal buffer capacity of r in bytes.
     pub fn capacity(in r: BufReader) -> usize {
         r.capacity
+    }
+
+    // Returns the number of unread bytes currently buffered in r.
+    pub fn buffered(in r: BufReader) -> usize {
+        r.filled - r.pos
+    }
+
+    // Refills the internal buffer if empty and returns a view of unread buffered bytes.
+    pub fn peek(inout r: BufReader) -> view [u8] fails i32 {
+        let _ = fill_buf(inout r)?
+        Slice.sub(Vec.as_slice(r.buf), r.pos, r.filled)
+    }
+
+    // Advances the read cursor by up to amt buffered bytes.
+    pub fn consume(inout r: BufReader, amt: usize) {
+        let avail = r.filled - r.pos
+        let step = if amt < avail { amt } else { avail }
+        r.pos = r.pos + step
+    }
+
+    // Reads exact Slice.len(dst) bytes into dst, retrying EINTR and failing EIO on unexpected EOF.
+    pub fn read_exact(inout r: BufReader, inout dst: view mut [u8]) fails i32 {
+        let total = Slice.len(dst)
+        var done: usize = 0usize
+        loop {
+            if done >= total {
+                return
+            }
+            var interrupted = false
+            let avail = fill_buf(inout r) catch |code| {
+                if code == linux.EINTR {
+                    interrupted = true
+                    0usize
+                } else {
+                    fail code
+                }
+            }
+            if interrupted {
+                continue
+            }
+            if avail == 0usize {
+                fail linux.EIO
+            }
+            let rem = total - done
+            let take = if avail < rem { avail } else { rem }
+            let src = Vec.as_slice(r.buf)
+            let base = r.pos
+            for i in 0usize..take {
+                dst[done + i] = src[base + i]
+            }
+            r.pos = base + take
+            done = done + take
+        }
+    }
+
+    // Reads bytes up to and including delim (or EOF), retrying EINTR, and returns them as a Vec[u8].
+    pub fn read_until(inout r: BufReader, delim: u8) -> Vec[u8] needs Alloc fails i32 {
+        var out = Vec.[u8].new()
+        loop {
+            var interrupted = false
+            let avail = fill_buf(inout r) catch |code| {
+                if code == linux.EINTR {
+                    interrupted = true
+                    0usize
+                } else {
+                    fail code
+                }
+            }
+            if interrupted {
+                continue
+            }
+            if avail == 0usize {
+                break
+            }
+            let view_buf = Vec.as_slice(r.buf)
+            var scan = r.pos
+            var found = false
+            loop {
+                if scan >= r.filled {
+                    break
+                }
+                if view_buf[scan] == delim {
+                    scan = scan + 1usize
+                    found = true
+                    break
+                }
+                scan = scan + 1usize
+            }
+            Vec.extend_from_slice(inout out, Slice.sub(view_buf, r.pos, scan))
+            r.pos = scan
+            if found {
+                break
+            }
+        }
+        move out
     }
 
     // Reads up to Slice.len(dst) bytes into dst and returns the number of bytes read (0 on EOF).
@@ -131,6 +227,27 @@ impl BufReader {
     }
 }
 
+impl stream.Read for BufReader {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        BufReader.read(inout self, inout dst) catch |code| {
+            fail stream.io_error_from_linux_errno(code)
+        }
+    }
+}
+
+impl stream.BufRead for BufReader {
+    fn fill_buf(inout self: Self) -> view [u8] fails stream.IoError {
+        let _ = (fill_buf(inout self) catch |code| {
+            fail stream.io_error_from_linux_errno(code)
+        })
+        Slice.sub(Vec.as_slice(self.buf), self.pos, self.filled)
+    }
+
+    fn consume(inout self: Self, amt: usize) {
+        BufReader.consume(inout self, amt)
+    }
+}
+
 test "buf_reader read read_line and read_to_end over a pipe" {
     let (rc, rfd, wfd) = linux.pipe2(linux.O_CLOEXEC)
     assert(rc == 0)
@@ -172,5 +289,25 @@ test "buf_reader read read_line and read_to_end over a pipe" {
         .Some(_) => assert(false),
         .None => {},
     }
+    assert(linux.close(rfd) == 0)
+}
+
+test "buf_reader implements stream Read and BufRead over a pipe" {
+    let (rc, rfd, wfd) = linux.pipe2(linux.O_CLOEXEC)
+    assert(rc == 0)
+    let payload: Str = "row1\nrow2\nrest"
+    assert(linux.write(wfd, payload) == i64.trunc(Slice.len(payload)))
+    assert(linux.close(wfd) == 0)
+
+    var r = BufReader.with_capacity(rfd, 4usize)
+    var line = String.new()
+    let n1 = stream.read_line(inout r, inout line) catch |_| 0usize
+    assert(n1 == 5usize)
+    assert(String.as_str(line) == "row1\n")
+
+    var sink = stream.Cursor.new()
+    let copied = stream.copy(inout r, inout sink) catch |_| 0u64
+    assert(copied == 9u64)
+    assert(stream.Cursor.as_str(in sink) == "row2\nrest")
     assert(linux.close(rfd) == 0)
 }

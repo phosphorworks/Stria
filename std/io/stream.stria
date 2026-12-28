@@ -1,0 +1,1256 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/io/stream
+
+// Portable zero-OS stream traits, in-memory streams, adapters, and generic stream utilities.
+
+import std/mem as mem
+import std/text/utf8 as utf8
+import std/traits as traits
+
+const DEFAULT_STREAM_BUF_CAP: usize = 4096usize
+const COPY_BUF_SIZE: usize = 4096usize
+const MAX_USIZE: usize = ~0usize
+
+// Portable I/O error classification.
+@flat
+pub enum IoError {
+    UnexpectedEof,
+    Interrupted,
+    WriteZero,
+    InvalidInput,
+    InvalidData,
+    BrokenPipe,
+    WouldBlock,
+    NotFound,
+    PermissionDenied,
+    OutOfMemory,
+    OsError(i32),
+}
+
+// Stream seek anchor and signed or unsigned offset.
+@flat
+pub enum SeekFrom {
+    Start(u64),
+    Current(i64),
+    End(i64),
+}
+
+// Maps a positive POSIX errno value to a portable IoError variant.
+pub fn io_error_from_errno(code: i32) -> IoError {
+    if code == 2 {
+        return IoError.NotFound
+    }
+    if code == 4 {
+        return IoError.Interrupted
+    }
+    if (code == 11) or (code == 35) {
+        return IoError.WouldBlock
+    }
+    if code == 12 {
+        return IoError.OutOfMemory
+    }
+    if (code == 13) or (code == 1) {
+        return IoError.PermissionDenied
+    }
+    if code == 22 {
+        return IoError.InvalidInput
+    }
+    if code == 32 {
+        return IoError.BrokenPipe
+    }
+    IoError.OsError(code)
+}
+
+// Maps a positive Linux errno value to an IoError variant without aliasing EDEADLK (35) to WouldBlock.
+pub fn io_error_from_linux_errno(code: i32) -> IoError {
+    if code == 35 {
+        return IoError.OsError(35)
+    }
+    io_error_from_errno(code)
+}
+
+impl traits.Eq for IoError {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .UnexpectedEof => match b { .UnexpectedEof => true, _ => false },
+            .Interrupted => match b { .Interrupted => true, _ => false },
+            .WriteZero => match b { .WriteZero => true, _ => false },
+            .InvalidInput => match b { .InvalidInput => true, _ => false },
+            .InvalidData => match b { .InvalidData => true, _ => false },
+            .BrokenPipe => match b { .BrokenPipe => true, _ => false },
+            .WouldBlock => match b { .WouldBlock => true, _ => false },
+            .NotFound => match b { .NotFound => true, _ => false },
+            .PermissionDenied => match b { .PermissionDenied => true, _ => false },
+            .OutOfMemory => match b { .OutOfMemory => true, _ => false },
+            .OsError(ca) => match b { .OsError(cb) => ca == cb, _ => false },
+        }
+    }
+}
+
+impl traits.Display for IoError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .UnexpectedEof => String.push_str(inout out, "unexpected end of file"),
+            .Interrupted => String.push_str(inout out, "operation interrupted"),
+            .WriteZero => String.push_str(inout out, "write returned zero bytes"),
+            .InvalidInput => String.push_str(inout out, "invalid input"),
+            .InvalidData => String.push_str(inout out, "invalid data"),
+            .BrokenPipe => String.push_str(inout out, "broken pipe"),
+            .WouldBlock => String.push_str(inout out, "operation would block"),
+            .NotFound => String.push_str(inout out, "entity not found"),
+            .PermissionDenied => String.push_str(inout out, "permission denied"),
+            .OutOfMemory => String.push_str(inout out, "out of memory"),
+            .OsError(code) => {
+                String.push_str(inout out, "os error ")
+                i32.fmt_display(in code, inout out)
+            }
+        }
+    }
+}
+
+impl traits.Debug for IoError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .UnexpectedEof => String.push_str(inout out, "IoError.UnexpectedEof"),
+            .Interrupted => String.push_str(inout out, "IoError.Interrupted"),
+            .WriteZero => String.push_str(inout out, "IoError.WriteZero"),
+            .InvalidInput => String.push_str(inout out, "IoError.InvalidInput"),
+            .InvalidData => String.push_str(inout out, "IoError.InvalidData"),
+            .BrokenPipe => String.push_str(inout out, "IoError.BrokenPipe"),
+            .WouldBlock => String.push_str(inout out, "IoError.WouldBlock"),
+            .NotFound => String.push_str(inout out, "IoError.NotFound"),
+            .PermissionDenied => String.push_str(inout out, "IoError.PermissionDenied"),
+            .OutOfMemory => String.push_str(inout out, "IoError.OutOfMemory"),
+            .OsError(code) => {
+                String.push_str(inout out, "IoError.OsError(")
+                i32.fmt_debug(in code, inout out)
+                String.push_str(inout out, ")")
+            }
+        }
+    }
+}
+
+impl traits.Eq for SeekFrom {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Start(va) => match b { .Start(vb) => va == vb, _ => false },
+            .Current(va) => match b { .Current(vb) => va == vb, _ => false },
+            .End(va) => match b { .End(vb) => va == vb, _ => false },
+        }
+    }
+}
+
+impl traits.Display for SeekFrom {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Start(off) => {
+                String.push_str(inout out, "start+")
+                u64.fmt_display(in off, inout out)
+            }
+            .Current(off) => {
+                String.push_str(inout out, "current+")
+                i64.fmt_display(in off, inout out)
+            }
+            .End(off) => {
+                String.push_str(inout out, "end+")
+                i64.fmt_display(in off, inout out)
+            }
+        }
+    }
+}
+
+impl traits.Debug for SeekFrom {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Start(off) => {
+                String.push_str(inout out, "SeekFrom.Start(")
+                u64.fmt_debug(in off, inout out)
+                String.push_str(inout out, ")")
+            }
+            .Current(off) => {
+                String.push_str(inout out, "SeekFrom.Current(")
+                i64.fmt_debug(in off, inout out)
+                String.push_str(inout out, ")")
+            }
+            .End(off) => {
+                String.push_str(inout out, "SeekFrom.End(")
+                i64.fmt_debug(in off, inout out)
+                String.push_str(inout out, ")")
+            }
+        }
+    }
+}
+
+// ---- Core I/O Traits ----
+
+// Byte source that reads up to Slice.len(dst) bytes into dst and returns 0 at EOF.
+pub trait Read {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails IoError
+}
+
+// Byte sink that accepts byte slices and supports explicit flushing.
+pub trait Write {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails IoError
+    fn flush(inout self: Self) needs Alloc fails IoError
+}
+
+// Stream cursor supporting random-access repositioning.
+pub trait Seek {
+    fn seek(inout self: Self, pos: SeekFrom) -> u64 fails IoError
+}
+
+// Buffered byte source exposing unread bytes without copying.
+pub trait BufRead {
+    fn fill_buf(inout self: Self) -> view [u8] fails IoError
+    fn consume(inout self: Self, amt: usize)
+}
+
+// ---- Concrete Portable Streams ----
+
+@flat
+struct CopyScratch {
+    bytes: [u8; 4096],
+}
+
+fn checked_seek_offset(base: u64, delta: i64) -> u64 fails IoError {
+    if delta >= 0i64 {
+        let add = u64.from(delta)
+        if base > (18446744073709551615u64 - add) {
+            fail IoError.InvalidInput
+        }
+        return base + add
+    }
+    let mag: u64 = 0u64 -% u64.trunc(delta)
+    if mag > base {
+        fail IoError.InvalidInput
+    }
+    base - mag
+}
+
+// In-memory byte stream implementing Read, Write, Seek, and BufRead over an owned Vec[u8].
+pub struct Cursor {
+    data: Vec[u8],
+    pos: usize,
+}
+
+impl Cursor {
+    // Creates an empty Cursor at offset 0.
+    pub fn new() -> Self {
+        Self.{
+            data: Vec.[u8].new(),
+            pos: 0usize,
+        }
+    }
+
+    // Creates a Cursor wrapping an existing byte vector at offset 0.
+    pub fn from_vec(move data: Vec[u8]) -> Self {
+        Self.{
+            data: move data,
+            pos: 0usize,
+        }
+    }
+
+    // Creates a Cursor initialized with a copy of bytes at offset 0.
+    pub fn from_bytes(src: view [u8]) -> Self needs Alloc {
+        var v = Vec.[u8].with_capacity(Slice.len(src))
+        Vec.extend_from_slice(inout v, src)
+        Self.{
+            data: move v,
+            pos: 0usize,
+        }
+    }
+
+    // Creates a Cursor initialized with the UTF-8 bytes of s at offset 0.
+    pub fn from_str(s: Str) -> Self needs Alloc {
+        Self.from_bytes(s)
+    }
+
+    // Returns the current byte offset of the cursor.
+    pub fn position(in self: Self) -> u64 {
+        u64.from(self.pos)
+    }
+
+    // Sets the current byte offset of the cursor, clamping to the platform usize maximum.
+    pub fn set_position(inout self: Self, pos: u64) {
+        let max_u64 = u64.from(MAX_USIZE)
+        let clamped = if pos > max_u64 { max_u64 } else { pos }
+        self.pos = usize.trunc(clamped)
+    }
+
+    // Returns a read-only view of the full underlying buffer.
+    pub fn as_slice(in self: Self) -> view [u8] {
+        Vec.as_slice(self.data)
+    }
+
+    // Returns a read-only Str view of the full underlying buffer.
+    pub fn as_str(in self: Self) -> Str {
+        Vec.as_slice(self.data)
+    }
+
+    // Returns the number of unread bytes remaining from position to end.
+    pub fn remaining(in self: Self) -> usize {
+        let total = Vec.len(self.data)
+        if self.pos >= total {
+            return 0usize
+        }
+        total - self.pos
+    }
+
+    // Clears the underlying buffer and resets position to 0.
+    pub fn clear(inout self: Self) {
+        Vec.clear(inout self.data)
+        self.pos = 0usize
+    }
+
+    // Consumes the Cursor and returns its underlying byte vector.
+    pub fn into_inner(move self: Self) -> Vec[u8] {
+        let Self { data, .. } = move self
+        move data
+    }
+}
+
+impl traits.Default for Cursor {
+    fn default() -> Self {
+        Cursor.new()
+    }
+}
+
+impl traits.Clone for Cursor {
+    fn clone(in self: Self) -> Self needs Alloc {
+        var dup = Cursor.from_bytes(Vec.as_slice(self.data))
+        dup.pos = self.pos
+        dup
+    }
+}
+
+impl Read for Cursor {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails IoError {
+        let want = Slice.len(dst)
+        if want == 0usize {
+            return 0usize
+        }
+        let total = Vec.len(self.data)
+        if self.pos >= total {
+            return 0usize
+        }
+        let avail = total - self.pos
+        let take = if avail < want { avail } else { want }
+        let base = self.pos
+        let src = Vec.as_slice(self.data)
+        for i in 0usize..take {
+            dst[i] = src[base + i]
+        }
+        self.pos = base + take
+        take
+    }
+}
+
+impl Write for Cursor {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails IoError {
+        let n = Slice.len(src)
+        if n == 0usize {
+            return 0usize
+        }
+        let base = self.pos
+        if base > (MAX_USIZE - n) {
+            fail IoError.InvalidInput
+        }
+        let end_pos = base + n
+        let cur_len = Vec.len(self.data)
+        if end_pos > cur_len {
+            Vec.resize(inout self.data, end_pos, 0u8)
+        }
+        {
+            let dst = Vec.as_mut_slice(inout self.data)
+            for i in 0usize..n {
+                dst[base + i] = src[i]
+            }
+        }
+        self.pos = end_pos
+        n
+    }
+
+    fn flush(inout self: Self) needs Alloc fails IoError {
+        let _ = self.pos
+    }
+}
+
+impl Seek for Cursor {
+    fn seek(inout self: Self, pos: SeekFrom) -> u64 fails IoError {
+        let next = match pos {
+            .Start(off) => off,
+            .Current(delta) => checked_seek_offset(u64.from(self.pos), delta)?,
+            .End(delta) => checked_seek_offset(u64.from(Vec.len(self.data)), delta)?,
+        }
+        if next > u64.from(MAX_USIZE) {
+            fail IoError.InvalidInput
+        }
+        self.pos = usize.trunc(next)
+        next
+    }
+}
+
+impl BufRead for Cursor {
+    fn fill_buf(inout self: Self) -> view [u8] fails IoError {
+        let src = Vec.as_slice(self.data)
+        let total = Slice.len(src)
+        if self.pos >= total {
+            return Slice.sub(src, total, total)
+        }
+        Slice.sub(src, self.pos, total)
+    }
+
+    fn consume(inout self: Self, amt: usize) {
+        let total = Vec.len(self.data)
+        let rem = if self.pos < total { total - self.pos } else { 0usize }
+        let step = if amt < rem { amt } else { rem }
+        self.pos = self.pos + step
+    }
+}
+
+// Byte sink that discards every written byte while counting total bytes discarded.
+@flat
+pub struct Sink {
+    written: u64,
+}
+
+impl Sink {
+    // Creates a Sink with 0 bytes written.
+    pub fn new() -> Self {
+        Self.{ written: 0u64 }
+    }
+
+    // Returns the total number of bytes discarded by this Sink.
+    pub fn bytes_written(in self: Self) -> u64 {
+        self.written
+    }
+}
+
+impl traits.Default for Sink {
+    fn default() -> Self {
+        Sink.new()
+    }
+}
+
+impl Write for Sink {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails IoError {
+        let n = Slice.len(src)
+        self.written = self.written +% u64.from(n)
+        n
+    }
+
+    fn flush(inout self: Self) needs Alloc fails IoError {
+        let _ = self.written
+    }
+}
+
+// Byte source that always returns immediate EOF.
+@flat
+pub struct Empty {
+    reserved: u8,
+}
+
+impl Empty {
+    // Creates an Empty reader.
+    pub fn new() -> Self {
+        Self.{ reserved: 0u8 }
+    }
+}
+
+impl traits.Default for Empty {
+    fn default() -> Self {
+        Empty.new()
+    }
+}
+
+impl Read for Empty {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails IoError {
+        let _ = self.reserved
+        let _ = Slice.len(dst)
+        0usize
+    }
+}
+
+impl BufRead for Empty {
+    fn fill_buf(inout self: Self) -> view [u8] fails IoError {
+        let _ = self.reserved
+        ""
+    }
+
+    fn consume(inout self: Self, amt: usize) {
+        let _ = self.reserved
+        let _ = amt
+    }
+}
+
+// Stream adapter limiting reads from R to at most limit bytes.
+pub struct Take[R: Read] {
+    inner: R,
+    limit: u64,
+}
+
+impl[R: Read] Take[R] {
+    // Wraps inner so at most limit bytes can be read from it.
+    pub fn new(move inner: R, limit: u64) -> Self {
+        Self.{
+            inner: move inner,
+            limit: limit,
+        }
+    }
+
+    // Returns the remaining byte limit.
+    pub fn limit(in self: Self) -> u64 {
+        self.limit
+    }
+
+    // Updates the remaining byte limit.
+    pub fn set_limit(inout self: Self, limit: u64) {
+        self.limit = limit
+    }
+
+    // Consumes the adapter and returns the inner reader.
+    pub fn into_inner(move self: Self) -> R {
+        let Self { inner, .. } = move self
+        move inner
+    }
+}
+
+impl[R: Read] Read for Take[R] {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails IoError {
+        if self.limit == 0u64 {
+            return 0usize
+        }
+        let want = Slice.len(dst)
+        if want == 0usize {
+            return 0usize
+        }
+        if u64.from(want) <= self.limit {
+            let n = R.read(inout self.inner, inout dst)?
+            self.limit = self.limit - u64.from(n)
+            return n
+        }
+        let take_cap = usize.trunc(self.limit)
+        let step = if take_cap < COPY_BUF_SIZE { take_cap } else { COPY_BUF_SIZE }
+        var tmp = CopyScratch.{ ..zeroed }
+        var sub = Slice.sub(Slice.as_mut(inout tmp.bytes), 0usize, step)
+        let n = R.read(inout self.inner, inout sub)?
+        for i in 0usize..n {
+            dst[i] = tmp.bytes[i]
+        }
+        self.limit = self.limit - u64.from(n)
+        n
+    }
+}
+
+// Stream adapter concatenating reader A followed by reader B.
+pub struct Chain[A: Read, B: Read] {
+    first: A,
+    second: B,
+    done_first: bool,
+}
+
+impl[A: Read, B: Read] Chain[A, B] {
+    // Wraps first and second so reads drain first until EOF and then read from second.
+    pub fn new(move first: A, move second: B) -> Self {
+        Self.{
+            first: move first,
+            second: move second,
+            done_first: false,
+        }
+    }
+
+    // Consumes the adapter and returns both inner readers.
+    pub fn into_inner(move self: Self) -> (A, B) {
+        let Self { first, second, .. } = move self
+        (move first, move second)
+    }
+}
+
+impl[A: Read, B: Read] Read for Chain[A, B] {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails IoError {
+        if Slice.len(dst) == 0usize {
+            return 0usize
+        }
+        if !self.done_first {
+            let n = A.read(inout self.first, inout dst)?
+            if n > 0usize {
+                return n
+            }
+            self.done_first = true
+        }
+        B.read(inout self.second, inout dst)?
+    }
+}
+
+// Generic buffered reader over any R implementing Read.
+pub struct BufStreamReader[R: Read] {
+    inner: R,
+    buf: Vec[u8],
+    pos: usize,
+    filled: usize,
+    buf_cap: usize,
+}
+
+impl[R: Read] BufStreamReader[R] {
+    // Creates a buffered reader over inner with the default 4096-byte buffer.
+    pub fn new(move inner: R) -> Self needs Alloc {
+        Self.with_capacity(move inner, DEFAULT_STREAM_BUF_CAP)
+    }
+
+    // Creates a buffered reader over inner with a buffer of at least 1 byte (each fill reads up to min(capacity, 4096) bytes).
+    pub fn with_capacity(move inner: R, capacity: usize) -> Self needs Alloc {
+        let actual = if capacity == 0usize { 1usize } else { capacity }
+        var buf = Vec.[u8].new()
+        Vec.resize(inout buf, actual, 0u8)
+        Self.{
+            inner: move inner,
+            buf: move buf,
+            pos: 0usize,
+            filled: 0usize,
+            buf_cap: actual,
+        }
+    }
+
+    // Returns the internal buffer capacity in bytes.
+    pub fn capacity(in self: Self) -> usize {
+        self.buf_cap
+    }
+
+    // Returns the number of unread bytes currently buffered.
+    pub fn buffered(in self: Self) -> usize {
+        self.filled - self.pos
+    }
+
+    // Consumes the buffered reader and returns the underlying reader.
+    pub fn into_inner(move self: Self) -> R {
+        let Self { inner, .. } = move self
+        move inner
+    }
+}
+
+impl[R: Read] BufRead for BufStreamReader[R] {
+    fn fill_buf(inout self: Self) -> view [u8] fails IoError {
+        if self.pos >= self.filled {
+            self.pos = 0usize
+            self.filled = 0usize
+            let step = if self.buf_cap < COPY_BUF_SIZE { self.buf_cap } else { COPY_BUF_SIZE }
+            var tmp = CopyScratch.{ ..zeroed }
+            var sub = Slice.sub(Slice.as_mut(inout tmp.bytes), 0usize, step)
+            let nr = R.read(inout self.inner, inout sub)?
+            {
+                let dst = Vec.as_mut_slice(inout self.buf)
+                for i in 0usize..nr {
+                    dst[i] = tmp.bytes[i]
+                }
+            }
+            self.filled = nr
+        }
+        Slice.sub(Vec.as_slice(self.buf), self.pos, self.filled)
+    }
+
+    fn consume(inout self: Self, amt: usize) {
+        let avail = self.filled - self.pos
+        let step = if amt < avail { amt } else { avail }
+        self.pos = self.pos + step
+    }
+}
+
+impl[R: Read] Read for BufStreamReader[R] {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails IoError {
+        let want = Slice.len(dst)
+        if want == 0usize {
+            return 0usize
+        }
+        if (self.pos >= self.filled) and (want >= self.buf_cap) {
+            return R.read(inout self.inner, inout dst)?
+        }
+        var take: usize = 0usize
+        {
+            let avail = Self.fill_buf(inout self)?
+            let n = Slice.len(avail)
+            if n == 0usize {
+                return 0usize
+            }
+            take = if n < want { n } else { want }
+            for i in 0usize..take {
+                dst[i] = avail[i]
+            }
+        }
+        Self.consume(inout self, take)
+        take
+    }
+}
+
+// Generic buffered writer over any W implementing Write.
+// Callers must call flush() or into_inner() before drop so buffered bytes are not discarded.
+pub struct BufStreamWriter[W: Write] {
+    inner: W,
+    buf: Vec[u8],
+    buf_cap: usize,
+}
+
+impl[W: Write] BufStreamWriter[W] {
+    // Creates a buffered writer over inner with the default 4096-byte buffer.
+    pub fn new(move inner: W) -> Self needs Alloc {
+        Self.with_capacity(move inner, DEFAULT_STREAM_BUF_CAP)
+    }
+
+    // Creates a buffered writer over inner with an internal buffer of at least 1 byte.
+    pub fn with_capacity(move inner: W, capacity: usize) -> Self needs Alloc {
+        let actual = if capacity == 0usize { 1usize } else { capacity }
+        Self.{
+            inner: move inner,
+            buf: Vec.[u8].with_capacity(actual),
+            buf_cap: actual,
+        }
+    }
+
+    // Returns the internal buffer capacity in bytes.
+    pub fn capacity(in self: Self) -> usize {
+        self.buf_cap
+    }
+
+    // Returns the number of bytes currently buffered without flushing.
+    pub fn buffered(in self: Self) -> usize {
+        Vec.len(self.buf)
+    }
+
+    // Flushes buffered data and consumes the buffered writer, returning the underlying writer.
+    pub fn into_inner(move self: Self) -> W needs Alloc fails IoError {
+        var s = move self
+        Self.flush(inout s)?
+        let Self { inner, .. } = move s
+        move inner
+    }
+}
+
+fn flush_buf_writer_inner[W: Write](inout self: BufStreamWriter[W]) needs Alloc fails IoError {
+    let total = Vec.len(self.buf)
+    if total == 0usize {
+        return
+    }
+    var written: usize = 0usize
+    var had_err = false
+    var err_val = IoError.WriteZero
+    var tmp = CopyScratch.{ ..zeroed }
+    loop {
+        if written >= total {
+            break
+        }
+        let rem_len = total - written
+        let step = if rem_len < COPY_BUF_SIZE { rem_len } else { COPY_BUF_SIZE }
+        {
+            let src_view = Vec.as_slice(self.buf)
+            for i in 0usize..step {
+                tmp.bytes[i] = src_view[written + i]
+            }
+        }
+        let chunk = Slice.sub(Slice.as_view(tmp.bytes), 0usize, step)
+        var interrupted = false
+        let nw = W.write(inout self.inner, chunk) catch |e| {
+            match e {
+                .Interrupted => {
+                    interrupted = true
+                    0usize
+                }
+                _ => {
+                    had_err = true
+                    err_val = e
+                    0usize
+                }
+            }
+        }
+        if interrupted {
+            continue
+        }
+        if had_err {
+            break
+        }
+        if nw == 0usize {
+            had_err = true
+            err_val = IoError.WriteZero
+            break
+        }
+        written = written + nw
+    }
+    if written == total {
+        Vec.clear(inout self.buf)
+    } else if written > 0usize {
+        var rem = Vec.[u8].with_capacity(self.buf_cap)
+        Vec.extend_from_slice(inout rem, Slice.sub(Vec.as_slice(self.buf), written, total))
+        self.buf = move rem
+    }
+    if had_err {
+        fail err_val
+    }
+}
+
+impl[W: Write] Write for BufStreamWriter[W] {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails IoError {
+        let n = Slice.len(src)
+        if n == 0usize {
+            return 0usize
+        }
+        let avail = self.buf_cap - Vec.len(self.buf)
+        if n > avail {
+            flush_buf_writer_inner(inout self)?
+        }
+        if n >= self.buf_cap {
+            return W.write(inout self.inner, src)?
+        }
+        Vec.extend_from_slice(inout self.buf, src)
+        n
+    }
+
+    fn flush(inout self: Self) needs Alloc fails IoError {
+        flush_buf_writer_inner(inout self)?
+        W.flush(inout self.inner)?
+    }
+}
+
+// ---- Generic Stream Utilities ----
+
+// Writes the entire src slice into writer, retrying Interrupted and failing WriteZero on 0-byte progress.
+pub fn write_all[W: Write](inout writer: W, src: view [u8]) needs Alloc fails IoError {
+    let total = Slice.len(src)
+    var written: usize = 0usize
+    loop {
+        if written >= total {
+            return
+        }
+        var interrupted = false
+        let nw = W.write(inout writer, Slice.sub(src, written, total)) catch |e| {
+            match e {
+                .Interrupted => {
+                    interrupted = true
+                    0usize
+                }
+                _ => fail e,
+            }
+        }
+        if interrupted {
+            continue
+        }
+        if nw == 0usize {
+            fail IoError.WriteZero
+        }
+        written = written + nw
+    }
+}
+
+// Writes all UTF-8 bytes of s into writer.
+pub fn write_str[W: Write](inout writer: W, s: Str) needs Alloc fails IoError {
+    write_all(inout writer, s)?
+}
+
+// Copies all bytes from reader into writer until EOF and returns the total byte count copied.
+pub fn copy[R: Read, W: Write](inout reader: R, inout writer: W) -> u64 needs Alloc fails IoError {
+    var scratch = CopyScratch.{ ..zeroed }
+    var total: u64 = 0u64
+    loop {
+        var interrupted = false
+        var dst = Slice.as_mut(inout scratch.bytes)
+        let nr = R.read(inout reader, inout dst) catch |e| {
+            match e {
+                .Interrupted => {
+                    interrupted = true
+                    0usize
+                }
+                _ => fail e,
+            }
+        }
+        if interrupted {
+            continue
+        }
+        if nr == 0usize {
+            return total
+        }
+        write_all(inout writer, Slice.sub(Slice.as_view(scratch.bytes), 0usize, nr))?
+        total = total + u64.from(nr)
+    }
+}
+
+// Reads exact Slice.len(dst) bytes from reader, failing UnexpectedEof if EOF arrives early.
+pub fn read_exact[R: Read](inout reader: R, inout dst: view mut [u8]) fails IoError {
+    let total = Slice.len(dst)
+    var done: usize = 0usize
+    var tmp = CopyScratch.{ ..zeroed }
+    loop {
+        if done >= total {
+            return
+        }
+        let rem = total - done
+        let step = if rem < COPY_BUF_SIZE { rem } else { COPY_BUF_SIZE }
+        var interrupted = false
+        var sub = Slice.sub(Slice.as_mut(inout tmp.bytes), 0usize, step)
+        let nr = R.read(inout reader, inout sub) catch |e| {
+            match e {
+                .Interrupted => {
+                    interrupted = true
+                    0usize
+                }
+                _ => fail e,
+            }
+        }
+        if interrupted {
+            continue
+        }
+        if nr == 0usize {
+            fail IoError.UnexpectedEof
+        }
+        for i in 0usize..nr {
+            dst[done + i] = tmp.bytes[i]
+        }
+        done = done + nr
+    }
+}
+
+// Reads all remaining bytes from reader into out until EOF and returns the number of bytes appended.
+pub fn read_to_end[R: Read](inout reader: R, inout out: Vec[u8]) -> usize needs Alloc fails IoError {
+    var scratch = CopyScratch.{ ..zeroed }
+    var total: usize = 0usize
+    loop {
+        var interrupted = false
+        var dst = Slice.as_mut(inout scratch.bytes)
+        let nr = R.read(inout reader, inout dst) catch |e| {
+            match e {
+                .Interrupted => {
+                    interrupted = true
+                    0usize
+                }
+                _ => fail e,
+            }
+        }
+        if interrupted {
+            continue
+        }
+        if nr == 0usize {
+            return total
+        }
+        Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(scratch.bytes), 0usize, nr))
+        total = total + nr
+    }
+}
+
+// Reads all remaining UTF-8 bytes from reader into out, failing InvalidData on invalid UTF-8.
+pub fn read_to_string[R: Read](inout reader: R, inout out: String) -> usize needs Alloc fails IoError {
+    var raw = Vec.[u8].new()
+    let n = read_to_end(inout reader, inout raw)?
+    let bytes = Vec.as_slice(raw)
+    if !utf8.is_valid_utf8(bytes) {
+        fail IoError.InvalidData
+    }
+    String.push_str(inout out, bytes)
+    n
+}
+
+// Reads bytes up to and including delim (or EOF) into out and returns the number of bytes appended.
+pub fn read_until[R: BufRead](inout reader: R, delim: u8, inout out: Vec[u8]) -> usize needs Alloc fails IoError {
+    var total: usize = 0usize
+    loop {
+        var step: usize = 0usize
+        var found = false
+        var eof = false
+        var interrupted = false
+        {
+            let avail = R.fill_buf(inout reader) catch |e| {
+                match e {
+                    .Interrupted => {
+                        interrupted = true
+                        ""
+                    }
+                    _ => fail e,
+                }
+            }
+            if !interrupted {
+                let n = Slice.len(avail)
+                if n == 0usize {
+                    eof = true
+                } else {
+                    var scan: usize = 0usize
+                    loop {
+                        if scan >= n {
+                            break
+                        }
+                        if avail[scan] == delim {
+                            scan = scan + 1usize
+                            found = true
+                            break
+                        }
+                        scan = scan + 1usize
+                    }
+                    Vec.extend_from_slice(inout out, Slice.sub(avail, 0usize, scan))
+                    step = scan
+                }
+            }
+        }
+        if interrupted {
+            continue
+        }
+        if eof {
+            return total
+        }
+        R.consume(inout reader, step)
+        total = total + step
+        if found {
+            return total
+        }
+    }
+}
+
+// Reads a single UTF-8 line up to and including '\n' (or EOF) into out, returning bytes appended (0 at EOF).
+pub fn read_line[R: BufRead](inout reader: R, inout out: String) -> usize needs Alloc fails IoError {
+    var raw = Vec.[u8].new()
+    let n = read_until(inout reader, '\n', inout raw)?
+    if n == 0usize {
+        return 0usize
+    }
+    let bytes = Vec.as_slice(raw)
+    if !utf8.is_valid_utf8(bytes) {
+        fail IoError.InvalidData
+    }
+    String.push_str(inout out, bytes)
+    n
+}
+
+// Returns the current stream position via SeekFrom.Current(0).
+pub fn stream_position[S: Seek](inout seeker: S) -> u64 fails IoError {
+    S.seek(inout seeker, SeekFrom.Current(0i64))?
+}
+
+// Rewinds a seekable stream to offset 0.
+pub fn rewind[S: Seek](inout seeker: S) fails IoError {
+    let _ = S.seek(inout seeker, SeekFrom.Start(0u64))?
+}
+
+// ---- Inline Tests ----
+
+@flat
+struct SmallBuf8 {
+    bytes: [u8; 8],
+}
+
+// Flaky reader that emits one Interrupted before returning bytes in 2-byte chunks.
+struct FlakyReader {
+    inner: Cursor,
+    interrupted_once: bool,
+}
+
+impl Read for FlakyReader {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails IoError {
+        if !self.interrupted_once {
+            self.interrupted_once = true
+            fail IoError.Interrupted
+        }
+        let want = Slice.len(dst)
+        let take_cap = if want < 2usize { want } else { 2usize }
+        var tmp = SmallBuf8.{ ..zeroed }
+        var sub = Slice.sub(Slice.as_mut(inout tmp.bytes), 0usize, take_cap)
+        let nr = Cursor.read(inout self.inner, inout sub)?
+        for i in 0usize..nr {
+            dst[i] = tmp.bytes[i]
+        }
+        nr
+    }
+}
+
+// Writer that returns 0 bytes after a fixed budget to exercise WriteZero handling.
+struct CappedWriter {
+    inner: Cursor,
+    budget: usize,
+}
+
+impl Write for CappedWriter {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails IoError {
+        if self.budget == 0usize {
+            return 0usize
+        }
+        let n = Slice.len(src)
+        let take = if n < self.budget { n } else { self.budget }
+        let wrote = Cursor.write(inout self.inner, Slice.sub(src, 0usize, take))?
+        self.budget = self.budget - wrote
+        wrote
+    }
+
+    fn flush(inout self: Self) needs Alloc fails IoError {
+        Cursor.flush(inout self.inner)?
+    }
+}
+
+test "Cursor Read Write Seek BufRead Clone and Default" {
+    var c = Cursor.default()
+    assert(Cursor.position(in c) == 0u64)
+    assert(Cursor.remaining(in c) == 0usize)
+
+    let _ = (write_str(inout c, "hello") catch |_| assert(false))
+    assert(Cursor.position(in c) == 5u64)
+    assert(Cursor.as_str(in c) == "hello")
+
+    // Seeking past end and writing fills the gap with zero bytes.
+    let p_gap = Cursor.seek(inout c, SeekFrom.Start(7u64)) catch |_| 0u64
+    assert(p_gap == 7u64)
+    let _ = (write_str(inout c, "!") catch |_| assert(false))
+    let raw = Cursor.as_slice(in c)
+    assert(Slice.len(raw) == 8usize)
+    assert((raw[5usize] == 0u8) and (raw[6usize] == 0u8) and (raw[7usize] == '!'))
+
+    // Negative seek before start fails with InvalidInput.
+    let bad_seek = Cursor.seek(inout c, SeekFrom.Current(-100i64)) catch |e| {
+        assert(IoError.eq(e, IoError.InvalidInput))
+        999u64
+    }
+    assert(bad_seek == 999u64)
+
+    let end_p = Cursor.seek(inout c, SeekFrom.End(-1i64)) catch |_| 0u64
+    assert(end_p == 7u64)
+    assert((stream_position(inout c) catch |_| 0u64) == 7u64)
+
+    let _ = (rewind(inout c) catch |_| assert(false))
+    assert(Cursor.position(in c) == 0u64)
+
+    var dup = Cursor.clone(in c)
+    var buf = SmallBuf8.{ ..zeroed }
+    var dst5 = Slice.sub(Slice.as_mut(inout buf.bytes), 0usize, 5usize)
+    let _ = (read_exact(inout dup, inout dst5) catch |_| assert(false))
+    assert(Slice.as_view(dst5) == "hello")
+
+    // read_exact past remaining fails UnexpectedEof.
+    var dst8 = Slice.as_mut(inout buf.bytes)
+    var saw_eof = false
+    let _ = (read_exact(inout dup, inout dst8) catch |e| {
+        saw_eof = IoError.eq(e, IoError.UnexpectedEof)
+    })
+    assert(saw_eof)
+}
+
+test "Sink Empty Take Chain BufStreamReader BufStreamWriter copy and read_line" {
+    var empty = Empty.default()
+    var b8 = SmallBuf8.{ ..zeroed }
+    var edst = Slice.as_mut(inout b8.bytes)
+    assert((Empty.read(inout empty, inout edst) catch |_| 99usize) == 0usize)
+
+    var sink = Sink.default()
+    var src = Cursor.from_str("stream copy payload")
+    let copied = copy(inout src, inout sink) catch |_| 0u64
+    assert(copied == 19u64)
+    assert(Sink.bytes_written(in sink) == 19u64)
+
+    // Take + Chain composition.
+    let c1 = Cursor.from_str("abcdef")
+    let t1 = Take.[Cursor].new(move c1, 3u64)
+    let c2 = Cursor.from_str("XYZ")
+    var ch = Chain.[Take[Cursor], Cursor].new(move t1, move c2)
+    var out_s = String.new()
+    let got = read_to_string(inout ch, inout out_s) catch |_| 0usize
+    assert(got == 6usize)
+    assert(String.as_str(out_s) == "abcXYZ")
+
+    // BufStreamReader + read_line with tiny 3-byte internal buffer.
+    let lines_src = Cursor.from_str("first\nsecond line\nlast")
+    var br = BufStreamReader.[Cursor].with_capacity(move lines_src, 3usize)
+    var l1 = String.new()
+    assert((read_line(inout br, inout l1) catch |_| 0usize) == 6usize)
+    assert(String.as_str(l1) == "first\n")
+    var l2 = String.new()
+    assert((read_line(inout br, inout l2) catch |_| 0usize) == 12usize)
+    assert(String.as_str(l2) == "second line\n")
+    var l3 = String.new()
+    assert((read_line(inout br, inout l3) catch |_| 0usize) == 4usize)
+    assert(String.as_str(l3) == "last")
+    var l4 = String.new()
+    assert((read_line(inout br, inout l4) catch |_| 99usize) == 0usize)
+
+    // BufStreamWriter buffering, direct write, and into_inner flush.
+    var bw = BufStreamWriter.[Cursor].with_capacity(Cursor.new(), 4usize)
+    let _ = (write_str(inout bw, "ab") catch |_| assert(false))
+    assert(BufStreamWriter.[Cursor].buffered(in bw) == 2usize)
+    let _ = (write_str(inout bw, "cdefgh") catch |_| assert(false))
+    assert(BufStreamWriter.[Cursor].buffered(in bw) == 0usize)
+    let _ = (write_str(inout bw, "!") catch |_| assert(false))
+    assert(BufStreamWriter.[Cursor].buffered(in bw) == 1usize)
+    let inner = BufStreamWriter.[Cursor].into_inner(move bw) catch |_| {
+        assert(false)
+        Cursor.new()
+    }
+    assert(Cursor.as_str(in inner) == "abcdefgh!")
+
+    // Flaky Interrupted retry and WriteZero detection.
+    var flaky = FlakyReader.{ inner: Cursor.from_str("retry-ok"), interrupted_once: false }
+    var dst_cur = Cursor.new()
+    let fc = copy(inout flaky, inout dst_cur) catch |_| 0u64
+    assert(fc == 8u64)
+    assert(Cursor.as_str(in dst_cur) == "retry-ok")
+
+    var capped = CappedWriter.{ inner: Cursor.new(), budget: 3usize }
+    var saw_wz = false
+    let _ = (write_all(inout capped, "abcdef") catch |e| {
+        saw_wz = IoError.eq(e, IoError.WriteZero)
+    })
+    assert(saw_wz)
+    assert(Cursor.as_str(in capped.inner) == "abc")
+
+    // Invalid UTF-8 rejected with InvalidData on both read_to_string and read_line.
+    var bad_vec = Vec.[u8].new()
+    Vec.push(inout bad_vec, 0xFFu8)
+    Vec.push(inout bad_vec, 0xFEu8)
+    var bad_cur = Cursor.from_vec(move bad_vec)
+    var bad_out = String.new()
+    var saw_invalid = false
+    let _ = (read_to_string(inout bad_cur, inout bad_out) catch |e| {
+        saw_invalid = IoError.eq(e, IoError.InvalidData)
+        0usize
+    })
+    assert(saw_invalid)
+
+    var bad_line_vec = Vec.[u8].new()
+    Vec.push(inout bad_line_vec, 0xFFu8)
+    Vec.push(inout bad_line_vec, '\n')
+    var bad_line_cur = Cursor.from_vec(move bad_line_vec)
+    var bad_line_out = String.new()
+    var saw_invalid_line = false
+    let _ = (read_line(inout bad_line_cur, inout bad_line_out) catch |e| {
+        saw_invalid_line = IoError.eq(e, IoError.InvalidData)
+        0usize
+    })
+    assert(saw_invalid_line)
+
+    // BufStreamWriter flush detects WriteZero and retains unflushed bytes.
+    var bw_cap = BufStreamWriter.[CappedWriter].with_capacity(CappedWriter.{ inner: Cursor.new(), budget: 2usize }, 8usize)
+    let _ = (write_str(inout bw_cap, "hello") catch |_| assert(false))
+    assert(BufStreamWriter.[CappedWriter].buffered(in bw_cap) == 5usize)
+    var saw_flush_wz = false
+    let _ = (BufStreamWriter.[CappedWriter].flush(inout bw_cap) catch |e| {
+        saw_flush_wz = IoError.eq(e, IoError.WriteZero)
+    })
+    assert(saw_flush_wz)
+    assert(BufStreamWriter.[CappedWriter].buffered(in bw_cap) == 3usize)
+
+    // Linux errno 35 (EDEADLK) stays OsError(35) instead of WouldBlock.
+    assert(IoError.eq(io_error_from_linux_errno(35), IoError.OsError(35)))
+    assert(IoError.eq(io_error_from_linux_errno(11), IoError.WouldBlock))
+}
+
+test "stream types and utilities are leak-free under TestingAllocator" {
+    var ta = mem.TestingAllocator.new()
+    with Alloc = ta {
+        let src = Cursor.from_str("line one\nline two\nline three")
+        var br = BufStreamReader.[Cursor].with_capacity(move src, 5usize)
+        var bw = BufStreamWriter.[Cursor].with_capacity(Cursor.new(), 6usize)
+        let n = copy(inout br, inout bw) catch |_| 0u64
+        assert(n == 28u64)
+        let done = BufStreamWriter.[Cursor].into_inner(move bw) catch |_| Cursor.new()
+        assert(Cursor.as_str(in done) == "line one\nline two\nline three")
+
+        let err_s = traits.to_display_string(IoError.BrokenPipe)
+        assert(String.as_str(err_s) == "broken pipe")
+        let seek_s = traits.to_debug_string(SeekFrom.Start(42u64))
+        assert(String.as_str(seek_s) == "SeekFrom.Start(42)")
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+}
