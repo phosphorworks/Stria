@@ -1,0 +1,325 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/net
+
+// Facade re-exporting dual-stack addressing, TCP/UDP/Unix sockets, and system DNS resolution.
+// Targets Linux x86-64 via std/net/{tcp, udp, unix, resolve}.
+
+import std/io/stream as stream
+import std/mem as mem
+import std/net/addr as addr
+import std/net/resolve as resolve
+import std/net/tcp as tcp
+import std/net/udp as udp
+import std/net/unix as unix
+import std/os/linux as linux
+import std/rand/entropy as entropy
+
+// ---- Addressing types and constants ----
+pub type AddrParseError = addr.AddrParseError
+pub type IpV4 = addr.IpV4
+pub type Ipv4Addr = addr.Ipv4Addr
+pub type Ipv6Addr = addr.Ipv6Addr
+pub type IpV6 = addr.IpV6
+pub type IpAddr = addr.IpAddr
+pub type SocketAddrV4 = addr.SocketAddrV4
+pub type SocketAddrV6 = addr.SocketAddrV6
+pub type SocketAddr = addr.SocketAddr
+
+pub const IPV4_LOCALHOST: IpV4 = addr.IPV4_LOCALHOST
+pub const IPV4_UNSPECIFIED: IpV4 = addr.IPV4_UNSPECIFIED
+pub const IPV6_LOCALHOST: Ipv6Addr = addr.IPV6_LOCALHOST
+pub const IPV6_UNSPECIFIED: Ipv6Addr = addr.IPV6_UNSPECIFIED
+
+// ---- TCP, UDP, and Unix socket types and constants ----
+pub type Shutdown = tcp.Shutdown
+pub type TcpListener = tcp.TcpListener
+pub type TcpStream = tcp.TcpStream
+pub type UdpSocket = udp.UdpSocket
+pub type UnixListener = unix.UnixListener
+pub type UnixStream = unix.UnixStream
+pub const MAX_SCM_FDS: usize = unix.MAX_SCM_FDS
+
+// ---- Resolution types and helpers ----
+pub type ResolveError = resolve.ResolveError
+
+// Splits a "host:port" or "[ipv6]:port" string into its host substring and parsed port.
+pub fn split_host_port(host_port: Str) -> (Str, u16) fails ResolveError {
+    resolve.split_host_port(host_port)?
+}
+
+// Resolves hostname via literal IP fast path, /etc/hosts, and /etc/resolv.conf nameservers.
+pub fn lookup_host(hostname: Str) -> Vec[IpAddr] needs Alloc fails ResolveError {
+    resolve.lookup_host(hostname)?
+}
+
+// Resolves host via lookup_host and attaches port to each returned address.
+pub fn lookup_host_port(host: Str, port: u16) -> Vec[SocketAddr] needs Alloc fails ResolveError {
+    resolve.lookup_host_port(host, port)?
+}
+
+// Parses "host:port" or "[ipv6]:port" and resolves it to one or more dual-stack SocketAddr values.
+pub fn resolve_socket_addrs(host_port: Str) -> Vec[SocketAddr] needs Alloc fails ResolveError {
+    resolve.resolve_socket_addrs(host_port)?
+}
+
+// Resolves hostname using explicit hosts text, resolv.conf text, and custom nameserver port.
+pub fn resolve_host_with_config(
+    hostname: Str,
+    hosts_text: Str,
+    resolv_text: Str,
+    nameserver_port: u16,
+) -> Vec[IpAddr] needs Alloc fails ResolveError {
+    resolve.resolve_host_with_config(hostname, hosts_text, resolv_text, nameserver_port)?
+}
+
+// Resolves host and attaches port using explicit hosts text, resolv.conf text, and nameserver port.
+pub fn resolve_host_port_with_config(
+    host: Str,
+    port: u16,
+    hosts_text: Str,
+    resolv_text: Str,
+    nameserver_port: u16,
+) -> Vec[SocketAddr] needs Alloc fails ResolveError {
+    resolve.resolve_host_port_with_config(host, port, hosts_text, resolv_text, nameserver_port)?
+}
+
+// Resolves "host:port" or "[ipv6]:port" using explicit hosts text, resolv.conf text, and nameserver port.
+pub fn resolve_socket_addrs_with_config(
+    host_port: Str,
+    hosts_text: Str,
+    resolv_text: Str,
+    nameserver_port: u16,
+) -> Vec[SocketAddr] needs Alloc fails ResolveError {
+    resolve.resolve_socket_addrs_with_config(host_port, hosts_text, resolv_text, nameserver_port)?
+}
+
+// Resolves hostname using explicit config and a millisecond timeout override.
+pub fn resolve_host_with_timeout_ms(
+    hostname: Str,
+    hosts_text: Str,
+    resolv_text: Str,
+    nameserver_port: u16,
+    timeout_ms: u64,
+) -> Vec[IpAddr] needs Alloc fails ResolveError {
+    resolve.resolve_host_with_timeout_ms(hostname, hosts_text, resolv_text, nameserver_port, timeout_ms)?
+}
+
+@flat
+struct NetFacadeBuf {
+    bytes: [u8; 32],
+}
+
+@flat
+struct NetFacadeRandBuf {
+    bytes: [u8; 8],
+}
+
+fn make_facade_sock_dir() -> String needs Alloc {
+    let base = match linux.read_env("TMPDIR") {
+        .Some(v) => if String.len(v) > 0usize { move v } else { String.from_str("/tmp") },
+        .None => String.from_str("/tmp"),
+    }
+    var rb = NetFacadeRandBuf.{ ..zeroed }
+    var rm = Slice.as_mut(inout rb.bytes)
+    let ok = entropy.fill(inout rm)
+    var r: u64 = 0u64
+    for i in 0usize..8usize {
+        r = (r << 8u64) | u64.from(rb.bytes[i])
+    }
+    if !ok {
+        r = r ^ bitcast.[u64](linux.clock_monotonic_ns())
+    }
+    let dir = String.fmt("{}/stria_net_facade_{}_{}", String.as_str(base), i64.from(linux.getpid()), r)
+    assert(linux.mkdirat(linux.AT_FDCWD, String.as_str(dir), 448u32) == 0)
+    move dir
+}
+
+fn verify_net_facade() needs Alloc {
+    // 1. Address types, aliases, constants, SocketAddrV6, and AddrParseError.
+    let v4: Ipv4Addr = IPV4_LOCALHOST
+    let v6: IpV6 = IPV6_LOCALHOST
+    assert(IpV4.is_loopback(v4) and Ipv6Addr.is_loopback(in v6))
+    assert(IpV4.is_unspecified(IPV4_UNSPECIFIED) and Ipv6Addr.is_unspecified(in IPV6_UNSPECIFIED))
+    let sa6_lo = SocketAddrV6.localhost(443u16)
+    assert((sa6_lo.port == 443u16) and Ipv6Addr.is_loopback(in sa6_lo.ip))
+    var saw_parse_err = false
+    let _ = IpAddr.parse("") catch |e| {
+        let pe: AddrParseError = e
+        saw_parse_err = AddrParseError.eq(in pe, in AddrParseError.Empty)
+        IpAddr.V4(IPV4_UNSPECIFIED)
+    }
+    assert(saw_parse_err)
+
+    // 2. Resolver facade helpers.
+    let (h, p) = split_host_port("[::1]:8080") catch |_| {
+        assert(false)
+        ("", 0u16)
+    }
+    assert((h == "::1") and (p == 8080u16))
+    let lit_ips = lookup_host("127.0.0.1") catch |_| {
+        assert(false)
+        Vec.[IpAddr].new()
+    }
+    assert(Vec.len(lit_ips) == 1usize)
+    let lit_port = lookup_host_port("::1", 443u16) catch |_| {
+        assert(false)
+        Vec.[SocketAddr].new()
+    }
+    assert((Vec.len(lit_port) == 1usize) and (SocketAddr.port(in lit_port[0usize]) == 443u16))
+    let lit_sa = resolve_socket_addrs("127.0.0.1:9001") catch |_| {
+        assert(false)
+        Vec.[SocketAddr].new()
+    }
+    assert((Vec.len(lit_sa) == 1usize) and (SocketAddr.port(in lit_sa[0usize]) == 9001u16))
+
+    let hosts_txt: Str = "127.0.0.1 svc.local\n::1 svc.local\n"
+    let cfg_ips = resolve_host_with_config("svc.local", hosts_txt, "", 53u16) catch |_| {
+        assert(false)
+        Vec.[IpAddr].new()
+    }
+    assert(Vec.len(cfg_ips) == 2usize)
+    let cfg_hp = resolve_host_port_with_config("svc.local", 7000u16, hosts_txt, "", 53u16) catch |_| {
+        assert(false)
+        Vec.[SocketAddr].new()
+    }
+    assert(Vec.len(cfg_hp) == 2usize)
+    let cfg_sa = resolve_socket_addrs_with_config("svc.local:7001", hosts_txt, "", 53u16) catch |_| {
+        assert(false)
+        Vec.[SocketAddr].new()
+    }
+    assert(Vec.len(cfg_sa) == 2usize)
+    let cfg_to = resolve_host_with_timeout_ms("svc.local", hosts_txt, "", 53u16, 50u64) catch |_| {
+        assert(false)
+        Vec.[IpAddr].new()
+    }
+    assert(Vec.len(cfg_to) == 2usize)
+
+    var saw_res_err = false
+    let _ = lookup_host("") catch |e| {
+        let re: ResolveError = e
+        saw_res_err = ResolveError.eq(in re, in ResolveError.EmptyHost)
+        Vec.[IpAddr].new()
+    }
+    assert(saw_res_err)
+
+    // 3. TCP facade loopback with Shutdown and stream traits.
+    var lis = TcpListener.bind_addr(SocketAddr.V4(SocketAddrV4.localhost(0u16))) catch |_| {
+        assert(false)
+        TcpListener.{ fd: -1 }
+    }
+    let la = TcpListener.local_addr_any(in lis) catch |_| {
+        assert(false)
+        SocketAddr.V4(SocketAddrV4.localhost(0u16))
+    }
+    var cli = TcpStream.connect_addr(la) catch |_| {
+        assert(false)
+        TcpStream.{ fd: -1 }
+    }
+    let (srv0, _) = TcpListener.accept_addr(in lis) catch |_| {
+        assert(false)
+        (TcpStream.{ fd: -1 }, la)
+    }
+    var srv = srv0
+    stream.write_str(inout cli, "facade-tcp") catch |_| { assert(false) }
+    TcpStream.shutdown(in cli, Shutdown.Write) catch |_| { assert(false) }
+    var out_tcp = String.new()
+    let tn = stream.read_to_string(inout srv, inout out_tcp) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert((tn == 10usize) and (String.as_str(out_tcp) == "facade-tcp"))
+    assert(TcpStream.close(inout cli) == 0)
+    assert(TcpStream.close(inout srv) == 0)
+    assert(TcpListener.close(inout lis) == 0)
+
+    // 4. UDP facade loopback.
+    var u1 = UdpSocket.bind_addr(SocketAddr.V4(SocketAddrV4.localhost(0u16))) catch |_| {
+        assert(false)
+        UdpSocket.{ fd: -1 }
+    }
+    var u2 = UdpSocket.bind_addr(SocketAddr.V4(SocketAddrV4.localhost(0u16))) catch |_| {
+        assert(false)
+        UdpSocket.{ fd: -1 }
+    }
+    let u2_addr = UdpSocket.local_addr_any(in u2) catch |_| {
+        assert(false)
+        SocketAddr.V4(SocketAddrV4.localhost(0u16))
+    }
+    assert((UdpSocket.send_to_addr(in u1, "udp", u2_addr) catch |_| {
+        assert(false)
+        0usize
+        }) == 3usize)
+    var ubuf = NetFacadeBuf.{ ..zeroed }
+    var us = Slice.as_mut(inout ubuf.bytes)
+    let (un, _) = UdpSocket.recv_from_addr(in u2, inout us) catch |_| {
+        assert(false)
+        (0usize, u2_addr)
+    }
+    assert((un == 3usize) and (Slice.sub(Slice.as_view(ubuf.bytes), 0usize, 3usize) == "udp"))
+    assert(UdpSocket.close(inout u1) == 0)
+    assert(UdpSocket.close(inout u2) == 0)
+
+    // 5. Unix facade listener, stream pair, and MAX_SCM_FDS.
+    assert(MAX_SCM_FDS == 64usize)
+    let (ux0, ux1) = UnixStream.pair() catch |_| {
+        assert(false)
+        (UnixStream.{ fd: -1 }, UnixStream.{ fd: -1 })
+    }
+    var ua = ux0
+    var ub = ux1
+    stream.write_str(inout ua, "ux") catch |_| { assert(false) }
+    UnixStream.shutdown(in ua, Shutdown.Write) catch |_| { assert(false) }
+    var out_ux = String.new()
+    let uxn = stream.read_to_string(inout ub, inout out_ux) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert((uxn == 2usize) and (String.as_str(out_ux) == "ux"))
+    assert(UnixStream.close(inout ua) == 0)
+    assert(UnixStream.close(inout ub) == 0)
+
+    let sock_dir = make_facade_sock_dir()
+    let sock_path = String.fmt("{}/facade.sock", String.as_str(sock_dir))
+    var ulis = UnixListener.bind(String.as_str(sock_path)) catch |_| {
+        assert(false)
+        UnixListener.{ fd: -1 }
+    }
+    var ucli = UnixStream.connect(String.as_str(sock_path)) catch |_| {
+        assert(false)
+        UnixStream.{ fd: -1 }
+    }
+    var usrv = UnixListener.accept(in ulis) catch |_| {
+        assert(false)
+        UnixStream.{ fd: -1 }
+    }
+    stream.write_str(inout ucli, "ul") catch |_| { assert(false) }
+    UnixStream.shutdown(in ucli, Shutdown.Write) catch |_| { assert(false) }
+    var ul_out = String.new()
+    let uln = stream.read_to_string(inout usrv, inout ul_out) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert((uln == 2usize) and (String.as_str(ul_out) == "ul"))
+    assert(UnixStream.close(inout ucli) == 0)
+    assert(UnixStream.close(inout usrv) == 0)
+    assert(UnixListener.close(inout ulis) == 0)
+    assert(linux.unlinkat(linux.AT_FDCWD, String.as_str(sock_path), 0) == 0)
+    assert(linux.unlinkat(linux.AT_FDCWD, String.as_str(sock_dir), linux.AT_REMOVEDIR) == 0)
+}
+
+test "std net facade re-exports addr tcp udp unix and resolve with zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(131072usize, 2048usize)
+    with Alloc = ta {
+        verify_net_facade()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}

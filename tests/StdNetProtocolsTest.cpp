@@ -34,12 +34,12 @@ constexpr const char* kPortableModules[] = {
 
 #if defined(__linux__) && defined(__x86_64__)
 constexpr const char* kLinuxModules[] = {
-    "dns.stria",
-    "http.stria",
+    "dns.stria", "http.stria", "net/tcp.stria", "net/udp.stria", "net/unix.stria", "net/resolve.stria", "net.stria",
 };
 
 constexpr const char* kAllModules[] = {
-    "net/addr.stria", "mime.stria", "url.stria", "dns.stria", "http.stria", "ws.stria",
+    "net/addr.stria", "net/tcp.stria", "net/udp.stria", "net/unix.stria", "net/resolve.stria", "net.stria",
+    "mime.stria",     "url.stria",     "dns.stria",     "http.stria",     "ws.stria",
 };
 
 constexpr std::string_view kCombinedMainSrc = R"(
@@ -678,6 +678,378 @@ fn main() needs Alloc {
 }
 )stria";
 
+constexpr std::string_view kDualStackSocketsAndResolveMainSrc = R"stria(
+module main
+
+import std/http as http
+import std/io/stream as stream
+import std/net as net
+import std/os/linux as linux
+import std/rand/entropy as entropy
+
+@flat
+struct SmallNetBuf {
+    bytes: [u8; 64],
+}
+
+@flat
+struct E2eRandBuf {
+    bytes: [u8; 8],
+}
+
+fn make_e2e_sock_dir() -> String needs Alloc {
+    let base = match linux.read_env("TMPDIR") {
+        .Some(v) => if String.len(v) > 0usize { move v } else { String.from_str("/tmp") },
+        .None => String.from_str("/tmp"),
+    }
+    var rb = E2eRandBuf.{ ..zeroed }
+    var rm = Slice.as_mut(inout rb.bytes)
+    let ok = entropy.fill(inout rm)
+    var r: u64 = 0u64
+    for i in 0usize..8usize {
+        r = (r << 8u64) | u64.from(rb.bytes[i])
+    }
+    if !ok {
+        r = r ^ bitcast.[u64](linux.clock_monotonic_ns())
+    }
+    let dir = String.fmt("{}/stria_net_e2e_{}_{}", String.as_str(base), i64.from(linux.getpid()), r)
+    assert(linux.mkdirat(linux.AT_FDCWD, String.as_str(dir), 448u32) == 0)
+    move dir
+}
+
+fn main() needs Alloc {
+    // 1. Unified std/net facade addressing, constants, aliases, and resolver offline/hosts checks.
+    let lo4: net.Ipv4Addr = net.IPV4_LOCALHOST
+    let un4: net.IpV4 = net.IPV4_UNSPECIFIED
+    let lo6: net.IpV6 = net.IPV6_LOCALHOST
+    let un6: net.Ipv6Addr = net.IPV6_UNSPECIFIED
+    assert(net.IpV4.is_loopback(lo4) and net.IpV4.is_unspecified(un4))
+    assert(net.Ipv6Addr.is_loopback(in lo6) and net.Ipv6Addr.is_unspecified(in un6))
+    assert(net.MAX_SCM_FDS == 64usize)
+
+    var saw_addr_err = false
+    let _ = net.IpAddr.parse("") catch |e| {
+        let ae: net.AddrParseError = e
+        saw_addr_err = net.AddrParseError.eq(in ae, in net.AddrParseError.Empty)
+        net.IpAddr.V4(net.IPV4_UNSPECIFIED)
+    }
+    assert(saw_addr_err)
+
+    let (sh, sp) = net.split_host_port("[::1]:8443") catch |_| {
+        assert(false)
+        ("", 0u16)
+    }
+    assert((sh == "::1") and (sp == 8443u16))
+
+    let lit4 = net.lookup_host("127.0.0.1") catch |_| {
+        assert(false)
+        return
+    }
+    assert((Vec.len(lit4) == 1usize) and net.IpAddr.is_ipv4(in lit4[0usize]))
+
+    let lit4_p = net.lookup_host_port("127.0.0.1", 8081u16) catch |_| {
+        assert(false)
+        return
+    }
+    assert((Vec.len(lit4_p) == 1usize) and (net.SocketAddr.port(in lit4_p[0usize]) == 8081u16))
+
+    let lit6 = net.resolve_socket_addrs("[::1]:8443") catch |_| {
+        assert(false)
+        return
+    }
+    assert((Vec.len(lit6) == 1usize) and (net.SocketAddr.port(in lit6[0usize]) == 8443u16))
+    assert(net.IpAddr.is_ipv6(in net.SocketAddr.ip(in lit6[0usize])))
+
+    let hosts_cfg: Str = "127.0.0.1 backend.local\n::1 backend.local\n"
+    let resolved_ips = net.resolve_host_with_config("backend.local", hosts_cfg, "", 53u16) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Vec.len(resolved_ips) == 2usize)
+    let resolved_hp = net.resolve_host_port_with_config("backend.local", 8082u16, hosts_cfg, "", 53u16) catch |_| {
+        assert(false)
+        return
+    }
+    assert((Vec.len(resolved_hp) == 2usize) and (net.SocketAddr.port(in resolved_hp[0usize]) == 8082u16))
+    let resolved = net.resolve_socket_addrs_with_config("backend.local:8080", hosts_cfg, "", 53u16) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Vec.len(resolved) == 2usize)
+
+    // 2. TcpStream composing directly with http.write_request, http.write_response, BufStreamReader, and timeouts.
+    var lis = net.TcpListener.bind_addr(net.SocketAddr.V4(net.SocketAddrV4.localhost(0u16))) catch |_| {
+        assert(false)
+        return
+    }
+    let laddr = net.TcpListener.local_addr_any(in lis) catch |_| {
+        assert(false)
+        let _ = net.TcpListener.close(inout lis)
+        return
+    }
+    var cli = net.TcpStream.connect_addr(laddr) catch |_| {
+        assert(false)
+        let _ = net.TcpListener.close(inout lis)
+        return
+    }
+    let (srv0, peer) = net.TcpListener.accept_addr(in lis) catch |_| {
+        assert(false)
+        let _ = net.TcpStream.close(inout cli)
+        let _ = net.TcpListener.close(inout lis)
+        return
+    }
+    var srv = srv0
+    assert(net.SocketAddr.port(in peer) > 0u16)
+    net.TcpStream.set_nodelay(in cli, true) catch |_| { assert(false) }
+    net.TcpStream.set_keepalive(in cli, true) catch |_| { assert(false) }
+    assert(net.TcpStream.nodelay(in cli) catch |_| {
+        assert(false)
+        false
+    })
+
+    // Verify read timeout returns IoError.WouldBlock before sending data.
+    net.TcpStream.set_read_timeout_ms(in srv, 30u64) catch |_| { assert(false) }
+    var probe = SmallNetBuf.{ ..zeroed }
+    var psub = Slice.sub(Slice.as_mut(inout probe.bytes), 0usize, 4usize)
+    var saw_tcp_to = false
+    let _ = (stream.read_exact(inout srv, inout psub) catch |e| {
+        saw_tcp_to = stream.IoError.eq(in e, in stream.IoError.WouldBlock)
+    })
+    assert(saw_tcp_to)
+    net.TcpStream.set_read_timeout_ms(in srv, 0u64) catch |_| { assert(false) }
+
+    // Write an HTTP/1.1 request directly into TcpStream via http.write_request and read it via BufStreamReader.
+    var hdrs = Vec.[http.Header].new()
+    http.set_header(inout hdrs, "Host", "backend.local") catch |_| { assert(false) }
+    var body = Vec.[u8].new()
+    Vec.extend_from_slice(inout body, "hello-tcp-http")
+    let req = http.Request.{
+        method: String.from_str("POST"),
+        target: String.from_str("/submit"),
+        version: String.from_str("HTTP/1.1"),
+        headers: move hdrs,
+        body: move body,
+    }
+    http.write_request(inout cli, in req) catch |_| { assert(false) }
+    net.TcpStream.shutdown(in cli, net.Shutdown.Write) catch |_| { assert(false) }
+
+    var req_raw = Vec.[u8].new()
+    var br = stream.BufStreamReader.[net.TcpStream].with_capacity(move srv, 32usize)
+    let got_req = stream.read_to_end(inout br, inout req_raw) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(got_req > 0usize)
+    let parsed_req = http.Request.parse(Vec.as_slice(req_raw)) catch |_| {
+        assert(false)
+        var srv_err = stream.BufStreamReader.[net.TcpStream].into_inner(move br)
+        let _ = net.TcpStream.close(inout srv_err)
+        let _ = net.TcpStream.close(inout cli)
+        let _ = net.TcpListener.close(inout lis)
+        return
+    }
+    assert(String.as_str(parsed_req.target) == "/submit")
+    assert(Vec.as_slice(parsed_req.body) == "hello-tcp-http")
+
+    // Write an HTTP/1.1 response back via BufStreamWriter[TcpStream] and http.write_response.
+    var srv_back = stream.BufStreamReader.[net.TcpStream].into_inner(move br)
+    var bw = stream.BufStreamWriter.[net.TcpStream].with_capacity(move srv_back, 32usize)
+    var resp_body = Vec.[u8].new()
+    Vec.extend_from_slice(inout resp_body, "ok")
+    let resp = http.Response.{
+        version: String.from_str("HTTP/1.1"),
+        status: 200u16,
+        reason: String.from_str("OK"),
+        headers: Vec.[http.Header].new(),
+        body: move resp_body,
+    }
+    http.write_response(inout bw, in resp) catch |_| { assert(false) }
+    var srv_done = stream.BufStreamWriter.[net.TcpStream].into_inner(move bw) catch |_| {
+        assert(false)
+        net.TcpStream.{ fd: -1 }
+    }
+    net.TcpStream.shutdown(in srv_done, net.Shutdown.Write) catch |_| { assert(false) }
+
+    var resp_cur = stream.Cursor.new()
+    let copied = stream.copy(inout cli, inout resp_cur) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert(copied > 0u64)
+    let parsed_resp = http.Response.parse(stream.Cursor.as_slice(in resp_cur)) catch |_| {
+        assert(false)
+        let _ = net.TcpStream.close(inout srv_done)
+        let _ = net.TcpStream.close(inout cli)
+        let _ = net.TcpListener.close(inout lis)
+        return
+    }
+    assert((parsed_resp.status == 200u16) and (Vec.as_slice(parsed_resp.body) == "ok"))
+    assert(net.TcpStream.close(inout srv_done) == 0)
+    assert(net.TcpStream.close(inout cli) == 0)
+    assert(net.TcpListener.close(inout lis) == 0)
+
+    // 3. UnixListener and UnixStream pair with stream traits, timeout, and shutdown.
+    let (ua0, ub0) = net.UnixStream.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var ua = ua0
+    var ub = ub0
+    net.UnixStream.set_read_timeout_ms(in ub, 30u64) catch |_| { assert(false) }
+    var ux_probe = SmallNetBuf.{ ..zeroed }
+    var ux_psub = Slice.sub(Slice.as_mut(inout ux_probe.bytes), 0usize, 4usize)
+    var saw_ux_to = false
+    let _ = (stream.read_exact(inout ub, inout ux_psub) catch |e| {
+        saw_ux_to = stream.IoError.eq(in e, in stream.IoError.WouldBlock)
+    })
+    assert(saw_ux_to)
+    net.UnixStream.set_read_timeout_ms(in ub, 0u64) catch |_| { assert(false) }
+
+    stream.write_str(inout ua, "unix-stream-ok") catch |_| { assert(false) }
+    net.UnixStream.shutdown(in ua, net.Shutdown.Write) catch |_| { assert(false) }
+    var ux_out = String.new()
+    let ux_n = stream.read_to_string(inout ub, inout ux_out) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert((ux_n == 14usize) and (String.as_str(ux_out) == "unix-stream-ok"))
+    assert(net.UnixStream.close(inout ua) == 0)
+    assert(net.UnixStream.close(inout ub) == 0)
+
+    let ux_dir = make_e2e_sock_dir()
+    let ux_path = String.fmt("{}/e2e.sock", String.as_str(ux_dir))
+    var ulis = net.UnixListener.bind(String.as_str(ux_path)) catch |_| {
+        assert(false)
+        net.UnixListener.{ fd: -1 }
+    }
+    var ucli = net.UnixStream.connect(String.as_str(ux_path)) catch |_| {
+        assert(false)
+        net.UnixStream.{ fd: -1 }
+    }
+    var usrv = net.UnixListener.accept(in ulis) catch |_| {
+        assert(false)
+        net.UnixStream.{ fd: -1 }
+    }
+    stream.write_str(inout ucli, "ul-e2e") catch |_| { assert(false) }
+    net.UnixStream.shutdown(in ucli, net.Shutdown.Write) catch |_| { assert(false) }
+    var ul_out = String.new()
+    let ul_n = stream.read_to_string(inout usrv, inout ul_out) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert((ul_n == 6usize) and (String.as_str(ul_out) == "ul-e2e"))
+    assert(net.UnixStream.close(inout ucli) == 0)
+    assert(net.UnixStream.close(inout usrv) == 0)
+    assert(net.UnixListener.close(inout ulis) == 0)
+    assert(linux.unlinkat(linux.AT_FDCWD, String.as_str(ux_path), 0) == 0)
+    assert(linux.unlinkat(linux.AT_FDCWD, String.as_str(ux_dir), linux.AT_REMOVEDIR) == 0)
+
+    // 4. Connected UDP and silent-UDP resolver timeout check.
+    var u1 = net.UdpSocket.bind_addr(net.SocketAddr.V4(net.SocketAddrV4.localhost(0u16))) catch |_| {
+        assert(false)
+        return
+    }
+    var u2 = net.UdpSocket.bind_addr(net.SocketAddr.V4(net.SocketAddrV4.localhost(0u16))) catch |_| {
+        assert(false)
+        let _ = net.UdpSocket.close(inout u1)
+        return
+    }
+    let u2_addr = net.UdpSocket.local_addr_any(in u2) catch |_| {
+        assert(false)
+        net.SocketAddr.V4(net.SocketAddrV4.localhost(0u16))
+    }
+    net.UdpSocket.connect_addr(in u1, u2_addr) catch |_| { assert(false) }
+    assert((net.UdpSocket.send(in u1, "ping-u") catch |_| {
+        assert(false)
+        0usize
+    }) == 6usize)
+    var ub2 = SmallNetBuf.{ ..zeroed }
+    var us2 = Slice.as_mut(inout ub2.bytes)
+    let (un, _) = net.UdpSocket.recv_from_addr(in u2, inout us2) catch |_| {
+        assert(false)
+        (0usize, u2_addr)
+    }
+    assert((un == 6usize) and (Slice.sub(Slice.as_view(ub2.bytes), 0usize, 6usize) == "ping-u"))
+
+    let silent_port = net.SocketAddr.port(in u2_addr)
+    var saw_dns_to = false
+    let _ = net.resolve_host_with_timeout_ms("no-reply.invalid", "", "nameserver 127.0.0.1\noptions attempts:1\n", silent_port, 35u64) catch |e| {
+        saw_dns_to = net.ResolveError.eq(in e, in net.ResolveError.Timeout)
+        Vec.[net.IpAddr].new()
+    }
+    assert(saw_dns_to)
+    assert(net.UdpSocket.close(inout u1) == 0)
+    assert(net.UdpSocket.close(inout u2) == 0)
+
+    // 5. Optional IPv6 loopback live TCP + UDP check (skips only if kernel disables IPv6).
+    var v6_off = false
+    var lis6 = net.TcpListener.bind_addr(net.SocketAddr.V6(net.SocketAddrV6.localhost(0u16))) catch |e| {
+        if (e == linux.EAFNOSUPPORT) or (e == linux.EADDRNOTAVAIL) {
+            v6_off = true
+        } else {
+            assert(false)
+        }
+        net.TcpListener.{ fd: -1 }
+    }
+    if !v6_off {
+        let la6 = net.TcpListener.local_addr_any(in lis6) catch |_| {
+            assert(false)
+            net.SocketAddr.V6(net.SocketAddrV6.localhost(0u16))
+        }
+        var c6 = net.TcpStream.connect_addr(la6) catch |_| {
+            assert(false)
+            net.TcpStream.{ fd: -1 }
+        }
+        let (s6_0, p6) = net.TcpListener.accept_addr(in lis6) catch |_| {
+            assert(false)
+            (net.TcpStream.{ fd: -1 }, la6)
+        }
+        var s6 = s6_0
+        assert(net.IpAddr.is_ipv6(in net.SocketAddr.ip(in p6)))
+        stream.write_str(inout c6, "v6-stream") catch |_| { assert(false) }
+        net.TcpStream.shutdown(in c6, net.Shutdown.Write) catch |_| { assert(false) }
+        var v6_out = String.new()
+        let v6_n = stream.read_to_string(inout s6, inout v6_out) catch |_| {
+            assert(false)
+            0usize
+        }
+        assert((v6_n == 9usize) and (String.as_str(v6_out) == "v6-stream"))
+        assert(net.TcpStream.close(inout c6) == 0)
+        assert(net.TcpStream.close(inout s6) == 0)
+        assert(net.TcpListener.close(inout lis6) == 0)
+
+        var u6a = net.UdpSocket.bind_addr(net.SocketAddr.V6(net.SocketAddrV6.localhost(0u16))) catch |_| {
+            assert(false)
+            net.UdpSocket.{ fd: -1 }
+        }
+        var u6b = net.UdpSocket.bind_addr(net.SocketAddr.V6(net.SocketAddrV6.localhost(0u16))) catch |_| {
+            assert(false)
+            net.UdpSocket.{ fd: -1 }
+        }
+        let u6b_addr = net.UdpSocket.local_addr_any(in u6b) catch |_| {
+            assert(false)
+            net.SocketAddr.V6(net.SocketAddrV6.localhost(0u16))
+        }
+        assert((net.UdpSocket.send_to_addr(in u6a, "v6-udp", u6b_addr) catch |_| {
+            assert(false)
+            0usize
+        }) == 6usize)
+        var u6buf = SmallNetBuf.{ ..zeroed }
+        var u6s = Slice.as_mut(inout u6buf.bytes)
+        let (u6n, u6src) = net.UdpSocket.recv_from_addr(in u6b, inout u6s) catch |_| {
+            assert(false)
+            (0usize, u6b_addr)
+        }
+        assert((u6n == 6usize) and net.IpAddr.is_ipv6(in net.SocketAddr.ip(in u6src)))
+        assert(Slice.sub(Slice.as_view(u6buf.bytes), 0usize, 6usize) == "v6-udp")
+        assert(net.UdpSocket.close(inout u6a) == 0)
+        assert(net.UdpSocket.close(inout u6b) == 0)
+    }
+
+    io.println("dual stack sockets streams resolve ok")
+}
+)stria";
+
 void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::filesystem::path& workDir,
                             std::string_view expectedStdout, const std::string& binPrefix)
 {
@@ -899,6 +1271,62 @@ version = "0.1.0"
     EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stdoutText << "\n" << nativeRun.stderrText;
     EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
     EXPECT_EQ(nativeRun.stdoutText, "ipv6 dns http mime ok\n");
+}
+
+TEST(StdNetProtocolsTest, DualStackSocketsStreamsAndResolveEndToEndAllThreeBackends)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_dualstack_net_e2e");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "dualstacknete2e"
+version = "0.1.0"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", kDualStackSocketsAndResolveMainSrc));
+
+    constexpr std::string_view kExpected = "dual stack sockets streams resolve ok\n";
+
+    // 1. Bootstrap compiler (C11).
+    const ProcResult runRes = runCommand({STRIA_BIN_PATH, "run", guard.path().string()});
+    ASSERT_EQ(runRes.exitCode, 0) << "stderr:\n" << runRes.stderrText;
+    EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
+    EXPECT_EQ(runRes.stdoutText, kExpected);
+
+    const auto cPath = guard.path() / "dualstacknete2e_boot.c";
+    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", cPath.string()});
+    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+    compileAndRunStrictC11(cPath, guard.path(), kExpected, "dualstacknete2e_boot_cc");
+
+    // 2. Self-hosted compiler C11 backend (stria emit-c).
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+    const auto selfCPath = guard.path() / "dualstacknete2e_self.c";
+    const ProcResult selfEmitRes =
+        runCommand({selfHost->native.string(), "emit-c", guard.path().string(), "-o", selfCPath.string()});
+    ASSERT_EQ(selfEmitRes.exitCode, 0) << selfEmitRes.stdoutText << "\n" << selfEmitRes.stderrText;
+    EXPECT_TRUE(selfEmitRes.stderrText.empty()) << selfEmitRes.stderrText;
+    compileAndRunStrictC11(selfCPath, guard.path(), kExpected, "dualstacknete2e_self_cc");
+
+    // 3. Self-hosted native x86-64 backend under empty PATH.
+    const auto nativeBin = guard.path() / "dualstacknete2e_native";
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult buildRes =
+            runCommand({selfHost->native.string(), "build-native", guard.path().string(), "-o", nativeBin.string()});
+        ASSERT_EQ(buildRes.exitCode, 0) << buildRes.stdoutText << "\n" << buildRes.stderrText;
+        EXPECT_TRUE(buildRes.stderrText.empty()) << buildRes.stderrText;
+    }
+
+    const ProcResult nativeRun = runCommand({nativeBin.string()});
+    EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stdoutText << "\n" << nativeRun.stderrText;
+    EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
+    EXPECT_EQ(nativeRun.stdoutText, kExpected);
 }
 #endif
 

@@ -5,16 +5,65 @@ module std/net/tcp
 
 // Targets Linux x86-64 via std/os/linux.
 
+import std/io/stream as stream
+import std/mem as mem
 import std/net/addr as addr
 import std/os/linux as linux
+import std/traits as traits
 
 const DEFAULT_BACKLOG: i32 = 128
+const MAX_TIMEOUT_MS_U64: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
 
+// Selects which half of a full-duplex stream connection to shut down.
+@flat
+pub enum Shutdown {
+    Read,
+    Write,
+    Both,
+}
+
+impl traits.Eq for Shutdown {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Read => match b { .Read => true, _ => false },
+            .Write => match b { .Write => true, _ => false },
+            .Both => match b { .Both => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for Shutdown {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Read => String.push_str(inout out, "read"),
+            .Write => String.push_str(inout out, "write"),
+            .Both => String.push_str(inout out, "both"),
+        }
+    }
+}
+
+impl traits.Debug for Shutdown {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Read => String.push_str(inout out, "Shutdown.Read"),
+            .Write => String.push_str(inout out, "Shutdown.Write"),
+            .Both => String.push_str(inout out, "Shutdown.Both"),
+        }
+    }
+}
+
+// Owning handle for a listening TCP socket descriptor on Linux x86-64.
+// Dropping TcpListener does not close its descriptor because Stria has no user-defined Drop hooks.
+// Close handles via TcpListener.close(inout l) or defer { let _ = TcpListener.close(inout l) } across '?' paths.
 @flat
 pub struct TcpListener {
     fd: i32,
 }
 
+// Owning handle for a connected TCP stream descriptor on Linux x86-64.
+// Dropping TcpStream does not close its descriptor because Stria has no user-defined Drop hooks.
+// Close handles via TcpStream.close(inout s) or defer { let _ = TcpStream.close(inout s) } across '?' paths.
+// When wrapping TcpStream in BufStreamWriter, call flush before into_inner so flush errors do not leak the descriptor.
 @flat
 pub struct TcpStream {
     fd: i32,
@@ -25,15 +74,101 @@ struct EchoBuf {
     bytes: [u8; 32],
 }
 
+fn shutdown_to_linux(how: Shutdown) -> i32 {
+    match how {
+        .Read => linux.SHUT_RD,
+        .Write => linux.SHUT_WR,
+        .Both => linux.SHUT_RDWR,
+    }
+}
+
+fn socket_addr_from_any(raw: linux.SockAddrAnyRaw) -> addr.SocketAddr fails i32 {
+    if raw.family == u16.trunc(linux.AF_INET) {
+        return addr.SocketAddr.V4(addr.SocketAddrV4.new(addr.IpV4.from_u32_be(raw.ipv4_be), raw.port))
+    }
+    if raw.family == u16.trunc(linux.AF_INET6) {
+        return addr.SocketAddr.V6(addr.SocketAddrV6.new(
+            addr.Ipv6Addr.from_octets(raw.ipv6),
+            raw.port,
+            raw.flowinfo,
+            raw.scope_id,
+        ))
+    }
+    fail linux.EAFNOSUPPORT
+}
+
+fn set_timeout_option(fd: i32, optname: i32, timeout_ms: u64) fails i32 {
+    if timeout_ms > MAX_TIMEOUT_MS_U64 {
+        fail linux.EINVAL
+    }
+    let rc = linux.setsockopt_timeval_ms(fd, optname, i64.trunc(timeout_ms))
+    if rc < 0 {
+        fail -rc
+    }
+}
+
 impl TcpListener {
     // Binds and listens for IPv4 TCP connections on sa with SOCK_CLOEXEC and SO_REUSEADDR.
     pub fn bind(sa: addr.SocketAddrV4) -> Self fails i32 {
-        let fd = linux.socket(linux.AF_INET, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
+        Self.bind_addr(addr.SocketAddr.V4(sa))?
+    }
+
+    // Binds and listens for IPv4 or IPv6 TCP connections on sa with SOCK_CLOEXEC and SO_REUSEADDR.
+    pub fn bind_addr(sa: addr.SocketAddr) -> Self fails i32 {
+        match sa {
+            .V4(v4) => {
+                let fd = linux.socket(linux.AF_INET, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
+                if fd < 0 {
+                    fail -fd
+                }
+                let _ = linux.setsockopt_i32(fd, linux.SOL_SOCKET, linux.SO_REUSEADDR, 1)
+                let brc = linux.bind_ipv4(fd, addr.IpV4.to_u32_be(v4.ip), v4.port)
+                if brc < 0 {
+                    let _ = linux.close(fd)
+                    fail -brc
+                }
+                let lrc = linux.listen(fd, DEFAULT_BACKLOG)
+                if lrc < 0 {
+                    let _ = linux.close(fd)
+                    fail -lrc
+                }
+                Self.{ fd: fd }
+            }
+            .V6(v6) => {
+                let fd = linux.socket(linux.AF_INET6, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
+                if fd < 0 {
+                    fail -fd
+                }
+                let _ = linux.setsockopt_i32(fd, linux.SOL_SOCKET, linux.SO_REUSEADDR, 1)
+                let brc = linux.bind_v6(fd, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id)
+                if brc < 0 {
+                    let _ = linux.close(fd)
+                    fail -brc
+                }
+                let lrc = linux.listen(fd, DEFAULT_BACKLOG)
+                if lrc < 0 {
+                    let _ = linux.close(fd)
+                    fail -lrc
+                }
+                Self.{ fd: fd }
+            }
+        }
+    }
+
+    // Binds an IPv6 TCP listener on sa after setting IPV6_V6ONLY to v6_only.
+    pub fn bind_addr_v6_only(sa: addr.SocketAddrV6, v6_only: bool) -> Self fails i32 {
+        let fd = linux.socket(linux.AF_INET6, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
         if fd < 0 {
             fail -fd
         }
         let _ = linux.setsockopt_i32(fd, linux.SOL_SOCKET, linux.SO_REUSEADDR, 1)
-        let brc = linux.bind_ipv4(fd, addr.IpV4.to_u32_be(sa.ip), sa.port)
+        let v6_flag = if v6_only { 1 } else { 0 }
+        let orc = linux.setsockopt_i32(fd, linux.IPPROTO_IPV6, linux.IPV6_V6ONLY, v6_flag)
+        if orc < 0 {
+            let _ = linux.close(fd)
+            fail -orc
+        }
+        let brc = linux.bind_v6(fd, sa.ip.octets, sa.port, sa.flowinfo, sa.scope_id)
         if brc < 0 {
             let _ = linux.close(fd)
             fail -brc
@@ -46,7 +181,12 @@ impl TcpListener {
         Self.{ fd: fd }
     }
 
-    // Returns the bound local socket address of listener l.
+    // Returns the underlying raw file descriptor.
+    pub fn raw_fd(in l: Self) -> i32 {
+        l.fd
+    }
+
+    // Returns the bound local IPv4 socket address of listener l.
     pub fn local_addr(in l: Self) -> addr.SocketAddrV4 fails i32 {
         let (rc, ip_be, port) = linux.getsockname_ipv4(l.fd)
         if rc < 0 {
@@ -55,19 +195,68 @@ impl TcpListener {
         addr.SocketAddrV4.new(addr.IpV4.from_u32_be(ip_be), port)
     }
 
-    // Returns the bound local TCP port of listener l.
-    pub fn local_port(in l: Self) -> u16 fails i32 {
-        let sa = Self.local_addr(in l)?
-        sa.port
+    // Returns the bound local IPv4 or IPv6 socket address of listener l.
+    pub fn local_addr_any(in l: Self) -> addr.SocketAddr fails i32 {
+        let (rc, raw) = linux.getsockname_any(l.fd)
+        if rc < 0 {
+            fail -rc
+        }
+        socket_addr_from_any(raw)?
     }
 
-    // Accepts an incoming TCP connection with SOCK_CLOEXEC and returns the stream and peer address.
+    // Returns the bound local TCP port of listener l for either IPv4 or IPv6.
+    pub fn local_port(in l: Self) -> u16 fails i32 {
+        let sa = Self.local_addr_any(in l)?
+        addr.SocketAddr.port(in sa)
+    }
+
+    // Accepts an incoming IPv4 TCP connection with SOCK_CLOEXEC and returns the stream and peer address.
     pub fn accept(in l: Self) -> (TcpStream, addr.SocketAddrV4) fails i32 {
         let (cfd, ip_be, port) = linux.accept4_ipv4(l.fd, linux.SOCK_CLOEXEC)
         if cfd < 0 {
             fail -cfd
         }
         (TcpStream.{ fd: cfd }, addr.SocketAddrV4.new(addr.IpV4.from_u32_be(ip_be), port))
+    }
+
+    // Accepts an incoming IPv4 or IPv6 TCP connection with SOCK_CLOEXEC and returns the stream and peer address.
+    pub fn accept_addr(in l: Self) -> (TcpStream, addr.SocketAddr) fails i32 {
+        let (cfd, raw) = linux.accept4_any(l.fd, linux.SOCK_CLOEXEC)
+        if cfd < 0 {
+            fail -cfd
+        }
+        let peer = socket_addr_from_any(raw) catch |e| {
+            let _ = linux.close(cfd)
+            fail e
+        }
+        (TcpStream.{ fd: cfd }, peer)
+    }
+
+    // Sets SO_RCVTIMEO on listener l in milliseconds (0 disables the timeout).
+    pub fn set_read_timeout_ms(in l: Self, timeout_ms: u64) fails i32 {
+        set_timeout_option(l.fd, linux.SO_RCVTIMEO, timeout_ms)?
+    }
+
+    // Sets SO_SNDTIMEO on listener l in milliseconds (0 disables the timeout).
+    pub fn set_write_timeout_ms(in l: Self, timeout_ms: u64) fails i32 {
+        set_timeout_option(l.fd, linux.SO_SNDTIMEO, timeout_ms)?
+    }
+
+    // Enables or disables O_NONBLOCK on listener l.
+    pub fn set_nonblocking(in l: Self, nonblocking: bool) fails i32 {
+        let rc = linux.set_nonblocking(l.fd, nonblocking)
+        if rc < 0 {
+            fail -rc
+        }
+    }
+
+    // Reports the IPV6_V6ONLY option state on an IPv6 listener.
+    pub fn only_v6(in l: Self) -> bool fails i32 {
+        let (rc, val) = linux.getsockopt_i32(l.fd, linux.IPPROTO_IPV6, linux.IPV6_V6ONLY)
+        if rc < 0 {
+            fail -rc
+        }
+        val != 0
     }
 
     // Closes listener l and marks its descriptor invalid.
@@ -84,16 +273,60 @@ impl TcpListener {
 impl TcpStream {
     // Connects a TCP stream to IPv4 socket address sa with SOCK_CLOEXEC.
     pub fn connect(sa: addr.SocketAddrV4) -> Self fails i32 {
-        let fd = linux.socket(linux.AF_INET, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
-        if fd < 0 {
-            fail -fd
+        Self.connect_addr(addr.SocketAddr.V4(sa))?
+    }
+
+    // Connects a TCP stream to IPv4 or IPv6 socket address sa with SOCK_CLOEXEC.
+    pub fn connect_addr(sa: addr.SocketAddr) -> Self fails i32 {
+        match sa {
+            .V4(v4) => {
+                let fd = linux.socket(linux.AF_INET, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
+                if fd < 0 {
+                    fail -fd
+                }
+                let rc = linux.connect_ipv4(fd, addr.IpV4.to_u32_be(v4.ip), v4.port)
+                if rc < 0 {
+                    let _ = linux.close(fd)
+                    fail -rc
+                }
+                Self.{ fd: fd }
+            }
+            .V6(v6) => {
+                let fd = linux.socket(linux.AF_INET6, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
+                if fd < 0 {
+                    fail -fd
+                }
+                let rc = linux.connect_v6(fd, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id)
+                if rc < 0 {
+                    let _ = linux.close(fd)
+                    fail -rc
+                }
+                Self.{ fd: fd }
+            }
         }
-        let rc = linux.connect_ipv4(fd, addr.IpV4.to_u32_be(sa.ip), sa.port)
+    }
+
+    // Returns the underlying raw file descriptor.
+    pub fn raw_fd(in s: Self) -> i32 {
+        s.fd
+    }
+
+    // Returns the local IPv4 or IPv6 socket address of stream s.
+    pub fn local_addr_any(in s: Self) -> addr.SocketAddr fails i32 {
+        let (rc, raw) = linux.getsockname_any(s.fd)
         if rc < 0 {
-            let _ = linux.close(fd)
             fail -rc
         }
-        Self.{ fd: fd }
+        socket_addr_from_any(raw)?
+    }
+
+    // Returns the remote peer IPv4 or IPv6 socket address of stream s.
+    pub fn peer_addr_any(in s: Self) -> addr.SocketAddr fails i32 {
+        let (rc, raw) = linux.getpeername_any(s.fd)
+        if rc < 0 {
+            fail -rc
+        }
+        socket_addr_from_any(raw)?
     }
 
     // Reads bytes from stream s into buf and returns the byte count (0 on EOF).
@@ -130,8 +363,70 @@ impl TcpStream {
         }
     }
 
-    // Shuts down read, write, or both halves of stream s.
-    pub fn shutdown(in s: Self, how: i32) -> i32 {
+    // Enables or disables TCP_NODELAY (Nagle algorithm bypass) on stream s.
+    pub fn set_nodelay(in s: Self, nodelay: bool) fails i32 {
+        let val = if nodelay { 1 } else { 0 }
+        let rc = linux.setsockopt_i32(s.fd, linux.IPPROTO_TCP, linux.TCP_NODELAY, val)
+        if rc < 0 {
+            fail -rc
+        }
+    }
+
+    // Reports whether TCP_NODELAY is enabled on stream s.
+    pub fn nodelay(in s: Self) -> bool fails i32 {
+        let (rc, val) = linux.getsockopt_i32(s.fd, linux.IPPROTO_TCP, linux.TCP_NODELAY)
+        if rc < 0 {
+            fail -rc
+        }
+        val != 0
+    }
+
+    // Enables or disables SO_KEEPALIVE on stream s.
+    pub fn set_keepalive(in s: Self, keepalive: bool) fails i32 {
+        let val = if keepalive { 1 } else { 0 }
+        let rc = linux.setsockopt_i32(s.fd, linux.SOL_SOCKET, linux.SO_KEEPALIVE, val)
+        if rc < 0 {
+            fail -rc
+        }
+    }
+
+    // Reports whether SO_KEEPALIVE is enabled on stream s.
+    pub fn keepalive(in s: Self) -> bool fails i32 {
+        let (rc, val) = linux.getsockopt_i32(s.fd, linux.SOL_SOCKET, linux.SO_KEEPALIVE)
+        if rc < 0 {
+            fail -rc
+        }
+        val != 0
+    }
+
+    // Sets SO_RCVTIMEO on stream s in milliseconds (0 disables the timeout).
+    pub fn set_read_timeout_ms(in s: Self, timeout_ms: u64) fails i32 {
+        set_timeout_option(s.fd, linux.SO_RCVTIMEO, timeout_ms)?
+    }
+
+    // Sets SO_SNDTIMEO on stream s in milliseconds (0 disables the timeout).
+    pub fn set_write_timeout_ms(in s: Self, timeout_ms: u64) fails i32 {
+        set_timeout_option(s.fd, linux.SO_SNDTIMEO, timeout_ms)?
+    }
+
+    // Enables or disables O_NONBLOCK on stream s.
+    pub fn set_nonblocking(in s: Self, nonblocking: bool) fails i32 {
+        let rc = linux.set_nonblocking(s.fd, nonblocking)
+        if rc < 0 {
+            fail -rc
+        }
+    }
+
+    // Shuts down the read, write, or both halves of stream s.
+    pub fn shutdown(in s: Self, how: Shutdown) fails i32 {
+        let rc = linux.shutdown(s.fd, shutdown_to_linux(how))
+        if rc < 0 {
+            fail -rc
+        }
+    }
+
+    // Shuts down stream s using a raw Linux SHUT_* selector and returns 0 or negative errno.
+    pub fn shutdown_raw(in s: Self, how: i32) -> i32 {
         linux.shutdown(s.fd, how)
     }
 
@@ -143,6 +438,38 @@ impl TcpStream {
         let rc = linux.close(s.fd)
         s.fd = -1
         rc
+    }
+}
+
+impl stream.Read for TcpStream {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        if Slice.len(dst) == 0usize {
+            return 0usize
+        }
+        let nr = linux.read_mut(self.fd, inout dst)
+        if nr < 0i64 {
+            fail stream.io_error_from_linux_errno(i32.trunc(-nr))
+        }
+        usize.trunc(nr)
+    }
+}
+
+impl stream.Write for TcpStream {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        if Slice.len(src) == 0usize {
+            return 0usize
+        }
+        let nw = linux.send(self.fd, src, linux.MSG_NOSIGNAL)
+        if nw < 0i64 {
+            fail stream.io_error_from_linux_errno(i32.trunc(-nw))
+        }
+        usize.trunc(nw)
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {
+        if self.fd < 0 {
+            fail stream.io_error_from_linux_errno(linux.EBADF)
+        }
     }
 }
 
@@ -216,4 +543,186 @@ test "tcp loopback listener and stream exchange bytes on ephemeral port" {
 
     assert(TcpListener.close(inout listener) == 0)
     assert(TcpListener.close(inout listener) == 0)
+}
+
+fn verify_tcp_stream_and_options() needs Alloc {
+    assert(Shutdown.eq(in Shutdown.Read, in Shutdown.Read))
+    assert(!Shutdown.eq(in Shutdown.Read, in Shutdown.Write))
+    let sd_disp = traits.to_display_string(in Shutdown.Write)
+    assert(String.as_str(sd_disp) == "write")
+    let sd_dbg = traits.to_debug_string(in Shutdown.Both)
+    assert(String.as_str(sd_dbg) == "Shutdown.Both")
+
+    // IPv4 dual-stack bind_addr, connect_addr, accept_addr, options, timeouts, and stream traits.
+    var lis4 = TcpListener.bind_addr(addr.SocketAddr.V4(addr.SocketAddrV4.localhost(0u16))) catch |_| {
+        assert(false)
+        TcpListener.{ fd: -1 }
+    }
+    assert(TcpListener.raw_fd(in lis4) >= 0)
+    TcpListener.set_read_timeout_ms(in lis4, 200u64) catch |_| { assert(false) }
+    TcpListener.set_write_timeout_ms(in lis4, 200u64) catch |_| { assert(false) }
+    TcpListener.set_nonblocking(in lis4, true) catch |_| { assert(false) }
+    TcpListener.set_nonblocking(in lis4, false) catch |_| { assert(false) }
+    TcpListener.set_read_timeout_ms(in lis4, 0u64) catch |_| { assert(false) }
+    TcpListener.set_write_timeout_ms(in lis4, 0u64) catch |_| { assert(false) }
+    let laddr4 = TcpListener.local_addr_any(in lis4) catch |_| {
+        assert(false)
+        addr.SocketAddr.V4(addr.SocketAddrV4.localhost(0u16))
+    }
+    let port4 = addr.SocketAddr.port(in laddr4)
+    assert((port4 > 0u16) and addr.IpAddr.is_ipv4(in addr.SocketAddr.ip(in laddr4)))
+
+    var cli4 = TcpStream.connect_addr(laddr4) catch |_| {
+        assert(false)
+        TcpStream.{ fd: -1 }
+    }
+    let (srv4_0, peer4) = TcpListener.accept_addr(in lis4) catch |_| {
+        assert(false)
+        (TcpStream.{ fd: -1 }, laddr4)
+    }
+    var srv4 = srv4_0
+
+    let cli_local4 = TcpStream.local_addr_any(in cli4) catch |_| {
+        assert(false)
+        laddr4
+    }
+    let cli_peer4 = TcpStream.peer_addr_any(in cli4) catch |_| {
+        assert(false)
+        laddr4
+    }
+    assert(addr.SocketAddr.eq(in cli_local4, in peer4))
+    assert(addr.SocketAddr.port(in cli_peer4) == port4)
+
+    // Verify TCP_NODELAY, SO_KEEPALIVE, and O_NONBLOCK options.
+    TcpStream.set_nodelay(in cli4, true) catch |_| { assert(false) }
+    assert(TcpStream.nodelay(in cli4) catch |_| {
+        assert(false)
+        false
+    })
+    TcpStream.set_keepalive(in cli4, true) catch |_| { assert(false) }
+    assert(TcpStream.keepalive(in cli4) catch |_| {
+        assert(false)
+        false
+    })
+    TcpStream.set_nonblocking(in srv4, true) catch |_| { assert(false) }
+    TcpStream.set_nonblocking(in srv4, false) catch |_| { assert(false) }
+
+    // Verify read timeout returns EAGAIN on direct read and IoError.WouldBlock via stream.Read.
+    assert(TcpStream.raw_fd(in cli4) >= 0)
+    assert(TcpStream.raw_fd(in srv4) >= 0)
+    TcpStream.set_read_timeout_ms(in srv4, 30u64) catch |_| { assert(false) }
+    TcpStream.set_write_timeout_ms(in cli4, 500u64) catch |_| { assert(false) }
+    var tbuf = EchoBuf.{ ..zeroed }
+    var tsub_raw = Slice.sub(Slice.as_mut(inout tbuf.bytes), 0usize, 4usize)
+    var saw_raw_eagain = false
+    let _ = TcpStream.read(in srv4, inout tsub_raw) catch |e| {
+        saw_raw_eagain = (e == linux.EAGAIN) or (e == linux.EWOULDBLOCK)
+        0usize
+    }
+    assert(saw_raw_eagain)
+    var tsub = Slice.sub(Slice.as_mut(inout tbuf.bytes), 0usize, 4usize)
+    var saw_timeout = false
+    let _ = (stream.read_exact(inout srv4, inout tsub) catch |e| {
+        saw_timeout = stream.IoError.eq(in e, in stream.IoError.WouldBlock)
+    })
+    assert(saw_timeout)
+    TcpStream.set_read_timeout_ms(in srv4, 0u64) catch |_| { assert(false) }
+
+    // Compose TcpStream with BufStreamWriter, BufStreamReader, read_line, and copy.
+    var bw = stream.BufStreamWriter.[TcpStream].with_capacity(move cli4, 16usize)
+    stream.write_str(inout bw, "hello-line\nsecond-chunk") catch |_| { assert(false) }
+    var cli4_back = stream.BufStreamWriter.[TcpStream].into_inner(move bw) catch |_| {
+        assert(false)
+        TcpStream.{ fd: -1 }
+    }
+    TcpStream.shutdown(in cli4_back, Shutdown.Write) catch |_| { assert(false) }
+
+    var br = stream.BufStreamReader.[TcpStream].with_capacity(move srv4, 8usize)
+    var first_line = String.new()
+    let ln = stream.read_line(inout br, inout first_line) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert((ln == 11usize) and (String.as_str(first_line) == "hello-line\n"))
+
+    var sink = stream.Cursor.new()
+    let copied = stream.copy(inout br, inout sink) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert((copied == 12u64) and (stream.Cursor.as_str(in sink) == "second-chunk"))
+
+    var srv4_back = stream.BufStreamReader.[TcpStream].into_inner(move br)
+    assert(TcpStream.shutdown_raw(in srv4_back, linux.SHUT_RDWR) == 0)
+    assert(TcpStream.close(inout srv4_back) == 0)
+    assert(TcpStream.raw_fd(in srv4_back) == -1)
+    assert(TcpStream.close(inout cli4_back) == 0)
+    assert(TcpStream.raw_fd(in cli4_back) == -1)
+    assert(TcpListener.close(inout lis4) == 0)
+    assert(TcpListener.raw_fd(in lis4) == -1)
+
+    // IPv6 loopback dual-stack check (skips only if kernel disables IPv6).
+    var v6_unavailable = false
+    var lis6 = TcpListener.bind_addr_v6_only(addr.SocketAddrV6.localhost(0u16), true) catch |e| {
+        if (e == linux.EAFNOSUPPORT) or (e == linux.EADDRNOTAVAIL) {
+            v6_unavailable = true
+        } else {
+            assert(false)
+        }
+        TcpListener.{ fd: -1 }
+    }
+    if !v6_unavailable {
+        assert(TcpListener.only_v6(in lis6) catch |_| {
+            assert(false)
+            false
+        })
+        let laddr6 = TcpListener.local_addr_any(in lis6) catch |_| {
+            assert(false)
+            addr.SocketAddr.V6(addr.SocketAddrV6.localhost(0u16))
+        }
+        let port6 = addr.SocketAddr.port(in laddr6)
+        assert((port6 > 0u16) and addr.IpAddr.is_ipv6(in addr.SocketAddr.ip(in laddr6)))
+        let got_port6 = TcpListener.local_port(in lis6) catch |_| {
+            assert(false)
+            0u16
+        }
+        assert(got_port6 == port6)
+
+        var cli6 = TcpStream.connect_addr(laddr6) catch |_| {
+            assert(false)
+            TcpStream.{ fd: -1 }
+        }
+        let (srv6_0, peer6) = TcpListener.accept_addr(in lis6) catch |_| {
+            assert(false)
+            (TcpStream.{ fd: -1 }, laddr6)
+        }
+        var srv6 = srv6_0
+        let cli6_local = TcpStream.local_addr_any(in cli6) catch |_| {
+            assert(false)
+            laddr6
+        }
+        assert(addr.SocketAddr.eq(in cli6_local, in peer6))
+        TcpStream.write_all(in cli6, "v6-ok") catch |_| { assert(false) }
+        var rbuf6 = EchoBuf.{ ..zeroed }
+        let n6 = read_exact_test(in srv6, inout rbuf6, 5usize)
+        assert((n6 == 5usize) and (Slice.sub(Slice.as_view(rbuf6.bytes), 0usize, 5usize) == "v6-ok"))
+        assert(TcpStream.close(inout srv6) == 0)
+        assert(TcpStream.close(inout cli6) == 0)
+        assert(TcpListener.close(inout lis6) == 0)
+    }
+}
+
+test "tcp dual-stack options timeouts shutdown and stream traits have zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(65536usize, 1024usize)
+    with Alloc = ta {
+        verify_tcp_stream_and_options()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }
