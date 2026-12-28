@@ -1,0 +1,930 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/crypto/blake3
+
+import std/crypto/ct as ct
+import std/encoding/bin as bin
+import std/mem as mem
+
+pub const OUT_LEN: usize = 32usize
+pub const KEY_LEN: usize = 32usize
+pub const BLOCK_LEN: usize = 64usize
+pub const CHUNK_LEN: usize = 1024usize
+
+const CHUNK_START: u32 = 1u32 << 0u32
+const CHUNK_END: u32 = 1u32 << 1u32
+const PARENT: u32 = 1u32 << 2u32
+const ROOT: u32 = 1u32 << 3u32
+const KEYED_HASH: u32 = 1u32 << 4u32
+const DERIVE_KEY_CONTEXT: u32 = 1u32 << 5u32
+const DERIVE_KEY_MATERIAL: u32 = 1u32 << 6u32
+
+const IV: [u32; 8] = [
+    0x6A09E667u32, 0xBB67AE85u32, 0x3C6EF372u32, 0xA54FF53Au32,
+    0x510E527Fu32, 0x9B05688Cu32, 0x1F83D9ABu32, 0x5BE0CD19u32,
+]
+
+const MSG_PERMUTATION: [usize; 16] = [
+    2usize, 6usize, 3usize, 10usize, 7usize, 0usize, 4usize, 13usize,
+    1usize, 11usize, 12usize, 5usize, 9usize, 14usize, 15usize, 8usize,
+]
+
+@flat
+struct Words8 {
+    w: [u32; 8],
+}
+
+@flat
+struct Words16 {
+    w: [u32; 16],
+}
+
+@flat
+struct Bytes32 {
+    b: [u8; 32],
+}
+
+@flat
+struct Bytes64 {
+    b: [u8; 64],
+}
+
+@flat
+struct ChunkState {
+    chaining_value: [u32; 8],
+    chunk_counter: u64,
+    block: [u8; 64],
+    block_len: usize,
+    blocks_compressed: usize,
+    flags: u32,
+}
+
+// Represents the root compression node of a finalized BLAKE3 tree.
+@flat
+pub struct Output {
+    input_chaining_value: [u32; 8],
+    block_words: [u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+}
+
+// Streams extendable output bytes from a finalized BLAKE3 root node.
+@flat
+pub struct OutputReader {
+    output: Output,
+    block_counter: u64,
+    block_offset: usize,
+    block: [u8; 64],
+    cached_counter: u64,
+    has_cached: bool,
+    exhausted: bool,
+}
+
+// Streaming BLAKE3 hasher supporting unkeyed, keyed, and key-derivation modes.
+@flat
+pub struct Hasher {
+    chunk_state: ChunkState,
+    key_words: [u32; 8],
+    cv_stack: [u32; 432],
+    cv_stack_len: usize,
+    flags: u32,
+}
+
+fn rotr_u32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+fn zeroize_u32_8(inout words: [u32; 8]) {
+    let barrier = Atomic.[u32].new(0u32)
+    let z = Atomic.load(barrier, .seq_cst)
+    for i in 0usize..8usize {
+        words[i] = z
+    }
+    var acc: u32 = 0u32
+    for i in 0usize..8usize {
+        acc = acc | words[i]
+    }
+    Atomic.store(barrier, acc, .seq_cst)
+    let _ = Atomic.load(barrier, .seq_cst)
+}
+
+fn zeroize_u32_16(inout words: [u32; 16]) {
+    let barrier = Atomic.[u32].new(0u32)
+    let z = Atomic.load(barrier, .seq_cst)
+    for i in 0usize..16usize {
+        words[i] = z
+    }
+    var acc: u32 = 0u32
+    for i in 0usize..16usize {
+        acc = acc | words[i]
+    }
+    Atomic.store(barrier, acc, .seq_cst)
+    let _ = Atomic.load(barrier, .seq_cst)
+}
+
+fn zeroize_cv_stack(inout words: [u32; 432]) {
+    let barrier = Atomic.[u32].new(0u32)
+    let z = Atomic.load(barrier, .seq_cst)
+    for i in 0usize..432usize {
+        words[i] = z
+    }
+    var acc: u32 = 0u32
+    for i in 0usize..432usize {
+        acc = acc | words[i]
+    }
+    Atomic.store(barrier, acc, .seq_cst)
+    let _ = Atomic.load(barrier, .seq_cst)
+}
+
+fn g(inout st: Words16, a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+    st.w[a] = st.w[a] +% st.w[b] +% mx
+    st.w[d] = rotr_u32(st.w[d] ^ st.w[a], 16u32)
+    st.w[c] = st.w[c] +% st.w[d]
+    st.w[b] = rotr_u32(st.w[b] ^ st.w[c], 12u32)
+    st.w[a] = st.w[a] +% st.w[b] +% my
+    st.w[d] = rotr_u32(st.w[d] ^ st.w[a], 8u32)
+    st.w[c] = st.w[c] +% st.w[d]
+    st.w[b] = rotr_u32(st.w[b] ^ st.w[c], 7u32)
+}
+
+fn round_fn(inout st: Words16, m: Words16) {
+    g(inout st, 0usize, 4usize, 8usize, 12usize, m.w[0usize], m.w[1usize])
+    g(inout st, 1usize, 5usize, 9usize, 13usize, m.w[2usize], m.w[3usize])
+    g(inout st, 2usize, 6usize, 10usize, 14usize, m.w[4usize], m.w[5usize])
+    g(inout st, 3usize, 7usize, 11usize, 15usize, m.w[6usize], m.w[7usize])
+    g(inout st, 0usize, 5usize, 10usize, 15usize, m.w[8usize], m.w[9usize])
+    g(inout st, 1usize, 6usize, 11usize, 12usize, m.w[10usize], m.w[11usize])
+    g(inout st, 2usize, 7usize, 8usize, 13usize, m.w[12usize], m.w[13usize])
+    g(inout st, 3usize, 4usize, 9usize, 14usize, m.w[14usize], m.w[15usize])
+}
+
+fn permute(m: Words16) -> Words16 {
+    var out = Words16.{ ..zeroed }
+    for i in 0usize..16usize {
+        out.w[i] = m.w[MSG_PERMUTATION[i]]
+    }
+    out
+}
+
+fn compress(
+    chaining_value: [u32; 8],
+    block_words: [u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; 16] {
+    var st = Words16.{ ..zeroed }
+    for i in 0usize..8usize {
+        st.w[i] = chaining_value[i]
+    }
+    st.w[8usize] = IV[0usize]
+    st.w[9usize] = IV[1usize]
+    st.w[10usize] = IV[2usize]
+    st.w[11usize] = IV[3usize]
+    st.w[12usize] = u32.trunc(counter & 0xFFFF_FFFFu64)
+    st.w[13usize] = u32.trunc(counter >> 32u64)
+    st.w[14usize] = block_len
+    st.w[15usize] = flags
+
+    var m = Words16.{ w: block_words }
+    round_fn(inout st, m)
+    m = permute(m)
+    round_fn(inout st, m)
+    m = permute(m)
+    round_fn(inout st, m)
+    m = permute(m)
+    round_fn(inout st, m)
+    m = permute(m)
+    round_fn(inout st, m)
+    m = permute(m)
+    round_fn(inout st, m)
+    m = permute(m)
+    round_fn(inout st, m)
+
+    for i in 0usize..8usize {
+        st.w[i] = st.w[i] ^ st.w[i + 8usize]
+        st.w[i + 8usize] = st.w[i + 8usize] ^ chaining_value[i]
+    }
+    zeroize_u32_16(inout m.w)
+    st.w
+}
+
+fn first_8_words(words: [u32; 16]) -> [u32; 8] {
+    var out = Words8.{ ..zeroed }
+    for i in 0usize..8usize {
+        out.w[i] = words[i]
+    }
+    out.w
+}
+
+fn words_from_le_bytes_64(bytes: [u8; 64]) -> [u32; 16] {
+    var out = Words16.{ ..zeroed }
+    let v = Slice.as_view(bytes)
+    for i in 0usize..16usize {
+        out.w[i] = bin.read_u32_le(v, i * 4usize)
+    }
+    out.w
+}
+
+fn words_from_le_bytes_32(bytes: [u8; 32]) -> [u32; 8] {
+    var out = Words8.{ ..zeroed }
+    let v = Slice.as_view(bytes)
+    for i in 0usize..8usize {
+        out.w[i] = bin.read_u32_le(v, i * 4usize)
+    }
+    out.w
+}
+
+fn words_to_le_bytes_64(words: [u32; 16]) -> [u8; 64] {
+    var out = Bytes64.{ ..zeroed }
+    var ms = Slice.as_mut(inout out.b)
+    for i in 0usize..16usize {
+        bin.write_u32_le(inout ms, i * 4usize, words[i])
+    }
+    out.b
+}
+
+fn output_chaining_value(in o: Output) -> [u32; 8] {
+    var full = compress(o.input_chaining_value, o.block_words, o.counter, o.block_len, o.flags)
+    let cv = first_8_words(full)
+    zeroize_u32_16(inout full)
+    cv
+}
+
+fn output_root_bytes(in o: Output, inout out: view mut [u8]) {
+    let n = Slice.len(out)
+    var pos: usize = 0usize
+    var block_ctr: u64 = 0u64
+    loop {
+        if pos >= n {
+            break
+        }
+        var words = compress(o.input_chaining_value, o.block_words, block_ctr, o.block_len, o.flags | ROOT)
+        var bytes = words_to_le_bytes_64(words)
+        let rem = n - pos
+        let take = if rem < 64usize { rem } else { 64usize }
+        for i in 0usize..take {
+            out[pos + i] = bytes[i]
+        }
+        zeroize_u32_16(inout words)
+        var bm = Slice.as_mut(inout bytes)
+        ct.zeroize(inout bm)
+        pos = pos + take
+        block_ctr = block_ctr +% 1u64
+    }
+}
+
+fn chunk_state_new(key_words: [u32; 8], chunk_counter: u64, flags: u32) -> ChunkState {
+    var cs = ChunkState.{ ..zeroed }
+    cs.chaining_value = key_words
+    cs.chunk_counter = chunk_counter
+    cs.flags = flags
+    cs
+}
+
+fn chunk_state_len(in cs: ChunkState) -> usize {
+    (BLOCK_LEN * cs.blocks_compressed) + cs.block_len
+}
+
+fn chunk_state_start_flag(in cs: ChunkState) -> u32 {
+    if cs.blocks_compressed == 0usize {
+        CHUNK_START
+    } else {
+        0u32
+    }
+}
+
+fn chunk_state_update(inout cs: ChunkState, input: view [u8]) {
+    let n = Slice.len(input)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        if cs.block_len == BLOCK_LEN {
+            var block_words = words_from_le_bytes_64(cs.block)
+            var full = compress(
+                cs.chaining_value,
+                block_words,
+                cs.chunk_counter,
+                u32.trunc(BLOCK_LEN),
+                cs.flags | chunk_state_start_flag(in cs),
+            )
+            cs.chaining_value = first_8_words(full)
+            zeroize_u32_16(inout full)
+            zeroize_u32_16(inout block_words)
+            cs.blocks_compressed = cs.blocks_compressed + 1usize
+            for i in 0usize..BLOCK_LEN {
+                cs.block[i] = 0u8
+            }
+            cs.block_len = 0usize
+        }
+        let want = BLOCK_LEN - cs.block_len
+        let rem = n - pos
+        let take = if rem < want { rem } else { want }
+        for i in 0usize..take {
+            cs.block[cs.block_len + i] = input[pos + i]
+        }
+        cs.block_len = cs.block_len + take
+        pos = pos + take
+    }
+}
+
+fn chunk_state_output(in cs: ChunkState) -> Output {
+    var padded = Bytes64.{ ..zeroed }
+    for i in 0usize..cs.block_len {
+        padded.b[i] = cs.block[i]
+    }
+    let bw = words_from_le_bytes_64(padded.b)
+    var pm = Slice.as_mut(inout padded.b)
+    ct.zeroize(inout pm)
+    Output.{
+        input_chaining_value: cs.chaining_value,
+        block_words: bw,
+        counter: cs.chunk_counter,
+        block_len: u32.trunc(cs.block_len),
+        flags: cs.flags | chunk_state_start_flag(in cs) | CHUNK_END,
+    }
+}
+
+fn parent_output(
+    left_cv: [u32; 8],
+    right_cv: [u32; 8],
+    key_words: [u32; 8],
+    flags: u32,
+) -> Output {
+    var bw = Words16.{ ..zeroed }
+    for i in 0usize..8usize {
+        bw.w[i] = left_cv[i]
+        bw.w[8usize + i] = right_cv[i]
+    }
+    Output.{
+        input_chaining_value: key_words,
+        block_words: bw.w,
+        counter: 0u64,
+        block_len: u32.trunc(BLOCK_LEN),
+        flags: PARENT | flags,
+    }
+}
+
+fn zeroize_output(inout o: Output) {
+    zeroize_u32_8(inout o.input_chaining_value)
+    zeroize_u32_16(inout o.block_words)
+    o.counter = 0u64
+    o.block_len = 0u32
+    o.flags = 0u32
+}
+
+fn zeroize_chunk_state(inout cs: ChunkState) {
+    var cbm = Slice.as_mut(inout cs.block)
+    ct.zeroize(inout cbm)
+    zeroize_u32_8(inout cs.chaining_value)
+    cs.chunk_counter = 0u64
+    cs.block_len = 0usize
+    cs.blocks_compressed = 0usize
+    cs.flags = 0u32
+}
+
+fn parent_cv(
+    left_cv: [u32; 8],
+    right_cv: [u32; 8],
+    key_words: [u32; 8],
+    flags: u32,
+) -> [u32; 8] {
+    var po = parent_output(left_cv, right_cv, key_words, flags)
+    let cv = output_chaining_value(in po)
+    zeroize_output(inout po)
+    cv
+}
+
+fn push_cv(inout h: Hasher, cv: [u32; 8]) {
+    assert(h.cv_stack_len < 54usize)
+    let base = h.cv_stack_len * 8usize
+    for i in 0usize..8usize {
+        h.cv_stack[base + i] = cv[i]
+    }
+    h.cv_stack_len = h.cv_stack_len + 1usize
+}
+
+fn pop_cv(inout h: Hasher) -> [u32; 8] {
+    assert(h.cv_stack_len > 0usize)
+    h.cv_stack_len = h.cv_stack_len - 1usize
+    let base = h.cv_stack_len * 8usize
+    var out = Words8.{ ..zeroed }
+    for i in 0usize..8usize {
+        out.w[i] = h.cv_stack[base + i]
+        h.cv_stack[base + i] = 0u32
+    }
+    out.w
+}
+
+fn read_cv_at(in h: Hasher, idx: usize) -> [u32; 8] {
+    let base = idx * 8usize
+    var out = Words8.{ ..zeroed }
+    for i in 0usize..8usize {
+        out.w[i] = h.cv_stack[base + i]
+    }
+    out.w
+}
+
+fn add_chunk_cv(inout h: Hasher, new_cv: [u32; 8], total_chunks: u64) {
+    var cv = new_cv
+    var tc = total_chunks
+    loop {
+        if (tc & 1u64) != 0u64 {
+            break
+        }
+        let left = pop_cv(inout h)
+        cv = parent_cv(left, cv, h.key_words, h.flags)
+        tc = tc >> 1u64
+    }
+    push_cv(inout h, cv)
+}
+
+fn new_internal(key_words: [u32; 8], flags: u32) -> Hasher {
+    var h = Hasher.{ ..zeroed }
+    h.chunk_state = chunk_state_new(key_words, 0u64, flags)
+    h.key_words = key_words
+    h.flags = flags
+    h
+}
+
+impl OutputReader {
+    // Fills out with the next extendable output bytes from the current reader position.
+    pub fn fill(inout r: OutputReader, inout out: view mut [u8]) {
+        let n = Slice.len(out)
+        var pos: usize = 0usize
+        loop {
+            if pos >= n {
+                break
+            }
+            assert(!r.exhausted)
+            let block_ctr = r.block_counter
+            let offset = r.block_offset
+            if (!r.has_cached) or (r.cached_counter != block_ctr) {
+                var words = compress(
+                    r.output.input_chaining_value,
+                    r.output.block_words,
+                    block_ctr,
+                    r.output.block_len,
+                    r.output.flags | ROOT,
+                )
+                r.block = words_to_le_bytes_64(words)
+                zeroize_u32_16(inout words)
+                r.cached_counter = block_ctr
+                r.has_cached = true
+            }
+            let avail = 64usize - offset
+            let rem = n - pos
+            let take = if rem < avail { rem } else { avail }
+            for i in 0usize..take {
+                out[pos + i] = r.block[offset + i]
+            }
+            pos = pos + take
+            r.block_offset = r.block_offset + take
+            if r.block_offset == 64usize {
+                r.block_offset = 0usize
+                if r.block_counter == 0xFFFF_FFFF_FFFF_FFFFu64 {
+                    r.exhausted = true
+                } else {
+                    r.block_counter = r.block_counter + 1u64
+                }
+            }
+        }
+    }
+
+    // Moves the extendable output reader to an absolute byte offset.
+    pub fn seek(inout r: OutputReader, position: u64) {
+        r.block_counter = position / 64u64
+        r.block_offset = usize.trunc(position % 64u64)
+        r.exhausted = false
+    }
+
+    // Overwrites sensitive key and output state inside the reader with zeros.
+    pub fn zeroize(inout r: OutputReader) {
+        zeroize_output(inout r.output)
+        var bm = Slice.as_mut(inout r.block)
+        ct.zeroize(inout bm)
+        r.block_counter = 0u64
+        r.block_offset = 0usize
+        r.cached_counter = 0u64
+        r.has_cached = false
+        r.exhausted = false
+    }
+}
+
+impl Hasher {
+    // Creates a new unkeyed BLAKE3 hasher.
+    pub fn new() -> Hasher {
+        new_internal(IV, 0u32)
+    }
+
+    // Creates a new keyed BLAKE3 MAC hasher from a 32-byte key.
+    pub fn new_keyed(key: [u8; 32]) -> Hasher {
+        var kw = words_from_le_bytes_32(key)
+        let h = new_internal(kw, KEYED_HASH)
+        zeroize_u32_8(inout kw)
+        h
+    }
+
+    // Creates a new BLAKE3 key-derivation hasher bound to context.
+    pub fn new_derive_key(context: view [u8]) -> Hasher {
+        var ctx_hasher = new_internal(IV, DERIVE_KEY_CONTEXT)
+        Hasher.update(inout ctx_hasher, context)
+        var ctx_key = Hasher.finalize(in ctx_hasher)
+        Hasher.zeroize(inout ctx_hasher)
+        var kw = words_from_le_bytes_32(ctx_key)
+        var ckm = Slice.as_mut(inout ctx_key)
+        ct.zeroize(inout ckm)
+        let h = new_internal(kw, DERIVE_KEY_MATERIAL)
+        zeroize_u32_8(inout kw)
+        h
+    }
+
+    // Feeds input bytes into the streaming BLAKE3 hasher.
+    pub fn update(inout h: Hasher, input: view [u8]) {
+        let n = Slice.len(input)
+        var pos: usize = 0usize
+        loop {
+            if pos >= n {
+                break
+            }
+            if chunk_state_len(in h.chunk_state) == CHUNK_LEN {
+                var co = chunk_state_output(in h.chunk_state)
+                var cv = output_chaining_value(in co)
+                zeroize_output(inout co)
+                let total_chunks = h.chunk_state.chunk_counter +% 1u64
+                add_chunk_cv(inout h, cv, total_chunks)
+                zeroize_u32_8(inout cv)
+                zeroize_chunk_state(inout h.chunk_state)
+                h.chunk_state = chunk_state_new(h.key_words, total_chunks, h.flags)
+            }
+            let want = CHUNK_LEN - chunk_state_len(in h.chunk_state)
+            let rem = n - pos
+            let take = if rem < want { rem } else { want }
+            chunk_state_update(inout h.chunk_state, Slice.sub(input, pos, pos + take))
+            pos = pos + take
+        }
+    }
+
+    // Computes the root Output node without mutating the hasher.
+    pub fn finalize_output(in h: Hasher) -> Output {
+        var out = chunk_state_output(in h.chunk_state)
+        var rem = h.cv_stack_len
+        loop {
+            if rem == 0usize {
+                break
+            }
+            rem = rem - 1usize
+            var left = read_cv_at(in h, rem)
+            var right = output_chaining_value(in out)
+            zeroize_output(inout out)
+            out = parent_output(left, right, h.key_words, h.flags)
+            zeroize_u32_8(inout left)
+            zeroize_u32_8(inout right)
+        }
+        out
+    }
+
+    // Finalizes the hasher and returns the default 32-byte BLAKE3 digest.
+    pub fn finalize(in h: Hasher) -> [u8; 32] {
+        var out = Bytes32.{ ..zeroed }
+        var ms = Slice.as_mut(inout out.b)
+        Hasher.finalize_xof_into(in h, inout ms)
+        out.b
+    }
+
+    // Finalizes the hasher and fills out with extendable BLAKE3 output bytes.
+    pub fn finalize_xof_into(in h: Hasher, inout out: view mut [u8]) {
+        var root = Hasher.finalize_output(in h)
+        output_root_bytes(in root, inout out)
+        zeroize_output(inout root)
+    }
+
+    // Finalizes the hasher and returns a seekable extendable output reader.
+    pub fn finalize_xof(in h: Hasher) -> OutputReader {
+        OutputReader.{
+            output: Hasher.finalize_output(in h),
+            block_counter: 0u64,
+            block_offset: 0usize,
+            block: (Bytes64.{ ..zeroed }).b,
+            cached_counter: 0u64,
+            has_cached: false,
+            exhausted: false,
+        }
+    }
+
+    // Resets the hasher to its initial empty state while preserving its key and mode flags.
+    pub fn reset(inout h: Hasher) {
+        var cbm = Slice.as_mut(inout h.chunk_state.block)
+        ct.zeroize(inout cbm)
+        zeroize_u32_8(inout h.chunk_state.chaining_value)
+        h.chunk_state = chunk_state_new(h.key_words, 0u64, h.flags)
+        zeroize_cv_stack(inout h.cv_stack)
+        h.cv_stack_len = 0usize
+    }
+
+    // Overwrites all internal key and chaining state in the hasher with zeros.
+    pub fn zeroize(inout h: Hasher) {
+        var cbm = Slice.as_mut(inout h.chunk_state.block)
+        ct.zeroize(inout cbm)
+        zeroize_u32_8(inout h.chunk_state.chaining_value)
+        zeroize_u32_8(inout h.key_words)
+        zeroize_cv_stack(inout h.cv_stack)
+        h.chunk_state.chunk_counter = 0u64
+        h.chunk_state.block_len = 0usize
+        h.chunk_state.blocks_compressed = 0usize
+        h.chunk_state.flags = 0u32
+        h.cv_stack_len = 0usize
+        h.flags = 0u32
+    }
+}
+
+// Computes the one-shot 32-byte BLAKE3 digest of data.
+pub fn hash(data: view [u8]) -> [u8; 32] {
+    var h = Hasher.new()
+    Hasher.update(inout h, data)
+    let out = Hasher.finalize(in h)
+    Hasher.zeroize(inout h)
+    out
+}
+
+// Computes the one-shot 32-byte keyed BLAKE3 MAC of data under key.
+pub fn keyed_hash(key: [u8; 32], data: view [u8]) -> [u8; 32] {
+    var h = Hasher.new_keyed(key)
+    Hasher.update(inout h, data)
+    let out = Hasher.finalize(in h)
+    Hasher.zeroize(inout h)
+    out
+}
+
+// Derives a 32-byte key from context and key_material using BLAKE3 key derivation mode.
+pub fn derive_key(context: view [u8], key_material: view [u8]) -> [u8; 32] {
+    var h = Hasher.new_derive_key(context)
+    Hasher.update(inout h, key_material)
+    let out = Hasher.finalize(in h)
+    Hasher.zeroize(inout h)
+    out
+}
+
+// Computes an arbitrary-length BLAKE3 extendable output digest of data.
+pub fn hash_xof(data: view [u8], out_len: usize) -> Vec[u8] needs Alloc {
+    var out = Vec.[u8].with_capacity(out_len)
+    for _ in 0usize..out_len {
+        Vec.push(inout out, 0u8)
+    }
+    var h = Hasher.new()
+    Hasher.update(inout h, data)
+    var out_mut = Vec.as_mut_slice(inout out)
+    Hasher.finalize_xof_into(in h, inout out_mut)
+    Hasher.zeroize(inout h)
+    move out
+}
+
+fn hex_nibble(ch: u8) -> u8 {
+    if (ch >= '0') and (ch <= '9') {
+        return ch - '0'
+    }
+    if (ch >= 'a') and (ch <= 'f') {
+        return (ch - 'a') + 10u8
+    }
+    (ch - 'A') + 10u8
+}
+
+fn assert_hex_eq(actual: view [u8], expected_hex: Str) {
+    let n = Slice.len(actual)
+    assert(Slice.len(expected_hex) == (n * 2usize))
+    for i in 0usize..n {
+        let hi = hex_nibble(expected_hex[i * 2usize])
+        let lo = hex_nibble(expected_hex[(i * 2usize) + 1usize])
+        let expected = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
+        assert(actual[i] == expected)
+    }
+}
+
+fn assert_digest32_hex(digest: [u8; 32], expected_hex: Str) {
+    assert_hex_eq(Slice.as_view(digest), expected_hex)
+}
+
+fn make_test_input(n: usize) -> Vec[u8] needs Alloc {
+    var buf = Vec.[u8].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout buf, u8.trunc(i % 251usize))
+    }
+    move buf
+}
+
+@flat
+struct XofBuf131 {
+    b: [u8; 131],
+}
+
+test "blake3 matches official test vectors across chunk boundaries modes and xof" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        // Official BLAKE3 test key and derive_key context.
+        let key_str: Str = "whats the Elvish word for friend"
+        var key = Bytes32.{ ..zeroed }
+        for i in 0usize..32usize {
+            key.b[i] = key_str[i]
+        }
+        let ctx: Str = "BLAKE3 2019-12-27 16:29:52 test vectors context"
+
+        // Empty input (0 bytes).
+        assert_digest32_hex(
+            hash(""),
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        )
+        assert_digest32_hex(
+            keyed_hash(key.b, ""),
+            "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26",
+        )
+        assert_digest32_hex(
+            derive_key(ctx, ""),
+            "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d",
+        )
+
+        // 1, 63, 64, 65 bytes.
+        let in1 = make_test_input(1usize)
+        assert_digest32_hex(
+            hash(Vec.as_slice(in1)),
+            "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+        )
+        let in63 = make_test_input(63usize)
+        assert_digest32_hex(
+            hash(Vec.as_slice(in63)),
+            "e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b",
+        )
+        let in64 = make_test_input(64usize)
+        assert_digest32_hex(
+            hash(Vec.as_slice(in64)),
+            "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98",
+        )
+        assert_digest32_hex(
+            keyed_hash(key.b, Vec.as_slice(in64)),
+            "ba8ced36f327700d213f120b1a207a3b8c04330528586f414d09f2f7d9ccb7e6",
+        )
+        assert_digest32_hex(
+            derive_key(ctx, Vec.as_slice(in64)),
+            "a5c4a7053fa86b64746d4bb688d06ad1f02a18fce9afd3e818fefaa7126bf73e",
+        )
+        let in65 = make_test_input(65usize)
+        assert_digest32_hex(
+            hash(Vec.as_slice(in65)),
+            "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee",
+        )
+
+        // Chunk boundary sizes: 1023, 1024, 1025, 2048, 2049, 3072, 10240.
+        let in1023 = make_test_input(1023usize)
+        assert_digest32_hex(
+            hash(Vec.as_slice(in1023)),
+            "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11",
+        )
+        let in1024 = make_test_input(1024usize)
+        assert_digest32_hex(
+            hash(Vec.as_slice(in1024)),
+            "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7",
+        )
+        let in1025 = make_test_input(1025usize)
+        assert_digest32_hex(
+            hash(Vec.as_slice(in1025)),
+            "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444",
+        )
+        assert_digest32_hex(
+            keyed_hash(key.b, Vec.as_slice(in1025)),
+            "357dc55de0c7e382c900fd6e320acc04146be01db6a8ce7210b7189bd664ea69",
+        )
+        assert_digest32_hex(
+            derive_key(ctx, Vec.as_slice(in1025)),
+            "effaa245f065fbf82ac186839a249707c3bddf6d3fdda22d1b95a3c970379bcb",
+        )
+        let in2048 = make_test_input(2048usize)
+        assert_digest32_hex(
+            hash(Vec.as_slice(in2048)),
+            "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a",
+        )
+        let in2049 = make_test_input(2049usize)
+        assert_digest32_hex(
+            hash(Vec.as_slice(in2049)),
+            "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030",
+        )
+        let in3072 = make_test_input(3072usize)
+        assert_digest32_hex(
+            hash(Vec.as_slice(in3072)),
+            "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2",
+        )
+        assert_digest32_hex(
+            keyed_hash(key.b, Vec.as_slice(in3072)),
+            "044a0e7b172a312dc02a4c9a818c036ffa2776368d7f528268d2e6b5df191770",
+        )
+        assert_digest32_hex(
+            derive_key(ctx, Vec.as_slice(in3072)),
+            "050df97f8c2ead654d9bb3ab8c9178edcd902a32f8495949feadcc1e0480c46b",
+        )
+        let in10240 = make_test_input(10240usize)
+        assert_digest32_hex(
+            hash(Vec.as_slice(in10240)),
+            "dccc225642830d32489c56d1e65478fb790324dc9ebbcc0de9aaa64944e6fe7e",
+        )
+
+        // Streaming updates with irregular splits and reset.
+        var stream = Hasher.new()
+        let big = Vec.as_slice(in10240)
+        var off: usize = 0usize
+        var step: usize = 17usize
+        loop {
+            if off >= 10240usize {
+                break
+            }
+            let rem = 10240usize - off
+            let take = if rem < step { rem } else { step }
+            Hasher.update(inout stream, Slice.sub(big, off, off + take))
+            off = off + take
+            step = ((step * 3usize) % 513usize) + 1usize
+        }
+        assert_digest32_hex(
+            Hasher.finalize(in stream),
+            "dccc225642830d32489c56d1e65478fb790324dc9ebbcc0de9aaa64944e6fe7e",
+        )
+        Hasher.reset(inout stream)
+        Hasher.update(inout stream, Vec.as_slice(in1025))
+        assert_digest32_hex(
+            Hasher.finalize(in stream),
+            "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444",
+        )
+
+        // Extendable output (>64 bytes) and OutputReader incremental fill and seek.
+        let xof0 = hash_xof("", 131usize)
+        assert_hex_eq(
+            Vec.as_slice(xof0),
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262e00f03e7b69af26b7faaf09fcd333050338ddfe085b8cc869ca98b206c08243a26f5487789e8f660afe6c99ef9e0c52b92e7393024a80459cf91f476f9ffdbda7001c22e159b402631f277ca96f2defdf1078282314e763699a31c5363165421cce14d",
+        )
+        let xof1025 = hash_xof(Vec.as_slice(in1025), 131usize)
+        let xof1025_hex: Str = "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444f4c4a22b4b399155358a994e52bf255de60035742ec71bd08ac275a1b51cc6bfe332b0ef84b409108cda080e6269ed4b3e2c3f7d722aa4cdc98d16deb554e5627be8f955c98e1d5f9565a9194cad0c4285f93700062d9595adb992ae68ff12800ab67a"
+        assert_hex_eq(Vec.as_slice(xof1025), xof1025_hex)
+
+        var reader = Hasher.finalize_xof(in stream)
+        var rbuf = XofBuf131.{ ..zeroed }
+        {
+            var s1 = Slice.sub(Slice.as_mut(inout rbuf.b), 0usize, 19usize)
+            OutputReader.fill(inout reader, inout s1)
+        }
+        {
+            var s2 = Slice.sub(Slice.as_mut(inout rbuf.b), 19usize, 73usize)
+            OutputReader.fill(inout reader, inout s2)
+        }
+        {
+            var s3 = Slice.sub(Slice.as_mut(inout rbuf.b), 73usize, 131usize)
+            OutputReader.fill(inout reader, inout s3)
+        }
+        assert_hex_eq(Slice.as_view(rbuf.b), xof1025_hex)
+
+        OutputReader.seek(inout reader, 64u64)
+        var tail = Bytes32.{ ..zeroed }
+        var tail_m = Slice.as_mut(inout tail.b)
+        OutputReader.fill(inout reader, inout tail_m)
+        assert(ct.eq_bytes(Slice.as_view(tail.b), Slice.sub(Vec.as_slice(xof1025), 64usize, 96usize)))
+
+        // Seek near u64::MAX and cross into block 2^58 without wrapping back to block 0.
+        var empty_h = Hasher.new()
+        var hi_reader = Hasher.finalize_xof(in empty_h)
+        OutputReader.seek(inout hi_reader, 0xFFFF_FFFF_FFFF_FFF0u64)
+        var hi_out = Bytes32.{ ..zeroed }
+        {
+            var hm = Slice.as_mut(inout hi_out.b)
+            OutputReader.fill(inout hi_reader, inout hm)
+        }
+        assert_hex_eq(
+            Slice.as_view(hi_out.b),
+            "f44ccec5b44f01743762bc34d96b146abbf78eae0ec83f98031e17475366b3d8",
+        )
+        assert(!ct.eq_bytes(Slice.sub(Slice.as_view(hi_out.b), 16usize, 32usize), Slice.sub(Vec.as_slice(xof0), 0usize, 16usize)))
+        OutputReader.zeroize(inout hi_reader)
+        Hasher.zeroize(inout empty_h)
+
+        // Multi-block (>64B) and multi-chunk (>1024B) derive_key contexts.
+        let ctx128 = make_test_input(128usize)
+        assert_digest32_hex(
+            derive_key(Vec.as_slice(ctx128), "key-material"),
+            "8d96234fc82f5c9b9465ff5a1faec46382dfae2f4df91bd732766d8e8b2506ad",
+        )
+        let ctx1100 = make_test_input(1100usize)
+        assert_digest32_hex(
+            derive_key(Vec.as_slice(ctx1100), "key-material"),
+            "9e0768bb9082574036e05c10f2de9fb7528d1679978cdc62a7bd2a88fb185e65",
+        )
+
+        OutputReader.zeroize(inout reader)
+        Hasher.zeroize(inout stream)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}

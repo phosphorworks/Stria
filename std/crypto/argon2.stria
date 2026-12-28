@@ -1,0 +1,826 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/crypto/argon2
+
+import std/crypto/blake2 as blake2
+import std/crypto/ct as ct
+import std/encoding/bin as bin
+import std/mem as mem
+
+pub enum Argon2Error {
+    InvalidParallelism,
+    MemoryTooSmall,
+    InvalidIterations,
+    OutputTooShort,
+    SaltTooShort,
+    InputTooLong,
+}
+
+pub enum Variant {
+    Argon2d,
+    Argon2i,
+    Argon2id,
+}
+
+const ARGON2_VERSION: u32 = 0x13u32
+const SYNC_POINTS: u32 = 4u32
+const MAX_PARALLELISM: u32 = 0x00FF_FFFFu32
+const BLOCK_WORDS: usize = 128usize
+const BLOCK_BYTES: usize = 1024usize
+
+// Tuning parameters for RFC 9106 Argon2 key derivation.
+@flat
+pub struct Params {
+    memory_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+    output_len: u32,
+}
+
+@flat
+struct Block128 {
+    v: [u64; 128],
+}
+
+@flat
+struct Words16 {
+    v: [u64; 16],
+}
+
+@flat
+struct BlockBytes1024 {
+    b: [u8; 1024],
+}
+
+@flat
+struct H0Init {
+    b: [u8; 72],
+}
+
+@flat
+struct Buf64 {
+    b: [u8; 64],
+}
+
+fn rotr_u64(x: u64, n: u64) -> u64 {
+    (x >> n) | (x << (64u64 - n))
+}
+
+fn fblamka(x: u64, y: u64) -> u64 {
+    let xl = x & 0xFFFF_FFFFu64
+    let yl = y & 0xFFFF_FFFFu64
+    x +% y +% (2u64 *% (xl *% yl))
+}
+
+fn zeroize_u64_slice(inout words: view mut [u64]) {
+    let n = Slice.len(words)
+    let barrier = Atomic.[u64].new(0u64)
+    let z = Atomic.load(barrier, .seq_cst)
+    for i in 0usize..n {
+        words[i] = z
+    }
+    var acc: u64 = 0u64
+    for i in 0usize..n {
+        acc = acc | words[i]
+    }
+    Atomic.store(barrier, acc, .seq_cst)
+    let _ = Atomic.load(barrier, .seq_cst)
+}
+
+fn zeroize_block(inout blk: Block128) {
+    var ms = Slice.as_mut(inout blk.v)
+    zeroize_u64_slice(inout ms)
+}
+
+fn gb(inout w: Words16, a: usize, b: usize, c: usize, d: usize) {
+    w.v[a] = fblamka(w.v[a], w.v[b])
+    w.v[d] = rotr_u64(w.v[d] ^ w.v[a], 32u64)
+    w.v[c] = fblamka(w.v[c], w.v[d])
+    w.v[b] = rotr_u64(w.v[b] ^ w.v[c], 24u64)
+    w.v[a] = fblamka(w.v[a], w.v[b])
+    w.v[d] = rotr_u64(w.v[d] ^ w.v[a], 16u64)
+    w.v[c] = fblamka(w.v[c], w.v[d])
+    w.v[b] = rotr_u64(w.v[b] ^ w.v[c], 63u64)
+}
+
+fn perm_p(inout w: Words16) {
+    gb(inout w, 0usize, 4usize, 8usize, 12usize)
+    gb(inout w, 1usize, 5usize, 9usize, 13usize)
+    gb(inout w, 2usize, 6usize, 10usize, 14usize)
+    gb(inout w, 3usize, 7usize, 11usize, 15usize)
+    gb(inout w, 0usize, 5usize, 10usize, 15usize)
+    gb(inout w, 1usize, 6usize, 11usize, 12usize)
+    gb(inout w, 2usize, 7usize, 8usize, 13usize)
+    gb(inout w, 3usize, 4usize, 9usize, 14usize)
+}
+
+fn compress_g(in x: Block128, in y: Block128) -> Block128 {
+    var r = Block128.{ ..zeroed }
+    for i in 0usize..BLOCK_WORDS {
+        r.v[i] = x.v[i] ^ y.v[i]
+    }
+    var z = r
+    var w = Words16.{ ..zeroed }
+
+    // Apply permutation P to each of the 8 rows of 16 u64 words.
+    for row in 0usize..8usize {
+        let base = row * 16usize
+        for j in 0usize..16usize {
+            w.v[j] = z.v[base + j]
+        }
+        perm_p(inout w)
+        for j in 0usize..16usize {
+            z.v[base + j] = w.v[j]
+        }
+    }
+
+    // Apply permutation P to each of the 8 columns of 16 u64 words.
+    for col in 0usize..8usize {
+        let c2 = col * 2usize
+        for row in 0usize..8usize {
+            let rbase = (row * 16usize) + c2
+            w.v[row * 2usize] = z.v[rbase]
+            w.v[(row * 2usize) + 1usize] = z.v[rbase + 1usize]
+        }
+        perm_p(inout w)
+        for row in 0usize..8usize {
+            let rbase = (row * 16usize) + c2
+            z.v[rbase] = w.v[row * 2usize]
+            z.v[rbase + 1usize] = w.v[(row * 2usize) + 1usize]
+        }
+    }
+
+    var out = Block128.{ ..zeroed }
+    for i in 0usize..BLOCK_WORDS {
+        out.v[i] = z.v[i] ^ r.v[i]
+    }
+
+    var wm = Slice.as_mut(inout w.v)
+    zeroize_u64_slice(inout wm)
+    zeroize_block(inout r)
+    zeroize_block(inout z)
+    out
+}
+
+fn blake2b_var(data: view [u8], out_len: usize) -> Vec[u8] needs Alloc {
+    if out_len == 64usize {
+        var d = blake2.b_512(data)
+        var out = Vec.[u8].with_capacity(64usize)
+        Vec.extend_from_slice(inout out, Slice.as_view(d))
+        var dm = Slice.as_mut(inout d)
+        ct.zeroize(inout dm)
+        return move out
+    }
+    blake2.b_keyed("", data, out_len) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+}
+
+// Computes the RFC 9106 Section 3.3 variable-length hash H'(data, out_len).
+fn h_prime(data: view [u8], out_len: usize) -> Vec[u8] needs Alloc {
+    let n = Slice.len(data)
+    var prefixed = Vec.[u8].with_capacity(4usize + n)
+    for _ in 0usize..4usize {
+        Vec.push(inout prefixed, 0u8)
+    }
+    {
+        var pm = Vec.as_mut_slice(inout prefixed)
+        bin.write_u32_le(inout pm, 0usize, u32.trunc(out_len))
+    }
+    Vec.extend_from_slice(inout prefixed, data)
+
+    if out_len <= 64usize {
+        let res = blake2b_var(Vec.as_slice(prefixed), out_len)
+        var pm = Vec.as_mut_slice(inout prefixed)
+        ct.zeroize(inout pm)
+        return move res
+    }
+
+    let r = ((out_len - 1usize) / 32usize) - 1usize
+    var out = Vec.[u8].with_capacity(out_len)
+    var v = Buf64.{ b: blake2.b_512(Vec.as_slice(prefixed)) }
+    var pm = Vec.as_mut_slice(inout prefixed)
+    ct.zeroize(inout pm)
+
+    Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(v.b), 0usize, 32usize))
+    var step: usize = 2usize
+    loop {
+        if step > r {
+            break
+        }
+        v.b = blake2.b_512(Slice.as_view(v.b))
+        Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(v.b), 0usize, 32usize))
+        step = step + 1usize
+    }
+
+    let rem = out_len - (32usize * r)
+    var tail = blake2b_var(Slice.as_view(v.b), rem)
+    Vec.extend_from_slice(inout out, Vec.as_slice(tail))
+
+    var vm = Slice.as_mut(inout v.b)
+    ct.zeroize(inout vm)
+    var tm = Vec.as_mut_slice(inout tail)
+    ct.zeroize(inout tm)
+    move out
+}
+
+fn h_prime_block(data: view [u8]) -> Block128 needs Alloc {
+    var raw = h_prime(data, BLOCK_BYTES)
+    var blk = Block128.{ ..zeroed }
+    let rv = Vec.as_slice(raw)
+    for i in 0usize..BLOCK_WORDS {
+        blk.v[i] = bin.read_u64_le(rv, i * 8usize)
+    }
+    var rm = Vec.as_mut_slice(inout raw)
+    ct.zeroize(inout rm)
+    blk
+}
+
+fn load_block(in memory: Vec[u64], block_index: usize) -> Block128 {
+    let base = block_index * BLOCK_WORDS
+    var blk = Block128.{ ..zeroed }
+    for i in 0usize..BLOCK_WORDS {
+        blk.v[i] = memory[base + i]
+    }
+    blk
+}
+
+fn store_block(inout memory: Vec[u64], block_index: usize, in blk: Block128, xor_into: bool) {
+    let base = block_index * BLOCK_WORDS
+    if xor_into {
+        for i in 0usize..BLOCK_WORDS {
+            memory[base + i] = memory[base + i] ^ blk.v[i]
+        }
+    } else {
+        for i in 0usize..BLOCK_WORDS {
+            memory[base + i] = blk.v[i]
+        }
+    }
+}
+
+fn variant_code(v: Variant) -> u32 {
+    match v {
+        .Argon2d => 0u32,
+        .Argon2i => 1u32,
+        .Argon2id => 2u32,
+    }
+}
+
+fn push_le32(inout dst: Vec[u8], val: u32) needs Alloc {
+    let base = Vec.len(dst)
+    for _ in 0usize..4usize {
+        Vec.push(inout dst, 0u8)
+    }
+    var ms = Vec.as_mut_slice(inout dst)
+    bin.write_u32_le(inout ms, base, val)
+}
+
+fn generate_addresses(
+    in zero_blk: Block128,
+    inout input_blk: Block128,
+    inout addr_blk: Block128,
+) {
+    input_blk.v[6usize] = input_blk.v[6usize] +% 1u64
+    var mid = compress_g(in zero_blk, in input_blk)
+    addr_blk = compress_g(in zero_blk, in mid)
+    zeroize_block(inout mid)
+}
+
+impl Params {
+    // Creates a custom Argon2 parameter set.
+    pub fn new(memory_kib: u32, iterations: u32, parallelism: u32, output_len: u32) -> Params {
+        Params.{
+            memory_kib: memory_kib,
+            iterations: iterations,
+            parallelism: parallelism,
+            output_len: output_len,
+        }
+    }
+
+    // Returns recommended baseline interactive Argon2id parameters (19 MiB, 2 iterations, 1 lane, 32 bytes).
+    pub fn default_interactive() -> Params {
+        Params.{
+            memory_kib: 19456u32,
+            iterations: 2u32,
+            parallelism: 1u32,
+            output_len: 32u32,
+        }
+    }
+
+    // Validates Argon2 parameters against RFC 9106 bounds.
+    pub fn validate(in p: Params) fails Argon2Error {
+        if (p.parallelism == 0u32) or (p.parallelism > MAX_PARALLELISM) {
+            fail Argon2Error.InvalidParallelism
+        }
+        if p.iterations == 0u32 {
+            fail Argon2Error.InvalidIterations
+        }
+        if p.output_len < 4u32 {
+            fail Argon2Error.OutputTooShort
+        }
+        if u64.from(p.memory_kib) < (8u64 * u64.from(p.parallelism)) {
+            fail Argon2Error.MemoryTooSmall
+        }
+    }
+}
+
+// Computes an RFC 9106 Argon2 raw digest for the selected variant with optional secret key and associated data.
+pub fn hash_raw_variant(
+    variant: Variant,
+    password: view [u8],
+    salt: view [u8],
+    secret: view [u8],
+    ad: view [u8],
+    params: Params,
+) -> Vec[u8] needs Alloc fails Argon2Error {
+    Params.validate(in params)?
+
+    let pw_len = Slice.len(password)
+    let salt_len = Slice.len(salt)
+    let sec_len = Slice.len(secret)
+    let ad_len = Slice.len(ad)
+
+    if salt_len < 8usize {
+        fail Argon2Error.SaltTooShort
+    }
+    if (u64.from(pw_len) > 0xFFFF_FFFFu64) or (u64.from(salt_len) > 0xFFFF_FFFFu64) or
+        (u64.from(sec_len) > 0xFFFF_FFFFu64) or (u64.from(ad_len) > 0xFFFF_FFFFu64) {
+        fail Argon2Error.InputTooLong
+    }
+
+    let h0_total_u64 = 40u64 + u64.from(pw_len) + u64.from(salt_len) + u64.from(sec_len) + u64.from(ad_len)
+    if h0_total_u64 > u64.from(0usize -% 1usize) {
+        fail Argon2Error.InputTooLong
+    }
+
+    let p = u64.from(params.parallelism)
+    let m = u64.from(params.memory_kib)
+    let m_prime_u64 = 4u64 * p * (m / (4u64 * p))
+    let q_u64 = m_prime_u64 / p
+    let seg_len_u64 = q_u64 / u64.from(SYNC_POINTS)
+
+    // Guard total byte allocation against overflow.
+    if m_prime_u64 > (u64.from(0usize -% 1usize) / u64.from(BLOCK_BYTES)) {
+        fail Argon2Error.InputTooLong
+    }
+    let total_words = usize.trunc(m_prime_u64 * u64.from(BLOCK_WORDS))
+    let p_us = usize.trunc(p)
+    let q_us = usize.trunc(q_u64)
+    let seg_len = usize.trunc(seg_len_u64)
+    let y_code = variant_code(variant)
+
+    // Compute initial 64-byte hash H_0.
+    var h0_in = Vec.[u8].with_capacity(usize.trunc(h0_total_u64))
+    push_le32(inout h0_in, params.parallelism)
+    push_le32(inout h0_in, params.output_len)
+    push_le32(inout h0_in, params.memory_kib)
+    push_le32(inout h0_in, params.iterations)
+    push_le32(inout h0_in, ARGON2_VERSION)
+    push_le32(inout h0_in, y_code)
+    push_le32(inout h0_in, u32.trunc(pw_len))
+    Vec.extend_from_slice(inout h0_in, password)
+    push_le32(inout h0_in, u32.trunc(salt_len))
+    Vec.extend_from_slice(inout h0_in, salt)
+    push_le32(inout h0_in, u32.trunc(sec_len))
+    Vec.extend_from_slice(inout h0_in, secret)
+    push_le32(inout h0_in, u32.trunc(ad_len))
+    Vec.extend_from_slice(inout h0_in, ad)
+
+    var h0 = Buf64.{ b: blake2.b_512(Vec.as_slice(h0_in)) }
+    var h0_in_mut = Vec.as_mut_slice(inout h0_in)
+    ct.zeroize(inout h0_in_mut)
+
+    // Allocate flat lane memory and populate columns 0 and 1 of every lane.
+    var memory = Vec.[u64].with_capacity(total_words)
+    for _ in 0usize..total_words {
+        Vec.push(inout memory, 0u64)
+    }
+
+    var init_buf = H0Init.{ ..zeroed }
+    for i in 0usize..64usize {
+        init_buf.b[i] = h0.b[i]
+    }
+    var h0_mut = Slice.as_mut(inout h0.b)
+    ct.zeroize(inout h0_mut)
+
+    for lane in 0usize..p_us {
+        {
+            var ibm = Slice.as_mut(inout init_buf.b)
+            bin.write_u32_le(inout ibm, 64usize, 0u32)
+            bin.write_u32_le(inout ibm, 68usize, u32.trunc(lane))
+        }
+        var b0 = h_prime_block(Slice.as_view(init_buf.b))
+        store_block(inout memory, lane * q_us, in b0, false)
+        zeroize_block(inout b0)
+
+        {
+            var ibm = Slice.as_mut(inout init_buf.b)
+            bin.write_u32_le(inout ibm, 64usize, 1u32)
+            bin.write_u32_le(inout ibm, 68usize, u32.trunc(lane))
+        }
+        var b1 = h_prime_block(Slice.as_view(init_buf.b))
+        store_block(inout memory, (lane * q_us) + 1usize, in b1, false)
+        zeroize_block(inout b1)
+    }
+    var ib_wipe = Slice.as_mut(inout init_buf.b)
+    ct.zeroize(inout ib_wipe)
+
+    let zero_blk = Block128.{ ..zeroed }
+    var input_blk = Block128.{ ..zeroed }
+    var addr_blk = Block128.{ ..zeroed }
+
+    // Fill memory blocks across iterations, sync slices, and lanes.
+    for iter in 0u32..params.iterations {
+        for slice_idx in 0u32..SYNC_POINTS {
+            for lane in 0usize..p_us {
+                let data_indep = (y_code == 1u32) or ((y_code == 2u32) and (iter == 0u32) and (slice_idx < 2u32))
+                let start_idx: usize = if (iter == 0u32) and (slice_idx == 0u32) { 2usize } else { 0usize }
+
+                if data_indep {
+                    zeroize_block(inout input_blk)
+                    input_blk.v[0usize] = u64.from(iter)
+                    input_blk.v[1usize] = u64.from(lane)
+                    input_blk.v[2usize] = u64.from(slice_idx)
+                    input_blk.v[3usize] = m_prime_u64
+                    input_blk.v[4usize] = u64.from(params.iterations)
+                    input_blk.v[5usize] = u64.from(y_code)
+                    if start_idx > 0usize {
+                        generate_addresses(in zero_blk, inout input_blk, inout addr_blk)
+                    }
+                }
+
+                for idx in start_idx..seg_len {
+                    let curr_off = (usize.from(slice_idx) * seg_len) + idx
+                    let prev_off = if curr_off == 0usize { q_us - 1usize } else { curr_off - 1usize }
+                    let prev_idx = (lane * q_us) + prev_off
+
+                    var pseudo_rand: u64 = 0u64
+                    if data_indep {
+                        if (idx % BLOCK_WORDS) == 0usize {
+                            generate_addresses(in zero_blk, inout input_blk, inout addr_blk)
+                        }
+                        pseudo_rand = addr_blk.v[idx % BLOCK_WORDS]
+                    } else {
+                        pseudo_rand = memory[prev_idx * BLOCK_WORDS]
+                    }
+
+                    let j1 = pseudo_rand & 0xFFFF_FFFFu64
+                    let j2 = pseudo_rand >> 32u64
+                    let ref_lane = if (iter == 0u32) and (slice_idx == 0u32) {
+                        lane
+                    } else {
+                        usize.trunc(j2 % p)
+                    }
+
+                    var ref_area: u64 = 0u64
+                    if iter == 0u32 {
+                        if slice_idx == 0u32 {
+                            ref_area = u64.from(idx) - 1u64
+                        } else if ref_lane == lane {
+                            ref_area = (u64.from(slice_idx) * seg_len_u64) + u64.from(idx) - 1u64
+                        } else {
+                            let adj: u64 = if idx == 0usize { 1u64 } else { 0u64 }
+                            ref_area = (u64.from(slice_idx) * seg_len_u64) - adj
+                        }
+                    } else if ref_lane == lane {
+                        ref_area = q_u64 - seg_len_u64 + u64.from(idx) - 1u64
+                    } else {
+                        let adj: u64 = if idx == 0usize { 1u64 } else { 0u64 }
+                        ref_area = q_u64 - seg_len_u64 - adj
+                    }
+
+                    let x_map = (j1 *% j1) >> 32u64
+                    let y_map = (ref_area *% x_map) >> 32u64
+                    let rel_pos = (ref_area - 1u64) - y_map
+                    let start_pos: u64 = if (iter == 0u32) or (slice_idx == 3u32) {
+                        0u64
+                    } else {
+                        u64.from(slice_idx + 1u32) * seg_len_u64
+                    }
+                    let ref_off = usize.trunc((start_pos + rel_pos) % q_u64)
+
+                    var prev_blk = load_block(in memory, prev_idx)
+                    var ref_blk = load_block(in memory, (ref_lane * q_us) + ref_off)
+                    var next_blk = compress_g(in prev_blk, in ref_blk)
+                    store_block(inout memory, (lane * q_us) + curr_off, in next_blk, iter > 0u32)
+                    zeroize_block(inout prev_blk)
+                    zeroize_block(inout ref_blk)
+                    zeroize_block(inout next_blk)
+                }
+            }
+        }
+    }
+
+    zeroize_block(inout input_blk)
+    zeroize_block(inout addr_blk)
+
+    // XOR the final block of every lane to form C.
+    var c_blk = load_block(in memory, q_us - 1usize)
+    for lane in 1usize..p_us {
+        let base = ((lane * q_us) + (q_us - 1usize)) * BLOCK_WORDS
+        for i in 0usize..BLOCK_WORDS {
+            c_blk.v[i] = c_blk.v[i] ^ memory[base + i]
+        }
+    }
+
+    var mem_mut = Vec.as_mut_slice(inout memory)
+    zeroize_u64_slice(inout mem_mut)
+
+    var c_bytes = BlockBytes1024.{ ..zeroed }
+    {
+        var cb_mut = Slice.as_mut(inout c_bytes.b)
+        for i in 0usize..BLOCK_WORDS {
+            bin.write_u64_le(inout cb_mut, i * 8usize, c_blk.v[i])
+        }
+    }
+    zeroize_block(inout c_blk)
+
+    let tag = h_prime(Slice.as_view(c_bytes.b), usize.from(params.output_len))
+    var cb_wipe = Slice.as_mut(inout c_bytes.b)
+    ct.zeroize(inout cb_wipe)
+    move tag
+}
+
+// Computes an RFC 9106 Argon2id raw digest with optional secret key and associated data.
+pub fn hash_raw(
+    password: view [u8],
+    salt: view [u8],
+    secret: view [u8],
+    ad: view [u8],
+    params: Params,
+) -> Vec[u8] needs Alloc fails Argon2Error {
+    hash_raw_variant(.Argon2id, password, salt, secret, ad, params)?
+}
+
+// Verifies an RFC 9106 Argon2id raw digest in constant time.
+pub fn verify_raw(
+    password: view [u8],
+    salt: view [u8],
+    secret: view [u8],
+    ad: view [u8],
+    params: Params,
+    expected: view [u8],
+) -> bool needs Alloc fails Argon2Error {
+    var derived = hash_raw(password, salt, secret, ad, params)?
+    let ok = ct.eq_bytes(Vec.as_slice(derived), expected)
+    var dm = Vec.as_mut_slice(inout derived)
+    ct.zeroize(inout dm)
+    ok
+}
+
+// Derives an Argon2id key from password and salt with no secret key or associated data.
+pub fn hash_password(
+    password: view [u8],
+    salt: view [u8],
+    params: Params,
+) -> Vec[u8] needs Alloc fails Argon2Error {
+    hash_raw(password, salt, "", "", params)?
+}
+
+// Verifies an Argon2id password key in constant time.
+pub fn verify_password(
+    password: view [u8],
+    salt: view [u8],
+    params: Params,
+    expected: view [u8],
+) -> bool needs Alloc fails Argon2Error {
+    verify_raw(password, salt, "", "", params, expected)?
+}
+
+fn hex_nibble(ch: u8) -> u8 {
+    if (ch >= '0') and (ch <= '9') {
+        return ch - '0'
+    }
+    if (ch >= 'a') and (ch <= 'f') {
+        return (ch - 'a') + 10u8
+    }
+    (ch - 'A') + 10u8
+}
+
+fn assert_hex_eq(actual: view [u8], expected_hex: Str) {
+    let n = Slice.len(actual)
+    assert(Slice.len(expected_hex) == (n * 2usize))
+    for i in 0usize..n {
+        let hi = hex_nibble(expected_hex[i * 2usize])
+        let lo = hex_nibble(expected_hex[(i * 2usize) + 1usize])
+        let expected = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
+        assert(actual[i] == expected)
+    }
+}
+
+@flat
+struct Buf32 {
+    b: [u8; 32],
+}
+
+@flat
+struct Buf16 {
+    b: [u8; 16],
+}
+
+@flat
+struct Buf12 {
+    b: [u8; 12],
+}
+
+@flat
+struct Buf8 {
+    b: [u8; 8],
+}
+
+test "argon2 matches rfc 9106 vectors verifies in constant time and validates parameters" {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 4096usize)
+    with Alloc = ta {
+        var pw = Buf32.{ ..zeroed }
+        for i in 0usize..32usize {
+            pw.b[i] = 0x01u8
+        }
+        var salt = Buf16.{ ..zeroed }
+        for i in 0usize..16usize {
+            salt.b[i] = 0x02u8
+        }
+        var secret = Buf8.{ ..zeroed }
+        for i in 0usize..8usize {
+            secret.b[i] = 0x03u8
+        }
+        var ad = Buf12.{ ..zeroed }
+        for i in 0usize..12usize {
+            ad.b[i] = 0x04u8
+        }
+        let params = Params.new(32u32, 3u32, 4u32, 32u32)
+
+        // RFC 9106 Section 5.3 Argon2id test vector.
+        let tag_id = hash_raw(
+            Slice.as_view(pw.b),
+            Slice.as_view(salt.b),
+            Slice.as_view(secret.b),
+            Slice.as_view(ad.b),
+            params,
+        ) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert_hex_eq(
+            Vec.as_slice(tag_id),
+            "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659",
+        )
+
+        // RFC 9106 Section 5.1 Argon2d and Section 5.2 Argon2i test vectors.
+        let tag_d = hash_raw_variant(
+            .Argon2d,
+            Slice.as_view(pw.b),
+            Slice.as_view(salt.b),
+            Slice.as_view(secret.b),
+            Slice.as_view(ad.b),
+            params,
+        ) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert_hex_eq(
+            Vec.as_slice(tag_d),
+            "512b391b6f1162975371d30919734294f868e3be3984f3c1a13a4db9fabe4acb",
+        )
+
+        let tag_i = hash_raw_variant(
+            .Argon2i,
+            Slice.as_view(pw.b),
+            Slice.as_view(salt.b),
+            Slice.as_view(secret.b),
+            Slice.as_view(ad.b),
+            params,
+        ) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert_hex_eq(
+            Vec.as_slice(tag_i),
+            "c814d9d1dc7f37aa13f0d77f2494bda1c8de6b016dd388d29952a4c4672b6ce8",
+        )
+
+        // Constant-time verification and tamper rejection.
+        let ok = verify_raw(
+            Slice.as_view(pw.b),
+            Slice.as_view(salt.b),
+            Slice.as_view(secret.b),
+            Slice.as_view(ad.b),
+            params,
+            Vec.as_slice(tag_id),
+        ) catch |_| {
+            assert(false)
+            false
+        }
+        assert(ok)
+
+        var bad = Vec.[u8].with_capacity(32usize)
+        Vec.extend_from_slice(inout bad, Vec.as_slice(tag_id))
+        bad[0usize] = bad[0usize] ^ 0x01u8
+        let rejected = verify_raw(
+            Slice.as_view(pw.b),
+            Slice.as_view(salt.b),
+            Slice.as_view(secret.b),
+            Slice.as_view(ad.b),
+            params,
+            Vec.as_slice(bad),
+        ) catch |_| {
+            assert(false)
+            true
+        }
+        assert(!rejected)
+
+        // Variable output length > 64 bytes exercises multi-block H' finalization.
+        let long_params = Params.new(16u32, 1u32, 2u32, 96u32)
+        let long_tag = hash_password("hunter2", "12345678", long_params) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.len(long_tag) == 96usize)
+        let long_ok = verify_password("hunter2", "12345678", long_params, Vec.as_slice(long_tag)) catch |_| {
+            assert(false)
+            false
+        }
+        assert(long_ok)
+
+        // Output length 97 exercises both step = 2..=r and a partial rem < 64 tail.
+        let odd_params = Params.new(16u32, 1u32, 2u32, 97u32)
+        let odd_tag = hash_password("hunter2", "12345678", odd_params) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.len(odd_tag) == 97usize)
+        let odd_ok = verify_password("hunter2", "12345678", odd_params, Vec.as_slice(odd_tag)) catch |_| {
+            assert(false)
+            false
+        }
+        assert(odd_ok)
+
+        // Default interactive baseline parameters validate and match expected defaults.
+        let def_p = Params.default_interactive()
+        assert((def_p.memory_kib == 19456u32) and (def_p.iterations == 2u32))
+        assert((def_p.parallelism == 1u32) and (def_p.output_len == 32u32))
+        Params.validate(in def_p) catch |_| {
+            assert(false)
+        }
+
+        // Parameter validation errors.
+        var saw_p = false
+        let _ = hash_password("pw", "12345678", Params.new(32u32, 1u32, 0u32, 32u32)) catch |e| {
+            match e {
+                .InvalidParallelism => { saw_p = true },
+                _ => { assert(false) },
+            }
+            Vec.[u8].new()
+        }
+        assert(saw_p)
+
+        var saw_m = false
+        let _ = hash_password("pw", "12345678", Params.new(15u32, 1u32, 2u32, 32u32)) catch |e| {
+            match e {
+                .MemoryTooSmall => { saw_m = true },
+                _ => { assert(false) },
+            }
+            Vec.[u8].new()
+        }
+        assert(saw_m)
+
+        var saw_t = false
+        let _ = hash_password("pw", "12345678", Params.new(16u32, 0u32, 1u32, 32u32)) catch |e| {
+            match e {
+                .InvalidIterations => { saw_t = true },
+                _ => { assert(false) },
+            }
+            Vec.[u8].new()
+        }
+        assert(saw_t)
+
+        var saw_out = false
+        let _ = hash_password("pw", "12345678", Params.new(16u32, 1u32, 1u32, 3u32)) catch |e| {
+            match e {
+                .OutputTooShort => { saw_out = true },
+                _ => { assert(false) },
+            }
+            Vec.[u8].new()
+        }
+        assert(saw_out)
+
+        var saw_salt = false
+        let _ = hash_password("pw", "short", Params.new(16u32, 1u32, 1u32, 32u32)) catch |e| {
+            match e {
+                .SaltTooShort => { saw_salt = true },
+                _ => { assert(false) },
+            }
+            Vec.[u8].new()
+        }
+        assert(saw_salt)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}

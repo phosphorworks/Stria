@@ -1,0 +1,269 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/rand/csprng
+
+import std/crypto/chacha20 as chacha20
+import std/crypto/ct as ct
+import std/encoding/bin as bin
+import std/mem as mem
+import std/rand/entropy as entropy
+
+pub enum EntropyError {
+    OsEntropyFailed,
+}
+
+const INV_2POW53: f64 = 1.11022302462515654042e-16
+
+@flat
+struct Block64 {
+    b: [u8; 64],
+}
+
+@flat
+struct Bytes32 {
+    b: [u8; 32],
+}
+
+@flat
+struct Nonce12 {
+    b: [u8; 12],
+}
+
+@flat
+struct Bytes8 {
+    b: [u8; 8],
+}
+
+@flat
+struct Bytes4 {
+    b: [u8; 4],
+}
+
+// Fast-key-erasure ChaCha20 cryptographically secure pseudo-random number generator.
+// Rekeys itself on every 32-byte block so later state cannot recover earlier output.
+// Move-only (Affine) so callers cannot duplicate internal key state by value copy.
+pub struct Csprng {
+    key: [u8; 32],
+    buf: [u8; 32],
+    pos: usize,
+}
+
+fn refill(inout rng: Csprng) {
+    var block = Block64.{ ..zeroed }
+    let zero_nonce = Nonce12.{ ..zeroed }
+    {
+        var bm = Slice.as_mut(inout block.b)
+        chacha20.xor_stream(rng.key, zero_nonce.b, 0u32, inout bm) catch |_| {
+            assert(false)
+        }
+    }
+    for i in 0usize..32usize {
+        rng.key[i] = block.b[i]
+        rng.buf[i] = block.b[32usize + i]
+    }
+    rng.pos = 0usize
+    var wipe = Slice.as_mut(inout block.b)
+    ct.zeroize(inout wipe)
+}
+
+impl Csprng {
+    // Creates a deterministic ChaCha20 CSPRNG from a 32-byte seed.
+    pub fn from_seed(seed: [u8; 32]) -> Csprng {
+        var rng = Csprng.{
+            key: seed,
+            buf: (Bytes32.{ ..zeroed }).b,
+            pos: 32usize,
+        }
+        refill(inout rng)
+        move rng
+    }
+
+    // Seeds a ChaCha20 CSPRNG from operating system entropy.
+    pub fn from_os_entropy() -> Csprng fails EntropyError {
+        var seed = Bytes32.{ ..zeroed }
+        var ok = false
+        {
+            var sm = Slice.as_mut(inout seed.b)
+            ok = entropy.fill(inout sm)
+        }
+        if !ok {
+            var sm = Slice.as_mut(inout seed.b)
+            ct.zeroize(inout sm)
+            fail EntropyError.OsEntropyFailed
+        }
+        let rng = Csprng.from_seed(seed.b)
+        var sm = Slice.as_mut(inout seed.b)
+        ct.zeroize(inout sm)
+        move rng
+    }
+
+    // Fills dst with cryptographically secure random bytes while erasing consumed state.
+    pub fn fill_bytes(inout rng: Csprng, inout dst: view mut [u8]) {
+        let n = Slice.len(dst)
+        var out_pos: usize = 0usize
+        loop {
+            if out_pos >= n {
+                break
+            }
+            if rng.pos >= 32usize {
+                refill(inout rng)
+            }
+            let old_pos = rng.pos
+            let avail = 32usize - old_pos
+            let rem = n - out_pos
+            let take = if rem < avail { rem } else { avail }
+            for i in 0usize..take {
+                dst[out_pos + i] = rng.buf[old_pos + i]
+            }
+            {
+                var wipe = Slice.sub(Slice.as_mut(inout rng.buf), old_pos, old_pos + take)
+                ct.zeroize(inout wipe)
+            }
+            rng.pos = old_pos + take
+            out_pos = out_pos + take
+        }
+    }
+
+    // Returns the next uniform 32-bit unsigned integer from the CSPRNG.
+    pub fn next_u32(inout rng: Csprng) -> u32 {
+        var raw = Bytes4.{ ..zeroed }
+        {
+            var rm = Slice.as_mut(inout raw.b)
+            Csprng.fill_bytes(inout rng, inout rm)
+        }
+        let val = bin.read_u32_le(Slice.as_view(raw.b), 0usize)
+        var wipe = Slice.as_mut(inout raw.b)
+        ct.zeroize(inout wipe)
+        val
+    }
+
+    // Returns the next uniform 64-bit unsigned integer from the CSPRNG.
+    pub fn next_u64(inout rng: Csprng) -> u64 {
+        var raw = Bytes8.{ ..zeroed }
+        {
+            var rm = Slice.as_mut(inout raw.b)
+            Csprng.fill_bytes(inout rng, inout rm)
+        }
+        let val = bin.read_u64_le(Slice.as_view(raw.b), 0usize)
+        var wipe = Slice.as_mut(inout raw.b)
+        ct.zeroize(inout wipe)
+        val
+    }
+
+    // Returns a uniform f64 in the half-open interval [0.0, 1.0).
+    pub fn next_f64(inout rng: Csprng) -> f64 {
+        f64.from(Csprng.next_u64(inout rng) >> 11u64) * INV_2POW53
+    }
+
+    // Overwrites all internal key and buffer bytes with zeros.
+    pub fn zeroize(inout rng: Csprng) {
+        {
+            var km = Slice.as_mut(inout rng.key)
+            ct.zeroize(inout km)
+        }
+        {
+            var bm = Slice.as_mut(inout rng.buf)
+            ct.zeroize(inout bm)
+        }
+        rng.pos = 32usize
+    }
+}
+
+test "csprng determinism fast key erasure os entropy and zeroize" {
+    var ta = mem.TestingAllocator.with_capacity(65536usize, 1024usize)
+    with Alloc = ta {
+        var seed_a = Bytes32.{ ..zeroed }
+        var seed_b = Bytes32.{ ..zeroed }
+        for i in 0usize..32usize {
+            seed_a.b[i] = u8.trunc(i + 1usize)
+            seed_b.b[i] = u8.trunc(i + 1usize)
+        }
+        seed_b.b[31usize] = 0xFFu8
+
+        var r1 = Csprng.from_seed(seed_a.b)
+        var r2 = Csprng.from_seed(seed_a.b)
+        var r3 = Csprng.from_seed(seed_b.b)
+
+        // Construction immediately rotates the initial key (fast-key-erasure).
+        assert(!ct.eq_bytes(Slice.as_view(r1.key), Slice.as_view(seed_a.b)))
+
+        let a1 = Csprng.next_u64(inout r1)
+        let b1 = Csprng.next_u64(inout r2)
+        let c1 = Csprng.next_u64(inout r3)
+        assert(a1 == b1)
+        assert(a1 != c1)
+
+        // Zeroization clears consumed buffer bytes immediately.
+        for i in 0usize..8usize {
+            assert(r1.buf[i] == 0u8)
+        }
+
+        // Fill across multi-block boundary (129 bytes) matches between identical seeds.
+        var out1 = Vec.[u8].with_capacity(129usize)
+        var out2 = Vec.[u8].with_capacity(129usize)
+        for _ in 0usize..129usize {
+            Vec.push(inout out1, 0u8)
+            Vec.push(inout out2, 0u8)
+        }
+        {
+            var m1 = Vec.as_mut_slice(inout out1)
+            var m2 = Vec.as_mut_slice(inout out2)
+            Csprng.fill_bytes(inout r1, inout m1)
+            Csprng.fill_bytes(inout r2, inout m2)
+        }
+        assert(ct.eq_bytes(Vec.as_slice(out1), Vec.as_slice(out2)))
+
+        // Empty fill is a no-op and next_u32 / next_f64 stay in bounds.
+        var empty = Vec.[u8].new()
+        {
+            var em = Vec.as_mut_slice(inout empty)
+            Csprng.fill_bytes(inout r1, inout em)
+        }
+        let u32_a = Csprng.next_u32(inout r1)
+        let u32_b = Csprng.next_u32(inout r2)
+        assert(u32_a == u32_b)
+        for _ in 0u32..64u32 {
+            let f = Csprng.next_f64(inout r1)
+            assert((f >= 0.0) and (f < 1.0))
+        }
+
+        // OS-seeded CSPRNG produces distinct non-zero blocks.
+        var os1 = Csprng.from_os_entropy() catch |_| {
+            assert(false)
+            Csprng.from_seed(seed_a.b)
+        }
+        var os2 = Csprng.from_os_entropy() catch |_| {
+            assert(false)
+            Csprng.from_seed(seed_b.b)
+        }
+        var blk1 = Block64.{ ..zeroed }
+        var blk2 = Block64.{ ..zeroed }
+        {
+            var m1 = Slice.as_mut(inout blk1.b)
+            var m2 = Slice.as_mut(inout blk2.b)
+            Csprng.fill_bytes(inout os1, inout m1)
+            Csprng.fill_bytes(inout os2, inout m2)
+        }
+        assert(!ct.eq_bytes(Slice.as_view(blk1.b), Slice.as_view(blk2.b)))
+
+        // Zeroize wipes key and buffer.
+        Csprng.zeroize(inout r1)
+        for i in 0usize..32usize {
+            assert(r1.key[i] == 0u8)
+            assert(r1.buf[i] == 0u8)
+        }
+        Csprng.zeroize(inout r2)
+        Csprng.zeroize(inout r3)
+        Csprng.zeroize(inout os1)
+        Csprng.zeroize(inout os2)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}

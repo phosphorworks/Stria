@@ -1,0 +1,410 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/rand/dist
+
+import std/math as math
+import std/mem as mem
+import std/rand/csprng as csprng
+import std/rand/pcg32 as pcg32
+import std/rand/xoshiro256 as xoshiro256
+import std/slice as slice
+
+const INV_2POW53: f64 = 1.11022302462515654042e-16
+
+// Common 64-bit random source interface for PCG32, Xoshiro256**, and Csprng.
+pub trait RngCore {
+    fn next_u64(inout self: Self) -> u64
+}
+
+impl RngCore for pcg32.Pcg32 {
+    pub fn next_u64(inout self: Self) -> u64 {
+        pcg32.Pcg32.next_u64(inout self)
+    }
+}
+
+impl RngCore for xoshiro256.Xoshiro256 {
+    pub fn next_u64(inout self: Self) -> u64 {
+        xoshiro256.Xoshiro256.next_u64(inout self)
+    }
+}
+
+impl RngCore for csprng.Csprng {
+    pub fn next_u64(inout self: Self) -> u64 {
+        csprng.Csprng.next_u64(inout self)
+    }
+}
+
+// Computes the exact 128-bit product (hi, lo) of two 64-bit unsigned integers.
+fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
+    let a0 = a & 0xFFFF_FFFFu64
+    let a1 = a >> 32u64
+    let b0 = b & 0xFFFF_FFFFu64
+    let b1 = b >> 32u64
+
+    let p00 = a0 *% b0
+    let p01 = a0 *% b1
+    let p10 = a1 *% b0
+    let p11 = a1 *% b1
+
+    let mid = (p00 >> 32u64) +% (p01 & 0xFFFF_FFFFu64) +% (p10 & 0xFFFF_FFFFu64)
+    let lo = (p00 & 0xFFFF_FFFFu64) | (mid << 32u64)
+    let hi = p11 +% (p01 >> 32u64) +% (p10 >> 32u64) +% (mid >> 32u64)
+    (hi, lo)
+}
+
+// Returns an unbiased uniform u64 in [0, bound) using Lemire's rejection method.
+pub fn range_u64[R: RngCore](inout rng: R, bound: u64) -> u64 {
+    assert(bound > 0u64)
+    let x0 = R.next_u64(inout rng)
+    let (hi0, lo0) = mul_u64_wide(x0, bound)
+    var hi = hi0
+    var lo = lo0
+    if lo < bound {
+        let threshold = (0u64 -% bound) % bound
+        loop {
+            if lo >= threshold {
+                break
+            }
+            let x = R.next_u64(inout rng)
+            let (nhi, nlo) = mul_u64_wide(x, bound)
+            hi = nhi
+            lo = nlo
+        }
+    }
+    hi
+}
+
+// Returns an unbiased uniform u64 in the half-open interval [lo, hi).
+pub fn uniform_range_u64[R: RngCore](inout rng: R, lo: u64, hi: u64) -> u64 {
+    assert(lo < hi)
+    lo +% range_u64(inout rng, hi - lo)
+}
+
+// Returns an unbiased uniform i64 in the half-open interval [lo, hi).
+pub fn uniform_range_i64[R: RngCore](inout rng: R, lo: i64, hi: i64) -> i64 {
+    assert(lo < hi)
+    let lo_u = bitcast.[u64](lo)
+    let hi_u = bitcast.[u64](hi)
+    let span = hi_u -% lo_u
+    let off = range_u64(inout rng, span)
+    bitcast.[i64](lo_u +% off)
+}
+
+// Returns a uniform f64 in the half-open interval [0.0, 1.0).
+pub fn uniform_f64[R: RngCore](inout rng: R) -> f64 {
+    f64.from(R.next_u64(inout rng) >> 11u64) * INV_2POW53
+}
+
+// Returns a uniform f64 in the half-open interval [lo, hi).
+// Handles wide spans without overflow and rejects values that round up to hi.
+pub fn uniform_range_f64[R: RngCore](inout rng: R, lo: f64, hi: f64) -> f64 {
+    assert(math.is_finite(lo) and math.is_finite(hi) and (lo < hi))
+    let span = hi - lo
+    if math.is_finite(span) {
+        loop {
+            let u = uniform_f64(inout rng)
+            let x = lo + (u * span)
+            if x < hi {
+                return x
+            }
+        }
+    }
+    let half = (hi * 0.5) - (lo * 0.5)
+    loop {
+        let u = uniform_f64(inout rng)
+        let x = (lo + (u * half)) + (u * half)
+        if x < hi {
+            return x
+        }
+    }
+}
+
+// Returns true with probability p and false with probability 1 - p.
+pub fn bernoulli[R: RngCore](inout rng: R, p: f64) -> bool {
+    assert((p >= 0.0) and (p <= 1.0))
+    if p <= 0.0 {
+        return false
+    }
+    if p >= 1.0 {
+        return true
+    }
+    uniform_f64(inout rng) < p
+}
+
+// Returns a normal N(mean, stddev^2) sample via the Marsaglia polar method using std/math.
+pub fn normal_f64[R: RngCore](inout rng: R, mean: f64, stddev: f64) -> f64 {
+    assert(math.is_finite(mean) and math.is_finite(stddev) and (stddev >= 0.0))
+    if stddev == 0.0 {
+        return mean
+    }
+    loop {
+        let u = (2.0 * uniform_f64(inout rng)) - 1.0
+        let v = (2.0 * uniform_f64(inout rng)) - 1.0
+        let s = (u * u) + (v * v)
+        if (s > 0.0) and (s < 1.0) {
+            let scale = math.sqrt((-2.0 * math.ln(s)) / s)
+            return mean + (stddev * (u * scale))
+        }
+    }
+}
+
+// Returns an exponential sample with positive rate parameter lambda using std/math.ln.
+pub fn exponential_f64[R: RngCore](inout rng: R, lambda: f64) -> f64 {
+    assert(math.is_finite(lambda) and (lambda > 0.0))
+    let u = 1.0 - uniform_f64(inout rng)
+    (0.0 - math.ln(u)) / lambda
+}
+
+// Randomly permutes xs in place using the unbiased Fisher-Yates shuffle.
+pub fn shuffle[R: RngCore, T: Plain](inout rng: R, inout xs: view mut [T]) {
+    let n = Slice.len(xs)
+    if n <= 1usize {
+        return
+    }
+    var i = n - 1usize
+    loop {
+        if i == 0usize {
+            break
+        }
+        let j = usize.trunc(range_u64(inout rng, u64.from(i + 1usize)))
+        slice.swap(inout xs, i, j)
+        i = i - 1usize
+    }
+}
+
+// Returns a uniformly chosen element from xs, or None when xs is empty.
+pub fn choose[R: RngCore, T: Plain](inout rng: R, xs: view [T]) -> Option[T] {
+    let n = Slice.len(xs)
+    if n == 0usize {
+        return .None
+    }
+    let idx = usize.trunc(range_u64(inout rng, u64.from(n)))
+    .Some(xs[idx])
+}
+
+fn hash_usize_slot(x: usize, mask: usize) -> usize {
+    let h = (u64.from(x) ^ (u64.from(x) >> 30u64)) *% 0xBF58476D1CE4E5B9u64
+    usize.trunc(h & u64.from(mask))
+}
+
+fn table_insert_unique(inout slots: Vec[usize], mask: usize, empty: usize, val: usize) -> bool {
+    var slot = hash_usize_slot(val, mask)
+    loop {
+        let cur = slots[slot]
+        if cur == empty {
+            slots[slot] = val
+            return true
+        }
+        if cur == val {
+            return false
+        }
+        slot = (slot + 1usize) & mask
+    }
+}
+
+// Samples min(n, k) distinct indices uniformly without replacement from 0..n.
+// Uses O(k) Floyd sampling with an open-addressed hash table when n > 4 * k, and Algorithm R otherwise.
+pub fn sample_indices[R: RngCore](inout rng: R, n: usize, k: usize) -> Vec[usize] needs Alloc {
+    let take = if k < n { k } else { n }
+    var out = Vec.[usize].with_capacity(take)
+    if take == 0usize {
+        return move out
+    }
+    if (take <= ((0usize -% 1usize) / 4usize)) and (n > (4usize * take)) {
+        var slot_count: usize = 8usize
+        let target_slots = take * 2usize
+        loop {
+            if slot_count >= target_slots {
+                break
+            }
+            slot_count = slot_count * 2usize
+        }
+        let mask = slot_count - 1usize
+        var seen = Vec.[usize].with_capacity(slot_count)
+        for _ in 0usize..slot_count {
+            Vec.push(inout seen, n)
+        }
+        let start = n - take
+        for j in start..n {
+            let t = usize.trunc(range_u64(inout rng, u64.from(j + 1usize)))
+            if table_insert_unique(inout seen, mask, n, t) {
+                Vec.push(inout out, t)
+            } else {
+                let _ = table_insert_unique(inout seen, mask, n, j)
+                Vec.push(inout out, j)
+            }
+        }
+        return move out
+    }
+    for i in 0usize..take {
+        Vec.push(inout out, i)
+    }
+    for i in take..n {
+        let j = usize.trunc(range_u64(inout rng, u64.from(i + 1usize)))
+        if j < take {
+            out[j] = i
+        }
+    }
+    move out
+}
+
+@flat
+struct Seed32 {
+    b: [u8; 32],
+}
+
+test "dist ranges distributions shuffle choose and sample_indices across all rng backends" {
+    // Verify 64x64->128 widening multiplication on boundary values.
+    let (h0, l0) = mul_u64_wide(0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64)
+    assert((h0 == 0xFFFF_FFFF_FFFF_FFFEu64) and (l0 == 1u64))
+    let (h1, l1) = mul_u64_wide(0x8000_0000_0000_0000u64, 2u64)
+    assert((h1 == 1u64) and (l1 == 0u64))
+
+    var ta = mem.TestingAllocator.with_capacity(131072usize, 2048usize)
+    with Alloc = ta {
+        var pcg = pcg32.Pcg32.new(42u64, 54u64)
+        var xosh = xoshiro256.Xoshiro256.from_seed(123456789u64)
+        var seed = Seed32.{ ..zeroed }
+        for i in 0usize..32usize {
+            seed.b[i] = u8.trunc((i * 11usize) + 5usize)
+        }
+        var cs = csprng.Csprng.from_seed(seed.b)
+
+        // Uniform integer ranges including signed negative spans.
+        for _ in 0u32..256u32 {
+            let u = uniform_range_u64(inout pcg, 10u64, 25u64)
+            assert((u >= 10u64) and (u < 25u64))
+            let s = uniform_range_i64(inout xosh, -50i64, 50i64)
+            assert((s >= -50i64) and (s < 50i64))
+            let wide = uniform_range_i64(inout cs, -1000000000000i64, 1000000000000i64)
+            assert((wide >= -1000000000000i64) and (wide < 1000000000000i64))
+            let f = uniform_range_f64(inout pcg, -3.5, 4.5)
+            assert((f >= -3.5) and (f < 4.5))
+        }
+
+        // Bernoulli edge cases and empirical frequency.
+        for _ in 0u32..32u32 {
+            assert(!bernoulli(inout pcg, 0.0))
+            assert(bernoulli(inout pcg, 1.0))
+        }
+        var heads: u32 = 0u32
+        for _ in 0u32..1000u32 {
+            if bernoulli(inout xosh, 0.3) {
+                heads = heads + 1u32
+            }
+        }
+        assert((heads > 220u32) and (heads < 380u32))
+
+        // Normal N(mean=5.0, stddev=2.0) and exponential (lambda=2.0) empirical moments.
+        var sum_n = 0.0
+        var sum_n2 = 0.0
+        for _ in 0u32..1024u32 {
+            let z = normal_f64(inout xosh, 5.0, 2.0)
+            assert(math.is_finite(z))
+            sum_n = sum_n + z
+            sum_n2 = sum_n2 + (z * z)
+        }
+        let mean_n = sum_n / 1024.0
+        let std_n = math.sqrt((sum_n2 / 1024.0) - (mean_n * mean_n))
+        assert(math.abs(mean_n - 5.0) < 0.25)
+        assert((std_n > 1.75) and (std_n < 2.25))
+
+        var sum_e = 0.0
+        for _ in 0u32..1024u32 {
+            let e = exponential_f64(inout cs, 2.0)
+            assert(math.is_finite(e) and (e >= 0.0))
+            sum_e = sum_e + e
+        }
+        let mean_e = sum_e / 1024.0
+        assert((mean_e > 0.4) and (mean_e < 0.6))
+
+        // Fisher-Yates shuffle preserves multiset of elements.
+        var deck = Vec.[u32].with_capacity(32usize)
+        for i in 0u32..32u32 {
+            Vec.push(inout deck, i)
+        }
+        {
+            var dm = Vec.as_mut_slice(inout deck)
+            shuffle(inout cs, inout dm)
+        }
+        var seen_mask: u32 = 0u32
+        var moved = false
+        for i in 0usize..32usize {
+            let v = deck[i]
+            assert(v < 32u32)
+            seen_mask = seen_mask | (1u32 << v)
+            if v != u32.trunc(i) {
+                moved = true
+            }
+        }
+        assert(seen_mask == 0xFFFF_FFFFu32)
+        assert(moved)
+
+        // Choose handles empty and non-empty slices.
+        let empty_u32 = Vec.[u32].new()
+        let none_pick = choose(inout pcg, Vec.as_slice(empty_u32))
+        match none_pick {
+            .None => {},
+            .Some(_) => { assert(false) },
+        }
+        let some_pick = choose(inout pcg, Vec.as_slice(deck))
+        match some_pick {
+            .Some(v) => { assert(v < 32u32) },
+            .None => { assert(false) },
+        }
+
+        // Wide-span [-1e308, 1e308] and 1-ULP [1.0, 1.0 + 2^-52) half-open float bounds.
+        for _ in 0u32..128u32 {
+            let wf = uniform_range_f64(inout xosh, -1.0e308, 1.0e308)
+            assert(math.is_finite(wf) and (wf >= -1.0e308) and (wf < 1.0e308))
+            let tight_hi = 1.0 + math.EPSILON_F64
+            let tf = uniform_range_f64(inout pcg, 1.0, tight_hi)
+            assert(math.is_finite(tf) and (tf >= 1.0) and (tf < tight_hi))
+        }
+        assert(normal_f64(inout pcg, 3.25, 0.0) == 3.25)
+
+        // Sample indices via O(k) Floyd path (including k = 80 > 64) and reservoir path.
+        let floyd = sample_indices(inout xosh, 100000usize, 12usize)
+        assert(Vec.len(floyd) == 12usize)
+        for i in 0usize..12usize {
+            assert(floyd[i] < 100000usize)
+            for j in (i + 1usize)..12usize {
+                assert(floyd[i] != floyd[j])
+            }
+        }
+
+        let floyd80 = sample_indices(inout xosh, 10000usize, 80usize)
+        assert(Vec.len(floyd80) == 80usize)
+        for i in 0usize..80usize {
+            assert(floyd80[i] < 10000usize)
+            for j in (i + 1usize)..80usize {
+                assert(floyd80[i] != floyd80[j])
+            }
+        }
+
+        let res = sample_indices(inout cs, 50usize, 20usize)
+        assert(Vec.len(res) == 20usize)
+        for i in 0usize..20usize {
+            assert(res[i] < 50usize)
+            for j in (i + 1usize)..20usize {
+                assert(res[i] != res[j])
+            }
+        }
+
+        let capped = sample_indices(inout pcg, 5usize, 10usize)
+        assert(Vec.len(capped) == 5usize)
+        let empty_s = sample_indices(inout pcg, 5usize, 0usize)
+        assert(Vec.is_empty(empty_s))
+
+        csprng.Csprng.zeroize(inout cs)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}

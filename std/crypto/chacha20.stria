@@ -5,6 +5,7 @@ module std/crypto/chacha20
 
 import std/crypto/ct as ct
 import std/encoding/bin as bin
+import std/mem as mem
 
 pub enum AeadError {
     AuthFailed,
@@ -95,6 +96,8 @@ fn chacha20_block(key: [u8; 32], counter: u32, nonce: [u8; 12]) -> [u8; 64] {
     for i in 0usize..16usize {
         bin.write_u32_le(inout ms, i * 4usize, work.words[i] +% init.words[i])
     }
+    zeroize_u32_16(inout init.words)
+    zeroize_u32_16(inout work.words)
     out.bytes
 }
 
@@ -445,6 +448,121 @@ pub fn open(
     move pt_buf
 }
 
+fn zeroize_u32_16(inout words: [u32; 16]) {
+    let barrier = Atomic.[u32].new(0u32)
+    let z = Atomic.load(barrier, .seq_cst)
+    for i in 0usize..16usize {
+        words[i] = z
+    }
+    var acc: u32 = 0u32
+    for i in 0usize..16usize {
+        acc = acc | words[i]
+    }
+    Atomic.store(barrier, acc, .seq_cst)
+    let _ = Atomic.load(barrier, .seq_cst)
+}
+
+@flat
+struct Nonce16 {
+    bytes: [u8; 16],
+}
+
+@flat
+struct Nonce24 {
+    bytes: [u8; 24],
+}
+
+// Derives a 32-byte subkey using draft-irtf-cfrg-xchacha HChaCha20.
+pub fn hchacha20(key: [u8; 32], nonce16: [u8; 16]) -> [u8; 32] {
+    var work = ChaChaState.{ ..zeroed }
+    work.words[0usize] = 0x61707865u32
+    work.words[1usize] = 0x3320646Eu32
+    work.words[2usize] = 0x79622D32u32
+    work.words[3usize] = 0x6B206574u32
+
+    let kv = Slice.as_view(key)
+    for i in 0usize..8usize {
+        work.words[4usize + i] = bin.read_u32_le(kv, i * 4usize)
+    }
+    let nv = Slice.as_view(nonce16)
+    for i in 0usize..4usize {
+        work.words[12usize + i] = bin.read_u32_le(nv, i * 4usize)
+    }
+
+    for _r in 0usize..10usize {
+        quarter_round(inout work, 0usize, 4usize, 8usize, 12usize)
+        quarter_round(inout work, 1usize, 5usize, 9usize, 13usize)
+        quarter_round(inout work, 2usize, 6usize, 10usize, 14usize)
+        quarter_round(inout work, 3usize, 7usize, 11usize, 15usize)
+        quarter_round(inout work, 0usize, 5usize, 10usize, 15usize)
+        quarter_round(inout work, 1usize, 6usize, 11usize, 12usize)
+        quarter_round(inout work, 2usize, 7usize, 8usize, 13usize)
+        quarter_round(inout work, 3usize, 4usize, 9usize, 14usize)
+    }
+
+    var out = Key32.{ ..zeroed }
+    var ms = Slice.as_mut(inout out.bytes)
+    for i in 0usize..4usize {
+        bin.write_u32_le(inout ms, i * 4usize, work.words[i])
+        bin.write_u32_le(inout ms, (i + 4usize) * 4usize, work.words[12usize + i])
+    }
+    zeroize_u32_16(inout work.words)
+    out.bytes
+}
+
+// Encrypts plaintext and authenticates aad and ciphertext under draft-irtf-cfrg-xchacha XChaCha20-Poly1305.
+pub fn xchacha20_poly1305_seal(
+    key: [u8; 32],
+    nonce: [u8; 24],
+    aad: view [u8],
+    plaintext: view [u8],
+) -> (Vec[u8], [u8; 16]) needs Alloc fails AeadError {
+    var n16 = Nonce16.{ ..zeroed }
+    for i in 0usize..16usize {
+        n16.bytes[i] = nonce[i]
+    }
+    var subkey = hchacha20(key, n16.bytes)
+    var n12 = Nonce12.{ ..zeroed }
+    for i in 0usize..8usize {
+        n12.bytes[4usize + i] = nonce[16usize + i]
+    }
+    let res = seal(subkey, n12.bytes, aad, plaintext) catch |e| {
+        var sk_err = Slice.as_mut(inout subkey)
+        ct.zeroize(inout sk_err)
+        fail e
+    }
+    var sk_mut = Slice.as_mut(inout subkey)
+    ct.zeroize(inout sk_mut)
+    move res
+}
+
+// Verifies the draft-irtf-cfrg-xchacha XChaCha20-Poly1305 tag in constant time before decrypting.
+pub fn xchacha20_poly1305_open(
+    key: [u8; 32],
+    nonce: [u8; 24],
+    aad: view [u8],
+    ciphertext: view [u8],
+    tag: [u8; 16],
+) -> Vec[u8] needs Alloc fails AeadError {
+    var n16 = Nonce16.{ ..zeroed }
+    for i in 0usize..16usize {
+        n16.bytes[i] = nonce[i]
+    }
+    var subkey = hchacha20(key, n16.bytes)
+    var n12 = Nonce12.{ ..zeroed }
+    for i in 0usize..8usize {
+        n12.bytes[4usize + i] = nonce[16usize + i]
+    }
+    let res = open(subkey, n12.bytes, aad, ciphertext, tag) catch |e| {
+        var sk_err = Slice.as_mut(inout subkey)
+        ct.zeroize(inout sk_err)
+        fail e
+    }
+    var sk_mut = Slice.as_mut(inout subkey)
+    ct.zeroize(inout sk_mut)
+    move res
+}
+
 fn hex_nibble(ch: u8) -> u8 {
     if (ch >= '0') and (ch <= '9') {
         return ch - '0'
@@ -621,4 +739,107 @@ test "chacha20 poly1305 and aead match rfc 8439 vectors and reject tampering" {
         Vec.[u8].new()
     }
     assert(rejected_aad)
+}
+
+test "hchacha20 and xchacha20 poly1305 match draft-irtf-cfrg-xchacha vectors and reject tampering" {
+    var ta = mem.TestingAllocator.with_capacity(131072usize, 2048usize)
+    with Alloc = ta {
+        // draft-irtf-cfrg-xchacha Section 2.2.1 HChaCha20 test vector.
+        var hk = Key32.{ ..zeroed }
+        for i in 0usize..32usize {
+            hk.bytes[i] = u8.trunc(i)
+        }
+        var hn = Nonce16.{ ..zeroed }
+        {
+            var hnm = Slice.as_mut(inout hn.bytes)
+            fill_hex(inout hnm, "000000090000004a0000000031415927")
+        }
+        let subkey = hchacha20(hk.bytes, hn.bytes)
+        assert_hex_eq(
+            Slice.as_view(subkey),
+            "82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc",
+        )
+
+        // draft-irtf-cfrg-xchacha Appendix A.3.1 XChaCha20-Poly1305 test vector.
+        var xk = Key32.{ ..zeroed }
+        {
+            var xkm = Slice.as_mut(inout xk.bytes)
+            fill_hex(inout xkm, "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+        }
+        var xn = Nonce24.{ ..zeroed }
+        {
+            var xnm = Slice.as_mut(inout xn.bytes)
+            fill_hex(inout xnm, "404142434445464748494a4b4c4d4e4f5051525354555657")
+        }
+        var xaad = Nonce12.{ ..zeroed }
+        {
+            var xaadm = Slice.as_mut(inout xaad.bytes)
+            fill_hex(inout xaadm, "50515253c0c1c2c3c4c5c6c7")
+        }
+
+        let pt: Str = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+        let (xct, xtag) = xchacha20_poly1305_seal(xk.bytes, xn.bytes, Slice.as_view(xaad.bytes), pt) catch |_| {
+            assert(false)
+            (Vec.[u8].new(), (Tag16.{ ..zeroed }).bytes)
+        }
+        assert_hex_eq(
+            Vec.as_slice(xct),
+            "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff921f9664c97637da9768812f615c68b13b52e",
+        )
+        assert_hex_eq(Slice.as_view(xtag), "c0875924c1c7987947deafd8780acf49")
+
+        let xopened = xchacha20_poly1305_open(xk.bytes, xn.bytes, Slice.as_view(xaad.bytes), Vec.as_slice(xct), xtag) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.as_slice(xopened) == pt)
+
+        // Tag tamper rejection.
+        var bad_xtag = xtag
+        bad_xtag[15usize] = bad_xtag[15usize] ^ 0x01u8
+        var rejected_xtag = false
+        let _ = xchacha20_poly1305_open(xk.bytes, xn.bytes, Slice.as_view(xaad.bytes), Vec.as_slice(xct), bad_xtag) catch |e| {
+            match e {
+                .AuthFailed => { rejected_xtag = true },
+                .InputTooLong => { assert(false) },
+            }
+            Vec.[u8].new()
+        }
+        assert(rejected_xtag)
+
+        // AAD tamper rejection.
+        var bad_xaad = xaad
+        bad_xaad.bytes[11usize] = bad_xaad.bytes[11usize] ^ 0x40u8
+        var rejected_xaad = false
+        let _ = xchacha20_poly1305_open(xk.bytes, xn.bytes, Slice.as_view(bad_xaad.bytes), Vec.as_slice(xct), xtag) catch |e| {
+            match e {
+                .AuthFailed => { rejected_xaad = true },
+                .InputTooLong => { assert(false) },
+            }
+            Vec.[u8].new()
+        }
+        assert(rejected_xaad)
+
+        // Ciphertext tamper rejection.
+        var bad_xct = Vec.[u8].with_capacity(Vec.len(xct))
+        Vec.extend_from_slice(inout bad_xct, Vec.as_slice(xct))
+        bad_xct[0usize] = bad_xct[0usize] ^ 0x01u8
+        var rejected_xct = false
+        let _ = xchacha20_poly1305_open(xk.bytes, xn.bytes, Slice.as_view(xaad.bytes), Vec.as_slice(bad_xct), xtag) catch |e| {
+            match e {
+                .AuthFailed => { rejected_xct = true },
+                .InputTooLong => { assert(false) },
+            }
+            Vec.[u8].new()
+        }
+        assert(rejected_xct)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

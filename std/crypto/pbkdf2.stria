@@ -1,0 +1,501 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/crypto/pbkdf2
+
+import std/crypto/ct as ct
+import std/crypto/hmac as hmac
+import std/encoding/bin as bin
+import std/mem as mem
+
+pub enum Pbkdf2Error {
+    ZeroIterations,
+    OutputTooLong,
+    SaltTooLong,
+}
+
+const MAX_SHA256_OUT: u64 = 0xFFFF_FFFFu64 * 32u64
+const MAX_SHA512_OUT: u64 = 0xFFFF_FFFFu64 * 64u64
+
+@flat
+struct Buf32 {
+    bytes: [u8; 32],
+}
+
+@flat
+struct Buf64 {
+    bytes: [u8; 64],
+}
+
+// Derives key material into out using RFC 8018 PBKDF2-HMAC-SHA256.
+// Fails with Pbkdf2Error.ZeroIterations when iterations is zero, or Pbkdf2Error.OutputTooLong when out exceeds (2^32 - 1) * 32 bytes.
+pub fn derive_sha256_into(
+    password: view [u8],
+    salt: view [u8],
+    iterations: u32,
+    inout out: view mut [u8],
+) needs Alloc fails Pbkdf2Error {
+    if iterations == 0u32 {
+        fail Pbkdf2Error.ZeroIterations
+    }
+    let out_len = Slice.len(out)
+    if u64.from(out_len) > MAX_SHA256_OUT {
+        fail Pbkdf2Error.OutputTooLong
+    }
+    if out_len == 0usize {
+        return
+    }
+    let salt_len = Slice.len(salt)
+    if salt_len > ((0usize -% 1usize) - 4usize) {
+        fail Pbkdf2Error.SaltTooLong
+    }
+
+    var salt_block = Vec.[u8].with_capacity(salt_len + 4usize)
+    Vec.extend_from_slice(inout salt_block, salt)
+    for _ in 0usize..4usize {
+        Vec.push(inout salt_block, 0u8)
+    }
+
+    var u = Buf32.{ ..zeroed }
+    var t = Buf32.{ ..zeroed }
+    var pos: usize = 0usize
+    var block_idx: u32 = 1u32
+
+    loop {
+        if pos >= out_len {
+            break
+        }
+        {
+            var sb_mut = Vec.as_mut_slice(inout salt_block)
+            bin.write_u32_be(inout sb_mut, salt_len, block_idx)
+        }
+        u.bytes = hmac.sha256(password, Vec.as_slice(salt_block))
+        t.bytes = u.bytes
+
+        var iter: u32 = 1u32
+        loop {
+            if iter >= iterations {
+                break
+            }
+            u.bytes = hmac.sha256(password, Slice.as_view(u.bytes))
+            for k in 0usize..32usize {
+                t.bytes[k] = t.bytes[k] ^ u.bytes[k]
+            }
+            iter = iter + 1u32
+        }
+
+        let rem = out_len - pos
+        let take = if rem < 32usize { rem } else { 32usize }
+        for k in 0usize..take {
+            out[pos + k] = t.bytes[k]
+        }
+        pos = pos + take
+        block_idx = block_idx +% 1u32
+    }
+
+    var u_mut = Slice.as_mut(inout u.bytes)
+    var t_mut = Slice.as_mut(inout t.bytes)
+    var sb_wipe = Vec.as_mut_slice(inout salt_block)
+    ct.zeroize(inout u_mut)
+    ct.zeroize(inout t_mut)
+    ct.zeroize(inout sb_wipe)
+}
+
+// Derives out_len bytes of key material using RFC 8018 PBKDF2-HMAC-SHA256.
+pub fn derive_sha256(
+    password: view [u8],
+    salt: view [u8],
+    iterations: u32,
+    out_len: usize,
+) -> Vec[u8] needs Alloc fails Pbkdf2Error {
+    if iterations == 0u32 {
+        fail Pbkdf2Error.ZeroIterations
+    }
+    if u64.from(out_len) > MAX_SHA256_OUT {
+        fail Pbkdf2Error.OutputTooLong
+    }
+    var out = Vec.[u8].with_capacity(out_len)
+    for _ in 0usize..out_len {
+        Vec.push(inout out, 0u8)
+    }
+    {
+        var out_mut = Vec.as_mut_slice(inout out)
+        derive_sha256_into(password, salt, iterations, inout out_mut)?
+    }
+    move out
+}
+
+// Verifies a PBKDF2-HMAC-SHA256 derived key in constant time.
+// Rejects empty expected slices with false after validating iterations.
+pub fn verify_sha256(
+    password: view [u8],
+    salt: view [u8],
+    iterations: u32,
+    expected: view [u8],
+) -> bool needs Alloc fails Pbkdf2Error {
+    if iterations == 0u32 {
+        fail Pbkdf2Error.ZeroIterations
+    }
+    if Slice.len(expected) == 0usize {
+        return false
+    }
+    var derived = derive_sha256(password, salt, iterations, Slice.len(expected))?
+    let ok = ct.eq_bytes(Vec.as_slice(derived), expected)
+    var dm = Vec.as_mut_slice(inout derived)
+    ct.zeroize(inout dm)
+    ok
+}
+
+// Derives key material into out using RFC 8018 PBKDF2-HMAC-SHA512.
+// Fails with Pbkdf2Error.ZeroIterations when iterations is zero, or Pbkdf2Error.OutputTooLong when out exceeds (2^32 - 1) * 64 bytes.
+pub fn derive_sha512_into(
+    password: view [u8],
+    salt: view [u8],
+    iterations: u32,
+    inout out: view mut [u8],
+) needs Alloc fails Pbkdf2Error {
+    if iterations == 0u32 {
+        fail Pbkdf2Error.ZeroIterations
+    }
+    let out_len = Slice.len(out)
+    if u64.from(out_len) > MAX_SHA512_OUT {
+        fail Pbkdf2Error.OutputTooLong
+    }
+    if out_len == 0usize {
+        return
+    }
+    let salt_len = Slice.len(salt)
+    if salt_len > ((0usize -% 1usize) - 4usize) {
+        fail Pbkdf2Error.SaltTooLong
+    }
+
+    var salt_block = Vec.[u8].with_capacity(salt_len + 4usize)
+    Vec.extend_from_slice(inout salt_block, salt)
+    for _ in 0usize..4usize {
+        Vec.push(inout salt_block, 0u8)
+    }
+
+    var u = Buf64.{ ..zeroed }
+    var t = Buf64.{ ..zeroed }
+    var pos: usize = 0usize
+    var block_idx: u32 = 1u32
+
+    loop {
+        if pos >= out_len {
+            break
+        }
+        {
+            var sb_mut = Vec.as_mut_slice(inout salt_block)
+            bin.write_u32_be(inout sb_mut, salt_len, block_idx)
+        }
+        u.bytes = hmac.sha512(password, Vec.as_slice(salt_block))
+        t.bytes = u.bytes
+
+        var iter: u32 = 1u32
+        loop {
+            if iter >= iterations {
+                break
+            }
+            u.bytes = hmac.sha512(password, Slice.as_view(u.bytes))
+            for k in 0usize..64usize {
+                t.bytes[k] = t.bytes[k] ^ u.bytes[k]
+            }
+            iter = iter + 1u32
+        }
+
+        let rem = out_len - pos
+        let take = if rem < 64usize { rem } else { 64usize }
+        for k in 0usize..take {
+            out[pos + k] = t.bytes[k]
+        }
+        pos = pos + take
+        block_idx = block_idx +% 1u32
+    }
+
+    var u_mut = Slice.as_mut(inout u.bytes)
+    var t_mut = Slice.as_mut(inout t.bytes)
+    var sb_wipe = Vec.as_mut_slice(inout salt_block)
+    ct.zeroize(inout u_mut)
+    ct.zeroize(inout t_mut)
+    ct.zeroize(inout sb_wipe)
+}
+
+// Derives out_len bytes of key material using RFC 8018 PBKDF2-HMAC-SHA512.
+pub fn derive_sha512(
+    password: view [u8],
+    salt: view [u8],
+    iterations: u32,
+    out_len: usize,
+) -> Vec[u8] needs Alloc fails Pbkdf2Error {
+    if iterations == 0u32 {
+        fail Pbkdf2Error.ZeroIterations
+    }
+    if u64.from(out_len) > MAX_SHA512_OUT {
+        fail Pbkdf2Error.OutputTooLong
+    }
+    var out = Vec.[u8].with_capacity(out_len)
+    for _ in 0usize..out_len {
+        Vec.push(inout out, 0u8)
+    }
+    {
+        var out_mut = Vec.as_mut_slice(inout out)
+        derive_sha512_into(password, salt, iterations, inout out_mut)?
+    }
+    move out
+}
+
+// Verifies a PBKDF2-HMAC-SHA512 derived key in constant time.
+// Rejects empty expected slices with false after validating iterations.
+pub fn verify_sha512(
+    password: view [u8],
+    salt: view [u8],
+    iterations: u32,
+    expected: view [u8],
+) -> bool needs Alloc fails Pbkdf2Error {
+    if iterations == 0u32 {
+        fail Pbkdf2Error.ZeroIterations
+    }
+    if Slice.len(expected) == 0usize {
+        return false
+    }
+    var derived = derive_sha512(password, salt, iterations, Slice.len(expected))?
+    let ok = ct.eq_bytes(Vec.as_slice(derived), expected)
+    var dm = Vec.as_mut_slice(inout derived)
+    ct.zeroize(inout dm)
+    ok
+}
+
+fn hex_nibble(ch: u8) -> u8 {
+    if (ch >= '0') and (ch <= '9') {
+        return ch - '0'
+    }
+    if (ch >= 'a') and (ch <= 'f') {
+        return (ch - 'a') + 10u8
+    }
+    (ch - 'A') + 10u8
+}
+
+fn assert_hex_eq(actual: view [u8], expected_hex: Str) {
+    let n = Slice.len(actual)
+    assert(Slice.len(expected_hex) == (n * 2usize))
+    for i in 0usize..n {
+        let hi = hex_nibble(expected_hex[i * 2usize])
+        let lo = hex_nibble(expected_hex[(i * 2usize) + 1usize])
+        let expected = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
+        assert(actual[i] == expected)
+    }
+}
+
+test "pbkdf2 sha256 and sha512 match rfc vectors verify and reject bad inputs" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        // PBKDF2-HMAC-SHA256 RFC 6070 / RFC 7914 vectors.
+        let dk256_1 = derive_sha256("password", "salt", 1u32, 32usize) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert_hex_eq(
+            Vec.as_slice(dk256_1),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
+        )
+
+        let dk256_2 = derive_sha256("password", "salt", 2u32, 32usize) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert_hex_eq(
+            Vec.as_slice(dk256_2),
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43",
+        )
+
+        let dk256_4096 = derive_sha256("password", "salt", 4096u32, 32usize) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert_hex_eq(
+            Vec.as_slice(dk256_4096),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",
+        )
+
+        // Multi-block dkLen = 40.
+        let dk256_40 = derive_sha256(
+            "passwordPASSWORDpassword",
+            "saltSALTsaltSALTsaltSALTsaltSALTsalt",
+            4096u32,
+            40usize,
+        ) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert_hex_eq(
+            Vec.as_slice(dk256_40),
+            "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9",
+        )
+
+        // Embedded NUL bytes in password and salt.
+        let pw_nul: [u8; 9] = ['p', 'a', 's', 's', 0u8, 'w', 'o', 'r', 'd']
+        let salt_nul: [u8; 5] = ['s', 'a', 0u8, 'l', 't']
+        let dk256_nul = derive_sha256(Slice.as_view(pw_nul), Slice.as_view(salt_nul), 4096u32, 16usize) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert_hex_eq(Vec.as_slice(dk256_nul), "89b69d0516f829893c696226650a8687")
+
+        // Constant-time verify for SHA-256.
+        let ok256 = verify_sha256("password", "salt", 2u32, Vec.as_slice(dk256_2)) catch |_| {
+            assert(false)
+            false
+        }
+        assert(ok256)
+        var bad256 = Vec.[u8].with_capacity(32usize)
+        Vec.extend_from_slice(inout bad256, Vec.as_slice(dk256_2))
+        bad256[31usize] = bad256[31usize] ^ 0x01u8
+        let reject256 = verify_sha256("password", "salt", 2u32, Vec.as_slice(bad256)) catch |_| {
+            assert(false)
+            true
+        }
+        assert(!reject256)
+
+        // PBKDF2-HMAC-SHA512 vectors.
+        let dk512_1 = derive_sha512("password", "salt", 1u32, 64usize) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert_hex_eq(
+            Vec.as_slice(dk512_1),
+            "867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252c02d470a285a0501bad999bfe943c08f050235d7d68b1da55e63f73b60a57fce",
+        )
+
+        let dk512_2 = derive_sha512("password", "salt", 2u32, 64usize) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert_hex_eq(
+            Vec.as_slice(dk512_2),
+            "e1d9c16aa681708a45f5c7c4e215ceb66e011a2e9f0040713f18aefdb866d53cf76cab2868a39b9f7840edce4fef5a82be67335c77a6068e04112754f27ccf4e",
+        )
+
+        let dk512_4096 = derive_sha512("password", "salt", 4096u32, 64usize) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert_hex_eq(
+            Vec.as_slice(dk512_4096),
+            "d197b1b33db0143e018b12f3d1d1479e6cdebdcc97c5c0f87f6902e072f457b5143f30602641b3d55cd335988cb36b84376060ecd532e039b742a239434af2d5",
+        )
+
+        let dk512_40 = derive_sha512(
+            "passwordPASSWORDpassword",
+            "saltSALTsaltSALTsaltSALTsaltSALTsalt",
+            4096u32,
+            40usize,
+        ) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert_hex_eq(
+            Vec.as_slice(dk512_40),
+            "8c0511f4c6e597c6ac6315d8f0362e225f3c501495ba23b868c005174dc4ee71115b59f9e60cd953",
+        )
+
+        let ok512 = verify_sha512("password", "salt", 2u32, Vec.as_slice(dk512_2)) catch |_| {
+            assert(false)
+            false
+        }
+        assert(ok512)
+        var bad512 = Vec.[u8].with_capacity(64usize)
+        Vec.extend_from_slice(inout bad512, Vec.as_slice(dk512_2))
+        bad512[0usize] = bad512[0usize] ^ 0x80u8
+        let reject512 = verify_sha512("password", "salt", 2u32, Vec.as_slice(bad512)) catch |_| {
+            assert(false)
+            true
+        }
+        assert(!reject512)
+
+        // Empty expected slice must fail verification rather than bypassing authentication.
+        let empty_v256 = verify_sha256("password", "salt", 1u32, "") catch |_| {
+            assert(false)
+            true
+        }
+        assert(!empty_v256)
+        let empty_v512 = verify_sha512("password", "salt", 1u32, "") catch |_| {
+            assert(false)
+            true
+        }
+        assert(!empty_v512)
+        var empty_zero_err = false
+        let _ = verify_sha256("password", "salt", 0u32, "") catch |e| {
+            match e {
+                .ZeroIterations => { empty_zero_err = true },
+                .OutputTooLong => { assert(false) },
+                .SaltTooLong => { assert(false) },
+            }
+            true
+        }
+        assert(empty_zero_err)
+
+        // Zero-length output returns empty vector when iterations > 0.
+        let empty256 = derive_sha256("password", "salt", 1u32, 0usize) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.is_empty(empty256))
+
+        // Error handling: zero iterations and excessive output length.
+        var zero_err256 = false
+        let _ = derive_sha256("password", "salt", 0u32, 32usize) catch |e| {
+            match e {
+                .ZeroIterations => { zero_err256 = true },
+                .OutputTooLong => { assert(false) },
+                .SaltTooLong => { assert(false) },
+            }
+            Vec.[u8].new()
+        }
+        assert(zero_err256)
+
+        var zero_err512 = false
+        let _ = derive_sha512("password", "salt", 0u32, 64usize) catch |e| {
+            match e {
+                .ZeroIterations => { zero_err512 = true },
+                .OutputTooLong => { assert(false) },
+                .SaltTooLong => { assert(false) },
+            }
+            Vec.[u8].new()
+        }
+        assert(zero_err512)
+
+        if u64.from(0usize -% 1usize) > MAX_SHA256_OUT {
+            var len_err256 = false
+            let _ = derive_sha256("password", "salt", 1u32, usize.trunc(MAX_SHA256_OUT + 1u64)) catch |e| {
+                match e {
+                    .OutputTooLong => { len_err256 = true },
+                    .ZeroIterations => { assert(false) },
+                    .SaltTooLong => { assert(false) },
+                }
+                Vec.[u8].new()
+            }
+            assert(len_err256)
+        }
+
+        if u64.from(0usize -% 1usize) > MAX_SHA512_OUT {
+            var len_err512 = false
+            let _ = derive_sha512("password", "salt", 1u32, usize.trunc(MAX_SHA512_OUT + 1u64)) catch |e| {
+                match e {
+                    .OutputTooLong => { len_err512 = true },
+                    .ZeroIterations => { assert(false) },
+                    .SaltTooLong => { assert(false) },
+                }
+                Vec.[u8].new()
+            }
+            assert(len_err512)
+        }
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
