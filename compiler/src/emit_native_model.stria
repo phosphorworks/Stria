@@ -442,6 +442,15 @@ pub struct NativeEmitter {
     par_for_lbl: u32,
     used_par_runtime: bool,
     par_thunks: Vec[ParThunkJob],
+    struct_vec_dom_active: bool,
+    struct_vec_dom_checked: bool,
+    struct_vec_dom_root_lid: u32,
+    struct_vec_dom_field: u32,
+    struct_vec_dom_idx_lid: u32,
+    struct_vec_dom_len_reg: u8,
+    struct_vec_dom_ptr_reg: u8,
+    struct_vec_dom_fields: Vec[u32],
+    struct_vec_dom_other_ptr_regs: Vec[u8],
     failed: bool,
 }
 
@@ -472,6 +481,35 @@ pub fn is_scalar_float(in pool: types.TypePool, ty: u32) -> bool {
 
 pub fn is_simd_128(in pool: types.TypePool, ty: u32) -> bool {
     types.is_simd_128(pool, ty)
+}
+
+fn simd_elem_byte_size(in pool: types.TypePool, elem: u32) -> u64 {
+    let k = types.kind_of(pool, unwrap_distinct(pool, elem))
+    if (k == types.TK_I8) or (k == types.TK_U8) { return 1u64 }
+    if (k == types.TK_I16) or (k == types.TK_U16) { return 2u64 }
+    if (k == types.TK_I32) or (k == types.TK_U32) or (k == types.TK_F32) { return 4u64 }
+    if (k == types.TK_I64) or (k == types.TK_U64) or (k == types.TK_F64) { return 8u64 }
+    0u64
+}
+
+pub fn is_simd_256(in pool: types.TypePool, ty: u32) -> bool {
+    let u = unwrap_distinct(pool, ty)
+    if types.kind_of(pool, u) != types.TK_SIMD_VEC {
+        return false
+    }
+    let sv = pool.simd_vecs[usize.from(types.payload_of(pool, u))]
+    let es = simd_elem_byte_size(pool, sv.elem)
+    (es > 0u64) and ((es * u64.from(sv.lanes)) == 32u64)
+}
+
+pub fn is_simd_64(in pool: types.TypePool, ty: u32) -> bool {
+    let u = unwrap_distinct(pool, ty)
+    if types.kind_of(pool, u) != types.TK_SIMD_VEC {
+        return false
+    }
+    let sv = pool.simd_vecs[usize.from(types.payload_of(pool, u))]
+    let es = simd_elem_byte_size(pool, sv.elem)
+    (es > 0u64) and ((es * u64.from(sv.lanes)) == 8u64)
 }
 
 pub fn is_scalar_gp(in pool: types.TypePool, ty: u32) -> bool {
@@ -704,11 +742,208 @@ pub fn fail_native(inout em: NativeEmitter, sp: source.Span, msg: Str, inout dia
     diag.error(inout diags, "E_EMIT_NATIVE", sp, msg)
 }
 
+// Checks if base_node[index_node] is proven in-bounds by active struct-field Vec length dominance.
+pub fn is_struct_vec_field_proven(
+    in em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    base_node: u32,
+    index_node: u32,
+) -> bool {
+    if (!em.struct_vec_dom_active) or (!em.struct_vec_dom_checked) {
+        return false
+    }
+    if (base_node == ast.INVALID_NODE) or (index_node == ast.INVALID_NODE) {
+        return false
+    }
+    if (pool.kinds[usize.from(index_node)] != ast.NODE_IDENT_EXPR) or
+        (node_tk(sr, index_node) != sema.TGT_LOCAL) or
+        (node_tgt(sr, index_node) != em.struct_vec_dom_idx_lid) {
+        return false
+    }
+    let bi = usize.from(base_node)
+    if (pool.kinds[bi] != ast.NODE_FIELD_EXPR) or (node_tk(sr, base_node) == sema.TGT_CONST) {
+        return false
+    }
+    let root = pool.a[bi]
+    if (root == ast.INVALID_NODE) or (pool.kinds[usize.from(root)] != ast.NODE_IDENT_EXPR) or
+        (node_tk(sr, root) != sema.TGT_LOCAL) or (node_tgt(sr, root) != em.struct_vec_dom_root_lid) {
+        return false
+    }
+    let fsym = pool.names[bi]
+    let n = Vec.len(em.struct_vec_dom_fields)
+    for fi in 0usize..n {
+        if em.struct_vec_dom_fields[fi] == fsym {
+            return true
+        }
+    }
+    false
+}
+
+// Marks the dominating struct-field Vec bounds check as satisfied for the current loop iteration.
+pub fn record_struct_vec_dom_check(
+    inout em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    base_node: u32,
+    index_node: u32,
+) {
+    if (!em.struct_vec_dom_active) or em.struct_vec_dom_checked {
+        return
+    }
+    if (base_node == ast.INVALID_NODE) or (index_node == ast.INVALID_NODE) {
+        return
+    }
+    if (pool.kinds[usize.from(index_node)] != ast.NODE_IDENT_EXPR) or
+        (node_tk(sr, index_node) != sema.TGT_LOCAL) or
+        (node_tgt(sr, index_node) != em.struct_vec_dom_idx_lid) {
+        return
+    }
+    let bi = usize.from(base_node)
+    if (pool.kinds[bi] != ast.NODE_FIELD_EXPR) or (node_tk(sr, base_node) == sema.TGT_CONST) {
+        return
+    }
+    let root = pool.a[bi]
+    if (root == ast.INVALID_NODE) or (pool.kinds[usize.from(root)] != ast.NODE_IDENT_EXPR) or
+        (node_tk(sr, root) != sema.TGT_LOCAL) or (node_tgt(sr, root) != em.struct_vec_dom_root_lid) {
+        return
+    }
+    if pool.names[bi] == em.struct_vec_dom_field {
+        em.struct_vec_dom_checked = true
+    }
+}
+
+// Returns hoisted (ptr_reg, len_reg) for a struct-field Vec inside a versioned loop, or REG_NONE.
+pub fn struct_vec_dom_cached_regs(
+    in em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    base_node: u32,
+) -> (u8, u8) {
+    if (!em.struct_vec_dom_active) or (base_node == ast.INVALID_NODE) {
+        return (REG_NONE, REG_NONE)
+    }
+    let bi = usize.from(base_node)
+    if (pool.kinds[bi] != ast.NODE_FIELD_EXPR) or (node_tk(sr, base_node) == sema.TGT_CONST) {
+        return (REG_NONE, REG_NONE)
+    }
+    let root = pool.a[bi]
+    if (root == ast.INVALID_NODE) or (pool.kinds[usize.from(root)] != ast.NODE_IDENT_EXPR) or
+        (node_tk(sr, root) != sema.TGT_LOCAL) or (node_tgt(sr, root) != em.struct_vec_dom_root_lid) {
+        return (REG_NONE, REG_NONE)
+    }
+    let fsym = pool.names[bi]
+    if fsym == em.struct_vec_dom_field {
+        return (em.struct_vec_dom_ptr_reg, em.struct_vec_dom_len_reg)
+    }
+    let n = Vec.len(em.struct_vec_dom_fields)
+    if n == Vec.len(em.struct_vec_dom_other_ptr_regs) {
+        for fi in 0usize..n {
+            if em.struct_vec_dom_fields[fi] == fsym {
+                return (em.struct_vec_dom_other_ptr_regs[fi], REG_NONE)
+            }
+        }
+    }
+    (REG_NONE, REG_NONE)
+}
+
 pub fn is_place_expr_node(in pool: ast.AstPool, id: u32) -> bool {
     if id == ast.INVALID_NODE { return false }
     let nk = pool.kinds[usize.from(id)]
     (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or
         (nk == ast.NODE_INDEX_EXPR)
+}
+
+pub fn is_view_borrowing_call_tk(tk: u8) -> bool {
+    (tk == sema.TGT_VEC_AS_SLICE) or (tk == sema.TGT_VEC_AS_MUT_SLICE) or
+        (tk == sema.TGT_STRING_AS_STR) or (tk == sema.TGT_STRING_AS_BYTES) or
+        (tk == sema.TGT_TEMP_VEC_AS_SLICE) or (tk == sema.TGT_TEMP_VEC_AS_MUT_SLICE) or
+        (tk == sema.TGT_TEMP_STR_AS_STR) or (tk == sema.TGT_SLICE_AS_VIEW) or
+        (tk == sema.TGT_SLICE_AS_MUT) or (tk == sema.TGT_SLICE_SUB)
+}
+
+// Walks field, tuple, and index projections to distinguish true storage places from materialized rvalues.
+pub fn is_place_expr(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, allow_const: bool) -> bool {
+    var cur = id
+    loop {
+        if cur == ast.INVALID_NODE { return false }
+        let k = pool.kinds[usize.from(cur)]
+        let tk = node_tk(sr, cur)
+        if k == ast.NODE_IDENT_EXPR {
+            return (tk == sema.TGT_LOCAL) or (allow_const and (tk == sema.TGT_CONST))
+        }
+        if k == ast.NODE_FIELD_EXPR {
+            if tk == sema.TGT_CONST { return allow_const }
+            if (tk == sema.TGT_OPTION_NONE) or (tk == sema.TGT_ENUM_VARIANT) or (tk == sema.TGT_TABLE_COL_FIELD) or
+                (tk == sema.TGT_ID_NULL) or (tk == sema.TGT_FN_VALUE) or (tk == sema.TGT_SIMD_LANE) {
+                return false
+            }
+            cur = pool.a[usize.from(cur)]
+        } else if k == ast.NODE_TUPLE_INDEX_EXPR {
+            cur = pool.a[usize.from(cur)]
+        } else if k == ast.NODE_INDEX_EXPR {
+            let base = pool.a[usize.from(cur)]
+            if node_tk(sr, base) == sema.TGT_TABLE_COL_FIELD {
+                cur = pool.a[usize.from(pool.a[usize.from(base)])]
+            } else if types.kind_of(sr.types, unwrap_distinct(sr.types, node_ty(sr, base))) == types.TK_VIEW_SLICE {
+                if (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_CALL_EXPR) and
+                    is_view_borrowing_call_tk(node_tk(sr, base)) and (pool.b[usize.from(base)] >= 1u32) {
+                    cur = pool.a[usize.from(list_item(pool, pool.a[usize.from(base)], 0u32))]
+                } else {
+                    return true
+                }
+            } else {
+                cur = base
+            }
+        } else if (k == ast.NODE_CALL_EXPR) and is_view_borrowing_call_tk(tk) and (pool.b[usize.from(cur)] >= 1u32) {
+            cur = pool.a[usize.from(list_item(pool, pool.a[usize.from(cur)], 0u32))]
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+// Walks projections from a non-place by-pointer argument to its owning root expression.
+pub fn byptr_temp_root(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) -> u32 {
+    if is_place_expr(pool, sr, id, true) {
+        return ast.INVALID_NODE
+    }
+    var cur = id
+    loop {
+        if cur == ast.INVALID_NODE { return ast.INVALID_NODE }
+        let k = pool.kinds[usize.from(cur)]
+        let tk = node_tk(sr, cur)
+        if k == ast.NODE_FIELD_EXPR {
+            if (tk == sema.TGT_CONST) or (tk == sema.TGT_OPTION_NONE) or (tk == sema.TGT_ENUM_VARIANT) or
+                (tk == sema.TGT_TABLE_COL_FIELD) or (tk == sema.TGT_ID_NULL) or (tk == sema.TGT_FN_VALUE) or
+                (tk == sema.TGT_SIMD_LANE) {
+                return cur
+            }
+            cur = pool.a[usize.from(cur)]
+        } else if k == ast.NODE_TUPLE_INDEX_EXPR {
+            cur = pool.a[usize.from(cur)]
+        } else if k == ast.NODE_INDEX_EXPR {
+            let base = pool.a[usize.from(cur)]
+            if node_tk(sr, base) == sema.TGT_TABLE_COL_FIELD {
+                cur = pool.a[usize.from(pool.a[usize.from(base)])]
+            } else if types.kind_of(sr.types, unwrap_distinct(sr.types, node_ty(sr, base))) == types.TK_VIEW_SLICE {
+                if (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_CALL_EXPR) and
+                    is_view_borrowing_call_tk(node_tk(sr, base)) and (pool.b[usize.from(base)] >= 1u32) {
+                    cur = pool.a[usize.from(list_item(pool, pool.a[usize.from(base)], 0u32))]
+                } else {
+                    return cur
+                }
+            } else {
+                cur = base
+            }
+        } else if (k == ast.NODE_CALL_EXPR) and is_view_borrowing_call_tk(tk) and (pool.b[usize.from(cur)] >= 1u32) {
+            cur = pool.a[usize.from(list_item(pool, pool.a[usize.from(cur)], 0u32))]
+        } else {
+            return cur
+        }
+    }
+    ast.INVALID_NODE
 }
 
 fn check_native_type_depth(
@@ -2394,6 +2629,15 @@ pub fn new_native_emitter_for_os(
         par_for_lbl: 0u32,
         used_par_runtime: false,
         par_thunks: Vec.[ParThunkJob].new(),
+        struct_vec_dom_active: false,
+        struct_vec_dom_checked: false,
+        struct_vec_dom_root_lid: 0u32,
+        struct_vec_dom_field: 0u32,
+        struct_vec_dom_idx_lid: 0u32,
+        struct_vec_dom_len_reg: REG_NONE,
+        struct_vec_dom_ptr_reg: REG_NONE,
+        struct_vec_dom_fields: Vec.[u32].with_capacity(8usize),
+        struct_vec_dom_other_ptr_regs: Vec.[u8].with_capacity(8usize),
         failed: false,
     }
 

@@ -4205,6 +4205,978 @@ pub fn main() -> i32 needs Alloc {
     }
 }
 
+TEST(NativeOptimizerTest, ByPtrTemporaryAffineRvalueDropsWithoutLeaks)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_byptr_temp_drop");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& nativeCompiler = selfHost->native;
+
+    constexpr std::string_view kSrc = R"(
+module byptr_temp_drop
+
+import std/mem as mem
+
+struct SemVer {
+    major: u32,
+    minor: u32,
+    label: String,
+    tags: Vec[String],
+}
+
+fn make_ver(maj: u32, min: u32, label: Str) -> SemVer needs Alloc {
+    var tags = Vec.[String].with_capacity(4usize)
+    Vec.push(inout tags, String.from_str(label))
+    Vec.push(inout tags, String.fmt("{}.{}", maj, min))
+    SemVer.{
+        major: maj,
+        minor: min,
+        label: String.from_str(label),
+        tags: move tags,
+    }
+}
+
+fn make_str(prefix: Str, n: u32) -> String needs Alloc {
+    String.fmt("{}-{}", prefix, n)
+}
+
+fn make_vec(n: usize) -> Vec[u64] needs Alloc {
+    var v = Vec.[u64].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout v, u64.from(i) +% 1u64)
+    }
+    v
+}
+
+// Small helper receiving a temporary Affine rvalue by pointer.
+fn inline_str_len(in s: String) -> usize {
+    String.len(s)
+}
+
+// Non-inlined helper returning i64 from two temporary Affine by_ptr arguments.
+fn score_pair(in a: SemVer, in b: SemVer) -> i64 {
+    var acc: i64 = i64.from(a.major) +% i64.from(b.major)
+    var i: usize = 0usize
+    loop {
+        if i >= Vec.len(a.tags) { break }
+        acc = acc +% i64.from(String.len(a.tags[i]))
+        i = i + 1usize
+    }
+    var j: usize = 0usize
+    loop {
+        if j >= Vec.len(b.tags) { break }
+        acc = acc +% i64.from(String.len(b.tags[j]))
+        j = j + 1usize
+    }
+    acc +% i64.from(String.len(a.label)) +% i64.from(String.len(b.label))
+}
+
+// Non-inlined helper returning f64 across post-call temporary drops.
+fn ratio_str(in s: String, in v: Vec[u64]) -> f64 {
+    var total: u64 = 0u64
+    for i in 0usize..Vec.len(v) {
+        total = total +% v[i]
+    }
+    f64.from(total) + (f64.from(String.len(s)) * 0.25)
+}
+
+// Non-inlined helper returning an Affine String (sret) across post-call temporary drops.
+fn join_ver_and_vec(in v: SemVer, in extra: String, in nums: Vec[u64]) -> String needs Alloc {
+    var sum: u64 = 0u64
+    for i in 0usize..Vec.len(nums) {
+        sum = sum +% nums[i]
+    }
+    String.fmt("{}:{}:{}", String.as_str(v.label), String.as_str(extra), sum)
+}
+
+// Non-inlined helper returning f32x4 (XMM0) across post-call temporary drops.
+fn ver_to_simd(in v: SemVer) -> f32x4 {
+    var s: u32 = v.major +% v.minor
+    for i in 0usize..Vec.len(v.tags) {
+        s = s +% u32.trunc(String.len(v.tags[i]))
+    }
+    f32x4.new(f32.from(v.major), f32.from(v.minor), f32.from(String.len(v.label)), f32.from(s))
+}
+
+fn apply_closure(f: fn(in SemVer) -> usize, in v: SemVer) -> usize {
+    f(in v)
+}
+
+pub fn main() -> i32 needs Alloc {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 4096usize)
+    var out_i64: i64 = 0
+    var out_f64: f64 = 0.0
+    var out_simd_sum: f32 = 0.0f32
+    var out_str_len: usize = 0usize
+    var out_inline_len: usize = 0usize
+    var out_clos_len: usize = 0usize
+
+    with Alloc = ta {
+        // 1. Direct temporary Affine rvalues passed to non-inlined i64-returning call.
+        out_i64 = score_pair(in make_ver(1u32, 3u32, "1.3.0-alpha"), in make_ver(2u32, 0u32, "2.0.0-beta"))
+
+        // 2. Temporary String and Vec passed to f64-returning call.
+        out_f64 = ratio_str(in make_str("item", 42u32), in make_vec(6usize))
+
+        // 3. Temporary Affine args passed to Affine-returning (sret) call + nested temporary call.
+        let joined = join_ver_and_vec(
+            in make_ver(4u32, 5u32, "release"),
+            in join_ver_and_vec(in make_ver(0u32, 1u32, "inner"), in make_str("tag", 7u32), in make_vec(3usize)),
+            in make_vec(4usize),
+        )
+        out_str_len = String.len(joined)
+
+        // 4. Temporary Affine arg passed to f32x4-returning call.
+        let sv = ver_to_simd(in make_ver(3u32, 4u32, "simd-ver"))
+        out_simd_sum = vec.sum(sv)
+
+        // 5. Small helper call with temporary String rvalue.
+        out_inline_len = inline_str_len(in make_str("inline-temp", 99u32))
+
+        // 6. Closure call with temporary SemVer rvalue.
+        let cb: fn(in SemVer) -> usize = |in v| String.len(v.label) + Vec.len(v.tags)
+        out_clos_len = cb(in make_ver(7u32, 8u32, "closure-arg")) + apply_closure(cb, in make_ver(9u32, 0u32, "via-fn"))
+    }
+
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+
+    io.println(out_i64)
+    io.println(bitcast.[u64](out_f64))
+    io.println(bitcast.[u32](out_simd_sum))
+    io.println(out_str_len)
+    io.println(out_inline_len)
+    io.println(out_clos_len)
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "byptr_temp_drop.stria";
+    const auto cPath = guard.path() / "byptr_temp_drop.c";
+    const auto cBin = guard.path() / "byptr_temp_drop_c11";
+    const auto natBin = guard.path() / "byptr_temp_drop_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    {
+        const ProcResult emitC =
+            runCommand({nativeCompiler.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
+        ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+        EXPECT_TRUE(emitC.stderrText.empty()) << emitC.stderrText;
+        std::string cErr;
+        ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(cPath, compilers[0], cBin, cErr)) << cErr;
+    }
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildNat =
+            runCommand({nativeCompiler.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+        EXPECT_TRUE(buildNat.stderrText.empty()) << buildNat.stderrText;
+    }
+
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    ASSERT_EQ(runC.exitCode, 0) << runC.stderrText;
+    EXPECT_TRUE(runC.stderrText.empty()) << runC.stderrText;
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
+
+    // 7. Field, index, and slice projections of temporary Affine composites drop the owning root on native.
+    constexpr std::string_view kProjSrc = R"(
+module byptr_proj_temp_drop
+
+import std/mem as mem
+
+struct Composite {
+    major: u32,
+    minor: u32,
+    label: String,
+    extra: String,
+    tags: Vec[String],
+}
+
+fn make_composite(maj: u32, min: u32, label: Str) -> Composite needs Alloc {
+    var tags = Vec.[String].with_capacity(4usize)
+    Vec.push(inout tags, String.from_str(label))
+    Vec.push(inout tags, String.fmt("{}.{}", maj, min))
+    Composite.{
+        major: maj,
+        minor: min,
+        label: String.from_str(label),
+        extra: String.fmt("extra-{}", label),
+        tags: move tags,
+    }
+}
+
+fn str_len_in(in s: String) -> usize {
+    String.len(s)
+}
+
+pub fn main() -> i32 needs Alloc {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 4096usize)
+    var out_proj_len: usize = 0usize
+    with Alloc = ta {
+        out_proj_len = str_len_in(in make_composite(10u32, 1u32, "proj-label").label) +
+            str_len_in(in make_composite(11u32, 2u32, "proj-tag").tags[0usize]) +
+            str_len_in(in Vec.as_slice(make_composite(12u32, 3u32, "slice-tag").tags)[1usize]) +
+            str_len_in(in Slice.sub(Vec.as_slice(make_composite(13u32, 4u32, "sub-tag").tags), 1usize, 2usize)[0usize])
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+    io.println(out_proj_len)
+    0
+}
+)";
+    const auto projSrcPath = guard.path() / "byptr_proj_temp_drop.stria";
+    const auto projNatBin = guard.path() / "byptr_proj_temp_drop_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(projSrcPath, kProjSrc));
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildProj =
+            runCommand({nativeCompiler.string(), "build-native", projSrcPath.string(), "-o", projNatBin.string()});
+        ASSERT_EQ(buildProj.exitCode, 0) << buildProj.stderrText;
+        EXPECT_TRUE(buildProj.stderrText.empty()) << buildProj.stderrText;
+    }
+    const ProcResult runProj = runCommand({projNatBin.string()});
+    ASSERT_EQ(runProj.exitCode, 0) << runProj.stderrText;
+    EXPECT_TRUE(runProj.stderrText.empty()) << runProj.stderrText;
+    EXPECT_EQ(runProj.stdoutText, "26\n");
+}
+
+TEST(NativeOptimizerTest, PackedSimd128And256BitExactC11ParityAndDisassembly)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_simd_parity");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& nativeCompiler = selfHost->native;
+
+    constexpr std::string_view kSrc = R"(
+module simd_full_parity
+
+fn hash_u64(h: u64, x: u64) -> u64 {
+    (h ^ x) *% 0x9E3779B97F4A7C15u64
+}
+
+fn test_f32x4(zero: f32) -> u64 needs Alloc {
+    let nan = zero / zero
+    let a = f32x4.new(1.5f32, -2.25f32, 3.75f32, -4.5f32)
+    let b = f32x4.splat(2.0f32)
+    let c = f32x4.new(-0.5f32, 4.0f32, -1.25f32, 0.25f32)
+    let add_v = a + b
+    let sub_v = a - c
+    let mul_v = a * b
+    let div_v = mul_v / b
+    let sc2 = a * 2.5f32
+    assert(sc2.x == 3.75f32)
+    assert(div_v == a)
+    assert(add_v != a)
+    let neg_v = -a
+    let abs_v = vec.abs(a)
+    let fma_v = vec.fma(a, b, c)
+    let mn_v = vec.min(f32x4.new(nan, 2.0f32, -3.0f32, 5.0f32), f32x4.new(1.0f32, nan, -1.0f32, 4.0f32))
+    let mx_v = vec.max(f32x4.new(nan, 2.0f32, -3.0f32, 5.0f32), f32x4.new(1.0f32, nan, -1.0f32, 4.0f32))
+    let sel_v = vec.select(i32x4.new(-1, 0, 7, -5), a, c)
+    var buf = Vec.[f32].new()
+    Vec.resize(inout buf, 8usize, 0.0f32)
+    var mbuf = Vec.as_mut_slice(inout buf)
+    f32x4.store(inout mbuf, 2usize, fma_v)
+    let loaded = f32x4.load(Vec.as_slice(buf), 2usize)
+    assert(loaded == fma_v)
+    let nz32 = -zero
+    assert(bitcast.[u32](f32.min(nz32, zero)) == 0x80000000u32)
+    assert(bitcast.[u32](f32.min(zero, nz32)) == 0x80000000u32)
+    assert(bitcast.[u32](f32.max(nz32, zero)) == 0u32)
+    assert(bitcast.[u32](f32.max(zero, nz32)) == 0u32)
+    let z4a = f32x4.new(nz32, zero, nz32, zero)
+    let z4b = f32x4.new(zero, nz32, nz32, zero)
+    let z4_mn = vec.min(z4a, z4b)
+    let z4_mx = vec.max(z4a, z4b)
+    assert(bitcast.[u32](z4_mn.x) == 0x80000000u32)
+    assert(bitcast.[u32](z4_mn.y) == 0x80000000u32)
+    assert(bitcast.[u32](z4_mx.x) == 0u32)
+    assert(bitcast.[u32](z4_mx.y) == 0u32)
+    let fma_cancel32 = vec.fma(
+        f32x4.new(1.0000001f32, 1.5f32, 16777215.0f32, -1.0000001f32),
+        f32x4.new(0.99999994f32, 1.5f32, 16777215.0f32, 0.99999994f32),
+        f32x4.new(-1.0f32, -2.25f32, -281474943156225.0f32, 1.0f32),
+    )
+    var h: u64 = 14695981039346656037u64
+    h = hash_u64(h, u64.from(bitcast.[u32](fma_cancel32.x)))
+    h = hash_u64(h, u64.from(bitcast.[u32](fma_cancel32.y)))
+    h = hash_u64(h, u64.from(bitcast.[u32](fma_cancel32.z)))
+    h = hash_u64(h, u64.from(bitcast.[u32](fma_cancel32.w)))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(add_v))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(sub_v))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(sc2))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.dot(a, c))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(neg_v))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(abs_v))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(fma_v))))
+    h = hash_u64(h, u64.from(bitcast.[u32](mn_v.x)))
+    h = hash_u64(h, u64.from(bitcast.[u32](mn_v.y)))
+    h = hash_u64(h, u64.from(bitcast.[u32](mn_v.z)))
+    h = hash_u64(h, u64.from(bitcast.[u32](mn_v.w)))
+    h = hash_u64(h, u64.from(bitcast.[u32](mx_v.x)))
+    h = hash_u64(h, u64.from(bitcast.[u32](mx_v.y)))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(sel_v))))
+    h = hash_u64(h, u64.from(bitcast.[u32](loaded.y)))
+    h
+}
+
+fn test_f64x2(zero: f64) -> u64 needs Alloc {
+    let nan = zero / zero
+    let a = f64x2.new(-3.25, 7.5)
+    let b = f64x2.splat(4.0)
+    let c = f64x2.new(1.5, -2.5)
+    let add_v = a + b
+    let sub_v = a - c
+    let mul_v = a * b
+    let div_v = mul_v / b
+    assert(div_v == a)
+    let sc = a * 3.0
+    assert(sc.x == -9.75)
+    let fma_v = vec.fma(a, b, c)
+    let abs_v = vec.abs(a)
+    let neg_v = -a
+    let mn_v = vec.min(f64x2.new(nan, 5.0), f64x2.new(2.0, nan))
+    let mx_v = vec.max(f64x2.new(nan, 5.0), f64x2.new(2.0, nan))
+    let sel_v = vec.select(i64x2.new(0i64, 9i64), a, c)
+    var buf = Vec.[f64].new()
+    Vec.resize(inout buf, 4usize, 0.0)
+    var mbuf = Vec.as_mut_slice(inout buf)
+    f64x2.store(inout mbuf, 1usize, fma_v)
+    let loaded = f64x2.load(Vec.as_slice(buf), 1usize)
+    assert(loaded == fma_v)
+    let nz64 = -zero
+    assert(bitcast.[u64](f64.min(nz64, zero)) == 0x8000000000000000u64)
+    assert(bitcast.[u64](f64.min(zero, nz64)) == 0x8000000000000000u64)
+    assert(bitcast.[u64](f64.max(nz64, zero)) == 0u64)
+    assert(bitcast.[u64](f64.max(zero, nz64)) == 0u64)
+    let z2_mn = vec.min(f64x2.new(nz64, zero), f64x2.new(zero, nz64))
+    let z2_mx = vec.max(f64x2.new(nz64, zero), f64x2.new(zero, nz64))
+    assert(bitcast.[u64](z2_mn.x) == 0x8000000000000000u64)
+    assert(bitcast.[u64](z2_mn.y) == 0x8000000000000000u64)
+    assert(bitcast.[u64](z2_mx.x) == 0u64)
+    assert(bitcast.[u64](z2_mx.y) == 0u64)
+    let fma_cancel64 = vec.fma(
+        f64x2.new(1.0000000149011612, 3.0),
+        f64x2.new(0.9999999850988388, 3.0),
+        f64x2.new(-1.0, -9.0),
+    )
+    var h: u64 = 14695981039346656037u64
+    h = hash_u64(h, bitcast.[u64](fma_cancel64.x))
+    h = hash_u64(h, bitcast.[u64](fma_cancel64.y))
+    h = hash_u64(h, bitcast.[u64](vec.sum(add_v)))
+    h = hash_u64(h, bitcast.[u64](vec.sum(sub_v)))
+    h = hash_u64(h, bitcast.[u64](vec.sum(sc)))
+    h = hash_u64(h, bitcast.[u64](vec.dot(a, c)))
+    h = hash_u64(h, bitcast.[u64](vec.sum(fma_v)))
+    h = hash_u64(h, bitcast.[u64](vec.sum(abs_v)))
+    h = hash_u64(h, bitcast.[u64](vec.sum(neg_v)))
+    h = hash_u64(h, bitcast.[u64](mn_v.x))
+    h = hash_u64(h, bitcast.[u64](mn_v.y))
+    h = hash_u64(h, bitcast.[u64](mx_v.x))
+    h = hash_u64(h, bitcast.[u64](mx_v.y))
+    h = hash_u64(h, bitcast.[u64](vec.sum(sel_v)))
+    h
+}
+
+fn test_i32x4_u8x16() -> u64 needs Alloc {
+    let imin: i32 = -2147483647 - 1
+    let a = i32x4.new(imin, -17, 0, 42)
+    let b = i32x4.new(5, -30, 100, -1)
+    let abs_a = vec.abs(a)
+    assert(abs_a.x == 2147483647)
+    assert(abs_a.y == 17)
+    let add_v = a +% b
+    let sub_v = a -% b
+    let mul_v = i32x4.new(-3, 7, 11, -13) *% b
+    let mn_v = vec.min(a, b)
+    let mx_v = vec.max(a, b)
+    let sel_v = vec.select(i32x4.new(0, 7, -1, 0), a, b)
+    let bw = (a & b) | ((~a) ^ b)
+
+    let u1 = u8x16.splat(200u8)
+    let u2 = u8x16.splat(100u8)
+    let usat_add = u1 +| u2
+    let usat_sub = u2 -| u1
+    let uwrap = u1 +% u2
+    var ub = Vec.[u8].new()
+    Vec.resize(inout ub, 48usize, 0u8)
+    var mub = Vec.as_mut_slice(inout ub)
+    u8x16.store(inout mub, 0usize, usat_add)
+    u8x16.store(inout mub, 16usize, usat_sub)
+    u8x16.store(inout mub, 32usize, uwrap)
+    assert(ub[0usize] == 255u8)
+    assert(ub[31usize] == 0u8)
+    assert(ub[32usize] == 44u8)
+    assert(vec.bitmask(u1) == 0xFFFFu32)
+    assert(vec.bitmask(u2) == 0u32)
+
+    let i8_arr: [i8; 16] = [-128i8, -5i8, 0i8, 7i8, -1i8, 127i8, -64i8, 32i8, -128i8, -1i8, 1i8, 2i8, -3i8, 4i8, -5i8, 6i8]
+    let i8_b_arr: [i8; 16] = [3i8, -10i8, 2i8, 5i8, -2i8, 100i8, -60i8, 40i8, 2i8, 3i8, 4i8, 5i8, 6i8, 7i8, 8i8, 9i8]
+    let i8a = i8x16.load(Slice.as_view(i8_arr), 0usize)
+    let i8b = i8x16.load(Slice.as_view(i8_b_arr), 0usize)
+    let i8_abs = vec.abs(i8a)
+    let i8_mn = vec.min(i8a, i8b)
+    let i8_mx = vec.max(i8a, i8b)
+    let i8_mul = i8a *% i8b
+
+    let i16_arr: [i16; 8] = [-32768i16, -7i16, 0i16, 15i16, -1i16, 32767i16, -500i16, 900i16]
+    let i16_b_arr: [i16; 8] = [1i16, -9i16, 3i16, 12i16, -5i16, 100i16, -400i16, 1000i16]
+    let i16a = i16x8.load(Slice.as_view(i16_arr), 0usize)
+    let i16b = i16x8.load(Slice.as_view(i16_b_arr), 0usize)
+    let i16_abs = vec.abs(i16a)
+    let i16_mn = vec.min(i16a, i16b)
+    let i16_mx = vec.max(i16a, i16b)
+    let u16_arr: [u16; 8] = [0u16, 65535u16, 32768u16, 32767u16, 100u16, 50000u16, 1u16, 40000u16]
+    let u16_b_arr: [u16; 8] = [1u16, 32768u16, 32767u16, 32768u16, 200u16, 40000u16, 0u16, 65535u16]
+    let u16a = u16x8.load(Slice.as_view(u16_arr), 0usize)
+    let u16b = u16x8.load(Slice.as_view(u16_b_arr), 0usize)
+    let u16_mn = vec.min(u16a, u16b)
+    let u16_mx = vec.max(u16a, u16b)
+
+    let i64min: i64 = -9223372036854775807 - 1
+    let i64a = i64x2.new(i64min, -1234567890123)
+    let i64b = i64x2.new(77, -9999999999999)
+    let i64_abs = vec.abs(i64a)
+    assert(i64_abs.x == 9223372036854775807)
+    assert(i64_abs.y == 1234567890123)
+    let i64_mn = vec.min(i64a, i64b)
+    let i64_mx = vec.max(i64a, i64b)
+    let i64_mul = i64x2.new(1000003, -7) *% i64b
+    let u64a = u64x2.new(0xFFFFFFFFFFFFFFFFu64, 5u64)
+    let u64b = u64x2.new(0x8000000000000000u64, 0x7FFFFFFFFFFFFFFFu64)
+    let u64_mn = vec.min(u64a, u64b)
+    let u64_mx = vec.max(u64a, u64b)
+    let u64_mul = u64x2.new(13u64, 9u64) *% u64b
+
+    var h: u64 = 14695981039346656037u64
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(add_v))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(sub_v))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(mul_v))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(mn_v))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(mx_v))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(sel_v))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(bw))))
+    h = hash_u64(h, u64.from(vec.bitmask(a)))
+    h = hash_u64(h, u64.from(vec.sum(usat_add)))
+    h = hash_u64(h, u64.from(vec.sum(uwrap)))
+    h = hash_u64(h, u64.from(bitcast.[u8](vec.sum(i8_abs))))
+    h = hash_u64(h, u64.from(bitcast.[u8](vec.sum(i8_mn))))
+    h = hash_u64(h, u64.from(bitcast.[u8](vec.sum(i8_mx))))
+    h = hash_u64(h, u64.from(bitcast.[u8](vec.sum(i8_mul))))
+    h = hash_u64(h, u64.from(vec.bitmask(i8a)))
+    h = hash_u64(h, u64.from(bitcast.[u16](vec.sum(i16_abs))))
+    h = hash_u64(h, u64.from(bitcast.[u16](vec.sum(i16_mn))))
+    h = hash_u64(h, u64.from(bitcast.[u16](vec.sum(i16_mx))))
+    h = hash_u64(h, u64.from(vec.bitmask(i16a)))
+    h = hash_u64(h, u64.from(vec.sum(u16_mn)))
+    h = hash_u64(h, u64.from(vec.sum(u16_mx)))
+    h = hash_u64(h, u64.from(vec.bitmask(u16a)))
+    h = hash_u64(h, bitcast.[u64](vec.sum(i64_abs)))
+    h = hash_u64(h, bitcast.[u64](vec.sum(i64_mn)))
+    h = hash_u64(h, bitcast.[u64](vec.sum(i64_mx)))
+    h = hash_u64(h, bitcast.[u64](vec.sum(i64_mul)))
+    h = hash_u64(h, vec.sum(u64_mn))
+    h = hash_u64(h, vec.sum(u64_mx))
+    h = hash_u64(h, vec.sum(u64_mul))
+    h
+}
+
+fn test_simd_256_and_64(zero: f32) -> u64 needs Alloc {
+    let nan = zero / zero
+    let src_f32: [f32; 8] = [1.0f32, -2.0f32, 3.5f32, -4.25f32, 5.0f32, -6.5f32, 7.25f32, -8.0f32]
+    let src_b32: [f32; 8] = [2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32]
+    let v8a = f32x8.load(Slice.as_view(src_f32), 0usize)
+    let v8b = f32x8.splat(2.0f32)
+    let v8c = f32x8.load(Slice.as_view(src_b32), 0usize)
+    assert(v8b == v8c)
+    let v8_add = v8a + v8b
+    let v8_sub = v8a - v8b
+    let v8_mul = v8a * v8b
+    let v8_div = v8_mul / v8b
+    assert(v8_div == v8a)
+    let v8_fma = vec.fma(v8a, v8b, v8c)
+    let v8_abs = vec.abs(v8a)
+    let v8_neg = -v8a
+    let nan_arr: [f32; 8] = [nan, 1.0f32, -2.0f32, 3.0f32, 4.0f32, nan, -6.0f32, 7.0f32]
+    let v8_nan = f32x8.load(Slice.as_view(nan_arr), 0usize)
+    let v8_mn = vec.min(v8_nan, v8a)
+    let v8_mx = vec.max(v8_nan, v8a)
+    let mask8_arr: [i32; 8] = [-1, 0, 5, 0, -2, 0, 1, -1]
+    let mask8 = i32x8.load(Slice.as_view(mask8_arr), 0usize)
+    let v8_sel = vec.select(mask8, v8a, v8b)
+    var dst8 = Vec.[f32].new()
+    Vec.resize(inout dst8, 8usize, 0.0f32)
+    var mdst8 = Vec.as_mut_slice(inout dst8)
+    f32x8.store(inout mdst8, 0usize, v8_fma)
+    let v8_reload = f32x8.load(Vec.as_slice(dst8), 0usize)
+    assert(v8_reload == v8_fma)
+
+    let src_f64: [f64; 4] = [1.25, -2.5, 3.75, -4.5]
+    let d4a = f64x4.load(Slice.as_view(src_f64), 0usize)
+    let d4b = f64x4.splat(3.0)
+    let d4_fma = vec.fma(d4a, d4b, d4a)
+    let d4_abs = vec.abs(d4a)
+    let d4_mn = vec.min(d4a, d4b)
+    let d4_mx = vec.max(d4a, d4b)
+
+    let u32a = u8x32.splat(210u8)
+    let u32b = u8x32.splat(90u8)
+    let u32_sat = u32a +| u32b
+    let u32_sub = u32b -| u32a
+    let u32_mul = u32a *% u8x32.splat(3u8)
+    var ub32 = Vec.[u8].new()
+    Vec.resize(inout ub32, 64usize, 0u8)
+    var mub32 = Vec.as_mut_slice(inout ub32)
+    u8x32.store(inout mub32, 0usize, u32_sat)
+    u8x32.store(inout mub32, 32usize, u32_sub)
+    assert(ub32[0usize] == 255u8)
+    assert(ub32[63usize] == 0u8)
+
+    let nz32 = -zero
+    let z8a_arr: [f32; 8] = [nz32, zero, nz32, zero, 1.0f32, -2.0f32, nz32, zero]
+    let z8b_arr: [f32; 8] = [zero, nz32, nz32, zero, -1.0f32, 2.0f32, zero, nz32]
+    let z8a = f32x8.load(Slice.as_view(z8a_arr), 0usize)
+    let z8b = f32x8.load(Slice.as_view(z8b_arr), 0usize)
+    let z8_mn = vec.min(z8a, z8b)
+    let z8_mx = vec.max(z8a, z8b)
+    var z8_out = Vec.[f32].new()
+    Vec.resize(inout z8_out, 16usize, 0.0f32)
+    var mz8 = Vec.as_mut_slice(inout z8_out)
+    f32x8.store(inout mz8, 0usize, z8_mn)
+    f32x8.store(inout mz8, 8usize, z8_mx)
+    assert(bitcast.[u32](z8_out[0usize]) == 0x80000000u32)
+    assert(bitcast.[u32](z8_out[1usize]) == 0x80000000u32)
+    assert(bitcast.[u32](z8_out[8usize]) == 0u32)
+    assert(bitcast.[u32](z8_out[9usize]) == 0u32)
+
+    let z4d_a: [f64; 4] = [-0.0, 0.0, -0.0, 0.0]
+    let z4d_b: [f64; 4] = [0.0, -0.0, -0.0, 0.0]
+    let d4_zmn = vec.min(f64x4.load(Slice.as_view(z4d_a), 0usize), f64x4.load(Slice.as_view(z4d_b), 0usize))
+    let d4_zmx = vec.max(f64x4.load(Slice.as_view(z4d_a), 0usize), f64x4.load(Slice.as_view(z4d_b), 0usize))
+    var d4_out = Vec.[f64].new()
+    Vec.resize(inout d4_out, 8usize, 0.0)
+    var md4 = Vec.as_mut_slice(inout d4_out)
+    f64x4.store(inout md4, 0usize, d4_zmn)
+    f64x4.store(inout md4, 4usize, d4_zmx)
+    assert(bitcast.[u64](d4_out[0usize]) == 0x8000000000000000u64)
+    assert(bitcast.[u64](d4_out[1usize]) == 0x8000000000000000u64)
+    assert(bitcast.[u64](d4_out[4usize]) == 0u64)
+    assert(bitcast.[u64](d4_out[5usize]) == 0u64)
+
+    let f2a = f32x2.new(3.0f32, -4.0f32)
+    let f2b = f32x2.splat(2.0f32)
+    let f2_add = f2a + f2b
+    let f2_abs = vec.abs(f2a)
+
+    var h: u64 = 14695981039346656037u64
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(v8_add))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(v8_sub))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(v8_fma))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(v8_abs))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(v8_neg))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(v8_mn))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(v8_mx))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(v8_sel))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.dot(v8a, v8b))))
+    h = hash_u64(h, u64.from(vec.bitmask(mask8)))
+    h = hash_u64(h, bitcast.[u64](vec.sum(d4_fma)))
+    h = hash_u64(h, bitcast.[u64](vec.sum(d4_abs)))
+    h = hash_u64(h, bitcast.[u64](vec.sum(d4_mn)))
+    h = hash_u64(h, bitcast.[u64](vec.sum(d4_mx)))
+    h = hash_u64(h, u64.from(vec.bitmask(u32a)))
+    h = hash_u64(h, u64.from(vec.sum(u32_mul)))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.sum(f2_add))))
+    h = hash_u64(h, u64.from(bitcast.[u32](vec.dot(f2_abs, f2b))))
+    h
+}
+
+pub fn main() -> i32 needs Alloc {
+    io.println(test_f32x4(0.0f32))
+    io.println(test_f64x2(0.0))
+    io.println(test_i32x4_u8x16())
+    io.println(test_simd_256_and_64(0.0f32))
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "simd_full_parity.stria";
+    const auto cPath = guard.path() / "simd_full_parity.c";
+    const auto cBin = guard.path() / "simd_full_parity_c11";
+    const auto natBin = guard.path() / "simd_full_parity_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    {
+        const ProcResult emitC =
+            runCommand({nativeCompiler.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
+        ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+        EXPECT_TRUE(emitC.stderrText.empty()) << emitC.stderrText;
+        std::vector<std::string> ccArgs = {
+            compilers[0], "-std=c11", "-Wall",        "-Wextra", "-Wpedantic",  "-Werror",
+            "-Wno-psabi", "-O2",      cPath.string(), "-o",      cBin.string(), "-lm",
+        };
+        StriaSelfHost::addActiveSanitizerFlags(ccArgs);
+        const ProcResult ccRes = runCommand(ccArgs);
+        ASSERT_EQ(ccRes.exitCode, 0) << ccRes.stderrText;
+        EXPECT_TRUE(ccRes.stderrText.empty()) << ccRes.stderrText;
+    }
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildNat =
+            runCommand({nativeCompiler.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+        EXPECT_TRUE(buildNat.stderrText.empty()) << buildNat.stderrText;
+    }
+
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    ASSERT_EQ(runC.exitCode, 0) << runC.stderrText;
+    EXPECT_TRUE(runC.stderrText.empty()) << runC.stderrText;
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleElfExecSegment(natBin, guard.path(), "simd_full_parity");
+        ASSERT_FALSE(dis.empty());
+        EXPECT_NE(dis.find("\taddps "), std::string::npos) << "expected packed SSE2 addps in native SIMD binary";
+        EXPECT_NE(dis.find("\tmulps "), std::string::npos) << "expected packed SSE2 mulps in native SIMD binary";
+        EXPECT_NE(dis.find("\taddpd "), std::string::npos) << "expected packed SSE2 addpd in native SIMD binary";
+        EXPECT_NE(dis.find("\tmulpd "), std::string::npos) << "expected packed SSE2 mulpd in native SIMD binary";
+        EXPECT_NE(dis.find("\tminps "), std::string::npos) << "expected packed SSE2 minps in native SIMD binary";
+        EXPECT_NE(dis.find("\tvaddps "), std::string::npos)
+            << "expected packed AVX2 vaddps in native 256-bit SIMD binary";
+        EXPECT_NE(dis.find("\tvmulps "), std::string::npos)
+            << "expected packed AVX2 vmulps in native 256-bit SIMD binary";
+    }
+}
+
+TEST(NativeOptimizerTest, StructVecDominatedBceVersioningSoundnessAndFailClosedTraps)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_svd_bce");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& nativeCompiler = selfHost->native;
+
+    constexpr std::string_view kSrc = R"(
+module svd_bce_probe
+
+@flat @zero_pad
+struct BigPod {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+}
+
+struct Cols {
+    next: Vec[i32],
+    x: Vec[f32],
+    y: Vec[f32],
+    pods: Vec[BigPod],
+}
+
+fn walk_cols(in c: Cols, start: i32, skip_i: usize) -> f32 {
+    var j_i32 = start
+    var acc: f32 = 0.0f32
+    var steps: u32 = 0u32
+    loop {
+        if (j_i32 < 0) or (steps >= 16u32) {
+            break
+        }
+        let j = usize.from(j_i32)
+        j_i32 = c.next[j]
+        if j == skip_i {
+            continue
+        }
+        acc = acc + c.x[j]
+        acc = acc + c.y[j]
+        steps = steps + 1u32
+    }
+    acc
+}
+
+fn walk_cols_with_agg_ops(in c: Cols, start: i32, in target: BigPod) -> u64 {
+    var j_i32 = start
+    var acc: u64 = 0u64
+    var steps: u32 = 0u32
+    loop {
+        if (j_i32 < 0) or (steps >= 16u32) {
+            break
+        }
+        let j = usize.from(j_i32)
+        j_i32 = c.next[j]
+        let p: BigPod = c.pods[j]
+        if p == target {
+            acc = acc +% 100u64
+        }
+        acc = acc +% p.a +% p.e +% u64.from(bitcast.[u32](c.x[j]))
+        steps = steps + 1u32
+    }
+    acc
+}
+
+pub fn main() -> i32 needs Alloc {
+    // 1. Equal-length columns take the versioned fast loop.
+    var c1 = Cols.{ next: Vec.[i32].new(), x: Vec.[f32].new(), y: Vec.[f32].new(), pods: Vec.[BigPod].new() }
+    Vec.push(inout c1.next, 1)
+    Vec.push(inout c1.next, 2)
+    Vec.push(inout c1.next, -1)
+    Vec.push(inout c1.x, 1.5f32)
+    Vec.push(inout c1.x, 2.5f32)
+    Vec.push(inout c1.x, 3.5f32)
+    Vec.push(inout c1.y, 10.0f32)
+    Vec.push(inout c1.y, 20.0f32)
+    Vec.push(inout c1.y, 30.0f32)
+    Vec.push(inout c1.pods, BigPod.{ a: 1u64, b: 2u64, c: 3u64, d: 4u64, e: 5u64 })
+    Vec.push(inout c1.pods, BigPod.{ a: 6u64, b: 7u64, c: 8u64, d: 9u64, e: 10u64 })
+    Vec.push(inout c1.pods, BigPod.{ a: 11u64, b: 12u64, c: 13u64, d: 14u64, e: 15u64 })
+    let r1 = walk_cols(in c1, 0, 1usize)
+    assert(r1 == 45.0f32)
+    let tgt = BigPod.{ a: 6u64, b: 7u64, c: 8u64, d: 9u64, e: 10u64 }
+    let r_agg = walk_cols_with_agg_ops(in c1, 0, in tgt)
+
+    // 2. Shorter x/y columns fall back to the checked loop and do not trap when skip_i skips the OOB index.
+    var c2 = Cols.{ next: Vec.[i32].new(), x: Vec.[f32].new(), y: Vec.[f32].new(), pods: Vec.[BigPod].new() }
+    Vec.push(inout c2.next, 2)
+    Vec.push(inout c2.next, -1)
+    Vec.push(inout c2.next, -1)
+    Vec.push(inout c2.x, 4.0f32)
+    Vec.push(inout c2.y, 5.0f32)
+    let r2 = walk_cols(in c2, 0, 2usize)
+    assert(r2 == 9.0f32)
+
+    io.println(bitcast.[u32](r1))
+    io.println(bitcast.[u32](r2))
+    io.println(r_agg)
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "svd_bce_probe.stria";
+    const auto cPath = guard.path() / "svd_bce_probe.c";
+    const auto cBin = guard.path() / "svd_bce_probe_c11";
+    const auto natBin = guard.path() / "svd_bce_probe_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    {
+        const ProcResult emitC =
+            runCommand({nativeCompiler.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
+        ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+        EXPECT_TRUE(emitC.stderrText.empty()) << emitC.stderrText;
+        std::string cErr;
+        ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(cPath, compilers[0], cBin, cErr)) << cErr;
+    }
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildNat =
+            runCommand({nativeCompiler.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+        EXPECT_TRUE(buildNat.stderrText.empty()) << buildNat.stderrText;
+    }
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    ASSERT_EQ(runC.exitCode, 0) << runC.stderrText;
+    EXPECT_TRUE(runC.stderrText.empty()) << runC.stderrText;
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
+
+    // 3. Mismatched columns that access x[2] out of bounds trap on native.
+    constexpr std::string_view kTrapSrc = R"(
+module svd_bce_trap
+
+struct Cols {
+    next: Vec[i32],
+    x: Vec[f32],
+    y: Vec[f32],
+}
+
+fn walk_cols(in c: Cols, start: i32, skip_i: usize) -> f32 {
+    var j_i32 = start
+    var acc: f32 = 0.0f32
+    var steps: u32 = 0u32
+    loop {
+        if (j_i32 < 0) or (steps >= 16u32) {
+            break
+        }
+        let j = usize.from(j_i32)
+        j_i32 = c.next[j]
+        if j == skip_i {
+            continue
+        }
+        acc = acc + c.x[j]
+        acc = acc + c.y[j]
+        steps = steps + 1u32
+    }
+    acc
+}
+
+pub fn main() -> i32 needs Alloc {
+    var c2 = Cols.{ next: Vec.[i32].new(), x: Vec.[f32].new(), y: Vec.[f32].new() }
+    Vec.push(inout c2.next, 2)
+    Vec.push(inout c2.next, -1)
+    Vec.push(inout c2.next, -1)
+    Vec.push(inout c2.x, 4.0f32)
+    Vec.push(inout c2.y, 5.0f32)
+    let r = walk_cols(in c2, 0, 99usize)
+    if r == 0.0f32 { 0 } else { 1 }
+}
+)";
+    const auto trapSrcPath = guard.path() / "svd_bce_trap.stria";
+    const auto trapNatBin = guard.path() / "svd_bce_trap_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(trapSrcPath, kTrapSrc));
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildTrap =
+            runCommand({nativeCompiler.string(), "build-native", trapSrcPath.string(), "-o", trapNatBin.string()});
+        ASSERT_EQ(buildTrap.exitCode, 0) << buildTrap.stderrText;
+        EXPECT_TRUE(buildTrap.stderrText.empty()) << buildTrap.stderrText;
+    }
+    const ProcResult runTrap = runCommand({trapNatBin.string()});
+    EXPECT_NE(runTrap.exitCode, 0);
+    EXPECT_NE(runTrap.stderrText.find("index out of bounds"), std::string::npos) << runTrap.stderrText;
+
+    // 4. A mutating rotate_cond prevents versioning and preserves bounds traps when a column shrinks.
+    constexpr std::string_view kMutCondTrapSrc = R"(
+module svd_mut_cond_trap
+
+struct Cols {
+    next: Vec[i32],
+    x: Vec[f32],
+}
+
+fn check_and_pop(inout c: Cols, steps: u32) -> bool {
+    if steps == 1u32 {
+        let _ = Vec.pop(inout c.x)
+    }
+    steps >= 4u32
+}
+
+fn walk_mut(inout c: Cols, start: i32) -> f32 {
+    var j_i32 = start
+    var acc: f32 = 0.0f32
+    var steps: u32 = 0u32
+    loop {
+        if check_and_pop(inout c, steps) or (j_i32 < 0) {
+            break
+        }
+        let j = usize.from(j_i32)
+        j_i32 = c.next[j]
+        acc = acc + c.x[j]
+        steps = steps + 1u32
+    }
+    acc
+}
+
+pub fn main() -> i32 needs Alloc {
+    var c = Cols.{ next: Vec.[i32].new(), x: Vec.[f32].new() }
+    Vec.push(inout c.next, 1)
+    Vec.push(inout c.next, -1)
+    Vec.push(inout c.x, 1.0f32)
+    Vec.push(inout c.x, 2.0f32)
+    let r = walk_mut(inout c, 0)
+    if r == 0.0f32 { 0 } else { 1 }
+}
+)";
+    const auto mutSrcPath = guard.path() / "svd_mut_cond_trap.stria";
+    const auto mutNatBin = guard.path() / "svd_mut_cond_trap_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(mutSrcPath, kMutCondTrapSrc));
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildMut =
+            runCommand({nativeCompiler.string(), "build-native", mutSrcPath.string(), "-o", mutNatBin.string()});
+        ASSERT_EQ(buildMut.exitCode, 0) << buildMut.stderrText;
+        EXPECT_TRUE(buildMut.stderrText.empty()) << buildMut.stderrText;
+    }
+    const ProcResult runMut = runCommand({mutNatBin.string()});
+    EXPECT_NE(runMut.exitCode, 0);
+    EXPECT_NE(runMut.stderrText.find("index out of bounds"), std::string::npos) << runMut.stderrText;
+
+    // 5. Short-circuit AND RHS checks do not leak struct_vec_dom_checked past a false LHS.
+    constexpr std::string_view kShortCircuitTrapSrc = R"(
+module svd_sc_trap
+
+struct Cols {
+    next: Vec[i32],
+    x: Vec[f32],
+}
+
+fn walk_sc(in c: Cols, start: i32, flag: bool) -> f32 {
+    var j_i32 = start
+    var acc: f32 = 0.0f32
+    var steps: u32 = 0u32
+    loop {
+        if (j_i32 < 0) or (steps >= 4u32) {
+            break
+        }
+        let j = usize.from(j_i32)
+        if flag and (c.next[j] >= 0) {
+            acc = acc + 1.0f32
+        }
+        acc = acc + c.x[j]
+        j_i32 = c.next[j]
+        steps = steps + 1u32
+    }
+    acc
+}
+
+pub fn main() -> i32 needs Alloc {
+    var c = Cols.{ next: Vec.[i32].new(), x: Vec.[f32].new() }
+    Vec.push(inout c.next, -1)
+    Vec.push(inout c.x, 1.0f32)
+    let r = walk_sc(in c, 5, false)
+    if r == 0.0f32 { 0 } else { 1 }
+}
+)";
+    const auto scSrcPath = guard.path() / "svd_sc_trap.stria";
+    const auto scNatBin = guard.path() / "svd_sc_trap_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(scSrcPath, kShortCircuitTrapSrc));
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildSc =
+            runCommand({nativeCompiler.string(), "build-native", scSrcPath.string(), "-o", scNatBin.string()});
+        ASSERT_EQ(buildSc.exitCode, 0) << buildSc.stderrText;
+        EXPECT_TRUE(buildSc.stderrText.empty()) << buildSc.stderrText;
+    }
+    const ProcResult runSc = runCommand({scNatBin.string()});
+    EXPECT_NE(runSc.exitCode, 0);
+    EXPECT_NE(runSc.stderrText.find("index out of bounds"), std::string::npos) << runSc.stderrText;
+}
+
 #endif
 
 } // namespace NativeOptimizerDetail
