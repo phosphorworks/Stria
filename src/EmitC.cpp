@@ -206,6 +206,7 @@ public:
         emitDropHelpers();
         emitTableHelpers();
         emitContainerHelpers();
+        emitEmbeddedAssets();
         emitConsts();
         emitKernelSpirvData();
         emitFnPrototypes();
@@ -4576,9 +4577,45 @@ private:
             out += " }";
             return out;
         }
+        case ConstValue::Kind::Embed: {
+            const size_t eid = static_cast<size_t>(cv.unsignedVal);
+            if (eid < m_sema.embeddedAssets.size()) {
+                return "{(const char*)stria_embed_" + std::to_string(eid) + ", "
+                    + std::to_string(m_sema.embeddedAssets[eid].bytes.size()) + "u}";
+            }
+            return "{(const char*)\"\", 0u}";
+        }
         default:
             return "0";
         }
+    }
+
+    void emitEmbeddedAssets()
+    {
+        if (m_sema.embeddedAssets.empty()) {
+            return;
+        }
+        static constexpr char kHex[] = "0123456789abcdef";
+        for (size_t i = 0; i < m_sema.embeddedAssets.size(); ++i) {
+            const auto& bytes = m_sema.embeddedAssets[i].bytes;
+            const size_t total = bytes.size() + 1U;
+            m_out << "STRIA_MAYBE_UNUSED static const uint8_t stria_embed_" << i << "[" << total << "] = {\n";
+            for (size_t j = 0; j < total; ++j) {
+                const uint8_t b = (j < bytes.size()) ? bytes[j] : 0U;
+                if ((j % 16U) == 0U) {
+                    m_out << "    ";
+                }
+                char lit[6] = {'0', 'x', kHex[b >> 4U], kHex[b & 0x0FU], 'u', '\0'};
+                m_out << lit;
+                if (j + 1U < total) {
+                    m_out << ((j % 16U) == 15U ? ",\n" : ", ");
+                } else {
+                    m_out << "\n";
+                }
+            }
+            m_out << "};\n";
+        }
+        m_out << '\n';
     }
 
     void emitConsts()
@@ -4847,6 +4884,14 @@ private:
             }
             return emitLiteral(id, ty);
         }
+        if (m_ast.kinds[id] == NodeKind::EmbedExpr && m_sema.nodeTargetKinds[id] == TargetKind::EmbedAsset) {
+            const size_t eid = static_cast<size_t>(m_sema.nodeTargets[id]);
+            if (eid < m_sema.embeddedAssets.size()) {
+                return "{(const char*)stria_embed_" + std::to_string(eid) + ", "
+                    + std::to_string(m_sema.embeddedAssets[eid].bytes.size()) + "u}";
+            }
+            return "{(const char*)\"\", 0u}";
+        }
         if ((m_ast.kinds[id] == NodeKind::IdentExpr || m_ast.kinds[id] == NodeKind::FieldExpr)
             && m_sema.nodeTargetKinds[id] == TargetKind::Const) {
             const uint32_t targetCid = m_sema.nodeTargets[id];
@@ -5070,6 +5115,7 @@ private:
         --budget;
         switch (m_ast.kinds[id]) {
         case NodeKind::LiteralExpr:
+        case NodeKind::EmbedExpr:
         case NodeKind::IdentExpr:
         case NodeKind::DotVariantExpr:
         case NodeKind::ContinueStmt:
@@ -8642,6 +8688,7 @@ private:
             --budget;
             switch (m_ast.kinds[id]) {
             case NodeKind::LiteralExpr:
+            case NodeKind::EmbedExpr:
             case NodeKind::DotVariantExpr:
             case NodeKind::ContinueStmt:
                 return;
@@ -10152,6 +10199,16 @@ private:
         switch (m_ast.kinds[id]) {
         case NodeKind::LiteralExpr:
             return emitLiteral(id, ty);
+        case NodeKind::EmbedExpr: {
+            if (m_sema.nodeTargetKinds[id] == TargetKind::EmbedAsset) {
+                const size_t eid = static_cast<size_t>(m_sema.nodeTargets[id]);
+                if (eid < m_sema.embeddedAssets.size()) {
+                    return "((stria_str){(const char*)stria_embed_" + std::to_string(eid) + ", "
+                        + std::to_string(m_sema.embeddedAssets[eid].bytes.size()) + "u})";
+                }
+            }
+            return "((stria_str){(const char*)\"\", 0u})";
+        }
         case NodeKind::IdentExpr: {
             const TargetKind tk = m_sema.nodeTargetKinds[id];
             const uint32_t target = m_sema.nodeTargets[id];

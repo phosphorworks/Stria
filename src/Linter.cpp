@@ -43,6 +43,7 @@ bool isSimpleForNegation(const AstPool& ast, NodeId node)
     switch (ast.kinds[node]) {
     case NodeKind::IdentExpr:
     case NodeKind::LiteralExpr:
+    case NodeKind::EmbedExpr:
     case NodeKind::CallExpr:
     case NodeKind::IndexExpr:
     case NodeKind::FieldExpr:

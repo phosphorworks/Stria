@@ -260,6 +260,8 @@ const char* nodeKindName(NodeKind kind)
         return "FieldInit";
     case NodeKind::TryExpr:
         return "Try";
+    case NodeKind::EmbedExpr:
+        return "Embed";
     case NodeKind::PatternWild:
         return "PatWild";
     case NodeKind::PatternLit:
@@ -348,6 +350,7 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
     case NodeKind::TupleExpr:
     case NodeKind::ArrayExpr:
     case NodeKind::RaceExpr:
+    case NodeKind::EmbedExpr:
     case NodeKind::TypeTuple:
     case NodeKind::TypeErrorUnion:
     case NodeKind::PatternTuple:
@@ -525,6 +528,7 @@ NodeId cloneSubtreeImpl(AstPool& ast, NodeId root, std::vector<NodeId>& scratch)
     case NodeKind::TupleExpr:
     case NodeKind::ArrayExpr:
     case NodeKind::RaceExpr:
+    case NodeKind::EmbedExpr:
     case NodeKind::TypeTuple:
     case NodeKind::TypeErrorUnion:
     case NodeKind::PatternTuple:

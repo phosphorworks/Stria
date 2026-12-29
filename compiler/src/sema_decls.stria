@@ -8,12 +8,14 @@ module sema_decls
 import ast
 import diag
 import intern
+import manifest
 import modules
 import sema_bounds
 import sema_c_import
 import sema_model
 import source
 import std/collections/stable_vec as stable_vec
+import std/text/utf8 as utf8
 import sys/os as os
 import target_info
 import token
@@ -1094,6 +1096,256 @@ fn apply_enum_attrs(inout ei: types.EnumInfo, in pool: ast.AstPool, decl: u32, i
     }
 }
 
+const MAX_EMBED_BYTES: usize = 67108864usize
+
+fn is_ascii_alpha(b: u8) -> bool {
+    ((b >= 'A') and (b <= 'Z')) or ((b >= 'a') and (b <= 'z'))
+}
+
+fn validate_relative_embed_path(rel: Str) -> Str {
+    let n = Slice.len(rel)
+    if n == 0usize {
+        return "embedded asset path cannot be empty"
+    }
+    for i in 0usize..n {
+        if rel[i] == 0u8 {
+            return "embedded asset path cannot contain NUL bytes"
+        }
+    }
+    if (rel[0usize] == '/') or (rel[0usize] == '\\') {
+        return "embedded asset path must be relative to the package root"
+    }
+    if (n >= 2usize) and is_ascii_alpha(rel[0usize]) and (rel[1usize] == ':') {
+        return "embedded asset path cannot use a drive prefix"
+    }
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        var end = pos
+        loop {
+            if (end >= n) or (rel[end] == '/') or (rel[end] == '\\') {
+                break
+            }
+            end = end + 1usize
+        }
+        if Slice.sub(rel, pos, end) == ".." {
+            return "embedded asset path cannot contain '..' segments"
+        }
+        pos = if end < n { end + 1usize } else { end }
+    }
+    ""
+}
+
+fn is_strictly_under_dir(canon_file: Str, canon_root: Str) -> bool {
+    let rlen = Slice.len(canon_root)
+    let flen = Slice.len(canon_file)
+    if rlen == 0usize {
+        return false
+    }
+    if canon_root == "/" {
+        return (flen > 1usize) and (canon_file[0usize] == '/')
+    }
+    (flen > rlen) and manifest.starts_with(canon_file, canon_root) and (canon_file[rlen] == '/')
+}
+
+fn fnv1a_64_bytes(data: view [u8]) -> u64 {
+    var h: u64 = 14695981039346656037u64
+    let n = Slice.len(data)
+    for i in 0usize..n {
+        h = (h ^ u64.from(data[i])) *% 1099511628211u64
+    }
+    h
+}
+
+fn bytes_equal(a: view [u8], b: view [u8]) -> bool {
+    let n = Slice.len(a)
+    if n != Slice.len(b) {
+        return false
+    }
+    for i in 0usize..n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn resolve_embed_expr(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    expr: u32,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    sema_model.ensure_node_slots(inout ck, expr)
+    let idx = usize.from(expr)
+    let prev_tk = ck.out[0usize].node_target_kinds[idx]
+    if prev_tk == sema_model.TGT_EMBED_ASSET {
+        return types.TY_STR
+    }
+    if prev_tk == sema_model.TGT_EMBED_ERROR {
+        return types.TY_ERROR
+    }
+
+    let sp = ast.span_of(pool, expr)
+    let is_str = pool.c[idx] != 0u32
+    let bname = if is_str { "@embed_str" } else { "@embed_bytes" }
+    let arg_start = pool.a[idx]
+    let arg_count = pool.b[idx]
+    if arg_count != 1u32 {
+        let msg = String.fmt("'{}' requires exactly 1 string literal path argument", bname)
+        diag.error(inout diags, "E_SEMA_EMBED_PATH", sp, String.as_str(msg))
+        sema_model.set_node(inout ck, expr, types.TY_ERROR, sema_model.TGT_EMBED_ERROR, 0u32)
+        return types.TY_ERROR
+    }
+    let arg_node = sema_model.list_item(pool, arg_start, 0u32)
+    let aidx = usize.from(arg_node)
+    if (arg_node == ast.INVALID_NODE) or (aidx >= Vec.len(pool.kinds)) or
+        (pool.kinds[aidx] != ast.NODE_LITERAL_EXPR) or (u8.trunc(pool.c[aidx]) != token.TOK_STRING_LIT) {
+        let msg = String.fmt("'{}' path argument must be a string literal", bname)
+        diag.error(inout diags, "E_SEMA_EMBED_PATH", sp, String.as_str(msg))
+        sema_model.set_node(inout ck, expr, types.TY_ERROR, sema_model.TGT_EMBED_ERROR, 0u32)
+        return types.TY_ERROR
+    }
+
+    let raw_lit = intern.get(strings, pool.names[aidx])
+    var rel_str = String.new()
+    match manifest.try_unquote_string_lit(raw_lit) {
+        .Some(dec) => { rel_str = move dec }
+        .None => {
+            let msg = String.fmt("invalid string literal in '{}'", bname)
+            diag.error(inout diags, "E_SEMA_EMBED_PATH", sp, String.as_str(msg))
+            sema_model.set_node(inout ck, expr, types.TY_ERROR, sema_model.TGT_EMBED_ERROR, 0u32)
+            return types.TY_ERROR
+        }
+    }
+    let rel = String.as_str(rel_str)
+    let path_err = validate_relative_embed_path(rel)
+    if Slice.len(path_err) > 0usize {
+        diag.error(inout diags, "E_SEMA_EMBED_PATH", sp, path_err)
+        sema_model.set_node(inout ck, expr, types.TY_ERROR, sema_model.TGT_EMBED_ERROR, 0u32)
+        return types.TY_ERROR
+    }
+
+    var owner_mod: usize = usize.from(ck.cur_mod)
+    let mcount = Vec.len(prog.modules)
+    for mi in 0usize..mcount {
+        if prog.modules[mi].file_id == sp.file_id {
+            owner_mod = mi
+            break
+        }
+    }
+    var pkg_root = String.new()
+    if owner_mod < mcount {
+        if !String.is_empty(prog.modules[owner_mod].package_root) {
+            pkg_root = String.from_str(String.as_str(prog.modules[owner_mod].package_root))
+        } else if !String.is_empty(prog.modules[owner_mod].file_path) {
+            let parent_dir = manifest.path_parent(String.as_str(prog.modules[owner_mod].file_path))
+            if Slice.len(parent_dir) > 0usize {
+                pkg_root = String.from_str(parent_dir)
+            } else {
+                pkg_root = String.from_str(".")
+            }
+        }
+    }
+    if String.is_empty(pkg_root) {
+        let msg = String.fmt("cannot resolve '{}' without a package root or source directory", bname)
+        diag.error(inout diags, "E_SEMA_EMBED_PATH", sp, String.as_str(msg))
+        sema_model.set_node(inout ck, expr, types.TY_ERROR, sema_model.TGT_EMBED_ERROR, 0u32)
+        return types.TY_ERROR
+    }
+
+    var canon_root = String.new()
+    match os.canonicalize_checked(String.as_str(pkg_root)) {
+        .Some(cr) => { canon_root = move cr }
+        .None => {
+            let msg = String.fmt("cannot resolve package root '{}' for embedded asset", String.as_str(pkg_root))
+            diag.error(inout diags, "E_SEMA_EMBED_PATH", sp, String.as_str(msg))
+            sema_model.set_node(inout ck, expr, types.TY_ERROR, sema_model.TGT_EMBED_ERROR, 0u32)
+            return types.TY_ERROR
+        }
+    }
+    if !os.is_dir(String.as_str(canon_root)) {
+        let msg = String.fmt("cannot resolve package root '{}' for embedded asset", String.as_str(pkg_root))
+        diag.error(inout diags, "E_SEMA_EMBED_PATH", sp, String.as_str(msg))
+        sema_model.set_node(inout ck, expr, types.TY_ERROR, sema_model.TGT_EMBED_ERROR, 0u32)
+        return types.TY_ERROR
+    }
+
+    let joined = manifest.path_join(String.as_str(canon_root), rel)
+    var canon_file = String.new()
+    match os.canonicalize_checked(String.as_str(joined)) {
+        .Some(cf) => { canon_file = move cf }
+        .None => {
+            let msg = String.fmt("cannot resolve embedded asset path '{}'", rel)
+            diag.error(inout diags, "E_SEMA_EMBED_PATH", sp, String.as_str(msg))
+            sema_model.set_node(inout ck, expr, types.TY_ERROR, sema_model.TGT_EMBED_ERROR, 0u32)
+            return types.TY_ERROR
+        }
+    }
+    if !is_strictly_under_dir(String.as_str(canon_file), String.as_str(canon_root)) {
+        let msg = String.fmt("embedded asset path '{}' escapes package root", rel)
+        diag.error(inout diags, "E_SEMA_EMBED_PATH", sp, String.as_str(msg))
+        sema_model.set_node(inout ck, expr, types.TY_ERROR, sema_model.TGT_EMBED_ERROR, 0u32)
+        return types.TY_ERROR
+    }
+
+    let os.ReadEmbedResult { status: read_status, bytes: read_bytes } = os.read_embed_file(String.as_str(canon_file), MAX_EMBED_BYTES)
+    if read_status != os.EMBED_READ_OK {
+        if read_status == os.EMBED_READ_TOO_LARGE {
+            let msg = String.fmt("embedded asset '{}' exceeds maximum size of 64 MiB", rel)
+            diag.error(inout diags, "E_SEMA_EMBED_SIZE", sp, String.as_str(msg))
+        } else if read_status == os.EMBED_READ_IS_DIR {
+            let msg = String.fmt("embedded asset path '{}' is a directory, expected a regular file", rel)
+            diag.error(inout diags, "E_SEMA_EMBED_PATH", sp, String.as_str(msg))
+        } else if read_status == os.EMBED_READ_NOT_FILE {
+            let msg = String.fmt("embedded asset path '{}' is not a regular file", rel)
+            diag.error(inout diags, "E_SEMA_EMBED_PATH", sp, String.as_str(msg))
+        } else if read_status == os.EMBED_READ_NOT_FOUND {
+            let msg = String.fmt("embedded asset file '{}' does not exist", rel)
+            diag.error(inout diags, "E_SEMA_EMBED_PATH", sp, String.as_str(msg))
+        } else {
+            let msg = String.fmt("failed to read embedded asset '{}'", rel)
+            diag.error(inout diags, "E_SEMA_EMBED_PATH", sp, String.as_str(msg))
+        }
+        sema_model.set_node(inout ck, expr, types.TY_ERROR, sema_model.TGT_EMBED_ERROR, 0u32)
+        return types.TY_ERROR
+    }
+
+    if is_str and (!utf8.is_valid_utf8(Vec.as_slice(read_bytes))) {
+        let msg = String.fmt("embedded string file '{}' contains invalid UTF-8", rel)
+        diag.error(inout diags, "E_SEMA_EMBED_UTF8", sp, String.as_str(msg))
+        sema_model.set_node(inout ck, expr, types.TY_ERROR, sema_model.TGT_EMBED_ERROR, 0u32)
+        return types.TY_ERROR
+    }
+
+    let hash = fnv1a_64_bytes(Vec.as_slice(read_bytes))
+    let existing_n = Vec.len(ck.out[0usize].embedded_assets)
+    var embed_id: u32 = u32.trunc(existing_n)
+    for ei in 0usize..existing_n {
+        if (ck.out[0usize].embedded_assets[ei].content_hash == hash) and
+            bytes_equal(Vec.as_slice(ck.out[0usize].embedded_assets[ei].bytes), Vec.as_slice(read_bytes)) {
+            embed_id = u32.trunc(ei)
+            break
+        }
+    }
+    if usize.from(embed_id) == existing_n {
+        Vec.push(
+            inout ck.out[0usize].embedded_assets,
+            sema_model.EmbeddedAsset.{
+                canonical_path: move canon_file,
+                bytes: move read_bytes,
+                content_hash: hash,
+            },
+        )
+    }
+    sema_model.set_node(inout ck, expr, types.TY_STR, sema_model.TGT_EMBED_ASSET, embed_id)
+    types.TY_STR
+}
+
 fn eval_const_expr(
     inout ck: sema_model.Checker,
     in pool: ast.AstPool,
@@ -1108,6 +1360,20 @@ fn eval_const_expr(
     }
     let nk = pool.kinds[usize.from(expr)]
     let sp = ast.span_of(pool, expr)
+
+    if nk == ast.NODE_EMBED_EXPR {
+        let ety = resolve_embed_expr(inout ck, pool, prog, expr, strings, inout diags)
+        if ety == types.TY_ERROR {
+            return sema_model.empty_const_val()
+        }
+        if hint_ty != types.TY_ERROR {
+            sema_model.check_assignable(ck, hint_ty, ety, sp, "constant initializer", strings, inout diags)
+        }
+        var cv = sema_model.empty_const_val()
+        cv.kind = sema_model.CV_EMBED
+        cv.str_idx = ck.out[0usize].node_targets[usize.from(expr)]
+        return cv
+    }
 
     if nk == ast.NODE_LITERAL_EXPR {
         let tk = u8.trunc(pool.c[usize.from(expr)])
@@ -1552,6 +1818,38 @@ fn eval_const_expr(
         }
         if (lhs.kind == sema_model.CV_INVALID) or (rhs.kind == sema_model.CV_INVALID) {
             return sema_model.empty_const_val()
+        }
+        if ((lhs.kind == sema_model.CV_STR) or (lhs.kind == sema_model.CV_EMBED)) and
+            ((rhs.kind == sema_model.CV_STR) or (rhs.kind == sema_model.CV_EMBED)) and
+            ((op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ)) {
+            let l_ok = if lhs.kind == sema_model.CV_STR {
+                usize.from(lhs.str_idx) < Vec.len(ck.out[0usize].const_strs)
+            } else {
+                usize.from(lhs.str_idx) < Vec.len(ck.out[0usize].embedded_assets)
+            }
+            let r_ok = if rhs.kind == sema_model.CV_STR {
+                usize.from(rhs.str_idx) < Vec.len(ck.out[0usize].const_strs)
+            } else {
+                usize.from(rhs.str_idx) < Vec.len(ck.out[0usize].embedded_assets)
+            }
+            if (!l_ok) or (!r_ok) {
+                return sema_model.empty_const_val()
+            }
+            let lbytes = if lhs.kind == sema_model.CV_STR {
+                String.as_str(ck.out[0usize].const_strs[usize.from(lhs.str_idx)])
+            } else {
+                Vec.as_slice(ck.out[0usize].embedded_assets[usize.from(lhs.str_idx)].bytes)
+            }
+            let rbytes = if rhs.kind == sema_model.CV_STR {
+                String.as_str(ck.out[0usize].const_strs[usize.from(rhs.str_idx)])
+            } else {
+                Vec.as_slice(ck.out[0usize].embedded_assets[usize.from(rhs.str_idx)].bytes)
+            }
+            let eq = bytes_equal(lbytes, rbytes)
+            var cv = sema_model.empty_const_val()
+            cv.kind = sema_model.CV_BOOL
+            cv.bool_val = if op == token.TOK_EQ_EQ { eq } else { !eq }
+            return cv
         }
         if (lhs.kind == sema_model.CV_ENUM) and (rhs.kind == sema_model.CV_ENUM) and (lhs.signed_val == rhs.signed_val) {
             var cv = sema_model.empty_const_val()

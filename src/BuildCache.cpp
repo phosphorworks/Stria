@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
@@ -42,6 +43,7 @@ constexpr std::string_view kBuildSchema = "stria-build-cache-v1";
 constexpr std::string_view kCheckSchema = "stria-check-cache-v1";
 constexpr std::string_view kFpSchema = "stria-fp-v1";
 constexpr uintmax_t kMaxHashFileBytes = 1024ULL * 1024ULL * 1024ULL;
+constexpr uintmax_t kMaxEmbedHashBytes = 64ULL * 1024ULL * 1024ULL;
 constexpr uintmax_t kMaxMetaFileBytes = 4096ULL;
 
 bool isHex64Lower(std::string_view sv)
@@ -54,6 +56,102 @@ bool isHex64Lower(std::string_view sv)
         if (!ok) {
             return false;
         }
+    }
+    return true;
+}
+
+bool decodeBuildCacheStringLit(std::string_view raw, std::string& out)
+{
+    out.clear();
+    if (raw.size() < 2U || raw.front() != '"' || raw.back() != '"') {
+        return false;
+    }
+    const std::string_view body = raw.substr(1U, raw.size() - 2U);
+    out.reserve(body.size());
+    for (size_t i = 0; i < body.size(); ++i) {
+        if (body[i] != '\\') {
+            out.push_back(body[i]);
+            continue;
+        }
+        if (i + 1U >= body.size()) {
+            return false;
+        }
+        ++i;
+        switch (body[i]) {
+        case 'n':
+            out.push_back('\n');
+            break;
+        case 'r':
+            out.push_back('\r');
+            break;
+        case 't':
+            out.push_back('\t');
+            break;
+        case '0':
+            out.push_back('\0');
+            break;
+        case '\\':
+            out.push_back('\\');
+            break;
+        case '"':
+            out.push_back('"');
+            break;
+        case '\'':
+            out.push_back('\'');
+            break;
+        case 'x': {
+            if (i + 2U >= body.size()) {
+                return false;
+            }
+            auto hexVal = [](char ch) -> int {
+                if (ch >= '0' && ch <= '9') {
+                    return ch - '0';
+                }
+                if (ch >= 'a' && ch <= 'f') {
+                    return 10 + (ch - 'a');
+                }
+                if (ch >= 'A' && ch <= 'F') {
+                    return 10 + (ch - 'A');
+                }
+                return -1;
+            };
+            const int hi = hexVal(body[i + 1U]);
+            const int lo = hexVal(body[i + 2U]);
+            if (hi < 0 || lo < 0) {
+                return false;
+            }
+            out.push_back(static_cast<char>((hi << 4) | lo));
+            i += 2U;
+            break;
+        }
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isSafeRelativeEmbedPath(std::string_view rel)
+{
+    if (rel.empty() || rel.find('\0') != std::string_view::npos) {
+        return false;
+    }
+    if (rel.front() == '/' || rel.front() == '\\') {
+        return false;
+    }
+    if (rel.size() >= 2U && std::isalpha(static_cast<unsigned char>(rel[0])) != 0 && rel[1] == ':') {
+        return false;
+    }
+    size_t pos = 0;
+    while (pos < rel.size()) {
+        size_t end = pos;
+        while (end < rel.size() && rel[end] != '/' && rel[end] != '\\') {
+            ++end;
+        }
+        if (rel.substr(pos, end - pos) == "..") {
+            return false;
+        }
+        pos = (end < rel.size()) ? (end + 1U) : end;
     }
     return true;
 }
@@ -483,10 +581,17 @@ std::optional<std::string> sha256FdHex(int fd, uintmax_t maxBytes, bool requireN
 #endif
 
 std::optional<std::string> sha256FileStreamHex(const std::filesystem::path& filePath, uintmax_t maxBytes,
-                                               bool requireNonEmpty)
+                                               bool requireNonEmpty, bool noFollow = false)
 {
 #if defined(__unix__) || defined(__APPLE__)
-    const int fd = ::open(filePath.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
+    if (noFollow) {
+        flags |= O_NOFOLLOW;
+    }
+    int fd = -1;
+    do {
+        fd = ::open(filePath.c_str(), flags);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         return std::nullopt;
     }
@@ -500,6 +605,7 @@ std::optional<std::string> sha256FileStreamHex(const std::filesystem::path& file
     ::close(fd);
     return digest;
 #else
+    (void)noFollow;
     std::error_code ec;
     const auto st = std::filesystem::status(filePath, ec);
     if (ec || !std::filesystem::is_regular_file(st)) {
@@ -667,6 +773,207 @@ std::optional<std::string> runningCompilerFingerprint(const std::filesystem::pat
         s_cached = BuildCacheDetail::sha256BinaryMemoized(*exePath, cacheDir, "compiler_exe");
     }
     return s_cached;
+}
+
+bool collectEmbedAssetPaths(const Program& program, const AstPool& ast, const StringPool& strings, bool stopOnInvalid,
+                            std::vector<std::string>& outPaths)
+{
+    outPaths.clear();
+    std::set<std::string> uniquePaths;
+    std::vector<NodeId> stack;
+    auto pushNode = [&](NodeId n) {
+        if (n != kInvalidNode && n < ast.kinds.size()) {
+            stack.push_back(n);
+        }
+    };
+    auto pushList = [&](uint32_t start, uint32_t count) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint64_t pos = static_cast<uint64_t>(start) + static_cast<uint64_t>(i);
+            if (pos >= ast.listPool.size()) {
+                break;
+            }
+            pushNode(ast.listPool[static_cast<size_t>(pos)]);
+        }
+    };
+
+    for (const auto& lm : program.modules) {
+        if (lm.fileRoot == kInvalidNode || lm.fileRoot >= ast.kinds.size()) {
+            continue;
+        }
+        const uint32_t dStart = ast.a[lm.fileRoot];
+        const uint32_t dCount = ast.b[lm.fileRoot];
+        for (uint32_t di = 0; di < dCount; ++di) {
+            const uint64_t dPos = static_cast<uint64_t>(dStart) + static_cast<uint64_t>(di);
+            if (dPos >= ast.listPool.size()) {
+                break;
+            }
+            const NodeId decl = ast.listPool[static_cast<size_t>(dPos)];
+            if (decl == kInvalidNode || decl >= ast.kinds.size()) {
+                continue;
+            }
+            if (!evalDeclTargetAttrs(ast, strings, decl, program.target, nullptr)) {
+                continue;
+            }
+            stack.clear();
+            pushNode(decl);
+            while (!stack.empty()) {
+                const NodeId nid = stack.back();
+                stack.pop_back();
+                const NodeKind nk = ast.kinds[nid];
+                if (nk == NodeKind::EmbedExpr) {
+                    auto handleInvalid = [&]() -> bool {
+                        return !stopOnInvalid;
+                    };
+                    if (ast.b[nid] != 1U || ast.a[nid] >= ast.listPool.size()) {
+                        if (!handleInvalid()) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    const NodeId arg = ast.listPool[ast.a[nid]];
+                    if (arg == kInvalidNode || arg >= ast.kinds.size() || ast.kinds[arg] != NodeKind::LiteralExpr
+                        || static_cast<TokenKind>(ast.c[arg]) != TokenKind::StringLit) {
+                        if (!handleInvalid()) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    std::string relPath;
+                    if (!BuildCacheDetail::decodeBuildCacheStringLit(strings.view(ast.names[arg]), relPath)
+                        || !BuildCacheDetail::isSafeRelativeEmbedPath(relPath)) {
+                        if (!handleInvalid()) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    std::filesystem::path pkgRoot = lm.packageRoot;
+                    if (pkgRoot.empty() && !lm.filePath.empty()) {
+                        pkgRoot = lm.filePath.parent_path();
+                        if (pkgRoot.empty()) {
+                            pkgRoot = std::filesystem::path(".");
+                        }
+                    }
+                    if (pkgRoot.empty()) {
+                        if (!handleInvalid()) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    std::error_code ecRoot;
+                    const auto canonRoot = std::filesystem::canonical(pkgRoot, ecRoot);
+                    if (ecRoot || !std::filesystem::is_directory(canonRoot, ecRoot)) {
+                        if (!handleInvalid()) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    std::error_code ecFile;
+                    const auto canonFile =
+                        std::filesystem::canonical(canonRoot / std::filesystem::path(relPath), ecFile);
+                    if (ecFile || !std::filesystem::is_regular_file(canonFile, ecFile)) {
+                        if (!handleInvalid()) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    const auto relCheck = canonFile.lexically_relative(canonRoot);
+                    if (relCheck.empty() || relCheck.is_absolute() || *relCheck.begin() == ".."
+                        || *relCheck.begin() == ".") {
+                        if (!handleInvalid()) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    uniquePaths.insert(canonFile.string());
+                    continue;
+                }
+                switch (nk) {
+                case NodeKind::File:
+                case NodeKind::Block:
+                case NodeKind::TupleExpr:
+                case NodeKind::ArrayExpr:
+                case NodeKind::RaceExpr:
+                case NodeKind::StructDecl:
+                case NodeKind::TableDecl:
+                case NodeKind::EnumDecl:
+                case NodeKind::TraitDecl:
+                case NodeKind::Variant:
+                    pushList(ast.a[nid], ast.b[nid]);
+                    break;
+                case NodeKind::FnDecl:
+                case NodeKind::ImplDecl:
+                case NodeKind::LambdaExpr:
+                    pushList(ast.a[nid], ast.b[nid]);
+                    pushNode(ast.c[nid]);
+                    pushNode(ast.d[nid]);
+                    break;
+                case NodeKind::ConstDecl:
+                    pushNode(ast.a[nid]);
+                    pushNode(ast.b[nid]);
+                    break;
+                case NodeKind::TestDecl:
+                case NodeKind::StaticAssertDecl:
+                    pushNode(ast.a[nid]);
+                    break;
+                case NodeKind::WithStmt:
+                case NodeKind::CallExpr:
+                case NodeKind::StructLitExpr:
+                case NodeKind::GenericApplyExpr:
+                case NodeKind::MatchExpr:
+                    pushList(ast.a[nid], ast.b[nid]);
+                    pushNode(ast.c[nid]);
+                    break;
+                case NodeKind::MatchArm:
+                case NodeKind::IfExpr:
+                case NodeKind::ForStmt:
+                case NodeKind::WeakStmt:
+                case NodeKind::LetStmt:
+                    pushNode(ast.a[nid]);
+                    pushNode(ast.b[nid]);
+                    pushNode(ast.c[nid]);
+                    break;
+                case NodeKind::VarStmt:
+                case NodeKind::CatchExpr:
+                case NodeKind::BinaryExpr:
+                case NodeKind::RangeExpr:
+                case NodeKind::AssignStmt:
+                case NodeKind::CoalesceExpr:
+                case NodeKind::IndexExpr:
+                    pushNode(ast.a[nid]);
+                    pushNode(ast.b[nid]);
+                    break;
+                case NodeKind::UnaryExpr:
+                case NodeKind::MoveExpr:
+                case NodeKind::FailExpr:
+                case NodeKind::TryExpr:
+                case NodeKind::DeferStmt:
+                case NodeKind::ErrDeferStmt:
+                case NodeKind::ReturnStmt:
+                case NodeKind::BreakStmt:
+                case NodeKind::ExprStmt:
+                case NodeKind::LoopExpr:
+                case NodeKind::TrustExpr:
+                case NodeKind::ScopeStmt:
+                case NodeKind::CallArg:
+                case NodeKind::FieldDecl:
+                case NodeKind::ColDecl:
+                case NodeKind::Param:
+                case NodeKind::FieldExpr:
+                case NodeKind::TupleIndexExpr:
+                case NodeKind::FieldInit:
+                case NodeKind::CapBind:
+                case NodeKind::Contract:
+                    pushNode(ast.a[nid]);
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+    }
+
+    outPaths.assign(uniquePaths.begin(), uniquePaths.end());
+    return true;
 }
 
 std::optional<std::string> computeBuildCacheKey(const Program& program, const AstPool& ast,
@@ -859,6 +1166,20 @@ std::optional<std::string> computeBuildCacheKey(const Program& program, const As
         BuildCacheDetail::appendField(payload, "mod_key", entry.key);
         BuildCacheDetail::appendField(payload, "mod_meta", entry.meta);
         BuildCacheDetail::appendField(payload, "mod_sha256", entry.contentHash);
+    }
+
+    // Hash every embedded asset referenced by active declarations so asset edits invalidate cached builds.
+    std::vector<std::string> embedPaths;
+    if (!collectEmbedAssetPaths(program, ast, strings, /*stopOnInvalid=*/true, embedPaths)) {
+        return std::nullopt;
+    }
+    for (const auto& ep : embedPaths) {
+        const auto eh = BuildCacheDetail::sha256FileStreamHex(ep, BuildCacheDetail::kMaxEmbedHashBytes, false, true);
+        if (!eh) {
+            return std::nullopt;
+        }
+        BuildCacheDetail::appendField(payload, "embed_path", ep);
+        BuildCacheDetail::appendField(payload, "embed_sha256", *eh);
     }
 
     return sha256Hex(payload);

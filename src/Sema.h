@@ -287,6 +287,7 @@ enum class TargetKind : uint16_t {
     SimdCeil,
     SimdRound,
     SimdTrunc,
+    EmbedAsset,
 };
 
 using CapId = uint32_t;
@@ -537,6 +538,7 @@ struct ConstValue
         Enum,
         IdNull,
         Zeroed,
+        Embed,
     };
     Kind kind = Kind::Invalid;
     bool boolVal = false;
@@ -753,6 +755,13 @@ struct WithAllocBindInfo
     uint32_t freeFnIdx = std::numeric_limits<uint32_t>::max();
 };
 
+struct EmbeddedAsset
+{
+    std::string canonicalPath;
+    std::vector<uint8_t> bytes;
+    uint64_t contentHash = 0;
+};
+
 struct SemaResult
 {
     TypePool types;
@@ -761,6 +770,8 @@ struct SemaResult
     std::vector<TypeId> nodeTypes;
     std::vector<TargetKind> nodeTargetKinds;
     std::vector<uint32_t> nodeTargets;
+
+    std::vector<EmbeddedAsset> embeddedAssets;
 
     std::vector<FnDeclInfo> fns;
     std::vector<ConstDeclInfo> consts;

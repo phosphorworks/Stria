@@ -1090,6 +1090,9 @@ private:
             }
             return m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
         }
+        case NodeKind::EmbedExpr: {
+            return m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, {m_state});
+        }
         case NodeKind::IdentExpr: {
             const TargetKind tk = m_sema.nodeTargetKinds[id];
             if (tk == TargetKind::Local) {

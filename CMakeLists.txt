@@ -325,6 +325,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/BuiltinsNumericParityTest.cpp
         tests/BuiltinsCompletenessTest.cpp
         tests/TargetDispatchTest.cpp
+        tests/EmbedBytesTest.cpp
         tests/StdCollectionsAllocTest.cpp
         tests/StdPathPerfUuidTest.cpp
         tests/StdCrossOsSysLogTest.cpp

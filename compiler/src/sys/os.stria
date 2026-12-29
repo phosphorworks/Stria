@@ -5,7 +5,11 @@ module sys/os
 
 import std/fs/ops as fs
 import std/fs/path as path
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
 import std/os/linux as linux
+@target(os = .MacOS)
+import std/os/macos as macos
 import std/os/posix as posix
 import std/process/command as cmd
 import std/rand/entropy as entropy
@@ -50,6 +54,262 @@ fn write_all_fd(fd: i32, data: view [u8]) -> bool {
         ok = false
     })
     ok
+}
+
+@flat
+struct EmbedReadBuf {
+    bytes: [u8; 16384],
+}
+
+pub const EMBED_READ_OK: u8 = 0u8
+pub const EMBED_READ_NOT_FOUND: u8 = 1u8
+pub const EMBED_READ_NOT_FILE: u8 = 2u8
+pub const EMBED_READ_IS_DIR: u8 = 3u8
+pub const EMBED_READ_TOO_LARGE: u8 = 4u8
+pub const EMBED_READ_IO_ERR: u8 = 5u8
+
+pub struct ReadEmbedResult {
+    status: u8,
+    bytes: Vec[u8],
+}
+
+pub fn read_embed_file(p: Str, max_bytes: usize) -> ReadEmbedResult needs Alloc {
+    match target.os {
+        .Linux => {
+            let flags = linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK | linux.O_NOFOLLOW
+            var fd: i32 = -1
+            loop {
+                fd = linux.openat(linux.AT_FDCWD, p, flags, 0u32)
+                if fd != -linux.EINTR {
+                    break
+                }
+            }
+            if fd < 0 {
+                let st = if fd == -linux.ENOENT {
+                    EMBED_READ_NOT_FOUND
+                } else if fd == -linux.EISDIR {
+                    EMBED_READ_IS_DIR
+                } else if fd == -linux.ELOOP {
+                    EMBED_READ_NOT_FILE
+                } else {
+                    EMBED_READ_IO_ERR
+                }
+                return ReadEmbedResult.{ status: st, bytes: Vec.[u8].new() }
+            }
+            let (sz, mode) = linux.fstat_size_and_mode(fd)
+            if sz < 0i64 {
+                let _ = linux.close(fd)
+                return ReadEmbedResult.{ status: EMBED_READ_IO_ERR, bytes: Vec.[u8].new() }
+            }
+            let ftype = mode & linux.S_IFMT
+            if ftype == linux.S_IFDIR {
+                let _ = linux.close(fd)
+                return ReadEmbedResult.{ status: EMBED_READ_IS_DIR, bytes: Vec.[u8].new() }
+            }
+            if ftype != linux.S_IFREG {
+                let _ = linux.close(fd)
+                return ReadEmbedResult.{ status: EMBED_READ_NOT_FILE, bytes: Vec.[u8].new() }
+            }
+            if u64.trunc(sz) > u64.from(max_bytes) {
+                let _ = linux.close(fd)
+                return ReadEmbedResult.{ status: EMBED_READ_TOO_LARGE, bytes: Vec.[u8].new() }
+            }
+            let init_cap = if usize.trunc(sz) > 65536usize { 65536usize } else { usize.trunc(sz) }
+            var out = Vec.[u8].with_capacity(init_cap)
+            var buf = EmbedReadBuf.{ ..zeroed }
+            loop {
+                let nr = linux.read(fd, Slice.as_mut(inout buf.bytes))
+                if nr < 0i64 {
+                    if nr == -i64.from(linux.EINTR) {
+                        continue
+                    }
+                    let _ = linux.close(fd)
+                    return ReadEmbedResult.{ status: EMBED_READ_IO_ERR, bytes: Vec.[u8].new() }
+                }
+                if nr == 0i64 {
+                    break
+                }
+                let got = usize.trunc(nr)
+                if got > (max_bytes - Vec.len(out)) {
+                    let _ = linux.close(fd)
+                    return ReadEmbedResult.{ status: EMBED_READ_TOO_LARGE, bytes: Vec.[u8].new() }
+                }
+                Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(buf.bytes), 0usize, got))
+            }
+            let _ = linux.close(fd)
+            ReadEmbedResult.{ status: EMBED_READ_OK, bytes: move out }
+        }
+        .FreeBSD => {
+            let flags = freebsd.O_RDONLY | freebsd.O_CLOEXEC | freebsd.O_NONBLOCK | freebsd.O_NOFOLLOW
+            var fd: i32 = -1
+            loop {
+                fd = freebsd.openat(freebsd.AT_FDCWD, p, flags, 0u32)
+                if fd != -freebsd.EINTR {
+                    break
+                }
+            }
+            if fd < 0 {
+                let st = if fd == -freebsd.ENOENT {
+                    EMBED_READ_NOT_FOUND
+                } else if fd == -freebsd.EISDIR {
+                    EMBED_READ_IS_DIR
+                } else if fd == -freebsd.ELOOP {
+                    EMBED_READ_NOT_FILE
+                } else {
+                    EMBED_READ_IO_ERR
+                }
+                return ReadEmbedResult.{ status: st, bytes: Vec.[u8].new() }
+            }
+            let (sz, mode) = freebsd.fstat_size_and_mode(fd)
+            if sz < 0i64 {
+                let _ = freebsd.close(fd)
+                return ReadEmbedResult.{ status: EMBED_READ_IO_ERR, bytes: Vec.[u8].new() }
+            }
+            let ftype = mode & freebsd.S_IFMT
+            if ftype == freebsd.S_IFDIR {
+                let _ = freebsd.close(fd)
+                return ReadEmbedResult.{ status: EMBED_READ_IS_DIR, bytes: Vec.[u8].new() }
+            }
+            if ftype != freebsd.S_IFREG {
+                let _ = freebsd.close(fd)
+                return ReadEmbedResult.{ status: EMBED_READ_NOT_FILE, bytes: Vec.[u8].new() }
+            }
+            if u64.trunc(sz) > u64.from(max_bytes) {
+                let _ = freebsd.close(fd)
+                return ReadEmbedResult.{ status: EMBED_READ_TOO_LARGE, bytes: Vec.[u8].new() }
+            }
+            let init_cap = if usize.trunc(sz) > 65536usize { 65536usize } else { usize.trunc(sz) }
+            var out = Vec.[u8].with_capacity(init_cap)
+            var buf = EmbedReadBuf.{ ..zeroed }
+            loop {
+                let nr = freebsd.read(fd, Slice.as_mut(inout buf.bytes))
+                if nr < 0i64 {
+                    if nr == -i64.from(freebsd.EINTR) {
+                        continue
+                    }
+                    let _ = freebsd.close(fd)
+                    return ReadEmbedResult.{ status: EMBED_READ_IO_ERR, bytes: Vec.[u8].new() }
+                }
+                if nr == 0i64 {
+                    break
+                }
+                let got = usize.trunc(nr)
+                if got > (max_bytes - Vec.len(out)) {
+                    let _ = freebsd.close(fd)
+                    return ReadEmbedResult.{ status: EMBED_READ_TOO_LARGE, bytes: Vec.[u8].new() }
+                }
+                Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(buf.bytes), 0usize, got))
+            }
+            let _ = freebsd.close(fd)
+            ReadEmbedResult.{ status: EMBED_READ_OK, bytes: move out }
+        }
+        .MacOS => {
+            let flags = macos.O_RDONLY | macos.O_CLOEXEC | macos.O_NONBLOCK | macos.O_NOFOLLOW
+            var fd: i32 = -1
+            loop {
+                fd = macos.open(p, flags, 0u32)
+                if fd != -macos.EINTR {
+                    break
+                }
+            }
+            if fd < 0 {
+                let st = if fd == -macos.ENOENT {
+                    EMBED_READ_NOT_FOUND
+                } else if fd == -macos.EISDIR {
+                    EMBED_READ_IS_DIR
+                } else if fd == -macos.ELOOP {
+                    EMBED_READ_NOT_FILE
+                } else {
+                    EMBED_READ_IO_ERR
+                }
+                return ReadEmbedResult.{ status: st, bytes: Vec.[u8].new() }
+            }
+            let (sz, mode) = macos.fstat_size_and_mode(fd)
+            if sz < 0i64 {
+                let _ = macos.close(fd)
+                return ReadEmbedResult.{ status: EMBED_READ_IO_ERR, bytes: Vec.[u8].new() }
+            }
+            let ftype = mode & macos.S_IFMT
+            if ftype == macos.S_IFDIR {
+                let _ = macos.close(fd)
+                return ReadEmbedResult.{ status: EMBED_READ_IS_DIR, bytes: Vec.[u8].new() }
+            }
+            if ftype != macos.S_IFREG {
+                let _ = macos.close(fd)
+                return ReadEmbedResult.{ status: EMBED_READ_NOT_FILE, bytes: Vec.[u8].new() }
+            }
+            if u64.trunc(sz) > u64.from(max_bytes) {
+                let _ = macos.close(fd)
+                return ReadEmbedResult.{ status: EMBED_READ_TOO_LARGE, bytes: Vec.[u8].new() }
+            }
+            let init_cap = if usize.trunc(sz) > 65536usize { 65536usize } else { usize.trunc(sz) }
+            var out = Vec.[u8].with_capacity(init_cap)
+            var buf = EmbedReadBuf.{ ..zeroed }
+            loop {
+                var bm = Slice.as_mut(inout buf.bytes)
+                let nr = macos.read(fd, inout bm)
+                if nr < 0i64 {
+                    if nr == -i64.from(macos.EINTR) {
+                        continue
+                    }
+                    let _ = macos.close(fd)
+                    return ReadEmbedResult.{ status: EMBED_READ_IO_ERR, bytes: Vec.[u8].new() }
+                }
+                if nr == 0i64 {
+                    break
+                }
+                let got = usize.trunc(nr)
+                if got > (max_bytes - Vec.len(out)) {
+                    let _ = macos.close(fd)
+                    return ReadEmbedResult.{ status: EMBED_READ_TOO_LARGE, bytes: Vec.[u8].new() }
+                }
+                Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(buf.bytes), 0usize, got))
+            }
+            let _ = macos.close(fd)
+            ReadEmbedResult.{ status: EMBED_READ_OK, bytes: move out }
+        }
+        _ => {
+            var stat_err: u8 = 0u8
+            let meta = fs.stat(p) catch |e| {
+                match e {
+                    .NotFound => { stat_err = EMBED_READ_NOT_FOUND }
+                    _ => { stat_err = EMBED_READ_IO_ERR }
+                }
+                fs.Metadata.{
+                    kind: fs.FileKind.Other,
+                    size: 0u64,
+                    mode: 0u32,
+                    mtime_ns: 0i64,
+                }
+            }
+            if stat_err != 0u8 {
+                return ReadEmbedResult.{ status: stat_err, bytes: Vec.[u8].new() }
+            }
+            if fs.Metadata.is_dir(in meta) {
+                return ReadEmbedResult.{ status: EMBED_READ_IS_DIR, bytes: Vec.[u8].new() }
+            }
+            if !fs.Metadata.is_file(in meta) {
+                return ReadEmbedResult.{ status: EMBED_READ_NOT_FILE, bytes: Vec.[u8].new() }
+            }
+            if fs.Metadata.len(in meta) > u64.from(max_bytes) {
+                return ReadEmbedResult.{ status: EMBED_READ_TOO_LARGE, bytes: Vec.[u8].new() }
+            }
+            var read_err: u8 = 0u8
+            let bytes = fs.read_file_bounded(p, max_bytes) catch |e| {
+                match e {
+                    .NotFound => { read_err = EMBED_READ_NOT_FOUND }
+                    .IsADirectory => { read_err = EMBED_READ_IS_DIR }
+                    .FileTooLarge => { read_err = EMBED_READ_TOO_LARGE }
+                    _ => { read_err = EMBED_READ_IO_ERR }
+                }
+                Vec.[u8].new()
+            }
+            if read_err != 0u8 {
+                return ReadEmbedResult.{ status: read_err, bytes: Vec.[u8].new() }
+            }
+            ReadEmbedResult.{ status: EMBED_READ_OK, bytes: move bytes }
+        }
+    }
 }
 
 pub fn read_file(path: Str) -> Option[Vec[u8]] needs Alloc {

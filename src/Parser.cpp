@@ -1497,7 +1497,10 @@ private:
         case TokenKind::KwBreak: {
             advance();
             SymId label = kInvalidSym;
-            if (!m_tokens.precededByNewline(m_pos) && match(TokenKind::At)) {
+            const bool isEmbedExpr = check(TokenKind::At) && peek(1) == TokenKind::Ident && peek(2) == TokenKind::LParen
+                && (m_strings.view(m_tokens.syms[m_pos + 1]) == "embed_bytes"
+                    || m_strings.view(m_tokens.syms[m_pos + 1]) == "embed_str");
+            if (!m_tokens.precededByNewline(m_pos) && !isEmbedExpr && match(TokenKind::At)) {
                 label = expectIdent("after '@' in 'break'");
             }
             NodeId val = kInvalidNode;
@@ -2067,6 +2070,49 @@ private:
             expect(TokenKind::RBrace, "closing 'race' block");
             const NodeList list = flushScratch(branchesFrame.mark);
             return m_ast.add(NodeKind::RaceExpr, mergeSpans(start, prevSpan()), kInvalidSym, 0, list.start, list.count);
+        }
+        case TokenKind::At: {
+            advance();
+            const SymId name = expectIdent("as compile-time builtin name after '@'");
+            const std::string_view bname = (name != kInvalidSym) ? m_strings.view(name) : std::string_view{};
+            const bool isBytes = (bname == "embed_bytes");
+            const bool isStr = (bname == "embed_str");
+            if (!isBytes && !isStr) {
+                if (name != kInvalidSym) {
+                    m_diags.error("E_PARSE_UNKNOWN_BUILTIN", mergeSpans(start, prevSpan()),
+                                  "unknown compile-time builtin '@" + std::string(bname) + "'");
+                }
+                if (match(TokenKind::LParen)) {
+                    ++m_groupDepth;
+                    uint32_t depth = 1;
+                    while (depth > 0 && !atEof()) {
+                        if (check(TokenKind::LParen)) {
+                            ++depth;
+                        } else if (check(TokenKind::RParen)) {
+                            --depth;
+                        }
+                        advance();
+                    }
+                    --m_groupDepth;
+                }
+                return m_ast.add(NodeKind::ErrorNode, mergeSpans(start, prevSpan()));
+            }
+            if (!expect(TokenKind::LParen, isStr ? "after '@embed_str'" : "after '@embed_bytes'")) {
+                return m_ast.add(NodeKind::ErrorNode, mergeSpans(start, prevSpan()));
+            }
+            ++m_groupDepth;
+            ScratchFrame argsFrame(m_scratch);
+            while (!check(TokenKind::RParen) && !atEof()) {
+                m_scratch.push_back(parseExpr(false));
+                if (!match(TokenKind::Comma)) {
+                    break;
+                }
+            }
+            --m_groupDepth;
+            expect(TokenKind::RParen, isStr ? "closing '@embed_str(...)'" : "closing '@embed_bytes(...)'");
+            const NodeList list = flushScratch(argsFrame.mark);
+            return m_ast.add(NodeKind::EmbedExpr, mergeSpans(start, prevSpan()), name, 0, list.start, list.count,
+                             isStr ? 1U : 0U);
         }
         case TokenKind::LParen: {
             advance();
