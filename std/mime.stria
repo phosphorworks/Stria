@@ -8,6 +8,7 @@ module std/mime
 import std/io/stream as stream
 import std/mem as mem
 import std/text/str as str
+import std/text/utf8 as utf8
 import std/traits as traits
 
 pub const TEXT_PLAIN: Str = "text/plain"
@@ -30,6 +31,15 @@ const MAX_PART_HEADERS: usize = 128usize
 const MAX_PART_HEADER_BYTES: usize = 65536usize
 const MAX_PREAMBLE_BYTES: usize = 65536usize
 const MAX_MEDIA_PARAMS: usize = 64usize
+const MAX_BOUNDARY_OWS: usize = 256usize
+const MR_BUF_CAP: usize = 8192usize
+const DEFAULT_MAX_PARTS: usize = 1024usize
+const DEFAULT_MAX_PART_BODY: usize = 67108864usize
+
+const MR_STATE_PREAMBLE: u8 = 0u8
+const MR_STATE_PART_HEADERS: u8 = 1u8
+const MR_STATE_PART_BODY: u8 = 2u8
+const MR_STATE_DONE: u8 = 3u8
 
 // Classifies failures when parsing or encoding media types or multipart payloads.
 @flat
@@ -41,6 +51,7 @@ pub enum MimeError {
     MalformedMultipart,
     MissingCloseDelimiter,
     TooManyParts,
+    PartTooLarge,
     Io(stream.IoError),
 }
 
@@ -54,6 +65,7 @@ impl traits.Eq for MimeError {
             .MalformedMultipart => match b { .MalformedMultipart => true, _ => false },
             .MissingCloseDelimiter => match b { .MissingCloseDelimiter => true, _ => false },
             .TooManyParts => match b { .TooManyParts => true, _ => false },
+            .PartTooLarge => match b { .PartTooLarge => true, _ => false },
             .Io(ia) => match b { .Io(ib) => stream.IoError.eq(in ia, in ib), _ => false },
         }
     }
@@ -69,8 +81,9 @@ impl traits.Display for MimeError {
             .MalformedMultipart => String.push_str(inout out, "malformed multipart payload"),
             .MissingCloseDelimiter => String.push_str(inout out, "missing closing multipart boundary"),
             .TooManyParts => String.push_str(inout out, "multipart part limit exceeded"),
+            .PartTooLarge => String.push_str(inout out, "multipart part body limit exceeded"),
             .Io(io_e) => {
-                String.push_str(inout out, "multipart I/O error: ")
+                String.push_str(inout out, "multipart I/O error ")
                 stream.IoError.fmt_display(in io_e, inout out)
             }
         }
@@ -87,6 +100,7 @@ impl traits.Debug for MimeError {
             .MalformedMultipart => String.push_str(inout out, "MimeError.MalformedMultipart"),
             .MissingCloseDelimiter => String.push_str(inout out, "MimeError.MissingCloseDelimiter"),
             .TooManyParts => String.push_str(inout out, "MimeError.TooManyParts"),
+            .PartTooLarge => String.push_str(inout out, "MimeError.PartTooLarge"),
             .Io(io_e) => {
                 String.push_str(inout out, "MimeError.Io(")
                 stream.IoError.fmt_debug(in io_e, inout out)
@@ -124,6 +138,42 @@ pub struct MultipartPart {
     content_type: String,
     headers: Vec[MultipartHeader],
     body: Vec[u8],
+}
+
+// Metadata and headers for a single part yielded by streaming MultipartReader.
+pub struct MultipartPartHeader {
+    name: String,
+    has_filename: bool,
+    filename: String,
+    has_content_type: bool,
+    content_type: String,
+    headers: Vec[MultipartHeader],
+}
+
+@flat
+struct MimeReadScratch {
+    bytes: [u8; 4096],
+}
+
+@flat
+struct MimeDrainScratch {
+    bytes: [u8; 512],
+}
+
+// Streaming RFC 7578 multipart/form-data reader over any std/io/stream.Read source.
+pub struct MultipartReader[R] {
+    inner: R,
+    first_delim: String,
+    next_delim: String,
+    buf: Vec[u8],
+    pos: usize,
+    filled: usize,
+    eof: bool,
+    state: u8,
+    parts_seen: usize,
+    max_parts: usize,
+    part_body_read: usize,
+    max_part_body_bytes: usize,
 }
 
 // Streaming RFC 7578 multipart/form-data writer over any std/io/stream.Write sink.
@@ -258,10 +308,11 @@ fn push_quoted_string(inout out: String, val: Str) needs Alloc fails MimeError {
     push_byte_mime(inout out, '"')
 }
 
-fn parse_params_list(s: Str, start: usize) -> Vec[MimeParam] needs Alloc fails MimeError {
+fn parse_params_list_with_quoted(s: Str, start: usize) -> (Vec[MimeParam], Vec[bool]) needs Alloc fails MimeError {
     let n = Slice.len(s)
     var pos = skip_ows(s, start)
     var params = Vec.[MimeParam].new()
+    var quoted_flags = Vec.[bool].new()
 
     loop {
         if pos >= n {
@@ -295,7 +346,9 @@ fn parse_params_list(s: Str, start: usize) -> Vec[MimeParam] needs Alloc fails M
         }
 
         var pval = String.new()
+        var was_quoted = false
         if s[pos] == '"' {
+            was_quoted = true
             pos = pos + 1usize
             var closed = false
             loop {
@@ -347,9 +400,15 @@ fn parse_params_list(s: Str, start: usize) -> Vec[MimeParam] needs Alloc fails M
             name: move pname,
             value: move pval,
         })
+        Vec.push(inout quoted_flags, was_quoted)
         pos = skip_ows(s, pos)
     }
 
+    (move params, move quoted_flags)
+}
+
+fn parse_params_list(s: Str, start: usize) -> Vec[MimeParam] needs Alloc fails MimeError {
+    let (params, _) = parse_params_list_with_quoted(s, start)?
     move params
 }
 
@@ -884,11 +943,13 @@ fn is_delimiter_suffix(data: view [u8], after: usize, eof_as_crlf: bool) -> bool
     let total = Slice.len(data)
     if ((after + 2usize) <= total) and (data[after] == '-') and (data[after + 1usize] == '-') {
         var p = after + 2usize
+        var ows: usize = 0usize
         loop {
-            if (p >= total) or (!is_ows(data[p])) {
+            if (p >= total) or (ows >= MAX_BOUNDARY_OWS) or (!is_ows(data[p])) {
                 break
             }
             p = p + 1usize
+            ows = ows + 1usize
         }
         if p == total {
             return true
@@ -896,11 +957,13 @@ fn is_delimiter_suffix(data: view [u8], after: usize, eof_as_crlf: bool) -> bool
         return ((p + 2usize) <= total) and (data[p] == '\r') and (data[p + 1usize] == '\n')
     }
     var p = after
+    var ows: usize = 0usize
     loop {
-        if (p >= total) or (!is_ows(data[p])) {
+        if (p >= total) or (ows >= MAX_BOUNDARY_OWS) or (!is_ows(data[p])) {
             break
         }
         p = p + 1usize
+        ows = ows + 1usize
     }
     if eof_as_crlf and (p == total) {
         return true
@@ -941,7 +1004,125 @@ fn find_next_boundary(data: view [u8], start: usize, needle: Str, eof_as_crlf: b
     find_next_boundary_limit(data, start, Slice.len(data), needle, eof_as_crlf)
 }
 
-fn parse_content_disposition(val: Str) -> (String, bool, String) needs Alloc fails MimeError {
+fn is_rfc5987_attr_char(b: u8) -> bool {
+    if ((b >= '0') and (b <= '9')) or ((b >= 'A') and (b <= 'Z')) or ((b >= 'a') and (b <= 'z')) {
+        return true
+    }
+    (b == '!') or (b == '#') or (b == '$') or (b == '&') or (b == '+') or
+        (b == '-') or (b == '.') or (b == '^') or (b == '_') or (b == '`') or
+        (b == '|') or (b == '~')
+}
+
+fn is_lang_char(b: u8) -> bool {
+    ((b >= '0') and (b <= '9')) or ((b >= 'A') and (b <= 'Z')) or ((b >= 'a') and (b <= 'z')) or (b == '-')
+}
+
+fn hex_nibble_mime(b: u8) -> u8 fails MimeError {
+    if (b >= '0') and (b <= '9') {
+        return b - '0'
+    }
+    if (b >= 'A') and (b <= 'F') {
+        return (b - 'A') + 10u8
+    }
+    if (b >= 'a') and (b <= 'f') {
+        return (b - 'a') + 10u8
+    }
+    fail MimeError.InvalidParameter
+}
+
+// Decodes an RFC 5987 or RFC 8187 extended parameter value (charset'lang'value) into UTF-8.
+pub fn decode_rfc5987(raw: Str) -> String needs Alloc fails MimeError {
+    let n = Slice.len(raw)
+    var q1 = n
+    for i in 0usize..n {
+        if raw[i] == '\'' {
+            q1 = i
+            break
+        }
+    }
+    if (q1 == 0usize) or (q1 >= n) {
+        fail MimeError.InvalidParameter
+    }
+    var q2 = n
+    for i in (q1 + 1usize)..n {
+        if raw[i] == '\'' {
+            q2 = i
+            break
+        }
+    }
+    if q2 >= n {
+        fail MimeError.InvalidParameter
+    }
+
+    let charset = Slice.sub(raw, 0usize, q1)
+    let lang = Slice.sub(raw, q1 + 1usize, q2)
+    let encoded = Slice.sub(raw, q2 + 1usize, n)
+
+    let is_utf8 = str.eq_ignore_ascii_case(charset, "UTF-8")
+    let is_latin1 = str.eq_ignore_ascii_case(charset, "ISO-8859-1")
+    if (!is_utf8) and (!is_latin1) {
+        fail MimeError.InvalidParameter
+    }
+
+    let lang_len = Slice.len(lang)
+    for i in 0usize..lang_len {
+        if !is_lang_char(lang[i]) {
+            fail MimeError.InvalidParameter
+        }
+    }
+
+    let elen = Slice.len(encoded)
+    var decoded = Vec.[u8].with_capacity(elen)
+    var pos: usize = 0usize
+    loop {
+        if pos >= elen {
+            break
+        }
+        let b = encoded[pos]
+        if b == '%' {
+            if (pos + 2usize) >= elen {
+                fail MimeError.InvalidParameter
+            }
+            let hi = hex_nibble_mime(encoded[pos + 1usize])?
+            let lo = hex_nibble_mime(encoded[pos + 2usize])?
+            let val = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
+            if ((val < 0x20u8) and (val != '\t')) or (val == 0x7Fu8) {
+                fail MimeError.HeaderInjection
+            }
+            Vec.push(inout decoded, val)
+            pos = pos + 3usize
+        } else if is_rfc5987_attr_char(b) {
+            Vec.push(inout decoded, b)
+            pos = pos + 1usize
+        } else {
+            fail MimeError.InvalidParameter
+        }
+    }
+
+    if is_utf8 {
+        if !utf8.is_valid_utf8(Vec.as_slice(decoded)) {
+            fail MimeError.InvalidParameter
+        }
+        return String.from_str(Vec.as_slice(decoded))
+    }
+
+    // Transcode ISO-8859-1 octets directly to UTF-8.
+    let dlen = Vec.len(decoded)
+    var out = Vec.[u8].with_capacity(dlen)
+    for i in 0usize..dlen {
+        let ch = decoded[i]
+        if ch < 0x80u8 {
+            Vec.push(inout out, ch)
+        } else {
+            Vec.push(inout out, 0xC0u8 | (ch >> 6u8))
+            Vec.push(inout out, 0x80u8 | (ch & 0x3Fu8))
+        }
+    }
+    String.from_str(Vec.as_slice(out))
+}
+
+// Parses a multipart Content-Disposition header value, preferring RFC 5987 filename* over filename.
+pub fn parse_content_disposition(val: Str) -> (String, bool, String) needs Alloc fails MimeError {
     let trimmed = trim_ows(val)
     let n = Slice.len(trimmed)
     var pos: usize = 0usize
@@ -958,13 +1139,15 @@ fn parse_content_disposition(val: Str) -> (String, bool, String) needs Alloc fai
     if !str.eq_ignore_ascii_case(disp_type, "form-data") {
         fail MimeError.MalformedMultipart
     }
-    let params = parse_params_list(trimmed, pos) catch |_| {
+    let (params, quoted_flags) = parse_params_list_with_quoted(trimmed, pos) catch |_| {
         fail MimeError.MalformedMultipart
     }
     var has_name = false
     var final_name = String.new()
     var has_fname = false
-    var final_fname = String.new()
+    var ascii_fname = String.new()
+    var has_ext_fname = false
+    var ext_fname = String.new()
     let pcount = Vec.len(params)
     for i in 0usize..pcount {
         let pname = String.as_str(params[i].name)
@@ -983,23 +1166,40 @@ fn parse_content_disposition(val: Str) -> (String, bool, String) needs Alloc fai
                 fail MimeError.MalformedMultipart
             }
             has_fname = true
-            final_fname = String.from_str(String.as_str(params[i].value))
+            ascii_fname = String.from_str(String.as_str(params[i].value))
+        } else if pname == "filename*" {
+            if has_ext_fname or quoted_flags[i] {
+                fail MimeError.MalformedMultipart
+            }
+            let decoded_fn = decode_rfc5987(String.as_str(params[i].value)) catch |e| {
+                match e {
+                    .HeaderInjection => fail MimeError.HeaderInjection,
+                    _ => fail MimeError.MalformedMultipart,
+                }
+            }
+            has_ext_fname = true
+            ext_fname = move decoded_fn
         }
     }
     if !has_name {
         fail MimeError.MalformedMultipart
     }
-    (move final_name, has_fname, move final_fname)
+    if has_ext_fname {
+        return (move final_name, true, move ext_fname)
+    }
+    (move final_name, has_fname, move ascii_fname)
 }
 
 fn consume_close_tail(body: view [u8], pos: usize) fails MimeError {
     let total = Slice.len(body)
     var p = pos
+    var ows: usize = 0usize
     loop {
-        if (p >= total) or (!is_ows(body[p])) {
+        if (p >= total) or (ows >= MAX_BOUNDARY_OWS) or (!is_ows(body[p])) {
             break
         }
         p = p + 1usize
+        ows = ows + 1usize
     }
     if p == total {
         return
@@ -1052,11 +1252,13 @@ pub fn parse_multipart(body: view [u8], boundary: Str, max_parts: usize) -> Vec[
     }
 
     // Consume optional linear whitespace and required CRLF after opening boundary.
+    var open_ows: usize = 0usize
     loop {
-        if (pos >= total) or (!is_ows(body[pos])) {
+        if (pos >= total) or (open_ows >= MAX_BOUNDARY_OWS) or (!is_ows(body[pos])) {
             break
         }
         pos = pos + 1usize
+        open_ows = open_ows + 1usize
     }
     if ((pos + 2usize) > total) or (body[pos] != '\r') or (body[pos + 1usize] != '\n') {
         fail MimeError.MalformedMultipart
@@ -1169,16 +1371,535 @@ pub fn parse_multipart(body: view [u8], boundary: Str, max_parts: usize) -> Vec[
             consume_close_tail(body, pos + 2usize)?
             return move parts
         }
+        var next_ows: usize = 0usize
         loop {
-            if (pos >= total) or (!is_ows(body[pos])) {
+            if (pos >= total) or (next_ows >= MAX_BOUNDARY_OWS) or (!is_ows(body[pos])) {
                 break
             }
             pos = pos + 1usize
+            next_ows = next_ows + 1usize
         }
         if ((pos + 2usize) > total) or (body[pos] != '\r') or (body[pos + 1usize] != '\n') {
             fail MimeError.MalformedMultipart
         }
         pos = pos + 2usize
+    }
+}
+
+// ---- Streaming MultipartReader[R] ----
+
+impl MultipartPartHeader {
+    // Returns the part filename if present in Content-Disposition.
+    pub fn filename_str(in self: Self) -> Option[Str] {
+        if self.has_filename {
+            Option.[Str].Some(String.as_str(self.filename))
+        } else {
+            Option.[Str].None
+        }
+    }
+
+    // Returns the part Content-Type header value if present.
+    pub fn content_type_str(in self: Self) -> Option[Str] {
+        if self.has_content_type {
+            Option.[Str].Some(String.as_str(self.content_type))
+        } else {
+            Option.[Str].None
+        }
+    }
+
+    // Returns the first header value matching name using ASCII case-insensitive comparison.
+    pub fn header(in self: Self, name: Str) -> Option[Str] {
+        let n = Vec.len(self.headers)
+        for i in 0usize..n {
+            if str.eq_ignore_ascii_case(String.as_str(self.headers[i].name), name) {
+                return Option.[Str].Some(String.as_str(self.headers[i].value))
+            }
+        }
+        Option.[Str].None
+    }
+}
+
+fn mr_compact[R: stream.Read](inout self: MultipartReader[R]) {
+    if self.pos == 0usize {
+        return
+    }
+    let rem = self.filled - self.pos
+    for i in 0usize..rem {
+        self.buf[i] = self.buf[self.pos + i]
+    }
+    self.pos = 0usize
+    self.filled = rem
+}
+
+fn mr_ensure_bytes[R: stream.Read](inout self: MultipartReader[R], want: usize) -> bool fails MimeError {
+    let target = if want > MR_BUF_CAP { MR_BUF_CAP } else { want }
+    loop {
+        if (self.filled - self.pos) >= target {
+            return true
+        }
+        if self.eof {
+            return (self.filled - self.pos) >= target
+        }
+        if self.pos > 0usize {
+            mr_compact(inout self)
+        }
+        let space = MR_BUF_CAP - self.filled
+        if space == 0usize {
+            return (self.filled - self.pos) >= target
+        }
+        var scratch = MimeReadScratch.{ ..zeroed }
+        let req = if space < 4096usize { space } else { 4096usize }
+        let got = {
+            var sdst = Slice.sub(Slice.as_mut(inout scratch.bytes), 0usize, req)
+            R.read(inout self.inner, inout sdst) catch |e| {
+                fail MimeError.Io(e)
+            }
+        }
+        if got == 0usize {
+            self.eof = true
+            return (self.filled - self.pos) >= target
+        }
+        for i in 0usize..got {
+            self.buf[self.filled + i] = scratch.bytes[i]
+        }
+        self.filled = self.filled + got
+    }
+}
+
+fn mr_find_subslice(hay: view [u8], start: usize, end: usize, needle: Str) -> Option[usize] {
+    let nlen = Slice.len(needle)
+    if (nlen == 0usize) or (start > end) or (nlen > (end - start)) {
+        return Option.[usize].None
+    }
+    let last = end - nlen
+    var p = start
+    loop {
+        if p > last {
+            break
+        }
+        if Slice.sub(hay, p, p + nlen) == needle {
+            return Option.[usize].Some(p)
+        }
+        p = p + 1usize
+    }
+    Option.[usize].None
+}
+
+// Inspects delimiter suffix starting at buf[after..filled].
+// Returns (kind, consume_end) where kind is 0=not delimiter, 1=next part, 2=close delimiter.
+fn mr_inspect_delim_suffix(buf: view [u8], after: usize, filled: usize, at_eof: bool) -> (u8, usize) {
+    if ((after + 2usize) <= filled) and (buf[after] == '-') and (buf[after + 1usize] == '-') {
+        var p = after + 2usize
+        var ows: usize = 0usize
+        loop {
+            if (p >= filled) or (ows >= MAX_BOUNDARY_OWS) or (!is_ows(buf[p])) {
+                break
+            }
+            p = p + 1usize
+            ows = ows + 1usize
+        }
+        if (p == filled) and at_eof {
+            return (2u8, p)
+        }
+        if ((p + 2usize) <= filled) and (buf[p] == '\r') and (buf[p + 1usize] == '\n') {
+            return (2u8, p + 2usize)
+        }
+        return (0u8, after)
+    }
+
+    var p = after
+    var ows: usize = 0usize
+    loop {
+        if (p >= filled) or (ows >= MAX_BOUNDARY_OWS) or (!is_ows(buf[p])) {
+            break
+        }
+        p = p + 1usize
+        ows = ows + 1usize
+    }
+    if ((p + 2usize) <= filled) and (buf[p] == '\r') and (buf[p + 1usize] == '\n') {
+        return (1u8, p + 2usize)
+    }
+    (0u8, after)
+}
+
+fn mr_consume_preamble[R: stream.Read](inout self: MultipartReader[R]) fails MimeError {
+    let first_len = String.len(self.first_delim)
+    let next_len = String.len(self.next_delim)
+    let need_first = first_len + MAX_BOUNDARY_OWS + 4usize
+    let _ = mr_ensure_bytes(inout self, need_first)?
+
+    // Check for opening "--boundary" right at offset 0.
+    if (self.filled - self.pos) >= first_len {
+        let bv = Vec.as_slice(self.buf)
+        if Slice.sub(bv, self.pos, self.pos + first_len) == String.as_str(self.first_delim) {
+            let (kind, end_pos) = mr_inspect_delim_suffix(bv, self.pos + first_len, self.filled, self.eof)
+            if kind == 2u8 {
+                self.pos = end_pos
+                self.state = MR_STATE_DONE
+                return
+            }
+            if kind == 1u8 {
+                self.pos = end_pos
+                self.state = MR_STATE_PART_HEADERS
+                return
+            }
+        }
+    }
+
+    // Otherwise scan preamble up to MAX_PREAMBLE_BYTES for "\r\n--boundary".
+    var skipped: usize = 0usize
+    loop {
+        let need = next_len + MAX_BOUNDARY_OWS + 4usize
+        let _ = mr_ensure_bytes(inout self, need)?
+        let avail = self.filled - self.pos
+        if avail < next_len {
+            fail MimeError.MalformedMultipart
+        }
+        let found_opt = mr_find_subslice(Vec.as_slice(self.buf), self.pos, self.filled, String.as_str(self.next_delim))
+        var found_idx: usize = 0usize
+        var has_found = false
+        match found_opt {
+            .Some(idx) => {
+                found_idx = idx
+                has_found = true
+            }
+            .None => {},
+        }
+        if has_found {
+            let dist = found_idx - self.pos
+            if (skipped + dist) > MAX_PREAMBLE_BYTES {
+                fail MimeError.MalformedMultipart
+            }
+            self.pos = found_idx
+            skipped = skipped + dist
+            let _ = mr_ensure_bytes(inout self, next_len + MAX_BOUNDARY_OWS + 4usize)?
+            let bv = Vec.as_slice(self.buf)
+            let (kind, end_pos) = mr_inspect_delim_suffix(bv, self.pos + next_len, self.filled, self.eof)
+            if kind == 2u8 {
+                self.pos = end_pos
+                self.state = MR_STATE_DONE
+                return
+            }
+            if kind == 1u8 {
+                self.pos = end_pos
+                self.state = MR_STATE_PART_HEADERS
+                return
+            }
+            // False prefix match in preamble, advance by 1 byte.
+            self.pos = self.pos + 1usize
+            skipped = skipped + 1usize
+            if skipped > MAX_PREAMBLE_BYTES {
+                fail MimeError.MalformedMultipart
+            }
+            continue
+        }
+        if self.eof {
+            fail MimeError.MalformedMultipart
+        }
+        let drop = avail - (next_len - 1usize)
+        self.pos = self.pos + drop
+        skipped = skipped + drop
+        if skipped > MAX_PREAMBLE_BYTES {
+            fail MimeError.MalformedMultipart
+        }
+    }
+}
+
+fn mr_read_header_line[R: stream.Read](
+    inout self: MultipartReader[R],
+    inout header_bytes: usize,
+) -> Vec[u8] needs Alloc fails MimeError {
+    var line = Vec.[u8].new()
+    loop {
+        if self.pos >= self.filled {
+            if !mr_ensure_bytes(inout self, 1usize)? {
+                fail MimeError.MalformedMultipart
+            }
+        }
+        let b = self.buf[self.pos]
+        self.pos = self.pos + 1usize
+        header_bytes = header_bytes + 1usize
+        if header_bytes > MAX_PART_HEADER_BYTES {
+            fail MimeError.MalformedMultipart
+        }
+        if b == '\r' {
+            if self.pos >= self.filled {
+                if !mr_ensure_bytes(inout self, 1usize)? {
+                    fail MimeError.MalformedMultipart
+                }
+            }
+            let nb = self.buf[self.pos]
+            if nb == '\n' {
+                self.pos = self.pos + 1usize
+                header_bytes = header_bytes + 1usize
+                if header_bytes > MAX_PART_HEADER_BYTES {
+                    fail MimeError.MalformedMultipart
+                }
+                return move line
+            }
+            fail MimeError.HeaderInjection
+        }
+        if (b == '\n') or (b == 0u8) {
+            fail MimeError.HeaderInjection
+        }
+        Vec.push(inout line, b)
+    }
+}
+
+impl[R: stream.Read] MultipartReader[R] {
+    // Creates a streaming multipart/form-data reader with default limits.
+    pub fn new(move inner: R, boundary: Str) -> Self needs Alloc fails MimeError {
+        Self.with_limits(move inner, boundary, DEFAULT_MAX_PARTS, DEFAULT_MAX_PART_BODY)?
+    }
+
+    // Creates a streaming multipart/form-data reader with explicit part count and body byte caps.
+    pub fn with_limits(
+        move inner: R,
+        boundary: Str,
+        max_parts: usize,
+        max_part_body_bytes: usize,
+    ) -> Self needs Alloc fails MimeError {
+        if !is_valid_boundary(boundary) {
+            fail MimeError.InvalidBoundary
+        }
+        let blen = Slice.len(boundary)
+        var first_delim = String.with_capacity(2usize + blen)
+        String.push_str(inout first_delim, "--")
+        String.push_str(inout first_delim, boundary)
+
+        var next_delim = String.with_capacity(4usize + blen)
+        String.push_str(inout next_delim, "\r\n--")
+        String.push_str(inout next_delim, boundary)
+
+        var buf = Vec.[u8].with_capacity(MR_BUF_CAP)
+        Vec.resize(inout buf, MR_BUF_CAP, 0u8)
+        Self.{
+            inner: move inner,
+            first_delim: move first_delim,
+            next_delim: move next_delim,
+            buf: move buf,
+            pos: 0usize,
+            filled: 0usize,
+            eof: false,
+            state: MR_STATE_PREAMBLE,
+            parts_seen: 0usize,
+            max_parts: max_parts,
+            part_body_read: 0usize,
+            max_part_body_bytes: max_part_body_bytes,
+        }
+    }
+
+    // Reads streaming body bytes for the active part, returning 0 at the end of the part.
+    pub fn read_part_body(inout self: Self, inout dst: view mut [u8]) -> usize fails MimeError {
+        let dcap = Slice.len(dst)
+        if (dcap == 0usize) or (self.state != MR_STATE_PART_BODY) {
+            return 0usize
+        }
+        let next_len = String.len(self.next_delim)
+
+        loop {
+            let avail = self.filled - self.pos
+            if avail < next_len {
+                let _ = mr_ensure_bytes(inout self, next_len + MAX_BOUNDARY_OWS + 4usize)?
+            }
+            let cur_avail = self.filled - self.pos
+            if cur_avail == 0usize {
+                fail MimeError.MissingCloseDelimiter
+            }
+
+            let found_opt = mr_find_subslice(
+                Vec.as_slice(self.buf),
+                self.pos,
+                self.filled,
+                String.as_str(self.next_delim),
+            )
+            var found_idx: usize = 0usize
+            var has_found = false
+            match found_opt {
+                .Some(idx) => {
+                    found_idx = idx
+                    has_found = true
+                }
+                .None => {},
+            }
+
+            if !has_found {
+                if self.eof {
+                    fail MimeError.MissingCloseDelimiter
+                }
+                if cur_avail < next_len {
+                    fail MimeError.MissingCloseDelimiter
+                }
+                let safe = cur_avail - (next_len - 1usize)
+                let take = if safe < dcap { safe } else { dcap }
+                if take > (self.max_part_body_bytes - self.part_body_read) {
+                    fail MimeError.PartTooLarge
+                }
+                let base = self.pos
+                for i in 0usize..take {
+                    dst[i] = self.buf[base + i]
+                }
+                self.pos = base + take
+                self.part_body_read = self.part_body_read + take
+                return take
+            }
+
+            if found_idx > self.pos {
+                let before = found_idx - self.pos
+                let take = if before < dcap { before } else { dcap }
+                if take > (self.max_part_body_bytes - self.part_body_read) {
+                    fail MimeError.PartTooLarge
+                }
+                let base = self.pos
+                for i in 0usize..take {
+                    dst[i] = self.buf[base + i]
+                }
+                self.pos = base + take
+                self.part_body_read = self.part_body_read + take
+                return take
+            }
+
+            // Potential boundary starts exactly at self.pos.
+            let _ = mr_ensure_bytes(inout self, next_len + MAX_BOUNDARY_OWS + 4usize)?
+            let bv = Vec.as_slice(self.buf)
+            let (kind, end_pos) = mr_inspect_delim_suffix(bv, self.pos + next_len, self.filled, self.eof)
+            if kind == 2u8 {
+                self.pos = end_pos
+                self.state = MR_STATE_DONE
+                return 0usize
+            }
+            if kind == 1u8 {
+                self.pos = end_pos
+                self.state = MR_STATE_PART_HEADERS
+                return 0usize
+            }
+
+            // False boundary prefix inside body data, emit one byte and resume scanning.
+            if self.part_body_read >= self.max_part_body_bytes {
+                fail MimeError.PartTooLarge
+            }
+            dst[0usize] = self.buf[self.pos]
+            self.pos = self.pos + 1usize
+            self.part_body_read = self.part_body_read + 1usize
+            return 1usize
+        }
+    }
+
+    // Advances to the next multipart part, draining any unread bytes of the previous part.
+    pub fn next_part(inout self: Self) -> Option[MultipartPartHeader] needs Alloc fails MimeError {
+        if self.state == MR_STATE_PREAMBLE {
+            mr_consume_preamble(inout self)?
+        }
+        if self.state == MR_STATE_PART_BODY {
+            var drain = MimeDrainScratch.{ ..zeroed }
+            loop {
+                var dm = Slice.as_mut(inout drain.bytes)
+                let n = Self.read_part_body(inout self, inout dm)?
+                if n == 0usize {
+                    break
+                }
+            }
+        }
+        if self.state == MR_STATE_DONE {
+            return Option.[MultipartPartHeader].None
+        }
+        if self.parts_seen >= self.max_parts {
+            fail MimeError.TooManyParts
+        }
+
+        var headers = Vec.[MultipartHeader].new()
+        var header_bytes: usize = 0usize
+        var has_disp = false
+        var part_name = String.new()
+        var part_has_filename = false
+        var part_filename = String.new()
+        var part_has_ct = false
+        var part_ct = String.new()
+
+        loop {
+            let line_vec = mr_read_header_line(inout self, inout header_bytes)?
+            let line = Vec.as_slice(line_vec)
+            let llen = Slice.len(line)
+            if llen == 0usize {
+                break
+            }
+            if Vec.len(headers) >= MAX_PART_HEADERS {
+                fail MimeError.MalformedMultipart
+            }
+            var colon = llen
+            for i in 0usize..llen {
+                if line[i] == ':' {
+                    colon = i
+                    break
+                }
+            }
+            if colon == llen {
+                fail MimeError.MalformedMultipart
+            }
+            let hname = Slice.sub(line, 0usize, colon)
+            let hval = trim_ows(Slice.sub(line, colon + 1usize, llen))
+            validate_header_name(hname)?
+            validate_header_value(hval)?
+
+            if str.eq_ignore_ascii_case(hname, "Content-Disposition") {
+                if has_disp {
+                    fail MimeError.MalformedMultipart
+                }
+                let (nm, has_fnm, fnm) = parse_content_disposition(hval)?
+                part_name = move nm
+                part_has_filename = has_fnm
+                part_filename = move fnm
+                has_disp = true
+            } else if str.eq_ignore_ascii_case(hname, "Content-Type") {
+                if part_has_ct {
+                    fail MimeError.MalformedMultipart
+                }
+                let _ = MediaType.parse(hval) catch |_| {
+                    fail MimeError.MalformedMultipart
+                }
+                part_has_ct = true
+                part_ct = String.from_str(hval)
+            }
+
+            Vec.push(inout headers, MultipartHeader.{
+                name: String.from_str(hname),
+                value: String.from_str(hval),
+            })
+        }
+
+        if !has_disp {
+            fail MimeError.MalformedMultipart
+        }
+
+        self.parts_seen = self.parts_seen + 1usize
+        self.part_body_read = 0usize
+        self.state = MR_STATE_PART_BODY
+        Option.[MultipartPartHeader].Some(MultipartPartHeader.{
+            name: move part_name,
+            has_filename: part_has_filename,
+            filename: move part_filename,
+            has_content_type: part_has_ct,
+            content_type: move part_ct,
+            headers: move headers,
+        })
+    }
+
+    // Consumes the reader and returns the underlying stream.
+    pub fn into_inner(move self: Self) -> R {
+        let Self { inner, .. } = move self
+        move inner
+    }
+}
+
+impl[R: stream.Read] stream.Read for MultipartReader[R] {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        MultipartReader.[R].read_part_body(inout self, inout dst) catch |e| {
+            match e {
+                .Io(io_e) => fail io_e,
+                .MissingCloseDelimiter => fail stream.IoError.UnexpectedEof,
+                _ => fail stream.IoError.InvalidData,
+            }
+        }
     }
 }
 
@@ -1237,6 +1958,50 @@ fn verify_mime_allocs() needs Alloc {
     assert(Vec.len(parts) == 2usize)
     assert((String.as_str(parts[0usize].name) == "user") and (Vec.as_slice(parts[0usize].body) == "alice"))
     assert((String.as_str(parts[1usize].name) == "blob") and (Vec.len(parts[1usize].body) == 4usize))
+
+    // Exercise streaming MultipartReader and RFC 5987 decoding under TestingAllocator.
+    let ext_decoded = decode_rfc5987("UTF-8'en'hello%20world.txt") catch |_| String.new()
+    assert(String.as_str(ext_decoded) == "hello world.txt")
+    var mr_a = MultipartReader.[stream.Cursor].new(
+        stream.Cursor.from_bytes(stream.Cursor.as_slice(in cur)),
+        "bound-alloc-1",
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    let p0_opt = MultipartReader.[stream.Cursor].next_part(inout mr_a) catch |_| {
+        assert(false)
+        Option.[MultipartPartHeader].None
+    }
+    match p0_opt {
+        .Some(p0) => {
+            assert(String.as_str(p0.name) == "user")
+            var b0 = Vec.[u8].new()
+            let _ = (stream.read_to_end(inout mr_a, inout b0) catch |_| {
+                assert(false)
+                0usize
+            })
+            assert(Vec.as_slice(b0) == "alice")
+        }
+        .None => assert(false),
+    }
+    // Skip unread body of second part by calling next_part directly.
+    let p1_opt = MultipartReader.[stream.Cursor].next_part(inout mr_a) catch |_| {
+        assert(false)
+        Option.[MultipartPartHeader].None
+    }
+    match p1_opt {
+        .Some(p1) => assert(String.as_str(p1.name) == "blob"),
+        .None => assert(false),
+    }
+    let p2_opt = MultipartReader.[stream.Cursor].next_part(inout mr_a) catch |_| {
+        assert(false)
+        Option.[MultipartPartHeader].None
+    }
+    match p2_opt {
+        .Some(_) => assert(false),
+        .None => {},
+    }
 
     // Exercise error-path unwinds under TestingAllocator.
     let _ = MediaType.parse("text/plain; bad=\"unclosed") catch |_| {
@@ -1612,6 +2377,118 @@ test "mime media type parsing formatting extension lookup and multipart form dat
         saw_io_err = MimeError.eq(in e, in MimeError.Io(stream.IoError.BrokenPipe))
     }
     assert(saw_io_err)
+
+    // RFC 5987 / RFC 8187 filename* decoding (UTF-8, language tag, ISO-8859-1, RFC 6266 precedence).
+    let ext_mp: Str = "--b\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"fallback.txt\"; filename*=UTF-8''%E2%9C%93%20report.pdf\r\n\r\npdfbytes\r\n--b\r\nContent-Disposition: form-data; name=\"latin\"; filename*=iso-8859-1'en'%A3%20rates.txt; filename=\"ascii.txt\"\r\n\r\nrates\r\n--b--\r\n"
+    let ext_parts = parse_multipart(ext_mp, "b", 8usize) catch |_| {
+        assert(false)
+        Vec.[MultipartPart].new()
+    }
+    assert(Vec.len(ext_parts) == 2usize)
+    let want_check_fn: [u8; 14] = [0xE2u8, 0x9Cu8, 0x93u8, ' ', 'r', 'e', 'p', 'o', 'r', 't', '.', 'p', 'd', 'f']
+    match MultipartPart.filename_str(in ext_parts[0usize]) {
+        .Some(fnm) => assert(fnm == Slice.as_view(want_check_fn)),
+        .None => assert(false),
+    }
+    let want_pound_fn: [u8; 12] = [0xC2u8, 0xA3u8, ' ', 'r', 'a', 't', 'e', 's', '.', 't', 'x', 't']
+    match MultipartPart.filename_str(in ext_parts[1usize]) {
+        .Some(fnm) => assert(fnm == Slice.as_view(want_pound_fn)),
+        .None => assert(false),
+    }
+
+    // Invalid RFC 5987 filename* (invalid UTF-8, quoted ext-value, and CTL header injection) fails cleanly.
+    let bad_ext_mp: Str = "--b\r\nContent-Disposition: form-data; name=\"x\"; filename*=UTF-8''%FF%FE\r\n\r\na\r\n--b--\r\n"
+    var saw_bad_ext = false
+    let _ = parse_multipart(bad_ext_mp, "b", 8usize) catch |e| {
+        saw_bad_ext = MimeError.eq(in e, in MimeError.MalformedMultipart)
+        Vec.[MultipartPart].new()
+    }
+    assert(saw_bad_ext)
+
+    let quoted_ext_mp: Str = "--b\r\nContent-Disposition: form-data; name=\"x\"; filename*=\"UTF-8''foo.txt\"\r\n\r\na\r\n--b--\r\n"
+    var saw_quoted_ext = false
+    let _ = parse_multipart(quoted_ext_mp, "b", 8usize) catch |e| {
+        saw_quoted_ext = MimeError.eq(in e, in MimeError.MalformedMultipart)
+        Vec.[MultipartPart].new()
+    }
+    assert(saw_quoted_ext)
+
+    let ctl_ext_mp: Str = "--b\r\nContent-Disposition: form-data; name=\"x\"; filename*=UTF-8''bad%01file.txt\r\n\r\na\r\n--b--\r\n"
+    var saw_ctl_ext = false
+    let _ = parse_multipart(ctl_ext_mp, "b", 8usize) catch |e| {
+        saw_ctl_ext = MimeError.eq(in e, in MimeError.HeaderInjection)
+        Vec.[MultipartPart].new()
+    }
+    assert(saw_ctl_ext)
+
+    let del_ext_mp: Str = "--b\r\nContent-Disposition: form-data; name=\"x\"; filename*=UTF-8''bad%7Ffile.txt\r\n\r\na\r\n--b--\r\n"
+    var saw_del_ext = false
+    let _ = parse_multipart(del_ext_mp, "b", 8usize) catch |e| {
+        saw_del_ext = MimeError.eq(in e, in MimeError.HeaderInjection)
+        Vec.[MultipartPart].new()
+    }
+    assert(saw_del_ext)
+
+    // Streaming MultipartReader round-trip over tricky wire payload and RFC 5987 parts.
+    var mr = MultipartReader.[stream.Cursor].new(stream.Cursor.from_bytes(wire), "stria-bound") catch |_| {
+        assert(false)
+        return
+    }
+    var p_idx: usize = 0usize
+    loop {
+        let ph_opt = MultipartReader.[stream.Cursor].next_part(inout mr) catch |_| {
+            assert(false)
+            Option.[MultipartPartHeader].None
+        }
+        match ph_opt {
+            .Some(ph) => {
+                var body_buf = Vec.[u8].new()
+                let _ = (stream.read_to_end(inout mr, inout body_buf) catch |_| {
+                    assert(false)
+                    0usize
+                })
+                if p_idx == 0usize {
+                    assert(String.as_str(ph.name) == "greeting")
+                    assert(Vec.as_slice(body_buf) == "hello\r\nworld")
+                } else if p_idx == 1usize {
+                    assert(String.as_str(ph.name) == "upload")
+                    match MultipartPartHeader.filename_str(in ph) {
+                        .Some(fnm) => assert(fnm == "report \"final\".bin"),
+                        .None => assert(false),
+                    }
+                    assert(Vec.as_slice(body_buf) == Vec.as_slice(tricky_payload))
+                }
+                p_idx = p_idx + 1usize
+            }
+            .None => { break }
+        }
+    }
+    assert(p_idx == 2usize)
+
+    // Streaming MultipartReader enforces part body size cap.
+    var mr_cap = MultipartReader.[stream.Cursor].with_limits(
+        stream.Cursor.from_bytes(wire),
+        "stria-bound",
+        8usize,
+        5usize,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    let _ = MultipartReader.[stream.Cursor].next_part(inout mr_cap) catch |_| {
+        assert(false)
+        Option.[MultipartPartHeader].None
+    }
+    var cap_buf: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var saw_body_cap = false
+    {
+        var cm = Slice.as_mut(inout cap_buf)
+        let _ = MultipartReader.[stream.Cursor].read_part_body(inout mr_cap, inout cm) catch |e| {
+            saw_body_cap = MimeError.eq(in e, in MimeError.PartTooLarge)
+            0usize
+        }
+    }
+    assert(saw_body_cap)
 }
 
 test "mime media type and multipart codec have zero leaks" {

@@ -1,0 +1,2520 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/compress/lz4
+
+// Portable LZ4 block format and LZ4 Frame Format v1.6.4 codec.
+
+import std/encoding/bin as bin
+import std/hash/xxhash as xxhash
+import std/io/stream as stream
+import std/mem as mem
+import std/traits as traits
+
+pub const DEFAULT_MAX_OUTPUT: usize = 67108864usize
+pub const LZ4_FRAME_MAGIC: u32 = 0x184D2204u32
+pub const LZ4_SKIPPABLE_MAGIC_BASE: u32 = 0x184D2A50u32
+pub const LZ4_SKIPPABLE_MAGIC_LAST: u32 = 0x184D2A5Fu32
+pub const MAX_LZ4_DICT_SIZE: usize = 65536usize
+
+const MAX_USIZE: usize = ~0usize
+const LZ4_MIN_MATCH: usize = 4usize
+const LZ4_LAST_LITERALS: usize = 5usize
+const LZ4_MF_LIMIT: usize = 12usize
+const LZ4_MAX_DISTANCE: usize = 65535usize
+const LZ4_FAST_HASH_BITS: u32 = 12u32
+const LZ4_FAST_HASH_SIZE: usize = 4096usize
+const LZ4_HC_HASH_BITS: u32 = 14u32
+const LZ4_HC_HASH_SIZE: usize = 16384usize
+const LZ4_HC_CHAIN_SIZE: usize = 65536usize
+const LZ4_HC_CHAIN_MASK: usize = 65535usize
+const LZ4_HASH_PRIME: u32 = 2654435761u32
+const LZ4_STREAM_IN_CAP: usize = 4096usize
+const LZ4_WIN_MASK: usize = 65535usize
+
+const DEC_STATE_FRAME_FIRST: u8 = 0u8
+const DEC_STATE_FRAME_NEXT: u8 = 1u8
+const DEC_STATE_BLOCK_HEADER: u8 = 2u8
+const DEC_STATE_BLOCK_UNCOMP: u8 = 3u8
+const DEC_STATE_BLK_TOKEN: u8 = 4u8
+const DEC_STATE_BLK_LIT_EXT: u8 = 5u8
+const DEC_STATE_BLK_LIT_COPY: u8 = 6u8
+const DEC_STATE_BLK_OFFSET: u8 = 7u8
+const DEC_STATE_BLK_MATCH_EXT: u8 = 8u8
+const DEC_STATE_BLK_MATCH_COPY: u8 = 9u8
+const DEC_STATE_DONE: u8 = 10u8
+
+// Error returned when encoding or decoding LZ4 blocks and frames.
+@flat
+pub enum Lz4Error {
+    InvalidLevel,
+    OutputTooSmall,
+    OutputLimitExceeded,
+    UnexpectedEof,
+    MalformedBlock,
+    InvalidOffset,
+    InvalidFrameMagic,
+    InvalidFrameHeader,
+    HeaderChecksumMismatch,
+    BlockChecksumMismatch,
+    ContentChecksumMismatch,
+    ContentSizeMismatch,
+    UnsupportedVersion,
+    InvalidSkippableId,
+    BlockTooLarge,
+    Io(stream.IoError),
+}
+
+impl traits.Eq for Lz4Error {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .InvalidLevel => match b { .InvalidLevel => true, _ => false },
+            .OutputTooSmall => match b { .OutputTooSmall => true, _ => false },
+            .OutputLimitExceeded => match b { .OutputLimitExceeded => true, _ => false },
+            .UnexpectedEof => match b { .UnexpectedEof => true, _ => false },
+            .MalformedBlock => match b { .MalformedBlock => true, _ => false },
+            .InvalidOffset => match b { .InvalidOffset => true, _ => false },
+            .InvalidFrameMagic => match b { .InvalidFrameMagic => true, _ => false },
+            .InvalidFrameHeader => match b { .InvalidFrameHeader => true, _ => false },
+            .HeaderChecksumMismatch => match b { .HeaderChecksumMismatch => true, _ => false },
+            .BlockChecksumMismatch => match b { .BlockChecksumMismatch => true, _ => false },
+            .ContentChecksumMismatch => match b { .ContentChecksumMismatch => true, _ => false },
+            .ContentSizeMismatch => match b { .ContentSizeMismatch => true, _ => false },
+            .UnsupportedVersion => match b { .UnsupportedVersion => true, _ => false },
+            .InvalidSkippableId => match b { .InvalidSkippableId => true, _ => false },
+            .BlockTooLarge => match b { .BlockTooLarge => true, _ => false },
+            .Io(ia) => match b { .Io(ib) => stream.IoError.eq(in ia, in ib), _ => false },
+        }
+    }
+}
+
+impl traits.Display for Lz4Error {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .InvalidLevel => String.push_str(inout out, "invalid LZ4 compression level"),
+            .OutputTooSmall => String.push_str(inout out, "LZ4 output buffer is too small"),
+            .OutputLimitExceeded => String.push_str(inout out, "LZ4 output size limit exceeded"),
+            .UnexpectedEof => String.push_str(inout out, "unexpected end of LZ4 input"),
+            .MalformedBlock => String.push_str(inout out, "malformed LZ4 block"),
+            .InvalidOffset => String.push_str(inout out, "invalid LZ4 match offset"),
+            .InvalidFrameMagic => String.push_str(inout out, "invalid LZ4 frame magic"),
+            .InvalidFrameHeader => String.push_str(inout out, "invalid LZ4 frame header"),
+            .HeaderChecksumMismatch => String.push_str(inout out, "LZ4 frame header checksum mismatch"),
+            .BlockChecksumMismatch => String.push_str(inout out, "LZ4 block checksum mismatch"),
+            .ContentChecksumMismatch => String.push_str(inout out, "LZ4 content checksum mismatch"),
+            .ContentSizeMismatch => String.push_str(inout out, "LZ4 content size mismatch"),
+            .UnsupportedVersion => String.push_str(inout out, "unsupported LZ4 frame version"),
+            .InvalidSkippableId => String.push_str(inout out, "invalid LZ4 skippable frame identifier"),
+            .BlockTooLarge => String.push_str(inout out, "LZ4 block exceeds maximum block size"),
+            .Io(io_e) => {
+                String.push_str(inout out, "LZ4 I/O error ")
+                stream.IoError.fmt_display(in io_e, inout out)
+            }
+        }
+    }
+}
+
+impl traits.Debug for Lz4Error {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .InvalidLevel => String.push_str(inout out, "Lz4Error.InvalidLevel"),
+            .OutputTooSmall => String.push_str(inout out, "Lz4Error.OutputTooSmall"),
+            .OutputLimitExceeded => String.push_str(inout out, "Lz4Error.OutputLimitExceeded"),
+            .UnexpectedEof => String.push_str(inout out, "Lz4Error.UnexpectedEof"),
+            .MalformedBlock => String.push_str(inout out, "Lz4Error.MalformedBlock"),
+            .InvalidOffset => String.push_str(inout out, "Lz4Error.InvalidOffset"),
+            .InvalidFrameMagic => String.push_str(inout out, "Lz4Error.InvalidFrameMagic"),
+            .InvalidFrameHeader => String.push_str(inout out, "Lz4Error.InvalidFrameHeader"),
+            .HeaderChecksumMismatch => String.push_str(inout out, "Lz4Error.HeaderChecksumMismatch"),
+            .BlockChecksumMismatch => String.push_str(inout out, "Lz4Error.BlockChecksumMismatch"),
+            .ContentChecksumMismatch => String.push_str(inout out, "Lz4Error.ContentChecksumMismatch"),
+            .ContentSizeMismatch => String.push_str(inout out, "Lz4Error.ContentSizeMismatch"),
+            .UnsupportedVersion => String.push_str(inout out, "Lz4Error.UnsupportedVersion"),
+            .InvalidSkippableId => String.push_str(inout out, "Lz4Error.InvalidSkippableId"),
+            .BlockTooLarge => String.push_str(inout out, "Lz4Error.BlockTooLarge"),
+            .Io(io_e) => {
+                String.push_str(inout out, "Lz4Error.Io(")
+                stream.IoError.fmt_debug(in io_e, inout out)
+                String.push_str(inout out, ")")
+            }
+        }
+    }
+}
+
+// Maximum uncompressed block size allowed inside an LZ4 frame.
+@flat
+pub enum Lz4BlockSize {
+    Max64KB,
+    Max256KB,
+    Max1MB,
+    Max4MB,
+}
+
+impl Lz4BlockSize {
+    // Returns the LZ4 Frame BD block size code in 4..=7.
+    pub fn block_id(b: Self) -> u8 {
+        match b {
+            .Max64KB => 4u8,
+            .Max256KB => 5u8,
+            .Max1MB => 6u8,
+            .Max4MB => 7u8,
+        }
+    }
+
+    // Returns the maximum uncompressed block size in bytes.
+    pub fn max_bytes(b: Self) -> usize {
+        match b {
+            .Max64KB => 65536usize,
+            .Max256KB => 262144usize,
+            .Max1MB => 1048576usize,
+            .Max4MB => 4194304usize,
+        }
+    }
+
+    // Converts an LZ4 Frame BD block size code into an Lz4BlockSize.
+    pub fn from_block_id(id: u8) -> Option[Self] {
+        if id == 4u8 {
+            return Option.[Self].Some(Self.Max64KB)
+        }
+        if id == 5u8 {
+            return Option.[Self].Some(Self.Max256KB)
+        }
+        if id == 6u8 {
+            return Option.[Self].Some(Self.Max1MB)
+        }
+        if id == 7u8 {
+            return Option.[Self].Some(Self.Max4MB)
+        }
+        Option.[Self].None
+    }
+}
+
+impl traits.Eq for Lz4BlockSize {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        Lz4BlockSize.block_id(a) == Lz4BlockSize.block_id(b)
+    }
+}
+
+// Configuration options for LZ4 Frame Format v1.6.4 encoding.
+@flat
+pub struct Lz4FrameOptions {
+    level: u8,
+    block_max_size: Lz4BlockSize,
+    block_independence: bool,
+    block_checksum: bool,
+    content_checksum: bool,
+    content_size: Option[u64],
+    dict_id: Option[u32],
+}
+
+impl Lz4FrameOptions {
+    // Returns default LZ4 frame options with level 1, 4 MiB independent blocks, and content checksum.
+    pub fn new() -> Self {
+        Self.{
+            level: 1u8,
+            block_max_size: Lz4BlockSize.Max4MB,
+            block_independence: true,
+            block_checksum: false,
+            content_checksum: true,
+            content_size: Option.[u64].None,
+            dict_id: Option.[u32].None,
+        }
+    }
+}
+
+impl traits.Default for Lz4FrameOptions {
+    fn default() -> Self {
+        Lz4FrameOptions.new()
+    }
+}
+
+@flat
+struct Lz4FastTable {
+    entries: [u32; 4096],
+}
+
+@flat
+struct Lz4SmallBuf4 {
+    bytes: [u8; 4],
+}
+
+@flat
+struct Lz4SmallBuf8 {
+    bytes: [u8; 8],
+}
+
+@flat
+struct Lz4SmallBuf16 {
+    bytes: [u8; 16],
+}
+
+@flat
+struct Lz4ReadScratch {
+    bytes: [u8; 4096],
+}
+
+@flat
+struct Lz4Match {
+    len: usize,
+    offset: usize,
+}
+
+fn lz4_hash4_fast(v: u32) -> usize {
+    usize.from((v *% LZ4_HASH_PRIME) >> (32u32 - LZ4_FAST_HASH_BITS))
+}
+
+fn lz4_hash4_hc(v: u32) -> usize {
+    usize.from((v *% LZ4_HASH_PRIME) >> (32u32 - LZ4_HC_HASH_BITS))
+}
+
+fn trim_dict_prefix(dict: view [u8]) -> view [u8] {
+    let n = Slice.len(dict)
+    if n <= MAX_LZ4_DICT_SIZE {
+        return dict
+    }
+    Slice.sub(dict, n - MAX_LZ4_DICT_SIZE, n)
+}
+
+fn vbyte(dict: view [u8], src: view [u8], vpos: usize) -> u8 {
+    let dlen = Slice.len(dict)
+    if vpos < dlen {
+        return dict[vpos]
+    }
+    src[vpos - dlen]
+}
+
+fn vu32_le(dict: view [u8], src: view [u8], vpos: usize) -> u32 {
+    let dlen = Slice.len(dict)
+    if vpos >= dlen {
+        return bin.read_u32_le(src, vpos - dlen)
+    }
+    if (vpos + 4usize) <= dlen {
+        return bin.read_u32_le(dict, vpos)
+    }
+    u32.from(vbyte(dict, src, vpos)) |
+    (u32.from(vbyte(dict, src, vpos + 1usize)) << 8u32) |
+    (u32.from(vbyte(dict, src, vpos + 2usize)) << 16u32) |
+    (u32.from(vbyte(dict, src, vpos + 3usize)) << 24u32)
+}
+
+fn count_match_virtual(dict: view [u8], src: view [u8], ref_vpos: usize, cur_vpos: usize, max_vpos: usize) -> usize {
+    var mlen: usize = 0usize
+    let limit = max_vpos - cur_vpos
+    loop {
+        if mlen >= limit {
+            break
+        }
+        if vbyte(dict, src, ref_vpos + mlen) != vbyte(dict, src, cur_vpos + mlen) {
+            break
+        }
+        mlen = mlen + 1usize
+    }
+    mlen
+}
+
+fn push_u16_le_vec(inout out: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout out, u8.trunc(v & 0xFFu16))
+    Vec.push(inout out, u8.trunc((v >> 8u16) & 0xFFu16))
+}
+
+fn push_u32_le_vec(inout out: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout out, u8.trunc(v & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 24u32) & 0xFFu32))
+}
+
+fn push_u64_le_vec(inout out: Vec[u8], v: u64) needs Alloc {
+    push_u32_le_vec(inout out, u32.trunc(v))
+    push_u32_le_vec(inout out, u32.trunc(v >> 32u64))
+}
+
+fn push_ext_len_vec(inout out: Vec[u8], extra: usize) needs Alloc {
+    var rem = extra
+    loop {
+        if rem < 255usize {
+            Vec.push(inout out, u8.trunc(rem))
+            return
+        }
+        Vec.push(inout out, 255u8)
+        rem = rem - 255usize
+    }
+}
+
+fn emit_sequence_vec(
+    inout out: Vec[u8],
+    src: view [u8],
+    anchor: usize,
+    lit_len: usize,
+    offset: usize,
+    match_len: usize,
+) needs Alloc {
+    let lit_nib = if lit_len >= 15usize { 15u8 } else { u8.trunc(lit_len) }
+    let ml_base = match_len - LZ4_MIN_MATCH
+    let ml_nib = if ml_base >= 15usize { 15u8 } else { u8.trunc(ml_base) }
+    Vec.push(inout out, (lit_nib << 4u8) | ml_nib)
+    if lit_len >= 15usize {
+        push_ext_len_vec(inout out, lit_len - 15usize)
+    }
+    if lit_len > 0usize {
+        Vec.extend_from_slice(inout out, Slice.sub(src, anchor, anchor + lit_len))
+    }
+    push_u16_le_vec(inout out, u16.trunc(offset))
+    if ml_base >= 15usize {
+        push_ext_len_vec(inout out, ml_base - 15usize)
+    }
+}
+
+fn emit_last_literals_vec(inout out: Vec[u8], src: view [u8], anchor: usize) needs Alloc {
+    let n = Slice.len(src)
+    let lit_len = n - anchor
+    let lit_nib = if lit_len >= 15usize { 15u8 } else { u8.trunc(lit_len) }
+    Vec.push(inout out, lit_nib << 4u8)
+    if lit_len >= 15usize {
+        push_ext_len_vec(inout out, lit_len - 15usize)
+    }
+    if lit_len > 0usize {
+        Vec.extend_from_slice(inout out, Slice.sub(src, anchor, n))
+    }
+}
+
+fn write_byte_into(inout dst: view mut [u8], inout op: usize, b: u8) fails Lz4Error {
+    if op >= Slice.len(dst) {
+        fail Lz4Error.OutputTooSmall
+    }
+    dst[op] = b
+    op = op + 1usize
+}
+
+fn write_ext_len_into(inout dst: view mut [u8], inout op: usize, extra: usize) fails Lz4Error {
+    var rem = extra
+    loop {
+        if rem < 255usize {
+            write_byte_into(inout dst, inout op, u8.trunc(rem))?
+            return
+        }
+        write_byte_into(inout dst, inout op, 255u8)?
+        rem = rem - 255usize
+    }
+}
+
+fn emit_sequence_into(
+    inout dst: view mut [u8],
+    inout op: usize,
+    src: view [u8],
+    anchor: usize,
+    lit_len: usize,
+    offset: usize,
+    match_len: usize,
+) fails Lz4Error {
+    let lit_nib = if lit_len >= 15usize { 15u8 } else { u8.trunc(lit_len) }
+    let ml_base = match_len - LZ4_MIN_MATCH
+    let ml_nib = if ml_base >= 15usize { 15u8 } else { u8.trunc(ml_base) }
+    write_byte_into(inout dst, inout op, (lit_nib << 4u8) | ml_nib)?
+    if lit_len >= 15usize {
+        write_ext_len_into(inout dst, inout op, lit_len - 15usize)?
+    }
+    if lit_len > (Slice.len(dst) - op) {
+        fail Lz4Error.OutputTooSmall
+    }
+    for i in 0usize..lit_len {
+        dst[op + i] = src[anchor + i]
+    }
+    op = op + lit_len
+    write_byte_into(inout dst, inout op, u8.trunc(offset & 0xFFusize))?
+    write_byte_into(inout dst, inout op, u8.trunc((offset >> 8usize) & 0xFFusize))?
+    if ml_base >= 15usize {
+        write_ext_len_into(inout dst, inout op, ml_base - 15usize)?
+    }
+}
+
+fn emit_last_literals_into(inout dst: view mut [u8], inout op: usize, src: view [u8], anchor: usize) fails Lz4Error {
+    let n = Slice.len(src)
+    let lit_len = n - anchor
+    let lit_nib = if lit_len >= 15usize { 15u8 } else { u8.trunc(lit_len) }
+    write_byte_into(inout dst, inout op, lit_nib << 4u8)?
+    if lit_len >= 15usize {
+        write_ext_len_into(inout dst, inout op, lit_len - 15usize)?
+    }
+    if lit_len > (Slice.len(dst) - op) {
+        fail Lz4Error.OutputTooSmall
+    }
+    for i in 0usize..lit_len {
+        dst[op + i] = src[anchor + i]
+    }
+    op = op + lit_len
+}
+
+// Returns the worst-case compressed LZ4 block size for input_size bytes.
+pub fn compress_block_bound(input_size: usize) -> usize {
+    let extra = (input_size / 255usize) + 16usize
+    if input_size > (MAX_USIZE - extra) {
+        return MAX_USIZE
+    }
+    input_size + extra
+}
+
+// Compresses src into dst as a raw LZ4 block without heap allocations.
+pub fn compress_block_into(src: view [u8], inout dst: view mut [u8]) -> usize fails Lz4Error {
+    let n = Slice.len(src)
+    if n == 0usize {
+        return 0usize
+    }
+    var op: usize = 0usize
+    if n <= LZ4_MF_LIMIT {
+        emit_last_literals_into(inout dst, inout op, src, 0usize)?
+        return op
+    }
+
+    var htab = Lz4FastTable.{ ..zeroed }
+    let mf_limit = n - LZ4_MF_LIMIT
+    let match_limit = n - LZ4_LAST_LITERALS
+    var anchor: usize = 0usize
+    var pos: usize = 1usize
+    var search_miss: usize = 64usize
+
+    // Seed position 0 into the fast hash table.
+    let h0 = lz4_hash4_fast(bin.read_u32_le(src, 0usize))
+    htab.entries[h0] = 1u32
+
+    loop {
+        if pos > mf_limit {
+            break
+        }
+        let step = search_miss >> 6usize
+        let cur_v = bin.read_u32_le(src, pos)
+        let h = lz4_hash4_fast(cur_v)
+        let stored = htab.entries[h]
+        if pos < 0xFFFFFFFEusize {
+            htab.entries[h] = u32.trunc(pos + 1usize)
+        }
+        if stored != 0u32 {
+            let cand = usize.from(stored - 1u32)
+            if (cand < pos) and ((pos - cand) <= LZ4_MAX_DISTANCE) and (bin.read_u32_le(src, cand) == cur_v) {
+                var back_cand = cand
+                var back_pos = pos
+                loop {
+                    if (back_pos <= anchor) or (back_cand == 0usize) {
+                        break
+                    }
+                    if src[back_pos - 1usize] != src[back_cand - 1usize] {
+                        break
+                    }
+                    back_pos = back_pos - 1usize
+                    back_cand = back_cand - 1usize
+                }
+                var mlen = LZ4_MIN_MATCH
+                loop {
+                    if (back_pos + mlen) >= match_limit {
+                        break
+                    }
+                    if src[back_cand + mlen] != src[back_pos + mlen] {
+                        break
+                    }
+                    mlen = mlen + 1usize
+                }
+                let lit_len = back_pos - anchor
+                let offset = back_pos - back_cand
+                emit_sequence_into(inout dst, inout op, src, anchor, lit_len, offset, mlen)?
+                pos = back_pos + mlen
+                anchor = pos
+                search_miss = 64usize
+                if (pos > 2usize) and (pos <= mf_limit) and ((pos - 2usize) < 0xFFFFFFFEusize) {
+                    let hprev = lz4_hash4_fast(bin.read_u32_le(src, pos - 2usize))
+                    htab.entries[hprev] = u32.trunc((pos - 2usize) + 1usize)
+                }
+                continue
+            }
+        }
+        pos = pos + step
+        if search_miss < 4096usize {
+            search_miss = search_miss + 1usize
+        }
+    }
+
+    emit_last_literals_into(inout dst, inout op, src, anchor)?
+    op
+}
+
+fn compress_block_fast_vec(src: view [u8], dict: view [u8], accel: bool) -> Vec[u8] needs Alloc {
+    let n = Slice.len(src)
+    if n == 0usize {
+        return Vec.[u8].new()
+    }
+    var out = Vec.[u8].with_capacity(n + (n / 255usize) + 16usize)
+    if n <= LZ4_MF_LIMIT {
+        emit_last_literals_vec(inout out, src, 0usize)
+        return move out
+    }
+
+    let d = trim_dict_prefix(dict)
+    let dlen = Slice.len(d)
+    var htab = Vec.[u32].with_capacity(LZ4_FAST_HASH_SIZE)
+    Vec.resize(inout htab, LZ4_FAST_HASH_SIZE, 0u32)
+
+    if dlen >= LZ4_MIN_MATCH {
+        let d_end = dlen - LZ4_MIN_MATCH + 1usize
+        for di in 0usize..d_end {
+            let dh = lz4_hash4_fast(bin.read_u32_le(d, di))
+            htab[dh] = u32.trunc(di + 1usize)
+        }
+    }
+
+    let mf_limit = n - LZ4_MF_LIMIT
+    let match_vlimit = dlen + (n - LZ4_LAST_LITERALS)
+    var anchor: usize = 0usize
+    var pos: usize = 0usize
+    var search_miss: usize = 64usize
+
+    loop {
+        if pos > mf_limit {
+            break
+        }
+        let step = if accel { search_miss >> 6usize } else { 1usize }
+        let vpos = dlen + pos
+        let cur_v = bin.read_u32_le(src, pos)
+        let h = lz4_hash4_fast(cur_v)
+        let stored = htab[h]
+        if vpos < 0xFFFFFFFEusize {
+            htab[h] = u32.trunc(vpos + 1usize)
+        }
+        if stored != 0u32 {
+            let cand_v = usize.from(stored - 1u32)
+            if (cand_v < vpos) and ((vpos - cand_v) <= LZ4_MAX_DISTANCE) and (vu32_le(d, src, cand_v) == cur_v) {
+                var back_cand = cand_v
+                var back_pos = pos
+                loop {
+                    if (back_pos <= anchor) or (back_cand == 0usize) {
+                        break
+                    }
+                    if src[back_pos - 1usize] != vbyte(d, src, back_cand - 1usize) {
+                        break
+                    }
+                    back_pos = back_pos - 1usize
+                    back_cand = back_cand - 1usize
+                }
+                let back_vpos = dlen + back_pos
+                let mlen = LZ4_MIN_MATCH +
+                count_match_virtual(d, src, back_cand + LZ4_MIN_MATCH, back_vpos + LZ4_MIN_MATCH, match_vlimit)
+                let lit_len = back_pos - anchor
+                let offset = back_vpos - back_cand
+                emit_sequence_vec(inout out, src, anchor, lit_len, offset, mlen)
+                pos = back_pos + mlen
+                anchor = pos
+                search_miss = 64usize
+                if (pos > 2usize) and (pos <= mf_limit) {
+                    let prev_vpos = dlen + (pos - 2usize)
+                    if prev_vpos < 0xFFFFFFFEusize {
+                        let hprev = lz4_hash4_fast(bin.read_u32_le(src, pos - 2usize))
+                        htab[hprev] = u32.trunc(prev_vpos + 1usize)
+                    }
+                }
+                continue
+            }
+        }
+        pos = pos + step
+        if accel and (search_miss < 4096usize) {
+            search_miss = search_miss + 1usize
+        }
+    }
+
+    emit_last_literals_vec(inout out, src, anchor)
+    move out
+}
+
+fn hc_max_attempts(level: u8) -> usize {
+    if level <= 3u8 {
+        return 4usize
+    }
+    if level == 4u8 {
+        return 8usize
+    }
+    if level == 5u8 {
+        return 16usize
+    }
+    if level == 6u8 {
+        return 32usize
+    }
+    if level == 7u8 {
+        return 64usize
+    }
+    if level == 8u8 {
+        return 128usize
+    }
+    if level == 9u8 {
+        return 256usize
+    }
+    if level == 10u8 {
+        return 512usize
+    }
+    if level == 11u8 {
+        return 1024usize
+    }
+    4096usize
+}
+
+fn hc_insert(
+    inout head: Vec[u32],
+    inout chain: Vec[u16],
+    dict: view [u8],
+    src: view [u8],
+    vpos: usize,
+) {
+    if vpos >= 0xFFFFFFFEusize {
+        return
+    }
+    let h = lz4_hash4_hc(vu32_le(dict, src, vpos))
+    let prev = head[h]
+    var delta: u16 = 0xFFFFu16
+    if prev != 0u32 {
+        let prev_v = usize.from(prev - 1u32)
+        if (prev_v < vpos) and ((vpos - prev_v) <= LZ4_MAX_DISTANCE) {
+            delta = u16.trunc(vpos - prev_v)
+        }
+    }
+    chain[vpos & LZ4_HC_CHAIN_MASK] = delta
+    head[h] = u32.trunc(vpos + 1usize)
+}
+
+fn hc_find_best_match(
+    in head: Vec[u32],
+    in chain: Vec[u16],
+    dict: view [u8],
+    src: view [u8],
+    vpos: usize,
+    match_vlimit: usize,
+    max_attempts: usize,
+) -> Lz4Match {
+    let cur_v = vu32_le(dict, src, vpos)
+    let h = lz4_hash4_hc(cur_v)
+    let first = head[h]
+    if first == 0u32 {
+        return Lz4Match.{ len: 0usize, offset: 0usize }
+    }
+    var cand_v = usize.from(first - 1u32)
+    var best_len: usize = 0usize
+    var best_off: usize = 0usize
+    var attempts: usize = 0usize
+    let max_possible = match_vlimit - vpos
+
+    loop {
+        if (attempts >= max_attempts) or (cand_v >= vpos) {
+            break
+        }
+        let dist = vpos - cand_v
+        if dist > LZ4_MAX_DISTANCE {
+            break
+        }
+        if vu32_le(dict, src, cand_v) == cur_v {
+            let mlen = LZ4_MIN_MATCH +
+            count_match_virtual(dict, src, cand_v + LZ4_MIN_MATCH, vpos + LZ4_MIN_MATCH, match_vlimit)
+            if mlen > best_len {
+                best_len = mlen
+                best_off = dist
+                if (best_len >= max_possible) or (best_len >= 256usize) {
+                    break
+                }
+            }
+        }
+        let delta = usize.from(chain[cand_v & LZ4_HC_CHAIN_MASK])
+        if (delta == 0usize) or (delta >= LZ4_MAX_DISTANCE) or (delta > cand_v) {
+            break
+        }
+        cand_v = cand_v - delta
+        attempts = attempts + 1usize
+    }
+
+    Lz4Match.{ len: best_len, offset: best_off }
+}
+
+fn compress_block_hc_vec(src: view [u8], dict: view [u8], level: u8) -> Vec[u8] needs Alloc {
+    let n = Slice.len(src)
+    if n == 0usize {
+        return Vec.[u8].new()
+    }
+    var out = Vec.[u8].with_capacity(n + (n / 255usize) + 16usize)
+    if n <= LZ4_MF_LIMIT {
+        emit_last_literals_vec(inout out, src, 0usize)
+        return move out
+    }
+
+    let d = trim_dict_prefix(dict)
+    let dlen = Slice.len(d)
+    var head = Vec.[u32].with_capacity(LZ4_HC_HASH_SIZE)
+    Vec.resize(inout head, LZ4_HC_HASH_SIZE, 0u32)
+    var chain = Vec.[u16].with_capacity(LZ4_HC_CHAIN_SIZE)
+    Vec.resize(inout chain, LZ4_HC_CHAIN_SIZE, 0xFFFFu16)
+
+    let total_vlen = dlen + n
+    let mf_limit = n - LZ4_MF_LIMIT
+    let match_vlimit = dlen + (n - LZ4_LAST_LITERALS)
+    let max_attempts = hc_max_attempts(level)
+    let deep_lazy = level >= 9u8
+
+    var next_to_insert: usize = 0usize
+    let dict_insert_end = if dlen >= LZ4_MIN_MATCH { dlen } else { 0usize }
+    loop {
+        if (next_to_insert + LZ4_MIN_MATCH) > total_vlen {
+            break
+        }
+        if next_to_insert >= dict_insert_end {
+            break
+        }
+        hc_insert(inout head, inout chain, d, src, next_to_insert)
+        next_to_insert = next_to_insert + 1usize
+    }
+
+    var anchor: usize = 0usize
+    var pos: usize = 0usize
+
+    loop {
+        if pos > mf_limit {
+            break
+        }
+        let vpos = dlen + pos
+        loop {
+            if next_to_insert >= vpos {
+                break
+            }
+            if (next_to_insert + LZ4_MIN_MATCH) <= total_vlen {
+                hc_insert(inout head, inout chain, d, src, next_to_insert)
+            }
+            next_to_insert = next_to_insert + 1usize
+        }
+        let m1 = hc_find_best_match(in head, in chain, d, src, vpos, match_vlimit, max_attempts)
+        hc_insert(inout head, inout chain, d, src, vpos)
+        next_to_insert = vpos + 1usize
+
+        if m1.len < LZ4_MIN_MATCH {
+            pos = pos + 1usize
+            continue
+        }
+
+        // Apply lazy match selection by checking the next position for a strictly longer match.
+        var chosen_pos = pos
+        var chosen_len = m1.len
+        var chosen_off = m1.offset
+
+        if (pos + 1usize) <= mf_limit {
+            let vpos2 = dlen + pos + 1usize
+            let m2 = hc_find_best_match(in head, in chain, d, src, vpos2, match_vlimit, max_attempts)
+            hc_insert(inout head, inout chain, d, src, vpos2)
+            next_to_insert = vpos2 + 1usize
+            if m2.len > (chosen_len + 1usize) {
+                chosen_pos = pos + 1usize
+                chosen_len = m2.len
+                chosen_off = m2.offset
+                if deep_lazy and ((pos + 2usize) <= mf_limit) {
+                    let vpos3 = dlen + pos + 2usize
+                    let m3 = hc_find_best_match(in head, in chain, d, src, vpos3, match_vlimit, max_attempts)
+                    hc_insert(inout head, inout chain, d, src, vpos3)
+                    next_to_insert = vpos3 + 1usize
+                    if m3.len > (chosen_len + 1usize) {
+                        chosen_pos = pos + 2usize
+                        chosen_len = m3.len
+                        chosen_off = m3.offset
+                    }
+                }
+            }
+        }
+
+        let lit_len = chosen_pos - anchor
+        emit_sequence_vec(inout out, src, anchor, lit_len, chosen_off, chosen_len)
+        pos = chosen_pos + chosen_len
+        anchor = pos
+    }
+
+    emit_last_literals_vec(inout out, src, anchor)
+    move out
+}
+
+// Compresses src into a raw LZ4 block at default fast level 1.
+pub fn compress_block(src: view [u8]) -> Vec[u8] needs Alloc {
+    compress_block_level(src, 1u8)
+}
+
+// Compresses src into a raw LZ4 block at level 0..=12 (clamped above 12).
+pub fn compress_block_level(src: view [u8], level: u8) -> Vec[u8] needs Alloc {
+    compress_block_with_dict(src, "", level)
+}
+
+// Compresses src into a raw LZ4 block using up to 64 KiB of prefix dictionary dict.
+pub fn compress_block_with_dict(src: view [u8], dict: view [u8], level: u8) -> Vec[u8] needs Alloc {
+    let n = Slice.len(src)
+    if n == 0usize {
+        return Vec.[u8].new()
+    }
+    if level == 0u8 {
+        var out = Vec.[u8].with_capacity(n + (n / 255usize) + 2usize)
+        emit_last_literals_vec(inout out, src, 0usize)
+        return move out
+    }
+    if level == 1u8 {
+        return compress_block_fast_vec(src, dict, true)
+    }
+    if level == 2u8 {
+        return compress_block_fast_vec(src, dict, false)
+    }
+    let clamped = if level > 12u8 { 12u8 } else { level }
+    compress_block_hc_vec(src, dict, clamped)
+}
+
+fn read_lz4_ext_len(src: view [u8], inout ip: usize, base_len: usize, max_total: usize) -> usize fails Lz4Error {
+    let slen = Slice.len(src)
+    var total = base_len
+    loop {
+        if ip >= slen {
+            fail Lz4Error.UnexpectedEof
+        }
+        let b = usize.from(src[ip])
+        ip = ip + 1usize
+        if b > (MAX_USIZE - total) {
+            fail Lz4Error.OutputLimitExceeded
+        }
+        total = total + b
+        if total > max_total {
+            fail Lz4Error.OutputLimitExceeded
+        }
+        if b < 255usize {
+            return total
+        }
+    }
+}
+
+// Decompresses raw LZ4 block src into dst using up to 64 KiB of prefix dictionary dict.
+pub fn decompress_block_into_with_dict(
+    src: view [u8],
+    dict: view [u8],
+    inout dst: view mut [u8],
+) -> usize fails Lz4Error {
+    let slen = Slice.len(src)
+    if slen == 0usize {
+        return 0usize
+    }
+    let d = trim_dict_prefix(dict)
+    let dlen = Slice.len(d)
+    let dcap = Slice.len(dst)
+    var ip: usize = 0usize
+    var op: usize = 0usize
+
+    loop {
+        if ip >= slen {
+            fail Lz4Error.UnexpectedEof
+        }
+        let token = src[ip]
+        ip = ip + 1usize
+
+        var lit_len = usize.from(token >> 4u8)
+        if lit_len == 15usize {
+            lit_len = read_lz4_ext_len(src, inout ip, lit_len, dcap - op) catch |e| {
+                match e {
+                    .OutputLimitExceeded => fail Lz4Error.OutputTooSmall,
+                    _ => fail e,
+                }
+            }
+        }
+        if lit_len > (slen - ip) {
+            fail Lz4Error.UnexpectedEof
+        }
+        if lit_len > (dcap - op) {
+            fail Lz4Error.OutputTooSmall
+        }
+        for i in 0usize..lit_len {
+            dst[op + i] = src[ip + i]
+        }
+        ip = ip + lit_len
+        op = op + lit_len
+
+        let ml_nib = token & 0x0Fu8
+        if ip == slen {
+            if ml_nib != 0u8 {
+                fail Lz4Error.MalformedBlock
+            }
+            return op
+        }
+
+        if (slen - ip) < 2usize {
+            fail Lz4Error.UnexpectedEof
+        }
+        let offset = usize.from(bin.read_u16_le(src, ip))
+        ip = ip + 2usize
+        if offset == 0usize {
+            fail Lz4Error.InvalidOffset
+        }
+        if (offset > op) and ((offset - op) > dlen) {
+            fail Lz4Error.InvalidOffset
+        }
+
+        var match_len = LZ4_MIN_MATCH + usize.from(ml_nib)
+        if ml_nib == 15u8 {
+            match_len = read_lz4_ext_len(src, inout ip, match_len, dcap - op) catch |e| {
+                match e {
+                    .OutputLimitExceeded => fail Lz4Error.OutputTooSmall,
+                    _ => fail e,
+                }
+            }
+        }
+        if match_len > (dcap - op) {
+            fail Lz4Error.OutputTooSmall
+        }
+
+        var ref_vpos = (dlen + op) - offset
+        for _ in 0usize..match_len {
+            let b = if ref_vpos < dlen { d[ref_vpos] } else { dst[ref_vpos - dlen] }
+            dst[op] = b
+            op = op + 1usize
+            ref_vpos = ref_vpos + 1usize
+        }
+    }
+}
+
+// Decompresses raw LZ4 block src into dst without heap allocations.
+pub fn decompress_block_into(src: view [u8], inout dst: view mut [u8]) -> usize fails Lz4Error {
+    decompress_block_into_with_dict(src, "", inout dst)?
+}
+
+// Decompresses raw LZ4 block src using prefix dictionary dict with an output byte limit.
+pub fn decompress_block_with_dict(
+    src: view [u8],
+    dict: view [u8],
+    max_output_size: usize,
+) -> Vec[u8] needs Alloc fails Lz4Error {
+    let slen = Slice.len(src)
+    if slen == 0usize {
+        return Vec.[u8].new()
+    }
+    let d = trim_dict_prefix(dict)
+    let dlen = Slice.len(d)
+    let init_cap = if slen < max_output_size { slen } else { max_output_size }
+    var out = Vec.[u8].with_capacity(init_cap)
+    var ip: usize = 0usize
+
+    loop {
+        if ip >= slen {
+            fail Lz4Error.UnexpectedEof
+        }
+        let token = src[ip]
+        ip = ip + 1usize
+        let cur_out = Vec.len(out)
+
+        var lit_len = usize.from(token >> 4u8)
+        if lit_len == 15usize {
+            lit_len = read_lz4_ext_len(src, inout ip, lit_len, max_output_size - cur_out)?
+        }
+        if lit_len > (slen - ip) {
+            fail Lz4Error.UnexpectedEof
+        }
+        if lit_len > (max_output_size - cur_out) {
+            fail Lz4Error.OutputLimitExceeded
+        }
+        if lit_len > 0usize {
+            Vec.extend_from_slice(inout out, Slice.sub(src, ip, ip + lit_len))
+        }
+        ip = ip + lit_len
+
+        let ml_nib = token & 0x0Fu8
+        if ip == slen {
+            if ml_nib != 0u8 {
+                fail Lz4Error.MalformedBlock
+            }
+            return move out
+        }
+
+        if (slen - ip) < 2usize {
+            fail Lz4Error.UnexpectedEof
+        }
+        let offset = usize.from(bin.read_u16_le(src, ip))
+        ip = ip + 2usize
+        let out_len = Vec.len(out)
+        if offset == 0usize {
+            fail Lz4Error.InvalidOffset
+        }
+        if (offset > out_len) and ((offset - out_len) > dlen) {
+            fail Lz4Error.InvalidOffset
+        }
+
+        var match_len = LZ4_MIN_MATCH + usize.from(ml_nib)
+        if ml_nib == 15u8 {
+            match_len = read_lz4_ext_len(src, inout ip, match_len, max_output_size - out_len)?
+        }
+        if match_len > (max_output_size - out_len) {
+            fail Lz4Error.OutputLimitExceeded
+        }
+
+        var ref_vpos = (dlen + out_len) - offset
+        for _ in 0usize..match_len {
+            let b = if ref_vpos < dlen { d[ref_vpos] } else { out[ref_vpos - dlen] }
+            Vec.push(inout out, b)
+            ref_vpos = ref_vpos + 1usize
+        }
+    }
+}
+
+// Decompresses raw LZ4 block src with an output byte limit.
+pub fn decompress_block(src: view [u8], max_output_size: usize) -> Vec[u8] needs Alloc fails Lz4Error {
+    decompress_block_with_dict(src, "", max_output_size)?
+}
+
+// ---- LZ4 Frame Format v1.6.4 ----
+
+fn encode_frame_header_bytes(opts: Lz4FrameOptions, inout out: Vec[u8]) needs Alloc fails Lz4Error {
+    if opts.level > 12u8 {
+        fail Lz4Error.InvalidLevel
+    }
+    push_u32_le_vec(inout out, LZ4_FRAME_MAGIC)
+    let desc_start = Vec.len(out)
+
+    var flg: u8 = 0x40u8
+    if opts.block_independence {
+        flg = flg | 0x20u8
+    }
+    if opts.block_checksum {
+        flg = flg | 0x10u8
+    }
+    match opts.content_size {
+        .Some(_) => { flg = flg | 0x08u8 }
+        .None => {},
+    }
+    if opts.content_checksum {
+        flg = flg | 0x04u8
+    }
+    match opts.dict_id {
+        .Some(_) => { flg = flg | 0x01u8 }
+        .None => {},
+    }
+    let bd = Lz4BlockSize.block_id(opts.block_max_size) << 4u8
+    Vec.push(inout out, flg)
+    Vec.push(inout out, bd)
+
+    match opts.content_size {
+        .Some(sz) => push_u64_le_vec(inout out, sz),
+        .None => {},
+    }
+    match opts.dict_id {
+        .Some(did) => push_u32_le_vec(inout out, did),
+        .None => {},
+    }
+
+    let desc_slice = Slice.sub(Vec.as_slice(out), desc_start, Vec.len(out))
+    let hc = u8.trunc((xxhash.xxh32(desc_slice, 0u32) >> 8u32) & 0xFFu32)
+    Vec.push(inout out, hc)
+}
+
+fn update_history_vec(inout hist: Vec[u8], chunk: view [u8]) needs Alloc {
+    let clen = Slice.len(chunk)
+    if clen == 0usize {
+        return
+    }
+    if clen >= MAX_LZ4_DICT_SIZE {
+        Vec.clear(inout hist)
+        Vec.extend_from_slice(inout hist, Slice.sub(chunk, clen - MAX_LZ4_DICT_SIZE, clen))
+        return
+    }
+    let hlen = Vec.len(hist)
+    let total = hlen + clen
+    if total <= MAX_LZ4_DICT_SIZE {
+        Vec.extend_from_slice(inout hist, chunk)
+        return
+    }
+    let drop = total - MAX_LZ4_DICT_SIZE
+    let keep = hlen - drop
+    var next = Vec.[u8].with_capacity(MAX_LZ4_DICT_SIZE)
+    if keep > 0usize {
+        Vec.extend_from_slice(inout next, Slice.sub(Vec.as_slice(hist), drop, hlen))
+    }
+    Vec.extend_from_slice(inout next, chunk)
+    hist = move next
+}
+
+fn emit_frame_block_vec(
+    inout out: Vec[u8],
+    raw: view [u8],
+    dict: view [u8],
+    level: u8,
+    block_checksum: bool,
+) needs Alloc {
+    let rlen = Slice.len(raw)
+    if rlen == 0usize {
+        return
+    }
+    if level == 0u8 {
+        push_u32_le_vec(inout out, u32.trunc(rlen) | 0x80000000u32)
+        Vec.extend_from_slice(inout out, raw)
+        if block_checksum {
+            push_u32_le_vec(inout out, xxhash.xxh32(raw, 0u32))
+        }
+        return
+    }
+    let comp = compress_block_with_dict(raw, dict, level)
+    let clen = Vec.len(comp)
+    if clen < rlen {
+        push_u32_le_vec(inout out, u32.trunc(clen))
+        Vec.extend_from_slice(inout out, Vec.as_slice(comp))
+        if block_checksum {
+            push_u32_le_vec(inout out, xxhash.xxh32(Vec.as_slice(comp), 0u32))
+        }
+    } else {
+        push_u32_le_vec(inout out, u32.trunc(rlen) | 0x80000000u32)
+        Vec.extend_from_slice(inout out, raw)
+        if block_checksum {
+            push_u32_le_vec(inout out, xxhash.xxh32(raw, 0u32))
+        }
+    }
+}
+
+// Encodes an LZ4 skippable frame with identifier 0..=15 and arbitrary payload bytes.
+pub fn encode_skippable_frame(magic_id: u8, payload: view [u8]) -> Vec[u8] needs Alloc fails Lz4Error {
+    if magic_id > 15u8 {
+        fail Lz4Error.InvalidSkippableId
+    }
+    let plen = Slice.len(payload)
+    if u64.from(plen) > 0xFFFFFFFFu64 {
+        fail Lz4Error.BlockTooLarge
+    }
+    var out = Vec.[u8].with_capacity(8usize + plen)
+    push_u32_le_vec(inout out, LZ4_SKIPPABLE_MAGIC_BASE + u32.from(magic_id))
+    push_u32_le_vec(inout out, u32.trunc(plen))
+    if plen > 0usize {
+        Vec.extend_from_slice(inout out, payload)
+    }
+    move out
+}
+
+// Compresses data into an LZ4 Frame Format v1.6.4 stream with default options.
+pub fn compress_frame(data: view [u8]) -> Vec[u8] needs Alloc {
+    let opts = Lz4FrameOptions.new()
+    compress_frame_with_options(data, opts) catch |_| Vec.[u8].new()
+}
+
+// Compresses data into an LZ4 Frame Format v1.6.4 stream using opts.
+pub fn compress_frame_with_options(data: view [u8], opts: Lz4FrameOptions) -> Vec[u8] needs Alloc fails Lz4Error {
+    if opts.level > 12u8 {
+        fail Lz4Error.InvalidLevel
+    }
+    let total_len = Slice.len(data)
+    match opts.content_size {
+        .Some(expected) => {
+            if expected != u64.from(total_len) {
+                fail Lz4Error.ContentSizeMismatch
+            }
+        }
+        .None => {},
+    }
+
+    var out = Vec.[u8].with_capacity(32usize + total_len)
+    encode_frame_header_bytes(opts, inout out)?
+
+    let block_max = Lz4BlockSize.max_bytes(opts.block_max_size)
+    var hist = Vec.[u8].new()
+    var pos: usize = 0usize
+    loop {
+        if pos >= total_len {
+            break
+        }
+        let rem = total_len - pos
+        let take = if rem < block_max { rem } else { block_max }
+        let chunk = Slice.sub(data, pos, pos + take)
+        let dict_view: view [u8] = if opts.block_independence { "" } else { Vec.as_slice(hist) }
+        emit_frame_block_vec(inout out, chunk, dict_view, opts.level, opts.block_checksum)
+        if !opts.block_independence {
+            update_history_vec(inout hist, chunk)
+        }
+        pos = pos + take
+    }
+
+    push_u32_le_vec(inout out, 0u32)
+    if opts.content_checksum {
+        push_u32_le_vec(inout out, xxhash.xxh32(data, 0u32))
+    }
+    move out
+}
+
+@flat
+struct ParsedFrameHeader {
+    block_max_size: usize,
+    block_independence: bool,
+    block_checksum: bool,
+    has_content_size: bool,
+    content_size: u64,
+    content_checksum: bool,
+    has_dict_id: bool,
+    dict_id: u32,
+}
+
+fn parse_frame_descriptor(data: view [u8], inout pos: usize) -> ParsedFrameHeader fails Lz4Error {
+    let n = Slice.len(data)
+    if (n - pos) < 3usize {
+        fail Lz4Error.UnexpectedEof
+    }
+    let desc_start = pos
+    let flg = data[pos]
+    let bd = data[pos + 1usize]
+    pos = pos + 2usize
+
+    if (flg & 0xC0u8) != 0x40u8 {
+        fail Lz4Error.UnsupportedVersion
+    }
+    if (flg & 0x02u8) != 0u8 {
+        fail Lz4Error.InvalidFrameHeader
+    }
+    if (bd & 0x8Fu8) != 0u8 {
+        fail Lz4Error.InvalidFrameHeader
+    }
+    let bsize_id = (bd >> 4u8) & 0x07u8
+    let bsize = match Lz4BlockSize.from_block_id(bsize_id) {
+        .Some(v) => Lz4BlockSize.max_bytes(v),
+        .None => fail Lz4Error.InvalidFrameHeader,
+    }
+
+    let has_csize = (flg & 0x08u8) != 0u8
+    var csize: u64 = 0u64
+    if has_csize {
+        if (n - pos) < 8usize {
+            fail Lz4Error.UnexpectedEof
+        }
+        csize = bin.read_u64_le(data, pos)
+        pos = pos + 8usize
+    }
+
+    let has_did = (flg & 0x01u8) != 0u8
+    var did: u32 = 0u32
+    if has_did {
+        if (n - pos) < 4usize {
+            fail Lz4Error.UnexpectedEof
+        }
+        did = bin.read_u32_le(data, pos)
+        pos = pos + 4usize
+    }
+
+    if pos >= n {
+        fail Lz4Error.UnexpectedEof
+    }
+    let desc_slice = Slice.sub(data, desc_start, pos)
+    let want_hc = data[pos]
+    pos = pos + 1usize
+    let got_hc = u8.trunc((xxhash.xxh32(desc_slice, 0u32) >> 8u32) & 0xFFu32)
+    if got_hc != want_hc {
+        fail Lz4Error.HeaderChecksumMismatch
+    }
+
+    ParsedFrameHeader.{
+        block_max_size: bsize,
+        block_independence: (flg & 0x20u8) != 0u8,
+        block_checksum: (flg & 0x10u8) != 0u8,
+        has_content_size: has_csize,
+        content_size: csize,
+        content_checksum: (flg & 0x04u8) != 0u8,
+        has_dict_id: has_did,
+        dict_id: did,
+    }
+}
+
+// Decompresses one or more concatenated LZ4 frames with an explicit output size limit.
+pub fn decompress_frame_with_limit(
+    data: view [u8],
+    max_output_size: usize,
+) -> Vec[u8] needs Alloc fails Lz4Error {
+    let n = Slice.len(data)
+    if n == 0usize {
+        fail Lz4Error.UnexpectedEof
+    }
+
+    var out = Vec.[u8].new()
+    var pos: usize = 0usize
+
+    loop {
+        if pos >= n {
+            break
+        }
+        if (n - pos) < 4usize {
+            fail Lz4Error.UnexpectedEof
+        }
+        let magic = bin.read_u32_le(data, pos)
+        pos = pos + 4usize
+
+        if (magic >= LZ4_SKIPPABLE_MAGIC_BASE) and (magic <= LZ4_SKIPPABLE_MAGIC_LAST) {
+            if (n - pos) < 4usize {
+                fail Lz4Error.UnexpectedEof
+            }
+            let skip_len = u64.from(bin.read_u32_le(data, pos))
+            pos = pos + 4usize
+            if skip_len > u64.from(n - pos) {
+                fail Lz4Error.UnexpectedEof
+            }
+            pos = pos + usize.trunc(skip_len)
+            continue
+        }
+
+        if magic != LZ4_FRAME_MAGIC {
+            fail Lz4Error.InvalidFrameMagic
+        }
+
+        let hdr = parse_frame_descriptor(data, inout pos)?
+        if hdr.has_content_size {
+            let rem_out = max_output_size - Vec.len(out)
+            if hdr.content_size > u64.from(rem_out) {
+                fail Lz4Error.OutputLimitExceeded
+            }
+        }
+
+        var content_hasher = xxhash.Xxh32.new(0u32)
+        var frame_decoded: u64 = 0u64
+        var hist = Vec.[u8].new()
+
+        loop {
+            if (n - pos) < 4usize {
+                fail Lz4Error.UnexpectedEof
+            }
+            let bword = bin.read_u32_le(data, pos)
+            pos = pos + 4usize
+            if bword == 0u32 {
+                break
+            }
+            let is_uncomp = (bword & 0x80000000u32) != 0u32
+            let bsize = usize.from(bword & 0x7FFFFFFFu32)
+            if bsize > hdr.block_max_size {
+                fail Lz4Error.BlockTooLarge
+            }
+            if bsize > (n - pos) {
+                fail Lz4Error.UnexpectedEof
+            }
+            let bpayload = Slice.sub(data, pos, pos + bsize)
+            pos = pos + bsize
+
+            if hdr.block_checksum {
+                if (n - pos) < 4usize {
+                    fail Lz4Error.UnexpectedEof
+                }
+                let want_bchk = bin.read_u32_le(data, pos)
+                pos = pos + 4usize
+                let got_bchk = xxhash.xxh32(bpayload, 0u32)
+                if got_bchk != want_bchk {
+                    fail Lz4Error.BlockChecksumMismatch
+                }
+            }
+
+            let rem_out = max_output_size - Vec.len(out)
+            if is_uncomp {
+                if bsize > rem_out {
+                    fail Lz4Error.OutputLimitExceeded
+                }
+                Vec.extend_from_slice(inout out, bpayload)
+                if hdr.content_checksum {
+                    xxhash.Xxh32.update(inout content_hasher, bpayload)
+                }
+                if !hdr.block_independence {
+                    update_history_vec(inout hist, bpayload)
+                }
+                frame_decoded = frame_decoded + u64.from(bsize)
+            } else {
+                let block_cap = if rem_out < hdr.block_max_size { rem_out } else { hdr.block_max_size }
+                let dict_view: view [u8] = if hdr.block_independence { "" } else { Vec.as_slice(hist) }
+                let decoded = decompress_block_with_dict(bpayload, dict_view, block_cap) catch |e| {
+                    match e {
+                        .OutputLimitExceeded => {
+                            if rem_out < hdr.block_max_size {
+                                fail Lz4Error.OutputLimitExceeded
+                            }
+                            fail Lz4Error.BlockTooLarge
+                        }
+                        _ => fail e,
+                    }
+                }
+                let dslice = Vec.as_slice(decoded)
+                let dlen = Slice.len(dslice)
+                Vec.extend_from_slice(inout out, dslice)
+                if hdr.content_checksum {
+                    xxhash.Xxh32.update(inout content_hasher, dslice)
+                }
+                if !hdr.block_independence {
+                    update_history_vec(inout hist, dslice)
+                }
+                frame_decoded = frame_decoded + u64.from(dlen)
+            }
+        }
+
+        if hdr.content_checksum {
+            if (n - pos) < 4usize {
+                fail Lz4Error.UnexpectedEof
+            }
+            let want_cchk = bin.read_u32_le(data, pos)
+            pos = pos + 4usize
+            let got_cchk = xxhash.Xxh32.finish(in content_hasher)
+            if got_cchk != want_cchk {
+                fail Lz4Error.ContentChecksumMismatch
+            }
+        }
+        if hdr.has_content_size and (frame_decoded != hdr.content_size) {
+            fail Lz4Error.ContentSizeMismatch
+        }
+    }
+
+    move out
+}
+
+// Decompresses one or more concatenated LZ4 frames with the default 64 MiB limit.
+pub fn decompress_frame(data: view [u8]) -> Vec[u8] needs Alloc fails Lz4Error {
+    decompress_frame_with_limit(data, DEFAULT_MAX_OUTPUT)?
+}
+
+// ---- Streaming LZ4 Frame Encoder ----
+
+// Streaming LZ4 Frame Format v1.6.4 encoder implementing std/io/stream.Write.
+pub struct Lz4FrameEncoder[W] {
+    inner: W,
+    opts: Lz4FrameOptions,
+    block_max_size: usize,
+    block_buf: Vec[u8],
+    history: Vec[u8],
+    content_hasher: xxhash.Xxh32,
+    total_in: u64,
+    header_written: bool,
+    finished: bool,
+}
+
+fn enc_ensure_header[W: stream.Write](inout self: Lz4FrameEncoder[W]) needs Alloc fails stream.IoError {
+    if self.header_written {
+        return
+    }
+    var hdr = Vec.[u8].with_capacity(20usize)
+    encode_frame_header_bytes(self.opts, inout hdr) catch |_| {
+        fail stream.IoError.InvalidInput
+    }
+    stream.write_all(inout self.inner, Vec.as_slice(hdr))?
+    self.header_written = true
+}
+
+fn enc_flush_block[W: stream.Write](inout self: Lz4FrameEncoder[W]) needs Alloc fails stream.IoError {
+    let blen = Vec.len(self.block_buf)
+    if blen == 0usize {
+        return
+    }
+    enc_ensure_header(inout self)?
+    var out = Vec.[u8].with_capacity(blen + 16usize)
+    if self.opts.block_independence {
+        emit_frame_block_vec(
+            inout out,
+            Vec.as_slice(self.block_buf),
+            "",
+            self.opts.level,
+            self.opts.block_checksum,
+        )
+    } else {
+        emit_frame_block_vec(
+            inout out,
+            Vec.as_slice(self.block_buf),
+            Vec.as_slice(self.history),
+            self.opts.level,
+            self.opts.block_checksum,
+        )
+    }
+    stream.write_all(inout self.inner, Vec.as_slice(out))?
+    if !self.opts.block_independence {
+        var next_hist = Vec.[u8].with_capacity(Vec.len(self.history))
+        Vec.extend_from_slice(inout next_hist, Vec.as_slice(self.history))
+        update_history_vec(inout next_hist, Vec.as_slice(self.block_buf))
+        self.history = move next_hist
+    }
+    Vec.clear(inout self.block_buf)
+}
+
+impl[W: stream.Write] Lz4FrameEncoder[W] {
+    // Creates a streaming LZ4 frame encoder with default options.
+    pub fn new(move inner: W) -> Self needs Alloc {
+        let opts = Lz4FrameOptions.new()
+        let bmax = Lz4BlockSize.max_bytes(opts.block_max_size)
+        Self.{
+            inner: move inner,
+            opts: opts,
+            block_max_size: bmax,
+            block_buf: Vec.[u8].new(),
+            history: Vec.[u8].new(),
+            content_hasher: xxhash.Xxh32.new(0u32),
+            total_in: 0u64,
+            header_written: false,
+            finished: false,
+        }
+    }
+
+    // Creates a streaming LZ4 frame encoder with explicit frame options.
+    pub fn with_options(move inner: W, opts: Lz4FrameOptions) -> Self needs Alloc fails Lz4Error {
+        if opts.level > 12u8 {
+            fail Lz4Error.InvalidLevel
+        }
+        let bmax = Lz4BlockSize.max_bytes(opts.block_max_size)
+        Self.{
+            inner: move inner,
+            opts: opts,
+            block_max_size: bmax,
+            block_buf: Vec.[u8].new(),
+            history: Vec.[u8].new(),
+            content_hasher: xxhash.Xxh32.new(0u32),
+            total_in: 0u64,
+            header_written: false,
+            finished: false,
+        }
+    }
+
+    // Finishes the LZ4 frame, writes EndMark and optional content checksum, flushes inner, and returns inner.
+    pub fn finish(move self: Self) -> W needs Alloc fails Lz4Error {
+        var s = move self
+        if !s.finished {
+            enc_ensure_header(inout s) catch |e| { fail Lz4Error.Io(e) }
+            enc_flush_block(inout s) catch |e| { fail Lz4Error.Io(e) }
+            match s.opts.content_size {
+                .Some(expected) => {
+                    if s.total_in != expected {
+                        fail Lz4Error.ContentSizeMismatch
+                    }
+                }
+                .None => {},
+            }
+            var trailer = Vec.[u8].with_capacity(8usize)
+            push_u32_le_vec(inout trailer, 0u32)
+            if s.opts.content_checksum {
+                push_u32_le_vec(inout trailer, xxhash.Xxh32.finish(in s.content_hasher))
+            }
+            stream.write_all(inout s.inner, Vec.as_slice(trailer)) catch |e| {
+                fail Lz4Error.Io(e)
+            }
+            W.flush(inout s.inner) catch |e| {
+                fail Lz4Error.Io(e)
+            }
+            s.finished = true
+        }
+        let Self { inner, .. } = move s
+        move inner
+    }
+}
+
+impl[W: stream.Write] stream.Write for Lz4FrameEncoder[W] {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        if self.finished {
+            fail stream.IoError.BrokenPipe
+        }
+        let n = Slice.len(src)
+        if n == 0usize {
+            return 0usize
+        }
+        enc_ensure_header(inout self)?
+
+        var pos: usize = 0usize
+        loop {
+            if pos >= n {
+                break
+            }
+            let space = self.block_max_size - Vec.len(self.block_buf)
+            let rem = n - pos
+            let take = if rem < space { rem } else { space }
+            let part = Slice.sub(src, pos, pos + take)
+            Vec.extend_from_slice(inout self.block_buf, part)
+            if self.opts.content_checksum {
+                xxhash.Xxh32.update(inout self.content_hasher, part)
+            }
+            self.total_in = self.total_in + u64.from(take)
+            pos = pos + take
+            if Vec.len(self.block_buf) == self.block_max_size {
+                enc_flush_block(inout self)?
+            }
+        }
+        n
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {
+        if self.finished {
+            return
+        }
+        enc_ensure_header(inout self)?
+        enc_flush_block(inout self)?
+        W.flush(inout self.inner)?
+    }
+}
+
+// ---- Streaming LZ4 Frame Decoder ----
+
+// Streaming LZ4 Frame Format v1.6.4 decoder implementing std/io/stream.Read.
+pub struct Lz4FrameDecoder[R] {
+    inner: R,
+    in_buf: Vec[u8],
+    in_pos: usize,
+    in_len: usize,
+    win: Vec[u8],
+    win_pos: usize,
+    win_filled: usize,
+    state: u8,
+    block_max_size: usize,
+    block_independence: bool,
+    block_checksum: bool,
+    has_content_size: bool,
+    content_size: u64,
+    content_checksum: bool,
+    content_hasher: xxhash.Xxh32,
+    block_hasher: xxhash.Xxh32,
+    frame_decoded: u64,
+    block_decoded: usize,
+    block_rem: usize,
+    lit_rem: usize,
+    match_rem: usize,
+    match_offset: usize,
+    match_nib: u8,
+    total_out: usize,
+    max_output_bytes: usize,
+}
+
+fn dec_refill[R: stream.Read](inout self: Lz4FrameDecoder[R]) -> bool fails stream.IoError {
+    if self.in_pos < self.in_len {
+        return true
+    }
+    self.in_pos = 0usize
+    self.in_len = 0usize
+    var scratch = Lz4ReadScratch.{ ..zeroed }
+    let got = {
+        var sdst = Slice.as_mut(inout scratch.bytes)
+        R.read(inout self.inner, inout sdst)?
+    }
+    for i in 0usize..got {
+        self.in_buf[i] = scratch.bytes[i]
+    }
+    self.in_len = got
+    got > 0usize
+}
+
+fn dec_read_byte_opt[R: stream.Read](inout self: Lz4FrameDecoder[R]) -> Option[u8] fails stream.IoError {
+    if !dec_refill(inout self)? {
+        return Option.[u8].None
+    }
+    let b = self.in_buf[self.in_pos]
+    self.in_pos = self.in_pos + 1usize
+    Option.[u8].Some(b)
+}
+
+fn dec_read_exact[R: stream.Read](inout self: Lz4FrameDecoder[R], inout dst: view mut [u8]) fails stream.IoError {
+    let want = Slice.len(dst)
+    var done: usize = 0usize
+    loop {
+        if done >= want {
+            return
+        }
+        if !dec_refill(inout self)? {
+            fail stream.IoError.UnexpectedEof
+        }
+        let avail = self.in_len - self.in_pos
+        let need = want - done
+        let take = if avail < need { avail } else { need }
+        let base = self.in_pos
+        for i in 0usize..take {
+            dst[done + i] = self.in_buf[base + i]
+        }
+        self.in_pos = base + take
+        done = done + take
+    }
+}
+
+fn dec_read_u32_le[R: stream.Read](inout self: Lz4FrameDecoder[R]) -> u32 fails stream.IoError {
+    var b = Lz4SmallBuf4.{ ..zeroed }
+    {
+        var s = Slice.as_mut(inout b.bytes)
+        dec_read_exact(inout self, inout s)?
+    }
+    bin.read_u32_le(Slice.as_view(b.bytes), 0usize)
+}
+
+fn dec_read_block_byte[R: stream.Read](inout self: Lz4FrameDecoder[R]) -> u8 fails stream.IoError {
+    if self.block_rem == 0usize {
+        fail stream.IoError.UnexpectedEof
+    }
+    if !dec_refill(inout self)? {
+        fail stream.IoError.UnexpectedEof
+    }
+    let b = self.in_buf[self.in_pos]
+    self.in_pos = self.in_pos + 1usize
+    self.block_rem = self.block_rem - 1usize
+    if self.block_checksum {
+        var one: [u8; 1] = [b]
+        xxhash.Xxh32.update(inout self.block_hasher, Slice.as_view(one))
+    }
+    b
+}
+
+fn dec_skip_bytes[R: stream.Read](inout self: Lz4FrameDecoder[R], count: u64) fails stream.IoError {
+    var rem = count
+    loop {
+        if rem == 0u64 {
+            return
+        }
+        if !dec_refill(inout self)? {
+            fail stream.IoError.UnexpectedEof
+        }
+        let avail = u64.from(self.in_len - self.in_pos)
+        let take = if avail < rem { avail } else { rem }
+        self.in_pos = self.in_pos + usize.trunc(take)
+        rem = rem - take
+    }
+}
+
+fn dec_finish_block_checksum[R: stream.Read](inout self: Lz4FrameDecoder[R]) fails stream.IoError {
+    if self.block_checksum {
+        let want = dec_read_u32_le(inout self)?
+        let got = xxhash.Xxh32.finish(in self.block_hasher)
+        if got != want {
+            fail stream.IoError.InvalidData
+        }
+    }
+    self.state = DEC_STATE_BLOCK_HEADER
+}
+
+fn dec_parse_next_frame[R: stream.Read](inout self: Lz4FrameDecoder[R], allow_eof: bool) -> bool fails stream.IoError {
+    var can_eof = allow_eof
+    loop {
+        let first_opt = dec_read_byte_opt(inout self)?
+        var b0: u8 = 0u8
+        match first_opt {
+            .Some(v) => { b0 = v }
+            .None => {
+                if can_eof {
+                    return false
+                }
+                fail stream.IoError.UnexpectedEof
+            }
+        }
+
+        var mbuf = Lz4SmallBuf4.{ ..zeroed }
+        mbuf.bytes[0usize] = b0
+        {
+            var rest = Slice.sub(Slice.as_mut(inout mbuf.bytes), 1usize, 4usize)
+            dec_read_exact(inout self, inout rest)?
+        }
+        let magic = bin.read_u32_le(Slice.as_view(mbuf.bytes), 0usize)
+
+        if (magic >= LZ4_SKIPPABLE_MAGIC_BASE) and (magic <= LZ4_SKIPPABLE_MAGIC_LAST) {
+            let skip_len = u64.from(dec_read_u32_le(inout self)?)
+            dec_skip_bytes(inout self, skip_len)?
+            can_eof = true
+            continue
+        }
+
+        if magic != LZ4_FRAME_MAGIC {
+            fail stream.IoError.InvalidData
+        }
+
+        var desc = Lz4SmallBuf16.{ ..zeroed }
+        {
+            var flg_bd = Slice.sub(Slice.as_mut(inout desc.bytes), 0usize, 2usize)
+            dec_read_exact(inout self, inout flg_bd)?
+        }
+        let flg = desc.bytes[0usize]
+        let bd = desc.bytes[1usize]
+        if ((flg & 0xC0u8) != 0x40u8) or ((flg & 0x02u8) != 0u8) or ((bd & 0x8Fu8) != 0u8) {
+            fail stream.IoError.InvalidData
+        }
+        let bsize = match Lz4BlockSize.from_block_id((bd >> 4u8) & 0x07u8) {
+            .Some(v) => Lz4BlockSize.max_bytes(v),
+            .None => fail stream.IoError.InvalidData,
+        }
+
+        var dlen: usize = 2usize
+        let has_csize = (flg & 0x08u8) != 0u8
+        var csize: u64 = 0u64
+        if has_csize {
+            {
+                var cs = Slice.sub(Slice.as_mut(inout desc.bytes), dlen, dlen + 8usize)
+                dec_read_exact(inout self, inout cs)?
+            }
+            csize = bin.read_u64_le(Slice.as_view(desc.bytes), dlen)
+            dlen = dlen + 8usize
+        }
+        if (flg & 0x01u8) != 0u8 {
+            {
+                var ds = Slice.sub(Slice.as_mut(inout desc.bytes), dlen, dlen + 4usize)
+                dec_read_exact(inout self, inout ds)?
+            }
+            dlen = dlen + 4usize
+        }
+
+        var hc_opt = dec_read_byte_opt(inout self)?
+        let want_hc = match hc_opt {
+            .Some(v) => v,
+            .None => fail stream.IoError.UnexpectedEof,
+        }
+        let got_hc = u8.trunc((xxhash.xxh32(Slice.sub(Slice.as_view(desc.bytes), 0usize, dlen), 0u32) >> 8u32) & 0xFFu32)
+        if got_hc != want_hc {
+            fail stream.IoError.InvalidData
+        }
+
+        if has_csize {
+            let rem_out = self.max_output_bytes - self.total_out
+            if csize > u64.from(rem_out) {
+                fail stream.IoError.InvalidData
+            }
+        }
+
+        self.block_max_size = bsize
+        self.block_independence = (flg & 0x20u8) != 0u8
+        self.block_checksum = (flg & 0x10u8) != 0u8
+        self.has_content_size = has_csize
+        self.content_size = csize
+        self.content_checksum = (flg & 0x04u8) != 0u8
+        self.content_hasher = xxhash.Xxh32.new(0u32)
+        self.frame_decoded = 0u64
+        self.win_pos = 0usize
+        self.win_filled = 0usize
+        return true
+    }
+}
+
+fn dec_record_output_byte[R: stream.Read](inout self: Lz4FrameDecoder[R], b: u8) {
+    self.win[self.win_pos] = b
+    self.win_pos = (self.win_pos + 1usize) & LZ4_WIN_MASK
+    if self.win_filled < MAX_LZ4_DICT_SIZE {
+        self.win_filled = self.win_filled + 1usize
+    }
+}
+
+impl[R: stream.Read] Lz4FrameDecoder[R] {
+    // Creates a streaming LZ4 frame decoder with the default 64 MiB output limit.
+    pub fn new(move inner: R) -> Self needs Alloc {
+        Self.with_limit(move inner, DEFAULT_MAX_OUTPUT)
+    }
+
+    // Creates a streaming LZ4 frame decoder with an explicit output byte limit.
+    pub fn with_limit(move inner: R, max_output_size: usize) -> Self needs Alloc {
+        var in_buf = Vec.[u8].with_capacity(LZ4_STREAM_IN_CAP)
+        Vec.resize(inout in_buf, LZ4_STREAM_IN_CAP, 0u8)
+        var win = Vec.[u8].with_capacity(MAX_LZ4_DICT_SIZE)
+        Vec.resize(inout win, MAX_LZ4_DICT_SIZE, 0u8)
+        Self.{
+            inner: move inner,
+            in_buf: move in_buf,
+            in_pos: 0usize,
+            in_len: 0usize,
+            win: move win,
+            win_pos: 0usize,
+            win_filled: 0usize,
+            state: DEC_STATE_FRAME_FIRST,
+            block_max_size: 4194304usize,
+            block_independence: true,
+            block_checksum: false,
+            has_content_size: false,
+            content_size: 0u64,
+            content_checksum: false,
+            content_hasher: xxhash.Xxh32.new(0u32),
+            block_hasher: xxhash.Xxh32.new(0u32),
+            frame_decoded: 0u64,
+            block_decoded: 0usize,
+            block_rem: 0usize,
+            lit_rem: 0usize,
+            match_rem: 0usize,
+            match_offset: 0usize,
+            match_nib: 0u8,
+            total_out: 0usize,
+            max_output_bytes: max_output_size,
+        }
+    }
+
+    // Consumes the decoder and returns the underlying reader.
+    pub fn into_inner(move self: Self) -> R {
+        let Self { inner, .. } = move self
+        move inner
+    }
+}
+
+impl[R: stream.Read] stream.Read for Lz4FrameDecoder[R] {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        let dcap = Slice.len(dst)
+        if dcap == 0usize {
+            return 0usize
+        }
+        var written: usize = 0usize
+
+        loop {
+            if written >= dcap {
+                return written
+            }
+
+            if self.state == DEC_STATE_DONE {
+                return written
+            }
+
+            if (self.state == DEC_STATE_FRAME_FIRST) or (self.state == DEC_STATE_FRAME_NEXT) {
+                if written > 0usize {
+                    return written
+                }
+                let allow_eof = self.state == DEC_STATE_FRAME_NEXT
+                let ok = dec_parse_next_frame(inout self, allow_eof)?
+                if !ok {
+                    self.state = DEC_STATE_DONE
+                    return 0usize
+                }
+                self.state = DEC_STATE_BLOCK_HEADER
+                continue
+            }
+
+            if self.state == DEC_STATE_BLOCK_HEADER {
+                if written > 0usize {
+                    return written
+                }
+                let bword = dec_read_u32_le(inout self)?
+                if bword == 0u32 {
+                    if self.content_checksum {
+                        let want_cchk = dec_read_u32_le(inout self)?
+                        let got_cchk = xxhash.Xxh32.finish(in self.content_hasher)
+                        if got_cchk != want_cchk {
+                            fail stream.IoError.InvalidData
+                        }
+                    }
+                    if self.has_content_size and (self.frame_decoded != self.content_size) {
+                        fail stream.IoError.InvalidData
+                    }
+                    self.state = DEC_STATE_FRAME_NEXT
+                    continue
+                }
+                let is_uncomp = (bword & 0x80000000u32) != 0u32
+                let bsize = usize.from(bword & 0x7FFFFFFFu32)
+                if bsize > self.block_max_size {
+                    fail stream.IoError.InvalidData
+                }
+                self.block_rem = bsize
+                self.block_decoded = 0usize
+                self.block_hasher = xxhash.Xxh32.new(0u32)
+                if self.block_independence {
+                    self.win_pos = 0usize
+                    self.win_filled = 0usize
+                }
+                if bsize == 0usize {
+                    dec_finish_block_checksum(inout self)?
+                    continue
+                }
+                self.state = if is_uncomp { DEC_STATE_BLOCK_UNCOMP } else { DEC_STATE_BLK_TOKEN }
+                continue
+            }
+
+            if self.state == DEC_STATE_BLOCK_UNCOMP {
+                if self.block_rem == 0usize {
+                    dec_finish_block_checksum(inout self)?
+                    continue
+                }
+                if !dec_refill(inout self)? {
+                    fail stream.IoError.UnexpectedEof
+                }
+                let avail = self.in_len - self.in_pos
+                let space = dcap - written
+                var take = if avail < self.block_rem { avail } else { self.block_rem }
+                if space < take {
+                    take = space
+                }
+                let rem_limit = self.max_output_bytes - self.total_out
+                if take > rem_limit {
+                    fail stream.IoError.InvalidData
+                }
+                let base = self.in_pos
+                for i in 0usize..take {
+                    let b = self.in_buf[base + i]
+                    dst[written + i] = b
+                    dec_record_output_byte(inout self, b)
+                }
+                let out_chunk = Slice.sub(Slice.as_view(dst), written, written + take)
+                if self.block_checksum {
+                    xxhash.Xxh32.update(inout self.block_hasher, out_chunk)
+                }
+                if self.content_checksum {
+                    xxhash.Xxh32.update(inout self.content_hasher, out_chunk)
+                }
+                self.in_pos = base + take
+                self.block_rem = self.block_rem - take
+                self.block_decoded = self.block_decoded + take
+                self.frame_decoded = self.frame_decoded + u64.from(take)
+                self.total_out = self.total_out + take
+                written = written + take
+                if self.block_rem == 0usize {
+                    dec_finish_block_checksum(inout self)?
+                }
+                continue
+            }
+
+            if self.state == DEC_STATE_BLK_TOKEN {
+                let token = dec_read_block_byte(inout self)?
+                self.lit_rem = usize.from(token >> 4u8)
+                self.match_nib = token & 0x0Fu8
+                self.state = if self.lit_rem == 15usize { DEC_STATE_BLK_LIT_EXT } else { DEC_STATE_BLK_LIT_COPY }
+                continue
+            }
+
+            if self.state == DEC_STATE_BLK_LIT_EXT {
+                loop {
+                    let b = usize.from(dec_read_block_byte(inout self)?)
+                    if b > (MAX_USIZE - self.lit_rem) {
+                        fail stream.IoError.InvalidData
+                    }
+                    self.lit_rem = self.lit_rem + b
+                    if self.lit_rem > (self.block_max_size - self.block_decoded) {
+                        fail stream.IoError.InvalidData
+                    }
+                    if b < 255usize {
+                        self.state = DEC_STATE_BLK_LIT_COPY
+                        break
+                    }
+                }
+                continue
+            }
+
+            if self.state == DEC_STATE_BLK_LIT_COPY {
+                if self.lit_rem == 0usize {
+                    if self.block_rem == 0usize {
+                        if self.match_nib != 0u8 {
+                            fail stream.IoError.InvalidData
+                        }
+                        dec_finish_block_checksum(inout self)?
+                    } else {
+                        self.state = DEC_STATE_BLK_OFFSET
+                    }
+                    continue
+                }
+                if self.block_rem == 0usize {
+                    fail stream.IoError.UnexpectedEof
+                }
+                if !dec_refill(inout self)? {
+                    fail stream.IoError.UnexpectedEof
+                }
+                let avail = self.in_len - self.in_pos
+                let space = dcap - written
+                var take = if avail < self.lit_rem { avail } else { self.lit_rem }
+                if self.block_rem < take {
+                    take = self.block_rem
+                }
+                if space < take {
+                    take = space
+                }
+                if take > (self.block_max_size - self.block_decoded) {
+                    fail stream.IoError.InvalidData
+                }
+                if take > (self.max_output_bytes - self.total_out) {
+                    fail stream.IoError.InvalidData
+                }
+                let base = self.in_pos
+                for i in 0usize..take {
+                    let b = self.in_buf[base + i]
+                    dst[written + i] = b
+                    dec_record_output_byte(inout self, b)
+                }
+                let lit_chunk = Slice.sub(Slice.as_view(dst), written, written + take)
+                if self.block_checksum {
+                    xxhash.Xxh32.update(inout self.block_hasher, lit_chunk)
+                }
+                if self.content_checksum {
+                    xxhash.Xxh32.update(inout self.content_hasher, lit_chunk)
+                }
+                self.in_pos = base + take
+                self.block_rem = self.block_rem - take
+                self.lit_rem = self.lit_rem - take
+                self.block_decoded = self.block_decoded + take
+                self.frame_decoded = self.frame_decoded + u64.from(take)
+                self.total_out = self.total_out + take
+                written = written + take
+                continue
+            }
+
+            if self.state == DEC_STATE_BLK_OFFSET {
+                if self.block_rem < 2usize {
+                    fail stream.IoError.UnexpectedEof
+                }
+                let lo = usize.from(dec_read_block_byte(inout self)?)
+                let hi = usize.from(dec_read_block_byte(inout self)?)
+                let off = lo | (hi << 8usize)
+                if (off == 0usize) or (off > self.win_filled) {
+                    fail stream.IoError.InvalidData
+                }
+                self.match_offset = off
+                self.match_rem = LZ4_MIN_MATCH + usize.from(self.match_nib)
+                if self.match_nib == 15u8 {
+                    self.state = DEC_STATE_BLK_MATCH_EXT
+                } else {
+                    if self.match_rem > (self.block_max_size - self.block_decoded) {
+                        fail stream.IoError.InvalidData
+                    }
+                    self.state = DEC_STATE_BLK_MATCH_COPY
+                }
+                continue
+            }
+
+            if self.state == DEC_STATE_BLK_MATCH_EXT {
+                loop {
+                    let b = usize.from(dec_read_block_byte(inout self)?)
+                    if b > (MAX_USIZE - self.match_rem) {
+                        fail stream.IoError.InvalidData
+                    }
+                    self.match_rem = self.match_rem + b
+                    if self.match_rem > (self.block_max_size - self.block_decoded) {
+                        fail stream.IoError.InvalidData
+                    }
+                    if b < 255usize {
+                        self.state = DEC_STATE_BLK_MATCH_COPY
+                        break
+                    }
+                }
+                continue
+            }
+
+            if self.state == DEC_STATE_BLK_MATCH_COPY {
+                let space = dcap - written
+                let take = if self.match_rem < space { self.match_rem } else { space }
+                if take > (self.block_max_size - self.block_decoded) {
+                    fail stream.IoError.InvalidData
+                }
+                if take > (self.max_output_bytes - self.total_out) {
+                    fail stream.IoError.InvalidData
+                }
+                let start_w = written
+                for _ in 0usize..take {
+                    let src_idx = (self.win_pos + MAX_LZ4_DICT_SIZE - self.match_offset) & LZ4_WIN_MASK
+                    let b = self.win[src_idx]
+                    dst[written] = b
+                    dec_record_output_byte(inout self, b)
+                    written = written + 1usize
+                }
+                if self.content_checksum {
+                    xxhash.Xxh32.update(inout self.content_hasher, Slice.sub(Slice.as_view(dst), start_w, written))
+                }
+                self.match_rem = self.match_rem - take
+                self.block_decoded = self.block_decoded + take
+                self.frame_decoded = self.frame_decoded + u64.from(take)
+                self.total_out = self.total_out + take
+                if self.match_rem == 0usize {
+                    if self.block_rem == 0usize {
+                        fail stream.IoError.UnexpectedEof
+                    }
+                    self.state = DEC_STATE_BLK_TOKEN
+                }
+                continue
+            }
+        }
+    }
+}
+
+// ---- Inline Tests ----
+
+@flat
+struct TinyOutBuf37 {
+    bytes: [u8; 37],
+}
+
+@flat
+struct TinyChunkReader {
+    data: [u8; 4096],
+    len: usize,
+    pos: usize,
+    step: usize,
+}
+
+impl stream.Read for TinyChunkReader {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        if (self.pos >= self.len) or (Slice.len(dst) == 0usize) {
+            return 0usize
+        }
+        let avail = self.len - self.pos
+        var take = if avail < self.step { avail } else { self.step }
+        if Slice.len(dst) < take {
+            take = Slice.len(dst)
+        }
+        for i in 0usize..take {
+            dst[i] = self.data[self.pos + i]
+        }
+        self.pos = self.pos + take
+        take
+    }
+}
+
+fn lz4_bytes_eq(a: view [u8], b: view [u8]) -> bool {
+    let n = Slice.len(a)
+    if n != Slice.len(b) {
+        return false
+    }
+    for i in 0usize..n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn verify_lz4_all() needs Alloc {
+    // 1. Raw block compression across levels 0..=12, zero-alloc _into path, RLE overlap, and edge cases.
+    var corpus = Vec.[u8].with_capacity(8192usize)
+    for i in 0usize..96usize {
+        Vec.extend_from_slice(inout corpus, "{\"entity\":\"goblin\",\"zone\":\"cavern_north\",\"hp\":")
+        Vec.push(inout corpus, u8.trunc(48usize + ((i / 10usize) % 10usize)))
+        Vec.push(inout corpus, u8.trunc(48usize + (i % 10usize)))
+        Vec.extend_from_slice(inout corpus, ",\"tags\":\"aaaaaaaaaaaaaaaaaaaa_alpha_beta_gamma\"}\n")
+    }
+    let cv = Vec.as_slice(corpus)
+
+    let b0 = compress_block_level(cv, 0u8)
+    let b1 = compress_block_level(cv, 1u8)
+    let b2 = compress_block_level(cv, 2u8)
+    let b6 = compress_block_level(cv, 6u8)
+    let b12 = compress_block_level(cv, 12u8)
+    assert((Vec.len(b12) <= Vec.len(b1)) and (Vec.len(b1) < Vec.len(b0)))
+    let d0 = decompress_block(Vec.as_slice(b0), 16384usize) catch |_| Vec.[u8].new()
+    let d1 = decompress_block(Vec.as_slice(b1), 16384usize) catch |_| Vec.[u8].new()
+    let d2 = decompress_block(Vec.as_slice(b2), 16384usize) catch |_| Vec.[u8].new()
+    let d6 = decompress_block(Vec.as_slice(b6), 16384usize) catch |_| Vec.[u8].new()
+    let d12 = decompress_block(Vec.as_slice(b12), 16384usize) catch |_| Vec.[u8].new()
+    assert(lz4_bytes_eq(Vec.as_slice(d0), cv))
+    assert(lz4_bytes_eq(Vec.as_slice(d1), cv))
+    assert(lz4_bytes_eq(Vec.as_slice(d2), cv))
+    assert(lz4_bytes_eq(Vec.as_slice(d6), cv))
+    assert(lz4_bytes_eq(Vec.as_slice(d12), cv))
+
+    // Empty and short blocks under 12 bytes.
+    let empty_c = compress_block("")
+    assert(Vec.is_empty(empty_c))
+    let empty_d = decompress_block(Vec.as_slice(empty_c), 16usize) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.is_empty(empty_d))
+
+    let short_c = compress_block("hello!")
+    let short_d = decompress_block(Vec.as_slice(short_c), 16usize) catch |_| Vec.[u8].new()
+    assert(lz4_bytes_eq(Vec.as_slice(short_d), "hello!"))
+
+    // Zero-alloc compress_block_into and decompress_block_into round-trip and OutputTooSmall check.
+    var raw_dst = Vec.[u8].with_capacity(compress_block_bound(Slice.len(cv)))
+    Vec.resize(inout raw_dst, compress_block_bound(Slice.len(cv)), 0u8)
+    let clen_into = {
+        var dm = Vec.as_mut_slice(inout raw_dst)
+        compress_block_into(cv, inout dm) catch |_| {
+            assert(false)
+            0usize
+        }
+    }
+    assert((clen_into > 0usize) and (clen_into < Slice.len(cv)))
+    var dec_dst = Vec.[u8].with_capacity(Slice.len(cv))
+    Vec.resize(inout dec_dst, Slice.len(cv), 0u8)
+    let dlen_into = {
+        var dm = Vec.as_mut_slice(inout dec_dst)
+        decompress_block_into(Slice.sub(Vec.as_slice(raw_dst), 0usize, clen_into), inout dm) catch |_| {
+            assert(false)
+            0usize
+        }
+    }
+    assert(dlen_into == Slice.len(cv))
+    assert(lz4_bytes_eq(Vec.as_slice(dec_dst), cv))
+
+    var tiny_buf: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    var saw_too_small = false
+    {
+        var tm = Slice.as_mut(inout tiny_buf)
+        let _ = compress_block_into(cv, inout tm) catch |e| {
+            saw_too_small = Lz4Error.eq(in e, in Lz4Error.OutputTooSmall)
+            0usize
+        }
+    }
+    assert(saw_too_small)
+
+    // Overlapping RLE-style match copy with offset 1.
+    var rle_in = Vec.[u8].with_capacity(300usize)
+    Vec.resize(inout rle_in, 300usize, 'Z')
+    let rle_c = compress_block_level(Vec.as_slice(rle_in), 9u8)
+    assert(Vec.len(rle_c) < 20usize)
+    let rle_d = decompress_block(Vec.as_slice(rle_c), 512usize) catch |_| Vec.[u8].new()
+    assert(lz4_bytes_eq(Vec.as_slice(rle_d), Vec.as_slice(rle_in)))
+
+    // Prefix dictionary block compression shrinks small payload and round-trips.
+    let dict = "{\"entity\":\"goblin\",\"zone\":\"cavern_north\",\"tags\":\"aaaaaaaaaaaaaaaaaaaa_alpha_beta_gamma\"}"
+    let small_chunk = "{\"entity\":\"goblin\",\"zone\":\"cavern_north\",\"hp\":99,\"tags\":\"aaaaaaaaaaaaaaaaaaaa_alpha_beta_gamma\"}"
+    let no_dict_c = compress_block_level(small_chunk, 9u8)
+    let with_dict_c = compress_block_with_dict(small_chunk, dict, 9u8)
+    assert(Vec.len(with_dict_c) < Vec.len(no_dict_c))
+    let dict_dec = decompress_block_with_dict(Vec.as_slice(with_dict_c), dict, 1024usize) catch |_| Vec.[u8].new()
+    assert(lz4_bytes_eq(Vec.as_slice(dict_dec), small_chunk))
+
+    // Malformed block errors (zero offset, out-of-range offset, output cap, non-zero match nibble at EOF).
+    let bad_zero_off: [u8; 4] = [0x10u8, 'a', 0x00u8, 0x00u8]
+    var saw_bad_off = false
+    let _ = decompress_block(Slice.as_view(bad_zero_off), 64usize) catch |e| {
+        saw_bad_off = Lz4Error.eq(in e, in Lz4Error.InvalidOffset)
+        Vec.[u8].new()
+    }
+    assert(saw_bad_off)
+
+    let bad_eof_ml: [u8; 2] = [0x11u8, 'a']
+    var saw_malformed = false
+    let _ = decompress_block(Slice.as_view(bad_eof_ml), 64usize) catch |e| {
+        saw_malformed = Lz4Error.eq(in e, in Lz4Error.MalformedBlock)
+        Vec.[u8].new()
+    }
+    assert(saw_malformed)
+
+    var saw_limit = false
+    let _ = decompress_block(Vec.as_slice(rle_c), 100usize) catch |e| {
+        saw_limit = Lz4Error.eq(in e, in Lz4Error.OutputLimitExceeded)
+        Vec.[u8].new()
+    }
+    assert(saw_limit)
+
+    // 2. LZ4 Frame Format v1.6.4 with independent blocks, linked blocks, checksums, content size, dict id, skippable.
+    let f_default = compress_frame(cv)
+    let f_default_dec = decompress_frame(Vec.as_slice(f_default)) catch |_| Vec.[u8].new()
+    assert(lz4_bytes_eq(Vec.as_slice(f_default_dec), cv))
+
+    // Multi-block linked frame (> 64 KiB) with block checksums, content checksum, content size, and dict_id.
+    var big_corpus = Vec.[u8].with_capacity(140000usize)
+    for _ in 0usize..16usize {
+        Vec.extend_from_slice(inout big_corpus, cv)
+    }
+    let bv = Vec.as_slice(big_corpus)
+    let linked_opts = Lz4FrameOptions.{
+        level: 6u8,
+        block_max_size: Lz4BlockSize.Max64KB,
+        block_independence: false,
+        block_checksum: true,
+        content_checksum: true,
+        content_size: Option.[u64].Some(u64.from(Slice.len(bv))),
+        dict_id: Option.[u32].Some(0x12345678u32),
+    }
+    let f_linked = compress_frame_with_options(bv, linked_opts) catch |_| Vec.[u8].new()
+    assert(Vec.len(f_linked) < Slice.len(bv))
+    let f_linked_dec = decompress_frame(Vec.as_slice(f_linked)) catch |_| Vec.[u8].new()
+    assert(lz4_bytes_eq(Vec.as_slice(f_linked_dec), bv))
+
+    // Incompressible block falls back to uncompressed block flag (0x80000000).
+    var rand_block = Vec.[u8].with_capacity(64usize)
+    var st_rng: u32 = 0x12345678u32
+    for _ in 0usize..64usize {
+        st_rng = (st_rng *% 1664525u32) +% 1013904223u32
+        Vec.push(inout rand_block, u8.trunc(st_rng >> 24u32))
+    }
+    let f_incomp = compress_frame(Vec.as_slice(rand_block))
+    let blk_word = bin.read_u32_le(Vec.as_slice(f_incomp), 7usize)
+    assert((blk_word & 0x80000000u32) != 0u32)
+    let f_incomp_dec = decompress_frame(Vec.as_slice(f_incomp)) catch |_| Vec.[u8].new()
+    assert(lz4_bytes_eq(Vec.as_slice(f_incomp_dec), Vec.as_slice(rand_block)))
+
+    // Concatenated frames plus skippable frame.
+    let sk = encode_skippable_frame(7u8, "SKIP-PAYLOAD") catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.len(sk) == 20usize)
+    let f2 = compress_frame("second-frame-data")
+    var multi = Vec.[u8].with_capacity(Vec.len(sk) + Vec.len(f_default) + Vec.len(f2))
+    Vec.extend_from_slice(inout multi, Vec.as_slice(sk))
+    Vec.extend_from_slice(inout multi, Vec.as_slice(f_default))
+    Vec.extend_from_slice(inout multi, Vec.as_slice(f2))
+    let multi_dec = decompress_frame(Vec.as_slice(multi)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.len(multi_dec) == (Slice.len(cv) + 17usize))
+    assert(lz4_bytes_eq(Slice.sub(Vec.as_slice(multi_dec), 0usize, Slice.len(cv)), cv))
+    assert(lz4_bytes_eq(Slice.sub(Vec.as_slice(multi_dec), Slice.len(cv), Vec.len(multi_dec)), "second-frame-data"))
+
+    // Corrupted header checksum, block checksum, and content checksum fail properly.
+    var bad_hc = Vec.[u8].with_capacity(Vec.len(f_linked))
+    Vec.extend_from_slice(inout bad_hc, Vec.as_slice(f_linked))
+    bad_hc[18usize] = bad_hc[18usize] ^ 0xFFu8
+    var saw_hc_err = false
+    let _ = decompress_frame(Vec.as_slice(bad_hc)) catch |e| {
+        saw_hc_err = Lz4Error.eq(in e, in Lz4Error.HeaderChecksumMismatch)
+        Vec.[u8].new()
+    }
+    assert(saw_hc_err)
+
+    var bad_bc = Vec.[u8].with_capacity(Vec.len(f_linked))
+    Vec.extend_from_slice(inout bad_bc, Vec.as_slice(f_linked))
+    let bsize0 = usize.from(bin.read_u32_le(Vec.as_slice(bad_bc), 19usize) & 0x7FFFFFFFu32)
+    let bchk_off = 23usize + bsize0
+    bad_bc[bchk_off] = bad_bc[bchk_off] ^ 0xFFu8
+    var saw_bc_err = false
+    let _ = decompress_frame(Vec.as_slice(bad_bc)) catch |e| {
+        saw_bc_err = Lz4Error.eq(in e, in Lz4Error.BlockChecksumMismatch)
+        Vec.[u8].new()
+    }
+    assert(saw_bc_err)
+
+    var bad_cc = Vec.[u8].with_capacity(Vec.len(f_default))
+    Vec.extend_from_slice(inout bad_cc, Vec.as_slice(f_default))
+    let last_i = Vec.len(bad_cc) - 1usize
+    bad_cc[last_i] = bad_cc[last_i] ^ 0x01u8
+    var saw_cc_err = false
+    let _ = decompress_frame(Vec.as_slice(bad_cc)) catch |e| {
+        saw_cc_err = Lz4Error.eq(in e, in Lz4Error.ContentChecksumMismatch)
+        Vec.[u8].new()
+    }
+    assert(saw_cc_err)
+
+    // 3. Streaming Lz4FrameEncoder and Lz4FrameDecoder with small chunked reads and linked blocks.
+    let stream_opts = Lz4FrameOptions.{
+        level: 4u8,
+        block_max_size: Lz4BlockSize.Max64KB,
+        block_independence: false,
+        block_checksum: true,
+        content_checksum: true,
+        content_size: Option.[u64].Some(u64.from(Slice.len(bv))),
+        dict_id: Option.[u32].None,
+    }
+    var enc = Lz4FrameEncoder.[stream.Cursor].with_options(stream.Cursor.new(), stream_opts) catch |_| {
+        assert(false)
+        Lz4FrameEncoder.[stream.Cursor].new(stream.Cursor.new())
+    }
+    var wpos: usize = 0usize
+    loop {
+        if wpos >= Slice.len(bv) {
+            break
+        }
+        let step = if (Slice.len(bv) - wpos) < 1337usize { Slice.len(bv) - wpos } else { 1337usize }
+        let _ = (stream.write_all(inout enc, Slice.sub(bv, wpos, wpos + step)) catch |_| assert(false))
+        wpos = wpos + step
+    }
+    let encoded_cur = Lz4FrameEncoder.[stream.Cursor].finish(move enc) catch |_| {
+        assert(false)
+        stream.Cursor.new()
+    }
+
+    // Stream-decode full multi-block linked frame via Lz4FrameDecoder with tiny 37-byte destination chunks.
+    var dec = Lz4FrameDecoder.[stream.Cursor].new(stream.Cursor.from_bytes(stream.Cursor.as_slice(in encoded_cur)))
+    var streamed_out = Vec.[u8].new()
+    var tiny_out = TinyOutBuf37.{ ..zeroed }
+    loop {
+        var om = Slice.as_mut(inout tiny_out.bytes)
+        let nr = Lz4FrameDecoder.[stream.Cursor].read(inout dec, inout om) catch |_| {
+            assert(false)
+            0usize
+        }
+        if nr == 0usize {
+            break
+        }
+        Vec.extend_from_slice(inout streamed_out, Slice.sub(Slice.as_view(tiny_out.bytes), 0usize, nr))
+    }
+    assert(lz4_bytes_eq(Vec.as_slice(streamed_out), bv))
+
+    // Stream-decode concatenated skippable + two frames through a 3-byte chunked reader.
+    var tcr = TinyChunkReader.{ ..zeroed }
+    let ms = Vec.as_slice(multi)
+    assert(Slice.len(ms) <= 4096usize)
+    for i in 0usize..Slice.len(ms) {
+        tcr.data[i] = ms[i]
+    }
+    tcr.len = Slice.len(ms)
+    tcr.step = 3usize
+    var dec2 = Lz4FrameDecoder.[TinyChunkReader].new(move tcr)
+    var dec2_out = Vec.[u8].new()
+    let _ = (stream.read_to_end(inout dec2, inout dec2_out) catch |_| {
+        assert(false)
+        0usize
+    })
+    assert(lz4_bytes_eq(Vec.as_slice(dec2_out), Vec.as_slice(multi_dec)))
+}
+
+test "lz4 block hc dictionary frame and streaming codecs have zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(8388608usize, 8192usize)
+    with Alloc = ta {
+        verify_lz4_all()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
+}

@@ -3,9 +3,12 @@
 
 module std/time/civil
 
-// Pure portable civil calendar (Date, Time, DateTime) and RFC 3339 parsing and formatting.
+// Pure portable civil calendar, date arithmetic, ISO weeks, RFC 8536 TZif, RFC 3339, and strftime/strptime.
 
+import std/encoding/bin as bin
 import std/mem as mem
+import std/text/str as str
+import std/time/duration as duration
 import std/traits as traits
 
 pub const SECONDS_PER_MINUTE: i64 = 60i64
@@ -20,6 +23,17 @@ const MIN_UNIX_SECS_FOR_I64_NANOS: i64 = -9223372037i64
 const MIN_UNIX_SUBSEC_FOR_I64_NANOS: u32 = 145224192u32
 const I64_MAX_VAL: i64 = 9223372036854775807i64
 const I64_MIN_VAL: i64 = -9223372036854775807i64 - 1i64
+const I32_MAX_I64: i64 = 2147483647i64
+const I32_MIN_I64: i64 = -2147483648i64
+const MAX_DURATION_SECS_CIVIL: u64 = 200000000000000000u64
+
+const TZIF_MAX_TRANSITIONS: u32 = 1000000u32
+const TZIF_MAX_TYPES: u32 = 256u32
+const TZIF_MAX_CHARS: u32 = 65536u32
+const TZIF_MAX_LEAPS: u32 = 10000u32
+const TZIF_RULE_JN: u8 = 0u8
+const TZIF_RULE_N: u8 = 1u8
+const TZIF_RULE_MWD: u8 = 2u8
 
 // Error returned when constructing or parsing civil date, time, or RFC 3339 values.
 @flat
@@ -404,6 +418,26 @@ impl Date {
         let day = parse_2_digits(s, 8usize)?
         Self.new(year, month, day)?
     }
+
+    // Adds signed days to d, returning None if d is invalid or the result overflows i32 years.
+    pub fn add_days(d: Self, days: i64) -> Option[Self] {
+        add_days(d, days)
+    }
+
+    // Returns signed days from a to b such that add_days(a, days_between(a, b)) equals b.
+    pub fn days_between(a: Self, b: Self) -> i64 {
+        days_between(a, b)
+    }
+
+    // Returns the ISO 8601 week-based year and week number for d.
+    pub fn iso_week(d: Self) -> IsoWeek {
+        iso_week(d)
+    }
+
+    // Converts an ISO 8601 week date (year, week 1..=53, weekday 1..=7) into a Date.
+    pub fn from_iso_week(year: i32, week: u8, weekday: u8) -> Option[Self] {
+        from_iso_week(year, week, weekday)
+    }
 }
 
 impl traits.Eq for Date {
@@ -747,6 +781,16 @@ impl DateTime {
     pub fn parse_rfc3339(s: Str) -> Self fails CivilError {
         parse_rfc3339(s)?
     }
+
+    // Adds a non-negative Duration to dt while preserving its UTC offset, returning None on overflow.
+    pub fn checked_add_duration(dt: Self, dur: duration.Duration) -> Option[Self] {
+        checked_add_duration(dt, dur)
+    }
+
+    // Subtracts a non-negative Duration from dt while preserving its UTC offset, returning None on underflow.
+    pub fn checked_sub_duration(dt: Self, dur: duration.Duration) -> Option[Self] {
+        checked_sub_duration(dt, dur)
+    }
 }
 
 impl traits.Eq for DateTime {
@@ -898,6 +942,1675 @@ pub fn parse_rfc3339(s: Str) -> DateTime fails CivilError {
     DateTime.new(date, time, offset_secs)?
 }
 
+// ---- Date Arithmetic and ISO 8601 Week ----
+
+fn checked_add_i64(a: i64, b: i64) -> Option[i64] {
+    if (b > 0i64) and (a > (I64_MAX_VAL - b)) {
+        return Option.[i64].None
+    }
+    if (b < 0i64) and (a < (I64_MIN_VAL - b)) {
+        return Option.[i64].None
+    }
+    Option.[i64].Some(a + b)
+}
+
+fn checked_sub_i64(a: i64, b: i64) -> Option[i64] {
+    if (b < 0i64) and (a > (I64_MAX_VAL + b)) {
+        return Option.[i64].None
+    }
+    if (b > 0i64) and (a < (I64_MIN_VAL + b)) {
+        return Option.[i64].None
+    }
+    Option.[i64].Some(a - b)
+}
+
+fn from_unix_days_checked(days: i64) -> Option[Date] {
+    if (days > (I64_MAX_VAL - 719468i64)) or (days < (I64_MIN_VAL + 719468i64 + 146096i64)) {
+        return Option.[Date].None
+    }
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - (era * 146097i64)
+    let yoe = (doe - (doe / 1460i64) + (doe / 36524i64) - (doe / 146096i64)) / 365i64
+    let y = yoe + (era * 400i64)
+    let doy = doe - ((365i64 * yoe) + (yoe / 4i64) - (yoe / 100i64))
+    let mp = ((5i64 * doy) + 2i64) / 153i64
+    let day = doy - (((153i64 * mp) + 2i64) / 5i64) + 1i64
+    let month = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let year = y + (if month <= 2i64 { 1i64 } else { 0i64 })
+    if (year < I32_MIN_I64) or (year > I32_MAX_I64) {
+        return Option.[Date].None
+    }
+    Option.[Date].Some(Date.{
+        year: i32.trunc(year),
+        month: u8.trunc(month),
+        day: u8.trunc(day),
+    })
+}
+
+fn datetime_from_local_secs_checked(local_secs: i64, nanosecond: u32, offset_secs: i32) -> Option[DateTime] {
+    let days = div_euclid_i64(local_secs, SECONDS_PER_DAY)
+    let date = match from_unix_days_checked(days) {
+        .Some(d) => d,
+        .None => { return Option.[DateTime].None }
+    }
+    let sod = u32.trunc(rem_euclid_i64(local_secs, SECONDS_PER_DAY))
+    Option.[DateTime].Some(DateTime.{
+        date: date,
+        time: Time.{
+            hour: u8.trunc(sod / 3600u32),
+            minute: u8.trunc((sod % 3600u32) / 60u32),
+            second: u8.trunc(sod % 60u32),
+            nanosecond: nanosecond,
+        },
+        offset_secs: offset_secs,
+    })
+}
+
+// Adds signed days to d, returning None when d is invalid or the resulting year overflows i32.
+pub fn add_days(d: Date, days: i64) -> Option[Date] {
+    if !Date.is_valid(d) {
+        return Option.[Date].None
+    }
+    let base = Date.to_unix_days(d)
+    var sum: i64 = 0i64
+    match checked_add_i64(base, days) {
+        .Some(v) => { sum = v }
+        .None => { return Option.[Date].None }
+    }
+    from_unix_days_checked(sum)
+}
+
+// Returns the signed number of days from a to b.
+pub fn days_between(a: Date, b: Date) -> i64 {
+    Date.to_unix_days(b) - Date.to_unix_days(a)
+}
+
+// Adds dur to dt while keeping its UTC offset, returning None on overflow.
+pub fn checked_add_duration(dt: DateTime, dur: duration.Duration) -> Option[DateTime] {
+    if (!Date.is_valid(dt.date)) or (!Time.is_valid(dt.time)) {
+        return Option.[DateTime].None
+    }
+    let dur_secs = duration.Duration.as_secs(dur)
+    if dur_secs > MAX_DURATION_SECS_CIVIL {
+        return Option.[DateTime].None
+    }
+    let dur_ns = duration.Duration.subsec_nanos(dur)
+    var total_ns = u64.from(dt.time.nanosecond) + u64.from(dur_ns)
+    var carry: u64 = 0u64
+    if total_ns >= 1000000000u64 {
+        total_ns = total_ns - 1000000000u64
+        carry = 1u64
+    }
+    let add_secs = i64.trunc(dur_secs + carry)
+    let local_days = Date.to_unix_days(dt.date)
+    let local_sod = i64.from(Time.seconds_since_midnight(dt.time))
+    let local_secs = (local_days * SECONDS_PER_DAY) + local_sod
+    var next_local: i64 = 0i64
+    match checked_add_i64(local_secs, add_secs) {
+        .Some(v) => { next_local = v }
+        .None => { return Option.[DateTime].None }
+    }
+    datetime_from_local_secs_checked(next_local, u32.trunc(total_ns), dt.offset_secs)
+}
+
+// Subtracts dur from dt while keeping its UTC offset, returning None on underflow.
+pub fn checked_sub_duration(dt: DateTime, dur: duration.Duration) -> Option[DateTime] {
+    if (!Date.is_valid(dt.date)) or (!Time.is_valid(dt.time)) {
+        return Option.[DateTime].None
+    }
+    let dur_secs = duration.Duration.as_secs(dur)
+    if dur_secs > MAX_DURATION_SECS_CIVIL {
+        return Option.[DateTime].None
+    }
+    let dur_ns = duration.Duration.subsec_nanos(dur)
+    var borrow: u64 = 0u64
+    var res_ns: u32 = 0u32
+    if dt.time.nanosecond >= dur_ns {
+        res_ns = dt.time.nanosecond - dur_ns
+    } else {
+        res_ns = (dt.time.nanosecond + 1000000000u32) - dur_ns
+        borrow = 1u64
+    }
+    let sub_secs = i64.trunc(dur_secs + borrow)
+    let local_days = Date.to_unix_days(dt.date)
+    let local_sod = i64.from(Time.seconds_since_midnight(dt.time))
+    let local_secs = (local_days * SECONDS_PER_DAY) + local_sod
+    var next_local: i64 = 0i64
+    match checked_sub_i64(local_secs, sub_secs) {
+        .Some(v) => { next_local = v }
+        .None => { return Option.[DateTime].None }
+    }
+    datetime_from_local_secs_checked(next_local, res_ns, dt.offset_secs)
+}
+
+// ISO 8601 week-based year and week number (1..=53).
+@flat
+pub struct IsoWeek {
+    year: i32,
+    week: u8,
+}
+
+impl traits.Eq for IsoWeek {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        (a.year == b.year) and (a.week == b.week)
+    }
+}
+
+impl traits.Ord for IsoWeek {
+    pub fn cmp(in a: Self, in b: Self) -> i32 {
+        let yc = i32.cmp(a.year, b.year)
+        if yc != 0 {
+            return yc
+        }
+        u8.cmp(a.week, b.week)
+    }
+}
+
+impl traits.Display for IsoWeek {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        push_four_digit_year(inout out, self.year)
+        String.push_str(inout out, "-W")
+        push_two_digits(inout out, self.week)
+    }
+}
+
+impl traits.Debug for IsoWeek {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "IsoWeek(")
+        push_four_digit_year(inout out, self.year)
+        String.push_str(inout out, "-W")
+        push_two_digits(inout out, self.week)
+        push_byte(inout out, ')')
+    }
+}
+
+// Returns the number of ISO 8601 weeks (52 or 53) in year.
+pub fn iso_weeks_in_year(year: i32) -> u8 {
+    let jan1 = Date.{ year: year, month: 1u8, day: 1u8 }
+    let w = Date.weekday(jan1)
+    if Weekday.eq(w, Weekday.Thursday) {
+        return 53u8
+    }
+    if is_leap_year(year) and Weekday.eq(w, Weekday.Wednesday) {
+        return 53u8
+    }
+    52u8
+}
+
+// Returns the ISO 8601 week-based year and week number for d.
+pub fn iso_week(d: Date) -> IsoWeek {
+    let doy = i64.from(Date.day_of_year(d))
+    let dow = i64.from(Weekday.number_from_monday(Date.weekday(d)))
+    let w = (doy - dow + 10i64) / 7i64
+    if w < 1i64 {
+        if i64.from(d.year) <= I32_MIN_I64 {
+            return IsoWeek.{ year: d.year, week: 1u8 }
+        }
+        let prev_year = d.year - 1
+        return IsoWeek.{ year: prev_year, week: iso_weeks_in_year(prev_year) }
+    }
+    let max_w = i64.from(iso_weeks_in_year(d.year))
+    if w > max_w {
+        if i64.from(d.year) >= I32_MAX_I64 {
+            return IsoWeek.{ year: d.year, week: u8.trunc(max_w) }
+        }
+        return IsoWeek.{ year: d.year + 1, week: 1u8 }
+    }
+    IsoWeek.{ year: d.year, week: u8.trunc(w) }
+}
+
+// Converts an ISO 8601 week date (year, week 1..=53, weekday 1=Monday..=7=Sunday) into a Date.
+pub fn from_iso_week(year: i32, week: u8, weekday: u8) -> Option[Date] {
+    if (weekday < 1u8) or (weekday > 7u8) {
+        return Option.[Date].None
+    }
+    if (week < 1u8) or (week > iso_weeks_in_year(year)) {
+        return Option.[Date].None
+    }
+    let jan4 = Date.{ year: year, month: 1u8, day: 4u8 }
+    let jan4_days = Date.to_unix_days(jan4)
+    let jan4_dow = i64.from(Weekday.number_from_monday(Date.weekday(jan4)))
+    let week1_mon = jan4_days - (jan4_dow - 1i64)
+    let delta = ((i64.from(week) - 1i64) * 7i64) + (i64.from(weekday) - 1i64)
+    var target: i64 = 0i64
+    match checked_add_i64(week1_mon, delta) {
+        .Some(v) => { target = v }
+        .None => { return Option.[Date].None }
+    }
+    from_unix_days_checked(target)
+}
+
+// ---- RFC 8536 TZif (v1/v2/v3) Binary Parser and POSIX TZ Evaluator ----
+
+// Error returned when parsing RFC 8536 TZif binary time zone files.
+@flat
+pub enum TzifError {
+    InvalidMagic,
+    UnsupportedVersion,
+    UnexpectedEof,
+    InvalidHeader,
+    InvalidData,
+    InvalidPosixTz,
+}
+
+impl traits.Eq for TzifError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .InvalidMagic => match b { .InvalidMagic => true, _ => false },
+            .UnsupportedVersion => match b { .UnsupportedVersion => true, _ => false },
+            .UnexpectedEof => match b { .UnexpectedEof => true, _ => false },
+            .InvalidHeader => match b { .InvalidHeader => true, _ => false },
+            .InvalidData => match b { .InvalidData => true, _ => false },
+            .InvalidPosixTz => match b { .InvalidPosixTz => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for TzifError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .InvalidMagic => String.push_str(inout out, "invalid TZif magic"),
+            .UnsupportedVersion => String.push_str(inout out, "unsupported TZif version"),
+            .UnexpectedEof => String.push_str(inout out, "unexpected end of TZif data"),
+            .InvalidHeader => String.push_str(inout out, "invalid TZif header"),
+            .InvalidData => String.push_str(inout out, "invalid TZif transition data"),
+            .InvalidPosixTz => String.push_str(inout out, "invalid POSIX TZ footer"),
+        }
+    }
+}
+
+impl traits.Debug for TzifError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .InvalidMagic => String.push_str(inout out, "TzifError.InvalidMagic"),
+            .UnsupportedVersion => String.push_str(inout out, "TzifError.UnsupportedVersion"),
+            .UnexpectedEof => String.push_str(inout out, "TzifError.UnexpectedEof"),
+            .InvalidHeader => String.push_str(inout out, "TzifError.InvalidHeader"),
+            .InvalidData => String.push_str(inout out, "TzifError.InvalidData"),
+            .InvalidPosixTz => String.push_str(inout out, "TzifError.InvalidPosixTz"),
+        }
+    }
+}
+
+// Resolved local time zone offset, DST flag, and short designation.
+@flat
+pub struct TzOffset {
+    offset_secs: i32,
+    is_dst: bool,
+    abbr_buf: [u8; 16],
+    abbr_len: u8,
+}
+
+impl TzOffset {
+    // Returns the short time zone designation such as "UTC", "EST", or "EDT".
+    pub fn abbreviation(in self: Self) -> String needs Alloc {
+        String.from_str(Slice.sub(Slice.as_view(self.abbr_buf), 0usize, usize.from(self.abbr_len)))
+    }
+
+    // Reports whether the time zone designation equals expected without allocating.
+    pub fn abbreviation_eq(self: Self, expected: Str) -> bool {
+        let n = usize.from(self.abbr_len)
+        if Slice.len(expected) != n {
+            return false
+        }
+        for i in 0usize..n {
+            if self.abbr_buf[i] != expected[i] {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl traits.Eq for TzOffset {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        if (a.offset_secs != b.offset_secs) or (a.is_dst != b.is_dst) or (a.abbr_len != b.abbr_len) {
+            return false
+        }
+        let n = usize.from(a.abbr_len)
+        for i in 0usize..n {
+            if a.abbr_buf[i] != b.abbr_buf[i] {
+                return false
+            }
+        }
+        true
+    }
+}
+
+@flat
+struct TzLocalType {
+    utoff: i32,
+    is_dst: bool,
+    desig_idx: u8,
+}
+
+@flat
+struct PosixTransitionRule {
+    kind: u8,
+    value_a: u16,
+    value_b: u8,
+    value_c: u8,
+    time_secs: i32,
+}
+
+@flat
+struct PosixTzSpec {
+    valid: bool,
+    std_offset: i32,
+    std_abbr: [u8; 16],
+    std_abbr_len: u8,
+    has_dst: bool,
+    dst_offset: i32,
+    dst_abbr: [u8; 16],
+    dst_abbr_len: u8,
+    dst_start: PosixTransitionRule,
+    dst_end: PosixTransitionRule,
+}
+
+// Parsed RFC 8536 TZif time zone database entry.
+pub struct TzifZone {
+    version: u8,
+    transitions: Vec[i64],
+    transition_types: Vec[u8],
+    types: Vec[TzLocalType],
+    designations: Vec[u8],
+    posix_tz: PosixTzSpec,
+}
+
+@flat
+struct TzifHeader {
+    version: u8,
+    isutcnt: u32,
+    isstdcnt: u32,
+    leapcnt: u32,
+    timecnt: u32,
+    typecnt: u32,
+    charcnt: u32,
+}
+
+fn parse_tzif_header(data: view [u8], pos: usize) -> TzifHeader fails TzifError {
+    if (Slice.len(data) - pos) < 44usize {
+        fail TzifError.UnexpectedEof
+    }
+    if (data[pos] != 'T') or (data[pos + 1usize] != 'Z') or (data[pos + 2usize] != 'i') or (data[pos + 3usize] != 'f') {
+        fail TzifError.InvalidMagic
+    }
+    let ver_byte = data[pos + 4usize]
+    var ver: u8 = 0u8
+    if ver_byte == 0u8 {
+        ver = 1u8
+    } else if ver_byte == '2' {
+        ver = 2u8
+    } else if ver_byte == '3' {
+        ver = 3u8
+    } else {
+        fail TzifError.UnsupportedVersion
+    }
+
+    let isutcnt = bin.read_u32_be(data, pos + 20usize)
+    let isstdcnt = bin.read_u32_be(data, pos + 24usize)
+    let leapcnt = bin.read_u32_be(data, pos + 28usize)
+    let timecnt = bin.read_u32_be(data, pos + 32usize)
+    let typecnt = bin.read_u32_be(data, pos + 36usize)
+    let charcnt = bin.read_u32_be(data, pos + 40usize)
+
+    if (typecnt == 0u32) or (typecnt > TZIF_MAX_TYPES) or (charcnt == 0u32) or (charcnt > TZIF_MAX_CHARS) {
+        fail TzifError.InvalidHeader
+    }
+    if (timecnt > TZIF_MAX_TRANSITIONS) or (leapcnt > TZIF_MAX_LEAPS) {
+        fail TzifError.InvalidHeader
+    }
+    if ((isutcnt != 0u32) and (isutcnt != typecnt)) or ((isstdcnt != 0u32) and (isstdcnt != typecnt)) {
+        fail TzifError.InvalidHeader
+    }
+
+    TzifHeader.{
+        version: ver,
+        isutcnt: isutcnt,
+        isstdcnt: isstdcnt,
+        leapcnt: leapcnt,
+        timecnt: timecnt,
+        typecnt: typecnt,
+        charcnt: charcnt,
+    }
+}
+
+fn posix_parse_uint(s: Str, inout pos: usize, max_digits: usize) -> u32 fails TzifError {
+    let n = Slice.len(s)
+    var val: u32 = 0u32
+    var count: usize = 0usize
+    loop {
+        if (pos >= n) or (count >= max_digits) {
+            break
+        }
+        let b = s[pos]
+        if (b < '0') or (b > '9') {
+            break
+        }
+        val = (val * 10u32) + u32.from(b - '0')
+        pos = pos + 1usize
+        count = count + 1usize
+    }
+    if count == 0usize {
+        fail TzifError.InvalidPosixTz
+    }
+    val
+}
+
+fn posix_parse_abbr(s: Str, inout pos: usize) -> ([u8; 16], u8) fails TzifError {
+    let n = Slice.len(s)
+    if pos >= n {
+        fail TzifError.InvalidPosixTz
+    }
+    var out: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var olen: usize = 0usize
+
+    if s[pos] == '<' {
+        pos = pos + 1usize
+        var closed = false
+        loop {
+            if pos >= n {
+                break
+            }
+            let b = s[pos]
+            pos = pos + 1usize
+            if b == '>' {
+                closed = true
+                break
+            }
+            let ok = ((b >= 'A') and (b <= 'Z')) or ((b >= 'a') and (b <= 'z')) or
+                ((b >= '0') and (b <= '9')) or (b == '+') or (b == '-')
+            if !ok {
+                fail TzifError.InvalidPosixTz
+            }
+            if olen < 16usize {
+                out[olen] = b
+                olen = olen + 1usize
+            }
+        }
+        if (!closed) or (olen < 3usize) {
+            fail TzifError.InvalidPosixTz
+        }
+        return (out, u8.trunc(olen))
+    }
+
+    loop {
+        if pos >= n {
+            break
+        }
+        let b = s[pos]
+        let is_alpha = ((b >= 'A') and (b <= 'Z')) or ((b >= 'a') and (b <= 'z'))
+        if !is_alpha {
+            break
+        }
+        if olen < 16usize {
+            out[olen] = b
+            olen = olen + 1usize
+        }
+        pos = pos + 1usize
+    }
+    if olen < 3usize {
+        fail TzifError.InvalidPosixTz
+    }
+    (out, u8.trunc(olen))
+}
+
+// Parses a signed POSIX hh[:mm[:ss]] duration in seconds with max_hours bound.
+fn posix_parse_hms(s: Str, inout pos: usize, max_hours: u32, allow_neg: bool) -> i32 fails TzifError {
+    let n = Slice.len(s)
+    var neg = false
+    if pos < n {
+        if s[pos] == '-' {
+            if !allow_neg {
+                fail TzifError.InvalidPosixTz
+            }
+            neg = true
+            pos = pos + 1usize
+        } else if s[pos] == '+' {
+            pos = pos + 1usize
+        }
+    }
+    let hours = posix_parse_uint(s, inout pos, 3usize)?
+    if hours > max_hours {
+        fail TzifError.InvalidPosixTz
+    }
+    var mins: u32 = 0u32
+    var secs: u32 = 0u32
+    if (pos < n) and (s[pos] == ':') {
+        pos = pos + 1usize
+        mins = posix_parse_uint(s, inout pos, 2usize)?
+        if mins > 59u32 {
+            fail TzifError.InvalidPosixTz
+        }
+        if (pos < n) and (s[pos] == ':') {
+            pos = pos + 1usize
+            secs = posix_parse_uint(s, inout pos, 2usize)?
+            if secs > 59u32 {
+                fail TzifError.InvalidPosixTz
+            }
+        }
+    }
+    let mag = i32.trunc((hours * 3600u32) + (mins * 60u32) + secs)
+    if neg { -mag } else { mag }
+}
+
+fn posix_parse_rule(s: Str, inout pos: usize, tzif_version: u8) -> PosixTransitionRule fails TzifError {
+    let n = Slice.len(s)
+    if pos >= n {
+        fail TzifError.InvalidPosixTz
+    }
+    var kind: u8 = TZIF_RULE_N
+    var va: u16 = 0u16
+    var vb: u8 = 0u8
+    var vc: u8 = 0u8
+
+    if s[pos] == 'J' {
+        pos = pos + 1usize
+        let day = posix_parse_uint(s, inout pos, 3usize)?
+        if (day < 1u32) or (day > 365u32) {
+            fail TzifError.InvalidPosixTz
+        }
+        kind = TZIF_RULE_JN
+        va = u16.trunc(day)
+    } else if s[pos] == 'M' {
+        pos = pos + 1usize
+        let month = posix_parse_uint(s, inout pos, 2usize)?
+        if (month < 1u32) or (month > 12u32) or (pos >= n) or (s[pos] != '.') {
+            fail TzifError.InvalidPosixTz
+        }
+        pos = pos + 1usize
+        let week = posix_parse_uint(s, inout pos, 1usize)?
+        if (week < 1u32) or (week > 5u32) or (pos >= n) or (s[pos] != '.') {
+            fail TzifError.InvalidPosixTz
+        }
+        pos = pos + 1usize
+        let dow = posix_parse_uint(s, inout pos, 1usize)?
+        if dow > 6u32 {
+            fail TzifError.InvalidPosixTz
+        }
+        kind = TZIF_RULE_MWD
+        va = u16.trunc(month)
+        vb = u8.trunc(week)
+        vc = u8.trunc(dow)
+    } else {
+        let day = posix_parse_uint(s, inout pos, 3usize)?
+        if day > 365u32 {
+            fail TzifError.InvalidPosixTz
+        }
+        kind = TZIF_RULE_N
+        va = u16.trunc(day)
+    }
+
+    var tsecs: i32 = 7200
+    if (pos < n) and (s[pos] == '/') {
+        pos = pos + 1usize
+        let rule_max_h: u32 = if tzif_version >= 3u8 { 167u32 } else { 24u32 }
+        let allow_neg = tzif_version >= 3u8
+        tsecs = posix_parse_hms(s, inout pos, rule_max_h, allow_neg)?
+    }
+
+    PosixTransitionRule.{
+        kind: kind,
+        value_a: va,
+        value_b: vb,
+        value_c: vc,
+        time_secs: tsecs,
+    }
+}
+
+fn parse_posix_tz_string(s: Str, tzif_version: u8) -> PosixTzSpec fails TzifError {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return PosixTzSpec.{ ..zeroed }
+    }
+    var pos: usize = 0usize
+    let (std_abbr, std_len) = posix_parse_abbr(s, inout pos)?
+    // POSIX TZ offsets are inverted relative to UTC east offsets.
+    let std_raw = posix_parse_hms(s, inout pos, 24u32, true)?
+    let std_utoff = -std_raw
+    if (std_utoff < -86399) or (std_utoff > 86399) {
+        fail TzifError.InvalidPosixTz
+    }
+
+    var spec = PosixTzSpec.{ ..zeroed }
+    spec.valid = true
+    spec.std_offset = std_utoff
+    spec.std_abbr = std_abbr
+    spec.std_abbr_len = std_len
+
+    if pos >= n {
+        return spec
+    }
+
+    let (dst_abbr, dst_len) = posix_parse_abbr(s, inout pos)?
+    var dst_utoff = std_utoff + 3600
+    if (pos < n) and (s[pos] != ',') {
+        let dst_raw = posix_parse_hms(s, inout pos, 24u32, true)?
+        dst_utoff = -dst_raw
+    }
+    if (dst_utoff < -86399) or (dst_utoff > 86399) {
+        fail TzifError.InvalidPosixTz
+    }
+    if (pos >= n) or (s[pos] != ',') {
+        fail TzifError.InvalidPosixTz
+    }
+    pos = pos + 1usize
+    let start_rule = posix_parse_rule(s, inout pos, tzif_version)?
+    if (pos >= n) or (s[pos] != ',') {
+        fail TzifError.InvalidPosixTz
+    }
+    pos = pos + 1usize
+    let end_rule = posix_parse_rule(s, inout pos, tzif_version)?
+    if pos != n {
+        fail TzifError.InvalidPosixTz
+    }
+
+    spec.has_dst = true
+    spec.dst_offset = dst_utoff
+    spec.dst_abbr = dst_abbr
+    spec.dst_abbr_len = dst_len
+    spec.dst_start = start_rule
+    spec.dst_end = end_rule
+    spec
+}
+
+fn rule_midnight_unix_secs(year: i32, rule: PosixTransitionRule) -> i64 {
+    if rule.kind == TZIF_RULE_JN {
+        let jan1 = Date.to_unix_days(Date.{ year: year, month: 1u8, day: 1u8 })
+        var off = i64.from(rule.value_a) - 1i64
+        if is_leap_year(year) and (rule.value_a >= 60u16) {
+            off = off + 1i64
+        }
+        return (jan1 + off) * SECONDS_PER_DAY
+    }
+    if rule.kind == TZIF_RULE_N {
+        let jan1 = Date.to_unix_days(Date.{ year: year, month: 1u8, day: 1u8 })
+        return (jan1 + i64.from(rule.value_a)) * SECONDS_PER_DAY
+    }
+    // Handle Mm.w.d rules with month 1..=12, week 1..=5, and weekday 0=Sun..=6=Sat.
+    let month = u8.trunc(rule.value_a)
+    let first = Date.{ year: year, month: month, day: 1u8 }
+    let first_dow = Weekday.zero_from_sunday(Date.weekday(first))
+    let target_dow = rule.value_c
+    let diff = if target_dow >= first_dow {
+        target_dow - first_dow
+    } else {
+        (7u8 - first_dow) + target_dow
+    }
+    var day_num = 1u8 + diff + ((rule.value_b - 1u8) * 7u8)
+    let dim = days_in_month(year, month)
+    if day_num > dim {
+        day_num = day_num - 7u8
+    }
+    Date.to_unix_days(Date.{ year: year, month: month, day: day_num }) * SECONDS_PER_DAY
+}
+
+fn eval_posix_tz(in spec: PosixTzSpec, unix_sec: i64) -> TzOffset {
+    let std_res = TzOffset.{
+        offset_secs: spec.std_offset,
+        is_dst: false,
+        abbr_buf: spec.std_abbr,
+        abbr_len: spec.std_abbr_len,
+    }
+    if !spec.has_dst {
+        return std_res
+    }
+
+    // Approximate civil year safely without signed overflow on extreme timestamps.
+    var approx_local: i64 = 0i64
+    match checked_add_i64(unix_sec, i64.from(spec.std_offset)) {
+        .Some(v) => { approx_local = v }
+        .None => { return std_res }
+    }
+    let approx_days = div_euclid_i64(approx_local, SECONDS_PER_DAY)
+    var approx_date = Date.default()
+    match from_unix_days_checked(approx_days) {
+        .Some(d) => { approx_date = d }
+        .None => { return std_res }
+    }
+    let base_year = approx_date.year
+    if (i64.from(base_year) <= (I32_MIN_I64 + 1i64)) or (i64.from(base_year) >= (I32_MAX_I64 - 1i64)) {
+        return std_res
+    }
+
+    var latest_ts = I64_MIN_VAL
+    var latest_is_dst = false
+    var has_latest = false
+
+    for yi in 0usize..3usize {
+        let y = (base_year - 1) + i32.trunc(yi)
+        let s_mid = rule_midnight_unix_secs(y, spec.dst_start)
+        match checked_add_i64(s_mid, i64.from(spec.dst_start.time_secs)) {
+            .Some(s_loc) => {
+                match checked_sub_i64(s_loc, i64.from(spec.std_offset)) {
+                    .Some(s_ts) => {
+                        if s_ts <= unix_sec {
+                            if (!has_latest) or (s_ts >= latest_ts) {
+                                has_latest = true
+                                latest_ts = s_ts
+                                latest_is_dst = true
+                            }
+                        }
+                    }
+                    .None => {},
+                }
+            }
+            .None => {},
+        }
+        let e_mid = rule_midnight_unix_secs(y, spec.dst_end)
+        match checked_add_i64(e_mid, i64.from(spec.dst_end.time_secs)) {
+            .Some(e_loc) => {
+                match checked_sub_i64(e_loc, i64.from(spec.dst_offset)) {
+                    .Some(e_ts) => {
+                        if e_ts <= unix_sec {
+                            if (!has_latest) or (e_ts >= latest_ts) {
+                                has_latest = true
+                                latest_ts = e_ts
+                                latest_is_dst = false
+                            }
+                        }
+                    }
+                    .None => {},
+                }
+            }
+            .None => {},
+        }
+    }
+
+    if latest_is_dst {
+        return TzOffset.{
+            offset_secs: spec.dst_offset,
+            is_dst: true,
+            abbr_buf: spec.dst_abbr,
+            abbr_len: spec.dst_abbr_len,
+        }
+    }
+    std_res
+}
+
+fn tzif_make_offset_from_type(in zone: TzifZone, type_idx: usize) -> TzOffset {
+    let lt = zone.types[type_idx]
+    var abbr: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var alen: usize = 0usize
+    let dpool = Vec.as_slice(zone.designations)
+    let dlen = Slice.len(dpool)
+    var p = usize.from(lt.desig_idx)
+    loop {
+        if (p >= dlen) or (dpool[p] == 0u8) or (alen >= 16usize) {
+            break
+        }
+        abbr[alen] = dpool[p]
+        alen = alen + 1usize
+        p = p + 1usize
+    }
+    TzOffset.{
+        offset_secs: lt.utoff,
+        is_dst: lt.is_dst,
+        abbr_buf: abbr,
+        abbr_len: u8.trunc(alen),
+    }
+}
+
+fn parse_tzif_data_block(
+    bytes: view [u8],
+    inout pos: usize,
+    hdr: TzifHeader,
+    is_64bit: bool,
+) -> (Vec[i64], Vec[u8], Vec[TzLocalType], Vec[u8]) needs Alloc fails TzifError {
+    let n = Slice.len(bytes)
+    let time_sz: u64 = if is_64bit { 8u64 } else { 4u64 }
+    let leap_sz: u64 = if is_64bit { 12u64 } else { 8u64 }
+    let need_u64 = (u64.from(hdr.timecnt) * (time_sz + 1u64)) +
+    (u64.from(hdr.typecnt) * 6u64) +
+    u64.from(hdr.charcnt) +
+    (u64.from(hdr.leapcnt) * leap_sz) +
+    u64.from(hdr.isstdcnt) +
+    u64.from(hdr.isutcnt)
+    if need_u64 > u64.from(n - pos) {
+        fail TzifError.UnexpectedEof
+    }
+
+    let tcnt = usize.from(hdr.timecnt)
+    var transitions = Vec.[i64].with_capacity(tcnt)
+    for i in 0usize..tcnt {
+        let ts = if is_64bit {
+            let v = bitcast.[i64](bin.read_u64_be(bytes, pos))
+            pos = pos + 8usize
+            v
+        } else {
+            let v = i64.from(bitcast.[i32](bin.read_u32_be(bytes, pos)))
+            pos = pos + 4usize
+            v
+        }
+        if (i > 0usize) and (ts <= transitions[i - 1usize]) {
+            fail TzifError.InvalidData
+        }
+        Vec.push(inout transitions, ts)
+    }
+
+    var ttypes = Vec.[u8].with_capacity(tcnt)
+    for _ in 0usize..tcnt {
+        let idx = bytes[pos]
+        pos = pos + 1usize
+        if u32.from(idx) >= hdr.typecnt {
+            fail TzifError.InvalidData
+        }
+        Vec.push(inout ttypes, idx)
+    }
+
+    let tycnt = usize.from(hdr.typecnt)
+    var types = Vec.[TzLocalType].with_capacity(tycnt)
+    for _ in 0usize..tycnt {
+        let utoff = bitcast.[i32](bin.read_u32_be(bytes, pos))
+        let dst_b = bytes[pos + 4usize]
+        let desig = bytes[pos + 5usize]
+        pos = pos + 6usize
+        if (utoff < -86399) or (utoff > 86399) {
+            fail TzifError.InvalidData
+        }
+        if (dst_b > 1u8) or (u32.from(desig) >= hdr.charcnt) {
+            fail TzifError.InvalidData
+        }
+        Vec.push(inout types, TzLocalType.{
+            utoff: utoff,
+            is_dst: dst_b == 1u8,
+            desig_idx: desig,
+        })
+    }
+
+    let ccnt = usize.from(hdr.charcnt)
+    var desigs = Vec.[u8].with_capacity(ccnt)
+    Vec.extend_from_slice(inout desigs, Slice.sub(bytes, pos, pos + ccnt))
+    pos = pos + ccnt
+    if desigs[ccnt - 1usize] != 0u8 {
+        fail TzifError.InvalidData
+    }
+
+    // Skip leap second records and UT/standard indicator bytes.
+    let skip_tail = (usize.from(hdr.leapcnt) * usize.trunc(leap_sz)) +
+    usize.from(hdr.isstdcnt) +
+    usize.from(hdr.isutcnt)
+    pos = pos + skip_tail
+
+    (move transitions, move ttypes, move types, move desigs)
+}
+
+impl TzifZone {
+    // Parses an RFC 8536 TZif v1, v2, or v3 binary payload from a byte slice.
+    pub fn parse(bytes: view [u8]) -> Self needs Alloc fails TzifError {
+        let n = Slice.len(bytes)
+        let hdr1 = parse_tzif_header(bytes, 0usize)?
+        var pos: usize = 44usize
+
+        if hdr1.version == 1u8 {
+            let (tr, tt, ty, dg) = parse_tzif_data_block(bytes, inout pos, hdr1, false)?
+            return Self.{
+                version: 1u8,
+                transitions: move tr,
+                transition_types: move tt,
+                types: move ty,
+                designations: move dg,
+                posix_tz: PosixTzSpec.{ ..zeroed },
+            }
+        }
+
+        // Skip v1 data block and parse the 64-bit v2/v3 header and data block.
+        let v1_skip = (u64.from(hdr1.timecnt) * 5u64) +
+        (u64.from(hdr1.typecnt) * 6u64) +
+        u64.from(hdr1.charcnt) +
+        (u64.from(hdr1.leapcnt) * 8u64) +
+        u64.from(hdr1.isstdcnt) +
+        u64.from(hdr1.isutcnt)
+        if v1_skip > u64.from(n - pos) {
+            fail TzifError.UnexpectedEof
+        }
+        pos = pos + usize.trunc(v1_skip)
+
+        let hdr2 = parse_tzif_header(bytes, pos)?
+        if hdr2.version != hdr1.version {
+            fail TzifError.InvalidHeader
+        }
+        pos = pos + 44usize
+
+        let (tr2, tt2, ty2, dg2) = parse_tzif_data_block(bytes, inout pos, hdr2, true)?
+
+        // Parse mandatory LF-delimited footer containing optional POSIX TZ string.
+        if (pos >= n) or (bytes[pos] != '\n') {
+            fail TzifError.InvalidPosixTz
+        }
+        let fstart = pos + 1usize
+        var fend = fstart
+        loop {
+            if (fend >= n) or (bytes[fend] == '\n') {
+                break
+            }
+            fend = fend + 1usize
+        }
+        if (fend >= n) or ((fend + 1usize) != n) {
+            fail TzifError.InvalidPosixTz
+        }
+        let tz_str = Slice.sub(bytes, fstart, fend)
+        let posix_spec = parse_posix_tz_string(tz_str, hdr2.version)?
+
+        Self.{
+            version: hdr2.version,
+            transitions: move tr2,
+            transition_types: move tt2,
+            types: move ty2,
+            designations: move dg2,
+            posix_tz: posix_spec,
+        }
+    }
+
+    // Returns the parsed TZif format version (1, 2, or 3).
+    pub fn version(in self: Self) -> u8 {
+        self.version
+    }
+
+    // Returns the number of explicit transition timestamps stored in the zone.
+    pub fn transition_count(in self: Self) -> usize {
+        Vec.len(self.transitions)
+    }
+
+    // Resolves the local UTC offset, DST flag, and designation at unix_sec.
+    pub fn offset_at(in self: Self, unix_sec: i64) -> TzOffset {
+        offset_at(in self, unix_sec)
+    }
+
+    // Converts unix_sec to a local DateTime using zone's offset at that instant.
+    pub fn to_local(in self: Self, unix_sec: i64) -> DateTime {
+        to_local(in self, unix_sec)
+    }
+}
+
+// Resolves the local UTC offset, DST flag, and designation of zone at unix_sec.
+pub fn offset_at(in zone: TzifZone, unix_sec: i64) -> TzOffset {
+    let tlen = Vec.len(zone.transitions)
+    if tlen == 0usize {
+        if zone.posix_tz.valid {
+            return eval_posix_tz(in zone.posix_tz, unix_sec)
+        }
+        return tzif_make_offset_from_type(in zone, 0usize)
+    }
+
+    if unix_sec < zone.transitions[0usize] {
+        return tzif_make_offset_from_type(in zone, 0usize)
+    }
+
+    let last = tlen - 1usize
+    if unix_sec >= zone.transitions[last] {
+        if zone.posix_tz.valid {
+            return eval_posix_tz(in zone.posix_tz, unix_sec)
+        }
+        return tzif_make_offset_from_type(in zone, usize.from(zone.transition_types[last]))
+    }
+
+    // Binary search for largest index lo where transitions[lo] <= unix_sec.
+    var lo: usize = 0usize
+    var hi = last
+    loop {
+        if lo >= hi {
+            break
+        }
+        let mid = lo + ((hi - lo + 1usize) / 2usize)
+        if zone.transitions[mid] <= unix_sec {
+            lo = mid
+        } else {
+            hi = mid - 1usize
+        }
+    }
+    tzif_make_offset_from_type(in zone, usize.from(zone.transition_types[lo]))
+}
+
+// Converts unix_sec to a local DateTime using zone's active UTC offset.
+pub fn to_local(in zone: TzifZone, unix_sec: i64) -> DateTime {
+    let off = offset_at(in zone, unix_sec)
+    let local_secs = match checked_add_i64(unix_sec, i64.from(off.offset_secs)) {
+        .Some(v) => v,
+        .None => if off.offset_secs >= 0 { I64_MAX_VAL } else { I64_MIN_VAL },
+    }
+    datetime_from_local_secs(local_secs, 0u32, off.offset_secs)
+}
+
+// ---- strftime and strptime ----
+
+fn month_short_name(month: u8) -> Str {
+    if month == 1u8 { return "Jan" }
+    if month == 2u8 { return "Feb" }
+    if month == 3u8 { return "Mar" }
+    if month == 4u8 { return "Apr" }
+    if month == 5u8 { return "May" }
+    if month == 6u8 { return "Jun" }
+    if month == 7u8 { return "Jul" }
+    if month == 8u8 { return "Aug" }
+    if month == 9u8 { return "Sep" }
+    if month == 10u8 { return "Oct" }
+    if month == 11u8 { return "Nov" }
+    "Dec"
+}
+
+fn month_full_name(month: u8) -> Str {
+    if month == 1u8 { return "January" }
+    if month == 2u8 { return "February" }
+    if month == 3u8 { return "March" }
+    if month == 4u8 { return "April" }
+    if month == 5u8 { return "May" }
+    if month == 6u8 { return "June" }
+    if month == 7u8 { return "July" }
+    if month == 8u8 { return "August" }
+    if month == 9u8 { return "September" }
+    if month == 10u8 { return "October" }
+    if month == 11u8 { return "November" }
+    "December"
+}
+
+fn push_three_digits(inout out: String, v: u16) needs Alloc {
+    var buf: [u8; 3] = [
+        '0' + u8.trunc((v / 100u16) % 10u16),
+        '0' + u8.trunc((v / 10u16) % 10u16),
+        '0' + u8.trunc(v % 10u16),
+    ]
+    String.push_str(inout out, Slice.as_view(buf))
+}
+
+fn push_z_offset(inout out: String, offset_secs: i32) needs Alloc {
+    let abs_off = if offset_secs < 0 {
+        push_byte(inout out, '-')
+        0u32 -% u32.trunc(offset_secs)
+    } else {
+        push_byte(inout out, '+')
+        u32.from(offset_secs)
+    }
+    let off_h = u8.trunc(abs_off / 3600u32)
+    let off_m = u8.trunc((abs_off % 3600u32) / 60u32)
+    push_two_digits(inout out, off_h)
+    push_two_digits(inout out, off_m)
+}
+
+// Formats dt using standard strftime specifiers including date, time, ISO week, weekday, month, and offset.
+pub fn format_strftime(dt: DateTime, fmt: Str) -> String needs Alloc {
+    let n = Slice.len(fmt)
+    var out = String.with_capacity(n + 16usize)
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        let ch = fmt[i]
+        if (ch != '%') or ((i + 1usize) >= n) {
+            push_byte(inout out, ch)
+            i = i + 1usize
+            continue
+        }
+        let spec = fmt[i + 1usize]
+        i = i + 2usize
+        if spec == '%' {
+            push_byte(inout out, '%')
+        } else if spec == 'Y' {
+            push_four_digit_year(inout out, dt.date.year)
+        } else if spec == 'm' {
+            push_two_digits(inout out, dt.date.month)
+        } else if spec == 'd' {
+            push_two_digits(inout out, dt.date.day)
+        } else if spec == 'H' {
+            push_two_digits(inout out, dt.time.hour)
+        } else if spec == 'M' {
+            push_two_digits(inout out, dt.time.minute)
+        } else if spec == 'S' {
+            push_two_digits(inout out, dt.time.second)
+        } else if spec == 'j' {
+            push_three_digits(inout out, Date.day_of_year(dt.date))
+        } else if spec == 'u' {
+            push_byte(inout out, '0' + Weekday.number_from_monday(Date.weekday(dt.date)))
+        } else if spec == 'w' {
+            push_byte(inout out, '0' + Weekday.zero_from_sunday(Date.weekday(dt.date)))
+        } else if spec == 'V' {
+            let iw = iso_week(dt.date)
+            push_two_digits(inout out, iw.week)
+        } else if spec == 'G' {
+            let iw = iso_week(dt.date)
+            push_four_digit_year(inout out, iw.year)
+        } else if spec == 'a' {
+            String.push_str(inout out, Weekday.short_name(Date.weekday(dt.date)))
+        } else if spec == 'A' {
+            String.push_str(inout out, Weekday.name(Date.weekday(dt.date)))
+        } else if spec == 'b' {
+            String.push_str(inout out, month_short_name(dt.date.month))
+        } else if spec == 'B' {
+            String.push_str(inout out, month_full_name(dt.date.month))
+        } else if spec == 'F' {
+            push_four_digit_year(inout out, dt.date.year)
+            push_byte(inout out, '-')
+            push_two_digits(inout out, dt.date.month)
+            push_byte(inout out, '-')
+            push_two_digits(inout out, dt.date.day)
+        } else if spec == 'T' {
+            push_two_digits(inout out, dt.time.hour)
+            push_byte(inout out, ':')
+            push_two_digits(inout out, dt.time.minute)
+            push_byte(inout out, ':')
+            push_two_digits(inout out, dt.time.second)
+        } else if spec == 'z' {
+            push_z_offset(inout out, dt.offset_secs)
+        } else {
+            push_byte(inout out, '%')
+            push_byte(inout out, spec)
+        }
+    }
+    move out
+}
+
+fn strptime_digits(s: Str, inout pos: usize, exact: usize) -> Option[u32] {
+    let n = Slice.len(s)
+    if (n - pos) < exact {
+        return Option.[u32].None
+    }
+    var val: u32 = 0u32
+    for i in 0usize..exact {
+        let ch = s[pos + i]
+        if (ch < '0') or (ch > '9') {
+            return Option.[u32].None
+        }
+        val = (val * 10u32) + u32.from(ch - '0')
+    }
+    pos = pos + exact
+    Option.[u32].Some(val)
+}
+
+fn strptime_year(s: Str, inout pos: usize) -> Option[i32] {
+    let n = Slice.len(s)
+    var neg = false
+    if (pos < n) and (s[pos] == '-') {
+        neg = true
+        pos = pos + 1usize
+    }
+    var y: u32 = 0u32
+    match strptime_digits(s, inout pos, 4usize) {
+        .Some(v) => { y = v }
+        .None => { return Option.[i32].None }
+    }
+    let yi = i32.trunc(y)
+    Option.[i32].Some(if neg { -yi } else { yi })
+}
+
+fn strptime_match_prefix_ci(s: Str, pos: usize, word: Str) -> bool {
+    let wlen = Slice.len(word)
+    if (Slice.len(s) - pos) < wlen {
+        return false
+    }
+    str.eq_ignore_ascii_case(Slice.sub(s, pos, pos + wlen), word)
+}
+
+fn strptime_weekday_short(s: Str, inout pos: usize) -> Option[u8] {
+    let names: [Str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    for i in 0usize..7usize {
+        if strptime_match_prefix_ci(s, pos, names[i]) {
+            pos = pos + 3usize
+            return Option.[u8].Some(u8.trunc(i + 1usize))
+        }
+    }
+    Option.[u8].None
+}
+
+fn strptime_weekday_full(s: Str, inout pos: usize) -> Option[u8] {
+    let names: [Str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    for i in 0usize..7usize {
+        if strptime_match_prefix_ci(s, pos, names[i]) {
+            pos = pos + Slice.len(names[i])
+            return Option.[u8].Some(u8.trunc(i + 1usize))
+        }
+    }
+    Option.[u8].None
+}
+
+fn strptime_month_short(s: Str, inout pos: usize) -> Option[u8] {
+    for m in 1u8..13u8 {
+        let nm = month_short_name(m)
+        if strptime_match_prefix_ci(s, pos, nm) {
+            pos = pos + Slice.len(nm)
+            return Option.[u8].Some(m)
+        }
+    }
+    Option.[u8].None
+}
+
+fn strptime_month_full(s: Str, inout pos: usize) -> Option[u8] {
+    for m in 1u8..13u8 {
+        let nm = month_full_name(m)
+        if strptime_match_prefix_ci(s, pos, nm) {
+            pos = pos + Slice.len(nm)
+            return Option.[u8].Some(m)
+        }
+    }
+    Option.[u8].None
+}
+
+fn strptime_set_i32(inout has: bool, inout slot: i32, val: i32) -> bool {
+    if has and (slot != val) {
+        return false
+    }
+    slot = val
+    has = true
+    true
+}
+
+fn strptime_set_u8(inout has: bool, inout slot: u8, val: u8) -> bool {
+    if has and (slot != val) {
+        return false
+    }
+    slot = val
+    has = true
+    true
+}
+
+fn strptime_set_u16(inout has: bool, inout slot: u16, val: u16) -> bool {
+    if has and (slot != val) {
+        return false
+    }
+    slot = val
+    has = true
+    true
+}
+
+// Parses a civil DateTime from s according to strftime format specifiers.
+pub fn parse_strptime(s: Str, fmt: Str) -> Option[DateTime] {
+    let slen = Slice.len(s)
+    let flen = Slice.len(fmt)
+    var sp: usize = 0usize
+    var fp: usize = 0usize
+
+    var has_year = false
+    var year: i32 = 1970
+    var has_month = false
+    var month: u8 = 1u8
+    var has_day = false
+    var day: u8 = 1u8
+    var has_doy = false
+    var doy: u16 = 0u16
+    var has_iso_year = false
+    var iso_year: i32 = 1970
+    var has_iso_week = false
+    var iso_week_num: u8 = 1u8
+    var has_weekday = false
+    var weekday_iso: u8 = 1u8
+    var has_hour = false
+    var hour: u8 = 0u8
+    var has_minute = false
+    var minute: u8 = 0u8
+    var has_second = false
+    var second: u8 = 0u8
+    var has_offset = false
+    var offset_secs: i32 = 0
+
+    loop {
+        if fp >= flen {
+            break
+        }
+        let fc = fmt[fp]
+        if fc != '%' {
+            if (sp >= slen) or (s[sp] != fc) {
+                return Option.[DateTime].None
+            }
+            sp = sp + 1usize
+            fp = fp + 1usize
+            continue
+        }
+        if (fp + 1usize) >= flen {
+            return Option.[DateTime].None
+        }
+        let spec = fmt[fp + 1usize]
+        fp = fp + 2usize
+
+        if spec == '%' {
+            if (sp >= slen) or (s[sp] != '%') {
+                return Option.[DateTime].None
+            }
+            sp = sp + 1usize
+        } else if spec == 'Y' {
+            match strptime_year(s, inout sp) {
+                .Some(v) => {
+                    if !strptime_set_i32(inout has_year, inout year, v) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'm' {
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if (v < 1u32) or (v > 12u32) {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_month, inout month, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'd' {
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if (v < 1u32) or (v > 31u32) {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_day, inout day, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'H' {
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if v > 23u32 {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_hour, inout hour, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'M' {
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if v > 59u32 {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_minute, inout minute, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'S' {
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if v > 59u32 {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_second, inout second, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'j' {
+            match strptime_digits(s, inout sp, 3usize) {
+                .Some(v) => {
+                    if (v < 1u32) or (v > 366u32) {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u16(inout has_doy, inout doy, u16.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'u' {
+            match strptime_digits(s, inout sp, 1usize) {
+                .Some(v) => {
+                    if (v < 1u32) or (v > 7u32) {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_weekday, inout weekday_iso, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'w' {
+            match strptime_digits(s, inout sp, 1usize) {
+                .Some(v) => {
+                    if v > 6u32 {
+                        return Option.[DateTime].None
+                    }
+                    let iso_d = if v == 0u32 { 7u8 } else { u8.trunc(v) }
+                    if !strptime_set_u8(inout has_weekday, inout weekday_iso, iso_d) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'V' {
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if (v < 1u32) or (v > 53u32) {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_iso_week, inout iso_week_num, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'G' {
+            match strptime_year(s, inout sp) {
+                .Some(v) => {
+                    if !strptime_set_i32(inout has_iso_year, inout iso_year, v) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'a' {
+            match strptime_weekday_short(s, inout sp) {
+                .Some(v) => {
+                    if !strptime_set_u8(inout has_weekday, inout weekday_iso, v) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'A' {
+            match strptime_weekday_full(s, inout sp) {
+                .Some(v) => {
+                    if !strptime_set_u8(inout has_weekday, inout weekday_iso, v) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'b' {
+            match strptime_month_short(s, inout sp) {
+                .Some(v) => {
+                    if !strptime_set_u8(inout has_month, inout month, v) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'B' {
+            match strptime_month_full(s, inout sp) {
+                .Some(v) => {
+                    if !strptime_set_u8(inout has_month, inout month, v) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'F' {
+            match strptime_year(s, inout sp) {
+                .Some(v) => {
+                    if !strptime_set_i32(inout has_year, inout year, v) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+            if (sp >= slen) or (s[sp] != '-') {
+                return Option.[DateTime].None
+            }
+            sp = sp + 1usize
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if (v < 1u32) or (v > 12u32) {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_month, inout month, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+            if (sp >= slen) or (s[sp] != '-') {
+                return Option.[DateTime].None
+            }
+            sp = sp + 1usize
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if (v < 1u32) or (v > 31u32) {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_day, inout day, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'T' {
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if v > 23u32 {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_hour, inout hour, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+            if (sp >= slen) or (s[sp] != ':') {
+                return Option.[DateTime].None
+            }
+            sp = sp + 1usize
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if v > 59u32 {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_minute, inout minute, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+            if (sp >= slen) or (s[sp] != ':') {
+                return Option.[DateTime].None
+            }
+            sp = sp + 1usize
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if v > 59u32 {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_second, inout second, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'z' {
+            if sp >= slen {
+                return Option.[DateTime].None
+            }
+            let zc = s[sp]
+            var parsed_off: i32 = 0
+            if (zc == 'Z') or (zc == 'z') {
+                sp = sp + 1usize
+                parsed_off = 0
+            } else if (zc == '+') or (zc == '-') {
+                sp = sp + 1usize
+                var oh: u32 = 0u32
+                match strptime_digits(s, inout sp, 2usize) {
+                    .Some(v) => { oh = v }
+                    .None => { return Option.[DateTime].None }
+                }
+                if (sp < slen) and (s[sp] == ':') {
+                    sp = sp + 1usize
+                }
+                var om: u32 = 0u32
+                match strptime_digits(s, inout sp, 2usize) {
+                    .Some(v) => { om = v }
+                    .None => { return Option.[DateTime].None }
+                }
+                if (oh > 23u32) or (om > 59u32) {
+                    return Option.[DateTime].None
+                }
+                let mag = i32.trunc((oh * 3600u32) + (om * 60u32))
+                parsed_off = if zc == '-' { -mag } else { mag }
+            } else {
+                return Option.[DateTime].None
+            }
+            if !strptime_set_i32(inout has_offset, inout offset_secs, parsed_off) {
+                return Option.[DateTime].None
+            }
+        } else {
+            return Option.[DateTime].None
+        }
+    }
+
+    if sp != slen {
+        return Option.[DateTime].None
+    }
+
+    // Resolve the calendar Date from Y/m/d, Y/j, or G/V/u.
+    var resolved_date = Date.default()
+    if has_month or has_day or (has_year and (!has_doy) and (!has_iso_week)) {
+        let d_opt = Date.new(year, month, day) catch |_| {
+            return Option.[DateTime].None
+        }
+        resolved_date = d_opt
+    } else if has_doy {
+        let max_doy: u16 = if is_leap_year(year) { 366u16 } else { 365u16 }
+        if doy > max_doy {
+            return Option.[DateTime].None
+        }
+        let jan1 = Date.{ year: year, month: 1u8, day: 1u8 }
+        match add_days(jan1, i64.from(doy) - 1i64) {
+            .Some(d) => { resolved_date = d }
+            .None => { return Option.[DateTime].None }
+        }
+    } else if has_iso_year or has_iso_week {
+        let iy = if has_iso_year { iso_year } else { year }
+        let iw = if has_iso_week { iso_week_num } else { 1u8 }
+        let idow = if has_weekday { weekday_iso } else { 1u8 }
+        match from_iso_week(iy, iw, idow) {
+            .Some(d) => { resolved_date = d }
+            .None => { return Option.[DateTime].None }
+        }
+    }
+
+    // Verify consistency when redundant calendar fields were also provided.
+    if has_year and (resolved_date.year != year) {
+        return Option.[DateTime].None
+    }
+    if has_doy and (Date.day_of_year(resolved_date) != doy) {
+        return Option.[DateTime].None
+    }
+    if has_weekday and (Weekday.number_from_monday(Date.weekday(resolved_date)) != weekday_iso) {
+        return Option.[DateTime].None
+    }
+    if has_iso_year or has_iso_week {
+        let got_iw = iso_week(resolved_date)
+        if has_iso_year and (got_iw.year != iso_year) {
+            return Option.[DateTime].None
+        }
+        if has_iso_week and (got_iw.week != iso_week_num) {
+            return Option.[DateTime].None
+        }
+    }
+
+    let time = Time.new(hour, minute, second, 0u32) catch |_| {
+        return Option.[DateTime].None
+    }
+    let dt = DateTime.new(resolved_date, time, offset_secs) catch |_| {
+        return Option.[DateTime].None
+    }
+    Option.[DateTime].Some(dt)
+}
+
 fn assert_str_eq(s: String, expected: Str) {
     assert(String.as_str(s) == expected)
 }
@@ -988,6 +2701,243 @@ fn verify_civil_allocs() needs Alloc {
         assert(DateTime.eq(in rep, in epoch))
         assert(rep.offset_secs == valid_offs[i])
     }
+
+    // Date arithmetic and Duration arithmetic.
+    let d_leap = Date.new(2024, 2u8, 28u8) catch |_| Date.default()
+    match add_days(d_leap, 2i64) {
+        .Some(d2) => assert((d2.year == 2024) and (d2.month == 3u8) and (d2.day == 1u8)),
+        .None => assert(false),
+    }
+    match add_days(d_leap, -28i64) {
+        .Some(d2) => assert((d2.year == 2024) and (d2.month == 1u8) and (d2.day == 31u8)),
+        .None => assert(false),
+    }
+    assert(days_between(d_leap, Date.new(2024, 3u8, 1u8) catch |_| Date.default()) == 2i64)
+    assert(days_between(Date.new(2024, 3u8, 1u8) catch |_| Date.default(), d_leap) == -2i64)
+
+    let dt_base = DateTime.new(
+        d_leap,
+        Time.new(23u8, 59u8, 59u8, 700000000u32) catch |_| Time.midnight(),
+        3600,
+    ) catch |_| DateTime.default()
+    match checked_add_duration(dt_base, duration.Duration.from_millis(500u64)) {
+        .Some(dt2) => {
+            assert((dt2.date.year == 2024) and (dt2.date.month == 2u8) and (dt2.date.day == 29u8))
+            assert((dt2.time.hour == 0u8) and (dt2.time.minute == 0u8) and (dt2.time.second == 0u8))
+            assert((dt2.time.nanosecond == 200000000u32) and (dt2.offset_secs == 3600))
+            match checked_sub_duration(dt2, duration.Duration.from_millis(500u64)) {
+                .Some(dt3) => assert(DateTime.eq(in dt3, in dt_base) and (dt3.offset_secs == 3600)),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+
+    // ISO 8601 week calculation and round-trip.
+    let d_w53 = Date.new(2021, 1u8, 3u8) catch |_| Date.default()
+    let iw53 = iso_week(d_w53)
+    assert((iw53.year == 2020) and (iw53.week == 53u8))
+    assert_str_eq(traits.to_display_string(in iw53), "2020-W53")
+    match from_iso_week(2020, 53u8, 7u8) {
+        .Some(got) => assert(Date.eq(in got, in d_w53)),
+        .None => assert(false),
+    }
+    match from_iso_week(2025, 53u8, 1u8) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // RFC 8536 TZif v2 binary with 1 explicit transition and POSIX TZ footer (EST5EDT,M3.2.0,M11.1.0).
+    var tz_buf = bin.BinWriter.with_capacity(256usize)
+    // v1 header (empty transition table, 1 local type EST)
+    bin.BinWriter.write_bytes(inout tz_buf, "TZif2")
+    for _ in 0usize..15usize { bin.BinWriter.write_u8(inout tz_buf, 0u8) }
+    bin.BinWriter.write_u32_be(inout tz_buf, 0u32)
+    bin.BinWriter.write_u32_be(inout tz_buf, 0u32)
+    bin.BinWriter.write_u32_be(inout tz_buf, 0u32)
+    bin.BinWriter.write_u32_be(inout tz_buf, 0u32)
+    bin.BinWriter.write_u32_be(inout tz_buf, 1u32)
+    bin.BinWriter.write_u32_be(inout tz_buf, 4u32)
+    // v1 data (1 type + "EST\0")
+    bin.BinWriter.write_u32_be(inout tz_buf, bitcast.[u32](-18000))
+    bin.BinWriter.write_u8(inout tz_buf, 0u8)
+    bin.BinWriter.write_u8(inout tz_buf, 0u8)
+    bin.BinWriter.write_bytes(inout tz_buf, "EST")
+    bin.BinWriter.write_u8(inout tz_buf, 0u8)
+    // v2 header with 1 transition at 2024-03-10T07:00:00Z and 2 types EST (-5h) and EDT (-4h).
+    bin.BinWriter.write_bytes(inout tz_buf, "TZif2")
+    for _ in 0usize..15usize { bin.BinWriter.write_u8(inout tz_buf, 0u8) }
+    bin.BinWriter.write_u32_be(inout tz_buf, 0u32)
+    bin.BinWriter.write_u32_be(inout tz_buf, 0u32)
+    bin.BinWriter.write_u32_be(inout tz_buf, 0u32)
+    bin.BinWriter.write_u32_be(inout tz_buf, 1u32)
+    bin.BinWriter.write_u32_be(inout tz_buf, 2u32)
+    bin.BinWriter.write_u32_be(inout tz_buf, 8u32)
+    // v2 transition time (64-bit BE) + type index
+    bin.BinWriter.write_u64_be(inout tz_buf, 1710054000u64)
+    bin.BinWriter.write_u8(inout tz_buf, 1u8)
+    // v2 local types 0 for EST (-18000, dst=0) and 1 for EDT (-14400, dst=1).
+    bin.BinWriter.write_u32_be(inout tz_buf, bitcast.[u32](-18000))
+    bin.BinWriter.write_u8(inout tz_buf, 0u8)
+    bin.BinWriter.write_u8(inout tz_buf, 0u8)
+    bin.BinWriter.write_u32_be(inout tz_buf, bitcast.[u32](-14400))
+    bin.BinWriter.write_u8(inout tz_buf, 1u8)
+    bin.BinWriter.write_u8(inout tz_buf, 4u8)
+    // v2 designations "EST\0EDT\0"
+    bin.BinWriter.write_bytes(inout tz_buf, "EST")
+    bin.BinWriter.write_u8(inout tz_buf, 0u8)
+    bin.BinWriter.write_bytes(inout tz_buf, "EDT")
+    bin.BinWriter.write_u8(inout tz_buf, 0u8)
+    // v2 footer
+    bin.BinWriter.write_bytes(inout tz_buf, "\nEST5EDT,M3.2.0,M11.1.0\n")
+
+    let zone = TzifZone.parse(bin.BinWriter.as_slice(in tz_buf)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((TzifZone.version(in zone) == 2u8) and (TzifZone.transition_count(in zone) == 1usize))
+    // Before spring-forward (2024-03-10T06:59:59Z) -> EST -05:00.
+    let off_before = offset_at(in zone, 1710053999i64)
+    assert((off_before.offset_secs == -18000) and (!off_before.is_dst) and TzOffset.abbreviation_eq(off_before, "EST"))
+    assert_str_eq(TzOffset.abbreviation(in off_before), "EST")
+    // Check offset beyond last transition using POSIX TZ footer on 2026-07-04T12:00:00Z.
+    let july4_utc = DateTime.to_unix_secs(parse_rfc3339("2026-07-04T12:00:00Z") catch |_| DateTime.default())
+    let off_jul = offset_at(in zone, july4_utc)
+    assert((off_jul.offset_secs == -14400) and off_jul.is_dst and TzOffset.abbreviation_eq(off_jul, "EDT"))
+    let loc_jul = to_local(in zone, july4_utc)
+    assert((loc_jul.date.month == 7u8) and (loc_jul.date.day == 4u8) and (loc_jul.time.hour == 8u8))
+    // Check winter offset using POSIX TZ footer on 2026-12-25T15:00:00Z.
+    let dec25_utc = DateTime.to_unix_secs(parse_rfc3339("2026-12-25T15:00:00Z") catch |_| DateTime.default())
+    let off_dec = offset_at(in zone, dec25_utc)
+    assert((off_dec.offset_secs == -18000) and (!off_dec.is_dst) and TzOffset.abbreviation_eq(off_dec, "EST"))
+
+    // strftime and strptime round-trip across all specifiers.
+    let sf_dt = parse_rfc3339("2026-12-29T14:35:09-05:00") catch |_| DateTime.default()
+    let formatted = format_strftime(sf_dt, "%A %a %B %b %F %T %j %u %w %G-W%V %z %%")
+    assert(String.as_str(formatted) == "Tuesday Tue December Dec 2026-12-29 14:35:09 363 2 2 2026-W53 -0500 %")
+    match parse_strptime(String.as_str(formatted), "%A %a %B %b %F %T %j %u %w %G-W%V %z %%") {
+        .Some(parsed) => {
+            assert(DateTime.eq(in parsed, in sf_dt))
+            assert(parsed.offset_secs == -18000)
+        }
+        .None => assert(false),
+    }
+    // Contradictory calendar and duplicate specifiers must be rejected by parse_strptime.
+    match parse_strptime("Monday 2026-12-29", "%A %F") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match parse_strptime("1999 2020-W53-7", "%Y %G-W%V-%u") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match parse_strptime("Mon Tuesday 2026-12-29", "%a %A %F") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match parse_strptime("2026-12-29 10:00:00 11:00:00", "%F %T %T") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // Extreme timestamps on POSIX TZ footer and to_local do not overflow.
+    let ext_hi = offset_at(in zone, I64_MAX_VAL)
+    assert(ext_hi.offset_secs == -18000)
+    let _ = to_local(in zone, I64_MAX_VAL)
+    let _ = to_local(in zone, I64_MIN_VAL)
+
+    // Negative TZif tests for trailing footer bytes, invalid POSIX offset, out-of-range utoff, and non-NUL designations.
+    var tz_trailing = bin.BinWriter.with_capacity(256usize)
+    bin.BinWriter.write_bytes(inout tz_trailing, bin.BinWriter.as_slice(in tz_buf))
+    bin.BinWriter.write_u8(inout tz_trailing, 'X')
+    var saw_trailing = false
+    let _ = TzifZone.parse(bin.BinWriter.as_slice(in tz_trailing)) catch |e| {
+        saw_trailing = TzifError.eq(in e, in TzifError.InvalidPosixTz)
+        TzifZone.{
+            version: 0u8,
+            transitions: Vec.[i64].new(),
+            transition_types: Vec.[u8].new(),
+            types: Vec.[TzLocalType].new(),
+            designations: Vec.[u8].new(),
+            posix_tz: PosixTzSpec.{ ..zeroed },
+        }
+    }
+    assert(saw_trailing)
+
+    // Non-NUL-terminated v1 designations rejected with InvalidData.
+    var tz_nonul = bin.BinWriter.with_capacity(64usize)
+    bin.BinWriter.write_bytes(inout tz_nonul, "TZif")
+    bin.BinWriter.write_u8(inout tz_nonul, 0u8)
+    for _ in 0usize..15usize { bin.BinWriter.write_u8(inout tz_nonul, 0u8) }
+    bin.BinWriter.write_u32_be(inout tz_nonul, 0u32)
+    bin.BinWriter.write_u32_be(inout tz_nonul, 0u32)
+    bin.BinWriter.write_u32_be(inout tz_nonul, 0u32)
+    bin.BinWriter.write_u32_be(inout tz_nonul, 0u32)
+    bin.BinWriter.write_u32_be(inout tz_nonul, 1u32)
+    bin.BinWriter.write_u32_be(inout tz_nonul, 3u32)
+    bin.BinWriter.write_u32_be(inout tz_nonul, 0u32)
+    bin.BinWriter.write_u8(inout tz_nonul, 0u8)
+    bin.BinWriter.write_u8(inout tz_nonul, 0u8)
+    bin.BinWriter.write_bytes(inout tz_nonul, "UTC")
+    var saw_nonul = false
+    let _ = TzifZone.parse(bin.BinWriter.as_slice(in tz_nonul)) catch |e| {
+        saw_nonul = TzifError.eq(in e, in TzifError.InvalidData)
+        TzifZone.{
+            version: 0u8,
+            transitions: Vec.[i64].new(),
+            transition_types: Vec.[u8].new(),
+            types: Vec.[TzLocalType].new(),
+            designations: Vec.[u8].new(),
+            posix_tz: PosixTzSpec.{ ..zeroed },
+        }
+    }
+    assert(saw_nonul)
+
+    // Out-of-range ttinfo.utoff (i32.MIN) rejected with InvalidData.
+    var tz_bad_off = bin.BinWriter.with_capacity(64usize)
+    bin.BinWriter.write_bytes(inout tz_bad_off, "TZif")
+    bin.BinWriter.write_u8(inout tz_bad_off, 0u8)
+    for _ in 0usize..15usize { bin.BinWriter.write_u8(inout tz_bad_off, 0u8) }
+    bin.BinWriter.write_u32_be(inout tz_bad_off, 0u32)
+    bin.BinWriter.write_u32_be(inout tz_bad_off, 0u32)
+    bin.BinWriter.write_u32_be(inout tz_bad_off, 0u32)
+    bin.BinWriter.write_u32_be(inout tz_bad_off, 0u32)
+    bin.BinWriter.write_u32_be(inout tz_bad_off, 1u32)
+    bin.BinWriter.write_u32_be(inout tz_bad_off, 4u32)
+    bin.BinWriter.write_u32_be(inout tz_bad_off, 0x80000000u32)
+    bin.BinWriter.write_u8(inout tz_bad_off, 0u8)
+    bin.BinWriter.write_u8(inout tz_bad_off, 0u8)
+    bin.BinWriter.write_bytes(inout tz_bad_off, "UTC")
+    bin.BinWriter.write_u8(inout tz_bad_off, 0u8)
+    var saw_bad_utoff = false
+    let _ = TzifZone.parse(bin.BinWriter.as_slice(in tz_bad_off)) catch |e| {
+        saw_bad_utoff = TzifError.eq(in e, in TzifError.InvalidData)
+        TzifZone.{
+            version: 0u8,
+            transitions: Vec.[i64].new(),
+            transition_types: Vec.[u8].new(),
+            types: Vec.[TzLocalType].new(),
+            designations: Vec.[u8].new(),
+            posix_tz: PosixTzSpec.{ ..zeroed },
+        }
+    }
+    assert(saw_bad_utoff)
+
+    // Out-of-range POSIX TZ offset (EST25) rejected with InvalidPosixTz.
+    var saw_bad_posix = false
+    let _ = parse_posix_tz_string("EST25", 3u8) catch |e| {
+        saw_bad_posix = TzifError.eq(in e, in TzifError.InvalidPosixTz)
+        PosixTzSpec.{ ..zeroed }
+    }
+    assert(saw_bad_posix)
+
+    // TZif v2 rejects v3-only extended transition hour (/26).
+    var saw_v2_ext = false
+    let _ = parse_posix_tz_string("EST5EDT,M3.2.0/26,M11.1.0", 2u8) catch |e| {
+        saw_v2_ext = TzifError.eq(in e, in TzifError.InvalidPosixTz)
+        PosixTzSpec.{ ..zeroed }
+    }
+    assert(saw_v2_ext)
 }
 
 test "civil calendar leap years hinnant roundtrip weekday and strict rfc3339 validation" {
