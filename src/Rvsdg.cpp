@@ -304,6 +304,8 @@ const char* rvsdgOpName(RvsdgOp op)
         return "SamplerSampleLod";
     case RvsdgOp::SamplerSize:
         return "SamplerSize";
+    case RvsdgOp::SamplerTexelFetch:
+        return "SamplerTexelFetch";
     case RvsdgOp::LocalAlloc:
         return "LocalAlloc";
     case RvsdgOp::LocalLoad:
@@ -1578,9 +1580,12 @@ private:
             return m_graph.addNode(region, RvsdgOp::SimdFloor, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
         case TargetKind::SimdCeil:
             return m_graph.addNode(region, RvsdgOp::SimdCeil, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
-        case TargetKind::GpuMath:
+        case TargetKind::GpuMath: {
+            const auto mop = static_cast<GpuMathOp>(m_sema.nodeTargets[id]);
+            const bool isDeriv = (mop == GpuMathOp::Dpdx || mop == GpuMathOp::Dpdy || mop == GpuMathOp::Fwidth);
             return m_graph.addNode(region, RvsdgOp::GpuMath, ty, sp, id, argVals, 0, m_sema.nodeTargets[id], 0,
-                                   fpFlags(ty));
+                                   isDeriv ? 0U : fpFlags(ty));
+        }
         case TargetKind::GpuDiscard: {
             const RvsdgNodeId dn = m_graph.addNode(region, RvsdgOp::GpuDiscard, kUnitType, sp, id, {m_state});
             m_state = dn;
@@ -1594,7 +1599,10 @@ private:
             return m_graph.addNode(region, RvsdgOp::SamplerSampleLod, ty, sp, id, argVals, 0, m_sema.nodeTargets[id], 0,
                                    0);
         case TargetKind::SamplerSize:
-            return m_graph.addNode(region, RvsdgOp::SamplerSize, ty, sp, id, argVals, 0, 0, 0, 0);
+            return m_graph.addNode(region, RvsdgOp::SamplerSize, ty, sp, id, argVals, 0, m_sema.nodeTargets[id], 0, 0);
+        case TargetKind::SamplerTexelFetch:
+            return m_graph.addNode(region, RvsdgOp::SamplerTexelFetch, ty, sp, id, argVals, 0, m_sema.nodeTargets[id],
+                                   0, 0);
         case TargetKind::UniformGet:
             if (argVals.size() == 1U) {
                 return argVals[0];

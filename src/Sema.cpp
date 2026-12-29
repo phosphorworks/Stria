@@ -62,7 +62,7 @@ struct SemaSmallTypeSet
     }
 };
 
-bool isPathUnderDir(const std::filesystem::path& target, const std::filesystem::path& root)
+bool isEmbedPathUnderRoot(const std::filesystem::path& target, const std::filesystem::path& root)
 {
     if (root.empty()) {
         return true;
@@ -5175,11 +5175,17 @@ private:
         if (name == "i32x2") {
             return m_out.types.internSimdVec(kI32Type, 2);
         }
+        if (name == "i32x3") {
+            return m_out.types.internSimdVec(kI32Type, 3);
+        }
         if (name == "i32x4") {
             return m_out.types.internSimdVec(kI32Type, 4);
         }
         if (name == "u32x2") {
             return m_out.types.internSimdVec(kU32Type, 2);
+        }
+        if (name == "u32x3") {
+            return m_out.types.internSimdVec(kU32Type, 3);
         }
         if (name == "u32x4") {
             return m_out.types.internSimdVec(kU32Type, 4);
@@ -5579,11 +5585,11 @@ private:
         bool hasBuiltIn = false;
         ShaderBuiltIn builtIn = ShaderBuiltIn::None;
         std::string builtInName;
-        bool isFlat = false;
+        uint8_t interpFlags = 0;
         bool hasBinding = false;
         uint32_t setIdx = 0;
         uint32_t bindingIdx = 0;
-        Span flatSpan{};
+        Span interpSpan{};
     };
 
     ParsedShaderSlotAttrs parseShaderSlotAttrs(uint32_t attrStart, uint32_t attrCount, ShaderStage stage, bool isOutput,
@@ -5686,30 +5692,43 @@ private:
                                   "unknown '@builtin' name '" + std::string(bname) + "'");
                 }
             } else if (aname == "interp") {
-                if (ac != 1U) {
+                if (ac == 0U) {
                     m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr],
-                                  "'@interp' requires 1 interpolation mode such as '@interp(flat)'");
+                                  "'@interp' requires at least 1 interpolation mode such as '@interp(flat)'");
                     continue;
                 }
-                const NodeId arg = listItem(as, 0);
-                std::string_view mname;
-                if (m_ast.names[arg] != kInvalidSym || !parseIdentOrDot(m_ast.a[arg], mname)) {
-                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr], "'@interp' expects 'flat'");
-                    continue;
-                }
-                if (mname == "flat") {
-                    out.isFlat = true;
-                    out.flatSpan = m_ast.spans[attr];
-                } else {
-                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr],
-                                  "unknown '@interp' mode '" + std::string(mname) + "', expected 'flat'");
+                for (uint32_t j = 0; j < ac; ++j) {
+                    const NodeId arg = listItem(as, j);
+                    std::string_view mname;
+                    if (m_ast.names[arg] != kInvalidSym || !parseIdentOrDot(m_ast.a[arg], mname)) {
+                        m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr],
+                                      "'@interp' expects 'flat', 'noperspective', 'centroid' or 'sample'");
+                        continue;
+                    }
+                    if (mname == "flat") {
+                        out.interpFlags |= kShaderInterpFlat;
+                        out.interpSpan = m_ast.spans[attr];
+                    } else if (mname == "noperspective") {
+                        out.interpFlags |= kShaderInterpNoPerspective;
+                        out.interpSpan = m_ast.spans[attr];
+                    } else if (mname == "centroid") {
+                        out.interpFlags |= kShaderInterpCentroid;
+                        out.interpSpan = m_ast.spans[attr];
+                    } else if (mname == "sample") {
+                        out.interpFlags |= kShaderInterpSample;
+                        out.interpSpan = m_ast.spans[attr];
+                    } else {
+                        m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr],
+                                      "unknown '@interp' mode '" + std::string(mname)
+                                          + "', expected 'flat', 'noperspective', 'centroid' or 'sample'");
+                    }
                 }
             } else if (aname == "flat_interp") {
                 if (ac != 0U) {
                     m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr], "'@flat_interp' takes no arguments");
                 }
-                out.isFlat = true;
-                out.flatSpan = m_ast.spans[attr];
+                out.interpFlags |= kShaderInterpFlat;
+                out.interpSpan = m_ast.spans[attr];
             } else if (aname == "binding") {
                 if (!allowBinding) {
                     m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr],
@@ -5765,12 +5784,20 @@ private:
                               "unsupported shader attribute '@" + std::string(aname) + "'");
             }
         }
-        if (out.isFlat) {
-            const bool flatStageOk =
+        if (out.interpFlags != 0U) {
+            const bool interpStageOk =
                 (stage == ShaderStage::Fragment && !isOutput) || (stage == ShaderStage::Vertex && isOutput);
-            if (!out.hasLocation || !flatStageOk) {
-                m_diags.error("E_SEMA_SHADER_ATTR", out.flatSpan,
-                              "'@interp(flat)' is only valid on '@location' '@vertex' outputs or '@fragment' inputs");
+            if (!out.hasLocation || !interpStageOk) {
+                m_diags.error("E_SEMA_SHADER_ATTR", out.interpSpan,
+                              "'@interp(...)' is only valid on '@location' '@vertex' outputs or '@fragment' inputs");
+            }
+            if ((out.interpFlags & kShaderInterpFlat) != 0U && (out.interpFlags & ~kShaderInterpFlat) != 0U) {
+                m_diags.error("E_SEMA_SHADER_ATTR", out.interpSpan,
+                              "'@interp(flat)' cannot be combined with other interpolation qualifiers");
+            }
+            if ((out.interpFlags & kShaderInterpCentroid) != 0U && (out.interpFlags & kShaderInterpSample) != 0U) {
+                m_diags.error("E_SEMA_SHADER_ATTR", out.interpSpan,
+                              "'@interp(centroid)' and '@interp(sample)' cannot be combined");
             }
         }
         return out;
@@ -5939,7 +5966,7 @@ private:
                                       "invalid stage input type '" + m_out.types.format(pt, m_strings)
                                           + "' for '@location'");
                     } else if (stage == ShaderStage::Fragment && m_out.types.isShaderIntegerIoType(pt)
-                               && !attrs.isFlat) {
+                               && (attrs.interpFlags & kShaderInterpFlat) == 0U) {
                         m_diags.error("E_SEMA_SHADER_ATTR", pSpan,
                                       "integer '@fragment' input '" + std::string(m_strings.view(p.name))
                                           + "' requires '@interp(flat)'");
@@ -5949,7 +5976,7 @@ private:
                     b.paramIdx = paramIdx;
                     b.elemType = pt;
                     b.location = attrs.location;
-                    b.isFlat = attrs.isFlat;
+                    b.interpFlags = attrs.interpFlags;
                     ki.bindings.push_back(b);
                 } else if (attrs.hasBuiltIn) {
                     if (attrs.builtIn != ShaderBuiltIn::None) {
@@ -6119,7 +6146,7 @@ private:
                                               "invalid shader output field type '" + m_out.types.format(fty, m_strings)
                                                   + "'");
                             } else if (stage == ShaderStage::Vertex && m_out.types.isShaderIntegerIoType(fty)
-                                       && !fattrs.isFlat) {
+                                       && (fattrs.interpFlags & kShaderInterpFlat) == 0U) {
                                 m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[fnode],
                                               "integer '@vertex' output field '"
                                                   + std::string(m_strings.view(m_ast.names[fnode]))
@@ -6130,7 +6157,7 @@ private:
                             of.type = fty;
                             of.isBuiltIn = false;
                             of.location = fattrs.location;
-                            of.isFlat = fattrs.isFlat;
+                            of.interpFlags = fattrs.interpFlags;
                             ki.outputs.push_back(of);
                         } else if (fattrs.builtIn != ShaderBuiltIn::None) {
                             if (!seenOutBuiltIns.insert(static_cast<uint8_t>(fattrs.builtIn)).second) {
@@ -6158,7 +6185,7 @@ private:
                 of.type = fn.returnType;
                 of.isBuiltIn = false;
                 of.location = 0;
-                of.isFlat = false;
+                of.interpFlags = 0;
                 ki.outputs.push_back(of);
             } else {
                 m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[decl],
@@ -6361,6 +6388,39 @@ private:
         return kErrorType;
     }
 
+    bool isShaderHelperValueType(TypeId ty) const
+    {
+        if (ty == kErrorType || ty == kBoolType || ty == kU32Type || ty == kI32Type || ty == kF32Type) {
+            return true;
+        }
+        const TypeKind k = m_out.types.kindOf(ty);
+        if (k == TypeKind::Distinct) {
+            return isShaderHelperValueType(m_out.types.distinctInfo(ty).underlying);
+        }
+        if (k == TypeKind::SimdVec) {
+            const auto& sv = m_out.types.simdVecInfo(ty);
+            return (sv.elem == kU32Type || sv.elem == kI32Type || sv.elem == kF32Type)
+                && (sv.lanes == 2U || sv.lanes == 3U || sv.lanes == 4U);
+        }
+        if (k == TypeKind::Array) {
+            const auto& ai = m_out.types.arrayInfo(ty);
+            return ai.length > 0 && isShaderHelperValueType(ai.elem);
+        }
+        if (k == TypeKind::Struct) {
+            const auto& si = m_out.types.structInfo(ty);
+            if (si.isLinear || si.isView || si.isOpaque || si.isCppOpaque || si.isUnion || si.fields.empty()) {
+                return false;
+            }
+            for (const auto& f : si.fields) {
+                if (!isShaderHelperValueType(f.type)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
     void checkKernelCallGraphRecursion()
     {
         if (m_out.kernels.empty()) {
@@ -6459,6 +6519,193 @@ private:
                 collectCalls(collectCalls, fi, m_ast.d[m_out.fns[fi].declNode]);
             }
         }
+
+        std::vector<uint8_t> helperValidated(fnCount, 0U);
+        auto validateHelperBody = [&](auto&& self, NodeId n, const std::string& hname) -> void {
+            if (n == kInvalidNode || n >= m_ast.kinds.size()) {
+                return;
+            }
+            const NodeKind k = m_ast.kinds[n];
+            switch (k) {
+            case NodeKind::TrustExpr:
+            case NodeKind::RaceExpr:
+            case NodeKind::LambdaExpr:
+            case NodeKind::DeferStmt:
+            case NodeKind::ErrDeferStmt:
+            case NodeKind::WithStmt:
+            case NodeKind::ScopeStmt:
+            case NodeKind::WeakStmt:
+            case NodeKind::FailExpr:
+            case NodeKind::TryExpr:
+            case NodeKind::CatchExpr:
+            case NodeKind::EmbedExpr:
+                m_diags.error("E_SEMA_KERNEL_UNSUPPORTED", m_ast.spans[n],
+                              "shader helper function '" + hname + "' forbids this construct");
+                return;
+            case NodeKind::CallExpr: {
+                const TargetKind tk = m_out.nodeTargetKinds[n];
+                const bool stageOnlyCall = (tk == TargetKind::GpuDiscard || tk == TargetKind::SamplerSample
+                                            || tk == TargetKind::SamplerSampleLod || tk == TargetKind::SamplerSize
+                                            || tk == TargetKind::SamplerTexelFetch || tk == TargetKind::UniformGet);
+                if (!isKernelAllowedCallTarget(tk) || stageOnlyCall) {
+                    m_diags.error("E_SEMA_KERNEL_UNSUPPORTED_CALL", m_ast.spans[n],
+                                  "shader helper function '" + hname + "' forbids this call");
+                }
+                if (tk != TargetKind::None && n < m_out.nodeTypes.size() && m_out.nodeTypes[n] != kUnitType
+                    && m_out.nodeTypes[n] != kNeverType && !isShaderHelperValueType(m_out.nodeTypes[n])) {
+                    m_diags.error("E_SEMA_KERNEL_ILLEGAL_TYPE", m_ast.spans[n],
+                                  "shader helper function '" + hname + "' forbids type '"
+                                      + m_out.types.format(m_out.nodeTypes[n], m_strings) + "'");
+                }
+                self(self, m_ast.c[n], hname);
+                const uint32_t s = m_ast.a[n];
+                const uint32_t c = m_ast.b[n];
+                for (uint32_t i = 0; i < c; ++i) {
+                    self(self, listItem(s, i), hname);
+                }
+                return;
+            }
+            case NodeKind::Block:
+            case NodeKind::TupleExpr:
+            case NodeKind::ArrayExpr: {
+                const uint32_t s = m_ast.a[n];
+                const uint32_t c = m_ast.b[n];
+                for (uint32_t i = 0; i < c; ++i) {
+                    self(self, listItem(s, i), hname);
+                }
+                return;
+            }
+            case NodeKind::CallArg:
+            case NodeKind::ExprStmt:
+            case NodeKind::ReturnStmt:
+            case NodeKind::BreakStmt:
+            case NodeKind::UnaryExpr:
+            case NodeKind::MoveExpr:
+            case NodeKind::FieldExpr:
+            case NodeKind::TupleIndexExpr:
+            case NodeKind::FieldInit:
+            case NodeKind::LoopExpr:
+                self(self, m_ast.a[n], hname);
+                return;
+            case NodeKind::LetStmt:
+                if (m_ast.c[n] != kInvalidNode && m_ast.c[n] < m_out.nodeTypes.size()
+                    && !isShaderHelperValueType(m_out.nodeTypes[m_ast.c[n]])) {
+                    m_diags.error("E_SEMA_KERNEL_ILLEGAL_TYPE", m_ast.spans[n],
+                                  "shader helper function '" + hname + "' forbids local type '"
+                                      + m_out.types.format(m_out.nodeTypes[m_ast.c[n]], m_strings) + "'");
+                }
+                self(self, m_ast.c[n], hname);
+                return;
+            case NodeKind::VarStmt:
+                if (m_ast.b[n] != kInvalidNode && m_ast.b[n] < m_out.nodeTypes.size()
+                    && !isShaderHelperValueType(m_out.nodeTypes[m_ast.b[n]])) {
+                    m_diags.error("E_SEMA_KERNEL_ILLEGAL_TYPE", m_ast.spans[n],
+                                  "shader helper function '" + hname + "' forbids local type '"
+                                      + m_out.types.format(m_out.nodeTypes[m_ast.b[n]], m_strings) + "'");
+                }
+                self(self, m_ast.b[n], hname);
+                return;
+            case NodeKind::BinaryExpr: {
+                const auto op = static_cast<TokenKind>(m_ast.c[n]);
+                if ((op == TokenKind::Slash || op == TokenKind::Percent) && n < m_out.nodeTypes.size()) {
+                    TypeId bt = m_out.nodeTypes[n];
+                    while (m_out.types.kindOf(bt) == TypeKind::Distinct) {
+                        bt = m_out.types.distinctInfo(bt).underlying;
+                    }
+                    const bool isIntDiv = m_out.types.isInt(bt)
+                        || (m_out.types.isSimdVec(bt) && m_out.types.isInt(m_out.types.simdVecInfo(bt).elem));
+                    if (isIntDiv) {
+                        m_diags.error(
+                            "E_SEMA_KERNEL_UNSUPPORTED", m_ast.spans[n],
+                            "shader helper function '" + hname
+                                + "' forbids checked integer division or remainder; use 'div_or' or 'rem_or'");
+                    }
+                }
+                self(self, m_ast.a[n], hname);
+                self(self, m_ast.b[n], hname);
+                return;
+            }
+            case NodeKind::AssignStmt:
+            case NodeKind::RangeExpr:
+            case NodeKind::CoalesceExpr:
+            case NodeKind::IndexExpr:
+                self(self, m_ast.a[n], hname);
+                self(self, m_ast.b[n], hname);
+                return;
+            case NodeKind::IfExpr:
+            case NodeKind::ForStmt:
+                self(self, m_ast.a[n], hname);
+                self(self, m_ast.b[n], hname);
+                self(self, m_ast.c[n], hname);
+                return;
+            case NodeKind::MatchExpr: {
+                self(self, m_ast.c[n], hname);
+                const uint32_t s = m_ast.a[n];
+                const uint32_t c = m_ast.b[n];
+                for (uint32_t i = 0; i < c; ++i) {
+                    const NodeId arm = listItem(s, i);
+                    self(self, m_ast.b[arm], hname);
+                    self(self, m_ast.c[arm], hname);
+                }
+                return;
+            }
+            case NodeKind::StructLitExpr: {
+                const uint32_t s = m_ast.a[n];
+                const uint32_t c = m_ast.b[n];
+                for (uint32_t i = 0; i < c; ++i) {
+                    self(self, m_ast.a[listItem(s, i)], hname);
+                }
+                return;
+            }
+            default:
+                return;
+            }
+        };
+
+        auto validateHelperFn = [&](uint32_t v, Span callSpan) {
+            if (helperValidated[v] != 0U) {
+                return;
+            }
+            helperValidated[v] = 1U;
+            const auto& hf = m_out.fns[v];
+            const std::string hname(m_strings.view(hf.name));
+            const Span hspan = (hf.declNode != kInvalidNode) ? m_ast.spans[hf.declNode] : callSpan;
+            if (!hf.hasBody || hf.isExternC || hf.isFromHeader || hf.isCppBridge || hf.isOverlayWrapper
+                || hf.isKernel) {
+                m_diags.error("E_SEMA_KERNEL_UNSUPPORTED_CALL", callSpan,
+                              "GPU shaders can only call pure non-entrypoint helper functions, not '" + hname + "'");
+                return;
+            }
+            if (!hf.needsCaps.empty()) {
+                m_diags.error("E_SEMA_KERNEL_CAP", callSpan,
+                              "shader helper function '" + hname + "' forbids capability requirements");
+            }
+            if (!hf.failTypes.empty()) {
+                m_diags.error("E_SEMA_KERNEL_FAILS", callSpan,
+                              "shader helper function '" + hname + "' forbids 'fails' clauses");
+            }
+            for (const auto& p : hf.params) {
+                if (p.mode != ParamMode::In && p.mode != ParamMode::InBorrow) {
+                    m_diags.error("E_SEMA_KERNEL_PARAM", hspan,
+                                  "shader helper function '" + hname + "' parameter '"
+                                      + std::string(m_strings.view(p.name)) + "' must use 'in' mode");
+                }
+                if (!isShaderHelperValueType(p.type)) {
+                    m_diags.error("E_SEMA_KERNEL_ILLEGAL_TYPE", hspan,
+                                  "shader helper function '" + hname + "' parameter type '"
+                                      + m_out.types.format(p.type, m_strings) + "' is not shader-legal");
+                }
+            }
+            if (hf.returnType != kUnitType && !isShaderHelperValueType(hf.returnType)) {
+                m_diags.error("E_SEMA_KERNEL_ILLEGAL_TYPE", hspan,
+                              "shader helper function '" + hname + "' return type '"
+                                  + m_out.types.format(hf.returnType, m_strings) + "' is not shader-legal");
+            }
+            if (hf.declNode != kInvalidNode) {
+                validateHelperBody(validateHelperBody, m_ast.d[hf.declNode], hname);
+            }
+        };
+
         for (const auto& ki : m_out.kernels) {
             std::vector<uint8_t> color(fnCount, 0);
             auto dfs = [&](auto&& self, uint32_t u) -> void {
@@ -6468,8 +6715,11 @@ private:
                         m_diags.error("E_SEMA_KERNEL_RECURSION", sp,
                                       "'@kernel' function '" + std::string(m_strings.view(m_out.fns[ki.fnIdx].name))
                                           + "' forbids recursion");
-                    } else if (color[v] == 0) {
-                        self(self, v);
+                    } else {
+                        validateHelperFn(v, sp);
+                        if (color[v] == 0) {
+                            self(self, v);
+                        }
                     }
                 }
                 color[u] = 2;
@@ -6602,6 +6852,7 @@ private:
     {
         switch (tk) {
         case TargetKind::None:
+        case TargetKind::Fn:
         case TargetKind::SliceLen:
         case TargetKind::BuiltinDivOr:
         case TargetKind::BuiltinRemOr:
@@ -6632,6 +6883,7 @@ private:
         case TargetKind::SamplerSample:
         case TargetKind::SamplerSampleLod:
         case TargetKind::SamplerSize:
+        case TargetKind::SamplerTexelFetch:
         case TargetKind::UniformGet:
         case TargetKind::SimdExtract:
         case TargetKind::SimdInsert:
@@ -6851,22 +7103,45 @@ private:
             setNode(id, f32x4Ty, TargetKind::SamplerSampleLod, isArray ? 1U : 0U);
             return f32x4Ty;
         }
-        if (!isArray && mname == "size") {
+        if (mname == "size") {
+            const TypeId retSizeTy = isArray ? m_out.types.internSimdVec(kI32Type, 3U) : i32x2Ty;
             if (!m_inKernel || (m_curShaderStage != ShaderStage::Vertex && m_curShaderStage != ShaderStage::Fragment)) {
                 m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
-                              "'Sampler2D.size' is only allowed in '@vertex' or '@fragment' shaders");
+                              "'" + tname + ".size' is only allowed in '@vertex' or '@fragment' shaders");
             }
             if (c != 2U) {
-                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'Sampler2D.size' takes 2 arguments (tex, lod)");
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'" + tname + ".size' takes 2 arguments (tex, lod)");
                 checkAllArgsFallback();
-                return i32x2Ty;
+                return retSizeTy;
             }
             const TypeId t0 = checkExpr(m_ast.a[listItem(s, 0)], expectedTex);
             const TypeId t1 = checkExpr(m_ast.a[listItem(s, 1)], kI32Type);
-            checkAssignable(expectedTex, t0, m_ast.spans[listItem(s, 0)], "Sampler2D.size sampler");
-            checkAssignable(kI32Type, t1, m_ast.spans[listItem(s, 1)], "Sampler2D.size lod");
-            setNode(id, i32x2Ty, TargetKind::SamplerSize, 0U);
-            return i32x2Ty;
+            checkAssignable(expectedTex, t0, m_ast.spans[listItem(s, 0)], tname + ".size sampler");
+            checkAssignable(kI32Type, t1, m_ast.spans[listItem(s, 1)], tname + ".size lod");
+            setNode(id, retSizeTy, TargetKind::SamplerSize, isArray ? 1U : 0U);
+            return retSizeTy;
+        }
+        if (mname == "texel_fetch") {
+            const TypeId coordTy = isArray ? m_out.types.internSimdVec(kI32Type, 3U) : i32x2Ty;
+            if (!m_inKernel || (m_curShaderStage != ShaderStage::Vertex && m_curShaderStage != ShaderStage::Fragment)) {
+                m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                              "'" + tname + ".texel_fetch' is only allowed in '@vertex' or '@fragment' shaders");
+            }
+            if (c != 3U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'" + tname + ".texel_fetch' takes 3 arguments (tex, coord, lod)");
+                checkAllArgsFallback();
+                return f32x4Ty;
+            }
+            const TypeId t0 = checkExpr(m_ast.a[listItem(s, 0)], expectedTex);
+            const TypeId t1 = checkExpr(m_ast.a[listItem(s, 1)], coordTy);
+            const TypeId t2 = checkExpr(m_ast.a[listItem(s, 2)], kI32Type);
+            checkAssignable(expectedTex, t0, m_ast.spans[listItem(s, 0)], tname + ".texel_fetch sampler");
+            checkAssignable(coordTy, t1, m_ast.spans[listItem(s, 1)], tname + ".texel_fetch coord");
+            checkAssignable(kI32Type, t2, m_ast.spans[listItem(s, 2)], tname + ".texel_fetch lod");
+            setNode(id, f32x4Ty, TargetKind::SamplerTexelFetch, isArray ? 1U : 0U);
+            return f32x4Ty;
         }
         m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[id],
                       "unknown method '" + std::string(mname) + "' on '" + tname + "'");
@@ -6891,16 +7166,15 @@ private:
                 m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'gpu.discard' takes 0 arguments");
                 checkAllArgsFallback();
             }
-            setNode(id, kUnitType, TargetKind::GpuDiscard, 0U);
-            return kUnitType;
+            setNode(id, kNeverType, TargetKind::GpuDiscard, 0U);
+            return kNeverType;
         }
 
-        if (!m_inKernel) {
-            m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
-                          "'gpu." + std::string(mname) + "' is only allowed inside GPU shader functions");
-        }
-
-        auto checkUnaryF = [&](GpuMathOp op, bool allowSignedInt) -> TypeId {
+        if (mname == "dpdx" || mname == "dpdy" || mname == "fwidth") {
+            if (!m_inKernel || m_curShaderStage != ShaderStage::Fragment) {
+                m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                              "'gpu." + std::string(mname) + "' is only allowed inside '@fragment' shaders");
+            }
             if (c != 1U) {
                 m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
                               "'gpu." + std::string(mname) + "' takes 1 argument");
@@ -6909,10 +7183,42 @@ private:
             }
             const TypeId hint = isGpuFloatOrVec(expected) ? expected : kF32Type;
             const TypeId at = checkExpr(m_ast.a[listItem(s, 0)], hint);
-            const bool intOk = allowSignedInt
-                && (at == kI32Type
-                    || (m_out.types.isSimdVec(at) && m_out.types.simdVecInfo(at).elem == kI32Type
-                        && m_out.types.simdVecInfo(at).lanes <= 4U));
+            if (at != kErrorType && at != kNeverType && !isGpuFloatOrVec(at)) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 0)],
+                              "'gpu." + std::string(mname) + "' requires f32 or f32 vector, got '"
+                                  + m_out.types.format(at, m_strings) + "'");
+                return kErrorType;
+            }
+            const GpuMathOp op = (mname == "dpdx") ? GpuMathOp::Dpdx
+                : (mname == "dpdy")                ? GpuMathOp::Dpdy
+                                                   : GpuMathOp::Fwidth;
+            setNode(id, at, TargetKind::GpuMath, static_cast<uint32_t>(op));
+            return at;
+        }
+
+        auto isGpuSignedIntOrVec = [&](TypeId ty) -> bool {
+            return ty == kI32Type
+                || (m_out.types.isSimdVec(ty) && m_out.types.simdVecInfo(ty).elem == kI32Type
+                    && m_out.types.simdVecInfo(ty).lanes <= 4U);
+        };
+        auto isGpuIntOrVec = [&](TypeId ty) -> bool {
+            return ty == kI32Type || ty == kU32Type
+                || (m_out.types.isSimdVec(ty)
+                    && (m_out.types.simdVecInfo(ty).elem == kI32Type || m_out.types.simdVecInfo(ty).elem == kU32Type)
+                    && m_out.types.simdVecInfo(ty).lanes <= 4U);
+        };
+
+        auto checkUnaryF = [&](GpuMathOp op, bool allowSignedInt) -> TypeId {
+            if (c != 1U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'gpu." + std::string(mname) + "' takes 1 argument");
+                checkAllArgsFallback();
+                return kErrorType;
+            }
+            const TypeId hint =
+                (isGpuFloatOrVec(expected) || (allowSignedInt && isGpuSignedIntOrVec(expected))) ? expected : kF32Type;
+            const TypeId at = checkExpr(m_ast.a[listItem(s, 0)], hint);
+            const bool intOk = allowSignedInt && isGpuSignedIntOrVec(at);
             if (at != kErrorType && at != kNeverType && !isGpuFloatOrVec(at) && !intOk) {
                 m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 0)],
                               "'gpu." + std::string(mname) + "' requires f32 or f32 vector, got '"
@@ -6926,11 +7232,20 @@ private:
         if (mname == "abs") {
             return checkUnaryF(GpuMathOp::Abs, true);
         }
+        if (mname == "sign") {
+            return checkUnaryF(GpuMathOp::Sign, true);
+        }
         if (mname == "floor") {
             return checkUnaryF(GpuMathOp::Floor, false);
         }
         if (mname == "ceil") {
             return checkUnaryF(GpuMathOp::Ceil, false);
+        }
+        if (mname == "round") {
+            return checkUnaryF(GpuMathOp::Round, false);
+        }
+        if (mname == "trunc") {
+            return checkUnaryF(GpuMathOp::Trunc, false);
         }
         if (mname == "fract") {
             return checkUnaryF(GpuMathOp::Fract, false);
@@ -6941,11 +7256,41 @@ private:
         if (mname == "cos") {
             return checkUnaryF(GpuMathOp::Cos, false);
         }
+        if (mname == "tan") {
+            return checkUnaryF(GpuMathOp::Tan, false);
+        }
+        if (mname == "asin") {
+            return checkUnaryF(GpuMathOp::Asin, false);
+        }
+        if (mname == "acos") {
+            return checkUnaryF(GpuMathOp::Acos, false);
+        }
+        if (mname == "atan") {
+            return checkUnaryF(GpuMathOp::Atan, false);
+        }
         if (mname == "exp") {
             return checkUnaryF(GpuMathOp::Exp, false);
         }
+        if (mname == "exp2") {
+            return checkUnaryF(GpuMathOp::Exp2, false);
+        }
+        if (mname == "log") {
+            return checkUnaryF(GpuMathOp::Log, false);
+        }
+        if (mname == "log2") {
+            return checkUnaryF(GpuMathOp::Log2, false);
+        }
         if (mname == "sqrt") {
             return checkUnaryF(GpuMathOp::Sqrt, false);
+        }
+        if (mname == "inverse_sqrt") {
+            return checkUnaryF(GpuMathOp::InverseSqrt, false);
+        }
+        if (mname == "radians") {
+            return checkUnaryF(GpuMathOp::Radians, false);
+        }
+        if (mname == "degrees") {
+            return checkUnaryF(GpuMathOp::Degrees, false);
         }
         if (mname == "normalize") {
             return checkUnaryF(GpuMathOp::Normalize, false);
@@ -6964,6 +7309,45 @@ private:
             }
             setNode(id, kF32Type, TargetKind::GpuMath, static_cast<uint32_t>(GpuMathOp::Length));
             return kF32Type;
+        }
+        if (mname == "distance") {
+            if (c != 2U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'gpu.distance' takes 2 arguments");
+                checkAllArgsFallback();
+                return kF32Type;
+            }
+            const TypeId at = checkExpr(m_ast.a[listItem(s, 0)], kErrorType);
+            const TypeId bt = checkExpr(m_ast.a[listItem(s, 1)], at);
+            if (at != kErrorType && at != kNeverType && !isGpuFloatOrVec(at)) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 0)],
+                              "'gpu.distance' requires f32 or f32 vector, got '" + m_out.types.format(at, m_strings)
+                                  + "'");
+            }
+            if (at != kErrorType) {
+                checkAssignable(at, bt, m_ast.spans[listItem(s, 1)], "'gpu.distance' second operand");
+            }
+            setNode(id, kF32Type, TargetKind::GpuMath, static_cast<uint32_t>(GpuMathOp::Distance));
+            return kF32Type;
+        }
+        if (mname == "cross") {
+            const TypeId f32x3Ty = m_out.types.internSimdVec(kF32Type, 3U);
+            if (c != 2U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'gpu.cross' takes 2 f32x3 arguments");
+                checkAllArgsFallback();
+                return f32x3Ty;
+            }
+            const TypeId at = checkExpr(m_ast.a[listItem(s, 0)], f32x3Ty);
+            const TypeId bt = checkExpr(m_ast.a[listItem(s, 1)], f32x3Ty);
+            if (at != kErrorType && at != kNeverType && at != f32x3Ty) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 0)],
+                              "'gpu.cross' requires 'f32x3', got '" + m_out.types.format(at, m_strings) + "'");
+            }
+            if (bt != kErrorType && bt != kNeverType && bt != f32x3Ty) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 1)],
+                              "'gpu.cross' requires 'f32x3', got '" + m_out.types.format(bt, m_strings) + "'");
+            }
+            setNode(id, f32x3Ty, TargetKind::GpuMath, static_cast<uint32_t>(GpuMathOp::Cross));
+            return f32x3Ty;
         }
         if (mname == "dot") {
             if (c != 2U) {
@@ -6986,7 +7370,28 @@ private:
             setNode(id, kF32Type, TargetKind::GpuMath, static_cast<uint32_t>(GpuMathOp::Dot));
             return kF32Type;
         }
-        if (mname == "atan2" || mname == "pow" || mname == "min" || mname == "max") {
+        if (mname == "step") {
+            if (c != 2U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'gpu.step' takes 2 arguments (edge, x)");
+                checkAllArgsFallback();
+                return kErrorType;
+            }
+            const TypeId hint = isGpuFloatOrVec(expected) ? expected : kF32Type;
+            const TypeId xt = checkExpr(m_ast.a[listItem(s, 1)], hint);
+            const TypeId edgeHint = (xt != kErrorType && m_out.types.isSimdVec(xt)) ? kF32Type : xt;
+            const TypeId et = checkExpr(m_ast.a[listItem(s, 0)], edgeHint);
+            if (xt != kErrorType && xt != kNeverType && !isGpuFloatOrVec(xt)) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 1)],
+                              "'gpu.step' requires f32 or f32 vector, got '" + m_out.types.format(xt, m_strings) + "'");
+                return kErrorType;
+            }
+            if (xt != kErrorType && et != kErrorType && et != xt && !(m_out.types.isSimdVec(xt) && et == kF32Type)) {
+                checkAssignable(xt, et, m_ast.spans[listItem(s, 0)], "'gpu.step' edge");
+            }
+            setNode(id, xt, TargetKind::GpuMath, static_cast<uint32_t>(GpuMathOp::Step));
+            return xt;
+        }
+        if (mname == "atan2" || mname == "pow" || mname == "min" || mname == "max" || mname == "reflect") {
             if (c != 2U) {
                 m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
                               "'gpu." + std::string(mname) + "' takes 2 arguments");
@@ -6994,15 +7399,11 @@ private:
                 return kErrorType;
             }
             const bool allowInt = (mname == "min" || mname == "max");
-            const TypeId hint = isGpuFloatOrVec(expected) ? expected : kF32Type;
+            const TypeId hint =
+                (isGpuFloatOrVec(expected) || (allowInt && isGpuIntOrVec(expected))) ? expected : kF32Type;
             const TypeId at = checkExpr(m_ast.a[listItem(s, 0)], hint);
             const TypeId bt = checkExpr(m_ast.a[listItem(s, 1)], (at != kErrorType) ? at : hint);
-            const bool intOk = allowInt
-                && (at == kI32Type || at == kU32Type
-                    || (m_out.types.isSimdVec(at)
-                        && (m_out.types.simdVecInfo(at).elem == kI32Type
-                            || m_out.types.simdVecInfo(at).elem == kU32Type)
-                        && m_out.types.simdVecInfo(at).lanes <= 4U));
+            const bool intOk = allowInt && isGpuIntOrVec(at);
             if (at != kErrorType && at != kNeverType && !isGpuFloatOrVec(at) && !intOk) {
                 m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 0)],
                               "'gpu." + std::string(mname) + "' requires f32 or f32 vector, got '"
@@ -7015,18 +7416,21 @@ private:
             const GpuMathOp op = (mname == "atan2") ? GpuMathOp::Atan2
                 : (mname == "pow")                  ? GpuMathOp::Pow
                 : (mname == "min")                  ? GpuMathOp::Min
-                                                    : GpuMathOp::Max;
+                : (mname == "max")                  ? GpuMathOp::Max
+                                                    : GpuMathOp::Reflect;
             setNode(id, at, TargetKind::GpuMath, static_cast<uint32_t>(op));
             return at;
         }
-        if (mname == "clamp" || mname == "mix" || mname == "smoothstep" || mname == "fma") {
+        if (mname == "clamp" || mname == "mix" || mname == "smoothstep" || mname == "fma" || mname == "refract"
+            || mname == "face_forward") {
             if (c != 3U) {
                 m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
                               "'gpu." + std::string(mname) + "' takes 3 arguments");
                 checkAllArgsFallback();
                 return kErrorType;
             }
-            const TypeId hint = isGpuFloatOrVec(expected) ? expected : kF32Type;
+            const TypeId hint =
+                (isGpuFloatOrVec(expected) || (mname == "clamp" && isGpuIntOrVec(expected))) ? expected : kF32Type;
             TypeId resTy = kErrorType;
             if (mname == "smoothstep") {
                 const TypeId xt = checkExpr(m_ast.a[listItem(s, 2)], hint);
@@ -7050,7 +7454,13 @@ private:
             } else {
                 const TypeId t0 = checkExpr(m_ast.a[listItem(s, 0)], hint);
                 resTy = t0;
-                if (t0 != kErrorType && t0 != kNeverType && !isGpuFloatOrVec(t0)) {
+                const bool clampIntOk = (mname == "clamp")
+                    && (t0 == kI32Type || t0 == kU32Type
+                        || (m_out.types.isSimdVec(t0)
+                            && (m_out.types.simdVecInfo(t0).elem == kI32Type
+                                || m_out.types.simdVecInfo(t0).elem == kU32Type)
+                            && m_out.types.simdVecInfo(t0).lanes <= 4U));
+                if (t0 != kErrorType && t0 != kNeverType && !isGpuFloatOrVec(t0) && !clampIntOk) {
                     m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 0)],
                                   "'gpu." + std::string(mname) + "' requires f32 or f32 vector, got '"
                                       + m_out.types.format(t0, m_strings) + "'");
@@ -7060,15 +7470,16 @@ private:
                     return kErrorType;
                 }
                 if (mname == "clamp") {
-                    const TypeId boundHint = (t0 != kErrorType && m_out.types.isSimdVec(t0)) ? kF32Type : t0;
-                    const TypeId t1 = checkExpr(m_ast.a[listItem(s, 1)], boundHint);
-                    const TypeId t2 = checkExpr(m_ast.a[listItem(s, 2)], boundHint);
+                    const TypeId elemTy =
+                        (t0 != kErrorType && m_out.types.isSimdVec(t0)) ? m_out.types.simdVecInfo(t0).elem : t0;
+                    const TypeId t1 = checkExpr(m_ast.a[listItem(s, 1)], elemTy);
+                    const TypeId t2 = checkExpr(m_ast.a[listItem(s, 2)], elemTy);
                     if (t0 != kErrorType && t1 != kErrorType && t1 != t0
-                        && !(m_out.types.isSimdVec(t0) && t1 == kF32Type)) {
+                        && !(m_out.types.isSimdVec(t0) && t1 == elemTy)) {
                         checkAssignable(t0, t1, m_ast.spans[listItem(s, 1)], "'gpu.clamp' min");
                     }
                     if (t0 != kErrorType && t2 != kErrorType && t2 != t0
-                        && !(m_out.types.isSimdVec(t0) && t2 == kF32Type)) {
+                        && !(m_out.types.isSimdVec(t0) && t2 == elemTy)) {
                         checkAssignable(t0, t2, m_ast.spans[listItem(s, 2)], "'gpu.clamp' max");
                     }
                 } else if (mname == "mix") {
@@ -7081,18 +7492,27 @@ private:
                             checkAssignable(t0, t2, m_ast.spans[listItem(s, 2)], "'gpu.mix' factor");
                         }
                     }
+                } else if (mname == "refract") {
+                    const TypeId t1 = checkExpr(m_ast.a[listItem(s, 1)], t0);
+                    const TypeId t2 = checkExpr(m_ast.a[listItem(s, 2)], kF32Type);
+                    if (t0 != kErrorType) {
+                        checkAssignable(t0, t1, m_ast.spans[listItem(s, 1)], "'gpu.refract' normal");
+                        checkAssignable(kF32Type, t2, m_ast.spans[listItem(s, 2)], "'gpu.refract' eta");
+                    }
                 } else {
                     const TypeId t1 = checkExpr(m_ast.a[listItem(s, 1)], t0);
                     const TypeId t2 = checkExpr(m_ast.a[listItem(s, 2)], t0);
                     if (t0 != kErrorType) {
-                        checkAssignable(t0, t1, m_ast.spans[listItem(s, 1)], "'gpu.fma' b");
-                        checkAssignable(t0, t2, m_ast.spans[listItem(s, 2)], "'gpu.fma' c");
+                        checkAssignable(t0, t1, m_ast.spans[listItem(s, 1)], "'gpu." + std::string(mname) + "' b");
+                        checkAssignable(t0, t2, m_ast.spans[listItem(s, 2)], "'gpu." + std::string(mname) + "' c");
                     }
                 }
             }
             const GpuMathOp op = (mname == "clamp") ? GpuMathOp::Clamp
                 : (mname == "mix")                  ? GpuMathOp::Mix
                 : (mname == "smoothstep")           ? GpuMathOp::SmoothStep
+                : (mname == "refract")              ? GpuMathOp::Refract
+                : (mname == "face_forward")         ? GpuMathOp::FaceForward
                                                     : GpuMathOp::Fma;
             setNode(id, resTy, TargetKind::GpuMath, static_cast<uint32_t>(op));
             return resTy;
@@ -7423,43 +7843,163 @@ private:
         return false;
     }
 
-    bool evalConstGenericArg(NodeId argNode, uint64_t& valOut) const
+    bool evalConstGenericEmbed(NodeId exprNode, uint32_t& assetIdxOut, std::unordered_set<uint32_t>& visitingConsts)
     {
-        if (argNode == kInvalidNode) {
+        if (exprNode == kInvalidNode || exprNode >= m_ast.kinds.size()) {
             return false;
         }
-        if (m_ast.kinds[argNode] == NodeKind::LiteralExpr
-            && static_cast<TokenKind>(m_ast.c[argNode]) == TokenKind::IntLit) {
+        const NodeKind nk = m_ast.kinds[exprNode];
+        if (nk == NodeKind::EmbedExpr) {
+            (void)checkEmbedExpr(exprNode);
+            if (exprNode < m_out.nodeTargetKinds.size() && m_out.nodeTargetKinds[exprNode] == TargetKind::EmbedAsset) {
+                assetIdxOut = m_out.nodeTargets[exprNode];
+                return assetIdxOut < m_out.embeddedAssets.size();
+            }
+            return false;
+        }
+        auto evalConstIdEmbed = [&](uint32_t cid) -> bool {
+            const auto& ci = m_out.consts[cid];
+            if (ci.foldedValue.kind == ConstValue::Kind::Embed) {
+                assetIdxOut = static_cast<uint32_t>(ci.foldedValue.unsignedVal);
+                return assetIdxOut < m_out.embeddedAssets.size();
+            }
+            if (ci.isSynthetic || ci.declNode == kInvalidNode || !visitingConsts.insert(cid).second) {
+                return false;
+            }
+            const uint32_t savedMod = m_curMod;
+            m_curMod = ci.moduleId;
+            const bool ok = evalConstGenericEmbed(m_ast.b[ci.declNode], assetIdxOut, visitingConsts);
+            m_curMod = savedMod;
+            visitingConsts.erase(cid);
+            return ok;
+        };
+        if ((nk == NodeKind::TypePath && m_ast.b[exprNode] == 0) || nk == NodeKind::IdentExpr) {
+            if (const auto cit = curMod().constByName.find(m_ast.names[exprNode]); cit != curMod().constByName.end()) {
+                return evalConstIdEmbed(cit->second);
+            }
+            return false;
+        }
+        if (nk == NodeKind::FieldExpr) {
+            const NodeId base = m_ast.a[exprNode];
+            if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::IdentExpr) {
+                if (const auto ait = curMod().importAliasToModId.find(m_ast.names[base]);
+                    ait != curMod().importAliasToModId.end()) {
+                    const uint32_t tmod = ait->second;
+                    if (const auto cit = m_modules[tmod].constByName.find(m_ast.names[exprNode]);
+                        cit != m_modules[tmod].constByName.end()) {
+                        const auto& ci = m_out.consts[cit->second];
+                        if (ci.isPub || ci.moduleId == m_curMod) {
+                            return evalConstIdEmbed(cit->second);
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    bool evalConstGenericArgImpl(NodeId argNode, uint64_t& valOut, std::unordered_set<uint32_t>& visitingConsts)
+    {
+        if (argNode == kInvalidNode || argNode >= m_ast.kinds.size()) {
+            return false;
+        }
+        const NodeKind nk = m_ast.kinds[argNode];
+        if (nk == NodeKind::LiteralExpr && static_cast<TokenKind>(m_ast.c[argNode]) == TokenKind::IntLit) {
             return parseConstIntMagnitude(m_strings.view(m_ast.names[argNode]), valOut);
         }
-        if ((m_ast.kinds[argNode] == NodeKind::TypePath && m_ast.b[argNode] == 0)
-            || m_ast.kinds[argNode] == NodeKind::IdentExpr) {
+        auto evalConstIdU64 = [&](uint32_t cid) -> bool {
+            const auto& ci = m_out.consts[cid];
+            if (ci.foldedValue.kind == ConstValue::Kind::Unsigned) {
+                valOut = ci.foldedValue.unsignedVal;
+                return true;
+            }
+            if (ci.foldedValue.kind == ConstValue::Kind::Signed && ci.foldedValue.signedVal >= 0) {
+                valOut = static_cast<uint64_t>(ci.foldedValue.signedVal);
+                return true;
+            }
+            if (ci.isSynthetic || ci.declNode == kInvalidNode || !visitingConsts.insert(cid).second) {
+                return false;
+            }
+            const uint32_t savedMod = m_curMod;
+            m_curMod = ci.moduleId;
+            const bool ok = evalConstGenericArgImpl(m_ast.b[ci.declNode], valOut, visitingConsts);
+            m_curMod = savedMod;
+            visitingConsts.erase(cid);
+            return ok;
+        };
+        if ((nk == NodeKind::TypePath && m_ast.b[argNode] == 0) || nk == NodeKind::IdentExpr) {
             const SymId sym = m_ast.names[argNode];
             if (const auto it = m_constParamSubst.find(sym); it != m_constParamSubst.end()) {
                 valOut = it->second;
                 return true;
             }
             if (const auto cit = curMod().constByName.find(sym); cit != curMod().constByName.end()) {
-                const auto& ci = m_out.consts[cit->second];
-                if (ci.isSynthetic) {
-                    if (ci.foldedValue.kind == ConstValue::Kind::Unsigned) {
-                        valOut = ci.foldedValue.unsignedVal;
-                        return true;
+                return evalConstIdU64(cit->second);
+            }
+            return false;
+        }
+        if (nk == NodeKind::FieldExpr) {
+            const NodeId base = m_ast.a[argNode];
+            if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::IdentExpr) {
+                if (const auto ait = curMod().importAliasToModId.find(m_ast.names[base]);
+                    ait != curMod().importAliasToModId.end()) {
+                    const uint32_t tmod = ait->second;
+                    if (const auto cit = m_modules[tmod].constByName.find(m_ast.names[argNode]);
+                        cit != m_modules[tmod].constByName.end()) {
+                        const auto& ci = m_out.consts[cit->second];
+                        if (ci.isPub || ci.moduleId == m_curMod) {
+                            return evalConstIdU64(cit->second);
+                        }
                     }
-                    if (ci.foldedValue.kind == ConstValue::Kind::Signed && ci.foldedValue.signedVal >= 0) {
-                        valOut = static_cast<uint64_t>(ci.foldedValue.signedVal);
-                        return true;
-                    }
-                    return false;
-                }
-                const NodeId init = m_ast.b[ci.declNode];
-                if (init != kInvalidNode && m_ast.kinds[init] == NodeKind::LiteralExpr
-                    && static_cast<TokenKind>(m_ast.c[init]) == TokenKind::IntLit) {
-                    return parseConstIntMagnitude(m_strings.view(m_ast.names[init]), valOut);
                 }
             }
+            return false;
+        }
+        if (nk == NodeKind::CallExpr && m_ast.b[argNode] == 1U) {
+            const NodeId callee = m_ast.c[argNode];
+            const bool isSliceLenTarget =
+                (argNode < m_out.nodeTargetKinds.size() && m_out.nodeTargetKinds[argNode] == TargetKind::SliceLen);
+            const bool isSliceLenAst =
+                (callee != kInvalidNode && m_ast.kinds[callee] == NodeKind::FieldExpr
+                 && m_strings.view(m_ast.names[callee]) == "len" && m_ast.a[callee] != kInvalidNode
+                 && m_ast.kinds[m_ast.a[callee]] == NodeKind::IdentExpr
+                 && m_strings.view(m_ast.names[m_ast.a[callee]]) == "Slice");
+            if (isSliceLenTarget || isSliceLenAst) {
+                const NodeId inner = m_ast.a[listItem(m_ast.a[argNode], 0)];
+                uint32_t assetIdx = 0U;
+                if (evalConstGenericEmbed(inner, assetIdx, visitingConsts)) {
+                    valOut = static_cast<uint64_t>(m_out.embeddedAssets[assetIdx].bytes.size());
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (nk == NodeKind::IndexExpr) {
+            uint64_t idx = 0U;
+            if (!evalConstGenericArgImpl(m_ast.b[argNode], idx, visitingConsts)) {
+                return false;
+            }
+            uint32_t assetIdx = 0U;
+            if (evalConstGenericEmbed(m_ast.a[argNode], assetIdx, visitingConsts)) {
+                const auto& bytes = m_out.embeddedAssets[assetIdx].bytes;
+                if (idx < bytes.size()) {
+                    valOut = static_cast<uint64_t>(bytes[static_cast<size_t>(idx)]);
+                    return true;
+                }
+                m_diags.error("E_SEMA_INDEX_OUT_OF_BOUNDS", m_ast.spans[argNode],
+                              "constant index " + std::to_string(idx)
+                                  + " is out of bounds for embedded asset of length " + std::to_string(bytes.size()));
+                return false;
+            }
+            return false;
         }
         return false;
+    }
+
+    bool evalConstGenericArg(NodeId argNode, uint64_t& valOut)
+    {
+        std::unordered_set<uint32_t> visitingConsts;
+        return evalConstGenericArgImpl(argNode, valOut, visitingConsts);
     }
 
     static bool isKnownBoundName(std::string_view b)
@@ -10996,6 +11536,29 @@ private:
                 out = bv.elements[static_cast<size_t>(idx)];
                 return true;
             }
+            if (bv.kind == ConstValue::Kind::Embed && bv.unsignedVal < m_out.embeddedAssets.size()) {
+                const auto& bytes = m_out.embeddedAssets[static_cast<size_t>(bv.unsignedVal)].bytes;
+                if (idx < bytes.size()) {
+                    out.kind = ConstValue::Kind::Unsigned;
+                    out.unsignedVal = static_cast<uint64_t>(bytes[static_cast<size_t>(idx)]);
+                    return true;
+                }
+                m_diags.error("E_SEMA_INDEX_OUT_OF_BOUNDS", m_ast.spans[id],
+                              "constant index " + std::to_string(idx)
+                                  + " is out of bounds for embedded asset of length " + std::to_string(bytes.size()));
+                return false;
+            }
+            if (bv.kind == ConstValue::Kind::Str) {
+                if (idx < bv.strVal.size()) {
+                    out.kind = ConstValue::Kind::Unsigned;
+                    out.unsignedVal = static_cast<uint64_t>(static_cast<uint8_t>(bv.strVal[static_cast<size_t>(idx)]));
+                    return true;
+                }
+                m_diags.error("E_SEMA_INDEX_OUT_OF_BOUNDS", m_ast.spans[id],
+                              "constant index " + std::to_string(idx) + " is out of bounds for string of length "
+                                  + std::to_string(bv.strVal.size()));
+                return false;
+            }
             return false;
         }
         case NodeKind::ArrayExpr: {
@@ -11098,6 +11661,24 @@ private:
                 out.kind = ConstValue::Kind::Unsigned;
                 out.unsignedVal = m_out.constBuiltinValues[m_out.nodeTargets[id]];
                 return true;
+            }
+            if (tk == TargetKind::SliceLen && m_ast.b[id] == 1) {
+                ConstValue inner;
+                if (!evalConstValue(m_ast.a[listItem(m_ast.a[id], 0)], inner, visiting)) {
+                    return false;
+                }
+                if (inner.kind == ConstValue::Kind::Embed && inner.unsignedVal < m_out.embeddedAssets.size()) {
+                    out.kind = ConstValue::Kind::Unsigned;
+                    out.unsignedVal = static_cast<uint64_t>(
+                        m_out.embeddedAssets[static_cast<size_t>(inner.unsignedVal)].bytes.size());
+                    return true;
+                }
+                if (inner.kind == ConstValue::Kind::Str) {
+                    out.kind = ConstValue::Kind::Unsigned;
+                    out.unsignedVal = static_cast<uint64_t>(inner.strVal.size());
+                    return true;
+                }
+                return false;
             }
             if (tk == TargetKind::OptionSome && m_ast.b[id] == 1) {
                 ConstValue inner;
@@ -11638,9 +12219,12 @@ private:
         }
         std::unordered_set<uint32_t> visiting;
         ConstValue cv;
+        const size_t errBefore = m_diags.diagnostics().size();
         if (!evalConstValue(condNode, cv, visiting) || cv.kind != ConstValue::Kind::Bool) {
-            m_diags.error("E_SEMA_NOT_CONST", m_ast.spans[condNode],
-                          "'static_assert' condition must be a compile-time constant expression");
+            if (m_diags.diagnostics().size() == errBefore) {
+                m_diags.error("E_SEMA_NOT_CONST", m_ast.spans[condNode],
+                              "'static_assert' condition must be a compile-time constant expression");
+            }
             return;
         }
         if (!cv.boolVal) {
@@ -11775,6 +12359,7 @@ private:
             return;
         }
         if (m_ast.kinds[id] == NodeKind::IndexExpr) {
+            const size_t errBefore = m_diags.diagnostics().size();
             int64_t unusedVal = 0;
             bool unusedSigned = false;
             validateConstExpr(m_ast.a[id], visiting, unusedVal, unusedSigned);
@@ -11782,8 +12367,10 @@ private:
             std::unordered_set<uint32_t> evalVisiting = visiting;
             ConstValue cv;
             if (!evalConstValue(id, cv, evalVisiting)) {
-                m_diags.error("E_SEMA_CONST_EXPR", m_ast.spans[id],
-                              "constant array index must be compile-time constant and within bounds");
+                if (m_diags.diagnostics().size() == errBefore) {
+                    m_diags.error("E_SEMA_CONST_EXPR", m_ast.spans[id],
+                                  "constant array index must be compile-time constant and within bounds");
+                }
             } else if (cv.kind == ConstValue::Kind::Signed) {
                 signedOut = cv.signedVal;
                 hasSigned = true;
@@ -29240,7 +29827,7 @@ private:
             std::error_code ec;
             const auto canon = std::filesystem::weakly_canonical(p, ec);
             const std::filesystem::path resolved = ec ? p : canon;
-            if (checkUnderRoot && !lm.packageRoot.empty() && !isPathUnderDir(resolved, lm.packageRoot)) {
+            if (checkUnderRoot && !lm.packageRoot.empty() && !isEmbedPathUnderRoot(resolved, lm.packageRoot)) {
                 m_diags.error("E_SEMA_FFI_INVALID", span,
                               "FFI include_dir '" + p.string() + "' escapes package root '" + lm.packageRoot.string()
                                   + "'");
@@ -29841,7 +30428,7 @@ private:
                         std::error_code ec;
                         const auto canon = std::filesystem::weakly_canonical(full, ec);
                         const auto resolvedPath = ec ? full : canon;
-                        if (!lm.packageRoot.empty() && !isPathUnderDir(resolvedPath, lm.packageRoot)) {
+                        if (!lm.packageRoot.empty() && !isEmbedPathUnderRoot(resolvedPath, lm.packageRoot)) {
                             m_diags.error("E_SEMA_FFI_INVALID", modSpan,
                                           "[[c_sources]] include_dir '" + d + "' escapes package root");
                             continue;
@@ -29859,7 +30446,7 @@ private:
                         std::error_code ec;
                         const auto canon = std::filesystem::weakly_canonical(full, ec);
                         const auto resolvedPath = ec ? full : canon;
-                        if (!lm.packageRoot.empty() && !isPathUnderDir(resolvedPath, lm.packageRoot)) {
+                        if (!lm.packageRoot.empty() && !isEmbedPathUnderRoot(resolvedPath, lm.packageRoot)) {
                             m_diags.error("E_SEMA_FFI_INVALID", modSpan,
                                           "[[c_sources]] file '" + f + "' escapes package root");
                             continue;

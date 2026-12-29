@@ -67,6 +67,7 @@ struct WasmEmitter {
     wasm_fn_idx: Vec[u32],
     fn_has_sret: Vec[u8],
     data_seg: Vec[u8],
+    embed_header_addrs: Vec[u32],
     alloc_fn_idx: u32,
     free_fn_idx: u32,
     realloc_fn_idx: u32,
@@ -453,6 +454,83 @@ fn ptr_val_type(in em: WasmEmitter) -> u8 {
 
 fn diag_code(in em: WasmEmitter) -> Str {
     if em.is_mem64 { "E_EMIT_WASM64" } else { "E_EMIT_WASM32" }
+}
+
+fn intern_embed_slice_header(inout em: WasmEmitter, in sr: sema.SemaResult, embed_id: u32) -> u32 needs Alloc {
+    let eid = usize.from(embed_id)
+    if eid < Vec.len(em.embed_header_addrs) {
+        let cached = em.embed_header_addrs[eid]
+        if cached != 0u32 {
+            return cached
+        }
+    } else {
+        Vec.resize(inout em.embed_header_addrs, eid + 1usize, 0u32)
+    }
+    let ps: usize = if em.is_mem64 { 8usize } else { 4usize }
+    loop {
+        if (Vec.len(em.data_seg) % ps) == 0usize { break }
+        Vec.push(inout em.data_seg, 0u8)
+    }
+    let data_addr = 1024u32 + u32.trunc(Vec.len(em.data_seg))
+    var byte_len: u64 = 0u64
+    if eid < Vec.len(sr.embedded_assets) {
+        byte_len = u64.from(Vec.len(sr.embedded_assets[eid].bytes))
+        Vec.extend_from_slice(inout em.data_seg, Vec.as_slice(sr.embedded_assets[eid].bytes))
+    }
+    loop {
+        if (Vec.len(em.data_seg) % ps) == 0usize { break }
+        Vec.push(inout em.data_seg, 0u8)
+    }
+    let header_addr = 1024u32 + u32.trunc(Vec.len(em.data_seg))
+    let data_u64 = u64.from(data_addr)
+    for b in 0usize..ps {
+        Vec.push(inout em.data_seg, u8.trunc((data_u64 >> u32.trunc(b * 8usize)) & 0xFFu64))
+    }
+    for b in 0usize..ps {
+        Vec.push(inout em.data_seg, u8.trunc((byte_len >> u32.trunc(b * 8usize)) & 0xFFu64))
+    }
+    em.embed_header_addrs[eid] = header_addr
+    header_addr
+}
+
+fn emit_wasm_const_val(
+    inout em: WasmEmitter,
+    in sr: sema.SemaResult,
+    ty: u32,
+    tgt: u32,
+) -> bool needs Alloc {
+    let m64 = em.is_mem64
+    let cv = sr.const_vals[usize.from(sr.consts[usize.from(tgt)].val_idx)]
+    if cv.kind == sema.CV_BOOL {
+        w_i32_const(inout em, if cv.bool_val { 1 } else { 0 })
+        return true
+    }
+    if cv.kind == sema.CV_SIGNED {
+        if wasm_val_type(sr.types, ty, m64) == VAL_I64 { w_i64_const(inout em, cv.signed_val) }
+        else { w_i32_const(inout em, i32.trunc(cv.signed_val)) }
+        return true
+    }
+    if cv.kind == sema.CV_UNSIGNED {
+        if wasm_val_type(sr.types, ty, m64) == VAL_I64 { w_i64_const(inout em, bitcast.[i64](cv.unsigned_val)) }
+        else { w_i32_const(inout em, bitcast.[i32](u32.trunc(cv.unsigned_val))) }
+        return true
+    }
+    if cv.kind == sema.CV_FLOAT {
+        if types.kind_of(sr.types, ty) == types.TK_F32 {
+            w_op(inout em, 0x43u8)
+            write_f32_le(inout em.code, f32.trunc(cv.float_val))
+        } else {
+            w_op(inout em, 0x44u8)
+            write_f64_le(inout em.code, cv.float_val)
+        }
+        return true
+    }
+    if (cv.kind == sema.CV_EMBED) and (usize.from(cv.str_idx) < Vec.len(sr.embedded_assets)) {
+        let header_addr = intern_embed_slice_header(inout em, sr, cv.str_idx)
+        w_ptr_const(inout em, u64.from(header_addr))
+        return true
+    }
+    false
 }
 
 fn w_ptr_const(inout em: WasmEmitter, v: u64) needs Alloc {
@@ -2638,7 +2716,7 @@ fn emit_addr(
         diag.error(inout diags, diag_code(em), ast.span_of(pool, id), "cannot take memory address of scalar local")
         return false
     }
-    if k == ast.NODE_FIELD_EXPR {
+    if (k == ast.NODE_FIELD_EXPR) and (sr.node_target_kinds[idx] != sema.TGT_CONST) {
         let base = pool.a[idx]
         let bty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(base)])
         let btk = types.kind_of(sr.types, bty)
@@ -3665,9 +3743,15 @@ fn emit_expr(
             return false
         }
     } else if k == ast.NODE_EMBED_EXPR {
-        em.failed = true
-        diag.error(inout diags, diag_code(em), ast.span_of(pool, id), "embedded assets are not supported in wasm")
-        return false
+        if (sr.node_target_kinds[idx] != sema.TGT_EMBED_ASSET) or
+            (usize.from(sr.node_targets[idx]) >= Vec.len(sr.embedded_assets)) {
+            em.failed = true
+            diag.error(inout diags, diag_code(em), ast.span_of(pool, id), "invalid embedded asset in wasm")
+            return false
+        }
+        let header_addr = intern_embed_slice_header(inout em, sr, sr.node_targets[idx])
+        w_ptr_const(inout em, u64.from(header_addr))
+        ok = true
     } else if k == ast.NODE_IDENT_EXPR {
         let tk = sr.node_target_kinds[idx]
         let tgt = sr.node_targets[idx]
@@ -3693,30 +3777,7 @@ fn emit_expr(
                 }
             }
         } else if tk == sema.TGT_CONST {
-            let cv = sr.const_vals[usize.from(sr.consts[usize.from(tgt)].val_idx)]
-            if cv.kind == sema.CV_BOOL { w_i32_const(inout em, if cv.bool_val { 1 } else {
-                0 })
-                ok = true
-            }
-            else if cv.kind == sema.CV_SIGNED {
-                if wasm_val_type(sr.types, ty, m64) == VAL_I64 { w_i64_const(inout em, cv.signed_val) }
-                else { w_i32_const(inout em, i32.trunc(cv.signed_val)) }
-                ok = true
-            } else if cv.kind == sema.CV_UNSIGNED {
-                if wasm_val_type(sr.types, ty, m64) == VAL_I64 { w_i64_const(inout em, bitcast.[i64](cv.unsigned_val)) }
-                else { w_i32_const(inout em, bitcast.[i32](u32.trunc(cv.unsigned_val))) }
-                ok = true
-            } else if cv.kind == sema.CV_FLOAT {
-                if types.kind_of(sr.types, ty) == types.TK_F32 {
-                    w_op(inout em, 0x43u8)
-                    write_f32_le(inout em.code, f32.trunc(cv.float_val))
-                }
-                else {
-                    w_op(inout em, 0x44u8)
-                    write_f64_le(inout em.code, cv.float_val)
-                }
-                ok = true
-            }
+            ok = emit_wasm_const_val(inout em, sr, ty, tgt)
         } else if tk == sema.TGT_CONST_PARAM {
             if wasm_val_type(sr.types, ty, m64) == VAL_I64 {
                 w_i64_const(inout em, bitcast.[i64](sr.const_param_values[usize.from(tgt)]))
@@ -3897,6 +3958,8 @@ fn emit_expr(
                 ok = emit_simd_extract_dynamic(inout em, sr.types, ast.span_of(pool, id), vec_l, idx_i32, vec_ty, 0u32, sv.lanes, inout diags)
             }
         }
+    } else if (k == ast.NODE_FIELD_EXPR) and (sr.node_target_kinds[idx] == sema.TGT_CONST) {
+        ok = emit_wasm_const_val(inout em, sr, ty, sr.node_targets[idx])
     } else if (k == ast.NODE_FIELD_EXPR) or (k == ast.NODE_INDEX_EXPR) or (k == ast.NODE_TUPLE_INDEX_EXPR) {
         ok = emit_addr(inout em, pool, sr, strings, id, inout diags)
         if ok and (!is_aggregate(sr.types, ty)) {
@@ -6983,6 +7046,7 @@ fn emit_program_wasm(
         wasm_fn_idx: Vec.[u32].with_capacity(fn_count),
         fn_has_sret: Vec.[u8].with_capacity(fn_count),
         data_seg: Vec.[u8].new(),
+        embed_header_addrs: Vec.[u32].new(),
         alloc_fn_idx: 0u32,
         free_fn_idx: 0u32,
         realloc_fn_idx: 0u32,

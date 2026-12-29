@@ -293,6 +293,7 @@ enum class TargetKind : uint16_t {
     SamplerSample,
     SamplerSampleLod,
     SamplerSize,
+    SamplerTexelFetch,
     UniformGet,
     SimdSwizzle,
     CFnNull,
@@ -324,6 +325,28 @@ enum class GpuMathOp : uint8_t {
     Length,
     Normalize,
     Dot,
+    Reflect,
+    Refract,
+    Cross,
+    Distance,
+    Step,
+    Sign,
+    Round,
+    Trunc,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Exp2,
+    Log,
+    Log2,
+    InverseSqrt,
+    Radians,
+    Degrees,
+    FaceForward,
+    Dpdx,
+    Dpdy,
+    Fwidth,
 };
 
 using CapId = uint32_t;
@@ -510,6 +533,11 @@ enum class ShaderBuiltIn : uint8_t {
     FragDepth,
 };
 
+inline constexpr uint8_t kShaderInterpFlat = 1U << 0U;
+inline constexpr uint8_t kShaderInterpNoPerspective = 1U << 1U;
+inline constexpr uint8_t kShaderInterpCentroid = 1U << 2U;
+inline constexpr uint8_t kShaderInterpSample = 1U << 3U;
+
 struct ShaderOutputField
 {
     uint32_t fieldIdx = 0;
@@ -517,7 +545,7 @@ struct ShaderOutputField
     bool isBuiltIn = false;
     ShaderBuiltIn builtIn = ShaderBuiltIn::None;
     uint32_t location = 0;
-    bool isFlat = false;
+    uint8_t interpFlags = 0;
 };
 
 struct KernelParamBinding
@@ -541,7 +569,7 @@ struct KernelParamBinding
     uint32_t setIdx = 0;
     uint32_t location = 0;
     ShaderBuiltIn builtIn = ShaderBuiltIn::None;
-    bool isFlat = false;
+    uint8_t interpFlags = 0;
 };
 
 struct KernelInfo

@@ -957,8 +957,19 @@ TEST(NativeTargetsTest, NegativeUnknownTargetAndUnsupportedConstructsFailCleanly
     EXPECT_NE(badWasm64.stderrText.find("E_EMIT_WASM64"), std::string::npos) << badWasm64.stderrText;
     EXPECT_FALSE(std::filesystem::exists(outBad));
 
+    // Unsupported construct (Kernel.dispatch_cpu) fails cleanly on AArch64 without writing a corrupt binary.
+    const auto dispatchSrc = guard.path() / "unsupported_aarch64_dispatch.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(dispatchSrc,
+                                         "module unsup_a64\n"
+                                         "@kernel(wg = (4, 1, 1))\n"
+                                         "fn k(gid: u32, dst: view mut [f32]) { dst[gid] = 1.0f32 }\n"
+                                         "fn main() -> i32 {\n"
+                                         "    var buf: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]\n"
+                                         "    Kernel.dispatch_cpu(k, (1u32, 1u32, 1u32), Slice.as_mut(inout buf))\n"
+                                         "    0\n"
+                                         "}\n"));
     const ProcResult badArm = runCommand(
-        {STRIA_BIN_PATH, "build-native", kernelSrc.string(), "--target", "aarch64-linux-elf", "-o", outBad.string()});
+        {STRIA_BIN_PATH, "build-native", dispatchSrc.string(), "--target", "aarch64-linux-elf", "-o", outBad.string()});
     EXPECT_NE(badArm.exitCode, 0);
     EXPECT_NE(badArm.stderrText.find("E_EMIT_AARCH64"), std::string::npos) << badArm.stderrText;
     EXPECT_FALSE(std::filesystem::exists(outBad));

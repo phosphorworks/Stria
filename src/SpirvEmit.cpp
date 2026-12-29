@@ -44,7 +44,9 @@ inline constexpr uint16_t kOpConstant = 43U;
 inline constexpr uint16_t kOpConstantComposite = 44U;
 inline constexpr uint16_t kOpConstantNull = 46U;
 inline constexpr uint16_t kOpFunction = 54U;
+inline constexpr uint16_t kOpFunctionParameter = 55U;
 inline constexpr uint16_t kOpFunctionEnd = 56U;
+inline constexpr uint16_t kOpFunctionCall = 57U;
 inline constexpr uint16_t kOpVariable = 59U;
 inline constexpr uint16_t kOpLoad = 61U;
 inline constexpr uint16_t kOpStore = 62U;
@@ -59,6 +61,7 @@ inline constexpr uint16_t kOpCompositeConstruct = 80U;
 inline constexpr uint16_t kOpCompositeExtract = 81U;
 inline constexpr uint16_t kOpImageSampleImplicitLod = 87U;
 inline constexpr uint16_t kOpImageSampleExplicitLod = 88U;
+inline constexpr uint16_t kOpImageFetch = 95U;
 inline constexpr uint16_t kOpImage = 100U;
 inline constexpr uint16_t kOpImageQuerySizeLod = 103U;
 inline constexpr uint16_t kOpConvertFToU = 109U;
@@ -113,6 +116,9 @@ inline constexpr uint16_t kOpBitwiseOr = 197U;
 inline constexpr uint16_t kOpBitwiseXor = 198U;
 inline constexpr uint16_t kOpBitwiseAnd = 199U;
 inline constexpr uint16_t kOpNot = 200U;
+inline constexpr uint16_t kOpDPdx = 207U;
+inline constexpr uint16_t kOpDPdy = 208U;
+inline constexpr uint16_t kOpFwidth = 209U;
 inline constexpr uint16_t kOpPhi = 245U;
 inline constexpr uint16_t kOpLoopMerge = 246U;
 inline constexpr uint16_t kOpSelectionMerge = 247U;
@@ -121,10 +127,12 @@ inline constexpr uint16_t kOpBranch = 249U;
 inline constexpr uint16_t kOpBranchConditional = 250U;
 inline constexpr uint16_t kOpKill = 252U;
 inline constexpr uint16_t kOpReturn = 253U;
+inline constexpr uint16_t kOpReturnValue = 254U;
 inline constexpr uint16_t kOpUnreachable = 255U;
 
 // SPIR-V enum constants.
 inline constexpr uint32_t kCapShader = 1U;
+inline constexpr uint32_t kCapSampleRateShading = 35U;
 inline constexpr uint32_t kCapImageQuery = 50U;
 inline constexpr uint32_t kCapDenormFlushToZero = 4465U;
 inline constexpr uint32_t kCapSignedZeroInfNanPreserve = 4466U;
@@ -153,7 +161,10 @@ inline constexpr uint32_t kStorageBuffer = 12U;
 inline constexpr uint32_t kDecBlock = 2U;
 inline constexpr uint32_t kDecArrayStride = 6U;
 inline constexpr uint32_t kDecBuiltIn = 11U;
+inline constexpr uint32_t kDecNoPerspective = 13U;
 inline constexpr uint32_t kDecFlat = 14U;
+inline constexpr uint32_t kDecCentroid = 16U;
+inline constexpr uint32_t kDecSample = 17U;
 inline constexpr uint32_t kDecNonWritable = 24U;
 inline constexpr uint32_t kDecLocation = 30U;
 inline constexpr uint32_t kDecBinding = 33U;
@@ -173,29 +184,49 @@ inline constexpr uint32_t kDim2D = 1U;
 inline constexpr uint32_t kImageOperandsLod = 2U;
 
 // GLSL.std.450 instruction numbers.
+inline constexpr uint32_t kGlslRound = 1U;
+inline constexpr uint32_t kGlslTrunc = 3U;
 inline constexpr uint32_t kGlslFAbs = 4U;
 inline constexpr uint32_t kGlslSAbs = 5U;
+inline constexpr uint32_t kGlslFSign = 6U;
+inline constexpr uint32_t kGlslSSign = 7U;
 inline constexpr uint32_t kGlslFloor = 8U;
 inline constexpr uint32_t kGlslCeil = 9U;
 inline constexpr uint32_t kGlslFract = 10U;
+inline constexpr uint32_t kGlslRadians = 11U;
+inline constexpr uint32_t kGlslDegrees = 12U;
 inline constexpr uint32_t kGlslSin = 13U;
 inline constexpr uint32_t kGlslCos = 14U;
+inline constexpr uint32_t kGlslTan = 15U;
+inline constexpr uint32_t kGlslAsin = 16U;
+inline constexpr uint32_t kGlslAcos = 17U;
+inline constexpr uint32_t kGlslAtan = 18U;
 inline constexpr uint32_t kGlslAtan2 = 25U;
 inline constexpr uint32_t kGlslPow = 26U;
 inline constexpr uint32_t kGlslExp = 27U;
+inline constexpr uint32_t kGlslLog = 28U;
+inline constexpr uint32_t kGlslExp2 = 29U;
+inline constexpr uint32_t kGlslLog2 = 30U;
 inline constexpr uint32_t kGlslSqrt = 31U;
-inline constexpr uint32_t kGlslFMin = 37U;
+inline constexpr uint32_t kGlslInverseSqrt = 32U;
 inline constexpr uint32_t kGlslUMin = 38U;
 inline constexpr uint32_t kGlslSMin = 39U;
-inline constexpr uint32_t kGlslFMax = 40U;
 inline constexpr uint32_t kGlslUMax = 41U;
 inline constexpr uint32_t kGlslSMax = 42U;
 inline constexpr uint32_t kGlslFClamp = 43U;
+inline constexpr uint32_t kGlslUClamp = 44U;
+inline constexpr uint32_t kGlslSClamp = 45U;
 inline constexpr uint32_t kGlslFMix = 46U;
+inline constexpr uint32_t kGlslStep = 48U;
 inline constexpr uint32_t kGlslSmoothStep = 49U;
 inline constexpr uint32_t kGlslFma = 50U;
 inline constexpr uint32_t kGlslLength = 66U;
+inline constexpr uint32_t kGlslDistance = 67U;
+inline constexpr uint32_t kGlslCross = 68U;
 inline constexpr uint32_t kGlslNormalize = 69U;
+inline constexpr uint32_t kGlslFaceForward = 70U;
+inline constexpr uint32_t kGlslReflect = 71U;
+inline constexpr uint32_t kGlslRefract = 72U;
 inline constexpr uint32_t kGlslNMin = 79U;
 inline constexpr uint32_t kGlslNMax = 80U;
 
@@ -225,11 +256,13 @@ class SpirvEmitter
 {
 public:
     SpirvEmitter(const RvsdgModule& mod, uint32_t rvsdgFnIdx, const SemaResult& sema, const StringPool& strings)
-        : m_graph(mod.graph)
+        : m_mod(mod)
+        , m_graph(mod.graph)
         , m_rf(mod.functions[rvsdgFnIdx])
         , m_sema(sema)
         , m_strings(strings)
         , m_ki(sema.kernels[m_rf.kernelIdx])
+        , m_exactFp(m_ki.fpMode == KernelFpMode::Exact)
     {
     }
 
@@ -353,9 +386,7 @@ public:
                 emitInst(m_secTypes, kOpVariable, {ptrIn, varId, kStorageInput});
                 if (bind.kind == KernelParamBinding::Kind::StageInput) {
                     emitInst(m_secAnnot, kOpDecorate, {varId, kDecLocation, bind.location});
-                    if (bind.isFlat) {
-                        emitInst(m_secAnnot, kOpDecorate, {varId, kDecFlat});
-                    }
+                    emitInterpDecorations(varId, bind.interpFlags);
                 } else {
                     emitInst(m_secAnnot, kOpDecorate, {varId, kDecBuiltIn, spvBuiltInCode(bind.builtIn)});
                 }
@@ -412,9 +443,7 @@ public:
                     }
                 } else {
                     emitInst(m_secAnnot, kOpDecorate, {varId, kDecLocation, out.location});
-                    if (out.isFlat) {
-                        emitInst(m_secAnnot, kOpDecorate, {varId, kDecFlat});
-                    }
+                    emitInterpDecorations(varId, out.interpFlags);
                 }
                 entryInterface.push_back(varId);
                 m_outputVars.push_back(StageVarBinding{varId, outSpvTy, out.type});
@@ -509,6 +538,22 @@ public:
 
         optimizeFunctionBody();
 
+        emitInst(m_emittedFuncs, kOpFunction, {m_voidTy, m_mainFnId, 0U, m_fnVoidTy});
+        emitInst(m_emittedFuncs, kOpLabel, {entryLbl});
+        m_emittedFuncs.insert(m_emittedFuncs.end(), m_fnVars.begin(), m_fnVars.end());
+        m_emittedFuncs.insert(m_emittedFuncs.end(), m_fnEntryHoisted.begin(), m_fnEntryHoisted.end());
+        m_emittedFuncs.insert(m_emittedFuncs.end(), m_fnBody.begin(), m_fnBody.end());
+        emitInst(m_emittedFuncs, kOpFunctionEnd, {});
+
+        // Emit called pure shader helper functions in FIFO discovery order.
+        for (size_t hi = 0; hi < m_pendingHelpers.size(); ++hi) {
+            emitHelperFunction(m_pendingHelpers[hi]);
+            if (!m_error.empty()) {
+                res.error = m_error;
+                return res;
+            }
+        }
+
         // 8. Assemble final SPIR-V binary word stream in mandatory section order.
         std::vector<uint32_t>& w = res.words;
         w.push_back(kSpvMagic);
@@ -528,13 +573,7 @@ public:
         append(m_secExecModes);
         append(m_secAnnot);
         append(m_secTypes);
-
-        emitInst(w, kOpFunction, {m_voidTy, m_mainFnId, 0U, m_fnVoidTy});
-        emitInst(w, kOpLabel, {entryLbl});
-        append(m_fnVars);
-        append(m_fnEntryHoisted);
-        append(m_fnBody);
-        emitInst(w, kOpFunctionEnd, {});
+        append(m_emittedFuncs);
 
         res.ok = true;
         return res;
@@ -577,11 +616,15 @@ private:
         uint32_t contLbl = 0;
     };
 
+    const RvsdgModule& m_mod;
     const RvsdgGraph& m_graph;
     const RvsdgFunction& m_rf;
     const SemaResult& m_sema;
     const StringPool& m_strings;
     const KernelInfo& m_ki;
+    bool m_exactFp = false;
+    bool m_inHelper = false;
+    TypeId m_curHelperRetTy = kUnitType;
 
     uint32_t m_nextId = 1U;
     std::string m_error;
@@ -597,6 +640,7 @@ private:
     std::vector<uint32_t> m_fnVars;
     std::vector<uint32_t> m_fnEntryHoisted;
     std::vector<uint32_t> m_fnBody;
+    std::vector<uint32_t> m_emittedFuncs;
 
     uint32_t m_glslExtId = 0;
     uint32_t m_voidTy = 0;
@@ -630,6 +674,11 @@ private:
     uint32_t m_img2DArrayTy = 0;
     uint32_t m_sampledImg2DArrayTy = 0;
     bool m_hasCapImageQuery = false;
+    bool m_hasCapSampleRateShading = false;
+
+    std::vector<std::pair<std::vector<uint32_t>, uint32_t>> m_fnTypeCache;
+    std::unordered_map<uint32_t, uint32_t> m_helperFnId;
+    std::vector<uint32_t> m_pendingHelpers;
 
     std::unordered_map<uint64_t, uint32_t> m_stridedArrTypeCache;
     std::unordered_map<TypeId, uint32_t> m_std140StructCache;
@@ -755,8 +804,9 @@ private:
 
     static bool spvHasResultId(uint16_t op)
     {
-        return op == kOpLoad || op == kOpPhi || op == kOpImageSampleImplicitLod || op == kOpImageSampleExplicitLod
-            || op == kOpImage || op == kOpImageQuerySizeLod || isSpvPureCseOp(op);
+        return op == kOpLoad || op == kOpPhi || op == kOpFunctionCall || op == kOpImageSampleImplicitLod
+            || op == kOpImageSampleExplicitLod || op == kOpImageFetch || op == kOpImage || op == kOpImageQuerySizeLod
+            || op == kOpDPdx || op == kOpDPdy || op == kOpFwidth || isSpvPureCseOp(op);
     }
 
     static bool spvOperandIsId(uint16_t op, uint32_t opIdx)
@@ -768,6 +818,7 @@ private:
         case kOpUnreachable:
             return false;
         case kOpBranch:
+        case kOpReturnValue:
             return opIdx == 0U;
         case kOpBranchConditional:
             return opIdx <= 2U;
@@ -788,6 +839,7 @@ private:
         case kOpImageQuerySizeLod:
             return opIdx == 2U || opIdx == 3U;
         case kOpImageSampleExplicitLod:
+        case kOpImageFetch:
             return opIdx == 2U || opIdx == 3U || opIdx == 5U;
         case kOpExtInst:
             return opIdx == 2U || opIdx >= 4U;
@@ -1422,6 +1474,177 @@ private:
         }
     }
 
+    void ensureSampleRateShadingCap()
+    {
+        if (!m_hasCapSampleRateShading) {
+            m_hasCapSampleRateShading = true;
+            emitInst(m_secCaps, kOpCapability, {kCapSampleRateShading});
+        }
+    }
+
+    void emitInterpDecorations(uint32_t varId, uint8_t interpFlags)
+    {
+        if ((interpFlags & kShaderInterpFlat) != 0U) {
+            emitInst(m_secAnnot, kOpDecorate, {varId, kDecFlat});
+        }
+        if ((interpFlags & kShaderInterpNoPerspective) != 0U) {
+            emitInst(m_secAnnot, kOpDecorate, {varId, kDecNoPerspective});
+        }
+        if ((interpFlags & kShaderInterpCentroid) != 0U) {
+            emitInst(m_secAnnot, kOpDecorate, {varId, kDecCentroid});
+        }
+        if ((interpFlags & kShaderInterpSample) != 0U) {
+            ensureSampleRateShadingCap();
+            emitInst(m_secAnnot, kOpDecorate, {varId, kDecSample});
+        }
+    }
+
+    uint32_t getFunctionType(uint32_t retSpvTy, const std::vector<uint32_t>& paramSpvTys)
+    {
+        if (retSpvTy == m_voidTy && paramSpvTys.empty()) {
+            return m_fnVoidTy;
+        }
+        std::vector<uint32_t> sig;
+        sig.reserve(1U + paramSpvTys.size());
+        sig.push_back(retSpvTy);
+        sig.insert(sig.end(), paramSpvTys.begin(), paramSpvTys.end());
+        for (const auto& entry : m_fnTypeCache) {
+            if (entry.first == sig) {
+                return entry.second;
+            }
+        }
+        const uint32_t id = nextId();
+        std::vector<uint32_t> ops;
+        ops.reserve(1U + sig.size());
+        ops.push_back(id);
+        ops.insert(ops.end(), sig.begin(), sig.end());
+        emitInst(m_secTypes, kOpTypeFunction, ops);
+        m_fnTypeCache.emplace_back(std::move(sig), id);
+        return id;
+    }
+
+    uint32_t findHelperRvsdgIdx(uint32_t calleeFnIdx) const
+    {
+        for (uint32_t i = 0; i < m_mod.functions.size(); ++i) {
+            if (m_mod.functions[i].fnIdx == calleeFnIdx) {
+                return i;
+            }
+        }
+        return std::numeric_limits<uint32_t>::max();
+    }
+
+    uint32_t getOrDeclareHelper(uint32_t calleeFnIdx)
+    {
+        if (const auto it = m_helperFnId.find(calleeFnIdx); it != m_helperFnId.end()) {
+            return it->second;
+        }
+        if (calleeFnIdx >= m_sema.fns.size()
+            || findHelperRvsdgIdx(calleeFnIdx) == std::numeric_limits<uint32_t>::max()) {
+            fail("missing RVSDG body for shader helper function");
+            return 0U;
+        }
+        const auto& fnInfo = m_sema.fns[calleeFnIdx];
+        const uint32_t retSpvTy = getValueType(fnInfo.returnType);
+        std::vector<uint32_t> paramSpvTys;
+        paramSpvTys.reserve(fnInfo.params.size());
+        for (const auto& p : fnInfo.params) {
+            paramSpvTys.push_back(getValueType(p.type));
+        }
+        if (!m_error.empty()) {
+            return 0U;
+        }
+        (void)getFunctionType(retSpvTy, paramSpvTys);
+        const uint32_t fnSpvId = nextId();
+        m_helperFnId[calleeFnIdx] = fnSpvId;
+        m_pendingHelpers.push_back(calleeFnIdx);
+        return fnSpvId;
+    }
+
+    void emitHelperFunction(uint32_t calleeFnIdx)
+    {
+        const uint32_t rvsdgIdx = findHelperRvsdgIdx(calleeFnIdx);
+        if (rvsdgIdx == std::numeric_limits<uint32_t>::max()) {
+            fail("missing RVSDG body for shader helper function");
+            return;
+        }
+        const auto& helperRf = m_mod.functions[rvsdgIdx];
+        const auto& fnInfo = m_sema.fns[calleeFnIdx];
+        const uint32_t helperSpvId = m_helperFnId[calleeFnIdx];
+        const uint32_t retSpvTy = getValueType(fnInfo.returnType);
+        std::vector<uint32_t> paramSpvTys;
+        paramSpvTys.reserve(fnInfo.params.size());
+        for (const auto& p : fnInfo.params) {
+            paramSpvTys.push_back(getValueType(p.type));
+        }
+        if (!m_error.empty()) {
+            return;
+        }
+        const uint32_t fnTyId = getFunctionType(retSpvTy, paramSpvTys);
+
+        m_fnVars.clear();
+        m_fnEntryHoisted.clear();
+        m_fnBody.clear();
+        m_arrayLengthCache.clear();
+        m_loopStack.clear();
+        m_localVarSpvId.clear();
+        m_localVarType.clear();
+        m_inHelper = true;
+        m_curHelperRetTy = fnInfo.returnType;
+
+        std::vector<uint32_t> paramSpvIds;
+        paramSpvIds.reserve(paramSpvTys.size());
+        for (size_t pi = 0; pi < paramSpvTys.size(); ++pi) {
+            paramSpvIds.push_back(nextId());
+        }
+
+        const uint32_t entryLbl = nextId();
+        m_curLabel = entryLbl;
+        m_blockTerminated = false;
+
+        const RvsdgRegionId root = helperRf.rootRegion;
+        const uint32_t as = m_graph.regionArgStart[root];
+        const uint32_t ac = m_graph.regionArgCount[root];
+        for (uint32_t i = 0; i < ac; ++i) {
+            const RvsdgNodeId argNode = m_graph.portPool[as + i];
+            if (m_graph.nodeOps[argNode] != RvsdgOp::RegionArg) {
+                continue;
+            }
+            const uint32_t paramIdx = static_cast<uint32_t>(m_graph.nodeImmU64[argNode]);
+            if (paramIdx < paramSpvIds.size()) {
+                m_nodeSpvId[argNode] = paramSpvIds[paramIdx];
+            }
+        }
+
+        emitRegion(root);
+        if (!m_error.empty()) {
+            return;
+        }
+        if (!m_blockTerminated) {
+            if (fnInfo.returnType != kUnitType && fnInfo.returnType != kNeverType
+                && m_graph.regionResultCount[root] >= 2U) {
+                const RvsdgNodeId tailNode = m_graph.portPool[m_graph.regionResultStart[root] + 1U];
+                emitInst(m_fnBody, kOpReturnValue, {getNodeVal(tailNode)});
+            } else {
+                emitInst(m_fnBody, kOpReturn, {});
+            }
+        }
+        if (!m_error.empty()) {
+            return;
+        }
+
+        optimizeFunctionBody();
+
+        emitInst(m_emittedFuncs, kOpFunction, {retSpvTy, helperSpvId, 0U, fnTyId});
+        for (size_t pi = 0; pi < paramSpvIds.size(); ++pi) {
+            emitInst(m_emittedFuncs, kOpFunctionParameter, {paramSpvTys[pi], paramSpvIds[pi]});
+        }
+        emitInst(m_emittedFuncs, kOpLabel, {entryLbl});
+        m_emittedFuncs.insert(m_emittedFuncs.end(), m_fnVars.begin(), m_fnVars.end());
+        m_emittedFuncs.insert(m_emittedFuncs.end(), m_fnEntryHoisted.begin(), m_fnEntryHoisted.end());
+        m_emittedFuncs.insert(m_emittedFuncs.end(), m_fnBody.begin(), m_fnBody.end());
+        emitInst(m_emittedFuncs, kOpFunctionEnd, {});
+    }
+
     uint32_t getImage2DType(bool isArray)
     {
         uint32_t& slot = isArray ? m_img2DArrayTy : m_img2DTy;
@@ -1452,9 +1675,15 @@ private:
         const TypeLayout el = m_sema.types.layoutOf(elemTy);
         uint64_t size = el.valid ? el.size : 4ULL;
         uint64_t align = el.valid ? el.align : 4ULL;
-        if (m_sema.types.kindOf(elemTy) == TypeKind::SimdVec && m_sema.types.simdVecInfo(elemTy).lanes == 3U) {
-            if (align < 16ULL) {
-                align = 16ULL;
+        if (m_sema.types.kindOf(elemTy) == TypeKind::SimdVec) {
+            const auto& sv = m_sema.types.simdVecInfo(elemTy);
+            if (sv.lanes == 3U) {
+                const TypeLayout compL = m_sema.types.layoutOf(sv.elem);
+                const uint64_t compSize = compL.valid ? compL.size : 4ULL;
+                const uint64_t vec3Align = 4ULL * compSize;
+                if (align < vec3Align) {
+                    align = vec3Align;
+                }
             }
         }
         if (isStd140 && align < 16ULL) {
@@ -1693,7 +1922,7 @@ private:
 
     void maybeDecorateNoContraction(uint32_t id, uint8_t flags)
     {
-        if ((flags & kRvsdgFlagNoContraction) != 0) {
+        if ((flags & kRvsdgFlagNoContraction) != 0 || (m_inHelper && m_exactFp)) {
             emitInst(m_secAnnot, kOpDecorate, {id, kDecNoContraction});
         }
     }
@@ -2207,16 +2436,26 @@ private:
         case RvsdgOp::Sub:
         case RvsdgOp::Mul:
         case RvsdgOp::Div: {
+            const TypeId elemTy = m_sema.types.isSimdVec(ty) ? m_sema.types.simdVecInfo(ty).elem : ty;
+            const bool isFlt = m_sema.types.isFloat(elemTy);
+            if (!isFlt && (op == RvsdgOp::Div || !m_sema.types.isInt(elemTy))) {
+                fail("checked integer division is forbidden in '@kernel' SPIR-V emission");
+                return;
+            }
             const uint32_t resTy = getValueType(ty);
             const uint32_t a = getNodeVal(m_graph.inputPool[is]);
             const uint32_t b = getNodeVal(m_graph.inputPool[is + 1U]);
             const uint32_t id = nextId();
-            const uint16_t spvOp = (op == RvsdgOp::Add) ? kOpFAdd
-                : (op == RvsdgOp::Sub)                  ? kOpFSub
-                : (op == RvsdgOp::Mul)                  ? kOpFMul
-                                                        : kOpFDiv;
+            const uint16_t spvOp = isFlt
+                ? ((op == RvsdgOp::Add)       ? kOpFAdd
+                       : (op == RvsdgOp::Sub) ? kOpFSub
+                       : (op == RvsdgOp::Mul) ? kOpFMul
+                                              : kOpFDiv)
+                : ((op == RvsdgOp::Add) ? kOpIAdd : ((op == RvsdgOp::Sub) ? kOpISub : kOpIMul));
             emitInst(m_fnBody, spvOp, {resTy, id, a, b});
-            maybeDecorateNoContraction(id, flags);
+            if (isFlt) {
+                maybeDecorateNoContraction(id, flags);
+            }
             m_nodeSpvId[n] = id;
             return;
         }
@@ -2592,6 +2831,21 @@ private:
         case RvsdgOp::GpuMath: {
             const auto mop = static_cast<GpuMathOp>(m_graph.nodeAux[n]);
             const uint32_t resTy = getValueType(ty);
+            const TypeId elemTy = m_sema.types.isSimdVec(ty) ? m_sema.types.simdVecInfo(ty).elem : ty;
+            if (mop == GpuMathOp::Abs && m_sema.types.isSignedInt(elemTy)) {
+                const uint32_t a = getNodeVal(m_graph.inputPool[is]);
+                const uint32_t absVal = nextId();
+                emitInst(m_fnBody, kOpExtInst, {resTy, absVal, m_glslExtId, kGlslSAbs, a});
+                const uint32_t condTy = getBoolOrVecBoolType(ty);
+                const uint32_t minI = getSplatConst(ty, getConstI32(std::numeric_limits<int32_t>::min()));
+                const uint32_t maxI = getSplatConst(ty, getConstI32(std::numeric_limits<int32_t>::max()));
+                const uint32_t isMin = nextId();
+                emitInst(m_fnBody, kOpIEqual, {condTy, isMin, a, minI});
+                const uint32_t sat = nextId();
+                emitInst(m_fnBody, kOpSelect, {resTy, sat, isMin, maxI, absVal});
+                m_nodeSpvId[n] = sat;
+                return;
+            }
             const uint32_t id = nextId();
             if (mop == GpuMathOp::Dot) {
                 const uint32_t a = getNodeVal(m_graph.inputPool[is]);
@@ -2601,7 +2855,15 @@ private:
                 m_nodeSpvId[n] = id;
                 return;
             }
-            const TypeId elemTy = m_sema.types.isSimdVec(ty) ? m_sema.types.simdVecInfo(ty).elem : ty;
+            if (mop == GpuMathOp::Dpdx || mop == GpuMathOp::Dpdy || mop == GpuMathOp::Fwidth) {
+                const uint32_t a = getNodeVal(m_graph.inputPool[is]);
+                const uint16_t derivOp = (mop == GpuMathOp::Dpdx) ? kOpDPdx
+                    : (mop == GpuMathOp::Dpdy)                    ? kOpDPdy
+                                                                  : kOpFwidth;
+                emitInst(m_fnBody, derivOp, {resTy, id, a});
+                m_nodeSpvId[n] = id;
+                return;
+            }
             auto emitUnaryGlsl = [&](uint32_t glslOp) {
                 const uint32_t a = getNodeVal(m_graph.inputPool[is]);
                 emitInst(m_fnBody, kOpExtInst, {resTy, id, m_glslExtId, glslOp, a});
@@ -2613,7 +2875,7 @@ private:
             };
             switch (mop) {
             case GpuMathOp::Abs:
-                emitUnaryGlsl(m_sema.types.isSignedInt(elemTy) ? kGlslSAbs : kGlslFAbs);
+                emitUnaryGlsl(kGlslFAbs);
                 break;
             case GpuMathOp::Floor:
                 emitUnaryGlsl(kGlslFloor);
@@ -2642,6 +2904,45 @@ private:
             case GpuMathOp::Normalize:
                 emitUnaryGlsl(kGlslNormalize);
                 break;
+            case GpuMathOp::Sign:
+                emitUnaryGlsl(m_sema.types.isSignedInt(elemTy) ? kGlslSSign : kGlslFSign);
+                break;
+            case GpuMathOp::Round:
+                emitUnaryGlsl(kGlslRound);
+                break;
+            case GpuMathOp::Trunc:
+                emitUnaryGlsl(kGlslTrunc);
+                break;
+            case GpuMathOp::Tan:
+                emitUnaryGlsl(kGlslTan);
+                break;
+            case GpuMathOp::Asin:
+                emitUnaryGlsl(kGlslAsin);
+                break;
+            case GpuMathOp::Acos:
+                emitUnaryGlsl(kGlslAcos);
+                break;
+            case GpuMathOp::Atan:
+                emitUnaryGlsl(kGlslAtan);
+                break;
+            case GpuMathOp::Exp2:
+                emitUnaryGlsl(kGlslExp2);
+                break;
+            case GpuMathOp::Log:
+                emitUnaryGlsl(kGlslLog);
+                break;
+            case GpuMathOp::Log2:
+                emitUnaryGlsl(kGlslLog2);
+                break;
+            case GpuMathOp::InverseSqrt:
+                emitUnaryGlsl(kGlslInverseSqrt);
+                break;
+            case GpuMathOp::Radians:
+                emitUnaryGlsl(kGlslRadians);
+                break;
+            case GpuMathOp::Degrees:
+                emitUnaryGlsl(kGlslDegrees);
+                break;
             case GpuMathOp::Atan2:
                 emitBinaryGlsl(kGlslAtan2);
                 break;
@@ -2650,14 +2951,31 @@ private:
                 break;
             case GpuMathOp::Min:
                 emitBinaryGlsl(m_sema.types.isFloat(elemTy)
-                                   ? kGlslFMin
+                                   ? kGlslNMin
                                    : (m_sema.types.isSignedInt(elemTy) ? kGlslSMin : kGlslUMin));
                 break;
             case GpuMathOp::Max:
                 emitBinaryGlsl(m_sema.types.isFloat(elemTy)
-                                   ? kGlslFMax
+                                   ? kGlslNMax
                                    : (m_sema.types.isSignedInt(elemTy) ? kGlslSMax : kGlslUMax));
                 break;
+            case GpuMathOp::Reflect:
+                emitBinaryGlsl(kGlslReflect);
+                break;
+            case GpuMathOp::Cross:
+                emitBinaryGlsl(kGlslCross);
+                break;
+            case GpuMathOp::Distance:
+                emitBinaryGlsl(kGlslDistance);
+                break;
+            case GpuMathOp::Step: {
+                const RvsdgNodeId n0 = m_graph.inputPool[is];
+                const RvsdgNodeId n1 = m_graph.inputPool[is + 1U];
+                const uint32_t a = splatIfScalarToVec(ty, m_graph.nodeTypes[n0], getNodeVal(n0));
+                const uint32_t b = getNodeVal(n1);
+                emitInst(m_fnBody, kOpExtInst, {resTy, id, m_glslExtId, kGlslStep, a, b});
+                break;
+            }
             case GpuMathOp::Clamp: {
                 const RvsdgNodeId n0 = m_graph.inputPool[is];
                 const RvsdgNodeId n1 = m_graph.inputPool[is + 1U];
@@ -2665,7 +2983,10 @@ private:
                 const uint32_t a = getNodeVal(n0);
                 const uint32_t b = splatIfScalarToVec(ty, m_graph.nodeTypes[n1], getNodeVal(n1));
                 const uint32_t c = splatIfScalarToVec(ty, m_graph.nodeTypes[n2], getNodeVal(n2));
-                emitInst(m_fnBody, kOpExtInst, {resTy, id, m_glslExtId, kGlslFClamp, a, b, c});
+                const uint32_t clampOp = m_sema.types.isFloat(elemTy)
+                    ? kGlslFClamp
+                    : (m_sema.types.isSignedInt(elemTy) ? kGlslSClamp : kGlslUClamp);
+                emitInst(m_fnBody, kOpExtInst, {resTy, id, m_glslExtId, clampOp, a, b, c});
                 break;
             }
             case GpuMathOp::Mix: {
@@ -2696,7 +3017,24 @@ private:
                 maybeDecorateNoContraction(id, flags);
                 break;
             }
+            case GpuMathOp::Refract: {
+                const uint32_t a = getNodeVal(m_graph.inputPool[is]);
+                const uint32_t b = getNodeVal(m_graph.inputPool[is + 1U]);
+                const uint32_t c = getNodeVal(m_graph.inputPool[is + 2U]);
+                emitInst(m_fnBody, kOpExtInst, {resTy, id, m_glslExtId, kGlslRefract, a, b, c});
+                break;
+            }
+            case GpuMathOp::FaceForward: {
+                const uint32_t a = getNodeVal(m_graph.inputPool[is]);
+                const uint32_t b = getNodeVal(m_graph.inputPool[is + 1U]);
+                const uint32_t c = getNodeVal(m_graph.inputPool[is + 2U]);
+                emitInst(m_fnBody, kOpExtInst, {resTy, id, m_glslExtId, kGlslFaceForward, a, b, c});
+                break;
+            }
             case GpuMathOp::Dot:
+            case GpuMathOp::Dpdx:
+            case GpuMathOp::Dpdy:
+            case GpuMathOp::Fwidth:
                 break;
             }
             m_nodeSpvId[n] = id;
@@ -2745,7 +3083,7 @@ private:
         case RvsdgOp::SamplerSize: {
             SamplerBinding sb;
             if (!findSampler(m_graph.inputPool[is], sb)) {
-                fail("Sampler2D.size requires a Sampler2D parameter");
+                fail("sampler size requires a Sampler2D or Sampler2DArray parameter");
                 return;
             }
             ensureImageQueryCap();
@@ -2757,6 +3095,47 @@ private:
             const uint32_t resTy = getValueType(ty);
             const uint32_t resId = nextId();
             emitInst(m_fnBody, kOpImageQuerySizeLod, {resTy, resId, rawImg, lodId});
+            m_nodeSpvId[n] = resId;
+            return;
+        }
+        case RvsdgOp::SamplerTexelFetch: {
+            SamplerBinding sb;
+            if (!findSampler(m_graph.inputPool[is], sb)) {
+                fail("texel_fetch requires a Sampler2D or Sampler2DArray parameter");
+                return;
+            }
+            const uint32_t loadedSi = nextId();
+            emitInst(m_fnBody, kOpLoad, {sb.sampledImgTy, loadedSi, sb.varId});
+            const uint32_t rawImg = nextId();
+            emitInst(m_fnBody, kOpImage, {sb.imgTy, rawImg, loadedSi});
+            const uint32_t coordId = getNodeVal(m_graph.inputPool[is + 1U]);
+            const uint32_t lodId = getNodeVal(m_graph.inputPool[is + 2U]);
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t resId = nextId();
+            emitInst(m_fnBody, kOpImageFetch, {resTy, resId, rawImg, coordId, kImageOperandsLod, lodId});
+            m_nodeSpvId[n] = resId;
+            return;
+        }
+        case RvsdgOp::Call: {
+            const uint32_t calleeFnIdx = m_graph.nodeAux[n];
+            const uint32_t calleeSpvId = getOrDeclareHelper(calleeFnIdx);
+            if (!m_error.empty()) {
+                return;
+            }
+            const uint32_t resTy = getValueType(ty);
+            if (!m_error.empty()) {
+                return;
+            }
+            const uint32_t resId = nextId();
+            std::vector<uint32_t> ops;
+            ops.reserve(2U + ic);
+            ops.push_back(resTy);
+            ops.push_back(resId);
+            ops.push_back(calleeSpvId);
+            for (uint32_t i = 1U; i < ic; ++i) {
+                ops.push_back(getNodeVal(m_graph.inputPool[is + i]));
+            }
+            emitInst(m_fnBody, kOpFunctionCall, ops);
             m_nodeSpvId[n] = resId;
             return;
         }
@@ -2943,6 +3322,15 @@ private:
             return;
         }
         case RvsdgOp::Return:
+            if (m_inHelper) {
+                if (m_curHelperRetTy != kUnitType && m_curHelperRetTy != kNeverType && ic >= 2U) {
+                    emitInst(m_fnBody, kOpReturnValue, {getNodeVal(m_graph.inputPool[is + 1U])});
+                } else {
+                    emitInst(m_fnBody, kOpReturn, {});
+                }
+                m_blockTerminated = true;
+                return;
+            }
             if (m_ki.stage != ShaderStage::Compute && !m_ki.outputs.empty() && ic >= 2U) {
                 emitStageOutputs(getNodeVal(m_graph.inputPool[is + 1U]));
             }

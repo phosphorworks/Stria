@@ -760,6 +760,12 @@ std::optional<std::string> sha256RegularFileHex(const std::filesystem::path& pat
     return BuildCacheDetail::sha256FileStreamHex(path, BuildCacheDetail::kMaxHashFileBytes, /*requireNonEmpty=*/false);
 }
 
+std::optional<std::string> sha256EmbedFileHex(const std::filesystem::path& path)
+{
+    return BuildCacheDetail::sha256FileStreamHex(path, BuildCacheDetail::kMaxEmbedHashBytes, /*requireNonEmpty=*/false,
+                                                 /*noFollow=*/true);
+}
+
 std::optional<std::string> runningCompilerFingerprint(const std::filesystem::path& cacheDir)
 {
     static std::mutex s_fpMutex;
@@ -776,7 +782,7 @@ std::optional<std::string> runningCompilerFingerprint(const std::filesystem::pat
 }
 
 bool collectEmbedAssetPaths(const Program& program, const AstPool& ast, const StringPool& strings, bool stopOnInvalid,
-                            std::vector<std::string>& outPaths)
+                            std::vector<std::string>& outPaths, bool includeSymlinkPaths)
 {
     outPaths.clear();
     std::set<std::string> uniquePaths;
@@ -868,8 +874,8 @@ bool collectEmbedAssetPaths(const Program& program, const AstPool& ast, const St
                         continue;
                     }
                     std::error_code ecFile;
-                    const auto canonFile =
-                        std::filesystem::canonical(canonRoot / std::filesystem::path(relPath), ecFile);
+                    const auto lexicalFile = (canonRoot / std::filesystem::path(relPath)).lexically_normal();
+                    const auto canonFile = std::filesystem::canonical(lexicalFile, ecFile);
                     if (ecFile || !std::filesystem::is_regular_file(canonFile, ecFile)) {
                         if (!handleInvalid()) {
                             return false;
@@ -885,6 +891,9 @@ bool collectEmbedAssetPaths(const Program& program, const AstPool& ast, const St
                         continue;
                     }
                     uniquePaths.insert(canonFile.string());
+                    if (includeSymlinkPaths && lexicalFile != canonFile) {
+                        uniquePaths.insert(lexicalFile.string());
+                    }
                     continue;
                 }
                 switch (nk) {
@@ -898,10 +907,34 @@ bool collectEmbedAssetPaths(const Program& program, const AstPool& ast, const St
                 case NodeKind::EnumDecl:
                 case NodeKind::TraitDecl:
                 case NodeKind::Variant:
+                case NodeKind::TypeTuple:
+                case NodeKind::TypeErrorUnion:
+                case NodeKind::Attr:
                     pushList(ast.a[nid], ast.b[nid]);
                     break;
+                case NodeKind::ImplDecl: {
+                    const uint32_t start = ast.a[nid];
+                    const uint32_t count = ast.b[nid];
+                    for (uint32_t i = 0; i < count; ++i) {
+                        const uint64_t pos = static_cast<uint64_t>(start) + static_cast<uint64_t>(i);
+                        if (pos >= ast.listPool.size()) {
+                            break;
+                        }
+                        const NodeId child = ast.listPool[static_cast<size_t>(pos)];
+                        if (child == kInvalidNode || child >= ast.kinds.size()) {
+                            continue;
+                        }
+                        if (ast.kinds[child] == NodeKind::FnDecl
+                            && !evalDeclTargetAttrs(ast, strings, child, program.target, nullptr)) {
+                            continue;
+                        }
+                        pushNode(child);
+                    }
+                    pushNode(ast.c[nid]);
+                    pushNode(ast.d[nid]);
+                    break;
+                }
                 case NodeKind::FnDecl:
-                case NodeKind::ImplDecl:
                 case NodeKind::LambdaExpr:
                     pushList(ast.a[nid], ast.b[nid]);
                     pushNode(ast.c[nid]);
@@ -920,6 +953,9 @@ bool collectEmbedAssetPaths(const Program& program, const AstPool& ast, const St
                 case NodeKind::StructLitExpr:
                 case NodeKind::GenericApplyExpr:
                 case NodeKind::MatchExpr:
+                case NodeKind::TypePath:
+                case NodeKind::TypeFn:
+                case NodeKind::TypeDecl:
                     pushList(ast.a[nid], ast.b[nid]);
                     pushNode(ast.c[nid]);
                     break;
@@ -939,6 +975,7 @@ bool collectEmbedAssetPaths(const Program& program, const AstPool& ast, const St
                 case NodeKind::AssignStmt:
                 case NodeKind::CoalesceExpr:
                 case NodeKind::IndexExpr:
+                case NodeKind::TypeArray:
                     pushNode(ast.a[nid]);
                     pushNode(ast.b[nid]);
                     break;
@@ -961,6 +998,8 @@ bool collectEmbedAssetPaths(const Program& program, const AstPool& ast, const St
                 case NodeKind::FieldInit:
                 case NodeKind::CapBind:
                 case NodeKind::Contract:
+                case NodeKind::TypeView:
+                case NodeKind::AttrArg:
                     pushNode(ast.a[nid]);
                     break;
                 case NodeKind::FieldDecl:

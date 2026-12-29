@@ -792,10 +792,27 @@ IncrementalCheckState computeIncrementalCheckState(const Stria::Program& program
         }
     }
 
+    uint64_t embedHash = Stria::hashFnv1a64("embeds:");
+    std::vector<std::string> embedPaths;
+    if (!Stria::collectEmbedAssetPaths(program, ast, strings, /*stopOnInvalid=*/true, embedPaths)) {
+        st.hasExternalHeaders = true;
+    } else {
+        for (const auto& ep : embedPaths) {
+            const auto eh = Stria::sha256EmbedFileHex(ep);
+            if (!eh) {
+                st.hasExternalHeaders = true;
+                break;
+            }
+            mixHashField(embedHash, ep);
+            mixHashField(embedHash, *eh);
+        }
+    }
+
     std::vector<uint64_t> transHashes(program.modules.size(), 0ULL);
     uint64_t combined = Stria::hashFnv1a64("stria-check-v2");
     mixHashField(combined, buildStamp);
     mixHashField(combined, Stria::formatHexU64(manifestHash));
+    mixHashField(combined, Stria::formatHexU64(embedHash));
     mixHashField(combined, std::to_string(program.entryModuleId));
 
     for (size_t i = 0; i < program.modules.size(); ++i) {
@@ -824,6 +841,7 @@ IncrementalCheckState computeIncrementalCheckState(const Stria::Program& program
         uint64_t mh = Stria::hashFnv1a64("mod:");
         mixHashField(mh, buildStamp);
         mixHashField(mh, Stria::formatHexU64(manifestHash));
+        mixHashField(mh, Stria::formatHexU64(embedHash));
         mixHashField(mh, lm.pathStr);
         mixHashField(mh, lm.packageLocalPath);
         mixHashField(mh, lm.filePath.string());
@@ -1448,7 +1466,8 @@ std::vector<std::string> collectDepfileInputs(const Stria::Program& program, con
     }
 
     std::vector<std::string> embedDeps;
-    (void)Stria::collectEmbedAssetPaths(program, ast, strings, /*stopOnInvalid=*/false, embedDeps);
+    (void)Stria::collectEmbedAssetPaths(program, ast, strings, /*stopOnInvalid=*/false, embedDeps,
+                                        /*includeSymlinkPaths=*/true);
     for (const auto& ep : embedDeps) {
         addIfRegularFile(ep);
     }
