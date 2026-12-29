@@ -369,6 +369,57 @@ pub fn poly1305_mac(one_time_key: [u8; 32], msg: view [u8]) -> [u8; 16] {
     poly_finish(inout st)
 }
 
+// Streaming RFC 8439 Poly1305 one-time message authentication code.
+// Move-only so callers cannot duplicate internal one-time key state by value copy.
+pub struct Poly1305 {
+    state: PolyState,
+    finalized: bool,
+}
+
+impl Poly1305 {
+    // Creates a streaming Poly1305 state from a 32-byte one-time key.
+    pub fn new(key: [u8; 32]) -> Self {
+        Self.{
+            state: poly_init(key),
+            finalized: false,
+        }
+    }
+
+    // Feeds message bytes into the streaming Poly1305 accumulator.
+    pub fn update(inout st: Self, data: view [u8]) {
+        if st.finalized {
+            return
+        }
+        poly_update(inout st.state, data)
+    }
+
+    // Finalizes the Poly1305 tag, zeroizes internal key state, and returns the 16-byte tag.
+    pub fn finish(inout st: Self) -> [u8; 16] {
+        assert(!st.finalized)
+        st.finalized = true
+        poly_finish(inout st.state)
+    }
+
+    // Finalizes and checks tag in constant time while zeroizing internal key state.
+    pub fn verify(inout st: Self, tag: view [u8]) -> bool {
+        if st.finalized {
+            return false
+        }
+        st.finalized = true
+        var expected = poly_finish(inout st.state)
+        let ok = ct.eq_bytes(Slice.as_view(expected), tag)
+        var exp_mut = Slice.as_mut(inout expected)
+        ct.zeroize(inout exp_mut)
+        ok
+    }
+
+    // Overwrites all internal key, accumulator, and buffer state with zeros.
+    pub fn zeroize(inout st: Self) {
+        zeroize_poly_state(inout st.state)
+        st.finalized = true
+    }
+}
+
 fn poly1305_aead_tag(key: [u8; 32], nonce: [u8; 12], aad: view [u8], ciphertext: view [u8]) -> [u8; 16] {
     var blk0 = chacha20_block(key, 0u32, nonce)
     var otk = Key32.{ ..zeroed }
@@ -442,6 +493,21 @@ pub fn open(
     var pt_mut = Vec.as_mut_slice(inout pt_buf)
     xor_stream(key, nonce, 1u32, inout pt_mut)?
     move pt_buf
+}
+
+// Encrypts buf in place under RFC 8439 ChaCha20-Poly1305 and returns the 16-byte tag without heap allocation.
+pub fn seal_in_place(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: view [u8],
+    inout buf: view mut [u8],
+) -> [u8; 16] fails AeadError {
+    let n = Slice.len(buf)
+    if u64.from(n) > (0xFFFF_FFFFu64 * 64u64) {
+        fail AeadError.InputTooLong
+    }
+    xor_stream(key, nonce, 1u32, inout buf)?
+    poly1305_aead_tag(key, nonce, aad, Slice.as_view(buf))
 }
 
 // Verifies the RFC 8439 ChaCha20-Poly1305 tag in constant time and decrypts buf in place without heap allocation.
@@ -582,6 +648,79 @@ pub fn xchacha20_poly1305_open(
     move res
 }
 
+// Encrypts buf in place under XChaCha20-Poly1305 and returns the 16-byte tag without heap allocation.
+pub fn xchacha20_seal_in_place(
+    key: [u8; 32],
+    nonce: [u8; 24],
+    aad: view [u8],
+    inout buf: view mut [u8],
+) -> [u8; 16] fails AeadError {
+    var n16 = Nonce16.{ ..zeroed }
+    for i in 0usize..16usize {
+        n16.bytes[i] = nonce[i]
+    }
+    var subkey = hchacha20(key, n16.bytes)
+    var n12 = Nonce12.{ ..zeroed }
+    for i in 0usize..8usize {
+        n12.bytes[4usize + i] = nonce[16usize + i]
+    }
+    let tag = seal_in_place(subkey, n12.bytes, aad, inout buf) catch |e| {
+        var sk_err = Slice.as_mut(inout subkey)
+        ct.zeroize(inout sk_err)
+        fail e
+    }
+    var sk_mut = Slice.as_mut(inout subkey)
+    ct.zeroize(inout sk_mut)
+    tag
+}
+
+// Verifies the XChaCha20-Poly1305 tag in constant time and decrypts buf in place without heap allocation.
+pub fn xchacha20_open_in_place(
+    key: [u8; 32],
+    nonce: [u8; 24],
+    aad: view [u8],
+    inout buf: view mut [u8],
+    tag: [u8; 16],
+) fails AeadError {
+    var n16 = Nonce16.{ ..zeroed }
+    for i in 0usize..16usize {
+        n16.bytes[i] = nonce[i]
+    }
+    var subkey = hchacha20(key, n16.bytes)
+    var n12 = Nonce12.{ ..zeroed }
+    for i in 0usize..8usize {
+        n12.bytes[4usize + i] = nonce[16usize + i]
+    }
+    open_in_place(subkey, n12.bytes, aad, inout buf, tag) catch |e| {
+        var sk_err = Slice.as_mut(inout subkey)
+        ct.zeroize(inout sk_err)
+        fail e
+    }
+    var sk_mut = Slice.as_mut(inout subkey)
+    ct.zeroize(inout sk_mut)
+}
+
+// Encrypts buf in place under XChaCha20-Poly1305 and returns the 16-byte tag without heap allocation.
+pub fn xchacha20_poly1305_seal_in_place(
+    key: [u8; 32],
+    nonce: [u8; 24],
+    aad: view [u8],
+    inout buf: view mut [u8],
+) -> [u8; 16] fails AeadError {
+    xchacha20_seal_in_place(key, nonce, aad, inout buf)?
+}
+
+// Verifies the XChaCha20-Poly1305 tag in constant time and decrypts buf in place without heap allocation.
+pub fn xchacha20_poly1305_open_in_place(
+    key: [u8; 32],
+    nonce: [u8; 24],
+    aad: view [u8],
+    inout buf: view mut [u8],
+    tag: [u8; 16],
+) fails AeadError {
+    xchacha20_open_in_place(key, nonce, aad, inout buf, tag)?
+}
+
 fn hex_nibble(ch: u8) -> u8 {
     if (ch >= '0') and (ch <= '9') {
         return ch - '0'
@@ -664,6 +803,54 @@ test "chacha20 poly1305 and aead match rfc 8439 vectors and reject tampering" {
     let poly_tag = poly1305_mac(poly_k.bytes, "Cryptographic Forum Research Group")
     assert_hex_eq(Slice.as_view(poly_tag), "a8061dc1305136c6c22b8baf0c0127a9")
 
+    // Streaming Poly1305 matches RFC 8439 Section 2.5.2 across 1-byte, 7-byte, and 16-byte splits.
+    let poly_msg: Str = "Cryptographic Forum Research Group"
+    let poly_len = Slice.len(poly_msg)
+    let splits: [usize; 3] = [1usize, 7usize, 16usize]
+    for si in 0usize..3usize {
+        let step = splits[si]
+        var pst = Poly1305.new(poly_k.bytes)
+        Poly1305.update(inout pst, "")
+        var off: usize = 0usize
+        loop {
+            if off >= poly_len {
+                break
+            }
+            let end = if (off + step) < poly_len { off + step } else { poly_len }
+            Poly1305.update(inout pst, Slice.sub(poly_msg, off, end))
+            off = end
+        }
+        let stag = Poly1305.finish(inout pst)
+        assert_hex_eq(Slice.as_view(stag), "a8061dc1305136c6c22b8baf0c0127a9")
+        for wi in 0usize..5usize {
+            assert((pst.state.r[wi] == 0u64) and (pst.state.s[wi] == 0u64) and (pst.state.h[wi] == 0u64))
+        }
+        for pi in 0usize..4usize {
+            assert(pst.state.pad[pi] == 0u32)
+        }
+    }
+    var pver = Poly1305.new(poly_k.bytes)
+    Poly1305.update(inout pver, poly_msg)
+    assert(Poly1305.verify(inout pver, Slice.as_view(poly_tag)))
+    let zero_tag = Tag16.{ ..zeroed }
+    Poly1305.update(inout pver, "post-verify")
+    assert(pver.state.buf_len == 0usize)
+    assert(!Poly1305.verify(inout pver, Slice.as_view(zero_tag.bytes)))
+
+    var pfin = Poly1305.new(poly_k.bytes)
+    Poly1305.update(inout pfin, poly_msg)
+    let _ = Poly1305.finish(inout pfin)
+    Poly1305.update(inout pfin, "post-finish")
+    assert(pfin.state.buf_len == 0usize)
+    assert(!Poly1305.verify(inout pfin, Slice.as_view(zero_tag.bytes)))
+
+    var pzero = Poly1305.new(poly_k.bytes)
+    Poly1305.update(inout pzero, "secret-prefix")
+    Poly1305.zeroize(inout pzero)
+    Poly1305.update(inout pzero, "post-zeroize")
+    assert(pzero.state.buf_len == 0usize)
+    assert(!Poly1305.verify(inout pzero, Slice.as_view(zero_tag.bytes)))
+
     // Poly1305 [2^130 - 5, 2^130 - 1] reduction boundary tests (r = 1, s = 0).
     var poly_r1 = Key32.{ ..zeroed }
     poly_r1.bytes[0usize] = 1u8
@@ -745,6 +932,23 @@ test "chacha20 poly1305 and aead match rfc 8439 vectors and reject tampering" {
         Vec.[u8].new()
     }
     assert(rejected_ct)
+
+    // In-place seal_in_place and open_in_place round-trip matching RFC 8439 Section 2.8.2.
+    var sip_buf = Vec.[u8].with_capacity(Slice.len(pt))
+    Vec.extend_from_slice(inout sip_buf, pt)
+    {
+        var sip_m = Vec.as_mut_slice(inout sip_buf)
+        let sip_tag = seal_in_place(aead_k.bytes, aead_n.bytes, Slice.as_view(aead_aad.bytes), inout sip_m) catch |_| {
+            assert(false)
+            (Tag16.{ ..zeroed }).bytes
+        }
+        assert(ct.eq_bytes(Slice.as_view(sip_m), Vec.as_slice(ct_out)))
+        assert(ct.eq_bytes(Slice.as_view(sip_tag), Slice.as_view(tag_out)))
+        open_in_place(aead_k.bytes, aead_n.bytes, Slice.as_view(aead_aad.bytes), inout sip_m, sip_tag) catch |_| {
+            assert(false)
+        }
+    }
+    assert(Vec.as_slice(sip_buf) == pt)
 
     // In-place open_in_place: valid decrypt and tamper zeroization.
     var ip_ok = Vec.[u8].with_capacity(Vec.len(ct_out))
@@ -836,6 +1040,42 @@ test "hchacha20 and xchacha20 poly1305 match draft-irtf-cfrg-xchacha vectors and
             Vec.[u8].new()
         }
         assert(Vec.as_slice(xopened) == pt)
+
+        // In-place XChaCha20-Poly1305 seal and open round-trip plus tamper zeroization.
+        var xip = Vec.[u8].with_capacity(Slice.len(pt))
+        Vec.extend_from_slice(inout xip, pt)
+        {
+            var xip_m = Vec.as_mut_slice(inout xip)
+            let xip_tag = xchacha20_seal_in_place(xk.bytes, xn.bytes, Slice.as_view(xaad.bytes), inout xip_m) catch |_| {
+                assert(false)
+                (Tag16.{ ..zeroed }).bytes
+            }
+            assert(ct.eq_bytes(Slice.as_view(xip_m), Vec.as_slice(xct)))
+            assert(ct.eq_bytes(Slice.as_view(xip_tag), Slice.as_view(xtag)))
+            xchacha20_open_in_place(xk.bytes, xn.bytes, Slice.as_view(xaad.bytes), inout xip_m, xip_tag) catch |_| {
+                assert(false)
+            }
+        }
+        assert(Vec.as_slice(xip) == pt)
+
+        var xip_bad = Vec.[u8].with_capacity(Vec.len(xct))
+        Vec.extend_from_slice(inout xip_bad, Vec.as_slice(xct))
+        var bad_xip_tag = xtag
+        bad_xip_tag[0usize] = bad_xip_tag[0usize] ^ 0xFFu8
+        var rej_xip = false
+        {
+            var xip_bad_m = Vec.as_mut_slice(inout xip_bad)
+            xchacha20_open_in_place(xk.bytes, xn.bytes, Slice.as_view(xaad.bytes), inout xip_bad_m, bad_xip_tag) catch |e| {
+                match e {
+                    .AuthFailed => { rej_xip = true },
+                    .InputTooLong => { assert(false) },
+                }
+            }
+        }
+        assert(rej_xip)
+        for i in 0usize..Vec.len(xip_bad) {
+            assert(xip_bad[i] == 0u8)
+        }
 
         // Tag tamper rejection.
         var bad_xtag = xtag

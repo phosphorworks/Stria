@@ -3,8 +3,9 @@
 
 module std/sync/channel
 
-// Targets Linux x86-64 via std/sync/condvar and std/sync/futex.
+// Dispatches across Linux, FreeBSD, macOS, Windows, and WASI via std/sync/condvar and std/sync/futex.
 
+import std/mem as mem
 import std/sync/condvar as condvar
 import std/sync/futex as futex
 
@@ -20,18 +21,38 @@ pub enum RecvError {
     Closed,
 }
 
+pub enum OneshotError {
+    Closed,
+    Empty,
+    AlreadySent,
+}
+
 struct ChannelState[T: Send] {
     inbox: Vec[T],
     outbox: Vec[T],
     capacity: usize,
+    unbounded: bool,
     closed: bool,
 }
 
-// Bounded multi-producer, multi-consumer FIFO channel backed by futex condition variables.
+// Multi-producer, multi-consumer FIFO channel backed by futex condition variables.
 pub struct Channel[T: Send] {
     state: WeakLock[ChannelState[T]],
     not_full: condvar.Condvar,
     not_empty: condvar.Condvar,
+}
+
+struct OneshotState[T: Send] {
+    slot: Vec[T],
+    sent: bool,
+    taken: bool,
+    closed: bool,
+}
+
+// Single-value synchronization channel with futex-backed blocking receive.
+pub struct Oneshot[T: Send] {
+    state: WeakLock[OneshotState[T]],
+    ready: condvar.Condvar,
 }
 
 fn refill_outbox[T: Send](inout st: ChannelState[T]) needs Alloc {
@@ -56,6 +77,23 @@ impl[T: Send] Channel[T] {
             inbox: Vec.[T].with_capacity(actual),
             outbox: Vec.[T].with_capacity(actual),
             capacity: actual,
+            unbounded: false,
+            closed: false,
+        }
+        Self.{
+            state: WeakLock.[ChannelState[T]].new(move st),
+            not_full: condvar.Condvar.new(),
+            not_empty: condvar.Condvar.new(),
+        }
+    }
+
+    // Creates an unbounded FIFO channel whose sends never block on capacity.
+    pub fn unbounded() -> Self {
+        let st = ChannelState.[T].{
+            inbox: Vec.[T].new(),
+            outbox: Vec.[T].new(),
+            capacity: usize.MAX,
+            unbounded: true,
             closed: false,
         }
         Self.{
@@ -73,7 +111,7 @@ impl[T: Send] Channel[T] {
         } upgrade |inout st| {
             if st.closed {
                 status = 2
-            } else if (Vec.len(st.inbox) + Vec.len(st.outbox)) >= st.capacity {
+            } else if (!st.unbounded) and ((Vec.len(st.inbox) + Vec.len(st.outbox)) >= st.capacity) {
                 status = 1
             } else {
                 match move slot {
@@ -108,7 +146,7 @@ impl[T: Send] Channel[T] {
             } upgrade |inout st| {
                 if st.closed {
                     status = 2
-                } else if (Vec.len(st.inbox) + Vec.len(st.outbox)) >= st.capacity {
+                } else if (!st.unbounded) and ((Vec.len(st.inbox) + Vec.len(st.outbox)) >= st.capacity) {
                     snap = condvar.Condvar.epoch(in ch.not_full)
                     status = 1
                 } else {
@@ -155,7 +193,7 @@ impl[T: Send] Channel[T] {
             } upgrade |inout st| {
                 if st.closed {
                     status = 2
-                } else if (Vec.len(st.inbox) + Vec.len(st.outbox)) >= st.capacity {
+                } else if (!st.unbounded) and ((Vec.len(st.inbox) + Vec.len(st.outbox)) >= st.capacity) {
                     snap = condvar.Condvar.epoch(in ch.not_full)
                     status = 1
                 } else {
@@ -184,7 +222,7 @@ impl[T: Send] Channel[T] {
                 } upgrade |inout st| {
                     if st.closed {
                         final_status = 2
-                    } else if (Vec.len(st.inbox) + Vec.len(st.outbox)) < st.capacity {
+                    } else if st.unbounded or ((Vec.len(st.inbox) + Vec.len(st.outbox)) < st.capacity) {
                         match move slot {
                             .Some(item) => {
                                 Vec.push(inout st.inbox, move item)
@@ -213,15 +251,19 @@ impl[T: Send] Channel[T] {
     pub fn try_recv(in ch: Self) -> T needs Alloc fails RecvError {
         var out = Option.[T].None
         var is_closed_now = false
+        var is_unbounded_now = false
         weak_section(ch.state) {
         } upgrade |inout st| {
             refill_outbox(inout st)
             out = Vec.pop(inout st.outbox)
             is_closed_now = st.closed
+            is_unbounded_now = st.unbounded
         }
         match move out {
             .Some(item) => {
-                condvar.Condvar.notify_one(in ch.not_full)
+                if !is_unbounded_now {
+                    condvar.Condvar.notify_one(in ch.not_full)
+                }
                 move item
             }
             .None => {
@@ -238,12 +280,14 @@ impl[T: Send] Channel[T] {
         loop {
             var out = Option.[T].None
             var is_closed_now = false
+            var is_unbounded_now = false
             var snap: u32 = 0u32
             weak_section(ch.state) {
             } upgrade |inout st| {
                 refill_outbox(inout st)
                 out = Vec.pop(inout st.outbox)
                 is_closed_now = st.closed
+                is_unbounded_now = st.unbounded
                 match out {
                     .Some(_) => {},
                     .None => {
@@ -255,7 +299,9 @@ impl[T: Send] Channel[T] {
             }
             match move out {
                 .Some(item) => {
-                    condvar.Condvar.notify_one(in ch.not_full)
+                    if !is_unbounded_now {
+                        condvar.Condvar.notify_one(in ch.not_full)
+                    }
                     return Option.[T].Some(move item)
                 }
                 .None => {
@@ -288,12 +334,14 @@ impl[T: Send] Channel[T] {
         loop {
             var out = Option.[T].None
             var is_closed_now = false
+            var is_unbounded_now = false
             var snap: u32 = 0u32
             weak_section(ch.state) {
             } upgrade |inout st| {
                 refill_outbox(inout st)
                 out = Vec.pop(inout st.outbox)
                 is_closed_now = st.closed
+                is_unbounded_now = st.unbounded
                 match out {
                     .Some(_) => {},
                     .None => {
@@ -305,7 +353,9 @@ impl[T: Send] Channel[T] {
             }
             match move out {
                 .Some(item) => {
-                    condvar.Condvar.notify_one(in ch.not_full)
+                    if !is_unbounded_now {
+                        condvar.Condvar.notify_one(in ch.not_full)
+                    }
                     return move item
                 }
                 .None => {
@@ -370,10 +420,225 @@ impl[T: Send] Channel[T] {
         var res = false
         weak_section(ch.state) {
         } upgrade |inout st| {
-            res = (Vec.len(st.inbox) + Vec.len(st.outbox)) >= st.capacity
+            res = (!st.unbounded) and ((Vec.len(st.inbox) + Vec.len(st.outbox)) >= st.capacity)
         }
         res
     }
+
+    // Returns true when ch has no fixed capacity bound.
+    pub fn is_unbounded(in ch: Self) -> bool {
+        var res = false
+        weak_section(ch.state) {
+        } upgrade |inout st| {
+            res = st.unbounded
+        }
+        res
+    }
+}
+
+// Creates an unbounded FIFO channel whose sends never block on capacity.
+pub fn unbounded[T: Send]() -> Channel[T] {
+    Channel.[T].unbounded()
+}
+
+// Creates a bounded FIFO channel with capacity at least 1.
+pub fn bounded[T: Send](capacity: usize) -> Channel[T] needs Alloc {
+    Channel.[T].bounded(capacity)
+}
+
+impl[T: Send] Oneshot[T] {
+    // Creates an empty single-value channel.
+    pub fn new() -> Self {
+        let st = OneshotState.[T].{
+            slot: Vec.[T].new(),
+            sent: false,
+            taken: false,
+            closed: false,
+        }
+        Self.{
+            state: WeakLock.[OneshotState[T]].new(move st),
+            ready: condvar.Condvar.new(),
+        }
+    }
+
+    // Sends a single value into ch, failing with AlreadySent or Closed on repeat or closed sends.
+    pub fn send(in ch: Self, move val: T) needs Alloc fails OneshotError {
+        var pending = Option.[T].Some(move val)
+        var status: i32 = 0
+        weak_section(ch.state) {
+        } upgrade |inout st| {
+            if st.sent {
+                status = 1
+            } else if st.closed {
+                status = 2
+            } else {
+                match move pending {
+                    .Some(item) => {
+                        if Vec.capacity(st.slot) == 0usize {
+                            Vec.reserve(inout st.slot, 1usize)
+                        }
+                        Vec.push(inout st.slot, move item)
+                        st.sent = true
+                        status = 0
+                    }
+                    .None => {
+                        status = 2
+                    }
+                }
+                pending = Option.[T].None
+            }
+        }
+        if status == 0 {
+            condvar.Condvar.notify_all(in ch.ready)
+            return
+        }
+        if status == 1 {
+            fail OneshotError.AlreadySent
+        }
+        fail OneshotError.Closed
+    }
+
+    // Attempts to take the single value without blocking, failing with Empty or Closed.
+    pub fn try_recv(in ch: Self) -> T fails OneshotError {
+        var out = Option.[T].None
+        var is_closed_now = false
+        weak_section(ch.state) {
+        } upgrade |inout st| {
+            if Vec.len(st.slot) > 0usize {
+                out = Vec.pop(inout st.slot)
+                st.taken = true
+            } else {
+                is_closed_now = st.closed or st.taken
+            }
+        }
+        match move out {
+            .Some(item) => move item,
+            .None => {
+                if is_closed_now {
+                    fail OneshotError.Closed
+                }
+                fail OneshotError.Empty
+            }
+        }
+    }
+
+    // Waits on a futex until the single value arrives, or fails with Closed.
+    pub fn recv(in ch: Self) -> T fails OneshotError {
+        loop {
+            var out = Option.[T].None
+            var is_closed_now = false
+            var snap: u32 = 0u32
+            weak_section(ch.state) {
+            } upgrade |inout st| {
+                if Vec.len(st.slot) > 0usize {
+                    out = Vec.pop(inout st.slot)
+                    st.taken = true
+                } else {
+                    is_closed_now = st.closed or st.taken
+                    if !is_closed_now {
+                        snap = condvar.Condvar.epoch(in ch.ready)
+                    }
+                }
+            }
+            match move out {
+                .Some(item) => {
+                    return move item
+                }
+                .None => {
+                    if is_closed_now {
+                        fail OneshotError.Closed
+                    }
+                }
+            }
+            condvar.Condvar.wait(in ch.ready, snap)
+        }
+    }
+
+    // Waits up to timeout_ns nanoseconds for the single value, failing with Empty on timeout or Closed.
+    pub fn recv_timeout_ns(in ch: Self, timeout_ns: i64) -> T fails OneshotError {
+        if timeout_ns <= 0i64 {
+            return Self.try_recv(in ch)?
+        }
+        let now = futex.monotonic_now_ns()
+        if (now < 0i64) or (now > (I64_MAX - timeout_ns)) {
+            return Self.recv(in ch)?
+        }
+        let deadline = now + timeout_ns
+        loop {
+            var out = Option.[T].None
+            var is_closed_now = false
+            var snap: u32 = 0u32
+            weak_section(ch.state) {
+            } upgrade |inout st| {
+                if Vec.len(st.slot) > 0usize {
+                    out = Vec.pop(inout st.slot)
+                    st.taken = true
+                } else {
+                    is_closed_now = st.closed or st.taken
+                    if !is_closed_now {
+                        snap = condvar.Condvar.epoch(in ch.ready)
+                    }
+                }
+            }
+            match move out {
+                .Some(item) => {
+                    return move item
+                }
+                .None => {
+                    if is_closed_now {
+                        fail OneshotError.Closed
+                    }
+                }
+            }
+            if !condvar.Condvar.wait_deadline_ns(in ch.ready, snap, deadline) {
+                return Self.try_recv(in ch)?
+            }
+        }
+    }
+
+    // Closes ch and wakes any blocked receiver.
+    pub fn close(in ch: Self) {
+        weak_section(ch.state) {
+        } upgrade |inout st| {
+            st.closed = true
+        }
+        condvar.Condvar.notify_all(in ch.ready)
+    }
+
+    // Returns true when ch is closed or a receiver already took its value.
+    pub fn is_closed(in ch: Self) -> bool {
+        var res = false
+        weak_section(ch.state) {
+        } upgrade |inout st| {
+            res = st.closed or st.taken
+        }
+        res
+    }
+
+    // Returns true when a sender already placed a value into ch.
+    pub fn is_sent(in ch: Self) -> bool {
+        var res = false
+        weak_section(ch.state) {
+        } upgrade |inout st| {
+            res = st.sent
+        }
+        res
+    }
+
+    // Returns true when a sent value is waiting to be received.
+    pub fn is_ready(in ch: Self) -> bool {
+        var res = false
+        weak_section(ch.state) {
+        } upgrade |inout st| {
+            res = Vec.len(st.slot) > 0usize
+        }
+        res
+    }
+}
+
+// Creates an empty single-value synchronization channel.
+pub fn oneshot[T: Send]() -> Oneshot[T] {
+    Oneshot.[T].new()
 }
 
 test "bounded channel transfers values and affine strings across scoped tasks" {
@@ -581,4 +846,219 @@ test "channel backpressure mpmc handoff timeouts and close wakeup" {
     }
     assert(Atomic.load(send_ok, .seq_cst))
     assert(Atomic.load(recv_sum, .seq_cst) == 30i64)
+}
+
+fn verify_unbounded_and_oneshot_allocs() needs Alloc {
+    // Unbounded channel queues arbitrarily many affine Strings without blocking and drops unread items cleanly.
+    let uch = unbounded.[String]()
+    assert(Channel.is_unbounded(in uch))
+    assert(!Channel.is_full(in uch))
+    for i in 0..32 {
+        let _ = (Channel.send(in uch, String.fmt("msg-{}", i)) catch |_| {
+            assert(false)
+        })
+    }
+    assert(Channel.len(in uch) == 32usize)
+    assert(!Channel.is_full(in uch))
+    for i in 0..16 {
+        let expected = String.fmt("msg-{}", i)
+        let got = Channel.try_recv(in uch) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(got) == String.as_str(expected))
+    }
+    Channel.close(in uch)
+    var saw_closed_send = false
+    let _ = (Channel.try_send(in uch, String.from_str("late")) catch |e| {
+        match e {
+            .Closed => { saw_closed_send = true },
+            .Full => assert(false),
+        }
+    })
+    assert(saw_closed_send)
+    // Dropping uch releases the remaining 16 Strings cleanly.
+
+    // Oneshot empty, send, AlreadySent, recv, Closed, and unread drop release.
+    let o1 = oneshot.[String]()
+    assert(!Oneshot.is_sent(in o1))
+    assert(!Oneshot.is_ready(in o1))
+    var saw_empty = false
+    let _ = Oneshot.try_recv(in o1) catch |e| {
+        match e {
+            .Empty => { saw_empty = true },
+            _ => assert(false),
+        }
+        String.new()
+    }
+    assert(saw_empty)
+
+    let _ = (Oneshot.send(in o1, String.from_str("once-payload")) catch |_| {
+        assert(false)
+    })
+    assert(Oneshot.is_sent(in o1) and Oneshot.is_ready(in o1))
+    var saw_already = false
+    let _ = (Oneshot.send(in o1, String.from_str("duplicate-drop")) catch |e| {
+        match e {
+            .AlreadySent => { saw_already = true },
+            _ => assert(false),
+        }
+    })
+    assert(saw_already)
+
+    let received = Oneshot.try_recv(in o1) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(received) == "once-payload")
+    assert(Oneshot.is_closed(in o1))
+
+    var saw_taken_closed = false
+    let _ = Oneshot.try_recv(in o1) catch |e| {
+        match e {
+            .Closed => { saw_taken_closed = true },
+            _ => assert(false),
+        }
+        String.new()
+    }
+    assert(saw_taken_closed)
+
+    // Unread oneshot drops its stored affine String without leaking.
+    let o_unread = oneshot.[String]()
+    let _ = (Oneshot.send(in o_unread, String.from_str("unread-on-drop")) catch |_| {
+        assert(false)
+    })
+    assert(Oneshot.is_ready(in o_unread))
+
+    // Closed-before-send oneshot rejects sends with Closed.
+    let o_closed = oneshot.[String]()
+    Oneshot.close(in o_closed)
+    var saw_closed = false
+    let _ = (Oneshot.send(in o_closed, String.from_str("never-stored")) catch |e| {
+        match e {
+            .Closed => { saw_closed = true },
+            _ => assert(false),
+        }
+    })
+    assert(saw_closed)
+}
+
+test "unbounded channel and oneshot cross-task handoff timeout and zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        verify_unbounded_and_oneshot_allocs()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+
+    // Cross-task unbounded MPMC transfer.
+    let uch = unbounded.[i64]()
+    let total = Atomic.[i64].new(0i64)
+    scope |sc| {
+        let p = Scope.spawn(inout sc, par || {
+            for i in 1i64..101i64 {
+                let _ = (Channel.send(in uch, i) catch |_| {
+                    assert(false)
+                })
+            }
+            Channel.close(in uch)
+        })
+        let c1 = Scope.spawn(inout sc, par || {
+            loop {
+                match Channel.recv(in uch) {
+                    .Some(v) => {
+                        let _ = Atomic.fetch_add(total, v, .acq_rel)
+                    }
+                    .None => {
+                        break
+                    }
+                }
+            }
+        })
+        let c2 = Scope.spawn(inout sc, par || {
+            loop {
+                match Channel.recv(in uch) {
+                    .Some(v) => {
+                        let _ = Atomic.fetch_add(total, v, .acq_rel)
+                    }
+                    .None => {
+                        break
+                    }
+                }
+            }
+        })
+        Task.join(move p)
+        Task.join(move c1)
+        Task.join(move c2)
+    }
+    assert(Atomic.load(total, .seq_cst) == 5050i64)
+
+    // Cross-task futex blocking Oneshot handoff and timeout.
+    let o_wait = oneshot.[i64]()
+    var timed_out = false
+    let _ = Oneshot.recv_timeout_ns(in o_wait, 500000i64) catch |e| {
+        match e {
+            .Empty => { timed_out = true },
+            _ => assert(false),
+        }
+        0i64
+    }
+    assert(timed_out)
+
+    let o_handoff = oneshot.[String]()
+    let receiver_ready = Atomic.[bool].new(false)
+    let recv_ok = Atomic.[bool].new(false)
+    scope |sc| {
+        let _ = Scope.spawn(inout sc, par || {
+            Atomic.store(receiver_ready, true, .seq_cst)
+            let msg = Oneshot.recv(in o_handoff) catch |_| {
+                assert(false)
+                String.new()
+            }
+            if String.as_str(msg) == "futex-oneshot-ok" {
+                Atomic.store(recv_ok, true, .seq_cst)
+            }
+        })
+        loop {
+            if Atomic.load(receiver_ready, .seq_cst) {
+                break
+            }
+            futex.yield_now()
+        }
+        let _ = (Oneshot.send(in o_handoff, String.from_str("futex-oneshot-ok")) catch |_| {
+            assert(false)
+        })
+    }
+    assert(Atomic.load(recv_ok, .seq_cst))
+
+    // Blocked Oneshot.recv wakes with OneshotError.Closed when sender closes without sending.
+    let o_abort = oneshot.[i64]()
+    let abort_ready = Atomic.[bool].new(false)
+    let saw_abort_closed = Atomic.[bool].new(false)
+    scope |sc| {
+        let _ = Scope.spawn(inout sc, par || {
+            Atomic.store(abort_ready, true, .seq_cst)
+            let _ = Oneshot.recv(in o_abort) catch |e| {
+                match e {
+                    .Closed => Atomic.store(saw_abort_closed, true, .seq_cst),
+                    _ => assert(false),
+                }
+                0i64
+            }
+        })
+        loop {
+            if Atomic.load(abort_ready, .seq_cst) {
+                break
+            }
+            futex.yield_now()
+        }
+        Oneshot.close(in o_abort)
+    }
+    assert(Atomic.load(saw_abort_closed, .seq_cst))
 }
