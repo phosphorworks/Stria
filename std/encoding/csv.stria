@@ -3,25 +3,37 @@
 
 module std/encoding/csv
 
-// Pure portable RFC 4180 CSV parser and writer with configurable delimiter and line endings.
+// Pure portable RFC 4180 CSV parser, table helper, and streaming reader and writer.
 
+import std/io/stream as stream
 import std/mem as mem
 import std/traits as traits
 
-// Error returned when parsing or configuring CSV documents.
+pub const DEFAULT_MAX_RECORD_BYTES: usize = 16777216usize
+pub const DEFAULT_MAX_COLUMNS: usize = 65536usize
+
+const CSV_READ_BUF_CAP: usize = 4096usize
+
+// Error returned when parsing, writing, or configuring CSV documents.
 @flat
 pub enum CsvError {
     UnclosedQuote,
     InvalidQuote,
     InvalidDelimiter,
+    ColumnCountMismatch,
+    RecordTooLarge,
+    Io(stream.IoError),
 }
 
 impl traits.Eq for CsvError {
-    fn eq(in a: Self, in b: Self) -> bool {
+    pub fn eq(in a: Self, in b: Self) -> bool {
         match a {
             .UnclosedQuote => match b { .UnclosedQuote => true, _ => false },
             .InvalidQuote => match b { .InvalidQuote => true, _ => false },
             .InvalidDelimiter => match b { .InvalidDelimiter => true, _ => false },
+            .ColumnCountMismatch => match b { .ColumnCountMismatch => true, _ => false },
+            .RecordTooLarge => match b { .RecordTooLarge => true, _ => false },
+            .Io(ia) => match b { .Io(ib) => stream.IoError.eq(in ia, in ib), _ => false },
         }
     }
 }
@@ -32,6 +44,12 @@ impl traits.Display for CsvError {
             .UnclosedQuote => String.push_str(inout out, "unclosed quoted CSV field"),
             .InvalidQuote => String.push_str(inout out, "invalid quote in CSV field"),
             .InvalidDelimiter => String.push_str(inout out, "invalid CSV delimiter or quote option"),
+            .ColumnCountMismatch => String.push_str(inout out, "CSV record column count mismatch"),
+            .RecordTooLarge => String.push_str(inout out, "CSV record exceeds size or column limit"),
+            .Io(io_e) => {
+                String.push_str(inout out, "CSV I/O error ")
+                stream.IoError.fmt_display(in io_e, inout out)
+            }
         }
     }
 }
@@ -42,6 +60,51 @@ impl traits.Debug for CsvError {
             .UnclosedQuote => String.push_str(inout out, "CsvError.UnclosedQuote"),
             .InvalidQuote => String.push_str(inout out, "CsvError.InvalidQuote"),
             .InvalidDelimiter => String.push_str(inout out, "CsvError.InvalidDelimiter"),
+            .ColumnCountMismatch => String.push_str(inout out, "CsvError.ColumnCountMismatch"),
+            .RecordTooLarge => String.push_str(inout out, "CsvError.RecordTooLarge"),
+            .Io(io_e) => {
+                String.push_str(inout out, "CsvError.Io(")
+                stream.IoError.fmt_debug(in io_e, inout out)
+                String.push_str(inout out, ")")
+            }
+        }
+    }
+}
+
+// Quoting strategy applied when formatting CSV fields.
+@flat
+pub enum QuoteStyle {
+    Minimal,
+    Always,
+    NonNumeric,
+}
+
+impl traits.Eq for QuoteStyle {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Minimal => match b { .Minimal => true, _ => false },
+            .Always => match b { .Always => true, _ => false },
+            .NonNumeric => match b { .NonNumeric => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for QuoteStyle {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Minimal => String.push_str(inout out, "minimal"),
+            .Always => String.push_str(inout out, "always"),
+            .NonNumeric => String.push_str(inout out, "non-numeric"),
+        }
+    }
+}
+
+impl traits.Debug for QuoteStyle {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Minimal => String.push_str(inout out, "QuoteStyle.Minimal"),
+            .Always => String.push_str(inout out, "QuoteStyle.Always"),
+            .NonNumeric => String.push_str(inout out, "QuoteStyle.NonNumeric"),
         }
     }
 }
@@ -52,27 +115,98 @@ pub struct CsvOptions {
     delimiter: u8,
     crlf: bool,
     quote: u8,
+    quote_style: QuoteStyle,
+    strict_columns: bool,
+    comment: Option[u8],
+    trim_whitespace: bool,
 }
 
 impl CsvOptions {
-    // Returns RFC 4180 defaults: comma delimiter, CRLF line endings, and double-quote escaping.
+    // Returns RFC 4180 defaults with comma delimiter, CRLF line endings, and double-quote escaping.
     pub fn rfc4180() -> Self {
-        Self.{ delimiter: ',', crlf: true, quote: '"' }
+        Self.{
+            delimiter: ',',
+            crlf: true,
+            quote: '"',
+            quote_style: QuoteStyle.Minimal,
+            strict_columns: false,
+            comment: Option.[u8].None,
+            trim_whitespace: false,
+        }
     }
 
-    // Returns Unix-style CSV defaults: comma delimiter, LF line endings, and double-quote escaping.
+    // Returns Unix-style CSV defaults with comma delimiter, LF line endings, and double-quote escaping.
     pub fn unix() -> Self {
-        Self.{ delimiter: ',', crlf: false, quote: '"' }
+        Self.{
+            delimiter: ',',
+            crlf: false,
+            quote: '"',
+            quote_style: QuoteStyle.Minimal,
+            strict_columns: false,
+            comment: Option.[u8].None,
+            trim_whitespace: false,
+        }
     }
 
     // Returns tab-separated values options with LF line endings.
     pub fn tsv() -> Self {
-        Self.{ delimiter: '\t', crlf: false, quote: '"' }
+        Self.{
+            delimiter: '\t',
+            crlf: false,
+            quote: '"',
+            quote_style: QuoteStyle.Minimal,
+            strict_columns: false,
+            comment: Option.[u8].None,
+            trim_whitespace: false,
+        }
     }
 
     // Returns CSV options with custom delimiter and line-ending choice.
     pub fn with_delimiter(delimiter: u8, crlf: bool) -> Self {
-        Self.{ delimiter: delimiter, crlf: crlf, quote: '"' }
+        Self.{
+            delimiter: delimiter,
+            crlf: crlf,
+            quote: '"',
+            quote_style: QuoteStyle.Minimal,
+            strict_columns: false,
+            comment: Option.[u8].None,
+            trim_whitespace: false,
+        }
+    }
+
+    // Returns a copy of opts with a custom quote byte.
+    pub fn with_quote(opts: Self, quote: u8) -> Self {
+        var next = opts
+        next.quote = quote
+        next
+    }
+
+    // Returns a copy of opts with a custom quoting style.
+    pub fn with_quote_style(opts: Self, style: QuoteStyle) -> Self {
+        var next = opts
+        next.quote_style = style
+        next
+    }
+
+    // Returns a copy of opts with strict equal-column-count enforcement toggled.
+    pub fn with_strict_columns(opts: Self, strict: bool) -> Self {
+        var next = opts
+        next.strict_columns = strict
+        next
+    }
+
+    // Returns a copy of opts with an optional comment-line prefix byte.
+    pub fn with_comment(opts: Self, comment: Option[u8]) -> Self {
+        var next = opts
+        next.comment = comment
+        next
+    }
+
+    // Returns a copy of opts with optional ASCII space and tab trimming toggled.
+    pub fn with_trim_whitespace(opts: Self, trim: bool) -> Self {
+        var next = opts
+        next.trim_whitespace = trim
+        next
     }
 }
 
@@ -82,11 +216,52 @@ impl traits.Default for CsvOptions {
     }
 }
 
+// Parsed CSV table pairing a header row with data rows.
+pub struct CsvTable {
+    headers: Vec[String],
+    rows: Vec[Vec[String]],
+}
+
+@flat
+struct CsvReadScratch {
+    bytes: [u8; 4096],
+}
+
+// Streaming record-by-record CSV reader over any std/io/stream.Read source.
+pub struct CsvReader[R] {
+    inner: R,
+    opts: CsvOptions,
+    buf: Vec[u8],
+    pos: usize,
+    len: usize,
+    eof: bool,
+    has_expected_cols: bool,
+    expected_cols: usize,
+    max_record_bytes: usize,
+    max_columns: usize,
+}
+
+// Streaming record-by-record CSV writer over any std/io/stream.Write sink.
+pub struct CsvWriter[W] {
+    inner: W,
+    opts: CsvOptions,
+    has_expected_cols: bool,
+    expected_cols: usize,
+}
+
 fn validate_options(opts: CsvOptions) fails CsvError {
     if (opts.delimiter == opts.quote) or
         (opts.delimiter == '\r') or (opts.delimiter == '\n') or
         (opts.quote == '\r') or (opts.quote == '\n') {
         fail CsvError.InvalidDelimiter
+    }
+    match opts.comment {
+        .Some(c) => {
+            if (c == opts.delimiter) or (c == opts.quote) or (c == '\r') or (c == '\n') {
+                fail CsvError.InvalidDelimiter
+            }
+        }
+        .None => {},
     }
 }
 
@@ -95,7 +270,86 @@ fn push_csv_byte(inout out: String, b: u8) needs Alloc {
     String.push_str(inout out, Slice.as_view(one))
 }
 
-fn field_needs_quotes(s: Str, opts: CsvOptions) -> bool {
+fn is_csv_ws(b: u8, delimiter: u8) -> bool {
+    if b == delimiter {
+        return false
+    }
+    (b == ' ') or (b == '\t')
+}
+
+fn trim_csv_slice(s: Str, delimiter: u8) -> Str {
+    let n = Slice.len(s)
+    var start: usize = 0usize
+    loop {
+        if (start >= n) or (!is_csv_ws(s[start], delimiter)) {
+            break
+        }
+        start = start + 1usize
+    }
+    var end = n
+    loop {
+        if (end <= start) or (!is_csv_ws(s[end - 1usize], delimiter)) {
+            break
+        }
+        end = end - 1usize
+    }
+    Slice.sub(s, start, end)
+}
+
+fn is_ascii_numeric(s: Str) -> bool {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return false
+    }
+    var i: usize = 0usize
+    if (s[0usize] == '+') or (s[0usize] == '-') {
+        i = 1usize
+        if i >= n {
+            return false
+        }
+    }
+    var has_digits = false
+    loop {
+        if (i >= n) or (s[i] < '0') or (s[i] > '9') {
+            break
+        }
+        has_digits = true
+        i = i + 1usize
+    }
+    if (i < n) and (s[i] == '.') {
+        i = i + 1usize
+        loop {
+            if (i >= n) or (s[i] < '0') or (s[i] > '9') {
+                break
+            }
+            has_digits = true
+            i = i + 1usize
+        }
+    }
+    if !has_digits {
+        return false
+    }
+    if (i < n) and ((s[i] == 'e') or (s[i] == 'E')) {
+        i = i + 1usize
+        if (i < n) and ((s[i] == '+') or (s[i] == '-')) {
+            i = i + 1usize
+        }
+        var exp_digits = false
+        loop {
+            if (i >= n) or (s[i] < '0') or (s[i] > '9') {
+                break
+            }
+            exp_digits = true
+            i = i + 1usize
+        }
+        if !exp_digits {
+            return false
+        }
+    }
+    i == n
+}
+
+fn field_has_special_chars(s: Str, opts: CsvOptions) -> bool {
     let n = Slice.len(s)
     for i in 0usize..n {
         let ch = s[i]
@@ -103,7 +357,30 @@ fn field_needs_quotes(s: Str, opts: CsvOptions) -> bool {
             return true
         }
     }
+    if n > 0usize {
+        match opts.comment {
+            .Some(c) => {
+                if s[0usize] == c {
+                    return true
+                }
+            }
+            .None => {},
+        }
+        if opts.trim_whitespace {
+            if is_csv_ws(s[0usize], opts.delimiter) or is_csv_ws(s[n - 1usize], opts.delimiter) {
+                return true
+            }
+        }
+    }
     false
+}
+
+fn field_needs_quotes(s: Str, opts: CsvOptions) -> bool {
+    match opts.quote_style {
+        .Always => true,
+        .NonNumeric => (!is_ascii_numeric(s)) or field_has_special_chars(s, opts),
+        .Minimal => field_has_special_chars(s, opts),
+    }
 }
 
 fn append_csv_field(inout out: String, s: Str, opts: CsvOptions) needs Alloc {
@@ -125,7 +402,14 @@ fn append_csv_field(inout out: String, s: Str, opts: CsvOptions) needs Alloc {
     push_csv_byte(inout out, opts.quote)
 }
 
-// Parses input as RFC 4180 CSV with default options (comma delimiter, '"' quotes, CRLF or LF rows).
+fn is_comment_byte(b: u8, opts: CsvOptions) -> bool {
+    match opts.comment {
+        .Some(c) => b == c,
+        .None => false,
+    }
+}
+
+// Parses input as RFC 4180 CSV with default options.
 pub fn parse(input: Str) -> Vec[Vec[String]] needs Alloc fails CsvError {
     parse_with(input, CsvOptions.default())?
 }
@@ -140,14 +424,46 @@ pub fn parse_with(input: Str, opts: CsvOptions) -> Vec[Vec[String]] needs Alloc 
     }
 
     var pos: usize = 0usize
+    var has_expected_cols = false
+    var expected_cols: usize = 0usize
+
     loop {
         if pos >= n {
             break
         }
+        // Skip comment lines before starting a record.
+        if is_comment_byte(input[pos], opts) {
+            loop {
+                if pos >= n {
+                    break
+                }
+                let ch = input[pos]
+                pos = pos + 1usize
+                if ch == '\n' {
+                    break
+                }
+                if (ch == '\r') and (pos < n) and (input[pos] == '\n') {
+                    pos = pos + 1usize
+                    break
+                }
+            }
+            continue
+        }
+
         var row = Vec.[String].new()
         loop {
-            var field_bytes = Vec.[u8].new()
+            var field_start = pos
+            if opts.trim_whitespace {
+                loop {
+                    if (pos >= n) or (!is_csv_ws(input[pos], opts.delimiter)) {
+                        break
+                    }
+                    pos = pos + 1usize
+                }
+            }
+
             if (pos < n) and (input[pos] == opts.quote) {
+                var field_bytes = Vec.[u8].new()
                 pos = pos + 1usize
                 var closed = false
                 loop {
@@ -172,6 +488,14 @@ pub fn parse_with(input: Str, opts: CsvOptions) -> Vec[Vec[String]] needs Alloc 
                 if !closed {
                     fail CsvError.UnclosedQuote
                 }
+                if opts.trim_whitespace {
+                    loop {
+                        if (pos >= n) or (!is_csv_ws(input[pos], opts.delimiter)) {
+                            break
+                        }
+                        pos = pos + 1usize
+                    }
+                }
                 Vec.push(inout row, String.from_str(Vec.as_slice(field_bytes)))
                 if pos >= n {
                     break
@@ -191,7 +515,7 @@ pub fn parse_with(input: Str, opts: CsvOptions) -> Vec[Vec[String]] needs Alloc 
                 }
                 fail CsvError.InvalidQuote
             } else {
-                let start = pos
+                let start = if opts.trim_whitespace { pos } else { field_start }
                 loop {
                     if pos >= n {
                         break
@@ -208,7 +532,9 @@ pub fn parse_with(input: Str, opts: CsvOptions) -> Vec[Vec[String]] needs Alloc 
                     }
                     pos = pos + 1usize
                 }
-                Vec.push(inout row, String.from_str(Slice.sub(input, start, pos)))
+                let raw_field = Slice.sub(input, start, pos)
+                let final_field = if opts.trim_whitespace { trim_csv_slice(raw_field, opts.delimiter) } else { raw_field }
+                Vec.push(inout row, String.from_str(final_field))
                 if pos >= n {
                     break
                 }
@@ -226,6 +552,16 @@ pub fn parse_with(input: Str, opts: CsvOptions) -> Vec[Vec[String]] needs Alloc 
                     break
                 }
                 break
+            }
+        }
+
+        let rlen = Vec.len(row)
+        if opts.strict_columns {
+            if !has_expected_cols {
+                has_expected_cols = true
+                expected_cols = rlen
+            } else if rlen != expected_cols {
+                fail CsvError.ColumnCountMismatch
             }
         }
         Vec.push(inout rows, move row)
@@ -266,7 +602,18 @@ pub fn format_table(in rows: Vec[Vec[String]], opts: CsvOptions) -> String needs
     validate_options(opts)?
     var out = String.new()
     let rc = Vec.len(rows)
+    var has_expected = false
+    var expected: usize = 0usize
     for r in 0usize..rc {
+        let rlen = Vec.len(rows[r])
+        if opts.strict_columns {
+            if !has_expected {
+                has_expected = true
+                expected = rlen
+            } else if rlen != expected {
+                fail CsvError.ColumnCountMismatch
+            }
+        }
         let line = format_row(Vec.as_slice(rows[r]), opts)?
         String.push_str(inout out, String.as_str(line))
         if opts.crlf {
@@ -276,6 +623,536 @@ pub fn format_table(in rows: Vec[Vec[String]], opts: CsvOptions) -> String needs
         }
     }
     move out
+}
+
+// ---- Header-Row Table Support ----
+
+// Parses input into a CsvTable using the first record as column headers with default options.
+pub fn parse_table(input: Str) -> CsvTable needs Alloc fails CsvError {
+    parse_table_with(input, CsvOptions.default())?
+}
+
+// Parses input into a CsvTable using the first record as column headers with custom options.
+pub fn parse_table_with(input: Str, opts: CsvOptions) -> CsvTable needs Alloc fails CsvError {
+    let all_rows = parse_with(input, opts)?
+    let total = Vec.len(all_rows)
+    if total == 0usize {
+        return CsvTable.{
+            headers: Vec.[String].new(),
+            rows: Vec.[Vec[String]].new(),
+        }
+    }
+    var hdrs = Vec.[String].with_capacity(Vec.len(all_rows[0usize]))
+    let hcount = Vec.len(all_rows[0usize])
+    for i in 0usize..hcount {
+        Vec.push(inout hdrs, String.from_str(String.as_str(all_rows[0usize][i])))
+    }
+    var data_rows = Vec.[Vec[String]].with_capacity(total - 1usize)
+    for r in 1usize..total {
+        let clen = Vec.len(all_rows[r])
+        var copied = Vec.[String].with_capacity(clen)
+        for c in 0usize..clen {
+            Vec.push(inout copied, String.from_str(String.as_str(all_rows[r][c])))
+        }
+        Vec.push(inout data_rows, move copied)
+    }
+    CsvTable.{
+        headers: move hdrs,
+        rows: move data_rows,
+    }
+}
+
+impl CsvTable {
+    // Parses input into a CsvTable using default RFC 4180 options.
+    pub fn parse(input: Str) -> Self needs Alloc fails CsvError {
+        parse_table(input)?
+    }
+
+    // Parses input into a CsvTable using custom options.
+    pub fn parse_with(input: Str, opts: CsvOptions) -> Self needs Alloc fails CsvError {
+        parse_table_with(input, opts)?
+    }
+
+    // Returns a read-only slice of header column names.
+    pub fn headers(in self: Self) -> view [String] {
+        Vec.as_slice(self.headers)
+    }
+
+    // Returns the number of data rows excluding the header row.
+    pub fn row_count(in self: Self) -> usize {
+        Vec.len(self.rows)
+    }
+
+    // Returns the number of header columns.
+    pub fn column_count(in self: Self) -> usize {
+        Vec.len(self.headers)
+    }
+
+    // Returns the zero-based column index matching name, or None when absent.
+    pub fn column_index(in self: Self, name: Str) -> Option[usize] {
+        let n = Vec.len(self.headers)
+        for i in 0usize..n {
+            if String.as_str(self.headers[i]) == name {
+                return Option.[usize].Some(i)
+            }
+        }
+        Option.[usize].None
+    }
+
+    // Returns the borrowed field value at row and column col_name, or None when out of bounds.
+    pub fn get(in self: Self, row: usize, col_name: Str) -> Option[Str] {
+        if row >= Vec.len(self.rows) {
+            return Option.[Str].None
+        }
+        var col: usize = 0usize
+        match Self.column_index(in self, col_name) {
+            .Some(idx) => { col = idx }
+            .None => { return Option.[Str].None }
+        }
+        if col >= Vec.len(self.rows[row]) {
+            return Option.[Str].None
+        }
+        Option.[Str].Some(String.as_str(self.rows[row][col]))
+    }
+
+    // Returns the borrowed fields of data row at index row, or None when out of bounds.
+    pub fn row_at(in self: Self, row: usize) -> Option[view [String]] {
+        if row >= Vec.len(self.rows) {
+            return Option.[view [String]].None
+        }
+        Option.[view [String]].Some(Vec.as_slice(self.rows[row]))
+    }
+
+    // Formats the header row and all data rows according to opts.
+    pub fn to_csv(in self: Self, opts: CsvOptions) -> String needs Alloc fails CsvError {
+        validate_options(opts)?
+        var out = String.new()
+        let hlen = Vec.len(self.headers)
+        if hlen > 0usize {
+            let hline = format_row(Vec.as_slice(self.headers), opts)?
+            String.push_str(inout out, String.as_str(hline))
+            if opts.crlf {
+                String.push_str(inout out, "\r\n")
+            } else {
+                push_csv_byte(inout out, '\n')
+            }
+        }
+        let rc = Vec.len(self.rows)
+        for r in 0usize..rc {
+            if opts.strict_columns and (hlen > 0usize) and (Vec.len(self.rows[r]) != hlen) {
+                fail CsvError.ColumnCountMismatch
+            }
+            let rline = format_row(Vec.as_slice(self.rows[r]), opts)?
+            String.push_str(inout out, String.as_str(rline))
+            if opts.crlf {
+                String.push_str(inout out, "\r\n")
+            } else {
+                push_csv_byte(inout out, '\n')
+            }
+        }
+        move out
+    }
+}
+
+// ---- Streaming CsvReader[R] and CsvWriter[W] ----
+
+fn csv_reader_fill[R: stream.Read](inout self: CsvReader[R]) -> bool fails CsvError {
+    if self.pos < self.len {
+        return true
+    }
+    if self.eof {
+        return false
+    }
+    self.pos = 0usize
+    self.len = 0usize
+    var scratch = CsvReadScratch.{ ..zeroed }
+    let got = {
+        var sdst = Slice.as_mut(inout scratch.bytes)
+        R.read(inout self.inner, inout sdst) catch |e| {
+            fail CsvError.Io(e)
+        }
+    }
+    if got == 0usize {
+        self.eof = true
+        return false
+    }
+    for i in 0usize..got {
+        self.buf[i] = scratch.bytes[i]
+    }
+    self.len = got
+    true
+}
+
+fn csv_reader_peek[R: stream.Read](inout self: CsvReader[R]) -> Option[u8] fails CsvError {
+    if !csv_reader_fill(inout self)? {
+        return Option.[u8].None
+    }
+    Option.[u8].Some(self.buf[self.pos])
+}
+
+fn csv_reader_next[R: stream.Read](inout self: CsvReader[R]) -> Option[u8] fails CsvError {
+    if !csv_reader_fill(inout self)? {
+        return Option.[u8].None
+    }
+    let b = self.buf[self.pos]
+    self.pos = self.pos + 1usize
+    Option.[u8].Some(b)
+}
+
+impl[R: stream.Read] CsvReader[R] {
+    // Creates a streaming CSV reader with default RFC 4180 options and default record limits.
+    pub fn new(move inner: R) -> Self needs Alloc {
+        var buf = Vec.[u8].with_capacity(CSV_READ_BUF_CAP)
+        Vec.resize(inout buf, CSV_READ_BUF_CAP, 0u8)
+        Self.{
+            inner: move inner,
+            opts: CsvOptions.default(),
+            buf: move buf,
+            pos: 0usize,
+            len: 0usize,
+            eof: false,
+            has_expected_cols: false,
+            expected_cols: 0usize,
+            max_record_bytes: DEFAULT_MAX_RECORD_BYTES,
+            max_columns: DEFAULT_MAX_COLUMNS,
+        }
+    }
+
+    // Creates a streaming CSV reader with validated custom options and default record limits.
+    pub fn with_options(move inner: R, opts: CsvOptions) -> Self needs Alloc fails CsvError {
+        Self.with_limits(move inner, opts, DEFAULT_MAX_RECORD_BYTES, DEFAULT_MAX_COLUMNS)?
+    }
+
+    // Creates a streaming CSV reader with custom options and explicit record byte and column caps.
+    pub fn with_limits(
+        move inner: R,
+        opts: CsvOptions,
+        max_record_bytes: usize,
+        max_columns: usize,
+    ) -> Self needs Alloc fails CsvError {
+        validate_options(opts)?
+        var buf = Vec.[u8].with_capacity(CSV_READ_BUF_CAP)
+        Vec.resize(inout buf, CSV_READ_BUF_CAP, 0u8)
+        Self.{
+            inner: move inner,
+            opts: opts,
+            buf: move buf,
+            pos: 0usize,
+            len: 0usize,
+            eof: false,
+            has_expected_cols: false,
+            expected_cols: 0usize,
+            max_record_bytes: max_record_bytes,
+            max_columns: max_columns,
+        }
+    }
+
+    // Reads the next CSV record from the stream, or returns None at EOF.
+    pub fn read_record(inout self: Self) -> Option[Vec[String]] needs Alloc fails CsvError {
+        loop {
+            var first: u8 = 0u8
+            match csv_reader_peek(inout self)? {
+                .Some(b) => { first = b }
+                .None => { return Option.[Vec[String]].None }
+            }
+            if is_comment_byte(first, self.opts) {
+                loop {
+                    var b: u8 = 0u8
+                    match csv_reader_next(inout self)? {
+                        .Some(v) => { b = v }
+                        .None => { break }
+                    }
+                    if b == '\n' {
+                        break
+                    }
+                    if b == '\r' {
+                        match csv_reader_peek(inout self)? {
+                            .Some(nb) => {
+                                if nb == '\n' {
+                                    let _ = csv_reader_next(inout self)?
+                                    break
+                                }
+                            }
+                            .None => { break }
+                        }
+                    }
+                }
+                continue
+            }
+
+            var row = Vec.[String].new()
+            var record_bytes: usize = 0usize
+            loop {
+                if Vec.len(row) >= self.max_columns {
+                    fail CsvError.RecordTooLarge
+                }
+                if self.opts.trim_whitespace {
+                    loop {
+                        match csv_reader_peek(inout self)? {
+                            .Some(wb) => {
+                                if is_csv_ws(wb, self.opts.delimiter) {
+                                    let _ = csv_reader_next(inout self)?
+                                } else {
+                                    break
+                                }
+                            }
+                            .None => { break }
+                        }
+                    }
+                }
+
+                let next_opt = csv_reader_peek(inout self)?
+                var is_quoted = false
+                match next_opt {
+                    .Some(b) => { is_quoted = b == self.opts.quote }
+                    .None => {},
+                }
+
+                if is_quoted {
+                    let _ = csv_reader_next(inout self)?
+                    var field_bytes = Vec.[u8].new()
+                    var closed = false
+                    loop {
+                        var ch: u8 = 0u8
+                        match csv_reader_next(inout self)? {
+                            .Some(v) => { ch = v }
+                            .None => { break }
+                        }
+                        if ch == self.opts.quote {
+                            match csv_reader_peek(inout self)? {
+                                .Some(nb) => {
+                                    if nb == self.opts.quote {
+                                        let _ = csv_reader_next(inout self)?
+                                        if record_bytes >= self.max_record_bytes {
+                                            fail CsvError.RecordTooLarge
+                                        }
+                                        record_bytes = record_bytes + 1usize
+                                        Vec.push(inout field_bytes, self.opts.quote)
+                                    } else {
+                                        closed = true
+                                        break
+                                    }
+                                }
+                                .None => {
+                                    closed = true
+                                    break
+                                }
+                            }
+                        } else {
+                            if record_bytes >= self.max_record_bytes {
+                                fail CsvError.RecordTooLarge
+                            }
+                            record_bytes = record_bytes + 1usize
+                            Vec.push(inout field_bytes, ch)
+                        }
+                    }
+                    if !closed {
+                        fail CsvError.UnclosedQuote
+                    }
+                    if self.opts.trim_whitespace {
+                        loop {
+                            match csv_reader_peek(inout self)? {
+                                .Some(wb) => {
+                                    if is_csv_ws(wb, self.opts.delimiter) {
+                                        let _ = csv_reader_next(inout self)?
+                                    } else {
+                                        break
+                                    }
+                                }
+                                .None => { break }
+                            }
+                        }
+                    }
+                    Vec.push(inout row, String.from_str(Vec.as_slice(field_bytes)))
+                    var after: u8 = 0u8
+                    match csv_reader_peek(inout self)? {
+                        .Some(v) => { after = v }
+                        .None => { break }
+                    }
+                    if after == self.opts.delimiter {
+                        let _ = csv_reader_next(inout self)?
+                        continue
+                    }
+                    if after == '\n' {
+                        let _ = csv_reader_next(inout self)?
+                        break
+                    }
+                    if after == '\r' {
+                        let _ = csv_reader_next(inout self)?
+                        match csv_reader_peek(inout self)? {
+                            .Some(lf) => {
+                                if lf == '\n' {
+                                    let _ = csv_reader_next(inout self)?
+                                    break
+                                }
+                            }
+                            .None => {},
+                        }
+                        fail CsvError.InvalidQuote
+                    }
+                    fail CsvError.InvalidQuote
+                } else {
+                    var field_bytes = Vec.[u8].new()
+                    var saw_delim = false
+                    var saw_eol = false
+                    loop {
+                        var ch: u8 = 0u8
+                        match csv_reader_peek(inout self)? {
+                            .Some(v) => { ch = v }
+                            .None => { break }
+                        }
+                        if ch == self.opts.quote {
+                            fail CsvError.InvalidQuote
+                        }
+                        if ch == self.opts.delimiter {
+                            let _ = csv_reader_next(inout self)?
+                            saw_delim = true
+                            break
+                        }
+                        if ch == '\n' {
+                            let _ = csv_reader_next(inout self)?
+                            saw_eol = true
+                            break
+                        }
+                        if ch == '\r' {
+                            let _ = csv_reader_next(inout self)?
+                            match csv_reader_peek(inout self)? {
+                                .Some(lf) => {
+                                    if lf == '\n' {
+                                        let _ = csv_reader_next(inout self)?
+                                        saw_eol = true
+                                        break
+                                    }
+                                }
+                                .None => {},
+                            }
+                            if record_bytes >= self.max_record_bytes {
+                                fail CsvError.RecordTooLarge
+                            }
+                            record_bytes = record_bytes + 1usize
+                            Vec.push(inout field_bytes, '\r')
+                            continue
+                        }
+                        let _ = csv_reader_next(inout self)?
+                        if record_bytes >= self.max_record_bytes {
+                            fail CsvError.RecordTooLarge
+                        }
+                        record_bytes = record_bytes + 1usize
+                        Vec.push(inout field_bytes, ch)
+                    }
+                    let fview = Vec.as_slice(field_bytes)
+                    let trimmed = if self.opts.trim_whitespace { trim_csv_slice(fview, self.opts.delimiter) } else { fview }
+                    Vec.push(inout row, String.from_str(trimmed))
+                    if saw_delim {
+                        continue
+                    }
+                    if saw_eol {
+                        break
+                    }
+                    break
+                }
+            }
+
+            let rlen = Vec.len(row)
+            if self.opts.strict_columns {
+                if !self.has_expected_cols {
+                    self.has_expected_cols = true
+                    self.expected_cols = rlen
+                } else if rlen != self.expected_cols {
+                    fail CsvError.ColumnCountMismatch
+                }
+            }
+            return Option.[Vec[String]].Some(move row)
+        }
+    }
+
+    // Consumes the reader and returns the underlying stream.
+    pub fn into_inner(move self: Self) -> R {
+        let Self { inner, .. } = move self
+        move inner
+    }
+}
+
+impl[W: stream.Write] CsvWriter[W] {
+    // Creates a streaming CSV writer with default RFC 4180 options.
+    pub fn new(move inner: W) -> Self {
+        Self.{
+            inner: move inner,
+            opts: CsvOptions.default(),
+            has_expected_cols: false,
+            expected_cols: 0usize,
+        }
+    }
+
+    // Creates a streaming CSV writer with validated custom options.
+    pub fn with_options(move inner: W, opts: CsvOptions) -> Self fails CsvError {
+        validate_options(opts)?
+        Self.{
+            inner: move inner,
+            opts: opts,
+            has_expected_cols: false,
+            expected_cols: 0usize,
+        }
+    }
+
+    // Formats and writes one CSV record of borrowed Str fields with line ending.
+    pub fn write_record(inout self: Self, fields: view [Str]) needs Alloc fails CsvError {
+        let flen = Slice.len(fields)
+        if self.opts.strict_columns and self.has_expected_cols and (flen != self.expected_cols) {
+            fail CsvError.ColumnCountMismatch
+        }
+        var line = format_row_strs(fields, self.opts)?
+        if self.opts.crlf {
+            String.push_str(inout line, "\r\n")
+        } else {
+            push_csv_byte(inout line, '\n')
+        }
+        stream.write_all(inout self.inner, String.as_str(line)) catch |e| {
+            fail CsvError.Io(e)
+        }
+        if self.opts.strict_columns and (!self.has_expected_cols) {
+            self.has_expected_cols = true
+            self.expected_cols = flen
+        }
+    }
+
+    // Formats and writes one CSV record of owned String fields with line ending.
+    pub fn write_record_strings(inout self: Self, fields: view [String]) needs Alloc fails CsvError {
+        let flen = Slice.len(fields)
+        if self.opts.strict_columns and self.has_expected_cols and (flen != self.expected_cols) {
+            fail CsvError.ColumnCountMismatch
+        }
+        var line = format_row(fields, self.opts)?
+        if self.opts.crlf {
+            String.push_str(inout line, "\r\n")
+        } else {
+            push_csv_byte(inout line, '\n')
+        }
+        stream.write_all(inout self.inner, String.as_str(line)) catch |e| {
+            fail CsvError.Io(e)
+        }
+        if self.opts.strict_columns and (!self.has_expected_cols) {
+            self.has_expected_cols = true
+            self.expected_cols = flen
+        }
+    }
+
+    // Flushes the underlying writer.
+    pub fn flush(inout self: Self) needs Alloc fails CsvError {
+        W.flush(inout self.inner) catch |e| {
+            fail CsvError.Io(e)
+        }
+    }
+
+    // Flushes the underlying writer and returns it.
+    pub fn finish(move self: Self) -> W needs Alloc fails CsvError {
+        var s = move self
+        W.flush(inout s.inner) catch |e| {
+            fail CsvError.Io(e)
+        }
+        let Self { inner, .. } = move s
+        move inner
+    }
 }
 
 fn verify_csv_all() needs Alloc {
@@ -333,7 +1210,7 @@ fn verify_csv_all() needs Alloc {
     assert(String.as_str(parsed_semi[0usize][0usize]) == "x;y")
     assert(String.as_str(parsed_semi[0usize][2usize]) == "q\"uote")
 
-    // Trailing empty field at newline, trailing comma at EOF, empty input, and quoted CRLF field.
+    // Trailing empty field at newline, trailing comma at EOF, empty table, and quoted CRLF field.
     let trailing = parse("a,\n") catch |_| Vec.[Vec[String]].new()
     assert((Vec.len(trailing) == 1usize) and (Vec.len(trailing[0usize]) == 2usize) and (String.as_str(trailing[0usize][1usize]) == ""))
 
@@ -360,40 +1237,163 @@ fn verify_csv_all() needs Alloc {
     assert(String.as_str(crlf_quoted[0usize][0usize]) == "a\r\nb")
     assert(String.as_str(crlf_quoted[0usize][1usize]) == "c")
 
-    // Error cases: unclosed quote, quote in unquoted field, trailing garbage after close quote, bad delimiter.
+    // QuoteStyle.Always and QuoteStyle.NonNumeric formatting.
+    let q_row: [Str; 4] = ["alice", "42", "-3.14e2", ""]
+    let always_opts = CsvOptions.with_quote_style(CsvOptions.unix(), QuoteStyle.Always)
+    let always_s = format_row_strs(Slice.as_view(q_row), always_opts) catch |_| String.new()
+    assert(String.as_str(always_s) == "\"alice\",\"42\",\"-3.14e2\",\"\"")
+
+    let nonnum_opts = CsvOptions.with_quote_style(CsvOptions.unix(), QuoteStyle.NonNumeric)
+    let nonnum_s = format_row_strs(Slice.as_view(q_row), nonnum_opts) catch |_| String.new()
+    assert(String.as_str(nonnum_s) == "\"alice\",42,-3.14e2,\"\"")
+
+    // Comment lines, whitespace trimming, and strict column validation.
+    let dialect_opts = CsvOptions.with_strict_columns(
+        CsvOptions.with_trim_whitespace(
+            CsvOptions.with_comment(CsvOptions.unix(), Option.[u8].Some('#')),
+            true,
+        ),
+        true,
+    )
+    let dialect_in = "# header comment\n id , name , score \n# middle comment\n 1 , \" Ada \" , 99 \n"
+    let tbl = parse_table_with(dialect_in, dialect_opts) catch |_| {
+        assert(false)
+        CsvTable.{ headers: Vec.[String].new(), rows: Vec.[Vec[String]].new() }
+    }
+    assert((CsvTable.column_count(in tbl) == 3usize) and (CsvTable.row_count(in tbl) == 1usize))
+    match CsvTable.column_index(in tbl, "name") {
+        .Some(idx) => assert(idx == 1usize),
+        .None => assert(false),
+    }
+    match CsvTable.get(in tbl, 0usize, "name") {
+        .Some(v) => assert(v == " Ada "),
+        .None => assert(false),
+    }
+    match CsvTable.get(in tbl, 0usize, "score") {
+        .Some(v) => assert(v == "99"),
+        .None => assert(false),
+    }
+
+    var saw_col_mismatch = false
+    let _ = parse_with("a,b\n1,2,3\n", CsvOptions.with_strict_columns(CsvOptions.unix(), true)) catch |e| {
+        saw_col_mismatch = CsvError.eq(in e, in CsvError.ColumnCountMismatch)
+        Vec.[Vec[String]].new()
+    }
+    assert(saw_col_mismatch)
+
+    // Streaming CsvWriter and CsvReader round-trip with multi-line quoted fields and comments.
+    var writer = CsvWriter.[stream.Cursor].with_options(stream.Cursor.new(), nonnum_opts) catch |_| {
+        assert(false)
+        CsvWriter.[stream.Cursor].new(stream.Cursor.new())
+    }
+    let w_hdr: [Str; 3] = ["id", "title", "value"]
+    let w_r1: [Str; 3] = ["1", "line1\nline2", "10.5"]
+    let w_r2: [Str; 3] = ["2", "say \"hi\"", "-7"]
+    CsvWriter.[stream.Cursor].write_record(inout writer, Slice.as_view(w_hdr)) catch |_| assert(false)
+    CsvWriter.[stream.Cursor].write_record(inout writer, Slice.as_view(w_r1)) catch |_| assert(false)
+    CsvWriter.[stream.Cursor].write_record(inout writer, Slice.as_view(w_r2)) catch |_| assert(false)
+    let w_cur = CsvWriter.[stream.Cursor].finish(move writer) catch |_| {
+        assert(false)
+        stream.Cursor.new()
+    }
+
+    var reader = CsvReader.[stream.Cursor].with_options(
+        stream.Cursor.from_bytes(stream.Cursor.as_slice(in w_cur)),
+        CsvOptions.with_strict_columns(CsvOptions.unix(), true),
+    ) catch |_| {
+        assert(false)
+        CsvReader.[stream.Cursor].new(stream.Cursor.new())
+    }
+    var rec_count: usize = 0usize
+    loop {
+        let rec_opt = CsvReader.[stream.Cursor].read_record(inout reader) catch |_| {
+            assert(false)
+            Option.[Vec[String]].None
+        }
+        match rec_opt {
+            .Some(rec) => {
+                assert(Vec.len(rec) == 3usize)
+                if rec_count == 1usize {
+                    assert(String.as_str(rec[1usize]) == "line1\nline2")
+                    assert(String.as_str(rec[2usize]) == "10.5")
+                } else if rec_count == 2usize {
+                    assert(String.as_str(rec[1usize]) == "say \"hi\"")
+                    assert(String.as_str(rec[2usize]) == "-7")
+                }
+                rec_count = rec_count + 1usize
+            }
+            .None => { break }
+        }
+    }
+    assert(rec_count == 3usize)
+
+    // Streaming CsvReader enforces record byte limit and column limit.
+    var lim_bytes_r = CsvReader.[stream.Cursor].with_limits(
+        stream.Cursor.from_str("abcdef,ghij\n"),
+        CsvOptions.unix(),
+        5usize,
+        16usize,
+    ) catch |_| {
+        assert(false)
+        CsvReader.[stream.Cursor].new(stream.Cursor.new())
+    }
+    var saw_rec_bytes = false
+    let _ = CsvReader.[stream.Cursor].read_record(inout lim_bytes_r) catch |e| {
+        saw_rec_bytes = CsvError.eq(in e, in CsvError.RecordTooLarge)
+        Option.[Vec[String]].None
+    }
+    assert(saw_rec_bytes)
+
+    var lim_cols_r = CsvReader.[stream.Cursor].with_limits(
+        stream.Cursor.from_str("a,b,c\n"),
+        CsvOptions.unix(),
+        1024usize,
+        2usize,
+    ) catch |_| {
+        assert(false)
+        CsvReader.[stream.Cursor].new(stream.Cursor.new())
+    }
+    var saw_rec_cols = false
+    let _ = CsvReader.[stream.Cursor].read_record(inout lim_cols_r) catch |e| {
+        saw_rec_cols = CsvError.eq(in e, in CsvError.RecordTooLarge)
+        Option.[Vec[String]].None
+    }
+    assert(saw_rec_cols)
+
+    // Error cases including unclosed quote, quote in unquoted field, trailing garbage, and bad delimiter.
     var saw_unclosed = false
     let _ = parse("\"unterminated") catch |e| {
-        saw_unclosed = CsvError.eq(e, CsvError.UnclosedQuote)
+        saw_unclosed = CsvError.eq(in e, in CsvError.UnclosedQuote)
         Vec.[Vec[String]].new()
     }
     assert(saw_unclosed)
 
     var saw_bad_quote1 = false
     let _ = parse("ab\"cd") catch |e| {
-        saw_bad_quote1 = CsvError.eq(e, CsvError.InvalidQuote)
+        saw_bad_quote1 = CsvError.eq(in e, in CsvError.InvalidQuote)
         Vec.[Vec[String]].new()
     }
     assert(saw_bad_quote1)
 
     var saw_bad_quote2 = false
     let _ = parse("\"ok\"extra") catch |e| {
-        saw_bad_quote2 = CsvError.eq(e, CsvError.InvalidQuote)
+        saw_bad_quote2 = CsvError.eq(in e, in CsvError.InvalidQuote)
         Vec.[Vec[String]].new()
     }
     assert(saw_bad_quote2)
 
     var saw_bad_delim = false
-    let _ = parse_with("a,b", CsvOptions.{ delimiter: '\n', crlf: false, quote: '"' }) catch |e| {
-        saw_bad_delim = CsvError.eq(e, CsvError.InvalidDelimiter)
+    let _ = parse_with("a,b", CsvOptions.with_delimiter('\n', false)) catch |e| {
+        saw_bad_delim = CsvError.eq(in e, in CsvError.InvalidDelimiter)
         Vec.[Vec[String]].new()
     }
     assert(saw_bad_delim)
 
-    let err_dbg = traits.to_debug_string(CsvError.UnclosedQuote)
+    let err_dbg = traits.to_debug_string(in CsvError.UnclosedQuote)
     assert(String.as_str(err_dbg) == "CsvError.UnclosedQuote")
 }
 
-test "csv rfc4180 parse format custom delimiters and errors with zero leaks" {
+test "csv rfc4180 dialects table and streaming with zero leaks" {
     var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
     with Alloc = ta {
         verify_csv_all()
