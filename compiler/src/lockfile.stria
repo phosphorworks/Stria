@@ -32,6 +32,7 @@ pub struct DepOverride {
 pub struct LockPackage {
     name: String,
     source: String,
+    subdir: String,
     digest: String,
 }
 
@@ -71,6 +72,7 @@ pub struct ResolvedDep {
     name: String,
     dir: String,
     source: String,
+    subdir: String,
     kind: u8,
     overridden: bool,
     vendored: bool,
@@ -96,9 +98,59 @@ struct FetchResult {
     code: String,
     message: String,
     dir: String,
+    repo_root: String,
     source: String,
+    subdir: String,
     vendored: bool,
     cached: bool,
+}
+
+struct GitRepoContext {
+    active: bool,
+    vendored: bool,
+    git_url: String,
+    rev: String,
+    subdir: String,
+    repo_root: String,
+}
+
+fn empty_git_ctx() -> GitRepoContext needs Alloc {
+    GitRepoContext.{
+        active: false,
+        vendored: false,
+        git_url: String.new(),
+        rev: String.new(),
+        subdir: String.new(),
+        repo_root: String.new(),
+    }
+}
+
+fn fetch_err(code: Str, message: Str, source: Str, subdir: Str) -> FetchResult needs Alloc {
+    FetchResult.{
+        ok: false,
+        code: String.from_str(code),
+        message: String.from_str(message),
+        dir: String.new(),
+        repo_root: String.new(),
+        source: String.from_str(source),
+        subdir: String.from_str(subdir),
+        vendored: false,
+        cached: false,
+    }
+}
+
+fn fetch_ok(dir: Str, repo_root: Str, source: Str, subdir: Str) -> FetchResult needs Alloc {
+    FetchResult.{
+        ok: true,
+        code: String.new(),
+        message: String.new(),
+        dir: String.from_str(dir),
+        repo_root: String.from_str(repo_root),
+        source: String.from_str(source),
+        subdir: String.from_str(subdir),
+        vendored: false,
+        cached: true,
+    }
 }
 
 pub fn ok_result() -> LockResult needs Alloc {
@@ -143,6 +195,17 @@ fn sha_update_u64_be(inout h: sha256.Sha256, v: u64) {
 pub fn sha256_hex(data: view [u8]) -> String needs Alloc {
     let digest = sha256.hash_bytes(data)
     hex.encode(Slice.as_view(digest))
+}
+
+pub fn git_repo_cache_key(git_url: Str, rev: Str) -> String needs Alloc {
+    let rev_low = manifest.to_lower_ascii(rev)
+    var h = sha256.Sha256.new()
+    sha256.Sha256.update(inout h, git_url)
+    var nul: [u8; 1] = [0u8]
+    sha256.Sha256.update(inout h, Slice.as_view(nul))
+    sha256.Sha256.update(inout h, String.as_str(rev_low))
+    let dig = sha256.Sha256.finish(inout h)
+    hex.encode(Slice.as_view(dig))
 }
 
 pub fn is_valid_sha256_digest(digest: Str) -> bool {
@@ -446,6 +509,11 @@ fn lock_pkg_lt(in a: LockPackage, in b: LockPackage) -> bool {
     if asrc != bsrc {
         return str_lt(asrc, bsrc)
     }
+    let asub = String.as_str(a.subdir)
+    let bsub = String.as_str(b.subdir)
+    if asub != bsub {
+        return str_lt(asub, bsub)
+    }
     str_lt(String.as_str(a.digest), String.as_str(b.digest))
 }
 
@@ -482,13 +550,25 @@ pub fn format_lockfile(in lock: Lockfile) -> String needs Alloc {
         let esc_name = escape_toml_string(String.as_str(lock.packages[idx].name))
         let esc_src = escape_toml_string(String.as_str(lock.packages[idx].source))
         let esc_dig = escape_toml_string(String.as_str(lock.packages[idx].digest))
-        let block = String.fmt(
-            "\n[[package]]\nname = {}\nsource = {}\ndigest = {}\n",
-            String.as_str(esc_name),
-            String.as_str(esc_src),
-            String.as_str(esc_dig),
-        )
-        String.push_str(inout out, String.as_str(block))
+        if String.is_empty(lock.packages[idx].subdir) {
+            let block = String.fmt(
+                "\n[[package]]\nname = {}\nsource = {}\ndigest = {}\n",
+                String.as_str(esc_name),
+                String.as_str(esc_src),
+                String.as_str(esc_dig),
+            )
+            String.push_str(inout out, String.as_str(block))
+        } else {
+            let esc_sub = escape_toml_string(String.as_str(lock.packages[idx].subdir))
+            let block = String.fmt(
+                "\n[[package]]\nname = {}\nsource = {}\nsubdir = {}\ndigest = {}\n",
+                String.as_str(esc_name),
+                String.as_str(esc_src),
+                String.as_str(esc_sub),
+                String.as_str(esc_dig),
+            )
+            String.push_str(inout out, String.as_str(block))
+        }
     }
     move out
 }
@@ -545,6 +625,7 @@ pub fn parse_lockfile(text: Str, display_path: Str) -> LockParseResult needs All
                 }
                 var pkg_name = String.new()
                 var pkg_source = String.new()
+                var pkg_subdir = String.new()
                 var pkg_digest = String.new()
                 let tlen = toml.TomlDoc.table_len(doc, elem)
                 for ti in 0usize..tlen {
@@ -568,6 +649,15 @@ pub fn parse_lockfile(text: Str, display_path: Str) -> LockParseResult needs All
                             return lock_parse_err(display_path, "invalid package.source")
                         }
                         pkg_source = String.from_str(s)
+                    } else if pk == "subdir" {
+                        let s = match toml.TomlDoc.as_str(doc, pv) {
+                            .Some(v) => v,
+                            .None => { return lock_parse_err(display_path, "invalid package.subdir") }
+                        }
+                        if !manifest.is_valid_git_subdir(s) {
+                            return lock_parse_err(display_path, "invalid package.subdir")
+                        }
+                        pkg_subdir = String.from_str(s)
                     } else if pk == "digest" {
                         let s = match toml.TomlDoc.as_str(doc, pv) {
                             .Some(v) => v,
@@ -594,7 +684,12 @@ pub fn parse_lockfile(text: Str, display_path: Str) -> LockParseResult needs All
                 Vec.push(inout seen_names, String.from_str(String.as_str(pkg_name)))
                 Vec.push(
                     inout out.packages,
-                    LockPackage.{ name: move pkg_name, source: move pkg_source, digest: move pkg_digest },
+                    LockPackage.{
+                        name: move pkg_name,
+                        source: move pkg_source,
+                        subdir: move pkg_subdir,
+                        digest: move pkg_digest,
+                    },
                 )
             }
         } else {
@@ -845,8 +940,9 @@ fn find_cached_pkg_dir(sha_hex: Str) -> Option[String] needs Alloc {
         .None => { return Option.[String].None }
     }
     let cand = fpath.join(String.as_str(cache_root), sha_hex)
-    if os.is_dir(String.as_str(cand)) {
-        return Option.[String].Some(os.canonicalize(String.as_str(cand)))
+    let cs = String.as_str(cand)
+    if (!os.is_symlink(cs)) and os.is_dir_lstat(cs) {
+        return os.canonicalize_checked(cs)
     }
     Option.[String].None
 }
@@ -1147,14 +1243,24 @@ fn extract_tar_safe(tar_bytes: view [u8], dest_dir: Str, inout err_code: String,
 }
 
 fn commit_staging_dir_atomic(staging_dir: Str, final_dir: Str, inout err_msg: String) -> bool needs Alloc {
-    if os.is_dir(final_dir) {
+    if os.is_symlink(final_dir) {
+        let _ = os.remove_dir_all(staging_dir)
+        err_msg = String.fmt("refusing to commit into symbolic link cache path '{}'", final_dir)
+        return false
+    }
+    if os.is_dir_lstat(final_dir) {
         let _ = os.remove_dir_all(staging_dir)
         return true
     }
     if os.rename_path(staging_dir, final_dir) {
         return true
     }
-    if os.is_dir(final_dir) {
+    if os.is_symlink(final_dir) {
+        let _ = os.remove_dir_all(staging_dir)
+        err_msg = String.fmt("refusing to commit into symbolic link cache path '{}'", final_dir)
+        return false
+    }
+    if os.is_dir_lstat(final_dir) {
         let _ = os.remove_dir_all(staging_dir)
         return true
     }
@@ -1170,31 +1276,22 @@ fn fetch_and_cache_url_dep(
     offline: bool,
 ) -> FetchResult needs Alloc {
     let source_str = String.fmt("url+{}#sha256:{}", url, expected_sha256)
+    let src_s = String.as_str(source_str)
     let cache_root = match resolve_pkg_cache_root() {
         .Some(r) => move r,
         .None => {
-            return FetchResult.{
-                ok: false,
-                code: String.from_str("E_PKG_CACHE"),
-                message: String.from_str("cannot determine package cache directory (set STRIA_CACHE_DIR, XDG_CACHE_HOME, or HOME)"),
-                dir: String.new(),
-                source: move source_str,
-                vendored: false,
-                cached: false,
-            }
+            return fetch_err(
+                "E_PKG_CACHE",
+                "cannot determine package cache directory (set STRIA_CACHE_DIR, XDG_CACHE_HOME, or HOME)",
+                src_s,
+                "",
+            )
         }
     }
     let final_dir = fpath.join(String.as_str(cache_root), expected_sha256)
     if os.is_dir(String.as_str(final_dir)) {
-        return FetchResult.{
-            ok: true,
-            code: String.new(),
-            message: String.new(),
-            dir: os.canonicalize(String.as_str(final_dir)),
-            source: move source_str,
-            vendored: false,
-            cached: true,
-        }
+        let canon = os.canonicalize(String.as_str(final_dir))
+        return fetch_ok(String.as_str(canon), "", src_s, "")
     }
 
     if offline {
@@ -1202,42 +1299,18 @@ fn fetch_and_cache_url_dep(
             "dependency '{}' is not cached or vendored and cannot be fetched in '--offline' mode",
             alias,
         )
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_OFFLINE_MISSING"),
-            message: move msg,
-            dir: String.new(),
-            source: move source_str,
-            vendored: false,
-            cached: false,
-        }
+        return fetch_err("E_OFFLINE_MISSING", String.as_str(msg), src_s, "")
     }
 
     if !manifest.is_safe_archive_url(url) {
         let msg = String.fmt("invalid archive URL '{}' for dependency '{}'", url, alias)
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_PKG_URL"),
-            message: move msg,
-            dir: String.new(),
-            source: move source_str,
-            vendored: false,
-            cached: false,
-        }
+        return fetch_err("E_PKG_URL", String.as_str(msg), src_s, "")
     }
 
     let stage_root = match os.make_temp_dir_in(String.as_str(cache_root), ".stage_url") {
         .Some(d) => move d,
         .None => {
-            return FetchResult.{
-                ok: false,
-                code: String.from_str("E_LOCK_IO"),
-                message: String.from_str("failed to create staging directory in package cache"),
-                dir: String.new(),
-                source: move source_str,
-                vendored: false,
-                cached: false,
-            }
+            return fetch_err("E_LOCK_IO", "failed to create staging directory in package cache", src_s, "")
         }
     }
     let stage_root_s = String.as_str(stage_root)
@@ -1248,30 +1321,14 @@ fn fetch_and_cache_url_dep(
         if (!os.file_exists(local_path)) or os.is_dir(local_path) {
             let _ = os.remove_dir_all(stage_root_s)
             let msg = String.fmt("local archive file '{}' for dependency '{}' does not exist", local_path, alias)
-            return FetchResult.{
-                ok: false,
-                code: String.from_str("E_PKG_FETCH"),
-                message: move msg,
-                dir: String.new(),
-                source: move source_str,
-                vendored: false,
-                cached: false,
-            }
+            return fetch_err("E_PKG_FETCH", String.as_str(msg), src_s, "")
         }
         match os.read_file(local_path) {
             .Some(b) => { raw_bytes = move b }
             .None => {
                 let _ = os.remove_dir_all(stage_root_s)
                 let msg = String.fmt("failed to read local archive '{}'", local_path)
-                return FetchResult.{
-                    ok: false,
-                    code: String.from_str("E_PKG_FETCH"),
-                    message: move msg,
-                    dir: String.new(),
-                    source: move source_str,
-                    vendored: false,
-                    cached: false,
-                }
+                return fetch_err("E_PKG_FETCH", String.as_str(msg), src_s, "")
             }
         }
     } else {
@@ -1279,15 +1336,7 @@ fn fetch_and_cache_url_dep(
             .Some(p) => move p,
             .None => {
                 let _ = os.remove_dir_all(stage_root_s)
-                return FetchResult.{
-                    ok: false,
-                    code: String.from_str("E_PKG_FETCH"),
-                    message: String.from_str("cannot find 'curl' in PATH to fetch remote archive"),
-                    dir: String.new(),
-                    source: move source_str,
-                    vendored: false,
-                    cached: false,
-                }
+                return fetch_err("E_PKG_FETCH", "cannot find 'curl' in PATH to fetch remote archive", src_s, "")
             }
         }
         let dl_file = fpath.join(stage_root_s, "archive.bin")
@@ -1312,44 +1361,20 @@ fn fetch_and_cache_url_dep(
         if (!exec_cap.ok) or (exec_cap.exit_code != 0) {
             let _ = os.remove_dir_all(stage_root_s)
             let msg = String.fmt("failed to download archive '{}' for dependency '{}': {}", url, alias, tstr.trim(String.as_str(exec_cap.stderr)))
-            return FetchResult.{
-                ok: false,
-                code: String.from_str("E_PKG_FETCH"),
-                message: move msg,
-                dir: String.new(),
-                source: move source_str,
-                vendored: false,
-                cached: false,
-            }
+            return fetch_err("E_PKG_FETCH", String.as_str(msg), src_s, "")
         }
         match os.read_file(String.as_str(dl_file)) {
             .Some(b) => { raw_bytes = move b }
             .None => {
                 let _ = os.remove_dir_all(stage_root_s)
-                return FetchResult.{
-                    ok: false,
-                    code: String.from_str("E_PKG_FETCH"),
-                    message: String.from_str("failed to read downloaded archive"),
-                    dir: String.new(),
-                    source: move source_str,
-                    vendored: false,
-                    cached: false,
-                }
+                return fetch_err("E_PKG_FETCH", "failed to read downloaded archive", src_s, "")
             }
         }
     }
 
     if Vec.len(raw_bytes) > MAX_ARCHIVE_BYTES {
         let _ = os.remove_dir_all(stage_root_s)
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_PKG_ARCHIVE"),
-            message: String.from_str("archive exceeds maximum allowed size"),
-            dir: String.new(),
-            source: move source_str,
-            vendored: false,
-            cached: false,
-        }
+        return fetch_err("E_PKG_ARCHIVE", "archive exceeds maximum allowed size", src_s, "")
     }
 
     // Verify archive SHA-256 before decompression or extraction.
@@ -1363,15 +1388,7 @@ fn fetch_and_cache_url_dep(
             expected_sha256,
             String.as_str(actual_sha),
         )
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_PKG_SHA256_MISMATCH"),
-            message: move msg,
-            dir: String.new(),
-            source: move source_str,
-            vendored: false,
-            cached: false,
-        }
+        return fetch_err("E_PKG_SHA256_MISMATCH", String.as_str(msg), src_s, "")
     }
 
     // Decompress gzip when magic bytes match 0x1F 0x8B. Otherwise treat input as raw tar.
@@ -1387,15 +1404,7 @@ fn fetch_and_cache_url_dep(
         if !gz_ok {
             let _ = os.remove_dir_all(stage_root_s)
             let msg = String.fmt("failed to decompress gzip archive for dependency '{}'", alias)
-            return FetchResult.{
-                ok: false,
-                code: String.from_str("E_PKG_ARCHIVE"),
-                message: move msg,
-                dir: String.new(),
-                source: move source_str,
-                vendored: false,
-                cached: false,
-            }
+            return fetch_err("E_PKG_ARCHIVE", String.as_str(msg), src_s, "")
         }
         tar_bytes = move decomp
     } else {
@@ -1405,43 +1414,19 @@ fn fetch_and_cache_url_dep(
     let extract_dir = fpath.join(stage_root_s, "extract")
     if !os.mkdir_all(String.as_str(extract_dir)) {
         let _ = os.remove_dir_all(stage_root_s)
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_LOCK_IO"),
-            message: String.from_str("failed to create archive extraction directory"),
-            dir: String.new(),
-            source: move source_str,
-            vendored: false,
-            cached: false,
-        }
+        return fetch_err("E_LOCK_IO", "failed to create archive extraction directory", src_s, "")
     }
 
     var ext_code = String.new()
     var ext_msg = String.new()
     if !extract_tar_safe(Vec.as_slice(tar_bytes), String.as_str(extract_dir), inout ext_code, inout ext_msg) {
         let _ = os.remove_dir_all(stage_root_s)
-        return FetchResult.{
-            ok: false,
-            code: move ext_code,
-            message: move ext_msg,
-            dir: String.new(),
-            source: move source_str,
-            vendored: false,
-            cached: false,
-        }
+        return fetch_err(String.as_str(ext_code), String.as_str(ext_msg), src_s, "")
     }
 
     if contains_symlink_rec(String.as_str(extract_dir), 0usize) {
         let _ = os.remove_dir_all(stage_root_s)
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_PKG_ARCHIVE_UNSAFE"),
-            message: String.from_str("extracted package contains forbidden symbolic links"),
-            dir: String.new(),
-            source: move source_str,
-            vendored: false,
-            cached: false,
-        }
+        return fetch_err("E_PKG_ARCHIVE_UNSAFE", "extracted package contains forbidden symbolic links", src_s, "")
     }
 
     // Unwrap single top-level wrapper directory when it contains stria.toml.
@@ -1466,72 +1451,292 @@ fn fetch_and_cache_url_dep(
     let commit_ok = commit_staging_dir_atomic(String.as_str(pkg_src_dir), String.as_str(final_dir), inout commit_err)
     let _ = os.remove_dir_all(stage_root_s)
     if !commit_ok {
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_LOCK_IO"),
-            message: move commit_err,
-            dir: String.new(),
-            source: move source_str,
-            vendored: false,
-            cached: false,
+        return fetch_err("E_LOCK_IO", String.as_str(commit_err), src_s, "")
+    }
+
+    let canon = os.canonicalize(String.as_str(final_dir))
+    fetch_ok(String.as_str(canon), "", src_s, "")
+}
+
+fn find_cached_git_repo_dir(git_url: Str, rev: Str) -> Option[String] needs Alloc {
+    if (!manifest.is_safe_git_url(git_url)) or (!manifest.is_valid_hex_string(rev, 40usize)) {
+        return Option.[String].None
+    }
+    let cache_root = match resolve_pkg_cache_root() {
+        .Some(r) => move r,
+        .None => { return Option.[String].None }
+    }
+    let git_root = fpath.join(String.as_str(cache_root), "git")
+    let rkey = git_repo_cache_key(git_url, rev)
+    let cand = fpath.join(String.as_str(git_root), String.as_str(rkey))
+    let cs = String.as_str(cand)
+    if (!os.is_symlink(cs)) and os.is_dir_lstat(cs) {
+        return os.canonicalize_checked(cs)
+    }
+    Option.[String].None
+}
+
+fn resolve_git_subdir_safe(
+    repo_root: Str,
+    subdir: Str,
+    alias: Str,
+    inout err_code: String,
+    inout err_msg: String,
+) -> Option[String] needs Alloc {
+    if !manifest.is_valid_git_subdir(subdir) {
+        err_code = String.from_str("E_PKG_GIT_UNSAFE")
+        err_msg = String.fmt("invalid 'subdir' '{}' for git dependency '{}'", subdir, alias)
+        return Option.[String].None
+    }
+    if os.is_symlink(repo_root) or (!os.is_dir_lstat(repo_root)) {
+        err_code = String.from_str("E_LOCK_DEP_MISSING")
+        err_msg = String.fmt("git repository cache directory does not exist for dependency '{}'", alias)
+        return Option.[String].None
+    }
+
+    var cur = String.from_str(repo_root)
+    let n = Slice.len(subdir)
+    var pos: usize = 0usize
+    loop {
+        var sep = pos
+        loop {
+            if (sep >= n) or (subdir[sep] == '/') {
+                break
+            }
+            sep = sep + 1usize
+        }
+        let seg = Slice.sub(subdir, pos, sep)
+        cur = fpath.join(String.as_str(cur), seg)
+        let cur_s = String.as_str(cur)
+        if os.is_symlink(cur_s) {
+            err_code = String.from_str("E_PKG_GIT_UNSAFE")
+            err_msg = String.fmt("git dependency '{}' subdirectory '{}' traverses a symbolic link", alias, subdir)
+            return Option.[String].None
+        }
+        if !os.path_exists_lstat(cur_s) {
+            err_code = String.from_str("E_PKG_GIT_SUBDIR")
+            err_msg = String.fmt("git dependency '{}' subdirectory '{}' does not exist", alias, subdir)
+            return Option.[String].None
+        }
+        if !os.is_dir_lstat(cur_s) {
+            err_code = String.from_str("E_PKG_GIT_SUBDIR")
+            err_msg = String.fmt("git dependency '{}' subdirectory '{}' is not a directory", alias, subdir)
+            return Option.[String].None
+        }
+        if sep >= n {
+            break
+        }
+        pos = sep + 1usize
+    }
+
+    let target_s = String.as_str(cur)
+    if !manifest.path_is_strictly_inside(target_s, repo_root) {
+        err_code = String.from_str("E_PKG_GIT_UNSAFE")
+        err_msg = String.fmt("git dependency '{}' subdirectory '{}' escapes repository root", alias, subdir)
+        return Option.[String].None
+    }
+    if contains_symlink_rec(target_s, 0usize) {
+        err_code = String.from_str("E_PKG_GIT_UNSAFE")
+        err_msg = String.fmt("git dependency '{}' subdirectory '{}' contains forbidden symbolic links", alias, subdir)
+        return Option.[String].None
+    }
+
+    let mf_path = fpath.join(target_s, "stria.toml")
+    let mf_s = String.as_str(mf_path)
+    if os.is_symlink(mf_s) {
+        err_code = String.from_str("E_PKG_GIT_UNSAFE")
+        err_msg = String.fmt("git dependency '{}' stria.toml is a symbolic link", alias)
+        return Option.[String].None
+    }
+    if (!os.file_exists(mf_s)) or os.is_dir_lstat(mf_s) {
+        err_code = String.from_str("E_PKG_GIT_SUBDIR")
+        err_msg = String.fmt("git dependency '{}' subdirectory '{}' is missing stria.toml", alias, subdir)
+        return Option.[String].None
+    }
+
+    match os.canonicalize_checked(target_s) {
+        .Some(c) => Option.[String].Some(move c),
+        .None => {
+            err_code = String.from_str("E_PKG_GIT_UNSAFE")
+            err_msg = String.fmt("failed to canonicalize subdirectory '{}' for git dependency '{}'", subdir, alias)
+            Option.[String].None
+        }
+    }
+}
+
+fn resolve_intra_repo_subdir(parent_subdir: Str, raw_path: Str) -> Option[String] needs Alloc {
+    let rn = Slice.len(raw_path)
+    if (rn == 0usize) or (raw_path[0usize] == '/') or (raw_path[0usize] == '\\') {
+        return Option.[String].None
+    }
+    if (rn >= 2usize) and (raw_path[1usize] == ':') {
+        return Option.[String].None
+    }
+    for i in 0usize..rn {
+        let c = raw_path[i]
+        if (c < 0x20u8) or (c == 0x7Fu8) or (c == '\\') {
+            return Option.[String].None
         }
     }
 
-    FetchResult.{
-        ok: true,
-        code: String.new(),
-        message: String.new(),
-        dir: os.canonicalize(String.as_str(final_dir)),
-        source: move source_str,
-        vendored: false,
-        cached: true,
+    var segs = Vec.[String].new()
+    let pn = Slice.len(parent_subdir)
+    if pn > 0usize {
+        var p: usize = 0usize
+        loop {
+            var sep = p
+            loop {
+                if (sep >= pn) or (parent_subdir[sep] == '/') {
+                    break
+                }
+                sep = sep + 1usize
+            }
+            let seg = Slice.sub(parent_subdir, p, sep)
+            if Slice.len(seg) > 0usize {
+                Vec.push(inout segs, String.from_str(seg))
+            }
+            if sep >= pn {
+                break
+            }
+            p = sep + 1usize
+        }
     }
+
+    var pos: usize = 0usize
+    loop {
+        var sep = pos
+        loop {
+            if (sep >= rn) or (raw_path[sep] == '/') {
+                break
+            }
+            sep = sep + 1usize
+        }
+        let seg = Slice.sub(raw_path, pos, sep)
+        if seg == ".." {
+            if Vec.len(segs) == 0usize {
+                return Option.[String].None
+            }
+            let _ = Vec.pop(inout segs)
+        } else if (Slice.len(seg) > 0usize) and (seg != ".") {
+            Vec.push(inout segs, String.from_str(seg))
+        }
+        if sep >= rn {
+            break
+        }
+        pos = sep + 1usize
+    }
+
+    var out = String.new()
+    for i in 0usize..Vec.len(segs) {
+        if i > 0usize {
+            String.push_str(inout out, "/")
+        }
+        String.push_str(inout out, String.as_str(segs[i]))
+    }
+    if (!String.is_empty(out)) and (!manifest.is_valid_git_subdir(String.as_str(out))) {
+        return Option.[String].None
+    }
+    Option.[String].Some(move out)
+}
+
+fn git_tree_has_symlinks(git_bin: Str, checkout_s: Str, rev: Str) -> bool needs Alloc {
+    var args = Vec.[String].new()
+    Vec.push(inout args, String.from_str("-C"))
+    Vec.push(inout args, String.from_str(checkout_s))
+    Vec.push(inout args, String.from_str("ls-tree"))
+    Vec.push(inout args, String.from_str("-r"))
+    Vec.push(inout args, String.from_str(rev))
+    let ls_cap = os.spawn_capture_strings(git_bin, args)
+    if (!ls_cap.ok) or (ls_cap.exit_code != 0) {
+        return true
+    }
+    let out = String.as_str(ls_cap.stdout)
+    let n = Slice.len(out)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        var nl = pos
+        loop {
+            if (nl >= n) or (out[nl] == '\n') {
+                break
+            }
+            nl = nl + 1usize
+        }
+        let line = Slice.sub(out, pos, nl)
+        if tstr.starts_with(line, "120000 ") {
+            return true
+        }
+        pos = if nl < n { nl + 1usize } else { n }
+    }
+    false
 }
 
 fn fetch_and_cache_git_dep_with_source(
     alias: Str,
     git_url: Str,
     rev: Str,
+    subdir: Str,
     expected_lock_source: Str,
     in existing_lock: Lockfile,
     has_existing_lock: bool,
     offline: bool,
 ) -> FetchResult needs Alloc {
     let source_str = String.fmt("git+{}#{}", git_url, rev)
-    let match_src = if Slice.len(expected_lock_source) > 0usize { expected_lock_source } else { String.as_str(source_str) }
+    let src_s = String.as_str(source_str)
+    let match_src = if Slice.len(expected_lock_source) > 0usize { expected_lock_source } else { src_s }
     if (!manifest.is_safe_git_url(git_url)) or (!manifest.is_valid_hex_string(rev, 40usize)) {
         let msg = String.fmt("invalid git dependency specification for '{}'", alias)
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_PKG_GIT"),
-            message: move msg,
-            dir: String.new(),
-            source: move source_str,
-            vendored: false,
-            cached: false,
-        }
+        return fetch_err("E_PKG_GIT", String.as_str(msg), src_s, subdir)
+    }
+    if (Slice.len(subdir) > 0usize) and (!manifest.is_valid_git_subdir(subdir)) {
+        let msg = String.fmt("invalid 'subdir' '{}' for git dependency '{}'", subdir, alias)
+        return fetch_err("E_PKG_GIT_UNSAFE", String.as_str(msg), src_s, subdir)
     }
 
-    if has_existing_lock {
+    // Reuse a single shared cached clone per `(git_url, rev)` across all `subdir` dependencies.
+    match find_cached_git_repo_dir(git_url, rev) {
+        .Some(repo_dir) => {
+            let repo_s = String.as_str(repo_dir)
+            if Slice.len(subdir) > 0usize {
+                var sub_code = String.new()
+                var sub_msg = String.new()
+                match resolve_git_subdir_safe(repo_s, subdir, alias, inout sub_code, inout sub_msg) {
+                    .Some(sub_dir) => {
+                        return fetch_ok(String.as_str(sub_dir), repo_s, src_s, subdir)
+                    }
+                    .None => {
+                        return fetch_err(String.as_str(sub_code), String.as_str(sub_msg), src_s, subdir)
+                    }
+                }
+            }
+            if contains_symlink_rec(repo_s, 0usize) {
+                return fetch_err("E_PKG_GIT_UNSAFE", "git checkout contains forbidden symbolic links", src_s, subdir)
+            }
+            return fetch_ok(repo_s, repo_s, src_s, subdir)
+        }
+        .None => {}
+    }
+
+    // Backward-compatible lookup for legacy `<cache>/pkg/<digest_hex>` clones without `subdir`.
+    if (Slice.len(subdir) == 0usize) and has_existing_lock {
         match find_locked_pkg(existing_lock, alias) {
             .Some(lidx) => {
-                if String.as_str(existing_lock.packages[lidx].source) == match_src {
+                if (String.as_str(existing_lock.packages[lidx].source) == match_src) and
+                    String.is_empty(existing_lock.packages[lidx].subdir) {
                     let ldig = String.as_str(existing_lock.packages[lidx].digest)
                     if is_valid_sha256_digest(ldig) {
                         let dhex = Slice.sub(ldig, 7usize, 71usize)
                         match find_cached_pkg_dir(dhex) {
                             .Some(cdir) => {
-                                let actual = compute_dependency_digest(String.as_str(cdir))
+                                let cs = String.as_str(cdir)
+                                if contains_symlink_rec(cs, 0usize) {
+                                    return fetch_err("E_PKG_GIT_UNSAFE", "git checkout contains forbidden symbolic links", src_s, "")
+                                }
+                                let actual = compute_dependency_digest(cs)
                                 if actual.ok and (String.as_str(actual.digest) == ldig) {
-                                    return FetchResult.{
-                                        ok: true,
-                                        code: String.new(),
-                                        message: String.new(),
-                                        dir: move cdir,
-                                        source: move source_str,
-                                        vendored: false,
-                                        cached: true,
-                                    }
+                                    return fetch_ok(cs, cs, src_s, "")
                                 }
                             }
                             .None => {}
@@ -1548,57 +1753,31 @@ fn fetch_and_cache_git_dep_with_source(
             "git dependency '{}' is not cached or vendored and cannot be fetched in '--offline' mode",
             alias,
         )
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_OFFLINE_MISSING"),
-            message: move msg,
-            dir: String.new(),
-            source: move source_str,
-            vendored: false,
-            cached: false,
-        }
+        return fetch_err("E_OFFLINE_MISSING", String.as_str(msg), src_s, subdir)
     }
 
     let git_bin = match os.resolve_in_path("git") {
         .Some(p) => move p,
         .None => {
-            return FetchResult.{
-                ok: false,
-                code: String.from_str("E_PKG_GIT"),
-                message: String.from_str("cannot find 'git' in PATH to fetch git dependency"),
-                dir: String.new(),
-                source: move source_str,
-                vendored: false,
-                cached: false,
-            }
+            return fetch_err("E_PKG_GIT", "cannot find 'git' in PATH to fetch git dependency", src_s, subdir)
         }
     }
     let cache_root = match resolve_pkg_cache_root() {
         .Some(r) => move r,
         .None => {
-            return FetchResult.{
-                ok: false,
-                code: String.from_str("E_PKG_CACHE"),
-                message: String.from_str("cannot determine package cache directory"),
-                dir: String.new(),
-                source: move source_str,
-                vendored: false,
-                cached: false,
-            }
+            return fetch_err("E_PKG_CACHE", "cannot determine package cache directory", src_s, subdir)
         }
     }
-    let stage_dir = match os.make_temp_dir_in(String.as_str(cache_root), ".stage_git") {
+    let git_cache_root = fpath.join(String.as_str(cache_root), "git")
+    let git_cache_s = String.as_str(git_cache_root)
+    if !os.mkdir_all(git_cache_s) {
+        return fetch_err("E_LOCK_IO", "failed to create git cache directory", src_s, subdir)
+    }
+
+    let stage_dir = match os.make_temp_dir_in(git_cache_s, ".stage_git") {
         .Some(d) => move d,
         .None => {
-            return FetchResult.{
-                ok: false,
-                code: String.from_str("E_LOCK_IO"),
-                message: String.from_str("failed to create git staging directory"),
-                dir: String.new(),
-                source: move source_str,
-                vendored: false,
-                cached: false,
-            }
+            return fetch_err("E_LOCK_IO", "failed to create git staging directory", src_s, subdir)
         }
     }
     let stage_s = String.as_str(stage_dir)
@@ -1619,15 +1798,7 @@ fn fetch_and_cache_git_dep_with_source(
     if (!clone_cap.ok) or (clone_cap.exit_code != 0) {
         let _ = os.remove_dir_all(stage_s)
         let msg = String.fmt("git clone failed for dependency '{}': {}", alias, tstr.trim(String.as_str(clone_cap.stderr)))
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_PKG_GIT"),
-            message: move msg,
-            dir: String.new(),
-            source: move source_str,
-            vendored: false,
-            cached: false,
-        }
+        return fetch_err("E_PKG_GIT", String.as_str(msg), src_s, subdir)
     }
 
     var co_args = Vec.[String].new()
@@ -1642,15 +1813,7 @@ fn fetch_and_cache_git_dep_with_source(
     if (!co_cap.ok) or (co_cap.exit_code != 0) {
         let _ = os.remove_dir_all(stage_s)
         let msg = String.fmt("git checkout '{}' failed for dependency '{}': {}", rev, alias, tstr.trim(String.as_str(co_cap.stderr)))
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_PKG_GIT"),
-            message: move msg,
-            dir: String.new(),
-            source: move source_str,
-            vendored: false,
-            cached: false,
-        }
+        return fetch_err("E_PKG_GIT", String.as_str(msg), src_s, subdir)
     }
 
     var rp_args = Vec.[String].new()
@@ -1663,95 +1826,87 @@ fn fetch_and_cache_git_dep_with_source(
     if (!rp_cap.ok) or (rp_cap.exit_code != 0) or (String.as_str(actual_head) != rev) {
         let _ = os.remove_dir_all(stage_s)
         let msg = String.fmt("git rev verification failed for dependency '{}' (expected '{}', got '{}')", alias, rev, String.as_str(actual_head))
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_PKG_GIT"),
-            message: move msg,
-            dir: String.new(),
-            source: move source_str,
-            vendored: false,
-            cached: false,
-        }
+        return fetch_err("E_PKG_GIT", String.as_str(msg), src_s, subdir)
+    }
+
+    if git_tree_has_symlinks(String.as_str(git_bin), checkout_s, rev) {
+        let _ = os.remove_dir_all(stage_s)
+        return fetch_err("E_PKG_GIT_UNSAFE", "git checkout contains forbidden symbolic links", src_s, subdir)
     }
 
     let git_meta = fpath.join(checkout_s, ".git")
     let git_meta_s = String.as_str(git_meta)
     if os.path_exists_lstat(git_meta_s) and (!os.remove_dir_all(git_meta_s)) {
         let _ = os.remove_dir_all(stage_s)
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_LOCK_IO"),
-            message: String.from_str("failed to remove .git metadata directory from git checkout"),
-            dir: String.new(),
-            source: move source_str,
-            vendored: false,
-            cached: false,
-        }
+        return fetch_err("E_LOCK_IO", "failed to remove .git metadata directory from git checkout", src_s, subdir)
     }
 
     if contains_symlink_rec(checkout_s, 0usize) {
         let _ = os.remove_dir_all(stage_s)
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_PKG_GIT_UNSAFE"),
-            message: String.from_str("git checkout contains forbidden symbolic links"),
-            dir: String.new(),
-            source: move source_str,
-            vendored: false,
-            cached: false,
+        return fetch_err("E_PKG_GIT_UNSAFE", "git checkout contains forbidden symbolic links", src_s, subdir)
+    }
+
+    if Slice.len(subdir) > 0usize {
+        var sub_code = String.new()
+        var sub_msg = String.new()
+        match resolve_git_subdir_safe(checkout_s, subdir, alias, inout sub_code, inout sub_msg) {
+            .Some(_) => {}
+            .None => {
+                let _ = os.remove_dir_all(stage_s)
+                return fetch_err(String.as_str(sub_code), String.as_str(sub_msg), src_s, subdir)
+            }
         }
     }
 
-    let dig_res = compute_dependency_digest(checkout_s)
-    if !dig_res.ok {
-        let _ = os.remove_dir_all(stage_s)
-        return FetchResult.{
-            ok: false,
-            code: String.from_str(String.as_str(dig_res.code)),
-            message: String.from_str(String.as_str(dig_res.message)),
-            dir: String.new(),
-            source: move source_str,
-            vendored: false,
-            cached: false,
-        }
-    }
-    let dig_hex = Slice.sub(String.as_str(dig_res.digest), 7usize, 71usize)
-    let final_dir = fpath.join(String.as_str(cache_root), dig_hex)
+    let repo_key = git_repo_cache_key(git_url, rev)
+    let final_repo = fpath.join(git_cache_s, String.as_str(repo_key))
+    let final_repo_s = String.as_str(final_repo)
     var commit_err = String.new()
-    let committed = commit_staging_dir_atomic(checkout_s, String.as_str(final_dir), inout commit_err)
+    let committed = commit_staging_dir_atomic(checkout_s, final_repo_s, inout commit_err)
     let _ = os.remove_dir_all(stage_s)
     if !committed {
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_LOCK_IO"),
-            message: move commit_err,
-            dir: String.new(),
-            source: move source_str,
-            vendored: false,
-            cached: false,
+        return fetch_err("E_LOCK_IO", String.as_str(commit_err), src_s, subdir)
+    }
+
+    if os.is_symlink(final_repo_s) or (!os.is_dir_lstat(final_repo_s)) {
+        return fetch_err("E_PKG_GIT_UNSAFE", "git cache directory is a symbolic link or invalid", src_s, subdir)
+    }
+    let canon_repo = match os.canonicalize_checked(final_repo_s) {
+        .Some(c) => move c,
+        .None => {
+            return fetch_err("E_PKG_GIT_UNSAFE", "failed to canonicalize cached git repository", src_s, subdir)
+        }
+    }
+    let canon_repo_s = String.as_str(canon_repo)
+    if Slice.len(subdir) > 0usize {
+        var sub_code = String.new()
+        var sub_msg = String.new()
+        match resolve_git_subdir_safe(canon_repo_s, subdir, alias, inout sub_code, inout sub_msg) {
+            .Some(sub_dir) => {
+                return fetch_ok(String.as_str(sub_dir), canon_repo_s, src_s, subdir)
+            }
+            .None => {
+                return fetch_err(String.as_str(sub_code), String.as_str(sub_msg), src_s, subdir)
+            }
         }
     }
 
-    FetchResult.{
-        ok: true,
-        code: String.new(),
-        message: String.new(),
-        dir: os.canonicalize(String.as_str(final_dir)),
-        source: move source_str,
-        vendored: false,
-        cached: true,
+    if contains_symlink_rec(canon_repo_s, 0usize) {
+        return fetch_err("E_PKG_GIT_UNSAFE", "git checkout contains forbidden symbolic links", src_s, subdir)
     }
+    fetch_ok(canon_repo_s, canon_repo_s, src_s, subdir)
 }
 
 fn fetch_and_cache_git_dep(
     alias: Str,
     git_url: Str,
     rev: Str,
+    subdir: Str,
     in existing_lock: Lockfile,
     has_existing_lock: bool,
     offline: bool,
 ) -> FetchResult needs Alloc {
-    fetch_and_cache_git_dep_with_source(alias, git_url, rev, "", existing_lock, has_existing_lock, offline)
+    fetch_and_cache_git_dep_with_source(alias, git_url, rev, subdir, "", existing_lock, has_existing_lock, offline)
 }
 
 fn find_registry_spec(in cur: manifest.Manifest, in lock_root: manifest.Manifest, reg_name: Str) -> Option[manifest.RegistrySpec] needs Alloc {
@@ -1949,6 +2104,33 @@ fn format_registry_source_prefix(reg_name: Str, pkg_name: Str, version: Str) -> 
     String.fmt("registry+{}:{}@{}+", reg_name, pkg_name, version)
 }
 
+pub fn extract_git_url_rev_from_source(src: Str) -> (bool, Str, Str) {
+    let n = Slice.len(src)
+    var gstart: usize = 0usize
+    if tstr.starts_with(src, "git+") {
+        gstart = 4usize
+    } else {
+        match tstr.find(src, "+git+") {
+            .Some(pos) => { gstart = pos + 5usize }
+            .None => { return (false, "", "") }
+        }
+    }
+    match tstr.rfind(src, "#") {
+        .Some(hpos) => {
+            if hpos <= gstart {
+                return (false, "", "")
+            }
+            let url = Slice.sub(src, gstart, hpos)
+            let rev = Slice.sub(src, hpos + 1usize, n)
+            if manifest.is_valid_hex_string(rev, 40usize) {
+                return (true, url, rev)
+            }
+            (false, "", "")
+        }
+        .None => (false, "", ""),
+    }
+}
+
 fn fetch_and_cache_registry_dep(
     alias: Str,
     reg_name: Str,
@@ -1962,44 +2144,59 @@ fn fetch_and_cache_registry_dep(
 ) -> FetchResult needs Alloc {
     let eff_pkg = if Slice.len(pkg_name) > 0usize { pkg_name } else { alias }
     let reg_prefix = format_registry_source_prefix(reg_name, eff_pkg, version)
+    let reg_pref_s = String.as_str(reg_prefix)
 
     if offline {
         if has_existing_lock {
             match find_locked_pkg(existing_lock, alias) {
                 .Some(lidx) => {
                     let lsrc = String.as_str(existing_lock.packages[lidx].source)
+                    let lsub = String.as_str(existing_lock.packages[lidx].subdir)
                     let ldig = String.as_str(existing_lock.packages[lidx].digest)
-                    if tstr.starts_with(lsrc, String.as_str(reg_prefix)) {
+                    if tstr.starts_with(lsrc, reg_pref_s) {
+                        let (is_git, gurl, grev) = extract_git_url_rev_from_source(lsrc)
+                        if is_git {
+                            match find_cached_git_repo_dir(gurl, grev) {
+                                .Some(rdir) => {
+                                    let rdir_s = String.as_str(rdir)
+                                    if Slice.len(lsub) > 0usize {
+                                        var sc = String.new()
+                                        var sm = String.new()
+                                        match resolve_git_subdir_safe(rdir_s, lsub, alias, inout sc, inout sm) {
+                                            .Some(sdir) => {
+                                                return fetch_ok(String.as_str(sdir), rdir_s, lsrc, lsub)
+                                            }
+                                            .None => {
+                                                return fetch_err(String.as_str(sc), String.as_str(sm), lsrc, lsub)
+                                            }
+                                        }
+                                    }
+                                    if contains_symlink_rec(rdir_s, 0usize) {
+                                        return fetch_err("E_PKG_GIT_UNSAFE", "git checkout contains forbidden symbolic links", lsrc, "")
+                                    }
+                                    return fetch_ok(rdir_s, rdir_s, lsrc, "")
+                                }
+                                .None => {}
+                            }
+                        }
                         match extract_archive_sha_from_source(lsrc) {
                             .Some(ahex) => match find_cached_pkg_dir(ahex) {
                                 .Some(cdir) => {
-                                    return FetchResult.{
-                                        ok: true,
-                                        code: String.new(),
-                                        message: String.new(),
-                                        dir: move cdir,
-                                        source: String.from_str(lsrc),
-                                        vendored: false,
-                                        cached: true,
-                                    }
+                                    return fetch_ok(String.as_str(cdir), "", lsrc, lsub)
                                 }
                                 .None => {}
                             },
                             .None => {}
                         }
-                        if is_valid_sha256_digest(ldig) {
+                        if (Slice.len(lsub) == 0usize) and is_valid_sha256_digest(ldig) {
                             let dhex = Slice.sub(ldig, 7usize, 71usize)
                             match find_cached_pkg_dir(dhex) {
                                 .Some(cdir) => {
-                                    return FetchResult.{
-                                        ok: true,
-                                        code: String.new(),
-                                        message: String.new(),
-                                        dir: move cdir,
-                                        source: String.from_str(lsrc),
-                                        vendored: false,
-                                        cached: true,
+                                    let cs = String.as_str(cdir)
+                                    if is_git and contains_symlink_rec(cs, 0usize) {
+                                        return fetch_err("E_PKG_GIT_UNSAFE", "git checkout contains forbidden symbolic links", lsrc, "")
                                     }
+                                    return fetch_ok(cs, "", lsrc, "")
                                 }
                                 .None => {}
                             }
@@ -2015,73 +2212,33 @@ fn fetch_and_cache_registry_dep(
             reg_name,
             version,
         )
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_OFFLINE_MISSING"),
-            message: move msg,
-            dir: String.new(),
-            source: move reg_prefix,
-            vendored: false,
-            cached: false,
-        }
+        return fetch_err("E_OFFLINE_MISSING", String.as_str(msg), reg_pref_s, "")
     }
 
     let reg = match find_registry_spec(cur_manifest, lock_root, reg_name) {
         .Some(r) => move r,
         .None => {
             let msg = String.fmt("unknown registry '{}' referenced by dependency '{}'", reg_name, alias)
-            return FetchResult.{
-                ok: false,
-                code: String.from_str("E_PKG_REGISTRY"),
-                message: move msg,
-                dir: String.new(),
-                source: move reg_prefix,
-                vendored: false,
-                cached: false,
-            }
+            return fetch_err("E_PKG_REGISTRY", String.as_str(msg), reg_pref_s, "")
         }
     }
 
     if !manifest.is_valid_package_name(eff_pkg) {
         let msg = String.fmt("invalid registry package name '{}' for dependency '{}'", eff_pkg, alias)
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_PKG_REGISTRY"),
-            message: move msg,
-            dir: String.new(),
-            source: move reg_prefix,
-            vendored: false,
-            cached: false,
-        }
+        return fetch_err("E_PKG_REGISTRY", String.as_str(msg), reg_pref_s, "")
     }
 
     var idx_dir = String.new()
     if reg.is_local_path {
         if !os.is_dir(String.as_str(reg.local_path)) {
             let msg = String.fmt("local registry index directory '{}' does not exist", String.as_str(reg.local_path))
-            return FetchResult.{
-                ok: false,
-                code: String.from_str("E_PKG_REGISTRY"),
-                message: move msg,
-                dir: String.new(),
-                source: move reg_prefix,
-                vendored: false,
-                cached: false,
-            }
+            return fetch_err("E_PKG_REGISTRY", String.as_str(msg), reg_pref_s, "")
         }
         idx_dir = os.canonicalize(String.as_str(reg.local_path))
     } else {
         var sync_err = String.new()
         if !sync_git_index_dir(String.as_str(reg.index_url), inout idx_dir, inout sync_err) {
-            return FetchResult.{
-                ok: false,
-                code: String.from_str("E_PKG_REGISTRY"),
-                message: move sync_err,
-                dir: String.new(),
-                source: move reg_prefix,
-                vendored: false,
-                cached: false,
-            }
+            return fetch_err("E_PKG_REGISTRY", String.as_str(sync_err), reg_pref_s, "")
         }
     }
 
@@ -2098,58 +2255,26 @@ fn fetch_and_cache_registry_dep(
     let entry_s = String.as_str(entry_file)
     if os.is_symlink(entry_s) or (!manifest.path_is_strictly_inside(entry_s, String.as_str(idx_dir))) {
         let msg = String.fmt("registry index entry '{}' for package '{}' is unsafe or escapes registry root", entry_s, eff_pkg)
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_PKG_REGISTRY_UNSAFE"),
-            message: move msg,
-            dir: String.new(),
-            source: move reg_prefix,
-            vendored: false,
-            cached: false,
-        }
+        return fetch_err("E_PKG_REGISTRY_UNSAFE", String.as_str(msg), reg_pref_s, "")
     }
     let idx_text = match os.read_file_string(entry_s) {
         .Some(t) => move t,
         .None => {
             let msg = String.fmt("package '{}' not found in registry '{}'", eff_pkg, reg_name)
-            return FetchResult.{
-                ok: false,
-                code: String.from_str("E_PKG_REGISTRY"),
-                message: move msg,
-                dir: String.new(),
-                source: move reg_prefix,
-                vendored: false,
-                cached: false,
-            }
+            return fetch_err("E_PKG_REGISTRY", String.as_str(msg), reg_pref_s, "")
         }
     }
 
     let idx_doc = toml.TomlDoc.parse(String.as_str(idx_text)) catch |_| {
         let msg = String.fmt("invalid TOML in registry index file '{}'", entry_s)
-        return FetchResult.{
-            ok: false,
-            code: String.from_str("E_PKG_REGISTRY"),
-            message: move msg,
-            dir: String.new(),
-            source: move reg_prefix,
-            vendored: false,
-            cached: false,
-        }
+        return fetch_err("E_PKG_REGISTRY", String.as_str(msg), reg_pref_s, "")
     }
 
     let ver_tbl = match lookup_index_version_table(idx_doc, version) {
         .Some(tid) => tid,
         .None => {
             let msg = String.fmt("version '{}' of package '{}' not found in registry '{}'", version, eff_pkg, reg_name)
-            return FetchResult.{
-                ok: false,
-                code: String.from_str("E_PKG_REGISTRY"),
-                message: move msg,
-                dir: String.new(),
-                source: move reg_prefix,
-                vendored: false,
-                cached: false,
-            }
+            return fetch_err("E_PKG_REGISTRY", String.as_str(msg), reg_pref_s, "")
         }
     }
 
@@ -2157,15 +2282,7 @@ fn fetch_and_cache_registry_dep(
     let allow_file_urls = reg.is_local_path or tstr.starts_with(String.as_str(reg.index_url), "file://")
     match toml.TomlDoc.get_key(idx_doc, ver_tbl, "path") {
         .Some(_) => {
-            return FetchResult.{
-                ok: false,
-                code: String.from_str("E_PKG_REGISTRY_UNSAFE"),
-                message: String.from_str("registry index entry cannot specify a local 'path'"),
-                dir: String.new(),
-                source: move reg_prefix,
-                vendored: false,
-                cached: false,
-            }
+            return fetch_err("E_PKG_REGISTRY_UNSAFE", "registry index entry cannot specify a local 'path'", reg_pref_s, "")
         }
         .None => {}
     }
@@ -2174,6 +2291,13 @@ fn fetch_and_cache_registry_dep(
     let git_opt = toml.TomlDoc.get_key(idx_doc, ver_tbl, "git")
     match url_opt {
         .Some(uid) => {
+            match toml.TomlDoc.get_key(idx_doc, ver_tbl, "subdir") {
+                .Some(_) => {
+                    let msg = String.fmt("registry entry '{}@{}' cannot specify 'subdir' on a 'url' archive", eff_pkg, version)
+                    return fetch_err("E_PKG_REGISTRY", String.as_str(msg), reg_pref_s, "")
+                }
+                .None => {}
+            }
             let u = toml.TomlDoc.as_str(idx_doc, uid) ?? ""
             let sha = match toml.TomlDoc.get_key(idx_doc, ver_tbl, "sha256") {
                 .Some(sid) => toml.TomlDoc.as_str(idx_doc, sid) ?? "",
@@ -2181,32 +2305,16 @@ fn fetch_and_cache_registry_dep(
             }
             if !is_allowed_registry_target_url(allow_file_urls, u) {
                 let msg = String.fmt("remote registry '{}' entry '{}@{}' cannot reference local 'file://' archive URL", reg_name, eff_pkg, version)
-                return FetchResult.{
-                    ok: false,
-                    code: String.from_str("E_PKG_REGISTRY_UNSAFE"),
-                    message: move msg,
-                    dir: String.new(),
-                    source: move reg_prefix,
-                    vendored: false,
-                    cached: false,
-                }
+                return fetch_err("E_PKG_REGISTRY_UNSAFE", String.as_str(msg), reg_pref_s, "")
             }
             if (!manifest.is_safe_archive_url(u)) or (!manifest.is_valid_hex_string(sha, 64usize)) {
                 let msg = String.fmt("registry entry '{}@{}' has invalid or unpinned url/sha256", eff_pkg, version)
-                return FetchResult.{
-                    ok: false,
-                    code: String.from_str("E_PKG_REGISTRY"),
-                    message: move msg,
-                    dir: String.new(),
-                    source: move reg_prefix,
-                    vendored: false,
-                    cached: false,
-                }
+                return fetch_err("E_PKG_REGISTRY", String.as_str(msg), reg_pref_s, "")
             }
             let sha_low = manifest.to_lower_ascii(sha)
             var res = fetch_and_cache_url_dep(alias, u, String.as_str(sha_low), false)
             if res.ok {
-                res.source = String.fmt("{}{}", String.as_str(reg_prefix), String.as_str(res.source))
+                res.source = String.fmt("{}{}", reg_pref_s, String.as_str(res.source))
             }
             return move res
         }
@@ -2220,36 +2328,40 @@ fn fetch_and_cache_registry_dep(
                 .Some(rid) => toml.TomlDoc.as_str(idx_doc, rid) ?? "",
                 .None => "",
             }
+            var reg_subdir = ""
+            match toml.TomlDoc.get_key(idx_doc, ver_tbl, "subdir") {
+                .Some(sdid) => {
+                    match toml.TomlDoc.as_str(idx_doc, sdid) {
+                        .Some(sds) => {
+                            if !manifest.is_valid_git_subdir(sds) {
+                                let msg = String.fmt("registry entry '{}@{}' has invalid 'subdir'", eff_pkg, version)
+                                return fetch_err("E_PKG_REGISTRY_UNSAFE", String.as_str(msg), reg_pref_s, "")
+                            }
+                            reg_subdir = sds
+                        }
+                        .None => {
+                            let msg = String.fmt("registry entry '{}@{}' has invalid 'subdir'", eff_pkg, version)
+                            return fetch_err("E_PKG_REGISTRY", String.as_str(msg), reg_pref_s, "")
+                        }
+                    }
+                }
+                .None => {}
+            }
             if !is_allowed_registry_target_url(allow_file_urls, g) {
                 let msg = String.fmt("remote registry '{}' entry '{}@{}' cannot reference local 'file://' git URL", reg_name, eff_pkg, version)
-                return FetchResult.{
-                    ok: false,
-                    code: String.from_str("E_PKG_REGISTRY_UNSAFE"),
-                    message: move msg,
-                    dir: String.new(),
-                    source: move reg_prefix,
-                    vendored: false,
-                    cached: false,
-                }
+                return fetch_err("E_PKG_REGISTRY_UNSAFE", String.as_str(msg), reg_pref_s, "")
             }
             if (!manifest.is_safe_git_url(g)) or (!manifest.is_valid_hex_string(r, 40usize)) {
                 let msg = String.fmt("registry entry '{}@{}' has invalid or unpinned git/rev", eff_pkg, version)
-                return FetchResult.{
-                    ok: false,
-                    code: String.from_str("E_PKG_REGISTRY"),
-                    message: move msg,
-                    dir: String.new(),
-                    source: move reg_prefix,
-                    vendored: false,
-                    cached: false,
-                }
+                return fetch_err("E_PKG_REGISTRY", String.as_str(msg), reg_pref_s, "")
             }
             let rev_low = manifest.to_lower_ascii(r)
-            let expected_full_src = String.fmt("{}git+{}#{}", String.as_str(reg_prefix), g, String.as_str(rev_low))
+            let expected_full_src = String.fmt("{}git+{}#{}", reg_pref_s, g, String.as_str(rev_low))
             var res = fetch_and_cache_git_dep_with_source(
                 alias,
                 g,
                 String.as_str(rev_low),
+                reg_subdir,
                 String.as_str(expected_full_src),
                 existing_lock,
                 has_existing_lock,
@@ -2264,15 +2376,7 @@ fn fetch_and_cache_registry_dep(
     }
 
     let msg = String.fmt("registry entry '{}@{}' must specify pinned 'url'+'sha256' or 'git'+'rev'", eff_pkg, version)
-    FetchResult.{
-        ok: false,
-        code: String.from_str("E_PKG_REGISTRY"),
-        message: move msg,
-        dir: String.new(),
-        source: move reg_prefix,
-        vendored: false,
-        cached: false,
-    }
+    fetch_err("E_PKG_REGISTRY", String.as_str(msg), reg_pref_s, "")
 }
 
 fn vec_has_str(in xs: Vec[String], needle: Str) -> bool {
@@ -2301,14 +2405,63 @@ fn sort_resolved_deps(in xs: Vec[ResolvedDep]) -> Vec[usize] needs Alloc {
             nc
         } else {
             let sc = String.cmp(in xs[a].source, in xs[b].source)
-            if sc != 0 { sc } else { usize.cmp(a, b) }
+            if sc != 0 {
+                sc
+            } else {
+                let subc = String.cmp(in xs[a].subdir, in xs[b].subdir)
+                if subc != 0 { subc } else { usize.cmp(a, b) }
+            }
         }
     })
     move order
 }
 
+fn validate_git_repo_root_safe(
+    repo_root: Str,
+    alias: Str,
+    inout err_code: String,
+    inout err_msg: String,
+) -> Option[String] needs Alloc {
+    if os.is_symlink(repo_root) {
+        err_code = String.from_str("E_PKG_GIT_UNSAFE")
+        err_msg = String.fmt("git dependency '{}' repository root is a symbolic link", alias)
+        return Option.[String].None
+    }
+    if !os.is_dir_lstat(repo_root) {
+        err_code = String.from_str("E_LOCK_DEP_MISSING")
+        err_msg = String.fmt("git repository cache directory does not exist for dependency '{}'", alias)
+        return Option.[String].None
+    }
+    let mf_p = fpath.join(repo_root, "stria.toml")
+    let mf_s = String.as_str(mf_p)
+    if os.is_symlink(mf_s) {
+        err_code = String.from_str("E_PKG_GIT_UNSAFE")
+        err_msg = String.fmt("git dependency '{}' stria.toml is a symbolic link", alias)
+        return Option.[String].None
+    }
+    if (!os.file_exists(mf_s)) or os.is_dir_lstat(mf_s) {
+        err_code = String.from_str("E_PKG_GIT_SUBDIR")
+        err_msg = String.fmt("git dependency '{}' repository root is missing stria.toml", alias)
+        return Option.[String].None
+    }
+    if contains_symlink_rec(repo_root, 0usize) {
+        err_code = String.from_str("E_PKG_GIT_UNSAFE")
+        err_msg = String.fmt("git dependency '{}' repository contains forbidden symbolic links", alias)
+        return Option.[String].None
+    }
+    match os.canonicalize_checked(repo_root) {
+        .Some(c) => Option.[String].Some(move c),
+        .None => {
+            err_code = String.from_str("E_PKG_GIT_UNSAFE")
+            err_msg = String.fmt("failed to canonicalize git repository root for dependency '{}'", alias)
+            Option.[String].None
+        }
+    }
+}
+
 fn visit_manifest_deps(
     in cur_manifest: manifest.Manifest,
+    in git_ctx: GitRepoContext,
     in lock_root: manifest.Manifest,
     in overrides: Vec[DepOverride],
     in existing_lock: Lockfile,
@@ -2332,10 +2485,13 @@ fn visit_manifest_deps(
 
         var dep_dir = String.new()
         var dep_source = String.new()
+        var dep_subdir = String.new()
+        var resolved_kind = kind
         var is_overridden = false
         var is_vendored = false
         var is_cached = false
         var reg_prefix_match = false
+        var child_git_ctx = empty_git_ctx()
 
         match find_override(overrides, alias) {
             .Some(oidx) => {
@@ -2344,7 +2500,92 @@ fn visit_manifest_deps(
                 is_overridden = true
             }
             .None => {
-                if kind == manifest.DEP_PATH {
+                if (kind == manifest.DEP_PATH) and git_ctx.active {
+                    let raw_p = String.as_str(cur_manifest.deps[di].raw_path)
+                    let rel_sub = match resolve_intra_repo_subdir(String.as_str(git_ctx.subdir), raw_p) {
+                        .Some(s) => move s,
+                        .None => {
+                            err_code = String.from_str("E_PKG_GIT_UNSAFE")
+                            err_msg = String.fmt(
+                                "dependency '{}' path '{}' escapes cloned git repository root",
+                                alias,
+                                raw_p,
+                            )
+                            return false
+                        }
+                    }
+                    let rel_sub_s = String.as_str(rel_sub)
+                    dep_subdir = String.from_str(rel_sub_s)
+                    dep_source = String.fmt(
+                        "git+{}#{}",
+                        String.as_str(git_ctx.git_url),
+                        String.as_str(git_ctx.rev),
+                    )
+                    resolved_kind = manifest.DEP_GIT
+                    child_git_ctx = GitRepoContext.{
+                        active: true,
+                        vendored: git_ctx.vendored,
+                        git_url: String.from_str(String.as_str(git_ctx.git_url)),
+                        rev: String.from_str(String.as_str(git_ctx.rev)),
+                        subdir: String.from_str(rel_sub_s),
+                        repo_root: String.from_str(String.as_str(git_ctx.repo_root)),
+                    }
+                    if git_ctx.vendored {
+                        match find_vendored_dep_dir(lock_root, alias) {
+                            .Some(vdir) => {
+                                dep_dir = move vdir
+                                is_vendored = true
+                            }
+                            .None => {
+                                if String.is_empty(git_ctx.subdir) and (Slice.len(rel_sub_s) > 0usize) {
+                                    var sc = String.new()
+                                    var sm = String.new()
+                                    match resolve_git_subdir_safe(String.as_str(cur_manifest.root_dir), rel_sub_s, alias, inout sc, inout sm) {
+                                        .Some(sdir) => {
+                                            dep_dir = move sdir
+                                            is_vendored = true
+                                        }
+                                        .None => {
+                                            if String.as_str(sc) == "E_PKG_GIT_UNSAFE" {
+                                                err_code = move sc
+                                                err_msg = move sm
+                                                return false
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if Slice.len(rel_sub_s) == 0usize {
+                        var sc = String.new()
+                        var sm = String.new()
+                        match validate_git_repo_root_safe(String.as_str(git_ctx.repo_root), alias, inout sc, inout sm) {
+                            .Some(rdir) => {
+                                dep_dir = move rdir
+                                is_cached = true
+                            }
+                            .None => {
+                                err_code = move sc
+                                err_msg = move sm
+                                return false
+                            }
+                        }
+                    } else {
+                        var sc = String.new()
+                        var sm = String.new()
+                        match resolve_git_subdir_safe(String.as_str(git_ctx.repo_root), rel_sub_s, alias, inout sc, inout sm) {
+                            .Some(sdir) => {
+                                dep_dir = move sdir
+                                is_cached = true
+                            }
+                            .None => {
+                                err_code = move sc
+                                err_msg = move sm
+                                return false
+                            }
+                        }
+                    }
+                } else if kind == manifest.DEP_PATH {
                     dep_dir = os.canonicalize(String.as_str(cur_manifest.deps[di].path))
                     dep_source = format_source_spec(lock_root_s, String.as_str(dep_dir))
                     if !os.is_dir(String.as_str(dep_dir)) {
@@ -2367,6 +2608,15 @@ fn visit_manifest_deps(
                                     String.as_str(cur_manifest.deps[di].git_url),
                                     String.as_str(cur_manifest.deps[di].rev),
                                 )
+                                dep_subdir = String.from_str(String.as_str(cur_manifest.deps[di].subdir))
+                                child_git_ctx = GitRepoContext.{
+                                    active: true,
+                                    vendored: true,
+                                    git_url: String.from_str(String.as_str(cur_manifest.deps[di].git_url)),
+                                    rev: String.from_str(String.as_str(cur_manifest.deps[di].rev)),
+                                    subdir: String.from_str(String.as_str(cur_manifest.deps[di].subdir)),
+                                    repo_root: String.new(),
+                                }
                             } else if kind == manifest.DEP_URL {
                                 dep_source = String.fmt(
                                     "url+{}#sha256:{}",
@@ -2392,7 +2642,19 @@ fn visit_manifest_deps(
                                             let lsrc = String.as_str(existing_lock.packages[lidx].source)
                                             if tstr.starts_with(lsrc, String.as_str(pref)) {
                                                 dep_source = String.from_str(lsrc)
+                                                dep_subdir = String.from_str(String.as_str(existing_lock.packages[lidx].subdir))
                                                 reg_prefix_match = false
+                                                let (is_g, gu, gr) = extract_git_url_rev_from_source(lsrc)
+                                                if is_g {
+                                                    child_git_ctx = GitRepoContext.{
+                                                        active: true,
+                                                        vendored: true,
+                                                        git_url: String.from_str(gu),
+                                                        rev: String.from_str(gr),
+                                                        subdir: String.from_str(String.as_str(dep_subdir)),
+                                                        repo_root: String.new(),
+                                                    }
+                                                }
                                             }
                                         }
                                         .None => {}
@@ -2414,6 +2676,7 @@ fn visit_manifest_deps(
                                     alias,
                                     String.as_str(cur_manifest.deps[di].git_url),
                                     String.as_str(cur_manifest.deps[di].rev),
+                                    String.as_str(cur_manifest.deps[di].subdir),
                                     existing_lock,
                                     has_existing_lock,
                                     eff_offline,
@@ -2438,8 +2701,22 @@ fn visit_manifest_deps(
                             }
                             dep_dir = String.from_str(String.as_str(fres.dir))
                             dep_source = String.from_str(String.as_str(fres.source))
+                            dep_subdir = String.from_str(String.as_str(fres.subdir))
                             is_vendored = fres.vendored
                             is_cached = fres.cached
+                            if !String.is_empty(fres.repo_root) {
+                                let (is_g, gu, gr) = extract_git_url_rev_from_source(String.as_str(fres.source))
+                                if is_g {
+                                    child_git_ctx = GitRepoContext.{
+                                        active: true,
+                                        vendored: false,
+                                        git_url: String.from_str(gu),
+                                        rev: String.from_str(gr),
+                                        subdir: String.from_str(String.as_str(fres.subdir)),
+                                        repo_root: String.from_str(String.as_str(fres.repo_root)),
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2457,13 +2734,26 @@ fn visit_manifest_deps(
             .Some(eidx) => {
                 let prev_dir = String.as_str(collected[eidx].dir)
                 let prev_src = String.as_str(collected[eidx].source)
-                if (prev_dir != dep_dir_s) or (prev_src != String.as_str(dep_source)) {
+                let prev_sub = String.as_str(collected[eidx].subdir)
+                let cur_src = String.as_str(dep_source)
+                let cur_sub = String.as_str(dep_subdir)
+                if (prev_dir != dep_dir_s) or (prev_src != cur_src) or (prev_sub != cur_sub) {
+                    let prev_disp = if Slice.len(prev_sub) > 0usize {
+                        String.fmt("{}:{}", prev_src, prev_sub)
+                    } else {
+                        String.from_str(prev_src)
+                    }
+                    let cur_disp = if Slice.len(cur_sub) > 0usize {
+                        String.fmt("{}:{}", cur_src, cur_sub)
+                    } else {
+                        String.from_str(cur_src)
+                    }
                     err_code = String.from_str("E_LOCK_CONFLICT")
                     err_msg = String.fmt(
                         "conflicting specifications for dependency '{}': '{}' vs '{}'",
                         alias,
-                        prev_src,
-                        String.as_str(dep_source),
+                        String.as_str(prev_disp),
+                        String.as_str(cur_disp),
                     )
                     return false
                 }
@@ -2479,7 +2769,8 @@ fn visit_manifest_deps(
                 name: String.from_str(alias),
                 dir: move dep_dir_copy,
                 source: move dep_source,
-                kind: kind,
+                subdir: move dep_subdir,
+                kind: resolved_kind,
                 overridden: is_overridden,
                 vendored: is_vendored,
                 cached: is_cached,
@@ -2503,6 +2794,7 @@ fn visit_manifest_deps(
             }
             if !visit_manifest_deps(
                 dep_m,
+                child_git_ctx,
                 lock_root,
                 overrides,
                 existing_lock,
@@ -2574,9 +2866,11 @@ pub fn collect_dependencies(
     var visited_dirs = Vec.[String].new()
     Vec.push(inout visited_dirs, os.canonicalize(String.as_str(lock_root.root_dir)))
     var collected = Vec.[ResolvedDep].new()
+    let root_git_ctx = empty_git_ctx()
 
     if !visit_manifest_deps(
         lock_root,
+        root_git_ctx,
         lock_root,
         overrides,
         existing_lock,
@@ -2637,6 +2931,7 @@ pub fn collect_dependencies(
             }
             if !visit_manifest_deps(
                 mem_m,
+                root_git_ctx,
                 lock_root,
                 overrides,
                 existing_lock,
@@ -2670,6 +2965,7 @@ pub fn collect_dependencies(
                 name: String.from_str(String.as_str(collected[idx].name)),
                 dir: String.from_str(String.as_str(collected[idx].dir)),
                 source: String.from_str(String.as_str(collected[idx].source)),
+                subdir: String.from_str(String.as_str(collected[idx].subdir)),
                 kind: collected[idx].kind,
                 overridden: collected[idx].overridden,
                 vendored: collected[idx].vendored,
@@ -2717,6 +3013,7 @@ pub fn build_lockfile(in m: manifest.Manifest, offline: bool) -> LockParseResult
             LockPackage.{
                 name: String.from_str(String.as_str(col.deps[i].name)),
                 source: String.from_str(String.as_str(col.deps[i].source)),
+                subdir: String.from_str(String.as_str(col.deps[i].subdir)),
                 digest: String.from_str(String.as_str(dig.digest)),
             },
         )
@@ -2762,18 +3059,22 @@ pub fn verify_lockfile_offline(in m: manifest.Manifest, in overrides: Vec[DepOve
         }
         let expected_src = String.as_str(loaded.lock.packages[lidx].source)
         let actual_src = String.as_str(col.deps[i].source)
+        let expected_sub = String.as_str(loaded.lock.packages[lidx].subdir)
+        let actual_sub = String.as_str(col.deps[i].subdir)
         let src_ok = if col.deps[i].registry_prefix_match {
             tstr.starts_with(expected_src, actual_src)
         } else {
             expected_src == actual_src
         }
-        if !src_ok {
+        if (!src_ok) or (expected_sub != actual_sub) {
             let msg = String.fmt(
-                "dependency '{}' source mismatch against '{}' (expected '{}', got '{}')",
+                "dependency '{}' source mismatch against '{}' (expected '{}' subdir '{}', got '{}' subdir '{}')",
                 dname,
                 lock_path_s,
                 expected_src,
+                expected_sub,
                 actual_src,
+                actual_sub,
             )
             return err_result("E_LOCK_SOURCE_MISMATCH", String.as_str(msg))
         }
@@ -2845,12 +3146,79 @@ fn resolve_manifest_deps_inner(
         let alias = String.as_str(alias_owned)
         let kind = m.deps[di].kind
         var resolved_dir = String.new()
+        var p_from_git = false
+        var p_git_vendored = false
+        var p_git_repo_root = String.new()
+        var p_git_url = String.new()
+        var p_git_rev = String.new()
+        var p_git_subdir = String.new()
         match find_override(overrides, alias) {
             .Some(oidx) => {
                 resolved_dir = os.canonicalize(String.as_str(overrides[oidx].path))
             }
             .None => {
-                if kind == manifest.DEP_PATH {
+                if (kind == manifest.DEP_PATH) and m.from_git_repo {
+                    let raw_p = String.as_str(m.deps[di].raw_path)
+                    let rel_sub = match resolve_intra_repo_subdir(String.as_str(m.git_subdir), raw_p) {
+                        .Some(s) => move s,
+                        .None => {
+                            let msg = String.fmt(
+                                "dependency '{}' path '{}' escapes cloned git repository root",
+                                alias,
+                                raw_p,
+                            )
+                            diag.error(inout diags, "E_PKG_GIT_UNSAFE", source.span_invalid(), String.as_str(msg))
+                            return false
+                        }
+                    }
+                    let rel_sub_s = String.as_str(rel_sub)
+                    p_from_git = true
+                    p_git_vendored = m.git_vendored
+                    p_git_repo_root = String.from_str(String.as_str(m.git_repo_root))
+                    p_git_url = String.from_str(String.as_str(m.git_url))
+                    p_git_rev = String.from_str(String.as_str(m.git_rev))
+                    p_git_subdir = String.from_str(rel_sub_s)
+                    if m.git_vendored {
+                        match find_vendored_dep_dir(lock_root, alias) {
+                            .Some(vdir) => { resolved_dir = move vdir }
+                            .None => {
+                                if String.is_empty(m.git_subdir) and (Slice.len(rel_sub_s) > 0usize) {
+                                    var sc = String.new()
+                                    var sm = String.new()
+                                    match resolve_git_subdir_safe(String.as_str(m.root_dir), rel_sub_s, alias, inout sc, inout sm) {
+                                        .Some(sdir) => { resolved_dir = move sdir }
+                                        .None => {
+                                            if String.as_str(sc) == "E_PKG_GIT_UNSAFE" {
+                                                diag.error(inout diags, String.as_str(sc), source.span_invalid(), String.as_str(sm))
+                                                return false
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if Slice.len(rel_sub_s) == 0usize {
+                        var sc = String.new()
+                        var sm = String.new()
+                        match validate_git_repo_root_safe(String.as_str(m.git_repo_root), alias, inout sc, inout sm) {
+                            .Some(rdir) => { resolved_dir = move rdir }
+                            .None => {
+                                diag.error(inout diags, String.as_str(sc), source.span_invalid(), String.as_str(sm))
+                                return false
+                            }
+                        }
+                    } else {
+                        var sc = String.new()
+                        var sm = String.new()
+                        match resolve_git_subdir_safe(String.as_str(m.git_repo_root), rel_sub_s, alias, inout sc, inout sm) {
+                            .Some(sdir) => { resolved_dir = move sdir }
+                            .None => {
+                                diag.error(inout diags, String.as_str(sc), source.span_invalid(), String.as_str(sm))
+                                return false
+                            }
+                        }
+                    }
+                } else if kind == manifest.DEP_PATH {
                     resolved_dir = os.canonicalize(String.as_str(m.deps[di].path))
                     if !os.is_dir(String.as_str(resolved_dir)) {
                         match find_vendored_dep_dir(lock_root, alias) {
@@ -2862,6 +3230,40 @@ fn resolve_manifest_deps_inner(
                     match find_vendored_dep_dir(lock_root, alias) {
                         .Some(vdir) => {
                             resolved_dir = move vdir
+                            if kind == manifest.DEP_GIT {
+                                p_from_git = true
+                                p_git_vendored = true
+                                p_git_url = String.from_str(String.as_str(m.deps[di].git_url))
+                                p_git_rev = String.from_str(String.as_str(m.deps[di].rev))
+                                p_git_subdir = String.from_str(String.as_str(m.deps[di].subdir))
+                            } else if (kind == manifest.DEP_REGISTRY) and loaded.ok {
+                                let pkg_n = if !String.is_empty(m.deps[di].package_name) {
+                                    String.as_str(m.deps[di].package_name)
+                                } else {
+                                    alias
+                                }
+                                let pref = format_registry_source_prefix(
+                                    String.as_str(m.deps[di].registry),
+                                    pkg_n,
+                                    String.as_str(m.deps[di].version),
+                                )
+                                match find_locked_pkg(loaded.lock, alias) {
+                                    .Some(lidx) => {
+                                        let lsrc = String.as_str(loaded.lock.packages[lidx].source)
+                                        if tstr.starts_with(lsrc, String.as_str(pref)) {
+                                            let (is_g, gu, gr) = extract_git_url_rev_from_source(lsrc)
+                                            if is_g {
+                                                p_from_git = true
+                                                p_git_vendored = true
+                                                p_git_url = String.from_str(gu)
+                                                p_git_rev = String.from_str(gr)
+                                                p_git_subdir = String.from_str(String.as_str(loaded.lock.packages[lidx].subdir))
+                                            }
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
                         }
                         .None => {
                             let fres = if kind == manifest.DEP_URL {
@@ -2876,6 +3278,7 @@ fn resolve_manifest_deps_inner(
                                     alias,
                                     String.as_str(m.deps[di].git_url),
                                     String.as_str(m.deps[di].rev),
+                                    String.as_str(m.deps[di].subdir),
                                     loaded.lock,
                                     loaded.ok,
                                     offline,
@@ -2903,12 +3306,37 @@ fn resolve_manifest_deps_inner(
                                 return false
                             }
                             resolved_dir = String.from_str(String.as_str(fres.dir))
+                            if !String.is_empty(fres.repo_root) {
+                                let (is_g, gu, gr) = extract_git_url_rev_from_source(String.as_str(fres.source))
+                                if is_g {
+                                    p_from_git = true
+                                    p_git_vendored = false
+                                    p_git_repo_root = String.from_str(String.as_str(fres.repo_root))
+                                    p_git_url = String.from_str(gu)
+                                    p_git_rev = String.from_str(gr)
+                                    p_git_subdir = String.from_str(String.as_str(fres.subdir))
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        Vec.push(inout m.path_deps, manifest.PathDep.{ alias: move alias_owned, path: move resolved_dir })
+        if !String.is_empty(resolved_dir) {
+            Vec.push(
+                inout m.path_deps,
+                manifest.PathDep.{
+                    alias: move alias_owned,
+                    path: move resolved_dir,
+                    git_repo_root: move p_git_repo_root,
+                    git_url: move p_git_url,
+                    git_rev: move p_git_rev,
+                    git_subdir: move p_git_subdir,
+                    from_git_repo: p_from_git,
+                    git_vendored: p_git_vendored,
+                },
+            )
+        }
     }
     true
 }
@@ -3074,6 +3502,7 @@ test "lockfile formatting parsing relative paths and tar path safety" {
         LockPackage.{
             name: String.from_str("zeta"),
             source: String.from_str("path:../zeta"),
+            subdir: String.new(),
             digest: String.from_str("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
         },
     )
@@ -3082,16 +3511,30 @@ test "lockfile formatting parsing relative paths and tar path safety" {
         LockPackage.{
             name: String.from_str("alpha"),
             source: String.from_str("path:../alpha"),
+            subdir: String.new(),
             digest: String.from_str("sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"),
         },
     )
+    Vec.push(
+        inout lock.packages,
+        LockPackage.{
+            name: String.from_str("wayland"),
+            source: String.from_str("git+https://example.invalid/stria-libs#0123456789abcdef0123456789abcdef01234567"),
+            subdir: String.from_str("stria-wayland"),
+            digest: String.from_str("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        },
+    )
     let formatted = format_lockfile(lock)
+    assert(tstr.contains(String.as_str(formatted), "subdir = \"stria-wayland\"\n"))
     let parsed = parse_lockfile(String.as_str(formatted), "stria.lock")
     assert(parsed.ok)
     assert(parsed.lock.version == 1u32)
-    assert(Vec.len(parsed.lock.packages) == 2usize)
+    assert(Vec.len(parsed.lock.packages) == 3usize)
     assert(String.as_str(parsed.lock.packages[0usize].name) == "alpha")
-    assert(String.as_str(parsed.lock.packages[1usize].name) == "zeta")
+    assert(String.is_empty(parsed.lock.packages[0usize].subdir))
+    assert(String.as_str(parsed.lock.packages[1usize].name) == "wayland")
+    assert(String.as_str(parsed.lock.packages[1usize].subdir) == "stria-wayland")
+    assert(String.as_str(parsed.lock.packages[2usize].name) == "zeta")
 
     let bad_dup = parse_lockfile(
         "version = 1\n[[package]]\nname = \"a\"\nsource = \"path:a\"\ndigest = \"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n[[package]]\nname = \"a\"\nsource = \"path:b\"\ndigest = \"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n",

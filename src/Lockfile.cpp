@@ -418,9 +418,250 @@ struct ResolvedDep
     std::string name;
     std::filesystem::path dir;
     std::string source;
+    std::string subdir;
     bool overridden = false;
     bool registryPrefixMatch = false;
 };
+
+struct GitRepoContext
+{
+    bool active = false;
+    bool vendored = false;
+    std::string gitUrl;
+    std::string rev;
+    std::string subdir;
+    std::filesystem::path repoRoot;
+};
+
+bool containsSymlinkRec(const std::filesystem::path& dir, int depth, bool skipGit = false)
+{
+    static constexpr int kMaxDepth = 64;
+    if (depth >= kMaxDepth) {
+        return true;
+    }
+    std::error_code ec;
+    std::filesystem::directory_iterator it(dir, ec);
+    if (ec) {
+        return true;
+    }
+    const std::filesystem::directory_iterator end;
+    for (; it != end; it.increment(ec)) {
+        if (ec) {
+            return true;
+        }
+        const auto& p = it->path();
+        std::error_code stEc;
+        const auto st = std::filesystem::symlink_status(p, stEc);
+        if (stEc || std::filesystem::is_symlink(st)) {
+            return true;
+        }
+        if (std::filesystem::is_directory(st)) {
+            if (skipGit && p.filename() == ".git") {
+                continue;
+            }
+            if (containsSymlinkRec(p, depth + 1, skipGit)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool pathIsStrictlyInsideCanonical(const std::filesystem::path& child, const std::filesystem::path& root)
+{
+    std::error_code rootEc;
+    const auto canonRoot = std::filesystem::canonical(root, rootEc);
+    if (rootEc) {
+        return false;
+    }
+    std::error_code childEc;
+    const auto canonChild = std::filesystem::canonical(child, childEc);
+    if (childEc) {
+        return false;
+    }
+    std::string rStr = canonRoot.generic_string();
+    std::string cStr = canonChild.generic_string();
+    while (rStr.size() > 1U && rStr.back() == '/') {
+        rStr.pop_back();
+    }
+    while (cStr.size() > 1U && cStr.back() == '/') {
+        cStr.pop_back();
+    }
+    if (cStr == rStr) {
+        return false;
+    }
+    if (rStr == "/") {
+        return cStr.size() > 1U && cStr.front() == '/';
+    }
+    return cStr.size() > rStr.size() + 1U && cStr.starts_with(rStr) && cStr[rStr.size()] == '/';
+}
+
+std::expected<std::filesystem::path, LockError> resolveGitSubdirSafe(const std::filesystem::path& repoRoot,
+                                                                     std::string_view subdir, std::string_view alias)
+{
+    if (!isValidGitSubdir(subdir)) {
+        return std::unexpected(LockError{"E_PKG_GIT_UNSAFE",
+                                         "invalid 'subdir' '" + std::string(subdir) + "' for git dependency '"
+                                             + std::string(alias) + "'"});
+    }
+    std::error_code rootEc;
+    const auto rootSt = std::filesystem::symlink_status(repoRoot, rootEc);
+    if (rootEc || std::filesystem::is_symlink(rootSt) || !std::filesystem::is_directory(rootSt)) {
+        return std::unexpected(
+            LockError{"E_LOCK_DEP_MISSING",
+                      "git repository cache directory does not exist for dependency '" + std::string(alias) + "'"});
+    }
+
+    std::filesystem::path cur = repoRoot;
+    size_t pos = 0;
+    while (pos <= subdir.size()) {
+        const size_t slash = subdir.find('/', pos);
+        const std::string_view seg =
+            (slash == std::string_view::npos) ? subdir.substr(pos) : subdir.substr(pos, slash - pos);
+        cur /= std::string(seg);
+        std::error_code stEc;
+        const auto st = std::filesystem::symlink_status(cur, stEc);
+        if (stEc) {
+            return std::unexpected(LockError{"E_PKG_GIT_SUBDIR",
+                                             "git dependency '" + std::string(alias) + "' subdirectory '"
+                                                 + std::string(subdir) + "' does not exist"});
+        }
+        if (std::filesystem::is_symlink(st)) {
+            return std::unexpected(LockError{"E_PKG_GIT_UNSAFE",
+                                             "git dependency '" + std::string(alias) + "' subdirectory '"
+                                                 + std::string(subdir) + "' traverses a symbolic link"});
+        }
+        if (!std::filesystem::is_directory(st)) {
+            return std::unexpected(LockError{"E_PKG_GIT_SUBDIR",
+                                             "git dependency '" + std::string(alias) + "' subdirectory '"
+                                                 + std::string(subdir) + "' is not a directory"});
+        }
+        if (slash == std::string_view::npos) {
+            break;
+        }
+        pos = slash + 1U;
+    }
+
+    if (!pathIsStrictlyInsideCanonical(cur, repoRoot)) {
+        return std::unexpected(LockError{"E_PKG_GIT_UNSAFE",
+                                         "git dependency '" + std::string(alias) + "' subdirectory '"
+                                             + std::string(subdir) + "' escapes repository root"});
+    }
+    if (containsSymlinkRec(cur, 0)) {
+        return std::unexpected(LockError{"E_PKG_GIT_UNSAFE",
+                                         "git dependency '" + std::string(alias) + "' subdirectory '"
+                                             + std::string(subdir) + "' contains forbidden symbolic links"});
+    }
+
+    const auto mfPath = cur / "stria.toml";
+    std::error_code mfEc;
+    const auto mfSt = std::filesystem::symlink_status(mfPath, mfEc);
+    if (mfEc) {
+        return std::unexpected(LockError{"E_PKG_GIT_SUBDIR",
+                                         "git dependency '" + std::string(alias) + "' subdirectory '"
+                                             + std::string(subdir) + "' is missing stria.toml"});
+    }
+    if (std::filesystem::is_symlink(mfSt)) {
+        return std::unexpected(
+            LockError{"E_PKG_GIT_UNSAFE", "git dependency '" + std::string(alias) + "' stria.toml is a symbolic link"});
+    }
+    if (!std::filesystem::is_regular_file(mfSt)) {
+        return std::unexpected(LockError{"E_PKG_GIT_SUBDIR",
+                                         "git dependency '" + std::string(alias) + "' subdirectory '"
+                                             + std::string(subdir) + "' is missing stria.toml"});
+    }
+
+    std::error_code canonEc;
+    const auto canonDir = std::filesystem::canonical(cur, canonEc);
+    if (canonEc) {
+        return std::unexpected(LockError{"E_PKG_GIT_UNSAFE",
+                                         "failed to canonicalize subdirectory '" + std::string(subdir)
+                                             + "' for git dependency '" + std::string(alias) + "'"});
+    }
+    return canonDir;
+}
+
+std::optional<std::string> resolveIntraRepoSubdir(std::string_view parentSubdir, std::string_view rawPath)
+{
+    if (rawPath.empty() || rawPath.front() == '/' || rawPath.front() == '\\') {
+        return std::nullopt;
+    }
+    if (rawPath.size() >= 2U && rawPath[1] == ':') {
+        return std::nullopt;
+    }
+    for (char c : rawPath) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20U || uc == 0x7FU || c == '\\') {
+            return std::nullopt;
+        }
+    }
+
+    std::vector<std::string> segs;
+    if (!parentSubdir.empty()) {
+        size_t p = 0;
+        while (p <= parentSubdir.size()) {
+            const size_t slash = parentSubdir.find('/', p);
+            const std::string_view seg =
+                (slash == std::string_view::npos) ? parentSubdir.substr(p) : parentSubdir.substr(p, slash - p);
+            if (!seg.empty()) {
+                segs.emplace_back(seg);
+            }
+            if (slash == std::string_view::npos) {
+                break;
+            }
+            p = slash + 1U;
+        }
+    }
+
+    size_t pos = 0;
+    while (pos <= rawPath.size()) {
+        const size_t slash = rawPath.find('/', pos);
+        const std::string_view seg =
+            (slash == std::string_view::npos) ? rawPath.substr(pos) : rawPath.substr(pos, slash - pos);
+        if (seg == "..") {
+            if (segs.empty()) {
+                return std::nullopt;
+            }
+            segs.pop_back();
+        } else if (!seg.empty() && seg != ".") {
+            segs.emplace_back(seg);
+        }
+        if (slash == std::string_view::npos) {
+            break;
+        }
+        pos = slash + 1U;
+    }
+
+    std::string joined;
+    for (size_t i = 0; i < segs.size(); ++i) {
+        if (i > 0U) {
+            joined.push_back('/');
+        }
+        joined.append(segs[i]);
+    }
+    if (!joined.empty() && !isValidGitSubdir(joined)) {
+        return std::nullopt;
+    }
+    return joined;
+}
+
+std::optional<std::filesystem::path> findCachedGitRepoDir(std::string_view gitUrl, std::string_view rev)
+{
+    if (!isSafeGitUrl(gitUrl) || !isValidHexString(rev, 40U)) {
+        return std::nullopt;
+    }
+    const auto cacheRoot = resolvePackageCacheRoot();
+    if (cacheRoot.empty()) {
+        return std::nullopt;
+    }
+    const auto cand = cacheRoot / "git" / gitRepoCacheKey(gitUrl, rev);
+    std::error_code ec;
+    const auto st = std::filesystem::symlink_status(cand, ec);
+    if (!ec && !std::filesystem::is_symlink(st) && std::filesystem::is_directory(st)) {
+        return canonicalOrSelf(cand);
+    }
+    return std::nullopt;
+}
 
 std::optional<std::filesystem::path> checkSafeVendoredCandidate(const std::filesystem::path& rootDir,
                                                                 const std::filesystem::path& baseDir,
@@ -507,10 +748,49 @@ std::optional<std::filesystem::path> findCachedPkgDirByHex(std::string_view shaH
     }
     std::error_code ec;
     const auto cand = cacheRoot / std::string(shaHex);
-    if (std::filesystem::is_directory(cand, ec) && !ec) {
+    const auto st = std::filesystem::symlink_status(cand, ec);
+    if (!ec && !std::filesystem::is_symlink(st) && std::filesystem::is_directory(st)) {
         return canonicalOrSelf(cand);
     }
     return std::nullopt;
+}
+
+std::expected<std::filesystem::path, LockError> validateGitRepoRootSafe(const std::filesystem::path& repoRoot,
+                                                                        std::string_view alias)
+{
+    std::error_code rootEc;
+    const auto rootSt = std::filesystem::symlink_status(repoRoot, rootEc);
+    if (rootEc) {
+        return std::unexpected(
+            LockError{"E_LOCK_DEP_MISSING",
+                      "git repository cache directory does not exist for dependency '" + std::string(alias) + "'"});
+    }
+    if (std::filesystem::is_symlink(rootSt)) {
+        return std::unexpected(LockError{
+            "E_PKG_GIT_UNSAFE", "git dependency '" + std::string(alias) + "' repository root is a symbolic link"});
+    }
+    if (!std::filesystem::is_directory(rootSt)) {
+        return std::unexpected(
+            LockError{"E_LOCK_DEP_MISSING",
+                      "git repository cache directory does not exist for dependency '" + std::string(alias) + "'"});
+    }
+    const auto mfPath = repoRoot / "stria.toml";
+    std::error_code mfEc;
+    const auto mfSt = std::filesystem::symlink_status(mfPath, mfEc);
+    if (!mfEc && std::filesystem::is_symlink(mfSt)) {
+        return std::unexpected(
+            LockError{"E_PKG_GIT_UNSAFE", "git dependency '" + std::string(alias) + "' stria.toml is a symbolic link"});
+    }
+    if (mfEc || !std::filesystem::is_regular_file(mfSt)) {
+        return std::unexpected(LockError{
+            "E_PKG_GIT_SUBDIR", "git dependency '" + std::string(alias) + "' repository root is missing stria.toml"});
+    }
+    if (containsSymlinkRec(repoRoot, 0)) {
+        return std::unexpected(
+            LockError{"E_PKG_GIT_UNSAFE",
+                      "git dependency '" + std::string(alias) + "' repository contains forbidden symbolic links"});
+    }
+    return canonicalOrSelf(repoRoot);
 }
 
 std::expected<Manifest, LockError> resolveEffectiveRootManifest(const Manifest& manifest)
@@ -551,21 +831,66 @@ collectDependencies(const Manifest& rootManifest,
         }
     }
 
+    struct SeenDepEntry
+    {
+        std::filesystem::path dir;
+        std::string source;
+        std::string subdir;
+    };
+
     std::vector<ResolvedDep> collected;
-    std::unordered_map<std::string, std::pair<std::filesystem::path, std::string>> seenNames;
+    std::unordered_map<std::string, SeenDepEntry> seenNames;
     std::unordered_set<std::string> visitedDirs;
 
-    auto visitManifest = [&](auto& self, const Manifest& curManifest) -> std::expected<void, LockError> {
+    auto visitManifest = [&](auto& self, const Manifest& curManifest,
+                             const GitRepoContext& gitCtx) -> std::expected<void, LockError> {
         for (const auto& dep : curManifest.deps) {
             std::filesystem::path depDir;
             std::string depSource;
+            std::string depSubdir;
             bool isOverridden = false;
             bool isRegPrefix = false;
+            GitRepoContext childGitCtx;
 
             if (const auto ovIt = depOverrides.find(dep.alias); ovIt != depOverrides.end()) {
                 depDir = ovIt->second;
                 isOverridden = true;
                 depSource = formatSourceSpec(lockRoot.rootDir, canonicalOrSelf(depDir));
+            } else if (dep.kind == DepKind::Path && gitCtx.active) {
+                const auto relSub = resolveIntraRepoSubdir(gitCtx.subdir, dep.rawPath);
+                if (!relSub.has_value()) {
+                    return std::unexpected(LockError{"E_PKG_GIT_UNSAFE",
+                                                     "dependency '" + dep.alias + "' path '" + dep.rawPath
+                                                         + "' escapes cloned git repository root"});
+                }
+                depSubdir = *relSub;
+                depSource = "git+" + gitCtx.gitUrl + "#" + gitCtx.rev;
+                childGitCtx = gitCtx;
+                childGitCtx.subdir = depSubdir;
+                if (gitCtx.vendored) {
+                    if (const auto vDir = findVendoredDepDir(lockRoot, dep.alias); vDir.has_value()) {
+                        depDir = *vDir;
+                    } else if (gitCtx.subdir.empty() && !depSubdir.empty()) {
+                        auto subExp = resolveGitSubdirSafe(curManifest.rootDir, depSubdir, dep.alias);
+                        if (subExp) {
+                            depDir = *subExp;
+                        } else if (subExp.error().code == "E_PKG_GIT_UNSAFE") {
+                            return std::unexpected(subExp.error());
+                        }
+                    }
+                } else if (depSubdir.empty()) {
+                    auto rootExp = validateGitRepoRootSafe(gitCtx.repoRoot, dep.alias);
+                    if (!rootExp) {
+                        return std::unexpected(rootExp.error());
+                    }
+                    depDir = *rootExp;
+                } else {
+                    auto subExp = resolveGitSubdirSafe(gitCtx.repoRoot, depSubdir, dep.alias);
+                    if (!subExp) {
+                        return std::unexpected(subExp.error());
+                    }
+                    depDir = *subExp;
+                }
             } else if (dep.kind == DepKind::Path) {
                 depDir = dep.path;
                 depSource = formatSourceSpec(lockRoot.rootDir, canonicalOrSelf(depDir));
@@ -577,13 +902,53 @@ collectDependencies(const Manifest& rootManifest,
                 }
             } else if (dep.kind == DepKind::Git) {
                 depSource = "git+" + dep.gitUrl + "#" + dep.rev;
+                depSubdir = dep.subdir;
                 if (const auto vDir = findVendoredDepDir(lockRoot, dep.alias); vDir.has_value()) {
                     depDir = *vDir;
-                } else if (const auto lIt = lockedByName.find(dep.alias); lIt != lockedByName.end()
-                           && lIt->second->source == depSource && lIt->second->digest.starts_with("sha256:")) {
-                    const auto hex = std::string_view(lIt->second->digest).substr(7U);
-                    if (const auto cDir = findCachedPkgDirByHex(hex); cDir.has_value()) {
-                        depDir = *cDir;
+                    childGitCtx.active = true;
+                    childGitCtx.vendored = true;
+                    childGitCtx.gitUrl = dep.gitUrl;
+                    childGitCtx.rev = dep.rev;
+                    childGitCtx.subdir = dep.subdir;
+                } else if (const auto repoDir = findCachedGitRepoDir(dep.gitUrl, dep.rev); repoDir.has_value()) {
+                    if (!dep.subdir.empty()) {
+                        auto subExp = resolveGitSubdirSafe(*repoDir, dep.subdir, dep.alias);
+                        if (!subExp) {
+                            return std::unexpected(subExp.error());
+                        }
+                        depDir = *subExp;
+                    } else {
+                        if (containsSymlinkRec(*repoDir, 0)) {
+                            return std::unexpected(LockError{"E_PKG_GIT_UNSAFE",
+                                                             "git dependency '" + dep.alias
+                                                                 + "' repository contains forbidden symbolic links"});
+                        }
+                        depDir = *repoDir;
+                    }
+                    childGitCtx.active = true;
+                    childGitCtx.vendored = false;
+                    childGitCtx.gitUrl = dep.gitUrl;
+                    childGitCtx.rev = dep.rev;
+                    childGitCtx.subdir = dep.subdir;
+                    childGitCtx.repoRoot = *repoDir;
+                } else if (dep.subdir.empty()) {
+                    if (const auto lIt = lockedByName.find(dep.alias); lIt != lockedByName.end()
+                        && lIt->second->source == depSource && lIt->second->subdir.empty()
+                        && lIt->second->digest.starts_with("sha256:")) {
+                        const auto hex = std::string_view(lIt->second->digest).substr(7U);
+                        if (const auto cDir = findCachedPkgDirByHex(hex); cDir.has_value()) {
+                            if (containsSymlinkRec(*cDir, 0)) {
+                                return std::unexpected(LockError{
+                                    "E_PKG_GIT_UNSAFE",
+                                    "git dependency '" + dep.alias + "' repository contains forbidden symbolic links"});
+                            }
+                            depDir = *cDir;
+                            childGitCtx.active = true;
+                            childGitCtx.vendored = false;
+                            childGitCtx.gitUrl = dep.gitUrl;
+                            childGitCtx.rev = dep.rev;
+                            childGitCtx.repoRoot = *cDir;
+                        }
                     }
                 }
             } else if (dep.kind == DepKind::Url) {
@@ -593,7 +958,8 @@ collectDependencies(const Manifest& rootManifest,
                 } else if (const auto cDir = findCachedPkgDirByHex(dep.sha256); cDir.has_value()) {
                     depDir = *cDir;
                 } else if (const auto lIt = lockedByName.find(dep.alias); lIt != lockedByName.end()
-                           && lIt->second->source == depSource && lIt->second->digest.starts_with("sha256:")) {
+                           && lIt->second->source == depSource && lIt->second->subdir.empty()
+                           && lIt->second->digest.starts_with("sha256:")) {
                     const auto hex = std::string_view(lIt->second->digest).substr(7U);
                     if (const auto cDir2 = findCachedPkgDirByHex(hex); cDir2.has_value()) {
                         depDir = *cDir2;
@@ -611,7 +977,46 @@ collectDependencies(const Manifest& rootManifest,
                     const std::string& lSrc = lIt->second->source;
                     if (lSrc.starts_with(regPrefix)) {
                         depSource = lSrc;
+                        depSubdir = lIt->second->subdir;
                         isRegPrefix = false;
+                        const auto gitPos = lSrc.find("+git+");
+                        const auto hashPos = lSrc.rfind('#');
+                        if (gitPos != std::string::npos && hashPos != std::string::npos && hashPos > gitPos + 5U) {
+                            const std::string_view gUrl =
+                                std::string_view(lSrc).substr(gitPos + 5U, hashPos - (gitPos + 5U));
+                            const std::string_view gRev = std::string_view(lSrc).substr(hashPos + 1U);
+                            if (depDir.empty()) {
+                                if (const auto repoDir = findCachedGitRepoDir(gUrl, gRev); repoDir.has_value()) {
+                                    if (!depSubdir.empty()) {
+                                        auto subExp = resolveGitSubdirSafe(*repoDir, depSubdir, dep.alias);
+                                        if (!subExp) {
+                                            return std::unexpected(subExp.error());
+                                        }
+                                        depDir = *subExp;
+                                    } else {
+                                        if (containsSymlinkRec(*repoDir, 0)) {
+                                            return std::unexpected(
+                                                LockError{"E_PKG_GIT_UNSAFE",
+                                                          "git dependency '" + dep.alias
+                                                              + "' repository contains forbidden symbolic links"});
+                                        }
+                                        depDir = *repoDir;
+                                    }
+                                    childGitCtx.active = true;
+                                    childGitCtx.vendored = false;
+                                    childGitCtx.gitUrl = std::string(gUrl);
+                                    childGitCtx.rev = std::string(gRev);
+                                    childGitCtx.subdir = depSubdir;
+                                    childGitCtx.repoRoot = *repoDir;
+                                }
+                            } else {
+                                childGitCtx.active = true;
+                                childGitCtx.vendored = true;
+                                childGitCtx.gitUrl = std::string(gUrl);
+                                childGitCtx.rev = std::string(gRev);
+                                childGitCtx.subdir = depSubdir;
+                            }
+                        }
                         if (depDir.empty()) {
                             const auto shaPos = lSrc.rfind("#sha256:");
                             if (shaPos != std::string::npos) {
@@ -620,9 +1025,15 @@ collectDependencies(const Manifest& rootManifest,
                                     depDir = *cDir;
                                 }
                             }
-                            if (depDir.empty() && lIt->second->digest.starts_with("sha256:")) {
+                            if (depDir.empty() && depSubdir.empty() && lIt->second->digest.starts_with("sha256:")) {
                                 const auto hex = std::string_view(lIt->second->digest).substr(7U);
                                 if (const auto cDir = findCachedPkgDirByHex(hex); cDir.has_value()) {
+                                    if (gitPos != std::string::npos && containsSymlinkRec(*cDir, 0)) {
+                                        return std::unexpected(
+                                            LockError{"E_PKG_GIT_UNSAFE",
+                                                      "git dependency '" + dep.alias
+                                                          + "' repository contains forbidden symbolic links"});
+                                    }
                                     depDir = *cDir;
                                 }
                             }
@@ -641,19 +1052,24 @@ collectDependencies(const Manifest& rootManifest,
 
             const auto existing = seenNames.find(dep.alias);
             if (existing != seenNames.end()) {
-                if (existing->second.first != canonDep || existing->second.second != depSource) {
+                if (existing->second.dir != canonDep || existing->second.source != depSource
+                    || existing->second.subdir != depSubdir) {
+                    const std::string prevDisp = existing->second.source
+                        + (existing->second.subdir.empty() ? "" : ":" + existing->second.subdir);
+                    const std::string curDisp = depSource + (depSubdir.empty() ? "" : ":" + depSubdir);
                     return std::unexpected(LockError{"E_LOCK_CONFLICT",
                                                      "conflicting specifications for dependency '" + dep.alias + "': '"
-                                                         + existing->second.second + "' vs '" + depSource + "'"});
+                                                         + prevDisp + "' vs '" + curDisp + "'"});
                 }
                 continue;
             }
-            seenNames.emplace(dep.alias, std::make_pair(canonDep, depSource));
+            seenNames.emplace(dep.alias, SeenDepEntry{canonDep, depSource, depSubdir});
 
             ResolvedDep rd;
             rd.name = dep.alias;
             rd.dir = canonDep;
             rd.source = depSource;
+            rd.subdir = depSubdir;
             rd.overridden = isOverridden;
             rd.registryPrefixMatch = isRegPrefix;
             collected.push_back(std::move(rd));
@@ -673,7 +1089,7 @@ collectDependencies(const Manifest& rootManifest,
                     }
                     return std::unexpected(LockError{"E_LOCK_MANIFEST", std::move(detail)});
                 }
-                if (auto sub = self(self, depManifest); !sub) {
+                if (auto sub = self(self, depManifest, childGitCtx); !sub) {
                     return sub;
                 }
             }
@@ -682,7 +1098,8 @@ collectDependencies(const Manifest& rootManifest,
     };
 
     visitedDirs.insert(canonicalOrSelf(lockRoot.rootDir).string());
-    if (auto res = visitManifest(visitManifest, lockRoot); !res) {
+    const GitRepoContext rootGitCtx;
+    if (auto res = visitManifest(visitManifest, lockRoot, rootGitCtx); !res) {
         return std::unexpected(res.error());
     }
 
@@ -709,7 +1126,7 @@ collectDependencies(const Manifest& rootManifest,
                 return std::unexpected(LockError{
                     "E_LOCK_MANIFEST", "nested [workspace] is not allowed in workspace member '" + memRel + "'"});
             }
-            if (auto sub = visitManifest(visitManifest, memManifest); !sub) {
+            if (auto sub = visitManifest(visitManifest, memManifest, rootGitCtx); !sub) {
                 return std::unexpected(sub.error());
             }
         }
@@ -719,7 +1136,10 @@ collectDependencies(const Manifest& rootManifest,
         if (a.name != b.name) {
             return a.name < b.name;
         }
-        return a.source < b.source;
+        if (a.source != b.source) {
+            return a.source < b.source;
+        }
+        return a.subdir < b.subdir;
     });
     return collected;
 }
@@ -730,6 +1150,22 @@ std::string sha256Hex(std::string_view data)
 {
     Sha256 sha;
     sha.update(data);
+    return sha.finalHex();
+}
+
+std::string gitRepoCacheKey(std::string_view gitUrl, std::string_view rev)
+{
+    std::string revLow(rev);
+    for (char& c : revLow) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    Sha256 sha;
+    sha.update(gitUrl);
+    const char nul = '\0';
+    sha.update(std::string_view(&nul, 1U));
+    sha.update(revLow);
     return sha.finalHex();
 }
 
@@ -860,7 +1296,7 @@ std::expected<Lockfile, LockError> buildLockfile(const Manifest& manifest)
         if (!digest) {
             return std::unexpected(digest.error());
         }
-        lock.packages.push_back(LockPackage{dep.name, dep.source, std::move(*digest)});
+        lock.packages.push_back(LockPackage{dep.name, dep.source, std::move(*digest), dep.subdir});
     }
     return lock;
 }
@@ -875,6 +1311,9 @@ std::string formatLockfile(const Lockfile& lockfile)
         if (a.source != b.source) {
             return a.source < b.source;
         }
+        if (a.subdir != b.subdir) {
+            return a.subdir < b.subdir;
+        }
         return a.digest < b.digest;
     });
 
@@ -885,6 +1324,9 @@ std::string formatLockfile(const Lockfile& lockfile)
         oss << "\n[[package]]\n";
         oss << "name = " << LockfileDetail::escapeTomlString(pkg.name) << '\n';
         oss << "source = " << LockfileDetail::escapeTomlString(pkg.source) << '\n';
+        if (!pkg.subdir.empty()) {
+            oss << "subdir = " << LockfileDetail::escapeTomlString(pkg.subdir) << '\n';
+        }
         oss << "digest = " << LockfileDetail::escapeTomlString(pkg.digest) << '\n';
     }
     return oss.str();
@@ -899,6 +1341,7 @@ std::expected<Lockfile, LockError> parseLockfile(std::string_view text, std::str
     bool sawVersion = false;
     bool hasPkgName = false;
     bool hasPkgSource = false;
+    bool hasPkgSubdir = false;
     bool hasPkgDigest = false;
     uint32_t lineNo = 0;
     size_t pos = 0;
@@ -921,6 +1364,7 @@ std::expected<Lockfile, LockError> parseLockfile(std::string_view text, std::str
                 inPackage = true;
                 hasPkgName = false;
                 hasPkgSource = false;
+                hasPkgSubdir = false;
                 hasPkgDigest = false;
                 out.packages.emplace_back();
             } else if (line.starts_with('[') && line.ends_with(']')) {
@@ -987,6 +1431,19 @@ std::expected<Lockfile, LockError> parseLockfile(std::string_view text, std::str
                         }
                         pkg.source = std::move(parsedStr);
                         hasPkgSource = true;
+                    } else if (key == "subdir") {
+                        if (hasPkgSubdir) {
+                            return std::unexpected(LockError{"E_LOCK_PARSE",
+                                                             std::string(displayPath) + ":" + std::to_string(lineNo)
+                                                                 + ": duplicate package.subdir"});
+                        }
+                        if (!LockfileDetail::parseTomlString(val, parsedStr) || !isValidGitSubdir(parsedStr)) {
+                            return std::unexpected(LockError{"E_LOCK_PARSE",
+                                                             std::string(displayPath) + ":" + std::to_string(lineNo)
+                                                                 + ": invalid package.subdir"});
+                        }
+                        pkg.subdir = std::move(parsedStr);
+                        hasPkgSubdir = true;
                     } else if (key == "digest") {
                         if (hasPkgDigest) {
                             return std::unexpected(LockError{"E_LOCK_PARSE",
@@ -1195,11 +1652,12 @@ verifyLockfileOffline(const Manifest& manifest,
         }
         const bool sourceMatches =
             dep.registryPrefixMatch ? it->second->source.starts_with(dep.source) : (it->second->source == dep.source);
-        if (!sourceMatches) {
-            return std::unexpected(LockError{"E_LOCK_SOURCE_MISMATCH",
-                                             "dependency '" + dep.name + "' source mismatch against '"
-                                                 + lockPath.string() + "' (expected '" + it->second->source + "', got '"
-                                                 + dep.source + "')"});
+        if (!sourceMatches || it->second->subdir != dep.subdir) {
+            return std::unexpected(LockError{
+                "E_LOCK_SOURCE_MISMATCH",
+                "dependency '" + dep.name + "' source mismatch against '" + lockPath.string() + "' (expected '"
+                    + it->second->source + (it->second->subdir.empty() ? "" : ":" + it->second->subdir) + "', got '"
+                    + dep.source + (dep.subdir.empty() ? "" : ":" + dep.subdir) + "')"});
         }
         auto actualDigest = computeDependencyDigest(dep.dir);
         if (!actualDigest) {
@@ -1260,8 +1718,48 @@ resolveManifestDependencies(Manifest& manifest,
     manifest.pathDeps.clear();
     for (const auto& dep : manifest.deps) {
         std::filesystem::path resolvedDir;
+        PathDependency resolvedEntry;
+        resolvedEntry.alias = dep.alias;
         if (const auto ovIt = depOverrides.find(dep.alias); ovIt != depOverrides.end()) {
             resolvedDir = LockfileDetail::canonicalOrSelf(ovIt->second);
+        } else if (dep.kind == DepKind::Path && manifest.fromGitRepo) {
+            const auto relSub = LockfileDetail::resolveIntraRepoSubdir(manifest.gitSubdir, dep.rawPath);
+            if (!relSub.has_value()) {
+                return std::unexpected(LockError{"E_PKG_GIT_UNSAFE",
+                                                 "dependency '" + dep.alias + "' path '" + dep.rawPath
+                                                     + "' escapes cloned git repository root"});
+            }
+            const std::string childSubdir = *relSub;
+            resolvedEntry.fromGitRepo = true;
+            resolvedEntry.gitVendored = manifest.gitVendored;
+            resolvedEntry.gitRepoRoot = manifest.gitRepoRoot;
+            resolvedEntry.gitUrl = manifest.gitUrl;
+            resolvedEntry.gitRev = manifest.gitRev;
+            resolvedEntry.gitSubdir = childSubdir;
+            if (manifest.gitVendored) {
+                if (const auto vDir = LockfileDetail::findVendoredDepDir(lockRoot, dep.alias); vDir.has_value()) {
+                    resolvedDir = *vDir;
+                } else if (manifest.gitSubdir.empty() && !childSubdir.empty()) {
+                    auto subExp = LockfileDetail::resolveGitSubdirSafe(manifest.rootDir, childSubdir, dep.alias);
+                    if (subExp) {
+                        resolvedDir = *subExp;
+                    } else if (subExp.error().code == "E_PKG_GIT_UNSAFE") {
+                        return std::unexpected(subExp.error());
+                    }
+                }
+            } else if (childSubdir.empty()) {
+                auto rootExp = LockfileDetail::validateGitRepoRootSafe(manifest.gitRepoRoot, dep.alias);
+                if (!rootExp) {
+                    return std::unexpected(rootExp.error());
+                }
+                resolvedDir = *rootExp;
+            } else {
+                auto subExp = LockfileDetail::resolveGitSubdirSafe(manifest.gitRepoRoot, childSubdir, dep.alias);
+                if (!subExp) {
+                    return std::unexpected(subExp.error());
+                }
+                resolvedDir = *subExp;
+            }
         } else if (dep.kind == DepKind::Path) {
             resolvedDir = dep.path;
             std::error_code ec;
@@ -1273,6 +1771,53 @@ resolveManifestDependencies(Manifest& manifest,
         } else {
             if (const auto vDir = LockfileDetail::findVendoredDepDir(lockRoot, dep.alias); vDir.has_value()) {
                 resolvedDir = *vDir;
+                if (dep.kind == DepKind::Git) {
+                    resolvedEntry.fromGitRepo = true;
+                    resolvedEntry.gitVendored = true;
+                    resolvedEntry.gitUrl = dep.gitUrl;
+                    resolvedEntry.gitRev = dep.rev;
+                    resolvedEntry.gitSubdir = dep.subdir;
+                } else if (dep.kind == DepKind::Registry) {
+                    const std::string regPrefix = LockfileDetail::formatRegistrySourcePrefix(dep);
+                    if (const auto lIt = lockedByName.find(dep.alias);
+                        lIt != lockedByName.end() && lIt->second->source.starts_with(regPrefix)) {
+                        const auto& lSrc = lIt->second->source;
+                        const auto gitPos = lSrc.find("+git+");
+                        const auto hashPos = lSrc.rfind('#');
+                        if (gitPos != std::string::npos && hashPos != std::string::npos && hashPos > gitPos + 5U) {
+                            resolvedEntry.fromGitRepo = true;
+                            resolvedEntry.gitVendored = true;
+                            resolvedEntry.gitUrl =
+                                std::string(std::string_view(lSrc).substr(gitPos + 5U, hashPos - (gitPos + 5U)));
+                            resolvedEntry.gitRev = std::string(std::string_view(lSrc).substr(hashPos + 1U));
+                            resolvedEntry.gitSubdir = lIt->second->subdir;
+                        }
+                    }
+                }
+            } else if (dep.kind == DepKind::Git) {
+                if (const auto repoDir = LockfileDetail::findCachedGitRepoDir(dep.gitUrl, dep.rev);
+                    repoDir.has_value()) {
+                    if (!dep.subdir.empty()) {
+                        auto subExp = LockfileDetail::resolveGitSubdirSafe(*repoDir, dep.subdir, dep.alias);
+                        if (!subExp) {
+                            return std::unexpected(subExp.error());
+                        }
+                        resolvedDir = *subExp;
+                    } else {
+                        if (LockfileDetail::containsSymlinkRec(*repoDir, 0)) {
+                            return std::unexpected(LockError{"E_PKG_GIT_UNSAFE",
+                                                             "git dependency '" + dep.alias
+                                                                 + "' repository contains forbidden symbolic links"});
+                        }
+                        resolvedDir = *repoDir;
+                    }
+                    resolvedEntry.fromGitRepo = true;
+                    resolvedEntry.gitVendored = false;
+                    resolvedEntry.gitRepoRoot = *repoDir;
+                    resolvedEntry.gitUrl = dep.gitUrl;
+                    resolvedEntry.gitRev = dep.rev;
+                    resolvedEntry.gitSubdir = dep.subdir;
+                }
             } else if (dep.kind == DepKind::Url) {
                 if (const auto cDir = LockfileDetail::findCachedPkgDirByHex(dep.sha256); cDir.has_value()) {
                     resolvedDir = *cDir;
@@ -1282,25 +1827,81 @@ resolveManifestDependencies(Manifest& manifest,
                 if (const auto lIt = lockedByName.find(dep.alias); lIt != lockedByName.end()) {
                     bool sourceMatches = false;
                     if (dep.kind == DepKind::Git) {
-                        sourceMatches = (lIt->second->source == ("git+" + dep.gitUrl + "#" + dep.rev));
+                        sourceMatches = (lIt->second->source == ("git+" + dep.gitUrl + "#" + dep.rev))
+                            && (lIt->second->subdir == dep.subdir);
                     } else if (dep.kind == DepKind::Url) {
-                        sourceMatches = (lIt->second->source == ("url+" + dep.url + "#sha256:" + dep.sha256));
+                        sourceMatches = (lIt->second->source == ("url+" + dep.url + "#sha256:" + dep.sha256))
+                            && lIt->second->subdir.empty();
                     } else if (dep.kind == DepKind::Registry) {
                         sourceMatches =
                             lIt->second->source.starts_with(LockfileDetail::formatRegistrySourcePrefix(dep));
                     }
                     if (sourceMatches) {
-                        const auto shaPos = lIt->second->source.rfind("#sha256:");
-                        if (shaPos != std::string::npos) {
-                            const auto archHex = std::string_view(lIt->second->source).substr(shaPos + 8U);
-                            if (const auto cDir = LockfileDetail::findCachedPkgDirByHex(archHex); cDir.has_value()) {
-                                resolvedDir = *cDir;
+                        if (dep.kind == DepKind::Registry) {
+                            const auto& lSrc = lIt->second->source;
+                            const auto gitPos = lSrc.find("+git+");
+                            const auto hashPos = lSrc.rfind('#');
+                            if (gitPos != std::string::npos && hashPos != std::string::npos && hashPos > gitPos + 5U) {
+                                const std::string_view gUrl =
+                                    std::string_view(lSrc).substr(gitPos + 5U, hashPos - (gitPos + 5U));
+                                const std::string_view gRev = std::string_view(lSrc).substr(hashPos + 1U);
+                                if (const auto repoDir = LockfileDetail::findCachedGitRepoDir(gUrl, gRev);
+                                    repoDir.has_value()) {
+                                    if (!lIt->second->subdir.empty()) {
+                                        auto subExp = LockfileDetail::resolveGitSubdirSafe(
+                                            *repoDir, lIt->second->subdir, dep.alias);
+                                        if (!subExp) {
+                                            return std::unexpected(subExp.error());
+                                        }
+                                        resolvedDir = *subExp;
+                                    } else {
+                                        if (LockfileDetail::containsSymlinkRec(*repoDir, 0)) {
+                                            return std::unexpected(
+                                                LockError{"E_PKG_GIT_UNSAFE",
+                                                          "git dependency '" + dep.alias
+                                                              + "' repository contains forbidden symbolic links"});
+                                        }
+                                        resolvedDir = *repoDir;
+                                    }
+                                    resolvedEntry.fromGitRepo = true;
+                                    resolvedEntry.gitVendored = false;
+                                    resolvedEntry.gitRepoRoot = *repoDir;
+                                    resolvedEntry.gitUrl = std::string(gUrl);
+                                    resolvedEntry.gitRev = std::string(gRev);
+                                    resolvedEntry.gitSubdir = lIt->second->subdir;
+                                }
                             }
                         }
-                        if (resolvedDir.empty() && lIt->second->digest.starts_with("sha256:")) {
+                        if (resolvedDir.empty()) {
+                            const auto shaPos = lIt->second->source.rfind("#sha256:");
+                            if (shaPos != std::string::npos) {
+                                const auto archHex = std::string_view(lIt->second->source).substr(shaPos + 8U);
+                                if (const auto cDir = LockfileDetail::findCachedPkgDirByHex(archHex);
+                                    cDir.has_value()) {
+                                    resolvedDir = *cDir;
+                                }
+                            }
+                        }
+                        if (resolvedDir.empty() && lIt->second->subdir.empty()
+                            && lIt->second->digest.starts_with("sha256:")) {
                             const auto hex = std::string_view(lIt->second->digest).substr(7U);
                             if (const auto cDir = LockfileDetail::findCachedPkgDirByHex(hex); cDir.has_value()) {
+                                const bool isGitBacked =
+                                    dep.kind == DepKind::Git || lIt->second->source.find("+git+") != std::string::npos;
+                                if (isGitBacked && LockfileDetail::containsSymlinkRec(*cDir, 0)) {
+                                    return std::unexpected(
+                                        LockError{"E_PKG_GIT_UNSAFE",
+                                                  "git dependency '" + dep.alias
+                                                      + "' repository contains forbidden symbolic links"});
+                                }
                                 resolvedDir = *cDir;
+                                if (dep.kind == DepKind::Git) {
+                                    resolvedEntry.fromGitRepo = true;
+                                    resolvedEntry.gitVendored = false;
+                                    resolvedEntry.gitRepoRoot = *cDir;
+                                    resolvedEntry.gitUrl = dep.gitUrl;
+                                    resolvedEntry.gitRev = dep.rev;
+                                }
                             }
                         }
                     }
@@ -1308,7 +1909,8 @@ resolveManifestDependencies(Manifest& manifest,
             }
         }
         if (!resolvedDir.empty()) {
-            manifest.pathDeps.push_back(PathDependency{dep.alias, resolvedDir});
+            resolvedEntry.path = resolvedDir;
+            manifest.pathDeps.push_back(std::move(resolvedEntry));
         }
     }
     return {};

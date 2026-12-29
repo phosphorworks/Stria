@@ -249,7 +249,7 @@ allow_ffi_deps = ["vk", "wl"]
 
 [dependencies]
 math = { path = "../stria-math" }
-vk   = { git = "https://github.com/phosphorworks/stria-vk", rev = "a1b2c3d", sha256 = "..." }
+vk   = { git = "https://github.com/phosphorworks/stria-libs", rev = "0123456789abcdef0123456789abcdef01234567", subdir = "stria-vk" }
 
 [[dep_rules]]
 from = ["core/**"]
@@ -277,7 +277,7 @@ no_tests = "error"
 truncate_diff = 4096
 ```
 
-- **Packages and quarantine:** External Stria packages resolve to one version per package in `stria.lock` (supporting `--offline` and `--override`) and import by alias (`import vk/swapchain`). Only `ffi_modules` may use `cimport`, `cppimport`, `overlay c`, `overlay cpp` or `trust("...") { ... }`. External dependencies with `ffi_modules` require explicit root `allow_ffi_deps`.
+- **Packages and quarantine:** External Stria packages resolve to one version per package in `stria.lock` (supporting `--offline` and `--override`) and import by alias (`import vk/swapchain`). A git dependency accepts an optional relative `subdir` path inside a pinned 40-character hexadecimal `rev` checkout. The compiler rejects `subdir` on non-git dependencies, rejects traversal or symlink escapes, and requires `stria.toml` inside the target directory. Multiple `subdir` dependencies from the same `(git, rev)` pair share one cached repository clone. Sibling `path` dependencies inside a `subdir` package stay inside the cloned repository root and deduplicate with matching `(git, rev, subdir)` entries. Each `stria.lock` entry records `subdir` when present, and `stria pkg tree` displays `@<short_rev>:<subdir>`. Only `ffi_modules` may use `cimport`, `cppimport`, `overlay c`, `overlay cpp` or `trust("...") { ... }`. External dependencies with `ffi_modules` require explicit root `allow_ffi_deps`.
 - **`overlay c`:** Supports `in`, `inout`, `out` (lifted to return), `nullable`, `slice(len)`, `mut_slice(len)`, `two_call_slice` (truncates to call-2 count, optional `retry_on = VK_INCOMPLETE`), `cstr`, `retains(owner)`, `owns`, `releases`, `error(...)`, `bitflags`, `vulkan_struct(sType, extends: Base)`, `callback(fn, ud, mode)` and `dispatch` tables (fails load with `MissingSymbol` on NULL required symbols, `Option[ExtDispatch]` for optional extensions). Cached C bridge TUs wrap `static inline` helpers and macro constants.
 - **Vulkan and Wayland:** `vk.chain_in` shallow-copies all chained structs on the stack. `vk.chain_inout` links via typed `.pNext` writes with `defer` unlink. `vk.chain_scope` allocates base slices and attached extensions in scope-owned storage. Intrusive C nodes (`wl_listener`) live in an RC-backed fixed-address `CNodePool[T]` paired with an owning affine `ListenerGuard` (storable in `Table` and `Vec`) whose `drop` calls `wl_list_remove` and frees the slot. Packing `Id[T]` into `void*` requires `static_assert(size_of.[usize]() == 8)`.
 - **C edge cases:** Non-escaping callback `fails E` stashes error and trace in the stack trampoline (short-circuits on re-entry if `has_err`, single-threaded C sync only). `fn mut` C callback trampolines carry a 1-byte `in_call` flag that traps on recursive re-entry. `retains(owner)` rejects `view`. `extern(c) union` reads are safe only when all fields are `BitValid`. `extern(c) enum` is open (`_ =>` required). Packed C fields copy by value. Variadics wrap into fixed-arity overlay functions. `longjmp` cannot cross Stria frames.

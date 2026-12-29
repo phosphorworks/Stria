@@ -278,6 +278,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/SemaTest.cpp
         tests/EmitCTest.cpp
         tests/ModuleTest.cpp
+        tests/GitDepSubdirTest.cpp
         tests/GenericsTest.cpp
         tests/EffectsLinearTest.cpp
         tests/ClosuresFfiStdTest.cpp
