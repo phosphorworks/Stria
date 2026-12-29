@@ -719,13 +719,13 @@ fn test_x509_p384_and_name_constraints() needs Alloc {
         assert(false)
     }
 
-    // Unrecognized critical NameConstraints subtree type ([1] rfc822Name) must fail UnsupportedCriticalExtension.
-    var st_email = asn1.DerWriter.new()
-    asn1.DerWriter.write_context_implicit(inout st_email, 1u32, false, "ops@example.com")
-    var gs_email = asn1.DerWriter.new()
-    asn1.DerWriter.write_sequence(inout gs_email, asn1.DerWriter.as_slice(in st_email))
+    // Unrecognized critical NameConstraints subtree type ([3] x400Address) must fail UnsupportedCriticalExtension.
+    var st_x400 = asn1.DerWriter.new()
+    asn1.DerWriter.write_context_implicit(inout st_x400, 3u32, true, "")
+    var gs_x400 = asn1.DerWriter.new()
+    asn1.DerWriter.write_sequence(inout gs_x400, asn1.DerWriter.as_slice(in st_x400))
     var nc_body = asn1.DerWriter.new()
-    asn1.DerWriter.write_context_implicit(inout nc_body, 0u32, true, asn1.DerWriter.as_slice(in gs_email))
+    asn1.DerWriter.write_context_implicit(inout nc_body, 0u32, true, asn1.DerWriter.as_slice(in gs_x400))
     var nc_seq = asn1.DerWriter.new()
     asn1.DerWriter.write_sequence(inout nc_seq, asn1.DerWriter.as_slice(in nc_body))
     // Build a minimal v3 certificate with a critical unsupported NameConstraints subtree.
@@ -828,11 +828,9 @@ fn test_x509_p384_and_name_constraints() needs Alloc {
     }
     assert(saw_bad_cidr)
 
-    // Non-critical NameConstraints carrying directoryName ([4]) must reject leaf verification.
+    // Non-critical NameConstraints carrying ediPartyName ([5]) must reject leaf verification.
     var st_dir = asn1.DerWriter.new()
-    var empty_dn_seq = asn1.DerWriter.new()
-    asn1.DerWriter.write_sequence(inout empty_dn_seq, "")
-    asn1.DerWriter.write_context_explicit(inout st_dir, 4u32, asn1.DerWriter.as_slice(in empty_dn_seq))
+    asn1.DerWriter.write_context_implicit(inout st_dir, 5u32, true, "")
     var gs_dir = asn1.DerWriter.new()
     asn1.DerWriter.write_sequence(inout gs_dir, asn1.DerWriter.as_slice(in st_dir))
     var nc_dir_body = asn1.DerWriter.new()

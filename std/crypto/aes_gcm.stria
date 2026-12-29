@@ -9,6 +9,7 @@ import std/encoding/bin as bin
 pub enum AeadError {
     AuthFailed,
     InputTooLong,
+    InvalidIv,
 }
 
 const AES_RCON: [u32; 10] = [
@@ -172,6 +173,15 @@ fn check_gcm_lengths(data_len: usize, aad_len: usize) fails AeadError {
     }
 }
 
+fn check_gcm_iv_len(iv_len: usize) fails AeadError {
+    if iv_len == 0usize {
+        fail AeadError.InvalidIv
+    }
+    if u64.from(iv_len) > 0x1FFF_FFFF_FFFF_FFFFu64 {
+        fail AeadError.InputTooLong
+    }
+}
+
 fn add_round_key(inout st: Block16, inout rk: AesRoundKeys, round: usize) {
     let base = round * 4usize
     for c in 0usize..4usize {
@@ -323,6 +333,44 @@ fn gcm_j0(nonce: [u8; 12]) -> [u8; 16] {
     j0.bytes
 }
 
+// Computes J0 for an arbitrary non-empty IV per NIST SP 800-38D Section 7.1.
+fn gcm_j0_from_iv(inout rk: AesRoundKeys, iv: view [u8]) -> [u8; 16] {
+    let n = Slice.len(iv)
+    if n == 12usize {
+        var j0 = Block16.{ ..zeroed }
+        for i in 0usize..12usize {
+            j0.bytes[i] = iv[i]
+        }
+        j0.bytes[15usize] = 1u8
+        return j0.bytes
+    }
+    let zeros = Block16.{ ..zeroed }
+    var h_bytes = aes_encrypt_block(inout rk, zeros.bytes)
+    let hv = Slice.as_view(h_bytes)
+    var h = Gf128.{
+        hi: bin.read_u64_be(hv, 0usize),
+        lo: bin.read_u64_be(hv, 8usize),
+    }
+    var acc = Gf128.{ hi: 0u64, lo: 0u64 }
+    ghash_slice(inout acc, h, iv)
+
+    var len_blk = Block16.{ ..zeroed }
+    var len_mut = Slice.as_mut(inout len_blk.bytes)
+    bin.write_u64_be(inout len_mut, 8usize, u64.from(n) *% 8u64)
+    ghash_block(inout acc, h, len_blk.bytes)
+
+    var j0 = Block16.{ ..zeroed }
+    var j0_mut = Slice.as_mut(inout j0.bytes)
+    bin.write_u64_be(inout j0_mut, 0usize, acc.hi)
+    bin.write_u64_be(inout j0_mut, 8usize, acc.lo)
+
+    var h_mut = Slice.as_mut(inout h_bytes)
+    ct.zeroize(inout h_mut)
+    zeroize_gf128(inout h)
+    zeroize_gf128(inout acc)
+    j0.bytes
+}
+
 fn gcm_gctr(inout rk: AesRoundKeys, j0: [u8; 16], inout buf: view mut [u8]) {
     var ctr_blk = Block16.{ bytes: j0 }
     var ctr = bin.read_u32_be(Slice.as_view(ctr_blk.bytes), 12usize)
@@ -345,6 +393,8 @@ fn gcm_gctr(inout rk: AesRoundKeys, j0: [u8; 16], inout buf: view mut [u8]) {
         ct.zeroize(inout ks_mut)
         pos = pos + take
     }
+    var cb_mut = Slice.as_mut(inout ctr_blk.bytes)
+    ct.zeroize(inout cb_mut)
 }
 
 fn gcm_tag(inout rk: AesRoundKeys, j0: [u8; 16], aad: view [u8], ciphertext: view [u8]) -> [u8; 16] {
@@ -388,6 +438,54 @@ fn gcm_tag(inout rk: AesRoundKeys, j0: [u8; 16], aad: view [u8], ciphertext: vie
     tag.bytes
 }
 
+fn gcm_seal_with_j0(
+    inout rk: AesRoundKeys,
+    j0_in: [u8; 16],
+    aad: view [u8],
+    plaintext: view [u8],
+) -> (Vec[u8], [u8; 16]) needs Alloc {
+    var j0 = j0_in
+    let n = Slice.len(plaintext)
+    var ct_buf = Vec.[u8].with_capacity(n)
+    Vec.extend_from_slice(inout ct_buf, plaintext)
+    var ct_mut = Vec.as_mut_slice(inout ct_buf)
+    gcm_gctr(inout rk, j0, inout ct_mut)
+    let tag = gcm_tag(inout rk, j0, aad, Vec.as_slice(ct_buf))
+    var jm = Slice.as_mut(inout j0)
+    ct.zeroize(inout jm)
+    zeroize_round_keys(inout rk)
+    (move ct_buf, tag)
+}
+
+fn gcm_open_with_j0(
+    inout rk: AesRoundKeys,
+    j0_in: [u8; 16],
+    aad: view [u8],
+    ciphertext: view [u8],
+    tag: [u8; 16],
+) -> Vec[u8] needs Alloc fails AeadError {
+    var j0 = j0_in
+    var expected = gcm_tag(inout rk, j0, aad, ciphertext)
+    let ok = ct.eq_bytes(Slice.as_view(expected), Slice.as_view(tag))
+    var exp_mut = Slice.as_mut(inout expected)
+    ct.zeroize(inout exp_mut)
+    if !ok {
+        var jm = Slice.as_mut(inout j0)
+        ct.zeroize(inout jm)
+        zeroize_round_keys(inout rk)
+        fail AeadError.AuthFailed
+    }
+    let n = Slice.len(ciphertext)
+    var pt_buf = Vec.[u8].with_capacity(n)
+    Vec.extend_from_slice(inout pt_buf, ciphertext)
+    var pt_mut = Vec.as_mut_slice(inout pt_buf)
+    gcm_gctr(inout rk, j0, inout pt_mut)
+    var jm = Slice.as_mut(inout j0)
+    ct.zeroize(inout jm)
+    zeroize_round_keys(inout rk)
+    move pt_buf
+}
+
 fn gcm_seal_with_rk(
     inout rk: AesRoundKeys,
     nonce: [u8; 12],
@@ -395,14 +493,7 @@ fn gcm_seal_with_rk(
     plaintext: view [u8],
 ) -> (Vec[u8], [u8; 16]) needs Alloc {
     let j0 = gcm_j0(nonce)
-    let n = Slice.len(plaintext)
-    var ct_buf = Vec.[u8].with_capacity(n)
-    Vec.extend_from_slice(inout ct_buf, plaintext)
-    var ct_mut = Vec.as_mut_slice(inout ct_buf)
-    gcm_gctr(inout rk, j0, inout ct_mut)
-    let tag = gcm_tag(inout rk, j0, aad, Vec.as_slice(ct_buf))
-    zeroize_round_keys(inout rk)
-    (move ct_buf, tag)
+    gcm_seal_with_j0(inout rk, j0, aad, plaintext)
 }
 
 fn gcm_open_with_rk(
@@ -412,22 +503,46 @@ fn gcm_open_with_rk(
     ciphertext: view [u8],
     tag: [u8; 16],
 ) -> Vec[u8] needs Alloc fails AeadError {
-    let j0 = gcm_j0(nonce)
-    var expected = gcm_tag(inout rk, j0, aad, ciphertext)
-    let ok = ct.eq_bytes(Slice.as_view(expected), Slice.as_view(tag))
-    var exp_mut = Slice.as_mut(inout expected)
-    ct.zeroize(inout exp_mut)
-    if !ok {
-        zeroize_round_keys(inout rk)
-        fail AeadError.AuthFailed
+    var j0 = gcm_j0(nonce)
+    let pt = gcm_open_with_j0(inout rk, j0, aad, ciphertext, tag) catch |e| {
+        var jm = Slice.as_mut(inout j0)
+        ct.zeroize(inout jm)
+        fail e
     }
-    let n = Slice.len(ciphertext)
-    var pt_buf = Vec.[u8].with_capacity(n)
-    Vec.extend_from_slice(inout pt_buf, ciphertext)
-    var pt_mut = Vec.as_mut_slice(inout pt_buf)
-    gcm_gctr(inout rk, j0, inout pt_mut)
-    zeroize_round_keys(inout rk)
-    move pt_buf
+    var jm = Slice.as_mut(inout j0)
+    ct.zeroize(inout jm)
+    move pt
+}
+
+fn gcm_seal_with_iv(
+    inout rk: AesRoundKeys,
+    iv: view [u8],
+    aad: view [u8],
+    plaintext: view [u8],
+) -> (Vec[u8], [u8; 16]) needs Alloc {
+    var j0 = gcm_j0_from_iv(inout rk, iv)
+    let (ct_buf, tag) = gcm_seal_with_j0(inout rk, j0, aad, plaintext)
+    var jm = Slice.as_mut(inout j0)
+    ct.zeroize(inout jm)
+    (move ct_buf, tag)
+}
+
+fn gcm_open_with_iv(
+    inout rk: AesRoundKeys,
+    iv: view [u8],
+    aad: view [u8],
+    ciphertext: view [u8],
+    tag: [u8; 16],
+) -> Vec[u8] needs Alloc fails AeadError {
+    var j0 = gcm_j0_from_iv(inout rk, iv)
+    let pt = gcm_open_with_j0(inout rk, j0, aad, ciphertext, tag) catch |e| {
+        var jm = Slice.as_mut(inout j0)
+        ct.zeroize(inout jm)
+        fail e
+    }
+    var jm = Slice.as_mut(inout j0)
+    ct.zeroize(inout jm)
+    move pt
 }
 
 fn gcm_seal_in_place_with_rk(
@@ -623,6 +738,90 @@ pub fn open_256(
     move pt
 }
 
+// Encrypts and authenticates plaintext under AES-128-GCM with an arbitrary non-empty IV.
+pub fn seal_128_iv(
+    key: [u8; 16],
+    iv: view [u8],
+    aad: view [u8],
+    plaintext: view [u8],
+) -> (Vec[u8], [u8; 16]) needs Alloc fails AeadError {
+    check_gcm_iv_len(Slice.len(iv))?
+    check_gcm_lengths(Slice.len(plaintext), Slice.len(aad))?
+    var rk = expand_key_128(key)
+    gcm_seal_with_iv(inout rk, iv, aad, plaintext)
+}
+
+// Verifies the tag and decrypts ciphertext under AES-128-GCM with an arbitrary non-empty IV.
+pub fn open_128_iv(
+    key: [u8; 16],
+    iv: view [u8],
+    aad: view [u8],
+    ciphertext: view [u8],
+    tag: [u8; 16],
+) -> Vec[u8] needs Alloc fails AeadError {
+    check_gcm_iv_len(Slice.len(iv))?
+    check_gcm_lengths(Slice.len(ciphertext), Slice.len(aad))?
+    var rk = expand_key_128(key)
+    let pt = gcm_open_with_iv(inout rk, iv, aad, ciphertext, tag)?
+    move pt
+}
+
+// Encrypts and authenticates plaintext under AES-192-GCM with an arbitrary non-empty IV.
+pub fn seal_192_iv(
+    key: [u8; 24],
+    iv: view [u8],
+    aad: view [u8],
+    plaintext: view [u8],
+) -> (Vec[u8], [u8; 16]) needs Alloc fails AeadError {
+    check_gcm_iv_len(Slice.len(iv))?
+    check_gcm_lengths(Slice.len(plaintext), Slice.len(aad))?
+    var rk = expand_key_192(key)
+    gcm_seal_with_iv(inout rk, iv, aad, plaintext)
+}
+
+// Verifies the tag and decrypts ciphertext under AES-192-GCM with an arbitrary non-empty IV.
+pub fn open_192_iv(
+    key: [u8; 24],
+    iv: view [u8],
+    aad: view [u8],
+    ciphertext: view [u8],
+    tag: [u8; 16],
+) -> Vec[u8] needs Alloc fails AeadError {
+    check_gcm_iv_len(Slice.len(iv))?
+    check_gcm_lengths(Slice.len(ciphertext), Slice.len(aad))?
+    var rk = expand_key_192(key)
+    let pt = gcm_open_with_iv(inout rk, iv, aad, ciphertext, tag)?
+    move pt
+}
+
+// Encrypts and authenticates plaintext under AES-256-GCM with an arbitrary non-empty IV.
+pub fn seal_256_iv(
+    key: [u8; 32],
+    iv: view [u8],
+    aad: view [u8],
+    plaintext: view [u8],
+) -> (Vec[u8], [u8; 16]) needs Alloc fails AeadError {
+    check_gcm_iv_len(Slice.len(iv))?
+    check_gcm_lengths(Slice.len(plaintext), Slice.len(aad))?
+    var rk = expand_key_256(key)
+    gcm_seal_with_iv(inout rk, iv, aad, plaintext)
+}
+
+// Verifies the tag and decrypts ciphertext under AES-256-GCM with an arbitrary non-empty IV.
+pub fn open_256_iv(
+    key: [u8; 32],
+    iv: view [u8],
+    aad: view [u8],
+    ciphertext: view [u8],
+    tag: [u8; 16],
+) -> Vec[u8] needs Alloc fails AeadError {
+    check_gcm_iv_len(Slice.len(iv))?
+    check_gcm_lengths(Slice.len(ciphertext), Slice.len(aad))?
+    var rk = expand_key_256(key)
+    let pt = gcm_open_with_iv(inout rk, iv, aad, ciphertext, tag)?
+    move pt
+}
+
 fn hex_nibble(ch: u8) -> u8 {
     if (ch >= '0') and (ch <= '9') {
         return ch - '0'
@@ -814,6 +1013,7 @@ test "aes128 and aes256 gcm match nist sp 800-38d test cases and reject tamperin
         match e {
             .AuthFailed => { rej128 = true },
             .InputTooLong => { assert(false) },
+            .InvalidIv => { assert(false) },
         }
         Vec.[u8].new()
     }
@@ -827,6 +1027,7 @@ test "aes128 and aes256 gcm match nist sp 800-38d test cases and reject tamperin
         match e {
             .AuthFailed => { rej256 = true },
             .InputTooLong => { assert(false) },
+            .InvalidIv => { assert(false) },
         }
         Vec.[u8].new()
     }
@@ -853,6 +1054,7 @@ test "aes128 and aes256 gcm match nist sp 800-38d test cases and reject tamperin
         match e {
             .AuthFailed => { rej128_ip = true },
             .InputTooLong => { assert(false) },
+            .InvalidIv => { assert(false) },
         }
     }
     assert(rej128_ip)
@@ -880,6 +1082,7 @@ test "aes128 and aes256 gcm match nist sp 800-38d test cases and reject tamperin
         match e {
             .AuthFailed => { rej256_ip = true },
             .InputTooLong => { assert(false) },
+            .InvalidIv => { assert(false) },
         }
     }
     assert(rej256_ip)
@@ -995,6 +1198,7 @@ test "aes128 and aes256 gcm match nist sp 800-38d test cases and reject tamperin
         match e {
             .AuthFailed => { rej192_ip = true },
             .InputTooLong => { assert(false) },
+            .InvalidIv => { assert(false) },
         }
     }
     assert(rej192_ip)

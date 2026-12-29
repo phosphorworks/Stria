@@ -3,7 +3,7 @@
 
 module std/crypto/rsa
 
-// Pure-Stria RFC 8017 RSASSA-PKCS1-v1_5 and RSASSA-PSS signature verification.
+// Pure-Stria RFC 8017 RSA key codecs, PKCS1-v1_5 and PSS signatures, and OAEP encryption.
 
 import std/bigint as bigint
 import std/crypto/ct as ct
@@ -11,6 +11,7 @@ import std/crypto/sha512 as sha512
 import std/encoding/asn1 as asn1
 import std/hash/sha256 as sha256
 import std/mem as mem
+import std/rand/csprng as csprng
 import std/traits as traits
 
 // Minimum accepted RSA modulus size in bits.
@@ -22,7 +23,7 @@ pub const MAX_RSA_BITS: usize = 8192usize
 // Maximum accepted RSA public exponent size in bits.
 pub const MAX_EXPONENT_BITS: usize = 64usize
 
-// Error returned by RSA public key parsing and signature validation.
+// Represents errors from RSA key codecs, signing, verification, and OAEP operations.
 @flat
 pub enum RsaError {
     InvalidKey,
@@ -33,6 +34,9 @@ pub enum RsaError {
     InvalidPadding,
     HashMismatch,
     UnsupportedAlgorithm,
+    MessageTooLong,
+    DecryptionFailed,
+    SigningFailed,
 }
 
 impl traits.Eq for RsaError {
@@ -46,6 +50,9 @@ impl traits.Eq for RsaError {
             .InvalidPadding => match b { .InvalidPadding => true, _ => false },
             .HashMismatch => match b { .HashMismatch => true, _ => false },
             .UnsupportedAlgorithm => match b { .UnsupportedAlgorithm => true, _ => false },
+            .MessageTooLong => match b { .MessageTooLong => true, _ => false },
+            .DecryptionFailed => match b { .DecryptionFailed => true, _ => false },
+            .SigningFailed => match b { .SigningFailed => true, _ => false },
         }
     }
 }
@@ -53,14 +60,17 @@ impl traits.Eq for RsaError {
 impl traits.Display for RsaError {
     fn fmt_display(in self: Self, inout out: String) needs Alloc {
         match self {
-            .InvalidKey => String.push_str(inout out, "invalid RSA public key"),
+            .InvalidKey => String.push_str(inout out, "invalid RSA key"),
             .KeyTooSmall => String.push_str(inout out, "RSA modulus is too small"),
             .KeyTooLarge => String.push_str(inout out, "RSA modulus is too large"),
             .InvalidExponent => String.push_str(inout out, "invalid RSA public exponent"),
             .InvalidSignature => String.push_str(inout out, "invalid RSA signature"),
-            .InvalidPadding => String.push_str(inout out, "invalid RSA signature padding"),
+            .InvalidPadding => String.push_str(inout out, "invalid RSA padding"),
             .HashMismatch => String.push_str(inout out, "RSA digest mismatch"),
             .UnsupportedAlgorithm => String.push_str(inout out, "unsupported RSA key algorithm"),
+            .MessageTooLong => String.push_str(inout out, "message exceeds RSA modulus capacity"),
+            .DecryptionFailed => String.push_str(inout out, "RSA decryption failed"),
+            .SigningFailed => String.push_str(inout out, "RSA signing failed"),
         }
     }
 }
@@ -76,17 +86,23 @@ impl traits.Debug for RsaError {
             .InvalidPadding => String.push_str(inout out, "RsaError.InvalidPadding"),
             .HashMismatch => String.push_str(inout out, "RsaError.HashMismatch"),
             .UnsupportedAlgorithm => String.push_str(inout out, "RsaError.UnsupportedAlgorithm"),
+            .MessageTooLong => String.push_str(inout out, "RsaError.MessageTooLong"),
+            .DecryptionFailed => String.push_str(inout out, "RsaError.DecryptionFailed"),
+            .SigningFailed => String.push_str(inout out, "RsaError.SigningFailed"),
         }
     }
 }
 
-// Hash algorithm used for RSA PKCS1-v1_5 and PSS signature verification.
+// Selects the hash algorithm for RSA PKCS1-v1_5, PSS, and OAEP operations.
 @flat
 pub enum RsaHash {
     Sha256,
     Sha384,
     Sha512,
 }
+
+// Alias for RsaHash.
+pub type RsaHashAlg = RsaHash
 
 impl RsaHash {
     // Returns the digest byte length for h.
@@ -193,6 +209,29 @@ fn zeroize_vec(inout v: Vec[u8]) {
     }
 }
 
+fn zeroize_biguint(inout a: bigint.BigUint) {
+    let n = Vec.len(a.limbs)
+    if n > 0usize {
+        let barrier = Atomic.[u32].new(0u32)
+        let z = Atomic.load(barrier, .seq_cst)
+        for i in 0usize..n {
+            a.limbs[i] = z
+        }
+        var acc: u32 = 0u32
+        for i in 0usize..n {
+            acc = acc | a.limbs[i]
+        }
+        Atomic.store(barrier, acc, .seq_cst)
+        let _ = Atomic.load(barrier, .seq_cst)
+        Vec.clear(inout a.limbs)
+    }
+}
+
+fn clone_biguint(in a: bigint.BigUint) -> bigint.BigUint needs Alloc {
+    let z = bigint.BigUint.zero()
+    bigint.BigUint.add(in a, in z)
+}
+
 fn compute_hash_into(hash: RsaHash, data: view [u8], inout out: HashBuf64) -> usize {
     match hash {
         .Sha256 => {
@@ -284,6 +323,7 @@ fn mgf1_block(hash: RsaHash, seed: view [u8], counter: u32, inout out: HashBuf64
             sha256.Sha256.update(inout h, seed)
             sha256.Sha256.update(inout h, Slice.as_view(ctr))
             var d = sha256.Sha256.finish(inout h)
+            sha256.Sha256.zeroize_state(inout h)
             for i in 0usize..32usize {
                 out.bytes[i] = d[i]
             }
@@ -712,6 +752,811 @@ impl RsaPublicKey {
     pub fn exponent_be(in self: Self) -> Vec[u8] needs Alloc {
         bigint.BigUint.to_be_bytes(in self.e)
     }
+
+    // Serializes this public key as a DER PKCS#1 RSAPublicKey structure.
+    pub fn to_pkcs1_der(in self: Self) -> Vec[u8] needs Alloc fails RsaError {
+        if self.mod_bits < MIN_RSA_BITS {
+            fail RsaError.InvalidKey
+        }
+        let n_bytes = bigint.BigUint.to_be_bytes(in self.n)
+        let e_bytes = bigint.BigUint.to_be_bytes(in self.e)
+        var body = asn1.DerWriter.with_capacity(Vec.len(n_bytes) + Vec.len(e_bytes) + 16usize)
+        asn1.DerWriter.write_positive_uint_bytes(inout body, Vec.as_slice(n_bytes))
+        asn1.DerWriter.write_positive_uint_bytes(inout body, Vec.as_slice(e_bytes))
+        var seq = asn1.DerWriter.with_capacity(asn1.DerWriter.len(in body) + 8usize)
+        asn1.DerWriter.write_sequence(inout seq, asn1.DerWriter.as_slice(in body))
+        asn1.DerWriter.into_vec(move seq)
+    }
+
+    // Serializes this public key as a DER X.509 SubjectPublicKeyInfo structure.
+    pub fn to_spki_der(in self: Self) -> Vec[u8] needs Alloc fails RsaError {
+        let pkcs1 = Self.to_pkcs1_der(in self)?
+        var alg_body = asn1.DerWriter.new()
+        if !self.pss_only {
+            let oid = asn1.Oid.from_slice(Slice.as_view(OID_RSA_ENCRYPTION)) catch |_| {
+                fail RsaError.InvalidKey
+            }
+            asn1.DerWriter.write_oid(inout alg_body, in oid) catch |_| {
+                fail RsaError.InvalidKey
+            }
+            asn1.DerWriter.write_null(inout alg_body)
+        } else {
+            let oid = asn1.Oid.from_slice(Slice.as_view(OID_RSASSA_PSS)) catch |_| {
+                fail RsaError.InvalidKey
+            }
+            asn1.DerWriter.write_oid(inout alg_body, in oid) catch |_| {
+                fail RsaError.InvalidKey
+            }
+            match self.pss_hash {
+                .Some(h) => {
+                    let h_alg_der = encode_hash_alg_id_der(h)?
+                    var mgf_body = asn1.DerWriter.new()
+                    let mgf_oid = asn1.Oid.from_slice(Slice.as_view(OID_MGF1)) catch |_| {
+                        fail RsaError.InvalidKey
+                    }
+                    asn1.DerWriter.write_oid(inout mgf_body, in mgf_oid) catch |_| {
+                        fail RsaError.InvalidKey
+                    }
+                    asn1.DerWriter.write_raw(inout mgf_body, Vec.as_slice(h_alg_der))
+                    var mgf_seq = asn1.DerWriter.new()
+                    asn1.DerWriter.write_sequence(inout mgf_seq, asn1.DerWriter.as_slice(in mgf_body))
+
+                    var pss_body = asn1.DerWriter.new()
+                    asn1.DerWriter.write_context_explicit(inout pss_body, 0u32, Vec.as_slice(h_alg_der))
+                    asn1.DerWriter.write_context_explicit(inout pss_body, 1u32, asn1.DerWriter.as_slice(in mgf_seq))
+                    match self.pss_min_salt_len {
+                        .Some(s_len) => {
+                            var salt_w = asn1.DerWriter.new()
+                            asn1.DerWriter.write_integer_u64(inout salt_w, u64.from(s_len))
+                            asn1.DerWriter.write_context_explicit(inout pss_body, 2u32, asn1.DerWriter.as_slice(in salt_w))
+                        }
+                        .None => {},
+                    }
+                    asn1.DerWriter.write_sequence(inout alg_body, asn1.DerWriter.as_slice(in pss_body))
+                }
+                .None => {},
+            }
+        }
+        var spki_body = asn1.DerWriter.with_capacity(Vec.len(pkcs1) + 64usize)
+        asn1.DerWriter.write_sequence(inout spki_body, asn1.DerWriter.as_slice(in alg_body))
+        asn1.DerWriter.write_bit_string(inout spki_body, Vec.as_slice(pkcs1), 0u8) catch |_| {
+            fail RsaError.InvalidKey
+        }
+        var spki_seq = asn1.DerWriter.with_capacity(asn1.DerWriter.len(in spki_body) + 8usize)
+        asn1.DerWriter.write_sequence(inout spki_seq, asn1.DerWriter.as_slice(in spki_body))
+        asn1.DerWriter.into_vec(move spki_seq)
+    }
+}
+
+fn encode_hash_alg_id_der(h: RsaHash) -> Vec[u8] needs Alloc fails RsaError {
+    var body = asn1.DerWriter.new()
+    let oid = match h {
+        .Sha256 => asn1.Oid.from_slice(Slice.as_view(OID_SHA256)) catch |_| {
+            fail RsaError.InvalidKey
+        },
+        .Sha384 => asn1.Oid.from_slice(Slice.as_view(OID_SHA384)) catch |_| {
+            fail RsaError.InvalidKey
+        },
+        .Sha512 => asn1.Oid.from_slice(Slice.as_view(OID_SHA512)) catch |_| {
+            fail RsaError.InvalidKey
+        },
+    }
+    asn1.DerWriter.write_oid(inout body, in oid) catch |_| {
+        fail RsaError.InvalidKey
+    }
+    asn1.DerWriter.write_null(inout body)
+    var seq = asn1.DerWriter.new()
+    asn1.DerWriter.write_sequence(inout seq, asn1.DerWriter.as_slice(in body))
+    asn1.DerWriter.into_vec(move seq)
+}
+
+// Validated two-prime RSA private key holding modulus, exponents, primes, and Garner CRT values.
+pub struct RsaPrivateKey {
+    n: bigint.BigUint,
+    e: bigint.BigUint,
+    d: bigint.BigUint,
+    p: bigint.BigUint,
+    q: bigint.BigUint,
+    dp: bigint.BigUint,
+    dq: bigint.BigUint,
+    qinv: bigint.BigUint,
+    mod_bits: usize,
+    mod_bytes: usize,
+}
+
+fn read_nonneg_der_int_bounded(inout r: asn1.DerReader, max_bytes: usize) -> Vec[u8] needs Alloc fails RsaError {
+    let span = asn1.DerReader.read_integer_span(inout r) catch |_| {
+        fail RsaError.InvalidKey
+    }
+    let val = asn1.DerReader.slice_of(in r, span)
+    if (val[0usize] & 0x80u8) != 0u8 {
+        fail RsaError.InvalidKey
+    }
+    let n = Slice.len(val)
+    if n > (max_bytes + 1usize) {
+        fail RsaError.KeyTooLarge
+    }
+    var start: usize = 0usize
+    if (n > 1usize) and (val[0usize] == 0x00u8) {
+        start = 1usize
+    }
+    var out = Vec.[u8].with_capacity(n - start)
+    Vec.extend_from_slice(inout out, Slice.sub(val, start, n))
+    move out
+}
+
+fn check_mul_mod_eq_one(in a: bigint.BigUint, in b: bigint.BigUint, in m: bigint.BigUint) -> bool needs Alloc {
+    var prod = bigint.BigUint.mul(in a, in b)
+    var ok = false
+    let (q_tmp, rem_tmp) = bigint.BigUint.div_rem(in prod, in m) catch |_| {
+        zeroize_biguint(inout prod)
+        return false
+    }
+    var q_v = move q_tmp
+    var r_v = move rem_tmp
+    let one = bigint.BigUint.one()
+    ok = bigint.BigUint.eq(in r_v, in one)
+    zeroize_biguint(inout prod)
+    zeroize_biguint(inout q_v)
+    zeroize_biguint(inout r_v)
+    ok
+}
+
+fn check_pkcs8_rsa_alg(alg_bytes: view [u8]) needs Alloc fails RsaError {
+    var alg = asn1.DerReader.new(alg_bytes)
+    let oid = asn1.DerReader.read_oid(inout alg) catch |_| {
+        fail RsaError.InvalidKey
+    }
+    if !asn1.Oid.eq_slice(in oid, Slice.as_view(OID_RSA_ENCRYPTION)) {
+        fail RsaError.UnsupportedAlgorithm
+    }
+    asn1.DerReader.read_null(inout alg) catch |_| {
+        fail RsaError.InvalidKey
+    }
+    asn1.DerReader.expect_end(in alg) catch |_| {
+        fail RsaError.InvalidKey
+    }
+}
+
+impl RsaPrivateKey {
+    // Constructs and mathematically validates an RSA private key from big-endian components.
+    pub fn from_components(
+        n_be: view [u8],
+        e_be: view [u8],
+        d_be: view [u8],
+        p_be: view [u8],
+        q_be: view [u8],
+        dp_be: view [u8],
+        dq_be: view [u8],
+        qinv_be: view [u8],
+    ) -> Self needs Alloc fails RsaError {
+        let pk = RsaPublicKey.from_components(n_be, e_be)?
+        let max_comp = (MAX_RSA_BITS / 8usize) + 1usize
+        if (Slice.len(d_be) > max_comp) or (Slice.len(p_be) > max_comp) or
+            (Slice.len(q_be) > max_comp) or (Slice.len(dp_be) > max_comp) or
+            (Slice.len(dq_be) > max_comp) or (Slice.len(qinv_be) > max_comp) {
+            fail RsaError.KeyTooLarge
+        }
+
+        var d = bigint.BigUint.from_be_bytes(d_be)
+        var p = bigint.BigUint.from_be_bytes(p_be)
+        var q = bigint.BigUint.from_be_bytes(q_be)
+        var dp = bigint.BigUint.from_be_bytes(dp_be)
+        var dq = bigint.BigUint.from_be_bytes(dq_be)
+        var qinv = bigint.BigUint.from_be_bytes(qinv_be)
+
+        let one = bigint.BigUint.one()
+        var valid = true
+
+        // Require p > 1, q > 1, both odd, p != q, and p * q == n.
+        if (bigint.BigUint.cmp(in p, in one) <= 0) or (bigint.BigUint.cmp(in q, in one) <= 0) {
+            valid = false
+        }
+        if valid and ((!bigint.BigUint.bit(in p, 0usize)) or (!bigint.BigUint.bit(in q, 0usize))) {
+            valid = false
+        }
+        if valid and bigint.BigUint.eq(in p, in q) {
+            valid = false
+        }
+        if valid {
+            var pq = bigint.BigUint.mul(in p, in q)
+            if !bigint.BigUint.eq(in pq, in pk.n) {
+                valid = false
+            }
+            zeroize_biguint(inout pq)
+        }
+
+        // Validate d, dp, dq, and qinv against p - 1, q - 1, and p.
+        if valid {
+            var p1 = bigint.BigUint.sub_sat(in p, in one)
+            var q1 = bigint.BigUint.sub_sat(in q, in one)
+            if (bigint.BigUint.cmp(in d, in one) <= 0) or (bigint.BigUint.cmp(in d, in pk.n) >= 0) {
+                valid = false
+            }
+            if valid and ((!check_mul_mod_eq_one(in pk.e, in d, in p1)) or (!check_mul_mod_eq_one(in pk.e, in d, in q1))) {
+                valid = false
+            }
+            if valid and (bigint.BigUint.is_zero(in dp) or (bigint.BigUint.cmp(in dp, in p1) >= 0)) {
+                valid = false
+            }
+            if valid and (!check_mul_mod_eq_one(in pk.e, in dp, in p1)) {
+                valid = false
+            }
+            if valid and (bigint.BigUint.is_zero(in dq) or (bigint.BigUint.cmp(in dq, in q1) >= 0)) {
+                valid = false
+            }
+            if valid and (!check_mul_mod_eq_one(in pk.e, in dq, in q1)) {
+                valid = false
+            }
+            if valid and (bigint.BigUint.is_zero(in qinv) or (bigint.BigUint.cmp(in qinv, in p) >= 0)) {
+                valid = false
+            }
+            if valid and (!check_mul_mod_eq_one(in q, in qinv, in p)) {
+                valid = false
+            }
+            zeroize_biguint(inout p1)
+            zeroize_biguint(inout q1)
+        }
+
+        if !valid {
+            zeroize_biguint(inout d)
+            zeroize_biguint(inout p)
+            zeroize_biguint(inout q)
+            zeroize_biguint(inout dp)
+            zeroize_biguint(inout dq)
+            zeroize_biguint(inout qinv)
+            fail RsaError.InvalidKey
+        }
+
+        let RsaPublicKey { n, e, mod_bits, mod_bytes, .. } = move pk
+        Self.{
+            n: move n,
+            e: move e,
+            d: move d,
+            p: move p,
+            q: move q,
+            dp: move dp,
+            dq: move dq,
+            qinv: move qinv,
+            mod_bits: mod_bits,
+            mod_bytes: mod_bytes,
+        }
+    }
+
+    // Parses a strict DER PKCS#1 RSAPrivateKey (two-prime version 0) into a validated RsaPrivateKey.
+    pub fn from_pkcs1_der(der: view [u8]) -> Self needs Alloc fails RsaError {
+        var reader = asn1.DerReader.new(der)
+        let seq = asn1.DerReader.read_sequence(inout reader) catch |_| {
+            fail RsaError.InvalidKey
+        }
+        asn1.DerReader.expect_end(in reader) catch |_| {
+            fail RsaError.InvalidKey
+        }
+        var sub = asn1.DerReader.sub_reader(in reader, seq) catch |_| {
+            fail RsaError.InvalidKey
+        }
+        let version = asn1.DerReader.read_integer_u64(inout sub) catch |_| {
+            fail RsaError.InvalidKey
+        }
+        if version == 1u64 {
+            fail RsaError.UnsupportedAlgorithm
+        }
+        if version != 0u64 {
+            fail RsaError.InvalidKey
+        }
+        let max_mod = MAX_RSA_BITS / 8usize
+        let max_exp = MAX_EXPONENT_BITS / 8usize
+        var n_v = read_nonneg_der_int_bounded(inout sub, max_mod)?
+        var e_v = read_nonneg_der_int_bounded(inout sub, max_exp) catch |e| {
+            zeroize_vec(inout n_v)
+            if RsaError.eq(in e, in RsaError.KeyTooLarge) {
+                fail RsaError.InvalidExponent
+            }
+            fail e
+        }
+        var d_v = read_nonneg_der_int_bounded(inout sub, max_mod) catch |e| {
+            zeroize_vec(inout n_v)
+            zeroize_vec(inout e_v)
+            fail e
+        }
+        var p_v = read_nonneg_der_int_bounded(inout sub, max_mod) catch |e| {
+            zeroize_vec(inout n_v)
+            zeroize_vec(inout e_v)
+            zeroize_vec(inout d_v)
+            fail e
+        }
+        var q_v = read_nonneg_der_int_bounded(inout sub, max_mod) catch |e| {
+            zeroize_vec(inout n_v)
+            zeroize_vec(inout e_v)
+            zeroize_vec(inout d_v)
+            zeroize_vec(inout p_v)
+            fail e
+        }
+        var dp_v = read_nonneg_der_int_bounded(inout sub, max_mod) catch |e| {
+            zeroize_vec(inout n_v)
+            zeroize_vec(inout e_v)
+            zeroize_vec(inout d_v)
+            zeroize_vec(inout p_v)
+            zeroize_vec(inout q_v)
+            fail e
+        }
+        var dq_v = read_nonneg_der_int_bounded(inout sub, max_mod) catch |e| {
+            zeroize_vec(inout n_v)
+            zeroize_vec(inout e_v)
+            zeroize_vec(inout d_v)
+            zeroize_vec(inout p_v)
+            zeroize_vec(inout q_v)
+            zeroize_vec(inout dp_v)
+            fail e
+        }
+        var qinv_v = read_nonneg_der_int_bounded(inout sub, max_mod) catch |e| {
+            zeroize_vec(inout n_v)
+            zeroize_vec(inout e_v)
+            zeroize_vec(inout d_v)
+            zeroize_vec(inout p_v)
+            zeroize_vec(inout q_v)
+            zeroize_vec(inout dp_v)
+            zeroize_vec(inout dq_v)
+            fail e
+        }
+        asn1.DerReader.expect_end(in sub) catch |_| {
+            zeroize_vec(inout n_v)
+            zeroize_vec(inout e_v)
+            zeroize_vec(inout d_v)
+            zeroize_vec(inout p_v)
+            zeroize_vec(inout q_v)
+            zeroize_vec(inout dp_v)
+            zeroize_vec(inout dq_v)
+            zeroize_vec(inout qinv_v)
+            fail RsaError.InvalidKey
+        }
+        let sk = Self.from_components(
+            Vec.as_slice(n_v),
+            Vec.as_slice(e_v),
+            Vec.as_slice(d_v),
+            Vec.as_slice(p_v),
+            Vec.as_slice(q_v),
+            Vec.as_slice(dp_v),
+            Vec.as_slice(dq_v),
+            Vec.as_slice(qinv_v),
+        ) catch |e| {
+            zeroize_vec(inout n_v)
+            zeroize_vec(inout e_v)
+            zeroize_vec(inout d_v)
+            zeroize_vec(inout p_v)
+            zeroize_vec(inout q_v)
+            zeroize_vec(inout dp_v)
+            zeroize_vec(inout dq_v)
+            zeroize_vec(inout qinv_v)
+            fail e
+        }
+        zeroize_vec(inout n_v)
+        zeroize_vec(inout e_v)
+        zeroize_vec(inout d_v)
+        zeroize_vec(inout p_v)
+        zeroize_vec(inout q_v)
+        zeroize_vec(inout dp_v)
+        zeroize_vec(inout dq_v)
+        zeroize_vec(inout qinv_v)
+        move sk
+    }
+
+    // Serializes this private key as a DER PKCS#1 RSAPrivateKey structure.
+    pub fn to_pkcs1_der(in sk: Self) -> Vec[u8] needs Alloc fails RsaError {
+        if sk.mod_bits < MIN_RSA_BITS {
+            fail RsaError.InvalidKey
+        }
+        var n_v = bigint.BigUint.to_be_bytes(in sk.n)
+        var e_v = bigint.BigUint.to_be_bytes(in sk.e)
+        var d_v = bigint.BigUint.to_be_bytes(in sk.d)
+        var p_v = bigint.BigUint.to_be_bytes(in sk.p)
+        var q_v = bigint.BigUint.to_be_bytes(in sk.q)
+        var dp_v = bigint.BigUint.to_be_bytes(in sk.dp)
+        var dq_v = bigint.BigUint.to_be_bytes(in sk.dq)
+        var qinv_v = bigint.BigUint.to_be_bytes(in sk.qinv)
+
+        var body = asn1.DerWriter.with_capacity((sk.mod_bytes * 5usize) + 64usize)
+        asn1.DerWriter.write_integer_u64(inout body, 0u64)
+        asn1.DerWriter.write_positive_uint_bytes(inout body, Vec.as_slice(n_v))
+        asn1.DerWriter.write_positive_uint_bytes(inout body, Vec.as_slice(e_v))
+        asn1.DerWriter.write_positive_uint_bytes(inout body, Vec.as_slice(d_v))
+        asn1.DerWriter.write_positive_uint_bytes(inout body, Vec.as_slice(p_v))
+        asn1.DerWriter.write_positive_uint_bytes(inout body, Vec.as_slice(q_v))
+        asn1.DerWriter.write_positive_uint_bytes(inout body, Vec.as_slice(dp_v))
+        asn1.DerWriter.write_positive_uint_bytes(inout body, Vec.as_slice(dq_v))
+        asn1.DerWriter.write_positive_uint_bytes(inout body, Vec.as_slice(qinv_v))
+
+        zeroize_vec(inout n_v)
+        zeroize_vec(inout e_v)
+        zeroize_vec(inout d_v)
+        zeroize_vec(inout p_v)
+        zeroize_vec(inout q_v)
+        zeroize_vec(inout dp_v)
+        zeroize_vec(inout dq_v)
+        zeroize_vec(inout qinv_v)
+
+        var seq = asn1.DerWriter.with_capacity(asn1.DerWriter.len(in body) + 8usize)
+        asn1.DerWriter.write_sequence(inout seq, asn1.DerWriter.as_slice(in body))
+        var body_vec = asn1.DerWriter.into_vec(move body)
+        zeroize_vec(inout body_vec)
+        asn1.DerWriter.into_vec(move seq)
+    }
+
+    // Parses a strict DER PKCS#8 PrivateKeyInfo (OID 1.2.840.113549.1.1.1) into RsaPrivateKey.
+    pub fn from_pkcs8_der(der: view [u8]) -> Self needs Alloc fails RsaError {
+        var reader = asn1.DerReader.new(der)
+        let outer = asn1.DerReader.read_sequence(inout reader) catch |_| {
+            fail RsaError.InvalidKey
+        }
+        asn1.DerReader.expect_end(in reader) catch |_| {
+            fail RsaError.InvalidKey
+        }
+        var sub = asn1.DerReader.sub_reader(in reader, outer) catch |_| {
+            fail RsaError.InvalidKey
+        }
+        let version = asn1.DerReader.read_integer_u64(inout sub) catch |_| {
+            fail RsaError.InvalidKey
+        }
+        if version != 0u64 {
+            fail RsaError.InvalidKey
+        }
+        let alg_seq = asn1.DerReader.read_sequence(inout sub) catch |_| {
+            fail RsaError.InvalidKey
+        }
+        check_pkcs8_rsa_alg(asn1.DerReader.slice_of(in sub, alg_seq))?
+        var inner_pkcs1 = asn1.DerReader.read_octet_string(inout sub) catch |_| {
+            fail RsaError.InvalidKey
+        }
+        if !asn1.DerReader.is_empty(in sub) {
+            let opt = asn1.DerReader.read_tlv(inout sub) catch |_| {
+                zeroize_vec(inout inner_pkcs1)
+                fail RsaError.InvalidKey
+            }
+            if (!asn1.TagClass.eq(in opt.tag.tag_class, in asn1.TagClass.ContextSpecific)) or
+                (!opt.tag.constructed) or (opt.tag.number != 0u32) {
+                zeroize_vec(inout inner_pkcs1)
+                fail RsaError.InvalidKey
+            }
+            asn1.DerReader.expect_end(in sub) catch |_| {
+                zeroize_vec(inout inner_pkcs1)
+                fail RsaError.InvalidKey
+            }
+        }
+        let sk = Self.from_pkcs1_der(Vec.as_slice(inner_pkcs1)) catch |e| {
+            zeroize_vec(inout inner_pkcs1)
+            fail e
+        }
+        zeroize_vec(inout inner_pkcs1)
+        move sk
+    }
+
+    // Serializes this private key as a DER PKCS#8 PrivateKeyInfo structure.
+    pub fn to_pkcs8_der(in sk: Self) -> Vec[u8] needs Alloc fails RsaError {
+        var pkcs1 = Self.to_pkcs1_der(in sk)?
+        var alg_body = asn1.DerWriter.new()
+        let oid = asn1.Oid.from_slice(Slice.as_view(OID_RSA_ENCRYPTION)) catch |_| {
+            zeroize_vec(inout pkcs1)
+            fail RsaError.InvalidKey
+        }
+        asn1.DerWriter.write_oid(inout alg_body, in oid) catch |_| {
+            zeroize_vec(inout pkcs1)
+            fail RsaError.InvalidKey
+        }
+        asn1.DerWriter.write_null(inout alg_body)
+
+        var body = asn1.DerWriter.with_capacity(Vec.len(pkcs1) + 48usize)
+        asn1.DerWriter.write_integer_u64(inout body, 0u64)
+        asn1.DerWriter.write_sequence(inout body, asn1.DerWriter.as_slice(in alg_body))
+        asn1.DerWriter.write_octet_string(inout body, Vec.as_slice(pkcs1))
+        zeroize_vec(inout pkcs1)
+
+        var seq = asn1.DerWriter.with_capacity(asn1.DerWriter.len(in body) + 8usize)
+        asn1.DerWriter.write_sequence(inout seq, asn1.DerWriter.as_slice(in body))
+        var body_vec = asn1.DerWriter.into_vec(move body)
+        zeroize_vec(inout body_vec)
+        asn1.DerWriter.into_vec(move seq)
+    }
+
+    // Derives the matching validated RsaPublicKey from sk.
+    pub fn public_key(in sk: Self) -> RsaPublicKey needs Alloc {
+        RsaPublicKey.{
+            n: clone_biguint(in sk.n),
+            e: clone_biguint(in sk.e),
+            mod_bits: sk.mod_bits,
+            mod_bytes: sk.mod_bytes,
+            pss_only: false,
+            pss_hash: Option.[RsaHash].None,
+            pss_min_salt_len: Option.[usize].None,
+        }
+    }
+
+    // Returns a deep copy of sk.
+    pub fn clone_key(in sk: Self) -> Self needs Alloc {
+        Self.{
+            n: clone_biguint(in sk.n),
+            e: clone_biguint(in sk.e),
+            d: clone_biguint(in sk.d),
+            p: clone_biguint(in sk.p),
+            q: clone_biguint(in sk.q),
+            dp: clone_biguint(in sk.dp),
+            dq: clone_biguint(in sk.dq),
+            qinv: clone_biguint(in sk.qinv),
+            mod_bits: sk.mod_bits,
+            mod_bytes: sk.mod_bytes,
+        }
+    }
+
+    // Returns the RSA modulus length in bits.
+    pub fn bits(in sk: Self) -> usize {
+        sk.mod_bits
+    }
+
+    // Returns the RSA modulus length in bytes.
+    pub fn byte_len(in sk: Self) -> usize {
+        sk.mod_bytes
+    }
+
+    // Overwrites all secret private key limbs with zero and clears key dimensions.
+    pub fn zeroize(inout sk: Self) {
+        zeroize_biguint(inout sk.n)
+        zeroize_biguint(inout sk.e)
+        zeroize_biguint(inout sk.d)
+        zeroize_biguint(inout sk.p)
+        zeroize_biguint(inout sk.q)
+        zeroize_biguint(inout sk.dp)
+        zeroize_biguint(inout sk.dq)
+        zeroize_biguint(inout sk.qinv)
+        sk.mod_bits = 0usize
+        sk.mod_bytes = 0usize
+    }
+}
+
+// Computes c^d mod n via Garner CRT and verifies m^e mod n == c against fault injection.
+fn rsa_crt_raw(in sk: RsaPrivateKey, in c: bigint.BigUint) -> bigint.BigUint needs Alloc fails RsaError {
+    if sk.mod_bits < MIN_RSA_BITS {
+        fail RsaError.InvalidKey
+    }
+    if bigint.BigUint.cmp(in c, in sk.n) >= 0 {
+        fail RsaError.InvalidPadding
+    }
+    let (qp_tmp, cp_tmp) = bigint.BigUint.div_rem(in c, in sk.p) catch |_| {
+        fail RsaError.SigningFailed
+    }
+    var qp_v = move qp_tmp
+    var cp_v = move cp_tmp
+    zeroize_biguint(inout qp_v)
+    var m1 = bigint.BigUint.mod_pow(in cp_v, in sk.dp, in sk.p) catch |_| {
+        zeroize_biguint(inout cp_v)
+        fail RsaError.SigningFailed
+    }
+    zeroize_biguint(inout cp_v)
+
+    let (qq_tmp, cq_tmp) = bigint.BigUint.div_rem(in c, in sk.q) catch |_| {
+        zeroize_biguint(inout m1)
+        fail RsaError.SigningFailed
+    }
+    var qq_v = move qq_tmp
+    var cq_v = move cq_tmp
+    zeroize_biguint(inout qq_v)
+    var m2 = bigint.BigUint.mod_pow(in cq_v, in sk.dq, in sk.q) catch |_| {
+        zeroize_biguint(inout m1)
+        zeroize_biguint(inout cq_v)
+        fail RsaError.SigningFailed
+    }
+    zeroize_biguint(inout cq_v)
+
+    let (qm2_tmp, m2p_tmp) = bigint.BigUint.div_rem(in m2, in sk.p) catch |_| {
+        zeroize_biguint(inout m1)
+        zeroize_biguint(inout m2)
+        fail RsaError.SigningFailed
+    }
+    var qm2_v = move qm2_tmp
+    var m2p = move m2p_tmp
+    zeroize_biguint(inout qm2_v)
+
+    var diff = if bigint.BigUint.cmp(in m1, in m2p) >= 0 {
+        bigint.BigUint.sub_sat(in m1, in m2p)
+    } else {
+        var m1_plus_p = bigint.BigUint.add(in m1, in sk.p)
+        let d_sub = bigint.BigUint.sub_sat(in m1_plus_p, in m2p)
+        zeroize_biguint(inout m1_plus_p)
+        move d_sub
+    }
+    zeroize_biguint(inout m1)
+    zeroize_biguint(inout m2p)
+
+    var qinv_diff = bigint.BigUint.mul(in sk.qinv, in diff)
+    zeroize_biguint(inout diff)
+    let (qh_tmp, h_tmp) = bigint.BigUint.div_rem(in qinv_diff, in sk.p) catch |_| {
+        zeroize_biguint(inout qinv_diff)
+        zeroize_biguint(inout m2)
+        fail RsaError.SigningFailed
+    }
+    zeroize_biguint(inout qinv_diff)
+    var qh_v = move qh_tmp
+    var h = move h_tmp
+    zeroize_biguint(inout qh_v)
+
+    var hq = bigint.BigUint.mul(in h, in sk.q)
+    zeroize_biguint(inout h)
+    var m = bigint.BigUint.add(in m2, in hq)
+    zeroize_biguint(inout m2)
+    zeroize_biguint(inout hq)
+
+    // Verify m^e mod n == c to detect fault injection.
+    var check = bigint.BigUint.mod_pow(in m, in sk.e, in sk.n) catch |_| {
+        zeroize_biguint(inout m)
+        fail RsaError.SigningFailed
+    }
+    let ok = bigint.BigUint.eq(in check, in c)
+    zeroize_biguint(inout check)
+    if !ok {
+        zeroize_biguint(inout m)
+        fail RsaError.SigningFailed
+    }
+    move m
+}
+
+// Computes c^d mod n using Garner CRT with multiplicative RSA blinding and fault verification.
+fn rsa_crt_blinded(in sk: RsaPrivateKey, in c: bigint.BigUint, inout rng: csprng.Csprng) -> bigint.BigUint needs Alloc fails RsaError {
+    if sk.mod_bits < MIN_RSA_BITS {
+        fail RsaError.InvalidKey
+    }
+    if bigint.BigUint.cmp(in c, in sk.n) >= 0 {
+        fail RsaError.InvalidPadding
+    }
+    let k = sk.mod_bytes
+    let two = bigint.BigUint.from_u64(2u64)
+    var r = bigint.BigUint.zero()
+    var r_inv = bigint.BigUint.zero()
+    var found = false
+    var buf = Vec.[u8].new()
+    Vec.resize(inout buf, k, 0u8)
+
+    for _ in 0usize..64usize {
+        {
+            var bm = Vec.as_mut_slice(inout buf)
+            csprng.Csprng.fill_bytes(inout rng, inout bm)
+        }
+        var cand_raw = bigint.BigUint.from_be_bytes(Vec.as_slice(buf))
+        let (qc_tmp, cand_tmp) = bigint.BigUint.div_rem(in cand_raw, in sk.n) catch |_| {
+            zeroize_biguint(inout cand_raw)
+            continue
+        }
+        zeroize_biguint(inout cand_raw)
+        var qc_v = move qc_tmp
+        var cand = move cand_tmp
+        zeroize_biguint(inout qc_v)
+        if bigint.BigUint.cmp(in cand, in two) < 0 {
+            zeroize_biguint(inout cand)
+            continue
+        }
+        match bigint.BigUint.mod_inv(in cand, in sk.n) {
+            .Some(inv) => {
+                r = move cand
+                r_inv = move inv
+                found = true
+                break
+            }
+            .None => {
+                zeroize_biguint(inout cand)
+            }
+        }
+    }
+    zeroize_vec(inout buf)
+    if !found {
+        fail RsaError.SigningFailed
+    }
+
+    var r_e = bigint.BigUint.mod_pow(in r, in sk.e, in sk.n) catch |_| {
+        zeroize_biguint(inout r)
+        zeroize_biguint(inout r_inv)
+        fail RsaError.SigningFailed
+    }
+    zeroize_biguint(inout r)
+
+    var prod_blind = bigint.BigUint.mul(in c, in r_e)
+    zeroize_biguint(inout r_e)
+    let (qb_tmp, cb_tmp) = bigint.BigUint.div_rem(in prod_blind, in sk.n) catch |_| {
+        zeroize_biguint(inout prod_blind)
+        zeroize_biguint(inout r_inv)
+        fail RsaError.SigningFailed
+    }
+    zeroize_biguint(inout prod_blind)
+    var qb_v = move qb_tmp
+    var c_blind = move cb_tmp
+    zeroize_biguint(inout qb_v)
+
+    var m_blind = rsa_crt_raw(in sk, in c_blind) catch |e| {
+        zeroize_biguint(inout c_blind)
+        zeroize_biguint(inout r_inv)
+        fail e
+    }
+    zeroize_biguint(inout c_blind)
+
+    var prod_unblind = bigint.BigUint.mul(in m_blind, in r_inv)
+    zeroize_biguint(inout m_blind)
+    zeroize_biguint(inout r_inv)
+    let (qu_tmp, m_tmp) = bigint.BigUint.div_rem(in prod_unblind, in sk.n) catch |_| {
+        zeroize_biguint(inout prod_unblind)
+        fail RsaError.SigningFailed
+    }
+    zeroize_biguint(inout prod_unblind)
+    var qu_v = move qu_tmp
+    var m = move m_tmp
+    zeroize_biguint(inout qu_v)
+
+    // Verify final unblinded result against public key.
+    var check = bigint.BigUint.mod_pow(in m, in sk.e, in sk.n) catch |_| {
+        zeroize_biguint(inout m)
+        fail RsaError.SigningFailed
+    }
+    let ok = bigint.BigUint.eq(in check, in c)
+    zeroize_biguint(inout check)
+    if !ok {
+        zeroize_biguint(inout m)
+        fail RsaError.SigningFailed
+    }
+    move m
+}
+
+// Runs blinded Garner CRT using OS entropy, falling back to a key-derived CSPRNG seed.
+fn rsa_crt_default(in sk: RsaPrivateKey, in c: bigint.BigUint) -> bigint.BigUint needs Alloc fails RsaError {
+    var rng = csprng.Csprng.from_os_entropy() catch |_| {
+        var d_bytes = bigint.BigUint.to_be_bytes(in sk.d)
+        var c_bytes = bigint.BigUint.to_be_bytes(in c)
+        var h = sha256.Sha256.new()
+        sha256.Sha256.update(inout h, Vec.as_slice(d_bytes))
+        sha256.Sha256.update(inout h, Vec.as_slice(c_bytes))
+        var seed = sha256.Sha256.finish(inout h)
+        sha256.Sha256.zeroize_state(inout h)
+        zeroize_vec(inout d_bytes)
+        zeroize_vec(inout c_bytes)
+        let det_rng = csprng.Csprng.from_seed(seed)
+        var sm = Slice.as_mut(inout seed)
+        ct.zeroize(inout sm)
+        move det_rng
+    }
+    let res = rsa_crt_blinded(in sk, in c, inout rng) catch |e| {
+        csprng.Csprng.zeroize(inout rng)
+        fail e
+    }
+    csprng.Csprng.zeroize(inout rng)
+    move res
+}
+
+// Encodes m into a fixed k-byte big-endian buffer in one allocation without leaking byte length.
+fn biguint_to_be_bytes_fixed(in m: bigint.BigUint, k: usize) -> Vec[u8] needs Alloc fails RsaError {
+    var out = Vec.[u8].with_capacity(k)
+    for _ in 0usize..k {
+        Vec.push(inout out, 0u8)
+    }
+    let n_limbs = Vec.len(m.limbs)
+    for pos in 0usize..k {
+        let limb_idx = pos / 4usize
+        let shift = u32.from((pos % 4usize) * 8usize)
+        let limb = if limb_idx < n_limbs {
+            m.limbs[limb_idx]
+        } else {
+            0u32
+        }
+        out[(k - 1usize) - pos] = u8.trunc((limb >> shift) & 0xFFu32)
+    }
+    var overflow: u32 = 0u32
+    for li in 0usize..n_limbs {
+        let base = li * 4usize
+        if base >= k {
+            overflow = overflow | m.limbs[li]
+        } else if (base + 4usize) > k {
+            let keep_bits = u32.from((k - base) * 8usize)
+            overflow = overflow | (m.limbs[li] >> keep_bits)
+        }
+    }
+    if overflow != 0u32 {
+        zeroize_vec(inout out)
+        fail RsaError.DecryptionFailed
+    }
+    move out
 }
 
 fn append_digest_info_prefix(inout dst: Vec[u8], hash: RsaHash) needs Alloc {
@@ -948,6 +1793,480 @@ pub fn verify_pss(
     var dm = Slice.as_mut(inout digest.bytes)
     ct.zeroize(inout dm)
     ok
+}
+
+// ---- RFC 8017 Section 8 Signing (RSASSA-PKCS1-v1_5 and RSASSA-PSS) ----
+
+fn build_pkcs1v15_em(k: usize, hash: RsaHash, digest: view [u8]) -> Vec[u8] needs Alloc fails RsaError {
+    let h_len = RsaHash.digest_len(hash)
+    if Slice.len(digest) != h_len {
+        fail RsaError.HashMismatch
+    }
+    let t_len = 19usize + h_len
+    if k < (t_len + 11usize) {
+        fail RsaError.MessageTooLong
+    }
+    let ps_len = (k - t_len) - 3usize
+    var em = Vec.[u8].with_capacity(k)
+    Vec.push(inout em, 0x00u8)
+    Vec.push(inout em, 0x01u8)
+    for _ in 0usize..ps_len {
+        Vec.push(inout em, 0xFFu8)
+    }
+    Vec.push(inout em, 0x00u8)
+    append_digest_info_prefix(inout em, hash)
+    Vec.extend_from_slice(inout em, digest)
+    move em
+}
+
+// Signs a prehashed digest with RSASSA-PKCS1-v1_5 using blinded Garner CRT.
+pub fn sign_pkcs1v15_digest(
+    in sk: RsaPrivateKey,
+    hash: RsaHash,
+    digest: view [u8],
+) -> Vec[u8] needs Alloc fails RsaError {
+    if sk.mod_bits < MIN_RSA_BITS {
+        fail RsaError.InvalidKey
+    }
+    let k = sk.mod_bytes
+    var em = build_pkcs1v15_em(k, hash, digest)?
+    var em_int = bigint.BigUint.from_be_bytes(Vec.as_slice(em))
+    zeroize_vec(inout em)
+    var s_int = rsa_crt_default(in sk, in em_int) catch |e| {
+        zeroize_biguint(inout em_int)
+        fail e
+    }
+    zeroize_biguint(inout em_int)
+    let sig = match bigint.BigUint.to_be_bytes_padded(in s_int, k) {
+        .Some(v) => move v,
+        .None => {
+            zeroize_biguint(inout s_int)
+            fail RsaError.SigningFailed
+        }
+    }
+    zeroize_biguint(inout s_int)
+    move sig
+}
+
+// Signs msg with RFC 8017 Section 8.2.1 RSASSA-PKCS1-v1_5 using blinded Garner CRT.
+pub fn sign_pkcs1v15(
+    in sk: RsaPrivateKey,
+    hash: RsaHash,
+    msg: view [u8],
+) -> Vec[u8] needs Alloc fails RsaError {
+    var digest = HashBuf64.{ ..zeroed }
+    let d_len = compute_hash_into(hash, msg, inout digest)
+    let sig = sign_pkcs1v15_digest(
+        in sk,
+        hash,
+        Slice.sub(Slice.as_view(digest.bytes), 0usize, d_len),
+    ) catch |e| {
+        var dm = Slice.as_mut(inout digest.bytes)
+        ct.zeroize(inout dm)
+        fail e
+    }
+    var dm = Slice.as_mut(inout digest.bytes)
+    ct.zeroize(inout dm)
+    move sig
+}
+
+fn build_pss_em(mod_bits: usize, hash: RsaHash, digest: view [u8], salt: view [u8]) -> Vec[u8] needs Alloc fails RsaError {
+    let h_len = RsaHash.digest_len(hash)
+    if Slice.len(digest) != h_len {
+        fail RsaError.HashMismatch
+    }
+    let em_bits = mod_bits - 1usize
+    let em_len = (em_bits + 7usize) / 8usize
+    let s_len = Slice.len(salt)
+    if (s_len > em_len) or ((em_len - s_len) < (h_len + 2usize)) {
+        fail RsaError.MessageTooLong
+    }
+    var h_buf = HashBuf64.{ ..zeroed }
+    let _ = compute_pss_mprime_hash(hash, digest, salt, inout h_buf)
+    let h_view = Slice.sub(Slice.as_view(h_buf.bytes), 0usize, h_len)
+
+    let db_len = (em_len - h_len) - 1usize
+    let ps_len = (db_len - s_len) - 1usize
+    var db = Vec.[u8].with_capacity(db_len)
+    for _ in 0usize..ps_len {
+        Vec.push(inout db, 0x00u8)
+    }
+    Vec.push(inout db, 0x01u8)
+    Vec.extend_from_slice(inout db, salt)
+
+    var db_mask = mgf1(hash, h_view, db_len)
+    var em = Vec.[u8].with_capacity(em_len)
+    for i in 0usize..db_len {
+        Vec.push(inout em, db[i] ^ db_mask[i])
+    }
+    let zero_bits = (8usize * em_len) - em_bits
+    if zero_bits > 0usize {
+        let keep_mask = u8.trunc(0xFFu32 >> u32.trunc(zero_bits))
+        em[0usize] = em[0usize] & keep_mask
+    }
+    Vec.extend_from_slice(inout em, h_view)
+    Vec.push(inout em, 0xBCu8)
+
+    var hm = Slice.as_mut(inout h_buf.bytes)
+    ct.zeroize(inout hm)
+    zeroize_vec(inout db)
+    zeroize_vec(inout db_mask)
+    move em
+}
+
+// Signs a prehashed digest with RFC 8017 Section 8.1.1 RSASSA-PSS using an explicit salt.
+pub fn sign_pss_digest_with_salt(
+    in sk: RsaPrivateKey,
+    hash: RsaHash,
+    digest: view [u8],
+    salt: view [u8],
+) -> Vec[u8] needs Alloc fails RsaError {
+    if sk.mod_bits < MIN_RSA_BITS {
+        fail RsaError.InvalidKey
+    }
+    var em = build_pss_em(sk.mod_bits, hash, digest, salt)?
+    var em_int = bigint.BigUint.from_be_bytes(Vec.as_slice(em))
+    zeroize_vec(inout em)
+    var s_int = rsa_crt_default(in sk, in em_int) catch |e| {
+        zeroize_biguint(inout em_int)
+        fail e
+    }
+    zeroize_biguint(inout em_int)
+    let sig = match bigint.BigUint.to_be_bytes_padded(in s_int, sk.mod_bytes) {
+        .Some(v) => move v,
+        .None => {
+            zeroize_biguint(inout s_int)
+            fail RsaError.SigningFailed
+        }
+    }
+    zeroize_biguint(inout s_int)
+    move sig
+}
+
+// Signs msg with RFC 8017 Section 8.1.1 RSASSA-PSS using a caller-supplied deterministic salt.
+pub fn sign_pss_with_salt(
+    in sk: RsaPrivateKey,
+    hash: RsaHash,
+    salt: view [u8],
+    msg: view [u8],
+) -> Vec[u8] needs Alloc fails RsaError {
+    var digest = HashBuf64.{ ..zeroed }
+    let d_len = compute_hash_into(hash, msg, inout digest)
+    let sig = sign_pss_digest_with_salt(
+        in sk,
+        hash,
+        Slice.sub(Slice.as_view(digest.bytes), 0usize, d_len),
+        salt,
+    ) catch |e| {
+        var dm = Slice.as_mut(inout digest.bytes)
+        ct.zeroize(inout dm)
+        fail e
+    }
+    var dm = Slice.as_mut(inout digest.bytes)
+    ct.zeroize(inout dm)
+    move sig
+}
+
+// Signs msg with RFC 8017 Section 8.1.1 RSASSA-PSS using random salt and blinded Garner CRT.
+pub fn sign_pss(
+    in sk: RsaPrivateKey,
+    hash: RsaHash,
+    salt_len: usize,
+    msg: view [u8],
+    inout rng: csprng.Csprng,
+) -> Vec[u8] needs Alloc fails RsaError {
+    if sk.mod_bits < MIN_RSA_BITS {
+        fail RsaError.InvalidKey
+    }
+    let h_len = RsaHash.digest_len(hash)
+    let em_bits = sk.mod_bits - 1usize
+    let em_len = (em_bits + 7usize) / 8usize
+    if (salt_len > em_len) or ((em_len - salt_len) < (h_len + 2usize)) {
+        fail RsaError.MessageTooLong
+    }
+    var salt = Vec.[u8].new()
+    if salt_len > 0usize {
+        Vec.resize(inout salt, salt_len, 0u8)
+        var sm = Vec.as_mut_slice(inout salt)
+        csprng.Csprng.fill_bytes(inout rng, inout sm)
+    }
+    var digest = HashBuf64.{ ..zeroed }
+    let d_len = compute_hash_into(hash, msg, inout digest)
+    var em = build_pss_em(
+        sk.mod_bits,
+        hash,
+        Slice.sub(Slice.as_view(digest.bytes), 0usize, d_len),
+        Vec.as_slice(salt),
+    ) catch |e| {
+        zeroize_vec(inout salt)
+        var dm = Slice.as_mut(inout digest.bytes)
+        ct.zeroize(inout dm)
+        fail e
+    }
+    zeroize_vec(inout salt)
+    var dm = Slice.as_mut(inout digest.bytes)
+    ct.zeroize(inout dm)
+
+    var em_int = bigint.BigUint.from_be_bytes(Vec.as_slice(em))
+    zeroize_vec(inout em)
+    var s_int = rsa_crt_blinded(in sk, in em_int, inout rng) catch |e| {
+        zeroize_biguint(inout em_int)
+        fail e
+    }
+    zeroize_biguint(inout em_int)
+    let sig = match bigint.BigUint.to_be_bytes_padded(in s_int, sk.mod_bytes) {
+        .Some(v) => move v,
+        .None => {
+            zeroize_biguint(inout s_int)
+            fail RsaError.SigningFailed
+        }
+    }
+    zeroize_biguint(inout s_int)
+    move sig
+}
+
+// ---- RFC 8017 Section 7.1 RSAES-OAEP Encryption and Constant-Time Decryption ----
+
+// Encrypts plaintext under RFC 8017 Section 7.1.1 RSAES-OAEP using an explicit hLen seed.
+pub fn encrypt_oaep_with_seed(
+    in pk: RsaPublicKey,
+    hash: RsaHash,
+    label: view [u8],
+    plaintext: view [u8],
+    seed: view [u8],
+) -> Vec[u8] needs Alloc fails RsaError {
+    if pk.pss_only {
+        fail RsaError.UnsupportedAlgorithm
+    }
+    if pk.mod_bits < MIN_RSA_BITS {
+        fail RsaError.InvalidKey
+    }
+    let k = pk.mod_bytes
+    let h_len = RsaHash.digest_len(hash)
+    if Slice.len(seed) != h_len {
+        fail RsaError.InvalidPadding
+    }
+    let overhead = (2usize * h_len) + 2usize
+    if (k < overhead) or (Slice.len(plaintext) > (k - overhead)) {
+        fail RsaError.MessageTooLong
+    }
+
+    var l_hash = HashBuf64.{ ..zeroed }
+    let _ = compute_hash_into(hash, label, inout l_hash)
+    let db_len = (k - h_len) - 1usize
+    let ps_len = (k - Slice.len(plaintext)) - overhead
+
+    var db = Vec.[u8].with_capacity(db_len)
+    Vec.extend_from_slice(inout db, Slice.sub(Slice.as_view(l_hash.bytes), 0usize, h_len))
+    for _ in 0usize..ps_len {
+        Vec.push(inout db, 0x00u8)
+    }
+    Vec.push(inout db, 0x01u8)
+    Vec.extend_from_slice(inout db, plaintext)
+
+    var db_mask = mgf1(hash, seed, db_len)
+    var masked_db = Vec.[u8].with_capacity(db_len)
+    for i in 0usize..db_len {
+        Vec.push(inout masked_db, db[i] ^ db_mask[i])
+    }
+    var seed_mask = mgf1(hash, Vec.as_slice(masked_db), h_len)
+    var em = Vec.[u8].with_capacity(k)
+    Vec.push(inout em, 0x00u8)
+    for i in 0usize..h_len {
+        Vec.push(inout em, seed[i] ^ seed_mask[i])
+    }
+    Vec.extend_from_slice(inout em, Vec.as_slice(masked_db))
+
+    var lm = Slice.as_mut(inout l_hash.bytes)
+    ct.zeroize(inout lm)
+    zeroize_vec(inout db)
+    zeroize_vec(inout db_mask)
+    zeroize_vec(inout masked_db)
+    zeroize_vec(inout seed_mask)
+
+    var m_int = bigint.BigUint.from_be_bytes(Vec.as_slice(em))
+    zeroize_vec(inout em)
+    let c_int = bigint.BigUint.mod_pow(in m_int, in pk.e, in pk.n) catch |_| {
+        zeroize_biguint(inout m_int)
+        fail RsaError.InvalidKey
+    }
+    zeroize_biguint(inout m_int)
+    match bigint.BigUint.to_be_bytes_padded(in c_int, k) {
+        .Some(v) => move v,
+        .None => fail RsaError.InvalidKey,
+    }
+}
+
+// Encrypts plaintext under RFC 8017 Section 7.1.1 RSAES-OAEP using fresh CSPRNG seed bytes.
+pub fn encrypt_oaep(
+    in pk: RsaPublicKey,
+    hash: RsaHash,
+    label: view [u8],
+    plaintext: view [u8],
+    inout rng: csprng.Csprng,
+) -> Vec[u8] needs Alloc fails RsaError {
+    let h_len = RsaHash.digest_len(hash)
+    var seed = HashBuf64.{ ..zeroed }
+    {
+        var sm = Slice.sub(Slice.as_mut(inout seed.bytes), 0usize, h_len)
+        csprng.Csprng.fill_bytes(inout rng, inout sm)
+    }
+    let ct_out = encrypt_oaep_with_seed(
+        in pk,
+        hash,
+        label,
+        plaintext,
+        Slice.sub(Slice.as_view(seed.bytes), 0usize, h_len),
+    ) catch |e| {
+        var sm = Slice.as_mut(inout seed.bytes)
+        ct.zeroize(inout sm)
+        fail e
+    }
+    var sm = Slice.as_mut(inout seed.bytes)
+    ct.zeroize(inout sm)
+    move ct_out
+}
+
+// Unpads an OAEP encoded message in constant time, failing with opaque RsaError.DecryptionFailed.
+fn unpad_oaep_constant_time(
+    hash: RsaHash,
+    label: view [u8],
+    em: view [u8],
+) -> Vec[u8] needs Alloc fails RsaError {
+    let k = Slice.len(em)
+    let h_len = RsaHash.digest_len(hash)
+    if k < ((2usize * h_len) + 2usize) {
+        fail RsaError.DecryptionFailed
+    }
+    let y_ok = ct.eq_u8(em[0usize], 0u8)
+    let db_len = (k - h_len) - 1usize
+    let masked_seed = Slice.sub(em, 1usize, 1usize + h_len)
+    let masked_db = Slice.sub(em, 1usize + h_len, k)
+
+    var seed_mask = mgf1(hash, masked_db, h_len)
+    var seed = Vec.[u8].with_capacity(h_len)
+    for i in 0usize..h_len {
+        Vec.push(inout seed, masked_seed[i] ^ seed_mask[i])
+    }
+    var db_mask = mgf1(hash, Vec.as_slice(seed), db_len)
+    var db = Vec.[u8].with_capacity(db_len)
+    for i in 0usize..db_len {
+        Vec.push(inout db, masked_db[i] ^ db_mask[i])
+    }
+
+    var l_hash = HashBuf64.{ ..zeroed }
+    let _ = compute_hash_into(hash, label, inout l_hash)
+
+    // Constant-time comparison of lHash' against lHash.
+    var lhash_diff: u8 = 0u8
+    for i in 0usize..h_len {
+        lhash_diff = lhash_diff | (db[i] ^ l_hash.bytes[i])
+    }
+    let lhash_ok = ct.eq_u8(lhash_diff, 0u8)
+
+    // Constant-time scan of PS || 0x01 || M without branching on padding structure.
+    var looking_for_one: u8 = 1u8
+    var valid_sep: u8 = 0u8
+    var msg_start: usize = db_len
+    for i in h_len..db_len {
+        let b = db[i]
+        let is_zero = ct.eq_u8(b, 0u8)
+        let is_one = ct.eq_u8(b, 1u8)
+        let found_one = looking_for_one & is_one
+        valid_sep = valid_sep | found_one
+        let next_start = u64.from(i + 1usize)
+        let cur_start = u64.from(msg_start)
+        msg_start = usize.trunc(ct.select_u64(u64.from(found_one), next_start, cur_start))
+        looking_for_one = looking_for_one & is_zero
+    }
+
+    let all_ok = y_ok & lhash_ok & valid_sep
+    var lm = Slice.as_mut(inout l_hash.bytes)
+    ct.zeroize(inout lm)
+    zeroize_vec(inout seed_mask)
+    zeroize_vec(inout seed)
+    zeroize_vec(inout db_mask)
+
+    if all_ok != 1u8 {
+        zeroize_vec(inout db)
+        fail RsaError.DecryptionFailed
+    }
+    let pt_len = db_len - msg_start
+    var pt = Vec.[u8].with_capacity(pt_len)
+    Vec.extend_from_slice(inout pt, Slice.sub(Vec.as_slice(db), msg_start, db_len))
+    zeroize_vec(inout db)
+    move pt
+}
+
+// Decrypts ciphertext under RFC 8017 Section 7.1.2 RSAES-OAEP with blinded CRT and Manger defense.
+pub fn decrypt_oaep_with_rng(
+    in sk: RsaPrivateKey,
+    hash: RsaHash,
+    label: view [u8],
+    ciphertext: view [u8],
+    inout rng: csprng.Csprng,
+) -> Vec[u8] needs Alloc fails RsaError {
+    let k = sk.mod_bytes
+    let h_len = RsaHash.digest_len(hash)
+    if (sk.mod_bits < MIN_RSA_BITS) or (Slice.len(ciphertext) != k) or (k < ((2usize * h_len) + 2usize)) {
+        fail RsaError.DecryptionFailed
+    }
+    var c_int = bigint.BigUint.from_be_bytes(ciphertext)
+    if bigint.BigUint.cmp(in c_int, in sk.n) >= 0 {
+        zeroize_biguint(inout c_int)
+        fail RsaError.DecryptionFailed
+    }
+    var m_int = rsa_crt_blinded(in sk, in c_int, inout rng) catch |_| {
+        zeroize_biguint(inout c_int)
+        fail RsaError.DecryptionFailed
+    }
+    zeroize_biguint(inout c_int)
+    var em = biguint_to_be_bytes_fixed(in m_int, k) catch |_| {
+        zeroize_biguint(inout m_int)
+        fail RsaError.DecryptionFailed
+    }
+    zeroize_biguint(inout m_int)
+    let pt = unpad_oaep_constant_time(hash, label, Vec.as_slice(em)) catch |_| {
+        zeroize_vec(inout em)
+        fail RsaError.DecryptionFailed
+    }
+    zeroize_vec(inout em)
+    move pt
+}
+
+// Decrypts ciphertext under RFC 8017 Section 7.1.2 RSAES-OAEP with default blinded CRT.
+pub fn decrypt_oaep(
+    in sk: RsaPrivateKey,
+    hash: RsaHash,
+    label: view [u8],
+    ciphertext: view [u8],
+) -> Vec[u8] needs Alloc fails RsaError {
+    let k = sk.mod_bytes
+    let h_len = RsaHash.digest_len(hash)
+    if (sk.mod_bits < MIN_RSA_BITS) or (Slice.len(ciphertext) != k) or (k < ((2usize * h_len) + 2usize)) {
+        fail RsaError.DecryptionFailed
+    }
+    var c_int = bigint.BigUint.from_be_bytes(ciphertext)
+    if bigint.BigUint.cmp(in c_int, in sk.n) >= 0 {
+        zeroize_biguint(inout c_int)
+        fail RsaError.DecryptionFailed
+    }
+    var m_int = rsa_crt_default(in sk, in c_int) catch |_| {
+        zeroize_biguint(inout c_int)
+        fail RsaError.DecryptionFailed
+    }
+    zeroize_biguint(inout c_int)
+    var em = biguint_to_be_bytes_fixed(in m_int, k) catch |_| {
+        zeroize_biguint(inout m_int)
+        fail RsaError.DecryptionFailed
+    }
+    zeroize_biguint(inout m_int)
+    let pt = unpad_oaep_constant_time(hash, label, Vec.as_slice(em)) catch |_| {
+        zeroize_vec(inout em)
+        fail RsaError.DecryptionFailed
+    }
+    zeroize_vec(inout em)
+    move pt
 }
 
 fn rsa_hex_nibble(ch: u8) -> u8 {
