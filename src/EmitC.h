@@ -57,4 +57,8 @@ SplitCProgram emitProgramC11Split(const AstPool& ast, const StringPool& strings,
 std::string emitProgramCHeader(const AstPool& ast, const StringPool& strings, const SemaResult& sema,
                                const std::string& exportPrefix);
 
+// Emit a self-contained C++23 RAII header wrapping the public C-ABI items of the entry module.
+std::string emitProgramCppHeader(const AstPool& ast, const StringPool& strings, const SemaResult& sema,
+                                 const std::string& exportPrefix);
+
 } // namespace Stria

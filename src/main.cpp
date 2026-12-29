@@ -746,11 +746,11 @@ void printUsage()
         << "  stria check [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>] "
            "[--cache-dir <dir>] [--json] <file.stria | dir | stria.toml>...\n"
         << "  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>] "
-           "[--depfile <out.d>] [--symbols] [--offline] [--override <name>=<path>]\n"
+           "[--emit-cpp-header <out.hpp>] [--depfile <out.d>] [--symbols] [--offline] [--override <name>=<path>]\n"
         << "  stria build <file.stria | dir | stria.toml> [-o <output>] [--target <target>] [--emit-obj] "
-           "[--emit <exe|staticlib|cdylib>] [--emit-header <out.h>] [--depfile <out.d>] [--cc <compiler>] "
-           "[--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--keep-c] [--symbols] [--offline] "
-           "[--override <name>=<path>]\n"
+           "[--emit <exe|staticlib|cdylib>] [--emit-header <out.h>] [--emit-cpp-header <out.hpp>] [--depfile <out.d>] "
+           "[--cc <compiler>] [--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--keep-c] [--symbols] "
+           "[--offline] [--override <name>=<path>]\n"
         << "  stria build-native <file.stria | dir | stria.toml> -o <output> [--target <target>] [--emit-obj] "
            "[--link <lib>] [--rpath <dir>] [--dynamic-linker <path>] [--depfile <out.d>] [--cache-dir <dir>] "
            "[--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n"
@@ -1375,7 +1375,8 @@ bool writeDepfile(const std::filesystem::path& depfilePath, const std::filesyste
 bool compileToC(const std::string& path, Stria::SourceManager& sources, Stria::StringPool& strings,
                 Stria::DiagSink& diags, std::string& outC, std::string& defaultOutName, NativeBuildInfo& outBuildInfo,
                 bool libraryMode = false, std::string* outHeader = nullptr, const Stria::LoadOptions& loadOpts = {},
-                bool emitLineDirectives = false, std::vector<std::string>* outDeps = nullptr)
+                bool emitLineDirectives = false, std::vector<std::string>* outDeps = nullptr,
+                std::string* outCppHeader = nullptr)
 {
     Stria::AstPool ast;
     Stria::Program program;
@@ -1412,6 +1413,9 @@ bool compileToC(const std::string& path, Stria::SourceManager& sources, Stria::S
     }
     if (outHeader != nullptr) {
         *outHeader = Stria::emitProgramCHeader(ast, strings, sema, exportPrefix);
+    }
+    if (outCppHeader != nullptr) {
+        *outCppHeader = Stria::emitProgramCppHeader(ast, strings, sema, exportPrefix);
     }
     return true;
 }
@@ -1968,6 +1972,8 @@ int main(int argc, char** argv)
         std::string emitCppPath;
         std::string emitHeaderPath;
         bool emitHeaderFlag = false;
+        std::string emitCppHeaderPath;
+        bool emitCppHeaderFlag = false;
         std::string depfilePath;
         bool depfileFlag = false;
         bool libMode = false;
@@ -2021,6 +2027,16 @@ int main(int argc, char** argv)
             } else if (arg.starts_with("--emit-header=")) {
                 emitHeaderFlag = true;
                 emitHeaderPath = std::string(arg.substr(14));
+            } else if (arg == "--emit-cpp-header") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria emit-c: missing value for '--emit-cpp-header'\n";
+                    return 1;
+                }
+                emitCppHeaderFlag = true;
+                emitCppHeaderPath = argv[++i];
+            } else if (arg.starts_with("--emit-cpp-header=")) {
+                emitCppHeaderFlag = true;
+                emitCppHeaderPath = std::string(arg.substr(18));
             } else if (arg == "--depfile") {
                 if (i + 1 >= argc) {
                     std::cerr << "stria emit-c: missing value for '--depfile'\n";
@@ -2063,12 +2079,20 @@ int main(int argc, char** argv)
             std::cerr << "stria emit-c: '--emit-header' requires a non-empty path\n";
             return 1;
         }
+        if (emitCppHeaderFlag && emitCppHeaderPath.empty()) {
+            std::cerr << "stria emit-c: '--emit-cpp-header' requires a non-empty path\n";
+            return 1;
+        }
         if (depfileFlag && depfilePath.empty()) {
             std::cerr << "stria emit-c: '--depfile' requires a non-empty path\n";
             return 1;
         }
         if (emitHeaderFlag && !libMode) {
             std::cerr << "stria emit-c: '--emit-header' requires '--lib'\n";
+            return 1;
+        }
+        if (emitCppHeaderFlag && !libMode) {
+            std::cerr << "stria emit-c: '--emit-cpp-header' requires '--lib'\n";
             return 1;
         }
         if (inputPath.empty()) {
@@ -2080,12 +2104,13 @@ int main(int argc, char** argv)
         Stria::DiagSink diags;
         std::string cCode;
         std::string headerCode;
+        std::string cppHeaderCode;
         std::string defaultOutName;
         NativeBuildInfo buildInfo;
         std::vector<std::string> depInputs;
         if (!compileToC(inputPath, sources, strings, diags, cCode, defaultOutName, buildInfo, libMode,
                         emitHeaderPath.empty() ? nullptr : &headerCode, loadOpts, symbols,
-                        depfileFlag ? &depInputs : nullptr)) {
+                        depfileFlag ? &depInputs : nullptr, emitCppHeaderPath.empty() ? nullptr : &cppHeaderCode)) {
             std::cerr << diags.renderHuman(sources);
             return 1;
         }
@@ -2113,13 +2138,21 @@ int main(int argc, char** argv)
                 return 1;
             }
         }
+        if (!emitCppHeaderPath.empty()) {
+            if (!writeFileText(emitCppHeaderPath, cppHeaderCode, ioErr)) {
+                std::cerr << "stria emit-c: " << ioErr << '\n';
+                return 1;
+            }
+        }
         if (depfileFlag) {
             const std::filesystem::path depTarget = !outputPath.empty()
                 ? std::filesystem::path(outputPath)
                 : (!emitHeaderPath.empty()
                        ? std::filesystem::path(emitHeaderPath)
-                       : std::filesystem::path((defaultOutName.empty() ? std::string("a.out") : defaultOutName)
-                                               + ".c"));
+                       : (!emitCppHeaderPath.empty()
+                              ? std::filesystem::path(emitCppHeaderPath)
+                              : std::filesystem::path((defaultOutName.empty() ? std::string("a.out") : defaultOutName)
+                                                      + ".c")));
             if (!writeDepfile(depfilePath, depTarget, depInputs, ioErr)) {
                 std::cerr << "stria emit-c: " << ioErr << '\n';
                 return 1;
@@ -2301,6 +2334,8 @@ int main(int argc, char** argv)
         bool emitObj = false;
         std::string emitHeaderPath;
         bool emitHeaderFlag = false;
+        std::string emitCppHeaderPath;
+        bool emitCppHeaderFlag = false;
         std::string depfilePath;
         bool depfileFlag = false;
         std::string cc = "cc";
@@ -2383,6 +2418,16 @@ int main(int argc, char** argv)
             } else if (!isRun && arg.starts_with("--emit-header=")) {
                 emitHeaderFlag = true;
                 emitHeaderPath = std::string(arg.substr(14));
+            } else if (!isRun && arg == "--emit-cpp-header") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria " << cmd << ": missing value for '--emit-cpp-header'\n";
+                    return 1;
+                }
+                emitCppHeaderFlag = true;
+                emitCppHeaderPath = argv[++i];
+            } else if (!isRun && arg.starts_with("--emit-cpp-header=")) {
+                emitCppHeaderFlag = true;
+                emitCppHeaderPath = std::string(arg.substr(18));
             } else if (!isRun && arg == "--depfile") {
                 if (i + 1 >= argc) {
                     std::cerr << "stria " << cmd << ": missing value for '--depfile'\n";
@@ -2472,12 +2517,20 @@ int main(int argc, char** argv)
             std::cerr << "stria " << cmd << ": '--emit-header' requires a non-empty path\n";
             return 1;
         }
+        if (emitCppHeaderFlag && emitCppHeaderPath.empty()) {
+            std::cerr << "stria " << cmd << ": '--emit-cpp-header' requires a non-empty path\n";
+            return 1;
+        }
         if (depfileFlag && depfilePath.empty()) {
             std::cerr << "stria " << cmd << ": '--depfile' requires a non-empty path\n";
             return 1;
         }
         if (emitHeaderFlag && emitKind == EmitKind::Exe) {
             std::cerr << "stria " << cmd << ": '--emit-header' requires '--emit staticlib' or '--emit cdylib'\n";
+            return 1;
+        }
+        if (emitCppHeaderFlag && emitKind == EmitKind::Exe) {
+            std::cerr << "stria " << cmd << ": '--emit-cpp-header' requires '--emit staticlib' or '--emit cdylib'\n";
             return 1;
         }
         if (inputPath.empty()) {
@@ -2494,10 +2547,10 @@ int main(int argc, char** argv)
                 std::cerr << "stria " << cmd << ": '--backend=c' cannot be combined with '--target' or '--emit-obj'\n";
                 return 1;
             }
-            if (emitKind != EmitKind::Exe || emitHeaderFlag || ccFlag || keepC || symbols) {
+            if (emitKind != EmitKind::Exe || emitHeaderFlag || emitCppHeaderFlag || ccFlag || keepC || symbols) {
                 std::cerr << "stria " << cmd
-                          << ": C-backend flags (--emit staticlib/cdylib, --emit-header, --cc, --keep-c, --symbols) "
-                             "cannot be combined with --target, --emit-obj, or --backend=native\n";
+                          << ": C-backend flags (--emit staticlib/cdylib, --emit-header, --emit-cpp-header, --cc, "
+                             "--keep-c, --symbols) cannot be combined with --target, --emit-obj, or --backend=native\n";
                 return 1;
             }
             const std::string useTarget = hasTargetFlag ? targetArg : std::string("x86_64-linux-elf");
@@ -2568,6 +2621,8 @@ int main(int argc, char** argv)
         cacheReq.keepC = keepC;
         cacheReq.hasHeader = !emitHeaderPath.empty();
         cacheReq.headerPath = emitHeaderPath;
+        cacheReq.hasCppHeader = !emitCppHeaderPath.empty();
+        cacheReq.cppHeaderPath = emitCppHeaderPath;
         cacheReq.exportPrefix = libraryMode ? exportPrefix : std::string{};
         cacheReq.ccArg = cc;
         cacheReq.offline = loadOpts.offline;
@@ -2612,7 +2667,8 @@ int main(int argc, char** argv)
             } else {
                 const auto stampPath = Stria::buildStampPath(cacheDir, persistentOutPath);
                 if (Stria::verifyBuildCacheHit(stampPath, *cacheKey, persistentOutPath,
-                                               /*requireExecutable=*/emitKind == EmitKind::Exe, emitHeaderPath)) {
+                                               /*requireExecutable=*/emitKind == EmitKind::Exe, emitHeaderPath,
+                                               /*noFollowOutput=*/false, emitCppHeaderPath)) {
                     if (depfileFlag) {
                         const auto deps = collectDepfileInputs(program, ast, strings);
                         std::string depErr;
@@ -2620,7 +2676,9 @@ int main(int argc, char** argv)
                             std::cerr << "stria " << cmd << ": " << depErr << '\n';
                             return 1;
                         }
-                        refreshStaleOutputMtimes(deps, {persistentOutPath, std::filesystem::path(emitHeaderPath)});
+                        refreshStaleOutputMtimes(deps,
+                                                 {persistentOutPath, std::filesystem::path(emitHeaderPath),
+                                                  std::filesystem::path(emitCppHeaderPath)});
                     }
                     if (incremental || cacheStats) {
                         std::cout << "incremental build: " << program.modules.size() << " cached, 0 rebuilt\n";
@@ -2663,6 +2721,7 @@ int main(int argc, char** argv)
         size_t splitObjCached = 0;
         size_t splitObjRebuilt = 0;
         std::string headerCode;
+        std::string cppHeaderCode;
         const bool canUseSplitC11 = useSplitIncremental && buildInfo.cSources.empty()
             && buildInfo.cppBridgeSource.empty() && buildInfo.externLinkLibs.empty() && buildInfo.cIncludeDirs.empty()
             && buildInfo.cDefines.empty();
@@ -2700,6 +2759,9 @@ int main(int argc, char** argv)
             if (!emitHeaderPath.empty()) {
                 headerCode = Stria::emitProgramCHeader(ast, strings, sema, exportPrefix);
             }
+            if (!emitCppHeaderPath.empty()) {
+                cppHeaderCode = Stria::emitProgramCppHeader(ast, strings, sema, exportPrefix);
+            }
             if (!diags.diagnostics().empty()) {
                 std::cerr << diags.renderHuman(sources);
             }
@@ -2723,6 +2785,12 @@ int main(int argc, char** argv)
 
         if (!emitHeaderPath.empty()) {
             if (!writeFileText(emitHeaderPath, headerCode, err)) {
+                std::cerr << "stria " << cmd << ": " << err << '\n';
+                return 1;
+            }
+        }
+        if (!emitCppHeaderPath.empty()) {
+            if (!writeFileText(emitCppHeaderPath, cppHeaderCode, err)) {
                 std::cerr << "stria " << cmd << ": " << err << '\n';
                 return 1;
             }
@@ -2753,7 +2821,7 @@ int main(int argc, char** argv)
                 (void)Stria::storeRunCachedArtifact(cacheDir, *cacheKey, binPath);
             } else {
                 const auto stampPath = Stria::buildStampPath(cacheDir, binPath);
-                (void)Stria::storeBuildCacheStamp(stampPath, *cacheKey, binPath, emitHeaderPath);
+                (void)Stria::storeBuildCacheStamp(stampPath, *cacheKey, binPath, emitHeaderPath, emitCppHeaderPath);
             }
         }
 

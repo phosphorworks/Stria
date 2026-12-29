@@ -306,6 +306,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/NativeDynLinkCAbiTest.cpp
         tests/DynLinkCAbiThreadConformanceTest.cpp
         tests/CLibraryEmitTest.cpp
+        tests/CppExportAbiTest.cpp
         tests/StdEventMathTest.cpp
         tests/StdCliTestingTest.cpp
         tests/CliWorkflowTest.cpp

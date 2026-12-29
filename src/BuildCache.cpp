@@ -1138,6 +1138,11 @@ std::optional<std::string> computeBuildCacheKey(const Program& program, const As
         BuildCacheDetail::appendField(payload, "header_path",
                                       BuildCacheDetail::normalizeAbsolutePath(req.headerPath).string());
     }
+    if (req.hasCppHeader) {
+        BuildCacheDetail::appendField(payload, "has_cpp_header", "1");
+        BuildCacheDetail::appendField(payload, "cpp_header_path",
+                                      BuildCacheDetail::normalizeAbsolutePath(req.cppHeaderPath).string());
+    }
     BuildCacheDetail::appendField(payload, "export_prefix", req.exportPrefix);
     BuildCacheDetail::appendField(payload, "offline", req.offline ? "1" : "0");
     BuildCacheDetail::appendField(payload, "env_std", BuildCacheDetail::envValue("STRIA_STD_DIR"));
@@ -1355,13 +1360,18 @@ std::string formatBuildStamp(const BuildCacheStamp& stamp)
     out.append("header_hash=");
     out.append(stamp.headerHash);
     out.push_back('\n');
+    if (!stamp.cppHeaderHash.empty()) {
+        out.append("cpp_header_hash=");
+        out.append(stamp.cppHeaderHash);
+        out.push_back('\n');
+    }
     return out;
 }
 
 std::optional<BuildCacheStamp> parseBuildStamp(std::string_view text)
 {
     const auto lines = BuildCacheDetail::splitLinesTrimCr(text);
-    if (lines.size() != 4U || lines[0] != BuildCacheDetail::kBuildSchema) {
+    if ((lines.size() != 4U && lines.size() != 5U) || lines[0] != BuildCacheDetail::kBuildSchema) {
         return std::nullopt;
     }
     if (!lines[1].starts_with("input_hash=") || !lines[2].starts_with("output_hash=")
@@ -1372,10 +1382,19 @@ std::optional<BuildCacheStamp> parseBuildStamp(std::string_view text)
     stamp.inputHash = std::string(lines[1].substr(11U));
     stamp.outputHash = std::string(lines[2].substr(12U));
     stamp.headerHash = std::string(lines[3].substr(12U));
+    if (lines.size() == 5U) {
+        if (!lines[4].starts_with("cpp_header_hash=")) {
+            return std::nullopt;
+        }
+        stamp.cppHeaderHash = std::string(lines[4].substr(16U));
+    }
     if (!BuildCacheDetail::isHex64Lower(stamp.inputHash) || !BuildCacheDetail::isHex64Lower(stamp.outputHash)) {
         return std::nullopt;
     }
     if (!stamp.headerHash.empty() && !BuildCacheDetail::isHex64Lower(stamp.headerHash)) {
+        return std::nullopt;
+    }
+    if (!stamp.cppHeaderHash.empty() && !BuildCacheDetail::isHex64Lower(stamp.cppHeaderHash)) {
         return std::nullopt;
     }
     return stamp;
@@ -1383,7 +1402,8 @@ std::optional<BuildCacheStamp> parseBuildStamp(std::string_view text)
 
 bool verifyBuildCacheHit(const std::filesystem::path& stampPath, std::string_view expectedInputHash,
                          const std::filesystem::path& outputPath, bool requireExecutable,
-                         const std::filesystem::path& headerPath, bool noFollowOutput)
+                         const std::filesystem::path& headerPath, bool noFollowOutput,
+                         const std::filesystem::path& cppHeaderPath)
 {
     if (stampPath.empty() || outputPath.empty() || !BuildCacheDetail::isHex64Lower(expectedInputHash)) {
         return false;
@@ -1416,11 +1436,23 @@ bool verifyBuildCacheHit(const std::filesystem::path& stampPath, std::string_vie
     } else if (!stamp->headerHash.empty()) {
         return false;
     }
+    if (!cppHeaderPath.empty()) {
+        if (stamp->cppHeaderHash.empty()) {
+            return false;
+        }
+        const auto actualCppHdrHash = sha256RegularFileHex(cppHeaderPath);
+        if (!actualCppHdrHash || *actualCppHdrHash != stamp->cppHeaderHash) {
+            return false;
+        }
+    } else if (!stamp->cppHeaderHash.empty()) {
+        return false;
+    }
     return true;
 }
 
 bool storeBuildCacheStamp(const std::filesystem::path& stampPath, std::string_view inputHash,
-                          const std::filesystem::path& outputPath, const std::filesystem::path& headerPath)
+                          const std::filesystem::path& outputPath, const std::filesystem::path& headerPath,
+                          const std::filesystem::path& cppHeaderPath)
 {
     if (stampPath.empty() || !BuildCacheDetail::isHex64Lower(inputHash)) {
         return false;
@@ -1438,6 +1470,13 @@ bool storeBuildCacheStamp(const std::filesystem::path& stampPath, std::string_vi
             return false;
         }
         stamp.headerHash = *hdrHash;
+    }
+    if (!cppHeaderPath.empty()) {
+        const auto cppHdrHash = sha256RegularFileHex(cppHeaderPath);
+        if (!cppHdrHash) {
+            return false;
+        }
+        stamp.cppHeaderHash = *cppHdrHash;
     }
     const std::string text = formatBuildStamp(stamp);
     return BuildCacheDetail::writeFileAtomicRaw(stampPath, text, /*executable=*/false);

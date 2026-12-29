@@ -29,6 +29,8 @@ struct BuildCacheRequest
     bool keepC = false;
     bool hasHeader = false;
     std::string headerPath;
+    bool hasCppHeader = false;
+    std::string cppHeaderPath;
     std::string exportPrefix;
     std::string ccArg;
     bool offline = false;
@@ -41,6 +43,7 @@ struct BuildCacheStamp
     std::string inputHash;
     std::string outputHash;
     std::string headerHash;
+    std::string cppHeaderHash;
 };
 
 // Parsed fields of a check cache stamp file.
@@ -122,11 +125,13 @@ std::filesystem::path checkStampPath(const std::filesystem::path& cacheDir, cons
 // Verify a build cache stamp against expectedInputHash and the on-disk output artifact.
 bool verifyBuildCacheHit(const std::filesystem::path& stampPath, std::string_view expectedInputHash,
                          const std::filesystem::path& outputPath, bool requireExecutable,
-                         const std::filesystem::path& headerPath = {}, bool noFollowOutput = false);
+                         const std::filesystem::path& headerPath = {}, bool noFollowOutput = false,
+                         const std::filesystem::path& cppHeaderPath = {});
 
 // Write a build cache stamp atomically. Ignores I/O errors and returns false on failure.
 bool storeBuildCacheStamp(const std::filesystem::path& stampPath, std::string_view inputHash,
-                          const std::filesystem::path& outputPath, const std::filesystem::path& headerPath = {});
+                          const std::filesystem::path& outputPath, const std::filesystem::path& headerPath = {},
+                          const std::filesystem::path& cppHeaderPath = {});
 
 // Copy a compiled `stria run` executable into cacheDir atomically and write its stamp.
 bool storeRunCachedArtifact(const std::filesystem::path& cacheDir, std::string_view inputHash,
