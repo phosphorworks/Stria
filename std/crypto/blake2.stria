@@ -6,9 +6,12 @@ module std/crypto/blake2
 import std/crypto/ct as ct
 import std/encoding/bin as bin
 
+@flat
 pub enum Blake2Error {
     InvalidOutputLength,
     KeyTooLong,
+    SaltTooLong,
+    PersonalTooLong,
 }
 
 const BLAKE2B_IV: [u64; 8] = [
@@ -80,6 +83,52 @@ struct OutBuf64 {
 @flat
 struct OutBuf32 {
     bytes: [u8; 32],
+}
+
+fn zeroize_u64_8(inout words: [u64; 8]) {
+    let barrier = Atomic.[u64].new(0u64)
+    let z = Atomic.load(barrier, .seq_cst)
+    for i in 0usize..8usize {
+        words[i] = z
+    }
+    var acc: u64 = 0u64
+    for i in 0usize..8usize {
+        acc = acc | words[i]
+    }
+    Atomic.store(barrier, acc, .seq_cst)
+    let _ = Atomic.load(barrier, .seq_cst)
+}
+
+fn zeroize_u32_8(inout words: [u32; 8]) {
+    let barrier = Atomic.[u32].new(0u32)
+    let z = Atomic.load(barrier, .seq_cst)
+    for i in 0usize..8usize {
+        words[i] = z
+    }
+    var acc: u32 = 0u32
+    for i in 0usize..8usize {
+        acc = acc | words[i]
+    }
+    Atomic.store(barrier, acc, .seq_cst)
+    let _ = Atomic.load(barrier, .seq_cst)
+}
+
+fn blake2b_zeroize_state(inout st: Blake2bState) {
+    var buf_mut = Slice.as_mut(inout st.buf)
+    ct.zeroize(inout buf_mut)
+    zeroize_u64_8(inout st.h)
+    st.t_lo = 0u64
+    st.t_hi = 0u64
+    st.buf_len = 0usize
+}
+
+fn blake2s_zeroize_state(inout st: Blake2sState) {
+    var buf_mut = Slice.as_mut(inout st.buf)
+    ct.zeroize(inout buf_mut)
+    zeroize_u32_8(inout st.h)
+    st.t_lo = 0u32
+    st.t_hi = 0u32
+    st.buf_len = 0usize
 }
 
 fn zeroize_u64_16(inout words: [u64; 16]) {
@@ -203,8 +252,7 @@ fn blake2b_compute(key: view [u8], data: view [u8], out_len: usize) -> [u8; 64] 
     for i in 0usize..8usize {
         bin.write_u64_le(inout ms, i * 8usize, st.h[i])
     }
-    var buf_mut = Slice.as_mut(inout st.buf)
-    ct.zeroize(inout buf_mut)
+    blake2b_zeroize_state(inout st)
     out.bytes
 }
 
@@ -301,9 +349,292 @@ fn blake2s_compute(key: view [u8], data: view [u8], out_len: usize) -> [u8; 32] 
     for i in 0usize..8usize {
         bin.write_u32_le(inout ms, i * 4usize, st.h[i])
     }
-    var buf_mut = Slice.as_mut(inout st.buf)
-    ct.zeroize(inout buf_mut)
+    blake2s_zeroize_state(inout st)
     out.bytes
+}
+
+@flat
+struct ParamBuf16 {
+    bytes: [u8; 16],
+}
+
+@flat
+struct ParamBuf8 {
+    bytes: [u8; 8],
+}
+
+fn blake2b_update_state(inout st: Blake2bState, data: view [u8]) {
+    let n = Slice.len(data)
+    for i in 0usize..n {
+        if st.buf_len == 128usize {
+            blake2b_inc(inout st, 128u64)
+            blake2b_compress(inout st, false)
+            st.buf_len = 0usize
+        }
+        st.buf[st.buf_len] = data[i]
+        st.buf_len = st.buf_len + 1usize
+    }
+}
+
+fn blake2b_finalize_state(st: Blake2bState) -> [u8; 64] {
+    var cur = st
+    let final_b_len = cur.buf_len
+    blake2b_inc(inout cur, u64.from(final_b_len))
+    for i in cur.buf_len..128usize {
+        cur.buf[i] = 0u8
+    }
+    blake2b_compress(inout cur, true)
+
+    var out = OutBuf64.{ ..zeroed }
+    var ms = Slice.as_mut(inout out.bytes)
+    for i in 0usize..8usize {
+        bin.write_u64_le(inout ms, i * 8usize, cur.h[i])
+    }
+    blake2b_zeroize_state(inout cur)
+    out.bytes
+}
+
+fn blake2s_update_state(inout st: Blake2sState, data: view [u8]) {
+    let n = Slice.len(data)
+    for i in 0usize..n {
+        if st.buf_len == 64usize {
+            blake2s_inc(inout st, 64u32)
+            blake2s_compress(inout st, false)
+            st.buf_len = 0usize
+        }
+        st.buf[st.buf_len] = data[i]
+        st.buf_len = st.buf_len + 1usize
+    }
+}
+
+fn blake2s_finalize_state(st: Blake2sState) -> [u8; 32] {
+    var cur = st
+    let final_s_len = cur.buf_len
+    blake2s_inc(inout cur, u32.trunc(final_s_len))
+    for i in cur.buf_len..64usize {
+        cur.buf[i] = 0u8
+    }
+    blake2s_compress(inout cur, true)
+
+    var out = OutBuf32.{ ..zeroed }
+    var ms = Slice.as_mut(inout out.bytes)
+    for i in 0usize..8usize {
+        bin.write_u32_le(inout ms, i * 4usize, cur.h[i])
+    }
+    blake2s_zeroize_state(inout cur)
+    out.bytes
+}
+
+// Streaming RFC 7693 BLAKE2b hasher with optional key, salt, and personalization.
+@flat
+pub struct Blake2b {
+    st: Blake2bState,
+    out_len: usize,
+}
+
+impl Blake2b {
+    // Creates an unkeyed streaming BLAKE2b hasher with digest size out_len (1..=64).
+    pub fn new(out_len: usize) -> Self fails Blake2Error {
+        Self.new_with_params("", "", "", out_len)?
+    }
+
+    // Creates a keyed streaming BLAKE2b hasher with key up to 64 bytes and digest size out_len (1..=64).
+    pub fn new_keyed(key: view [u8], out_len: usize) -> Self fails Blake2Error {
+        Self.new_with_params(key, "", "", out_len)?
+    }
+
+    // Creates a streaming BLAKE2b hasher configured with RFC 7693 key, salt, and personalization parameters.
+    pub fn new_with_params(key: view [u8], salt: view [u8], personal: view [u8], out_len: usize) -> Self fails Blake2Error {
+        if (out_len == 0usize) or (out_len > 64usize) {
+            fail Blake2Error.InvalidOutputLength
+        }
+        let key_len = Slice.len(key)
+        if key_len > 64usize {
+            fail Blake2Error.KeyTooLong
+        }
+        let salt_len = Slice.len(salt)
+        if salt_len > 16usize {
+            fail Blake2Error.SaltTooLong
+        }
+        let pers_len = Slice.len(personal)
+        if pers_len > 16usize {
+            fail Blake2Error.PersonalTooLong
+        }
+
+        var st = Blake2bState.{ ..zeroed }
+        for i in 0usize..8usize {
+            st.h[i] = BLAKE2B_IV[i]
+        }
+        st.h[0usize] = st.h[0usize] ^ (0x01010000u64 ^ (u64.from(key_len) << 8u64) ^ u64.from(out_len))
+
+        if salt_len > 0usize {
+            var sb = ParamBuf16.{ ..zeroed }
+            for i in 0usize..salt_len {
+                sb.bytes[i] = salt[i]
+            }
+            let sv = Slice.as_view(sb.bytes)
+            st.h[4usize] = st.h[4usize] ^ bin.read_u64_le(sv, 0usize)
+            st.h[5usize] = st.h[5usize] ^ bin.read_u64_le(sv, 8usize)
+        }
+        if pers_len > 0usize {
+            var pb = ParamBuf16.{ ..zeroed }
+            for i in 0usize..pers_len {
+                pb.bytes[i] = personal[i]
+            }
+            let pv = Slice.as_view(pb.bytes)
+            st.h[6usize] = st.h[6usize] ^ bin.read_u64_le(pv, 0usize)
+            st.h[7usize] = st.h[7usize] ^ bin.read_u64_le(pv, 8usize)
+        }
+        if key_len > 0usize {
+            for i in 0usize..key_len {
+                st.buf[i] = key[i]
+            }
+            st.buf_len = 128usize
+        }
+        Self.{ st: st, out_len: out_len }
+    }
+
+    // Feeds bytes into the streaming BLAKE2b state.
+    pub fn update(inout self: Self, data: view [u8]) {
+        blake2b_update_state(inout self.st, data)
+    }
+
+    // Finalizes a copy of the state and returns the out_len-byte digest.
+    pub fn finish(inout self: Self) -> Vec[u8] needs Alloc {
+        var full = blake2b_finalize_state(self.st)
+        var out = Vec.[u8].with_capacity(self.out_len)
+        for i in 0usize..self.out_len {
+            Vec.push(inout out, full[i])
+        }
+        var full_mut = Slice.as_mut(inout full)
+        ct.zeroize(inout full_mut)
+        move out
+    }
+
+    // Finalizes a copy of the state into dst without heap allocation and returns the byte count written.
+    pub fn finish_into(inout self: Self, inout dst: view mut [u8]) -> usize {
+        var full = blake2b_finalize_state(self.st)
+        let dlen = Slice.len(dst)
+        let take = if dlen < self.out_len { dlen } else { self.out_len }
+        for i in 0usize..take {
+            dst[i] = full[i]
+        }
+        var full_mut = Slice.as_mut(inout full)
+        ct.zeroize(inout full_mut)
+        take
+    }
+
+    // Overwrites the internal BLAKE2b chaining state, key block buffer, and counters with zeroes.
+    pub fn zeroize(inout self: Self) {
+        blake2b_zeroize_state(inout self.st)
+        self.out_len = 0usize
+    }
+}
+
+// Streaming RFC 7693 BLAKE2s hasher with optional key, salt, and personalization.
+@flat
+pub struct Blake2s {
+    st: Blake2sState,
+    out_len: usize,
+}
+
+impl Blake2s {
+    // Creates an unkeyed streaming BLAKE2s hasher with digest size out_len (1..=32).
+    pub fn new(out_len: usize) -> Self fails Blake2Error {
+        Self.new_with_params("", "", "", out_len)?
+    }
+
+    // Creates a keyed streaming BLAKE2s hasher with key up to 32 bytes and digest size out_len (1..=32).
+    pub fn new_keyed(key: view [u8], out_len: usize) -> Self fails Blake2Error {
+        Self.new_with_params(key, "", "", out_len)?
+    }
+
+    // Creates a streaming BLAKE2s hasher configured with RFC 7693 key, salt, and personalization parameters.
+    pub fn new_with_params(key: view [u8], salt: view [u8], personal: view [u8], out_len: usize) -> Self fails Blake2Error {
+        if (out_len == 0usize) or (out_len > 32usize) {
+            fail Blake2Error.InvalidOutputLength
+        }
+        let key_len = Slice.len(key)
+        if key_len > 32usize {
+            fail Blake2Error.KeyTooLong
+        }
+        let salt_len = Slice.len(salt)
+        if salt_len > 8usize {
+            fail Blake2Error.SaltTooLong
+        }
+        let pers_len = Slice.len(personal)
+        if pers_len > 8usize {
+            fail Blake2Error.PersonalTooLong
+        }
+
+        var st = Blake2sState.{ ..zeroed }
+        for i in 0usize..8usize {
+            st.h[i] = BLAKE2S_IV[i]
+        }
+        st.h[0usize] = st.h[0usize] ^ (0x01010000u32 ^ (u32.trunc(key_len) << 8u32) ^ u32.trunc(out_len))
+
+        if salt_len > 0usize {
+            var sb = ParamBuf8.{ ..zeroed }
+            for i in 0usize..salt_len {
+                sb.bytes[i] = salt[i]
+            }
+            let sv = Slice.as_view(sb.bytes)
+            st.h[4usize] = st.h[4usize] ^ bin.read_u32_le(sv, 0usize)
+            st.h[5usize] = st.h[5usize] ^ bin.read_u32_le(sv, 4usize)
+        }
+        if pers_len > 0usize {
+            var pb = ParamBuf8.{ ..zeroed }
+            for i in 0usize..pers_len {
+                pb.bytes[i] = personal[i]
+            }
+            let pv = Slice.as_view(pb.bytes)
+            st.h[6usize] = st.h[6usize] ^ bin.read_u32_le(pv, 0usize)
+            st.h[7usize] = st.h[7usize] ^ bin.read_u32_le(pv, 4usize)
+        }
+        if key_len > 0usize {
+            for i in 0usize..key_len {
+                st.buf[i] = key[i]
+            }
+            st.buf_len = 64usize
+        }
+        Self.{ st: st, out_len: out_len }
+    }
+
+    // Feeds bytes into the streaming BLAKE2s state.
+    pub fn update(inout self: Self, data: view [u8]) {
+        blake2s_update_state(inout self.st, data)
+    }
+
+    // Finalizes a copy of the state and returns the out_len-byte digest.
+    pub fn finish(inout self: Self) -> Vec[u8] needs Alloc {
+        var full = blake2s_finalize_state(self.st)
+        var out = Vec.[u8].with_capacity(self.out_len)
+        for i in 0usize..self.out_len {
+            Vec.push(inout out, full[i])
+        }
+        var full_mut = Slice.as_mut(inout full)
+        ct.zeroize(inout full_mut)
+        move out
+    }
+
+    // Finalizes a copy of the state into dst without heap allocation and returns the byte count written.
+    pub fn finish_into(inout self: Self, inout dst: view mut [u8]) -> usize {
+        var full = blake2s_finalize_state(self.st)
+        let dlen = Slice.len(dst)
+        let take = if dlen < self.out_len { dlen } else { self.out_len }
+        for i in 0usize..take {
+            dst[i] = full[i]
+        }
+        var full_mut = Slice.as_mut(inout full)
+        ct.zeroize(inout full_mut)
+        take
+    }
+
+    // Overwrites the internal BLAKE2s chaining state, key block buffer, and counters with zeroes.
+    pub fn zeroize(inout self: Self) {
+        blake2s_zeroize_state(inout self.st)
+        self.out_len = 0usize
+    }
 }
 
 // Computes the unkeyed RFC 7693 BLAKE2b-512 digest of data.
@@ -461,7 +792,7 @@ test "blake2b and blake2s match rfc 7693 vectors and reject invalid parameters" 
     let _ = b_keyed("", "abc", 0usize) catch |e| {
         match e {
             .InvalidOutputLength => { bad_len = true },
-            .KeyTooLong => { assert(false) },
+            _ => { assert(false) },
         }
         Vec.[u8].new()
     }
@@ -471,9 +802,58 @@ test "blake2b and blake2s match rfc 7693 vectors and reject invalid parameters" 
     let _ = s_keyed(Slice.as_view(k64.bytes), "abc", 32usize) catch |e| {
         match e {
             .KeyTooLong => { bad_key = true },
-            .InvalidOutputLength => { assert(false) },
+            _ => { assert(false) },
         }
         Vec.[u8].new()
     }
     assert(bad_key)
+
+    // Streaming BLAKE2b and BLAKE2s with key, salt, and personalization parameters.
+    var sb = Blake2b.new_with_params(Slice.sub(Slice.as_view(k64.bytes), 0usize, 16usize), "0123456789abcdef", "stria-blake2b-01", 64usize) catch |_| {
+        assert(false)
+        Blake2b.{ st: Blake2bState.{ ..zeroed }, out_len: 0usize }
+    }
+    Blake2b.update(inout sb, "a")
+    Blake2b.update(inout sb, "bc")
+    let sb_out = Blake2b.finish(inout sb)
+    assert_hex_eq(
+        Vec.as_slice(sb_out),
+        "d575eb4d6744b2b576c39dd9846602f542e0ac9d816e8fccfe62db0379d45470e12e23d4f2f6a8be963b26de22a04c379ac5b5f77bd29e10334df024a03cfdef",
+    )
+    Blake2b.zeroize(inout sb)
+    assert((sb.st.buf_len == 0usize) and (sb.st.h[0usize] == 0u64))
+
+    var ss = Blake2s.new_with_params(Slice.sub(Slice.as_view(k32.bytes), 0usize, 16usize), "01234567", "stria-2s", 32usize) catch |_| {
+        assert(false)
+        Blake2s.{ st: Blake2sState.{ ..zeroed }, out_len: 0usize }
+    }
+    Blake2s.update(inout ss, "ab")
+    Blake2s.update(inout ss, "c")
+    let ss_out = Blake2s.finish(inout ss)
+    assert_hex_eq(
+        Vec.as_slice(ss_out),
+        "da687a6a2ddaddcec13bcac0ea5cf2332c90c54cb593c42289701473a50e817e",
+    )
+    Blake2s.zeroize(inout ss)
+    assert((ss.st.buf_len == 0usize) and (ss.st.h[0usize] == 0u32))
+
+    var bad_salt = false
+    let _ = Blake2s.new_with_params("", "123456789", "", 32usize) catch |e| {
+        match e {
+            .SaltTooLong => { bad_salt = true },
+            _ => { assert(false) },
+        }
+        Blake2s.{ st: Blake2sState.{ ..zeroed }, out_len: 0usize }
+    }
+    assert(bad_salt)
+
+    var bad_pers = false
+    let _ = Blake2b.new_with_params("", "", "0123456789abcdef0", 64usize) catch |e| {
+        match e {
+            .PersonalTooLong => { bad_pers = true },
+            _ => { assert(false) },
+        }
+        Blake2b.{ st: Blake2bState.{ ..zeroed }, out_len: 0usize }
+    }
+    assert(bad_pers)
 }

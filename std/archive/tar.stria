@@ -17,6 +17,10 @@ const MAX_USTAR_OCTAL_7: u64 = 2097151u64
 const MAX_USTAR_OCTAL_11: u64 = 8589934591u64
 const MAX_META_PAYLOAD: u64 = 1048576u64
 const MAX_CONSECUTIVE_META_HEADERS: usize = 64usize
+const MAX_PAX_RECORDS: usize = 1024usize
+const MAX_SPARSE_EXT_BLOCKS: usize = 1024usize
+const MAX_SPARSE_SEGMENTS: usize = 16384usize
+const I64_MAX_U64: u64 = 9223372036854775807u64
 
 // Classification of a tar archive entry.
 @flat
@@ -25,6 +29,10 @@ pub enum TarEntryKind {
     Directory,
     Symlink,
     HardLink,
+    CharDevice,
+    BlockDevice,
+    Fifo,
+    Contiguous,
     Other(u8),
 }
 
@@ -35,6 +43,10 @@ impl traits.Eq for TarEntryKind {
             .Directory => match b { .Directory => true, _ => false },
             .Symlink => match b { .Symlink => true, _ => false },
             .HardLink => match b { .HardLink => true, _ => false },
+            .CharDevice => match b { .CharDevice => true, _ => false },
+            .BlockDevice => match b { .BlockDevice => true, _ => false },
+            .Fifo => match b { .Fifo => true, _ => false },
+            .Contiguous => match b { .Contiguous => true, _ => false },
             .Other(va) => match b { .Other(vb) => va == vb, _ => false },
         }
     }
@@ -47,6 +59,10 @@ impl traits.Display for TarEntryKind {
             .Directory => String.push_str(inout out, "directory"),
             .Symlink => String.push_str(inout out, "symlink"),
             .HardLink => String.push_str(inout out, "hard link"),
+            .CharDevice => String.push_str(inout out, "character device"),
+            .BlockDevice => String.push_str(inout out, "block device"),
+            .Fifo => String.push_str(inout out, "fifo"),
+            .Contiguous => String.push_str(inout out, "contiguous file"),
             .Other(code) => {
                 String.push_str(inout out, "other(")
                 u8.fmt_display(in code, inout out)
@@ -63,11 +79,53 @@ impl traits.Debug for TarEntryKind {
             .Directory => String.push_str(inout out, "TarEntryKind.Directory"),
             .Symlink => String.push_str(inout out, "TarEntryKind.Symlink"),
             .HardLink => String.push_str(inout out, "TarEntryKind.HardLink"),
+            .CharDevice => String.push_str(inout out, "TarEntryKind.CharDevice"),
+            .BlockDevice => String.push_str(inout out, "TarEntryKind.BlockDevice"),
+            .Fifo => String.push_str(inout out, "TarEntryKind.Fifo"),
+            .Contiguous => String.push_str(inout out, "TarEntryKind.Contiguous"),
             .Other(code) => {
                 String.push_str(inout out, "TarEntryKind.Other(")
                 u8.fmt_debug(in code, inout out)
                 String.push_str(inout out, ")")
             }
+        }
+    }
+}
+
+// Single non-zero data extent inside a GNU sparse tar entry.
+@flat
+pub struct SparseSegment {
+    offset: u64,
+    numbytes: u64,
+}
+
+impl traits.Eq for SparseSegment {
+    fn eq(in a: Self, in b: Self) -> bool {
+        (a.offset == b.offset) and (a.numbytes == b.numbytes)
+    }
+}
+
+// Single POSIX.1-2001 PAX extended header key-value attribute.
+pub struct PaxRecord {
+    key: String,
+    value: String,
+}
+
+impl PaxRecord {
+    // Creates a PAX extended attribute record from key and value slices.
+    pub fn new(key: Str, value: Str) -> Self needs Alloc {
+        Self.{
+            key: String.from_str(key),
+            value: String.from_str(value),
+        }
+    }
+}
+
+impl traits.Clone for PaxRecord {
+    fn clone(in self: Self) -> Self needs Alloc {
+        Self.{
+            key: String.from_str(String.as_str(self.key)),
+            value: String.from_str(String.as_str(self.value)),
         }
     }
 }
@@ -78,77 +136,217 @@ pub struct TarHeader {
     size: u64,
     mode: u32,
     mtime: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    mtime_neg: bool,
     uid: u64,
     gid: u64,
     kind: TarEntryKind,
     link_name: String,
     uname: String,
     gname: String,
+    devmajor: u32,
+    devminor: u32,
+    has_atime: bool,
+    atime_sec: i64,
+    atime_nsec: u32,
+    atime_neg: bool,
+    has_ctime: bool,
+    ctime_sec: i64,
+    ctime_nsec: u32,
+    ctime_neg: bool,
+    pax_records: Vec[PaxRecord],
+    is_sparse: bool,
+    real_size: u64,
+    sparse_segments: Vec[SparseSegment],
+}
+
+fn empty_tar_header_base(path: Str, size: u64, mode: u32, kind: TarEntryKind, link_name: Str) -> TarHeader needs Alloc {
+    TarHeader.{
+        path: String.from_str(path),
+        size: size,
+        mode: mode,
+        mtime: 0u64,
+        mtime_sec: 0i64,
+        mtime_nsec: 0u32,
+        mtime_neg: false,
+        uid: 0u64,
+        gid: 0u64,
+        kind: kind,
+        link_name: String.from_str(link_name),
+        uname: String.new(),
+        gname: String.new(),
+        devmajor: 0u32,
+        devminor: 0u32,
+        has_atime: false,
+        atime_sec: 0i64,
+        atime_nsec: 0u32,
+        atime_neg: false,
+        has_ctime: false,
+        ctime_sec: 0i64,
+        ctime_nsec: 0u32,
+        ctime_neg: false,
+        pax_records: Vec.[PaxRecord].new(),
+        is_sparse: false,
+        real_size: size,
+        sparse_segments: Vec.[SparseSegment].new(),
+    }
 }
 
 impl TarHeader {
     // Creates a regular file header with mode 0644 and the given byte size.
     pub fn new_file(path: Str, size: u64) -> Self needs Alloc {
-        Self.{
-            path: String.from_str(path),
-            size: size,
-            mode: 420u32,
-            mtime: 0u64,
-            uid: 0u64,
-            gid: 0u64,
-            kind: TarEntryKind.RegularFile,
-            link_name: String.new(),
-            uname: String.new(),
-            gname: String.new(),
-        }
+        empty_tar_header_base(path, size, 420u32, TarEntryKind.RegularFile, "")
     }
 
     // Creates a directory header with mode 0755 and zero size.
     pub fn new_dir(path: Str) -> Self needs Alloc {
-        Self.{
-            path: String.from_str(path),
-            size: 0u64,
-            mode: 493u32,
-            mtime: 0u64,
-            uid: 0u64,
-            gid: 0u64,
-            kind: TarEntryKind.Directory,
-            link_name: String.new(),
-            uname: String.new(),
-            gname: String.new(),
-        }
+        empty_tar_header_base(path, 0u64, 493u32, TarEntryKind.Directory, "")
     }
 
     // Creates a symbolic link header with mode 0777 pointing to target.
     pub fn new_symlink(path: Str, target: Str) -> Self needs Alloc {
-        Self.{
-            path: String.from_str(path),
-            size: 0u64,
-            mode: 511u32,
-            mtime: 0u64,
-            uid: 0u64,
-            gid: 0u64,
-            kind: TarEntryKind.Symlink,
-            link_name: String.from_str(target),
-            uname: String.new(),
-            gname: String.new(),
-        }
+        empty_tar_header_base(path, 0u64, 511u32, TarEntryKind.Symlink, target)
     }
 
     // Creates a hard link header referencing target.
     pub fn new_hardlink(path: Str, target: Str) -> Self needs Alloc {
-        Self.{
-            path: String.from_str(path),
-            size: 0u64,
-            mode: 420u32,
-            mtime: 0u64,
-            uid: 0u64,
-            gid: 0u64,
-            kind: TarEntryKind.HardLink,
-            link_name: String.from_str(target),
-            uname: String.new(),
-            gname: String.new(),
+        empty_tar_header_base(path, 0u64, 420u32, TarEntryKind.HardLink, target)
+    }
+
+    // Creates a character device header with mode 0660 and device major and minor numbers.
+    pub fn new_char_device(path: Str, major: u32, minor: u32) -> Self needs Alloc {
+        var hdr = empty_tar_header_base(path, 0u64, 432u32, TarEntryKind.CharDevice, "")
+        hdr.devmajor = major
+        hdr.devminor = minor
+        move hdr
+    }
+
+    // Creates a block device header with mode 0660 and device major and minor numbers.
+    pub fn new_block_device(path: Str, major: u32, minor: u32) -> Self needs Alloc {
+        var hdr = empty_tar_header_base(path, 0u64, 432u32, TarEntryKind.BlockDevice, "")
+        hdr.devmajor = major
+        hdr.devminor = minor
+        move hdr
+    }
+
+    // Creates a FIFO named pipe header with mode 0644 and zero size.
+    pub fn new_fifo(path: Str) -> Self needs Alloc {
+        empty_tar_header_base(path, 0u64, 420u32, TarEntryKind.Fifo, "")
+    }
+
+    // Creates a contiguous file header with mode 0644 and the given byte size.
+    pub fn new_contiguous(path: Str, size: u64) -> Self needs Alloc {
+        empty_tar_header_base(path, size, 420u32, TarEntryKind.Contiguous, "")
+    }
+
+    // Sets a signed modification timestamp with nanosecond precision on self.
+    pub fn set_mtime(inout self: Self, sec: i64, nsec: u32) {
+        let clamped_ns = if nsec >= 1000000000u32 { 999999999u32 } else { nsec }
+        self.mtime_sec = sec
+        self.mtime_nsec = clamped_ns
+        if sec < 0i64 {
+            self.mtime = 0u64
+            self.mtime_neg = true
+        } else {
+            self.mtime = u64.from(sec)
+            self.mtime_neg = false
         }
+    }
+
+    // Sets a modification timestamp with explicit negative flag for sub-second pre-1970 values.
+    pub fn set_mtime_parts(inout self: Self, neg: bool, abs_sec: u64, nsec: u32) {
+        let clamped_ns = if nsec >= 1000000000u32 { 999999999u32 } else { nsec }
+        let is_neg = neg and ((abs_sec > 0u64) or (clamped_ns > 0u32))
+        self.mtime_neg = is_neg
+        self.mtime_nsec = clamped_ns
+        self.mtime_sec = signed_sec_from_parts(is_neg, abs_sec)
+        self.mtime = if is_neg { 0u64 } else { abs_sec }
+    }
+
+    // Sets an optional PAX access timestamp on self.
+    pub fn set_atime(inout self: Self, sec: i64, nsec: u32) {
+        let clamped_ns = if nsec >= 1000000000u32 { 999999999u32 } else { nsec }
+        self.has_atime = true
+        self.atime_sec = sec
+        self.atime_nsec = clamped_ns
+        self.atime_neg = sec < 0i64
+    }
+
+    // Sets an optional PAX access timestamp with explicit negative flag for sub-second pre-1970 values.
+    pub fn set_atime_parts(inout self: Self, neg: bool, abs_sec: u64, nsec: u32) {
+        let clamped_ns = if nsec >= 1000000000u32 { 999999999u32 } else { nsec }
+        let is_neg = neg and ((abs_sec > 0u64) or (clamped_ns > 0u32))
+        self.has_atime = true
+        self.atime_neg = is_neg
+        self.atime_nsec = clamped_ns
+        self.atime_sec = signed_sec_from_parts(is_neg, abs_sec)
+    }
+
+    // Sets an optional PAX status-change timestamp on self.
+    pub fn set_ctime(inout self: Self, sec: i64, nsec: u32) {
+        let clamped_ns = if nsec >= 1000000000u32 { 999999999u32 } else { nsec }
+        self.has_ctime = true
+        self.ctime_sec = sec
+        self.ctime_nsec = clamped_ns
+        self.ctime_neg = sec < 0i64
+    }
+
+    // Sets an optional PAX status-change timestamp with explicit negative flag for sub-second pre-1970 values.
+    pub fn set_ctime_parts(inout self: Self, neg: bool, abs_sec: u64, nsec: u32) {
+        let clamped_ns = if nsec >= 1000000000u32 { 999999999u32 } else { nsec }
+        let is_neg = neg and ((abs_sec > 0u64) or (clamped_ns > 0u32))
+        self.has_ctime = true
+        self.ctime_neg = is_neg
+        self.ctime_nsec = clamped_ns
+        self.ctime_sec = signed_sec_from_parts(is_neg, abs_sec)
+    }
+
+    // Adds or updates a custom PAX extended attribute record on self.
+    pub fn add_pax_record(inout self: Self, key: Str, value: Str) needs Alloc {
+        let n = Vec.len(self.pax_records)
+        for i in 0usize..n {
+            if String.as_str(self.pax_records[i].key) == key {
+                self.pax_records[i].value = String.from_str(value)
+                return
+            }
+        }
+        Vec.push(inout self.pax_records, PaxRecord.new(key, value))
+    }
+
+    // Returns the value of the passthrough PAX record matching key, if present.
+    pub fn get_pax_record(in self: Self, key: Str) -> Option[Str] {
+        let n = Vec.len(self.pax_records)
+        for i in 0usize..n {
+            if String.as_str(self.pax_records[i].key) == key {
+                return Option.[Str].Some(String.as_str(self.pax_records[i].value))
+            }
+        }
+        Option.[Str].None
+    }
+
+    // Sets a SCHILY.xattr.<name> extended attribute record on self.
+    pub fn set_xattr(inout self: Self, name: Str, value: Str) needs Alloc {
+        var full_key = String.with_capacity(13usize + Slice.len(name))
+        String.push_str(inout full_key, "SCHILY.xattr.")
+        String.push_str(inout full_key, name)
+        Self.add_pax_record(inout self, String.as_str(full_key), value)
+    }
+
+    // Looks up a SCHILY.xattr.<name> extended attribute value on self.
+    pub fn get_xattr(in self: Self, name: Str) -> Option[Str] {
+        let prefix: Str = "SCHILY.xattr."
+        let plen = Slice.len(prefix)
+        let nlen = Slice.len(name)
+        let n = Vec.len(self.pax_records)
+        for i in 0usize..n {
+            let k = String.as_str(self.pax_records[i].key)
+            if (Slice.len(k) == (plen + nlen)) and (Slice.sub(k, 0usize, plen) == prefix) and
+                (Slice.sub(k, plen, plen + nlen) == name) {
+                return Option.[Str].Some(String.as_str(self.pax_records[i].value))
+            }
+        }
+        Option.[Str].None
     }
 
     // Returns true when this header's path passes archive path traversal checks.
@@ -159,17 +357,42 @@ impl TarHeader {
 
 impl traits.Clone for TarHeader {
     fn clone(in self: Self) -> Self needs Alloc {
+        var pax_copy = Vec.[PaxRecord].with_capacity(Vec.len(self.pax_records))
+        for i in 0usize..Vec.len(self.pax_records) {
+            Vec.push(inout pax_copy, PaxRecord.clone(in self.pax_records[i]))
+        }
+        var sp_copy = Vec.[SparseSegment].with_capacity(Vec.len(self.sparse_segments))
+        for i in 0usize..Vec.len(self.sparse_segments) {
+            Vec.push(inout sp_copy, self.sparse_segments[i])
+        }
         Self.{
             path: String.from_str(String.as_str(self.path)),
             size: self.size,
             mode: self.mode,
             mtime: self.mtime,
+            mtime_sec: self.mtime_sec,
+            mtime_nsec: self.mtime_nsec,
+            mtime_neg: self.mtime_neg,
             uid: self.uid,
             gid: self.gid,
             kind: self.kind,
             link_name: String.from_str(String.as_str(self.link_name)),
             uname: String.from_str(String.as_str(self.uname)),
             gname: String.from_str(String.as_str(self.gname)),
+            devmajor: self.devmajor,
+            devminor: self.devminor,
+            has_atime: self.has_atime,
+            atime_sec: self.atime_sec,
+            atime_nsec: self.atime_nsec,
+            atime_neg: self.atime_neg,
+            has_ctime: self.has_ctime,
+            ctime_sec: self.ctime_sec,
+            ctime_nsec: self.ctime_nsec,
+            ctime_neg: self.ctime_neg,
+            pax_records: move pax_copy,
+            is_sparse: self.is_sparse,
+            real_size: self.real_size,
+            sparse_segments: move sp_copy,
         }
     }
 }
@@ -353,6 +576,10 @@ fn kind_to_typeflag(kind: TarEntryKind) -> u8 {
         .Directory => '5',
         .Symlink => '2',
         .HardLink => '1',
+        .CharDevice => '3',
+        .BlockDevice => '4',
+        .Fifo => '6',
+        .Contiguous => '7',
         .Other(b) => b,
     }
 }
@@ -370,7 +597,98 @@ fn typeflag_to_kind(tf: u8) -> TarEntryKind {
     if tf == '1' {
         return TarEntryKind.HardLink
     }
+    if tf == '3' {
+        return TarEntryKind.CharDevice
+    }
+    if tf == '4' {
+        return TarEntryKind.BlockDevice
+    }
+    if tf == '6' {
+        return TarEntryKind.Fifo
+    }
+    if tf == '7' {
+        return TarEntryKind.Contiguous
+    }
     TarEntryKind.Other(tf)
+}
+
+fn has_non_ascii(s: Str) -> bool {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        if s[i] >= 0x80u8 {
+            return true
+        }
+    }
+    false
+}
+
+fn validate_pax_key(key: Str) fails TarError {
+    let n = Slice.len(key)
+    if n == 0usize {
+        fail TarError.InvalidPaxHeader
+    }
+    for i in 0usize..n {
+        let b = key[i]
+        if (b == '=') or (b == '\n') or (b == 0u8) {
+            fail TarError.InvalidPaxHeader
+        }
+    }
+}
+
+fn format_pax_timestamp(neg: bool, abs_sec: u64, nsec: u32) -> String needs Alloc {
+    var out = String.with_capacity(32usize)
+    let clamped_ns = if nsec >= 1000000000u32 { 999999999u32 } else { nsec }
+    if neg and ((abs_sec > 0u64) or (clamped_ns > 0u32)) {
+        String.push_str(inout out, "-")
+    }
+    var db = U64Buf.{ ..zeroed }
+    let dl = format_decimal_u64(abs_sec, inout db)
+    String.push_str(inout out, Slice.sub(Slice.as_view(db.bytes), 0usize, dl))
+    if clamped_ns > 0u32 {
+        var frac: [u8; 9] = ['0', '0', '0', '0', '0', '0', '0', '0', '0']
+        var v = clamped_ns
+        var idx: usize = 9usize
+        loop {
+            if idx == 0usize {
+                break
+            }
+            idx = idx - 1usize
+            frac[idx] = '0' + u8.trunc(v % 10u32)
+            v = v / 10u32
+        }
+        var end: usize = 9usize
+        loop {
+            if (end == 0usize) or (frac[end - 1usize] != '0') {
+                break
+            }
+            end = end - 1usize
+        }
+        String.push_str(inout out, ".")
+        String.push_str(inout out, Slice.sub(Slice.as_view(frac), 0usize, end))
+    }
+    move out
+}
+
+fn i64_abs_u64(v: i64) -> u64 {
+    if v < 0i64 {
+        u64.trunc(0i64 -% v)
+    } else {
+        u64.from(v)
+    }
+}
+
+fn signed_sec_from_parts(is_neg: bool, abs_sec: u64) -> i64 {
+    if is_neg {
+        if abs_sec > I64_MAX_U64 {
+            (-i64.trunc(I64_MAX_U64)) - 1i64
+        } else {
+            -i64.trunc(abs_sec)
+        }
+    } else if abs_sec > I64_MAX_U64 {
+        i64.trunc(I64_MAX_U64)
+    } else {
+        i64.trunc(abs_sec)
+    }
 }
 
 fn split_ustar_path(path: Str) -> Option[usize] {
@@ -459,7 +777,7 @@ fn append_pax_record(inout out: Vec[u8], key: Str, val: Str) needs Alloc {
     Vec.push(inout out, '\n')
 }
 
-fn build_ustar_block(
+fn build_ustar_block_dev(
     name: Str,
     prefix: Str,
     link_name: Str,
@@ -471,6 +789,8 @@ fn build_ustar_block(
     size: u64,
     mtime: u64,
     typeflag: u8,
+    devmajor: u32,
+    devminor: u32,
 ) -> TarBlock {
     var blk = TarBlock.{ ..zeroed }
     copy_trunc(inout blk, 0usize, 100usize, name)
@@ -509,15 +829,33 @@ fn build_ustar_block(
     copy_trunc(inout blk, 297usize, 32usize, gname)
     {
         var s = Slice.sub(Slice.as_mut(inout blk.bytes), 329usize, 337usize)
-        write_octal(inout s, 0u64)
+        let maj64 = u64.from(devmajor)
+        write_octal(inout s, if maj64 <= MAX_USTAR_OCTAL_7 { maj64 } else { 0u64 })
     }
     {
         var s = Slice.sub(Slice.as_mut(inout blk.bytes), 337usize, 345usize)
-        write_octal(inout s, 0u64)
+        let min64 = u64.from(devminor)
+        write_octal(inout s, if min64 <= MAX_USTAR_OCTAL_7 { min64 } else { 0u64 })
     }
     copy_trunc(inout blk, 345usize, 155usize, prefix)
     write_checksum(inout blk)
     blk
+}
+
+fn build_ustar_block(
+    name: Str,
+    prefix: Str,
+    link_name: Str,
+    uname: Str,
+    gname: Str,
+    mode: u32,
+    uid: u64,
+    gid: u64,
+    size: u64,
+    mtime: u64,
+    typeflag: u8,
+) -> TarBlock {
+    build_ustar_block_dev(name, prefix, link_name, uname, gname, mode, uid, gid, size, mtime, typeflag, 0u32, 0u32)
 }
 
 fn write_zero_pad[W: stream.Write](inout writer: W, byte_count: u64) needs Alloc fails TarError {
@@ -553,7 +891,54 @@ impl[W: stream.Write] TarWriter[W] {
         }
     }
 
-    // Writes a tar entry header and emits a PAX extended header when values exceed USTAR limits.
+    // Emits a POSIX.1-2001 PAX global extended header ('g') applying to subsequent entries.
+    pub fn append_global_pax(inout self: Self, records: view [PaxRecord]) needs Alloc fails TarError {
+        if self.finished or self.in_entry {
+            fail TarError.SizeMismatch
+        }
+        let rcount = Slice.len(records)
+        if rcount == 0usize {
+            return
+        }
+        var pax = Vec.[u8].new()
+        for i in 0usize..rcount {
+            let k = String.as_str(records[i].key)
+            let v = String.as_str(records[i].value)
+            validate_pax_key(k)?
+            append_pax_record(inout pax, k, v)
+        }
+        let pax_len = u64.from(Vec.len(pax))
+        let pax_blk = build_ustar_block(
+            "PaxHeaders.0/global",
+            "",
+            "",
+            "",
+            "",
+            420u32,
+            0u64,
+            0u64,
+            pax_len,
+            0u64,
+            'g',
+        )
+        stream.write_all(inout self.inner, Slice.as_view(pax_blk.bytes)) catch |e| {
+            fail TarError.Io(e)
+        }
+        stream.write_all(inout self.inner, Vec.as_slice(pax)) catch |e| {
+            fail TarError.Io(e)
+        }
+        write_zero_pad(inout self.inner, pax_len)?
+    }
+
+    // Emits a single-record POSIX.1-2001 PAX global extended header ('g').
+    pub fn append_global_pax_kv(inout self: Self, key: Str, value: Str) needs Alloc fails TarError {
+        let rec = PaxRecord.new(key, value)
+        var recs = Vec.[PaxRecord].with_capacity(1usize)
+        Vec.push(inout recs, move rec)
+        Self.append_global_pax(inout self, Vec.as_slice(recs))?
+    }
+
+    // Writes a tar entry header and emits a PAX extended header when values exceed USTAR limits or use UTF-8.
     pub fn append_header(inout self: Self, in hdr: TarHeader) needs Alloc fails TarError {
         if self.finished or self.in_entry {
             fail TarError.SizeMismatch
@@ -574,6 +959,7 @@ impl[W: stream.Write] TarWriter[W] {
         var pax = Vec.[u8].new()
         var ustar_name = path_str
         var ustar_prefix: Str = ""
+        var emitted_pax_path = false
 
         match split_ustar_path(path_str) {
             .Some(split_pos) => {
@@ -584,12 +970,16 @@ impl[W: stream.Write] TarWriter[W] {
             }
             .None => {
                 append_pax_record(inout pax, "path", path_str)
+                emitted_pax_path = true
                 ustar_name = Slice.sub(path_str, 0usize, 100usize)
                 ustar_prefix = ""
             }
         }
+        if (!emitted_pax_path) and has_non_ascii(path_str) {
+            append_pax_record(inout pax, "path", path_str)
+        }
 
-        if Slice.len(link_str) > 100usize {
+        if (Slice.len(link_str) > 100usize) or has_non_ascii(link_str) {
             append_pax_record(inout pax, "linkpath", link_str)
         }
         if hdr.size > MAX_USTAR_OCTAL_11 {
@@ -597,11 +987,40 @@ impl[W: stream.Write] TarWriter[W] {
             let dl = format_decimal_u64(hdr.size, inout db)
             append_pax_record(inout pax, "size", Slice.sub(Slice.as_view(db.bytes), 0usize, dl))
         }
-        if hdr.mtime > MAX_USTAR_OCTAL_11 {
-            var db = U64Buf.{ ..zeroed }
-            let dl = format_decimal_u64(hdr.mtime, inout db)
-            append_pax_record(inout pax, "mtime", Slice.sub(Slice.as_view(db.bytes), 0usize, dl))
+
+        let mtime_is_neg = hdr.mtime_neg or (hdr.mtime_sec < 0i64)
+        var ustar_mtime: u64 = 0u64
+        if mtime_is_neg {
+            let abs_s = i64_abs_u64(hdr.mtime_sec)
+            let mt_str = format_pax_timestamp(true, abs_s, hdr.mtime_nsec)
+            append_pax_record(inout pax, "mtime", String.as_str(mt_str))
+            ustar_mtime = 0u64
+        } else {
+            let eff_mtime = if hdr.mtime != 0u64 {
+                hdr.mtime
+            } else if hdr.mtime_sec > 0i64 {
+                u64.from(hdr.mtime_sec)
+            } else {
+                0u64
+            }
+            ustar_mtime = eff_mtime
+            if (eff_mtime > MAX_USTAR_OCTAL_11) or (hdr.mtime_nsec > 0u32) {
+                let mt_str = format_pax_timestamp(false, eff_mtime, hdr.mtime_nsec)
+                append_pax_record(inout pax, "mtime", String.as_str(mt_str))
+            }
         }
+
+        if hdr.has_atime {
+            let at_neg = hdr.atime_neg or (hdr.atime_sec < 0i64)
+            let at_str = format_pax_timestamp(at_neg, i64_abs_u64(hdr.atime_sec), hdr.atime_nsec)
+            append_pax_record(inout pax, "atime", String.as_str(at_str))
+        }
+        if hdr.has_ctime {
+            let ct_neg = hdr.ctime_neg or (hdr.ctime_sec < 0i64)
+            let ct_str = format_pax_timestamp(ct_neg, i64_abs_u64(hdr.ctime_sec), hdr.ctime_nsec)
+            append_pax_record(inout pax, "ctime", String.as_str(ct_str))
+        }
+
         if hdr.uid > MAX_USTAR_OCTAL_7 {
             var db = U64Buf.{ ..zeroed }
             let dl = format_decimal_u64(hdr.uid, inout db)
@@ -612,11 +1031,19 @@ impl[W: stream.Write] TarWriter[W] {
             let dl = format_decimal_u64(hdr.gid, inout db)
             append_pax_record(inout pax, "gid", Slice.sub(Slice.as_view(db.bytes), 0usize, dl))
         }
-        if Slice.len(uname_str) > 32usize {
+        if (Slice.len(uname_str) > 32usize) or has_non_ascii(uname_str) {
             append_pax_record(inout pax, "uname", uname_str)
         }
-        if Slice.len(gname_str) > 32usize {
+        if (Slice.len(gname_str) > 32usize) or has_non_ascii(gname_str) {
             append_pax_record(inout pax, "gname", gname_str)
+        }
+
+        let extra_n = Vec.len(hdr.pax_records)
+        for i in 0usize..extra_n {
+            let rk = String.as_str(hdr.pax_records[i].key)
+            let rv = String.as_str(hdr.pax_records[i].value)
+            validate_pax_key(rk)?
+            append_pax_record(inout pax, rk, rv)
         }
 
         if Vec.len(pax) > 0usize {
@@ -643,7 +1070,7 @@ impl[W: stream.Write] TarWriter[W] {
             write_zero_pad(inout self.inner, pax_len)?
         }
 
-        let blk = build_ustar_block(
+        let blk = build_ustar_block_dev(
             ustar_name,
             ustar_prefix,
             link_str,
@@ -653,8 +1080,10 @@ impl[W: stream.Write] TarWriter[W] {
             hdr.uid,
             hdr.gid,
             hdr.size,
-            hdr.mtime,
+            ustar_mtime,
             kind_to_typeflag(hdr.kind),
+            hdr.devmajor,
+            hdr.devminor,
         )
         stream.write_all(inout self.inner, Slice.as_view(blk.bytes)) catch |e| {
             fail TarError.Io(e)
@@ -747,6 +1176,14 @@ impl[W: stream.Write] TarWriter[W] {
 
 // ---- TarReader ----
 
+@flat
+struct PaxTime {
+    neg: bool,
+    abs_sec: u64,
+    sec_i64: i64,
+    nsec: u32,
+}
+
 struct PaxOverrides {
     has_path: bool,
     path: String,
@@ -756,6 +1193,17 @@ struct PaxOverrides {
     size: u64,
     has_mtime: bool,
     mtime: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    mtime_neg: bool,
+    has_atime: bool,
+    atime_sec: i64,
+    atime_nsec: u32,
+    atime_neg: bool,
+    has_ctime: bool,
+    ctime_sec: i64,
+    ctime_nsec: u32,
+    ctime_neg: bool,
     has_uid: bool,
     uid: u64,
     has_gid: bool,
@@ -764,6 +1212,19 @@ struct PaxOverrides {
     uname: String,
     has_gname: bool,
     gname: String,
+    records: Vec[PaxRecord],
+    has_sparse_major: bool,
+    sparse_major: u64,
+    has_sparse_minor: bool,
+    sparse_minor: u64,
+    has_sparse_realsize: bool,
+    sparse_realsize: u64,
+    has_sparse_name: bool,
+    sparse_name: String,
+    has_sparse_map: bool,
+    sparse_map: String,
+    sparse_v00_offsets: Vec[u64],
+    sparse_v00_numbytes: Vec[u64],
 }
 
 fn pax_empty() -> PaxOverrides {
@@ -776,6 +1237,17 @@ fn pax_empty() -> PaxOverrides {
         size: 0u64,
         has_mtime: false,
         mtime: 0u64,
+        mtime_sec: 0i64,
+        mtime_nsec: 0u32,
+        mtime_neg: false,
+        has_atime: false,
+        atime_sec: 0i64,
+        atime_nsec: 0u32,
+        atime_neg: false,
+        has_ctime: false,
+        ctime_sec: 0i64,
+        ctime_nsec: 0u32,
+        ctime_neg: false,
         has_uid: false,
         uid: 0u64,
         has_gid: false,
@@ -784,7 +1256,34 @@ fn pax_empty() -> PaxOverrides {
         uname: String.new(),
         has_gname: false,
         gname: String.new(),
+        records: Vec.[PaxRecord].new(),
+        has_sparse_major: false,
+        sparse_major: 0u64,
+        has_sparse_minor: false,
+        sparse_minor: 0u64,
+        has_sparse_realsize: false,
+        sparse_realsize: 0u64,
+        has_sparse_name: false,
+        sparse_name: String.new(),
+        has_sparse_map: false,
+        sparse_map: String.new(),
+        sparse_v00_offsets: Vec.[u64].new(),
+        sparse_v00_numbytes: Vec.[u64].new(),
     }
+}
+
+fn pax_upsert_record(inout recs: Vec[PaxRecord], key: Str, val: Str) needs Alloc fails TarError {
+    let n = Vec.len(recs)
+    for i in 0usize..n {
+        if String.as_str(recs[i].key) == key {
+            recs[i].value = String.from_str(val)
+            return
+        }
+    }
+    if n >= MAX_PAX_RECORDS {
+        fail TarError.InvalidPaxHeader
+    }
+    Vec.push(inout recs, PaxRecord.new(key, val))
 }
 
 fn parse_octal_or_bin(field: view [u8]) -> u64 fails TarError {
@@ -864,22 +1363,83 @@ fn parse_decimal_u64_strict(s: Str) -> u64 fails TarError {
     acc
 }
 
-fn parse_pax_mtime(s: Str) -> u64 fails TarError {
+fn parse_pax_time(s: Str) -> PaxTime fails TarError {
     let n = Slice.len(s)
     if n == 0usize {
         fail TarError.InvalidPaxHeader
     }
-    var end = n
-    for i in 0usize..n {
+    var pos: usize = 0usize
+    var neg = false
+    if s[0usize] == '-' {
+        neg = true
+        pos = 1usize
+        if pos >= n {
+            fail TarError.InvalidPaxHeader
+        }
+    }
+    var dot = n
+    for i in pos..n {
         if s[i] == '.' {
-            end = i
+            dot = i
             break
         }
     }
-    if end == 0usize {
-        return 0u64
+    let has_int = dot > pos
+    let has_frac = (dot < n) and ((dot + 1usize) < n)
+    if (dot < n) and (!has_frac) {
+        fail TarError.InvalidPaxHeader
     }
-    parse_decimal_u64_strict(Slice.sub(s, 0usize, end))?
+    if (!has_int) and (!has_frac) {
+        fail TarError.InvalidPaxHeader
+    }
+
+    let abs_sec = if has_int {
+        parse_decimal_u64_strict(Slice.sub(s, pos, dot))?
+    } else {
+        0u64
+    }
+
+    var nsec: u32 = 0u32
+    if has_frac {
+        let frac_start = dot + 1usize
+        let frac_len = n - frac_start
+        var scale: u32 = 100000000u32
+        for i in 0usize..frac_len {
+            let b = s[frac_start + i]
+            if (b < '0') or (b > '9') {
+                fail TarError.InvalidPaxHeader
+            }
+            if i < 9usize {
+                nsec = nsec + (u32.from(b - '0') * scale)
+                scale = scale / 10u32
+            }
+        }
+    }
+
+    let eff_neg = neg and ((abs_sec > 0u64) or (nsec > 0u32))
+    var sec_i64: i64 = 0i64
+    if eff_neg {
+        if abs_sec > (I64_MAX_U64 + 1u64) {
+            fail TarError.InvalidPaxHeader
+        }
+        sec_i64 = if abs_sec == (I64_MAX_U64 + 1u64) {
+            (-i64.trunc(I64_MAX_U64)) - 1i64
+        } else {
+            -i64.trunc(abs_sec)
+        }
+    } else {
+        sec_i64 = if abs_sec <= I64_MAX_U64 { i64.trunc(abs_sec) } else { i64.trunc(I64_MAX_U64) }
+    }
+    PaxTime.{
+        neg: eff_neg,
+        abs_sec: abs_sec,
+        sec_i64: sec_i64,
+        nsec: nsec,
+    }
+}
+
+fn parse_pax_mtime(s: Str) -> PaxTime fails TarError {
+    parse_pax_time(s)?
 }
 
 fn parse_pax_records(data: view [u8], inout ov: PaxOverrides) needs Alloc fails TarError {
@@ -935,8 +1495,24 @@ fn parse_pax_records(data: view [u8], inout ov: PaxOverrides) needs Alloc fails 
             ov.has_size = true
             ov.size = parse_decimal_u64_strict(val)?
         } else if key == "mtime" {
+            let pt = parse_pax_mtime(val)?
             ov.has_mtime = true
-            ov.mtime = parse_pax_mtime(val)?
+            ov.mtime = if pt.neg { 0u64 } else { pt.abs_sec }
+            ov.mtime_sec = pt.sec_i64
+            ov.mtime_nsec = pt.nsec
+            ov.mtime_neg = pt.neg
+        } else if key == "atime" {
+            let pt = parse_pax_time(val)?
+            ov.has_atime = true
+            ov.atime_sec = pt.sec_i64
+            ov.atime_nsec = pt.nsec
+            ov.atime_neg = pt.neg
+        } else if key == "ctime" {
+            let pt = parse_pax_time(val)?
+            ov.has_ctime = true
+            ov.ctime_sec = pt.sec_i64
+            ov.ctime_nsec = pt.nsec
+            ov.ctime_neg = pt.neg
         } else if key == "uid" {
             ov.has_uid = true
             ov.uid = parse_decimal_u64_strict(val)?
@@ -949,6 +1525,33 @@ fn parse_pax_records(data: view [u8], inout ov: PaxOverrides) needs Alloc fails 
         } else if key == "gname" {
             ov.has_gname = true
             ov.gname = String.from_str(val)
+        } else if key == "GNU.sparse.major" {
+            ov.has_sparse_major = true
+            ov.sparse_major = parse_decimal_u64_strict(val)?
+        } else if key == "GNU.sparse.minor" {
+            ov.has_sparse_minor = true
+            ov.sparse_minor = parse_decimal_u64_strict(val)?
+        } else if (key == "GNU.sparse.realsize") or (key == "GNU.sparse.size") {
+            ov.has_sparse_realsize = true
+            ov.sparse_realsize = parse_decimal_u64_strict(val)?
+        } else if key == "GNU.sparse.name" {
+            ov.has_sparse_name = true
+            ov.sparse_name = String.from_str(val)
+        } else if key == "GNU.sparse.map" {
+            ov.has_sparse_map = true
+            ov.sparse_map = String.from_str(val)
+        } else if key == "GNU.sparse.offset" {
+            if Vec.len(ov.sparse_v00_offsets) >= MAX_SPARSE_SEGMENTS {
+                fail TarError.InvalidPaxHeader
+            }
+            Vec.push(inout ov.sparse_v00_offsets, parse_decimal_u64_strict(val)?)
+        } else if key == "GNU.sparse.numbytes" {
+            if Vec.len(ov.sparse_v00_numbytes) >= MAX_SPARSE_SEGMENTS {
+                fail TarError.InvalidPaxHeader
+            }
+            Vec.push(inout ov.sparse_v00_numbytes, parse_decimal_u64_strict(val)?)
+        } else {
+            pax_upsert_record(inout ov.records, key, val)?
         }
         pos = rec_end
     }
@@ -966,21 +1569,231 @@ fn trim_cstr_slice(field: view [u8]) -> Str {
     Slice.sub(field, 0usize, end)
 }
 
+fn parse_checksum_octal(field: view [u8]) -> u64 fails TarError {
+    let n = Slice.len(field)
+    if (n == 0usize) or ((field[0usize] & 0x80u8) != 0u8) {
+        fail TarError.ChecksumMismatch
+    }
+    var i: usize = 0usize
+    loop {
+        if (i >= n) or ((field[i] != ' ') and (field[i] != 0u8)) {
+            break
+        }
+        i = i + 1usize
+    }
+    var val: u64 = 0u64
+    var saw_digit = false
+    loop {
+        if i >= n {
+            break
+        }
+        let b = field[i]
+        if (b == 0u8) or (b == ' ') {
+            break
+        }
+        if (b < '0') or (b > '7') {
+            fail TarError.ChecksumMismatch
+        }
+        if val > (u64.MAX >> 3u64) {
+            fail TarError.ChecksumMismatch
+        }
+        val = (val << 3u64) | u64.from(b - '0')
+        saw_digit = true
+        i = i + 1usize
+    }
+    if !saw_digit {
+        fail TarError.ChecksumMismatch
+    }
+    loop {
+        if i >= n {
+            break
+        }
+        let tc = field[i]
+        if (tc != 0u8) and (tc != ' ') {
+            fail TarError.ChecksumMismatch
+        }
+        i = i + 1usize
+    }
+    val
+}
+
 fn verify_header_checksum(in blk: TarBlock) fails TarError {
     let chk_field = Slice.sub(Slice.as_view(blk.bytes), 148usize, 156usize)
-    let want = parse_octal_or_bin(chk_field) catch |_| {
-        fail TarError.ChecksumMismatch
-    }
-    var sum: u64 = 0u64
+    let want = parse_checksum_octal(chk_field)?
+    var unsigned_sum: u64 = 0u64
+    var signed_sum: i64 = 0i64
     for i in 0usize..TAR_BLOCK_SIZE {
         if (i >= 148usize) and (i < 156usize) {
-            sum = sum + 32u64
+            unsigned_sum = unsigned_sum + 32u64
+            signed_sum = signed_sum + 32i64
         } else {
-            sum = sum + u64.from(blk.bytes[i])
+            let b = blk.bytes[i]
+            unsigned_sum = unsigned_sum + u64.from(b)
+            let sb: i64 = if b >= 128u8 { i64.from(b) - 256i64 } else { i64.from(b) }
+            signed_sum = signed_sum + sb
         }
     }
-    if sum != want {
-        fail TarError.ChecksumMismatch
+    if unsigned_sum == want {
+        return
+    }
+    if (signed_sum >= 0i64) and (u64.from(signed_sum) == want) {
+        return
+    }
+    fail TarError.ChecksumMismatch
+}
+
+fn validate_sparse_segments(in segs: Vec[SparseSegment], real_size: u64, data_size: u64) fails TarError {
+    let n = Vec.len(segs)
+    var prev_end: u64 = 0u64
+    var total_data: u64 = 0u64
+    for i in 0usize..n {
+        let off = segs[i].offset
+        let nb = segs[i].numbytes
+        if nb > (u64.MAX - off) {
+            fail TarError.InvalidHeader
+        }
+        let seg_end = off + nb
+        if seg_end > real_size {
+            fail TarError.InvalidHeader
+        }
+        if (i > 0usize) and (off < prev_end) {
+            fail TarError.InvalidHeader
+        }
+        if nb > (u64.MAX - total_data) {
+            fail TarError.InvalidHeader
+        }
+        total_data = total_data + nb
+        prev_end = seg_end
+    }
+    if total_data != data_size {
+        fail TarError.InvalidHeader
+    }
+}
+
+fn parse_oldgnu_sparse_slots(slice: view [u8], count: usize, inout segs: Vec[SparseSegment]) needs Alloc fails TarError {
+    for i in 0usize..count {
+        let base = i * 24usize
+        let off_field = Slice.sub(slice, base, base + 12usize)
+        let len_field = Slice.sub(slice, base + 12usize, base + 24usize)
+        if (off_field[0usize] == 0u8) and (len_field[0usize] == 0u8) {
+            return
+        }
+        let off = parse_octal_or_bin(off_field)?
+        let nb = parse_octal_or_bin(len_field)?
+        if (off == 0u64) and (nb == 0u64) {
+            return
+        }
+        if Vec.len(segs) >= MAX_SPARSE_SEGMENTS {
+            fail TarError.InvalidHeader
+        }
+        Vec.push(inout segs, SparseSegment.{ offset: off, numbytes: nb })
+    }
+}
+
+fn parse_pax_sparse_map_01(map_str: Str) -> Vec[SparseSegment] needs Alloc fails TarError {
+    var segs = Vec.[SparseSegment].new()
+    let n = Slice.len(map_str)
+    if n == 0usize {
+        return move segs
+    }
+    var nums = Vec.[u64].new()
+    var pos: usize = 0usize
+    loop {
+        var comma = pos
+        loop {
+            if (comma >= n) or (map_str[comma] == ',') {
+                break
+            }
+            comma = comma + 1usize
+        }
+        if Vec.len(nums) >= (MAX_SPARSE_SEGMENTS * 2usize) {
+            fail TarError.InvalidPaxHeader
+        }
+        let v = parse_decimal_u64_strict(Slice.sub(map_str, pos, comma))?
+        Vec.push(inout nums, v)
+        if comma >= n {
+            break
+        }
+        pos = comma + 1usize
+    }
+    let total = Vec.len(nums)
+    if (total % 2usize) != 0usize {
+        fail TarError.InvalidPaxHeader
+    }
+    var idx: usize = 0usize
+    loop {
+        if idx >= total {
+            break
+        }
+        Vec.push(inout segs, SparseSegment.{ offset: nums[idx], numbytes: nums[idx + 1usize] })
+        idx = idx + 2usize
+    }
+    move segs
+}
+
+fn read_pax_sparse_10_map[R: stream.Read](
+    inout inner: R,
+    archive_size: u64,
+) -> (Vec[SparseSegment], u64) needs Alloc fails TarError {
+    var map_buf = Vec.[u8].with_capacity(TAR_BLOCK_SIZE)
+    var bytes_consumed: u64 = 0u64
+    var parse_pos: usize = 0usize
+    var have_count = false
+    var want_segs: usize = 0usize
+    var have_off = false
+    var cur_off: u64 = 0u64
+    var segs = Vec.[SparseSegment].new()
+
+    loop {
+        if (bytes_consumed + u64.from(TAR_BLOCK_SIZE)) > archive_size {
+            fail TarError.InvalidHeader
+        }
+        if (bytes_consumed + u64.from(TAR_BLOCK_SIZE)) > MAX_META_PAYLOAD {
+            fail TarError.EntryTooLarge
+        }
+        var blk = TarBlock.{ ..zeroed }
+        let got = read_block_opt(inout inner, inout blk)?
+        if !got {
+            fail TarError.UnexpectedEof
+        }
+        Vec.extend_from_slice(inout map_buf, Slice.as_view(blk.bytes))
+        bytes_consumed = bytes_consumed + u64.from(TAR_BLOCK_SIZE)
+
+        let mlen = Vec.len(map_buf)
+        loop {
+            var nl = parse_pos
+            loop {
+                if (nl >= mlen) or (map_buf[nl] == '\n') {
+                    break
+                }
+                nl = nl + 1usize
+            }
+            if nl >= mlen {
+                break
+            }
+            let line = Slice.sub(Vec.as_slice(map_buf), parse_pos, nl)
+            parse_pos = nl + 1usize
+            let val = parse_decimal_u64_strict(line)?
+            if !have_count {
+                if val > u64.from(MAX_SPARSE_SEGMENTS) {
+                    fail TarError.InvalidHeader
+                }
+                want_segs = usize.trunc(val)
+                have_count = true
+                if want_segs == 0usize {
+                    return (move segs, bytes_consumed)
+                }
+            } else if !have_off {
+                cur_off = val
+                have_off = true
+            } else {
+                Vec.push(inout segs, SparseSegment.{ offset: cur_off, numbytes: val })
+                have_off = false
+                if Vec.len(segs) == want_segs {
+                    return (move segs, bytes_consumed)
+                }
+            }
+        }
     }
 }
 
@@ -1190,10 +2003,26 @@ impl[R: stream.Read] TarReader[R] {
             let is_ustar = (blk.bytes[257usize] == 'u') and (blk.bytes[258usize] == 's') and
                 (blk.bytes[259usize] == 't') and (blk.bytes[260usize] == 'a') and
                 (blk.bytes[261usize] == 'r') and (blk.bytes[262usize] == 0u8)
-            let raw_prefix = if is_ustar { trim_cstr_slice(Slice.sub(bv, 345usize, 500usize)) } else { "" }
+            let raw_prefix = if is_ustar and (tf != 'S') {
+                trim_cstr_slice(Slice.sub(bv, 345usize, 500usize))
+            } else {
+                ""
+            }
+            let raw_devmajor = if is_ustar or (tf == '3') or (tf == '4') {
+                parse_octal_or_bin(Slice.sub(bv, 329usize, 337usize))?
+            } else {
+                0u64
+            }
+            let raw_devminor = if is_ustar or (tf == '3') or (tf == '4') {
+                parse_octal_or_bin(Slice.sub(bv, 337usize, 345usize))?
+            } else {
+                0u64
+            }
 
             var final_path = String.new()
-            if local_pax.has_path {
+            if local_pax.has_sparse_name {
+                final_path = String.from_str(String.as_str(local_pax.sparse_name))
+            } else if local_pax.has_path {
                 final_path = String.from_str(String.as_str(local_pax.path))
             } else if has_gnu_name {
                 final_path = String.from_str(String.as_str(gnu_name))
@@ -1238,20 +2067,66 @@ impl[R: stream.Read] TarReader[R] {
                 final_gname = String.from_str(raw_gname)
             }
 
-            let final_size = if local_pax.has_size {
+            var final_size = if local_pax.has_size {
                 local_pax.size
             } else if self.global_pax.has_size {
                 self.global_pax.size
             } else {
                 raw_size
             }
-            let final_mtime = if local_pax.has_mtime {
-                local_pax.mtime
-            } else if self.global_pax.has_mtime {
-                self.global_pax.mtime
+
+            var final_mtime: u64 = raw_mtime
+            var final_mtime_sec: i64 = if raw_mtime <= I64_MAX_U64 {
+                i64.trunc(raw_mtime)
             } else {
-                raw_mtime
+                i64.trunc(I64_MAX_U64)
             }
+            var final_mtime_nsec: u32 = 0u32
+            var final_mtime_neg = false
+            if local_pax.has_mtime {
+                final_mtime = local_pax.mtime
+                final_mtime_sec = local_pax.mtime_sec
+                final_mtime_nsec = local_pax.mtime_nsec
+                final_mtime_neg = local_pax.mtime_neg
+            } else if self.global_pax.has_mtime {
+                final_mtime = self.global_pax.mtime
+                final_mtime_sec = self.global_pax.mtime_sec
+                final_mtime_nsec = self.global_pax.mtime_nsec
+                final_mtime_neg = self.global_pax.mtime_neg
+            }
+
+            var has_atime = false
+            var atime_sec: i64 = 0i64
+            var atime_nsec: u32 = 0u32
+            var atime_neg = false
+            if local_pax.has_atime {
+                has_atime = true
+                atime_sec = local_pax.atime_sec
+                atime_nsec = local_pax.atime_nsec
+                atime_neg = local_pax.atime_neg
+            } else if self.global_pax.has_atime {
+                has_atime = true
+                atime_sec = self.global_pax.atime_sec
+                atime_nsec = self.global_pax.atime_nsec
+                atime_neg = self.global_pax.atime_neg
+            }
+
+            var has_ctime = false
+            var ctime_sec: i64 = 0i64
+            var ctime_nsec: u32 = 0u32
+            var ctime_neg = false
+            if local_pax.has_ctime {
+                has_ctime = true
+                ctime_sec = local_pax.ctime_sec
+                ctime_nsec = local_pax.ctime_nsec
+                ctime_neg = local_pax.ctime_neg
+            } else if self.global_pax.has_ctime {
+                has_ctime = true
+                ctime_sec = self.global_pax.ctime_sec
+                ctime_nsec = self.global_pax.ctime_nsec
+                ctime_neg = self.global_pax.ctime_neg
+            }
+
             let final_uid = if local_pax.has_uid {
                 local_pax.uid
             } else if self.global_pax.has_uid {
@@ -1267,6 +2142,22 @@ impl[R: stream.Read] TarReader[R] {
                 raw_gid
             }
 
+            var merged_pax = Vec.[PaxRecord].new()
+            for i in 0usize..Vec.len(self.global_pax.records) {
+                pax_upsert_record(
+                    inout merged_pax,
+                    String.as_str(self.global_pax.records[i].key),
+                    String.as_str(self.global_pax.records[i].value),
+                )?
+            }
+            for i in 0usize..Vec.len(local_pax.records) {
+                pax_upsert_record(
+                    inout merged_pax,
+                    String.as_str(local_pax.records[i].key),
+                    String.as_str(local_pax.records[i].value),
+                )?
+            }
+
             if self.require_safe_paths {
                 if !is_safe_archive_path(String.as_str(final_path)) {
                     fail TarError.UnsafePath
@@ -1279,20 +2170,141 @@ impl[R: stream.Read] TarReader[R] {
                 fail TarError.EntryTooLarge
             }
 
+            var is_sparse = false
+            var real_size = final_size
+            var sparse_segs = Vec.[SparseSegment].new()
+            var entry_kind = typeflag_to_kind(tf)
+            let archive_pad = (512u64 - (final_size % 512u64)) % 512u64
+
+            if tf == 'S' {
+                is_sparse = true
+                entry_kind = TarEntryKind.RegularFile
+                parse_oldgnu_sparse_slots(Slice.sub(bv, 386usize, 482usize), 4usize, inout sparse_segs)?
+                var is_ext = blk.bytes[482usize] != 0u8
+                real_size = parse_octal_or_bin(Slice.sub(bv, 483usize, 495usize))?
+                var ext_blocks: usize = 0usize
+                loop {
+                    if !is_ext {
+                        break
+                    }
+                    ext_blocks = ext_blocks + 1usize
+                    if ext_blocks > MAX_SPARSE_EXT_BLOCKS {
+                        fail TarError.InvalidHeader
+                    }
+                    var ext_blk = TarBlock.{ ..zeroed }
+                    let got_ext = read_block_opt(inout self.inner, inout ext_blk)?
+                    if !got_ext {
+                        fail TarError.UnexpectedEof
+                    }
+                    let ev = Slice.as_view(ext_blk.bytes)
+                    parse_oldgnu_sparse_slots(Slice.sub(ev, 0usize, 504usize), 21usize, inout sparse_segs)?
+                    is_ext = ext_blk.bytes[504usize] != 0u8
+                }
+                validate_sparse_segments(in sparse_segs, real_size, final_size)?
+            } else if local_pax.has_sparse_major or local_pax.has_sparse_minor {
+                if (!local_pax.has_sparse_major) or (!local_pax.has_sparse_minor) {
+                    fail TarError.InvalidPaxHeader
+                }
+                if (local_pax.sparse_major == 1u64) and (local_pax.sparse_minor == 0u64) {
+                    if !local_pax.has_sparse_realsize {
+                        fail TarError.InvalidPaxHeader
+                    }
+                    is_sparse = true
+                    real_size = local_pax.sparse_realsize
+                    let (parsed_segs, map_bytes) = read_pax_sparse_10_map(inout self.inner, final_size)?
+                    sparse_segs = move parsed_segs
+                    final_size = final_size - map_bytes
+                    validate_sparse_segments(in sparse_segs, real_size, final_size)?
+                } else if (local_pax.sparse_major == 0u64) and (local_pax.sparse_minor == 1u64) {
+                    if (!local_pax.has_sparse_realsize) or (!local_pax.has_sparse_map) {
+                        fail TarError.InvalidPaxHeader
+                    }
+                    is_sparse = true
+                    real_size = local_pax.sparse_realsize
+                    sparse_segs = parse_pax_sparse_map_01(String.as_str(local_pax.sparse_map))?
+                    validate_sparse_segments(in sparse_segs, real_size, final_size)?
+                } else if (local_pax.sparse_major == 0u64) and (local_pax.sparse_minor == 0u64) {
+                    if (!local_pax.has_sparse_realsize) or
+                        (Vec.len(local_pax.sparse_v00_offsets) != Vec.len(local_pax.sparse_v00_numbytes)) {
+                        fail TarError.InvalidPaxHeader
+                    }
+                    is_sparse = true
+                    real_size = local_pax.sparse_realsize
+                    let scount = Vec.len(local_pax.sparse_v00_offsets)
+                    for i in 0usize..scount {
+                        Vec.push(
+                            inout sparse_segs,
+                            SparseSegment.{
+                                offset: local_pax.sparse_v00_offsets[i],
+                                numbytes: local_pax.sparse_v00_numbytes[i],
+                            },
+                        )
+                    }
+                    validate_sparse_segments(in sparse_segs, real_size, final_size)?
+                } else {
+                    fail TarError.InvalidPaxHeader
+                }
+            } else if local_pax.has_sparse_map {
+                if !local_pax.has_sparse_realsize {
+                    fail TarError.InvalidPaxHeader
+                }
+                is_sparse = true
+                real_size = local_pax.sparse_realsize
+                sparse_segs = parse_pax_sparse_map_01(String.as_str(local_pax.sparse_map))?
+                validate_sparse_segments(in sparse_segs, real_size, final_size)?
+            } else if local_pax.has_sparse_realsize or
+                (Vec.len(local_pax.sparse_v00_offsets) > 0usize) or
+                (Vec.len(local_pax.sparse_v00_numbytes) > 0usize) {
+                if (!local_pax.has_sparse_realsize) or
+                    (Vec.len(local_pax.sparse_v00_offsets) != Vec.len(local_pax.sparse_v00_numbytes)) {
+                    fail TarError.InvalidPaxHeader
+                }
+                is_sparse = true
+                real_size = local_pax.sparse_realsize
+                let scount = Vec.len(local_pax.sparse_v00_offsets)
+                for i in 0usize..scount {
+                    Vec.push(
+                        inout sparse_segs,
+                        SparseSegment.{
+                            offset: local_pax.sparse_v00_offsets[i],
+                            numbytes: local_pax.sparse_v00_numbytes[i],
+                        },
+                    )
+                }
+                validate_sparse_segments(in sparse_segs, real_size, final_size)?
+            }
+
             self.entry_rem = final_size
-            self.entry_pad = (512u64 - (final_size % 512u64)) % 512u64
+            self.entry_pad = archive_pad
 
             let hdr = TarHeader.{
                 path: move final_path,
                 size: final_size,
                 mode: u32.trunc(raw_mode),
                 mtime: final_mtime,
+                mtime_sec: final_mtime_sec,
+                mtime_nsec: final_mtime_nsec,
+                mtime_neg: final_mtime_neg,
                 uid: final_uid,
                 gid: final_gid,
-                kind: typeflag_to_kind(tf),
+                kind: entry_kind,
                 link_name: move final_link,
                 uname: move final_uname,
                 gname: move final_gname,
+                devmajor: u32.trunc(raw_devmajor),
+                devminor: u32.trunc(raw_devminor),
+                has_atime: has_atime,
+                atime_sec: atime_sec,
+                atime_nsec: atime_nsec,
+                atime_neg: atime_neg,
+                has_ctime: has_ctime,
+                ctime_sec: ctime_sec,
+                ctime_nsec: ctime_nsec,
+                ctime_neg: ctime_neg,
+                pax_records: move merged_pax,
+                is_sparse: is_sparse,
+                real_size: real_size,
+                sparse_segments: move sparse_segs,
             }
             return Option.[TarHeader].Some(move hdr)
         }
@@ -1321,6 +2333,35 @@ impl[R: stream.Read] TarReader[R] {
                 _ => fail TarError.Io(e),
             }
         })
+        move out
+    }
+
+    // Reads and expands a sparse entry into its full logical real_size byte buffer with zero-filled holes.
+    pub fn read_sparse_to_vec(inout self: Self, in hdr: TarHeader) -> Vec[u8] needs Alloc fails TarError {
+        if !hdr.is_sparse {
+            return Self.read_entry_to_vec(inout self)?
+        }
+        if (hdr.real_size > self.max_entry_bytes) or (hdr.real_size > u64.from(usize.MAX)) {
+            fail TarError.EntryTooLarge
+        }
+        let raw = Self.read_entry_to_vec(inout self)?
+        let rlen = Vec.len(raw)
+        validate_sparse_segments(in hdr.sparse_segments, hdr.real_size, u64.from(rlen))?
+        let full_len = usize.trunc(hdr.real_size)
+        var out = Vec.[u8].with_capacity(full_len)
+        for _ in 0usize..full_len {
+            Vec.push(inout out, 0u8)
+        }
+        var src_off: usize = 0usize
+        let scount = Vec.len(hdr.sparse_segments)
+        for i in 0usize..scount {
+            let dst_off = usize.trunc(hdr.sparse_segments[i].offset)
+            let seg_len = usize.trunc(hdr.sparse_segments[i].numbytes)
+            for j in 0usize..seg_len {
+                out[dst_off + j] = raw[src_off + j]
+            }
+            src_off = src_off + seg_len
+        }
         move out
     }
 

@@ -4,23 +4,188 @@
 module std/hash/crc32
 
 const CRC32_POLY: u32 = 0xEDB88320u32
+const CRC32C_POLY: u32 = 0x82F63B78u32
 
-// Computes the standard IEEE 802.3 CRC-32 checksum of a byte slice.
-pub fn ieee(data: view [u8]) -> u32 {
-    var crc: u32 = 0xFFFFFFFFu32
+@flat
+struct Gf2Matrix32 {
+    rows: [u32; 32],
+}
+
+fn crc32_update_poly(poly: u32, state: u32, data: view [u8]) -> u32 {
+    var crc = state
     let n = Slice.len(data)
     for i in 0usize..n {
         crc = crc ^ u32.from(data[i])
         for _ in 0u32..8u32 {
             let mask = 0u32 -% (crc & 1u32)
-            crc = (crc >> 1u32) ^ (CRC32_POLY & mask)
+            crc = (crc >> 1u32) ^ (poly & mask)
         }
     }
-    crc ^ 0xFFFFFFFFu32
+    crc
 }
 
-test "crc32 ieee standard vectors" {
+fn gf2_matrix_times(in mat: Gf2Matrix32, vec: u32) -> u32 {
+    var sum: u32 = 0u32
+    var v = vec
+    var idx: usize = 0usize
+    loop {
+        if v == 0u32 {
+            break
+        }
+        if (v & 1u32) != 0u32 {
+            sum = sum ^ mat.rows[idx]
+        }
+        v = v >> 1u32
+        idx = idx + 1usize
+    }
+    sum
+}
+
+fn gf2_matrix_square(inout dst: Gf2Matrix32, in src: Gf2Matrix32) {
+    for n in 0usize..32usize {
+        dst.rows[n] = gf2_matrix_times(in src, src.rows[n])
+    }
+}
+
+fn crc32_combine_poly(poly: u32, crc1: u32, crc2: u32, len2: u64) -> u32 {
+    if len2 == 0u64 {
+        return crc1
+    }
+    var even = Gf2Matrix32.{ ..zeroed }
+    var odd = Gf2Matrix32.{ ..zeroed }
+    odd.rows[0usize] = poly
+    var row: u32 = 1u32
+    for n in 1usize..32usize {
+        odd.rows[n] = row
+        row = row << 1u32
+    }
+    gf2_matrix_square(inout even, in odd)
+    gf2_matrix_square(inout odd, in even)
+
+    var acc = crc1
+    var rem = len2
+    loop {
+        gf2_matrix_square(inout even, in odd)
+        if (rem & 1u64) != 0u64 {
+            acc = gf2_matrix_times(in even, acc)
+        }
+        rem = rem >> 1u64
+        if rem == 0u64 {
+            break
+        }
+        gf2_matrix_square(inout odd, in even)
+        if (rem & 1u64) != 0u64 {
+            acc = gf2_matrix_times(in odd, acc)
+        }
+        rem = rem >> 1u64
+        if rem == 0u64 {
+            break
+        }
+    }
+    acc ^ crc2
+}
+
+// Streaming IEEE 802.3 CRC-32 checksum calculator.
+@flat
+pub struct Crc32 {
+    state: u32,
+}
+
+impl Crc32 {
+    // Creates a new streaming IEEE 802.3 CRC-32 calculator.
+    pub fn new() -> Self {
+        Self.{ state: 0xFFFFFFFFu32 }
+    }
+
+    // Feeds bytes into the running IEEE 802.3 CRC-32 state.
+    pub fn update(inout self: Self, data: view [u8]) {
+        self.state = crc32_update_poly(CRC32_POLY, self.state, data)
+    }
+
+    // Returns the finalized IEEE 802.3 CRC-32 value without modifying self.
+    pub fn finish(in self: Self) -> u32 {
+        self.state ^ 0xFFFFFFFFu32
+    }
+
+    // Resets the streaming IEEE 802.3 CRC-32 calculator to its initial state.
+    pub fn reset(inout self: Self) {
+        self.state = 0xFFFFFFFFu32
+    }
+
+    // Combines two IEEE 802.3 CRC-32 checksums where len2 is the byte length of the second slice.
+    pub fn combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
+        crc32_combine_poly(CRC32_POLY, crc1, crc2, len2)
+    }
+}
+
+// Streaming Castagnoli CRC-32C checksum calculator.
+@flat
+pub struct Crc32c {
+    state: u32,
+}
+
+impl Crc32c {
+    // Creates a new streaming Castagnoli CRC-32C calculator.
+    pub fn new() -> Self {
+        Self.{ state: 0xFFFFFFFFu32 }
+    }
+
+    // Feeds bytes into the running Castagnoli CRC-32C state.
+    pub fn update(inout self: Self, data: view [u8]) {
+        self.state = crc32_update_poly(CRC32C_POLY, self.state, data)
+    }
+
+    // Returns the finalized Castagnoli CRC-32C value without modifying self.
+    pub fn finish(in self: Self) -> u32 {
+        self.state ^ 0xFFFFFFFFu32
+    }
+
+    // Resets the streaming Castagnoli CRC-32C calculator to its initial state.
+    pub fn reset(inout self: Self) {
+        self.state = 0xFFFFFFFFu32
+    }
+
+    // Combines two Castagnoli CRC-32C checksums where len2 is the byte length of the second slice.
+    pub fn combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
+        crc32_combine_poly(CRC32C_POLY, crc1, crc2, len2)
+    }
+}
+
+// Computes the standard IEEE 802.3 CRC-32 checksum of a byte slice.
+pub fn ieee(data: view [u8]) -> u32 {
+    crc32_update_poly(CRC32_POLY, 0xFFFFFFFFu32, data) ^ 0xFFFFFFFFu32
+}
+
+// Computes the Castagnoli CRC-32C checksum of a byte slice.
+pub fn castagnoli(data: view [u8]) -> u32 {
+    crc32_update_poly(CRC32C_POLY, 0xFFFFFFFFu32, data) ^ 0xFFFFFFFFu32
+}
+
+test "crc32 ieee and castagnoli streaming and combine vectors" {
     assert(ieee("") == 0x00000000u32)
     assert(ieee("123456789") == 0xCBF43926u32)
     assert(ieee("a") == 0xE8B7BE43u32)
+
+    assert(castagnoli("") == 0x00000000u32)
+    assert(castagnoli("123456789") == 0xE3069283u32)
+    assert(castagnoli("a") == 0xC1D04330u32)
+
+    var h = Crc32.new()
+    Crc32.update(inout h, "1234")
+    Crc32.update(inout h, "")
+    Crc32.update(inout h, "56789")
+    assert(Crc32.finish(in h) == 0xCBF43926u32)
+    assert(Crc32.combine(ieee("1234"), ieee("56789"), 5u64) == 0xCBF43926u32)
+    assert(Crc32.combine(ieee("123456789"), ieee(""), 0u64) == 0xCBF43926u32)
+    Crc32.reset(inout h)
+    assert(Crc32.finish(in h) == 0u32)
+
+    var hc = Crc32c.new()
+    Crc32c.update(inout hc, "1234")
+    Crc32c.update(inout hc, "56789")
+    assert(Crc32c.finish(in hc) == 0xE3069283u32)
+    assert(Crc32c.combine(castagnoli("1234"), castagnoli("56789"), 5u64) == 0xE3069283u32)
+    assert(Crc32c.combine(castagnoli("123456789"), castagnoli(""), 0u64) == 0xE3069283u32)
+    Crc32c.reset(inout hc)
+    assert(Crc32c.finish(in hc) == 0u32)
 }

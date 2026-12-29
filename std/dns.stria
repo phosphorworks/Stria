@@ -3,10 +3,11 @@
 
 module std/dns
 
-// Wire encoding and decoding are portable. The query_udp helper targets Linux x86-64 via std/net/udp.
+// Wire encoding and decoding are portable. UDP and TCP queries use cross-OS std/net/{udp, tcp}.
 
 import std/mem as mem
 import std/net/addr as addr
+import std/net/tcp as tcp
 import std/net/udp as udp
 import std/text/str as str
 
@@ -19,7 +20,22 @@ pub const TYPE_MX: u16 = 15u16
 pub const TYPE_TXT: u16 = 16u16
 pub const TYPE_AAAA: u16 = 28u16
 pub const TYPE_SRV: u16 = 33u16
+pub const TYPE_NAPTR: u16 = 35u16
+pub const TYPE_OPT: u16 = 41u16
+pub const TYPE_SVCB: u16 = 64u16
+pub const TYPE_HTTPS: u16 = 65u16
+pub const TYPE_CAA: u16 = 257u16
 pub const CLASS_IN: u16 = 1u16
+pub const DEFAULT_EDNS_UDP_SIZE: u16 = 1232u16
+
+// Standard RFC 9460 SVCB and HTTPS SvcParamKey identifiers.
+pub const SVCPARAM_MANDATORY: u16 = 0u16
+pub const SVCPARAM_ALPN: u16 = 1u16
+pub const SVCPARAM_NO_DEFAULT_ALPN: u16 = 2u16
+pub const SVCPARAM_PORT: u16 = 3u16
+pub const SVCPARAM_IPV4HINT: u16 = 4u16
+pub const SVCPARAM_ECH: u16 = 5u16
+pub const SVCPARAM_IPV6HINT: u16 = 6u16
 
 const MAX_DNS_NAME_WIRE: usize = 255usize
 const MAX_DNS_LABEL: usize = 63usize
@@ -98,6 +114,62 @@ pub struct SrvRecord {
     weight: u16,
     port: u16,
     target: String,
+}
+
+// Single RFC 6891 EDNS0 OPT option TLV item.
+pub struct EdnsOption {
+    code: u16,
+    data: Vec[u8],
+}
+
+// RFC 6891 EDNS0 OPT pseudo-RR parameters and options.
+pub struct EdnsOpt {
+    udp_payload_size: u16,
+    ext_rcode: u8,
+    version: u8,
+    dnssec_ok: bool,
+    options: Vec[EdnsOption],
+}
+
+// Decoded RFC 1035 SOA resource record payload.
+pub struct SoaRecord {
+    mname: String,
+    rname: String,
+    serial: u32,
+    refresh: u32,
+    retry: u32,
+    expire: u32,
+    minimum: u32,
+}
+
+// Decoded RFC 8659 CAA resource record payload.
+pub struct CaaRecord {
+    flags: u8,
+    tag: String,
+    value: Vec[u8],
+}
+
+// Decoded RFC 3403 NAPTR resource record payload.
+pub struct NaptrRecord {
+    order: u16,
+    preference: u16,
+    flags: String,
+    services: String,
+    regexp: String,
+    replacement: String,
+}
+
+// Single RFC 9460 SVCB or HTTPS service parameter key-value entry.
+pub struct SvcParam {
+    key: u16,
+    value: Vec[u8],
+}
+
+// Decoded RFC 9460 SVCB or HTTPS resource record payload.
+pub struct SvcbRecord {
+    priority: u16,
+    target: String,
+    params: Vec[SvcParam],
 }
 
 // Single IP-to-hostnames mapping parsed from a hosts file.
@@ -395,6 +467,189 @@ fn strip_trailing_dot(s: Str) -> Str {
     }
 }
 
+fn socket_addr_eq(in a: addr.SocketAddr, in b: addr.SocketAddr) -> bool {
+    match a {
+        .V4(av4) => match b {
+            .V4(bv4) => (addr.IpV4.to_u32_be(av4.ip) == addr.IpV4.to_u32_be(bv4.ip)) and (av4.port == bv4.port),
+            .V6(_) => false,
+        },
+        .V6(av6) => match b {
+            .V4(_) => false,
+            .V6(bv6) => addr.Ipv6Addr.eq(in av6.ip, in bv6.ip) and (av6.port == bv6.port),
+        },
+    }
+}
+
+fn verify_dns_response(in resp: Message, id: u16, name: Str, qtype: u16) fails DnsError {
+    if (resp.header.id != id) or (!resp.header.is_response) {
+        fail DnsError.ResponseMismatch
+    }
+    if Vec.len(resp.questions) > 0usize {
+        let got_name = strip_trailing_dot(String.as_str(resp.questions[0usize].name))
+        let want_name = strip_trailing_dot(name)
+        if (resp.questions[0usize].qtype != qtype) or
+            (resp.questions[0usize].qclass != CLASS_IN) or
+            (!str.eq_ignore_ascii_case(got_name, want_name))
+        {
+            fail DnsError.ResponseMismatch
+        }
+    }
+}
+
+fn tcp_read_n_into(in conn: tcp.TcpStream, count: usize, inout out: Vec[u8]) needs Alloc fails DnsError {
+    var rem = count
+    var tmp = DnsUdpBuf.{ ..zeroed }
+    loop {
+        if rem == 0usize {
+            return
+        }
+        let step = if rem < 4096usize { rem } else { 4096usize }
+        var nr: usize = 0usize
+        {
+            var sub = Slice.sub(Slice.as_mut(inout tmp.bytes), 0usize, step)
+            nr = tcp.TcpStream.read(in conn, inout sub) catch |_| {
+                fail DnsError.NetworkError
+            }
+        }
+        if nr == 0usize {
+            fail DnsError.TruncatedPacket
+        }
+        Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(tmp.bytes), 0usize, nr))
+        rem = rem - nr
+    }
+}
+
+// Encodes a DNS wire message with an RFC 7766 two-byte big-endian TCP length prefix.
+pub fn encode_tcp_frame(dns_pkt: view [u8]) -> Vec[u8] needs Alloc fails DnsError {
+    let n = Slice.len(dns_pkt)
+    if (n < DNS_HEADER_LEN) or (n > 65535usize) {
+        fail DnsError.InvalidHeader
+    }
+    var out = Vec.[u8].with_capacity(n + 2usize)
+    push_u16_be(inout out, u16.trunc(n))
+    Vec.extend_from_slice(inout out, dns_pkt)
+    move out
+}
+
+// Decodes one RFC 7766 length-prefixed DNS-over-TCP frame and returns the message and bytes consumed.
+pub fn decode_tcp_frame(frame: view [u8]) -> (Message, usize) needs Alloc fails DnsError {
+    let n = Slice.len(frame)
+    if n < 2usize {
+        fail DnsError.TruncatedPacket
+    }
+    let msg_len = usize.from(read_u16_be(frame, 0usize)?)
+    if msg_len > (n - 2usize) {
+        fail DnsError.TruncatedPacket
+    }
+    let msg = Message.decode(Slice.sub(frame, 2usize, 2usize + msg_len))?
+    (move msg, 2usize + msg_len)
+}
+
+impl EdnsOpt {
+    // Creates an RFC 6891 EDNS0 OPT record description with version 0 and empty options.
+    pub fn new(udp_payload_size: u16, dnssec_ok: bool) -> Self {
+        Self.{
+            udp_payload_size: udp_payload_size,
+            ext_rcode: 0u8,
+            version: 0u8,
+            dnssec_ok: dnssec_ok,
+            options: Vec.[EdnsOption].new(),
+        }
+    }
+
+    // Appends an EDNS0 option TLV entry to self.
+    pub fn add_option(inout self: Self, code: u16, data: view [u8]) needs Alloc {
+        var copy = Vec.[u8].with_capacity(Slice.len(data))
+        Vec.extend_from_slice(inout copy, data)
+        Vec.push(inout self.options, EdnsOption.{ code: code, data: move copy })
+    }
+
+    // Encodes self into an RFC 6891 TYPE_OPT Additional-section resource record.
+    pub fn to_record(in self: Self) -> Record needs Alloc fails DnsError {
+        var rdata = Vec.[u8].new()
+        let count = Vec.len(self.options)
+        for i in 0usize..count {
+            let dlen = Vec.len(self.options[i].data)
+            if (dlen > 65535usize) or ((Vec.len(rdata) + 4usize + dlen) > 65535usize) {
+                fail DnsError.InvalidRdata
+            }
+            push_u16_be(inout rdata, self.options[i].code)
+            push_u16_be(inout rdata, u16.trunc(dlen))
+            Vec.extend_from_slice(inout rdata, Vec.as_slice(self.options[i].data))
+        }
+        var ttl: u32 = (u32.from(self.ext_rcode) << 24u32) | (u32.from(self.version) << 16u32)
+        if self.dnssec_ok {
+            ttl = ttl | 0x00008000u32
+        }
+        Record.{
+            name: String.new(),
+            rtype: TYPE_OPT,
+            rclass: self.udp_payload_size,
+            ttl: ttl,
+            rdata: move rdata,
+        }
+    }
+
+    // Decodes an RFC 6891 TYPE_OPT Additional-section resource record into EdnsOpt.
+    pub fn from_record(in rec: Record) -> EdnsOpt needs Alloc fails DnsError {
+        if (rec.rtype != TYPE_OPT) or (String.len(rec.name) != 0usize) {
+            fail DnsError.InvalidRdata
+        }
+        let rdata = Vec.as_slice(rec.rdata)
+        let n = Slice.len(rdata)
+        var opts = Vec.[EdnsOption].new()
+        var pos: usize = 0usize
+        loop {
+            if pos >= n {
+                break
+            }
+            if (n - pos) < 4usize {
+                fail DnsError.TruncatedPacket
+            }
+            let code = read_u16_be(rdata, pos)?
+            let olen = usize.from(read_u16_be(rdata, pos + 2usize)?)
+            pos = pos + 4usize
+            if olen > (n - pos) {
+                fail DnsError.TruncatedPacket
+            }
+            var odata = Vec.[u8].with_capacity(olen)
+            Vec.extend_from_slice(inout odata, Slice.sub(rdata, pos, pos + olen))
+            Vec.push(inout opts, EdnsOption.{ code: code, data: move odata })
+            pos = pos + olen
+        }
+        EdnsOpt.{
+            udp_payload_size: rec.rclass,
+            ext_rcode: u8.trunc((rec.ttl >> 24u32) & 0xFFu32),
+            version: u8.trunc((rec.ttl >> 16u32) & 0xFFu32),
+            dnssec_ok: (rec.ttl & 0x00008000u32) != 0u32,
+            options: move opts,
+        }
+    }
+
+    // Combines the 8-bit EDNS0 upper RCODE with base_rcode. Use extended_rcode_raw for RCode.Other codes 6 through 15.
+    pub fn extended_rcode(in self: Self, base_rcode: RCode) -> u16 {
+        (u16.from(self.ext_rcode) << 4u16) | u16.from(rcode_to_u8(base_rcode) & 0x0Fu8)
+    }
+
+    // Combines the 8-bit EDNS0 upper RCODE with the raw 4-bit DNS header RCODE field.
+    pub fn extended_rcode_raw(in self: Self, header_rcode_low4: u8) -> u16 {
+        (u16.from(self.ext_rcode) << 4u16) | u16.from(header_rcode_low4 & 0x0Fu8)
+    }
+}
+
+impl SvcbRecord {
+    // Returns the raw parameter value slice matching key, or None when absent.
+    pub fn get_param(in self: Self, key: u16) -> Option[view [u8]] {
+        let n = Vec.len(self.params)
+        for i in 0usize..n {
+            if self.params[i].key == key {
+                return Option.[view [u8]].Some(Vec.as_slice(self.params[i].value))
+            }
+        }
+        Option.[view [u8]].None
+    }
+}
+
 impl Message {
     // Encodes a complete RFC 1035 DNS message into wire bytes.
     pub fn encode(in msg: Message) -> Vec[u8] needs Alloc fails DnsError {
@@ -449,15 +704,15 @@ impl Message {
         move out
     }
 
-    // Encodes a standard recursive IN-class DNS query packet for name and qtype.
-    pub fn encode_query(id: u16, name: Str, qtype: u16) -> Vec[u8] needs Alloc fails DnsError {
+    // Constructs a standard recursive IN-class DNS query message for name and qtype.
+    pub fn new_query(id: u16, name: Str, qtype: u16) -> Message needs Alloc {
         var qs = Vec.[Question].with_capacity(1usize)
         Vec.push(inout qs, Question.{
             name: String.from_str(name),
             qtype: qtype,
             qclass: CLASS_IN,
         })
-        let msg = Message.{
+        Message.{
             header: Header.{
                 id: id,
                 is_response: false,
@@ -477,6 +732,69 @@ impl Message {
             authorities: Vec.[Record].new(),
             additionals: Vec.[Record].new(),
         }
+    }
+
+    // Attaches or replaces the RFC 6891 EDNS0 OPT pseudo-RR in the Additional section.
+    pub fn with_edns0(move self: Self, in opt: EdnsOpt) -> Self needs Alloc fails DnsError {
+        var m = move self
+        let opt_rec = EdnsOpt.to_record(in opt)?
+        var kept = Vec.[Record].with_capacity(Vec.len(m.additionals) + 1usize)
+        let n = Vec.len(m.additionals)
+        for i in 0usize..n {
+            if m.additionals[i].rtype != TYPE_OPT {
+                var rdata_copy = Vec.[u8].with_capacity(Vec.len(m.additionals[i].rdata))
+                Vec.extend_from_slice(inout rdata_copy, Vec.as_slice(m.additionals[i].rdata))
+                Vec.push(inout kept, Record.{
+                    name: String.from_str(String.as_str(m.additionals[i].name)),
+                    rtype: m.additionals[i].rtype,
+                    rclass: m.additionals[i].rclass,
+                    ttl: m.additionals[i].ttl,
+                    rdata: move rdata_copy,
+                })
+            }
+        }
+        Vec.push(inout kept, move opt_rec)
+        let ar_len = Vec.len(kept)
+        if ar_len > 65535usize {
+            fail DnsError.InvalidHeader
+        }
+        m.additionals = move kept
+        m.header.ar_count = u16.trunc(ar_len)
+        move m
+    }
+
+    // Extracts the RFC 6891 EDNS0 OPT pseudo-RR from the Additional section, rejecting misplaced or duplicate OPT records.
+    pub fn edns0(in self: Self) -> Option[EdnsOpt] needs Alloc fails DnsError {
+        for i in 0usize..Vec.len(self.answers) {
+            if self.answers[i].rtype == TYPE_OPT {
+                fail DnsError.InvalidHeader
+            }
+        }
+        for i in 0usize..Vec.len(self.authorities) {
+            if self.authorities[i].rtype == TYPE_OPT {
+                fail DnsError.InvalidHeader
+            }
+        }
+        let n = Vec.len(self.additionals)
+        var found_idx = n
+        for i in 0usize..n {
+            if self.additionals[i].rtype == TYPE_OPT {
+                if found_idx != n {
+                    fail DnsError.InvalidHeader
+                }
+                found_idx = i
+            }
+        }
+        if found_idx == n {
+            return Option.[EdnsOpt].None
+        }
+        let parsed = EdnsOpt.from_record(in self.additionals[found_idx])?
+        Option.[EdnsOpt].Some(move parsed)
+    }
+
+    // Encodes a standard recursive IN-class DNS query packet for name and qtype.
+    pub fn encode_query(id: u16, name: Str, qtype: u16) -> Vec[u8] needs Alloc fails DnsError {
+        let msg = Message.new_query(id, name, qtype)
         Message.encode(in msg)?
     }
 
@@ -543,13 +861,17 @@ impl Message {
         }
     }
 
-    // Sends a UDP DNS query to server and verifies source address, QR=1, ID, and echoed question.
-    pub fn query_udp(server: addr.SocketAddrV4, id: u16, name: Str, qtype: u16) -> Message needs Alloc fails DnsError {
+    // Sends a UDP DNS query to an IPv4 or IPv6 nameserver and verifies peer, QR=1, ID, and question.
+    pub fn query_udp_addr(server: addr.SocketAddr, id: u16, name: Str, qtype: u16) -> Message needs Alloc fails DnsError {
         let pkt = Message.encode_query(id, name, qtype)?
-        var sock = udp.UdpSocket.bind(addr.SocketAddrV4.new(addr.IpV4.unspecified(), 0u16)) catch |_| {
+        let bind_sa = match server {
+            .V4(_) => addr.SocketAddr.V4(addr.SocketAddrV4.new(addr.IpV4.unspecified(), 0u16)),
+            .V6(_) => addr.SocketAddr.V6(addr.SocketAddrV6.new(addr.Ipv6Addr.unspecified(), 0u16, 0u32, 0u32)),
+        }
+        var sock = udp.UdpSocket.bind_addr(bind_sa) catch |_| {
             fail DnsError.NetworkError
         }
-        let sent = udp.UdpSocket.send_to(in sock, Vec.as_slice(pkt), server) catch |_| {
+        let sent = udp.UdpSocket.send_to_addr(in sock, Vec.as_slice(pkt), server) catch |_| {
             let _ = udp.UdpSocket.close(inout sock)
             fail DnsError.NetworkError
         }
@@ -561,14 +883,13 @@ impl Message {
         var rbuf = DnsUdpBuf.{ ..zeroed }
         var nr: usize = 0usize
         var retries: usize = 0usize
-        let want_ip = addr.IpV4.to_u32_be(server.ip)
         loop {
             var rslice = Slice.as_mut(inout rbuf.bytes)
-            let (got, peer) = udp.UdpSocket.recv_from(in sock, inout rslice) catch |_| {
+            let (got, peer) = udp.UdpSocket.recv_from_addr(in sock, inout rslice) catch |_| {
                 let _ = udp.UdpSocket.close(inout sock)
                 fail DnsError.NetworkError
             }
-            if (addr.IpV4.to_u32_be(peer.ip) == want_ip) and (peer.port == server.port) {
+            if socket_addr_eq(in peer, in server) {
                 nr = got
                 break
             }
@@ -581,20 +902,57 @@ impl Message {
         let _ = udp.UdpSocket.close(inout sock)
 
         let resp = Message.decode(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, nr))?
-        if (resp.header.id != id) or (!resp.header.is_response) {
-            fail DnsError.ResponseMismatch
-        }
-        if Vec.len(resp.questions) > 0usize {
-            let got_name = strip_trailing_dot(String.as_str(resp.questions[0usize].name))
-            let want_name = strip_trailing_dot(name)
-            if (resp.questions[0usize].qtype != qtype) or
-                (resp.questions[0usize].qclass != CLASS_IN) or
-                (!str.eq_ignore_ascii_case(got_name, want_name))
-            {
-                fail DnsError.ResponseMismatch
-            }
-        }
+        verify_dns_response(in resp, id, name, qtype)?
         move resp
+    }
+
+    // Sends a UDP DNS query to an IPv4 server and verifies source address, QR=1, ID, and echoed question.
+    pub fn query_udp(server: addr.SocketAddrV4, id: u16, name: Str, qtype: u16) -> Message needs Alloc fails DnsError {
+        Message.query_udp_addr(addr.SocketAddr.V4(server), id, name, qtype)?
+    }
+
+    // Sends an RFC 7766 DNS-over-TCP query to an IPv4 or IPv6 nameserver with 2-byte length framing.
+    pub fn query_tcp_addr(server: addr.SocketAddr, id: u16, name: Str, qtype: u16) -> Message needs Alloc fails DnsError {
+        let pkt = Message.encode_query(id, name, qtype)?
+        let frame = encode_tcp_frame(Vec.as_slice(pkt))?
+        var conn = tcp.TcpStream.connect_addr(server) catch |_| {
+            fail DnsError.NetworkError
+        }
+        tcp.TcpStream.write_all(in conn, Vec.as_slice(frame)) catch |_| {
+            let _ = tcp.TcpStream.close(inout conn)
+            fail DnsError.NetworkError
+        }
+
+        var len_buf = Vec.[u8].with_capacity(2usize)
+        tcp_read_n_into(in conn, 2usize, inout len_buf) catch |e| {
+            let _ = tcp.TcpStream.close(inout conn)
+            fail e
+        }
+        let resp_len = usize.from(read_u16_be(Vec.as_slice(len_buf), 0usize)?)
+        var resp_bytes = Vec.[u8].new()
+        tcp_read_n_into(in conn, resp_len, inout resp_bytes) catch |e| {
+            let _ = tcp.TcpStream.close(inout conn)
+            fail e
+        }
+        let _ = tcp.TcpStream.close(inout conn)
+
+        let resp = Message.decode(Vec.as_slice(resp_bytes))?
+        verify_dns_response(in resp, id, name, qtype)?
+        move resp
+    }
+
+    // Sends an RFC 7766 DNS-over-TCP query to an IPv4 nameserver.
+    pub fn query_tcp(server: addr.SocketAddrV4, id: u16, name: Str, qtype: u16) -> Message needs Alloc fails DnsError {
+        Message.query_tcp_addr(addr.SocketAddr.V4(server), id, name, qtype)?
+    }
+
+    // Queries server over UDP and automatically retries over TCP when the response sets the TC flag.
+    pub fn query_with_tcp_fallback(server: addr.SocketAddr, id: u16, name: Str, qtype: u16) -> Message needs Alloc fails DnsError {
+        let udp_resp = Message.query_udp_addr(server, id, name, qtype)?
+        if udp_resp.header.truncated {
+            return Message.query_tcp_addr(server, id, name, qtype)?
+        }
+        move udp_resp
     }
 }
 
@@ -789,6 +1147,306 @@ pub fn parse_name_rdata(msg: view [u8], rdata_off: usize, rdata_len: usize) -> S
         fail DnsError.InvalidRdata
     }
     move name
+}
+
+fn decode_name_uncompressed(pkt: view [u8], offset: usize) -> (String, usize) needs Alloc fails DnsError {
+    let pkt_len = Slice.len(pkt)
+    if offset >= pkt_len {
+        fail DnsError.TruncatedPacket
+    }
+    var out = Vec.[u8].with_capacity(64usize)
+    var pos = offset
+    var wire_len: usize = 0usize
+    loop {
+        if pos >= pkt_len {
+            fail DnsError.TruncatedPacket
+        }
+        let len_byte = pkt[pos]
+        if len_byte == 0u8 {
+            wire_len = wire_len + 1usize
+            if wire_len > MAX_DNS_NAME_WIRE {
+                fail DnsError.NameTooLong
+            }
+            return (String.from_str(Vec.as_slice(out)), pos + 1usize)
+        }
+        if (len_byte & 0xC0u8) != 0u8 {
+            fail DnsError.InvalidName
+        }
+        let llen = usize.from(len_byte)
+        if llen > MAX_DNS_LABEL {
+            fail DnsError.LabelTooLong
+        }
+        if (pos + 1usize + llen) > pkt_len {
+            fail DnsError.TruncatedPacket
+        }
+        wire_len = wire_len + 1usize + llen
+        if wire_len > MAX_DNS_NAME_WIRE {
+            fail DnsError.NameTooLong
+        }
+        for i in (pos + 1usize)..(pos + 1usize + llen) {
+            let b = pkt[i]
+            if (b == '.') or (b < 0x21u8) or (b > 0x7Eu8) {
+                fail DnsError.InvalidName
+            }
+        }
+        if Vec.len(out) > 0usize {
+            Vec.push(inout out, '.')
+        }
+        Vec.extend_from_slice(inout out, Slice.sub(pkt, pos + 1usize, pos + 1usize + llen))
+        pos = pos + 1usize + llen
+    }
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    ((b >= '0') and (b <= '9')) or ((b >= 'A') and (b <= 'Z')) or ((b >= 'a') and (b <= 'z'))
+}
+
+fn read_char_string(data: view [u8], pos: usize, end: usize) -> (String, usize) needs Alloc fails DnsError {
+    if pos >= end {
+        fail DnsError.TruncatedPacket
+    }
+    let slen = usize.from(data[pos])
+    let next = pos + 1usize
+    if slen > (end - next) {
+        fail DnsError.TruncatedPacket
+    }
+    (String.from_str(Slice.sub(data, next, next + slen)), next + slen)
+}
+
+fn push_char_string(inout out: Vec[u8], s: Str) needs Alloc fails DnsError {
+    let n = Slice.len(s)
+    if n > 255usize {
+        fail DnsError.InvalidRdata
+    }
+    if (Vec.len(out) + 1usize + n) > 65535usize {
+        fail DnsError.InvalidRdata
+    }
+    Vec.push(inout out, u8.trunc(n))
+    Vec.extend_from_slice(inout out, s)
+}
+
+// Decodes an RFC 1035 SOA record payload at rdata_off with compression pointer support.
+pub fn parse_soa(msg: view [u8], rdata_off: usize, rdata_len: usize) -> SoaRecord needs Alloc fails DnsError {
+    check_rdata_bounds(msg, rdata_off, rdata_len, 22usize)?
+    let end = rdata_off + rdata_len
+    let bounded = Slice.sub(msg, 0usize, end)
+    let (mname, pos1) = decode_name(bounded, rdata_off)?
+    let (rname, pos2) = decode_name(bounded, pos1)?
+    if (pos2 > end) or ((end - pos2) != 20usize) {
+        fail DnsError.InvalidRdata
+    }
+    let serial = read_u32_be(bounded, pos2)?
+    let refresh = read_u32_be(bounded, pos2 + 4usize)?
+    let retry = read_u32_be(bounded, pos2 + 8usize)?
+    let expire = read_u32_be(bounded, pos2 + 12usize)?
+    let minimum = read_u32_be(bounded, pos2 + 16usize)?
+    SoaRecord.{
+        mname: move mname,
+        rname: move rname,
+        serial: serial,
+        refresh: refresh,
+        retry: retry,
+        expire: expire,
+        minimum: minimum,
+    }
+}
+
+// Encodes an RFC 1035 SOA record payload into wire RDATA bytes.
+pub fn encode_soa(in soa: SoaRecord) -> Vec[u8] needs Alloc fails DnsError {
+    let mw = encode_name(String.as_str(soa.mname))?
+    let rw = encode_name(String.as_str(soa.rname))?
+    let total = Vec.len(mw) + Vec.len(rw) + 20usize
+    if total > 65535usize {
+        fail DnsError.InvalidRdata
+    }
+    var out = Vec.[u8].with_capacity(total)
+    Vec.extend_from_slice(inout out, Vec.as_slice(mw))
+    Vec.extend_from_slice(inout out, Vec.as_slice(rw))
+    push_u32_be(inout out, soa.serial)
+    push_u32_be(inout out, soa.refresh)
+    push_u32_be(inout out, soa.retry)
+    push_u32_be(inout out, soa.expire)
+    push_u32_be(inout out, soa.minimum)
+    move out
+}
+
+// Decodes an RFC 8659 CAA record RDATA slice.
+pub fn parse_caa(rdata: view [u8]) -> CaaRecord needs Alloc fails DnsError {
+    let n = Slice.len(rdata)
+    if n < 3usize {
+        fail DnsError.InvalidRdata
+    }
+    let flags = rdata[0usize]
+    let tag_len = usize.from(rdata[1usize])
+    if (tag_len == 0usize) or (tag_len > (n - 2usize)) {
+        fail DnsError.InvalidRdata
+    }
+    for i in 2usize..(2usize + tag_len) {
+        if !is_ascii_alnum(rdata[i]) {
+            fail DnsError.InvalidRdata
+        }
+    }
+    let tag = String.from_str(Slice.sub(rdata, 2usize, 2usize + tag_len))
+    var value = Vec.[u8].with_capacity(n - (2usize + tag_len))
+    Vec.extend_from_slice(inout value, Slice.sub(rdata, 2usize + tag_len, n))
+    CaaRecord.{
+        flags: flags,
+        tag: move tag,
+        value: move value,
+    }
+}
+
+// Encodes an RFC 8659 CAA record into wire RDATA bytes.
+pub fn encode_caa(flags: u8, tag: Str, value: view [u8]) -> Vec[u8] needs Alloc fails DnsError {
+    let tlen = Slice.len(tag)
+    if (tlen == 0usize) or (tlen > 255usize) {
+        fail DnsError.InvalidRdata
+    }
+    for i in 0usize..tlen {
+        if !is_ascii_alnum(tag[i]) {
+            fail DnsError.InvalidRdata
+        }
+    }
+    let vlen = Slice.len(value)
+    if (2usize + tlen + vlen) > 65535usize {
+        fail DnsError.InvalidRdata
+    }
+    var out = Vec.[u8].with_capacity(2usize + tlen + vlen)
+    Vec.push(inout out, flags)
+    Vec.push(inout out, u8.trunc(tlen))
+    Vec.extend_from_slice(inout out, tag)
+    Vec.extend_from_slice(inout out, value)
+    move out
+}
+
+// Decodes an RFC 3403 NAPTR record payload at rdata_off.
+pub fn parse_naptr(msg: view [u8], rdata_off: usize, rdata_len: usize) -> NaptrRecord needs Alloc fails DnsError {
+    check_rdata_bounds(msg, rdata_off, rdata_len, 8usize)?
+    let end = rdata_off + rdata_len
+    let bounded = Slice.sub(msg, 0usize, end)
+    let order = read_u16_be(bounded, rdata_off)?
+    let preference = read_u16_be(bounded, rdata_off + 2usize)?
+    let (flags, pos1) = read_char_string(bounded, rdata_off + 4usize, end)?
+    let (services, pos2) = read_char_string(bounded, pos1, end)?
+    let (regexp, pos3) = read_char_string(bounded, pos2, end)?
+    let (replacement, end_pos) = decode_name(bounded, pos3)?
+    if end_pos != end {
+        fail DnsError.InvalidRdata
+    }
+    NaptrRecord.{
+        order: order,
+        preference: preference,
+        flags: move flags,
+        services: move services,
+        regexp: move regexp,
+        replacement: move replacement,
+    }
+}
+
+// Encodes an RFC 3403 NAPTR record into wire RDATA bytes.
+pub fn encode_naptr(in rec: NaptrRecord) -> Vec[u8] needs Alloc fails DnsError {
+    let rep_wire = encode_name(String.as_str(rec.replacement))?
+    var out = Vec.[u8].new()
+    push_u16_be(inout out, rec.order)
+    push_u16_be(inout out, rec.preference)
+    push_char_string(inout out, String.as_str(rec.flags))?
+    push_char_string(inout out, String.as_str(rec.services))?
+    push_char_string(inout out, String.as_str(rec.regexp))?
+    if (Vec.len(out) + Vec.len(rep_wire)) > 65535usize {
+        fail DnsError.InvalidRdata
+    }
+    Vec.extend_from_slice(inout out, Vec.as_slice(rep_wire))
+    move out
+}
+
+// Decodes an RFC 9460 SVCB record RDATA slice with strict increasing SvcParamKey ordering.
+pub fn parse_svcb(rdata: view [u8]) -> SvcbRecord needs Alloc fails DnsError {
+    let n = Slice.len(rdata)
+    if n < 3usize {
+        fail DnsError.InvalidRdata
+    }
+    let priority = read_u16_be(rdata, 0usize)?
+    let (target, pos0) = decode_name_uncompressed(rdata, 2usize)?
+    var params = Vec.[SvcParam].new()
+    var pos = pos0
+    var has_prev = false
+    var prev_key: u16 = 0u16
+    loop {
+        if pos >= n {
+            break
+        }
+        if (n - pos) < 4usize {
+            fail DnsError.TruncatedPacket
+        }
+        let key = read_u16_be(rdata, pos)?
+        if key == 65535u16 {
+            fail DnsError.InvalidRdata
+        }
+        if has_prev and (key <= prev_key) {
+            fail DnsError.InvalidRdata
+        }
+        let vlen = usize.from(read_u16_be(rdata, pos + 2usize)?)
+        pos = pos + 4usize
+        if vlen > (n - pos) {
+            fail DnsError.TruncatedPacket
+        }
+        if priority != 0u16 {
+            var val = Vec.[u8].with_capacity(vlen)
+            Vec.extend_from_slice(inout val, Slice.sub(rdata, pos, pos + vlen))
+            Vec.push(inout params, SvcParam.{ key: key, value: move val })
+        }
+        has_prev = true
+        prev_key = key
+        pos = pos + vlen
+    }
+    SvcbRecord.{
+        priority: priority,
+        target: move target,
+        params: move params,
+    }
+}
+
+// Encodes an RFC 9460 SVCB record into wire RDATA bytes, enforcing AliasMode and key rules.
+pub fn encode_svcb(in rec: SvcbRecord) -> Vec[u8] needs Alloc fails DnsError {
+    let pcount = Vec.len(rec.params)
+    if (rec.priority == 0u16) and (pcount > 0usize) {
+        fail DnsError.InvalidRdata
+    }
+    let tw = encode_name(String.as_str(rec.target))?
+    var out = Vec.[u8].with_capacity(2usize + Vec.len(tw))
+    push_u16_be(inout out, rec.priority)
+    Vec.extend_from_slice(inout out, Vec.as_slice(tw))
+    var has_prev = false
+    var prev_key: u16 = 0u16
+    for i in 0usize..pcount {
+        let key = rec.params[i].key
+        if key == 65535u16 {
+            fail DnsError.InvalidRdata
+        }
+        if has_prev and (key <= prev_key) {
+            fail DnsError.InvalidRdata
+        }
+        let vlen = Vec.len(rec.params[i].value)
+        if (vlen > 65535usize) or ((Vec.len(out) + 4usize + vlen) > 65535usize) {
+            fail DnsError.InvalidRdata
+        }
+        push_u16_be(inout out, key)
+        push_u16_be(inout out, u16.trunc(vlen))
+        Vec.extend_from_slice(inout out, Vec.as_slice(rec.params[i].value))
+        has_prev = true
+        prev_key = key
+    }
+    move out
+}
+
+// Decodes an RFC 9460 HTTPS record RDATA slice using the SVCB wire representation.
+pub fn parse_https(rdata: view [u8]) -> SvcbRecord needs Alloc fails DnsError {
+    parse_svcb(rdata)?
+}
+
+// Encodes an RFC 9460 HTTPS record into wire RDATA bytes using the SVCB wire representation.
+pub fn encode_https(in rec: SvcbRecord) -> Vec[u8] needs Alloc fails DnsError {
+    encode_svcb(in rec)?
 }
 
 fn is_cfg_space(b: u8) -> bool {
