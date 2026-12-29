@@ -3,27 +3,63 @@
 
 module std/sync/thread
 
-// Operating system thread helpers targeting Linux x86-64 via raw syscalls.
+// Operating system thread helpers dispatching across Linux, FreeBSD, macOS, Windows, and WASI.
 // Spawn threads directly with `Thread.spawn(own || { ... })` and join via `JoinHandle.join(move h)`.
 
+@target(os = .Linux)
 import std/os/linux as linux
+
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+
+@target(os = .MacOS)
+import std/os/macos as macos
+
+@target(os = .Windows)
+import std/os/windows as windows
+
 import std/time/duration as duration
+import std/time/instant as instant
 
-const MAX_SLEEP_CHUNK_NS: u64 = 9000000000000000000u64
-
-// Returns the number of logical CPUs available to this process from its affinity mask.
+// Returns the number of logical CPUs available to this process.
 pub fn available_parallelism() -> usize {
-    linux.sched_getaffinity_count()
+    match target.os {
+        .Linux => linux.sched_getaffinity_count(),
+        .FreeBSD => usize.from(freebsd.logical_cores()),
+        .MacOS => usize.from(macos.logical_cores()),
+        .Windows => usize.from(windows.logical_cores()),
+        .Wasi => 1usize,
+    }
 }
 
 // Returns the operating system thread identifier of the calling thread.
 pub fn current_tid() -> u64 {
-    linux.gettid()
+    match target.os {
+        .Linux => linux.gettid(),
+        .FreeBSD => freebsd.thr_self(),
+        .MacOS => macos.current_tid(),
+        .Windows => u64.from(windows.get_current_thread_id()),
+        .Wasi => 1u64,
+    }
 }
 
 // Yields the processor to another runnable thread.
 pub fn yield_now() {
-    let _ = linux.sched_yield()
+    match target.os {
+        .Linux => {
+            let _ = linux.sched_yield()
+        }
+        .FreeBSD => {
+            let _ = freebsd.sched_yield()
+        }
+        .MacOS => {
+            let _ = macos.sched_yield()
+        }
+        .Windows => {
+            windows.yield_now()
+        }
+        .Wasi => {}
+    }
 }
 
 // Suspends the calling thread for at least ns nanoseconds.
@@ -31,20 +67,12 @@ pub fn sleep_ns(ns: u64) {
     if ns == 0u64 {
         return
     }
-    var rem = ns
-    loop {
-        if rem == 0u64 {
-            break
-        }
-        let chunk = if rem > MAX_SLEEP_CHUNK_NS { MAX_SLEEP_CHUNK_NS } else { rem }
-        let _ = linux.nanosleep_ns(i64.trunc(chunk))
-        rem = rem - chunk
-    }
+    instant.sleep(duration.Duration.from_nanos(ns))
 }
 
 // Suspends the calling thread for at least dur.
 pub fn sleep(dur: duration.Duration) {
-    sleep_ns(duration.Duration.as_nanos(dur))
+    instant.sleep(dur)
 }
 
 // Emits a processor spin-wait hint for busy-wait loops.

@@ -53,12 +53,16 @@ pub const SYS_SCHED_YIELD: i64 = 331i64
 pub const SYS_SIGPROCMASK: i64 = 340i64
 pub const SYS_SIGTIMEDWAIT: i64 = 345i64
 pub const SYS_KQUEUE: i64 = 362i64
+pub const SYS_THR_SELF: i64 = 432i64
+pub const SYS__UMTX_OP: i64 = 454i64
 pub const SYS_PREAD: i64 = 475i64
 pub const SYS_PWRITE: i64 = 476i64
 pub const SYS_MMAP: i64 = 477i64
 pub const SYS_LSEEK: i64 = 478i64
 pub const SYS_FTRUNCATE: i64 = 480i64
 pub const SYS_FACCESSAT: i64 = 489i64
+pub const SYS_FCHMODAT: i64 = 490i64
+pub const SYS_LINKAT: i64 = 495i64
 pub const SYS_MKDIRAT: i64 = 496i64
 pub const SYS_OPENAT: i64 = 499i64
 pub const SYS_READLINKAT: i64 = 500i64
@@ -68,6 +72,7 @@ pub const SYS_UNLINKAT: i64 = 503i64
 pub const SYS_POSIX_OPENPT: i64 = 504i64
 pub const SYS_ACCEPT4: i64 = 541i64
 pub const SYS_PIPE2: i64 = 542i64
+pub const SYS_FDATASYNC: i64 = 550i64
 pub const SYS_FSTAT: i64 = 551i64
 pub const SYS_FSTATAT: i64 = 552i64
 pub const SYS_GETDIRENTRIES: i64 = 554i64
@@ -160,6 +165,13 @@ pub const MADV_FREE: i32 = 5
 pub const CLOCK_REALTIME: i32 = 0
 pub const CLOCK_MONOTONIC: i32 = 4
 pub const CLOCK_UPTIME: i32 = 5
+
+// User-space mutex operations for _umtx_op on FreeBSD 14 (<sys/umtx.h>).
+pub const UMTX_OP_WAIT_UINT_PRIVATE: i32 = 15
+pub const UMTX_OP_WAKE_PRIVATE: i32 = 16
+pub const UMTX_ABSTIME: u32 = 0x01u32
+const UMTX_WAKE_ALL_COUNT: i32 = 2147483647
+const UMTX_I64_MAX: i64 = 9223372036854775807i64
 
 // Poll event flags for FreeBSD 14 (<sys/poll.h>).
 pub const POLLIN: i32 = 1
@@ -345,6 +357,13 @@ pub struct StatInfo {
 @flat @align(8)
 struct TimespecBuf {
     bytes: [u8; 16],
+}
+
+// FreeBSD 14 struct _umtx_time is 24 bytes aligned to 8 bytes:
+// _timeout (timespec, 16 bytes) at 0, _flags (u32) at 16, _clockid (u32) at 20.
+@flat @align(8)
+struct UmtxTimeBuf {
+    bytes: [u8; 24],
 }
 
 // FreeBSD 14 LP64 struct stat is 224 bytes aligned to 8 bytes.
@@ -926,6 +945,16 @@ pub fn fsync(fd: i32) -> i32 {
     }
 }
 
+// Flushes modified file data for fd to storage via fdatasync, retrying EINTR.
+pub fn fdatasync(fd: i32) -> i32 {
+    loop {
+        let r = Sys.syscall1(SYS_FDATASYNC, i64.from(fd))
+        if r != EINTR_NEG {
+            return i32.trunc(r)
+        }
+    }
+}
+
 // Truncates or extends an open file descriptor to length bytes and retries EINTR.
 pub fn ftruncate(fd: i32, length: i64) -> i32 {
     if length < 0i64 {
@@ -943,6 +972,51 @@ pub fn ftruncate(fd: i32, length: i64) -> i32 {
 pub fn fchmod(fd: i32, mode: u32) -> i32 {
     loop {
         let r = Sys.syscall2(SYS_FCHMOD, i64.from(fd), i64.from(mode))
+        if r != EINTR_NEG {
+            return i32.trunc(r)
+        }
+    }
+}
+
+// Updates permissions on path relative to dirfd and retries on EINTR.
+pub fn fchmodat(dirfd: i32, path: Str, mode: u32) -> i32 {
+    var pbuf = PathBuf.{ ..zeroed }
+    let cp_rc = copy_path_nul(path, inout pbuf)
+    if cp_rc < 0 {
+        return cp_rc
+    }
+    let ptr = Sys.slice_ptr(Slice.as_view(pbuf.bytes))
+    loop {
+        let r = Sys.syscall4(SYS_FCHMODAT, i64.from(dirfd), ptr, i64.from(mode), 0i64)
+        if r != EINTR_NEG {
+            return i32.trunc(r)
+        }
+    }
+}
+
+// Creates a hard link from oldpath to newpath relative to olddirfd and newdirfd.
+pub fn linkat(olddirfd: i32, oldpath: Str, newdirfd: i32, newpath: Str, flags: i32) -> i32 {
+    var oldbuf = PathBuf.{ ..zeroed }
+    let o_rc = copy_path_nul(oldpath, inout oldbuf)
+    if o_rc < 0 {
+        return o_rc
+    }
+    var newbuf = PathBuf.{ ..zeroed }
+    let n_rc = copy_path_nul(newpath, inout newbuf)
+    if n_rc < 0 {
+        return n_rc
+    }
+    let old_ptr = Sys.slice_ptr(Slice.as_view(oldbuf.bytes))
+    let new_ptr = Sys.slice_ptr(Slice.as_view(newbuf.bytes))
+    loop {
+        let r = Sys.syscall5(
+            SYS_LINKAT,
+            i64.from(olddirfd),
+            old_ptr,
+            i64.from(newdirfd),
+            new_ptr,
+            i64.from(flags),
+        )
         if r != EINTR_NEG {
             return i32.trunc(r)
         }
@@ -1055,6 +1129,24 @@ pub fn fstat_size_and_mode(fd: i32) -> (i64, u32) {
     }
     let (_, info) = decode_stat_buf(Slice.as_view(st.bytes))
     (info.size, info.mode)
+}
+
+// Reads full StatInfo metadata from an open file descriptor via FreeBSD fstat.
+pub fn fstat_info(fd: i32) -> (i32, StatInfo) {
+    var st = StatBuf.{ ..zeroed }
+    let st_ptr = Sys.mut_slice_ptr(Slice.as_mut(inout st.bytes))
+    var rc: i64 = 0i64
+    loop {
+        rc = Sys.syscall2(SYS_FSTAT, i64.from(fd), st_ptr)
+        if rc != EINTR_NEG {
+            break
+        }
+    }
+    if rc < 0i64 {
+        return (i32.trunc(rc), StatInfo.{ dev: 0u64, ino: 0u64, mode: 0u32, size: 0i64, mtime_ns: 0i64 })
+    }
+    let (_, info) = decode_stat_buf(Slice.as_view(st.bytes))
+    (0, info)
 }
 
 // Checks process access permissions for path relative to dirfd and retries on EINTR.
@@ -1383,6 +1475,119 @@ pub fn sigtimedwait_nonblock(set_mask: u64) -> i32 {
 // Yields the processor to another runnable thread.
 pub fn sched_yield() -> i32 {
     i32.trunc(Sys.syscall0(SYS_SCHED_YIELD))
+}
+
+// Returns the calling kernel thread identifier via FreeBSD thr_self.
+pub fn thr_self() -> u64 {
+    var id_buf = SizeBuf.{ ..zeroed }
+    let ptr = Sys.mut_slice_ptr(Slice.as_mut(inout id_buf.bytes))
+    let rc = Sys.syscall1(SYS_THR_SELF, ptr)
+    if rc < 0i64 {
+        return 0u64
+    }
+    read_le_u64(Slice.as_view(id_buf.bytes), 0usize)
+}
+
+// Returns the 4-byte aligned address of an Atomic[u32] place for _umtx_op syscalls.
+pub fn futex_atomic_u32_addr(in a: Atomic[u32]) -> u64 {
+    Sys.atomic_u32_addr(in a)
+}
+
+// Waits on a 4-byte aligned futex word at addr while it equals expected via FreeBSD _umtx_op.
+pub fn umtx_wait_addr(addr: u64, expected: u32) -> i32 {
+    if (addr == 0u64) or ((addr & 3u64) != 0u64) {
+        return -EINVAL
+    }
+    if Sys.atomic_load_u32_acq(addr) != expected {
+        return -EAGAIN
+    }
+    let raw_addr = bitcast.[i64](addr)
+    let op = i64.from(UMTX_OP_WAIT_UINT_PRIVATE)
+    loop {
+        let r = Sys.syscall5(SYS__UMTX_OP, raw_addr, op, i64.from(expected), 0i64, 0i64)
+        if r != EINTR_NEG {
+            return i32.trunc(r)
+        }
+    }
+}
+
+// Waits on a 4-byte aligned futex word at addr until absolute CLOCK_MONOTONIC deadline_ns via FreeBSD _umtx_op.
+pub fn umtx_wait_addr_deadline_ns(addr: u64, expected: u32, deadline_ns: i64) -> i32 {
+    if (addr == 0u64) or ((addr & 3u64) != 0u64) {
+        return -EINVAL
+    }
+    if Sys.atomic_load_u32_acq(addr) != expected {
+        return -EAGAIN
+    }
+    if deadline_ns <= 0i64 {
+        return -ETIMEDOUT
+    }
+    var ut = UmtxTimeBuf.{ ..zeroed }
+    var um = Slice.as_mut(inout ut.bytes)
+    write_le_i64(inout um, 0usize, deadline_ns / 1000000000i64)
+    write_le_i64(inout um, 8usize, deadline_ns % 1000000000i64)
+    write_le_u32(inout um, 16usize, UMTX_ABSTIME)
+    write_le_u32(inout um, 20usize, u32.trunc(CLOCK_MONOTONIC))
+    let ut_ptr = Sys.slice_ptr(Slice.as_view(ut.bytes))
+    let raw_addr = bitcast.[i64](addr)
+    let op = i64.from(UMTX_OP_WAIT_UINT_PRIVATE)
+    loop {
+        let r = Sys.syscall5(SYS__UMTX_OP, raw_addr, op, i64.from(expected), 24i64, ut_ptr)
+        if r != EINTR_NEG {
+            return i32.trunc(r)
+        }
+    }
+}
+
+// Waits on a 4-byte aligned futex word at addr for up to timeout_ns nanoseconds via FreeBSD _umtx_op.
+pub fn umtx_wait_addr_timeout(addr: u64, expected: u32, timeout_ns: i64) -> i32 {
+    if (addr == 0u64) or ((addr & 3u64) != 0u64) {
+        return -EINVAL
+    }
+    if Sys.atomic_load_u32_acq(addr) != expected {
+        return -EAGAIN
+    }
+    if timeout_ns <= 0i64 {
+        return -ETIMEDOUT
+    }
+    let now = clock_monotonic_ns()
+    if now < 0i64 {
+        var ut = UmtxTimeBuf.{ ..zeroed }
+        var um = Slice.as_mut(inout ut.bytes)
+        write_le_i64(inout um, 0usize, timeout_ns / 1000000000i64)
+        write_le_i64(inout um, 8usize, timeout_ns % 1000000000i64)
+        write_le_u32(inout um, 16usize, 0u32)
+        write_le_u32(inout um, 20usize, u32.trunc(CLOCK_MONOTONIC))
+        let ut_ptr = Sys.slice_ptr(Slice.as_view(ut.bytes))
+        let op = i64.from(UMTX_OP_WAIT_UINT_PRIVATE)
+        return i32.trunc(Sys.syscall5(SYS__UMTX_OP, bitcast.[i64](addr), op, i64.from(expected), 24i64, ut_ptr))
+    }
+    if now > (UMTX_I64_MAX - timeout_ns) {
+        return umtx_wait_addr(addr, expected)
+    }
+    umtx_wait_addr_deadline_ns(addr, expected, now + timeout_ns)
+}
+
+// Wakes up to count waiters blocked on the 4-byte aligned futex word at addr via FreeBSD _umtx_op.
+pub fn umtx_wake_addr_n(addr: u64, count: i32) -> i32 {
+    if (addr == 0u64) or ((addr & 3u64) != 0u64) {
+        return -EINVAL
+    }
+    if count <= 0 {
+        return 0
+    }
+    let op = i64.from(UMTX_OP_WAKE_PRIVATE)
+    i32.trunc(Sys.syscall5(SYS__UMTX_OP, bitcast.[i64](addr), op, i64.from(count), 0i64, 0i64))
+}
+
+// Wakes one waiter blocked on the 4-byte aligned futex word at addr.
+pub fn umtx_wake_addr_one(addr: u64) -> i32 {
+    umtx_wake_addr_n(addr, 1)
+}
+
+// Wakes all waiters blocked on the 4-byte aligned futex word at addr.
+pub fn umtx_wake_addr_all(addr: u64) -> i32 {
+    umtx_wake_addr_n(addr, UMTX_WAKE_ALL_COUNT)
 }
 
 // Reads clock_id time in nanoseconds or returns a negative error number.

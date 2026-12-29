@@ -3,54 +3,294 @@
 
 module std/io/fd
 
-// Zero-libc Linux x86-64 file descriptor streams and standard I/O helpers.
+// File descriptor and OS handle streams dispatching across Linux, FreeBSD, macOS, Windows, and WASI.
 
 import std/io/stream as stream
+
+@target(os = .Linux)
 import std/os/linux as linux
+
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+
+@target(os = .MacOS)
+import std/os/macos as macos
+
+@target(os = .Windows)
+import std/os/windows as windows
+
 import std/text/utf8 as utf8
 
 pub const STDIN_FD: i32 = 0
 pub const STDOUT_FD: i32 = 1
 pub const STDERR_FD: i32 = 2
 
+// Converts a legacy POSIX fd (0/1/2 or non-negative integer) into a Win64 HANDLE on Windows, or 0 elsewhere.
+pub fn handle_from_fd(fd: i32) -> usize {
+    if target.os == .Windows {
+        if fd < 0 {
+            return windows.INVALID_HANDLE_VALUE
+        }
+        if fd == STDIN_FD {
+            return windows.get_std_handle(windows.STD_INPUT_HANDLE)
+        }
+        if fd == STDOUT_FD {
+            return windows.get_std_handle(windows.STD_OUTPUT_HANDLE)
+        }
+        if fd == STDERR_FD {
+            return windows.get_std_handle(windows.STD_ERROR_HANDLE)
+        }
+        return usize.from(u32.trunc(fd))
+    }
+    0usize
+}
+
+// Maps a positive OS error code to a portable stream.IoError variant.
+pub fn io_error_from_os_code(code: i32) -> stream.IoError {
+    match target.os {
+        .Linux => stream.io_error_from_linux_errno(code),
+        .FreeBSD => {
+            if code == freebsd.ENOENT {
+                return stream.IoError.NotFound
+            }
+            if code == freebsd.EINTR {
+                return stream.IoError.Interrupted
+            }
+            if (code == freebsd.EAGAIN) or (code == freebsd.EWOULDBLOCK) {
+                return stream.IoError.WouldBlock
+            }
+            if code == freebsd.ENOMEM {
+                return stream.IoError.OutOfMemory
+            }
+            if (code == freebsd.EACCES) or (code == freebsd.EPERM) {
+                return stream.IoError.PermissionDenied
+            }
+            if (code == freebsd.EINVAL) or (code == freebsd.EBADF) {
+                return stream.IoError.InvalidInput
+            }
+            if code == freebsd.EPIPE {
+                return stream.IoError.BrokenPipe
+            }
+            stream.IoError.OsError(code)
+        }
+        .MacOS => {
+            if code == macos.ENOENT {
+                return stream.IoError.NotFound
+            }
+            if code == macos.EINTR {
+                return stream.IoError.Interrupted
+            }
+            if (code == macos.EAGAIN) or (code == macos.EWOULDBLOCK) {
+                return stream.IoError.WouldBlock
+            }
+            if code == macos.ENOMEM {
+                return stream.IoError.OutOfMemory
+            }
+            if (code == macos.EACCES) or (code == macos.EPERM) {
+                return stream.IoError.PermissionDenied
+            }
+            if (code == macos.EINVAL) or (code == macos.EBADF) {
+                return stream.IoError.InvalidInput
+            }
+            if code == macos.EPIPE {
+                return stream.IoError.BrokenPipe
+            }
+            stream.IoError.OsError(code)
+        }
+        .Windows => {
+            let wcode = u32.trunc(code)
+            if (wcode == windows.ERROR_FILE_NOT_FOUND) or (wcode == windows.ERROR_PATH_NOT_FOUND) {
+                return stream.IoError.NotFound
+            }
+            if wcode == windows.ERROR_ACCESS_DENIED {
+                return stream.IoError.PermissionDenied
+            }
+            if (wcode == windows.ERROR_NOT_ENOUGH_MEMORY) or (wcode == windows.ERROR_OUTOFMEMORY) {
+                return stream.IoError.OutOfMemory
+            }
+            if (wcode == windows.ERROR_INVALID_PARAMETER) or (wcode == windows.ERROR_INVALID_HANDLE) {
+                return stream.IoError.InvalidInput
+            }
+            if wcode == windows.ERROR_BROKEN_PIPE {
+                return stream.IoError.BrokenPipe
+            }
+            stream.IoError.OsError(code)
+        }
+        .Wasi => stream.IoError.OsError(code),
+    }
+}
+
+// Returns true when code represents EINTR on POSIX targets.
+pub fn is_eintr(code: i32) -> bool {
+    match target.os {
+        .Linux => code == linux.EINTR,
+        .FreeBSD => code == freebsd.EINTR,
+        .MacOS => code == macos.EINTR,
+        .Windows => false,
+        .Wasi => false,
+    }
+}
+
+// Returns the platform generic I/O error code.
+pub fn os_eio() -> i32 {
+    match target.os {
+        .Linux => linux.EIO,
+        .FreeBSD => freebsd.EIO,
+        .MacOS => macos.EIO,
+        .Windows => i32.trunc(windows.ERROR_BROKEN_PIPE),
+        .Wasi => 5,
+    }
+}
+
+// Reads bytes from a POSIX fd or Win64 handle, returning bytes read or a negative OS error code.
+pub fn os_read_handle(fd: i32, handle: usize, inout buf: view mut [u8]) -> i64 {
+    match target.os {
+        .Linux => linux.read_mut(fd, inout buf),
+        .FreeBSD => freebsd.read_mut(fd, inout buf),
+        .MacOS => macos.read(fd, inout buf),
+        .Windows => {
+            let (rc, got) = windows.read_file(handle, inout buf)
+            if rc == windows.ERROR_SUCCESS {
+                return i64.from(got)
+            }
+            if rc == windows.ERROR_BROKEN_PIPE {
+                return 0i64
+            }
+            -i64.from(rc)
+        }
+        .Wasi => -1i64,
+    }
+}
+
+// Writes bytes to a POSIX fd or Win64 handle, returning bytes written or a negative OS error code.
+pub fn os_write_handle(fd: i32, handle: usize, data: view [u8]) -> i64 {
+    match target.os {
+        .Linux => linux.write(fd, data),
+        .FreeBSD => freebsd.write(fd, data),
+        .MacOS => macos.write(fd, data),
+        .Windows => {
+            let (rc, wrote) = windows.write_file(handle, data)
+            if rc == windows.ERROR_SUCCESS {
+                return i64.from(wrote)
+            }
+            -i64.from(rc)
+        }
+        .Wasi => -1i64,
+    }
+}
+
+// Closes a POSIX fd or Win64 handle, returning 0 or a negative OS error code.
+pub fn os_close_handle(fd: i32, handle: usize) -> i32 {
+    match target.os {
+        .Linux => linux.close(fd),
+        .FreeBSD => freebsd.close(fd),
+        .MacOS => macos.close(fd),
+        .Windows => {
+            let rc = windows.close_handle(handle)
+            if rc == windows.ERROR_SUCCESS { 0 } else { -i32.trunc(rc) }
+        }
+        .Wasi => -1,
+    }
+}
+
+// Creates a pipe pair and returns (rc, read_fd, read_handle, write_fd, write_handle) without truncating Win64 handles.
+pub fn os_pipe_handles() -> (i32, i32, usize, i32, usize) {
+    match target.os {
+        .Linux => {
+            let (rc, rfd, wfd) = linux.pipe2(linux.O_CLOEXEC)
+            (rc, rfd, 0usize, wfd, 0usize)
+        }
+        .FreeBSD => {
+            let (rc, rfd, wfd) = freebsd.pipe2(freebsd.O_CLOEXEC)
+            (rc, rfd, 0usize, wfd, 0usize)
+        }
+        .MacOS => {
+            let (rc, rfd, wfd) = macos.pipe()
+            (rc, rfd, 0usize, wfd, 0usize)
+        }
+        .Windows => {
+            let (rc, rh, wh) = windows.create_pipe(0u32)
+            if rc != windows.ERROR_SUCCESS {
+                return (-i32.trunc(rc), -1, windows.INVALID_HANDLE_VALUE, -1, windows.INVALID_HANDLE_VALUE)
+            }
+            (0, 0, rh, 0, wh)
+        }
+        .Wasi => (-1, -1, 0usize, -1, 0usize),
+    }
+}
+
 @flat
 struct FdScratch {
     bytes: [u8; 4096],
 }
 
-// Non-owning file descriptor reader implementing stream.Read on Linux x86-64.
+// Non-owning file descriptor or Win64 handle reader implementing stream.Read.
 @flat
 pub struct FdReader {
     fd: i32,
+    handle: usize,
 }
 
-// Non-owning file descriptor writer implementing stream.Write on Linux x86-64.
+// Non-owning file descriptor or Win64 handle writer implementing stream.Write.
 @flat
 pub struct FdWriter {
     fd: i32,
+    handle: usize,
 }
 
 impl FdReader {
     // Wraps a raw file descriptor without taking ownership.
     pub fn from_fd(fd: i32) -> Self {
-        Self.{ fd: fd }
+        Self.{
+            fd: fd,
+            handle: handle_from_fd(fd),
+        }
+    }
+
+    // Wraps a full platform OS handle without taking ownership.
+    pub fn from_handle(handle: usize) -> Self {
+        Self.{
+            fd: if target.os == .Windows { 0 } else { i32.trunc(handle) },
+            handle: handle,
+        }
     }
 
     // Returns the underlying raw file descriptor.
     pub fn raw_fd(in self: Self) -> i32 {
         self.fd
+    }
+
+    // Returns the underlying platform OS handle.
+    pub fn raw_handle(in self: Self) -> usize {
+        self.handle
     }
 }
 
 impl FdWriter {
     // Wraps a raw file descriptor without taking ownership.
     pub fn from_fd(fd: i32) -> Self {
-        Self.{ fd: fd }
+        Self.{
+            fd: fd,
+            handle: handle_from_fd(fd),
+        }
+    }
+
+    // Wraps a full platform OS handle without taking ownership.
+    pub fn from_handle(handle: usize) -> Self {
+        Self.{
+            fd: if target.os == .Windows { 0 } else { i32.trunc(handle) },
+            handle: handle,
+        }
     }
 
     // Returns the underlying raw file descriptor.
     pub fn raw_fd(in self: Self) -> i32 {
         self.fd
+    }
+
+    // Returns the underlying platform OS handle.
+    pub fn raw_handle(in self: Self) -> usize {
+        self.handle
     }
 }
 
@@ -62,9 +302,10 @@ impl stream.Read for FdReader {
         }
         let step = if want < 4096usize { want } else { 4096usize }
         var tmp = FdScratch.{ ..zeroed }
-        let nr = linux.read(self.fd, Slice.sub(Slice.as_mut(inout tmp.bytes), 0usize, step))
+        var sub = Slice.sub(Slice.as_mut(inout tmp.bytes), 0usize, step)
+        let nr = os_read_handle(self.fd, self.handle, inout sub)
         if nr < 0i64 {
-            fail stream.io_error_from_linux_errno(i32.trunc(-nr))
+            fail io_error_from_os_code(i32.trunc(-nr))
         }
         let got = usize.trunc(nr)
         for i in 0usize..got {
@@ -79,9 +320,9 @@ impl stream.Write for FdWriter {
         if Slice.len(src) == 0usize {
             return 0usize
         }
-        let nw = linux.write(self.fd, src)
+        let nw = os_write_handle(self.fd, self.handle, src)
         if nw < 0i64 {
-            fail stream.io_error_from_linux_errno(i32.trunc(-nw))
+            fail io_error_from_os_code(i32.trunc(-nw))
         }
         usize.trunc(nw)
     }
@@ -106,21 +347,20 @@ pub fn stderr() -> FdWriter {
     FdWriter.from_fd(STDERR_FD)
 }
 
-// Writes all bytes of data to fd, retrying EINTR, and returns the byte count written.
-pub fn write_fd_all(fd: i32, data: view [u8]) -> usize fails stream.IoError {
+fn write_handle_all(fd: i32, handle: usize, data: view [u8]) -> usize fails stream.IoError {
     let total = Slice.len(data)
     var written: usize = 0usize
     loop {
         if written >= total {
             return written
         }
-        let nw = linux.write(fd, Slice.sub(data, written, total))
+        let nw = os_write_handle(fd, handle, Slice.sub(data, written, total))
         if nw < 0i64 {
             let code = i32.trunc(-nw)
-            if code == linux.EINTR {
+            if is_eintr(code) {
                 continue
             }
-            fail stream.io_error_from_linux_errno(code)
+            fail io_error_from_os_code(code)
         }
         if nw == 0i64 {
             fail stream.IoError.WriteZero
@@ -129,7 +369,12 @@ pub fn write_fd_all(fd: i32, data: view [u8]) -> usize fails stream.IoError {
     }
 }
 
-// Writes all bytes of data to standard error (fd 2) via zero-libc syscalls.
+// Writes all bytes of data to fd, retrying EINTR, and returns the byte count written.
+pub fn write_fd_all(fd: i32, data: view [u8]) -> usize fails stream.IoError {
+    write_handle_all(fd, handle_from_fd(fd), data)?
+}
+
+// Writes all bytes of data to standard error (fd 2).
 pub fn write_stderr(data: view [u8]) -> usize fails stream.IoError {
     write_fd_all(STDERR_FD, data)?
 }
@@ -145,18 +390,18 @@ pub fn eprintln(s: Str) {
     let _ = (write_stderr("\n") catch |_| 0usize)
 }
 
-// Reads one UTF-8 line up to and including '\n' or EOF from fd without over-reading past '\n'.
-pub fn read_fd_line(fd: i32) -> Option[String] needs Alloc fails stream.IoError {
+fn read_handle_line(fd: i32, handle: usize) -> Option[String] needs Alloc fails stream.IoError {
     var raw = Vec.[u8].new()
     var one: [u8; 1] = [0u8]
     loop {
-        let nr = linux.read(fd, Slice.as_mut(inout one))
+        var one_m = Slice.as_mut(inout one)
+        let nr = os_read_handle(fd, handle, inout one_m)
         if nr < 0i64 {
             let code = i32.trunc(-nr)
-            if code == linux.EINTR {
+            if is_eintr(code) {
                 continue
             }
-            fail stream.io_error_from_linux_errno(code)
+            fail io_error_from_os_code(code)
         }
         if nr == 0i64 {
             break
@@ -175,6 +420,11 @@ pub fn read_fd_line(fd: i32) -> Option[String] needs Alloc fails stream.IoError 
         fail stream.IoError.InvalidData
     }
     Option.[String].Some(String.from_str(bytes))
+}
+
+// Reads one UTF-8 line up to and including '\n' or EOF from fd without over-reading past '\n'.
+pub fn read_fd_line(fd: i32) -> Option[String] needs Alloc fails stream.IoError {
+    read_handle_line(fd, handle_from_fd(fd))?
 }
 
 // Reads all remaining bytes from fd until EOF.
@@ -197,34 +447,36 @@ pub fn read_stdin_all() -> Vec[u8] needs Alloc fails stream.IoError {
 
 test "std io fd FdReader FdWriter write_fd_all read_fd_line and read_fd_all over a pipe" {
     eprint("")
-    let (rc, rfd, wfd) = linux.pipe2(linux.O_CLOEXEC)
+    let (rc, rfd, rh, wfd, wh) = os_pipe_handles()
     assert(rc == 0)
 
-    let wrote = write_fd_all(wfd, "first line\nsecond line") catch |_| 0usize
+    let wrote = write_handle_all(wfd, wh, "first line\nsecond line") catch |_| 0usize
     assert(wrote == 22usize)
-    var fw = FdWriter.from_fd(wfd)
+    var fw = FdWriter.{ fd: wfd, handle: wh }
     let _ = (stream.write_str(inout fw, "\nthird") catch |_| assert(false))
-    assert(linux.close(wfd) == 0)
+    assert(os_close_handle(wfd, wh) == 0)
 
-    let l1 = read_fd_line(rfd) catch |_| Option.[String].None
+    let l1 = read_handle_line(rfd, rh) catch |_| Option.[String].None
     match move l1 {
         .Some(s) => assert(String.as_str(s) == "first line\n"),
         .None => assert(false),
     }
 
-    let l2 = read_fd_line(rfd) catch |_| Option.[String].None
+    let l2 = read_handle_line(rfd, rh) catch |_| Option.[String].None
     match move l2 {
         .Some(s) => assert(String.as_str(s) == "second line\n"),
         .None => assert(false),
     }
 
-    let rest = read_fd_all(rfd) catch |_| Vec.[u8].new()
+    var fr = FdReader.{ fd: rfd, handle: rh }
+    var rest = Vec.[u8].new()
+    let _ = (stream.read_to_end(inout fr, inout rest) catch |_| 0usize)
     assert(Vec.as_slice(rest) == "third")
 
-    let eof = read_fd_line(rfd) catch |_| Option.[String].Some(String.new())
+    let eof = read_handle_line(rfd, rh) catch |_| Option.[String].Some(String.new())
     match move eof {
         .Some(_) => assert(false),
         .None => {},
     }
-    assert(linux.close(rfd) == 0)
+    assert(os_close_handle(rfd, rh) == 0)
 }
