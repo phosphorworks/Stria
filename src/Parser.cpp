@@ -1403,6 +1403,32 @@ private:
             return m_ast.add(NodeKind::ErrorNode, mergeSpans(start, prevSpan()));
         }
 
+        if (check(TokenKind::At)) {
+            const bool isEmbedExpr = peek(1) == TokenKind::Ident && peek(2) == TokenKind::LParen
+                && (m_strings.view(m_tokens.syms[m_pos + 1]) == "embed_bytes"
+                    || m_strings.view(m_tokens.syms[m_pos + 1]) == "embed_str");
+            if (!isEmbedExpr) {
+                ScratchFrame attrFrame(m_scratch);
+                parseAttrsIntoScratch();
+                const NodeList stmtAttrs = flushScratch(attrFrame.mark);
+                if (match(TokenKind::KwVar)) {
+                    const SymId name = expectIdent("after 'var'");
+                    NodeId ty = kInvalidNode;
+                    if (match(TokenKind::Colon)) {
+                        ty = parseType(false);
+                    }
+                    NodeId init = kInvalidNode;
+                    if (!stmtTerminatedByNewline() && match(TokenKind::Eq)) {
+                        init = parseExpr(false);
+                    }
+                    return m_ast.add(NodeKind::VarStmt, mergeSpans(start, prevSpan()), name, 0, ty, init,
+                                     stmtAttrs.start, stmtAttrs.count);
+                }
+                errorHere("E_PARSE_EXPECTED", "statement attributes are only allowed before 'var' declarations");
+                return m_ast.add(NodeKind::ErrorNode, mergeSpans(start, prevSpan()));
+            }
+        }
+
         switch (peek()) {
         case TokenKind::KwLet: {
             advance();

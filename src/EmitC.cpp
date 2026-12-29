@@ -5608,12 +5608,13 @@ private:
 
     static bool isGpuOnlyShader(const KernelInfo& ki)
     {
-        if (ki.stage != ShaderStage::Compute) {
+        if (ki.stage != ShaderStage::Compute || ki.usesWorkgroupOrSync) {
             return true;
         }
         for (const auto& b : ki.bindings) {
             if (b.kind == KernelParamBinding::Kind::UniformBuffer || b.kind == KernelParamBinding::Kind::Sampler2D
-                || b.kind == KernelParamBinding::Kind::Sampler2DArray) {
+                || b.kind == KernelParamBinding::Kind::Sampler2DArray
+                || b.kind == KernelParamBinding::Kind::BuiltInInput) {
                 return true;
             }
         }

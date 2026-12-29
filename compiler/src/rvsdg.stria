@@ -106,6 +106,10 @@ pub const OP_SAMPLER_SAMPLE: u16 = 76u16
 pub const OP_SAMPLER_SAMPLE_LOD: u16 = 77u16
 pub const OP_SAMPLER_SIZE: u16 = 78u16
 pub const OP_SAMPLER_TEXEL_FETCH: u16 = 79u16
+pub const OP_GPU_BARRIER: u16 = 80u16
+pub const OP_GPU_MEMORY_BARRIER: u16 = 81u16
+pub const OP_GPU_ATOMIC: u16 = 82u16
+pub const OP_WORKGROUP_REF: u16 = 83u16
 
 // Node flags.
 pub const FLAG_PURE: u8 = 1u8
@@ -452,6 +456,10 @@ pub fn op_name(op: u16) -> Str {
     if op == OP_SIMD_CEIL { return "SimdCeil" }
     if op == OP_GPU_MATH { return "GpuMath" }
     if op == OP_GPU_DISCARD { return "GpuDiscard" }
+    if op == OP_GPU_BARRIER { return "GpuBarrier" }
+    if op == OP_GPU_MEMORY_BARRIER { return "GpuMemoryBarrier" }
+    if op == OP_GPU_ATOMIC { return "GpuAtomic" }
+    if op == OP_WORKGROUP_REF { return "WorkgroupRef" }
     if op == OP_SAMPLER_SAMPLE { return "SamplerSample" }
     if op == OP_SAMPLER_SAMPLE_LOD { return "SamplerSampleLod" }
     if op == OP_SAMPLER_SIZE { return "SamplerSize" }
@@ -763,8 +771,14 @@ fn collect_mutated_locals(inout b: Builder, in pool: ast.AstPool, in sr: sema.Se
     }
     if k == ast.NODE_CALL_ARG {
         if (pool.flags[ni] & ast.FLAG_INOUT) != 0u32 {
-            let root = root_local_of(pool, sr, pool.a[ni])
-            mark_mut_local(inout b, root)
+            let arg_expr = pool.a[ni]
+            let root = root_local_of(pool, sr, arg_expr)
+            if (root != 0u32) and (usize.from(root) < sema.local_count(sr)) {
+                if (arg_expr == ast.INVALID_NODE) or (pool.kinds[usize.from(arg_expr)] == ast.NODE_IDENT_EXPR) or
+                    (types.kind_of(sr.types, sema.local_at(sr, usize.from(root)).ty) != types.TK_VIEW_SLICE) {
+                    mark_mut_local(inout b, root)
+                }
+            }
         }
         collect_mutated_locals(inout b, pool, sr, pool.a[ni])
         return
@@ -1039,6 +1053,74 @@ fn lower_block(
     last_val
 }
 
+fn try_lower_workgroup_ref(
+    inout g: RvsdgGraph,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    region: u32,
+    expr: u32,
+) -> u32 needs Alloc {
+    if expr == ast.INVALID_NODE { return INVALID_NODE }
+    var fpath_rev = Vec.[u32].new()
+    var cur = expr
+    loop {
+        if (cur == ast.INVALID_NODE) or (pool.kinds[usize.from(cur)] != ast.NODE_FIELD_EXPR) {
+            break
+        }
+        let ci = usize.from(cur)
+        let base = pool.a[ci]
+        let bt = sr.node_types[usize.from(base)]
+        if types.kind_of(sr.types, bt) != types.TK_STRUCT {
+            return INVALID_NODE
+        }
+        let sidx = usize.from(types.payload_of(sr.types, bt))
+        var fidx = sema.INVALID_INDEX
+        let fn_n = Vec.len(sr.types.structs[sidx].fields)
+        for fi in 0usize..fn_n {
+            if sr.types.structs[sidx].fields[fi].name == pool.names[ci] {
+                fidx = u32.trunc(fi)
+                break
+            }
+        }
+        if fidx == sema.INVALID_INDEX {
+            return INVALID_NODE
+        }
+        Vec.push(inout fpath_rev, fidx)
+        cur = base
+    }
+    if (cur == ast.INVALID_NODE) or (pool.kinds[usize.from(cur)] != ast.NODE_IDENT_EXPR) or
+        (usize.from(cur) >= Vec.len(sr.node_target_kinds)) or
+        (sr.node_target_kinds[usize.from(cur)] != sema.TGT_LOCAL) {
+        return INVALID_NODE
+    }
+    let lid = sr.node_targets[usize.from(cur)]
+    if (usize.from(lid) >= sema.local_count(sr)) or (!sema.local_at(sr, usize.from(lid)).is_workgroup) {
+        return INVALID_NODE
+    }
+    let fpn = Vec.len(fpath_rev)
+    var fp_start: u32 = 0u32
+    let fp_count = u32.trunc(fpn)
+    if fpn > 0usize {
+        var fpath = Vec.[u32].with_capacity(fpn)
+        for fi in 0usize..fpn {
+            Vec.push(inout fpath, fpath_rev[(fpn - 1usize) - fi])
+        }
+        fp_start = add_field_path(inout g, Vec.as_slice(fpath))
+    }
+    add_node_0(
+        inout g,
+        region,
+        OP_WORKGROUP_REF,
+        sr.node_types[usize.from(expr)],
+        ast.span_of(pool, expr),
+        expr,
+        u64.from(fp_start),
+        lid,
+        fp_count,
+        FLAG_PURE,
+    )
+}
+
 fn lower_stmt(
     inout b: Builder,
     inout g: RvsdgGraph,
@@ -1064,6 +1146,14 @@ fn lower_stmt(
     }
     if sk == ast.NODE_VAR_STMT {
         let init = pool.b[si]
+        if (si < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[si] == sema.TGT_LOCAL) {
+            let lid = sr.node_targets[si]
+            if (usize.from(lid) < sema.local_count(sr)) and sema.local_at(sr, usize.from(lid)).is_workgroup {
+                mark_mut_local(inout b, lid)
+                let _ = ensure_local_alloc(inout b, inout g, lid, sema.local_at(sr, usize.from(lid)).ty, sp, st)
+                return INVALID_NODE
+            }
+        }
         let val = lower_expr(inout b, inout g, pool, strings, sr, region, init)
         if (si < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[si] == sema.TGT_LOCAL) and (val != INVALID_NODE) {
             let lid = sr.node_targets[si]
@@ -1129,7 +1219,10 @@ fn lower_stmt(
         if path_valid and (cur != ast.INVALID_NODE) and (pool.kinds[usize.from(cur)] == ast.NODE_INDEX_EXPR) {
             let base_node = pool.a[usize.from(cur)]
             let idx_node = pool.b[usize.from(cur)]
-            let base_val = lower_expr(inout b, inout g, pool, strings, sr, region, base_node)
+            var base_val = try_lower_workgroup_ref(inout g, pool, sr, region, base_node)
+            if base_val == INVALID_NODE {
+                base_val = lower_expr(inout b, inout g, pool, strings, sr, region, base_node)
+            }
             let idx_val = lower_expr(inout b, inout g, pool, strings, sr, region, idx_node)
             let rhs_val = lower_expr(inout b, inout g, pool, strings, sr, region, rhs)
             if (base_val != INVALID_NODE) and (idx_val != INVALID_NODE) and (rhs_val != INVALID_NODE) {
@@ -1616,7 +1709,10 @@ fn lower_expr(
     }
 
     if nk == ast.NODE_INDEX_EXPR {
-        let base_val = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[ni])
+        var base_val = try_lower_workgroup_ref(inout g, pool, sr, region, pool.a[ni])
+        if base_val == INVALID_NODE {
+            base_val = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[ni])
+        }
         let idx_val = lower_expr(inout b, inout g, pool, strings, sr, region, pool.b[ni])
         if (base_val == INVALID_NODE) or (idx_val == INVALID_NODE) { return INVALID_NODE }
         return add_node_3(inout g, region, OP_INDEX_LOAD, ty, sp, id, b.state, base_val, idx_val, 0u64, 0u32, 0u32, 0u8)
@@ -1749,6 +1845,89 @@ fn lower_call_expr(
         if idx < Vec.len(sr.const_builtin_u64s) {
             return add_node_0(inout g, region, OP_CONST_INT, ty, sp, id, sr.const_builtin_u64s[idx], 0u32, 0u32, FLAG_PURE)
         }
+    }
+
+    if tk == sema.TGT_GPU_BARRIER {
+        let bn = add_node_1(inout g, region, OP_GPU_BARRIER, types.TY_UNIT, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+        b.state = bn
+        return bn
+    }
+    if tk == sema.TGT_GPU_MEMORY_BARRIER {
+        let bn = add_node_1(inout g, region, OP_GPU_MEMORY_BARRIER, types.TY_UNIT, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+        b.state = bn
+        return bn
+    }
+    if (tk == sema.TGT_GPU_ATOMIC) and (c >= 1u32) {
+        let target_arg = list_item(pool, s, 0u32)
+        let target_expr = pool.a[usize.from(target_arg)]
+        var inner_rev = Vec.[u32].new()
+        var cur = target_expr
+        loop {
+            if (cur == ast.INVALID_NODE) or (pool.kinds[usize.from(cur)] != ast.NODE_FIELD_EXPR) {
+                break
+            }
+            let ci = usize.from(cur)
+            let base = pool.a[ci]
+            let bt = sr.node_types[usize.from(base)]
+            if types.kind_of(sr.types, bt) != types.TK_STRUCT {
+                break
+            }
+            let sidx = usize.from(types.payload_of(sr.types, bt))
+            var fidx = sema.INVALID_INDEX
+            let fn_n = Vec.len(sr.types.structs[sidx].fields)
+            for fi in 0usize..fn_n {
+                if sr.types.structs[sidx].fields[fi].name == pool.names[ci] {
+                    fidx = u32.trunc(fi)
+                    break
+                }
+            }
+            if fidx == sema.INVALID_INDEX { break }
+            Vec.push(inout inner_rev, fidx)
+            cur = base
+        }
+
+        var fp_start: u32 = 0u32
+        var fp_count: u32 = 0u32
+        var is_indexed = false
+        var ins = Vec.[u32].with_capacity(usize.from(c) + 2usize)
+        Vec.push(inout ins, INVALID_NODE)
+        if (cur != ast.INVALID_NODE) and (pool.kinds[usize.from(cur)] == ast.NODE_INDEX_EXPR) {
+            is_indexed = true
+            var base_val = try_lower_workgroup_ref(inout g, pool, sr, region, pool.a[usize.from(cur)])
+            if base_val == INVALID_NODE {
+                base_val = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(cur)])
+            }
+            let idx_val = lower_expr(inout b, inout g, pool, strings, sr, region, pool.b[usize.from(cur)])
+            if (base_val == INVALID_NODE) or (idx_val == INVALID_NODE) { return INVALID_NODE }
+            Vec.push(inout ins, base_val)
+            Vec.push(inout ins, idx_val)
+            let irn = Vec.len(inner_rev)
+            fp_count = u32.trunc(irn)
+            if irn > 0usize {
+                var inner_fp = Vec.[u32].with_capacity(irn)
+                for fi in 0usize..irn {
+                    Vec.push(inout inner_fp, inner_rev[(irn - 1usize) - fi])
+                }
+                fp_start = add_field_path(inout g, Vec.as_slice(inner_fp))
+            }
+        } else {
+            let wg_ref = try_lower_workgroup_ref(inout g, pool, sr, region, target_expr)
+            if wg_ref == INVALID_NODE { return INVALID_NODE }
+            Vec.push(inout ins, wg_ref)
+        }
+        var ai: u32 = 1u32
+        loop {
+            if ai >= c { break }
+            let v = lower_expr(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(list_item(pool, s, ai))])
+            if v == INVALID_NODE { return INVALID_NODE }
+            Vec.push(inout ins, v)
+            ai = ai + 1u32
+        }
+        ins[0usize] = b.state
+        let imm = u64.from(target & 0xFFu32) | (if is_indexed { 256u64 } else { 0u64 })
+        let an = add_node(inout g, region, OP_GPU_ATOMIC, ty, sp, id, Vec.as_slice(ins), imm, fp_start, fp_count, 0u8)
+        b.state = an
+        return an
     }
 
     var arg_vals = Vec.[u32].with_capacity(usize.from(c))

@@ -416,6 +416,10 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
         dumpNode(ast, ast.c[id], strings, out, depth + 1);
         break;
     case NodeKind::VarStmt:
+        dumpList(ast.c[id], ast.d[id]);
+        dumpNode(ast, ast.a[id], strings, out, depth + 1);
+        dumpNode(ast, ast.b[id], strings, out, depth + 1);
+        break;
     case NodeKind::CatchExpr:
     case NodeKind::BinaryExpr:
     case NodeKind::RangeExpr:
@@ -611,7 +615,14 @@ NodeId cloneSubtreeImpl(AstPool& ast, NodeId root, std::vector<NodeId>& scratch)
         fc = cloneSubtreeImpl(ast, fc, scratch);
         break;
     }
-    case NodeKind::VarStmt:
+    case NodeKind::VarStmt: {
+        fa = cloneSubtreeImpl(ast, fa, scratch);
+        fb = cloneSubtreeImpl(ast, fb, scratch);
+        const NodeList al = cloneList(fc, fd);
+        fc = al.start;
+        fd = al.count;
+        break;
+    }
     case NodeKind::CatchExpr:
     case NodeKind::BinaryExpr:
     case NodeKind::RangeExpr:

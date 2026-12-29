@@ -290,6 +290,9 @@ enum class TargetKind : uint16_t {
     EmbedAsset,
     GpuMath,
     GpuDiscard,
+    GpuBarrier,
+    GpuMemoryBarrier,
+    GpuAtomic,
     SamplerSample,
     SamplerSampleLod,
     SamplerSize,
@@ -348,6 +351,19 @@ enum class GpuMathOp : uint8_t {
     Dpdx,
     Dpdy,
     Fwidth,
+};
+
+enum class GpuAtomicOp : uint8_t {
+    Add = 0,
+    Min,
+    Max,
+    And,
+    Or,
+    Xor,
+    Exchange,
+    CompareExchange,
+    Load,
+    Store,
 };
 
 using CapId = uint32_t;
@@ -532,6 +548,11 @@ enum class ShaderBuiltIn : uint8_t {
     InstanceIndex,
     FrontFacing,
     FragDepth,
+    GlobalInvocationId,
+    LocalInvocationId,
+    WorkgroupId,
+    NumWorkgroups,
+    LocalInvocationIndex,
 };
 
 inline constexpr uint8_t kShaderInterpFlat = 1U << 0U;
@@ -590,6 +611,8 @@ struct KernelInfo
     uint64_t pushSizeBytes = 0;
     TypeId returnType = kUnitType;
     bool returnIsStruct = false;
+    bool usesWorkgroupOrSync = false;
+    std::vector<uint32_t> workgroupLocals;
     std::vector<KernelParamBinding> bindings;
     std::vector<ShaderOutputField> outputs;
 };
@@ -691,6 +714,7 @@ struct LocalInfo
     bool isParam = false;
     bool isPassedByPtr = false;
     bool isInBorrow = false;
+    bool isWorkgroup = false;
 };
 
 enum class AtomicOrder : uint8_t {

@@ -298,6 +298,14 @@ const char* rvsdgOpName(RvsdgOp op)
         return "GpuMath";
     case RvsdgOp::GpuDiscard:
         return "GpuDiscard";
+    case RvsdgOp::GpuBarrier:
+        return "GpuBarrier";
+    case RvsdgOp::GpuMemoryBarrier:
+        return "GpuMemoryBarrier";
+    case RvsdgOp::GpuAtomic:
+        return "GpuAtomic";
+    case RvsdgOp::WorkgroupRef:
+        return "WorkgroupRef";
     case RvsdgOp::SamplerSample:
         return "SamplerSample";
     case RvsdgOp::SamplerSampleLod:
@@ -669,8 +677,11 @@ private:
         }
         if (k == NodeKind::CallArg) {
             if ((m_ast.flags[n] & kFlagInout) != 0) {
-                const uint32_t root = rootLocalOf(m_ast.a[n]);
-                if (root != 0) {
+                const NodeId argExpr = m_ast.a[n];
+                const uint32_t root = rootLocalOf(argExpr);
+                if (root != 0 && root < m_sema.locals.size()
+                    && (argExpr == kInvalidNode || m_ast.kinds[argExpr] == NodeKind::IdentExpr
+                        || m_sema.types.kindOf(m_sema.locals[root].type) != TypeKind::ViewSlice)) {
                     m_mutableLocals.insert(root);
                 }
             }
@@ -789,6 +800,51 @@ private:
         return slot;
     }
 
+    RvsdgNodeId tryLowerWorkgroupRef(RvsdgRegionId region, NodeId expr)
+    {
+        if (expr == kInvalidNode) {
+            return kInvalidRvsdgNode;
+        }
+        std::vector<uint32_t> fieldPathRev;
+        NodeId cur = expr;
+        while (cur != kInvalidNode && m_ast.kinds[cur] == NodeKind::FieldExpr) {
+            const NodeId base = m_ast.a[cur];
+            const TypeId bt = m_sema.nodeTypes[base];
+            if (m_sema.types.kindOf(bt) != TypeKind::Struct) {
+                return kInvalidRvsdgNode;
+            }
+            const auto& si = m_sema.types.structInfo(bt);
+            uint32_t fIdx = std::numeric_limits<uint32_t>::max();
+            for (uint32_t fi = 0; fi < si.fields.size(); ++fi) {
+                if (si.fields[fi].name == m_ast.names[cur]) {
+                    fIdx = fi;
+                    break;
+                }
+            }
+            if (fIdx == std::numeric_limits<uint32_t>::max()) {
+                return kInvalidRvsdgNode;
+            }
+            fieldPathRev.push_back(fIdx);
+            cur = base;
+        }
+        if (cur == kInvalidNode || m_ast.kinds[cur] != NodeKind::IdentExpr
+            || m_sema.nodeTargetKinds[cur] != TargetKind::Local) {
+            return kInvalidRvsdgNode;
+        }
+        const uint32_t lid = m_sema.nodeTargets[cur];
+        if (lid >= m_sema.locals.size() || !m_sema.locals[lid].isWorkgroup) {
+            return kInvalidRvsdgNode;
+        }
+        std::reverse(fieldPathRev.begin(), fieldPathRev.end());
+        uint32_t fpStart = 0U;
+        const auto fpCount = static_cast<uint32_t>(fieldPathRev.size());
+        if (fpCount > 0U) {
+            fpStart = m_graph.addFieldPath(fieldPathRev);
+        }
+        return m_graph.addNode(region, RvsdgOp::WorkgroupRef, m_sema.nodeTypes[expr], m_ast.spans[expr], expr, {},
+                               static_cast<uint64_t>(fpStart), lid, fpCount, kRvsdgFlagPure);
+    }
+
     RvsdgNodeId lowerBlock(RvsdgRegionId region, NodeId blk)
     {
         if (blk == kInvalidNode || m_ast.kinds[blk] != NodeKind::Block) {
@@ -876,6 +932,14 @@ private:
         }
         case NodeKind::VarStmt: {
             const NodeId init = m_ast.b[st];
+            if (m_sema.nodeTargetKinds[st] == TargetKind::Local) {
+                const uint32_t lid = m_sema.nodeTargets[st];
+                if (lid < m_sema.locals.size() && m_sema.locals[lid].isWorkgroup) {
+                    m_mutableLocals.insert(lid);
+                    (void)ensureLocalAlloc(lid, m_sema.locals[lid].type, m_ast.spans[st], st);
+                    return kInvalidRvsdgNode;
+                }
+            }
             const RvsdgNodeId val = lowerExpr(region, init);
             if (m_sema.nodeTargetKinds[st] == TargetKind::Local && val != kInvalidRvsdgNode) {
                 const uint32_t lid = m_sema.nodeTargets[st];
@@ -931,7 +995,10 @@ private:
             if (pathValid && cur != kInvalidNode && m_ast.kinds[cur] == NodeKind::IndexExpr) {
                 const NodeId baseNode = m_ast.a[cur];
                 const NodeId idxNode = m_ast.b[cur];
-                const RvsdgNodeId baseVal = lowerExpr(region, baseNode);
+                RvsdgNodeId baseVal = tryLowerWorkgroupRef(region, baseNode);
+                if (baseVal == kInvalidRvsdgNode) {
+                    baseVal = lowerExpr(region, baseNode);
+                }
                 const RvsdgNodeId idxVal = lowerExpr(region, idxNode);
                 const RvsdgNodeId rhsVal = lowerExpr(region, rhs);
                 if (baseVal != kInvalidRvsdgNode && idxVal != kInvalidRvsdgNode && rhsVal != kInvalidRvsdgNode) {
@@ -1428,7 +1495,10 @@ private:
             return m_graph.addNode(region, RvsdgOp::StructConstruct, ty, sp, id, fieldVals, 0, 0, 0, kRvsdgFlagPure);
         }
         case NodeKind::IndexExpr: {
-            const RvsdgNodeId baseVal = lowerExpr(region, m_ast.a[id]);
+            RvsdgNodeId baseVal = tryLowerWorkgroupRef(region, m_ast.a[id]);
+            if (baseVal == kInvalidRvsdgNode) {
+                baseVal = lowerExpr(region, m_ast.a[id]);
+            }
             const RvsdgNodeId idxVal = lowerExpr(region, m_ast.b[id]);
             if (baseVal == kInvalidRvsdgNode || idxVal == kInvalidRvsdgNode) {
                 return kInvalidRvsdgNode;
@@ -1536,6 +1606,87 @@ private:
                 return m_graph.addNode(region, RvsdgOp::ConstInt, ty, sp, id, {}, m_sema.constBuiltinValues[idx], 0, 0,
                                        kRvsdgFlagPure);
             }
+        }
+
+        if (tk == TargetKind::GpuBarrier) {
+            const RvsdgNodeId bn = m_graph.addNode(region, RvsdgOp::GpuBarrier, kUnitType, sp, id, {m_state});
+            m_state = bn;
+            return bn;
+        }
+        if (tk == TargetKind::GpuMemoryBarrier) {
+            const RvsdgNodeId bn = m_graph.addNode(region, RvsdgOp::GpuMemoryBarrier, kUnitType, sp, id, {m_state});
+            m_state = bn;
+            return bn;
+        }
+        if (tk == TargetKind::GpuAtomic && c >= 1U) {
+            const NodeId targetArg = listItem(s, 0);
+            const NodeId targetExpr = m_ast.a[targetArg];
+            std::vector<uint32_t> innerFieldRev;
+            NodeId cur = targetExpr;
+            while (cur != kInvalidNode && m_ast.kinds[cur] == NodeKind::FieldExpr) {
+                const NodeId base = m_ast.a[cur];
+                const TypeId bt = m_sema.nodeTypes[base];
+                if (m_sema.types.kindOf(bt) != TypeKind::Struct) {
+                    break;
+                }
+                const auto& si = m_sema.types.structInfo(bt);
+                uint32_t fIdx = std::numeric_limits<uint32_t>::max();
+                for (uint32_t fi = 0; fi < si.fields.size(); ++fi) {
+                    if (si.fields[fi].name == m_ast.names[cur]) {
+                        fIdx = fi;
+                        break;
+                    }
+                }
+                if (fIdx == std::numeric_limits<uint32_t>::max()) {
+                    break;
+                }
+                innerFieldRev.push_back(fIdx);
+                cur = base;
+            }
+            std::reverse(innerFieldRev.begin(), innerFieldRev.end());
+
+            uint32_t fpStart = 0U;
+            uint32_t fpCount = 0U;
+            bool isIndexed = false;
+            std::vector<RvsdgNodeId> ins;
+            ins.push_back(kInvalidRvsdgNode);
+            if (cur != kInvalidNode && m_ast.kinds[cur] == NodeKind::IndexExpr) {
+                isIndexed = true;
+                RvsdgNodeId baseVal = tryLowerWorkgroupRef(region, m_ast.a[cur]);
+                if (baseVal == kInvalidRvsdgNode) {
+                    baseVal = lowerExpr(region, m_ast.a[cur]);
+                }
+                const RvsdgNodeId idxVal = lowerExpr(region, m_ast.b[cur]);
+                if (baseVal == kInvalidRvsdgNode || idxVal == kInvalidRvsdgNode) {
+                    return kInvalidRvsdgNode;
+                }
+                ins.push_back(baseVal);
+                ins.push_back(idxVal);
+                fpCount = static_cast<uint32_t>(innerFieldRev.size());
+                if (fpCount > 0U) {
+                    fpStart = m_graph.addFieldPath(innerFieldRev);
+                }
+            } else {
+                const RvsdgNodeId wgRef = tryLowerWorkgroupRef(region, targetExpr);
+                if (wgRef == kInvalidRvsdgNode) {
+                    return kInvalidRvsdgNode;
+                }
+                ins.push_back(wgRef);
+            }
+            for (uint32_t i = 1U; i < c; ++i) {
+                const RvsdgNodeId v = lowerExpr(region, m_ast.a[listItem(s, i)]);
+                if (v == kInvalidRvsdgNode) {
+                    return kInvalidRvsdgNode;
+                }
+                ins.push_back(v);
+            }
+            ins[0] = m_state;
+            const uint64_t imm =
+                static_cast<uint64_t>(m_sema.nodeTargets[id] & 0xFFU) | (isIndexed ? (1ULL << 8U) : 0ULL);
+            const RvsdgNodeId an =
+                m_graph.addNode(region, RvsdgOp::GpuAtomic, ty, sp, id, ins, imm, fpStart, fpCount, 0);
+            m_state = an;
+            return an;
         }
 
         std::vector<RvsdgNodeId> argVals;

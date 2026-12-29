@@ -2870,6 +2870,8 @@ pub fn register_module_decls(
                             push_size_bytes: 0u64,
                             return_type: types.TY_UNIT,
                             return_is_struct: false,
+                            uses_workgroup_or_sync: false,
+                            workgroup_locals: Vec.[u32].new(),
                             bindings: Vec.[sema_model.KernelParamBinding].new(),
                             outputs: Vec.[sema_model.ShaderOutputField].new(),
                         },
@@ -3368,6 +3370,7 @@ pub fn resolve_all_decls(
             var saw_explicit_bind = false
             var saw_implicit_bind = false
             var seen_binds = Vec.[u64].new()
+            var seen_builtins = Vec.[u32].new()
             var binds = Vec.[sema_model.KernelParamBinding].new()
             var pi: usize = 0usize
             for j in 0u32..lc {
@@ -3382,8 +3385,11 @@ pub fn resolve_all_decls(
                     diag.error(inout diags, "E_SEMA_KERNEL_PARAM", p_span, "'@compute' parameter must use default 'in' mode")
                 }
                 let attrs = parse_shader_slot_attrs(inout ck, pool, prog, pool.b[usize.from(item)], pool.c[usize.from(item)], sema_model.SHADER_STAGE_COMPUTE, false, true, inout strings, inout diags)
-                if attrs.has_location or attrs.has_builtin {
-                    diag.error(inout diags, "E_SEMA_SHADER_ATTR", p_span, "'@compute' parameter accepts only '@binding(set = S, binding = B)'")
+                if attrs.has_location {
+                    diag.error(inout diags, "E_SEMA_SHADER_ATTR", p_span, "'@compute' parameter does not accept '@location'")
+                }
+                if attrs.has_builtin and attrs.has_binding {
+                    diag.error(inout diags, "E_SEMA_SHADER_ATTR", p_span, "'@compute' parameter cannot combine '@builtin' and '@binding'")
                 }
                 if pt == types.TY_ERROR { continue }
                 let pk = types.kind_of(ck.out[0usize].types, pt)
@@ -3396,7 +3402,18 @@ pub fn resolve_all_decls(
                         is_gid_vec3 = true
                     }
                 }
-                if attrs.has_binding or is_desc_ty {
+                if attrs.has_builtin {
+                    if attrs.builtin_kind != sema_model.SHADER_BUILTIN_NONE {
+                        let bi_key = u32.from(attrs.builtin_kind)
+                        if vec_contains_u32(seen_builtins, bi_key) {
+                            diag.error(inout diags, "E_SEMA_SHADER_ATTR", p_span, "duplicate input '@builtin(...)' in '@compute' shader")
+                        } else {
+                            Vec.push(inout seen_builtins, bi_key)
+                        }
+                        validate_shader_builtin_type(ck.out[0usize].types, attrs.builtin_kind, pt, p_span, inout diags)
+                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_BUILTIN_INPUT, param_idx: p_idx_u32, binding_idx: 0u32, elem_type: pt, set_idx: 0u32, location: 0u32, builtin_kind: attrs.builtin_kind, interp_flags: 0u8 })
+                    }
+                } else if attrs.has_binding or is_desc_ty {
                     var set_i: u32 = 0u32
                     var bind_i: u32 = 0u32
                     if attrs.has_binding {
@@ -3436,14 +3453,15 @@ pub fn resolve_all_decls(
                         diag.error(inout diags, "E_SEMA_SHADER_TYPE", p_span, "'@binding' requires 'Uniform[T]', 'Sampler2D', 'Sampler2DArray' or 'view [T]'")
                     }
                 } else if is_gid_vec3 or (pt == types.TY_U32) {
-                    if !has_gid {
+                    if (!has_gid) and (!vec_contains_u32(seen_builtins, u32.from(sema_model.SHADER_BUILTIN_GLOBAL_INVOCATION_ID))) {
+                        Vec.push(inout seen_builtins, u32.from(sema_model.SHADER_BUILTIN_GLOBAL_INVOCATION_ID))
                         has_gid = true
                         gid_vec3 = is_gid_vec3
                         gid_pidx = p_idx_u32
                         let bk = if is_gid_vec3 { sema_model.KPARAM_GLOBAL_ID_VEC3 } else { sema_model.KPARAM_GLOBAL_ID_U32 }
                         Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: bk, param_idx: p_idx_u32, binding_idx: 0u32, elem_type: pt, set_idx: 0u32, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8 })
                     } else {
-                        diag.error(inout diags, "E_SEMA_KERNEL_SIGNATURE", p_span, "'@compute' function accepts at most one global id parameter")
+                        diag.error(inout diags, "E_SEMA_KERNEL_PARAM", p_span, "'@compute' function accepts at most one invocation ID parameter")
                     }
                 } else if pk == types.TK_STRUCT {
                     if !has_push {
@@ -3702,6 +3720,36 @@ fn parse_shader_slot_attrs(
                 } else {
                     diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(frag_depth)' is only valid on '@fragment' outputs")
                 }
+            } else if bname == "global_invocation_id" {
+                if (stage == sema_model.SHADER_STAGE_COMPUTE) and (!is_output) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_GLOBAL_INVOCATION_ID
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(global_invocation_id)' is only valid on '@compute' inputs")
+                }
+            } else if bname == "local_invocation_id" {
+                if (stage == sema_model.SHADER_STAGE_COMPUTE) and (!is_output) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_LOCAL_INVOCATION_ID
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(local_invocation_id)' is only valid on '@compute' inputs")
+                }
+            } else if bname == "workgroup_id" {
+                if (stage == sema_model.SHADER_STAGE_COMPUTE) and (!is_output) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_WORKGROUP_ID
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(workgroup_id)' is only valid on '@compute' inputs")
+                }
+            } else if bname == "num_workgroups" {
+                if (stage == sema_model.SHADER_STAGE_COMPUTE) and (!is_output) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_NUM_WORKGROUPS
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(num_workgroups)' is only valid on '@compute' inputs")
+                }
+            } else if bname == "local_invocation_index" {
+                if (stage == sema_model.SHADER_STAGE_COMPUTE) and (!is_output) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_LOCAL_INVOCATION_INDEX
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(local_invocation_index)' is only valid on '@compute' inputs")
+                }
             } else {
                 diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "unknown '@builtin' name")
             }
@@ -3841,6 +3889,20 @@ fn validate_shader_builtin_type(in tpool: types.TypePool, bi: u8, ty: u32, sp: s
     } else if bi == sema_model.SHADER_BUILTIN_FRAG_DEPTH {
         if cur != types.TY_F32 {
             diag.error(inout diags, "E_SEMA_SHADER_TYPE", sp, "'@builtin(frag_depth)' requires type 'f32'")
+        }
+    } else if (bi == sema_model.SHADER_BUILTIN_GLOBAL_INVOCATION_ID) or (bi == sema_model.SHADER_BUILTIN_LOCAL_INVOCATION_ID) or
+        (bi == sema_model.SHADER_BUILTIN_WORKGROUP_ID) or (bi == sema_model.SHADER_BUILTIN_NUM_WORKGROUPS) {
+        var ok = false
+        if types.kind_of(tpool, cur) == types.TK_SIMD_VEC {
+            let sv = tpool.simd_vecs[usize.from(types.payload_of(tpool, cur))]
+            ok = (sv.elem == types.TY_U32) and (sv.lanes == 3u32)
+        }
+        if !ok {
+            diag.error(inout diags, "E_SEMA_SHADER_TYPE", sp, "compute '@builtin(...)' vector requires type 'u32x3'")
+        }
+    } else if bi == sema_model.SHADER_BUILTIN_LOCAL_INVOCATION_INDEX {
+        if cur != types.TY_U32 {
+            diag.error(inout diags, "E_SEMA_SHADER_TYPE", sp, "'@builtin(local_invocation_index)' requires type 'u32'")
         }
     }
 }

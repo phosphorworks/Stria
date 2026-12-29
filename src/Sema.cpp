@@ -2255,6 +2255,7 @@ private:
         }
     }
     ShaderStage m_curShaderStage = ShaderStage::Compute;
+    std::vector<std::pair<Span, uint32_t>> m_dispatchCpuCalls;
     bool m_allowScopeHandleLambdaParam = false;
     std::unordered_set<NodeId> m_activeKernelPushDecls;
     uint32_t m_deferDepth = 0;
@@ -5504,6 +5505,7 @@ private:
         }
 
         std::unordered_set<uint64_t> seenBindings;
+        std::unordered_set<uint8_t> seenInBuiltIns;
         bool sawExplicitBinding = false;
         bool sawImplicitBinding = false;
         uint32_t paramIdx = 0;
@@ -5523,10 +5525,15 @@ private:
             }
             const ParsedShaderSlotAttrs attrs = parseShaderSlotAttrs(m_ast.b[item], m_ast.c[item], ShaderStage::Compute,
                                                                      /*isOutput=*/false, /*allowBinding=*/true);
-            if (attrs.hasLocation || attrs.hasBuiltIn) {
+            if (attrs.hasLocation) {
                 m_diags.error("E_SEMA_SHADER_ATTR", pSpan,
                               "'@compute' parameter '" + std::string(m_strings.view(p.name))
-                                  + "' accepts only '@binding(set = S, binding = B)'");
+                                  + "' does not accept '@location'");
+            }
+            if (attrs.hasBuiltIn && attrs.hasBinding) {
+                m_diags.error("E_SEMA_SHADER_ATTR", pSpan,
+                              "'@compute' parameter '" + std::string(m_strings.view(p.name))
+                                  + "' cannot combine '@builtin' and '@binding'");
             }
             const TypeId pt = p.type;
             if (pt != kErrorType) {
@@ -5535,7 +5542,22 @@ private:
                                                || pk == TypeKind::Sampler2D || pk == TypeKind::Sampler2DArray);
                 const bool isGidVec3 = (pk == TypeKind::SimdVec && m_out.types.simdVecInfo(pt).elem == kU32Type
                                         && m_out.types.simdVecInfo(pt).lanes == 3U);
-                if (attrs.hasBinding || isDescriptorType) {
+                if (attrs.hasBuiltIn) {
+                    if (attrs.builtIn != ShaderBuiltIn::None) {
+                        if (!seenInBuiltIns.insert(static_cast<uint8_t>(attrs.builtIn)).second) {
+                            m_diags.error("E_SEMA_SHADER_ATTR", pSpan,
+                                          "duplicate input '@builtin(" + attrs.builtInName
+                                              + ")' in '@compute' function '" + fnName + "'");
+                        }
+                        (void)validateBuiltInType(attrs.builtIn, pt, pSpan);
+                        KernelParamBinding b;
+                        b.kind = KernelParamBinding::Kind::BuiltInInput;
+                        b.paramIdx = paramIdx;
+                        b.elemType = pt;
+                        b.builtIn = attrs.builtIn;
+                        ki.bindings.push_back(b);
+                    }
+                } else if (attrs.hasBinding || isDescriptorType) {
                     if (attrs.hasBinding) {
                         sawExplicitBinding = true;
                     } else {
@@ -5609,11 +5631,13 @@ private:
                                       "'@binding' requires 'Uniform[T]', 'Sampler2D', 'Sampler2DArray' or 'view [T]'");
                     }
                 } else if (isGidVec3 || pt == kU32Type) {
-                    if (ki.hasGlobalId) {
+                    if (ki.hasGlobalId
+                        || seenInBuiltIns.contains(static_cast<uint8_t>(ShaderBuiltIn::GlobalInvocationId))) {
                         m_diags.error("E_SEMA_KERNEL_PARAM", pSpan,
                                       "'@compute' function '" + fnName
                                           + "' allows at most one invocation ID parameter");
                     } else {
+                        seenInBuiltIns.insert(static_cast<uint8_t>(ShaderBuiltIn::GlobalInvocationId));
                         ki.hasGlobalId = true;
                         ki.globalIdIsVec3 = isGidVec3;
                         ki.globalIdParamIdx = paramIdx;
@@ -5782,6 +5806,41 @@ private:
                         m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[attr],
                                       "'@builtin(frag_depth)' is only valid on '@fragment' outputs");
                     }
+                } else if (bname == "global_invocation_id") {
+                    if (stage == ShaderStage::Compute && !isOutput) {
+                        out.builtIn = ShaderBuiltIn::GlobalInvocationId;
+                    } else {
+                        m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[attr],
+                                      "'@builtin(global_invocation_id)' is only valid on '@compute' inputs");
+                    }
+                } else if (bname == "local_invocation_id") {
+                    if (stage == ShaderStage::Compute && !isOutput) {
+                        out.builtIn = ShaderBuiltIn::LocalInvocationId;
+                    } else {
+                        m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[attr],
+                                      "'@builtin(local_invocation_id)' is only valid on '@compute' inputs");
+                    }
+                } else if (bname == "workgroup_id") {
+                    if (stage == ShaderStage::Compute && !isOutput) {
+                        out.builtIn = ShaderBuiltIn::WorkgroupId;
+                    } else {
+                        m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[attr],
+                                      "'@builtin(workgroup_id)' is only valid on '@compute' inputs");
+                    }
+                } else if (bname == "num_workgroups") {
+                    if (stage == ShaderStage::Compute && !isOutput) {
+                        out.builtIn = ShaderBuiltIn::NumWorkgroups;
+                    } else {
+                        m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[attr],
+                                      "'@builtin(num_workgroups)' is only valid on '@compute' inputs");
+                    }
+                } else if (bname == "local_invocation_index") {
+                    if (stage == ShaderStage::Compute && !isOutput) {
+                        out.builtIn = ShaderBuiltIn::LocalInvocationIndex;
+                    } else {
+                        m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[attr],
+                                      "'@builtin(local_invocation_index)' is only valid on '@compute' inputs");
+                    }
                 } else {
                     m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr],
                                   "unknown '@builtin' name '" + std::string(bname) + "'");
@@ -5940,6 +5999,28 @@ private:
                 m_diags.error("E_SEMA_SHADER_TYPE", sp,
                               "'@builtin(frag_depth)' requires type 'f32', got '" + m_out.types.format(ty, m_strings)
                                   + "'");
+            }
+            return ok;
+        }
+        case ShaderBuiltIn::GlobalInvocationId:
+        case ShaderBuiltIn::LocalInvocationId:
+        case ShaderBuiltIn::WorkgroupId:
+        case ShaderBuiltIn::NumWorkgroups: {
+            const bool ok = m_out.types.isSimdVec(ty) && m_out.types.simdVecInfo(ty).elem == kU32Type
+                && m_out.types.simdVecInfo(ty).lanes == 3U;
+            if (!ok) {
+                m_diags.error("E_SEMA_SHADER_TYPE", sp,
+                              "compute '@builtin(...)' vector requires type 'u32x3', got '"
+                                  + m_out.types.format(ty, m_strings) + "'");
+            }
+            return ok;
+        }
+        case ShaderBuiltIn::LocalInvocationIndex: {
+            const bool ok = (ty == kU32Type);
+            if (!ok) {
+                m_diags.error("E_SEMA_SHADER_TYPE", sp,
+                              "'@builtin(local_invocation_index)' requires type 'u32', got '"
+                                  + m_out.types.format(ty, m_strings) + "'");
             }
             return ok;
         }
@@ -6638,9 +6719,11 @@ private:
                 return;
             case NodeKind::CallExpr: {
                 const TargetKind tk = m_out.nodeTargetKinds[n];
-                const bool stageOnlyCall = (tk == TargetKind::GpuDiscard || tk == TargetKind::SamplerSample
-                                            || tk == TargetKind::SamplerSampleLod || tk == TargetKind::SamplerSize
-                                            || tk == TargetKind::SamplerTexelFetch || tk == TargetKind::UniformGet);
+                const bool stageOnlyCall =
+                    (tk == TargetKind::GpuDiscard || tk == TargetKind::GpuBarrier || tk == TargetKind::GpuMemoryBarrier
+                     || tk == TargetKind::GpuAtomic || tk == TargetKind::SamplerSample
+                     || tk == TargetKind::SamplerSampleLod || tk == TargetKind::SamplerSize
+                     || tk == TargetKind::SamplerTexelFetch || tk == TargetKind::UniformGet);
                 if (!isKernelAllowedCallTarget(tk) || stageOnlyCall) {
                     m_diags.error("E_SEMA_KERNEL_UNSUPPORTED_CALL", m_ast.spans[n],
                                   "shader helper function '" + hname + "' forbids this call");
@@ -6820,6 +6903,13 @@ private:
             };
             dfs(dfs, ki.fnIdx);
         }
+        for (const auto& [callSpan, kIdx] : m_dispatchCpuCalls) {
+            if (kIdx < m_out.kernels.size() && m_out.kernels[kIdx].usesWorkgroupOrSync) {
+                m_diags.error("E_SEMA_GPU_STAGE", callSpan,
+                              "'Shader.dispatch_cpu' does not support '@compute' shaders using '@workgroup', barriers "
+                              "or GPU atomics");
+            }
+        }
     }
 
     TypeId checkDivOrRemOrCall(NodeId id, bool isRem, uint32_t argStart, uint32_t argCount, TypeId expected)
@@ -6885,6 +6975,53 @@ private:
         checkAssignable(ty, ft, m_ast.spans[fArg], std::string("'") + fnName + "' fallback");
         setNode(id, ty, isRem ? TargetKind::BuiltinRemOr : TargetKind::BuiltinDivOr, ty);
         return ty;
+    }
+
+    bool isWorkgroupVarTypeAllowed(TypeId ty, uint32_t depth = 0U) const
+    {
+        if (depth > 64U) {
+            return false;
+        }
+        if (ty == kErrorType || ty == kU32Type || ty == kI32Type || ty == kF32Type) {
+            return true;
+        }
+        const TypeKind k = m_out.types.kindOf(ty);
+        if (k == TypeKind::Distinct) {
+            return isWorkgroupVarTypeAllowed(m_out.types.distinctInfo(ty).underlying, depth + 1U);
+        }
+        if (k == TypeKind::SimdVec) {
+            const auto& sv = m_out.types.simdVecInfo(ty);
+            return (sv.elem == kU32Type || sv.elem == kI32Type || sv.elem == kF32Type)
+                && (sv.lanes == 2U || sv.lanes == 3U || sv.lanes == 4U);
+        }
+        if (k == TypeKind::Array) {
+            const auto& ai = m_out.types.arrayInfo(ty);
+            return ai.length > 0 && isWorkgroupVarTypeAllowed(ai.elem, depth + 1U);
+        }
+        if (k == TypeKind::Struct) {
+            const auto& si = m_out.types.structInfo(ty);
+            if (!si.isFlat || si.isLinear || si.isView || si.isOpaque || si.isCppOpaque || si.isUnion
+                || si.fields.empty()) {
+                return false;
+            }
+            for (const auto& f : si.fields) {
+                if (!isWorkgroupVarTypeAllowed(f.type, depth + 1U)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    void markCurrentKernelUsesWorkgroupOrSync()
+    {
+        if (m_inKernel && m_curFnIdx < m_out.fns.size()) {
+            const uint32_t kIdx = m_out.fns[m_curFnIdx].kernelIdx;
+            if (kIdx < m_out.kernels.size()) {
+                m_out.kernels[kIdx].usesWorkgroupOrSync = true;
+            }
+        }
     }
 
     bool isKernelLocalTypeAllowed(TypeId ty) const
@@ -6974,6 +7111,9 @@ private:
         case TargetKind::DistinctRaw:
         case TargetKind::GpuMath:
         case TargetKind::GpuDiscard:
+        case TargetKind::GpuBarrier:
+        case TargetKind::GpuMemoryBarrier:
+        case TargetKind::GpuAtomic:
         case TargetKind::SamplerSample:
         case TargetKind::SamplerSampleLod:
         case TargetKind::SamplerSize:
@@ -7044,16 +7184,18 @@ private:
         }
         for (const auto& b : ki.bindings) {
             if (b.kind == KernelParamBinding::Kind::UniformBuffer || b.kind == KernelParamBinding::Kind::Sampler2D
-                || b.kind == KernelParamBinding::Kind::Sampler2DArray) {
+                || b.kind == KernelParamBinding::Kind::Sampler2DArray
+                || b.kind == KernelParamBinding::Kind::BuiltInInput) {
                 m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[kArg],
-                              "'Shader.dispatch_cpu' does not support 'Uniform[T]', 'Sampler2D' or 'Sampler2DArray' "
-                              "parameters");
+                              "'Shader.dispatch_cpu' does not support '@builtin(...)', 'Uniform[T]', 'Sampler2D' or "
+                              "'Sampler2DArray' parameters");
                 for (uint32_t i = 2U; i < argCount; ++i) {
                     (void)checkExpr(m_ast.a[listItem(argStart, i)], kErrorType);
                 }
                 return kUnitType;
             }
         }
+        m_dispatchCpuCalls.emplace_back(m_ast.spans[kArg], kIdx);
         const auto fnParams = m_out.fns[fnIdx].params;
         std::vector<KernelParamBinding> expectedBinds;
         for (const auto& b : ki.bindings) {
@@ -7274,6 +7416,207 @@ private:
             }
             setNode(id, kNeverType, TargetKind::GpuDiscard, 0U);
             return kNeverType;
+        }
+
+        if (mname == "barrier") {
+            if (!m_inKernel || m_curShaderStage != ShaderStage::Compute) {
+                m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                              "'gpu.barrier' is only allowed inside '@compute' shaders");
+            }
+            if (c != 0U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'gpu.barrier' takes 0 arguments");
+                checkAllArgsFallback();
+            }
+            markCurrentKernelUsesWorkgroupOrSync();
+            setNode(id, kUnitType, TargetKind::GpuBarrier, 0U);
+            return kUnitType;
+        }
+
+        if (mname == "memory_barrier") {
+            if (!m_inKernel) {
+                m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                              "'gpu.memory_barrier' is only allowed inside shader functions");
+            }
+            if (c != 0U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'gpu.memory_barrier' takes 0 arguments");
+                checkAllArgsFallback();
+            }
+            markCurrentKernelUsesWorkgroupOrSync();
+            setNode(id, kUnitType, TargetKind::GpuMemoryBarrier, 0U);
+            return kUnitType;
+        }
+
+        auto matchGpuAtomicOp = [&](GpuAtomicOp& opOut) -> bool {
+            if (mname == "atomic_add") {
+                opOut = GpuAtomicOp::Add;
+                return true;
+            }
+            if (mname == "atomic_min") {
+                opOut = GpuAtomicOp::Min;
+                return true;
+            }
+            if (mname == "atomic_max") {
+                opOut = GpuAtomicOp::Max;
+                return true;
+            }
+            if (mname == "atomic_and") {
+                opOut = GpuAtomicOp::And;
+                return true;
+            }
+            if (mname == "atomic_or") {
+                opOut = GpuAtomicOp::Or;
+                return true;
+            }
+            if (mname == "atomic_xor") {
+                opOut = GpuAtomicOp::Xor;
+                return true;
+            }
+            if (mname == "atomic_exchange") {
+                opOut = GpuAtomicOp::Exchange;
+                return true;
+            }
+            if (mname == "atomic_compare_exchange") {
+                opOut = GpuAtomicOp::CompareExchange;
+                return true;
+            }
+            if (mname == "atomic_load") {
+                opOut = GpuAtomicOp::Load;
+                return true;
+            }
+            if (mname == "atomic_store") {
+                opOut = GpuAtomicOp::Store;
+                return true;
+            }
+            return false;
+        };
+
+        GpuAtomicOp atomicOp = GpuAtomicOp::Add;
+        if (matchGpuAtomicOp(atomicOp)) {
+            if (!m_inKernel) {
+                m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                              "'gpu." + std::string(mname) + "' is only allowed inside shader functions");
+            }
+            const uint32_t needArgs = (atomicOp == GpuAtomicOp::Load) ? 1U
+                : (atomicOp == GpuAtomicOp::CompareExchange)          ? 3U
+                                                                      : 2U;
+            if (c != needArgs) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'gpu." + std::string(mname) + "' takes " + std::to_string(needArgs) + " argument"
+                                  + (needArgs == 1U ? "" : "s"));
+                checkAllArgsFallback();
+                return (atomicOp == GpuAtomicOp::Store) ? kUnitType : kErrorType;
+            }
+            const bool isMutating = (atomicOp != GpuAtomicOp::Load);
+            const NodeId arg0 = listItem(s, 0);
+            const bool arg0Inout = (m_ast.flags[arg0] & kFlagInout) != 0;
+            if (isMutating && !arg0Inout) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[arg0],
+                              "'gpu." + std::string(mname) + "' target argument must be passed as 'inout'");
+            } else if (!isMutating && arg0Inout) {
+                m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[arg0],
+                              "'gpu.atomic_load' target argument must not be marked 'inout'");
+            }
+            const NodeId targetExpr = m_ast.a[arg0];
+            const TypeId targetTy = checkExpr(targetExpr, kErrorType);
+            bool diverged = (targetTy == kNeverType);
+
+            // Validate target storage class (SSBO element or @workgroup variable/element).
+            // Reject SIMD vector lane projections (.x/.y/.z/.w) and SIMD vector indexing.
+            auto unwrapStructFields = [&](NodeId start, bool& fieldsOk) -> NodeId {
+                NodeId cur = start;
+                while (cur != kInvalidNode && m_ast.kinds[cur] == NodeKind::FieldExpr) {
+                    if (cur < m_out.nodeTargetKinds.size() && m_out.nodeTargetKinds[cur] == TargetKind::SimdLane) {
+                        fieldsOk = false;
+                        return kInvalidNode;
+                    }
+                    const NodeId base = m_ast.a[cur];
+                    if (base == kInvalidNode || base >= m_out.nodeTypes.size()
+                        || m_out.types.kindOf(m_out.nodeTypes[base]) != TypeKind::Struct) {
+                        fieldsOk = false;
+                        return kInvalidNode;
+                    }
+                    cur = base;
+                }
+                return cur;
+            };
+            bool outerFieldsOk = true;
+            const NodeId placeCur = unwrapStructFields(targetExpr, outerFieldsOk);
+            bool targetPlaceOk = false;
+            if (outerFieldsOk && placeCur != kInvalidNode && m_ast.kinds[placeCur] == NodeKind::IndexExpr) {
+                const NodeId idxBase = m_ast.a[placeCur];
+                TypeId idxBaseTy = (idxBase != kInvalidNode && idxBase < m_out.nodeTypes.size())
+                    ? m_out.nodeTypes[idxBase]
+                    : kErrorType;
+                while (idxBaseTy != kErrorType && m_out.types.kindOf(idxBaseTy) == TypeKind::Distinct) {
+                    idxBaseTy = m_out.types.distinctInfo(idxBaseTy).underlying;
+                }
+                const TypeKind idxBaseKind = m_out.types.kindOf(idxBaseTy);
+                if (idxBaseKind == TypeKind::ViewSlice || idxBaseKind == TypeKind::Array) {
+                    bool baseFieldsOk = true;
+                    const NodeId baseCur = unwrapStructFields(idxBase, baseFieldsOk);
+                    if (baseFieldsOk && baseCur != kInvalidNode && m_ast.kinds[baseCur] == NodeKind::IdentExpr
+                        && baseCur < m_out.nodeTargetKinds.size()
+                        && m_out.nodeTargetKinds[baseCur] == TargetKind::Local) {
+                        const uint32_t rootLid = m_out.nodeTargets[baseCur];
+                        if (rootLid < m_out.locals.size()) {
+                            const TypeId rootTy = m_out.locals[rootLid].type;
+                            if (idxBaseKind == TypeKind::ViewSlice
+                                && m_out.types.kindOf(rootTy) == TypeKind::ViewSlice) {
+                                targetPlaceOk = true;
+                                if (isMutating && !m_out.types.viewSliceInfo(rootTy).isMut) {
+                                    m_diags.error(
+                                        "E_SEMA_IMMUTABLE_ASSIGN", m_ast.spans[arg0],
+                                        "cannot perform mutating GPU atomic on immutable 'view' storage buffer");
+                                }
+                            } else if (idxBaseKind == TypeKind::Array && m_out.locals[rootLid].isWorkgroup) {
+                                targetPlaceOk = true;
+                            }
+                        }
+                    }
+                }
+            } else if (outerFieldsOk && placeCur != kInvalidNode && m_ast.kinds[placeCur] == NodeKind::IdentExpr
+                       && placeCur < m_out.nodeTargetKinds.size()
+                       && m_out.nodeTargetKinds[placeCur] == TargetKind::Local) {
+                const uint32_t rootLid = m_out.nodeTargets[placeCur];
+                if (rootLid < m_out.locals.size() && m_out.locals[rootLid].isWorkgroup) {
+                    targetPlaceOk = true;
+                }
+            }
+            if (!targetPlaceOk && targetTy != kErrorType && targetTy != kNeverType) {
+                m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[arg0],
+                              "'gpu." + std::string(mname)
+                                  + "' target must be a storage buffer element or '@workgroup' variable");
+            }
+
+            TypeId baseTargetTy = targetTy;
+            while (baseTargetTy != kErrorType && m_out.types.kindOf(baseTargetTy) == TypeKind::Distinct) {
+                baseTargetTy = m_out.types.distinctInfo(baseTargetTy).underlying;
+            }
+            if (targetTy != kErrorType && targetTy != kNeverType && baseTargetTy != kI32Type
+                && baseTargetTy != kU32Type) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg0],
+                              "'gpu." + std::string(mname) + "' requires an 'i32' or 'u32' target, got '"
+                                  + m_out.types.format(targetTy, m_strings) + "'");
+            }
+
+            for (uint32_t ai = 1U; ai < c; ++ai) {
+                const NodeId valArg = listItem(s, ai);
+                if ((m_ast.flags[valArg] & kFlagInout) != 0) {
+                    m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[valArg],
+                                  "'gpu." + std::string(mname) + "' value argument must not be marked 'inout'");
+                }
+                const TypeId vt = checkExpr(m_ast.a[valArg], targetTy);
+                if (vt == kNeverType) {
+                    diverged = true;
+                } else if (targetTy != kErrorType && targetTy != kNeverType) {
+                    checkAssignable(targetTy, vt, m_ast.spans[valArg], "'gpu." + std::string(mname) + "' operand");
+                }
+            }
+
+            markCurrentKernelUsesWorkgroupOrSync();
+            const TypeId retTy = diverged ? kNeverType : ((atomicOp == GpuAtomicOp::Store) ? kUnitType : targetTy);
+            setNode(id, retTy, TargetKind::GpuAtomic, static_cast<uint32_t>(atomicOp));
+            return retTy;
         }
 
         if (mname == "dpdx" || mname == "dpdy" || mname == "fwidth") {
@@ -14925,7 +15268,65 @@ private:
             const SymId name = m_ast.names[st];
             const NodeId tyNode = m_ast.a[st];
             const NodeId init = m_ast.b[st];
+            const uint32_t attrStart = m_ast.c[st];
+            const uint32_t attrCount = m_ast.d[st];
+            bool isWorkgroupVar = false;
+            for (uint32_t ai = 0; ai < attrCount; ++ai) {
+                const NodeId attr = listItem(attrStart, ai);
+                if (attr == kInvalidNode || m_ast.kinds[attr] != NodeKind::Attr) {
+                    continue;
+                }
+                const std::string_view aname = m_strings.view(m_ast.names[attr]);
+                if (aname == "workgroup") {
+                    if (isWorkgroupVar) {
+                        m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr], "duplicate '@workgroup' attribute");
+                    }
+                    if (m_ast.b[attr] != 0U) {
+                        m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr], "'@workgroup' takes no arguments");
+                    }
+                    isWorkgroupVar = true;
+                } else {
+                    m_diags.error("E_SEMA_UNKNOWN_ATTR", m_ast.spans[attr],
+                                  "unsupported statement attribute '@" + std::string(aname) + "'");
+                }
+            }
             const TypeId annot = (tyNode != kInvalidNode) ? resolveType(tyNode) : kErrorType;
+            if (isWorkgroupVar) {
+                if (!m_inKernel || m_curShaderStage != ShaderStage::Compute) {
+                    m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[st],
+                                  "'@workgroup' variables are only allowed inside '@compute' shaders");
+                }
+                if (tyNode == kInvalidNode) {
+                    m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[st],
+                                  "'@workgroup' variable requires an explicit type annotation");
+                } else if (annot != kErrorType && !isWorkgroupVarTypeAllowed(annot)) {
+                    m_diags.error("E_SEMA_KERNEL_ILLEGAL_TYPE", m_ast.spans[tyNode],
+                                  "invalid '@workgroup' variable type '" + m_out.types.format(annot, m_strings)
+                                      + "': requires f32, i32, u32, GPU vector, fixed-size array or @flat struct");
+                }
+                if (init != kInvalidNode) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[init],
+                                  "'@workgroup' variables cannot have an initializer");
+                    (void)checkExpr(init, annot);
+                }
+                const uint32_t lid = addLocal(name, annot, m_ast.spans[st], true, false, false);
+                m_out.locals[lid].isWorkgroup = true;
+                if (m_inKernel && m_curShaderStage == ShaderStage::Compute && m_curFnIdx < m_out.fns.size()) {
+                    const uint32_t kIdx = m_out.fns[m_curFnIdx].kernelIdx;
+                    if (kIdx < m_out.kernels.size()) {
+                        m_out.kernels[kIdx].usesWorkgroupOrSync = true;
+                        m_out.kernels[kIdx].workgroupLocals.push_back(lid);
+                    }
+                }
+                setNode(st, annot, TargetKind::Local, lid);
+                return kUnitType;
+            }
+            if (init == kInvalidNode) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[st], "'var' declaration requires an initializer");
+                const uint32_t lid = addLocal(name, annot, m_ast.spans[st], true, false, false);
+                setNode(st, annot, TargetKind::Local, lid);
+                return kUnitType;
+            }
             if (!m_inKernel && annot != kErrorType && containsShaderOnlyHandle(annot)) {
                 m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[tyNode],
                               "shader handle or Uniform type '" + m_out.types.format(annot, m_strings)

@@ -101,10 +101,11 @@ Other C++ classes box behind opaque `void*` handles with non-owning `view` types
 maps to `view [u8]`. C++ methods default to `inout` and `@thread_confined`. Exceptions map to fixed-size `Plain`
 `CppError`.
 
-`@compute` shaders are barrier-free in v0 and emit Vulkan 1.2 SPIR-V 1.5. `@compute(fp = .exact)` emits
-`NoContraction`, `SignedZeroInfNanPreserve 32`, `RoundingModeRTE 32` and `DenormFlushToZero 32`.
-`Shader.dispatch_cpu` executes storage-and-push compute shaders deterministically on one thread. GPU buffer and
-push types must satisfy `ZeroValid` and forbid `bool`, `usize` and closed Stria enums.
+`@compute` shaders emit Vulkan 1.2 SPIR-V 1.5 with compute builtins, `@workgroup` shared memory, `gpu.barrier()`,
+`gpu.memory_barrier()` and `i32`/`u32` storage or workgroup atomics. `@compute(fp = .exact)` emits `NoContraction`,
+`SignedZeroInfNanPreserve 32`, `RoundingModeRTE 32` and `DenormFlushToZero 32`. `Shader.dispatch_cpu` executes
+storage-and-push compute shaders deterministically on one thread. GPU buffer and push types must satisfy `ZeroValid`
+and forbid `bool`, `usize` and closed Stria enums.
 
 ## Compiler pipeline
 

@@ -447,7 +447,7 @@ fn main() -> i32 needs Alloc {
             "kernel_dup_gid.stria",
             "module neg_kgid\n@compute(wg = (4, 1, 1), fp = .exact)\nfn k(gid1: u32, gid2: u32, dst: view mut [u32]) "
             "{\n    dst[gid1] = gid2\n}\n",
-            "E_SEMA_KERNEL_SIGNATURE",
+            "E_SEMA_KERNEL_PARAM",
         },
         {
             "kernel_bad_fp.stria",

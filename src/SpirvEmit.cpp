@@ -117,6 +117,20 @@ inline constexpr uint16_t kOpNot = 200U;
 inline constexpr uint16_t kOpDPdx = 207U;
 inline constexpr uint16_t kOpDPdy = 208U;
 inline constexpr uint16_t kOpFwidth = 209U;
+inline constexpr uint16_t kOpControlBarrier = 224U;
+inline constexpr uint16_t kOpMemoryBarrier = 225U;
+inline constexpr uint16_t kOpAtomicLoad = 227U;
+inline constexpr uint16_t kOpAtomicStore = 228U;
+inline constexpr uint16_t kOpAtomicExchange = 229U;
+inline constexpr uint16_t kOpAtomicCompareExchange = 230U;
+inline constexpr uint16_t kOpAtomicIAdd = 234U;
+inline constexpr uint16_t kOpAtomicSMin = 236U;
+inline constexpr uint16_t kOpAtomicUMin = 237U;
+inline constexpr uint16_t kOpAtomicSMax = 238U;
+inline constexpr uint16_t kOpAtomicUMax = 239U;
+inline constexpr uint16_t kOpAtomicAnd = 240U;
+inline constexpr uint16_t kOpAtomicOr = 241U;
+inline constexpr uint16_t kOpAtomicXor = 242U;
 inline constexpr uint16_t kOpPhi = 245U;
 inline constexpr uint16_t kOpLoopMerge = 246U;
 inline constexpr uint16_t kOpSelectionMerge = 247U;
@@ -152,6 +166,7 @@ inline constexpr uint32_t kStorageUniformConstant = 0U;
 inline constexpr uint32_t kStorageInput = 1U;
 inline constexpr uint32_t kStorageUniform = 2U;
 inline constexpr uint32_t kStorageOutput = 3U;
+inline constexpr uint32_t kStorageWorkgroup = 4U;
 inline constexpr uint32_t kStorageFunction = 7U;
 inline constexpr uint32_t kStoragePushConstant = 9U;
 inline constexpr uint32_t kStorageBuffer = 12U;
@@ -174,9 +189,23 @@ inline constexpr uint32_t kBuiltInPosition = 0U;
 inline constexpr uint32_t kBuiltInFragCoord = 15U;
 inline constexpr uint32_t kBuiltInFrontFacing = 17U;
 inline constexpr uint32_t kBuiltInFragDepth = 22U;
+inline constexpr uint32_t kBuiltInNumWorkgroups = 24U;
+inline constexpr uint32_t kBuiltInWorkgroupId = 26U;
+inline constexpr uint32_t kBuiltInLocalInvocationId = 27U;
 inline constexpr uint32_t kBuiltInGlobalInvocationId = 28U;
+inline constexpr uint32_t kBuiltInLocalInvocationIndex = 29U;
 inline constexpr uint32_t kBuiltInVertexIndex = 42U;
 inline constexpr uint32_t kBuiltInInstanceIndex = 43U;
+
+inline constexpr uint32_t kScopeDevice = 1U;
+inline constexpr uint32_t kScopeWorkgroup = 2U;
+
+inline constexpr uint32_t kMemSemAcquire = 0x00000002U;
+inline constexpr uint32_t kMemSemRelease = 0x00000004U;
+inline constexpr uint32_t kMemSemAcquireRelease = 0x00000008U;
+inline constexpr uint32_t kMemSemUniformMemory = 0x00000040U;
+inline constexpr uint32_t kMemSemWorkgroupMemory = 0x00000100U;
+inline constexpr uint32_t kMemSemImageMemory = 0x00000800U;
 
 inline constexpr uint32_t kDim2D = 1U;
 inline constexpr uint32_t kImageOperandsLod = 2U;
@@ -433,6 +462,25 @@ public:
                 entryInterface.push_back(varId);
                 m_outputVars.push_back(StageVarBinding{varId, outSpvTy, out.type});
             }
+        }
+
+        // Declare workgroup-shared variables (listed in OpEntryPoint for SPIR-V 1.5).
+        for (uint32_t wgLid : m_ki.workgroupLocals) {
+            if (wgLid >= m_sema.locals.size() || m_localVarSpvId.contains(wgLid)) {
+                continue;
+            }
+            const TypeId wgTy = m_sema.locals[wgLid].type;
+            const uint32_t valSpvTy = getValueType(wgTy);
+            if (!m_error.empty()) {
+                res.error = m_error;
+                return res;
+            }
+            const uint32_t ptrWg = getPointerType(kStorageWorkgroup, valSpvTy);
+            const uint32_t varId = nextId();
+            emitInst(m_secTypes, kOpVariable, {ptrWg, varId, kStorageWorkgroup});
+            entryInterface.push_back(varId);
+            m_localVarSpvId[wgLid] = varId;
+            m_localVarType[wgLid] = wgTy;
         }
 
         // 6. Entry point and execution modes.
@@ -791,7 +839,10 @@ private:
     {
         return op == kOpLoad || op == kOpPhi || op == kOpFunctionCall || op == kOpImageSampleImplicitLod
             || op == kOpImageSampleExplicitLod || op == kOpImageFetch || op == kOpImage || op == kOpImageQuerySizeLod
-            || op == kOpDPdx || op == kOpDPdy || op == kOpFwidth || isSpvPureCseOp(op);
+            || op == kOpDPdx || op == kOpDPdy || op == kOpFwidth || op == kOpAtomicLoad || op == kOpAtomicExchange
+            || op == kOpAtomicCompareExchange || op == kOpAtomicIAdd || op == kOpAtomicSMin || op == kOpAtomicUMin
+            || op == kOpAtomicSMax || op == kOpAtomicUMax || op == kOpAtomicAnd || op == kOpAtomicOr
+            || op == kOpAtomicXor || isSpvPureCseOp(op);
     }
 
     static bool spvOperandIsId(uint16_t op, uint32_t opIdx)
@@ -806,13 +857,17 @@ private:
         case kOpReturnValue:
             return opIdx == 0U;
         case kOpBranchConditional:
+        case kOpControlBarrier:
             return opIdx <= 2U;
         case kOpSelectionMerge:
             return opIdx == 0U;
         case kOpLoopMerge:
+        case kOpMemoryBarrier:
             return opIdx <= 1U;
         case kOpStore:
             return opIdx <= 1U;
+        case kOpAtomicStore:
+            return opIdx <= 3U;
         case kOpLoad:
         case kOpImage:
             return opIdx == 2U;
@@ -1445,6 +1500,16 @@ private:
             return kBuiltInFrontFacing;
         case ShaderBuiltIn::FragDepth:
             return kBuiltInFragDepth;
+        case ShaderBuiltIn::GlobalInvocationId:
+            return kBuiltInGlobalInvocationId;
+        case ShaderBuiltIn::LocalInvocationId:
+            return kBuiltInLocalInvocationId;
+        case ShaderBuiltIn::WorkgroupId:
+            return kBuiltInWorkgroupId;
+        case ShaderBuiltIn::NumWorkgroups:
+            return kBuiltInNumWorkgroups;
+        case ShaderBuiltIn::LocalInvocationIndex:
+            return kBuiltInLocalInvocationIndex;
         case ShaderBuiltIn::None:
             return 0U;
         }
@@ -1912,6 +1977,14 @@ private:
         }
     }
 
+    uint32_t localStorageClass(uint32_t localId) const
+    {
+        if (localId < m_sema.locals.size() && m_sema.locals[localId].isWorkgroup) {
+            return kStorageWorkgroup;
+        }
+        return kStorageFunction;
+    }
+
     uint32_t ensureLocalVar(uint32_t localId, TypeId ty)
     {
         if (const auto it = m_localVarSpvId.find(localId); it != m_localVarSpvId.end()) {
@@ -1966,6 +2039,7 @@ private:
         switch (op) {
         case RvsdgOp::StateToken:
         case RvsdgOp::RegionArg:
+        case RvsdgOp::WorkgroupRef:
             return;
         case RvsdgOp::LocalAlloc:
             (void)ensureLocalVar(m_graph.nodeAux[n], ty);
@@ -1990,7 +2064,7 @@ private:
                 emitInst(m_fnBody, kOpStore, {varId, rhsId});
             } else {
                 const uint32_t fieldSpvTy = getValueType(ty);
-                const uint32_t ptrTy = getPointerType(kStorageFunction, fieldSpvTy);
+                const uint32_t ptrTy = getPointerType(localStorageClass(lid), fieldSpvTy);
                 std::vector<uint32_t> chainOps = {ptrTy, 0U, varId};
                 const uint32_t ptrId = nextId();
                 chainOps[1] = ptrId;
@@ -2071,6 +2145,49 @@ private:
             TypeId baseTy = m_graph.nodeTypes[baseNode];
             while (m_sema.types.kindOf(baseTy) == TypeKind::Distinct) {
                 baseTy = m_sema.types.distinctInfo(baseTy).underlying;
+            }
+            if (m_graph.nodeOps[baseNode] == RvsdgOp::WorkgroupRef && m_sema.types.kindOf(baseTy) == TypeKind::Array) {
+                const auto& ai = m_sema.types.arrayInfo(baseTy);
+                const uint32_t lid = m_graph.nodeAux[baseNode];
+                const uint32_t outerStart = static_cast<uint32_t>(m_graph.nodeImmU64[baseNode]);
+                const uint32_t outerCount = m_graph.nodeAux2[baseNode];
+                const TypeId varTy = m_localVarType.contains(lid) ? m_localVarType[lid] : m_sema.locals[lid].type;
+                const uint32_t varId = ensureLocalVar(lid, varTy);
+                const uint32_t elemSpvTy = getValueType(ai.elem);
+
+                const uint32_t boolTy = getBoolType();
+                const uint32_t inbId = nextId();
+                emitInst(m_fnBody, kOpULessThan, {boolTy, inbId, idxId, getConstU32(static_cast<uint32_t>(ai.length))});
+
+                const uint32_t thenLbl = nextId();
+                const uint32_t elseLbl = nextId();
+                const uint32_t mergeLbl = nextId();
+                emitInst(m_fnBody, kOpSelectionMerge, {mergeLbl, 0U});
+                emitInst(m_fnBody, kOpBranchConditional, {inbId, thenLbl, elseLbl});
+
+                emitInst(m_fnBody, kOpLabel, {thenLbl});
+                const uint32_t ptrElem = getPointerType(kStorageWorkgroup, elemSpvTy);
+                const uint32_t ptrId = nextId();
+                std::vector<uint32_t> chainOps = {ptrElem, ptrId, varId};
+                for (uint32_t fi = 0; fi < outerCount; ++fi) {
+                    chainOps.push_back(getConstU32(m_graph.fieldPathPool[outerStart + fi]));
+                }
+                chainOps.push_back(idxId);
+                emitInst(m_fnBody, kOpAccessChain, chainOps);
+                const uint32_t loadedId = nextId();
+                emitInst(m_fnBody, kOpLoad, {elemSpvTy, loadedId, ptrId});
+                emitInst(m_fnBody, kOpBranch, {mergeLbl});
+
+                emitInst(m_fnBody, kOpLabel, {elseLbl});
+                const uint32_t nullId = getConstNull(elemSpvTy);
+                emitInst(m_fnBody, kOpBranch, {mergeLbl});
+
+                emitInst(m_fnBody, kOpLabel, {mergeLbl});
+                const uint32_t phiId = nextId();
+                emitInst(m_fnBody, kOpPhi, {elemSpvTy, phiId, loadedId, thenLbl, nullId, elseLbl});
+                m_curLabel = mergeLbl;
+                m_nodeSpvId[n] = phiId;
+                return;
             }
             if (m_sema.types.kindOf(baseTy) == TypeKind::Array) {
                 const auto& ai = m_sema.types.arrayInfo(baseTy);
@@ -2156,6 +2273,43 @@ private:
             TypeId baseTy = m_graph.nodeTypes[baseNode];
             while (m_sema.types.kindOf(baseTy) == TypeKind::Distinct) {
                 baseTy = m_sema.types.distinctInfo(baseTy).underlying;
+            }
+            if (m_graph.nodeOps[baseNode] == RvsdgOp::WorkgroupRef && m_sema.types.kindOf(baseTy) == TypeKind::Array) {
+                const auto& ai = m_sema.types.arrayInfo(baseTy);
+                const uint32_t lid = m_graph.nodeAux[baseNode];
+                const uint32_t outerStart = static_cast<uint32_t>(m_graph.nodeImmU64[baseNode]);
+                const uint32_t outerCount = m_graph.nodeAux2[baseNode];
+                const TypeId varTy = m_localVarType.contains(lid) ? m_localVarType[lid] : m_sema.locals[lid].type;
+                const uint32_t varId = ensureLocalVar(lid, varTy);
+
+                const uint32_t boolTy = getBoolType();
+                const uint32_t inbId = nextId();
+                emitInst(m_fnBody, kOpULessThan, {boolTy, inbId, idxId, getConstU32(static_cast<uint32_t>(ai.length))});
+
+                const uint32_t thenLbl = nextId();
+                const uint32_t mergeLbl = nextId();
+                emitInst(m_fnBody, kOpSelectionMerge, {mergeLbl, 0U});
+                emitInst(m_fnBody, kOpBranchConditional, {inbId, thenLbl, mergeLbl});
+
+                emitInst(m_fnBody, kOpLabel, {thenLbl});
+                const uint32_t storeSpvTy = getValueType(ty);
+                const uint32_t ptrTy = getPointerType(kStorageWorkgroup, storeSpvTy);
+                const uint32_t ptrId = nextId();
+                std::vector<uint32_t> chainOps = {ptrTy, ptrId, varId};
+                for (uint32_t fi = 0; fi < outerCount; ++fi) {
+                    chainOps.push_back(getConstU32(m_graph.fieldPathPool[outerStart + fi]));
+                }
+                chainOps.push_back(idxId);
+                for (uint32_t i = 0; i < fpCount; ++i) {
+                    chainOps.push_back(getConstU32(m_graph.fieldPathPool[fpStart + i]));
+                }
+                emitInst(m_fnBody, kOpAccessChain, chainOps);
+                emitInst(m_fnBody, kOpStore, {ptrId, valId});
+                emitInst(m_fnBody, kOpBranch, {mergeLbl});
+
+                emitInst(m_fnBody, kOpLabel, {mergeLbl});
+                m_curLabel = mergeLbl;
+                return;
             }
             if (m_sema.types.kindOf(baseTy) == TypeKind::Array) {
                 const auto& ai = m_sema.types.arrayInfo(baseTy);
@@ -2243,6 +2397,61 @@ private:
                         emitInst(m_fnBody, kOpLabel, {mergeLbl});
                         m_curLabel = mergeLbl;
                         return;
+                    }
+                    if (outerBase != kInvalidRvsdgNode && m_graph.nodeOps[outerBase] == RvsdgOp::WorkgroupRef) {
+                        TypeId outerArrTy = m_graph.nodeTypes[outerBase];
+                        while (m_sema.types.kindOf(outerArrTy) == TypeKind::Distinct) {
+                            outerArrTy = m_sema.types.distinctInfo(outerArrTy).underlying;
+                        }
+                        if (m_sema.types.kindOf(outerArrTy) == TypeKind::Array) {
+                            const auto& outerAi = m_sema.types.arrayInfo(outerArrTy);
+                            const uint32_t outerLid = m_graph.nodeAux[outerBase];
+                            const uint32_t outerWgStart = static_cast<uint32_t>(m_graph.nodeImmU64[outerBase]);
+                            const uint32_t outerWgCount = m_graph.nodeAux2[outerBase];
+                            const TypeId outerVarTy = m_localVarType.contains(outerLid) ? m_localVarType[outerLid]
+                                                                                        : m_sema.locals[outerLid].type;
+                            const uint32_t varId = ensureLocalVar(outerLid, outerVarTy);
+
+                            const uint32_t outerIdxId = ensureU32Index(outerIdxNode);
+                            const uint32_t boolTy = getBoolType();
+                            const uint32_t outerLenC = getConstU32(static_cast<uint32_t>(outerAi.length));
+                            const uint32_t inbOuter = nextId();
+                            emitInst(m_fnBody, kOpULessThan, {boolTy, inbOuter, outerIdxId, outerLenC});
+                            const uint32_t innerLenC = getConstU32(static_cast<uint32_t>(ai.length));
+                            const uint32_t inbInner = nextId();
+                            emitInst(m_fnBody, kOpULessThan, {boolTy, inbInner, idxId, innerLenC});
+                            const uint32_t inbId = nextId();
+                            emitInst(m_fnBody, kOpLogicalAnd, {boolTy, inbId, inbOuter, inbInner});
+
+                            const uint32_t thenLbl = nextId();
+                            const uint32_t mergeLbl = nextId();
+                            emitInst(m_fnBody, kOpSelectionMerge, {mergeLbl, 0U});
+                            emitInst(m_fnBody, kOpBranchConditional, {inbId, thenLbl, mergeLbl});
+
+                            emitInst(m_fnBody, kOpLabel, {thenLbl});
+                            const uint32_t storeSpvTy = getValueType(ty);
+                            const uint32_t ptrTy = getPointerType(kStorageWorkgroup, storeSpvTy);
+                            const uint32_t ptrId = nextId();
+                            std::vector<uint32_t> chainOps = {ptrTy, ptrId, varId};
+                            for (uint32_t fi = 0; fi < outerWgCount; ++fi) {
+                                chainOps.push_back(getConstU32(m_graph.fieldPathPool[outerWgStart + fi]));
+                            }
+                            chainOps.push_back(outerIdxId);
+                            for (uint32_t fi : outerFieldsRev) {
+                                chainOps.push_back(getConstU32(fi));
+                            }
+                            chainOps.push_back(idxId);
+                            for (uint32_t i = 0; i < fpCount; ++i) {
+                                chainOps.push_back(getConstU32(m_graph.fieldPathPool[fpStart + i]));
+                            }
+                            emitInst(m_fnBody, kOpAccessChain, chainOps);
+                            emitInst(m_fnBody, kOpStore, {ptrId, valId});
+                            emitInst(m_fnBody, kOpBranch, {mergeLbl});
+
+                            emitInst(m_fnBody, kOpLabel, {mergeLbl});
+                            m_curLabel = mergeLbl;
+                            return;
+                        }
                     }
                 }
             }
@@ -3029,6 +3238,192 @@ private:
             emitInst(m_fnBody, kOpKill, {});
             m_blockTerminated = true;
             return;
+        case RvsdgOp::GpuBarrier: {
+            const uint32_t wgScope = getConstU32(kScopeWorkgroup);
+            const uint32_t sem = getConstU32(kMemSemAcquireRelease | kMemSemWorkgroupMemory);
+            emitInst(m_fnBody, kOpControlBarrier, {wgScope, wgScope, sem});
+            return;
+        }
+        case RvsdgOp::GpuMemoryBarrier: {
+            const uint32_t devScope = getConstU32(kScopeDevice);
+            const uint32_t semMask = (m_ki.stage == ShaderStage::Compute)
+                ? (kMemSemAcquireRelease | kMemSemUniformMemory | kMemSemWorkgroupMemory | kMemSemImageMemory)
+                : (kMemSemAcquireRelease | kMemSemUniformMemory | kMemSemImageMemory);
+            const uint32_t sem = getConstU32(semMask);
+            emitInst(m_fnBody, kOpMemoryBarrier, {devScope, sem});
+            return;
+        }
+        case RvsdgOp::GpuAtomic: {
+            const auto aop = static_cast<GpuAtomicOp>(m_graph.nodeImmU64[n] & 0xFFULL);
+            const bool isIndexed = ((m_graph.nodeImmU64[n] >> 8U) & 1ULL) != 0ULL;
+            const uint32_t fpStart = m_graph.nodeAux[n];
+            const uint32_t fpCount = m_graph.nodeAux2[n];
+            const RvsdgNodeId baseNode = m_graph.inputPool[is + 1U];
+            const uint32_t valStart = isIndexed ? 3U : 2U;
+
+            SsboBinding sb;
+            const bool isSsbo = findSsbo(baseNode, sb);
+            const bool isWg = (!isSsbo && m_graph.nodeOps[baseNode] == RvsdgOp::WorkgroupRef);
+            if (!isSsbo && !isWg) {
+                fail("GPU atomic operation requires a storage buffer or '@workgroup' target");
+                return;
+            }
+            const uint32_t storageClass = isSsbo ? kStorageBuffer : kStorageWorkgroup;
+            const uint32_t scopeId = getConstU32(isSsbo ? kScopeDevice : kScopeWorkgroup);
+            const uint32_t memBit = isSsbo ? kMemSemUniformMemory : kMemSemWorkgroupMemory;
+
+            TypeId elemTy = (aop == GpuAtomicOp::Store) ? m_graph.nodeTypes[m_graph.inputPool[is + valStart]] : ty;
+            while (m_sema.types.kindOf(elemTy) == TypeKind::Distinct) {
+                elemTy = m_sema.types.distinctInfo(elemTy).underlying;
+            }
+            const uint32_t elemSpvTy = getValueType(elemTy);
+            const bool isSigned = m_sema.types.isSignedInt(elemTy);
+            const uint32_t ptrTy = getPointerType(storageClass, elemSpvTy);
+
+            const uint32_t val0Id = (aop != GpuAtomicOp::Load) ? getNodeVal(m_graph.inputPool[is + valStart]) : 0U;
+            const uint32_t val1Id =
+                (aop == GpuAtomicOp::CompareExchange) ? getNodeVal(m_graph.inputPool[is + valStart + 1U]) : 0U;
+
+            auto emitAtomicOnPtr = [&](uint32_t ptrId) -> uint32_t {
+                if (aop == GpuAtomicOp::Store) {
+                    const uint32_t semId = getConstU32(kMemSemRelease | memBit);
+                    emitInst(m_fnBody, kOpAtomicStore, {ptrId, scopeId, semId, val0Id});
+                    return 0U;
+                }
+                const uint32_t resId = nextId();
+                if (aop == GpuAtomicOp::Load) {
+                    const uint32_t semId = getConstU32(kMemSemAcquire | memBit);
+                    emitInst(m_fnBody, kOpAtomicLoad, {elemSpvTy, resId, ptrId, scopeId, semId});
+                    return resId;
+                }
+                if (aop == GpuAtomicOp::CompareExchange) {
+                    const uint32_t eqSemId = getConstU32(kMemSemAcquireRelease | memBit);
+                    const uint32_t neqSemId = getConstU32(kMemSemAcquire | memBit);
+                    emitInst(m_fnBody, kOpAtomicCompareExchange,
+                             {elemSpvTy, resId, ptrId, scopeId, eqSemId, neqSemId, val1Id, val0Id});
+                    return resId;
+                }
+                const uint32_t semId = getConstU32(kMemSemAcquireRelease | memBit);
+                uint16_t spvOp = kOpAtomicIAdd;
+                switch (aop) {
+                case GpuAtomicOp::Add:
+                    spvOp = kOpAtomicIAdd;
+                    break;
+                case GpuAtomicOp::Min:
+                    spvOp = isSigned ? kOpAtomicSMin : kOpAtomicUMin;
+                    break;
+                case GpuAtomicOp::Max:
+                    spvOp = isSigned ? kOpAtomicSMax : kOpAtomicUMax;
+                    break;
+                case GpuAtomicOp::And:
+                    spvOp = kOpAtomicAnd;
+                    break;
+                case GpuAtomicOp::Or:
+                    spvOp = kOpAtomicOr;
+                    break;
+                case GpuAtomicOp::Xor:
+                    spvOp = kOpAtomicXor;
+                    break;
+                case GpuAtomicOp::Exchange:
+                    spvOp = kOpAtomicExchange;
+                    break;
+                default:
+                    break;
+                }
+                emitInst(m_fnBody, spvOp, {elemSpvTy, resId, ptrId, scopeId, semId, val0Id});
+                return resId;
+            };
+
+            if (!isIndexed) {
+                const uint32_t lid = m_graph.nodeAux[baseNode];
+                const uint32_t outerStart = static_cast<uint32_t>(m_graph.nodeImmU64[baseNode]);
+                const uint32_t outerCount = m_graph.nodeAux2[baseNode];
+                const TypeId varTy = m_localVarType.contains(lid) ? m_localVarType[lid] : m_sema.locals[lid].type;
+                const uint32_t varId = ensureLocalVar(lid, varTy);
+                uint32_t ptrId = varId;
+                if (outerCount > 0U || fpCount > 0U) {
+                    ptrId = nextId();
+                    std::vector<uint32_t> chainOps = {ptrTy, ptrId, varId};
+                    for (uint32_t fi = 0; fi < outerCount; ++fi) {
+                        chainOps.push_back(getConstU32(m_graph.fieldPathPool[outerStart + fi]));
+                    }
+                    for (uint32_t fi = 0; fi < fpCount; ++fi) {
+                        chainOps.push_back(getConstU32(m_graph.fieldPathPool[fpStart + fi]));
+                    }
+                    emitInst(m_fnBody, kOpAccessChain, chainOps);
+                }
+                const uint32_t resId = emitAtomicOnPtr(ptrId);
+                if (aop != GpuAtomicOp::Store) {
+                    m_nodeSpvId[n] = resId;
+                }
+                return;
+            }
+
+            const uint32_t idxId = ensureU32Index(m_graph.inputPool[is + 2U]);
+            const uint32_t boolTy = getBoolType();
+            uint32_t lenId = 0U;
+            if (isSsbo) {
+                lenId = getHoistedArrayLength(sb);
+            } else {
+                TypeId arrTy = m_graph.nodeTypes[baseNode];
+                while (m_sema.types.kindOf(arrTy) == TypeKind::Distinct) {
+                    arrTy = m_sema.types.distinctInfo(arrTy).underlying;
+                }
+                if (m_sema.types.kindOf(arrTy) != TypeKind::Array) {
+                    fail("indexed GPU atomic requires a storage buffer or '@workgroup' array");
+                    return;
+                }
+                lenId = getConstU32(static_cast<uint32_t>(m_sema.types.arrayInfo(arrTy).length));
+            }
+            const uint32_t inbId = nextId();
+            emitInst(m_fnBody, kOpULessThan, {boolTy, inbId, idxId, lenId});
+
+            const uint32_t thenLbl = nextId();
+            const uint32_t mergeLbl = nextId();
+            const uint32_t elseLbl = (aop == GpuAtomicOp::Store) ? mergeLbl : nextId();
+            emitInst(m_fnBody, kOpSelectionMerge, {mergeLbl, 0U});
+            emitInst(m_fnBody, kOpBranchConditional, {inbId, thenLbl, elseLbl});
+
+            emitInst(m_fnBody, kOpLabel, {thenLbl});
+            const uint32_t ptrId = nextId();
+            std::vector<uint32_t> chainOps;
+            if (isSsbo) {
+                chainOps = {ptrTy, ptrId, sb.varId, getConstU32(0U), idxId};
+            } else {
+                const uint32_t lid = m_graph.nodeAux[baseNode];
+                const uint32_t outerStart = static_cast<uint32_t>(m_graph.nodeImmU64[baseNode]);
+                const uint32_t outerCount = m_graph.nodeAux2[baseNode];
+                const TypeId varTy = m_localVarType.contains(lid) ? m_localVarType[lid] : m_sema.locals[lid].type;
+                const uint32_t varId = ensureLocalVar(lid, varTy);
+                chainOps = {ptrTy, ptrId, varId};
+                for (uint32_t fi = 0; fi < outerCount; ++fi) {
+                    chainOps.push_back(getConstU32(m_graph.fieldPathPool[outerStart + fi]));
+                }
+                chainOps.push_back(idxId);
+            }
+            for (uint32_t fi = 0; fi < fpCount; ++fi) {
+                chainOps.push_back(getConstU32(m_graph.fieldPathPool[fpStart + fi]));
+            }
+            emitInst(m_fnBody, kOpAccessChain, chainOps);
+            const uint32_t atomicRes = emitAtomicOnPtr(ptrId);
+            emitInst(m_fnBody, kOpBranch, {mergeLbl});
+
+            if (aop != GpuAtomicOp::Store) {
+                emitInst(m_fnBody, kOpLabel, {elseLbl});
+                const uint32_t nullId = getConstNull(elemSpvTy);
+                emitInst(m_fnBody, kOpBranch, {mergeLbl});
+
+                emitInst(m_fnBody, kOpLabel, {mergeLbl});
+                const uint32_t phiId = nextId();
+                emitInst(m_fnBody, kOpPhi, {elemSpvTy, phiId, atomicRes, thenLbl, nullId, elseLbl});
+                m_curLabel = mergeLbl;
+                m_nodeSpvId[n] = phiId;
+            } else {
+                emitInst(m_fnBody, kOpLabel, {mergeLbl});
+                m_curLabel = mergeLbl;
+            }
+            return;
+        }
         case RvsdgOp::SamplerSample:
         case RvsdgOp::SamplerSampleLod: {
             SamplerBinding sb;
