@@ -239,7 +239,7 @@ fn main() -> i32 {
     ASSERT_EQ(r2.exitCode, 0) << r2.stderrText;
     EXPECT_NE(r2.stdoutText.find("incremental check: 2 cached, 0 checked"), std::string::npos) << r2.stdoutText;
 
-    // Editing the imported module invalidates both helper and main.
+    // Editing only the function body of helper keeps main cached via early-cutoff interface hashing.
     ASSERT_TRUE(StriaTest::writeTextFile(helperPath, R"(// SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -251,7 +251,25 @@ pub fn compute(x: i32) -> i32 {
 )"));
     const auto r3 = StriaTest::runCommand({STRIA_BIN_PATH, "check", "--incremental", projDir.string()});
     ASSERT_EQ(r3.exitCode, 0) << r3.stderrText;
-    EXPECT_NE(r3.stdoutText.find("incremental check: 0 cached, 2 checked"), std::string::npos) << r3.stdoutText;
+    EXPECT_NE(r3.stdoutText.find("incremental check: 1 cached, 1 checked"), std::string::npos) << r3.stdoutText;
+
+    // Editing the public interface of helper invalidates both helper and main.
+    ASSERT_TRUE(StriaTest::writeTextFile(helperPath, R"(// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module helper
+
+pub fn compute(x: i32) -> i32 {
+    x + 2
+}
+
+pub fn extra() -> i32 {
+    0
+}
+)"));
+    const auto r3b = StriaTest::runCommand({STRIA_BIN_PATH, "check", "--incremental", projDir.string()});
+    ASSERT_EQ(r3b.exitCode, 0) << r3b.stderrText;
+    EXPECT_NE(r3b.stdoutText.find("incremental check: 0 cached, 2 checked"), std::string::npos) << r3b.stdoutText;
 
     // Repeat run hits cache again.
     const auto r4 = StriaTest::runCommand({STRIA_BIN_PATH, "check", "--incremental", projDir.string()});

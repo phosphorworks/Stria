@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <set>
 #include <sstream>
 #include <string>
@@ -232,6 +233,200 @@ public:
         return m_out.str();
     }
 
+    static void replaceExactLine(std::string& text, std::string_view from, std::string_view to)
+    {
+        size_t pos = 0;
+        while ((pos = text.find(from, pos)) != std::string::npos) {
+            text.replace(pos, from.size(), to);
+            pos += to.size();
+        }
+    }
+
+    static std::string transformSplitHeaderGlobals(std::string header)
+    {
+        replaceExactLine(header, "static _Thread_local const stria_loc* stria_tls_trace[STRIA_TRACE_MAX];\n",
+                         "#ifdef STRIA_DEFINE_GLOBALS\n"
+                         "_Thread_local const stria_loc* stria_tls_trace[STRIA_TRACE_MAX];\n"
+                         "#else\n"
+                         "extern _Thread_local const stria_loc* stria_tls_trace[STRIA_TRACE_MAX];\n"
+                         "#endif\n");
+        replaceExactLine(header, "static _Thread_local size_t stria_tls_trace_len = 0;\n",
+                         "#ifdef STRIA_DEFINE_GLOBALS\n"
+                         "_Thread_local size_t stria_tls_trace_len = 0;\n"
+                         "#else\n"
+                         "extern _Thread_local size_t stria_tls_trace_len;\n"
+                         "#endif\n");
+        replaceExactLine(header, "static _Thread_local uint64_t stria_default_rng_state = 0x9e3779b97f4a7c15ULL;\n",
+                         "#ifdef STRIA_DEFINE_GLOBALS\n"
+                         "_Thread_local uint64_t stria_default_rng_state = 0x9e3779b97f4a7c15ULL;\n"
+                         "#else\n"
+                         "extern _Thread_local uint64_t stria_default_rng_state;\n"
+                         "#endif\n");
+        replaceExactLine(header,
+                         "STRIA_MAYBE_UNUSED static _Thread_local stria_alloc_hook stria_tls_alloc_hook = { NULL, "
+                         "NULL, NULL, NULL };\n",
+                         "#ifdef STRIA_DEFINE_GLOBALS\n"
+                         "_Thread_local stria_alloc_hook stria_tls_alloc_hook = { NULL, NULL, NULL, NULL };\n"
+                         "#else\n"
+                         "extern _Thread_local stria_alloc_hook stria_tls_alloc_hook;\n"
+                         "#endif\n");
+        replaceExactLine(header,
+                         "STRIA_MAYBE_UNUSED static _Thread_local const stria_cancel_node* stria_tls_cancel = NULL;\n",
+                         "#ifdef STRIA_DEFINE_GLOBALS\n"
+                         "_Thread_local const stria_cancel_node* stria_tls_cancel = NULL;\n"
+                         "#else\n"
+                         "extern _Thread_local const stria_cancel_node* stria_tls_cancel;\n"
+                         "#endif\n");
+        replaceExactLine(header, "static stria_tasks_pool_state stria_tasks_pool;\n",
+                         "#ifdef STRIA_DEFINE_GLOBALS\n"
+                         "stria_tasks_pool_state stria_tasks_pool;\n"
+                         "#else\n"
+                         "extern stria_tasks_pool_state stria_tasks_pool;\n"
+                         "#endif\n");
+        replaceExactLine(header, "static pthread_once_t stria_tasks_pool_once = PTHREAD_ONCE_INIT;\n",
+                         "#ifdef STRIA_DEFINE_GLOBALS\n"
+                         "pthread_once_t stria_tasks_pool_once = PTHREAD_ONCE_INIT;\n"
+                         "#else\n"
+                         "extern pthread_once_t stria_tasks_pool_once;\n"
+                         "#endif\n");
+        replaceExactLine(header, "static _Thread_local int stria_tls_worker_id = -1;\n",
+                         "#ifdef STRIA_DEFINE_GLOBALS\n"
+                         "_Thread_local int stria_tls_worker_id = -1;\n"
+                         "#else\n"
+                         "extern _Thread_local int stria_tls_worker_id;\n"
+                         "#endif\n");
+        replaceExactLine(header, "static _Thread_local size_t stria_tls_steal_cursor = 0u;\n",
+                         "#ifdef STRIA_DEFINE_GLOBALS\n"
+                         "_Thread_local size_t stria_tls_steal_cursor = 0u;\n"
+                         "#else\n"
+                         "extern _Thread_local size_t stria_tls_steal_cursor;\n"
+                         "#endif\n");
+        replaceExactLine(header, "static volatile sig_atomic_t stria_sig_flags[64];\n",
+                         "#ifdef STRIA_DEFINE_GLOBALS\n"
+                         "volatile sig_atomic_t stria_sig_flags[64];\n"
+                         "#else\n"
+                         "extern volatile sig_atomic_t stria_sig_flags[64];\n"
+                         "#endif\n");
+        replaceExactLine(header, "static uint32_t stria_sig_active[64];\n",
+                         "#ifdef STRIA_DEFINE_GLOBALS\n"
+                         "uint32_t stria_sig_active[64];\n"
+                         "#else\n"
+                         "extern uint32_t stria_sig_active[64];\n"
+                         "#endif\n");
+        replaceExactLine(header, "static jmp_buf stria_test_jmp;\n",
+                         "#ifdef STRIA_DEFINE_GLOBALS\n"
+                         "jmp_buf stria_test_jmp;\n"
+                         "#else\n"
+                         "extern jmp_buf stria_test_jmp;\n"
+                         "#endif\n");
+        replaceExactLine(header, "static _Thread_local int stria_test_active = 0;\n",
+                         "#ifdef STRIA_DEFINE_GLOBALS\n"
+                         "_Thread_local int stria_test_active = 0;\n"
+                         "#else\n"
+                         "extern _Thread_local int stria_test_active;\n"
+                         "#endif\n");
+        replaceExactLine(header, "static const char* stria_test_err = NULL;\n",
+                         "#ifdef STRIA_DEFINE_GLOBALS\n"
+                         "const char* stria_test_err = NULL;\n"
+                         "#else\n"
+                         "extern const char* stria_test_err;\n"
+                         "#endif\n");
+        return "#ifndef STRIA_DECLS_H\n#define STRIA_DECLS_H\n\n" + header + "\n#endif /* STRIA_DECLS_H */\n";
+    }
+
+    SplitCProgram emitProgramSplit()
+    {
+        m_splitMode = true;
+        m_rvsdg = buildAndOptimizeRvsdg(m_ast, m_strings, m_sema);
+        emitPrelude();
+        emitTypeDefs();
+        emitDropHelpers();
+        emitTableHelpers();
+        emitContainerHelpers();
+        emitEmbeddedAssets();
+        emitConsts();
+        emitKernelSpirvData();
+        emitFnPrototypes();
+        emitWithAllocTrampolines();
+        emitConcurrencyHelpers();
+
+        SplitCProgram result;
+        result.declsHeader = transformSplitHeaderGlobals(m_out.str());
+
+        std::map<uint32_t, std::vector<uint32_t>> modBuckets;
+        std::vector<uint32_t> sharedFns;
+        for (uint32_t fnIdx = 0; fnIdx < m_sema.fns.size(); ++fnIdx) {
+            const auto& fn = m_sema.fns[fnIdx];
+            if (!fn.hasBody) {
+                continue;
+            }
+            if (fn.isKernel && fn.kernelIdx < m_sema.kernels.size()
+                && m_sema.kernels[fn.kernelIdx].stage != ShaderStage::Compute) {
+                continue;
+            }
+            if (fn.isGenericInst || fn.isCppBridge || fn.isOverlayWrapper) {
+                sharedFns.push_back(fnIdx);
+            } else {
+                modBuckets[fn.moduleId].push_back(fnIdx);
+            }
+        }
+
+        for (const auto& [modId, fnIndices] : modBuckets) {
+            m_out.str("");
+            m_out.clear();
+            m_parForProtos.str("");
+            m_parForProtos.clear();
+            m_parForDefs.str("");
+            m_parForDefs.clear();
+            m_indForNextId = 0;
+            for (uint32_t fnIdx : fnIndices) {
+                m_tmpCounter = 0;
+                m_labelCounter = 0;
+                m_fnLocalRemap.clear();
+                m_nextFnLocalOrd = 0;
+                emitFnBody(fnIdx);
+            }
+            SplitCModuleUnit unit;
+            unit.moduleId = modId;
+            unit.isShared = false;
+            unit.unitName = "mod_" + std::to_string(modId);
+            unit.cSource = "#include \"stria_decls.h\"\n\n" + m_parForProtos.str() + m_out.str() + m_parForDefs.str();
+            result.units.push_back(std::move(unit));
+        }
+
+        m_out.str("");
+        m_out.clear();
+        m_parForProtos.str("");
+        m_parForProtos.clear();
+        m_parForDefs.str("");
+        m_parForDefs.clear();
+        m_indForNextId = 0;
+        for (uint32_t fnIdx : sharedFns) {
+            m_tmpCounter = 0;
+            m_labelCounter = 0;
+            m_fnLocalRemap.clear();
+            m_nextFnLocalOrd = 0;
+            emitFnBody(fnIdx);
+        }
+        emitLambdaBodies();
+        if (m_opts.libraryMode) {
+            emitCLibraryExports();
+        } else if (m_opts.testRunner) {
+            emitTestRunner();
+        } else {
+            emitMainWrapper();
+        }
+
+        SplitCModuleUnit sharedUnit;
+        sharedUnit.moduleId = 0;
+        sharedUnit.isShared = true;
+        sharedUnit.unitName = "mod_shared";
+        sharedUnit.cSource = "#define STRIA_DEFINE_GLOBALS 1\n#include \"stria_decls.h\"\n\n" + m_parForProtos.str()
+            + m_out.str() + m_parForDefs.str();
+        result.units.push_back(std::move(sharedUnit));
+        return result;
+    }
+
     std::string emitCHeader()
     {
         const std::string prefix = sanitizeCExportPrefix(m_opts.exportPrefix);
@@ -379,7 +574,7 @@ private:
     std::vector<LoopTarget> m_loops;
     std::unordered_map<CapId, std::string> m_capVarNames;
     std::unordered_map<uint32_t, CaptureMode> m_curLambdaCaptures;
-    std::unordered_set<uint32_t> m_curIndForCaptures;
+    std::unordered_map<uint32_t, uint32_t> m_curIndForCaptures;
     std::ostringstream m_parForProtos;
     std::ostringstream m_parForDefs;
     uint32_t m_indForNextId = 0;
@@ -412,6 +607,9 @@ private:
     std::unordered_set<NodeId> m_fastProvenIdxNodes;
     FileId m_lastLineFile = kInvalidFile;
     uint32_t m_lastLineNo = 0;
+    bool m_splitMode = false;
+    mutable std::unordered_map<uint32_t, uint32_t> m_fnLocalRemap;
+    mutable uint32_t m_nextFnLocalOrd = 0;
 
     void resetLineDirectiveState()
     {
@@ -480,7 +678,17 @@ private:
 
     std::string localCName(uint32_t lid) const
     {
-        return "l_" + std::to_string(lid) + "_" + std::string(m_strings.view(m_sema.locals[lid].name));
+        uint32_t idNum = lid;
+        if (m_splitMode) {
+            const auto it = m_fnLocalRemap.find(lid);
+            if (it != m_fnLocalRemap.end()) {
+                idNum = it->second;
+            } else {
+                idNum = ++m_nextFnLocalOrd;
+                m_fnLocalRemap.emplace(lid, idNum);
+            }
+        }
+        return "l_" + std::to_string(idNum) + "_" + std::string(m_strings.view(m_sema.locals[lid].name));
     }
 
     std::string localSbufName(uint32_t lid) const
@@ -649,8 +857,8 @@ private:
 
     std::string localRef(uint32_t lid) const
     {
-        if (m_curIndForCaptures.count(lid) != 0) {
-            return "(*_par->l_" + std::to_string(lid) + ")";
+        if (const auto it = m_curIndForCaptures.find(lid); it != m_curIndForCaptures.end()) {
+            return "(*_par->l_" + std::to_string(it->second) + ")";
         }
         if (const auto it = m_curLambdaCaptures.find(lid); it != m_curLambdaCaptures.end()) {
             if (it->second == CaptureMode::Move) {
@@ -5809,7 +6017,7 @@ private:
         const auto& fn = m_sema.fns[fnIdx];
         const bool isExactKernel = fn.isKernel && fn.kernelIdx < m_sema.kernels.size()
             && m_sema.kernels[fn.kernelIdx].fpMode == KernelFpMode::Exact;
-        if (m_opts.libraryMode) {
+        if (m_opts.libraryMode && !m_splitMode) {
             if (shouldEmitInlineHint(fnIdx)) {
                 dst << "STRIA_MAYBE_UNUSED static inline ";
             } else {
@@ -5829,7 +6037,11 @@ private:
             }
             const auto& p = fn.params[i];
             emitParamCType(p.type, p.mode, dst, /*allowRestrict=*/true);
-            dst << ' ' << localCName(p.localId);
+            if (m_splitMode && isProto) {
+                dst << " _p" << i;
+            } else {
+                dst << ' ' << localCName(p.localId);
+            }
             wroteAny = true;
         }
         for (CapId cid : fn.needsCaps) {
@@ -5848,14 +6060,25 @@ private:
         dst << ')';
     }
 
-    void emitLambdaSignature(const LambdaInfo& lam, std::ostringstream& dst)
+    void emitLambdaSignature(const LambdaInfo& lam, std::ostringstream& dst, bool isProto = false)
     {
-        dst << "STRIA_MAYBE_UNUSED static " << cFnReturnType(lam.returnType, lam.errorType) << " stria_lam_" << lam.id
-            << "(void* _raw_env";
-        for (const auto& p : lam.params) {
+        if (m_splitMode) {
+            if (isProto) {
+                dst << "extern ";
+            }
+        } else {
+            dst << "STRIA_MAYBE_UNUSED static ";
+        }
+        dst << cFnReturnType(lam.returnType, lam.errorType) << " stria_lam_" << lam.id << "(void* _raw_env";
+        for (size_t i = 0; i < lam.params.size(); ++i) {
+            const auto& p = lam.params[i];
             dst << ", ";
             emitParamCType(p.type, p.mode, dst, /*allowRestrict=*/true);
-            dst << ' ' << localCName(p.localId);
+            if (m_splitMode && isProto) {
+                dst << " _p" << i;
+            } else {
+                dst << ' ' << localCName(p.localId);
+            }
         }
         for (CapId cid : lam.needsCaps) {
             if (capHasHandler(cid)) {
@@ -5973,7 +6196,7 @@ private:
             m_out << ";\n";
         }
         for (const auto& lam : m_sema.lambdas) {
-            emitLambdaSignature(lam, m_out);
+            emitLambdaSignature(lam, m_out, /*isProto=*/true);
             m_out << ";\n";
         }
         for (uint32_t fnIdx : m_sema.coercedFnValues) {
@@ -7128,133 +7351,144 @@ private:
     void emitFnBodies()
     {
         for (uint32_t fnIdx = 0; fnIdx < m_sema.fns.size(); ++fnIdx) {
-            const auto& fn = m_sema.fns[fnIdx];
-            if (!fn.hasBody) {
-                continue;
-            }
-            if (fn.isKernel && fn.kernelIdx < m_sema.kernels.size() && isGpuOnlyShader(m_sema.kernels[fn.kernelIdx])) {
-                continue;
-            }
-            if (fn.isCppBridge) {
-                emitCppBridgeFnBody(fnIdx);
-                continue;
-            }
-            if (fn.isOverlayWrapper) {
-                emitOverlayWrapperBody(fnIdx);
-                continue;
-            }
-            m_curReturnType = fn.returnType;
-            m_curErrorType = fn.errorType;
-            m_curFnName = std::string(m_strings.view(fn.name));
-            m_curFnIdx = fnIdx;
-            m_inKernel = fn.isKernel;
-            m_curTailCallFnIdx = fn.isTailCall ? fnIdx : std::numeric_limits<uint32_t>::max();
-            m_range.clear();
-            m_hoistedContainers.clear();
-            m_fastProvenIdxNodes.clear();
-            m_scopes.clear();
-            m_envDropFloor = 0;
-            m_loops.clear();
-            m_capVarNames.clear();
-            for (CapId cid : fn.needsCaps) {
-                if (capHasHandler(cid)) {
-                    m_capVarNames[cid] = "_cap_" + std::to_string(cid);
-                }
-            }
-            const bool isExactKernel = fn.isKernel && fn.kernelIdx < m_sema.kernels.size()
-                && m_sema.kernels[fn.kernelIdx].fpMode == KernelFpMode::Exact;
-            if (isExactKernel) {
-                m_out << "#if defined(__clang__)\n"
-                      << "#pragma STDC FP_CONTRACT OFF\n"
-                      << "#elif defined(__GNUC__)\n"
-                      << "#pragma GCC push_options\n"
-                      << "#pragma GCC optimize(\"fp-contract=off\")\n"
-                      << "#endif\n";
-            }
-            resetLineDirectiveState();
-            if (fn.declNode != kInvalidNode && fn.declNode < m_ast.spans.size()) {
-                emitLineDirective(m_ast.spans[fn.declNode], m_out);
-            }
-            emitFnSignature(fnIdx, m_out, /*isProto=*/false);
-            m_out << " {\n";
-            m_scopes.emplace_back();
+            emitFnBody(fnIdx);
+        }
+    }
 
-            for (const auto& p : fn.params) {
-                m_out << "    (void)" << localCName(p.localId) << ";\n";
-                const bool callerKeepsLinear =
-                    ((p.mode == ParamMode::In || p.mode == ParamMode::InBorrow) && m_sema.types.isLinear(p.type));
-                if (!passParamByPtr(p.type, p.mode) && !callerKeepsLinear && m_sema.types.needsDrop(p.type)) {
-                    m_scopes.back().push_back(CleanupItem::makeDropLocal(p.localId, p.type));
-                }
+    void emitFnBody(uint32_t fnIdx)
+    {
+        const auto& fn = m_sema.fns[fnIdx];
+        if (!fn.hasBody) {
+            return;
+        }
+        if (fn.isKernel && fn.kernelIdx < m_sema.kernels.size() && isGpuOnlyShader(m_sema.kernels[fn.kernelIdx])) {
+            return;
+        }
+        if (fn.isCppBridge) {
+            emitCppBridgeFnBody(fnIdx);
+            return;
+        }
+        if (fn.isOverlayWrapper) {
+            emitOverlayWrapperBody(fnIdx);
+            return;
+        }
+        m_curReturnType = fn.returnType;
+        m_curErrorType = fn.errorType;
+        m_curFnName = std::string(m_strings.view(fn.name));
+        m_curFnIdx = fnIdx;
+        m_inKernel = fn.isKernel;
+        m_curTailCallFnIdx = fn.isTailCall ? fnIdx : std::numeric_limits<uint32_t>::max();
+        m_range.clear();
+        m_hoistedContainers.clear();
+        m_fastProvenIdxNodes.clear();
+        m_scopes.clear();
+        m_envDropFloor = 0;
+        m_loops.clear();
+        m_capVarNames.clear();
+        for (CapId cid : fn.needsCaps) {
+            if (capHasHandler(cid)) {
+                m_capVarNames[cid] = "_cap_" + std::to_string(cid);
             }
-            for (CapId cid : fn.needsCaps) {
-                if (capHasHandler(cid)) {
-                    m_out << "    (void)_cap_" << cid << ";\n";
-                }
-            }
+        }
+        const bool isExactKernel = fn.isKernel && fn.kernelIdx < m_sema.kernels.size()
+            && m_sema.kernels[fn.kernelIdx].fpMode == KernelFpMode::Exact;
+        if (isExactKernel) {
+            m_out << "#if defined(__clang__)\n"
+                  << "#pragma STDC FP_CONTRACT OFF\n"
+                  << "#elif defined(__GNUC__)\n"
+                  << "#pragma GCC push_options\n"
+                  << "#pragma GCC optimize(\"fp-contract=off\")\n"
+                  << "#endif\n";
+        }
+        resetLineDirectiveState();
+        if (fn.declNode != kInvalidNode && fn.declNode < m_ast.spans.size()) {
+            emitLineDirective(m_ast.spans[fn.declNode], m_out);
+        }
+        emitFnSignature(fnIdx, m_out, /*isProto=*/false);
+        m_out << " {\n";
+        m_scopes.emplace_back();
 
-            std::ostringstream bodyCode;
-            m_fnEnvDecls.str("");
-            m_fnEnvDecls.clear();
-            const NodeId body = m_ast.d[fn.declNode];
-            m_escape = analyzeFunctionEscape(m_ast, m_sema, body, fnIdx);
-            const bool returnsVal = (fn.returnType != kUnitType && fn.returnType != kNeverType);
-            if (fn.isTailCall) {
-                bodyCode << "stria_tco_entry:;\n";
+        for (const auto& p : fn.params) {
+            m_out << "    (void)" << localCName(p.localId) << ";\n";
+            const bool callerKeepsLinear =
+                ((p.mode == ParamMode::In || p.mode == ParamMode::InBorrow) && m_sema.types.isLinear(p.type));
+            if (!passParamByPtr(p.type, p.mode) && !callerKeepsLinear && m_sema.types.needsDrop(p.type)) {
+                m_scopes.back().push_back(CleanupItem::makeDropLocal(p.localId, p.type));
             }
-            resetLineDirectiveState();
-            emitFnRequires(fnIdx, bodyCode, 1);
-            const std::string tail = emitBlock(body, returnsVal, bodyCode, 1);
+        }
+        for (CapId cid : fn.needsCaps) {
+            if (capHasHandler(cid)) {
+                m_out << "    (void)_cap_" << cid << ";\n";
+            }
+        }
 
-            if (fn.errorType != kErrorType) {
-                if (m_sema.nodeTypes[body] != kNeverType && (!returnsVal || !tail.empty())) {
-                    const std::string resTmp = freshTmp();
-                    bodyCode << "    " << resultCType(fn.returnType, fn.errorType) << " " << resTmp << " = {0};\n"
-                             << "    " << resTmp << ".is_err = false;\n";
-                    if (returnsVal) {
-                        bodyCode << "    " << resTmp << ".u.ok = " << tail << ";\n";
-                        emitFnEnsures(fnIdx, blockTailExpr(body), resTmp + ".u.ok", true, bodyCode, 1);
-                    } else {
-                        bodyCode << "    " << resTmp << ".u.ok = ((stria_unit){0});\n";
-                        emitFnEnsures(fnIdx, kInvalidNode, "", false, bodyCode, 1);
-                    }
-                    emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
-                    bodyCode << "    return " << resTmp << ";\n";
+        std::ostringstream bodyCode;
+        m_fnEnvDecls.str("");
+        m_fnEnvDecls.clear();
+        const NodeId body = m_ast.d[fn.declNode];
+        m_escape = analyzeFunctionEscape(m_ast, m_sema, body, fnIdx);
+        const bool returnsVal = (fn.returnType != kUnitType && fn.returnType != kNeverType);
+        if (fn.isTailCall) {
+            bodyCode << "stria_tco_entry:;\n";
+        }
+        resetLineDirectiveState();
+        emitFnRequires(fnIdx, bodyCode, 1);
+        const std::string tail = emitBlock(body, returnsVal, bodyCode, 1);
+
+        if (fn.errorType != kErrorType) {
+            if (m_sema.nodeTypes[body] != kNeverType && (!returnsVal || !tail.empty())) {
+                const std::string resTmp = freshTmp();
+                bodyCode << "    " << resultCType(fn.returnType, fn.errorType) << " " << resTmp << " = {0};\n"
+                         << "    " << resTmp << ".is_err = false;\n";
+                if (returnsVal) {
+                    bodyCode << "    " << resTmp << ".u.ok = " << tail << ";\n";
+                    emitFnEnsures(fnIdx, blockTailExpr(body), resTmp + ".u.ok", true, bodyCode, 1);
+                } else {
+                    bodyCode << "    " << resTmp << ".u.ok = ((stria_unit){0});\n";
+                    emitFnEnsures(fnIdx, kInvalidNode, "", false, bodyCode, 1);
                 }
-            } else if (returnsVal) {
-                if (m_sema.nodeTypes[body] != kNeverType && !tail.empty()) {
-                    const std::string retTmp = freshTmp();
-                    bodyCode << "    " << cType(fn.returnType) << " " << retTmp << " = " << tail << ";\n";
-                    emitFnEnsures(fnIdx, blockTailExpr(body), retTmp, true, bodyCode, 1);
-                    emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
-                    bodyCode << "    return " << retTmp << ";\n";
-                }
-            } else if (m_sema.nodeTypes[body] != kNeverType && !tail.empty()) {
-                emitFnEnsures(fnIdx, kInvalidNode, "", false, bodyCode, 1);
                 emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
+                bodyCode << "    return " << resTmp << ";\n";
             }
-            m_out << m_fnEnvDecls.str();
-            m_out << bodyCode.str();
-            m_escape.promoted.clear();
-            m_scopes.pop_back();
-            m_inKernel = false;
-            m_curFnIdx = std::numeric_limits<uint32_t>::max();
-            m_curTailCallFnIdx = std::numeric_limits<uint32_t>::max();
-            m_range.clear();
-            m_out << "}\n\n";
-            if (isExactKernel) {
-                m_out << "#if defined(__clang__)\n"
-                      << "#pragma STDC FP_CONTRACT DEFAULT\n"
-                      << "#elif defined(__GNUC__)\n"
-                      << "#pragma GCC pop_options\n"
-                      << "#endif\n\n";
+        } else if (returnsVal) {
+            if (m_sema.nodeTypes[body] != kNeverType && !tail.empty()) {
+                const std::string retTmp = freshTmp();
+                bodyCode << "    " << cType(fn.returnType) << " " << retTmp << " = " << tail << ";\n";
+                emitFnEnsures(fnIdx, blockTailExpr(body), retTmp, true, bodyCode, 1);
+                emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
+                bodyCode << "    return " << retTmp << ";\n";
             }
+        } else if (m_sema.nodeTypes[body] != kNeverType && !tail.empty()) {
+            emitFnEnsures(fnIdx, kInvalidNode, "", false, bodyCode, 1);
+            emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
+        }
+        m_out << m_fnEnvDecls.str();
+        m_out << bodyCode.str();
+        m_escape.promoted.clear();
+        m_scopes.pop_back();
+        m_inKernel = false;
+        m_curFnIdx = std::numeric_limits<uint32_t>::max();
+        m_curTailCallFnIdx = std::numeric_limits<uint32_t>::max();
+        m_range.clear();
+        m_out << "}\n\n";
+        if (isExactKernel) {
+            m_out << "#if defined(__clang__)\n"
+                  << "#pragma STDC FP_CONTRACT DEFAULT\n"
+                  << "#elif defined(__GNUC__)\n"
+                  << "#pragma GCC pop_options\n"
+                  << "#endif\n\n";
         }
     }
 
     void emitLambdaBodies()
     {
         for (const auto& lam : m_sema.lambdas) {
+            if (m_splitMode) {
+                m_tmpCounter = 0;
+                m_labelCounter = 0;
+                m_fnLocalRemap.clear();
+                m_nextFnLocalOrd = 0;
+            }
             m_curReturnType = lam.returnType;
             m_curErrorType = lam.errorType;
             m_curFnName = "<lambda>";
@@ -10167,9 +10401,10 @@ private:
         } else {
             m_parForProtos << "    " << (dataIsConst ? "const " : "") << cType(elemTy) << "* _data;\n";
         }
-        for (uint32_t lid : plan.caps) {
+        for (size_t ci = 0; ci < plan.caps.size(); ++ci) {
+            const uint32_t lid = plan.caps[ci];
             const bool isConst = isConstIndForCap(lid);
-            m_parForProtos << "    " << (isConst ? "const " : "") << cType(m_sema.locals[lid].type) << "* l_" << lid
+            m_parForProtos << "    " << (isConst ? "const " : "") << cType(m_sema.locals[lid].type) << "* l_" << ci
                            << ";\n";
         }
         for (CapId cid : outCaps) {
@@ -10194,8 +10429,8 @@ private:
         m_fastProvenIdxNodes.clear();
         m_range = RangeState{};
         m_curIndForCaptures.clear();
-        for (uint32_t lid : plan.caps) {
-            m_curIndForCaptures.insert(lid);
+        for (size_t ci = 0; ci < plan.caps.size(); ++ci) {
+            m_curIndForCaptures[plan.caps[ci]] = static_cast<uint32_t>(ci);
         }
         m_capVarNames.clear();
         for (CapId cid : outCaps) {
@@ -10398,9 +10633,10 @@ private:
                 out << "stria_indfor_ctx_" << wid << " " << ctxVar << ";\n";
                 indent(out, ind + 2);
                 out << ctxVar << "._base = (uint64_t)" << loPar << ";\n";
-                for (uint32_t lid : rangeParPlan.caps) {
+                for (size_t ci = 0; ci < rangeParPlan.caps.size(); ++ci) {
+                    const uint32_t lid = rangeParPlan.caps[ci];
                     indent(out, ind + 2);
-                    out << ctxVar << ".l_" << lid << " = &(" << localRef(lid) << ");\n";
+                    out << ctxVar << ".l_" << ci << " = &(" << localRef(lid) << ");\n";
                 }
                 for (CapId cid : capIds) {
                     indent(out, ind + 2);
@@ -10628,9 +10864,10 @@ private:
                 out << "stria_indfor_ctx_" << wid << " " << ctxVar << ";\n";
                 indent(out, ind + 2);
                 out << ctxVar << "._data = " << dataTmp << ";\n";
-                for (uint32_t lid : sliceParPlan.caps) {
+                for (size_t ci = 0; ci < sliceParPlan.caps.size(); ++ci) {
+                    const uint32_t lid = sliceParPlan.caps[ci];
                     indent(out, ind + 2);
-                    out << ctxVar << ".l_" << lid << " = &(" << localRef(lid) << ");\n";
+                    out << ctxVar << ".l_" << ci << " = &(" << localRef(lid) << ");\n";
                 }
                 for (CapId cid : capIds) {
                     indent(out, ind + 2);
@@ -18188,6 +18425,13 @@ std::string emitProgramC11(const AstPool& ast, const StringPool& strings, const 
 {
     CEmitter emitter(ast, strings, sema, diags, sources, opts);
     return emitter.emitProgram();
+}
+
+SplitCProgram emitProgramC11Split(const AstPool& ast, const StringPool& strings, const SemaResult& sema,
+                                  DiagSink& diags, const SourceManager* sources, const EmitOptions& opts)
+{
+    CEmitter emitter(ast, strings, sema, diags, sources, opts);
+    return emitter.emitProgramSplit();
 }
 
 std::string emitProgramCHeader(const AstPool& ast, const StringPool& strings, const SemaResult& sema,

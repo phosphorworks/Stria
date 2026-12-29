@@ -16,6 +16,7 @@ import intern
 import lexer
 import lockfile
 import manifest
+import module_cache
 import modules
 import obj_formats
 import rvsdg
@@ -744,6 +745,227 @@ fn compile_c11_output(
     true
 }
 
+fn compile_split_c11_output(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in sm: source.SourceMap,
+    out_path: Str,
+    cc_arg: Str,
+    release_mode: bool,
+    symbols: bool,
+    cache_dir: Str,
+    has_cache_dir: bool,
+    no_cache: bool,
+    inout diags: diag.DiagBag,
+    inout out_cached: usize,
+    inout out_rebuilt: usize,
+    inout err_out: String,
+) -> bool needs Alloc {
+    out_cached = 0usize
+    out_rebuilt = 0usize
+    let rm = rvsdg.build_and_optimize(pool, strings, sr)
+    let split = emit_c.emit_program_c11_split(pool, strings, sr, rm, sm, inout diags)
+    if diag.has_errors(diags) {
+        return false
+    }
+
+    let cc_bin = match build_cache.resolve_c_compiler(cc_arg) {
+        .Some(p) => move p,
+        .None => {
+            err_out = String.fmt("cannot find C compiler '{}'", cc_arg)
+            return false
+        }
+    }
+
+    let tmp_dir = match os.make_temp_dir("stria_split_build") {
+        .Some(d) => move d,
+        .None => {
+            err_out = String.from_str("failed to create temporary build directory")
+            return false
+        }
+    }
+    let tmp_s = String.as_str(tmp_dir)
+
+    if !os.ensure_parent_dirs(out_path) {
+        let _ = os.remove_dir_all(tmp_s)
+        err_out = String.fmt("failed to create output directory for '{}'", out_path)
+        return false
+    }
+
+    let opt_flag = if release_mode { "-O2" } else { "-O1" }
+    let decls_hash = build_cache.sha256_hex(String.as_str(split.decls_header))
+    let opt_key = String.fmt("{}:{}", opt_flag, if symbols { "g" } else { "nog" })
+
+    var obj_cache_allowed = false
+    var compiler_fp = String.new()
+    var cc_fp = String.new()
+    if has_cache_dir and (!build_cache.is_cache_disabled(no_cache)) {
+        match build_cache.running_compiler_fingerprint_cached(cache_dir) {
+            .Some(cfp) => {
+                match build_cache.resolve_and_hash_c_compiler(cc_arg, cache_dir) {
+                    .Some(ccdig) => {
+                        compiler_fp = move cfp
+                        cc_fp = move ccdig
+                        obj_cache_allowed = true
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let header_path = manifest.path_join(tmp_s, "stria_decls.h")
+    var header_written = false
+    var obj_files = Vec.[String].with_capacity(Vec.len(split.units))
+
+    for ui in 0usize..Vec.len(split.units) {
+        let unit_name = String.as_str(split.units[ui].unit_name)
+        let unit_src = String.as_str(split.units[ui].c_source)
+        var obj_key = String.new()
+        var cached_obj = String.new()
+        var cached_stamp = String.new()
+        if obj_cache_allowed {
+            let unit_hash = build_cache.sha256_hex(unit_src)
+            obj_key = module_cache.compute_c_object_cache_key(
+                String.as_str(compiler_fp),
+                String.as_str(cc_fp),
+                String.as_str(opt_key),
+                String.as_str(decls_hash),
+                String.as_str(unit_hash),
+            )
+            cached_obj = module_cache.c_object_cache_path(cache_dir, String.as_str(obj_key))
+            cached_stamp = module_cache.c_object_stamp_path(cache_dir, String.as_str(obj_key))
+            if module_cache.verify_cached_object_hit(
+                String.as_str(cached_obj),
+                String.as_str(cached_stamp),
+                String.as_str(obj_key),
+            ) {
+                out_cached = out_cached + 1usize
+                Vec.push(inout obj_files, move cached_obj)
+                continue
+            }
+        }
+
+        if !header_written {
+            if !os.write_file(String.as_str(header_path), String.as_str(split.decls_header)) {
+                let _ = os.remove_dir_all(tmp_s)
+                err_out = String.fmt("failed to write '{}'", String.as_str(header_path))
+                return false
+            }
+            header_written = true
+        }
+
+        let unit_c_leaf = String.fmt("{}.c", unit_name)
+        let unit_o_leaf = String.fmt("{}.o", unit_name)
+        let unit_c_path = manifest.path_join(tmp_s, String.as_str(unit_c_leaf))
+        let unit_o_path = manifest.path_join(tmp_s, String.as_str(unit_o_leaf))
+        if !os.write_file(String.as_str(unit_c_path), unit_src) {
+            let _ = os.remove_dir_all(tmp_s)
+            err_out = String.fmt("failed to write '{}'", String.as_str(unit_c_path))
+            return false
+        }
+
+        var cc_args = Vec.[String].new()
+        push_arg(inout cc_args, "-std=c11")
+        push_arg(inout cc_args, opt_flag)
+        push_arg(inout cc_args, "-ffunction-sections")
+        push_arg(inout cc_args, "-Wall")
+        push_arg(inout cc_args, "-Wextra")
+        push_arg(inout cc_args, "-Werror=implicit-function-declaration")
+        if symbols { push_arg(inout cc_args, "-g") }
+        push_arg(inout cc_args, "-pthread")
+        push_arg(inout cc_args, "-c")
+        Vec.push(inout cc_args, String.fmt("-I{}", tmp_s))
+        push_arg(inout cc_args, String.as_str(unit_c_path))
+        push_arg(inout cc_args, "-o")
+        push_arg(inout cc_args, String.as_str(unit_o_path))
+        let (ok_c, rc_c) = os.spawn_wait_strings(String.as_str(cc_bin), cc_args)
+        if (!ok_c) or (rc_c != 0) {
+            let _ = os.remove_dir_all(tmp_s)
+            err_out = String.from_str("C compilation of split module failed")
+            return false
+        }
+
+        if obj_cache_allowed {
+            let _ = module_cache.store_cached_object(
+                String.as_str(cached_obj),
+                String.as_str(cached_stamp),
+                String.as_str(obj_key),
+                String.as_str(unit_o_path),
+            )
+        }
+        out_rebuilt = out_rebuilt + 1usize
+        Vec.push(inout obj_files, move unit_o_path)
+    }
+
+    let dead_strip_flag = detect_dead_strip_flag(String.as_str(cc_bin))
+    var link_args = Vec.[String].new()
+    if symbols { push_arg(inout link_args, "-g") }
+    push_arg(inout link_args, "-pthread")
+    for oi in 0usize..Vec.len(obj_files) {
+        push_arg(inout link_args, String.as_str(obj_files[oi]))
+    }
+    push_arg(inout link_args, "-o")
+    push_arg(inout link_args, out_path)
+    if Slice.len(dead_strip_flag) > 0usize {
+        push_arg(inout link_args, dead_strip_flag)
+    }
+    push_arg(inout link_args, "-lm")
+    let (ok_lk, rc_lk) = os.spawn_wait_strings(String.as_str(cc_bin), link_args)
+    let _ = os.remove_dir_all(tmp_s)
+    if (!ok_lk) or (rc_lk != 0) {
+        err_out = String.from_str("C linker failed")
+        return false
+    }
+    true
+}
+
+pub fn store_dirty_native_module_caches(
+    in prog: modules.Program,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in fps: Vec[module_cache.ModuleFingerprint],
+    in mod_ir_hit: Vec[u8],
+    cache_dir: Str,
+    emit_mod_elf_objs: bool,
+) needs Alloc {
+    let rm = rvsdg.build_and_optimize(pool, strings, sr)
+    for mi in 0usize..Vec.len(fps) {
+        if (mi < Vec.len(mod_ir_hit)) and (mod_ir_hit[mi] != 0u8) {
+            continue
+        }
+        let ir_art = module_cache.build_module_ir_artifact(fps[mi], rm)
+        let _ = module_cache.store_module_ir(cache_dir, ir_art)
+        let smod_art = module_cache.build_module_summary_artifact_with_ir(fps[mi], sr, rm)
+        let _ = module_cache.store_module_summary(cache_dir, smod_art)
+        if emit_mod_elf_objs {
+            var scratch_diags = diag.new()
+            match emit_native_cx.emit_module_x86_64_object_payload(prog, pool, strings, sr, fps[mi].module_id, inout scratch_diags) {
+                .Some(payload) => {
+                    match obj_formats.build_elf64_object(payload, obj_formats.ELF_EM_X86_64, obj_formats.ELF_OSABI_SYSV) {
+                        .Some(obj_bytes) => {
+                            let mk = String.as_str(fps[mi].module_cache_key)
+                            let op = module_cache.native_object_cache_path(cache_dir, mk)
+                            let sp = module_cache.native_object_stamp_path(cache_dir, mk)
+                            let _ = module_cache.store_cached_object_bytes(
+                                String.as_str(op),
+                                String.as_str(sp),
+                                mk,
+                                Vec.as_slice(obj_bytes),
+                            )
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
 fn parse_emit_value(val: Str) -> (bool, u8) {
     if val == "exe" {
         return (true, EMIT_EXE)
@@ -833,6 +1055,8 @@ fn build_single_artifact(
     symbols: bool,
     cache_dir_arg: Str,
     no_cache: bool,
+    incremental: bool,
+    cache_stats: bool,
     in load_opts: modules.LoadOptions,
 ) -> i32 needs Alloc {
     if emit_obj and emit_staticlib {
@@ -962,7 +1186,65 @@ fn build_single_artifact(
         }
     }
 
-    if has_cache_dir and has_cache_key and (Vec.len(diags.items) == 0usize) {
+    let want_inc = incremental or cache_stats
+    let pre_split_c = pre_use_c and want_inc and (emit_kind == EMIT_EXE) and (!keep_c) and
+        (Vec.len(prog.modules) > 1usize) and (!ast_ffi)
+    var has_mod_fps = false
+    var mod_fps = Vec.[module_cache.ModuleFingerprint].new()
+    var mod_hit = Vec.[u8].new()
+    var cached_mod_count: usize = 0usize
+    if want_inc and has_cache_dir {
+        let mode_tag = if pre_use_c {
+            String.from_str("build-c")
+        } else {
+            String.fmt("native:{}:{}", target_triple, if emit_staticlib { "staticlib" } else if emit_obj { "obj" } else { "exe" })
+        }
+        match module_cache.compute_program_module_fingerprints(
+            prog,
+            pool,
+            sm,
+            strings,
+            String.as_str(mode_tag),
+            no_cache,
+            String.as_str(cache_dir),
+        ) {
+            .Some(fps) => {
+                has_mod_fps = true
+                let n = Vec.len(fps)
+                for mi in 0usize..n {
+                    let is_hit = if pre_use_c {
+                        match module_cache.verify_module_summary_hit(String.as_str(cache_dir), fps[mi]) {
+                            .Some(_) => true,
+                            .None => false,
+                        }
+                    } else {
+                        match module_cache.verify_module_ir_hit(String.as_str(cache_dir), fps[mi]) {
+                            .Some(_) => true,
+                            .None => false,
+                        }
+                    }
+                    if is_hit {
+                        cached_mod_count = cached_mod_count + 1usize
+                        Vec.push(inout mod_hit, 1u8)
+                    } else {
+                        Vec.push(inout mod_hit, 0u8)
+                    }
+                }
+                mod_fps = move fps
+            }
+            .None => {}
+        }
+    }
+
+    var nobj_cache_valid = true
+    if (!pre_use_c) and emit_obj and want_inc and has_cache_dir and has_cache_key {
+        let nobj_p = module_cache.native_object_cache_path(String.as_str(cache_dir), String.as_str(cache_key))
+        let nobj_s = module_cache.native_object_stamp_path(String.as_str(cache_dir), String.as_str(cache_key))
+        nobj_cache_valid = module_cache.verify_cached_object_hit(String.as_str(nobj_p), String.as_str(nobj_s), String.as_str(cache_key))
+    }
+    let all_mods_valid = (!want_inc) or (has_mod_fps and (cached_mod_count == Vec.len(mod_fps)))
+
+    if has_cache_dir and has_cache_key and (Vec.len(diags.items) == 0usize) and all_mods_valid and nobj_cache_valid {
         let stamp_path = build_cache.build_stamp_path(String.as_str(cache_dir), String.as_str(pre_out))
         let req_exec = if pre_use_c { emit_kind == EMIT_EXE } else { target_is_executable(target_triple, emit_obj or emit_staticlib) }
         if build_cache.verify_build_cache_hit(
@@ -982,6 +1264,28 @@ fn build_single_artifact(
                 }
                 build_cache.refresh_stale_output_mtimes(deps, String.as_str(pre_out), has_header, header_path)
             }
+            if want_inc {
+                let msg = String.fmt("incremental build: {} cached, 0 rebuilt\n", Vec.len(prog.modules))
+                let _ = os.write_stdout(String.as_str(msg))
+            }
+            return 0
+        }
+    }
+
+    if (!pre_use_c) and emit_obj and want_inc and has_cache_dir and has_cache_key and (Vec.len(diags.items) == 0usize) and all_mods_valid and nobj_cache_valid {
+        let nobj_p = module_cache.native_object_cache_path(String.as_str(cache_dir), String.as_str(cache_key))
+        if build_cache.copy_file_atomic(String.as_str(nobj_p), String.as_str(pre_out), false) {
+            if has_depfile {
+                if !build_cache.write_depfile(depfile_path, String.as_str(pre_out), prog, pool, strings) {
+                    let msg = String.fmt("stria {}: cannot write depfile '{}'\n", cmd_label, depfile_path)
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+            }
+            let stamp_path = build_cache.build_stamp_path(String.as_str(cache_dir), String.as_str(pre_out))
+            let _ = build_cache.store_build_cache_stamp(String.as_str(stamp_path), String.as_str(cache_key), String.as_str(pre_out), false, "")
+            let msg = String.fmt("incremental build: {} cached, 0 rebuilt\n", Vec.len(prog.modules))
+            let _ = os.write_stdout(String.as_str(msg))
             return 0
         }
     }
@@ -1019,23 +1323,47 @@ fn build_single_artifact(
 
     if use_c {
         var c_err = String.new()
-        if !compile_c11_output(
-            prog,
-            pool,
-            strings,
-            sr,
-            sm,
-            String.as_str(resolved_out),
-            emit_kind,
-            header_path,
-            has_header,
-            cc_arg,
-            release_mode,
-            keep_c,
-            symbols,
-            inout diags,
-            inout c_err,
-        ) {
+        var split_cached: usize = 0usize
+        var split_rebuilt: usize = Vec.len(prog.modules)
+        let use_split_c = pre_split_c and (!uses_ffi)
+        let c_ok = if use_split_c {
+            compile_split_c11_output(
+                pool,
+                strings,
+                sr,
+                sm,
+                String.as_str(resolved_out),
+                cc_arg,
+                release_mode,
+                symbols,
+                String.as_str(cache_dir),
+                has_cache_dir,
+                no_cache,
+                inout diags,
+                inout split_cached,
+                inout split_rebuilt,
+                inout c_err,
+            )
+        } else {
+            compile_c11_output(
+                prog,
+                pool,
+                strings,
+                sr,
+                sm,
+                String.as_str(resolved_out),
+                emit_kind,
+                header_path,
+                has_header,
+                cc_arg,
+                release_mode,
+                keep_c,
+                symbols,
+                inout diags,
+                inout c_err,
+            )
+        }
+        if !c_ok {
             if diag.has_errors(diags) {
                 let report = diag.render_human(diags, sm)
                 let _ = os.write_stderr(String.as_str(report))
@@ -1064,6 +1392,18 @@ fn build_single_artifact(
                 has_header,
                 header_path,
             )
+            if use_split_c and has_mod_fps {
+                for mi in 0usize..Vec.len(mod_fps) {
+                    if (mi >= Vec.len(mod_hit)) or (mod_hit[mi] == 0u8) {
+                        let art = module_cache.build_module_summary_artifact(mod_fps[mi], sr)
+                        let _ = module_cache.store_module_summary(String.as_str(cache_dir), art)
+                    }
+                }
+            }
+        }
+        if want_inc {
+            let msg = String.fmt("incremental build: {} cached, {} rebuilt\n", split_cached, split_rebuilt)
+            let _ = os.write_stdout(String.as_str(msg))
         }
         return 0
     }
@@ -1121,6 +1461,26 @@ fn build_single_artifact(
             false,
             "",
         )
+        if emit_obj and want_inc {
+            let nobj_p = module_cache.native_object_cache_path(String.as_str(cache_dir), String.as_str(cache_key))
+            let nobj_s = module_cache.native_object_stamp_path(String.as_str(cache_dir), String.as_str(cache_key))
+            let _ = module_cache.store_cached_object(
+                String.as_str(nobj_p),
+                String.as_str(nobj_s),
+                String.as_str(cache_key),
+                String.as_str(resolved_out),
+            )
+        }
+    }
+    if (Vec.len(diags.items) == 0usize) and want_inc and has_cache_dir and has_mod_fps and (!uses_ffi) {
+        let emit_mod_objs = (target_triple == "x86_64-linux-elf") and (!emit_staticlib)
+        store_dirty_native_module_caches(prog, pool, strings, sr, mod_fps, mod_hit, String.as_str(cache_dir), emit_mod_objs)
+    }
+    if want_inc {
+        let total_mods = Vec.len(prog.modules)
+        let rebuilt_mods = if total_mods >= cached_mod_count { total_mods - cached_mod_count } else { total_mods }
+        let msg = String.fmt("incremental build: {} cached, {} rebuilt\n", cached_mod_count, rebuilt_mods)
+        let _ = os.write_stdout(String.as_str(msg))
     }
     0
 }
@@ -1289,6 +1649,8 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc {
     var symbols = false
     var cache_dir_arg = ""
     var no_cache = false
+    var incremental = false
+    var cache_stats = false
     var offline = false
     var overrides = Vec.[lockfile.DepOverride].new()
 
@@ -1431,6 +1793,12 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc {
         } else if arg == "--no-cache" {
             no_cache = true
             i = i + 1usize
+        } else if arg == "--incremental" {
+            incremental = true
+            i = i + 1usize
+        } else if arg == "--cache-stats" {
+            cache_stats = true
+            i = i + 1usize
         } else if arg == "--offline" {
             offline = true
             i = i + 1usize
@@ -1515,6 +1883,8 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc {
         symbols,
         cache_dir_arg,
         no_cache,
+        incremental,
+        cache_stats,
         load_opts,
     )
 }
