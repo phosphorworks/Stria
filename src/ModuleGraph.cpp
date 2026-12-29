@@ -250,9 +250,27 @@ private:
         for (auto& dep : m.pathDeps) {
             if (const auto it = m_opts.depOverrides.find(dep.alias); it != m_opts.depOverrides.end()) {
                 dep.path = canonicalOrSelf(it->second);
+                dep.fromGitRepo = false;
+                dep.gitVendored = false;
+                dep.gitRepoRoot.clear();
+                dep.gitUrl.clear();
+                dep.gitRev.clear();
+                dep.gitSubdir.clear();
             }
         }
     }
+
+    enum class DepManifestState : uint8_t {
+        Missing,
+        Failed,
+        Loaded,
+    };
+
+    struct CachedDepManifest
+    {
+        DepManifestState state = DepManifestState::Missing;
+        Manifest manifest;
+    };
 
     // Map canonical file path -> loaded module index (once completed).
     std::unordered_map<std::string, uint32_t> m_fileToModId;
@@ -260,8 +278,8 @@ private:
     std::vector<std::string> m_modDeclaredPaths;
     // Active DFS stack of canonical file paths and module names for cycle reporting.
     std::vector<std::pair<std::string, std::string>> m_activeStack;
-    // Cached path dependency manifests keyed by canonical dep directory path (`nullopt` = failed load).
-    std::unordered_map<std::string, std::optional<Manifest>> m_depManifests;
+    // Cached path dependency manifests keyed by canonical dep directory path.
+    std::unordered_map<std::string, CachedDepManifest> m_depManifests;
     // Canonical root directories of direct path dependencies explicitly authorized by root `allow_ffi_deps`.
     std::unordered_set<std::string> m_allowedFfiDepRoots;
 
@@ -275,32 +293,46 @@ private:
         bool isStd = false;
     };
 
-    const Manifest* loadDepManifestCached(const std::filesystem::path& depDir)
+    const Manifest* loadDepManifestCached(const std::filesystem::path& depDir, const PathDependency* parentDep,
+                                          bool& outFailed)
     {
+        outFailed = false;
         const std::string key = depDir.string();
         auto it = m_depManifests.find(key);
         if (it != m_depManifests.end()) {
-            return it->second ? &(*it->second) : nullptr;
+            outFailed = (it->second.state == DepManifestState::Failed);
+            return (it->second.state == DepManifestState::Loaded) ? &it->second.manifest : nullptr;
         }
         const auto depMf = depDir / "stria.toml";
         if (!fileExists(depMf)) {
-            m_depManifests.emplace(key, std::nullopt);
+            m_depManifests.emplace(key, CachedDepManifest{DepManifestState::Missing, {}});
             return nullptr;
         }
         Manifest dm;
         if (loadManifest(depMf, dm, m_diags)) {
+            if (parentDep != nullptr && parentDep->fromGitRepo) {
+                dm.fromGitRepo = true;
+                dm.gitVendored = parentDep->gitVendored;
+                dm.gitRepoRoot = parentDep->gitRepoRoot;
+                dm.gitUrl = parentDep->gitUrl;
+                dm.gitRev = parentDep->gitRev;
+                dm.gitSubdir = parentDep->gitSubdir;
+            }
             const Manifest* rootCtx = m_out.manifest ? &(*m_out.manifest) : nullptr;
             if (auto resolved = resolveManifestDependencies(dm, m_opts.depOverrides, m_opts.offline, rootCtx);
                 !resolved) {
                 m_diags.error(resolved.error().code, Span{}, resolved.error().message);
-                m_depManifests.emplace(key, std::nullopt);
+                m_depManifests.emplace(key, CachedDepManifest{DepManifestState::Failed, {}});
+                outFailed = true;
                 return nullptr;
             }
             applyDepOverrides(dm);
-            auto inserted = m_depManifests.emplace(key, std::move(dm)).first;
-            return &(*inserted->second);
+            auto inserted =
+                m_depManifests.emplace(key, CachedDepManifest{DepManifestState::Loaded, std::move(dm)}).first;
+            return &inserted->second.manifest;
         }
-        m_depManifests.emplace(key, std::nullopt);
+        m_depManifests.emplace(key, CachedDepManifest{DepManifestState::Failed, {}});
+        outFailed = true;
         return nullptr;
     }
 
@@ -325,7 +357,11 @@ private:
                 if (dep.alias != firstSeg) {
                     continue;
                 }
-                const Manifest* depManifest = loadDepManifestCached(dep.path);
+                bool depManifestFailed = false;
+                const Manifest* depManifest = loadDepManifestCached(dep.path, &dep, depManifestFailed);
+                if (depManifestFailed) {
+                    return std::nullopt;
+                }
                 std::filesystem::path depSrcRoot = dep.path;
                 if (depManifest) {
                     depSrcRoot = depManifest->rootDir / depManifest->srcDir;

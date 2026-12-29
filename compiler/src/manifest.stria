@@ -19,6 +19,25 @@ pub const DEP_REGISTRY: u8 = 3u8
 pub struct PathDep {
     alias: String,
     path: String,
+    git_repo_root: String,
+    git_url: String,
+    git_rev: String,
+    git_subdir: String,
+    from_git_repo: bool,
+    git_vendored: bool,
+}
+
+pub fn make_path_dep(alias: Str, path: Str) -> PathDep needs Alloc {
+    PathDep.{
+        alias: String.from_str(alias),
+        path: String.from_str(path),
+        git_repo_root: String.new(),
+        git_url: String.new(),
+        git_rev: String.new(),
+        git_subdir: String.new(),
+        from_git_repo: false,
+        git_vendored: false,
+    }
 }
 
 pub struct DepSpec {
@@ -28,6 +47,7 @@ pub struct DepSpec {
     raw_path: String,
     git_url: String,
     rev: String,
+    subdir: String,
     url: String,
     sha256: String,
     registry: String,
@@ -96,6 +116,12 @@ pub struct Manifest {
     truncate_diff: u32,
     root_dir: String,
     manifest_path: String,
+    git_repo_root: String,
+    git_url: String,
+    git_rev: String,
+    git_subdir: String,
+    from_git_repo: bool,
+    git_vendored: bool,
 }
 
 pub fn empty() -> Manifest needs Alloc {
@@ -123,6 +149,12 @@ pub fn empty() -> Manifest needs Alloc {
         truncate_diff: 4096u32,
         root_dir: String.new(),
         manifest_path: String.new(),
+        git_repo_root: String.new(),
+        git_url: String.new(),
+        git_rev: String.new(),
+        git_subdir: String.new(),
+        from_git_repo: false,
+        git_vendored: false,
     }
 }
 
@@ -358,6 +390,43 @@ pub fn is_safe_relative_path(value: Str) -> bool {
         return false
     }
     (!has_unsafe_path_chars(value)) and (!has_traversal_segment(value))
+}
+
+pub fn is_valid_git_subdir(value: Str) -> bool {
+    let n = Slice.len(value)
+    if (n == 0usize) or (value[0usize] == '-') or (value[0usize] == '/') or (value[n - 1usize] == '/') {
+        return false
+    }
+    if (n >= 2usize) and (value[1usize] == ':') {
+        return false
+    }
+    if has_unsafe_path_chars(value) {
+        return false
+    }
+    for i in 0usize..n {
+        if value[i] <= 0x20u8 {
+            return false
+        }
+    }
+    var pos: usize = 0usize
+    loop {
+        var sep = pos
+        loop {
+            if (sep >= n) or (value[sep] == '/') {
+                break
+            }
+            sep = sep + 1usize
+        }
+        let seg = Slice.sub(value, pos, sep)
+        if (Slice.len(seg) == 0usize) or (seg == ".") or (seg == "..") {
+            return false
+        }
+        if sep >= n {
+            break
+        }
+        pos = sep + 1usize
+    }
+    true
 }
 
 pub fn is_safe_ffi_identifier(value: Str) -> bool {
@@ -958,6 +1027,7 @@ fn parse_dependencies_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout 
         var has_path = false
         var has_git = false
         var has_rev = false
+        var has_subdir = false
         var has_url = false
         var has_sha256 = false
         var has_registry = false
@@ -966,6 +1036,7 @@ fn parse_dependencies_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout 
         var path_v = String.new()
         var git_v = String.new()
         var rev_v = String.new()
+        var subdir_v = String.new()
         var url_v = String.new()
         var sha256_v = String.new()
         var reg_v = String.new()
@@ -982,6 +1053,10 @@ fn parse_dependencies_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout 
         }
         if !read_opt_str(doc, dep_val, "rev", inout rev_v, inout has_rev) {
             manifest_err(inout diags, path, "expected string for dependency 'rev'")
+            return false
+        }
+        if !read_opt_str(doc, dep_val, "subdir", inout subdir_v, inout has_subdir) {
+            manifest_err(inout diags, path, "expected string for dependency 'subdir'")
             return false
         }
         if !read_opt_str(doc, dep_val, "url", inout url_v, inout has_url) {
@@ -1015,6 +1090,10 @@ fn parse_dependencies_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout 
         }
 
         if has_path {
+            if has_subdir {
+                manifest_err(inout diags, path, "'subdir' is supported only for git dependencies")
+                return false
+            }
             if has_rev or has_sha256 or has_version or has_pkg or String.is_empty(path_v) {
                 manifest_err(inout diags, path, "invalid path dependency specification")
                 return false
@@ -1029,8 +1108,7 @@ fn parse_dependencies_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout 
             let rel_path = String.as_str(path_v)
             let joined = path_join(String.as_str(m.root_dir), rel_path)
             let norm = path_normalize(String.as_str(joined))
-            let norm_copy = String.from_str(String.as_str(norm))
-            Vec.push(inout m.path_deps, PathDep.{ alias: String.from_str(dep_alias), path: move norm_copy })
+            Vec.push(inout m.path_deps, make_path_dep(dep_alias, String.as_str(norm)))
             Vec.push(
                 inout m.deps,
                 DepSpec.{
@@ -1040,6 +1118,7 @@ fn parse_dependencies_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout 
                     raw_path: move path_v,
                     git_url: String.new(),
                     rev: String.new(),
+                    subdir: String.new(),
                     url: String.new(),
                     sha256: String.new(),
                     registry: String.new(),
@@ -1054,7 +1133,7 @@ fn parse_dependencies_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout 
             }
             for ki in 0usize..toml.TomlDoc.table_len(doc, dep_val) {
                 let k = toml.TomlDoc.table_key_at(doc, dep_val, ki) ?? ""
-                if (k != "git") and (k != "rev") {
+                if (k != "git") and (k != "rev") and (k != "subdir") {
                     manifest_err(inout diags, path, "unsupported key in git dependency (git dependencies require pinned 'rev')")
                     return false
                 }
@@ -1067,6 +1146,10 @@ fn parse_dependencies_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout 
                 manifest_err(inout diags, path, "git dependency requires a pinned 40-character hexadecimal 'rev'")
                 return false
             }
+            if has_subdir and (!is_valid_git_subdir(String.as_str(subdir_v))) {
+                manifest_err(inout diags, path, "invalid 'subdir' in git dependency")
+                return false
+            }
             let rev_low = to_lower_ascii(String.as_str(rev_v))
             Vec.push(
                 inout m.deps,
@@ -1077,6 +1160,7 @@ fn parse_dependencies_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout 
                     raw_path: String.new(),
                     git_url: move git_v,
                     rev: move rev_low,
+                    subdir: move subdir_v,
                     url: String.new(),
                     sha256: String.new(),
                     registry: String.new(),
@@ -1085,6 +1169,10 @@ fn parse_dependencies_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout 
                 },
             )
         } else if has_url {
+            if has_subdir {
+                manifest_err(inout diags, path, "'subdir' is supported only for git dependencies")
+                return false
+            }
             if has_rev or has_version or has_pkg {
                 manifest_err(inout diags, path, "unexpected key in url dependency")
                 return false
@@ -1114,6 +1202,7 @@ fn parse_dependencies_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout 
                     raw_path: String.new(),
                     git_url: String.new(),
                     rev: String.new(),
+                    subdir: String.new(),
                     url: move url_v,
                     sha256: move sha_low,
                     registry: String.new(),
@@ -1122,6 +1211,10 @@ fn parse_dependencies_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout 
                 },
             )
         } else {
+            if has_subdir {
+                manifest_err(inout diags, path, "'subdir' is supported only for git dependencies")
+                return false
+            }
             if has_rev or has_sha256 {
                 manifest_err(inout diags, path, "unexpected key in registry dependency")
                 return false
@@ -1158,6 +1251,7 @@ fn parse_dependencies_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout 
                     raw_path: String.new(),
                     git_url: String.new(),
                     rev: String.new(),
+                    subdir: String.new(),
                     url: String.new(),
                     sha256: String.new(),
                     registry: move reg_v,
@@ -1708,4 +1802,20 @@ test "manifest parses workspace vendor registries and pinned remote dependencies
     assert(!is_safe_archive_url("https://"))
     assert(!is_safe_archive_url("https://-evil/a.tar.gz"))
     assert(!is_safe_git_url("file://"))
+    assert(is_valid_git_subdir("stria-wayland"))
+    assert(is_valid_git_subdir("packages/stria-vulkan"))
+    assert(!is_valid_git_subdir(""))
+    assert(!is_valid_git_subdir("."))
+    assert(!is_valid_git_subdir(".."))
+    assert(!is_valid_git_subdir("../escape"))
+    assert(!is_valid_git_subdir("a/./b"))
+    assert(!is_valid_git_subdir("/abs"))
+    assert(!is_valid_git_subdir("a/"))
+    assert(!is_valid_git_subdir("a//b"))
+    assert(!is_valid_git_subdir("a\\b"))
+    assert(!is_valid_git_subdir("C:foo"))
+    assert(!is_valid_git_subdir("-flag"))
+    assert(!is_valid_git_subdir("a b"))
+    assert(!is_valid_git_subdir(" a"))
+    assert(!is_valid_git_subdir("a\tb"))
 }

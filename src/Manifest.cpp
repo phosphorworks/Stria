@@ -288,8 +288,9 @@ bool parseInlineStringTable(std::string_view s, std::vector<std::pair<std::strin
             ++pos;
         }
         if (pos >= s.size() || s[pos] != '"') {
-            if (key == "path" || key == "git" || key == "rev" || key == "url" || key == "sha256" || key == "registry"
-                || key == "version" || key == "package" || key == "index" || key == "branch" || key == "tag") {
+            if (key == "path" || key == "git" || key == "rev" || key == "subdir" || key == "url" || key == "sha256"
+                || key == "registry" || key == "version" || key == "package" || key == "index" || key == "branch"
+                || key == "tag") {
                 return false;
             }
             // Skip non-string metadata values (e.g. `features = [...]`) while respecting brackets/braces/quotes.
@@ -400,6 +401,13 @@ bool finalizeDependencyEntry(const std::filesystem::path& manifestPath, uint32_t
 
     if (hasPath) {
         for (const auto& [k, v] : kv) {
+            if (k == "subdir") {
+                diags.error("E_MANIFEST_PARSE", Span{},
+                            manifestPath.string() + ":" + std::to_string(errLine)
+                                + ": 'subdir' is supported only for git dependencies (dependency '" + spec.alias
+                                + "')");
+                return false;
+            }
             if (k != "path") {
                 diags.error("E_MANIFEST_PARSE", Span{},
                             manifestPath.string() + ":" + std::to_string(errLine) + ": unexpected key '" + k
@@ -427,7 +435,7 @@ bool finalizeDependencyEntry(const std::filesystem::path& manifestPath, uint32_t
 
     if (hasGit) {
         for (const auto& [k, v] : kv) {
-            if (k != "git" && k != "rev") {
+            if (k != "git" && k != "rev" && k != "subdir") {
                 diags.error("E_MANIFEST_PARSE", Span{},
                             manifestPath.string() + ":" + std::to_string(errLine) + ": unsupported key '" + k
                                 + "' in git dependency '" + spec.alias + "' (git dependencies require pinned 'rev')");
@@ -448,6 +456,15 @@ bool finalizeDependencyEntry(const std::filesystem::path& manifestPath, uint32_t
                             + "' requires a pinned 40-character hexadecimal 'rev'");
             return false;
         }
+        if (const auto subIt = kv.find("subdir"); subIt != kv.end()) {
+            if (!isValidGitSubdir(subIt->second)) {
+                diags.error("E_MANIFEST_PARSE", Span{},
+                            manifestPath.string() + ":" + std::to_string(errLine) + ": invalid 'subdir' '"
+                                + subIt->second + "' in git dependency '" + spec.alias + "'");
+                return false;
+            }
+            spec.subdir = subIt->second;
+        }
         spec.kind = DepKind::Git;
         spec.gitUrl = gitUrl;
         spec.rev = toLowerAscii(revIt->second);
@@ -457,6 +474,13 @@ bool finalizeDependencyEntry(const std::filesystem::path& manifestPath, uint32_t
 
     if (hasUrl) {
         for (const auto& [k, v] : kv) {
+            if (k == "subdir") {
+                diags.error("E_MANIFEST_PARSE", Span{},
+                            manifestPath.string() + ":" + std::to_string(errLine)
+                                + ": 'subdir' is supported only for git dependencies (dependency '" + spec.alias
+                                + "')");
+                return false;
+            }
             if (k != "url" && k != "sha256") {
                 diags.error("E_MANIFEST_PARSE", Span{},
                             manifestPath.string() + ":" + std::to_string(errLine) + ": unexpected key '" + k
@@ -487,6 +511,12 @@ bool finalizeDependencyEntry(const std::filesystem::path& manifestPath, uint32_t
 
     // Registry dependency
     for (const auto& [k, v] : kv) {
+        if (k == "subdir") {
+            diags.error("E_MANIFEST_PARSE", Span{},
+                        manifestPath.string() + ":" + std::to_string(errLine)
+                            + ": 'subdir' is supported only for git dependencies (dependency '" + spec.alias + "')");
+            return false;
+        }
         if (k != "registry" && k != "version" && k != "package") {
             diags.error("E_MANIFEST_PARSE", Span{},
                         manifestPath.string() + ":" + std::to_string(errLine) + ": unexpected key '" + k
@@ -1719,6 +1749,38 @@ bool isSafeRelativePath(std::string_view value)
     }
     if (hasUnsafePathChars(value) || hasTraversalSegment(value)) {
         return false;
+    }
+    return true;
+}
+
+bool isValidGitSubdir(std::string_view value)
+{
+    if (value.empty() || value.front() == '-' || value.front() == '/' || value.back() == '/') {
+        return false;
+    }
+    if (value.size() >= 2U && value[1] == ':') {
+        return false;
+    }
+    if (hasUnsafePathChars(value)) {
+        return false;
+    }
+    for (char c : value) {
+        if (static_cast<unsigned char>(c) <= 0x20U) {
+            return false;
+        }
+    }
+    size_t pos = 0;
+    while (pos <= value.size()) {
+        const size_t slash = value.find('/', pos);
+        const std::string_view seg =
+            (slash == std::string_view::npos) ? value.substr(pos) : value.substr(pos, slash - pos);
+        if (seg.empty() || seg == "." || seg == "..") {
+            return false;
+        }
+        if (slash == std::string_view::npos) {
+            break;
+        }
+        pos = slash + 1U;
     }
     return true;
 }

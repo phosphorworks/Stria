@@ -23,6 +23,12 @@ struct PathDependency
 {
     std::string alias;
     std::filesystem::path path;
+    std::filesystem::path gitRepoRoot = {};
+    std::string gitUrl = {};
+    std::string gitRev = {};
+    std::string gitSubdir = {};
+    bool fromGitRepo = false;
+    bool gitVendored = false;
 };
 
 enum class DepKind : uint8_t {
@@ -40,6 +46,7 @@ struct DependencySpec
     std::string rawPath;
     std::string gitUrl;
     std::string rev;
+    std::string subdir;
     std::string url;
     std::string sha256;
     std::string registry;
@@ -107,6 +114,12 @@ struct Manifest
     uint32_t truncateDiff = 4096;
     std::filesystem::path rootDir;
     std::filesystem::path manifestPath;
+    std::filesystem::path gitRepoRoot;
+    std::string gitUrl;
+    std::string gitRev;
+    std::string gitSubdir;
+    bool fromGitRepo = false;
+    bool gitVendored = false;
 
     [[nodiscard]] bool isVirtualWorkspace() const
     {
@@ -137,6 +150,7 @@ bool isSafeFfiIdentifier(std::string_view value);
 bool isSafeDefineString(std::string_view value);
 bool isSafeCppStd(std::string_view value);
 bool isSafeRelativePath(std::string_view value);
+bool isValidGitSubdir(std::string_view value);
 bool isSafeSystemPath(std::string_view value);
 bool isSafeHeaderIncludePath(std::string_view value);
 

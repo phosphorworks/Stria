@@ -18,7 +18,7 @@ const MAX_COPY_DEPTH: usize = 64usize
 
 fn print_pkg_usage() {
     let _ = os.write_stderr("Usage:\n")
-    let _ = os.write_stderr("  stria pkg add <name> (--path <p> | --git <url> --rev <sha> | --url <url> --sha256 <hex> | --registry <reg> --version <ver>) [--project <dir>] [--offline]\n")
+    let _ = os.write_stderr("  stria pkg add <name> (--path <p> | --git <url> --rev <sha> [--subdir <path>] | --url <url> --sha256 <hex> | --registry <reg> --version <ver>) [--project <dir>] [--offline]\n")
     let _ = os.write_stderr("  stria pkg remove <name> [--project <dir>] [--offline]\n")
     let _ = os.write_stderr("  stria pkg update [name] [--project <dir>] [--offline]\n")
     let _ = os.write_stderr("  stria pkg tree [project_dir] [--offline] [--override <name>=<path>]\n")
@@ -514,13 +514,34 @@ fn format_tree_source_tag(
         return move out
     }
     if spec.kind == manifest.DEP_PATH {
-        let rel = lockfile.path_relative(String.as_str(resolved.dir), lock_root_dir)
-        let s = String.fmt(" (path: {})", String.as_str(rel))
-        String.push_str(inout out, String.as_str(s))
+        if resolved.kind == manifest.DEP_GIT {
+            let (is_g, gurl, grev) = lockfile.extract_git_url_rev_from_source(String.as_str(resolved.source))
+            if is_g {
+                let short_rev = if Slice.len(grev) >= 8usize { Slice.sub(grev, 0usize, 8usize) } else { grev }
+                let s = if String.is_empty(resolved.subdir) {
+                    String.fmt(" (git: {}@{})", gurl, short_rev)
+                } else {
+                    String.fmt(" (git: {}@{}:{})", gurl, short_rev, String.as_str(resolved.subdir))
+                }
+                String.push_str(inout out, String.as_str(s))
+            } else {
+                let rel = lockfile.path_relative(String.as_str(resolved.dir), lock_root_dir)
+                let s = String.fmt(" (path: {})", String.as_str(rel))
+                String.push_str(inout out, String.as_str(s))
+            }
+        } else {
+            let rel = lockfile.path_relative(String.as_str(resolved.dir), lock_root_dir)
+            let s = String.fmt(" (path: {})", String.as_str(rel))
+            String.push_str(inout out, String.as_str(s))
+        }
     } else if spec.kind == manifest.DEP_GIT {
         let rev_s = String.as_str(spec.rev)
         let short_rev = if Slice.len(rev_s) >= 8usize { Slice.sub(rev_s, 0usize, 8usize) } else { rev_s }
-        let s = String.fmt(" (git: {}@{})", String.as_str(spec.git_url), short_rev)
+        let s = if String.is_empty(spec.subdir) {
+            String.fmt(" (git: {}@{})", String.as_str(spec.git_url), short_rev)
+        } else {
+            String.fmt(" (git: {}@{}:{})", String.as_str(spec.git_url), short_rev, String.as_str(spec.subdir))
+        }
         String.push_str(inout out, String.as_str(s))
     } else if spec.kind == manifest.DEP_URL {
         let s = String.fmt(" (url: {})", String.as_str(spec.url))
@@ -613,6 +634,8 @@ fn run_pkg_add(args: view [Str]) -> i32 needs Alloc {
     var has_git = false
     var rev_val = ""
     var has_rev = false
+    var subdir_val = ""
+    var has_subdir = false
     var url_val = ""
     var has_url = false
     var sha256_val = ""
@@ -671,6 +694,18 @@ fn run_pkg_add(args: view [Str]) -> i32 needs Alloc {
         } else if tstr.starts_with(arg, "--rev=") {
             rev_val = Slice.sub(arg, 6usize, Slice.len(arg))
             has_rev = true
+            i = i + 1usize
+        } else if arg == "--subdir" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria pkg add: missing value for '--subdir'\n")
+                return 1
+            }
+            subdir_val = args[i + 1usize]
+            has_subdir = true
+            i = i + 2usize
+        } else if tstr.starts_with(arg, "--subdir=") {
+            subdir_val = Slice.sub(arg, 9usize, Slice.len(arg))
+            has_subdir = true
             i = i + 1usize
         } else if arg == "--url" {
             if (i + 1usize) >= argc {
@@ -784,6 +819,10 @@ fn run_pkg_add(args: view [Str]) -> i32 needs Alloc {
 
     var value_expr = String.new()
     if has_path {
+        if has_subdir {
+            let _ = os.write_stderr("stria pkg add: '--subdir' is supported only for '--git' dependencies\n")
+            return 1
+        }
         if has_rev or has_sha256 or has_ver or has_pkg or (Slice.len(path_val) == 0usize) {
             let _ = os.write_stderr("stria pkg add: invalid flags for '--path' dependency\n")
             return 1
@@ -814,8 +853,27 @@ fn run_pkg_add(args: view [Str]) -> i32 needs Alloc {
         let rev_low = manifest.to_lower_ascii(rev_val)
         let esc_g = lockfile.escape_toml_string(git_val)
         let esc_r = lockfile.escape_toml_string(String.as_str(rev_low))
-        value_expr = String.fmt("{{ git = {}, rev = {} }}", String.as_str(esc_g), String.as_str(esc_r))
+        if has_subdir {
+            if !manifest.is_valid_git_subdir(subdir_val) {
+                let msg = String.fmt("stria pkg add: invalid '--subdir' path '{}'\n", subdir_val)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+            let esc_sd = lockfile.escape_toml_string(subdir_val)
+            value_expr = String.fmt(
+                "{{ git = {}, rev = {}, subdir = {} }}",
+                String.as_str(esc_g),
+                String.as_str(esc_r),
+                String.as_str(esc_sd),
+            )
+        } else {
+            value_expr = String.fmt("{{ git = {}, rev = {} }}", String.as_str(esc_g), String.as_str(esc_r))
+        }
     } else if has_url {
+        if has_subdir {
+            let _ = os.write_stderr("stria pkg add: '--subdir' is supported only for '--git' dependencies\n")
+            return 1
+        }
         if has_rev or has_ver or has_pkg {
             let _ = os.write_stderr("stria pkg add: invalid flags for '--url' dependency\n")
             return 1
@@ -834,6 +892,10 @@ fn run_pkg_add(args: view [Str]) -> i32 needs Alloc {
         let esc_s = lockfile.escape_toml_string(String.as_str(sha_low))
         value_expr = String.fmt("{{ url = {}, sha256 = {} }}", String.as_str(esc_u), String.as_str(esc_s))
     } else {
+        if has_subdir {
+            let _ = os.write_stderr("stria pkg add: '--subdir' is supported only for '--git' dependencies\n")
+            return 1
+        }
         if has_rev or has_sha256 {
             let _ = os.write_stderr("stria pkg add: invalid flags for '--registry' dependency\n")
             return 1
@@ -1182,6 +1244,7 @@ fn run_pkg_update(args: view [Str]) -> i32 needs Alloc {
             lockfile.LockPackage.{
                 name: String.from_str(String.as_str(col.deps[di].name)),
                 source: String.from_str(String.as_str(col.deps[di].source)),
+                subdir: String.from_str(String.as_str(col.deps[di].subdir)),
                 digest: String.from_str(String.as_str(dig.digest)),
             },
         )
@@ -1250,6 +1313,7 @@ fn run_pkg_update(args: view [Str]) -> i32 needs Alloc {
                     lockfile.LockPackage.{
                         name: String.from_str(String.as_str(prev_loaded.lock.packages[prev_idx].name)),
                         source: String.from_str(String.as_str(prev_loaded.lock.packages[prev_idx].source)),
+                        subdir: String.from_str(String.as_str(prev_loaded.lock.packages[prev_idx].subdir)),
                         digest: String.from_str(String.as_str(prev_loaded.lock.packages[prev_idx].digest)),
                     },
                 )
@@ -1259,6 +1323,7 @@ fn run_pkg_update(args: view [Str]) -> i32 needs Alloc {
                     lockfile.LockPackage.{
                         name: String.from_str(String.as_str(built_lock.packages[pi].name)),
                         source: String.from_str(String.as_str(built_lock.packages[pi].source)),
+                        subdir: String.from_str(String.as_str(built_lock.packages[pi].subdir)),
                         digest: String.from_str(String.as_str(built_lock.packages[pi].digest)),
                     },
                 )
@@ -1577,6 +1642,7 @@ fn run_pkg_vendor(args: view [Str]) -> i32 needs Alloc {
                 lockfile.LockPackage.{
                     name: String.from_str(String.as_str(col.deps[di].name)),
                     source: String.from_str(String.as_str(col.deps[di].source)),
+                    subdir: String.from_str(String.as_str(col.deps[di].subdir)),
                     digest: String.from_str(String.as_str(dig.digest)),
                 },
             )

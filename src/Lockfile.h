@@ -23,6 +23,7 @@ struct LockPackage
     std::string name;
     std::string source;
     std::string digest;
+    std::string subdir = {};
 };
 
 struct Lockfile
@@ -65,6 +66,9 @@ private:
 
 // Compute a FIPS 180-4 SHA-256 digest encoded as 64 lowercase hexadecimal characters.
 std::string sha256Hex(std::string_view data);
+
+// Compute the deterministic shared clone cache key for a `(gitUrl, rev)` pair.
+std::string gitRepoCacheKey(std::string_view gitUrl, std::string_view rev);
 
 // Compute a deterministic SHA-256 digest ("sha256:<hex>") over a dependency's stria.toml and sorted .stria files.
 std::expected<std::string, LockError> computeDependencyDigest(const std::filesystem::path& depDir);

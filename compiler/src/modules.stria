@@ -190,6 +190,15 @@ fn resolve_std_dir(entry_dir: Str) -> String needs Alloc {
     String.new()
 }
 
+const DEP_MF_MISSING: u8 = 0u8
+const DEP_MF_FAILED: u8 = 1u8
+const DEP_MF_LOADED: u8 = 2u8
+
+struct DepManifestLookup {
+    state: u8,
+    idx: usize,
+}
+
 struct LoaderState {
     entry_base_dir: String,
     std_dir: String,
@@ -198,6 +207,7 @@ struct LoaderState {
     overrides: Vec[lockfile.DepOverride],
     target: target_info.TargetInfo,
     dep_manifest_dirs: Vec[String],
+    dep_manifest_states: Vec[u8],
     dep_manifests: Vec[manifest.Manifest],
     loaded_keys: Vec[String],
     loaded_ids: Vec[u32],
@@ -248,33 +258,71 @@ fn find_cached_dep_manifest(in st: LoaderState, dep_root: Str) -> Option[usize] 
     Option.[usize].None
 }
 
+fn ensure_dep_manifest_cached_with_git(
+    inout st: LoaderState,
+    in root_manifest: manifest.Manifest,
+    dep_root: Str,
+    from_git_repo: bool,
+    git_vendored: bool,
+    git_repo_root: Str,
+    git_url: Str,
+    git_rev: Str,
+    git_subdir: Str,
+    inout diags: diag.DiagBag,
+) -> DepManifestLookup needs Alloc {
+    let canon = os.canonicalize(dep_root)
+    let canon_s = String.as_str(canon)
+    match find_cached_dep_manifest(st, canon_s) {
+        .Some(idx) => {
+            return DepManifestLookup.{ state: st.dep_manifest_states[idx], idx: idx }
+        }
+        .None => {}
+    }
+    let mf_path = manifest.path_join(canon_s, "stria.toml")
+    if !os.file_exists(String.as_str(mf_path)) {
+        let idx = Vec.len(st.dep_manifests)
+        Vec.push(inout st.dep_manifest_dirs, move canon)
+        Vec.push(inout st.dep_manifest_states, DEP_MF_MISSING)
+        Vec.push(inout st.dep_manifests, manifest.empty())
+        return DepManifestLookup.{ state: DEP_MF_MISSING, idx: idx }
+    }
+    var m = manifest.load_manifest(String.as_str(mf_path), inout diags)
+    if !m.valid {
+        let idx = Vec.len(st.dep_manifests)
+        Vec.push(inout st.dep_manifest_dirs, move canon)
+        Vec.push(inout st.dep_manifest_states, DEP_MF_FAILED)
+        Vec.push(inout st.dep_manifests, manifest.empty())
+        return DepManifestLookup.{ state: DEP_MF_FAILED, idx: idx }
+    }
+    if from_git_repo {
+        m.from_git_repo = true
+        m.git_vendored = git_vendored
+        m.git_repo_root = String.from_str(git_repo_root)
+        m.git_url = String.from_str(git_url)
+        m.git_rev = String.from_str(git_rev)
+        m.git_subdir = String.from_str(git_subdir)
+    }
+    if !lockfile.resolve_dep_manifest_with_root(inout m, root_manifest, st.overrides, st.offline, inout diags) {
+        let idx = Vec.len(st.dep_manifests)
+        Vec.push(inout st.dep_manifest_dirs, move canon)
+        Vec.push(inout st.dep_manifest_states, DEP_MF_FAILED)
+        Vec.push(inout st.dep_manifests, manifest.empty())
+        return DepManifestLookup.{ state: DEP_MF_FAILED, idx: idx }
+    }
+    let idx = Vec.len(st.dep_manifests)
+    Vec.push(inout st.dep_manifest_dirs, move canon)
+    Vec.push(inout st.dep_manifest_states, DEP_MF_LOADED)
+    Vec.push(inout st.dep_manifests, move m)
+    DepManifestLookup.{ state: DEP_MF_LOADED, idx: idx }
+}
+
 fn ensure_dep_manifest_cached(
     inout st: LoaderState,
     in root_manifest: manifest.Manifest,
     dep_root: Str,
     inout diags: diag.DiagBag,
-) -> Option[usize] needs Alloc {
-    let canon = os.canonicalize(dep_root)
-    let canon_s = String.as_str(canon)
-    match find_cached_dep_manifest(st, canon_s) {
-        .Some(idx) => { return Option.[usize].Some(idx) }
-        .None => {}
-    }
-    let mf_path = manifest.path_join(canon_s, "stria.toml")
-    if !os.file_exists(String.as_str(mf_path)) {
-        return Option.[usize].None
-    }
-    var m = manifest.load_manifest(String.as_str(mf_path), inout diags)
-    if !m.valid {
-        return Option.[usize].None
-    }
-    if !lockfile.resolve_dep_manifest_with_root(inout m, root_manifest, st.overrides, st.offline, inout diags) {
-        return Option.[usize].None
-    }
-    let idx = Vec.len(st.dep_manifests)
-    Vec.push(inout st.dep_manifest_dirs, move canon)
-    Vec.push(inout st.dep_manifests, move m)
-    Option.[usize].Some(idx)
+) -> DepManifestLookup needs Alloc {
+    ensure_dep_manifest_cached_with_git(inout st, root_manifest, dep_root, false, false, "", "", "", "", inout diags)
 }
 
 fn try_resolve_dep_in_list(
@@ -291,20 +339,38 @@ fn try_resolve_dep_in_list(
         if String.as_str(path_deps[di].alias) == first_seg {
             let dep_root = String.as_str(path_deps[di].path)
             var dep_src = String.new()
-            match ensure_dep_manifest_cached(inout st, root_manifest, dep_root, inout diags) {
-                .Some(didx) => {
-                    dep_src = manifest.path_join(
-                        String.as_str(st.dep_manifests[didx].root_dir),
-                        String.as_str(st.dep_manifests[didx].src_dir),
-                    )
+            let mf_lookup = ensure_dep_manifest_cached_with_git(
+                inout st,
+                root_manifest,
+                dep_root,
+                path_deps[di].from_git_repo,
+                path_deps[di].git_vendored,
+                String.as_str(path_deps[di].git_repo_root),
+                String.as_str(path_deps[di].git_url),
+                String.as_str(path_deps[di].git_rev),
+                String.as_str(path_deps[di].git_subdir),
+                inout diags,
+            )
+            if mf_lookup.state == DEP_MF_FAILED {
+                return ResolvedImport.{
+                    found: false,
+                    path: String.new(),
+                    is_std: false,
+                    src_root: String.new(),
+                    pkg_root: String.new(),
+                    dep_alias: String.new(),
                 }
-                .None => {
-                    let dep_src_cand = manifest.path_join(dep_root, "src")
-                    if os.is_dir(String.as_str(dep_src_cand)) {
-                        dep_src = move dep_src_cand
-                    } else {
-                        dep_src = String.from_str(dep_root)
-                    }
+            } else if mf_lookup.state == DEP_MF_LOADED {
+                dep_src = manifest.path_join(
+                    String.as_str(st.dep_manifests[mf_lookup.idx].root_dir),
+                    String.as_str(st.dep_manifests[mf_lookup.idx].src_dir),
+                )
+            } else {
+                let dep_src_cand = manifest.path_join(dep_root, "src")
+                if os.is_dir(String.as_str(dep_src_cand)) {
+                    dep_src = move dep_src_cand
+                } else {
+                    dep_src = String.from_str(dep_root)
                 }
             }
             if !has_rest {
@@ -395,26 +461,33 @@ fn resolve_import_file(
         let canon_owner = if Slice.len(owner_pkg_root) > 0usize { os.canonicalize(owner_pkg_root) } else { String.new() }
         let canon_root = os.canonicalize(String.as_str(prog.manifest_data.root_dir))
         if (Slice.len(owner_pkg_root) > 0usize) and (String.as_str(canon_owner) != String.as_str(canon_root)) {
-            match ensure_dep_manifest_cached(inout st, prog.manifest_data, owner_pkg_root, inout diags) {
-                .Some(midx) => {
-                    // Snapshot owning dependency's path_deps before passing `inout st`.
-                    let dep_count = Vec.len(st.dep_manifests[midx].path_deps)
-                    var sub_deps = Vec.[manifest.PathDep].with_capacity(dep_count)
-                    for sdi in 0usize..dep_count {
-                        Vec.push(
-                            inout sub_deps,
-                            manifest.PathDep.{
-                                alias: String.from_str(String.as_str(st.dep_manifests[midx].path_deps[sdi].alias)),
-                                path: String.from_str(String.as_str(st.dep_manifests[midx].path_deps[sdi].path)),
-                            },
-                        )
-                    }
-                    let sub_res = try_resolve_dep_in_list(inout st, prog.manifest_data, sub_deps, first_seg, has_rest, rest, inout diags)
-                    if sub_res.found {
-                        return move sub_res
-                    }
+            let owner_lookup = ensure_dep_manifest_cached(inout st, prog.manifest_data, owner_pkg_root, inout diags)
+            if owner_lookup.state == DEP_MF_FAILED {
+                return ResolvedImport.{ found: false, path: String.new(), is_std: false, src_root: String.new(), pkg_root: String.new(), dep_alias: String.new() }
+            } else if owner_lookup.state == DEP_MF_LOADED {
+                let midx = owner_lookup.idx
+                // Snapshot owning dependency's path_deps before passing `inout st`.
+                let dep_count = Vec.len(st.dep_manifests[midx].path_deps)
+                var sub_deps = Vec.[manifest.PathDep].with_capacity(dep_count)
+                for sdi in 0usize..dep_count {
+                    Vec.push(
+                        inout sub_deps,
+                        manifest.PathDep.{
+                            alias: String.from_str(String.as_str(st.dep_manifests[midx].path_deps[sdi].alias)),
+                            path: String.from_str(String.as_str(st.dep_manifests[midx].path_deps[sdi].path)),
+                            git_repo_root: String.from_str(String.as_str(st.dep_manifests[midx].path_deps[sdi].git_repo_root)),
+                            git_url: String.from_str(String.as_str(st.dep_manifests[midx].path_deps[sdi].git_url)),
+                            git_rev: String.from_str(String.as_str(st.dep_manifests[midx].path_deps[sdi].git_rev)),
+                            git_subdir: String.from_str(String.as_str(st.dep_manifests[midx].path_deps[sdi].git_subdir)),
+                            from_git_repo: st.dep_manifests[midx].path_deps[sdi].from_git_repo,
+                            git_vendored: st.dep_manifests[midx].path_deps[sdi].git_vendored,
+                        },
+                    )
                 }
-                .None => {}
+                let sub_res = try_resolve_dep_in_list(inout st, prog.manifest_data, sub_deps, first_seg, has_rest, rest, inout diags)
+                if sub_res.found {
+                    return move sub_res
+                }
             }
         } else {
             let root_res = try_resolve_dep_in_list(inout st, prog.manifest_data, prog.manifest_data.path_deps, first_seg, has_rest, rest, inout diags)
@@ -546,6 +619,22 @@ fn find_active_module(in st: LoaderState, key: Str) -> Option[usize] {
     Option.[usize].None
 }
 
+fn lookup_dep_pkg_name(in st: LoaderState, owner_pkg_root: Str) -> String needs Alloc {
+    if Slice.len(owner_pkg_root) == 0usize {
+        return String.new()
+    }
+    let canon = os.canonicalize(owner_pkg_root)
+    match find_cached_dep_manifest(st, String.as_str(canon)) {
+        .Some(idx) => {
+            if st.dep_manifest_states[idx] == DEP_MF_LOADED {
+                return String.from_str(String.as_str(st.dep_manifests[idx].package_name))
+            }
+            String.new()
+        }
+        .None => String.new(),
+    }
+}
+
 fn matches_expected_mod(declared: Str, expected: Str, owner_dep_alias: Str, file_path: Str) -> bool {
     if (Slice.len(expected) == 0usize) or (declared == expected) {
         return true
@@ -568,6 +657,35 @@ fn matches_expected_mod(declared: Str, expected: Str, owner_dep_alias: Str, file
     declared == rest
 }
 
+fn matches_expected_mod_with_pkg(
+    declared: Str,
+    expected: Str,
+    owner_dep_alias: Str,
+    file_path: Str,
+    pkg_name: Str,
+) -> bool needs Alloc {
+    if matches_expected_mod(declared, expected, owner_dep_alias, file_path) {
+        return true
+    }
+    if (Slice.len(owner_dep_alias) == 0usize) or (Slice.len(pkg_name) == 0usize) {
+        return false
+    }
+    let exp_n = Slice.len(expected)
+    var slash_idx = exp_n
+    for i in 0usize..exp_n {
+        if expected[i] == '/' {
+            slash_idx = i
+            break
+        }
+    }
+    if slash_idx == exp_n {
+        return declared == pkg_name
+    }
+    let rest = Slice.sub(expected, slash_idx + 1usize, exp_n)
+    let qual = String.fmt("{}/{}", pkg_name, rest)
+    declared == String.as_str(qual)
+}
+
 fn load_recursive(
     inout st: LoaderState,
     overlay_texts: view [String],
@@ -584,10 +702,12 @@ fn load_recursive(
     is_std: bool,
     import_span: source.Span,
 ) -> Option[u32] needs Alloc {
+    let owner_pkg_name = lookup_dep_pkg_name(st, owner_pkg_root)
+    let owner_pkg_name_s = String.as_str(owner_pkg_name)
     match find_loaded_module(st, file_path) {
         .Some(cached_id) => {
             let cached_decl = String.as_str(st.loaded_declared[usize.from(cached_id)])
-            if !matches_expected_mod(cached_decl, expected_mod, owner_dep_alias, file_path) {
+            if !matches_expected_mod_with_pkg(cached_decl, expected_mod, owner_dep_alias, file_path, owner_pkg_name_s) {
                 let msg = String.fmt("module declares '{}', expected '{}'", cached_decl, expected_mod)
                 diag.error(inout diags, "E_MOD_NAME_MISMATCH", import_span, String.as_str(msg))
             }
@@ -657,7 +777,7 @@ fn load_recursive(
     } else {
         String.from_str(manifest.path_stem(file_path))
     }
-    if !matches_expected_mod(String.as_str(declared_path), expected_mod, owner_dep_alias, file_path) {
+    if !matches_expected_mod_with_pkg(String.as_str(declared_path), expected_mod, owner_dep_alias, file_path, owner_pkg_name_s) {
         let msg = String.fmt("module declares '{}', expected '{}'", String.as_str(declared_path), expected_mod)
         diag.error(inout diags, "E_MOD_NAME_MISMATCH", ast.span_of(pool, file_root), String.as_str(msg))
     }
@@ -1004,6 +1124,7 @@ pub fn load_program_with_overlays_and_options(
         overrides: move ov_copy,
         target: opts.target,
         dep_manifest_dirs: Vec.[String].new(),
+        dep_manifest_states: Vec.[u8].new(),
         dep_manifests: Vec.[manifest.Manifest].new(),
         loaded_keys: Vec.[String].new(),
         loaded_ids: Vec.[u32].new(),
