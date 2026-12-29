@@ -8,10 +8,12 @@ import std/encoding/bin as bin
 import std/hash/crc32 as crc32
 import std/io/stream as stream
 import std/mem as mem
+import std/traits as traits
 
 const GZIP_ID1: u8 = 0x1Fu8
 const GZIP_ID2: u8 = 0x8Bu8
 const GZIP_CM_DEFLATE: u8 = 0x08u8
+const FLG_FTEXT: u8 = 0x01u8
 const FLG_FHCRC: u8 = 0x02u8
 const FLG_FEXTRA: u8 = 0x04u8
 const FLG_FNAME: u8 = 0x08u8
@@ -19,6 +21,7 @@ const FLG_FCOMMENT: u8 = 0x10u8
 const FLG_RESERVED: u8 = 0xE0u8
 const CRC32_POLY: u32 = 0xEDB88320u32
 const MAX_GZIP_HEADER_FIELD_BYTES: usize = 65536usize
+const GR_HDR_POOL_CAP: usize = 65535usize + MAX_GZIP_HEADER_FIELD_BYTES + MAX_GZIP_HEADER_FIELD_BYTES
 
 const GR_STATE_HEADER_FIRST: u8 = 0u8
 const GR_STATE_HEADER_NEXT: u8 = 1u8
@@ -34,6 +37,104 @@ pub enum GzipError {
     SizeMismatch,
     DeflateFailed,
     OutputLimitExceeded,
+    InvalidLevel,
+}
+
+// RFC 1952 gzip member header metadata.
+pub struct GzipHeader {
+    mtime: u32,
+    xfl: u8,
+    os: u8,
+    extra: Vec[u8],
+    has_filename: bool,
+    filename: String,
+    has_comment: bool,
+    comment: String,
+    has_header_crc: bool,
+    is_text: bool,
+}
+
+impl GzipHeader {
+    // Creates a default RFC 1952 gzip header with unknown OS (255) and no optional fields.
+    pub fn new() -> Self {
+        Self.{
+            mtime: 0u32,
+            xfl: 0u8,
+            os: 0xFFu8,
+            extra: Vec.[u8].new(),
+            has_filename: false,
+            filename: String.new(),
+            has_comment: false,
+            comment: String.new(),
+            has_header_crc: false,
+            is_text: false,
+        }
+    }
+
+    // Sets the FNAME header field and enables the FNAME flag.
+    pub fn with_filename(move self: Self, name: Str) -> Self needs Alloc {
+        var s = move self
+        s.has_filename = true
+        s.filename = String.from_str(name)
+        move s
+    }
+
+    // Sets the FCOMMENT header field and enables the FCOMMENT flag.
+    pub fn with_comment(move self: Self, comment: Str) -> Self needs Alloc {
+        var s = move self
+        s.has_comment = true
+        s.comment = String.from_str(comment)
+        move s
+    }
+
+    // Sets the FEXTRA header payload bytes.
+    pub fn with_extra(move self: Self, data: view [u8]) -> Self needs Alloc {
+        var s = move self
+        var ex = Vec.[u8].with_capacity(Slice.len(data))
+        Vec.extend_from_slice(inout ex, data)
+        s.extra = move ex
+        move s
+    }
+
+    // Returns the optional FNAME header string as a borrowed Str view.
+    pub fn filename_opt(in self: Self) -> Option[Str] {
+        if self.has_filename {
+            return Option.[Str].Some(String.as_str(self.filename))
+        }
+        Option.[Str].None
+    }
+
+    // Returns the optional FCOMMENT header string as a borrowed Str view.
+    pub fn comment_opt(in self: Self) -> Option[Str] {
+        if self.has_comment {
+            return Option.[Str].Some(String.as_str(self.comment))
+        }
+        Option.[Str].None
+    }
+}
+
+impl traits.Clone for GzipHeader {
+    fn clone(in self: Self) -> Self needs Alloc {
+        var extra_copy = Vec.[u8].with_capacity(Vec.len(self.extra))
+        Vec.extend_from_slice(inout extra_copy, Vec.as_slice(self.extra))
+        Self.{
+            mtime: self.mtime,
+            xfl: self.xfl,
+            os: self.os,
+            extra: move extra_copy,
+            has_filename: self.has_filename,
+            filename: String.from_str(String.as_str(self.filename)),
+            has_comment: self.has_comment,
+            comment: String.from_str(String.as_str(self.comment)),
+            has_header_crc: self.has_header_crc,
+            is_text: self.is_text,
+        }
+    }
+}
+
+fn push_u16_le(inout out: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout out, u8.trunc(v & 0xFFu16))
+    Vec.push(inout out, u8.trunc((v >> 8u16) & 0xFFu16))
 }
 
 fn push_u32_le(inout out: Vec[u8], v: u32) needs Alloc {
@@ -43,7 +144,120 @@ fn push_u32_le(inout out: Vec[u8], v: u32) needs Alloc {
     Vec.push(inout out, u8.trunc((v >> 24u32) & 0xFFu32))
 }
 
-// Compresses bytes into a single RFC 1952 gzip member.
+fn xfl_for_level(level: u8) -> u8 {
+    if (level >= 1u8) and (level <= 3u8) {
+        return 4u8
+    }
+    if level == 9u8 {
+        return 2u8
+    }
+    0u8
+}
+
+fn has_nul_byte(s: view [u8]) -> bool {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        if s[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+fn validate_gzip_header(in hdr: GzipHeader) fails GzipError {
+    if Vec.len(hdr.extra) > 65535usize {
+        fail GzipError.InvalidHeader
+    }
+    if hdr.has_filename and has_nul_byte(String.as_bytes(hdr.filename)) {
+        fail GzipError.InvalidHeader
+    }
+    if hdr.has_comment and has_nul_byte(String.as_bytes(hdr.comment)) {
+        fail GzipError.InvalidHeader
+    }
+}
+
+fn encode_gzip_header(in hdr: GzipHeader, level: u8, inout out: Vec[u8]) needs Alloc fails GzipError {
+    validate_gzip_header(in hdr)?
+    let hdr_start = Vec.len(out)
+    var flg: u8 = 0u8
+    if hdr.is_text {
+        flg = flg | FLG_FTEXT
+    }
+    if hdr.has_header_crc {
+        flg = flg | FLG_FHCRC
+    }
+    let xlen = Vec.len(hdr.extra)
+    if xlen > 0usize {
+        flg = flg | FLG_FEXTRA
+    }
+    if hdr.has_filename {
+        flg = flg | FLG_FNAME
+    }
+    if hdr.has_comment {
+        flg = flg | FLG_FCOMMENT
+    }
+    let xfl = if hdr.xfl != 0u8 { hdr.xfl } else { xfl_for_level(level) }
+
+    Vec.push(inout out, GZIP_ID1)
+    Vec.push(inout out, GZIP_ID2)
+    Vec.push(inout out, GZIP_CM_DEFLATE)
+    Vec.push(inout out, flg)
+    push_u32_le(inout out, hdr.mtime)
+    Vec.push(inout out, xfl)
+    Vec.push(inout out, hdr.os)
+
+    if xlen > 0usize {
+        push_u16_le(inout out, u16.trunc(xlen))
+        Vec.extend_from_slice(inout out, Vec.as_slice(hdr.extra))
+    }
+    if hdr.has_filename {
+        Vec.extend_from_slice(inout out, String.as_bytes(hdr.filename))
+        Vec.push(inout out, 0u8)
+    }
+    if hdr.has_comment {
+        Vec.extend_from_slice(inout out, String.as_bytes(hdr.comment))
+        Vec.push(inout out, 0u8)
+    }
+    if hdr.has_header_crc {
+        let hslice = Slice.sub(Vec.as_slice(out), hdr_start, Vec.len(out))
+        let hcrc = u16.trunc(crc32.ieee(hslice) & 0xFFFFu32)
+        push_u16_le(inout out, hcrc)
+    }
+}
+
+// Compresses bytes into a single RFC 1952 gzip member with custom header metadata at level 0..=9.
+pub fn compress_with_header(
+    data: view [u8],
+    in hdr: GzipHeader,
+    level: u8,
+) -> Vec[u8] needs Alloc fails GzipError {
+    if level > 9u8 {
+        fail GzipError.InvalidLevel
+    }
+    validate_gzip_header(in hdr)?
+    let deflated = (deflate.deflate_level(data, level) catch |e| {
+        fail map_deflate_err(e)
+    })
+    let crc = crc32.ieee(data)
+    let isize = u32.trunc(Slice.len(data))
+    var out = Vec.[u8].with_capacity(16usize + Vec.len(hdr.extra) + Vec.len(deflated) + 8usize)
+    encode_gzip_header(in hdr, level, inout out)?
+    Vec.extend_from_slice(inout out, Vec.as_slice(deflated))
+    push_u32_le(inout out, crc)
+    push_u32_le(inout out, isize)
+    move out
+}
+
+// Compresses bytes into a single RFC 1952 gzip member at compression level 0..=9.
+pub fn compress_level(data: view [u8], level: u8) -> Vec[u8] needs Alloc fails GzipError {
+    if level > 9u8 {
+        fail GzipError.InvalidLevel
+    }
+    let hdr = GzipHeader.new()
+    compress_with_header(data, in hdr, level)?
+}
+
+// Compresses bytes into a single RFC 1952 gzip member at default level 6.
 pub fn compress(data: view [u8]) -> Vec[u8] needs Alloc {
     let deflated = deflate.deflate(data)
     let crc = crc32.ieee(data)
@@ -63,6 +277,100 @@ pub fn compress(data: view [u8]) -> Vec[u8] needs Alloc {
     push_u32_le(inout out, crc)
     push_u32_le(inout out, isize)
     move out
+}
+
+fn read_cstr(data: view [u8], inout pos: usize) -> String needs Alloc fails GzipError {
+    let n = Slice.len(data)
+    let start = pos
+    loop {
+        if pos >= n {
+            fail GzipError.UnexpectedEof
+        }
+        let b = data[pos]
+        pos = pos + 1usize
+        if b == 0u8 {
+            return String.from_str(Slice.sub(data, start, pos - 1usize))
+        }
+        if (pos - start) > MAX_GZIP_HEADER_FIELD_BYTES {
+            fail GzipError.InvalidHeader
+        }
+    }
+}
+
+// Parses and validates the RFC 1952 header of the first gzip member in data.
+pub fn read_header(data: view [u8]) -> GzipHeader needs Alloc fails GzipError {
+    let n = Slice.len(data)
+    if n == 0usize {
+        fail GzipError.UnexpectedEof
+    }
+    if (data[0usize] != GZIP_ID1) or ((n >= 2usize) and (data[1usize] != GZIP_ID2)) {
+        fail GzipError.InvalidHeader
+    }
+    if n < 10usize {
+        fail GzipError.UnexpectedEof
+    }
+    if data[2usize] != GZIP_CM_DEFLATE {
+        fail GzipError.UnsupportedMethod
+    }
+    let flg = data[3usize]
+    if (flg & FLG_RESERVED) != 0u8 {
+        fail GzipError.InvalidFlags
+    }
+    let mtime = bin.read_u32_le(data, 4usize)
+    let xfl = data[8usize]
+    let os = data[9usize]
+    var pos: usize = 10usize
+
+    var extra = Vec.[u8].new()
+    if (flg & FLG_FEXTRA) != 0u8 {
+        if (n - pos) < 2usize {
+            fail GzipError.UnexpectedEof
+        }
+        let xlen = usize.from(bin.read_u16_le(data, pos))
+        pos = pos + 2usize
+        if (n - pos) < xlen {
+            fail GzipError.UnexpectedEof
+        }
+        Vec.extend_from_slice(inout extra, Slice.sub(data, pos, pos + xlen))
+        pos = pos + xlen
+    }
+
+    let has_fname = (flg & FLG_FNAME) != 0u8
+    var filename = String.new()
+    if has_fname {
+        filename = read_cstr(data, inout pos)?
+    }
+
+    let has_comment = (flg & FLG_FCOMMENT) != 0u8
+    var comment = String.new()
+    if has_comment {
+        comment = read_cstr(data, inout pos)?
+    }
+
+    let has_hcrc = (flg & FLG_FHCRC) != 0u8
+    if has_hcrc {
+        if (n - pos) < 2usize {
+            fail GzipError.UnexpectedEof
+        }
+        let hdr_crc = crc32.ieee(Slice.sub(data, 0usize, pos)) & 0xFFFFu32
+        let want_hcrc = u32.from(bin.read_u16_le(data, pos))
+        if hdr_crc != want_hcrc {
+            fail GzipError.Crc32Mismatch
+        }
+    }
+
+    GzipHeader.{
+        mtime: mtime,
+        xfl: xfl,
+        os: os,
+        extra: move extra,
+        has_filename: has_fname,
+        filename: move filename,
+        has_comment: has_comment,
+        comment: move comment,
+        has_header_crc: has_hcrc,
+        is_text: (flg & FLG_FTEXT) != 0u8,
+    }
 }
 
 fn map_deflate_err(e: deflate.DeflateError) -> GzipError {
@@ -101,11 +409,12 @@ pub fn decompress_limited(data: view [u8], max_out: usize) -> Vec[u8] needs Allo
             break
         }
         let member_start = pos
-        if (n - pos) < 10usize {
-            fail GzipError.UnexpectedEof
-        }
-        if (data[pos] != GZIP_ID1) or (data[pos + 1usize] != GZIP_ID2) {
+        let rem = n - pos
+        if (data[pos] != GZIP_ID1) or ((rem >= 2usize) and (data[pos + 1usize] != GZIP_ID2)) {
             fail GzipError.InvalidHeader
+        }
+        if rem < 10usize {
+            fail GzipError.UnexpectedEof
         }
         if data[pos + 2usize] != GZIP_CM_DEFLATE {
             fail GzipError.UnsupportedMethod
@@ -229,11 +538,27 @@ pub struct GzipReader[R] {
     member_size: u32,
     total_out: usize,
     max_output_bytes: usize,
+    hdr_valid: bool,
+    hdr_mtime: u32,
+    hdr_xfl: u8,
+    hdr_os: u8,
+    hdr_has_hcrc: bool,
+    hdr_is_text: bool,
+    hdr_has_fname: bool,
+    hdr_has_comment: bool,
+    hdr_pool: Vec[u8],
+    hdr_extra_len: usize,
+    hdr_fname_off: usize,
+    hdr_fname_len: usize,
+    hdr_comment_off: usize,
+    hdr_comment_len: usize,
 }
 
 impl[R: stream.Read] GzipReader[R] {
     // Creates a streaming gzip reader with the default 64 MiB decompression output limit.
     pub fn new(move inner: R) -> Self needs Alloc {
+        var hdr_pool = Vec.[u8].new()
+        Vec.resize(inout hdr_pool, GR_HDR_POOL_CAP, 0u8)
         Self.{
             deflate: deflate.DeflateReader.[R].new(move inner),
             state: GR_STATE_HEADER_FIRST,
@@ -241,12 +566,47 @@ impl[R: stream.Read] GzipReader[R] {
             member_size: 0u32,
             total_out: 0usize,
             max_output_bytes: deflate.DEFAULT_MAX_OUTPUT,
+            hdr_valid: false,
+            hdr_mtime: 0u32,
+            hdr_xfl: 0u8,
+            hdr_os: 0xFFu8,
+            hdr_has_hcrc: false,
+            hdr_is_text: false,
+            hdr_has_fname: false,
+            hdr_has_comment: false,
+            hdr_pool: move hdr_pool,
+            hdr_extra_len: 0usize,
+            hdr_fname_off: 0usize,
+            hdr_fname_len: 0usize,
+            hdr_comment_off: 0usize,
+            hdr_comment_len: 0usize,
         }
     }
 
     // Configures the maximum cumulative decompressed byte count allowed before failing InvalidData.
     pub fn with_max_output(move self: Self, max_bytes: usize) -> Self {
-        let Self { deflate: dr, state, member_crc, member_size, total_out, .. } = move self
+        let Self {
+            deflate: dr,
+            state,
+            member_crc,
+            member_size,
+            total_out,
+            hdr_valid,
+            hdr_mtime,
+            hdr_xfl,
+            hdr_os,
+            hdr_has_hcrc,
+            hdr_is_text,
+            hdr_has_fname,
+            hdr_has_comment,
+            hdr_pool,
+            hdr_extra_len,
+            hdr_fname_off,
+            hdr_fname_len,
+            hdr_comment_off,
+            hdr_comment_len,
+            ..
+        } = move self
         let rem = if total_out > max_bytes { 0usize } else { max_bytes - total_out }
         Self.{
             deflate: deflate.DeflateReader.[R].with_max_output(move dr, rem),
@@ -255,7 +615,55 @@ impl[R: stream.Read] GzipReader[R] {
             member_size: member_size,
             total_out: total_out,
             max_output_bytes: max_bytes,
+            hdr_valid: hdr_valid,
+            hdr_mtime: hdr_mtime,
+            hdr_xfl: hdr_xfl,
+            hdr_os: hdr_os,
+            hdr_has_hcrc: hdr_has_hcrc,
+            hdr_is_text: hdr_is_text,
+            hdr_has_fname: hdr_has_fname,
+            hdr_has_comment: hdr_has_comment,
+            hdr_pool: move hdr_pool,
+            hdr_extra_len: hdr_extra_len,
+            hdr_fname_off: hdr_fname_off,
+            hdr_fname_len: hdr_fname_len,
+            hdr_comment_off: hdr_comment_off,
+            hdr_comment_len: hdr_comment_len,
         }
+    }
+
+    // Returns the parsed RFC 1952 header of the most recently read member, if any.
+    pub fn header(in self: Self) -> Option[GzipHeader] needs Alloc {
+        if !self.hdr_valid {
+            return Option.[GzipHeader].None
+        }
+        let pv = Vec.as_slice(self.hdr_pool)
+        var extra = Vec.[u8].with_capacity(self.hdr_extra_len)
+        if self.hdr_extra_len > 0usize {
+            Vec.extend_from_slice(inout extra, Slice.sub(pv, 0usize, self.hdr_extra_len))
+        }
+        let fname = if self.hdr_has_fname {
+            String.from_str(Slice.sub(pv, self.hdr_fname_off, self.hdr_fname_off + self.hdr_fname_len))
+        } else {
+            String.new()
+        }
+        let comment = if self.hdr_has_comment {
+            String.from_str(Slice.sub(pv, self.hdr_comment_off, self.hdr_comment_off + self.hdr_comment_len))
+        } else {
+            String.new()
+        }
+        Option.[GzipHeader].Some(GzipHeader.{
+            mtime: self.hdr_mtime,
+            xfl: self.hdr_xfl,
+            os: self.hdr_os,
+            extra: move extra,
+            has_filename: self.hdr_has_fname,
+            filename: move fname,
+            has_comment: self.hdr_has_comment,
+            comment: move comment,
+            has_header_crc: self.hdr_has_hcrc,
+            is_text: self.hdr_is_text,
+        })
     }
 
     // Returns the total number of decompressed bytes emitted so far.
@@ -286,14 +694,25 @@ fn gr_parse_member_header[R: stream.Read](
         }
     }
 
+    if b0 != GZIP_ID1 {
+        fail stream.IoError.InvalidData
+    }
+    let second_opt = deflate.DeflateReader.[R].read_raw_byte(inout self.deflate)?
+    var b1: u8 = 0u8
+    match second_opt {
+        .Some(v) => { b1 = v }
+        .None => fail stream.IoError.UnexpectedEof,
+    }
+    if b1 != GZIP_ID2 {
+        fail stream.IoError.InvalidData
+    }
+
     var hdr = GzipHdrBuf.{ ..zeroed }
     hdr.bytes[0usize] = b0
+    hdr.bytes[1usize] = b1
     {
-        var rest = Slice.sub(Slice.as_mut(inout hdr.bytes), 1usize, 10usize)
+        var rest = Slice.sub(Slice.as_mut(inout hdr.bytes), 2usize, 10usize)
         deflate.DeflateReader.[R].read_raw_exact(inout self.deflate, inout rest)?
-    }
-    if (hdr.bytes[0usize] != GZIP_ID1) or (hdr.bytes[1usize] != GZIP_ID2) {
-        fail stream.IoError.InvalidData
     }
     if hdr.bytes[2usize] != GZIP_CM_DEFLATE {
         fail stream.IoError.InvalidData
@@ -303,11 +722,20 @@ fn gr_parse_member_header[R: stream.Read](
         fail stream.IoError.InvalidData
     }
 
+    let hview = Slice.as_view(hdr.bytes)
+    let mtime = bin.read_u32_le(hview, 4usize)
+    let xfl = hdr.bytes[8usize]
+    let os = hdr.bytes[9usize]
+
     let check_hcrc = (flg & FLG_FHCRC) != 0u8
     var hdr_crc: u32 = 0xFFFFFFFFu32
     if check_hcrc {
-        hdr_crc = crc32_update(hdr_crc, Slice.as_view(hdr.bytes))
+        hdr_crc = crc32_update(hdr_crc, hview)
     }
+
+    let pool_cap = Vec.len(self.hdr_pool)
+    var pool_pos: usize = 0usize
+    var extra_len: usize = 0usize
 
     if (flg & FLG_FEXTRA) != 0u8 {
         var xbuf = GzipU16Buf.{ ..zeroed }
@@ -324,10 +752,19 @@ fn gr_parse_member_header[R: stream.Read](
             if check_hcrc {
                 hdr_crc = crc32_update_byte(hdr_crc, b)
             }
+            if pool_pos < pool_cap {
+                let pm = Vec.as_mut_slice(inout self.hdr_pool)
+                pm[pool_pos] = b
+                pool_pos = pool_pos + 1usize
+                extra_len = extra_len + 1usize
+            }
         }
     }
 
-    if (flg & FLG_FNAME) != 0u8 {
+    let has_fname = (flg & FLG_FNAME) != 0u8
+    let fname_off = pool_pos
+    var fname_len: usize = 0usize
+    if has_fname {
         var scanned: usize = 0usize
         loop {
             let b = gr_read_byte(inout self.deflate)?
@@ -341,10 +778,19 @@ fn gr_parse_member_header[R: stream.Read](
             if scanned > MAX_GZIP_HEADER_FIELD_BYTES {
                 fail stream.IoError.InvalidData
             }
+            if pool_pos < pool_cap {
+                let pm = Vec.as_mut_slice(inout self.hdr_pool)
+                pm[pool_pos] = b
+                pool_pos = pool_pos + 1usize
+                fname_len = fname_len + 1usize
+            }
         }
     }
 
-    if (flg & FLG_FCOMMENT) != 0u8 {
+    let has_comment = (flg & FLG_FCOMMENT) != 0u8
+    let comment_off = pool_pos
+    var comment_len: usize = 0usize
+    if has_comment {
         var scanned: usize = 0usize
         loop {
             let b = gr_read_byte(inout self.deflate)?
@@ -357,6 +803,12 @@ fn gr_parse_member_header[R: stream.Read](
             scanned = scanned + 1usize
             if scanned > MAX_GZIP_HEADER_FIELD_BYTES {
                 fail stream.IoError.InvalidData
+            }
+            if pool_pos < pool_cap {
+                let pm = Vec.as_mut_slice(inout self.hdr_pool)
+                pm[pool_pos] = b
+                pool_pos = pool_pos + 1usize
+                comment_len = comment_len + 1usize
             }
         }
     }
@@ -381,6 +833,19 @@ fn gr_parse_member_header[R: stream.Read](
     deflate.DeflateReader.[R].reset_stream(inout self.deflate, rem_limit)
     self.member_crc = 0xFFFFFFFFu32
     self.member_size = 0u32
+    self.hdr_valid = true
+    self.hdr_mtime = mtime
+    self.hdr_xfl = xfl
+    self.hdr_os = os
+    self.hdr_has_hcrc = check_hcrc
+    self.hdr_is_text = (flg & FLG_FTEXT) != 0u8
+    self.hdr_has_fname = has_fname
+    self.hdr_has_comment = has_comment
+    self.hdr_extra_len = extra_len
+    self.hdr_fname_off = fname_off
+    self.hdr_fname_len = fname_len
+    self.hdr_comment_off = comment_off
+    self.hdr_comment_len = comment_len
     true
 }
 
@@ -430,6 +895,8 @@ impl[R: stream.Read] stream.Read for GzipReader[R] {
 // Streaming RFC 1952 gzip compressor implementing std/io/stream.Write.
 pub struct GzipWriter[W] {
     deflate: deflate.DeflateWriter[W],
+    header: GzipHeader,
+    level: u8,
     header_written: bool,
     crc: u32,
     total_in: u64,
@@ -440,25 +907,54 @@ fn ensure_gzip_header[W: stream.Write](inout self: GzipWriter[W]) needs Alloc fa
     if self.header_written {
         return
     }
-    var hdr = GzipHdrBuf.{ ..zeroed }
-    hdr.bytes[0usize] = GZIP_ID1
-    hdr.bytes[1usize] = GZIP_ID2
-    hdr.bytes[2usize] = GZIP_CM_DEFLATE
-    hdr.bytes[9usize] = 0xFFu8
-    deflate.DeflateWriter.[W].write_raw_prefix(inout self.deflate, Slice.as_view(hdr.bytes))?
+    var hbytes = Vec.[u8].with_capacity(16usize + Vec.len(self.header.extra))
+    encode_gzip_header(in self.header, self.level, inout hbytes) catch |_| {
+        fail stream.IoError.InvalidInput
+    }
+    deflate.DeflateWriter.[W].write_raw_prefix(inout self.deflate, Vec.as_slice(hbytes))?
     self.header_written = true
 }
 
 impl[W: stream.Write] GzipWriter[W] {
-    // Creates a streaming gzip writer targeting inner.
+    // Creates a streaming gzip writer targeting inner at default level 6.
     pub fn new(move inner: W) -> Self needs Alloc {
         Self.{
             deflate: deflate.DeflateWriter.[W].new(move inner),
+            header: GzipHeader.new(),
+            level: 6u8,
             header_written: false,
             crc: 0xFFFFFFFFu32,
             total_in: 0u64,
             finished: false,
         }
+    }
+
+    // Configures compression level 0..=9 before writing begins, failing InvalidLevel above 9.
+    pub fn with_level(move self: Self, level: u8) -> Self fails GzipError {
+        if level > 9u8 {
+            fail GzipError.InvalidLevel
+        }
+        let Self { deflate: dw, header, header_written, crc, total_in, finished, .. } = move self
+        let dw2 = (deflate.DeflateWriter.[W].with_level(move dw, level) catch |_| {
+            fail GzipError.InvalidLevel
+        })
+        Self.{
+            deflate: move dw2,
+            header: move header,
+            level: level,
+            header_written: header_written,
+            crc: crc,
+            total_in: total_in,
+            finished: finished,
+        }
+    }
+
+    // Configures custom RFC 1952 header metadata before writing begins.
+    pub fn with_header(move self: Self, move hdr: GzipHeader) -> Self fails GzipError {
+        validate_gzip_header(in hdr)?
+        var s = move self
+        s.header = move hdr
+        move s
     }
 
     // Returns the total number of uncompressed bytes written so far.
@@ -504,6 +1000,9 @@ impl[W: stream.Write] stream.Write for GzipWriter[W] {
         deflate.DeflateWriter.[W].flush(inout self.deflate)?
     }
 }
+
+pub type GzipEncoder[W] = GzipWriter[W]
+pub type GzipDecoder[R] = GzipReader[R]
 
 fn bytes_eq(a: view [u8], b: view [u8]) -> bool {
     let n = Slice.len(a)
@@ -804,5 +1303,194 @@ test "streaming GzipWriter and GzipReader multi-chunk concatenated members limit
     assert(st.live_bytes == 0usize)
     assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
     assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
+}
+
+test "gzip levels xfl header metadata validation read_header and streaming header" {
+    var ta = mem.TestingAllocator.with_capacity(4194304usize, 8192usize)
+    with Alloc = ta {
+        var corpus = Vec.[u8].with_capacity(2048usize)
+        for i in 0usize..48usize {
+            Vec.extend_from_slice(inout corpus, "gzip header and level test record ")
+            Vec.push(inout corpus, u8.trunc(65usize + (i % 26usize)))
+            Vec.push(inout corpus, '\n')
+        }
+        let cv = Vec.as_slice(corpus)
+
+        // Levels 0, 1, 3, 6, 9 with exact RFC 1952 XFL bytes.
+        let g0 = compress_level(cv, 0u8) catch |_| Vec.[u8].new()
+        let g1 = compress_level(cv, 1u8) catch |_| Vec.[u8].new()
+        let g3 = compress_level(cv, 3u8) catch |_| Vec.[u8].new()
+        let g6 = compress_level(cv, 6u8) catch |_| Vec.[u8].new()
+        let g9 = compress_level(cv, 9u8) catch |_| Vec.[u8].new()
+        assert((g0[8usize] == 0u8) and (g1[8usize] == 4u8) and (g3[8usize] == 4u8))
+        assert((g6[8usize] == 0u8) and (g9[8usize] == 2u8))
+        assert((Vec.len(g9) <= Vec.len(g1)) and (Vec.len(g1) < Vec.len(g0)))
+
+        let d9 = decompress(Vec.as_slice(g9)) catch |_| Vec.[u8].new()
+        assert(bytes_eq(Vec.as_slice(d9), cv))
+
+        // Rejects an invalid compression level.
+        var saw_bad_lv = false
+        let _ = compress_level(cv, 10u8) catch |e| {
+            match e {
+                .InvalidLevel => { saw_bad_lv = true },
+                _ => assert(false),
+            }
+            Vec.[u8].new()
+        }
+        assert(saw_bad_lv)
+
+        // Full RFC 1952 header metadata round-trip (FEXTRA + FNAME + FCOMMENT + FHCRC + FTEXT).
+        var extra = Vec.[u8].new()
+        Vec.extend_from_slice(inout extra, "ST01data")
+        let hdr = GzipHeader.{
+            mtime: 1700000000u32,
+            xfl: 0u8,
+            os: 3u8,
+            extra: move extra,
+            has_filename: true,
+            filename: String.from_str("report.txt"),
+            has_comment: true,
+            comment: String.from_str("generated by stria"),
+            has_header_crc: true,
+            is_text: true,
+        }
+        let with_hdr = compress_with_header(cv, in hdr, 9u8) catch |_| Vec.[u8].new()
+        let parsed = read_header(Vec.as_slice(with_hdr)) catch |_| GzipHeader.new()
+        assert(parsed.mtime == 1700000000u32)
+        assert(parsed.xfl == 2u8)
+        assert(parsed.os == 3u8)
+        assert(parsed.has_header_crc and parsed.is_text)
+        assert(bytes_eq(Vec.as_slice(parsed.extra), "ST01data"))
+        match GzipHeader.filename_opt(in parsed) {
+            .Some(f) => assert(f == "report.txt"),
+            .None => assert(false),
+        }
+        match GzipHeader.comment_opt(in parsed) {
+            .Some(c) => assert(c == "generated by stria"),
+            .None => assert(false),
+        }
+        let d_hdr = decompress(Vec.as_slice(with_hdr)) catch |_| Vec.[u8].new()
+        assert(bytes_eq(Vec.as_slice(d_hdr), cv))
+
+        // Streaming GzipEncoder.with_level + with_header and GzipDecoder.header().
+        let hdr_clone = GzipHeader.clone(in hdr)
+        let enc0 = GzipEncoder.[stream.Cursor].new(stream.Cursor.new())
+        let enc1 = GzipEncoder.[stream.Cursor].with_level(move enc0, 9u8) catch |_| {
+            assert(false)
+            GzipEncoder.[stream.Cursor].new(stream.Cursor.new())
+        }
+        var enc = GzipEncoder.[stream.Cursor].with_header(move enc1, move hdr_clone) catch |_| {
+            assert(false)
+            GzipEncoder.[stream.Cursor].new(stream.Cursor.new())
+        }
+        let _ = (stream.write_all(inout enc, cv) catch |_| assert(false))
+        let gz_cur = GzipEncoder.[stream.Cursor].finish(move enc) catch |_| stream.Cursor.new()
+        var dec = GzipDecoder.[stream.Cursor].new(stream.Cursor.from_bytes(stream.Cursor.as_slice(in gz_cur)))
+        var out_stream = Vec.[u8].new()
+        let _ = (stream.read_to_end(inout dec, inout out_stream) catch |_| 0usize)
+        assert(bytes_eq(Vec.as_slice(out_stream), cv))
+        match GzipDecoder.[stream.Cursor].header(in dec) {
+            .Some(sh) => {
+                assert((sh.mtime == 1700000000u32) and (sh.os == 3u8) and (sh.xfl == 2u8))
+                assert(sh.has_header_crc and sh.is_text)
+                assert(bytes_eq(Vec.as_slice(sh.extra), "ST01data"))
+                assert(sh.has_filename and (String.as_str(sh.filename) == "report.txt"))
+                assert(sh.has_comment and (String.as_str(sh.comment) == "generated by stria"))
+            }
+            .None => assert(false),
+        }
+
+        // Reject NUL byte in filename and oversized extra (> 65535 bytes).
+        let bad_hdr = GzipHeader.with_filename(GzipHeader.new(), "bad\x00name")
+        var saw_nul = false
+        let _ = compress_with_header("abc", in bad_hdr, 6u8) catch |e| {
+            match e {
+                .InvalidHeader => { saw_nul = true },
+                _ => assert(false),
+            }
+            Vec.[u8].new()
+        }
+        assert(saw_nul)
+
+        var huge_extra = Vec.[u8].new()
+        Vec.resize(inout huge_extra, 65536usize, 1u8)
+        let bad_ex = GzipHeader.{
+            mtime: 0u32,
+            xfl: 0u8,
+            os: 255u8,
+            extra: move huge_extra,
+            has_filename: false,
+            filename: String.new(),
+            has_comment: false,
+            comment: String.new(),
+            has_header_crc: false,
+            is_text: false,
+        }
+        var saw_big_ex = false
+        let _ = compress_with_header("abc", in bad_ex, 6u8) catch |e| {
+            match e {
+                .InvalidHeader => { saw_big_ex = true },
+                _ => assert(false),
+            }
+            Vec.[u8].new()
+        }
+        assert(saw_big_ex)
+
+        // Trailing non-gzip garbage shorter than 10 bytes reports InvalidHeader or InvalidData.
+        var trail1 = Vec.[u8].new()
+        Vec.extend_from_slice(inout trail1, Vec.as_slice(g6))
+        Vec.push(inout trail1, 0x78u8)
+        var saw_t1 = false
+        let _ = decompress(Vec.as_slice(trail1)) catch |e| {
+            match e {
+                .InvalidHeader => { saw_t1 = true },
+                _ => assert(false),
+            }
+            Vec.[u8].new()
+        }
+        assert(saw_t1)
+        var gr_t1 = GzipReader.[stream.Cursor].new(stream.Cursor.from_bytes(Vec.as_slice(trail1)))
+        var gt1_out = Vec.[u8].new()
+        var saw_st1 = false
+        let _ = stream.read_to_end(inout gr_t1, inout gt1_out) catch |e| {
+            match e {
+                .InvalidData => { saw_st1 = true },
+                _ => assert(false),
+            }
+            0usize
+        }
+        assert(saw_st1)
+
+        var trail3 = Vec.[u8].new()
+        Vec.extend_from_slice(inout trail3, Vec.as_slice(g6))
+        Vec.push(inout trail3, GZIP_ID1)
+        Vec.push(inout trail3, 0x00u8)
+        Vec.push(inout trail3, 0x08u8)
+        var saw_t3 = false
+        let _ = decompress(Vec.as_slice(trail3)) catch |e| {
+            match e {
+                .InvalidHeader => { saw_t3 = true },
+                _ => assert(false),
+            }
+            Vec.[u8].new()
+        }
+        assert(saw_t3)
+        var gr_t3 = GzipReader.[stream.Cursor].new(stream.Cursor.from_bytes(Vec.as_slice(trail3)))
+        var gt3_out = Vec.[u8].new()
+        var saw_st3 = false
+        let _ = stream.read_to_end(inout gr_t3, inout gt3_out) catch |e| {
+            match e {
+                .InvalidData => { saw_st3 = true },
+                _ => assert(false),
+            }
+            0usize
+        }
+        assert(saw_st3)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
 }
