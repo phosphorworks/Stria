@@ -5,7 +5,7 @@ module std/http/client
 
 // Full HTTP/1.1 and HTTPS/TLS 1.3 client with generic stream core, CookieJar, redirects,
 // bounded Content-Encoding decompression, timeouts, and keep-alive connection reuse.
-// CookieJar, decompress_body, and send_on_stream are portable. HttpClient targets Linux x86-64 via std/net/{tcp,resolve} and std/time/system.
+// Cross-OS via std/net/{tcp, resolve}, std/os/errno, and std/time/instant.
 
 import std/compress/deflate as deflate
 import std/compress/gzip as gzip
@@ -19,11 +19,11 @@ import std/mem as mem
 import std/net/addr as addr
 import std/net/resolve as resolve
 import std/net/tcp as tcp
-import std/os/linux as linux
+import std/os/errno as errno
 import std/rand/csprng as csprng
 import std/text/str as str
 import std/time/civil as civil
-import std/time/system as systime
+import std/time/instant as instant
 import std/traits as traits
 import std/url as url
 
@@ -952,7 +952,7 @@ fn open_tcp_connection(
         let s = tcp.TcpStream.connect_addr_timeout_ms(addrs[i], connect_timeout_ms) catch |e| {
             connected = false
             last_err = e
-            tcp.TcpStream.{ fd: -1 }
+            tcp.TcpStream.empty()
         }
         if connected {
             if read_timeout_ms > 0u64 {
@@ -972,7 +972,7 @@ fn open_tcp_connection(
             return s
         }
     }
-    if last_err == linux.ETIMEDOUT {
+    if last_err == errno.ETIMEDOUT {
         fail ClientError.Timeout
     }
     fail ClientError.ConnectFailed(last_err)
@@ -1090,7 +1090,12 @@ impl HttpClient {
     fn current_unix_secs(in client: Self) -> i64 {
         match client.config.now_unix_secs_override {
             .Some(v) => v,
-            .None => systime.SystemTime.unix_secs(systime.SystemTime.now()),
+            .None => {
+                let ns = instant.unix_epoch_ns()
+                let q = ns / 1_000_000_000i64
+                let r = ns % 1_000_000_000i64
+                if r < 0i64 { q - 1i64 } else { q }
+            }
         }
     }
 
@@ -1130,7 +1135,7 @@ impl HttpClient {
             if has_plain {
                 let s0 = match client.pool_plain {
                     .Some(s) => s,
-                    .None => tcp.TcpStream.{ fd: -1 },
+                    .None => tcp.TcpStream.empty(),
                 }
                 client.pool_plain = Option.[tcp.TcpStream].None
                 var ts = s0
@@ -1853,7 +1858,7 @@ fn verify_loopback_http_and_https_client() needs Alloc, Tasks {
     // 1. Real loopback HTTP/1.1 server: keep-alive reuse, gzip/zstd auto-decompress, CookieJar, and 302 cross-origin redirect stripping Authorization.
     var lis1 = tcp.TcpListener.bind(addr.SocketAddrV4.localhost(0u16)) catch |_| {
         assert(false)
-        tcp.TcpListener.{ fd: -1 }
+        tcp.TcpListener.empty()
     }
     let port1 = tcp.TcpListener.local_port(in lis1) catch |_| {
         assert(false)
@@ -1862,7 +1867,7 @@ fn verify_loopback_http_and_https_client() needs Alloc, Tasks {
 
     var lis2 = tcp.TcpListener.bind(addr.SocketAddrV4.localhost(0u16)) catch |_| {
         assert(false)
-        tcp.TcpListener.{ fd: -1 }
+        tcp.TcpListener.empty()
     }
     let port2 = tcp.TcpListener.local_port(in lis2) catch |_| {
         assert(false)
@@ -1874,7 +1879,7 @@ fn verify_loopback_http_and_https_client() needs Alloc, Tasks {
             // Connection 1 handles two keep-alive requests (/set-cookie then /check-cookie-zstd).
             let (c1_0, _) = tcp.TcpListener.accept(in lis1) catch |_| {
                 assert(false)
-                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+                (tcp.TcpStream.empty(), addr.SocketAddrV4.localhost(0u16))
             }
             var c1 = c1_0
             var buf1 = Vec.[u8].new()
@@ -1933,7 +1938,7 @@ fn verify_loopback_http_and_https_client() needs Alloc, Tasks {
             // Connection 2: POST /start redirects 302 cross-origin to http://127.0.0.1:<port2>/final.
             let (c2_0, _) = tcp.TcpListener.accept(in lis1) catch |_| {
                 assert(false)
-                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+                (tcp.TcpStream.empty(), addr.SocketAddrV4.localhost(0u16))
             }
             var c2 = c2_0
             let r3 = http.read_request(inout c2, 4096usize) catch |_| {
@@ -1972,7 +1977,7 @@ fn verify_loopback_http_and_https_client() needs Alloc, Tasks {
         let srv2 = Scope.spawn(inout sc, par || {
             let (c_0, _) = tcp.TcpListener.accept(in lis2) catch |_| {
                 assert(false)
-                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+                (tcp.TcpStream.empty(), addr.SocketAddrV4.localhost(0u16))
             }
             var c = c_0
             let r = http.read_request(inout c, 4096usize) catch |_| {
@@ -2079,7 +2084,7 @@ fn verify_loopback_http_and_https_client() needs Alloc, Tasks {
 
     var tls_lis = tcp.TcpListener.bind(addr.SocketAddrV4.localhost(0u16)) catch |_| {
         assert(false)
-        tcp.TcpListener.{ fd: -1 }
+        tcp.TcpListener.empty()
     }
     let tls_port = tcp.TcpListener.local_port(in tls_lis) catch |_| {
         assert(false)
@@ -2096,7 +2101,7 @@ fn verify_loopback_http_and_https_client() needs Alloc, Tasks {
             // Accept 1: trusted client sends GET /secure over TLS 1.3 (leak-free perform_server_handshake + from_session).
             let (raw1, _) = tcp.TcpListener.accept(in tls_lis) catch |_| {
                 assert(false)
-                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+                (tcp.TcpStream.empty(), addr.SocketAddrV4.localhost(0u16))
             }
             var raw1_m = raw1
             let sess1 = tls13.perform_server_handshake(inout raw1_m, in s_cfg, inout s_rng) catch |_| {
@@ -2130,7 +2135,7 @@ fn verify_loopback_http_and_https_client() needs Alloc, Tasks {
             // Accept 2: HTTPS -> HTTP redirect downgrade rejected with InvalidRedirect.
             let (raw_dg, _) = tcp.TcpListener.accept(in tls_lis) catch |_| {
                 assert(false)
-                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+                (tcp.TcpStream.empty(), addr.SocketAddrV4.localhost(0u16))
             }
             var raw_dg_m = raw_dg
             let sess_dg = tls13.perform_server_handshake(inout raw_dg_m, in s_cfg, inout s_rng) catch |_| {
@@ -2166,7 +2171,7 @@ fn verify_loopback_http_and_https_client() needs Alloc, Tasks {
             // Accept 3: untrusted client rejects cert and closes socket during handshake.
             let (raw2, _) = tcp.TcpListener.accept(in tls_lis) catch |_| {
                 assert(false)
-                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+                (tcp.TcpStream.empty(), addr.SocketAddrV4.localhost(0u16))
             }
             var raw2_m = raw2
             let _ = (tls13.perform_server_handshake(inout raw2_m, in s_cfg, inout s_rng) catch |_| {
@@ -2229,7 +2234,7 @@ fn verify_loopback_http_and_https_client() needs Alloc, Tasks {
 fn verify_http_redirect_and_retry_regressions() needs Alloc, Tasks {
     var lis = tcp.TcpListener.bind(addr.SocketAddrV4.localhost(0u16)) catch |_| {
         assert(false)
-        tcp.TcpListener.{ fd: -1 }
+        tcp.TcpListener.empty()
     }
     let port = tcp.TcpListener.local_port(in lis) catch |_| {
         assert(false)
@@ -2241,7 +2246,7 @@ fn verify_http_redirect_and_retry_regressions() needs Alloc, Tasks {
             // 1. 307 preserves POST + body -> /307-dest.
             let (c1_0, _) = tcp.TcpListener.accept(in lis) catch |_| {
                 assert(false)
-                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+                (tcp.TcpStream.empty(), addr.SocketAddrV4.localhost(0u16))
             }
             var c1 = c1_0
             let _ = http.read_request(inout c1, 4096usize) catch |_| {
@@ -2262,7 +2267,7 @@ fn verify_http_redirect_and_retry_regressions() needs Alloc, Tasks {
 
             let (c2_0, _) = tcp.TcpListener.accept(in lis) catch |_| {
                 assert(false)
-                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+                (tcp.TcpStream.empty(), addr.SocketAddrV4.localhost(0u16))
             }
             var c2 = c2_0
             let r2 = http.read_request(inout c2, 4096usize) catch |_| {
@@ -2286,7 +2291,7 @@ fn verify_http_redirect_and_retry_regressions() needs Alloc, Tasks {
             // 2. 303 converts PUT -> GET and strips Content-Encoding.
             let (c3_0, _) = tcp.TcpListener.accept(in lis) catch |_| {
                 assert(false)
-                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+                (tcp.TcpStream.empty(), addr.SocketAddrV4.localhost(0u16))
             }
             var c3 = c3_0
             let _ = http.read_request(inout c3, 4096usize) catch |_| {
@@ -2307,7 +2312,7 @@ fn verify_http_redirect_and_retry_regressions() needs Alloc, Tasks {
 
             let (c4_0, _) = tcp.TcpListener.accept(in lis) catch |_| {
                 assert(false)
-                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+                (tcp.TcpStream.empty(), addr.SocketAddrV4.localhost(0u16))
             }
             var c4 = c4_0
             let r4 = http.read_request(inout c4, 4096usize) catch |_| {
@@ -2335,7 +2340,7 @@ fn verify_http_redirect_and_retry_regressions() needs Alloc, Tasks {
             // 3. file:// redirect rejected with UnsupportedScheme.
             let (c5_0, _) = tcp.TcpListener.accept(in lis) catch |_| {
                 assert(false)
-                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+                (tcp.TcpStream.empty(), addr.SocketAddrV4.localhost(0u16))
             }
             var c5 = c5_0
             let _ = http.read_request(inout c5, 4096usize) catch |_| {
@@ -2358,7 +2363,7 @@ fn verify_http_redirect_and_retry_regressions() needs Alloc, Tasks {
             for _ in 0usize..2usize {
                 let (cl_0, _) = tcp.TcpListener.accept(in lis) catch |_| {
                     assert(false)
-                    (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+                    (tcp.TcpStream.empty(), addr.SocketAddrV4.localhost(0u16))
                 }
                 var cl = cl_0
                 let _ = http.read_request(inout cl, 4096usize) catch |_| {
@@ -2382,7 +2387,7 @@ fn verify_http_redirect_and_retry_regressions() needs Alloc, Tasks {
             // Next non-idempotent POST must NOT retry on a second connection.
             let (cs_0, _) = tcp.TcpListener.accept(in lis) catch |_| {
                 assert(false)
-                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+                (tcp.TcpStream.empty(), addr.SocketAddrV4.localhost(0u16))
             }
             var cs = cs_0
             let _ = http.read_request(inout cs, 4096usize) catch |_| {

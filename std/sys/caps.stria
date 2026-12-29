@@ -3,10 +3,19 @@
 
 module std/sys/caps
 
-// Runtime Linux kernel capability probing via safe, non-destructive syscalls (zero-libc via std/os/linux).
+// Cross-OS runtime kernel capability probing across Linux, FreeBSD, macOS, Windows, and WASI.
 
-import std/os/linux as linux
+import std/os/errno as errno
 import std/traits as traits
+
+@target(os = .Linux)
+import std/os/linux as linux
+
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+
+@target(os = .Windows)
+import std/os/windows as windows
 
 // Runtime support classification for a probed OS kernel capability.
 @flat
@@ -16,7 +25,7 @@ pub enum CapSupport {
     Denied,
 }
 
-// Snapshot of probed Linux kernel capabilities.
+// Snapshot of probed OS kernel capabilities.
 @flat @zero_pad
 pub struct OsCaps {
     io_uring: CapSupport,
@@ -84,109 +93,172 @@ impl traits.Eq for OsCaps {
 
 fn classify_errno(neg_rc: i32) -> CapSupport {
     let code = if neg_rc < 0 { -neg_rc } else { neg_rc }
-    if (code == linux.ENOSYS) or (code == linux.EOPNOTSUPP) {
+    if (code == errno.ENOSYS) or (code == errno.EOPNOTSUPP) {
         return CapSupport.No
     }
-    if (code == linux.EPERM) or (code == linux.EACCES) {
+    if (code == errno.EPERM) or (code == errno.EACCES) {
         return CapSupport.Denied
     }
     CapSupport.No
 }
 
 // Probes Linux io_uring availability by creating and immediately closing a minimal 1-entry ring.
+// Returns CapSupport.No on non-Linux operating systems.
 pub fn probe_io_uring() -> CapSupport {
-    var params = UringProbeParams.{ ..zeroed }
-    var pm = Slice.as_mut(inout params.bytes)
-    let fd = linux.io_uring_setup(1u32, inout pm)
-    if fd >= 0 {
-        let _ = linux.close(fd)
-        return CapSupport.Yes
+    match target.os {
+        .Linux => {
+            var params = UringProbeParams.{ ..zeroed }
+            var pm = Slice.as_mut(inout params.bytes)
+            let fd = linux.io_uring_setup(1u32, inout pm)
+            if fd >= 0 {
+                let _ = linux.close(fd)
+                return CapSupport.Yes
+            }
+            classify_errno(fd)
+        }
+        _ => CapSupport.No,
     }
-    classify_errno(fd)
 }
 
 // Probes Linux membarrier availability via MEMBARRIER_CMD_QUERY without side effects.
+// Returns CapSupport.No on non-Linux operating systems.
 pub fn probe_membarrier() -> CapSupport {
-    let rc = linux.membarrier_query()
-    if rc > 0 {
-        return CapSupport.Yes
+    match target.os {
+        .Linux => {
+            let rc = linux.membarrier_query()
+            if rc > 0 {
+                return CapSupport.Yes
+            }
+            if rc == 0 {
+                return CapSupport.No
+            }
+            classify_errno(rc)
+        }
+        _ => CapSupport.No,
     }
-    if rc == 0 {
-        return CapSupport.No
-    }
-    classify_errno(rc)
 }
 
 // Probes Linux Landlock LSM availability via LANDLOCK_CREATE_RULESET_VERSION without side effects.
+// Returns CapSupport.No on non-Linux operating systems.
 pub fn probe_landlock() -> CapSupport {
-    let rc = linux.landlock_abi_version()
-    if rc >= 0 {
-        return CapSupport.Yes
+    match target.os {
+        .Linux => {
+            let rc = linux.landlock_abi_version()
+            if rc >= 0 {
+                return CapSupport.Yes
+            }
+            classify_errno(rc)
+        }
+        _ => CapSupport.No,
     }
-    classify_errno(rc)
 }
 
 // Probes Linux seccomp availability via SECCOMP_GET_ACTION_AVAIL without installing a filter.
+// Returns CapSupport.No on non-Linux operating systems.
 pub fn probe_seccomp() -> CapSupport {
-    let rc = linux.seccomp_action_avail(linux.SECCOMP_RET_ALLOW)
-    if (rc >= 0) or (rc == -linux.EINVAL) {
-        return CapSupport.Yes
+    match target.os {
+        .Linux => {
+            let rc = linux.seccomp_action_avail(linux.SECCOMP_RET_ALLOW)
+            if (rc >= 0) or (rc == -linux.EINVAL) {
+                return CapSupport.Yes
+            }
+            classify_errno(rc)
+        }
+        _ => CapSupport.No,
     }
-    classify_errno(rc)
 }
 
 // Probes Linux pidfd_open availability on the current process and closes the probe descriptor.
+// Returns CapSupport.No on non-Linux operating systems.
 pub fn probe_pidfd() -> CapSupport {
-    let self_pid = linux.getpid()
-    let fd = linux.pidfd_open(self_pid, linux.PIDFD_NONBLOCK)
-    if fd >= 0 {
-        let _ = linux.close(fd)
-        return CapSupport.Yes
-    }
-    if fd == -linux.EINVAL {
-        let fd2 = linux.pidfd_open(self_pid, 0u32)
-        if fd2 >= 0 {
-            let _ = linux.close(fd2)
-            return CapSupport.Yes
+    match target.os {
+        .Linux => {
+            let self_pid = linux.getpid()
+            let fd = linux.pidfd_open(self_pid, linux.PIDFD_NONBLOCK)
+            if fd >= 0 {
+                let _ = linux.close(fd)
+                return CapSupport.Yes
+            }
+            if fd == -linux.EINVAL {
+                let fd2 = linux.pidfd_open(self_pid, 0u32)
+                if fd2 >= 0 {
+                    let _ = linux.close(fd2)
+                    return CapSupport.Yes
+                }
+                return classify_errno(fd2)
+            }
+            classify_errno(fd)
         }
-        return classify_errno(fd2)
+        _ => CapSupport.No,
     }
-    classify_errno(fd)
 }
 
 // Probes Linux epoll_create1 availability and closes the probe descriptor.
+// Returns CapSupport.No on non-Linux operating systems.
 pub fn probe_epoll() -> CapSupport {
-    let fd = linux.epoll_create1(linux.EPOLL_CLOEXEC)
-    if fd >= 0 {
-        let _ = linux.close(fd)
-        return CapSupport.Yes
+    match target.os {
+        .Linux => {
+            let fd = linux.epoll_create1(linux.EPOLL_CLOEXEC)
+            if fd >= 0 {
+                let _ = linux.close(fd)
+                return CapSupport.Yes
+            }
+            classify_errno(fd)
+        }
+        _ => CapSupport.No,
     }
-    classify_errno(fd)
 }
 
-// Probes Linux getrandom availability using a non-blocking 1-byte read.
+// Probes OS cryptographic random source availability (getrandom on Linux/FreeBSD, arc4random on macOS, BCryptGenRandom on Windows).
 pub fn probe_getrandom() -> CapSupport {
-    var b = OneByteBuf.{ ..zeroed }
-    var bm = Slice.as_mut(inout b.bytes)
-    let rc = linux.getrandom(inout bm, linux.GRND_NONBLOCK)
-    if (rc >= 0i64) or (rc == -i64.from(linux.EAGAIN)) {
-        return CapSupport.Yes
+    match target.os {
+        .Linux => {
+            var b = OneByteBuf.{ ..zeroed }
+            var bm = Slice.as_mut(inout b.bytes)
+            let rc = linux.getrandom(inout bm, linux.GRND_NONBLOCK)
+            if (rc >= 0i64) or (rc == -i64.from(linux.EAGAIN)) {
+                return CapSupport.Yes
+            }
+            classify_errno(i32.trunc(rc))
+        }
+        .FreeBSD => {
+            var b = OneByteBuf.{ ..zeroed }
+            var bm = Slice.as_mut(inout b.bytes)
+            let rc = freebsd.getrandom(inout bm, freebsd.GRND_NONBLOCK)
+            if (rc >= 0i64) or (rc == -i64.from(freebsd.EAGAIN)) {
+                return CapSupport.Yes
+            }
+            classify_errno(freebsd.to_portable_errno(i32.trunc(-rc)))
+        }
+        .MacOS => CapSupport.Yes,
+        .Windows => {
+            var b = OneByteBuf.{ ..zeroed }
+            var bm = Slice.as_mut(inout b.bytes)
+            let rc = windows.bcrypt_gen_random(inout bm)
+            if rc == 0 { CapSupport.Yes } else { CapSupport.No }
+        }
+        .Wasi => CapSupport.No,
     }
-    classify_errno(i32.trunc(rc))
 }
 
 // Probes Linux memfd_create availability and closes the probe descriptor.
+// Returns CapSupport.No on non-Linux operating systems.
 pub fn probe_memfd() -> CapSupport {
-    let fd = linux.memfd_create("stria_cap_probe", linux.MFD_CLOEXEC)
-    if fd >= 0 {
-        let _ = linux.close(fd)
-        return CapSupport.Yes
+    match target.os {
+        .Linux => {
+            let fd = linux.memfd_create("stria_cap_probe", linux.MFD_CLOEXEC)
+            if fd >= 0 {
+                let _ = linux.close(fd)
+                return CapSupport.Yes
+            }
+            classify_errno(fd)
+        }
+        _ => CapSupport.No,
     }
-    classify_errno(fd)
 }
 
 impl OsCaps {
-    // Probes all tracked Linux kernel capabilities at runtime.
+    // Probes all tracked OS kernel capabilities at runtime.
     pub fn probe() -> OsCaps {
         OsCaps.{
             io_uring: probe_io_uring(),
@@ -229,7 +301,7 @@ impl OsCaps {
     }
 }
 
-test "sys caps probes runtime linux capabilities cleanly without leaking fds" {
+test "sys caps probes runtime capabilities cleanly without leaking fds" {
     assert(CapSupport.Yes == CapSupport.Yes)
     assert(CapSupport.No == CapSupport.No)
     assert(CapSupport.Denied == CapSupport.Denied)
@@ -258,23 +330,34 @@ test "sys caps probes runtime linux capabilities cleanly without leaking fds" {
     assert(denied.memfd == CapSupport.Denied)
     assert(empty != denied)
 
-    assert(probe_epoll() == CapSupport.Yes)
-    assert(probe_getrandom() == CapSupport.Yes)
-    assert(probe_memfd() == CapSupport.Yes)
-
-    // Probe repeatedly and verify descriptor numbers do not advance (zero FD leaks).
-    let fd_before = linux.openat(linux.AT_FDCWD, "/dev/null", linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
-    assert(fd_before >= 0)
-    assert(linux.close(fd_before) == 0)
-
     let caps1 = OsCaps.probe()
     let caps2 = OsCaps.probe()
     assert(caps1 == caps2)
-    assert(caps1.epoll == CapSupport.Yes)
-    assert(caps1.getrandom == CapSupport.Yes)
-    assert(caps1.memfd == CapSupport.Yes)
 
-    let fd_after = linux.openat(linux.AT_FDCWD, "/dev/null", linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
-    assert(fd_after == fd_before)
-    assert(linux.close(fd_after) == 0)
+    if target.os == .Linux {
+        assert(probe_epoll() == CapSupport.Yes)
+        assert(probe_getrandom() == CapSupport.Yes)
+        assert(probe_memfd() == CapSupport.Yes)
+        assert(caps1.epoll == CapSupport.Yes)
+        assert(caps1.getrandom == CapSupport.Yes)
+        assert(caps1.memfd == CapSupport.Yes)
+
+        // Probe repeatedly and verify descriptor numbers do not advance (zero FD leaks).
+        let fd_before = linux.openat(linux.AT_FDCWD, "/dev/null", linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
+        assert(fd_before >= 0)
+        assert(linux.close(fd_before) == 0)
+
+        let caps3 = OsCaps.probe()
+        assert(caps3 == caps1)
+
+        let fd_after = linux.openat(linux.AT_FDCWD, "/dev/null", linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
+        assert(fd_after == fd_before)
+        assert(linux.close(fd_after) == 0)
+    } else if target.os == .Wasi {
+        assert(caps1 == empty)
+    } else {
+        assert(caps1.io_uring == CapSupport.No)
+        assert(caps1.epoll == CapSupport.No)
+        assert(caps1.getrandom == CapSupport.Yes)
+    }
 }

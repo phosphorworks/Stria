@@ -7,6 +7,7 @@ module std/os/windows
 // Windows has no stable raw syscall ABI, so wrappers call Win32/Winsock2/BCrypt APIs via @extern("C").
 // Target builds linking Windows binaries must link kernel32, ws2_32, bcrypt, and synchronization via toolchain or stria.toml.
 
+import std/os/errno as errno
 import std/unicode/case as ucase
 import std/utf16 as utf16
 
@@ -36,19 +37,28 @@ pub const ERROR_FILE_EXISTS: u32 = 80u32
 pub const ERROR_INVALID_PARAMETER: u32 = 87u32
 pub const ERROR_BROKEN_PIPE: u32 = 109u32
 pub const ERROR_DISK_FULL: u32 = 112u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32
 pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
 pub const ERROR_DIR_NOT_EMPTY: u32 = 145u32
 pub const ERROR_ALREADY_EXISTS: u32 = 183u32
 pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERROR_PIPE_BUSY: u32 = 231u32
+pub const ERROR_NO_DATA: u32 = 232u32
 pub const ERROR_MORE_DATA: u32 = 234u32
 pub const ERROR_INVALID_ADDRESS: u32 = 487u32
 pub const WAIT_TIMEOUT: u32 = 258u32
 pub const ERROR_DIRECTORY: u32 = 267u32
 pub const ERROR_OPERATION_ABORTED: u32 = 995u32
+pub const ERROR_IO_INCOMPLETE: u32 = 996u32
 pub const ERROR_IO_PENDING: u32 = 997u32
 pub const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314u32
 pub const ERROR_TIMEOUT: u32 = 1460u32
 pub const ERROR_CANT_RESOLVE_FILENAME: u32 = 1921u32
+pub const PIPE_ACCESS_OUTBOUND: u32 = 0x0000_0002u32
+pub const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000u32
+pub const PIPE_TYPE_BYTE: u32 = 0x0000_0000u32
+pub const PIPE_WAIT: u32 = 0x0000_0000u32
+pub const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008u32
 
 // Winsock2 error codes (<winerror.h>).
 pub const WSAEINTR: i32 = 10004
@@ -61,14 +71,21 @@ pub const WSAEWOULDBLOCK: i32 = 10035
 pub const WSAEINPROGRESS: i32 = 10036
 pub const WSAEALREADY: i32 = 10037
 pub const WSAENOTSOCK: i32 = 10038
+pub const WSAEMSGSIZE: i32 = 10040
+pub const WSAEPROTONOSUPPORT: i32 = 10043
+pub const WSAEOPNOTSUPP: i32 = 10045
+pub const WSAEAFNOSUPPORT: i32 = 10047
 pub const WSAEADDRINUSE: i32 = 10048
 pub const WSAEADDRNOTAVAIL: i32 = 10049
+pub const WSAECONNABORTED: i32 = 10053
 pub const WSAECONNRESET: i32 = 10054
 pub const WSAENOBUFS: i32 = 10055
 pub const WSAEISCONN: i32 = 10056
 pub const WSAENOTCONN: i32 = 10057
+pub const WSAESHUTDOWN: i32 = 10058
 pub const WSAETIMEDOUT: i32 = 10060
 pub const WSAECONNREFUSED: i32 = 10061
+pub const WSANOTINITIALISED: i32 = 10093
 
 // File access, share, creation disposition, and attribute flags (<winnt.h>, <fileapi.h>).
 pub const GENERIC_READ: u32 = 0x8000_0000u32
@@ -150,6 +167,19 @@ pub const SOCK_STREAM: i32 = 1
 pub const SOCK_DGRAM: i32 = 2
 pub const IPPROTO_TCP: i32 = 6
 pub const IPPROTO_UDP: i32 = 17
+pub const IPPROTO_IPV6: i32 = 41
+pub const SOL_SOCKET: i32 = 0xFFFF
+pub const SO_REUSEADDR: i32 = 0x0004
+pub const SO_KEEPALIVE: i32 = 0x0008
+pub const SO_SNDTIMEO: i32 = 0x1005
+pub const SO_RCVTIMEO: i32 = 0x1006
+pub const SO_ERROR: i32 = 0x1007
+pub const TCP_NODELAY: i32 = 0x0001
+pub const IPV6_V6ONLY: i32 = 27
+pub const SD_RECEIVE: i32 = 0
+pub const SD_SEND: i32 = 1
+pub const SD_BOTH: i32 = 2
+pub const FIONBIO: u32 = 0x8004_667Eu32
 pub const POLLRDNORM: i16 = 0x0100i16
 pub const POLLRDBAND: i16 = 0x0200i16
 pub const POLLIN: i16 = 0x0300i16
@@ -338,6 +368,47 @@ struct SockaddrInBytes {
     bytes: [u8; 16],
 }
 
+@flat @align(4)
+struct SockaddrIn6Bytes {
+    bytes: [u8; 28],
+}
+
+@flat @align(8)
+struct SockaddrStorageBytes {
+    bytes: [u8; 128],
+}
+
+@flat @align(8)
+struct WsaPoll1Bytes {
+    bytes: [u8; 16],
+}
+
+@flat @align(8)
+struct SecurityAttrBytes {
+    bytes: [u8; 24],
+}
+
+@flat @align(8)
+struct StartupInfoWBytes {
+    bytes: [u8; 104],
+}
+
+@flat @align(4)
+struct IntBuf {
+    bytes: [u8; 4],
+}
+
+// Decoded IPv4 or IPv6 socket address fields.
+@flat
+pub struct SockAddrAnyRaw {
+    family: u16,
+    port: u16,
+    ipv4_be: u32,
+    ipv6: [u8; 16],
+    flowinfo: u32,
+    scope_id: u32,
+}
+
 @flat @align(2)
 struct ConsoleInfoBytes {
     bytes: [u8; 22],
@@ -448,6 +519,15 @@ fn win_write_file(
     buffer: CPtr[()],
     bytes_to_write: u32,
     inout bytes_written: u32,
+    overlapped: CPtr[mut ()],
+) -> i32 needs Ffi
+
+@extern("C", symbol = "WriteFile")
+fn win_write_file_overlapped(
+    file: HANDLE,
+    buffer: CPtr[()],
+    bytes_to_write: u32,
+    bytes_written_null: CPtr[mut u32],
     overlapped: CPtr[mut ()],
 ) -> i32 needs Ffi
 
@@ -729,6 +809,94 @@ fn win_wsa_poll(fd_array: CPtr[mut ()], fds: u32, timeout_ms: i32) -> i32 needs 
 
 @extern("C", symbol = "WSAGetLastError")
 fn win_wsa_get_last_error() -> i32 needs Ffi
+
+@extern("C", symbol = "setsockopt")
+fn win_setsockopt(s: SOCKET, level: i32, optname: i32, optval: CPtr[()], optlen: i32) -> i32 needs Ffi
+
+@extern("C", symbol = "getsockopt")
+fn win_getsockopt(s: SOCKET, level: i32, optname: i32, optval: CPtr[mut ()], optlen: CPtr[mut ()]) -> i32 needs Ffi
+
+@extern("C", symbol = "getsockname")
+fn win_getsockname(s: SOCKET, name: CPtr[mut ()], namelen: CPtr[mut ()]) -> i32 needs Ffi
+
+@extern("C", symbol = "getpeername")
+fn win_getpeername(s: SOCKET, name: CPtr[mut ()], namelen: CPtr[mut ()]) -> i32 needs Ffi
+
+@extern("C", symbol = "sendto")
+fn win_sendto(s: SOCKET, buf: CPtr[()], len: i32, flags: i32, to: CPtr[()], tolen: i32) -> i32 needs Ffi
+
+@extern("C", symbol = "recvfrom")
+fn win_recvfrom(
+    s: SOCKET,
+    buf: CPtr[mut ()],
+    len: i32,
+    flags: i32,
+    from: CPtr[mut ()],
+    fromlen: CPtr[mut ()],
+) -> i32 needs Ffi
+
+@extern("C", symbol = "shutdown")
+fn win_shutdown(s: SOCKET, how: i32) -> i32 needs Ffi
+
+@extern("C", symbol = "ioctlsocket")
+fn win_ioctlsocket(s: SOCKET, cmd: u32, argp: CPtr[mut ()]) -> i32 needs Ffi
+
+@extern("C", symbol = "ExitProcess")
+fn win_exit_process(exit_code: u32) -> Never needs Ffi
+
+@extern("C", symbol = "LoadLibraryW")
+fn win_load_library_w(lib_file_name: CPtr[()]) -> HANDLE needs Ffi
+
+@extern("C", symbol = "GetModuleHandleW")
+fn win_get_module_handle_w(module_name: CPtr[()]) -> HANDLE needs Ffi
+
+@extern("C", symbol = "GetProcAddress")
+fn win_get_proc_address(h_mod: HANDLE, proc_name: CStr) -> CPtr[mut ()] needs Ffi
+
+@extern("C", symbol = "FreeLibrary")
+fn win_free_library(lib_module: HANDLE) -> i32 needs Ffi
+
+@extern("C", symbol = "CreateNamedPipeW")
+fn win_create_named_pipe_w(
+    name: CPtr[()],
+    open_mode: u32,
+    pipe_mode: u32,
+    max_instances: u32,
+    out_buffer_size: u32,
+    in_buffer_size: u32,
+    default_timeout: u32,
+    security_attributes: CPtr[mut ()],
+) -> HANDLE needs Ffi
+
+@extern("C", symbol = "CreateEventW")
+fn win_create_event_w(
+    security_attributes: CPtr[mut ()],
+    manual_reset: i32,
+    initial_state: i32,
+    name: CPtr[()],
+) -> HANDLE needs Ffi
+
+@extern("C", symbol = "GetOverlappedResult")
+fn win_get_overlapped_result(
+    file: HANDLE,
+    overlapped: CPtr[mut ()],
+    inout transferred: u32,
+    wait: i32,
+) -> i32 needs Ffi
+
+@extern("C", symbol = "CancelIo")
+fn win_cancel_io(file: HANDLE) -> i32 needs Ffi
+
+@extern("C", symbol = "getaddrinfo")
+fn win_getaddrinfo(
+    node_name: CStr,
+    service_name: CPtr[()],
+    hints: CPtr[()],
+    result_out: CPtr[mut ()],
+) -> i32 needs Ffi
+
+@extern("C", symbol = "freeaddrinfo")
+fn win_freeaddrinfo(res: CPtr[mut ()]) needs Ffi
 
 fn read_le_u16(buf: view [u8], off: usize) -> u16 {
     u16.from(buf[off]) | (u16.from(buf[off + 1usize]) << 8u16)
@@ -2659,18 +2827,15 @@ pub fn accept(s: SOCKET) -> (i32, SOCKET) {
     (0, client)
 }
 
-// Sends data on a connected Winsock2 socket. Returns bytes sent or negative WSA error code.
+// Sends data on a connected Winsock2 socket (supports 0-byte datagrams). Returns bytes sent or negative WSA error code.
 pub fn send(s: SOCKET, data: view [u8], flags: i32) -> i32 {
     if !is_valid_socket(s) {
         return -WSAEINVAL
     }
     let n = Slice.len(data)
-    if n == 0usize {
-        return 0
-    }
     let chunk = if n > MAX_I32_USIZE { 0x7FFF_FFFF } else { i32.trunc(n) }
-    let ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(data)))
-    let rc = trust("data pointer and chunk length come from a live byte slice") {
+    let ptr = if n == 0usize { CPtr.null.[()]() } else { CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(data))) }
+    let rc = trust("data pointer and chunk length come from a live byte slice or null for 0-byte send") {
         win_send(s, ptr, chunk, flags)
     }
     if rc == SOCKET_ERROR {
@@ -2679,18 +2844,15 @@ pub fn send(s: SOCKET, data: view [u8], flags: i32) -> i32 {
     rc
 }
 
-// Receives bytes from a connected Winsock2 socket into buf. Returns bytes received or negative WSA error code.
+// Receives bytes from a connected Winsock2 socket into buf (supports 0-byte datagrams). Returns bytes received or negative WSA error code.
 pub fn recv(s: SOCKET, inout buf: view mut [u8], flags: i32) -> i32 {
     if !is_valid_socket(s) {
         return -WSAEINVAL
     }
     let n = Slice.len(buf)
-    if n == 0usize {
-        return 0
-    }
     let chunk = if n > MAX_I32_USIZE { 0x7FFF_FFFF } else { i32.trunc(n) }
-    let ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(buf)))
-    let rc = trust("buf pointer and chunk length come from a live mutable byte slice") {
+    let ptr = if n == 0usize { CPtr.null_mut.[()]() } else { CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(buf))) }
+    let rc = trust("buf pointer and chunk length come from a live mutable byte slice or null for 0-byte recv") {
         win_recv(s, ptr, chunk, flags)
     }
     if rc == SOCKET_ERROR {
@@ -2722,6 +2884,1103 @@ pub fn wsa_poll(inout fds_buf: view mut [u8], nfds: u32, timeout_ms: i32) -> i32
         return -wsa_get_last_error()
     }
     rc
+}
+
+// Maps a positive Winsock2 WSA error code to its canonical std/os/errno code.
+pub fn wsa_to_portable_errno(wsa: i32) -> i32 {
+    if wsa <= 0 {
+        return 0
+    }
+    if wsa == WSAEINTR {
+        return errno.EINTR
+    }
+    if wsa == WSAEBADF {
+        return errno.EBADF
+    }
+    if wsa == WSAEACCES {
+        return errno.EACCES
+    }
+    if wsa == WSAEFAULT {
+        return errno.EFAULT
+    }
+    if wsa == WSAEINVAL {
+        return errno.EINVAL
+    }
+    if wsa == WSAEMFILE {
+        return errno.EMFILE
+    }
+    if wsa == WSAEWOULDBLOCK {
+        return errno.EAGAIN
+    }
+    if wsa == WSAEINPROGRESS {
+        return errno.EINPROGRESS
+    }
+    if wsa == WSAEALREADY {
+        return errno.EALREADY
+    }
+    if wsa == WSAENOTSOCK {
+        return errno.ENOTSOCK
+    }
+    if wsa == WSAEMSGSIZE {
+        return errno.EMSGSIZE
+    }
+    if wsa == WSAEPROTONOSUPPORT {
+        return errno.EPROTONOSUPPORT
+    }
+    if wsa == WSAEOPNOTSUPP {
+        return errno.EOPNOTSUPP
+    }
+    if wsa == WSAEAFNOSUPPORT {
+        return errno.EAFNOSUPPORT
+    }
+    if wsa == WSAEADDRINUSE {
+        return errno.EADDRINUSE
+    }
+    if wsa == WSAEADDRNOTAVAIL {
+        return errno.EADDRNOTAVAIL
+    }
+    if wsa == WSAECONNABORTED {
+        return errno.ECONNABORTED
+    }
+    if wsa == WSAECONNRESET {
+        return errno.ECONNRESET
+    }
+    if wsa == WSAEISCONN {
+        return errno.EISCONN
+    }
+    if wsa == WSAENOTCONN {
+        return errno.ENOTCONN
+    }
+    if wsa == WSAESHUTDOWN {
+        return errno.EPIPE
+    }
+    if wsa == WSAETIMEDOUT {
+        return errno.ETIMEDOUT
+    }
+    if wsa == WSAECONNREFUSED {
+        return errno.ECONNREFUSED
+    }
+    if wsa == WSANOTINITIALISED {
+        return errno.EINVAL
+    }
+    errno.EIO
+}
+
+// Maps a Win32 error code to its canonical std/os/errno code.
+pub fn win32_to_portable_errno(code: u32) -> i32 {
+    if code == ERROR_SUCCESS {
+        return 0
+    }
+    if (code == ERROR_FILE_NOT_FOUND) or (code == ERROR_PATH_NOT_FOUND) {
+        return errno.ENOENT
+    }
+    if code == ERROR_TOO_MANY_OPEN_FILES {
+        return errno.EMFILE
+    }
+    if code == ERROR_ACCESS_DENIED {
+        return errno.EACCES
+    }
+    if code == ERROR_INVALID_HANDLE {
+        return errno.EBADF
+    }
+    if (code == ERROR_NOT_ENOUGH_MEMORY) or (code == ERROR_OUTOFMEMORY) {
+        return errno.ENOMEM
+    }
+    if code == ERROR_SHARING_VIOLATION {
+        return errno.EBUSY
+    }
+    if (code == ERROR_FILE_EXISTS) or (code == ERROR_ALREADY_EXISTS) {
+        return errno.EEXIST
+    }
+    if code == ERROR_INVALID_PARAMETER {
+        return errno.EINVAL
+    }
+    if (code == ERROR_BROKEN_PIPE) or (code == ERROR_NO_DATA) {
+        return errno.EPIPE
+    }
+    if code == ERROR_DISK_FULL {
+        return errno.ENOSPC
+    }
+    if code == ERROR_DIR_NOT_EMPTY {
+        return errno.ENOTEMPTY
+    }
+    if code == WAIT_TIMEOUT {
+        return errno.ETIMEDOUT
+    }
+    if code == ERROR_OPERATION_ABORTED {
+        return errno.ECANCELED
+    }
+    if (code == ERROR_NOT_SUPPORTED) or (code == ERROR_CALL_NOT_IMPLEMENTED) {
+        return errno.EOPNOTSUPP
+    }
+    errno.EIO
+}
+
+// Idempotently initializes Winsock 2.2 and returns 0 or a negative WSA error code.
+pub fn ensure_wsa_initialized() -> i32 {
+    let rc = wsa_startup(WINSOCK_VERSION_2_2)
+    if rc != 0 {
+        return -rc
+    }
+    0
+}
+
+// Opens a Winsock2 socket and calls WSAStartup once only when WSANOTINITIALISED occurs.
+pub fn socket_auto_wsa(af: i32, sock_type: i32, protocol: i32) -> (i32, SOCKET) {
+    let s1 = socket(af, sock_type, protocol)
+    if is_valid_socket(s1) {
+        return (0, s1)
+    }
+    let e1 = wsa_get_last_error()
+    if e1 != WSANOTINITIALISED {
+        return (-e1, INVALID_SOCKET)
+    }
+    let init_rc = ensure_wsa_initialized()
+    if init_rc < 0 {
+        return (init_rc, INVALID_SOCKET)
+    }
+    let s2 = socket(af, sock_type, protocol)
+    if is_valid_socket(s2) {
+        return (0, s2)
+    }
+    (-wsa_get_last_error(), INVALID_SOCKET)
+}
+
+@flat @align(8)
+struct AddrInfoBytes {
+    bytes: [u8; 48],
+}
+
+@flat @align(8)
+struct PtrOutBytes {
+    bytes: [u8; 8],
+}
+
+// Resolves host via Winsock2 getaddrinfo and returns (0, addresses) or (-wsa_error, empty).
+pub fn getaddrinfo_host(host: Str) -> (i32, Vec[SockAddrAnyRaw]) needs Alloc {
+    var out = Vec.[SockAddrAnyRaw].new()
+    let n = Slice.len(host)
+    if n == 0usize {
+        return (-WSAEINVAL, move out)
+    }
+    var cbuf = Vec.[u8].with_capacity(n + 1usize)
+    for i in 0usize..n {
+        if host[i] == 0u8 {
+            return (-WSAEINVAL, move out)
+        }
+        Vec.push(inout cbuf, host[i])
+    }
+    Vec.push(inout cbuf, 0u8)
+    let node_cstr = CPtr.as_cstr(CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Vec.as_slice(cbuf)))))
+
+    var hints = AddrInfoBytes.{ ..zeroed }
+    var hm = Slice.as_mut(inout hints.bytes)
+    // ai_family = AF_UNSPEC (0), ai_socktype = SOCK_STREAM (1) so each IP appears once.
+    write_le_u32(inout hm, 8usize, u32.trunc(SOCK_STREAM))
+    let hints_ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(hints.bytes))))
+
+    var res_holder = PtrOutBytes.{ ..zeroed }
+    let res_out_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout res_holder.bytes))))
+    var gai_rc = trust("node_cstr, hints, and res_holder are valid getaddrinfo arguments") {
+        win_getaddrinfo(node_cstr, CPtr.null.[()](), hints_ptr, res_out_ptr)
+    }
+    if gai_rc == WSANOTINITIALISED {
+        let init_rc = ensure_wsa_initialized()
+        if init_rc < 0 {
+            return (init_rc, move out)
+        }
+        gai_rc = trust("node_cstr, hints, and res_holder are valid getaddrinfo arguments after WSAStartup") {
+            win_getaddrinfo(node_cstr, CPtr.null.[()](), hints_ptr, res_out_ptr)
+        }
+    }
+    if gai_rc != 0 {
+        return (-gai_rc, move out)
+    }
+
+    let head_addr = read_le_u64(Slice.as_view(res_holder.bytes), 0usize)
+    if head_addr == 0u64 {
+        return (0, move out)
+    }
+
+    var cur_addr = head_addr
+    var node_buf = AddrInfoBytes.{ ..zeroed }
+    var sa_buf = SockaddrStorageBytes.{ ..zeroed }
+    var steps: usize = 0usize
+    loop {
+        if (cur_addr == 0u64) or (steps >= 128usize) {
+            break
+        }
+        steps = steps + 1usize
+        let node_dst = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout node_buf.bytes))))
+        trust("cur_addr points to a live Win64 ADDRINFOA struct returned by getaddrinfo") {
+            win_rtl_move_memory(node_dst, CPtr.from_addr.[()](cur_addr), 48usize)
+        }
+        let nv = Slice.as_view(node_buf.bytes)
+        let ai_family = bitcast.[i32](read_le_u32(nv, 4usize))
+        let ai_addrlen = read_le_u64(nv, 16usize)
+        let ai_addr = read_le_u64(nv, 32usize)
+        let ai_next = read_le_u64(nv, 40usize)
+        if (ai_addr != 0u64) and (ai_addrlen >= 16u64) and (ai_addrlen <= 128u64) {
+            if (ai_family == AF_INET) or (ai_family == AF_INET6) {
+                let copy_len = usize.trunc(ai_addrlen)
+                let sa_dst = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout sa_buf.bytes))))
+                trust("ai_addr points to ai_addrlen bytes of sockaddr owned by getaddrinfo") {
+                    win_rtl_move_memory(sa_dst, CPtr.from_addr.[()](ai_addr), copy_len)
+                }
+                let (drc, raw) = decode_sockaddr_any(Slice.as_view(sa_buf.bytes), i32.trunc(copy_len))
+                if drc == 0 {
+                    Vec.push(inout out, raw)
+                }
+            }
+        }
+        cur_addr = ai_next
+    }
+    trust("head_addr is the non-null result list from getaddrinfo") {
+        win_freeaddrinfo(CPtr.from_addr_mut.[()](head_addr))
+    }
+    (0, move out)
+}
+
+fn fill_sockaddr_in_be(inout sa: SockaddrInBytes, ip_be: u32, port: u16) {
+    var m = Slice.as_mut(inout sa.bytes)
+    write_le_u16(inout m, 0usize, u16.trunc(AF_INET))
+    write_be_u16(inout m, 2usize, port)
+    write_be_u32(inout m, 4usize, ip_be)
+}
+
+fn fill_sockaddr_in6(inout sa: SockaddrIn6Bytes, ip6: [u8; 16], port: u16, flowinfo: u32, scope_id: u32) {
+    var m = Slice.as_mut(inout sa.bytes)
+    write_le_u16(inout m, 0usize, u16.trunc(AF_INET6))
+    write_be_u16(inout m, 2usize, port)
+    write_be_u32(inout m, 4usize, flowinfo)
+    for i in 0usize..16usize {
+        m[8usize + i] = ip6[i]
+    }
+    write_le_u32(inout m, 24usize, scope_id)
+}
+
+fn empty_any_raw() -> SockAddrAnyRaw {
+    SockAddrAnyRaw.{
+        family: 0u16,
+        port: 0u16,
+        ipv4_be: 0u32,
+        ipv6: [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ],
+        flowinfo: 0u32,
+        scope_id: 0u32,
+    }
+}
+
+fn decode_sockaddr_any(src: view [u8], out_len: i32) -> (i32, SockAddrAnyRaw) {
+    if (out_len < 2) or (Slice.len(src) < 2usize) {
+        return (-WSAEINVAL, empty_any_raw())
+    }
+    let fam = read_le_u16(src, 0usize)
+    if fam == u16.trunc(AF_INET) {
+        if (out_len < 16) or (Slice.len(src) < 16usize) {
+            return (-WSAEINVAL, empty_any_raw())
+        }
+        return (0, SockAddrAnyRaw.{
+            family: fam,
+            port: read_be_u16(src, 2usize),
+            ipv4_be: read_be_u32(src, 4usize),
+            ipv6: [
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            ],
+            flowinfo: 0u32,
+            scope_id: 0u32,
+        })
+    }
+    if fam == u16.trunc(AF_INET6) {
+        if (out_len < 28) or (Slice.len(src) < 28usize) {
+            return (-WSAEINVAL, empty_any_raw())
+        }
+        var ip6: [u8; 16] = [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ]
+        for i in 0usize..16usize {
+            ip6[i] = src[8usize + i]
+        }
+        return (0, SockAddrAnyRaw.{
+            family: fam,
+            port: read_be_u16(src, 2usize),
+            ipv4_be: 0u32,
+            ipv6: ip6,
+            flowinfo: read_be_u32(src, 4usize),
+            scope_id: read_le_u32(src, 24usize),
+        })
+    }
+    (-WSAEAFNOSUPPORT, empty_any_raw())
+}
+
+// Sets an i32 Winsock2 socket option. Returns 0 or negative WSA error code.
+pub fn setsockopt_i32(s: SOCKET, level: i32, optname: i32, val: i32) -> i32 {
+    if !is_valid_socket(s) {
+        return -WSAEINVAL
+    }
+    var vbuf = IntBuf.{ ..zeroed }
+    var vm = Slice.as_mut(inout vbuf.bytes)
+    write_le_u32(inout vm, 0usize, bitcast.[u32](val))
+    let ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(vbuf.bytes))))
+    let rc = trust("vbuf is a 4-byte aligned option buffer for setsockopt") {
+        win_setsockopt(s, level, optname, ptr, 4)
+    }
+    if rc == SOCKET_ERROR {
+        return -wsa_get_last_error()
+    }
+    0
+}
+
+// Reads an i32 Winsock2 socket option. Returns (0, val) or (-wsa_error, 0).
+pub fn getsockopt_i32(s: SOCKET, level: i32, optname: i32) -> (i32, i32) {
+    if !is_valid_socket(s) {
+        return (-WSAEINVAL, 0)
+    }
+    var vbuf = IntBuf.{ ..zeroed }
+    var lbuf = IntBuf.{ ..zeroed }
+    var lm = Slice.as_mut(inout lbuf.bytes)
+    write_le_u32(inout lm, 0usize, 4u32)
+    let v_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout vbuf.bytes))))
+    let l_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(lm)))
+    let rc = trust("vbuf and lbuf are 4-byte aligned buffers for getsockopt") {
+        win_getsockopt(s, level, optname, v_ptr, l_ptr)
+    }
+    if rc == SOCKET_ERROR {
+        return (-wsa_get_last_error(), 0)
+    }
+    (0, bitcast.[i32](read_le_u32(Slice.as_view(vbuf.bytes), 0usize)))
+}
+
+// Sets SO_RCVTIMEO or SO_SNDTIMEO on a Winsock2 socket (DWORD milliseconds).
+pub fn setsockopt_timeout_ms(s: SOCKET, optname: i32, timeout_ms: u64) -> i32 {
+    if !is_valid_socket(s) {
+        return -WSAEINVAL
+    }
+    if timeout_ms > 0xFFFF_FFFFu64 {
+        return -WSAEINVAL
+    }
+    var vbuf = IntBuf.{ ..zeroed }
+    var vm = Slice.as_mut(inout vbuf.bytes)
+    write_le_u32(inout vm, 0usize, u32.trunc(timeout_ms))
+    let ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(vbuf.bytes))))
+    let rc = trust("vbuf holds a DWORD millisecond timeout for Winsock2 setsockopt") {
+        win_setsockopt(s, SOL_SOCKET, optname, ptr, 4)
+    }
+    if rc == SOCKET_ERROR {
+        return -wsa_get_last_error()
+    }
+    0
+}
+
+// Enables or disables non-blocking mode on a Winsock2 socket via ioctlsocket(FIONBIO).
+pub fn set_nonblocking(s: SOCKET, nonblocking: bool) -> i32 {
+    if !is_valid_socket(s) {
+        return -WSAEINVAL
+    }
+    var mode_buf = IntBuf.{ ..zeroed }
+    var mm = Slice.as_mut(inout mode_buf.bytes)
+    write_le_u32(inout mm, 0usize, if nonblocking { 1u32 } else { 0u32 })
+    let ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(mm)))
+    let rc = trust("mode_buf is a 4-byte aligned u_long buffer for ioctlsocket FIONBIO") {
+        win_ioctlsocket(s, FIONBIO, ptr)
+    }
+    if rc == SOCKET_ERROR {
+        return -wsa_get_last_error()
+    }
+    0
+}
+
+// Binds an IPv4 Winsock2 socket to big-endian ip_be and host-order port.
+pub fn bind_ipv4_be(s: SOCKET, ip_be: u32, port: u16) -> i32 {
+    var sa = SockaddrInBytes.{ ..zeroed }
+    fill_sockaddr_in_be(inout sa, ip_be, port)
+    bind(s, Slice.as_view(sa.bytes))
+}
+
+// Connects an IPv4 Winsock2 socket to big-endian ip_be and host-order port.
+pub fn connect_ipv4_be(s: SOCKET, ip_be: u32, port: u16) -> i32 {
+    var sa = SockaddrInBytes.{ ..zeroed }
+    fill_sockaddr_in_be(inout sa, ip_be, port)
+    connect(s, Slice.as_view(sa.bytes))
+}
+
+// Binds an IPv6 Winsock2 socket to ip6, host-order port, flowinfo, and scope_id.
+pub fn bind_v6(s: SOCKET, ip6: [u8; 16], port: u16, flowinfo: u32, scope_id: u32) -> i32 {
+    var sa = SockaddrIn6Bytes.{ ..zeroed }
+    fill_sockaddr_in6(inout sa, ip6, port, flowinfo, scope_id)
+    bind(s, Slice.as_view(sa.bytes))
+}
+
+// Connects an IPv6 Winsock2 socket to ip6, host-order port, flowinfo, and scope_id.
+pub fn connect_v6(s: SOCKET, ip6: [u8; 16], port: u16, flowinfo: u32, scope_id: u32) -> i32 {
+    var sa = SockaddrIn6Bytes.{ ..zeroed }
+    fill_sockaddr_in6(inout sa, ip6, port, flowinfo, scope_id)
+    connect(s, Slice.as_view(sa.bytes))
+}
+
+fn wait_connect_wsa_timeout_ms(s: SOCKET, timeout_ms: u64) -> i32 {
+    var pfd = WsaPoll1Bytes.{ ..zeroed }
+    var pm = Slice.as_mut(inout pfd.bytes)
+    write_le_u64(inout pm, 0usize, u64.from(s))
+    write_le_u16(inout pm, 8usize, bitcast.[u16](POLLOUT))
+    write_le_u16(inout pm, 10usize, 0u16)
+    let wait_ms = if timeout_ms > 2147483647u64 { 2147483647 } else { i32.trunc(timeout_ms) }
+    let rc = wsa_poll(inout pm, 1u32, wait_ms)
+    if rc < 0 {
+        return rc
+    }
+    if rc == 0 {
+        return -WSAETIMEDOUT
+    }
+    let (grc, so_err) = getsockopt_i32(s, SOL_SOCKET, SO_ERROR)
+    if grc < 0 {
+        return grc
+    }
+    if so_err == 0 {
+        return 0
+    }
+    -so_err
+}
+
+// Connects an IPv4 Winsock2 socket with a non-blocking WSAPoll timeout in milliseconds.
+pub fn connect_ipv4_timeout_ms(s: SOCKET, ip_be: u32, port: u16, timeout_ms: u64) -> i32 {
+    if timeout_ms == 0u64 {
+        return connect_ipv4_be(s, ip_be, port)
+    }
+    if timeout_ms > 2147483647u64 {
+        return -WSAEINVAL
+    }
+    let nb_rc = set_nonblocking(s, true)
+    if nb_rc < 0 {
+        return nb_rc
+    }
+    var res = connect_ipv4_be(s, ip_be, port)
+    if (res == -WSAEWOULDBLOCK) or (res == -WSAEINPROGRESS) {
+        res = wait_connect_wsa_timeout_ms(s, timeout_ms)
+    }
+    let restore_rc = set_nonblocking(s, false)
+    if res < 0 {
+        return res
+    }
+    if restore_rc < 0 {
+        return restore_rc
+    }
+    0
+}
+
+// Connects an IPv6 Winsock2 socket with a non-blocking WSAPoll timeout in milliseconds.
+pub fn connect_v6_timeout_ms(
+    s: SOCKET,
+    ip6: [u8; 16],
+    port: u16,
+    flowinfo: u32,
+    scope_id: u32,
+    timeout_ms: u64,
+) -> i32 {
+    if timeout_ms == 0u64 {
+        return connect_v6(s, ip6, port, flowinfo, scope_id)
+    }
+    if timeout_ms > 2147483647u64 {
+        return -WSAEINVAL
+    }
+    let nb_rc = set_nonblocking(s, true)
+    if nb_rc < 0 {
+        return nb_rc
+    }
+    var res = connect_v6(s, ip6, port, flowinfo, scope_id)
+    if (res == -WSAEWOULDBLOCK) or (res == -WSAEINPROGRESS) {
+        res = wait_connect_wsa_timeout_ms(s, timeout_ms)
+    }
+    let restore_rc = set_nonblocking(s, false)
+    if res < 0 {
+        return res
+    }
+    if restore_rc < 0 {
+        return restore_rc
+    }
+    0
+}
+
+// Accepts an IPv4 Winsock2 connection and returns (rc, client_socket, peer_ip_be, peer_port).
+pub fn accept_ipv4(s: SOCKET) -> (i32, SOCKET, u32, u16) {
+    if !is_valid_socket(s) {
+        return (-WSAEINVAL, INVALID_SOCKET, 0u32, 0u16)
+    }
+    var sa = SockaddrInBytes.{ ..zeroed }
+    var slen = IntBuf.{ ..zeroed }
+    var slen_m = Slice.as_mut(inout slen.bytes)
+    write_le_u32(inout slen_m, 0usize, 16u32)
+    let sa_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout sa.bytes))))
+    let len_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(slen_m)))
+    let client = trust("sa and slen are aligned buffers for Winsock2 accept") {
+        win_accept(s, sa_ptr, len_ptr)
+    }
+    if client == INVALID_SOCKET {
+        return (-wsa_get_last_error(), INVALID_SOCKET, 0u32, 0u16)
+    }
+    let v = Slice.as_view(sa.bytes)
+    (0, client, read_be_u32(v, 4usize), read_be_u16(v, 2usize))
+}
+
+// Accepts an IPv4 or IPv6 Winsock2 connection and returns (rc, client_socket, peer_addr).
+pub fn accept_any(s: SOCKET) -> (i32, SOCKET, SockAddrAnyRaw) {
+    if !is_valid_socket(s) {
+        return (-WSAEINVAL, INVALID_SOCKET, empty_any_raw())
+    }
+    var sa = SockaddrStorageBytes.{ ..zeroed }
+    var slen = IntBuf.{ ..zeroed }
+    var slen_m = Slice.as_mut(inout slen.bytes)
+    write_le_u32(inout slen_m, 0usize, 128u32)
+    let sa_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout sa.bytes))))
+    let len_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(slen_m)))
+    let client = trust("sa and slen are aligned buffers for Winsock2 accept") {
+        win_accept(s, sa_ptr, len_ptr)
+    }
+    if client == INVALID_SOCKET {
+        return (-wsa_get_last_error(), INVALID_SOCKET, empty_any_raw())
+    }
+    let out_len = bitcast.[i32](read_le_u32(Slice.as_view(slen.bytes), 0usize))
+    let (drc, raw) = decode_sockaddr_any(Slice.as_view(sa.bytes), out_len)
+    if drc < 0 {
+        let _ = closesocket(client)
+        return (drc, INVALID_SOCKET, empty_any_raw())
+    }
+    (0, client, raw)
+}
+
+// Reads the bound IPv4 address of Winsock2 socket s and returns (rc, ip_be, port).
+pub fn getsockname_ipv4(s: SOCKET) -> (i32, u32, u16) {
+    if !is_valid_socket(s) {
+        return (-WSAEINVAL, 0u32, 0u16)
+    }
+    var sa = SockaddrInBytes.{ ..zeroed }
+    var slen = IntBuf.{ ..zeroed }
+    var slen_m = Slice.as_mut(inout slen.bytes)
+    write_le_u32(inout slen_m, 0usize, 16u32)
+    let sa_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout sa.bytes))))
+    let len_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(slen_m)))
+    let rc = trust("sa and slen are aligned buffers for Winsock2 getsockname") {
+        win_getsockname(s, sa_ptr, len_ptr)
+    }
+    if rc == SOCKET_ERROR {
+        return (-wsa_get_last_error(), 0u32, 0u16)
+    }
+    let v = Slice.as_view(sa.bytes)
+    (0, read_be_u32(v, 4usize), read_be_u16(v, 2usize))
+}
+
+// Reads the bound IPv4 or IPv6 address of Winsock2 socket s and returns (rc, local_addr).
+pub fn getsockname_any(s: SOCKET) -> (i32, SockAddrAnyRaw) {
+    if !is_valid_socket(s) {
+        return (-WSAEINVAL, empty_any_raw())
+    }
+    var sa = SockaddrStorageBytes.{ ..zeroed }
+    var slen = IntBuf.{ ..zeroed }
+    var slen_m = Slice.as_mut(inout slen.bytes)
+    write_le_u32(inout slen_m, 0usize, 128u32)
+    let sa_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout sa.bytes))))
+    let len_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(slen_m)))
+    let rc = trust("sa and slen are aligned buffers for Winsock2 getsockname") {
+        win_getsockname(s, sa_ptr, len_ptr)
+    }
+    if rc == SOCKET_ERROR {
+        return (-wsa_get_last_error(), empty_any_raw())
+    }
+    let out_len = bitcast.[i32](read_le_u32(Slice.as_view(slen.bytes), 0usize))
+    decode_sockaddr_any(Slice.as_view(sa.bytes), out_len)
+}
+
+// Reads the peer IPv4 or IPv6 address of connected Winsock2 socket s and returns (rc, peer_addr).
+pub fn getpeername_any(s: SOCKET) -> (i32, SockAddrAnyRaw) {
+    if !is_valid_socket(s) {
+        return (-WSAEINVAL, empty_any_raw())
+    }
+    var sa = SockaddrStorageBytes.{ ..zeroed }
+    var slen = IntBuf.{ ..zeroed }
+    var slen_m = Slice.as_mut(inout slen.bytes)
+    write_le_u32(inout slen_m, 0usize, 128u32)
+    let sa_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout sa.bytes))))
+    let len_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(slen_m)))
+    let rc = trust("sa and slen are aligned buffers for Winsock2 getpeername") {
+        win_getpeername(s, sa_ptr, len_ptr)
+    }
+    if rc == SOCKET_ERROR {
+        return (-wsa_get_last_error(), empty_any_raw())
+    }
+    let out_len = bitcast.[i32](read_le_u32(Slice.as_view(slen.bytes), 0usize))
+    decode_sockaddr_any(Slice.as_view(sa.bytes), out_len)
+}
+
+// Sends a datagram on Winsock2 socket s to an IPv4 destination.
+pub fn sendto_ipv4(s: SOCKET, data: view [u8], flags: i32, ip_be: u32, port: u16) -> i32 {
+    if !is_valid_socket(s) {
+        return -WSAEINVAL
+    }
+    var sa = SockaddrInBytes.{ ..zeroed }
+    fill_sockaddr_in_be(inout sa, ip_be, port)
+    let n = Slice.len(data)
+    let chunk = if n > MAX_I32_USIZE { 0x7FFF_FFFF } else { i32.trunc(n) }
+    let buf_ptr = if n == 0usize {
+        CPtr.null.[()]()
+    } else {
+        CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(data)))
+    }
+    let sa_ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(sa.bytes))))
+    let rc = trust("data and sockaddr_in buffers stay live across Winsock2 sendto") {
+        win_sendto(s, buf_ptr, chunk, flags, sa_ptr, 16)
+    }
+    if rc == SOCKET_ERROR {
+        return -wsa_get_last_error()
+    }
+    rc
+}
+
+// Sends a datagram on Winsock2 socket s to an IPv6 destination.
+pub fn sendto_v6(
+    s: SOCKET,
+    data: view [u8],
+    flags: i32,
+    ip6: [u8; 16],
+    port: u16,
+    flowinfo: u32,
+    scope_id: u32,
+) -> i32 {
+    if !is_valid_socket(s) {
+        return -WSAEINVAL
+    }
+    var sa = SockaddrIn6Bytes.{ ..zeroed }
+    fill_sockaddr_in6(inout sa, ip6, port, flowinfo, scope_id)
+    let n = Slice.len(data)
+    let chunk = if n > MAX_I32_USIZE { 0x7FFF_FFFF } else { i32.trunc(n) }
+    let buf_ptr = if n == 0usize {
+        CPtr.null.[()]()
+    } else {
+        CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(data)))
+    }
+    let sa_ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(sa.bytes))))
+    let rc = trust("data and sockaddr_in6 buffers stay live across Winsock2 sendto") {
+        win_sendto(s, buf_ptr, chunk, flags, sa_ptr, 28)
+    }
+    if rc == SOCKET_ERROR {
+        return -wsa_get_last_error()
+    }
+    rc
+}
+
+// Receives a datagram on Winsock2 socket s and returns (bytes_or_neg_wsa, src_ip_be, src_port).
+pub fn recvfrom_ipv4(s: SOCKET, inout buf: view mut [u8], flags: i32) -> (i32, u32, u16) {
+    if !is_valid_socket(s) {
+        return (-WSAEINVAL, 0u32, 0u16)
+    }
+    var sa = SockaddrInBytes.{ ..zeroed }
+    var slen = IntBuf.{ ..zeroed }
+    var slen_m = Slice.as_mut(inout slen.bytes)
+    write_le_u32(inout slen_m, 0usize, 16u32)
+    let n = Slice.len(buf)
+    let chunk = if n > MAX_I32_USIZE { 0x7FFF_FFFF } else { i32.trunc(n) }
+    let buf_ptr = if n == 0usize {
+        CPtr.null_mut.[()]()
+    } else {
+        CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(buf)))
+    }
+    let sa_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout sa.bytes))))
+    let len_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(slen_m)))
+    let rc = trust("buf and sockaddr_in buffers stay live across Winsock2 recvfrom") {
+        win_recvfrom(s, buf_ptr, chunk, flags, sa_ptr, len_ptr)
+    }
+    if rc == SOCKET_ERROR {
+        return (-wsa_get_last_error(), 0u32, 0u16)
+    }
+    let v = Slice.as_view(sa.bytes)
+    (rc, read_be_u32(v, 4usize), read_be_u16(v, 2usize))
+}
+
+// Receives a datagram on Winsock2 socket s and returns (bytes_or_neg_wsa, src_addr_any).
+pub fn recvfrom_any(s: SOCKET, inout buf: view mut [u8], flags: i32) -> (i32, SockAddrAnyRaw) {
+    if !is_valid_socket(s) {
+        return (-WSAEINVAL, empty_any_raw())
+    }
+    var sa = SockaddrStorageBytes.{ ..zeroed }
+    var slen = IntBuf.{ ..zeroed }
+    var slen_m = Slice.as_mut(inout slen.bytes)
+    write_le_u32(inout slen_m, 0usize, 128u32)
+    let n = Slice.len(buf)
+    let chunk = if n > MAX_I32_USIZE { 0x7FFF_FFFF } else { i32.trunc(n) }
+    let buf_ptr = if n == 0usize {
+        CPtr.null_mut.[()]()
+    } else {
+        CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(buf)))
+    }
+    let sa_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout sa.bytes))))
+    let len_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(slen_m)))
+    let rc = trust("buf and sockaddr_storage buffers stay live across Winsock2 recvfrom") {
+        win_recvfrom(s, buf_ptr, chunk, flags, sa_ptr, len_ptr)
+    }
+    if rc == SOCKET_ERROR {
+        return (-wsa_get_last_error(), empty_any_raw())
+    }
+    let out_len = bitcast.[i32](read_le_u32(Slice.as_view(slen.bytes), 0usize))
+    let (drc, raw) = decode_sockaddr_any(Slice.as_view(sa.bytes), out_len)
+    if drc < 0 {
+        return (drc, empty_any_raw())
+    }
+    (rc, raw)
+}
+
+// Shuts down part or all of a Winsock2 socket connection.
+pub fn shutdown(s: SOCKET, how: i32) -> i32 {
+    if !is_valid_socket(s) {
+        return -WSAEINVAL
+    }
+    let rc = trust("shutdown operates on a validated Winsock2 socket") {
+        win_shutdown(s, how)
+    }
+    if rc == SOCKET_ERROR {
+        return -wsa_get_last_error()
+    }
+    0
+}
+
+// Terminates the calling Windows process immediately with exit_code.
+pub fn exit_process(exit_code: u32) -> Never {
+    trust("ExitProcess terminates the calling process") {
+        win_exit_process(exit_code)
+    }
+}
+
+// Creates an anonymous pipe with inheritable handles (caller clears inherit on parent end).
+pub fn create_pipe_inheritable(size: u32) -> (u32, HANDLE, HANDLE) {
+    var sa = SecurityAttrBytes.{ ..zeroed }
+    var sam = Slice.as_mut(inout sa.bytes)
+    write_le_u32(inout sam, 0usize, 24u32)
+    write_le_u32(inout sam, 16usize, 1u32)
+    let sa_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(sam)))
+    var rh: HANDLE = 0usize
+    var wh: HANDLE = 0usize
+    let ok = trust("sa is a 24-byte aligned SECURITY_ATTRIBUTES buffer for CreatePipe") {
+        win_create_pipe(inout rh, inout wh, sa_ptr, size)
+    }
+    if ok == 0 {
+        return (get_last_error(), 0usize, 0usize)
+    }
+    (ERROR_SUCCESS, rh, wh)
+}
+
+// Creates a named pipe pair for child stdin with an inheritable read end and an overlapped parent write end.
+// Returns (win32_error, child_read_inheritable, parent_write_overlapped).
+pub fn create_overlapped_stdin_pipe(size: u32) -> (u32, HANDLE, HANDLE) needs Alloc {
+    let pid = get_current_process_id()
+    let (qerr, qpc) = query_performance_counter()
+    let stamp = if qerr == ERROR_SUCCESS { u64.trunc(qpc) } else { 0u64 }
+    var attempt: u32 = 0u32
+    var h_write: HANDLE = INVALID_HANDLE_VALUE
+    var name_aligned = Vec.[u8].new()
+    var name_addr: u64 = 0u64
+    var last_err: u32 = ERROR_INVALID_PARAMETER
+    loop {
+        if attempt >= 16u32 {
+            return (last_err, 0usize, 0usize)
+        }
+        let pipe_name = String.fmt("\\\\.\\pipe\\stria_stdin_{}_{}_{}", pid, stamp, attempt)
+        let wide = utf8_to_wide_nul(String.as_str(pipe_name)) catch |e| {
+            return (e, 0usize, 0usize)
+        }
+        name_addr = write_aligned_wide_le(inout name_aligned, Vec.as_slice(wide)) catch |e| {
+            return (e, 0usize, 0usize)
+        }
+        h_write = trust("name_addr points to a 2-byte aligned UTF-16 named pipe path") {
+            win_create_named_pipe_w(
+                CPtr.from_addr.[()](name_addr),
+                PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1u32,
+                size,
+                0u32,
+                0u32,
+                CPtr.null_mut.[()](),
+            )
+        }
+        if h_write != INVALID_HANDLE_VALUE {
+            break
+        }
+        last_err = get_last_error()
+        if (last_err != ERROR_ACCESS_DENIED) and (last_err != ERROR_PIPE_BUSY) and (last_err != ERROR_ALREADY_EXISTS) {
+            return (last_err, 0usize, 0usize)
+        }
+        attempt = attempt + 1u32
+    }
+
+    var sa = SecurityAttrBytes.{ ..zeroed }
+    var sam = Slice.as_mut(inout sa.bytes)
+    write_le_u32(inout sam, 0usize, 24u32)
+    write_le_u32(inout sam, 16usize, 1u32)
+    let sa_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(sam)))
+    let h_read = trust("name_addr points to a 2-byte aligned UTF-16 pipe path and sa is aligned") {
+        win_create_file_w(
+            CPtr.from_addr.[()](name_addr),
+            GENERIC_READ,
+            0u32,
+            sa_ptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            0usize,
+        )
+    }
+    if h_read == INVALID_HANDLE_VALUE {
+        let ec = get_last_error()
+        let _ = close_handle(h_write)
+        return (ec, 0usize, 0usize)
+    }
+    (ERROR_SUCCESS, h_read, h_write)
+}
+
+// Creates a manual-reset unsignaled Win32 event handle for overlapped I/O.
+pub fn create_event_manual() -> (u32, HANDLE) {
+    let h = trust("CreateEventW with null security attributes and null name creates an unnamed event") {
+        win_create_event_w(CPtr.null_mut.[()](), 1, 0, CPtr.null.[()]())
+    }
+    if h == 0usize {
+        return (get_last_error(), 0usize)
+    }
+    (ERROR_SUCCESS, h)
+}
+
+// Starts an overlapped WriteFile operation on handle using the 32-byte aligned ov_buf (with hEvent at offset 24).
+// Returns (ERROR_SUCCESS, bytes_written) on immediate completion, (ERROR_IO_PENDING, 0) when pending, or (error, 0).
+pub fn write_file_overlapped_start(handle: HANDLE, data: view [u8], inout ov_buf: view mut [u8]) -> (u32, u32) {
+    if (!is_valid_handle(handle)) or (Slice.len(ov_buf) < 32usize) {
+        return (ERROR_INVALID_PARAMETER, 0u32)
+    }
+    let n = Slice.len(data)
+    if n == 0usize {
+        return (ERROR_SUCCESS, 0u32)
+    }
+    let to_write = if n > MAX_U32_USIZE { 0xFFFF_FFFFu32 } else { u32.trunc(n) }
+    let data_ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(data)))
+    let ov_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(ov_buf)))
+    let ok = trust("data_ptr and ov_ptr remain live until overlapped completion or CancelIo") {
+        win_write_file_overlapped(handle, data_ptr, to_write, CPtr.null_mut.[u32](), ov_ptr)
+    }
+    if ok != 0 {
+        return get_overlapped_result(handle, inout ov_buf, false)
+    }
+    (get_last_error(), 0u32)
+}
+
+// Polls or waits for completion of an overlapped operation on handle.
+// Returns (ERROR_SUCCESS, transferred), (ERROR_IO_INCOMPLETE, 0) when non-blocking and still pending, or (error, 0).
+pub fn get_overlapped_result(handle: HANDLE, inout ov_buf: view mut [u8], wait_done: bool) -> (u32, u32) {
+    if (!is_valid_handle(handle)) or (Slice.len(ov_buf) < 32usize) {
+        return (ERROR_INVALID_PARAMETER, 0u32)
+    }
+    let ov_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(ov_buf)))
+    var transferred: u32 = 0u32
+    let ok = trust("ov_ptr points to the active 32-byte aligned OVERLAPPED buffer") {
+        win_get_overlapped_result(handle, ov_ptr, inout transferred, if wait_done { 1 } else { 0 })
+    }
+    if ok != 0 {
+        return (ERROR_SUCCESS, transferred)
+    }
+    (get_last_error(), 0u32)
+}
+
+// Cancels pending overlapped I/O operations issued by the calling thread on handle.
+pub fn cancel_io(handle: HANDLE) -> u32 {
+    if !is_valid_handle(handle) {
+        return ERROR_INVALID_HANDLE
+    }
+    let ok = trust("CancelIo cancels pending I/O on a valid Win32 handle") {
+        win_cancel_io(handle)
+    }
+    if ok == 0 {
+        return get_last_error()
+    }
+    ERROR_SUCCESS
+}
+
+// Opens the Windows NUL device with an inheritable handle for child stdio redirection.
+pub fn open_nul_inheritable(for_write: bool) -> (u32, HANDLE) needs Alloc {
+    let wide = utf8_to_wide_nul("NUL") catch |e| {
+        return (e, INVALID_HANDLE_VALUE)
+    }
+    var aligned_buf = Vec.[u8].new()
+    let name_addr = write_aligned_wide_le(inout aligned_buf, Vec.as_slice(wide)) catch |e| {
+        return (e, INVALID_HANDLE_VALUE)
+    }
+    var sa = SecurityAttrBytes.{ ..zeroed }
+    var sam = Slice.as_mut(inout sa.bytes)
+    write_le_u32(inout sam, 0usize, 24u32)
+    write_le_u32(inout sam, 16usize, 1u32)
+    let sa_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(sam)))
+    let access = if for_write { GENERIC_WRITE } else { GENERIC_READ }
+    let h = trust("name_addr points to a 2-byte aligned UTF-16 NUL path") {
+        win_create_file_w(
+            CPtr.from_addr.[()](name_addr),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            sa_ptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            0usize,
+        )
+    }
+    if h == INVALID_HANDLE_VALUE {
+        return (get_last_error(), INVALID_HANDLE_VALUE)
+    }
+    (ERROR_SUCCESS, h)
+}
+
+// Spawns a child process via CreateProcessW with explicit stdio handles, optional env block, and optional cwd.
+// Returns (win32_error, h_process, dw_process_id).
+pub fn spawn_process_w(
+    program: Str,
+    in args: Vec[String],
+    in env_units: Vec[u16],
+    has_env: bool,
+    cwd: Str,
+    h_stdin: HANDLE,
+    h_stdout: HANDLE,
+    h_stderr: HANDLE,
+) -> (u32, HANDLE, u32) needs Alloc {
+    let cmd_units = build_windows_cmdline_owned(program, in args) catch |e| {
+        return (e, 0usize, 0u32)
+    }
+    var cmd_buf = Vec.[u8].new()
+    let cmd_addr = write_aligned_wide_le(inout cmd_buf, Vec.as_slice(cmd_units)) catch |e| {
+        return (e, 0usize, 0u32)
+    }
+
+    var env_buf = Vec.[u8].new()
+    var env_ptr = CPtr.null.[()]()
+    var creation_flags: u32 = 0u32
+    if has_env {
+        let env_addr = write_aligned_wide_le(inout env_buf, Vec.as_slice(env_units)) catch |e| {
+            return (e, 0usize, 0u32)
+        }
+        env_ptr = CPtr.from_addr.[()](env_addr)
+        creation_flags = CREATE_UNICODE_ENVIRONMENT
+    }
+
+    var cwd_buf = Vec.[u8].new()
+    var cwd_ptr = CPtr.null.[()]()
+    if Slice.len(cwd) > 0usize {
+        let cwd_units = utf8_to_wide_nul(cwd) catch |e| {
+            return (e, 0usize, 0u32)
+        }
+        let cwd_addr = write_aligned_wide_le(inout cwd_buf, Vec.as_slice(cwd_units)) catch |e| {
+            return (e, 0usize, 0u32)
+        }
+        cwd_ptr = CPtr.from_addr.[()](cwd_addr)
+    }
+
+    var si = StartupInfoWBytes.{ ..zeroed }
+    var sim = Slice.as_mut(inout si.bytes)
+    write_le_u32(inout sim, 0usize, 104u32)
+    write_le_u32(inout sim, 60usize, STARTF_USESTDHANDLES)
+    write_le_u64(inout sim, 80usize, u64.from(h_stdin))
+    write_le_u64(inout sim, 88usize, u64.from(h_stdout))
+    write_le_u64(inout sim, 96usize, u64.from(h_stderr))
+
+    var pi = ProcessInfoBytes.{ ..zeroed }
+    let ok = trust("cmd_addr, env_ptr, cwd_ptr, si, and pi are properly aligned buffers for CreateProcessW") {
+        win_create_process_w(
+            CPtr.null.[()](),
+            CPtr.from_addr_mut.[()](cmd_addr),
+            CPtr.null_mut.[()](),
+            CPtr.null_mut.[()](),
+            1,
+            creation_flags,
+            env_ptr,
+            cwd_ptr,
+            CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(sim))),
+            CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout pi.bytes)))),
+        )
+    }
+    if ok == 0 {
+        return (get_last_error(), 0usize, 0u32)
+    }
+    let piv = Slice.as_view(pi.bytes)
+    let h_proc = usize.trunc(read_le_u64(piv, 0usize))
+    let h_thread = usize.trunc(read_le_u64(piv, 8usize))
+    let dw_pid = read_le_u32(piv, 16usize)
+    if is_valid_handle(h_thread) {
+        let _ = close_handle(h_thread)
+    }
+    (ERROR_SUCCESS, h_proc, dw_pid)
+}
+
+// Loads a Windows DLL via LoadLibraryW using a 2-byte aligned UTF-16 path.
+pub fn load_library_w(path: Str) -> (u32, HANDLE) needs Alloc {
+    let wide = utf8_to_wide_nul(path) catch |e| {
+        return (e, 0usize)
+    }
+    var aligned_buf = Vec.[u8].new()
+    let addr = write_aligned_wide_le(inout aligned_buf, Vec.as_slice(wide)) catch |e| {
+        return (e, 0usize)
+    }
+    let h = trust("addr points to a 2-byte aligned NUL-terminated UTF-16 DLL path") {
+        win_load_library_w(CPtr.from_addr.[()](addr))
+    }
+    if h == 0usize {
+        return (get_last_error(), 0usize)
+    }
+    (ERROR_SUCCESS, h)
+}
+
+// Returns the HMODULE of the current executable via GetModuleHandleW(NULL).
+pub fn get_module_handle_self() -> (u32, HANDLE) {
+    let h = trust("GetModuleHandleW(NULL) returns the calling executable HMODULE") {
+        win_get_module_handle_w(CPtr.null.[()]())
+    }
+    if h == 0usize {
+        return (get_last_error(), 0usize)
+    }
+    (ERROR_SUCCESS, h)
+}
+
+// Looks up an exported symbol address via GetProcAddress.
+pub fn get_proc_address(h_mod: HANDLE, name: Str) -> (u32, u64) needs Alloc {
+    if h_mod == 0usize {
+        return (ERROR_INVALID_HANDLE, 0u64)
+    }
+    let n = Slice.len(name)
+    if n == 0usize {
+        return (ERROR_INVALID_PARAMETER, 0u64)
+    }
+    for i in 0usize..n {
+        if name[i] == 0u8 {
+            return (ERROR_INVALID_PARAMETER, 0u64)
+        }
+    }
+    var cbuf = Vec.[u8].with_capacity(n + 1usize)
+    Vec.extend_from_slice(inout cbuf, name)
+    Vec.push(inout cbuf, 0u8)
+    let cname = CPtr.as_cstr(CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Vec.as_slice(cbuf)))))
+    let p = trust("GetProcAddress receives a live HMODULE and NUL-terminated symbol name") {
+        win_get_proc_address(h_mod, cname)
+    }
+    if CPtr.is_null(p) {
+        return (get_last_error(), 0u64)
+    }
+    (ERROR_SUCCESS, CPtr.to_addr(p))
+}
+
+// Releases a DLL loaded by LoadLibraryW via FreeLibrary.
+pub fn free_library(h_mod: HANDLE) -> u32 {
+    if h_mod == 0usize {
+        return ERROR_INVALID_HANDLE
+    }
+    let ok = trust("FreeLibrary operates on a validated LoadLibraryW HMODULE") {
+        win_free_library(h_mod)
+    }
+    if ok == 0 {
+        return get_last_error()
+    }
+    ERROR_SUCCESS
 }
 
 // Converts a Win32 HRESULT value into a Win32 error code.

@@ -4,8 +4,8 @@
 module std/net
 
 // Facade re-exporting dual-stack addressing, TCP/UDP/Unix sockets, and system DNS resolution.
-// Targets Linux x86-64 via std/net/{tcp, udp, unix, resolve}.
 
+import std/env/vars as env
 import std/io/stream as stream
 import std/mem as mem
 import std/net/addr as addr
@@ -13,8 +13,17 @@ import std/net/resolve as resolve
 import std/net/tcp as tcp
 import std/net/udp as udp
 import std/net/unix as unix
-import std/os/linux as linux
+import std/os as os
 import std/rand/entropy as entropy
+
+@target(os = .Linux)
+import std/os/linux as linux
+
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+
+@target(os = .MacOS)
+import std/os/macos as macos
 
 // ---- Addressing types and constants ----
 pub type AddrParseError = addr.AddrParseError
@@ -49,7 +58,7 @@ pub fn split_host_port(host_port: Str) -> (Str, u16) fails ResolveError {
     resolve.split_host_port(host_port)?
 }
 
-// Resolves hostname via literal IP fast path, /etc/hosts, and /etc/resolv.conf nameservers.
+// Resolves hostname via literal IP fast path, system hosts table, and system DNS nameservers.
 pub fn lookup_host(hostname: Str) -> Vec[IpAddr] needs Alloc fails ResolveError {
     resolve.lookup_host(hostname)?
 }
@@ -117,10 +126,7 @@ struct NetFacadeRandBuf {
 }
 
 fn make_facade_sock_dir() -> String needs Alloc {
-    let base = match linux.read_env("TMPDIR") {
-        .Some(v) => if String.len(v) > 0usize { move v } else { String.from_str("/tmp") },
-        .None => String.from_str("/tmp"),
-    }
+    let base = env.temp_dir()
     var rb = NetFacadeRandBuf.{ ..zeroed }
     var rm = Slice.as_mut(inout rb.bytes)
     let ok = entropy.fill(inout rm)
@@ -129,11 +135,37 @@ fn make_facade_sock_dir() -> String needs Alloc {
         r = (r << 8u64) | u64.from(rb.bytes[i])
     }
     if !ok {
-        r = r ^ bitcast.[u64](linux.clock_monotonic_ns())
+        r = r ^ bitcast.[u64](os.clock_monotonic_ns())
     }
-    let dir = String.fmt("{}/stria_net_facade_{}_{}", String.as_str(base), i64.from(linux.getpid()), r)
-    assert(linux.mkdirat(linux.AT_FDCWD, String.as_str(dir), 448u32) == 0)
+    let dir = String.fmt("{}/stria_net_facade_{}_{}", String.as_str(base), i64.from(os.getpid()), r)
+    match target.os {
+        .Linux => assert(linux.mkdirat(linux.AT_FDCWD, String.as_str(dir), 448u32) == 0),
+        .FreeBSD => assert(freebsd.mkdirat(freebsd.AT_FDCWD, String.as_str(dir), 448u32) == 0),
+        .MacOS => assert(macos.mkdir(String.as_str(dir), 448u32) == 0),
+        _ => {},
+    }
     move dir
+}
+
+fn remove_facade_sock_path(path: Str, is_dir: bool) {
+    match target.os {
+        .Linux => {
+            let flags = if is_dir { linux.AT_REMOVEDIR } else { 0 }
+            assert(linux.unlinkat(linux.AT_FDCWD, path, flags) == 0)
+        }
+        .FreeBSD => {
+            let flags = if is_dir { freebsd.AT_REMOVEDIR } else { 0 }
+            assert(freebsd.unlinkat(freebsd.AT_FDCWD, path, flags) == 0)
+        }
+        .MacOS => {
+            if is_dir {
+                assert(macos.rmdir(path) == 0)
+            } else {
+                assert(macos.unlink(path) == 0)
+            }
+        }
+        _ => {},
+    }
 }
 
 fn verify_net_facade() needs Alloc {
@@ -204,10 +236,14 @@ fn verify_net_facade() needs Alloc {
     }
     assert(saw_res_err)
 
+    if target.os == .Wasi {
+        return
+    }
+
     // 3. TCP facade loopback with Shutdown and stream traits.
     var lis = TcpListener.bind_addr(SocketAddr.V4(SocketAddrV4.localhost(0u16))) catch |_| {
         assert(false)
-        TcpListener.{ fd: -1 }
+        TcpListener.empty()
     }
     let la = TcpListener.local_addr_any(in lis) catch |_| {
         assert(false)
@@ -215,11 +251,11 @@ fn verify_net_facade() needs Alloc {
     }
     var cli = TcpStream.connect_addr(la) catch |_| {
         assert(false)
-        TcpStream.{ fd: -1 }
+        TcpStream.empty()
     }
     let (srv0, _) = TcpListener.accept_addr(in lis) catch |_| {
         assert(false)
-        (TcpStream.{ fd: -1 }, la)
+        (TcpStream.empty(), la)
     }
     var srv = srv0
     stream.write_str(inout cli, "facade-tcp") catch |_| { assert(false) }
@@ -237,11 +273,11 @@ fn verify_net_facade() needs Alloc {
     // 4. UDP facade loopback.
     var u1 = UdpSocket.bind_addr(SocketAddr.V4(SocketAddrV4.localhost(0u16))) catch |_| {
         assert(false)
-        UdpSocket.{ fd: -1 }
+        UdpSocket.empty()
     }
     var u2 = UdpSocket.bind_addr(SocketAddr.V4(SocketAddrV4.localhost(0u16))) catch |_| {
         assert(false)
-        UdpSocket.{ fd: -1 }
+        UdpSocket.empty()
     }
     let u2_addr = UdpSocket.local_addr_any(in u2) catch |_| {
         assert(false)
@@ -261,11 +297,14 @@ fn verify_net_facade() needs Alloc {
     assert(UdpSocket.close(inout u1) == 0)
     assert(UdpSocket.close(inout u2) == 0)
 
-    // 5. Unix facade listener, stream pair, and MAX_SCM_FDS.
+    // 5. Unix facade listener, stream pair, and MAX_SCM_FDS (POSIX only).
     assert(MAX_SCM_FDS == 64usize)
+    if target.os == .Windows {
+        return
+    }
     let (ux0, ux1) = UnixStream.pair() catch |_| {
         assert(false)
-        (UnixStream.{ fd: -1 }, UnixStream.{ fd: -1 })
+        (UnixStream.empty(), UnixStream.empty())
     }
     var ua = ux0
     var ub = ux1
@@ -284,15 +323,15 @@ fn verify_net_facade() needs Alloc {
     let sock_path = String.fmt("{}/facade.sock", String.as_str(sock_dir))
     var ulis = UnixListener.bind(String.as_str(sock_path)) catch |_| {
         assert(false)
-        UnixListener.{ fd: -1 }
+        UnixListener.empty()
     }
     var ucli = UnixStream.connect(String.as_str(sock_path)) catch |_| {
         assert(false)
-        UnixStream.{ fd: -1 }
+        UnixStream.empty()
     }
     var usrv = UnixListener.accept(in ulis) catch |_| {
         assert(false)
-        UnixStream.{ fd: -1 }
+        UnixStream.empty()
     }
     stream.write_str(inout ucli, "ul") catch |_| { assert(false) }
     UnixStream.shutdown(in ucli, Shutdown.Write) catch |_| { assert(false) }
@@ -305,8 +344,8 @@ fn verify_net_facade() needs Alloc {
     assert(UnixStream.close(inout ucli) == 0)
     assert(UnixStream.close(inout usrv) == 0)
     assert(UnixListener.close(inout ulis) == 0)
-    assert(linux.unlinkat(linux.AT_FDCWD, String.as_str(sock_path), 0) == 0)
-    assert(linux.unlinkat(linux.AT_FDCWD, String.as_str(sock_dir), linux.AT_REMOVEDIR) == 0)
+    remove_facade_sock_path(String.as_str(sock_path), false)
+    remove_facade_sock_path(String.as_str(sock_dir), true)
 }
 
 test "std net facade re-exports addr tcp udp unix and resolve with zero leaks" {
