@@ -10,6 +10,7 @@ import std/rand/dist as dist
 import std/rand/entropy as entropy
 import std/rand/pcg32 as pcg32
 import std/rand/xoshiro256 as xoshiro256
+import std/slice as slice
 
 // ---- Re-exported generator and error types ----
 pub type Pcg32 = pcg32.Pcg32
@@ -84,6 +85,99 @@ pub fn sample_indices[R: dist.RngCore](inout rng: R, n: usize, k: usize) -> Vec[
     dist.sample_indices(inout rng, n, k)
 }
 
+// ---- Capability-backed Rng helpers ----
+// Returns the next raw 64-bit word from the active Rng capability.
+pub fn cap_next_u64() -> u64 needs Rng {
+    Rng.next_u64()
+}
+
+// Returns an unbiased uniform u64 in [0, bound) using the active Rng capability.
+pub fn cap_range_u64(bound: u64) -> u64 needs Rng {
+    Rng.range_u64(bound)
+}
+
+// Returns an unbiased uniform u64 in [lo, hi) using the active Rng capability.
+pub fn cap_uniform_range_u64(lo: u64, hi: u64) -> u64 needs Rng {
+    Rng.uniform_u64(lo, hi)
+}
+
+// Returns an unbiased uniform i64 in [lo, hi) using the active Rng capability.
+pub fn cap_uniform_range_i64(lo: i64, hi: i64) -> i64 needs Rng {
+    Rng.uniform_i64(lo, hi)
+}
+
+// Returns a uniform f64 in [0.0, 1.0) using the active Rng capability.
+pub fn cap_uniform_f64() -> f64 needs Rng {
+    Rng.next_f64()
+}
+
+// Returns a uniform f64 in [lo, hi) using the active Rng capability.
+pub fn cap_uniform_range_f64(lo: f64, hi: f64) -> f64 needs Rng {
+    assert(math.is_finite(lo) and math.is_finite(hi) and (lo < hi))
+    let span = hi - lo
+    if math.is_finite(span) {
+        loop {
+            let u = Rng.next_f64()
+            let x = lo + (u * span)
+            if x < hi {
+                return x
+            }
+        }
+    }
+    let half = (hi * 0.5) - (lo * 0.5)
+    loop {
+        let u = Rng.next_f64()
+        let x = (lo + (u * half)) + (u * half)
+        if x < hi {
+            return x
+        }
+    }
+}
+
+// Returns true with probability p using the active Rng capability.
+pub fn cap_bernoulli(p: f64) -> bool needs Rng {
+    assert((p >= 0.0) and (p <= 1.0))
+    if p <= 0.0 {
+        return false
+    }
+    if p >= 1.0 {
+        return true
+    }
+    Rng.next_f64() < p
+}
+
+// Fills dst with random bytes from the active Rng capability.
+pub fn cap_fill_bytes(inout dst: view mut [u8]) needs Rng {
+    Rng.fill_bytes(inout dst)
+}
+
+// Randomly permutes xs in place using Fisher-Yates over the active Rng capability.
+pub fn cap_shuffle[T: Plain](inout xs: view mut [T]) needs Rng {
+    let n = Slice.len(xs)
+    if n <= 1usize {
+        return
+    }
+    var i = n - 1usize
+    loop {
+        if i == 0usize {
+            break
+        }
+        let j = usize.trunc(Rng.range_u64(u64.from(i + 1usize)))
+        slice.swap(inout xs, i, j)
+        i = i - 1usize
+    }
+}
+
+// Returns a uniformly chosen element from xs using the active Rng capability, or None if empty.
+pub fn cap_choose[T: Plain](xs: view [T]) -> Option[T] needs Rng {
+    let n = Slice.len(xs)
+    if n == 0usize {
+        return .None
+    }
+    let idx = usize.trunc(Rng.range_u64(u64.from(n)))
+    .Some(xs[idx])
+}
+
 @flat
 struct RandSeed32 {
     b: [u8; 32],
@@ -149,4 +243,58 @@ test "std rand facade combines generators entropy and distributions without leak
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
         assert(false)
     })
+}
+
+@flat
+struct RandBuf13 {
+    b: [u8; 13],
+}
+
+test "std rand capability helpers work with deterministic Rng handler" {
+    var seq = 1u64
+    with Rng = Rng.{
+        next_u64: || -> u64 {
+            seq = (seq *% 6364136223846793005u64) +% 1442695040888963407u64
+            seq
+        },
+    } {
+        let w = cap_next_u64()
+        assert(w != 0u64)
+        let r_b = cap_range_u64(17u64)
+        assert(r_b < 17u64)
+        let r_u = cap_uniform_range_u64(10u64, 20u64)
+        assert((r_u >= 10u64) and (r_u < 20u64))
+        let r_i = cap_uniform_range_i64(-5i64, 5i64)
+        assert((r_i >= -5i64) and (r_i < 5i64))
+        let r_f = cap_uniform_f64()
+        assert((r_f >= 0.0) and (r_f < 1.0))
+        let r_fr = cap_uniform_range_f64(-1.0, 2.0)
+        assert((r_fr >= -1.0) and (r_fr < 2.0))
+        assert(cap_bernoulli(1.0))
+        assert(!cap_bernoulli(0.0))
+
+        var buf = RandBuf13.{ ..zeroed }
+        {
+            var bm = Slice.as_mut(inout buf.b)
+            cap_fill_bytes(inout bm)
+        }
+        var any_nz = false
+        for i in 0usize..13usize {
+            if buf.b[i] != 0u8 {
+                any_nz = true
+            }
+        }
+        assert(any_nz)
+
+        var xs = [10u32, 20u32, 30u32, 40u32]
+        {
+            var xm = Slice.as_mut(inout xs)
+            cap_shuffle(inout xm)
+        }
+        let picked = cap_choose(Slice.as_view(xs))
+        match picked {
+            .Some(v) => { assert((v == 10u32) or (v == 20u32) or (v == 30u32) or (v == 40u32)) },
+            .None => { assert(false) },
+        }
+    }
 }

@@ -2074,13 +2074,16 @@ private:
             return true;
         }
 
-        if (tk == TargetKind::BuiltinPrint || tk == TargetKind::BuiltinPrintln) {
+        if (tk == TargetKind::BuiltinPrint || tk == TargetKind::BuiltinPrintln || tk == TargetKind::BuiltinEprint
+            || tk == TargetKind::BuiltinEprintln) {
+            const uint32_t fd = (tk == TargetKind::BuiltinEprint || tk == TargetKind::BuiltinEprintln) ? 2U : 1U;
+            const bool addNl = (tk == TargetKind::BuiltinPrintln || tk == TargetKind::BuiltinEprintln);
             if ((m_abi == X64Abi::SysVLinux || m_abi == X64Abi::SysVFreeBsd) && !m_emitObj && argCount == 1U) {
                 const NodeId argExpr = m_ast.a[m_ast.listPool[argStart]];
                 if (m_ast.kinds[argExpr] == NodeKind::LiteralExpr
                     && static_cast<TokenKind>(m_ast.c[argExpr]) == TokenKind::StringLit) {
                     std::string decoded = unquoteStringLit(m_strings.view(m_ast.names[argExpr]));
-                    if (tk == TargetKind::BuiltinPrintln) {
+                    if (addNl) {
                         decoded.push_back('\n');
                     }
                     if (!decoded.empty()) {
@@ -2098,7 +2101,7 @@ private:
                         m_cb.testRR(kR8, kR8, true);
                         m_cb.jccLabel(kCcE, doneLbl);
                         m_cb.movRI32(kRax, isFreeBsd ? kFreeBsdX64SysWrite : kLinuxX64SysWrite);
-                        m_cb.movRI32(kRdi, 1U); // stdout
+                        m_cb.movRI32(kRdi, fd); // stdout or stderr
                         m_cb.movRR(kRdx, kR8, true);
                         m_cb.syscall();
                         if (isFreeBsd) {

@@ -2109,7 +2109,8 @@ private:
                 && (env.pathStr == "std/os/linux" || env.pathStr == "std/os/freebsd" || env.pathStr == "std/os/macos"
                     || env.pathStr == "std/os/windows" || env.pathStr == "std/os/signals" || env.pathStr == "std/os/dl"
                     || env.pathStr == "std/sys/io_uring" || env.pathStr == "std/sys/mmap"
-                    || env.pathStr == "std/rand/entropy" || (allowStdMemPointer && env.pathStr == "std/mem"))) {
+                    || env.pathStr == "std/rand/entropy" || env.pathStr == "std/ffi/cstr"
+                    || (allowStdMemPointer && env.pathStr == "std/mem"))) {
                 return true;
             }
             if (m_hasManifest && !env.isStd && isFfiAllowedInModule(modId)) {
@@ -16287,6 +16288,25 @@ private:
                     ? kErrorType
                     : ((bname == "ArcBox") ? m_out.types.internArcBox(inner) : m_out.types.internWeakBox(inner));
             }
+            if (bname == "Table") {
+                if (argCount != 1) {
+                    if (reportErrors) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[id],
+                                      "'Table' requires 1 table type argument");
+                    }
+                    return kErrorType;
+                }
+                const TypeId inner = resolveType(listItem(argStart, 0));
+                if (inner != kErrorType && m_out.types.kindOf(inner) != TypeKind::Table) {
+                    if (reportErrors) {
+                        m_diags.error("E_SEMA_TABLE_ARG", m_ast.spans[id],
+                                      "'Table[T]' expects a table type, got '" + m_out.types.format(inner, m_strings)
+                                          + "'");
+                    }
+                    return kErrorType;
+                }
+                return inner;
+            }
             if (const auto git = curMod().genericTypes.find(bsym); git != curMod().genericTypes.end()) {
                 std::vector<TypeId> tArgs;
                 std::vector<uint64_t> cArgs;
@@ -17473,9 +17493,110 @@ private:
         return kErrorType;
     }
 
+    TypeId checkRngHelperCall(NodeId callId, std::string_view mname, uint32_t s, uint32_t c)
+    {
+        checkNeedsSatisfied({kCapRng}, m_ast.spans[callId], "Rng." + std::string(mname));
+        if (mname == "next_f64" || mname == "next_bool") {
+            const bool isBool = (mname == "next_bool");
+            const TypeId retTy = isBool ? kBoolType : kF64Type;
+            if (c != 0) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[callId],
+                              "'Rng." + std::string(mname) + "' takes 0 arguments");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return retTy;
+            }
+            setNode(callId, retTy, isBool ? TargetKind::RngNextBool : TargetKind::RngNextF64, 0);
+            return retTy;
+        }
+        if (mname == "range_u64") {
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[callId],
+                              "'Rng.range_u64' takes 1 argument: `Rng.range_u64(bound)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kU64Type;
+            }
+            const NodeId arg0 = listItem(s, 0);
+            rejectUnexpectedInout(arg0, "Rng.range_u64");
+            const TypeId bt = checkExpr(m_ast.a[arg0], kU64Type);
+            checkAssignable(kU64Type, bt, m_ast.spans[arg0], "'Rng.range_u64' bound");
+            const TypeId res = (bt == kNeverType) ? kNeverType : kU64Type;
+            setNode(callId, res, TargetKind::RngRangeU64, 0);
+            return res;
+        }
+        if (mname == "uniform_u64" || mname == "uniform_i64") {
+            const bool isSigned = (mname == "uniform_i64");
+            const TypeId elemTy = isSigned ? kI64Type : kU64Type;
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[callId],
+                              "'Rng." + std::string(mname) + "' takes 2 arguments: `Rng." + std::string(mname)
+                                  + "(lo, hi)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return elemTy;
+            }
+            const NodeId arg0 = listItem(s, 0);
+            const NodeId arg1 = listItem(s, 1);
+            rejectUnexpectedInout(arg0, "Rng." + std::string(mname));
+            rejectUnexpectedInout(arg1, "Rng." + std::string(mname));
+            const TypeId t0 = checkExpr(m_ast.a[arg0], elemTy);
+            const TypeId t1 = checkExpr(m_ast.a[arg1], elemTy);
+            checkAssignable(elemTy, t0, m_ast.spans[arg0], "'Rng." + std::string(mname) + "' lower bound");
+            checkAssignable(elemTy, t1, m_ast.spans[arg1], "'Rng." + std::string(mname) + "' upper bound");
+            const TypeId res = (t0 == kNeverType || t1 == kNeverType) ? kNeverType : elemTy;
+            setNode(callId, res, isSigned ? TargetKind::RngUniformI64 : TargetKind::RngUniformU64, 0);
+            return res;
+        }
+        if (mname == "fill_bytes") {
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[callId],
+                              "'Rng.fill_bytes' takes 1 argument: `Rng.fill_bytes(inout dst)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kUnitType;
+            }
+            const NodeId arg0 = listItem(s, 0);
+            if ((m_ast.flags[arg0] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[arg0],
+                              "argument to 'Rng.fill_bytes' must be passed as `inout`");
+            }
+            const NodeId dstExpr = m_ast.a[arg0];
+            const TypeId mutU8Slice = m_out.types.internViewSlice(kU8Type, true);
+            const TypeId at0 = checkExpr(dstExpr, mutU8Slice);
+            const uint32_t lid = checkMutablePlace(dstExpr);
+            checkPinnedBorrowConflict(lid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[arg0]);
+            recordMutatedLocal(lid, m_ast.spans[arg0]);
+            recordLambdaCapture(lid, CaptureMode::Inout, m_ast.spans[arg0]);
+            if (at0 != kErrorType && at0 != kNeverType) {
+                const bool isMutU8 =
+                    (m_out.types.kindOf(at0) == TypeKind::ViewSlice && m_out.types.viewSliceInfo(at0).elem == kU8Type
+                     && m_out.types.viewSliceInfo(at0).isMut);
+                if (!isMutU8) {
+                    m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg0],
+                                  "'Rng.fill_bytes' expects `view mut [u8]`, got '" + m_out.types.format(at0, m_strings)
+                                      + "'");
+                }
+            }
+            const TypeId res = (at0 == kNeverType) ? kNeverType : kUnitType;
+            setNode(callId, res, TargetKind::RngFillBytes, 0);
+            return res;
+        }
+        return kErrorType;
+    }
+
     TypeId checkCapMethodCall(NodeId callId, CapId capId, std::string_view mname, uint32_t s, uint32_t c,
                               bool allowFallible)
     {
+        if (capId == kCapRng
+            && (mname == "range_u64" || mname == "uniform_u64" || mname == "uniform_i64" || mname == "next_f64"
+                || mname == "next_bool" || mname == "fill_bytes")) {
+            return checkRngHelperCall(callId, mname, s, c);
+        }
         const CapInfo cap = m_out.caps[capId];
         uint32_t methodIdx = std::numeric_limits<uint32_t>::max();
         for (uint32_t i = 0; i < cap.methods.size(); ++i) {
@@ -20125,6 +20246,89 @@ private:
             setNode(id, res, TargetKind::TableGet, tt);
             return res;
         }
+        if (mname == "capacity" || mname == "is_empty") {
+            const bool isEmpty = (mname == "is_empty");
+            const TypeId retTy = isEmpty ? kBoolType : kUSizeType;
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'Table." + std::string(mname) + "' takes 1 argument");
+                return retTy;
+            }
+            const NodeId arg = listItem(s, 0);
+            rejectUnexpectedInout(arg, "Table." + std::string(mname));
+            const TypeId tt = checkExpr(m_ast.a[arg], kErrorType);
+            if (tt != kErrorType && tt != kNeverType && m_out.types.kindOf(tt) != TypeKind::Table) {
+                m_diags.error("E_SEMA_TABLE_ARG", m_ast.spans[arg],
+                              "'Table." + std::string(mname) + "' expects a table, got '"
+                                  + m_out.types.format(tt, m_strings) + "'");
+            }
+            const TypeId res = (tt == kNeverType) ? kNeverType : retTy;
+            setNode(id, res, isEmpty ? TargetKind::TableIsEmpty : TargetKind::TableCapacity, tt);
+            return res;
+        }
+        if (mname == "clear") {
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'Table.clear' takes 1 argument");
+                return kUnitType;
+            }
+            const NodeId tblArg = listItem(s, 0);
+            if ((m_ast.flags[tblArg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[tblArg],
+                              "argument to 'Table.clear' must be passed as `inout`");
+            }
+            const NodeId tblExpr = m_ast.a[tblArg];
+            const TypeId tt = checkExpr(tblExpr, kErrorType);
+            const uint32_t tblLid = checkMutablePlace(tblExpr);
+            checkPinnedBorrowConflict(tblLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true,
+                                      m_ast.spans[tblArg]);
+            recordMutatedLocal(tblLid, m_ast.spans[tblArg]);
+            recordLambdaCapture(tblLid, CaptureMode::Inout, m_ast.spans[tblArg]);
+            if (tt != kErrorType && tt != kNeverType && m_out.types.kindOf(tt) != TypeKind::Table) {
+                m_diags.error("E_SEMA_TABLE_ARG", m_ast.spans[tblArg],
+                              "'Table.clear' expects a mutable table, got '" + m_out.types.format(tt, m_strings) + "'");
+            }
+            const TypeId res = (tt == kNeverType) ? kNeverType : kUnitType;
+            setNode(id, res, TargetKind::TableClear, tt);
+            return res;
+        }
+        if (mname == "reserve") {
+            checkNeedsSatisfied({kCapAlloc}, m_ast.spans[id], "Table.reserve");
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'Table.reserve' takes 2 arguments: `Table.reserve(inout tbl, extra)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kUnitType;
+            }
+            const NodeId tblArg = listItem(s, 0);
+            const NodeId extraArg = listItem(s, 1);
+            if ((m_ast.flags[tblArg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[tblArg],
+                              "first argument to 'Table.reserve' must be passed as `inout`");
+            }
+            const NodeId tblExpr = m_ast.a[tblArg];
+            const TypeId tt = checkExpr(tblExpr, kErrorType);
+            const uint32_t tblLid = checkMutablePlace(tblExpr);
+            checkPinnedBorrowConflict(tblLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true,
+                                      m_ast.spans[tblArg]);
+            recordMutatedLocal(tblLid, m_ast.spans[tblArg]);
+            recordLambdaCapture(tblLid, CaptureMode::Inout, m_ast.spans[tblArg]);
+            if (tt != kErrorType && tt != kNeverType && m_out.types.kindOf(tt) != TypeKind::Table) {
+                m_diags.error("E_SEMA_TABLE_ARG", m_ast.spans[tblArg],
+                              "'Table.reserve' expects a mutable table as first argument");
+            }
+            std::unordered_set<uint32_t> mutRoots;
+            std::unordered_set<uint32_t> readRoots;
+            if (tblLid != 0) {
+                mutRoots.insert(tblLid);
+            }
+            const TypeId et = checkTrackedValueArg(extraArg, kUSizeType, "Table.reserve", mutRoots, readRoots);
+            checkAssignable(kUSizeType, et, m_ast.spans[extraArg], "'Table.reserve' extra capacity");
+            const TypeId res = (tt == kNeverType || et == kNeverType) ? kNeverType : kUnitType;
+            setNode(id, res, TargetKind::TableReserve, tt);
+            return res;
+        }
         return kErrorType;
     }
 
@@ -21063,6 +21267,23 @@ private:
             setNode(id, res, TargetKind::BumpArenaReset, 0);
             return res;
         }
+        if (mname == "used_bytes" || mname == "capacity" || mname == "remaining") {
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'BumpArena." + std::string(mname) + "' takes 1 argument");
+                return kUSizeType;
+            }
+            const NodeId arg = listItem(s, 0);
+            rejectUnexpectedInout(arg, "BumpArena." + std::string(mname));
+            const TypeId at = checkExpr(m_ast.a[arg], kBumpArenaType);
+            checkAssignable(kBumpArenaType, at, m_ast.spans[arg], "'BumpArena." + std::string(mname) + "' arena");
+            const TypeId res = (at == kNeverType) ? kNeverType : kUSizeType;
+            const TargetKind btk = (mname == "used_bytes") ? TargetKind::BumpArenaUsedBytes
+                : (mname == "capacity")                    ? TargetKind::BumpArenaCapacity
+                                                           : TargetKind::BumpArenaRemaining;
+            setNode(id, res, btk, 0);
+            return res;
+        }
         m_diags.error("E_SEMA_UNKNOWN_MEMBER", m_ast.spans[id],
                       "'BumpArena' has no method '" + std::string(mname) + "'");
         return kErrorType;
@@ -21239,6 +21460,448 @@ private:
                 setNodeScratchRegion(id, sreg);
             }
             return sliceTy;
+        }
+        if (mname == "capacity" || mname == "is_empty") {
+            const bool isEmpty = (mname == "is_empty");
+            const TypeId retTy = isEmpty ? kBoolType : kUSizeType;
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'TempVec." + std::string(mname) + "' takes 1 argument");
+                return retTy;
+            }
+            const NodeId arg = listItem(s, 0);
+            rejectUnexpectedInout(arg, "TempVec." + std::string(mname));
+            const TypeId tv = checkExpr(m_ast.a[arg], kErrorType);
+            if (tv != kErrorType && tv != kNeverType && m_out.types.kindOf(tv) != TypeKind::TempVec) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg],
+                              "'TempVec." + std::string(mname) + "' expects a TempVec, got '"
+                                  + m_out.types.format(tv, m_strings) + "'");
+            }
+            const TypeId res = (tv == kNeverType) ? kNeverType : retTy;
+            setNode(id, res, isEmpty ? TargetKind::TempVecIsEmpty : TargetKind::TempVecCapacity, tv);
+            return res;
+        }
+        if (mname == "pop" || mname == "clear") {
+            const bool isPop = (mname == "pop");
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'TempVec." + std::string(mname) + "' takes 1 argument");
+                return isPop ? kErrorType : kUnitType;
+            }
+            const NodeId arg = listItem(s, 0);
+            if ((m_ast.flags[arg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[arg],
+                              "argument to 'TempVec." + std::string(mname) + "' must be passed as `inout`");
+            }
+            const NodeId argExpr = m_ast.a[arg];
+            const TypeId tv = checkExpr(argExpr, kErrorType);
+            const uint32_t lid = checkMutablePlace(argExpr);
+            checkPinnedBorrowConflict(lid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[arg]);
+            recordMutatedLocal(lid, m_ast.spans[arg]);
+            recordLambdaCapture(lid, CaptureMode::Inout, m_ast.spans[arg]);
+            if (tv == kNeverType) {
+                setNode(id, kNeverType, isPop ? TargetKind::TempVecPop : TargetKind::TempVecClear, tv);
+                return kNeverType;
+            }
+            if (m_out.types.kindOf(tv) != TypeKind::TempVec) {
+                if (tv != kErrorType) {
+                    m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg],
+                                  "'TempVec." + std::string(mname) + "' expects a mutable TempVec");
+                }
+                return isPop ? kErrorType : kUnitType;
+            }
+            if (!isPop) {
+                setNode(id, kUnitType, TargetKind::TempVecClear, tv);
+                return kUnitType;
+            }
+            const TypeId elem = m_out.types.tempVecInfo(tv).elem;
+            const TypeId optTy = m_out.types.internOption(elem);
+            setNode(id, optTy, TargetKind::TempVecPop, tv);
+            if (const uint32_t sreg = nodeScratchRegion(argExpr); sreg != 0) {
+                setNodeScratchRegion(id, sreg);
+            }
+            return optTy;
+        }
+        if (mname == "reserve" || mname == "extend_from_slice") {
+            const bool isReserve = (mname == "reserve");
+            checkNeedsSatisfied({kCapScratch}, m_ast.spans[id], "TempVec." + std::string(mname));
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'TempVec." + std::string(mname) + "' takes 2 arguments");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kUnitType;
+            }
+            const NodeId vArg = listItem(s, 0);
+            const NodeId aArg = listItem(s, 1);
+            if ((m_ast.flags[vArg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[vArg],
+                              "first argument to 'TempVec." + std::string(mname) + "' must be passed as `inout`");
+            }
+            const NodeId vExpr = m_ast.a[vArg];
+            const TypeId tv = checkExpr(vExpr, kErrorType);
+            const uint32_t vLid = checkMutablePlace(vExpr);
+            checkPinnedBorrowConflict(vLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[vArg]);
+            recordMutatedLocal(vLid, m_ast.spans[vArg]);
+            recordLambdaCapture(vLid, CaptureMode::Inout, m_ast.spans[vArg]);
+            if (const uint32_t vSreg = localScratchRegionOf(vLid);
+                vSreg != 0 && m_activeScratchRegion != 0 && vSreg != m_activeScratchRegion) {
+                m_diags.error("E_SEMA_SCRATCH_REGION", m_ast.spans[vArg],
+                              "cannot mutate outer-region 'TempVec' '"
+                                  + std::string(m_strings.view(m_out.locals[vLid].name))
+                                  + "' inside an inner 'with Scratch' block");
+            }
+            TypeId expectedA = kErrorType;
+            if (m_out.types.kindOf(tv) == TypeKind::TempVec) {
+                const TypeId elem = m_out.types.tempVecInfo(tv).elem;
+                if (isReserve) {
+                    expectedA = kUSizeType;
+                } else {
+                    expectedA = (elem == kU8Type) ? kStrType : m_out.types.internViewSlice(elem, false);
+                    if (!m_out.types.isPlain(elem)) {
+                        m_diags.error("E_SEMA_BOUND_VIOLATION", m_ast.spans[id],
+                                      "'TempVec.extend_from_slice' requires a Plain element type, got '"
+                                          + m_out.types.format(elem, m_strings) + "'");
+                    }
+                }
+            } else if (tv != kErrorType && tv != kNeverType) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[vArg],
+                              "'TempVec." + std::string(mname) + "' expects a mutable TempVec as first argument");
+            }
+            std::unordered_set<uint32_t> mutRoots;
+            std::unordered_set<uint32_t> readRoots;
+            if (vLid != 0) {
+                mutRoots.insert(vLid);
+            }
+            const TypeId at =
+                checkTrackedValueArg(aArg, expectedA, "TempVec." + std::string(mname), mutRoots, readRoots);
+            if (expectedA != kErrorType) {
+                checkAssignable(expectedA, at, m_ast.spans[aArg], "'TempVec." + std::string(mname) + "' argument");
+            }
+            const TypeId res = (tv == kNeverType || at == kNeverType) ? kNeverType : kUnitType;
+            setNode(id, res, isReserve ? TargetKind::TempVecReserve : TargetKind::TempVecExtendFromSlice, tv);
+            return res;
+        }
+        if (mname == "resize") {
+            checkNeedsSatisfied({kCapScratch}, m_ast.spans[id], "TempVec.resize");
+            if (c != 3) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'TempVec.resize' takes 3 arguments: `TempVec.resize(inout v, new_len, fill)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kUnitType;
+            }
+            const NodeId vArg = listItem(s, 0);
+            const NodeId nArg = listItem(s, 1);
+            const NodeId fArg = listItem(s, 2);
+            if ((m_ast.flags[vArg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[vArg],
+                              "first argument to 'TempVec.resize' must be passed as `inout`");
+            }
+            const NodeId vExpr = m_ast.a[vArg];
+            const TypeId tv = checkExpr(vExpr, kErrorType);
+            const uint32_t vLid = checkMutablePlace(vExpr);
+            checkPinnedBorrowConflict(vLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[vArg]);
+            recordMutatedLocal(vLid, m_ast.spans[vArg]);
+            recordLambdaCapture(vLid, CaptureMode::Inout, m_ast.spans[vArg]);
+            if (const uint32_t vSreg = localScratchRegionOf(vLid);
+                vSreg != 0 && m_activeScratchRegion != 0 && vSreg != m_activeScratchRegion) {
+                m_diags.error("E_SEMA_SCRATCH_REGION", m_ast.spans[vArg],
+                              "cannot mutate outer-region 'TempVec' '"
+                                  + std::string(m_strings.view(m_out.locals[vLid].name))
+                                  + "' inside an inner 'with Scratch' block");
+            }
+            TypeId elem = kErrorType;
+            if (m_out.types.kindOf(tv) == TypeKind::TempVec) {
+                elem = m_out.types.tempVecInfo(tv).elem;
+                if (!m_out.types.isPlain(elem)) {
+                    m_diags.error("E_SEMA_BOUND_VIOLATION", m_ast.spans[id],
+                                  "'TempVec.resize' requires a Plain element type, got '"
+                                      + m_out.types.format(elem, m_strings) + "'");
+                }
+            } else if (tv != kErrorType && tv != kNeverType) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[vArg],
+                              "'TempVec.resize' expects a mutable TempVec as first argument");
+            }
+            std::unordered_set<uint32_t> mutRoots;
+            std::unordered_set<uint32_t> readRoots;
+            if (vLid != 0) {
+                mutRoots.insert(vLid);
+            }
+            const TypeId nt = checkTrackedValueArg(nArg, kUSizeType, "TempVec.resize", mutRoots, readRoots);
+            checkAssignable(kUSizeType, nt, m_ast.spans[nArg], "'TempVec.resize' length");
+            const TypeId ft = checkTrackedValueArg(fArg, elem, "TempVec.resize", mutRoots, readRoots);
+            if (elem != kErrorType) {
+                checkAssignable(elem, ft, m_ast.spans[fArg], "'TempVec.resize' fill value");
+            }
+            const TypeId res = (tv == kNeverType || nt == kNeverType || ft == kNeverType) ? kNeverType : kUnitType;
+            setNode(id, res, TargetKind::TempVecResize, tv);
+            return res;
+        }
+        if (mname == "first" || mname == "last") {
+            const bool isFirst = (mname == "first");
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'TempVec." + std::string(mname) + "' takes 1 argument");
+                return kErrorType;
+            }
+            const NodeId arg = listItem(s, 0);
+            rejectUnexpectedInout(arg, "TempVec." + std::string(mname));
+            const NodeId argExpr = m_ast.a[arg];
+            const TypeId tv = checkExpr(argExpr, kErrorType);
+            if (tv == kNeverType) {
+                setNode(id, kNeverType, isFirst ? TargetKind::TempVecFirst : TargetKind::TempVecLast, tv);
+                return kNeverType;
+            }
+            if (m_out.types.kindOf(tv) != TypeKind::TempVec) {
+                if (tv != kErrorType) {
+                    m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg],
+                                  "'TempVec." + std::string(mname) + "' expects a TempVec, got '"
+                                      + m_out.types.format(tv, m_strings) + "'");
+                }
+                return kErrorType;
+            }
+            const TypeId elem = m_out.types.tempVecInfo(tv).elem;
+            if (!m_out.types.isPlain(elem)) {
+                m_diags.error("E_SEMA_NOT_PLAIN", m_ast.spans[arg],
+                              "'TempVec." + std::string(mname) + "' requires a 'Plain' element type, got '"
+                                  + m_out.types.format(elem, m_strings) + "'");
+            }
+            const TypeId retTy = m_out.types.internOption(elem);
+            setNode(id, retTy, isFirst ? TargetKind::TempVecFirst : TargetKind::TempVecLast, tv);
+            if (const uint32_t sreg = nodeScratchRegion(argExpr); sreg != 0) {
+                setNodeScratchRegion(id, sreg);
+            }
+            return retTy;
+        }
+        if (mname == "get") {
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'TempVec.get' takes 2 arguments: `TempVec.get(v, idx)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kErrorType;
+            }
+            const NodeId vArg = listItem(s, 0);
+            const NodeId iArg = listItem(s, 1);
+            rejectUnexpectedInout(vArg, "TempVec.get");
+            rejectUnexpectedInout(iArg, "TempVec.get");
+            const NodeId vExpr = m_ast.a[vArg];
+            const TypeId tv = checkExpr(vExpr, kErrorType);
+            const TypeId it = checkExpr(m_ast.a[iArg], kUSizeType);
+            checkAssignable(kUSizeType, it, m_ast.spans[iArg], "'TempVec.get' index");
+            if (tv == kNeverType || it == kNeverType) {
+                setNode(id, kNeverType, TargetKind::TempVecGet, tv);
+                return kNeverType;
+            }
+            if (m_out.types.kindOf(tv) != TypeKind::TempVec) {
+                if (tv != kErrorType) {
+                    m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[vArg],
+                                  "'TempVec.get' expects a TempVec, got '" + m_out.types.format(tv, m_strings) + "'");
+                }
+                return kErrorType;
+            }
+            const TypeId elem = m_out.types.tempVecInfo(tv).elem;
+            if (!m_out.types.isPlain(elem)) {
+                m_diags.error("E_SEMA_NOT_PLAIN", m_ast.spans[vArg],
+                              "'TempVec.get' requires a 'Plain' element type, got '"
+                                  + m_out.types.format(elem, m_strings) + "'");
+            }
+            const TypeId retTy = m_out.types.internOption(elem);
+            setNode(id, retTy, TargetKind::TempVecGet, tv);
+            if (const uint32_t sreg = nodeScratchRegion(vExpr); sreg != 0) {
+                setNodeScratchRegion(id, sreg);
+            }
+            return retTy;
+        }
+        if (mname == "insert") {
+            checkNeedsSatisfied({kCapScratch}, m_ast.spans[id], "TempVec.insert");
+            if (c != 3) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'TempVec.insert' takes 3 arguments: `TempVec.insert(inout v, idx, val)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kUnitType;
+            }
+            const NodeId vArg = listItem(s, 0);
+            const NodeId iArg = listItem(s, 1);
+            const NodeId valArg = listItem(s, 2);
+            if ((m_ast.flags[vArg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[vArg],
+                              "first argument to 'TempVec.insert' must be passed as `inout`");
+            }
+            const NodeId vExpr = m_ast.a[vArg];
+            const TypeId tv = checkExpr(vExpr, kErrorType);
+            const uint32_t vLid = checkMutablePlace(vExpr);
+            checkPinnedBorrowConflict(vLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[vArg]);
+            recordMutatedLocal(vLid, m_ast.spans[vArg]);
+            recordLambdaCapture(vLid, CaptureMode::Inout, m_ast.spans[vArg]);
+            if (const uint32_t vSreg = localScratchRegionOf(vLid);
+                vSreg != 0 && m_activeScratchRegion != 0 && vSreg != m_activeScratchRegion) {
+                m_diags.error("E_SEMA_SCRATCH_REGION", m_ast.spans[vArg],
+                              "cannot mutate outer-region 'TempVec' '"
+                                  + std::string(m_strings.view(m_out.locals[vLid].name))
+                                  + "' inside an inner 'with Scratch' block");
+            }
+            TypeId elem = kErrorType;
+            if (m_out.types.kindOf(tv) == TypeKind::TempVec) {
+                elem = m_out.types.tempVecInfo(tv).elem;
+            } else if (tv != kErrorType && tv != kNeverType) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[vArg],
+                              "'TempVec.insert' expects a mutable TempVec as first argument");
+            }
+            std::unordered_set<uint32_t> mutRoots;
+            std::unordered_set<uint32_t> readRoots;
+            if (vLid != 0) {
+                mutRoots.insert(vLid);
+            }
+            const TypeId it = checkTrackedValueArg(iArg, kUSizeType, "TempVec.insert", mutRoots, readRoots);
+            checkAssignable(kUSizeType, it, m_ast.spans[iArg], "'TempVec.insert' index");
+            const TypeId valTy = checkTrackedValueArg(valArg, elem, "TempVec.insert", mutRoots, readRoots);
+            if (elem != kErrorType) {
+                checkAssignable(elem, valTy, m_ast.spans[valArg], "'TempVec.insert' element");
+            }
+            consumeValueIfAffine(m_ast.a[valArg]);
+            const TypeId res = (tv == kNeverType || it == kNeverType || valTy == kNeverType) ? kNeverType : kUnitType;
+            setNode(id, res, TargetKind::TempVecInsert, tv);
+            return res;
+        }
+        if (mname == "remove" || mname == "swap_remove") {
+            const bool isSwap = (mname == "swap_remove");
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'TempVec." + std::string(mname) + "' takes 2 arguments: `TempVec." + std::string(mname)
+                                  + "(inout v, idx)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kErrorType;
+            }
+            const NodeId vArg = listItem(s, 0);
+            const NodeId iArg = listItem(s, 1);
+            if ((m_ast.flags[vArg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[vArg],
+                              "first argument to 'TempVec." + std::string(mname) + "' must be passed as `inout`");
+            }
+            const NodeId vExpr = m_ast.a[vArg];
+            const TypeId tv = checkExpr(vExpr, kErrorType);
+            const uint32_t vLid = checkMutablePlace(vExpr);
+            checkPinnedBorrowConflict(vLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[vArg]);
+            recordMutatedLocal(vLid, m_ast.spans[vArg]);
+            recordLambdaCapture(vLid, CaptureMode::Inout, m_ast.spans[vArg]);
+            std::unordered_set<uint32_t> mutRoots;
+            std::unordered_set<uint32_t> readRoots;
+            if (vLid != 0) {
+                mutRoots.insert(vLid);
+            }
+            const TypeId it =
+                checkTrackedValueArg(iArg, kUSizeType, "TempVec." + std::string(mname), mutRoots, readRoots);
+            checkAssignable(kUSizeType, it, m_ast.spans[iArg], "'TempVec." + std::string(mname) + "' index");
+            const TargetKind tk = isSwap ? TargetKind::TempVecSwapRemove : TargetKind::TempVecRemove;
+            if (tv == kNeverType || it == kNeverType) {
+                setNode(id, kNeverType, tk, tv);
+                return kNeverType;
+            }
+            if (m_out.types.kindOf(tv) != TypeKind::TempVec) {
+                if (tv != kErrorType) {
+                    m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[vArg],
+                                  "'TempVec." + std::string(mname) + "' expects a mutable TempVec as first argument");
+                }
+                return kErrorType;
+            }
+            const TypeId elem = m_out.types.tempVecInfo(tv).elem;
+            setNode(id, elem, tk, tv);
+            if (const uint32_t sreg = nodeScratchRegion(vExpr); sreg != 0) {
+                setNodeScratchRegion(id, sreg);
+            }
+            return elem;
+        }
+        if (mname == "truncate") {
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'TempVec.truncate' takes 2 arguments: `TempVec.truncate(inout v, new_len)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kUnitType;
+            }
+            const NodeId vArg = listItem(s, 0);
+            const NodeId nArg = listItem(s, 1);
+            if ((m_ast.flags[vArg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[vArg],
+                              "first argument to 'TempVec.truncate' must be passed as `inout`");
+            }
+            const NodeId vExpr = m_ast.a[vArg];
+            const TypeId tv = checkExpr(vExpr, kErrorType);
+            const uint32_t vLid = checkMutablePlace(vExpr);
+            checkPinnedBorrowConflict(vLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[vArg]);
+            recordMutatedLocal(vLid, m_ast.spans[vArg]);
+            recordLambdaCapture(vLid, CaptureMode::Inout, m_ast.spans[vArg]);
+            if (tv != kErrorType && tv != kNeverType && m_out.types.kindOf(tv) != TypeKind::TempVec) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[vArg],
+                              "'TempVec.truncate' expects a mutable TempVec as first argument");
+            }
+            std::unordered_set<uint32_t> mutRoots;
+            std::unordered_set<uint32_t> readRoots;
+            if (vLid != 0) {
+                mutRoots.insert(vLid);
+            }
+            const TypeId nt = checkTrackedValueArg(nArg, kUSizeType, "TempVec.truncate", mutRoots, readRoots);
+            checkAssignable(kUSizeType, nt, m_ast.spans[nArg], "'TempVec.truncate' length");
+            const TypeId res = (tv == kNeverType || nt == kNeverType) ? kNeverType : kUnitType;
+            setNode(id, res, TargetKind::TempVecTruncate, tv);
+            return res;
+        }
+        if (mname == "retain") {
+            if (c != 2) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'TempVec.retain' takes 2 arguments: `TempVec.retain(inout v, pred)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kUnitType;
+            }
+            const NodeId vArg = listItem(s, 0);
+            const NodeId pArg = listItem(s, 1);
+            if ((m_ast.flags[vArg] & kFlagInout) == 0) {
+                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[vArg],
+                              "first argument to 'TempVec.retain' must be passed as `inout`");
+            }
+            const NodeId vExpr = m_ast.a[vArg];
+            const TypeId tv = checkExpr(vExpr, kErrorType);
+            const uint32_t vLid = checkMutablePlace(vExpr);
+            checkPinnedBorrowConflict(vLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[vArg]);
+            recordMutatedLocal(vLid, m_ast.spans[vArg]);
+            recordLambdaCapture(vLid, CaptureMode::Inout, m_ast.spans[vArg]);
+            TypeId expFnTy = kErrorType;
+            if (m_out.types.kindOf(tv) == TypeKind::TempVec) {
+                const TypeId elem = m_out.types.tempVecInfo(tv).elem;
+                FnTypeInfo fti;
+                fti.kind = ClosureKind::FnMut;
+                fti.paramTypes = {elem};
+                fti.paramModes = {ParamMode::InBorrow};
+                fti.retType = kBoolType;
+                expFnTy = m_out.types.internFnType(fti);
+            } else if (tv != kErrorType && tv != kNeverType) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[vArg],
+                              "'TempVec.retain' expects a mutable TempVec as first argument");
+            }
+            std::unordered_set<uint32_t> mutRoots;
+            std::unordered_set<uint32_t> readRoots;
+            if (vLid != 0) {
+                mutRoots.insert(vLid);
+            }
+            const TypeId pt = checkTrackedValueArg(pArg, expFnTy, "TempVec.retain", mutRoots, readRoots);
+            if (expFnTy != kErrorType) {
+                checkAssignable(expFnTy, pt, m_ast.spans[pArg], "'TempVec.retain' predicate");
+            }
+            const TypeId res = (tv == kNeverType || pt == kNeverType) ? kNeverType : kUnitType;
+            setNode(id, res, TargetKind::TempVecRetain, tv);
+            return res;
         }
         m_diags.error("E_SEMA_UNKNOWN_MEMBER", m_ast.spans[id], "'TempVec' has no method '" + std::string(mname) + "'");
         return kErrorType;
@@ -21477,8 +22140,10 @@ private:
 
     static bool isBuiltinTempVecMethod(std::string_view m)
     {
-        return m == "new" || m == "with_capacity" || m == "push" || m == "len" || m == "as_slice"
-            || m == "as_mut_slice";
+        return m == "new" || m == "with_capacity" || m == "push" || m == "pop" || m == "len" || m == "capacity"
+            || m == "is_empty" || m == "clear" || m == "reserve" || m == "resize" || m == "extend_from_slice"
+            || m == "as_slice" || m == "as_mut_slice" || m == "first" || m == "last" || m == "get" || m == "insert"
+            || m == "remove" || m == "swap_remove" || m == "truncate" || m == "retain";
     }
 
     static bool isBuiltinTempStrMethod(std::string_view m)
@@ -21890,7 +22555,7 @@ private:
 
     static bool isBuiltinBumpArenaMethod(std::string_view m)
     {
-        return m == "new" || m == "reset";
+        return m == "new" || m == "reset" || m == "used_bytes" || m == "capacity" || m == "remaining";
     }
 
     bool enumHasVariantNamed(TypeId enumTy, SymId vname) const
@@ -22660,6 +23325,50 @@ private:
                             setNode(id, res, isFromAddr ? TargetKind::CPtrFromAddr : TargetKind::CPtrNull, ptrTy);
                             return res;
                         }
+                        if (methodName == "cast" || methodName == "cast_mut") {
+                            (void)checkFfiAccess(m_curMod, m_ast.spans[id], "'CPtr.cast'");
+                            if (gc != 1) {
+                                m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[callee],
+                                              "'CPtr." + std::string(methodName) + "' requires 1 type argument");
+                                return kErrorType;
+                            }
+                            if (c != 1) {
+                                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                              "'CPtr." + std::string(methodName) + "' takes 1 argument");
+                                for (uint32_t i = 0; i < c; ++i) {
+                                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                                }
+                                return kErrorType;
+                            }
+                            const NodeId arg = listItem(s, 0);
+                            rejectUnexpectedInout(arg, "CPtr." + std::string(methodName));
+                            const TypeId at = checkExpr(m_ast.a[arg], kErrorType);
+                            bool srcIsMut = false;
+                            if (at != kErrorType && at != kNeverType) {
+                                if (m_out.types.kindOf(at) != TypeKind::CPtr) {
+                                    m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg],
+                                                  "'CPtr." + std::string(methodName) + "' expects a `CPtr[T]`, got '"
+                                                      + m_out.types.format(at, m_strings) + "'");
+                                } else {
+                                    srcIsMut = m_out.types.cPtrInfo(at).isMut;
+                                }
+                            }
+                            const NodeId tArg = listItem(gs, 0);
+                            const bool hasMutFlag = ((m_ast.flags[tArg] & kFlagTypeArgMut) != 0);
+                            const TypeId pointee = resolveType(tArg, /*allowTypeArgMut=*/true);
+                            const bool wantMut = (methodName == "cast_mut") || hasMutFlag;
+                            if (wantMut && at != kErrorType && at != kNeverType
+                                && m_out.types.kindOf(at) == TypeKind::CPtr && !srcIsMut) {
+                                m_diags.error("E_SEMA_IMMUTABLE", m_ast.spans[arg],
+                                              "'CPtr." + std::string(methodName)
+                                                  + "' requires a mutable `CPtr[mut T]`");
+                            }
+                            const TypeId ptrTy =
+                                (pointee == kErrorType) ? kErrorType : m_out.types.internCPtr(pointee, wantMut);
+                            const TypeId res = (at == kNeverType) ? kNeverType : ptrTy;
+                            setNode(id, res, TargetKind::CPtrCast, ptrTy);
+                            return res;
+                        }
                     }
                     if (m_strings.view(m_ast.names[modNode]) == "vec") {
                         const std::string_view methodName = m_strings.view(m_ast.names[gBase]);
@@ -22954,9 +23663,13 @@ private:
                         mergeNodeScratchRegion(id, nodeScratchRegion(val));
                         return res;
                     }
-                    if (nk == TypeKind::Table && mname == "new") {
+                    if (nk == TypeKind::Table && (mname == "new" || mname == "with_capacity")) {
+                        if (mname == "with_capacity") {
+                            checkNeedsSatisfied({kCapAlloc}, m_ast.spans[id], "Table.with_capacity");
+                        }
                         if (c != 1) {
-                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'Self.new' takes 1 capacity argument");
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'Self." + std::string(mname) + "' takes 1 capacity argument");
                             return nt;
                         }
                         const NodeId capArg = listItem(s, 0);
@@ -23003,23 +23716,38 @@ private:
                                                        /*reportNotFound=*/true);
                 }
 
-                if (qname == "io" && (mname == "println" || mname == "print")) {
-                    if (c != 1) {
-                        m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
-                                      "'io." + std::string(mname) + "' takes 1 argument");
-                        return kUnitType;
+                if (qname == "io") {
+                    if (mname == "println" || mname == "print" || mname == "eprintln" || mname == "eprint") {
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'io." + std::string(mname) + "' takes 1 argument");
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return kUnitType;
+                        }
+                        const NodeId argNode = listItem(s, 0);
+                        const TypeId at = checkExpr(m_ast.a[argNode], kErrorType);
+                        if (at != kErrorType && at != kNeverType && at != kStrType && at != kBoolType
+                            && !m_out.types.isNumeric(at) && !m_out.types.isBitUInt(at)) {
+                            m_diags.error("E_SEMA_PRINT_TYPE", m_ast.spans[argNode],
+                                          "'io." + std::string(mname) + "' does not support type '"
+                                              + m_out.types.format(at, m_strings) + "'");
+                        }
+                        const TypeId res = (at == kNeverType) ? kNeverType : kUnitType;
+                        const TargetKind iotk = (mname == "println") ? TargetKind::BuiltinPrintln
+                            : (mname == "print")                     ? TargetKind::BuiltinPrint
+                            : (mname == "eprintln")                  ? TargetKind::BuiltinEprintln
+                                                                     : TargetKind::BuiltinEprint;
+                        setNode(id, res, iotk, 0);
+                        return res;
                     }
-                    const NodeId argNode = listItem(s, 0);
-                    const TypeId at = checkExpr(m_ast.a[argNode], kErrorType);
-                    if (at != kErrorType && at != kNeverType && at != kStrType && at != kBoolType
-                        && !m_out.types.isNumeric(at) && !m_out.types.isBitUInt(at)) {
-                        m_diags.error("E_SEMA_PRINT_TYPE", m_ast.spans[argNode],
-                                      "'io." + std::string(mname) + "' does not support type '"
-                                          + m_out.types.format(at, m_strings) + "'");
+                    m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[id],
+                                  "unknown io method 'io." + std::string(mname) + "'");
+                    for (uint32_t i = 0; i < c; ++i) {
+                        (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
                     }
-                    const TypeId res = (at == kNeverType) ? kNeverType : kUnitType;
-                    setNode(id, res, (mname == "println") ? TargetKind::BuiltinPrintln : TargetKind::BuiltinPrint, 0);
-                    return res;
+                    return kErrorType;
                 }
 
                 if (qname == "Option" && (mname == "take" || mname == "replace")) {
@@ -23119,7 +23847,8 @@ private:
                     if (mname == "par_each") {
                         return checkTableEachCall(id, /*isPar=*/true, s, c);
                     }
-                    if (mname == "insert" || mname == "remove" || mname == "is_alive" || mname == "get") {
+                    if (mname == "insert" || mname == "remove" || mname == "is_alive" || mname == "get"
+                        || mname == "reserve" || mname == "capacity" || mname == "is_empty" || mname == "clear") {
                         return checkTableCrudCall(id, mname, s, c);
                     }
                 }
@@ -23858,6 +24587,161 @@ private:
                     if (mname == "store") {
                         return checkSimdStoreCall(id, kErrorType, "vec", s, c);
                     }
+                    if (mname == "extract") {
+                        if (c != 2) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'vec.extract' takes 2 arguments: `vec.extract(v, lane)`");
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return kErrorType;
+                        }
+                        const NodeId vArg = listItem(s, 0);
+                        const NodeId lArg = listItem(s, 1);
+                        rejectUnexpectedInout(vArg, "vec.extract");
+                        rejectUnexpectedInout(lArg, "vec.extract");
+                        const NodeId vExpr = m_ast.a[vArg];
+                        const NodeId lExpr = m_ast.a[lArg];
+                        const TypeId vt = checkExpr(vExpr, kErrorType);
+                        const TypeId lt = checkExpr(lExpr, kUSizeType);
+                        checkAssignable(kUSizeType, lt, m_ast.spans[lExpr], "'vec.extract' lane");
+                        if (vt == kNeverType || lt == kNeverType) {
+                            setNode(id, kNeverType);
+                            return kNeverType;
+                        }
+                        if (vt == kErrorType) {
+                            return kErrorType;
+                        }
+                        if (!m_out.types.isSimdVec(vt)) {
+                            m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[vExpr],
+                                          "'vec.extract' requires a SIMD vector, got '"
+                                              + m_out.types.format(vt, m_strings) + "'");
+                            return kErrorType;
+                        }
+                        const TypeId elem = m_out.types.simdVecInfo(vt).elem;
+                        setNode(id, elem, TargetKind::SimdExtract, vt);
+                        return elem;
+                    }
+                    if (mname == "insert") {
+                        if (c != 3) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'vec.insert' takes 3 arguments: `vec.insert(v, lane, val)`");
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return kErrorType;
+                        }
+                        const NodeId vArg = listItem(s, 0);
+                        const NodeId lArg = listItem(s, 1);
+                        const NodeId valArg = listItem(s, 2);
+                        rejectUnexpectedInout(vArg, "vec.insert");
+                        rejectUnexpectedInout(lArg, "vec.insert");
+                        rejectUnexpectedInout(valArg, "vec.insert");
+                        const NodeId vExpr = m_ast.a[vArg];
+                        const NodeId lExpr = m_ast.a[lArg];
+                        const NodeId valExpr = m_ast.a[valArg];
+                        const TypeId vt = checkExpr(vExpr, expected);
+                        const TypeId lt = checkExpr(lExpr, kUSizeType);
+                        checkAssignable(kUSizeType, lt, m_ast.spans[lExpr], "'vec.insert' lane");
+                        const TypeId elemHint =
+                            m_out.types.isSimdVec(vt) ? m_out.types.simdVecInfo(vt).elem : kErrorType;
+                        const TypeId valTy = checkExpr(valExpr, elemHint);
+                        if (vt == kNeverType || lt == kNeverType || valTy == kNeverType) {
+                            setNode(id, kNeverType);
+                            return kNeverType;
+                        }
+                        if (vt == kErrorType) {
+                            return kErrorType;
+                        }
+                        if (!m_out.types.isSimdVec(vt)) {
+                            m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[vExpr],
+                                          "'vec.insert' requires a SIMD vector, got '"
+                                              + m_out.types.format(vt, m_strings) + "'");
+                            return kErrorType;
+                        }
+                        checkAssignable(elemHint, valTy, m_ast.spans[valExpr], "'vec.insert' value");
+                        setNode(id, vt, TargetKind::SimdInsert, vt);
+                        return vt;
+                    }
+                    if (mname == "reduce_min" || mname == "reduce_max") {
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'vec." + std::string(mname) + "' takes 1 vector argument");
+                            return kErrorType;
+                        }
+                        const NodeId aExpr = m_ast.a[listItem(s, 0)];
+                        const TypeId at = checkExpr(aExpr, kErrorType);
+                        if (at == kNeverType) {
+                            setNode(id, kNeverType);
+                            return kNeverType;
+                        }
+                        if (at == kErrorType) {
+                            return kErrorType;
+                        }
+                        if (!m_out.types.isSimdVec(at)) {
+                            m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[aExpr],
+                                          "'vec." + std::string(mname) + "' requires a SIMD vector, got '"
+                                              + m_out.types.format(at, m_strings) + "'");
+                            return kErrorType;
+                        }
+                        const TypeId elem = m_out.types.simdVecInfo(at).elem;
+                        setNode(id, elem,
+                                (mname == "reduce_min") ? TargetKind::SimdReduceMin : TargetKind::SimdReduceMax, at);
+                        return elem;
+                    }
+                    if (mname == "any" || mname == "all") {
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'vec." + std::string(mname) + "' takes 1 integer vector argument");
+                            return kBoolType;
+                        }
+                        const NodeId aExpr = m_ast.a[listItem(s, 0)];
+                        const TypeId at = checkExpr(aExpr, kErrorType);
+                        if (at == kNeverType) {
+                            setNode(id, kNeverType);
+                            return kNeverType;
+                        }
+                        if (at != kErrorType) {
+                            if (!m_out.types.isSimdVec(at) || !m_out.types.isInt(m_out.types.simdVecInfo(at).elem)) {
+                                m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[aExpr],
+                                              "'vec." + std::string(mname) + "' requires an integer SIMD vector, got '"
+                                                  + m_out.types.format(at, m_strings) + "'");
+                                return kBoolType;
+                            }
+                        }
+                        setNode(id, kBoolType, (mname == "any") ? TargetKind::SimdAny : TargetKind::SimdAll, at);
+                        return kBoolType;
+                    }
+                    if (mname == "sqrt" || mname == "floor" || mname == "ceil" || mname == "round"
+                        || mname == "trunc") {
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'vec." + std::string(mname) + "' takes 1 float vector argument");
+                            return kErrorType;
+                        }
+                        const NodeId aExpr = m_ast.a[listItem(s, 0)];
+                        const TypeId at = checkExpr(aExpr, expected);
+                        if (at == kNeverType) {
+                            setNode(id, kNeverType);
+                            return kNeverType;
+                        }
+                        if (at == kErrorType) {
+                            return kErrorType;
+                        }
+                        if (!m_out.types.isSimdVec(at) || !m_out.types.isFloat(m_out.types.simdVecInfo(at).elem)) {
+                            m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[aExpr],
+                                          "'vec." + std::string(mname) + "' requires a float SIMD vector, got '"
+                                              + m_out.types.format(at, m_strings) + "'");
+                            return kErrorType;
+                        }
+                        const TargetKind stk = (mname == "sqrt") ? TargetKind::SimdSqrt
+                            : (mname == "floor")                 ? TargetKind::SimdFloor
+                            : (mname == "ceil")                  ? TargetKind::SimdCeil
+                            : (mname == "round")                 ? TargetKind::SimdRound
+                                                                 : TargetKind::SimdTrunc;
+                        setNode(id, at, stk, at);
+                        return at;
+                    }
                 }
 
                 const TypeId primTarget = resolveBuiltinTypeName(qname);
@@ -24330,25 +25214,175 @@ private:
                         setNode(id, res, tk, 0);
                         return res;
                     }
+                    if (mname == "offset" || mname == "add" || mname == "sub") {
+                        const bool isOffset = (mname == "offset");
+                        const bool isAdd = (mname == "add");
+                        const TypeId deltaExp = isOffset ? kISizeType : kUSizeType;
+                        (void)checkFfiAccess(m_curMod, m_ast.spans[id], "'CPtr." + std::string(mname) + "'");
+                        if (c != 2) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'CPtr." + std::string(mname) + "' takes 2 arguments");
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return kErrorType;
+                        }
+                        const NodeId arg0 = listItem(s, 0);
+                        const NodeId arg1 = listItem(s, 1);
+                        rejectUnexpectedInout(arg0, "CPtr." + std::string(mname));
+                        rejectUnexpectedInout(arg1, "CPtr." + std::string(mname));
+                        const TypeId pt = checkExpr(m_ast.a[arg0], expected);
+                        const TypeId dt = checkExpr(m_ast.a[arg1], deltaExp);
+                        if (pt != kErrorType && pt != kNeverType && m_out.types.kindOf(pt) != TypeKind::CPtr) {
+                            m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg0],
+                                          "'CPtr." + std::string(mname) + "' expects a `CPtr[T]`, got '"
+                                              + m_out.types.format(pt, m_strings) + "'");
+                        }
+                        checkAssignable(deltaExp, dt, m_ast.spans[arg1], "'CPtr." + std::string(mname) + "' offset");
+                        const TypeId res = (pt == kNeverType || dt == kNeverType) ? kNeverType : pt;
+                        const TargetKind ptk = isOffset ? TargetKind::CPtrOffset
+                            : isAdd                     ? TargetKind::CPtrAdd
+                                                        : TargetKind::CPtrSub;
+                        setNode(id, res, ptk, pt);
+                        return res;
+                    }
+                    if (mname == "read") {
+                        (void)checkFfiAccess(m_curMod, m_ast.spans[id], "'CPtr.read'");
+                        checkNeedsSatisfied({kCapFfi}, m_ast.spans[id], "CPtr.read");
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'CPtr.read' takes 1 argument");
+                            return kErrorType;
+                        }
+                        const NodeId arg0 = listItem(s, 0);
+                        rejectUnexpectedInout(arg0, "CPtr.read");
+                        const TypeId pt = checkExpr(m_ast.a[arg0], kErrorType);
+                        if (pt == kNeverType) {
+                            setNode(id, kNeverType, TargetKind::CPtrRead, pt);
+                            return kNeverType;
+                        }
+                        if (m_out.types.kindOf(pt) != TypeKind::CPtr) {
+                            if (pt != kErrorType) {
+                                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg0],
+                                              "'CPtr.read' expects a `CPtr[T]`, got '"
+                                                  + m_out.types.format(pt, m_strings) + "'");
+                            }
+                            return kErrorType;
+                        }
+                        const TypeId pointee = m_out.types.cPtrInfo(pt).pointee;
+                        if (!m_out.types.isPlain(pointee)) {
+                            m_diags.error("E_SEMA_NOT_PLAIN", m_ast.spans[arg0],
+                                          "'CPtr.read' requires a 'Plain' pointee type, got '"
+                                              + m_out.types.format(pointee, m_strings) + "'");
+                        }
+                        setNode(id, pointee, TargetKind::CPtrRead, pointee);
+                        return pointee;
+                    }
+                    if (mname == "write") {
+                        (void)checkFfiAccess(m_curMod, m_ast.spans[id], "'CPtr.write'");
+                        checkNeedsSatisfied({kCapFfi}, m_ast.spans[id], "CPtr.write");
+                        if (c != 2) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'CPtr.write' takes 2 arguments: `CPtr.write(p, val)`");
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return kUnitType;
+                        }
+                        const NodeId arg0 = listItem(s, 0);
+                        const NodeId arg1 = listItem(s, 1);
+                        rejectUnexpectedInout(arg0, "CPtr.write");
+                        rejectUnexpectedInout(arg1, "CPtr.write");
+                        const TypeId pt = checkExpr(m_ast.a[arg0], kErrorType);
+                        TypeId pointee = kErrorType;
+                        if (pt != kErrorType && pt != kNeverType) {
+                            if (m_out.types.kindOf(pt) != TypeKind::CPtr) {
+                                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg0],
+                                              "'CPtr.write' expects a `CPtr[mut T]`, got '"
+                                                  + m_out.types.format(pt, m_strings) + "'");
+                            } else {
+                                const auto& cpi = m_out.types.cPtrInfo(pt);
+                                pointee = cpi.pointee;
+                                if (!cpi.isMut) {
+                                    m_diags.error("E_SEMA_IMMUTABLE", m_ast.spans[arg0],
+                                                  "'CPtr.write' requires a mutable `CPtr[mut T]`");
+                                }
+                                if (!m_out.types.isPlain(pointee)) {
+                                    m_diags.error("E_SEMA_NOT_PLAIN", m_ast.spans[arg0],
+                                                  "'CPtr.write' requires a 'Plain' pointee type, got '"
+                                                      + m_out.types.format(pointee, m_strings) + "'");
+                                }
+                            }
+                        }
+                        const TypeId vt = checkExpr(m_ast.a[arg1], pointee);
+                        if (pointee != kErrorType) {
+                            checkAssignable(pointee, vt, m_ast.spans[arg1], "'CPtr.write' value");
+                        }
+                        const TypeId res = (pt == kNeverType || vt == kNeverType) ? kNeverType : kUnitType;
+                        setNode(id, res, TargetKind::CPtrWrite, pointee);
+                        return res;
+                    }
                     m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[id],
                                   "unknown CPtr method 'CPtr." + std::string(mname) + "'");
                     return kErrorType;
                 }
 
-                if (qname == "ErrorTrace" && (mname == "len" || mname == "print")) {
-                    if (c != 1) {
-                        m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
-                                      "'ErrorTrace." + std::string(mname) + "' takes 1 argument");
-                        return (mname == "len") ? kUSizeType : kUnitType;
+                if (qname == "CStr") {
+                    if (mname == "len" || mname == "as_bytes" || mname == "as_bytes_with_nul" || mname == "to_str") {
+                        const TypeId retTy = (mname == "len") ? kUSizeType
+                            : (mname == "to_str")             ? m_out.types.internOption(kStrType)
+                                                              : kStrType;
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'CStr." + std::string(mname) + "' takes 1 argument");
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return retTy;
+                        }
+                        const NodeId arg = listItem(s, 0);
+                        rejectUnexpectedInout(arg, "CStr." + std::string(mname));
+                        const NodeId argExpr = m_ast.a[arg];
+                        const TypeId at = checkExpr(argExpr, kCStrType);
+                        checkAssignable(kCStrType, at, m_ast.spans[arg], "'CStr." + std::string(mname) + "'");
+                        const TypeId res = (at == kNeverType) ? kNeverType : retTy;
+                        const TargetKind ctk = (mname == "len") ? TargetKind::CStrLen
+                            : (mname == "as_bytes")             ? TargetKind::CStrAsBytes
+                            : (mname == "as_bytes_with_nul")    ? TargetKind::CStrAsBytesWithNul
+                                                                : TargetKind::CStrToStr;
+                        setNode(id, res, ctk, 0);
+                        if (mname != "len") {
+                            setNodeBorrowOrigins(
+                                id, collectExprBorrowOrigins(argExpr, /*forceMut=*/false, /*forceImmut=*/true));
+                        }
+                        return res;
                     }
-                    const NodeId arg = listItem(s, 0);
-                    const TypeId at = checkExpr(m_ast.a[arg], kErrorTraceType);
-                    checkAssignable(kErrorTraceType, at, m_ast.spans[arg], "'ErrorTrace." + std::string(mname) + "'");
-                    const TypeId res = (at == kNeverType) ? kNeverType : ((mname == "len") ? kUSizeType : kUnitType);
-                    setNode(id, res,
-                            (mname == "len") ? TargetKind::BuiltinErrorTraceLen : TargetKind::BuiltinErrorTracePrint,
-                            0);
-                    return res;
+                    m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[id],
+                                  "unknown CStr method 'CStr." + std::string(mname) + "'");
+                    return kErrorType;
+                }
+
+                if (qname == "ErrorTrace") {
+                    if (mname == "len" || mname == "print") {
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'ErrorTrace." + std::string(mname) + "' takes 1 argument");
+                            return (mname == "len") ? kUSizeType : kUnitType;
+                        }
+                        const NodeId arg = listItem(s, 0);
+                        const TypeId at = checkExpr(m_ast.a[arg], kErrorTraceType);
+                        checkAssignable(kErrorTraceType, at, m_ast.spans[arg],
+                                        "'ErrorTrace." + std::string(mname) + "'");
+                        const TypeId res =
+                            (at == kNeverType) ? kNeverType : ((mname == "len") ? kUSizeType : kUnitType);
+                        setNode(id, res,
+                                (mname == "len") ? TargetKind::BuiltinErrorTraceLen
+                                                 : TargetKind::BuiltinErrorTracePrint,
+                                0);
+                        return res;
+                    }
+                    m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[id],
+                                  "unknown ErrorTrace method 'ErrorTrace." + std::string(mname) + "'");
+                    return kErrorType;
                 }
 
                 if (const CapId bc = lookupBuiltinCap(qname); bc != kInvalidCap) {
@@ -24462,10 +25496,14 @@ private:
                 if (const auto tit = curMod().typeByName.find(qsym); tit != curMod().typeByName.end()) {
                     const TypeId nt = tit->second;
                     setNode(qual, nt, TargetKind::TypeName, nt);
-                    if (m_out.types.kindOf(nt) == TypeKind::Table && mname == "new") {
+                    if (m_out.types.kindOf(nt) == TypeKind::Table && (mname == "new" || mname == "with_capacity")) {
+                        if (mname == "with_capacity") {
+                            checkNeedsSatisfied({kCapAlloc}, m_ast.spans[id], "Table.with_capacity");
+                        }
                         if (c != 1) {
                             m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
-                                          "'" + std::string(qname) + ".new' takes 1 capacity argument");
+                                          "'" + std::string(qname) + "." + std::string(mname)
+                                              + "' takes 1 capacity argument");
                             return nt;
                         }
                         const NodeId capArg = listItem(s, 0);
@@ -24559,10 +25597,14 @@ private:
                             }
                             return kErrorType;
                         }
-                        if (m_out.types.kindOf(nt) == TypeKind::Table && mname == "new") {
+                        if (m_out.types.kindOf(nt) == TypeKind::Table && (mname == "new" || mname == "with_capacity")) {
+                            if (mname == "with_capacity") {
+                                checkNeedsSatisfied({kCapAlloc}, m_ast.spans[id], "Table.with_capacity");
+                            }
                             if (c != 1) {
                                 m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
-                                              "'" + std::string(tname) + ".new' takes 1 capacity argument");
+                                              "'" + std::string(tname) + "." + std::string(mname)
+                                                  + "' takes 1 capacity argument");
                                 return nt;
                             }
                             const NodeId capArg = listItem(s, 0);
@@ -24668,6 +25710,22 @@ private:
                 }
                 if (m_out.types.kindOf(nt) == TypeKind::TempVec && isBuiltinTempVecMethod(mname)) {
                     return checkTempVecCall(id, nt, mname, s, c, expected);
+                }
+                if (m_out.types.kindOf(nt) == TypeKind::Table && (mname == "new" || mname == "with_capacity")) {
+                    if (mname == "with_capacity") {
+                        checkNeedsSatisfied({kCapAlloc}, m_ast.spans[id], "Table.with_capacity");
+                    }
+                    if (c != 1) {
+                        m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                      "'Table." + std::string(mname) + "' takes 1 capacity argument");
+                        return nt;
+                    }
+                    const NodeId capArg = listItem(s, 0);
+                    const TypeId ct = checkExpr(m_ast.a[capArg], kUSizeType);
+                    checkAssignable(kUSizeType, ct, m_ast.spans[capArg], "table initial capacity");
+                    const TypeId res = (ct == kNeverType) ? kNeverType : nt;
+                    setNode(id, res, TargetKind::TableNew, nt);
+                    return res;
                 }
                 return checkConcreteTypeMethodCall(id, callee, nt, member, s, c, expected,
                                                    /*hasMethodGenArgs=*/false, 0, 0, allowFallible,

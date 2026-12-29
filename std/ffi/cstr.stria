@@ -1,0 +1,145 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Scoped NUL-terminated C string marshaling and UTF-8 validation helpers.
+
+module std/ffi/cstr
+
+// Error returned when an input string contains an interior NUL byte.
+@flat
+pub struct InteriorNul {}
+
+// Error returned when a C string contains invalid UTF-8 bytes.
+@flat
+pub struct InvalidUtf8 {}
+
+const INLINE_CAP: usize = 256usize
+
+@flat
+struct InlineCStrBuf {
+    bytes: [u8; 256],
+}
+
+fn has_interior_nul(s: Str) -> bool {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        if s[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+// Marshals s into a NUL-terminated CStr and invokes f while the buffer stays alive.
+// Uses a 256-byte stack buffer for short strings and falls back to Vec[u8] for longer strings.
+pub fn with_cstr[R: Send](s: Str, f: fn(CStr) -> R) -> R needs Alloc fails InteriorNul {
+    if has_interior_nul(s) {
+        fail InteriorNul.{}
+    }
+    let n = Slice.len(s)
+    if n < INLINE_CAP {
+        var buf = InlineCStrBuf.{ ..zeroed }
+        for i in 0usize..n {
+            buf.bytes[i] = s[i]
+        }
+        buf.bytes[n] = 0u8
+        let cs = trust("inline buffer stays alive for the duration of callback f") {
+            CPtr.as_cstr(CPtr.from_addr.[u8](u64.trunc(Sys.slice_ptr(Slice.as_view(buf.bytes)))))
+        }
+        return f(cs)
+    }
+    var heap = Vec.[u8].with_capacity(n + 1usize)
+    Vec.extend_from_slice(inout heap, s)
+    Vec.push(inout heap, 0u8)
+    let cs = trust("heap buffer stays alive for the duration of callback f") {
+        CPtr.as_cstr(CPtr.from_addr.[u8](u64.trunc(Sys.slice_ptr(Vec.as_slice(heap)))))
+    }
+    f(cs)
+}
+
+// Marshals s into a NUL-terminated CStr using Scratch memory for strings >= 256 bytes.
+pub fn with_cstr_scratch[R: Send](s: Str, f: fn(CStr) -> R) -> R needs Scratch fails InteriorNul {
+    if has_interior_nul(s) {
+        fail InteriorNul.{}
+    }
+    let n = Slice.len(s)
+    if n < INLINE_CAP {
+        var buf = InlineCStrBuf.{ ..zeroed }
+        for i in 0usize..n {
+            buf.bytes[i] = s[i]
+        }
+        buf.bytes[n] = 0u8
+        let cs = trust("inline buffer stays alive for the duration of callback f") {
+            CPtr.as_cstr(CPtr.from_addr.[u8](u64.trunc(Sys.slice_ptr(Slice.as_view(buf.bytes)))))
+        }
+        return f(cs)
+    }
+    var tmp = TempVec.[u8].with_capacity(n + 1usize)
+    TempVec.extend_from_slice(inout tmp, s)
+    TempVec.push(inout tmp, 0u8)
+    let cs = trust("scratch buffer stays alive for the duration of callback f") {
+        CPtr.as_cstr(CPtr.from_addr.[u8](u64.trunc(Sys.slice_ptr(TempVec.as_slice(tmp)))))
+    }
+    f(cs)
+}
+
+// Validates a CStr as UTF-8 and returns a borrowed Str view or fails with InvalidUtf8.
+pub fn to_str(s: CStr) -> Str fails InvalidUtf8 {
+    match CStr.to_str(s) {
+        .Some(v) => v,
+        .None => fail InvalidUtf8.{},
+    }
+}
+
+test "std ffi cstr marshals short long and scratch strings and rejects interior nul" {
+    let short_len = with_cstr("hello", |cs: CStr| -> usize {
+        let b = CStr.as_bytes(cs)
+        let bn = CStr.as_bytes_with_nul(cs)
+        assert(Slice.len(b) == 5usize)
+        assert(Slice.len(bn) == 6usize)
+        assert(bn[5usize] == 0u8)
+        let ok_s = to_str(cs) catch |_| {
+            assert(false)
+            ""
+        }
+        assert(ok_s == "hello")
+        CStr.len(cs)
+    }) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(short_len == 5usize)
+
+    // Build a string >= 256 bytes to exercise the heap spill path.
+    var long_str = String.with_capacity(300usize)
+    for _ in 0usize..300usize {
+        String.push_str(inout long_str, "a")
+    }
+    let long_len = with_cstr(String.as_str(long_str), |cs: CStr| -> usize {
+        CStr.len(cs)
+    }) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(long_len == 300usize)
+
+    // Exercise the scratch spill path.
+    var arena = BumpArena.new(4096usize)
+    with Scratch = inout arena {
+        let slen = with_cstr_scratch(String.as_str(long_str), |cs: CStr| -> usize {
+            CStr.len(cs)
+        }) catch |_| {
+            assert(false)
+            0usize
+        }
+        assert(slen == 300usize)
+    }
+
+    // Interior NUL must fail with InteriorNul.
+    var saw_nul = false
+    let _ = with_cstr("ab\0cd", |cs: CStr| -> usize { CStr.len(cs) }) catch |_| {
+        saw_nul = true
+        0usize
+    }
+    assert(saw_nul)
+}

@@ -500,7 +500,9 @@ struct Analyzer
         if (argIdx == 0U && isSafeMutatingContainerCall(tk) && (argFlags & kFlagMove) == 0U) {
             return true;
         }
-        if (argIdx == 0U && (tk == TargetKind::BuiltinPrint || tk == TargetKind::BuiltinPrintln)
+        if (argIdx == 0U
+            && (tk == TargetKind::BuiltinPrint || tk == TargetKind::BuiltinPrintln || tk == TargetKind::BuiltinEprint
+                || tk == TargetKind::BuiltinEprintln)
             && (argFlags & (kFlagInout | kFlagMove)) == 0U) {
             return true;
         }
