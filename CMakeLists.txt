@@ -34,6 +34,7 @@ add_library(stria_core STATIC
     src/Diag.cpp
     src/CacheDir.cpp
     src/BuildCache.cpp
+    src/ModuleCache.cpp
     src/Lexer.cpp
     src/Ast.cpp
     src/Parser.cpp
@@ -308,6 +309,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/StdCliTestingTest.cpp
         tests/CliWorkflowTest.cpp
         tests/BuildCacheTest.cpp
+        tests/IncrementalModuleCacheTest.cpp
         tests/CliToolingTest.cpp
         tests/LspServerTest.cpp
         tests/StdCoreFoundationsTest.cpp

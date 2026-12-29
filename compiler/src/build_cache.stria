@@ -86,7 +86,7 @@ fn rand_u64() -> u64 {
     r
 }
 
-fn is_hex64_lower(s: Str) -> bool {
+pub fn is_hex64_lower(s: Str) -> bool {
     if Slice.len(s) != 64usize {
         return false
     }
@@ -100,7 +100,7 @@ fn is_hex64_lower(s: Str) -> bool {
     true
 }
 
-fn parse_u64_strict(s: Str) -> Option[u64] {
+pub fn parse_u64_strict(s: Str) -> Option[u64] {
     let n = Slice.len(s)
     if n == 0usize {
         return Option.[u64].None
@@ -120,7 +120,7 @@ fn parse_u64_strict(s: Str) -> Option[u64] {
     Option.[u64].Some(acc)
 }
 
-fn sort_string_indices(in xs: Vec[String]) -> Vec[usize] needs Alloc {
+pub fn sort_string_indices(in xs: Vec[String]) -> Vec[usize] needs Alloc {
     let n = Vec.len(xs)
     var order = Vec.[usize].with_capacity(n)
     for i in 0usize..n {
@@ -160,13 +160,24 @@ pub fn sha256_hex(data: view [u8]) -> String needs Alloc {
     hex.encode(Slice.as_view(digest))
 }
 
-fn read_small_meta_file(file_path: Str) -> Option[String] needs Alloc {
-    let fd = linux.openat(linux.AT_FDCWD, file_path, linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK, 0u32)
+fn read_bounded_file_impl(file_path: Str, max_bytes: usize, no_follow: bool) -> Option[String] needs Alloc {
+    let flags = if no_follow {
+        linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK | linux.O_NOFOLLOW
+    } else {
+        linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK
+    }
+    var fd: i32 = -1
+    loop {
+        fd = linux.openat(linux.AT_FDCWD, file_path, flags, 0u32)
+        if fd != -linux.EINTR {
+            break
+        }
+    }
     if fd < 0 {
         return Option.[String].None
     }
     let (sz, mode) = linux.fstat_size_and_mode(fd)
-    if (sz < 0i64) or ((mode & linux.S_IFMT) != linux.S_IFREG) or (u64.trunc(sz) > u64.from(MAX_META_FILE_BYTES)) {
+    if (sz < 0i64) or ((mode & linux.S_IFMT) != linux.S_IFREG) or (u64.trunc(sz) > u64.from(max_bytes)) {
         let _ = linux.close(fd)
         return Option.[String].None
     }
@@ -174,6 +185,9 @@ fn read_small_meta_file(file_path: Str) -> Option[String] needs Alloc {
     var buf = HashReadBuf.{ ..zeroed }
     loop {
         let nr = linux.read(fd, Slice.as_mut(inout buf.bytes))
+        if nr == -i64.from(linux.EINTR) {
+            continue
+        }
         if nr < 0i64 {
             let _ = linux.close(fd)
             return Option.[String].None
@@ -182,7 +196,7 @@ fn read_small_meta_file(file_path: Str) -> Option[String] needs Alloc {
             break
         }
         let got = usize.trunc(nr)
-        if got > (MAX_META_FILE_BYTES - Vec.len(out)) {
+        if got > (max_bytes - Vec.len(out)) {
             let _ = linux.close(fd)
             return Option.[String].None
         }
@@ -192,12 +206,27 @@ fn read_small_meta_file(file_path: Str) -> Option[String] needs Alloc {
     Option.[String].Some(String.from_str(Vec.as_slice(out)))
 }
 
+pub fn read_bounded_file(file_path: Str, max_bytes: usize) -> Option[String] needs Alloc {
+    read_bounded_file_impl(file_path, max_bytes, false)
+}
+
+pub fn read_bounded_file_nofollow(file_path: Str, max_bytes: usize) -> Option[String] needs Alloc {
+    read_bounded_file_impl(file_path, max_bytes, true)
+}
+
+fn read_small_meta_file(file_path: Str) -> Option[String] needs Alloc {
+    read_bounded_file_nofollow(file_path, MAX_META_FILE_BYTES)
+}
+
 fn sha256_fd_hex(fd: i32, max_bytes: u64) -> Option[String] needs Alloc {
     var h = sha256.Sha256.new()
     var buf = HashReadBuf.{ ..zeroed }
     var total_read: u64 = 0u64
     loop {
         let nr = linux.read(fd, Slice.as_mut(inout buf.bytes))
+        if nr == -i64.from(linux.EINTR) {
+            continue
+        }
         if nr < 0i64 {
             return Option.[String].None
         }
@@ -215,9 +244,19 @@ fn sha256_fd_hex(fd: i32, max_bytes: u64) -> Option[String] needs Alloc {
     Option.[String].Some(hex.encode(Slice.as_view(digest)))
 }
 
-// Streams a regular file through SHA-256 without loading the full file into memory.
-pub fn sha256_file_hex(file_path: Str) -> Option[String] needs Alloc {
-    let fd = linux.openat(linux.AT_FDCWD, file_path, linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK, 0u32)
+fn sha256_file_hex_impl(file_path: Str, no_follow: bool) -> Option[String] needs Alloc {
+    let flags = if no_follow {
+        linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK | linux.O_NOFOLLOW
+    } else {
+        linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK
+    }
+    var fd: i32 = -1
+    loop {
+        fd = linux.openat(linux.AT_FDCWD, file_path, flags, 0u32)
+        if fd != -linux.EINTR {
+            break
+        }
+    }
     if fd < 0 {
         return Option.[String].None
     }
@@ -231,7 +270,17 @@ pub fn sha256_file_hex(file_path: Str) -> Option[String] needs Alloc {
     res
 }
 
-fn sha256_embed_file_hex(file_path: Str) -> Option[String] needs Alloc {
+// Streams a regular file through SHA-256 without loading the full file into memory.
+pub fn sha256_file_hex(file_path: Str) -> Option[String] needs Alloc {
+    sha256_file_hex_impl(file_path, false)
+}
+
+// Streams an internal cache file through SHA-256 without following symlinks.
+pub fn sha256_file_hex_nofollow(file_path: Str) -> Option[String] needs Alloc {
+    sha256_file_hex_impl(file_path, true)
+}
+
+pub fn sha256_embed_file_hex(file_path: Str) -> Option[String] needs Alloc {
     let flags = linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK | linux.O_NOFOLLOW
     var fd: i32 = -1
     loop {
@@ -466,6 +515,34 @@ pub fn resolve_project_cache_dir(
 fn module_logical_key(in m: modules.LoadedModule) -> String needs Alloc {
     let abs_fp = manifest.path_abs(String.as_str(m.file_path))
     String.fmt("{}\t{}", String.as_str(m.path_str), String.as_str(abs_fp))
+}
+
+// Resolves a C compiler and returns its canonical path and memoized SHA-256 digest.
+pub fn resolve_and_hash_c_compiler(requested_cc: Str, cache_dir: Str) -> Option[String] needs Alloc {
+    let cc_bin = match resolve_c_compiler(requested_cc) {
+        .Some(p) => move p,
+        .None => { return Option.[String].None }
+    }
+    let abs_cc = manifest.path_abs(String.as_str(cc_bin))
+    let cc_path_h = sha256_hex(String.as_str(abs_cc))
+    let cc_slot = String.fmt("cc_{}", Slice.sub(String.as_str(cc_path_h), 0usize, 16usize))
+    let cc_h = match sha256_binary_memoized(String.as_str(abs_cc), cache_dir, String.as_str(cc_slot)) {
+        .Some(dig) => move dig,
+        .None => { return Option.[String].None }
+    }
+    Option.[String].Some(String.fmt("{}\n{}", String.as_str(abs_cc), String.as_str(cc_h)))
+}
+
+// Copies a regular file atomically to dst_path.
+pub fn copy_file_atomic(src_path: Str, dst_path: Str, executable: bool) -> bool needs Alloc {
+    let bytes = match os.read_file(src_path) {
+        .Some(b) => move b,
+        .None => { return false }
+    }
+    if executable {
+        return write_executable_atomic(dst_path, Vec.as_slice(bytes))
+    }
+    os.write_file_atomic(dst_path, Vec.as_slice(bytes))
 }
 
 // Resolves a requested C compiler name or path, falling back from "cc" to gcc or clang.
@@ -759,8 +836,10 @@ fn push_ast_list(inout stack: Vec[u32], in pool: ast.AstPool, start: u32, count:
     }
 }
 
-fn collect_embed_asset_paths(
+fn collect_embed_asset_paths_range(
     in prog: modules.Program,
+    start_mod: usize,
+    end_mod: usize,
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     stop_on_invalid: bool,
@@ -769,9 +848,10 @@ fn collect_embed_asset_paths(
     var out = Vec.[String].new()
     let n_nodes = Vec.len(pool.kinds)
     let mcount = Vec.len(prog.modules)
+    let limit = if end_mod < mcount { end_mod } else { mcount }
     var stack = Vec.[u32].with_capacity(64usize)
 
-    for mi in 0usize..mcount {
+    for mi in start_mod..limit {
         let froot = prog.modules[mi].file_root
         let ridx = usize.from(froot)
         if (froot == ast.INVALID_NODE) or (ridx >= n_nodes) {
@@ -948,6 +1028,29 @@ fn collect_embed_asset_paths(
     (true, move out)
 }
 
+fn collect_embed_asset_paths(
+    in prog: modules.Program,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    stop_on_invalid: bool,
+    include_symlink_paths: bool,
+) -> (bool, Vec[String]) needs Alloc {
+    collect_embed_asset_paths_range(prog, 0usize, Vec.len(prog.modules), pool, strings, stop_on_invalid, include_symlink_paths)
+}
+
+pub fn collect_module_embed_asset_paths(
+    in prog: modules.Program,
+    mod_index: usize,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    stop_on_invalid: bool,
+) -> (bool, Vec[String]) needs Alloc {
+    if mod_index >= Vec.len(prog.modules) {
+        return (true, Vec.[String].new())
+    }
+    collect_embed_asset_paths_range(prog, mod_index, mod_index + 1usize, pool, strings, stop_on_invalid, false)
+}
+
 pub fn build_stamp_path(cache_dir: Str, output_path: Str) -> String needs Alloc {
     let abs_out = manifest.path_abs(output_path)
     let key = sha256_hex(String.as_str(abs_out))
@@ -992,7 +1095,7 @@ pub fn format_build_stamp(in st: BuildCacheStamp) -> String needs Alloc {
     )
 }
 
-fn split_lines_trim_cr(text: Str) -> Vec[String] needs Alloc {
+pub fn split_lines_trim_cr(text: Str) -> Vec[String] needs Alloc {
     var lines = Vec.[String].new()
     let n = Slice.len(text)
     var pos: usize = 0usize
@@ -1097,6 +1200,31 @@ pub fn verify_build_cache_hit(
         return false
     }
     true
+}
+
+pub fn verify_cached_internal_file_hit(stamp_path: Str, expected_input_hash: Str, file_path: Str) -> bool needs Alloc {
+    if (Slice.len(stamp_path) == 0usize) or (Slice.len(file_path) == 0usize) or (!is_hex64_lower(expected_input_hash)) {
+        return false
+    }
+    let stamp_text = match read_small_meta_file(stamp_path) {
+        .Some(s) => move s,
+        .None => { return false }
+    }
+    let st = match parse_build_stamp(String.as_str(stamp_text)) {
+        .Some(parsed) => move parsed,
+        .None => { return false }
+    }
+    if String.as_str(st.input_hash) != expected_input_hash {
+        return false
+    }
+    if !String.is_empty(st.header_hash) {
+        return false
+    }
+    let actual_out = match sha256_file_hex_nofollow(file_path) {
+        .Some(h) => move h,
+        .None => { return false }
+    }
+    String.as_str(actual_out) == String.as_str(st.output_hash)
 }
 
 pub fn store_build_cache_stamp(

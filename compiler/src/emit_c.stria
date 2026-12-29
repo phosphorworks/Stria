@@ -1591,7 +1591,7 @@ fn emit_ind_for_worker(
         let lid = plan.caps[ci]
         let is_c = is_const_ind_for_cap(em, sr, lid)
         let lct = emit_c_model.c_type(sr.types, strings, sema.local_at(sr, usize.from(lid)).ty)
-        emit_c_model.push_owned(inout em.par_for_protos, String.fmt("    {}{}* l_{};\n", if is_c { "const " } else { "" }, String.as_str(lct), lid))
+        emit_c_model.push_owned(inout em.par_for_protos, String.fmt("    {}{}* l_{};\n", if is_c { "const " } else { "" }, String.as_str(lct), ci))
     }
     for ci in 0usize..Vec.len(out_caps) {
         let cid = out_caps[ci]
@@ -1868,7 +1868,7 @@ fn emit_for_stmt(
                 let lid = range_par_plan.caps[ci]
                 let ref_s = emit_c_model.local_ref(em, sr, strings, lid)
                 emit_c_model.push_indent(inout dst, ind + 2u32)
-                emit_c_model.push_owned(inout dst, String.fmt("{}.l_{} = &({});\n", String.as_str(ctx_var), lid, String.as_str(ref_s)))
+                emit_c_model.push_owned(inout dst, String.fmt("{}.l_{} = &({});\n", String.as_str(ctx_var), ci, String.as_str(ref_s)))
             }
             for ci in 0usize..Vec.len(cap_ids) {
                 let cid = cap_ids[ci]
@@ -2137,7 +2137,7 @@ fn emit_for_stmt(
                 let lid = slice_par_plan.caps[ci]
                 let ref_s = emit_c_model.local_ref(em, sr, strings, lid)
                 emit_c_model.push_indent(inout dst, ind + 2u32)
-                emit_c_model.push_owned(inout dst, String.fmt("{}.l_{} = &({});\n", String.as_str(ctx_var), lid, String.as_str(ref_s)))
+                emit_c_model.push_owned(inout dst, String.fmt("{}.l_{} = &({});\n", String.as_str(ctx_var), ci, String.as_str(ref_s)))
             }
             for ci in 0usize..Vec.len(cap_ids) {
                 let cid = cap_ids[ci]
@@ -7427,6 +7427,126 @@ fn emit_call_expr(
     String.from_str("((stria_unit){0})")
 }
 
+fn emit_fn_body_one(
+    inout em: emit_c_model.Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
+    in strings: intern.StringInterner,
+    fi: usize,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    if !sr.fns[fi].has_body { return }
+    if sr.fns[fi].is_kernel and (usize.from(sr.fns[fi].kernel_idx) < Vec.len(sr.kernels)) and
+        emit_c_types.is_gpu_only_shader(sr.kernels[usize.from(sr.fns[fi].kernel_idx)]) {
+        return
+    }
+    if sr.fns[fi].is_overlay_wrapper {
+        emit_c_types.emit_overlay_wrapper_body(inout em, pool, sr, strings, u32.trunc(fi))
+        return
+    }
+    let ret_ty = sr.fns[fi].return_type
+    let err_ty = sr.fns[fi].error_type
+    em.cur_return_type = ret_ty
+    em.cur_error_type = err_ty
+    em.cur_fn_name = String.from_str(intern.get(strings, sr.fns[fi].name))
+    em.cur_fn_idx = fi
+    em.in_kernel = sr.fns[fi].is_kernel
+    native_bce.bce_clear(inout em.bce)
+    Vec.clear(inout em.hoisted_containers)
+    Vec.clear(inout em.fast_proven_idx_nodes)
+    Vec.clear(inout em.scopes)
+    em.env_drop_floor = 0usize
+    Vec.clear(inout em.loops)
+    Vec.clear(inout em.cap_ids)
+    Vec.clear(inout em.cap_names)
+    Vec.clear(inout em.cur_lam_cap_locals)
+    Vec.clear(inout em.cur_lam_cap_modes)
+    for ci in 0usize..Vec.len(sr.fns[fi].needs_caps) {
+        let cid = sr.fns[fi].needs_caps[ci]
+        if emit_c_model.cap_has_handler(sr, cid) {
+            let cv = String.fmt("_cap_{}", cid)
+            emit_c_model.set_cap_var(inout em, cid, String.as_str(cv))
+        }
+    }
+    let is_exact_kernel = sr.fns[fi].is_kernel and (usize.from(sr.fns[fi].kernel_idx) < Vec.len(sr.kernels)) and (!sr.kernels[usize.from(sr.fns[fi].kernel_idx)].is_fast_gpu)
+    if is_exact_kernel {
+        String.push_str(inout em.out, "#if defined(__clang__)\n#pragma STDC FP_CONTRACT OFF\n#elif defined(__GNUC__)\n#pragma GCC push_options\n#pragma GCC optimize(\"fp-contract=off\")\n#endif\n")
+    }
+    let is_lib = em.library_mode
+    emit_c_types.emit_fn_signature(pool, sr, strings, u32.trunc(fi), false, is_lib, inout em.out)
+    String.push_str(inout em.out, " {\n")
+    emit_c_model.push_scope(inout em)
+    for pi in 0usize..Vec.len(sr.fns[fi].params) {
+        let p = sr.fns[fi].params[pi]
+        let pnm = emit_c_model.param_c_name(sr, strings, p.local_id, pi)
+        emit_c_model.push_owned(inout em.out, String.fmt("    (void){};\n", String.as_str(pnm)))
+        let caller_keeps_lin = ((p.mode == types.PARAM_IN) or (p.mode == types.PARAM_IN_BORROW)) and types.is_linear(sr.types, p.ty)
+        if (!emit_c_model.pass_param_by_ptr(sr.types, p.ty, p.mode)) and (!caller_keeps_lin) and types.needs_drop(sr.types, p.ty) and (p.local_id != 0u32) {
+            emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_local(p.local_id, p.ty))
+        }
+    }
+    for ci in 0usize..Vec.len(sr.fns[fi].needs_caps) {
+        let cid = sr.fns[fi].needs_caps[ci]
+        if emit_c_model.cap_has_handler(sr, cid) {
+            emit_c_model.push_owned(inout em.out, String.fmt("    (void)_cap_{};\n", cid))
+        }
+    }
+
+    var body_code = String.with_capacity(512usize)
+    String.clear(inout em.fn_env_decls)
+    if sr.fns[fi].is_tailcall {
+        String.push_str(inout body_code, "stria_tco_entry:;\n")
+    }
+    emit_c_fn_requires(inout em, pool, sr, rm, sm, strings, fi, inout body_code, 1u32, inout diags)
+    let body = pool.extra[usize.from(sr.fns[fi].decl_node)]
+    em.cur_escape = escape.analyze_function(pool, sr, body, fi, true)
+    let returns_val = (ret_ty != types.TY_UNIT) and (ret_ty != types.TY_NEVER)
+    let tail = emit_block(inout em, pool, sr, rm, sm, strings, body, returns_val, inout body_code, 1u32, inout diags)
+    if err_ty != types.TY_ERROR {
+        if (emit_c_model.node_ty(sr, body) != types.TY_NEVER) and (!String.is_empty(tail)) {
+            let res_tmp = emit_c_model.fresh_tmp(inout em)
+            let rct = emit_c_model.result_c_type(ret_ty, err_ty)
+            emit_c_model.push_owned(inout body_code, String.fmt("    {} {} = {{0}};\n    {}.is_err = false;\n", String.as_str(rct), String.as_str(res_tmp), String.as_str(res_tmp)))
+            if returns_val {
+                emit_c_model.push_owned(inout body_code, String.fmt("    {}.u.ok = {};\n", String.as_str(res_tmp), String.as_str(tail)))
+                let ok_val = String.fmt("{}.u.ok", String.as_str(res_tmp))
+                emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, c_block_tail_expr(pool, body), String.as_str(ok_val), true, inout body_code, 1u32, inout diags)
+            } else {
+                emit_c_model.push_owned(inout body_code, String.fmt("    {}.u.ok = ((stria_unit){{0}});\n", String.as_str(res_tmp)))
+                emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, ast.INVALID_NODE, "", false, inout body_code, 1u32, inout diags)
+            }
+            emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
+            emit_c_model.push_owned(inout body_code, String.fmt("    return {};\n", String.as_str(res_tmp)))
+        }
+    } else if returns_val {
+        if (emit_c_model.node_ty(sr, body) != types.TY_NEVER) and (!String.is_empty(tail)) {
+            let ret_tmp = emit_c_model.fresh_tmp(inout em)
+            let rct = emit_c_model.c_type(sr.types, strings, ret_ty)
+            emit_c_model.push_owned(inout body_code, String.fmt("    {} {} = {};\n", String.as_str(rct), String.as_str(ret_tmp), String.as_str(tail)))
+            emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, c_block_tail_expr(pool, body), String.as_str(ret_tmp), true, inout body_code, 1u32, inout diags)
+            emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
+            emit_c_model.push_owned(inout body_code, String.fmt("    return {};\n", String.as_str(ret_tmp)))
+        }
+    } else if (emit_c_model.node_ty(sr, body) != types.TY_NEVER) and (!String.is_empty(tail)) {
+        emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, ast.INVALID_NODE, "", false, inout body_code, 1u32, inout diags)
+        emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
+    }
+    let fn_env_copy = String.from_str(String.as_str(em.fn_env_decls))
+    String.push_str(inout em.out, String.as_str(fn_env_copy))
+    String.push_str(inout em.out, String.as_str(body_code))
+    em.cur_escape = escape.empty_result()
+    em.cur_fn_idx = usize.from(sema.INVALID_INDEX)
+    native_bce.bce_clear(inout em.bce)
+    emit_c_model.pop_scope(inout em)
+    em.in_kernel = false
+    String.push_str(inout em.out, "}\n\n")
+    if is_exact_kernel {
+        String.push_str(inout em.out, "#if defined(__clang__)\n#pragma STDC FP_CONTRACT DEFAULT\n#elif defined(__GNUC__)\n#pragma GCC pop_options\n#endif\n\n")
+    }
+}
+
 fn emit_fn_bodies(
     inout em: emit_c_model.Emitter,
     in pool: ast.AstPool,
@@ -7437,115 +7557,157 @@ fn emit_fn_bodies(
     inout diags: diag.DiagBag,
 ) needs Alloc {
     for fi in 0usize..Vec.len(sr.fns) {
-        if !sr.fns[fi].has_body { continue }
-        if sr.fns[fi].is_kernel and (usize.from(sr.fns[fi].kernel_idx) < Vec.len(sr.kernels)) and
-            emit_c_types.is_gpu_only_shader(sr.kernels[usize.from(sr.fns[fi].kernel_idx)]) {
-            continue
+        emit_fn_body_one(inout em, pool, sr, rm, sm, strings, fi, inout diags)
+    }
+}
+
+fn emit_lambda_body_one(
+    inout em: emit_c_model.Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
+    in strings: intern.StringInterner,
+    li: usize,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let lam_id = sr.lambdas[li].id
+    let ret_ty = sr.lambdas[li].return_type
+    let err_ty = sr.lambdas[li].error_type
+    em.cur_return_type = ret_ty
+    em.cur_error_type = err_ty
+    em.cur_fn_name = String.from_str("<lambda>")
+    em.cur_fn_idx = usize.from(sema.INVALID_INDEX)
+    em.in_kernel = false
+    native_bce.bce_clear(inout em.bce)
+    Vec.clear(inout em.hoisted_containers)
+    Vec.clear(inout em.fast_proven_idx_nodes)
+    Vec.clear(inout em.scopes)
+    em.env_drop_floor = 0usize
+    Vec.clear(inout em.loops)
+    Vec.clear(inout em.cap_ids)
+    Vec.clear(inout em.cap_names)
+    Vec.clear(inout em.cur_lam_cap_locals)
+    Vec.clear(inout em.cur_lam_cap_modes)
+
+    let cap_n = Vec.len(em.lam_captures[li].local_ids)
+    for ci in 0usize..cap_n {
+        let cap_lid = em.lam_captures[li].local_ids[ci]
+        let cap_m = em.lam_captures[li].modes[ci]
+        Vec.push(inout em.cur_lam_cap_locals, cap_lid)
+        Vec.push(inout em.cur_lam_cap_modes, cap_m)
+    }
+    for ci in 0usize..Vec.len(em.lam_captures[li].captured_caps) {
+        let cid = em.lam_captures[li].captured_caps[ci]
+        if emit_c_model.cap_has_handler(sr, cid) {
+            let cv = String.fmt("_env->cap_{}", cid)
+            emit_c_model.set_cap_var(inout em, cid, String.as_str(cv))
         }
-        if sr.fns[fi].is_overlay_wrapper {
-            emit_c_types.emit_overlay_wrapper_body(inout em, pool, sr, strings, u32.trunc(fi))
-            continue
+    }
+    for ci in 0usize..Vec.len(sr.lambdas[li].needs_caps) {
+        let cid = sr.lambdas[li].needs_caps[ci]
+        if emit_c_model.cap_has_handler(sr, cid) {
+            let cv = String.fmt("_cap_{}", cid)
+            emit_c_model.set_cap_var(inout em, cid, String.as_str(cv))
         }
-        let ret_ty = sr.fns[fi].return_type
-        let err_ty = sr.fns[fi].error_type
-        em.cur_return_type = ret_ty
-        em.cur_error_type = err_ty
-        em.cur_fn_name = String.from_str(intern.get(strings, sr.fns[fi].name))
-        em.cur_fn_idx = fi
-        em.in_kernel = sr.fns[fi].is_kernel
-        native_bce.bce_clear(inout em.bce)
-        Vec.clear(inout em.hoisted_containers)
-        Vec.clear(inout em.fast_proven_idx_nodes)
-        Vec.clear(inout em.scopes)
-        em.env_drop_floor = 0usize
-        Vec.clear(inout em.loops)
-        Vec.clear(inout em.cap_ids)
-        Vec.clear(inout em.cap_names)
-        Vec.clear(inout em.cur_lam_cap_locals)
-        Vec.clear(inout em.cur_lam_cap_modes)
-        for ci in 0usize..Vec.len(sr.fns[fi].needs_caps) {
-            let cid = sr.fns[fi].needs_caps[ci]
-            if emit_c_model.cap_has_handler(sr, cid) {
-                let cv = String.fmt("_cap_{}", cid)
-                emit_c_model.set_cap_var(inout em, cid, String.as_str(cv))
-            }
-        }
-        let is_exact_kernel = sr.fns[fi].is_kernel and (usize.from(sr.fns[fi].kernel_idx) < Vec.len(sr.kernels)) and (!sr.kernels[usize.from(sr.fns[fi].kernel_idx)].is_fast_gpu)
-        if is_exact_kernel {
-            String.push_str(inout em.out, "#if defined(__clang__)\n#pragma STDC FP_CONTRACT OFF\n#elif defined(__GNUC__)\n#pragma GCC push_options\n#pragma GCC optimize(\"fp-contract=off\")\n#endif\n")
-        }
-        let is_lib = em.library_mode
-        emit_c_types.emit_fn_signature(pool, sr, strings, u32.trunc(fi), false, is_lib, inout em.out)
-        String.push_str(inout em.out, " {\n")
-        emit_c_model.push_scope(inout em)
-        for pi in 0usize..Vec.len(sr.fns[fi].params) {
-            let p = sr.fns[fi].params[pi]
+    }
+
+    emit_c_types.emit_lambda_signature(sr, strings, li, inout em.out)
+    String.push_str(inout em.out, " {\n")
+    if sr.lambdas[li].in_test {
+        String.push_str(inout em.out, "    (void)_raw_env;\n")
+        for pi in 0usize..Vec.len(sr.lambdas[li].params) {
+            let p = sr.lambdas[li].params[pi]
             let pnm = emit_c_model.param_c_name(sr, strings, p.local_id, pi)
             emit_c_model.push_owned(inout em.out, String.fmt("    (void){};\n", String.as_str(pnm)))
-            let caller_keeps_lin = ((p.mode == types.PARAM_IN) or (p.mode == types.PARAM_IN_BORROW)) and types.is_linear(sr.types, p.ty)
-            if (!emit_c_model.pass_param_by_ptr(sr.types, p.ty, p.mode)) and (!caller_keeps_lin) and types.needs_drop(sr.types, p.ty) and (p.local_id != 0u32) {
-                emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_local(p.local_id, p.ty))
-            }
         }
-        for ci in 0usize..Vec.len(sr.fns[fi].needs_caps) {
-            let cid = sr.fns[fi].needs_caps[ci]
+        for ci in 0usize..Vec.len(sr.lambdas[li].needs_caps) {
+            let cid = sr.lambdas[li].needs_caps[ci]
             if emit_c_model.cap_has_handler(sr, cid) {
                 emit_c_model.push_owned(inout em.out, String.fmt("    (void)_cap_{};\n", cid))
             }
         }
-
-        var body_code = String.with_capacity(512usize)
-        String.clear(inout em.fn_env_decls)
-        if sr.fns[fi].is_tailcall {
-            String.push_str(inout body_code, "stria_tco_entry:;\n")
-        }
-        emit_c_fn_requires(inout em, pool, sr, rm, sm, strings, fi, inout body_code, 1u32, inout diags)
-        let body = pool.extra[usize.from(sr.fns[fi].decl_node)]
-        em.cur_escape = escape.analyze_function(pool, sr, body, fi, true)
-        let returns_val = (ret_ty != types.TY_UNIT) and (ret_ty != types.TY_NEVER)
-        let tail = emit_block(inout em, pool, sr, rm, sm, strings, body, returns_val, inout body_code, 1u32, inout diags)
-        if err_ty != types.TY_ERROR {
-            if (emit_c_model.node_ty(sr, body) != types.TY_NEVER) and (!String.is_empty(tail)) {
-                let res_tmp = emit_c_model.fresh_tmp(inout em)
-                let rct = emit_c_model.result_c_type(ret_ty, err_ty)
-                emit_c_model.push_owned(inout body_code, String.fmt("    {} {} = {{0}};\n    {}.is_err = false;\n", String.as_str(rct), String.as_str(res_tmp), String.as_str(res_tmp)))
-                if returns_val {
-                    emit_c_model.push_owned(inout body_code, String.fmt("    {}.u.ok = {};\n", String.as_str(res_tmp), String.as_str(tail)))
-                    let ok_val = String.fmt("{}.u.ok", String.as_str(res_tmp))
-                    emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, c_block_tail_expr(pool, body), String.as_str(ok_val), true, inout body_code, 1u32, inout diags)
-                } else {
-                    emit_c_model.push_owned(inout body_code, String.fmt("    {}.u.ok = ((stria_unit){{0}});\n", String.as_str(res_tmp)))
-                    emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, ast.INVALID_NODE, "", false, inout body_code, 1u32, inout diags)
-                }
-                emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
-                emit_c_model.push_owned(inout body_code, String.fmt("    return {};\n", String.as_str(res_tmp)))
-            }
-        } else if returns_val {
-            if (emit_c_model.node_ty(sr, body) != types.TY_NEVER) and (!String.is_empty(tail)) {
-                let ret_tmp = emit_c_model.fresh_tmp(inout em)
-                let rct = emit_c_model.c_type(sr.types, strings, ret_ty)
-                emit_c_model.push_owned(inout body_code, String.fmt("    {} {} = {};\n", String.as_str(rct), String.as_str(ret_tmp), String.as_str(tail)))
-                emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, c_block_tail_expr(pool, body), String.as_str(ret_tmp), true, inout body_code, 1u32, inout diags)
-                emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
-                emit_c_model.push_owned(inout body_code, String.fmt("    return {};\n", String.as_str(ret_tmp)))
-            }
-        } else if (emit_c_model.node_ty(sr, body) != types.TY_NEVER) and (!String.is_empty(tail)) {
-            emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, ast.INVALID_NODE, "", false, inout body_code, 1u32, inout diags)
-            emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
-        }
-        let fn_env_copy = String.from_str(String.as_str(em.fn_env_decls))
-        String.push_str(inout em.out, String.as_str(fn_env_copy))
-        String.push_str(inout em.out, String.as_str(body_code))
-        em.cur_escape = escape.empty_result()
-        em.cur_fn_idx = usize.from(sema.INVALID_INDEX)
-        native_bce.bce_clear(inout em.bce)
-        emit_c_model.pop_scope(inout em)
-        em.in_kernel = false
-        String.push_str(inout em.out, "}\n\n")
-        if is_exact_kernel {
-            String.push_str(inout em.out, "#if defined(__clang__)\n#pragma STDC FP_CONTRACT DEFAULT\n#elif defined(__GNUC__)\n#pragma GCC pop_options\n#endif\n\n")
+        String.push_str(inout em.out, "    stria_trap(\"unreachable test lambda\");\n}\n\n")
+        return
+    }
+    emit_c_model.push_owned(inout em.out, String.fmt("    stria_env_{}* _env = (stria_env_{}*)_raw_env;\n    (void)_env;\n", lam_id, lam_id))
+    if emit_c_model.lambda_has_drop_move(em, sr, li) {
+        String.push_str(inout em.out, "    _env->_consumed = true;\n")
+    }
+    emit_c_model.push_scope(inout em)
+    for ci in 0usize..cap_n {
+        if em.lam_captures[li].modes[ci] != captures.CAP_MODE_MOVE { continue }
+        let lid = em.lam_captures[li].local_ids[ci]
+        let cty = sema.local_at(sr, usize.from(lid)).ty
+        let cct = emit_c_model.c_type(sr.types, strings, cty)
+        let lnm = emit_c_model.local_c_name(sr, strings, lid)
+        emit_c_model.push_owned(inout em.out, String.fmt("    {} {} = _env->c_{};\n    (void){};\n", String.as_str(cct), String.as_str(lnm), lid, String.as_str(lnm)))
+        if types.needs_drop(sr.types, cty) {
+            emit_c_model.push_owned(inout em.out, String.fmt("    memset(&_env->c_{}, 0, sizeof(_env->c_{}));\n", lid, lid))
+            emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_local(lid, cty))
         }
     }
+    for pi in 0usize..Vec.len(sr.lambdas[li].params) {
+        let p = sr.lambdas[li].params[pi]
+        let pnm = emit_c_model.param_c_name(sr, strings, p.local_id, pi)
+        emit_c_model.push_owned(inout em.out, String.fmt("    (void){};\n", String.as_str(pnm)))
+        let caller_keeps_lin = ((p.mode == types.PARAM_IN) or (p.mode == types.PARAM_IN_BORROW)) and types.is_linear(sr.types, p.ty)
+        if (!emit_c_model.pass_param_by_ptr(sr.types, p.ty, p.mode)) and (!caller_keeps_lin) and types.needs_drop(sr.types, p.ty) and (p.local_id != 0u32) {
+            emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_local(p.local_id, p.ty))
+        }
+    }
+    for ci in 0usize..Vec.len(sr.lambdas[li].needs_caps) {
+        let cid = sr.lambdas[li].needs_caps[ci]
+        if emit_c_model.cap_has_handler(sr, cid) {
+            emit_c_model.push_owned(inout em.out, String.fmt("    (void)_cap_{};\n", cid))
+        }
+    }
+
+    var body_code = String.with_capacity(256usize)
+    String.clear(inout em.fn_env_decls)
+    let body = pool.extra[usize.from(sr.lambdas[li].expr_node)]
+    em.cur_escape = escape.analyze_function(pool, sr, body, 0usize, false)
+    let returns_val = (ret_ty != types.TY_UNIT) and (ret_ty != types.TY_NEVER)
+    let tail = if pool.kinds[usize.from(body)] == ast.NODE_BLOCK {
+        emit_block(inout em, pool, sr, rm, sm, strings, body, returns_val, inout body_code, 1u32, inout diags)
+    } else {
+        emit_move_or_expr(inout em, pool, sr, rm, sm, strings, body, inout body_code, 1u32, inout diags)
+    }
+    if err_ty != types.TY_ERROR {
+        if emit_c_model.node_ty(sr, body) != types.TY_NEVER {
+            let res_tmp = emit_c_model.fresh_tmp(inout em)
+            let rct = emit_c_model.result_c_type(ret_ty, err_ty)
+            emit_c_model.push_owned(inout body_code, String.fmt("    {} {} = {{0}};\n    {}.is_err = false;\n", String.as_str(rct), String.as_str(res_tmp), String.as_str(res_tmp)))
+            if returns_val {
+                emit_c_model.push_owned(inout body_code, String.fmt("    {}.u.ok = {};\n", String.as_str(res_tmp), String.as_str(tail)))
+            } else {
+                emit_c_model.push_owned(inout body_code, String.fmt("    {}.u.ok = ((stria_unit){{0}});\n", String.as_str(res_tmp)))
+            }
+            emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
+            emit_c_model.push_owned(inout body_code, String.fmt("    return {};\n", String.as_str(res_tmp)))
+        }
+    } else if returns_val {
+        if emit_c_model.node_ty(sr, body) != types.TY_NEVER {
+            let ret_tmp = emit_c_model.fresh_tmp(inout em)
+            let rct = emit_c_model.c_type(sr.types, strings, ret_ty)
+            emit_c_model.push_owned(inout body_code, String.fmt("    {} {} = {};\n", String.as_str(rct), String.as_str(ret_tmp), String.as_str(tail)))
+            emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
+            emit_c_model.push_owned(inout body_code, String.fmt("    return {};\n", String.as_str(ret_tmp)))
+        }
+    } else if emit_c_model.node_ty(sr, body) != types.TY_NEVER {
+        if pool.kinds[usize.from(body)] != ast.NODE_BLOCK {
+            emit_c_model.emit_discard_value(inout em, sr.types, strings, inout body_code, String.as_str(tail), emit_c_model.node_ty(sr, body), 1u32)
+        }
+        emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
+    }
+    let lam_env_copy = String.from_str(String.as_str(em.fn_env_decls))
+    String.push_str(inout em.out, String.as_str(lam_env_copy))
+    String.push_str(inout em.out, String.as_str(body_code))
+    em.cur_escape = escape.empty_result()
+    emit_c_model.pop_scope(inout em)
+    Vec.clear(inout em.cur_lam_cap_locals)
+    Vec.clear(inout em.cur_lam_cap_modes)
+    String.push_str(inout em.out, "}\n\n")
 }
 
 fn emit_lambda_bodies(
@@ -7558,143 +7720,7 @@ fn emit_lambda_bodies(
     inout diags: diag.DiagBag,
 ) needs Alloc {
     for li in 0usize..Vec.len(sr.lambdas) {
-        let lam_id = sr.lambdas[li].id
-        let ret_ty = sr.lambdas[li].return_type
-        let err_ty = sr.lambdas[li].error_type
-        em.cur_return_type = ret_ty
-        em.cur_error_type = err_ty
-        em.cur_fn_name = String.from_str("<lambda>")
-        em.cur_fn_idx = usize.from(sema.INVALID_INDEX)
-        em.in_kernel = false
-        native_bce.bce_clear(inout em.bce)
-        Vec.clear(inout em.hoisted_containers)
-        Vec.clear(inout em.fast_proven_idx_nodes)
-        Vec.clear(inout em.scopes)
-        em.env_drop_floor = 0usize
-        Vec.clear(inout em.loops)
-        Vec.clear(inout em.cap_ids)
-        Vec.clear(inout em.cap_names)
-        Vec.clear(inout em.cur_lam_cap_locals)
-        Vec.clear(inout em.cur_lam_cap_modes)
-
-        let cap_n = Vec.len(em.lam_captures[li].local_ids)
-        for ci in 0usize..cap_n {
-            let cap_lid = em.lam_captures[li].local_ids[ci]
-            let cap_m = em.lam_captures[li].modes[ci]
-            Vec.push(inout em.cur_lam_cap_locals, cap_lid)
-            Vec.push(inout em.cur_lam_cap_modes, cap_m)
-        }
-        for ci in 0usize..Vec.len(em.lam_captures[li].captured_caps) {
-            let cid = em.lam_captures[li].captured_caps[ci]
-            if emit_c_model.cap_has_handler(sr, cid) {
-                let cv = String.fmt("_env->cap_{}", cid)
-                emit_c_model.set_cap_var(inout em, cid, String.as_str(cv))
-            }
-        }
-        for ci in 0usize..Vec.len(sr.lambdas[li].needs_caps) {
-            let cid = sr.lambdas[li].needs_caps[ci]
-            if emit_c_model.cap_has_handler(sr, cid) {
-                let cv = String.fmt("_cap_{}", cid)
-                emit_c_model.set_cap_var(inout em, cid, String.as_str(cv))
-            }
-        }
-
-        emit_c_types.emit_lambda_signature(sr, strings, li, inout em.out)
-        String.push_str(inout em.out, " {\n")
-        if sr.lambdas[li].in_test {
-            String.push_str(inout em.out, "    (void)_raw_env;\n")
-            for pi in 0usize..Vec.len(sr.lambdas[li].params) {
-                let p = sr.lambdas[li].params[pi]
-                let pnm = emit_c_model.param_c_name(sr, strings, p.local_id, pi)
-                emit_c_model.push_owned(inout em.out, String.fmt("    (void){};\n", String.as_str(pnm)))
-            }
-            for ci in 0usize..Vec.len(sr.lambdas[li].needs_caps) {
-                let cid = sr.lambdas[li].needs_caps[ci]
-                if emit_c_model.cap_has_handler(sr, cid) {
-                    emit_c_model.push_owned(inout em.out, String.fmt("    (void)_cap_{};\n", cid))
-                }
-            }
-            String.push_str(inout em.out, "    stria_trap(\"unreachable test lambda\");\n}\n\n")
-            continue
-        }
-        emit_c_model.push_owned(inout em.out, String.fmt("    stria_env_{}* _env = (stria_env_{}*)_raw_env;\n    (void)_env;\n", lam_id, lam_id))
-        if emit_c_model.lambda_has_drop_move(em, sr, li) {
-            String.push_str(inout em.out, "    _env->_consumed = true;\n")
-        }
-        emit_c_model.push_scope(inout em)
-        for ci in 0usize..cap_n {
-            if em.lam_captures[li].modes[ci] != captures.CAP_MODE_MOVE { continue }
-            let lid = em.lam_captures[li].local_ids[ci]
-            let cty = sema.local_at(sr, usize.from(lid)).ty
-            let cct = emit_c_model.c_type(sr.types, strings, cty)
-            let lnm = emit_c_model.local_c_name(sr, strings, lid)
-            emit_c_model.push_owned(inout em.out, String.fmt("    {} {} = _env->c_{};\n    (void){};\n", String.as_str(cct), String.as_str(lnm), lid, String.as_str(lnm)))
-            if types.needs_drop(sr.types, cty) {
-                emit_c_model.push_owned(inout em.out, String.fmt("    memset(&_env->c_{}, 0, sizeof(_env->c_{}));\n", lid, lid))
-                emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_local(lid, cty))
-            }
-        }
-        for pi in 0usize..Vec.len(sr.lambdas[li].params) {
-            let p = sr.lambdas[li].params[pi]
-            let pnm = emit_c_model.param_c_name(sr, strings, p.local_id, pi)
-            emit_c_model.push_owned(inout em.out, String.fmt("    (void){};\n", String.as_str(pnm)))
-            let caller_keeps_lin = ((p.mode == types.PARAM_IN) or (p.mode == types.PARAM_IN_BORROW)) and types.is_linear(sr.types, p.ty)
-            if (!emit_c_model.pass_param_by_ptr(sr.types, p.ty, p.mode)) and (!caller_keeps_lin) and types.needs_drop(sr.types, p.ty) and (p.local_id != 0u32) {
-                emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_local(p.local_id, p.ty))
-            }
-        }
-        for ci in 0usize..Vec.len(sr.lambdas[li].needs_caps) {
-            let cid = sr.lambdas[li].needs_caps[ci]
-            if emit_c_model.cap_has_handler(sr, cid) {
-                emit_c_model.push_owned(inout em.out, String.fmt("    (void)_cap_{};\n", cid))
-            }
-        }
-
-        var body_code = String.with_capacity(256usize)
-        String.clear(inout em.fn_env_decls)
-        let body = pool.extra[usize.from(sr.lambdas[li].expr_node)]
-        em.cur_escape = escape.analyze_function(pool, sr, body, 0usize, false)
-        let returns_val = (ret_ty != types.TY_UNIT) and (ret_ty != types.TY_NEVER)
-        let tail = if pool.kinds[usize.from(body)] == ast.NODE_BLOCK {
-            emit_block(inout em, pool, sr, rm, sm, strings, body, returns_val, inout body_code, 1u32, inout diags)
-        } else {
-            emit_move_or_expr(inout em, pool, sr, rm, sm, strings, body, inout body_code, 1u32, inout diags)
-        }
-        if err_ty != types.TY_ERROR {
-            if emit_c_model.node_ty(sr, body) != types.TY_NEVER {
-                let res_tmp = emit_c_model.fresh_tmp(inout em)
-                let rct = emit_c_model.result_c_type(ret_ty, err_ty)
-                emit_c_model.push_owned(inout body_code, String.fmt("    {} {} = {{0}};\n    {}.is_err = false;\n", String.as_str(rct), String.as_str(res_tmp), String.as_str(res_tmp)))
-                if returns_val {
-                    emit_c_model.push_owned(inout body_code, String.fmt("    {}.u.ok = {};\n", String.as_str(res_tmp), String.as_str(tail)))
-                } else {
-                    emit_c_model.push_owned(inout body_code, String.fmt("    {}.u.ok = ((stria_unit){{0}});\n", String.as_str(res_tmp)))
-                }
-                emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
-                emit_c_model.push_owned(inout body_code, String.fmt("    return {};\n", String.as_str(res_tmp)))
-            }
-        } else if returns_val {
-            if emit_c_model.node_ty(sr, body) != types.TY_NEVER {
-                let ret_tmp = emit_c_model.fresh_tmp(inout em)
-                let rct = emit_c_model.c_type(sr.types, strings, ret_ty)
-                emit_c_model.push_owned(inout body_code, String.fmt("    {} {} = {};\n", String.as_str(rct), String.as_str(ret_tmp), String.as_str(tail)))
-                emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
-                emit_c_model.push_owned(inout body_code, String.fmt("    return {};\n", String.as_str(ret_tmp)))
-            }
-        } else if emit_c_model.node_ty(sr, body) != types.TY_NEVER {
-            if pool.kinds[usize.from(body)] != ast.NODE_BLOCK {
-                emit_c_model.emit_discard_value(inout em, sr.types, strings, inout body_code, String.as_str(tail), emit_c_model.node_ty(sr, body), 1u32)
-            }
-            emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
-        }
-        let lam_env_copy = String.from_str(String.as_str(em.fn_env_decls))
-        String.push_str(inout em.out, String.as_str(lam_env_copy))
-        String.push_str(inout em.out, String.as_str(body_code))
-        em.cur_escape = escape.empty_result()
-        emit_c_model.pop_scope(inout em)
-        Vec.clear(inout em.cur_lam_cap_locals)
-        Vec.clear(inout em.cur_lam_cap_modes)
-        String.push_str(inout em.out, "}\n\n")
+        emit_lambda_body_one(inout em, pool, sr, rm, sm, strings, li, inout diags)
     }
 }
 
@@ -7709,6 +7735,426 @@ pub fn emit_program_c_header(
     export_prefix: Str,
 ) -> String needs Alloc {
     emit_c_header.emit_program_c_header(strings, sr, export_prefix)
+}
+
+pub struct SplitCModuleUnit {
+    module_id: u32,
+    is_shared: bool,
+    unit_name: String,
+    c_source: String,
+}
+
+pub struct SplitCProgram {
+    decls_header: String,
+    units: Vec[SplitCModuleUnit],
+}
+
+fn is_c_ident_char(c: u8) -> bool {
+    ((c >= 'a') and (c <= 'z')) or ((c >= 'A') and (c <= 'Z')) or ((c >= '0') and (c <= '9')) or (c == '_')
+}
+
+fn is_c_digit(c: u8) -> bool {
+    (c >= '0') and (c <= '9')
+}
+
+fn is_c_ident_start(c: u8) -> bool {
+    ((c >= 'a') and (c <= 'z')) or ((c >= 'A') and (c <= 'Z')) or (c == '_')
+}
+
+fn lookup_or_assign_local_ord(inout ids: Vec[u64], id_val: u64) -> u64 needs Alloc {
+    for i in 0usize..Vec.len(ids) {
+        if ids[i] == id_val {
+            return u64.from(i) + 1u64
+        }
+    }
+    Vec.push(inout ids, id_val)
+    u64.from(Vec.len(ids))
+}
+
+// Normalizes global l_<id>_<name> local identifiers to per-function ordinals outside C literals.
+fn normalize_split_fn_locals(src: Str) -> String needs Alloc {
+    let n = Slice.len(src)
+    var out = String.with_capacity(n + 16usize)
+    var seen_ids = Vec.[u64].new()
+    var i: usize = 0usize
+    loop {
+        if i >= n { break }
+        let c = src[i]
+        if (c == '"') or (c == '\'') {
+            let quote = c
+            let start = i
+            i = i + 1usize
+            loop {
+                if i >= n { break }
+                if src[i] == '\\' {
+                    i = i + 2usize
+                    continue
+                }
+                let cur = src[i]
+                i = i + 1usize
+                if cur == quote { break }
+            }
+            let end = if i <= n { i } else { n }
+            String.push_str(inout out, Slice.sub(src, start, end))
+            continue
+        }
+        if (c == '/') and ((i + 1usize) < n) and (src[i + 1usize] == '/') {
+            let start = i
+            i = i + 2usize
+            loop {
+                if (i >= n) or (src[i] == '\n') { break }
+                i = i + 1usize
+            }
+            String.push_str(inout out, Slice.sub(src, start, i))
+            continue
+        }
+        if (c == '/') and ((i + 1usize) < n) and (src[i + 1usize] == '*') {
+            let start = i
+            i = i + 2usize
+            loop {
+                if i >= n { break }
+                if (src[i] == '*') and ((i + 1usize) < n) and (src[i + 1usize] == '/') {
+                    i = i + 2usize
+                    break
+                }
+                i = i + 1usize
+            }
+            String.push_str(inout out, Slice.sub(src, start, i))
+            continue
+        }
+        if is_c_ident_start(c) {
+            let prev_is_member = (i > 0usize) and ((src[i - 1usize] == '.') or (src[i - 1usize] == '>'))
+            let start = i
+            i = i + 1usize
+            loop {
+                if (i >= n) or (!is_c_ident_char(src[i])) { break }
+                i = i + 1usize
+            }
+            let tok = Slice.sub(src, start, i)
+            let tlen = Slice.len(tok)
+            if (!prev_is_member) and (tlen >= 4usize) and (tok[0usize] == 'l') and (tok[1usize] == '_') and is_c_digit(tok[2usize]) {
+                var j: usize = 2usize
+                var lid: u64 = 0u64
+                var overflow = false
+                loop {
+                    if (j >= tlen) or (!is_c_digit(tok[j])) { break }
+                    let d = u64.from(tok[j] - '0')
+                    if lid > ((18446744073709551615u64 - d) / 10u64) {
+                        overflow = true
+                        break
+                    }
+                    lid = (lid * 10u64) + d
+                    j = j + 1usize
+                }
+                if (!overflow) and (j < tlen) and (tok[j] == '_') and ((j + 1usize) < tlen) {
+                    let ord = lookup_or_assign_local_ord(inout seen_ids, lid)
+                    String.push_str(inout out, "l_")
+                    emit_c_model.append_u64_dec(inout out, ord)
+                    String.push_str(inout out, Slice.sub(tok, j, tlen))
+                    continue
+                }
+            }
+            String.push_str(inout out, tok)
+            continue
+        }
+        String.push_str(inout out, Slice.sub(src, i, i + 1usize))
+        i = i + 1usize
+    }
+    move out
+}
+
+fn replace_all_exact(src: Str, needle: Str, repl: Str) -> String needs Alloc {
+    let n = Slice.len(src)
+    let m = Slice.len(needle)
+    if (m == 0usize) or (m > n) {
+        return String.from_str(src)
+    }
+    var out = String.with_capacity(n + 64usize)
+    var i: usize = 0usize
+    loop {
+        if i >= n { break }
+        if ((i + m) <= n) and (Slice.sub(src, i, i + m) == needle) {
+            String.push_str(inout out, repl)
+            i = i + m
+        } else {
+            String.push_str(inout out, Slice.sub(src, i, i + 1usize))
+            i = i + 1usize
+        }
+    }
+    move out
+}
+
+fn normalize_split_header_lines(hdr: Str) -> String needs Alloc {
+    let n = Slice.len(hdr)
+    var out = String.with_capacity(n + 64usize)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n { break }
+        var nl = pos
+        loop {
+            if (nl >= n) or (hdr[nl] == '\n') { break }
+            nl = nl + 1usize
+        }
+        let line = Slice.sub(hdr, pos, nl)
+        let has_nl = nl < n
+        let is_ext_proto = tstr.starts_with(line, "extern ") and (Slice.len(line) >= 2usize) and
+            (line[Slice.len(line) - 1usize] == ';') and (line[Slice.len(line) - 2usize] == ')')
+        let is_lam_proto = tstr.starts_with(line, "STRIA_MAYBE_UNUSED static ") and tstr.contains(line, " stria_lam_") and
+            (Slice.len(line) >= 2usize) and (line[Slice.len(line) - 1usize] == ';') and (line[Slice.len(line) - 2usize] == ')')
+        if is_lam_proto {
+            let rest = Slice.sub(line, 26usize, Slice.len(line))
+            let ext_line = String.fmt("extern {}", rest)
+            let norm = normalize_split_fn_locals(String.as_str(ext_line))
+            String.push_str(inout out, String.as_str(norm))
+        } else if is_ext_proto {
+            let norm = normalize_split_fn_locals(line)
+            String.push_str(inout out, String.as_str(norm))
+        } else {
+            String.push_str(inout out, line)
+        }
+        if has_nl {
+            String.push_str(inout out, "\n")
+            pos = nl + 1usize
+        } else {
+            pos = n
+        }
+    }
+    move out
+}
+
+fn transform_split_header_globals(hdr: Str) -> String needs Alloc {
+    var s = normalize_split_header_lines(hdr)
+    s = replace_all_exact(
+        String.as_str(s),
+        "static _Thread_local const stria_loc* stria_tls_trace[STRIA_TRACE_MAX];\n",
+        "#ifdef STRIA_DEFINE_GLOBALS\n_Thread_local const stria_loc* stria_tls_trace[STRIA_TRACE_MAX];\n#else\nextern _Thread_local const stria_loc* stria_tls_trace[STRIA_TRACE_MAX];\n#endif\n",
+    )
+    s = replace_all_exact(
+        String.as_str(s),
+        "static _Thread_local size_t stria_tls_trace_len = 0;\n",
+        "#ifdef STRIA_DEFINE_GLOBALS\n_Thread_local size_t stria_tls_trace_len = 0;\n#else\nextern _Thread_local size_t stria_tls_trace_len;\n#endif\n",
+    )
+    s = replace_all_exact(
+        String.as_str(s),
+        "static _Thread_local uint64_t stria_default_rng_state = 0x9e3779b97f4a7c15ULL;\n",
+        "#ifdef STRIA_DEFINE_GLOBALS\n_Thread_local uint64_t stria_default_rng_state = 0x9e3779b97f4a7c15ULL;\n#else\nextern _Thread_local uint64_t stria_default_rng_state;\n#endif\n",
+    )
+    s = replace_all_exact(
+        String.as_str(s),
+        "STRIA_MAYBE_UNUSED static _Thread_local stria_alloc_hook stria_tls_alloc_hook = { NULL, NULL, NULL, NULL };\n",
+        "#ifdef STRIA_DEFINE_GLOBALS\n_Thread_local stria_alloc_hook stria_tls_alloc_hook = { NULL, NULL, NULL, NULL };\n#else\nextern _Thread_local stria_alloc_hook stria_tls_alloc_hook;\n#endif\n",
+    )
+    s = replace_all_exact(
+        String.as_str(s),
+        "STRIA_MAYBE_UNUSED static _Thread_local const stria_cancel_node* stria_tls_cancel = NULL;\n",
+        "#ifdef STRIA_DEFINE_GLOBALS\n_Thread_local const stria_cancel_node* stria_tls_cancel = NULL;\n#else\nextern _Thread_local const stria_cancel_node* stria_tls_cancel;\n#endif\n",
+    )
+    s = replace_all_exact(
+        String.as_str(s),
+        "static stria_tasks_pool_state stria_tasks_pool;\n",
+        "#ifdef STRIA_DEFINE_GLOBALS\nstria_tasks_pool_state stria_tasks_pool;\n#else\nextern stria_tasks_pool_state stria_tasks_pool;\n#endif\n",
+    )
+    s = replace_all_exact(
+        String.as_str(s),
+        "static pthread_once_t stria_tasks_pool_once = PTHREAD_ONCE_INIT;\n",
+        "#ifdef STRIA_DEFINE_GLOBALS\npthread_once_t stria_tasks_pool_once = PTHREAD_ONCE_INIT;\n#else\nextern pthread_once_t stria_tasks_pool_once;\n#endif\n",
+    )
+    s = replace_all_exact(
+        String.as_str(s),
+        "static _Thread_local int stria_tls_worker_id = -1;\n",
+        "#ifdef STRIA_DEFINE_GLOBALS\n_Thread_local int stria_tls_worker_id = -1;\n#else\nextern _Thread_local int stria_tls_worker_id;\n#endif\n",
+    )
+    s = replace_all_exact(
+        String.as_str(s),
+        "static _Thread_local size_t stria_tls_steal_cursor = 0u;\n",
+        "#ifdef STRIA_DEFINE_GLOBALS\n_Thread_local size_t stria_tls_steal_cursor = 0u;\n#else\nextern _Thread_local size_t stria_tls_steal_cursor;\n#endif\n",
+    )
+    s = replace_all_exact(
+        String.as_str(s),
+        "static volatile sig_atomic_t stria_sig_flags[64];\n",
+        "#ifdef STRIA_DEFINE_GLOBALS\nvolatile sig_atomic_t stria_sig_flags[64];\n#else\nextern volatile sig_atomic_t stria_sig_flags[64];\n#endif\n",
+    )
+    s = replace_all_exact(
+        String.as_str(s),
+        "static uint32_t stria_sig_active[64];\n",
+        "#ifdef STRIA_DEFINE_GLOBALS\nuint32_t stria_sig_active[64];\n#else\nextern uint32_t stria_sig_active[64];\n#endif\n",
+    )
+    s = replace_all_exact(
+        String.as_str(s),
+        "static jmp_buf stria_test_jmp;\n",
+        "#ifdef STRIA_DEFINE_GLOBALS\njmp_buf stria_test_jmp;\n#else\nextern jmp_buf stria_test_jmp;\n#endif\n",
+    )
+    s = replace_all_exact(
+        String.as_str(s),
+        "static _Thread_local int stria_test_active = 0;\n",
+        "#ifdef STRIA_DEFINE_GLOBALS\n_Thread_local int stria_test_active = 0;\n#else\nextern _Thread_local int stria_test_active;\n#endif\n",
+    )
+    s = replace_all_exact(
+        String.as_str(s),
+        "static const char* stria_test_err = NULL;\n",
+        "#ifdef STRIA_DEFINE_GLOBALS\nconst char* stria_test_err = NULL;\n#else\nextern const char* stria_test_err;\n#endif\n",
+    )
+    String.fmt("#ifndef STRIA_DECLS_H\n#define STRIA_DECLS_H\n\n{}\n#endif /* STRIA_DECLS_H */\n", String.as_str(s))
+}
+
+fn strip_static_on_lambda_def(src: Str) -> String needs Alloc {
+    if tstr.starts_with(src, "STRIA_MAYBE_UNUSED static ") and tstr.contains(src, " stria_lam_") {
+        return String.from_str(Slice.sub(src, 26usize, Slice.len(src)))
+    }
+    String.from_str(src)
+}
+
+pub fn emit_program_c11_split(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
+    inout diags: diag.DiagBag,
+) -> SplitCProgram needs Alloc {
+    var em = emit_c_model.new_emitter()
+    emit_c_model.analyze_program_metadata(inout em, pool, sr)
+    emit_c_runtime.emit_prelude(inout em, sr)
+    emit_c_types.emit_type_defs(inout em, sr, strings)
+    emit_c_types.emit_drop_helpers(inout em, sr, strings)
+    emit_c_types.emit_arc_helpers(inout em, sr, strings)
+    emit_c_types.emit_table_helpers(inout em, sr, strings)
+    emit_c_types.emit_container_helpers(inout em, sr, strings)
+    emit_c_model.emit_consts(inout em, pool, sr, strings)
+    emit_c_types.emit_kernel_spirv_data(inout em, pool, sr, rm, strings, inout diags)
+    emit_c_types.emit_fn_prototypes(inout em, pool, sr, strings)
+    emit_c_types.emit_concurrency_helpers(inout em, sr, strings)
+    emit_c_types.emit_with_alloc_trampolines(inout em, sr, strings)
+
+    let decls_header = transform_split_header_globals(String.as_str(em.out))
+    var units = Vec.[SplitCModuleUnit].new()
+
+    // Collect distinct module IDs in sorted order for non-generic functions.
+    var mod_ids = Vec.[u32].new()
+    var shared_fns = Vec.[usize].new()
+    for fi in 0usize..Vec.len(sr.fns) {
+        if !sr.fns[fi].has_body { continue }
+        if sr.fns[fi].is_kernel and (usize.from(sr.fns[fi].kernel_idx) < Vec.len(sr.kernels)) and
+            (sr.kernels[usize.from(sr.fns[fi].kernel_idx)].stage != sema.SHADER_STAGE_COMPUTE) {
+            continue
+        }
+        if sr.fns[fi].is_generic_inst or sr.fns[fi].is_overlay_wrapper {
+            Vec.push(inout shared_fns, fi)
+            continue
+        }
+        let mid = sr.fns[fi].module_id
+        var found = false
+        for mi in 0usize..Vec.len(mod_ids) {
+            if mod_ids[mi] == mid {
+                found = true
+                break
+            }
+        }
+        if !found {
+            Vec.push(inout mod_ids, mid)
+        }
+    }
+    // Sort mod_ids ascending for deterministic unit order.
+    let mn = Vec.len(mod_ids)
+    for i in 0usize..mn {
+        var j = i + 1usize
+        loop {
+            if j >= mn { break }
+            if mod_ids[j] < mod_ids[i] {
+                let tmp = mod_ids[i]
+                mod_ids[i] = mod_ids[j]
+                mod_ids[j] = tmp
+            }
+            j = j + 1usize
+        }
+    }
+
+    for mi in 0usize..mn {
+        let mid = mod_ids[mi]
+        var bodies = String.with_capacity(2048usize)
+        String.clear(inout em.par_for_protos)
+        String.clear(inout em.par_for_defs)
+        em.indfor_next_id = 0u32
+        for fi in 0usize..Vec.len(sr.fns) {
+            if (!sr.fns[fi].has_body) or sr.fns[fi].is_generic_inst or sr.fns[fi].is_overlay_wrapper {
+                continue
+            }
+            if sr.fns[fi].is_kernel and (usize.from(sr.fns[fi].kernel_idx) < Vec.len(sr.kernels)) and
+                (sr.kernels[usize.from(sr.fns[fi].kernel_idx)].stage != sema.SHADER_STAGE_COMPUTE) {
+                continue
+            }
+            if sr.fns[fi].module_id != mid {
+                continue
+            }
+            String.clear(inout em.out)
+            em.tmp_counter = 0u32
+            em.label_counter = 0u32
+            emit_fn_body_one(inout em, pool, sr, rm, sm, strings, fi, inout diags)
+            let norm = normalize_split_fn_locals(String.as_str(em.out))
+            String.push_str(inout bodies, String.as_str(norm))
+        }
+        let norm_par_defs = normalize_split_fn_locals(String.as_str(em.par_for_defs))
+        var unit_src = String.with_capacity(String.len(bodies) + 256usize)
+        String.push_str(inout unit_src, "#include \"stria_decls.h\"\n\n")
+        String.push_str(inout unit_src, String.as_str(em.par_for_protos))
+        String.push_str(inout unit_src, String.as_str(bodies))
+        String.push_str(inout unit_src, String.as_str(norm_par_defs))
+        Vec.push(
+            inout units,
+            SplitCModuleUnit.{
+                module_id: mid,
+                is_shared: false,
+                unit_name: String.fmt("mod_{}", mid),
+                c_source: move unit_src,
+            },
+        )
+    }
+
+    var shared_bodies = String.with_capacity(2048usize)
+    String.clear(inout em.par_for_protos)
+    String.clear(inout em.par_for_defs)
+    em.indfor_next_id = 0u32
+    for si in 0usize..Vec.len(shared_fns) {
+        String.clear(inout em.out)
+        em.tmp_counter = 0u32
+        em.label_counter = 0u32
+        emit_fn_body_one(inout em, pool, sr, rm, sm, strings, shared_fns[si], inout diags)
+        let norm = normalize_split_fn_locals(String.as_str(em.out))
+        String.push_str(inout shared_bodies, String.as_str(norm))
+    }
+    for li in 0usize..Vec.len(sr.lambdas) {
+        String.clear(inout em.out)
+        em.tmp_counter = 0u32
+        em.label_counter = 0u32
+        emit_lambda_body_one(inout em, pool, sr, rm, sm, strings, li, inout diags)
+        let non_static = strip_static_on_lambda_def(String.as_str(em.out))
+        let norm = normalize_split_fn_locals(String.as_str(non_static))
+        String.push_str(inout shared_bodies, String.as_str(norm))
+    }
+    String.clear(inout em.out)
+    emit_c_types.emit_main_wrapper(inout em, sr, strings)
+    String.push_str(inout shared_bodies, String.as_str(em.out))
+
+    let norm_shared_par_defs = normalize_split_fn_locals(String.as_str(em.par_for_defs))
+    var shared_src = String.with_capacity(String.len(shared_bodies) + 256usize)
+    String.push_str(inout shared_src, "#define STRIA_DEFINE_GLOBALS 1\n#include \"stria_decls.h\"\n\n")
+    String.push_str(inout shared_src, String.as_str(em.par_for_protos))
+    String.push_str(inout shared_src, String.as_str(shared_bodies))
+    String.push_str(inout shared_src, String.as_str(norm_shared_par_defs))
+    Vec.push(
+        inout units,
+        SplitCModuleUnit.{
+            module_id: 0u32,
+            is_shared: true,
+            unit_name: String.from_str("mod_shared"),
+            c_source: move shared_src,
+        },
+    )
+
+    SplitCProgram.{
+        decls_header: move decls_header,
+        units: move units,
+    }
 }
 
 pub fn emit_program_c11(

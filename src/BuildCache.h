@@ -63,6 +63,9 @@ bool programHasExternalFfi(const Program& program, const AstPool& ast, const Str
 // Compute the lowercase SHA-256 hex digest of a regular file, or nullopt on error.
 std::optional<std::string> sha256RegularFileHex(const std::filesystem::path& path);
 
+// Compute the lowercase SHA-256 hex digest of an internal cache file without following symlinks.
+std::optional<std::string> sha256RegularFileHexNoFollow(const std::filesystem::path& path);
+
 // Compute the lowercase SHA-256 hex digest of a regular embedded asset file (bounded to 64 MiB, no symlink follow).
 std::optional<std::string> sha256EmbedFileHex(const std::filesystem::path& path);
 
@@ -76,6 +79,27 @@ std::optional<std::string> runningCompilerFingerprint(const std::filesystem::pat
 // When includeSymlinkPaths is true, also includes the lexical in-package path when it resolves through a symlink.
 bool collectEmbedAssetPaths(const Program& program, const AstPool& ast, const StringPool& strings, bool stopOnInvalid,
                             std::vector<std::string>& outPaths, bool includeSymlinkPaths = false);
+
+// Collect canonical paths of embedded assets referenced in active declarations of one module.
+bool collectModuleEmbedAssetPaths(const Program& program, size_t moduleIndex, const AstPool& ast,
+                                  const StringPool& strings, bool stopOnInvalid, std::vector<std::string>& outPaths);
+
+// Resolve a C compiler binary and return its memoized SHA-256 fingerprint, or nullopt on failure.
+std::optional<std::string> resolveAndHashCompilerBinary(std::string_view ccArg,
+                                                        const std::filesystem::path& cacheDir = {});
+
+// Read a regular file bounded by maxBytes into outBytes.
+bool readBoundedRegularFile(const std::filesystem::path& path, std::string& outBytes, uintmax_t maxBytes);
+
+// Read an internal cache file bounded by maxBytes without following symlinks.
+bool readBoundedRegularFileNoFollow(const std::filesystem::path& path, std::string& outBytes, uintmax_t maxBytes);
+
+// Write text to dstPath atomically through a temporary sibling file.
+bool writeTextFileAtomic(const std::filesystem::path& dstPath, std::string_view content);
+
+// Copy srcPath to dstPath atomically through a temporary sibling file.
+bool copyFileAtomic(const std::filesystem::path& srcPath, const std::filesystem::path& dstPath,
+                    bool executable = false);
 
 // Compute the content-hashed build cache key for a loaded program and request.
 // Returns nullopt when the caller must bypass the cache.
@@ -98,7 +122,7 @@ std::filesystem::path checkStampPath(const std::filesystem::path& cacheDir, cons
 // Verify a build cache stamp against expectedInputHash and the on-disk output artifact.
 bool verifyBuildCacheHit(const std::filesystem::path& stampPath, std::string_view expectedInputHash,
                          const std::filesystem::path& outputPath, bool requireExecutable,
-                         const std::filesystem::path& headerPath = {});
+                         const std::filesystem::path& headerPath = {}, bool noFollowOutput = false);
 
 // Write a build cache stamp atomically. Ignores I/O errors and returns false on failure.
 bool storeBuildCacheStamp(const std::filesystem::path& stampPath, std::string_view inputHash,

@@ -14,9 +14,11 @@
 #include "Lockfile.h"
 #include "LspServer.h"
 #include "McpServer.h"
+#include "ModuleCache.h"
 #include "ModuleGraph.h"
 #include "Parser.h"
 #include "Query.h"
+#include "Rvsdg.h"
 #include "Sema.h"
 #include "Source.h"
 
@@ -282,24 +284,6 @@ bool parseU32Strict(std::string_view text, uint32_t& out)
     }
     out = static_cast<uint32_t>(v);
     return true;
-}
-
-std::string compilerBuildStamp()
-{
-    std::string stamp = std::string(STRIA_VERSION) + "|" + __DATE__ + "|" + __TIME__;
-    std::error_code ec;
-    const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
-    if (!ec && !exe.empty()) {
-        const auto sz = std::filesystem::file_size(exe, ec);
-        if (!ec) {
-            stamp += "|" + std::to_string(sz);
-        }
-        const auto mtime = std::filesystem::last_write_time(exe, ec);
-        if (!ec) {
-            stamp += "|" + std::to_string(mtime.time_since_epoch().count());
-        }
-    }
-    return stamp;
 }
 
 bool isValidNewPackageName(std::string_view name)
@@ -755,182 +739,21 @@ bool readReplayRecordFile(const std::filesystem::path& filePath, ReplayRecord& o
     return true;
 }
 
-void mixHashField(uint64_t& state, std::string_view field)
-{
-    const std::string lenPrefix = std::to_string(field.size());
-    Stria::mixFnv1a64(state, lenPrefix);
-    Stria::mixFnv1a64(state, std::string_view("\0", 1U));
-    Stria::mixFnv1a64(state, field);
-    Stria::mixFnv1a64(state, std::string_view("\0", 1U));
-}
-
-struct IncrementalCheckState
-{
-    std::string combinedHash;
-    std::string buildStamp;
-    std::unordered_map<std::string, std::string> moduleHashes;
-    bool hasExternalHeaders = false;
-};
-
-IncrementalCheckState computeIncrementalCheckState(const Stria::Program& program, const Stria::AstPool& ast,
-                                                   const Stria::StringPool& strings,
-                                                   const Stria::SourceManager& sources, std::string_view buildStamp)
-{
-    IncrementalCheckState st;
-    st.buildStamp = std::string(buildStamp);
-
-    uint64_t manifestHash = Stria::hashFnv1a64("manifest:");
-    if (program.manifest) {
-        if (!program.manifest->cHeaders.empty() || !program.manifest->cppHeaders.empty()) {
-            st.hasExternalHeaders = true;
-        }
-        std::string mfText;
-        std::string err;
-        if (!program.manifest->manifestPath.empty() && readFileText(program.manifest->manifestPath, mfText, err)) {
-            mixHashField(manifestHash, program.manifest->manifestPath.string());
-            mixHashField(manifestHash, mfText);
-        }
-    }
-
-    uint64_t embedHash = Stria::hashFnv1a64("embeds:");
-    std::vector<std::string> embedPaths;
-    if (!Stria::collectEmbedAssetPaths(program, ast, strings, /*stopOnInvalid=*/true, embedPaths)) {
-        st.hasExternalHeaders = true;
-    } else {
-        for (const auto& ep : embedPaths) {
-            const auto eh = Stria::sha256EmbedFileHex(ep);
-            if (!eh) {
-                st.hasExternalHeaders = true;
-                break;
-            }
-            mixHashField(embedHash, ep);
-            mixHashField(embedHash, *eh);
-        }
-    }
-
-    std::vector<uint64_t> transHashes(program.modules.size(), 0ULL);
-    uint64_t combined = Stria::hashFnv1a64("stria-check-v2");
-    mixHashField(combined, buildStamp);
-    mixHashField(combined, Stria::formatHexU64(manifestHash));
-    mixHashField(combined, Stria::formatHexU64(embedHash));
-    mixHashField(combined, std::to_string(program.entryModuleId));
-
-    for (size_t i = 0; i < program.modules.size(); ++i) {
-        const auto& lm = program.modules[i];
-        if (!lm.cHeaders.empty() || !lm.cppHeaders.empty()) {
-            st.hasExternalHeaders = true;
-        }
-        if (lm.fileRoot != Stria::kInvalidNode && lm.fileRoot < ast.kinds.size()) {
-            const uint32_t start = ast.a[lm.fileRoot];
-            const uint32_t count = ast.b[lm.fileRoot];
-            for (uint32_t di = 0; di < count; ++di) {
-                const uint64_t idx = static_cast<uint64_t>(start) + static_cast<uint64_t>(di);
-                if (idx >= ast.listPool.size()) {
-                    break;
-                }
-                const Stria::NodeId decl = ast.listPool[static_cast<size_t>(idx)];
-                if (decl < ast.kinds.size()
-                    && (ast.kinds[decl] == Stria::NodeKind::CImportDecl
-                        || ast.kinds[decl] == Stria::NodeKind::CppImportDecl)
-                    && Stria::evalDeclTargetAttrs(ast, strings, decl, program.target, nullptr)) {
-                    st.hasExternalHeaders = true;
-                }
-            }
-        }
-
-        uint64_t mh = Stria::hashFnv1a64("mod:");
-        mixHashField(mh, buildStamp);
-        mixHashField(mh, Stria::formatHexU64(manifestHash));
-        mixHashField(mh, Stria::formatHexU64(embedHash));
-        mixHashField(mh, lm.pathStr);
-        mixHashField(mh, lm.packageLocalPath);
-        mixHashField(mh, lm.filePath.string());
-        mixHashField(mh, lm.depAlias);
-        const std::string flagsStr = std::string(lm.isStd ? "1" : "0") + (lm.fromPathDep ? "1" : "0")
-            + (lm.packageFfiAllowed ? "1" : "0") + (lm.depFfiAllowed ? "1" : "0") + (lm.depHasFfiManifest ? "1" : "0");
-        mixHashField(mh, flagsStr);
-        if (!lm.packageRoot.empty()) {
-            const auto depManifestPath = lm.packageRoot / "stria.toml";
-            std::string depMfText;
-            std::string depMfErr;
-            if (readFileText(depManifestPath, depMfText, depMfErr)) {
-                mixHashField(mh, depManifestPath.string());
-                mixHashField(mh, depMfText);
-            }
-        }
-        if (lm.fileId != Stria::kInvalidFile) {
-            mixHashField(mh, sources.file(lm.fileId).content);
-        }
-        for (const auto& imp : lm.imports) {
-            if (imp.targetModuleId < i) {
-                mixHashField(mh, Stria::formatHexU64(transHashes[imp.targetModuleId]));
-            }
-        }
-        transHashes[i] = mh;
-        const std::string hex = Stria::formatHexU64(mh);
-        const std::string modKey = lm.pathStr.empty() ? lm.filePath.string() : lm.pathStr;
-        st.moduleHashes[modKey] = hex;
-        mixHashField(combined, modKey);
-        mixHashField(combined, hex);
-    }
-
-    st.combinedHash = Stria::formatHexU64(combined);
-    return st;
-}
-
-bool readIncrementalCheckCache(const std::filesystem::path& cacheFile, IncrementalCheckState& out)
-{
-    std::string text;
-    std::string err;
-    if (!readFileText(cacheFile, text, err)) {
-        return false;
-    }
-    std::istringstream iss(text);
-    std::string header;
-    if (!std::getline(iss, header) || header != "stria-check-cache-v1") {
-        return false;
-    }
-    if (!std::getline(iss, out.combinedHash) || !std::getline(iss, out.buildStamp)) {
-        return false;
-    }
-    out.moduleHashes.clear();
-    std::string line;
-    while (std::getline(iss, line)) {
-        const size_t tab = line.find('\t');
-        if (tab != std::string::npos) {
-            out.moduleHashes[line.substr(0, tab)] = line.substr(tab + 1U);
-        }
-    }
-    return true;
-}
-
-void writeIncrementalCheckCache(const std::filesystem::path& cacheFile, const IncrementalCheckState& st)
-{
-    std::ostringstream oss;
-    oss << "stria-check-cache-v1\n" << st.combinedHash << '\n' << st.buildStamp << '\n';
-    std::vector<std::pair<std::string, std::string>> sorted(st.moduleHashes.begin(), st.moduleHashes.end());
-    std::sort(sorted.begin(), sorted.end());
-    for (const auto& [k, v] : sorted) {
-        oss << k << '\t' << v << '\n';
-    }
-    std::string err;
-    (void)writeFileText(cacheFile, oss.str(), err);
-}
-
 void printUsage()
 {
     std::cout
         << "Usage:\n"
-        << "  stria check [--incremental] [--no-cache] [--offline] [--override <name>=<path>] [--cache-dir <dir>] "
-           "[--json] <file.stria | dir | stria.toml>...\n"
+        << "  stria check [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>] "
+           "[--cache-dir <dir>] [--json] <file.stria | dir | stria.toml>...\n"
         << "  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>] "
            "[--depfile <out.d>] [--symbols] [--offline] [--override <name>=<path>]\n"
         << "  stria build <file.stria | dir | stria.toml> [-o <output>] [--target <target>] [--emit-obj] "
            "[--emit <exe|staticlib|cdylib>] [--emit-header <out.h>] [--depfile <out.d>] [--cc <compiler>] "
-           "[--cache-dir <dir>] [--no-cache] [--keep-c] [--symbols] [--offline] [--override <name>=<path>]\n"
+           "[--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--keep-c] [--symbols] [--offline] "
+           "[--override <name>=<path>]\n"
         << "  stria build-native <file.stria | dir | stria.toml> -o <output> [--target <target>] [--emit-obj] "
            "[--link <lib>] [--rpath <dir>] [--dynamic-linker <path>] [--depfile <out.d>] [--cache-dir <dir>] "
-           "[--no-cache] [--offline] [--override <name>=<path>]\n"
+           "[--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n"
         << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>] [--cache-dir <dir>] [--no-cache] "
            "[--symbols] [--offline] [--override <name>=<path>] [-- <args>...]\n"
         << "  stria test <file.stria | dir | stria.toml> [--filter <substr|/regex/> | --filter-regex <regex>] [--list] "
@@ -1619,7 +1442,7 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
                        Stria::NativeTarget target, bool emitObj, const Stria::LoadOptions& loadOpts,
                        const std::filesystem::path& cacheDir, bool noCache, const std::string& depfilePath = {},
                        const std::vector<std::string>& extraLinkLibs = {}, const std::vector<std::string>& rpaths = {},
-                       const std::string& dynamicLinker = {})
+                       const std::string& dynamicLinker = {}, bool incremental = false, bool cacheStats = false)
 {
     Stria::SourceManager sources;
     Stria::StringPool strings;
@@ -1669,11 +1492,38 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
     cacheReq.depOverrides = loadOpts.depOverrides;
 
     const bool hasCustomLinkFlags = !extraLinkLibs.empty() || !rpaths.empty() || !dynamicLinker.empty();
-    const auto cacheKey =
-        Stria::computeBuildCacheKey(program, ast, sources, strings, cacheReq, noCache || hasCustomLinkFlags, cacheDir);
+    const bool effNoCache = noCache || hasCustomLinkFlags;
+    const auto cacheKey = Stria::computeBuildCacheKey(program, ast, sources, strings, cacheReq, effNoCache, cacheDir);
     const std::filesystem::path stampPath =
         cacheKey ? Stria::buildStampPath(cacheDir, binPath) : std::filesystem::path{};
-    if (cacheKey && diags.diagnostics().empty()
+
+    const bool wantInc = incremental || cacheStats;
+    std::optional<std::vector<Stria::ModuleFingerprint>> modFps;
+    std::vector<bool> modIrHit;
+    size_t cachedMods = 0;
+    if (wantInc) {
+        const std::string modeTag = "native:" + cacheReq.targetTriple + ":" + cacheReq.emitKind;
+        modFps = Stria::computeProgramModuleFingerprints(program, ast, sources, strings, modeTag, effNoCache, cacheDir);
+        if (modFps) {
+            modIrHit.assign(modFps->size(), false);
+            for (size_t i = 0; i < modFps->size(); ++i) {
+                if (Stria::verifyModuleIrHit(cacheDir, (*modFps)[i]).has_value()) {
+                    modIrHit[i] = true;
+                    ++cachedMods;
+                }
+            }
+        }
+    }
+
+    bool nobjCacheValid = true;
+    if (emitObj && wantInc && cacheKey) {
+        const auto nobjPath = Stria::nativeObjectCachePath(cacheDir, *cacheKey);
+        const auto nobjStamp = Stria::nativeObjectStampPath(cacheDir, *cacheKey);
+        nobjCacheValid = Stria::verifyCachedObjectHit(nobjPath, nobjStamp, *cacheKey);
+    }
+
+    const bool allModIrValid = !wantInc || (modFps.has_value() && cachedMods == modFps->size());
+    if (cacheKey && diags.diagnostics().empty() && (!wantInc || (allModIrValid && nobjCacheValid))
         && Stria::verifyBuildCacheHit(stampPath, *cacheKey, binPath, requireExec)) {
         if (!depfilePath.empty()) {
             const auto deps = collectDepfileInputs(program, ast, strings);
@@ -1684,7 +1534,26 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
             }
             refreshStaleOutputMtimes(deps, {binPath});
         }
+        if (wantInc) {
+            std::cout << "incremental build: " << program.modules.size() << " cached, 0 rebuilt\n";
+        }
         return 0;
+    }
+
+    if (emitObj && wantInc && cacheKey && diags.diagnostics().empty() && nobjCacheValid && allModIrValid) {
+        const auto nobjPath = Stria::nativeObjectCachePath(cacheDir, *cacheKey);
+        if (Stria::copyFileAtomic(nobjPath, binPath, /*executable=*/false)) {
+            if (!depfilePath.empty()) {
+                std::string depErr;
+                if (!writeDepfile(depfilePath, binPath, collectDepfileInputs(program, ast, strings), depErr)) {
+                    std::cerr << "stria " << cmdLabel << ": " << depErr << '\n';
+                    return 1;
+                }
+            }
+            (void)Stria::storeBuildCacheStamp(stampPath, *cacheKey, binPath);
+            std::cout << "incremental build: " << program.modules.size() << " cached, 0 rebuilt\n";
+            return 0;
+        }
     }
 
     const Stria::SemaResult sema = Stria::checkProgram(ast, program, strings, diags);
@@ -1727,8 +1596,127 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
     }
     if (cacheKey && diags.diagnostics().empty()) {
         (void)Stria::storeBuildCacheStamp(stampPath, *cacheKey, binPath);
+        if (emitObj && (incremental || cacheStats)) {
+            const auto nobjPath = Stria::nativeObjectCachePath(cacheDir, *cacheKey);
+            const auto nobjStamp = Stria::nativeObjectStampPath(cacheDir, *cacheKey);
+            (void)Stria::storeCachedObject(nobjPath, nobjStamp, *cacheKey, binPath);
+        }
+    }
+    if (modFps && diags.diagnostics().empty()) {
+        const Stria::RvsdgModule rvsdg = Stria::buildAndOptimizeRvsdg(ast, strings, sema);
+        for (size_t i = 0; i < modFps->size(); ++i) {
+            if (!modIrHit[i]) {
+                (void)Stria::storeModuleIr(cacheDir, Stria::buildModuleIrArtifact((*modFps)[i], sema, rvsdg));
+                (void)Stria::storeModuleSummary(cacheDir,
+                                                Stria::buildModuleSummaryArtifact((*modFps)[i], sema, &rvsdg));
+            }
+        }
+    }
+    if (incremental || cacheStats) {
+        const size_t totalMods = program.modules.size();
+        const size_t rebuiltMods = (totalMods >= cachedMods) ? (totalMods - cachedMods) : totalMods;
+        std::cout << "incremental build: " << cachedMods << " cached, " << rebuiltMods << " rebuilt\n";
     }
     return 0;
+}
+
+bool compileAndLinkSplitC11(const std::string& cc, const Stria::SplitCProgram& split,
+                            const std::filesystem::path& binPath, const std::filesystem::path& tmpDir,
+                            const std::filesystem::path& cacheDir, bool noCache, const NativeBuildInfo& info,
+                            bool debugSymbols, const char* optFlag, size_t& outCached, size_t& outRebuilt,
+                            std::string& errOut)
+{
+    outCached = 0;
+    outRebuilt = 0;
+    const bool needsPthread = info.usesConcurrency
+        || std::find(info.extraCflags.begin(), info.extraCflags.end(), "-pthread") != info.extraCflags.end();
+    const std::string declsHash = Stria::sha256Hex(split.declsHeader);
+    const auto compilerFp =
+        Stria::isBuildCacheDisabled(noCache) ? std::nullopt : Stria::runningCompilerFingerprint(cacheDir);
+    const auto ccFp = (compilerFp && !Stria::isBuildCacheDisabled(noCache))
+        ? Stria::resolveAndHashCompilerBinary(cc, cacheDir)
+        : std::nullopt;
+    const bool objCacheAllowed = !Stria::isBuildCacheDisabled(noCache) && compilerFp.has_value() && ccFp.has_value();
+
+    std::string optKey = std::string(optFlag) + (debugSymbols ? ":g" : ":nog") + (needsPthread ? ":pth" : ":nopth");
+    const std::filesystem::path headerPath = tmpDir / "stria_decls.h";
+    bool headerWritten = false;
+    std::vector<std::string> objFiles;
+    objFiles.reserve(split.units.size());
+
+    for (const auto& unit : split.units) {
+        std::string objKey;
+        std::filesystem::path cachedObj;
+        std::filesystem::path cachedStamp;
+        if (objCacheAllowed) {
+            const std::string unitHash = Stria::sha256Hex(unit.cSource);
+            objKey = Stria::computeCObjectCacheKey(*compilerFp, *ccFp, optKey, declsHash, unitHash);
+            cachedObj = Stria::cObjectCachePath(cacheDir, objKey);
+            cachedStamp = Stria::cObjectStampPath(cacheDir, objKey);
+            if (Stria::verifyCachedObjectHit(cachedObj, cachedStamp, objKey)) {
+                ++outCached;
+                objFiles.push_back(cachedObj.string());
+                continue;
+            }
+        }
+
+        if (!headerWritten) {
+            if (!writeFileText(headerPath, split.declsHeader, errOut)) {
+                return false;
+            }
+            headerWritten = true;
+        }
+        const std::filesystem::path unitCPath = tmpDir / (unit.unitName + ".c");
+        const std::filesystem::path unitObjPath = tmpDir / (unit.unitName + ".o");
+        if (!writeFileText(unitCPath, unit.cSource, errOut)) {
+            return false;
+        }
+
+        std::vector<std::string> ccArgs = {
+            cc, "-std=c11", optFlag, "-ffunction-sections", "-Wall", "-Wextra", "-Werror=implicit-function-declaration",
+        };
+        if (debugSymbols) {
+            ccArgs.emplace_back("-g");
+        }
+        if (needsPthread) {
+            ccArgs.emplace_back("-pthread");
+        }
+        ccArgs.emplace_back("-c");
+        ccArgs.push_back("-I" + tmpDir.string());
+        ccArgs.push_back(unitCPath.string());
+        ccArgs.emplace_back("-o");
+        ccArgs.push_back(unitObjPath.string());
+        if (spawnAndWait(ccArgs, errOut) != 0) {
+            return false;
+        }
+        if (objCacheAllowed) {
+            (void)Stria::storeCachedObject(cachedObj, cachedStamp, objKey, unitObjPath);
+        }
+        ++outRebuilt;
+        objFiles.push_back(unitObjPath.string());
+    }
+
+    std::vector<std::string> linkArgs = {cc};
+    if (debugSymbols) {
+        linkArgs.emplace_back("-g");
+    }
+    if (needsPthread) {
+        linkArgs.emplace_back("-pthread");
+    }
+    for (const auto& obj : objFiles) {
+        linkArgs.push_back(obj);
+    }
+    linkArgs.emplace_back("-o");
+    linkArgs.push_back(binPath.string());
+#if defined(__APPLE__)
+    linkArgs.emplace_back("-Wl,-dead_strip");
+#elif defined(_WIN32) && !defined(__MINGW32__)
+    linkArgs.emplace_back("-Wl,/OPT:REF");
+#else
+    linkArgs.emplace_back("-Wl,--gc-sections");
+#endif
+    linkArgs.emplace_back("-lm");
+    return spawnAndWait(linkArgs, errOut) == 0;
 }
 
 } // namespace
@@ -1753,6 +1741,7 @@ int main(int argc, char** argv)
     if (cmd == "check") {
         bool jsonMode = false;
         bool incremental = false;
+        bool cacheStats = false;
         bool noCache = false;
         Stria::LoadOptions loadOpts;
         std::string cacheDirArg;
@@ -1767,6 +1756,8 @@ int main(int argc, char** argv)
                 jsonMode = true;
             } else if (arg == "--incremental") {
                 incremental = true;
+            } else if (arg == "--cache-stats") {
+                cacheStats = true;
             } else if (arg == "--no-cache") {
                 noCache = true;
             } else if (arg == "--offline") {
@@ -1828,8 +1819,6 @@ int main(int argc, char** argv)
         const auto t0 = std::chrono::steady_clock::now();
         size_t totalCached = 0;
         size_t totalChecked = 0;
-        const std::string buildStamp =
-            incremental ? (compilerBuildStamp() + ":" + Stria::targetCacheKey(loadOpts.target)) : std::string{};
 
         if (!diags.hasErrors()) {
             // Expand virtual [workspace] inputs into their declared member directories.
@@ -1883,50 +1872,48 @@ int main(int argc, char** argv)
                         continue;
                     }
 
-                    if (incremental) {
-                        const IncrementalCheckState curState =
-                            computeIncrementalCheckState(program, ast, strings, sources, buildStamp);
-                        std::error_code canonEc;
-                        const auto canonInput = std::filesystem::weakly_canonical(std::filesystem::path(path), canonEc);
-                        const std::string inputKey = Stria::formatHexU64(
-                            Stria::hashFnv1a64((canonEc ? std::filesystem::path(path) : canonInput).string()));
-                        const auto cacheFile = cacheDir / "check" / (inputKey + ".cache");
-
-                        IncrementalCheckState prevState;
-                        const bool cacheAllowed = !Stria::isBuildCacheDisabled(noCache);
-                        const bool hasPrev = cacheAllowed && readIncrementalCheckCache(cacheFile, prevState);
-                        const bool fullHit = hasPrev && !curState.hasExternalHeaders
-                            && prevState.buildStamp == curState.buildStamp
-                            && prevState.combinedHash == curState.combinedHash;
-                        if (fullHit) {
-                            totalCached += program.modules.size();
-                            continue;
-                        }
-
-                        size_t unchangedCount = 0;
-                        if (hasPrev && !curState.hasExternalHeaders && prevState.buildStamp == curState.buildStamp) {
-                            for (const auto& [modKey, modHash] : curState.moduleHashes) {
-                                const auto it = prevState.moduleHashes.find(modKey);
-                                if (it != prevState.moduleHashes.end() && it->second == modHash) {
-                                    ++unchangedCount;
+                    if (incremental || cacheStats) {
+                        const auto modFps = Stria::computeProgramModuleFingerprints(program, ast, sources, strings,
+                                                                                    "check", noCache, cacheDir);
+                        if (modFps) {
+                            std::vector<bool> modHit(modFps->size(), false);
+                            size_t hitCount = 0;
+                            for (size_t mi = 0; mi < modFps->size(); ++mi) {
+                                if (Stria::verifyModuleSummaryHit(cacheDir, (*modFps)[mi]).has_value()) {
+                                    modHit[mi] = true;
+                                    ++hitCount;
                                 }
                             }
-                        }
-
-                        const size_t checkDiagsBefore = diags.diagnostics().size();
-                        (void)Stria::checkProgram(ast, program, strings, diags);
-                        const bool inputClean = (diags.diagnostics().size() == checkDiagsBefore);
-                        if (inputClean) {
-                            if (cacheAllowed) {
-                                writeIncrementalCheckCache(cacheFile, curState);
+                            if (hitCount == modFps->size() && diags.diagnostics().size() == diagsBefore) {
+                                totalCached += hitCount;
+                                continue;
                             }
-                            totalCached += unchangedCount;
-                            totalChecked += (program.modules.size() >= unchangedCount)
-                                ? (program.modules.size() - unchangedCount)
-                                : program.modules.size();
-                        } else if (cacheAllowed) {
-                            std::error_code rmEc;
-                            std::filesystem::remove(cacheFile, rmEc);
+
+                            const size_t checkDiagsBefore = diags.diagnostics().size();
+                            const Stria::SemaResult res = Stria::checkProgram(ast, program, strings, diags);
+                            const bool inputClean = (diags.diagnostics().size() == checkDiagsBefore);
+                            if (inputClean) {
+                                for (size_t mi = 0; mi < modFps->size(); ++mi) {
+                                    if (!modHit[mi]) {
+                                        (void)Stria::storeModuleSummary(
+                                            cacheDir, Stria::buildModuleSummaryArtifact((*modFps)[mi], res));
+                                    }
+                                }
+                                totalCached += hitCount;
+                                totalChecked +=
+                                    (modFps->size() >= hitCount) ? (modFps->size() - hitCount) : modFps->size();
+                            } else {
+                                for (size_t mi = 0; mi < modFps->size(); ++mi) {
+                                    if (!modHit[mi]) {
+                                        std::error_code rmEc;
+                                        std::filesystem::remove(
+                                            Stria::moduleSummaryPath(cacheDir, (*modFps)[mi].moduleCacheKey), rmEc);
+                                    }
+                                }
+                            }
+                        } else {
+                            (void)Stria::checkProgram(ast, program, strings, diags);
+                            totalChecked += program.modules.size();
                         }
                     } else {
                         Stria::BuildCacheRequest checkReq;
@@ -1969,7 +1956,7 @@ int main(int argc, char** argv)
             std::cout << diags.renderJson(sources, elapsedMs);
         } else if (!diags.diagnostics().empty()) {
             std::cerr << diags.renderHuman(sources);
-        } else if (incremental) {
+        } else if (incremental || cacheStats) {
             std::cout << "incremental check: " << totalCached << " cached, " << totalChecked << " checked\n";
         }
         return diags.hasErrors() ? 1 : 0;
@@ -2150,6 +2137,8 @@ int main(int argc, char** argv)
         bool depfileFlag = false;
         bool emitObj = false;
         bool noCache = false;
+        bool incremental = false;
+        bool cacheStats = false;
         std::vector<std::string> extraLinkLibs;
         std::vector<std::string> rpaths;
         std::string dynamicLinker;
@@ -2245,6 +2234,10 @@ int main(int argc, char** argv)
                 cacheDirArg = std::string(arg.substr(12));
             } else if (arg == "--no-cache") {
                 noCache = true;
+            } else if (arg == "--incremental") {
+                incremental = true;
+            } else if (arg == "--cache-stats") {
+                cacheStats = true;
             } else if (arg == "--offline") {
                 loadOpts.offline = true;
             } else if (arg == "--override") {
@@ -2296,7 +2289,7 @@ int main(int argc, char** argv)
         const auto cacheDir = Stria::resolveProjectCacheDir(projRoot, cacheDirArg);
         const Stria::ScopedCacheDirOverride cacheScope(cacheDir);
         return runNativeEmitBuild("build-native", inputPath, outputPath, *parsedTarget, emitObj, loadOpts, cacheDir,
-                                  noCache, depfilePath, extraLinkLibs, rpaths, dynamicLinker);
+                                  noCache, depfilePath, extraLinkLibs, rpaths, dynamicLinker, incremental, cacheStats);
     }
 
     if (cmd == "build" || cmd == "run") {
@@ -2314,9 +2307,13 @@ int main(int argc, char** argv)
         bool ccFlag = false;
         std::string cacheDirArg;
         EmitKind emitKind = EmitKind::Exe;
+        std::string backendArg;
+        bool releaseMode = false;
         bool keepC = false;
         bool symbols = false;
         bool noCache = false;
+        bool incremental = false;
+        bool cacheStats = false;
         Stria::LoadOptions loadOpts;
         std::vector<std::string> runArgs;
 
@@ -2396,6 +2393,30 @@ int main(int argc, char** argv)
             } else if (!isRun && arg.starts_with("--depfile=")) {
                 depfileFlag = true;
                 depfilePath = std::string(arg.substr(10));
+            } else if (arg == "--backend") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria " << cmd << ": missing value for '--backend'\n";
+                    return 1;
+                }
+                backendArg = argv[++i];
+                if (backendArg != "c" && backendArg != "native") {
+                    std::cerr << "stria " << cmd << ": invalid --backend value '" << backendArg
+                              << "' (expected native or c)\n";
+                    return 1;
+                }
+            } else if (arg.starts_with("--backend=")) {
+                backendArg = std::string(arg.substr(10));
+                if (backendArg != "c" && backendArg != "native") {
+                    std::cerr << "stria " << cmd << ": invalid --backend value '" << backendArg
+                              << "' (expected native or c)\n";
+                    return 1;
+                }
+            } else if (arg == "--release") {
+                releaseMode = true;
+            } else if (!isRun && arg == "--incremental") {
+                incremental = true;
+            } else if (!isRun && arg == "--cache-stats") {
+                cacheStats = true;
             } else if (arg == "--cc") {
                 if (i + 1 >= argc) {
                     std::cerr << "stria " << cmd << ": missing value for '--cc'\n";
@@ -2468,11 +2489,15 @@ int main(int argc, char** argv)
         const auto cacheDir = Stria::resolveProjectCacheDir(projRoot, cacheDirArg);
         const Stria::ScopedCacheDirOverride cacheScope(cacheDir);
 
-        if (!isRun && (hasTargetFlag || emitObj)) {
+        if (!isRun && (backendArg == "native" || hasTargetFlag || emitObj)) {
+            if (backendArg == "c" && (hasTargetFlag || emitObj)) {
+                std::cerr << "stria " << cmd << ": '--backend=c' cannot be combined with '--target' or '--emit-obj'\n";
+                return 1;
+            }
             if (emitKind != EmitKind::Exe || emitHeaderFlag || ccFlag || keepC || symbols) {
                 std::cerr << "stria " << cmd
                           << ": C-backend flags (--emit staticlib/cdylib, --emit-header, --cc, --keep-c, --symbols) "
-                             "cannot be combined with --target or --emit-obj\n";
+                             "cannot be combined with --target, --emit-obj, or --backend=native\n";
                 return 1;
             }
             const std::string useTarget = hasTargetFlag ? targetArg : std::string("x86_64-linux-elf");
@@ -2482,7 +2507,7 @@ int main(int argc, char** argv)
                 return 1;
             }
             return runNativeEmitBuild(cmd, inputPath, outputPath, *parsedTarget, emitObj, loadOpts, cacheDir, noCache,
-                                      depfilePath);
+                                      depfilePath, {}, {}, {}, incremental, cacheStats);
         }
 
         const bool libraryMode = (emitKind != EmitKind::Exe);
@@ -2532,11 +2557,13 @@ int main(int argc, char** argv)
             }
         }
 
+        const bool useFastOpt = (incremental || cacheStats) && !releaseMode;
         Stria::BuildCacheRequest cacheReq;
         cacheReq.command = std::string(cmd);
         cacheReq.backend = "c";
         cacheReq.emitKind =
             (emitKind == EmitKind::StaticLib) ? "staticlib" : ((emitKind == EmitKind::Cdylib) ? "cdylib" : "exe");
+        cacheReq.releaseMode = !useFastOpt;
         cacheReq.debugSymbols = symbols;
         cacheReq.keepC = keepC;
         cacheReq.hasHeader = !emitHeaderPath.empty();
@@ -2546,8 +2573,27 @@ int main(int argc, char** argv)
         cacheReq.offline = loadOpts.offline;
         cacheReq.depOverrides = loadOpts.depOverrides;
 
+        const bool useSplitIncremental = !isRun && (incremental || cacheStats) && emitKind == EmitKind::Exe && !keepC
+            && program.modules.size() > 1U && !Stria::programHasExternalFfi(program, ast, strings);
+        std::optional<std::vector<Stria::ModuleFingerprint>> modFps;
+        bool allSmodValid = true;
+        if (useSplitIncremental) {
+            modFps =
+                Stria::computeProgramModuleFingerprints(program, ast, sources, strings, "build-c", noCache, cacheDir);
+            if (modFps) {
+                for (const auto& fp : *modFps) {
+                    if (!Stria::verifyModuleSummaryHit(cacheDir, fp).has_value()) {
+                        allSmodValid = false;
+                        break;
+                    }
+                }
+            } else {
+                allSmodValid = false;
+            }
+        }
+
         const auto cacheKey = Stria::computeBuildCacheKey(program, ast, sources, strings, cacheReq, noCache, cacheDir);
-        if (cacheKey && diags.diagnostics().empty()) {
+        if (cacheKey && diags.diagnostics().empty() && (!useSplitIncremental || allSmodValid)) {
             if (isRun) {
                 const auto cachedBin = Stria::runCachedBinPath(cacheDir, *cacheKey);
                 const auto cachedStamp = Stria::runCachedStampPath(cacheDir, *cacheKey);
@@ -2576,6 +2622,9 @@ int main(int argc, char** argv)
                         }
                         refreshStaleOutputMtimes(deps, {persistentOutPath, std::filesystem::path(emitHeaderPath)});
                     }
+                    if (incremental || cacheStats) {
+                        std::cout << "incremental build: " << program.modules.size() << " cached, 0 rebuilt\n";
+                    }
                     return 0;
                 }
             }
@@ -2591,18 +2640,6 @@ int main(int argc, char** argv)
         emitOpts.libraryMode = libraryMode;
         emitOpts.exportPrefix = exportPrefix;
         emitOpts.emitLineDirectives = symbols;
-        const std::string cCode = Stria::emitProgramC11(ast, strings, sema, diags, &sources, emitOpts);
-        if (diags.hasErrors()) {
-            std::cerr << diags.renderHuman(sources);
-            return 1;
-        }
-        std::string headerCode;
-        if (!emitHeaderPath.empty()) {
-            headerCode = Stria::emitProgramCHeader(ast, strings, sema, exportPrefix);
-        }
-        if (!diags.diagnostics().empty()) {
-            std::cerr << diags.renderHuman(sources);
-        }
 
         std::filesystem::path tmpDir;
         std::string err;
@@ -2622,17 +2659,66 @@ int main(int argc, char** argv)
                 return 1;
             }
         }
-        const std::filesystem::path cPath = keepC ? std::filesystem::path(binPath.string() + ".c") : (tmpDir / "out.c");
-        if (!writeFileText(cPath, cCode, err)) {
-            std::cerr << "stria " << cmd << ": " << err << '\n';
-            return 1;
-        }
 
-        if (!compileAndLinkProgram(cc, cPath, binPath, tmpDir, buildInfo, err, emitKind, symbols)) {
-            if (!err.empty()) {
-                std::cerr << "stria " << cmd << ": " << err << '\n';
+        size_t splitObjCached = 0;
+        size_t splitObjRebuilt = 0;
+        std::string headerCode;
+        const bool canUseSplitC11 = useSplitIncremental && buildInfo.cSources.empty()
+            && buildInfo.cppBridgeSource.empty() && buildInfo.externLinkLibs.empty() && buildInfo.cIncludeDirs.empty()
+            && buildInfo.cDefines.empty();
+        if (canUseSplitC11) {
+            const Stria::SplitCProgram splitProg =
+                Stria::emitProgramC11Split(ast, strings, sema, diags, &sources, emitOpts);
+            if (diags.hasErrors()) {
+                std::cerr << diags.renderHuman(sources);
+                return 1;
             }
-            return 1;
+            if (!diags.diagnostics().empty()) {
+                std::cerr << diags.renderHuman(sources);
+            }
+            const char* optFlag = useFastOpt ? "-O1" : "-O2";
+            if (!compileAndLinkSplitC11(cc, splitProg, binPath, tmpDir, cacheDir, noCache, buildInfo, symbols, optFlag,
+                                        splitObjCached, splitObjRebuilt, err)) {
+                if (!err.empty()) {
+                    std::cerr << "stria " << cmd << ": " << err << '\n';
+                }
+                return 1;
+            }
+            if (modFps && diags.diagnostics().empty()) {
+                for (const auto& fp : *modFps) {
+                    if (!Stria::verifyModuleSummaryHit(cacheDir, fp).has_value()) {
+                        (void)Stria::storeModuleSummary(cacheDir, Stria::buildModuleSummaryArtifact(fp, sema));
+                    }
+                }
+            }
+        } else {
+            const std::string cCode = Stria::emitProgramC11(ast, strings, sema, diags, &sources, emitOpts);
+            if (diags.hasErrors()) {
+                std::cerr << diags.renderHuman(sources);
+                return 1;
+            }
+            if (!emitHeaderPath.empty()) {
+                headerCode = Stria::emitProgramCHeader(ast, strings, sema, exportPrefix);
+            }
+            if (!diags.diagnostics().empty()) {
+                std::cerr << diags.renderHuman(sources);
+            }
+
+            const std::filesystem::path cPath =
+                keepC ? std::filesystem::path(binPath.string() + ".c") : (tmpDir / "out.c");
+            if (!writeFileText(cPath, cCode, err)) {
+                std::cerr << "stria " << cmd << ": " << err << '\n';
+                return 1;
+            }
+
+            const char* optFlag = useFastOpt ? "-O1" : "-O2";
+            if (!compileAndLinkProgram(cc, cPath, binPath, tmpDir, buildInfo, err, emitKind, symbols, optFlag)) {
+                if (!err.empty()) {
+                    std::cerr << "stria " << cmd << ": " << err << '\n';
+                }
+                return 1;
+            }
+            splitObjRebuilt = program.modules.size();
         }
 
         if (!emitHeaderPath.empty()) {
@@ -2682,6 +2768,9 @@ int main(int argc, char** argv)
                 return 1;
             }
             return runRc;
+        }
+        if (incremental || cacheStats) {
+            std::cout << "incremental build: " << splitObjCached << " cached, " << splitObjRebuilt << " rebuilt\n";
         }
         return 0;
     }

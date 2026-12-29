@@ -11,11 +11,14 @@ import diag
 import emit_native_dce
 import emit_native_model
 import intern
+import modules
 import obj_formats
 import sema
 import source
 import std/collections/stable_vec as stable_vec
 import std/collections/str_map as str_map
+import std/encoding/hex as hex
+import std/hash/sha256 as sha256
 import sys/os as os
 import token
 import types
@@ -50,6 +53,8 @@ struct CxEmitter {
     has_sret: bool,
     is_win64: bool,
     allow_extern_calls: bool,
+    filter_module: bool,
+    target_module_id: u32,
     is_entry_main: bool,
     cur_ret_ty: u32,
     loops: Vec[CxLoop],
@@ -1384,18 +1389,21 @@ fn cx_emit_call(
         x86_64.lea_rm64(inout cx.cb, sret_reg, x86_64.RBP, sret_off)
     }
 
-    if is_extern {
-        // SysV x86-64 ABI passes the XMM register count in AL for variadic C callees.
-        if fp_cnt == 0usize {
-            x86_64.xor_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)
-        } else {
-            x86_64.mov_ri32(inout cx.cb, x86_64.RAX, u32.trunc(fp_cnt))
+    let is_cross_mod = cx.filter_module and (sr.fns[fn_idx].module_id != cx.target_module_id)
+    if is_extern or is_cross_mod {
+        if is_extern {
+            // SysV x86-64 ABI passes the XMM register count in AL for variadic C callees.
+            if fp_cnt == 0usize {
+                x86_64.xor_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+            } else {
+                x86_64.mov_ri32(inout cx.cb, x86_64.RAX, u32.trunc(fp_cnt))
+            }
         }
         x86_64.emit_u8(inout cx.cb, 0xE8u8)
         let patch_off = x86_64.pos(cx.cb)
         x86_64.emit_u32(inout cx.cb, 0u32)
         Vec.push(inout cx.extern_relocs, CxExternReloc.{ patch_offset: patch_off, fn_idx: u32.trunc(fn_idx) })
-        if (!need_sret) and (!cx_is_unit_or_never(sr.types, ty)) and (!cx_is_float(sr.types, ty)) {
+        if is_extern and (!need_sret) and (!cx_is_unit_or_never(sr.types, ty)) and (!cx_is_float(sr.types, ty)) {
             cx_emit_narrow(inout cx, sr.types, ty)
         }
     } else {
@@ -2115,6 +2123,8 @@ fn init_cx_emitter(
         has_sret: false,
         is_win64: is_win64,
         allow_extern_calls: allow_extern_calls,
+        filter_module: false,
+        target_module_id: 0u32,
         is_entry_main: false,
         cur_ret_ty: types.TY_UNIT,
         loops: Vec.[CxLoop].new(),
@@ -2292,6 +2302,301 @@ pub fn emit_program_x86_64_object_payload(
             }
             .None => {}
         }
+        let sidx = match str_map.StrMap.get(ext_sym_by_name, ext_name) {
+            .Some(existing) => existing,
+            .None => {
+                let new_idx = u32.trunc(Vec.len(symbols))
+                let _ = str_map.StrMap.insert(inout ext_sym_by_name, ext_name, new_idx)
+                Vec.push(
+                    inout symbols,
+                    obj_formats.ObjectSymbol.{
+                        name: String.from_str(ext_name),
+                        section: obj_formats.OBJ_SEC_UNDEF,
+                        offset: 0u64,
+                        size: 0u64,
+                        is_global: true,
+                        is_func: false,
+                    },
+                )
+                new_idx
+            }
+        }
+        Vec.push(
+            inout relocs,
+            obj_formats.ObjectReloc.{
+                offset: u64.from(er.patch_offset),
+                kind: obj_formats.RELOC_X86_64_PLT32,
+                target_sec: obj_formats.OBJ_SEC_UNDEF,
+                sym_index: sidx,
+                addend: -4i64,
+            },
+        )
+    }
+
+    var text_copy = Vec.[u8].with_capacity(Vec.len(cx.cb.bytes))
+    Vec.extend_from_slice(inout text_copy, Vec.as_slice(cx.cb.bytes))
+    var rodata_copy = Vec.[u8].with_capacity(Vec.len(cx.rodata))
+    Vec.extend_from_slice(inout rodata_copy, Vec.as_slice(cx.rodata))
+
+    Option.[obj_formats.ObjectPayload].Some(obj_formats.ObjectPayload.{
+        text: move text_copy,
+        rodata: move rodata_copy,
+        symbols: move symbols,
+        relocs: move relocs,
+    })
+}
+
+fn cx_mangle_ident_part(inout dst: String, s: Str) needs Alloc {
+    let hex_digits = "0123456789abcdef"
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        let c = s[i]
+        let is_alnum = ((c >= 'a') and (c <= 'z')) or ((c >= 'A') and (c <= 'Z')) or ((c >= '0') and (c <= '9'))
+        if is_alnum {
+            String.push_str(inout dst, Slice.sub(s, i, i + 1usize))
+        } else if c == '_' {
+            String.push_str(inout dst, "_u")
+        } else if c == '/' {
+            String.push_str(inout dst, "_s")
+        } else {
+            let hi = usize.from((c >> 4u8) & 0x0Fu8)
+            let lo = usize.from(c & 0x0Fu8)
+            String.push_str(inout dst, "_x")
+            String.push_str(inout dst, Slice.sub(hex_digits, hi, hi + 1usize))
+            String.push_str(inout dst, Slice.sub(hex_digits, lo, lo + 1usize))
+        }
+    }
+}
+
+fn cx_module_path_for_id(in prog: modules.Program, module_id: u32) -> Str {
+    for mi in 0usize..Vec.len(prog.modules) {
+        if prog.modules[mi].id == module_id {
+            return String.as_str(prog.modules[mi].path_str)
+        }
+    }
+    ""
+}
+
+fn cx_ast_type_label(in pool: ast.AstPool, in strings: intern.StringInterner, node_id: u32) -> Str {
+    let idx = usize.from(node_id)
+    if (node_id == ast.INVALID_NODE) or (idx >= Vec.len(pool.kinds)) {
+        return ""
+    }
+    let sym = pool.names[idx]
+    if sym != intern.INVALID_SYM {
+        return intern.get(strings, sym)
+    }
+    ""
+}
+
+fn cx_find_impl_labels(
+    in prog: modules.Program,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    module_id: u32,
+    fn_decl: u32,
+) -> (String, String) needs Alloc {
+    if fn_decl == ast.INVALID_NODE {
+        return (String.new(), String.new())
+    }
+    let n_nodes = Vec.len(pool.kinds)
+    let total_lists = Vec.len(pool.lists)
+    for mi in 0usize..Vec.len(prog.modules) {
+        if prog.modules[mi].id != module_id {
+            continue
+        }
+        let froot = prog.modules[mi].file_root
+        let ridx = usize.from(froot)
+        if (froot == ast.INVALID_NODE) or (ridx >= n_nodes) {
+            break
+        }
+        let dstart = pool.a[ridx]
+        let dcount = pool.b[ridx]
+        for di in 0u32..dcount {
+            let dpos = usize.from(dstart) + usize.from(di)
+            if dpos >= total_lists {
+                break
+            }
+            let decl = pool.lists[dpos]
+            let didx = usize.from(decl)
+            if (decl == ast.INVALID_NODE) or (didx >= n_nodes) or (pool.kinds[didx] != ast.NODE_IMPL_DECL) {
+                continue
+            }
+            let mstart = pool.a[didx]
+            let mcount = pool.b[didx]
+            for ji in 0u32..mcount {
+                let mpos = usize.from(mstart) + usize.from(ji)
+                if mpos >= total_lists {
+                    break
+                }
+                if pool.lists[mpos] == fn_decl {
+                    let tgt = cx_ast_type_label(pool, strings, pool.c[didx])
+                    let trt = cx_ast_type_label(pool, strings, pool.extra[didx])
+                    return (String.from_str(tgt), String.from_str(trt))
+                }
+            }
+        }
+        break
+    }
+    (String.new(), String.new())
+}
+
+fn cx_fn_sig_hash16(in sr: sema.SemaResult, in strings: intern.StringInterner, fidx: usize) -> String needs Alloc {
+    var h = sha256.Sha256.new()
+    var sep: [u8; 1] = [0u8]
+    for pi in 0usize..Vec.len(sr.fns[fidx].params) {
+        let p = sr.fns[fidx].params[pi]
+        var mbuf: [u8; 1] = [p.mode]
+        sha256.Sha256.update(inout h, Slice.as_view(mbuf))
+        let pt = types.format_type(sr.types, p.ty, strings)
+        sha256.Sha256.update(inout h, String.as_str(pt))
+        sha256.Sha256.update(inout h, Slice.as_view(sep))
+    }
+    let rt = types.format_type(sr.types, sr.fns[fidx].return_type, strings)
+    sha256.Sha256.update(inout h, String.as_str(rt))
+    sha256.Sha256.update(inout h, Slice.as_view(sep))
+    if sr.fns[fidx].error_type != types.TY_ERROR {
+        let et = types.format_type(sr.types, sr.fns[fidx].error_type, strings)
+        sha256.Sha256.update(inout h, String.as_str(et))
+    }
+    let dig = sha256.Sha256.finish(inout h)
+    let full_hex = hex.encode(Slice.as_view(dig))
+    String.from_str(Slice.sub(String.as_str(full_hex), 0usize, 16usize))
+}
+
+fn cx_module_fn_symbol_name(
+    in prog: modules.Program,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    fidx: usize,
+) -> String needs Alloc {
+    if sr.fns[fidx].is_extern_c {
+        if !String.is_empty(sr.fns[fidx].extern_symbol) {
+            return String.from_str(String.as_str(sr.fns[fidx].extern_symbol))
+        }
+        return String.from_str(intern.get(strings, sr.fns[fidx].name))
+    }
+    let is_main = (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (fidx == usize.from(sr.entry_main_fn_idx))
+    let raw_name = intern.get(strings, sr.fns[fidx].name)
+    if is_main {
+        return String.from_str(raw_name)
+    }
+    let mod_path = cx_module_path_for_id(prog, sr.fns[fidx].module_id)
+    var out = String.with_capacity(64usize)
+    String.push_str(inout out, "stria_mod__")
+    cx_mangle_ident_part(inout out, mod_path)
+    if sr.fns[fidx].is_impl_method {
+        let (tgt_lbl, trt_lbl) = cx_find_impl_labels(prog, pool, strings, sr.fns[fidx].module_id, sr.fns[fidx].decl_node)
+        let sig16 = cx_fn_sig_hash16(sr, strings, fidx)
+        String.push_str(inout out, "__impl__")
+        cx_mangle_ident_part(inout out, String.as_str(tgt_lbl))
+        if !String.is_empty(trt_lbl) {
+            String.push_str(inout out, "__for__")
+            cx_mangle_ident_part(inout out, String.as_str(trt_lbl))
+        }
+        String.push_str(inout out, "__")
+        cx_mangle_ident_part(inout out, raw_name)
+        String.push_str(inout out, "__")
+        String.push_str(inout out, String.as_str(sig16))
+        return move out
+    }
+    if sr.fns[fidx].is_generic_inst {
+        let sig16 = cx_fn_sig_hash16(sr, strings, fidx)
+        String.push_str(inout out, "__gen__")
+        cx_mangle_ident_part(inout out, raw_name)
+        String.push_str(inout out, "__")
+        String.push_str(inout out, String.as_str(sig16))
+        return move out
+    }
+    String.push_str(inout out, "__fn__")
+    cx_mangle_ident_part(inout out, raw_name)
+    move out
+}
+
+// Emits a relocatable SysV x86-64 ELF64 object payload for one module with cross-module call relocations.
+pub fn emit_module_x86_64_object_payload(
+    in prog: modules.Program,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    target_module_id: u32,
+    inout diags: diag.DiagBag,
+) -> Option[obj_formats.ObjectPayload] needs Alloc {
+    let fn_count = Vec.len(sr.fns)
+    var cx = init_cx_emitter(pool, sr, false, true)
+    cx.filter_module = true
+    cx.target_module_id = target_module_id
+    var symbols = Vec.[obj_formats.ObjectSymbol].new()
+    var emitted_any = false
+
+    for fi in 0usize..fn_count {
+        if sr.fns[fi].is_extern_c or (!sr.fns[fi].has_body) or (sr.fns[fi].module_id != target_module_id) {
+            continue
+        }
+        if sr.fns[fi].is_overlay_wrapper or sr.fns[fi].is_kernel {
+            return Option.[obj_formats.ObjectPayload].None
+        }
+        let fn_off = x86_64.pos(cx.cb)
+        if !cx_emit_function(inout cx, pool, sr, strings, fi, inout diags) {
+            return Option.[obj_formats.ObjectPayload].None
+        }
+        let fn_end = x86_64.pos(cx.cb)
+        emitted_any = true
+        let sym_name = cx_module_fn_symbol_name(prog, pool, sr, strings, fi)
+        let is_main = (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (fi == usize.from(sr.entry_main_fn_idx))
+        let is_global = sr.fns[fi].is_pub or sr.fns[fi].is_impl_method or sr.fns[fi].is_generic_inst or is_main
+        Vec.push(
+            inout symbols,
+            obj_formats.ObjectSymbol.{
+                name: move sym_name,
+                section: obj_formats.OBJ_SEC_TEXT,
+                offset: u64.from(fn_off),
+                size: u64.from(fn_end - fn_off),
+                is_global: is_global,
+                is_func: true,
+            },
+        )
+    }
+
+    if (!emitted_any) or cx.failed or diag.has_errors(diags) {
+        return Option.[obj_formats.ObjectPayload].None
+    }
+    if !x86_64.patch_labels(inout cx.cb) {
+        return Option.[obj_formats.ObjectPayload].None
+    }
+
+    var relocs = Vec.[obj_formats.ObjectReloc].with_capacity(
+        stable_vec.StableVec.len(cx.cb.rodata_fixups) + Vec.len(cx.extern_relocs),
+    )
+
+    let rnc = stable_vec.StableVec.chunk_count(cx.cb.rodata_fixups)
+    for ci in 0usize..rnc {
+        let cs = stable_vec.StableVec.chunk_slice(cx.cb.rodata_fixups, ci)
+        let clen = Slice.len(cs)
+        for i in 0usize..clen {
+            let fx = cs[i]
+            let disp_to_next = i64.from(fx.next_ip_offset) - i64.from(fx.patch_offset)
+            let addend = i64.from(fx.rodata_offset) - disp_to_next
+            Vec.push(
+                inout relocs,
+                obj_formats.ObjectReloc.{
+                    offset: u64.from(fx.patch_offset),
+                    kind: obj_formats.RELOC_X86_64_PC32,
+                    target_sec: obj_formats.OBJ_SEC_RODATA,
+                    sym_index: obj_formats.OBJ_RELOC_SECTION_SYM,
+                    addend: addend,
+                },
+            )
+        }
+    }
+
+    var ext_sym_by_name = str_map.StrMap.[u32].with_seed(0u64)
+    for i in 0usize..Vec.len(cx.extern_relocs) {
+        let er = cx.extern_relocs[i]
+        let fidx = usize.from(er.fn_idx)
+        let ext_name_owned = cx_module_fn_symbol_name(prog, pool, sr, strings, fidx)
+        let ext_name = String.as_str(ext_name_owned)
         let sidx = match str_map.StrMap.get(ext_sym_by_name, ext_name) {
             .Some(existing) => existing,
             .None => {

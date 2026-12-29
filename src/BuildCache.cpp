@@ -259,11 +259,19 @@ bool isFileExecutable(const std::filesystem::path& path)
 #endif
 }
 
-bool readRegularFileBytes(const std::filesystem::path& path, std::string& outBytes, uintmax_t maxBytes)
+bool readRegularFileBytes(const std::filesystem::path& path, std::string& outBytes, uintmax_t maxBytes,
+                          bool noFollow = false)
 {
     outBytes.clear();
 #if defined(__unix__) || defined(__APPLE__)
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
+    if (noFollow) {
+        flags |= O_NOFOLLOW;
+    }
+    int fd = -1;
+    do {
+        fd = ::open(path.c_str(), flags);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         return false;
     }
@@ -300,6 +308,7 @@ bool readRegularFileBytes(const std::filesystem::path& path, std::string& outByt
     ::close(fd);
     return true;
 #else
+    (void)noFollow;
     std::error_code ec;
     const auto st = std::filesystem::status(path, ec);
     if (ec || !std::filesystem::is_regular_file(st)) {
@@ -675,7 +684,7 @@ std::optional<std::string> sha256BinaryMemoized(const std::filesystem::path& fil
         cacheDir.empty() ? std::filesystem::path{} : (cacheDir / "fp" / (std::string(slotName) + ".fp"));
     if (!fpPath.empty()) {
         std::string cachedText;
-        if (readRegularFileBytes(fpPath, cachedText, kMaxMetaFileBytes)) {
+        if (readRegularFileBytes(fpPath, cachedText, kMaxMetaFileBytes, /*noFollow=*/true)) {
             const auto lines = splitLinesTrimCr(cachedText);
             if (lines.size() == 3U && lines[0] == kFpSchema && lines[1] == identity && isHex64Lower(lines[2])) {
                 ::close(fd);
@@ -763,6 +772,12 @@ std::optional<std::string> sha256RegularFileHex(const std::filesystem::path& pat
     return BuildCacheDetail::sha256FileStreamHex(path, BuildCacheDetail::kMaxHashFileBytes, /*requireNonEmpty=*/false);
 }
 
+std::optional<std::string> sha256RegularFileHexNoFollow(const std::filesystem::path& path)
+{
+    return BuildCacheDetail::sha256FileStreamHex(path, BuildCacheDetail::kMaxHashFileBytes, /*requireNonEmpty=*/false,
+                                                 /*noFollow=*/true);
+}
+
 std::optional<std::string> sha256EmbedFileHex(const std::filesystem::path& path)
 {
     return BuildCacheDetail::sha256FileStreamHex(path, BuildCacheDetail::kMaxEmbedHashBytes, /*requireNonEmpty=*/false,
@@ -784,8 +799,11 @@ std::optional<std::string> runningCompilerFingerprint(const std::filesystem::pat
     return s_cached;
 }
 
-bool collectEmbedAssetPaths(const Program& program, const AstPool& ast, const StringPool& strings, bool stopOnInvalid,
-                            std::vector<std::string>& outPaths, bool includeSymlinkPaths)
+namespace BuildCacheDetail {
+
+bool collectEmbedAssetPathsRange(const Program& program, size_t startMod, size_t endMod, const AstPool& ast,
+                                 const StringPool& strings, bool stopOnInvalid, std::vector<std::string>& outPaths,
+                                 bool includeSymlinkPaths)
 {
     outPaths.clear();
     std::set<std::string> uniquePaths;
@@ -805,7 +823,9 @@ bool collectEmbedAssetPaths(const Program& program, const AstPool& ast, const St
         }
     };
 
-    for (const auto& lm : program.modules) {
+    const size_t limit = std::min(endMod, program.modules.size());
+    for (size_t mi = startMod; mi < limit; ++mi) {
+        const auto& lm = program.modules[mi];
         if (lm.fileRoot == kInvalidNode || lm.fileRoot >= ast.kinds.size()) {
             continue;
         }
@@ -1019,6 +1039,64 @@ bool collectEmbedAssetPaths(const Program& program, const AstPool& ast, const St
 
     outPaths.assign(uniquePaths.begin(), uniquePaths.end());
     return true;
+}
+
+} // namespace BuildCacheDetail
+
+bool collectEmbedAssetPaths(const Program& program, const AstPool& ast, const StringPool& strings, bool stopOnInvalid,
+                            std::vector<std::string>& outPaths, bool includeSymlinkPaths)
+{
+    return BuildCacheDetail::collectEmbedAssetPathsRange(program, 0U, program.modules.size(), ast, strings,
+                                                         stopOnInvalid, outPaths, includeSymlinkPaths);
+}
+
+bool collectModuleEmbedAssetPaths(const Program& program, size_t moduleIndex, const AstPool& ast,
+                                  const StringPool& strings, bool stopOnInvalid, std::vector<std::string>& outPaths)
+{
+    if (moduleIndex >= program.modules.size()) {
+        outPaths.clear();
+        return true;
+    }
+    return BuildCacheDetail::collectEmbedAssetPathsRange(program, moduleIndex, moduleIndex + 1U, ast, strings,
+                                                         stopOnInvalid, outPaths, /*includeSymlinkPaths=*/false);
+}
+
+std::optional<std::string> resolveAndHashCompilerBinary(std::string_view ccArg, const std::filesystem::path& cacheDir)
+{
+    const auto resolvedCc = BuildCacheDetail::resolveExecutableInPath(ccArg);
+    if (!resolvedCc) {
+        return std::nullopt;
+    }
+    const std::string ccSlot = "cc_" + sha256Hex(resolvedCc->string()).substr(0U, 16U);
+    const auto ccHash = BuildCacheDetail::sha256BinaryMemoized(*resolvedCc, cacheDir, ccSlot);
+    if (!ccHash) {
+        return std::nullopt;
+    }
+    return resolvedCc->string() + "\n" + *ccHash;
+}
+
+bool readBoundedRegularFile(const std::filesystem::path& path, std::string& outBytes, uintmax_t maxBytes)
+{
+    return BuildCacheDetail::readRegularFileBytes(path, outBytes, maxBytes, /*noFollow=*/false);
+}
+
+bool readBoundedRegularFileNoFollow(const std::filesystem::path& path, std::string& outBytes, uintmax_t maxBytes)
+{
+    return BuildCacheDetail::readRegularFileBytes(path, outBytes, maxBytes, /*noFollow=*/true);
+}
+
+bool writeTextFileAtomic(const std::filesystem::path& dstPath, std::string_view content)
+{
+    return BuildCacheDetail::writeFileAtomicRaw(dstPath, content, /*executable=*/false);
+}
+
+bool copyFileAtomic(const std::filesystem::path& srcPath, const std::filesystem::path& dstPath, bool executable)
+{
+    std::string bytes;
+    if (!BuildCacheDetail::readRegularFileBytes(srcPath, bytes, BuildCacheDetail::kMaxHashFileBytes)) {
+        return false;
+    }
+    return BuildCacheDetail::writeFileAtomicRaw(dstPath, bytes, executable);
 }
 
 std::optional<std::string> computeBuildCacheKey(const Program& program, const AstPool& ast,
@@ -1301,13 +1379,14 @@ std::optional<BuildCacheStamp> parseBuildStamp(std::string_view text)
 
 bool verifyBuildCacheHit(const std::filesystem::path& stampPath, std::string_view expectedInputHash,
                          const std::filesystem::path& outputPath, bool requireExecutable,
-                         const std::filesystem::path& headerPath)
+                         const std::filesystem::path& headerPath, bool noFollowOutput)
 {
     if (stampPath.empty() || outputPath.empty() || !BuildCacheDetail::isHex64Lower(expectedInputHash)) {
         return false;
     }
     std::string stampText;
-    if (!BuildCacheDetail::readRegularFileBytes(stampPath, stampText, BuildCacheDetail::kMaxMetaFileBytes)) {
+    if (!BuildCacheDetail::readRegularFileBytes(stampPath, stampText, BuildCacheDetail::kMaxMetaFileBytes,
+                                                /*noFollow=*/true)) {
         return false;
     }
     const auto stamp = parseBuildStamp(stampText);
@@ -1317,7 +1396,8 @@ bool verifyBuildCacheHit(const std::filesystem::path& stampPath, std::string_vie
     if (requireExecutable && !BuildCacheDetail::isFileExecutable(outputPath)) {
         return false;
     }
-    const auto actualOutHash = sha256RegularFileHex(outputPath);
+    const auto actualOutHash =
+        noFollowOutput ? sha256RegularFileHexNoFollow(outputPath) : sha256RegularFileHex(outputPath);
     if (!actualOutHash || *actualOutHash != stamp->outputHash) {
         return false;
     }
@@ -1391,7 +1471,8 @@ std::optional<CheckCacheStamp> verifyCheckCacheHit(const std::filesystem::path& 
         return std::nullopt;
     }
     std::string text;
-    if (!BuildCacheDetail::readRegularFileBytes(stampPath, text, BuildCacheDetail::kMaxMetaFileBytes)) {
+    if (!BuildCacheDetail::readRegularFileBytes(stampPath, text, BuildCacheDetail::kMaxMetaFileBytes,
+                                                /*noFollow=*/true)) {
         return std::nullopt;
     }
     const auto lines = BuildCacheDetail::splitLinesTrimCr(text);
