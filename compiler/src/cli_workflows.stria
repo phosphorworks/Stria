@@ -482,6 +482,8 @@ fn compile_c11_output(
     emit_kind: u8,
     header_path: Str,
     has_header: bool,
+    cpp_header_path: Str,
+    has_cpp_header: bool,
     cc_arg: Str,
     release_mode: bool,
     keep_c: bool,
@@ -500,6 +502,10 @@ fn compile_c11_output(
     var header_code = String.new()
     if has_header and (!diag.has_errors(diags)) {
         header_code = emit_c.emit_program_c_header(strings, sr, String.as_str(prefix))
+    }
+    var cpp_header_code = String.new()
+    if has_cpp_header and (!diag.has_errors(diags)) {
+        cpp_header_code = emit_c.emit_program_cpp_header(strings, sr, String.as_str(prefix))
     }
     if diag.has_errors(diags) {
         return false
@@ -739,6 +745,12 @@ fn compile_c11_output(
     if has_header {
         if !os.write_file_atomic(header_path, String.as_str(header_code)) {
             err_out = String.fmt("failed to write '{}'", header_path)
+            return false
+        }
+    }
+    if has_cpp_header {
+        if !os.write_file_atomic(cpp_header_path, String.as_str(cpp_header_code)) {
+            err_out = String.fmt("failed to write '{}'", cpp_header_path)
             return false
         }
     }
@@ -1046,6 +1058,8 @@ fn build_single_artifact(
     emit_staticlib: bool,
     header_path: Str,
     has_header: bool,
+    cpp_header_path: Str,
+    has_cpp_header: bool,
     depfile_path: Str,
     has_depfile: bool,
     cc_arg: Str,
@@ -1069,6 +1083,11 @@ fn build_single_artifact(
         let _ = os.write_stderr(String.as_str(msg))
         return 1
     }
+    if has_cpp_header and (Slice.len(cpp_header_path) == 0usize) {
+        let msg = String.fmt("stria {}: '--emit-cpp-header' requires a non-empty path\n", cmd_label)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
     if has_depfile and (Slice.len(depfile_path) == 0usize) {
         let msg = String.fmt("stria {}: '--depfile' requires a non-empty path\n", cmd_label)
         let _ = os.write_stderr(String.as_str(msg))
@@ -1079,7 +1098,12 @@ fn build_single_artifact(
         let _ = os.write_stderr(String.as_str(msg))
         return 1
     }
-    let has_c_only_flags = (emit_kind != EMIT_EXE) or has_header or has_cc_flag or keep_c or symbols
+    if has_cpp_header and (emit_kind == EMIT_EXE) {
+        let msg = String.fmt("stria {}: '--emit-cpp-header' requires '--emit-lib', '--emit staticlib', or '--emit cdylib'\n", cmd_label)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    let has_c_only_flags = (emit_kind != EMIT_EXE) or has_header or has_cpp_header or has_cc_flag or keep_c or symbols
     if (backend_mode == cli_test.BACKEND_NATIVE) and has_c_only_flags {
         let msg = String.fmt("stria {}: '--backend=native' cannot be combined with C-only library or compiler flags\n", cmd_label)
         let _ = os.write_stderr(String.as_str(msg))
@@ -1174,6 +1198,8 @@ fn build_single_artifact(
             keep_c: keep_c,
             has_header: has_header,
             header_path: String.from_str(header_path),
+            has_cpp_header: has_cpp_header,
+            cpp_header_path: String.from_str(cpp_header_path),
             export_prefix: if emit_kind != EMIT_EXE { derive_export_prefix(prog) } else { String.new() },
             cc_arg: String.from_str(cc_arg),
         }
@@ -1254,6 +1280,8 @@ fn build_single_artifact(
             req_exec,
             has_header,
             header_path,
+            has_cpp_header,
+            cpp_header_path,
         ) {
             if has_depfile {
                 let deps = build_cache.collect_depfile_inputs(prog, pool, strings)
@@ -1262,7 +1290,7 @@ fn build_single_artifact(
                     let _ = os.write_stderr(String.as_str(msg))
                     return 1
                 }
-                build_cache.refresh_stale_output_mtimes(deps, String.as_str(pre_out), has_header, header_path)
+                build_cache.refresh_stale_output_mtimes(deps, String.as_str(pre_out), has_header, header_path, has_cpp_header, cpp_header_path)
             }
             if want_inc {
                 let msg = String.fmt("incremental build: {} cached, 0 rebuilt\n", Vec.len(prog.modules))
@@ -1283,7 +1311,7 @@ fn build_single_artifact(
                 }
             }
             let stamp_path = build_cache.build_stamp_path(String.as_str(cache_dir), String.as_str(pre_out))
-            let _ = build_cache.store_build_cache_stamp(String.as_str(stamp_path), String.as_str(cache_key), String.as_str(pre_out), false, "")
+            let _ = build_cache.store_build_cache_stamp(String.as_str(stamp_path), String.as_str(cache_key), String.as_str(pre_out), false, "", false, "")
             let msg = String.fmt("incremental build: {} cached, 0 rebuilt\n", Vec.len(prog.modules))
             let _ = os.write_stdout(String.as_str(msg))
             return 0
@@ -1355,6 +1383,8 @@ fn build_single_artifact(
                 emit_kind,
                 header_path,
                 has_header,
+                cpp_header_path,
+                has_cpp_header,
                 cc_arg,
                 release_mode,
                 keep_c,
@@ -1391,6 +1421,8 @@ fn build_single_artifact(
                 String.as_str(resolved_out),
                 has_header,
                 header_path,
+                has_cpp_header,
+                cpp_header_path,
             )
             if use_split_c and has_mod_fps {
                 for mi in 0usize..Vec.len(mod_fps) {
@@ -1458,6 +1490,8 @@ fn build_single_artifact(
             String.as_str(stamp_path),
             String.as_str(cache_key),
             String.as_str(resolved_out),
+            false,
+            "",
             false,
             "",
         )
@@ -1640,6 +1674,8 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc {
     var emit_staticlib = false
     var header_path = ""
     var has_header = false
+    var cpp_header_path = ""
+    var has_cpp_header = false
     var depfile_path = ""
     var has_depfile = false
     var cc_arg = "cc"
@@ -1749,6 +1785,18 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc {
         } else if manifest.starts_with(arg, "--emit-header=") {
             header_path = Slice.sub(arg, 14usize, Slice.len(arg))
             has_header = true
+            i = i + 1usize
+        } else if arg == "--emit-cpp-header" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria build: missing value for '--emit-cpp-header'\n")
+                return 1
+            }
+            cpp_header_path = args[i + 1usize]
+            has_cpp_header = true
+            i = i + 2usize
+        } else if manifest.starts_with(arg, "--emit-cpp-header=") {
+            cpp_header_path = Slice.sub(arg, 18usize, Slice.len(arg))
+            has_cpp_header = true
             i = i + 1usize
         } else if arg == "--depfile" {
             if (i + 1usize) >= argc {
@@ -1874,6 +1922,8 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc {
         emit_staticlib,
         header_path,
         has_header,
+        cpp_header_path,
+        has_cpp_header,
         depfile_path,
         has_depfile,
         cc_arg,
@@ -2073,6 +2123,8 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
             keep_c: false,
             has_header: false,
             header_path: String.new(),
+            has_cpp_header: false,
+            cpp_header_path: String.new(),
             export_prefix: String.new(),
             cc_arg: String.from_str(cc_arg),
         }
@@ -2094,6 +2146,8 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
             String.as_str(cache_key),
             String.as_str(cached_bin),
             true,
+            false,
+            "",
             false,
             "",
         ) {
@@ -2140,6 +2194,8 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
             sm,
             String.as_str(bin_path),
             EMIT_EXE,
+            "",
+            false,
             "",
             false,
             cc_arg,
@@ -2243,6 +2299,8 @@ fn run_single_test_target(in opts: cli_test.TestCliOptions) -> i32 needs Alloc {
             sm,
             String.as_str(bin_path),
             EMIT_EXE,
+            "",
+            false,
             "",
             false,
             String.as_str(opts.cc_arg),

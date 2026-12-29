@@ -608,6 +608,7 @@ struct FnDeclInfo
     bool hasBody = false;
     bool isGenericInst = false;
     bool isImplMethod = false;
+    TypeId implOwnerType = kErrorType;
     bool isExternC = false;
     bool isFromHeader = false;
     bool isVariadic = false;

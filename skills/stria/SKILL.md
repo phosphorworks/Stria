@@ -16,10 +16,10 @@ This skill summarizes the Stria CLI, language semantics, interop rules, and libr
 | Command | Purpose |
 | --- | --- |
 | `stria check [--incremental] [--offline] [--override <name>=<path>] [--cache-dir <dir>] [--json] <target>...` | Type-check and borrow-check files or projects. `--incremental` skips unchanged clean modules. |
-| `stria build <target> [-o <out>] [--emit exe\|staticlib\|cdylib] [--emit-header <out.h>] [--cc <cc>] [--cache-dir <dir>] [--keep-c] [--symbols] [--offline] [--override <name>=<path>]` | Compile a program or C-ABI library through C11 and a host C or C++ compiler. `--symbols` emits `#line` directives and DWARF debug info (`-g`). |
+| `stria build <target> [-o <out>] [--emit exe\|staticlib\|cdylib] [--emit-header <out.h>] [--emit-cpp-header <out.hpp>] [--cc <cc>] [--cache-dir <dir>] [--keep-c] [--symbols] [--offline] [--override <name>=<path>]` | Compile a program or C-ABI library through C11 and a host C or C++ compiler. `--symbols` emits `#line` directives and DWARF debug info (`-g`). |
 | `stria run <target> [--cc <cc>] [--cache-dir <dir>] [--symbols] [--offline] [--override <name>=<path>] [-- <args>...]` | Compile and execute a program with optional runtime arguments. |
 | `stria test <target> [--filter <substr>] [--list] [--failed] [--slowest <N>] [--seed <u64>] [--seeds <N>] [--fuzz <N>] [--replay <last\|seed\|path>] [--cache-dir <dir>] [--no-tests=error\|ok\|warn] [--cc <cc>] [--symbols] [--offline] [--override <name>=<path>] [--json]` | Discover and execute `test` blocks with deterministic seeds, timing summaries, and failure replay. |
-| `stria emit-c <target> [-o <out.c>] [--lib] [--emit-header <out.h>] [--symbols] [--offline] [--override <name>=<path>]` | Emit standalone ISO C11 source and an optional C and C++23 library header. |
+| `stria emit-c <target> [-o <out.c>] [--lib] [--emit-header <out.h>] [--emit-cpp-header <out.hpp>] [--symbols] [--offline] [--override <name>=<path>]` | Emit standalone ISO C11 source with optional C11 and C++23 library headers. |
 | `stria lock [project_dir] [--offline]` | Generate or update `stria.lock` with deterministic SHA-256 digests, or verify it offline with `--offline`. |
 | `stria_selfhost build-native <target> -o <out_exe>` | Compile directly to a native x86-64 ELF64 executable using the self-hosted compiler. |
 | `stria new <dir> [--lib] [--name <pkg>]` | Create a new executable or library package with `stria.toml`, source entry, and `.gitignore`. |
@@ -83,8 +83,10 @@ Confine foreign code to modules listed under `ffi_modules` in `stria.toml`.
 
 ## Library emission
 
-Export public C-ABI functions, types, and constants from a Stria library module for C and C++ callers.
+Export public C-ABI functions, inherent `impl` methods, types, and constants from a Stria library module for C and C++ callers.
 
-- Build a static archive and header with `stria build <target> --emit staticlib --emit-header <out.h> -o <libfoo.a>`.
-- Build a shared library and header with `stria build <target> --emit cdylib --emit-header <out.h> -o <libfoo.so>`.
-- Emit C source and header without linking with `stria emit-c <target> --lib --emit-header <out.h> -o <out.c>`.
+- Build a static archive and headers with `stria build <target> --emit staticlib --emit-header <out.h> --emit-cpp-header <out.hpp> -o <libfoo.a>`.
+- Build a shared library and headers with `stria build <target> --emit cdylib --emit-header <out.h> --emit-cpp-header <out.hpp> -o <libfoo.so>`.
+- Emit C source and headers without linking with `stria emit-c <target> --lib --emit-header <out.h> --emit-cpp-header <out.hpp> -o <out.c>`.
+- Non-`Plain` public structs export as opaque owning handles with `_destroy` functions in C11 and move-only RAII classes in C++23.
+- `fails E` returns map to flat result structs in C11 and `std::expected` in C++23, and callback plus `userdata` pairs gain C++23 lambda overloads.

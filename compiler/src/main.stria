@@ -50,9 +50,9 @@ fn print_usage() {
     let _ = os.write_stderr("  stria parse <file.stria> [--json]\n")
     let _ = os.write_stderr("  stria check-syntax <file1.stria> [file2.stria ...] [--json]\n")
     let _ = os.write_stderr("  stria check <file.stria | dir | stria.toml> [--incremental] [--cache-stats] [--target <triple>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [--json]\n")
-    let _ = os.write_stderr("  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--target <triple>] [--lib] [--emit-header <out.h>] [--depfile <out.d>] [--offline] [--override <name>=<path>]\n")
+    let _ = os.write_stderr("  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--target <triple>] [--lib] [--emit-header <out.h>] [--emit-cpp-header <out.hpp>] [--depfile <out.d>] [--offline] [--override <name>=<path>]\n")
     let _ = os.write_stderr("  stria build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj | --emit-staticlib] [--link <lib>] [--rpath <dir>] [--dynamic-linker <path>] [--depfile <out.d>] [--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n")
-    let _ = os.write_stderr("  stria build [path] [-o <out>] [--backend=native|c] [--target <triple>] [--emit-obj | --emit-staticlib] [--release] [--emit <exe|staticlib|cdylib>] [--emit-lib] [--emit-header <out.h>] [--depfile <out.d>] [--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n")
+    let _ = os.write_stderr("  stria build [path] [-o <out>] [--backend=native|c] [--target <triple>] [--emit-obj | --emit-staticlib] [--release] [--emit <exe|staticlib|cdylib>] [--emit-lib] [--emit-header <out.h>] [--emit-cpp-header <out.hpp>] [--depfile <out.d>] [--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n")
     let _ = os.write_stderr("  stria run [path] [--backend=native|c] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [-- <args>...]\n")
     let _ = os.write_stderr("  stria test [path] [--filter <sub|/regex/> | --filter-regex <regex>] [--list] [--json] [--backend=native|c] [--offline] [--override <name>=<path>]\n")
     let _ = os.write_stderr("  stria lock [project_dir] [--offline]\n")
@@ -507,6 +507,8 @@ fn run_check_single(
                     keep_c: false,
                     has_header: false,
                     header_path: String.new(),
+                    has_cpp_header: false,
+                    cpp_header_path: String.new(),
                     export_prefix: String.new(),
                     cc_arg: String.new(),
                 }
@@ -648,6 +650,8 @@ fn run_emit_c(
     lib_mode: bool,
     header_path: Str,
     has_header_path: bool,
+    cpp_header_path: Str,
+    has_cpp_header_path: bool,
     depfile_path: Str,
     has_depfile: bool,
     in load_opts: modules.LoadOptions,
@@ -660,6 +664,7 @@ fn run_emit_c(
     let prog = modules.load_program_with_options(target, load_opts, inout sm, inout strings, inout pool, inout diags)
     var c_code = String.new()
     var header_code = String.new()
+    var cpp_header_code = String.new()
     if (!diag.has_errors(diags)) and (prog.entry_module_id != modules.INVALID_MOD) {
         let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
         if !diag.has_errors(diags) {
@@ -672,6 +677,9 @@ fn run_emit_c(
             }
             if has_header_path and (!diag.has_errors(diags)) {
                 header_code = emit_c.emit_program_c_header(strings, sr, String.as_str(prefix))
+            }
+            if has_cpp_header_path and (!diag.has_errors(diags)) {
+                cpp_header_code = emit_c.emit_program_cpp_header(strings, sr, String.as_str(prefix))
             }
         }
     }
@@ -689,6 +697,13 @@ fn run_emit_c(
     if has_header_path {
         if !os.write_file_atomic(header_path, String.as_str(header_code)) {
             let msg = String.fmt("error: cannot write header file '{}'\n", header_path)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        }
+    }
+    if has_cpp_header_path {
+        if !os.write_file_atomic(cpp_header_path, String.as_str(cpp_header_code)) {
+            let msg = String.fmt("error: cannot write C++ header file '{}'\n", cpp_header_path)
             let _ = os.write_stderr(String.as_str(msg))
             return 1
         }
@@ -721,6 +736,8 @@ fn run_emit_c(
             String.from_str(out_path)
         } else if has_header_path {
             String.from_str(header_path)
+        } else if has_cpp_header_path {
+            String.from_str(cpp_header_path)
         } else if !String.is_empty(default_name) {
             String.fmt("{}.c", String.as_str(default_name))
         } else {
@@ -816,6 +833,8 @@ fn run_build_native(
             keep_c: false,
             has_header: false,
             header_path: String.new(),
+            has_cpp_header: false,
+            cpp_header_path: String.new(),
             export_prefix: String.new(),
             cc_arg: String.new(),
         }
@@ -884,6 +903,8 @@ fn run_build_native(
             req_exec,
             false,
             "",
+            false,
+            "",
         ) {
             if has_depfile {
                 let deps = build_cache.collect_depfile_inputs(prog, pool, strings)
@@ -892,7 +913,7 @@ fn run_build_native(
                     let _ = os.write_stderr(String.as_str(msg))
                     return 1
                 }
-                build_cache.refresh_stale_output_mtimes(deps, out_path, false, "")
+                build_cache.refresh_stale_output_mtimes(deps, out_path, false, "", false, "")
             }
             if want_inc {
                 let msg = String.fmt("incremental build: {} cached, 0 rebuilt\n", Vec.len(prog.modules))
@@ -912,7 +933,7 @@ fn run_build_native(
                     return 1
                 }
             }
-            let _ = build_cache.store_build_cache_stamp(String.as_str(stamp_path), String.as_str(cache_key), out_path, false, "")
+            let _ = build_cache.store_build_cache_stamp(String.as_str(stamp_path), String.as_str(cache_key), out_path, false, "", false, "")
             let msg = String.fmt("incremental build: {} cached, 0 rebuilt\n", Vec.len(prog.modules))
             let _ = os.write_stdout(String.as_str(msg))
             return 0
@@ -993,7 +1014,7 @@ fn run_build_native(
         }
     }
     if (Vec.len(diags.items) == 0usize) and has_cache_dir and has_cache_key {
-        let _ = build_cache.store_build_cache_stamp(String.as_str(stamp_path), String.as_str(cache_key), out_path, false, "")
+        let _ = build_cache.store_build_cache_stamp(String.as_str(stamp_path), String.as_str(cache_key), out_path, false, "", false, "")
         if emit_obj and want_inc {
             let np = module_cache.native_object_cache_path(String.as_str(cache_dir), String.as_str(cache_key))
             let ns = module_cache.native_object_stamp_path(String.as_str(cache_dir), String.as_str(cache_key))
@@ -1075,6 +1096,8 @@ fn main(args: view [Str]) -> i32 needs Alloc {
         var lib_mode = false
         var header_path = ""
         var has_header = false
+        var cpp_header_path = ""
+        var has_cpp_header = false
         var depfile_path = ""
         var has_depfile = false
         var offline = false
@@ -1107,6 +1130,18 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             } else if (Slice.len(arg) >= 14usize) and (Slice.sub(arg, 0usize, 14usize) == "--emit-header=") {
                 header_path = Slice.sub(arg, 14usize, Slice.len(arg))
                 has_header = true
+                i = i + 1usize
+            } else if arg == "--emit-cpp-header" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("error: missing value for '--emit-cpp-header'\n")
+                    return 1
+                }
+                cpp_header_path = args[i + 1usize]
+                has_cpp_header = true
+                i = i + 2usize
+            } else if (Slice.len(arg) >= 18usize) and (Slice.sub(arg, 0usize, 18usize) == "--emit-cpp-header=") {
+                cpp_header_path = Slice.sub(arg, 18usize, Slice.len(arg))
+                has_cpp_header = true
                 i = i + 1usize
             } else if arg == "--depfile" {
                 if (i + 1usize) >= argc {
@@ -1174,12 +1209,20 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             let _ = os.write_stderr("error: '--emit-header' requires a non-empty path\n")
             return 1
         }
+        if has_cpp_header and (Slice.len(cpp_header_path) == 0usize) {
+            let _ = os.write_stderr("error: '--emit-cpp-header' requires a non-empty path\n")
+            return 1
+        }
         if has_depfile and (Slice.len(depfile_path) == 0usize) {
             let _ = os.write_stderr("stria emit-c: '--depfile' requires a non-empty path\n")
             return 1
         }
         if has_header and (!lib_mode) {
             let _ = os.write_stderr("error: '--emit-header' requires '--lib'\n")
+            return 1
+        }
+        if has_cpp_header and (!lib_mode) {
+            let _ = os.write_stderr("error: '--emit-cpp-header' requires '--lib'\n")
             return 1
         }
         if !has_target {
@@ -1205,6 +1248,8 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             lib_mode,
             header_path,
             has_header,
+            cpp_header_path,
+            has_cpp_header,
             depfile_path,
             has_depfile,
             load_opts,

@@ -9585,7 +9585,7 @@ private:
                                                   + "' inside 'impl' cannot use '@extern' or shader attributes");
                                 badImplAttr = true;
                             } else if (aname != "tailcall" && aname != "target" && aname != "no_drop_alloc"
-                                       && aname != "cold" && aname != "opt") {
+                                       && aname != "export" && aname != "cold" && aname != "opt") {
                                 m_diags.error("E_SEMA_UNKNOWN_ATTR", m_ast.spans[ait],
                                               "unknown function attribute '@" + std::string(aname) + "'");
                                 badImplAttr = true;
@@ -9641,6 +9641,9 @@ private:
                             fn.isPub = methodIsPub;
                             fn.hasBody = m_ast.d[item] != kInvalidNode;
                             fn.isImplMethod = true;
+                            if (entry.traitId == kInvalidTrait) {
+                                fn.implOwnerType = entry.concreteTargetType;
+                            }
                             fn.isTailCall = validateTailCallAttr(item, false, false, fn.hasBody);
                             fn.returnType = (m_ast.c[item] != kInvalidNode) ? resolveType(m_ast.c[item]) : kUnitType;
                             if (fn.returnType != kErrorType && containsShaderOnlyHandle(fn.returnType)) {

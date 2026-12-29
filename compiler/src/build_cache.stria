@@ -55,6 +55,8 @@ pub struct BuildCacheRequest {
     keep_c: bool,
     has_header: bool,
     header_path: String,
+    has_cpp_header: bool,
+    cpp_header_path: String,
     export_prefix: String,
     cc_arg: String,
 }
@@ -63,6 +65,7 @@ pub struct BuildCacheStamp {
     input_hash: String,
     output_hash: String,
     header_hash: String,
+    cpp_header_hash: String,
 }
 
 pub struct CheckCacheStamp {
@@ -607,6 +610,11 @@ pub fn compute_build_cache_key(
         let abs_hdr = manifest.path_abs(String.as_str(req.header_path))
         feed_field(inout h, "header_path", String.as_str(abs_hdr))
     }
+    if req.has_cpp_header {
+        feed_field(inout h, "has_cpp_header", "1")
+        let abs_cpp_hdr = manifest.path_abs(String.as_str(req.cpp_header_path))
+        feed_field(inout h, "cpp_header_path", String.as_str(abs_cpp_hdr))
+    }
     feed_field(inout h, "export_prefix", String.as_str(req.export_prefix))
     feed_env(inout h, "env_std", "STRIA_STD_DIR")
 
@@ -1086,13 +1094,19 @@ pub fn check_stamp_path(cache_dir: Str, input_path: Str) -> String needs Alloc {
 }
 
 pub fn format_build_stamp(in st: BuildCacheStamp) -> String needs Alloc {
-    String.fmt(
+    var out = String.fmt(
         "{}\ninput_hash={}\noutput_hash={}\nheader_hash={}\n",
         BUILD_SCHEMA,
         String.as_str(st.input_hash),
         String.as_str(st.output_hash),
         String.as_str(st.header_hash),
     )
+    if !String.is_empty(st.cpp_header_hash) {
+        String.push_str(inout out, "cpp_header_hash=")
+        String.push_str(inout out, String.as_str(st.cpp_header_hash))
+        String.push_str(inout out, "\n")
+    }
+    move out
 }
 
 pub fn split_lines_trim_cr(text: Str) -> Vec[String] needs Alloc {
@@ -1122,7 +1136,8 @@ pub fn split_lines_trim_cr(text: Str) -> Vec[String] needs Alloc {
 
 pub fn parse_build_stamp(text: Str) -> Option[BuildCacheStamp] needs Alloc {
     let lines = split_lines_trim_cr(text)
-    if Vec.len(lines) != 4usize {
+    let ln = Vec.len(lines)
+    if (ln != 4usize) and (ln != 5usize) {
         return Option.[BuildCacheStamp].None
     }
     if String.as_str(lines[0usize]) != BUILD_SCHEMA {
@@ -1138,6 +1153,18 @@ pub fn parse_build_stamp(text: Str) -> Option[BuildCacheStamp] needs Alloc {
     let ih = Slice.sub(l1, 11usize, Slice.len(l1))
     let oh = Slice.sub(l2, 12usize, Slice.len(l2))
     let hh = Slice.sub(l3, 12usize, Slice.len(l3))
+    var chh = String.new()
+    if ln == 5usize {
+        let l4 = String.as_str(lines[4usize])
+        if !tstr.starts_with(l4, "cpp_header_hash=") {
+            return Option.[BuildCacheStamp].None
+        }
+        let ch = Slice.sub(l4, 16usize, Slice.len(l4))
+        if (Slice.len(ch) > 0usize) and (!is_hex64_lower(ch)) {
+            return Option.[BuildCacheStamp].None
+        }
+        chh = String.from_str(ch)
+    }
     if (!is_hex64_lower(ih)) or (!is_hex64_lower(oh)) {
         return Option.[BuildCacheStamp].None
     }
@@ -1149,6 +1176,7 @@ pub fn parse_build_stamp(text: Str) -> Option[BuildCacheStamp] needs Alloc {
             input_hash: String.from_str(ih),
             output_hash: String.from_str(oh),
             header_hash: String.from_str(hh),
+            cpp_header_hash: move chh,
         },
     )
 }
@@ -1160,6 +1188,8 @@ pub fn verify_build_cache_hit(
     require_executable: bool,
     has_header: bool,
     header_path: Str,
+    has_cpp_header: bool,
+    cpp_header_path: Str,
 ) -> bool needs Alloc {
     if (Slice.len(stamp_path) == 0usize) or (Slice.len(output_path) == 0usize) or (!is_hex64_lower(expected_input_hash)) {
         return false
@@ -1199,6 +1229,20 @@ pub fn verify_build_cache_hit(
     } else if !String.is_empty(st.header_hash) {
         return false
     }
+    if has_cpp_header {
+        if String.is_empty(st.cpp_header_hash) {
+            return false
+        }
+        let actual_cpp_hdr = match sha256_file_hex(cpp_header_path) {
+            .Some(h) => move h,
+            .None => { return false }
+        }
+        if String.as_str(actual_cpp_hdr) != String.as_str(st.cpp_header_hash) {
+            return false
+        }
+    } else if !String.is_empty(st.cpp_header_hash) {
+        return false
+    }
     true
 }
 
@@ -1217,7 +1261,7 @@ pub fn verify_cached_internal_file_hit(stamp_path: Str, expected_input_hash: Str
     if String.as_str(st.input_hash) != expected_input_hash {
         return false
     }
-    if !String.is_empty(st.header_hash) {
+    if (!String.is_empty(st.header_hash)) or (!String.is_empty(st.cpp_header_hash)) {
         return false
     }
     let actual_out = match sha256_file_hex_nofollow(file_path) {
@@ -1233,6 +1277,8 @@ pub fn store_build_cache_stamp(
     output_path: Str,
     has_header: bool,
     header_path: Str,
+    has_cpp_header: bool,
+    cpp_header_path: Str,
 ) -> bool needs Alloc {
     if (Slice.len(stamp_path) == 0usize) or (!is_hex64_lower(input_hash)) {
         return false
@@ -1248,10 +1294,18 @@ pub fn store_build_cache_stamp(
             .None => { return false }
         }
     }
+    var cpp_hdr_hash = String.new()
+    if has_cpp_header {
+        match sha256_file_hex(cpp_header_path) {
+            .Some(h) => { cpp_hdr_hash = move h }
+            .None => { return false }
+        }
+    }
     let st = BuildCacheStamp.{
         input_hash: String.from_str(input_hash),
         output_hash: move out_hash,
         header_hash: move hdr_hash,
+        cpp_header_hash: move cpp_hdr_hash,
     }
     let text = format_build_stamp(st)
     os.write_file_atomic(stamp_path, String.as_str(text))
@@ -1325,6 +1379,7 @@ pub fn store_run_cached_artifact(cache_dir: Str, input_hash: Str, built_bin_path
         input_hash: String.from_str(input_hash),
         output_hash: move out_hash,
         header_hash: String.new(),
+        cpp_header_hash: String.new(),
     }
     let text = format_build_stamp(st)
     os.write_file_atomic(String.as_str(cached_stamp), String.as_str(text))
@@ -1795,7 +1850,14 @@ fn touch_file_mtime(file_path: Str) -> bool {
 }
 
 // Advances stale output and header mtimes on warm build-cache hits so Make and Ninja do not loop.
-pub fn refresh_stale_output_mtimes(in deps: Vec[String], out_path: Str, has_header: bool, header_path: Str) {
+pub fn refresh_stale_output_mtimes(
+    in deps: Vec[String],
+    out_path: Str,
+    has_header: bool,
+    header_path: Str,
+    has_cpp_header: bool,
+    cpp_header_path: Str,
+) {
     var has_max = false
     var max_dep_ns: i64 = 0i64
     let n = Vec.len(deps)
@@ -1819,6 +1881,12 @@ pub fn refresh_stale_output_mtimes(in deps: Vec[String], out_path: Str, has_head
         let (rc, _, _, hdr_ns) = linux.stat_info(header_path, true)
         if (rc == 0) and (hdr_ns < max_dep_ns) {
             let _ = touch_file_mtime(header_path)
+        }
+    }
+    if has_cpp_header and (Slice.len(cpp_header_path) > 0usize) {
+        let (rc, _, _, cpp_hdr_ns) = linux.stat_info(cpp_header_path, true)
+        if (rc == 0) and (cpp_hdr_ns < max_dep_ns) {
+            let _ = touch_file_mtime(cpp_header_path)
         }
     }
 }
@@ -1869,6 +1937,7 @@ test "build cache stamp roundtrip validation and file hashing" {
         input_hash: String.from_str(String.as_str(empty_h)),
         output_hash: String.from_str(String.as_str(abc_h)),
         header_hash: String.new(),
+        cpp_header_hash: String.new(),
     }
     let formatted = format_build_stamp(st)
     match parse_build_stamp(String.as_str(formatted)) {
@@ -1902,13 +1971,13 @@ test "build cache stamp roundtrip validation and file hashing" {
             assert(os.write_executable_file(String.as_str(out_bin), "binary-v1"))
 
             let stamp = build_stamp_path(String.as_str(cache_dir), String.as_str(out_bin))
-            assert(store_build_cache_stamp(String.as_str(stamp), String.as_str(empty_h), String.as_str(out_bin), false, ""))
-            assert(verify_build_cache_hit(String.as_str(stamp), String.as_str(empty_h), String.as_str(out_bin), true, false, ""))
-            assert(!verify_build_cache_hit(String.as_str(stamp), String.as_str(abc_h), String.as_str(out_bin), true, false, ""))
+            assert(store_build_cache_stamp(String.as_str(stamp), String.as_str(empty_h), String.as_str(out_bin), false, "", false, ""))
+            assert(verify_build_cache_hit(String.as_str(stamp), String.as_str(empty_h), String.as_str(out_bin), true, false, "", false, ""))
+            assert(!verify_build_cache_hit(String.as_str(stamp), String.as_str(abc_h), String.as_str(out_bin), true, false, "", false, ""))
 
             // Mutating the output binary invalidates the cache hit.
             assert(os.write_executable_file(String.as_str(out_bin), "binary-v2"))
-            assert(!verify_build_cache_hit(String.as_str(stamp), String.as_str(empty_h), String.as_str(out_bin), true, false, ""))
+            assert(!verify_build_cache_hit(String.as_str(stamp), String.as_str(empty_h), String.as_str(out_bin), true, false, "", false, ""))
 
             // Check stamp roundtrip.
             let cstamp = check_stamp_path(String.as_str(cache_dir), String.as_str(out_bin))
