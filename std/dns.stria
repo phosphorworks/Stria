@@ -73,6 +73,8 @@ pub struct Header {
     truncated: bool,
     recursion_desired: bool,
     recursion_available: bool,
+    authentic_data: bool,
+    checking_disabled: bool,
     rcode: RCode,
     qd_count: u16,
     an_count: u16,
@@ -265,7 +267,40 @@ fn vec_contains_usize(in xs: Vec[usize], target: usize) -> bool {
     false
 }
 
-// Encodes a DNS domain name into RFC 1035 wire labels terminated by a zero byte.
+fn append_escaped_label(inout out: Vec[u8], label: view [u8]) needs Alloc {
+    let n = Slice.len(label)
+    for i in 0usize..n {
+        let b = label[i]
+        if (b == '.') or (b == '\\') {
+            Vec.push(inout out, '\\')
+            Vec.push(inout out, b)
+        } else if (b < 0x21u8) or (b > 0x7Eu8) {
+            Vec.push(inout out, '\\')
+            Vec.push(inout out, '0' + (b / 100u8))
+            Vec.push(inout out, '0' + ((b / 10u8) % 10u8))
+            Vec.push(inout out, '0' + (b % 10u8))
+        } else {
+            Vec.push(inout out, b)
+        }
+    }
+}
+
+fn push_wire_label(inout out: Vec[u8], label: view [u8]) needs Alloc fails DnsError {
+    let llen = Slice.len(label)
+    if llen == 0usize {
+        fail DnsError.InvalidName
+    }
+    if llen > MAX_DNS_LABEL {
+        fail DnsError.LabelTooLong
+    }
+    if (Vec.len(out) + 1usize + llen + 1usize) > MAX_DNS_NAME_WIRE {
+        fail DnsError.NameTooLong
+    }
+    Vec.push(inout out, u8.trunc(llen))
+    Vec.extend_from_slice(inout out, label)
+}
+
+// Encodes a DNS domain name into binary-clean wire labels with RFC 1035 escapes.
 pub fn encode_name(name: Str) -> Vec[u8] needs Alloc fails DnsError {
     let raw_len = Slice.len(name)
     var out = Vec.[u8].with_capacity(raw_len + 2usize)
@@ -273,44 +308,51 @@ pub fn encode_name(name: Str) -> Vec[u8] needs Alloc fails DnsError {
         Vec.push(inout out, 0u8)
         return move out
     }
-    let eff_len = if name[raw_len - 1usize] == '.' { raw_len - 1usize } else { raw_len }
-    if eff_len == 0usize {
-        fail DnsError.InvalidName
-    }
 
+    var label = Vec.[u8].with_capacity(64usize)
     var pos: usize = 0usize
     loop {
-        var end = pos
-        loop {
-            if (end >= eff_len) or (name[end] == '.') {
-                break
-            }
-            end = end + 1usize
-        }
-        let llen = end - pos
-        if llen == 0usize {
-            fail DnsError.InvalidName
-        }
-        if llen > MAX_DNS_LABEL {
-            fail DnsError.LabelTooLong
-        }
-        for i in pos..end {
-            let b = name[i]
-            if (b < 0x21u8) or (b > 0x7Eu8) {
-                fail DnsError.InvalidName
-            }
-        }
-        if (Vec.len(out) + 1usize + llen + 1usize) > MAX_DNS_NAME_WIRE {
-            fail DnsError.NameTooLong
-        }
-        Vec.push(inout out, u8.trunc(llen))
-        Vec.extend_from_slice(inout out, Slice.sub(name, pos, end))
-        if end >= eff_len {
+        if pos >= raw_len {
             break
         }
-        pos = end + 1usize
+        let b = name[pos]
+        if b == '.' {
+            push_wire_label(inout out, Vec.as_slice(label))?
+            Vec.clear(inout label)
+            pos = pos + 1usize
+        } else if b == '\\' {
+            if (pos + 1usize) >= raw_len {
+                fail DnsError.InvalidName
+            }
+            let next = name[pos + 1usize]
+            if (next >= '0') and (next <= '9') {
+                if (pos + 3usize) >= raw_len {
+                    fail DnsError.InvalidName
+                }
+                let d1 = name[pos + 2usize]
+                let d2 = name[pos + 3usize]
+                if (d1 < '0') or (d1 > '9') or (d2 < '0') or (d2 > '9') {
+                    fail DnsError.InvalidName
+                }
+                let val: u32 = (u32.from(next - '0') * 100u32) + (u32.from(d1 - '0') * 10u32) + u32.from(d2 - '0')
+                if val > 255u32 {
+                    fail DnsError.InvalidName
+                }
+                Vec.push(inout label, u8.trunc(val))
+                pos = pos + 4usize
+            } else {
+                Vec.push(inout label, next)
+                pos = pos + 2usize
+            }
+        } else {
+            Vec.push(inout label, b)
+            pos = pos + 1usize
+        }
     }
 
+    if Vec.len(label) > 0usize {
+        push_wire_label(inout out, Vec.as_slice(label))?
+    }
     Vec.push(inout out, 0u8)
     move out
 }
@@ -389,16 +431,10 @@ pub fn decode_name(pkt: view [u8], offset: usize) -> (String, usize) needs Alloc
                 fail DnsError.CompressionLoop
             }
             Vec.push(inout visited, pos)
-            for i in (pos + 1usize)..(pos + 1usize + llen) {
-                let b = pkt[i]
-                if (b == '.') or (b < 0x21u8) or (b > 0x7Eu8) {
-                    fail DnsError.InvalidName
-                }
-            }
             if Vec.len(out) > 0usize {
                 Vec.push(inout out, '.')
             }
-            Vec.extend_from_slice(inout out, Slice.sub(pkt, pos + 1usize, pos + 1usize + llen))
+            append_escaped_label(inout out, Slice.sub(pkt, pos + 1usize, pos + 1usize + llen))
             pos = pos + 1usize + llen
         }
     }
@@ -461,9 +497,59 @@ fn decode_rr_section(pkt: view [u8], start: usize, count: usize) -> (Vec[Record]
 fn strip_trailing_dot(s: Str) -> Str {
     let n = Slice.len(s)
     if (n > 0usize) and (s[n - 1usize] == '.') {
-        Slice.sub(s, 0usize, n - 1usize)
+        var bs: usize = 0usize
+        var i = n - 1usize
+        loop {
+            if (i == 0usize) or (s[i - 1usize] != '\\') {
+                break
+            }
+            bs = bs + 1usize
+            i = i - 1usize
+        }
+        if (bs % 2usize) == 0usize {
+            return Slice.sub(s, 0usize, n - 1usize)
+        }
+    }
+    s
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 'A') and (b <= 'Z') {
+        b + 32u8
     } else {
-        s
+        b
+    }
+}
+
+fn wire_names_eq_ci(a: view [u8], b: view [u8]) -> bool {
+    let n = Slice.len(a)
+    if n != Slice.len(b) {
+        return false
+    }
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            return true
+        }
+        let la = a[pos]
+        let lb = b[pos]
+        if la != lb {
+            return false
+        }
+        pos = pos + 1usize
+        if la == 0u8 {
+            return pos == n
+        }
+        let llen = usize.from(la)
+        if (pos + llen) > n {
+            return false
+        }
+        for i in 0usize..llen {
+            if ascii_lower_byte(a[pos + i]) != ascii_lower_byte(b[pos + i]) {
+                return false
+            }
+        }
+        pos = pos + llen
     }
 }
 
@@ -480,17 +566,21 @@ fn socket_addr_eq(in a: addr.SocketAddr, in b: addr.SocketAddr) -> bool {
     }
 }
 
-fn verify_dns_response(in resp: Message, id: u16, name: Str, qtype: u16) fails DnsError {
+fn verify_dns_response(in resp: Message, id: u16, name: Str, qtype: u16) needs Alloc fails DnsError {
     if (resp.header.id != id) or (!resp.header.is_response) {
         fail DnsError.ResponseMismatch
     }
     if Vec.len(resp.questions) > 0usize {
-        let got_name = strip_trailing_dot(String.as_str(resp.questions[0usize].name))
-        let want_name = strip_trailing_dot(name)
-        if (resp.questions[0usize].qtype != qtype) or
-            (resp.questions[0usize].qclass != CLASS_IN) or
-            (!str.eq_ignore_ascii_case(got_name, want_name))
-        {
+        if (resp.questions[0usize].qtype != qtype) or (resp.questions[0usize].qclass != CLASS_IN) {
+            fail DnsError.ResponseMismatch
+        }
+        let got_wire = encode_name(String.as_str(resp.questions[0usize].name)) catch |_| {
+            fail DnsError.ResponseMismatch
+        }
+        let want_wire = encode_name(name) catch |_| {
+            fail DnsError.ResponseMismatch
+        }
+        if !wire_names_eq_ci(Vec.as_slice(got_wire), Vec.as_slice(want_wire)) {
             fail DnsError.ResponseMismatch
         }
     }
@@ -681,6 +771,12 @@ impl Message {
         if msg.header.recursion_available {
             flags = flags | 0x0080u16
         }
+        if msg.header.authentic_data {
+            flags = flags | 0x0020u16
+        }
+        if msg.header.checking_disabled {
+            flags = flags | 0x0010u16
+        }
         flags = flags | u16.from(rcode_to_u8(msg.header.rcode) & 0x0Fu8)
 
         var out = Vec.[u8].with_capacity(64usize)
@@ -721,6 +817,8 @@ impl Message {
                 truncated: false,
                 recursion_desired: true,
                 recursion_available: false,
+                authentic_data: false,
+                checking_disabled: false,
                 rcode: RCode.NoError,
                 qd_count: 1u16,
                 an_count: 0u16,
@@ -819,6 +917,8 @@ impl Message {
             truncated: (flags & 0x0200u16) != 0u16,
             recursion_desired: (flags & 0x0100u16) != 0u16,
             recursion_available: (flags & 0x0080u16) != 0u16,
+            authentic_data: (flags & 0x0020u16) != 0u16,
+            checking_disabled: (flags & 0x0010u16) != 0u16,
             rcode: rcode_from_u8(u8.trunc(flags & 0x0Fu16)),
             qd_count: qd_count,
             an_count: an_count,
@@ -1183,16 +1283,10 @@ fn decode_name_uncompressed(pkt: view [u8], offset: usize) -> (String, usize) ne
         if wire_len > MAX_DNS_NAME_WIRE {
             fail DnsError.NameTooLong
         }
-        for i in (pos + 1usize)..(pos + 1usize + llen) {
-            let b = pkt[i]
-            if (b == '.') or (b < 0x21u8) or (b > 0x7Eu8) {
-                fail DnsError.InvalidName
-            }
-        }
         if Vec.len(out) > 0usize {
             Vec.push(inout out, '.')
         }
-        Vec.extend_from_slice(inout out, Slice.sub(pkt, pos + 1usize, pos + 1usize + llen))
+        append_escaped_label(inout out, Slice.sub(pkt, pos + 1usize, pos + 1usize + llen))
         pos = pos + 1usize + llen
     }
 }
@@ -1674,6 +1768,8 @@ fn empty_dns_message() -> Message {
             truncated: false,
             recursion_desired: false,
             recursion_available: false,
+            authentic_data: false,
+            checking_disabled: false,
             rcode: RCode.NoError,
             qd_count: 0u16,
             an_count: 0u16,
@@ -1836,6 +1932,8 @@ test "dns wire codec compression pointers loop rejection record types and loopba
             truncated: false,
             recursion_desired: true,
             recursion_available: true,
+            authentic_data: false,
+            checking_disabled: false,
             rcode: RCode.NoError,
             qd_count: 0u16,
             an_count: 4u16,
@@ -1924,6 +2022,8 @@ test "dns wire codec compression pointers loop rejection record types and loopba
                     truncated: false,
                     recursion_desired: true,
                     recursion_available: true,
+                    authentic_data: false,
+                    checking_disabled: false,
                     rcode: RCode.NoError,
                     qd_count: 1u16,
                     an_count: 1u16,
@@ -1988,28 +2088,30 @@ test "dns wire codec compression pointers loop rejection record types and loopba
     }
     assert(saw_res80)
 
-    // Decoded label containing '.' or control byte fails with InvalidName.
+    // Binary-clean labels escape dot and control bytes cleanly per RFC 2181 Section 11.
     let dot_lbl: [u8; 5] = [3u8, 'a', '.', 'b', 0u8]
-    var saw_dot_lbl = false
-    let _ = decode_name(Slice.as_view(dot_lbl), 0usize) catch |e| {
-        match e {
-            .InvalidName => { saw_dot_lbl = true },
-            _ => {},
-        }
+    let (dot_dec, dot_end) = decode_name(Slice.as_view(dot_lbl), 0usize) catch |_| {
+        assert(false)
         (String.new(), 0usize)
     }
-    assert(saw_dot_lbl)
+    assert((String.as_str(dot_dec) == "a\\.b") and (dot_end == 5usize))
+    let dot_re = encode_name(String.as_str(dot_dec)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert((Vec.len(dot_re) == 5usize) and (dot_re[0usize] == 3u8) and (dot_re[2usize] == '.'))
 
     let ctl_lbl: [u8; 4] = [2u8, 'a', 0x0Au8, 0u8]
-    var saw_ctl_lbl = false
-    let _ = decode_name(Slice.as_view(ctl_lbl), 0usize) catch |e| {
-        match e {
-            .InvalidName => { saw_ctl_lbl = true },
-            _ => {},
-        }
+    let (ctl_dec, ctl_end) = decode_name(Slice.as_view(ctl_lbl), 0usize) catch |_| {
+        assert(false)
         (String.new(), 0usize)
     }
-    assert(saw_ctl_lbl)
+    assert((String.as_str(ctl_dec) == "a\\010") and (ctl_end == 4usize))
+    let ctl_re = encode_name(String.as_str(ctl_dec)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert((Vec.len(ctl_re) == 4usize) and (ctl_re[0usize] == 2u8) and (ctl_re[2usize] == 0x0Au8))
 
     // Inflated answer count in header fails with TruncatedPacket.
     let inflated_hdr: [u8; 12] = [
@@ -2071,6 +2173,8 @@ test "dns wire codec compression pointers loop rejection record types and loopba
                     truncated: false,
                     recursion_desired: true,
                     recursion_available: true,
+                    authentic_data: false,
+                    checking_disabled: false,
                     rcode: RCode.NoError,
                     qd_count: 1u16,
                     an_count: 0u16,
@@ -2548,6 +2652,32 @@ test "dns extended records compression pointers hosts file and resolv conf parse
 
     let clamp_high = parse_resolv_conf("options ndots:99 timeout:99999999999 attempts:99999999999\n")
     assert((clamp_high.ndots == 15u32) and (clamp_high.timeout_secs == 30u32) and (clamp_high.attempts == 5u32))
+
+    // Binary-clean DNS name verification matches decimal and backslash escapes with ASCII case-folding.
+    assert(strip_trailing_dot("a\\.") == "a\\.")
+    assert(strip_trailing_dot("a\\..") == "a\\.")
+    assert(strip_trailing_dot("a\\\\.") == "a\\\\")
+
+    var resp_esc = Message.new_query(0x4242u16, "a\\.b", TYPE_A)
+    resp_esc.header.is_response = true
+    verify_dns_response(in resp_esc, 0x4242u16, "A\\046B.", TYPE_A) catch |_| {
+        assert(false)
+    }
+
+    var resp_dot = Message.new_query(0x4243u16, "a\\.", TYPE_A)
+    resp_dot.header.is_response = true
+    verify_dns_response(in resp_dot, 0x4243u16, "A\\..", TYPE_A) catch |_| {
+        assert(false)
+    }
+
+    var saw_esc_mismatch = false
+    verify_dns_response(in resp_esc, 0x4242u16, "a.b", TYPE_A) catch |e| {
+        match e {
+            .ResponseMismatch => { saw_esc_mismatch = true },
+            _ => assert(false),
+        }
+    }
+    assert(saw_esc_mismatch)
 }
 
 test "dns extended records and config parsers have zero leaks" {

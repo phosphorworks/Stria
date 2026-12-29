@@ -19,6 +19,29 @@ import std/traits as traits
 const UUID_HASH_SEED: u64 = 0x9E3779B97F4A7C15u64
 const V7_MAX_MS: u64 = 0x0000_FFFF_FFFF_FFFFu64
 const V7_COUNTER_MASK: u16 = 0x0FFFu16
+const UUID_TS_60_MASK: u64 = 0x0FFF_FFFF_FFFF_FFFFu64
+
+// Seconds between the Gregorian UUID epoch (1582-10-15) and the Unix epoch (1970-01-01).
+pub const GREGORIAN_EPOCH_OFFSET_SECS: i64 = 12219292800i64
+
+// Converts Unix seconds and subsecond nanoseconds into 60-bit Gregorian 100-ns ticks, saturating at bounds.
+pub fn unix_to_gregorian_100ns(unix_secs: i64, subsec_nanos: u32) -> u64 {
+    if unix_secs < -GREGORIAN_EPOCH_OFFSET_SECS {
+        return 0u64
+    }
+    let max_g_secs: u64 = UUID_TS_60_MASK / 10000000u64
+    let max_unix_secs: i64 = i64.trunc(max_g_secs) - GREGORIAN_EPOCH_OFFSET_SECS
+    if unix_secs > max_unix_secs {
+        return UUID_TS_60_MASK
+    }
+    let g_secs = u64.trunc(unix_secs + GREGORIAN_EPOCH_OFFSET_SECS)
+    let base_ticks = g_secs * 10000000u64
+    let sub_ticks = u64.from(subsec_nanos / 100u32)
+    if sub_ticks >= (UUID_TS_60_MASK - base_ticks) {
+        return UUID_TS_60_MASK
+    }
+    base_ticks + sub_ticks
+}
 
 pub enum UuidError {
     InvalidLength,
@@ -95,6 +118,180 @@ fn parse_hex_byte(s: Str, off: usize) -> u8 fails UuidError {
     let hi = hex_nibble(s[off])?
     let lo = hex_nibble(s[off + 1usize])?
     (hi << 4u8) | lo
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 'A') and (b <= 'Z') {
+        return b + 32u8
+    }
+    b
+}
+
+fn has_urn_uuid_prefix(s: Str) -> bool {
+    let want: Str = "urn:uuid:"
+    if Slice.len(s) < 9usize {
+        return false
+    }
+    for i in 0usize..9usize {
+        if ascii_lower_byte(s[i]) != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+@flat
+struct Md5Words16 {
+    words: [u32; 16],
+}
+
+@flat
+struct Md5Block64 {
+    bytes: [u8; 64],
+}
+
+@flat
+struct Md5State {
+    h: [u32; 4],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+fn md5_rotl32(v: u32, bits: u32) -> u32 {
+    (v << bits) | (v >> (32u32 - bits))
+}
+
+fn md5_compress(inout st: Md5State, blk: view [u8]) {
+    let k: [u32; 64] = [
+        0xD76AA478u32, 0xE8C7B756u32, 0x242070DBu32, 0xC1BDCEEEu32,
+        0xF57C0FAFu32, 0x4787C62Au32, 0xA8304613u32, 0xFD469501u32,
+        0x698098D8u32, 0x8B44F7AFu32, 0xFFFF5BB1u32, 0x895CD7BEu32,
+        0x6B901122u32, 0xFD987193u32, 0xA679438Eu32, 0x49B40821u32,
+        0xF61E2562u32, 0xC040B340u32, 0x265E5A51u32, 0xE9B6C7AAu32,
+        0xD62F105Du32, 0x02441453u32, 0xD8A1E681u32, 0xE7D3FBC8u32,
+        0x21E1CDE6u32, 0xC33707D6u32, 0xF4D50D87u32, 0x455A14EDu32,
+        0xA9E3E905u32, 0xFCEFA3F8u32, 0x676F02D9u32, 0x8D2A4C8Au32,
+        0xFFFA3942u32, 0x8771F681u32, 0x6D9D6122u32, 0xFDE5380Cu32,
+        0xA4BEEA44u32, 0x4BDECFA9u32, 0xF6BB4B60u32, 0xBEBFBC70u32,
+        0x289B7EC6u32, 0xEAA127FAu32, 0xD4EF3085u32, 0x04881D05u32,
+        0xD9D4D039u32, 0xE6DB99E5u32, 0x1FA27CF8u32, 0xC4AC5665u32,
+        0xF4292244u32, 0x432AFF97u32, 0xAB9423A7u32, 0xFC93A039u32,
+        0x655B59C3u32, 0x8F0CCC92u32, 0xFFEFF47Du32, 0x85845DD1u32,
+        0x6FA87E4Fu32, 0xFE2CE6E0u32, 0xA3014314u32, 0x4E0811A1u32,
+        0xF7537E82u32, 0xBD3AF235u32, 0x2AD7D2BBu32, 0xEB86D391u32,
+    ]
+    let s: [u32; 64] = [
+        7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+        7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+        5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32,
+        5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32,
+        4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+        4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+        6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+        6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+    ]
+    var mw = Md5Words16.{ ..zeroed }
+    for i in 0usize..16usize {
+        mw.words[i] = bin.read_u32_le(blk, i * 4usize)
+    }
+    var a = st.h[0usize]
+    var b = st.h[1usize]
+    var c = st.h[2usize]
+    var d = st.h[3usize]
+    for i in 0usize..64usize {
+        var f: u32 = 0u32
+        var g: usize = 0usize
+        if i < 16usize {
+            f = (b & c) | ((~b) & d)
+            g = i
+        } else if i < 32usize {
+            f = (d & b) | ((~d) & c)
+            g = ((5usize * i) + 1usize) & 15usize
+        } else if i < 48usize {
+            f = b ^ c ^ d
+            g = ((3usize * i) + 5usize) & 15usize
+        } else {
+            f = c ^ (b | (~d))
+            g = (7usize * i) & 15usize
+        }
+        let tmp = d
+        d = c
+        c = b
+        b = b +% md5_rotl32(a +% f +% k[i] +% mw.words[g], s[i])
+        a = tmp
+    }
+    st.h[0usize] = st.h[0usize] +% a
+    st.h[1usize] = st.h[1usize] +% b
+    st.h[2usize] = st.h[2usize] +% c
+    st.h[3usize] = st.h[3usize] +% d
+}
+
+fn md5_new() -> Md5State {
+    var st = Md5State.{ ..zeroed }
+    st.h[0usize] = 0x67452301u32
+    st.h[1usize] = 0xEFCDAB89u32
+    st.h[2usize] = 0x98BADCFEu32
+    st.h[3usize] = 0x10325476u32
+    st
+}
+
+fn md5_update(inout st: Md5State, data: view [u8]) {
+    let n = Slice.len(data)
+    st.total_len = st.total_len +% u64.from(n)
+    var pos: usize = 0usize
+    if st.buf_len > 0usize {
+        let space = 64usize - st.buf_len
+        let take = if n < space { n } else { space }
+        for i in 0usize..take {
+            st.buf[st.buf_len + i] = data[i]
+        }
+        st.buf_len = st.buf_len + take
+        pos = take
+        if st.buf_len < 64usize {
+            return
+        }
+        let bcopy = st.buf
+        md5_compress(inout st, Slice.as_view(bcopy))
+        st.buf_len = 0usize
+    }
+    loop {
+        if (n - pos) < 64usize {
+            break
+        }
+        md5_compress(inout st, Slice.sub(data, pos, pos + 64usize))
+        pos = pos + 64usize
+    }
+    let rem = n - pos
+    for i in 0usize..rem {
+        st.buf[i] = data[pos + i]
+    }
+    st.buf_len = rem
+}
+
+fn md5_finish(inout st: Md5State) -> [u8; 16] {
+    let bit_len = st.total_len *% 8u64
+    let pad: [u8; 1] = [0x80u8]
+    md5_update(inout st, Slice.as_view(pad))
+    let zeros = Md5Block64.{ ..zeroed }
+    let zcount = if st.buf_len <= 56usize { 56usize - st.buf_len } else { 120usize - st.buf_len }
+    if zcount > 0usize {
+        md5_update(inout st, Slice.sub(Slice.as_view(zeros.bytes), 0usize, zcount))
+    }
+    var len_bytes = Buf8.{ ..zeroed }
+    for i in 0usize..8usize {
+        len_bytes.bytes[i] = u8.trunc((bit_len >> u64.from(i * 8usize)) & 0xFFu64)
+    }
+    md5_update(inout st, Slice.as_view(len_bytes.bytes))
+    var out = Buf16.{ ..zeroed }
+    for w in 0usize..4usize {
+        let v = st.h[w]
+        out.bytes[w * 4usize] = u8.trunc(v & 0xFFu32)
+        out.bytes[(w * 4usize) + 1usize] = u8.trunc((v >> 8u32) & 0xFFu32)
+        out.bytes[(w * 4usize) + 2usize] = u8.trunc((v >> 16u32) & 0xFFu32)
+        out.bytes[(w * 4usize) + 3usize] = u8.trunc((v >> 24u32) & 0xFFu32)
+    }
+    out.bytes
 }
 
 impl Uuid {
@@ -202,8 +399,8 @@ impl Uuid {
         u
     }
 
-    // Parses a canonical 36-character hyphenated hexadecimal UUID string.
-    pub fn parse(s: Str) -> Self fails UuidError {
+    // Parses a strict 36-character canonical hyphenated hexadecimal UUID string.
+    pub fn parse_hyphenated(s: Str) -> Self fails UuidError {
         if Slice.len(s) != 36usize {
             fail UuidError.InvalidLength
         }
@@ -228,6 +425,34 @@ impl Uuid {
         u.bytes[14usize] = parse_hex_byte(s, 32usize)?
         u.bytes[15usize] = parse_hex_byte(s, 34usize)?
         u
+    }
+
+    // Parses canonical hyphenated, 32-hex simple, braced, or case-insensitive URN UUID text.
+    pub fn parse(s: Str) -> Self fails UuidError {
+        let n = Slice.len(s)
+        if n == 36usize {
+            return Self.parse_hyphenated(s)?
+        }
+        if n == 32usize {
+            var u = Self.{ ..zeroed }
+            for i in 0usize..16usize {
+                u.bytes[i] = parse_hex_byte(s, i * 2usize)?
+            }
+            return u
+        }
+        if n == 38usize {
+            if (s[0usize] != '{') or (s[37usize] != '}') {
+                fail UuidError.InvalidHyphen
+            }
+            return Self.parse_hyphenated(Slice.sub(s, 1usize, 37usize))?
+        }
+        if n == 45usize {
+            if !has_urn_uuid_prefix(s) {
+                fail UuidError.InvalidHyphen
+            }
+            return Self.parse_hyphenated(Slice.sub(s, 9usize, 45usize))?
+        }
+        fail UuidError.InvalidLength
     }
 
     // Formats u as a lowercase canonical 8-4-4-4-12 UUID string.
@@ -276,6 +501,68 @@ impl Uuid {
     pub fn format_urn(u: Self) -> String needs Alloc {
         let canon = Self.format(u)
         String.fmt("urn:uuid:{}", String.as_str(canon))
+    }
+
+    // Formats u as a braced canonical UUID ("{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}").
+    pub fn format_braced(u: Self) -> String needs Alloc {
+        let canon = Self.format(u)
+        var out = String.with_capacity(38usize)
+        String.push_str(inout out, "{")
+        String.push_str(inout out, String.as_str(canon))
+        String.push_str(inout out, "}")
+        move out
+    }
+
+    // Builds an RFC 9562 version 1 Gregorian time-based UUID from 60-bit 100-ns ticks, clock_seq, and node.
+    pub fn new_v1(ts_100ns: u64, clock_seq: u16, node: [u8; 6]) -> Self {
+        let ts = ts_100ns & UUID_TS_60_MASK
+        var u = Self.{ ..zeroed }
+        u.bytes[0usize] = u8.trunc((ts >> 24u64) & 0xFFu64)
+        u.bytes[1usize] = u8.trunc((ts >> 16u64) & 0xFFu64)
+        u.bytes[2usize] = u8.trunc((ts >> 8u64) & 0xFFu64)
+        u.bytes[3usize] = u8.trunc(ts & 0xFFu64)
+        u.bytes[4usize] = u8.trunc((ts >> 40u64) & 0xFFu64)
+        u.bytes[5usize] = u8.trunc((ts >> 32u64) & 0xFFu64)
+        u.bytes[6usize] = 0x10u8 | u8.trunc((ts >> 56u64) & 0x0Fu64)
+        u.bytes[7usize] = u8.trunc((ts >> 48u64) & 0xFFu64)
+        u.bytes[8usize] = 0x80u8 | u8.trunc((clock_seq >> 8u16) & 0x3Fu16)
+        u.bytes[9usize] = u8.trunc(clock_seq & 0xFFu16)
+        for i in 0usize..6usize {
+            u.bytes[10usize + i] = node[i]
+        }
+        u
+    }
+
+    // Builds an RFC 9562 version 3 MD5 namespace UUID from namespace and name bytes.
+    pub fn new_v3(namespace: Self, name: view [u8]) -> Self {
+        var st = md5_new()
+        md5_update(inout st, Slice.as_view(namespace.bytes))
+        md5_update(inout st, name)
+        let digest = md5_finish(inout st)
+        var u = Self.{ bytes: digest }
+        u.bytes[6usize] = (u.bytes[6usize] & 0x0Fu8) | 0x30u8
+        u.bytes[8usize] = (u.bytes[8usize] & 0x3Fu8) | 0x80u8
+        u
+    }
+
+    // Builds an RFC 9562 version 6 reordered Gregorian time UUID from 60-bit 100-ns ticks, clock_seq, and node.
+    pub fn new_v6(ts_100ns: u64, clock_seq: u16, node: [u8; 6]) -> Self {
+        let ts = ts_100ns & UUID_TS_60_MASK
+        var u = Self.{ ..zeroed }
+        u.bytes[0usize] = u8.trunc((ts >> 52u64) & 0xFFu64)
+        u.bytes[1usize] = u8.trunc((ts >> 44u64) & 0xFFu64)
+        u.bytes[2usize] = u8.trunc((ts >> 36u64) & 0xFFu64)
+        u.bytes[3usize] = u8.trunc((ts >> 28u64) & 0xFFu64)
+        u.bytes[4usize] = u8.trunc((ts >> 20u64) & 0xFFu64)
+        u.bytes[5usize] = u8.trunc((ts >> 12u64) & 0xFFu64)
+        u.bytes[6usize] = 0x60u8 | u8.trunc((ts >> 8u64) & 0x0Fu64)
+        u.bytes[7usize] = u8.trunc(ts & 0xFFu64)
+        u.bytes[8usize] = 0x80u8 | u8.trunc((clock_seq >> 8u16) & 0x3Fu16)
+        u.bytes[9usize] = u8.trunc(clock_seq & 0xFFu16)
+        for i in 0usize..6usize {
+            u.bytes[10usize + i] = node[i]
+        }
+        u
     }
 
     // Builds an RFC 9562 version 5 SHA-1 namespace UUID from namespace and name bytes.

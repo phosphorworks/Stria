@@ -5,6 +5,7 @@ module std/mime
 
 // Portable RFC 9110 media types, extension lookup, and RFC 7578 multipart/form-data codec.
 
+import std/encoding/base64 as base64
 import std/io/stream as stream
 import std/mem as mem
 import std/text/str as str
@@ -1117,6 +1118,361 @@ pub fn decode_rfc5987(raw: Str) -> String needs Alloc fails MimeError {
             Vec.push(inout out, 0xC0u8 | (ch >> 6u8))
             Vec.push(inout out, 0x80u8 | (ch & 0x3Fu8))
         }
+    }
+    String.from_str(Vec.as_slice(out))
+}
+
+fn push_upper_hex_byte(inout out: String, prefix: u8, b: u8) needs Alloc {
+    let digits: Str = "0123456789ABCDEF"
+    push_byte_mime(inout out, prefix)
+    push_byte_mime(inout out, digits[usize.from((b >> 4u8) & 0x0Fu8)])
+    push_byte_mime(inout out, digits[usize.from(b & 0x0Fu8)])
+}
+
+// Encodes charset, language, and value as an RFC 5987 extended parameter string.
+pub fn encode_rfc5987(charset: Str, lang: Str, value: Str) -> String needs Alloc fails MimeError {
+    let is_utf8 = str.eq_ignore_ascii_case(charset, "UTF-8")
+    let is_latin1 = str.eq_ignore_ascii_case(charset, "ISO-8859-1")
+    if (!is_utf8) and (!is_latin1) {
+        fail MimeError.InvalidParameter
+    }
+    let llen = Slice.len(lang)
+    for i in 0usize..llen {
+        if !is_lang_char(lang[i]) {
+            fail MimeError.InvalidParameter
+        }
+    }
+    if !utf8.is_valid_utf8(value) {
+        fail MimeError.InvalidParameter
+    }
+    let vlen = Slice.len(value)
+    var out = String.with_capacity(Slice.len(charset) + llen + 2usize + (vlen * 3usize))
+    String.push_str(inout out, charset)
+    push_byte_mime(inout out, '\'')
+    String.push_str(inout out, lang)
+    push_byte_mime(inout out, '\'')
+    if is_utf8 {
+        for i in 0usize..vlen {
+            let b = value[i]
+            if ((b < 0x20u8) and (b != '\t')) or (b == 0x7Fu8) {
+                fail MimeError.HeaderInjection
+            }
+            if is_rfc5987_attr_char(b) {
+                push_byte_mime(inout out, b)
+            } else {
+                push_upper_hex_byte(inout out, '%', b)
+            }
+        }
+        return move out
+    }
+
+    var pos: usize = 0usize
+    loop {
+        if pos >= vlen {
+            break
+        }
+        let b0 = value[pos]
+        var cp: u32 = 0u32
+        if b0 < 0x80u8 {
+            cp = u32.from(b0)
+            pos = pos + 1usize
+        } else if ((b0 & 0xE0u8) == 0xC0u8) and ((pos + 1usize) < vlen) {
+            cp = (u32.from(b0 & 0x1Fu8) << 6u32) | u32.from(value[pos + 1usize] & 0x3Fu8)
+            pos = pos + 2usize
+        } else {
+            fail MimeError.InvalidParameter
+        }
+        if cp > 0xFFu32 {
+            fail MimeError.InvalidParameter
+        }
+        let b = u8.trunc(cp)
+        if ((b < 0x20u8) and (b != '\t')) or (b == 0x7Fu8) {
+            fail MimeError.HeaderInjection
+        }
+        if is_rfc5987_attr_char(b) {
+            push_byte_mime(inout out, b)
+        } else {
+            push_upper_hex_byte(inout out, '%', b)
+        }
+    }
+    move out
+}
+
+// Encodes bytes into RFC 2045 Section 6.7 Quoted-Printable with 76-character soft breaks.
+pub fn encode_quoted_printable(input: view [u8]) -> String needs Alloc {
+    let n = Slice.len(input)
+    var out = String.with_capacity(n + (n / 4usize))
+    var line_len: usize = 0usize
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let b = input[pos]
+        if (b == '\r') and ((pos + 1usize) < n) and (input[pos + 1usize] == '\n') {
+            String.push_str(inout out, "\r\n")
+            line_len = 0usize
+            pos = pos + 2usize
+            continue
+        }
+        let at_eol = ((pos + 1usize) == n) or
+            (((pos + 2usize) < n) and (input[pos + 1usize] == '\r') and (input[pos + 2usize] == '\n'))
+        let is_plain_lit = (b >= 0x21u8) and (b <= 0x7Eu8) and (b != '=')
+        let is_ws_lit = ((b == ' ') or (b == '\t')) and (!at_eol)
+        if is_plain_lit or is_ws_lit {
+            if (line_len + 1usize) > 75usize {
+                String.push_str(inout out, "=\r\n")
+                line_len = 0usize
+            }
+            push_byte_mime(inout out, b)
+            line_len = line_len + 1usize
+        } else {
+            if (line_len + 3usize) > 75usize {
+                String.push_str(inout out, "=\r\n")
+                line_len = 0usize
+            }
+            push_upper_hex_byte(inout out, '=', b)
+            line_len = line_len + 3usize
+        }
+        pos = pos + 1usize
+    }
+    move out
+}
+
+// Decodes RFC 2045 Section 6.7 Quoted-Printable text, handling soft line breaks and hex escapes.
+pub fn decode_quoted_printable(input: Str) -> Vec[u8] needs Alloc fails MimeError {
+    let n = Slice.len(input)
+    var out = Vec.[u8].with_capacity(n)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let b = input[pos]
+        if b == '=' {
+            var scan = pos + 1usize
+            loop {
+                if (scan >= n) or ((input[scan] != ' ') and (input[scan] != '\t')) {
+                    break
+                }
+                scan = scan + 1usize
+            }
+            if (scan < n) and (input[scan] == '\n') {
+                pos = scan + 1usize
+                continue
+            }
+            if ((scan + 1usize) < n) and (input[scan] == '\r') and (input[scan + 1usize] == '\n') {
+                pos = scan + 2usize
+                continue
+            }
+            if (pos + 2usize) >= n {
+                fail MimeError.InvalidParameter
+            }
+            let hi = hex_nibble_mime(input[pos + 1usize])?
+            let lo = hex_nibble_mime(input[pos + 2usize])?
+            Vec.push(inout out, (hi << 4u8) | lo)
+            pos = pos + 3usize
+        } else {
+            Vec.push(inout out, b)
+            pos = pos + 1usize
+        }
+    }
+    move out
+}
+
+fn is_ew_ws(b: u8) -> bool {
+    (b == ' ') or (b == '\t') or (b == '\r') or (b == '\n')
+}
+
+fn decode_q_word(text: Str) -> Vec[u8] needs Alloc fails MimeError {
+    let n = Slice.len(text)
+    var out = Vec.[u8].with_capacity(n)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let b = text[pos]
+        if b == '_' {
+            Vec.push(inout out, ' ')
+            pos = pos + 1usize
+        } else if b == '=' {
+            if (pos + 2usize) >= n {
+                fail MimeError.InvalidParameter
+            }
+            let hi = hex_nibble_mime(text[pos + 1usize])?
+            let lo = hex_nibble_mime(text[pos + 2usize])?
+            Vec.push(inout out, (hi << 4u8) | lo)
+            pos = pos + 3usize
+        } else if (b < 0x21u8) or (b > 0x7Eu8) or (b == '?') {
+            fail MimeError.InvalidParameter
+        } else {
+            Vec.push(inout out, b)
+            pos = pos + 1usize
+        }
+    }
+    move out
+}
+
+fn strip_charset_lang(cs: Str) -> Str {
+    let n = Slice.len(cs)
+    for i in 0usize..n {
+        if cs[i] == '*' {
+            return Slice.sub(cs, 0usize, i)
+        }
+    }
+    cs
+}
+
+fn try_decode_encoded_word(input: Str, start: usize) -> Option[(Vec[u8], usize)] needs Alloc {
+    let n = Slice.len(input)
+    let cs_start = start + 2usize
+    var q1 = n
+    for i in cs_start..n {
+        let c = input[i]
+        if c == '?' {
+            q1 = i
+            break
+        }
+        if is_ew_ws(c) {
+            return Option.[(Vec[u8], usize)].None
+        }
+    }
+    if (q1 == cs_start) or ((q1 + 3usize) >= n) {
+        return Option.[(Vec[u8], usize)].None
+    }
+    let enc_ch = input[q1 + 1usize]
+    if input[q1 + 2usize] != '?' {
+        return Option.[(Vec[u8], usize)].None
+    }
+    let text_start = q1 + 3usize
+    var end_q = n
+    for i in text_start..n {
+        let c = input[i]
+        if is_ew_ws(c) {
+            return Option.[(Vec[u8], usize)].None
+        }
+        if (c == '?') and ((i + 1usize) < n) and (input[i + 1usize] == '=') {
+            end_q = i
+            break
+        }
+        if c == '?' {
+            return Option.[(Vec[u8], usize)].None
+        }
+    }
+    if end_q >= n {
+        return Option.[(Vec[u8], usize)].None
+    }
+
+    let charset = strip_charset_lang(Slice.sub(input, cs_start, q1))
+    let is_utf8 = str.eq_ignore_ascii_case(charset, "UTF-8")
+    let is_ascii = str.eq_ignore_ascii_case(charset, "US-ASCII") or str.eq_ignore_ascii_case(charset, "ASCII")
+    let is_latin1 = str.eq_ignore_ascii_case(charset, "ISO-8859-1")
+    if (!is_utf8) and (!is_ascii) and (!is_latin1) {
+        return Option.[(Vec[u8], usize)].None
+    }
+
+    let encoded = Slice.sub(input, text_start, end_q)
+    var dec_ok = true
+    let decoded = if (enc_ch == 'B') or (enc_ch == 'b') {
+        base64.decode(encoded) catch |_| {
+            dec_ok = false
+            Vec.[u8].new()
+        }
+    } else if (enc_ch == 'Q') or (enc_ch == 'q') {
+        decode_q_word(encoded) catch |_| {
+            dec_ok = false
+            Vec.[u8].new()
+        }
+    } else {
+        dec_ok = false
+        Vec.[u8].new()
+    }
+    if !dec_ok {
+        return Option.[(Vec[u8], usize)].None
+    }
+
+    let dlen = Vec.len(decoded)
+    var out = Vec.[u8].with_capacity(dlen)
+    if is_latin1 {
+        for i in 0usize..dlen {
+            let ch = decoded[i]
+            if ch < 0x80u8 {
+                Vec.push(inout out, ch)
+            } else {
+                Vec.push(inout out, 0xC0u8 | (ch >> 6u8))
+                Vec.push(inout out, 0x80u8 | (ch & 0x3Fu8))
+            }
+        }
+    } else if is_ascii {
+        for i in 0usize..dlen {
+            if decoded[i] >= 0x80u8 {
+                return Option.[(Vec[u8], usize)].None
+            }
+            Vec.push(inout out, decoded[i])
+        }
+    } else {
+        Vec.extend_from_slice(inout out, Vec.as_slice(decoded))
+    }
+    Option.[(Vec[u8], usize)].Some((move out, end_q + 2usize))
+}
+
+// Decodes RFC 2047 encoded-words, leaving malformed or unknown words literal per Section 6.3.
+pub fn decode_encoded_words(input: Str) -> String needs Alloc fails MimeError {
+    let n = Slice.len(input)
+    var out = Vec.[u8].with_capacity(n)
+    var pending_ws = Vec.[u8].new()
+    var prev_was_ew = false
+    var pos: usize = 0usize
+
+    loop {
+        if pos >= n {
+            break
+        }
+        if ((pos + 1usize) < n) and (input[pos] == '=') and (input[pos + 1usize] == '?') {
+            match try_decode_encoded_word(input, pos) {
+                .Some((word_bytes, next_pos)) => {
+                    if !prev_was_ew {
+                        Vec.extend_from_slice(inout out, Vec.as_slice(pending_ws))
+                    }
+                    Vec.clear(inout pending_ws)
+                    Vec.extend_from_slice(inout out, Vec.as_slice(word_bytes))
+                    prev_was_ew = true
+                    pos = next_pos
+                }
+                .None => {
+                    if !Vec.is_empty(pending_ws) {
+                        Vec.extend_from_slice(inout out, Vec.as_slice(pending_ws))
+                        Vec.clear(inout pending_ws)
+                    }
+                    prev_was_ew = false
+                    Vec.push(inout out, input[pos])
+                    pos = pos + 1usize
+                }
+            }
+        } else if is_ew_ws(input[pos]) {
+            if prev_was_ew {
+                Vec.push(inout pending_ws, input[pos])
+            } else {
+                Vec.push(inout out, input[pos])
+            }
+            pos = pos + 1usize
+        } else {
+            if !Vec.is_empty(pending_ws) {
+                Vec.extend_from_slice(inout out, Vec.as_slice(pending_ws))
+                Vec.clear(inout pending_ws)
+            }
+            prev_was_ew = false
+            Vec.push(inout out, input[pos])
+            pos = pos + 1usize
+        }
+    }
+
+    if !Vec.is_empty(pending_ws) {
+        Vec.extend_from_slice(inout out, Vec.as_slice(pending_ws))
+    }
+    if !utf8.is_valid_utf8(Vec.as_slice(out)) {
+        fail MimeError.InvalidParameter
     }
     String.from_str(Vec.as_slice(out))
 }

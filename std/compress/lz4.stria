@@ -62,6 +62,7 @@ pub enum Lz4Error {
     UnsupportedVersion,
     InvalidSkippableId,
     BlockTooLarge,
+    DictIdMismatch,
     Io(stream.IoError),
 }
 
@@ -83,6 +84,7 @@ impl traits.Eq for Lz4Error {
             .UnsupportedVersion => match b { .UnsupportedVersion => true, _ => false },
             .InvalidSkippableId => match b { .InvalidSkippableId => true, _ => false },
             .BlockTooLarge => match b { .BlockTooLarge => true, _ => false },
+            .DictIdMismatch => match b { .DictIdMismatch => true, _ => false },
             .Io(ia) => match b { .Io(ib) => stream.IoError.eq(in ia, in ib), _ => false },
         }
     }
@@ -106,6 +108,7 @@ impl traits.Display for Lz4Error {
             .UnsupportedVersion => String.push_str(inout out, "unsupported LZ4 frame version"),
             .InvalidSkippableId => String.push_str(inout out, "invalid LZ4 skippable frame identifier"),
             .BlockTooLarge => String.push_str(inout out, "LZ4 block exceeds maximum block size"),
+            .DictIdMismatch => String.push_str(inout out, "LZ4 frame dictionary identifier mismatch"),
             .Io(io_e) => {
                 String.push_str(inout out, "LZ4 I/O error ")
                 stream.IoError.fmt_display(in io_e, inout out)
@@ -132,6 +135,7 @@ impl traits.Debug for Lz4Error {
             .UnsupportedVersion => String.push_str(inout out, "Lz4Error.UnsupportedVersion"),
             .InvalidSkippableId => String.push_str(inout out, "Lz4Error.InvalidSkippableId"),
             .BlockTooLarge => String.push_str(inout out, "Lz4Error.BlockTooLarge"),
+            .DictIdMismatch => String.push_str(inout out, "Lz4Error.DictIdMismatch"),
             .Io(io_e) => {
                 String.push_str(inout out, "Lz4Error.Io(")
                 stream.IoError.fmt_debug(in io_e, inout out)
@@ -1188,10 +1192,19 @@ pub fn compress_frame(data: view [u8]) -> Vec[u8] needs Alloc {
 
 // Compresses data into an LZ4 Frame Format v1.6.4 stream using opts.
 pub fn compress_frame_with_options(data: view [u8], opts: Lz4FrameOptions) -> Vec[u8] needs Alloc fails Lz4Error {
+    compress_frame_with_dict(data, "", opts)?
+}
+
+// Compresses src into an LZ4 Frame Format v1.6.4 stream using preset dictionary dict and opts.
+pub fn compress_frame_with_dict(
+    src: view [u8],
+    dict: view [u8],
+    opts: Lz4FrameOptions,
+) -> Vec[u8] needs Alloc fails Lz4Error {
     if opts.level > 12u8 {
         fail Lz4Error.InvalidLevel
     }
-    let total_len = Slice.len(data)
+    let total_len = Slice.len(src)
     match opts.content_size {
         .Some(expected) => {
             if expected != u64.from(total_len) {
@@ -1205,7 +1218,11 @@ pub fn compress_frame_with_options(data: view [u8], opts: Lz4FrameOptions) -> Ve
     encode_frame_header_bytes(opts, inout out)?
 
     let block_max = Lz4BlockSize.max_bytes(opts.block_max_size)
+    let dict_prefix = trim_dict_prefix(dict)
     var hist = Vec.[u8].new()
+    if (!opts.block_independence) and (Slice.len(dict_prefix) > 0usize) {
+        Vec.extend_from_slice(inout hist, dict_prefix)
+    }
     var pos: usize = 0usize
     loop {
         if pos >= total_len {
@@ -1213,8 +1230,8 @@ pub fn compress_frame_with_options(data: view [u8], opts: Lz4FrameOptions) -> Ve
         }
         let rem = total_len - pos
         let take = if rem < block_max { rem } else { block_max }
-        let chunk = Slice.sub(data, pos, pos + take)
-        let dict_view: view [u8] = if opts.block_independence { "" } else { Vec.as_slice(hist) }
+        let chunk = Slice.sub(src, pos, pos + take)
+        let dict_view: view [u8] = if opts.block_independence { dict_prefix } else { Vec.as_slice(hist) }
         emit_frame_block_vec(inout out, chunk, dict_view, opts.level, opts.block_checksum)
         if !opts.block_independence {
             update_history_vec(inout hist, chunk)
@@ -1224,7 +1241,7 @@ pub fn compress_frame_with_options(data: view [u8], opts: Lz4FrameOptions) -> Ve
 
     push_u32_le_vec(inout out, 0u32)
     if opts.content_checksum {
-        push_u32_le_vec(inout out, xxhash.xxh32(data, 0u32))
+        push_u32_le_vec(inout out, xxhash.xxh32(src, 0u32))
     }
     move out
 }
@@ -1309,9 +1326,11 @@ fn parse_frame_descriptor(data: view [u8], inout pos: usize) -> ParsedFrameHeade
     }
 }
 
-// Decompresses one or more concatenated LZ4 frames with an explicit output size limit.
-pub fn decompress_frame_with_limit(
+// Decompresses LZ4 frames using preset dictionary dict, optional dict_id check, and output byte cap.
+pub fn decompress_frame_with_dict_and_limit(
     data: view [u8],
+    dict: view [u8],
+    expected_dict_id: Option[u32],
     max_output_size: usize,
 ) -> Vec[u8] needs Alloc fails Lz4Error {
     let n = Slice.len(data)
@@ -1319,6 +1338,7 @@ pub fn decompress_frame_with_limit(
         fail Lz4Error.UnexpectedEof
     }
 
+    let dict_prefix = trim_dict_prefix(dict)
     var out = Vec.[u8].new()
     var pos: usize = 0usize
 
@@ -1350,6 +1370,14 @@ pub fn decompress_frame_with_limit(
         }
 
         let hdr = parse_frame_descriptor(data, inout pos)?
+        match expected_dict_id {
+            .Some(want_id) => {
+                if (!hdr.has_dict_id) or (hdr.dict_id != want_id) {
+                    fail Lz4Error.DictIdMismatch
+                }
+            }
+            .None => {},
+        }
         if hdr.has_content_size {
             let rem_out = max_output_size - Vec.len(out)
             if hdr.content_size > u64.from(rem_out) {
@@ -1360,6 +1388,9 @@ pub fn decompress_frame_with_limit(
         var content_hasher = xxhash.Xxh32.new(0u32)
         var frame_decoded: u64 = 0u64
         var hist = Vec.[u8].new()
+        if (!hdr.block_independence) and (Slice.len(dict_prefix) > 0usize) {
+            Vec.extend_from_slice(inout hist, dict_prefix)
+        }
 
         loop {
             if (n - pos) < 4usize {
@@ -1408,7 +1439,7 @@ pub fn decompress_frame_with_limit(
                 frame_decoded = frame_decoded + u64.from(bsize)
             } else {
                 let block_cap = if rem_out < hdr.block_max_size { rem_out } else { hdr.block_max_size }
-                let dict_view: view [u8] = if hdr.block_independence { "" } else { Vec.as_slice(hist) }
+                let dict_view: view [u8] = if hdr.block_independence { dict_prefix } else { Vec.as_slice(hist) }
                 let decoded = decompress_block_with_dict(bpayload, dict_view, block_cap) catch |e| {
                     match e {
                         .OutputLimitExceeded => {
@@ -1452,6 +1483,19 @@ pub fn decompress_frame_with_limit(
     move out
 }
 
+// Decompresses one or more concatenated LZ4 frames with an explicit output size limit.
+pub fn decompress_frame_with_limit(
+    data: view [u8],
+    max_output_size: usize,
+) -> Vec[u8] needs Alloc fails Lz4Error {
+    decompress_frame_with_dict_and_limit(data, "", Option.[u32].None, max_output_size)?
+}
+
+// Decompresses one or more concatenated LZ4 frames using preset dictionary dict.
+pub fn decompress_frame_with_dict(src: view [u8], dict: view [u8]) -> Vec[u8] needs Alloc fails Lz4Error {
+    decompress_frame_with_dict_and_limit(src, dict, Option.[u32].None, DEFAULT_MAX_OUTPUT)?
+}
+
 // Decompresses one or more concatenated LZ4 frames with the default 64 MiB limit.
 pub fn decompress_frame(data: view [u8]) -> Vec[u8] needs Alloc fails Lz4Error {
     decompress_frame_with_limit(data, DEFAULT_MAX_OUTPUT)?
@@ -1465,6 +1509,7 @@ pub struct Lz4FrameEncoder[W] {
     opts: Lz4FrameOptions,
     block_max_size: usize,
     block_buf: Vec[u8],
+    dict_prefix: Vec[u8],
     history: Vec[u8],
     content_hasher: xxhash.Xxh32,
     total_in: u64,
@@ -1495,7 +1540,7 @@ fn enc_flush_block[W: stream.Write](inout self: Lz4FrameEncoder[W]) needs Alloc 
         emit_frame_block_vec(
             inout out,
             Vec.as_slice(self.block_buf),
-            "",
+            Vec.as_slice(self.dict_prefix),
             self.opts.level,
             self.opts.block_checksum,
         )
@@ -1528,6 +1573,7 @@ impl[W: stream.Write] Lz4FrameEncoder[W] {
             opts: opts,
             block_max_size: bmax,
             block_buf: Vec.[u8].new(),
+            dict_prefix: Vec.[u8].new(),
             history: Vec.[u8].new(),
             content_hasher: xxhash.Xxh32.new(0u32),
             total_in: 0u64,
@@ -1538,16 +1584,29 @@ impl[W: stream.Write] Lz4FrameEncoder[W] {
 
     // Creates a streaming LZ4 frame encoder with explicit frame options.
     pub fn with_options(move inner: W, opts: Lz4FrameOptions) -> Self needs Alloc fails Lz4Error {
+        Self.with_dict(move inner, "", opts)?
+    }
+
+    // Creates a streaming LZ4 frame encoder pre-seeded with preset dictionary dict.
+    pub fn with_dict(move inner: W, dict: view [u8], opts: Lz4FrameOptions) -> Self needs Alloc fails Lz4Error {
         if opts.level > 12u8 {
             fail Lz4Error.InvalidLevel
         }
         let bmax = Lz4BlockSize.max_bytes(opts.block_max_size)
+        let dp = trim_dict_prefix(dict)
+        var dict_buf = Vec.[u8].with_capacity(Slice.len(dp))
+        Vec.extend_from_slice(inout dict_buf, dp)
+        var hist = Vec.[u8].new()
+        if (!opts.block_independence) and (Slice.len(dp) > 0usize) {
+            Vec.extend_from_slice(inout hist, dp)
+        }
         Self.{
             inner: move inner,
             opts: opts,
             block_max_size: bmax,
             block_buf: Vec.[u8].new(),
-            history: Vec.[u8].new(),
+            dict_prefix: move dict_buf,
+            history: move hist,
             content_hasher: xxhash.Xxh32.new(0u32),
             total_in: 0u64,
             header_written: false,
@@ -1641,6 +1700,8 @@ pub struct Lz4FrameDecoder[R] {
     win: Vec[u8],
     win_pos: usize,
     win_filled: usize,
+    dict_prefix: Vec[u8],
+    expected_dict_id: Option[u32],
     state: u8,
     block_max_size: usize,
     block_independence: bool,
@@ -1823,11 +1884,14 @@ fn dec_parse_next_frame[R: stream.Read](inout self: Lz4FrameDecoder[R], allow_eo
             csize = bin.read_u64_le(Slice.as_view(desc.bytes), dlen)
             dlen = dlen + 8usize
         }
-        if (flg & 0x01u8) != 0u8 {
+        let has_did = (flg & 0x01u8) != 0u8
+        var did: u32 = 0u32
+        if has_did {
             {
                 var ds = Slice.sub(Slice.as_mut(inout desc.bytes), dlen, dlen + 4usize)
                 dec_read_exact(inout self, inout ds)?
             }
+            did = bin.read_u32_le(Slice.as_view(desc.bytes), dlen)
             dlen = dlen + 4usize
         }
 
@@ -1839,6 +1903,15 @@ fn dec_parse_next_frame[R: stream.Read](inout self: Lz4FrameDecoder[R], allow_eo
         let got_hc = u8.trunc((xxhash.xxh32(Slice.sub(Slice.as_view(desc.bytes), 0usize, dlen), 0u32) >> 8u32) & 0xFFu32)
         if got_hc != want_hc {
             fail stream.IoError.InvalidData
+        }
+
+        match self.expected_dict_id {
+            .Some(want_id) => {
+                if (!has_did) or (did != want_id) {
+                    fail stream.IoError.InvalidData
+                }
+            }
+            .None => {},
         }
 
         if has_csize {
@@ -1856,9 +1929,22 @@ fn dec_parse_next_frame[R: stream.Read](inout self: Lz4FrameDecoder[R], allow_eo
         self.content_checksum = (flg & 0x04u8) != 0u8
         self.content_hasher = xxhash.Xxh32.new(0u32)
         self.frame_decoded = 0u64
-        self.win_pos = 0usize
-        self.win_filled = 0usize
+        dec_load_dict_into_win(inout self)
         return true
+    }
+}
+
+fn dec_load_dict_into_win[R: stream.Read](inout self: Lz4FrameDecoder[R]) {
+    self.win_pos = 0usize
+    self.win_filled = 0usize
+    let dlen = Vec.len(self.dict_prefix)
+    for i in 0usize..dlen {
+        let b = self.dict_prefix[i]
+        self.win[self.win_pos] = b
+        self.win_pos = (self.win_pos + 1usize) & LZ4_WIN_MASK
+        if self.win_filled < MAX_LZ4_DICT_SIZE {
+            self.win_filled = self.win_filled + 1usize
+        }
     }
 }
 
@@ -1878,10 +1964,23 @@ impl[R: stream.Read] Lz4FrameDecoder[R] {
 
     // Creates a streaming LZ4 frame decoder with an explicit output byte limit.
     pub fn with_limit(move inner: R, max_output_size: usize) -> Self needs Alloc {
+        Self.with_dict(move inner, "", Option.[u32].None, max_output_size)
+    }
+
+    // Creates a streaming LZ4 frame decoder pre-seeded with preset dictionary dict.
+    pub fn with_dict(
+        move inner: R,
+        dict: view [u8],
+        expected_dict_id: Option[u32],
+        max_output_size: usize,
+    ) -> Self needs Alloc {
         var in_buf = Vec.[u8].with_capacity(LZ4_STREAM_IN_CAP)
         Vec.resize(inout in_buf, LZ4_STREAM_IN_CAP, 0u8)
         var win = Vec.[u8].with_capacity(MAX_LZ4_DICT_SIZE)
         Vec.resize(inout win, MAX_LZ4_DICT_SIZE, 0u8)
+        let dp = trim_dict_prefix(dict)
+        var dict_buf = Vec.[u8].with_capacity(Slice.len(dp))
+        Vec.extend_from_slice(inout dict_buf, dp)
         Self.{
             inner: move inner,
             in_buf: move in_buf,
@@ -1890,6 +1989,8 @@ impl[R: stream.Read] Lz4FrameDecoder[R] {
             win: move win,
             win_pos: 0usize,
             win_filled: 0usize,
+            dict_prefix: move dict_buf,
+            expected_dict_id: expected_dict_id,
             state: DEC_STATE_FRAME_FIRST,
             block_max_size: 4194304usize,
             block_independence: true,
@@ -1977,8 +2078,7 @@ impl[R: stream.Read] stream.Read for Lz4FrameDecoder[R] {
                 self.block_decoded = 0usize
                 self.block_hasher = xxhash.Xxh32.new(0u32)
                 if self.block_independence {
-                    self.win_pos = 0usize
-                    self.win_filled = 0usize
+                    dec_load_dict_into_win(inout self)
                 }
                 if bsize == 0usize {
                     dec_finish_block_checksum(inout self)?

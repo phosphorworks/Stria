@@ -751,6 +751,18 @@ fn win_get_final_path_name_by_handle_w(file: HANDLE, buf: CPtr[mut ()], buf_len:
 @extern("C", symbol = "GetCurrentThreadId")
 fn win_get_current_thread_id() -> u32 needs Ffi
 
+@extern("C", symbol = "GetCurrentThread")
+fn win_get_current_thread() -> HANDLE needs Ffi
+
+@extern("C", symbol = "SetThreadDescription")
+fn win_set_thread_description(h_thread: HANDLE, lp_thread_description: CPtr[()]) -> i32 needs Ffi
+
+@extern("C", symbol = "GetThreadDescription")
+fn win_get_thread_description(h_thread: HANDLE, ppsz_thread_description: CPtr[mut ()]) -> i32 needs Ffi
+
+@extern("C", symbol = "LocalFree")
+fn win_local_free(h_mem: CPtr[mut ()]) -> CPtr[mut ()] needs Ffi
+
 @extern("C", symbol = "SwitchToThread")
 fn win_switch_to_thread() -> i32 needs Ffi
 
@@ -1939,6 +1951,73 @@ pub fn get_current_thread_id() -> u32 {
     trust("GetCurrentThreadId is always safe") {
         win_get_current_thread_id()
     }
+}
+
+@flat
+struct WinThreadDescPtrBuf {
+    bytes: [u8; 8],
+}
+
+// Sets the calling Windows thread description via SetThreadDescription.
+pub fn set_thread_name(name: Str) -> i32 {
+    var wbuf = WidePathBuf.{ ..zeroed }
+    let rc = encode_utf8_to_wide_le_stack(name, inout wbuf)
+    if rc != ERROR_SUCCESS {
+        return -1
+    }
+    let ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(wbuf.bytes))))
+    let hr = trust("SetThreadDescription reads a NUL-terminated UTF-16 stack buffer") {
+        win_set_thread_description(win_get_current_thread(), ptr)
+    }
+    if hr < 0 {
+        return -1
+    }
+    0
+}
+
+// Reads the calling Windows thread description via GetThreadDescription and releases it with LocalFree.
+pub fn get_thread_name() -> String needs Alloc {
+    var pbuf = WinThreadDescPtrBuf.{ ..zeroed }
+    let out_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout pbuf.bytes))))
+    let hr = trust("GetThreadDescription writes an allocated PWSTR pointer into pbuf") {
+        win_get_thread_description(win_get_current_thread(), out_ptr)
+    }
+    let addr = read_le_u64(Slice.as_view(pbuf.bytes), 0usize)
+    if (hr < 0) or (addr == 0u64) {
+        if addr != 0u64 {
+            trust("LocalFree releases the GetThreadDescription buffer") {
+                let _ = win_local_free(CPtr.from_addr_mut.[()](addr))
+            }
+        }
+        return String.new()
+    }
+    let max_units: usize = 4096usize
+    var units = Vec.[u16].new()
+    var ubuf = WideUnitBuf.{ ..zeroed }
+    let dst_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout ubuf.bytes))))
+    var off: usize = 0usize
+    loop {
+        if off >= max_units {
+            break
+        }
+        let src_addr = addr +% u64.from(off * 2usize)
+        if (src_addr < addr) or ((src_addr +% 1u64) < src_addr) {
+            break
+        }
+        trust("RtlMoveMemory copies one UTF-16 code unit from GetThreadDescription into ubuf") {
+            win_rtl_move_memory(dst_ptr, CPtr.from_addr.[()](src_addr), 2usize)
+        }
+        let u = read_le_u16(Slice.as_view(ubuf.bytes), 0usize)
+        if u == 0u16 {
+            break
+        }
+        Vec.push(inout units, u)
+        off = off + 1usize
+    }
+    trust("LocalFree releases the GetThreadDescription buffer") {
+        let _ = win_local_free(CPtr.from_addr_mut.[()](addr))
+    }
+    utf16.decode_lossy(Vec.as_slice(units))
 }
 
 // Yields execution to another ready thread on the current processor via SwitchToThread or Sleep(0).
