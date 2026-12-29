@@ -35,13 +35,37 @@ struct KeccakRow {
 }
 
 @flat
+struct Sha3Out28 {
+    bytes: [u8; 28],
+}
+
+@flat
 struct Sha3Out32 {
     bytes: [u8; 32],
 }
 
 @flat
+struct Sha3Out48 {
+    bytes: [u8; 48],
+}
+
+@flat
 struct Sha3Out64 {
     bytes: [u8; 64],
+}
+
+fn zeroize_keccak_state(inout st: KeccakState) {
+    let barrier = Atomic.[u64].new(0u64)
+    let z = Atomic.load(barrier, .seq_cst)
+    for i in 0usize..25usize {
+        st.lanes[i] = z
+    }
+    var acc: u64 = 0u64
+    for i in 0usize..25usize {
+        acc = acc | st.lanes[i]
+    }
+    Atomic.store(barrier, acc, .seq_cst)
+    let _ = Atomic.load(barrier, .seq_cst)
 }
 
 fn keccak_f1600(inout st: KeccakState) {
@@ -106,46 +130,358 @@ fn read_byte_from_state(st: KeccakState, byte_idx: usize) -> u8 {
     u8.trunc((st.lanes[lane_idx] >> bit_shift) & 0xFFu64)
 }
 
-fn sponge_absorb_pad(data: view [u8], rate: usize, domain: u8) -> KeccakState {
-    var st = KeccakState.{ ..zeroed }
+fn sponge_absorb_chunk(inout st: KeccakState, start_off: usize, rate: usize, data: view [u8]) -> usize {
     let n = Slice.len(data)
-    var pos: usize = 0usize
-    var block_off: usize = 0usize
-    loop {
-        if pos >= n {
-            break
-        }
+    var block_off = start_off
+    for pos in 0usize..n {
         xor_byte_into_state(inout st, block_off, data[pos])
-        pos = pos + 1usize
         block_off = block_off + 1usize
         if block_off == rate {
             keccak_f1600(inout st)
             block_off = 0usize
         }
     }
+    block_off
+}
+
+fn sponge_pad_permute(inout st: KeccakState, block_off: usize, rate: usize, domain: u8) {
     xor_byte_into_state(inout st, block_off, domain)
     xor_byte_into_state(inout st, rate - 1usize, 0x80u8)
     keccak_f1600(inout st)
+}
+
+fn sponge_absorb_pad(data: view [u8], rate: usize, domain: u8) -> KeccakState {
+    var st = KeccakState.{ ..zeroed }
+    let block_off = sponge_absorb_chunk(inout st, 0usize, rate, data)
+    sponge_pad_permute(inout st, block_off, rate, domain)
     st
+}
+
+// Streaming FIPS 202 SHA3-224 hasher.
+@flat
+pub struct Sha3_224 {
+    st: KeccakState,
+    pos: usize,
+}
+
+impl Sha3_224 {
+    // Creates a new streaming SHA3-224 hasher.
+    pub fn new() -> Self {
+        Self.{ st: KeccakState.{ ..zeroed }, pos: 0usize }
+    }
+
+    // Absorbs bytes into the streaming SHA3-224 state.
+    pub fn update(inout self: Self, data: view [u8]) {
+        let cur_pos = self.pos
+        let next_pos = sponge_absorb_chunk(inout self.st, cur_pos, 144usize, data)
+        self.pos = next_pos
+    }
+
+    // Finalizes a copy of the state and returns the 28-byte SHA3-224 digest.
+    pub fn finish(inout self: Self) -> [u8; 28] {
+        var cur = self.st
+        sponge_pad_permute(inout cur, self.pos, 144usize, 0x06u8)
+        var out = Sha3Out28.{ ..zeroed }
+        for i in 0usize..28usize {
+            out.bytes[i] = read_byte_from_state(cur, i)
+        }
+        zeroize_keccak_state(inout cur)
+        out.bytes
+    }
+
+    // Overwrites the internal Keccak sponge state and cursor with zeroes.
+    pub fn zeroize(inout self: Self) {
+        zeroize_keccak_state(inout self.st)
+        self.pos = 0usize
+    }
+}
+
+// Streaming FIPS 202 SHA3-256 hasher.
+@flat
+pub struct Sha3_256 {
+    st: KeccakState,
+    pos: usize,
+}
+
+impl Sha3_256 {
+    // Creates a new streaming SHA3-256 hasher.
+    pub fn new() -> Self {
+        Self.{ st: KeccakState.{ ..zeroed }, pos: 0usize }
+    }
+
+    // Absorbs bytes into the streaming SHA3-256 state.
+    pub fn update(inout self: Self, data: view [u8]) {
+        let cur_pos = self.pos
+        let next_pos = sponge_absorb_chunk(inout self.st, cur_pos, 136usize, data)
+        self.pos = next_pos
+    }
+
+    // Finalizes a copy of the state and returns the 32-byte SHA3-256 digest.
+    pub fn finish(inout self: Self) -> [u8; 32] {
+        var cur = self.st
+        sponge_pad_permute(inout cur, self.pos, 136usize, 0x06u8)
+        var out = Sha3Out32.{ ..zeroed }
+        for i in 0usize..32usize {
+            out.bytes[i] = read_byte_from_state(cur, i)
+        }
+        zeroize_keccak_state(inout cur)
+        out.bytes
+    }
+
+    // Overwrites the internal Keccak sponge state and cursor with zeroes.
+    pub fn zeroize(inout self: Self) {
+        zeroize_keccak_state(inout self.st)
+        self.pos = 0usize
+    }
+}
+
+// Streaming FIPS 202 SHA3-384 hasher.
+@flat
+pub struct Sha3_384 {
+    st: KeccakState,
+    pos: usize,
+}
+
+impl Sha3_384 {
+    // Creates a new streaming SHA3-384 hasher.
+    pub fn new() -> Self {
+        Self.{ st: KeccakState.{ ..zeroed }, pos: 0usize }
+    }
+
+    // Absorbs bytes into the streaming SHA3-384 state.
+    pub fn update(inout self: Self, data: view [u8]) {
+        let cur_pos = self.pos
+        let next_pos = sponge_absorb_chunk(inout self.st, cur_pos, 104usize, data)
+        self.pos = next_pos
+    }
+
+    // Finalizes a copy of the state and returns the 48-byte SHA3-384 digest.
+    pub fn finish(inout self: Self) -> [u8; 48] {
+        var cur = self.st
+        sponge_pad_permute(inout cur, self.pos, 104usize, 0x06u8)
+        var out = Sha3Out48.{ ..zeroed }
+        for i in 0usize..48usize {
+            out.bytes[i] = read_byte_from_state(cur, i)
+        }
+        zeroize_keccak_state(inout cur)
+        out.bytes
+    }
+
+    // Overwrites the internal Keccak sponge state and cursor with zeroes.
+    pub fn zeroize(inout self: Self) {
+        zeroize_keccak_state(inout self.st)
+        self.pos = 0usize
+    }
+}
+
+// Streaming FIPS 202 SHA3-512 hasher.
+@flat
+pub struct Sha3_512 {
+    st: KeccakState,
+    pos: usize,
+}
+
+impl Sha3_512 {
+    // Creates a new streaming SHA3-512 hasher.
+    pub fn new() -> Self {
+        Self.{ st: KeccakState.{ ..zeroed }, pos: 0usize }
+    }
+
+    // Absorbs bytes into the streaming SHA3-512 state.
+    pub fn update(inout self: Self, data: view [u8]) {
+        let cur_pos = self.pos
+        let next_pos = sponge_absorb_chunk(inout self.st, cur_pos, 72usize, data)
+        self.pos = next_pos
+    }
+
+    // Finalizes a copy of the state and returns the 64-byte SHA3-512 digest.
+    pub fn finish(inout self: Self) -> [u8; 64] {
+        var cur = self.st
+        sponge_pad_permute(inout cur, self.pos, 72usize, 0x06u8)
+        var out = Sha3Out64.{ ..zeroed }
+        for i in 0usize..64usize {
+            out.bytes[i] = read_byte_from_state(cur, i)
+        }
+        zeroize_keccak_state(inout cur)
+        out.bytes
+    }
+
+    // Overwrites the internal Keccak sponge state and cursor with zeroes.
+    pub fn zeroize(inout self: Self) {
+        zeroize_keccak_state(inout self.st)
+        self.pos = 0usize
+    }
+}
+
+fn shake_squeeze_into(
+    inout st: KeccakState,
+    start_pos: usize,
+    was_squeezing: bool,
+    rate: usize,
+    inout dst: view mut [u8],
+) -> (usize, bool) {
+    var pos = start_pos
+    var squeezing = was_squeezing
+    if !squeezing {
+        sponge_pad_permute(inout st, pos, rate, 0x1Fu8)
+        pos = 0usize
+        squeezing = true
+    }
+    let n = Slice.len(dst)
+    for i in 0usize..n {
+        if pos == rate {
+            keccak_f1600(inout st)
+            pos = 0usize
+        }
+        dst[i] = read_byte_from_state(st, pos)
+        pos = pos + 1usize
+    }
+    (pos, squeezing)
+}
+
+// Streaming FIPS 202 SHAKE128 extendable-output function.
+@flat
+pub struct Shake128 {
+    st: KeccakState,
+    pos: usize,
+    squeezing: bool,
+}
+
+impl Shake128 {
+    // Creates a new streaming SHAKE128 XOF instance.
+    pub fn new() -> Self {
+        Self.{ st: KeccakState.{ ..zeroed }, pos: 0usize, squeezing: false }
+    }
+
+    // Absorbs bytes into SHAKE128 before squeezing begins.
+    pub fn update(inout self: Self, data: view [u8]) {
+        if !self.squeezing {
+            let cur_pos = self.pos
+            let next_pos = sponge_absorb_chunk(inout self.st, cur_pos, 168usize, data)
+            self.pos = next_pos
+        }
+    }
+
+    // Squeezes extendable output bytes directly into dst across arbitrary calls.
+    pub fn squeeze(inout self: Self, inout dst: view mut [u8]) {
+        let cur_pos = self.pos
+        let cur_sq = self.squeezing
+        let (next_pos, next_sq) = shake_squeeze_into(inout self.st, cur_pos, cur_sq, 168usize, inout dst)
+        self.pos = next_pos
+        self.squeezing = next_sq
+    }
+
+    // Squeezes out_len bytes from SHAKE128 into a newly allocated vector.
+    pub fn squeeze_vec(inout self: Self, out_len: usize) -> Vec[u8] needs Alloc {
+        var out = Vec.[u8].with_capacity(out_len)
+        for _ in 0usize..out_len {
+            Vec.push(inout out, 0u8)
+        }
+        var ms = Vec.as_mut_slice(inout out)
+        Self.squeeze(inout self, inout ms)
+        move out
+    }
+
+    // Overwrites the internal SHAKE128 sponge state and cursor with zeroes.
+    pub fn zeroize(inout self: Self) {
+        zeroize_keccak_state(inout self.st)
+        self.pos = 0usize
+        self.squeezing = false
+    }
+}
+
+// Streaming FIPS 202 SHAKE256 extendable-output function.
+@flat
+pub struct Shake256 {
+    st: KeccakState,
+    pos: usize,
+    squeezing: bool,
+}
+
+impl Shake256 {
+    // Creates a new streaming SHAKE256 XOF instance.
+    pub fn new() -> Self {
+        Self.{ st: KeccakState.{ ..zeroed }, pos: 0usize, squeezing: false }
+    }
+
+    // Absorbs bytes into SHAKE256 before squeezing begins.
+    pub fn update(inout self: Self, data: view [u8]) {
+        if !self.squeezing {
+            let cur_pos = self.pos
+            let next_pos = sponge_absorb_chunk(inout self.st, cur_pos, 136usize, data)
+            self.pos = next_pos
+        }
+    }
+
+    // Squeezes extendable output bytes directly into dst across arbitrary calls.
+    pub fn squeeze(inout self: Self, inout dst: view mut [u8]) {
+        let cur_pos = self.pos
+        let cur_sq = self.squeezing
+        let (next_pos, next_sq) = shake_squeeze_into(inout self.st, cur_pos, cur_sq, 136usize, inout dst)
+        self.pos = next_pos
+        self.squeezing = next_sq
+    }
+
+    // Squeezes out_len bytes from SHAKE256 into a newly allocated vector.
+    pub fn squeeze_vec(inout self: Self, out_len: usize) -> Vec[u8] needs Alloc {
+        var out = Vec.[u8].with_capacity(out_len)
+        for _ in 0usize..out_len {
+            Vec.push(inout out, 0u8)
+        }
+        var ms = Vec.as_mut_slice(inout out)
+        Self.squeeze(inout self, inout ms)
+        move out
+    }
+
+    // Overwrites the internal SHAKE256 sponge state and cursor with zeroes.
+    pub fn zeroize(inout self: Self) {
+        zeroize_keccak_state(inout self.st)
+        self.pos = 0usize
+        self.squeezing = false
+    }
+}
+
+// Computes the FIPS 202 SHA3-224 digest of data.
+pub fn hash_224(data: view [u8]) -> [u8; 28] {
+    var st = sponge_absorb_pad(data, 144usize, 0x06u8)
+    var out = Sha3Out28.{ ..zeroed }
+    for i in 0usize..28usize {
+        out.bytes[i] = read_byte_from_state(st, i)
+    }
+    zeroize_keccak_state(inout st)
+    out.bytes
 }
 
 // Computes the FIPS 202 SHA3-256 digest of data.
 pub fn hash_256(data: view [u8]) -> [u8; 32] {
-    let st = sponge_absorb_pad(data, 136usize, 0x06u8)
+    var st = sponge_absorb_pad(data, 136usize, 0x06u8)
     var out = Sha3Out32.{ ..zeroed }
     for i in 0usize..32usize {
         out.bytes[i] = read_byte_from_state(st, i)
     }
+    zeroize_keccak_state(inout st)
+    out.bytes
+}
+
+// Computes the FIPS 202 SHA3-384 digest of data.
+pub fn hash_384(data: view [u8]) -> [u8; 48] {
+    var st = sponge_absorb_pad(data, 104usize, 0x06u8)
+    var out = Sha3Out48.{ ..zeroed }
+    for i in 0usize..48usize {
+        out.bytes[i] = read_byte_from_state(st, i)
+    }
+    zeroize_keccak_state(inout st)
     out.bytes
 }
 
 // Computes the FIPS 202 SHA3-512 digest of data.
 pub fn hash_512(data: view [u8]) -> [u8; 64] {
-    let st = sponge_absorb_pad(data, 72usize, 0x06u8)
+    var st = sponge_absorb_pad(data, 72usize, 0x06u8)
     var out = Sha3Out64.{ ..zeroed }
     for i in 0usize..64usize {
         out.bytes[i] = read_byte_from_state(st, i)
     }
+    zeroize_keccak_state(inout st)
     out.bytes
 }
 
@@ -166,6 +502,7 @@ fn shake_squeeze(data: view [u8], rate: usize, out_len: usize) -> Vec[u8] needs 
             keccak_f1600(inout st)
         }
     }
+    zeroize_keccak_state(inout st)
     move out
 }
 
@@ -263,4 +600,93 @@ test "sha3 and shake match nist fips 202 vectors" {
         Vec.as_slice(sk256_200),
         "cd8a920ed141aa0407a22d59288652e9d9f1a7ee0c1e7c1ca699424da84a904d2d700caae7396ece96604440577da4f3aa22aeb8857f961c4cd8e06f0ae6610b",
     )
+
+    // SHA3-224 and SHA3-384 one-shot and streaming vectors.
+    let h224_empty = hash_224("")
+    assert_hex_eq(Slice.as_view(h224_empty), "6b4e03423667dbb73b6e15454f0eb1abd4597f9a1b078e3f5b5a6bc7")
+    let h224_abc = hash_224("abc")
+    assert_hex_eq(Slice.as_view(h224_abc), "e642824c3f8cf24ad09234ee7d3c766fc9a3a5168d0c94ad73b46fdf")
+    let h384_empty = hash_384("")
+    assert_hex_eq(
+        Slice.as_view(h384_empty),
+        "0c63a75b845e4f7d01107d852e4c2485c51a50aaaa94fc61995e71bbee983a2ac3713831264adb47fb6bd1e058d5f004",
+    )
+    let h384_abc = hash_384("abc")
+    assert_hex_eq(
+        Slice.as_view(h384_abc),
+        "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25",
+    )
+
+    var s224 = Sha3_224.new()
+    Sha3_224.update(inout s224, Slice.sub(Slice.as_view(m200.bytes), 0usize, 77usize))
+    Sha3_224.update(inout s224, Slice.sub(Slice.as_view(m200.bytes), 77usize, 200usize))
+    let s224_out = Sha3_224.finish(inout s224)
+    assert_hex_eq(Slice.as_view(s224_out), "9376816aba503f72f96ce7eb65ac095deee3be4bf9bbc2a1cb7e11e0")
+    Sha3_224.zeroize(inout s224)
+    assert((s224.pos == 0usize) and (s224.st.lanes[0usize] == 0u64))
+
+    var s256 = Sha3_256.new()
+    Sha3_256.update(inout s256, Slice.sub(Slice.as_view(m200.bytes), 0usize, 100usize))
+    Sha3_256.update(inout s256, Slice.sub(Slice.as_view(m200.bytes), 100usize, 200usize))
+    let s256_out = Sha3_256.finish(inout s256)
+    assert_hex_eq(
+        Slice.as_view(s256_out),
+        "79f38adec5c20307a98ef76e8324afbfd46cfd81b22e3973c65fa1bd9de31787",
+    )
+    Sha3_256.zeroize(inout s256)
+
+    var s384 = Sha3_384.new()
+    Sha3_384.update(inout s384, Slice.sub(Slice.as_view(m200.bytes), 0usize, 55usize))
+    Sha3_384.update(inout s384, Slice.sub(Slice.as_view(m200.bytes), 55usize, 200usize))
+    let s384_out = Sha3_384.finish(inout s384)
+    assert_hex_eq(
+        Slice.as_view(s384_out),
+        "1881de2ca7e41ef95dc4732b8f5f002b189cc1e42b74168ed1732649ce1dbcdd76197a31fd55ee989f2d7050dd473e8f",
+    )
+    Sha3_384.zeroize(inout s384)
+
+    var s512 = Sha3_512.new()
+    Sha3_512.update(inout s512, Slice.sub(Slice.as_view(m200.bytes), 0usize, 33usize))
+    Sha3_512.update(inout s512, Slice.sub(Slice.as_view(m200.bytes), 33usize, 200usize))
+    let s512_out = Sha3_512.finish(inout s512)
+    assert_hex_eq(
+        Slice.as_view(s512_out),
+        "e76dfad22084a8b1467fcf2ffa58361bec7628edf5f3fdc0e4805dc48caeeca81b7c13c30adf52a3659584739a2df46be589c51ca1a4a8416df6545a1ce8ba00",
+    )
+    Sha3_512.zeroize(inout s512)
+
+    // Streaming SHAKE128 and SHAKE256 multi-squeeze across rate boundaries.
+    var x128 = Shake128.new()
+    Shake128.update(inout x128, "a")
+    Shake128.update(inout x128, "bc")
+    var sq_all = Sha3Buf200.{ ..zeroed }
+    {
+        var p1 = Slice.sub(Slice.as_mut(inout sq_all.bytes), 0usize, 70usize)
+        Shake128.squeeze(inout x128, inout p1)
+    }
+    {
+        var p2 = Slice.sub(Slice.as_mut(inout sq_all.bytes), 70usize, 180usize)
+        Shake128.squeeze(inout x128, inout p2)
+    }
+    {
+        var p3 = Slice.sub(Slice.as_mut(inout sq_all.bytes), 180usize, 200usize)
+        Shake128.squeeze(inout x128, inout p3)
+    }
+    Shake128.zeroize(inout x128)
+    for i in 0usize..200usize {
+        assert(sq_all.bytes[i] == sk128_abc_200[i])
+    }
+
+    var x256 = Shake256.new()
+    Shake256.update(inout x256, Slice.sub(Slice.as_view(m200.bytes), 0usize, 111usize))
+    Shake256.update(inout x256, Slice.sub(Slice.as_view(m200.bytes), 111usize, 200usize))
+    let x256_p1 = Shake256.squeeze_vec(inout x256, 25usize)
+    let x256_p2 = Shake256.squeeze_vec(inout x256, 39usize)
+    Shake256.zeroize(inout x256)
+    for i in 0usize..25usize {
+        assert(x256_p1[i] == sk256_200[i])
+    }
+    for i in 0usize..39usize {
+        assert(x256_p2[i] == sk256_200[25usize + i])
+    }
 }

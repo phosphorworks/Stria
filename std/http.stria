@@ -141,7 +141,7 @@ impl traits.Display for HttpError {
             .UnsupportedVersion => String.push_str(inout out, "unsupported HTTP version"),
             .UnexpectedEof => String.push_str(inout out, "unexpected end of HTTP message"),
             .NetworkError => String.push_str(inout out, "HTTP network error"),
-            .InvalidDate => String.push_str(inout out, "invalid HTTP IMF-fixdate"),
+            .InvalidDate => String.push_str(inout out, "invalid HTTP date"),
             .InvalidCookie => String.push_str(inout out, "invalid HTTP cookie"),
             .InvalidRange => String.push_str(inout out, "invalid HTTP Range header"),
             .Io(io_e) => {
@@ -545,6 +545,93 @@ pub fn encode_chunked(body: view [u8]) -> Vec[u8] needs Alloc {
     move out
 }
 
+fn is_forbidden_trailer_name(name: Str) -> bool {
+    str.eq_ignore_ascii_case(name, "Transfer-Encoding") or
+        str.eq_ignore_ascii_case(name, "Content-Length") or
+        str.eq_ignore_ascii_case(name, "Host") or
+        str.eq_ignore_ascii_case(name, "Trailer") or
+        str.eq_ignore_ascii_case(name, "Authorization") or
+        str.eq_ignore_ascii_case(name, "Proxy-Authenticate") or
+        str.eq_ignore_ascii_case(name, "Proxy-Authorization") or
+        str.eq_ignore_ascii_case(name, "WWW-Authenticate") or
+        str.eq_ignore_ascii_case(name, "Set-Cookie") or
+        str.eq_ignore_ascii_case(name, "Cookie") or
+        str.eq_ignore_ascii_case(name, "Content-Encoding") or
+        str.eq_ignore_ascii_case(name, "Content-Type") or
+        str.eq_ignore_ascii_case(name, "Content-Range") or
+        str.eq_ignore_ascii_case(name, "Cache-Control") or
+        str.eq_ignore_ascii_case(name, "Expect") or
+        str.eq_ignore_ascii_case(name, "Max-Forwards") or
+        str.eq_ignore_ascii_case(name, "Pragma") or
+        str.eq_ignore_ascii_case(name, "Range") or
+        str.eq_ignore_ascii_case(name, "TE") or
+        str.eq_ignore_ascii_case(name, "Age") or
+        str.eq_ignore_ascii_case(name, "Expires") or
+        str.eq_ignore_ascii_case(name, "Date") or
+        str.eq_ignore_ascii_case(name, "Location") or
+        str.eq_ignore_ascii_case(name, "Retry-After") or
+        str.eq_ignore_ascii_case(name, "Vary") or
+        str.eq_ignore_ascii_case(name, "Warning") or
+        str.eq_ignore_ascii_case(name, "If-Match") or
+        str.eq_ignore_ascii_case(name, "If-None-Match") or
+        str.eq_ignore_ascii_case(name, "If-Modified-Since") or
+        str.eq_ignore_ascii_case(name, "If-Unmodified-Since") or
+        str.eq_ignore_ascii_case(name, "If-Range")
+}
+
+fn validate_trailer_name(name: Str) fails HttpError {
+    validate_header_name(name)?
+    if is_forbidden_trailer_name(name) {
+        fail HttpError.InvalidHeader
+    }
+}
+
+// Encodes body bytes and trailer headers using HTTP/1.1 chunked transfer encoding.
+pub fn encode_chunked_with_trailers(body: view [u8], in trailers: Vec[Header]) -> Vec[u8] needs Alloc fails HttpError {
+    let tcount = Vec.len(trailers)
+    if tcount > MAX_HEADERS {
+        fail HttpError.TooManyHeaders
+    }
+    var trailer_bytes: usize = 0usize
+    for i in 0usize..tcount {
+        let name = String.as_str(trailers[i].name)
+        let val = String.as_str(trailers[i].value)
+        validate_trailer_name(name)?
+        validate_header_value(val)?
+        let nlen = Slice.len(name)
+        let vlen = Slice.len(val)
+        let rem = MAX_HEADER_BYTES - trailer_bytes
+        if (nlen > rem) or (vlen > (rem - nlen)) or (4usize > ((rem - nlen) - vlen)) {
+            fail HttpError.HeaderTooLarge
+        }
+        trailer_bytes = trailer_bytes + nlen + vlen + 4usize
+    }
+    let n = Slice.len(body)
+    let extra = trailer_bytes + 32usize
+    if n > (usize.MAX - extra) {
+        fail HttpError.BodyTooLarge
+    }
+    var out = Vec.[u8].with_capacity(n + extra)
+    if n > 0usize {
+        var scratch = HexScratch.{ ..zeroed }
+        var s = Slice.as_mut(inout scratch.bytes)
+        let hlen = fmt.format_hex_u64(u64.from(n), inout s)
+        Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(scratch.bytes), 0usize, hlen))
+        Vec.extend_from_slice(inout out, "\r\n")
+        Vec.extend_from_slice(inout out, body)
+        Vec.extend_from_slice(inout out, "\r\n")
+    }
+    Vec.extend_from_slice(inout out, "0\r\n")
+    for i in 0usize..tcount {
+        Vec.extend_from_slice(inout out, String.as_str(trailers[i].name))
+        Vec.extend_from_slice(inout out, ": ")
+        Vec.extend_from_slice(inout out, String.as_str(trailers[i].value))
+        Vec.extend_from_slice(inout out, "\r\n")
+    }
+    Vec.extend_from_slice(inout out, "\r\n")
+    move out
+}
+
 fn trim_trailing_ows(s: Str) -> Str {
     var end = Slice.len(s)
     loop {
@@ -607,7 +694,7 @@ fn validate_incomplete_chunk_line(data: view [u8], pos: usize, total: usize, is_
     }
 }
 
-fn validate_trailer_line(tline: Str) fails HttpError {
+fn split_and_validate_trailer_line(tline: Str) -> (Str, Str) fails HttpError {
     if has_injection_byte(tline) {
         fail HttpError.HeaderInjection
     }
@@ -622,13 +709,29 @@ fn validate_trailer_line(tline: Str) fails HttpError {
     if tcolon == tlen {
         fail HttpError.InvalidHeader
     }
-    validate_header_name(Slice.sub(tline, 0usize, tcolon))?
-    validate_header_value(trim_ows(Slice.sub(tline, tcolon + 1usize, tlen)))?
+    let name = Slice.sub(tline, 0usize, tcolon)
+    let val = trim_ows(Slice.sub(tline, tcolon + 1usize, tlen))
+    validate_trailer_name(name)?
+    validate_header_value(val)?
+    (name, val)
 }
 
-fn decode_chunked_with_consumed(data: view [u8], max_body: usize) -> (Vec[u8], usize) needs Alloc fails HttpError {
+fn validate_trailer_line(tline: Str) fails HttpError {
+    let (_, _) = split_and_validate_trailer_line(tline)?
+}
+
+fn parse_trailer_line(tline: Str) -> Header needs Alloc fails HttpError {
+    let (name, val) = split_and_validate_trailer_line(tline)?
+    Header.{
+        name: String.from_str(name),
+        value: String.from_str(val),
+    }
+}
+
+fn decode_chunked_full(data: view [u8], max_body: usize) -> (Vec[u8], Vec[Header], usize) needs Alloc fails HttpError {
     let total = Slice.len(data)
     var out = Vec.[u8].new()
+    var trailers = Vec.[Header].new()
     var pos: usize = 0usize
 
     loop {
@@ -663,7 +766,7 @@ fn decode_chunked_with_consumed(data: view [u8], max_body: usize) -> (Vec[u8], u
                 }
                 if t_end == pos {
                     pos = t_end + 2usize
-                    return (move out, pos)
+                    return (move out, move trailers, pos)
                 }
                 let tline = Slice.sub(data, pos, t_end)
                 trailer_count = trailer_count + 1usize
@@ -674,7 +777,8 @@ fn decode_chunked_with_consumed(data: view [u8], max_body: usize) -> (Vec[u8], u
                 if trailer_bytes > MAX_HEADER_BYTES {
                     fail HttpError.HeaderTooLarge
                 }
-                validate_trailer_line(tline)?
+                let thdr = parse_trailer_line(tline)?
+                Vec.push(inout trailers, move thdr)
                 pos = t_end + 2usize
             }
         }
@@ -697,10 +801,27 @@ fn decode_chunked_with_consumed(data: view [u8], max_body: usize) -> (Vec[u8], u
     }
 }
 
+fn decode_chunked_with_consumed(data: view [u8], max_body: usize) -> (Vec[u8], usize) needs Alloc fails HttpError {
+    let (body, _, consumed) = decode_chunked_full(data, max_body)?
+    (move body, consumed)
+}
+
 // Decodes an HTTP/1.1 chunked transfer body with extensions and optional trailers up to max_body bytes.
 pub fn decode_chunked(data: view [u8], max_body: usize) -> Vec[u8] needs Alloc fails HttpError {
-    let (body, _) = decode_chunked_with_consumed(data, max_body)?
+    let (body, consumed) = decode_chunked_with_consumed(data, max_body)?
+    if consumed != Slice.len(data) {
+        fail HttpError.InvalidChunked
+    }
     move body
+}
+
+// Decodes an HTTP/1.1 chunked body and returns both body bytes and RFC 9112 Section 7.1.2 trailer headers.
+pub fn decode_chunked_with_trailers(data: view [u8], max_body: usize) -> (Vec[u8], Vec[Header]) needs Alloc fails HttpError {
+    let (body, trailers, consumed) = decode_chunked_full(data, max_body)?
+    if consumed != Slice.len(data) {
+        fail HttpError.InvalidChunked
+    }
+    (move body, move trailers)
 }
 
 fn parse_request_head(raw: view [u8], hdr_end: usize) -> (Request, FramingInfo) needs Alloc fails HttpError {
@@ -1609,6 +1730,17 @@ fn parse_weekday_short(s: Str) -> civil.Weekday fails HttpError {
     fail HttpError.InvalidDate
 }
 
+fn parse_weekday_long(s: Str) -> civil.Weekday fails HttpError {
+    if s == "Monday" { return civil.Weekday.Monday }
+    if s == "Tuesday" { return civil.Weekday.Tuesday }
+    if s == "Wednesday" { return civil.Weekday.Wednesday }
+    if s == "Thursday" { return civil.Weekday.Thursday }
+    if s == "Friday" { return civil.Weekday.Friday }
+    if s == "Saturday" { return civil.Weekday.Saturday }
+    if s == "Sunday" { return civil.Weekday.Sunday }
+    fail HttpError.InvalidDate
+}
+
 fn parse_month_short(s: Str) -> u8 fails HttpError {
     if s == "Jan" { return 1u8 }
     if s == "Feb" { return 2u8 }
@@ -1672,8 +1804,31 @@ pub fn format_http_date(in dt: civil.DateTime) -> String needs Alloc {
     move out
 }
 
-// Parses a strict RFC 9110 IMF-fixdate string and validates its calendar date and day of week.
-pub fn parse_http_date(s: Str) -> civil.DateTime fails HttpError {
+fn finish_http_date(
+    expected_wd: civil.Weekday,
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+) -> civil.DateTime fails HttpError {
+    let date = civil.Date.new(year, month, day) catch |_| {
+        fail HttpError.InvalidDate
+    }
+    let time = civil.Time.hms(hour, minute, second) catch |_| {
+        fail HttpError.InvalidDate
+    }
+    let actual_wd = civil.Date.weekday(date)
+    if !civil.Weekday.eq(in actual_wd, in expected_wd) {
+        fail HttpError.InvalidDate
+    }
+    civil.DateTime.utc(date, time) catch |_| {
+        fail HttpError.InvalidDate
+    }
+}
+
+fn parse_imf_fixdate(s: Str) -> civil.DateTime fails HttpError {
     if Slice.len(s) != 29usize {
         fail HttpError.InvalidDate
     }
@@ -1690,20 +1845,83 @@ pub fn parse_http_date(s: Str) -> civil.DateTime fails HttpError {
     let hour = parse_date_2(s, 17usize)?
     let minute = parse_date_2(s, 20usize)?
     let second = parse_date_2(s, 23usize)?
+    finish_http_date(expected_wd, year, month, day, hour, minute, second)?
+}
 
-    let date = civil.Date.new(year, month, day) catch |_| {
+fn parse_rfc850_date(s: Str) -> civil.DateTime fails HttpError {
+    let n = Slice.len(s)
+    var comma = n
+    for i in 0usize..n {
+        if s[i] == ',' {
+            comma = i
+            break
+        }
+    }
+    if (comma < 6usize) or (comma > 9usize) or ((comma + 1usize) >= n) or (s[comma + 1usize] != ' ') {
         fail HttpError.InvalidDate
     }
-    let time = civil.Time.hms(hour, minute, second) catch |_| {
+    let p = comma + 2usize
+    if (n - p) != 22usize {
         fail HttpError.InvalidDate
     }
-    let actual_wd = civil.Date.weekday(date)
-    if !civil.Weekday.eq(in actual_wd, in expected_wd) {
+    if (s[p + 2usize] != '-') or (s[p + 6usize] != '-') or (s[p + 9usize] != ' ') or
+        (s[p + 12usize] != ':') or (s[p + 15usize] != ':') or (Slice.sub(s, p + 18usize, n) != " GMT") {
         fail HttpError.InvalidDate
     }
-    civil.DateTime.utc(date, time) catch |_| {
+
+    let expected_wd = parse_weekday_long(Slice.sub(s, 0usize, comma))?
+    let day = parse_date_2(s, p)?
+    let month = parse_month_short(Slice.sub(s, p + 3usize, p + 6usize))?
+    let yy = parse_date_2(s, p + 7usize)?
+    // Two-digit year pivot maps 00..=49 to 2000..=2049 and 50..=99 to 1950..=1999.
+    let year = if yy <= 49u8 { 2000 + i32.from(yy) } else { 1900 + i32.from(yy) }
+    let hour = parse_date_2(s, p + 10usize)?
+    let minute = parse_date_2(s, p + 13usize)?
+    let second = parse_date_2(s, p + 16usize)?
+    finish_http_date(expected_wd, year, month, day, hour, minute, second)?
+}
+
+fn parse_asctime_date(s: Str) -> civil.DateTime fails HttpError {
+    if Slice.len(s) != 24usize {
         fail HttpError.InvalidDate
     }
+    if (s[3usize] != ' ') or (s[7usize] != ' ') or (s[10usize] != ' ') or
+        (s[13usize] != ':') or (s[16usize] != ':') or (s[19usize] != ' ') {
+        fail HttpError.InvalidDate
+    }
+
+    let expected_wd = parse_weekday_short(Slice.sub(s, 0usize, 3usize))?
+    let month = parse_month_short(Slice.sub(s, 4usize, 7usize))?
+    let day = if s[8usize] == ' ' {
+        let d1 = parse_date_digit(s[9usize])?
+        if d1 == 0u32 {
+            fail HttpError.InvalidDate
+        }
+        u8.trunc(d1)
+    } else {
+        parse_date_2(s, 8usize)?
+    }
+    let hour = parse_date_2(s, 11usize)?
+    let minute = parse_date_2(s, 14usize)?
+    let second = parse_date_2(s, 17usize)?
+    let year = parse_date_4(s, 20usize)?
+    finish_http_date(expected_wd, year, month, day, hour, minute, second)?
+}
+
+// Parses an RFC 9110 Section 5.6.7 HTTP-date (IMF-fixdate, rfc850-date, or asctime-date).
+// For rfc850-date two-digit years, 00..=49 maps to 2000..=2049 and 50..=99 maps to 1950..=1999.
+pub fn parse_http_date(s: Str) -> civil.DateTime fails HttpError {
+    let n = Slice.len(s)
+    if n == 29usize {
+        return parse_imf_fixdate(s)?
+    }
+    if n == 24usize {
+        return parse_asctime_date(s)?
+    }
+    if (n >= 30usize) and (n <= 33usize) {
+        return parse_rfc850_date(s)?
+    }
+    fail HttpError.InvalidDate
 }
 
 // ---- RFC 6265 Cookies ----
@@ -2864,12 +3082,26 @@ test "http11 framing header validation chunked encoding body limits and loopback
     }
     assert(Vec.as_slice(dec_ch) == "hello world")
 
-    let ext_chunked: Str = "5 ;ext=1\r\nhello\r\n6;foo=bar\r\n world\r\n0\r\nX-Checksum: abc123\r\n\r\n"
+    let ext_chunked: Str = "5 ;ext=1\r\nhello\r\n6;foo=bar\r\n world\r\n0\r\nX-Checksum: abc123\r\nX-Signed: yes\r\n\r\n"
     let dec_ext = decode_chunked(ext_chunked, 1024usize) catch |_| {
         assert(false)
         Vec.[u8].new()
     }
     assert(Vec.as_slice(dec_ext) == "hello world")
+    let (dec_tr_body, dec_tr_hdrs) = decode_chunked_with_trailers(ext_chunked, 1024usize) catch |_| {
+        assert(false)
+        (Vec.[u8].new(), Vec.[Header].new())
+    }
+    assert(Vec.as_slice(dec_tr_body) == "hello world")
+    assert(Vec.len(dec_tr_hdrs) == 2usize)
+    match get_header(in dec_tr_hdrs, "x-checksum") {
+        .Some(v) => assert(v == "abc123"),
+        .None => assert(false),
+    }
+    match get_header(in dec_tr_hdrs, "x-signed") {
+        .Some(v) => assert(v == "yes"),
+        .None => assert(false),
+    }
 
     var saw_bare_cr = false
     let _ = decode_chunked("5\rabc", 1024usize) catch |e| {
@@ -3449,6 +3681,32 @@ test "http imf fixdate cookies range headers and streaming writer parity" {
         civil.DateTime.default()
     }
     assert_str_eq_http(format_http_date(in shifted_dt), "Sun, 06 Nov 1994 08:49:37 GMT")
+
+    // RFC 9110 obsolete rfc850-date and asctime-date formats including leap years and day padding.
+    let dt850 = parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT") catch |_| {
+        assert(false)
+        civil.DateTime.default()
+    }
+    assert((dt850.date.year == 1994) and (dt850.date.month == 11u8) and (dt850.date.day == 6u8))
+    assert((dt850.time.hour == 8u8) and (dt850.time.minute == 49u8) and (dt850.time.second == 37u8))
+
+    let dt850_2000 = parse_http_date("Tuesday, 29-Feb-00 12:00:00 GMT") catch |_| {
+        assert(false)
+        civil.DateTime.default()
+    }
+    assert((dt850_2000.date.year == 2000) and (dt850_2000.date.month == 2u8) and (dt850_2000.date.day == 29u8))
+
+    let dt_asc1 = parse_http_date("Sun Nov  6 08:49:37 1994") catch |_| {
+        assert(false)
+        civil.DateTime.default()
+    }
+    assert((dt_asc1.date.year == 1994) and (dt_asc1.date.month == 11u8) and (dt_asc1.date.day == 6u8))
+
+    let dt_asc2 = parse_http_date("Wed Nov 16 08:49:37 1994") catch |_| {
+        assert(false)
+        civil.DateTime.default()
+    }
+    assert((dt_asc2.date.year == 1994) and (dt_asc2.date.month == 11u8) and (dt_asc2.date.day == 16u8))
 
     // Wrong weekday (Mon instead of Sun for 1994-11-06), invalid calendar date, and bad timezone must fail.
     let bad_dates: [Str; 7] = [

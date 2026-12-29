@@ -17,108 +17,323 @@ struct Block128 {
     bytes: [u8; 128],
 }
 
+fn zeroize_u32_8(inout words: [u32; 8]) {
+    let barrier = Atomic.[u32].new(0u32)
+    let z = Atomic.load(barrier, .seq_cst)
+    for i in 0usize..8usize {
+        words[i] = z
+    }
+    var acc: u32 = 0u32
+    for i in 0usize..8usize {
+        acc = acc | words[i]
+    }
+    Atomic.store(barrier, acc, .seq_cst)
+    let _ = Atomic.load(barrier, .seq_cst)
+}
+
+fn zeroize_sha256_state(inout h: sha256_mod.Sha256) {
+    var buf_mut = Slice.as_mut(inout h.buf)
+    ct.zeroize(inout buf_mut)
+    zeroize_u32_8(inout h.state)
+    h.buf_len = 0usize
+    h.total_bytes = 0u64
+}
+
+// Streaming RFC 2104 HMAC-SHA256 message authentication code.
+@flat
+pub struct HmacSha256 {
+    inner: sha256_mod.Sha256,
+    outer: sha256_mod.Sha256,
+}
+
+impl HmacSha256 {
+    // Creates a streaming HMAC-SHA256 state keyed with key and zeroizes temporary key blocks.
+    pub fn new(key: view [u8]) -> Self {
+        var kblock = Block64.{ ..zeroed }
+        let klen = Slice.len(key)
+        if klen > 64usize {
+            var kh = sha256_mod.hash_bytes(key)
+            for i in 0usize..32usize {
+                kblock.bytes[i] = kh[i]
+            }
+            var kh_mut = Slice.as_mut(inout kh)
+            ct.zeroize(inout kh_mut)
+        } else {
+            for i in 0usize..klen {
+                kblock.bytes[i] = key[i]
+            }
+        }
+
+        var ipad = Block64.{ ..zeroed }
+        var opad = Block64.{ ..zeroed }
+        for i in 0usize..64usize {
+            ipad.bytes[i] = kblock.bytes[i] ^ 0x36u8
+            opad.bytes[i] = kblock.bytes[i] ^ 0x5Cu8
+        }
+
+        var inner = sha256_mod.Sha256.new()
+        sha256_mod.Sha256.update(inout inner, Slice.as_view(ipad.bytes))
+        var outer = sha256_mod.Sha256.new()
+        sha256_mod.Sha256.update(inout outer, Slice.as_view(opad.bytes))
+
+        var kb_mut = Slice.as_mut(inout kblock.bytes)
+        var ip_mut = Slice.as_mut(inout ipad.bytes)
+        var op_mut = Slice.as_mut(inout opad.bytes)
+        ct.zeroize(inout kb_mut)
+        ct.zeroize(inout ip_mut)
+        ct.zeroize(inout op_mut)
+
+        Self.{ inner: inner, outer: outer }
+    }
+
+    // Feeds message bytes into the streaming HMAC-SHA256 state.
+    pub fn update(inout self: Self, data: view [u8]) {
+        sha256_mod.Sha256.update(inout self.inner, data)
+    }
+
+    // Finalizes a copy of the state and returns the 32-byte HMAC-SHA256 tag.
+    pub fn finish(inout self: Self) -> [u8; 32] {
+        var inner_digest = sha256_mod.Sha256.finish(inout self.inner)
+        var outer_cur = self.outer
+        sha256_mod.Sha256.update(inout outer_cur, Slice.as_view(inner_digest))
+        let tag = sha256_mod.Sha256.finish(inout outer_cur)
+
+        zeroize_sha256_state(inout outer_cur)
+        var id_mut = Slice.as_mut(inout inner_digest)
+        ct.zeroize(inout id_mut)
+        tag
+    }
+
+    // Verifies tag against the current streaming HMAC-SHA256 state in constant time.
+    pub fn verify(inout self: Self, tag: view [u8]) -> bool {
+        var expected = Self.finish(inout self)
+        let ok = ct.eq_bytes(Slice.as_view(expected), tag)
+        var exp_mut = Slice.as_mut(inout expected)
+        ct.zeroize(inout exp_mut)
+        ok
+    }
+
+    // Overwrites the internal keyed inner and outer SHA-256 states with zeroes.
+    pub fn zeroize(inout self: Self) {
+        zeroize_sha256_state(inout self.inner)
+        zeroize_sha256_state(inout self.outer)
+    }
+}
+
+// Streaming RFC 2104 HMAC-SHA384 message authentication code.
+@flat
+pub struct HmacSha384 {
+    inner: sha512_mod.Sha512,
+    outer: sha512_mod.Sha512,
+}
+
+impl HmacSha384 {
+    // Creates a streaming HMAC-SHA384 state keyed with key and zeroizes temporary key blocks.
+    pub fn new(key: view [u8]) -> Self {
+        var kblock = Block128.{ ..zeroed }
+        let klen = Slice.len(key)
+        if klen > 128usize {
+            var kh = sha512_mod.hash_384(key)
+            for i in 0usize..48usize {
+                kblock.bytes[i] = kh[i]
+            }
+            var kh_mut = Slice.as_mut(inout kh)
+            ct.zeroize(inout kh_mut)
+        } else {
+            for i in 0usize..klen {
+                kblock.bytes[i] = key[i]
+            }
+        }
+
+        var ipad = Block128.{ ..zeroed }
+        var opad = Block128.{ ..zeroed }
+        for i in 0usize..128usize {
+            ipad.bytes[i] = kblock.bytes[i] ^ 0x36u8
+            opad.bytes[i] = kblock.bytes[i] ^ 0x5Cu8
+        }
+
+        var inner = sha512_mod.Sha512.new_384()
+        sha512_mod.Sha512.update(inout inner, Slice.as_view(ipad.bytes))
+        var outer = sha512_mod.Sha512.new_384()
+        sha512_mod.Sha512.update(inout outer, Slice.as_view(opad.bytes))
+
+        var kb_mut = Slice.as_mut(inout kblock.bytes)
+        var ip_mut = Slice.as_mut(inout ipad.bytes)
+        var op_mut = Slice.as_mut(inout opad.bytes)
+        ct.zeroize(inout kb_mut)
+        ct.zeroize(inout ip_mut)
+        ct.zeroize(inout op_mut)
+
+        Self.{ inner: inner, outer: outer }
+    }
+
+    // Feeds message bytes into the streaming HMAC-SHA384 state.
+    pub fn update(inout self: Self, data: view [u8]) {
+        sha512_mod.Sha512.update(inout self.inner, data)
+    }
+
+    // Finalizes a copy of the state and returns the 48-byte HMAC-SHA384 tag.
+    pub fn finish(inout self: Self) -> [u8; 48] {
+        var inner_digest = sha512_mod.Sha512.finish_384(inout self.inner)
+        var outer_cur = self.outer
+        sha512_mod.Sha512.update(inout outer_cur, Slice.as_view(inner_digest))
+        let tag = sha512_mod.Sha512.finish_384(inout outer_cur)
+
+        sha512_mod.Sha512.zeroize_state(inout outer_cur)
+        var id_mut = Slice.as_mut(inout inner_digest)
+        ct.zeroize(inout id_mut)
+        tag
+    }
+
+    // Verifies tag against the current streaming HMAC-SHA384 state in constant time.
+    pub fn verify(inout self: Self, tag: view [u8]) -> bool {
+        var expected = Self.finish(inout self)
+        let ok = ct.eq_bytes(Slice.as_view(expected), tag)
+        var exp_mut = Slice.as_mut(inout expected)
+        ct.zeroize(inout exp_mut)
+        ok
+    }
+
+    // Overwrites the internal keyed inner and outer SHA-384 states with zeroes.
+    pub fn zeroize(inout self: Self) {
+        sha512_mod.Sha512.zeroize_state(inout self.inner)
+        sha512_mod.Sha512.zeroize_state(inout self.outer)
+    }
+}
+
+// Streaming RFC 2104 HMAC-SHA512 message authentication code.
+@flat
+pub struct HmacSha512 {
+    inner: sha512_mod.Sha512,
+    outer: sha512_mod.Sha512,
+}
+
+impl HmacSha512 {
+    // Creates a streaming HMAC-SHA512 state keyed with key and zeroizes temporary key blocks.
+    pub fn new(key: view [u8]) -> Self {
+        var kblock = Block128.{ ..zeroed }
+        let klen = Slice.len(key)
+        if klen > 128usize {
+            var kh = sha512_mod.hash(key)
+            for i in 0usize..64usize {
+                kblock.bytes[i] = kh[i]
+            }
+            var kh_mut = Slice.as_mut(inout kh)
+            ct.zeroize(inout kh_mut)
+        } else {
+            for i in 0usize..klen {
+                kblock.bytes[i] = key[i]
+            }
+        }
+
+        var ipad = Block128.{ ..zeroed }
+        var opad = Block128.{ ..zeroed }
+        for i in 0usize..128usize {
+            ipad.bytes[i] = kblock.bytes[i] ^ 0x36u8
+            opad.bytes[i] = kblock.bytes[i] ^ 0x5Cu8
+        }
+
+        var inner = sha512_mod.Sha512.new()
+        sha512_mod.Sha512.update(inout inner, Slice.as_view(ipad.bytes))
+        var outer = sha512_mod.Sha512.new()
+        sha512_mod.Sha512.update(inout outer, Slice.as_view(opad.bytes))
+
+        var kb_mut = Slice.as_mut(inout kblock.bytes)
+        var ip_mut = Slice.as_mut(inout ipad.bytes)
+        var op_mut = Slice.as_mut(inout opad.bytes)
+        ct.zeroize(inout kb_mut)
+        ct.zeroize(inout ip_mut)
+        ct.zeroize(inout op_mut)
+
+        Self.{ inner: inner, outer: outer }
+    }
+
+    // Feeds message bytes into the streaming HMAC-SHA512 state.
+    pub fn update(inout self: Self, data: view [u8]) {
+        sha512_mod.Sha512.update(inout self.inner, data)
+    }
+
+    // Finalizes a copy of the state and returns the 64-byte HMAC-SHA512 tag.
+    pub fn finish(inout self: Self) -> [u8; 64] {
+        var inner_digest = sha512_mod.Sha512.finish(inout self.inner)
+        var outer_cur = self.outer
+        sha512_mod.Sha512.update(inout outer_cur, Slice.as_view(inner_digest))
+        let tag = sha512_mod.Sha512.finish(inout outer_cur)
+
+        sha512_mod.Sha512.zeroize_state(inout outer_cur)
+        var id_mut = Slice.as_mut(inout inner_digest)
+        ct.zeroize(inout id_mut)
+        tag
+    }
+
+    // Verifies tag against the current streaming HMAC-SHA512 state in constant time.
+    pub fn verify(inout self: Self, tag: view [u8]) -> bool {
+        var expected = Self.finish(inout self)
+        let ok = ct.eq_bytes(Slice.as_view(expected), tag)
+        var exp_mut = Slice.as_mut(inout expected)
+        ct.zeroize(inout exp_mut)
+        ok
+    }
+
+    // Overwrites the internal keyed inner and outer SHA-512 states with zeroes.
+    pub fn zeroize(inout self: Self) {
+        sha512_mod.Sha512.zeroize_state(inout self.inner)
+        sha512_mod.Sha512.zeroize_state(inout self.outer)
+    }
+}
+
 // Computes the RFC 2104 HMAC-SHA256 authentication tag of data under key.
 pub fn sha256(key: view [u8], data: view [u8]) -> [u8; 32] {
-    var kblock = Block64.{ ..zeroed }
-    let klen = Slice.len(key)
-    if klen > 64usize {
-        var kh = sha256_mod.hash_bytes(key)
-        for i in 0usize..32usize {
-            kblock.bytes[i] = kh[i]
-        }
-        var kh_mut = Slice.as_mut(inout kh)
-        ct.zeroize(inout kh_mut)
-    } else {
-        for i in 0usize..klen {
-            kblock.bytes[i] = key[i]
-        }
-    }
-
-    var ipad = Block64.{ ..zeroed }
-    var opad = Block64.{ ..zeroed }
-    for i in 0usize..64usize {
-        ipad.bytes[i] = kblock.bytes[i] ^ 0x36u8
-        opad.bytes[i] = kblock.bytes[i] ^ 0x5Cu8
-    }
-
-    var inner = sha256_mod.Sha256.new()
-    sha256_mod.Sha256.update(inout inner, Slice.as_view(ipad.bytes))
-    sha256_mod.Sha256.update(inout inner, data)
-    var inner_digest = sha256_mod.Sha256.finish(inout inner)
-
-    var outer = sha256_mod.Sha256.new()
-    sha256_mod.Sha256.update(inout outer, Slice.as_view(opad.bytes))
-    sha256_mod.Sha256.update(inout outer, Slice.as_view(inner_digest))
-    let tag = sha256_mod.Sha256.finish(inout outer)
-
-    var kb_mut = Slice.as_mut(inout kblock.bytes)
-    var ip_mut = Slice.as_mut(inout ipad.bytes)
-    var op_mut = Slice.as_mut(inout opad.bytes)
-    var id_mut = Slice.as_mut(inout inner_digest)
-    ct.zeroize(inout kb_mut)
-    ct.zeroize(inout ip_mut)
-    ct.zeroize(inout op_mut)
-    ct.zeroize(inout id_mut)
+    var mac = HmacSha256.new(key)
+    HmacSha256.update(inout mac, data)
+    let tag = HmacSha256.finish(inout mac)
+    HmacSha256.zeroize(inout mac)
     tag
 }
 
 // Verifies an HMAC-SHA256 tag in constant time.
 pub fn verify_sha256(key: view [u8], data: view [u8], tag: view [u8]) -> bool {
-    let expected = sha256(key, data)
-    ct.eq_bytes(Slice.as_view(expected), tag)
+    var expected = sha256(key, data)
+    let ok = ct.eq_bytes(Slice.as_view(expected), tag)
+    var exp_mut = Slice.as_mut(inout expected)
+    ct.zeroize(inout exp_mut)
+    ok
+}
+
+// Computes the RFC 2104 HMAC-SHA384 authentication tag of data under key.
+pub fn sha384(key: view [u8], data: view [u8]) -> [u8; 48] {
+    var mac = HmacSha384.new(key)
+    HmacSha384.update(inout mac, data)
+    let tag = HmacSha384.finish(inout mac)
+    HmacSha384.zeroize(inout mac)
+    tag
+}
+
+// Verifies an HMAC-SHA384 tag in constant time.
+pub fn verify_sha384(key: view [u8], data: view [u8], tag: view [u8]) -> bool {
+    var expected = sha384(key, data)
+    let ok = ct.eq_bytes(Slice.as_view(expected), tag)
+    var exp_mut = Slice.as_mut(inout expected)
+    ct.zeroize(inout exp_mut)
+    ok
 }
 
 // Computes the RFC 2104 HMAC-SHA512 authentication tag of data under key.
 pub fn sha512(key: view [u8], data: view [u8]) -> [u8; 64] {
-    var kblock = Block128.{ ..zeroed }
-    let klen = Slice.len(key)
-    if klen > 128usize {
-        var kh = sha512_mod.hash(key)
-        for i in 0usize..64usize {
-            kblock.bytes[i] = kh[i]
-        }
-        var kh_mut = Slice.as_mut(inout kh)
-        ct.zeroize(inout kh_mut)
-    } else {
-        for i in 0usize..klen {
-            kblock.bytes[i] = key[i]
-        }
-    }
-
-    var ipad = Block128.{ ..zeroed }
-    var opad = Block128.{ ..zeroed }
-    for i in 0usize..128usize {
-        ipad.bytes[i] = kblock.bytes[i] ^ 0x36u8
-        opad.bytes[i] = kblock.bytes[i] ^ 0x5Cu8
-    }
-
-    var inner = sha512_mod.Sha512.new()
-    sha512_mod.Sha512.update(inout inner, Slice.as_view(ipad.bytes))
-    sha512_mod.Sha512.update(inout inner, data)
-    var inner_digest = sha512_mod.Sha512.finish(inout inner)
-
-    var outer = sha512_mod.Sha512.new()
-    sha512_mod.Sha512.update(inout outer, Slice.as_view(opad.bytes))
-    sha512_mod.Sha512.update(inout outer, Slice.as_view(inner_digest))
-    let tag = sha512_mod.Sha512.finish(inout outer)
-
-    sha512_mod.Sha512.zeroize_state(inout inner)
-    sha512_mod.Sha512.zeroize_state(inout outer)
-    var kb_mut = Slice.as_mut(inout kblock.bytes)
-    var ip_mut = Slice.as_mut(inout ipad.bytes)
-    var op_mut = Slice.as_mut(inout opad.bytes)
-    var id_mut = Slice.as_mut(inout inner_digest)
-    ct.zeroize(inout kb_mut)
-    ct.zeroize(inout ip_mut)
-    ct.zeroize(inout op_mut)
-    ct.zeroize(inout id_mut)
+    var mac = HmacSha512.new(key)
+    HmacSha512.update(inout mac, data)
+    let tag = HmacSha512.finish(inout mac)
+    HmacSha512.zeroize(inout mac)
     tag
 }
 
 // Verifies an HMAC-SHA512 tag in constant time.
 pub fn verify_sha512(key: view [u8], data: view [u8], tag: view [u8]) -> bool {
-    let expected = sha512(key, data)
-    ct.eq_bytes(Slice.as_view(expected), tag)
+    var expected = sha512(key, data)
+    let ok = ct.eq_bytes(Slice.as_view(expected), tag)
+    var exp_mut = Slice.as_mut(inout expected)
+    ct.zeroize(inout exp_mut)
+    ok
 }
 
 fn hex_nibble(ch: u8) -> u8 {
@@ -251,4 +466,46 @@ test "hmac sha256 and sha512 match rfc 4231 test cases 1 2 3 4 6 7" {
     var bad_tag512 = tc7_512
     bad_tag512[0usize] = bad_tag512[0usize] ^ 0x80u8
     assert(!verify_sha512(Slice.as_view(k6.bytes), d7, Slice.as_view(bad_tag512)))
+
+    // RFC 4231 HMAC-SHA384 vectors and streaming HMAC parity.
+    let tc1_384 = sha384(Slice.as_view(k1.bytes), "Hi There")
+    assert_hex_eq(
+        Slice.as_view(tc1_384),
+        "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6",
+    )
+    assert(verify_sha384(Slice.as_view(k1.bytes), "Hi There", Slice.as_view(tc1_384)))
+    var bad_tag384 = tc1_384
+    bad_tag384[47usize] = bad_tag384[47usize] ^ 0x01u8
+    assert(!verify_sha384(Slice.as_view(k1.bytes), "Hi There", Slice.as_view(bad_tag384)))
+
+    let tc2_384 = sha384("Jefe", "what do ya want for nothing?")
+    assert_hex_eq(
+        Slice.as_view(tc2_384),
+        "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649",
+    )
+    let tc7_384 = sha384(Slice.as_view(k6.bytes), d7)
+    assert_hex_eq(
+        Slice.as_view(tc7_384),
+        "6617178e941f020d351e2f254e8fd32c602420feb0b8fb9adccebb82461e99c5a678cc31e799176d3860e6110c46523e",
+    )
+
+    var m256 = HmacSha256.new(Slice.as_view(k6.bytes))
+    HmacSha256.update(inout m256, Slice.sub(d7, 0usize, 37usize))
+    HmacSha256.update(inout m256, Slice.sub(d7, 37usize, Slice.len(d7)))
+    assert(HmacSha256.verify(inout m256, Slice.as_view(tc7_256)))
+    HmacSha256.zeroize(inout m256)
+    assert((m256.inner.buf_len == 0usize) and (m256.outer.state[0usize] == 0u32))
+
+    var m384 = HmacSha384.new(Slice.as_view(k6.bytes))
+    HmacSha384.update(inout m384, Slice.sub(d7, 0usize, 41usize))
+    HmacSha384.update(inout m384, Slice.sub(d7, 41usize, Slice.len(d7)))
+    assert(HmacSha384.verify(inout m384, Slice.as_view(tc7_384)))
+    HmacSha384.zeroize(inout m384)
+    assert((m384.inner.buf_len == 0usize) and (m384.outer.state[0usize] == 0u64))
+
+    var m512 = HmacSha512.new(Slice.as_view(k6.bytes))
+    HmacSha512.update(inout m512, Slice.sub(d7, 0usize, 53usize))
+    HmacSha512.update(inout m512, Slice.sub(d7, 53usize, Slice.len(d7)))
+    assert(HmacSha512.verify(inout m512, Slice.as_view(tc7_512)))
+    HmacSha512.zeroize(inout m512)
 }

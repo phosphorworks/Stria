@@ -1054,12 +1054,12 @@ fn extract_tar_safe(tar_bytes: view [u8], dest_dir: Str, inout err_code: String,
             return false
         }
 
-        // Reject symlinks, hardlinks, device nodes, FIFOs, and unknown entry types.
+        // Reject symlinks, hardlinks, device nodes, FIFOs, sparse files, and unknown entry types.
         let is_reg = match hdr.kind { .RegularFile => true, _ => false }
         let is_dir = match hdr.kind { .Directory => true, _ => false }
-        if (!is_reg) and (!is_dir) {
+        if ((!is_reg) and (!is_dir)) or hdr.is_sparse {
             err_code = String.from_str("E_PKG_ARCHIVE_UNSAFE")
-            err_msg = String.from_str("archive contains unsupported or unsafe entry type (symlinks/hardlinks/devices are forbidden)")
+            err_msg = String.from_str("archive contains unsupported or unsafe entry type (symlinks, hardlinks, devices, and sparse files are forbidden)")
             return false
         }
 
@@ -3111,10 +3111,56 @@ test "lockfile formatting parsing relative paths and tar path safety" {
     var ext_msg = String.new()
     assert(!extract_tar_safe("short", "/tmp", inout ext_code, inout ext_msg))
     assert(String.as_str(ext_code) == "E_PKG_ARCHIVE")
-    var bad_hdr = Vec.[u8].new()
+    var bad_hdr = Vec.[u8].with_capacity(512usize)
     Vec.resize(inout bad_hdr, 512usize, 0x41u8)
     assert(!extract_tar_safe(Vec.as_slice(bad_hdr), "/tmp", inout ext_code, inout ext_msg))
     assert(String.as_str(ext_code) == "E_PKG_ARCHIVE")
+
+    // PAX sparse and old-GNU 'S' sparse entries fail closed with E_PKG_ARCHIVE_UNSAFE.
+    var pax_tw = tar.TarWriter.[stream.Cursor].new(stream.Cursor.new())
+    var pax_sp_hdr = tar.TarHeader.new_file("pkg/sparse.bin", 0u64)
+    tar.TarHeader.add_pax_record(inout pax_sp_hdr, "GNU.sparse.size", "4096")
+    tar.TarWriter.[stream.Cursor].append_entry(inout pax_tw, in pax_sp_hdr, "") catch |_| assert(false)
+    let pax_sp_done = tar.TarWriter.[stream.Cursor].finish(move pax_tw) catch |_| stream.Cursor.new()
+    assert(!extract_tar_safe(stream.Cursor.as_slice(in pax_sp_done), "/tmp", inout ext_code, inout ext_msg))
+    assert(String.as_str(ext_code) == "E_PKG_ARCHIVE_UNSAFE")
+
+    var old_sp = Vec.[u8].with_capacity(1536usize)
+    Vec.resize(inout old_sp, 1536usize, 0u8)
+    let sp_name: Str = "pkg/oldsparse.bin"
+    for si in 0usize..Slice.len(sp_name) {
+        old_sp[si] = sp_name[si]
+    }
+    let sp_mode: Str = "0000644"
+    for si in 0usize..Slice.len(sp_mode) {
+        old_sp[100usize + si] = sp_mode[si]
+    }
+    let sp_zero11: Str = "00000000000"
+    for si in 0usize..Slice.len(sp_zero11) {
+        old_sp[124usize + si] = sp_zero11[si]
+        old_sp[136usize + si] = sp_zero11[si]
+    }
+    old_sp[156usize] = 'S'
+    let sp_real: Str = "00000010000"
+    for si in 0usize..Slice.len(sp_real) {
+        old_sp[483usize + si] = sp_real[si]
+    }
+    for ci in 148usize..156usize {
+        old_sp[ci] = ' '
+    }
+    var sp_sum: u64 = 0u64
+    for bi in 0usize..512usize {
+        sp_sum = sp_sum + u64.from(old_sp[bi])
+    }
+    var sp_v = sp_sum
+    for oi in 0usize..6usize {
+        old_sp[153usize - oi] = '0' + u8.trunc(sp_v & 7u64)
+        sp_v = sp_v >> 3u64
+    }
+    old_sp[154usize] = 0u8
+    old_sp[155usize] = ' '
+    assert(!extract_tar_safe(Vec.as_slice(old_sp), "/tmp", inout ext_code, inout ext_msg))
+    assert(String.as_str(ext_code) == "E_PKG_ARCHIVE_UNSAFE")
 
     // Remote registries must reject file:// target URLs while local registries allow them.
     assert(!is_allowed_registry_target_url(false, "file:///etc/passwd"))

@@ -16,6 +16,11 @@ struct ZeroSalt32 {
 }
 
 @flat
+struct ZeroSalt48 {
+    bytes: [u8; 48],
+}
+
+@flat
 struct ZeroSalt64 {
     bytes: [u8; 64],
 }
@@ -30,6 +35,46 @@ pub fn extract(salt: view [u8], ikm: view [u8]) -> [u8; 32] {
     hmac.sha256(salt, ikm)
 }
 
+// Performs zero-allocation RFC 5869 HKDF-Expand with SHA-256 directly into out.
+// Fails with HkdfError.OutputTooLong when Slice.len(out) exceeds 255 * 32 bytes.
+pub fn expand_256_into(prk: view [u8], info: view [u8], inout out: view mut [u8]) fails HkdfError {
+    let out_len = Slice.len(out)
+    if out_len > (255usize * 32usize) {
+        fail HkdfError.OutputTooLong
+    }
+    if out_len == 0usize {
+        return
+    }
+    let blocks = (out_len + 31usize) / 32usize
+    var base = hmac.HmacSha256.new(prk)
+    var prev = ZeroSalt32.{ ..zeroed }
+    var written: usize = 0usize
+    var counter: [u8; 1] = [0u8]
+
+    for block_idx in 1usize..(blocks + 1usize) {
+        var mac = base
+        if block_idx > 1usize {
+            hmac.HmacSha256.update(inout mac, Slice.as_view(prev.bytes))
+        }
+        hmac.HmacSha256.update(inout mac, info)
+        counter[0usize] = u8.trunc(block_idx)
+        hmac.HmacSha256.update(inout mac, Slice.as_view(counter))
+        prev.bytes = hmac.HmacSha256.finish(inout mac)
+        hmac.HmacSha256.zeroize(inout mac)
+
+        let rem = out_len - written
+        let take = if rem < 32usize { rem } else { 32usize }
+        for j in 0usize..take {
+            out[written + j] = prev.bytes[j]
+        }
+        written = written + take
+    }
+
+    hmac.HmacSha256.zeroize(inout base)
+    var prev_mut = Slice.as_mut(inout prev.bytes)
+    ct.zeroize(inout prev_mut)
+}
+
 // Performs RFC 5869 HKDF-Expand with SHA-256.
 // Fails with HkdfError.OutputTooLong when out_len exceeds 255 * 32 bytes.
 pub fn expand(prk: view [u8], info: view [u8], out_len: usize) -> Vec[u8] needs Alloc fails HkdfError {
@@ -40,33 +85,11 @@ pub fn expand(prk: view [u8], info: view [u8], out_len: usize) -> Vec[u8] needs 
     if out_len == 0usize {
         return move okm
     }
-    let blocks = (out_len + 31usize) / 32usize
-    var prev = ZeroSalt32.{ ..zeroed }
-    var has_prev = false
-    var msg = Vec.[u8].with_capacity(32usize + Slice.len(info) + 1usize)
-
-    for block_idx in 1usize..(blocks + 1usize) {
-        Vec.clear(inout msg)
-        if has_prev {
-            Vec.extend_from_slice(inout msg, Slice.as_view(prev.bytes))
-        }
-        Vec.extend_from_slice(inout msg, info)
-        Vec.push(inout msg, u8.trunc(block_idx))
-
-        prev.bytes = hmac.sha256(prk, Vec.as_slice(msg))
-        has_prev = true
-
-        let rem = out_len - Vec.len(okm)
-        let take = if rem < 32usize { rem } else { 32usize }
-        for j in 0usize..take {
-            Vec.push(inout okm, prev.bytes[j])
-        }
+    for _ in 0usize..out_len {
+        Vec.push(inout okm, 0u8)
     }
-
-    var prev_mut = Slice.as_mut(inout prev.bytes)
-    ct.zeroize(inout prev_mut)
-    var msg_mut = Vec.as_mut_slice(inout msg)
-    ct.zeroize(inout msg_mut)
+    var okm_mut = Vec.as_mut_slice(inout okm)
+    expand_256_into(prk, info, inout okm_mut)?
     move okm
 }
 
@@ -74,6 +97,87 @@ pub fn expand(prk: view [u8], info: view [u8], out_len: usize) -> Vec[u8] needs 
 pub fn derive(salt: view [u8], ikm: view [u8], info: view [u8], out_len: usize) -> Vec[u8] needs Alloc fails HkdfError {
     var prk = extract(salt, ikm)
     let res = expand(Slice.as_view(prk), info, out_len) catch |e| {
+        var prk_err = Slice.as_mut(inout prk)
+        ct.zeroize(inout prk_err)
+        fail e
+    }
+    var prk_mut = Slice.as_mut(inout prk)
+    ct.zeroize(inout prk_mut)
+    move res
+}
+
+// Performs RFC 5869 HKDF-Extract with SHA-384.
+// Uses 48 zero bytes when salt is empty.
+pub fn extract_384(salt: view [u8], ikm: view [u8]) -> [u8; 48] {
+    if Slice.len(salt) == 0usize {
+        let zeros = ZeroSalt48.{ ..zeroed }
+        return hmac.sha384(Slice.as_view(zeros.bytes), ikm)
+    }
+    hmac.sha384(salt, ikm)
+}
+
+// Performs zero-allocation RFC 5869 HKDF-Expand with SHA-384 directly into out.
+// Fails with HkdfError.OutputTooLong when Slice.len(out) exceeds 255 * 48 bytes.
+pub fn expand_384_into(prk: view [u8], info: view [u8], inout out: view mut [u8]) fails HkdfError {
+    let out_len = Slice.len(out)
+    if out_len > (255usize * 48usize) {
+        fail HkdfError.OutputTooLong
+    }
+    if out_len == 0usize {
+        return
+    }
+    let blocks = (out_len + 47usize) / 48usize
+    var base = hmac.HmacSha384.new(prk)
+    var prev = ZeroSalt48.{ ..zeroed }
+    var written: usize = 0usize
+    var counter: [u8; 1] = [0u8]
+
+    for block_idx in 1usize..(blocks + 1usize) {
+        var mac = base
+        if block_idx > 1usize {
+            hmac.HmacSha384.update(inout mac, Slice.as_view(prev.bytes))
+        }
+        hmac.HmacSha384.update(inout mac, info)
+        counter[0usize] = u8.trunc(block_idx)
+        hmac.HmacSha384.update(inout mac, Slice.as_view(counter))
+        prev.bytes = hmac.HmacSha384.finish(inout mac)
+        hmac.HmacSha384.zeroize(inout mac)
+
+        let rem = out_len - written
+        let take = if rem < 48usize { rem } else { 48usize }
+        for j in 0usize..take {
+            out[written + j] = prev.bytes[j]
+        }
+        written = written + take
+    }
+
+    hmac.HmacSha384.zeroize(inout base)
+    var prev_mut = Slice.as_mut(inout prev.bytes)
+    ct.zeroize(inout prev_mut)
+}
+
+// Performs RFC 5869 HKDF-Expand with SHA-384.
+// Fails with HkdfError.OutputTooLong when out_len exceeds 255 * 48 bytes.
+pub fn expand_384(prk: view [u8], info: view [u8], out_len: usize) -> Vec[u8] needs Alloc fails HkdfError {
+    if out_len > (255usize * 48usize) {
+        fail HkdfError.OutputTooLong
+    }
+    var okm = Vec.[u8].with_capacity(out_len)
+    if out_len == 0usize {
+        return move okm
+    }
+    for _ in 0usize..out_len {
+        Vec.push(inout okm, 0u8)
+    }
+    var okm_mut = Vec.as_mut_slice(inout okm)
+    expand_384_into(prk, info, inout okm_mut)?
+    move okm
+}
+
+// Performs RFC 5869 HKDF-Extract followed by HKDF-Expand with SHA-384.
+pub fn derive_384(salt: view [u8], ikm: view [u8], info: view [u8], out_len: usize) -> Vec[u8] needs Alloc fails HkdfError {
+    var prk = extract_384(salt, ikm)
+    let res = expand_384(Slice.as_view(prk), info, out_len) catch |e| {
         var prk_err = Slice.as_mut(inout prk)
         ct.zeroize(inout prk_err)
         fail e
@@ -93,6 +197,46 @@ pub fn extract_512(salt: view [u8], ikm: view [u8]) -> [u8; 64] {
     hmac.sha512(salt, ikm)
 }
 
+// Performs zero-allocation RFC 5869 HKDF-Expand with SHA-512 directly into out.
+// Fails with HkdfError.OutputTooLong when Slice.len(out) exceeds 255 * 64 bytes.
+pub fn expand_512_into(prk: view [u8], info: view [u8], inout out: view mut [u8]) fails HkdfError {
+    let out_len = Slice.len(out)
+    if out_len > (255usize * 64usize) {
+        fail HkdfError.OutputTooLong
+    }
+    if out_len == 0usize {
+        return
+    }
+    let blocks = (out_len + 63usize) / 64usize
+    var base = hmac.HmacSha512.new(prk)
+    var prev = ZeroSalt64.{ ..zeroed }
+    var written: usize = 0usize
+    var counter: [u8; 1] = [0u8]
+
+    for block_idx in 1usize..(blocks + 1usize) {
+        var mac = base
+        if block_idx > 1usize {
+            hmac.HmacSha512.update(inout mac, Slice.as_view(prev.bytes))
+        }
+        hmac.HmacSha512.update(inout mac, info)
+        counter[0usize] = u8.trunc(block_idx)
+        hmac.HmacSha512.update(inout mac, Slice.as_view(counter))
+        prev.bytes = hmac.HmacSha512.finish(inout mac)
+        hmac.HmacSha512.zeroize(inout mac)
+
+        let rem = out_len - written
+        let take = if rem < 64usize { rem } else { 64usize }
+        for j in 0usize..take {
+            out[written + j] = prev.bytes[j]
+        }
+        written = written + take
+    }
+
+    hmac.HmacSha512.zeroize(inout base)
+    var prev_mut = Slice.as_mut(inout prev.bytes)
+    ct.zeroize(inout prev_mut)
+}
+
 // Performs RFC 5869 HKDF-Expand with SHA-512.
 // Fails with HkdfError.OutputTooLong when out_len exceeds 255 * 64 bytes.
 pub fn expand_512(prk: view [u8], info: view [u8], out_len: usize) -> Vec[u8] needs Alloc fails HkdfError {
@@ -103,33 +247,11 @@ pub fn expand_512(prk: view [u8], info: view [u8], out_len: usize) -> Vec[u8] ne
     if out_len == 0usize {
         return move okm
     }
-    let blocks = (out_len + 63usize) / 64usize
-    var prev = ZeroSalt64.{ ..zeroed }
-    var has_prev = false
-    var msg = Vec.[u8].with_capacity(64usize + Slice.len(info) + 1usize)
-
-    for block_idx in 1usize..(blocks + 1usize) {
-        Vec.clear(inout msg)
-        if has_prev {
-            Vec.extend_from_slice(inout msg, Slice.as_view(prev.bytes))
-        }
-        Vec.extend_from_slice(inout msg, info)
-        Vec.push(inout msg, u8.trunc(block_idx))
-
-        prev.bytes = hmac.sha512(prk, Vec.as_slice(msg))
-        has_prev = true
-
-        let rem = out_len - Vec.len(okm)
-        let take = if rem < 64usize { rem } else { 64usize }
-        for j in 0usize..take {
-            Vec.push(inout okm, prev.bytes[j])
-        }
+    for _ in 0usize..out_len {
+        Vec.push(inout okm, 0u8)
     }
-
-    var prev_mut = Slice.as_mut(inout prev.bytes)
-    ct.zeroize(inout prev_mut)
-    var msg_mut = Vec.as_mut_slice(inout msg)
-    ct.zeroize(inout msg_mut)
+    var okm_mut = Vec.as_mut_slice(inout okm)
+    expand_512_into(prk, info, inout okm_mut)?
     move okm
 }
 
@@ -287,4 +409,45 @@ test "hkdf sha256 and sha512 match rfc 5869 test cases 1 2 3 and enforce length 
         Vec.[u8].new()
     }
     assert(err512)
+
+    // HKDF-SHA384 verification and zero-allocation expand_into parity.
+    let prk384 = extract_384(Slice.as_view(salt1), Slice.as_view(ikm1.bytes))
+    assert_hex_eq(
+        Slice.as_view(prk384),
+        "704b39990779ce1dc548052c7dc39f303570dd13fb39f7acc564680bef80e8dec70ee9a7e1f3e293ef68eceb072a5ade",
+    )
+    let okm384 = derive_384(Slice.as_view(salt1), Slice.as_view(ikm1.bytes), Slice.as_view(info1), 64usize) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert_hex_eq(
+        Vec.as_slice(okm384),
+        "9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f748b6457763e4f0204fc5d95d1da3e62587b22eb8943d0fab6bb631a2fe9df1a6",
+    )
+
+    var out_into_384 = ZeroSalt64.{ ..zeroed }
+    {
+        var ms = Slice.as_mut(inout out_into_384.bytes)
+        expand_384_into(Slice.as_view(prk384), Slice.as_view(info1), inout ms) catch |_| assert(false)
+    }
+    assert_hex_eq(
+        Slice.as_view(out_into_384.bytes),
+        "9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f748b6457763e4f0204fc5d95d1da3e62587b22eb8943d0fab6bb631a2fe9df1a6",
+    )
+
+    let zero48 = ZeroSalt48.{ ..zeroed }
+    let tls_es = extract_384("", Slice.as_view(zero48.bytes))
+    assert_hex_eq(
+        Slice.as_view(tls_es),
+        "7ee8206f5570023e6dc7519eb1073bc4e791ad37b5c382aa10ba18e2357e716971f9362f2c2fe2a76bfd78dfec4ea9b5",
+    )
+
+    var err384 = false
+    let _ = expand_384(Slice.as_view(prk384), "", (255usize * 48usize) + 1usize) catch |e| {
+        match e {
+            .OutputTooLong => { err384 = true },
+        }
+        Vec.[u8].new()
+    }
+    assert(err384)
 }
