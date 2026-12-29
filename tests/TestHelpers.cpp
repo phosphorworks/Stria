@@ -203,6 +203,12 @@ std::string makeUniqueTempTag()
     return std::to_string(static_cast<long long>(::getpid())) + "_" + std::to_string(seq);
 }
 
+bool isRegularFile(const std::filesystem::path& filePath)
+{
+    std::error_code ec;
+    return std::filesystem::is_regular_file(filePath, ec) && !ec;
+}
+
 bool isExecutableFile(const std::filesystem::path& filePath)
 {
     std::error_code ec;
@@ -307,7 +313,7 @@ std::string resolveExecutablePath(std::string_view exe)
 std::vector<std::string> selfHostCompileFlags()
 {
     std::vector<std::string> flags = {
-        "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O1",
+        "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", StriaSelfHost::kSanitizerAwareOptFlag,
     };
     StriaSelfHost::addActiveSanitizerFlags(flags);
     return flags;
@@ -640,6 +646,7 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
     const std::filesystem::path stdLink = cacheDir / "std";
     const std::filesystem::path gen1Path = cacheDir / "stria_gen1";
     const std::filesystem::path gen2Path = cacheDir / "stria_gen2";
+    const std::filesystem::path gen1CPath = cacheDir / "gen1.c";
     const std::filesystem::path nativePath = cacheDir / "stria_native";
 
     // Use .native.lock for native reuse so callers never block on a slow gen1/gen2 C11 build.
@@ -649,12 +656,13 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
             return std::unexpected(err);
         }
         if (isExecutableFile(nativePath)) {
-            const bool haveGen2 = isExecutableFile(gen1Path) && isExecutableFile(gen2Path);
+            const bool haveGen2 = isExecutableFile(gen1Path) && isExecutableFile(gen2Path) && isRegularFile(gen1CPath);
             return StriaTest::SelfHostBinaries{
                 .cacheDir = cacheDir,
                 .stdDir = stdLink,
                 .gen1 = haveGen2 ? gen1Path : std::filesystem::path{},
                 .gen2 = haveGen2 ? gen2Path : std::filesystem::path{},
+                .gen1C = haveGen2 ? gen1CPath : std::filesystem::path{},
                 .native = nativePath,
             };
         }
@@ -678,12 +686,14 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
                 std::filesystem::rename(nativeTmpGuard.path(), nativePath, ec);
                 if (!ec && isExecutableFile(nativePath)) {
                     nativeTmpGuard.release();
-                    const bool haveGen2 = isExecutableFile(gen1Path) && isExecutableFile(gen2Path);
+                    const bool haveGen2 =
+                        isExecutableFile(gen1Path) && isExecutableFile(gen2Path) && isRegularFile(gen1CPath);
                     return StriaTest::SelfHostBinaries{
                         .cacheDir = cacheDir,
                         .stdDir = stdLink,
                         .gen1 = haveGen2 ? gen1Path : std::filesystem::path{},
                         .gen2 = haveGen2 ? gen2Path : std::filesystem::path{},
+                        .gen1C = haveGen2 ? gen1CPath : std::filesystem::path{},
                         .native = nativePath,
                     };
                 }
@@ -698,7 +708,7 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
         return std::unexpected(err);
     }
 
-    const bool haveGen2 = isExecutableFile(gen1Path) && isExecutableFile(gen2Path);
+    const bool haveGen2 = isExecutableFile(gen1Path) && isExecutableFile(gen2Path) && isRegularFile(gen1CPath);
     const bool haveNative = isExecutableFile(nativePath);
     if (needNative && haveNative) {
         return StriaTest::SelfHostBinaries{
@@ -706,6 +716,7 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
             .stdDir = stdLink,
             .gen1 = haveGen2 ? gen1Path : std::filesystem::path{},
             .gen2 = haveGen2 ? gen2Path : std::filesystem::path{},
+            .gen1C = haveGen2 ? gen1CPath : std::filesystem::path{},
             .native = nativePath,
         };
     }
@@ -715,6 +726,7 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
             .stdDir = stdLink,
             .gen1 = gen1Path,
             .gen2 = gen2Path,
+            .gen1C = gen1CPath,
             .native = haveNative ? nativePath : std::filesystem::path{},
         };
     }
@@ -737,6 +749,9 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
     const StriaTest::ScopedSetEnv pinStdDir("STRIA_STD_DIR", sourceStdDir.string());
 
     if (!haveGen2) {
+        std::filesystem::remove(gen1CPath, ec);
+        ec.clear();
+
         const std::filesystem::path bootC = workDir / "bootstrap.c";
         const StriaTest::ProcResult bootEmit =
             StriaTest::runCommand({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", bootC.string()});
@@ -756,9 +771,11 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
                                    + gen1TmpGuard.path().string());
         }
 
-        const std::filesystem::path gen1C = workDir / "gen1.c";
-        const StriaTest::ProcResult gen1Emit =
-            StriaTest::runCommand({gen1TmpGuard.path().string(), "emit-c", projDir.string(), "-o", gen1C.string()});
+        const std::filesystem::path gen1CTmp = cacheDir / (".gen1." + makeUniqueTempTag() + ".c");
+        std::filesystem::remove(gen1CTmp, ec);
+        TempFileGuard gen1CTmpGuard(gen1CTmp);
+        const StriaTest::ProcResult gen1Emit = StriaTest::runCommand(
+            {gen1TmpGuard.path().string(), "emit-c", projDir.string(), "-o", gen1CTmpGuard.path().string()});
         if (gen1Emit.exitCode != 0 || !gen1Emit.stderrText.empty()) {
             return std::unexpected("gen1 emit-c failed (exit " + std::to_string(gen1Emit.exitCode) + "):\n"
                                    + gen1Emit.stderrText);
@@ -767,7 +784,7 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
         const std::filesystem::path gen2Tmp = cacheDir / ("stria_gen2.tmp." + makeUniqueTempTag());
         std::filesystem::remove(gen2Tmp, ec);
         TempFileGuard gen2TmpGuard(gen2Tmp);
-        if (!compileCachedSelfHostC(gen1C, cc, gen2TmpGuard.path(), err)) {
+        if (!compileCachedSelfHostC(gen1CTmpGuard.path(), cc, gen2TmpGuard.path(), err)) {
             return std::unexpected(err);
         }
         if (!isExecutableFile(gen2TmpGuard.path())) {
@@ -787,6 +804,12 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
             return std::unexpected("cannot publish stria_gen2: " + ec.message());
         }
         gen2TmpGuard.release();
+
+        std::filesystem::rename(gen1CTmpGuard.path(), gen1CPath, ec);
+        if (ec) {
+            return std::unexpected("cannot publish gen1.c: " + ec.message());
+        }
+        gen1CTmpGuard.release();
     }
 
     if (needNative) {
@@ -847,6 +870,7 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
         .stdDir = stdLink,
         .gen1 = gen1Path,
         .gen2 = gen2Path,
+        .gen1C = gen1CPath,
         .native = finalHasNative ? nativePath : std::filesystem::path{},
     };
 }

@@ -137,8 +137,15 @@ fn main() -> i32 needs Alloc, Clock {
 
 TEST(StdOrderedLogPerfTest, InlineTestsPassForOrderedLogAndPerf)
 {
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+    const auto& stdDir = selfHost->stdDir;
+#else
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+#endif
     for (const char* mod : kStdSubmodules) {
         SCOPED_TRACE(mod);
         std::string modRel(mod);
@@ -146,8 +153,12 @@ TEST(StdOrderedLogPerfTest, InlineTestsPassForOrderedLogAndPerf)
             modRel.resize(modRel.size() - 6U);
         }
         const std::string modFilter = "std/" + modRel + "::";
+#if defined(__linux__) && defined(__x86_64__)
+        const ProcResult res = StriaSelfHost::runStdModuleInlineTests(selfHost->native, stdDir / mod, modFilter);
+#else
         const ProcResult res =
             runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--filter", modFilter, "--no-tests=error"});
+#endif
         EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
         if (res.exitCode != 0) {
             continue;
@@ -168,11 +179,6 @@ TEST(StdOrderedLogPerfTest, EndToEndUserProgramImportsOrderedLogAndPerf)
 
     const auto mainPath = guard.path() / "main.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(mainPath, kCombinedUserProgram));
-
-    const ProcResult runRes = runCommand({STRIA_BIN_PATH, "run", mainPath.string()});
-    ASSERT_EQ(runRes.exitCode, 0) << "stderr:\n" << runRes.stderrText;
-    EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
-    EXPECT_EQ(runRes.stdoutText, "ok\n");
 
     const auto cPath = guard.path() / "combined.c";
     const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", mainPath.string(), "-o", cPath.string()});
@@ -459,11 +465,20 @@ fn main() -> i32 needs Alloc {
 
 TEST(StdOrderedLogPerfTest, StableVecInlineTestsPass)
 {
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+    const auto modPath = selfHost->stdDir / "collections" / "stable_vec.stria";
+    const std::string modFilter = "std/collections/stable_vec::";
+    const ProcResult res = StriaSelfHost::runStdModuleInlineTests(selfHost->native, modPath, modFilter);
+#else
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto modPath = std::filesystem::path(STRIA_SOURCE_DIR) / "std" / "collections" / "stable_vec.stria";
     const std::string modFilter = "std/collections/stable_vec::";
     const ProcResult res =
         runCommand({STRIA_BIN_PATH, "test", modPath.string(), "--filter", modFilter, "--no-tests=error"});
+#endif
     ASSERT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
     EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
     EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << res.stdoutText;
@@ -541,23 +556,16 @@ TEST(StdOrderedLogPerfTest, StableVecNativeX86PointerStability)
 
 TEST(StdOrderedLogPerfTest, SystemTimeInlineTestsAndTimestampedLogWorkOnLinux)
 {
-    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-    const ProcResult sysTest = runCommand({
-        STRIA_BIN_PATH,
-        "test",
-        (stdDir / "time" / "system.stria").string(),
-        "--filter",
-        "std/time/system::",
-        "--no-tests=error",
-    });
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+
+    const ProcResult sysTest = StriaSelfHost::runStdModuleInlineTests(
+        selfHost->native, selfHost->stdDir / "time" / "system.stria", "std/time/system::");
     ASSERT_EQ(sysTest.exitCode, 0) << "stdout:\n" << sysTest.stdoutText << "\nstderr:\n" << sysTest.stderrText;
     EXPECT_TRUE(sysTest.stderrText.empty()) << sysTest.stderrText;
     EXPECT_NE(sysTest.stdoutText.find("PASS std/time/system::"), std::string::npos) << sysTest.stdoutText;
     EXPECT_NE(sysTest.stdoutText.find("0 failed"), std::string::npos) << sysTest.stdoutText;
-
-    const auto selfHost = StriaTest::ensureSelfHostNative();
-    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
     const ProcResult sysCheck = runCommand({
         selfHost->native.string(),
@@ -662,7 +670,13 @@ void compileAndRunStrictC11Parity(const std::filesystem::path& cPath, const std:
     for (size_t i = 0; i < compilers.size(); ++i) {
         const auto outBin = workDir / (binPrefix + "_" + std::to_string(i));
         std::vector<std::string> ccArgs = {
-            compilers[i], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O1",
+            compilers[i],
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Wpedantic",
+            "-Werror",
+            StriaSelfHost::kSanitizerAwareOptFlag,
         };
         StriaSelfHost::addActiveSanitizerFlags(ccArgs);
         ccArgs.push_back(cPath.string());

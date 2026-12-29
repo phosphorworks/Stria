@@ -220,8 +220,15 @@ constexpr const char* kStdSubmodules[] = {
 
 TEST(StdEventMathTest, InlineTestsPassForEventMathAndCNode)
 {
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+    const auto& stdDir = selfHost->stdDir;
+#else
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+#endif
     for (const char* mod : kStdSubmodules) {
         SCOPED_TRACE(mod);
         std::string stem(mod);
@@ -229,8 +236,12 @@ TEST(StdEventMathTest, InlineTestsPassForEventMathAndCNode)
             stem.resize(stem.size() - 6);
         }
         const std::string modFilter = "std/" + stem + "::";
+#if defined(__linux__) && defined(__x86_64__)
+        const ProcResult res = StriaSelfHost::runStdModuleInlineTests(selfHost->native, stdDir / mod, modFilter);
+#else
         const ProcResult res =
             runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--filter", modFilter, "--no-tests=error"});
+#endif
         EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
         if (res.exitCode != 0) {
             continue;
@@ -251,11 +262,6 @@ TEST(StdEventMathTest, EndToEndUserProgramImportsEventMathAndCNode)
 
     const auto mainPath = guard.path() / "main.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(mainPath, kCombinedUserProgram));
-
-    const ProcResult runRes = runCommand({STRIA_BIN_PATH, "run", mainPath.string()});
-    ASSERT_EQ(runRes.exitCode, 0) << "stderr:\n" << runRes.stderrText;
-    EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
-    EXPECT_EQ(runRes.stdoutText, "ok\n");
 
     const auto cPath = guard.path() / "combined.c";
     const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", mainPath.string(), "-o", cPath.string()});

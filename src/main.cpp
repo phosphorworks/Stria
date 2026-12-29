@@ -1028,7 +1028,7 @@ enum class EmitKind : uint8_t {
 bool compileAndLinkProgram(const std::string& cc, const std::filesystem::path& cPath,
                            const std::filesystem::path& binPath, const std::filesystem::path& tmpDir,
                            const NativeBuildInfo& info, std::string& errOut, EmitKind emitKind = EmitKind::Exe,
-                           bool debugSymbols = false)
+                           bool debugSymbols = false, const char* optFlag = "-O2")
 {
     std::vector<std::string> objFiles;
     const bool needsPic = (emitKind != EmitKind::Exe);
@@ -1152,7 +1152,7 @@ bool compileAndLinkProgram(const std::string& cc, const std::filesystem::path& c
 
     if (emitKind == EmitKind::Exe && objFiles.empty()) {
         std::vector<std::string> ccArgs = {
-            cc, "-std=c11", "-O2", "-ffunction-sections", "-Wall", "-Wextra", "-Werror=implicit-function-declaration",
+            cc, "-std=c11", optFlag, "-ffunction-sections", "-Wall", "-Wextra", "-Werror=implicit-function-declaration",
         };
         if (debugSymbols) {
             ccArgs.emplace_back("-g");
@@ -1178,7 +1178,7 @@ bool compileAndLinkProgram(const std::string& cc, const std::filesystem::path& c
     const auto mainObj = tmpDir / "stria_main.o";
     {
         std::vector<std::string> ccArgs = {
-            cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror=implicit-function-declaration",
+            cc, "-std=c11", optFlag, "-Wall", "-Wextra", "-Werror=implicit-function-declaration",
         };
         if (emitKind == EmitKind::Exe) {
             ccArgs.emplace_back("-ffunction-sections");
@@ -3051,7 +3051,7 @@ int main(int argc, char** argv)
         }
 
         const NativeBuildInfo buildInfo = NativeBuildInfo::fromSema(sema);
-        if (!compileAndLinkProgram(cc, cPath, binPath, tmpDir, buildInfo, err, EmitKind::Exe, symbols)) {
+        if (!compileAndLinkProgram(cc, cPath, binPath, tmpDir, buildInfo, err, EmitKind::Exe, symbols, "-O1")) {
             if (!err.empty()) {
                 std::cerr << "stria test: " << err << '\n';
             }

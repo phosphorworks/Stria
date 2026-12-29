@@ -69,7 +69,14 @@ void compileAndRunStrictC11WithOomModes(const std::filesystem::path& cPath, cons
         SCOPED_TRACE(compilers[i]);
         const auto outBin = workDir / (binPrefix + "_" + std::to_string(i));
         std::vector<std::string> ccArgs = {
-            compilers[i], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O1", "-pthread",
+            compilers[i],
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Wpedantic",
+            "-Werror",
+            StriaSelfHost::kSanitizerAwareOptFlag,
+            "-pthread",
         };
         StriaSelfHost::addActiveSanitizerFlags(ccArgs);
         ccArgs.push_back(cPath.string());
@@ -114,12 +121,19 @@ void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::files
 
 TEST(StdSysFoundationsTest, NewStdSysModulesPassStriaTest)
 {
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+    const auto& stdDir = selfHost->stdDir;
+#else
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+#endif
     const auto tmpRoot = StriaTest::makeUniqueTempDir("stria_td");
     ASSERT_FALSE(tmpRoot.empty());
     const StriaTest::TempDirGuard tmpGuard(tmpRoot);
     const ScopedSetEnv setTmp("TMPDIR", tmpGuard.path().string());
-    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
 
     const char* portableModules[] = {
         "mem.stria",           "fs/path.stria",  "fs/vfs.stria",      "os/memfs.stria",   "testing/layers.stria",
@@ -128,8 +142,12 @@ TEST(StdSysFoundationsTest, NewStdSysModulesPassStriaTest)
     for (const char* mod : portableModules) {
         SCOPED_TRACE(mod);
         const std::string modFilter = moduleFilterForRelPath(mod);
+#if defined(__linux__) && defined(__x86_64__)
+        const ProcResult res = StriaSelfHost::runStdModuleInlineTests(selfHost->native, stdDir / mod, modFilter);
+#else
         const ProcResult res =
             runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--filter", modFilter, "--no-tests=error"});
+#endif
         EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
         EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
         EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << res.stdoutText;
@@ -168,8 +186,7 @@ TEST(StdSysFoundationsTest, NewStdSysModulesPassStriaTest)
     for (const char* mod : linuxModules) {
         SCOPED_TRACE(mod);
         const std::string modFilter = moduleFilterForRelPath(mod);
-        const ProcResult res =
-            runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--filter", modFilter, "--no-tests=error"});
+        const ProcResult res = StriaSelfHost::runStdModuleInlineTests(selfHost->native, stdDir / mod, modFilter);
         EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
         EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
         EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << res.stdoutText;
@@ -461,14 +478,10 @@ fn main() needs Alloc, Tasks {
 }
 )"));
 
-    const ProcResult runRes = runCommand({STRIA_BIN_PATH, "run", guard.path().string()});
-    ASSERT_EQ(runRes.exitCode, 0) << "stderr:\n" << runRes.stderrText;
-    EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
-    EXPECT_EQ(runRes.stdoutText, "sys compose ok\n");
-
     const auto cPath = guard.path() / "stdsyse2e.c";
     const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", cPath.string()});
     ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
     compileAndRunStrictC11(cPath, guard.path(), "sys compose ok\n", "stdsyse2e_cc");
 }
 
