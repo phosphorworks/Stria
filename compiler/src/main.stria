@@ -9,6 +9,7 @@ import cli_pkg
 import cli_workflows
 import diag
 import emit_c
+import emit_native
 import fmt
 import intern
 import lexer
@@ -49,7 +50,7 @@ fn print_usage() {
     let _ = os.write_stderr("  stria check-syntax <file1.stria> [file2.stria ...] [--json]\n")
     let _ = os.write_stderr("  stria check <file.stria | dir | stria.toml> [--target <triple>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [--json]\n")
     let _ = os.write_stderr("  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--target <triple>] [--lib] [--emit-header <out.h>] [--depfile <out.d>] [--offline] [--override <name>=<path>]\n")
-    let _ = os.write_stderr("  stria build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj | --emit-staticlib] [--depfile <out.d>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n")
+    let _ = os.write_stderr("  stria build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj | --emit-staticlib] [--link <lib>] [--rpath <dir>] [--dynamic-linker <path>] [--depfile <out.d>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n")
     let _ = os.write_stderr("  stria build [path] [-o <out>] [--backend=native|c] [--target <triple>] [--emit-obj | --emit-staticlib] [--release] [--emit <exe|staticlib|cdylib>] [--emit-lib] [--emit-header <out.h>] [--depfile <out.d>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n")
     let _ = os.write_stderr("  stria run [path] [--backend=native|c] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [-- <args>...]\n")
     let _ = os.write_stderr("  stria test [path] [--filter <sub|/regex/> | --filter-regex <regex>] [--list] [--json] [--backend=native|c] [--offline] [--override <name>=<path>]\n")
@@ -645,6 +646,9 @@ fn run_build_native(
     cache_dir_arg: Str,
     no_cache: bool,
     in load_opts: modules.LoadOptions,
+    in cli_link_libs: Vec[String],
+    in cli_rpaths: Vec[String],
+    cli_dynamic_linker: Str,
 ) -> i32 needs Alloc {
     if emit_obj and emit_staticlib {
         let _ = os.write_stderr("error: '--emit-obj' and '--emit-staticlib' cannot be combined\n")
@@ -693,6 +697,8 @@ fn run_build_native(
         .None => {}
     }
 
+    let has_custom_link_flags = (Vec.len(cli_link_libs) > 0usize) or (Vec.len(cli_rpaths) > 0usize) or (Slice.len(cli_dynamic_linker) > 0usize)
+    let eff_no_cache = no_cache or has_custom_link_flags
     var has_cache_key = false
     var cache_key = String.new()
     var stamp_path = String.new()
@@ -711,7 +717,7 @@ fn run_build_native(
             export_prefix: String.new(),
             cc_arg: String.new(),
         }
-        match build_cache.compute_build_cache_key(prog, pool, sm, strings, req, no_cache, String.as_str(cache_dir)) {
+        match build_cache.compute_build_cache_key(prog, pool, sm, strings, req, eff_no_cache, String.as_str(cache_dir)) {
             .Some(k) => {
                 has_cache_key = true
                 cache_key = move k
@@ -743,6 +749,11 @@ fn run_build_native(
         }
     }
 
+    if has_custom_link_flags and (emit_obj or emit_staticlib or (target_triple != "x86_64-linux-elf")) {
+        let _ = os.write_stderr("error: '--link', '--rpath', and '--dynamic-linker' require an 'x86_64-linux-elf' executable build\n")
+        return 1
+    }
+
     var out_bytes = Vec.[u8].new()
     let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
     if !diag.has_errors(diags) {
@@ -757,7 +768,19 @@ fn run_build_native(
                 inout diags,
             )
         } else {
-            out_bytes = cli_workflows.emit_native_bytes(pool, strings, sr, target_triple, emit_obj, inout diags)
+            var link_opts = emit_native.default_native_link_options()
+            cli_workflows.collect_manifest_native_link_libs(prog, inout link_opts.extra_link_libs)
+            for li in 0usize..Vec.len(cli_link_libs) {
+                Vec.push(inout link_opts.extra_link_libs, String.from_str(String.as_str(cli_link_libs[li])))
+            }
+            for ri in 0usize..Vec.len(cli_rpaths) {
+                Vec.push(inout link_opts.rpaths, String.from_str(String.as_str(cli_rpaths[ri])))
+            }
+            if Slice.len(cli_dynamic_linker) > 0usize {
+                link_opts.dynamic_linker = String.from_str(cli_dynamic_linker)
+            }
+            link_opts.force_dynamic = has_custom_link_flags
+            out_bytes = cli_workflows.emit_native_bytes_with_options(pool, strings, sr, target_triple, emit_obj, link_opts, inout diags)
         }
     }
 
@@ -1006,6 +1029,9 @@ fn main(args: view [Str]) -> i32 needs Alloc {
         var cache_dir_arg = ""
         var no_cache = false
         var offline = false
+        var cli_link_libs = Vec.[String].new()
+        var cli_rpaths = Vec.[String].new()
+        var cli_dynamic_linker = ""
         var overrides = Vec.[lockfile.DepOverride].new()
         var i: usize = 2usize
         loop {
@@ -1034,6 +1060,64 @@ fn main(args: view [Str]) -> i32 needs Alloc {
                 i = i + 1usize
             } else if arg == "--emit-staticlib" {
                 emit_staticlib = true
+                i = i + 1usize
+            } else if arg == "--link" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("stria build-native: missing value for '--link'\n")
+                    return 1
+                }
+                let val = args[i + 1usize]
+                if Slice.len(val) == 0usize {
+                    let _ = os.write_stderr("stria build-native: '--link' requires a non-empty library name\n")
+                    return 1
+                }
+                Vec.push(inout cli_link_libs, String.from_str(val))
+                i = i + 2usize
+            } else if (Slice.len(arg) >= 7usize) and (Slice.sub(arg, 0usize, 7usize) == "--link=") {
+                let val = Slice.sub(arg, 7usize, Slice.len(arg))
+                if Slice.len(val) == 0usize {
+                    let _ = os.write_stderr("stria build-native: '--link' requires a non-empty library name\n")
+                    return 1
+                }
+                Vec.push(inout cli_link_libs, String.from_str(val))
+                i = i + 1usize
+            } else if arg == "--rpath" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("stria build-native: missing value for '--rpath'\n")
+                    return 1
+                }
+                let val = args[i + 1usize]
+                if Slice.len(val) == 0usize {
+                    let _ = os.write_stderr("stria build-native: '--rpath' requires a non-empty directory\n")
+                    return 1
+                }
+                Vec.push(inout cli_rpaths, String.from_str(val))
+                i = i + 2usize
+            } else if (Slice.len(arg) >= 8usize) and (Slice.sub(arg, 0usize, 8usize) == "--rpath=") {
+                let val = Slice.sub(arg, 8usize, Slice.len(arg))
+                if Slice.len(val) == 0usize {
+                    let _ = os.write_stderr("stria build-native: '--rpath' requires a non-empty directory\n")
+                    return 1
+                }
+                Vec.push(inout cli_rpaths, String.from_str(val))
+                i = i + 1usize
+            } else if arg == "--dynamic-linker" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("stria build-native: missing value for '--dynamic-linker'\n")
+                    return 1
+                }
+                cli_dynamic_linker = args[i + 1usize]
+                if Slice.len(cli_dynamic_linker) == 0usize {
+                    let _ = os.write_stderr("stria build-native: '--dynamic-linker' requires a non-empty path\n")
+                    return 1
+                }
+                i = i + 2usize
+            } else if (Slice.len(arg) >= 17usize) and (Slice.sub(arg, 0usize, 17usize) == "--dynamic-linker=") {
+                cli_dynamic_linker = Slice.sub(arg, 17usize, Slice.len(arg))
+                if Slice.len(cli_dynamic_linker) == 0usize {
+                    let _ = os.write_stderr("stria build-native: '--dynamic-linker' requires a non-empty path\n")
+                    return 1
+                }
                 i = i + 1usize
             } else if arg == "--depfile" {
                 if (i + 1usize) >= argc {
@@ -1131,6 +1215,9 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             cache_dir_arg,
             no_cache,
             load_opts,
+            cli_link_libs,
+            cli_rpaths,
+            cli_dynamic_linker,
         )
     }
 

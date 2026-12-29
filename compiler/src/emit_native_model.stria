@@ -481,6 +481,7 @@ pub struct NativeEmitter {
     dyn_needed_libs: Vec[String],
     dyn_import_syms: Vec[String],
     extern_got_index: Vec[u32],
+    cfn_cb_labels: Vec[u32],
     par_thunks: Vec[ParThunkJob],
     struct_vec_dom_active: bool,
     struct_vec_dom_checked: bool,
@@ -1421,6 +1422,25 @@ pub fn emit_zero_bytes(inout em: NativeEmitter, dst_reg: u8, n: u64) needs Alloc
     rvsdg_native.gvn_invalidate_caller_saved_regs(inout em.gvn)
 }
 
+pub fn is_signed_open_enum(in pool: types.TypePool, ty: u32) -> bool {
+    let u = unwrap_distinct(pool, ty)
+    if types.kind_of(pool, u) != types.TK_ENUM { return false }
+    let ep = usize.from(types.payload_of(pool, u))
+    (ep < Vec.len(pool.enums)) and pool.enums[ep].is_open_extern_c
+}
+
+pub fn enum_variant_gp_u64(in pool: types.TypePool, ty: u32, vidx: u32) -> u64 {
+    let u = unwrap_distinct(pool, ty)
+    if is_signed_open_enum(pool, u) {
+        let ep = usize.from(types.payload_of(pool, u))
+        let vi = usize.from(vidx)
+        if vi < Vec.len(pool.enums[ep].variants) {
+            return normalize_const_gp_u64(pool, u, bitcast.[u64](pool.enums[ep].variants[vi].value))
+        }
+    }
+    u64.from(vidx)
+}
+
 // Loads a scalar GP value from [base + disp] into dst with proper sign/zero extension.
 pub fn emit_load_scalar_gp(inout em: NativeEmitter, in pool: types.TypePool, ty: u32, dst: u8, base: u8, disp: i32) needs Alloc {
     let u = unwrap_distinct(pool, ty)
@@ -1433,10 +1453,10 @@ pub fn emit_load_scalar_gp(inout em: NativeEmitter, in pool: types.TypePool, ty:
         x86_64.movzx_r64_m16(inout em.cb, dst, base, disp)
     } else if k == types.TK_I16 {
         x86_64.movsx_r64_m16(inout em.cb, dst, base, disp)
+    } else if (k == types.TK_I32) or is_signed_open_enum(pool, u) {
+        x86_64.movsx_r64_m32(inout em.cb, dst, base, disp)
     } else if (k == types.TK_U32) or (k == types.TK_ENUM) {
         x86_64.mov_rm32(inout em.cb, dst, base, disp)
-    } else if k == types.TK_I32 {
-        x86_64.movsx_r64_m32(inout em.cb, dst, base, disp)
     } else {
         x86_64.mov_rm64(inout em.cb, dst, base, disp)
     }
@@ -1478,10 +1498,10 @@ pub fn emit_load_scalar_gp_sib(
         x86_64.movzx_r64_m16_sib(inout em.cb, dst, base, idx, scale, disp)
     } else if k == types.TK_I16 {
         x86_64.movsx_r64_m16_sib(inout em.cb, dst, base, idx, scale, disp)
+    } else if (k == types.TK_I32) or is_signed_open_enum(pool, u) {
+        x86_64.movsx_r64_m32_sib(inout em.cb, dst, base, idx, scale, disp)
     } else if (k == types.TK_U32) or (k == types.TK_ENUM) {
         x86_64.mov_rm32_sib(inout em.cb, dst, base, idx, scale, disp)
-    } else if k == types.TK_I32 {
-        x86_64.movsx_r64_m32_sib(inout em.cb, dst, base, idx, scale, disp)
     } else {
         x86_64.mov_rm64_sib(inout em.cb, dst, base, idx, scale, disp)
     }
@@ -1566,7 +1586,8 @@ pub fn emit_store_result_to_addr(inout em: NativeEmitter, in pool: types.TypePoo
 
 // Normalizes a scalar GP register to the exact width and signedness of ty.
 pub fn emit_normalize_int_reg(inout em: NativeEmitter, in pool: types.TypePool, ty: u32, reg: u8) needs Alloc {
-    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    let u = unwrap_distinct(pool, ty)
+    let k = types.kind_of(pool, u)
     if k == types.TK_I8 {
         x86_64.movsx_r64_r8(inout em.cb, reg, reg)
     } else if (k == types.TK_U8) or (k == types.TK_BOOL) {
@@ -1575,7 +1596,7 @@ pub fn emit_normalize_int_reg(inout em: NativeEmitter, in pool: types.TypePool, 
         x86_64.movsx_r64_r16(inout em.cb, reg, reg)
     } else if k == types.TK_U16 {
         x86_64.movzx_r64_r16(inout em.cb, reg, reg)
-    } else if k == types.TK_I32 {
+    } else if (k == types.TK_I32) or is_signed_open_enum(pool, u) {
         x86_64.movsx_r64_r32(inout em.cb, reg, reg)
     } else if (k == types.TK_U32) or (k == types.TK_ENUM) {
         x86_64.mov_rr32(inout em.cb, reg, reg)
@@ -1584,7 +1605,8 @@ pub fn emit_normalize_int_reg(inout em: NativeEmitter, in pool: types.TypePool, 
 
 // Moves a scalar GP register from src into dst and normalizes to ty width and signedness.
 pub fn emit_move_and_normalize_reg(inout em: NativeEmitter, in pool: types.TypePool, ty: u32, dst: u8, src: u8) needs Alloc {
-    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    let u = unwrap_distinct(pool, ty)
+    let k = types.kind_of(pool, u)
     if k == types.TK_I8 {
         x86_64.movsx_r64_r8(inout em.cb, dst, src)
     } else if (k == types.TK_U8) or (k == types.TK_BOOL) {
@@ -1593,7 +1615,7 @@ pub fn emit_move_and_normalize_reg(inout em: NativeEmitter, in pool: types.TypeP
         x86_64.movsx_r64_r16(inout em.cb, dst, src)
     } else if k == types.TK_U16 {
         x86_64.movzx_r64_r16(inout em.cb, dst, src)
-    } else if k == types.TK_I32 {
+    } else if (k == types.TK_I32) or is_signed_open_enum(pool, u) {
         x86_64.movsx_r64_r32(inout em.cb, dst, src)
     } else if (k == types.TK_U32) or (k == types.TK_ENUM) {
         x86_64.mov_rr32(inout em.cb, dst, src)
@@ -1609,15 +1631,17 @@ pub fn emit_normalize_int_rax(inout em: NativeEmitter, in pool: types.TypePool, 
 
 // Normalizes RAX after a 32-bit operation that already zero-extended EAX into RAX.
 pub fn emit_normalize_int_rax_from32(inout em: NativeEmitter, in pool: types.TypePool, ty: u32) needs Alloc {
-    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
-    if (k == types.TK_U32) or (k == types.TK_ENUM) { return }
+    let u = unwrap_distinct(pool, ty)
+    let k = types.kind_of(pool, u)
+    if (k == types.TK_U32) or ((k == types.TK_ENUM) and (!is_signed_open_enum(pool, u))) { return }
     emit_normalize_int_reg(inout em, pool, ty, x86_64.RAX)
 }
 
 // Normalizes reg after a 32-bit operation that already zero-extended the low 32 bits into reg.
 pub fn emit_normalize_int_reg_from32(inout em: NativeEmitter, in pool: types.TypePool, ty: u32, reg: u8) needs Alloc {
-    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
-    if (k == types.TK_U32) or (k == types.TK_ENUM) { return }
+    let u = unwrap_distinct(pool, ty)
+    let k = types.kind_of(pool, u)
+    if (k == types.TK_U32) or ((k == types.TK_ENUM) and (!is_signed_open_enum(pool, u))) { return }
     emit_normalize_int_reg(inout em, pool, ty, reg)
 }
 
@@ -1626,7 +1650,8 @@ pub fn invert_cc(cc: u8) -> u8 {
 }
 
 pub fn normalize_const_gp_u64(in pool: types.TypePool, ty: u32, raw: u64) -> u64 {
-    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    let u = unwrap_distinct(pool, ty)
+    let k = types.kind_of(pool, u)
     if (k == types.TK_BOOL) or (k == types.TK_U8) { return raw & 0xFFu64 }
     if k == types.TK_I8 {
         let v = raw & 0xFFu64
@@ -1637,11 +1662,11 @@ pub fn normalize_const_gp_u64(in pool: types.TypePool, ty: u32, raw: u64) -> u64
         let v = raw & 0xFFFFu64
         return if (v & 0x8000u64) != 0u64 { v | 0xFFFFFFFFFFFF0000u64 } else { v }
     }
-    if (k == types.TK_U32) or (k == types.TK_ENUM) { return raw & 0xFFFFFFFFu64 }
-    if k == types.TK_I32 {
+    if (k == types.TK_I32) or is_signed_open_enum(pool, u) {
         let v = raw & 0xFFFFFFFFu64
         return if (v & 0x80000000u64) != 0u64 { v | 0xFFFFFFFF00000000u64 } else { v }
     }
+    if (k == types.TK_U32) or (k == types.TK_ENUM) { return raw & 0xFFFFFFFFu64 }
     raw
 }
 
@@ -1901,8 +1926,11 @@ fn try_eval_const_gp_depth(in pool: ast.AstPool, in sr: sema.SemaResult, in stri
                 let cv = sr.const_vals[usize.from(vi)]
                 if cv.kind == sema.CV_BOOL { return Option.[u64].Some(if cv.bool_val { 1u64 } else { 0u64 }) }
                 if cv.kind == sema.CV_SIGNED { return Option.[u64].Some(normalize_const_gp_u64(sr.types, ty, bitcast.[u64](cv.signed_val))) }
-                if (cv.kind == sema.CV_UNSIGNED) or (cv.kind == sema.CV_ENUM) {
+                if cv.kind == sema.CV_UNSIGNED {
                     return Option.[u64].Some(normalize_const_gp_u64(sr.types, ty, cv.unsigned_val))
+                }
+                if cv.kind == sema.CV_ENUM {
+                    return Option.[u64].Some(enum_variant_gp_u64(sr.types, ty, u32.trunc(cv.unsigned_val)))
                 }
             }
         }
@@ -1935,8 +1963,11 @@ fn try_eval_const_gp_depth(in pool: ast.AstPool, in sr: sema.SemaResult, in stri
                                         let ev = sr.const_vals[evi]
                                         if ev.kind == sema.CV_BOOL { return Option.[u64].Some(if ev.bool_val { 1u64 } else { 0u64 }) }
                                         if ev.kind == sema.CV_SIGNED { return Option.[u64].Some(normalize_const_gp_u64(sr.types, ty, bitcast.[u64](ev.signed_val))) }
-                                        if (ev.kind == sema.CV_UNSIGNED) or (ev.kind == sema.CV_ENUM) {
+                                        if ev.kind == sema.CV_UNSIGNED {
                                             return Option.[u64].Some(normalize_const_gp_u64(sr.types, ty, ev.unsigned_val))
+                                        }
+                                        if ev.kind == sema.CV_ENUM {
+                                            return Option.[u64].Some(enum_variant_gp_u64(sr.types, ty, u32.trunc(ev.unsigned_val)))
                                         }
                                     }
                                 }
@@ -1952,7 +1983,7 @@ fn try_eval_const_gp_depth(in pool: ast.AstPool, in sr: sema.SemaResult, in stri
     if (nk == ast.NODE_DOT_VARIANT_EXPR) or (nk == ast.NODE_FIELD_EXPR) {
         let tk = node_tk(sr, id)
         if (tk == sema.TGT_ENUM_VARIANT) and (!types.enum_has_payload(sr.types, ty)) {
-            return Option.[u64].Some(u64.from(node_tgt(sr, id)))
+            return Option.[u64].Some(enum_variant_gp_u64(sr.types, ty, node_tgt(sr, id)))
         }
         if tk == sema.TGT_CONST {
             let ci = usize.from(node_tgt(sr, id))
@@ -1961,8 +1992,11 @@ fn try_eval_const_gp_depth(in pool: ast.AstPool, in sr: sema.SemaResult, in stri
                 let cv = sr.const_vals[usize.from(vi)]
                 if cv.kind == sema.CV_BOOL { return Option.[u64].Some(if cv.bool_val { 1u64 } else { 0u64 }) }
                 if cv.kind == sema.CV_SIGNED { return Option.[u64].Some(normalize_const_gp_u64(sr.types, ty, bitcast.[u64](cv.signed_val))) }
-                if (cv.kind == sema.CV_UNSIGNED) or (cv.kind == sema.CV_ENUM) {
+                if cv.kind == sema.CV_UNSIGNED {
                     return Option.[u64].Some(normalize_const_gp_u64(sr.types, ty, cv.unsigned_val))
+                }
+                if cv.kind == sema.CV_ENUM {
+                    return Option.[u64].Some(enum_variant_gp_u64(sr.types, ty, u32.trunc(cv.unsigned_val)))
                 }
             }
         }
@@ -2849,6 +2883,7 @@ pub fn new_native_emitter_for_os(
         dyn_needed_libs: Vec.[String].new(),
         dyn_import_syms: Vec.[String].new(),
         extern_got_index: Vec.[u32].new(),
+        cfn_cb_labels: Vec.[u32].new(),
         par_thunks: Vec.[ParThunkJob].new(),
         struct_vec_dom_active: false,
         struct_vec_dom_checked: false,
@@ -2894,7 +2929,34 @@ pub fn new_native_emitter_for_os(
     em.rt.ro_f64_i32_max_off = ro_f64_i32_max
     em.rt.ro_f64_i64_min_off = ro_f64_i64_min
     em.rt.ro_f64_i64_max_off = ro_f64_i64_max
+    Vec.resize(inout em.cfn_cb_labels, Vec.len(sr.fns), 0u32)
     em
+}
+
+// Interns a dynamic ELF64 imported symbol name into em.dyn_import_syms and returns its GOT slot index.
+pub fn ensure_dyn_import_sym(inout em: NativeEmitter, sym: Str) -> u32 needs Alloc {
+    let n = Vec.len(em.dyn_import_syms)
+    for i in 0usize..n {
+        if String.as_str(em.dyn_import_syms[i]) == sym {
+            return u32.trunc(i)
+        }
+    }
+    let idx = u32.trunc(n)
+    Vec.push(inout em.dyn_import_syms, String.from_str(sym))
+    idx
+}
+
+// Lazily allocates and returns the SysV AMD64 C-ABI callback thunk label for Stria function fi.
+pub fn get_or_queue_cfn_cb(inout em: NativeEmitter, fi: u32) -> u32 needs Alloc {
+    let idx = usize.from(fi)
+    if idx >= Vec.len(em.cfn_cb_labels) {
+        Vec.resize(inout em.cfn_cb_labels, idx + 1usize, 0u32)
+    }
+    if em.cfn_cb_labels[idx] == 0u32 {
+        let lbl = x86_64.new_label(inout em.cb)
+        em.cfn_cb_labels[idx] = lbl
+    }
+    em.cfn_cb_labels[idx]
 }
 
 // Allocates emitter state targeting Linux x86-64.

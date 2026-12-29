@@ -301,6 +301,7 @@ enum class TargetKind : uint16_t {
     CFnToPtr,
     CFnFromPtr,
     CFnFromAddr,
+    CFnFromFn,
     CFnCall,
 };
 
@@ -699,6 +700,7 @@ struct ThreadSpawnInfo
     TypeId fnType = kErrorType;
     NodeId fnArgExpr = kInvalidNode;
     uint32_t directLambdaId = std::numeric_limits<uint32_t>::max();
+    NodeId stackSizeExpr = kInvalidNode;
 };
 
 struct ArcBoxWithInfo
@@ -865,6 +867,7 @@ struct SemaResult
     std::vector<ScopeStmtInfo> scopeStmts; // Indexed by nodeTargets on ScopeStmt nodes.
     std::vector<ScopeSpawnInfo> scopeSpawns; // Indexed by nodeTargets when TargetKind::ScopeSpawn.
     std::vector<ThreadSpawnInfo> threadSpawns; // Indexed by nodeTargets when TargetKind::ThreadSpawn.
+    std::vector<uint32_t> cfnCallbackFns; // Unique FnDeclInfo indices referenced by CFn.from_fn.
     std::vector<ArcBoxWithInfo> arcBoxWiths; // Indexed by nodeTargets for ArcBoxWithRef / ArcBoxWithMut.
     std::vector<RaceExprInfo> raceExprs; // Indexed by nodeTargets on RaceExpr nodes.
     std::vector<WeakStmtInfo> weakStmts; // Indexed by nodeTargets on WeakStmt nodes.

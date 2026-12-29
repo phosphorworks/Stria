@@ -819,7 +819,7 @@ module main
 @extern("C", symbol = "strlen")
 fn c_strlen_in(in s: CStr) -> usize needs Ffi
 
-@flat
+@flat @repr(C)
 struct EmptyTag {}
 
 @flat

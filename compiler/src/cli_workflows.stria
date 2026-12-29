@@ -187,21 +187,56 @@ fn program_uses_ffi(
     let fn_cnt = Vec.len(sr.fns)
     for fi in 0usize..fn_cnt {
         if sr.fns[fi].is_extern_c or sr.fns[fi].is_from_header or sr.fns[fi].is_overlay_wrapper {
+            let mid = usize.from(sr.fns[fi].module_id)
+            if (prog.target.os == target_info.TARGET_OS_LINUX) and (mid < Vec.len(prog.modules)) and prog.modules[mid].is_std {
+                continue
+            }
             return true
         }
     }
     false
 }
 
-pub fn emit_native_bytes(
+pub fn collect_manifest_native_link_libs(in prog: modules.Program, inout dst: Vec[String]) needs Alloc {
+    if !prog.has_manifest {
+        return
+    }
+    let ch_n = Vec.len(prog.manifest_data.c_headers)
+    for ci in 0usize..ch_n {
+        let lib_n = Vec.len(prog.manifest_data.c_headers[ci].link_libs)
+        for j in 0usize..lib_n {
+            Vec.push(inout dst, String.from_str(String.as_str(prog.manifest_data.c_headers[ci].link_libs[j])))
+        }
+    }
+    let cpph_n = Vec.len(prog.manifest_data.cpp_headers)
+    for ci in 0usize..cpph_n {
+        let lib_n = Vec.len(prog.manifest_data.cpp_headers[ci].link_libs)
+        for j in 0usize..lib_n {
+            Vec.push(inout dst, String.from_str(String.as_str(prog.manifest_data.cpp_headers[ci].link_libs[j])))
+        }
+    }
+}
+
+pub fn emit_native_bytes_with_options(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     in sr: sema.SemaResult,
     target_triple: Str,
     emit_obj: bool,
+    in link_opts: emit_native.NativeLinkOptions,
     inout diags: diag.DiagBag,
 ) -> Vec[u8] needs Alloc {
     var out_bytes = Vec.[u8].new()
+    let has_dyn_link_opts = link_opts.force_dynamic or (Vec.len(link_opts.rpaths) > 0usize) or (!String.is_empty(link_opts.dynamic_linker))
+    if has_dyn_link_opts and (emit_obj or (target_triple != "x86_64-linux-elf")) {
+        diag.error(
+            inout diags,
+            "E_TARGET_UNSUPPORTED",
+            source.span_invalid(),
+            "'--link', '--rpath', and '--dynamic-linker' require an 'x86_64-linux-elf' executable build",
+        )
+        return move out_bytes
+    }
     if emit_obj and (!target_supports_emit_obj(target_triple)) {
         let msg = String.fmt("target '{}' does not support '--emit-obj'", target_triple)
         diag.error(inout diags, "E_TARGET_UNSUPPORTED", source.span_invalid(), String.as_str(msg))
@@ -222,7 +257,7 @@ pub fn emit_native_bytes(
             }
         } else {
             let rm = rvsdg.build_and_optimize(pool, strings, sr)
-            out_bytes = emit_native.emit_program_native_elf64(pool, strings, sr, rm, inout diags)
+            out_bytes = emit_native.emit_program_native_elf64_with_options(pool, strings, sr, rm, link_opts, inout diags)
         }
     } else if target_triple == "aarch64-linux-elf" {
         if emit_obj {
@@ -319,6 +354,18 @@ pub fn emit_native_bytes(
         }
     }
     move out_bytes
+}
+
+pub fn emit_native_bytes(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    target_triple: Str,
+    emit_obj: bool,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc {
+    let default_opts = emit_native.default_native_link_options()
+    emit_native_bytes_with_options(pool, strings, sr, target_triple, emit_obj, default_opts, inout diags)
 }
 
 pub fn emit_native_staticlib_bytes(
@@ -1025,7 +1072,9 @@ fn build_single_artifact(
         let member_name = derive_archive_member_name(prog, input_path)
         emit_native_staticlib_bytes(pool, strings, sr, target_triple, String.as_str(member_name), inout diags)
     } else {
-        emit_native_bytes(pool, strings, sr, target_triple, emit_obj, inout diags)
+        var link_opts = emit_native.default_native_link_options()
+        collect_manifest_native_link_libs(prog, inout link_opts.extra_link_libs)
+        emit_native_bytes_with_options(pool, strings, sr, target_triple, emit_obj, link_opts, inout diags)
     }
     if diag.has_errors(diags) {
         let report = diag.render_human(diags, sm)

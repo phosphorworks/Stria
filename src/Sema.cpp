@@ -2921,7 +2921,7 @@ private:
         return false;
     }
 
-    bool isCAbiTypeImpl(TypeId tid, bool allowUnit, SemaSmallTypeSet& visited) const
+    bool isCAbiTypeImpl(TypeId tid, bool allowUnit, bool inStruct, uint32_t depth) const
     {
         if (tid == kErrorType) {
             return true;
@@ -2932,17 +2932,23 @@ private:
         if (tid == kBoolType || tid == kCStrType || m_out.types.isNumeric(tid)) {
             return true;
         }
-        if (!visited.insert(tid)) {
+        if (depth > 32u) {
             return false;
         }
         switch (m_out.types.kindOf(tid)) {
         case TypeKind::CPtr:
         case TypeKind::CFn:
             return true;
+        case TypeKind::Array: {
+            if (!inStruct) {
+                return false;
+            }
+            return isCAbiTypeImpl(m_out.types.arrayInfo(tid).elem, false, /*inStruct=*/true, depth + 1u);
+        }
         case TypeKind::Enum:
             return m_out.types.enumInfo(tid).isOpenExternC;
         case TypeKind::Distinct:
-            return isCAbiTypeImpl(m_out.types.distinctInfo(tid).underlying, false, visited);
+            return isCAbiTypeImpl(m_out.types.distinctInfo(tid).underlying, false, inStruct, depth + 1u);
         case TypeKind::Struct: {
             const auto& si = m_out.types.structInfo(tid);
             if (si.isOpaque || si.isCppOpaque) {
@@ -2954,11 +2960,12 @@ private:
             if (si.isLinear || si.isView) {
                 return false;
             }
-            if (!m_out.types.isPlain(tid) && !(si.declNode != kInvalidNode && hasAttr(si.declNode, "repr"))) {
+            if (si.layoutKind != StructLayoutKind::ReprC && si.layoutKind != StructLayoutKind::Std140
+                && si.layoutKind != StructLayoutKind::Std430) {
                 return false;
             }
             for (const auto& f : si.fields) {
-                if (!isCAbiTypeImpl(f.type, false, visited)) {
+                if (!isCAbiTypeImpl(f.type, false, /*inStruct=*/true, depth + 1u)) {
                     return false;
                 }
             }
@@ -2971,8 +2978,7 @@ private:
 
     bool isCAbiType(TypeId tid, bool allowUnit) const
     {
-        SemaSmallTypeSet visited;
-        return isCAbiTypeImpl(tid, allowUnit, visited);
+        return isCAbiTypeImpl(tid, allowUnit, /*inStruct=*/false, 0u);
     }
 
     TypeId validateAndInternCFn(TypeId fnTy, Span sp)
@@ -20930,28 +20936,48 @@ private:
         return ti.ret;
     }
 
-    TypeId checkThreadSpawnCall(NodeId id, uint32_t s, uint32_t c)
+    TypeId checkThreadSpawnCall(NodeId id, uint32_t s, uint32_t c, bool withStack = false)
     {
+        const std::string fnName = withStack ? "Thread.spawn_with_stack" : "Thread.spawn";
         if (m_inKernel) {
             m_diags.error("E_SEMA_KERNEL_UNSUPPORTED_CALL", m_ast.spans[id],
-                          "'Thread.spawn' is not allowed inside @kernel");
+                          "'" + fnName + "' is not allowed inside @kernel");
         }
         if (!m_allocScopeDepths.empty()) {
             m_diags.error("E_SEMA_ALLOC_CONCURRENT", m_ast.spans[id],
-                          "'Thread.spawn' is forbidden inside a 'with Alloc' block");
+                          "'" + fnName + "' is forbidden inside a 'with Alloc' block");
         }
-        checkNeedsSatisfied({kCapThreads}, m_ast.spans[id], "Thread.spawn");
+        checkNeedsSatisfied({kCapThreads}, m_ast.spans[id], fnName);
         m_out.usesConcurrency = true;
         m_out.usesAtomics = true;
-        if (c != 1) {
+        const uint32_t expectedArgs = withStack ? 2u : 1u;
+        if (c != expectedArgs) {
             m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
-                          "'Thread.spawn' takes 1 argument: `Thread.spawn(own || { ... })`");
+                          withStack ? "'Thread.spawn_with_stack' takes 2 arguments: "
+                                      "`Thread.spawn_with_stack(stack_bytes, own || { ... })`"
+                                    : "'Thread.spawn' takes 1 argument: `Thread.spawn(own || { ... })`");
             return kErrorType;
         }
-        const NodeId fnArg = listItem(s, 0);
+        NodeId stackExpr = kInvalidNode;
+        bool stackDiverged = false;
+        if (withStack) {
+            const NodeId stackArg = listItem(s, 0);
+            if ((m_ast.flags[stackArg] & kFlagInout) != 0) {
+                m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[stackArg],
+                              "stack size argument to 'Thread.spawn_with_stack' cannot be 'inout'");
+            }
+            stackExpr = m_ast.a[stackArg];
+            const TypeId stTy = checkExpr(stackExpr, kUSizeType);
+            if (stTy == kNeverType) {
+                stackDiverged = true;
+            } else if (stTy != kErrorType) {
+                checkAssignable(kUSizeType, stTy, m_ast.spans[stackArg], "'Thread.spawn_with_stack' stack size");
+            }
+        }
+        const NodeId fnArg = listItem(s, withStack ? 1u : 0u);
         if ((m_ast.flags[fnArg] & kFlagInout) != 0) {
             m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[fnArg],
-                          "closure argument to 'Thread.spawn' cannot be 'inout'");
+                          "closure argument to '" + fnName + "' cannot be 'inout'");
         }
         const NodeId fnExpr = m_ast.a[fnArg];
         NodeId rawFnExpr = fnExpr;
@@ -20964,7 +20990,7 @@ private:
         const bool isDirectLambda = (rawFnExpr != kInvalidNode && m_ast.kinds[rawFnExpr] == NodeKind::LambdaExpr);
         if (isDirectLambda && (m_ast.flags[rawFnExpr] & kFlagOwn) == 0) {
             m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[rawFnExpr],
-                          "'Thread.spawn' requires an `own || { ... }` closure", "prefix the closure with `own`");
+                          "'" + fnName + "' requires an `own || { ... }` closure", "prefix the closure with `own`");
         }
         m_forbiddenCapStack.push_back(ForbiddenCapFrame{{kCapScratch, kCapRng},
                                                         "E_SEMA_THREAD_FORBIDDEN_CAP",
@@ -20982,10 +21008,10 @@ private:
 
         if (!isDirectLambda && fnTy != kNeverType) {
             m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[fnArg],
-                          "'Thread.spawn' requires a direct `own || { ... }` closure expression",
-                          "pass the `own || { ... }` closure directly to `Thread.spawn`");
+                          "'" + fnName + "' requires a direct `own || { ... }` closure expression",
+                          "pass the `own || { ... }` closure directly to `" + fnName + "`");
         }
-        if (fnTy == kNeverType) {
+        if (stackDiverged || fnTy == kNeverType) {
             setNode(id, kNeverType);
             return kNeverType;
         }
@@ -20994,18 +21020,19 @@ private:
         }
         if (m_out.types.kindOf(fnTy) != TypeKind::FnType) {
             m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[fnArg],
-                          "'Thread.spawn' expects an `own fn once()` closure, got '"
+                          "'" + fnName + "' expects an `own fn once()` closure, got '"
                               + m_out.types.format(fnTy, m_strings) + "'");
             return kErrorType;
         }
         const FnTypeInfo fti = m_out.types.fnTypeInfo(fnTy);
         if (fti.kind != ClosureKind::OwnFnOnce) {
             m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[fnArg],
-                          "'Thread.spawn' requires `own fn once()`, got '" + m_out.types.format(fnTy, m_strings) + "'");
+                          "'" + fnName + "' requires `own fn once()`, got '" + m_out.types.format(fnTy, m_strings)
+                              + "'");
         }
         if (!fti.paramTypes.empty()) {
             m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[fnArg],
-                          "'Thread.spawn' thread closure must take 0 parameters");
+                          "'" + fnName + "' thread closure must take 0 parameters");
         }
         for (CapId cid : fti.needsCaps) {
             if (cid == kCapScratch || cid == kCapRng
@@ -21014,7 +21041,7 @@ private:
                               "capability '" + m_out.caps[cid].nameStr + "' is forbidden inside a spawned thread");
             }
         }
-        checkNeedsSatisfied(fti.needsCaps, m_ast.spans[id], "Thread.spawn");
+        checkNeedsSatisfied(fti.needsCaps, m_ast.spans[id], fnName);
 
         if (fti.retType != kErrorType
             && (m_out.types.isView(fti.retType) || m_out.types.isLinear(fti.retType)
@@ -21024,7 +21051,8 @@ private:
                               + "' must be a non-view, non-linear Send type");
         }
         if (fti.errorType != kErrorType) {
-            m_diags.error("E_SEMA_UNSUPPORTED", m_ast.spans[fnArg], "'Thread.spawn' thread closure cannot be fallible");
+            m_diags.error("E_SEMA_UNSUPPORTED", m_ast.spans[fnArg],
+                          "'" + fnName + "' thread closure cannot be fallible");
         }
 
         uint32_t directLamId = std::numeric_limits<uint32_t>::max();
@@ -21036,7 +21064,7 @@ private:
 
         const TypeId handleTy = m_out.types.internJoinHandle(fti.retType, fti.errorType);
         const auto spawnIdx = static_cast<uint32_t>(m_out.threadSpawns.size());
-        m_out.threadSpawns.push_back(ThreadSpawnInfo{handleTy, fnTy, rawFnExpr, directLamId});
+        m_out.threadSpawns.push_back(ThreadSpawnInfo{handleTy, fnTy, rawFnExpr, directLamId, stackExpr});
         setNode(id, handleTy, TargetKind::ThreadSpawn, spawnIdx);
         return handleTy;
     }
@@ -25727,8 +25755,13 @@ private:
                 if (qname == "Task" && mname == "join") {
                     return checkTaskJoinCall(id, s, c, allowFallible);
                 }
-                if (qname == "Thread" && mname == "spawn") {
-                    return checkThreadSpawnCall(id, s, c);
+                if (qname == "Thread") {
+                    if (mname == "spawn") {
+                        return checkThreadSpawnCall(id, s, c, /*withStack=*/false);
+                    }
+                    if (mname == "spawn_with_stack") {
+                        return checkThreadSpawnCall(id, s, c, /*withStack=*/true);
+                    }
                 }
                 if (qname == "JoinHandle") {
                     if (mname == "join") {
@@ -27196,6 +27229,83 @@ private:
                 }
 
                 if (qname == "CFn") {
+                    if (mname == "from_fn") {
+                        (void)checkFfiAccess(m_curMod, m_ast.spans[id], "'CFn.from_fn'");
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'CFn.from_fn' takes 1 argument: `CFn.from_fn(fn_name)`");
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return kErrorType;
+                        }
+                        const NodeId arg = listItem(s, 0);
+                        rejectUnexpectedInout(arg, "CFn.from_fn");
+                        const NodeId argExpr = m_ast.a[arg];
+                        const TypeId at = checkExpr(argExpr, kErrorType, false, false, false, false,
+                                                    /*allowFnValue=*/true);
+                        if (at == kNeverType) {
+                            setNode(id, kNeverType);
+                            return kNeverType;
+                        }
+                        if (at == kErrorType) {
+                            return kErrorType;
+                        }
+                        if (m_out.nodeTargetKinds[argExpr] != TargetKind::FnValue
+                            || m_out.nodeTargets[argExpr] >= m_out.fns.size()) {
+                            m_diags.error("E_SEMA_EXTERN_INVALID", m_ast.spans[arg],
+                                          "'CFn.from_fn' requires a top-level non-generic Stria function name");
+                            return kErrorType;
+                        }
+                        const uint32_t fnIdx = m_out.nodeTargets[argExpr];
+                        const FnDeclInfo& fn = m_out.fns[fnIdx];
+                        if (!fn.hasBody || fn.isGenericInst || fn.isExternC || fn.isOverlayWrapper || fn.isKernel
+                            || fn.isCppBridge || fn.isFromHeader) {
+                            m_diags.error("E_SEMA_EXTERN_INVALID", m_ast.spans[arg],
+                                          "'CFn.from_fn' requires a top-level non-generic Stria function with a body");
+                            return kErrorType;
+                        }
+                        if (fn.errorType != kErrorType) {
+                            m_diags.error("E_SEMA_EXTERN_INVALID", m_ast.spans[arg],
+                                          "'CFn.from_fn' target function cannot declare a 'fails' clause");
+                            return kErrorType;
+                        }
+                        for (CapId cid : fn.needsCaps) {
+                            if (cid != kCapFfi) {
+                                m_diags.error("E_SEMA_EXTERN_INVALID", m_ast.spans[arg],
+                                              "'CFn.from_fn' target function cannot require capabilities other than "
+                                              "'Ffi'");
+                                return kErrorType;
+                            }
+                        }
+                        FnTypeInfo plainFti;
+                        plainFti.kind = ClosureKind::Fn;
+                        plainFti.retType = fn.returnType;
+                        plainFti.errorType = kErrorType;
+                        plainFti.paramTypes.reserve(fn.params.size());
+                        plainFti.paramModes.reserve(fn.params.size());
+                        for (size_t pi = 0; pi < fn.params.size(); ++pi) {
+                            if (fn.params[pi].mode != ParamMode::In) {
+                                m_diags.error("E_SEMA_EXTERN_INVALID", m_ast.spans[arg],
+                                              "'CFn.from_fn' parameter " + std::to_string(pi)
+                                                  + " cannot use 'in', 'inout', or 'move' mode. Pass a `CPtr[...]` "
+                                                    "instead");
+                                return kErrorType;
+                            }
+                            plainFti.paramTypes.push_back(fn.params[pi].type);
+                            plainFti.paramModes.push_back(ParamMode::In);
+                        }
+                        const TypeId plainFnTy = m_out.types.internFnType(std::move(plainFti));
+                        const TypeId cfnTy = validateAndInternCFn(plainFnTy, m_ast.spans[id]);
+                        if (cfnTy == kErrorType) {
+                            return kErrorType;
+                        }
+                        if (!std::ranges::contains(m_out.cfnCallbackFns, fnIdx)) {
+                            m_out.cfnCallbackFns.push_back(fnIdx);
+                        }
+                        setNode(id, cfnTy, TargetKind::CFnFromFn, fnIdx);
+                        return cfnTy;
+                    }
                     if (mname == "is_null" || mname == "addr" || mname == "to_ptr") {
                         const bool isAddr = (mname == "addr");
                         const bool isToPtr = (mname == "to_ptr");

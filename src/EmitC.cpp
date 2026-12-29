@@ -1023,6 +1023,9 @@ private:
         } else if (m_sema.usesConcurrency) {
             m_out << "#if !defined(__wasi__)\n"
                   << "#include <pthread.h>\n"
+                  << "#if !defined(_WIN32)\n"
+                  << "#include <unistd.h>\n"
+                  << "#endif\n"
                   << "#endif\n";
         }
         if (m_sema.usesSyscall) {
@@ -5860,6 +5863,10 @@ private:
                 if (!emittedExterns.insert(fn.externSymbol).second) {
                     continue;
                 }
+                const bool skipWin32ErrnoProto = (fn.externSymbol == "_errno");
+                if (skipWin32ErrnoProto) {
+                    m_out << "#if !defined(_WIN32)\n";
+                }
                 m_out << "extern " << cFnReturnType(fn.returnType) << " " << fn.externSymbol << "(";
                 if (fn.params.empty()) {
                     m_out << "void";
@@ -5881,6 +5888,9 @@ private:
                     }
                 }
                 m_out << ");\n";
+                if (skipWin32ErrnoProto) {
+                    m_out << "#endif\n";
+                }
                 continue;
             }
             if (fn.isCppBridge) {
@@ -6179,6 +6189,65 @@ private:
         }
 
         // Thread.spawn / JoinHandle helpers.
+        if (!m_sema.types.allJoinHandleTypes().empty() || !m_sema.threadSpawns.empty()) {
+            m_out << "#if !defined(__wasi__)\n"
+                  << "STRIA_MAYBE_UNUSED static int stria_pthread_create_with_stack(pthread_t* th, void* "
+                     "(*start_fn)(void*), void* arg, size_t stack_bytes) {\n"
+                  << "    if (stack_bytes == 0u) {\n"
+                  << "        return pthread_create(th, NULL, start_fn, arg);\n"
+                  << "    }\n"
+                  << "    if (stack_bytes > (size_t)0x7FFF0000u) {\n"
+                  << "        return -1;\n"
+                  << "    }\n"
+                  << "    pthread_attr_t attr;\n"
+                  << "    if (pthread_attr_init(&attr) != 0) {\n"
+                  << "        return -1;\n"
+                  << "    }\n"
+                  << "#if defined(_SC_THREAD_STACK_MIN) && !defined(_WIN32)\n"
+                  << "    {\n"
+                  << "        long sc_min = sysconf(_SC_THREAD_STACK_MIN);\n"
+                  << "        if (sc_min > 0L && stack_bytes < (size_t)sc_min) {\n"
+                  << "            stack_bytes = (size_t)sc_min;\n"
+                  << "        }\n"
+                  << "    }\n"
+                  << "#endif\n"
+                  << "#ifdef PTHREAD_STACK_MIN\n"
+                  << "    {\n"
+                  << "        long min_stack = (long)PTHREAD_STACK_MIN;\n"
+                  << "        if (min_stack > 0L && stack_bytes < (size_t)min_stack) {\n"
+                  << "            stack_bytes = (size_t)min_stack;\n"
+                  << "        }\n"
+                  << "    }\n"
+                  << "#endif\n"
+                  << "    size_t page_sz = 4096u;\n"
+                  << "#if !defined(_WIN32) && defined(_SC_PAGESIZE)\n"
+                  << "    {\n"
+                  << "        long ps = sysconf(_SC_PAGESIZE);\n"
+                  << "        if (ps > 0L) {\n"
+                  << "            page_sz = (size_t)ps;\n"
+                  << "        }\n"
+                  << "    }\n"
+                  << "#endif\n"
+                  << "    if (page_sz > 1u) {\n"
+                  << "        size_t rem = stack_bytes % page_sz;\n"
+                  << "        if (rem != 0u) {\n"
+                  << "            size_t add = page_sz - rem;\n"
+                  << "            if (stack_bytes > SIZE_MAX - add) {\n"
+                  << "                pthread_attr_destroy(&attr);\n"
+                  << "                return -1;\n"
+                  << "            }\n"
+                  << "            stack_bytes += add;\n"
+                  << "        }\n"
+                  << "    }\n"
+                  << "    int rc = pthread_attr_setstacksize(&attr, stack_bytes);\n"
+                  << "    if (rc == 0) {\n"
+                  << "        rc = pthread_create(th, &attr, start_fn, arg);\n"
+                  << "    }\n"
+                  << "    pthread_attr_destroy(&attr);\n"
+                  << "    return rc;\n"
+                  << "}\n"
+                  << "#endif\n\n";
+        }
         for (TypeId tid : m_sema.types.allJoinHandleTypes()) {
             const auto& jh = m_sema.types.joinHandleInfo(tid);
             const std::string retCty = cFnReturnType(jh.ret, jh.err);
@@ -6567,6 +6636,38 @@ private:
                       << "    return NULL;\n"
                       << "}\n\n";
             }
+        }
+
+        // CFn.from_fn C-ABI callback thunks.
+        for (uint32_t fi : m_sema.cfnCallbackFns) {
+            if (fi >= m_sema.fns.size()) {
+                continue;
+            }
+            const auto& fn = m_sema.fns[fi];
+            const std::string retCty = cFnReturnType(fn.returnType);
+            m_out << "STRIA_MAYBE_UNUSED static " << retCty << " stria_cfn_cb_" << fi << "(";
+            if (fn.params.empty()) {
+                m_out << "void";
+            } else {
+                for (size_t pi = 0; pi < fn.params.size(); ++pi) {
+                    if (pi > 0) {
+                        m_out << ", ";
+                    }
+                    m_out << cType(fn.params[pi].type) << " _p" << pi;
+                }
+            }
+            m_out << ") {\n    ";
+            if (retCty != "void") {
+                m_out << "return ";
+            }
+            m_out << fnCName(fi) << "(";
+            for (size_t pi = 0; pi < fn.params.size(); ++pi) {
+                if (pi > 0) {
+                    m_out << ", ";
+                }
+                m_out << "_p" << pi;
+            }
+            m_out << ");\n}\n\n";
         }
     }
 
@@ -15342,6 +15443,17 @@ private:
         if (tk == TargetKind::ThreadSpawn) {
             const auto& sp = m_sema.threadSpawns[target];
             const auto& fti = m_sema.types.fnTypeInfo(sp.fnType);
+            std::string stackVal = "(size_t)0u";
+            if (sp.stackSizeExpr != kInvalidNode) {
+                const std::string sv = emitExpr(sp.stackSizeExpr, out, ind);
+                if (m_sema.nodeTypes[sp.stackSizeExpr] == kNeverType || sv.empty()) {
+                    return {};
+                }
+                const std::string stackTmp = freshTmp();
+                indent(out, ind);
+                out << "size_t " << stackTmp << " = (size_t)(" << sv << ");\n";
+                stackVal = stackTmp;
+            }
             const std::string ctxVar = freshTmp();
             indent(out, ind);
             out << "stria_tspawn_ctx_" << target << "* " << ctxVar << " = (stria_tspawn_ctx_" << target
@@ -15417,8 +15529,8 @@ private:
                 out << nodeVar << "->ctx_drop = NULL;\n";
             }
             indent(out, ind);
-            out << "if (pthread_create(&" << nodeVar << "->thread, NULL, stria_thread_trampoline_" << sp.handleType
-                << ", " << nodeVar << ") != 0) {\n";
+            out << "if (stria_pthread_create_with_stack(&" << nodeVar << "->thread, stria_thread_trampoline_"
+                << sp.handleType << ", " << nodeVar << ", " << stackVal << ") != 0) {\n";
             indent(out, ind + 1);
             out << "if (" << nodeVar << "->ctx_drop) { " << nodeVar << "->ctx_drop(" << nodeVar << "->ctx); } free("
                 << nodeVar << "->ctx); free(" << nodeVar << "); stria_trap(\"Thread.spawn thread creation failed\");\n";
@@ -16134,6 +16246,9 @@ private:
             out << "memcpy(&" << rTmp << ", &" << uTmp << ", sizeof(" << rTmp << ") < sizeof(" << uTmp << ") ? sizeof("
                 << rTmp << ") : sizeof(" << uTmp << "));\n";
             return rTmp;
+        }
+        if (tk == TargetKind::CFnFromFn) {
+            return "(&stria_cfn_cb_" + std::to_string(target) + ")";
         }
         if (tk == TargetKind::CFnCall) {
             const TypeId cfnTy = static_cast<TypeId>(target);

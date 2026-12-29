@@ -1547,6 +1547,13 @@ pub fn emit_concurrency_helpers(inout em: emit_c_model.Emitter, in sr: sema.Sema
         }
     }
 
+    if (Vec.len(sr.types.join_handle_types) > 0usize) or (Vec.len(sr.thread_spawns) > 0usize) {
+        String.push_str(
+            inout em.out,
+            "#if !defined(__wasi__)\nSTRIA_MAYBE_UNUSED static int stria_pthread_create_with_stack(pthread_t* th, void* (*start_fn)(void*), void* arg, size_t stack_bytes) {\n    if (stack_bytes == 0u) {\n        return pthread_create(th, NULL, start_fn, arg);\n    }\n    if (stack_bytes > (size_t)0x7FFF0000u) {\n        return -1;\n    }\n    pthread_attr_t attr;\n    if (pthread_attr_init(&attr) != 0) {\n        return -1;\n    }\n#if defined(_SC_THREAD_STACK_MIN) && !defined(_WIN32)\n    {\n        long sc_min = sysconf(_SC_THREAD_STACK_MIN);\n        if (sc_min > 0L && stack_bytes < (size_t)sc_min) {\n            stack_bytes = (size_t)sc_min;\n        }\n    }\n#endif\n#ifdef PTHREAD_STACK_MIN\n    {\n        long min_stack = (long)PTHREAD_STACK_MIN;\n        if (min_stack > 0L && stack_bytes < (size_t)min_stack) {\n            stack_bytes = (size_t)min_stack;\n        }\n    }\n#endif\n    size_t page_sz = 4096u;\n#if !defined(_WIN32) && defined(_SC_PAGESIZE)\n    {\n        long ps = sysconf(_SC_PAGESIZE);\n        if (ps > 0L) {\n            page_sz = (size_t)ps;\n        }\n    }\n#endif\n    if (page_sz > 1u) {\n        size_t rem = stack_bytes % page_sz;\n        if (rem != 0u) {\n            size_t add = page_sz - rem;\n            if (stack_bytes > SIZE_MAX - add) {\n                pthread_attr_destroy(&attr);\n                return -1;\n            }\n            stack_bytes += add;\n        }\n    }\n    int rc = pthread_attr_setstacksize(&attr, stack_bytes);\n    if (rc == 0) {\n        rc = pthread_create(th, &attr, start_fn, arg);\n    }\n    pthread_attr_destroy(&attr);\n    return rc;\n}\n#endif\n\n",
+        )
+    }
+
     for i in 0usize..Vec.len(sr.types.join_handle_types) {
         let tid = sr.types.join_handle_types[i]
         let ji = sr.types.join_handles[usize.from(types.payload_of(sr.types, tid))]
@@ -2134,6 +2141,10 @@ pub fn emit_fn_prototypes(inout em: emit_c_model.Emitter, in pool: ast.AstPool, 
             }
             if seen { continue }
             Vec.push(inout emitted_externs, String.from_str(sym))
+            let skip_win32_errno = sym == "_errno"
+            if skip_win32_errno {
+                String.push_str(inout em.out, "#if !defined(_WIN32)\n")
+            }
             let rct = emit_c_model.c_fn_return_type(sr.types, strings, sr.fns[fi].return_type, types.TY_ERROR)
             emit_c_model.push_owned(inout em.out, String.fmt("extern {} {}(", String.as_str(rct), sym))
             let pn = Vec.len(sr.fns[fi].params)
@@ -2156,6 +2167,9 @@ pub fn emit_fn_prototypes(inout em: emit_c_model.Emitter, in pool: ast.AstPool, 
                 }
             }
             String.push_str(inout em.out, ");\n")
+            if skip_win32_errno {
+                String.push_str(inout em.out, "#endif\n")
+            }
             continue
         }
         if !sr.fns[fi].has_body { continue }
@@ -2224,6 +2238,41 @@ pub fn emit_fn_prototypes(inout em: emit_c_model.Emitter, in pool: ast.AstPool, 
     }
     if (Vec.len(sr.fns) > 0usize) or (Vec.len(sr.lambdas) > 0usize) or (Vec.len(em.coerced_fn_values) > 0usize) {
         String.push_str(inout em.out, "\n")
+    }
+    for cbi in 0usize..Vec.len(sr.cfn_callback_fns) {
+        let fi = sr.cfn_callback_fns[cbi]
+        let fni = usize.from(fi)
+        if fni >= Vec.len(sr.fns) {
+            continue
+        }
+        let rct_s = emit_c_model.c_fn_return_type(sr.types, strings, sr.fns[fni].return_type, types.TY_ERROR)
+        let rct = String.as_str(rct_s)
+        let cname = emit_c_model.fn_c_name(sr, strings, fi)
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static {} stria_cfn_cb_{}(", rct, fi))
+        let pn = Vec.len(sr.fns[fni].params)
+        if pn == 0usize {
+            String.push_str(inout em.out, "void")
+        } else {
+            for pi in 0usize..pn {
+                if pi > 0usize {
+                    String.push_str(inout em.out, ", ")
+                }
+                let pct = emit_c_model.c_type(sr.types, strings, sr.fns[fni].params[pi].ty)
+                emit_c_model.push_owned(inout em.out, String.fmt("{} _p{}", String.as_str(pct), pi))
+            }
+        }
+        String.push_str(inout em.out, ") {\n    ")
+        if rct != "void" {
+            String.push_str(inout em.out, "return ")
+        }
+        emit_c_model.push_owned(inout em.out, String.fmt("{}(", String.as_str(cname)))
+        for pi in 0usize..pn {
+            if pi > 0usize {
+                String.push_str(inout em.out, ", ")
+            }
+            emit_c_model.push_owned(inout em.out, String.fmt("_p{}", pi))
+        }
+        String.push_str(inout em.out, ");\n}\n\n")
     }
 }
 
