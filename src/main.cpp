@@ -929,7 +929,8 @@ void printUsage()
            "[--emit <exe|staticlib|cdylib>] [--emit-header <out.h>] [--depfile <out.d>] [--cc <compiler>] "
            "[--cache-dir <dir>] [--no-cache] [--keep-c] [--symbols] [--offline] [--override <name>=<path>]\n"
         << "  stria build-native <file.stria | dir | stria.toml> -o <output> [--target <target>] [--emit-obj] "
-           "[--depfile <out.d>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n"
+           "[--link <lib>] [--rpath <dir>] [--dynamic-linker <path>] [--depfile <out.d>] [--cache-dir <dir>] "
+           "[--no-cache] [--offline] [--override <name>=<path>]\n"
         << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>] [--cache-dir <dir>] [--no-cache] "
            "[--symbols] [--offline] [--override <name>=<path>] [-- <args>...]\n"
         << "  stria test <file.stria | dir | stria.toml> [--filter <substr|/regex/> | --filter-regex <regex>] [--list] "
@@ -1616,7 +1617,9 @@ bool writeBinaryOutputFile(const std::filesystem::path& outPath, const std::vect
 
 int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, const std::string& outputPath,
                        Stria::NativeTarget target, bool emitObj, const Stria::LoadOptions& loadOpts,
-                       const std::filesystem::path& cacheDir, bool noCache, const std::string& depfilePath = {})
+                       const std::filesystem::path& cacheDir, bool noCache, const std::string& depfilePath = {},
+                       const std::vector<std::string>& extraLinkLibs = {}, const std::vector<std::string>& rpaths = {},
+                       const std::string& dynamicLinker = {})
 {
     Stria::SourceManager sources;
     Stria::StringPool strings;
@@ -1665,7 +1668,9 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
     cacheReq.offline = loadOpts.offline;
     cacheReq.depOverrides = loadOpts.depOverrides;
 
-    const auto cacheKey = Stria::computeBuildCacheKey(program, ast, sources, strings, cacheReq, noCache, cacheDir);
+    const bool hasCustomLinkFlags = !extraLinkLibs.empty() || !rpaths.empty() || !dynamicLinker.empty();
+    const auto cacheKey =
+        Stria::computeBuildCacheKey(program, ast, sources, strings, cacheReq, noCache || hasCustomLinkFlags, cacheDir);
     const std::filesystem::path stampPath =
         cacheKey ? Stria::buildStampPath(cacheDir, binPath) : std::filesystem::path{};
     if (cacheKey && diags.diagnostics().empty()
@@ -1691,6 +1696,9 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
     Stria::NativeEmitOptions opts;
     opts.target = target;
     opts.emitObj = emitObj;
+    opts.extraLinkLibs = extraLinkLibs;
+    opts.rpaths = rpaths;
+    opts.dynamicLinker = dynamicLinker;
     auto emitted = Stria::emitProgramNative(ast, strings, sema, diags, opts);
     if (!emitted) {
         if (!diags.diagnostics().empty()) {
@@ -2142,6 +2150,9 @@ int main(int argc, char** argv)
         bool depfileFlag = false;
         bool emitObj = false;
         bool noCache = false;
+        std::vector<std::string> extraLinkLibs;
+        std::vector<std::string> rpaths;
+        std::string dynamicLinker;
         Stria::LoadOptions loadOpts;
 
         for (int i = 2; i < argc; ++i) {
@@ -2162,6 +2173,58 @@ int main(int argc, char** argv)
                 targetArg = std::string(arg.substr(9));
             } else if (arg == "--emit-obj") {
                 emitObj = true;
+            } else if (arg == "--link") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria build-native: missing value for '--link'\n";
+                    return 1;
+                }
+                const std::string val = argv[++i];
+                if (val.empty()) {
+                    std::cerr << "stria build-native: '--link' requires a non-empty library name\n";
+                    return 1;
+                }
+                extraLinkLibs.push_back(val);
+            } else if (arg.starts_with("--link=")) {
+                const std::string val(arg.substr(7));
+                if (val.empty()) {
+                    std::cerr << "stria build-native: '--link' requires a non-empty library name\n";
+                    return 1;
+                }
+                extraLinkLibs.push_back(val);
+            } else if (arg == "--rpath") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria build-native: missing value for '--rpath'\n";
+                    return 1;
+                }
+                const std::string val = argv[++i];
+                if (val.empty()) {
+                    std::cerr << "stria build-native: '--rpath' requires a non-empty directory\n";
+                    return 1;
+                }
+                rpaths.push_back(val);
+            } else if (arg.starts_with("--rpath=")) {
+                const std::string val(arg.substr(8));
+                if (val.empty()) {
+                    std::cerr << "stria build-native: '--rpath' requires a non-empty directory\n";
+                    return 1;
+                }
+                rpaths.push_back(val);
+            } else if (arg == "--dynamic-linker") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria build-native: missing value for '--dynamic-linker'\n";
+                    return 1;
+                }
+                dynamicLinker = argv[++i];
+                if (dynamicLinker.empty()) {
+                    std::cerr << "stria build-native: '--dynamic-linker' requires a non-empty path\n";
+                    return 1;
+                }
+            } else if (arg.starts_with("--dynamic-linker=")) {
+                dynamicLinker = std::string(arg.substr(17));
+                if (dynamicLinker.empty()) {
+                    std::cerr << "stria build-native: '--dynamic-linker' requires a non-empty path\n";
+                    return 1;
+                }
             } else if (arg == "--depfile") {
                 if (i + 1 >= argc) {
                     std::cerr << "stria build-native: missing value for '--depfile'\n";
@@ -2233,7 +2296,7 @@ int main(int argc, char** argv)
         const auto cacheDir = Stria::resolveProjectCacheDir(projRoot, cacheDirArg);
         const Stria::ScopedCacheDirOverride cacheScope(cacheDir);
         return runNativeEmitBuild("build-native", inputPath, outputPath, *parsedTarget, emitObj, loadOpts, cacheDir,
-                                  noCache, depfilePath);
+                                  noCache, depfilePath, extraLinkLibs, rpaths, dynamicLinker);
     }
 
     if (cmd == "build" || cmd == "run") {

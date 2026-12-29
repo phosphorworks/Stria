@@ -33,6 +33,9 @@ struct NativeEmitOptions
 {
     NativeTarget target = NativeTarget::X86_64LinuxElf;
     bool emitObj = false;
+    std::vector<std::string> extraLinkLibs;
+    std::vector<std::string> rpaths;
+    std::string dynamicLinker;
 };
 
 std::expected<NativeTarget, std::string> parseNativeTarget(std::string_view name);

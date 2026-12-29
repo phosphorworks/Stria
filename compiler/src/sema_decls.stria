@@ -60,7 +60,7 @@ fn is_safe_link_lib_name(s: Str) -> bool {
     true
 }
 
-fn is_c_abi_type_rec(in tp: types.TypePool, tid: u32, allow_unit: bool, depth: u32) -> bool {
+fn is_c_abi_type_rec(in tp: types.TypePool, tid: u32, allow_unit: bool, in_struct: bool, depth: u32) -> bool {
     if depth > 32u32 {
         return false
     }
@@ -78,11 +78,17 @@ fn is_c_abi_type_rec(in tp: types.TypePool, tid: u32, allow_unit: bool, depth: u
         return true
     }
     let p = usize.from(types.payload_of(tp, tid))
+    if k == types.TK_ARRAY {
+        if !in_struct {
+            return false
+        }
+        return is_c_abi_type_rec(tp, tp.arrays[p].elem, false, true, depth + 1u32)
+    }
     if k == types.TK_ENUM {
         return tp.enums[p].is_open_extern_c
     }
     if k == types.TK_DISTINCT {
-        return is_c_abi_type_rec(tp, tp.distincts[p].underlying, false, depth + 1u32)
+        return is_c_abi_type_rec(tp, tp.distincts[p].underlying, false, in_struct, depth + 1u32)
     }
     if k == types.TK_STRUCT {
         if tp.structs[p].is_opaque {
@@ -94,12 +100,13 @@ fn is_c_abi_type_rec(in tp: types.TypePool, tid: u32, allow_unit: bool, depth: u
         if tp.structs[p].is_linear or tp.structs[p].is_view {
             return false
         }
-        if (!types.is_plain(tp, tid)) and (tp.structs[p].layout_kind != types.LAYOUT_REPR_C) {
+        let lk = tp.structs[p].layout_kind
+        if (lk != types.LAYOUT_REPR_C) and (lk != types.LAYOUT_STD140) and (lk != types.LAYOUT_STD430) {
             return false
         }
         let fn_len = Vec.len(tp.structs[p].fields)
         for i in 0usize..fn_len {
-            if !is_c_abi_type_rec(tp, tp.structs[p].fields[i].ty, false, depth + 1u32) {
+            if !is_c_abi_type_rec(tp, tp.structs[p].fields[i].ty, false, true, depth + 1u32) {
                 return false
             }
         }
@@ -109,7 +116,7 @@ fn is_c_abi_type_rec(in tp: types.TypePool, tid: u32, allow_unit: bool, depth: u
 }
 
 pub fn is_c_abi_type(in tp: types.TypePool, tid: u32, allow_unit: bool) -> bool {
-    is_c_abi_type_rec(tp, tid, allow_unit, 0u32)
+    is_c_abi_type_rec(tp, tid, allow_unit, false, 0u32)
 }
 
 pub fn validate_and_intern_c_fn(
@@ -913,6 +920,13 @@ pub fn resolve_type(
                             .Some(sty) => {
                                 sema_model.set_node_ty(inout ck, node, sty)
                                 return sty
+                            }
+                            .None => {}
+                        }
+                        match sema_c_import.find_c_header_enum(ck.c_headers[usize.from(hidx)], rhs_sym) {
+                            .Some(ety) => {
+                                sema_model.set_node_ty(inout ck, node, ety)
+                                return ety
                             }
                             .None => {}
                         }
@@ -3200,6 +3214,22 @@ pub fn resolve_all_decls(
         ck.out[0usize].fns[i].error_type = ety
 
         if ck.out[0usize].fns[i].is_extern_c {
+            if (!ck.out[0usize].fns[i].is_from_header) and (!ck.out[0usize].fns[i].is_overlay_wrapper) {
+                let epn = Vec.len(ck.out[0usize].fns[i].params)
+                for epi in 0usize..epn {
+                    let epty = ck.out[0usize].fns[i].params[epi].ty
+                    if !is_c_abi_type(ck.out[0usize].types, epty, false) {
+                        let pstr = types.format_type(ck.out[0usize].types, epty, strings)
+                        let msg = String.fmt("parameter type '{}' is not C-ABI compatible in '@extern(\"C\")' function", String.as_str(pstr))
+                        diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, decl), String.as_str(msg))
+                    }
+                }
+                if !is_c_abi_type(ck.out[0usize].types, rty, true) {
+                    let rstr = types.format_type(ck.out[0usize].types, rty, strings)
+                    let msg = String.fmt("return type '{}' is not C-ABI compatible in '@extern(\"C\")' function", String.as_str(rstr))
+                    diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, decl), String.as_str(msg))
+                }
+            }
             if Vec.len(ck.out[0usize].fns[i].fail_types) > 0usize {
                 diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, decl), "'@extern(\"C\")' function cannot declare a 'fails' clause")
             }

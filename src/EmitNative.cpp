@@ -3065,6 +3065,12 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
                                                                    const SemaResult& sema, DiagSink& diags,
                                                                    const NativeEmitOptions& opts)
 {
+    if (!opts.extraLinkLibs.empty() || !opts.rpaths.empty() || !opts.dynamicLinker.empty()) {
+        const std::string msg =
+            "bootstrap 'build-native' does not support '--link', '--rpath', or '--dynamic-linker'. Use 'stria' instead";
+        diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
+        return std::unexpected(msg);
+    }
     using EmitNativeDetail::X64Abi;
     using EmitNativeDetail::X64Emitter;
     switch (opts.target) {

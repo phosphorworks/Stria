@@ -32,6 +32,7 @@ pub const ELF_PT_INTERP: u32 = 3u32
 pub const ELF_PT_NOTE: u32 = 4u32
 pub const ELF_PT_PHDR: u32 = 6u32
 pub const ELF_PT_GNU_STACK: u32 = 0x6474E551u32
+pub const ELF_PT_GNU_RELRO: u32 = 0x6474E552u32
 
 pub const ELF_PF_X: u32 = 1u32
 pub const ELF_PF_W: u32 = 2u32
@@ -61,6 +62,8 @@ pub const ELF_DT_RELASZ: u64 = 8u64
 pub const ELF_DT_RELAENT: u64 = 9u64
 pub const ELF_DT_STRSZ: u64 = 10u64
 pub const ELF_DT_SYMENT: u64 = 11u64
+pub const ELF_DT_SONAME: u64 = 14u64
+pub const ELF_DT_RUNPATH: u64 = 29u64
 pub const ELF_DT_FLAGS: u64 = 30u64
 pub const ELF_DT_FLAGS_1: u64 = 0x6FFFFFFBu64
 pub const ELF_DF_BIND_NOW: u64 = 8u64
@@ -159,6 +162,8 @@ pub struct DynamicElfInfo {
     needed_libs: Vec[String],
     import_syms: Vec[String],
     x86_got_fixups: Vec[X86GotFixup],
+    runpath: String,
+    interp_path: String,
 }
 
 @flat
@@ -696,7 +701,142 @@ fn patch_x86_got(
     true
 }
 
-// Builds a dynamically linked Linux x86-64 ELF64 executable using /lib64/ld-linux-x86-64.so.2.
+// Parses the DT_SONAME string from an ELF64 little-endian shared object image on disk.
+// Returns None for non-ELF files (such as GNU ld scripts), truncated images, or objects without DT_SONAME.
+pub fn parse_elf64_soname(bytes: view [u8]) -> Option[String] needs Alloc {
+    let n = u64.from(Slice.len(bytes))
+    if n < 64u64 {
+        return Option.[String].None
+    }
+    if (bytes[0usize] != 0x7Fu8) or (bytes[1usize] != 'E') or (bytes[2usize] != 'L') or (bytes[3usize] != 'F') {
+        return Option.[String].None
+    }
+    // Require ELFCLASS64 (2) and ELFDATA2LSB (1).
+    if (bytes[4usize] != 2u8) or (bytes[5usize] != 1u8) {
+        return Option.[String].None
+    }
+    let e_type = bin.read_u16_le(bytes, 16usize)
+    if e_type != 3u16 {
+        return Option.[String].None
+    }
+    let e_phoff = bin.read_u64_le(bytes, 32usize)
+    let e_phentsize = bin.read_u16_le(bytes, 54usize)
+    let e_phnum = bin.read_u16_le(bytes, 56usize)
+    if (e_phentsize != 56u16) or (e_phnum == 0u16) {
+        return Option.[String].None
+    }
+    let ph_bytes = u64.from(e_phnum) * 56u64
+    if (e_phoff > n) or (ph_bytes > (n - e_phoff)) {
+        return Option.[String].None
+    }
+    var load_vaddrs = Vec.[u64].new()
+    var load_offsets = Vec.[u64].new()
+    var load_fileszs = Vec.[u64].new()
+    var has_dyn = false
+    var dyn_off: u64 = 0u64
+    var dyn_sz: u64 = 0u64
+    for pi in 0usize..usize.from(e_phnum) {
+        let off = usize.trunc(e_phoff + (u64.from(pi) * 56u64))
+        let p_type = bin.read_u32_le(bytes, off)
+        let p_offset = bin.read_u64_le(bytes, off + 8usize)
+        let p_vaddr = bin.read_u64_le(bytes, off + 16usize)
+        let p_filesz = bin.read_u64_le(bytes, off + 32usize)
+        if p_type == ELF_PT_LOAD {
+            Vec.push(inout load_vaddrs, p_vaddr)
+            Vec.push(inout load_offsets, p_offset)
+            Vec.push(inout load_fileszs, p_filesz)
+        } else if p_type == ELF_PT_DYNAMIC {
+            has_dyn = true
+            dyn_off = p_offset
+            dyn_sz = p_filesz
+        }
+    }
+    if (!has_dyn) or (dyn_off > n) or (dyn_sz > (n - dyn_off)) or (dyn_sz < 16u64) {
+        return Option.[String].None
+    }
+    var has_soname = false
+    var soname_off: u64 = 0u64
+    var has_strtab = false
+    var strtab_va: u64 = 0u64
+    var has_strsz = false
+    var strtab_sz: u64 = 0u64
+    let entry_count = dyn_sz / 16u64
+    for di in 0u64..entry_count {
+        let eoff = usize.trunc(dyn_off + (di * 16u64))
+        let d_tag = bin.read_u64_le(bytes, eoff)
+        let d_val = bin.read_u64_le(bytes, eoff + 8usize)
+        if d_tag == ELF_DT_NULL {
+            break
+        }
+        if d_tag == ELF_DT_SONAME {
+            has_soname = true
+            soname_off = d_val
+        } else if d_tag == ELF_DT_STRTAB {
+            has_strtab = true
+            strtab_va = d_val
+        } else if d_tag == ELF_DT_STRSZ {
+            has_strsz = true
+            strtab_sz = d_val
+        }
+    }
+    if (!has_soname) or (!has_strtab) {
+        return Option.[String].None
+    }
+    if has_strsz and (soname_off >= strtab_sz) {
+        return Option.[String].None
+    }
+    var has_strtab_foff = false
+    var strtab_foff: u64 = 0u64
+    for li in 0usize..Vec.len(load_vaddrs) {
+        let va = load_vaddrs[li]
+        let fsz = load_fileszs[li]
+        if (strtab_va >= va) and ((strtab_va - va) < fsz) {
+            let delta = strtab_va - va
+            if delta <= (0xFFFFFFFFFFFFFFFFu64 - load_offsets[li]) {
+                strtab_foff = load_offsets[li] + delta
+                has_strtab_foff = true
+                break
+            }
+        }
+    }
+    if !has_strtab_foff {
+        if strtab_va < n {
+            strtab_foff = strtab_va
+            has_strtab_foff = true
+        } else {
+            return Option.[String].None
+        }
+    }
+    if (strtab_foff > n) or (soname_off >= (n - strtab_foff)) {
+        return Option.[String].None
+    }
+    let start = strtab_foff + soname_off
+    var limit = n
+    if has_strsz and (strtab_sz <= (n - strtab_foff)) and ((strtab_foff + strtab_sz) < limit) {
+        limit = strtab_foff + strtab_sz
+    }
+    if (limit - start) > 256u64 {
+        limit = start + 256u64
+    }
+    var cur = start
+    var found_nul = false
+    loop {
+        if cur >= limit {
+            break
+        }
+        if bytes[usize.trunc(cur)] == 0u8 {
+            found_nul = true
+            break
+        }
+        cur = cur + 1u64
+    }
+    if (!found_nul) or (cur == start) {
+        return Option.[String].None
+    }
+    Option.[String].Some(String.from_str(Slice.sub(bytes, usize.trunc(start), usize.trunc(cur))))
+}
+
+// Builds a dynamically linked Linux x86-64 ELF64 executable with W^X separation and Full RELRO (PT_GNU_RELRO + DF_BIND_NOW).
 // Imports symbols through .dynsym + .rela.dyn (R_X86_64_GLOB_DAT) + .got with eager binding.
 pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: DynamicElfInfo) -> Option[Vec[u8]] needs Alloc {
     if (payload.arch != ARCH_X86_64) or (!validate_arch_fixups(payload)) {
@@ -713,14 +853,19 @@ pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: D
         return Option.[Vec[u8]].None
     }
     let page_size = ELF_PAGE_SIZE_X86_64
-    let phnum: u16 = 6u16
+    let phnum: u16 = 8u16
     let phdr_off = ELF_EHDR_SIZE
     let phdr_size = u64.from(phnum) * ELF_PHDR_SIZE
-    let interp_str = "/lib64/ld-linux-x86-64.so.2"
+    let interp_str = if !String.is_empty(dyn_info.interp_path) {
+        String.as_str(dyn_info.interp_path)
+    } else {
+        "/lib64/ld-linux-x86-64.so.2"
+    }
     let interp_off = phdr_off + phdr_size
     let interp_len = u64.from(Slice.len(interp_str)) + 1u64
+    let has_runpath = !String.is_empty(dyn_info.runpath)
 
-    // Build .dynstr and record string offsets for DT_NEEDED and .dynsym.
+    // Build .dynstr and record string offsets for DT_NEEDED, optional DT_RUNPATH, and .dynsym.
     var dynstr = bin.BinWriter.with_capacity(256usize)
     bin.BinWriter.write_u8(inout dynstr, 0u8)
     let lib_count = Vec.len(dyn_info.needed_libs)
@@ -729,6 +874,12 @@ pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: D
         let off = u32.trunc(bin.BinWriter.len(dynstr))
         Vec.push(inout lib_str_offs, off)
         bin.BinWriter.write_bytes(inout dynstr, String.as_str(dyn_info.needed_libs[li]))
+        bin.BinWriter.write_u8(inout dynstr, 0u8)
+    }
+    var runpath_str_off: u32 = 0u32
+    if has_runpath {
+        runpath_str_off = u32.trunc(bin.BinWriter.len(dynstr))
+        bin.BinWriter.write_bytes(inout dynstr, String.as_str(dyn_info.runpath))
         bin.BinWriter.write_u8(inout dynstr, 0u8)
     }
     var sym_str_offs = Vec.[u32].with_capacity(sym_count)
@@ -756,7 +907,7 @@ pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: D
         buckets[b] = sym_idx
     }
 
-    // RX segment layout (base 0x400000): ehdr + phdrs + .interp + .hash + .dynsym + .dynstr + .rela.dyn + .text + .rodata.
+    // RO segment layout (PF_R only, base 0x400000): ehdr + phdrs + .interp + .hash + .dynsym + .dynstr + .rela.dyn + .rodata.
     var hash_off: u64 = 0u64
     match checked_align_up(interp_off + interp_len, 4u64) {
         .Some(v) => { hash_off = v }
@@ -788,23 +939,29 @@ pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: D
     if rela_size > (0xFFFFFFFFFFFFFFFFu64 - rela_off) {
         return Option.[Vec[u8]].None
     }
-    var text_off: u64 = 0u64
-    match checked_align_up(rela_off + rela_size, 16u64) {
-        .Some(v) => { text_off = v }
-        .None => { return Option.[Vec[u8]].None }
-    }
-    if text_len > (0xFFFFFFFFFFFFFFFFu64 - text_off) {
-        return Option.[Vec[u8]].None
-    }
     var rodata_off: u64 = 0u64
-    match checked_align_up(text_off + text_len, 16u64) {
+    match checked_align_up(rela_off + rela_size, 16u64) {
         .Some(v) => { rodata_off = v }
         .None => { return Option.[Vec[u8]].None }
     }
     if rodata_len > (0xFFFFFFFFFFFFFFFFu64 - rodata_off) {
         return Option.[Vec[u8]].None
     }
-    let rx_end = rodata_off + rodata_len
+    let ro_end = rodata_off + rodata_len
+    if ro_end > (0xFFFFFFFFFFFFFFFFu64 - ELF_BASE_VADDR) {
+        return Option.[Vec[u8]].None
+    }
+
+    // RX segment layout (PF_R | PF_X, page-aligned after RO): .text only.
+    var text_off: u64 = 0u64
+    match checked_align_up(ro_end, page_size) {
+        .Some(v) => { text_off = v }
+        .None => { return Option.[Vec[u8]].None }
+    }
+    if (text_off > (0xFFFFFFFFFFFFFFFFu64 - ELF_BASE_VADDR)) or (text_len > (0xFFFFFFFFFFFFFFFFu64 - text_off)) {
+        return Option.[Vec[u8]].None
+    }
+    let rx_end = text_off + text_len
     if rx_end > (0xFFFFFFFFFFFFFFFFu64 - ELF_BASE_VADDR) {
         return Option.[Vec[u8]].None
     }
@@ -814,11 +971,13 @@ pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: D
     let dynsym_vaddr = ELF_BASE_VADDR + dynsym_off
     let dynstr_vaddr = ELF_BASE_VADDR + dynstr_off
     let rela_vaddr = ELF_BASE_VADDR + rela_off
-    let text_vaddr = ELF_BASE_VADDR + text_off
     let rodata_vaddr = ELF_BASE_VADDR + rodata_off
+    let text_vaddr = ELF_BASE_VADDR + text_off
     let entry_vaddr = text_vaddr + u64.from(payload.entry_offset)
 
-    // RW segment layout (page-aligned after RX): .dynamic + .got + (64B-aligned) .data + .bss.
+    // RW segment layout (page-aligned after RX):
+    //   [0 .. relro_end_in_rw) = Full RELRO prefix (.dynamic + .got, page-aligned, covered by PT_GNU_RELRO)
+    //   [relro_end_in_rw ..)   = Writable .data + .bss starting on the next page boundary after RELRO.
     var rw_file_off: u64 = 0u64
     match checked_align_up(rx_end, page_size) {
         .Some(v) => { rw_file_off = v }
@@ -828,7 +987,8 @@ pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: D
         return Option.[Vec[u8]].None
     }
     let rw_vaddr = ELF_BASE_VADDR + rw_file_off
-    let dyn_entry_count = u64.from(lib_count) + 11u64
+    let extra_runpath_entries: u64 = if has_runpath { 1u64 } else { 0u64 }
+    let dyn_entry_count = u64.from(lib_count) + extra_runpath_entries + 11u64
     let dyn_size = dyn_entry_count * 16u64
     let got_off_in_rw = dyn_size
     let got_vaddr = rw_vaddr + got_off_in_rw
@@ -836,11 +996,12 @@ pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: D
     if got_size > (0xFFFFFFFFFFFFFFFFu64 - got_off_in_rw) {
         return Option.[Vec[u8]].None
     }
-    var data_off_in_rw: u64 = 0u64
-    match checked_align_up(got_off_in_rw + got_size, 64u64) {
-        .Some(v) => { data_off_in_rw = v }
+    var relro_end_in_rw: u64 = 0u64
+    match checked_align_up(got_off_in_rw + got_size, page_size) {
+        .Some(v) => { relro_end_in_rw = v }
         .None => { return Option.[Vec[u8]].None }
     }
+    let data_off_in_rw = relro_end_in_rw
     if data_off_in_rw > (0xFFFFFFFFFFFFFFFFu64 - rw_vaddr) {
         return Option.[Vec[u8]].None
     }
@@ -885,11 +1046,11 @@ pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: D
     let shn_rela = u32.trunc(bin.BinWriter.len(shstr))
     bin.BinWriter.write_bytes(inout shstr, ".rela.dyn")
     bin.BinWriter.write_u8(inout shstr, 0u8)
-    let shn_text = u32.trunc(bin.BinWriter.len(shstr))
-    bin.BinWriter.write_bytes(inout shstr, ".text")
-    bin.BinWriter.write_u8(inout shstr, 0u8)
     let shn_rodata = u32.trunc(bin.BinWriter.len(shstr))
     bin.BinWriter.write_bytes(inout shstr, ".rodata")
+    bin.BinWriter.write_u8(inout shstr, 0u8)
+    let shn_text = u32.trunc(bin.BinWriter.len(shstr))
+    bin.BinWriter.write_bytes(inout shstr, ".text")
     bin.BinWriter.write_u8(inout shstr, 0u8)
     let shn_dynamic = u32.trunc(bin.BinWriter.len(shstr))
     bin.BinWriter.write_bytes(inout shstr, ".dynamic")
@@ -952,13 +1113,15 @@ pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: D
     bin.BinWriter.write_u16_le(inout out, shnum)
     bin.BinWriter.write_u16_le(inout out, 12u16) // .shstrtab index
 
-    // 6 Program Headers.
+    // 8 Program Headers: PHDR, INTERP, RO LOAD, RX LOAD, RW LOAD, DYNAMIC, GNU_STACK, GNU_RELRO.
     push_phdr(inout out, ELF_PT_PHDR, ELF_PF_R, phdr_off, ELF_BASE_VADDR + phdr_off, phdr_size, phdr_size, 8u64)
     push_phdr(inout out, ELF_PT_INTERP, ELF_PF_R, interp_off, interp_vaddr, interp_len, interp_len, 1u64)
-    push_phdr(inout out, ELF_PT_LOAD, ELF_PF_R | ELF_PF_X, 0u64, ELF_BASE_VADDR, rx_end, rx_end, page_size)
+    push_phdr(inout out, ELF_PT_LOAD, ELF_PF_R, 0u64, ELF_BASE_VADDR, ro_end, ro_end, page_size)
+    push_phdr(inout out, ELF_PT_LOAD, ELF_PF_R | ELF_PF_X, text_off, text_vaddr, text_len, text_len, page_size)
     push_phdr(inout out, ELF_PT_LOAD, ELF_PF_R | ELF_PF_W, rw_file_off, rw_vaddr, rw_filesz, rw_memsz, page_size)
     push_phdr(inout out, ELF_PT_DYNAMIC, ELF_PF_R | ELF_PF_W, rw_file_off, rw_vaddr, dyn_size, dyn_size, 8u64)
     push_phdr(inout out, ELF_PT_GNU_STACK, ELF_PF_R | ELF_PF_W, 0u64, 0u64, 0u64, 0u64, 16u64)
+    push_phdr(inout out, ELF_PT_GNU_RELRO, ELF_PF_R, rw_file_off, rw_vaddr, relro_end_in_rw, relro_end_in_rw, 1u64)
 
     // .interp
     pad_to(inout out, usize.trunc(interp_off))
@@ -1004,18 +1167,21 @@ pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: D
         bin.BinWriter.write_u64_le(inout out, 0u64) // r_addend = 0
     }
 
-    // .text and .rodata
-    pad_to(inout out, usize.trunc(text_off))
-    bin.BinWriter.write_bytes(inout out, Vec.as_slice(text))
+    // .rodata (in PF_R segment) and .text (in separate PF_R | PF_X segment).
     pad_to(inout out, usize.trunc(rodata_off))
     if rodata_len > 0u64 {
         bin.BinWriter.write_bytes(inout out, Vec.as_slice(payload.rodata))
     }
+    pad_to(inout out, usize.trunc(text_off))
+    bin.BinWriter.write_bytes(inout out, Vec.as_slice(text))
 
-    // RW segment: .dynamic, zero-initialized .got, and .data.
+    // RW segment: Full RELRO (.dynamic + .got padded to page boundary) followed by writable .data.
     pad_to(inout out, usize.trunc(rw_file_off))
     for li in 0usize..lib_count {
         push_dyn_entry(inout out, ELF_DT_NEEDED, u64.from(lib_str_offs[li]))
+    }
+    if has_runpath {
+        push_dyn_entry(inout out, ELF_DT_RUNPATH, u64.from(runpath_str_off))
     }
     push_dyn_entry(inout out, ELF_DT_HASH, hash_vaddr)
     push_dyn_entry(inout out, ELF_DT_STRTAB, dynstr_vaddr)
@@ -1044,8 +1210,8 @@ pub fn build_elf64_dynamic_executable(in payload: MachinePayload, in dyn_info: D
     push_elf_shdr(inout out, shn_dynsym, ELF_SHT_DYNSYM, ELF_SHF_ALLOC, dynsym_vaddr, dynsym_off, dynsym_size, 4u32, 1u32, 8u64, ELF_SYM_SIZE)
     push_elf_shdr(inout out, shn_dynstr, ELF_SHT_STRTAB, ELF_SHF_ALLOC, dynstr_vaddr, dynstr_off, dynstr_len, 0u32, 0u32, 1u64, 0u64)
     push_elf_shdr(inout out, shn_rela, ELF_SHT_RELA, ELF_SHF_ALLOC, rela_vaddr, rela_off, rela_size, 3u32, 0u32, 8u64, ELF_RELA_SIZE)
-    push_elf_shdr(inout out, shn_text, ELF_SHT_PROGBITS, ELF_SHF_ALLOC | ELF_SHF_EXECINSTR, text_vaddr, text_off, text_len, 0u32, 0u32, 16u64, 0u64)
     push_elf_shdr(inout out, shn_rodata, ELF_SHT_PROGBITS, ELF_SHF_ALLOC, rodata_vaddr, rodata_off, rodata_len, 0u32, 0u32, 16u64, 0u64)
+    push_elf_shdr(inout out, shn_text, ELF_SHT_PROGBITS, ELF_SHF_ALLOC | ELF_SHF_EXECINSTR, text_vaddr, text_off, text_len, 0u32, 0u32, 16u64, 0u64)
     push_elf_shdr(inout out, shn_dynamic, ELF_SHT_DYNAMIC, ELF_SHF_ALLOC | ELF_SHF_WRITE, rw_vaddr, rw_file_off, dyn_size, 4u32, 0u32, 8u64, 16u64)
     push_elf_shdr(inout out, shn_got, ELF_SHT_PROGBITS, ELF_SHF_ALLOC | ELF_SHF_WRITE, got_vaddr, rw_file_off + got_off_in_rw, got_size, 0u32, 0u32, 8u64, 8u64)
     push_elf_shdr(inout out, shn_data, ELF_SHT_PROGBITS, ELF_SHF_ALLOC | ELF_SHF_WRITE, data_vaddr, rw_file_off + data_off_in_rw, data_len, 0u32, 0u32, 64u64, 0u64)

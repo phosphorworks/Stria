@@ -26,6 +26,16 @@ pub fn find_c_header_struct(in hdr: sema_model.CHeaderData, name_sym: u32) -> Op
     Option.[u32].None
 }
 
+pub fn find_c_header_enum(in hdr: sema_model.CHeaderData, name_sym: u32) -> Option[u32] {
+    let n = Vec.len(hdr.enum_names)
+    for i in 0usize..n {
+        if hdr.enum_names[i] == name_sym {
+            return Option.[u32].Some(hdr.enum_types[i])
+        }
+    }
+    Option.[u32].None
+}
+
 pub fn find_c_header_fn(in hdr: sema_model.CHeaderData, name_sym: u32) -> Option[u32] {
     let n = Vec.len(hdr.fn_names)
     for i in 0usize..n {
@@ -105,7 +115,11 @@ fn resolve_c_type_spec(
     } else if b == "f64" {
         base_ty = types.TY_F64
     } else {
-        base_ty = ensure_c_header_struct(inout ck, hdr_idx, b, inout strings)
+        let sym = intern.intern(inout strings, b)
+        match find_c_header_enum(ck.c_headers[hdr_idx], sym) {
+            .Some(ety) => { base_ty = ety }
+            .None => { base_ty = ensure_c_header_struct(inout ck, hdr_idx, b, inout strings) }
+        }
     }
 
     if spec.ptr_depth == 0u32 {
@@ -217,7 +231,72 @@ pub fn parse_c_header_into(
         }
     }
 
-    // Register structs, unions, and typedef aliases to records.
+    // Register enums (`is_open_extern_c = true`) and their module-level enumerator constants.
+    let en = Vec.len(parsed.enums)
+    for ei_idx in 0usize..en {
+        let ename = String.as_str(parsed.enums[ei_idx].name)
+        if Slice.len(ename) == 0usize { continue }
+        let esym = intern.intern(inout strings, ename)
+        var ei = types.make_enum_info(esym, ast.INVALID_NODE, mod_id, true)
+        ei.is_flat = true
+        ei.is_open_extern_c = true
+        ei.extern_c_name = if parsed.enums[ei_idx].is_typedef {
+            String.from_str(ename)
+        } else {
+            String.fmt("enum {}", ename)
+        }
+        let vn = Vec.len(parsed.enums[ei_idx].values)
+        for vi in 0usize..vn {
+            let vname = String.as_str(parsed.enums[ei_idx].values[vi].name)
+            let vsym = intern.intern(inout strings, vname)
+            Vec.push(
+                inout ei.variants,
+                types.VariantInfo.{
+                    name: vsym,
+                    payloads: Vec.[u32].new(),
+                    value: parsed.enums[ei_idx].values[vi].value,
+                    has_explicit_value: true,
+                },
+            )
+        }
+        let ety = types.add_enum(inout ck.out[0usize].types, move ei)
+        Vec.push(inout ck.c_headers[hdr_idx].enum_names, esym)
+        Vec.push(inout ck.c_headers[hdr_idx].enum_types, ety)
+        if !parsed.enums[ei_idx].is_scoped {
+            for vi in 0usize..vn {
+                let vname = String.as_str(parsed.enums[ei_idx].values[vi].name)
+                let vsym = intern.intern(inout strings, vname)
+                match find_c_header_macro(ck.c_headers[hdr_idx], vsym) {
+                    .Some(_) => { continue }
+                    .None => {}
+                }
+                let ev = parsed.enums[ei_idx].values[vi].value
+                var cv = sema_model.empty_const_val()
+                cv.kind = sema_model.CV_SIGNED
+                cv.signed_val = ev
+                cv.unsigned_val = bitcast.[u64](ev)
+                let vidx = u32.trunc(Vec.len(ck.out[0usize].const_vals))
+                Vec.push(inout ck.out[0usize].const_vals, cv)
+                let cid = u32.trunc(Vec.len(ck.out[0usize].consts))
+                Vec.push(
+                    inout ck.out[0usize].consts,
+                    sema_model.ConstInfo.{
+                        name: vsym,
+                        decl_node: ast.INVALID_NODE,
+                        module_id: mod_id,
+                        ty: ety,
+                        is_pub: true,
+                        val_idx: vidx,
+                        is_synthetic: true,
+                    },
+                )
+                Vec.push(inout ck.c_headers[hdr_idx].macro_names, vsym)
+                Vec.push(inout ck.c_headers[hdr_idx].macro_const_ids, cid)
+            }
+        }
+    }
+
+    // Register structs, unions, and typedef aliases to records and enums.
     let rn = Vec.len(parsed.records)
     for ri in 0usize..rn {
         let _ = ensure_c_header_struct(inout ck, hdr_idx, String.as_str(parsed.records[ri].name), inout strings)
@@ -242,7 +321,28 @@ pub fn parse_c_header_into(
                     }
                 }
             }
-            .None => {}
+            .None => {
+                match find_c_header_enum(ck.c_headers[hdr_idx], tgt_sym) {
+                    .Some(ety) => {
+                        let alias_str = String.as_str(parsed.typedefs[ti].name)
+                        let asym = intern.intern(inout strings, alias_str)
+                        let ep = usize.from(types.payload_of(ck.out[0usize].types, ety))
+                        let enum_tag = String.fmt("enum {}", tgt_str)
+                        if (String.as_str(ck.out[0usize].types.enums[ep].extern_c_name) == tgt_str) or
+                            (String.as_str(ck.out[0usize].types.enums[ep].extern_c_name) == String.as_str(enum_tag)) {
+                            ck.out[0usize].types.enums[ep].extern_c_name = String.from_str(alias_str)
+                        }
+                        match find_c_header_enum(ck.c_headers[hdr_idx], asym) {
+                            .Some(_) => {}
+                            .None => {
+                                Vec.push(inout ck.c_headers[hdr_idx].enum_names, asym)
+                                Vec.push(inout ck.c_headers[hdr_idx].enum_types, ety)
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
         }
     }
 
