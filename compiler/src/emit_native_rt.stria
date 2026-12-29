@@ -449,26 +449,60 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
 
     // 1. _start entry stub.
     x86_64.bind_label(inout em.cb, rt.start_lbl)
-    x86_64.xor_rr32(inout em.cb, x86_64.RBP, x86_64.RBP)
-    x86_64.xor_rr32(inout em.cb, x86_64.R15, x86_64.R15)
-    if is_freebsd {
-        // FreeBSD amd64 kernel passes rdi = &argc, with argv[0..] at [rdi + 8].
-        x86_64.mov_rm64(inout em.cb, x86_64.R12, x86_64.RDI, 0)
-        x86_64.lea_rm64(inout em.cb, x86_64.R13, x86_64.RDI, 8)
-        // Align rsp to 16 bytes before any calls.
-        x86_64.and_ri64(inout em.cb, x86_64.RSP, -16)
-        // Default AT_PAGESZ to 4096 in .bss. FreeBSD does not use Linux vDSO.
-        x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
-        x86_64.mov_ri32(inout em.cb, x86_64.RAX, 4096u32)
-        x86_64.mov_mr64(inout em.cb, x86_64.R9, i32.trunc(rvsdg_native.BSS_AUXV_PAGESZ_OFF), x86_64.RAX)
-    } else {
-        // Kernel places argc at [rsp] and argv[0..] at [rsp + 8].
-        x86_64.mov_rm64(inout em.cb, x86_64.R12, x86_64.RSP, 0)
-        x86_64.lea_rm64(inout em.cb, x86_64.R13, x86_64.RSP, 8)
-        // Align rsp to 16 bytes before any calls.
-        x86_64.and_ri64(inout em.cb, x86_64.RSP, -16)
-        // Capture Linux ELF auxv (AT_PAGESZ, AT_HWCAP, AT_HWCAP2, AT_SYSINFO_EHDR) and resolve vDSO symbols.
+    if em.is_dynamic_elf {
+        // Dynamic Linux ELF64 crt1 entry: delegate to glibc __libc_start_main via GOT[0].
+        // Preserves TLS, errno, environ, dlopen/dlsym, malloc, and atexit initialization.
+        let c_main_lbl = x86_64.new_label(inout em.cb)
+        x86_64.xor_rr32(inout em.cb, x86_64.RBP, x86_64.RBP)
+        x86_64.mov_rr64(inout em.cb, x86_64.R9, x86_64.RDX) // rtld_fini
+        x86_64.pop_r(inout em.cb, x86_64.RSI) // argc
+        x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RSP) // argv
+        x86_64.and_ri64(inout em.cb, x86_64.RSP, -16) // 16-byte align
+        x86_64.push_r(inout em.cb, x86_64.RAX) // alignment pad (rsp % 16 == 8)
+        x86_64.push_r(inout em.cb, x86_64.RSP) // 7th arg: stack_end (rsp % 16 == 0)
+        x86_64.xor_rr32(inout em.cb, x86_64.R8, x86_64.R8) // fini = NULL
+        x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX) // init = NULL
+        x86_64.lea_rip_label(inout em.cb, x86_64.RDI, c_main_lbl) // main = &stria_c_main
+        x86_64.call_rip_got(inout em.cb, 0u32) // __libc_start_main
+        x86_64.ud2(inout em.cb)
+
+        // stria_c_main(edi = argc, rsi = argv, rdx = envp) -> eax (exit code).
+        x86_64.align_code(inout em.cb, 16u32)
+        x86_64.bind_label(inout em.cb, c_main_lbl)
+        x86_64.push_r(inout em.cb, x86_64.RBP)
+        x86_64.mov_rr64(inout em.cb, x86_64.RBP, x86_64.RSP)
+        x86_64.push_r(inout em.cb, x86_64.RBX)
+        x86_64.push_r(inout em.cb, x86_64.R12)
+        x86_64.push_r(inout em.cb, x86_64.R13)
+        x86_64.push_r(inout em.cb, x86_64.R14)
+        x86_64.push_r(inout em.cb, x86_64.R15)
+        x86_64.sub_ri64(inout em.cb, x86_64.RSP, 8) // keep 16-byte stack alignment
+        x86_64.xor_rr32(inout em.cb, x86_64.R15, x86_64.R15)
+        x86_64.movsx_r64_r32(inout em.cb, x86_64.R12, x86_64.RDI) // argc
+        x86_64.mov_rr64(inout em.cb, x86_64.R13, x86_64.RSI) // argv
         rvsdg_native.emit_auxv_capture_in_start(inout em.cb, rt.vdso_init)
+    } else {
+        x86_64.xor_rr32(inout em.cb, x86_64.RBP, x86_64.RBP)
+        x86_64.xor_rr32(inout em.cb, x86_64.R15, x86_64.R15)
+        if is_freebsd {
+            // FreeBSD amd64 kernel passes rdi = &argc, with argv[0..] at [rdi + 8].
+            x86_64.mov_rm64(inout em.cb, x86_64.R12, x86_64.RDI, 0)
+            x86_64.lea_rm64(inout em.cb, x86_64.R13, x86_64.RDI, 8)
+            // Align rsp to 16 bytes before any calls.
+            x86_64.and_ri64(inout em.cb, x86_64.RSP, -16)
+            // Default AT_PAGESZ to 4096 in .bss. FreeBSD does not use Linux vDSO.
+            x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, 4096u32)
+            x86_64.mov_mr64(inout em.cb, x86_64.R9, i32.trunc(rvsdg_native.BSS_AUXV_PAGESZ_OFF), x86_64.RAX)
+        } else {
+            // Kernel places argc at [rsp] and argv[0..] at [rsp + 8].
+            x86_64.mov_rm64(inout em.cb, x86_64.R12, x86_64.RSP, 0)
+            x86_64.lea_rm64(inout em.cb, x86_64.R13, x86_64.RSP, 8)
+            // Align rsp to 16 bytes before any calls.
+            x86_64.and_ri64(inout em.cb, x86_64.RSP, -16)
+            // Capture Linux ELF auxv (AT_PAGESZ, AT_HWCAP, AT_HWCAP2, AT_SYSINFO_EHDR) and resolve vDSO symbols.
+            rvsdg_native.emit_auxv_capture_in_start(inout em.cb, rt.vdso_init)
+        }
     }
     // Probe CPUID + XGETBV for AVX2/FMA support and cache result in .bss.
     rvsdg_native.emit_cpuid_detect_in_start(inout em.cb)
@@ -530,18 +564,35 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
         x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.R14)
         x86_64.call_label(inout em.cb, rt.free)
         x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.R12)
+        if em.is_dynamic_elf {
+            x86_64.add_ri64(inout em.cb, x86_64.RSP, 16)
+        }
     } else {
         x86_64.call_label(inout em.cb, main_lbl)
     }
 
-    if main_returns_i32 {
-        x86_64.movsx_r64_r32(inout em.cb, x86_64.RDI, x86_64.RAX)
+    if em.is_dynamic_elf {
+        if !main_returns_i32 {
+            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        }
+        x86_64.add_ri64(inout em.cb, x86_64.RSP, 8)
+        x86_64.pop_r(inout em.cb, x86_64.R15)
+        x86_64.pop_r(inout em.cb, x86_64.R14)
+        x86_64.pop_r(inout em.cb, x86_64.R13)
+        x86_64.pop_r(inout em.cb, x86_64.R12)
+        x86_64.pop_r(inout em.cb, x86_64.RBX)
+        x86_64.pop_r(inout em.cb, x86_64.RBP)
+        x86_64.ret(inout em.cb)
     } else {
-        x86_64.xor_rr32(inout em.cb, x86_64.RDI, x86_64.RDI)
+        if main_returns_i32 {
+            x86_64.movsx_r64_r32(inout em.cb, x86_64.RDI, x86_64.RAX)
+        } else {
+            x86_64.xor_rr32(inout em.cb, x86_64.RDI, x86_64.RDI)
+        }
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, sys_exit)
+        x86_64.syscall(inout em.cb)
+        x86_64.ud2(inout em.cb)
     }
-    x86_64.mov_ri32(inout em.cb, x86_64.RAX, sys_exit)
-    x86_64.syscall(inout em.cb)
-    x86_64.ud2(inout em.cb)
 
     // 2. rt_write_all(rdi=fd, rsi=ptr, rdx=len).
     x86_64.bind_label(inout em.cb, rt.write_all)

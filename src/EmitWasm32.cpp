@@ -503,6 +503,7 @@ private:
         case TypeKind::U64:
         case TypeKind::USize:
         case TypeKind::CPtr:
+        case TypeKind::CFn:
         case TypeKind::CStr:
             return true;
         case TypeKind::Enum: {
@@ -631,6 +632,7 @@ private:
         case TypeKind::ISize:
         case TypeKind::USize:
         case TypeKind::CPtr:
+        case TypeKind::CFn:
         case TypeKind::CStr:
             return ptrValType();
         case TypeKind::Enum: {
@@ -731,6 +733,7 @@ private:
         case TypeKind::ISize:
         case TypeKind::USize:
         case TypeKind::CPtr:
+        case TypeKind::CFn:
         case TypeKind::CStr:
             return ptrSize();
         case TypeKind::I64:
@@ -805,6 +808,7 @@ private:
         case TypeKind::ISize:
         case TypeKind::USize:
         case TypeKind::CPtr:
+        case TypeKind::CFn:
         case TypeKind::CStr:
         case TypeKind::ViewSlice:
         case TypeKind::Str:
@@ -1925,6 +1929,7 @@ private:
         case TypeKind::ISize:
         case TypeKind::USize:
         case TypeKind::CPtr:
+        case TypeKind::CFn:
         case TypeKind::CStr:
             if (m_isMemory64) {
                 memOp(0x29U, 3U, offset); // i64.load
@@ -1974,6 +1979,7 @@ private:
         case TypeKind::ISize:
         case TypeKind::USize:
         case TypeKind::CPtr:
+        case TypeKind::CFn:
         case TypeKind::CStr:
             if (m_isMemory64) {
                 memOp(0x37U, 3U, offset); // i64.store

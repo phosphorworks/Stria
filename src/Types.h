@@ -121,6 +121,7 @@ enum class TypeKind : uint8_t {
     Sampler2D,
     Sampler2DArray,
     Uniform,
+    CFn,
 };
 
 enum class StructLayoutKind : uint8_t {
@@ -178,6 +179,11 @@ struct CPtrInfo
 {
     TypeId pointee = kUnitType;
     bool isMut = false;
+};
+
+struct CFnInfo
+{
+    TypeId fnType = kErrorType;
 };
 
 struct VecInfo
@@ -448,6 +454,7 @@ public:
     TypeId internArcBox(TypeId inner);
     TypeId internWeakBox(TypeId inner);
     TypeId internCPtr(TypeId pointee, bool isMut);
+    TypeId internCFn(TypeId fnType);
     TypeId internVec(TypeId elem);
     TypeId internTempVec(TypeId elem);
     TypeId internId(TypeId tableType);
@@ -478,6 +485,7 @@ public:
     const ArcBoxInfo& arcBoxInfo(TypeId id) const;
     const WeakBoxInfo& weakBoxInfo(TypeId id) const;
     const CPtrInfo& cPtrInfo(TypeId id) const;
+    const CFnInfo& cFnInfo(TypeId id) const;
     const VecInfo& vecInfo(TypeId id) const;
     const TempVecInfo& tempVecInfo(TypeId id) const;
     const IdInfo& idInfo(TypeId id) const;
@@ -547,6 +555,10 @@ public:
     {
         return m_cPtrTypes;
     }
+    const std::vector<TypeId>& allCFnTypes() const
+    {
+        return m_cFnTypes;
+    }
     const std::vector<TypeId>& allVecTypes() const
     {
         return m_vecTypes;
@@ -593,6 +605,7 @@ private:
     std::vector<ArcBoxInfo> m_arcBoxes;
     std::vector<WeakBoxInfo> m_weakBoxes;
     std::vector<CPtrInfo> m_cPtrs;
+    std::vector<CFnInfo> m_cFns;
     std::vector<VecInfo> m_vecs;
     std::vector<TempVecInfo> m_tempVecs;
     std::vector<IdInfo> m_ids;
@@ -619,6 +632,7 @@ private:
     std::vector<TypeId> m_arcBoxTypes;
     std::vector<TypeId> m_weakBoxTypes;
     std::vector<TypeId> m_cPtrTypes;
+    std::vector<TypeId> m_cFnTypes;
     std::vector<TypeId> m_vecTypes;
     std::vector<TypeId> m_tempVecTypes;
     std::vector<TypeId> m_idTypes;

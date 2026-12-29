@@ -515,7 +515,10 @@ bool isValidCIdentifier(std::string_view s)
 
 bool isSafeLinkLibName(std::string_view lib)
 {
-    if (lib.empty() || lib.front() == '-') {
+    if (lib.empty() || lib.front() == '-' || lib.front() == '.') {
+        return false;
+    }
+    if (lib.find("..") != std::string_view::npos) {
         return false;
     }
     for (char c : lib) {
@@ -1475,6 +1478,7 @@ private:
             ArcBox,
             WeakBox,
             CPtr,
+            CFn,
             Id,
             SimdVec,
             Array,
@@ -2923,6 +2927,7 @@ private:
         }
         switch (m_out.types.kindOf(tid)) {
         case TypeKind::CPtr:
+        case TypeKind::CFn:
             return true;
         case TypeKind::Enum:
             return m_out.types.enumInfo(tid).isOpenExternC;
@@ -2930,6 +2935,9 @@ private:
             return isCAbiTypeImpl(m_out.types.distinctInfo(tid).underlying, false, visited);
         case TypeKind::Struct: {
             const auto& si = m_out.types.structInfo(tid);
+            if (si.isOpaque || si.isCppOpaque) {
+                return false;
+            }
             if (si.isExternC) {
                 return true;
             }
@@ -2955,6 +2963,61 @@ private:
     {
         SemaSmallTypeSet visited;
         return isCAbiTypeImpl(tid, allowUnit, visited);
+    }
+
+    TypeId validateAndInternCFn(TypeId fnTy, Span sp)
+    {
+        if (fnTy == kErrorType) {
+            return kErrorType;
+        }
+        if (m_out.types.kindOf(fnTy) != TypeKind::FnType) {
+            m_diags.error("E_SEMA_EXTERN_INVALID", sp,
+                          "'CFn[...]' requires a plain `fn(...) -> ...` signature, got '"
+                              + m_out.types.format(fnTy, m_strings) + "'");
+            return kErrorType;
+        }
+        const FnTypeInfo fti = m_out.types.fnTypeInfo(fnTy);
+        if (fti.kind != ClosureKind::Fn) {
+            m_diags.error("E_SEMA_EXTERN_INVALID", sp,
+                          "'CFn[...]' requires a plain `fn(...)` signature (closures such as `fn mut`, `own fn`, or "
+                          "`par fn` are not C-ABI compatible)");
+            return kErrorType;
+        }
+        if (!fti.needsCaps.empty()) {
+            m_diags.error("E_SEMA_EXTERN_INVALID", sp, "'CFn[...]' function signature cannot declare a 'needs' clause");
+            return kErrorType;
+        }
+        if (fti.errorType != kErrorType) {
+            m_diags.error("E_SEMA_EXTERN_INVALID", sp, "'CFn[...]' function signature cannot declare a 'fails' clause");
+            return kErrorType;
+        }
+        bool ok = true;
+        for (size_t i = 0; i < fti.paramTypes.size(); ++i) {
+            const ParamMode pm = (i < fti.paramModes.size()) ? fti.paramModes[i] : ParamMode::In;
+            if (pm != ParamMode::In) {
+                m_diags.error("E_SEMA_EXTERN_INVALID", sp,
+                              "'CFn[...]' parameter " + std::to_string(i)
+                                  + " cannot use 'in', 'inout', or 'move' mode; pass a `CPtr[...]` instead");
+                ok = false;
+                continue;
+            }
+            if (!isCAbiType(fti.paramTypes[i], /*allowUnit=*/false)) {
+                m_diags.error("E_SEMA_EXTERN_INVALID", sp,
+                              "'CFn[...]' parameter " + std::to_string(i) + " has non-C-ABI type '"
+                                  + m_out.types.format(fti.paramTypes[i], m_strings) + "'");
+                ok = false;
+            }
+        }
+        if (!isCAbiType(fti.retType, /*allowUnit=*/true)) {
+            m_diags.error("E_SEMA_EXTERN_INVALID", sp,
+                          "'CFn[...]' return type '" + m_out.types.format(fti.retType, m_strings)
+                              + "' is not C-ABI compatible");
+            ok = false;
+        }
+        if (!ok) {
+            return kErrorType;
+        }
+        return m_out.types.internCFn(fnTy);
     }
 
     void validateAndPopulateExternFn(NodeId decl, FnDeclInfo& fn, uint32_t modId)
@@ -5190,6 +5253,8 @@ private:
             return containsShaderOnlyHandleImpl(m_out.types.tempVecInfo(ty).elem, visited);
         case TypeKind::CPtr:
             return containsShaderOnlyHandleImpl(m_out.types.cPtrInfo(ty).pointee, visited);
+        case TypeKind::CFn:
+            return containsShaderOnlyHandleImpl(m_out.types.cFnInfo(ty).fnType, visited);
         case TypeKind::ArcBox:
             return containsShaderOnlyHandleImpl(m_out.types.arcBoxInfo(ty).inner, visited);
         case TypeKind::WeakBox:
@@ -7572,6 +7637,11 @@ private:
             p.flagBit = m_out.types.cPtrInfo(tid).isMut;
             p.args.push_back(typeToPattern(m_out.types.cPtrInfo(tid).pointee));
             return p;
+        case TypeKind::CFn:
+            p.kind = TypePattern::Kind::GenericApp;
+            p.ctorKind = TypePattern::CtorKind::CFn;
+            p.args.push_back(typeToPattern(m_out.types.cFnInfo(tid).fnType));
+            return p;
         case TypeKind::Id:
             p.kind = TypePattern::Kind::GenericApp;
             p.ctorKind = TypePattern::CtorKind::Id;
@@ -7822,6 +7892,9 @@ private:
             if (name == "CPtr") {
                 const bool isMut = (argCount == 1) && ((m_ast.flags[listItem(argStart, 0)] & kFlagTypeArgMut) != 0);
                 return finish(buildUnaryBuiltin(TypePattern::CtorKind::CPtr, isMut));
+            }
+            if (name == "CFn") {
+                return finish(buildUnaryBuiltin(TypePattern::CtorKind::CFn));
             }
             if (name == "vec") {
                 if (argCount != 2) {
@@ -8405,6 +8478,10 @@ private:
         case TypePattern::CtorKind::CPtr:
             return tk == TypeKind::CPtr && m_out.types.cPtrInfo(concreteTy).isMut == pat.flagBit && pat.args.size() == 1
                 && matchPatternToConcreteImpl(pat.args[0], m_out.types.cPtrInfo(concreteTy).pointee, boundTypes,
+                                              boundConsts);
+        case TypePattern::CtorKind::CFn:
+            return tk == TypeKind::CFn && pat.args.size() == 1
+                && matchPatternToConcreteImpl(pat.args[0], m_out.types.cFnInfo(concreteTy).fnType, boundTypes,
                                               boundConsts);
         case TypePattern::CtorKind::Id:
             return tk == TypeKind::Id && pat.args.size() == 1
@@ -12361,6 +12438,23 @@ private:
                 const TypeId cp = (pointee == kErrorType) ? kErrorType : m_out.types.internCPtr(pointee, isMut);
                 setNode(node, cp);
                 return cp;
+            }
+            if (name == "CFn") {
+                (void)checkFfiAccess(m_curMod, m_ast.spans[node], "'CFn' raw C function pointer type");
+                if (argCount != 1) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node], "'CFn' requires 1 type argument");
+                    return kErrorType;
+                }
+                const NodeId argNode = listItem(argStart, 0);
+                if ((m_ast.flags[argNode] & kFlagTypeArgMut) != 0) {
+                    m_diags.error("E_SEMA_EXTERN_INVALID", m_ast.spans[argNode],
+                                  "'CFn[...]' does not allow a 'mut' type modifier");
+                    return kErrorType;
+                }
+                const TypeId fnTy = resolveType(argNode);
+                const TypeId cfn = validateAndInternCFn(fnTy, m_ast.spans[node]);
+                setNode(node, cfn);
+                return cfn;
             }
             if (name == "Task") {
                 if (argCount != 1) {
@@ -16963,6 +17057,7 @@ private:
                     }
                     const bool isUnitEnum = (m_out.types.kindOf(eqTy) == TypeKind::Enum && !enumHasPayload(eqTy));
                     const bool isCPtr = (m_out.types.kindOf(eqTy) == TypeKind::CPtr);
+                    const bool isCFn = (m_out.types.kindOf(eqTy) == TypeKind::CFn);
                     const bool isId = (m_out.types.kindOf(eqTy) == TypeKind::Id);
                     const bool isStringLike = (eqTy == kStringType || eqTy == kTempStrType);
                     const bool isFlatZeroPadStruct =
@@ -16970,7 +17065,7 @@ private:
                          && m_out.types.structInfo(eqTy).isZeroPad);
                     if (!m_out.types.isNumeric(eqTy) && !m_out.types.isBitUInt(eqTy) && !m_out.types.isEndianInt(eqTy)
                         && !m_out.types.isSimdVec(eqTy) && eqTy != kBoolType && eqTy != kStrType && !isUnitEnum
-                        && !isCPtr && !isId && !isStringLike && !isFlatZeroPadStruct) {
+                        && !isCPtr && !isCFn && !isId && !isStringLike && !isFlatZeroPadStruct) {
                         const std::string hint = (m_out.types.kindOf(eqTy) == TypeKind::Enum)
                             ? "use `match` to inspect payload enum variants"
                             : ((m_out.types.kindOf(eqTy) == TypeKind::Struct)
@@ -25030,6 +25125,64 @@ private:
                             return res;
                         }
                     }
+                    if (m_strings.view(m_ast.names[modNode]) == "CFn") {
+                        const std::string_view methodName = m_strings.view(m_ast.names[gBase]);
+                        if (methodName == "null" || methodName == "from_ptr" || methodName == "from_addr") {
+                            const bool isNull = (methodName == "null");
+                            const bool isFromPtr = (methodName == "from_ptr");
+                            (void)checkFfiAccess(m_curMod, m_ast.spans[id], "'CFn." + std::string(methodName) + "'");
+                            if (gc != 1) {
+                                m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[callee],
+                                              "'CFn." + std::string(methodName) + "' requires 1 type argument");
+                                return kErrorType;
+                            }
+                            const uint32_t expectedArgs = isNull ? 0U : 1U;
+                            if (c != expectedArgs) {
+                                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                              "'CFn." + std::string(methodName) + "' takes "
+                                                  + std::to_string(expectedArgs) + " argument"
+                                                  + (expectedArgs == 1U ? "" : "s"));
+                                for (uint32_t i = 0; i < c; ++i) {
+                                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                                }
+                                return kErrorType;
+                            }
+                            bool diverged = false;
+                            if (!isNull) {
+                                const NodeId arg = listItem(s, 0);
+                                rejectUnexpectedInout(arg, "CFn." + std::string(methodName));
+                                const TypeId at = checkExpr(m_ast.a[arg], isFromPtr ? kErrorType : kU64Type);
+                                if (at == kNeverType) {
+                                    diverged = true;
+                                } else if (at != kErrorType) {
+                                    if (isFromPtr) {
+                                        if (m_out.types.kindOf(at) != TypeKind::CPtr) {
+                                            m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg],
+                                                          "'CFn.from_ptr' expects a `CPtr[T]` argument, got '"
+                                                              + m_out.types.format(at, m_strings) + "'");
+                                        }
+                                    } else {
+                                        checkAssignable(kU64Type, at, m_ast.spans[arg], "'CFn.from_addr'");
+                                    }
+                                }
+                            }
+                            const NodeId tArg = listItem(gs, 0);
+                            if ((m_ast.flags[tArg] & kFlagTypeArgMut) != 0) {
+                                m_diags.error("E_SEMA_EXTERN_INVALID", m_ast.spans[tArg],
+                                              "'CFn." + std::string(methodName)
+                                                  + "' does not allow a 'mut' type modifier");
+                                return kErrorType;
+                            }
+                            const TypeId fnTy = resolveType(tArg);
+                            const TypeId cfnTy = validateAndInternCFn(fnTy, m_ast.spans[callee]);
+                            const TypeId res = diverged ? kNeverType : cfnTy;
+                            const TargetKind tk = isNull ? TargetKind::CFnNull
+                                : isFromPtr              ? TargetKind::CFnFromPtr
+                                                         : TargetKind::CFnFromAddr;
+                            setNode(id, res, tk, cfnTy);
+                            return res;
+                        }
+                    }
                     if (m_strings.view(m_ast.names[modNode]) == "vec") {
                         const std::string_view methodName = m_strings.view(m_ast.names[gBase]);
                         if (methodName == "splat" || methodName == "load" || methodName == "store") {
@@ -27020,6 +27173,39 @@ private:
                     return kErrorType;
                 }
 
+                if (qname == "CFn") {
+                    if (mname == "is_null" || mname == "addr" || mname == "to_ptr") {
+                        const bool isAddr = (mname == "addr");
+                        const bool isToPtr = (mname == "to_ptr");
+                        const TypeId retTy = isAddr ? kU64Type
+                            : isToPtr               ? m_out.types.internCPtr(kUnitType, /*isMut=*/true)
+                                                    : kBoolType;
+                        (void)checkFfiAccess(m_curMod, m_ast.spans[id], "'CFn." + std::string(mname) + "'");
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'CFn." + std::string(mname) + "' takes 1 argument");
+                            return retTy;
+                        }
+                        const NodeId arg = listItem(s, 0);
+                        rejectUnexpectedInout(arg, "CFn." + std::string(mname));
+                        const TypeId at = checkExpr(m_ast.a[arg], kErrorType);
+                        if (at != kErrorType && at != kNeverType && m_out.types.kindOf(at) != TypeKind::CFn) {
+                            m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg],
+                                          "'CFn." + std::string(mname) + "' expects a `CFn[...]` argument, got '"
+                                              + m_out.types.format(at, m_strings) + "'");
+                        }
+                        const TypeId res = (at == kNeverType) ? kNeverType : retTy;
+                        const TargetKind tk = isAddr ? TargetKind::CFnAddr
+                            : isToPtr                ? TargetKind::CFnToPtr
+                                                     : TargetKind::CFnIsNull;
+                        setNode(id, res, tk, 0);
+                        return res;
+                    }
+                    m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[id],
+                                  "unknown CFn method 'CFn." + std::string(mname) + "'");
+                    return kErrorType;
+                }
+
                 if (qname == "CStr") {
                     if (mname == "len" || mname == "as_bytes" || mname == "as_bytes_with_nul" || mname == "to_str") {
                         const TypeId retTy = (mname == "len") ? kUSizeType
@@ -27610,6 +27796,32 @@ private:
                 const TypeId res = argDiverged ? kNeverType : fti.retType;
                 setNode(id, res, TargetKind::ClosureCall, calleeTy);
                 propagateCallResultBorrowsAndScratch(id, res, s, c, closureNeedsScratch, callee);
+                return res;
+            }
+            if (m_out.types.kindOf(calleeTy) == TypeKind::CFn) {
+                if (m_inKernel) {
+                    m_diags.error("E_SEMA_KERNEL_UNSUPPORTED", m_ast.spans[callee],
+                                  "cannot call 'CFn' function pointer inside '@kernel'");
+                }
+                (void)checkFfiAccess(m_curMod, m_ast.spans[id], "'CFn' call");
+                checkNeedsSatisfied({kCapFfi}, m_ast.spans[id], "CFn call");
+                const TypeId fnTy = m_out.types.cFnInfo(calleeTy).fnType;
+                const FnTypeInfo fti = m_out.types.fnTypeInfo(fnTy);
+                std::unordered_set<uint32_t> initMutRoots = std::move(calleeTracker.mutLocals);
+                std::unordered_set<uint32_t> initReadRoots = std::move(calleeTracker.locals);
+                std::vector<FnParamInfo> callParams;
+                callParams.reserve(fti.paramTypes.size());
+                for (size_t i = 0; i < fti.paramTypes.size(); ++i) {
+                    FnParamInfo pi;
+                    pi.type = fti.paramTypes[i];
+                    pi.mode = ParamMode::In;
+                    callParams.push_back(pi);
+                }
+                const bool argDiverged = checkCallArguments(id, callParams, s, c, &initMutRoots, &initReadRoots,
+                                                            /*calleeNeedsScratch=*/false,
+                                                            /*returnsView=*/false);
+                const TypeId res = argDiverged ? kNeverType : fti.retType;
+                setNode(id, res, TargetKind::CFnCall, calleeTy);
                 return res;
             }
             if (calleeTy != kErrorType) {

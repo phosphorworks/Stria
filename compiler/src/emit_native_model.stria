@@ -269,6 +269,7 @@ pub struct RuntimeLabels {
     trap_sys_addr: u32,
     trap_requires: u32,
     trap_ensures: u32,
+    trap_null_cfn: u32,
     raw_copy: u32,
     os_entropy: u32,
     sig_flag_handler: u32,
@@ -464,7 +465,12 @@ pub struct NativeEmitter {
     used_par_runtime: bool,
     used_trap_requires: bool,
     used_trap_ensures: bool,
+    used_trap_null_cfn: bool,
     used_user_caps: bool,
+    is_dynamic_elf: bool,
+    dyn_needed_libs: Vec[String],
+    dyn_import_syms: Vec[String],
+    extern_got_index: Vec[u32],
     par_thunks: Vec[ParThunkJob],
     struct_vec_dom_active: bool,
     struct_vec_dom_checked: bool,
@@ -552,7 +558,7 @@ pub fn is_scalar_gp(in pool: types.TypePool, ty: u32) -> bool {
     if (k == types.TK_BOOL) or (k == types.TK_I8) or (k == types.TK_I16) or (k == types.TK_I32) or
         (k == types.TK_I64) or (k == types.TK_ISIZE) or (k == types.TK_U8) or (k == types.TK_U16) or
         (k == types.TK_U32) or (k == types.TK_U64) or (k == types.TK_USIZE) or (k == types.TK_CSTR) or
-        (k == types.TK_CPTR) or (k == types.TK_SCOPE_HANDLE) {
+        (k == types.TK_CPTR) or (k == types.TK_CFN) or (k == types.TK_SCOPE_HANDLE) {
         return true
     }
     if (k == types.TK_ENUM) and (!types.enum_has_payload(pool, u)) {
@@ -1995,6 +2001,11 @@ pub fn cold_trap_ensures(inout em: NativeEmitter) -> u32 {
     em.rt.trap_ensures
 }
 
+pub fn cold_trap_null_cfn(inout em: NativeEmitter) -> u32 {
+    em.used_trap_null_cfn = true
+    em.rt.trap_null_cfn
+}
+
 pub fn emit_lazy_contract_trap_stubs(inout em: NativeEmitter) needs Alloc {
     let rt = em.rt
     if em.used_trap_requires {
@@ -2007,6 +2018,13 @@ pub fn emit_lazy_contract_trap_stubs(inout em: NativeEmitter) needs Alloc {
     if em.used_trap_ensures {
         let ro = add_rodata_cstr(inout em, "stria trap: postcondition failed\n")
         x86_64.bind_label(inout em.cb, rt.trap_ensures)
+        x86_64.lea_rip_rodata(inout em.cb, x86_64.RDI, ro.off)
+        x86_64.mov_ri32(inout em.cb, x86_64.RSI, ro.len)
+        x86_64.jmp_label(inout em.cb, rt.trap_common)
+    }
+    if em.used_trap_null_cfn {
+        let ro = add_rodata_cstr(inout em, "stria trap: null CFn call\n")
+        x86_64.bind_label(inout em.cb, rt.trap_null_cfn)
         x86_64.lea_rip_rodata(inout em.cb, x86_64.RDI, ro.off)
         x86_64.mov_ri32(inout em.cb, x86_64.RSI, ro.len)
         x86_64.jmp_label(inout em.cb, rt.trap_common)
@@ -2486,6 +2504,24 @@ pub fn build_x86_64_payload(
     }
 }
 
+pub fn build_x86_64_got_fixups(in cb: x86_64.CodeBuf) -> Vec[obj_formats.X86GotFixup] needs Alloc {
+    var got_fixups = Vec.[obj_formats.X86GotFixup].with_capacity(stable_vec.StableVec.len(cb.got_fixups))
+    let gnc = stable_vec.StableVec.chunk_count(cb.got_fixups)
+    for ci in 0usize..gnc {
+        let cs = stable_vec.StableVec.chunk_slice(cb.got_fixups, ci)
+        let clen = Slice.len(cs)
+        for i in 0usize..clen {
+            let fx = cs[i]
+            Vec.push(inout got_fixups, obj_formats.X86GotFixup.{
+                patch_offset: fx.patch_offset,
+                next_ip_offset: fx.next_ip_offset,
+                got_index: fx.got_index,
+            })
+        }
+    }
+    got_fixups
+}
+
 // Allocates emitter buffers, labels, per-local tables, and shared read-only constants for a target OS.
 pub fn new_native_emitter_for_os(
     in sr: sema.SemaResult,
@@ -2509,6 +2545,7 @@ pub fn new_native_emitter_for_os(
         trap_sys_addr: x86_64.new_label(inout cb),
         trap_requires: x86_64.new_label(inout cb),
         trap_ensures: x86_64.new_label(inout cb),
+        trap_null_cfn: x86_64.new_label(inout cb),
         raw_copy: x86_64.new_label(inout cb),
         os_entropy: x86_64.new_label(inout cb),
         sig_flag_handler: x86_64.new_label(inout cb),
@@ -2771,7 +2808,12 @@ pub fn new_native_emitter_for_os(
         used_par_runtime: false,
         used_trap_requires: false,
         used_trap_ensures: false,
+        used_trap_null_cfn: false,
         used_user_caps: false,
+        is_dynamic_elf: false,
+        dyn_needed_libs: Vec.[String].new(),
+        dyn_import_syms: Vec.[String].new(),
+        extern_got_index: Vec.[u32].new(),
         par_thunks: Vec.[ParThunkJob].new(),
         struct_vec_dom_active: false,
         struct_vec_dom_checked: false,

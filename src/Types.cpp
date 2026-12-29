@@ -153,6 +153,7 @@ bool isPlainImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::BitUInt:
     case TypeKind::SimdVec:
     case TypeKind::CPtr:
+    case TypeKind::CFn:
     case TypeKind::Id:
         return true;
     case TypeKind::Distinct:
@@ -555,6 +556,7 @@ bool isSendImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::Atomic:
     case TypeKind::String:
     case TypeKind::BumpArena:
+    case TypeKind::CFn:
     case TypeKind::Id:
         return true;
     case TypeKind::Vec:
@@ -718,6 +720,8 @@ bool isShareImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
         const auto& vs = pool.viewSliceInfo(id);
         return !vs.isMut && isShareImpl(pool, vs.elem, active);
     }
+    case TypeKind::CFn:
+        return true;
     case TypeKind::FnType:
         return pool.fnTypeInfo(id).kind == ClosureKind::ParFn;
     case TypeKind::ErrorTrace:
@@ -1286,6 +1290,7 @@ TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& acti
     case TypeKind::CStr:
         return TypeLayout{sizeof(const char*), alignof(const char*), false, true};
     case TypeKind::CPtr:
+    case TypeKind::CFn:
     case TypeKind::JoinHandle:
     case TypeKind::ArcBox:
     case TypeKind::WeakBox:
@@ -1531,6 +1536,7 @@ bool isZeroValidImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::BitUInt:
     case TypeKind::SimdVec:
     case TypeKind::CPtr:
+    case TypeKind::CFn:
     case TypeKind::Id:
         return true;
     case TypeKind::Enum: {
@@ -1591,6 +1597,8 @@ bool isFlatImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     switch (pool.kindOf(id)) {
     case TypeKind::CPtr:
         return false;
+    case TypeKind::CFn:
+        return true;
     case TypeKind::Struct: {
         const auto& si = pool.structInfo(id);
         if (!si.isFlat || si.isLinear || si.isView || si.isOpaque || si.isCppOpaque || si.isThreadConfined) {
@@ -1958,6 +1966,7 @@ bool TypePool::isPlain(TypeId id) const
     case TypeKind::BitUInt:
     case TypeKind::SimdVec:
     case TypeKind::CPtr:
+    case TypeKind::CFn:
     case TypeKind::Id:
         return true;
     case TypeKind::ViewSlice:
@@ -2683,6 +2692,9 @@ uint64_t TypePool::abiHashOf(TypeId id, const StringPool& strings) const
             self(self, cp.pointee);
             break;
         }
+        case TypeKind::CFn:
+            self(self, cFnInfo(tid).fnType);
+            break;
         case TypeKind::Vec:
             self(self, vecInfo(tid).elem);
             break;
@@ -3033,6 +3045,20 @@ TypeId TypePool::internCPtr(TypeId pointee, bool isMut)
     return id;
 }
 
+TypeId TypePool::internCFn(TypeId fnType)
+{
+    for (TypeId tid : m_cFnTypes) {
+        if (m_cFns[m_payload[tid]].fnType == fnType) {
+            return tid;
+        }
+    }
+    const auto idx = static_cast<uint32_t>(m_cFns.size());
+    m_cFns.push_back(CFnInfo{fnType});
+    const TypeId id = pushType(TypeKind::CFn, idx);
+    m_cFnTypes.push_back(id);
+    return id;
+}
+
 TypeId TypePool::internVec(TypeId elem)
 {
     for (TypeId tid : m_vecTypes) {
@@ -3237,6 +3263,12 @@ const CPtrInfo& TypePool::cPtrInfo(TypeId id) const
 {
     assert(kindOf(id) == TypeKind::CPtr);
     return m_cPtrs[m_payload[id]];
+}
+
+const CFnInfo& TypePool::cFnInfo(TypeId id) const
+{
+    assert(kindOf(id) == TypeKind::CFn);
+    return m_cFns[m_payload[id]];
 }
 
 const VecInfo& TypePool::vecInfo(TypeId id) const
@@ -3473,6 +3505,8 @@ std::string TypePool::format(TypeId id, const StringPool& strings) const
         const std::string inner = (cp.pointee == kUnitType) ? "()" : format(cp.pointee, strings);
         return std::string(cp.isMut ? "CPtr[mut " : "CPtr[") + inner + "]";
     }
+    case TypeKind::CFn:
+        return "CFn[" + format(cFnInfo(id).fnType, strings) + "]";
     case TypeKind::String:
         return "String";
     case TypeKind::BumpArena:

@@ -234,6 +234,8 @@ pub const TGT_TABLE_IS_EMPTY: u8 = sema_model.TGT_TABLE_IS_EMPTY
 pub const TGT_TABLE_CLEAR: u8 = sema_model.TGT_TABLE_CLEAR
 pub const TGT_CSTR_OP: u8 = sema_model.TGT_CSTR_OP
 pub const TGT_EMBED_ASSET: u8 = sema_model.TGT_EMBED_ASSET
+pub const TGT_CFN_OP: u8 = sema_model.TGT_CFN_OP
+pub const TGT_CFN_CALL: u8 = sema_model.TGT_CFN_CALL
 pub const TGT_EMBED_ERROR: u8 = sema_model.TGT_EMBED_ERROR
 pub const TGT_GPU_MATH: u8 = sema_model.TGT_GPU_MATH
 pub const TGT_GPU_DISCARD: u8 = sema_model.TGT_GPU_DISCARD
@@ -4594,6 +4596,65 @@ fn check_call_expr(
                         return res
                     }
                 }
+                if intern.equals_str(strings, bsym, "CFn") {
+                    let mname = intern.get(strings, fname)
+                    if (mname == "null") or (mname == "from_ptr") or (mname == "from_addr") {
+                        let is_null = mname == "null"
+                        let is_from_ptr = mname == "from_ptr"
+                        let what = if is_null { "'CFn.null'" } else if is_from_ptr { "'CFn.from_ptr'" } else { "'CFn.from_addr'" }
+                        let _ = sema_model.check_ffi_quarantine(prog, ck.cur_mod, sp, what, inout diags)
+                        if gcount != 1u32 {
+                            diag.error(inout diags, "E_SEMA_GENERIC_ARITY", ast.span_of(pool, callee), "'CFn' method requires 1 type argument")
+                            return types.TY_ERROR
+                        }
+                        let exp_args: u32 = if is_null { 0u32 } else { 1u32 }
+                        if arg_count != exp_args {
+                            diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'CFn' method argument count mismatch")
+                            for ai in 0u32..arg_count {
+                                let a = sema_model.list_item(pool, arg_start, ai)
+                                let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(a)], types.TY_ERROR, inout strings, inout diags)
+                            }
+                            return types.TY_ERROR
+                        }
+                        var diverged = false
+                        if !is_null {
+                            let arg0 = sema_model.list_item(pool, arg_start, 0u32)
+                            if (pool.flags[usize.from(arg0)] & ast.FLAG_INOUT) != 0u32 {
+                                diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, arg0), "'CFn' method does not take 'inout'")
+                            }
+                            let at = check_expr(
+                                inout ck,
+                                pool,
+                                prog,
+                                pool.a[usize.from(arg0)],
+                                if is_from_ptr { types.TY_ERROR } else { types.TY_U64 },
+                                inout strings,
+                                inout diags,
+                            )
+                            if at == types.TY_NEVER {
+                                diverged = true
+                            } else if at != types.TY_ERROR {
+                                if is_from_ptr {
+                                    if types.kind_of(ck.out[0usize].types, at) != types.TK_CPTR {
+                                        diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, arg0), "'CFn.from_ptr' expects a `CPtr[T]` argument")
+                                    }
+                                } else {
+                                    sema_model.check_assignable(ck, types.TY_U64, at, ast.span_of(pool, arg0), "'CFn.from_addr'", strings, inout diags)
+                                }
+                            }
+                        }
+                        let targ = sema_model.list_item(pool, gstart, 0u32)
+                        if (pool.flags[usize.from(targ)] & ast.FLAG_TYPE_ARG_MUT) != 0u32 {
+                            diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, targ), "'CFn' method does not allow a 'mut' type modifier")
+                            return types.TY_ERROR
+                        }
+                        let fn_ty = sema_decls.resolve_type(inout ck, pool, prog, targ, inout strings, inout diags)
+                        let cfn_ty = sema_decls.validate_and_intern_c_fn(inout ck, fn_ty, ast.span_of(pool, callee), strings, inout diags)
+                        let res = if diverged { types.TY_NEVER } else { cfn_ty }
+                        sema_model.set_node(inout ck, expr, res, sema_model.TGT_CFN_OP, cfn_ty)
+                        return res
+                    }
+                }
                 match sema_model.find_import_target(prog, ck.cur_mod, bsym) {
                     .Some(tmod) => {
                         match sema_model.find_generic_fn_in_env(ck.envs[usize.from(tmod)], fname) {
@@ -5263,12 +5324,12 @@ fn check_call_expr(
                     (mname == "trunc")) {
                 return check_simd_vec_ns_builtin(inout ck, pool, prog, expr, mname, arg_start, arg_count, hint, sp, inout strings, inout diags)
             }
-            // Atomic.* / WeakLock.new / Scope.* / Task.join / Thread.spawn / JoinHandle.* / ArcBox.* / WeakBox.* / CPtr.* / CStr.* / Kernel.* / Clock.* / Rng.* / Sys.*
+            // Atomic.* / WeakLock.new / Scope.* / Task.join / Thread.spawn / JoinHandle.* / ArcBox.* / WeakBox.* / CPtr.* / CFn.* / CStr.* / Kernel.* / Clock.* / Rng.* / Sys.*
             if (bname == "Atomic") or (bname == "WeakLock") or (bname == "Scope") or (bname == "Task") or
                 (bname == "Thread") or (bname == "JoinHandle") or (bname == "ArcBox") or (bname == "WeakBox") or
-                (bname == "CPtr") or (bname == "CStr") or (bname == "Kernel") or (bname == "Shader") or
-                (bname == "Sampler2D") or (bname == "Sampler2DArray") or (bname == "Uniform") or (bname == "gpu") or
-                (bname == "ErrorTrace") or
+                (bname == "CPtr") or (bname == "CFn") or (bname == "CStr") or (bname == "Kernel") or
+                (bname == "Shader") or (bname == "Sampler2D") or (bname == "Sampler2DArray") or
+                (bname == "Uniform") or (bname == "gpu") or (bname == "ErrorTrace") or
                 (bname == "Clock") or (bname == "Rng") or (bname == "Sys") {
                 return check_runtime_ns_builtin(inout ck, pool, prog, expr, bname, mname, arg_start, arg_count, hint, sp, inout strings, inout diags)
             }
@@ -5702,6 +5763,45 @@ fn check_closure_call(
     inout strings: intern.StringInterner,
     inout diags: diag.DiagBag,
 ) -> u32 needs Alloc {
+    if types.kind_of(ck.out[0usize].types, fty) == types.TK_CFN {
+        if ck.in_kernel {
+            diag.error(inout diags, "E_SEMA_KERNEL_UNSUPPORTED", ast.span_of(pool, callee), "cannot call 'CFn' function pointer inside '@kernel'")
+        }
+        let _ = sema_model.check_ffi_quarantine(prog, ck.cur_mod, sp, "'CFn' call", inout diags)
+        sema_model.require_cap(inout ck, sema_model.CAP_FFI, sp, "CFn call", inout diags)
+        let inner_fn = ck.out[0usize].types.c_fns[usize.from(types.payload_of(ck.out[0usize].types, fty))]
+        let fp = usize.from(types.payload_of(ck.out[0usize].types, inner_fn))
+        let pn = Vec.len(ck.out[0usize].types.fn_types[fp].param_types)
+        if usize.from(arg_count) != pn {
+            diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "CFn call argument count mismatch")
+        }
+        let mn = if usize.from(arg_count) < pn { usize.from(arg_count) } else { pn }
+        var arg_diverged = false
+        for ai in 0usize..mn {
+            let an = sema_model.list_item(pool, arg_start, u32.trunc(ai))
+            let ae = pool.a[usize.from(an)]
+            let arg_io = (pool.flags[usize.from(an)] & ast.FLAG_INOUT) != 0u32
+            let pt = ck.out[0usize].types.fn_types[fp].param_types[ai]
+            let at = check_expr(inout ck, pool, prog, ae, pt, inout strings, inout diags)
+            if arg_io {
+                diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, an), "CFn parameter does not take 'inout'")
+            }
+            if at == types.TY_NEVER {
+                arg_diverged = true
+            } else {
+                sema_model.check_assignable(ck, pt, at, ast.span_of(pool, ae), "CFn argument", strings, inout diags)
+            }
+        }
+        if usize.from(arg_count) > mn {
+            for ai in mn..usize.from(arg_count) {
+                let an = sema_model.list_item(pool, arg_start, u32.trunc(ai))
+                let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(an)], types.TY_ERROR, inout strings, inout diags)
+            }
+        }
+        let rty = if arg_diverged { types.TY_NEVER } else { ck.out[0usize].types.fn_types[fp].ret_type }
+        sema_model.set_node(inout ck, expr, rty, sema_model.TGT_CFN_CALL, fty)
+        return rty
+    }
     if types.kind_of(ck.out[0usize].types, fty) != types.TK_FN_TYPE {
         if fty != types.TY_ERROR {
             diag.error(inout diags, "E_SEMA_UNSUPPORTED_CALL", sp, "expression is not callable")
@@ -9669,6 +9769,41 @@ fn check_runtime_ns_builtin(
             return res
         }
         let umsg = String.fmt("unknown CPtr method 'CPtr.{}'", mname)
+        diag.error(inout diags, "E_SEMA_UNKNOWN_METHOD", sp, String.as_str(umsg))
+        return types.TY_ERROR
+    }
+    if bname == "CFn" {
+        if (mname == "is_null") or (mname == "addr") or (mname == "to_ptr") {
+            let is_addr = mname == "addr"
+            let is_to_ptr = mname == "to_ptr"
+            let ret_ty = if is_addr {
+                types.TY_U64
+            } else if is_to_ptr {
+                types.intern_c_ptr(inout ck.out[0usize].types, types.TY_UNIT, true)
+            } else {
+                types.TY_BOOL
+            }
+            let what = if is_addr { "'CFn.addr'" } else if is_to_ptr { "'CFn.to_ptr'" } else { "'CFn.is_null'" }
+            let _ = sema_model.check_ffi_quarantine(prog, ck.cur_mod, sp, what, inout diags)
+            if arg_count != 1u32 {
+                let msg = String.fmt("'CFn.{}' takes 1 argument", mname)
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, String.as_str(msg))
+                return ret_ty
+            }
+            let a0 = sema_model.list_item(pool, arg_start, 0u32)
+            if (pool.flags[usize.from(a0)] & ast.FLAG_INOUT) != 0u32 {
+                diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, a0), "'CFn' method does not take 'inout'")
+            }
+            let at = check_expr(inout ck, pool, prog, pool.a[usize.from(a0)], types.TY_ERROR, inout strings, inout diags)
+            if (at != types.TY_ERROR) and (at != types.TY_NEVER) and (types.kind_of(ck.out[0usize].types, at) != types.TK_CFN) {
+                let msg = String.fmt("'CFn.{}' expects a `CFn[...]` argument", mname)
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a0), String.as_str(msg))
+            }
+            let res = if at == types.TY_NEVER { types.TY_NEVER } else { ret_ty }
+            sema_model.set_node(inout ck, expr, res, sema_model.TGT_CFN_OP, 0u32)
+            return res
+        }
+        let umsg = String.fmt("unknown CFn method 'CFn.{}'", mname)
         diag.error(inout diags, "E_SEMA_UNKNOWN_METHOD", sp, String.as_str(umsg))
         return types.TY_ERROR
     }
