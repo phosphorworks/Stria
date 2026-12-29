@@ -321,6 +321,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/BuiltinsNumericParityTest.cpp
         tests/TargetDispatchTest.cpp
         tests/StdCollectionsAllocTest.cpp
+        tests/StdPathPerfUuidTest.cpp
     )
     target_compile_definitions(stria_tests PRIVATE
         STRIA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"

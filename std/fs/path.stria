@@ -15,19 +15,124 @@ struct Span {
 struct CompCursor {
     pos: usize,
     emitted_any: bool,
+    prefix_done: bool,
+    root_done: bool,
 }
 
-// Returns true when p begins with a POSIX root slash.
+fn is_ascii_alpha(b: u8) -> bool {
+    ((b >= 'A') and (b <= 'Z')) or ((b >= 'a') and (b <= 'z'))
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if (b >= 'A') and (b <= 'Z') {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+fn is_path_sep(b: u8) -> bool {
+    (b == '/') or (b == '\\')
+}
+
+// Returns true when p begins with an ASCII Windows drive letter prefix such as "C:", "C:\\", or "C:/".
+pub fn has_windows_drive(p: Str) -> bool {
+    (Slice.len(p) >= 2usize) and is_ascii_alpha(p[0usize]) and (p[1usize] == ':')
+}
+
+// Returns the Windows volume prefix of p ("C:" for drive paths, "\\\\server\\share" for UNC paths), or "" otherwise.
+pub fn volume_prefix(p: Str) -> Str {
+    let n = Slice.len(p)
+    if has_windows_drive(p) {
+        return Slice.sub(p, 0usize, 2usize)
+    }
+    if (n >= 5usize) and (p[0usize] == '\\') and (p[1usize] == '\\') and (!is_path_sep(p[2usize])) {
+        var i: usize = 2usize
+        loop {
+            if (i >= n) or is_path_sep(p[i]) {
+                break
+            }
+            i = i + 1usize
+        }
+        if (i >= n) or (i == 2usize) {
+            return ""
+        }
+        let share_start = i + 1usize
+        if (share_start >= n) or is_path_sep(p[share_start]) {
+            return ""
+        }
+        var j = share_start
+        loop {
+            if (j >= n) or is_path_sep(p[j]) {
+                break
+            }
+            j = j + 1usize
+        }
+        return Slice.sub(p, 0usize, j)
+    }
+    ""
+}
+
+fn volume_prefix_eq(a: Str, b: Str) -> bool {
+    let alen = Slice.len(a)
+    let blen = Slice.len(b)
+    if alen != blen {
+        return false
+    }
+    if (alen == 2usize) and has_windows_drive(a) and has_windows_drive(b) {
+        return ascii_lower(a[0usize]) == ascii_lower(b[0usize])
+    }
+    a == b
+}
+
+fn component_eq(a: Str, b: Str) -> bool {
+    if a == b {
+        return true
+    }
+    if (Slice.len(a) == 1usize) and (Slice.len(b) == 1usize) and is_path_sep(a[0usize]) and is_path_sep(b[0usize]) {
+        return true
+    }
+    if (Slice.len(a) == 2usize) and (Slice.len(b) == 2usize) and has_windows_drive(a) and has_windows_drive(b) {
+        return ascii_lower(a[0usize]) == ascii_lower(b[0usize])
+    }
+    false
+}
+
+// Returns true when p is absolute (POSIX root '/', Windows drive root 'C:\\' or 'C:/', or UNC '\\\\server\\share').
 pub fn is_absolute(p: Str) -> bool {
-    (Slice.len(p) > 0usize) and (p[0usize] == '/')
+    let n = Slice.len(p)
+    if n == 0usize {
+        return false
+    }
+    if p[0usize] == '/' {
+        return true
+    }
+    if has_windows_drive(p) {
+        return (n >= 3usize) and is_path_sep(p[2usize])
+    }
+    Slice.len(volume_prefix(p)) > 2usize
 }
 
-// Returns true when p does not begin with a POSIX root slash.
+// Returns true when p is not absolute.
 pub fn is_relative(p: Str) -> bool {
     !is_absolute(p)
 }
 
-// Joins base and rel using POSIX path rules.
+fn needs_join_sep(prefix: Str) -> bool {
+    let plen = Slice.len(prefix)
+    if plen == 0usize {
+        return false
+    }
+    if is_path_sep(prefix[plen - 1usize]) {
+        return false
+    }
+    if (plen == 2usize) and has_windows_drive(prefix) {
+        return false
+    }
+    true
+}
+
+// Joins base and rel, resetting on any absolute rel and preserving trailing separators and bare Windows drives.
 pub fn join(base: Str, rel: Str) -> String needs Alloc {
     let blen = Slice.len(base)
     let rlen = Slice.len(rel)
@@ -39,14 +144,14 @@ pub fn join(base: Str, rel: Str) -> String needs Alloc {
     }
     var out = String.with_capacity(blen + rlen + 1usize)
     String.push_str(inout out, base)
-    if base[blen - 1usize] != '/' {
+    if needs_join_sep(base) {
         String.push_str(inout out, "/")
     }
     String.push_str(inout out, rel)
     move out
 }
 
-// Joins multiple POSIX path parts in order, resetting on any absolute part.
+// Joins multiple path parts in order, resetting on any absolute part.
 pub fn join_many(parts: view [Str]) -> String needs Alloc {
     let count = Slice.len(parts)
     if count == 0usize {
@@ -75,7 +180,7 @@ pub fn join_many(parts: view [Str]) -> String needs Alloc {
         let out_len = String.len(out)
         if out_len > 0usize {
             let out_s = String.as_str(out)
-            if out_s[out_len - 1usize] != '/' {
+            if needs_join_sep(out_s) {
                 String.push_str(inout out, "/")
             }
         }
@@ -84,33 +189,37 @@ pub fn join_many(parts: view [Str]) -> String needs Alloc {
     move out
 }
 
-// Normalizes POSIX path p by collapsing slashes and resolving dot segments lexically.
+// Normalizes path p by preserving any volume prefix, collapsing separators, and resolving dot segments lexically.
 pub fn normalize(p: Str) -> String needs Alloc {
     let n = Slice.len(p)
     if n == 0usize {
         return String.from_str(".")
     }
-    let abs = is_absolute(p)
+    let vp = volume_prefix(p)
+    let vlen = Slice.len(vp)
+    let body = Slice.sub(p, vlen, n)
+    let blen = Slice.len(body)
+    let rooted = (vlen > 2usize) or ((blen > 0usize) and is_path_sep(body[0usize]))
     var stack = Vec.[Span].new()
     var i: usize = 0usize
     loop {
         loop {
-            if (i >= n) or (p[i] != '/') {
+            if (i >= blen) or (!is_path_sep(body[i])) {
                 break
             }
             i = i + 1usize
         }
-        if i >= n {
+        if i >= blen {
             break
         }
         let seg_start = i
         loop {
-            if (i >= n) or (p[i] == '/') {
+            if (i >= blen) or is_path_sep(body[i]) {
                 break
             }
             i = i + 1usize
         }
-        let seg = Slice.sub(p, seg_start, i)
+        let seg = Slice.sub(body, seg_start, i)
         if seg == "." {
             continue
         }
@@ -118,13 +227,13 @@ pub fn normalize(p: Str) -> String needs Alloc {
             let slen = Vec.len(stack)
             if slen > 0usize {
                 let top = stack[slen - 1usize]
-                let top_str = Slice.sub(p, top.start, top.end)
+                let top_str = Slice.sub(body, top.start, top.end)
                 if top_str != ".." {
                     let _ = Vec.pop(inout stack)
                     continue
                 }
             }
-            if !abs {
+            if !rooted {
                 Vec.push(inout stack, Span.{ start: seg_start, end: i })
             }
         } else {
@@ -133,13 +242,29 @@ pub fn normalize(p: Str) -> String needs Alloc {
     }
     let count = Vec.len(stack)
     if count == 0usize {
-        if abs {
-            return String.from_str("/")
+        if vlen == 0usize {
+            if rooted {
+                return String.from_str("/")
+            }
+            return String.from_str(".")
         }
-        return String.from_str(".")
+        if vlen == 2usize {
+            var empty_drv = String.with_capacity(3usize)
+            String.push_str(inout empty_drv, vp)
+            if rooted {
+                String.push_str(inout empty_drv, "/")
+            } else {
+                String.push_str(inout empty_drv, ".")
+            }
+            return move empty_drv
+        }
+        return String.from_str(vp)
     }
-    var out = String.with_capacity(n)
-    if abs {
+    var out = String.with_capacity(n + 1usize)
+    if vlen > 0usize {
+        String.push_str(inout out, vp)
+    }
+    if rooted {
         String.push_str(inout out, "/")
     }
     for k in 0usize..count {
@@ -147,15 +272,26 @@ pub fn normalize(p: Str) -> String needs Alloc {
             String.push_str(inout out, "/")
         }
         let sp = stack[k]
-        String.push_str(inout out, Slice.sub(p, sp.start, sp.end))
+        String.push_str(inout out, Slice.sub(body, sp.start, sp.end))
     }
     move out
 }
 
-fn trim_trailing_slashes(p: Str) -> usize {
+fn volume_min_end(p: Str, vlen: usize) -> usize {
+    let n = Slice.len(p)
+    if vlen == 2usize {
+        return if (n > 2usize) and is_path_sep(p[2usize]) { 3usize } else { 2usize }
+    }
+    if vlen > 2usize {
+        return vlen
+    }
+    1usize
+}
+
+fn trim_trailing_seps_min(p: Str, min_end: usize) -> usize {
     var end = Slice.len(p)
     loop {
-        if (end <= 1usize) or (p[end - 1usize] != '/') {
+        if (end <= min_end) or (!is_path_sep(p[end - 1usize])) {
             break
         }
         end = end - 1usize
@@ -163,37 +299,89 @@ fn trim_trailing_slashes(p: Str) -> usize {
     end
 }
 
-// Returns the parent directory slice of p, or None when p is empty, root, or a single relative name.
+// Returns the parent directory slice of p, or None when p is empty, root, a volume root, or a single relative name.
 pub fn parent(p: Str) -> Option[Str] {
     let n = Slice.len(p)
     if n == 0usize {
         return Option.[Str].None
     }
-    let end = trim_trailing_slashes(p)
-    if (end == 1usize) and (p[0usize] == '/') {
+    let vp = volume_prefix(p)
+    let vlen = Slice.len(vp)
+    let min_end = volume_min_end(p, vlen)
+    let end = trim_trailing_seps_min(p, min_end)
+    if vlen == 0usize {
+        if (end == 1usize) and is_path_sep(p[0usize]) {
+            return Option.[Str].None
+        }
+    } else if end <= min_end {
         return Option.[Str].None
     }
     var i = end
     loop {
-        if i == 0usize {
+        if i <= vlen {
+            if vlen == 2usize {
+                return Option.[Str].Some(Slice.sub(p, 0usize, 2usize))
+            }
             return Option.[Str].None
         }
         i = i - 1usize
-        if p[i] == '/' {
+        if is_path_sep(p[i]) {
             break
         }
     }
     var par_end = i
     loop {
-        if (par_end <= 1usize) or (p[par_end - 1usize] != '/') {
+        if (par_end <= min_end) or (!is_path_sep(p[par_end - 1usize])) {
             break
         }
         par_end = par_end - 1usize
     }
-    if par_end == 0usize {
-        return Option.[Str].Some(Slice.sub(p, 0usize, 1usize))
+    if vlen == 0usize {
+        if par_end == 0usize {
+            return Option.[Str].Some(Slice.sub(p, 0usize, 1usize))
+        }
+        return Option.[Str].Some(Slice.sub(p, 0usize, par_end))
+    }
+    if vlen == 2usize {
+        if par_end <= 2usize {
+            return Option.[Str].Some(Slice.sub(p, 0usize, min_end))
+        }
+        return Option.[Str].Some(Slice.sub(p, 0usize, par_end))
+    }
+    if par_end <= vlen {
+        return Option.[Str].Some(Slice.sub(p, 0usize, vlen))
     }
     Option.[Str].Some(Slice.sub(p, 0usize, par_end))
+}
+
+// Visits p and each successive ancestor that parent returns without allocating.
+pub fn each_ancestor(p: Str, move f: fn mut(Str) needs ..) needs .. {
+    var cb = move f
+    var cur_len = Slice.len(p)
+    if cur_len == 0usize {
+        return
+    }
+    loop {
+        let cur = Slice.sub(p, 0usize, cur_len)
+        cb(cur)
+        match parent(cur) {
+            .Some(next_p) => {
+                cur_len = Slice.len(next_p)
+            },
+            .None => {
+                return
+            },
+        }
+    }
+}
+
+// Returns p followed by each successive ancestor path from most specific to root.
+pub fn ancestors(p: Str) -> Vec[String] needs Alloc {
+    var out = Vec.[String].new()
+    each_ancestor(p, |anc| {
+        Vec.push(inout out, String.from_str(anc))
+    })
+    move out
 }
 
 fn file_name_span(p: Str) -> Option[Span] {
@@ -201,16 +389,23 @@ fn file_name_span(p: Str) -> Option[Span] {
     if n == 0usize {
         return Option.[Span].None
     }
-    let end = trim_trailing_slashes(p)
-    if (end == 1usize) and (p[0usize] == '/') {
+    let vp = volume_prefix(p)
+    let vlen = Slice.len(vp)
+    let min_end = volume_min_end(p, vlen)
+    let end = trim_trailing_seps_min(p, min_end)
+    if vlen == 0usize {
+        if (end == 1usize) and is_path_sep(p[0usize]) {
+            return Option.[Span].None
+        }
+    } else if end <= min_end {
         return Option.[Span].None
     }
     var start = end
     loop {
-        if start == 0usize {
+        if start <= vlen {
             break
         }
-        if p[start - 1usize] == '/' {
+        if is_path_sep(p[start - 1usize]) {
             break
         }
         start = start - 1usize
@@ -283,18 +478,18 @@ pub fn with_file_name(p: Str, name: Str) -> String needs Alloc {
 
 // Returns p with its final component extension replaced by ext (stripping one optional leading dot), or removed when empty.
 pub fn with_extension(p: Str, ext: Str) -> String needs Alloc {
-    let name = match file_name(p) {
-        .Some(nm) => nm,
+    let sp = match file_name_span(p) {
+        .Some(span) => span,
         .None => {
             return String.from_str(p)
         }
     }
+    let name = Slice.sub(p, sp.start, sp.end)
     let stem = match find_ext_dot(name) {
         .Some(dot) => Slice.sub(name, 0usize, dot),
         .None => name,
     }
-    let end = trim_trailing_slashes(p)
-    let prefix_len = end - Slice.len(name)
+    let prefix_len = sp.start
     let raw_ext_len = Slice.len(ext)
     let clean_ext = if (raw_ext_len > 0usize) and (ext[0usize] == '.') {
         Slice.sub(ext, 1usize, raw_ext_len)
@@ -314,26 +509,52 @@ pub fn with_extension(p: Str, ext: Str) -> String needs Alloc {
     move out
 }
 
+fn new_comp_cursor() -> CompCursor {
+    CompCursor.{ pos: 0usize, emitted_any: false, prefix_done: false, root_done: false }
+}
+
 fn next_component(p: Str, inout cur: CompCursor) -> Option[Span] {
     let n = Slice.len(p)
     if cur.pos >= n {
         return Option.[Span].None
     }
-    if !cur.emitted_any and (cur.pos == 0usize) and (p[0usize] == '/') {
-        var next_pos: usize = 1usize
-        loop {
-            if (next_pos >= n) or (p[next_pos] != '/') {
-                break
+    if !cur.prefix_done {
+        cur.prefix_done = true
+        let vp = volume_prefix(p)
+        let vlen = Slice.len(vp)
+        if vlen > 0usize {
+            cur.pos = vlen
+            cur.emitted_any = true
+            if vlen > 2usize {
+                loop {
+                    if (cur.pos >= n) or (!is_path_sep(p[cur.pos])) {
+                        break
+                    }
+                    cur.pos = cur.pos + 1usize
+                }
+                cur.root_done = true
             }
-            next_pos = next_pos + 1usize
+            return Option.[Span].Some(Span.{ start: 0usize, end: vlen })
         }
-        cur.pos = next_pos
-        cur.emitted_any = true
-        return Option.[Span].Some(Span.{ start: 0usize, end: 1usize })
+    }
+    if !cur.root_done {
+        cur.root_done = true
+        if (cur.pos < n) and is_path_sep(p[cur.pos]) {
+            let sep_start = cur.pos
+            cur.pos = cur.pos + 1usize
+            loop {
+                if (cur.pos >= n) or (!is_path_sep(p[cur.pos])) {
+                    break
+                }
+                cur.pos = cur.pos + 1usize
+            }
+            cur.emitted_any = true
+            return Option.[Span].Some(Span.{ start: sep_start, end: sep_start + 1usize })
+        }
     }
     loop {
         loop {
-            if (cur.pos >= n) or (p[cur.pos] != '/') {
+            if (cur.pos >= n) or (!is_path_sep(p[cur.pos])) {
                 break
             }
             cur.pos = cur.pos + 1usize
@@ -343,7 +564,7 @@ fn next_component(p: Str, inout cur: CompCursor) -> Option[Span] {
         }
         let seg_start = cur.pos
         loop {
-            if (cur.pos >= n) or (p[cur.pos] == '/') {
+            if (cur.pos >= n) or is_path_sep(p[cur.pos]) {
                 break
             }
             cur.pos = cur.pos + 1usize
@@ -358,7 +579,7 @@ fn next_component(p: Str, inout cur: CompCursor) -> Option[Span] {
 }
 
 fn count_components(p: Str) -> usize {
-    var cur = CompCursor.{ pos: 0usize, emitted_any: false }
+    var cur = new_comp_cursor()
     var count: usize = 0usize
     loop {
         match next_component(p, inout cur) {
@@ -372,10 +593,10 @@ fn count_components(p: Str) -> usize {
     }
 }
 
-// Visits each normalized component of p without allocating.
-pub fn components_each(p: Str, move f: fn mut(Str) needs ..) needs .. {
+// Visits each normalized component of p without allocating, handling both '/' and '\\' and volume prefixes.
+pub fn each_component(p: Str, move f: fn mut(Str) needs ..) needs .. {
     var cb = move f
-    var cur = CompCursor.{ pos: 0usize, emitted_any: false }
+    var cur = new_comp_cursor()
     loop {
         match next_component(p, inout cur) {
             .Some(sp) => cb(Slice.sub(p, sp.start, sp.end)),
@@ -386,19 +607,29 @@ pub fn components_each(p: Str, move f: fn mut(Str) needs ..) needs .. {
     }
 }
 
-// Splits p into owned component strings matching components_each order.
-pub fn split_components(p: Str) -> Vec[String] needs Alloc {
+// Visits each normalized component of p without allocating.
+pub fn components_each(p: Str, move f: fn mut(Str) needs ..) needs .. {
+    each_component(p, move f)
+}
+
+// Splits p into owned component strings in each_component order.
+pub fn components(p: Str) -> Vec[String] needs Alloc {
     var out = Vec.[String].new()
-    components_each(p, |seg| {
+    each_component(p, |seg| {
         Vec.push(inout out, String.from_str(seg))
     })
     move out
 }
 
+// Splits p into owned component strings matching components_each order.
+pub fn split_components(p: Str) -> Vec[String] needs Alloc {
+    components(p)
+}
+
 // Returns the suffix of p after removing component prefix base, or None when base is not a prefix.
 pub fn strip_prefix(p: Str, base: Str) -> Option[Str] {
-    var p_cur = CompCursor.{ pos: 0usize, emitted_any: false }
-    var b_cur = CompCursor.{ pos: 0usize, emitted_any: false }
+    var p_cur = new_comp_cursor()
+    var b_cur = new_comp_cursor()
     var matched_any = false
     loop {
         match next_component(base, inout b_cur) {
@@ -421,7 +652,7 @@ pub fn strip_prefix(p: Str, base: Str) -> Option[Str] {
                         return Option.[Str].None
                     }
                     .Some(p_sp) => {
-                        if Slice.sub(p, p_sp.start, p_sp.end) != Slice.sub(base, b_sp.start, b_sp.end) {
+                        if !component_eq(Slice.sub(p, p_sp.start, p_sp.end), Slice.sub(base, b_sp.start, b_sp.end)) {
                             return Option.[Str].None
                         }
                         matched_any = true
@@ -450,12 +681,12 @@ pub fn ends_with_path(p: Str, suffix: Str) -> bool {
     if s_count > p_count {
         return false
     }
-    var p_cur = CompCursor.{ pos: 0usize, emitted_any: false }
+    var p_cur = new_comp_cursor()
     let skip = p_count - s_count
     for _ in 0usize..skip {
         let _ = next_component(p, inout p_cur)
     }
-    var s_cur = CompCursor.{ pos: 0usize, emitted_any: false }
+    var s_cur = new_comp_cursor()
     for _ in 0usize..s_count {
         let p_opt = next_component(p, inout p_cur)
         let s_opt = next_component(suffix, inout s_cur)
@@ -468,7 +699,7 @@ pub fn ends_with_path(p: Str, suffix: Str) -> bool {
                     return false
                 }
                 .Some(s_sp) => {
-                    if Slice.sub(p, p_sp.start, p_sp.end) != Slice.sub(suffix, s_sp.start, s_sp.end) {
+                    if !component_eq(Slice.sub(p, p_sp.start, p_sp.end), Slice.sub(suffix, s_sp.start, s_sp.end)) {
                         return false
                     }
                 }
@@ -476,6 +707,75 @@ pub fn ends_with_path(p: Str, suffix: Str) -> bool {
         }
     }
     true
+}
+
+fn normalize_body_for_rel(p: Str, abs: bool) -> String needs Alloc {
+    let n = Slice.len(p)
+    if n == 0usize {
+        if abs {
+            return String.from_str("/")
+        }
+        return String.from_str(".")
+    }
+    var stack = Vec.[Span].new()
+    var i: usize = 0usize
+    loop {
+        loop {
+            if (i >= n) or (!is_path_sep(p[i])) {
+                break
+            }
+            i = i + 1usize
+        }
+        if i >= n {
+            break
+        }
+        let seg_start = i
+        loop {
+            if (i >= n) or is_path_sep(p[i]) {
+                break
+            }
+            i = i + 1usize
+        }
+        let seg = Slice.sub(p, seg_start, i)
+        if seg == "." {
+            continue
+        }
+        if seg == ".." {
+            let slen = Vec.len(stack)
+            if slen > 0usize {
+                let top = stack[slen - 1usize]
+                let top_str = Slice.sub(p, top.start, top.end)
+                if top_str != ".." {
+                    let _ = Vec.pop(inout stack)
+                    continue
+                }
+            }
+            if !abs {
+                Vec.push(inout stack, Span.{ start: seg_start, end: i })
+            }
+        } else {
+            Vec.push(inout stack, Span.{ start: seg_start, end: i })
+        }
+    }
+    let count = Vec.len(stack)
+    if count == 0usize {
+        if abs {
+            return String.from_str("/")
+        }
+        return String.from_str(".")
+    }
+    var out = String.with_capacity(n + 1usize)
+    if abs {
+        String.push_str(inout out, "/")
+    }
+    for k in 0usize..count {
+        if k > 0usize {
+            String.push_str(inout out, "/")
+        }
+        let sp = stack[k]
+        String.push_str(inout out, Slice.sub(p, sp.start, sp.end))
+    }
+    move out
 }
 
 fn collect_norm_segments(norm: Str) -> Vec[Span] needs Alloc {
@@ -506,13 +806,26 @@ fn collect_norm_segments(norm: Str) -> Vec[Span] needs Alloc {
     move segs
 }
 
-// Computes a lexical relative path from base to p, or None when rootedness differs or base escapes.
+// Computes a lexical relative path from base to p, or None when rootedness or volume prefixes differ or base escapes.
 pub fn relative_to(p: Str, base: Str) -> Option[String] needs Alloc {
-    if is_absolute(p) != is_absolute(base) {
+    let vp = volume_prefix(p)
+    let vb = volume_prefix(base)
+    if !volume_prefix_eq(vp, vb) {
         return Option.[String].None
     }
-    let np = normalize(p)
-    let nb = normalize(base)
+    let abs = is_absolute(p)
+    if abs != is_absolute(base) {
+        return Option.[String].None
+    }
+    let p_body = Slice.sub(p, Slice.len(vp), Slice.len(p))
+    let b_body = Slice.sub(base, Slice.len(vb), Slice.len(base))
+    let p_rooted = abs or ((Slice.len(p_body) > 0usize) and is_path_sep(p_body[0usize]))
+    let b_rooted = abs or ((Slice.len(b_body) > 0usize) and is_path_sep(b_body[0usize]))
+    if p_rooted != b_rooted {
+        return Option.[String].None
+    }
+    let np = normalize_body_for_rel(p_body, p_rooted)
+    let nb = normalize_body_for_rel(b_body, b_rooted)
     let np_s = String.as_str(np)
     let nb_s = String.as_str(nb)
     let p_segs = collect_norm_segments(np_s)
@@ -560,6 +873,61 @@ pub fn relative_to(p: Str, base: Str) -> Option[String] needs Alloc {
         wrote_any = true
     }
     Option.[String].Some(move out)
+}
+
+// Returns the target platform PATH list separator byte (';' on Windows, ':' on Unix and WASI).
+pub fn path_list_separator() -> u8 {
+    if target.os == .Windows { ';' } else { ':' }
+}
+
+// Splits a path list using an explicit separator byte.
+pub fn split_paths_sep(list: Str, sep: u8) -> Vec[String] needs Alloc {
+    var out = Vec.[String].new()
+    let n = Slice.len(list)
+    if n == 0usize {
+        return move out
+    }
+    var start: usize = 0usize
+    for i in 0usize..n {
+        if list[i] == sep {
+            Vec.push(inout out, String.from_str(Slice.sub(list, start, i)))
+            start = i + 1usize
+        }
+    }
+    Vec.push(inout out, String.from_str(Slice.sub(list, start, n)))
+    move out
+}
+
+// Joins path slices using an explicit separator byte.
+pub fn join_paths_sep(paths: view [Str], sep: u8) -> String needs Alloc {
+    let count = Slice.len(paths)
+    if count == 0usize {
+        return String.new()
+    }
+    var total_cap: usize = count - 1usize
+    for i in 0usize..count {
+        total_cap = total_cap + Slice.len(paths[i])
+    }
+    var sep_buf: [u8; 1] = [sep]
+    let sep_s = Slice.as_view(sep_buf)
+    var out = String.with_capacity(total_cap)
+    for i in 0usize..count {
+        if i > 0usize {
+            String.push_str(inout out, sep_s)
+        }
+        String.push_str(inout out, paths[i])
+    }
+    move out
+}
+
+// Splits a platform PATH-style list using ';' on Windows and ':' on Unix.
+pub fn split_paths(list: Str) -> Vec[String] needs Alloc {
+    split_paths_sep(list, path_list_separator())
+}
+
+// Joins path entries using ';' on Windows and ':' on Unix.
+pub fn join_paths(paths: view [Str]) -> String needs Alloc {
+    join_paths_sep(paths, path_list_separator())
 }
 
 test "path join normalize and absolute checks" {
@@ -805,6 +1173,207 @@ test "path is_relative join_many with_file_name components strip_prefix starts_w
     }
 }
 
+test "path windows drives UNC ancestors components and path list helpers" {
+    assert(has_windows_drive("C:\\Users\\alice"))
+    assert(has_windows_drive("d:/work"))
+    assert(has_windows_drive("Z:"))
+    assert(!has_windows_drive("1:\\bad"))
+    assert(!has_windows_drive("/usr/bin"))
+    assert(!has_windows_drive(""))
+
+    assert(volume_prefix("C:\\Users\\alice") == "C:")
+    assert(volume_prefix("c:/work") == "c:")
+    assert(volume_prefix("C:rel") == "C:")
+    assert(volume_prefix("\\\\server\\share\\dir\\file.txt") == "\\\\server\\share")
+    assert(volume_prefix("\\\\server\\share") == "\\\\server\\share")
+    assert(volume_prefix("\\\\server") == "")
+    assert(volume_prefix("\\\\server\\") == "")
+    assert(volume_prefix("/usr/bin") == "")
+    assert(volume_prefix("///") == "")
+
+    assert(is_absolute("C:\\Users"))
+    assert(is_absolute("C:/Users"))
+    assert(is_absolute("\\\\server\\share\\dir"))
+    assert(is_absolute("\\\\server\\share"))
+    assert(is_relative("C:rel\\sub"))
+    assert(is_relative("rel\\sub"))
+
+    // each_component and components with Windows drive, UNC, and mixed separators.
+    var win_count: usize = 0usize
+    each_component("C:\\Users//alice\\docs\\", |_| {
+        win_count = win_count + 1usize
+    })
+    assert(win_count == 5usize)
+    let wcomps = components("C:\\Users//alice\\docs\\")
+    assert(Vec.len(wcomps) == 5usize)
+    assert(String.as_str(wcomps[0usize]) == "C:")
+    assert(String.as_str(wcomps[1usize]) == "\\")
+    assert(String.as_str(wcomps[2usize]) == "Users")
+    assert(String.as_str(wcomps[3usize]) == "alice")
+    assert(String.as_str(wcomps[4usize]) == "docs")
+
+    let unc_comps = components("\\\\srv\\share\\dir\\file.txt")
+    assert(Vec.len(unc_comps) == 3usize)
+    assert(String.as_str(unc_comps[0usize]) == "\\\\srv\\share")
+    assert(String.as_str(unc_comps[1usize]) == "dir")
+    assert(String.as_str(unc_comps[2usize]) == "file.txt")
+
+    // Ancestors on POSIX, Windows drive, UNC, relative, and empty paths.
+    let a_posix = ancestors("/a/b/c")
+    assert(Vec.len(a_posix) == 4usize)
+    assert(String.as_str(a_posix[0usize]) == "/a/b/c")
+    assert(String.as_str(a_posix[1usize]) == "/a/b")
+    assert(String.as_str(a_posix[2usize]) == "/a")
+    assert(String.as_str(a_posix[3usize]) == "/")
+
+    let a_win = ancestors("C:\\a\\b")
+    assert(Vec.len(a_win) == 3usize)
+    assert(String.as_str(a_win[0usize]) == "C:\\a\\b")
+    assert(String.as_str(a_win[1usize]) == "C:\\a")
+    assert(String.as_str(a_win[2usize]) == "C:\\")
+
+    let a_unc = ancestors("\\\\srv\\sh\\dir")
+    assert(Vec.len(a_unc) == 2usize)
+    assert(String.as_str(a_unc[0usize]) == "\\\\srv\\sh\\dir")
+    assert(String.as_str(a_unc[1usize]) == "\\\\srv\\sh")
+
+    let a_empty = ancestors("")
+    assert(Vec.len(a_empty) == 0usize)
+
+    // Component-aware prefix/suffix/relative_to across drives and UNC.
+    assert(starts_with_path("/foo/bar", "/foo"))
+    assert(!starts_with_path("/foo/bar", "/fo"))
+    assert(starts_with_path("C:\\a\\b\\c", "c:/a/b"))
+    assert(!starts_with_path("C:\\a\\bc", "C:\\a\\b"))
+    assert(ends_with_path("C:\\a\\b\\c.txt", "b/c.txt"))
+    match strip_prefix("C:\\a\\b\\c", "C:/a") {
+        .Some(v) => assert(v == "b\\c"),
+        .None => assert(false),
+    }
+    match strip_prefix("\\\\srv\\sh\\a\\b", "\\\\srv\\sh") {
+        .Some(v) => assert(v == "a\\b"),
+        .None => assert(false),
+    }
+    match relative_to("C:\\a\\b\\c", "c:\\a\\d") {
+        .Some(v) => assert(String.as_str(v) == "../b/c"),
+        .None => assert(false),
+    }
+    match relative_to("C:\\a\\b", "D:\\a\\b") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match relative_to("C:\\a\\b", "C:a\\b") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match relative_to("\\\\srv\\sh\\x\\y", "\\\\srv\\sh\\x") {
+        .Some(v) => assert(String.as_str(v) == "y"),
+        .None => assert(false),
+    }
+    match relative_to("\\a", "a") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match relative_to("\\..\\a", "\\b") {
+        .Some(v) => assert(String.as_str(v) == "../a"),
+        .None => assert(false),
+    }
+
+    // Windows drive, drive-relative, and UNC normalize, join, file_name, stem, extension, with_file_name, with_extension.
+    let wn1 = normalize("C:/a/../b")
+    assert(String.as_str(wn1) == "C:/b")
+    let wn2 = normalize("C:/../../a")
+    assert(String.as_str(wn2) == "C:/a")
+    let wn3 = normalize("C:\\a\\..\\b")
+    assert(String.as_str(wn3) == "C:/b")
+    let wn4 = normalize("C:a/../b")
+    assert(String.as_str(wn4) == "C:b")
+    let wn5 = normalize("\\\\srv\\share\\a\\..\\b")
+    assert(String.as_str(wn5) == "\\\\srv\\share/b")
+
+    let wj1 = join("C:\\", "b")
+    assert(String.as_str(wj1) == "C:\\b")
+    let wj2 = join("C:", "b")
+    assert(String.as_str(wj2) == "C:b")
+    let wwf1 = with_file_name("C:\\a", "b")
+    assert(String.as_str(wwf1) == "C:\\b")
+    let wwf2 = with_file_name("C:a", "b")
+    assert(String.as_str(wwf2) == "C:b")
+
+    match file_name("C:\\a\\b.txt") {
+        .Some(v) => assert(v == "b.txt"),
+        .None => assert(false),
+    }
+    match file_stem("C:\\a\\b.txt") {
+        .Some(v) => assert(v == "b"),
+        .None => assert(false),
+    }
+    match extension("C:\\a\\b.txt") {
+        .Some(v) => assert(v == "txt"),
+        .None => assert(false),
+    }
+    let wwe1 = with_extension("C:\\a\\b.txt", "rs")
+    assert(String.as_str(wwe1) == "C:\\a\\b.rs")
+    match file_name("C:\\") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match file_name("C:") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match file_name("\\\\srv\\share") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match file_name("C:\\a\\..") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match file_name("C:\\dir.v1\\file") {
+        .Some(v) => assert(v == "file"),
+        .None => assert(false),
+    }
+    match file_stem("C:\\dir.v1\\file") {
+        .Some(v) => assert(v == "file"),
+        .None => assert(false),
+    }
+    match extension("C:\\dir.v1\\file") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    let wwe2 = with_extension("C:\\dir.v1\\file", "log")
+    assert(String.as_str(wwe2) == "C:\\dir.v1\\file.log")
+    let wwe3 = with_extension("C:\\", "txt")
+    assert(String.as_str(wwe3) == "C:\\")
+
+    // Explicit-separator and platform-separator PATH list split/join.
+    let unix_split = split_paths_sep("/usr/bin:/bin:/opt/bin", ':')
+    assert(Vec.len(unix_split) == 3usize)
+    assert(String.as_str(unix_split[0usize]) == "/usr/bin")
+    assert(String.as_str(unix_split[1usize]) == "/bin")
+    assert(String.as_str(unix_split[2usize]) == "/opt/bin")
+    let win_split = split_paths_sep("C:\\Windows;D:\\Tools", ';')
+    assert(Vec.len(win_split) == 2usize)
+    assert(String.as_str(win_split[0usize]) == "C:\\Windows")
+    assert(String.as_str(win_split[1usize]) == "D:\\Tools")
+    let empty_split = split_paths_sep("", ':')
+    assert(Vec.len(empty_split) == 0usize)
+
+    let jp_u: [Str; 2] = ["/usr/bin", "/bin"]
+    let joined_u = join_paths_sep(Slice.as_view(jp_u), ':')
+    assert(String.as_str(joined_u) == "/usr/bin:/bin")
+    let jp_w: [Str; 2] = ["C:\\Windows", "D:\\Tools"]
+    let joined_w = join_paths_sep(Slice.as_view(jp_w), ';')
+    assert(String.as_str(joined_w) == "C:\\Windows;D:\\Tools")
+
+    let plat_joined = join_paths(Slice.as_view(jp_u))
+    let plat_split = split_paths(String.as_str(plat_joined))
+    assert(Vec.len(plat_split) == 2usize)
+    assert(String.as_str(plat_split[0usize]) == "/usr/bin")
+    assert(String.as_str(plat_split[1usize]) == "/bin")
+}
+
 test "path operations pass strict TestingAllocator leak checks" {
     var ta = mem.TestingAllocator.with_capacity(131072usize, 2048usize)
     with Alloc = ta {
@@ -814,12 +1383,21 @@ test "path operations pass strict TestingAllocator leak checks" {
         let we = with_extension("/a/archive.tar.gz", "xz")
         let parts: [Str; 3] = ["/var", "log", "app.log"]
         let jm = join_many(Slice.as_view(parts))
-        let comps = split_components(String.as_str(jm))
+        let comps = components(String.as_str(jm))
+        let ancs = ancestors(String.as_str(jm))
+        let p_list = join_paths_sep(Slice.as_view(parts), ':')
+        let p_split = split_paths_sep(String.as_str(p_list), ':')
         assert(Vec.len(comps) == 4usize)
+        assert(Vec.len(ancs) == 4usize)
+        assert(Vec.len(p_split) == 3usize)
         assert(String.as_str(n) == "/a/c/d")
         assert(String.as_str(wf) == "/usr/local/share/doc")
         assert(String.as_str(we) == "/a/archive.tar.xz")
         match relative_to("/var/log/app.log", "/var/cache") {
+            .Some(r) => assert(String.as_str(r) == "../log/app.log"),
+            .None => assert(false),
+        }
+        match relative_to("C:\\var\\log\\app.log", "C:\\var\\cache") {
             .Some(r) => assert(String.as_str(r) == "../log/app.log"),
             .None => assert(false),
         }
