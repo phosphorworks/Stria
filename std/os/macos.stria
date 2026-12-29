@@ -728,6 +728,9 @@ fn darwin_sched_yield() -> i32 needs Ffi
 @extern("C", symbol = "pthread_threadid_np")
 fn darwin_pthread_threadid_np(thread: CPtr[()], inout tid: u64) -> i32 needs Ffi
 
+@extern("C", symbol = "pthread_setname_np")
+fn darwin_pthread_setname_np(name: CStr) -> i32 needs Ffi
+
 @extern("C", symbol = "__ulock_wait")
 fn darwin_ulock_wait(operation: u32, addr: CPtr[mut ()], value: u64, timeout_us: u32) -> i32 needs Ffi
 
@@ -3121,6 +3124,52 @@ pub fn current_tid() -> u64 {
         return 0u64
     }
     tid
+}
+
+@flat
+struct DarwinThreadNameBuf {
+    bytes: [u8; 64],
+}
+
+// Sets the calling macOS thread name via pthread_setname_np, truncating cleanly at UTF-8 boundaries.
+pub fn set_thread_name(name: Str) -> i32 {
+    var buf = DarwinThreadNameBuf.{ ..zeroed }
+    let n = Slice.len(name)
+    var eff_n: usize = 0usize
+    loop {
+        if (eff_n >= n) or (name[eff_n] == 0u8) {
+            break
+        }
+        eff_n = eff_n + 1usize
+    }
+    var limit = if eff_n < 63usize { eff_n } else { 63usize }
+    if limit < eff_n {
+        loop {
+            if (limit == 0usize) or ((name[limit] & 0xC0u8) != 0x80u8) {
+                break
+            }
+            limit = limit - 1usize
+        }
+    }
+    for i in 0usize..limit {
+        buf.bytes[i] = name[i]
+    }
+    let cname = CPtr.as_cstr(CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(buf.bytes)))))
+    let rc = trust("pthread_setname_np reads a NUL-terminated 64-byte stack buffer") {
+        darwin_pthread_setname_np(cname)
+    }
+    if rc < 0 {
+        return -read_darwin_errno()
+    }
+    if rc > 0 {
+        return -rc
+    }
+    0
+}
+
+// Returns empty on macOS until a C runtime shim exposes pthread_getname_np for pthread_t.
+pub fn get_thread_name() -> String needs Alloc {
+    String.new()
 }
 
 // Returns the 4-byte aligned address of an Atomic[u32] place for Darwin __ulock calls.

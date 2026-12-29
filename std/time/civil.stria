@@ -1233,6 +1233,74 @@ impl traits.Debug for TzifError {
     }
 }
 
+// Result of mapping a civil wall-clock DateTime into UTC Unix seconds for a timezone.
+@flat
+pub enum LocalResolution {
+    Unique(i64),
+    Ambiguous(i64, i64),
+    NonExistent(i64, i64),
+}
+
+impl traits.Eq for LocalResolution {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Unique(va) => match b { .Unique(vb) => va == vb, _ => false },
+            .Ambiguous(ea, la) => match b { .Ambiguous(eb, lb) => (ea == eb) and (la == lb), _ => false },
+            .NonExistent(ea, la) => match b { .NonExistent(eb, lb) => (ea == eb) and (la == lb), _ => false },
+        }
+    }
+}
+
+@flat
+struct CandOffsets {
+    vals: [i32; 16],
+    len: usize,
+}
+
+@flat
+struct CandInstants {
+    vals: [i64; 16],
+    len: usize,
+}
+
+fn push_unique_offset(inout c: CandOffsets, off: i32) {
+    for i in 0usize..c.len {
+        if c.vals[i] == off {
+            return
+        }
+    }
+    if c.len < 16usize {
+        c.vals[c.len] = off
+        c.len = c.len + 1usize
+    }
+}
+
+fn insert_sorted_instant(inout c: CandInstants, v: i64) {
+    for i in 0usize..c.len {
+        if c.vals[i] == v {
+            return
+        }
+    }
+    if c.len >= 16usize {
+        return
+    }
+    var pos = c.len
+    c.vals[pos] = v
+    c.len = c.len + 1usize
+    loop {
+        if pos == 0usize {
+            break
+        }
+        if c.vals[pos - 1usize] <= c.vals[pos] {
+            break
+        }
+        let tmp = c.vals[pos - 1usize]
+        c.vals[pos - 1usize] = c.vals[pos]
+        c.vals[pos] = tmp
+        pos = pos - 1usize
+    }
+}
+
 // Resolved local time zone offset, DST flag, and short designation.
 @flat
 pub struct TzOffset {
@@ -1569,7 +1637,7 @@ fn parse_posix_tz_string(s: Str, tzif_version: u8) -> PosixTzSpec fails TzifErro
     // POSIX TZ offsets are inverted relative to UTC east offsets.
     let std_raw = posix_parse_hms(s, inout pos, 24u32, true)?
     let std_utoff = -std_raw
-    if (std_utoff < -86399) or (std_utoff > 86399) {
+    if (std_utoff < -89999) or (std_utoff > 89999) {
         fail TzifError.InvalidPosixTz
     }
 
@@ -1589,7 +1657,7 @@ fn parse_posix_tz_string(s: Str, tzif_version: u8) -> PosixTzSpec fails TzifErro
         let dst_raw = posix_parse_hms(s, inout pos, 24u32, true)?
         dst_utoff = -dst_raw
     }
-    if (dst_utoff < -86399) or (dst_utoff > 86399) {
+    if (dst_utoff < -89999) or (dst_utoff > 89999) {
         fail TzifError.InvalidPosixTz
     }
     if (pos >= n) or (s[pos] != ',') {
@@ -1806,7 +1874,7 @@ fn parse_tzif_data_block(
         let dst_b = bytes[pos + 4usize]
         let desig = bytes[pos + 5usize]
         pos = pos + 6usize
-        if (utoff < -86399) or (utoff > 86399) {
+        if (utoff < -89999) or (utoff > 89999) {
             fail TzifError.InvalidData
         }
         if (dst_b > 1u8) or (u32.from(desig) >= hdr.charcnt) {
@@ -1922,6 +1990,11 @@ impl TzifZone {
     pub fn to_local(in self: Self, unix_sec: i64) -> DateTime {
         to_local(in self, unix_sec)
     }
+
+    // Resolves a civil wall-clock DateTime in this timezone into UTC Unix seconds.
+    pub fn resolve_local(in self: Self, dt: DateTime) -> LocalResolution {
+        resolve_local(in self, dt)
+    }
 }
 
 // Resolves the local UTC offset, DST flag, and designation of zone at unix_sec.
@@ -1973,6 +2046,128 @@ pub fn to_local(in zone: TzifZone, unix_sec: i64) -> DateTime {
     datetime_from_local_secs(local_secs, 0u32, off.offset_secs)
 }
 
+// Resolves civil wall-clock date and time in zone into unique, ambiguous, or gap UTC bounds.
+pub fn resolve_local(in zone: TzifZone, dt: DateTime) -> LocalResolution {
+    let wall_secs = (Date.to_unix_days(dt.date) * SECONDS_PER_DAY) + i64.from(Time.seconds_since_midnight(dt.time))
+    let window: i64 = 90000i64
+    let u_min = match checked_sub_i64(wall_secs, window) {
+        .Some(v) => v,
+        .None => I64_MIN_VAL,
+    }
+    let u_max = match checked_add_i64(wall_secs, window) {
+        .Some(v) => v,
+        .None => I64_MAX_VAL,
+    }
+
+    var cands = CandOffsets.{ ..zeroed }
+    push_unique_offset(inout cands, offset_at(in zone, u_min).offset_secs)
+    let u_half_lo = match checked_sub_i64(wall_secs, 43200i64) {
+        .Some(v) => v,
+        .None => I64_MIN_VAL,
+    }
+    let u_half_hi = match checked_add_i64(wall_secs, 43200i64) {
+        .Some(v) => v,
+        .None => I64_MAX_VAL,
+    }
+    push_unique_offset(inout cands, offset_at(in zone, u_half_lo).offset_secs)
+    push_unique_offset(inout cands, offset_at(in zone, wall_secs).offset_secs)
+    push_unique_offset(inout cands, offset_at(in zone, u_half_hi).offset_secs)
+    push_unique_offset(inout cands, offset_at(in zone, u_max).offset_secs)
+    if zone.posix_tz.valid {
+        push_unique_offset(inout cands, zone.posix_tz.std_offset)
+        if zone.posix_tz.has_dst {
+            push_unique_offset(inout cands, zone.posix_tz.dst_offset)
+        }
+    }
+
+    let tlen = Vec.len(zone.transitions)
+    if tlen > 0usize {
+        var lo: usize = 0usize
+        var hi = tlen
+        loop {
+            if lo >= hi {
+                break
+            }
+            let mid = lo + ((hi - lo) / 2usize)
+            if zone.transitions[mid] < u_min {
+                lo = mid + 1usize
+            } else {
+                hi = mid
+            }
+        }
+        var idx = lo
+        loop {
+            if (idx >= tlen) or (cands.len >= 16usize) {
+                break
+            }
+            let tr = zone.transitions[idx]
+            if tr > u_max {
+                break
+            }
+            if tr > I64_MIN_VAL {
+                push_unique_offset(inout cands, offset_at(in zone, tr - 1i64).offset_secs)
+            }
+            push_unique_offset(inout cands, offset_at(in zone, tr).offset_secs)
+            idx = idx + 1usize
+        }
+    }
+
+    var matches = CandInstants.{ ..zeroed }
+    for i in 0usize..cands.len {
+        let off = cands.vals[i]
+        match checked_sub_i64(wall_secs, i64.from(off)) {
+            .Some(u) => {
+                if offset_at(in zone, u).offset_secs == off {
+                    insert_sorted_instant(inout matches, u)
+                }
+            }
+            .None => {},
+        }
+    }
+
+    if matches.len == 1usize {
+        return LocalResolution.Unique(matches.vals[0usize])
+    }
+    if matches.len >= 2usize {
+        return LocalResolution.Ambiguous(matches.vals[0usize], matches.vals[matches.len - 1usize])
+    }
+
+    // Binary search for the spring-forward transition instant crossing wall_secs.
+    var lo = u_min
+    var hi = u_max
+    loop {
+        if lo >= hi {
+            break
+        }
+        let mid = lo + ((hi - lo) / 2i64)
+        let mid_off = i64.from(offset_at(in zone, mid).offset_secs)
+        let loc_mid = match checked_add_i64(mid, mid_off) {
+            .Some(v) => v,
+            .None => if mid_off >= 0i64 { I64_MAX_VAL } else { I64_MIN_VAL },
+        }
+        if loc_mid > wall_secs {
+            hi = mid
+        } else {
+            lo = mid + 1i64
+        }
+    }
+    let prev_u = if lo > I64_MIN_VAL { lo - 1i64 } else { I64_MIN_VAL }
+    let off_before = i64.from(offset_at(in zone, prev_u).offset_secs)
+    let off_after = i64.from(offset_at(in zone, lo).offset_secs)
+    let a = match checked_sub_i64(wall_secs, off_after) {
+        .Some(v) => v,
+        .None => if off_after >= 0i64 { I64_MIN_VAL } else { I64_MAX_VAL },
+    }
+    let b = match checked_sub_i64(wall_secs, off_before) {
+        .Some(v) => v,
+        .None => if off_before >= 0i64 { I64_MIN_VAL } else { I64_MAX_VAL },
+    }
+    if a <= b {
+        return LocalResolution.NonExistent(a, b)
+    }
+    LocalResolution.NonExistent(b, a)
+}
+
 // ---- strftime and strptime ----
 
 fn month_short_name(month: u8) -> Str {
@@ -2014,7 +2209,22 @@ fn push_three_digits(inout out: String, v: u16) needs Alloc {
     String.push_str(inout out, Slice.as_view(buf))
 }
 
-fn push_z_offset(inout out: String, offset_secs: i32) needs Alloc {
+fn push_nine_digits(inout out: String, nanos: u32) needs Alloc {
+    var buf: [u8; 9] = ['0', '0', '0', '0', '0', '0', '0', '0', '0']
+    var v = nanos
+    var i: usize = 9usize
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        buf[i] = '0' + u8.trunc(v % 10u32)
+        v = v / 10u32
+    }
+    String.push_str(inout out, Slice.as_view(buf))
+}
+
+fn push_z_offset(inout out: String, offset_secs: i32, with_colon: bool) needs Alloc {
     let abs_off = if offset_secs < 0 {
         push_byte(inout out, '-')
         0u32 -% u32.trunc(offset_secs)
@@ -2025,7 +2235,35 @@ fn push_z_offset(inout out: String, offset_secs: i32) needs Alloc {
     let off_h = u8.trunc(abs_off / 3600u32)
     let off_m = u8.trunc((abs_off % 3600u32) / 60u32)
     push_two_digits(inout out, off_h)
+    if with_colon {
+        push_byte(inout out, ':')
+    }
     push_two_digits(inout out, off_m)
+}
+
+fn push_two_digit_century(inout out: String, year: i32) needs Alloc {
+    let cent = i32.trunc(div_euclid_i64(i64.from(year), 100i64))
+    let mag = if cent < 0 {
+        push_byte(inout out, '-')
+        0u32 -% u32.trunc(cent)
+    } else {
+        u32.from(cent)
+    }
+    if mag < 100u32 {
+        push_two_digits(inout out, u8.trunc(mag))
+    } else {
+        let s = String.fmt("{}", u64.from(mag))
+        String.push_str(inout out, String.as_str(s))
+    }
+}
+
+fn hour_to_12(hour: u8) -> u8 {
+    let h = hour % 12u8
+    if h == 0u8 { 12u8 } else { h }
+}
+
+fn is_strptime_ws(b: u8) -> bool {
+    (b == ' ') or (b == '\t') or (b == '\n') or (b == '\r') or (b == 0x0Bu8) or (b == 0x0Cu8)
 }
 
 // Formats dt using standard strftime specifiers including date, time, ISO week, weekday, month, and offset.
@@ -2045,20 +2283,45 @@ pub fn format_strftime(dt: DateTime, fmt: Str) -> String needs Alloc {
         }
         let spec = fmt[i + 1usize]
         i = i + 2usize
-        if spec == '%' {
+        if (spec == ':') and (i < n) and (fmt[i] == 'z') {
+            i = i + 1usize
+            push_z_offset(inout out, dt.offset_secs, true)
+        } else if spec == '%' {
             push_byte(inout out, '%')
         } else if spec == 'Y' {
             push_four_digit_year(inout out, dt.date.year)
+        } else if spec == 'y' {
+            let y2 = u8.trunc(rem_euclid_i64(i64.from(dt.date.year), 100i64))
+            push_two_digits(inout out, y2)
+        } else if spec == 'C' {
+            push_two_digit_century(inout out, dt.date.year)
         } else if spec == 'm' {
             push_two_digits(inout out, dt.date.month)
         } else if spec == 'd' {
             push_two_digits(inout out, dt.date.day)
+        } else if spec == 'e' {
+            if dt.date.day < 10u8 {
+                push_byte(inout out, ' ')
+                push_byte(inout out, '0' + dt.date.day)
+            } else {
+                push_two_digits(inout out, dt.date.day)
+            }
         } else if spec == 'H' {
             push_two_digits(inout out, dt.time.hour)
+        } else if spec == 'I' {
+            push_two_digits(inout out, hour_to_12(dt.time.hour))
+        } else if spec == 'p' {
+            if dt.time.hour < 12u8 {
+                String.push_str(inout out, "AM")
+            } else {
+                String.push_str(inout out, "PM")
+            }
         } else if spec == 'M' {
             push_two_digits(inout out, dt.time.minute)
         } else if spec == 'S' {
             push_two_digits(inout out, dt.time.second)
+        } else if spec == 'f' {
+            push_nine_digits(inout out, dt.time.nanosecond)
         } else if spec == 'j' {
             push_three_digits(inout out, Date.day_of_year(dt.date))
         } else if spec == 'u' {
@@ -2075,7 +2338,7 @@ pub fn format_strftime(dt: DateTime, fmt: Str) -> String needs Alloc {
             String.push_str(inout out, Weekday.short_name(Date.weekday(dt.date)))
         } else if spec == 'A' {
             String.push_str(inout out, Weekday.name(Date.weekday(dt.date)))
-        } else if spec == 'b' {
+        } else if (spec == 'b') or (spec == 'h') {
             String.push_str(inout out, month_short_name(dt.date.month))
         } else if spec == 'B' {
             String.push_str(inout out, month_full_name(dt.date.month))
@@ -2085,14 +2348,44 @@ pub fn format_strftime(dt: DateTime, fmt: Str) -> String needs Alloc {
             push_two_digits(inout out, dt.date.month)
             push_byte(inout out, '-')
             push_two_digits(inout out, dt.date.day)
+        } else if spec == 'D' {
+            push_two_digits(inout out, dt.date.month)
+            push_byte(inout out, '/')
+            push_two_digits(inout out, dt.date.day)
+            push_byte(inout out, '/')
+            let y2 = u8.trunc(rem_euclid_i64(i64.from(dt.date.year), 100i64))
+            push_two_digits(inout out, y2)
         } else if spec == 'T' {
             push_two_digits(inout out, dt.time.hour)
             push_byte(inout out, ':')
             push_two_digits(inout out, dt.time.minute)
             push_byte(inout out, ':')
             push_two_digits(inout out, dt.time.second)
+        } else if spec == 'R' {
+            push_two_digits(inout out, dt.time.hour)
+            push_byte(inout out, ':')
+            push_two_digits(inout out, dt.time.minute)
+        } else if spec == 'r' {
+            push_two_digits(inout out, hour_to_12(dt.time.hour))
+            push_byte(inout out, ':')
+            push_two_digits(inout out, dt.time.minute)
+            push_byte(inout out, ':')
+            push_two_digits(inout out, dt.time.second)
+            push_byte(inout out, ' ')
+            if dt.time.hour < 12u8 {
+                String.push_str(inout out, "AM")
+            } else {
+                String.push_str(inout out, "PM")
+            }
+        } else if spec == 'n' {
+            push_byte(inout out, '\n')
+        } else if spec == 't' {
+            push_byte(inout out, '\t')
+        } else if spec == 's' {
+            let unix_s = String.fmt("{}", DateTime.to_unix_secs(dt))
+            String.push_str(inout out, String.as_str(unix_s))
         } else if spec == 'z' {
-            push_z_offset(inout out, dt.offset_secs)
+            push_z_offset(inout out, dt.offset_secs, false)
         } else {
             push_byte(inout out, '%')
             push_byte(inout out, spec)
@@ -2213,6 +2506,157 @@ fn strptime_set_u16(inout has: bool, inout slot: u16, val: u16) -> bool {
     true
 }
 
+fn strptime_set_u32(inout has: bool, inout slot: u32, val: u32) -> bool {
+    if has and (slot != val) {
+        return false
+    }
+    slot = val
+    has = true
+    true
+}
+
+fn strptime_set_i64(inout has: bool, inout slot: i64, val: i64) -> bool {
+    if has and (slot != val) {
+        return false
+    }
+    slot = val
+    has = true
+    true
+}
+
+fn strptime_set_bool(inout has: bool, inout slot: bool, val: bool) -> bool {
+    if has and (slot != val) {
+        return false
+    }
+    slot = val
+    has = true
+    true
+}
+
+fn strptime_signed_i64(s: Str, inout pos: usize) -> Option[i64] {
+    let n = Slice.len(s)
+    if pos >= n {
+        return Option.[i64].None
+    }
+    var neg = false
+    if s[pos] == '-' {
+        neg = true
+        pos = pos + 1usize
+    } else if s[pos] == '+' {
+        pos = pos + 1usize
+    }
+    var digits: usize = 0usize
+    var mag: u64 = 0u64
+    let max_mag: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    loop {
+        if pos >= n {
+            break
+        }
+        let ch = s[pos]
+        if (ch < '0') or (ch > '9') {
+            break
+        }
+        let d = u64.from(ch - '0')
+        if mag > ((max_mag - d) / 10u64) {
+            return Option.[i64].None
+        }
+        mag = (mag * 10u64) + d
+        pos = pos + 1usize
+        digits = digits + 1usize
+    }
+    if digits == 0usize {
+        return Option.[i64].None
+    }
+    if !neg {
+        return Option.[i64].Some(i64.trunc(mag))
+    }
+    if mag == 9223372036854775808u64 {
+        return Option.[i64].Some(I64_MIN_VAL)
+    }
+    Option.[i64].Some(-i64.trunc(mag))
+}
+
+fn strptime_offset(s: Str, inout pos: usize, require_colon: bool) -> Option[i32] {
+    let slen = Slice.len(s)
+    if pos >= slen {
+        return Option.[i32].None
+    }
+    let zc = s[pos]
+    if (zc == 'Z') or (zc == 'z') {
+        pos = pos + 1usize
+        return Option.[i32].Some(0)
+    }
+    if (zc != '+') and (zc != '-') {
+        return Option.[i32].None
+    }
+    pos = pos + 1usize
+    var oh: u32 = 0u32
+    match strptime_digits(s, inout pos, 2usize) {
+        .Some(v) => { oh = v }
+        .None => { return Option.[i32].None }
+    }
+    if require_colon {
+        if (pos >= slen) or (s[pos] != ':') {
+            return Option.[i32].None
+        }
+        pos = pos + 1usize
+    } else if (pos < slen) and (s[pos] == ':') {
+        pos = pos + 1usize
+    }
+    var om: u32 = 0u32
+    match strptime_digits(s, inout pos, 2usize) {
+        .Some(v) => { om = v }
+        .None => { return Option.[i32].None }
+    }
+    if (oh > 23u32) or (om > 59u32) {
+        return Option.[i32].None
+    }
+    let mag = i32.trunc((oh * 3600u32) + (om * 60u32))
+    Option.[i32].Some(if zc == '-' { -mag } else { mag })
+}
+
+fn strptime_frac_nanos(s: Str, inout pos: usize) -> Option[u32] {
+    let n = Slice.len(s)
+    var count: usize = 0usize
+    var val: u32 = 0u32
+    loop {
+        if (pos >= n) or (count >= 9usize) {
+            break
+        }
+        let ch = s[pos]
+        if (ch < '0') or (ch > '9') {
+            break
+        }
+        val = (val * 10u32) + u32.from(ch - '0')
+        pos = pos + 1usize
+        count = count + 1usize
+    }
+    if count == 0usize {
+        return Option.[u32].None
+    }
+    var rem = 9usize - count
+    loop {
+        if rem == 0usize {
+            break
+        }
+        val = val * 10u32
+        rem = rem - 1usize
+    }
+    Option.[u32].Some(val)
+}
+
+fn strptime_ampm(s: Str, inout pos: usize) -> Option[bool] {
+    if strptime_match_prefix_ci(s, pos, "AM") {
+        pos = pos + 2usize
+        return Option.[bool].Some(false)
+    }
+    if strptime_match_prefix_ci(s, pos, "PM") {
+        pos = pos + 2usize
+        return Option.[bool].Some(true)
+    }
+    Option.[bool].None
+}
+
 // Parses a civil DateTime from s according to strftime format specifiers.
 pub fn parse_strptime(s: Str, fmt: Str) -> Option[DateTime] {
     let slen = Slice.len(s)
@@ -2222,6 +2666,10 @@ pub fn parse_strptime(s: Str, fmt: Str) -> Option[DateTime] {
 
     var has_year = false
     var year: i32 = 1970
+    var has_year2 = false
+    var year2: u8 = 0u8
+    var has_century = false
+    var century: i32 = 19
     var has_month = false
     var month: u8 = 1u8
     var has_day = false
@@ -2236,12 +2684,20 @@ pub fn parse_strptime(s: Str, fmt: Str) -> Option[DateTime] {
     var weekday_iso: u8 = 1u8
     var has_hour = false
     var hour: u8 = 0u8
+    var has_hour12 = false
+    var hour12: u8 = 12u8
+    var has_ampm = false
+    var is_pm = false
     var has_minute = false
     var minute: u8 = 0u8
     var has_second = false
     var second: u8 = 0u8
+    var has_nanos = false
+    var nanosecond: u32 = 0u32
     var has_offset = false
     var offset_secs: i32 = 0
+    var has_epoch = false
+    var epoch_secs: i64 = 0i64
 
     loop {
         if fp >= flen {
@@ -2262,7 +2718,17 @@ pub fn parse_strptime(s: Str, fmt: Str) -> Option[DateTime] {
         let spec = fmt[fp + 1usize]
         fp = fp + 2usize
 
-        if spec == '%' {
+        if (spec == ':') and (fp < flen) and (fmt[fp] == 'z') {
+            fp = fp + 1usize
+            match strptime_offset(s, inout sp, true) {
+                .Some(v) => {
+                    if !strptime_set_i32(inout has_offset, inout offset_secs, v) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == '%' {
             if (sp >= slen) or (s[sp] != '%') {
                 return Option.[DateTime].None
             }
@@ -2271,6 +2737,33 @@ pub fn parse_strptime(s: Str, fmt: Str) -> Option[DateTime] {
             match strptime_year(s, inout sp) {
                 .Some(v) => {
                     if !strptime_set_i32(inout has_year, inout year, v) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'y' {
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if v > 99u32 {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_year2, inout year2, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'C' {
+            var c_neg = false
+            if (sp < slen) and (s[sp] == '-') {
+                c_neg = true
+                sp = sp + 1usize
+            }
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    let cv = if c_neg { -i32.trunc(v) } else { i32.trunc(v) }
+                    if !strptime_set_i32(inout has_century, inout century, cv) {
                         return Option.[DateTime].None
                     }
                 }
@@ -2300,6 +2793,31 @@ pub fn parse_strptime(s: Str, fmt: Str) -> Option[DateTime] {
                 }
                 .None => { return Option.[DateTime].None }
             }
+        } else if spec == 'e' {
+            var dv: u32 = 0u32
+            if (sp < slen) and (s[sp] == ' ') {
+                sp = sp + 1usize
+                match strptime_digits(s, inout sp, 1usize) {
+                    .Some(v) => { dv = v }
+                    .None => { return Option.[DateTime].None }
+                }
+            } else if ((sp + 1usize) < slen) and (s[sp] >= '0') and (s[sp] <= '9') and (s[sp + 1usize] >= '0') and (s[sp + 1usize] <= '9') {
+                match strptime_digits(s, inout sp, 2usize) {
+                    .Some(v) => { dv = v }
+                    .None => { return Option.[DateTime].None }
+                }
+            } else {
+                match strptime_digits(s, inout sp, 1usize) {
+                    .Some(v) => { dv = v }
+                    .None => { return Option.[DateTime].None }
+                }
+            }
+            if (dv < 1u32) or (dv > 31u32) {
+                return Option.[DateTime].None
+            }
+            if !strptime_set_u8(inout has_day, inout day, u8.trunc(dv)) {
+                return Option.[DateTime].None
+            }
         } else if spec == 'H' {
             match strptime_digits(s, inout sp, 2usize) {
                 .Some(v) => {
@@ -2307,6 +2825,27 @@ pub fn parse_strptime(s: Str, fmt: Str) -> Option[DateTime] {
                         return Option.[DateTime].None
                     }
                     if !strptime_set_u8(inout has_hour, inout hour, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'I' {
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if (v < 1u32) or (v > 12u32) {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_hour12, inout hour12, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'p' {
+            match strptime_ampm(s, inout sp) {
+                .Some(pm) => {
+                    if !strptime_set_bool(inout has_ampm, inout is_pm, pm) {
                         return Option.[DateTime].None
                     }
                 }
@@ -2327,10 +2866,20 @@ pub fn parse_strptime(s: Str, fmt: Str) -> Option[DateTime] {
         } else if spec == 'S' {
             match strptime_digits(s, inout sp, 2usize) {
                 .Some(v) => {
-                    if v > 59u32 {
+                    if v > 60u32 {
                         return Option.[DateTime].None
                     }
-                    if !strptime_set_u8(inout has_second, inout second, u8.trunc(v)) {
+                    let clamped_s: u8 = if v == 60u32 { 59u8 } else { u8.trunc(v) }
+                    if !strptime_set_u8(inout has_second, inout second, clamped_s) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'f' {
+            match strptime_frac_nanos(s, inout sp) {
+                .Some(ns) => {
+                    if !strptime_set_u32(inout has_nanos, inout nanosecond, ns) {
                         return Option.[DateTime].None
                     }
                 }
@@ -2412,7 +2961,7 @@ pub fn parse_strptime(s: Str, fmt: Str) -> Option[DateTime] {
                 }
                 .None => { return Option.[DateTime].None }
             }
-        } else if spec == 'b' {
+        } else if (spec == 'b') or (spec == 'h') {
             match strptime_month_short(s, inout sp) {
                 .Some(v) => {
                     if !strptime_set_u8(inout has_month, inout month, v) {
@@ -2469,6 +3018,48 @@ pub fn parse_strptime(s: Str, fmt: Str) -> Option[DateTime] {
                 }
                 .None => { return Option.[DateTime].None }
             }
+        } else if spec == 'D' {
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if (v < 1u32) or (v > 12u32) {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_month, inout month, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+            if (sp >= slen) or (s[sp] != '/') {
+                return Option.[DateTime].None
+            }
+            sp = sp + 1usize
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if (v < 1u32) or (v > 31u32) {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_day, inout day, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+            if (sp >= slen) or (s[sp] != '/') {
+                return Option.[DateTime].None
+            }
+            sp = sp + 1usize
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if v > 99u32 {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_year2, inout year2, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
         } else if spec == 'T' {
             match strptime_digits(s, inout sp, 2usize) {
                 .Some(v) => {
@@ -2502,49 +3093,122 @@ pub fn parse_strptime(s: Str, fmt: Str) -> Option[DateTime] {
             sp = sp + 1usize
             match strptime_digits(s, inout sp, 2usize) {
                 .Some(v) => {
+                    if v > 60u32 {
+                        return Option.[DateTime].None
+                    }
+                    let clamped_s: u8 = if v == 60u32 { 59u8 } else { u8.trunc(v) }
+                    if !strptime_set_u8(inout has_second, inout second, clamped_s) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'R' {
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if v > 23u32 {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_hour, inout hour, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+            if (sp >= slen) or (s[sp] != ':') {
+                return Option.[DateTime].None
+            }
+            sp = sp + 1usize
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
                     if v > 59u32 {
                         return Option.[DateTime].None
                     }
-                    if !strptime_set_u8(inout has_second, inout second, u8.trunc(v)) {
+                    if !strptime_set_u8(inout has_minute, inout minute, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if spec == 'r' {
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if (v < 1u32) or (v > 12u32) {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_hour12, inout hour12, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+            if (sp >= slen) or (s[sp] != ':') {
+                return Option.[DateTime].None
+            }
+            sp = sp + 1usize
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if v > 59u32 {
+                        return Option.[DateTime].None
+                    }
+                    if !strptime_set_u8(inout has_minute, inout minute, u8.trunc(v)) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+            if (sp >= slen) or (s[sp] != ':') {
+                return Option.[DateTime].None
+            }
+            sp = sp + 1usize
+            match strptime_digits(s, inout sp, 2usize) {
+                .Some(v) => {
+                    if v > 60u32 {
+                        return Option.[DateTime].None
+                    }
+                    let clamped_s: u8 = if v == 60u32 { 59u8 } else { u8.trunc(v) }
+                    if !strptime_set_u8(inout has_second, inout second, clamped_s) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+            if (sp >= slen) or (s[sp] != ' ') {
+                return Option.[DateTime].None
+            }
+            sp = sp + 1usize
+            match strptime_ampm(s, inout sp) {
+                .Some(pm) => {
+                    if !strptime_set_bool(inout has_ampm, inout is_pm, pm) {
+                        return Option.[DateTime].None
+                    }
+                }
+                .None => { return Option.[DateTime].None }
+            }
+        } else if (spec == 'n') or (spec == 't') {
+            loop {
+                if (sp >= slen) or (!is_strptime_ws(s[sp])) {
+                    break
+                }
+                sp = sp + 1usize
+            }
+        } else if spec == 's' {
+            match strptime_signed_i64(s, inout sp) {
+                .Some(v) => {
+                    if !strptime_set_i64(inout has_epoch, inout epoch_secs, v) {
                         return Option.[DateTime].None
                     }
                 }
                 .None => { return Option.[DateTime].None }
             }
         } else if spec == 'z' {
-            if sp >= slen {
-                return Option.[DateTime].None
-            }
-            let zc = s[sp]
-            var parsed_off: i32 = 0
-            if (zc == 'Z') or (zc == 'z') {
-                sp = sp + 1usize
-                parsed_off = 0
-            } else if (zc == '+') or (zc == '-') {
-                sp = sp + 1usize
-                var oh: u32 = 0u32
-                match strptime_digits(s, inout sp, 2usize) {
-                    .Some(v) => { oh = v }
-                    .None => { return Option.[DateTime].None }
+            match strptime_offset(s, inout sp, false) {
+                .Some(v) => {
+                    if !strptime_set_i32(inout has_offset, inout offset_secs, v) {
+                        return Option.[DateTime].None
+                    }
                 }
-                if (sp < slen) and (s[sp] == ':') {
-                    sp = sp + 1usize
-                }
-                var om: u32 = 0u32
-                match strptime_digits(s, inout sp, 2usize) {
-                    .Some(v) => { om = v }
-                    .None => { return Option.[DateTime].None }
-                }
-                if (oh > 23u32) or (om > 59u32) {
-                    return Option.[DateTime].None
-                }
-                let mag = i32.trunc((oh * 3600u32) + (om * 60u32))
-                parsed_off = if zc == '-' { -mag } else { mag }
-            } else {
-                return Option.[DateTime].None
-            }
-            if !strptime_set_i32(inout has_offset, inout offset_secs, parsed_off) {
-                return Option.[DateTime].None
+                .None => { return Option.[DateTime].None }
             }
         } else {
             return Option.[DateTime].None
@@ -2553,6 +3217,94 @@ pub fn parse_strptime(s: Str, fmt: Str) -> Option[DateTime] {
 
     if sp != slen {
         return Option.[DateTime].None
+    }
+
+    // Reconcile 2-digit year and century with 4-digit year.
+    if has_year2 {
+        let full_y: i32 = if has_century {
+            (century * 100) + i32.from(year2)
+        } else if year2 >= 69u8 {
+            1900 + i32.from(year2)
+        } else {
+            2000 + i32.from(year2)
+        }
+        if !strptime_set_i32(inout has_year, inout year, full_y) {
+            return Option.[DateTime].None
+        }
+    } else if has_century {
+        if has_year {
+            let y_cent = i32.trunc(div_euclid_i64(i64.from(year), 100i64))
+            if y_cent != century {
+                return Option.[DateTime].None
+            }
+        } else {
+            year = century * 100
+            has_year = true
+        }
+    }
+
+    // Reconcile 12-hour clock and AM/PM with 24-hour clock.
+    if has_hour12 {
+        var h24: u8 = if hour12 == 12u8 { 0u8 } else { hour12 }
+        if has_ampm and is_pm {
+            h24 = h24 + 12u8
+        }
+        if !strptime_set_u8(inout has_hour, inout hour, h24) {
+            return Option.[DateTime].None
+        }
+    } else if has_ampm and has_hour {
+        if is_pm != (hour >= 12u8) {
+            return Option.[DateTime].None
+        }
+    }
+
+    // Handle Unix epoch seconds (%s) with checked range validation and consistency checks.
+    if has_epoch {
+        if (offset_secs < -MAX_OFFSET_SECS) or (offset_secs > MAX_OFFSET_SECS) or ((offset_secs % 60) != 0) {
+            return Option.[DateTime].None
+        }
+        let local_secs = match checked_add_i64(epoch_secs, i64.from(offset_secs)) {
+            .Some(v) => v,
+            .None => { return Option.[DateTime].None }
+        }
+        let dt_s = match datetime_from_local_secs_checked(local_secs, nanosecond, offset_secs) {
+            .Some(v) => v,
+            .None => { return Option.[DateTime].None }
+        }
+        if has_year and (dt_s.date.year != year) {
+            return Option.[DateTime].None
+        }
+        if has_month and (dt_s.date.month != month) {
+            return Option.[DateTime].None
+        }
+        if has_day and (dt_s.date.day != day) {
+            return Option.[DateTime].None
+        }
+        if has_doy and (Date.day_of_year(dt_s.date) != doy) {
+            return Option.[DateTime].None
+        }
+        if has_weekday and (Weekday.number_from_monday(Date.weekday(dt_s.date)) != weekday_iso) {
+            return Option.[DateTime].None
+        }
+        if has_iso_year or has_iso_week {
+            let got_iw = iso_week(dt_s.date)
+            if has_iso_year and (got_iw.year != iso_year) {
+                return Option.[DateTime].None
+            }
+            if has_iso_week and (got_iw.week != iso_week_num) {
+                return Option.[DateTime].None
+            }
+        }
+        if has_hour and (dt_s.time.hour != hour) {
+            return Option.[DateTime].None
+        }
+        if has_minute and (dt_s.time.minute != minute) {
+            return Option.[DateTime].None
+        }
+        if has_second and (dt_s.time.second != second) {
+            return Option.[DateTime].None
+        }
+        return Option.[DateTime].Some(dt_s)
     }
 
     // Resolve the calendar Date from Y/m/d, Y/j, or G/V/u.
@@ -2602,7 +3354,7 @@ pub fn parse_strptime(s: Str, fmt: Str) -> Option[DateTime] {
         }
     }
 
-    let time = Time.new(hour, minute, second, 0u32) catch |_| {
+    let time = Time.new(hour, minute, second, nanosecond) catch |_| {
         return Option.[DateTime].None
     }
     let dt = DateTime.new(resolved_date, time, offset_secs) catch |_| {

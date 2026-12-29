@@ -1051,10 +1051,34 @@ fn u_hash(in a: BigUint) -> u64 {
     h
 }
 
+fn u_to_u64(in a: BigUint) -> Option[u64] {
+    let n = Vec.len(a.limbs)
+    if n == 0usize {
+        return Option.[u64].Some(0u64)
+    }
+    if n == 1usize {
+        return Option.[u64].Some(u64.from(a.limbs[0usize]))
+    }
+    if n == 2usize {
+        return Option.[u64].Some(u64.from(a.limbs[0usize]) | (u64.from(a.limbs[1usize]) << 32u64))
+    }
+    Option.[u64].None
+}
+
+fn u_lcm(in a: BigUint, in b: BigUint) -> BigUint needs Alloc {
+    if u_is_zero(in a) or u_is_zero(in b) {
+        return u_zero()
+    }
+    let g = u_gcd(in a, in b)
+    let (q, _) = u_div_rem(in a, in g) catch |_| (u_zero(), u_zero())
+    u_mul(in q, in b)
+}
+
 impl BigUint {
     pub fn zero() -> Self { u_zero() }
     pub fn one() -> Self needs Alloc { u_one() }
     pub fn from_u64(v: u64) -> Self needs Alloc { u_from_u64(v) }
+    pub fn to_u64(in a: Self) -> Option[u64] { u_to_u64(in a) }
     pub fn from_str(s: Str) -> Self needs Alloc fails BigIntError { u_from_str(s)? }
     pub fn from_hex(s: Str) -> Self needs Alloc fails BigIntError { u_from_hex(s)? }
     pub fn from_str_radix(s: Str, radix: u32) -> Self needs Alloc fails BigIntError { u_from_str_radix(s, radix)? }
@@ -1081,6 +1105,7 @@ impl BigUint {
     pub fn bit_xor(in a: Self, in b: Self) -> Self needs Alloc { u_bit_xor(in a, in b) }
     pub fn pow(in base: Self, exp: u32) -> Self needs Alloc { u_pow(in base, exp) }
     pub fn gcd(in a: Self, in b: Self) -> Self needs Alloc { u_gcd(in a, in b) }
+    pub fn lcm(in a: Self, in b: Self) -> Self needs Alloc { u_lcm(in a, in b) }
     pub fn isqrt(in a: Self) -> Self needs Alloc { u_isqrt(in a) }
     pub fn mod_inv(in a: Self, in m: Self) -> Option[Self] needs Alloc { u_mod_inv(in a, in m) }
     pub fn mod_pow(in base: Self, in exp: Self, in modulus: Self) -> Self needs Alloc fails BigIntError {
@@ -1125,6 +1150,35 @@ fn add_signed_parts(a_neg: bool, in a_mag: BigUint, b_neg: bool, in b_mag: BigUi
     make_signed(b_neg, sub_unchecked(b_mag, a_mag))
 }
 
+fn signed_bit_op(in a: BigInt, in b: BigInt, op: u8) -> BigInt needs Alloc {
+    let an = BigInt.is_neg(in a)
+    let bn = BigInt.is_neg(in b)
+    let one = u_one()
+    let a_src = if an { sub_unchecked(in a.mag, in one) } else { clone_uint(in a.mag) }
+    let b_src = if bn { sub_unchecked(in b.mag, in one) } else { clone_uint(in b.mag) }
+    let alen = Vec.len(a_src.limbs)
+    let blen = Vec.len(b_src.limbs)
+    let n = if alen > blen { alen } else { blen }
+    let res_neg = if op == 0u8 { an and bn } else if op == 1u8 { an or bn } else { an != bn }
+
+    var limbs = Vec.[u32].with_capacity(n)
+    for i in 0usize..n {
+        let al = if i < alen { a_src.limbs[i] } else { 0u32 }
+        let bl = if i < blen { b_src.limbs[i] } else { 0u32 }
+        let atc = if an { ~al } else { al }
+        let btc = if bn { ~bl } else { bl }
+        let rtc = if op == 0u8 { atc & btc } else if op == 1u8 { atc | btc } else { atc ^ btc }
+        Vec.push(inout limbs, if res_neg { ~rtc } else { rtc })
+    }
+    var raw = BigUint.{ limbs: move limbs }
+    normalize(inout raw)
+    if !res_neg {
+        return make_signed(false, move raw)
+    }
+    let mag = u_add(in raw, in one)
+    make_signed(true, move mag)
+}
+
 impl BigInt {
     // Returns the signed integer 0.
     pub fn zero() -> Self {
@@ -1158,6 +1212,36 @@ impl BigInt {
         }
         let mag_u64: u64 = 0u64 -% u64.trunc(v)
         make_signed(true, u_from_u64(mag_u64))
+    }
+
+    // Converts a non-negative BigInt into u64 when it fits.
+    pub fn to_u64(in a: Self) -> Option[u64] {
+        if BigInt.is_neg(in a) {
+            return Option.[u64].None
+        }
+        u_to_u64(in a.mag)
+    }
+
+    // Converts a BigInt into signed i64 when it fits in i64 range.
+    pub fn to_i64(in a: Self) -> Option[i64] {
+        match u_to_u64(in a.mag) {
+            .None => Option.[i64].None,
+            .Some(m) => {
+                if !BigInt.is_neg(in a) {
+                    if m <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+                        return Option.[i64].Some(i64.trunc(m))
+                    }
+                    return Option.[i64].None
+                }
+                if m < 0x8000_0000_0000_0000u64 {
+                    return Option.[i64].Some(-i64.trunc(m))
+                }
+                if m == 0x8000_0000_0000_0000u64 {
+                    return Option.[i64].Some((-9223372036854775807i64) - 1i64)
+                }
+                Option.[i64].None
+            }
+        }
     }
 
     // Parses a signed base-10 integer string into a BigInt, canonicalizing -0 to 0.
@@ -1236,6 +1320,31 @@ impl BigInt {
         (move q, move r)
     }
 
+    // Divides signed BigInt a by b using Euclidean division where 0 <= remainder < |b|.
+    pub fn div_euclid(in a: Self, in b: Self) -> Self needs Alloc fails BigIntError {
+        let (q0, r0) = BigInt.div_rem(in a, in b)?
+        if !BigInt.is_neg(in r0) {
+            return move q0
+        }
+        let one = BigInt.one()
+        if BigInt.is_neg(in b) {
+            return BigInt.add(in q0, in one)
+        }
+        BigInt.sub(in q0, in one)
+    }
+
+    // Returns the non-negative Euclidean remainder of a divided by b.
+    pub fn rem_euclid(in a: Self, in b: Self) -> Self needs Alloc fails BigIntError {
+        let (_, r0) = BigInt.div_rem(in a, in b)?
+        if !BigInt.is_neg(in r0) {
+            return move r0
+        }
+        if BigInt.is_neg(in b) {
+            return BigInt.sub(in r0, in b)
+        }
+        BigInt.add(in r0, in b)
+    }
+
     // Raises signed BigInt a to an unsigned 32-bit exponent exp.
     pub fn pow(in a: Self, exp: u32) -> Self needs Alloc {
         let mag = u_pow(in a.mag, exp)
@@ -1246,6 +1355,86 @@ impl BigInt {
     // Returns the non-negative greatest common divisor of a and b.
     pub fn gcd(in a: Self, in b: Self) -> Self needs Alloc {
         make_signed(false, u_gcd(in a.mag, in b.mag))
+    }
+
+    // Returns the non-negative least common multiple of a and b.
+    pub fn lcm(in a: Self, in b: Self) -> Self needs Alloc {
+        make_signed(false, u_lcm(in a.mag, in b.mag))
+    }
+
+    // Computes (g, x, y) where g >= 0 is gcd(a, b) and a*x + b*y == g.
+    pub fn extended_gcd(in a: Self, in b: Self) -> (Self, Self, Self) needs Alloc {
+        var old_r = BigInt.abs(in a)
+        var r = BigInt.abs(in b)
+        var old_s = BigInt.one()
+        var s = BigInt.zero()
+        var old_t = BigInt.zero()
+        var t = BigInt.one()
+        loop {
+            if BigInt.is_zero(in r) {
+                break
+            }
+            let (q, rem) = BigInt.div_rem(in old_r, in r) catch |_| (BigInt.zero(), BigInt.zero())
+            old_r = move r
+            r = move rem
+            let qs = BigInt.mul(in q, in s)
+            let next_s = BigInt.sub(in old_s, in qs)
+            old_s = move s
+            s = move next_s
+            let qt = BigInt.mul(in q, in t)
+            let next_t = BigInt.sub(in old_t, in qt)
+            old_t = move t
+            t = move next_t
+        }
+        let x = if BigInt.is_neg(in a) { BigInt.neg(in old_s) } else { move old_s }
+        let y = if BigInt.is_neg(in b) { BigInt.neg(in old_t) } else { move old_t }
+        (move old_r, move x, move y)
+    }
+
+    // Returns the two's-complement bitwise NOT (~a == -(a + 1)).
+    pub fn bit_not(in a: Self) -> Self needs Alloc {
+        let one = BigInt.one()
+        let plus1 = BigInt.add(in a, in one)
+        BigInt.neg(in plus1)
+    }
+
+    // Returns the two's-complement bitwise AND of a and b.
+    pub fn bit_and(in a: Self, in b: Self) -> Self needs Alloc {
+        signed_bit_op(in a, in b, 0u8)
+    }
+
+    // Returns the two's-complement bitwise OR of a and b.
+    pub fn bit_or(in a: Self, in b: Self) -> Self needs Alloc {
+        signed_bit_op(in a, in b, 1u8)
+    }
+
+    // Returns the two's-complement bitwise XOR of a and b.
+    pub fn bit_xor(in a: Self, in b: Self) -> Self needs Alloc {
+        signed_bit_op(in a, in b, 2u8)
+    }
+
+    // Shifts a left by bits using two's-complement semantics.
+    pub fn shl(in a: Self, bits: i32) -> Self needs Alloc fails BigIntError {
+        let mag = u_shl(in a.mag, bits)?
+        make_signed(a.neg, move mag)
+    }
+
+    // Shifts a right arithmetically by bits using floor division by 2^bits.
+    pub fn shr(in a: Self, bits: i32) -> Self needs Alloc fails BigIntError {
+        if bits < 0 {
+            fail BigIntError.NegativeShift
+        }
+        if (bits == 0) or u_is_zero(in a.mag) {
+            return make_signed(a.neg, clone_uint(in a.mag))
+        }
+        if !a.neg {
+            return make_signed(false, u_shr(in a.mag, bits)?)
+        }
+        let one = u_one()
+        let m_minus_1 = sub_unchecked(in a.mag, in one)
+        let shifted = u_shr(in m_minus_1, bits)?
+        let res_mag = u_add(in shifted, in one)
+        make_signed(true, move res_mag)
     }
 
     // Parses a signed integer string in base radix (2 to 36), canonicalizing -0 to 0.
@@ -1332,6 +1521,54 @@ impl BigInt {
         }
         for i in 0usize..rlen {
             Vec.push(inout out, ~raw[i])
+        }
+        move out
+    }
+
+    // Decodes a signed two's-complement little-endian byte slice into a BigInt.
+    pub fn from_le_bytes_signed(bytes: view [u8]) -> Self needs Alloc {
+        let n = Slice.len(bytes)
+        if n == 0usize {
+            return BigInt.zero()
+        }
+        if (bytes[n - 1usize] & 0x80u8) == 0u8 {
+            return make_signed(false, u_from_le_bytes(bytes))
+        }
+        var inv = Vec.[u8].with_capacity(n)
+        for i in 0usize..n {
+            Vec.push(inout inv, ~bytes[i])
+        }
+        let mag_m1 = u_from_le_bytes(Vec.as_slice(inv))
+        let one = u_one()
+        let mag = u_add(in mag_m1, in one)
+        make_signed(true, move mag)
+    }
+
+    // Encodes a BigInt as minimal signed two's-complement little-endian bytes.
+    pub fn to_le_bytes_signed(in a: Self) -> Vec[u8] needs Alloc {
+        if u_is_zero(in a.mag) {
+            var z = Vec.[u8].with_capacity(1usize)
+            Vec.push(inout z, 0u8)
+            return move z
+        }
+        if !a.neg {
+            var raw = u_to_le_bytes(in a.mag)
+            let last = Vec.len(raw) - 1usize
+            if (raw[last] & 0x80u8) != 0u8 {
+                Vec.push(inout raw, 0u8)
+            }
+            return move raw
+        }
+        let one = u_one()
+        let m_minus_1 = sub_unchecked(in a.mag, in one)
+        let raw = u_to_le_bytes(in m_minus_1)
+        let rlen = Vec.len(raw)
+        var out = Vec.[u8].with_capacity(rlen + 1usize)
+        for i in 0usize..rlen {
+            Vec.push(inout out, ~raw[i])
+        }
+        if (out[rlen - 1usize] & 0x80u8) == 0u8 {
+            Vec.push(inout out, 0xFFu8)
         }
         move out
     }

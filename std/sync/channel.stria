@@ -32,6 +32,9 @@ struct ChannelState[T: Send] {
     outbox: Vec[T],
     capacity: usize,
     unbounded: bool,
+    rendezvous: bool,
+    waiting_receivers: usize,
+    handoff_seq: u64,
     closed: bool,
 }
 
@@ -70,7 +73,7 @@ fn refill_outbox[T: Send](inout st: ChannelState[T]) needs Alloc {
 }
 
 impl[T: Send] Channel[T] {
-    // Creates a bounded FIFO channel with capacity at least 1.
+    // Creates a bounded FIFO channel. Capacity 0 clamps to 1. Use rendezvous() for zero-capacity handoff.
     pub fn bounded(capacity: usize) -> Self needs Alloc {
         let actual = if capacity == 0usize { 1usize } else { capacity }
         let st = ChannelState.[T].{
@@ -78,6 +81,28 @@ impl[T: Send] Channel[T] {
             outbox: Vec.[T].with_capacity(actual),
             capacity: actual,
             unbounded: false,
+            rendezvous: false,
+            waiting_receivers: 0usize,
+            handoff_seq: 0u64,
+            closed: false,
+        }
+        Self.{
+            state: WeakLock.[ChannelState[T]].new(move st),
+            not_full: condvar.Condvar.new(),
+            not_empty: condvar.Condvar.new(),
+        }
+    }
+
+    // Creates a zero-capacity synchronous rendezvous channel where send blocks until a receiver accepts the item.
+    pub fn rendezvous() -> Self needs Alloc {
+        let st = ChannelState.[T].{
+            inbox: Vec.[T].with_capacity(1usize),
+            outbox: Vec.[T].new(),
+            capacity: 0usize,
+            unbounded: false,
+            rendezvous: true,
+            waiting_receivers: 0usize,
+            handoff_seq: 0u64,
             closed: false,
         }
         Self.{
@@ -94,6 +119,9 @@ impl[T: Send] Channel[T] {
             outbox: Vec.[T].new(),
             capacity: usize.MAX,
             unbounded: true,
+            rendezvous: false,
+            waiting_receivers: 0usize,
+            handoff_seq: 0u64,
             closed: false,
         }
         Self.{
@@ -109,9 +137,25 @@ impl[T: Send] Channel[T] {
         var status: i32 = 0
         weak_section(ch.state) {
         } upgrade |inout st| {
+            let queued = Vec.len(st.inbox) + Vec.len(st.outbox)
             if st.closed {
                 status = 2
-            } else if (!st.unbounded) and ((Vec.len(st.inbox) + Vec.len(st.outbox)) >= st.capacity) {
+            } else if st.rendezvous {
+                if (queued > 0usize) or (st.waiting_receivers == 0usize) {
+                    status = 1
+                } else {
+                    match move slot {
+                        .Some(item) => {
+                            Vec.push(inout st.inbox, move item)
+                            status = 0
+                        }
+                        .None => {
+                            status = 2
+                        }
+                    }
+                    slot = Option.[T].None
+                }
+            } else if (!st.unbounded) and (queued >= st.capacity) {
                 status = 1
             } else {
                 match move slot {
@@ -136,16 +180,47 @@ impl[T: Send] Channel[T] {
         fail SendError.Closed
     }
 
-    // Sends val into ch, blocking on a futex while full, or failing when closed.
+    // Sends val into ch, blocking on a futex while full or waiting for rendezvous handoff.
     pub fn send(in ch: Self, move val: T) needs Alloc fails SendError {
         var slot = Option.[T].Some(move val)
+        var placed_rendezvous = false
+        var my_seq: u64 = 0u64
         loop {
             var status: i32 = 0
             var snap: u32 = 0u32
             weak_section(ch.state) {
             } upgrade |inout st| {
-                if st.closed {
+                if placed_rendezvous {
+                    if st.handoff_seq >= my_seq {
+                        status = 3
+                    } else if st.closed {
+                        let _ = Vec.pop(inout st.inbox)
+                        status = 4
+                    } else {
+                        snap = condvar.Condvar.epoch(in ch.not_full)
+                        status = 1
+                    }
+                } else if st.closed {
                     status = 2
+                } else if st.rendezvous {
+                    if (Vec.len(st.inbox) + Vec.len(st.outbox)) > 0usize {
+                        snap = condvar.Condvar.epoch(in ch.not_full)
+                        status = 1
+                    } else {
+                        match move slot {
+                            .Some(item) => {
+                                Vec.push(inout st.inbox, move item)
+                                my_seq = st.handoff_seq + 1u64
+                                placed_rendezvous = true
+                                snap = condvar.Condvar.epoch(in ch.not_full)
+                                status = 5
+                            }
+                            .None => {
+                                status = 2
+                            }
+                        }
+                        slot = Option.[T].None
+                    }
                 } else if (!st.unbounded) and ((Vec.len(st.inbox) + Vec.len(st.outbox)) >= st.capacity) {
                     snap = condvar.Condvar.epoch(in ch.not_full)
                     status = 1
@@ -165,6 +240,18 @@ impl[T: Send] Channel[T] {
             if status == 0 {
                 condvar.Condvar.notify_one(in ch.not_empty)
                 return
+            }
+            if status == 3 {
+                return
+            }
+            if status == 4 {
+                condvar.Condvar.notify_all(in ch.not_full)
+                fail SendError.Closed
+            }
+            if status == 5 {
+                condvar.Condvar.notify_one(in ch.not_empty)
+                condvar.Condvar.wait(in ch.not_full, snap)
+                continue
             }
             if status == 2 {
                 fail SendError.Closed
@@ -186,13 +273,44 @@ impl[T: Send] Channel[T] {
         }
         let deadline = now + timeout_ns
         var slot = Option.[T].Some(move val)
+        var placed_rendezvous = false
+        var my_seq: u64 = 0u64
         loop {
             var status: i32 = 0
             var snap: u32 = 0u32
             weak_section(ch.state) {
             } upgrade |inout st| {
-                if st.closed {
+                if placed_rendezvous {
+                    if st.handoff_seq >= my_seq {
+                        status = 3
+                    } else if st.closed {
+                        let _ = Vec.pop(inout st.inbox)
+                        status = 4
+                    } else {
+                        snap = condvar.Condvar.epoch(in ch.not_full)
+                        status = 1
+                    }
+                } else if st.closed {
                     status = 2
+                } else if st.rendezvous {
+                    if (Vec.len(st.inbox) + Vec.len(st.outbox)) > 0usize {
+                        snap = condvar.Condvar.epoch(in ch.not_full)
+                        status = 1
+                    } else {
+                        match move slot {
+                            .Some(item) => {
+                                Vec.push(inout st.inbox, move item)
+                                my_seq = st.handoff_seq + 1u64
+                                placed_rendezvous = true
+                                snap = condvar.Condvar.epoch(in ch.not_full)
+                                status = 5
+                            }
+                            .None => {
+                                status = 2
+                            }
+                        }
+                        slot = Option.[T].None
+                    }
                 } else if (!st.unbounded) and ((Vec.len(st.inbox) + Vec.len(st.outbox)) >= st.capacity) {
                     snap = condvar.Condvar.epoch(in ch.not_full)
                     status = 1
@@ -213,16 +331,33 @@ impl[T: Send] Channel[T] {
                 condvar.Condvar.notify_one(in ch.not_empty)
                 return
             }
+            if status == 3 {
+                return
+            }
+            if status == 4 {
+                condvar.Condvar.notify_all(in ch.not_full)
+                fail SendError.Closed
+            }
             if status == 2 {
                 fail SendError.Closed
+            }
+            if status == 5 {
+                condvar.Condvar.notify_one(in ch.not_empty)
             }
             if !condvar.Condvar.wait_deadline_ns(in ch.not_full, snap, deadline) {
                 var final_status: i32 = 1
                 weak_section(ch.state) {
                 } upgrade |inout st| {
-                    if st.closed {
+                    if placed_rendezvous {
+                        if st.handoff_seq >= my_seq {
+                            final_status = 3
+                        } else {
+                            let _ = Vec.pop(inout st.inbox)
+                            final_status = if st.closed { 4 } else { 6 }
+                        }
+                    } else if st.closed {
                         final_status = 2
-                    } else if st.unbounded or ((Vec.len(st.inbox) + Vec.len(st.outbox)) < st.capacity) {
+                    } else if (!st.rendezvous) and (st.unbounded or ((Vec.len(st.inbox) + Vec.len(st.outbox)) < st.capacity)) {
                         match move slot {
                             .Some(item) => {
                                 Vec.push(inout st.inbox, move item)
@@ -239,6 +374,17 @@ impl[T: Send] Channel[T] {
                     condvar.Condvar.notify_one(in ch.not_empty)
                     return
                 }
+                if final_status == 3 {
+                    return
+                }
+                if final_status == 4 {
+                    condvar.Condvar.notify_all(in ch.not_full)
+                    fail SendError.Closed
+                }
+                if final_status == 6 {
+                    condvar.Condvar.notify_all(in ch.not_full)
+                    fail SendError.Full
+                }
                 if final_status == 2 {
                     fail SendError.Closed
                 }
@@ -252,16 +398,24 @@ impl[T: Send] Channel[T] {
         var out = Option.[T].None
         var is_closed_now = false
         var is_unbounded_now = false
+        var is_rendezvous_now = false
         weak_section(ch.state) {
         } upgrade |inout st| {
             refill_outbox(inout st)
+            let took_item = Vec.len(st.outbox) > 0usize
             out = Vec.pop(inout st.outbox)
             is_closed_now = st.closed
             is_unbounded_now = st.unbounded
+            is_rendezvous_now = st.rendezvous
+            if took_item and is_rendezvous_now {
+                st.handoff_seq = st.handoff_seq + 1u64
+            }
         }
         match move out {
             .Some(item) => {
-                if !is_unbounded_now {
+                if is_rendezvous_now {
+                    condvar.Condvar.notify_all(in ch.not_full)
+                } else if !is_unbounded_now {
                     condvar.Condvar.notify_one(in ch.not_full)
                 }
                 move item
@@ -277,29 +431,40 @@ impl[T: Send] Channel[T] {
 
     // Receives the next item from ch, blocking on a futex until an item arrives or returning None when closed and drained.
     pub fn recv(in ch: Self) -> Option[T] needs Alloc {
+        var registered = false
         loop {
             var out = Option.[T].None
             var is_closed_now = false
             var is_unbounded_now = false
+            var is_rendezvous_now = false
             var snap: u32 = 0u32
             weak_section(ch.state) {
             } upgrade |inout st| {
+                if registered {
+                    st.waiting_receivers = st.waiting_receivers - 1usize
+                    registered = false
+                }
                 refill_outbox(inout st)
+                let took_item = Vec.len(st.outbox) > 0usize
                 out = Vec.pop(inout st.outbox)
                 is_closed_now = st.closed
                 is_unbounded_now = st.unbounded
-                match out {
-                    .Some(_) => {},
-                    .None => {
-                        if !is_closed_now {
-                            snap = condvar.Condvar.epoch(in ch.not_empty)
-                        }
+                is_rendezvous_now = st.rendezvous
+                if took_item {
+                    if is_rendezvous_now {
+                        st.handoff_seq = st.handoff_seq + 1u64
                     }
+                } else if !is_closed_now {
+                    st.waiting_receivers = st.waiting_receivers + 1usize
+                    registered = true
+                    snap = condvar.Condvar.epoch(in ch.not_empty)
                 }
             }
             match move out {
                 .Some(item) => {
-                    if !is_unbounded_now {
+                    if is_rendezvous_now {
+                        condvar.Condvar.notify_all(in ch.not_full)
+                    } else if !is_unbounded_now {
                         condvar.Condvar.notify_one(in ch.not_full)
                     }
                     return Option.[T].Some(move item)
@@ -331,29 +496,40 @@ impl[T: Send] Channel[T] {
             }
         }
         let deadline = now + timeout_ns
+        var registered = false
         loop {
             var out = Option.[T].None
             var is_closed_now = false
             var is_unbounded_now = false
+            var is_rendezvous_now = false
             var snap: u32 = 0u32
             weak_section(ch.state) {
             } upgrade |inout st| {
+                if registered {
+                    st.waiting_receivers = st.waiting_receivers - 1usize
+                    registered = false
+                }
                 refill_outbox(inout st)
+                let took_item = Vec.len(st.outbox) > 0usize
                 out = Vec.pop(inout st.outbox)
                 is_closed_now = st.closed
                 is_unbounded_now = st.unbounded
-                match out {
-                    .Some(_) => {},
-                    .None => {
-                        if !is_closed_now {
-                            snap = condvar.Condvar.epoch(in ch.not_empty)
-                        }
+                is_rendezvous_now = st.rendezvous
+                if took_item {
+                    if is_rendezvous_now {
+                        st.handoff_seq = st.handoff_seq + 1u64
                     }
+                } else if !is_closed_now {
+                    st.waiting_receivers = st.waiting_receivers + 1usize
+                    registered = true
+                    snap = condvar.Condvar.epoch(in ch.not_empty)
                 }
             }
             match move out {
                 .Some(item) => {
-                    if !is_unbounded_now {
+                    if is_rendezvous_now {
+                        condvar.Condvar.notify_all(in ch.not_full)
+                    } else if !is_unbounded_now {
                         condvar.Condvar.notify_one(in ch.not_full)
                     }
                     return move item
@@ -365,7 +541,42 @@ impl[T: Send] Channel[T] {
                 }
             }
             if !condvar.Condvar.wait_deadline_ns(in ch.not_empty, snap, deadline) {
-                return Self.try_recv(in ch)?
+                var final_out = Option.[T].None
+                var final_closed = false
+                var final_unbounded = false
+                var final_rendezvous = false
+                weak_section(ch.state) {
+                } upgrade |inout st| {
+                    if registered {
+                        st.waiting_receivers = st.waiting_receivers - 1usize
+                        registered = false
+                    }
+                    refill_outbox(inout st)
+                    let took_final = Vec.len(st.outbox) > 0usize
+                    final_out = Vec.pop(inout st.outbox)
+                    final_closed = st.closed
+                    final_unbounded = st.unbounded
+                    final_rendezvous = st.rendezvous
+                    if took_final and final_rendezvous {
+                        st.handoff_seq = st.handoff_seq + 1u64
+                    }
+                }
+                match move final_out {
+                    .Some(item) => {
+                        if final_rendezvous {
+                            condvar.Condvar.notify_all(in ch.not_full)
+                        } else if !final_unbounded {
+                            condvar.Condvar.notify_one(in ch.not_full)
+                        }
+                        return move item
+                    }
+                    .None => {
+                        if final_closed {
+                            fail RecvError.Closed
+                        }
+                        fail RecvError.Empty
+                    }
+                }
             }
         }
     }
@@ -395,7 +606,7 @@ impl[T: Send] Channel[T] {
         var res: usize = 0usize
         weak_section(ch.state) {
         } upgrade |inout st| {
-            res = Vec.len(st.inbox) + Vec.len(st.outbox)
+            res = if st.rendezvous { 0usize } else { Vec.len(st.inbox) + Vec.len(st.outbox) }
         }
         res
     }
@@ -434,6 +645,16 @@ impl[T: Send] Channel[T] {
         }
         res
     }
+
+    // Returns true when ch uses zero-capacity synchronous rendezvous handoff.
+    pub fn is_rendezvous(in ch: Self) -> bool {
+        var res = false
+        weak_section(ch.state) {
+        } upgrade |inout st| {
+            res = st.rendezvous
+        }
+        res
+    }
 }
 
 // Creates an unbounded FIFO channel whose sends never block on capacity.
@@ -441,9 +662,14 @@ pub fn unbounded[T: Send]() -> Channel[T] {
     Channel.[T].unbounded()
 }
 
-// Creates a bounded FIFO channel with capacity at least 1.
+// Creates a bounded FIFO channel. Capacity 0 clamps to 1. Use rendezvous() for zero-capacity handoff.
 pub fn bounded[T: Send](capacity: usize) -> Channel[T] needs Alloc {
     Channel.[T].bounded(capacity)
+}
+
+// Creates a zero-capacity synchronous rendezvous channel.
+pub fn rendezvous[T: Send]() -> Channel[T] needs Alloc {
+    Channel.[T].rendezvous()
 }
 
 impl[T: Send] Oneshot[T] {

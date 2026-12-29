@@ -86,6 +86,8 @@ fn empty_dns() -> dns.Message {
             truncated: false,
             recursion_desired: false,
             recursion_available: false,
+            authentic_data: false,
+            checking_disabled: false,
             rcode: dns.RCode.NoError,
             qd_count: 0u16,
             an_count: 0u16,
@@ -106,6 +108,7 @@ fn empty_req() -> http.Request {
         version: String.new(),
         headers: Vec.[http.Header].new(),
         body: Vec.[u8].new(),
+        trailers: Vec.[http.Header].new(),
     }
 }
 
@@ -116,6 +119,7 @@ fn empty_resp() -> http.Response {
         reason: String.new(),
         headers: Vec.[http.Header].new(),
         body: Vec.[u8].new(),
+        trailers: Vec.[http.Header].new(),
     }
 }
 
@@ -200,6 +204,8 @@ fn main() needs Alloc, Tasks {
                     truncated: false,
                     recursion_desired: true,
                     recursion_available: true,
+                    authentic_data: false,
+                    checking_disabled: false,
                     rcode: dns.RCode.NoError,
                     qd_count: 1u16,
                     an_count: 1u16,
@@ -276,6 +282,7 @@ fn main() needs Alloc, Tasks {
                 reason: String.from_str("Switching Protocols"),
                 headers: move rh,
                 body: Vec.[u8].new(),
+                trailers: Vec.[http.Header].new(),
             }
             http.Response.write(in conn, in resp) catch |_| { assert(false) }
             assert(tcp.TcpStream.close(inout conn) == 0)
@@ -293,6 +300,7 @@ fn main() needs Alloc, Tasks {
             version: String.from_str("HTTP/1.1"),
             headers: move ch,
             body: Vec.[u8].new(),
+            trailers: Vec.[http.Header].new(),
         }
         let cresp = http.Request.send(addr.SocketAddrV4.new(resolved_ip, http_port), in creq, 4096usize) catch |_| {
             assert(false)
@@ -666,6 +674,7 @@ fn main() needs Alloc {
         version: String.from_str("HTTP/1.1"),
         headers: move req_hdrs,
         body: move req_body,
+        trailers: Vec.[http.Header].new(),
     }
     let fmt_req = http.Request.format(in req) catch |_| {
         assert(false)
@@ -830,6 +839,7 @@ fn main() needs Alloc {
         version: String.from_str("HTTP/1.1"),
         headers: move hdrs,
         body: move body,
+        trailers: Vec.[http.Header].new(),
     }
     http.write_request(inout cli, in req) catch |_| { assert(false) }
     net.TcpStream.shutdown(in cli, net.Shutdown.Write) catch |_| { assert(false) }
@@ -863,6 +873,7 @@ fn main() needs Alloc {
         reason: String.from_str("OK"),
         headers: Vec.[http.Header].new(),
         body: move resp_body,
+        trailers: Vec.[http.Header].new(),
     }
     http.write_response(inout bw, in resp) catch |_| { assert(false) }
     var srv_done = stream.BufStreamWriter.[net.TcpStream].into_inner(move bw) catch |_| {
@@ -1144,6 +1155,7 @@ fn empty_http_req() -> http.Request {
         version: String.new(),
         headers: Vec.[http.Header].new(),
         body: Vec.[u8].new(),
+        trailers: Vec.[http.Header].new(),
     }
 }
 
@@ -1154,6 +1166,7 @@ fn empty_http_resp() -> http.Response {
         reason: String.new(),
         headers: Vec.[http.Header].new(),
         body: Vec.[u8].new(),
+        trailers: Vec.[http.Header].new(),
     }
 }
 
@@ -1486,6 +1499,7 @@ fn run_child_servers(
         reason: String.from_str("OK"),
         headers: move hh1,
         body: move gz1,
+        trailers: Vec.[http.Header].new(),
     }) catch |_| { assert(false) }
 
     let hr2 = http.read_request_buffered(inout hc1, inout hbuf1, 4096usize) catch |_| {
@@ -1508,6 +1522,7 @@ fn run_child_servers(
         reason: String.from_str("OK"),
         headers: move hh2,
         body: move zs2,
+        trailers: Vec.[http.Header].new(),
     }) catch |_| { assert(false) }
     let _ = tcp.TcpStream.close(inout hc1)
 
@@ -1541,6 +1556,7 @@ fn run_child_servers(
         reason: String.from_str("Found"),
         headers: move hh3,
         body: Vec.[u8].new(),
+        trailers: Vec.[http.Header].new(),
     }) catch |_| { assert(false) }
     let _ = tcp.TcpStream.close(inout hc2)
 
@@ -1573,6 +1589,7 @@ fn run_child_servers(
         reason: String.from_str("OK"),
         headers: move hh_dest,
         body: move hb_dest,
+        trailers: Vec.[http.Header].new(),
     }) catch |_| { assert(false) }
     let _ = tcp.TcpStream.close(inout hc_dest)
     let _ = tcp.TcpListener.close(inout http_lis2)
@@ -1603,6 +1620,7 @@ fn run_child_servers(
         reason: String.from_str("OK"),
         headers: move hh_bomb,
         body: move bomb_gz,
+        trailers: Vec.[http.Header].new(),
     }) catch |_| { assert(false) }
     let _ = tcp.TcpStream.close(inout hc_bomb)
     let _ = tcp.TcpListener.close(inout http_lis1)
@@ -1634,6 +1652,7 @@ fn run_child_servers(
         reason: String.from_str("Found"),
         headers: move th1,
         body: Vec.[u8].new(),
+        trailers: Vec.[http.Header].new(),
     }) catch |_| { assert(false) }
 
     let tr2 = http.read_request_buffered(inout ts1, inout tbuf1, 4096usize) catch |_| {
@@ -1655,6 +1674,7 @@ fn run_child_servers(
         reason: String.from_str("OK"),
         headers: move th2,
         body: move tgz2,
+        trailers: Vec.[http.Header].new(),
     }) catch |_| { assert(false) }
     let _ = (tls13.TlsStream.[tcp.TcpStream].close_notify(inout ts1) catch |_| {})
     var ts1_tcp = tls13.TlsStream.[tcp.TcpStream].into_inner(move ts1)

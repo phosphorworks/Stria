@@ -189,6 +189,7 @@ pub struct Request {
     version: String,
     headers: Vec[Header],
     body: Vec[u8],
+    trailers: Vec[Header],
 }
 
 pub struct Response {
@@ -197,6 +198,7 @@ pub struct Response {
     reason: String,
     headers: Vec[Header],
     body: Vec[u8],
+    trailers: Vec[Header],
 }
 
 @flat
@@ -490,8 +492,22 @@ fn parse_header_lines(raw: view [u8], start: usize, end: usize) -> Vec[Header] n
     move headers
 }
 
+fn validate_transfer_coding(tok: Str) fails HttpError {
+    let n = Slice.len(tok)
+    if n == 0usize {
+        fail HttpError.InvalidChunked
+    }
+    for i in 0usize..n {
+        if !is_tchar(tok[i]) {
+            fail HttpError.InvalidChunked
+        }
+    }
+}
+
 fn inspect_framing(in headers: Vec[Header]) -> FramingInfo fails HttpError {
-    var is_chunked = false
+    var has_te = false
+    var chunked_count: usize = 0usize
+    var last_was_chunked = false
     var has_cl = false
     var cl_val: u64 = 0u64
     let n = Vec.len(headers)
@@ -499,10 +515,44 @@ fn inspect_framing(in headers: Vec[Header]) -> FramingInfo fails HttpError {
         let name = String.as_str(headers[i].name)
         let val = trim_ows(String.as_str(headers[i].value))
         if str.eq_ignore_ascii_case(name, "Transfer-Encoding") {
-            if is_chunked or (!str.eq_ignore_ascii_case(val, "chunked")) {
+            let vlen = Slice.len(val)
+            if vlen == 0usize {
                 fail HttpError.InvalidChunked
             }
-            is_chunked = true
+            var pos: usize = 0usize
+            var item_count: usize = 0usize
+            loop {
+                var comma = pos
+                loop {
+                    if (comma >= vlen) or (val[comma] == ',') {
+                        break
+                    }
+                    comma = comma + 1usize
+                }
+                let tok = trim_ows(Slice.sub(val, pos, comma))
+                validate_transfer_coding(tok)?
+                has_te = true
+                item_count = item_count + 1usize
+                if str.eq_ignore_ascii_case(tok, "chunked") {
+                    chunked_count = chunked_count + 1usize
+                    if chunked_count > 1usize {
+                        fail HttpError.InvalidChunked
+                    }
+                    last_was_chunked = true
+                } else {
+                    if chunked_count > 0usize {
+                        fail HttpError.InvalidChunked
+                    }
+                    last_was_chunked = false
+                }
+                if comma >= vlen {
+                    break
+                }
+                pos = comma + 1usize
+            }
+            if item_count == 0usize {
+                fail HttpError.InvalidChunked
+            }
         } else if str.eq_ignore_ascii_case(name, "Content-Length") {
             if has_cl {
                 fail HttpError.InvalidHeader
@@ -514,6 +564,10 @@ fn inspect_framing(in headers: Vec[Header]) -> FramingInfo fails HttpError {
             cl_val = parsed
         }
     }
+    if has_te and ((!last_was_chunked) or (chunked_count != 1usize)) {
+        fail HttpError.InvalidChunked
+    }
+    let is_chunked = has_te and last_was_chunked
     if is_chunked and has_cl {
         fail HttpError.InvalidHeader
     }
@@ -576,7 +630,11 @@ fn is_forbidden_trailer_name(name: Str) -> bool {
         str.eq_ignore_ascii_case(name, "If-None-Match") or
         str.eq_ignore_ascii_case(name, "If-Modified-Since") or
         str.eq_ignore_ascii_case(name, "If-Unmodified-Since") or
-        str.eq_ignore_ascii_case(name, "If-Range")
+        str.eq_ignore_ascii_case(name, "If-Range") or
+        str.eq_ignore_ascii_case(name, "Connection") or
+        str.eq_ignore_ascii_case(name, "Keep-Alive") or
+        str.eq_ignore_ascii_case(name, "Proxy-Connection") or
+        str.eq_ignore_ascii_case(name, "Upgrade")
 }
 
 fn validate_trailer_name(name: Str) fails HttpError {
@@ -586,8 +644,7 @@ fn validate_trailer_name(name: Str) fails HttpError {
     }
 }
 
-// Encodes body bytes and trailer headers using HTTP/1.1 chunked transfer encoding.
-pub fn encode_chunked_with_trailers(body: view [u8], in trailers: Vec[Header]) -> Vec[u8] needs Alloc fails HttpError {
+fn validate_trailers(in trailers: Vec[Header]) -> usize fails HttpError {
     let tcount = Vec.len(trailers)
     if tcount > MAX_HEADERS {
         fail HttpError.TooManyHeaders
@@ -606,6 +663,13 @@ pub fn encode_chunked_with_trailers(body: view [u8], in trailers: Vec[Header]) -
         }
         trailer_bytes = trailer_bytes + nlen + vlen + 4usize
     }
+    trailer_bytes
+}
+
+// Encodes body bytes and trailer headers using HTTP/1.1 chunked transfer encoding.
+pub fn encode_chunked_with_trailers(body: view [u8], in trailers: Vec[Header]) -> Vec[u8] needs Alloc fails HttpError {
+    let tcount = Vec.len(trailers)
+    let trailer_bytes = validate_trailers(in trailers)?
     let n = Slice.len(body)
     let extra = trailer_bytes + 32usize
     if n > (usize.MAX - extra) {
@@ -714,10 +778,6 @@ fn split_and_validate_trailer_line(tline: Str) -> (Str, Str) fails HttpError {
     validate_trailer_name(name)?
     validate_header_value(val)?
     (name, val)
-}
-
-fn validate_trailer_line(tline: Str) fails HttpError {
-    let (_, _) = split_and_validate_trailer_line(tline)?
 }
 
 fn parse_trailer_line(tline: Str) -> Header needs Alloc fails HttpError {
@@ -885,6 +945,7 @@ fn parse_request_head(raw: view [u8], hdr_end: usize) -> (Request, FramingInfo) 
             version: String.from_str(version_s),
             headers: move headers,
             body: Vec.[u8].new(),
+            trailers: Vec.[Header].new(),
         },
         framing,
     )
@@ -961,6 +1022,7 @@ fn parse_response_head(raw: view [u8], hdr_end: usize) -> (Response, FramingInfo
             reason: String.from_str(reason_s),
             headers: move headers,
             body: Vec.[u8].new(),
+            trailers: Vec.[Header].new(),
         },
         framing,
     )
@@ -1010,9 +1072,10 @@ fn read_chunked_from_stream(
     inout buf: Vec[u8],
     body_start: usize,
     max_body: usize,
-) -> Vec[u8] needs Alloc fails HttpError {
+) -> (Vec[u8], Vec[Header]) needs Alloc fails HttpError {
     var scratch = HttpReadBuf.{ ..zeroed }
     var out = Vec.[u8].new()
+    var trailers = Vec.[Header].new()
     var cursor = body_start
     var phase: u8 = 0u8
     var rem_chunk: usize = 0usize
@@ -1075,7 +1138,7 @@ fn read_chunked_from_stream(
             match find_crlf(Vec.as_slice(buf), cursor, total) {
                 .Some(t_end) => {
                     if t_end == cursor {
-                        return move out
+                        return (move out, move trailers)
                     }
                     let tline = Slice.sub(Vec.as_slice(buf), cursor, t_end)
                     trailer_count = trailer_count + 1usize
@@ -1086,7 +1149,8 @@ fn read_chunked_from_stream(
                     if trailer_bytes > MAX_HEADER_BYTES {
                         fail HttpError.HeaderTooLarge
                     }
-                    validate_trailer_line(tline)?
+                    let thdr = parse_trailer_line(tline)?
+                    Vec.push(inout trailers, move thdr)
                     cursor = t_end + 2usize
                     continue
                 }
@@ -1154,7 +1218,9 @@ fn read_response_from_stream(
     let no_body = no_body_method or (resp.status < 200u16) or (resp.status == 204u16) or (resp.status == 304u16)
     if !no_body {
         if framing.is_chunked {
-            resp.body = read_chunked_from_stream(in stream, inout buf, body_start, max_body)?
+            let (ch_body, ch_trailers) = read_chunked_from_stream(in stream, inout buf, body_start, max_body)?
+            resp.body = move ch_body
+            resp.trailers = move ch_trailers
         } else if framing.has_content_length {
             if framing.content_length > u64.from(max_body) {
                 fail HttpError.BodyTooLarge
@@ -1207,7 +1273,9 @@ impl Request {
         let body_slice = Slice.sub(raw, body_start, Slice.len(raw))
 
         if framing.is_chunked {
-            req.body = decode_chunked(body_slice, max_body)?
+            let (ch_body, ch_trailers) = decode_chunked_with_trailers(body_slice, max_body)?
+            req.body = move ch_body
+            req.trailers = move ch_trailers
         } else if framing.has_content_length {
             if framing.content_length > u64.from(max_body) {
                 fail HttpError.BodyTooLarge
@@ -1250,6 +1318,12 @@ impl Request {
         if framing.has_content_length and (framing.content_length != u64.from(Vec.len(req.body))) {
             fail HttpError.InvalidHeader
         }
+        if Vec.len(req.trailers) > 0usize {
+            if !framing.is_chunked {
+                fail HttpError.InvalidHeader
+            }
+            let _ = validate_trailers(in req.trailers)?
+        }
 
         var out = Vec.[u8].with_capacity(128usize + Vec.len(req.body))
         Vec.extend_from_slice(inout out, method_s)
@@ -1273,7 +1347,11 @@ impl Request {
         Vec.extend_from_slice(inout out, "\r\n")
 
         if framing.is_chunked {
-            let chunked = encode_chunked(Vec.as_slice(req.body))
+            let chunked = if Vec.len(req.trailers) > 0usize {
+                encode_chunked_with_trailers(Vec.as_slice(req.body), in req.trailers)?
+            } else {
+                encode_chunked(Vec.as_slice(req.body))
+            }
             Vec.extend_from_slice(inout out, Vec.as_slice(chunked))
         } else if Vec.len(req.body) > 0usize {
             Vec.extend_from_slice(inout out, Vec.as_slice(req.body))
@@ -1290,7 +1368,9 @@ impl Request {
         let body_start = hdr_end + 4usize
 
         if framing.is_chunked {
-            req.body = read_chunked_from_stream(in stream, inout buf, body_start, max_body)?
+            let (ch_body, ch_trailers) = read_chunked_from_stream(in stream, inout buf, body_start, max_body)?
+            req.body = move ch_body
+            req.trailers = move ch_trailers
         } else if framing.has_content_length {
             if framing.content_length > u64.from(max_body) {
                 fail HttpError.BodyTooLarge
@@ -1323,6 +1403,7 @@ impl Request {
                 reason: String.new(),
                 headers: Vec.[Header].new(),
                 body: Vec.[u8].new(),
+                trailers: Vec.[Header].new(),
             }
         }
         let _ = tcp.TcpStream.close(inout stream)
@@ -1334,8 +1415,12 @@ impl Request {
 }
 
 impl Response {
-    // Parses an HTTP/1.1 response with a configurable body byte cap.
-    pub fn parse_limited(raw: view [u8], max_body: usize) -> Response needs Alloc fails HttpError {
+    // Parses an HTTP/1.1 response with request-method framing and a body byte cap.
+    pub fn parse_for_method_limited(
+        raw: view [u8],
+        is_head: bool,
+        max_body: usize,
+    ) -> Response needs Alloc fails HttpError {
         let hdr_end = match find_header_end(raw) {
             .Some(idx) => idx,
             .None => {
@@ -1351,10 +1436,12 @@ impl Response {
         let body_start = hdr_end + 4usize
         let body_slice = Slice.sub(raw, body_start, Slice.len(raw))
 
-        let no_body_status = (resp.status < 200u16) or (resp.status == 204u16) or (resp.status == 304u16)
-        if !no_body_status {
+        let no_body = is_head or (resp.status < 200u16) or (resp.status == 204u16) or (resp.status == 304u16)
+        if !no_body {
             if framing.is_chunked {
-                resp.body = decode_chunked(body_slice, max_body)?
+                let (ch_body, ch_trailers) = decode_chunked_with_trailers(body_slice, max_body)?
+                resp.body = move ch_body
+                resp.trailers = move ch_trailers
             } else if framing.has_content_length {
                 if framing.content_length > u64.from(max_body) {
                     fail HttpError.BodyTooLarge
@@ -1378,6 +1465,16 @@ impl Response {
         }
 
         move resp
+    }
+
+    // Parses an HTTP/1.1 response with request-method framing and DEFAULT_MAX_BODY.
+    pub fn parse_for_method(raw: view [u8], is_head: bool) -> Response needs Alloc fails HttpError {
+        Response.parse_for_method_limited(raw, is_head, DEFAULT_MAX_BODY)?
+    }
+
+    // Parses an HTTP/1.1 response with a configurable body byte cap.
+    pub fn parse_limited(raw: view [u8], max_body: usize) -> Response needs Alloc fails HttpError {
+        Response.parse_for_method_limited(raw, false, max_body)?
     }
 
     // Parses an HTTP/1.1 response using DEFAULT_MAX_BODY as the body cap.
@@ -1412,6 +1509,12 @@ impl Response {
         } else if framing.has_content_length and (framing.content_length != u64.from(Vec.len(resp.body))) {
             fail HttpError.InvalidHeader
         }
+        if Vec.len(resp.trailers) > 0usize {
+            if no_body_status or (!framing.is_chunked) {
+                fail HttpError.InvalidHeader
+            }
+            let _ = validate_trailers(in resp.trailers)?
+        }
 
         var out = Vec.[u8].with_capacity(128usize + Vec.len(resp.body))
         let status_line = String.fmt("{} {} {}\r\n", version_s, u64.from(resp.status), reason_s)
@@ -1431,7 +1534,11 @@ impl Response {
         Vec.extend_from_slice(inout out, "\r\n")
 
         if framing.is_chunked {
-            let chunked = encode_chunked(Vec.as_slice(resp.body))
+            let chunked = if Vec.len(resp.trailers) > 0usize {
+                encode_chunked_with_trailers(Vec.as_slice(resp.body), in resp.trailers)?
+            } else {
+                encode_chunked(Vec.as_slice(resp.body))
+            }
             Vec.extend_from_slice(inout out, Vec.as_slice(chunked))
         } else if Vec.len(resp.body) > 0usize {
             Vec.extend_from_slice(inout out, Vec.as_slice(resp.body))
@@ -2509,7 +2616,13 @@ fn write_http_bytes[W: stream.Write](inout writer: W, src: view [u8]) needs Allo
     }
 }
 
-fn write_chunked_body_to[W: stream.Write](inout writer: W, body: view [u8]) needs Alloc fails HttpError {
+fn write_chunked_body_to[W: stream.Write](
+    inout writer: W,
+    body: view [u8],
+    in trailers: Vec[Header],
+) needs Alloc fails HttpError {
+    let tcount = Vec.len(trailers)
+    let _ = validate_trailers(in trailers)?
     let n = Slice.len(body)
     if n > 0usize {
         var scratch = HexScratch.{ ..zeroed }
@@ -2520,7 +2633,14 @@ fn write_chunked_body_to[W: stream.Write](inout writer: W, body: view [u8]) need
         write_http_bytes(inout writer, body)?
         write_http_bytes(inout writer, "\r\n")?
     }
-    write_http_bytes(inout writer, "0\r\n\r\n")?
+    write_http_bytes(inout writer, "0\r\n")?
+    for i in 0usize..tcount {
+        write_http_bytes(inout writer, String.as_str(trailers[i].name))?
+        write_http_bytes(inout writer, ": ")?
+        write_http_bytes(inout writer, String.as_str(trailers[i].value))?
+        write_http_bytes(inout writer, "\r\n")?
+    }
+    write_http_bytes(inout writer, "\r\n")?
 }
 
 // Validates and streams an HTTP/1.1 request directly into any std/io/stream.Write sink.
@@ -2544,6 +2664,12 @@ pub fn write_request[W: stream.Write](inout writer: W, in req: Request) needs Al
     if framing.has_content_length and (framing.content_length != u64.from(Vec.len(req.body))) {
         fail HttpError.InvalidHeader
     }
+    if Vec.len(req.trailers) > 0usize {
+        if !framing.is_chunked {
+            fail HttpError.InvalidHeader
+        }
+        let _ = validate_trailers(in req.trailers)?
+    }
 
     write_http_bytes(inout writer, method_s)?
     write_http_bytes(inout writer, " ")?
@@ -2566,7 +2692,7 @@ pub fn write_request[W: stream.Write](inout writer: W, in req: Request) needs Al
     write_http_bytes(inout writer, "\r\n")?
 
     if framing.is_chunked {
-        write_chunked_body_to(inout writer, Vec.as_slice(req.body))?
+        write_chunked_body_to(inout writer, Vec.as_slice(req.body), in req.trailers)?
     } else if Vec.len(req.body) > 0usize {
         write_http_bytes(inout writer, Vec.as_slice(req.body))?
     }
@@ -2599,6 +2725,12 @@ pub fn write_response[W: stream.Write](inout writer: W, in resp: Response) needs
     } else if framing.has_content_length and (framing.content_length != u64.from(Vec.len(resp.body))) {
         fail HttpError.InvalidHeader
     }
+    if Vec.len(resp.trailers) > 0usize {
+        if no_body_status or (!framing.is_chunked) {
+            fail HttpError.InvalidHeader
+        }
+        let _ = validate_trailers(in resp.trailers)?
+    }
 
     let status_line = String.fmt("{} {} {}\r\n", version_s, u64.from(resp.status), reason_s)
     write_http_bytes(inout writer, String.as_str(status_line))?
@@ -2617,7 +2749,7 @@ pub fn write_response[W: stream.Write](inout writer: W, in resp: Response) needs
     write_http_bytes(inout writer, "\r\n")?
 
     if framing.is_chunked {
-        write_chunked_body_to(inout writer, Vec.as_slice(resp.body))?
+        write_chunked_body_to(inout writer, Vec.as_slice(resp.body), in resp.trailers)?
     } else if Vec.len(resp.body) > 0usize {
         write_http_bytes(inout writer, Vec.as_slice(resp.body))?
     }
@@ -2663,9 +2795,10 @@ fn read_chunked_from_reader[R: stream.Read](
     inout buf: Vec[u8],
     body_start: usize,
     max_body: usize,
-) -> Vec[u8] needs Alloc fails HttpError {
+) -> (Vec[u8], Vec[Header]) needs Alloc fails HttpError {
     var scratch = HttpReadBuf.{ ..zeroed }
     var out = Vec.[u8].new()
+    var trailers = Vec.[Header].new()
     var cursor = body_start
     var state: u8 = 0u8
     var rem_chunk: usize = 0usize
@@ -2725,7 +2858,7 @@ fn read_chunked_from_reader[R: stream.Read](
                 .Some(t_end) => {
                     if t_end == cursor {
                         compact_buf(inout buf, t_end + 2usize)
-                        return move out
+                        return (move out, move trailers)
                     }
                     let tline = Slice.sub(Vec.as_slice(buf), cursor, t_end)
                     trailer_count = trailer_count + 1usize
@@ -2736,7 +2869,8 @@ fn read_chunked_from_reader[R: stream.Read](
                     if trailer_bytes > MAX_HEADER_BYTES {
                         fail HttpError.HeaderTooLarge
                     }
-                    validate_trailer_line(tline)?
+                    let thdr = parse_trailer_line(tline)?
+                    Vec.push(inout trailers, move thdr)
                     cursor = t_end + 2usize
                     continue
                 }
@@ -2825,7 +2959,9 @@ pub fn read_request_buffered[R: stream.Read](
     let body_start = hdr_end + 4usize
 
     if framing.is_chunked {
-        req.body = read_chunked_from_reader(inout reader, inout buf, body_start, max_body)?
+        let (ch_body, ch_trailers) = read_chunked_from_reader(inout reader, inout buf, body_start, max_body)?
+        req.body = move ch_body
+        req.trailers = move ch_trailers
     } else if framing.has_content_length {
         if framing.content_length > u64.from(max_body) {
             fail HttpError.BodyTooLarge
@@ -2862,7 +2998,9 @@ pub fn read_response_buffered[R: stream.Read](
     if no_body {
         compact_buf(inout buf, body_start)
     } else if framing.is_chunked {
-        resp.body = read_chunked_from_reader(inout reader, inout buf, body_start, max_body)?
+        let (ch_body, ch_trailers) = read_chunked_from_reader(inout reader, inout buf, body_start, max_body)?
+        resp.body = move ch_body
+        resp.trailers = move ch_trailers
     } else if framing.has_content_length {
         if framing.content_length > u64.from(max_body) {
             fail HttpError.BodyTooLarge
@@ -2927,6 +3065,7 @@ fn empty_request() -> Request {
         version: String.new(),
         headers: Vec.[Header].new(),
         body: Vec.[u8].new(),
+        trailers: Vec.[Header].new(),
     }
 }
 
@@ -2937,6 +3076,7 @@ fn empty_response() -> Response {
         reason: String.new(),
         headers: Vec.[Header].new(),
         body: Vec.[u8].new(),
+        trailers: Vec.[Header].new(),
     }
 }
 
@@ -3179,6 +3319,7 @@ test "http11 framing header validation chunked encoding body limits and loopback
                 reason: String.from_str("OK"),
                 headers: move r_hdrs,
                 body: move r_body,
+                trailers: Vec.[Header].new(),
             }
             Response.write(in conn, in reply) catch |_| { assert(false) }
             assert(tcp.TcpStream.close(inout conn) == 0)
@@ -3194,6 +3335,7 @@ test "http11 framing header validation chunked encoding body limits and loopback
             version: String.from_str("HTTP/1.1"),
             headers: move c_hdrs,
             body: move c_body,
+            trailers: Vec.[Header].new(),
         }
         let client_resp = Request.send(addr.SocketAddrV4.localhost(port), in client_req, 4096usize) catch |_| {
             assert(false)
@@ -3235,6 +3377,7 @@ test "http11 framing header validation chunked encoding body limits and loopback
             version: String.from_str("HTTP/1.1"),
             headers: move h_hdrs,
             body: Vec.[u8].new(),
+            trailers: Vec.[Header].new(),
         }
         let head_resp = Request.send(addr.SocketAddrV4.localhost(port), in head_req, 64usize) catch |_| {
             assert(false)
