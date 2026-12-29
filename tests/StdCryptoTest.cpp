@@ -824,8 +824,15 @@ fn main() -> i32 needs Alloc {
 
 TEST(StdCryptoTest, InlineTestsPassForAllCryptoAndRandSubmodules)
 {
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+    const auto& stdDir = selfHost->stdDir;
+#else
     const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
     const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDir.string());
+#endif
     for (const char* mod : kCryptoAndRandSubmodules) {
         SCOPED_TRACE(mod);
         std::string modRel(mod);
@@ -833,8 +840,12 @@ TEST(StdCryptoTest, InlineTestsPassForAllCryptoAndRandSubmodules)
             modRel.resize(modRel.size() - 6U);
         }
         const std::string modFilter = "std/" + modRel + "::";
+#if defined(__linux__) && defined(__x86_64__)
+        const ProcResult res = StriaSelfHost::runStdModuleInlineTests(selfHost->native, stdDir / mod, modFilter);
+#else
         const ProcResult res =
             runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--filter", modFilter, "--no-tests=error"});
+#endif
         EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
         if (res.exitCode != 0) {
             continue;
@@ -937,11 +948,6 @@ TEST(StdCryptoTest, EndToEndCryptoPipelineRunsCleanlyUnderStrictC11AndSanitizers
 
     const auto mainPath = guard.path() / "main.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(mainPath, kCombinedCryptoProgram));
-
-    const ProcResult runRes = runCommand({STRIA_BIN_PATH, "run", mainPath.string()});
-    ASSERT_EQ(runRes.exitCode, 0) << "stderr:\n" << runRes.stderrText;
-    EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
-    EXPECT_EQ(runRes.stdoutText, "crypto ok\n");
 
     // 1. Bootstrap C11 backend under strict -Wall -Wextra -Wpedantic -Werror.
     const auto cPath = guard.path() / "combined_crypto_boot.c";

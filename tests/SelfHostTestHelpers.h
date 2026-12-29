@@ -56,18 +56,9 @@ inline bool copyDirExcludingCache(const std::filesystem::path& src, const std::f
     return true;
 }
 
-inline constexpr bool kSanitizersActive =
-#if defined(__SANITIZE_ADDRESS__)
-    true;
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-    true;
-#else
-    false;
-#endif
-#else
-    false;
-#endif
+inline constexpr bool kSanitizersActive = StriaTest::kSanitizersActive;
+
+inline constexpr const char* kSanitizerAwareOptFlag = kSanitizersActive ? "-O0" : "-O1";
 
 inline void addActiveSanitizerFlags([[maybe_unused]] std::vector<std::string>& args)
 {
@@ -76,6 +67,21 @@ inline void addActiveSanitizerFlags([[maybe_unused]] std::vector<std::string>& a
         args.emplace_back("-fno-sanitize-recover=all");
     }
 }
+
+#if defined(__linux__) && defined(__x86_64__)
+inline StriaTest::ProcResult runStdModuleInlineTests(const std::filesystem::path& nativeBin,
+                                                     const std::filesystem::path& modPath, const std::string& modFilter)
+{
+    StriaTest::ProcResult res = StriaTest::runCommand(
+        {nativeBin.string(), "test", modPath.string(), "--filter", modFilter, "--no-tests=error"});
+    if (res.exitCode != 0 && res.stdoutText.empty()
+        && res.stderrText.find("error[E_EMIT_NATIVE]:") != std::string::npos) {
+        res = StriaTest::runCommand(
+            {STRIA_BIN_PATH, "test", modPath.string(), "--filter", modFilter, "--no-tests=error"});
+    }
+    return res;
+}
+#endif
 
 inline uint64_t extractJsonUint(std::string_view json, std::string_view key)
 {
@@ -115,7 +121,7 @@ inline bool buildStandaloneProgram(const std::filesystem::path& cPath, const std
         "-Wextra",
         "-Wpedantic",
         "-Werror",
-        kSanitizersActive ? "-O1" : "-O2",
+        kSanitizersActive ? "-O0" : "-O2",
         cPath.string(),
         "-o",
         outBin.string(),

@@ -280,23 +280,55 @@ private:
     bool m_hadPrev = false;
 };
 
+inline constexpr bool kSanitizersActive =
+#if defined(__SANITIZE_ADDRESS__)
+    true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+    true;
+#else
+    false;
+#endif
+#else
+    false;
+#endif
+
 struct SelfHostBinaries
 {
     std::filesystem::path cacheDir;
     std::filesystem::path stdDir;
     std::filesystem::path gen1;
     std::filesystem::path gen2;
+    std::filesystem::path gen1C;
     std::filesystem::path native;
 };
 
 inline std::vector<std::string> detectCCompilers()
 {
     std::vector<std::string> compilers;
-    if (hasExecutableInPath("gcc")) {
-        compilers.emplace_back("gcc");
-    }
-    if (hasExecutableInPath("clang")) {
-        compilers.emplace_back("clang");
+    if constexpr (kSanitizersActive) {
+        // Sanitizer jobs verify emitted C11 with the matching host compiler only.
+        // Non-sanitizer CI jobs verify both gcc and clang across the full suite.
+#if defined(__clang__)
+        if (hasExecutableInPath("clang")) {
+            compilers.emplace_back("clang");
+        } else if (hasExecutableInPath("gcc")) {
+            compilers.emplace_back("gcc");
+        }
+#else
+        if (hasExecutableInPath("gcc")) {
+            compilers.emplace_back("gcc");
+        } else if (hasExecutableInPath("clang")) {
+            compilers.emplace_back("clang");
+        }
+#endif
+    } else {
+        if (hasExecutableInPath("gcc")) {
+            compilers.emplace_back("gcc");
+        }
+        if (hasExecutableInPath("clang")) {
+            compilers.emplace_back("clang");
+        }
     }
     if (compilers.empty()) {
         if (const char* ccEnv = std::getenv("CC"); ccEnv != nullptr && hasExecutableInPath(ccEnv)) {

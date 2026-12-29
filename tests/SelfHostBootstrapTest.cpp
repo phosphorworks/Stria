@@ -68,7 +68,9 @@ bool parseSpirvWordsFromStdout(std::string_view text, std::vector<uint32_t>& wor
 
 TEST(SelfHostBootstrapTest, InlineUnitTestsPassCleanly)
 {
-    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv pinStdDir("STRIA_STD_DIR", selfHost->stdDir.string());
     const auto dir = StriaTest::makeUniqueTempDir("stria_selfhost_boot_unit");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
@@ -78,7 +80,7 @@ TEST(SelfHostBootstrapTest, InlineUnitTestsPassCleanly)
     ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
         << copyErr;
 
-    const ProcResult res = runCommand({STRIA_BIN_PATH, "test", projDir.string()});
+    const ProcResult res = runCommand({selfHost->native.string(), "test", projDir.string()});
     ASSERT_EQ(res.exitCode, 0) << "stderr:\n" << res.stderrText << "\nstdout:\n" << res.stdoutText;
     EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
     EXPECT_NE(res.stdoutText.find("PASS intern::"), std::string::npos) << res.stdoutText;
@@ -128,16 +130,8 @@ TEST(SelfHostBootstrapTest, FixedPointSelfCompilationMatchesByteForByte)
             ADD_FAILURE() << "self-host bootstrap failed with " << cc << ":\n" << selfHost.error();
             continue;
         }
-        const std::filesystem::path& gen1Bin = selfHost->gen1;
+        const std::filesystem::path& gen1C = selfHost->gen1C;
         const std::filesystem::path& gen2Bin = selfHost->gen2;
-
-        const auto gen1C = guard.path() / ("gen1_" + std::to_string(i) + ".c");
-        const ProcResult gen1Emit = runCommand({gen1Bin.string(), "emit-c", projDir.string(), "-o", gen1C.string()});
-        EXPECT_EQ(gen1Emit.exitCode, 0) << cc << " gen1 emit-c stderr:\n" << gen1Emit.stderrText;
-        EXPECT_TRUE(gen1Emit.stderrText.empty()) << cc << " gen1 emit-c stderr:\n" << gen1Emit.stderrText;
-        if (gen1Emit.exitCode != 0) {
-            continue;
-        }
 
         const auto gen2C = guard.path() / ("gen2_" + std::to_string(i) + ".c");
         const ProcResult gen2Emit = runCommand({gen2Bin.string(), "emit-c", projDir.string(), "-o", gen2C.string()});
@@ -504,16 +498,20 @@ TEST(SelfHostBootstrapTest, SharedSelfHostCacheBuildsAndReusesGen2AndNative)
 
     struct stat gen1StatFirst{};
     struct stat gen2StatFirst{};
+    struct stat gen1CStatFirst{};
     ASSERT_EQ(::stat(gen2First->gen1.c_str(), &gen1StatFirst), 0);
     ASSERT_EQ(::stat(gen2First->gen2.c_str(), &gen2StatFirst), 0);
+    ASSERT_EQ(::stat(gen2First->gen1C.c_str(), &gen1CStatFirst), 0);
 
     const auto gen2Second = StriaTest::ensureSelfHostGen2();
     ASSERT_TRUE(gen2Second.has_value()) << gen2Second.error();
 
     struct stat gen1StatSecond{};
     struct stat gen2StatSecond{};
+    struct stat gen1CStatSecond{};
     ASSERT_EQ(::stat(gen2Second->gen1.c_str(), &gen1StatSecond), 0);
     ASSERT_EQ(::stat(gen2Second->gen2.c_str(), &gen2StatSecond), 0);
+    ASSERT_EQ(::stat(gen2Second->gen1C.c_str(), &gen1CStatSecond), 0);
 
     std::error_code canonEc;
     const auto canonCacheRoot = std::filesystem::weakly_canonical(std::filesystem::path(STRIA_TEST_CACHE_DIR), canonEc);
@@ -524,14 +522,18 @@ TEST(SelfHostBootstrapTest, SharedSelfHostCacheBuildsAndReusesGen2AndNative)
     EXPECT_EQ(gen2First->stdDir, gen2First->cacheDir / "std");
     EXPECT_EQ(gen2First->gen1, gen2Second->gen1);
     EXPECT_EQ(gen2First->gen2, gen2Second->gen2);
+    EXPECT_EQ(gen2First->gen1C, gen2Second->gen1C);
     EXPECT_EQ(gen2First->cacheDir.parent_path(), expectedCacheRoot);
     EXPECT_TRUE(std::filesystem::is_directory(gen2First->stdDir));
     EXPECT_TRUE(std::filesystem::exists(gen2First->gen1));
     EXPECT_TRUE(std::filesystem::exists(gen2First->gen2));
+    EXPECT_TRUE(std::filesystem::exists(gen2First->gen1C));
     EXPECT_EQ(gen1StatFirst.st_dev, gen1StatSecond.st_dev);
     EXPECT_EQ(gen1StatFirst.st_ino, gen1StatSecond.st_ino);
     EXPECT_EQ(gen2StatFirst.st_dev, gen2StatSecond.st_dev);
     EXPECT_EQ(gen2StatFirst.st_ino, gen2StatSecond.st_ino);
+    EXPECT_EQ(gen1CStatFirst.st_dev, gen1CStatSecond.st_dev);
+    EXPECT_EQ(gen1CStatFirst.st_ino, gen1CStatSecond.st_ino);
 
     const auto nativeFirst = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(nativeFirst.has_value()) << nativeFirst.error();

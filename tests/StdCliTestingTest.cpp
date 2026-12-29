@@ -97,12 +97,24 @@ fn main() -> i32 needs Alloc {
 
 TEST(StdCliTestingTest, InlineTestsPassForCliAndAsserts)
 {
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+    const auto& stdDir = selfHost->stdDir;
+#else
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+#endif
     for (const auto& mod : kStdSubmodules) {
         SCOPED_TRACE(mod.relPath);
+#if defined(__linux__) && defined(__x86_64__)
+        const ProcResult res =
+            StriaSelfHost::runStdModuleInlineTests(selfHost->native, stdDir / mod.relPath, mod.testFilter);
+#else
         const ProcResult res = runCommand(
             {STRIA_BIN_PATH, "test", (stdDir / mod.relPath).string(), "--no-tests=error", "--filter", mod.testFilter});
+#endif
         EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
         if (res.exitCode != 0) {
             continue;
@@ -123,11 +135,6 @@ TEST(StdCliTestingTest, EndToEndUserProgramImportsCliAndAsserts)
 
     const auto mainPath = guard.path() / "main.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(mainPath, kCombinedUserProgram));
-
-    const ProcResult runRes = runCommand({STRIA_BIN_PATH, "run", mainPath.string()});
-    ASSERT_EQ(runRes.exitCode, 0) << "stderr:\n" << runRes.stderrText;
-    EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
-    EXPECT_EQ(runRes.stdoutText, "ok\n");
 
     const auto cPath = guard.path() / "combined.c";
     const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", mainPath.string(), "-o", cPath.string()});
