@@ -3,24 +3,134 @@
 
 module std/sync/mutex
 
+import std/sync/futex as futex
+
+const MUTEX_LOCKED: u32 = 1u32
+const MUTEX_WAITER_INC: u32 = 2u32
+const MUTEX_SPIN_LIMIT: u32 = 16u32
+
 pub struct Mutex[T: Send] {
+    state: Atomic[u32],
+    wake: futex.Futex,
     inner: WeakLock[T],
+}
+
+fn try_lock_raw(in state: Atomic[u32]) -> bool {
+    loop {
+        let cur = Atomic.load(state, .relaxed)
+        if (cur & MUTEX_LOCKED) != 0u32 {
+            return false
+        }
+        if Atomic.compare_exchange_weak(state, cur, cur | MUTEX_LOCKED, .acquire, .relaxed) {
+            return true
+        }
+        futex.spin_loop_hint()
+    }
+}
+
+fn lock_raw(in state: Atomic[u32], in wake: futex.Futex) {
+    if Atomic.compare_exchange(state, 0u32, MUTEX_LOCKED, .acquire, .relaxed) {
+        return
+    }
+    var spins: u32 = 0u32
+    loop {
+        if try_lock_raw(in state) {
+            return
+        }
+        if spins >= MUTEX_SPIN_LIMIT {
+            break
+        }
+        spins = spins + 1u32
+        if spins <= 8u32 {
+            futex.spin_loop_hint()
+        } else {
+            futex.yield_now()
+        }
+    }
+    let _ = Atomic.fetch_add(state, MUTEX_WAITER_INC, .seq_cst)
+    loop {
+        let snap = futex.Futex.load(in wake)
+        loop {
+            let cur = Atomic.load(state, .seq_cst)
+            if (cur & MUTEX_LOCKED) != 0u32 {
+                break
+            }
+            if Atomic.compare_exchange(state, cur, (cur - MUTEX_WAITER_INC) | MUTEX_LOCKED, .seq_cst, .acquire) {
+                return
+            }
+        }
+        let _ = futex.Futex.wait(in wake, snap)
+    }
+}
+
+fn unlock_raw(in state: Atomic[u32], in wake: futex.Futex) {
+    let prev = Atomic.fetch_sub(state, MUTEX_LOCKED, .seq_cst)
+    assert((prev & MUTEX_LOCKED) != 0u32)
+    if (prev & (~MUTEX_LOCKED)) != 0u32 {
+        let _ = futex.Futex.notify_one(in wake)
+    }
 }
 
 impl[T: Send] Mutex[T] {
     // Wraps val in a thread-safe Mutex.
     pub fn new(move val: T) -> Self {
-        Self.{ inner: WeakLock.[T].new(move val) }
+        Self.{
+            state: Atomic.[u32].new(0u32),
+            wake: futex.Futex.new(0u32),
+            inner: WeakLock.[T].new(move val),
+        }
     }
 
-    // Acquires mutex m, runs f with exclusive mutable access, and returns the result.
-    pub fn with_lock[R](in m: Self, f: fn mut(inout T) -> R) -> R {
+    // Returns true when any thread currently holds mutex m.
+    pub fn is_locked(in m: Self) -> bool {
+        (Atomic.load(m.state, .acquire) & MUTEX_LOCKED) != 0u32
+    }
+
+    // Attempts to acquire mutex m without blocking, running f if acquired.
+    pub fn try_lock[R](in m: Self, f: fn mut(inout T) -> R) -> Option[R] {
+        if !try_lock_raw(in m.state) {
+            return Option.[R].None
+        }
         var cb = f
         var out = Option.[R].None
         weak_section(m.inner) {
         } upgrade |inout v| {
             out = Option.[R].Some(cb(inout v))
         }
+        unlock_raw(in m.state, in m.wake)
+        move out
+    }
+
+    // Attempts to acquire mutex m without blocking, running f with exclusive access.
+    pub fn try_with_lock[R](in m: Self, f: fn mut(inout T) -> R) -> Option[R] {
+        Self.try_lock.[R](in m, f)
+    }
+
+    // Attempts to acquire mutex m without blocking, running an allocating closure f.
+    pub fn try_with_lock_alloc[R](in m: Self, f: fn mut(inout T) -> R needs Alloc) -> Option[R] needs Alloc {
+        if !try_lock_raw(in m.state) {
+            return Option.[R].None
+        }
+        var cb = f
+        var out = Option.[R].None
+        weak_section(m.inner) {
+        } upgrade |inout v| {
+            out = Option.[R].Some(cb(inout v))
+        }
+        unlock_raw(in m.state, in m.wake)
+        move out
+    }
+
+    // Acquires mutex m, runs f with exclusive mutable access, and returns the result.
+    pub fn with_lock[R](in m: Self, f: fn mut(inout T) -> R) -> R {
+        var cb = f
+        var out = Option.[R].None
+        lock_raw(in m.state, in m.wake)
+        weak_section(m.inner) {
+        } upgrade |inout v| {
+            out = Option.[R].Some(cb(inout v))
+        }
+        unlock_raw(in m.state, in m.wake)
         match move out {
             .Some(res) => move res,
             .None => {
@@ -34,10 +144,12 @@ impl[T: Send] Mutex[T] {
     pub fn with_lock_alloc[R](in m: Self, f: fn mut(inout T) -> R needs Alloc) -> R needs Alloc {
         var cb = f
         var out = Option.[R].None
+        lock_raw(in m.state, in m.wake)
         weak_section(m.inner) {
         } upgrade |inout v| {
             out = Option.[R].Some(cb(inout v))
         }
+        unlock_raw(in m.state, in m.wake)
         match move out {
             .Some(res) => move res,
             .None => {
@@ -50,6 +162,7 @@ impl[T: Send] Mutex[T] {
     // Replaces the value protected by mutex m with val.
     pub fn set(in m: Self, move val: T) {
         var next = Option.[T].Some(move val)
+        lock_raw(in m.state, in m.wake)
         weak_section(m.inner) {
         } upgrade |inout v| {
             match move next {
@@ -59,6 +172,7 @@ impl[T: Send] Mutex[T] {
                 .None => {},
             }
         }
+        unlock_raw(in m.state, in m.wake)
     }
 }
 
@@ -67,11 +181,84 @@ impl[T: Plain] Mutex[T] {
     pub fn get(in m: Self) -> T {
         Self.with_lock(in m, |inout v| v)
     }
+
+    // Attempts to copy the Plain value protected by mutex m without blocking.
+    pub fn try_get(in m: Self) -> Option[T] {
+        Self.try_lock.[T](in m, |inout v| v)
+    }
 }
 
 test "mutex serializes concurrent mutations without races or leaks" {
     let m = Mutex.[i64].new(0i64)
     let log = Mutex.[Vec[i32]].new(Vec.[i32].new())
+
+    assert(!Mutex.is_locked(in m))
+    match Mutex.try_lock.[i64](in m, |inout x| {
+        x = x + 10i64
+        x
+    }) {
+        .Some(v) => assert(v == 10i64),
+        .None => assert(false),
+    }
+    match Mutex.try_with_lock.[i64](in m, |inout x| {
+        x = x - 10i64
+        x
+    }) {
+        .Some(v) => assert(v == 0i64),
+        .None => assert(false),
+    }
+    match Mutex.try_get(in m) {
+        .Some(v) => assert(v == 0i64),
+        .None => assert(false),
+    }
+    match Mutex.try_with_lock_alloc.[usize](in log, |inout xs| {
+        Vec.push(inout xs, 99)
+        Vec.len(xs)
+    }) {
+        .Some(n) => assert(n == 1usize),
+        .None => assert(false),
+    }
+    let _ = Mutex.with_lock.[usize](in log, |inout xs| {
+        Vec.clear(inout xs)
+        Vec.len(xs)
+    })
+
+    // Contended try_lock returns None while another task holds the mutex.
+    let held = Atomic.[u32].new(0u32)
+    let probed = Atomic.[u32].new(0u32)
+    let saw_busy = Atomic.[u32].new(0u32)
+    scope |s| {
+        let _ = Scope.spawn(inout s, par || {
+            let _ = Mutex.with_lock.[i64](in m, |inout x| {
+                Atomic.store(held, 1u32, .release)
+                loop {
+                    if Atomic.load(probed, .acquire) != 0u32 {
+                        break
+                    }
+                    futex.yield_now()
+                }
+                x
+            })
+        })
+        let _ = Scope.spawn(inout s, par || {
+            loop {
+                if Atomic.load(held, .acquire) != 0u32 {
+                    break
+                }
+                futex.yield_now()
+            }
+            let busy = match Mutex.try_lock.[i64](in m, |inout x| x) {
+                .None => true,
+                .Some(_) => false,
+            }
+            if busy and Mutex.is_locked(in m) {
+                Atomic.store(saw_busy, 1u32, .release)
+            }
+            Atomic.store(probed, 1u32, .release)
+        })
+    }
+    assert(Atomic.load(saw_busy, .acquire) == 1u32)
+    assert(!Mutex.is_locked(in m))
 
     scope |s| {
         for _ in 0..4 {

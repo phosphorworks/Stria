@@ -21,6 +21,51 @@ import std/os/windows as windows
 import std/time/duration as duration
 import std/time/instant as instant
 
+// Minimum non-zero stack size accepted by Builder (16 KiB).
+pub const MIN_STACK_SIZE: usize = 16384usize
+
+// Errors returned when validating or spawning a configured thread.
+pub enum ThreadError {
+    InvalidName,
+    InvalidStackSize,
+    SpawnFailed,
+    Unsupported,
+}
+
+// Callable unit of work moved onto a spawned thread without heap allocation.
+pub trait Runnable {
+    fn run(inout self: Self)
+}
+
+// Callable unit of work moved onto a spawned thread that requires Alloc.
+pub trait RunnableAlloc {
+    fn run(inout self: Self) needs Alloc
+}
+
+// Sets the calling thread name on OS targets that support thread naming.
+pub fn set_current_name(name: Str) {
+    match target.os {
+        .Linux => {
+            let _ = linux.set_thread_name(name)
+        }
+        .FreeBSD => {}
+        .MacOS => {}
+        .Windows => {}
+        .Wasi => {}
+    }
+}
+
+// Reads the calling thread name on OS targets that support it, or returns empty.
+pub fn get_current_name() -> String needs Alloc {
+    match target.os {
+        .Linux => linux.get_thread_name(),
+        .FreeBSD => String.new(),
+        .MacOS => String.new(),
+        .Windows => String.new(),
+        .Wasi => String.new(),
+    }
+}
+
 // Returns the number of logical CPUs available to this process.
 pub fn available_parallelism() -> usize {
     match target.os {
@@ -103,6 +148,7 @@ impl Builder {
     }
 
     // Sets the requested stack size in bytes on builder b and returns the updated builder.
+    // Builder validates stack_size during spawn, and Thread.spawn currently uses its default stack size.
     pub fn stack_size(move b: Self, bytes: usize) -> Self {
         var out = move b
         out.stack_size = bytes
@@ -117,6 +163,124 @@ impl Builder {
     // Returns the configured stack size in bytes, or 0 for the platform default.
     pub fn get_stack_size(in b: Self) -> usize {
         b.stack_size
+    }
+
+    // Validates builder configuration, rejecting interior NUL bytes in name and tiny stacks.
+    pub fn validate(in b: Self) fails ThreadError {
+        let ns = String.as_str(b.name)
+        let nlen = Slice.len(ns)
+        for i in 0usize..nlen {
+            if ns[i] == 0u8 {
+                fail ThreadError.InvalidName
+            }
+        }
+        if (b.stack_size != 0usize) and (b.stack_size < MIN_STACK_SIZE) {
+            fail ThreadError.InvalidStackSize
+        }
+    }
+
+    // Applies the builder's configured thread name to the calling thread when non-empty.
+    pub fn apply_current(in b: Self) {
+        let ns = String.as_str(b.name)
+        if Slice.len(ns) > 0usize {
+            set_current_name(ns)
+        }
+    }
+
+    // Spawns a dedicated thread running task with validated name and stack_size configuration.
+    // Applies b.name on entry where supported. Validates stack_size until Thread.spawn accepts custom stacks.
+    pub fn spawn[F: Send + Runnable](move b: Self, move task: F) -> JoinHandle[()] needs Threads fails ThreadError {
+        Self.validate(in b)?
+        match target.os {
+            .Wasi => {
+                fail ThreadError.Unsupported
+            }
+            _ => {
+                let cfg = move b
+                var job = move task
+                Thread.spawn(own || {
+                    Self.apply_current(in cfg)
+                    F.run(inout job)
+                })
+            }
+        }
+    }
+
+    // Spawns a dedicated thread running an allocating task with validated name and stack_size configuration.
+    // Applies b.name on entry where supported. Validates stack_size until Thread.spawn accepts custom stacks.
+    pub fn spawn_alloc[F: Send + RunnableAlloc](
+        move b: Self,
+        move task: F,
+    ) -> JoinHandle[()] needs Threads, Alloc fails ThreadError {
+        Self.validate(in b)?
+        match target.os {
+            .Wasi => {
+                fail ThreadError.Unsupported
+            }
+            _ => {
+                let cfg = move b
+                var job = move task
+                Thread.spawn(own || needs Alloc {
+                    Self.apply_current(in cfg)
+                    F.run(inout job)
+                })
+            }
+        }
+    }
+}
+
+struct NamedWorker {
+    observed_tid: ArcBox[Atomic[u64]],
+    observed_name_ok: ArcBox[Atomic[u32]],
+}
+
+impl RunnableAlloc for NamedWorker {
+    fn run(inout self: Self) needs Alloc {
+        let tid = current_tid()
+        let _ = ArcBox.with_ref(in self.observed_tid, |in a| {
+            Atomic.store(a, tid, .release)
+            tid
+        })
+        let actual = get_current_name()
+        let ok: u32 = match target.os {
+            .Linux => if String.as_str(actual) == "stria-worker" { 1u32 } else { 0u32 },
+            _ => 1u32,
+        }
+        let _ = ArcBox.with_ref(in self.observed_name_ok, |in a| {
+            Atomic.store(a, ok, .release)
+            ok
+        })
+    }
+}
+
+struct Utf8NameWorker {
+    observed_ok: ArcBox[Atomic[u32]],
+}
+
+impl RunnableAlloc for Utf8NameWorker {
+    fn run(inout self: Self) needs Alloc {
+        let actual = get_current_name()
+        let ok: u32 = match target.os {
+            .Linux => if String.as_str(actual) == "worker12345678" { 1u32 } else { 0u32 },
+            _ => 1u32,
+        }
+        let _ = ArcBox.with_ref(in self.observed_ok, |in a| {
+            Atomic.store(a, ok, .release)
+            ok
+        })
+    }
+}
+
+struct PlainWorker {
+    flag: ArcBox[Atomic[u32]],
+}
+
+impl Runnable for PlainWorker {
+    fn run(inout self: Self) {
+        let _ = ArcBox.with_ref(in self.flag, |in a| {
+            Atomic.store(a, 77u32, .release)
+            77u32
+        })
     }
 }
 
@@ -143,4 +307,65 @@ test "thread helpers report parallelism tid yield sleep and spawn joins cleanly"
     let child_tid = JoinHandle.join(move h)
     assert(child_tid > 0u64)
     assert(child_tid != main_tid)
+
+    // Builder.spawn and Builder.spawn_alloc validate config, apply thread name, and join cleanly.
+    let tid_slot = ArcBox.[Atomic[u64]].new(Atomic.[u64].new(0u64))
+    let name_slot = ArcBox.[Atomic[u32]].new(Atomic.[u32].new(0u32))
+    let w = NamedWorker.{
+        observed_tid: ArcBox.clone(in tid_slot),
+        observed_name_ok: ArcBox.clone(in name_slot),
+    }
+    let hb = Builder.spawn_alloc.[NamedWorker](
+        Builder.stack_size(Builder.name(Builder.new(), "stria-worker"), 131072usize),
+        move w,
+    ) catch |_| {
+        assert(false)
+        Thread.spawn(own || {})
+    }
+    JoinHandle.join(move hb)
+    let got_tid = ArcBox.with_ref(in tid_slot, |in a| Atomic.load(a, .acquire))
+    let got_name_ok = ArcBox.with_ref(in name_slot, |in a| Atomic.load(a, .acquire))
+    assert((got_tid > 0u64) and (got_tid != main_tid))
+    assert(got_name_ok == 1u32)
+
+    // Multi-byte UTF-8 thread name crossing the 15-byte Linux limit truncates on a code-point boundary.
+    let utf8_slot = ArcBox.[Atomic[u32]].new(Atomic.[u32].new(0u32))
+    let uw = Utf8NameWorker.{ observed_ok: ArcBox.clone(in utf8_slot) }
+    let hu = Builder.spawn_alloc.[Utf8NameWorker](
+        Builder.name(Builder.new(), "worker12345678\xC3\xA9"),
+        move uw,
+    ) catch |_| {
+        assert(false)
+        Thread.spawn(own || {})
+    }
+    JoinHandle.join(move hu)
+    assert(ArcBox.with_ref(in utf8_slot, |in a| Atomic.load(a, .acquire)) == 1u32)
+
+    let flag_slot = ArcBox.[Atomic[u32]].new(Atomic.[u32].new(0u32))
+    let pw = PlainWorker.{ flag: ArcBox.clone(in flag_slot) }
+    let hp = Builder.spawn.[PlainWorker](Builder.new(), move pw) catch |_| {
+        assert(false)
+        Thread.spawn(own || {})
+    }
+    JoinHandle.join(move hp)
+    assert(ArcBox.with_ref(in flag_slot, |in a| Atomic.load(a, .acquire)) == 77u32)
+
+    // Invalid stack size and interior NUL name fail cleanly before spawning.
+    var saw_bad_stack = false
+    let _ = (Builder.validate(in Builder.stack_size(Builder.new(), 512usize)) catch |e| {
+        match e {
+            .InvalidStackSize => { saw_bad_stack = true },
+            _ => {},
+        }
+    })
+    assert(saw_bad_stack)
+
+    var saw_bad_name = false
+    let _ = (Builder.validate(in Builder.name(Builder.new(), "bad\x00name")) catch |e| {
+        match e {
+            .InvalidName => { saw_bad_name = true },
+            _ => {},
+        }
+    })
+    assert(saw_bad_name)
 }

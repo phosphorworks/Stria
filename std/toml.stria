@@ -31,6 +31,10 @@ pub enum ValKind {
     String,
     Array,
     Table,
+    OffsetDateTime,
+    LocalDateTime,
+    LocalDate,
+    LocalTime,
 }
 
 pub enum TomlError {
@@ -40,11 +44,340 @@ pub enum TomlError {
     InvalidString,
     InvalidEscape,
     InvalidNumber,
+    InvalidDateTime,
     DuplicateKey,
     TableRedefinition,
     MaxDepthExceeded,
     CapacityExceeded,
     InvalidUtf8,
+}
+
+// TOML v1.0.0 / RFC 3339 date and time value (seconds allow 0..=60 per RFC 3339 leap-second rule).
+@flat
+pub struct TomlDateTime {
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    nanosecond: u32,
+    offset_minutes: i16,
+    has_date: bool,
+    has_time: bool,
+    has_offset: bool,
+    is_utc: bool,
+    offset_neg: bool,
+}
+
+fn is_leap_year(year: u16) -> bool {
+    let y = u32.from(year)
+    ((y % 4u32) == 0u32) and (((y % 100u32) != 0u32) or ((y % 400u32) == 0u32))
+}
+
+fn days_in_month(year: u16, month: u8) -> u8 {
+    if (month == 1u8) or (month == 3u8) or (month == 5u8) or (month == 7u8) or (month == 8u8) or (month == 10u8) or (month == 12u8) {
+        return 31u8
+    }
+    if (month == 4u8) or (month == 6u8) or (month == 9u8) or (month == 11u8) {
+        return 30u8
+    }
+    if month == 2u8 {
+        if is_leap_year(year) {
+            return 29u8
+        }
+        return 28u8
+    }
+    0u8
+}
+
+fn dt_is_valid(dt: TomlDateTime) -> bool {
+    if (!dt.has_date) and (!dt.has_time) {
+        return false
+    }
+    if dt.has_offset and ((!dt.has_date) or (!dt.has_time)) {
+        return false
+    }
+    if dt.has_date {
+        if (dt.year > 9999u16) or (dt.month < 1u8) or (dt.month > 12u8) {
+            return false
+        }
+        let max_d = days_in_month(dt.year, dt.month)
+        if (dt.day < 1u8) or (dt.day > max_d) {
+            return false
+        }
+    } else if (dt.year != 0u16) or (dt.month != 0u8) or (dt.day != 0u8) {
+        return false
+    }
+    if dt.has_time {
+        if (dt.hour > 23u8) or (dt.minute > 59u8) or (dt.second > 60u8) or (dt.nanosecond > 999999999u32) {
+            return false
+        }
+    } else if (dt.hour != 0u8) or (dt.minute != 0u8) or (dt.second != 0u8) or (dt.nanosecond != 0u32) {
+        return false
+    }
+    if dt.has_offset {
+        if dt.is_utc {
+            if (dt.offset_minutes != 0i16) or dt.offset_neg {
+                return false
+            }
+        } else {
+            if (dt.offset_minutes < -1439i16) or (dt.offset_minutes > 1439i16) {
+                return false
+            }
+            if (dt.offset_minutes < 0i16) and (!dt.offset_neg) {
+                return false
+            }
+            if (dt.offset_minutes > 0i16) and dt.offset_neg {
+                return false
+            }
+        }
+    } else if (dt.offset_minutes != 0i16) or dt.is_utc or dt.offset_neg {
+        return false
+    }
+    true
+}
+
+fn dt_eq(a: TomlDateTime, b: TomlDateTime) -> bool {
+    (a.has_date == b.has_date) and
+        (a.has_time == b.has_time) and
+        (a.has_offset == b.has_offset) and
+        (a.year == b.year) and
+        (a.month == b.month) and
+        (a.day == b.day) and
+        (a.hour == b.hour) and
+        (a.minute == b.minute) and
+        (a.second == b.second) and
+        (a.nanosecond == b.nanosecond) and
+        (a.offset_minutes == b.offset_minutes) and
+        (a.is_utc == b.is_utc) and
+        (a.offset_neg == b.offset_neg)
+}
+
+fn push_2digits(inout out: Vec[u8], v: u8) needs Alloc {
+    Vec.push(inout out, '0' + (v / 10u8))
+    Vec.push(inout out, '0' + (v % 10u8))
+}
+
+fn push_4digits(inout out: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout out, '0' + u8.trunc((v / 1000u16) % 10u16))
+    Vec.push(inout out, '0' + u8.trunc((v / 100u16) % 10u16))
+    Vec.push(inout out, '0' + u8.trunc((v / 10u16) % 10u16))
+    Vec.push(inout out, '0' + u8.trunc(v % 10u16))
+}
+
+fn append_date_time(inout out: Vec[u8], dt: TomlDateTime) needs Alloc {
+    if dt.has_date {
+        push_4digits(inout out, dt.year)
+        Vec.push(inout out, '-')
+        push_2digits(inout out, dt.month)
+        Vec.push(inout out, '-')
+        push_2digits(inout out, dt.day)
+    }
+    if dt.has_date and dt.has_time {
+        Vec.push(inout out, 'T')
+    }
+    if dt.has_time {
+        push_2digits(inout out, dt.hour)
+        Vec.push(inout out, ':')
+        push_2digits(inout out, dt.minute)
+        Vec.push(inout out, ':')
+        push_2digits(inout out, dt.second)
+        if dt.nanosecond > 0u32 {
+            Vec.push(inout out, '.')
+            var buf: [u8; 9] = ['0', '0', '0', '0', '0', '0', '0', '0', '0']
+            var rem = dt.nanosecond
+            var idx: usize = 9usize
+            loop {
+                if idx == 0usize {
+                    break
+                }
+                idx = idx - 1usize
+                buf[idx] = '0' + u8.trunc(rem % 10u32)
+                rem = rem / 10u32
+            }
+            var end: usize = 9usize
+            loop {
+                if (end <= 1usize) or (buf[end - 1usize] != '0') {
+                    break
+                }
+                end = end - 1usize
+            }
+            for k in 0usize..end {
+                Vec.push(inout out, buf[k])
+            }
+        }
+    }
+    if dt.has_offset {
+        if dt.is_utc {
+            Vec.push(inout out, 'Z')
+        } else {
+            var mins: i32 = i32.from(dt.offset_minutes)
+            if dt.offset_neg {
+                Vec.push(inout out, '-')
+                if mins < 0 {
+                    mins = -mins
+                }
+            } else {
+                Vec.push(inout out, '+')
+            }
+            let oh = u8.trunc(mins / 60)
+            let om = u8.trunc(mins % 60)
+            push_2digits(inout out, oh)
+            Vec.push(inout out, ':')
+            push_2digits(inout out, om)
+        }
+    }
+}
+
+impl TomlDateTime {
+    // Constructs an Offset Date-Time value.
+    pub fn offset_date_time(
+        year: u16,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        second: u8,
+        nanosecond: u32,
+        offset_minutes: i16,
+        is_utc: bool,
+    ) -> TomlDateTime {
+        let mins = if is_utc { 0i16 } else { offset_minutes }
+        TomlDateTime.{
+            year: year,
+            month: month,
+            day: day,
+            hour: hour,
+            minute: minute,
+            second: second,
+            nanosecond: nanosecond,
+            offset_minutes: mins,
+            has_date: true,
+            has_time: true,
+            has_offset: true,
+            is_utc: is_utc,
+            offset_neg: (!is_utc) and (mins < 0i16),
+        }
+    }
+
+    // Constructs an Offset Date-Time with an explicit RFC 3339 -00:00 unknown local offset.
+    pub fn offset_date_time_neg_zero(
+        year: u16,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        second: u8,
+        nanosecond: u32,
+    ) -> TomlDateTime {
+        TomlDateTime.{
+            year: year,
+            month: month,
+            day: day,
+            hour: hour,
+            minute: minute,
+            second: second,
+            nanosecond: nanosecond,
+            offset_minutes: 0i16,
+            has_date: true,
+            has_time: true,
+            has_offset: true,
+            is_utc: false,
+            offset_neg: true,
+        }
+    }
+
+    // Constructs a Local Date-Time value without an offset.
+    pub fn local_date_time(
+        year: u16,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        second: u8,
+        nanosecond: u32,
+    ) -> TomlDateTime {
+        TomlDateTime.{
+            year: year,
+            month: month,
+            day: day,
+            hour: hour,
+            minute: minute,
+            second: second,
+            nanosecond: nanosecond,
+            offset_minutes: 0i16,
+            has_date: true,
+            has_time: true,
+            has_offset: false,
+            is_utc: false,
+            offset_neg: false,
+        }
+    }
+
+    // Constructs a Local Date value without time or offset.
+    pub fn local_date(year: u16, month: u8, day: u8) -> TomlDateTime {
+        TomlDateTime.{
+            year: year,
+            month: month,
+            day: day,
+            hour: 0u8,
+            minute: 0u8,
+            second: 0u8,
+            nanosecond: 0u32,
+            offset_minutes: 0i16,
+            has_date: true,
+            has_time: false,
+            has_offset: false,
+            is_utc: false,
+            offset_neg: false,
+        }
+    }
+
+    // Constructs a Local Time value without date or offset.
+    pub fn local_time(hour: u8, minute: u8, second: u8, nanosecond: u32) -> TomlDateTime {
+        TomlDateTime.{
+            year: 0u16,
+            month: 0u8,
+            day: 0u8,
+            hour: hour,
+            minute: minute,
+            second: second,
+            nanosecond: nanosecond,
+            offset_minutes: 0i16,
+            has_date: false,
+            has_time: true,
+            has_offset: false,
+            is_utc: false,
+            offset_neg: false,
+        }
+    }
+
+    // Validates dt against Gregorian calendar and RFC 3339 / TOML v1.0.0 range rules.
+    pub fn is_valid(dt: TomlDateTime) -> bool {
+        dt_is_valid(dt)
+    }
+
+    // Formats dt into canonical TOML v1.0.0 / RFC 3339 text.
+    pub fn format(dt: TomlDateTime) -> String needs Alloc {
+        var buf = Vec.[u8].with_capacity(40usize)
+        append_date_time(inout buf, dt)
+        String.from_str(Vec.as_slice(buf))
+    }
+}
+
+impl traits.Eq for TomlDateTime {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        dt_eq(a, b)
+    }
+}
+
+impl traits.Display for TomlDateTime {
+    pub fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        var buf = Vec.[u8].with_capacity(40usize)
+        append_date_time(inout buf, self)
+        String.push_str(inout out, Vec.as_slice(buf))
+    }
 }
 
 @flat
@@ -74,6 +407,7 @@ struct TomlNode {
     bool_val: bool,
     int_val: i64,
     float_val: f64,
+    dt_val: TomlDateTime,
     str_off: usize,
     str_len: usize,
     head: u32,
@@ -149,6 +483,7 @@ fn doc_new() -> TomlDoc needs Alloc {
         bool_val: false,
         int_val: 0i64,
         float_val: 0.0,
+        dt_val: TomlDateTime.{ ..zeroed },
         str_off: 0usize,
         str_len: 0usize,
         head: TOML_NONE,
@@ -182,6 +517,7 @@ fn add_bool(inout doc: TomlDoc, v: bool) -> u32 needs Alloc fails TomlError {
         bool_val: v,
         int_val: 0i64,
         float_val: 0.0,
+        dt_val: TomlDateTime.{ ..zeroed },
         str_off: 0usize,
         str_len: 0usize,
         head: TOML_NONE,
@@ -198,6 +534,7 @@ fn add_int(inout doc: TomlDoc, v: i64) -> u32 needs Alloc fails TomlError {
         bool_val: false,
         int_val: v,
         float_val: 0.0,
+        dt_val: TomlDateTime.{ ..zeroed },
         str_off: 0usize,
         str_len: 0usize,
         head: TOML_NONE,
@@ -214,6 +551,27 @@ fn add_float(inout doc: TomlDoc, v: f64) -> u32 needs Alloc fails TomlError {
         bool_val: false,
         int_val: 0i64,
         float_val: v,
+        dt_val: TomlDateTime.{ ..zeroed },
+        str_off: 0usize,
+        str_len: 0usize,
+        head: TOML_NONE,
+        tail: TOML_NONE,
+        count: 0usize,
+        table_state: 0u8,
+        arr_is_aot: false,
+    })?
+}
+
+fn add_date_time_node(inout doc: TomlDoc, kind: ValKind, dt: TomlDateTime) -> u32 needs Alloc fails TomlError {
+    if !dt_is_valid(dt) {
+        fail TomlError.InvalidDateTime
+    }
+    push_node(inout doc, TomlNode.{
+        kind: kind,
+        bool_val: false,
+        int_val: 0i64,
+        float_val: 0.0,
+        dt_val: dt,
         str_off: 0usize,
         str_len: 0usize,
         head: TOML_NONE,
@@ -231,6 +589,7 @@ fn add_string(inout doc: TomlDoc, s: Str) -> u32 needs Alloc fails TomlError {
         bool_val: false,
         int_val: 0i64,
         float_val: 0.0,
+        dt_val: TomlDateTime.{ ..zeroed },
         str_off: loc.0,
         str_len: loc.1,
         head: TOML_NONE,
@@ -247,6 +606,7 @@ fn add_array(inout doc: TomlDoc, is_aot: bool) -> u32 needs Alloc fails TomlErro
         bool_val: false,
         int_val: 0i64,
         float_val: 0.0,
+        dt_val: TomlDateTime.{ ..zeroed },
         str_off: 0usize,
         str_len: 0usize,
         head: TOML_NONE,
@@ -263,6 +623,7 @@ fn add_table(inout doc: TomlDoc, state: u8) -> u32 needs Alloc fails TomlError {
         bool_val: false,
         int_val: 0i64,
         float_val: 0.0,
+        dt_val: TomlDateTime.{ ..zeroed },
         str_off: 0usize,
         str_len: 0usize,
         head: TOML_NONE,
@@ -475,6 +836,38 @@ impl TomlDoc {
     // Appends a TOML UTF-8 string node and returns its node identifier.
     pub fn add_string(inout doc: TomlDoc, s: Str) -> u32 needs Alloc fails TomlError {
         add_string(inout doc, s)?
+    }
+
+    // Appends a validated TOML Offset Date-Time node and returns its node identifier.
+    pub fn add_offset_date_time(inout doc: TomlDoc, dt: TomlDateTime) -> u32 needs Alloc fails TomlError {
+        if (!dt.has_date) or (!dt.has_time) or (!dt.has_offset) {
+            fail TomlError.InvalidDateTime
+        }
+        add_date_time_node(inout doc, ValKind.OffsetDateTime, dt)?
+    }
+
+    // Appends a validated TOML Local Date-Time node and returns its node identifier.
+    pub fn add_local_date_time(inout doc: TomlDoc, dt: TomlDateTime) -> u32 needs Alloc fails TomlError {
+        if (!dt.has_date) or (!dt.has_time) or dt.has_offset {
+            fail TomlError.InvalidDateTime
+        }
+        add_date_time_node(inout doc, ValKind.LocalDateTime, dt)?
+    }
+
+    // Appends a validated TOML Local Date node and returns its node identifier.
+    pub fn add_local_date(inout doc: TomlDoc, dt: TomlDateTime) -> u32 needs Alloc fails TomlError {
+        if (!dt.has_date) or dt.has_time or dt.has_offset {
+            fail TomlError.InvalidDateTime
+        }
+        add_date_time_node(inout doc, ValKind.LocalDate, dt)?
+    }
+
+    // Appends a validated TOML Local Time node and returns its node identifier.
+    pub fn add_local_time(inout doc: TomlDoc, dt: TomlDateTime) -> u32 needs Alloc fails TomlError {
+        if dt.has_date or (!dt.has_time) or dt.has_offset {
+            fail TomlError.InvalidDateTime
+        }
+        add_date_time_node(inout doc, ValKind.LocalTime, dt)?
     }
 
     // Appends an empty TOML array node and returns its node identifier.
@@ -711,6 +1104,46 @@ impl TomlDoc {
         }
     }
 
+    // Looks up path from root and returns its TomlDateTime value for any date/time kind, or None.
+    pub fn get_date_time_path(in doc: TomlDoc, path: Str) -> Option[TomlDateTime] {
+        match TomlDoc.get_path(in doc, path) {
+            .Some(id) => TomlDoc.as_date_time(in doc, id),
+            .None => Option.[TomlDateTime].None,
+        }
+    }
+
+    // Looks up path from root and returns its Offset Date-Time value, or None.
+    pub fn get_offset_date_time_path(in doc: TomlDoc, path: Str) -> Option[TomlDateTime] {
+        match TomlDoc.get_path(in doc, path) {
+            .Some(id) => TomlDoc.as_offset_date_time(in doc, id),
+            .None => Option.[TomlDateTime].None,
+        }
+    }
+
+    // Looks up path from root and returns its Local Date-Time value, or None.
+    pub fn get_local_date_time_path(in doc: TomlDoc, path: Str) -> Option[TomlDateTime] {
+        match TomlDoc.get_path(in doc, path) {
+            .Some(id) => TomlDoc.as_local_date_time(in doc, id),
+            .None => Option.[TomlDateTime].None,
+        }
+    }
+
+    // Looks up path from root and returns its Local Date value, or None.
+    pub fn get_local_date_path(in doc: TomlDoc, path: Str) -> Option[TomlDateTime] {
+        match TomlDoc.get_path(in doc, path) {
+            .Some(id) => TomlDoc.as_local_date(in doc, id),
+            .None => Option.[TomlDateTime].None,
+        }
+    }
+
+    // Looks up path from root and returns its Local Time value, or None.
+    pub fn get_local_time_path(in doc: TomlDoc, path: Str) -> Option[TomlDateTime] {
+        match TomlDoc.get_path(in doc, path) {
+            .Some(id) => TomlDoc.as_local_time(in doc, id),
+            .None => Option.[TomlDateTime].None,
+        }
+    }
+
     // Extracts the boolean value of node id, or None when id is not a Bool.
     pub fn as_bool(in doc: TomlDoc, id: u32) -> Option[bool] {
         let node = match svec.StableVec.get(in doc.nodes, usize.from(id)) {
@@ -765,6 +1198,79 @@ impl TomlDoc {
             return Option.[Str].None
         }
         Option.[Str].Some(Slice.sub(Vec.as_slice(doc.strings), node.str_off, node.str_off + node.str_len))
+    }
+
+    // Extracts the TomlDateTime value of node id for any of the four TOML date/time kinds, or None.
+    pub fn as_date_time(in doc: TomlDoc, id: u32) -> Option[TomlDateTime] {
+        let node = match svec.StableVec.get(in doc.nodes, usize.from(id)) {
+            .Some(n) => n,
+            .None => {
+                return Option.[TomlDateTime].None
+            }
+        }
+        if (node.kind == ValKind.OffsetDateTime) or
+            (node.kind == ValKind.LocalDateTime) or
+            (node.kind == ValKind.LocalDate) or
+            (node.kind == ValKind.LocalTime) {
+            return Option.[TomlDateTime].Some(node.dt_val)
+        }
+        Option.[TomlDateTime].None
+    }
+
+    // Extracts the Offset Date-Time value of node id, or None when id has another kind.
+    pub fn as_offset_date_time(in doc: TomlDoc, id: u32) -> Option[TomlDateTime] {
+        let node = match svec.StableVec.get(in doc.nodes, usize.from(id)) {
+            .Some(n) => n,
+            .None => {
+                return Option.[TomlDateTime].None
+            }
+        }
+        if node.kind != ValKind.OffsetDateTime {
+            return Option.[TomlDateTime].None
+        }
+        Option.[TomlDateTime].Some(node.dt_val)
+    }
+
+    // Extracts the Local Date-Time value of node id, or None when id has another kind.
+    pub fn as_local_date_time(in doc: TomlDoc, id: u32) -> Option[TomlDateTime] {
+        let node = match svec.StableVec.get(in doc.nodes, usize.from(id)) {
+            .Some(n) => n,
+            .None => {
+                return Option.[TomlDateTime].None
+            }
+        }
+        if node.kind != ValKind.LocalDateTime {
+            return Option.[TomlDateTime].None
+        }
+        Option.[TomlDateTime].Some(node.dt_val)
+    }
+
+    // Extracts the Local Date value of node id, or None when id has another kind.
+    pub fn as_local_date(in doc: TomlDoc, id: u32) -> Option[TomlDateTime] {
+        let node = match svec.StableVec.get(in doc.nodes, usize.from(id)) {
+            .Some(n) => n,
+            .None => {
+                return Option.[TomlDateTime].None
+            }
+        }
+        if node.kind != ValKind.LocalDate {
+            return Option.[TomlDateTime].None
+        }
+        Option.[TomlDateTime].Some(node.dt_val)
+    }
+
+    // Extracts the Local Time value of node id, or None when id has another kind.
+    pub fn as_local_time(in doc: TomlDoc, id: u32) -> Option[TomlDateTime] {
+        let node = match svec.StableVec.get(in doc.nodes, usize.from(id)) {
+            .Some(n) => n,
+            .None => {
+                return Option.[TomlDateTime].None
+            }
+        }
+        if node.kind != ValKind.LocalTime {
+            return Option.[TomlDateTime].None
+        }
+        Option.[TomlDateTime].Some(node.dt_val)
     }
 
     // Returns the element count of array node arr_id.
@@ -967,6 +1473,31 @@ pub fn get_bool_path(in doc: TomlDoc, path: Str) -> Option[bool] {
     TomlDoc.get_bool_path(in doc, path)
 }
 
+// Looks up a dot-separated key path and returns its TomlDateTime value, or None.
+pub fn get_date_time_path(in doc: TomlDoc, path: Str) -> Option[TomlDateTime] {
+    TomlDoc.get_date_time_path(in doc, path)
+}
+
+// Looks up a dot-separated key path and returns its Offset Date-Time value, or None.
+pub fn get_offset_date_time_path(in doc: TomlDoc, path: Str) -> Option[TomlDateTime] {
+    TomlDoc.get_offset_date_time_path(in doc, path)
+}
+
+// Looks up a dot-separated key path and returns its Local Date-Time value, or None.
+pub fn get_local_date_time_path(in doc: TomlDoc, path: Str) -> Option[TomlDateTime] {
+    TomlDoc.get_local_date_time_path(in doc, path)
+}
+
+// Looks up a dot-separated key path and returns its Local Date value, or None.
+pub fn get_local_date_path(in doc: TomlDoc, path: Str) -> Option[TomlDateTime] {
+    TomlDoc.get_local_date_path(in doc, path)
+}
+
+// Looks up a dot-separated key path and returns its Local Time value, or None.
+pub fn get_local_time_path(in doc: TomlDoc, path: Str) -> Option[TomlDateTime] {
+    TomlDoc.get_local_time_path(in doc, path)
+}
+
 // Serializes doc into deterministic TOML v1.0 text with sorted keys.
 pub fn format_doc(in doc: TomlDoc) -> String needs Alloc {
     TomlDoc.format(in doc)
@@ -1017,6 +1548,10 @@ fn node_equals_depth(in a: TomlDoc, a_id: u32, in b: TomlDoc, b_id: u32, depth: 
         .Bool => na.bool_val == nb.bool_val,
         .Int => na.int_val == nb.int_val,
         .Float => toml_floats_equal(na.float_val, nb.float_val),
+        .OffsetDateTime => dt_eq(na.dt_val, nb.dt_val),
+        .LocalDateTime => dt_eq(na.dt_val, nb.dt_val),
+        .LocalDate => dt_eq(na.dt_val, nb.dt_val),
+        .LocalTime => dt_eq(na.dt_val, nb.dt_val),
         .String => {
             let sa = Slice.sub(Vec.as_slice(a.strings), na.str_off, na.str_off + na.str_len)
             let sb = Slice.sub(Vec.as_slice(b.strings), nb.str_off, nb.str_off + nb.str_len)
@@ -1737,6 +2272,227 @@ fn parse_toml_float(tok: Str) -> f64 needs Alloc fails TomlError {
     val
 }
 
+fn is_ascii_digit(b: u8) -> bool {
+    (b >= '0') and (b <= '9')
+}
+
+fn parse_2digits(src: Str, pos: usize) -> u8 fails TomlError {
+    let n = Slice.len(src)
+    if (pos + 2usize) > n {
+        fail TomlError.InvalidDateTime
+    }
+    let a = src[pos]
+    let b = src[pos + 1usize]
+    if (!is_ascii_digit(a)) or (!is_ascii_digit(b)) {
+        fail TomlError.InvalidDateTime
+    }
+    ((a - '0') * 10u8) + (b - '0')
+}
+
+fn parse_4digits(src: Str, pos: usize) -> u16 fails TomlError {
+    let n = Slice.len(src)
+    if (pos + 4usize) > n {
+        fail TomlError.InvalidDateTime
+    }
+    var acc: u16 = 0u16
+    for i in 0usize..4usize {
+        let ch = src[pos + i]
+        if !is_ascii_digit(ch) {
+            fail TomlError.InvalidDateTime
+        }
+        acc = (acc * 10u16) + u16.from(ch - '0')
+    }
+    acc
+}
+
+fn looks_like_date_prefix(src: Str, pos: usize) -> bool {
+    let n = Slice.len(src)
+    if (pos + 5usize) > n {
+        return false
+    }
+    is_ascii_digit(src[pos]) and
+        is_ascii_digit(src[pos + 1usize]) and
+        is_ascii_digit(src[pos + 2usize]) and
+        is_ascii_digit(src[pos + 3usize]) and
+        (src[pos + 4usize] == '-')
+}
+
+fn looks_like_time_prefix(src: Str, pos: usize) -> bool {
+    let n = Slice.len(src)
+    if (pos + 3usize) > n {
+        return false
+    }
+    is_ascii_digit(src[pos]) and
+        is_ascii_digit(src[pos + 1usize]) and
+        (src[pos + 2usize] == ':')
+}
+
+fn parse_partial_time(src: Str, inout pos: usize) -> (u8, u8, u8, u32) fails TomlError {
+    let n = Slice.len(src)
+    if (pos + 8usize) > n {
+        fail TomlError.InvalidDateTime
+    }
+    let hour = parse_2digits(src, pos)?
+    if src[pos + 2usize] != ':' {
+        fail TomlError.InvalidDateTime
+    }
+    let minute = parse_2digits(src, pos + 3usize)?
+    if src[pos + 5usize] != ':' {
+        fail TomlError.InvalidDateTime
+    }
+    let second = parse_2digits(src, pos + 6usize)?
+    // Per RFC 3339 and TOML v1.0.0 ABNF, seconds allow 00..=60 for leap seconds.
+    if (hour > 23u8) or (minute > 59u8) or (second > 60u8) {
+        fail TomlError.InvalidDateTime
+    }
+    pos = pos + 8usize
+    var nanos: u32 = 0u32
+    if (pos < n) and (src[pos] == '.') {
+        pos = pos + 1usize
+        if (pos >= n) or (!is_ascii_digit(src[pos])) {
+            fail TomlError.InvalidDateTime
+        }
+        var digits: usize = 0usize
+        loop {
+            if (pos >= n) or (!is_ascii_digit(src[pos])) {
+                break
+            }
+            if digits < 9usize {
+                nanos = (nanos * 10u32) + u32.from(src[pos] - '0')
+                digits = digits + 1usize
+            }
+            pos = pos + 1usize
+        }
+        loop {
+            if digits >= 9usize {
+                break
+            }
+            nanos = nanos * 10u32
+            digits = digits + 1usize
+        }
+    }
+    (hour, minute, second, nanos)
+}
+
+fn parse_time_offset(src: Str, inout pos: usize) -> (i16, bool, bool) fails TomlError {
+    let n = Slice.len(src)
+    if pos >= n {
+        fail TomlError.InvalidDateTime
+    }
+    let ch = src[pos]
+    if (ch == 'Z') or (ch == 'z') {
+        pos = pos + 1usize
+        return (0i16, true, false)
+    }
+    if (ch != '+') and (ch != '-') {
+        fail TomlError.InvalidDateTime
+    }
+    let is_neg = ch == '-'
+    if (pos + 6usize) > n {
+        fail TomlError.InvalidDateTime
+    }
+    let oh = parse_2digits(src, pos + 1usize)?
+    if src[pos + 3usize] != ':' {
+        fail TomlError.InvalidDateTime
+    }
+    let om = parse_2digits(src, pos + 4usize)?
+    if (oh > 23u8) or (om > 59u8) {
+        fail TomlError.InvalidDateTime
+    }
+    pos = pos + 6usize
+    let total = (i16.from(oh) * 60i16) + i16.from(om)
+    if is_neg {
+        return (-total, false, true)
+    }
+    (total, false, false)
+}
+
+fn parse_date_or_datetime(inout doc: TomlDoc, src: Str, inout pos: usize) -> u32 needs Alloc fails TomlError {
+    let n = Slice.len(src)
+    if (pos + 10usize) > n {
+        fail TomlError.InvalidDateTime
+    }
+    let year = parse_4digits(src, pos)?
+    if src[pos + 4usize] != '-' {
+        fail TomlError.InvalidDateTime
+    }
+    let month = parse_2digits(src, pos + 5usize)?
+    if src[pos + 7usize] != '-' {
+        fail TomlError.InvalidDateTime
+    }
+    let day = parse_2digits(src, pos + 8usize)?
+    if (month < 1u8) or (month > 12u8) {
+        fail TomlError.InvalidDateTime
+    }
+    let max_d = days_in_month(year, month)
+    if (day < 1u8) or (day > max_d) {
+        fail TomlError.InvalidDateTime
+    }
+    pos = pos + 10usize
+
+    var has_time = false
+    if pos < n {
+        let sep = src[pos]
+        if (sep == 'T') or (sep == 't') {
+            has_time = true
+            pos = pos + 1usize
+        } else if (sep == ' ') and ((pos + 1usize) < n) and is_ascii_digit(src[pos + 1usize]) {
+            has_time = true
+            pos = pos + 1usize
+        }
+    }
+
+    if !has_time {
+        if (pos < n) and (!is_token_delim(src[pos])) {
+            fail TomlError.InvalidDateTime
+        }
+        return add_date_time_node(inout doc, ValKind.LocalDate, TomlDateTime.local_date(year, month, day))?
+    }
+
+    let (hour, minute, second, nanos) = parse_partial_time(src, inout pos)?
+    if pos < n {
+        let och = src[pos]
+        if (och == 'Z') or (och == 'z') or (och == '+') or (och == '-') {
+            let (off_mins, is_utc, off_neg) = parse_time_offset(src, inout pos)?
+            if (pos < n) and (!is_token_delim(src[pos])) {
+                fail TomlError.InvalidDateTime
+            }
+            let dt = TomlDateTime.{
+                year: year,
+                month: month,
+                day: day,
+                hour: hour,
+                minute: minute,
+                second: second,
+                nanosecond: nanos,
+                offset_minutes: off_mins,
+                has_date: true,
+                has_time: true,
+                has_offset: true,
+                is_utc: is_utc,
+                offset_neg: off_neg,
+            }
+            return add_date_time_node(inout doc, ValKind.OffsetDateTime, dt)?
+        }
+    }
+
+    if (pos < n) and (!is_token_delim(src[pos])) {
+        fail TomlError.InvalidDateTime
+    }
+    let dt = TomlDateTime.local_date_time(year, month, day, hour, minute, second, nanos)
+    add_date_time_node(inout doc, ValKind.LocalDateTime, dt)?
+}
+
+fn parse_local_time_val(inout doc: TomlDoc, src: Str, inout pos: usize) -> u32 needs Alloc fails TomlError {
+    let n = Slice.len(src)
+    let (hour, minute, second, nanos) = parse_partial_time(src, inout pos)?
+    if (pos < n) and (!is_token_delim(src[pos])) {
+        fail TomlError.InvalidDateTime
+    }
+    let dt = TomlDateTime.local_time(hour, minute, second, nanos)
+    add_date_time_node(inout doc, ValKind.LocalTime, dt)?
+}
+
 fn parse_number_or_bool(inout doc: TomlDoc, src: Str, inout pos: usize) -> u32 needs Alloc fails TomlError {
     let n = Slice.len(src)
     let start = pos
@@ -1929,6 +2685,12 @@ fn parse_value(inout doc: TomlDoc, src: Str, inout pos: usize, depth: usize) -> 
                 fail TomlError.UnexpectedToken
             }
         }
+    }
+    if looks_like_date_prefix(src, pos) {
+        return parse_date_or_datetime(inout doc, src, inout pos)?
+    }
+    if looks_like_time_prefix(src, pos) {
+        return parse_local_time_val(inout doc, src, inout pos)?
     }
     parse_number_or_bool(inout doc, src, inout pos)?
 }
@@ -2206,6 +2968,10 @@ fn format_inline_value(in doc: TomlDoc, id: u32, inout out: Vec[u8], depth: usiz
         }
         .Int => append_i64(inout out, node.int_val),
         .Float => append_f64(inout out, node.float_val),
+        .OffsetDateTime => append_date_time(inout out, node.dt_val),
+        .LocalDateTime => append_date_time(inout out, node.dt_val),
+        .LocalDate => append_date_time(inout out, node.dt_val),
+        .LocalTime => append_date_time(inout out, node.dt_val),
         .String => {
             let s = Slice.sub(Vec.as_slice(doc.strings), node.str_off, node.str_off + node.str_len)
             append_escaped_str(inout out, s)
@@ -2423,6 +3189,26 @@ fn write_inline_value[W: stream.Write](
         }
         .Int => write_i64(inout w, node.int_val)?,
         .Float => write_f64(inout w, node.float_val)?,
+        .OffsetDateTime => {
+            var dt_buf = Vec.[u8].with_capacity(40usize)
+            append_date_time(inout dt_buf, node.dt_val)
+            stream.write_all(inout w, Vec.as_slice(dt_buf))?
+        }
+        .LocalDateTime => {
+            var dt_buf = Vec.[u8].with_capacity(40usize)
+            append_date_time(inout dt_buf, node.dt_val)
+            stream.write_all(inout w, Vec.as_slice(dt_buf))?
+        }
+        .LocalDate => {
+            var dt_buf = Vec.[u8].with_capacity(16usize)
+            append_date_time(inout dt_buf, node.dt_val)
+            stream.write_all(inout w, Vec.as_slice(dt_buf))?
+        }
+        .LocalTime => {
+            var dt_buf = Vec.[u8].with_capacity(24usize)
+            append_date_time(inout dt_buf, node.dt_val)
+            stream.write_all(inout w, Vec.as_slice(dt_buf))?
+        }
         .String => {
             let s = Slice.sub(Vec.as_slice(doc.strings), node.str_off, node.str_off + node.str_len)
             write_escaped_str(inout w, s)?
@@ -3243,6 +4029,240 @@ test "toml typed dotted paths quoted keys builder streaming write_doc parse_read
     assert(st.live_bytes == 0usize)
     assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
     assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
+
+test "toml v1.0 date and time parsing validation formatting round-trip and zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        var sample = String.new()
+        String.push_str(inout sample, "odt1 = 1979-05-27T07:32:00Z\n")
+        String.push_str(inout sample, "odt2 = 1979-05-27T00:32:00-07:00\n")
+        String.push_str(inout sample, "odt3 = 1979-05-27T00:32:00.999999-07:00\n")
+        String.push_str(inout sample, "odt4 = 1979-05-27 07:32:00Z\n")
+        String.push_str(inout sample, "odt5 = 1979-05-27t07:32:00z\n")
+        String.push_str(inout sample, "odt6 = 1979-05-27T07:32:00.123456789999+05:30\n")
+        String.push_str(inout sample, "odt7 = 1979-05-27T07:32:00-00:00\n")
+        String.push_str(inout sample, "odt8 = 1979-05-27T23:59:60Z\n")
+        String.push_str(inout sample, "ldt1 = 1979-05-27T07:32:00\n")
+        String.push_str(inout sample, "ldt2 = 1979-05-27T00:32:00.999999\n")
+        String.push_str(inout sample, "ldt3 = 1979-05-27 07:32:00.5\n")
+        String.push_str(inout sample, "ld1 = 1979-05-27 # trailing comment\n")
+        String.push_str(inout sample, "ld_leap_2000 = 2000-02-29\n")
+        String.push_str(inout sample, "ld_leap_2024 = 2024-02-29\n")
+        String.push_str(inout sample, "ld_zero = 0000-02-29\n")
+        String.push_str(inout sample, "lt1 = 07:32:00\n")
+        String.push_str(inout sample, "lt2 = 00:32:00.999999\n")
+        String.push_str(inout sample, "lt3 = 23:59:59.000000001\n")
+        String.push_str(inout sample, "dates = [1979-05-27, 2024-02-29 12:00:00+02:00, 08:15:30.25]\n")
+        String.push_str(inout sample, "event = { date = 2026-12-29, time = 05:07:47, ts = 2026-12-29T05:07:47Z }\n")
+
+        let doc = parse(String.as_str(sample)) catch |_| {
+            assert(false)
+            doc_new()
+        }
+
+        // Verify kinds and extracted fields.
+        match get_path(in doc, "odt1") {
+            .Some(id) => assert(TomlDoc.kind(in doc, id) == ValKind.OffsetDateTime),
+            .None => assert(false),
+        }
+        match get_offset_date_time_path(in doc, "odt1") {
+            .Some(dt) => {
+                assert((dt.year == 1979u16) and (dt.month == 5u8) and (dt.day == 27u8))
+                assert((dt.hour == 7u8) and (dt.minute == 32u8) and (dt.second == 0u8) and (dt.nanosecond == 0u32))
+                assert(dt.has_date and dt.has_time and dt.has_offset and dt.is_utc and (dt.offset_minutes == 0i16))
+            }
+            .None => assert(false),
+        }
+        match get_offset_date_time_path(in doc, "odt2") {
+            .Some(dt) => {
+                assert((!dt.is_utc) and (dt.offset_minutes == -420i16) and dt.offset_neg)
+            }
+            .None => assert(false),
+        }
+        match get_offset_date_time_path(in doc, "odt3") {
+            .Some(dt) => {
+                assert((dt.nanosecond == 999999000u32) and (dt.offset_minutes == -420i16))
+            }
+            .None => assert(false),
+        }
+        match get_offset_date_time_path(in doc, "odt4") {
+            .Some(dt4) => match get_offset_date_time_path(in doc, "odt5") {
+                .Some(dt5) => assert(TomlDateTime.eq(in dt4, in dt5)),
+                .None => assert(false),
+            },
+            .None => assert(false),
+        }
+        // Fractional precision truncates past 9 nanosecond digits (not rounded).
+        match get_offset_date_time_path(in doc, "odt6") {
+            .Some(dt) => {
+                assert((dt.nanosecond == 123456789u32) and (dt.offset_minutes == 330i16) and (!dt.offset_neg))
+            }
+            .None => assert(false),
+        }
+        match get_offset_date_time_path(in doc, "odt7") {
+            .Some(dt) => {
+                assert((!dt.is_utc) and (dt.offset_minutes == 0i16) and dt.offset_neg)
+                let s = TomlDateTime.format(dt)
+                assert(String.as_str(s) == "1979-05-27T07:32:00-00:00")
+            }
+            .None => assert(false),
+        }
+        match get_offset_date_time_path(in doc, "odt8") {
+            .Some(dt) => assert(dt.second == 60u8),
+            .None => assert(false),
+        }
+        match get_local_date_time_path(in doc, "ldt3") {
+            .Some(dt) => {
+                assert((!dt.has_offset) and (dt.nanosecond == 500000000u32))
+                var disp = String.new()
+                TomlDateTime.fmt_display(in dt, inout disp)
+                assert(String.as_str(disp) == "1979-05-27T07:32:00.5")
+            }
+            .None => assert(false),
+        }
+        match get_local_date_path(in doc, "ld1") {
+            .Some(dt) => {
+                assert(dt.has_date and (!dt.has_time) and (!dt.has_offset))
+                assert((dt.year == 1979u16) and (dt.month == 5u8) and (dt.day == 27u8))
+            }
+            .None => assert(false),
+        }
+        match get_local_time_path(in doc, "lt3") {
+            .Some(dt) => {
+                assert((!dt.has_date) and dt.has_time and (!dt.has_offset))
+                assert((dt.hour == 23u8) and (dt.minute == 59u8) and (dt.second == 59u8) and (dt.nanosecond == 1u32))
+                let s = TomlDateTime.format(dt)
+                assert(String.as_str(s) == "23:59:59.000000001")
+            }
+            .None => assert(false),
+        }
+        match get_local_date_path(in doc, "event.date") {
+            .Some(dt) => assert((dt.year == 2026u16) and (dt.month == 12u8) and (dt.day == 29u8)),
+            .None => assert(false),
+        }
+        match get_date_time_path(in doc, "event.time") {
+            .Some(dt) => assert((dt.hour == 5u8) and (dt.minute == 7u8) and (dt.second == 47u8)),
+            .None => assert(false),
+        }
+
+        // Format and streaming write_doc match identically and round-trip into a structurally equal doc.
+        let formatted = format_doc(in doc)
+        var cur = stream.Cursor.new()
+        let _ = (write_doc(inout cur, in doc) catch |_| assert(false))
+        assert(stream.Cursor.as_str(in cur) == String.as_str(formatted))
+
+        let reparsed = parse(String.as_str(formatted)) catch |_| {
+            assert(false)
+            doc_new()
+        }
+        assert(doc_equals(in doc, in reparsed))
+
+        // Programmatic builders validate date/time inputs.
+        var built = TomlDoc.new()
+        let root = TomlDoc.root(in built)
+        let n_odt = TomlDoc.add_offset_date_time(inout built, TomlDateTime.offset_date_time(2026u16, 12u8, 29u8, 10u8, 20u8, 30u8, 123000000u32, 60i16, false)) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let n_ldt = TomlDoc.add_local_date_time(inout built, TomlDateTime.local_date_time(2026u16, 12u8, 29u8, 10u8, 20u8, 30u8, 0u32)) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let n_ld = TomlDoc.add_local_date(inout built, TomlDateTime.local_date(2026u16, 12u8, 29u8)) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let n_lt = TomlDoc.add_local_time(inout built, TomlDateTime.local_time(10u8, 20u8, 30u8, 0u32)) catch |_| {
+            assert(false)
+            TOML_NONE
+        }
+        let _ = (TomlDoc.table_set(inout built, root, "a_odt", n_odt) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, root, "b_ldt", n_ldt) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, root, "c_ld", n_ld) catch |_| assert(false))
+        let _ = (TomlDoc.table_set(inout built, root, "d_lt", n_lt) catch |_| assert(false))
+        let bf = format_doc(in built)
+        let br = parse(String.as_str(bf)) catch |_| {
+            assert(false)
+            doc_new()
+        }
+        assert(doc_equals(in built, in br))
+
+        var saw_bad_builder = false
+        let _ = TomlDoc.add_local_date(inout built, TomlDateTime.local_date(2023u16, 2u8, 29u8)) catch |e| {
+            match e {
+                .InvalidDateTime => { saw_bad_builder = true },
+                _ => {},
+            }
+            TOML_NONE
+        }
+        assert(saw_bad_builder)
+
+        // Reject struct-literal TomlDateTime with non-zero inactive fields so round-trip equality holds.
+        let dirty_ld = TomlDateTime.{
+            year: 2026u16,
+            month: 12u8,
+            day: 29u8,
+            hour: 5u8,
+            minute: 0u8,
+            second: 0u8,
+            nanosecond: 0u32,
+            offset_minutes: 0i16,
+            has_date: true,
+            has_time: false,
+            has_offset: false,
+            is_utc: false,
+            offset_neg: false,
+        }
+        assert(!TomlDateTime.is_valid(dirty_ld))
+        var saw_dirty_dt = false
+        let _ = TomlDoc.add_local_date(inout built, dirty_ld) catch |e| {
+            match e {
+                .InvalidDateTime => { saw_dirty_dt = true },
+                _ => {},
+            }
+            TOML_NONE
+        }
+        assert(saw_dirty_dt)
+
+        // Reject invalid dates, non-leap Feb 29, out-of-range times, bad offsets, bad separators, and junk.
+        let bad_dts: [Str; 18] = [
+            "d = 1900-02-29\n",
+            "d = 2023-02-29\n",
+            "d = 2020-02-30\n",
+            "d = 2020-04-31\n",
+            "d = 2020-00-10\n",
+            "d = 2020-13-10\n",
+            "d = 2020-05-00\n",
+            "d = 1979-05-27T\n",
+            "d = 1979-05-27Z\n",
+            "d = 1979-05-27T24:00:00Z\n",
+            "d = 1979-05-27T07:60:00Z\n",
+            "d = 1979-05-27T07:32:61Z\n",
+            "d = 1979-05-27T07:32:00.Z\n",
+            "d = 1979-05-27T07:32:00+24:00\n",
+            "d = 1979-05-27T07:32:00+00:60\n",
+            "d = 1979-05-27  07:32:00Z\n",
+            "d = 1979-05-27\t07:32:00Z\n",
+            "d = 07:32:00Z\n",
+        ]
+        for i in 0usize..18usize {
+            var failed = false
+            let _ = parse(bad_dts[i]) catch |_| {
+                failed = true
+                doc_new()
+            }
+            assert(failed)
+        }
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
         assert(false)
     })
