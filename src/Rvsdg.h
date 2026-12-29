@@ -94,6 +94,16 @@ enum class RvsdgOp : uint16_t {
     SimdDot,
     SimdSum,
     SimdScale,
+    SimdSwizzle,
+    SimdExtract,
+    SimdInsert,
+    SimdFloor,
+    SimdCeil,
+    GpuMath,
+    GpuDiscard,
+    SamplerSample,
+    SamplerSampleLod,
+    SamplerSize,
 
     // Memory, locals, control flow and calls.
     LocalAlloc,

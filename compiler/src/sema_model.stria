@@ -229,6 +229,48 @@ pub const TGT_TABLE_CLEAR: u8 = 208u8
 pub const TGT_CSTR_OP: u8 = 209u8
 pub const TGT_EMBED_ASSET: u8 = 210u8
 pub const TGT_EMBED_ERROR: u8 = 211u8
+pub const TGT_GPU_MATH: u8 = 212u8
+pub const TGT_GPU_DISCARD: u8 = 213u8
+pub const TGT_SAMPLER_SAMPLE: u8 = 214u8
+pub const TGT_SAMPLER_SAMPLE_LOD: u8 = 215u8
+pub const TGT_SAMPLER_SIZE: u8 = 216u8
+pub const TGT_UNIFORM_GET: u8 = 217u8
+pub const TGT_SIMD_SWIZZLE: u8 = 218u8
+
+// Sub-operation ids for TGT_GPU_MATH.
+pub const GPU_MATH_ABS: u32 = 0u32
+pub const GPU_MATH_FLOOR: u32 = 1u32
+pub const GPU_MATH_CEIL: u32 = 2u32
+pub const GPU_MATH_FRACT: u32 = 3u32
+pub const GPU_MATH_SIN: u32 = 4u32
+pub const GPU_MATH_COS: u32 = 5u32
+pub const GPU_MATH_ATAN2: u32 = 6u32
+pub const GPU_MATH_POW: u32 = 7u32
+pub const GPU_MATH_EXP: u32 = 8u32
+pub const GPU_MATH_SQRT: u32 = 9u32
+pub const GPU_MATH_MIN: u32 = 10u32
+pub const GPU_MATH_MAX: u32 = 11u32
+pub const GPU_MATH_CLAMP: u32 = 12u32
+pub const GPU_MATH_MIX: u32 = 13u32
+pub const GPU_MATH_SMOOTHSTEP: u32 = 14u32
+pub const GPU_MATH_FMA: u32 = 15u32
+pub const GPU_MATH_LENGTH: u32 = 16u32
+pub const GPU_MATH_NORMALIZE: u32 = 17u32
+pub const GPU_MATH_DOT: u32 = 18u32
+
+// Shader stage constants.
+pub const SHADER_STAGE_COMPUTE: u8 = 0u8
+pub const SHADER_STAGE_VERTEX: u8 = 1u8
+pub const SHADER_STAGE_FRAGMENT: u8 = 2u8
+
+// Shader built-in constants.
+pub const SHADER_BUILTIN_NONE: u8 = 0u8
+pub const SHADER_BUILTIN_POSITION: u8 = 1u8
+pub const SHADER_BUILTIN_FRAG_COORD: u8 = 2u8
+pub const SHADER_BUILTIN_VERTEX_INDEX: u8 = 3u8
+pub const SHADER_BUILTIN_INSTANCE_INDEX: u8 = 4u8
+pub const SHADER_BUILTIN_FRONT_FACING: u8 = 5u8
+pub const SHADER_BUILTIN_FRAG_DEPTH: u8 = 6u8
 
 // Sub-operation ids for TGT_RNG_OP.
 pub const RNG_OP_RANGE_U64: u32 = 0u32
@@ -250,6 +292,11 @@ pub const KPARAM_GLOBAL_ID_U32: u8 = 1u8
 pub const KPARAM_PUSH_CONSTANT: u8 = 2u8
 pub const KPARAM_STORAGE_READ: u8 = 3u8
 pub const KPARAM_STORAGE_READ_WRITE: u8 = 4u8
+pub const KPARAM_STAGE_INPUT: u8 = 5u8
+pub const KPARAM_BUILTIN_INPUT: u8 = 6u8
+pub const KPARAM_UNIFORM_BUFFER: u8 = 7u8
+pub const KPARAM_SAMPLER2D: u8 = 8u8
+pub const KPARAM_SAMPLER2D_ARRAY: u8 = 9u8
 
 // Built-in capability ids.
 pub const CAP_ALLOC: u32 = 0u32
@@ -579,15 +626,30 @@ pub struct CapCallInfo {
 }
 
 @flat
+pub struct ShaderOutputField {
+    field_idx: u32,
+    ty: u32,
+    is_builtin: bool,
+    builtin_kind: u8,
+    location: u32,
+    is_flat: bool,
+}
+
+@flat
 pub struct KernelParamBinding {
     kind: u8,
     param_idx: u32,
     binding_idx: u32,
     elem_type: u32,
+    set_idx: u32,
+    location: u32,
+    builtin_kind: u8,
+    is_flat: bool,
 }
 
 pub struct KernelInfo {
     fn_idx: u32,
+    stage: u8,
     wg_x: u32,
     wg_y: u32,
     wg_z: u32,
@@ -599,7 +661,10 @@ pub struct KernelInfo {
     push_param_idx: u32,
     push_type: u32,
     push_size_bytes: u64,
+    return_type: u32,
+    return_is_struct: bool,
     bindings: Vec[KernelParamBinding],
+    outputs: Vec[ShaderOutputField],
 }
 
 pub struct TestInfo {
@@ -1003,6 +1068,7 @@ pub struct Checker {
     cur_fail_types: Vec[u32],
     cur_error_type: u32,
     in_kernel: bool,
+    cur_shader_stage: u8,
     in_trust: bool,
     defer_depth: u32,
     defer_outer_limit: u32,
@@ -1266,6 +1332,7 @@ pub fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout st
         cur_fail_types: Vec.[u32].new(),
         cur_error_type: types.TY_ERROR,
         in_kernel: false,
+        cur_shader_stage: SHADER_STAGE_COMPUTE,
         in_trust: false,
         defer_depth: 0u32,
         defer_outer_limit: 0u32,
@@ -2524,6 +2591,7 @@ fn resolve_simd_alias(inout ck: Checker, name: Str) -> u32 needs Alloc {
     if name == "u32x4" { return types.intern_simd_vec(inout ck.out[0usize].types, types.TY_U32, 4u32) }
     if name == "u32x8" { return types.intern_simd_vec(inout ck.out[0usize].types, types.TY_U32, 8u32) }
     if name == "f32x2" { return types.intern_simd_vec(inout ck.out[0usize].types, types.TY_F32, 2u32) }
+    if name == "f32x3" { return types.intern_simd_vec(inout ck.out[0usize].types, types.TY_F32, 3u32) }
     if name == "f32x4" { return types.intern_simd_vec(inout ck.out[0usize].types, types.TY_F32, 4u32) }
     if name == "f32x8" { return types.intern_simd_vec(inout ck.out[0usize].types, types.TY_F32, 8u32) }
     if name == "f64x2" { return types.intern_simd_vec(inout ck.out[0usize].types, types.TY_F64, 2u32) }
@@ -2557,6 +2625,8 @@ pub fn resolve_builtin_type_name(inout ck: Checker, name: Str) -> u32 needs Allo
     if name == "TempStr" { return types.TY_TEMP_STR }
     if name == "ErrorTrace" { return types.TY_ERROR_TRACE }
     if name == "ScopeHandle" { return types.TY_SCOPE_HANDLE }
+    if name == "Sampler2D" { return types.TY_SAMPLER2D }
+    if name == "Sampler2DArray" { return types.TY_SAMPLER2D_ARRAY }
     if name == "u16_le" { return types.TY_U16_LE }
     if name == "u32_le" { return types.TY_U32_LE }
     if name == "u64_le" { return types.TY_U64_LE }
@@ -2795,7 +2865,7 @@ pub fn validate_tailcall_attr(
             }
         } else if aname == "extern" {
             has_extern = true
-        } else if aname == "kernel" {
+        } else if (aname == "kernel") or (aname == "vertex") or (aname == "fragment") {
             has_kernel = true
         }
     }

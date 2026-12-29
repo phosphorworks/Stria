@@ -47,6 +47,8 @@ pub const TY_BUMP_ARENA: u32 = 33u32
 pub const TY_TEMP_STR: u32 = 34u32
 pub const TY_I128: u32 = 35u32
 pub const TY_U128: u32 = 36u32
+pub const TY_SAMPLER2D: u32 = 37u32
+pub const TY_SAMPLER2D_ARRAY: u32 = 38u32
 
 // Type kinds
 pub const TK_ERROR: u8 = 0u8
@@ -110,6 +112,9 @@ pub const TK_U128: u8 = 57u8
 pub const TK_JOIN_HANDLE: u8 = 58u8
 pub const TK_ARC_BOX: u8 = 59u8
 pub const TK_WEAK_BOX: u8 = 60u8
+pub const TK_SAMPLER2D: u8 = 61u8
+pub const TK_SAMPLER2D_ARRAY: u8 = 62u8
+pub const TK_UNIFORM: u8 = 63u8
 
 // Struct layout kinds
 pub const LAYOUT_DEFAULT: u8 = 0u8
@@ -433,6 +438,7 @@ pub struct TypePool {
     vecs: Vec[u32],
     temp_vecs: Vec[u32],
     ids: Vec[u32],
+    uniforms: Vec[u32],
 
     struct_types: Vec[u32],
     table_types: Vec[u32],
@@ -458,6 +464,7 @@ pub struct TypePool {
     vec_types: Vec[u32],
     temp_vec_types: Vec[u32],
     id_types: Vec[u32],
+    uniform_types: Vec[u32],
 }
 
 fn push_type(inout pool: TypePool, kind: u8, payload_idx: u32) -> u32 needs Alloc {
@@ -498,6 +505,7 @@ pub fn new() -> TypePool needs Alloc {
         vecs: Vec.[u32].new(),
         temp_vecs: Vec.[u32].new(),
         ids: Vec.[u32].new(),
+        uniforms: Vec.[u32].new(),
         struct_types: Vec.[u32].new(),
         table_types: Vec.[u32].new(),
         table_row_types: Vec.[u32].new(),
@@ -522,6 +530,7 @@ pub fn new() -> TypePool needs Alloc {
         vec_types: Vec.[u32].new(),
         temp_vec_types: Vec.[u32].new(),
         id_types: Vec.[u32].new(),
+        uniform_types: Vec.[u32].new(),
     }
 
     // Must match the fixed TY_* constants in exact order.
@@ -562,6 +571,8 @@ pub fn new() -> TypePool needs Alloc {
     let _ = push_type(inout pool, TK_TEMP_STR, 0u32) // 34
     let _ = push_type(inout pool, TK_I128, 0u32) // 35
     let _ = push_type(inout pool, TK_U128, 0u32) // 36
+    let _ = push_type(inout pool, TK_SAMPLER2D, 0u32) // 37
+    let _ = push_type(inout pool, TK_SAMPLER2D_ARRAY, 0u32) // 38
     pool
 }
 
@@ -1129,6 +1140,21 @@ pub fn intern_id(inout pool: TypePool, table_type: u32) -> u32 needs Alloc {
     id
 }
 
+pub fn intern_uniform(inout pool: TypePool, inner: u32) -> u32 needs Alloc {
+    let n = Vec.len(pool.uniform_types)
+    for i in 0usize..n {
+        let tid = pool.uniform_types[i]
+        if pool.uniforms[usize.from(payload_of(pool, tid))] == inner {
+            return tid
+        }
+    }
+    let pidx = u32.trunc(Vec.len(pool.uniforms))
+    Vec.push(inout pool.uniforms, inner)
+    let id = push_type(inout pool, TK_UNIFORM, pidx)
+    Vec.push(inout pool.uniform_types, id)
+    id
+}
+
 // Epoch-invalidated property cache management.
 pub fn invalidate_property_cache(inout pool: TypePool) {
     pool.mutation_epoch = pool.mutation_epoch + 1u64
@@ -1175,7 +1201,8 @@ fn is_plain_fast(in pool: TypePool, id: u32) -> u8 {
         (k == TK_FN_TYPE) or (k == TK_ATOMIC) or (k == TK_WEAK_LOCK) or (k == TK_SCOPE_HANDLE) or
         (k == TK_TASK) or (k == TK_JOIN_HANDLE) or (k == TK_ARC_BOX) or (k == TK_WEAK_BOX) or
         (k == TK_STRING) or (k == TK_BUMP_ARENA) or (k == TK_TEMP_STR) or
-        (k == TK_VEC) or (k == TK_TEMP_VEC) {
+        (k == TK_VEC) or (k == TK_TEMP_VEC) or (k == TK_SAMPLER2D) or (k == TK_SAMPLER2D_ARRAY) or
+        (k == TK_UNIFORM) {
         return 1u8
     }
     0u8
@@ -1310,7 +1337,8 @@ fn is_view_fast(in pool: TypePool, id: u32) -> u8 {
     let k = kind_of(pool, id)
     if (k == TK_STR) or (k == TK_VIEW_SLICE) or (k == TK_ERROR_TRACE) or (k == TK_CSTR) or
         (k == TK_CAP_HANDLER) or (k == TK_SCOPE_HANDLE) or (k == TK_TASK) or
-        (k == TK_TEMP_STR) or (k == TK_TEMP_VEC) {
+        (k == TK_TEMP_STR) or (k == TK_TEMP_VEC) or (k == TK_SAMPLER2D) or (k == TK_SAMPLER2D_ARRAY) or
+        (k == TK_UNIFORM) {
         return 2u8
     }
     if k == TK_FN_TYPE {
@@ -2510,8 +2538,18 @@ fn struct_layout_body(in pool: TypePool, id: u32, inout active: SmallTypeSet, pt
                 let et = unwrap_distinct(pool, ai.elem)
                 let el = layout_impl(pool, et, inout active, ptr_sz)
                 if !el.valid { return empty_struct_layout() }
+                var elem_align = el.align
+                if kind_of(pool, et) == TK_SIMD_VEC {
+                    let sv = pool.simd_vecs[usize.from(payload_of(pool, et))]
+                    if sv.lanes == 3u32 {
+                        let es = simd_elem_size(kind_of(pool, sv.elem))
+                        if (es > 0u64) and ((es * 4u64) > elem_align) {
+                            elem_align = es * 4u64
+                        }
+                    }
+                }
                 if is140 {
-                    match align_up_u64(el.align, 16u64) {
+                    match align_up_u64(elem_align, 16u64) {
                         .Some(a) => { f_align = a }
                         .None => { return empty_struct_layout() }
                     }
@@ -2522,12 +2560,13 @@ fn struct_layout_body(in pool: TypePool, id: u32, inout active: SmallTypeSet, pt
                     is_strided = arr_stride > el.size
                     field_pad = is_strided or el.has_padding
                 } else {
-                    f_align = el.align
-                    match align_up_u64(el.size, el.align) {
+                    f_align = elem_align
+                    match align_up_u64(el.size, elem_align) {
                         .Some(s) => { arr_stride = s }
                         .None => { return empty_struct_layout() }
                     }
-                    field_pad = (arr_stride > el.size) or el.has_padding
+                    is_strided = arr_stride > el.size
+                    field_pad = is_strided or el.has_padding
                 }
                 match mul_u64(arr_stride, ai.length) {
                     .Some(s) => { f_size = s }
@@ -2557,6 +2596,15 @@ fn struct_layout_body(in pool: TypePool, id: u32, inout active: SmallTypeSet, pt
                 if !fl.valid { return empty_struct_layout() }
                 f_size = fl.size
                 f_align = fl.align
+                if fk == TK_SIMD_VEC {
+                    let sv = pool.simd_vecs[usize.from(payload_of(pool, ft))]
+                    if sv.lanes == 3u32 {
+                        let es = simd_elem_size(kind_of(pool, sv.elem))
+                        if es > 0u64 {
+                            f_align = es * 4u64
+                        }
+                    }
+                }
                 field_pad = fl.has_padding
             }
 
@@ -3306,7 +3354,7 @@ fn is_gpu_legal_fast(in pool: TypePool, id: u32) -> u8 {
         let sv = pool.simd_vecs[usize.from(payload_of(pool, id))]
         let ek = kind_of(pool, sv.elem)
         let ok_elem = (ek == TK_I32) or (ek == TK_U32) or (ek == TK_F32)
-        let ok_lanes = (sv.lanes == 2u32) or (sv.lanes == 4u32)
+        let ok_lanes = (sv.lanes == 2u32) or (sv.lanes == 3u32) or (sv.lanes == 4u32)
         return if ok_elem and ok_lanes { 2u8 } else { 1u8 }
     }
     if (k == TK_DISTINCT) or (k == TK_ARRAY) or (k == TK_STRUCT) {
@@ -3361,6 +3409,162 @@ pub fn is_gpu_legal(in pool: TypePool, id: u32) -> bool {
     }
     var visited = fixed_type_set_new()
     is_gpu_legal_impl(pool, id, inout visited)
+}
+
+fn contains_strided_std430_elem(in pool: TypePool, raw_ty: u32) -> bool {
+    var cur = unwrap_distinct(pool, raw_ty)
+    var depth: u32 = 0u32
+    loop {
+        if depth >= 32u32 { return false }
+        depth = depth + 1u32
+        let k = kind_of(pool, cur)
+        if k == TK_SIMD_VEC {
+            return pool.simd_vecs[usize.from(payload_of(pool, cur))].lanes == 3u32
+        }
+        if k == TK_ARRAY {
+            cur = unwrap_distinct(pool, pool.arrays[usize.from(payload_of(pool, cur))].elem)
+            continue
+        }
+        return false
+    }
+    false
+}
+
+fn is_kernel_gpu_legal_impl(in pool: TypePool, id: u32, inside_array: bool, inout active: FixedTypeSet) -> bool {
+    if id == TY_ERROR { return true }
+    let k = kind_of(pool, id)
+    if (k == TK_I32) or (k == TK_U32) or (k == TK_F32) { return true }
+    if k == TK_SIMD_VEC {
+        let sv = pool.simd_vecs[usize.from(payload_of(pool, id))]
+        let ek = kind_of(pool, sv.elem)
+        let ok_e = (ek == TK_I32) or (ek == TK_U32) or (ek == TK_F32)
+        let ok_l = (sv.lanes == 2u32) or (sv.lanes == 3u32) or (sv.lanes == 4u32)
+        return ok_e and ok_l
+    }
+    if fixed_type_set_insert(inout active, id) != FIXED_INSERT_OK {
+        return false
+    }
+    var ok = false
+    if k == TK_DISTINCT {
+        ok = is_kernel_gpu_legal_impl(pool, pool.distincts[usize.from(payload_of(pool, id))].underlying, inside_array, inout active)
+    } else if k == TK_ARRAY {
+        let ai = pool.arrays[usize.from(payload_of(pool, id))]
+        if (ai.length > 0u64) and (!(inside_array and contains_strided_std430_elem(pool, ai.elem))) {
+            ok = is_kernel_gpu_legal_impl(pool, ai.elem, true, inout active)
+        }
+    } else if k == TK_STRUCT {
+        let p = usize.from(payload_of(pool, id))
+        let fn_len = Vec.len(pool.structs[p].fields)
+        if pool.structs[p].is_flat and (pool.structs[p].layout_kind == LAYOUT_STD430) and
+            (!pool.structs[p].is_linear) and (!pool.structs[p].is_view) and (!pool.structs[p].is_opaque) and
+            (!pool.structs[p].is_union) and (fn_len > 0usize) and is_zero_valid(pool, id) {
+            ok = true
+            for i in 0usize..fn_len {
+                if !is_kernel_gpu_legal_impl(pool, pool.structs[p].fields[i].ty, false, inout active) {
+                    ok = false
+                    break
+                }
+            }
+        }
+    }
+    fixed_type_set_pop(inout active)
+    ok
+}
+
+pub fn is_kernel_gpu_legal_ex(in pool: TypePool, id: u32, inside_array: bool) -> bool {
+    var visited = fixed_type_set_new()
+    is_kernel_gpu_legal_impl(pool, id, inside_array, inout visited)
+}
+
+pub fn is_kernel_gpu_legal(in pool: TypePool, id: u32) -> bool {
+    is_kernel_gpu_legal_ex(pool, id, false)
+}
+
+fn is_shader_ubo_legal_impl(in pool: TypePool, id: u32, inside_array: bool, inout active: FixedTypeSet) -> bool needs Alloc {
+    if id == TY_ERROR { return true }
+    let k = kind_of(pool, id)
+    if (k == TK_I32) or (k == TK_U32) or (k == TK_F32) { return true }
+    if k == TK_SIMD_VEC {
+        let sv = pool.simd_vecs[usize.from(payload_of(pool, id))]
+        let ek = kind_of(pool, sv.elem)
+        let ok_e = (ek == TK_I32) or (ek == TK_U32) or (ek == TK_F32)
+        let ok_l = (sv.lanes == 2u32) or (sv.lanes == 3u32) or (sv.lanes == 4u32)
+        return ok_e and ok_l
+    }
+    if fixed_type_set_insert(inout active, id) != FIXED_INSERT_OK {
+        return false
+    }
+    var ok = false
+    if k == TK_DISTINCT {
+        ok = is_shader_ubo_legal_impl(pool, pool.distincts[usize.from(payload_of(pool, id))].underlying, inside_array, inout active)
+    } else if k == TK_ARRAY {
+        let ai = pool.arrays[usize.from(payload_of(pool, id))]
+        if ai.length > 0u64 {
+            var nested_ok = true
+            if inside_array {
+                let el = layout_of(pool, ai.elem)
+                if (!el.valid) or ((el.size % 16u64) != 0u64) {
+                    nested_ok = false
+                }
+            }
+            if nested_ok {
+                ok = is_shader_ubo_legal_impl(pool, ai.elem, true, inout active)
+            }
+        }
+    } else if k == TK_STRUCT {
+        let p = usize.from(payload_of(pool, id))
+        let fn_len = Vec.len(pool.structs[p].fields)
+        if pool.structs[p].is_flat and (pool.structs[p].layout_kind == LAYOUT_STD140) and
+            (!pool.structs[p].is_linear) and (!pool.structs[p].is_view) and (!pool.structs[p].is_opaque) and
+            (!pool.structs[p].is_union) and (fn_len > 0usize) and is_zero_valid(pool, id) {
+            ok = true
+            for i in 0usize..fn_len {
+                if !is_shader_ubo_legal_impl(pool, pool.structs[p].fields[i].ty, false, inout active) {
+                    ok = false
+                    break
+                }
+            }
+        }
+    }
+    fixed_type_set_pop(inout active)
+    ok
+}
+
+pub fn is_shader_ubo_legal(in pool: TypePool, id: u32) -> bool needs Alloc {
+    var visited = fixed_type_set_new()
+    is_shader_ubo_legal_impl(pool, id, false, inout visited)
+}
+
+pub fn is_shader_stage_io_type(in pool: TypePool, id: u32) -> bool {
+    var cur = id
+    loop {
+        if kind_of(pool, cur) != TK_DISTINCT { break }
+        cur = pool.distincts[usize.from(payload_of(pool, cur))].underlying
+    }
+    let k = kind_of(pool, cur)
+    if (k == TK_I32) or (k == TK_U32) or (k == TK_F32) { return true }
+    if k == TK_SIMD_VEC {
+        let sv = pool.simd_vecs[usize.from(payload_of(pool, cur))]
+        let ek = kind_of(pool, sv.elem)
+        return ((ek == TK_I32) or (ek == TK_U32) or (ek == TK_F32)) and
+            ((sv.lanes == 2u32) or (sv.lanes == 3u32) or (sv.lanes == 4u32))
+    }
+    false
+}
+
+pub fn is_shader_integer_io_type(in pool: TypePool, id: u32) -> bool {
+    var cur = id
+    loop {
+        if kind_of(pool, cur) != TK_DISTINCT { break }
+        cur = pool.distincts[usize.from(payload_of(pool, cur))].underlying
+    }
+    let k = kind_of(pool, cur)
+    if (k == TK_I32) or (k == TK_U32) { return true }
+    if k == TK_SIMD_VEC {
+        let ek = kind_of(pool, pool.simd_vecs[usize.from(payload_of(pool, cur))].elem)
+        return (ek == TK_I32) or (ek == TK_U32)
+    }
+    false
 }
 
 pub fn satisfies_bound(in pool: TypePool, id: u32, bound_name: Str) -> bool needs Alloc {
@@ -3536,6 +3740,8 @@ fn abi_hash_type_rec(
         let tbl_ty = pool.ids[p]
         let tp = usize.from(payload_of(pool, tbl_ty))
         abi_mix_str(inout h, intern.get(strings, pool.tables[tp].name))
+    } else if k == TK_UNIFORM {
+        abi_hash_type_rec(pool, pool.uniforms[p], strings, inout h, inout active)
     }
     small_type_set_pop(inout active)
 }
@@ -3709,6 +3915,16 @@ fn format_type_rec(in pool: TypePool, id: u32, in strings: intern.StringInterner
         let elem = pool.temp_vecs[usize.from(payload_of(pool, id))]
         var out = String.from_str("TempVec[")
         let es = format_type_rec(pool, elem, strings, depth + 1u32)
+        String.push_str(inout out, String.as_str(es))
+        String.push_str(inout out, "]")
+        return out
+    }
+    if k == TK_SAMPLER2D { return String.from_str("Sampler2D") }
+    if k == TK_SAMPLER2D_ARRAY { return String.from_str("Sampler2DArray") }
+    if k == TK_UNIFORM {
+        let inner = pool.uniforms[usize.from(payload_of(pool, id))]
+        var out = String.from_str("Uniform[")
+        let es = format_type_rec(pool, inner, strings, depth + 1u32)
         String.push_str(inout out, String.as_str(es))
         String.push_str(inout out, "]")
         return out

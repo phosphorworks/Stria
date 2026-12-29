@@ -203,6 +203,9 @@ pub fn instantiate_generic_type(
     let prev_gen_len = Vec.len(ck.gen_names)
     ck.cur_mod = decl_mod
     for i in 0usize..gp_count {
+        if (is_consts[i] == 0u8) and (resolved_types[i] != types.TY_ERROR) and contains_shader_only_handle(ck.out[0usize].types, resolved_types[i]) {
+            diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "shader handle or Uniform type cannot be used as a generic type argument")
+        }
         Vec.push(inout ck.gen_names, pool.names[usize.from(gparams[i])])
         Vec.push(inout ck.gen_types, resolved_types[i])
         Vec.push(inout ck.gen_is_const, is_consts[i])
@@ -230,6 +233,9 @@ pub fn instantiate_generic_type(
             let item = sema_model.list_item(pool, ls, i)
             if (item != ast.INVALID_NODE) and (pool.kinds[usize.from(item)] == ast.NODE_FIELD_DECL) {
                 let fty = resolve_type(inout ck, pool, prog, pool.a[usize.from(item)], inout strings, inout diags)
+                if (fty != types.TY_ERROR) and contains_shader_only_handle(ck.out[0usize].types, fty) {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, item), "shader handle or Uniform type is only allowed as a shader parameter")
+                }
                 Vec.push(
                     inout ck.out[0usize].types.structs[sp_idx].fields,
                     types.FieldInfo.{ name: pool.names[usize.from(item)], ty: fty, is_cold: false },
@@ -258,6 +264,9 @@ pub fn instantiate_generic_type(
                 let pc = pool.b[usize.from(item)]
                 for j in 0u32..pc {
                     let pt = resolve_type(inout ck, pool, prog, sema_model.list_item(pool, ps, j), inout strings, inout diags)
+                    if (pt != types.TY_ERROR) and contains_shader_only_handle(ck.out[0usize].types, pt) {
+                        diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "shader handle or Uniform type is only allowed as a shader parameter")
+                    }
                     Vec.push(inout payloads, pt)
                 }
                 Vec.push(
@@ -526,6 +535,11 @@ pub fn resolve_type(
                 return types.TY_ERROR
             }
             let inner = resolve_type(inout ck, pool, prog, sema_model.list_item(pool, arg_start, 0u32), inout strings, inout diags)
+            if (inner != types.TY_ERROR) and contains_shader_only_handle(ck.out[0usize].types, inner) {
+                diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "shader handle or Uniform type cannot be wrapped in 'Option'")
+                sema_model.set_node_ty(inout ck, node, types.TY_ERROR)
+                return types.TY_ERROR
+            }
             let tid = types.intern_option(inout ck.out[0usize].types, inner)
             sema_model.set_node_ty(inout ck, node, tid)
             return tid
@@ -559,10 +573,20 @@ pub fn resolve_type(
             sema_model.set_node_ty(inout ck, node, tid)
             return tid
         }
-        if name_str == "Kernel.Push" {
+        if (name_str == "Kernel.Push") or (name_str == "Shader.Push") {
             let pty = resolve_kernel_push_type(inout ck, pool, prog, node, arg_start, arg_count, inout strings, inout diags)
             sema_model.set_node_ty(inout ck, node, pty)
             return pty
+        }
+        if name_str == "Uniform" {
+            if arg_count != 1u32 {
+                diag.error(inout diags, "E_SEMA_GENERIC_ARITY", sp, "'Uniform' requires 1 type argument")
+                return types.TY_ERROR
+            }
+            let inner = resolve_type(inout ck, pool, prog, sema_model.list_item(pool, arg_start, 0u32), inout strings, inout diags)
+            let tid = if inner == types.TY_ERROR { types.TY_ERROR } else { types.intern_uniform(inout ck.out[0usize].types, inner) }
+            sema_model.set_node_ty(inout ck, node, tid)
+            return tid
         }
         if name_str == "Table" {
             if arg_count != 1u32 {
@@ -674,6 +698,11 @@ pub fn resolve_type(
             let anode = sema_model.list_item(pool, arg_start, 0u32)
             let is_mut = (pool.flags[usize.from(anode)] & ast.FLAG_TYPE_ARG_MUT) != 0u32
             let inner = resolve_type(inout ck, pool, prog, anode, inout strings, inout diags)
+            if (inner != types.TY_ERROR) and contains_shader_only_handle(ck.out[0usize].types, inner) {
+                diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "shader handle or Uniform type cannot be wrapped in 'CPtr'")
+                sema_model.set_node_ty(inout ck, node, types.TY_ERROR)
+                return types.TY_ERROR
+            }
             let tid = types.intern_c_ptr(inout ck.out[0usize].types, inner, is_mut)
             sema_model.set_node_ty(inout ck, node, tid)
             return tid
@@ -2492,6 +2521,7 @@ pub fn register_module_decls(
                 var extern_sym = String.from_str(intern.get(strings, name_sym))
                 var extern_variadic_after: u32 = 0u32
                 var is_kernel = false
+                var shader_stage = sema_model.SHADER_STAGE_COMPUTE
                 let ls = pool.a[usize.from(decl)]
                 let lc = pool.b[usize.from(decl)]
                 for ai in 0u32..lc {
@@ -2573,7 +2603,23 @@ pub fn register_module_decls(
                                 diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, anode), "'@extern' only supports the \"C\" ABI")
                             }
                         } else if an == "kernel" {
+                            if is_kernel {
+                                diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, anode), "function cannot combine '@kernel', '@vertex' and '@fragment'")
+                            }
                             is_kernel = true
+                            shader_stage = sema_model.SHADER_STAGE_COMPUTE
+                        } else if an == "vertex" {
+                            if is_kernel {
+                                diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, anode), "function cannot combine '@kernel', '@vertex' and '@fragment'")
+                            }
+                            is_kernel = true
+                            shader_stage = sema_model.SHADER_STAGE_VERTEX
+                        } else if an == "fragment" {
+                            if is_kernel {
+                                diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, anode), "function cannot combine '@kernel', '@vertex' and '@fragment'")
+                            }
+                            is_kernel = true
+                            shader_stage = sema_model.SHADER_STAGE_FRAGMENT
                         }
                     }
                 }
@@ -2585,10 +2631,11 @@ pub fn register_module_decls(
                         inout ck.out[0usize].kernels,
                         sema_model.KernelInfo.{
                             fn_idx: fidx,
+                            stage: shader_stage,
                             wg_x: 64u32,
                             wg_y: 1u32,
                             wg_z: 1u32,
-                            is_fast_gpu: false,
+                            is_fast_gpu: shader_stage != sema_model.SHADER_STAGE_COMPUTE,
                             has_global_id: false,
                             global_id_is_vec3: false,
                             global_id_param_idx: 0u32,
@@ -2596,7 +2643,10 @@ pub fn register_module_decls(
                             push_param_idx: 0u32,
                             push_type: types.TY_ERROR,
                             push_size_bytes: 0u64,
+                            return_type: types.TY_UNIT,
+                            return_is_struct: false,
                             bindings: Vec.[sema_model.KernelParamBinding].new(),
+                            outputs: Vec.[sema_model.ShaderOutputField].new(),
                         },
                     )
                 }
@@ -2731,6 +2781,9 @@ pub fn resolve_all_decls(
                 continue
             }
             let fty = resolve_type(inout ck, pool, prog, pool.a[usize.from(item)], inout strings, inout diags)
+            if (fty != types.TY_ERROR) and contains_shader_only_handle(ck.out[0usize].types, fty) {
+                diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, item), "shader handle or Uniform type is only allowed as a shader parameter")
+            }
             if (!ck.out[0usize].types.structs[p].is_view) and types.is_view_cached(inout ck.out[0usize].types, fty) {
                 diag.error(inout diags, "E_SEMA_VIEW_ESCAPE", ast.span_of(pool, item), "non-view struct cannot contain a 'view' field")
             }
@@ -2787,6 +2840,9 @@ pub fn resolve_all_decls(
             for k in 0u32..pc {
                 let p_node = sema_model.list_item(pool, ps, k)
                 let pt = resolve_type(inout ck, pool, prog, p_node, inout strings, inout diags)
+                if (pt != types.TY_ERROR) and contains_shader_only_handle(ck.out[0usize].types, pt) {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, p_node), "shader handle or Uniform type is only allowed as a shader parameter")
+                }
                 if ck.out[0usize].types.enums[p].is_flat and (!types.is_flat_cached(inout ck.out[0usize].types, pt)) {
                     diag.error(inout diags, "E_SEMA_LAYOUT_INVALID", ast.span_of(pool, p_node), "'@flat' enum payload must satisfy Flat")
                 }
@@ -2899,7 +2955,28 @@ pub fn resolve_all_decls(
         for j in 0u32..lc {
             let item = sema_model.list_item(pool, ls, j)
             if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_PARAM) { continue }
-            let pty = resolve_type(inout ck, pool, prog, pool.a[usize.from(item)], inout strings, inout diags)
+            let pty_node = pool.a[usize.from(item)]
+            var pty = types.TY_ERROR
+            if ck.out[0usize].fns[i].is_kernel and (pty_node != ast.INVALID_NODE) and (pool.kinds[usize.from(pty_node)] == ast.NODE_TYPE_PATH) and intern.equals_str(strings, pool.names[usize.from(pty_node)], "vec") and (pool.b[usize.from(pty_node)] == 2u32) {
+                let vas = pool.a[usize.from(pty_node)]
+                let velem = resolve_type(inout ck, pool, prog, sema_model.list_item(pool, vas, 0u32), inout strings, inout diags)
+                var vlanes: u32 = 0u32
+                match eval_const_u64(inout ck, pool, prog, sema_model.list_item(pool, vas, 1u32), inout strings, inout diags) {
+                    .Some(v) => { vlanes = u32.trunc(v) }
+                    .None => {}
+                }
+                if ((velem == types.TY_U32) or (velem == types.TY_I32) or (velem == types.TY_F32)) and (vlanes == 3u32) {
+                    pty = types.intern_simd_vec(inout ck.out[0usize].types, velem, 3u32)
+                    sema_model.set_node_ty(inout ck, pty_node, pty)
+                } else {
+                    pty = resolve_type(inout ck, pool, prog, pty_node, inout strings, inout diags)
+                }
+            } else {
+                pty = resolve_type(inout ck, pool, prog, pty_node, inout strings, inout diags)
+            }
+            if (!ck.out[0usize].fns[i].is_kernel) and (pty != types.TY_ERROR) and contains_shader_only_handle(ck.out[0usize].types, pty) {
+                diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, item), "shader handle or Uniform type is only allowed as a shader parameter")
+            }
             let pf = pool.flags[usize.from(item)]
             var pm = types.PARAM_IN
             if (pf & ast.FLAG_INOUT) != 0u32 { pm = types.PARAM_INOUT }
@@ -2911,6 +2988,9 @@ pub fn resolve_all_decls(
             resolve_type(inout ck, pool, prog, pool.c[usize.from(decl)], inout strings, inout diags)
         } else {
             types.TY_UNIT
+        }
+        if (!ck.out[0usize].fns[i].is_kernel) and (rty != types.TY_ERROR) and contains_shader_only_handle(ck.out[0usize].types, rty) {
+            diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, decl), "shader handle or Uniform type is only allowed as a shader parameter")
         }
         var needs_caps = Vec.[u32].new()
         var fail_types = Vec.[u32].new()
@@ -2940,8 +3020,14 @@ pub fn resolve_all_decls(
             ck.out[0usize].fns[i].needs_caps = move ext_caps
         }
 
-        // Validate @kernel signature rules and collect workgroup, FP mode, and bindings.
+        // Validate @kernel / @vertex / @fragment signature rules and collect bindings.
         if ck.out[0usize].fns[i].is_kernel {
+            let ki_idx = usize.from(ck.out[0usize].fns[i].kernel_idx)
+            let stage = ck.out[0usize].kernels[ki_idx].stage
+            if stage != sema_model.SHADER_STAGE_COMPUTE {
+                validate_graphics_shader_fn(inout ck, pool, prog, decl, i, ki_idx, stage, rty, inout strings, inout diags)
+                continue
+            }
             if Vec.len(ck.out[0usize].fns[i].needs_caps) > 0usize {
                 diag.error(inout diags, "E_SEMA_KERNEL_CAP", ast.span_of(pool, decl), "'@kernel' function cannot require capabilities")
             }
@@ -2951,7 +3037,6 @@ pub fn resolve_all_decls(
             if rty != types.TY_UNIT {
                 diag.error(inout diags, "E_SEMA_KERNEL_SIGNATURE", ast.span_of(pool, decl), "'@kernel' function must return ()")
             }
-            let ki_idx = usize.from(ck.out[0usize].fns[i].kernel_idx)
             var wg_x: u32 = 64u32
             var wg_y: u32 = 1u32
             var wg_z: u32 = 1u32
@@ -3048,14 +3133,17 @@ pub fn resolve_all_decls(
                         gid_vec3 = is_gid_vec3
                         gid_pidx = u32.trunc(pi)
                         let bk = if is_gid_vec3 { sema_model.KPARAM_GLOBAL_ID_VEC3 } else { sema_model.KPARAM_GLOBAL_ID_U32 }
-                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: bk, param_idx: u32.trunc(pi), binding_idx: 0u32, elem_type: pt })
+                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: bk, param_idx: u32.trunc(pi), binding_idx: 0u32, elem_type: pt, set_idx: 0u32, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, is_flat: false })
                     } else {
                         diag.error(inout diags, "E_SEMA_KERNEL_SIGNATURE", ast.span_of(pool, decl), "'@kernel' function accepts at most one global id parameter")
                     }
                 } else if pk == types.TK_VIEW_SLICE {
                     let vs = ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, pt))]
+                    if (!types.is_zero_valid(ck.out[0usize].types, vs.elem)) or (!types.is_kernel_gpu_legal_ex(ck.out[0usize].types, vs.elem, true)) {
+                        diag.error(inout diags, "E_SEMA_KERNEL_BUFFER_TYPE", ast.span_of(pool, decl), "storage buffer element type must satisfy ZeroValid and std430 GPU layout")
+                    }
                     let bk = if vs.is_mut { sema_model.KPARAM_STORAGE_READ_WRITE } else { sema_model.KPARAM_STORAGE_READ }
-                    Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: bk, param_idx: u32.trunc(pi), binding_idx: next_bind, elem_type: vs.elem })
+                    Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: bk, param_idx: u32.trunc(pi), binding_idx: next_bind, elem_type: vs.elem, set_idx: 0u32, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, is_flat: false })
                     next_bind = next_bind + 1u32
                 } else if pk == types.TK_STRUCT {
                     if !has_push {
@@ -3064,7 +3152,7 @@ pub fn resolve_all_decls(
                         push_ty = pt
                         let lay = types.layout_of(ck.out[0usize].types, pt)
                         if lay.valid { push_sz = lay.size }
-                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_PUSH_CONSTANT, param_idx: u32.trunc(pi), binding_idx: 0u32, elem_type: pt })
+                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_PUSH_CONSTANT, param_idx: u32.trunc(pi), binding_idx: 0u32, elem_type: pt, set_idx: 0u32, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, is_flat: false })
                     } else {
                         diag.error(inout diags, "E_SEMA_KERNEL_SIGNATURE", ast.span_of(pool, decl), "'@kernel' function accepts at most one push constant struct parameter")
                     }
@@ -3086,6 +3174,687 @@ pub fn resolve_all_decls(
             ck.out[0usize].kernels[ki_idx].bindings = move binds
         }
     }
+}
+
+fn contains_shader_only_handle_rec(in tpool: types.TypePool, ty: u32, inout visited: Vec[u32]) -> bool needs Alloc {
+    if ty == types.TY_ERROR { return false }
+    if vec_contains_u32(visited, ty) { return false }
+    Vec.push(inout visited, ty)
+    let k = types.kind_of(tpool, ty)
+    if (k == types.TK_SAMPLER2D) or (k == types.TK_SAMPLER2D_ARRAY) or (k == types.TK_UNIFORM) {
+        return true
+    }
+    let p = usize.from(types.payload_of(tpool, ty))
+    if k == types.TK_DISTINCT {
+        return contains_shader_only_handle_rec(tpool, tpool.distincts[p].underlying, inout visited)
+    }
+    if k == types.TK_OPTION {
+        return contains_shader_only_handle_rec(tpool, tpool.options[p], inout visited)
+    }
+    if k == types.TK_ARRAY {
+        return contains_shader_only_handle_rec(tpool, tpool.arrays[p].elem, inout visited)
+    }
+    if k == types.TK_VIEW_SLICE {
+        return contains_shader_only_handle_rec(tpool, tpool.view_slices[p].elem, inout visited)
+    }
+    if k == types.TK_VEC {
+        return contains_shader_only_handle_rec(tpool, tpool.vecs[p], inout visited)
+    }
+    if k == types.TK_TEMP_VEC {
+        return contains_shader_only_handle_rec(tpool, tpool.temp_vecs[p], inout visited)
+    }
+    if k == types.TK_CPTR {
+        return contains_shader_only_handle_rec(tpool, tpool.c_ptrs[p].pointee, inout visited)
+    }
+    if k == types.TK_ARC_BOX {
+        return contains_shader_only_handle_rec(tpool, tpool.arc_boxes[p], inout visited)
+    }
+    if k == types.TK_WEAK_BOX {
+        return contains_shader_only_handle_rec(tpool, tpool.weak_boxes[p], inout visited)
+    }
+    if k == types.TK_WEAK_LOCK {
+        return contains_shader_only_handle_rec(tpool, tpool.weak_locks[p], inout visited)
+    }
+    if k == types.TK_ATOMIC {
+        return contains_shader_only_handle_rec(tpool, tpool.atomics[p], inout visited)
+    }
+    if k == types.TK_TASK {
+        return contains_shader_only_handle_rec(tpool, tpool.tasks[p].ret, inout visited) or
+            contains_shader_only_handle_rec(tpool, tpool.tasks[p].err_ty, inout visited)
+    }
+    if k == types.TK_JOIN_HANDLE {
+        return contains_shader_only_handle_rec(tpool, tpool.join_handles[p].ret, inout visited) or
+            contains_shader_only_handle_rec(tpool, tpool.join_handles[p].err_ty, inout visited)
+    }
+    if k == types.TK_FN_TYPE {
+        if contains_shader_only_handle_rec(tpool, tpool.fn_types[p].ret_type, inout visited) or
+            contains_shader_only_handle_rec(tpool, tpool.fn_types[p].error_type, inout visited) {
+            return true
+        }
+        for pi in 0usize..Vec.len(tpool.fn_types[p].param_types) {
+            if contains_shader_only_handle_rec(tpool, tpool.fn_types[p].param_types[pi], inout visited) {
+                return true
+            }
+        }
+        return false
+    }
+    if k == types.TK_TUPLE {
+        for ei in 0usize..Vec.len(tpool.tuples[p].elems) {
+            if contains_shader_only_handle_rec(tpool, tpool.tuples[p].elems[ei], inout visited) { return true }
+        }
+        return false
+    }
+    if k == types.TK_ERROR_UNION {
+        for vi in 0usize..Vec.len(tpool.error_unions[p].variants) {
+            if contains_shader_only_handle_rec(tpool, tpool.error_unions[p].variants[vi], inout visited) { return true }
+        }
+        return false
+    }
+    if k == types.TK_STRUCT {
+        for fi in 0usize..Vec.len(tpool.structs[p].fields) {
+            if contains_shader_only_handle_rec(tpool, tpool.structs[p].fields[fi].ty, inout visited) { return true }
+        }
+        return false
+    }
+    if k == types.TK_ENUM {
+        for vi in 0usize..Vec.len(tpool.enums[p].variants) {
+            for pj in 0usize..Vec.len(tpool.enums[p].variants[vi].payloads) {
+                if contains_shader_only_handle_rec(tpool, tpool.enums[p].variants[vi].payloads[pj], inout visited) { return true }
+            }
+        }
+        return false
+    }
+    false
+}
+
+pub fn contains_shader_only_handle(in tpool: types.TypePool, ty: u32) -> bool needs Alloc {
+    if ty == types.TY_ERROR { return false }
+    var visited = Vec.[u32].new()
+    contains_shader_only_handle_rec(tpool, ty, inout visited)
+}
+
+@flat
+struct ParsedShaderSlotAttrs {
+    has_location: bool,
+    location: u32,
+    has_builtin: bool,
+    builtin_kind: u8,
+    is_flat: bool,
+    has_binding: bool,
+    set_idx: u32,
+    binding_idx: u32,
+}
+
+fn parse_shader_slot_attrs(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    attr_start: u32,
+    attr_count: u32,
+    stage: u8,
+    is_output: bool,
+    allow_binding: bool,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> ParsedShaderSlotAttrs needs Alloc {
+    var out = ParsedShaderSlotAttrs.{
+        has_location: false,
+        location: 0u32,
+        has_builtin: false,
+        builtin_kind: sema_model.SHADER_BUILTIN_NONE,
+        is_flat: false,
+        has_binding: false,
+        set_idx: 0u32,
+        binding_idx: 0u32,
+    }
+    var flat_span = source.Span.{ file_id: 0u32, off: 0u32, len: 0u32 }
+    for ai in 0u32..attr_count {
+        let attr = sema_model.list_item(pool, attr_start, ai)
+        if (attr == ast.INVALID_NODE) or (pool.kinds[usize.from(attr)] != ast.NODE_ATTR) { continue }
+        let aname = intern.get(strings, pool.names[usize.from(attr)])
+        let aas = pool.a[usize.from(attr)]
+        let aac = pool.b[usize.from(attr)]
+        if aname == "location" {
+            if aac != 1u32 {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@location' requires 1 integer location index")
+                continue
+            }
+            let arg = sema_model.list_item(pool, aas, 0u32)
+            if pool.names[usize.from(arg)] != intern.INVALID_SYM {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@location' index must be positional u32 constant")
+                continue
+            }
+            match eval_const_u64(inout ck, pool, prog, pool.a[usize.from(arg)], inout strings, inout diags) {
+                .Some(v) => {
+                    if v <= 0xFFFF_FFFFu64 {
+                        out.has_location = true
+                        out.location = u32.trunc(v)
+                    } else {
+                        diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@location' index out of u32 range")
+                    }
+                }
+                .None => {
+                    diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@location' index must be a non-negative u32 constant")
+                }
+            }
+        } else if aname == "builtin" {
+            if aac != 1u32 {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@builtin' requires 1 built-in name")
+                continue
+            }
+            let arg = sema_model.list_item(pool, aas, 0u32)
+            let val_node = pool.a[usize.from(arg)]
+            if (pool.names[usize.from(arg)] != intern.INVALID_SYM) or (val_node == ast.INVALID_NODE) or
+                ((pool.kinds[usize.from(val_node)] != ast.NODE_IDENT_EXPR) and (pool.kinds[usize.from(val_node)] != ast.NODE_DOT_VARIANT_EXPR)) {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@builtin' expects a built-in identifier")
+                continue
+            }
+            out.has_builtin = true
+            let bname = intern.get(strings, pool.names[usize.from(val_node)])
+            if bname == "position" {
+                if (stage == sema_model.SHADER_STAGE_VERTEX) and is_output {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_POSITION
+                } else if (stage == sema_model.SHADER_STAGE_FRAGMENT) and (!is_output) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_FRAG_COORD
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(position)' is only valid on '@vertex' outputs or '@fragment' inputs")
+                }
+            } else if bname == "frag_coord" {
+                if (stage == sema_model.SHADER_STAGE_FRAGMENT) and (!is_output) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_FRAG_COORD
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(frag_coord)' is only valid on '@fragment' inputs")
+                }
+            } else if bname == "vertex_index" {
+                if (stage == sema_model.SHADER_STAGE_VERTEX) and (!is_output) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_VERTEX_INDEX
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(vertex_index)' is only valid on '@vertex' inputs")
+                }
+            } else if bname == "instance_index" {
+                if (stage == sema_model.SHADER_STAGE_VERTEX) and (!is_output) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_INSTANCE_INDEX
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(instance_index)' is only valid on '@vertex' inputs")
+                }
+            } else if bname == "front_facing" {
+                if (stage == sema_model.SHADER_STAGE_FRAGMENT) and (!is_output) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_FRONT_FACING
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(front_facing)' is only valid on '@fragment' inputs")
+                }
+            } else if bname == "frag_depth" {
+                if (stage == sema_model.SHADER_STAGE_FRAGMENT) and is_output {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_FRAG_DEPTH
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(frag_depth)' is only valid on '@fragment' outputs")
+                }
+            } else {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "unknown '@builtin' name")
+            }
+        } else if aname == "interp" {
+            if aac != 1u32 {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@interp' requires 1 interpolation mode")
+                continue
+            }
+            let arg = sema_model.list_item(pool, aas, 0u32)
+            let val_node = pool.a[usize.from(arg)]
+            if (pool.names[usize.from(arg)] != intern.INVALID_SYM) or (val_node == ast.INVALID_NODE) or
+                ((pool.kinds[usize.from(val_node)] != ast.NODE_IDENT_EXPR) and (pool.kinds[usize.from(val_node)] != ast.NODE_DOT_VARIANT_EXPR)) {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@interp' expects 'flat'")
+                continue
+            }
+            if intern.equals_str(strings, pool.names[usize.from(val_node)], "flat") {
+                out.is_flat = true
+                flat_span = ast.span_of(pool, attr)
+            } else {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "unknown '@interp' mode, expected 'flat'")
+            }
+        } else if aname == "flat_interp" {
+            if aac != 0u32 {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@flat_interp' takes no arguments")
+            }
+            out.is_flat = true
+            flat_span = ast.span_of(pool, attr)
+        } else if aname == "binding" {
+            if !allow_binding {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@binding' is only valid on shader descriptor parameters")
+                continue
+            }
+            var saw_set = false
+            var saw_bind = false
+            var set_v: u32 = 0u32
+            var bind_v: u32 = 0u32
+            for aj in 0u32..aac {
+                let arg = sema_model.list_item(pool, aas, aj)
+                let ksym = pool.names[usize.from(arg)]
+                if ksym == intern.INVALID_SYM {
+                    diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, arg), "'@binding' expects named arguments 'set = S, binding = B'")
+                    continue
+                }
+                let is_set_key = intern.get(strings, ksym) == "set"
+                let is_bind_key = intern.get(strings, ksym) == "binding"
+                var val_ok = false
+                var val_u32: u32 = 0u32
+                match eval_const_u64(inout ck, pool, prog, pool.a[usize.from(arg)], inout strings, inout diags) {
+                    .Some(v) => {
+                        if v <= 0xFFFF_FFFFu64 {
+                            val_ok = true
+                            val_u32 = u32.trunc(v)
+                        }
+                    }
+                    .None => {}
+                }
+                if !val_ok {
+                    diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, arg), "'@binding' values must be non-negative u32 constants")
+                    continue
+                }
+                if is_set_key {
+                    if saw_set { diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, arg), "duplicate 'set' in '@binding'") }
+                    saw_set = true
+                    set_v = val_u32
+                } else if is_bind_key {
+                    if saw_bind { diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, arg), "duplicate 'binding' in '@binding'") }
+                    saw_bind = true
+                    bind_v = val_u32
+                } else {
+                    diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, arg), "unknown '@binding' argument")
+                }
+            }
+            if !saw_bind {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@binding' requires 'binding = B'")
+            } else {
+                out.has_binding = true
+                out.set_idx = set_v
+                out.binding_idx = bind_v
+            }
+        } else {
+            diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "unsupported shader attribute")
+        }
+    }
+    if out.is_flat {
+        let flat_stage_ok = ((stage == sema_model.SHADER_STAGE_FRAGMENT) and (!is_output)) or
+            ((stage == sema_model.SHADER_STAGE_VERTEX) and is_output)
+        if (!out.has_location) or (!flat_stage_ok) {
+            diag.error(inout diags, "E_SEMA_SHADER_ATTR", flat_span, "'@interp(flat)' is only valid on '@location' '@vertex' outputs or '@fragment' inputs")
+        }
+    }
+    out
+}
+
+fn validate_shader_builtin_type(in tpool: types.TypePool, bi: u8, ty: u32, sp: source.Span, inout diags: diag.DiagBag) needs Alloc {
+    var cur = ty
+    loop {
+        if types.kind_of(tpool, cur) != types.TK_DISTINCT { break }
+        cur = tpool.distincts[usize.from(types.payload_of(tpool, cur))].underlying
+    }
+    if (bi == sema_model.SHADER_BUILTIN_POSITION) or (bi == sema_model.SHADER_BUILTIN_FRAG_COORD) {
+        var ok = false
+        if types.kind_of(tpool, cur) == types.TK_SIMD_VEC {
+            let sv = tpool.simd_vecs[usize.from(types.payload_of(tpool, cur))]
+            ok = (sv.elem == types.TY_F32) and (sv.lanes == 4u32)
+        }
+        if !ok {
+            diag.error(inout diags, "E_SEMA_SHADER_TYPE", sp, "'@builtin(position)' / '@builtin(frag_coord)' requires type 'f32x4'")
+        }
+    } else if (bi == sema_model.SHADER_BUILTIN_VERTEX_INDEX) or (bi == sema_model.SHADER_BUILTIN_INSTANCE_INDEX) {
+        if (cur != types.TY_I32) and (cur != types.TY_U32) {
+            diag.error(inout diags, "E_SEMA_SHADER_TYPE", sp, "'@builtin(vertex_index)' / '@builtin(instance_index)' requires 'i32' or 'u32'")
+        }
+    } else if bi == sema_model.SHADER_BUILTIN_FRONT_FACING {
+        if cur != types.TY_BOOL {
+            diag.error(inout diags, "E_SEMA_SHADER_TYPE", sp, "'@builtin(front_facing)' requires type 'bool'")
+        }
+    } else if bi == sema_model.SHADER_BUILTIN_FRAG_DEPTH {
+        if cur != types.TY_F32 {
+            diag.error(inout diags, "E_SEMA_SHADER_TYPE", sp, "'@builtin(frag_depth)' requires type 'f32'")
+        }
+    }
+}
+
+fn vec_contains_u32(in xs: Vec[u32], v: u32) -> bool {
+    for i in 0usize..Vec.len(xs) {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+fn vec_contains_u64(in xs: Vec[u64], v: u64) -> bool {
+    for i in 0usize..Vec.len(xs) {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+fn validate_graphics_shader_fn(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    decl: u32,
+    fn_idx: usize,
+    ki_idx: usize,
+    stage: u8,
+    rty: u32,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let stage_attr = if stage == sema_model.SHADER_STAGE_VERTEX { "vertex" } else { "fragment" }
+    if !ck.out[0usize].fns[fn_idx].has_body {
+        diag.error(inout diags, "E_SEMA_KERNEL_INVALID", ast.span_of(pool, decl), "shader function must have a body")
+    }
+    if Vec.len(ck.out[0usize].fns[fn_idx].needs_caps) > 0usize {
+        diag.error(inout diags, "E_SEMA_KERNEL_CAP", ast.span_of(pool, decl), "shader function cannot require capabilities")
+    }
+    if Vec.len(ck.out[0usize].fns[fn_idx].fail_types) > 0usize {
+        diag.error(inout diags, "E_SEMA_KERNEL_FAILS", ast.span_of(pool, decl), "shader function cannot declare 'fails'")
+    }
+    var is_fast_gpu = true
+    var seen_fp = false
+    let ls = pool.a[usize.from(decl)]
+    let lc = pool.b[usize.from(decl)]
+    for ai in 0u32..lc {
+        let anode = sema_model.list_item(pool, ls, ai)
+        if (anode == ast.INVALID_NODE) or (pool.kinds[usize.from(anode)] != ast.NODE_ATTR) { continue }
+        if !intern.equals_str(strings, pool.names[usize.from(anode)], stage_attr) { continue }
+        let aas = pool.a[usize.from(anode)]
+        let aac = pool.b[usize.from(anode)]
+        for aj in 0u32..aac {
+            let arg = sema_model.list_item(pool, aas, aj)
+            if (arg == ast.INVALID_NODE) or (pool.kinds[usize.from(arg)] != ast.NODE_ATTR_ARG) { continue }
+            let key_sym = pool.names[usize.from(arg)]
+            let val_node = pool.a[usize.from(arg)]
+            if (key_sym == intern.INVALID_SYM) or (!intern.equals_str(strings, key_sym, "fp")) {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, arg), "graphics shader attribute accepts only optional 'fp = .exact | .fast_gpu'")
+                continue
+            }
+            if seen_fp {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, arg), "duplicate 'fp' argument on shader attribute")
+                continue
+            }
+            seen_fp = true
+            if (val_node != ast.INVALID_NODE) and (pool.kinds[usize.from(val_node)] == ast.NODE_DOT_VARIANT_EXPR) {
+                let mstr = intern.get(strings, pool.names[usize.from(val_node)])
+                if mstr == "exact" {
+                    is_fast_gpu = false
+                } else if mstr == "fast_gpu" {
+                    is_fast_gpu = true
+                } else {
+                    diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, arg), "shader 'fp' mode must be '.exact' or '.fast_gpu'")
+                }
+            } else {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, arg), "shader 'fp' mode must be '.exact' or '.fast_gpu'")
+            }
+        }
+    }
+
+    var seen_in_locs = Vec.[u32].new()
+    var seen_in_builtins = Vec.[u32].new()
+    var seen_binds = Vec.[u64].new()
+    var binds = Vec.[sema_model.KernelParamBinding].new()
+    var has_push = false
+    var push_pidx: u32 = 0u32
+    var push_ty = types.TY_ERROR
+    var push_sz: u64 = 0u64
+    var pi: usize = 0usize
+    for j in 0u32..lc {
+        let item = sema_model.list_item(pool, ls, j)
+        if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_PARAM) { continue }
+        let p_idx_u32 = u32.trunc(pi)
+        let pt = ck.out[0usize].fns[fn_idx].params[pi].ty
+        let pm = ck.out[0usize].fns[fn_idx].params[pi].mode
+        pi = pi + 1usize
+        let p_span = ast.span_of(pool, item)
+        if (pm != types.PARAM_IN) and (pm != types.PARAM_IN_BORROW) {
+            diag.error(inout diags, "E_SEMA_SHADER_PARAM", p_span, "shader parameter must use default 'in' mode")
+        }
+        let attrs = parse_shader_slot_attrs(inout ck, pool, prog, pool.b[usize.from(item)], pool.c[usize.from(item)], stage, false, true, inout strings, inout diags)
+        var kcount: u32 = 0u32
+        if attrs.has_location { kcount = kcount + 1u32 }
+        if attrs.has_builtin { kcount = kcount + 1u32 }
+        if attrs.has_binding { kcount = kcount + 1u32 }
+        if kcount > 1u32 {
+            diag.error(inout diags, "E_SEMA_SHADER_ATTR", p_span, "shader parameter cannot combine '@location', '@builtin' and '@binding'")
+        }
+        if pt == types.TY_ERROR { continue }
+        let pk = types.kind_of(ck.out[0usize].types, pt)
+        if attrs.has_location {
+            if vec_contains_u32(seen_in_locs, attrs.location) {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", p_span, "duplicate input '@location' in shader")
+            } else {
+                Vec.push(inout seen_in_locs, attrs.location)
+            }
+            if !types.is_shader_stage_io_type(ck.out[0usize].types, pt) {
+                diag.error(inout diags, "E_SEMA_SHADER_TYPE", p_span, "invalid stage input type for '@location'")
+            } else if (stage == sema_model.SHADER_STAGE_FRAGMENT) and types.is_shader_integer_io_type(ck.out[0usize].types, pt) and (!attrs.is_flat) {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", p_span, "integer '@fragment' input requires '@interp(flat)'")
+            }
+            Vec.push(inout binds, sema_model.KernelParamBinding.{
+                kind: sema_model.KPARAM_STAGE_INPUT,
+                param_idx: p_idx_u32,
+                binding_idx: 0u32,
+                elem_type: pt,
+                set_idx: 0u32,
+                location: attrs.location,
+                builtin_kind: sema_model.SHADER_BUILTIN_NONE,
+                is_flat: attrs.is_flat,
+            })
+        } else if attrs.has_builtin {
+            if attrs.builtin_kind != sema_model.SHADER_BUILTIN_NONE {
+                let bku = u32.from(attrs.builtin_kind)
+                if vec_contains_u32(seen_in_builtins, bku) {
+                    diag.error(inout diags, "E_SEMA_SHADER_ATTR", p_span, "duplicate input '@builtin' in shader")
+                } else {
+                    Vec.push(inout seen_in_builtins, bku)
+                }
+                validate_shader_builtin_type(ck.out[0usize].types, attrs.builtin_kind, pt, p_span, inout diags)
+                Vec.push(inout binds, sema_model.KernelParamBinding.{
+                    kind: sema_model.KPARAM_BUILTIN_INPUT,
+                    param_idx: p_idx_u32,
+                    binding_idx: 0u32,
+                    elem_type: pt,
+                    set_idx: 0u32,
+                    location: 0u32,
+                    builtin_kind: attrs.builtin_kind,
+                    is_flat: false,
+                })
+            }
+        } else if attrs.has_binding {
+            let bkey = (u64.from(attrs.set_idx) << 32u64) | u64.from(attrs.binding_idx)
+            if vec_contains_u64(seen_binds, bkey) {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", p_span, "duplicate '@binding(set, binding)' in shader")
+            } else {
+                Vec.push(inout seen_binds, bkey)
+            }
+            if pk == types.TK_UNIFORM {
+                let inner = ck.out[0usize].types.uniforms[usize.from(types.payload_of(ck.out[0usize].types, pt))]
+                if (types.kind_of(ck.out[0usize].types, inner) != types.TK_STRUCT) or (!types.is_shader_ubo_legal(ck.out[0usize].types, inner)) {
+                    diag.error(inout diags, "E_SEMA_SHADER_TYPE", p_span, "Uniform[T] requires a ZeroValid @flat @layout(std140) struct")
+                }
+                Vec.push(inout binds, sema_model.KernelParamBinding.{
+                    kind: sema_model.KPARAM_UNIFORM_BUFFER,
+                    param_idx: p_idx_u32,
+                    binding_idx: attrs.binding_idx,
+                    elem_type: inner,
+                    set_idx: attrs.set_idx,
+                    location: 0u32,
+                    builtin_kind: sema_model.SHADER_BUILTIN_NONE,
+                    is_flat: false,
+                })
+            } else if pk == types.TK_SAMPLER2D {
+                Vec.push(inout binds, sema_model.KernelParamBinding.{
+                    kind: sema_model.KPARAM_SAMPLER2D,
+                    param_idx: p_idx_u32,
+                    binding_idx: attrs.binding_idx,
+                    elem_type: pt,
+                    set_idx: attrs.set_idx,
+                    location: 0u32,
+                    builtin_kind: sema_model.SHADER_BUILTIN_NONE,
+                    is_flat: false,
+                })
+            } else if pk == types.TK_SAMPLER2D_ARRAY {
+                Vec.push(inout binds, sema_model.KernelParamBinding.{
+                    kind: sema_model.KPARAM_SAMPLER2D_ARRAY,
+                    param_idx: p_idx_u32,
+                    binding_idx: attrs.binding_idx,
+                    elem_type: pt,
+                    set_idx: attrs.set_idx,
+                    location: 0u32,
+                    builtin_kind: sema_model.SHADER_BUILTIN_NONE,
+                    is_flat: false,
+                })
+            } else if pk == types.TK_VIEW_SLICE {
+                let vs = ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, pt))]
+                if (!types.is_zero_valid(ck.out[0usize].types, vs.elem)) or (!types.is_kernel_gpu_legal_ex(ck.out[0usize].types, vs.elem, true)) {
+                    diag.error(inout diags, "E_SEMA_KERNEL_BUFFER_TYPE", p_span, "storage buffer element type must satisfy ZeroValid and std430 GPU layout")
+                }
+                let bk = if vs.is_mut { sema_model.KPARAM_STORAGE_READ_WRITE } else { sema_model.KPARAM_STORAGE_READ }
+                Vec.push(inout binds, sema_model.KernelParamBinding.{
+                    kind: bk,
+                    param_idx: p_idx_u32,
+                    binding_idx: attrs.binding_idx,
+                    elem_type: vs.elem,
+                    set_idx: attrs.set_idx,
+                    location: 0u32,
+                    builtin_kind: sema_model.SHADER_BUILTIN_NONE,
+                    is_flat: false,
+                })
+            } else {
+                diag.error(inout diags, "E_SEMA_SHADER_TYPE", p_span, "'@binding' requires 'Uniform[T]', 'Sampler2D', 'Sampler2DArray' or 'view [T]'")
+            }
+        } else if pk == types.TK_STRUCT {
+            if has_push {
+                diag.error(inout diags, "E_SEMA_KERNEL_PARAM", p_span, "shader allows at most one push constant parameter")
+            } else {
+                if (!types.is_zero_valid(ck.out[0usize].types, pt)) or (!types.is_kernel_gpu_legal(ck.out[0usize].types, pt)) {
+                    diag.error(inout diags, "E_SEMA_KERNEL_PUSH_TYPE", p_span, "push constant must be a ZeroValid @flat @layout(std430) struct")
+                } else {
+                    let lay = types.layout_of(ck.out[0usize].types, pt)
+                    if (!lay.valid) or (lay.size > 128u64) {
+                        diag.error(inout diags, "E_SEMA_KERNEL_PUSH_SIZE", p_span, "push constant size exceeds 128-byte limit")
+                    }
+                    push_sz = lay.size
+                }
+                has_push = true
+                push_pidx = p_idx_u32
+                push_ty = pt
+                Vec.push(inout binds, sema_model.KernelParamBinding.{
+                    kind: sema_model.KPARAM_PUSH_CONSTANT,
+                    param_idx: p_idx_u32,
+                    binding_idx: 0u32,
+                    elem_type: pt,
+                    set_idx: 0u32,
+                    location: 0u32,
+                    builtin_kind: sema_model.SHADER_BUILTIN_NONE,
+                    is_flat: false,
+                })
+            }
+        } else {
+            diag.error(inout diags, "E_SEMA_SHADER_ATTR", p_span, "shader parameter requires '@location(N)', '@builtin(...)' or '@binding(set = S, binding = B)'")
+        }
+    }
+
+    var outputs = Vec.[sema_model.ShaderOutputField].new()
+    var ret_is_struct = false
+    if (rty != types.TY_UNIT) and (rty != types.TY_ERROR) {
+        if types.kind_of(ck.out[0usize].types, rty) == types.TK_STRUCT {
+            ret_is_struct = true
+            let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, rty))
+            let s_decl = ck.out[0usize].types.structs[sp_idx].decl_node
+            let nf = Vec.len(ck.out[0usize].types.structs[sp_idx].fields)
+            if ck.out[0usize].types.structs[sp_idx].is_view or ck.out[0usize].types.structs[sp_idx].is_linear or
+                ck.out[0usize].types.structs[sp_idx].is_union or ck.out[0usize].types.structs[sp_idx].is_opaque or (nf == 0usize) {
+                diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, decl), "invalid shader output struct")
+            } else if s_decl != ast.INVALID_NODE {
+                let ss = pool.a[usize.from(s_decl)]
+                let sc = pool.b[usize.from(s_decl)]
+                var seen_out_locs = Vec.[u32].new()
+                var seen_out_builtins = Vec.[u32].new()
+                var fidx: usize = 0usize
+                var has_vert_pos_out = false
+                for fi in 0u32..sc {
+                    let fnode = sema_model.list_item(pool, ss, fi)
+                    if (fnode == ast.INVALID_NODE) or (pool.kinds[usize.from(fnode)] != ast.NODE_FIELD_DECL) { continue }
+                    if fidx >= nf { break }
+                    let fty = ck.out[0usize].types.structs[sp_idx].fields[fidx].ty
+                    let fattrs = parse_shader_slot_attrs(inout ck, pool, prog, pool.b[usize.from(fnode)], pool.c[usize.from(fnode)], stage, true, false, inout strings, inout diags)
+                    if fattrs.has_location == fattrs.has_builtin {
+                        diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, fnode), "shader output field requires exactly one of '@location(N)' or '@builtin(...)'")
+                    } else if fattrs.has_location {
+                        if vec_contains_u32(seen_out_locs, fattrs.location) {
+                            diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, fnode), "duplicate output '@location' in shader")
+                        } else {
+                            Vec.push(inout seen_out_locs, fattrs.location)
+                        }
+                        if !types.is_shader_stage_io_type(ck.out[0usize].types, fty) {
+                            diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, fnode), "invalid shader output field type")
+                        } else if (stage == sema_model.SHADER_STAGE_VERTEX) and types.is_shader_integer_io_type(ck.out[0usize].types, fty) and (!fattrs.is_flat) {
+                            diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, fnode), "integer '@vertex' output field requires '@interp(flat)'")
+                        }
+                        Vec.push(inout outputs, sema_model.ShaderOutputField.{
+                            field_idx: u32.trunc(fidx),
+                            ty: fty,
+                            is_builtin: false,
+                            builtin_kind: sema_model.SHADER_BUILTIN_NONE,
+                            location: fattrs.location,
+                            is_flat: fattrs.is_flat,
+                        })
+                    } else if fattrs.builtin_kind != sema_model.SHADER_BUILTIN_NONE {
+                        let bku = u32.from(fattrs.builtin_kind)
+                        if vec_contains_u32(seen_out_builtins, bku) {
+                            diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, fnode), "duplicate output '@builtin' in shader")
+                        } else {
+                            Vec.push(inout seen_out_builtins, bku)
+                        }
+                        validate_shader_builtin_type(ck.out[0usize].types, fattrs.builtin_kind, fty, ast.span_of(pool, fnode), inout diags)
+                        if fattrs.builtin_kind == sema_model.SHADER_BUILTIN_POSITION {
+                            has_vert_pos_out = true
+                        }
+                        Vec.push(inout outputs, sema_model.ShaderOutputField.{
+                            field_idx: u32.trunc(fidx),
+                            ty: fty,
+                            is_builtin: true,
+                            builtin_kind: fattrs.builtin_kind,
+                            location: 0u32,
+                            is_flat: false,
+                        })
+                    }
+                    fidx = fidx + 1usize
+                }
+                if (stage == sema_model.SHADER_STAGE_VERTEX) and (!has_vert_pos_out) {
+                    diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, decl), "'@vertex' function must output a '@builtin(position)' field")
+                }
+            }
+        } else if types.is_shader_stage_io_type(ck.out[0usize].types, rty) {
+            if stage == sema_model.SHADER_STAGE_VERTEX {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, decl), "'@vertex' function must output a '@builtin(position)' field")
+            }
+            Vec.push(inout outputs, sema_model.ShaderOutputField.{
+                field_idx: 0u32,
+                ty: rty,
+                is_builtin: false,
+                builtin_kind: sema_model.SHADER_BUILTIN_NONE,
+                location: 0u32,
+                is_flat: false,
+            })
+        } else {
+            diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, decl), "unsupported graphics shader return type")
+        }
+    } else if stage == sema_model.SHADER_STAGE_VERTEX {
+        diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, decl), "'@vertex' function must output a '@builtin(position)' field")
+    }
+
+    ck.out[0usize].kernels[ki_idx].wg_x = 1u32
+    ck.out[0usize].kernels[ki_idx].wg_y = 1u32
+    ck.out[0usize].kernels[ki_idx].wg_z = 1u32
+    ck.out[0usize].kernels[ki_idx].is_fast_gpu = is_fast_gpu
+    ck.out[0usize].kernels[ki_idx].has_push_constant = has_push
+    ck.out[0usize].kernels[ki_idx].push_param_idx = push_pidx
+    ck.out[0usize].kernels[ki_idx].push_type = push_ty
+    ck.out[0usize].kernels[ki_idx].push_size_bytes = push_sz
+    ck.out[0usize].kernels[ki_idx].return_type = rty
+    ck.out[0usize].kernels[ki_idx].return_is_struct = ret_is_struct
+    ck.out[0usize].kernels[ki_idx].bindings = move binds
+    ck.out[0usize].kernels[ki_idx].outputs = move outputs
 }
 
 fn check_cyclic_type_dfs(in pool: types.TypePool, ty: u32, inout state: Vec[u8]) -> bool {
@@ -3264,6 +4033,7 @@ fn resolve_kernel_push_type(
             for di in 0u32..dlc {
                 let item = sema_model.list_item(pool, dls, di)
                 if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_PARAM) { continue }
+                if pool.c[usize.from(item)] > 0u32 { continue }
                 let pt = resolve_type(inout ck, pool, prog, pool.a[usize.from(item)], inout strings, inout diags)
                 if types.kind_of(ck.out[0usize].types, pt) == types.TK_STRUCT {
                     found_push = pt
@@ -3395,7 +4165,7 @@ pub fn resolve_type_target_expr(
             let bmod = pool.a[usize.from(base)]
             let tname = pool.names[usize.from(base)]
             if (bmod != ast.INVALID_NODE) and (pool.kinds[usize.from(bmod)] == ast.NODE_IDENT_EXPR) {
-                if intern.equals_str(strings, pool.names[usize.from(bmod)], "Kernel") and intern.equals_str(strings, tname, "Push") {
+                if (intern.equals_str(strings, pool.names[usize.from(bmod)], "Kernel") or intern.equals_str(strings, pool.names[usize.from(bmod)], "Shader")) and intern.equals_str(strings, tname, "Push") {
                     return resolve_kernel_push_type(inout ck, pool, prog, node, gs, gc, inout strings, inout diags)
                 }
                 match sema_model.find_import_target(prog, ck.cur_mod, pool.names[usize.from(bmod)]) {
@@ -3473,6 +4243,9 @@ pub fn instantiate_generic_fn(
     // Verify bounds on type params (built-in structural + user traits).
     for i in 0usize..gp_count {
         if is_consts[i] == 0u8 {
+            if (resolved_types[i] != types.TY_ERROR) and contains_shader_only_handle(ck.out[0usize].types, resolved_types[i]) {
+                diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "shader handle or Uniform type cannot be used as a generic type argument")
+            }
             sema_bounds.check_single_gp_bounds(inout ck, pool, prog, gparams[i], decl_mod, resolved_types[i], sp, inout strings, inout diags)
         }
     }

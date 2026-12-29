@@ -955,15 +955,18 @@ bool collectEmbedAssetPaths(const Program& program, const AstPool& ast, const St
                 case NodeKind::TrustExpr:
                 case NodeKind::ScopeStmt:
                 case NodeKind::CallArg:
-                case NodeKind::FieldDecl:
                 case NodeKind::ColDecl:
-                case NodeKind::Param:
                 case NodeKind::FieldExpr:
                 case NodeKind::TupleIndexExpr:
                 case NodeKind::FieldInit:
                 case NodeKind::CapBind:
                 case NodeKind::Contract:
                     pushNode(ast.a[nid]);
+                    break;
+                case NodeKind::FieldDecl:
+                case NodeKind::Param:
+                    pushNode(ast.a[nid]);
+                    pushList(ast.b[nid], ast.c[nid]);
                     break;
                 default:
                     break;

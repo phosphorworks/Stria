@@ -53,6 +53,8 @@ inline constexpr TypeId kBumpArenaType = 33;
 inline constexpr TypeId kTempStrType = 34;
 inline constexpr TypeId kI128Type = 35;
 inline constexpr TypeId kU128Type = 36;
+inline constexpr TypeId kSampler2DType = 37;
+inline constexpr TypeId kSampler2DArrayType = 38;
 
 enum class TypeKind : uint8_t {
     Error = 0,
@@ -116,6 +118,9 @@ enum class TypeKind : uint8_t {
     Id,
     I128,
     U128,
+    Sampler2D,
+    Sampler2DArray,
+    Uniform,
 };
 
 enum class StructLayoutKind : uint8_t {
@@ -188,6 +193,11 @@ struct TempVecInfo
 struct IdInfo
 {
     TypeId tableType = kErrorType;
+};
+
+struct UniformInfo
+{
+    TypeId inner = kErrorType;
 };
 
 enum class ClosureKind : uint8_t {
@@ -410,7 +420,10 @@ public:
     StructLayout structLayoutOf(TypeId id) const;
     uint64_t packedBitWidthOf(TypeId id) const;
     bool isGpuLegalType(TypeId id, StructLayoutKind layoutKind, std::string* reasonOut = nullptr) const;
-    bool isKernelGpuLegalType(TypeId id, std::string* reasonOut = nullptr) const;
+    bool isKernelGpuLegalType(TypeId id, std::string* reasonOut = nullptr, bool insideArray = false) const;
+    bool isShaderUboLegalType(TypeId id, std::string* reasonOut = nullptr) const;
+    bool isShaderStageIoType(TypeId id) const;
+    bool isShaderIntegerIoType(TypeId id) const;
     uint64_t abiHashOf(TypeId id, const StringPool& strings) const;
     bool satisfiesBound(TypeId id, std::string_view boundName) const;
 
@@ -438,6 +451,7 @@ public:
     TypeId internVec(TypeId elem);
     TypeId internTempVec(TypeId elem);
     TypeId internId(TypeId tableType);
+    TypeId internUniform(TypeId inner);
 
     StructInfo& structInfo(TypeId id);
     const StructInfo& structInfo(TypeId id) const;
@@ -467,6 +481,7 @@ public:
     const VecInfo& vecInfo(TypeId id) const;
     const TempVecInfo& tempVecInfo(TypeId id) const;
     const IdInfo& idInfo(TypeId id) const;
+    const UniformInfo& uniformInfo(TypeId id) const;
 
     const std::vector<TypeId>& allStructTypes() const
     {
@@ -581,6 +596,7 @@ private:
     std::vector<VecInfo> m_vecs;
     std::vector<TempVecInfo> m_tempVecs;
     std::vector<IdInfo> m_ids;
+    std::vector<UniformInfo> m_uniforms;
 
     std::vector<TypeId> m_structTypes;
     std::vector<TypeId> m_tableTypes;
@@ -606,6 +622,7 @@ private:
     std::vector<TypeId> m_vecTypes;
     std::vector<TypeId> m_tempVecTypes;
     std::vector<TypeId> m_idTypes;
+    std::vector<TypeId> m_uniformTypes;
 };
 
 } // namespace Stria

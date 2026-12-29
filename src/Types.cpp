@@ -227,6 +227,9 @@ bool isPlainImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::TempStr:
     case TypeKind::Vec:
     case TypeKind::TempVec:
+    case TypeKind::Sampler2D:
+    case TypeKind::Sampler2DArray:
+    case TypeKind::Uniform:
         return false;
     case TypeKind::ErrorUnion:
         for (TypeId v : pool.errorUnionInfo(id).variants) {
@@ -255,6 +258,9 @@ bool isViewImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::Task:
     case TypeKind::TempStr:
     case TypeKind::TempVec:
+    case TypeKind::Sampler2D:
+    case TypeKind::Sampler2DArray:
+    case TypeKind::Uniform:
         return true;
     case TypeKind::FnType: {
         const ClosureKind ck = pool.fnTypeInfo(id).kind;
@@ -564,6 +570,9 @@ bool isSendImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::CPtr:
     case TypeKind::TempStr:
     case TypeKind::TempVec:
+    case TypeKind::Sampler2D:
+    case TypeKind::Sampler2DArray:
+    case TypeKind::Uniform:
         return false;
     case TypeKind::WeakLock: {
         const TypeId inner = pool.weakLockInfo(id).inner;
@@ -720,6 +729,9 @@ bool isShareImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::BumpArena:
     case TypeKind::TempStr:
     case TypeKind::TempVec:
+    case TypeKind::Sampler2D:
+    case TypeKind::Sampler2DArray:
+    case TypeKind::Uniform:
         return false;
     case TypeKind::Distinct:
         return isShareImpl(pool, pool.distinctInfo(id).underlying, active);
@@ -1021,8 +1033,15 @@ StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeS
                 if (!el.valid) {
                     return StructLayout{};
                 }
+                uint64_t elemAlign = el.align;
+                if (pool.kindOf(et) == TypeKind::SimdVec && pool.simdVecInfo(et).lanes == 3U) {
+                    const uint64_t es = simdElemSize(pool.kindOf(pool.simdVecInfo(et).elem));
+                    if (es > 0U && (es * 4ULL) > elemAlign) {
+                        elemAlign = es * 4ULL;
+                    }
+                }
                 if (is140) {
-                    if (!alignUpChecked(el.align, 16ULL, fAlign)) {
+                    if (!alignUpChecked(elemAlign, 16ULL, fAlign)) {
                         return StructLayout{};
                     }
                     if (!alignUpChecked(el.size, 16ULL, arrStride)) {
@@ -1031,11 +1050,12 @@ StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeS
                     isStridedArr = (arrStride > el.size);
                     fieldHasPad = isStridedArr || el.hasPadding;
                 } else {
-                    fAlign = el.align;
-                    if (!alignUpChecked(el.size, el.align, arrStride)) {
+                    fAlign = elemAlign;
+                    if (!alignUpChecked(el.size, elemAlign, arrStride)) {
                         return StructLayout{};
                     }
-                    fieldHasPad = (arrStride > el.size) || el.hasPadding;
+                    isStridedArr = (arrStride > el.size);
+                    fieldHasPad = isStridedArr || el.hasPadding;
                 }
                 if (!mulCheckedU64(arrStride, ai.length, fSize)) {
                     return StructLayout{};
@@ -1065,6 +1085,12 @@ StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeS
                 }
                 fSize = fl.size;
                 fAlign = fl.align;
+                if (fk == TypeKind::SimdVec && pool.simdVecInfo(ft).lanes == 3U) {
+                    const uint64_t es = simdElemSize(pool.kindOf(pool.simdVecInfo(ft).elem));
+                    if (es > 0U) {
+                        fAlign = es * 4ULL;
+                    }
+                }
                 fieldHasPad = fl.hasPadding;
             }
 
@@ -1683,6 +1709,8 @@ TypePool::TypePool()
     pushType(TypeKind::TempStr); // 34
     pushType(TypeKind::I128); // 35
     pushType(TypeKind::U128); // 36
+    pushType(TypeKind::Sampler2D); // 37
+    pushType(TypeKind::Sampler2DArray); // 38
 }
 
 TypeId TypePool::pushType(TypeKind kind, uint32_t payloadIdx)
@@ -1951,6 +1979,9 @@ bool TypePool::isPlain(TypeId id) const
     case TypeKind::TempStr:
     case TypeKind::Vec:
     case TypeKind::TempVec:
+    case TypeKind::Sampler2D:
+    case TypeKind::Sampler2DArray:
+    case TypeKind::Uniform:
         return false;
     default:
         return cachedProp(id, kPlainValid, kPlainVal, [](const TypePool& pool, TypeId tid) {
@@ -1972,6 +2003,9 @@ bool TypePool::isView(TypeId id) const
     case TypeKind::Task:
     case TypeKind::TempStr:
     case TypeKind::TempVec:
+    case TypeKind::Sampler2D:
+    case TypeKind::Sampler2DArray:
+    case TypeKind::Uniform:
         return true;
     case TypeKind::FnType: {
         const ClosureKind ck = fnTypeInfo(id).kind;
@@ -2185,10 +2219,10 @@ bool TypePool::isGpuLegalType(TypeId id, StructLayoutKind layoutKind, std::strin
             const TypeKind ek = kindOf(sv.elem);
             const bool elemOk =
                 (ek == TypeKind::I32 || ek == TypeKind::U32 || ek == TypeKind::F32 || ek == TypeKind::F64);
-            const bool lanesOk = (sv.lanes == 2U || sv.lanes == 4U);
+            const bool lanesOk = (sv.lanes == 2U || sv.lanes == 3U || sv.lanes == 4U);
             if (!elemOk || !lanesOk) {
                 if (reasonOut) {
-                    *reasonOut = "GPU layout requires 2- or 4-lane vectors of i32, u32, f32 or f64";
+                    *reasonOut = "GPU layout requires 2-, 3- or 4-lane vectors of i32, u32, f32 or f64";
                 }
                 return false;
             }
@@ -2209,6 +2243,26 @@ bool TypePool::isGpuLegalType(TypeId id, StructLayoutKind layoutKind, std::strin
                 if (!el.valid || (el.size % 16ULL) != 0) {
                     if (reasonOut) {
                         *reasonOut = "nested arrays with sub-16-byte stride are unsupported in @layout(std140)";
+                    }
+                    return false;
+                }
+            }
+            if (insideArray && layoutKind == StructLayoutKind::Std430) {
+                auto hasStridedElem = [&](auto&& selfS, TypeId et) -> bool {
+                    while (kindOf(et) == TypeKind::Distinct) {
+                        et = distinctInfo(et).underlying;
+                    }
+                    if (kindOf(et) == TypeKind::SimdVec && simdVecInfo(et).lanes == 3U) {
+                        return true;
+                    }
+                    if (kindOf(et) == TypeKind::Array) {
+                        return selfS(selfS, arrayInfo(et).elem);
+                    }
+                    return false;
+                };
+                if (hasStridedElem(hasStridedElem, ai.elem)) {
+                    if (reasonOut) {
+                        *reasonOut = "nested arrays of 3-lane vectors are unsupported in @layout(std430)";
                     }
                     return false;
                 }
@@ -2262,10 +2316,22 @@ bool TypePool::isGpuLegalType(TypeId id, StructLayoutKind layoutKind, std::strin
     return check(check, id, false);
 }
 
-bool TypePool::isKernelGpuLegalType(TypeId id, std::string* reasonOut) const
+bool TypePool::isKernelGpuLegalType(TypeId id, std::string* reasonOut, bool insideArray) const
 {
     TypesSmallTypeSet active;
-    auto check = [&](auto&& self, TypeId cur) -> bool {
+    auto hasStridedStd430Elem = [&](auto&& selfS, TypeId et) -> bool {
+        while (kindOf(et) == TypeKind::Distinct) {
+            et = distinctInfo(et).underlying;
+        }
+        if (kindOf(et) == TypeKind::SimdVec && simdVecInfo(et).lanes == 3U) {
+            return true;
+        }
+        if (kindOf(et) == TypeKind::Array) {
+            return selfS(selfS, arrayInfo(et).elem);
+        }
+        return false;
+    };
+    auto check = [&](auto&& self, TypeId cur, bool inArr) -> bool {
         if (cur == kErrorType) {
             return true;
         }
@@ -2282,17 +2348,17 @@ bool TypePool::isKernelGpuLegalType(TypeId id, std::string* reasonOut) const
             const auto& sv = simdVecInfo(cur);
             const TypeKind ek = kindOf(sv.elem);
             const bool elemOk = (ek == TypeKind::I32 || ek == TypeKind::U32 || ek == TypeKind::F32);
-            const bool lanesOk = (sv.lanes == 2U || sv.lanes == 4U);
+            const bool lanesOk = (sv.lanes == 2U || sv.lanes == 3U || sv.lanes == 4U);
             if (!elemOk || !lanesOk) {
                 if (reasonOut) {
-                    *reasonOut = "GPU kernel types require 2- or 4-lane vectors of i32, u32 or f32";
+                    *reasonOut = "GPU kernel types require 2-, 3- or 4-lane vectors of i32, u32 or f32";
                 }
                 return false;
             }
             return true;
         }
         case TypeKind::Distinct:
-            return self(self, distinctInfo(cur).underlying);
+            return self(self, distinctInfo(cur).underlying, inArr);
         case TypeKind::Array: {
             const auto& ai = arrayInfo(cur);
             if (ai.length == 0) {
@@ -2301,7 +2367,13 @@ bool TypePool::isKernelGpuLegalType(TypeId id, std::string* reasonOut) const
                 }
                 return false;
             }
-            return self(self, ai.elem);
+            if (inArr && hasStridedStd430Elem(hasStridedStd430Elem, ai.elem)) {
+                if (reasonOut) {
+                    *reasonOut = "nested arrays of 3-lane vectors are unsupported in @layout(std430)";
+                }
+                return false;
+            }
+            return self(self, ai.elem, true);
         }
         case TypeKind::Struct: {
             const auto& si = structInfo(cur);
@@ -2319,7 +2391,7 @@ bool TypePool::isKernelGpuLegalType(TypeId id, std::string* reasonOut) const
                 return false;
             }
             for (const auto& f : si.fields) {
-                if (!self(self, f.type)) {
+                if (!self(self, f.type, false)) {
                     return false;
                 }
             }
@@ -2348,7 +2420,128 @@ bool TypePool::isKernelGpuLegalType(TypeId id, std::string* reasonOut) const
             return false;
         }
     };
-    return check(check, id);
+    return check(check, id, insideArray);
+}
+
+bool TypePool::isShaderUboLegalType(TypeId id, std::string* reasonOut) const
+{
+    TypesSmallTypeSet active;
+    auto check = [&](auto&& self, TypeId cur, bool insideArray) -> bool {
+        if (cur == kErrorType) {
+            return true;
+        }
+        if (!active.insert(cur)) {
+            return false;
+        }
+        const ScopedVisit guard{active};
+        switch (kindOf(cur)) {
+        case TypeKind::I32:
+        case TypeKind::U32:
+        case TypeKind::F32:
+            return true;
+        case TypeKind::SimdVec: {
+            const auto& sv = simdVecInfo(cur);
+            const TypeKind ek = kindOf(sv.elem);
+            const bool elemOk = (ek == TypeKind::I32 || ek == TypeKind::U32 || ek == TypeKind::F32);
+            const bool lanesOk = (sv.lanes == 2U || sv.lanes == 3U || sv.lanes == 4U);
+            if (!elemOk || !lanesOk) {
+                if (reasonOut) {
+                    *reasonOut = "UBO types require 2-, 3- or 4-lane vectors of i32, u32 or f32";
+                }
+                return false;
+            }
+            return true;
+        }
+        case TypeKind::Distinct:
+            return self(self, distinctInfo(cur).underlying, insideArray);
+        case TypeKind::Array: {
+            const auto& ai = arrayInfo(cur);
+            if (ai.length == 0) {
+                if (reasonOut) {
+                    *reasonOut = "UBO types forbid zero-length arrays";
+                }
+                return false;
+            }
+            if (insideArray) {
+                const TypeLayout el = layoutOf(ai.elem);
+                if (!el.valid || (el.size % 16ULL) != 0) {
+                    if (reasonOut) {
+                        *reasonOut = "nested arrays with sub-16-byte stride are unsupported in @layout(std140)";
+                    }
+                    return false;
+                }
+            }
+            return self(self, ai.elem, true);
+        }
+        case TypeKind::Struct: {
+            const auto& si = structInfo(cur);
+            if (!si.isFlat || si.layoutKind != StructLayoutKind::Std140 || si.isLinear || si.isView || si.isOpaque
+                || si.isCppOpaque || si.isUnion || si.fields.empty()) {
+                if (reasonOut) {
+                    *reasonOut = "UBO struct types require @flat and @layout(std140)";
+                }
+                return false;
+            }
+            if (!isZeroValid(cur)) {
+                if (reasonOut) {
+                    *reasonOut = "UBO types require ZeroValid fields";
+                }
+                return false;
+            }
+            for (const auto& f : si.fields) {
+                if (!self(self, f.type, false)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        default:
+            if (reasonOut) {
+                *reasonOut = "type is not legal in a GPU Uniform buffer";
+            }
+            return false;
+        }
+    };
+    return check(check, id, false);
+}
+
+bool TypePool::isShaderStageIoType(TypeId id) const
+{
+    while (kindOf(id) == TypeKind::Distinct) {
+        id = distinctInfo(id).underlying;
+    }
+    switch (kindOf(id)) {
+    case TypeKind::I32:
+    case TypeKind::U32:
+    case TypeKind::F32:
+        return true;
+    case TypeKind::SimdVec: {
+        const auto& sv = simdVecInfo(id);
+        const TypeKind ek = kindOf(sv.elem);
+        return (ek == TypeKind::I32 || ek == TypeKind::U32 || ek == TypeKind::F32)
+            && (sv.lanes == 2U || sv.lanes == 3U || sv.lanes == 4U);
+    }
+    default:
+        return false;
+    }
+}
+
+bool TypePool::isShaderIntegerIoType(TypeId id) const
+{
+    while (kindOf(id) == TypeKind::Distinct) {
+        id = distinctInfo(id).underlying;
+    }
+    switch (kindOf(id)) {
+    case TypeKind::I32:
+    case TypeKind::U32:
+        return true;
+    case TypeKind::SimdVec: {
+        const TypeKind ek = kindOf(simdVecInfo(id).elem);
+        return ek == TypeKind::I32 || ek == TypeKind::U32;
+    }
+    default:
+        return false;
+    }
 }
 
 uint64_t TypePool::abiHashOf(TypeId id, const StringPool& strings) const
@@ -2498,6 +2691,9 @@ uint64_t TypePool::abiHashOf(TypeId id, const StringPool& strings) const
             break;
         case TypeKind::Id:
             mixStr(strings.view(tableInfo(idInfo(tid).tableType).name));
+            break;
+        case TypeKind::Uniform:
+            self(self, uniformInfo(tid).inner);
             break;
         default:
             break;
@@ -2879,6 +3075,20 @@ TypeId TypePool::internId(TypeId tableType)
     return id;
 }
 
+TypeId TypePool::internUniform(TypeId inner)
+{
+    for (TypeId tid : m_uniformTypes) {
+        if (m_uniforms[m_payload[tid]].inner == inner) {
+            return tid;
+        }
+    }
+    const auto idx = static_cast<uint32_t>(m_uniforms.size());
+    m_uniforms.push_back(UniformInfo{inner});
+    const TypeId id = pushType(TypeKind::Uniform, idx);
+    m_uniformTypes.push_back(id);
+    return id;
+}
+
 StructInfo& TypePool::structInfo(TypeId id)
 {
     assert(kindOf(id) == TypeKind::Struct);
@@ -3045,6 +3255,12 @@ const IdInfo& TypePool::idInfo(TypeId id) const
 {
     assert(kindOf(id) == TypeKind::Id);
     return m_ids[m_payload[id]];
+}
+
+const UniformInfo& TypePool::uniformInfo(TypeId id) const
+{
+    assert(kindOf(id) == TypeKind::Uniform);
+    return m_uniforms[m_payload[id]];
 }
 
 std::string TypePool::format(TypeId id, const StringPool& strings) const
@@ -3269,6 +3485,12 @@ std::string TypePool::format(TypeId id, const StringPool& strings) const
         return "TempVec[" + format(tempVecInfo(id).elem, strings) + "]";
     case TypeKind::Id:
         return "Id[" + format(idInfo(id).tableType, strings) + "]";
+    case TypeKind::Sampler2D:
+        return "Sampler2D";
+    case TypeKind::Sampler2DArray:
+        return "Sampler2DArray";
+    case TypeKind::Uniform:
+        return "Uniform[" + format(uniformInfo(id).inner, strings) + "]";
     }
     return "<unknown>";
 }

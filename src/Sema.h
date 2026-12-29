@@ -288,6 +288,35 @@ enum class TargetKind : uint16_t {
     SimdRound,
     SimdTrunc,
     EmbedAsset,
+    GpuMath,
+    GpuDiscard,
+    SamplerSample,
+    SamplerSampleLod,
+    SamplerSize,
+    UniformGet,
+    SimdSwizzle,
+};
+
+enum class GpuMathOp : uint8_t {
+    Abs = 0,
+    Floor,
+    Ceil,
+    Fract,
+    Sin,
+    Cos,
+    Atan2,
+    Pow,
+    Exp,
+    Sqrt,
+    Min,
+    Max,
+    Clamp,
+    Mix,
+    SmoothStep,
+    Fma,
+    Length,
+    Normalize,
+    Dot,
 };
 
 using CapId = uint32_t;
@@ -457,6 +486,32 @@ enum class KernelFpMode : uint8_t {
     FastGpu,
 };
 
+enum class ShaderStage : uint8_t {
+    Compute = 0,
+    Vertex,
+    Fragment,
+};
+
+enum class ShaderBuiltIn : uint8_t {
+    None = 0,
+    Position,
+    FragCoord,
+    VertexIndex,
+    InstanceIndex,
+    FrontFacing,
+    FragDepth,
+};
+
+struct ShaderOutputField
+{
+    uint32_t fieldIdx = 0;
+    TypeId type = kErrorType;
+    bool isBuiltIn = false;
+    ShaderBuiltIn builtIn = ShaderBuiltIn::None;
+    uint32_t location = 0;
+    bool isFlat = false;
+};
+
 struct KernelParamBinding
 {
     enum class Kind : uint8_t {
@@ -465,16 +520,26 @@ struct KernelParamBinding
         PushConstant,
         StorageRead,
         StorageReadWrite,
+        StageInput,
+        BuiltInInput,
+        UniformBuffer,
+        Sampler2D,
+        Sampler2DArray,
     };
     Kind kind = Kind::StorageRead;
     uint32_t paramIdx = 0;
     uint32_t bindingIdx = 0;
     TypeId elemType = kErrorType;
+    uint32_t setIdx = 0;
+    uint32_t location = 0;
+    ShaderBuiltIn builtIn = ShaderBuiltIn::None;
+    bool isFlat = false;
 };
 
 struct KernelInfo
 {
     uint32_t fnIdx = 0;
+    ShaderStage stage = ShaderStage::Compute;
     uint32_t wgX = 64;
     uint32_t wgY = 1;
     uint32_t wgZ = 1;
@@ -486,7 +551,10 @@ struct KernelInfo
     uint32_t pushParamIdx = 0;
     TypeId pushType = kErrorType;
     uint64_t pushSizeBytes = 0;
+    TypeId returnType = kUnitType;
+    bool returnIsStruct = false;
     std::vector<KernelParamBinding> bindings;
+    std::vector<ShaderOutputField> outputs;
 };
 
 struct FnDeclInfo

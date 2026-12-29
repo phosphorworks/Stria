@@ -3637,10 +3637,17 @@ QueryResult queryIr(const IrQueryOptions& opts)
         json += ",\"module\":";
         appendJsonString(json, modPath);
         json += ",\"is_kernel\":" + std::string(rf.isKernel ? "true" : "false");
+        const char* stagePrefix = "fn ";
         if (rf.isKernel && rf.kernelIdx < lcp.sema.kernels.size()) {
             const auto& ki = lcp.sema.kernels[rf.kernelIdx];
-            json += ",\"workgroup\":[" + std::to_string(ki.wgX) + "," + std::to_string(ki.wgY) + ","
-                + std::to_string(ki.wgZ)
+            const char* stageName = (ki.stage == ShaderStage::Vertex) ? "vertex"
+                : (ki.stage == ShaderStage::Fragment)                 ? "fragment"
+                                                                      : "compute";
+            stagePrefix = (ki.stage == ShaderStage::Vertex) ? "@vertex "
+                : (ki.stage == ShaderStage::Fragment)       ? "@fragment "
+                                                            : "@kernel ";
+            json += ",\"stage\":\"" + std::string(stageName) + "\",\"workgroup\":[" + std::to_string(ki.wgX) + ","
+                + std::to_string(ki.wgY) + "," + std::to_string(ki.wgZ)
                 + "],\"fp_mode\":" + (ki.fpMode == KernelFpMode::Exact ? "\"exact\"" : "\"fast_gpu\"");
         }
         json += ",\"root_region\":" + std::to_string(rf.rootRegion) + ",\"cse_eliminated\":"
@@ -3649,9 +3656,9 @@ QueryResult queryIr(const IrQueryOptions& opts)
             + ",\"dce_eliminated\":" + std::to_string(rf.dceEliminated)
             + ",\"live_nodes\":" + std::to_string(rf.liveNodeCount) + ",\"regions\":[";
 
-        human << (rf.isKernel ? "@kernel " : "fn ") << (modPath.empty() ? fnName : (modPath + "." + fnName))
-              << " (cse=" << rf.cseEliminated << ", const_folded=" << rf.constFolded << ", bce=" << rf.bceEliminated
-              << ", dce=" << rf.dceEliminated << ")\n";
+        human << stagePrefix << (modPath.empty() ? fnName : (modPath + "." + fnName)) << " (cse=" << rf.cseEliminated
+              << ", const_folded=" << rf.constFolded << ", bce=" << rf.bceEliminated << ", dce=" << rf.dceEliminated
+              << ")\n";
 
         std::vector<RvsdgRegionId> regOrder;
         auto collectRegs = [&](auto&& self, RvsdgRegionId reg) -> void {
