@@ -992,6 +992,10 @@ bool collectEmbedAssetPathsRange(const Program& program, size_t startMod, size_t
                     pushNode(ast.c[nid]);
                     break;
                 case NodeKind::VarStmt:
+                    pushNode(ast.a[nid]);
+                    pushNode(ast.b[nid]);
+                    pushList(ast.c[nid], ast.d[nid]);
+                    break;
                 case NodeKind::CatchExpr:
                 case NodeKind::BinaryExpr:
                 case NodeKind::RangeExpr:

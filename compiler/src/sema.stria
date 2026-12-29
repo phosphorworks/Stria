@@ -239,6 +239,19 @@ pub const TGT_CFN_CALL: u8 = sema_model.TGT_CFN_CALL
 pub const TGT_EMBED_ERROR: u8 = sema_model.TGT_EMBED_ERROR
 pub const TGT_GPU_MATH: u8 = sema_model.TGT_GPU_MATH
 pub const TGT_GPU_DISCARD: u8 = sema_model.TGT_GPU_DISCARD
+pub const TGT_GPU_BARRIER: u8 = sema_model.TGT_GPU_BARRIER
+pub const TGT_GPU_MEMORY_BARRIER: u8 = sema_model.TGT_GPU_MEMORY_BARRIER
+pub const TGT_GPU_ATOMIC: u8 = sema_model.TGT_GPU_ATOMIC
+pub const GPU_ATOMIC_ADD: u32 = sema_model.GPU_ATOMIC_ADD
+pub const GPU_ATOMIC_MIN: u32 = sema_model.GPU_ATOMIC_MIN
+pub const GPU_ATOMIC_MAX: u32 = sema_model.GPU_ATOMIC_MAX
+pub const GPU_ATOMIC_AND: u32 = sema_model.GPU_ATOMIC_AND
+pub const GPU_ATOMIC_OR: u32 = sema_model.GPU_ATOMIC_OR
+pub const GPU_ATOMIC_XOR: u32 = sema_model.GPU_ATOMIC_XOR
+pub const GPU_ATOMIC_EXCHANGE: u32 = sema_model.GPU_ATOMIC_EXCHANGE
+pub const GPU_ATOMIC_COMPARE_EXCHANGE: u32 = sema_model.GPU_ATOMIC_COMPARE_EXCHANGE
+pub const GPU_ATOMIC_LOAD: u32 = sema_model.GPU_ATOMIC_LOAD
+pub const GPU_ATOMIC_STORE: u32 = sema_model.GPU_ATOMIC_STORE
 pub const TGT_SAMPLER_SAMPLE: u8 = sema_model.TGT_SAMPLER_SAMPLE
 pub const TGT_SAMPLER_SAMPLE_LOD: u8 = sema_model.TGT_SAMPLER_SAMPLE_LOD
 pub const TGT_SAMPLER_SIZE: u8 = sema_model.TGT_SAMPLER_SIZE
@@ -301,6 +314,11 @@ pub const SHADER_BUILTIN_VERTEX_INDEX: u8 = sema_model.SHADER_BUILTIN_VERTEX_IND
 pub const SHADER_BUILTIN_INSTANCE_INDEX: u8 = sema_model.SHADER_BUILTIN_INSTANCE_INDEX
 pub const SHADER_BUILTIN_FRONT_FACING: u8 = sema_model.SHADER_BUILTIN_FRONT_FACING
 pub const SHADER_BUILTIN_FRAG_DEPTH: u8 = sema_model.SHADER_BUILTIN_FRAG_DEPTH
+pub const SHADER_BUILTIN_GLOBAL_INVOCATION_ID: u8 = sema_model.SHADER_BUILTIN_GLOBAL_INVOCATION_ID
+pub const SHADER_BUILTIN_LOCAL_INVOCATION_ID: u8 = sema_model.SHADER_BUILTIN_LOCAL_INVOCATION_ID
+pub const SHADER_BUILTIN_WORKGROUP_ID: u8 = sema_model.SHADER_BUILTIN_WORKGROUP_ID
+pub const SHADER_BUILTIN_NUM_WORKGROUPS: u8 = sema_model.SHADER_BUILTIN_NUM_WORKGROUPS
+pub const SHADER_BUILTIN_LOCAL_INVOCATION_INDEX: u8 = sema_model.SHADER_BUILTIN_LOCAL_INVOCATION_INDEX
 pub const RNG_OP_RANGE_U64: u32 = sema_model.RNG_OP_RANGE_U64
 pub const RNG_OP_UNIFORM_U64: u32 = sema_model.RNG_OP_UNIFORM_U64
 pub const RNG_OP_UNIFORM_I64: u32 = sema_model.RNG_OP_UNIFORM_I64
@@ -560,10 +578,61 @@ fn check_stmt(
         let name = pool.names[usize.from(stmt)]
         let ty_node = pool.a[usize.from(stmt)]
         let init = pool.b[usize.from(stmt)]
+        let attr_start = pool.c[usize.from(stmt)]
+        let attr_count = pool.extra[usize.from(stmt)]
+        var is_workgroup_var = false
+        for ai in 0u32..attr_count {
+            let attr = sema_model.list_item(pool, attr_start, ai)
+            if (attr == ast.INVALID_NODE) or (pool.kinds[usize.from(attr)] != ast.NODE_ATTR) { continue }
+            let aname = intern.get(strings, pool.names[usize.from(attr)])
+            if aname == "workgroup" {
+                if is_workgroup_var {
+                    diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "duplicate '@workgroup' attribute")
+                }
+                if pool.b[usize.from(attr)] != 0u32 {
+                    diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@workgroup' takes no arguments")
+                }
+                is_workgroup_var = true
+            } else {
+                diag.error(inout diags, "E_SEMA_UNKNOWN_ATTR", ast.span_of(pool, attr), "unsupported statement attribute")
+            }
+        }
         let annot = if ty_node != ast.INVALID_NODE {
             sema_decls.resolve_type(inout ck, pool, prog, ty_node, inout strings, inout diags)
         } else {
             types.TY_ERROR
+        }
+        if is_workgroup_var {
+            if (!ck.in_kernel) or (ck.cur_shader_stage != sema_model.SHADER_STAGE_COMPUTE) {
+                diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "'@workgroup' variables are only allowed inside '@compute' shaders")
+            }
+            if ty_node == ast.INVALID_NODE {
+                diag.error(inout diags, "E_SEMA_SHADER_TYPE", sp, "'@workgroup' variable requires an explicit type annotation")
+            } else if (annot != types.TY_ERROR) and (!is_workgroup_var_type_allowed(ck.out[0usize].types, annot)) {
+                diag.error(inout diags, "E_SEMA_KERNEL_ILLEGAL_TYPE", ast.span_of(pool, ty_node), "invalid '@workgroup' variable type")
+            }
+            if init != ast.INVALID_NODE {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, init), "'@workgroup' variables cannot have an initializer")
+                let _ = check_expr(inout ck, pool, prog, init, annot, inout strings, inout diags)
+            }
+            let lid = sema_ownership.add_local(inout ck, name, annot, sp, true, false, false, false)
+            sema_model.set_local_workgroup(inout ck.out[0usize], usize.from(lid), true)
+            if ck.in_kernel and (ck.cur_shader_stage == sema_model.SHADER_STAGE_COMPUTE) and
+                (usize.from(ck.cur_fn_idx) < Vec.len(ck.out[0usize].fns)) {
+                let kidx = usize.from(ck.out[0usize].fns[usize.from(ck.cur_fn_idx)].kernel_idx)
+                if kidx < Vec.len(ck.out[0usize].kernels) {
+                    ck.out[0usize].kernels[kidx].uses_workgroup_or_sync = true
+                    Vec.push(inout ck.out[0usize].kernels[kidx].workgroup_locals, lid)
+                }
+            }
+            sema_model.set_node(inout ck, stmt, annot, sema_model.TGT_LOCAL, lid)
+            return types.TY_UNIT
+        }
+        if init == ast.INVALID_NODE {
+            diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", sp, "'var' declaration requires an initializer")
+            let lid = sema_ownership.add_local(inout ck, name, annot, sp, true, false, false, false)
+            sema_model.set_node(inout ck, stmt, annot, sema_model.TGT_LOCAL, lid)
+            return types.TY_UNIT
         }
         if (!ck.in_kernel) and (annot != types.TY_ERROR) and sema_decls.contains_shader_only_handle(ck.out[0usize].types, annot) {
             diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, ty_node), "shader handle or Uniform type is only allowed as a shader parameter")
@@ -2671,6 +2740,7 @@ fn check_expr(
         var elem = types.TY_ERROR
         let bk = types.kind_of(ck.out[0usize].types, bt)
         if bk == types.TK_ARRAY { elem = ck.out[0usize].types.arrays[usize.from(types.payload_of(ck.out[0usize].types, bt))].elem }
+        else if bk == types.TK_SIMD_VEC { elem = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, bt))].elem }
         else if bk == types.TK_VIEW_SLICE { elem = ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, bt))].elem }
         else if bk == types.TK_STR { elem = types.TY_U8 }
         else if bk == types.TK_VEC { elem = ck.out[0usize].types.vecs[usize.from(types.payload_of(ck.out[0usize].types, bt))] }
@@ -10100,14 +10170,17 @@ fn check_runtime_ns_builtin(
             var expected_total: u32 = 2u32
             for bi in 0usize..bn {
                 let bk = ck.out[0usize].kernels[ki_u].bindings[bi].kind
-                if (bk == sema_model.KPARAM_UNIFORM_BUFFER) or (bk == sema_model.KPARAM_SAMPLER2D) or (bk == sema_model.KPARAM_SAMPLER2D_ARRAY) {
-                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, k_arg), "'Shader.dispatch_cpu' does not support 'Uniform[T]', 'Sampler2D' or 'Sampler2DArray' parameters")
+                if (bk == sema_model.KPARAM_UNIFORM_BUFFER) or (bk == sema_model.KPARAM_SAMPLER2D) or
+                    (bk == sema_model.KPARAM_SAMPLER2D_ARRAY) or (bk == sema_model.KPARAM_BUILTIN_INPUT) {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, k_arg), "'Shader.dispatch_cpu' does not support '@builtin(...)', 'Uniform[T]', 'Sampler2D' or 'Sampler2DArray' parameters")
                     return types.TY_UNIT
                 }
                 if (bk == sema_model.KPARAM_PUSH_CONSTANT) or (bk == sema_model.KPARAM_STORAGE_READ) or (bk == sema_model.KPARAM_STORAGE_READ_WRITE) {
                     expected_total = expected_total + 1u32
                 }
             }
+            Vec.push(inout ck.dispatch_cpu_spans, ast.span_of(pool, k_arg))
+            Vec.push(inout ck.dispatch_cpu_kidxs, kidx)
             if arg_count != expected_total {
                 diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'Shader.dispatch_cpu' argument count mismatch")
                 var ai: u32 = 2u32
@@ -10275,6 +10348,219 @@ fn check_runtime_ns_builtin(
             }
             sema_model.set_node(inout ck, expr, types.TY_NEVER, sema_model.TGT_GPU_DISCARD, 0u32)
             return types.TY_NEVER
+        }
+        if mname == "barrier" {
+            if (!ck.in_kernel) or (ck.cur_shader_stage != sema_model.SHADER_STAGE_COMPUTE) {
+                diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "'gpu.barrier' is only allowed inside '@compute' shaders")
+            }
+            if arg_count != 0u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'gpu.barrier' takes 0 arguments")
+                for ai in 0u32..arg_count {
+                    let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(sema_model.list_item(pool, arg_start, ai))], types.TY_ERROR, inout strings, inout diags)
+                }
+            }
+            mark_current_kernel_uses_workgroup_or_sync(inout ck)
+            sema_model.set_node(inout ck, expr, types.TY_UNIT, sema_model.TGT_GPU_BARRIER, 0u32)
+            return types.TY_UNIT
+        }
+        if mname == "memory_barrier" {
+            if !ck.in_kernel {
+                diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "'gpu.memory_barrier' is only allowed inside shader functions")
+            }
+            if arg_count != 0u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'gpu.memory_barrier' takes 0 arguments")
+                for ai in 0u32..arg_count {
+                    let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(sema_model.list_item(pool, arg_start, ai))], types.TY_ERROR, inout strings, inout diags)
+                }
+            }
+            mark_current_kernel_uses_workgroup_or_sync(inout ck)
+            sema_model.set_node(inout ck, expr, types.TY_UNIT, sema_model.TGT_GPU_MEMORY_BARRIER, 0u32)
+            return types.TY_UNIT
+        }
+        var is_atomic_op = false
+        var atomic_op = sema_model.GPU_ATOMIC_ADD
+        if mname == "atomic_add" {
+            is_atomic_op = true
+            atomic_op = sema_model.GPU_ATOMIC_ADD
+        } else if mname == "atomic_min" {
+            is_atomic_op = true
+            atomic_op = sema_model.GPU_ATOMIC_MIN
+        } else if mname == "atomic_max" {
+            is_atomic_op = true
+            atomic_op = sema_model.GPU_ATOMIC_MAX
+        } else if mname == "atomic_and" {
+            is_atomic_op = true
+            atomic_op = sema_model.GPU_ATOMIC_AND
+        } else if mname == "atomic_or" {
+            is_atomic_op = true
+            atomic_op = sema_model.GPU_ATOMIC_OR
+        } else if mname == "atomic_xor" {
+            is_atomic_op = true
+            atomic_op = sema_model.GPU_ATOMIC_XOR
+        } else if mname == "atomic_exchange" {
+            is_atomic_op = true
+            atomic_op = sema_model.GPU_ATOMIC_EXCHANGE
+        } else if mname == "atomic_compare_exchange" {
+            is_atomic_op = true
+            atomic_op = sema_model.GPU_ATOMIC_COMPARE_EXCHANGE
+        } else if mname == "atomic_load" {
+            is_atomic_op = true
+            atomic_op = sema_model.GPU_ATOMIC_LOAD
+        } else if mname == "atomic_store" {
+            is_atomic_op = true
+            atomic_op = sema_model.GPU_ATOMIC_STORE
+        }
+        if is_atomic_op {
+            if !ck.in_kernel {
+                diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "GPU atomic intrinsic is only allowed inside shader functions")
+            }
+            let need_args = if atomic_op == sema_model.GPU_ATOMIC_LOAD {
+                1u32
+            } else if atomic_op == sema_model.GPU_ATOMIC_COMPARE_EXCHANGE {
+                3u32
+            } else {
+                2u32
+            }
+            if arg_count != need_args {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "GPU atomic intrinsic argument count mismatch")
+                for ai in 0u32..arg_count {
+                    let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(sema_model.list_item(pool, arg_start, ai))], types.TY_ERROR, inout strings, inout diags)
+                }
+                return if atomic_op == sema_model.GPU_ATOMIC_STORE { types.TY_UNIT } else { types.TY_ERROR }
+            }
+            let is_mutating = atomic_op != sema_model.GPU_ATOMIC_LOAD
+            let arg0 = sema_model.list_item(pool, arg_start, 0u32)
+            let arg0_inout = (pool.flags[usize.from(arg0)] & ast.FLAG_INOUT) != 0u32
+            if is_mutating and (!arg0_inout) {
+                diag.error(inout diags, "E_SEMA_INOUT_REQUIRED", ast.span_of(pool, arg0), "mutating GPU atomic target argument must be passed as 'inout'")
+            } else if (!is_mutating) and arg0_inout {
+                diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, arg0), "'gpu.atomic_load' target argument must not be marked 'inout'")
+            }
+            let target_expr = pool.a[usize.from(arg0)]
+            let target_ty = check_expr(inout ck, pool, prog, target_expr, types.TY_ERROR, inout strings, inout diags)
+            var diverged = target_ty == types.TY_NEVER
+
+            var outer_fields_ok = true
+            var place_cur = target_expr
+            loop {
+                if (place_cur == ast.INVALID_NODE) or (pool.kinds[usize.from(place_cur)] != ast.NODE_FIELD_EXPR) {
+                    break
+                }
+                if (usize.from(place_cur) < Vec.len(ck.out[0usize].node_target_kinds)) and
+                    (ck.out[0usize].node_target_kinds[usize.from(place_cur)] == sema_model.TGT_SIMD_LANE) {
+                    outer_fields_ok = false
+                    break
+                }
+                let fbase = pool.a[usize.from(place_cur)]
+                if (fbase == ast.INVALID_NODE) or (usize.from(fbase) >= Vec.len(ck.out[0usize].node_types)) or
+                    (types.kind_of(ck.out[0usize].types, ck.out[0usize].node_types[usize.from(fbase)]) != types.TK_STRUCT) {
+                    outer_fields_ok = false
+                    break
+                }
+                place_cur = fbase
+            }
+            var target_place_ok = false
+            if outer_fields_ok and (place_cur != ast.INVALID_NODE) and (pool.kinds[usize.from(place_cur)] == ast.NODE_INDEX_EXPR) {
+                let idx_base = pool.a[usize.from(place_cur)]
+                let raw_idx_base_ty = if (idx_base != ast.INVALID_NODE) and (usize.from(idx_base) < Vec.len(ck.out[0usize].node_types)) {
+                    ck.out[0usize].node_types[usize.from(idx_base)]
+                } else {
+                    types.TY_ERROR
+                }
+                let idx_base_ty = if raw_idx_base_ty != types.TY_ERROR {
+                    types.unwrap_distinct(ck.out[0usize].types, raw_idx_base_ty)
+                } else {
+                    types.TY_ERROR
+                }
+                let idx_base_kind = types.kind_of(ck.out[0usize].types, idx_base_ty)
+                if (idx_base_kind == types.TK_VIEW_SLICE) or (idx_base_kind == types.TK_ARRAY) {
+                    var base_fields_ok = true
+                    var base_cur = idx_base
+                    loop {
+                        if (base_cur == ast.INVALID_NODE) or (pool.kinds[usize.from(base_cur)] != ast.NODE_FIELD_EXPR) {
+                            break
+                        }
+                        if (usize.from(base_cur) < Vec.len(ck.out[0usize].node_target_kinds)) and
+                            (ck.out[0usize].node_target_kinds[usize.from(base_cur)] == sema_model.TGT_SIMD_LANE) {
+                            base_fields_ok = false
+                            break
+                        }
+                        let fbase = pool.a[usize.from(base_cur)]
+                        if (fbase == ast.INVALID_NODE) or (usize.from(fbase) >= Vec.len(ck.out[0usize].node_types)) or
+                            (types.kind_of(ck.out[0usize].types, ck.out[0usize].node_types[usize.from(fbase)]) != types.TK_STRUCT) {
+                            base_fields_ok = false
+                            break
+                        }
+                        base_cur = fbase
+                    }
+                    if base_fields_ok and (base_cur != ast.INVALID_NODE) and (pool.kinds[usize.from(base_cur)] == ast.NODE_IDENT_EXPR) and
+                        (usize.from(base_cur) < Vec.len(ck.out[0usize].node_target_kinds)) and
+                        (ck.out[0usize].node_target_kinds[usize.from(base_cur)] == sema_model.TGT_LOCAL) {
+                        let root_lid = usize.from(ck.out[0usize].node_targets[usize.from(base_cur)])
+                        if root_lid < sema_model.local_count(ck.out[0usize]) {
+                            let loc = sema_model.local_at(ck.out[0usize], root_lid)
+                            if (idx_base_kind == types.TK_VIEW_SLICE) and (types.kind_of(ck.out[0usize].types, loc.ty) == types.TK_VIEW_SLICE) {
+                                target_place_ok = true
+                                let vs = ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, loc.ty))]
+                                if is_mutating and (!vs.is_mut) {
+                                    diag.error(inout diags, "E_SEMA_IMMUTABLE_ASSIGN", ast.span_of(pool, arg0), "cannot perform mutating GPU atomic on immutable 'view' storage buffer")
+                                }
+                            } else if (idx_base_kind == types.TK_ARRAY) and loc.is_workgroup {
+                                target_place_ok = true
+                            }
+                        }
+                    }
+                }
+            } else if outer_fields_ok and (place_cur != ast.INVALID_NODE) and (pool.kinds[usize.from(place_cur)] == ast.NODE_IDENT_EXPR) and
+                (usize.from(place_cur) < Vec.len(ck.out[0usize].node_target_kinds)) and
+                (ck.out[0usize].node_target_kinds[usize.from(place_cur)] == sema_model.TGT_LOCAL) {
+                let root_lid = usize.from(ck.out[0usize].node_targets[usize.from(place_cur)])
+                if root_lid < sema_model.local_count(ck.out[0usize]) {
+                    if sema_model.local_at(ck.out[0usize], root_lid).is_workgroup {
+                        target_place_ok = true
+                    }
+                }
+            }
+            if (!target_place_ok) and (target_ty != types.TY_ERROR) and (target_ty != types.TY_NEVER) {
+                diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, arg0), "GPU atomic target must be a storage buffer element or '@workgroup' variable")
+            }
+
+            let base_target_ty = if target_ty != types.TY_ERROR {
+                types.unwrap_distinct(ck.out[0usize].types, target_ty)
+            } else {
+                types.TY_ERROR
+            }
+            if (target_ty != types.TY_ERROR) and (target_ty != types.TY_NEVER) and
+                (base_target_ty != types.TY_I32) and (base_target_ty != types.TY_U32) {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, arg0), "GPU atomic intrinsic requires an 'i32' or 'u32' target")
+            }
+
+            var ai: u32 = 1u32
+            loop {
+                if ai >= arg_count { break }
+                let val_arg = sema_model.list_item(pool, arg_start, ai)
+                if (pool.flags[usize.from(val_arg)] & ast.FLAG_INOUT) != 0u32 {
+                    diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, val_arg), "GPU atomic value argument must not be marked 'inout'")
+                }
+                let vt = check_expr(inout ck, pool, prog, pool.a[usize.from(val_arg)], target_ty, inout strings, inout diags)
+                if vt == types.TY_NEVER {
+                    diverged = true
+                } else if (target_ty != types.TY_ERROR) and (target_ty != types.TY_NEVER) {
+                    sema_model.check_assignable(ck, target_ty, vt, ast.span_of(pool, val_arg), "GPU atomic operand", strings, inout diags)
+                }
+                ai = ai + 1u32
+            }
+
+            mark_current_kernel_uses_workgroup_or_sync(inout ck)
+            let ret_ty = if diverged {
+                types.TY_NEVER
+            } else if atomic_op == sema_model.GPU_ATOMIC_STORE {
+                types.TY_UNIT
+            } else {
+                target_ty
+            }
+            sema_model.set_node(inout ck, expr, ret_ty, sema_model.TGT_GPU_ATOMIC, atomic_op)
+            return ret_ty
         }
         let f_hint = if is_gpu_float_or_vec(ck.out[0usize].types, hint) { hint } else { types.TY_F32 }
         if (mname == "dpdx") or (mname == "dpdy") or (mname == "fwidth") {
@@ -10634,6 +10920,56 @@ fn is_shader_helper_value_type(in tpool: types.TypePool, ty: u32) -> bool {
     false
 }
 
+fn is_workgroup_var_type_allowed_depth(in tpool: types.TypePool, ty: u32, depth: u32) -> bool {
+    if depth > 64u32 {
+        return false
+    }
+    if (ty == types.TY_ERROR) or (ty == types.TY_U32) or (ty == types.TY_I32) or (ty == types.TY_F32) {
+        return true
+    }
+    let k = types.kind_of(tpool, ty)
+    let p = usize.from(types.payload_of(tpool, ty))
+    if k == types.TK_DISTINCT {
+        return is_workgroup_var_type_allowed_depth(tpool, tpool.distincts[p].underlying, depth + 1u32)
+    }
+    if k == types.TK_SIMD_VEC {
+        let sv = tpool.simd_vecs[p]
+        return ((sv.elem == types.TY_U32) or (sv.elem == types.TY_I32) or (sv.elem == types.TY_F32)) and
+            ((sv.lanes == 2u32) or (sv.lanes == 3u32) or (sv.lanes == 4u32))
+    }
+    if k == types.TK_ARRAY {
+        let ai = tpool.arrays[p]
+        return (ai.length > 0u64) and is_workgroup_var_type_allowed_depth(tpool, ai.elem, depth + 1u32)
+    }
+    if k == types.TK_STRUCT {
+        let nf = Vec.len(tpool.structs[p].fields)
+        if (!tpool.structs[p].is_flat) or tpool.structs[p].is_linear or tpool.structs[p].is_view or
+            tpool.structs[p].is_opaque or tpool.structs[p].is_union or (nf == 0usize) {
+            return false
+        }
+        for fi in 0usize..nf {
+            if !is_workgroup_var_type_allowed_depth(tpool, tpool.structs[p].fields[fi].ty, depth + 1u32) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn is_workgroup_var_type_allowed(in tpool: types.TypePool, ty: u32) -> bool {
+    is_workgroup_var_type_allowed_depth(tpool, ty, 0u32)
+}
+
+fn mark_current_kernel_uses_workgroup_or_sync(inout ck: sema_model.Checker) {
+    if ck.in_kernel and (usize.from(ck.cur_fn_idx) < Vec.len(ck.out[0usize].fns)) {
+        let kidx = usize.from(ck.out[0usize].fns[usize.from(ck.cur_fn_idx)].kernel_idx)
+        if kidx < Vec.len(ck.out[0usize].kernels) {
+            ck.out[0usize].kernels[kidx].uses_workgroup_or_sync = true
+        }
+    }
+}
+
 fn is_shader_helper_call_target_allowed(tk: u8) -> bool {
     (tk == sema_model.TGT_NONE) or (tk == sema_model.TGT_FN) or (tk == sema_model.TGT_SLICE_LEN) or
         (tk == sema_model.TGT_BUILTIN_DIV_OR) or (tk == sema_model.TGT_BUILTIN_REM_OR) or
@@ -10936,6 +11272,13 @@ fn check_kernel_call_graph_and_helpers(
         let root_fn = usize.from(ck.out[0usize].kernels[ki].fn_idx)
         if root_fn < fn_count {
             kernel_call_graph_dfs(ck.out[0usize], pool, adj_start, adj_count, adj_callee, adj_span, root_fn, inout color, inout validated, inout diags)
+        }
+    }
+    let dn = Vec.len(ck.dispatch_cpu_kidxs)
+    for di in 0usize..dn {
+        let kidx = usize.from(ck.dispatch_cpu_kidxs[di])
+        if (kidx < kcount) and ck.out[0usize].kernels[kidx].uses_workgroup_or_sync {
+            diag.error(inout diags, "E_SEMA_GPU_STAGE", ck.dispatch_cpu_spans[di], "'Shader.dispatch_cpu' does not support '@compute' shaders using '@workgroup', barriers or GPU atomics")
         }
     }
 }

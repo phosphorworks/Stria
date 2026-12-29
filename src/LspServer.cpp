@@ -1195,8 +1195,20 @@ constexpr std::array<BuiltinMember, 1> kUniformMethods = {{
     {"get", 3, "fn get(ubo: Uniform[T]) -> T"},
 }};
 
-constexpr std::array<BuiltinMember, 42> kGpuMethods = {{
+constexpr std::array<BuiltinMember, 54> kGpuMethods = {{
     {"discard", 3, "fn discard()"},
+    {"barrier", 3, "fn barrier()"},
+    {"memory_barrier", 3, "fn memory_barrier()"},
+    {"atomic_add", 3, "fn atomic_add(inout target: T, value: T) -> T"},
+    {"atomic_min", 3, "fn atomic_min(inout target: T, value: T) -> T"},
+    {"atomic_max", 3, "fn atomic_max(inout target: T, value: T) -> T"},
+    {"atomic_and", 3, "fn atomic_and(inout target: T, value: T) -> T"},
+    {"atomic_or", 3, "fn atomic_or(inout target: T, value: T) -> T"},
+    {"atomic_xor", 3, "fn atomic_xor(inout target: T, value: T) -> T"},
+    {"atomic_exchange", 3, "fn atomic_exchange(inout target: T, value: T) -> T"},
+    {"atomic_compare_exchange", 3, "fn atomic_compare_exchange(inout target: T, expected: T, desired: T) -> T"},
+    {"atomic_load", 3, "fn atomic_load(target: T) -> T"},
+    {"atomic_store", 3, "fn atomic_store(inout target: T, value: T)"},
     {"dpdx", 3, "fn dpdx(x)"},
     {"dpdy", 3, "fn dpdy(x)"},
     {"fwidth", 3, "fn fwidth(x)"},
