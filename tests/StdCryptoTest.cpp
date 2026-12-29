@@ -18,13 +18,13 @@ using StriaTest::ProcResult;
 using StriaTest::runCommand;
 
 constexpr const char* kCryptoAndRandSubmodules[] = {
-    "encoding/asn1.stria",   "crypto/ct.stria",      "crypto/secret.stria",   "crypto/sha256.stria",
-    "crypto/sha512.stria",   "crypto/sha3.stria",    "crypto/blake2.stria",   "crypto/blake3.stria",
-    "crypto/hmac.stria",     "crypto/hkdf.stria",    "crypto/pbkdf2.stria",   "crypto/argon2.stria",
-    "crypto/chacha20.stria", "crypto/aes_gcm.stria", "crypto/x25519.stria",   "crypto/ed25519.stria",
-    "crypto/p256.stria",     "crypto/x509.stria",    "crypto/tls13.stria",    "crypto.stria",
-    "rand/entropy.stria",    "rand/pcg32.stria",     "rand/xoshiro256.stria", "rand/csprng.stria",
-    "rand/dist.stria",       "rand.stria",
+    "encoding/asn1.stria",   "crypto/ct.stria",       "crypto/secret.stria",  "crypto/sha1.stria",
+    "crypto/sha256.stria",   "crypto/sha512.stria",   "crypto/sha3.stria",    "crypto/blake2.stria",
+    "crypto/blake3.stria",   "crypto/hmac.stria",     "crypto/hkdf.stria",    "crypto/pbkdf2.stria",
+    "crypto/argon2.stria",   "crypto/chacha20.stria", "crypto/aes_gcm.stria", "crypto/curve25519_field.stria",
+    "crypto/x25519.stria",   "crypto/ed25519.stria",  "crypto/p256.stria",    "crypto/x509.stria",
+    "crypto/tls13.stria",    "crypto.stria",          "rand/entropy.stria",   "rand/pcg32.stria",
+    "rand/xoshiro256.stria", "rand/csprng.stria",     "rand/dist.stria",      "rand.stria",
 };
 
 constexpr std::string_view kCombinedCryptoProgram = R"stria(

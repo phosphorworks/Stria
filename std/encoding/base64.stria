@@ -10,45 +10,95 @@ pub enum Base64Error {
     NonZeroPadBits,
 }
 
-fn b64_encode_impl(data: view [u8], alphabet: Str, padded: bool) -> String needs Alloc {
+const B64_STD_ALPHABET: Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const B64_URL_ALPHABET: Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+// Returns the exact encoded length for standard padded RFC 4648 Base64.
+pub fn encoded_len(input_len: usize) -> usize {
+    let groups = input_len / 3usize
+    let tail = if (input_len % 3usize) == 0usize { 0usize } else { 4usize }
+    assert(groups <= ((usize.MAX - tail) / 4usize))
+    (groups * 4usize) + tail
+}
+
+fn b64_encode_into_impl(data: view [u8], alphabet: Str, padded: bool, inout dst: view mut [u8]) -> Option[usize] {
     let n = Slice.len(data)
-    let out_cap = ((n + 2usize) / 3usize) * 4usize
-    var out = Vec.[u8].with_capacity(out_cap)
+    let rem = n % 3usize
+    let full = n - rem
+    let tail_len = if rem == 0usize {
+        0usize
+    } else if padded {
+        4usize
+    } else {
+        rem + 1usize
+    }
+    let groups = full / 3usize
+    if groups > ((usize.MAX - tail_len) / 4usize) {
+        return Option.[usize].None
+    }
+    let need = (groups * 4usize) + tail_len
+    if Slice.len(dst) < need {
+        return Option.[usize].None
+    }
     var i: usize = 0usize
+    var o: usize = 0usize
     loop {
-        if (i + 3usize) > n {
+        if i >= full {
             break
         }
         let b0 = u32.from(data[i])
         let b1 = u32.from(data[i + 1usize])
         let b2 = u32.from(data[i + 2usize])
         let triple = (b0 << 16u32) | (b1 << 8u32) | b2
-        Vec.push(inout out, alphabet[usize.from((triple >> 18u32) & 0x3Fu32)])
-        Vec.push(inout out, alphabet[usize.from((triple >> 12u32) & 0x3Fu32)])
-        Vec.push(inout out, alphabet[usize.from((triple >> 6u32) & 0x3Fu32)])
-        Vec.push(inout out, alphabet[usize.from(triple & 0x3Fu32)])
+        dst[o] = alphabet[usize.from((triple >> 18u32) & 0x3Fu32)]
+        dst[o + 1usize] = alphabet[usize.from((triple >> 12u32) & 0x3Fu32)]
+        dst[o + 2usize] = alphabet[usize.from((triple >> 6u32) & 0x3Fu32)]
+        dst[o + 3usize] = alphabet[usize.from(triple & 0x3Fu32)]
         i = i + 3usize
+        o = o + 4usize
     }
-    let rem = n - i
     if rem == 1usize {
         let b0 = u32.from(data[i])
-        Vec.push(inout out, alphabet[usize.from((b0 >> 2u32) & 0x3Fu32)])
-        Vec.push(inout out, alphabet[usize.from((b0 & 0x03u32) << 4u32)])
+        dst[o] = alphabet[usize.from((b0 >> 2u32) & 0x3Fu32)]
+        dst[o + 1usize] = alphabet[usize.from((b0 & 0x03u32) << 4u32)]
+        o = o + 2usize
         if padded {
-            Vec.push(inout out, '=')
-            Vec.push(inout out, '=')
+            dst[o] = '='
+            dst[o + 1usize] = '='
+            o = o + 2usize
         }
     } else if rem == 2usize {
         let b0 = u32.from(data[i])
         let b1 = u32.from(data[i + 1usize])
-        Vec.push(inout out, alphabet[usize.from((b0 >> 2u32) & 0x3Fu32)])
-        Vec.push(inout out, alphabet[usize.from(((b0 & 0x03u32) << 4u32) | (b1 >> 4u32))])
-        Vec.push(inout out, alphabet[usize.from((b1 & 0x0Fu32) << 2u32)])
+        dst[o] = alphabet[usize.from((b0 >> 2u32) & 0x3Fu32)]
+        dst[o + 1usize] = alphabet[usize.from(((b0 & 0x03u32) << 4u32) | (b1 >> 4u32))]
+        dst[o + 2usize] = alphabet[usize.from((b1 & 0x0Fu32) << 2u32)]
+        o = o + 3usize
         if padded {
-            Vec.push(inout out, '=')
+            dst[o] = '='
+            o = o + 1usize
         }
     }
+    Option.[usize].Some(o)
+}
+
+fn b64_encode_impl(data: view [u8], alphabet: Str, padded: bool) -> String needs Alloc {
+    let n = Slice.len(data)
+    let out_cap = encoded_len(n)
+    var out = Vec.[u8].with_capacity(out_cap)
+    Vec.resize(inout out, out_cap, 0u8)
+    var dst = Vec.as_mut_slice(inout out)
+    let written = match b64_encode_into_impl(data, alphabet, padded, inout dst) {
+        .Some(w) => w,
+        .None => 0usize,
+    }
+    Vec.truncate(inout out, written)
     String.from_str(Vec.as_slice(out))
+}
+
+// Encodes bytes into dst using standard RFC 4648 Base64 with '=' padding without allocating.
+pub fn encode_into(data: view [u8], inout dst: view mut [u8]) -> Option[usize] {
+    b64_encode_into_impl(data, B64_STD_ALPHABET, true, inout dst)
 }
 
 fn b64_decode_sextet(ch: u8, url_safe: bool) -> u32 fails Base64Error {
@@ -81,12 +131,12 @@ fn b64_decode_sextet(ch: u8, url_safe: bool) -> u32 fails Base64Error {
 
 // Encodes bytes using standard RFC 4648 Base64 with '=' padding.
 pub fn encode(data: view [u8]) -> String needs Alloc {
-    b64_encode_impl(data, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", true)
+    b64_encode_impl(data, B64_STD_ALPHABET, true)
 }
 
 // Encodes bytes using URL-safe RFC 4648 Base64URL without '=' padding.
 pub fn encode_url(data: view [u8]) -> String needs Alloc {
-    b64_encode_impl(data, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", false)
+    b64_encode_impl(data, B64_URL_ALPHABET, false)
 }
 
 // Decodes strict standard RFC 4648 Base64, validating padding and trailing zero bits.
@@ -227,6 +277,19 @@ test "base64 and base64url rfc4648 vectors and negative cases" {
     assert(String.as_str(e5) == "Zm9vYmE=")
     let e6 = encode("foobar")
     assert(String.as_str(e6) == "Zm9vYmFy")
+    assert(encoded_len(6usize) == 8usize)
+    var into_buf: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var into_s = Slice.as_mut(inout into_buf)
+    match encode_into("foobar", inout into_s) {
+        .Some(w) => assert((w == 8usize) and (Slice.as_view(into_buf) == "Zm9vYmFy")),
+        .None => assert(false),
+    }
+    var tiny_buf: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    var tiny_s = Slice.as_mut(inout tiny_buf)
+    match encode_into("foobar", inout tiny_s) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
 
     let dec = decode("Zm9vYmFy") catch |_| Vec.[u8].new()
     assert(Vec.as_slice(dec) == "foobar")
