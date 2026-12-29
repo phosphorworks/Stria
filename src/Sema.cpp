@@ -2227,6 +2227,16 @@ private:
     TypeId m_curErrorType = kErrorType;
     uint32_t m_curFnIdx = std::numeric_limits<uint32_t>::max();
     bool m_inKernel = false;
+    bool m_inTestBody = false;
+
+    void markUsesTasksPool()
+    {
+        if (m_inTestBody) {
+            m_out.testsUseTasksPool = true;
+        } else {
+            m_out.usesTasksPool = true;
+        }
+    }
     ShaderStage m_curShaderStage = ShaderStage::Compute;
     bool m_allowScopeHandleLambdaParam = false;
     std::unordered_set<NodeId> m_activeKernelPushDecls;
@@ -12470,6 +12480,7 @@ private:
                     return kErrorType;
                 }
                 m_out.usesConcurrency = true;
+                markUsesTasksPool();
                 const TypeId tt = (ret == kErrorType) ? kErrorType : m_out.types.internTask(ret);
                 setNode(node, tt);
                 return tt;
@@ -14008,7 +14019,10 @@ private:
 
         const NodeId decl = m_out.tests[testIdx].declNode;
         const NodeId body = m_ast.a[decl];
+        const bool prevInTestBody = m_inTestBody;
+        m_inTestBody = true;
         const TypeId bodyTy = checkBlock(body, kUnitType);
+        m_inTestBody = prevInTestBody;
         if (bodyTy != kUnitType && bodyTy != kNeverType && bodyTy != kErrorType) {
             checkAssignable(kUnitType, bodyTy, m_ast.spans[body], "test block");
         }
@@ -14951,6 +14965,10 @@ private:
             const NodeId body = m_ast.c[st];
             const bool isInoutFor = (m_ast.flags[st] & kFlagInout) != 0;
             const bool isIndependent = (m_ast.flags[st] & kFlagIndependent) != 0;
+            if (isIndependent && !m_inKernel) {
+                m_out.usesConcurrency = true;
+                markUsesTasksPool();
+            }
             if (isIndependent && !m_allocScopeDepths.empty()) {
                 m_diags.error("E_SEMA_ALLOC_CONCURRENT", m_ast.spans[st],
                               "'independent for' is forbidden inside a 'with Alloc' block");
@@ -17796,6 +17814,7 @@ private:
         lamInfo.errorType = lamErrTy;
         lamInfo.captures = std::move(finalCaptures);
         lamInfo.capturedCaps = std::move(frame.capturedCapOrder);
+        lamInfo.inTest = m_inTestBody;
         m_lambdaProjectedCaptures[lamIdx] = std::move(frame.projectedCaptures);
         m_out.lambdas.push_back(std::move(lamInfo));
 
@@ -20369,6 +20388,7 @@ private:
                           "'Scope.spawn' is forbidden inside a 'with Alloc' block");
         }
         m_out.usesConcurrency = true;
+        markUsesTasksPool();
         if (c != 2) {
             m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
                           "'Scope.spawn' takes 2 arguments: `Scope.spawn(inout s, par || { ... })`");
@@ -20874,6 +20894,7 @@ private:
 
     TypeId checkTaskJoinCall(NodeId id, uint32_t s, uint32_t c, bool allowFallible)
     {
+        markUsesTasksPool();
         if (c != 1) {
             m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'Task.join' takes 1 argument: `Task.join(move t)`");
             return kErrorType;
@@ -21429,6 +21450,7 @@ private:
         if (isPar) {
             checkNeedsSatisfied({kCapTasks}, m_ast.spans[id], "Table.par_each");
             m_out.usesConcurrency = true;
+            markUsesTasksPool();
         }
         if (c < 2) {
             m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],

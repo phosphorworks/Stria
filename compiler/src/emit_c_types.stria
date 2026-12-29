@@ -1449,100 +1449,102 @@ pub fn emit_arc_helpers(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, 
 }
 
 pub fn emit_concurrency_helpers(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, in strings: intern.StringInterner) needs Alloc {
-    for i in 0usize..Vec.len(sr.types.task_types) {
-        let tid = sr.types.task_types[i]
-        let ti = sr.types.tasks[usize.from(types.payload_of(sr.types, tid))]
-        let ret_cty_s = emit_c_model.c_fn_return_type(sr.types, strings, ti.ret, ti.err_ty)
-        let ret_cty = String.as_str(ret_cty_s)
-        let has_result = ret_cty != "void"
-        let tct_s = emit_c_model.c_type(sr.types, strings, tid)
-        let tct = String.as_str(tct_s)
+    if sr.uses_tasks_pool {
+        for i in 0usize..Vec.len(sr.types.task_types) {
+            let tid = sr.types.task_types[i]
+            let ti = sr.types.tasks[usize.from(types.payload_of(sr.types, tid))]
+            let ret_cty_s = emit_c_model.c_fn_return_type(sr.types, strings, ti.ret, ti.err_ty)
+            let ret_cty = String.as_str(ret_cty_s)
+            let has_result = ret_cty != "void"
+            let tct_s = emit_c_model.c_type(sr.types, strings, tid)
+            let tct = String.as_str(tct_s)
 
-        emit_c_model.push_owned(inout em.out, String.fmt("struct stria_task_node_{} {{\n    stria_scope_node base;\n    void (*run)(stria_task_node_{}*);\n    void* ctx;\n    void (*ctx_drop)(void*);\n", tid, tid))
-        if has_result {
-            emit_c_model.push_owned(inout em.out, String.fmt("    {} result;\n", ret_cty))
-        }
-        emit_c_model.push_owned(inout em.out, String.fmt("}};\nSTRIA_MAYBE_UNUSED static void* stria_task_trampoline_{}(void* _arg) {{\n    stria_task_node_{}* _n = (stria_task_node_{}*)_arg;\n    const stria_cancel_node* _prev = stria_tls_cancel;\n    stria_tls_cancel = _n->base.parent_cancel;\n    _n->run(_n);\n    stria_tls_cancel = _prev;\n    return NULL;\n}}\n", tid, tid, tid))
-        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static void stria_task_cleanup_{}(stria_scope_node* _base, bool _drop_res) {{\n    stria_task_node_{}* _n = (stria_task_node_{}*)_base;\n    (void)_drop_res;\n    if (_n->ctx) {{\n        if (_n->ctx_drop) {{ _n->ctx_drop(_n->ctx); }}\n        free(_n->ctx);\n        _n->ctx = NULL;\n    }}\n", tid, tid, tid))
-        if ti.err_ty != types.TY_ERROR {
-            let drop_ok = (ti.ret != types.TY_UNIT) and (ti.ret != types.TY_NEVER) and types.needs_drop(sr.types, ti.ret)
-            let drop_err = types.needs_drop(sr.types, ti.err_ty)
-            if drop_ok or drop_err {
-                String.push_str(inout em.out, "    if (_drop_res) {\n        if (_n->result.is_err) {\n")
-                if drop_err {
-                    let edf = emit_c_model.drop_fn_name(ti.err_ty)
-                    emit_c_model.push_owned(inout em.out, String.fmt("            {}(&_n->result.u.err);\n", String.as_str(edf)))
-                }
-                String.push_str(inout em.out, "        } else {\n")
-                if drop_ok {
-                    let odf = emit_c_model.drop_fn_name(ti.ret)
-                    emit_c_model.push_owned(inout em.out, String.fmt("            {}(&_n->result.u.ok);\n", String.as_str(odf)))
-                }
-                String.push_str(inout em.out, "        }\n    }\n")
+            emit_c_model.push_owned(inout em.out, String.fmt("struct stria_task_node_{} {{\n    stria_scope_node base;\n    void (*run)(stria_task_node_{}*);\n    void* ctx;\n    void (*ctx_drop)(void*);\n", tid, tid))
+            if has_result {
+                emit_c_model.push_owned(inout em.out, String.fmt("    {} result;\n", ret_cty))
             }
-        } else if has_result and types.needs_drop(sr.types, ti.ret) {
-            let rdf = emit_c_model.drop_fn_name(ti.ret)
-            emit_c_model.push_owned(inout em.out, String.fmt("    if (_drop_res) {{ {}(&_n->result); }}\n", String.as_str(rdf)))
-        }
-        emit_c_model.push_owned(inout em.out, String.fmt("}}\nSTRIA_MAYBE_UNUSED static inline {} stria_task_join_{}({} _t) {{\n    stria_task_node_{}* _n = _t.node;\n    if (!_n) {{ stria_trap(\"join on null task\"); }}\n    if (!_n->base.joined) {{\n        pthread_join(_n->base.thread, NULL);\n        _n->base.joined = true;\n    }}\n", ret_cty, tid, tct, tid))
-        if has_result {
-            emit_c_model.push_owned(inout em.out, String.fmt("    {} _out = _n->result;\n    memset(&_n->result, 0, sizeof(_n->result));\n    return _out;\n}}\n\n", ret_cty))
-        } else {
-            String.push_str(inout em.out, "}\n\n")
-        }
-    }
-
-    for si in 0usize..Vec.len(sr.scope_spawns) {
-        let sp = sr.scope_spawns[si]
-        let ttid = sp.task_type
-        if types.kind_of(sr.types, ttid) != types.TK_TASK { continue }
-        let ti = sr.types.tasks[usize.from(types.payload_of(sr.types, ttid))]
-        let ret_cty_s = emit_c_model.c_fn_return_type(sr.types, strings, ti.ret, ti.err_ty)
-        let has_result = String.as_str(ret_cty_s) != "void"
-        let is_direct = sp.direct_lambda_id != 0xFFFFFFFFu32
-        let has_ft = types.kind_of(sr.types, sp.fn_type) == types.TK_FN_TYPE
-        let ftp = if has_ft { usize.from(types.payload_of(sr.types, sp.fn_type)) } else { 0usize }
-
-        emit_c_model.push_owned(inout em.out, String.fmt("typedef struct stria_spawn_ctx_{} {{\n", si))
-        if is_direct {
-            emit_c_model.push_owned(inout em.out, String.fmt("    stria_env_{} env;\n", sp.direct_lambda_id))
-        } else {
-            let fct = emit_c_model.c_type(sr.types, strings, sp.fn_type)
-            emit_c_model.push_owned(inout em.out, String.fmt("    {} fn;\n", String.as_str(fct)))
-        }
-        if has_ft {
-            for ci in 0usize..Vec.len(sr.types.fn_types[ftp].needs_caps) {
-                let cid = sr.types.fn_types[ftp].needs_caps[ci]
-                if emit_c_model.cap_has_handler(sr, cid) {
-                    let cpt = emit_c_model.cap_ptr_c_type(cid)
-                    emit_c_model.push_owned(inout em.out, String.fmt("    {} cap_{};\n", String.as_str(cpt), cid))
+            emit_c_model.push_owned(inout em.out, String.fmt("}};\nSTRIA_MAYBE_UNUSED static void stria_task_trampoline_{}(stria_scope_node* _base) {{\n    stria_task_node_{}* _n = (stria_task_node_{}*)_base;\n    _n->run(_n);\n}}\n", tid, tid, tid))
+            emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static void stria_task_cleanup_{}(stria_scope_node* _base, bool _drop_res) {{\n    stria_task_node_{}* _n = (stria_task_node_{}*)_base;\n    (void)_drop_res;\n    if (_n->ctx) {{\n        if (_n->ctx_drop) {{ _n->ctx_drop(_n->ctx); }}\n        free(_n->ctx);\n        _n->ctx = NULL;\n    }}\n", tid, tid, tid))
+            if ti.err_ty != types.TY_ERROR {
+                let drop_ok = (ti.ret != types.TY_UNIT) and (ti.ret != types.TY_NEVER) and types.needs_drop(sr.types, ti.ret)
+                let drop_err = types.needs_drop(sr.types, ti.err_ty)
+                if drop_ok or drop_err {
+                    String.push_str(inout em.out, "    if (_drop_res) {\n        if (_n->result.is_err) {\n")
+                    if drop_err {
+                        let edf = emit_c_model.drop_fn_name(ti.err_ty)
+                        emit_c_model.push_owned(inout em.out, String.fmt("            {}(&_n->result.u.err);\n", String.as_str(edf)))
+                    }
+                    String.push_str(inout em.out, "        } else {\n")
+                    if drop_ok {
+                        let odf = emit_c_model.drop_fn_name(ti.ret)
+                        emit_c_model.push_owned(inout em.out, String.fmt("            {}(&_n->result.u.ok);\n", String.as_str(odf)))
+                    }
+                    String.push_str(inout em.out, "        }\n    }\n")
                 }
+            } else if has_result and types.needs_drop(sr.types, ti.ret) {
+                let rdf = emit_c_model.drop_fn_name(ti.ret)
+                emit_c_model.push_owned(inout em.out, String.fmt("    if (_drop_res) {{ {}(&_n->result); }}\n", String.as_str(rdf)))
+            }
+            emit_c_model.push_owned(inout em.out, String.fmt("}}\nSTRIA_MAYBE_UNUSED static inline {} stria_task_join_{}({} _t) {{\n    stria_task_node_{}* _n = _t.node;\n    if (!_n) {{ stria_trap(\"join on null task\"); }}\n    if (!_n->base.joined) {{\n        stria_pool_wait_node(&_n->base);\n        _n->base.joined = true;\n    }}\n", ret_cty, tid, tct, tid))
+            if has_result {
+                emit_c_model.push_owned(inout em.out, String.fmt("    {} _out = _n->result;\n    memset(&_n->result, 0, sizeof(_n->result));\n    return _out;\n}}\n\n", ret_cty))
+            } else {
+                String.push_str(inout em.out, "}\n\n")
             }
         }
-        emit_c_model.push_owned(inout em.out, String.fmt("}} stria_spawn_ctx_{};\n", si))
 
-        if is_direct and emit_c_model.lambda_has_drop_move(em, sr, usize.from(sp.direct_lambda_id)) {
-            emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static void stria_spawn_ctx_drop_{}(void* _p) {{\n    stria_spawn_ctx_{}* _c = (stria_spawn_ctx_{}*)_p;\n    stria_env_drop_{}(&_c->env);\n}}\n", si, si, si, sp.direct_lambda_id))
-        }
+        for si in 0usize..Vec.len(sr.scope_spawns) {
+            let sp = sr.scope_spawns[si]
+            let ttid = sp.task_type
+            if types.kind_of(sr.types, ttid) != types.TK_TASK { continue }
+            let ti = sr.types.tasks[usize.from(types.payload_of(sr.types, ttid))]
+            let ret_cty_s = emit_c_model.c_fn_return_type(sr.types, strings, ti.ret, ti.err_ty)
+            let has_result = String.as_str(ret_cty_s) != "void"
+            let is_direct = sp.direct_lambda_id != 0xFFFFFFFFu32
+            let has_ft = types.kind_of(sr.types, sp.fn_type) == types.TK_FN_TYPE
+            let ftp = if has_ft { usize.from(types.payload_of(sr.types, sp.fn_type)) } else { 0usize }
 
-        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static void stria_spawn_run_{}(stria_task_node_{}* _n) {{\n    stria_spawn_ctx_{}* _c = (stria_spawn_ctx_{}*)_n->ctx;\n    (void)_c;\n    ", si, ttid, si, si))
-        if has_result {
-            String.push_str(inout em.out, "_n->result = ")
-        }
-        if is_direct {
-            emit_c_model.push_owned(inout em.out, String.fmt("stria_lam_{}(&_c->env", sp.direct_lambda_id))
-        } else {
-            String.push_str(inout em.out, "_c->fn.call(_c->fn.env")
-        }
-        if has_ft {
-            for ci in 0usize..Vec.len(sr.types.fn_types[ftp].needs_caps) {
-                let cid = sr.types.fn_types[ftp].needs_caps[ci]
-                if emit_c_model.cap_has_handler(sr, cid) {
-                    emit_c_model.push_owned(inout em.out, String.fmt(", _c->cap_{}", cid))
+            emit_c_model.push_owned(inout em.out, String.fmt("typedef struct stria_spawn_ctx_{} {{\n", si))
+            if is_direct {
+                emit_c_model.push_owned(inout em.out, String.fmt("    stria_env_{} env;\n", sp.direct_lambda_id))
+            } else {
+                let fct = emit_c_model.c_type(sr.types, strings, sp.fn_type)
+                emit_c_model.push_owned(inout em.out, String.fmt("    {} fn;\n", String.as_str(fct)))
+            }
+            if has_ft {
+                for ci in 0usize..Vec.len(sr.types.fn_types[ftp].needs_caps) {
+                    let cid = sr.types.fn_types[ftp].needs_caps[ci]
+                    if emit_c_model.cap_has_handler(sr, cid) {
+                        let cpt = emit_c_model.cap_ptr_c_type(cid)
+                        emit_c_model.push_owned(inout em.out, String.fmt("    {} cap_{};\n", String.as_str(cpt), cid))
+                    }
                 }
             }
+            emit_c_model.push_owned(inout em.out, String.fmt("}} stria_spawn_ctx_{};\n", si))
+
+            if is_direct and emit_c_model.lambda_has_drop_move(em, sr, usize.from(sp.direct_lambda_id)) {
+                emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static void stria_spawn_ctx_drop_{}(void* _p) {{\n    stria_spawn_ctx_{}* _c = (stria_spawn_ctx_{}*)_p;\n    stria_env_drop_{}(&_c->env);\n}}\n", si, si, si, sp.direct_lambda_id))
+            }
+
+            emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static void stria_spawn_run_{}(stria_task_node_{}* _n) {{\n    stria_spawn_ctx_{}* _c = (stria_spawn_ctx_{}*)_n->ctx;\n    (void)_c;\n    ", si, ttid, si, si))
+            if has_result {
+                String.push_str(inout em.out, "_n->result = ")
+            }
+            if is_direct {
+                emit_c_model.push_owned(inout em.out, String.fmt("stria_lam_{}(&_c->env", sp.direct_lambda_id))
+            } else {
+                String.push_str(inout em.out, "_c->fn.call(_c->fn.env")
+            }
+            if has_ft {
+                for ci in 0usize..Vec.len(sr.types.fn_types[ftp].needs_caps) {
+                    let cid = sr.types.fn_types[ftp].needs_caps[ci]
+                    if emit_c_model.cap_has_handler(sr, cid) {
+                        emit_c_model.push_owned(inout em.out, String.fmt(", _c->cap_{}", cid))
+                    }
+                }
+            }
+            String.push_str(inout em.out, ");\n}\n\n")
         }
-        String.push_str(inout em.out, ");\n}\n\n")
     }
 
     for i in 0usize..Vec.len(sr.types.join_handle_types) {
@@ -1615,6 +1617,51 @@ pub fn emit_concurrency_helpers(inout em: emit_c_model.Emitter, in sr: sema.Sema
             }
         }
         String.push_str(inout em.out, ");\n}\n\n")
+    }
+
+    for te_i in 0usize..Vec.len(sr.table_eaches) {
+        if (!sr.table_eaches[te_i].is_par) or (sr.table_eaches[te_i].table_type == types.TY_ERROR) or (sr.table_eaches[te_i].fn_type == types.TY_ERROR) {
+            continue
+        }
+        let tbl_ty = sr.table_eaches[te_i].table_type
+        let fn_ty = sr.table_eaches[te_i].fn_type
+        let tp_idx = usize.from(types.payload_of(sr.types, tbl_ty))
+        let fp_idx = usize.from(types.payload_of(sr.types, fn_ty))
+        var any_mut_col = false
+        for ci in 0usize..Vec.len(sr.table_eaches[te_i].cols) {
+            if sr.table_eaches[te_i].cols[ci].is_inout {
+                any_mut_col = true
+                break
+            }
+        }
+        let fct = emit_c_model.c_type(sr.types, strings, fn_ty)
+        let tct = emit_c_model.c_type(sr.types, strings, tbl_ty)
+        emit_c_model.push_owned(inout em.out, String.fmt("typedef struct stria_pareach_chunk_{} {{\n    {} fn;\n    {}{}* tbl;\n", te_i, String.as_str(fct), if any_mut_col { "" } else { "const " }, String.as_str(tct)))
+        for capi in 0usize..Vec.len(sr.types.fn_types[fp_idx].needs_caps) {
+            let cid = sr.types.fn_types[fp_idx].needs_caps[capi]
+            if emit_c_model.cap_has_handler(sr, cid) {
+                let cpt = emit_c_model.cap_ptr_c_type(cid)
+                emit_c_model.push_owned(inout em.out, String.fmt("    {} cap_{};\n", String.as_str(cpt), cid))
+            }
+        }
+        emit_c_model.push_owned(inout em.out, String.fmt("}} stria_pareach_chunk_{};\nSTRIA_MAYBE_UNUSED static void stria_pareach_worker_{}(void* _arg, size_t _start, size_t _end) {{\n    const stria_pareach_chunk_{}* _ch = (const stria_pareach_chunk_{}*)_arg;\n    for (size_t _i = _start; _i < _end; ++_i) {{\n        if (!_ch->tbl->_alive || !_ch->tbl->_alive[_i]) continue;\n        _ch->fn.call(_ch->fn.env, _i", te_i, te_i, te_i, te_i))
+        for ci in 0usize..Vec.len(sr.table_eaches[te_i].cols) {
+            let col = sr.table_eaches[te_i].cols[ci]
+            let col_info = sr.types.tables[tp_idx].cols[usize.from(col.col_index)]
+            let col_nm = intern.get(strings, col_info.name)
+            if col.is_inout or types.is_interior_mut(sr.types, col_info.ty) {
+                emit_c_model.push_owned(inout em.out, String.fmt(", &_ch->tbl->c_{}[_i]", col_nm))
+            } else {
+                emit_c_model.push_owned(inout em.out, String.fmt(", _ch->tbl->c_{}[_i]", col_nm))
+            }
+        }
+        for capi in 0usize..Vec.len(sr.types.fn_types[fp_idx].needs_caps) {
+            let cid = sr.types.fn_types[fp_idx].needs_caps[capi]
+            if emit_c_model.cap_has_handler(sr, cid) {
+                emit_c_model.push_owned(inout em.out, String.fmt(", _ch->cap_{}", cid))
+            }
+        }
+        String.push_str(inout em.out, ");\n    }\n}\n\n")
     }
 }
 

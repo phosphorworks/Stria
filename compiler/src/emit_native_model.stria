@@ -359,6 +359,7 @@ pub struct RuntimeLabels {
     trap_concurrency: u32,
     alloc_hook_find: u32,
     alloc_hook_acquire: u32,
+    tls_slot: u32,
     thread_spawn: u32,
     thread_join: u32,
     thread_drop: u32,
@@ -436,6 +437,9 @@ pub struct NativeEmitter {
     cur_return_cleanup_floor: u32,
     lam_labels: Vec[u32],
     thread_thunk_labels: Vec[u32],
+    scope_spawn_thunk_labels: Vec[u32],
+    scope_spawn_env_drop_labels: Vec[u32],
+    task_res_drop_labels: Vec[u32],
     with_alloc_tramp_alloc: Vec[u32],
     with_alloc_tramp_realloc: Vec[u32],
     with_alloc_tramp_free: Vec[u32],
@@ -462,7 +466,13 @@ pub struct NativeEmitter {
     prev_captured_lids: Vec[u32],
     prev_len_alias_lids: Vec[u32],
     par_for_lbl: u32,
+    par_task_submit_lbl: u32,
+    par_task_wait_lbl: u32,
+    par_scope_finish_lbl: u32,
     used_par_runtime: bool,
+    used_task_runtime: bool,
+    need_mt_tls: bool,
+    has_with_alloc: bool,
     used_trap_requires: bool,
     used_trap_ensures: bool,
     used_trap_null_cfn: bool,
@@ -558,7 +568,7 @@ pub fn is_scalar_gp(in pool: types.TypePool, ty: u32) -> bool {
     if (k == types.TK_BOOL) or (k == types.TK_I8) or (k == types.TK_I16) or (k == types.TK_I32) or
         (k == types.TK_I64) or (k == types.TK_ISIZE) or (k == types.TK_U8) or (k == types.TK_U16) or
         (k == types.TK_U32) or (k == types.TK_U64) or (k == types.TK_USIZE) or (k == types.TK_CSTR) or
-        (k == types.TK_CPTR) or (k == types.TK_CFN) or (k == types.TK_SCOPE_HANDLE) {
+        (k == types.TK_CPTR) or (k == types.TK_CFN) or (k == types.TK_SCOPE_HANDLE) or (k == types.TK_TASK) {
         return true
     }
     if (k == types.TK_ENUM) and (!types.enum_has_payload(pool, u)) {
@@ -2635,6 +2645,7 @@ pub fn new_native_emitter_for_os(
         trap_concurrency: x86_64.new_label(inout cb),
         alloc_hook_find: x86_64.new_label(inout cb),
         alloc_hook_acquire: x86_64.new_label(inout cb),
+        tls_slot: x86_64.new_label(inout cb),
         thread_spawn: x86_64.new_label(inout cb),
         thread_join: x86_64.new_label(inout cb),
         thread_drop: x86_64.new_label(inout cb),
@@ -2672,6 +2683,21 @@ pub fn new_native_emitter_for_os(
     for _ in 0usize..tsp_count {
         Vec.push(inout thread_thunk_labels, x86_64.new_label(inout cb))
     }
+    let ssp_count = Vec.len(sr.scope_spawns)
+    var scope_spawn_thunk_labels = Vec.[u32].with_capacity(ssp_count)
+    var scope_spawn_env_drop_labels = Vec.[u32].with_capacity(ssp_count)
+    for _ in 0usize..ssp_count {
+        Vec.push(inout scope_spawn_thunk_labels, 0u32)
+        Vec.push(inout scope_spawn_env_drop_labels, 0u32)
+    }
+    let task_ty_count = Vec.len(sr.types.tasks)
+    var task_res_drop_labels = Vec.[u32].with_capacity(task_ty_count)
+    for _ in 0usize..task_ty_count {
+        Vec.push(inout task_res_drop_labels, 0u32)
+    }
+    let need_mt_tls = (target_os == TARGET_OS_LINUX) and
+        (sr.uses_threads or (tsp_count > 0usize) or (ssp_count > 0usize))
+    let has_with_alloc = Vec.len(sr.with_alloc_binds) > 0usize
     let wab_count = Vec.len(sr.with_alloc_binds)
     var with_alloc_tramp_alloc = Vec.[u32].with_capacity(wab_count)
     var with_alloc_tramp_realloc = Vec.[u32].with_capacity(wab_count)
@@ -2779,6 +2805,9 @@ pub fn new_native_emitter_for_os(
         cur_return_cleanup_floor: 0u32,
         lam_labels: move lam_labels,
         thread_thunk_labels: move thread_thunk_labels,
+        scope_spawn_thunk_labels: move scope_spawn_thunk_labels,
+        scope_spawn_env_drop_labels: move scope_spawn_env_drop_labels,
+        task_res_drop_labels: move task_res_drop_labels,
         with_alloc_tramp_alloc: move with_alloc_tramp_alloc,
         with_alloc_tramp_realloc: move with_alloc_tramp_realloc,
         with_alloc_tramp_free: move with_alloc_tramp_free,
@@ -2805,7 +2834,13 @@ pub fn new_native_emitter_for_os(
         prev_captured_lids: Vec.[u32].with_capacity(8usize),
         prev_len_alias_lids: Vec.[u32].with_capacity(8usize),
         par_for_lbl: 0u32,
+        par_task_submit_lbl: 0u32,
+        par_task_wait_lbl: 0u32,
+        par_scope_finish_lbl: 0u32,
         used_par_runtime: false,
+        used_task_runtime: false,
+        need_mt_tls: need_mt_tls,
+        has_with_alloc: has_with_alloc,
         used_trap_requires: false,
         used_trap_ensures: false,
         used_trap_null_cfn: false,

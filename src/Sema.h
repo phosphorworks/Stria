@@ -477,6 +477,7 @@ struct LambdaInfo
     TypeId errorType = kErrorType;
     std::vector<LambdaCapture> captures;
     std::vector<CapId> capturedCaps;
+    bool inTest = false;
 };
 
 struct TestDeclInfo
@@ -897,6 +898,8 @@ struct SemaResult
     std::unordered_set<NodeId> tailCallNodes; // Verified self-tail-call CallExpr nodes inside @tailcall functions.
     bool usesAtomics = false;
     bool usesConcurrency = false;
+    bool usesTasksPool = false;
+    bool testsUseTasksPool = false;
     bool usesSyscall = false;
 
     std::unordered_map<SymId, uint32_t> fnByName;
