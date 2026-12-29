@@ -1,0 +1,1761 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sync/spsc
+
+// Wait-free, lock-free single-producer single-consumer ring buffer for real-time messaging.
+
+import std/mem as mem
+
+@flat
+struct CachePad {
+    bytes: [u8; 64],
+}
+
+// Rounds min_capacity up to a power of two of at least 1.
+fn next_pow2_cap(min_capacity: usize) -> usize {
+    if min_capacity <= 1usize {
+        return 1usize
+    }
+    let max_pow2_cap: usize = (usize.MAX >> 1usize) + 1usize
+    assert(min_capacity <= max_pow2_cap)
+    usize.next_power_of_two(min_capacity)
+}
+
+// Stores one 64-bit word into slots at idx using relaxed ordering.
+@no_drop_alloc
+pub fn store_word(in slots: Vec[Atomic[u64]], idx: usize, word: u64) {
+    Atomic.store(slots[idx], word, .relaxed)
+}
+
+// Loads one 64-bit word from slots at idx using relaxed ordering.
+@no_drop_alloc
+pub fn load_word(in slots: Vec[Atomic[u64]], idx: usize) -> u64 {
+    Atomic.load(slots[idx], .relaxed)
+}
+
+// Static slot codec for Plain Send elements stored in wait-free SPSC rings.
+pub trait SpscElem {
+    // Returns the number of 64-bit atomic words required for one element (must be at least 1).
+    @no_drop_alloc
+    fn slot_words() -> usize
+    // Writes val into slots starting at base using relaxed atomic stores.
+    @no_drop_alloc
+    fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize)
+    // Reads one element from slots starting at base using relaxed atomic loads.
+    @no_drop_alloc
+    fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self
+}
+
+impl SpscElem for bool {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        1usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        Atomic.store(slots[base], if val { 1u64 } else { 0u64 }, .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        Atomic.load(slots[base], .relaxed) != 0u64
+    }
+}
+
+impl SpscElem for u8 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        1usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        Atomic.store(slots[base], u64.from(val), .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        u8.trunc(Atomic.load(slots[base], .relaxed))
+    }
+}
+
+impl SpscElem for i8 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        1usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        Atomic.store(slots[base], u64.from(bitcast.[u8](val)), .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        bitcast.[i8](u8.trunc(Atomic.load(slots[base], .relaxed)))
+    }
+}
+
+impl SpscElem for u16 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        1usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        Atomic.store(slots[base], u64.from(val), .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        u16.trunc(Atomic.load(slots[base], .relaxed))
+    }
+}
+
+impl SpscElem for i16 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        1usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        Atomic.store(slots[base], u64.from(bitcast.[u16](val)), .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        bitcast.[i16](u16.trunc(Atomic.load(slots[base], .relaxed)))
+    }
+}
+
+impl SpscElem for u32 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        1usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        Atomic.store(slots[base], u64.from(val), .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        u32.trunc(Atomic.load(slots[base], .relaxed))
+    }
+}
+
+impl SpscElem for i32 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        1usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        Atomic.store(slots[base], u64.from(bitcast.[u32](val)), .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        bitcast.[i32](u32.trunc(Atomic.load(slots[base], .relaxed)))
+    }
+}
+
+impl SpscElem for u64 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        1usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        Atomic.store(slots[base], val, .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        Atomic.load(slots[base], .relaxed)
+    }
+}
+
+impl SpscElem for i64 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        1usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        Atomic.store(slots[base], bitcast.[u64](val), .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        bitcast.[i64](Atomic.load(slots[base], .relaxed))
+    }
+}
+
+impl SpscElem for usize {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        1usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        Atomic.store(slots[base], u64.from(val), .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        usize.trunc(Atomic.load(slots[base], .relaxed))
+    }
+}
+
+impl SpscElem for isize {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        1usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        Atomic.store(slots[base], bitcast.[u64](i64.from(val)), .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        isize.trunc(bitcast.[i64](Atomic.load(slots[base], .relaxed)))
+    }
+}
+
+impl SpscElem for u128 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        2usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        let lo = u64.trunc(val)
+        let hi = u64.trunc(val >> 64u128)
+        Atomic.store(slots[base], lo, .relaxed)
+        Atomic.store(slots[base + 1usize], hi, .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        let lo = Atomic.load(slots[base], .relaxed)
+        let hi = Atomic.load(slots[base + 1usize], .relaxed)
+        (u128.from(hi) << 64u128) | u128.from(lo)
+    }
+}
+
+impl SpscElem for i128 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        2usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        let raw = bitcast.[u128](val)
+        let lo = u64.trunc(raw)
+        let hi = u64.trunc(raw >> 64u128)
+        Atomic.store(slots[base], lo, .relaxed)
+        Atomic.store(slots[base + 1usize], hi, .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        let lo = Atomic.load(slots[base], .relaxed)
+        let hi = Atomic.load(slots[base + 1usize], .relaxed)
+        bitcast.[i128]((u128.from(hi) << 64u128) | u128.from(lo))
+    }
+}
+
+impl SpscElem for f32 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        1usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        Atomic.store(slots[base], u64.from(bitcast.[u32](val)), .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        bitcast.[f32](u32.trunc(Atomic.load(slots[base], .relaxed)))
+    }
+}
+
+impl SpscElem for f64 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        1usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        Atomic.store(slots[base], bitcast.[u64](val), .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        bitcast.[f64](Atomic.load(slots[base], .relaxed))
+    }
+}
+
+impl SpscElem for f32x2 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        1usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        Atomic.store(slots[base], bitcast.[u64](val), .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        bitcast.[f32x2](Atomic.load(slots[base], .relaxed))
+    }
+}
+
+impl SpscElem for f32x4 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        2usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        let words = bitcast.[[u64; 2]](val)
+        Atomic.store(slots[base], words[0usize], .relaxed)
+        Atomic.store(slots[base + 1usize], words[1usize], .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        let w0 = Atomic.load(slots[base], .relaxed)
+        let w1 = Atomic.load(slots[base + 1usize], .relaxed)
+        bitcast.[f32x4]([w0, w1])
+    }
+}
+
+impl SpscElem for f64x2 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        2usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        let words = bitcast.[[u64; 2]](val)
+        Atomic.store(slots[base], words[0usize], .relaxed)
+        Atomic.store(slots[base + 1usize], words[1usize], .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        let w0 = Atomic.load(slots[base], .relaxed)
+        let w1 = Atomic.load(slots[base + 1usize], .relaxed)
+        bitcast.[f64x2]([w0, w1])
+    }
+}
+
+impl SpscElem for i32x4 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        2usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        let words = bitcast.[[u64; 2]](val)
+        Atomic.store(slots[base], words[0usize], .relaxed)
+        Atomic.store(slots[base + 1usize], words[1usize], .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        let w0 = Atomic.load(slots[base], .relaxed)
+        let w1 = Atomic.load(slots[base + 1usize], .relaxed)
+        bitcast.[i32x4]([w0, w1])
+    }
+}
+
+impl SpscElem for u32x4 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        2usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        let words = bitcast.[[u64; 2]](val)
+        Atomic.store(slots[base], words[0usize], .relaxed)
+        Atomic.store(slots[base + 1usize], words[1usize], .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        let w0 = Atomic.load(slots[base], .relaxed)
+        let w1 = Atomic.load(slots[base + 1usize], .relaxed)
+        bitcast.[u32x4]([w0, w1])
+    }
+}
+
+impl SpscElem for u8x16 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        2usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        let words = bitcast.[[u64; 2]](val)
+        Atomic.store(slots[base], words[0usize], .relaxed)
+        Atomic.store(slots[base + 1usize], words[1usize], .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        let w0 = Atomic.load(slots[base], .relaxed)
+        let w1 = Atomic.load(slots[base + 1usize], .relaxed)
+        bitcast.[u8x16]([w0, w1])
+    }
+}
+
+impl SpscElem for i8x16 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        2usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        let words = bitcast.[[u64; 2]](val)
+        Atomic.store(slots[base], words[0usize], .relaxed)
+        Atomic.store(slots[base + 1usize], words[1usize], .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        let w0 = Atomic.load(slots[base], .relaxed)
+        let w1 = Atomic.load(slots[base + 1usize], .relaxed)
+        bitcast.[i8x16]([w0, w1])
+    }
+}
+
+impl SpscElem for u16x8 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        2usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        let words = bitcast.[[u64; 2]](val)
+        Atomic.store(slots[base], words[0usize], .relaxed)
+        Atomic.store(slots[base + 1usize], words[1usize], .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        let w0 = Atomic.load(slots[base], .relaxed)
+        let w1 = Atomic.load(slots[base + 1usize], .relaxed)
+        bitcast.[u16x8]([w0, w1])
+    }
+}
+
+impl SpscElem for i16x8 {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        2usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        let words = bitcast.[[u64; 2]](val)
+        Atomic.store(slots[base], words[0usize], .relaxed)
+        Atomic.store(slots[base + 1usize], words[1usize], .relaxed)
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        let w0 = Atomic.load(slots[base], .relaxed)
+        let w1 = Atomic.load(slots[base + 1usize], .relaxed)
+        bitcast.[i16x8]([w0, w1])
+    }
+}
+
+// Shared ring state with 64-byte padding separating producer, consumer, and close atomics.
+struct SpscInner {
+    _pad0: CachePad,
+    tail: Atomic[usize],
+    _pad1: CachePad,
+    head: Atomic[usize],
+    _pad2: CachePad,
+    closed: Atomic[bool],
+    _pad3: CachePad,
+    slots: Vec[Atomic[u64]],
+}
+
+// Allocates shared ring storage initialized at initial_cursor for ring_cap slots of stride words.
+fn alloc_inner(ring_cap: usize, stride: usize, initial_cursor: usize) -> ArcBox[SpscInner] needs Alloc {
+    assert(stride > 0usize)
+    assert(ring_cap <= (usize.MAX / stride))
+    let total_words = ring_cap * stride
+    var slots = Vec.[Atomic[u64]].with_capacity(total_words)
+    for _ in 0usize..total_words {
+        Vec.push(inout slots, Atomic.[u64].new(0u64))
+    }
+    ArcBox.[SpscInner].new(SpscInner.{
+        _pad0: CachePad.{ ..zeroed },
+        tail: Atomic.[usize].new(initial_cursor),
+        _pad1: CachePad.{ ..zeroed },
+        head: Atomic.[usize].new(initial_cursor),
+        _pad2: CachePad.{ ..zeroed },
+        closed: Atomic.[bool].new(false),
+        _pad3: CachePad.{ ..zeroed },
+        slots: move slots,
+    })
+}
+
+// Unique wait-free producer handle for an SPSC ring buffer.
+pub struct SpscProducer[T: Send + Plain] {
+    inner: ArcBox[SpscInner],
+    cached_head: usize,
+    capacity: usize,
+    mask: usize,
+    words_per_slot: usize,
+    _marker: Option[T],
+}
+
+// Unique wait-free consumer handle for an SPSC ring buffer.
+pub struct SpscConsumer[T: Send + Plain] {
+    inner: ArcBox[SpscInner],
+    cached_tail: usize,
+    capacity: usize,
+    mask: usize,
+    words_per_slot: usize,
+    _marker: Option[T],
+}
+
+// Single-owner SPSC ring buffer that operates directly or splits into producer and consumer handles.
+pub struct SpscRing[T: Send + Plain] {
+    inner: ArcBox[SpscInner],
+    capacity: usize,
+    mask: usize,
+    words_per_slot: usize,
+    _marker: Option[T],
+}
+
+fn channel_with_cursor[T: Send + Plain + SpscElem](
+    min_capacity: usize,
+    initial_cursor: usize,
+) -> (SpscProducer[T], SpscConsumer[T]) needs Alloc {
+    let ring_cap = next_pow2_cap(min_capacity)
+    let stride = T.slot_words()
+    let inn = alloc_inner(ring_cap, stride, initial_cursor)
+    let prod = SpscProducer.[T].{
+        inner: ArcBox.clone(in inn),
+        cached_head: initial_cursor,
+        capacity: ring_cap,
+        mask: ring_cap - 1usize,
+        words_per_slot: stride,
+        _marker: Option.[T].None,
+    }
+    let cons = SpscConsumer.[T].{
+        inner: move inn,
+        cached_tail: initial_cursor,
+        capacity: ring_cap,
+        mask: ring_cap - 1usize,
+        words_per_slot: stride,
+        _marker: Option.[T].None,
+    }
+    (move prod, move cons)
+}
+
+// Creates a split wait-free SPSC channel with power-of-two capacity at least min_capacity.
+pub fn channel[T: Send + Plain + SpscElem](min_capacity: usize) -> (SpscProducer[T], SpscConsumer[T]) needs Alloc {
+    channel_with_cursor.[T](min_capacity, 0usize)
+}
+
+impl[T: Send + Plain + SpscElem] SpscProducer[T] {
+    // Pushes val without blocking or allocating, returning false when full.
+    @no_drop_alloc
+    pub fn try_push(inout p: Self, val: T) -> bool {
+        var nh = p.cached_head
+        let ring_cap = p.capacity
+        let mask = p.mask
+        let stride = p.words_per_slot
+        let pushed = ArcBox.with_ref(in p.inner, |in st| -> bool {
+            let tail = Atomic.load(st.tail, .relaxed)
+            var avail = ring_cap - (tail -% nh)
+            if avail == 0usize {
+                nh = Atomic.load(st.head, .acquire)
+                avail = ring_cap - (tail -% nh)
+                if avail == 0usize {
+                    return false
+                }
+            }
+            let base = (tail & mask) * stride
+            T.write_slot(val, in st.slots, base)
+            Atomic.store(st.tail, tail +% 1usize, .release)
+            true
+        })
+        p.cached_head = nh
+        pushed
+    }
+
+    // Pushes up to Slice.len(src) elements in at most two contiguous segments and returns the count pushed.
+    @no_drop_alloc
+    pub fn push_slice(inout p: Self, src: view [T]) -> usize {
+        let want = Slice.len(src)
+        if want == 0usize {
+            return 0usize
+        }
+        var nh = p.cached_head
+        let ring_cap = p.capacity
+        let mask = p.mask
+        let stride = p.words_per_slot
+        let pushed = ArcBox.with_ref(in p.inner, |in st| -> usize {
+            let tail = Atomic.load(st.tail, .relaxed)
+            var avail = ring_cap - (tail -% nh)
+            if avail < want {
+                nh = Atomic.load(st.head, .acquire)
+                avail = ring_cap - (tail -% nh)
+            }
+            let count = if want < avail { want } else { avail }
+            if count == 0usize {
+                return 0usize
+            }
+            let start = tail & mask
+            let to_end = ring_cap - start
+            let first = if count < to_end { count } else { to_end }
+            var slot_base = start * stride
+            for i in 0usize..first {
+                T.write_slot(src[i], in st.slots, slot_base)
+                slot_base = slot_base + stride
+            }
+            let second = count - first
+            if second > 0usize {
+                var wrap_base: usize = 0usize
+                for i in 0usize..second {
+                    T.write_slot(src[first + i], in st.slots, wrap_base)
+                    wrap_base = wrap_base + stride
+                }
+            }
+            Atomic.store(st.tail, tail +% count, .release)
+            count
+        })
+        p.cached_head = nh
+        pushed
+    }
+
+    // Returns the power-of-two slot capacity of the ring.
+    @no_drop_alloc
+    pub fn capacity(in p: Self) -> usize {
+        p.capacity
+    }
+
+    // Returns the current number of queued elements visible to the producer.
+    @no_drop_alloc
+    pub fn len(in p: Self) -> usize {
+        ArcBox.with_ref(in p.inner, |in st| -> usize {
+            let tail = Atomic.load(st.tail, .relaxed)
+            let head = Atomic.load(st.head, .acquire)
+            tail -% head
+        })
+    }
+
+    // Returns the number of free slots available to the producer.
+    @no_drop_alloc
+    pub fn free_space(in p: Self) -> usize {
+        p.capacity - Self.len(in p)
+    }
+
+    // Reports whether the ring currently holds zero elements.
+    @no_drop_alloc
+    pub fn is_empty(in p: Self) -> bool {
+        Self.len(in p) == 0usize
+    }
+
+    // Reports whether the ring currently holds capacity elements.
+    @no_drop_alloc
+    pub fn is_full(in p: Self) -> bool {
+        Self.len(in p) == p.capacity
+    }
+
+    // Reports whether the paired consumer handle closed or dropped.
+    @no_drop_alloc
+    pub fn is_abandoned(in p: Self) -> bool {
+        if ArcBox.strong_count(in p.inner) < 2usize {
+            return true
+        }
+        ArcBox.with_ref(in p.inner, |in st| -> bool {
+            Atomic.load(st.closed, .acquire)
+        })
+    }
+
+    // Marks the ring closed and releases the producer handle immediately.
+    pub fn close(move p: Self) {
+        ArcBox.with_ref(in p.inner, |in st| {
+            Atomic.store(st.closed, true, .release)
+        })
+        let _ = move p
+    }
+}
+
+impl[T: Send + Plain + SpscElem] SpscConsumer[T] {
+    // Pops the oldest element without blocking or allocating, returning None when empty.
+    @no_drop_alloc
+    pub fn try_pop(inout c: Self) -> Option[T] {
+        var nt = c.cached_tail
+        let mask = c.mask
+        let stride = c.words_per_slot
+        let out = ArcBox.with_ref(in c.inner, |in st| -> Option[T] {
+            let head = Atomic.load(st.head, .relaxed)
+            var avail = nt -% head
+            if avail == 0usize {
+                nt = Atomic.load(st.tail, .acquire)
+                avail = nt -% head
+                if avail == 0usize {
+                    return Option.[T].None
+                }
+            }
+            let base = (head & mask) * stride
+            let val = T.read_slot(in st.slots, base)
+            Atomic.store(st.head, head +% 1usize, .release)
+            Option.[T].Some(val)
+        })
+        c.cached_tail = nt
+        out
+    }
+
+    // Pops up to Slice.len(dst) elements in at most two contiguous segments and returns the count popped.
+    @no_drop_alloc
+    pub fn pop_slice(inout c: Self, inout dst: view mut [T]) -> usize {
+        let want = Slice.len(dst)
+        if want == 0usize {
+            return 0usize
+        }
+        var nt = c.cached_tail
+        let ring_cap = c.capacity
+        let mask = c.mask
+        let stride = c.words_per_slot
+        let popped = ArcBox.with_ref(in c.inner, |in st| -> usize {
+            let head = Atomic.load(st.head, .relaxed)
+            var avail = nt -% head
+            if avail < want {
+                nt = Atomic.load(st.tail, .acquire)
+                avail = nt -% head
+            }
+            let count = if want < avail { want } else { avail }
+            if count == 0usize {
+                return 0usize
+            }
+            let start = head & mask
+            let to_end = ring_cap - start
+            let first = if count < to_end { count } else { to_end }
+            var slot_base = start * stride
+            for i in 0usize..first {
+                dst[i] = T.read_slot(in st.slots, slot_base)
+                slot_base = slot_base + stride
+            }
+            let second = count - first
+            if second > 0usize {
+                var wrap_base: usize = 0usize
+                for i in 0usize..second {
+                    dst[first + i] = T.read_slot(in st.slots, wrap_base)
+                    wrap_base = wrap_base + stride
+                }
+            }
+            Atomic.store(st.head, head +% count, .release)
+            count
+        })
+        c.cached_tail = nt
+        popped
+    }
+
+    // Reads the oldest queued element without advancing the read cursor, returning None when empty.
+    @no_drop_alloc
+    pub fn peek(in c: Self) -> Option[T] {
+        let cached = c.cached_tail
+        let mask = c.mask
+        let stride = c.words_per_slot
+        ArcBox.with_ref(in c.inner, |in st| -> Option[T] {
+            let head = Atomic.load(st.head, .relaxed)
+            var avail = cached -% head
+            if avail == 0usize {
+                let tail = Atomic.load(st.tail, .acquire)
+                avail = tail -% head
+                if avail == 0usize {
+                    return Option.[T].None
+                }
+            }
+            let base = (head & mask) * stride
+            Option.[T].Some(T.read_slot(in st.slots, base))
+        })
+    }
+
+    // Advances the read cursor by up to max_count queued elements and returns the count discarded.
+    @no_drop_alloc
+    pub fn discard(inout c: Self, max_count: usize) -> usize {
+        if max_count == 0usize {
+            return 0usize
+        }
+        var nt = c.cached_tail
+        let dropped = ArcBox.with_ref(in c.inner, |in st| -> usize {
+            let head = Atomic.load(st.head, .relaxed)
+            var avail = nt -% head
+            if avail < max_count {
+                nt = Atomic.load(st.tail, .acquire)
+                avail = nt -% head
+            }
+            let count = if max_count < avail { max_count } else { avail }
+            if count == 0usize {
+                return 0usize
+            }
+            Atomic.store(st.head, head +% count, .release)
+            count
+        })
+        c.cached_tail = nt
+        dropped
+    }
+
+    // Returns the power-of-two slot capacity of the ring.
+    @no_drop_alloc
+    pub fn capacity(in c: Self) -> usize {
+        c.capacity
+    }
+
+    // Returns the current number of queued elements visible to the consumer.
+    @no_drop_alloc
+    pub fn len(in c: Self) -> usize {
+        ArcBox.with_ref(in c.inner, |in st| -> usize {
+            let head = Atomic.load(st.head, .relaxed)
+            let tail = Atomic.load(st.tail, .acquire)
+            tail -% head
+        })
+    }
+
+    // Returns the number of free slots visible to the consumer.
+    @no_drop_alloc
+    pub fn free_space(in c: Self) -> usize {
+        c.capacity - Self.len(in c)
+    }
+
+    // Reports whether the ring currently holds zero elements.
+    @no_drop_alloc
+    pub fn is_empty(in c: Self) -> bool {
+        Self.len(in c) == 0usize
+    }
+
+    // Reports whether the ring currently holds capacity elements.
+    @no_drop_alloc
+    pub fn is_full(in c: Self) -> bool {
+        Self.len(in c) == c.capacity
+    }
+
+    // Reports whether the paired producer handle closed or dropped.
+    @no_drop_alloc
+    pub fn is_abandoned(in c: Self) -> bool {
+        if ArcBox.strong_count(in c.inner) < 2usize {
+            return true
+        }
+        ArcBox.with_ref(in c.inner, |in st| -> bool {
+            Atomic.load(st.closed, .acquire)
+        })
+    }
+
+    // Marks the ring closed and releases the consumer handle immediately.
+    pub fn close(move c: Self) {
+        ArcBox.with_ref(in c.inner, |in st| {
+            Atomic.store(st.closed, true, .release)
+        })
+        let _ = move c
+    }
+}
+
+impl[T: Send + Plain + SpscElem] SpscRing[T] {
+    // Creates a split wait-free SPSC producer and consumer pair with power-of-two capacity at least min_capacity.
+    pub fn channel(min_capacity: usize) -> (SpscProducer[T], SpscConsumer[T]) needs Alloc {
+        channel_with_cursor.[T](min_capacity, 0usize)
+    }
+
+    // Creates a single-owner SPSC ring with power-of-two capacity at least min_capacity.
+    pub fn with_capacity(min_capacity: usize) -> Self needs Alloc {
+        let ring_cap = next_pow2_cap(min_capacity)
+        let stride = T.slot_words()
+        let inn = alloc_inner(ring_cap, stride, 0usize)
+        Self.{
+            inner: move inn,
+            capacity: ring_cap,
+            mask: ring_cap - 1usize,
+            words_per_slot: stride,
+            _marker: Option.[T].None,
+        }
+    }
+
+    // Consumes r and splits it into paired producer and consumer handles without allocating.
+    @no_drop_alloc
+    pub fn split(move r: Self) -> (SpscProducer[T], SpscConsumer[T]) {
+        let Self { inner, capacity, mask, words_per_slot, _marker: _ } = move r
+        let cur_head = ArcBox.with_ref(in inner, |in st| -> usize {
+            Atomic.load(st.head, .relaxed)
+        })
+        let cur_tail = ArcBox.with_ref(in inner, |in st| -> usize {
+            Atomic.load(st.tail, .relaxed)
+        })
+        let prod = SpscProducer.[T].{
+            inner: ArcBox.clone(in inner),
+            cached_head: cur_head,
+            capacity: capacity,
+            mask: mask,
+            words_per_slot: words_per_slot,
+            _marker: Option.[T].None,
+        }
+        let cons = SpscConsumer.[T].{
+            inner: move inner,
+            cached_tail: cur_tail,
+            capacity: capacity,
+            mask: mask,
+            words_per_slot: words_per_slot,
+            _marker: Option.[T].None,
+        }
+        (move prod, move cons)
+    }
+
+    // Pushes val into r without allocating, returning false when full.
+    @no_drop_alloc
+    pub fn try_push(inout r: Self, val: T) -> bool {
+        let ring_cap = r.capacity
+        let mask = r.mask
+        let stride = r.words_per_slot
+        ArcBox.with_ref(in r.inner, |in st| -> bool {
+            let tail = Atomic.load(st.tail, .relaxed)
+            let head = Atomic.load(st.head, .relaxed)
+            if (tail -% head) >= ring_cap {
+                return false
+            }
+            let base = (tail & mask) * stride
+            T.write_slot(val, in st.slots, base)
+            Atomic.store(st.tail, tail +% 1usize, .release)
+            true
+        })
+    }
+
+    // Pops the oldest element from r without allocating, returning None when empty.
+    @no_drop_alloc
+    pub fn try_pop(inout r: Self) -> Option[T] {
+        let mask = r.mask
+        let stride = r.words_per_slot
+        ArcBox.with_ref(in r.inner, |in st| -> Option[T] {
+            let head = Atomic.load(st.head, .relaxed)
+            let tail = Atomic.load(st.tail, .relaxed)
+            if head == tail {
+                return Option.[T].None
+            }
+            let base = (head & mask) * stride
+            let val = T.read_slot(in st.slots, base)
+            Atomic.store(st.head, head +% 1usize, .release)
+            Option.[T].Some(val)
+        })
+    }
+
+    // Pushes up to Slice.len(src) elements into r and returns the count pushed.
+    @no_drop_alloc
+    pub fn push_slice(inout r: Self, src: view [T]) -> usize {
+        let want = Slice.len(src)
+        if want == 0usize {
+            return 0usize
+        }
+        let ring_cap = r.capacity
+        let mask = r.mask
+        let stride = r.words_per_slot
+        ArcBox.with_ref(in r.inner, |in st| -> usize {
+            let tail = Atomic.load(st.tail, .relaxed)
+            let head = Atomic.load(st.head, .relaxed)
+            let avail = ring_cap - (tail -% head)
+            let count = if want < avail { want } else { avail }
+            if count == 0usize {
+                return 0usize
+            }
+            let start = tail & mask
+            let to_end = ring_cap - start
+            let first = if count < to_end { count } else { to_end }
+            var slot_base = start * stride
+            for i in 0usize..first {
+                T.write_slot(src[i], in st.slots, slot_base)
+                slot_base = slot_base + stride
+            }
+            let second = count - first
+            if second > 0usize {
+                var wrap_base: usize = 0usize
+                for i in 0usize..second {
+                    T.write_slot(src[first + i], in st.slots, wrap_base)
+                    wrap_base = wrap_base + stride
+                }
+            }
+            Atomic.store(st.tail, tail +% count, .release)
+            count
+        })
+    }
+
+    // Pops up to Slice.len(dst) elements from r and returns the count popped.
+    @no_drop_alloc
+    pub fn pop_slice(inout r: Self, inout dst: view mut [T]) -> usize {
+        let want = Slice.len(dst)
+        if want == 0usize {
+            return 0usize
+        }
+        let ring_cap = r.capacity
+        let mask = r.mask
+        let stride = r.words_per_slot
+        ArcBox.with_ref(in r.inner, |in st| -> usize {
+            let head = Atomic.load(st.head, .relaxed)
+            let tail = Atomic.load(st.tail, .relaxed)
+            let avail = tail -% head
+            let count = if want < avail { want } else { avail }
+            if count == 0usize {
+                return 0usize
+            }
+            let start = head & mask
+            let to_end = ring_cap - start
+            let first = if count < to_end { count } else { to_end }
+            var slot_base = start * stride
+            for i in 0usize..first {
+                dst[i] = T.read_slot(in st.slots, slot_base)
+                slot_base = slot_base + stride
+            }
+            let second = count - first
+            if second > 0usize {
+                var wrap_base: usize = 0usize
+                for i in 0usize..second {
+                    dst[first + i] = T.read_slot(in st.slots, wrap_base)
+                    wrap_base = wrap_base + stride
+                }
+            }
+            Atomic.store(st.head, head +% count, .release)
+            count
+        })
+    }
+
+    // Reads the oldest element in r without removing it, returning None when empty.
+    @no_drop_alloc
+    pub fn peek(in r: Self) -> Option[T] {
+        let mask = r.mask
+        let stride = r.words_per_slot
+        ArcBox.with_ref(in r.inner, |in st| -> Option[T] {
+            let head = Atomic.load(st.head, .relaxed)
+            let tail = Atomic.load(st.tail, .relaxed)
+            if head == tail {
+                return Option.[T].None
+            }
+            let base = (head & mask) * stride
+            Option.[T].Some(T.read_slot(in st.slots, base))
+        })
+    }
+
+    // Discards up to max_count queued elements from r and returns the count discarded.
+    @no_drop_alloc
+    pub fn discard(inout r: Self, max_count: usize) -> usize {
+        if max_count == 0usize {
+            return 0usize
+        }
+        ArcBox.with_ref(in r.inner, |in st| -> usize {
+            let head = Atomic.load(st.head, .relaxed)
+            let tail = Atomic.load(st.tail, .relaxed)
+            let avail = tail -% head
+            let count = if max_count < avail { max_count } else { avail }
+            if count == 0usize {
+                return 0usize
+            }
+            Atomic.store(st.head, head +% count, .release)
+            count
+        })
+    }
+
+    // Removes all queued elements from r without reallocating storage.
+    @no_drop_alloc
+    pub fn clear(inout r: Self) {
+        ArcBox.with_ref(in r.inner, |in st| {
+            let tail = Atomic.load(st.tail, .relaxed)
+            Atomic.store(st.head, tail, .release)
+        })
+    }
+
+    // Returns the power-of-two slot capacity of r.
+    @no_drop_alloc
+    pub fn capacity(in r: Self) -> usize {
+        r.capacity
+    }
+
+    // Returns the number of elements currently queued in r.
+    @no_drop_alloc
+    pub fn len(in r: Self) -> usize {
+        ArcBox.with_ref(in r.inner, |in st| -> usize {
+            let tail = Atomic.load(st.tail, .relaxed)
+            let head = Atomic.load(st.head, .relaxed)
+            tail -% head
+        })
+    }
+
+    // Returns the number of free slots currently available in r.
+    @no_drop_alloc
+    pub fn free_space(in r: Self) -> usize {
+        r.capacity - Self.len(in r)
+    }
+
+    // Reports whether r holds zero elements.
+    @no_drop_alloc
+    pub fn is_empty(in r: Self) -> bool {
+        Self.len(in r) == 0usize
+    }
+
+    // Reports whether r holds capacity elements.
+    @no_drop_alloc
+    pub fn is_full(in r: Self) -> bool {
+        Self.len(in r) == r.capacity
+    }
+}
+
+@flat @zero_pad
+struct TestStereoFrame {
+    left: f32,
+    right: f32,
+}
+
+impl SpscElem for TestStereoFrame {
+    @no_drop_alloc
+    pub fn slot_words() -> usize {
+        1usize
+    }
+
+    @no_drop_alloc
+    pub fn write_slot(val: Self, in slots: Vec[Atomic[u64]], base: usize) {
+        store_word(in slots, base, bitcast.[u64](val))
+    }
+
+    @no_drop_alloc
+    pub fn read_slot(in slots: Vec[Atomic[u64]], base: usize) -> Self {
+        bitcast.[TestStereoFrame](load_word(in slots, base))
+    }
+}
+
+@no_drop_alloc
+fn rt_audio_roundtrip(
+    inout p: SpscProducer[f32],
+    inout c: SpscConsumer[f32],
+    src: view [f32],
+    inout dst: view mut [f32],
+) -> usize {
+    assert(SpscProducer.capacity(in p) == 8usize)
+    assert(SpscConsumer.capacity(in c) == 8usize)
+    assert(SpscProducer.is_empty(in p))
+    assert(!SpscProducer.is_full(in p))
+    assert(!SpscProducer.is_abandoned(in p))
+    assert(!SpscConsumer.is_abandoned(in c))
+    assert(SpscProducer.free_space(in p) == 8usize)
+    assert(SpscProducer.try_push(inout p, -1.5f32))
+    match SpscConsumer.peek(in c) {
+        .Some(v) => assert(v == -1.5f32),
+        .None => assert(false),
+    }
+    assert(SpscConsumer.len(in c) == 1usize)
+    assert(SpscConsumer.discard(inout c, 1usize) == 1usize)
+    assert(SpscConsumer.is_empty(in c))
+    let written = SpscProducer.push_slice(inout p, src)
+    assert(written == Slice.len(src))
+    let popped = SpscConsumer.pop_slice(inout c, inout dst)
+    assert(popped == written)
+    popped
+}
+
+fn verify_spsc_lifecycle_zero_leaks() needs Alloc {
+    // Verify capacity rounding for 0, 1, 2, 3, and 5.
+    let (p0_raw, c0_raw) = channel.[u32](0usize)
+    var p0 = move p0_raw
+    var c0 = move c0_raw
+    assert(SpscProducer.capacity(in p0) == 1usize)
+    assert(SpscConsumer.capacity(in c0) == 1usize)
+    assert(SpscConsumer.free_space(in c0) == 1usize)
+    assert(!SpscConsumer.is_full(in c0))
+    assert(SpscProducer.try_push(inout p0, 11u32))
+    assert(SpscProducer.is_full(in p0))
+    assert(SpscConsumer.is_full(in c0))
+    assert(SpscConsumer.free_space(in c0) == 0usize)
+    assert(!SpscProducer.try_push(inout p0, 22u32))
+    match SpscConsumer.try_pop(inout c0) {
+        .Some(v) => assert(v == 11u32),
+        .None => assert(false),
+    }
+    assert(SpscConsumer.is_empty(in c0))
+    assert(SpscConsumer.free_space(in c0) == 1usize)
+    match SpscConsumer.try_pop(inout c0) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    let (pc1_raw, cc1_raw) = channel.[u32](1usize)
+    var pc1 = move pc1_raw
+    var cc1 = move cc1_raw
+    assert(SpscProducer.capacity(in pc1) == 1usize)
+    assert(SpscProducer.try_push(inout pc1, 7u32))
+    assert(SpscConsumer.is_full(in cc1))
+    match SpscConsumer.try_pop(inout cc1) {
+        .Some(v) => assert(v == 7u32),
+        .None => assert(false),
+    }
+
+    let (pc2_raw, cc2_raw) = channel.[u32](2usize)
+    var pc2 = move pc2_raw
+    var cc2 = move cc2_raw
+    assert(SpscProducer.capacity(in pc2) == 2usize)
+    assert(SpscProducer.try_push(inout pc2, 8u32))
+    assert(SpscProducer.try_push(inout pc2, 9u32))
+    assert(SpscConsumer.is_full(in cc2))
+    assert(SpscConsumer.free_space(in cc2) == 0usize)
+    assert(SpscConsumer.discard(inout cc2, 2usize) == 2usize)
+    assert(SpscConsumer.free_space(in cc2) == 2usize)
+
+    // Producer closes first while one item remains buffered.
+    assert(SpscProducer.try_push(inout p0, 33u32))
+    SpscProducer.close(move p0)
+    assert(SpscConsumer.is_abandoned(in c0))
+    match SpscConsumer.try_pop(inout c0) {
+        .Some(v) => assert(v == 33u32),
+        .None => assert(false),
+    }
+    SpscConsumer.close(move c0)
+
+    // Consumer drops before producer on a non-empty ring.
+    let (p1_raw, c1_raw) = SpscRing.[u64].channel(3usize)
+    var p1 = move p1_raw
+    var c1 = move c1_raw
+    assert(SpscProducer.capacity(in p1) == 4usize)
+    assert(SpscProducer.try_push(inout p1, 100u64))
+    assert(SpscProducer.try_push(inout p1, 200u64))
+    assert(!SpscProducer.is_abandoned(in p1))
+    {
+        let drop_cons = move c1
+        let _ = move drop_cons
+    }
+    assert(SpscProducer.is_abandoned(in p1))
+    let _ = move p1
+
+    // Exercise direct SpscRing slice, clear, status queries, and split preservation.
+    var ring = SpscRing.[i32].with_capacity(5usize)
+    assert(SpscRing.capacity(in ring) == 8usize)
+    assert(SpscRing.is_empty(in ring))
+    assert(!SpscRing.is_full(in ring))
+    assert(SpscRing.free_space(in ring) == 8usize)
+
+    let pre_batch: [i32; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    assert(SpscRing.push_slice(inout ring, Slice.as_view(pre_batch)) == 8usize)
+    assert(SpscRing.is_full(in ring))
+    assert(!SpscRing.is_empty(in ring))
+    assert(SpscRing.free_space(in ring) == 0usize)
+
+    var popped_pair: [i32; 3] = [0, 0, 0]
+    {
+        var dst = Slice.as_mut(inout popped_pair)
+        assert(SpscRing.pop_slice(inout ring, inout dst) == 3usize)
+    }
+    assert((popped_pair[0usize] == 1) and (popped_pair[1usize] == 2) and (popped_pair[2usize] == 3))
+    assert(SpscRing.len(in ring) == 5usize)
+    assert(SpscRing.free_space(in ring) == 3usize)
+    SpscRing.clear(inout ring)
+    assert(SpscRing.is_empty(in ring))
+    assert(SpscRing.free_space(in ring) == 8usize)
+
+    assert(SpscRing.try_push(inout ring, -10))
+    assert(SpscRing.try_push(inout ring, 20))
+    assert(SpscRing.try_push(inout ring, 30))
+    assert(SpscRing.len(in ring) == 3usize)
+    match SpscRing.peek(in ring) {
+        .Some(v) => assert(v == -10),
+        .None => assert(false),
+    }
+    assert(SpscRing.discard(inout ring, 1usize) == 1usize)
+    let (ps_raw, cs_raw) = SpscRing.split(move ring)
+    var ps = move ps_raw
+    var cs = move cs_raw
+    assert(SpscConsumer.len(in cs) == 2usize)
+    assert(SpscProducer.try_push(inout ps, 40))
+    match SpscConsumer.try_pop(inout cs) {
+        .Some(v) => assert(v == 20),
+        .None => assert(false),
+    }
+    match SpscConsumer.try_pop(inout cs) {
+        .Some(v) => assert(v == 30),
+        .None => assert(false),
+    }
+    match SpscConsumer.try_pop(inout cs) {
+        .Some(v) => assert(v == 40),
+        .None => assert(false),
+    }
+    assert(SpscConsumer.is_empty(in cs))
+}
+
+test "spsc single-threaded boundaries wrap-around slices abandonment and zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(131072usize, 1024usize)
+    with Alloc = ta {
+        verify_spsc_lifecycle_zero_leaks()
+    }
+    assert(!mem.TestingAllocator.has_leaks(in ta))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+
+    // Multi-lap wrap-around with slice splits across the physical ring boundary.
+    let (p_raw, c_raw) = SpscRing.[u64].channel(4usize)
+    var p = move p_raw
+    var c = move c_raw
+    assert(SpscProducer.capacity(in p) == 4usize)
+
+    // Advance cursors to slot 3 so the 4-element slice wraps after 1 slot.
+    assert(SpscProducer.try_push(inout p, 1u64))
+    assert(SpscProducer.try_push(inout p, 2u64))
+    assert(SpscProducer.try_push(inout p, 3u64))
+    assert(SpscConsumer.discard(inout c, 3usize) == 3usize)
+
+    let batch: [u64; 4] = [10u64, 20u64, 30u64, 40u64]
+    assert(SpscProducer.push_slice(inout p, Slice.as_view(batch)) == 4usize)
+    assert(SpscProducer.is_full(in p))
+    assert(SpscProducer.push_slice(inout p, Slice.as_view(batch)) == 0usize)
+    var out: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    {
+        var dst = Slice.as_mut(inout out)
+        assert(SpscConsumer.pop_slice(inout c, inout dst) == 4usize)
+    }
+    assert((out[0usize] == 10u64) and (out[1usize] == 20u64) and (out[2usize] == 30u64) and (out[3usize] == 40u64))
+    assert(SpscConsumer.is_empty(in c))
+}
+
+test "spsc wrapping usize counters across usize MAX boundary" {
+    let start_cursor = usize.MAX - 2usize
+    let (p_raw, c_raw) = channel_with_cursor.[u64](4usize, start_cursor)
+    var p = move p_raw
+    var c = move c_raw
+    assert(SpscProducer.is_empty(in p))
+    assert(SpscProducer.free_space(in p) == 4usize)
+
+    let src1: [u64; 4] = [101u64, 102u64, 103u64, 104u64]
+    assert(SpscProducer.push_slice(inout p, Slice.as_view(src1)) == 4usize)
+    assert(SpscProducer.is_full(in p))
+    assert(SpscConsumer.len(in c) == 4usize)
+    match SpscConsumer.peek(in c) {
+        .Some(v) => assert(v == 101u64),
+        .None => assert(false),
+    }
+
+    var dst1: [u64; 3] = [0u64, 0u64, 0u64]
+    {
+        var d1 = Slice.as_mut(inout dst1)
+        assert(SpscConsumer.pop_slice(inout c, inout d1) == 3usize)
+    }
+    assert((dst1[0usize] == 101u64) and (dst1[1usize] == 102u64) and (dst1[2usize] == 103u64))
+    assert(SpscConsumer.len(in c) == 1usize)
+    assert(SpscProducer.free_space(in p) == 3usize)
+
+    let src2: [u64; 3] = [201u64, 202u64, 203u64]
+    assert(SpscProducer.push_slice(inout p, Slice.as_view(src2)) == 3usize)
+    assert(SpscProducer.is_full(in p))
+
+    var dst2: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    {
+        var d2 = Slice.as_mut(inout dst2)
+        assert(SpscConsumer.pop_slice(inout c, inout d2) == 4usize)
+    }
+    assert((dst2[0usize] == 104u64) and (dst2[1usize] == 201u64) and (dst2[2usize] == 202u64) and (dst2[3usize] == 203u64))
+    assert(SpscConsumer.is_empty(in c))
+}
+
+test "spsc no_drop_alloc hot path custom stereo frames and simd vectors" {
+    let (pf_raw, cf_raw) = channel.[f32](8usize)
+    var pf = move pf_raw
+    var cf = move cf_raw
+    let audio_in: [f32; 5] = [0.25f32, -0.5f32, 0.75f32, -1.0f32, 0.125f32]
+    var audio_out: [f32; 5] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    {
+        var dst = Slice.as_mut(inout audio_out)
+        assert(rt_audio_roundtrip(inout pf, inout cf, Slice.as_view(audio_in), inout dst) == 5usize)
+    }
+    for i in 0usize..5usize {
+        assert(audio_out[i] == audio_in[i])
+    }
+
+    let (ps_raw, cs_raw) = channel.[TestStereoFrame](4usize)
+    var ps = move ps_raw
+    var cs = move cs_raw
+    assert(SpscProducer.try_push(inout ps, TestStereoFrame.{ left: 0.5f32, right: -0.25f32 }))
+    match SpscConsumer.try_pop(inout cs) {
+        .Some(fr) => assert((fr.left == 0.5f32) and (fr.right == -0.25f32)),
+        .None => assert(false),
+    }
+
+    let (pv_raw, cv_raw) = channel.[f32x4](4usize)
+    var pv = move pv_raw
+    var cv = move cv_raw
+    let vec_in = f32x4.new(1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    assert(SpscProducer.try_push(inout pv, vec_in))
+    match SpscConsumer.try_pop(inout cv) {
+        .Some(vec_out) => assert(vec_out == vec_in),
+        .None => assert(false),
+    }
+
+    // Verify all scalar, 128-bit, float bit-preservation, and SIMD SpscElem roundtrips.
+    var rb = SpscRing.[bool].with_capacity(2usize)
+    assert(SpscRing.try_push(inout rb, true))
+    assert(SpscRing.try_push(inout rb, false))
+    match SpscRing.try_pop(inout rb) {
+        .Some(v) => assert(v),
+        .None => assert(false),
+    }
+    match SpscRing.try_pop(inout rb) {
+        .Some(v) => assert(!v),
+        .None => assert(false),
+    }
+
+    var ru8 = SpscRing.[u8].with_capacity(2usize)
+    assert(SpscRing.try_push(inout ru8, 0xFEu8))
+    match SpscRing.try_pop(inout ru8) {
+        .Some(v) => assert(v == 0xFEu8),
+        .None => assert(false),
+    }
+
+    var ri8 = SpscRing.[i8].with_capacity(2usize)
+    assert(SpscRing.try_push(inout ri8, -128i8))
+    match SpscRing.try_pop(inout ri8) {
+        .Some(v) => assert(v == -128i8),
+        .None => assert(false),
+    }
+
+    var ru16 = SpscRing.[u16].with_capacity(2usize)
+    assert(SpscRing.try_push(inout ru16, 0xBEEFu16))
+    match SpscRing.try_pop(inout ru16) {
+        .Some(v) => assert(v == 0xBEEFu16),
+        .None => assert(false),
+    }
+
+    var ri16 = SpscRing.[i16].with_capacity(2usize)
+    assert(SpscRing.try_push(inout ri16, -32768i16))
+    match SpscRing.try_pop(inout ri16) {
+        .Some(v) => assert(v == -32768i16),
+        .None => assert(false),
+    }
+
+    var ri64 = SpscRing.[i64].with_capacity(2usize)
+    assert(SpscRing.try_push(inout ri64, i64.MIN))
+    match SpscRing.try_pop(inout ri64) {
+        .Some(v) => assert(v == i64.MIN),
+        .None => assert(false),
+    }
+
+    var rusz = SpscRing.[usize].with_capacity(2usize)
+    assert(SpscRing.try_push(inout rusz, usize.MAX - 7usize))
+    match SpscRing.try_pop(inout rusz) {
+        .Some(v) => assert(v == (usize.MAX - 7usize)),
+        .None => assert(false),
+    }
+
+    var risz = SpscRing.[isize].with_capacity(2usize)
+    assert(SpscRing.try_push(inout risz, isize.MIN))
+    match SpscRing.try_pop(inout risz) {
+        .Some(v) => assert(v == isize.MIN),
+        .None => assert(false),
+    }
+
+    var ru128 = SpscRing.[u128].with_capacity(2usize)
+    let big_u128 = (u128.from(0x01234567u64) << 64u128) | u128.from(0x89ABCDEFu64)
+    assert(SpscRing.try_push(inout ru128, big_u128))
+    match SpscRing.try_pop(inout ru128) {
+        .Some(v) => assert(v == big_u128),
+        .None => assert(false),
+    }
+
+    var ri128 = SpscRing.[i128].with_capacity(2usize)
+    assert(SpscRing.try_push(inout ri128, i128.MIN))
+    assert(SpscRing.try_push(inout ri128, i128.MAX))
+    match SpscRing.try_pop(inout ri128) {
+        .Some(v) => assert(v == i128.MIN),
+        .None => assert(false),
+    }
+    match SpscRing.try_pop(inout ri128) {
+        .Some(v) => assert(v == i128.MAX),
+        .None => assert(false),
+    }
+
+    // Verify f32 and f64 exact bit preservation across -0.0, quiet NaN payload, +inf, and -inf.
+    var rf32_bits = SpscRing.[f32].with_capacity(4usize)
+    let f32_neg_zero: u32 = 0x80000000u32
+    let f32_qnan: u32 = 0x7FC01234u32
+    let f32_pos_inf: u32 = 0x7F800000u32
+    let f32_neg_inf: u32 = 0xFF800000u32
+    assert(SpscRing.try_push(inout rf32_bits, bitcast.[f32](f32_neg_zero)))
+    assert(SpscRing.try_push(inout rf32_bits, bitcast.[f32](f32_qnan)))
+    assert(SpscRing.try_push(inout rf32_bits, bitcast.[f32](f32_pos_inf)))
+    assert(SpscRing.try_push(inout rf32_bits, bitcast.[f32](f32_neg_inf)))
+    match SpscRing.try_pop(inout rf32_bits) {
+        .Some(v) => assert(bitcast.[u32](v) == f32_neg_zero),
+        .None => assert(false),
+    }
+    match SpscRing.try_pop(inout rf32_bits) {
+        .Some(v) => assert(bitcast.[u32](v) == f32_qnan),
+        .None => assert(false),
+    }
+    match SpscRing.try_pop(inout rf32_bits) {
+        .Some(v) => assert(bitcast.[u32](v) == f32_pos_inf),
+        .None => assert(false),
+    }
+    match SpscRing.try_pop(inout rf32_bits) {
+        .Some(v) => assert(bitcast.[u32](v) == f32_neg_inf),
+        .None => assert(false),
+    }
+
+    var rf64 = SpscRing.[f64].with_capacity(4usize)
+    let f64_neg_zero: u64 = 0x8000000000000000u64
+    let f64_qnan: u64 = 0x7FF8000012345678u64
+    let f64_pos_inf: u64 = 0x7FF0000000000000u64
+    let f64_neg_inf: u64 = 0xFFF0000000000000u64
+    assert(SpscRing.try_push(inout rf64, bitcast.[f64](f64_neg_zero)))
+    assert(SpscRing.try_push(inout rf64, bitcast.[f64](f64_qnan)))
+    assert(SpscRing.try_push(inout rf64, bitcast.[f64](f64_pos_inf)))
+    assert(SpscRing.try_push(inout rf64, bitcast.[f64](f64_neg_inf)))
+    match SpscRing.try_pop(inout rf64) {
+        .Some(v) => assert(bitcast.[u64](v) == f64_neg_zero),
+        .None => assert(false),
+    }
+    match SpscRing.try_pop(inout rf64) {
+        .Some(v) => assert(bitcast.[u64](v) == f64_qnan),
+        .None => assert(false),
+    }
+    match SpscRing.try_pop(inout rf64) {
+        .Some(v) => assert(bitcast.[u64](v) == f64_pos_inf),
+        .None => assert(false),
+    }
+    match SpscRing.try_pop(inout rf64) {
+        .Some(v) => assert(bitcast.[u64](v) == f64_neg_inf),
+        .None => assert(false),
+    }
+
+    var rf32x2 = SpscRing.[f32x2].with_capacity(2usize)
+    let v_f32x2 = f32x2.new(1.25f32, -2.5f32)
+    assert(SpscRing.try_push(inout rf32x2, v_f32x2))
+    match SpscRing.try_pop(inout rf32x2) {
+        .Some(v) => assert(v == v_f32x2),
+        .None => assert(false),
+    }
+
+    var rf64x2 = SpscRing.[f64x2].with_capacity(2usize)
+    let v_f64x2 = f64x2.new(3.5, -7.25)
+    assert(SpscRing.try_push(inout rf64x2, v_f64x2))
+    match SpscRing.try_pop(inout rf64x2) {
+        .Some(v) => assert(v == v_f64x2),
+        .None => assert(false),
+    }
+
+    var ri32x4 = SpscRing.[i32x4].with_capacity(2usize)
+    let v_i32x4 = i32x4.new(-1, 2, -3, 4)
+    assert(SpscRing.try_push(inout ri32x4, v_i32x4))
+    match SpscRing.try_pop(inout ri32x4) {
+        .Some(v) => assert(v == v_i32x4),
+        .None => assert(false),
+    }
+
+    var ru32x4 = SpscRing.[u32x4].with_capacity(2usize)
+    let v_u32x4 = u32x4.new(1u32, 2u32, 3u32, 4u32)
+    assert(SpscRing.try_push(inout ru32x4, v_u32x4))
+    match SpscRing.try_pop(inout ru32x4) {
+        .Some(v) => assert(v == v_u32x4),
+        .None => assert(false),
+    }
+
+    var ru8x16 = SpscRing.[u8x16].with_capacity(2usize)
+    let v_u8x16 = u8x16.splat(0xA5u8)
+    assert(SpscRing.try_push(inout ru8x16, v_u8x16))
+    match SpscRing.try_pop(inout ru8x16) {
+        .Some(v) => assert(v == v_u8x16),
+        .None => assert(false),
+    }
+
+    var ri8x16 = SpscRing.[i8x16].with_capacity(2usize)
+    let v_i8x16 = i8x16.splat(-42i8)
+    assert(SpscRing.try_push(inout ri8x16, v_i8x16))
+    match SpscRing.try_pop(inout ri8x16) {
+        .Some(v) => assert(v == v_i8x16),
+        .None => assert(false),
+    }
+
+    var ru16x8 = SpscRing.[u16x8].with_capacity(2usize)
+    let v_u16x8 = u16x8.splat(0x1234u16)
+    assert(SpscRing.try_push(inout ru16x8, v_u16x8))
+    match SpscRing.try_pop(inout ru16x8) {
+        .Some(v) => assert(v == v_u16x8),
+        .None => assert(false),
+    }
+
+    var ri16x8 = SpscRing.[i16x8].with_capacity(2usize)
+    let v_i16x8 = i16x8.splat(-1234i16)
+    assert(SpscRing.try_push(inout ri16x8, v_i16x8))
+    match SpscRing.try_pop(inout ri16x8) {
+        .Some(v) => assert(v == v_i16x8),
+        .None => assert(false),
+    }
+}
+
+test "spsc multi-threaded producer consumer transfers sequential items and audio chunks" {
+    let (p_raw, c_raw) = channel.[u64](128usize)
+    var prod = move p_raw
+    var cons = move c_raw
+
+    let total_items: u64 = 10000u64
+    let h = Thread.spawn(own || -> u64 {
+        var i: u64 = 0u64
+        loop {
+            if i >= total_items {
+                break
+            }
+            if SpscProducer.try_push(inout prod, i) {
+                i = i + 1u64
+            } else {
+                Atomic.spin_loop_hint()
+            }
+        }
+        i
+    })
+
+    var expected: u64 = 0u64
+    var sum: u64 = 0u64
+    loop {
+        match SpscConsumer.try_pop(inout cons) {
+            .Some(v) => {
+                assert(v == expected)
+                sum = sum + v
+                expected = expected + 1u64
+            }
+            .None => {
+                if SpscConsumer.is_abandoned(in cons) and SpscConsumer.is_empty(in cons) {
+                    break
+                }
+                Atomic.spin_loop_hint()
+            }
+        }
+    }
+    assert(JoinHandle.join(move h) == total_items)
+    assert(expected == total_items)
+    assert(sum == ((total_items * (total_items - 1u64)) / 2u64))
+
+    // Concurrent bulk f32 audio chunk transfer across producer and consumer threads.
+    let (ap_raw, ac_raw) = channel.[f32](64usize)
+    var audio_prod = move ap_raw
+    var audio_cons = move ac_raw
+    let total_frames: usize = 2048usize
+    let ah = Thread.spawn(own || -> usize {
+        var sent: usize = 0usize
+        var chunk: [f32; 16] = [
+            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        ]
+        loop {
+            if sent >= total_frames {
+                break
+            }
+            for k in 0usize..16usize {
+                chunk[k] = f32.from(sent + k)
+            }
+            var off: usize = 0usize
+            loop {
+                if off >= 16usize {
+                    break
+                }
+                let rem = Slice.sub(Slice.as_view(chunk), off, 16usize)
+                let n = SpscProducer.push_slice(inout audio_prod, rem)
+                if n > 0usize {
+                    off = off + n
+                } else {
+                    Atomic.spin_loop_hint()
+                }
+            }
+            sent = sent + 16usize
+        }
+        sent
+    })
+
+    var recvd: usize = 0usize
+    var rx: [f32; 13] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    loop {
+        var dst = Slice.as_mut(inout rx)
+        let n = SpscConsumer.pop_slice(inout audio_cons, inout dst)
+        if n > 0usize {
+            for k in 0usize..n {
+                assert(rx[k] == f32.from(recvd + k))
+            }
+            recvd = recvd + n
+        } else if SpscConsumer.is_abandoned(in audio_cons) and SpscConsumer.is_empty(in audio_cons) {
+            break
+        } else {
+            Atomic.spin_loop_hint()
+        }
+    }
+    assert(JoinHandle.join(move ah) == total_frames)
+    assert(recvd == total_frames)
+
+    // Multi-word u128 stress with explicit cross-thread close catches any cross-word tearing.
+    let (up_raw, uc_raw) = channel.[u128](32usize)
+    var uprod = move up_raw
+    var ucons = move uc_raw
+    let u128_count: u64 = 4096u64
+    let uh = Thread.spawn(own || -> u64 {
+        var got_u128: u64 = 0u64
+        loop {
+            match SpscConsumer.try_pop(inout ucons) {
+                .Some(v) => {
+                    let exp_hi = got_u128 ^ 0x5A5A5A5Au64
+                    let exp_lo = (got_u128 *% 2654435761u64) ^ 0xA5A5A5A5u64
+                    let exp = (u128.from(exp_hi) << 64u128) | u128.from(exp_lo)
+                    assert(v == exp)
+                    got_u128 = got_u128 + 1u64
+                }
+                .None => {
+                    if SpscConsumer.is_abandoned(in ucons) and SpscConsumer.is_empty(in ucons) {
+                        break
+                    }
+                    Atomic.spin_loop_hint()
+                }
+            }
+        }
+        assert(SpscConsumer.is_abandoned(in ucons))
+        got_u128
+    })
+    var sent_u128: u64 = 0u64
+    loop {
+        if sent_u128 >= u128_count {
+            break
+        }
+        let hi = sent_u128 ^ 0x5A5A5A5Au64
+        let lo = (sent_u128 *% 2654435761u64) ^ 0xA5A5A5A5u64
+        let packed = (u128.from(hi) << 64u128) | u128.from(lo)
+        if SpscProducer.try_push(inout uprod, packed) {
+            sent_u128 = sent_u128 + 1u64
+        } else {
+            Atomic.spin_loop_hint()
+        }
+    }
+    SpscProducer.close(move uprod)
+    assert(JoinHandle.join(move uh) == u128_count)
+}
