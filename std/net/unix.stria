@@ -3,12 +3,24 @@
 
 module std/net/unix
 
-// Targets Linux x86-64 via std/os/linux.
+// Cross-OS Unix domain sockets (AF_UNIX + SCM_RIGHTS) over std/os/{linux, freebsd, macos}.
+// Returns errno.EOPNOTSUPP on Windows and WASI.
 
+import std/env/vars as env
 import std/io/stream as stream
 import std/mem as mem
 import std/net/tcp as tcp
+import std/os as os
+import std/os/errno as errno
+
+@target(os = .Linux)
 import std/os/linux as linux
+
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+
+@target(os = .MacOS)
+import std/os/macos as macos
 
 const DEFAULT_BACKLOG: i32 = 128
 pub const MAX_SCM_FDS: usize = 64usize
@@ -17,7 +29,7 @@ const MAX_TIMEOUT_MS_U64: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
 
 pub type Shutdown = tcp.Shutdown
 
-// Owning handle for a listening AF_UNIX stream socket descriptor on Linux x86-64.
+// Owning handle for a listening AF_UNIX stream socket descriptor.
 // Dropping UnixListener does not close its descriptor because Stria has no user-defined Drop hooks.
 // Close handles via UnixListener.close(inout l) or defer { let _ = UnixListener.close(inout l) } across '?' paths.
 @flat
@@ -25,7 +37,7 @@ pub struct UnixListener {
     fd: i32,
 }
 
-// Owning handle for a connected AF_UNIX stream socket descriptor on Linux x86-64.
+// Owning handle for a connected AF_UNIX stream socket descriptor.
 // Dropping UnixStream does not close its descriptor because Stria has no user-defined Drop hooks.
 // Close handles via UnixStream.close(inout s) or defer { let _ = UnixStream.close(inout s) } across '?' paths.
 // When wrapping UnixStream in BufStreamWriter, call flush before into_inner so flush errors do not leak the descriptor.
@@ -85,17 +97,31 @@ fn write_le_u64(inout buf: view mut [u8], off: usize, v: u64) {
     }
 }
 
+fn close_posix_fd(fd: i32) {
+    if fd < 0 {
+        return
+    }
+    match target.os {
+        .Linux => {
+            let _ = linux.close(fd)
+        }
+        .FreeBSD => {
+            let _ = freebsd.close(fd)
+        }
+        .MacOS => {
+            let _ = macos.close(fd)
+        }
+        _ => {},
+    }
+}
+
 fn close_and_drop_fds(inout fds: Vec[i32], start_len: usize) {
     loop {
         if Vec.len(fds) <= start_len {
             break
         }
         match Vec.pop(inout fds) {
-            .Some(fd) => {
-                if fd >= 0 {
-                    let _ = linux.close(fd)
-                }
-            }
+            .Some(fd) => close_posix_fd(fd),
             .None => {
                 break
             }
@@ -103,9 +129,10 @@ fn close_and_drop_fds(inout fds: Vec[i32], start_len: usize) {
     }
 }
 
-fn set_timeout_option(fd: i32, optname: i32, timeout_ms: u64) fails i32 {
+@target(os = .Linux)
+fn set_timeout_option_linux(fd: i32, optname: i32, timeout_ms: u64) fails i32 {
     if timeout_ms > MAX_TIMEOUT_MS_U64 {
-        fail linux.EINVAL
+        fail errno.EINVAL
     }
     let rc = linux.setsockopt_timeval_ms(fd, optname, i64.trunc(timeout_ms))
     if rc < 0 {
@@ -113,6 +140,29 @@ fn set_timeout_option(fd: i32, optname: i32, timeout_ms: u64) fails i32 {
     }
 }
 
+@target(os = .FreeBSD)
+fn set_timeout_option_freebsd(fd: i32, optname: i32, timeout_ms: u64) fails i32 {
+    if timeout_ms > MAX_TIMEOUT_MS_U64 {
+        fail errno.EINVAL
+    }
+    let rc = freebsd.setsockopt_timeval_ms(fd, optname, i64.trunc(timeout_ms))
+    if rc < 0 {
+        fail freebsd.to_portable_errno(-rc)
+    }
+}
+
+@target(os = .MacOS)
+fn set_timeout_option_macos(fd: i32, optname: i32, timeout_ms: u64) fails i32 {
+    if timeout_ms > MAX_TIMEOUT_MS_U64 {
+        fail errno.EINVAL
+    }
+    let rc = macos.setsockopt_timeval_ms(fd, optname, i64.trunc(timeout_ms))
+    if rc < 0 {
+        fail macos.to_portable_errno(-rc)
+    }
+}
+
+@target(os = .Linux)
 fn shutdown_to_linux(how: Shutdown) -> i32 {
     match how {
         .Read => linux.SHUT_RD,
@@ -121,33 +171,116 @@ fn shutdown_to_linux(how: Shutdown) -> i32 {
     }
 }
 
+@target(os = .FreeBSD)
+fn shutdown_to_freebsd(how: Shutdown) -> i32 {
+    match how {
+        .Read => freebsd.SHUT_RD,
+        .Write => freebsd.SHUT_WR,
+        .Both => freebsd.SHUT_RDWR,
+    }
+}
+
+@target(os = .MacOS)
+fn shutdown_to_macos(how: Shutdown) -> i32 {
+    match how {
+        .Read => macos.SHUT_RD,
+        .Write => macos.SHUT_WR,
+        .Both => macos.SHUT_RDWR,
+    }
+}
+
 impl UnixListener {
-    // Binds and listens for AF_UNIX stream connections at path with SOCK_CLOEXEC.
-    pub fn bind(p: Str) -> Self fails i32 {
-        let fd = linux.socket(linux.AF_UNIX, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
-        if fd < 0 {
-            fail -fd
-        }
-        let brc = linux.bind_unix(fd, p)
-        if brc < 0 {
-            let _ = linux.close(fd)
-            fail -brc
-        }
-        let lrc = linux.listen(fd, DEFAULT_BACKLOG)
-        if lrc < 0 {
-            let _ = linux.close(fd)
-            fail -lrc
-        }
-        Self.{ fd: fd }
+    // Returns an invalid closed UnixListener sentinel suitable for catch fallback paths.
+    pub fn empty() -> Self {
+        Self.{ fd: -1 }
     }
 
-    // Accepts an incoming AF_UNIX connection with SOCK_CLOEXEC.
-    pub fn accept(in l: Self) -> UnixStream fails i32 {
-        let cfd = linux.accept4_unix(l.fd, linux.SOCK_CLOEXEC)
-        if cfd < 0 {
-            fail -cfd
+    // Binds and listens for AF_UNIX stream connections at path with close-on-exec.
+    pub fn bind(p: Str) -> Self fails i32 {
+        match target.os {
+            .Linux => {
+                let fd = linux.socket(linux.AF_UNIX, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
+                if fd < 0 {
+                    fail -fd
+                }
+                let brc = linux.bind_unix(fd, p)
+                if brc < 0 {
+                    let _ = linux.close(fd)
+                    fail -brc
+                }
+                let lrc = linux.listen(fd, DEFAULT_BACKLOG)
+                if lrc < 0 {
+                    let _ = linux.close(fd)
+                    fail -lrc
+                }
+                Self.{ fd: fd }
+            }
+            .FreeBSD => {
+                let fd = freebsd.socket(freebsd.AF_UNIX, freebsd.SOCK_STREAM | freebsd.SOCK_CLOEXEC, 0)
+                if fd < 0 {
+                    fail freebsd.to_portable_errno(-fd)
+                }
+                let brc = freebsd.bind_unix(fd, p)
+                if brc < 0 {
+                    let _ = freebsd.close(fd)
+                    fail freebsd.to_portable_errno(-brc)
+                }
+                let lrc = freebsd.listen(fd, DEFAULT_BACKLOG)
+                if lrc < 0 {
+                    let _ = freebsd.close(fd)
+                    fail freebsd.to_portable_errno(-lrc)
+                }
+                Self.{ fd: fd }
+            }
+            .MacOS => {
+                let fd = macos.socket(macos.AF_UNIX, macos.SOCK_STREAM, 0)
+                if fd < 0 {
+                    fail macos.to_portable_errno(-fd)
+                }
+                let _ = macos.set_cloexec(fd)
+                let _ = macos.set_nosigpipe(fd)
+                let brc = macos.bind_unix(fd, p)
+                if brc < 0 {
+                    let _ = macos.close(fd)
+                    fail macos.to_portable_errno(-brc)
+                }
+                let lrc = macos.listen(fd, DEFAULT_BACKLOG)
+                if lrc < 0 {
+                    let _ = macos.close(fd)
+                    fail macos.to_portable_errno(-lrc)
+                }
+                Self.{ fd: fd }
+            }
+            _ => fail errno.EOPNOTSUPP,
         }
-        UnixStream.{ fd: cfd }
+    }
+
+    // Accepts an incoming AF_UNIX connection with close-on-exec.
+    pub fn accept(in l: Self) -> UnixStream fails i32 {
+        match target.os {
+            .Linux => {
+                let cfd = linux.accept4_unix(l.fd, linux.SOCK_CLOEXEC)
+                if cfd < 0 {
+                    fail -cfd
+                }
+                UnixStream.{ fd: cfd }
+            }
+            .FreeBSD => {
+                let cfd = freebsd.accept4_unix(l.fd, freebsd.SOCK_CLOEXEC)
+                if cfd < 0 {
+                    fail freebsd.to_portable_errno(-cfd)
+                }
+                UnixStream.{ fd: cfd }
+            }
+            .MacOS => {
+                let cfd = macos.accept_unix(l.fd)
+                if cfd < 0 {
+                    fail macos.to_portable_errno(-cfd)
+                }
+                UnixStream.{ fd: cfd }
+            }
+            _ => fail errno.EOPNOTSUPP,
+        }
     }
 
     // Returns the underlying raw file descriptor.
@@ -157,14 +290,36 @@ impl UnixListener {
 
     // Sets SO_RCVTIMEO on listener l in milliseconds (0 disables the timeout).
     pub fn set_read_timeout_ms(in l: Self, timeout_ms: u64) fails i32 {
-        set_timeout_option(l.fd, linux.SO_RCVTIMEO, timeout_ms)?
+        match target.os {
+            .Linux => set_timeout_option_linux(l.fd, linux.SO_RCVTIMEO, timeout_ms)?,
+            .FreeBSD => set_timeout_option_freebsd(l.fd, freebsd.SO_RCVTIMEO, timeout_ms)?,
+            .MacOS => set_timeout_option_macos(l.fd, macos.SO_RCVTIMEO, timeout_ms)?,
+            _ => fail errno.EOPNOTSUPP,
+        }
     }
 
     // Enables or disables O_NONBLOCK on listener l.
     pub fn set_nonblocking(in l: Self, nonblocking: bool) fails i32 {
-        let rc = linux.set_nonblocking(l.fd, nonblocking)
-        if rc < 0 {
-            fail -rc
+        match target.os {
+            .Linux => {
+                let rc = linux.set_nonblocking(l.fd, nonblocking)
+                if rc < 0 {
+                    fail -rc
+                }
+            }
+            .FreeBSD => {
+                let rc = freebsd.set_nonblocking(l.fd, nonblocking)
+                if rc < 0 {
+                    fail freebsd.to_portable_errno(-rc)
+                }
+            }
+            .MacOS => {
+                let rc = macos.set_nonblocking(l.fd, nonblocking)
+                if rc < 0 {
+                    fail macos.to_portable_errno(-rc)
+                }
+            }
+            _ => fail errno.EOPNOTSUPP,
         }
     }
 
@@ -173,52 +328,167 @@ impl UnixListener {
         if l.fd < 0 {
             return 0
         }
-        let rc = linux.close(l.fd)
-        l.fd = -1
-        rc
+        match target.os {
+            .Linux => {
+                let rc = linux.close(l.fd)
+                l.fd = -1
+                rc
+            }
+            .FreeBSD => {
+                let rc = freebsd.close(l.fd)
+                l.fd = -1
+                if rc < 0 { -freebsd.to_portable_errno(-rc) } else { 0 }
+            }
+            .MacOS => {
+                let rc = macos.close(l.fd)
+                l.fd = -1
+                if rc < 0 { -macos.to_portable_errno(-rc) } else { 0 }
+            }
+            _ => {
+                l.fd = -1
+                0
+            }
+        }
     }
 }
 
 impl UnixStream {
-    // Creates a connected pair of AF_UNIX stream sockets with SOCK_CLOEXEC.
-    pub fn pair() -> (Self, Self) fails i32 {
-        let (rc, fd0, fd1) = linux.socketpair(linux.AF_UNIX, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
-        if rc < 0 {
-            fail -rc
-        }
-        (Self.{ fd: fd0 }, Self.{ fd: fd1 })
+    // Returns an invalid closed UnixStream sentinel suitable for catch fallback paths.
+    pub fn empty() -> Self {
+        Self.{ fd: -1 }
     }
 
-    // Connects an AF_UNIX stream socket to path with SOCK_CLOEXEC.
+    // Creates a connected pair of AF_UNIX stream sockets with close-on-exec.
+    pub fn pair() -> (Self, Self) fails i32 {
+        match target.os {
+            .Linux => {
+                let (rc, fd0, fd1) = linux.socketpair(linux.AF_UNIX, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
+                if rc < 0 {
+                    fail -rc
+                }
+                (Self.{ fd: fd0 }, Self.{ fd: fd1 })
+            }
+            .FreeBSD => {
+                let (rc, fd0, fd1) = freebsd.socketpair(freebsd.AF_UNIX, freebsd.SOCK_STREAM | freebsd.SOCK_CLOEXEC, 0)
+                if rc < 0 {
+                    fail freebsd.to_portable_errno(-rc)
+                }
+                (Self.{ fd: fd0 }, Self.{ fd: fd1 })
+            }
+            .MacOS => {
+                let (rc, fd0, fd1) = macos.socketpair(macos.AF_UNIX, macos.SOCK_STREAM, 0)
+                if rc < 0 {
+                    fail macos.to_portable_errno(-rc)
+                }
+                let _ = macos.set_cloexec(fd0)
+                let _ = macos.set_cloexec(fd1)
+                let _ = macos.set_nosigpipe(fd0)
+                let _ = macos.set_nosigpipe(fd1)
+                (Self.{ fd: fd0 }, Self.{ fd: fd1 })
+            }
+            _ => fail errno.EOPNOTSUPP,
+        }
+    }
+
+    // Connects an AF_UNIX stream socket to path with close-on-exec.
     pub fn connect(p: Str) -> Self fails i32 {
-        let fd = linux.socket(linux.AF_UNIX, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
-        if fd < 0 {
-            fail -fd
+        match target.os {
+            .Linux => {
+                let fd = linux.socket(linux.AF_UNIX, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
+                if fd < 0 {
+                    fail -fd
+                }
+                let rc = linux.connect_unix(fd, p)
+                if rc < 0 {
+                    let _ = linux.close(fd)
+                    fail -rc
+                }
+                Self.{ fd: fd }
+            }
+            .FreeBSD => {
+                let fd = freebsd.socket(freebsd.AF_UNIX, freebsd.SOCK_STREAM | freebsd.SOCK_CLOEXEC, 0)
+                if fd < 0 {
+                    fail freebsd.to_portable_errno(-fd)
+                }
+                let rc = freebsd.connect_unix(fd, p)
+                if rc < 0 {
+                    let _ = freebsd.close(fd)
+                    fail freebsd.to_portable_errno(-rc)
+                }
+                Self.{ fd: fd }
+            }
+            .MacOS => {
+                let fd = macos.socket(macos.AF_UNIX, macos.SOCK_STREAM, 0)
+                if fd < 0 {
+                    fail macos.to_portable_errno(-fd)
+                }
+                let _ = macos.set_cloexec(fd)
+                let _ = macos.set_nosigpipe(fd)
+                let rc = macos.connect_unix(fd, p)
+                if rc < 0 {
+                    let _ = macos.close(fd)
+                    fail macos.to_portable_errno(-rc)
+                }
+                Self.{ fd: fd }
+            }
+            _ => fail errno.EOPNOTSUPP,
         }
-        let rc = linux.connect_unix(fd, p)
-        if rc < 0 {
-            let _ = linux.close(fd)
-            fail -rc
-        }
-        Self.{ fd: fd }
     }
 
     // Reads bytes from stream s into buf and returns the byte count (0 on EOF).
     pub fn read(in s: Self, inout buf: view mut [u8]) -> usize fails i32 {
-        let nr = linux.read_mut(s.fd, inout buf)
-        if nr < 0i64 {
-            fail i32.trunc(-nr)
+        match target.os {
+            .Linux => {
+                let nr = linux.read_mut(s.fd, inout buf)
+                if nr < 0i64 {
+                    fail i32.trunc(-nr)
+                }
+                usize.trunc(nr)
+            }
+            .FreeBSD => {
+                let nr = freebsd.read_mut(s.fd, inout buf)
+                if nr < 0i64 {
+                    fail freebsd.to_portable_errno(i32.trunc(-nr))
+                }
+                usize.trunc(nr)
+            }
+            .MacOS => {
+                let nr = macos.read(s.fd, inout buf)
+                if nr < 0i64 {
+                    fail macos.to_portable_errno(i32.trunc(-nr))
+                }
+                usize.trunc(nr)
+            }
+            _ => fail errno.EOPNOTSUPP,
         }
-        usize.trunc(nr)
     }
 
-    // Writes bytes from data to stream s using MSG_NOSIGNAL and returns the number of bytes written.
+    // Writes bytes from data to stream s without raising SIGPIPE and returns the number of bytes written.
     pub fn write(in s: Self, data: view [u8]) -> usize fails i32 {
-        let nw = linux.send(s.fd, data, linux.MSG_NOSIGNAL)
-        if nw < 0i64 {
-            fail i32.trunc(-nw)
+        match target.os {
+            .Linux => {
+                let nw = linux.send(s.fd, data, linux.MSG_NOSIGNAL)
+                if nw < 0i64 {
+                    fail i32.trunc(-nw)
+                }
+                usize.trunc(nw)
+            }
+            .FreeBSD => {
+                let nw = freebsd.send(s.fd, data, freebsd.MSG_NOSIGNAL)
+                if nw < 0i64 {
+                    fail freebsd.to_portable_errno(i32.trunc(-nw))
+                }
+                usize.trunc(nw)
+            }
+            .MacOS => {
+                let nw = macos.send(s.fd, data, 0)
+                if nw < 0i64 {
+                    fail macos.to_portable_errno(i32.trunc(-nw))
+                }
+                usize.trunc(nw)
+            }
+            _ => fail errno.EOPNOTSUPP,
         }
-        usize.trunc(nw)
     }
 
     // Writes all bytes of data to stream s, looping on partial writes.
@@ -231,7 +501,7 @@ impl UnixStream {
             }
             let nw = Self.write(in s, Slice.sub(data, off, total))?
             if nw == 0usize {
-                fail linux.EPIPE
+                fail errno.EPIPE
             }
             off = off + nw
         }
@@ -239,124 +509,319 @@ impl UnixStream {
 
     // Sends non-empty payload bytes along with up to MAX_SCM_FDS file descriptors via SCM_RIGHTS.
     pub fn send_fds(in s: Self, payload: view [u8], fds: view [i32]) -> usize fails i32 {
+        if (target.os == .Windows) or (target.os == .Wasi) {
+            fail errno.EOPNOTSUPP
+        }
         if s.fd < 0 {
-            fail linux.EBADF
+            fail errno.EBADF
         }
         if Slice.len(payload) == 0usize {
-            fail linux.EINVAL
+            fail errno.EINVAL
         }
         let nfds = Slice.len(fds)
         if nfds > MAX_SCM_FDS {
-            fail linux.EINVAL
+            fail errno.EINVAL
         }
         for i in 0usize..nfds {
             if fds[i] < 0 {
-                fail linux.EBADF
+                fail errno.EBADF
             }
         }
         var cbuf = ScmControlBuf.{ ..zeroed }
         var ctrl_len: usize = 0usize
-        if nfds > 0usize {
-            let data_bytes = nfds * 4usize
-            let clen = linux.cmsg_len(data_bytes)
-            let cspace = linux.cmsg_space(data_bytes)
-            if (clen == 0usize) or (cspace == 0usize) or (cspace > SCM_CONTROL_BUF_SIZE) {
-                fail linux.EINVAL
+        match target.os {
+            .Linux => {
+                if nfds > 0usize {
+                    let data_bytes = nfds * 4usize
+                    let clen = linux.cmsg_len(data_bytes)
+                    let cspace = linux.cmsg_space(data_bytes)
+                    if (clen == 0usize) or (cspace == 0usize) or (cspace > SCM_CONTROL_BUF_SIZE) {
+                        fail errno.EINVAL
+                    }
+                    var cm = Slice.as_mut(inout cbuf.bytes)
+                    write_le_u64(inout cm, 0usize, u64.from(clen))
+                    write_le_i32(inout cm, 8usize, linux.SOL_SOCKET)
+                    write_le_i32(inout cm, 12usize, linux.SCM_RIGHTS)
+                    for i in 0usize..nfds {
+                        write_le_i32(inout cm, linux.CMSGHDR_SIZE + (i * 4usize), fds[i])
+                    }
+                    ctrl_len = cspace
+                }
+                let ctrl_view = Slice.sub(Slice.as_view(cbuf.bytes), 0usize, ctrl_len)
+                let nw = linux.sendmsg(s.fd, payload, ctrl_view, linux.MSG_NOSIGNAL)
+                if nw < 0i64 {
+                    fail i32.trunc(-nw)
+                }
+                usize.trunc(nw)
             }
-            var cm = Slice.as_mut(inout cbuf.bytes)
-            write_le_u64(inout cm, 0usize, u64.from(clen))
-            write_le_i32(inout cm, 8usize, linux.SOL_SOCKET)
-            write_le_i32(inout cm, 12usize, linux.SCM_RIGHTS)
-            for i in 0usize..nfds {
-                write_le_i32(inout cm, linux.CMSGHDR_SIZE + (i * 4usize), fds[i])
+            .FreeBSD => {
+                if nfds > 0usize {
+                    let data_bytes = nfds * 4usize
+                    let clen = freebsd.cmsg_len(data_bytes)
+                    let cspace = freebsd.cmsg_space(data_bytes)
+                    let data_off = freebsd.cmsg_align(freebsd.CMSGHDR_SIZE)
+                    if (clen == 0usize) or (cspace == 0usize) or (cspace > SCM_CONTROL_BUF_SIZE) {
+                        fail errno.EINVAL
+                    }
+                    var cm = Slice.as_mut(inout cbuf.bytes)
+                    write_le_u32(inout cm, 0usize, u32.trunc(clen))
+                    write_le_i32(inout cm, 4usize, freebsd.SOL_SOCKET)
+                    write_le_i32(inout cm, 8usize, freebsd.SCM_RIGHTS)
+                    for i in 0usize..nfds {
+                        write_le_i32(inout cm, data_off + (i * 4usize), fds[i])
+                    }
+                    ctrl_len = cspace
+                }
+                let ctrl_view = Slice.sub(Slice.as_view(cbuf.bytes), 0usize, ctrl_len)
+                let nw = freebsd.sendmsg(s.fd, payload, ctrl_view, freebsd.MSG_NOSIGNAL)
+                if nw < 0i64 {
+                    fail freebsd.to_portable_errno(i32.trunc(-nw))
+                }
+                usize.trunc(nw)
             }
-            ctrl_len = cspace
+            .MacOS => {
+                if nfds > 0usize {
+                    let data_bytes = nfds * 4usize
+                    let clen = macos.cmsg_len(data_bytes)
+                    let cspace = macos.cmsg_space(data_bytes)
+                    let data_off = macos.cmsg_align(macos.CMSGHDR_SIZE)
+                    if (clen == 0usize) or (cspace == 0usize) or (cspace > SCM_CONTROL_BUF_SIZE) {
+                        fail errno.EINVAL
+                    }
+                    var cm = Slice.as_mut(inout cbuf.bytes)
+                    write_le_u32(inout cm, 0usize, u32.trunc(clen))
+                    write_le_i32(inout cm, 4usize, macos.SOL_SOCKET)
+                    write_le_i32(inout cm, 8usize, macos.SCM_RIGHTS)
+                    for i in 0usize..nfds {
+                        write_le_i32(inout cm, data_off + (i * 4usize), fds[i])
+                    }
+                    ctrl_len = cspace
+                }
+                let ctrl_view = Slice.sub(Slice.as_view(cbuf.bytes), 0usize, ctrl_len)
+                let nw = macos.sendmsg(s.fd, payload, ctrl_view, 0)
+                if nw < 0i64 {
+                    fail macos.to_portable_errno(i32.trunc(-nw))
+                }
+                usize.trunc(nw)
+            }
+            _ => fail errno.EOPNOTSUPP,
         }
-        let ctrl_view = Slice.sub(Slice.as_view(cbuf.bytes), 0usize, ctrl_len)
-        let nw = linux.sendmsg(s.fd, payload, ctrl_view, linux.MSG_NOSIGNAL)
-        if nw < 0i64 {
-            fail i32.trunc(-nw)
-        }
-        usize.trunc(nw)
     }
 
     // Receives payload bytes and any attached SCM_RIGHTS descriptors with FD_CLOEXEC enforced.
     // Closes all newly received descriptors on truncation or error before failing.
     pub fn recv_fds(in s: Self, inout payload: view mut [u8], inout fds: Vec[i32]) -> usize needs Alloc fails i32 {
+        if (target.os == .Windows) or (target.os == .Wasi) {
+            fail errno.EOPNOTSUPP
+        }
         if s.fd < 0 {
-            fail linux.EBADF
+            fail errno.EBADF
         }
         if Slice.len(payload) == 0usize {
-            fail linux.EINVAL
+            fail errno.EINVAL
         }
         var cbuf = ScmControlBuf.{ ..zeroed }
         var cm = Slice.as_mut(inout cbuf.bytes)
-        let (nr, ctrl_len, msg_flags) = linux.recvmsg(s.fd, inout payload, inout cm, linux.MSG_CMSG_CLOEXEC)
-        if nr < 0i64 {
-            fail i32.trunc(-nr)
-        }
         let start_len = Vec.len(fds)
-        let cv = Slice.as_view(cbuf.bytes)
-        var malformed = ctrl_len > SCM_CONTROL_BUF_SIZE
-        let scan_len = if ctrl_len > SCM_CONTROL_BUF_SIZE { SCM_CONTROL_BUF_SIZE } else { ctrl_len }
-        var off: usize = 0usize
-        loop {
-            if (off + linux.CMSGHDR_SIZE) > scan_len {
-                break
-            }
-            let clen = usize.trunc(read_le_u64(cv, off))
-            let clevel = read_le_i32(cv, off + 8usize)
-            let ctype = read_le_i32(cv, off + 12usize)
-            if (clen < linux.CMSGHDR_SIZE) or (clen > (scan_len - off)) {
-                malformed = true
-                break
-            }
-            if (clevel == linux.SOL_SOCKET) and (ctype == linux.SCM_RIGHTS) {
-                let data_len = clen - linux.CMSGHDR_SIZE
-                if (data_len % 4usize) != 0usize {
-                    malformed = true
+        match target.os {
+            .Linux => {
+                let (nr, ctrl_len, msg_flags) = linux.recvmsg(s.fd, inout payload, inout cm, linux.MSG_CMSG_CLOEXEC)
+                if nr < 0i64 {
+                    fail i32.trunc(-nr)
                 }
-                let count = data_len / 4usize
-                for i in 0usize..count {
-                    let rfd = read_le_i32(cv, off + linux.CMSGHDR_SIZE + (i * 4usize))
-                    Vec.push(inout fds, rfd)
+                let cv = Slice.as_view(cbuf.bytes)
+                var malformed = ctrl_len > SCM_CONTROL_BUF_SIZE
+                let scan_len = if ctrl_len > SCM_CONTROL_BUF_SIZE { SCM_CONTROL_BUF_SIZE } else { ctrl_len }
+                var off: usize = 0usize
+                loop {
+                    if (off + linux.CMSGHDR_SIZE) > scan_len {
+                        break
+                    }
+                    let clen = usize.trunc(read_le_u64(cv, off))
+                    let clevel = read_le_i32(cv, off + 8usize)
+                    let ctype = read_le_i32(cv, off + 12usize)
+                    if (clen < linux.CMSGHDR_SIZE) or (clen > (scan_len - off)) {
+                        malformed = true
+                        break
+                    }
+                    if (clevel == linux.SOL_SOCKET) and (ctype == linux.SCM_RIGHTS) {
+                        let data_len = clen - linux.CMSGHDR_SIZE
+                        if (data_len % 4usize) != 0usize {
+                            malformed = true
+                        }
+                        let count = data_len / 4usize
+                        for i in 0usize..count {
+                            let rfd = read_le_i32(cv, off + linux.CMSGHDR_SIZE + (i * 4usize))
+                            Vec.push(inout fds, rfd)
+                        }
+                    }
+                    let step = linux.cmsg_align(clen)
+                    if (step == 0usize) or (step > (scan_len - off)) {
+                        break
+                    }
+                    off = off + step
                 }
-            }
-            let step = linux.cmsg_align(clen)
-            if (step == 0usize) or (step > (scan_len - off)) {
-                break
-            }
-            off = off + step
-        }
-        if (msg_flags & linux.MSG_CTRUNC) != 0 {
-            close_and_drop_fds(inout fds, start_len)
-            fail linux.EMSGSIZE
-        }
-        let got_fds = Vec.len(fds) - start_len
-        if malformed or (got_fds > MAX_SCM_FDS) {
-            close_and_drop_fds(inout fds, start_len)
-            fail linux.EINVAL
-        }
-        for i in start_len..Vec.len(fds) {
-            let rfd = fds[i]
-            if rfd < 0 {
-                close_and_drop_fds(inout fds, start_len)
-                fail linux.EBADF
-            }
-            let cur_flags = linux.fcntl_getfd(rfd)
-            if cur_flags < 0 {
-                close_and_drop_fds(inout fds, start_len)
-                fail -cur_flags
-            }
-            if (cur_flags & linux.FD_CLOEXEC) == 0 {
-                let set_rc = linux.fcntl_setfd(rfd, cur_flags | linux.FD_CLOEXEC)
-                if set_rc < 0 {
+                if (msg_flags & linux.MSG_CTRUNC) != 0 {
                     close_and_drop_fds(inout fds, start_len)
-                    fail -set_rc
+                    fail errno.EMSGSIZE
                 }
+                let got_fds = Vec.len(fds) - start_len
+                if malformed or (got_fds > MAX_SCM_FDS) {
+                    close_and_drop_fds(inout fds, start_len)
+                    fail errno.EINVAL
+                }
+                for i in start_len..Vec.len(fds) {
+                    let rfd = fds[i]
+                    if rfd < 0 {
+                        close_and_drop_fds(inout fds, start_len)
+                        fail errno.EBADF
+                    }
+                    let cur_flags = linux.fcntl_getfd(rfd)
+                    if cur_flags < 0 {
+                        close_and_drop_fds(inout fds, start_len)
+                        fail -cur_flags
+                    }
+                    if (cur_flags & linux.FD_CLOEXEC) == 0 {
+                        let set_rc = linux.fcntl_setfd(rfd, cur_flags | linux.FD_CLOEXEC)
+                        if set_rc < 0 {
+                            close_and_drop_fds(inout fds, start_len)
+                            fail -set_rc
+                        }
+                    }
+                }
+                usize.trunc(nr)
             }
+            .FreeBSD => {
+                let (nr, ctrl_len, msg_flags) = freebsd.recvmsg(s.fd, inout payload, inout cm, freebsd.MSG_CMSG_CLOEXEC)
+                if nr < 0i64 {
+                    fail freebsd.to_portable_errno(i32.trunc(-nr))
+                }
+                let cv = Slice.as_view(cbuf.bytes)
+                let hdr_aligned = freebsd.cmsg_align(freebsd.CMSGHDR_SIZE)
+                var malformed = ctrl_len > SCM_CONTROL_BUF_SIZE
+                let scan_len = if ctrl_len > SCM_CONTROL_BUF_SIZE { SCM_CONTROL_BUF_SIZE } else { ctrl_len }
+                var off: usize = 0usize
+                loop {
+                    if (off + hdr_aligned) > scan_len {
+                        break
+                    }
+                    let clen = usize.from(read_le_u32(cv, off))
+                    let clevel = read_le_i32(cv, off + 4usize)
+                    let ctype = read_le_i32(cv, off + 8usize)
+                    if (clen < hdr_aligned) or (clen > (scan_len - off)) {
+                        malformed = true
+                        break
+                    }
+                    if (clevel == freebsd.SOL_SOCKET) and (ctype == freebsd.SCM_RIGHTS) {
+                        let data_len = clen - hdr_aligned
+                        if (data_len % 4usize) != 0usize {
+                            malformed = true
+                        }
+                        let count = data_len / 4usize
+                        for i in 0usize..count {
+                            let rfd = read_le_i32(cv, off + hdr_aligned + (i * 4usize))
+                            Vec.push(inout fds, rfd)
+                        }
+                    }
+                    let step = freebsd.cmsg_align(clen)
+                    if (step == 0usize) or (step > (scan_len - off)) {
+                        break
+                    }
+                    off = off + step
+                }
+                if (msg_flags & freebsd.MSG_CTRUNC) != 0 {
+                    close_and_drop_fds(inout fds, start_len)
+                    fail errno.EMSGSIZE
+                }
+                let got_fds = Vec.len(fds) - start_len
+                if malformed or (got_fds > MAX_SCM_FDS) {
+                    close_and_drop_fds(inout fds, start_len)
+                    fail errno.EINVAL
+                }
+                for i in start_len..Vec.len(fds) {
+                    let rfd = fds[i]
+                    if rfd < 0 {
+                        close_and_drop_fds(inout fds, start_len)
+                        fail errno.EBADF
+                    }
+                    let cur_flags = freebsd.fcntl_getfd(rfd)
+                    if cur_flags < 0 {
+                        close_and_drop_fds(inout fds, start_len)
+                        fail freebsd.to_portable_errno(-cur_flags)
+                    }
+                    if (cur_flags & freebsd.FD_CLOEXEC) == 0 {
+                        let set_rc = freebsd.fcntl_setfd(rfd, cur_flags | freebsd.FD_CLOEXEC)
+                        if set_rc < 0 {
+                            close_and_drop_fds(inout fds, start_len)
+                            fail freebsd.to_portable_errno(-set_rc)
+                        }
+                    }
+                }
+                usize.trunc(nr)
+            }
+            .MacOS => {
+                let (nr, ctrl_len, msg_flags) = macos.recvmsg(s.fd, inout payload, inout cm, 0)
+                if nr < 0i64 {
+                    fail macos.to_portable_errno(i32.trunc(-nr))
+                }
+                let cv = Slice.as_view(cbuf.bytes)
+                let hdr_aligned = macos.cmsg_align(macos.CMSGHDR_SIZE)
+                var malformed = ctrl_len > SCM_CONTROL_BUF_SIZE
+                let scan_len = if ctrl_len > SCM_CONTROL_BUF_SIZE { SCM_CONTROL_BUF_SIZE } else { ctrl_len }
+                var off: usize = 0usize
+                loop {
+                    if (off + hdr_aligned) > scan_len {
+                        break
+                    }
+                    let clen = usize.from(read_le_u32(cv, off))
+                    let clevel = read_le_i32(cv, off + 4usize)
+                    let ctype = read_le_i32(cv, off + 8usize)
+                    if (clen < hdr_aligned) or (clen > (scan_len - off)) {
+                        malformed = true
+                        break
+                    }
+                    if (clevel == macos.SOL_SOCKET) and (ctype == macos.SCM_RIGHTS) {
+                        let data_len = clen - hdr_aligned
+                        if (data_len % 4usize) != 0usize {
+                            malformed = true
+                        }
+                        let count = data_len / 4usize
+                        for i in 0usize..count {
+                            let rfd = read_le_i32(cv, off + hdr_aligned + (i * 4usize))
+                            Vec.push(inout fds, rfd)
+                        }
+                    }
+                    let step = macos.cmsg_align(clen)
+                    if (step == 0usize) or (step > (scan_len - off)) {
+                        break
+                    }
+                    off = off + step
+                }
+                if (msg_flags & macos.MSG_CTRUNC) != 0 {
+                    close_and_drop_fds(inout fds, start_len)
+                    fail errno.EMSGSIZE
+                }
+                let got_fds = Vec.len(fds) - start_len
+                if malformed or (got_fds > MAX_SCM_FDS) {
+                    close_and_drop_fds(inout fds, start_len)
+                    fail errno.EINVAL
+                }
+                for i in start_len..Vec.len(fds) {
+                    let rfd = fds[i]
+                    if rfd < 0 {
+                        close_and_drop_fds(inout fds, start_len)
+                        fail errno.EBADF
+                    }
+                    let set_rc = macos.set_cloexec(rfd)
+                    if set_rc < 0 {
+                        close_and_drop_fds(inout fds, start_len)
+                        fail macos.to_portable_errno(-set_rc)
+                    }
+                }
+                usize.trunc(nr)
+            }
+            _ => fail errno.EOPNOTSUPP,
         }
-        usize.trunc(nr)
     }
 
     // Returns the underlying raw file descriptor.
@@ -366,27 +831,71 @@ impl UnixStream {
 
     // Sets SO_RCVTIMEO on stream s in milliseconds (0 disables the timeout).
     pub fn set_read_timeout_ms(in s: Self, timeout_ms: u64) fails i32 {
-        set_timeout_option(s.fd, linux.SO_RCVTIMEO, timeout_ms)?
+        match target.os {
+            .Linux => set_timeout_option_linux(s.fd, linux.SO_RCVTIMEO, timeout_ms)?,
+            .FreeBSD => set_timeout_option_freebsd(s.fd, freebsd.SO_RCVTIMEO, timeout_ms)?,
+            .MacOS => set_timeout_option_macos(s.fd, macos.SO_RCVTIMEO, timeout_ms)?,
+            _ => fail errno.EOPNOTSUPP,
+        }
     }
 
     // Sets SO_SNDTIMEO on stream s in milliseconds (0 disables the timeout).
     pub fn set_write_timeout_ms(in s: Self, timeout_ms: u64) fails i32 {
-        set_timeout_option(s.fd, linux.SO_SNDTIMEO, timeout_ms)?
+        match target.os {
+            .Linux => set_timeout_option_linux(s.fd, linux.SO_SNDTIMEO, timeout_ms)?,
+            .FreeBSD => set_timeout_option_freebsd(s.fd, freebsd.SO_SNDTIMEO, timeout_ms)?,
+            .MacOS => set_timeout_option_macos(s.fd, macos.SO_SNDTIMEO, timeout_ms)?,
+            _ => fail errno.EOPNOTSUPP,
+        }
     }
 
     // Enables or disables O_NONBLOCK on stream s.
     pub fn set_nonblocking(in s: Self, nonblocking: bool) fails i32 {
-        let rc = linux.set_nonblocking(s.fd, nonblocking)
-        if rc < 0 {
-            fail -rc
+        match target.os {
+            .Linux => {
+                let rc = linux.set_nonblocking(s.fd, nonblocking)
+                if rc < 0 {
+                    fail -rc
+                }
+            }
+            .FreeBSD => {
+                let rc = freebsd.set_nonblocking(s.fd, nonblocking)
+                if rc < 0 {
+                    fail freebsd.to_portable_errno(-rc)
+                }
+            }
+            .MacOS => {
+                let rc = macos.set_nonblocking(s.fd, nonblocking)
+                if rc < 0 {
+                    fail macos.to_portable_errno(-rc)
+                }
+            }
+            _ => fail errno.EOPNOTSUPP,
         }
     }
 
     // Shuts down the read, write, or both halves of stream s.
     pub fn shutdown(in s: Self, how: Shutdown) fails i32 {
-        let rc = linux.shutdown(s.fd, shutdown_to_linux(how))
-        if rc < 0 {
-            fail -rc
+        match target.os {
+            .Linux => {
+                let rc = linux.shutdown(s.fd, shutdown_to_linux(how))
+                if rc < 0 {
+                    fail -rc
+                }
+            }
+            .FreeBSD => {
+                let rc = freebsd.shutdown(s.fd, shutdown_to_freebsd(how))
+                if rc < 0 {
+                    fail freebsd.to_portable_errno(-rc)
+                }
+            }
+            .MacOS => {
+                let rc = macos.shutdown(s.fd, shutdown_to_macos(how))
+                if rc < 0 {
+                    fail macos.to_portable_errno(-rc)
+                }
+            }
+            _ => fail errno.EOPNOTSUPP,
         }
     }
 
@@ -395,9 +904,27 @@ impl UnixStream {
         if s.fd < 0 {
             return 0
         }
-        let rc = linux.close(s.fd)
-        s.fd = -1
-        rc
+        match target.os {
+            .Linux => {
+                let rc = linux.close(s.fd)
+                s.fd = -1
+                rc
+            }
+            .FreeBSD => {
+                let rc = freebsd.close(s.fd)
+                s.fd = -1
+                if rc < 0 { -freebsd.to_portable_errno(-rc) } else { 0 }
+            }
+            .MacOS => {
+                let rc = macos.close(s.fd)
+                s.fd = -1
+                if rc < 0 { -macos.to_portable_errno(-rc) } else { 0 }
+            }
+            _ => {
+                s.fd = -1
+                0
+            }
+        }
     }
 }
 
@@ -406,11 +933,10 @@ impl stream.Read for UnixStream {
         if Slice.len(dst) == 0usize {
             return 0usize
         }
-        let nr = linux.read_mut(self.fd, inout dst)
-        if nr < 0i64 {
-            fail stream.io_error_from_linux_errno(i32.trunc(-nr))
+        let n = UnixStream.read(in self, inout dst) catch |e| {
+            fail stream.io_error_from_linux_errno(e)
         }
-        usize.trunc(nr)
+        n
     }
 }
 
@@ -419,16 +945,18 @@ impl stream.Write for UnixStream {
         if Slice.len(src) == 0usize {
             return 0usize
         }
-        let nw = linux.send(self.fd, src, linux.MSG_NOSIGNAL)
-        if nw < 0i64 {
-            fail stream.io_error_from_linux_errno(i32.trunc(-nw))
+        let n = UnixStream.write(in self, src) catch |e| {
+            fail stream.io_error_from_linux_errno(e)
         }
-        usize.trunc(nw)
+        n
     }
 
     fn flush(inout self: Self) needs Alloc fails stream.IoError {
+        if (target.os == .Windows) or (target.os == .Wasi) {
+            fail stream.io_error_from_linux_errno(errno.EOPNOTSUPP)
+        }
         if self.fd < 0 {
-            fail stream.io_error_from_linux_errno(linux.EBADF)
+            fail stream.io_error_from_linux_errno(errno.EBADF)
         }
     }
 }
@@ -453,48 +981,64 @@ fn read_exact_unix_test(in s: UnixStream, inout rbuf: UnixEchoBuf, want: usize) 
 }
 
 fn make_test_sock_dir() -> String needs Alloc {
-    let base = match linux.read_env("TMPDIR") {
-        .Some(v) => if String.len(v) > 0usize { move v } else { String.from_str("/tmp") },
-        .None => String.from_str("/tmp"),
-    }
+    let base = env.temp_dir()
     var rb = UnixRandBuf.{ ..zeroed }
-    var filled: usize = 0usize
-    loop {
-        if filled >= 8usize {
-            break
-        }
-        var s = Slice.sub(Slice.as_mut(inout rb.bytes), filled, 8usize)
-        let nr = linux.getrandom(inout s, 0u32)
-        if nr <= 0i64 {
-            break
-        }
-        filled = filled + usize.trunc(nr)
-    }
+    var rm = Slice.as_mut(inout rb.bytes)
+    let ok = os.fill_random(inout rm) == 0
     var r: u64 = 0u64
     for i in 0usize..8usize {
         r = (r << 8u64) | u64.from(rb.bytes[i])
     }
-    if filled < 8usize {
-        r = r ^ bitcast.[u64](linux.clock_monotonic_ns())
+    if !ok {
+        r = r ^ bitcast.[u64](os.clock_monotonic_ns())
     }
-    let dir = String.fmt("{}/stria_ux_{}_{}", String.as_str(base), i64.from(linux.getpid()), r)
-    assert(linux.mkdirat(linux.AT_FDCWD, String.as_str(dir), 448u32) == 0)
+    let dir = String.fmt("{}/stria_ux_{}_{}", String.as_str(base), i64.from(os.getpid()), r)
+    match target.os {
+        .Linux => assert(linux.mkdirat(linux.AT_FDCWD, String.as_str(dir), 448u32) == 0),
+        .FreeBSD => assert(freebsd.mkdirat(freebsd.AT_FDCWD, String.as_str(dir), 448u32) == 0),
+        .MacOS => assert(macos.mkdir(String.as_str(dir), 448u32) == 0),
+        _ => {},
+    }
     move dir
 }
 
+fn remove_test_sock_path(path: Str, is_dir: bool) {
+    match target.os {
+        .Linux => {
+            let flags = if is_dir { linux.AT_REMOVEDIR } else { 0 }
+            assert(linux.unlinkat(linux.AT_FDCWD, path, flags) == 0)
+        }
+        .FreeBSD => {
+            let flags = if is_dir { freebsd.AT_REMOVEDIR } else { 0 }
+            assert(freebsd.unlinkat(freebsd.AT_FDCWD, path, flags) == 0)
+        }
+        .MacOS => {
+            if is_dir {
+                assert(macos.rmdir(path) == 0)
+            } else {
+                assert(macos.unlink(path) == 0)
+            }
+        }
+        _ => {},
+    }
+}
+
 test "unix domain listener and stream exchange bytes and clean up socket" {
+    if (target.os == .Windows) or (target.os == .Wasi) {
+        return
+    }
     let sock_dir = make_test_sock_dir()
     let sock_path = String.fmt("{}/echo.sock", String.as_str(sock_dir))
     var listener = UnixListener.bind(String.as_str(sock_path)) catch |_| {
         assert(false)
-        UnixListener.{ fd: -1 }
+        UnixListener.empty()
     }
 
     scope |sc| {
         let srv = Scope.spawn(inout sc, par || {
             var conn = UnixListener.accept(in listener) catch |_| {
                 assert(false)
-                UnixStream.{ fd: -1 }
+                UnixStream.empty()
             }
             var rbuf = UnixEchoBuf.{ ..zeroed }
             let nr = read_exact_unix_test(in conn, inout rbuf, 5usize)
@@ -507,18 +1051,18 @@ test "unix domain listener and stream exchange bytes and clean up socket" {
         })
 
         let cli = Scope.spawn(inout sc, par || {
-            var stream = UnixStream.connect(String.as_str(sock_path)) catch |_| {
+            var s = UnixStream.connect(String.as_str(sock_path)) catch |_| {
                 assert(false)
-                UnixStream.{ fd: -1 }
+                UnixStream.empty()
             }
-            let _ = (UnixStream.write_all(in stream, "hello") catch |_| {
+            let _ = (UnixStream.write_all(in s, "hello") catch |_| {
                 assert(false)
             })
             var rbuf = UnixEchoBuf.{ ..zeroed }
-            let nr = read_exact_unix_test(in stream, inout rbuf, 5usize)
+            let nr = read_exact_unix_test(in s, inout rbuf, 5usize)
             assert(nr == 5usize)
             assert(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, 5usize) == "world")
-            assert(UnixStream.close(inout stream) == 0)
+            assert(UnixStream.close(inout s) == 0)
         })
 
         Task.join(move srv)
@@ -526,14 +1070,15 @@ test "unix domain listener and stream exchange bytes and clean up socket" {
     }
 
     assert(UnixListener.close(inout listener) == 0)
-    assert(linux.unlinkat(linux.AT_FDCWD, String.as_str(sock_path), 0) == 0)
-    assert(linux.unlinkat(linux.AT_FDCWD, String.as_str(sock_dir), linux.AT_REMOVEDIR) == 0)
+    remove_test_sock_path(String.as_str(sock_path), false)
+    remove_test_sock_path(String.as_str(sock_dir), true)
 }
 
+@target(os = .Linux)
 test "unix socketpair passes descriptors via SCM_RIGHTS with FD_CLOEXEC" {
     let (a0, b0) = UnixStream.pair() catch |_| {
         assert(false)
-        (UnixStream.{ fd: -1 }, UnixStream.{ fd: -1 })
+        (UnixStream.empty(), UnixStream.empty())
     }
     var a = a0
     var b = b0
@@ -545,7 +1090,7 @@ test "unix socketpair passes descriptors via SCM_RIGHTS with FD_CLOEXEC" {
     let send_arr: [i32; 1] = [pw]
     var empty_rejected = false
     let _ = (UnixStream.send_fds(in a, "", Slice.as_view(send_arr)) catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == errno.EINVAL)
         empty_rejected = true
         0usize
     })
@@ -555,7 +1100,7 @@ test "unix socketpair passes descriptors via SCM_RIGHTS with FD_CLOEXEC" {
     Vec.resize(inout too_many, MAX_SCM_FDS + 1usize, pw)
     var max_rejected = false
     let _ = (UnixStream.send_fds(in a, "x", Vec.as_slice(too_many)) catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == errno.EINVAL)
         max_rejected = true
         0usize
     })
@@ -616,7 +1161,7 @@ test "unix socketpair passes descriptors via SCM_RIGHTS with FD_CLOEXEC" {
     var trunc_fds = Vec.[i32].new()
     var got_trunc = false
     let _ = (UnixStream.recv_fds(in b, inout tsub, inout trunc_fds) catch |e| {
-        assert(e == linux.EMSGSIZE)
+        assert(e == errno.EMSGSIZE)
         got_trunc = true
         0usize
     })
@@ -634,9 +1179,12 @@ test "unix socketpair passes descriptors via SCM_RIGHTS with FD_CLOEXEC" {
 }
 
 fn verify_unix_stream_traits_and_timeouts() needs Alloc {
+    if (target.os == .Windows) or (target.os == .Wasi) {
+        return
+    }
     let (a0, b0) = UnixStream.pair() catch |_| {
         assert(false)
-        (UnixStream.{ fd: -1 }, UnixStream.{ fd: -1 })
+        (UnixStream.empty(), UnixStream.empty())
     }
     var a = a0
     var b = b0
@@ -661,7 +1209,7 @@ fn verify_unix_stream_traits_and_timeouts() needs Alloc {
     stream.write_str(inout bw, "unix-line\nrest-bytes") catch |_| { assert(false) }
     var a_back = stream.BufStreamWriter.[UnixStream].into_inner(move bw) catch |_| {
         assert(false)
-        UnixStream.{ fd: -1 }
+        UnixStream.empty()
     }
     UnixStream.shutdown(in a_back, Shutdown.Write) catch |_| { assert(false) }
 
@@ -691,7 +1239,7 @@ fn verify_unix_stream_traits_and_timeouts() needs Alloc {
     let sock_path = String.fmt("{}/opt.sock", String.as_str(sock_dir))
     var ulis = UnixListener.bind(String.as_str(sock_path)) catch |_| {
         assert(false)
-        UnixListener.{ fd: -1 }
+        UnixListener.empty()
     }
     assert(UnixListener.raw_fd(in ulis) >= 0)
     UnixListener.set_read_timeout_ms(in ulis, 100u64) catch |_| { assert(false) }
@@ -700,11 +1248,14 @@ fn verify_unix_stream_traits_and_timeouts() needs Alloc {
     UnixListener.set_nonblocking(in ulis, false) catch |_| { assert(false) }
     assert(UnixListener.close(inout ulis) == 0)
     assert(UnixListener.raw_fd(in ulis) == -1)
-    assert(linux.unlinkat(linux.AT_FDCWD, String.as_str(sock_path), 0) == 0)
-    assert(linux.unlinkat(linux.AT_FDCWD, String.as_str(sock_dir), linux.AT_REMOVEDIR) == 0)
+    remove_test_sock_path(String.as_str(sock_path), false)
+    remove_test_sock_path(String.as_str(sock_dir), true)
 }
 
 test "unix stream timeouts shutdown and stream traits have zero leaks" {
+    if (target.os == .Windows) or (target.os == .Wasi) {
+        return
+    }
     var ta = mem.TestingAllocator.with_capacity(65536usize, 1024usize)
     with Alloc = ta {
         verify_unix_stream_traits_and_timeouts()

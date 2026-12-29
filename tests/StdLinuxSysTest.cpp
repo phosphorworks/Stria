@@ -398,7 +398,7 @@ fn main() needs Alloc {
         assert(false)
         watch.Watcher.{ fd: -1 }
     }
-    let wd = watch.Watcher.add(in w, temp_dir.TempDir.path(in td), watch.IN_CREATE) catch |_| {
+    let wd = watch.Watcher.add(inout w, temp_dir.TempDir.path(in td), watch.IN_CREATE) catch |_| {
         assert(false)
         -1
     }
@@ -411,7 +411,7 @@ fn main() needs Alloc {
         Vec.[watch.Event].new()
     }
     assert(Vec.len(wevs) >= 1usize)
-    assert(watch.Watcher.remove(in w, wd) == 0)
+    assert(watch.Watcher.remove(inout w, wd) == 0)
     assert(watch.Watcher.close(inout w) == 0)
 
     let lfd1 = posix.open_file(String.as_str(fpath), posix.O_RDWR | posix.O_CLOEXEC, 0u32) catch |_| {

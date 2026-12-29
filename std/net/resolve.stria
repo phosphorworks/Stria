@@ -3,17 +3,31 @@
 
 module std/net/resolve
 
-// Zero-libc system hostname resolver targeting Linux x86-64 via std/fs, std/dns, and std/net/udp.
+// Cross-OS system hostname resolver via hosts table, resolv.conf, std/dns, and std/net/{udp, tcp}.
 
 import std/dns as dns
-import std/fs/ops as fs
+import std/env/vars as env
 import std/mem as mem
 import std/net/addr as addr
+import std/net/tcp as tcp
 import std/net/udp as udp
-import std/os/linux as linux
+import std/os as os
+import std/os/errno as errno
 import std/rand/entropy as entropy
 import std/text/str as str
 import std/traits as traits
+
+@target(os = .Linux)
+import std/fs/ops as fs
+
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+
+@target(os = .MacOS)
+import std/os/macos as macos
+
+@target(os = .Windows)
+import std/os/windows as windows
 
 const DEFAULT_DNS_PORT: u16 = 53u16
 const MAX_STRAY_PACKETS: usize = 8usize
@@ -106,6 +120,18 @@ struct TxidBuf {
 struct DnsRecvBuf {
     bytes: [u8; 4096],
 }
+
+@flat
+struct DnsLenPrefixBuf {
+    bytes: [u8; 2],
+}
+
+@flat
+struct ConfigReadBuf {
+    bytes: [u8; 4096],
+}
+
+const MAX_CONFIG_FILE_BYTES: usize = 1048576usize
 
 fn parse_port_strict(s: Str) -> Option[u16] {
     let n = Slice.len(s)
@@ -306,9 +332,149 @@ fn random_txid() -> u16 {
     if entropy.fill(inout ts) {
         return (u16.from(tb.bytes[0usize]) << 8u16) | u16.from(tb.bytes[1usize])
     }
-    let ns = bitcast.[u64](linux.clock_monotonic_ns())
-    let pid = u64.from(u32.trunc(linux.getpid()))
+    let ns = bitcast.[u64](os.clock_monotonic_ns())
+    let pid = u64.from(u32.trunc(os.getpid()))
     u16.trunc((ns ^ (ns >> 16u64) ^ pid) & 0xFFFFu64)
+}
+
+fn read_exact_tcp(in s: tcp.TcpStream, inout dst: view mut [u8]) -> i32 {
+    let total = Slice.len(dst)
+    var chunk = DnsRecvBuf.{ ..zeroed }
+    var off: usize = 0usize
+    loop {
+        if off >= total {
+            return 0
+        }
+        let rem = total - off
+        let want = if rem < 4096usize { rem } else { 4096usize }
+        var sub = Slice.sub(Slice.as_mut(inout chunk.bytes), 0usize, want)
+        var rerr: i32 = 0
+        let nr = tcp.TcpStream.read(in s, inout sub) catch |e| {
+            rerr = e
+            0usize
+        }
+        if rerr != 0 {
+            return rerr
+        }
+        if nr == 0usize {
+            return errno.ECONNRESET
+        }
+        for i in 0usize..nr {
+            dst[off + i] = chunk.bytes[i]
+        }
+        off = off + nr
+    }
+}
+
+fn query_tcp_records(
+    target_addr: addr.SocketAddr,
+    name: Str,
+    qtype: u16,
+    timeout_ms: u64,
+    inout out_ips: Vec[addr.IpAddr],
+) -> QueryStatus needs Alloc {
+    let txid = random_txid()
+    var enc_invalid = false
+    let pkt = dns.Message.encode_query(txid, name, qtype) catch |_| {
+        enc_invalid = true
+        Vec.[u8].new()
+    }
+    if enc_invalid {
+        return QueryStatus.InvalidName
+    }
+    let pkt_len = Vec.len(pkt)
+    if (pkt_len == 0usize) or (pkt_len > 65535usize) {
+        return QueryStatus.DnsFailed
+    }
+
+    var stream = tcp.TcpStream.connect_addr_timeout_ms(target_addr, timeout_ms) catch |e| {
+        if (e == errno.ETIMEDOUT) or (e == errno.EAGAIN) or (e == errno.EWOULDBLOCK) {
+            return QueryStatus.Timeout
+        }
+        return QueryStatus.Io(e)
+    }
+    defer {
+        let _ = tcp.TcpStream.close(inout stream)
+    }
+    let _ = (tcp.TcpStream.set_read_timeout_ms(in stream, timeout_ms) catch |_| {})
+    let _ = (tcp.TcpStream.set_write_timeout_ms(in stream, timeout_ms) catch |_| {})
+
+    var framed = Vec.[u8].with_capacity(pkt_len + 2usize)
+    Vec.push(inout framed, u8.trunc((pkt_len >> 8usize) & 0xFFusize))
+    Vec.push(inout framed, u8.trunc(pkt_len & 0xFFusize))
+    Vec.extend_from_slice(inout framed, Vec.as_slice(pkt))
+    tcp.TcpStream.write_all(in stream, Vec.as_slice(framed)) catch |e| {
+        if (e == errno.EAGAIN) or (e == errno.EWOULDBLOCK) or (e == errno.ETIMEDOUT) {
+            return QueryStatus.Timeout
+        }
+        return QueryStatus.Io(e)
+    }
+
+    var lbuf = DnsLenPrefixBuf.{ ..zeroed }
+    var lslice = Slice.as_mut(inout lbuf.bytes)
+    let lerr = read_exact_tcp(in stream, inout lslice)
+    if lerr != 0 {
+        if (lerr == errno.EAGAIN) or (lerr == errno.EWOULDBLOCK) or (lerr == errno.ETIMEDOUT) {
+            return QueryStatus.Timeout
+        }
+        return QueryStatus.Io(lerr)
+    }
+    let resp_len = (usize.from(lbuf.bytes[0usize]) << 8usize) | usize.from(lbuf.bytes[1usize])
+    if (resp_len < 12usize) or (resp_len > 65535usize) {
+        return QueryStatus.DnsFailed
+    }
+
+    var body = Vec.[u8].new()
+    Vec.resize(inout body, resp_len, 0u8)
+    var bslice = Vec.as_mut_slice(inout body)
+    let berr = read_exact_tcp(in stream, inout bslice)
+    if berr != 0 {
+        if (berr == errno.EAGAIN) or (berr == errno.EWOULDBLOCK) or (berr == errno.ETIMEDOUT) {
+            return QueryStatus.Timeout
+        }
+        return QueryStatus.Io(berr)
+    }
+
+    let resp = dns.Message.decode(Vec.as_slice(body)) catch |_| {
+        return QueryStatus.DnsFailed
+    }
+    if (!resp.header.is_response) or (resp.header.opcode != 0u8) or (resp.header.id != txid) or (!question_matches(in resp, name, qtype)) {
+        return QueryStatus.DnsFailed
+    }
+    match resp.header.rcode {
+        .NoError => {
+            var added: usize = 0usize
+            let an = Vec.len(resp.answers)
+            for i in 0usize..an {
+                if resp.answers[i].rclass != dns.CLASS_IN {
+                    continue
+                }
+                if qtype == dns.TYPE_A {
+                    match dns.Record.as_ipv4(in resp.answers[i]) {
+                        .Some(v4) => {
+                            push_unique_ip(inout out_ips, addr.IpAddr.V4(v4))
+                            added = added + 1usize
+                        }
+                        .None => {},
+                    }
+                } else if qtype == dns.TYPE_AAAA {
+                    match dns.Record.as_ipv6(in resp.answers[i]) {
+                        .Some(v6) => {
+                            push_unique_ip(inout out_ips, addr.IpAddr.V6(v6))
+                            added = added + 1usize
+                        }
+                        .None => {},
+                    }
+                }
+            }
+            if added > 0usize {
+                return QueryStatus.Ok
+            }
+            QueryStatus.NoRecords
+        }
+        .NameError => QueryStatus.NoRecords,
+        _ => QueryStatus.DnsFailed,
+    }
 }
 
 fn question_matches(in resp: dns.Message, want_name: Str, want_qtype: u16) -> bool {
@@ -380,10 +546,10 @@ fn query_udp_records(
             return QueryStatus.Io(e)
         }
         if sent != Vec.len(pkt) {
-            return QueryStatus.Io(linux.EIO)
+            return QueryStatus.Io(errno.EIO)
         }
 
-        let start_ns = linux.clock_monotonic_ns()
+        let start_ns = os.clock_monotonic_ns()
         let timeout_ns = i64.trunc(eff_timeout) * 1000000i64
         let deadline_ns = if start_ns < 0i64 {
             0i64
@@ -405,7 +571,7 @@ fn query_udp_records(
                 (0usize, target_addr)
             }
             if recv_err != 0 {
-                if (recv_err == linux.EAGAIN) or (recv_err == linux.EWOULDBLOCK) or (recv_err == linux.ETIMEDOUT) {
+                if (recv_err == errno.EAGAIN) or (recv_err == errno.EWOULDBLOCK) or (recv_err == errno.ETIMEDOUT) {
                     saw_timeout = true
                     break
                 }
@@ -469,7 +635,7 @@ fn query_udp_records(
                                 return QueryStatus.Ok
                             }
                             if resp.header.truncated {
-                                return QueryStatus.DnsFailed
+                                return query_tcp_records(target_addr, name, qtype, eff_timeout, inout out_ips)
                             }
                             return QueryStatus.NoRecords
                         }
@@ -485,7 +651,7 @@ fn query_udp_records(
 
             // Recompute remaining timeout before looping after an unrelated or spoofed packet.
             if start_ns >= 0i64 {
-                let now = linux.clock_monotonic_ns()
+                let now = os.clock_monotonic_ns()
                 if (now < 0i64) or (now >= deadline_ns) {
                     saw_timeout = true
                     break
@@ -726,7 +892,92 @@ pub fn resolve_socket_addrs_with_config(
     resolve_host_port_with_config(host, port, hosts_text, resolv_text, nameserver_port)?
 }
 
-// Resolves hostname via literal IP fast path, /etc/hosts, and /etc/resolv.conf nameservers.
+fn read_config_file(path: Str) -> String needs Alloc {
+    match target.os {
+        .Linux => fs.read_to_string(path) catch |_| { String.new() },
+        .FreeBSD => {
+            let fd = freebsd.openat(freebsd.AT_FDCWD, path, freebsd.O_RDONLY | freebsd.O_CLOEXEC, 0u32)
+            if fd < 0 {
+                return String.new()
+            }
+            var out = Vec.[u8].new()
+            var chunk = ConfigReadBuf.{ ..zeroed }
+            loop {
+                if Vec.len(out) >= MAX_CONFIG_FILE_BYTES {
+                    break
+                }
+                var cm = Slice.as_mut(inout chunk.bytes)
+                let nr = freebsd.read_mut(fd, inout cm)
+                if nr <= 0i64 {
+                    break
+                }
+                let got = usize.trunc(nr)
+                let rem = MAX_CONFIG_FILE_BYTES - Vec.len(out)
+                let take = if got < rem { got } else { rem }
+                Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(chunk.bytes), 0usize, take))
+            }
+            let _ = freebsd.close(fd)
+            String.from_str(Vec.as_slice(out))
+        }
+        .MacOS => {
+            let fd = macos.open(path, macos.O_RDONLY | macos.O_CLOEXEC, 0u32)
+            if fd < 0 {
+                return String.new()
+            }
+            var out = Vec.[u8].new()
+            var chunk = ConfigReadBuf.{ ..zeroed }
+            loop {
+                if Vec.len(out) >= MAX_CONFIG_FILE_BYTES {
+                    break
+                }
+                var cm = Slice.as_mut(inout chunk.bytes)
+                let nr = macos.read(fd, inout cm)
+                if nr <= 0i64 {
+                    break
+                }
+                let got = usize.trunc(nr)
+                let rem = MAX_CONFIG_FILE_BYTES - Vec.len(out)
+                let take = if got < rem { got } else { rem }
+                Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(chunk.bytes), 0usize, take))
+            }
+            let _ = macos.close(fd)
+            String.from_str(Vec.as_slice(out))
+        }
+        .Windows => {
+            let (err_code, h) = windows.create_file_w(
+                path,
+                windows.GENERIC_READ,
+                windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE,
+                windows.OPEN_EXISTING,
+                windows.FILE_ATTRIBUTE_NORMAL,
+            )
+            if (err_code != windows.ERROR_SUCCESS) or (!windows.is_valid_handle(h)) {
+                return String.new()
+            }
+            var out = Vec.[u8].new()
+            var chunk = ConfigReadBuf.{ ..zeroed }
+            loop {
+                if Vec.len(out) >= MAX_CONFIG_FILE_BYTES {
+                    break
+                }
+                var cm = Slice.as_mut(inout chunk.bytes)
+                let (rc, got_u32) = windows.read_file(h, inout cm)
+                if (rc != windows.ERROR_SUCCESS) or (got_u32 == 0u32) {
+                    break
+                }
+                let got = usize.from(got_u32)
+                let rem = MAX_CONFIG_FILE_BYTES - Vec.len(out)
+                let take = if got < rem { got } else { rem }
+                Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(chunk.bytes), 0usize, take))
+            }
+            let _ = windows.close_handle(h)
+            String.from_str(Vec.as_slice(out))
+        }
+        .Wasi => String.new(),
+    }
+}
+
+// Resolves hostname via literal IP fast path, system hosts table, and system DNS (resolv.conf on POSIX, getaddrinfo on Windows).
 pub fn lookup_host(hostname: Str) -> Vec[addr.IpAddr] needs Alloc fails ResolveError {
     match try_parse_ip_literal(hostname)? {
         .Some(ip) => {
@@ -737,13 +988,60 @@ pub fn lookup_host(hostname: Str) -> Vec[addr.IpAddr] needs Alloc fails ResolveE
         .None => {},
     }
     validate_hostname(hostname)?
-    let hosts_text = fs.read_to_string("/etc/hosts") catch |_| {
-        String.new()
+    match target.os {
+        .Wasi => fail ResolveError.Io(errno.EOPNOTSUPP),
+        .Windows => {
+            let sys_root = match env.get("SystemRoot") {
+                .Some(v) => if String.len(v) > 0usize { move v } else { String.from_str("C:\\Windows") },
+                .None => String.from_str("C:\\Windows"),
+            }
+            let hosts_path = String.fmt("{}\\System32\\drivers\\etc\\hosts", String.as_str(sys_root))
+            let hosts_text = read_config_file(String.as_str(hosts_path))
+            let hslice = String.as_str(hosts_text)
+            if Slice.len(hslice) > 0usize {
+                let entries = dns.parse_hosts_file(hslice)
+                let host_ips = dns.lookup_hosts(Vec.as_slice(entries), hostname)
+                let hc = Vec.len(host_ips)
+                if hc > 0usize {
+                    var dedup = Vec.[addr.IpAddr].with_capacity(hc)
+                    for i in 0usize..hc {
+                        push_unique_ip(inout dedup, host_ips[i])
+                    }
+                    return move dedup
+                }
+            }
+            let (rc, raw_addrs) = windows.getaddrinfo_host(hostname)
+            if rc < 0 {
+                let wsa = -rc
+                if (wsa == 11001) or (wsa == 11004) {
+                    fail ResolveError.NoAddresses
+                }
+                if (wsa == 11002) or (wsa == 11003) {
+                    fail ResolveError.DnsFailed
+                }
+                fail ResolveError.Io(windows.wsa_to_portable_errno(wsa))
+            }
+            let n = Vec.len(raw_addrs)
+            var out = Vec.[addr.IpAddr].with_capacity(n)
+            for i in 0usize..n {
+                let raw = raw_addrs[i]
+                if raw.family == u16.trunc(windows.AF_INET) {
+                    push_unique_ip(inout out, addr.IpAddr.V4(addr.IpV4.from_u32_be(raw.ipv4_be)))
+                } else if raw.family == u16.trunc(windows.AF_INET6) {
+                    push_unique_ip(inout out, addr.IpAddr.V6(addr.Ipv6Addr.from_octets(raw.ipv6)))
+                }
+            }
+            if Vec.len(out) == 0usize {
+                fail ResolveError.NoAddresses
+            }
+            move out
+        }
+        _ => {
+            let hosts_text = read_config_file("/etc/hosts")
+            let resolv_text = read_config_file("/etc/resolv.conf")
+            resolve_host_with_config(hostname, String.as_str(hosts_text), String.as_str(resolv_text), DEFAULT_DNS_PORT)?
+        }
     }
-    let resolv_text = fs.read_to_string("/etc/resolv.conf") catch |_| {
-        String.new()
-    }
-    resolve_host_with_config(hostname, String.as_str(hosts_text), String.as_str(resolv_text), DEFAULT_DNS_PORT)?
 }
 
 // Resolves host via lookup_host and attaches port to each returned address.
@@ -902,9 +1200,12 @@ fn verify_resolve_offline_and_timeout() needs Alloc {
     assert(addr.SocketAddr.eq(in host_sas[1usize], in addr.SocketAddr.V6(addr.SocketAddrV6.localhost(8443u16))))
 
     // Silent loopback UDP socket triggers ResolveError.Timeout cleanly.
+    if target.os == .Wasi {
+        return
+    }
     var silent = udp.UdpSocket.bind_addr(addr.SocketAddr.V4(addr.SocketAddrV4.localhost(0u16))) catch |_| {
         assert(false)
-        udp.UdpSocket.{ fd: -1 }
+        udp.UdpSocket.empty()
     }
     let silent_port = udp.UdpSocket.local_port(in silent) catch |_| {
         assert(false)
@@ -1082,10 +1383,13 @@ fn serve_mock_dns_packet(in srv: udp.UdpSocket, inject_bad_txid: bool) needs All
 }
 
 test "resolve mock udp dns server returns A and AAAA over ipv4 and ipv6 nameservers" {
+    if target.os == .Wasi {
+        return
+    }
     // 1. IPv4 mock UDP DNS server with search domain, txid verification, A+AAAA, and NXDOMAIN.
     var srv4 = udp.UdpSocket.bind_addr(addr.SocketAddr.V4(addr.SocketAddrV4.localhost(0u16))) catch |_| {
         assert(false)
-        udp.UdpSocket.{ fd: -1 }
+        udp.UdpSocket.empty()
     }
     udp.UdpSocket.set_read_timeout_ms(in srv4, 5000u64) catch |_| { assert(false) }
     let port4 = udp.UdpSocket.local_port(in srv4) catch |_| {
@@ -1130,12 +1434,12 @@ test "resolve mock udp dns server returns A and AAAA over ipv4 and ipv6 nameserv
     // 2. IPv6 nameserver loopback test (skips only if kernel disables IPv6).
     var v6_unavailable = false
     var srv6 = udp.UdpSocket.bind_addr(addr.SocketAddr.V6(addr.SocketAddrV6.localhost(0u16))) catch |e| {
-        if (e == linux.EAFNOSUPPORT) or (e == linux.EADDRNOTAVAIL) {
+        if (e == errno.EAFNOSUPPORT) or (e == errno.EADDRNOTAVAIL) {
             v6_unavailable = true
         } else {
             assert(false)
         }
-        udp.UdpSocket.{ fd: -1 }
+        udp.UdpSocket.empty()
     }
     if !v6_unavailable {
         udp.UdpSocket.set_read_timeout_ms(in srv6, 5000u64) catch |_| { assert(false) }

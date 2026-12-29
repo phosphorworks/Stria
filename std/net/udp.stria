@@ -3,19 +3,38 @@
 
 module std/net/udp
 
-// Targets Linux x86-64 via std/os/linux.
+// Cross-OS UDP socket over std/os/{linux, freebsd, macos, windows}.
 
 import std/net/addr as addr
+import std/os/errno as errno
+
+@target(os = .Linux)
 import std/os/linux as linux
+
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+
+@target(os = .MacOS)
+import std/os/macos as macos
+
+@target(os = .Windows)
+import std/os/windows as windows
 
 const MAX_TIMEOUT_MS_U64: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
 
-// Owning handle for a UDP socket descriptor on Linux x86-64.
-// Dropping UdpSocket does not close its descriptor because Stria has no user-defined Drop hooks.
+// Owning handle for a UDP socket.
+// Dropping UdpSocket does not close its socket because Stria has no user-defined Drop hooks.
 // Close handles via UdpSocket.close(inout s) or defer { let _ = UdpSocket.close(inout s) } across '?' paths.
+@target(os = .Linux | .FreeBSD | .MacOS | .Wasi)
 @flat
 pub struct UdpSocket {
     fd: i32,
+}
+
+@target(os = .Windows)
+@flat
+pub struct UdpSocket {
+    win_socket: usize,
 }
 
 @flat
@@ -23,7 +42,8 @@ struct DgramBuf {
     bytes: [u8; 64],
 }
 
-fn socket_addr_from_any(raw: linux.SockAddrAnyRaw) -> addr.SocketAddr fails i32 {
+@target(os = .Linux)
+fn socket_addr_from_any_linux(raw: linux.SockAddrAnyRaw) -> addr.SocketAddr fails i32 {
     if raw.family == u16.trunc(linux.AF_INET) {
         return addr.SocketAddr.V4(addr.SocketAddrV4.new(addr.IpV4.from_u32_be(raw.ipv4_be), raw.port))
     }
@@ -35,12 +55,61 @@ fn socket_addr_from_any(raw: linux.SockAddrAnyRaw) -> addr.SocketAddr fails i32 
             raw.scope_id,
         ))
     }
-    fail linux.EAFNOSUPPORT
+    fail errno.EAFNOSUPPORT
 }
 
-fn set_timeout_option(fd: i32, optname: i32, timeout_ms: u64) fails i32 {
+@target(os = .FreeBSD)
+fn socket_addr_from_any_freebsd(raw: freebsd.SockAddrAnyRaw) -> addr.SocketAddr fails i32 {
+    if raw.family == u16.trunc(freebsd.AF_INET) {
+        return addr.SocketAddr.V4(addr.SocketAddrV4.new(addr.IpV4.from_u32_be(raw.ipv4_be), raw.port))
+    }
+    if raw.family == u16.trunc(freebsd.AF_INET6) {
+        return addr.SocketAddr.V6(addr.SocketAddrV6.new(
+            addr.Ipv6Addr.from_octets(raw.ipv6),
+            raw.port,
+            raw.flowinfo,
+            raw.scope_id,
+        ))
+    }
+    fail errno.EAFNOSUPPORT
+}
+
+@target(os = .MacOS)
+fn socket_addr_from_any_macos(raw: macos.SockAddrAnyRaw) -> addr.SocketAddr fails i32 {
+    if raw.family == u16.trunc(macos.AF_INET) {
+        return addr.SocketAddr.V4(addr.SocketAddrV4.new(addr.IpV4.from_u32_be(raw.ipv4_be), raw.port))
+    }
+    if raw.family == u16.trunc(macos.AF_INET6) {
+        return addr.SocketAddr.V6(addr.SocketAddrV6.new(
+            addr.Ipv6Addr.from_octets(raw.ipv6),
+            raw.port,
+            raw.flowinfo,
+            raw.scope_id,
+        ))
+    }
+    fail errno.EAFNOSUPPORT
+}
+
+@target(os = .Windows)
+fn socket_addr_from_any_windows(raw: windows.SockAddrAnyRaw) -> addr.SocketAddr fails i32 {
+    if raw.family == u16.trunc(windows.AF_INET) {
+        return addr.SocketAddr.V4(addr.SocketAddrV4.new(addr.IpV4.from_u32_be(raw.ipv4_be), raw.port))
+    }
+    if raw.family == u16.trunc(windows.AF_INET6) {
+        return addr.SocketAddr.V6(addr.SocketAddrV6.new(
+            addr.Ipv6Addr.from_octets(raw.ipv6),
+            raw.port,
+            raw.flowinfo,
+            raw.scope_id,
+        ))
+    }
+    fail errno.EAFNOSUPPORT
+}
+
+@target(os = .Linux)
+fn set_timeout_option_linux(fd: i32, optname: i32, timeout_ms: u64) fails i32 {
     if timeout_ms > MAX_TIMEOUT_MS_U64 {
-        fail linux.EINVAL
+        fail errno.EINVAL
     }
     let rc = linux.setsockopt_timeval_ms(fd, optname, i64.trunc(timeout_ms))
     if rc < 0 {
@@ -48,72 +117,282 @@ fn set_timeout_option(fd: i32, optname: i32, timeout_ms: u64) fails i32 {
     }
 }
 
+@target(os = .FreeBSD)
+fn set_timeout_option_freebsd(fd: i32, optname: i32, timeout_ms: u64) fails i32 {
+    if timeout_ms > MAX_TIMEOUT_MS_U64 {
+        fail errno.EINVAL
+    }
+    let rc = freebsd.setsockopt_timeval_ms(fd, optname, i64.trunc(timeout_ms))
+    if rc < 0 {
+        fail freebsd.to_portable_errno(-rc)
+    }
+}
+
+@target(os = .MacOS)
+fn set_timeout_option_macos(fd: i32, optname: i32, timeout_ms: u64) fails i32 {
+    if timeout_ms > MAX_TIMEOUT_MS_U64 {
+        fail errno.EINVAL
+    }
+    let rc = macos.setsockopt_timeval_ms(fd, optname, i64.trunc(timeout_ms))
+    if rc < 0 {
+        fail macos.to_portable_errno(-rc)
+    }
+}
+
+@target(os = .Windows)
+fn set_timeout_option_windows(sock: usize, optname: i32, timeout_ms: u64) fails i32 {
+    let rc = windows.setsockopt_timeout_ms(sock, optname, timeout_ms)
+    if rc < 0 {
+        fail windows.wsa_to_portable_errno(-rc)
+    }
+}
+
 impl UdpSocket {
-    // Binds an IPv4 UDP socket to sa with SOCK_CLOEXEC.
+    // Returns an invalid closed UdpSocket sentinel suitable for catch fallback paths.
+    pub fn empty() -> Self {
+        match target.os {
+            .Windows => Self.{ win_socket: ~0usize },
+            _ => Self.{ fd: -1 },
+        }
+    }
+
+    // Binds an IPv4 UDP socket to sa with close-on-exec.
     pub fn bind(sa: addr.SocketAddrV4) -> Self fails i32 {
         Self.bind_addr(addr.SocketAddr.V4(sa))?
     }
 
-    // Binds an IPv4 or IPv6 UDP socket to sa with SOCK_CLOEXEC.
+    // Binds an IPv4 or IPv6 UDP socket to sa with close-on-exec.
     pub fn bind_addr(sa: addr.SocketAddr) -> Self fails i32 {
-        match sa {
-            .V4(v4) => {
-                let fd = linux.socket(linux.AF_INET, linux.SOCK_DGRAM | linux.SOCK_CLOEXEC, 0)
-                if fd < 0 {
-                    fail -fd
+        match target.os {
+            .Linux => match sa {
+                .V4(v4) => {
+                    let fd = linux.socket(linux.AF_INET, linux.SOCK_DGRAM | linux.SOCK_CLOEXEC, 0)
+                    if fd < 0 {
+                        fail -fd
+                    }
+                    let brc = linux.bind_ipv4(fd, addr.IpV4.to_u32_be(v4.ip), v4.port)
+                    if brc < 0 {
+                        let _ = linux.close(fd)
+                        fail -brc
+                    }
+                    Self.{ fd: fd }
                 }
-                let brc = linux.bind_ipv4(fd, addr.IpV4.to_u32_be(v4.ip), v4.port)
-                if brc < 0 {
-                    let _ = linux.close(fd)
-                    fail -brc
+                .V6(v6) => {
+                    let fd = linux.socket(linux.AF_INET6, linux.SOCK_DGRAM | linux.SOCK_CLOEXEC, 0)
+                    if fd < 0 {
+                        fail -fd
+                    }
+                    let brc = linux.bind_v6(fd, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id)
+                    if brc < 0 {
+                        let _ = linux.close(fd)
+                        fail -brc
+                    }
+                    Self.{ fd: fd }
                 }
-                Self.{ fd: fd }
-            }
-            .V6(v6) => {
-                let fd = linux.socket(linux.AF_INET6, linux.SOCK_DGRAM | linux.SOCK_CLOEXEC, 0)
-                if fd < 0 {
-                    fail -fd
+            },
+            .FreeBSD => match sa {
+                .V4(v4) => {
+                    let fd = freebsd.socket(freebsd.AF_INET, freebsd.SOCK_DGRAM | freebsd.SOCK_CLOEXEC, 0)
+                    if fd < 0 {
+                        fail freebsd.to_portable_errno(-fd)
+                    }
+                    let brc = freebsd.bind_ipv4(fd, addr.IpV4.to_u32_be(v4.ip), v4.port)
+                    if brc < 0 {
+                        let _ = freebsd.close(fd)
+                        fail freebsd.to_portable_errno(-brc)
+                    }
+                    Self.{ fd: fd }
                 }
-                let brc = linux.bind_v6(fd, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id)
-                if brc < 0 {
-                    let _ = linux.close(fd)
-                    fail -brc
+                .V6(v6) => {
+                    let fd = freebsd.socket(freebsd.AF_INET6, freebsd.SOCK_DGRAM | freebsd.SOCK_CLOEXEC, 0)
+                    if fd < 0 {
+                        fail freebsd.to_portable_errno(-fd)
+                    }
+                    let brc = freebsd.bind_v6(fd, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id)
+                    if brc < 0 {
+                        let _ = freebsd.close(fd)
+                        fail freebsd.to_portable_errno(-brc)
+                    }
+                    Self.{ fd: fd }
                 }
-                Self.{ fd: fd }
-            }
+            },
+            .MacOS => match sa {
+                .V4(v4) => {
+                    let fd = macos.socket(macos.AF_INET, macos.SOCK_DGRAM, 0)
+                    if fd < 0 {
+                        fail macos.to_portable_errno(-fd)
+                    }
+                    let _ = macos.set_cloexec(fd)
+                    let _ = macos.set_nosigpipe(fd)
+                    let brc = macos.bind_ipv4_be(fd, addr.IpV4.to_u32_be(v4.ip), v4.port)
+                    if brc < 0 {
+                        let _ = macos.close(fd)
+                        fail macos.to_portable_errno(-brc)
+                    }
+                    Self.{ fd: fd }
+                }
+                .V6(v6) => {
+                    let fd = macos.socket(macos.AF_INET6, macos.SOCK_DGRAM, 0)
+                    if fd < 0 {
+                        fail macos.to_portable_errno(-fd)
+                    }
+                    let _ = macos.set_cloexec(fd)
+                    let _ = macos.set_nosigpipe(fd)
+                    let brc = macos.bind_v6(fd, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id)
+                    if brc < 0 {
+                        let _ = macos.close(fd)
+                        fail macos.to_portable_errno(-brc)
+                    }
+                    Self.{ fd: fd }
+                }
+            },
+            .Windows => match sa {
+                .V4(v4) => {
+                    let (src, s) = windows.socket_auto_wsa(windows.AF_INET, windows.SOCK_DGRAM, windows.IPPROTO_UDP)
+                    if src < 0 {
+                        fail windows.wsa_to_portable_errno(-src)
+                    }
+                    let brc = windows.bind_ipv4_be(s, addr.IpV4.to_u32_be(v4.ip), v4.port)
+                    if brc < 0 {
+                        let _ = windows.closesocket(s)
+                        fail windows.wsa_to_portable_errno(-brc)
+                    }
+                    Self.{ win_socket: s }
+                }
+                .V6(v6) => {
+                    let (src, s) = windows.socket_auto_wsa(windows.AF_INET6, windows.SOCK_DGRAM, windows.IPPROTO_UDP)
+                    if src < 0 {
+                        fail windows.wsa_to_portable_errno(-src)
+                    }
+                    let brc = windows.bind_v6(s, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id)
+                    if brc < 0 {
+                        let _ = windows.closesocket(s)
+                        fail windows.wsa_to_portable_errno(-brc)
+                    }
+                    Self.{ win_socket: s }
+                }
+            },
+            .Wasi => fail errno.EOPNOTSUPP,
         }
     }
 
-    // Returns the underlying raw file descriptor.
+    // Returns the underlying raw POSIX file descriptor, or -1 on Windows.
     pub fn raw_fd(in s: Self) -> i32 {
-        s.fd
+        match target.os {
+            .Windows => -1,
+            _ => s.fd,
+        }
+    }
+
+    // Returns the underlying Win64 SOCKET handle.
+    @target(os = .Windows)
+    pub fn raw_socket(in s: Self) -> usize {
+        s.win_socket
     }
 
     // Returns the bound local IPv4 socket address of s.
     pub fn local_addr(in s: Self) -> addr.SocketAddrV4 fails i32 {
-        let (rc, ip_be, port) = linux.getsockname_ipv4(s.fd)
-        if rc < 0 {
-            fail -rc
+        match target.os {
+            .Linux => {
+                let (rc, ip_be, port) = linux.getsockname_ipv4(s.fd)
+                if rc < 0 {
+                    fail -rc
+                }
+                addr.SocketAddrV4.new(addr.IpV4.from_u32_be(ip_be), port)
+            }
+            .FreeBSD => {
+                let (rc, ip_be, port) = freebsd.getsockname_ipv4(s.fd)
+                if rc < 0 {
+                    fail freebsd.to_portable_errno(-rc)
+                }
+                addr.SocketAddrV4.new(addr.IpV4.from_u32_be(ip_be), port)
+            }
+            .MacOS => {
+                let (rc, ip_be, port) = macos.getsockname_ipv4(s.fd)
+                if rc < 0 {
+                    fail macos.to_portable_errno(-rc)
+                }
+                addr.SocketAddrV4.new(addr.IpV4.from_u32_be(ip_be), port)
+            }
+            .Windows => {
+                let (rc, ip_be, port) = windows.getsockname_ipv4(s.win_socket)
+                if rc < 0 {
+                    fail windows.wsa_to_portable_errno(-rc)
+                }
+                addr.SocketAddrV4.new(addr.IpV4.from_u32_be(ip_be), port)
+            }
+            .Wasi => fail errno.EOPNOTSUPP,
         }
-        addr.SocketAddrV4.new(addr.IpV4.from_u32_be(ip_be), port)
     }
 
     // Returns the bound local IPv4 or IPv6 socket address of s.
     pub fn local_addr_any(in s: Self) -> addr.SocketAddr fails i32 {
-        let (rc, raw) = linux.getsockname_any(s.fd)
-        if rc < 0 {
-            fail -rc
+        match target.os {
+            .Linux => {
+                let (rc, raw) = linux.getsockname_any(s.fd)
+                if rc < 0 {
+                    fail -rc
+                }
+                socket_addr_from_any_linux(raw)?
+            }
+            .FreeBSD => {
+                let (rc, raw) = freebsd.getsockname_any(s.fd)
+                if rc < 0 {
+                    fail freebsd.to_portable_errno(-rc)
+                }
+                socket_addr_from_any_freebsd(raw)?
+            }
+            .MacOS => {
+                let (rc, raw) = macos.getsockname_any(s.fd)
+                if rc < 0 {
+                    fail macos.to_portable_errno(-rc)
+                }
+                socket_addr_from_any_macos(raw)?
+            }
+            .Windows => {
+                let (rc, raw) = windows.getsockname_any(s.win_socket)
+                if rc < 0 {
+                    fail windows.wsa_to_portable_errno(-rc)
+                }
+                socket_addr_from_any_windows(raw)?
+            }
+            .Wasi => fail errno.EOPNOTSUPP,
         }
-        socket_addr_from_any(raw)?
     }
 
     // Returns the connected remote peer IPv4 or IPv6 socket address of s.
     pub fn peer_addr_any(in s: Self) -> addr.SocketAddr fails i32 {
-        let (rc, raw) = linux.getpeername_any(s.fd)
-        if rc < 0 {
-            fail -rc
+        match target.os {
+            .Linux => {
+                let (rc, raw) = linux.getpeername_any(s.fd)
+                if rc < 0 {
+                    fail -rc
+                }
+                socket_addr_from_any_linux(raw)?
+            }
+            .FreeBSD => {
+                let (rc, raw) = freebsd.getpeername_any(s.fd)
+                if rc < 0 {
+                    fail freebsd.to_portable_errno(-rc)
+                }
+                socket_addr_from_any_freebsd(raw)?
+            }
+            .MacOS => {
+                let (rc, raw) = macos.getpeername_any(s.fd)
+                if rc < 0 {
+                    fail macos.to_portable_errno(-rc)
+                }
+                socket_addr_from_any_macos(raw)?
+            }
+            .Windows => {
+                let (rc, raw) = windows.getpeername_any(s.win_socket)
+                if rc < 0 {
+                    fail windows.wsa_to_portable_errno(-rc)
+                }
+                socket_addr_from_any_windows(raw)?
+            }
+            .Wasi => fail errno.EOPNOTSUPP,
         }
-        socket_addr_from_any(raw)?
     }
 
     // Returns the bound local UDP port of s for either IPv4 or IPv6.
@@ -122,112 +401,352 @@ impl UdpSocket {
         addr.SocketAddr.port(in sa)
     }
 
-    // Sends a datagram to IPv4 target and returns the byte count sent.
-    pub fn send_to(in s: Self, data: view [u8], target: addr.SocketAddrV4) -> usize fails i32 {
-        let nw = linux.sendto_ipv4(s.fd, data, 0, addr.IpV4.to_u32_be(target.ip), target.port)
-        if nw < 0i64 {
-            fail i32.trunc(-nw)
-        }
-        usize.trunc(nw)
+    // Sends a datagram to IPv4 dest and returns the byte count sent.
+    pub fn send_to(in s: Self, data: view [u8], dest: addr.SocketAddrV4) -> usize fails i32 {
+        Self.send_to_addr(in s, data, addr.SocketAddr.V4(dest))?
     }
 
     // Sends a datagram to an IPv4 or IPv6 destination and returns the byte count sent.
     pub fn send_to_addr(in s: Self, data: view [u8], dest: addr.SocketAddr) -> usize fails i32 {
-        let nw = match dest {
-            .V4(v4) => linux.sendto_ipv4(s.fd, data, 0, addr.IpV4.to_u32_be(v4.ip), v4.port),
-            .V6(v6) => linux.sendto_v6(s.fd, data, 0, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id),
+        match target.os {
+            .Linux => {
+                let nw = match dest {
+                    .V4(v4) => linux.sendto_ipv4(s.fd, data, 0, addr.IpV4.to_u32_be(v4.ip), v4.port),
+                    .V6(v6) => linux.sendto_v6(s.fd, data, 0, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id),
+                }
+                if nw < 0i64 {
+                    fail i32.trunc(-nw)
+                }
+                usize.trunc(nw)
+            }
+            .FreeBSD => {
+                let nw = match dest {
+                    .V4(v4) => freebsd.sendto_ipv4(s.fd, data, 0, addr.IpV4.to_u32_be(v4.ip), v4.port),
+                    .V6(v6) => freebsd.sendto_v6(s.fd, data, 0, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id),
+                }
+                if nw < 0i64 {
+                    fail freebsd.to_portable_errno(i32.trunc(-nw))
+                }
+                usize.trunc(nw)
+            }
+            .MacOS => {
+                let nw = match dest {
+                    .V4(v4) => macos.sendto_ipv4(s.fd, data, 0, addr.IpV4.to_u32_be(v4.ip), v4.port),
+                    .V6(v6) => macos.sendto_v6(s.fd, data, 0, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id),
+                }
+                if nw < 0i64 {
+                    fail macos.to_portable_errno(i32.trunc(-nw))
+                }
+                usize.trunc(nw)
+            }
+            .Windows => {
+                let nw = match dest {
+                    .V4(v4) => windows.sendto_ipv4(s.win_socket, data, 0, addr.IpV4.to_u32_be(v4.ip), v4.port),
+                    .V6(v6) => windows.sendto_v6(s.win_socket, data, 0, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id),
+                }
+                if nw < 0 {
+                    fail windows.wsa_to_portable_errno(-nw)
+                }
+                usize.trunc(nw)
+            }
+            .Wasi => fail errno.EOPNOTSUPP,
         }
-        if nw < 0i64 {
-            fail i32.trunc(-nw)
-        }
-        usize.trunc(nw)
     }
 
     // Receives an IPv4 datagram into buf and returns the byte count and sender address.
     pub fn recv_from(in s: Self, inout buf: view mut [u8]) -> (usize, addr.SocketAddrV4) fails i32 {
-        let (nr, ip_be, port) = linux.recvfrom_ipv4(s.fd, inout buf, 0)
-        if nr < 0i64 {
-            fail i32.trunc(-nr)
+        match target.os {
+            .Linux => {
+                let (nr, ip_be, port) = linux.recvfrom_ipv4(s.fd, inout buf, 0)
+                if nr < 0i64 {
+                    fail i32.trunc(-nr)
+                }
+                (usize.trunc(nr), addr.SocketAddrV4.new(addr.IpV4.from_u32_be(ip_be), port))
+            }
+            .FreeBSD => {
+                let (nr, ip_be, port) = freebsd.recvfrom_ipv4(s.fd, inout buf, 0)
+                if nr < 0i64 {
+                    fail freebsd.to_portable_errno(i32.trunc(-nr))
+                }
+                (usize.trunc(nr), addr.SocketAddrV4.new(addr.IpV4.from_u32_be(ip_be), port))
+            }
+            .MacOS => {
+                let (nr, ip_be, port) = macos.recvfrom_ipv4(s.fd, inout buf, 0)
+                if nr < 0i64 {
+                    fail macos.to_portable_errno(i32.trunc(-nr))
+                }
+                (usize.trunc(nr), addr.SocketAddrV4.new(addr.IpV4.from_u32_be(ip_be), port))
+            }
+            .Windows => {
+                let (nr, ip_be, port) = windows.recvfrom_ipv4(s.win_socket, inout buf, 0)
+                if nr < 0 {
+                    fail windows.wsa_to_portable_errno(-nr)
+                }
+                (usize.trunc(nr), addr.SocketAddrV4.new(addr.IpV4.from_u32_be(ip_be), port))
+            }
+            .Wasi => fail errno.EOPNOTSUPP,
         }
-        (usize.trunc(nr), addr.SocketAddrV4.new(addr.IpV4.from_u32_be(ip_be), port))
     }
 
     // Receives an IPv4 or IPv6 datagram into buf and returns the byte count and sender address.
     pub fn recv_from_addr(in s: Self, inout buf: view mut [u8]) -> (usize, addr.SocketAddr) fails i32 {
-        let (nr, raw) = linux.recvfrom_any(s.fd, inout buf, 0)
-        if nr < 0i64 {
-            fail i32.trunc(-nr)
+        match target.os {
+            .Linux => {
+                let (nr, raw) = linux.recvfrom_any(s.fd, inout buf, 0)
+                if nr < 0i64 {
+                    fail i32.trunc(-nr)
+                }
+                let sender = socket_addr_from_any_linux(raw)?
+                (usize.trunc(nr), sender)
+            }
+            .FreeBSD => {
+                let (nr, raw) = freebsd.recvfrom_any(s.fd, inout buf, 0)
+                if nr < 0i64 {
+                    fail freebsd.to_portable_errno(i32.trunc(-nr))
+                }
+                let sender = socket_addr_from_any_freebsd(raw)?
+                (usize.trunc(nr), sender)
+            }
+            .MacOS => {
+                let (nr, raw) = macos.recvfrom_any(s.fd, inout buf, 0)
+                if nr < 0i64 {
+                    fail macos.to_portable_errno(i32.trunc(-nr))
+                }
+                let sender = socket_addr_from_any_macos(raw)?
+                (usize.trunc(nr), sender)
+            }
+            .Windows => {
+                let (nr, raw) = windows.recvfrom_any(s.win_socket, inout buf, 0)
+                if nr < 0 {
+                    fail windows.wsa_to_portable_errno(-nr)
+                }
+                let sender = socket_addr_from_any_windows(raw)?
+                (usize.trunc(nr), sender)
+            }
+            .Wasi => fail errno.EOPNOTSUPP,
         }
-        let sender = socket_addr_from_any(raw)?
-        (usize.trunc(nr), sender)
     }
 
     // Connects UDP socket s to default remote peer dest for send and recv.
     pub fn connect_addr(in s: Self, dest: addr.SocketAddr) fails i32 {
-        let rc = match dest {
-            .V4(v4) => linux.connect_ipv4(s.fd, addr.IpV4.to_u32_be(v4.ip), v4.port),
-            .V6(v6) => linux.connect_v6(s.fd, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id),
-        }
-        if rc < 0 {
-            fail -rc
+        match target.os {
+            .Linux => {
+                let rc = match dest {
+                    .V4(v4) => linux.connect_ipv4(s.fd, addr.IpV4.to_u32_be(v4.ip), v4.port),
+                    .V6(v6) => linux.connect_v6(s.fd, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id),
+                }
+                if rc < 0 {
+                    fail -rc
+                }
+            }
+            .FreeBSD => {
+                let rc = match dest {
+                    .V4(v4) => freebsd.connect_ipv4(s.fd, addr.IpV4.to_u32_be(v4.ip), v4.port),
+                    .V6(v6) => freebsd.connect_v6(s.fd, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id),
+                }
+                if rc < 0 {
+                    fail freebsd.to_portable_errno(-rc)
+                }
+            }
+            .MacOS => {
+                let rc = match dest {
+                    .V4(v4) => macos.connect_ipv4_be(s.fd, addr.IpV4.to_u32_be(v4.ip), v4.port),
+                    .V6(v6) => macos.connect_v6(s.fd, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id),
+                }
+                if rc < 0 {
+                    fail macos.to_portable_errno(-rc)
+                }
+            }
+            .Windows => {
+                let rc = match dest {
+                    .V4(v4) => windows.connect_ipv4_be(s.win_socket, addr.IpV4.to_u32_be(v4.ip), v4.port),
+                    .V6(v6) => windows.connect_v6(s.win_socket, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id),
+                }
+                if rc < 0 {
+                    fail windows.wsa_to_portable_errno(-rc)
+                }
+            }
+            .Wasi => fail errno.EOPNOTSUPP,
         }
     }
 
     // Sends a datagram on a connected UDP socket and returns the byte count sent.
     pub fn send(in s: Self, data: view [u8]) -> usize fails i32 {
-        let nw = linux.send(s.fd, data, linux.MSG_NOSIGNAL)
-        if nw < 0i64 {
-            fail i32.trunc(-nw)
+        match target.os {
+            .Linux => {
+                let nw = linux.send(s.fd, data, linux.MSG_NOSIGNAL)
+                if nw < 0i64 {
+                    fail i32.trunc(-nw)
+                }
+                usize.trunc(nw)
+            }
+            .FreeBSD => {
+                let nw = freebsd.send(s.fd, data, freebsd.MSG_NOSIGNAL)
+                if nw < 0i64 {
+                    fail freebsd.to_portable_errno(i32.trunc(-nw))
+                }
+                usize.trunc(nw)
+            }
+            .MacOS => {
+                let nw = macos.send(s.fd, data, 0)
+                if nw < 0i64 {
+                    fail macos.to_portable_errno(i32.trunc(-nw))
+                }
+                usize.trunc(nw)
+            }
+            .Windows => {
+                let nw = windows.send(s.win_socket, data, 0)
+                if nw < 0 {
+                    fail windows.wsa_to_portable_errno(-nw)
+                }
+                usize.trunc(nw)
+            }
+            .Wasi => fail errno.EOPNOTSUPP,
         }
-        usize.trunc(nw)
     }
 
     // Receives a datagram on a connected UDP socket into buf and returns the byte count received.
     pub fn recv(in s: Self, inout buf: view mut [u8]) -> usize fails i32 {
-        let nr = linux.recv(s.fd, inout buf, 0)
-        if nr < 0i64 {
-            fail i32.trunc(-nr)
+        match target.os {
+            .Linux => {
+                let nr = linux.recv(s.fd, inout buf, 0)
+                if nr < 0i64 {
+                    fail i32.trunc(-nr)
+                }
+                usize.trunc(nr)
+            }
+            .FreeBSD => {
+                let nr = freebsd.recv(s.fd, inout buf, 0)
+                if nr < 0i64 {
+                    fail freebsd.to_portable_errno(i32.trunc(-nr))
+                }
+                usize.trunc(nr)
+            }
+            .MacOS => {
+                let nr = macos.recv(s.fd, inout buf, 0)
+                if nr < 0i64 {
+                    fail macos.to_portable_errno(i32.trunc(-nr))
+                }
+                usize.trunc(nr)
+            }
+            .Windows => {
+                let nr = windows.recv(s.win_socket, inout buf, 0)
+                if nr < 0 {
+                    fail windows.wsa_to_portable_errno(-nr)
+                }
+                usize.trunc(nr)
+            }
+            .Wasi => fail errno.EOPNOTSUPP,
         }
-        usize.trunc(nr)
     }
 
     // Sets SO_RCVTIMEO on socket s in milliseconds (0 disables the timeout).
     pub fn set_read_timeout_ms(in s: Self, timeout_ms: u64) fails i32 {
-        set_timeout_option(s.fd, linux.SO_RCVTIMEO, timeout_ms)?
+        match target.os {
+            .Linux => set_timeout_option_linux(s.fd, linux.SO_RCVTIMEO, timeout_ms)?,
+            .FreeBSD => set_timeout_option_freebsd(s.fd, freebsd.SO_RCVTIMEO, timeout_ms)?,
+            .MacOS => set_timeout_option_macos(s.fd, macos.SO_RCVTIMEO, timeout_ms)?,
+            .Windows => set_timeout_option_windows(s.win_socket, windows.SO_RCVTIMEO, timeout_ms)?,
+            .Wasi => fail errno.EOPNOTSUPP,
+        }
     }
 
     // Sets SO_SNDTIMEO on socket s in milliseconds (0 disables the timeout).
     pub fn set_write_timeout_ms(in s: Self, timeout_ms: u64) fails i32 {
-        set_timeout_option(s.fd, linux.SO_SNDTIMEO, timeout_ms)?
+        match target.os {
+            .Linux => set_timeout_option_linux(s.fd, linux.SO_SNDTIMEO, timeout_ms)?,
+            .FreeBSD => set_timeout_option_freebsd(s.fd, freebsd.SO_SNDTIMEO, timeout_ms)?,
+            .MacOS => set_timeout_option_macos(s.fd, macos.SO_SNDTIMEO, timeout_ms)?,
+            .Windows => set_timeout_option_windows(s.win_socket, windows.SO_SNDTIMEO, timeout_ms)?,
+            .Wasi => fail errno.EOPNOTSUPP,
+        }
     }
 
-    // Enables or disables O_NONBLOCK on socket s.
+    // Enables or disables non-blocking mode on socket s.
     pub fn set_nonblocking(in s: Self, nonblocking: bool) fails i32 {
-        let rc = linux.set_nonblocking(s.fd, nonblocking)
-        if rc < 0 {
-            fail -rc
+        match target.os {
+            .Linux => {
+                let rc = linux.set_nonblocking(s.fd, nonblocking)
+                if rc < 0 {
+                    fail -rc
+                }
+            }
+            .FreeBSD => {
+                let rc = freebsd.set_nonblocking(s.fd, nonblocking)
+                if rc < 0 {
+                    fail freebsd.to_portable_errno(-rc)
+                }
+            }
+            .MacOS => {
+                let rc = macos.set_nonblocking(s.fd, nonblocking)
+                if rc < 0 {
+                    fail macos.to_portable_errno(-rc)
+                }
+            }
+            .Windows => {
+                let rc = windows.set_nonblocking(s.win_socket, nonblocking)
+                if rc < 0 {
+                    fail windows.wsa_to_portable_errno(-rc)
+                }
+            }
+            .Wasi => fail errno.EOPNOTSUPP,
         }
     }
 
-    // Closes socket s and marks its descriptor invalid.
+    // Closes socket s and marks its handle invalid.
     pub fn close(inout s: Self) -> i32 {
-        if s.fd < 0 {
-            return 0
+        match target.os {
+            .Linux => {
+                if s.fd < 0 {
+                    return 0
+                }
+                let rc = linux.close(s.fd)
+                s.fd = -1
+                rc
+            }
+            .FreeBSD => {
+                if s.fd < 0 {
+                    return 0
+                }
+                let rc = freebsd.close(s.fd)
+                s.fd = -1
+                if rc < 0 { -freebsd.to_portable_errno(-rc) } else { 0 }
+            }
+            .MacOS => {
+                if s.fd < 0 {
+                    return 0
+                }
+                let rc = macos.close(s.fd)
+                s.fd = -1
+                if rc < 0 { -macos.to_portable_errno(-rc) } else { 0 }
+            }
+            .Windows => {
+                if !windows.is_valid_socket(s.win_socket) {
+                    return 0
+                }
+                let rc = windows.closesocket(s.win_socket)
+                s.win_socket = ~0usize
+                if rc < 0 { -windows.wsa_to_portable_errno(-rc) } else { 0 }
+            }
+            .Wasi => {
+                s.fd = -1
+                0
+            }
         }
-        let rc = linux.close(s.fd)
-        s.fd = -1
-        rc
     }
 }
 
 test "udp loopback sockets exchange datagrams on ephemeral ports" {
+    if target.os == .Wasi {
+        return
+    }
     var a = UdpSocket.bind(addr.SocketAddrV4.localhost(0u16)) catch |_| {
         assert(false)
-        UdpSocket.{ fd: -1 }
+        UdpSocket.empty()
     }
     var b = UdpSocket.bind(addr.SocketAddrV4.localhost(0u16)) catch |_| {
         assert(false)
-        UdpSocket.{ fd: -1 }
+        UdpSocket.empty()
     }
     let port_a = UdpSocket.local_port(in a) catch |_| {
         assert(false)
@@ -275,13 +794,16 @@ test "udp loopback sockets exchange datagrams on ephemeral ports" {
 }
 
 test "udp dual-stack connected sockets and timeouts work on ipv4 and ipv6" {
+    if target.os == .Wasi {
+        return
+    }
     var a4 = UdpSocket.bind_addr(addr.SocketAddr.V4(addr.SocketAddrV4.localhost(0u16))) catch |_| {
         assert(false)
-        UdpSocket.{ fd: -1 }
+        UdpSocket.empty()
     }
     var b4 = UdpSocket.bind_addr(addr.SocketAddr.V4(addr.SocketAddrV4.localhost(0u16))) catch |_| {
         assert(false)
-        UdpSocket.{ fd: -1 }
+        UdpSocket.empty()
     }
     let la4 = UdpSocket.local_addr_any(in a4) catch |_| {
         assert(false)
@@ -292,14 +814,14 @@ test "udp dual-stack connected sockets and timeouts work on ipv4 and ipv6" {
         addr.SocketAddr.V4(addr.SocketAddrV4.localhost(0u16))
     }
 
-    // Timeout on silent socket fails with EAGAIN / EWOULDBLOCK.
+    // Timeout on silent socket fails with EAGAIN / EWOULDBLOCK / ETIMEDOUT.
     UdpSocket.set_read_timeout_ms(in b4, 30u64) catch |_| { assert(false) }
     UdpSocket.set_write_timeout_ms(in a4, 500u64) catch |_| { assert(false) }
     var buf = DgramBuf.{ ..zeroed }
     var bs = Slice.as_mut(inout buf.bytes)
     var saw_timeout = false
     let _ = UdpSocket.recv_from_addr(in b4, inout bs) catch |e| {
-        saw_timeout = (e == linux.EAGAIN) or (e == linux.EWOULDBLOCK)
+        saw_timeout = (e == errno.EAGAIN) or (e == errno.EWOULDBLOCK) or (e == errno.ETIMEDOUT)
         (0usize, lb4)
     }
     assert(saw_timeout)
@@ -337,7 +859,9 @@ test "udp dual-stack connected sockets and timeouts work on ipv4 and ipv6" {
     }
     assert(got0 == 0usize)
 
-    assert(UdpSocket.raw_fd(in a4) >= 0)
+    if target.os != .Windows {
+        assert(UdpSocket.raw_fd(in a4) >= 0)
+    }
     UdpSocket.set_nonblocking(in a4, true) catch |_| { assert(false) }
     UdpSocket.set_nonblocking(in a4, false) catch |_| { assert(false) }
     assert(UdpSocket.close(inout a4) == 0)
@@ -347,17 +871,17 @@ test "udp dual-stack connected sockets and timeouts work on ipv4 and ipv6" {
     // IPv6 loopback UDP exchange (skips only if kernel disables IPv6).
     var v6_unavailable = false
     var a6 = UdpSocket.bind_addr(addr.SocketAddr.V6(addr.SocketAddrV6.localhost(0u16))) catch |e| {
-        if (e == linux.EAFNOSUPPORT) or (e == linux.EADDRNOTAVAIL) {
+        if (e == errno.EAFNOSUPPORT) or (e == errno.EADDRNOTAVAIL) {
             v6_unavailable = true
         } else {
             assert(false)
         }
-        UdpSocket.{ fd: -1 }
+        UdpSocket.empty()
     }
     if !v6_unavailable {
         var b6 = UdpSocket.bind_addr(addr.SocketAddr.V6(addr.SocketAddrV6.localhost(0u16))) catch |_| {
             assert(false)
-            UdpSocket.{ fd: -1 }
+            UdpSocket.empty()
         }
         let la6 = UdpSocket.local_addr_any(in a6) catch |_| {
             assert(false)

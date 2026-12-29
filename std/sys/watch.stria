@@ -3,32 +3,50 @@
 
 module std/sys/watch
 
-// Targets Linux x86-64 via std/os/linux.
+// Cross-OS filesystem event watcher using inotify on Linux, kqueue EVFILT_VNODE on FreeBSD and macOS,
+// and returning errno.EOPNOTSUPP on Windows and WASI.
 
+import std/os/errno as errno
+
+@target(os = .Linux)
 import std/os/linux as linux
 
-pub const IN_MODIFY: u32 = linux.IN_MODIFY
-pub const IN_ATTRIB: u32 = linux.IN_ATTRIB
-pub const IN_CLOSE_WRITE: u32 = linux.IN_CLOSE_WRITE
-pub const IN_MOVED_FROM: u32 = linux.IN_MOVED_FROM
-pub const IN_MOVED_TO: u32 = linux.IN_MOVED_TO
-pub const IN_CREATE: u32 = linux.IN_CREATE
-pub const IN_DELETE: u32 = linux.IN_DELETE
-pub const IN_UNMOUNT: u32 = linux.IN_UNMOUNT
-pub const IN_Q_OVERFLOW: u32 = linux.IN_Q_OVERFLOW
-pub const IN_IGNORED: u32 = linux.IN_IGNORED
-pub const IN_ISDIR: u32 = linux.IN_ISDIR
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+
+@target(os = .MacOS)
+import std/os/macos as macos
+
+pub const IN_MODIFY: u32 = 0x00000002u32
+pub const IN_ATTRIB: u32 = 0x00000004u32
+pub const IN_CLOSE_WRITE: u32 = 0x00000008u32
+pub const IN_MOVED_FROM: u32 = 0x00000040u32
+pub const IN_MOVED_TO: u32 = 0x00000080u32
+pub const IN_CREATE: u32 = 0x00000100u32
+pub const IN_DELETE: u32 = 0x00000200u32
+pub const IN_UNMOUNT: u32 = 0x00002000u32
+pub const IN_Q_OVERFLOW: u32 = 0x00004000u32
+pub const IN_IGNORED: u32 = 0x00008000u32
+pub const IN_ISDIR: u32 = 0x40000000u32
 
 const INOTIFY_HEADER_BYTES: usize = 16usize
 const MAX_POLL_READS: usize = 64usize
+const KQUEUE_MAX_EVENTS: usize = 64usize
 
-// Non-blocking Linux inotify watcher handle.
+// Non-blocking filesystem watcher handle (inotify fd on Linux, kqueue fd plus tracked vnode fds on FreeBSD and macOS).
+@target(os = .Linux | .Windows | .Wasi)
 @flat
 pub struct Watcher {
     fd: i32,
 }
 
-// Decoded filesystem watch event from struct inotify_event.
+@target(os = .FreeBSD | .MacOS)
+pub struct Watcher {
+    fd: i32,
+    vfds: Vec[i32],
+}
+
+// Decoded filesystem watch event.
 pub struct Event {
     wd: i32,
     mask: u32,
@@ -38,6 +56,16 @@ pub struct Event {
 
 @flat @align(4)
 struct EventReadBuf {
+    bytes: [u8; 4096],
+}
+
+@flat @align(8)
+struct KeventChangeBuf {
+    bytes: [u8; 64],
+}
+
+@flat @align(8)
+struct KeventOutBuf {
     bytes: [u8; 4096],
 }
 
@@ -57,102 +85,482 @@ fn read_le_i32(buf: view [u8], off: usize) -> i32 {
     bitcast.[i32](read_le_u32(buf, off))
 }
 
-impl Watcher {
-    // Creates a non-blocking, close-on-exec inotify watcher.
-    pub fn new() -> Watcher fails i32 {
-        let fd = linux.inotify_init1(linux.IN_CLOEXEC | linux.IN_NONBLOCK)
-        if fd < 0 {
-            fail -fd
+@target(os = .FreeBSD)
+fn mask_to_freebsd_vnode_fflags(mask: u32) -> u32 {
+    var ff: u32 = 0u32
+    if (mask & (IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE)) != 0u32 {
+        ff = ff | freebsd.NOTE_WRITE | freebsd.NOTE_EXTEND
+    }
+    if (mask & IN_ATTRIB) != 0u32 {
+        ff = ff | freebsd.NOTE_ATTRIB
+    }
+    if (mask & IN_DELETE) != 0u32 {
+        ff = ff | freebsd.NOTE_DELETE
+    }
+    if (mask & (IN_MOVED_FROM | IN_MOVED_TO)) != 0u32 {
+        ff = ff | freebsd.NOTE_RENAME
+    }
+    if ff == 0u32 {
+        ff = freebsd.NOTE_WRITE | freebsd.NOTE_EXTEND | freebsd.NOTE_ATTRIB | freebsd.NOTE_DELETE | freebsd.NOTE_RENAME
+    }
+    ff
+}
+
+@target(os = .FreeBSD)
+fn freebsd_vnode_fflags_to_mask(ff: u32) -> u32 {
+    var mask: u32 = 0u32
+    if (ff & (freebsd.NOTE_WRITE | freebsd.NOTE_EXTEND)) != 0u32 {
+        mask = mask | IN_MODIFY | IN_CREATE
+    }
+    if (ff & freebsd.NOTE_ATTRIB) != 0u32 {
+        mask = mask | IN_ATTRIB
+    }
+    if (ff & freebsd.NOTE_DELETE) != 0u32 {
+        mask = mask | IN_DELETE
+    }
+    if (ff & freebsd.NOTE_RENAME) != 0u32 {
+        mask = mask | IN_MOVED_FROM | IN_MOVED_TO
+    }
+    if (ff & freebsd.NOTE_REVOKE) != 0u32 {
+        mask = mask | IN_UNMOUNT
+    }
+    mask
+}
+
+@target(os = .MacOS)
+fn mask_to_macos_vnode_fflags(mask: u32) -> u32 {
+    var ff: u32 = 0u32
+    if (mask & (IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE)) != 0u32 {
+        ff = ff | macos.NOTE_WRITE | macos.NOTE_EXTEND
+    }
+    if (mask & IN_ATTRIB) != 0u32 {
+        ff = ff | macos.NOTE_ATTRIB
+    }
+    if (mask & IN_DELETE) != 0u32 {
+        ff = ff | macos.NOTE_DELETE
+    }
+    if (mask & (IN_MOVED_FROM | IN_MOVED_TO)) != 0u32 {
+        ff = ff | macos.NOTE_RENAME
+    }
+    if ff == 0u32 {
+        ff = macos.NOTE_WRITE | macos.NOTE_EXTEND | macos.NOTE_ATTRIB | macos.NOTE_DELETE | macos.NOTE_RENAME
+    }
+    ff
+}
+
+@target(os = .MacOS)
+fn macos_vnode_fflags_to_mask(ff: u32) -> u32 {
+    var mask: u32 = 0u32
+    if (ff & (macos.NOTE_WRITE | macos.NOTE_EXTEND)) != 0u32 {
+        mask = mask | IN_MODIFY | IN_CREATE
+    }
+    if (ff & macos.NOTE_ATTRIB) != 0u32 {
+        mask = mask | IN_ATTRIB
+    }
+    if (ff & macos.NOTE_DELETE) != 0u32 {
+        mask = mask | IN_DELETE
+    }
+    if (ff & macos.NOTE_RENAME) != 0u32 {
+        mask = mask | IN_MOVED_FROM | IN_MOVED_TO
+    }
+    if (ff & macos.NOTE_REVOKE) != 0u32 {
+        mask = mask | IN_UNMOUNT
+    }
+    mask
+}
+
+@target(os = .FreeBSD | .MacOS)
+fn find_vfd_index(in vfds: Vec[i32], wd: i32) -> Option[usize] {
+    let n = Vec.len(vfds)
+    for i in 0usize..n {
+        if vfds[i] == wd {
+            return Option.[usize].Some(i)
         }
-        Watcher.{ fd: fd }
+    }
+    Option.[usize].None
+}
+
+@target(os = .FreeBSD | .MacOS)
+fn swap_remove_vfd(inout vfds: Vec[i32], idx: usize) {
+    let n = Vec.len(vfds)
+    if idx >= n {
+        return
+    }
+    let last = n - 1usize
+    if idx != last {
+        vfds[idx] = vfds[last]
+    }
+    let _ = Vec.pop(inout vfds)
+}
+
+impl Watcher {
+    // Returns an invalid closed Watcher sentinel suitable for catch fallback paths.
+    pub fn empty() -> Watcher {
+        match target.os {
+            .FreeBSD | .MacOS => Watcher.{ fd: -1, vfds: Vec.[i32].new() },
+            _ => Watcher.{ fd: -1 },
+        }
+    }
+
+    // Creates a non-blocking, close-on-exec filesystem watcher.
+    pub fn new() -> Watcher fails i32 {
+        match target.os {
+            .Linux => {
+                let fd = linux.inotify_init1(linux.IN_CLOEXEC | linux.IN_NONBLOCK)
+                if fd < 0 {
+                    fail -fd
+                }
+                Watcher.{ fd: fd }
+            }
+            .FreeBSD => {
+                let kq = freebsd.kqueue()
+                if kq < 0 {
+                    fail freebsd.to_portable_errno(-kq)
+                }
+                let _ = freebsd.fcntl_setfd(kq, freebsd.FD_CLOEXEC)
+                Watcher.{ fd: kq, vfds: Vec.[i32].new() }
+            }
+            .MacOS => {
+                let kq = macos.kqueue()
+                if kq < 0 {
+                    fail macos.to_portable_errno(-kq)
+                }
+                let _ = macos.set_cloexec(kq)
+                Watcher.{ fd: kq, vfds: Vec.[i32].new() }
+            }
+            _ => fail errno.EOPNOTSUPP,
+        }
     }
 
     // Adds a watch on path with event mask and returns the watch descriptor.
-    pub fn add(in w: Watcher, path: Str, mask: u32) -> i32 fails i32 {
-        if w.fd < 0 {
-            fail linux.EBADF
+    pub fn add(inout w: Watcher, path: Str, mask: u32) -> i32 needs Alloc fails i32 {
+        match target.os {
+            .Linux => {
+                if w.fd < 0 {
+                    fail errno.EBADF
+                }
+                let wd = linux.inotify_add_watch(w.fd, path, mask)
+                if wd < 0 {
+                    fail -wd
+                }
+                wd
+            }
+            .FreeBSD => {
+                if w.fd < 0 {
+                    fail errno.EBADF
+                }
+                if mask == 0u32 {
+                    fail errno.EINVAL
+                }
+                let vfd = freebsd.openat(freebsd.AT_FDCWD, path, freebsd.O_RDONLY | freebsd.O_CLOEXEC, 0u32)
+                if vfd < 0 {
+                    fail freebsd.to_portable_errno(-vfd)
+                }
+                let ev = freebsd.Kevent.{
+                    ident: u64.from(u32.trunc(vfd)),
+                    filter: freebsd.EVFILT_VNODE,
+                    flags: freebsd.EV_ADD | freebsd.EV_ENABLE | freebsd.EV_CLEAR,
+                    fflags: mask_to_freebsd_vnode_fflags(mask),
+                    data: 0i64,
+                    udata: 0u64,
+                }
+                var chg = KeventChangeBuf.{ ..zeroed }
+                var cm = Slice.as_mut(inout chg.bytes)
+                let enc = freebsd.encode_kevent(inout cm, 0usize, ev)
+                if enc < 0 {
+                    let _ = freebsd.close(vfd)
+                    fail freebsd.to_portable_errno(-enc)
+                }
+                var out_buf = KeventChangeBuf.{ ..zeroed }
+                var om = Slice.as_mut(inout out_buf.bytes)
+                let rc = freebsd.kevent(w.fd, Slice.as_view(chg.bytes), 1, inout om, 0, 0i64)
+                if rc < 0 {
+                    let _ = freebsd.close(vfd)
+                    fail freebsd.to_portable_errno(-rc)
+                }
+                Vec.push(inout w.vfds, vfd)
+                vfd
+            }
+            .MacOS => {
+                if w.fd < 0 {
+                    fail errno.EBADF
+                }
+                if mask == 0u32 {
+                    fail errno.EINVAL
+                }
+                let vfd = macos.open(path, macos.O_EVTONLY | macos.O_CLOEXEC, 0u32)
+                if vfd < 0 {
+                    fail macos.to_portable_errno(-vfd)
+                }
+                let ev = macos.make_kevent(
+                    usize.trunc(vfd),
+                    macos.EVFILT_VNODE,
+                    macos.EV_ADD | macos.EV_ENABLE | macos.EV_CLEAR,
+                    mask_to_macos_vnode_fflags(mask),
+                    0isize,
+                    0usize,
+                )
+                var chg = KeventChangeBuf.{ ..zeroed }
+                var cm = Slice.sub(Slice.as_mut(inout chg.bytes), 0usize, macos.KEVENT_SIZE)
+                let enc = macos.encode_kevent(inout cm, 0usize, ev)
+                if enc < 0 {
+                    let _ = macos.close(vfd)
+                    fail macos.to_portable_errno(-enc)
+                }
+                var out_buf = KeventChangeBuf.{ ..zeroed }
+                var om = Slice.sub(Slice.as_mut(inout out_buf.bytes), 0usize, macos.KEVENT_SIZE)
+                let rc = macos.kevent(w.fd, Slice.sub(Slice.as_view(chg.bytes), 0usize, macos.KEVENT_SIZE), 1, inout om, 0, 0i64)
+                if rc < 0 {
+                    let _ = macos.close(vfd)
+                    fail macos.to_portable_errno(-rc)
+                }
+                Vec.push(inout w.vfds, vfd)
+                vfd
+            }
+            _ => fail errno.EOPNOTSUPP,
         }
-        let wd = linux.inotify_add_watch(w.fd, path, mask)
-        if wd < 0 {
-            fail -wd
-        }
-        wd
     }
 
-    // Removes watch descriptor wd from watcher w and returns 0 or negative errno.
-    pub fn remove(in w: Watcher, wd: i32) -> i32 {
-        if w.fd < 0 {
-            return -linux.EBADF
+    // Removes watch descriptor wd from watcher w and returns 0 or negative portable errno.
+    pub fn remove(inout w: Watcher, wd: i32) -> i32 {
+        match target.os {
+            .Linux => {
+                if w.fd < 0 {
+                    return -errno.EBADF
+                }
+                linux.inotify_rm_watch(w.fd, wd)
+            }
+            .FreeBSD => {
+                if (w.fd < 0) or (wd < 0) {
+                    return -errno.EBADF
+                }
+                let idx = match find_vfd_index(in w.vfds, wd) {
+                    .Some(i) => i,
+                    .None => {
+                        return -errno.EBADF
+                    }
+                }
+                let ev = freebsd.Kevent.{
+                    ident: u64.from(u32.trunc(wd)),
+                    filter: freebsd.EVFILT_VNODE,
+                    flags: freebsd.EV_DELETE,
+                    fflags: 0u32,
+                    data: 0i64,
+                    udata: 0u64,
+                }
+                var chg = KeventChangeBuf.{ ..zeroed }
+                var cm = Slice.as_mut(inout chg.bytes)
+                let enc = freebsd.encode_kevent(inout cm, 0usize, ev)
+                if enc < 0 {
+                    return -freebsd.to_portable_errno(-enc)
+                }
+                var out_buf = KeventChangeBuf.{ ..zeroed }
+                var om = Slice.as_mut(inout out_buf.bytes)
+                let krc = freebsd.kevent(w.fd, Slice.as_view(chg.bytes), 1, inout om, 0, 0i64)
+                if krc < 0 {
+                    return -freebsd.to_portable_errno(-krc)
+                }
+                swap_remove_vfd(inout w.vfds, idx)
+                let rc = freebsd.close(wd)
+                if rc < 0 { -freebsd.to_portable_errno(-rc) } else { 0 }
+            }
+            .MacOS => {
+                if (w.fd < 0) or (wd < 0) {
+                    return -errno.EBADF
+                }
+                let idx = match find_vfd_index(in w.vfds, wd) {
+                    .Some(i) => i,
+                    .None => {
+                        return -errno.EBADF
+                    }
+                }
+                let ev = macos.make_kevent(usize.trunc(wd), macos.EVFILT_VNODE, macos.EV_DELETE, 0u32, 0isize, 0usize)
+                var chg = KeventChangeBuf.{ ..zeroed }
+                var cm = Slice.sub(Slice.as_mut(inout chg.bytes), 0usize, macos.KEVENT_SIZE)
+                let enc = macos.encode_kevent(inout cm, 0usize, ev)
+                if enc < 0 {
+                    return -macos.to_portable_errno(-enc)
+                }
+                var out_buf = KeventChangeBuf.{ ..zeroed }
+                var om = Slice.sub(Slice.as_mut(inout out_buf.bytes), 0usize, macos.KEVENT_SIZE)
+                let krc = macos.kevent(w.fd, Slice.sub(Slice.as_view(chg.bytes), 0usize, macos.KEVENT_SIZE), 1, inout om, 0, 0i64)
+                if krc < 0 {
+                    return -macos.to_portable_errno(-krc)
+                }
+                swap_remove_vfd(inout w.vfds, idx)
+                let rc = macos.close(wd)
+                if rc < 0 { -macos.to_portable_errno(-rc) } else { 0 }
+            }
+            _ => -errno.EOPNOTSUPP,
         }
-        linux.inotify_rm_watch(w.fd, wd)
     }
 
-    // Drains queued inotify events without blocking and decodes each record with bounds checks.
+    // Drains queued watch events without blocking and decodes each record with bounds checks.
     pub fn poll_events(in w: Watcher) -> Vec[Event] needs Alloc fails i32 {
-        if w.fd < 0 {
-            fail linux.EBADF
-        }
-        var events = Vec.[Event].new()
-        var buf = EventReadBuf.{ ..zeroed }
-        for _ in 0usize..MAX_POLL_READS {
-            var bm = Slice.as_mut(inout buf.bytes)
-            let nr = linux.read_mut(w.fd, inout bm)
-            if nr == -i64.from(linux.EAGAIN) {
-                break
-            }
-            if nr < 0i64 {
-                fail i32.trunc(-nr)
-            }
-            if nr == 0i64 {
-                break
-            }
-            let got = usize.trunc(nr)
-            let bv = Slice.as_view(buf.bytes)
-            var off: usize = 0usize
-            loop {
-                if (off + INOTIFY_HEADER_BYTES) > got {
-                    break
+        match target.os {
+            .Linux => {
+                if w.fd < 0 {
+                    fail errno.EBADF
                 }
-                let wd = read_le_i32(bv, off)
-                let mask = read_le_u32(bv, off + 4usize)
-                let cookie = read_le_u32(bv, off + 8usize)
-                let name_len = usize.from(read_le_u32(bv, off + 12usize))
-                let name_start = off + INOTIFY_HEADER_BYTES
-                if name_len > (got - name_start) {
-                    break
-                }
-                let name_limit = name_start + name_len
-                var name_end = name_start
-                loop {
-                    if (name_end >= name_limit) or (bv[name_end] == 0u8) {
+                var events = Vec.[Event].new()
+                var buf = EventReadBuf.{ ..zeroed }
+                for _ in 0usize..MAX_POLL_READS {
+                    var bm = Slice.as_mut(inout buf.bytes)
+                    let nr = linux.read_mut(w.fd, inout bm)
+                    if nr == -i64.from(linux.EAGAIN) {
                         break
                     }
-                    name_end = name_end + 1usize
+                    if nr < 0i64 {
+                        fail i32.trunc(-nr)
+                    }
+                    if nr == 0i64 {
+                        break
+                    }
+                    let got = usize.trunc(nr)
+                    let bv = Slice.as_view(buf.bytes)
+                    var off: usize = 0usize
+                    loop {
+                        if (off + INOTIFY_HEADER_BYTES) > got {
+                            break
+                        }
+                        let wd = read_le_i32(bv, off)
+                        let mask = read_le_u32(bv, off + 4usize)
+                        let cookie = read_le_u32(bv, off + 8usize)
+                        let name_len = usize.from(read_le_u32(bv, off + 12usize))
+                        let name_start = off + INOTIFY_HEADER_BYTES
+                        if name_len > (got - name_start) {
+                            break
+                        }
+                        let name_limit = name_start + name_len
+                        var name_end = name_start
+                        loop {
+                            if (name_end >= name_limit) or (bv[name_end] == 0u8) {
+                                break
+                            }
+                            name_end = name_end + 1usize
+                        }
+                        let ev = Event.{
+                            wd: wd,
+                            mask: mask,
+                            cookie: cookie,
+                            name: String.from_str(Slice.sub(bv, name_start, name_end)),
+                        }
+                        Vec.push(inout events, move ev)
+                        off = name_limit
+                    }
                 }
-                let ev = Event.{
-                    wd: wd,
-                    mask: mask,
-                    cookie: cookie,
-                    name: String.from_str(Slice.sub(bv, name_start, name_end)),
-                }
-                Vec.push(inout events, move ev)
-                off = name_limit
+                move events
             }
+            .FreeBSD => {
+                if w.fd < 0 {
+                    fail errno.EBADF
+                }
+                var events = Vec.[Event].new()
+                var out_buf = KeventOutBuf.{ ..zeroed }
+                var om = Slice.as_mut(inout out_buf.bytes)
+                let empty_chg: [u8; 1] = [0u8]
+                let empty_view = Slice.sub(Slice.as_view(empty_chg), 0usize, 0usize)
+                let n = freebsd.kevent(w.fd, empty_view, 0, inout om, i32.trunc(KQUEUE_MAX_EVENTS), 0i64)
+                if n < 0 {
+                    fail freebsd.to_portable_errno(-n)
+                }
+                let ov = Slice.as_view(out_buf.bytes)
+                let count = usize.trunc(n)
+                for i in 0usize..count {
+                    let (drc, kev) = freebsd.decode_kevent(ov, i * freebsd.KEVENT_SIZE)
+                    if (drc == 0) and (kev.filter == freebsd.EVFILT_VNODE) {
+                        Vec.push(inout events, Event.{
+                            wd: i32.trunc(kev.ident),
+                            mask: freebsd_vnode_fflags_to_mask(kev.fflags),
+                            cookie: 0u32,
+                            name: String.new(),
+                        })
+                    }
+                }
+                move events
+            }
+            .MacOS => {
+                if w.fd < 0 {
+                    fail errno.EBADF
+                }
+                var events = Vec.[Event].new()
+                var out_buf = KeventOutBuf.{ ..zeroed }
+                var om = Slice.sub(Slice.as_mut(inout out_buf.bytes), 0usize, KQUEUE_MAX_EVENTS * macos.KEVENT_SIZE)
+                let empty_chg: [u8; 1] = [0u8]
+                let empty_view = Slice.sub(Slice.as_view(empty_chg), 0usize, 0usize)
+                let n = macos.kevent(w.fd, empty_view, 0, inout om, i32.trunc(KQUEUE_MAX_EVENTS), 0i64)
+                if n < 0 {
+                    fail macos.to_portable_errno(-n)
+                }
+                let ov = Slice.as_view(out_buf.bytes)
+                let count = usize.trunc(n)
+                for i in 0usize..count {
+                    let (drc, kev) = macos.decode_kevent(ov, i * macos.KEVENT_SIZE)
+                    if (drc == 0) and (kev.filter == macos.EVFILT_VNODE) {
+                        Vec.push(inout events, Event.{
+                            wd: i32.trunc(kev.ident),
+                            mask: macos_vnode_fflags_to_mask(kev.fflags),
+                            cookie: 0u32,
+                            name: String.new(),
+                        })
+                    }
+                }
+                move events
+            }
+            _ => fail errno.EOPNOTSUPP,
         }
-        move events
     }
 
-    // Closes watcher w and marks its descriptor invalid.
+    // Closes watcher w and any tracked vnode descriptors, marking its descriptor invalid.
     pub fn close(inout w: Watcher) -> i32 {
-        if w.fd < 0 {
-            return 0
+        match target.os {
+            .Linux => {
+                if w.fd < 0 {
+                    return 0
+                }
+                let rc = linux.close(w.fd)
+                w.fd = -1
+                rc
+            }
+            .FreeBSD => {
+                let n = Vec.len(w.vfds)
+                for i in 0usize..n {
+                    if w.vfds[i] >= 0 {
+                        let _ = freebsd.close(w.vfds[i])
+                    }
+                }
+                Vec.clear(inout w.vfds)
+                if w.fd < 0 {
+                    return 0
+                }
+                let rc = freebsd.close(w.fd)
+                w.fd = -1
+                if rc < 0 { -freebsd.to_portable_errno(-rc) } else { 0 }
+            }
+            .MacOS => {
+                let n = Vec.len(w.vfds)
+                for i in 0usize..n {
+                    if w.vfds[i] >= 0 {
+                        let _ = macos.close(w.vfds[i])
+                    }
+                }
+                Vec.clear(inout w.vfds)
+                if w.fd < 0 {
+                    return 0
+                }
+                let rc = macos.close(w.fd)
+                w.fd = -1
+                if rc < 0 { -macos.to_portable_errno(-rc) } else { 0 }
+            }
+            _ => {
+                w.fd = -1
+                0
+            }
         }
-        let rc = linux.close(w.fd)
-        w.fd = -1
-        rc
     }
 }
 
+@target(os = .Linux)
 fn make_watch_test_dir() -> String needs Alloc {
     let base = match linux.read_env("TMPDIR") {
         .Some(v) => if String.len(v) > 0usize { move v } else { String.from_str("/tmp") },
@@ -171,24 +579,25 @@ fn make_watch_test_dir() -> String needs Alloc {
     move dir
 }
 
+@target(os = .Linux)
 test "watch detects file creation deletion and error conditions" {
     let dir = make_watch_test_dir()
     let dir_s = String.as_str(dir)
     var w = Watcher.new() catch |_| {
         assert(false)
-        Watcher.{ fd: -1 }
+        Watcher.empty()
     }
 
     // Watching a nonexistent path fails with ENOENT.
     var missing_err = false
-    let _ = (Watcher.add(in w, "/nonexistent_stria_watch_path_000", IN_CREATE) catch |e| {
-        assert(e == linux.ENOENT)
+    let _ = (Watcher.add(inout w, "/nonexistent_stria_watch_path_000", IN_CREATE) catch |e| {
+        assert(e == errno.ENOENT)
         missing_err = true
         -1
     })
     assert(missing_err)
 
-    let wd = Watcher.add(in w, dir_s, IN_CREATE | IN_DELETE) catch |_| {
+    let wd = Watcher.add(inout w, dir_s, IN_CREATE | IN_DELETE) catch |_| {
         assert(false)
         -1
     }
@@ -200,8 +609,8 @@ test "watch detects file creation deletion and error conditions" {
     }
     assert(Vec.is_empty(initial))
 
-    let target = String.fmt("{}/watched_file.txt", dir_s)
-    let target_s = String.as_str(target)
+    let target_file = String.fmt("{}/watched_file.txt", dir_s)
+    let target_s = String.as_str(target_file)
     let fd = linux.openat(
         linux.AT_FDCWD,
         target_s,
@@ -239,15 +648,15 @@ test "watch detects file creation deletion and error conditions" {
     }
     assert(saw_delete)
 
-    assert(Watcher.remove(in w, wd) == 0)
+    assert(Watcher.remove(inout w, wd) == 0)
     assert(Watcher.close(inout w) == 0)
     assert(Watcher.close(inout w) == 0)
 
     // Operations after close report EBADF.
-    assert(Watcher.remove(in w, wd) == -linux.EBADF)
+    assert(Watcher.remove(inout w, wd) == -errno.EBADF)
     var closed_poll = false
     let _ = (Watcher.poll_events(in w) catch |e| {
-        assert(e == linux.EBADF)
+        assert(e == errno.EBADF)
         closed_poll = true
         Vec.[Event].new()
     })
