@@ -739,7 +739,7 @@ fn hoist_scan_node(inout sc: LoopHoistScan, in pool: ast.AstPool, in sr: sema.Se
     }
     if k == ast.NODE_CALL_EXPR {
         let tk = emit_c_model.node_tk(sr, id)
-        if (tk == sema.TGT_CLOSURE_CALL) or (tk == sema.TGT_CAP_CALL) or (tk == sema.TGT_VEC_AS_SLICE) or
+        if (tk == sema.TGT_CLOSURE_CALL) or (tk == sema.TGT_CFN_CALL) or (tk == sema.TGT_CAP_CALL) or (tk == sema.TGT_VEC_AS_SLICE) or
             (tk == sema.TGT_VEC_AS_MUT_SLICE) or (tk == sema.TGT_TEMP_VEC_AS_SLICE) or (tk == sema.TGT_TEMP_VEC_AS_MUT_SLICE) or
             (tk == sema.TGT_SLICE_SPLIT_AT) or (tk == sema.TGT_SLICE_SPLIT_AT_MUT) or (tk == sema.TGT_VEC_RETAIN) {
             sc.allow_restrict = false
@@ -5510,6 +5510,131 @@ fn emit_call_expr(
         }
         let ct = emit_c_model.c_type(sr.types, strings, ty)
         return String.fmt("(({})NULL)", String.as_str(ct))
+    }
+    if tk == sema.TGT_CFN_OP {
+        let mname = captures.callee_method_name(pool, strings, id)
+        if mname == "null" {
+            let ct = emit_c_model.c_type(sr.types, strings, target)
+            return String.fmt("(({})0)", String.as_str(ct))
+        }
+        if mname == "is_null" {
+            let arg_expr = pool.a[usize.from(emit_c_model.list_item(pool, s, 0u32))]
+            let av = emit_expr(inout em, pool, sr, rm, sm, strings, arg_expr, inout dst, ind, inout diags)
+            if (emit_c_model.node_ty(sr, arg_expr) == types.TY_NEVER) or String.is_empty(av) { return String.new() }
+            return String.fmt("(({}) == NULL)", String.as_str(av))
+        }
+        if (mname == "addr") or (mname == "to_ptr") {
+            let arg_expr = pool.a[usize.from(emit_c_model.list_item(pool, s, 0u32))]
+            let av = emit_expr(inout em, pool, sr, rm, sm, strings, arg_expr, inout dst, ind, inout diags)
+            if (emit_c_model.node_ty(sr, arg_expr) == types.TY_NEVER) or String.is_empty(av) { return String.new() }
+            let f_tmp = emit_c_model.fresh_tmp(inout em)
+            let u_tmp = emit_c_model.fresh_tmp(inout em)
+            let fct = emit_c_model.c_type(sr.types, strings, emit_c_model.node_ty(sr, arg_expr))
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(fct), String.as_str(f_tmp), String.as_str(av)))
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("uintptr_t {} = 0u;\n", String.as_str(u_tmp)))
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(
+                inout dst,
+                String.fmt(
+                    "memcpy(&{}, &{}, sizeof({}) < sizeof({}) ? sizeof({}) : sizeof({}));\n",
+                    String.as_str(u_tmp),
+                    String.as_str(f_tmp),
+                    String.as_str(f_tmp),
+                    String.as_str(u_tmp),
+                    String.as_str(f_tmp),
+                    String.as_str(u_tmp),
+                ),
+            )
+            if mname == "addr" {
+                return String.fmt("((uint64_t){})", String.as_str(u_tmp))
+            }
+            return String.fmt("((void*){})", String.as_str(u_tmp))
+        }
+        if (mname == "from_ptr") or (mname == "from_addr") {
+            let arg_expr = pool.a[usize.from(emit_c_model.list_item(pool, s, 0u32))]
+            let av = emit_expr(inout em, pool, sr, rm, sm, strings, arg_expr, inout dst, ind, inout diags)
+            if (emit_c_model.node_ty(sr, arg_expr) == types.TY_NEVER) or String.is_empty(av) { return String.new() }
+            let u_tmp = emit_c_model.fresh_tmp(inout em)
+            let r_tmp = emit_c_model.fresh_tmp(inout em)
+            let dst_ct = emit_c_model.c_type(sr.types, strings, target)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("uintptr_t {} = (uintptr_t)({});\n", String.as_str(u_tmp), String.as_str(av)))
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} {} = ({})0;\n", String.as_str(dst_ct), String.as_str(r_tmp), String.as_str(dst_ct)))
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(
+                inout dst,
+                String.fmt(
+                    "memcpy(&{}, &{}, sizeof({}) < sizeof({}) ? sizeof({}) : sizeof({}));\n",
+                    String.as_str(r_tmp),
+                    String.as_str(u_tmp),
+                    String.as_str(r_tmp),
+                    String.as_str(u_tmp),
+                    String.as_str(r_tmp),
+                    String.as_str(u_tmp),
+                ),
+            )
+            return r_tmp
+        }
+        let ct = emit_c_model.c_type(sr.types, strings, ty)
+        return String.fmt("(({})0)", String.as_str(ct))
+    }
+    if tk == sema.TGT_CFN_CALL {
+        let cfn_ty = target
+        let inner_fn = sr.types.c_fns[usize.from(types.payload_of(sr.types, cfn_ty))]
+        let fp = usize.from(types.payload_of(sr.types, inner_fn))
+        let callee_expr = pool.c[usize.from(id)]
+        let fv = emit_expr(inout em, pool, sr, rm, sm, strings, callee_expr, inout dst, ind, inout diags)
+        if (emit_c_model.node_ty(sr, callee_expr) == types.TY_NEVER) or String.is_empty(fv) { return String.new() }
+        let f_tmp = emit_c_model.fresh_tmp(inout em)
+        let fct = emit_c_model.c_type(sr.types, strings, cfn_ty)
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(fct), String.as_str(f_tmp), String.as_str(fv)))
+        var arg_tmps = Vec.[String].with_capacity(usize.from(c))
+        let pn = Vec.len(sr.types.fn_types[fp].param_types)
+        for i in 0u32..c {
+            let ae = pool.a[usize.from(emit_c_model.list_item(pool, s, i))]
+            let av = emit_expr(inout em, pool, sr, rm, sm, strings, ae, inout dst, ind, inout diags)
+            if (emit_c_model.node_ty(sr, ae) == types.TY_NEVER) or String.is_empty(av) {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(f_tmp)))
+                for pi in 0usize..Vec.len(arg_tmps) {
+                    emit_c_model.push_indent(inout dst, ind)
+                    emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(arg_tmps[pi])))
+                }
+                return String.new()
+            }
+            let a_tmp = emit_c_model.fresh_tmp(inout em)
+            let pty = if usize.from(i) < pn { sr.types.fn_types[fp].param_types[usize.from(i)] } else { emit_c_model.node_ty(sr, ae) }
+            let pct = emit_c_model.c_type(sr.types, strings, pty)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(pct), String.as_str(a_tmp), String.as_str(av)))
+            Vec.push(inout arg_tmps, move a_tmp)
+        }
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("if (STRIA_UNLIKELY({} == NULL)) {{ stria_trap(\"null CFn call\"); }}\n", String.as_str(f_tmp)))
+        let ret_ct = emit_c_model.c_fn_return_type(sr.types, strings, sr.types.fn_types[fp].ret_type, types.TY_ERROR)
+        if String.as_str(ret_ct) == "void" {
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{}(", String.as_str(f_tmp)))
+            for ai in 0usize..Vec.len(arg_tmps) {
+                if ai > 0usize { String.push_str(inout dst, ", ") }
+                String.push_str(inout dst, String.as_str(arg_tmps[ai]))
+            }
+            String.push_str(inout dst, ");\n")
+            return String.from_str("((stria_unit){0})")
+        }
+        let r_tmp = emit_c_model.fresh_tmp(inout em)
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("{} {} = {}(", String.as_str(ret_ct), String.as_str(r_tmp), String.as_str(f_tmp)))
+        for ai in 0usize..Vec.len(arg_tmps) {
+            if ai > 0usize { String.push_str(inout dst, ", ") }
+            String.push_str(inout dst, String.as_str(arg_tmps[ai]))
+        }
+        String.push_str(inout dst, ");\n")
+        return r_tmp
     }
     if tk == sema.TGT_CSTR_OP {
         let arg_expr = pool.a[usize.from(emit_c_model.list_item(pool, s, 0u32))]

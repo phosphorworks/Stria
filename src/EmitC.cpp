@@ -512,6 +512,7 @@ private:
         bool found = false;
         switch (m_sema.types.kindOf(ty)) {
         case TypeKind::CPtr:
+        case TypeKind::CFn:
             found = true;
             break;
         case TypeKind::Distinct:
@@ -841,6 +842,8 @@ private:
             }
             return inner + (cp.isMut ? "*" : " const*");
         }
+        case TypeKind::CFn:
+            return "stria_cfn_" + std::to_string(tid);
         case TypeKind::String:
             return "stria_string";
         case TypeKind::BumpArena:
@@ -3435,6 +3438,46 @@ private:
             m_out << "\n";
         }
 
+        // Emit raw C-ABI function pointer typedefs (parameters and returns only need forward-declared structs in C11).
+        {
+            std::unordered_set<TypeId> emittedCFns;
+            auto emitCFnRec = [&](auto&& self, TypeId cfnId) -> void {
+                if (!emittedCFns.insert(cfnId).second) {
+                    return;
+                }
+                const auto& fti = m_sema.types.fnTypeInfo(m_sema.types.cFnInfo(cfnId).fnType);
+                auto visitDep = [&](auto&& vself, TypeId depTy) -> void {
+                    if (m_sema.types.kindOf(depTy) == TypeKind::CFn) {
+                        self(self, depTy);
+                    } else if (m_sema.types.kindOf(depTy) == TypeKind::CPtr) {
+                        vself(vself, m_sema.types.cPtrInfo(depTy).pointee);
+                    }
+                };
+                for (TypeId pt : fti.paramTypes) {
+                    visitDep(visitDep, pt);
+                }
+                visitDep(visitDep, fti.retType);
+                m_out << "typedef " << cFnReturnType(fti.retType) << " (*" << cType(cfnId) << ")(";
+                if (fti.paramTypes.empty()) {
+                    m_out << "void";
+                } else {
+                    for (size_t i = 0; i < fti.paramTypes.size(); ++i) {
+                        if (i > 0) {
+                            m_out << ", ";
+                        }
+                        m_out << cType(fti.paramTypes[i]);
+                    }
+                }
+                m_out << ");\n";
+            };
+            for (TypeId tid : m_sema.types.allCFnTypes()) {
+                emitCFnRec(emitCFnRec, tid);
+            }
+            if (!m_sema.types.allCFnTypes().empty()) {
+                m_out << "\n";
+            }
+        }
+
         // Emit canonical closure fat-pointer struct definitions (function pointers only require forward-declared
         // parameter/return structs in ISO C11).
         for (TypeId cid : canonFnTypes) {
@@ -4453,7 +4496,8 @@ private:
             if (m_sema.types.isFloat(ty)) {
                 return (ty == kF32Type) ? "0.0f" : "0.0";
             }
-            if (m_sema.types.isInt(ty) || m_sema.types.isBitUInt(ty) || m_sema.types.kindOf(ty) == TypeKind::CPtr) {
+            if (m_sema.types.isInt(ty) || m_sema.types.isBitUInt(ty) || m_sema.types.kindOf(ty) == TypeKind::CPtr
+                || m_sema.types.kindOf(ty) == TypeKind::CFn) {
                 return "((" + cType(ty) + ")0)";
             }
             if (m_sema.types.kindOf(ty) == TypeKind::Enum && m_sema.types.enumInfo(ty).isOpenExternC) {
@@ -8835,9 +8879,9 @@ private:
             }
             case NodeKind::CallExpr: {
                 const TargetKind tk = m_sema.nodeTargetKinds[id];
-                if (tk == TargetKind::ClosureCall || tk == TargetKind::CapCall || tk == TargetKind::VecAsSlice
-                    || tk == TargetKind::VecAsMutSlice || tk == TargetKind::TempVecAsSlice
-                    || tk == TargetKind::TempVecAsMutSlice) {
+                if (tk == TargetKind::ClosureCall || tk == TargetKind::CFnCall || tk == TargetKind::CapCall
+                    || tk == TargetKind::VecAsSlice || tk == TargetKind::VecAsMutSlice
+                    || tk == TargetKind::TempVecAsSlice || tk == TargetKind::TempVecAsMutSlice) {
                     allowRestrict = false;
                 }
                 if (tk == TargetKind::Fn) {
@@ -11614,7 +11658,7 @@ private:
                 }
                 return "(" + cmpL + ".tag " + (op == TokenKind::EqEq ? "==" : "!=") + " " + cmpR + ".tag)";
             }
-            if (m_sema.types.kindOf(cmpTy) == TypeKind::CPtr) {
+            if (m_sema.types.kindOf(cmpTy) == TypeKind::CPtr || m_sema.types.kindOf(cmpTy) == TypeKind::CFn) {
                 return "((" + cmpL + ") " + (op == TokenKind::EqEq ? "==" : "!=") + " (" + cmpR + "))";
             }
             if (m_sema.types.isEndianInt(cmpTy)) {
@@ -15098,6 +15142,126 @@ private:
             indent(out, ind);
             out << "memcpy(" << pTmp << ", &" << vTmp << ", sizeof(" << vTmp << "));\n";
             return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::CFnNull) {
+            return "((" + cType(static_cast<TypeId>(target)) + ")0)";
+        }
+        if (tk == TargetKind::CFnIsNull) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            return "((" + av + ") == NULL)";
+        }
+        if (tk == TargetKind::CFnAddr) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            const std::string fTmp = freshTmp();
+            const std::string uTmp = freshTmp();
+            indent(out, ind);
+            out << cType(m_sema.nodeTypes[argExpr]) << " " << fTmp << " = " << av << ";\n";
+            indent(out, ind);
+            out << "uintptr_t " << uTmp << " = 0u;\n";
+            indent(out, ind);
+            out << "memcpy(&" << uTmp << ", &" << fTmp << ", sizeof(" << fTmp << ") < sizeof(" << uTmp << ") ? sizeof("
+                << fTmp << ") : sizeof(" << uTmp << "));\n";
+            return "((uint64_t)" + uTmp + ")";
+        }
+        if (tk == TargetKind::CFnToPtr) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            const std::string fTmp = freshTmp();
+            const std::string uTmp = freshTmp();
+            indent(out, ind);
+            out << cType(m_sema.nodeTypes[argExpr]) << " " << fTmp << " = " << av << ";\n";
+            indent(out, ind);
+            out << "uintptr_t " << uTmp << " = 0u;\n";
+            indent(out, ind);
+            out << "memcpy(&" << uTmp << ", &" << fTmp << ", sizeof(" << fTmp << ") < sizeof(" << uTmp << ") ? sizeof("
+                << fTmp << ") : sizeof(" << uTmp << "));\n";
+            return "((void*)" + uTmp + ")";
+        }
+        if (tk == TargetKind::CFnFromPtr || tk == TargetKind::CFnFromAddr) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            const std::string uTmp = freshTmp();
+            const std::string rTmp = freshTmp();
+            const std::string dstCty = cType(static_cast<TypeId>(target));
+            indent(out, ind);
+            out << "uintptr_t " << uTmp << " = (uintptr_t)(" << av << ");\n";
+            indent(out, ind);
+            out << dstCty << " " << rTmp << " = (" << dstCty << ")0;\n";
+            indent(out, ind);
+            out << "memcpy(&" << rTmp << ", &" << uTmp << ", sizeof(" << rTmp << ") < sizeof(" << uTmp << ") ? sizeof("
+                << rTmp << ") : sizeof(" << uTmp << "));\n";
+            return rTmp;
+        }
+        if (tk == TargetKind::CFnCall) {
+            const TypeId cfnTy = static_cast<TypeId>(target);
+            const auto& fti = m_sema.types.fnTypeInfo(m_sema.types.cFnInfo(cfnTy).fnType);
+            const std::string fv = emitExpr(m_ast.c[id], out, ind);
+            if (m_sema.nodeTypes[m_ast.c[id]] == kNeverType || fv.empty()) {
+                return {};
+            }
+            const std::string fTmp = freshTmp();
+            indent(out, ind);
+            out << cType(cfnTy) << " " << fTmp << " = " << fv << ";\n";
+            std::vector<std::string> argTmps;
+            argTmps.reserve(c);
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId ae = m_ast.a[listItem(s, i)];
+                const std::string av = emitExpr(ae, out, ind);
+                if (m_sema.nodeTypes[ae] == kNeverType || av.empty()) {
+                    indent(out, ind);
+                    out << "(void)" << fTmp << ";\n";
+                    for (const auto& prev : argTmps) {
+                        indent(out, ind);
+                        out << "(void)" << prev << ";\n";
+                    }
+                    return {};
+                }
+                const std::string aTmp = freshTmp();
+                const TypeId pty = (i < fti.paramTypes.size()) ? fti.paramTypes[i] : m_sema.nodeTypes[ae];
+                indent(out, ind);
+                out << cType(pty) << " " << aTmp << " = " << av << ";\n";
+                argTmps.push_back(aTmp);
+            }
+            indent(out, ind);
+            out << "if (STRIA_UNLIKELY(" << fTmp << " == NULL)) { stria_trap(\"null CFn call\"); }\n";
+            const std::string retCty = cFnReturnType(fti.retType);
+            if (retCty == "void") {
+                indent(out, ind);
+                out << fTmp << "(";
+                for (size_t i = 0; i < argTmps.size(); ++i) {
+                    if (i > 0) {
+                        out << ", ";
+                    }
+                    out << argTmps[i];
+                }
+                out << ");\n";
+                return "((stria_unit){0})";
+            }
+            const std::string rTmp = freshTmp();
+            indent(out, ind);
+            out << retCty << " " << rTmp << " = " << fTmp << "(";
+            for (size_t i = 0; i < argTmps.size(); ++i) {
+                if (i > 0) {
+                    out << ", ";
+                }
+                out << argTmps[i];
+            }
+            out << ");\n";
+            return rTmp;
         }
         if (tk == TargetKind::CStrLen) {
             const NodeId argExpr = m_ast.a[listItem(s, 0)];

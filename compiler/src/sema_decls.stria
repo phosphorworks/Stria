@@ -43,11 +43,14 @@ fn is_valid_c_identifier(s: Str) -> bool {
 
 fn is_safe_link_lib_name(s: Str) -> bool {
     let n = Slice.len(s)
-    if (n == 0usize) or (s[0usize] == '-') {
+    if (n == 0usize) or (s[0usize] == '-') or (s[0usize] == '.') {
         return false
     }
     for i in 0usize..n {
         let c = s[i]
+        if (c == '.') and ((i + 1usize) < n) and (s[i + 1usize] == '.') {
+            return false
+        }
         let ok = ((c >= 'a') and (c <= 'z')) or ((c >= 'A') and (c <= 'Z')) or ((c >= '0') and (c <= '9')) or
             (c == '_') or (c == '-') or (c == '.') or (c == '+')
         if !ok {
@@ -55,6 +58,124 @@ fn is_safe_link_lib_name(s: Str) -> bool {
         }
     }
     true
+}
+
+fn is_c_abi_type_rec(in tp: types.TypePool, tid: u32, allow_unit: bool, depth: u32) -> bool {
+    if depth > 32u32 {
+        return false
+    }
+    if tid == types.TY_ERROR {
+        return true
+    }
+    if (tid == types.TY_UNIT) or (tid == types.TY_NEVER) {
+        return allow_unit
+    }
+    if (tid == types.TY_BOOL) or (tid == types.TY_CSTR) or types.is_numeric(tp, tid) {
+        return true
+    }
+    let k = types.kind_of(tp, tid)
+    if (k == types.TK_CPTR) or (k == types.TK_CFN) {
+        return true
+    }
+    let p = usize.from(types.payload_of(tp, tid))
+    if k == types.TK_ENUM {
+        return tp.enums[p].is_open_extern_c
+    }
+    if k == types.TK_DISTINCT {
+        return is_c_abi_type_rec(tp, tp.distincts[p].underlying, false, depth + 1u32)
+    }
+    if k == types.TK_STRUCT {
+        if tp.structs[p].is_opaque {
+            return false
+        }
+        if tp.structs[p].is_extern_c {
+            return true
+        }
+        if tp.structs[p].is_linear or tp.structs[p].is_view {
+            return false
+        }
+        if (!types.is_plain(tp, tid)) and (tp.structs[p].layout_kind != types.LAYOUT_REPR_C) {
+            return false
+        }
+        let fn_len = Vec.len(tp.structs[p].fields)
+        for i in 0usize..fn_len {
+            if !is_c_abi_type_rec(tp, tp.structs[p].fields[i].ty, false, depth + 1u32) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+pub fn is_c_abi_type(in tp: types.TypePool, tid: u32, allow_unit: bool) -> bool {
+    is_c_abi_type_rec(tp, tid, allow_unit, 0u32)
+}
+
+pub fn validate_and_intern_c_fn(
+    inout ck: sema_model.Checker,
+    fn_ty: u32,
+    sp: source.Span,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    if fn_ty == types.TY_ERROR {
+        return types.TY_ERROR
+    }
+    if types.kind_of(ck.out[0usize].types, fn_ty) != types.TK_FN_TYPE {
+        let fstr = types.format_type(ck.out[0usize].types, fn_ty, strings)
+        let msg = String.fmt("'CFn[...]' requires a plain `fn(...) -> ...` signature, got '{}'", String.as_str(fstr))
+        diag.error(inout diags, "E_SEMA_EXTERN_INVALID", sp, String.as_str(msg))
+        return types.TY_ERROR
+    }
+    let fp = usize.from(types.payload_of(ck.out[0usize].types, fn_ty))
+    if ck.out[0usize].types.fn_types[fp].kind != types.CLOSURE_FN {
+        diag.error(
+            inout diags,
+            "E_SEMA_EXTERN_INVALID",
+            sp,
+            "'CFn[...]' requires a plain `fn(...)` signature (closures such as `fn mut`, `own fn`, or `par fn` are not C-ABI compatible)",
+        )
+        return types.TY_ERROR
+    }
+    if Vec.len(ck.out[0usize].types.fn_types[fp].needs_caps) > 0usize {
+        diag.error(inout diags, "E_SEMA_EXTERN_INVALID", sp, "'CFn[...]' function signature cannot declare a 'needs' clause")
+        return types.TY_ERROR
+    }
+    if ck.out[0usize].types.fn_types[fp].error_type != types.TY_ERROR {
+        diag.error(inout diags, "E_SEMA_EXTERN_INVALID", sp, "'CFn[...]' function signature cannot declare a 'fails' clause")
+        return types.TY_ERROR
+    }
+    var ok = true
+    let pn = Vec.len(ck.out[0usize].types.fn_types[fp].param_types)
+    let mn = Vec.len(ck.out[0usize].types.fn_types[fp].param_modes)
+    for i in 0usize..pn {
+        let pm = if i < mn { ck.out[0usize].types.fn_types[fp].param_modes[i] } else { types.PARAM_IN }
+        if pm != types.PARAM_IN {
+            let msg = String.fmt("'CFn[...]' parameter {} cannot use 'in', 'inout', or 'move' mode; pass a `CPtr[...]` instead", i)
+            diag.error(inout diags, "E_SEMA_EXTERN_INVALID", sp, String.as_str(msg))
+            ok = false
+            continue
+        }
+        let pty = ck.out[0usize].types.fn_types[fp].param_types[i]
+        if !is_c_abi_type(ck.out[0usize].types, pty, false) {
+            let pstr = types.format_type(ck.out[0usize].types, pty, strings)
+            let msg = String.fmt("'CFn[...]' parameter {} has non-C-ABI type '{}'", i, String.as_str(pstr))
+            diag.error(inout diags, "E_SEMA_EXTERN_INVALID", sp, String.as_str(msg))
+            ok = false
+        }
+    }
+    let rty = ck.out[0usize].types.fn_types[fp].ret_type
+    if !is_c_abi_type(ck.out[0usize].types, rty, true) {
+        let rstr = types.format_type(ck.out[0usize].types, rty, strings)
+        let msg = String.fmt("'CFn[...]' return type '{}' is not C-ABI compatible", String.as_str(rstr))
+        diag.error(inout diags, "E_SEMA_EXTERN_INVALID", sp, String.as_str(msg))
+        ok = false
+    }
+    if !ok {
+        return types.TY_ERROR
+    }
+    types.intern_c_fn(inout ck.out[0usize].types, fn_ty)
 }
 
 pub fn eval_const_u64(
@@ -704,6 +825,22 @@ pub fn resolve_type(
                 return types.TY_ERROR
             }
             let tid = types.intern_c_ptr(inout ck.out[0usize].types, inner, is_mut)
+            sema_model.set_node_ty(inout ck, node, tid)
+            return tid
+        }
+        if name_str == "CFn" {
+            let _ = sema_model.check_ffi_quarantine(prog, ck.cur_mod, sp, "'CFn' raw C function pointer type", inout diags)
+            if arg_count != 1u32 {
+                diag.error(inout diags, "E_SEMA_GENERIC_ARITY", sp, "'CFn' requires 1 type argument")
+                return types.TY_ERROR
+            }
+            let anode = sema_model.list_item(pool, arg_start, 0u32)
+            if (pool.flags[usize.from(anode)] & ast.FLAG_TYPE_ARG_MUT) != 0u32 {
+                diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, anode), "'CFn[...]' does not allow a 'mut' type modifier")
+                return types.TY_ERROR
+            }
+            let fn_ty = resolve_type(inout ck, pool, prog, anode, inout strings, inout diags)
+            let tid = validate_and_intern_c_fn(inout ck, fn_ty, sp, strings, inout diags)
             sema_model.set_node_ty(inout ck, node, tid)
             return tid
         }
@@ -2519,6 +2656,7 @@ pub fn register_module_decls(
                 var has_body = pool.extra[usize.from(decl)] != ast.INVALID_NODE
                 var is_extern = false
                 var extern_sym = String.from_str(intern.get(strings, name_sym))
+                var extern_link_lib = String.new()
                 var extern_variadic_after: u32 = 0u32
                 var is_kernel = false
                 var shader_stage = sema_model.SHADER_STAGE_COMPUTE
@@ -2577,6 +2715,8 @@ pub fn register_module_decls(
                                             let link_val = sema_model.unquote_string_literal(intern.get(strings, pool.names[usize.from(val_node)]))
                                             if !is_safe_link_lib_name(String.as_str(link_val)) {
                                                 diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, arg), "'@extern' `link` must be a valid library name string literal")
+                                            } else {
+                                                extern_link_lib = move link_val
                                             }
                                         }
                                     } else if key_str == "variadic_after" {
@@ -2676,6 +2816,7 @@ pub fn register_module_decls(
                         ensures_exprs: Vec.[u32].new(),
                         ensures_result_local_id: 0u32,
                         extern_symbol: move extern_sym,
+                        extern_link_lib: move extern_link_lib,
                         extern_variadic_after: extern_variadic_after,
                     },
                 )
@@ -3205,6 +3346,9 @@ fn contains_shader_only_handle_rec(in tpool: types.TypePool, ty: u32, inout visi
     }
     if k == types.TK_CPTR {
         return contains_shader_only_handle_rec(tpool, tpool.c_ptrs[p].pointee, inout visited)
+    }
+    if k == types.TK_CFN {
+        return contains_shader_only_handle_rec(tpool, tpool.c_fns[p], inout visited)
     }
     if k == types.TK_ARC_BOX {
         return contains_shader_only_handle_rec(tpool, tpool.arc_boxes[p], inout visited)
@@ -4370,6 +4514,7 @@ pub fn instantiate_generic_fn(
             ensures_exprs: Vec.[u32].new(),
             ensures_result_local_id: 0u32,
             extern_symbol: String.new(),
+            extern_link_lib: String.new(),
             extern_variadic_after: 0u32,
         },
     )

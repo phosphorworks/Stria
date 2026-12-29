@@ -1300,6 +1300,8 @@ private:
                             recordDirect(cid, "closure call", sp);
                         }
                     }
+                } else if (tk == TargetKind::CFnCall) {
+                    recordDirect(kCapFfi, "CFn call", sp);
                 } else if (tk == TargetKind::Fn && target < m_sema.fns.size()) {
                     const auto& callee = m_sema.fns[target];
                     const bool hasStriaBody = callee.hasBody && callee.declNode != kInvalidNode

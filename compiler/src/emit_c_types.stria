@@ -812,6 +812,60 @@ fn fn_types_abi_match(in tp: types.TypePool, a_id: u32, b_id: u32) -> bool {
     true
 }
 
+fn emit_cfn_typedef_rec(
+    inout em: emit_c_model.Emitter,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    cfn_id: u32,
+    inout emitted: Vec[u8],
+) needs Alloc {
+    let idx = usize.from(cfn_id)
+    if (idx >= Vec.len(emitted)) or (emitted[idx] != 0u8) {
+        return
+    }
+    emitted[idx] = 1u8
+    let fty = sr.types.c_fns[usize.from(types.payload_of(sr.types, cfn_id))]
+    let fp = usize.from(types.payload_of(sr.types, fty))
+    let pn = Vec.len(sr.types.fn_types[fp].param_types)
+    for pi in 0usize..pn {
+        var dep = sr.types.fn_types[fp].param_types[pi]
+        loop {
+            if types.kind_of(sr.types, dep) == types.TK_CPTR {
+                dep = sr.types.c_ptrs[usize.from(types.payload_of(sr.types, dep))].pointee
+            } else {
+                break
+            }
+        }
+        if types.kind_of(sr.types, dep) == types.TK_CFN {
+            emit_cfn_typedef_rec(inout em, sr, strings, dep, inout emitted)
+        }
+    }
+    var rdep = sr.types.fn_types[fp].ret_type
+    loop {
+        if types.kind_of(sr.types, rdep) == types.TK_CPTR {
+            rdep = sr.types.c_ptrs[usize.from(types.payload_of(sr.types, rdep))].pointee
+        } else {
+            break
+        }
+    }
+    if types.kind_of(sr.types, rdep) == types.TK_CFN {
+        emit_cfn_typedef_rec(inout em, sr, strings, rdep, inout emitted)
+    }
+    let rt = emit_c_model.c_fn_return_type(sr.types, strings, sr.types.fn_types[fp].ret_type, types.TY_ERROR)
+    let ct = emit_c_model.c_type(sr.types, strings, cfn_id)
+    emit_c_model.push_owned(inout em.out, String.fmt("typedef {} (*{})(", String.as_str(rt), String.as_str(ct)))
+    if pn == 0usize {
+        String.push_str(inout em.out, "void")
+    } else {
+        for pi in 0usize..pn {
+            if pi > 0usize { String.push_str(inout em.out, ", ") }
+            let pct = emit_c_model.c_type(sr.types, strings, sr.types.fn_types[fp].param_types[pi])
+            emit_c_model.push_owned(inout em.out, move pct)
+        }
+    }
+    String.push_str(inout em.out, ");\n")
+}
+
 pub fn emit_type_defs(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, in strings: intern.StringInterner) needs Alloc {
     var res_ok = Vec.[u32].new()
     var res_err = Vec.[u32].new()
@@ -914,6 +968,17 @@ pub fn emit_type_defs(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, in
         any_fwd = true
     }
     if any_fwd {
+        String.push_str(inout em.out, "\n")
+    }
+
+    // Raw C-ABI function pointer typedefs (parameters and returns only need forward-declared structs in C11).
+    let cfn_n = Vec.len(sr.types.c_fn_types)
+    if cfn_n > 0usize {
+        var emitted_cfns = Vec.[u8].with_capacity(usize.from(types.count(sr.types)))
+        Vec.resize(inout emitted_cfns, usize.from(types.count(sr.types)), 0u8)
+        for ci in 0usize..cfn_n {
+            emit_cfn_typedef_rec(inout em, sr, strings, sr.types.c_fn_types[ci], inout emitted_cfns)
+        }
         String.push_str(inout em.out, "\n")
     }
 

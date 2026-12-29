@@ -1011,6 +1011,7 @@ private:
         case TypeKind::U64:
         case TypeKind::USize:
         case TypeKind::CPtr:
+        case TypeKind::CFn:
         case TypeKind::CStr:
             return true;
         case TypeKind::Enum: {
@@ -1059,7 +1060,7 @@ private:
     {
         const TypeKind k = m_sema.types.kindOf(unwrapDistinct(ty));
         return k == TypeKind::I64 || k == TypeKind::U64 || k == TypeKind::ISize || k == TypeKind::USize
-            || k == TypeKind::CPtr || k == TypeKind::CStr;
+            || k == TypeKind::CPtr || k == TypeKind::CFn || k == TypeKind::CStr;
     }
 
     bool isSigned(TypeId ty) const

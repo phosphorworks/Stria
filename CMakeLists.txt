@@ -300,6 +300,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/NativeOptimizerTest.cpp
         tests/NativePerfParityTest.cpp
         tests/NativeTortureTest.cpp
+        tests/NativeDynLinkCAbiTest.cpp
         tests/CLibraryEmitTest.cpp
         tests/StdEventMathTest.cpp
         tests/StdCliTestingTest.cpp

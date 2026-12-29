@@ -295,6 +295,13 @@ enum class TargetKind : uint16_t {
     SamplerSize,
     UniformGet,
     SimdSwizzle,
+    CFnNull,
+    CFnIsNull,
+    CFnAddr,
+    CFnToPtr,
+    CFnFromPtr,
+    CFnFromAddr,
+    CFnCall,
 };
 
 enum class GpuMathOp : uint8_t {

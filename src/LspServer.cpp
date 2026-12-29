@@ -1226,6 +1226,15 @@ constexpr std::array<BuiltinMember, 3> kCPtrAllMethods = {{
     {"is_null", 2, "fn is_null(p: CPtr[T]) -> bool"},
 }};
 
+constexpr std::array<BuiltinMember, 6> kCFnAllMethods = {{
+    {"null", 2, "fn null[F]() -> CFn[F]"},
+    {"is_null", 2, "fn is_null(f: CFn[F]) -> bool"},
+    {"addr", 2, "fn addr(f: CFn[F]) -> u64"},
+    {"to_ptr", 2, "fn to_ptr(f: CFn[F]) -> CPtr[mut ()]"},
+    {"from_ptr", 2, "fn from_ptr[F](p: CPtr[T]) -> CFn[F]"},
+    {"from_addr", 2, "fn from_addr[F](addr: u64) -> CFn[F]"},
+}};
+
 constexpr std::array<BuiltinMember, 1> kIdMembers = {{
     {"NULL", 21, "Id[Table]"},
 }};
@@ -1409,6 +1418,9 @@ std::span<const BuiltinMember> builtinNamespaceMembers(std::string_view name)
     }
     if (name == "CPtr") {
         return kCPtrAllMethods;
+    }
+    if (name == "CFn") {
+        return kCFnAllMethods;
     }
     if (name == "Id") {
         return kIdMembers;
@@ -4714,6 +4726,9 @@ private:
         case TypeKind::CPtr:
             addSpan(kCPtrAllMethods);
             break;
+        case TypeKind::CFn:
+            addSpan(kCFnAllMethods);
+            break;
         case TypeKind::Id:
             addSpan(kIdMembers);
             break;
@@ -5898,15 +5913,66 @@ private:
 
             // 4. Built-in types, built-in functions, and canonical lexer keywords.
             static constexpr const char* kTypes[] = {
-                "bool",       "i8",        "i16",    "i32",        "i64",    "u8",        "u16",
-                "u32",        "u64",       "f32",    "f64",        "isize",  "usize",     "str",
-                "Str",        "CStr",      "Option", "Vec",        "Slice",  "String",    "TempVec",
-                "TempStr",    "BumpArena", "Table",  "Id",         "Atomic", "WeakLock",  "CPtr",
-                "Scope",      "Task",      "Thread", "JoinHandle", "ArcBox", "WeakBox",   "ErrorTrace",
-                "Sys",        "fmt",       "io",     "Kernel",     "Shader", "Sampler2D", "Sampler2DArray",
-                "Uniform",    "gpu",       "f32x3",  "i32x2",      "u32x2",  "target",    "TargetOs",
-                "TargetArch", "f32x2",     "f32x4",  "f64x2",      "i32x4",  "u32x4",     "u8x16",
-                "i8x16",      "i16x8",     "u16x8",
+                "bool",
+                "i8",
+                "i16",
+                "i32",
+                "i64",
+                "u8",
+                "u16",
+                "u32",
+                "u64",
+                "f32",
+                "f64",
+                "isize",
+                "usize",
+                "str",
+                "Str",
+                "CStr",
+                "Option",
+                "Vec",
+                "Slice",
+                "String",
+                "TempVec",
+                "TempStr",
+                "BumpArena",
+                "Table",
+                "Id",
+                "Atomic",
+                "WeakLock",
+                "CPtr",
+                "CFn",
+                "Scope",
+                "Task",
+                "Thread",
+                "JoinHandle",
+                "ArcBox",
+                "WeakBox",
+                "ErrorTrace",
+                "Sys",
+                "fmt",
+                "io",
+                "Kernel",
+                "Shader",
+                "Sampler2D",
+                "Sampler2DArray",
+                "Uniform",
+                "gpu",
+                "f32x3",
+                "i32x2",
+                "u32x2",
+                "target",
+                "TargetOs",
+                "TargetArch",
+                "f32x2",
+                "f32x4",
+                "f64x2",
+                "i32x4",
+                "u32x4",
+                "u8x16",
+                "i8x16",
+                "i16x8",
+                "u16x8",
             };
             for (const char* t : kTypes) {
                 addItem(t, 25 /* TypeParameter */, "type");
