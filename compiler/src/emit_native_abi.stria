@@ -77,6 +77,87 @@ pub fn emit_sysv_load_call_args(
     }
 }
 
+// Loads classified direct-call GP, XMM, and stack arguments into SysV ABI locations.
+pub fn emit_sysv_load_call_args_direct(
+    inout em: emit_native_model.NativeEmitter,
+    in tpool: types.TypePool,
+    in gp_args: Vec[emit_native_model.CallGpArg],
+    in xmm_slots: Vec[i32],
+    in xmm_kinds: Vec[u8],
+    in stk_slots: Vec[i32],
+    in stk_kinds: Vec[u8],
+    in stk_offs: Vec[i32],
+    aligned_stk: u32,
+) needs Alloc {
+    if aligned_stk > 0u32 {
+        x86_64.sub_ri64(inout em.cb, x86_64.RSP, i32.trunc(aligned_stk))
+        let sn = Vec.len(stk_slots)
+        for si in 0usize..sn {
+            let sk = stk_kinds[si]
+            let sslot = stk_slots[si]
+            let soff = stk_offs[si]
+            if sk == 0u8 {
+                x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, sslot)
+                x86_64.mov_mr64(inout em.cb, x86_64.RSP, soff, x86_64.RAX)
+            } else if sk == 1u8 {
+                x86_64.movss_xm(inout em.cb, x86_64.XMM8, x86_64.RBP, sslot)
+                x86_64.movss_mx(inout em.cb, x86_64.RSP, soff, x86_64.XMM8)
+            } else if sk == 2u8 {
+                x86_64.movsd_xm(inout em.cb, x86_64.XMM8, x86_64.RBP, sslot)
+                x86_64.movsd_mx(inout em.cb, x86_64.RSP, soff, x86_64.XMM8)
+            } else {
+                x86_64.movdqu_xm(inout em.cb, x86_64.XMM8, x86_64.RBP, sslot)
+                x86_64.movdqu_mx(inout em.cb, x86_64.RSP, soff, x86_64.XMM8)
+            }
+        }
+    }
+
+    let gp_n = Vec.len(gp_args)
+    for gi in 0usize..gp_n {
+        let dst = emit_native_model.gp_arg_reg(gi)
+        let a = gp_args[gi]
+        if a.kind == emit_native_model.CALL_GP_SPILL_SLOT {
+            x86_64.mov_rm64(inout em.cb, dst, x86_64.RBP, a.slot)
+        } else if (a.kind == emit_native_model.CALL_GP_SRET_LEA) or (a.kind == emit_native_model.CALL_GP_LOCAL_ADDR) {
+            x86_64.lea_rm64(inout em.cb, dst, x86_64.RBP, a.slot)
+        } else if a.kind == emit_native_model.CALL_GP_CONST_U64 {
+            x86_64.mov_ri64_fast(inout em.cb, dst, a.imm)
+        } else if a.kind == emit_native_model.CALL_GP_LOCAL_REG {
+            if dst != a.reg {
+                x86_64.mov_rr64(inout em.cb, dst, a.reg)
+            }
+        } else if a.kind == emit_native_model.CALL_GP_REG_DISP {
+            if a.disp == 0 {
+                if dst != a.reg {
+                    x86_64.mov_rr64(inout em.cb, dst, a.reg)
+                }
+            } else {
+                x86_64.lea_rm64(inout em.cb, dst, a.reg, a.disp)
+            }
+        } else if a.kind == emit_native_model.CALL_GP_LOCAL_SCALAR_SLOT {
+            emit_native_model.emit_load_scalar_gp(inout em, tpool, a.ty, dst, x86_64.RBP, a.slot)
+        } else if a.kind == emit_native_model.CALL_GP_PTR_SLOT_DISP {
+            x86_64.mov_rm64(inout em.cb, dst, x86_64.RBP, a.slot)
+            if a.disp != 0 {
+                x86_64.add_ri64(inout em.cb, dst, a.disp)
+            }
+        }
+    }
+
+    let xmm_n = Vec.len(xmm_slots)
+    for xi in 0usize..xmm_n {
+        let xreg = u8.trunc(xi)
+        let xk = xmm_kinds[xi]
+        if xk == 0u8 {
+            x86_64.movss_xm(inout em.cb, xreg, x86_64.RBP, xmm_slots[xi])
+        } else if xk == 1u8 {
+            x86_64.movsd_xm(inout em.cb, xreg, x86_64.RBP, xmm_slots[xi])
+        } else {
+            x86_64.movdqu_xm(inout em.cb, xreg, x86_64.RBP, xmm_slots[xi])
+        }
+    }
+}
+
 // Emits a lambda prologue, clears per-function state, unpacks SysV params, and binds captures.
 pub fn emit_lambda_prologue_and_params(
     inout em: emit_native_model.NativeEmitter,
@@ -166,6 +247,17 @@ pub fn emit_lambda_prologue_and_params(
     em.struct_vec_dom_checked = false
     em.struct_vec_dom_len_reg = emit_native_model.REG_NONE
     em.struct_vec_dom_ptr_reg = emit_native_model.REG_NONE
+    em.struct_vec_dom_outer_guarded = false
+    em.struct_vec_dom_outer_len_reg = emit_native_model.REG_NONE
+    em.struct_vec_dom_outer_ptr_reg = emit_native_model.REG_NONE
+    Vec.clear(inout em.struct_vec_dom_outer_fields)
+    Vec.clear(inout em.struct_vec_dom_outer_other_ptr_regs)
+    em.dest_mode = 0u8
+    em.dest_slot = 0
+    em.dest_off = 0
+    em.dest_ty = types.TY_ERROR
+    em.dest_used = false
+    em.xmm2_allocated = false
 
     // Save closure env pointer from R10 immediately before any copy helper clobbers R10.
     let env_ptr_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
@@ -437,6 +529,16 @@ pub fn emit_function_prologue_and_params(
     em.struct_vec_dom_checked = false
     em.struct_vec_dom_len_reg = emit_native_model.REG_NONE
     em.struct_vec_dom_ptr_reg = emit_native_model.REG_NONE
+    em.struct_vec_dom_outer_guarded = false
+    em.struct_vec_dom_outer_len_reg = emit_native_model.REG_NONE
+    em.struct_vec_dom_outer_ptr_reg = emit_native_model.REG_NONE
+    Vec.clear(inout em.struct_vec_dom_outer_fields)
+    Vec.clear(inout em.struct_vec_dom_outer_other_ptr_regs)
+    em.dest_mode = 0u8
+    em.dest_slot = 0
+    em.dest_off = 0
+    em.dest_ty = types.TY_ERROR
+    em.dest_used = false
     rvsdg_native.bce_clear(inout em.bce)
     rvsdg_native.gvn_prepare_function(inout em.gvn, pool, sr, strings, body)
     Vec.clear(inout em.diff_alias_dst)
@@ -727,10 +829,23 @@ pub fn emit_function_prologue_and_params(
 
     // Apply cycle-safe parallel register moves for incoming register parameters first.
     if Vec.len(pmove_regs) > 0usize {
-        rvsdg_native.emit_parallel_moves(inout em.cb, pmove_regs, x86_64.RAX, x86_64.XMM2)
+        var xmm_scratch = x86_64.XMM2
+        var used_xmm: u16 = 0u16
+        for mi in 0usize..Vec.len(pmove_regs) {
+            if pmove_regs[mi].is_xmm {
+                used_xmm = used_xmm | (1u16 << u16.from(pmove_regs[mi].dst)) | (1u16 << u16.from(pmove_regs[mi].src))
+            }
+        }
+        for xr in 0u8..16u8 {
+            if (used_xmm & (1u16 << u16.from(xr))) == 0u16 {
+                xmm_scratch = xr
+                break
+            }
+        }
+        rvsdg_native.emit_parallel_moves(inout em.cb, pmove_regs, x86_64.RAX, xmm_scratch)
     }
 
-    // Populate caller-saved GP and XMM3..XMM15 parameter registers after all incoming arguments are read.
+    // Populate caller-saved GP and XMM2..XMM15 parameter registers after all incoming arguments are read.
     let def_n = Vec.len(deferred_params)
     for di in 0usize..def_n {
         let dp = deferred_params[di]

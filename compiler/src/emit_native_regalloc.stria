@@ -27,6 +27,7 @@ struct LiveInterval {
     crosses_call: bool,
     crosses_r89: bool,
     crosses_scratch: bool,
+    crosses_xmm2: bool,
 }
 
 fn scan_is_call_inlined(in inline_cands: Vec[u8], in inline_plan: rvsdg_native.CallerInlinePlan, call_node: u32, callee_fi: usize, cur_fn: usize) -> bool {
@@ -66,6 +67,12 @@ fn scan_record_scratch_gp(inout rs: emit_native_model.RegScanScratch) needs Allo
     let p = rs.pos + 1u32
     rs.pos = p
     Vec.push(inout rs.scratch_gp_clobbers, p)
+}
+
+fn scan_record_xmm2(inout rs: emit_native_model.RegScanScratch) needs Alloc {
+    let p = rs.pos + 1u32
+    rs.pos = p
+    Vec.push(inout rs.xmm2_clobbers, p)
 }
 
 fn has_pos_in_range(in positions: Vec[u32], lo: u32, hi: u32) -> bool {
@@ -149,6 +156,139 @@ fn scan_touch_sroa_slice_index(inout rs: emit_native_model.RegScanScratch, lid: 
     scan_touch_virtual_gp(inout rs, vb)
     scan_touch_virtual_gp(inout rs, vb)
     scan_touch_virtual_gp(inout rs, vb + 1u32)
+}
+
+// Returns true when an inlined helper expression may clobber XMM2.
+fn helper_expr_may_clobber_xmm2(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    depth: u32,
+) -> bool {
+    if id == ast.INVALID_NODE { return false }
+    if depth > 4u32 { return true }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_EMBED_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return false
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_MOVE_EXPR) {
+        return helper_expr_may_clobber_xmm2(pool, sr, strings, pool.a[idx], depth)
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_INDEX_EXPR) {
+        if nk == ast.NODE_BINARY_EXPR {
+            let op = u8.trunc(pool.c[idx])
+            let lty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, pool.a[idx]))
+            let rty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, pool.b[idx]))
+            if (op == token.TOK_STAR_PERCENT) and (types.kind_of(sr.types, lty) == types.TK_SIMD_VEC) {
+                return true
+            }
+            if ((op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ)) and
+                (!emit_native_model.is_scalar_gp(sr.types, lty)) and (!emit_native_model.is_scalar_float(sr.types, lty)) {
+                return true
+            }
+            if emit_native_model.is_int128(sr.types, lty) or emit_native_model.is_int128(sr.types, rty) {
+                return true
+            }
+        }
+        return helper_expr_may_clobber_xmm2(pool, sr, strings, pool.a[idx], depth) or
+            helper_expr_may_clobber_xmm2(pool, sr, strings, pool.b[idx], depth)
+    }
+    if nk == ast.NODE_IF_EXPR {
+        if helper_expr_may_clobber_xmm2(pool, sr, strings, pool.a[idx], depth) { return true }
+        if helper_block_may_clobber_xmm2(pool, sr, strings, pool.b[idx], depth) { return true }
+        let en = pool.c[idx]
+        if en == ast.INVALID_NODE { return false }
+        if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+            return helper_block_may_clobber_xmm2(pool, sr, strings, en, depth)
+        }
+        return helper_expr_may_clobber_xmm2(pool, sr, strings, en, depth)
+    }
+    if nk == ast.NODE_BLOCK {
+        return helper_block_may_clobber_xmm2(pool, sr, strings, id, depth)
+    }
+    if nk == ast.NODE_STRUCT_LIT_EXPR {
+        let fs = pool.a[idx]
+        let fc = pool.b[idx]
+        for fi in 0u32..fc {
+            let finit = emit_native_model.list_item(pool, fs, fi)
+            if helper_expr_may_clobber_xmm2(pool, sr, strings, pool.a[usize.from(finit)], depth) { return true }
+        }
+        return false
+    }
+    if (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) {
+        let es = pool.a[idx]
+        let ec = pool.b[idx]
+        for ei in 0u32..ec {
+            if helper_expr_may_clobber_xmm2(pool, sr, strings, emit_native_model.list_item(pool, es, ei), depth) { return true }
+        }
+        return false
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = emit_native_model.node_tk(sr, id)
+        if tk == sema.TGT_SIMD_OP { return true }
+        if tk == sema.TGT_FLOAT_OP {
+            if captures.callee_method_name(pool, strings, id) != "sqrt" { return true }
+        } else if tk == sema.TGT_FN {
+            let cfi = usize.from(emit_native_model.node_tgt(sr, id))
+            if helper_fn_may_clobber_xmm2(pool, sr, strings, cfi, depth + 1u32) { return true }
+        } else if !rvsdg_native.is_inline_pure_builtin(tk) {
+            return true
+        }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = emit_native_model.list_item(pool, s, ai)
+            if helper_expr_may_clobber_xmm2(pool, sr, strings, pool.a[usize.from(arg)], depth) { return true }
+        }
+        return false
+    }
+    true
+}
+
+fn helper_block_may_clobber_xmm2(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    blk: u32,
+    depth: u32,
+) -> bool {
+    if (blk == ast.INVALID_NODE) or (pool.kinds[usize.from(blk)] != ast.NODE_BLOCK) { return true }
+    let st_s = pool.a[usize.from(blk)]
+    let st_c = pool.b[usize.from(blk)]
+    for si in 0u32..st_c {
+        let st = emit_native_model.list_item(pool, st_s, si)
+        if st == ast.INVALID_NODE { continue }
+        let sk = pool.kinds[usize.from(st)]
+        if sk == ast.NODE_LET_STMT {
+            if helper_expr_may_clobber_xmm2(pool, sr, strings, pool.c[usize.from(st)], depth) { return true }
+        } else if sk == ast.NODE_VAR_STMT {
+            if helper_expr_may_clobber_xmm2(pool, sr, strings, pool.b[usize.from(st)], depth) { return true }
+        } else if sk == ast.NODE_ASSIGN_STMT {
+            if helper_expr_may_clobber_xmm2(pool, sr, strings, pool.a[usize.from(st)], depth) or
+                helper_expr_may_clobber_xmm2(pool, sr, strings, pool.b[usize.from(st)], depth) {
+                return true
+            }
+        } else if (sk == ast.NODE_EXPR_STMT) or (sk == ast.NODE_RETURN_STMT) {
+            if helper_expr_may_clobber_xmm2(pool, sr, strings, pool.a[usize.from(st)], depth) { return true }
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+fn helper_fn_may_clobber_xmm2(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    fidx: usize,
+    depth: u32,
+) -> bool {
+    if (depth > 4u32) or (fidx >= Vec.len(sr.fns)) or (!sr.fns[fidx].has_body) { return true }
+    let body = pool.extra[usize.from(sr.fns[fidx].decl_node)]
+    helper_block_may_clobber_xmm2(pool, sr, strings, body, depth)
 }
 
 fn scan_touch_local(inout rs: emit_native_model.RegScanScratch, in sr: sema.SemaResult, lid: u32, is_addr_taken: bool) needs Alloc {
@@ -437,6 +577,8 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
                 scan_record_call(inout rs)
             } else if types.needs_drop(sr.types, lty) or types.needs_drop(sr.types, rty) {
                 scan_record_call(inout rs)
+            } else if (op == token.TOK_STAR_PERCENT) and (types.kind_of(sr.types, lty) == types.TK_SIMD_VEC) {
+                scan_record_xmm2(inout rs)
             }
         }
         return
@@ -711,8 +853,13 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
                 scan_record_call(inout rs)
             } else if ((inline_tag > 20u8) and (inline_tag <= 30u8)) or (inline_tag > 40u8) {
                 scan_record_call(inout rs)
-            } else if inline_tag > 6u8 {
-                scan_record_scratch_gp(inout rs)
+            } else {
+                if inline_tag > 6u8 {
+                    scan_record_scratch_gp(inout rs)
+                }
+                if helper_fn_may_clobber_xmm2(pool, sr, strings, fidx, 0u32) {
+                    scan_record_xmm2(inout rs)
+                }
             }
             return
         }
@@ -843,6 +990,7 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
             return
         }
         if tk == sema.TGT_SIMD_OP {
+            scan_record_xmm2(inout rs)
             let mname = captures.callee_method_name(pool, strings, id)
             if (mname == "floor") or (mname == "ceil") or (mname == "round") or (mname == "trunc") {
                 scan_record_call(inout rs)
@@ -851,6 +999,24 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
                 (mname == "any") or (mname == "all") or (mname == "sqrt") or
                 (mname == "new") or (mname == "splat") or (mname == "select") or
                 (mname == "load") or (mname == "store") {
+                scan_record_scratch_gp(inout rs)
+            }
+            return
+        }
+        if tk == sema.TGT_FLOAT_OP {
+            let mname = captures.callee_method_name(pool, strings, id)
+            if mname != "sqrt" {
+                scan_record_xmm2(inout rs)
+                if (mname != "abs") and (mname != "min") and (mname != "max") and (mname != "copysign") {
+                    scan_record_call(inout rs)
+                }
+            }
+            return
+        }
+        if tk == sema.TGT_INT_CHECKED_OP {
+            if emit_native_model.is_int128(sr.types, target) {
+                scan_record_call(inout rs)
+            } else {
                 scan_record_scratch_gp(inout rs)
             }
             return
@@ -1069,6 +1235,10 @@ fn scan_stmt_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
                 }
             }
             scan_touch_local(inout rs, sr, llid, false)
+            // Boost mutable scalar float/SIMD writes so loop-carried accumulators outrank read-only memory operands.
+            if (!is_sroa_l) and (emit_native_model.is_scalar_float(sr.types, lty) or emit_native_model.is_simd_128(sr.types, lty)) {
+                scan_touch_local(inout rs, sr, llid, false)
+            }
         } else if (pool.kinds[usize.from(lhs)] == ast.NODE_FIELD_EXPR) and
             (pool.a[usize.from(lhs)] != ast.INVALID_NODE) and
             (pool.kinds[usize.from(pool.a[usize.from(lhs)])] == ast.NODE_IDENT_EXPR) and
@@ -1387,11 +1557,11 @@ fn find_reg_pool_idx(in pool: [u8; 11], reg: u8) -> usize {
     11usize
 }
 
-fn find_xmm_pool_idx(in pool: [u8; 13], reg: u8) -> usize {
-    for ri in 0usize..13usize {
+fn find_xmm_pool_idx(in pool: [u8; 14], reg: u8) -> usize {
+    for ri in 0usize..14usize {
         if pool[ri] == reg { return ri }
     }
-    13usize
+    14usize
 }
 
 // Runs loop-weighted priority linear-scan register allocation with move coalescing
@@ -1466,6 +1636,8 @@ pub fn analyze_function_regalloc(
     Vec.clear(inout em.reg_scratch.call_weights)
     Vec.clear(inout em.reg_scratch.r89_clobbers)
     Vec.clear(inout em.reg_scratch.scratch_gp_clobbers)
+    Vec.clear(inout em.reg_scratch.xmm2_clobbers)
+    em.xmm2_allocated = false
 
     for si in 0usize..Vec.len(em.prev_sroa_lids) {
         let li = usize.from(em.prev_sroa_lids[si])
@@ -1726,6 +1898,7 @@ pub fn analyze_function_regalloc(
                         crosses_call: x_call,
                         crosses_r89: x_r89,
                         crosses_scratch: x_scr,
+                        crosses_xmm2: false,
                     },
                 )
             } else if em.reg_scratch.local_class[li] == 2u8 {
@@ -1733,6 +1906,7 @@ pub fn analyze_function_regalloc(
                     (em.reg_scratch.weight[li] > (total_call_w +| total_call_w)) or
                     ((em.reg_scratch.weight[li] > em.reg_scratch.touch_count[li]) and (em.reg_scratch.weight[li] >= total_call_w))
                 if xmm_profitable {
+                    let x_xmm2 = x_call or has_pos_in_range(em.reg_scratch.xmm2_clobbers, fp, lp)
                     Vec.push(
                         inout xmm_intervals,
                         LiveInterval.{
@@ -1744,6 +1918,7 @@ pub fn analyze_function_regalloc(
                             crosses_call: x_call,
                             crosses_r89: false,
                             crosses_scratch: false,
+                            crosses_xmm2: x_xmm2,
                         },
                     )
                 }
@@ -1884,7 +2059,7 @@ pub fn analyze_function_regalloc(
         Vec.push(inout em.cur_unused_caller_gp, x86_64.RSI)
     }
 
-    // 2. Loop-weighted priority XMM allocation over XMM4..XMM15 and XMM3 (XMM0..XMM2 stay scratch).
+    // 2. Loop-weighted priority XMM allocation over XMM4..XMM15, XMM3, and XMM2 (XMM0 and XMM1 stay scratch).
     // Preserve call-crossing intervals around calls in dedicated 16-byte frame save slots.
     let xmm_count = Vec.len(xmm_intervals)
     if xmm_count > 0usize {
@@ -1915,18 +2090,18 @@ pub fn analyze_function_regalloc(
             xmm_intervals[j] = key
         }
 
-        var xmm_pool: [u8; 13] = [
+        var xmm_pool: [u8; 14] = [
             x86_64.XMM4, x86_64.XMM5, x86_64.XMM6, x86_64.XMM7,
             x86_64.XMM8, x86_64.XMM9, x86_64.XMM10, x86_64.XMM11,
             x86_64.XMM12, x86_64.XMM13, x86_64.XMM14, x86_64.XMM15,
-            x86_64.XMM3,
+            x86_64.XMM3, x86_64.XMM2,
         ]
-        var xmm_call_saved: [u8; 13] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        var xmm_call_saved: [u8; 14] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
 
         for ii in 0usize..xmm_count {
             let cur = xmm_intervals[ii]
             let cli = usize.from(cur.lid)
-            var chosen_ri: usize = 13usize
+            var chosen_ri: usize = 14usize
 
             // Forward 2-address / copy XMM coalescing hint.
             if (cli < Vec.len(em.reg_scratch.xmm_hint)) and (em.reg_scratch.xmm_hint[cli] != 0u32) {
@@ -1934,17 +2109,19 @@ pub fn analyze_function_regalloc(
                 if hli < Vec.len(em.local_xmm_reg) {
                     let hreg = em.local_xmm_reg[hli]
                     if (hreg != emit_native_model.REG_NONE) and
+                        ((hreg != x86_64.XMM2) or (!cur.crosses_xmm2)) and
                         (!interval_reg_conflicts(xmm_intervals, ii, hreg, cur.first_pos, cur.last_pos)) {
                         chosen_ri = find_xmm_pool_idx(xmm_pool, hreg)
                     }
                 }
             }
             // Reverse XMM coalescing hint.
-            if chosen_ri == 13usize {
+            if chosen_ri == 14usize {
                 for k in 0usize..ii {
                     let oreg = xmm_intervals[k].reg
                     let oli = usize.from(xmm_intervals[k].lid)
                     if (oreg != emit_native_model.REG_NONE) and (oli < Vec.len(em.reg_scratch.xmm_hint)) and (em.reg_scratch.xmm_hint[oli] == cur.lid) and
+                        ((oreg != x86_64.XMM2) or (!cur.crosses_xmm2)) and
                         (!interval_reg_conflicts(xmm_intervals, ii, oreg, cur.first_pos, cur.last_pos)) {
                         chosen_ri = find_xmm_pool_idx(xmm_pool, oreg)
                         break
@@ -1952,15 +2129,18 @@ pub fn analyze_function_regalloc(
                 }
             }
             // Incoming SysV ABI float/SIMD parameter register hint (XMM3..XMM7).
-            if (chosen_ri == 13usize) and (cli < local_count) and (em.reg_scratch.xmm_abi_hint[cli] != emit_native_model.REG_NONE) {
+            if (chosen_ri == 14usize) and (cli < local_count) and (em.reg_scratch.xmm_abi_hint[cli] != emit_native_model.REG_NONE) {
                 let areg = em.reg_scratch.xmm_abi_hint[cli]
                 if !interval_reg_conflicts(xmm_intervals, ii, areg, cur.first_pos, cur.last_pos) {
                     chosen_ri = find_xmm_pool_idx(xmm_pool, areg)
                 }
             }
-            if chosen_ri == 13usize {
-                for ri in 0usize..13usize {
+            if chosen_ri == 14usize {
+                for ri in 0usize..14usize {
                     let cand = xmm_pool[ri]
+                    if (cand == x86_64.XMM2) and cur.crosses_xmm2 {
+                        continue
+                    }
                     if !interval_reg_conflicts(xmm_intervals, ii, cand, cur.first_pos, cur.last_pos) {
                         chosen_ri = ri
                         break
@@ -1968,17 +2148,20 @@ pub fn analyze_function_regalloc(
                 }
             }
 
-            if chosen_ri < 13usize {
+            if chosen_ri < 14usize {
                 let assigned = xmm_pool[chosen_ri]
                 em.local_xmm_reg[cli] = assigned
                 xmm_intervals[ii].reg = assigned
+                if assigned == x86_64.XMM2 {
+                    em.xmm2_allocated = true
+                }
                 if cur.crosses_call {
                     xmm_call_saved[chosen_ri] = 1u8
                 }
             }
         }
 
-        for ri in 0usize..13usize {
+        for ri in 0usize..14usize {
             if xmm_call_saved[ri] != 0u8 {
                 Vec.push(inout em.cur_call_saved_xmm_regs, xmm_pool[ri])
             }
