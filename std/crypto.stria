@@ -13,7 +13,9 @@ import std/crypto/ed25519 as ed25519
 import std/crypto/hkdf as hkdf
 import std/crypto/hmac as hmac
 import std/crypto/p256 as p256
+import std/crypto/p384 as p384
 import std/crypto/pbkdf2 as pbkdf2
+import std/crypto/rsa as rsa
 import std/crypto/secret as secret
 import std/crypto/sha1 as sha1
 import std/crypto/sha256 as sha256
@@ -49,6 +51,11 @@ pub type AesAeadError = aes_gcm.AeadError
 pub type X25519Error = x25519.X25519Error
 pub type P256Error = p256.P256Error
 pub type P256KeyPair = p256.KeyPair
+pub type P384Error = p384.P384Error
+pub type P384KeyPair = p384.KeyPair
+pub type RsaError = rsa.RsaError
+pub type RsaHash = rsa.RsaHash
+pub type RsaPublicKey = rsa.RsaPublicKey
 pub type X509Error = x509.X509Error
 pub type X509Certificate = x509.Certificate
 pub type X509CertParams = x509.CertParams
@@ -142,6 +149,24 @@ pub fn p256_verify(pub_key: view [u8], msg: view [u8], sig: [u8; 64]) -> bool { 
 pub fn p256_verify_low_s(pub_key: view [u8], msg: view [u8], sig: [u8; 64]) -> bool { p256.verify_low_s(pub_key, msg, sig) }
 pub fn p256_sign_der(secret_scalar: [u8; 32], msg: view [u8]) -> Vec[u8] needs Alloc fails P256Error { p256.sign_der(secret_scalar, msg)? }
 pub fn p256_verify_der(pub_key: view [u8], msg: view [u8], der_sig: view [u8]) -> bool needs Alloc { p256.verify_der(pub_key, msg, der_sig) }
+pub fn p384_public_key(secret_scalar: view [u8]) -> [u8; 97] fails P384Error { p384.public_key_from_scalar(secret_scalar)? }
+pub fn p384_ecdh(secret_scalar: view [u8], peer_pub: view [u8]) -> [u8; 48] fails P384Error { p384.ecdh(secret_scalar, peer_pub)? }
+pub fn p384_sign(secret_scalar: view [u8], msg: view [u8]) -> [u8; 96] fails P384Error { p384.sign(secret_scalar, msg)? }
+pub fn p384_sign_low_s(secret_scalar: view [u8], msg: view [u8]) -> [u8; 96] fails P384Error { p384.sign_low_s(secret_scalar, msg)? }
+pub fn p384_verify(pub_key: view [u8], msg: view [u8], sig: view [u8]) -> bool { p384.verify(pub_key, msg, sig) }
+pub fn p384_verify_low_s(pub_key: view [u8], msg: view [u8], sig: view [u8]) -> bool { p384.verify_low_s(pub_key, msg, sig) }
+pub fn p384_sign_der(secret_scalar: view [u8], msg: view [u8]) -> Vec[u8] needs Alloc fails P384Error { p384.sign_der(secret_scalar, msg)? }
+pub fn p384_verify_der(pub_key: view [u8], msg: view [u8], der_sig: view [u8]) -> bool needs Alloc { p384.verify_der(pub_key, msg, der_sig) }
+
+// ---- RSA signature verification ----
+pub fn rsa_public_key_from_pkcs1_der(der: view [u8]) -> RsaPublicKey needs Alloc fails RsaError { rsa.RsaPublicKey.from_pkcs1_der(der)? }
+pub fn rsa_public_key_from_spki_der(der: view [u8]) -> RsaPublicKey needs Alloc fails RsaError { rsa.RsaPublicKey.from_spki_der(der)? }
+pub fn rsa_verify_pkcs1v15(in key: RsaPublicKey, hash: RsaHash, message: view [u8], sig: view [u8]) -> bool needs Alloc {
+    rsa.verify_pkcs1v15(in key, hash, message, sig)
+}
+pub fn rsa_verify_pss(in key: RsaPublicKey, hash: RsaHash, salt_len: usize, message: view [u8], sig: view [u8]) -> bool needs Alloc {
+    rsa.verify_pss(in key, hash, salt_len, message, sig)
+}
 
 // ---- X.509 v3 certificates ----
 pub fn x509_parse_der(der: view [u8]) -> X509Certificate needs Alloc fails X509Error { x509.parse_der(der)? }
@@ -216,6 +241,42 @@ struct FacadeSig64 {
     b: [u8; 64],
 }
 
+@flat
+struct FacadeKey48 {
+    b: [u8; 48],
+}
+
+@flat
+struct FacadePub97 {
+    b: [u8; 97],
+}
+
+@flat
+struct FacadeSig96 {
+    b: [u8; 96],
+}
+
+fn facade_hex_nibble(ch: u8) -> u8 {
+    if (ch >= '0') and (ch <= '9') {
+        return ch - '0'
+    }
+    if (ch >= 'a') and (ch <= 'f') {
+        return (ch - 'a') + 10u8
+    }
+    (ch - 'A') + 10u8
+}
+
+fn facade_from_hex(s: Str) -> Vec[u8] needs Alloc {
+    let n = Slice.len(s) / 2usize
+    var out = Vec.[u8].with_capacity(n)
+    for i in 0usize..n {
+        let hi = facade_hex_nibble(s[i * 2usize])
+        let lo = facade_hex_nibble(s[(i * 2usize) + 1usize])
+        Vec.push(inout out, u8.trunc((u32.from(hi) << 4u32) | u32.from(lo)))
+    }
+    move out
+}
+
 struct FacadePipe {
     buf: Vec[u8],
     pos: usize,
@@ -260,7 +321,7 @@ impl stream.Write for FacadePipe {
 }
 
 test "std crypto facade exercises every wrapper without leaks" {
-    var ta = mem.TestingAllocator.with_capacity(1048576usize, 8192usize)
+    var ta = mem.TestingAllocator.with_capacity(4194304usize, 32768usize)
     with Alloc = ta {
         // Constant-time primitives.
         assert((ct_eq_u8(5u8, 5u8) == 1u8) and (ct_eq_u8(5u8, 6u8) == 0u8))
@@ -499,6 +560,76 @@ test "std crypto facade exercises every wrapper without leaks" {
             Vec.[u8].new()
         }
         assert(p256_verify_der(Slice.as_view(p_pub_a), "p256 facade", Vec.as_slice(p_sig_der)))
+
+        // NIST P-384 ECDH, ECDSA-SHA384, P384KeyPair, and P384Error aliases.
+        var p384_kp_a: P384KeyPair = p384.generate_keypair(inout facade_rng)
+        var p384_kp_b: P384KeyPair = p384.generate_keypair(inout facade_rng)
+        let p384_pub_a = p384_public_key(Slice.as_view(p384_kp_a.secret)) catch |_| {
+            assert(false)
+            (FacadePub97.{ ..zeroed }).b
+        }
+        assert(ct_eq_bytes(Slice.as_view(p384_pub_a), Slice.as_view(p384_kp_a.public_key)))
+        let p384_dh_a = p384_ecdh(Slice.as_view(p384_kp_a.secret), Slice.as_view(p384_kp_b.public_key)) catch |_| {
+            assert(false)
+            (FacadeKey48.{ ..zeroed }).b
+        }
+        let p384_dh_b = p384_ecdh(Slice.as_view(p384_kp_b.secret), Slice.as_view(p384_pub_a)) catch |_| {
+            assert(false)
+            (FacadeKey48.{ ..zeroed }).b
+        }
+        assert(ct_eq_bytes(Slice.as_view(p384_dh_a), Slice.as_view(p384_dh_b)))
+        let p384_sig = p384_sign(Slice.as_view(p384_kp_a.secret), "p384 facade") catch |_| {
+            assert(false)
+            (FacadeSig96.{ ..zeroed }).b
+        }
+        assert(p384_verify(Slice.as_view(p384_pub_a), "p384 facade", Slice.as_view(p384_sig)))
+        let p384_sig_low = p384_sign_low_s(Slice.as_view(p384_kp_a.secret), "p384 facade") catch |_| {
+            assert(false)
+            (FacadeSig96.{ ..zeroed }).b
+        }
+        assert(p384_verify_low_s(Slice.as_view(p384_pub_a), "p384 facade", Slice.as_view(p384_sig_low)))
+        let p384_sig_der = p384_sign_der(Slice.as_view(p384_kp_a.secret), "p384 facade") catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(p384_verify_der(Slice.as_view(p384_pub_a), "p384 facade", Vec.as_slice(p384_sig_der)))
+        var p384_bad_err = false
+        let _ = p384_public_key(Slice.as_view(key32.b)) catch |e| {
+            let want_p384_err: P384Error = P384Error.InvalidScalar
+            p384_bad_err = P384Error.eq(in e, in want_p384_err)
+            (FacadePub97.{ ..zeroed }).b
+        }
+        assert(p384_bad_err)
+        p384.KeyPair.zeroize_secret(inout p384_kp_a)
+        p384.KeyPair.zeroize_secret(inout p384_kp_b)
+
+        // RSA PKCS#1/SPKI key parsing, PKCS1-v1_5, PSS, and Rsa* aliases.
+        let rsa_spki = facade_from_hex("30820122300d06092a864886f70d01010105000382010f003082010a0282010100c16471ecf9de45724c8cfb13f3a094298be5613968375c901c3f7186a627f278fa836d4872197bccde2637e8c9cae6aee1d52b5fe4aae2b6044557d497fdc7be2eccc8d1b9084f6ca23c55dd5225fc99f86c418a4f64a58943bf603ab4283ff8d7c17534f333ada56e02920aeb523753146ea24fe44a2c1301c7aa776a596f158b6a3640c6ab65ab4605b8d045a7f53bfdda61aa53fe5f431d453aea3c487be19fd4418f886ad1ccf0e05c7f8bd0c8d1b58b849ae742765211311a38908bdf0338361c368de91dc98056c69519fd6893e4eca25255a08e89ef30c322c97daad7676ba4f08bd3b414d760884b01698ff1163f5b14067a0da1be368974922f9fc50203010001")
+        let rsa_pkcs1 = facade_from_hex("3082010a0282010100c16471ecf9de45724c8cfb13f3a094298be5613968375c901c3f7186a627f278fa836d4872197bccde2637e8c9cae6aee1d52b5fe4aae2b6044557d497fdc7be2eccc8d1b9084f6ca23c55dd5225fc99f86c418a4f64a58943bf603ab4283ff8d7c17534f333ada56e02920aeb523753146ea24fe44a2c1301c7aa776a596f158b6a3640c6ab65ab4605b8d045a7f53bfdda61aa53fe5f431d453aea3c487be19fd4418f886ad1ccf0e05c7f8bd0c8d1b58b849ae742765211311a38908bdf0338361c368de91dc98056c69519fd6893e4eca25255a08e89ef30c322c97daad7676ba4f08bd3b414d760884b01698ff1163f5b14067a0da1be368974922f9fc50203010001")
+        let rsa_v15_sig = facade_from_hex("527a10baf3da26646ba4f81dc067a5a6e4de7129af124f3fa7ca635c4e5694a986aa45bd0bc32cae836bc133f0d697036309008317f7bd72ab48bea9856ba8e2858c8b1901b80ae306efec72eb0ff512ab44b4986bb4c6ec3a4942f4f620835e6e718eac0987fcdba47da6a578be9e40d642d59cc341ce251b7f6dc68d459f818d72dd2e50ddb11bfe98e704aff4c2a7dda572aea573f19e7c4524ae5366d6b95257ca106a8a3bd9ca3b73881064974a8b53f2c0aa1ca6bb70dcb82cbce57c219c6d876a02ce021baa2bde129eceafd987bfc4b434ba4db0190efc6fda109a065099615616e880af640b9da7a1746325a78bd01d9d1e8c4daf372848400dad17")
+        let rsa_pss_sig = facade_from_hex("a2612872469c4805fc6b96c8390d81aa1f0a9f8e2e3e8e213720456e99dbc50543a6614042370fc77532040208c709bb65bc8eb5737a76fc051997f305aa49774b40a82706ac1e52940b56d80e77bfe6ed7f8a8ec92f0f355688439795d9ebb60c1be6b0661292e6b926f52b1194d9252525d4a484385507c655ebb7a855529ab58d612445441e898b545c1c5b3e34efa6fc0c502f5d1327147815d2e0d5f78384156476d81ff09fb4e7c6fe08ac3f7cbd9419915ad001dd3db7dfaa5bc4f000178832a7e5494c58ae65511ec7604f82ce17955d8b7c15d06738a871e6177ca2998a2205845d96d70195e6e9cf008ae6b8093d947f93ce6e0afbbe11a69625d6")
+        let rsa_hash: RsaHash = RsaHash.Sha256
+        let rsa_k_spki: RsaPublicKey = rsa_public_key_from_spki_der(Vec.as_slice(rsa_spki)) catch |_| {
+            assert(false)
+            return
+        }
+        let rsa_k_p1: RsaPublicKey = rsa_public_key_from_pkcs1_der(Vec.as_slice(rsa_pkcs1)) catch |_| {
+            assert(false)
+            return
+        }
+        let rsa_msg: Str = "Stria RSA RFC 8017 verification vector"
+        assert(rsa_verify_pkcs1v15(in rsa_k_spki, rsa_hash, rsa_msg, Vec.as_slice(rsa_v15_sig)))
+        assert(rsa_verify_pss(in rsa_k_p1, rsa_hash, 32usize, rsa_msg, Vec.as_slice(rsa_pss_sig)))
+        var rsa_bad_err = false
+        let _ = rsa_public_key_from_pkcs1_der(Slice.as_view(key32.b)) catch |e| {
+            let want_rsa_err: RsaError = RsaError.InvalidKey
+            rsa_bad_err = RsaError.eq(in e, in want_rsa_err)
+            rsa_public_key_from_pkcs1_der(Vec.as_slice(rsa_pkcs1)) catch |_| {
+                assert(false)
+                return
+            }
+        }
+        assert(rsa_bad_err)
 
         // X.509 v3 DER/PEM parsing and verification.
         let dt_nb = civil.DateTime.utc(
