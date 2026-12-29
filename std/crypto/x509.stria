@@ -3,24 +3,44 @@
 
 module std/crypto/x509
 
-// Pure portable X.509 v3 certificate parser (DER and PEM), RFC 6125 matcher, chain verifier, and builder.
+// Pure portable X.509 v3 certificate parser, RFC 6125 matcher, NameConstraints verifier, trust store, and builder.
 
 import std/crypto/ed25519 as ed25519
 import std/crypto/p256 as p256
+import std/crypto/p384 as p384
+import std/crypto/rsa as rsa
 import std/encoding/asn1 as asn1
 import std/encoding/pem as pem
+import std/env/vars as env_vars
+import std/fs/ops as fs_ops
 import std/mem as mem
 import std/net/addr as addr
 import std/time/civil as civil
 import std/traits as traits
 
 pub const MAX_CHAIN_DEPTH: usize = 10usize
+pub const DEFAULT_MIN_RSA_BITS: usize = 2048usize
+const MAX_ROOT_FILE_BYTES: usize = 16777216usize
+const MAX_ROOT_FILES: usize = 1024usize
+const MAX_ROOT_CERTS: usize = 2048usize
+const MAX_USIZE_VAL: usize = ~0usize
 
-// Standard X.509 / PKIX OIDs.
+// Standard X.509 and PKIX OIDs.
+const OID_RSA_ENCRYPTION: [u64; 7] = [1u64, 2u64, 840u64, 113549u64, 1u64, 1u64, 1u64]
+const OID_MGF1: [u64; 7] = [1u64, 2u64, 840u64, 113549u64, 1u64, 1u64, 8u64]
+const OID_RSASSA_PSS: [u64; 7] = [1u64, 2u64, 840u64, 113549u64, 1u64, 1u64, 10u64]
+const OID_SHA256_WITH_RSA: [u64; 7] = [1u64, 2u64, 840u64, 113549u64, 1u64, 1u64, 11u64]
+const OID_SHA384_WITH_RSA: [u64; 7] = [1u64, 2u64, 840u64, 113549u64, 1u64, 1u64, 12u64]
+const OID_SHA512_WITH_RSA: [u64; 7] = [1u64, 2u64, 840u64, 113549u64, 1u64, 1u64, 13u64]
 const OID_ED25519: [u64; 4] = [1u64, 3u64, 101u64, 112u64]
 const OID_EC_PUBLIC_KEY: [u64; 6] = [1u64, 2u64, 840u64, 10045u64, 2u64, 1u64]
 const OID_PRIME256V1: [u64; 7] = [1u64, 2u64, 840u64, 10045u64, 3u64, 1u64, 7u64]
+const OID_SECP384R1: [u64; 5] = [1u64, 3u64, 132u64, 0u64, 34u64]
 const OID_ECDSA_WITH_SHA256: [u64; 7] = [1u64, 2u64, 840u64, 10045u64, 4u64, 3u64, 2u64]
+const OID_ECDSA_WITH_SHA384: [u64; 7] = [1u64, 2u64, 840u64, 10045u64, 4u64, 3u64, 3u64]
+const OID_SHA256: [u64; 9] = [2u64, 16u64, 840u64, 1u64, 101u64, 3u64, 4u64, 2u64, 1u64]
+const OID_SHA384: [u64; 9] = [2u64, 16u64, 840u64, 1u64, 101u64, 3u64, 4u64, 2u64, 2u64]
+const OID_SHA512: [u64; 9] = [2u64, 16u64, 840u64, 1u64, 101u64, 3u64, 4u64, 2u64, 3u64]
 
 const OID_CN: [u64; 4] = [2u64, 5u64, 4u64, 3u64]
 const OID_COUNTRY: [u64; 4] = [2u64, 5u64, 4u64, 6u64]
@@ -32,6 +52,7 @@ const OID_OU: [u64; 4] = [2u64, 5u64, 4u64, 11u64]
 const OID_EXT_KEY_USAGE_BIT: [u64; 4] = [2u64, 5u64, 29u64, 15u64]
 const OID_EXT_SAN: [u64; 4] = [2u64, 5u64, 29u64, 17u64]
 const OID_EXT_BASIC_CONSTRAINTS: [u64; 4] = [2u64, 5u64, 29u64, 19u64]
+const OID_EXT_NAME_CONSTRAINTS: [u64; 4] = [2u64, 5u64, 29u64, 30u64]
 const OID_EXT_EKU: [u64; 4] = [2u64, 5u64, 29u64, 37u64]
 
 const OID_EKU_ANY: [u64; 5] = [2u64, 5u64, 29u64, 37u64, 0u64]
@@ -68,6 +89,9 @@ pub enum X509Error {
     ExtendedKeyUsageViolation,
     HostnameMismatch,
     IpMismatch,
+    NameConstraintsViolation,
+    WeakKey,
+    TrustStoreNotFound,
 }
 
 impl traits.Eq for X509Error {
@@ -96,6 +120,9 @@ impl traits.Eq for X509Error {
             .ExtendedKeyUsageViolation => match b { .ExtendedKeyUsageViolation => true, _ => false },
             .HostnameMismatch => match b { .HostnameMismatch => true, _ => false },
             .IpMismatch => match b { .IpMismatch => true, _ => false },
+            .NameConstraintsViolation => match b { .NameConstraintsViolation => true, _ => false },
+            .WeakKey => match b { .WeakKey => true, _ => false },
+            .TrustStoreNotFound => match b { .TrustStoreNotFound => true, _ => false },
         }
     }
 }
@@ -126,6 +153,9 @@ impl traits.Display for X509Error {
             .ExtendedKeyUsageViolation => String.push_str(inout out, "certificate extended key usage does not permit operation"),
             .HostnameMismatch => String.push_str(inout out, "certificate does not match expected hostname"),
             .IpMismatch => String.push_str(inout out, "certificate does not match expected IP address"),
+            .NameConstraintsViolation => String.push_str(inout out, "certificate name violates CA NameConstraints"),
+            .WeakKey => String.push_str(inout out, "certificate public key does not meet minimum strength"),
+            .TrustStoreNotFound => String.push_str(inout out, "system root CA trust store not found"),
         }
     }
 }
@@ -138,10 +168,28 @@ impl traits.Debug for X509Error {
     }
 }
 
+// RSASSA-PSS signature parameters decoded from an RFC 4055 AlgorithmIdentifier.
+@flat
+pub struct RsaPssParams {
+    hash: rsa.RsaHash,
+    salt_len: usize,
+}
+
+impl traits.Eq for RsaPssParams {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        rsa.RsaHash.eq(in a.hash, in b.hash) and (a.salt_len == b.salt_len)
+    }
+}
+
 @flat
 pub enum SignatureAlgorithm {
     Ed25519,
     EcdsaP256Sha256,
+    EcdsaP384Sha384,
+    RsaPkcs1Sha256,
+    RsaPkcs1Sha384,
+    RsaPkcs1Sha512,
+    RsaPss(RsaPssParams),
 }
 
 impl traits.Eq for SignatureAlgorithm {
@@ -149,14 +197,31 @@ impl traits.Eq for SignatureAlgorithm {
         match a {
             .Ed25519 => match b { .Ed25519 => true, _ => false },
             .EcdsaP256Sha256 => match b { .EcdsaP256Sha256 => true, _ => false },
+            .EcdsaP384Sha384 => match b { .EcdsaP384Sha384 => true, _ => false },
+            .RsaPkcs1Sha256 => match b { .RsaPkcs1Sha256 => true, _ => false },
+            .RsaPkcs1Sha384 => match b { .RsaPkcs1Sha384 => true, _ => false },
+            .RsaPkcs1Sha512 => match b { .RsaPkcs1Sha512 => true, _ => false },
+            .RsaPss(pa) => match b { .RsaPss(pb) => RsaPssParams.eq(in pa, in pb), _ => false },
         }
     }
+}
+
+// Summary metadata for a validated RSA SubjectPublicKeyInfo.
+@flat
+pub struct RsaKeyInfo {
+    bits: usize,
+    byte_len: usize,
+    pss_only: bool,
+    pss_hash: Option[rsa.RsaHash],
+    pss_min_salt_len: Option[usize],
 }
 
 @flat
 pub enum PublicKey {
     Ed25519([u8; 32]),
     P256([u8; 65]),
+    P384([u8; 97]),
+    Rsa(RsaKeyInfo),
 }
 
 @flat
@@ -247,6 +312,119 @@ pub struct SubjectAltName {
     present: bool,
     dns_names: Vec[String],
     ip_addrs: Vec[addr.IpAddr],
+    other_san_tags: u16,
+}
+
+// IPv4 or IPv6 address and subnet mask entry inside RFC 5280 NameConstraints.
+@flat
+pub struct IpSubtree {
+    is_v6: bool,
+    addr_bytes: [u8; 16],
+    mask_bytes: [u8; 16],
+}
+
+impl IpSubtree {
+    // Constructs an IPv4 NameConstraints subtree from base address and mask.
+    pub fn v4(ip: addr.IpV4, mask: addr.IpV4) -> Self {
+        var a = Buf16.{ ..zeroed }
+        var m = Buf16.{ ..zeroed }
+        a.bytes[0usize] = ip.a
+        a.bytes[1usize] = ip.b
+        a.bytes[2usize] = ip.c
+        a.bytes[3usize] = ip.d
+        m.bytes[0usize] = mask.a
+        m.bytes[1usize] = mask.b
+        m.bytes[2usize] = mask.c
+        m.bytes[3usize] = mask.d
+        Self.{
+            is_v6: false,
+            addr_bytes: a.bytes,
+            mask_bytes: m.bytes,
+        }
+    }
+
+    // Constructs an IPv4 CIDR NameConstraints subtree with prefix_len in 0..=32.
+    pub fn v4_cidr(ip: addr.IpV4, prefix_len: u8) -> Self fails X509Error {
+        if prefix_len > 32u8 {
+            fail X509Error.InvalidExtension
+        }
+        var m = Buf16.{ ..zeroed }
+        var rem = prefix_len
+        for i in 0usize..4usize {
+            if rem >= 8u8 {
+                m.bytes[i] = 0xFFu8
+                rem = rem - 8u8
+            } else if rem > 0u8 {
+                m.bytes[i] = u8.trunc((0xFFu32 << u32.from(8u8 - rem)) & 0xFFu32)
+                rem = 0u8
+            }
+        }
+        var a = Buf16.{ ..zeroed }
+        a.bytes[0usize] = ip.a
+        a.bytes[1usize] = ip.b
+        a.bytes[2usize] = ip.c
+        a.bytes[3usize] = ip.d
+        Self.{
+            is_v6: false,
+            addr_bytes: a.bytes,
+            mask_bytes: m.bytes,
+        }
+    }
+
+    // Constructs an IPv6 NameConstraints subtree from base address and mask.
+    pub fn v6(ip: addr.Ipv6Addr, mask: addr.Ipv6Addr) -> Self {
+        Self.{
+            is_v6: true,
+            addr_bytes: addr.Ipv6Addr.octets(in ip),
+            mask_bytes: addr.Ipv6Addr.octets(in mask),
+        }
+    }
+
+    // Constructs an IPv6 CIDR NameConstraints subtree with prefix_len in 0..=128.
+    pub fn v6_cidr(ip: addr.Ipv6Addr, prefix_len: u8) -> Self fails X509Error {
+        if prefix_len > 128u8 {
+            fail X509Error.InvalidExtension
+        }
+        var m = Buf16.{ ..zeroed }
+        var rem = prefix_len
+        for i in 0usize..16usize {
+            if rem >= 8u8 {
+                m.bytes[i] = 0xFFu8
+                rem = rem - 8u8
+            } else if rem > 0u8 {
+                m.bytes[i] = u8.trunc((0xFFu32 << u32.from(8u8 - rem)) & 0xFFu32)
+                rem = 0u8
+            }
+        }
+        Self.{
+            is_v6: true,
+            addr_bytes: addr.Ipv6Addr.octets(in ip),
+            mask_bytes: m.bytes,
+        }
+    }
+}
+
+// Parsed RFC 5280 Section 4.2.1.10 NameConstraints extension.
+pub struct NameConstraints {
+    present: bool,
+    critical: bool,
+    permitted_dns: Vec[String],
+    excluded_dns: Vec[String],
+    permitted_ips: Vec[IpSubtree],
+    excluded_ips: Vec[IpSubtree],
+    unsupported_tags: u16,
+}
+
+fn empty_name_constraints() -> NameConstraints {
+    NameConstraints.{
+        present: false,
+        critical: false,
+        permitted_dns: Vec.[String].new(),
+        excluded_dns: Vec.[String].new(),
+        permitted_ips: Vec.[IpSubtree].new(),
+        excluded_ips: Vec.[IpSubtree].new(),
+        unsupported_tags: 0u16,
+    }
 }
 
 // Parsed X.509 certificate retaining exact TBS and full DER bytes for verification and wire transmission.
@@ -261,10 +439,13 @@ pub struct Certificate {
     not_after_unix: i64,
     subject: DistinguishedName,
     public_key: PublicKey,
+    rsa_keys: Vec[rsa.RsaPublicKey],
+    spki_raw: Vec[u8],
     basic_constraints: BasicConstraints,
     key_usage: KeyUsage,
     ext_key_usage: ExtendedKeyUsage,
     san: SubjectAltName,
+    name_constraints: NameConstraints,
     tbs_raw: Vec[u8],
     signature: Vec[u8],
     der: Vec[u8],
@@ -275,8 +456,65 @@ impl Certificate {
         Vec.as_slice(c.der)
     }
 
+    pub fn spki_der(in c: Self) -> view [u8] {
+        Vec.as_slice(c.spki_raw)
+    }
+
     pub fn public_key(in c: Self) -> PublicKey {
         c.public_key
+    }
+
+    // Returns a freshly parsed RSA public key when c holds an RSA SubjectPublicKeyInfo.
+    pub fn rsa_public_key(in c: Self) -> Option[rsa.RsaPublicKey] needs Alloc {
+        match c.public_key {
+            .Rsa(_) => {
+                let k = rsa.RsaPublicKey.from_spki_der(Vec.as_slice(c.spki_raw)) catch |_| {
+                    return Option.[rsa.RsaPublicKey].None
+                }
+                Option.[rsa.RsaPublicKey].Some(move k)
+            }
+            _ => Option.[rsa.RsaPublicKey].None,
+        }
+    }
+
+    // Verifies an RSASSA-PKCS1-v1_5 signature using the RSA public key of c.
+    pub fn verify_rsa_pkcs1v15(in c: Self, hash: rsa.RsaHash, message: view [u8], sig: view [u8]) -> bool needs Alloc {
+        if Vec.is_empty(c.rsa_keys) {
+            return false
+        }
+        rsa.verify_pkcs1v15(in c.rsa_keys[0usize], hash, message, sig)
+    }
+
+    // Verifies an RSASSA-PSS signature using the RSA public key of c.
+    pub fn verify_rsa_pss(
+        in c: Self,
+        hash: rsa.RsaHash,
+        salt_len: usize,
+        message: view [u8],
+        sig: view [u8],
+    ) -> bool needs Alloc {
+        if Vec.is_empty(c.rsa_keys) {
+            return false
+        }
+        rsa.verify_pss(in c.rsa_keys[0usize], hash, salt_len, message, sig)
+    }
+
+    // Verifies an RSASSA-PSS signature while enforcing RFC 8446 rsaEncryption versus id-RSASSA-PSS SPKI rules.
+    pub fn verify_rsa_pss_scheme(
+        in c: Self,
+        hash: rsa.RsaHash,
+        salt_len: usize,
+        require_pss_spki: bool,
+        message: view [u8],
+        sig: view [u8],
+    ) -> bool needs Alloc {
+        if Vec.is_empty(c.rsa_keys) {
+            return false
+        }
+        if rsa.RsaPublicKey.is_pss_only(in c.rsa_keys[0usize]) != require_pss_spki {
+            return false
+        }
+        rsa.verify_pss(in c.rsa_keys[0usize], hash, salt_len, message, sig)
     }
 
     pub fn is_valid_at(in c: Self, now_unix_secs: i64) -> bool {
@@ -290,8 +528,12 @@ fn clone_vec_u8(src: view [u8]) -> Vec[u8] needs Alloc {
     move out
 }
 
-fn parse_sig_alg_id(inout r: asn1.DerReader) -> SignatureAlgorithm needs Alloc fails X509Error {
+fn parse_x509_hash_alg_id(alg_bytes: view [u8]) -> rsa.RsaHash needs Alloc fails X509Error {
+    var r = asn1.DerReader.new(alg_bytes)
     let seq = asn1.DerReader.read_sequence(inout r) catch |_| {
+        fail X509Error.InvalidDer
+    }
+    asn1.DerReader.expect_end(in r) catch |_| {
         fail X509Error.InvalidDer
     }
     var sub = asn1.DerReader.sub_reader(in r, seq) catch |_| {
@@ -300,15 +542,194 @@ fn parse_sig_alg_id(inout r: asn1.DerReader) -> SignatureAlgorithm needs Alloc f
     let oid = asn1.DerReader.read_oid(inout sub) catch |_| {
         fail X509Error.InvalidDer
     }
-    // Both Ed25519 (RFC 8410) and ecdsa-with-SHA256 (RFC 5758) require parameters to be absent.
+    let h = if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_SHA256)) {
+        rsa.RsaHash.Sha256
+    } else if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_SHA384)) {
+        rsa.RsaHash.Sha384
+    } else if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_SHA512)) {
+        rsa.RsaHash.Sha512
+    } else {
+        fail X509Error.UnsupportedAlgorithm
+    }
+    if !asn1.DerReader.is_empty(in sub) {
+        asn1.DerReader.read_null(inout sub) catch |_| {
+            fail X509Error.InvalidDer
+        }
+        asn1.DerReader.expect_end(in sub) catch |_| {
+            fail X509Error.InvalidDer
+        }
+    }
+    h
+}
+
+fn parse_x509_mgf1_alg_id(alg_bytes: view [u8]) -> rsa.RsaHash needs Alloc fails X509Error {
+    var r = asn1.DerReader.new(alg_bytes)
+    let seq = asn1.DerReader.read_sequence(inout r) catch |_| {
+        fail X509Error.InvalidDer
+    }
+    asn1.DerReader.expect_end(in r) catch |_| {
+        fail X509Error.InvalidDer
+    }
+    var sub = asn1.DerReader.sub_reader(in r, seq) catch |_| {
+        fail X509Error.InvalidDer
+    }
+    let oid = asn1.DerReader.read_oid(inout sub) catch |_| {
+        fail X509Error.InvalidDer
+    }
+    if !asn1.Oid.eq_slice(in oid, Slice.as_view(OID_MGF1)) {
+        fail X509Error.UnsupportedAlgorithm
+    }
+    let inner_span = asn1.DerReader.read_sequence(inout sub) catch |_| {
+        fail X509Error.InvalidDer
+    }
     asn1.DerReader.expect_end(in sub) catch |_| {
         fail X509Error.InvalidDer
     }
+    parse_x509_hash_alg_id(asn1.DerReader.encoded_of(in sub, inner_span))?
+}
+
+fn parse_sig_pss_params(seq_bytes: view [u8]) -> RsaPssParams needs Alloc fails X509Error {
+    var r = asn1.DerReader.new(seq_bytes)
+    var last_tag: i32 = -1
+    var hash_opt = Option.[rsa.RsaHash].None
+    var mgf_opt = Option.[rsa.RsaHash].None
+    var salt_len: usize = 20usize
+
+    loop {
+        if asn1.DerReader.is_empty(in r) {
+            break
+        }
+        let span = asn1.DerReader.read_tlv(inout r) catch |_| {
+            fail X509Error.InvalidDer
+        }
+        if (!asn1.TagClass.eq(in span.tag.tag_class, in asn1.TagClass.ContextSpecific)) or (!span.tag.constructed) {
+            fail X509Error.InvalidDer
+        }
+        if span.tag.number > 3u32 {
+            fail X509Error.InvalidDer
+        }
+        let tag_i = i32.trunc(span.tag.number)
+        if tag_i <= last_tag {
+            fail X509Error.InvalidDer
+        }
+        last_tag = tag_i
+        let inner = asn1.DerReader.slice_of(in r, span)
+
+        if tag_i == 0 {
+            hash_opt = Option.[rsa.RsaHash].Some(parse_x509_hash_alg_id(inner)?)
+        } else if tag_i == 1 {
+            mgf_opt = Option.[rsa.RsaHash].Some(parse_x509_mgf1_alg_id(inner)?)
+        } else if tag_i == 2 {
+            var sr = asn1.DerReader.new(inner)
+            let s_u64 = asn1.DerReader.read_integer_u64(inout sr) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            asn1.DerReader.expect_end(in sr) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            if s_u64 > u64.from(MAX_USIZE_VAL) {
+                fail X509Error.InvalidDer
+            }
+            salt_len = usize.trunc(s_u64)
+        } else {
+            var tr = asn1.DerReader.new(inner)
+            let t_u64 = asn1.DerReader.read_integer_u64(inout tr) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            asn1.DerReader.expect_end(in tr) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            if t_u64 != 1u64 {
+                fail X509Error.UnsupportedAlgorithm
+            }
+        }
+    }
+
+    let h_alg = match hash_opt {
+        .Some(h) => h,
+        .None => {
+            fail X509Error.UnsupportedAlgorithm
+        }
+    }
+    let mgf_alg = match mgf_opt {
+        .Some(m) => m,
+        .None => {
+            fail X509Error.UnsupportedAlgorithm
+        }
+    }
+    if !rsa.RsaHash.eq(in h_alg, in mgf_alg) {
+        fail X509Error.UnsupportedAlgorithm
+    }
+    RsaPssParams.{
+        hash: h_alg,
+        salt_len: salt_len,
+    }
+}
+
+fn expect_optional_null(inout sub: asn1.DerReader) fails X509Error {
+    if !asn1.DerReader.is_empty(in sub) {
+        asn1.DerReader.read_null(inout sub) catch |_| {
+            fail X509Error.InvalidDer
+        }
+        asn1.DerReader.expect_end(in sub) catch |_| {
+            fail X509Error.InvalidDer
+        }
+    }
+}
+
+fn parse_sig_alg_id(inout r: asn1.DerReader) -> (SignatureAlgorithm, Vec[u8]) needs Alloc fails X509Error {
+    let seq = asn1.DerReader.read_sequence(inout r) catch |_| {
+        fail X509Error.InvalidDer
+    }
+    let raw = clone_vec_u8(asn1.DerReader.encoded_of(in r, seq))
+    var sub = asn1.DerReader.sub_reader(in r, seq) catch |_| {
+        fail X509Error.InvalidDer
+    }
+    let oid = asn1.DerReader.read_oid(inout sub) catch |_| {
+        fail X509Error.InvalidDer
+    }
     if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_ED25519)) {
-        return SignatureAlgorithm.Ed25519
+        asn1.DerReader.expect_end(in sub) catch |_| {
+            fail X509Error.InvalidDer
+        }
+        return (SignatureAlgorithm.Ed25519, move raw)
     }
     if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_ECDSA_WITH_SHA256)) {
-        return SignatureAlgorithm.EcdsaP256Sha256
+        asn1.DerReader.expect_end(in sub) catch |_| {
+            fail X509Error.InvalidDer
+        }
+        return (SignatureAlgorithm.EcdsaP256Sha256, move raw)
+    }
+    if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_ECDSA_WITH_SHA384)) {
+        asn1.DerReader.expect_end(in sub) catch |_| {
+            fail X509Error.InvalidDer
+        }
+        return (SignatureAlgorithm.EcdsaP384Sha384, move raw)
+    }
+    if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_SHA256_WITH_RSA)) {
+        expect_optional_null(inout sub)?
+        return (SignatureAlgorithm.RsaPkcs1Sha256, move raw)
+    }
+    if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_SHA384_WITH_RSA)) {
+        expect_optional_null(inout sub)?
+        return (SignatureAlgorithm.RsaPkcs1Sha384, move raw)
+    }
+    if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_SHA512_WITH_RSA)) {
+        expect_optional_null(inout sub)?
+        return (SignatureAlgorithm.RsaPkcs1Sha512, move raw)
+    }
+    if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_RSASSA_PSS)) {
+        if asn1.DerReader.is_empty(in sub) {
+            fail X509Error.UnsupportedAlgorithm
+        }
+        let pss_span = asn1.DerReader.read_sequence(inout sub) catch |_| {
+            fail X509Error.InvalidDer
+        }
+        asn1.DerReader.expect_end(in sub) catch |_| {
+            fail X509Error.InvalidDer
+        }
+        let pss_params = parse_sig_pss_params(asn1.DerReader.slice_of(in sub, pss_span))?
+        return (SignatureAlgorithm.RsaPss(pss_params), move raw)
     }
     fail X509Error.UnsupportedAlgorithm
 }
@@ -354,24 +775,39 @@ fn parse_name(inout r: asn1.DerReader) -> DistinguishedName needs Alloc fails X5
             let oid = asn1.DerReader.read_oid(inout atv) catch |_| {
                 fail X509Error.InvalidDer
             }
-            let val = asn1.DerReader.read_string(inout atv) catch |_| {
-                fail X509Error.InvalidDer
-            }
-            asn1.DerReader.expect_end(in atv) catch |_| {
-                fail X509Error.InvalidDer
-            }
-            if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_CN)) and String.is_empty(cn) {
-                cn = move val
-            } else if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_ORG)) and String.is_empty(org) {
-                org = move val
-            } else if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_OU)) and String.is_empty(ou) {
-                ou = move val
-            } else if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_COUNTRY)) and String.is_empty(country) {
-                country = move val
-            } else if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_STATE)) and String.is_empty(state) {
-                state = move val
-            } else if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_LOCALITY)) and String.is_empty(locality) {
-                locality = move val
+            let is_cn = asn1.Oid.eq_slice(in oid, Slice.as_view(OID_CN))
+            let is_org = asn1.Oid.eq_slice(in oid, Slice.as_view(OID_ORG))
+            let is_ou = asn1.Oid.eq_slice(in oid, Slice.as_view(OID_OU))
+            let is_c = asn1.Oid.eq_slice(in oid, Slice.as_view(OID_COUNTRY))
+            let is_st = asn1.Oid.eq_slice(in oid, Slice.as_view(OID_STATE))
+            let is_l = asn1.Oid.eq_slice(in oid, Slice.as_view(OID_LOCALITY))
+            if is_cn or is_org or is_ou or is_c or is_st or is_l {
+                let val = asn1.DerReader.read_string(inout atv) catch |_| {
+                    fail X509Error.InvalidDer
+                }
+                asn1.DerReader.expect_end(in atv) catch |_| {
+                    fail X509Error.InvalidDer
+                }
+                if is_cn and String.is_empty(cn) {
+                    cn = move val
+                } else if is_org and String.is_empty(org) {
+                    org = move val
+                } else if is_ou and String.is_empty(ou) {
+                    ou = move val
+                } else if is_c and String.is_empty(country) {
+                    country = move val
+                } else if is_st and String.is_empty(state) {
+                    state = move val
+                } else if is_l and String.is_empty(locality) {
+                    locality = move val
+                }
+            } else {
+                let _ = asn1.DerReader.read_tlv(inout atv) catch |_| {
+                    fail X509Error.InvalidDer
+                }
+                asn1.DerReader.expect_end(in atv) catch |_| {
+                    fail X509Error.InvalidDer
+                }
             }
         }
     }
@@ -391,6 +827,8 @@ fn parse_name(inout r: asn1.DerReader) -> DistinguishedName needs Alloc fails X5
 enum SpkiKeyAlg {
     Ed25519,
     P256,
+    P384,
+    Rsa,
 }
 
 fn parse_spki_alg_id(val: view [u8]) -> SpkiKeyAlg needs Alloc fails X509Error {
@@ -411,18 +849,26 @@ fn parse_spki_alg_id(val: view [u8]) -> SpkiKeyAlg needs Alloc fails X509Error {
         asn1.DerReader.expect_end(in alg) catch |_| {
             fail X509Error.InvalidPublicKey
         }
-        if !asn1.Oid.eq_slice(in curve_oid, Slice.as_view(OID_PRIME256V1)) {
-            fail X509Error.UnsupportedAlgorithm
+        if asn1.Oid.eq_slice(in curve_oid, Slice.as_view(OID_PRIME256V1)) {
+            return SpkiKeyAlg.P256
         }
-        return SpkiKeyAlg.P256
+        if asn1.Oid.eq_slice(in curve_oid, Slice.as_view(OID_SECP384R1)) {
+            return SpkiKeyAlg.P384
+        }
+        fail X509Error.UnsupportedAlgorithm
+    }
+    if asn1.Oid.eq_slice(in alg_oid, Slice.as_view(OID_RSA_ENCRYPTION)) or
+        asn1.Oid.eq_slice(in alg_oid, Slice.as_view(OID_RSASSA_PSS)) {
+        return SpkiKeyAlg.Rsa
     }
     fail X509Error.UnsupportedAlgorithm
 }
 
-fn parse_spki(inout r: asn1.DerReader) -> PublicKey needs Alloc fails X509Error {
+fn parse_spki(inout r: asn1.DerReader) -> (PublicKey, Vec[rsa.RsaPublicKey], Vec[u8]) needs Alloc fails X509Error {
     let spki_span = asn1.DerReader.read_sequence(inout r) catch |_| {
         fail X509Error.InvalidDer
     }
+    let spki_raw = clone_vec_u8(asn1.DerReader.encoded_of(in r, spki_span))
     var spki = asn1.DerReader.sub_reader(in r, spki_span) catch |_| {
         fail X509Error.InvalidDer
     }
@@ -430,6 +876,28 @@ fn parse_spki(inout r: asn1.DerReader) -> PublicKey needs Alloc fails X509Error 
         fail X509Error.InvalidDer
     }
     let key_alg = parse_spki_alg_id(asn1.DerReader.slice_of(in spki, alg_span))?
+    match key_alg {
+        .Rsa => {
+            let rk = rsa.RsaPublicKey.from_spki_der(Vec.as_slice(spki_raw)) catch |e| {
+                match e {
+                    .UnsupportedAlgorithm => fail X509Error.UnsupportedAlgorithm,
+                    .KeyTooSmall => fail X509Error.WeakKey,
+                    _ => fail X509Error.InvalidPublicKey,
+                }
+            }
+            let info = RsaKeyInfo.{
+                bits: rsa.RsaPublicKey.bits(in rk),
+                byte_len: rsa.RsaPublicKey.byte_len(in rk),
+                pss_only: rsa.RsaPublicKey.is_pss_only(in rk),
+                pss_hash: rsa.RsaPublicKey.pss_hash(in rk),
+                pss_min_salt_len: rsa.RsaPublicKey.pss_min_salt_len(in rk),
+            }
+            var rks = Vec.[rsa.RsaPublicKey].with_capacity(1usize)
+            Vec.push(inout rks, move rk)
+            return (PublicKey.Rsa(info), move rks, move spki_raw)
+        }
+        _ => {},
+    }
     let bs = asn1.DerReader.read_bit_string(inout spki) catch |_| {
         fail X509Error.InvalidPublicKey
     }
@@ -449,14 +917,21 @@ fn parse_spki(inout r: asn1.DerReader) -> PublicKey needs Alloc fails X509Error 
             for i in 0usize..32usize {
                 key.bytes[i] = raw[i]
             }
-            PublicKey.Ed25519(key.bytes)
+            (PublicKey.Ed25519(key.bytes), Vec.[rsa.RsaPublicKey].new(), move spki_raw)
         }
         .P256 => {
             let canon = p256.validate_public_key(asn1.BitString.as_bytes(in bs)) catch |_| {
                 fail X509Error.InvalidPublicKey
             }
-            PublicKey.P256(canon)
+            (PublicKey.P256(canon), Vec.[rsa.RsaPublicKey].new(), move spki_raw)
         }
+        .P384 => {
+            let canon = p384.validate_public_key(asn1.BitString.as_bytes(in bs)) catch |_| {
+                fail X509Error.InvalidPublicKey
+            }
+            (PublicKey.P384(canon), Vec.[rsa.RsaPublicKey].new(), move spki_raw)
+        }
+        .Rsa => fail X509Error.InvalidPublicKey,
     }
 }
 
@@ -611,6 +1086,7 @@ fn parse_san(val: view [u8]) -> SubjectAltName needs Alloc fails X509Error {
     }
     var dns_names = Vec.[String].new()
     var ip_addrs = Vec.[addr.IpAddr].new()
+    var other_san_tags: u16 = 0u16
     loop {
         if asn1.DerReader.is_empty(in sub) {
             break
@@ -654,12 +1130,15 @@ fn parse_san(val: view [u8]) -> SubjectAltName needs Alloc fails X509Error {
             } else {
                 fail X509Error.InvalidExtension
             }
+        } else {
+            other_san_tags = other_san_tags | (1u16 << u16.trunc(gn.tag.number))
         }
     }
     SubjectAltName.{
         present: true,
         dns_names: move dns_names,
         ip_addrs: move ip_addrs,
+        other_san_tags: other_san_tags,
     }
 }
 
@@ -722,6 +1201,192 @@ fn parse_validity_field(val: view [u8]) -> (civil.DateTime, civil.DateTime, i64,
     (not_before, not_after, nb_unix, na_unix)
 }
 
+fn is_contiguous_cidr_mask(mask: view [u8]) -> bool {
+    let n = Slice.len(mask)
+    var seen_zero = false
+    for i in 0usize..n {
+        let m = mask[i]
+        if seen_zero {
+            if m != 0u8 {
+                return false
+            }
+        } else if m != 0xFFu8 {
+            let inv: u8 = ~m
+            if (inv & (inv +% 1u8)) != 0u8 {
+                return false
+            }
+            seen_zero = true
+        }
+    }
+    true
+}
+
+fn parse_general_subtrees(
+    val: view [u8],
+    critical: bool,
+) -> (Vec[String], Vec[IpSubtree], u16) needs Alloc fails X509Error {
+    var r = asn1.DerReader.new(val)
+    if asn1.DerReader.is_empty(in r) {
+        fail X509Error.InvalidExtension
+    }
+    var dns_out = Vec.[String].new()
+    var ip_out = Vec.[IpSubtree].new()
+    var unsupported_tags: u16 = 0u16
+    loop {
+        if asn1.DerReader.is_empty(in r) {
+            break
+        }
+        let st_span = asn1.DerReader.read_sequence(inout r) catch |_| {
+            fail X509Error.InvalidExtension
+        }
+        var st = asn1.DerReader.sub_reader(in r, st_span) catch |_| {
+            fail X509Error.InvalidExtension
+        }
+        let base = asn1.DerReader.read_tlv(inout st) catch |_| {
+            fail X509Error.InvalidExtension
+        }
+        if (!asn1.TagClass.eq(in base.tag.tag_class, in asn1.TagClass.ContextSpecific)) or (base.tag.number > 8u32) {
+            fail X509Error.InvalidExtension
+        }
+        // RFC 5280 Section 4.2.1.10 requires minimum to be absent or zero and forbids maximum.
+        if !asn1.DerReader.is_empty(in st) {
+            let opt_span = asn1.DerReader.read_tlv(inout st) catch |_| {
+                fail X509Error.InvalidExtension
+            }
+            if (!asn1.TagClass.eq(in opt_span.tag.tag_class, in asn1.TagClass.ContextSpecific)) or opt_span.tag.constructed {
+                fail X509Error.InvalidExtension
+            }
+            if opt_span.tag.number != 0u32 {
+                fail X509Error.InvalidExtension
+            }
+            let min_bytes = asn1.DerReader.slice_of(in st, opt_span)
+            if (Slice.len(min_bytes) != 1usize) or (min_bytes[0usize] != 0u8) {
+                fail X509Error.InvalidExtension
+            }
+        }
+        asn1.DerReader.expect_end(in st) catch |_| {
+            fail X509Error.InvalidExtension
+        }
+
+        let body = asn1.DerReader.slice_of(in st, base)
+        if base.tag.number == 2u32 {
+            if base.tag.constructed {
+                fail X509Error.InvalidExtension
+            }
+            let bn = Slice.len(body)
+            for i in 0usize..bn {
+                if body[i] > 0x7Fu8 {
+                    fail X509Error.InvalidExtension
+                }
+            }
+            Vec.push(inout dns_out, String.from_str(body))
+        } else if base.tag.number == 7u32 {
+            if base.tag.constructed {
+                fail X509Error.InvalidExtension
+            }
+            let bn = Slice.len(body)
+            if bn == 8usize {
+                if !is_contiguous_cidr_mask(Slice.sub(body, 4usize, 8usize)) {
+                    fail X509Error.InvalidExtension
+                }
+                var a = Buf16.{ ..zeroed }
+                var m = Buf16.{ ..zeroed }
+                for i in 0usize..4usize {
+                    a.bytes[i] = body[i]
+                    m.bytes[i] = body[4usize + i]
+                }
+                Vec.push(inout ip_out, IpSubtree.{
+                    is_v6: false,
+                    addr_bytes: a.bytes,
+                    mask_bytes: m.bytes,
+                })
+            } else if bn == 32usize {
+                if !is_contiguous_cidr_mask(Slice.sub(body, 16usize, 32usize)) {
+                    fail X509Error.InvalidExtension
+                }
+                var a = Buf16.{ ..zeroed }
+                var m = Buf16.{ ..zeroed }
+                for i in 0usize..16usize {
+                    a.bytes[i] = body[i]
+                    m.bytes[i] = body[16usize + i]
+                }
+                Vec.push(inout ip_out, IpSubtree.{
+                    is_v6: true,
+                    addr_bytes: a.bytes,
+                    mask_bytes: m.bytes,
+                })
+            } else {
+                fail X509Error.InvalidExtension
+            }
+        } else {
+            if critical {
+                fail X509Error.UnsupportedCriticalExtension
+            }
+            unsupported_tags = unsupported_tags | (1u16 << u16.trunc(base.tag.number))
+        }
+    }
+    (move dns_out, move ip_out, unsupported_tags)
+}
+
+fn parse_name_constraints(val: view [u8], critical: bool) -> NameConstraints needs Alloc fails X509Error {
+    var r = asn1.DerReader.new(val)
+    let seq = asn1.DerReader.read_sequence(inout r) catch |_| {
+        fail X509Error.InvalidExtension
+    }
+    asn1.DerReader.expect_end(in r) catch |_| {
+        fail X509Error.InvalidExtension
+    }
+    var sub = asn1.DerReader.sub_reader(in r, seq) catch |_| {
+        fail X509Error.InvalidExtension
+    }
+    if asn1.DerReader.is_empty(in sub) {
+        fail X509Error.InvalidExtension
+    }
+    var nc = empty_name_constraints()
+    nc.present = true
+    nc.critical = critical
+    var saw_permitted = false
+    var saw_excluded = false
+
+    loop {
+        if asn1.DerReader.is_empty(in sub) {
+            break
+        }
+        let span = asn1.DerReader.read_tlv(inout sub) catch |_| {
+            fail X509Error.InvalidExtension
+        }
+        if (!asn1.TagClass.eq(in span.tag.tag_class, in asn1.TagClass.ContextSpecific)) or (!span.tag.constructed) {
+            fail X509Error.InvalidExtension
+        }
+        let body = asn1.DerReader.slice_of(in sub, span)
+        if span.tag.number == 0u32 {
+            if saw_permitted or saw_excluded {
+                fail X509Error.InvalidExtension
+            }
+            saw_permitted = true
+            let (p_dns, p_ips, p_unsup) = parse_general_subtrees(body, critical)?
+            nc.permitted_dns = move p_dns
+            nc.permitted_ips = move p_ips
+            nc.unsupported_tags = nc.unsupported_tags | p_unsup
+        } else if span.tag.number == 1u32 {
+            if saw_excluded {
+                fail X509Error.InvalidExtension
+            }
+            saw_excluded = true
+            let (e_dns, e_ips, e_unsup) = parse_general_subtrees(body, critical)?
+            nc.excluded_dns = move e_dns
+            nc.excluded_ips = move e_ips
+            nc.unsupported_tags = nc.unsupported_tags | e_unsup
+        } else {
+            fail X509Error.InvalidExtension
+        }
+    }
+    if (!saw_permitted) and (!saw_excluded) {
+        fail X509Error.InvalidExtension
+    }
+    move nc
+}
+
 fn parse_single_extension(
     ext_bytes: view [u8],
     inout seen_oids: Vec[asn1.Oid],
@@ -729,6 +1394,7 @@ fn parse_single_extension(
     inout ku: KeyUsage,
     inout eku: ExtendedKeyUsage,
     inout san: SubjectAltName,
+    inout nc: NameConstraints,
 ) needs Alloc fails X509Error {
     var ext_r = asn1.DerReader.new(ext_bytes)
     let oid = asn1.DerReader.read_oid(inout ext_r) catch |_| {
@@ -750,7 +1416,7 @@ fn parse_single_extension(
         critical = asn1.DerReader.read_boolean(inout ext_r) catch |_| {
             fail X509Error.InvalidExtension
         }
-        // X.690 11.5: critical has DEFAULT FALSE and must be omitted in DER when false.
+        // Omit critical in DER when false because X.690 11.5 defaults it to false.
         if !critical {
             fail X509Error.InvalidExtension
         }
@@ -770,6 +1436,8 @@ fn parse_single_extension(
         eku = parse_eku(Vec.as_slice(ext_val))?
     } else if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_EXT_SAN)) {
         san = parse_san(Vec.as_slice(ext_val))?
+    } else if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_EXT_NAME_CONSTRAINTS)) {
+        nc = parse_name_constraints(Vec.as_slice(ext_val), critical)?
     } else if critical {
         fail X509Error.UnsupportedCriticalExtension
     }
@@ -781,6 +1449,7 @@ fn parse_extensions_field(
     inout ku: KeyUsage,
     inout eku: ExtendedKeyUsage,
     inout san: SubjectAltName,
+    inout nc: NameConstraints,
 ) needs Alloc fails X509Error {
     var exts_outer = asn1.DerReader.new(val)
     let exts_seq = asn1.DerReader.read_sequence(inout exts_outer) catch |_| {
@@ -803,7 +1472,15 @@ fn parse_extensions_field(
         let ext_span = asn1.DerReader.read_sequence(inout exts_r) catch |_| {
             fail X509Error.InvalidExtension
         }
-        parse_single_extension(asn1.DerReader.slice_of(in exts_r, ext_span), inout seen_oids, inout bc, inout ku, inout eku, inout san)?
+        parse_single_extension(
+            asn1.DerReader.slice_of(in exts_r, ext_span),
+            inout seen_oids,
+            inout bc,
+            inout ku,
+            inout eku,
+            inout san,
+            inout nc,
+        )?
     }
 }
 
@@ -811,6 +1488,7 @@ struct ParsedTbs {
     version: u8,
     serial_number: Vec[u8],
     sig_alg: SignatureAlgorithm,
+    sig_alg_raw: Vec[u8],
     issuer: DistinguishedName,
     not_before: civil.DateTime,
     not_after: civil.DateTime,
@@ -818,10 +1496,13 @@ struct ParsedTbs {
     not_after_unix: i64,
     subject: DistinguishedName,
     public_key: PublicKey,
+    rsa_keys: Vec[rsa.RsaPublicKey],
+    spki_raw: Vec[u8],
     bc: BasicConstraints,
     ku: KeyUsage,
     eku: ExtendedKeyUsage,
     san: SubjectAltName,
+    nc: NameConstraints,
 }
 
 fn parse_tbs_cert(tbs_val: view [u8]) -> ParsedTbs needs Alloc fails X509Error {
@@ -844,7 +1525,7 @@ fn parse_tbs_cert(tbs_val: view [u8]) -> ParsedTbs needs Alloc fails X509Error {
     if (Vec.len(serial_number) == 0usize) or ((Vec.len(serial_number) == 1usize) and (serial_number[0usize] == 0u8)) {
         fail X509Error.InvalidDer
     }
-    let tbs_sig_alg = parse_sig_alg_id(inout tbs)?
+    let (tbs_sig_alg, tbs_sig_alg_raw) = parse_sig_alg_id(inout tbs)?
     let issuer = parse_name(inout tbs)?
 
     let val_span = asn1.DerReader.read_sequence(inout tbs) catch |_| {
@@ -853,7 +1534,7 @@ fn parse_tbs_cert(tbs_val: view [u8]) -> ParsedTbs needs Alloc fails X509Error {
     let (not_before, not_after, nb_unix, na_unix) = parse_validity_field(asn1.DerReader.slice_of(in tbs, val_span))?
 
     let subject = parse_name(inout tbs)?
-    let public_key = parse_spki(inout tbs)?
+    let (public_key, rsa_keys, spki_raw) = parse_spki(inout tbs)?
 
     var bc = BasicConstraints.{ present: false, is_ca: false, has_path_len: false, path_len: 0u32 }
     var ku = KeyUsage.{
@@ -882,7 +1563,9 @@ fn parse_tbs_cert(tbs_val: view [u8]) -> ParsedTbs needs Alloc fails X509Error {
         present: false,
         dns_names: Vec.[String].new(),
         ip_addrs: Vec.[addr.IpAddr].new(),
+        other_san_tags: 0u16,
     }
+    var nc = empty_name_constraints()
 
     if !asn1.DerReader.is_empty(in tbs) {
         let t = asn1.DerReader.peek_tag(in tbs) catch |_| {
@@ -935,7 +1618,14 @@ fn parse_tbs_cert(tbs_val: view [u8]) -> ParsedTbs needs Alloc fails X509Error {
         let exts_wrap = asn1.DerReader.read_tlv(inout tbs) catch |_| {
             fail X509Error.InvalidExtension
         }
-        parse_extensions_field(asn1.DerReader.slice_of(in tbs, exts_wrap), inout bc, inout ku, inout eku, inout san)?
+        parse_extensions_field(
+            asn1.DerReader.slice_of(in tbs, exts_wrap),
+            inout bc,
+            inout ku,
+            inout eku,
+            inout san,
+            inout nc,
+        )?
     }
     asn1.DerReader.expect_end(in tbs) catch |_| {
         fail X509Error.InvalidDer
@@ -945,6 +1635,7 @@ fn parse_tbs_cert(tbs_val: view [u8]) -> ParsedTbs needs Alloc fails X509Error {
         version: version,
         serial_number: move serial_number,
         sig_alg: tbs_sig_alg,
+        sig_alg_raw: move tbs_sig_alg_raw,
         issuer: move issuer,
         not_before: not_before,
         not_after: not_after,
@@ -952,10 +1643,13 @@ fn parse_tbs_cert(tbs_val: view [u8]) -> ParsedTbs needs Alloc fails X509Error {
         not_after_unix: na_unix,
         subject: move subject,
         public_key: public_key,
+        rsa_keys: move rsa_keys,
+        spki_raw: move spki_raw,
         bc: bc,
         ku: ku,
         eku: eku,
         san: move san,
+        nc: move nc,
     }
 }
 
@@ -979,9 +1673,10 @@ pub fn parse_der(der: view [u8]) -> Certificate needs Alloc fails X509Error {
     let tbs_raw = clone_vec_u8(asn1.DerReader.encoded_of(in cert_r, tbs_span))
     let parsed = parse_tbs_cert(asn1.DerReader.slice_of(in cert_r, tbs_span))?
 
-    // 2. Outer signatureAlgorithm must match tbsCertificate.signature.
-    let outer_sig_alg = parse_sig_alg_id(inout cert_r)?
-    if !SignatureAlgorithm.eq(in parsed.sig_alg, in outer_sig_alg) {
+    // 2. Outer signatureAlgorithm must match tbsCertificate.signature bit-for-bit.
+    let (outer_sig_alg, outer_sig_alg_raw) = parse_sig_alg_id(inout cert_r)?
+    if (!SignatureAlgorithm.eq(in parsed.sig_alg, in outer_sig_alg)) or
+        (Vec.as_slice(parsed.sig_alg_raw) != Vec.as_slice(outer_sig_alg_raw)) {
         fail X509Error.AlgorithmMismatch
     }
 
@@ -1007,10 +1702,13 @@ pub fn parse_der(der: view [u8]) -> Certificate needs Alloc fails X509Error {
         not_after_unix,
         subject,
         public_key,
+        rsa_keys,
+        spki_raw,
         bc,
         ku,
         eku,
         san,
+        nc,
         ..
     } = move parsed
 
@@ -1025,10 +1723,13 @@ pub fn parse_der(der: view [u8]) -> Certificate needs Alloc fails X509Error {
         not_after_unix: not_after_unix,
         subject: move subject,
         public_key: public_key,
+        rsa_keys: move rsa_keys,
+        spki_raw: move spki_raw,
         basic_constraints: bc,
         key_usage: ku,
         ext_key_usage: eku,
         san: move san,
+        name_constraints: move nc,
         tbs_raw: move tbs_raw,
         signature: move signature,
         der: clone_vec_u8(der),
@@ -1068,7 +1769,7 @@ pub fn parse_pem_chain(pem_text: Str) -> Vec[Certificate] needs Alloc fails X509
     move out
 }
 
-// Verifies cert's cryptographic signature using issuer's public key.
+// Verifies the cryptographic signature of cert using the public key of issuer.
 pub fn verify_signature(in cert: Certificate, in issuer: Certificate) -> bool needs Alloc {
     let tbs = Vec.as_slice(cert.tbs_raw)
     let sig = Vec.as_slice(cert.signature)
@@ -1090,6 +1791,14 @@ pub fn verify_signature(in cert: Certificate, in issuer: Certificate) -> bool ne
             .P256(pk) => p256.verify_der(Slice.as_view(pk), tbs, sig),
             _ => false,
         },
+        .EcdsaP384Sha384 => match issuer.public_key {
+            .P384(pk) => p384.verify_der(Slice.as_view(pk), tbs, sig),
+            _ => false,
+        },
+        .RsaPkcs1Sha256 => Certificate.verify_rsa_pkcs1v15(in issuer, rsa.RsaHash.Sha256, tbs, sig),
+        .RsaPkcs1Sha384 => Certificate.verify_rsa_pkcs1v15(in issuer, rsa.RsaHash.Sha384, tbs, sig),
+        .RsaPkcs1Sha512 => Certificate.verify_rsa_pkcs1v15(in issuer, rsa.RsaHash.Sha512, tbs, sig),
+        .RsaPss(pss) => Certificate.verify_rsa_pss(in issuer, pss.hash, pss.salt_len, tbs, sig),
     }
 }
 
@@ -1255,6 +1964,209 @@ pub fn matches_hostname(in cert: Certificate, host: Str) -> bool {
     false
 }
 
+// Configures X.509 certificate chain verification constraints.
+@flat
+pub struct VerifyOptions {
+    require_server_auth: bool,
+    min_rsa_bits: usize,
+}
+
+impl VerifyOptions {
+    // Returns default options requiring serverAuth EKU and at least 2048-bit RSA keys.
+    pub fn default() -> Self {
+        Self.{
+            require_server_auth: true,
+            min_rsa_bits: DEFAULT_MIN_RSA_BITS,
+        }
+    }
+
+    // Returns a copy of opts with a custom minimum RSA modulus size in bits.
+    pub fn with_min_rsa_bits(opts: Self, min_bits: usize) -> Self {
+        Self.{
+            require_server_auth: opts.require_server_auth,
+            min_rsa_bits: min_bits,
+        }
+    }
+
+    // Returns a copy of opts controlling whether serverAuth EKU is required.
+    pub fn with_require_server_auth(opts: Self, require_server_auth: bool) -> Self {
+        Self.{
+            require_server_auth: require_server_auth,
+            min_rsa_bits: opts.min_rsa_bits,
+        }
+    }
+}
+
+fn check_key_strength(in cert: Certificate, min_rsa_bits: usize) fails X509Error {
+    match cert.public_key {
+        .Rsa(info) => {
+            let floor = if min_rsa_bits < rsa.MIN_RSA_BITS { rsa.MIN_RSA_BITS } else { min_rsa_bits }
+            if info.bits < floor {
+                fail X509Error.WeakKey
+            }
+        }
+        _ => {},
+    }
+}
+
+fn dns_matches_subtree(name_raw: Str, constraint_raw: Str) -> bool {
+    if Slice.len(constraint_raw) == 0usize {
+        return true
+    }
+    let name = strip_single_trailing_dot(name_raw)
+    let c_trimmed = strip_single_trailing_dot(constraint_raw)
+    let leading_dot = (Slice.len(c_trimmed) > 0usize) and (c_trimmed[0usize] == '.')
+    let c = if leading_dot {
+        Slice.sub(c_trimmed, 1usize, Slice.len(c_trimmed))
+    } else {
+        c_trimmed
+    }
+    let clen = Slice.len(c)
+    if (clen == 0usize) or (c[0usize] == '.') {
+        return false
+    }
+    let nlen = Slice.len(name)
+    if (nlen < clen) or (leading_dot and (nlen == clen)) {
+        return false
+    }
+    if nlen == clen {
+        return eq_ascii_ci(name, c)
+    }
+    let dot_idx = (nlen - clen) - 1usize
+    if (dot_idx == 0usize) or (name[dot_idx] != '.') {
+        return false
+    }
+    eq_ascii_ci(Slice.sub(name, dot_idx + 1usize, nlen), c)
+}
+
+fn ip_matches_subtree(in ip: addr.IpAddr, in sub: IpSubtree) -> bool {
+    match ip {
+        .V4(v4) => {
+            if sub.is_v6 {
+                return false
+            }
+            let b: [u8; 4] = [v4.a, v4.b, v4.c, v4.d]
+            for i in 0usize..4usize {
+                if (b[i] & sub.mask_bytes[i]) != (sub.addr_bytes[i] & sub.mask_bytes[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        .V6(v6) => {
+            if !sub.is_v6 {
+                return false
+            }
+            let b = addr.Ipv6Addr.octets(in v6)
+            for i in 0usize..16usize {
+                if (b[i] & sub.mask_bytes[i]) != (sub.addr_bytes[i] & sub.mask_bytes[i]) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+fn check_dns_against_nc(name: Str, in nc: NameConstraints) fails X509Error {
+    let perm_n = Vec.len(nc.permitted_dns)
+    if perm_n > 0usize {
+        var matched = false
+        for i in 0usize..perm_n {
+            if dns_matches_subtree(name, String.as_str(nc.permitted_dns[i])) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            fail X509Error.NameConstraintsViolation
+        }
+    }
+    let excl_n = Vec.len(nc.excluded_dns)
+    let name_is_wildcard = (Slice.len(name) >= 2usize) and (name[0usize] == '*') and (name[1usize] == '.')
+    for i in 0usize..excl_n {
+        let excl = String.as_str(nc.excluded_dns[i])
+        let excl_leading_dot = (Slice.len(excl) > 0usize) and (excl[0usize] == '.')
+        if dns_matches_subtree(name, excl) or
+            (name_is_wildcard and (!excl_leading_dot) and matches_dns_pattern(name, excl)) {
+            fail X509Error.NameConstraintsViolation
+        }
+    }
+}
+
+fn check_ip_against_nc(in ip: addr.IpAddr, in nc: NameConstraints) fails X509Error {
+    let perm_n = Vec.len(nc.permitted_ips)
+    if perm_n > 0usize {
+        var matched = false
+        for i in 0usize..perm_n {
+            if ip_matches_subtree(in ip, in nc.permitted_ips[i]) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            fail X509Error.NameConstraintsViolation
+        }
+    }
+    let excl_n = Vec.len(nc.excluded_ips)
+    for i in 0usize..excl_n {
+        if ip_matches_subtree(in ip, in nc.excluded_ips[i]) {
+            fail X509Error.NameConstraintsViolation
+        }
+    }
+}
+
+fn check_name_constraints_for_leaf(
+    in leaf: Certificate,
+    expected_host: Option[Str],
+    in ca: Certificate,
+) fails X509Error {
+    if !ca.name_constraints.present {
+        return
+    }
+    if ((ca.name_constraints.unsupported_tags & (1u16 << 4u16)) != 0u16) or
+        ((ca.name_constraints.unsupported_tags & leaf.san.other_san_tags) != 0u16) {
+        fail X509Error.NameConstraintsViolation
+    }
+    let dns_n = Vec.len(leaf.san.dns_names)
+    if dns_n > 0usize {
+        for i in 0usize..dns_n {
+            check_dns_against_nc(String.as_str(leaf.san.dns_names[i]), in ca.name_constraints)?
+        }
+    } else if !leaf.san.present {
+        let cn = String.as_str(leaf.subject.common_name)
+        if Slice.len(cn) > 0usize {
+            var cn_is_ip = true
+            let _ = addr.IpAddr.parse(cn) catch |_| {
+                cn_is_ip = false
+                addr.IpAddr.V4(addr.IPV4_UNSPECIFIED)
+            }
+            if !cn_is_ip {
+                check_dns_against_nc(cn, in ca.name_constraints)?
+            }
+        }
+    }
+    let ip_n = Vec.len(leaf.san.ip_addrs)
+    for i in 0usize..ip_n {
+        check_ip_against_nc(in leaf.san.ip_addrs[i], in ca.name_constraints)?
+    }
+    match expected_host {
+        .Some(host) => {
+            var is_ip = true
+            let ip = addr.IpAddr.parse(host) catch |_| {
+                is_ip = false
+                addr.IpAddr.V4(addr.IPV4_UNSPECIFIED)
+            }
+            if is_ip {
+                check_ip_against_nc(in ip, in ca.name_constraints)?
+            } else {
+                check_dns_against_nc(host, in ca.name_constraints)?
+            }
+        }
+        .None => {},
+    }
+}
+
 fn check_validity_window(in cert: Certificate, now_unix_secs: i64) fails X509Error {
     if now_unix_secs < cert.not_before_unix {
         fail X509Error.NotYetValid
@@ -1280,13 +2192,13 @@ fn check_ca_constraints(in ca: Certificate, intermediate_count: u32, require_ser
     }
 }
 
-// Verifies an X.509 certificate chain (leaf at index 0) against trust_anchors at now_unix_secs.
-pub fn verify_chain(
+// Verifies an X.509 certificate chain with explicit VerifyOptions against trust_anchors at now_unix_secs.
+pub fn verify_chain_with_options(
     chain: view [Certificate],
     trust_anchors: view [Certificate],
     now_unix_secs: i64,
     expected_host: Option[Str],
-    require_server_auth: bool,
+    opts: VerifyOptions,
 ) needs Alloc fails X509Error {
     let chain_len = Slice.len(chain)
     if chain_len == 0usize {
@@ -1296,12 +2208,13 @@ pub fn verify_chain(
         fail X509Error.ChainTooDeep
     }
 
-    // 1. Validate leaf certificate window, key usage, EKU, and hostname/IP.
+    // 1. Validate leaf certificate window, key strength, key usage, EKU, and hostname or IP.
     check_validity_window(in chain[0usize], now_unix_secs)?
+    check_key_strength(in chain[0usize], opts.min_rsa_bits)?
     if chain[0usize].key_usage.present and (!chain[0usize].key_usage.digital_signature) {
         fail X509Error.KeyUsageViolation
     }
-    if require_server_auth and chain[0usize].ext_key_usage.present and
+    if opts.require_server_auth and chain[0usize].ext_key_usage.present and
         (!chain[0usize].ext_key_usage.server_auth) and (!chain[0usize].ext_key_usage.any_extended_key_usage) {
         fail X509Error.ExtendedKeyUsageViolation
     }
@@ -1325,13 +2238,14 @@ pub fn verify_chain(
         .None => {},
     }
 
-    // 2. Walk the chain from leaf upward, checking trust anchors at every step.
+    // 2. Walk the chain from leaf upward, checking trust anchors and NameConstraints at every step.
     let anchor_len = Slice.len(trust_anchors)
     var intermediate_count: u32 = 0u32
     var has_anchor_err = false
     var last_anchor_err = X509Error.UntrustedRoot
     for i in 0usize..chain_len {
         check_validity_window(in chain[i], now_unix_secs)?
+        check_key_strength(in chain[i], opts.min_rsa_bits)?
 
         // Check whether chain[i] is directly pinned in or issued by a trusted anchor.
         for a in 0usize..anchor_len {
@@ -1344,13 +2258,27 @@ pub fn verify_chain(
                     has_anchor_err = true
                     last_anchor_err = e
                 }
+                if anchor_ok {
+                    check_key_strength(in trust_anchors[a], opts.min_rsa_bits) catch |e| {
+                        anchor_ok = false
+                        has_anchor_err = true
+                        last_anchor_err = e
+                    }
+                }
                 if anchor_ok and same_cert {
                     // Exact DER match against a pinned trust anchor terminates chain verification
                     // once validity and any prior CA constraints in the path have passed.
                     return
                 }
                 if anchor_ok {
-                    check_ca_constraints(in trust_anchors[a], intermediate_count, require_server_auth) catch |e| {
+                    check_ca_constraints(in trust_anchors[a], intermediate_count, opts.require_server_auth) catch |e| {
+                        anchor_ok = false
+                        has_anchor_err = true
+                        last_anchor_err = e
+                    }
+                }
+                if anchor_ok {
+                    check_name_constraints_for_leaf(in chain[0usize], expected_host, in trust_anchors[a]) catch |e| {
                         anchor_ok = false
                         has_anchor_err = true
                         last_anchor_err = e
@@ -1376,7 +2304,9 @@ pub fn verify_chain(
             fail X509Error.IssuerMismatch
         }
         check_validity_window(in chain[i + 1usize], now_unix_secs)?
-        check_ca_constraints(in chain[i + 1usize], intermediate_count, require_server_auth)?
+        check_key_strength(in chain[i + 1usize], opts.min_rsa_bits)?
+        check_ca_constraints(in chain[i + 1usize], intermediate_count, opts.require_server_auth)?
+        check_name_constraints_for_leaf(in chain[0usize], expected_host, in chain[i + 1usize])?
         if !verify_signature(in chain[i], in chain[i + 1usize]) {
             fail X509Error.InvalidSignature
         }
@@ -1388,6 +2318,404 @@ pub fn verify_chain(
         fail last_anchor_err
     }
     fail X509Error.UntrustedRoot
+}
+
+// Verifies an X.509 certificate chain (leaf at index 0) against trust_anchors at now_unix_secs.
+pub fn verify_chain(
+    chain: view [Certificate],
+    trust_anchors: view [Certificate],
+    now_unix_secs: i64,
+    expected_host: Option[Str],
+    require_server_auth: bool,
+) needs Alloc fails X509Error {
+    let opts = VerifyOptions.{
+        require_server_auth: require_server_auth,
+        min_rsa_bits: DEFAULT_MIN_RSA_BITS,
+    }
+    verify_chain_with_options(chain, trust_anchors, now_unix_secs, expected_host, opts)?
+}
+
+// ---- Cross-OS System Root CA Trust Store ----
+
+fn find_substr(haystack: Str, needle: Str, start: usize) -> Option[usize] {
+    let hlen = Slice.len(haystack)
+    let nlen = Slice.len(needle)
+    if (nlen == 0usize) or (start > hlen) or ((hlen - start) < nlen) {
+        return Option.[usize].None
+    }
+    let last = hlen - nlen
+    var i = start
+    loop {
+        if i > last {
+            break
+        }
+        if Slice.sub(haystack, i, i + nlen) == needle {
+            return Option.[usize].Some(i)
+        }
+        i = i + 1usize
+    }
+    Option.[usize].None
+}
+
+fn ends_with_ascii_ci(s: Str, suffix: Str) -> bool {
+    let n = Slice.len(s)
+    let m = Slice.len(suffix)
+    if n < m {
+        return false
+    }
+    eq_ascii_ci(Slice.sub(s, n - m, n), suffix)
+}
+
+// Parses valid CERTIFICATE blocks from pem_text, skipping unsupported or malformed entries.
+pub fn parse_pem_roots_best_effort(pem_text: Str) -> Vec[Certificate] needs Alloc {
+    let begin_mark: Str = "-----BEGIN CERTIFICATE-----"
+    let end_mark: Str = "-----END CERTIFICATE-----"
+    let end_len = Slice.len(end_mark)
+    var out = Vec.[Certificate].new()
+    var pos: usize = 0usize
+    loop {
+        let start_opt = find_substr(pem_text, begin_mark, pos)
+        let start_idx = match start_opt {
+            .Some(idx) => idx,
+            .None => { break }
+        }
+        let search_from = start_idx + Slice.len(begin_mark)
+        let end_opt = find_substr(pem_text, end_mark, search_from)
+        let end_idx = match end_opt {
+            .Some(idx) => idx,
+            .None => { break }
+        }
+        match find_substr(pem_text, begin_mark, search_from) {
+            .Some(next_begin) => {
+                if next_begin < end_idx {
+                    pos = next_begin
+                    continue
+                }
+            }
+            .None => {},
+        }
+        let block_end = end_idx + end_len
+        let block_str = Slice.sub(pem_text, start_idx, block_end)
+        pos = block_end
+
+        var ok_blk = true
+        let blk = pem.decode(block_str) catch |_| {
+            ok_blk = false
+            pem.PemBlock.from_bytes("SKIP", "")
+        }
+        if !ok_blk {
+            continue
+        }
+        var ok_cert = true
+        let cert_opt = parse_der(pem.PemBlock.der(in blk)) catch |_| {
+            ok_cert = false
+            Certificate.{
+                version: 0u8,
+                serial_number: Vec.[u8].new(),
+                signature_algorithm: SignatureAlgorithm.Ed25519,
+                issuer: DistinguishedName.{
+                    raw: Vec.[u8].new(),
+                    common_name: String.new(),
+                    organization: String.new(),
+                    organizational_unit: String.new(),
+                    country: String.new(),
+                    state: String.new(),
+                    locality: String.new(),
+                },
+                not_before: civil.DateTime.default(),
+                not_after: civil.DateTime.default(),
+                not_before_unix: 0i64,
+                not_after_unix: 0i64,
+                subject: DistinguishedName.{
+                    raw: Vec.[u8].new(),
+                    common_name: String.new(),
+                    organization: String.new(),
+                    organizational_unit: String.new(),
+                    country: String.new(),
+                    state: String.new(),
+                    locality: String.new(),
+                },
+                public_key: PublicKey.Ed25519((Buf32.{ ..zeroed }).bytes),
+                rsa_keys: Vec.[rsa.RsaPublicKey].new(),
+                spki_raw: Vec.[u8].new(),
+                basic_constraints: BasicConstraints.{ present: false, is_ca: false, has_path_len: false, path_len: 0u32 },
+                key_usage: KeyUsage.{
+                    present: false,
+                    digital_signature: false,
+                    content_commitment: false,
+                    key_encipherment: false,
+                    data_encipherment: false,
+                    key_agreement: false,
+                    key_cert_sign: false,
+                    crl_sign: false,
+                    encipher_only: false,
+                    decipher_only: false,
+                },
+                ext_key_usage: ExtendedKeyUsage.{
+                    present: false,
+                    any_extended_key_usage: false,
+                    server_auth: false,
+                    client_auth: false,
+                    code_signing: false,
+                    email_protection: false,
+                    time_stamping: false,
+                    ocsp_signing: false,
+                },
+                san: SubjectAltName.{
+                    present: false,
+                    dns_names: Vec.[String].new(),
+                    ip_addrs: Vec.[addr.IpAddr].new(),
+                    other_san_tags: 0u16,
+                },
+                name_constraints: empty_name_constraints(),
+                tbs_raw: Vec.[u8].new(),
+                signature: Vec.[u8].new(),
+                der: Vec.[u8].new(),
+            }
+        }
+        if ok_cert {
+            Vec.push(inout out, move cert_opt)
+        }
+    }
+    move out
+}
+
+// Loads trusted root certificates from a PEM bundle file, skipping unsupported individual entries.
+pub fn load_roots_from_pem_file(path: Str) -> Vec[Certificate] needs Alloc fails X509Error {
+    let raw = fs_ops.read_file_bounded(path, MAX_ROOT_FILE_BYTES) catch |_| {
+        fail X509Error.TrustStoreNotFound
+    }
+    let certs = parse_pem_roots_best_effort(Vec.as_slice(raw))
+    if Vec.is_empty(certs) {
+        fail X509Error.TrustStoreNotFound
+    }
+    move certs
+}
+
+fn is_safe_dir_entry_name(name: Str) -> bool {
+    let n = Slice.len(name)
+    if n == 0usize {
+        return false
+    }
+    if (name == ".") or (name == "..") {
+        return false
+    }
+    for i in 0usize..n {
+        let ch = name[i]
+        if (ch == '/') or (ch == '\\') or (ch == 0u8) {
+            return false
+        }
+    }
+    match find_substr(name, "..", 0usize) {
+        .Some(_) => false,
+        .None => true,
+    }
+}
+
+fn load_roots_from_pem_dir(dir_path: Str) -> Vec[Certificate] needs Alloc fails X509Error {
+    let entries = fs_ops.read_dir(dir_path) catch |_| {
+        fail X509Error.TrustStoreNotFound
+    }
+    var out = Vec.[Certificate].new()
+    var files_read: usize = 0usize
+    var bytes_remaining: usize = MAX_ROOT_FILE_BYTES
+    let n = Vec.len(entries)
+    for i in 0usize..n {
+        if (files_read >= MAX_ROOT_FILES) or (Vec.len(out) >= MAX_ROOT_CERTS) or (bytes_remaining == 0usize) {
+            break
+        }
+        let name = String.as_str(entries[i])
+        if !is_safe_dir_entry_name(name) {
+            continue
+        }
+        if (!ends_with_ascii_ci(name, ".pem")) and (!ends_with_ascii_ci(name, ".crt")) {
+            continue
+        }
+        var full = String.with_capacity(Slice.len(dir_path) + 1usize + Slice.len(name))
+        String.push_str(inout full, dir_path)
+        String.push_str(inout full, "/")
+        String.push_str(inout full, name)
+        var stat_ok = true
+        let meta = fs_ops.stat(String.as_str(full)) catch |_| {
+            stat_ok = false
+            fs_ops.Metadata.{
+                kind: fs_ops.FileKind.Other,
+                size: 0u64,
+                mode: 0u32,
+                mtime_ns: 0i64,
+            }
+        }
+        if !stat_ok {
+            continue
+        }
+        let is_reg = match meta.kind {
+            .Regular => true,
+            _ => false,
+        }
+        if (!is_reg) or (meta.size == 0u64) {
+            continue
+        }
+        var read_ok = true
+        let raw = fs_ops.read_file_bounded(String.as_str(full), bytes_remaining) catch |_| {
+            read_ok = false
+            Vec.[u8].new()
+        }
+        if !read_ok {
+            continue
+        }
+        files_read = files_read + 1usize
+        let raw_len = Vec.len(raw)
+        if raw_len >= bytes_remaining {
+            bytes_remaining = 0usize
+        } else {
+            bytes_remaining = bytes_remaining - raw_len
+        }
+        var parsed = parse_pem_roots_best_effort(Vec.as_slice(raw))
+        loop {
+            if Vec.len(out) >= MAX_ROOT_CERTS {
+                break
+            }
+            match Vec.pop(inout parsed) {
+                .Some(c) => Vec.push(inout out, move c),
+                .None => { break }
+            }
+        }
+    }
+    if Vec.is_empty(out) {
+        fail X509Error.TrustStoreNotFound
+    }
+    move out
+}
+
+fn try_load_bundle_paths(paths: view [Str]) -> Option[Vec[Certificate]] needs Alloc {
+    let n = Slice.len(paths)
+    for i in 0usize..n {
+        var ok = true
+        let certs = load_roots_from_pem_file(paths[i]) catch |_| {
+            ok = false
+            Vec.[Certificate].new()
+        }
+        if ok and (!Vec.is_empty(certs)) {
+            return Option.[Vec[Certificate]].Some(move certs)
+        }
+    }
+    Option.[Vec[Certificate]].None
+}
+
+// Loads system root CA certificates from SSL_CERT_FILE or platform trust bundle paths.
+pub fn load_system_roots() -> Vec[Certificate] needs Alloc fails X509Error {
+    match env_vars.get("SSL_CERT_FILE") {
+        .Some(env_path) => {
+            if !String.is_empty(env_path) {
+                return load_roots_from_pem_file(String.as_str(env_path))?
+            }
+        }
+        .None => {},
+    }
+    match env_vars.get("SSL_CERT_DIR") {
+        .Some(env_dir) => {
+            if !String.is_empty(env_dir) {
+                return load_roots_from_pem_dir(String.as_str(env_dir))?
+            }
+        }
+        .None => {},
+    }
+    match target.os {
+        .Linux => {
+            let linux_paths: [Str; 5] = [
+                "/etc/ssl/certs/ca-certificates.crt",
+                "/etc/pki/tls/certs/ca-bundle.crt",
+                "/etc/ssl/ca-bundle.pem",
+                "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                "/etc/ssl/cert.pem",
+            ]
+            match try_load_bundle_paths(Slice.as_view(linux_paths)) {
+                .Some(certs) => { return move certs }
+                .None => {},
+            }
+            load_roots_from_pem_dir("/etc/ssl/certs")?
+        }
+        .FreeBSD => {
+            let fbsd_paths: [Str; 2] = [
+                "/usr/local/share/certs/ca-root-nss.crt",
+                "/etc/ssl/cert.pem",
+            ]
+            match try_load_bundle_paths(Slice.as_view(fbsd_paths)) {
+                .Some(certs) => { return move certs }
+                .None => fail X509Error.TrustStoreNotFound,
+            }
+        }
+        .MacOS => {
+            let mac_paths: [Str; 1] = ["/etc/ssl/cert.pem"]
+            match try_load_bundle_paths(Slice.as_view(mac_paths)) {
+                .Some(certs) => { return move certs }
+                .None => fail X509Error.TrustStoreNotFound,
+            }
+        }
+        .Windows => fail X509Error.TrustStoreNotFound,
+        .Wasi => fail X509Error.TrustStoreNotFound,
+    }
+}
+
+// Collection of trusted X.509 root CA certificates.
+pub struct TrustStore {
+    roots: Vec[Certificate],
+}
+
+impl TrustStore {
+    // Creates an empty TrustStore.
+    pub fn new() -> Self {
+        Self.{
+            roots: Vec.[Certificate].new(),
+        }
+    }
+
+    // Loads the OS system root CA certificates into a new TrustStore.
+    pub fn load_system_roots() -> Self needs Alloc fails X509Error {
+        let certs = load_system_roots()?
+        Self.{
+            roots: move certs,
+        }
+    }
+
+    // Adds a parsed root certificate to store.
+    pub fn add(inout store: Self, move cert: Certificate) needs Alloc {
+        Vec.push(inout store.roots, move cert)
+    }
+
+    // Parses valid CERTIFICATE blocks from pem_text into store and returns the count added.
+    pub fn add_pem_bundle(inout store: Self, pem_text: Str) -> usize needs Alloc {
+        var parsed = parse_pem_roots_best_effort(pem_text)
+        let added = Vec.len(parsed)
+        loop {
+            match Vec.pop(inout parsed) {
+                .Some(c) => Vec.push(inout store.roots, move c),
+                .None => { break }
+            }
+        }
+        added
+    }
+
+    // Returns the number of certificates held in store.
+    pub fn len(in store: Self) -> usize {
+        Vec.len(store.roots)
+    }
+
+    // Reports whether store contains no certificates.
+    pub fn is_empty(in store: Self) -> bool {
+        Vec.is_empty(store.roots)
+    }
+
+    // Returns a read-only view of the certificates in store.
+    pub fn as_slice(in store: Self) -> view [Certificate] {
+        Vec.as_slice(store.roots)
+    }
+
+    // Moves the root certificate vector out of store.
+    pub fn into_vec(move store: Self) -> Vec[Certificate] {
+        let Self { roots } = move store
+        move roots
+    }
 }
 
 // ---- Pure-Stria X.509 v3 DER Certificate Builder ----
@@ -1407,6 +2735,11 @@ pub struct CertParams {
     eku_client_auth: bool,
     san_dns: Vec[String],
     san_ips: Vec[addr.IpAddr],
+    nc_permitted_dns: Vec[String],
+    nc_excluded_dns: Vec[String],
+    nc_permitted_ips: Vec[IpSubtree],
+    nc_excluded_ips: Vec[IpSubtree],
+    nc_critical: bool,
 }
 
 impl CertParams {
@@ -1432,6 +2765,11 @@ impl CertParams {
             eku_client_auth: false,
             san_dns: Vec.[String].new(),
             san_ips: Vec.[addr.IpAddr].new(),
+            nc_permitted_dns: Vec.[String].new(),
+            nc_excluded_dns: Vec.[String].new(),
+            nc_permitted_ips: Vec.[IpSubtree].new(),
+            nc_excluded_ips: Vec.[IpSubtree].new(),
+            nc_critical: true,
         }
     }
 
@@ -1459,6 +2797,11 @@ impl CertParams {
             eku_client_auth: false,
             san_dns: Vec.[String].new(),
             san_ips: Vec.[addr.IpAddr].new(),
+            nc_permitted_dns: Vec.[String].new(),
+            nc_excluded_dns: Vec.[String].new(),
+            nc_permitted_ips: Vec.[IpSubtree].new(),
+            nc_excluded_ips: Vec.[IpSubtree].new(),
+            nc_critical: true,
         }
     }
 
@@ -1468,6 +2811,22 @@ impl CertParams {
 
     pub fn add_ip(inout p: Self, ip: addr.IpAddr) needs Alloc {
         Vec.push(inout p.san_ips, ip)
+    }
+
+    pub fn add_permitted_dns(inout p: Self, domain: Str) needs Alloc {
+        Vec.push(inout p.nc_permitted_dns, String.from_str(domain))
+    }
+
+    pub fn add_excluded_dns(inout p: Self, domain: Str) needs Alloc {
+        Vec.push(inout p.nc_excluded_dns, String.from_str(domain))
+    }
+
+    pub fn add_permitted_ip(inout p: Self, sub: IpSubtree) needs Alloc {
+        Vec.push(inout p.nc_permitted_ips, sub)
+    }
+
+    pub fn add_excluded_ip(inout p: Self, sub: IpSubtree) needs Alloc {
+        Vec.push(inout p.nc_excluded_ips, sub)
     }
 }
 
@@ -1489,18 +2848,109 @@ fn encode_dn_cn(cn: Str) -> Vec[u8] needs Alloc fails X509Error {
     asn1.DerWriter.into_vec(move name)
 }
 
-fn encode_sig_alg_id(alg: SignatureAlgorithm) -> Vec[u8] needs Alloc fails X509Error {
+fn encode_hash_alg_id(h: rsa.RsaHash) -> Vec[u8] needs Alloc fails X509Error {
     var body = asn1.DerWriter.new()
-    let oid = match alg {
-        .Ed25519 => asn1.Oid.from_slice(Slice.as_view(OID_ED25519)) catch |_| {
+    let oid = match h {
+        .Sha256 => asn1.Oid.from_slice(Slice.as_view(OID_SHA256)) catch |_| {
             fail X509Error.InvalidDer
         },
-        .EcdsaP256Sha256 => asn1.Oid.from_slice(Slice.as_view(OID_ECDSA_WITH_SHA256)) catch |_| {
+        .Sha384 => asn1.Oid.from_slice(Slice.as_view(OID_SHA384)) catch |_| {
+            fail X509Error.InvalidDer
+        },
+        .Sha512 => asn1.Oid.from_slice(Slice.as_view(OID_SHA512)) catch |_| {
             fail X509Error.InvalidDer
         },
     }
     asn1.DerWriter.write_oid(inout body, in oid) catch |_| {
         fail X509Error.InvalidDer
+    }
+    var seq = asn1.DerWriter.new()
+    asn1.DerWriter.write_sequence(inout seq, asn1.DerWriter.as_slice(in body))
+    asn1.DerWriter.into_vec(move seq)
+}
+
+fn encode_sig_alg_id(alg: SignatureAlgorithm) -> Vec[u8] needs Alloc fails X509Error {
+    var body = asn1.DerWriter.new()
+    match alg {
+        .Ed25519 => {
+            let oid = asn1.Oid.from_slice(Slice.as_view(OID_ED25519)) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            asn1.DerWriter.write_oid(inout body, in oid) catch |_| {
+                fail X509Error.InvalidDer
+            }
+        }
+        .EcdsaP256Sha256 => {
+            let oid = asn1.Oid.from_slice(Slice.as_view(OID_ECDSA_WITH_SHA256)) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            asn1.DerWriter.write_oid(inout body, in oid) catch |_| {
+                fail X509Error.InvalidDer
+            }
+        }
+        .EcdsaP384Sha384 => {
+            let oid = asn1.Oid.from_slice(Slice.as_view(OID_ECDSA_WITH_SHA384)) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            asn1.DerWriter.write_oid(inout body, in oid) catch |_| {
+                fail X509Error.InvalidDer
+            }
+        }
+        .RsaPkcs1Sha256 => {
+            let oid = asn1.Oid.from_slice(Slice.as_view(OID_SHA256_WITH_RSA)) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            asn1.DerWriter.write_oid(inout body, in oid) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            asn1.DerWriter.write_null(inout body)
+        }
+        .RsaPkcs1Sha384 => {
+            let oid = asn1.Oid.from_slice(Slice.as_view(OID_SHA384_WITH_RSA)) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            asn1.DerWriter.write_oid(inout body, in oid) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            asn1.DerWriter.write_null(inout body)
+        }
+        .RsaPkcs1Sha512 => {
+            let oid = asn1.Oid.from_slice(Slice.as_view(OID_SHA512_WITH_RSA)) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            asn1.DerWriter.write_oid(inout body, in oid) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            asn1.DerWriter.write_null(inout body)
+        }
+        .RsaPss(pss) => {
+            let oid = asn1.Oid.from_slice(Slice.as_view(OID_RSASSA_PSS)) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            asn1.DerWriter.write_oid(inout body, in oid) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            let h_der = encode_hash_alg_id(pss.hash)?
+            var mgf_body = asn1.DerWriter.new()
+            let mgf_oid = asn1.Oid.from_slice(Slice.as_view(OID_MGF1)) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            asn1.DerWriter.write_oid(inout mgf_body, in mgf_oid) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            asn1.DerWriter.write_raw(inout mgf_body, Vec.as_slice(h_der))
+            var mgf_seq = asn1.DerWriter.new()
+            asn1.DerWriter.write_sequence(inout mgf_seq, asn1.DerWriter.as_slice(in mgf_body))
+
+            var salt_w = asn1.DerWriter.new()
+            asn1.DerWriter.write_integer_u64(inout salt_w, u64.from(pss.salt_len))
+
+            var pss_body = asn1.DerWriter.new()
+            asn1.DerWriter.write_context_explicit(inout pss_body, 0u32, Vec.as_slice(h_der))
+            asn1.DerWriter.write_context_explicit(inout pss_body, 1u32, asn1.DerWriter.as_slice(in mgf_seq))
+            asn1.DerWriter.write_context_explicit(inout pss_body, 2u32, asn1.DerWriter.as_slice(in salt_w))
+            asn1.DerWriter.write_sequence(inout body, asn1.DerWriter.as_slice(in pss_body))
+        }
     }
     var seq = asn1.DerWriter.new()
     asn1.DerWriter.write_sequence(inout seq, asn1.DerWriter.as_slice(in body))
@@ -1542,6 +2992,26 @@ fn encode_spki(pub_key: PublicKey) -> Vec[u8] needs Alloc fails X509Error {
                 fail X509Error.InvalidPublicKey
             }
         }
+        .P384(pk) => {
+            var alg_body = asn1.DerWriter.new()
+            let ec_oid = asn1.Oid.from_slice(Slice.as_view(OID_EC_PUBLIC_KEY)) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            let p384_oid = asn1.Oid.from_slice(Slice.as_view(OID_SECP384R1)) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            asn1.DerWriter.write_oid(inout alg_body, in ec_oid) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            asn1.DerWriter.write_oid(inout alg_body, in p384_oid) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            asn1.DerWriter.write_sequence(inout spki_body, asn1.DerWriter.as_slice(in alg_body))
+            asn1.DerWriter.write_bit_string(inout spki_body, Slice.as_view(pk), 0u8) catch |_| {
+                fail X509Error.InvalidPublicKey
+            }
+        }
+        .Rsa(_) => fail X509Error.InvalidPublicKey,
     }
     var seq = asn1.DerWriter.new()
     asn1.DerWriter.write_sequence(inout seq, asn1.DerWriter.as_slice(in spki_body))
@@ -1706,6 +3176,77 @@ fn build_tbs(in params: CertParams, subject_pub: PublicKey, sig_alg: SignatureAl
         write_extension(inout exts_body, Slice.as_view(OID_EXT_SAN), false, asn1.DerWriter.as_slice(in san_seq))?
     }
 
+    // NameConstraints.
+    let has_perm = (!Vec.is_empty(params.nc_permitted_dns)) or (!Vec.is_empty(params.nc_permitted_ips))
+    let has_excl = (!Vec.is_empty(params.nc_excluded_dns)) or (!Vec.is_empty(params.nc_excluded_ips))
+    if has_perm or has_excl {
+        var nc_inner = asn1.DerWriter.new()
+        if has_perm {
+            var perm_w = asn1.DerWriter.new()
+            for i in 0usize..Vec.len(params.nc_permitted_dns) {
+                var st = asn1.DerWriter.new()
+                asn1.DerWriter.write_context_implicit(inout st, 2u32, false, String.as_str(params.nc_permitted_dns[i]))
+                asn1.DerWriter.write_sequence(inout perm_w, asn1.DerWriter.as_slice(in st))
+            }
+            for i in 0usize..Vec.len(params.nc_permitted_ips) {
+                var st = asn1.DerWriter.new()
+                if params.nc_permitted_ips[i].is_v6 {
+                    var b32 = Buf32.{ ..zeroed }
+                    for j in 0usize..16usize {
+                        b32.bytes[j] = params.nc_permitted_ips[i].addr_bytes[j]
+                        b32.bytes[16usize + j] = params.nc_permitted_ips[i].mask_bytes[j]
+                    }
+                    asn1.DerWriter.write_context_implicit(inout st, 7u32, false, Slice.as_view(b32.bytes))
+                } else {
+                    var b8: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+                    for j in 0usize..4usize {
+                        b8[j] = params.nc_permitted_ips[i].addr_bytes[j]
+                        b8[4usize + j] = params.nc_permitted_ips[i].mask_bytes[j]
+                    }
+                    asn1.DerWriter.write_context_implicit(inout st, 7u32, false, Slice.as_view(b8))
+                }
+                asn1.DerWriter.write_sequence(inout perm_w, asn1.DerWriter.as_slice(in st))
+            }
+            asn1.DerWriter.write_context_implicit(inout nc_inner, 0u32, true, asn1.DerWriter.as_slice(in perm_w))
+        }
+        if has_excl {
+            var excl_w = asn1.DerWriter.new()
+            for i in 0usize..Vec.len(params.nc_excluded_dns) {
+                var st = asn1.DerWriter.new()
+                asn1.DerWriter.write_context_implicit(inout st, 2u32, false, String.as_str(params.nc_excluded_dns[i]))
+                asn1.DerWriter.write_sequence(inout excl_w, asn1.DerWriter.as_slice(in st))
+            }
+            for i in 0usize..Vec.len(params.nc_excluded_ips) {
+                var st = asn1.DerWriter.new()
+                if params.nc_excluded_ips[i].is_v6 {
+                    var b32 = Buf32.{ ..zeroed }
+                    for j in 0usize..16usize {
+                        b32.bytes[j] = params.nc_excluded_ips[i].addr_bytes[j]
+                        b32.bytes[16usize + j] = params.nc_excluded_ips[i].mask_bytes[j]
+                    }
+                    asn1.DerWriter.write_context_implicit(inout st, 7u32, false, Slice.as_view(b32.bytes))
+                } else {
+                    var b8: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+                    for j in 0usize..4usize {
+                        b8[j] = params.nc_excluded_ips[i].addr_bytes[j]
+                        b8[4usize + j] = params.nc_excluded_ips[i].mask_bytes[j]
+                    }
+                    asn1.DerWriter.write_context_implicit(inout st, 7u32, false, Slice.as_view(b8))
+                }
+                asn1.DerWriter.write_sequence(inout excl_w, asn1.DerWriter.as_slice(in st))
+            }
+            asn1.DerWriter.write_context_implicit(inout nc_inner, 1u32, true, asn1.DerWriter.as_slice(in excl_w))
+        }
+        var nc_seq = asn1.DerWriter.new()
+        asn1.DerWriter.write_sequence(inout nc_seq, asn1.DerWriter.as_slice(in nc_inner))
+        write_extension(
+            inout exts_body,
+            Slice.as_view(OID_EXT_NAME_CONSTRAINTS),
+            params.nc_critical,
+            asn1.DerWriter.as_slice(in nc_seq),
+        )?
+    }
+
     var exts_seq = asn1.DerWriter.new()
     asn1.DerWriter.write_sequence(inout exts_seq, asn1.DerWriter.as_slice(in exts_body))
     asn1.DerWriter.write_context_explicit(inout tbs_body, 3u32, asn1.DerWriter.as_slice(in exts_seq))
@@ -1750,6 +3291,19 @@ pub fn build_certificate_p256(
         fail X509Error.InvalidSignature
     }
     assemble_certificate_der(Vec.as_slice(tbs), SignatureAlgorithm.EcdsaP256Sha256, Vec.as_slice(sig_der))?
+}
+
+// Builds and signs a DER-encoded X.509 v3 certificate with a NIST P-384 issuer scalar.
+pub fn build_certificate_p384(
+    in params: CertParams,
+    subject_pub: PublicKey,
+    issuer_p384_secret: view [u8],
+) -> Vec[u8] needs Alloc fails X509Error {
+    let tbs = build_tbs(in params, subject_pub, SignatureAlgorithm.EcdsaP384Sha384)?
+    let sig_der = p384.sign_der(issuer_p384_secret, Vec.as_slice(tbs)) catch |_| {
+        fail X509Error.InvalidSignature
+    }
+    assemble_certificate_der(Vec.as_slice(tbs), SignatureAlgorithm.EcdsaP384Sha384, Vec.as_slice(sig_der))?
 }
 
 fn fill_seed_x509(base: u8) -> [u8; 32] {
@@ -2069,9 +3623,22 @@ fn verify_x509_all() needs Alloc fails X509Error {
             time_stamping: false,
             ocsp_signing: false,
         }
-        var dummy_san = SubjectAltName.{ present: false, dns_names: Vec.[String].new(), ip_addrs: Vec.[addr.IpAddr].new() }
+        var dummy_san = SubjectAltName.{
+            present: false,
+            dns_names: Vec.[String].new(),
+            ip_addrs: Vec.[addr.IpAddr].new(),
+            other_san_tags: 0u16,
+        }
+        var dummy_nc = empty_name_constraints()
         var saw_unk_crit = false
-        parse_extensions_field(asn1.DerWriter.as_slice(in exts_s), inout dummy_bc, inout dummy_ku, inout dummy_eku, inout dummy_san) catch |e| {
+        parse_extensions_field(
+            asn1.DerWriter.as_slice(in exts_s),
+            inout dummy_bc,
+            inout dummy_ku,
+            inout dummy_eku,
+            inout dummy_san,
+            inout dummy_nc,
+        ) catch |e| {
             saw_unk_crit = X509Error.eq(in e, in X509Error.UnsupportedCriticalExtension)
         }
         assert(saw_unk_crit)
@@ -2083,7 +3650,14 @@ fn verify_x509_all() needs Alloc fails X509Error {
         var dup_s = asn1.DerWriter.new()
         asn1.DerWriter.write_sequence(inout dup_s, asn1.DerWriter.as_slice(in dup_b))
         var saw_dup = false
-        parse_extensions_field(asn1.DerWriter.as_slice(in dup_s), inout dummy_bc, inout dummy_ku, inout dummy_eku, inout dummy_san) catch |e| {
+        parse_extensions_field(
+            asn1.DerWriter.as_slice(in dup_s),
+            inout dummy_bc,
+            inout dummy_ku,
+            inout dummy_eku,
+            inout dummy_san,
+            inout dummy_nc,
+        ) catch |e| {
             saw_dup = X509Error.eq(in e, in X509Error.DuplicateExtension)
         }
         assert(saw_dup)
@@ -2103,7 +3677,14 @@ fn verify_x509_all() needs Alloc fails X509Error {
         var bad_def_outer = asn1.DerWriter.new()
         asn1.DerWriter.write_sequence(inout bad_def_outer, asn1.DerWriter.as_slice(in bad_def_seq))
         var saw_bad_def = false
-        parse_extensions_field(asn1.DerWriter.as_slice(in bad_def_outer), inout dummy_bc, inout dummy_ku, inout dummy_eku, inout dummy_san) catch |e| {
+        parse_extensions_field(
+            asn1.DerWriter.as_slice(in bad_def_outer),
+            inout dummy_bc,
+            inout dummy_ku,
+            inout dummy_eku,
+            inout dummy_san,
+            inout dummy_nc,
+        ) catch |e| {
             saw_bad_def = X509Error.eq(in e, in X509Error.InvalidExtension)
         }
         assert(saw_bad_def)
