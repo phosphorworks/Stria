@@ -23999,10 +23999,15 @@ private:
                     }
                     const bool isPtrIntrinsic =
                         (mname == "slice_ptr" || mname == "mut_slice_ptr" || mname == "cstr_ptr");
+                    const bool isAtomicIntrinsic =
+                        (mname == "atomic_load_u32_acq" || mname == "atomic_store_u32_rel" || mname == "atomic_u32_addr"
+                         || mname == "atomic_fetch_add_u32_seq_cst");
                     const bool allowStdMemIntrinsic = isPtrIntrinsic || (mname == "raw_copy_from");
                     (void)checkSysIntrinsicAccess(m_curMod, m_ast.spans[id], "'Sys." + std::string(mname) + "'",
                                                   /*allowStdMemPointer=*/allowStdMemIntrinsic);
-                    if (!isPtrIntrinsic && mname != "raw_copy_from" && mname != "raw_copy_to") {
+                    if (isAtomicIntrinsic) {
+                        m_out.usesAtomics = true;
+                    } else if (!isPtrIntrinsic && mname != "raw_copy_from" && mname != "raw_copy_to") {
                         m_out.usesSyscall = true;
                     }
                     const bool allowFirstInout = (mname == "raw_copy_from" || mname == "os_entropy");
@@ -24115,7 +24120,6 @@ private:
                         return res;
                     }
                     if (mname == "atomic_u32_addr") {
-                        m_out.usesAtomics = true;
                         if (c != 1) {
                             m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
                                           "'Sys.atomic_u32_addr' takes 1 argument");

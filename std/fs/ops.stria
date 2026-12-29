@@ -3,15 +3,29 @@
 
 module std/fs/ops
 
-// Targets Linux x86-64 via std/os/linux.
+// Filesystem operations and unified Fs capability dispatching across Linux, FreeBSD, macOS, Windows, and WASI.
 
 import std/algo as algo
+import std/env/vars as env
 import std/fs/vfs as fsvfs
 import std/fs/path as path
+import std/io/fd as io_fd
 import std/io/stream as stream
 import std/mem as mem
+import std/os as os
+
+@target(os = .Linux)
 import std/os/linux as linux
-import std/os/posix as posix
+
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+
+@target(os = .MacOS)
+import std/os/macos as macos
+
+@target(os = .Windows)
+import std/os/windows as windows
+
 import std/rand/entropy as entropy
 import std/traits as traits
 
@@ -33,12 +47,13 @@ pub struct OpenOptions {
     file_mode: u32,
 }
 
-// Move-only owning handle for an open file descriptor on Linux x86-64.
+// Move-only owning handle for an open OS file descriptor or Win32 file handle.
 // Dropping File does not close its descriptor because Stria has no user-defined Drop hooks.
 // Close handles via File.close(move f) or defer { let _ = (File.close_mut(inout f) catch |_| {}) } across '?' paths.
 // When wrapping File in BufStreamWriter, call flush before into_inner so flush errors do not leak the descriptor.
 pub struct File {
     fd: i32,
+    handle: usize,
 }
 
 @flat
@@ -56,6 +71,11 @@ struct RandSeedBuf {
     bytes: [u8; 8],
 }
 
+@flat
+struct SymTargetBuf {
+    bytes: [u8; 4096],
+}
+
 const DEFAULT_FILE_MODE: u32 = 420u32
 const DEFAULT_DIR_MODE: u32 = 493u32
 const MAX_REMOVE_DEPTH: usize = 256usize
@@ -66,39 +86,175 @@ const MAX_LINK_CAP: usize = 65536usize
 const MAX_PATH_BYTES: usize = 4096usize
 const MAX_I64_U64: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
 
+const POSIX_S_IFMT: u32 = 0xF000u32
+const POSIX_S_IFREG: u32 = 0x8000u32
+const POSIX_S_IFDIR: u32 = 0x4000u32
+const POSIX_S_IFLNK: u32 = 0xA000u32
+
+@target(os = .Windows)
+fn win_metadata_from_attrs(attrs: u32, size: u64, mtime_ns: i64) -> Metadata {
+    let is_rep = (attrs & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0u32
+    let is_dir_attr = (attrs & windows.FILE_ATTRIBUTE_DIRECTORY) != 0u32
+    let is_ro = (attrs & windows.FILE_ATTRIBUTE_READONLY) != 0u32
+    let kind = if is_rep {
+        FileKind.Symlink
+    } else if is_dir_attr {
+        FileKind.Directory
+    } else {
+        FileKind.Regular
+    }
+    let perm: u32 = if is_dir_attr {
+        if is_ro { 365u32 } else { DEFAULT_DIR_MODE }
+    } else {
+        if is_ro { 292u32 } else { DEFAULT_FILE_MODE }
+    }
+    let ftype: u32 = if is_rep {
+        POSIX_S_IFLNK
+    } else if is_dir_attr {
+        POSIX_S_IFDIR
+    } else {
+        POSIX_S_IFREG
+    }
+    Metadata.{
+        kind: kind,
+        size: size,
+        mode: ftype | perm,
+        mtime_ns: mtime_ns,
+    }
+}
+
 fn map_errno(rc: i32) -> FsError {
     let code = if rc < 0 { -rc } else { rc }
-    if code == linux.ENOENT {
-        return FsError.NotFound
+    match target.os {
+        .Linux => {
+            if code == linux.ENOENT {
+                return FsError.NotFound
+            }
+            if (code == linux.EACCES) or (code == linux.EPERM) {
+                return FsError.PermissionDenied
+            }
+            if code == linux.EEXIST {
+                return FsError.AlreadyExists
+            }
+            if code == linux.ENOTDIR {
+                return FsError.NotADirectory
+            }
+            if code == linux.EISDIR {
+                return FsError.IsADirectory
+            }
+            if code == linux.ENOTEMPTY {
+                return FsError.DirectoryNotEmpty
+            }
+            if code == linux.EINVAL {
+                return FsError.InvalidInput
+            }
+            if code == linux.ENAMETOOLONG {
+                return FsError.NameTooLong
+            }
+            if code == linux.EFBIG {
+                return FsError.FileTooLarge
+            }
+            if code == linux.ELOOP {
+                return FsError.Loop
+            }
+            FsError.Other(code)
+        }
+        .FreeBSD => {
+            if code == freebsd.ENOENT {
+                return FsError.NotFound
+            }
+            if (code == freebsd.EACCES) or (code == freebsd.EPERM) {
+                return FsError.PermissionDenied
+            }
+            if code == freebsd.EEXIST {
+                return FsError.AlreadyExists
+            }
+            if code == freebsd.ENOTDIR {
+                return FsError.NotADirectory
+            }
+            if code == freebsd.EISDIR {
+                return FsError.IsADirectory
+            }
+            if code == freebsd.ENOTEMPTY {
+                return FsError.DirectoryNotEmpty
+            }
+            if code == freebsd.EINVAL {
+                return FsError.InvalidInput
+            }
+            if code == freebsd.ENAMETOOLONG {
+                return FsError.NameTooLong
+            }
+            if code == freebsd.EFBIG {
+                return FsError.FileTooLarge
+            }
+            if code == freebsd.ELOOP {
+                return FsError.Loop
+            }
+            FsError.Other(code)
+        }
+        .MacOS => {
+            if code == macos.ENOENT {
+                return FsError.NotFound
+            }
+            if (code == macos.EACCES) or (code == macos.EPERM) {
+                return FsError.PermissionDenied
+            }
+            if code == macos.EEXIST {
+                return FsError.AlreadyExists
+            }
+            if code == macos.ENOTDIR {
+                return FsError.NotADirectory
+            }
+            if code == macos.EISDIR {
+                return FsError.IsADirectory
+            }
+            if code == macos.ENOTEMPTY {
+                return FsError.DirectoryNotEmpty
+            }
+            if code == macos.EINVAL {
+                return FsError.InvalidInput
+            }
+            if code == macos.ENAMETOOLONG {
+                return FsError.NameTooLong
+            }
+            if code == macos.EFBIG {
+                return FsError.FileTooLarge
+            }
+            if code == macos.ELOOP {
+                return FsError.Loop
+            }
+            FsError.Other(code)
+        }
+        .Windows => {
+            let wcode = u32.trunc(code)
+            if (wcode == windows.ERROR_FILE_NOT_FOUND) or (wcode == windows.ERROR_PATH_NOT_FOUND) {
+                return FsError.NotFound
+            }
+            if (wcode == windows.ERROR_ACCESS_DENIED) or (wcode == windows.ERROR_PRIVILEGE_NOT_HELD) {
+                return FsError.PermissionDenied
+            }
+            if (wcode == windows.ERROR_FILE_EXISTS) or (wcode == windows.ERROR_ALREADY_EXISTS) {
+                return FsError.AlreadyExists
+            }
+            if wcode == windows.ERROR_DIRECTORY {
+                return FsError.NotADirectory
+            }
+            if wcode == windows.ERROR_DIR_NOT_EMPTY {
+                return FsError.DirectoryNotEmpty
+            }
+            if (wcode == windows.ERROR_INVALID_PARAMETER) or (wcode == windows.ERROR_INVALID_HANDLE) {
+                return FsError.InvalidInput
+            }
+            if wcode == windows.ERROR_FILENAME_EXCED_RANGE {
+                return FsError.NameTooLong
+            }
+            if wcode == windows.ERROR_CANT_RESOLVE_FILENAME {
+                return FsError.Loop
+            }
+            FsError.Other(code)
+        }
+        .Wasi => FsError.Other(code),
     }
-    if (code == linux.EACCES) or (code == linux.EPERM) {
-        return FsError.PermissionDenied
-    }
-    if code == linux.EEXIST {
-        return FsError.AlreadyExists
-    }
-    if code == linux.ENOTDIR {
-        return FsError.NotADirectory
-    }
-    if code == linux.EISDIR {
-        return FsError.IsADirectory
-    }
-    if code == linux.ENOTEMPTY {
-        return FsError.DirectoryNotEmpty
-    }
-    if code == linux.EINVAL {
-        return FsError.InvalidInput
-    }
-    if code == linux.ENAMETOOLONG {
-        return FsError.NameTooLong
-    }
-    if code == linux.EFBIG {
-        return FsError.FileTooLarge
-    }
-    if code == linux.ELOOP {
-        return FsError.Loop
-    }
-    FsError.Other(code)
 }
 
 impl OpenOptions {
@@ -176,30 +332,144 @@ impl OpenOptions {
         if (opts.create_flag or opts.create_new_flag) and !can_write {
             fail FsError.InvalidInput
         }
-        var flags: i32 = if opts.read_flag and can_write {
-            linux.O_RDWR
-        } else if can_write {
-            linux.O_WRONLY
-        } else {
-            linux.O_RDONLY
+        match target.os {
+            .Linux => {
+                var flags: i32 = if opts.read_flag and can_write {
+                    linux.O_RDWR
+                } else if can_write {
+                    linux.O_WRONLY
+                } else {
+                    linux.O_RDONLY
+                }
+                if opts.create_new_flag {
+                    flags = flags | linux.O_CREAT | linux.O_EXCL
+                } else if opts.create_flag {
+                    flags = flags | linux.O_CREAT
+                }
+                if opts.append_flag {
+                    flags = flags | linux.O_APPEND
+                }
+                if opts.truncate_flag and !opts.create_new_flag {
+                    flags = flags | linux.O_TRUNC
+                }
+                flags = flags | linux.O_CLOEXEC
+                let fd = linux.openat(linux.AT_FDCWD, p, flags, opts.file_mode)
+                if fd < 0 {
+                    fail map_errno(fd)
+                }
+                File.{ fd: fd, handle: 0usize }
+            }
+            .FreeBSD => {
+                var flags: i32 = if opts.read_flag and can_write {
+                    freebsd.O_RDWR
+                } else if can_write {
+                    freebsd.O_WRONLY
+                } else {
+                    freebsd.O_RDONLY
+                }
+                if opts.create_new_flag {
+                    flags = flags | freebsd.O_CREAT | freebsd.O_EXCL
+                } else if opts.create_flag {
+                    flags = flags | freebsd.O_CREAT
+                }
+                if opts.append_flag {
+                    flags = flags | freebsd.O_APPEND
+                }
+                if opts.truncate_flag and !opts.create_new_flag {
+                    flags = flags | freebsd.O_TRUNC
+                }
+                flags = flags | freebsd.O_CLOEXEC
+                let fd = freebsd.openat(freebsd.AT_FDCWD, p, flags, opts.file_mode)
+                if fd < 0 {
+                    fail map_errno(fd)
+                }
+                File.{ fd: fd, handle: 0usize }
+            }
+            .MacOS => {
+                var flags: i32 = if opts.read_flag and can_write {
+                    macos.O_RDWR
+                } else if can_write {
+                    macos.O_WRONLY
+                } else {
+                    macos.O_RDONLY
+                }
+                if opts.create_new_flag {
+                    flags = flags | macos.O_CREAT | macos.O_EXCL
+                } else if opts.create_flag {
+                    flags = flags | macos.O_CREAT
+                }
+                if opts.append_flag {
+                    flags = flags | macos.O_APPEND
+                }
+                if opts.truncate_flag and !opts.create_new_flag {
+                    flags = flags | macos.O_TRUNC
+                }
+                flags = flags | macos.O_CLOEXEC
+                let fd = macos.open(p, flags, opts.file_mode)
+                if fd < 0 {
+                    fail map_errno(fd)
+                }
+                File.{ fd: fd, handle: 0usize }
+            }
+            .Windows => {
+                var access: u32 = 0u32
+                if opts.read_flag {
+                    access = access | windows.GENERIC_READ
+                }
+                if opts.append_flag {
+                    access = access | windows.FILE_APPEND_DATA
+                } else if opts.write_flag {
+                    access = access | windows.GENERIC_WRITE
+                }
+                let share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+                if opts.append_flag and opts.truncate_flag and !opts.create_new_flag {
+                    let trunc_disp: u32 = if opts.create_flag {
+                        windows.CREATE_ALWAYS
+                    } else {
+                        windows.TRUNCATE_EXISTING
+                    }
+                    let (trc, th) = windows.create_file_stack(
+                        p,
+                        windows.GENERIC_WRITE,
+                        share,
+                        trunc_disp,
+                        windows.FILE_ATTRIBUTE_NORMAL,
+                    )
+                    if trc != windows.ERROR_SUCCESS {
+                        fail map_errno(i32.trunc(trc))
+                    }
+                    let _ = windows.close_handle(th)
+                    let (rc, h) = windows.create_file_stack(
+                        p,
+                        access,
+                        share,
+                        windows.OPEN_EXISTING,
+                        windows.FILE_ATTRIBUTE_NORMAL,
+                    )
+                    if rc != windows.ERROR_SUCCESS {
+                        fail map_errno(i32.trunc(rc))
+                    }
+                    return File.{ fd: 0, handle: h }
+                }
+                let disp: u32 = if opts.create_new_flag {
+                    windows.CREATE_NEW
+                } else if opts.create_flag and opts.truncate_flag {
+                    windows.CREATE_ALWAYS
+                } else if opts.create_flag {
+                    windows.OPEN_ALWAYS
+                } else if opts.truncate_flag {
+                    windows.TRUNCATE_EXISTING
+                } else {
+                    windows.OPEN_EXISTING
+                }
+                let (rc, h) = windows.create_file_stack(p, access, share, disp, windows.FILE_ATTRIBUTE_NORMAL)
+                if rc != windows.ERROR_SUCCESS {
+                    fail map_errno(i32.trunc(rc))
+                }
+                File.{ fd: 0, handle: h }
+            }
+            .Wasi => fail FsError.Other(1),
         }
-        if opts.create_new_flag {
-            flags = flags | linux.O_CREAT | linux.O_EXCL
-        } else if opts.create_flag {
-            flags = flags | linux.O_CREAT
-        }
-        if opts.append_flag {
-            flags = flags | linux.O_APPEND
-        }
-        if opts.truncate_flag and !opts.create_new_flag {
-            flags = flags | linux.O_TRUNC
-        }
-        flags = flags | linux.O_CLOEXEC
-        let fd = linux.openat(linux.AT_FDCWD, p, flags, opts.file_mode)
-        if fd < 0 {
-            fail map_errno(fd)
-        }
-        File.{ fd: fd }
     }
 }
 
@@ -218,13 +488,24 @@ impl File {
 
     // Wraps a raw file descriptor into an owning File handle.
     pub fn from_raw_fd(fd: i32) -> File {
-        File.{ fd: fd }
+        File.{ fd: fd, handle: io_fd.handle_from_fd(fd) }
+    }
+
+    // Wraps a full platform OS handle into an owning File handle.
+    pub fn from_raw_handle(handle: usize) -> File {
+        File.{ fd: if target.os == .Windows { 0 } else { i32.trunc(handle) }, handle: handle }
     }
 
     // Releases ownership of the file descriptor without closing it.
     pub fn into_raw_fd(move f: File) -> i32 {
-        let File { fd } = move f
+        let File { fd, handle: _ } = move f
         fd
+    }
+
+    // Releases ownership of the platform OS handle without closing it.
+    pub fn into_raw_handle(move f: File) -> usize {
+        let File { fd: _, handle } = move f
+        handle
     }
 
     // Returns the underlying raw file descriptor.
@@ -232,71 +513,217 @@ impl File {
         f.fd
     }
 
-    // Closes f and consumes the handle, ignoring invalid negative descriptors.
+    // Returns the underlying platform OS handle.
+    pub fn raw_handle(in f: File) -> usize {
+        f.handle
+    }
+
+    // Closes f and consumes the handle, ignoring invalid descriptors or handles.
     pub fn close(move f: File) fails FsError {
-        let File { fd } = move f
+        let File { fd, handle } = move f
+        if target.os == .Windows {
+            if !windows.is_valid_handle(handle) {
+                return
+            }
+            let rc = io_fd.os_close_handle(-1, handle)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+            return
+        }
         if fd < 0 {
             return
         }
-        let rc = linux.close(fd)
+        let rc = io_fd.os_close_handle(fd, 0usize)
         if rc < 0 {
             fail map_errno(rc)
         }
     }
 
-    // Closes f in place and sets its descriptor to -1 so repeated calls succeed safely.
+    // Closes f in place and invalidates its descriptor or handle so repeated calls succeed safely.
     pub fn close_mut(inout f: File) fails FsError {
+        if target.os == .Windows {
+            if !windows.is_valid_handle(f.handle) {
+                return
+            }
+            let h = f.handle
+            f.handle = windows.INVALID_HANDLE_VALUE
+            f.fd = -1
+            let rc = io_fd.os_close_handle(-1, h)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+            return
+        }
         if f.fd < 0 {
             return
         }
         let fd = f.fd
         f.fd = -1
-        let rc = linux.close(fd)
+        let rc = io_fd.os_close_handle(fd, 0usize)
         if rc < 0 {
             fail map_errno(rc)
         }
     }
 
-    // Queries metadata from the open file descriptor via fstat.
+    // Queries metadata from the open file descriptor or handle.
     pub fn metadata(in f: File) -> Metadata fails FsError {
-        let id = linux.fstat_identity(f.fd)
-        if id.rc < 0 {
-            fail map_errno(id.rc)
-        }
-        let size_u = if id.size < 0i64 { 0u64 } else { u64.trunc(id.size) }
-        let mtime_ns = (id.mtime_sec *% 1000000000i64) +% id.mtime_nsec
-        Metadata.{
-            kind: classify_mode(id.mode),
-            size: size_u,
-            mode: id.mode,
-            mtime_ns: mtime_ns,
+        match target.os {
+            .Linux => {
+                let id = linux.fstat_identity(f.fd)
+                if id.rc < 0 {
+                    fail map_errno(id.rc)
+                }
+                let size_u = if id.size < 0i64 { 0u64 } else { u64.trunc(id.size) }
+                let mtime_ns = (id.mtime_sec *% 1000000000i64) +% id.mtime_nsec
+                Metadata.{
+                    kind: classify_mode(id.mode),
+                    size: size_u,
+                    mode: id.mode,
+                    mtime_ns: mtime_ns,
+                }
+            }
+            .FreeBSD => {
+                let (rc, info) = freebsd.fstat_info(f.fd)
+                if rc < 0 {
+                    fail map_errno(rc)
+                }
+                let size_u = if info.size < 0i64 { 0u64 } else { u64.trunc(info.size) }
+                Metadata.{
+                    kind: classify_mode(info.mode),
+                    size: size_u,
+                    mode: info.mode,
+                    mtime_ns: info.mtime_ns,
+                }
+            }
+            .MacOS => {
+                let (rc, info) = macos.fstat_info(f.fd)
+                if rc < 0 {
+                    fail map_errno(rc)
+                }
+                let size_u = if info.size < 0i64 { 0u64 } else { u64.trunc(info.size) }
+                Metadata.{
+                    kind: classify_mode(info.mode),
+                    size: size_u,
+                    mode: info.mode,
+                    mtime_ns: info.mtime_ns,
+                }
+            }
+            .Windows => {
+                let (rc, info) = windows.get_file_info_by_handle(f.handle)
+                if rc != windows.ERROR_SUCCESS {
+                    fail map_errno(i32.trunc(rc))
+                }
+                win_metadata_from_attrs(info.attrs, info.size, info.mtime_ns)
+            }
+            .Wasi => fail FsError.Other(1),
         }
     }
 
-    // Truncates or extends the file to size bytes via ftruncate.
+    // Truncates or extends the file to size bytes.
     pub fn set_len(in f: File, size: u64) fails FsError {
         if size > MAX_I64_U64 {
             fail FsError.InvalidInput
         }
-        let rc = linux.ftruncate(f.fd, i64.trunc(size))
-        if rc < 0 {
-            fail map_errno(rc)
+        match target.os {
+            .Linux => {
+                let rc = linux.ftruncate(f.fd, i64.trunc(size))
+                if rc < 0 {
+                    fail map_errno(rc)
+                }
+            }
+            .FreeBSD => {
+                let rc = freebsd.ftruncate(f.fd, i64.trunc(size))
+                if rc < 0 {
+                    fail map_errno(rc)
+                }
+            }
+            .MacOS => {
+                let rc = macos.ftruncate(f.fd, i64.trunc(size))
+                if rc < 0 {
+                    fail map_errno(rc)
+                }
+            }
+            .Windows => {
+                let h = f.handle
+                let (save_rc, saved_pos) = windows.set_file_pointer_ex(h, 0i64, windows.FILE_CURRENT)
+                if save_rc != windows.ERROR_SUCCESS {
+                    fail map_errno(i32.trunc(save_rc))
+                }
+                let (seek_rc, _) = windows.set_file_pointer_ex(h, i64.trunc(size), windows.FILE_BEGIN)
+                if seek_rc != windows.ERROR_SUCCESS {
+                    let _ = windows.set_file_pointer_ex(h, saved_pos, windows.FILE_BEGIN)
+                    fail map_errno(i32.trunc(seek_rc))
+                }
+                let eof_rc = windows.set_end_of_file(h)
+                let _ = windows.set_file_pointer_ex(h, saved_pos, windows.FILE_BEGIN)
+                if eof_rc != windows.ERROR_SUCCESS {
+                    fail map_errno(i32.trunc(eof_rc))
+                }
+            }
+            .Wasi => fail FsError.Other(1),
         }
     }
 
-    // Synchronizes file data and metadata to storage via fsync.
+    // Synchronizes file data and metadata to storage.
     pub fn sync_all(in f: File) fails FsError {
-        let rc = linux.fsync(f.fd)
-        if rc < 0 {
-            fail map_errno(rc)
+        match target.os {
+            .Linux => {
+                let rc = linux.fsync(f.fd)
+                if rc < 0 {
+                    fail map_errno(rc)
+                }
+            }
+            .FreeBSD => {
+                let rc = freebsd.fsync(f.fd)
+                if rc < 0 {
+                    fail map_errno(rc)
+                }
+            }
+            .MacOS => {
+                let rc = macos.fsync(f.fd)
+                if rc < 0 {
+                    fail map_errno(rc)
+                }
+            }
+            .Windows => {
+                let rc = windows.flush_file_buffers(f.handle)
+                if rc != windows.ERROR_SUCCESS {
+                    fail map_errno(i32.trunc(rc))
+                }
+            }
+            .Wasi => fail FsError.Other(1),
         }
     }
 
-    // Synchronizes file data to storage via fdatasync.
+    // Synchronizes file data to storage.
     pub fn sync_data(in f: File) fails FsError {
-        let rc = linux.fdatasync(f.fd)
-        if rc < 0 {
-            fail map_errno(rc)
+        match target.os {
+            .Linux => {
+                let rc = linux.fdatasync(f.fd)
+                if rc < 0 {
+                    fail map_errno(rc)
+                }
+            }
+            .FreeBSD => {
+                let rc = freebsd.fdatasync(f.fd)
+                if rc < 0 {
+                    fail map_errno(rc)
+                }
+            }
+            .MacOS => {
+                let rc = macos.fsync(f.fd)
+                if rc < 0 {
+                    fail map_errno(rc)
+                }
+            }
+            .Windows => {
+                let rc = windows.flush_file_buffers(f.handle)
+                if rc != windows.ERROR_SUCCESS {
+                    fail map_errno(i32.trunc(rc))
+                }
+            }
+            .Wasi => fail FsError.Other(1),
         }
     }
 
@@ -305,11 +732,37 @@ impl File {
         if offset > MAX_I64_U64 {
             fail FsError.InvalidInput
         }
-        let nr = linux.pread(f.fd, inout buf, i64.trunc(offset))
-        if nr < 0i64 {
-            fail map_errno(i32.trunc(nr))
+        match target.os {
+            .Linux => {
+                let nr = linux.pread(f.fd, inout buf, i64.trunc(offset))
+                if nr < 0i64 {
+                    fail map_errno(i32.trunc(nr))
+                }
+                usize.trunc(nr)
+            }
+            .FreeBSD => {
+                let nr = freebsd.pread(f.fd, inout buf, i64.trunc(offset))
+                if nr < 0i64 {
+                    fail map_errno(i32.trunc(nr))
+                }
+                usize.trunc(nr)
+            }
+            .MacOS => {
+                let nr = macos.pread(f.fd, inout buf, i64.trunc(offset))
+                if nr < 0i64 {
+                    fail map_errno(i32.trunc(nr))
+                }
+                usize.trunc(nr)
+            }
+            .Windows => {
+                let (rc, got) = windows.read_file_at(f.handle, i64.trunc(offset), inout buf)
+                if rc != windows.ERROR_SUCCESS {
+                    fail map_errno(i32.trunc(rc))
+                }
+                usize.from(got)
+            }
+            .Wasi => fail FsError.Other(1),
         }
-        usize.trunc(nr)
     }
 
     // Writes bytes to f at byte offset without changing the file cursor.
@@ -317,18 +770,62 @@ impl File {
         if offset > MAX_I64_U64 {
             fail FsError.InvalidInput
         }
-        let nw = linux.pwrite(f.fd, data, i64.trunc(offset))
-        if nw < 0i64 {
-            fail map_errno(i32.trunc(nw))
+        match target.os {
+            .Linux => {
+                let nw = linux.pwrite(f.fd, data, i64.trunc(offset))
+                if nw < 0i64 {
+                    fail map_errno(i32.trunc(nw))
+                }
+                usize.trunc(nw)
+            }
+            .FreeBSD => {
+                let nw = freebsd.pwrite(f.fd, data, i64.trunc(offset))
+                if nw < 0i64 {
+                    fail map_errno(i32.trunc(nw))
+                }
+                usize.trunc(nw)
+            }
+            .MacOS => {
+                let nw = macos.pwrite(f.fd, data, i64.trunc(offset))
+                if nw < 0i64 {
+                    fail map_errno(i32.trunc(nw))
+                }
+                usize.trunc(nw)
+            }
+            .Windows => {
+                let (rc, wrote) = windows.write_file_at(f.handle, i64.trunc(offset), data)
+                if rc != windows.ERROR_SUCCESS {
+                    fail map_errno(i32.trunc(rc))
+                }
+                usize.from(wrote)
+            }
+            .Wasi => fail FsError.Other(1),
         }
-        usize.trunc(nw)
     }
 
-    // Updates POSIX permissions on the open file descriptor via fchmod.
+    // Updates POSIX permissions on the open file descriptor.
     pub fn set_permissions(in f: File, mode: u32) fails FsError {
-        let rc = linux.fchmod(f.fd, mode)
-        if rc < 0 {
-            fail map_errno(rc)
+        match target.os {
+            .Linux => {
+                let rc = linux.fchmod(f.fd, mode)
+                if rc < 0 {
+                    fail map_errno(rc)
+                }
+            }
+            .FreeBSD => {
+                let rc = freebsd.fchmod(f.fd, mode)
+                if rc < 0 {
+                    fail map_errno(rc)
+                }
+            }
+            .MacOS => {
+                let rc = macos.fchmod(f.fd, mode)
+                if rc < 0 {
+                    fail map_errno(rc)
+                }
+            }
+            .Windows => fail FsError.Other(i32.trunc(windows.ERROR_NOT_SUPPORTED)),
+            .Wasi => fail FsError.Other(1),
         }
     }
 }
@@ -338,9 +835,9 @@ impl stream.Read for File {
         if Slice.len(dst) == 0usize {
             return 0usize
         }
-        let nr = linux.read_mut(self.fd, inout dst)
+        let nr = io_fd.os_read_handle(self.fd, self.handle, inout dst)
         if nr < 0i64 {
-            fail stream.io_error_from_linux_errno(i32.trunc(-nr))
+            fail io_fd.io_error_from_os_code(i32.trunc(-nr))
         }
         usize.trunc(nr)
     }
@@ -351,9 +848,9 @@ impl stream.Write for File {
         if Slice.len(src) == 0usize {
             return 0usize
         }
-        let nw = linux.write(self.fd, src)
+        let nw = io_fd.os_write_handle(self.fd, self.handle, src)
         if nw < 0i64 {
-            fail stream.io_error_from_linux_errno(i32.trunc(-nw))
+            fail io_fd.io_error_from_os_code(i32.trunc(-nw))
         }
         usize.trunc(nw)
     }
@@ -365,49 +862,167 @@ impl stream.Write for File {
 
 impl stream.Seek for File {
     fn seek(inout self: Self, pos: stream.SeekFrom) -> u64 fails stream.IoError {
-        let (offset, whence) = match pos {
+        let (offset, whence_tag) = match pos {
             .Start(off) => {
                 if off > MAX_I64_U64 {
                     fail stream.IoError.InvalidInput
                 }
-                (i64.trunc(off), linux.SEEK_SET)
+                (i64.trunc(off), 0)
             }
-            .Current(delta) => (delta, linux.SEEK_CUR),
-            .End(delta) => (delta, linux.SEEK_END),
+            .Current(delta) => (delta, 1),
+            .End(delta) => (delta, 2),
         }
-        let next = linux.lseek(self.fd, offset, whence)
-        if (next < 0i64) and (next >= -4095i64) {
-            fail stream.io_error_from_linux_errno(i32.trunc(-next))
+        match target.os {
+            .Linux => {
+                let whence = if whence_tag == 0 {
+                    linux.SEEK_SET
+                } else if whence_tag == 1 {
+                    linux.SEEK_CUR
+                } else {
+                    linux.SEEK_END
+                }
+                let next = linux.lseek(self.fd, offset, whence)
+                if (next < 0i64) and (next >= -4095i64) {
+                    fail stream.io_error_from_linux_errno(i32.trunc(-next))
+                }
+                u64.trunc(next)
+            }
+            .FreeBSD => {
+                let whence = if whence_tag == 0 {
+                    freebsd.SEEK_SET
+                } else if whence_tag == 1 {
+                    freebsd.SEEK_CUR
+                } else {
+                    freebsd.SEEK_END
+                }
+                let next = freebsd.lseek(self.fd, offset, whence)
+                if (next < 0i64) and (next >= -4095i64) {
+                    fail io_fd.io_error_from_os_code(i32.trunc(-next))
+                }
+                u64.trunc(next)
+            }
+            .MacOS => {
+                let whence = if whence_tag == 0 {
+                    macos.SEEK_SET
+                } else if whence_tag == 1 {
+                    macos.SEEK_CUR
+                } else {
+                    macos.SEEK_END
+                }
+                let next = macos.lseek(self.fd, offset, whence)
+                if (next < 0i64) and (next >= -4095i64) {
+                    fail io_fd.io_error_from_os_code(i32.trunc(-next))
+                }
+                u64.trunc(next)
+            }
+            .Windows => {
+                let method = if whence_tag == 0 {
+                    windows.FILE_BEGIN
+                } else if whence_tag == 1 {
+                    windows.FILE_CURRENT
+                } else {
+                    windows.FILE_END
+                }
+                let (rc, next) = windows.set_file_pointer_ex(self.handle, offset, method)
+                if rc != windows.ERROR_SUCCESS {
+                    fail io_fd.io_error_from_os_code(i32.trunc(rc))
+                }
+                if next < 0i64 {
+                    fail stream.IoError.InvalidInput
+                }
+                u64.trunc(next)
+            }
+            .Wasi => fail stream.IoError.OsError(1),
         }
-        u64.trunc(next)
     }
 }
 
 fn classify_mode(mode: u32) -> FileKind {
-    let ftype = mode & linux.S_IFMT
-    if ftype == linux.S_IFREG {
+    let ftype = mode & POSIX_S_IFMT
+    if ftype == POSIX_S_IFREG {
         return FileKind.Regular
     }
-    if ftype == linux.S_IFDIR {
+    if ftype == POSIX_S_IFDIR {
         return FileKind.Directory
     }
-    if ftype == linux.S_IFLNK {
+    if ftype == POSIX_S_IFLNK {
         return FileKind.Symlink
     }
     FileKind.Other
 }
 
 fn stat_impl(p: Str, follow_symlinks: bool) -> Metadata fails FsError {
-    let (rc, mode, sz, mtime_ns) = linux.stat_info(p, follow_symlinks)
-    if rc < 0 {
-        fail map_errno(rc)
-    }
-    let size_u = if sz < 0i64 { 0u64 } else { u64.trunc(sz) }
-    Metadata.{
-        kind: classify_mode(mode),
-        size: size_u,
-        mode: mode,
-        mtime_ns: mtime_ns,
+    match target.os {
+        .Linux => {
+            let (rc, mode, sz, mtime_ns) = linux.stat_info(p, follow_symlinks)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+            let size_u = if sz < 0i64 { 0u64 } else { u64.trunc(sz) }
+            Metadata.{
+                kind: classify_mode(mode),
+                size: size_u,
+                mode: mode,
+                mtime_ns: mtime_ns,
+            }
+        }
+        .FreeBSD => {
+            let (rc, mode, sz, mtime_ns) = freebsd.stat_info(p, follow_symlinks)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+            let size_u = if sz < 0i64 { 0u64 } else { u64.trunc(sz) }
+            Metadata.{
+                kind: classify_mode(mode),
+                size: size_u,
+                mode: mode,
+                mtime_ns: mtime_ns,
+            }
+        }
+        .MacOS => {
+            let (rc, mode, sz, mtime_ns) = macos.stat_info(p, follow_symlinks)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+            let size_u = if sz < 0i64 { 0u64 } else { u64.trunc(sz) }
+            Metadata.{
+                kind: classify_mode(mode),
+                size: size_u,
+                mode: mode,
+                mtime_ns: mtime_ns,
+            }
+        }
+        .Windows => {
+            let (rc, attrs, sz, mtime_ns) = windows.get_file_attributes_ex(p)
+            if rc != windows.ERROR_SUCCESS {
+                fail map_errno(i32.trunc(rc))
+            }
+            if follow_symlinks and ((attrs & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0u32) {
+                let share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+                let (orc, h) = windows.create_file_stack(
+                    p,
+                    0u32,
+                    share,
+                    windows.OPEN_EXISTING,
+                    windows.FILE_FLAG_BACKUP_SEMANTICS,
+                )
+                if orc != windows.ERROR_SUCCESS {
+                    fail map_errno(i32.trunc(orc))
+                }
+                let (irc, info) = windows.get_file_info_by_handle(h)
+                let _ = windows.close_handle(h)
+                if irc != windows.ERROR_SUCCESS {
+                    fail map_errno(i32.trunc(irc))
+                }
+                return win_metadata_from_attrs(
+                    info.attrs & ~windows.FILE_ATTRIBUTE_REPARSE_POINT,
+                    info.size,
+                    info.mtime_ns,
+                )
+            }
+            win_metadata_from_attrs(attrs, sz, mtime_ns)
+        }
+        .Wasi => fail FsError.Other(1),
     }
 }
 
@@ -428,37 +1043,171 @@ pub fn symlink_metadata(p: Str) -> Metadata fails FsError {
 
 // Returns true when p resolves to an existing filesystem entry.
 pub fn exists(p: Str) -> bool {
-    let (rc, _, _, _) = linux.stat_info(p, true)
-    rc == 0
+    match target.os {
+        .Linux => {
+            let (rc, _, _, _) = linux.stat_info(p, true)
+            rc == 0
+        }
+        .FreeBSD => {
+            let (rc, _, _, _) = freebsd.stat_info(p, true)
+            rc == 0
+        }
+        .MacOS => {
+            let (rc, _, _, _) = macos.stat_info(p, true)
+            rc == 0
+        }
+        .Windows => {
+            let (rc, attrs, _, _) = windows.get_file_attributes_ex(p)
+            if rc != windows.ERROR_SUCCESS {
+                return false
+            }
+            if (attrs & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0u32 {
+                var ok = true
+                let _ = (stat(p) catch |_| {
+                    ok = false
+                    Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+                })
+                return ok
+            }
+            true
+        }
+        .Wasi => false,
+    }
 }
 
 // Returns true when p resolves to a regular file.
 pub fn is_file(p: Str) -> bool {
-    linux.stat_kind(p) == 1
+    match target.os {
+        .Linux => linux.stat_kind(p) == 1,
+        .FreeBSD => freebsd.stat_kind(p) == 1,
+        .MacOS => macos.stat_kind(p) == 1,
+        .Windows => {
+            let (rc, attrs, _, _) = windows.get_file_attributes_ex(p)
+            if rc != windows.ERROR_SUCCESS {
+                return false
+            }
+            if (attrs & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0u32 {
+                let m = (stat(p) catch |_| {
+                    Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+                })
+                return Metadata.is_file(in m)
+            }
+            (attrs & windows.FILE_ATTRIBUTE_DIRECTORY) == 0u32
+        }
+        .Wasi => false,
+    }
 }
 
 // Returns true when p resolves to a directory.
 pub fn is_dir(p: Str) -> bool {
-    linux.stat_kind(p) == 2
+    match target.os {
+        .Linux => linux.stat_kind(p) == 2,
+        .FreeBSD => freebsd.stat_kind(p) == 2,
+        .MacOS => macos.stat_kind(p) == 2,
+        .Windows => {
+            let (rc, attrs, _, _) = windows.get_file_attributes_ex(p)
+            if rc != windows.ERROR_SUCCESS {
+                return false
+            }
+            if (attrs & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0u32 {
+                let m = (stat(p) catch |_| {
+                    Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+                })
+                return Metadata.is_dir(in m)
+            }
+            (attrs & windows.FILE_ATTRIBUTE_DIRECTORY) != 0u32
+        }
+        .Wasi => false,
+    }
 }
 
 fn read_file_impl(p: Str, bounded: bool, max_bytes: usize) -> Vec[u8] needs Alloc fails FsError {
-    let fd = linux.openat(linux.AT_FDCWD, p, linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
-    if fd < 0 {
-        fail map_errno(fd)
+    if target.os == .Wasi {
+        fail FsError.Other(1)
     }
-    let (sz, mode) = linux.fstat_size_and_mode(fd)
-    if sz < 0i64 {
-        let _ = linux.close(fd)
-        fail map_errno(i32.trunc(sz))
+    var fd: i32 = -1
+    var handle: usize = 0usize
+    if target.os == .Windows {
+        let share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+        let (orc, h) = windows.create_file_stack(
+            p,
+            windows.GENERIC_READ,
+            share,
+            windows.OPEN_EXISTING,
+            windows.FILE_FLAG_BACKUP_SEMANTICS,
+        )
+        if orc != windows.ERROR_SUCCESS {
+            if orc == windows.ERROR_ACCESS_DENIED {
+                let (arc, attrs, _, _) = windows.get_file_attributes_ex(p)
+                if (arc == windows.ERROR_SUCCESS) and ((attrs & windows.FILE_ATTRIBUTE_DIRECTORY) != 0u32) {
+                    fail FsError.IsADirectory
+                }
+            }
+            fail map_errno(i32.trunc(orc))
+        }
+        fd = 0
+        handle = h
+    } else {
+        let f = File.open(p)?
+        let File { fd: raw_fd, handle: raw_h } = move f
+        fd = raw_fd
+        handle = raw_h
     }
-    let ftype = mode & linux.S_IFMT
-    if ftype == linux.S_IFDIR {
-        let _ = linux.close(fd)
+    var sz: i64 = 0i64
+    var is_dir_fd = false
+    var is_reg_fd = false
+    match target.os {
+        .Linux => {
+            let (lsz, mode) = linux.fstat_size_and_mode(fd)
+            if lsz < 0i64 {
+                let _ = linux.close(fd)
+                fail map_errno(i32.trunc(lsz))
+            }
+            sz = lsz
+            let ftype = mode & POSIX_S_IFMT
+            is_dir_fd = ftype == POSIX_S_IFDIR
+            is_reg_fd = ftype == POSIX_S_IFREG
+        }
+        .FreeBSD => {
+            let (fsz, mode) = freebsd.fstat_size_and_mode(fd)
+            if fsz < 0i64 {
+                let _ = freebsd.close(fd)
+                fail map_errno(i32.trunc(fsz))
+            }
+            sz = fsz
+            let ftype = mode & POSIX_S_IFMT
+            is_dir_fd = ftype == POSIX_S_IFDIR
+            is_reg_fd = ftype == POSIX_S_IFREG
+        }
+        .MacOS => {
+            let (msz, mode) = macos.fstat_size_and_mode(fd)
+            if msz < 0i64 {
+                let _ = macos.close(fd)
+                fail map_errno(i32.trunc(msz))
+            }
+            sz = msz
+            let ftype = mode & POSIX_S_IFMT
+            is_dir_fd = ftype == POSIX_S_IFDIR
+            is_reg_fd = ftype == POSIX_S_IFREG
+        }
+        .Windows => {
+            let (rc, info) = windows.get_file_info_by_handle(handle)
+            if rc != windows.ERROR_SUCCESS {
+                let _ = io_fd.os_close_handle(fd, handle)
+                fail map_errno(i32.trunc(rc))
+            }
+            sz = if info.size > MAX_I64_U64 { i64.trunc(MAX_I64_U64) } else { i64.trunc(info.size) }
+            is_dir_fd = (info.attrs & windows.FILE_ATTRIBUTE_DIRECTORY) != 0u32
+            is_reg_fd = !is_dir_fd
+        }
+        .Wasi => {},
+    }
+    if is_dir_fd {
+        let _ = io_fd.os_close_handle(fd, handle)
         fail FsError.IsADirectory
     }
-    if bounded and (ftype == linux.S_IFREG) and (u64.trunc(sz) > u64.from(max_bytes)) {
-        let _ = linux.close(fd)
+    if bounded and is_reg_fd and (u64.trunc(sz) > u64.from(max_bytes)) {
+        let _ = io_fd.os_close_handle(fd, handle)
         fail FsError.FileTooLarge
     }
     let raw_cap = if sz > 0i64 { usize.trunc(sz) } else { 0usize }
@@ -467,9 +1216,10 @@ fn read_file_impl(p: Str, bounded: bool, max_bytes: usize) -> Vec[u8] needs Allo
     var out = Vec.[u8].with_capacity(init_cap)
     var chunk = IoChunkBuf.{ ..zeroed }
     loop {
-        let nr = linux.read(fd, Slice.as_mut(inout chunk.bytes))
+        var cm = Slice.as_mut(inout chunk.bytes)
+        let nr = io_fd.os_read_handle(fd, handle, inout cm)
         if nr < 0i64 {
-            let _ = linux.close(fd)
+            let _ = io_fd.os_close_handle(fd, handle)
             fail map_errno(i32.trunc(nr))
         }
         if nr == 0i64 {
@@ -477,12 +1227,12 @@ fn read_file_impl(p: Str, bounded: bool, max_bytes: usize) -> Vec[u8] needs Allo
         }
         let got = usize.trunc(nr)
         if bounded and (got > (max_bytes - Vec.len(out))) {
-            let _ = linux.close(fd)
+            let _ = io_fd.os_close_handle(fd, handle)
             fail FsError.FileTooLarge
         }
         Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(chunk.bytes), 0usize, got))
     }
-    let _ = linux.close(fd)
+    let _ = io_fd.os_close_handle(fd, handle)
     move out
 }
 
@@ -502,25 +1252,35 @@ pub fn read_to_string(p: Str) -> String needs Alloc fails FsError {
     String.from_str(Vec.as_slice(bytes))
 }
 
-fn write_all_fd(fd: i32, data: view [u8]) fails FsError {
-    let _ = (posix.write_all(fd, data) catch |e| {
-        fail map_errno(e)
-    })
+fn write_all_handle(fd: i32, handle: usize, data: view [u8]) fails FsError {
+    let total = Slice.len(data)
+    var off: usize = 0usize
+    loop {
+        if off >= total {
+            break
+        }
+        let nw = io_fd.os_write_handle(fd, handle, Slice.sub(data, off, total))
+        if nw < 0i64 {
+            fail map_errno(i32.trunc(nw))
+        }
+        if nw == 0i64 {
+            fail FsError.Other(5)
+        }
+        off = off + usize.trunc(nw)
+    }
 }
 
 // Creates or truncates file p and writes all bytes of data.
 pub fn write_file(p: Str, data: view [u8]) fails FsError {
-    let flags = linux.O_WRONLY | linux.O_CREAT | linux.O_TRUNC | linux.O_CLOEXEC
-    let fd = linux.openat(linux.AT_FDCWD, p, flags, DEFAULT_FILE_MODE)
-    if fd < 0 {
-        fail map_errno(fd)
-    }
-    let wr_ok = (write_all_fd(fd, data) catch |e| {
-        let _ = linux.close(fd)
+    let opts = OpenOptions.truncate(OpenOptions.create(OpenOptions.write(OpenOptions.new(), true), true), true)
+    let f = OpenOptions.open(in opts, p)?
+    let File { fd, handle } = move f
+    let wr_ok = (write_all_handle(fd, handle, data) catch |e| {
+        let _ = io_fd.os_close_handle(fd, handle)
         fail e
     })
     let _ = wr_ok
-    let crc = linux.close(fd)
+    let crc = io_fd.os_close_handle(fd, handle)
     if crc < 0 {
         fail map_errno(crc)
     }
@@ -528,28 +1288,61 @@ pub fn write_file(p: Str, data: view [u8]) fails FsError {
 
 // Opens or creates file p in append mode and writes all bytes of data.
 pub fn append_file(p: Str, data: view [u8]) fails FsError {
-    let flags = linux.O_WRONLY | linux.O_CREAT | linux.O_APPEND | linux.O_CLOEXEC
-    let fd = linux.openat(linux.AT_FDCWD, p, flags, DEFAULT_FILE_MODE)
-    if fd < 0 {
-        fail map_errno(fd)
-    }
-    let wr_ok = (write_all_fd(fd, data) catch |e| {
-        let _ = linux.close(fd)
+    let opts = OpenOptions.create(OpenOptions.append(OpenOptions.new(), true), true)
+    let f = OpenOptions.open(in opts, p)?
+    let File { fd, handle } = move f
+    let wr_ok = (write_all_handle(fd, handle, data) catch |e| {
+        let _ = io_fd.os_close_handle(fd, handle)
         fail e
     })
     let _ = wr_ok
-    let crc = linux.close(fd)
+    let crc = io_fd.os_close_handle(fd, handle)
     if crc < 0 {
         fail map_errno(crc)
     }
 }
 
-// Creates a single directory at p.
-pub fn mkdir(p: Str) fails FsError {
-    let rc = linux.mkdirat(linux.AT_FDCWD, p, DEFAULT_DIR_MODE)
+fn os_mkdir_raw(p: Str, mode: u32) -> i32 {
+    match target.os {
+        .Linux => linux.mkdirat(linux.AT_FDCWD, p, mode),
+        .FreeBSD => freebsd.mkdirat(freebsd.AT_FDCWD, p, mode),
+        .MacOS => macos.mkdir(p, mode),
+        .Windows => {
+            let rc = windows.create_directory(p)
+            if rc == windows.ERROR_SUCCESS { 0 } else { -i32.trunc(rc) }
+        }
+        .Wasi => -1,
+    }
+}
+
+fn mkdir_allow_existing(rc: i32) -> bool {
+    match target.os {
+        .Linux => (rc == -linux.EEXIST) or (rc == -linux.EROFS) or (rc == -linux.EACCES),
+        .FreeBSD => (rc == -freebsd.EEXIST) or (rc == -freebsd.EROFS) or (rc == -freebsd.EACCES),
+        .MacOS => (rc == -macos.EEXIST) or (rc == -macos.EROFS) or (rc == -macos.EACCES),
+        .Windows => {
+            let wcode = u32.trunc(-rc)
+            (wcode == windows.ERROR_ALREADY_EXISTS) or (wcode == windows.ERROR_ACCESS_DENIED)
+        }
+        .Wasi => false,
+    }
+}
+
+// Creates a single directory at p with POSIX mode. Windows ignores mode.
+pub fn mkdir_with_mode(p: Str, mode: u32) fails FsError {
+    let rc = os_mkdir_raw(p, mode)
     if rc < 0 {
         fail map_errno(rc)
     }
+}
+
+// Creates a single directory at p.
+pub fn mkdir(p: Str) fails FsError {
+    mkdir_with_mode(p, DEFAULT_DIR_MODE)?
+}
+
+fn is_path_sep(b: u8) -> bool {
+    (b == '/') or ((target.os == .Windows) and (b == '\\'))
 }
 
 // Creates directory p and all missing parent directories.
@@ -560,7 +1353,7 @@ pub fn mkdir_all(p: Str) fails FsError {
     }
     var end = n
     loop {
-        if (end <= 1usize) or (p[end - 1usize] != '/') {
+        if (end <= 1usize) or !is_path_sep(p[end - 1usize]) {
             break
         }
         end = end - 1usize
@@ -569,10 +1362,16 @@ pub fn mkdir_all(p: Str) fails FsError {
     if trimmed == "/" {
         return
     }
-    var i: usize = if trimmed[0usize] == '/' { 1usize } else { 0usize }
+    if (target.os == .Windows) and (end == 2usize) and (trimmed[1usize] == ':') {
+        return
+    }
+    var i: usize = if is_path_sep(trimmed[0usize]) { 1usize } else { 0usize }
+    if (target.os == .Windows) and (end >= 3usize) and (trimmed[1usize] == ':') and is_path_sep(trimmed[2usize]) {
+        i = 3usize
+    }
     loop {
         loop {
-            if (i >= end) or (trimmed[i] != '/') {
+            if (i >= end) or !is_path_sep(trimmed[i]) {
                 break
             }
             i = i + 1usize
@@ -581,16 +1380,15 @@ pub fn mkdir_all(p: Str) fails FsError {
             break
         }
         loop {
-            if (i >= end) or (trimmed[i] == '/') {
+            if (i >= end) or is_path_sep(trimmed[i]) {
                 break
             }
             i = i + 1usize
         }
         let prefix = Slice.sub(trimmed, 0usize, i)
-        let rc = linux.mkdirat(linux.AT_FDCWD, prefix, DEFAULT_DIR_MODE)
+        let rc = os_mkdir_raw(prefix, DEFAULT_DIR_MODE)
         if rc < 0 {
-            let allow_existing = (rc == -linux.EEXIST) or (rc == -linux.EROFS) or (rc == -linux.EACCES)
-            if allow_existing and is_dir(prefix) {
+            if mkdir_allow_existing(rc) and is_dir(prefix) {
                 if i >= end {
                     break
                 }
@@ -606,72 +1404,224 @@ pub fn mkdir_all(p: Str) fails FsError {
 
 // Removes a regular file or symbolic link at p.
 pub fn remove_file(p: Str) fails FsError {
-    let rc = linux.unlinkat(linux.AT_FDCWD, p, 0)
-    if rc < 0 {
-        fail map_errno(rc)
+    match target.os {
+        .Linux => {
+            let rc = linux.unlinkat(linux.AT_FDCWD, p, 0)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+        .FreeBSD => {
+            let rc = freebsd.unlinkat(freebsd.AT_FDCWD, p, 0)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+        .MacOS => {
+            let rc = macos.unlink(p)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+        .Windows => {
+            let rc = windows.delete_file(p)
+            if rc != windows.ERROR_SUCCESS {
+                if rc == windows.ERROR_ACCESS_DENIED {
+                    let (arc, attrs, _, _) = windows.get_file_attributes_ex(p)
+                    let is_dir_link = (arc == windows.ERROR_SUCCESS) and ((attrs & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0u32) and ((attrs & windows.FILE_ATTRIBUTE_DIRECTORY) != 0u32)
+                    if is_dir_link {
+                        let rrc = windows.remove_directory(p)
+                        if rrc == windows.ERROR_SUCCESS {
+                            return
+                        }
+                        fail map_errno(i32.trunc(rrc))
+                    }
+                }
+                fail map_errno(i32.trunc(rc))
+            }
+        }
+        .Wasi => fail FsError.Other(1),
     }
 }
 
 // Removes an empty directory at p.
 pub fn remove_dir(p: Str) fails FsError {
-    let rc = linux.unlinkat(linux.AT_FDCWD, p, linux.AT_REMOVEDIR)
-    if rc < 0 {
-        fail map_errno(rc)
+    match target.os {
+        .Linux => {
+            let rc = linux.unlinkat(linux.AT_FDCWD, p, linux.AT_REMOVEDIR)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+        .FreeBSD => {
+            let rc = freebsd.unlinkat(freebsd.AT_FDCWD, p, freebsd.AT_REMOVEDIR)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+        .MacOS => {
+            let rc = macos.rmdir(p)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+        .Windows => {
+            let rc = windows.remove_directory(p)
+            if rc != windows.ERROR_SUCCESS {
+                fail map_errno(i32.trunc(rc))
+            }
+        }
+        .Wasi => fail FsError.Other(1),
     }
 }
 
-fn read_dir_with_flags(p: Str, extra_flags: i32) -> Vec[String] needs Alloc fails FsError {
-    let flags = linux.O_RDONLY | linux.O_DIRECTORY | linux.O_CLOEXEC | extra_flags
-    let fd = linux.openat(linux.AT_FDCWD, p, flags, 0u32)
-    if fd < 0 {
-        fail map_errno(fd)
-    }
-    var entries = Vec.[String].new()
-    var buf = DirEntBuf.{ ..zeroed }
-    loop {
-        var bmut = Slice.as_mut(inout buf.bytes)
-        let nr = linux.getdents64(fd, inout bmut)
-        if nr < 0i64 {
-            let _ = linux.close(fd)
-            fail map_errno(i32.trunc(nr))
-        }
-        if nr == 0i64 {
-            break
-        }
-        let got = usize.trunc(nr)
-        let bview = Slice.as_view(buf.bytes)
-        // Linux x86-64 struct linux_dirent64 offsets: d_reclen (u16 LE) at +16, NUL-terminated d_name at +19.
-        var off: usize = 0usize
-        loop {
-            if (off + 19usize) > got {
-                break
+fn read_dir_with_nofollow(p: Str, nofollow: bool) -> Vec[String] needs Alloc fails FsError {
+    match target.os {
+        .Linux => {
+            let extra = if nofollow { linux.O_NOFOLLOW } else { 0 }
+            let flags = linux.O_RDONLY | linux.O_DIRECTORY | linux.O_CLOEXEC | extra
+            let fd = linux.openat(linux.AT_FDCWD, p, flags, 0u32)
+            if fd < 0 {
+                fail map_errno(fd)
             }
-            let reclen = usize.from(u16.from(bview[off + 16usize]) | (u16.from(bview[off + 17usize]) << 8u16))
-            if (reclen < 19usize) or ((off + reclen) > got) {
-                break
-            }
-            var end = off + 19usize
-            let rec_end = off + reclen
+            var entries = Vec.[String].new()
+            var buf = DirEntBuf.{ ..zeroed }
             loop {
-                if (end >= rec_end) or (bview[end] == 0u8) {
+                var bmut = Slice.as_mut(inout buf.bytes)
+                let nr = linux.getdents64(fd, inout bmut)
+                if nr < 0i64 {
+                    let _ = linux.close(fd)
+                    fail map_errno(i32.trunc(nr))
+                }
+                if nr == 0i64 {
                     break
                 }
-                end = end + 1usize
+                let got = usize.trunc(nr)
+                let bview = Slice.as_view(buf.bytes)
+                // Linux x86-64 struct linux_dirent64 offsets: d_reclen (u16 LE) at +16, NUL-terminated d_name at +19.
+                var off: usize = 0usize
+                loop {
+                    if (off + 19usize) > got {
+                        break
+                    }
+                    let reclen = usize.from(u16.from(bview[off + 16usize]) | (u16.from(bview[off + 17usize]) << 8u16))
+                    if (reclen < 19usize) or ((off + reclen) > got) {
+                        break
+                    }
+                    var end = off + 19usize
+                    let rec_end = off + reclen
+                    loop {
+                        if (end >= rec_end) or (bview[end] == 0u8) {
+                            break
+                        }
+                        end = end + 1usize
+                    }
+                    let name = Slice.sub(bview, off + 19usize, end)
+                    if (name != ".") and (name != "..") {
+                        Vec.push(inout entries, String.from_str(name))
+                    }
+                    off = off + reclen
+                }
             }
-            let name = Slice.sub(bview, off + 19usize, end)
-            if (name != ".") and (name != "..") {
-                Vec.push(inout entries, String.from_str(name))
-            }
-            off = off + reclen
+            let _ = linux.close(fd)
+            move entries
         }
+        .FreeBSD => {
+            let extra = if nofollow { freebsd.O_NOFOLLOW } else { 0 }
+            let flags = freebsd.O_RDONLY | freebsd.O_DIRECTORY | freebsd.O_CLOEXEC | extra
+            let fd = freebsd.openat(freebsd.AT_FDCWD, p, flags, 0u32)
+            if fd < 0 {
+                fail map_errno(fd)
+            }
+            var entries = Vec.[String].new()
+            var buf = DirEntBuf.{ ..zeroed }
+            loop {
+                var bmut = Slice.as_mut(inout buf.bytes)
+                let nr = freebsd.getdirentries(fd, inout bmut)
+                if nr < 0i64 {
+                    let _ = freebsd.close(fd)
+                    fail map_errno(i32.trunc(nr))
+                }
+                if nr == 0i64 {
+                    break
+                }
+                let got = usize.trunc(nr)
+                let bview = Slice.as_view(buf.bytes)
+                // FreeBSD 14 struct dirent offsets: d_fileno (u64) at 0, d_reclen (u16) at +16, d_namlen (u16) at +20, d_name at +24.
+                var off: usize = 0usize
+                loop {
+                    if (off + 24usize) > got {
+                        break
+                    }
+                    let reclen = usize.from(u16.from(bview[off + 16usize]) | (u16.from(bview[off + 17usize]) << 8u16))
+                    if (reclen < 24usize) or ((off + reclen) > got) {
+                        break
+                    }
+                    var fileno_nz = false
+                    for bi in 0usize..8usize {
+                        if bview[off + bi] != 0u8 {
+                            fileno_nz = true
+                        }
+                    }
+                    if fileno_nz {
+                        let namlen = usize.from(u16.from(bview[off + 20usize]) | (u16.from(bview[off + 21usize]) << 8u16))
+                        let max_name = reclen - 24usize
+                        let clamped = if namlen < max_name { namlen } else { max_name }
+                        let name = Slice.sub(bview, off + 24usize, off + 24usize + clamped)
+                        if (name != ".") and (name != "..") {
+                            Vec.push(inout entries, String.from_str(name))
+                        }
+                    }
+                    off = off + reclen
+                }
+            }
+            let _ = freebsd.close(fd)
+            move entries
+        }
+        .MacOS => {
+            let (rc, entries) = macos.read_dir_entries(p, nofollow)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+            move entries
+        }
+        .Windows => {
+            if nofollow {
+                let (arc, attrs, _, _) = windows.get_file_attributes_ex(p)
+                if arc != windows.ERROR_SUCCESS {
+                    fail map_errno(i32.trunc(arc))
+                }
+                if (attrs & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0u32 {
+                    fail FsError.Loop
+                }
+            }
+            let (rc, entries) = windows.read_dir_entries(p)
+            if rc != windows.ERROR_SUCCESS {
+                fail map_errno(i32.trunc(rc))
+            }
+            move entries
+        }
+        .Wasi => fail FsError.Other(1),
     }
-    let _ = linux.close(fd)
-    move entries
 }
 
 // Reads directory entry names in p, skipping "." and "..".
 pub fn read_dir(p: Str) -> Vec[String] needs Alloc fails FsError {
-    read_dir_with_flags(p, 0)?
+    read_dir_with_nofollow(p, false)?
+}
+
+fn is_win_drive_root(p: Str) -> bool {
+    if target.os != .Windows {
+        return false
+    }
+    let n = Slice.len(p)
+    if !path.has_windows_drive(p) {
+        return false
+    }
+    if n == 2usize {
+        return true
+    }
+    (n == 3usize) and (is_path_sep(p[2usize]) or (p[2usize] == '.'))
 }
 
 fn strip_trailing_slashes(p: Str) -> Str {
@@ -679,9 +1629,14 @@ fn strip_trailing_slashes(p: Str) -> Str {
     if n <= 1usize {
         return p
     }
+    let min_len: usize = if (target.os == .Windows) and path.has_windows_drive(p) and (n >= 3usize) and is_path_sep(p[2usize]) {
+        3usize
+    } else {
+        1usize
+    }
     var end = n
     loop {
-        if (end <= 1usize) or (p[end - 1usize] != '/') {
+        if (end <= min_len) or !is_path_sep(p[end - 1usize]) {
             break
         }
         end = end - 1usize
@@ -691,12 +1646,12 @@ fn strip_trailing_slashes(p: Str) -> Str {
 
 fn remove_dir_all_depth(p: Str, depth: usize) needs Alloc fails FsError {
     if depth >= MAX_REMOVE_DEPTH {
-        fail FsError.Other(linux.EINVAL)
+        fail FsError.Other(22)
     }
     let meta = lstat(p)?
     match meta.kind {
         .Directory => {
-            let entries = read_dir_with_flags(p, linux.O_NOFOLLOW)?
+            let entries = read_dir_with_nofollow(p, true)?
             let n = Vec.len(entries)
             for i in 0usize..n {
                 let child = path.join(p, String.as_str(entries[i]))
@@ -712,10 +1667,10 @@ fn remove_dir_all_depth(p: Str, depth: usize) needs Alloc fails FsError {
 
 fn ends_with_dot_segment(p: Str) -> bool {
     let n = Slice.len(p)
-    if (n >= 2usize) and (p[n - 2usize] == '/') and (p[n - 1usize] == '.') {
+    if (n >= 2usize) and is_path_sep(p[n - 2usize]) and (p[n - 1usize] == '.') {
         return true
     }
-    if (n >= 3usize) and (p[n - 3usize] == '/') and (p[n - 2usize] == '.') and (p[n - 1usize] == '.') {
+    if (n >= 3usize) and is_path_sep(p[n - 3usize]) and (p[n - 2usize] == '.') and (p[n - 1usize] == '.') {
         return true
     }
     false
@@ -724,12 +1679,14 @@ fn ends_with_dot_segment(p: Str) -> bool {
 // Removes a file, symbolic link, or directory tree at p without following symlinks.
 pub fn remove_dir_all(p: Str) needs Alloc fails FsError {
     let clean = strip_trailing_slashes(p)
-    if (Slice.len(clean) == 0usize) or (clean == "/") or (clean == ".") or (clean == "..") or ends_with_dot_segment(clean) {
+    let clean_unsafe = (Slice.len(clean) == 0usize) or (clean == "/") or ((target.os == .Windows) and (clean == "\\")) or is_win_drive_root(clean) or (clean == ".") or (clean == "..") or ends_with_dot_segment(clean)
+    if clean_unsafe {
         fail FsError.InvalidInput
     }
     let norm = path.normalize(clean)
     let norm_s = String.as_str(norm)
-    if (norm_s == "/") or (norm_s == ".") or (norm_s == "..") {
+    let norm_unsafe = (norm_s == "/") or ((target.os == .Windows) and (norm_s == "\\")) or is_win_drive_root(norm_s) or (norm_s == ".") or (norm_s == "..")
+    if norm_unsafe {
         fail FsError.InvalidInput
     }
     remove_dir_all_depth(clean, 0usize)?
@@ -737,121 +1694,427 @@ pub fn remove_dir_all(p: Str) needs Alloc fails FsError {
 
 // Renames or moves a filesystem entry from `from` to `to`.
 pub fn rename(from: Str, to: Str) fails FsError {
-    let rc = linux.renameat2(linux.AT_FDCWD, from, linux.AT_FDCWD, to, 0u32)
-    if rc < 0 {
-        fail map_errno(rc)
+    match target.os {
+        .Linux => {
+            let rc = linux.renameat2(linux.AT_FDCWD, from, linux.AT_FDCWD, to, 0u32)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+        .FreeBSD => {
+            let rc = freebsd.renameat(freebsd.AT_FDCWD, from, freebsd.AT_FDCWD, to)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+        .MacOS => {
+            let rc = macos.rename(from, to)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+        .Windows => {
+            let rc = windows.move_file_ex(from, to, windows.MOVEFILE_REPLACE_EXISTING)
+            if rc != windows.ERROR_SUCCESS {
+                fail map_errno(i32.trunc(rc))
+            }
+        }
+        .Wasi => fail FsError.Other(1),
     }
 }
 
-// Copies regular file src to dst in 16 KiB streaming chunks, preserving permission bits.
-pub fn copy_file(src: Str, dst: Str) -> u64 fails FsError {
-    let src_fd = linux.openat(linux.AT_FDCWD, src, linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
-    if src_fd < 0 {
-        fail map_errno(src_fd)
-    }
-    let src_id = linux.fstat_identity(src_fd)
-    if src_id.rc < 0 {
-        let _ = linux.close(src_fd)
-        fail map_errno(src_id.rc)
-    }
-    let src_type = src_id.mode & linux.S_IFMT
-    if src_type == linux.S_IFDIR {
-        let _ = linux.close(src_fd)
-        fail FsError.IsADirectory
-    }
-    if src_type != linux.S_IFREG {
-        let _ = linux.close(src_fd)
-        fail FsError.InvalidInput
-    }
-    let (dst_stat_rc, dst_dev, dst_ino) = linux.stat_dev_ino(dst, true)
-    if (dst_stat_rc == 0) and (dst_dev == src_id.dev) and (dst_ino == src_id.ino) {
-        let _ = linux.close(src_fd)
-        return if src_id.size < 0i64 { 0u64 } else { u64.trunc(src_id.size) }
-    }
-    let perm = src_id.mode & 0x1FFu32
-    let dst_flags = linux.O_WRONLY | linux.O_CREAT | linux.O_CLOEXEC
-    let dst_fd = linux.openat(linux.AT_FDCWD, dst, dst_flags, perm)
-    if dst_fd < 0 {
-        let _ = linux.close(src_fd)
-        fail map_errno(dst_fd)
-    }
-    let dst_id = linux.fstat_identity(dst_fd)
-    if dst_id.rc < 0 {
-        let _ = linux.close(dst_fd)
-        let _ = linux.close(src_fd)
-        fail map_errno(dst_id.rc)
-    }
-    if (dst_id.dev == src_id.dev) and (dst_id.ino == src_id.ino) {
-        let _ = linux.close(dst_fd)
-        let _ = linux.close(src_fd)
-        return if src_id.size < 0i64 { 0u64 } else { u64.trunc(src_id.size) }
-    }
-    let chmod_rc = linux.fchmod(dst_fd, perm)
-    if chmod_rc < 0 {
-        let _ = linux.close(dst_fd)
-        let _ = linux.close(src_fd)
-        fail map_errno(chmod_rc)
-    }
-    if (dst_id.mode & linux.S_IFMT) == linux.S_IFREG {
-        let trunc_rc = linux.ftruncate(dst_fd, 0i64)
-        if trunc_rc < 0 {
-            let _ = linux.close(dst_fd)
-            let _ = linux.close(src_fd)
-            fail map_errno(trunc_rc)
-        }
-    }
+fn copy_stream_loop(src_fd: i32, src_h: usize, dst_fd: i32, dst_h: usize) -> u64 fails FsError {
     var chunk = IoChunkBuf.{ ..zeroed }
     var total: u64 = 0u64
     loop {
-        let nr = linux.read(src_fd, Slice.as_mut(inout chunk.bytes))
+        var cm = Slice.as_mut(inout chunk.bytes)
+        let nr = io_fd.os_read_handle(src_fd, src_h, inout cm)
         if nr < 0i64 {
-            let _ = linux.close(dst_fd)
-            let _ = linux.close(src_fd)
+            let _ = io_fd.os_close_handle(dst_fd, dst_h)
+            let _ = io_fd.os_close_handle(src_fd, src_h)
             fail map_errno(i32.trunc(nr))
         }
         if nr == 0i64 {
             break
         }
         let got = usize.trunc(nr)
-        let _ = (write_all_fd(dst_fd, Slice.sub(Slice.as_view(chunk.bytes), 0usize, got)) catch |e| {
-            let _ = linux.close(dst_fd)
-            let _ = linux.close(src_fd)
+        let _ = (write_all_handle(dst_fd, dst_h, Slice.sub(Slice.as_view(chunk.bytes), 0usize, got)) catch |e| {
+            let _ = io_fd.os_close_handle(dst_fd, dst_h)
+            let _ = io_fd.os_close_handle(src_fd, src_h)
             fail e
         })
         total = total + u64.from(got)
     }
-    let close_dst = linux.close(dst_fd)
-    let _ = linux.close(src_fd)
+    let close_dst = io_fd.os_close_handle(dst_fd, dst_h)
+    let _ = io_fd.os_close_handle(src_fd, src_h)
     if close_dst < 0 {
         fail map_errno(close_dst)
     }
     total
 }
 
-// Creates a symbolic link at link_path pointing to target.
-pub fn symlink(target: Str, link_path: Str) fails FsError {
-    let rc = linux.symlinkat(target, linux.AT_FDCWD, link_path)
-    if rc < 0 {
-        fail map_errno(rc)
+// Copies regular file src to dst in 16 KiB streaming chunks, preserving permission bits.
+pub fn copy_file(src: Str, dst: Str) -> u64 fails FsError {
+    match target.os {
+        .Linux => {
+            let src_fd = linux.openat(linux.AT_FDCWD, src, linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
+            if src_fd < 0 {
+                fail map_errno(src_fd)
+            }
+            let src_id = linux.fstat_identity(src_fd)
+            if src_id.rc < 0 {
+                let _ = linux.close(src_fd)
+                fail map_errno(src_id.rc)
+            }
+            let src_type = src_id.mode & POSIX_S_IFMT
+            if src_type == POSIX_S_IFDIR {
+                let _ = linux.close(src_fd)
+                fail FsError.IsADirectory
+            }
+            if src_type != POSIX_S_IFREG {
+                let _ = linux.close(src_fd)
+                fail FsError.InvalidInput
+            }
+            let (dst_stat_rc, dst_dev, dst_ino) = linux.stat_dev_ino(dst, true)
+            if (dst_stat_rc == 0) and (dst_dev == src_id.dev) and (dst_ino == src_id.ino) {
+                let _ = linux.close(src_fd)
+                return if src_id.size < 0i64 { 0u64 } else { u64.trunc(src_id.size) }
+            }
+            let perm = src_id.mode & 0x1FFu32
+            let dst_flags = linux.O_WRONLY | linux.O_CREAT | linux.O_CLOEXEC
+            let dst_fd = linux.openat(linux.AT_FDCWD, dst, dst_flags, perm)
+            if dst_fd < 0 {
+                let _ = linux.close(src_fd)
+                fail map_errno(dst_fd)
+            }
+            let dst_id = linux.fstat_identity(dst_fd)
+            if dst_id.rc < 0 {
+                let _ = linux.close(dst_fd)
+                let _ = linux.close(src_fd)
+                fail map_errno(dst_id.rc)
+            }
+            if (dst_id.dev == src_id.dev) and (dst_id.ino == src_id.ino) {
+                let _ = linux.close(dst_fd)
+                let _ = linux.close(src_fd)
+                return if src_id.size < 0i64 { 0u64 } else { u64.trunc(src_id.size) }
+            }
+            let chmod_rc = linux.fchmod(dst_fd, perm)
+            if chmod_rc < 0 {
+                let _ = linux.close(dst_fd)
+                let _ = linux.close(src_fd)
+                fail map_errno(chmod_rc)
+            }
+            if (dst_id.mode & POSIX_S_IFMT) == POSIX_S_IFREG {
+                let trunc_rc = linux.ftruncate(dst_fd, 0i64)
+                if trunc_rc < 0 {
+                    let _ = linux.close(dst_fd)
+                    let _ = linux.close(src_fd)
+                    fail map_errno(trunc_rc)
+                }
+            }
+            copy_stream_loop(src_fd, 0usize, dst_fd, 0usize)?
+        }
+        .FreeBSD => {
+            let src_fd = freebsd.openat(freebsd.AT_FDCWD, src, freebsd.O_RDONLY | freebsd.O_CLOEXEC, 0u32)
+            if src_fd < 0 {
+                fail map_errno(src_fd)
+            }
+            let (src_rc, src_id) = freebsd.fstat_info(src_fd)
+            if src_rc < 0 {
+                let _ = freebsd.close(src_fd)
+                fail map_errno(src_rc)
+            }
+            let src_type = src_id.mode & POSIX_S_IFMT
+            if src_type == POSIX_S_IFDIR {
+                let _ = freebsd.close(src_fd)
+                fail FsError.IsADirectory
+            }
+            if src_type != POSIX_S_IFREG {
+                let _ = freebsd.close(src_fd)
+                fail FsError.InvalidInput
+            }
+            let (dst_stat_rc, dst_dev, dst_ino) = freebsd.stat_dev_ino(dst, true)
+            if (dst_stat_rc == 0) and (dst_dev == src_id.dev) and (dst_ino == src_id.ino) {
+                let _ = freebsd.close(src_fd)
+                return if src_id.size < 0i64 { 0u64 } else { u64.trunc(src_id.size) }
+            }
+            let perm = src_id.mode & 0x1FFu32
+            let dst_flags = freebsd.O_WRONLY | freebsd.O_CREAT | freebsd.O_CLOEXEC
+            let dst_fd = freebsd.openat(freebsd.AT_FDCWD, dst, dst_flags, perm)
+            if dst_fd < 0 {
+                let _ = freebsd.close(src_fd)
+                fail map_errno(dst_fd)
+            }
+            let (dst_rc, dst_id) = freebsd.fstat_info(dst_fd)
+            if dst_rc < 0 {
+                let _ = freebsd.close(dst_fd)
+                let _ = freebsd.close(src_fd)
+                fail map_errno(dst_rc)
+            }
+            if (dst_id.dev == src_id.dev) and (dst_id.ino == src_id.ino) {
+                let _ = freebsd.close(dst_fd)
+                let _ = freebsd.close(src_fd)
+                return if src_id.size < 0i64 { 0u64 } else { u64.trunc(src_id.size) }
+            }
+            let chmod_rc = freebsd.fchmod(dst_fd, perm)
+            if chmod_rc < 0 {
+                let _ = freebsd.close(dst_fd)
+                let _ = freebsd.close(src_fd)
+                fail map_errno(chmod_rc)
+            }
+            if (dst_id.mode & POSIX_S_IFMT) == POSIX_S_IFREG {
+                let trunc_rc = freebsd.ftruncate(dst_fd, 0i64)
+                if trunc_rc < 0 {
+                    let _ = freebsd.close(dst_fd)
+                    let _ = freebsd.close(src_fd)
+                    fail map_errno(trunc_rc)
+                }
+            }
+            copy_stream_loop(src_fd, 0usize, dst_fd, 0usize)?
+        }
+        .MacOS => {
+            let src_fd = macos.open(src, macos.O_RDONLY | macos.O_CLOEXEC, 0u32)
+            if src_fd < 0 {
+                fail map_errno(src_fd)
+            }
+            let (src_rc, src_id) = macos.fstat_info(src_fd)
+            if src_rc < 0 {
+                let _ = macos.close(src_fd)
+                fail map_errno(src_rc)
+            }
+            let src_type = src_id.mode & POSIX_S_IFMT
+            if src_type == POSIX_S_IFDIR {
+                let _ = macos.close(src_fd)
+                fail FsError.IsADirectory
+            }
+            if src_type != POSIX_S_IFREG {
+                let _ = macos.close(src_fd)
+                fail FsError.InvalidInput
+            }
+            let (dst_stat_rc, dst_dev, dst_ino) = macos.stat_dev_ino(dst, true)
+            if (dst_stat_rc == 0) and (dst_dev == src_id.dev) and (dst_ino == src_id.ino) {
+                let _ = macos.close(src_fd)
+                return if src_id.size < 0i64 { 0u64 } else { u64.trunc(src_id.size) }
+            }
+            let perm = src_id.mode & 0x1FFu32
+            let dst_flags = macos.O_WRONLY | macos.O_CREAT | macos.O_CLOEXEC
+            let dst_fd = macos.open(dst, dst_flags, perm)
+            if dst_fd < 0 {
+                let _ = macos.close(src_fd)
+                fail map_errno(dst_fd)
+            }
+            let (dst_rc, dst_id) = macos.fstat_info(dst_fd)
+            if dst_rc < 0 {
+                let _ = macos.close(dst_fd)
+                let _ = macos.close(src_fd)
+                fail map_errno(dst_rc)
+            }
+            if (dst_id.dev == src_id.dev) and (dst_id.ino == src_id.ino) {
+                let _ = macos.close(dst_fd)
+                let _ = macos.close(src_fd)
+                return if src_id.size < 0i64 { 0u64 } else { u64.trunc(src_id.size) }
+            }
+            let chmod_rc = macos.fchmod(dst_fd, perm)
+            if chmod_rc < 0 {
+                let _ = macos.close(dst_fd)
+                let _ = macos.close(src_fd)
+                fail map_errno(chmod_rc)
+            }
+            if (dst_id.mode & POSIX_S_IFMT) == POSIX_S_IFREG {
+                let trunc_rc = macos.ftruncate(dst_fd, 0i64)
+                if trunc_rc < 0 {
+                    let _ = macos.close(dst_fd)
+                    let _ = macos.close(src_fd)
+                    fail map_errno(trunc_rc)
+                }
+            }
+            copy_stream_loop(src_fd, 0usize, dst_fd, 0usize)?
+        }
+        .Windows => {
+            let share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+            let (src_orc, src_h) = windows.create_file_stack(
+                src,
+                windows.GENERIC_READ,
+                share,
+                windows.OPEN_EXISTING,
+                windows.FILE_FLAG_BACKUP_SEMANTICS,
+            )
+            if src_orc != windows.ERROR_SUCCESS {
+                if src_orc == windows.ERROR_ACCESS_DENIED {
+                    let (arc, attrs, _, _) = windows.get_file_attributes_ex(src)
+                    if (arc == windows.ERROR_SUCCESS) and ((attrs & windows.FILE_ATTRIBUTE_DIRECTORY) != 0u32) {
+                        fail FsError.IsADirectory
+                    }
+                }
+                fail map_errno(i32.trunc(src_orc))
+            }
+            let (src_irc, src_info) = windows.get_file_info_by_handle(src_h)
+            if src_irc != windows.ERROR_SUCCESS {
+                let _ = windows.close_handle(src_h)
+                fail map_errno(i32.trunc(src_irc))
+            }
+            if (src_info.attrs & windows.FILE_ATTRIBUTE_DIRECTORY) != 0u32 {
+                let _ = windows.close_handle(src_h)
+                fail FsError.IsADirectory
+            }
+            let (dst_orc, dst_h) = windows.create_file_stack(
+                dst,
+                windows.GENERIC_WRITE,
+                share,
+                windows.OPEN_ALWAYS,
+                windows.FILE_ATTRIBUTE_NORMAL,
+            )
+            if dst_orc != windows.ERROR_SUCCESS {
+                let _ = windows.close_handle(src_h)
+                fail map_errno(i32.trunc(dst_orc))
+            }
+            let (dst_irc, dst_info) = windows.get_file_info_by_handle(dst_h)
+            if dst_irc != windows.ERROR_SUCCESS {
+                let _ = windows.close_handle(dst_h)
+                let _ = windows.close_handle(src_h)
+                fail map_errno(i32.trunc(dst_irc))
+            }
+            let has_file_id = (src_info.volume_serial != 0u32) or (src_info.file_index != 0u64)
+            if has_file_id and (dst_info.volume_serial == src_info.volume_serial) and (dst_info.file_index == src_info.file_index) {
+                let _ = windows.close_handle(dst_h)
+                let _ = windows.close_handle(src_h)
+                return src_info.size
+            }
+            let (seek_rc, _) = windows.set_file_pointer_ex(dst_h, 0i64, windows.FILE_BEGIN)
+            if seek_rc != windows.ERROR_SUCCESS {
+                let _ = windows.close_handle(dst_h)
+                let _ = windows.close_handle(src_h)
+                fail map_errno(i32.trunc(seek_rc))
+            }
+            let eof_rc = windows.set_end_of_file(dst_h)
+            if eof_rc != windows.ERROR_SUCCESS {
+                let _ = windows.close_handle(dst_h)
+                let _ = windows.close_handle(src_h)
+                fail map_errno(i32.trunc(eof_rc))
+            }
+            copy_stream_loop(0, src_h, 0, dst_h)?
+        }
+        .Wasi => fail FsError.Other(1),
+    }
+}
+
+@target(os = .Windows)
+fn win_is_symlink_target_dir(target_path: Str, link_path: Str) -> bool {
+    if path.is_absolute(target_path) or path.has_windows_drive(target_path) {
+        return is_dir(target_path)
+    }
+    match path.parent(link_path) {
+        .None => is_dir(target_path),
+        .Some(parent_dir) => {
+            let plen = Slice.len(parent_dir)
+            let tlen = Slice.len(target_path)
+            if plen == 0usize {
+                return is_dir(target_path)
+            }
+            let need_sep = !is_path_sep(parent_dir[plen - 1usize])
+            let sep_len: usize = if need_sep { 1usize } else { 0usize }
+            let total = plen + sep_len + tlen
+            if total > 4096usize {
+                return is_dir(target_path)
+            }
+            var buf = SymTargetBuf.{ ..zeroed }
+            for i in 0usize..plen {
+                buf.bytes[i] = parent_dir[i]
+            }
+            if need_sep {
+                buf.bytes[plen] = '\\'
+            }
+            for j in 0usize..tlen {
+                buf.bytes[plen + sep_len + j] = target_path[j]
+            }
+            is_dir(Slice.sub(Slice.as_view(buf.bytes), 0usize, total))
+        }
+    }
+}
+
+// Creates a symbolic link at link_path pointing to target_path.
+pub fn symlink(target_path: Str, link_path: Str) fails FsError {
+    match target.os {
+        .Linux => {
+            let rc = linux.symlinkat(target_path, linux.AT_FDCWD, link_path)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+        .FreeBSD => {
+            let rc = freebsd.symlinkat(target_path, freebsd.AT_FDCWD, link_path)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+        .MacOS => {
+            let rc = macos.symlink(target_path, link_path)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+        .Windows => {
+            let target_is_dir = win_is_symlink_target_dir(target_path, link_path)
+            let rc = windows.create_symbolic_link(link_path, target_path, target_is_dir)
+            if rc != windows.ERROR_SUCCESS {
+                fail map_errno(i32.trunc(rc))
+            }
+        }
+        .Wasi => fail FsError.Other(1),
     }
 }
 
 // Creates a hard link at dst referencing existing entry src.
 pub fn hard_link(src: Str, dst: Str) fails FsError {
-    let rc = linux.linkat(linux.AT_FDCWD, src, linux.AT_FDCWD, dst, 0)
-    if rc < 0 {
-        fail map_errno(rc)
+    match target.os {
+        .Linux => {
+            let rc = linux.linkat(linux.AT_FDCWD, src, linux.AT_FDCWD, dst, 0)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+        .FreeBSD => {
+            let rc = freebsd.linkat(freebsd.AT_FDCWD, src, freebsd.AT_FDCWD, dst, 0)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+        .MacOS => {
+            let rc = macos.link(src, dst)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+        .Windows => {
+            let rc = windows.create_hard_link(dst, src)
+            if rc != windows.ERROR_SUCCESS {
+                fail map_errno(i32.trunc(rc))
+            }
+        }
+        .Wasi => fail FsError.Other(1),
     }
 }
 
 // Reads the target path of symbolic link p with a growing buffer to prevent truncation.
 pub fn read_link(p: Str) -> String needs Alloc fails FsError {
+    if target.os == .Windows {
+        fail FsError.Other(i32.trunc(windows.ERROR_NOT_SUPPORTED))
+    }
+    if target.os == .Wasi {
+        fail FsError.Other(1)
+    }
     var capacity: usize = INIT_LINK_CAP
     loop {
         var buf = Vec.[u8].new()
         Vec.resize(inout buf, capacity, 0u8)
         var s = Vec.as_mut_slice(inout buf)
-        let nr = linux.readlinkat(linux.AT_FDCWD, p, inout s)
+        let nr = match target.os {
+            .Linux => linux.readlinkat(linux.AT_FDCWD, p, inout s),
+            .FreeBSD => freebsd.readlinkat(freebsd.AT_FDCWD, p, inout s),
+            .MacOS => macos.readlink(p, inout s),
+            .Windows => -1i64,
+            .Wasi => -1i64,
+        }
         if nr < 0i64 {
             fail map_errno(i32.trunc(nr))
         }
@@ -866,15 +2129,48 @@ pub fn read_link(p: Str) -> String needs Alloc fails FsError {
     }
 }
 
-// Sets the POSIX permission bits on p via fchmodat.
+// Sets permission bits on p (POSIX chmod on POSIX targets, readonly attribute on Windows).
 pub fn set_permissions(p: Str, mode: u32) fails FsError {
-    let rc = linux.fchmodat(linux.AT_FDCWD, p, mode)
-    if rc < 0 {
-        fail map_errno(rc)
+    match target.os {
+        .Linux => {
+            let rc = linux.fchmodat(linux.AT_FDCWD, p, mode)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+        .FreeBSD => {
+            let rc = freebsd.fchmodat(freebsd.AT_FDCWD, p, mode)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+        .MacOS => {
+            let rc = macos.chmod(p, mode)
+            if rc < 0 {
+                fail map_errno(rc)
+            }
+        }
+        .Windows => {
+            let (rc, attrs, _, _) = windows.get_file_attributes_ex(p)
+            if rc != windows.ERROR_SUCCESS {
+                fail map_errno(i32.trunc(rc))
+            }
+            let readonly_wanted = (mode & 0x92u32) == 0u32
+            let next_attrs = if readonly_wanted {
+                attrs | windows.FILE_ATTRIBUTE_READONLY
+            } else {
+                attrs & ~windows.FILE_ATTRIBUTE_READONLY
+            }
+            let src = windows.set_file_attributes(p, next_attrs)
+            if src != windows.ERROR_SUCCESS {
+                fail map_errno(i32.trunc(src))
+            }
+        }
+        .Wasi => fail FsError.Other(1),
     }
 }
 
-// Sets the POSIX permission bits on p via fchmodat.
+// Sets permission bits on p.
 pub fn chmod(p: Str, mode: u32) fails FsError {
     set_permissions(p, mode)?
 }
@@ -927,28 +2223,34 @@ fn validate_fs_path(p: Str) fails FsError {
 }
 
 fn get_cwd_internal() -> String needs Alloc fails FsError {
-    var capacity: usize = MAX_PATH_BYTES
-    loop {
-        var buf = Vec.[u8].new()
-        Vec.resize(inout buf, capacity, 0u8)
-        var s = Vec.as_mut_slice(inout buf)
-        let n = linux.getcwd(inout s)
-        if n >= 0i64 {
-            let got = usize.trunc(n)
-            return String.from_str(Slice.sub(Vec.as_slice(buf), 0usize, got))
-        }
-        let code = i32.trunc(-n)
-        if (code == linux.ERANGE) and (capacity < MAX_LINK_CAP) {
-            capacity = capacity * 2usize
-            continue
-        }
-        fail map_errno(-code)
-    }
+    env.cwd() catch |code| fail map_errno(code)
 }
 
 // Resolves p to a canonical absolute path by expanding symbolic links and verifying existence.
 pub fn canonicalize(p: Str) -> String needs Alloc fails FsError {
     validate_fs_path(p)?
+    if target.os == .Windows {
+        let share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+        let (orc, h) = windows.create_file_stack(
+            p,
+            0u32,
+            share,
+            windows.OPEN_EXISTING,
+            windows.FILE_FLAG_BACKUP_SEMANTICS,
+        )
+        if orc != windows.ERROR_SUCCESS {
+            fail map_errno(i32.trunc(orc))
+        }
+        let full = windows.get_final_path_name_by_handle(h) catch |e| {
+            let _ = windows.close_handle(h)
+            fail map_errno(i32.trunc(e))
+        }
+        let _ = windows.close_handle(h)
+        return move full
+    }
+    if target.os == .Wasi {
+        fail FsError.Other(1)
+    }
     let p_len = Slice.len(p)
     var require_dir = (p_len > 1usize) and (p[p_len - 1usize] == '/')
     var work = if path.is_absolute(p) {
@@ -1071,10 +2373,10 @@ pub fn canonicalize(p: Str) -> String needs Alloc fails FsError {
 fn push_sorted_dir_children(
     dir_path: Str,
     depth: usize,
-    extra_flags: i32,
+    nofollow: bool,
     inout stack: Vec[WalkEntry],
 ) needs Alloc fails FsError {
-    var names = read_dir_with_flags(dir_path, extra_flags)?
+    var names = read_dir_with_nofollow(dir_path, nofollow)?
     algo.sort_vec.[String](inout names)
     var i = Vec.len(names)
     loop {
@@ -1138,7 +2440,7 @@ pub fn walk_dir_each(
         .None => {},
     }
     var stack = Vec.[WalkEntry].new()
-    push_sorted_dir_children(root_clean, 1usize, 0, inout stack)?
+    push_sorted_dir_children(root_clean, 1usize, false, inout stack)?
     loop {
         match Vec.pop(inout stack) {
             .None => {
@@ -1157,7 +2459,7 @@ pub fn walk_dir_each(
                     let _ = (push_sorted_dir_children(
                         String.as_str(entry.path),
                         entry.depth + 1usize,
-                        linux.O_NOFOLLOW,
+                        true,
                         inout stack,
                         ) catch |e| {
                             match e {
@@ -1204,10 +2506,7 @@ pub fn walk_dir_with_max_depth(root: Str, max_depth: usize, inout entries: Vec[W
 }
 
 fn make_test_root() -> String needs Alloc {
-    let base = match linux.read_env("TMPDIR") {
-        .Some(v) => if String.len(v) > 0usize { move v } else { String.from_str("/tmp") },
-        .None => String.from_str("/tmp"),
-    }
+    let base = env.temp_dir()
     var seed = RandSeedBuf.{ ..zeroed }
     var sm = Slice.as_mut(inout seed.bytes)
     let ok = entropy.fill(inout sm)
@@ -1216,9 +2515,9 @@ fn make_test_root() -> String needs Alloc {
         r = (r << 8u64) | u64.from(seed.bytes[i])
     }
     if !ok {
-        r = r ^ bitcast.[u64](linux.clock_monotonic_ns())
+        r = r ^ bitcast.[u64](os.clock_monotonic_ns())
     }
-    let leaf = String.fmt("stria_fs_ops_{}_{}", i64.from(linux.getpid()), r)
+    let leaf = String.fmt("stria_fs_ops_{}_{}", i64.from(os.getpid()), r)
     path.join(String.as_str(base), String.as_str(leaf))
 }
 
@@ -1348,7 +2647,9 @@ test "fs ops rejects empty mkdir_all and unlinks trailing-slash symlink safely" 
     assert(dir_read_rejected)
 
     let link_path = path.join(root_s, "dir_link")
-    assert(linux.symlinkat(String.as_str(target_dir), linux.AT_FDCWD, String.as_str(link_path)) == 0)
+    let _ = (symlink(String.as_str(target_dir), String.as_str(link_path)) catch |_| {
+        assert(false)
+    })
     let link_slash = String.fmt("{}/", String.as_str(link_path))
     let _ = (remove_dir_all(String.as_str(link_slash)) catch |_| {
         assert(false)
@@ -1424,51 +2725,53 @@ test "fs ops guards remove_dir_all roots and enforces read_file_bounded limit" {
     })
     assert(too_large)
 
-    // Exercise the streaming read-loop cap where fstat reports size 0.
-    var dev_zero_too_large = false
-    let _ = (read_file_bounded("/dev/zero", 64usize) catch |e| {
-        match e {
-            .FileTooLarge => {
-                dev_zero_too_large = true
-                Vec.[u8].new()
+    // Exercise the streaming read-loop cap where fstat reports size 0 on Linux virtual filesystems.
+    if target.os == .Linux {
+        var dev_zero_too_large = false
+        let _ = (read_file_bounded("/dev/zero", 64usize) catch |e| {
+            match e {
+                .FileTooLarge => {
+                    dev_zero_too_large = true
+                    Vec.[u8].new()
+                }
+                _ => {
+                    assert(false)
+                    Vec.[u8].new()
+                }
             }
-            _ => {
-                assert(false)
-                Vec.[u8].new()
-            }
-        }
-    })
-    assert(dev_zero_too_large)
+        })
+        assert(dev_zero_too_large)
 
-    var proc_one_too_large = false
-    let _ = (read_file_bounded("/proc/self/cmdline", 1usize) catch |e| {
-        match e {
-            .FileTooLarge => {
-                proc_one_too_large = true
-                Vec.[u8].new()
+        var proc_one_too_large = false
+        let _ = (read_file_bounded("/proc/self/cmdline", 1usize) catch |e| {
+            match e {
+                .FileTooLarge => {
+                    proc_one_too_large = true
+                    Vec.[u8].new()
+                }
+                _ => {
+                    assert(false)
+                    Vec.[u8].new()
+                }
             }
-            _ => {
-                assert(false)
-                Vec.[u8].new()
-            }
-        }
-    })
-    assert(proc_one_too_large)
+        })
+        assert(proc_one_too_large)
 
-    var proc_zero_too_large = false
-    let _ = (read_file_bounded("/proc/self/cmdline", 0usize) catch |e| {
-        match e {
-            .FileTooLarge => {
-                proc_zero_too_large = true
-                Vec.[u8].new()
+        var proc_zero_too_large = false
+        let _ = (read_file_bounded("/proc/self/cmdline", 0usize) catch |e| {
+            match e {
+                .FileTooLarge => {
+                    proc_zero_too_large = true
+                    Vec.[u8].new()
+                }
+                _ => {
+                    assert(false)
+                    Vec.[u8].new()
+                }
             }
-            _ => {
-                assert(false)
-                Vec.[u8].new()
-            }
-        }
-    })
-    assert(proc_zero_too_large)
+        })
+        assert(proc_zero_too_large)
+    }
 
     let _ = (remove_dir_all(root_s) catch |_| {
         assert(false)

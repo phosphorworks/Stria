@@ -3,11 +3,13 @@
 
 module std/testing/temp_dir
 
-// Targets Linux x86-64 via std/os/linux.
+// Portable isolated temporary directory helper dispatching across Linux, FreeBSD, macOS, Windows, and WASI.
 
+import std/env/vars as env
 import std/fs/ops as ops
 import std/fs/path as fs_path
-import std/os/linux as linux
+import std/os as os
+import std/rand/entropy as entropy
 import std/testing/layers as layers
 
 pub struct TempDir {
@@ -21,27 +23,43 @@ struct RandBytes8 {
 
 const TEMP_DIR_MODE: u32 = 448u32
 const MAX_ATTEMPTS: usize = 32usize
+const ERR_ENOENT: i32 = 2
+const ERR_EACCES: i32 = 13
+const ERR_EEXIST: i32 = 17
+const ERR_ENOTDIR: i32 = 20
+const ERR_EISDIR: i32 = 21
+const ERR_EINVAL: i32 = 22
+const ERR_EFBIG: i32 = 27
+const ERR_ENAMETOOLONG: i32 = 36
+const ERR_ENOTEMPTY: i32 = 39
+const ERR_ELOOP: i32 = 40
+
+fn fs_error_to_code(e: ops.FsError) -> i32 {
+    match e {
+        .NotFound => ERR_ENOENT,
+        .PermissionDenied => ERR_EACCES,
+        .AlreadyExists => ERR_EEXIST,
+        .NotADirectory => ERR_ENOTDIR,
+        .IsADirectory => ERR_EISDIR,
+        .DirectoryNotEmpty => ERR_ENOTEMPTY,
+        .InvalidInput => ERR_EINVAL,
+        .NameTooLong => ERR_ENAMETOOLONG,
+        .FileTooLarge => ERR_EFBIG,
+        .Loop => ERR_ELOOP,
+        .Other(code) => if code > 0 { code } else { ERR_EINVAL },
+    }
+}
 
 fn random_u64() -> u64 {
     var rb = RandBytes8.{ ..zeroed }
-    var filled: usize = 0usize
-    loop {
-        if filled >= 8usize {
-            break
-        }
-        var s = Slice.sub(Slice.as_mut(inout rb.bytes), filled, 8usize)
-        let nr = linux.getrandom(inout s, 0u32)
-        if nr <= 0i64 {
-            break
-        }
-        filled = filled + usize.trunc(nr)
-    }
+    var s = Slice.as_mut(inout rb.bytes)
+    let ok = entropy.fill(inout s)
     var v: u64 = 0u64
     for i in 0usize..8usize {
         v = (v << 8u64) | u64.from(rb.bytes[i])
     }
-    if filled < 8usize {
-        v = v ^ bitcast.[u64](linux.clock_monotonic_ns())
+    if !ok {
+        v = v ^ bitcast.[u64](os.clock_monotonic_ns())
     }
     v
 }
@@ -53,7 +71,7 @@ fn is_valid_prefix(prefix: Str) -> bool {
     let n = Slice.len(prefix)
     for i in 0usize..n {
         let ch = prefix[i]
-        if (ch == '/') or (ch == 0u8) {
+        if (ch == '/') or (ch == 0u8) or ((target.os == .Windows) and (ch == '\\')) {
             return false
         }
     }
@@ -61,30 +79,32 @@ fn is_valid_prefix(prefix: Str) -> bool {
 }
 
 impl TempDir {
-    // Creates a unique temporary directory with the given prefix and mode 0700.
+    // Creates a unique temporary directory with the given prefix and mode 0700 on POSIX targets.
     pub fn new(prefix: Str) -> TempDir needs Alloc fails i32 {
         if !is_valid_prefix(prefix) {
-            fail linux.EINVAL
+            fail ERR_EINVAL
         }
-        let base = match linux.read_env("TMPDIR") {
-            .Some(v) => if String.len(v) > 0usize { move v } else { String.from_str("/tmp") },
-            .None => String.from_str("/tmp"),
-        }
+        let base = env.temp_dir()
         let clean_prefix = if Slice.len(prefix) > 0usize { prefix } else { "stria_tmp" }
-        let pid = i64.from(linux.getpid())
+        let pid = i64.from(os.getpid())
         for attempt in 0usize..MAX_ATTEMPTS {
             let salt = random_u64() ^ u64.from(attempt)
             let leaf = String.fmt("{}_{}_{}", clean_prefix, pid, salt)
             let candidate = fs_path.join(String.as_str(base), String.as_str(leaf))
-            let rc = linux.mkdirat(linux.AT_FDCWD, String.as_str(candidate), TEMP_DIR_MODE)
-            if rc == 0 {
+            var existed = false
+            let _ = (ops.mkdir_with_mode(String.as_str(candidate), TEMP_DIR_MODE) catch |e| {
+                match e {
+                    .AlreadyExists => {
+                        existed = true
+                    }
+                    _ => fail fs_error_to_code(e),
+                }
+            })
+            if !existed {
                 return TempDir.{ dir_path: move candidate }
             }
-            if rc != -linux.EEXIST {
-                fail -rc
-            }
         }
-        fail linux.EEXIST
+        fail ERR_EEXIST
     }
 
     // Returns the directory path as a borrowed Str.
@@ -126,7 +146,7 @@ test "temp_dir creates isolated directory and cleans up recursively" {
 
     var bad_slash = false
     let _ = (TempDir.new("bad/prefix") catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == ERR_EINVAL)
         bad_slash = true
         TempDir.{ dir_path: String.new() }
     })
@@ -134,7 +154,7 @@ test "temp_dir creates isolated directory and cleans up recursively" {
 
     var bad_dotdot = false
     let _ = (TempDir.new("..") catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == ERR_EINVAL)
         bad_dotdot = true
         TempDir.{ dir_path: String.new() }
     })
@@ -142,7 +162,7 @@ test "temp_dir creates isolated directory and cleans up recursively" {
 
     var bad_dot = false
     let _ = (TempDir.new(".") catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == ERR_EINVAL)
         bad_dot = true
         TempDir.{ dir_path: String.new() }
     })

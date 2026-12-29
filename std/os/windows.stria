@@ -3,9 +3,9 @@
 
 module std/os/windows
 
-// Win64 (x86_64 and aarch64) bindings over kernel32.dll, ws2_32.dll, and bcrypt.dll.
+// Win64 (x86_64 and aarch64) bindings over kernel32.dll, ws2_32.dll, bcrypt.dll, and synchronization.dll.
 // Windows has no stable raw syscall ABI, so wrappers call Win32/Winsock2/BCrypt APIs via @extern("C").
-// Target builds linking Windows binaries must link kernel32, ws2_32, and bcrypt via toolchain or stria.toml.
+// Target builds linking Windows binaries must link kernel32, ws2_32, bcrypt, and synchronization via toolchain or stria.toml.
 
 import std/unicode/case as ucase
 import std/utf16 as utf16
@@ -28,7 +28,10 @@ pub const ERROR_ACCESS_DENIED: u32 = 5u32
 pub const ERROR_INVALID_HANDLE: u32 = 6u32
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
 pub const ERROR_OUTOFMEMORY: u32 = 14u32
+pub const ERROR_NO_MORE_FILES: u32 = 18u32
 pub const ERROR_SHARING_VIOLATION: u32 = 32u32
+pub const ERROR_HANDLE_EOF: u32 = 38u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
 pub const ERROR_FILE_EXISTS: u32 = 80u32
 pub const ERROR_INVALID_PARAMETER: u32 = 87u32
 pub const ERROR_BROKEN_PIPE: u32 = 109u32
@@ -36,11 +39,16 @@ pub const ERROR_DISK_FULL: u32 = 112u32
 pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
 pub const ERROR_DIR_NOT_EMPTY: u32 = 145u32
 pub const ERROR_ALREADY_EXISTS: u32 = 183u32
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206u32
 pub const ERROR_MORE_DATA: u32 = 234u32
 pub const ERROR_INVALID_ADDRESS: u32 = 487u32
 pub const WAIT_TIMEOUT: u32 = 258u32
+pub const ERROR_DIRECTORY: u32 = 267u32
 pub const ERROR_OPERATION_ABORTED: u32 = 995u32
 pub const ERROR_IO_PENDING: u32 = 997u32
+pub const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314u32
+pub const ERROR_TIMEOUT: u32 = 1460u32
+pub const ERROR_CANT_RESOLVE_FILENAME: u32 = 1921u32
 
 // Winsock2 error codes (<winerror.h>).
 pub const WSAEINTR: i32 = 10004
@@ -67,6 +75,7 @@ pub const GENERIC_READ: u32 = 0x8000_0000u32
 pub const GENERIC_WRITE: u32 = 0x4000_0000u32
 pub const GENERIC_EXECUTE: u32 = 0x2000_0000u32
 pub const GENERIC_ALL: u32 = 0x1000_0000u32
+pub const FILE_APPEND_DATA: u32 = 0x0000_0004u32
 pub const FILE_SHARE_NONE: u32 = 0x0000_0000u32
 pub const FILE_SHARE_READ: u32 = 0x0000_0001u32
 pub const FILE_SHARE_WRITE: u32 = 0x0000_0002u32
@@ -79,8 +88,17 @@ pub const TRUNCATE_EXISTING: u32 = 5u32
 pub const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001u32
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010u32
 pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080u32
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400u32
 pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000u32
 pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000u32
+pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000u32
+pub const FILE_BEGIN: u32 = 0u32
+pub const FILE_CURRENT: u32 = 1u32
+pub const FILE_END: u32 = 2u32
+pub const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001u32
+pub const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008u32
+pub const SYMBOLIC_LINK_FLAG_DIRECTORY: u32 = 0x0000_0001u32
+pub const SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: u32 = 0x0000_0002u32
 
 // Virtual memory allocation and page protection flags (<memoryapi.h>, <winnt.h>).
 pub const MEM_COMMIT: u32 = 0x0000_1000u32
@@ -356,6 +374,47 @@ struct WidePathBuf {
     bytes: [u8; 8192],
 }
 
+// Decoded Win32 file metadata from GetFileInformationByHandle or GetFileAttributesExW.
+@flat
+pub struct WinFileInfo {
+    attrs: u32,
+    size: u64,
+    mtime_ns: i64,
+    volume_serial: u32,
+    file_index: u64,
+}
+
+// Win32 BY_HANDLE_FILE_INFORMATION (52 bytes, 4-byte aligned).
+@flat @align(4)
+struct ByHandleFileInfoBytes {
+    bytes: [u8; 52],
+}
+
+// Win32 WIN32_FILE_ATTRIBUTE_DATA (36 bytes, 4-byte aligned).
+@flat @align(4)
+struct FileAttrDataBytes {
+    bytes: [u8; 36],
+}
+
+// Win32 WIN32_FIND_DATAW (592 bytes, 4-byte aligned).
+@flat @align(4)
+struct FindDataWBytes {
+    bytes: [u8; 592],
+}
+
+// Win64 OVERLAPPED (32 bytes, 8-byte aligned).
+@flat @align(8)
+struct OverlappedBytes {
+    bytes: [u8; 32],
+}
+
+@flat @align(4)
+struct U32CompareBuf {
+    bytes: [u8; 4],
+}
+
+const WIN_I64_MAX: i64 = 9223372036854775807i64
+
 // Raw Win32 kernel32.dll declarations.
 @extern("C", symbol = "GetLastError")
 fn win_get_last_error() -> u32 needs Ffi
@@ -558,6 +617,78 @@ fn win_get_system_info(sys_info: CPtr[mut ()]) needs Ffi
 @extern("C", symbol = "GetCommandLineW")
 fn win_get_command_line_w() -> CPtr[()] needs Ffi
 
+@extern("C", symbol = "SetFilePointerEx")
+fn win_set_file_pointer_ex(file: HANDLE, distance: i64, inout new_pos: i64, move_method: u32) -> i32 needs Ffi
+
+@extern("C", symbol = "SetEndOfFile")
+fn win_set_end_of_file(file: HANDLE) -> i32 needs Ffi
+
+@extern("C", symbol = "FlushFileBuffers")
+fn win_flush_file_buffers(file: HANDLE) -> i32 needs Ffi
+
+@extern("C", symbol = "GetFileInformationByHandle")
+fn win_get_file_information_by_handle(file: HANDLE, info: CPtr[mut ()]) -> i32 needs Ffi
+
+@extern("C", symbol = "GetFileAttributesExW")
+fn win_get_file_attributes_ex_w(path: CPtr[()], info_level: i32, info: CPtr[mut ()]) -> i32 needs Ffi
+
+@extern("C", symbol = "SetFileAttributesW")
+fn win_set_file_attributes_w(path: CPtr[()], attrs: u32) -> i32 needs Ffi
+
+@extern("C", symbol = "CreateDirectoryW")
+fn win_create_directory_w(path: CPtr[()], security_attributes: CPtr[mut ()]) -> i32 needs Ffi
+
+@extern("C", symbol = "DeleteFileW")
+fn win_delete_file_w(path: CPtr[()]) -> i32 needs Ffi
+
+@extern("C", symbol = "RemoveDirectoryW")
+fn win_remove_directory_w(path: CPtr[()]) -> i32 needs Ffi
+
+@extern("C", symbol = "MoveFileExW")
+fn win_move_file_ex_w(existing_path: CPtr[()], new_path: CPtr[()], flags: u32) -> i32 needs Ffi
+
+@extern("C", symbol = "CreateHardLinkW")
+fn win_create_hard_link_w(new_link_path: CPtr[()], existing_path: CPtr[()], security_attributes: CPtr[mut ()]) -> i32 needs Ffi
+
+@extern("C", symbol = "CreateSymbolicLinkW")
+fn win_create_symbolic_link_w(symlink_path: CPtr[()], target_path: CPtr[()], flags: u32) -> u8 needs Ffi
+
+@extern("C", symbol = "FindFirstFileW")
+fn win_find_first_file_w(pattern: CPtr[()], find_data: CPtr[mut ()]) -> HANDLE needs Ffi
+
+@extern("C", symbol = "FindNextFileW")
+fn win_find_next_file_w(find_handle: HANDLE, find_data: CPtr[mut ()]) -> i32 needs Ffi
+
+@extern("C", symbol = "FindClose")
+fn win_find_close(find_handle: HANDLE) -> i32 needs Ffi
+
+@extern("C", symbol = "GetFullPathNameW")
+fn win_get_full_path_name_w(path: CPtr[()], buf_len: u32, buf: CPtr[mut ()], file_part: CPtr[mut ()]) -> u32 needs Ffi
+
+@extern("C", symbol = "GetFinalPathNameByHandleW")
+fn win_get_final_path_name_by_handle_w(file: HANDLE, buf: CPtr[mut ()], buf_len: u32, flags: u32) -> u32 needs Ffi
+
+@extern("C", symbol = "GetCurrentThreadId")
+fn win_get_current_thread_id() -> u32 needs Ffi
+
+@extern("C", symbol = "SwitchToThread")
+fn win_switch_to_thread() -> i32 needs Ffi
+
+// Raw API-MS-Win-Core-Synch-l1-2-0.dll / synchronization.lib declarations.
+@extern("C", symbol = "WaitOnAddress")
+fn win_wait_on_address(
+    address: CPtr[mut ()],
+    compare_address: CPtr[()],
+    address_size: usize,
+    dw_milliseconds: u32,
+) -> i32 needs Ffi
+
+@extern("C", symbol = "WakeByAddressSingle")
+fn win_wake_by_address_single(address: CPtr[mut ()]) needs Ffi
+
+@extern("C", symbol = "WakeByAddressAll")
+fn win_wake_by_address_all(address: CPtr[mut ()]) needs Ffi
+
 // Raw bcrypt.dll declaration.
 @extern("C", symbol = "BCryptGenRandom")
 fn win_bcrypt_gen_random(algorithm: CPtr[mut ()], buffer: CPtr[mut ()], count: u32, flags: u32) -> i32 needs Ffi
@@ -725,8 +856,17 @@ pub fn win32_error_name(code: u32) -> Str {
     if code == ERROR_OUTOFMEMORY {
         return "ERROR_OUTOFMEMORY"
     }
+    if code == ERROR_NO_MORE_FILES {
+        return "ERROR_NO_MORE_FILES"
+    }
     if code == ERROR_SHARING_VIOLATION {
         return "ERROR_SHARING_VIOLATION"
+    }
+    if code == ERROR_HANDLE_EOF {
+        return "ERROR_HANDLE_EOF"
+    }
+    if code == ERROR_NOT_SUPPORTED {
+        return "ERROR_NOT_SUPPORTED"
     }
     if code == ERROR_FILE_EXISTS {
         return "ERROR_FILE_EXISTS"
@@ -749,17 +889,32 @@ pub fn win32_error_name(code: u32) -> Str {
     if code == ERROR_ALREADY_EXISTS {
         return "ERROR_ALREADY_EXISTS"
     }
+    if code == ERROR_FILENAME_EXCED_RANGE {
+        return "ERROR_FILENAME_EXCED_RANGE"
+    }
     if code == ERROR_MORE_DATA {
         return "ERROR_MORE_DATA"
     }
     if code == WAIT_TIMEOUT {
         return "WAIT_TIMEOUT"
     }
+    if code == ERROR_DIRECTORY {
+        return "ERROR_DIRECTORY"
+    }
     if code == ERROR_OPERATION_ABORTED {
         return "ERROR_OPERATION_ABORTED"
     }
     if code == ERROR_IO_PENDING {
         return "ERROR_IO_PENDING"
+    }
+    if code == ERROR_PRIVILEGE_NOT_HELD {
+        return "ERROR_PRIVILEGE_NOT_HELD"
+    }
+    if code == ERROR_TIMEOUT {
+        return "ERROR_TIMEOUT"
+    }
+    if code == ERROR_CANT_RESOLVE_FILENAME {
+        return "ERROR_CANT_RESOLVE_FILENAME"
     }
     "ERROR_UNKNOWN"
 }
@@ -1378,14 +1533,14 @@ fn encode_utf8_to_wide_le_stack(s: Str, inout dst: WidePathBuf) -> u32 {
         }
         if cp <= 0xFFFFu32 {
             if out_units >= max_units {
-                return ERROR_INSUFFICIENT_BUFFER
+                return ERROR_FILENAME_EXCED_RANGE
             }
             dst.bytes[out_units * 2usize] = u8.trunc(cp & 0xFFu32)
             dst.bytes[(out_units * 2usize) + 1usize] = u8.trunc((cp >> 8u32) & 0xFFu32)
             out_units = out_units + 1usize
         } else {
             if (out_units + 1usize) >= max_units {
-                return ERROR_INSUFFICIENT_BUFFER
+                return ERROR_FILENAME_EXCED_RANGE
             }
             let adj = cp - 0x10000u32
             let hi = 0xD800u32 + (adj >> 10u32)
@@ -1609,6 +1764,703 @@ pub fn get_current_process_id() -> u32 {
     trust("GetCurrentProcessId is always safe") {
         win_get_current_process_id()
     }
+}
+
+// Returns the calling thread identifier via GetCurrentThreadId.
+pub fn get_current_thread_id() -> u32 {
+    trust("GetCurrentThreadId is always safe") {
+        win_get_current_thread_id()
+    }
+}
+
+// Yields execution to another ready thread on the current processor via SwitchToThread or Sleep(0).
+pub fn yield_now() {
+    let switched = trust("SwitchToThread yields to another ready thread") {
+        win_switch_to_thread()
+    }
+    if switched == 0 {
+        sleep_ms(0u32)
+    }
+}
+
+fn filetime_bytes_to_unix_ns(buf: view [u8], off: usize) -> i64 {
+    let ticks_100ns = filetime_to_u64(FileTime.{
+        dw_low_date_time: read_le_u32(buf, off),
+        dw_high_date_time: read_le_u32(buf, off + 4usize),
+    })
+    let unix_epoch_100ns: u64 = 116_444_736_000_000_000u64
+    if ticks_100ns <= unix_epoch_100ns {
+        return 0i64
+    }
+    let since_unix_100ns = ticks_100ns - unix_epoch_100ns
+    let max_safe_100ns: u64 = 92_233_720_368_547_758u64
+    if since_unix_100ns >= max_safe_100ns {
+        return 0x7FFF_FFFF_FFFF_FFFFi64
+    }
+    bitcast.[i64](since_unix_100ns * 100u64)
+}
+
+// Opens or creates a file via CreateFileW using a stack UTF-16 buffer without heap allocation.
+pub fn create_file_stack(
+    path: Str,
+    desired_access: u32,
+    share_mode: u32,
+    creation_disposition: u32,
+    flags_and_attributes: u32,
+) -> (u32, HANDLE) {
+    if Slice.len(path) == 0usize {
+        return (ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE)
+    }
+    var wide = WidePathBuf.{ ..zeroed }
+    let enc = encode_utf8_to_wide_le_stack(path, inout wide)
+    if enc != ERROR_SUCCESS {
+        return (enc, INVALID_HANDLE_VALUE)
+    }
+    let ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(wide.bytes))))
+    let nul_sa = CPtr.null_mut.[()]()
+    let h = trust("wide holds a NUL-terminated UTF-16LE path for CreateFileW") {
+        win_create_file_w(ptr, desired_access, share_mode, nul_sa, creation_disposition, flags_and_attributes, 0usize)
+    }
+    if h == INVALID_HANDLE_VALUE {
+        return (get_last_error(), INVALID_HANDLE_VALUE)
+    }
+    (ERROR_SUCCESS, h)
+}
+
+// Repositions the file pointer of handle via SetFilePointerEx and returns (error, new_position).
+pub fn set_file_pointer_ex(handle: HANDLE, distance: i64, move_method: u32) -> (u32, i64) {
+    if !is_valid_handle(handle) {
+        return (ERROR_INVALID_HANDLE, 0i64)
+    }
+    var new_pos: i64 = 0i64
+    let ok = trust("SetFilePointerEx operates on a validated handle and local i64 output") {
+        win_set_file_pointer_ex(handle, distance, inout new_pos, move_method)
+    }
+    if ok == 0 {
+        return (get_last_error(), 0i64)
+    }
+    (ERROR_SUCCESS, new_pos)
+}
+
+// Truncates or extends handle at its current file pointer via SetEndOfFile.
+pub fn set_end_of_file(handle: HANDLE) -> u32 {
+    if !is_valid_handle(handle) {
+        return ERROR_INVALID_HANDLE
+    }
+    let ok = trust("SetEndOfFile operates on a validated handle") {
+        win_set_end_of_file(handle)
+    }
+    if ok == 0 {
+        return get_last_error()
+    }
+    ERROR_SUCCESS
+}
+
+// Flushes buffered data for handle to storage via FlushFileBuffers.
+pub fn flush_file_buffers(handle: HANDLE) -> u32 {
+    if !is_valid_handle(handle) {
+        return ERROR_INVALID_HANDLE
+    }
+    let ok = trust("FlushFileBuffers operates on a validated handle") {
+        win_flush_file_buffers(handle)
+    }
+    if ok == 0 {
+        return get_last_error()
+    }
+    ERROR_SUCCESS
+}
+
+// Queries metadata for an open handle via GetFileInformationByHandle.
+pub fn get_file_info_by_handle(handle: HANDLE) -> (u32, WinFileInfo) {
+    let empty = WinFileInfo.{ attrs: 0u32, size: 0u64, mtime_ns: 0i64, volume_serial: 0u32, file_index: 0u64 }
+    if !is_valid_handle(handle) {
+        return (ERROR_INVALID_HANDLE, empty)
+    }
+    var raw = ByHandleFileInfoBytes.{ ..zeroed }
+    let ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout raw.bytes))))
+    let ok = trust("raw is a 52-byte 4-byte aligned BY_HANDLE_FILE_INFORMATION buffer") {
+        win_get_file_information_by_handle(handle, ptr)
+    }
+    if ok == 0 {
+        return (get_last_error(), empty)
+    }
+    let v = Slice.as_view(raw.bytes)
+    let attrs = read_le_u32(v, 0usize)
+    let mtime_ns = filetime_bytes_to_unix_ns(v, 20usize)
+    let vol_serial = read_le_u32(v, 28usize)
+    let sz_hi = read_le_u32(v, 32usize)
+    let sz_lo = read_le_u32(v, 36usize)
+    let idx_hi = read_le_u32(v, 44usize)
+    let idx_lo = read_le_u32(v, 48usize)
+    let info = WinFileInfo.{
+        attrs: attrs,
+        size: (u64.from(sz_hi) << 32u64) | u64.from(sz_lo),
+        mtime_ns: mtime_ns,
+        volume_serial: vol_serial,
+        file_index: (u64.from(idx_hi) << 32u64) | u64.from(idx_lo),
+    }
+    (ERROR_SUCCESS, info)
+}
+
+// Queries Win32 file attributes, size, and mtime for path via GetFileAttributesExW without allocation.
+pub fn get_file_attributes_ex(path: Str) -> (u32, u32, u64, i64) {
+    if Slice.len(path) == 0usize {
+        return (ERROR_INVALID_PARAMETER, 0u32, 0u64, 0i64)
+    }
+    var wide = WidePathBuf.{ ..zeroed }
+    let enc = encode_utf8_to_wide_le_stack(path, inout wide)
+    if enc != ERROR_SUCCESS {
+        return (enc, 0u32, 0u64, 0i64)
+    }
+    var raw = FileAttrDataBytes.{ ..zeroed }
+    let p_ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(wide.bytes))))
+    let d_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout raw.bytes))))
+    let ok = trust("wide is NUL-terminated UTF-16LE and raw is a 36-byte WIN32_FILE_ATTRIBUTE_DATA buffer") {
+        win_get_file_attributes_ex_w(p_ptr, 0, d_ptr)
+    }
+    if ok == 0 {
+        return (get_last_error(), 0u32, 0u64, 0i64)
+    }
+    let v = Slice.as_view(raw.bytes)
+    let attrs = read_le_u32(v, 0usize)
+    let mtime_ns = filetime_bytes_to_unix_ns(v, 20usize)
+    let sz_hi = read_le_u32(v, 28usize)
+    let sz_lo = read_le_u32(v, 32usize)
+    let sz = (u64.from(sz_hi) << 32u64) | u64.from(sz_lo)
+    (ERROR_SUCCESS, attrs, sz, mtime_ns)
+}
+
+// Updates Win32 file attributes on path via SetFileAttributesW without allocation.
+pub fn set_file_attributes(path: Str, attrs: u32) -> u32 {
+    if Slice.len(path) == 0usize {
+        return ERROR_INVALID_PARAMETER
+    }
+    var wide = WidePathBuf.{ ..zeroed }
+    let enc = encode_utf8_to_wide_le_stack(path, inout wide)
+    if enc != ERROR_SUCCESS {
+        return enc
+    }
+    let ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(wide.bytes))))
+    let ok = trust("wide holds a NUL-terminated UTF-16LE path for SetFileAttributesW") {
+        win_set_file_attributes_w(ptr, attrs)
+    }
+    if ok == 0 {
+        return get_last_error()
+    }
+    ERROR_SUCCESS
+}
+
+// Creates a single directory at path via CreateDirectoryW without allocation.
+pub fn create_directory(path: Str) -> u32 {
+    if Slice.len(path) == 0usize {
+        return ERROR_INVALID_PARAMETER
+    }
+    var wide = WidePathBuf.{ ..zeroed }
+    let enc = encode_utf8_to_wide_le_stack(path, inout wide)
+    if enc != ERROR_SUCCESS {
+        return enc
+    }
+    let ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(wide.bytes))))
+    let ok = trust("wide holds a NUL-terminated UTF-16LE path for CreateDirectoryW") {
+        win_create_directory_w(ptr, CPtr.null_mut.[()]())
+    }
+    if ok == 0 {
+        return get_last_error()
+    }
+    ERROR_SUCCESS
+}
+
+// Deletes a file at path via DeleteFileW without allocation.
+pub fn delete_file(path: Str) -> u32 {
+    if Slice.len(path) == 0usize {
+        return ERROR_INVALID_PARAMETER
+    }
+    var wide = WidePathBuf.{ ..zeroed }
+    let enc = encode_utf8_to_wide_le_stack(path, inout wide)
+    if enc != ERROR_SUCCESS {
+        return enc
+    }
+    let ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(wide.bytes))))
+    let ok = trust("wide holds a NUL-terminated UTF-16LE path for DeleteFileW") {
+        win_delete_file_w(ptr)
+    }
+    if ok == 0 {
+        return get_last_error()
+    }
+    ERROR_SUCCESS
+}
+
+// Removes an empty directory at path via RemoveDirectoryW without allocation.
+pub fn remove_directory(path: Str) -> u32 {
+    if Slice.len(path) == 0usize {
+        return ERROR_INVALID_PARAMETER
+    }
+    var wide = WidePathBuf.{ ..zeroed }
+    let enc = encode_utf8_to_wide_le_stack(path, inout wide)
+    if enc != ERROR_SUCCESS {
+        return enc
+    }
+    let ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(wide.bytes))))
+    let ok = trust("wide holds a NUL-terminated UTF-16LE path for RemoveDirectoryW") {
+        win_remove_directory_w(ptr)
+    }
+    if ok == 0 {
+        return get_last_error()
+    }
+    ERROR_SUCCESS
+}
+
+// Renames or moves a file or directory from existing_path to new_path via MoveFileExW.
+pub fn move_file_ex(existing_path: Str, new_path: Str, flags: u32) -> u32 {
+    if (Slice.len(existing_path) == 0usize) or (Slice.len(new_path) == 0usize) {
+        return ERROR_INVALID_PARAMETER
+    }
+    var w_from = WidePathBuf.{ ..zeroed }
+    let enc1 = encode_utf8_to_wide_le_stack(existing_path, inout w_from)
+    if enc1 != ERROR_SUCCESS {
+        return enc1
+    }
+    var w_to = WidePathBuf.{ ..zeroed }
+    let enc2 = encode_utf8_to_wide_le_stack(new_path, inout w_to)
+    if enc2 != ERROR_SUCCESS {
+        return enc2
+    }
+    let p_from = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(w_from.bytes))))
+    let p_to = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(w_to.bytes))))
+    let ok = trust("w_from and w_to hold NUL-terminated UTF-16LE paths for MoveFileExW") {
+        win_move_file_ex_w(p_from, p_to, flags)
+    }
+    if ok == 0 {
+        return get_last_error()
+    }
+    ERROR_SUCCESS
+}
+
+// Creates a hard link at new_link_path referencing existing_path via CreateHardLinkW.
+pub fn create_hard_link(new_link_path: Str, existing_path: Str) -> u32 {
+    if (Slice.len(new_link_path) == 0usize) or (Slice.len(existing_path) == 0usize) {
+        return ERROR_INVALID_PARAMETER
+    }
+    var w_new = WidePathBuf.{ ..zeroed }
+    let enc1 = encode_utf8_to_wide_le_stack(new_link_path, inout w_new)
+    if enc1 != ERROR_SUCCESS {
+        return enc1
+    }
+    var w_old = WidePathBuf.{ ..zeroed }
+    let enc2 = encode_utf8_to_wide_le_stack(existing_path, inout w_old)
+    if enc2 != ERROR_SUCCESS {
+        return enc2
+    }
+    let p_new = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(w_new.bytes))))
+    let p_old = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(w_old.bytes))))
+    let ok = trust("w_new and w_old hold NUL-terminated UTF-16LE paths for CreateHardLinkW") {
+        win_create_hard_link_w(p_new, p_old, CPtr.null_mut.[()]())
+    }
+    if ok == 0 {
+        return get_last_error()
+    }
+    ERROR_SUCCESS
+}
+
+// Creates a symbolic link at link_path pointing to target via CreateSymbolicLinkW.
+pub fn create_symbolic_link(link_path: Str, target: Str, is_dir: bool) -> u32 {
+    if (Slice.len(link_path) == 0usize) or (Slice.len(target) == 0usize) {
+        return ERROR_INVALID_PARAMETER
+    }
+    var w_link = WidePathBuf.{ ..zeroed }
+    let enc1 = encode_utf8_to_wide_le_stack(link_path, inout w_link)
+    if enc1 != ERROR_SUCCESS {
+        return enc1
+    }
+    var w_tgt = WidePathBuf.{ ..zeroed }
+    let enc2 = encode_utf8_to_wide_le_stack(target, inout w_tgt)
+    if enc2 != ERROR_SUCCESS {
+        return enc2
+    }
+    let p_link = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(w_link.bytes))))
+    let p_tgt = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(w_tgt.bytes))))
+    let flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE | (if is_dir { SYMBOLIC_LINK_FLAG_DIRECTORY } else { 0u32 })
+    let ok = trust("w_link and w_tgt hold NUL-terminated UTF-16LE paths for CreateSymbolicLinkW") {
+        win_create_symbolic_link_w(p_link, p_tgt, flags)
+    }
+    if ok == 0u8 {
+        return get_last_error()
+    }
+    ERROR_SUCCESS
+}
+
+// Enumerates directory entry names in path via FindFirstFileW and FindNextFileW, skipping "." and "..".
+pub fn read_dir_entries(path: Str) -> (u32, Vec[String]) needs Alloc {
+    let n = Slice.len(path)
+    if n == 0usize {
+        return (ERROR_INVALID_PARAMETER, Vec.[String].new())
+    }
+    var pat = String.with_capacity(n + 2usize)
+    String.push_str(inout pat, path)
+    let last = path[n - 1usize]
+    if (last != '\\') and (last != '/') {
+        String.push_str(inout pat, "\\*")
+    } else {
+        String.push_str(inout pat, "*")
+    }
+    let wunits = utf8_to_wide_nul(String.as_str(pat)) catch |e| {
+        return (e, Vec.[String].new())
+    }
+    var wpat_raw = Vec.[u8].new()
+    let pat_addr = write_aligned_wide_le(inout wpat_raw, Vec.as_slice(wunits)) catch |e| {
+        return (e, Vec.[String].new())
+    }
+    var fdata = FindDataWBytes.{ ..zeroed }
+    let pat_ptr = CPtr.from_addr.[()](pat_addr)
+    let data_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout fdata.bytes))))
+    let h = trust("wpat_raw holds a 2-byte aligned NUL-terminated UTF-16LE buffer and fdata holds WIN32_FIND_DATAW") {
+        win_find_first_file_w(pat_ptr, data_ptr)
+    }
+    if h == INVALID_HANDLE_VALUE {
+        let code = get_last_error()
+        if (code == ERROR_FILE_NOT_FOUND) or (code == ERROR_PATH_NOT_FOUND) {
+            let (arc, attrs, _, _) = get_file_attributes_ex(path)
+            if arc == ERROR_SUCCESS {
+                if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u32 {
+                    return (ERROR_DIRECTORY, Vec.[String].new())
+                }
+                if code == ERROR_FILE_NOT_FOUND {
+                    return (ERROR_SUCCESS, Vec.[String].new())
+                }
+            }
+        }
+        return (code, Vec.[String].new())
+    }
+    var entries = Vec.[String].new()
+    loop {
+        let v = Slice.as_view(fdata.bytes)
+        var units_len: usize = 0usize
+        loop {
+            if units_len >= 260usize {
+                break
+            }
+            let u = read_le_u16(v, 44usize + (units_len * 2usize))
+            if u == 0u16 {
+                break
+            }
+            units_len = units_len + 1usize
+        }
+        let name = wide_le_to_utf8(Slice.sub(v, 44usize, 44usize + (units_len * 2usize))) catch |_| {
+            String.new()
+        }
+        let ns = String.as_str(name)
+        if (Slice.len(ns) > 0usize) and (ns != ".") and (ns != "..") {
+            Vec.push(inout entries, move name)
+        }
+        let next_ok = trust("h is a live find handle and fdata is a 592-byte WIN32_FIND_DATAW buffer") {
+            win_find_next_file_w(h, data_ptr)
+        }
+        if next_ok == 0 {
+            let ecode = get_last_error()
+            let _ = trust("h is a live find handle for FindClose") {
+                win_find_close(h)
+            }
+            if ecode != ERROR_NO_MORE_FILES {
+                return (ecode, Vec.[String].new())
+            }
+            return (ERROR_SUCCESS, move entries)
+        }
+    }
+}
+
+// Resolves path to a full normalized path via GetFullPathNameW.
+pub fn get_full_path_name(path: Str) -> String needs Alloc fails u32 {
+    if Slice.len(path) == 0usize {
+        fail ERROR_INVALID_PARAMETER
+    }
+    let wunits = utf8_to_wide_nul(path) catch |e| fail e
+    var wpath_raw = Vec.[u8].new()
+    let path_addr = write_aligned_wide_le(inout wpath_raw, Vec.as_slice(wunits)) catch |e| fail e
+    let p_ptr = CPtr.from_addr.[()](path_addr)
+    let needed = trust("GetFullPathNameW(path, 0, NULL, NULL) queries required UTF-16 buffer length") {
+        win_get_full_path_name_w(p_ptr, 0u32, CPtr.null_mut.[()](), CPtr.null_mut.[()]())
+    }
+    if needed == 0u32 {
+        fail get_last_error()
+    }
+    let cap_units = usize.from(needed)
+    var raw = Vec.[u8].new()
+    Vec.resize(inout raw, (cap_units * 2usize) + 2usize, 0u8)
+    let base_addr = u64.trunc(Sys.mut_slice_ptr(Vec.as_mut_slice(inout raw)))
+    let pad = usize.trunc(base_addr & 1u64)
+    let out_ptr = CPtr.from_addr_mut.[()](base_addr +% u64.from(pad))
+    let written = trust("aligned raw slice holds cap_units UTF-16 code units for GetFullPathNameW") {
+        win_get_full_path_name_w(p_ptr, needed, out_ptr, CPtr.null_mut.[()]())
+    }
+    if (written == 0u32) or (written >= needed) {
+        let code = get_last_error()
+        fail if code != ERROR_SUCCESS { code } else { ERROR_INSUFFICIENT_BUFFER }
+    }
+    let byte_len = usize.from(written) * 2usize
+    wide_le_to_utf8(Slice.sub(Vec.as_slice(raw), pad, pad + byte_len)) catch |_| {
+        fail ERROR_INVALID_PARAMETER
+    }
+}
+
+// Resolves the canonical final path of an open handle via GetFinalPathNameByHandleW and strips verbatim prefixes.
+pub fn get_final_path_name_by_handle(handle: HANDLE) -> String needs Alloc fails u32 {
+    if !is_valid_handle(handle) {
+        fail ERROR_INVALID_HANDLE
+    }
+    let needed = trust("GetFinalPathNameByHandleW(handle, NULL, 0, 0) queries required UTF-16 length") {
+        win_get_final_path_name_by_handle_w(handle, CPtr.null_mut.[()](), 0u32, 0u32)
+    }
+    if needed == 0u32 {
+        fail get_last_error()
+    }
+    let cap_units = usize.from(needed)
+    var raw = Vec.[u8].new()
+    Vec.resize(inout raw, (cap_units * 2usize) + 2usize, 0u8)
+    let base_addr = u64.trunc(Sys.mut_slice_ptr(Vec.as_mut_slice(inout raw)))
+    let pad = usize.trunc(base_addr & 1u64)
+    let out_ptr = CPtr.from_addr_mut.[()](base_addr +% u64.from(pad))
+    let written = trust("aligned raw slice holds cap_units UTF-16 code units for GetFinalPathNameByHandleW") {
+        win_get_final_path_name_by_handle_w(handle, out_ptr, needed, 0u32)
+    }
+    if (written == 0u32) or (written >= needed) {
+        let code = get_last_error()
+        fail if code != ERROR_SUCCESS { code } else { ERROR_INSUFFICIENT_BUFFER }
+    }
+    let byte_len = usize.from(written) * 2usize
+    let full = wide_le_to_utf8(Slice.sub(Vec.as_slice(raw), pad, pad + byte_len)) catch |_| {
+        fail ERROR_INVALID_PARAMETER
+    }
+    let fs = String.as_str(full)
+    let flen = Slice.len(fs)
+    if (flen >= 8usize) and (Slice.sub(fs, 0usize, 8usize) == "\\\\?\\UNC\\") {
+        var unc = String.with_capacity(flen - 6usize)
+        String.push_str(inout unc, "\\\\")
+        String.push_str(inout unc, Slice.sub(fs, 8usize, flen))
+        return move unc
+    }
+    if (flen >= 4usize) and (Slice.sub(fs, 0usize, 4usize) == "\\\\?\\") {
+        return String.from_str(Slice.sub(fs, 4usize, flen))
+    }
+    move full
+}
+
+// Reads bytes from handle at offset via OVERLAPPED and restores the synchronous handle cursor.
+pub fn read_file_at(handle: HANDLE, offset: i64, inout buf: view mut [u8]) -> (u32, u32) {
+    if !is_valid_handle(handle) {
+        return (ERROR_INVALID_HANDLE, 0u32)
+    }
+    if offset < 0i64 {
+        return (ERROR_INVALID_PARAMETER, 0u32)
+    }
+    let n = Slice.len(buf)
+    if n == 0usize {
+        return (ERROR_SUCCESS, 0u32)
+    }
+    let (save_rc, saved_pos) = set_file_pointer_ex(handle, 0i64, FILE_CURRENT)
+    if save_rc != ERROR_SUCCESS {
+        return (save_rc, 0u32)
+    }
+    let u_off = u64.trunc(offset)
+    var ov = OverlappedBytes.{ ..zeroed }
+    var ovm = Slice.as_mut(inout ov.bytes)
+    write_le_u32(inout ovm, 16usize, u32.trunc(u_off & 0xFFFF_FFFFu64))
+    write_le_u32(inout ovm, 20usize, u32.trunc((u_off >> 32u64) & 0xFFFF_FFFFu64))
+    let to_read = if n > MAX_U32_USIZE { 0xFFFF_FFFFu32 } else { u32.trunc(n) }
+    let buf_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(buf)))
+    let ov_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout ov.bytes))))
+    var got: u32 = 0u32
+    let ok = trust("buf is a live mutable slice and ov holds an initialized Win64 OVERLAPPED struct") {
+        win_read_file(handle, buf_ptr, to_read, inout got, ov_ptr)
+    }
+    var rc = ERROR_SUCCESS
+    if ok == 0 {
+        let ecode = get_last_error()
+        if ecode == ERROR_HANDLE_EOF {
+            got = 0u32
+        } else {
+            rc = ecode
+            got = 0u32
+        }
+    }
+    let _ = set_file_pointer_ex(handle, saved_pos, FILE_BEGIN)
+    (rc, got)
+}
+
+// Writes bytes to handle at offset via OVERLAPPED and restores the synchronous handle cursor.
+pub fn write_file_at(handle: HANDLE, offset: i64, data: view [u8]) -> (u32, u32) {
+    if !is_valid_handle(handle) {
+        return (ERROR_INVALID_HANDLE, 0u32)
+    }
+    if offset < 0i64 {
+        return (ERROR_INVALID_PARAMETER, 0u32)
+    }
+    let n = Slice.len(data)
+    if n == 0usize {
+        return (ERROR_SUCCESS, 0u32)
+    }
+    let (save_rc, saved_pos) = set_file_pointer_ex(handle, 0i64, FILE_CURRENT)
+    if save_rc != ERROR_SUCCESS {
+        return (save_rc, 0u32)
+    }
+    let u_off = u64.trunc(offset)
+    var ov = OverlappedBytes.{ ..zeroed }
+    var ovm = Slice.as_mut(inout ov.bytes)
+    write_le_u32(inout ovm, 16usize, u32.trunc(u_off & 0xFFFF_FFFFu64))
+    write_le_u32(inout ovm, 20usize, u32.trunc((u_off >> 32u64) & 0xFFFF_FFFFu64))
+    let to_write = if n > MAX_U32_USIZE { 0xFFFF_FFFFu32 } else { u32.trunc(n) }
+    let data_ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(data)))
+    let ov_ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout ov.bytes))))
+    var wrote: u32 = 0u32
+    let ok = trust("data is a live byte slice and ov holds an initialized Win64 OVERLAPPED struct") {
+        win_write_file(handle, data_ptr, to_write, inout wrote, ov_ptr)
+    }
+    var rc = ERROR_SUCCESS
+    if ok == 0 {
+        rc = get_last_error()
+        wrote = 0u32
+    }
+    let _ = set_file_pointer_ex(handle, saved_pos, FILE_BEGIN)
+    (rc, wrote)
+}
+
+// Returns the 4-byte aligned address of an Atomic[u32] place for Win32 WaitOnAddress calls.
+pub fn futex_atomic_u32_addr(in a: Atomic[u32]) -> u64 {
+    Sys.atomic_u32_addr(in a)
+}
+
+// Waits on a 4-byte aligned futex word at addr while it equals expected via Win32 WaitOnAddress.
+// Returns 0 on wake, 1 on value mismatch, 2 on timeout, or -1 on invalid address.
+pub fn wait_on_address_u32(addr: u64, expected: u32) -> i32 {
+    if (addr == 0u64) or ((addr & 3u64) != 0u64) {
+        return -1
+    }
+    if Sys.atomic_load_u32_acq(addr) != expected {
+        return 1
+    }
+    var cmp = U32CompareBuf.{ ..zeroed }
+    var cm = Slice.as_mut(inout cmp.bytes)
+    write_le_u32(inout cm, 0usize, expected)
+    let addr_ptr = CPtr.from_addr_mut.[()](addr)
+    let cmp_ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(cmp.bytes))))
+    let ok = trust("addr is 4-byte aligned and cmp holds the 4-byte expected value for WaitOnAddress") {
+        win_wait_on_address(addr_ptr, cmp_ptr, 4usize, INFINITE)
+    }
+    if ok != 0 {
+        return 0
+    }
+    let ecode = get_last_error()
+    if (ecode == ERROR_TIMEOUT) or (ecode == WAIT_TIMEOUT) {
+        return 2
+    }
+    0
+}
+
+// Waits on a 4-byte aligned futex word at addr until absolute monotonic deadline_ns via WaitOnAddress.
+// Returns 0 on wake, 1 on value mismatch, 2 on timeout, or -1 on invalid address.
+pub fn wait_on_address_u32_deadline_ns(addr: u64, expected: u32, deadline_ns: i64) -> i32 {
+    if (addr == 0u64) or ((addr & 3u64) != 0u64) {
+        return -1
+    }
+    if Sys.atomic_load_u32_acq(addr) != expected {
+        return 1
+    }
+    if deadline_ns <= 0i64 {
+        return 2
+    }
+    var cmp = U32CompareBuf.{ ..zeroed }
+    var cm = Slice.as_mut(inout cmp.bytes)
+    write_le_u32(inout cm, 0usize, expected)
+    let addr_ptr = CPtr.from_addr_mut.[()](addr)
+    let cmp_ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(cmp.bytes))))
+    loop {
+        if Sys.atomic_load_u32_acq(addr) != expected {
+            return 1
+        }
+        let now = clock_monotonic_ns()
+        if now >= deadline_ns {
+            return 2
+        }
+        let rem_ns = u64.trunc(deadline_ns - now)
+        let rem_ms = (rem_ns / 1_000_000u64) + (if (rem_ns % 1_000_000u64) > 0u64 { 1u64 } else { 0u64 })
+        let step_ms: u32 = if rem_ms == 0u64 {
+            1u32
+        } else if rem_ms >= 0xFFFF_FFFEu64 {
+            0xFFFF_FFFEu32
+        } else {
+            u32.trunc(rem_ms)
+        }
+        let ok = trust("addr is 4-byte aligned and cmp holds the 4-byte expected value for WaitOnAddress") {
+            win_wait_on_address(addr_ptr, cmp_ptr, 4usize, step_ms)
+        }
+        if ok != 0 {
+            return 0
+        }
+        let ecode = get_last_error()
+        if (ecode == ERROR_TIMEOUT) or (ecode == WAIT_TIMEOUT) {
+            if rem_ms >= 0xFFFF_FFFEu64 {
+                continue
+            }
+            return 2
+        }
+        return 0
+    }
+}
+
+// Waits on a 4-byte aligned futex word at addr for up to timeout_ns nanoseconds via WaitOnAddress.
+// Returns 0 on wake, 1 on value mismatch, 2 on timeout, or -1 on invalid address.
+pub fn wait_on_address_u32_timeout(addr: u64, expected: u32, timeout_ns: i64) -> i32 {
+    if (addr == 0u64) or ((addr & 3u64) != 0u64) {
+        return -1
+    }
+    if Sys.atomic_load_u32_acq(addr) != expected {
+        return 1
+    }
+    if timeout_ns <= 0i64 {
+        return 2
+    }
+    let now = clock_monotonic_ns()
+    if now > (WIN_I64_MAX - timeout_ns) {
+        return wait_on_address_u32(addr, expected)
+    }
+    wait_on_address_u32_deadline_ns(addr, expected, now + timeout_ns)
+}
+
+// Wakes one thread waiting on addr via WakeByAddressSingle and returns 0 on success.
+pub fn wake_by_address_one(addr: u64) -> i32 {
+    if (addr == 0u64) or ((addr & 3u64) != 0u64) {
+        return -1
+    }
+    let ptr = CPtr.from_addr_mut.[()](addr)
+    trust("addr is a validated 4-byte aligned address for WakeByAddressSingle") {
+        win_wake_by_address_single(ptr)
+    }
+    0
+}
+
+// Wakes all threads waiting on addr via WakeByAddressAll and returns 0 on success.
+pub fn wake_by_address_all(addr: u64) -> i32 {
+    if (addr == 0u64) or ((addr & 3u64) != 0u64) {
+        return -1
+    }
+    let ptr = CPtr.from_addr_mut.[()](addr)
+    trust("addr is a validated 4-byte aligned address for WakeByAddressAll") {
+        win_wake_by_address_all(ptr)
+    }
+    0
+}
+
+// Wakes up to count threads waiting on addr and returns 0 on success.
+pub fn wake_by_address_n(addr: u64, count: i32) -> i32 {
+    if (addr == 0u64) or ((addr & 3u64) != 0u64) {
+        return -1
+    }
+    if count <= 0 {
+        return 0
+    }
+    if count == 1 {
+        return wake_by_address_one(addr)
+    }
+    wake_by_address_all(addr)
 }
 
 // Creates an I/O completion port or associates file_handle with existing_port.

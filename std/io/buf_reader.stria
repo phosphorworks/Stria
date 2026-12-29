@@ -3,16 +3,17 @@
 
 module std/io/buf_reader
 
-// Targets Linux x86-64 via std/os/linux.
-// Assumes a blocking file descriptor. Non-blocking descriptors fail with EAGAIN on empty reads.
+// Buffered file descriptor and OS handle reader dispatching across Linux, FreeBSD, macOS, Windows, and WASI.
+// Assumes a blocking descriptor or handle. Non-blocking descriptors fail with EAGAIN on empty reads.
 
+import std/io/fd as io_fd
 import std/io/stream as stream
-import std/os/linux as linux
 
 const DEFAULT_BUF_CAP: usize = 8192usize
 
 pub struct BufReader {
     fd: i32,
+    handle: usize,
     buf: Vec[u8],
     pos: usize,
     filled: usize,
@@ -31,7 +32,9 @@ fn fill_buf(inout r: BufReader) -> usize fails i32 {
     r.pos = 0usize
     r.filled = 0usize
     let fd = r.fd
-    let nr = linux.read(fd, Vec.as_mut_slice(inout r.buf))
+    let handle = r.handle
+    var buf_mut = Vec.as_mut_slice(inout r.buf)
+    let nr = io_fd.os_read_handle(fd, handle, inout buf_mut)
     if nr < 0i64 {
         fail i32.trunc(-nr)
     }
@@ -52,6 +55,22 @@ impl BufReader {
         Vec.resize(inout buf, actual, 0u8)
         BufReader.{
             fd: fd,
+            handle: io_fd.handle_from_fd(fd),
+            buf: move buf,
+            pos: 0usize,
+            filled: 0usize,
+            capacity: actual,
+        }
+    }
+
+    // Creates a BufReader over a full platform OS handle with an internal buffer of at least 1 byte.
+    pub fn from_handle_with_capacity(handle: usize, capacity: usize) -> BufReader needs Alloc {
+        let actual = if capacity == 0usize { 1usize } else { capacity }
+        var buf = Vec.[u8].new()
+        Vec.resize(inout buf, actual, 0u8)
+        BufReader.{
+            fd: if target.os == .Windows { 0 } else { i32.trunc(handle) },
+            handle: handle,
             buf: move buf,
             pos: 0usize,
             filled: 0usize,
@@ -92,7 +111,7 @@ impl BufReader {
             }
             var interrupted = false
             let avail = fill_buf(inout r) catch |code| {
-                if code == linux.EINTR {
+                if io_fd.is_eintr(code) {
                     interrupted = true
                     0usize
                 } else {
@@ -103,7 +122,7 @@ impl BufReader {
                 continue
             }
             if avail == 0usize {
-                fail linux.EIO
+                fail io_fd.os_eio()
             }
             let rem = total - done
             let take = if avail < rem { avail } else { rem }
@@ -123,7 +142,7 @@ impl BufReader {
         loop {
             var interrupted = false
             let avail = fill_buf(inout r) catch |code| {
-                if code == linux.EINTR {
+                if io_fd.is_eintr(code) {
                     interrupted = true
                     0usize
                 } else {
@@ -230,7 +249,7 @@ impl BufReader {
 impl stream.Read for BufReader {
     fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
         BufReader.read(inout self, inout dst) catch |code| {
-            fail stream.io_error_from_linux_errno(code)
+            fail io_fd.io_error_from_os_code(code)
         }
     }
 }
@@ -238,7 +257,7 @@ impl stream.Read for BufReader {
 impl stream.BufRead for BufReader {
     fn fill_buf(inout self: Self) -> view [u8] fails stream.IoError {
         let _ = (fill_buf(inout self) catch |code| {
-            fail stream.io_error_from_linux_errno(code)
+            fail io_fd.io_error_from_os_code(code)
         })
         Slice.sub(Vec.as_slice(self.buf), self.pos, self.filled)
     }
@@ -249,13 +268,17 @@ impl stream.BufRead for BufReader {
 }
 
 test "buf_reader read read_line and read_to_end over a pipe" {
-    let (rc, rfd, wfd) = linux.pipe2(linux.O_CLOEXEC)
+    let (rc, rfd, rh, wfd, wh) = io_fd.os_pipe_handles()
     assert(rc == 0)
     let payload: Str = "alpha\nbeta line\ngamma"
-    assert(linux.write(wfd, payload) == i64.trunc(Slice.len(payload)))
-    assert(linux.close(wfd) == 0)
+    assert(io_fd.os_write_handle(wfd, wh, payload) == i64.trunc(Slice.len(payload)))
+    assert(io_fd.os_close_handle(wfd, wh) == 0)
 
-    var r = BufReader.with_capacity(rfd, 4usize)
+    var r = if target.os == .Windows {
+        BufReader.from_handle_with_capacity(rh, 4usize)
+    } else {
+        BufReader.with_capacity(rfd, 4usize)
+    }
     let l1 = BufReader.read_line(inout r) catch |_| {
         assert(false)
         Option.[String].None
@@ -289,17 +312,21 @@ test "buf_reader read read_line and read_to_end over a pipe" {
         .Some(_) => assert(false),
         .None => {},
     }
-    assert(linux.close(rfd) == 0)
+    assert(io_fd.os_close_handle(rfd, rh) == 0)
 }
 
 test "buf_reader implements stream Read and BufRead over a pipe" {
-    let (rc, rfd, wfd) = linux.pipe2(linux.O_CLOEXEC)
+    let (rc, rfd, rh, wfd, wh) = io_fd.os_pipe_handles()
     assert(rc == 0)
     let payload: Str = "row1\nrow2\nrest"
-    assert(linux.write(wfd, payload) == i64.trunc(Slice.len(payload)))
-    assert(linux.close(wfd) == 0)
+    assert(io_fd.os_write_handle(wfd, wh, payload) == i64.trunc(Slice.len(payload)))
+    assert(io_fd.os_close_handle(wfd, wh) == 0)
 
-    var r = BufReader.with_capacity(rfd, 4usize)
+    var r = if target.os == .Windows {
+        BufReader.from_handle_with_capacity(rh, 4usize)
+    } else {
+        BufReader.with_capacity(rfd, 4usize)
+    }
     var line = String.new()
     let n1 = stream.read_line(inout r, inout line) catch |_| 0usize
     assert(n1 == 5usize)
@@ -309,5 +336,5 @@ test "buf_reader implements stream Read and BufRead over a pipe" {
     let copied = stream.copy(inout r, inout sink) catch |_| 0u64
     assert(copied == 9u64)
     assert(stream.Cursor.as_str(in sink) == "row2\nrest")
-    assert(linux.close(rfd) == 0)
+    assert(io_fd.os_close_handle(rfd, rh) == 0)
 }

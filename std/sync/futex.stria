@@ -3,9 +3,21 @@
 
 module std/sync/futex
 
-// Targets Linux x86-64 via std/os/linux.
+// Futex wait and wake primitives dispatching across Linux, FreeBSD, macOS, Windows, and WASI.
 
+import std/os as os
+
+@target(os = .Linux)
 import std/os/linux as linux
+
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+
+@target(os = .MacOS)
+import std/os/macos as macos
+
+@target(os = .Windows)
+import std/os/windows as windows
 
 pub enum WaitOutcome {
     Woken,
@@ -18,7 +30,8 @@ pub struct Futex {
     val: Atomic[u32],
 }
 
-fn outcome_from_rc(rc: i32) -> WaitOutcome {
+@target(os = .Linux)
+fn outcome_from_linux_rc(rc: i32) -> WaitOutcome {
     if rc == 0 {
         return WaitOutcome.Woken
     }
@@ -29,6 +42,45 @@ fn outcome_from_rc(rc: i32) -> WaitOutcome {
         return WaitOutcome.TimedOut
     }
     assert(rc == -linux.EINTR)
+    WaitOutcome.Woken
+}
+
+@target(os = .FreeBSD)
+fn outcome_from_freebsd_rc(rc: i32) -> WaitOutcome {
+    if rc == 0 {
+        return WaitOutcome.Woken
+    }
+    if rc == -freebsd.EAGAIN {
+        return WaitOutcome.Mismatch
+    }
+    if rc == -freebsd.ETIMEDOUT {
+        return WaitOutcome.TimedOut
+    }
+    WaitOutcome.Woken
+}
+
+@target(os = .MacOS)
+fn outcome_from_macos_rc(rc: i32) -> WaitOutcome {
+    if rc == 0 {
+        return WaitOutcome.Woken
+    }
+    if rc == -macos.EAGAIN {
+        return WaitOutcome.Mismatch
+    }
+    if rc == -macos.ETIMEDOUT {
+        return WaitOutcome.TimedOut
+    }
+    WaitOutcome.Woken
+}
+
+@target(os = .Windows)
+fn outcome_from_windows_rc(rc: i32) -> WaitOutcome {
+    if rc == 1 {
+        return WaitOutcome.Mismatch
+    }
+    if rc == 2 {
+        return WaitOutcome.TimedOut
+    }
     WaitOutcome.Woken
 }
 
@@ -79,57 +131,101 @@ impl Futex {
 
     // Atomically increments the futex word with seq_cst ordering and returns the new value.
     pub fn bump(in f: Self) -> u32 {
-        let addr = linux.futex_atomic_u32_addr(in f.val)
-        linux.futex_atomic_fetch_add_u32(addr, 1u32) +% 1u32
+        match target.os {
+            .Linux => {
+                let addr = linux.futex_atomic_u32_addr(in f.val)
+                linux.futex_atomic_fetch_add_u32(addr, 1u32) +% 1u32
+            }
+            _ => Atomic.fetch_add(f.val, 1u32, .seq_cst) +% 1u32,
+        }
     }
 
     // Blocks while the futex word equals expected.
     pub fn wait(in f: Self, expected: u32) -> WaitOutcome {
-        let addr = linux.futex_atomic_u32_addr(in f.val)
-        outcome_from_rc(linux.futex_wait_addr(addr, expected))
+        match target.os {
+            .Linux => outcome_from_linux_rc(linux.futex_wait_addr(linux.futex_atomic_u32_addr(in f.val), expected)),
+            .FreeBSD => outcome_from_freebsd_rc(freebsd.umtx_wait_addr(freebsd.futex_atomic_u32_addr(in f.val), expected)),
+            .MacOS => outcome_from_macos_rc(macos.ulock_wait_addr(macos.futex_atomic_u32_addr(in f.val), expected)),
+            .Windows => outcome_from_windows_rc(windows.wait_on_address_u32(windows.futex_atomic_u32_addr(in f.val), expected)),
+            .Wasi => if Atomic.load(f.val, .acquire) != expected { WaitOutcome.Mismatch } else { WaitOutcome.Woken },
+        }
     }
 
     // Blocks while the futex word equals expected for up to timeout_ns nanoseconds.
     // Non-positive timeout_ns returns Mismatch or TimedOut immediately.
     pub fn wait_timeout_ns(in f: Self, expected: u32, timeout_ns: i64) -> WaitOutcome {
-        let addr = linux.futex_atomic_u32_addr(in f.val)
-        outcome_from_rc(linux.futex_wait_addr_timeout(addr, expected, timeout_ns))
+        match target.os {
+            .Linux => outcome_from_linux_rc(linux.futex_wait_addr_timeout(linux.futex_atomic_u32_addr(in f.val), expected, timeout_ns)),
+            .FreeBSD => outcome_from_freebsd_rc(freebsd.umtx_wait_addr_timeout(freebsd.futex_atomic_u32_addr(in f.val), expected, timeout_ns)),
+            .MacOS => outcome_from_macos_rc(macos.ulock_wait_addr_timeout(macos.futex_atomic_u32_addr(in f.val), expected, timeout_ns)),
+            .Windows => outcome_from_windows_rc(windows.wait_on_address_u32_timeout(windows.futex_atomic_u32_addr(in f.val), expected, timeout_ns)),
+            .Wasi => if Atomic.load(f.val, .acquire) != expected { WaitOutcome.Mismatch } else { WaitOutcome.TimedOut },
+        }
     }
 
     // Blocks while the futex word equals expected until the absolute monotonic deadline_ns.
     pub fn wait_deadline_ns(in f: Self, expected: u32, deadline_ns: i64) -> WaitOutcome {
-        let addr = linux.futex_atomic_u32_addr(in f.val)
-        outcome_from_rc(linux.futex_wait_addr_deadline_ns(addr, expected, deadline_ns))
+        match target.os {
+            .Linux => outcome_from_linux_rc(linux.futex_wait_addr_deadline_ns(linux.futex_atomic_u32_addr(in f.val), expected, deadline_ns)),
+            .FreeBSD => outcome_from_freebsd_rc(freebsd.umtx_wait_addr_deadline_ns(freebsd.futex_atomic_u32_addr(in f.val), expected, deadline_ns)),
+            .MacOS => outcome_from_macos_rc(macos.ulock_wait_addr_deadline_ns(macos.futex_atomic_u32_addr(in f.val), expected, deadline_ns)),
+            .Windows => outcome_from_windows_rc(windows.wait_on_address_u32_deadline_ns(windows.futex_atomic_u32_addr(in f.val), expected, deadline_ns)),
+            .Wasi => if Atomic.load(f.val, .acquire) != expected { WaitOutcome.Mismatch } else { WaitOutcome.TimedOut },
+        }
     }
 
     // Wakes at most one thread waiting on f without changing the word.
+    // Non-Linux targets may return 0 on success instead of the exact woken count.
     pub fn wake_one(in f: Self) -> i32 {
-        linux.futex_wake_addr_one(linux.futex_atomic_u32_addr(in f.val))
+        match target.os {
+            .Linux => linux.futex_wake_addr_one(linux.futex_atomic_u32_addr(in f.val)),
+            .FreeBSD => freebsd.umtx_wake_addr_one(freebsd.futex_atomic_u32_addr(in f.val)),
+            .MacOS => macos.ulock_wake_addr_one(macos.futex_atomic_u32_addr(in f.val)),
+            .Windows => windows.wake_by_address_one(windows.futex_atomic_u32_addr(in f.val)),
+            .Wasi => 0,
+        }
     }
 
     // Wakes all threads waiting on f without changing the word.
+    // Non-Linux targets may return 0 on success instead of the exact woken count.
     pub fn wake_all(in f: Self) -> i32 {
-        linux.futex_wake_addr_all(linux.futex_atomic_u32_addr(in f.val))
+        match target.os {
+            .Linux => linux.futex_wake_addr_all(linux.futex_atomic_u32_addr(in f.val)),
+            .FreeBSD => freebsd.umtx_wake_addr_all(freebsd.futex_atomic_u32_addr(in f.val)),
+            .MacOS => macos.ulock_wake_addr_all(macos.futex_atomic_u32_addr(in f.val)),
+            .Windows => windows.wake_by_address_all(windows.futex_atomic_u32_addr(in f.val)),
+            .Wasi => 0,
+        }
     }
 
     // Wakes up to count threads waiting on f without changing the word.
+    // Non-Linux targets may return 0 on success instead of the exact woken count.
     pub fn wake_n(in f: Self, count: i32) -> i32 {
-        linux.futex_wake_addr_n(linux.futex_atomic_u32_addr(in f.val), count)
+        match target.os {
+            .Linux => linux.futex_wake_addr_n(linux.futex_atomic_u32_addr(in f.val), count),
+            .FreeBSD => freebsd.umtx_wake_addr_n(freebsd.futex_atomic_u32_addr(in f.val), count),
+            .MacOS => macos.ulock_wake_addr_n(macos.futex_atomic_u32_addr(in f.val), count),
+            .Windows => windows.wake_by_address_n(windows.futex_atomic_u32_addr(in f.val), count),
+            .Wasi => 0,
+        }
     }
 
     // Atomically increments the futex word and wakes at most one waiting thread.
+    // Non-Linux targets may return 0 on success instead of the exact woken count.
     pub fn notify_one(in f: Self) -> i32 {
         let _ = Self.bump(in f)
         Self.wake_one(in f)
     }
 
     // Atomically increments the futex word and wakes all waiting threads.
+    // Non-Linux targets may return 0 on success instead of the exact woken count.
     pub fn notify_all(in f: Self) -> i32 {
         let _ = Self.bump(in f)
         Self.wake_all(in f)
     }
 
     // Atomically increments the futex word and wakes up to count waiting threads.
+    // Non-Linux targets may return 0 on success instead of the exact woken count.
     pub fn notify_n(in f: Self, count: i32) -> i32 {
         let _ = Self.bump(in f)
         Self.wake_n(in f, count)
@@ -163,12 +259,26 @@ pub fn wake_all(in f: Futex) -> i32 {
 
 // Returns the monotonic clock timestamp in nanoseconds.
 pub fn monotonic_now_ns() -> i64 {
-    linux.clock_monotonic_ns()
+    os.clock_monotonic_ns()
 }
 
 // Yields the calling thread to the OS scheduler.
 pub fn yield_now() {
-    let _ = linux.sched_yield()
+    match target.os {
+        .Linux => {
+            let _ = linux.sched_yield()
+        }
+        .FreeBSD => {
+            let _ = freebsd.sched_yield()
+        }
+        .MacOS => {
+            let _ = macos.sched_yield()
+        }
+        .Windows => {
+            windows.yield_now()
+        }
+        .Wasi => {}
+    }
 }
 
 // Signals the processor that the caller is spinning before parking.
