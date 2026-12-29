@@ -954,6 +954,10 @@ public:
                                       "duplicate declaration '" + std::string(m_strings.view(name)) + "'");
                         break;
                     }
+                    const bool hasExtern = hasAttr(decl, "extern");
+                    const bool hasCompute = hasAttr(decl, "compute");
+                    const bool hasVertex = hasAttr(decl, "vertex");
+                    const bool hasFragment = hasAttr(decl, "fragment");
                     {
                         const uint32_t as = m_ast.a[decl];
                         const uint32_t ac = m_ast.b[decl];
@@ -963,18 +967,18 @@ public:
                                 continue;
                             }
                             const std::string_view aname = m_strings.view(m_ast.names[aitem]);
-                            if (aname != "extern" && aname != "compute" && aname != "vertex" && aname != "fragment"
-                                && aname != "tailcall" && aname != "target" && aname != "no_drop_alloc"
-                                && aname != "export" && aname != "cold" && aname != "opt") {
+                            if ((aname == "early_fragment_tests" || aname == "depth") && !hasFragment) {
+                                m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[aitem],
+                                              "'@" + std::string(aname) + "' is only valid on '@fragment' functions");
+                            } else if (aname != "extern" && aname != "compute" && aname != "vertex"
+                                       && aname != "fragment" && aname != "early_fragment_tests" && aname != "depth"
+                                       && aname != "tailcall" && aname != "target" && aname != "no_drop_alloc"
+                                       && aname != "export" && aname != "cold" && aname != "opt") {
                                 m_diags.error("E_SEMA_UNKNOWN_ATTR", m_ast.spans[aitem],
                                               "unknown function attribute '@" + std::string(aname) + "'");
                             }
                         }
                     }
-                    const bool hasExtern = hasAttr(decl, "extern");
-                    const bool hasCompute = hasAttr(decl, "compute");
-                    const bool hasVertex = hasAttr(decl, "vertex");
-                    const bool hasFragment = hasAttr(decl, "fragment");
                     const uint32_t stageAttrCount =
                         (hasCompute ? 1U : 0U) + (hasVertex ? 1U : 0U) + (hasFragment ? 1U : 0U);
                     if (stageAttrCount > 1U) {
@@ -5220,6 +5224,9 @@ private:
         if (name == "Sampler2DArray") {
             return kSampler2DArrayType;
         }
+        if (name == "StorageImage2D") {
+            return kStorageImage2DType;
+        }
         if (name == "u8x16") {
             return m_out.types.internSimdVec(kU8Type, 16);
         }
@@ -5277,6 +5284,7 @@ private:
         switch (m_out.types.kindOf(ty)) {
         case TypeKind::Sampler2D:
         case TypeKind::Sampler2DArray:
+        case TypeKind::StorageImage2D:
         case TypeKind::Uniform:
             return true;
         case TypeKind::Distinct:
@@ -5538,8 +5546,14 @@ private:
             const TypeId pt = p.type;
             if (pt != kErrorType) {
                 const TypeKind pk = m_out.types.kindOf(pt);
-                const bool isDescriptorType = (pk == TypeKind::ViewSlice || pk == TypeKind::Uniform
-                                               || pk == TypeKind::Sampler2D || pk == TypeKind::Sampler2DArray);
+                const bool isDescriptorType =
+                    (pk == TypeKind::ViewSlice || pk == TypeKind::Uniform || pk == TypeKind::Sampler2D
+                     || pk == TypeKind::Sampler2DArray || pk == TypeKind::StorageImage2D);
+                if (pk != TypeKind::StorageImage2D && (attrs.hasFormat || attrs.imageAccessFlags != 0U)) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", attrs.hasFormat ? attrs.formatSpan : attrs.accessSpan,
+                                  "'@format', '@readonly' and '@writeonly' are only valid on 'StorageImage2D' "
+                                  "parameters");
+                }
                 const bool isGidVec3 = (pk == TypeKind::SimdVec && m_out.types.simdVecInfo(pt).elem == kU32Type
                                         && m_out.types.simdVecInfo(pt).lanes == 3U);
                 if (attrs.hasBuiltIn) {
@@ -5626,9 +5640,20 @@ private:
                         b.bindingIdx = bindingIdx;
                         b.elemType = pt;
                         ki.bindings.push_back(b);
+                    } else if (pk == TypeKind::StorageImage2D) {
+                        KernelParamBinding b;
+                        b.kind = KernelParamBinding::Kind::StorageImage2D;
+                        b.paramIdx = paramIdx;
+                        b.setIdx = setIdx;
+                        b.bindingIdx = bindingIdx;
+                        b.elemType = pt;
+                        b.imageFormat = attrs.imageFormat;
+                        b.imageAccessFlags = attrs.imageAccessFlags;
+                        ki.bindings.push_back(b);
                     } else {
                         m_diags.error("E_SEMA_SHADER_TYPE", pSpan,
-                                      "'@binding' requires 'Uniform[T]', 'Sampler2D', 'Sampler2DArray' or 'view [T]'");
+                                      "'@binding' requires 'Uniform[T]', 'Sampler2D', 'Sampler2DArray', "
+                                      "'StorageImage2D' or 'view [T]'");
                     }
                 } else if (isGidVec3 || pt == kU32Type) {
                     if (ki.hasGlobalId
@@ -5680,7 +5705,8 @@ private:
                     m_diags.error("E_SEMA_KERNEL_PARAM", pSpan,
                                   "unsupported '@compute' parameter type '" + m_out.types.format(pt, m_strings) + "'",
                                   "use 'vec[u32, 3]' or 'u32' for gid, a @flat @layout(std430) push struct, "
-                                  "'Uniform[T]', 'Sampler2D', 'Sampler2DArray' or 'view [T]' / 'view mut [T]' buffers");
+                                  "'Uniform[T]', 'Sampler2D', 'Sampler2DArray', 'StorageImage2D' or 'view [T]' / "
+                                  "'view mut [T]' buffers");
                 }
             }
             ++paramIdx;
@@ -5701,6 +5727,8 @@ private:
     {
         bool hasLocation = false;
         uint32_t location = 0;
+        bool hasIndex = false;
+        uint32_t blendIndex = 0;
         bool hasBuiltIn = false;
         ShaderBuiltIn builtIn = ShaderBuiltIn::None;
         std::string builtInName;
@@ -5708,7 +5736,13 @@ private:
         bool hasBinding = false;
         uint32_t setIdx = 0;
         uint32_t bindingIdx = 0;
+        bool hasFormat = false;
+        StorageImageFormat imageFormat = StorageImageFormat::Rgba8;
+        uint8_t imageAccessFlags = 0;
         Span interpSpan{};
+        Span indexSpan{};
+        Span formatSpan{};
+        Span accessSpan{};
     };
 
     ParsedShaderSlotAttrs parseShaderSlotAttrs(uint32_t attrStart, uint32_t attrCount, ShaderStage stage, bool isOutput,
@@ -5841,6 +5875,84 @@ private:
                         m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[attr],
                                       "'@builtin(local_invocation_index)' is only valid on '@compute' inputs");
                     }
+                } else if (bname == "base_vertex") {
+                    if (stage == ShaderStage::Vertex && !isOutput) {
+                        out.builtIn = ShaderBuiltIn::BaseVertex;
+                    } else {
+                        m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[attr],
+                                      "'@builtin(base_vertex)' is only valid on '@vertex' inputs");
+                    }
+                } else if (bname == "base_instance") {
+                    if (stage == ShaderStage::Vertex && !isOutput) {
+                        out.builtIn = ShaderBuiltIn::BaseInstance;
+                    } else {
+                        m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[attr],
+                                      "'@builtin(base_instance)' is only valid on '@vertex' inputs");
+                    }
+                } else if (bname == "draw_index") {
+                    if (stage == ShaderStage::Vertex && !isOutput) {
+                        out.builtIn = ShaderBuiltIn::DrawIndex;
+                    } else {
+                        m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[attr],
+                                      "'@builtin(draw_index)' is only valid on '@vertex' inputs");
+                    }
+                } else if (bname == "point_size") {
+                    if (stage == ShaderStage::Vertex && isOutput) {
+                        out.builtIn = ShaderBuiltIn::PointSize;
+                    } else {
+                        m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[attr],
+                                      "'@builtin(point_size)' is only valid on '@vertex' outputs");
+                    }
+                } else if (bname == "layer") {
+                    if ((stage == ShaderStage::Vertex && isOutput) || (stage == ShaderStage::Fragment && !isOutput)) {
+                        out.builtIn = ShaderBuiltIn::Layer;
+                    } else {
+                        m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[attr],
+                                      "'@builtin(layer)' is only valid on '@vertex' outputs or '@fragment' inputs");
+                    }
+                } else if (bname == "viewport_index") {
+                    if ((stage == ShaderStage::Vertex && isOutput) || (stage == ShaderStage::Fragment && !isOutput)) {
+                        out.builtIn = ShaderBuiltIn::ViewportIndex;
+                    } else {
+                        m_diags.error(
+                            "E_SEMA_GPU_STAGE", m_ast.spans[attr],
+                            "'@builtin(viewport_index)' is only valid on '@vertex' outputs or '@fragment' inputs");
+                    }
+                } else if (bname == "point_coord") {
+                    if (stage == ShaderStage::Fragment && !isOutput) {
+                        out.builtIn = ShaderBuiltIn::PointCoord;
+                    } else {
+                        m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[attr],
+                                      "'@builtin(point_coord)' is only valid on '@fragment' inputs");
+                    }
+                } else if (bname == "sample_id") {
+                    if (stage == ShaderStage::Fragment && !isOutput) {
+                        out.builtIn = ShaderBuiltIn::SampleId;
+                    } else {
+                        m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[attr],
+                                      "'@builtin(sample_id)' is only valid on '@fragment' inputs");
+                    }
+                } else if (bname == "sample_position") {
+                    if (stage == ShaderStage::Fragment && !isOutput) {
+                        out.builtIn = ShaderBuiltIn::SamplePosition;
+                    } else {
+                        m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[attr],
+                                      "'@builtin(sample_position)' is only valid on '@fragment' inputs");
+                    }
+                } else if (bname == "sample_mask") {
+                    if (stage == ShaderStage::Fragment) {
+                        out.builtIn = ShaderBuiltIn::SampleMask;
+                    } else {
+                        m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[attr],
+                                      "'@builtin(sample_mask)' is only valid on '@fragment' inputs or outputs");
+                    }
+                } else if (bname == "helper_invocation") {
+                    if (stage == ShaderStage::Fragment && !isOutput) {
+                        out.builtIn = ShaderBuiltIn::HelperInvocation;
+                    } else {
+                        m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[attr],
+                                      "'@builtin(helper_invocation)' is only valid on '@fragment' inputs");
+                    }
                 } else {
                     m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr],
                                   "unknown '@builtin' name '" + std::string(bname) + "'");
@@ -5933,9 +6045,126 @@ private:
                     out.setIdx = static_cast<uint32_t>(setV);
                     out.bindingIdx = static_cast<uint32_t>(bindV);
                 }
+            } else if (aname == "index") {
+                if (out.hasIndex) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr], "duplicate '@index' attribute");
+                    continue;
+                }
+                if (ac != 1U) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr],
+                                  "'@index' requires 1 integer value (0 or 1)");
+                    continue;
+                }
+                const NodeId arg = listItem(as, 0);
+                uint64_t idxVal = 0;
+                if (m_ast.names[arg] != kInvalidSym || !evalConstGenericArg(m_ast.a[arg], idxVal) || idxVal > 1ULL) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr], "'@index' value must be 0 or 1");
+                    continue;
+                }
+                out.hasIndex = true;
+                out.blendIndex = static_cast<uint32_t>(idxVal);
+                out.indexSpan = m_ast.spans[attr];
+            } else if (aname == "format") {
+                if (isOutput) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr],
+                                  "'@format' is only valid on 'StorageImage2D' parameters");
+                    continue;
+                }
+                if (out.hasFormat) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr], "duplicate '@format' attribute");
+                    continue;
+                }
+                if (ac != 1U) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr], "'@format' requires 1 image format name");
+                    continue;
+                }
+                const NodeId arg = listItem(as, 0);
+                std::string_view fname;
+                if (m_ast.names[arg] != kInvalidSym || !parseIdentOrDot(m_ast.a[arg], fname)) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr],
+                                  "'@format' expects an image format identifier such as 'rgba8'");
+                    continue;
+                }
+                bool fmtOk = true;
+                if (fname == "rgba8") {
+                    out.imageFormat = StorageImageFormat::Rgba8;
+                } else if (fname == "rgba8_snorm") {
+                    out.imageFormat = StorageImageFormat::Rgba8Snorm;
+                } else if (fname == "rgba16f") {
+                    out.imageFormat = StorageImageFormat::Rgba16f;
+                } else if (fname == "rgba32f") {
+                    out.imageFormat = StorageImageFormat::Rgba32f;
+                } else if (fname == "r32f") {
+                    out.imageFormat = StorageImageFormat::R32f;
+                } else if (fname == "rg32f") {
+                    out.imageFormat = StorageImageFormat::Rg32f;
+                } else if (fname == "r32u") {
+                    out.imageFormat = StorageImageFormat::R32u;
+                } else if (fname == "rgba8u") {
+                    out.imageFormat = StorageImageFormat::Rgba8u;
+                } else if (fname == "rgba16u") {
+                    out.imageFormat = StorageImageFormat::Rgba16u;
+                } else if (fname == "rgba32u") {
+                    out.imageFormat = StorageImageFormat::Rgba32u;
+                } else if (fname == "r32i") {
+                    out.imageFormat = StorageImageFormat::R32i;
+                } else if (fname == "rgba8i") {
+                    out.imageFormat = StorageImageFormat::Rgba8i;
+                } else if (fname == "rgba16i") {
+                    out.imageFormat = StorageImageFormat::Rgba16i;
+                } else if (fname == "rgba32i") {
+                    out.imageFormat = StorageImageFormat::Rgba32i;
+                } else {
+                    fmtOk = false;
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr],
+                                  "unknown '@format' value '" + std::string(fname) + "'");
+                }
+                if (fmtOk) {
+                    out.hasFormat = true;
+                    out.formatSpan = m_ast.spans[attr];
+                }
+            } else if (aname == "readonly") {
+                if (isOutput) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr],
+                                  "'@readonly' is only valid on 'StorageImage2D' parameters");
+                    continue;
+                }
+                if (ac != 0U) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr], "'@readonly' takes no arguments");
+                }
+                if ((out.imageAccessFlags & kStorageImageReadOnly) != 0U) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr], "duplicate '@readonly' attribute");
+                }
+                out.imageAccessFlags |= kStorageImageReadOnly;
+                out.accessSpan = m_ast.spans[attr];
+            } else if (aname == "writeonly") {
+                if (isOutput) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr],
+                                  "'@writeonly' is only valid on 'StorageImage2D' parameters");
+                    continue;
+                }
+                if (ac != 0U) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr], "'@writeonly' takes no arguments");
+                }
+                if ((out.imageAccessFlags & kStorageImageWriteOnly) != 0U) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr], "duplicate '@writeonly' attribute");
+                }
+                out.imageAccessFlags |= kStorageImageWriteOnly;
+                out.accessSpan = m_ast.spans[attr];
             } else {
                 m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr],
                               "unsupported shader attribute '@" + std::string(aname) + "'");
+            }
+        }
+        if ((out.imageAccessFlags & kStorageImageReadOnly) != 0U
+            && (out.imageAccessFlags & kStorageImageWriteOnly) != 0U) {
+            m_diags.error("E_SEMA_SHADER_ATTR", out.accessSpan, "'@readonly' and '@writeonly' cannot be combined");
+        }
+        if (out.hasIndex) {
+            if (stage != ShaderStage::Fragment || !isOutput) {
+                m_diags.error("E_SEMA_SHADER_ATTR", out.indexSpan, "'@index' is only valid on '@fragment' outputs");
+            } else if (!out.hasLocation || out.location != 0U) {
+                m_diags.error("E_SEMA_SHADER_ATTR", out.indexSpan, "'@index' requires '@location(0)'");
             }
         }
         if (out.interpFlags != 0U) {
@@ -6024,6 +6253,58 @@ private:
             }
             return ok;
         }
+        case ShaderBuiltIn::BaseVertex:
+        case ShaderBuiltIn::BaseInstance:
+        case ShaderBuiltIn::DrawIndex:
+        case ShaderBuiltIn::Layer:
+        case ShaderBuiltIn::ViewportIndex:
+        case ShaderBuiltIn::SampleId: {
+            const bool ok = (ty == kI32Type);
+            if (!ok) {
+                m_diags.error("E_SEMA_SHADER_TYPE", sp,
+                              "integer graphics '@builtin(...)' requires type 'i32', got '"
+                                  + m_out.types.format(ty, m_strings) + "'");
+            }
+            return ok;
+        }
+        case ShaderBuiltIn::PointSize: {
+            const bool ok = (ty == kF32Type);
+            if (!ok) {
+                m_diags.error("E_SEMA_SHADER_TYPE", sp,
+                              "'@builtin(point_size)' requires type 'f32', got '" + m_out.types.format(ty, m_strings)
+                                  + "'");
+            }
+            return ok;
+        }
+        case ShaderBuiltIn::PointCoord:
+        case ShaderBuiltIn::SamplePosition: {
+            const bool ok = m_out.types.isSimdVec(ty) && m_out.types.simdVecInfo(ty).elem == kF32Type
+                && m_out.types.simdVecInfo(ty).lanes == 2U;
+            if (!ok) {
+                m_diags.error("E_SEMA_SHADER_TYPE", sp,
+                              "'@builtin(point_coord)' / '@builtin(sample_position)' requires type 'f32x2', got '"
+                                  + m_out.types.format(ty, m_strings) + "'");
+            }
+            return ok;
+        }
+        case ShaderBuiltIn::SampleMask: {
+            const bool ok = (ty == kU32Type);
+            if (!ok) {
+                m_diags.error("E_SEMA_SHADER_TYPE", sp,
+                              "'@builtin(sample_mask)' requires type 'u32', got '" + m_out.types.format(ty, m_strings)
+                                  + "'");
+            }
+            return ok;
+        }
+        case ShaderBuiltIn::HelperInvocation: {
+            const bool ok = (ty == kBoolType);
+            if (!ok) {
+                m_diags.error("E_SEMA_SHADER_TYPE", sp,
+                              "'@builtin(helper_invocation)' requires type 'bool', got '"
+                                  + m_out.types.format(ty, m_strings) + "'");
+            }
+            return ok;
+        }
         case ShaderBuiltIn::None:
             return false;
         }
@@ -6058,11 +6339,69 @@ private:
         ki.returnType = fn.returnType;
 
         bool seenFp = false;
+        bool seenEarlyFragTests = false;
+        bool seenDepthMode = false;
+        Span depthAttrSpan{};
         const uint32_t s = m_ast.a[decl];
         const uint32_t c = m_ast.b[decl];
         for (uint32_t i = 0; i < c; ++i) {
             const NodeId item = listItem(s, i);
-            if (m_ast.kinds[item] != NodeKind::Attr || m_strings.view(m_ast.names[item]) != stageAttr) {
+            if (m_ast.kinds[item] != NodeKind::Attr) {
+                continue;
+            }
+            const std::string_view aname = m_strings.view(m_ast.names[item]);
+            if (stage == ShaderStage::Fragment && aname == "early_fragment_tests") {
+                if (seenEarlyFragTests) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[item],
+                                  "duplicate '@early_fragment_tests' attribute");
+                    continue;
+                }
+                seenEarlyFragTests = true;
+                if (m_ast.b[item] != 0U) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[item],
+                                  "'@early_fragment_tests' takes no arguments");
+                }
+                ki.earlyFragmentTests = true;
+                continue;
+            }
+            if (stage == ShaderStage::Fragment && aname == "depth") {
+                if (seenDepthMode) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[item], "duplicate '@depth' attribute");
+                    continue;
+                }
+                seenDepthMode = true;
+                depthAttrSpan = m_ast.spans[item];
+                const uint32_t as = m_ast.a[item];
+                const uint32_t ac = m_ast.b[item];
+                if (ac != 1U) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[item],
+                                  "'@depth' requires 1 mode: 'greater', 'less' or 'unchanged'");
+                    continue;
+                }
+                const NodeId arg = listItem(as, 0);
+                const NodeId valNode = (arg != kInvalidNode) ? m_ast.a[arg] : kInvalidNode;
+                if (arg == kInvalidNode || m_ast.names[arg] != kInvalidSym || valNode == kInvalidNode
+                    || (m_ast.kinds[valNode] != NodeKind::IdentExpr
+                        && m_ast.kinds[valNode] != NodeKind::DotVariantExpr)) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[item],
+                                  "'@depth' expects 'greater', 'less' or 'unchanged'");
+                    continue;
+                }
+                const std::string_view dmode = m_strings.view(m_ast.names[valNode]);
+                if (dmode == "greater") {
+                    ki.depthMode = FragmentDepthMode::Greater;
+                } else if (dmode == "less") {
+                    ki.depthMode = FragmentDepthMode::Less;
+                } else if (dmode == "unchanged") {
+                    ki.depthMode = FragmentDepthMode::Unchanged;
+                } else {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[item],
+                                  "unknown '@depth' mode '" + std::string(dmode)
+                                      + "', expected 'greater', 'less' or 'unchanged'");
+                }
+                continue;
+            }
+            if (aname != stageAttr) {
                 continue;
             }
             const uint32_t as = m_ast.a[item];
@@ -6131,6 +6470,11 @@ private:
             const TypeId pt = p.type;
             if (pt != kErrorType) {
                 const TypeKind pk = m_out.types.kindOf(pt);
+                if (pk != TypeKind::StorageImage2D && (attrs.hasFormat || attrs.imageAccessFlags != 0U)) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", attrs.hasFormat ? attrs.formatSpan : attrs.accessSpan,
+                                  "'@format', '@readonly' and '@writeonly' are only valid on 'StorageImage2D' "
+                                  "parameters");
+                }
                 if (attrs.hasLocation) {
                     if (!seenInLocs.insert(attrs.location).second) {
                         m_diags.error("E_SEMA_SHADER_ATTR", pSpan,
@@ -6213,6 +6557,16 @@ private:
                         b.bindingIdx = attrs.bindingIdx;
                         b.elemType = pt;
                         ki.bindings.push_back(b);
+                    } else if (pk == TypeKind::StorageImage2D) {
+                        KernelParamBinding b;
+                        b.kind = KernelParamBinding::Kind::StorageImage2D;
+                        b.paramIdx = paramIdx;
+                        b.setIdx = attrs.setIdx;
+                        b.bindingIdx = attrs.bindingIdx;
+                        b.elemType = pt;
+                        b.imageFormat = attrs.imageFormat;
+                        b.imageAccessFlags = attrs.imageAccessFlags;
+                        ki.bindings.push_back(b);
                     } else if (pk == TypeKind::ViewSlice) {
                         const auto& vs = m_out.types.viewSliceInfo(pt);
                         std::string reason;
@@ -6235,7 +6589,8 @@ private:
                         ki.bindings.push_back(b);
                     } else {
                         m_diags.error("E_SEMA_SHADER_TYPE", pSpan,
-                                      "'@binding' requires 'Uniform[T]', 'Sampler2D', 'Sampler2DArray' or 'view [T]'");
+                                      "'@binding' requires 'Uniform[T]', 'Sampler2D', 'Sampler2DArray', "
+                                      "'StorageImage2D' or 'view [T]'");
                     }
                 } else if (pk == TypeKind::Struct) {
                     if (ki.hasPushConstant) {
@@ -6282,6 +6637,7 @@ private:
 
         // Validate return outputs.
         bool hasVertexPosOut = false;
+        bool hasFragDepthOut = false;
         if (fn.returnType != kUnitType && fn.returnType != kErrorType) {
             if (m_out.types.kindOf(fn.returnType) == TypeKind::Struct) {
                 ki.returnIsStruct = true;
@@ -6293,7 +6649,9 @@ private:
                 } else if (si.declNode != kInvalidNode) {
                     const uint32_t ss = m_ast.a[si.declNode];
                     const uint32_t sc = m_ast.b[si.declNode];
-                    std::unordered_set<uint32_t> seenOutLocs;
+                    std::unordered_set<uint32_t> seenOutLocPlain;
+                    std::unordered_set<uint32_t> seenOutLocAnyIndexed;
+                    std::unordered_set<uint64_t> seenOutLocIndexed;
                     std::unordered_set<uint8_t> seenOutBuiltIns;
                     uint32_t fieldIdx = 0;
                     for (uint32_t i = 0; i < sc; ++i) {
@@ -6312,10 +6670,34 @@ private:
                                           "shader output field '" + std::string(m_strings.view(m_ast.names[fnode]))
                                               + "' requires exactly one of '@location(N)' or '@builtin(...)'");
                         } else if (fattrs.hasLocation) {
-                            if (!seenOutLocs.insert(fattrs.location).second) {
-                                m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[fnode],
-                                              "duplicate output '@location(" + std::to_string(fattrs.location)
-                                                  + ")' in " + stageTag + " function '" + fnName + "'");
+                            if (fattrs.hasIndex) {
+                                if (seenOutLocPlain.contains(fattrs.location)) {
+                                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[fnode],
+                                                  "cannot mix indexed and non-indexed '@location("
+                                                      + std::to_string(fattrs.location) + ")' outputs in " + stageTag
+                                                      + " function '" + fnName + "'");
+                                }
+                                const uint64_t locIdxKey = (static_cast<uint64_t>(fattrs.location) << 32U)
+                                    | static_cast<uint64_t>(fattrs.blendIndex);
+                                if (!seenOutLocIndexed.insert(locIdxKey).second) {
+                                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[fnode],
+                                                  "duplicate output '@location(" + std::to_string(fattrs.location)
+                                                      + ") @index(" + std::to_string(fattrs.blendIndex) + ")' in "
+                                                      + stageTag + " function '" + fnName + "'");
+                                }
+                                seenOutLocAnyIndexed.insert(fattrs.location);
+                            } else {
+                                if (seenOutLocAnyIndexed.contains(fattrs.location)) {
+                                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[fnode],
+                                                  "cannot mix indexed and non-indexed '@location("
+                                                      + std::to_string(fattrs.location) + ")' outputs in " + stageTag
+                                                      + " function '" + fnName + "'");
+                                }
+                                if (!seenOutLocPlain.insert(fattrs.location).second) {
+                                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[fnode],
+                                                  "duplicate output '@location(" + std::to_string(fattrs.location)
+                                                      + ")' in " + stageTag + " function '" + fnName + "'");
+                                }
                             }
                             if (!m_out.types.isShaderStageIoType(fty)) {
                                 m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[fnode],
@@ -6334,6 +6716,8 @@ private:
                             of.isBuiltIn = false;
                             of.location = fattrs.location;
                             of.interpFlags = fattrs.interpFlags;
+                            of.hasIndex = fattrs.hasIndex;
+                            of.blendIndex = fattrs.blendIndex;
                             ki.outputs.push_back(of);
                         } else if (fattrs.builtIn != ShaderBuiltIn::None) {
                             if (!seenOutBuiltIns.insert(static_cast<uint8_t>(fattrs.builtIn)).second) {
@@ -6344,6 +6728,9 @@ private:
                             (void)validateBuiltInType(fattrs.builtIn, fty, m_ast.spans[fnode]);
                             if (fattrs.builtIn == ShaderBuiltIn::Position) {
                                 hasVertexPosOut = true;
+                            }
+                            if (fattrs.builtIn == ShaderBuiltIn::FragDepth) {
+                                hasFragDepthOut = true;
                             }
                             ShaderOutputField of;
                             of.fieldIdx = fieldIdx;
@@ -6372,6 +6759,10 @@ private:
         if (stage == ShaderStage::Vertex && !hasVertexPosOut) {
             m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[decl],
                           "'@vertex' function '" + fnName + "' must output a '@builtin(position)' field");
+        }
+        if (stage == ShaderStage::Fragment && ki.depthMode != FragmentDepthMode::None && !hasFragDepthOut) {
+            m_diags.error("E_SEMA_SHADER_ATTR", depthAttrSpan,
+                          "'@depth(...)' requires a '@builtin(frag_depth)' output field");
         }
 
         fn.isKernel = true;
@@ -6719,11 +7110,12 @@ private:
                 return;
             case NodeKind::CallExpr: {
                 const TargetKind tk = m_out.nodeTargetKinds[n];
-                const bool stageOnlyCall =
-                    (tk == TargetKind::GpuDiscard || tk == TargetKind::GpuBarrier || tk == TargetKind::GpuMemoryBarrier
-                     || tk == TargetKind::GpuAtomic || tk == TargetKind::SamplerSample
-                     || tk == TargetKind::SamplerSampleLod || tk == TargetKind::SamplerSize
-                     || tk == TargetKind::SamplerTexelFetch || tk == TargetKind::UniformGet);
+                const bool stageOnlyCall = (tk == TargetKind::GpuDiscard || tk == TargetKind::GpuBarrier
+                                            || tk == TargetKind::GpuMemoryBarrier || tk == TargetKind::GpuAtomic
+                                            || tk == TargetKind::SamplerSample || tk == TargetKind::SamplerSampleLod
+                                            || tk == TargetKind::SamplerSize || tk == TargetKind::SamplerTexelFetch
+                                            || tk == TargetKind::StorageImageLoad || tk == TargetKind::StorageImageStore
+                                            || tk == TargetKind::StorageImageSize || tk == TargetKind::UniformGet);
                 if (!isKernelAllowedCallTarget(tk) || stageOnlyCall) {
                     m_diags.error("E_SEMA_KERNEL_UNSUPPORTED_CALL", m_ast.spans[n],
                                   "shader helper function '" + hname + "' forbids this call");
@@ -7118,6 +7510,9 @@ private:
         case TargetKind::SamplerSampleLod:
         case TargetKind::SamplerSize:
         case TargetKind::SamplerTexelFetch:
+        case TargetKind::StorageImageLoad:
+        case TargetKind::StorageImageStore:
+        case TargetKind::StorageImageSize:
         case TargetKind::UniformGet:
         case TargetKind::SimdExtract:
         case TargetKind::SimdInsert:
@@ -7185,10 +7580,11 @@ private:
         for (const auto& b : ki.bindings) {
             if (b.kind == KernelParamBinding::Kind::UniformBuffer || b.kind == KernelParamBinding::Kind::Sampler2D
                 || b.kind == KernelParamBinding::Kind::Sampler2DArray
+                || b.kind == KernelParamBinding::Kind::StorageImage2D
                 || b.kind == KernelParamBinding::Kind::BuiltInInput) {
                 m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[kArg],
-                              "'Shader.dispatch_cpu' does not support '@builtin(...)', 'Uniform[T]', 'Sampler2D' or "
-                              "'Sampler2DArray' parameters");
+                              "'Shader.dispatch_cpu' does not support '@builtin(...)', 'Uniform[T]', 'Sampler2D', "
+                              "'Sampler2DArray' or 'StorageImage2D' parameters");
                 for (uint32_t i = 2U; i < argCount; ++i) {
                     (void)checkExpr(m_ast.a[listItem(argStart, i)], kErrorType);
                 }
@@ -7393,6 +7789,164 @@ private:
         }
         m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[id],
                       "unknown method '" + std::string(mname) + "' on '" + tname + "'");
+        checkAllArgsFallback();
+        return kErrorType;
+    }
+
+    TypeId storageImageTexelType(StorageImageFormat fmt)
+    {
+        switch (fmt) {
+        case StorageImageFormat::R32u:
+        case StorageImageFormat::Rgba8u:
+        case StorageImageFormat::Rgba16u:
+        case StorageImageFormat::Rgba32u:
+            return m_out.types.internSimdVec(kU32Type, 4U);
+        case StorageImageFormat::R32i:
+        case StorageImageFormat::Rgba8i:
+        case StorageImageFormat::Rgba16i:
+        case StorageImageFormat::Rgba32i:
+            return m_out.types.internSimdVec(kI32Type, 4U);
+        default:
+            return m_out.types.internSimdVec(kF32Type, 4U);
+        }
+    }
+
+    TypeId checkStorageImageCall(NodeId id, std::string_view mname, uint32_t s, uint32_t c)
+    {
+        const TypeId f32x4Ty = m_out.types.internSimdVec(kF32Type, 4U);
+        const TypeId i32x2Ty = m_out.types.internSimdVec(kI32Type, 2U);
+        const TypeId u32x2Ty = m_out.types.internSimdVec(kU32Type, 2U);
+
+        auto checkAllArgsFallback = [&]() {
+            for (uint32_t i = 0; i < c; ++i) {
+                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+            }
+        };
+        auto checkNoInoutArgs = [&]() {
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId argNode = listItem(s, i);
+                if ((m_ast.flags[argNode] & kFlagInout) != 0U) {
+                    m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[argNode],
+                                  "'StorageImage2D." + std::string(mname) + "' argument cannot be 'inout'");
+                }
+            }
+        };
+        auto findImageBinding = [&](NodeId imgExpr, StorageImageFormat& outFmt, uint8_t& outAccess) -> bool {
+            if (!m_inKernel || m_curFnIdx >= m_out.fns.size()) {
+                return false;
+            }
+            const uint32_t kIdx = m_out.fns[m_curFnIdx].kernelIdx;
+            if (kIdx >= m_out.kernels.size()) {
+                return false;
+            }
+            if (imgExpr == kInvalidNode || m_out.nodeTargetKinds[imgExpr] != TargetKind::Local) {
+                return false;
+            }
+            const uint32_t lid = m_out.nodeTargets[imgExpr];
+            const auto& fn = m_out.fns[m_curFnIdx];
+            for (const auto& b : m_out.kernels[kIdx].bindings) {
+                if (b.kind == KernelParamBinding::Kind::StorageImage2D && b.paramIdx < fn.params.size()
+                    && fn.params[b.paramIdx].localId == lid) {
+                    outFmt = b.imageFormat;
+                    outAccess = b.imageAccessFlags;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        if (mname == "image_load") {
+            if (!m_inKernel) {
+                m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                              "'StorageImage2D.image_load' is only allowed inside shader functions");
+            }
+            checkNoInoutArgs();
+            if (c != 2U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'StorageImage2D.image_load' takes 2 arguments (img, coord)");
+                checkAllArgsFallback();
+                return f32x4Ty;
+            }
+            const NodeId imgExpr = m_ast.a[listItem(s, 0)];
+            const TypeId t0 = checkExpr(imgExpr, kStorageImage2DType);
+            const TypeId t1 = checkExpr(m_ast.a[listItem(s, 1)], i32x2Ty);
+            checkAssignable(kStorageImage2DType, t0, m_ast.spans[listItem(s, 0)], "StorageImage2D.image_load image");
+            checkAssignable(i32x2Ty, t1, m_ast.spans[listItem(s, 1)], "StorageImage2D.image_load coord");
+            StorageImageFormat fmt = StorageImageFormat::Rgba8;
+            uint8_t access = 0U;
+            if (findImageBinding(imgExpr, fmt, access)) {
+                if ((access & kStorageImageWriteOnly) != 0U) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[id],
+                                  "cannot call 'StorageImage2D.image_load' on a '@writeonly' storage image");
+                }
+            } else if (m_inKernel && t0 == kStorageImage2DType) {
+                m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[listItem(s, 0)],
+                              "'StorageImage2D.image_load' requires a 'StorageImage2D' shader parameter");
+            }
+            const TypeId texelTy = storageImageTexelType(fmt);
+            setNode(id, texelTy, TargetKind::StorageImageLoad, static_cast<uint32_t>(fmt));
+            return texelTy;
+        }
+        if (mname == "image_store") {
+            if (!m_inKernel) {
+                m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                              "'StorageImage2D.image_store' is only allowed inside shader functions");
+            }
+            checkNoInoutArgs();
+            if (c != 3U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'StorageImage2D.image_store' takes 3 arguments (img, coord, value)");
+                checkAllArgsFallback();
+                return kUnitType;
+            }
+            const NodeId imgExpr = m_ast.a[listItem(s, 0)];
+            const TypeId t0 = checkExpr(imgExpr, kStorageImage2DType);
+            checkAssignable(kStorageImage2DType, t0, m_ast.spans[listItem(s, 0)], "StorageImage2D.image_store image");
+            StorageImageFormat fmt = StorageImageFormat::Rgba8;
+            uint8_t access = 0U;
+            if (findImageBinding(imgExpr, fmt, access)) {
+                if ((access & kStorageImageReadOnly) != 0U) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[id],
+                                  "cannot call 'StorageImage2D.image_store' on a '@readonly' storage image");
+                }
+            } else if (m_inKernel && t0 == kStorageImage2DType) {
+                m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[listItem(s, 0)],
+                              "'StorageImage2D.image_store' requires a 'StorageImage2D' shader parameter");
+            }
+            const TypeId texelTy = storageImageTexelType(fmt);
+            const TypeId t1 = checkExpr(m_ast.a[listItem(s, 1)], i32x2Ty);
+            const TypeId t2 = checkExpr(m_ast.a[listItem(s, 2)], texelTy);
+            checkAssignable(i32x2Ty, t1, m_ast.spans[listItem(s, 1)], "StorageImage2D.image_store coord");
+            checkAssignable(texelTy, t2, m_ast.spans[listItem(s, 2)], "StorageImage2D.image_store value");
+            setNode(id, kUnitType, TargetKind::StorageImageStore, static_cast<uint32_t>(fmt));
+            return kUnitType;
+        }
+        if (mname == "image_size") {
+            if (!m_inKernel) {
+                m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                              "'StorageImage2D.image_size' is only allowed inside shader functions");
+            }
+            checkNoInoutArgs();
+            if (c != 1U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'StorageImage2D.image_size' takes 1 argument (img)");
+                checkAllArgsFallback();
+                return u32x2Ty;
+            }
+            const NodeId imgExpr = m_ast.a[listItem(s, 0)];
+            const TypeId t0 = checkExpr(imgExpr, kStorageImage2DType);
+            checkAssignable(kStorageImage2DType, t0, m_ast.spans[listItem(s, 0)], "StorageImage2D.image_size image");
+            StorageImageFormat fmt = StorageImageFormat::Rgba8;
+            uint8_t access = 0U;
+            if (!findImageBinding(imgExpr, fmt, access) && m_inKernel && t0 == kStorageImage2DType) {
+                m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[listItem(s, 0)],
+                              "'StorageImage2D.image_size' requires a 'StorageImage2D' shader parameter");
+            }
+            setNode(id, u32x2Ty, TargetKind::StorageImageSize, 0U);
+            return u32x2Ty;
+        }
+        m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[id],
+                      "unknown method '" + std::string(mname) + "' on 'StorageImage2D'");
         checkAllArgsFallback();
         return kErrorType;
     }
@@ -9922,7 +10476,8 @@ private:
                                 continue;
                             }
                             const std::string_view aname = m_strings.view(m_ast.names[ait]);
-                            if (aname == "extern" || aname == "compute" || aname == "vertex" || aname == "fragment") {
+                            if (aname == "extern" || aname == "compute" || aname == "vertex" || aname == "fragment"
+                                || aname == "early_fragment_tests" || aname == "depth") {
                                 m_diags.error("E_SEMA_IMPL_ATTR_UNSUPPORTED", m_ast.spans[ait],
                                               "method '" + std::string(m_strings.view(mname))
                                                   + "' inside 'impl' cannot use '@extern' or shader attributes");
@@ -17192,8 +17747,9 @@ private:
                 || sv == "WeakBox" || sv == "CPtr" || sv == "CError" || sv == "CppError" || sv == "Vec"
                 || sv == "String" || sv == "BumpArena" || sv == "TempVec" || sv == "TempStr" || sv == "Id"
                 || sv == "fmt" || sv == "Shader" || sv == "gpu" || sv == "Uniform" || sv == "Sampler2D"
-                || sv == "Sampler2DArray" || sv == "Sys" || sv == "target" || sv == "TargetOs" || sv == "TargetArch"
-                || lookupBuiltinCap(sv) != kInvalidCap || resolveBuiltinTypeName(sv) != kErrorType) {
+                || sv == "Sampler2DArray" || sv == "StorageImage2D" || sv == "Sys" || sv == "target" || sv == "TargetOs"
+                || sv == "TargetArch" || lookupBuiltinCap(sv) != kInvalidCap
+                || resolveBuiltinTypeName(sv) != kErrorType) {
                 m_diags.error("E_SEMA_NOT_A_VALUE", m_ast.spans[id],
                               "'" + std::string(sv) + "' is a type, module or function, not a value");
                 return kErrorType;
@@ -26896,6 +27452,9 @@ private:
                 }
                 if (qname == "Sampler2DArray") {
                     return checkSamplerCall(id, /*isArray=*/true, mname, s, c);
+                }
+                if (qname == "StorageImage2D") {
+                    return checkStorageImageCall(id, mname, s, c);
                 }
                 if (qname == "Uniform" && mname == "get") {
                     if (!m_inKernel) {

@@ -60,8 +60,11 @@ inline constexpr uint16_t kOpCompositeExtract = 81U;
 inline constexpr uint16_t kOpImageSampleImplicitLod = 87U;
 inline constexpr uint16_t kOpImageSampleExplicitLod = 88U;
 inline constexpr uint16_t kOpImageFetch = 95U;
+inline constexpr uint16_t kOpImageRead = 98U;
+inline constexpr uint16_t kOpImageWrite = 99U;
 inline constexpr uint16_t kOpImage = 100U;
 inline constexpr uint16_t kOpImageQuerySizeLod = 103U;
+inline constexpr uint16_t kOpImageQuerySize = 104U;
 inline constexpr uint16_t kOpConvertFToU = 109U;
 inline constexpr uint16_t kOpConvertFToS = 110U;
 inline constexpr uint16_t kOpConvertSToF = 111U;
@@ -145,7 +148,11 @@ inline constexpr uint16_t kOpUnreachable = 255U;
 // SPIR-V enum constants.
 inline constexpr uint32_t kCapShader = 1U;
 inline constexpr uint32_t kCapSampleRateShading = 35U;
+inline constexpr uint32_t kCapStorageImageExtendedFormats = 49U;
 inline constexpr uint32_t kCapImageQuery = 50U;
+inline constexpr uint32_t kCapShaderLayer = 69U;
+inline constexpr uint32_t kCapShaderViewportIndex = 70U;
+inline constexpr uint32_t kCapDrawParameters = 4427U;
 inline constexpr uint32_t kCapDenormFlushToZero = 4465U;
 inline constexpr uint32_t kCapSignedZeroInfNanPreserve = 4466U;
 inline constexpr uint32_t kCapRoundingModeRTE = 4467U;
@@ -156,7 +163,11 @@ inline constexpr uint32_t kExecModelVertex = 0U;
 inline constexpr uint32_t kExecModelFragment = 4U;
 inline constexpr uint32_t kExecModelGlCompute = 5U;
 inline constexpr uint32_t kExecModeOriginUpperLeft = 7U;
+inline constexpr uint32_t kExecModeEarlyFragmentTests = 9U;
 inline constexpr uint32_t kExecModeDepthReplacing = 12U;
+inline constexpr uint32_t kExecModeDepthGreater = 14U;
+inline constexpr uint32_t kExecModeDepthLess = 15U;
+inline constexpr uint32_t kExecModeDepthUnchanged = 16U;
 inline constexpr uint32_t kExecModeLocalSize = 17U;
 inline constexpr uint32_t kExecModeDenormFlushToZero = 4460U;
 inline constexpr uint32_t kExecModeSignedZeroInfNanPreserve = 4461U;
@@ -179,16 +190,26 @@ inline constexpr uint32_t kDecFlat = 14U;
 inline constexpr uint32_t kDecCentroid = 16U;
 inline constexpr uint32_t kDecSample = 17U;
 inline constexpr uint32_t kDecNonWritable = 24U;
+inline constexpr uint32_t kDecNonReadable = 25U;
 inline constexpr uint32_t kDecLocation = 30U;
+inline constexpr uint32_t kDecIndex = 32U;
 inline constexpr uint32_t kDecBinding = 33U;
 inline constexpr uint32_t kDecDescriptorSet = 34U;
 inline constexpr uint32_t kDecOffset = 35U;
 inline constexpr uint32_t kDecNoContraction = 42U;
 
 inline constexpr uint32_t kBuiltInPosition = 0U;
+inline constexpr uint32_t kBuiltInPointSize = 1U;
+inline constexpr uint32_t kBuiltInLayer = 9U;
+inline constexpr uint32_t kBuiltInViewportIndex = 10U;
 inline constexpr uint32_t kBuiltInFragCoord = 15U;
+inline constexpr uint32_t kBuiltInPointCoord = 16U;
 inline constexpr uint32_t kBuiltInFrontFacing = 17U;
+inline constexpr uint32_t kBuiltInSampleId = 18U;
+inline constexpr uint32_t kBuiltInSamplePosition = 19U;
+inline constexpr uint32_t kBuiltInSampleMask = 20U;
 inline constexpr uint32_t kBuiltInFragDepth = 22U;
+inline constexpr uint32_t kBuiltInHelperInvocation = 23U;
 inline constexpr uint32_t kBuiltInNumWorkgroups = 24U;
 inline constexpr uint32_t kBuiltInWorkgroupId = 26U;
 inline constexpr uint32_t kBuiltInLocalInvocationId = 27U;
@@ -196,6 +217,24 @@ inline constexpr uint32_t kBuiltInGlobalInvocationId = 28U;
 inline constexpr uint32_t kBuiltInLocalInvocationIndex = 29U;
 inline constexpr uint32_t kBuiltInVertexIndex = 42U;
 inline constexpr uint32_t kBuiltInInstanceIndex = 43U;
+inline constexpr uint32_t kBuiltInBaseVertex = 4424U;
+inline constexpr uint32_t kBuiltInBaseInstance = 4425U;
+inline constexpr uint32_t kBuiltInDrawIndex = 4426U;
+
+inline constexpr uint32_t kImgFmtRgba32f = 1U;
+inline constexpr uint32_t kImgFmtRgba16f = 2U;
+inline constexpr uint32_t kImgFmtR32f = 3U;
+inline constexpr uint32_t kImgFmtRgba8 = 4U;
+inline constexpr uint32_t kImgFmtRgba8Snorm = 5U;
+inline constexpr uint32_t kImgFmtRg32f = 6U;
+inline constexpr uint32_t kImgFmtRgba32i = 21U;
+inline constexpr uint32_t kImgFmtRgba16i = 22U;
+inline constexpr uint32_t kImgFmtRgba8i = 23U;
+inline constexpr uint32_t kImgFmtR32i = 24U;
+inline constexpr uint32_t kImgFmtRgba32ui = 30U;
+inline constexpr uint32_t kImgFmtRgba16ui = 31U;
+inline constexpr uint32_t kImgFmtRgba8ui = 32U;
+inline constexpr uint32_t kImgFmtR32ui = 33U;
 
 inline constexpr uint32_t kScopeDevice = 1U;
 inline constexpr uint32_t kScopeWorkgroup = 2U;
@@ -399,17 +438,25 @@ public:
                     res.error = m_error;
                     return res;
                 }
-                const uint32_t ptrIn = getPointerType(kStorageInput, valSpvTy);
+                const bool isSampleMask =
+                    (bind.kind == KernelParamBinding::Kind::BuiltInInput && bind.builtIn == ShaderBuiltIn::SampleMask);
+                const uint32_t varSpvTy = isSampleMask ? getFixedArrayType(valSpvTy, 1ULL) : valSpvTy;
+                const uint32_t ptrIn = getPointerType(kStorageInput, varSpvTy);
                 const uint32_t varId = nextId();
                 emitInst(m_secTypes, kOpVariable, {ptrIn, varId, kStorageInput});
                 if (bind.kind == KernelParamBinding::Kind::StageInput) {
                     emitInst(m_secAnnot, kOpDecorate, {varId, kDecLocation, bind.location});
                     emitInterpDecorations(varId, bind.interpFlags);
                 } else {
+                    ensureBuiltInCap(bind.builtIn);
                     emitInst(m_secAnnot, kOpDecorate, {varId, kDecBuiltIn, spvBuiltInCode(bind.builtIn)});
+                    if (m_ki.stage == ShaderStage::Fragment && builtInNeedsFragFlat(bind.builtIn)) {
+                        emitInst(m_secAnnot, kOpDecorate, {varId, kDecFlat});
+                    }
                 }
                 entryInterface.push_back(varId);
-                m_inputVarByParam[bind.paramIdx] = StageVarBinding{varId, valSpvTy, bind.elemType};
+                m_inputVarByParam[bind.paramIdx] =
+                    StageVarBinding{varId, valSpvTy, bind.elemType, varSpvTy, isSampleMask};
             } else if (bind.kind == KernelParamBinding::Kind::UniformBuffer) {
                 const uint32_t uboBlkTy = emitUniformBlockStructType(bind.elemType);
                 if (!m_error.empty()) {
@@ -435,6 +482,21 @@ public:
                 emitInst(m_secAnnot, kOpDecorate, {varId, kDecBinding, bind.bindingIdx});
                 entryInterface.push_back(varId);
                 m_samplerByLocal[paramLocal] = SamplerBinding{varId, imgTy, siTy, isArr};
+            } else if (bind.kind == KernelParamBinding::Kind::StorageImage2D) {
+                const uint32_t imgTy = getStorageImage2DType(bind.imageFormat);
+                const uint32_t ptrImg = getPointerType(kStorageUniformConstant, imgTy);
+                const uint32_t varId = nextId();
+                emitInst(m_secTypes, kOpVariable, {ptrImg, varId, kStorageUniformConstant});
+                emitInst(m_secAnnot, kOpDecorate, {varId, kDecDescriptorSet, bind.setIdx});
+                emitInst(m_secAnnot, kOpDecorate, {varId, kDecBinding, bind.bindingIdx});
+                if ((bind.imageAccessFlags & kStorageImageReadOnly) != 0U) {
+                    emitInst(m_secAnnot, kOpDecorate, {varId, kDecNonWritable});
+                }
+                if ((bind.imageAccessFlags & kStorageImageWriteOnly) != 0U) {
+                    emitInst(m_secAnnot, kOpDecorate, {varId, kDecNonReadable});
+                }
+                entryInterface.push_back(varId);
+                m_storageImgByLocal[paramLocal] = StorageImageBinding{varId, imgTy, bind.imageFormat};
             }
         }
 
@@ -447,20 +509,26 @@ public:
                     res.error = m_error;
                     return res;
                 }
-                const uint32_t ptrOut = getPointerType(kStorageOutput, outSpvTy);
+                const bool isSampleMask = (out.isBuiltIn && out.builtIn == ShaderBuiltIn::SampleMask);
+                const uint32_t varSpvTy = isSampleMask ? getFixedArrayType(outSpvTy, 1ULL) : outSpvTy;
+                const uint32_t ptrOut = getPointerType(kStorageOutput, varSpvTy);
                 const uint32_t varId = nextId();
                 emitInst(m_secTypes, kOpVariable, {ptrOut, varId, kStorageOutput});
                 if (out.isBuiltIn) {
+                    ensureBuiltInCap(out.builtIn);
                     emitInst(m_secAnnot, kOpDecorate, {varId, kDecBuiltIn, spvBuiltInCode(out.builtIn)});
                     if (out.builtIn == ShaderBuiltIn::FragDepth) {
                         writesFragDepth = true;
                     }
                 } else {
                     emitInst(m_secAnnot, kOpDecorate, {varId, kDecLocation, out.location});
+                    if (out.hasIndex) {
+                        emitInst(m_secAnnot, kOpDecorate, {varId, kDecIndex, out.blendIndex});
+                    }
                     emitInterpDecorations(varId, out.interpFlags);
                 }
                 entryInterface.push_back(varId);
-                m_outputVars.push_back(StageVarBinding{varId, outSpvTy, out.type});
+                m_outputVars.push_back(StageVarBinding{varId, outSpvTy, out.type, varSpvTy, isSampleMask});
             }
         }
 
@@ -497,8 +565,18 @@ public:
             emitInst(m_secExecModes, kOpExecutionMode, {m_mainFnId, kExecModeLocalSize, m_ki.wgX, m_ki.wgY, m_ki.wgZ});
         } else if (m_ki.stage == ShaderStage::Fragment) {
             emitInst(m_secExecModes, kOpExecutionMode, {m_mainFnId, kExecModeOriginUpperLeft});
+            if (m_ki.earlyFragmentTests) {
+                emitInst(m_secExecModes, kOpExecutionMode, {m_mainFnId, kExecModeEarlyFragmentTests});
+            }
             if (writesFragDepth) {
                 emitInst(m_secExecModes, kOpExecutionMode, {m_mainFnId, kExecModeDepthReplacing});
+                if (m_ki.depthMode == FragmentDepthMode::Greater) {
+                    emitInst(m_secExecModes, kOpExecutionMode, {m_mainFnId, kExecModeDepthGreater});
+                } else if (m_ki.depthMode == FragmentDepthMode::Less) {
+                    emitInst(m_secExecModes, kOpExecutionMode, {m_mainFnId, kExecModeDepthLess});
+                } else if (m_ki.depthMode == FragmentDepthMode::Unchanged) {
+                    emitInst(m_secExecModes, kOpExecutionMode, {m_mainFnId, kExecModeDepthUnchanged});
+                }
             }
         }
         if (exactFp) {
@@ -539,14 +617,24 @@ public:
                 const uint32_t pushVal = emitLoadPushStruct(m_ki.pushType);
                 m_nodeSpvId[argNode] = pushVal;
             } else if (const auto inIt = m_inputVarByParam.find(paramIdx); inIt != m_inputVarByParam.end()) {
-                const uint32_t loaded = nextId();
-                emitInst(m_fnBody, kOpLoad, {inIt->second.spvTy, loaded, inIt->second.varId});
-                m_nodeSpvId[argNode] = loaded;
+                if (inIt->second.isSampleMask) {
+                    const uint32_t loadedArr = nextId();
+                    emitInst(m_fnBody, kOpLoad, {inIt->second.varSpvTy, loadedArr, inIt->second.varId});
+                    const uint32_t extracted = nextId();
+                    emitInst(m_fnBody, kOpCompositeExtract, {inIt->second.spvTy, extracted, loadedArr, 0U});
+                    m_nodeSpvId[argNode] = extracted;
+                } else {
+                    const uint32_t loaded = nextId();
+                    emitInst(m_fnBody, kOpLoad, {inIt->second.spvTy, loaded, inIt->second.varId});
+                    m_nodeSpvId[argNode] = loaded;
+                }
             } else if (const auto uboIt = m_uboByParam.find(paramIdx); uboIt != m_uboByParam.end()) {
                 const uint32_t uboVal = emitLoadUniformStruct(uboIt->second.varId, uboIt->second.structType);
                 m_nodeSpvId[argNode] = uboVal;
             } else if (const auto sampIt = m_samplerByLocal.find(localId); sampIt != m_samplerByLocal.end()) {
                 m_samplerByNode[argNode] = sampIt->second;
+            } else if (const auto imgIt = m_storageImgByLocal.find(localId); imgIt != m_storageImgByLocal.end()) {
+                m_storageImgByNode[argNode] = imgIt->second;
             } else if (m_ssboByLocal.contains(localId)) {
                 m_ssboByNode[argNode] = m_ssboByLocal[localId];
             }
@@ -627,6 +715,8 @@ private:
         uint32_t varId = 0;
         uint32_t spvTy = 0;
         TypeId striaType = kErrorType;
+        uint32_t varSpvTy = 0;
+        bool isSampleMask = false;
     };
 
     struct UboBinding
@@ -641,6 +731,13 @@ private:
         uint32_t imgTy = 0;
         uint32_t sampledImgTy = 0;
         bool isArray = false;
+    };
+
+    struct StorageImageBinding
+    {
+        uint32_t varId = 0;
+        uint32_t imgTy = 0;
+        StorageImageFormat format = StorageImageFormat::Rgba8;
     };
 
     struct LoopTarget
@@ -706,8 +803,13 @@ private:
     uint32_t m_sampledImg2DTy = 0;
     uint32_t m_img2DArrayTy = 0;
     uint32_t m_sampledImg2DArrayTy = 0;
+    std::unordered_map<uint64_t, uint32_t> m_storageImg2DCache;
     bool m_hasCapImageQuery = false;
     bool m_hasCapSampleRateShading = false;
+    bool m_hasCapDrawParameters = false;
+    bool m_hasCapShaderLayer = false;
+    bool m_hasCapShaderViewportIndex = false;
+    bool m_hasCapStorageImageExtFmts = false;
 
     std::vector<std::pair<std::vector<uint32_t>, uint32_t>> m_fnTypeCache;
     std::unordered_map<uint32_t, uint32_t> m_helperFnId;
@@ -720,6 +822,8 @@ private:
     std::unordered_map<uint32_t, UboBinding> m_uboByParam;
     std::unordered_map<uint32_t, SamplerBinding> m_samplerByLocal;
     std::unordered_map<RvsdgNodeId, SamplerBinding> m_samplerByNode;
+    std::unordered_map<uint32_t, StorageImageBinding> m_storageImgByLocal;
+    std::unordered_map<RvsdgNodeId, StorageImageBinding> m_storageImgByNode;
     std::vector<StageVarBinding> m_outputVars;
     std::unordered_map<uint32_t, SsboBinding> m_ssboByLocal;
     std::unordered_map<RvsdgNodeId, SsboBinding> m_ssboByNode;
@@ -838,11 +942,12 @@ private:
     static bool spvHasResultId(uint16_t op)
     {
         return op == kOpLoad || op == kOpPhi || op == kOpFunctionCall || op == kOpImageSampleImplicitLod
-            || op == kOpImageSampleExplicitLod || op == kOpImageFetch || op == kOpImage || op == kOpImageQuerySizeLod
-            || op == kOpDPdx || op == kOpDPdy || op == kOpFwidth || op == kOpAtomicLoad || op == kOpAtomicExchange
-            || op == kOpAtomicCompareExchange || op == kOpAtomicIAdd || op == kOpAtomicSMin || op == kOpAtomicUMin
-            || op == kOpAtomicSMax || op == kOpAtomicUMax || op == kOpAtomicAnd || op == kOpAtomicOr
-            || op == kOpAtomicXor || isSpvPureCseOp(op);
+            || op == kOpImageSampleExplicitLod || op == kOpImageFetch || op == kOpImageRead || op == kOpImage
+            || op == kOpImageQuerySizeLod || op == kOpImageQuerySize || op == kOpDPdx || op == kOpDPdy
+            || op == kOpFwidth || op == kOpAtomicLoad || op == kOpAtomicExchange || op == kOpAtomicCompareExchange
+            || op == kOpAtomicIAdd || op == kOpAtomicSMin || op == kOpAtomicUMin || op == kOpAtomicSMax
+            || op == kOpAtomicUMax || op == kOpAtomicAnd || op == kOpAtomicOr || op == kOpAtomicXor
+            || isSpvPureCseOp(op);
     }
 
     static bool spvOperandIsId(uint16_t op, uint32_t opIdx)
@@ -858,6 +963,7 @@ private:
             return opIdx == 0U;
         case kOpBranchConditional:
         case kOpControlBarrier:
+        case kOpImageWrite:
             return opIdx <= 2U;
         case kOpSelectionMerge:
             return opIdx == 0U;
@@ -870,6 +976,7 @@ private:
             return opIdx <= 3U;
         case kOpLoad:
         case kOpImage:
+        case kOpImageQuerySize:
             return opIdx == 2U;
         case kOpCompositeExtract:
         case kOpArrayLength:
@@ -877,6 +984,7 @@ private:
         case kOpVectorShuffle:
         case kOpImageSampleImplicitLod:
         case kOpImageQuerySizeLod:
+        case kOpImageRead:
             return opIdx == 2U || opIdx == 3U;
         case kOpImageSampleExplicitLod:
         case kOpImageFetch:
@@ -1437,15 +1545,7 @@ private:
             if (!m_error.empty()) {
                 return 0;
             }
-            const uint64_t key = (static_cast<uint64_t>(elemSpv) << 32U) ^ (ai.length * 1099511628211ULL);
-            if (const auto it = m_arrTypeCache.find(key); it != m_arrTypeCache.end()) {
-                return it->second;
-            }
-            const uint32_t lenId = getConstU32(static_cast<uint32_t>(ai.length));
-            const uint32_t id = nextId();
-            emitInst(m_secTypes, kOpTypeArray, {id, elemSpv, lenId});
-            m_arrTypeCache[key] = id;
-            return id;
+            return getFixedArrayType(elemSpv, ai.length);
         }
         case TypeKind::Struct: {
             if (const auto it = m_structTypeCache.find(ty); it != m_structTypeCache.end()) {
@@ -1473,6 +1573,19 @@ private:
             fail("unsupported SPIR-V type '" + m_sema.types.format(ty, m_strings) + "'");
             return 0;
         }
+    }
+
+    uint32_t getFixedArrayType(uint32_t elemSpv, uint64_t length)
+    {
+        const uint64_t key = (static_cast<uint64_t>(elemSpv) << 32U) ^ (length * 1099511628211ULL);
+        if (const auto it = m_arrTypeCache.find(key); it != m_arrTypeCache.end()) {
+            return it->second;
+        }
+        const uint32_t lenId = getConstU32(static_cast<uint32_t>(length));
+        const uint32_t id = nextId();
+        emitInst(m_secTypes, kOpTypeArray, {id, elemSpv, lenId});
+        m_arrTypeCache[key] = id;
+        return id;
     }
 
     uint32_t emitPushBlockStructType(TypeId pushTy)
@@ -1510,10 +1623,38 @@ private:
             return kBuiltInNumWorkgroups;
         case ShaderBuiltIn::LocalInvocationIndex:
             return kBuiltInLocalInvocationIndex;
+        case ShaderBuiltIn::BaseVertex:
+            return kBuiltInBaseVertex;
+        case ShaderBuiltIn::BaseInstance:
+            return kBuiltInBaseInstance;
+        case ShaderBuiltIn::DrawIndex:
+            return kBuiltInDrawIndex;
+        case ShaderBuiltIn::PointSize:
+            return kBuiltInPointSize;
+        case ShaderBuiltIn::Layer:
+            return kBuiltInLayer;
+        case ShaderBuiltIn::ViewportIndex:
+            return kBuiltInViewportIndex;
+        case ShaderBuiltIn::PointCoord:
+            return kBuiltInPointCoord;
+        case ShaderBuiltIn::SampleId:
+            return kBuiltInSampleId;
+        case ShaderBuiltIn::SamplePosition:
+            return kBuiltInSamplePosition;
+        case ShaderBuiltIn::SampleMask:
+            return kBuiltInSampleMask;
+        case ShaderBuiltIn::HelperInvocation:
+            return kBuiltInHelperInvocation;
         case ShaderBuiltIn::None:
             return 0U;
         }
         return 0U;
+    }
+
+    static bool builtInNeedsFragFlat(ShaderBuiltIn bi)
+    {
+        return bi == ShaderBuiltIn::Layer || bi == ShaderBuiltIn::ViewportIndex || bi == ShaderBuiltIn::SampleId
+            || bi == ShaderBuiltIn::SampleMask;
     }
 
     void ensureImageQueryCap()
@@ -1529,6 +1670,51 @@ private:
         if (!m_hasCapSampleRateShading) {
             m_hasCapSampleRateShading = true;
             emitInst(m_secCaps, kOpCapability, {kCapSampleRateShading});
+        }
+    }
+
+    void ensureDrawParametersCap()
+    {
+        if (!m_hasCapDrawParameters) {
+            m_hasCapDrawParameters = true;
+            emitInst(m_secCaps, kOpCapability, {kCapDrawParameters});
+        }
+    }
+
+    void ensureShaderLayerCap()
+    {
+        if (!m_hasCapShaderLayer) {
+            m_hasCapShaderLayer = true;
+            emitInst(m_secCaps, kOpCapability, {kCapShaderLayer});
+        }
+    }
+
+    void ensureShaderViewportIndexCap()
+    {
+        if (!m_hasCapShaderViewportIndex) {
+            m_hasCapShaderViewportIndex = true;
+            emitInst(m_secCaps, kOpCapability, {kCapShaderViewportIndex});
+        }
+    }
+
+    void ensureStorageImageExtFmtsCap()
+    {
+        if (!m_hasCapStorageImageExtFmts) {
+            m_hasCapStorageImageExtFmts = true;
+            emitInst(m_secCaps, kOpCapability, {kCapStorageImageExtendedFormats});
+        }
+    }
+
+    void ensureBuiltInCap(ShaderBuiltIn bi)
+    {
+        if (bi == ShaderBuiltIn::BaseVertex || bi == ShaderBuiltIn::BaseInstance || bi == ShaderBuiltIn::DrawIndex) {
+            ensureDrawParametersCap();
+        } else if (bi == ShaderBuiltIn::Layer) {
+            ensureShaderLayerCap();
+        } else if (bi == ShaderBuiltIn::ViewportIndex) {
+            ensureShaderViewportIndexCap();
+        } else if (bi == ShaderBuiltIn::SampleId || bi == ShaderBuiltIn::SamplePosition) {
+            ensureSampleRateShadingCap();
         }
     }
 
@@ -1715,6 +1901,74 @@ private:
             emitInst(m_secTypes, kOpTypeSampledImage, {slot, imgTy});
         }
         return slot;
+    }
+
+    static uint32_t spvStorageImageFormatCode(StorageImageFormat fmt)
+    {
+        switch (fmt) {
+        case StorageImageFormat::Rgba8:
+            return kImgFmtRgba8;
+        case StorageImageFormat::Rgba8Snorm:
+            return kImgFmtRgba8Snorm;
+        case StorageImageFormat::Rgba16f:
+            return kImgFmtRgba16f;
+        case StorageImageFormat::Rgba32f:
+            return kImgFmtRgba32f;
+        case StorageImageFormat::R32f:
+            return kImgFmtR32f;
+        case StorageImageFormat::Rg32f:
+            return kImgFmtRg32f;
+        case StorageImageFormat::R32u:
+            return kImgFmtR32ui;
+        case StorageImageFormat::Rgba8u:
+            return kImgFmtRgba8ui;
+        case StorageImageFormat::Rgba16u:
+            return kImgFmtRgba16ui;
+        case StorageImageFormat::Rgba32u:
+            return kImgFmtRgba32ui;
+        case StorageImageFormat::R32i:
+            return kImgFmtR32i;
+        case StorageImageFormat::Rgba8i:
+            return kImgFmtRgba8i;
+        case StorageImageFormat::Rgba16i:
+            return kImgFmtRgba16i;
+        case StorageImageFormat::Rgba32i:
+            return kImgFmtRgba32i;
+        }
+        return kImgFmtRgba8;
+    }
+
+    uint32_t getStorageImage2DType(StorageImageFormat fmt)
+    {
+        const uint64_t key = static_cast<uint64_t>(fmt);
+        if (const auto it = m_storageImg2DCache.find(key); it != m_storageImg2DCache.end()) {
+            return it->second;
+        }
+        if (fmt == StorageImageFormat::Rg32f) {
+            ensureStorageImageExtFmtsCap();
+        }
+        uint32_t sampledTy = 0U;
+        switch (fmt) {
+        case StorageImageFormat::R32u:
+        case StorageImageFormat::Rgba8u:
+        case StorageImageFormat::Rgba16u:
+        case StorageImageFormat::Rgba32u:
+            sampledTy = getU32Type();
+            break;
+        case StorageImageFormat::R32i:
+        case StorageImageFormat::Rgba8i:
+        case StorageImageFormat::Rgba16i:
+        case StorageImageFormat::Rgba32i:
+            sampledTy = getI32Type();
+            break;
+        default:
+            sampledTy = getF32Type();
+            break;
+        }
+        const uint32_t id = nextId();
+        emitInst(m_secTypes, kOpTypeImage, {id, sampledTy, kDim2D, 0U, 0U, 0U, 2U, spvStorageImageFormatCode(fmt)});
+        m_storageImg2DCache[key] = id;
+        return id;
     }
 
     uint32_t gpuElemStride(TypeId elemTy, bool isStd140) const
@@ -1935,7 +2189,13 @@ private:
         for (size_t i = 0; i < m_ki.outputs.size() && i < m_outputVars.size(); ++i) {
             const uint32_t fval = nextId();
             emitInst(m_fnBody, kOpCompositeExtract, {m_outputVars[i].spvTy, fval, retValId, m_ki.outputs[i].fieldIdx});
-            emitInst(m_fnBody, kOpStore, {m_outputVars[i].varId, fval});
+            if (m_outputVars[i].isSampleMask) {
+                const uint32_t arrVal = nextId();
+                emitInst(m_fnBody, kOpCompositeConstruct, {m_outputVars[i].varSpvTy, arrVal, fval});
+                emitInst(m_fnBody, kOpStore, {m_outputVars[i].varId, arrVal});
+            } else {
+                emitInst(m_fnBody, kOpStore, {m_outputVars[i].varId, fval});
+            }
         }
     }
 
@@ -1964,6 +2224,15 @@ private:
     bool findSampler(RvsdgNodeId node, SamplerBinding& out) const
     {
         if (const auto it = m_samplerByNode.find(node); it != m_samplerByNode.end()) {
+            out = it->second;
+            return true;
+        }
+        return false;
+    }
+
+    bool findStorageImage(RvsdgNodeId node, StorageImageBinding& out) const
+    {
+        if (const auto it = m_storageImgByNode.find(node); it != m_storageImgByNode.end()) {
             out = it->second;
             return true;
         }
@@ -3493,6 +3762,49 @@ private:
             const uint32_t resTy = getValueType(ty);
             const uint32_t resId = nextId();
             emitInst(m_fnBody, kOpImageFetch, {resTy, resId, rawImg, coordId, kImageOperandsLod, lodId});
+            m_nodeSpvId[n] = resId;
+            return;
+        }
+        case RvsdgOp::StorageImageLoad: {
+            StorageImageBinding ib;
+            if (!findStorageImage(m_graph.inputPool[is + 1U], ib)) {
+                fail("image_load requires a StorageImage2D parameter");
+                return;
+            }
+            const uint32_t loadedImg = nextId();
+            emitInst(m_fnBody, kOpLoad, {ib.imgTy, loadedImg, ib.varId});
+            const uint32_t coordId = getNodeVal(m_graph.inputPool[is + 2U]);
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t resId = nextId();
+            emitInst(m_fnBody, kOpImageRead, {resTy, resId, loadedImg, coordId});
+            m_nodeSpvId[n] = resId;
+            return;
+        }
+        case RvsdgOp::StorageImageStore: {
+            StorageImageBinding ib;
+            if (!findStorageImage(m_graph.inputPool[is + 1U], ib)) {
+                fail("image_store requires a StorageImage2D parameter");
+                return;
+            }
+            const uint32_t loadedImg = nextId();
+            emitInst(m_fnBody, kOpLoad, {ib.imgTy, loadedImg, ib.varId});
+            const uint32_t coordId = getNodeVal(m_graph.inputPool[is + 2U]);
+            const uint32_t valId = getNodeVal(m_graph.inputPool[is + 3U]);
+            emitInst(m_fnBody, kOpImageWrite, {loadedImg, coordId, valId});
+            return;
+        }
+        case RvsdgOp::StorageImageSize: {
+            StorageImageBinding ib;
+            if (!findStorageImage(m_graph.inputPool[is], ib)) {
+                fail("image_size requires a StorageImage2D parameter");
+                return;
+            }
+            ensureImageQueryCap();
+            const uint32_t loadedImg = nextId();
+            emitInst(m_fnBody, kOpLoad, {ib.imgTy, loadedImg, ib.varId});
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t resId = nextId();
+            emitInst(m_fnBody, kOpImageQuerySize, {resTy, resId, loadedImg});
             m_nodeSpvId[n] = resId;
             return;
         }

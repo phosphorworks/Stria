@@ -462,6 +462,7 @@ TEST(LspServerTest, BuiltinTypeReceiverAndImplDotCompletions)
         {38, "gpu."},
         {39, "Sampler2D."},
         {40, "Sampler2DArray."},
+        {41, "StorageImage2D."},
     };
 
     int64_t ver = 2;
@@ -587,7 +588,7 @@ TEST(LspServerTest, BuiltinTypeReceiverAndImplDotCompletions)
     EXPECT_FALSE(hasCompletionLabel(msgs, 37, "push"));
     EXPECT_FALSE(hasCompletionLabel(msgs, 37, "len"));
 
-    // Verify gpu.*, Sampler2D.*, and Sampler2DArray.* completions include all shader intrinsics.
+    // Verify gpu.*, Sampler2D.*, Sampler2DArray.*, and StorageImage2D.* completions include all shader intrinsics.
     for (std::string_view m : {"discard",
                                "barrier",
                                "memory_barrier",
@@ -647,6 +648,9 @@ TEST(LspServerTest, BuiltinTypeReceiverAndImplDotCompletions)
     for (std::string_view m : {"sample", "sample_lod", "texel_fetch", "size"}) {
         EXPECT_TRUE(hasCompletionLabel(msgs, 39, m)) << "Sampler2D. missing: " << m;
         EXPECT_TRUE(hasCompletionLabel(msgs, 40, m)) << "Sampler2DArray. missing: " << m;
+    }
+    for (std::string_view m : {"image_load", "image_store", "image_size"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 41, m)) << "StorageImage2D. missing: " << m;
     }
 }
 
@@ -1463,10 +1467,7 @@ TEST(LspServerTest, SelfHostShaderGpuAndSamplerCompletionParity)
         std::string line;
     };
     const std::vector<ShaderProbe> probes = {
-        {10, "Shader."},
-        {11, "gpu."},
-        {12, "Sampler2D."},
-        {13, "Sampler2DArray."},
+        {10, "Shader."}, {11, "gpu."}, {12, "Sampler2D."}, {13, "Sampler2DArray."}, {14, "StorageImage2D."},
     };
     int64_t ver = 2;
     for (const auto& p : probes) {
@@ -1614,6 +1615,9 @@ TEST(LspServerTest, SelfHostShaderGpuAndSamplerCompletionParity)
     for (std::string_view m : {"sample", "sample_lod", "texel_fetch", "size"}) {
         EXPECT_TRUE(hasCompletionLabel(msgs, 12, m)) << "selfhost Sampler2D. missing: " << m;
         EXPECT_TRUE(hasCompletionLabel(msgs, 13, m)) << "selfhost Sampler2DArray. missing: " << m;
+    }
+    for (std::string_view m : {"image_load", "image_store", "image_size"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 14, m)) << "selfhost StorageImage2D. missing: " << m;
     }
 }
 #endif

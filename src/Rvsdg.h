@@ -109,6 +109,9 @@ enum class RvsdgOp : uint16_t {
     SamplerSampleLod,
     SamplerSize,
     SamplerTexelFetch,
+    StorageImageLoad,
+    StorageImageStore,
+    StorageImageSize,
 
     // Memory, locals, control flow and calls.
     LocalAlloc,

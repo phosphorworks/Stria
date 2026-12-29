@@ -230,6 +230,7 @@ bool isPlainImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::TempVec:
     case TypeKind::Sampler2D:
     case TypeKind::Sampler2DArray:
+    case TypeKind::StorageImage2D:
     case TypeKind::Uniform:
         return false;
     case TypeKind::ErrorUnion:
@@ -261,6 +262,7 @@ bool isViewImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::TempVec:
     case TypeKind::Sampler2D:
     case TypeKind::Sampler2DArray:
+    case TypeKind::StorageImage2D:
     case TypeKind::Uniform:
         return true;
     case TypeKind::FnType: {
@@ -574,6 +576,7 @@ bool isSendImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::TempVec:
     case TypeKind::Sampler2D:
     case TypeKind::Sampler2DArray:
+    case TypeKind::StorageImage2D:
     case TypeKind::Uniform:
         return false;
     case TypeKind::WeakLock: {
@@ -735,6 +738,7 @@ bool isShareImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::TempVec:
     case TypeKind::Sampler2D:
     case TypeKind::Sampler2DArray:
+    case TypeKind::StorageImage2D:
     case TypeKind::Uniform:
         return false;
     case TypeKind::Distinct:
@@ -1719,6 +1723,7 @@ TypePool::TypePool()
     pushType(TypeKind::U128); // 36
     pushType(TypeKind::Sampler2D); // 37
     pushType(TypeKind::Sampler2DArray); // 38
+    pushType(TypeKind::StorageImage2D); // 39
 }
 
 TypeId TypePool::pushType(TypeKind kind, uint32_t payloadIdx)
@@ -1990,6 +1995,7 @@ bool TypePool::isPlain(TypeId id) const
     case TypeKind::TempVec:
     case TypeKind::Sampler2D:
     case TypeKind::Sampler2DArray:
+    case TypeKind::StorageImage2D:
     case TypeKind::Uniform:
         return false;
     default:
@@ -2014,6 +2020,7 @@ bool TypePool::isView(TypeId id) const
     case TypeKind::TempVec:
     case TypeKind::Sampler2D:
     case TypeKind::Sampler2DArray:
+    case TypeKind::StorageImage2D:
     case TypeKind::Uniform:
         return true;
     case TypeKind::FnType: {
@@ -3523,6 +3530,8 @@ std::string TypePool::format(TypeId id, const StringPool& strings) const
         return "Sampler2D";
     case TypeKind::Sampler2DArray:
         return "Sampler2DArray";
+    case TypeKind::StorageImage2D:
+        return "StorageImage2D";
     case TypeKind::Uniform:
         return "Uniform[" + format(uniformInfo(id).inner, strings) + "]";
     }

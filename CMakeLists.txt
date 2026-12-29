@@ -292,6 +292,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/KernelRvsdgTest.cpp
         tests/SpirvGraphicsShaderTest.cpp
         tests/SpirvComputeSyncTest.cpp
+        tests/SpirvImagesModesBuiltinsTest.cpp
         tests/SelfHostFrontendTest.cpp
         tests/SelfHostSemaTest.cpp
         tests/SelfHostBootstrapTest.cpp
