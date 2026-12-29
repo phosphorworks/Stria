@@ -683,6 +683,12 @@ private:
             ++m_groupDepth;
             while (!check(TokenKind::RParen) && !atEof()) {
                 const Span pStart = curSpan();
+                NodeList pAttrs{0, 0};
+                if (check(TokenKind::At)) {
+                    ScratchFrame attrFrame(m_scratch);
+                    parseAttrsIntoScratch();
+                    pAttrs = flushScratch(attrFrame.mark);
+                }
                 uint32_t pFlags = 0;
                 if (match(TokenKind::KwIn)) {
                     pFlags |= kFlagIn;
@@ -697,7 +703,8 @@ private:
                 }
                 expect(TokenKind::Colon, "after parameter name");
                 const NodeId pTy = parseType(false);
-                m_scratch.push_back(m_ast.add(NodeKind::Param, mergeSpans(pStart, prevSpan()), pName, pFlags, pTy));
+                m_scratch.push_back(m_ast.add(NodeKind::Param, mergeSpans(pStart, prevSpan()), pName, pFlags, pTy,
+                                              pAttrs.start, pAttrs.count));
                 if (!match(TokenKind::Comma)) {
                     break;
                 }
@@ -796,13 +803,20 @@ private:
         if (expect(TokenKind::LBrace, "opening struct body")) {
             while (!check(TokenKind::RBrace) && !atEof()) {
                 const Span fStart = curSpan();
+                NodeList fAttrs{0, 0};
+                if (check(TokenKind::At)) {
+                    ScratchFrame attrFrame(m_scratch);
+                    parseAttrsIntoScratch();
+                    fAttrs = flushScratch(attrFrame.mark);
+                }
                 const SymId fName = expectIdent("as field name");
                 if (fName == kInvalidSym) {
                     break;
                 }
                 expect(TokenKind::Colon, "after field name");
                 const NodeId fTy = parseType(false);
-                m_scratch.push_back(m_ast.add(NodeKind::FieldDecl, mergeSpans(fStart, prevSpan()), fName, 0, fTy));
+                m_scratch.push_back(m_ast.add(NodeKind::FieldDecl, mergeSpans(fStart, prevSpan()), fName, 0, fTy,
+                                              fAttrs.start, fAttrs.count));
                 if (!match(TokenKind::Comma)) {
                     break;
                 }

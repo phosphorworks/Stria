@@ -853,6 +853,10 @@ private:
             return "stria_tvec_" + std::to_string(tid);
         case TypeKind::Id:
             return "stria_id_" + std::to_string(m_sema.types.idInfo(tid).tableType);
+        case TypeKind::Sampler2D:
+        case TypeKind::Sampler2DArray:
+        case TypeKind::Uniform:
+            return "stria_unit";
         }
         return "stria_unit";
     }
@@ -2427,7 +2431,7 @@ private:
             return false;
         }
         const auto& si = m_sema.types.structInfo(structTy);
-        if (si.layoutKind != StructLayoutKind::Std140) {
+        if (si.layoutKind != StructLayoutKind::Std140 && si.layoutKind != StructLayoutKind::Std430) {
             return false;
         }
         const StructLayout sl = m_sema.types.structLayoutOf(structTy);
@@ -3025,7 +3029,8 @@ private:
                     }
                 }
                 m_out << "\n";
-                if (s.layoutKind == StructLayoutKind::Std140 && sl.valid) {
+                if ((s.layoutKind == StructLayoutKind::Std140 || s.layoutKind == StructLayoutKind::Std430)
+                    && sl.valid) {
                     for (size_t i = 0; i < s.fields.size() && i < sl.fields.size(); ++i) {
                         if (!sl.fields[i].isStridedStd140Array) {
                             continue;
@@ -5396,6 +5401,10 @@ private:
             if (!fn.hasBody) {
                 continue;
             }
+            if (fn.isKernel && fn.kernelIdx < m_sema.kernels.size()
+                && m_sema.kernels[fn.kernelIdx].stage != ShaderStage::Compute) {
+                continue;
+            }
             emitFnSignature(fnIdx, m_out, /*isProto=*/true);
             m_out << ";\n";
         }
@@ -6468,6 +6477,10 @@ private:
         for (uint32_t fnIdx = 0; fnIdx < m_sema.fns.size(); ++fnIdx) {
             const auto& fn = m_sema.fns[fnIdx];
             if (!fn.hasBody) {
+                continue;
+            }
+            if (fn.isKernel && fn.kernelIdx < m_sema.kernels.size()
+                && m_sema.kernels[fn.kernelIdx].stage != ShaderStage::Compute) {
                 continue;
             }
             if (fn.isCppBridge) {
@@ -10833,6 +10846,22 @@ private:
             }
             if (tk == TargetKind::SimdLane) {
                 return "(" + b + ".v[" + std::to_string(m_sema.nodeTargets[id]) + "])";
+            }
+            if (tk == TargetKind::SimdSwizzle) {
+                const uint32_t mask = m_sema.nodeTargets[id];
+                const uint32_t count = mask >> 16U;
+                const std::string vTmp = freshTmp();
+                indent(out, ind);
+                out << cType(bt) << " " << vTmp << " = " << b << ";\n";
+                std::string expr = "((" + cType(ty) + "){{ ";
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (i > 0U) {
+                        expr += ", ";
+                    }
+                    expr += vTmp + ".v[" + std::to_string((mask >> (i * 2U)) & 3U) + "]";
+                }
+                expr += " }})";
+                return expr;
             }
             if (m_sema.types.kindOf(bt) == TypeKind::Struct
                 && (m_sema.types.structInfo(bt).layoutKind == StructLayoutKind::Packed

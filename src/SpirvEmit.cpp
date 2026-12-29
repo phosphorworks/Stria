@@ -12,9 +12,10 @@
 namespace Stria {
 namespace {
 
-// SPIR-V 1.3 binary header constants.
+// SPIR-V binary header constants.
 inline constexpr uint32_t kSpvMagic = 0x07230203U;
 inline constexpr uint32_t kSpvVersion13 = 0x00010300U;
+inline constexpr uint32_t kSpvVersion15 = 0x00010500U;
 inline constexpr uint32_t kSpvGenerator = 0U;
 
 // SPIR-V opcodes (verified against SPIRV-Tools unified1).
@@ -30,6 +31,8 @@ inline constexpr uint16_t kOpTypeBool = 20U;
 inline constexpr uint16_t kOpTypeInt = 21U;
 inline constexpr uint16_t kOpTypeFloat = 22U;
 inline constexpr uint16_t kOpTypeVector = 23U;
+inline constexpr uint16_t kOpTypeImage = 25U;
+inline constexpr uint16_t kOpTypeSampledImage = 27U;
 inline constexpr uint16_t kOpTypeArray = 28U;
 inline constexpr uint16_t kOpTypeRuntimeArray = 29U;
 inline constexpr uint16_t kOpTypeStruct = 30U;
@@ -49,8 +52,15 @@ inline constexpr uint16_t kOpAccessChain = 65U;
 inline constexpr uint16_t kOpArrayLength = 68U;
 inline constexpr uint16_t kOpDecorate = 71U;
 inline constexpr uint16_t kOpMemberDecorate = 72U;
+inline constexpr uint16_t kOpVectorExtractDynamic = 77U;
+inline constexpr uint16_t kOpVectorInsertDynamic = 78U;
+inline constexpr uint16_t kOpVectorShuffle = 79U;
 inline constexpr uint16_t kOpCompositeConstruct = 80U;
 inline constexpr uint16_t kOpCompositeExtract = 81U;
+inline constexpr uint16_t kOpImageSampleImplicitLod = 87U;
+inline constexpr uint16_t kOpImageSampleExplicitLod = 88U;
+inline constexpr uint16_t kOpImage = 100U;
+inline constexpr uint16_t kOpImageQuerySizeLod = 103U;
 inline constexpr uint16_t kOpConvertFToU = 109U;
 inline constexpr uint16_t kOpConvertFToS = 110U;
 inline constexpr uint16_t kOpConvertSToF = 111U;
@@ -109,24 +119,33 @@ inline constexpr uint16_t kOpSelectionMerge = 247U;
 inline constexpr uint16_t kOpLabel = 248U;
 inline constexpr uint16_t kOpBranch = 249U;
 inline constexpr uint16_t kOpBranchConditional = 250U;
+inline constexpr uint16_t kOpKill = 252U;
 inline constexpr uint16_t kOpReturn = 253U;
 inline constexpr uint16_t kOpUnreachable = 255U;
 
 // SPIR-V enum constants.
 inline constexpr uint32_t kCapShader = 1U;
+inline constexpr uint32_t kCapImageQuery = 50U;
 inline constexpr uint32_t kCapDenormFlushToZero = 4465U;
 inline constexpr uint32_t kCapSignedZeroInfNanPreserve = 4466U;
 inline constexpr uint32_t kCapRoundingModeRTE = 4467U;
 
 inline constexpr uint32_t kAddrLogical = 0U;
 inline constexpr uint32_t kMemGlsl450 = 1U;
+inline constexpr uint32_t kExecModelVertex = 0U;
+inline constexpr uint32_t kExecModelFragment = 4U;
 inline constexpr uint32_t kExecModelGlCompute = 5U;
+inline constexpr uint32_t kExecModeOriginUpperLeft = 7U;
+inline constexpr uint32_t kExecModeDepthReplacing = 12U;
 inline constexpr uint32_t kExecModeLocalSize = 17U;
 inline constexpr uint32_t kExecModeDenormFlushToZero = 4460U;
 inline constexpr uint32_t kExecModeSignedZeroInfNanPreserve = 4461U;
 inline constexpr uint32_t kExecModeRoundingModeRTE = 4462U;
 
+inline constexpr uint32_t kStorageUniformConstant = 0U;
 inline constexpr uint32_t kStorageInput = 1U;
+inline constexpr uint32_t kStorageUniform = 2U;
+inline constexpr uint32_t kStorageOutput = 3U;
 inline constexpr uint32_t kStorageFunction = 7U;
 inline constexpr uint32_t kStoragePushConstant = 9U;
 inline constexpr uint32_t kStorageBuffer = 12U;
@@ -134,23 +153,49 @@ inline constexpr uint32_t kStorageBuffer = 12U;
 inline constexpr uint32_t kDecBlock = 2U;
 inline constexpr uint32_t kDecArrayStride = 6U;
 inline constexpr uint32_t kDecBuiltIn = 11U;
+inline constexpr uint32_t kDecFlat = 14U;
 inline constexpr uint32_t kDecNonWritable = 24U;
+inline constexpr uint32_t kDecLocation = 30U;
 inline constexpr uint32_t kDecBinding = 33U;
 inline constexpr uint32_t kDecDescriptorSet = 34U;
 inline constexpr uint32_t kDecOffset = 35U;
 inline constexpr uint32_t kDecNoContraction = 42U;
 
+inline constexpr uint32_t kBuiltInPosition = 0U;
+inline constexpr uint32_t kBuiltInFragCoord = 15U;
+inline constexpr uint32_t kBuiltInFrontFacing = 17U;
+inline constexpr uint32_t kBuiltInFragDepth = 22U;
 inline constexpr uint32_t kBuiltInGlobalInvocationId = 28U;
+inline constexpr uint32_t kBuiltInVertexIndex = 42U;
+inline constexpr uint32_t kBuiltInInstanceIndex = 43U;
+
+inline constexpr uint32_t kDim2D = 1U;
+inline constexpr uint32_t kImageOperandsLod = 2U;
 
 // GLSL.std.450 instruction numbers.
 inline constexpr uint32_t kGlslFAbs = 4U;
 inline constexpr uint32_t kGlslSAbs = 5U;
+inline constexpr uint32_t kGlslFloor = 8U;
+inline constexpr uint32_t kGlslCeil = 9U;
+inline constexpr uint32_t kGlslFract = 10U;
+inline constexpr uint32_t kGlslSin = 13U;
+inline constexpr uint32_t kGlslCos = 14U;
+inline constexpr uint32_t kGlslAtan2 = 25U;
+inline constexpr uint32_t kGlslPow = 26U;
+inline constexpr uint32_t kGlslExp = 27U;
 inline constexpr uint32_t kGlslSqrt = 31U;
+inline constexpr uint32_t kGlslFMin = 37U;
 inline constexpr uint32_t kGlslUMin = 38U;
 inline constexpr uint32_t kGlslSMin = 39U;
+inline constexpr uint32_t kGlslFMax = 40U;
 inline constexpr uint32_t kGlslUMax = 41U;
 inline constexpr uint32_t kGlslSMax = 42U;
+inline constexpr uint32_t kGlslFClamp = 43U;
+inline constexpr uint32_t kGlslFMix = 46U;
+inline constexpr uint32_t kGlslSmoothStep = 49U;
 inline constexpr uint32_t kGlslFma = 50U;
+inline constexpr uint32_t kGlslLength = 66U;
+inline constexpr uint32_t kGlslNormalize = 69U;
 inline constexpr uint32_t kGlslNMin = 79U;
 inline constexpr uint32_t kGlslNMax = 80U;
 
@@ -197,6 +242,8 @@ public:
         }
 
         const bool exactFp = (m_ki.fpMode == KernelFpMode::Exact);
+        const bool isGraphics = (m_ki.stage != ShaderStage::Compute);
+        const uint32_t spvVersion = isGraphics ? kSpvVersion15 : kSpvVersion13;
 
         // 1. Capabilities and extensions.
         emitInst(m_secCaps, kOpCapability, {kCapShader});
@@ -204,9 +251,11 @@ public:
             emitInst(m_secCaps, kOpCapability, {kCapDenormFlushToZero});
             emitInst(m_secCaps, kOpCapability, {kCapSignedZeroInfNanPreserve});
             emitInst(m_secCaps, kOpCapability, {kCapRoundingModeRTE});
-            std::vector<uint32_t> extOps;
-            appendStringWords(extOps, "SPV_KHR_float_controls");
-            emitInst(m_secExts, kOpExtension, extOps);
+            if (!isGraphics) {
+                std::vector<uint32_t> extOps;
+                appendStringWords(extOps, "SPV_KHR_float_controls");
+                emitInst(m_secExts, kOpExtension, extOps);
+            }
         }
 
         // 2. Extended instruction set import.
@@ -227,7 +276,7 @@ public:
         emitInst(m_secTypes, kOpTypeFunction, {m_fnVoidTy, m_voidTy});
         m_mainFnId = nextId();
 
-        // 5. Declare interface variables (GlobalInvocationId, PushConstant, StorageBuffers).
+        // 5. Declare interface variables (inputs, outputs, push constants, UBOs, samplers, SSBOs).
         std::vector<uint32_t> entryInterface;
         if (m_ki.hasGlobalId) {
             const uint32_t v3u32Ty = getVecType(kU32Type, 3U);
@@ -251,18 +300,21 @@ public:
                 m_pushVarId = nextId();
                 emitInst(m_secTypes, kOpVariable, {ptrPush, m_pushVarId, kStoragePushConstant});
                 m_pushParamLocal = paramLocal;
+                if (isGraphics) {
+                    entryInterface.push_back(m_pushVarId);
+                }
             } else if (bind.kind == KernelParamBinding::Kind::StorageRead
                        || bind.kind == KernelParamBinding::Kind::StorageReadWrite) {
                 const uint32_t elemSpvTy = getValueType(bind.elemType);
+                const uint32_t elemBlockSpvTy = getBlockType(bind.elemType, /*isStd140=*/false);
                 if (!m_error.empty()) {
                     res.error = m_error;
                     return res;
                 }
-                const TypeLayout elemLay = m_sema.types.layoutOf(bind.elemType);
-                const uint32_t stride = elemLay.valid ? static_cast<uint32_t>(elemLay.size) : 4U;
+                const uint32_t stride = gpuElemStride(bind.elemType, /*isStd140=*/false);
 
                 const uint32_t rtaTy = nextId();
-                emitInst(m_secTypes, kOpTypeRuntimeArray, {rtaTy, elemSpvTy});
+                emitInst(m_secTypes, kOpTypeRuntimeArray, {rtaTy, elemBlockSpvTy});
                 emitInst(m_secAnnot, kOpDecorate, {rtaTy, kDecArrayStride, stride});
 
                 const uint32_t blkTy = nextId();
@@ -276,26 +328,117 @@ public:
                 const uint32_t ptrBlk = getPointerType(kStorageBuffer, blkTy);
                 const uint32_t varId = nextId();
                 emitInst(m_secTypes, kOpVariable, {ptrBlk, varId, kStorageBuffer});
-                emitInst(m_secAnnot, kOpDecorate, {varId, kDecDescriptorSet, 0U});
+                emitInst(m_secAnnot, kOpDecorate, {varId, kDecDescriptorSet, bind.setIdx});
                 emitInst(m_secAnnot, kOpDecorate, {varId, kDecBinding, bind.bindingIdx});
+                if (isGraphics) {
+                    entryInterface.push_back(varId);
+                }
 
                 SsboBinding sb;
                 sb.varId = varId;
                 sb.elemType = bind.elemType;
                 sb.elemSpvTy = elemSpvTy;
+                sb.elemBlockSpvTy = elemBlockSpvTy;
                 sb.writable = (bind.kind == KernelParamBinding::Kind::StorageReadWrite);
                 m_ssboByLocal[paramLocal] = sb;
+            } else if (bind.kind == KernelParamBinding::Kind::StageInput
+                       || bind.kind == KernelParamBinding::Kind::BuiltInInput) {
+                const uint32_t valSpvTy = getValueType(bind.elemType);
+                if (!m_error.empty()) {
+                    res.error = m_error;
+                    return res;
+                }
+                const uint32_t ptrIn = getPointerType(kStorageInput, valSpvTy);
+                const uint32_t varId = nextId();
+                emitInst(m_secTypes, kOpVariable, {ptrIn, varId, kStorageInput});
+                if (bind.kind == KernelParamBinding::Kind::StageInput) {
+                    emitInst(m_secAnnot, kOpDecorate, {varId, kDecLocation, bind.location});
+                    if (bind.isFlat) {
+                        emitInst(m_secAnnot, kOpDecorate, {varId, kDecFlat});
+                    }
+                } else {
+                    emitInst(m_secAnnot, kOpDecorate, {varId, kDecBuiltIn, spvBuiltInCode(bind.builtIn)});
+                }
+                entryInterface.push_back(varId);
+                m_inputVarByParam[bind.paramIdx] = StageVarBinding{varId, valSpvTy, bind.elemType};
+            } else if (bind.kind == KernelParamBinding::Kind::UniformBuffer) {
+                const uint32_t uboBlkTy = emitUniformBlockStructType(bind.elemType);
+                if (!m_error.empty()) {
+                    res.error = m_error;
+                    return res;
+                }
+                const uint32_t ptrUbo = getPointerType(kStorageUniform, uboBlkTy);
+                const uint32_t varId = nextId();
+                emitInst(m_secTypes, kOpVariable, {ptrUbo, varId, kStorageUniform});
+                emitInst(m_secAnnot, kOpDecorate, {varId, kDecDescriptorSet, bind.setIdx});
+                emitInst(m_secAnnot, kOpDecorate, {varId, kDecBinding, bind.bindingIdx});
+                if (isGraphics) {
+                    entryInterface.push_back(varId);
+                }
+                m_uboByParam[bind.paramIdx] = UboBinding{varId, bind.elemType};
+            } else if (bind.kind == KernelParamBinding::Kind::Sampler2D
+                       || bind.kind == KernelParamBinding::Kind::Sampler2DArray) {
+                const bool isArr = (bind.kind == KernelParamBinding::Kind::Sampler2DArray);
+                const uint32_t imgTy = getImage2DType(isArr);
+                const uint32_t siTy = getSampledImageType(isArr);
+                const uint32_t ptrSi = getPointerType(kStorageUniformConstant, siTy);
+                const uint32_t varId = nextId();
+                emitInst(m_secTypes, kOpVariable, {ptrSi, varId, kStorageUniformConstant});
+                emitInst(m_secAnnot, kOpDecorate, {varId, kDecDescriptorSet, bind.setIdx});
+                emitInst(m_secAnnot, kOpDecorate, {varId, kDecBinding, bind.bindingIdx});
+                if (isGraphics) {
+                    entryInterface.push_back(varId);
+                }
+                m_samplerByLocal[paramLocal] = SamplerBinding{varId, imgTy, siTy, isArr};
+            }
+        }
+
+        // Declare graphics stage output variables.
+        bool writesFragDepth = false;
+        if (isGraphics) {
+            for (const auto& out : m_ki.outputs) {
+                const uint32_t outSpvTy = getValueType(out.type);
+                if (!m_error.empty()) {
+                    res.error = m_error;
+                    return res;
+                }
+                const uint32_t ptrOut = getPointerType(kStorageOutput, outSpvTy);
+                const uint32_t varId = nextId();
+                emitInst(m_secTypes, kOpVariable, {ptrOut, varId, kStorageOutput});
+                if (out.isBuiltIn) {
+                    emitInst(m_secAnnot, kOpDecorate, {varId, kDecBuiltIn, spvBuiltInCode(out.builtIn)});
+                    if (out.builtIn == ShaderBuiltIn::FragDepth) {
+                        writesFragDepth = true;
+                    }
+                } else {
+                    emitInst(m_secAnnot, kOpDecorate, {varId, kDecLocation, out.location});
+                    if (out.isFlat) {
+                        emitInst(m_secAnnot, kOpDecorate, {varId, kDecFlat});
+                    }
+                }
+                entryInterface.push_back(varId);
+                m_outputVars.push_back(StageVarBinding{varId, outSpvTy, out.type});
             }
         }
 
         // 6. Entry point and execution modes.
         {
-            std::vector<uint32_t> epOps = {kExecModelGlCompute, m_mainFnId};
+            const uint32_t execModel = (m_ki.stage == ShaderStage::Vertex) ? kExecModelVertex
+                : (m_ki.stage == ShaderStage::Fragment)                    ? kExecModelFragment
+                                                                           : kExecModelGlCompute;
+            std::vector<uint32_t> epOps = {execModel, m_mainFnId};
             appendStringWords(epOps, "main");
             epOps.insert(epOps.end(), entryInterface.begin(), entryInterface.end());
             emitInst(m_secEntryPoints, kOpEntryPoint, epOps);
         }
-        emitInst(m_secExecModes, kOpExecutionMode, {m_mainFnId, kExecModeLocalSize, m_ki.wgX, m_ki.wgY, m_ki.wgZ});
+        if (m_ki.stage == ShaderStage::Compute) {
+            emitInst(m_secExecModes, kOpExecutionMode, {m_mainFnId, kExecModeLocalSize, m_ki.wgX, m_ki.wgY, m_ki.wgZ});
+        } else if (m_ki.stage == ShaderStage::Fragment) {
+            emitInst(m_secExecModes, kOpExecutionMode, {m_mainFnId, kExecModeOriginUpperLeft});
+            if (writesFragDepth) {
+                emitInst(m_secExecModes, kOpExecutionMode, {m_mainFnId, kExecModeDepthReplacing});
+            }
+        }
         if (exactFp) {
             emitInst(m_secExecModes, kOpExecutionMode, {m_mainFnId, kExecModeSignedZeroInfNanPreserve, 32U});
             emitInst(m_secExecModes, kOpExecutionMode, {m_mainFnId, kExecModeRoundingModeRTE, 32U});
@@ -333,6 +476,15 @@ public:
             } else if (m_ki.hasPushConstant && paramIdx == m_ki.pushParamIdx) {
                 const uint32_t pushVal = emitLoadPushStruct(m_ki.pushType);
                 m_nodeSpvId[argNode] = pushVal;
+            } else if (const auto inIt = m_inputVarByParam.find(paramIdx); inIt != m_inputVarByParam.end()) {
+                const uint32_t loaded = nextId();
+                emitInst(m_fnBody, kOpLoad, {inIt->second.spvTy, loaded, inIt->second.varId});
+                m_nodeSpvId[argNode] = loaded;
+            } else if (const auto uboIt = m_uboByParam.find(paramIdx); uboIt != m_uboByParam.end()) {
+                const uint32_t uboVal = emitLoadUniformStruct(uboIt->second.varId, uboIt->second.structType);
+                m_nodeSpvId[argNode] = uboVal;
+            } else if (const auto sampIt = m_samplerByLocal.find(localId); sampIt != m_samplerByLocal.end()) {
+                m_samplerByNode[argNode] = sampIt->second;
             } else if (m_ssboByLocal.contains(localId)) {
                 m_ssboByNode[argNode] = m_ssboByLocal[localId];
             }
@@ -344,7 +496,15 @@ public:
             return res;
         }
         if (!m_blockTerminated) {
+            if (isGraphics && !m_ki.outputs.empty() && m_graph.regionResultCount[root] >= 2U) {
+                const RvsdgNodeId tailNode = m_graph.portPool[m_graph.regionResultStart[root] + 1U];
+                emitStageOutputs(getNodeVal(tailNode));
+            }
             emitInst(m_fnBody, kOpReturn, {});
+        }
+        if (!m_error.empty()) {
+            res.error = m_error;
+            return res;
         }
 
         optimizeFunctionBody();
@@ -352,7 +512,7 @@ public:
         // 8. Assemble final SPIR-V binary word stream in mandatory section order.
         std::vector<uint32_t>& w = res.words;
         w.push_back(kSpvMagic);
-        w.push_back(kSpvVersion13);
+        w.push_back(spvVersion);
         w.push_back(kSpvGenerator);
         w.push_back(m_nextId);
         w.push_back(0U);
@@ -386,7 +546,29 @@ private:
         uint32_t varId = 0;
         TypeId elemType = kErrorType;
         uint32_t elemSpvTy = 0;
+        uint32_t elemBlockSpvTy = 0;
         bool writable = false;
+    };
+
+    struct StageVarBinding
+    {
+        uint32_t varId = 0;
+        uint32_t spvTy = 0;
+        TypeId striaType = kErrorType;
+    };
+
+    struct UboBinding
+    {
+        uint32_t varId = 0;
+        TypeId structType = kErrorType;
+    };
+
+    struct SamplerBinding
+    {
+        uint32_t varId = 0;
+        uint32_t imgTy = 0;
+        uint32_t sampledImgTy = 0;
+        bool isArray = false;
     };
 
     struct LoopTarget
@@ -443,7 +625,20 @@ private:
     std::unordered_map<uint32_t, uint32_t> m_arrayLengthCache;
     uint32_t m_constTrueId = 0;
     uint32_t m_constFalseId = 0;
+    uint32_t m_img2DTy = 0;
+    uint32_t m_sampledImg2DTy = 0;
+    uint32_t m_img2DArrayTy = 0;
+    uint32_t m_sampledImg2DArrayTy = 0;
+    bool m_hasCapImageQuery = false;
 
+    std::unordered_map<uint64_t, uint32_t> m_stridedArrTypeCache;
+    std::unordered_map<TypeId, uint32_t> m_std140StructCache;
+    std::unordered_map<TypeId, uint32_t> m_std430StructCache;
+    std::unordered_map<uint32_t, StageVarBinding> m_inputVarByParam;
+    std::unordered_map<uint32_t, UboBinding> m_uboByParam;
+    std::unordered_map<uint32_t, SamplerBinding> m_samplerByLocal;
+    std::unordered_map<RvsdgNodeId, SamplerBinding> m_samplerByNode;
+    std::vector<StageVarBinding> m_outputVars;
     std::unordered_map<uint32_t, SsboBinding> m_ssboByLocal;
     std::unordered_map<RvsdgNodeId, SsboBinding> m_ssboByNode;
     std::unordered_map<RvsdgNodeId, uint32_t> m_nodeSpvId;
@@ -470,6 +665,9 @@ private:
         case kOpExtInst:
         case kOpAccessChain:
         case kOpArrayLength:
+        case kOpVectorExtractDynamic:
+        case kOpVectorInsertDynamic:
+        case kOpVectorShuffle:
         case kOpCompositeConstruct:
         case kOpCompositeExtract:
         case kOpConvertFToU:
@@ -557,13 +755,15 @@ private:
 
     static bool spvHasResultId(uint16_t op)
     {
-        return op == kOpLoad || op == kOpPhi || isSpvPureCseOp(op);
+        return op == kOpLoad || op == kOpPhi || op == kOpImageSampleImplicitLod || op == kOpImageSampleExplicitLod
+            || op == kOpImage || op == kOpImageQuerySizeLod || isSpvPureCseOp(op);
     }
 
     static bool spvOperandIsId(uint16_t op, uint32_t opIdx)
     {
         switch (op) {
         case kOpLabel:
+        case kOpKill:
         case kOpReturn:
         case kOpUnreachable:
             return false;
@@ -578,10 +778,17 @@ private:
         case kOpStore:
             return opIdx <= 1U;
         case kOpLoad:
+        case kOpImage:
             return opIdx == 2U;
         case kOpCompositeExtract:
         case kOpArrayLength:
             return opIdx == 2U;
+        case kOpVectorShuffle:
+        case kOpImageSampleImplicitLod:
+        case kOpImageQuerySizeLod:
+            return opIdx == 2U || opIdx == 3U;
+        case kOpImageSampleExplicitLod:
+            return opIdx == 2U || opIdx == 3U || opIdx == 5U;
         case kOpExtInst:
             return opIdx == 2U || opIdx >= 4U;
         default:
@@ -1145,10 +1352,6 @@ private:
             const uint32_t lenId = getConstU32(static_cast<uint32_t>(ai.length));
             const uint32_t id = nextId();
             emitInst(m_secTypes, kOpTypeArray, {id, elemSpv, lenId});
-            const TypeLayout el = m_sema.types.layoutOf(ai.elem);
-            if (el.valid && el.size > 0U) {
-                emitInst(m_secAnnot, kOpDecorate, {id, kDecArrayStride, static_cast<uint32_t>(el.size)});
-            }
             m_arrTypeCache[key] = id;
             return id;
         }
@@ -1157,7 +1360,6 @@ private:
                 return it->second;
             }
             const auto& si = m_sema.types.structInfo(ty);
-            const StructLayout sl = m_sema.types.structLayoutOf(ty);
             std::vector<uint32_t> memberTypes;
             memberTypes.reserve(si.fields.size() + 1U);
             const uint32_t id = nextId();
@@ -1170,15 +1372,11 @@ private:
                 memberTypes.push_back(ft);
             }
             emitInst(m_secTypes, kOpTypeStruct, memberTypes);
-            if (sl.valid && sl.fields.size() == si.fields.size()) {
-                for (uint32_t i = 0; i < si.fields.size(); ++i) {
-                    emitInst(m_secAnnot, kOpMemberDecorate,
-                             {id, i, kDecOffset, static_cast<uint32_t>(sl.fields[i].byteOffset)});
-                }
-            }
             m_structTypeCache[ty] = id;
             return id;
         }
+        case TypeKind::Uniform:
+            return getValueType(m_sema.types.uniformInfo(ty).inner);
         default:
             fail("unsupported SPIR-V type '" + m_sema.types.format(ty, m_strings) + "'");
             return 0;
@@ -1187,16 +1385,160 @@ private:
 
     uint32_t emitPushBlockStructType(TypeId pushTy)
     {
-        const auto& si = m_sema.types.structInfo(pushTy);
-        const StructLayout sl = m_sema.types.structLayoutOf(pushTy);
-        const uint32_t blkId = nextId();
-        std::vector<uint32_t> ops = {blkId};
-        for (const auto& f : si.fields) {
-            const uint32_t ft = getValueType(f.type);
+        return emitExplicitBlockStructType(pushTy, /*isStd140=*/false);
+    }
+
+    uint32_t emitLoadPushStruct(TypeId pushTy)
+    {
+        return emitLoadBlockValue(m_pushVarId, kStoragePushConstant, pushTy, /*isStd140=*/false);
+    }
+
+    static uint32_t spvBuiltInCode(ShaderBuiltIn bi)
+    {
+        switch (bi) {
+        case ShaderBuiltIn::Position:
+            return kBuiltInPosition;
+        case ShaderBuiltIn::FragCoord:
+            return kBuiltInFragCoord;
+        case ShaderBuiltIn::VertexIndex:
+            return kBuiltInVertexIndex;
+        case ShaderBuiltIn::InstanceIndex:
+            return kBuiltInInstanceIndex;
+        case ShaderBuiltIn::FrontFacing:
+            return kBuiltInFrontFacing;
+        case ShaderBuiltIn::FragDepth:
+            return kBuiltInFragDepth;
+        case ShaderBuiltIn::None:
+            return 0U;
+        }
+        return 0U;
+    }
+
+    void ensureImageQueryCap()
+    {
+        if (!m_hasCapImageQuery) {
+            m_hasCapImageQuery = true;
+            emitInst(m_secCaps, kOpCapability, {kCapImageQuery});
+        }
+    }
+
+    uint32_t getImage2DType(bool isArray)
+    {
+        uint32_t& slot = isArray ? m_img2DArrayTy : m_img2DTy;
+        if (slot == 0U) {
+            const uint32_t f32Ty = getF32Type();
+            slot = nextId();
+            emitInst(m_secTypes, kOpTypeImage, {slot, f32Ty, kDim2D, 0U, isArray ? 1U : 0U, 0U, 1U, 0U});
+        }
+        return slot;
+    }
+
+    uint32_t getSampledImageType(bool isArray)
+    {
+        uint32_t& slot = isArray ? m_sampledImg2DArrayTy : m_sampledImg2DTy;
+        if (slot == 0U) {
+            const uint32_t imgTy = getImage2DType(isArray);
+            slot = nextId();
+            emitInst(m_secTypes, kOpTypeSampledImage, {slot, imgTy});
+        }
+        return slot;
+    }
+
+    uint32_t gpuElemStride(TypeId elemTy, bool isStd140) const
+    {
+        while (m_sema.types.kindOf(elemTy) == TypeKind::Distinct) {
+            elemTy = m_sema.types.distinctInfo(elemTy).underlying;
+        }
+        const TypeLayout el = m_sema.types.layoutOf(elemTy);
+        uint64_t size = el.valid ? el.size : 4ULL;
+        uint64_t align = el.valid ? el.align : 4ULL;
+        if (m_sema.types.kindOf(elemTy) == TypeKind::SimdVec && m_sema.types.simdVecInfo(elemTy).lanes == 3U) {
+            if (align < 16ULL) {
+                align = 16ULL;
+            }
+        }
+        if (isStd140 && align < 16ULL) {
+            align = 16ULL;
+        }
+        if (align == 0ULL) {
+            align = 4ULL;
+        }
+        const uint64_t rem = size % align;
+        const uint64_t stride = (rem == 0ULL) ? size : (size + (align - rem));
+        return static_cast<uint32_t>(stride);
+    }
+
+    uint32_t getBlockType(TypeId ty, bool isStd140)
+    {
+        while (m_sema.types.kindOf(ty) == TypeKind::Distinct) {
+            ty = m_sema.types.distinctInfo(ty).underlying;
+        }
+        const TypeKind k = m_sema.types.kindOf(ty);
+        if (k == TypeKind::Struct) {
+            auto& cache = isStd140 ? m_std140StructCache : m_std430StructCache;
+            if (const auto it = cache.find(ty); it != cache.end()) {
+                return it->second;
+            }
+            const auto& si = m_sema.types.structInfo(ty);
+            const StructLayout sl = m_sema.types.structLayoutOf(ty);
+            const uint32_t id = nextId();
+            std::vector<uint32_t> ops = {id};
+            ops.reserve(si.fields.size() + 1U);
+            for (const auto& f : si.fields) {
+                const uint32_t spvFt = getBlockType(f.type, isStd140);
+                if (!m_error.empty()) {
+                    return 0;
+                }
+                ops.push_back(spvFt);
+            }
+            emitInst(m_secTypes, kOpTypeStruct, ops);
+            if (sl.valid && sl.fields.size() == si.fields.size()) {
+                for (uint32_t i = 0; i < si.fields.size(); ++i) {
+                    emitInst(m_secAnnot, kOpMemberDecorate,
+                             {id, i, kDecOffset, static_cast<uint32_t>(sl.fields[i].byteOffset)});
+                }
+            }
+            cache[ty] = id;
+            return id;
+        }
+        if (k == TypeKind::Array) {
+            const auto& ai = m_sema.types.arrayInfo(ty);
+            const uint32_t elemSpv = getBlockType(ai.elem, isStd140);
             if (!m_error.empty()) {
                 return 0;
             }
-            ops.push_back(ft);
+            const uint32_t stride = gpuElemStride(ai.elem, isStd140);
+            const uint64_t key = (static_cast<uint64_t>(elemSpv) << 32U) ^ (ai.length * 1099511628211ULL)
+                ^ (static_cast<uint64_t>(stride) * 2654435761ULL);
+            if (const auto it = m_stridedArrTypeCache.find(key); it != m_stridedArrTypeCache.end()) {
+                return it->second;
+            }
+            const uint32_t lenId = getConstU32(static_cast<uint32_t>(ai.length));
+            const uint32_t id = nextId();
+            emitInst(m_secTypes, kOpTypeArray, {id, elemSpv, lenId});
+            emitInst(m_secAnnot, kOpDecorate, {id, kDecArrayStride, stride});
+            m_stridedArrTypeCache[key] = id;
+            return id;
+        }
+        return getValueType(ty);
+    }
+
+    uint32_t emitExplicitBlockStructType(TypeId blkStructTy, bool isStd140)
+    {
+        while (m_sema.types.kindOf(blkStructTy) == TypeKind::Distinct) {
+            blkStructTy = m_sema.types.distinctInfo(blkStructTy).underlying;
+        }
+        const auto& si = m_sema.types.structInfo(blkStructTy);
+        const StructLayout sl = m_sema.types.structLayoutOf(blkStructTy);
+        const uint32_t blkId = nextId();
+        std::vector<uint32_t> ops = {blkId};
+        ops.reserve(si.fields.size() + 1U);
+        for (const auto& f : si.fields) {
+            const uint32_t spvFt = getBlockType(f.type, isStd140);
+            if (!m_error.empty()) {
+                return 0;
+            }
+            ops.push_back(spvFt);
         }
         emitInst(m_secTypes, kOpTypeStruct, ops);
         emitInst(m_secAnnot, kOpDecorate, {blkId, kDecBlock});
@@ -1209,27 +1551,144 @@ private:
         return blkId;
     }
 
-    uint32_t emitLoadPushStruct(TypeId pushTy)
+    uint32_t emitUniformBlockStructType(TypeId uboTy)
     {
-        const auto& si = m_sema.types.structInfo(pushTy);
-        const uint32_t structSpvTy = getValueType(pushTy);
-        std::vector<uint32_t> loadedFields;
-        loadedFields.reserve(si.fields.size());
-        for (uint32_t i = 0; i < si.fields.size(); ++i) {
-            const uint32_t fieldSpvTy = getValueType(si.fields[i].type);
-            const uint32_t ptrTy = getPointerType(kStoragePushConstant, fieldSpvTy);
-            const uint32_t idxConst = getConstU32(i);
-            const uint32_t ptrId = nextId();
-            emitInst(m_fnBody, kOpAccessChain, {ptrTy, ptrId, m_pushVarId, idxConst});
-            const uint32_t valId = nextId();
-            emitInst(m_fnBody, kOpLoad, {fieldSpvTy, valId, ptrId});
-            loadedFields.push_back(valId);
+        return emitExplicitBlockStructType(uboTy, /*isStd140=*/true);
+    }
+
+    uint32_t emitLoadBlockValue(uint32_t ptrId, uint32_t storageClass, TypeId ty, bool isStd140)
+    {
+        while (m_sema.types.kindOf(ty) == TypeKind::Distinct) {
+            ty = m_sema.types.distinctInfo(ty).underlying;
         }
-        const uint32_t outId = nextId();
-        std::vector<uint32_t> ops = {structSpvTy, outId};
-        ops.insert(ops.end(), loadedFields.begin(), loadedFields.end());
+        const TypeKind k = m_sema.types.kindOf(ty);
+        if (k == TypeKind::Struct) {
+            const auto& si = m_sema.types.structInfo(ty);
+            const uint32_t structSpvTy = getValueType(ty);
+            std::vector<uint32_t> ops = {structSpvTy, 0U};
+            const uint32_t outId = nextId();
+            ops[1] = outId;
+            ops.reserve(si.fields.size() + 2U);
+            for (uint32_t i = 0; i < si.fields.size(); ++i) {
+                const uint32_t fieldBlkTy = getBlockType(si.fields[i].type, isStd140);
+                const uint32_t fieldPtrTy = getPointerType(storageClass, fieldBlkTy);
+                const uint32_t fieldPtr = nextId();
+                emitInst(m_fnBody, kOpAccessChain, {fieldPtrTy, fieldPtr, ptrId, getConstU32(i)});
+                ops.push_back(emitLoadBlockValue(fieldPtr, storageClass, si.fields[i].type, isStd140));
+            }
+            emitInst(m_fnBody, kOpCompositeConstruct, ops);
+            return outId;
+        }
+        if (k == TypeKind::Array) {
+            const auto& ai = m_sema.types.arrayInfo(ty);
+            const uint32_t arrSpvTy = getValueType(ty);
+            const uint32_t elemBlkTy = getBlockType(ai.elem, isStd140);
+            const uint32_t elemPtrTy = getPointerType(storageClass, elemBlkTy);
+            std::vector<uint32_t> ops = {arrSpvTy, 0U};
+            const uint32_t arrId = nextId();
+            ops[1] = arrId;
+            ops.reserve(static_cast<size_t>(ai.length) + 2U);
+            for (uint64_t j = 0; j < ai.length; ++j) {
+                const uint32_t elemPtr = nextId();
+                emitInst(m_fnBody, kOpAccessChain, {elemPtrTy, elemPtr, ptrId, getConstU32(static_cast<uint32_t>(j))});
+                ops.push_back(emitLoadBlockValue(elemPtr, storageClass, ai.elem, isStd140));
+            }
+            emitInst(m_fnBody, kOpCompositeConstruct, ops);
+            return arrId;
+        }
+        const uint32_t valSpvTy = getValueType(ty);
+        const uint32_t valId = nextId();
+        emitInst(m_fnBody, kOpLoad, {valSpvTy, valId, ptrId});
+        return valId;
+    }
+
+    void emitStoreBlockValue(uint32_t ptrId, uint32_t storageClass, TypeId ty, uint32_t valId, bool isStd140)
+    {
+        while (m_sema.types.kindOf(ty) == TypeKind::Distinct) {
+            ty = m_sema.types.distinctInfo(ty).underlying;
+        }
+        const TypeKind k = m_sema.types.kindOf(ty);
+        if (k == TypeKind::Struct) {
+            const auto& si = m_sema.types.structInfo(ty);
+            for (uint32_t i = 0; i < si.fields.size(); ++i) {
+                const uint32_t fValTy = getValueType(si.fields[i].type);
+                const uint32_t fv = nextId();
+                emitInst(m_fnBody, kOpCompositeExtract, {fValTy, fv, valId, i});
+                const uint32_t fBlkTy = getBlockType(si.fields[i].type, isStd140);
+                const uint32_t fPtrTy = getPointerType(storageClass, fBlkTy);
+                const uint32_t fPtr = nextId();
+                emitInst(m_fnBody, kOpAccessChain, {fPtrTy, fPtr, ptrId, getConstU32(i)});
+                emitStoreBlockValue(fPtr, storageClass, si.fields[i].type, fv, isStd140);
+            }
+            return;
+        }
+        if (k == TypeKind::Array) {
+            const auto& ai = m_sema.types.arrayInfo(ty);
+            const uint32_t eValTy = getValueType(ai.elem);
+            const uint32_t eBlkTy = getBlockType(ai.elem, isStd140);
+            const uint32_t ePtrTy = getPointerType(storageClass, eBlkTy);
+            for (uint64_t j = 0; j < ai.length; ++j) {
+                const uint32_t ev = nextId();
+                emitInst(m_fnBody, kOpCompositeExtract, {eValTy, ev, valId, static_cast<uint32_t>(j)});
+                const uint32_t ePtr = nextId();
+                emitInst(m_fnBody, kOpAccessChain, {ePtrTy, ePtr, ptrId, getConstU32(static_cast<uint32_t>(j))});
+                emitStoreBlockValue(ePtr, storageClass, ai.elem, ev, isStd140);
+            }
+            return;
+        }
+        emitInst(m_fnBody, kOpStore, {ptrId, valId});
+    }
+
+    uint32_t emitLoadUniformStruct(uint32_t uboVarId, TypeId uboTy)
+    {
+        return emitLoadBlockValue(uboVarId, kStorageUniform, uboTy, /*isStd140=*/true);
+    }
+
+    void emitStageOutputs(uint32_t retValId)
+    {
+        if (m_outputVars.empty() || retValId == 0U) {
+            return;
+        }
+        if (!m_ki.returnIsStruct) {
+            emitInst(m_fnBody, kOpStore, {m_outputVars[0].varId, retValId});
+            return;
+        }
+        for (size_t i = 0; i < m_ki.outputs.size() && i < m_outputVars.size(); ++i) {
+            const uint32_t fval = nextId();
+            emitInst(m_fnBody, kOpCompositeExtract, {m_outputVars[i].spvTy, fval, retValId, m_ki.outputs[i].fieldIdx});
+            emitInst(m_fnBody, kOpStore, {m_outputVars[i].varId, fval});
+        }
+    }
+
+    uint32_t splatIfScalarToVec(TypeId targetTy, TypeId argTy, uint32_t argId)
+    {
+        while (m_sema.types.kindOf(targetTy) == TypeKind::Distinct) {
+            targetTy = m_sema.types.distinctInfo(targetTy).underlying;
+        }
+        while (m_sema.types.kindOf(argTy) == TypeKind::Distinct) {
+            argTy = m_sema.types.distinctInfo(argTy).underlying;
+        }
+        if (!m_sema.types.isSimdVec(targetTy) || m_sema.types.isSimdVec(argTy)) {
+            return argId;
+        }
+        const uint32_t lanes = m_sema.types.simdVecInfo(targetTy).lanes;
+        const uint32_t vecSpvTy = getValueType(targetTy);
+        const uint32_t id = nextId();
+        std::vector<uint32_t> ops = {vecSpvTy, id};
+        for (uint32_t i = 0; i < lanes; ++i) {
+            ops.push_back(argId);
+        }
         emitInst(m_fnBody, kOpCompositeConstruct, ops);
-        return outId;
+        return id;
+    }
+
+    bool findSampler(RvsdgNodeId node, SamplerBinding& out) const
+    {
+        if (const auto it = m_samplerByNode.find(node); it != m_samplerByNode.end()) {
+            out = it->second;
+            return true;
+        }
+        return false;
     }
 
     void maybeDecorateNoContraction(uint32_t id, uint8_t flags)
@@ -1378,11 +1837,10 @@ private:
                 emitInst(m_fnBody, kOpBranchConditional, {inbId, thenLbl, elseLbl});
 
                 emitInst(m_fnBody, kOpLabel, {thenLbl});
-                const uint32_t ptrElem = getPointerType(kStorageBuffer, sb.elemSpvTy);
+                const uint32_t ptrElem = getPointerType(kStorageBuffer, sb.elemBlockSpvTy);
                 const uint32_t ptrId = nextId();
                 emitInst(m_fnBody, kOpAccessChain, {ptrElem, ptrId, sb.varId, getConstU32(0U), idxId});
-                const uint32_t loadedId = nextId();
-                emitInst(m_fnBody, kOpLoad, {sb.elemSpvTy, loadedId, ptrId});
+                const uint32_t loadedId = emitLoadBlockValue(ptrId, kStorageBuffer, sb.elemType, /*isStd140=*/false);
                 emitInst(m_fnBody, kOpBranch, {mergeLbl});
 
                 emitInst(m_fnBody, kOpLabel, {elseLbl});
@@ -1465,7 +1923,8 @@ private:
                 emitInst(m_fnBody, kOpBranchConditional, {inbId, thenLbl, mergeLbl});
 
                 emitInst(m_fnBody, kOpLabel, {thenLbl});
-                const uint32_t storeSpvTy = (fpCount == 0U) ? sb.elemSpvTy : getValueType(ty);
+                const TypeId storeTy = (fpCount == 0U) ? sb.elemType : ty;
+                const uint32_t storeSpvTy = (fpCount == 0U) ? sb.elemBlockSpvTy : getBlockType(ty, /*isStd140=*/false);
                 const uint32_t ptrTy = getPointerType(kStorageBuffer, storeSpvTy);
                 const uint32_t ptrId = nextId();
                 std::vector<uint32_t> chainOps = {ptrTy, ptrId, sb.varId, getConstU32(0U), idxId};
@@ -1473,7 +1932,7 @@ private:
                     chainOps.push_back(getConstU32(m_graph.fieldPathPool[fpStart + i]));
                 }
                 emitInst(m_fnBody, kOpAccessChain, chainOps);
-                emitInst(m_fnBody, kOpStore, {ptrId, valId});
+                emitStoreBlockValue(ptrId, kStorageBuffer, storeTy, valId, /*isStd140=*/false);
                 emitInst(m_fnBody, kOpBranch, {mergeLbl});
 
                 emitInst(m_fnBody, kOpLabel, {mergeLbl});
@@ -1552,7 +2011,7 @@ private:
                         emitInst(m_fnBody, kOpBranchConditional, {inbId, thenLbl, mergeLbl});
 
                         emitInst(m_fnBody, kOpLabel, {thenLbl});
-                        const uint32_t storeSpvTy = getValueType(ty);
+                        const uint32_t storeSpvTy = getBlockType(ty, /*isStd140=*/false);
                         const uint32_t ptrTy = getPointerType(kStorageBuffer, storeSpvTy);
                         const uint32_t ptrId = nextId();
                         std::vector<uint32_t> chainOps = {ptrTy, ptrId, outerSb.varId, getConstU32(0U), outerIdxId};
@@ -1564,7 +2023,7 @@ private:
                             chainOps.push_back(getConstU32(m_graph.fieldPathPool[fpStart + i]));
                         }
                         emitInst(m_fnBody, kOpAccessChain, chainOps);
-                        emitInst(m_fnBody, kOpStore, {ptrId, valId});
+                        emitStoreBlockValue(ptrId, kStorageBuffer, ty, valId, /*isStd140=*/false);
                         emitInst(m_fnBody, kOpBranch, {mergeLbl});
 
                         emitInst(m_fnBody, kOpLabel, {mergeLbl});
@@ -2087,6 +2546,220 @@ private:
             m_nodeSpvId[n] = acc;
             return;
         }
+        case RvsdgOp::SimdSwizzle: {
+            const uint32_t baseId = getNodeVal(m_graph.inputPool[is]);
+            const uint32_t mask = m_graph.nodeAux[n];
+            const uint32_t count = mask >> 16U;
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t id = nextId();
+            std::vector<uint32_t> ops = {resTy, id, baseId, baseId};
+            for (uint32_t i = 0; i < count; ++i) {
+                ops.push_back((mask >> (i * 2U)) & 3U);
+            }
+            emitInst(m_fnBody, kOpVectorShuffle, ops);
+            m_nodeSpvId[n] = id;
+            return;
+        }
+        case RvsdgOp::SimdExtract: {
+            const uint32_t vecId = getNodeVal(m_graph.inputPool[is]);
+            const uint32_t laneId = ensureU32Index(m_graph.inputPool[is + 1U]);
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t id = nextId();
+            emitInst(m_fnBody, kOpVectorExtractDynamic, {resTy, id, vecId, laneId});
+            m_nodeSpvId[n] = id;
+            return;
+        }
+        case RvsdgOp::SimdInsert: {
+            const uint32_t vecId = getNodeVal(m_graph.inputPool[is]);
+            const uint32_t laneId = ensureU32Index(m_graph.inputPool[is + 1U]);
+            const uint32_t valId = getNodeVal(m_graph.inputPool[is + 2U]);
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t id = nextId();
+            emitInst(m_fnBody, kOpVectorInsertDynamic, {resTy, id, vecId, valId, laneId});
+            m_nodeSpvId[n] = id;
+            return;
+        }
+        case RvsdgOp::SimdFloor:
+        case RvsdgOp::SimdCeil: {
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t a = getNodeVal(m_graph.inputPool[is]);
+            const uint32_t id = nextId();
+            emitInst(m_fnBody, kOpExtInst,
+                     {resTy, id, m_glslExtId, (op == RvsdgOp::SimdFloor) ? kGlslFloor : kGlslCeil, a});
+            m_nodeSpvId[n] = id;
+            return;
+        }
+        case RvsdgOp::GpuMath: {
+            const auto mop = static_cast<GpuMathOp>(m_graph.nodeAux[n]);
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t id = nextId();
+            if (mop == GpuMathOp::Dot) {
+                const uint32_t a = getNodeVal(m_graph.inputPool[is]);
+                const uint32_t b = getNodeVal(m_graph.inputPool[is + 1U]);
+                emitInst(m_fnBody, kOpDot, {resTy, id, a, b});
+                maybeDecorateNoContraction(id, flags);
+                m_nodeSpvId[n] = id;
+                return;
+            }
+            const TypeId elemTy = m_sema.types.isSimdVec(ty) ? m_sema.types.simdVecInfo(ty).elem : ty;
+            auto emitUnaryGlsl = [&](uint32_t glslOp) {
+                const uint32_t a = getNodeVal(m_graph.inputPool[is]);
+                emitInst(m_fnBody, kOpExtInst, {resTy, id, m_glslExtId, glslOp, a});
+            };
+            auto emitBinaryGlsl = [&](uint32_t glslOp) {
+                const uint32_t a = getNodeVal(m_graph.inputPool[is]);
+                const uint32_t b = getNodeVal(m_graph.inputPool[is + 1U]);
+                emitInst(m_fnBody, kOpExtInst, {resTy, id, m_glslExtId, glslOp, a, b});
+            };
+            switch (mop) {
+            case GpuMathOp::Abs:
+                emitUnaryGlsl(m_sema.types.isSignedInt(elemTy) ? kGlslSAbs : kGlslFAbs);
+                break;
+            case GpuMathOp::Floor:
+                emitUnaryGlsl(kGlslFloor);
+                break;
+            case GpuMathOp::Ceil:
+                emitUnaryGlsl(kGlslCeil);
+                break;
+            case GpuMathOp::Fract:
+                emitUnaryGlsl(kGlslFract);
+                break;
+            case GpuMathOp::Sin:
+                emitUnaryGlsl(kGlslSin);
+                break;
+            case GpuMathOp::Cos:
+                emitUnaryGlsl(kGlslCos);
+                break;
+            case GpuMathOp::Exp:
+                emitUnaryGlsl(kGlslExp);
+                break;
+            case GpuMathOp::Sqrt:
+                emitUnaryGlsl(kGlslSqrt);
+                break;
+            case GpuMathOp::Length:
+                emitUnaryGlsl(kGlslLength);
+                break;
+            case GpuMathOp::Normalize:
+                emitUnaryGlsl(kGlslNormalize);
+                break;
+            case GpuMathOp::Atan2:
+                emitBinaryGlsl(kGlslAtan2);
+                break;
+            case GpuMathOp::Pow:
+                emitBinaryGlsl(kGlslPow);
+                break;
+            case GpuMathOp::Min:
+                emitBinaryGlsl(m_sema.types.isFloat(elemTy)
+                                   ? kGlslFMin
+                                   : (m_sema.types.isSignedInt(elemTy) ? kGlslSMin : kGlslUMin));
+                break;
+            case GpuMathOp::Max:
+                emitBinaryGlsl(m_sema.types.isFloat(elemTy)
+                                   ? kGlslFMax
+                                   : (m_sema.types.isSignedInt(elemTy) ? kGlslSMax : kGlslUMax));
+                break;
+            case GpuMathOp::Clamp: {
+                const RvsdgNodeId n0 = m_graph.inputPool[is];
+                const RvsdgNodeId n1 = m_graph.inputPool[is + 1U];
+                const RvsdgNodeId n2 = m_graph.inputPool[is + 2U];
+                const uint32_t a = getNodeVal(n0);
+                const uint32_t b = splatIfScalarToVec(ty, m_graph.nodeTypes[n1], getNodeVal(n1));
+                const uint32_t c = splatIfScalarToVec(ty, m_graph.nodeTypes[n2], getNodeVal(n2));
+                emitInst(m_fnBody, kOpExtInst, {resTy, id, m_glslExtId, kGlslFClamp, a, b, c});
+                break;
+            }
+            case GpuMathOp::Mix: {
+                const RvsdgNodeId n0 = m_graph.inputPool[is];
+                const RvsdgNodeId n1 = m_graph.inputPool[is + 1U];
+                const RvsdgNodeId n2 = m_graph.inputPool[is + 2U];
+                const uint32_t a = getNodeVal(n0);
+                const uint32_t b = getNodeVal(n1);
+                const uint32_t c = splatIfScalarToVec(ty, m_graph.nodeTypes[n2], getNodeVal(n2));
+                emitInst(m_fnBody, kOpExtInst, {resTy, id, m_glslExtId, kGlslFMix, a, b, c});
+                break;
+            }
+            case GpuMathOp::SmoothStep: {
+                const RvsdgNodeId n0 = m_graph.inputPool[is];
+                const RvsdgNodeId n1 = m_graph.inputPool[is + 1U];
+                const RvsdgNodeId n2 = m_graph.inputPool[is + 2U];
+                const uint32_t a = splatIfScalarToVec(ty, m_graph.nodeTypes[n0], getNodeVal(n0));
+                const uint32_t b = splatIfScalarToVec(ty, m_graph.nodeTypes[n1], getNodeVal(n1));
+                const uint32_t c = getNodeVal(n2);
+                emitInst(m_fnBody, kOpExtInst, {resTy, id, m_glslExtId, kGlslSmoothStep, a, b, c});
+                break;
+            }
+            case GpuMathOp::Fma: {
+                const uint32_t a = getNodeVal(m_graph.inputPool[is]);
+                const uint32_t b = getNodeVal(m_graph.inputPool[is + 1U]);
+                const uint32_t c = getNodeVal(m_graph.inputPool[is + 2U]);
+                emitInst(m_fnBody, kOpExtInst, {resTy, id, m_glslExtId, kGlslFma, a, b, c});
+                maybeDecorateNoContraction(id, flags);
+                break;
+            }
+            case GpuMathOp::Dot:
+                break;
+            }
+            m_nodeSpvId[n] = id;
+            return;
+        }
+        case RvsdgOp::GpuDiscard:
+            emitInst(m_fnBody, kOpKill, {});
+            m_blockTerminated = true;
+            return;
+        case RvsdgOp::SamplerSample:
+        case RvsdgOp::SamplerSampleLod: {
+            SamplerBinding sb;
+            if (!findSampler(m_graph.inputPool[is], sb)) {
+                fail("sampler operation requires a Sampler2D or Sampler2DArray parameter");
+                return;
+            }
+            const bool isArr = (m_graph.nodeAux[n] != 0U) || sb.isArray;
+            const uint32_t loadedSi = nextId();
+            emitInst(m_fnBody, kOpLoad, {sb.sampledImgTy, loadedSi, sb.varId});
+            uint32_t coordId = getNodeVal(m_graph.inputPool[is + 1U]);
+            if (isArr) {
+                const uint32_t f32Ty = getF32Type();
+                const uint32_t uId = nextId();
+                emitInst(m_fnBody, kOpCompositeExtract, {f32Ty, uId, coordId, 0U});
+                const uint32_t vId = nextId();
+                emitInst(m_fnBody, kOpCompositeExtract, {f32Ty, vId, coordId, 1U});
+                const uint32_t layerId = getNodeVal(m_graph.inputPool[is + 2U]);
+                const uint32_t v3fTy = getVecType(kF32Type, 3U);
+                const uint32_t c3 = nextId();
+                emitInst(m_fnBody, kOpCompositeConstruct, {v3fTy, c3, uId, vId, layerId});
+                coordId = c3;
+            }
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t resId = nextId();
+            if (op == RvsdgOp::SamplerSample) {
+                emitInst(m_fnBody, kOpImageSampleImplicitLod, {resTy, resId, loadedSi, coordId});
+            } else {
+                const uint32_t lodIdx = isArr ? 3U : 2U;
+                const uint32_t lodId = getNodeVal(m_graph.inputPool[is + lodIdx]);
+                emitInst(m_fnBody, kOpImageSampleExplicitLod,
+                         {resTy, resId, loadedSi, coordId, kImageOperandsLod, lodId});
+            }
+            m_nodeSpvId[n] = resId;
+            return;
+        }
+        case RvsdgOp::SamplerSize: {
+            SamplerBinding sb;
+            if (!findSampler(m_graph.inputPool[is], sb)) {
+                fail("Sampler2D.size requires a Sampler2D parameter");
+                return;
+            }
+            ensureImageQueryCap();
+            const uint32_t loadedSi = nextId();
+            emitInst(m_fnBody, kOpLoad, {sb.sampledImgTy, loadedSi, sb.varId});
+            const uint32_t rawImg = nextId();
+            emitInst(m_fnBody, kOpImage, {sb.imgTy, rawImg, loadedSi});
+            const uint32_t lodId = getNodeVal(m_graph.inputPool[is + 1U]);
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t resId = nextId();
+            emitInst(m_fnBody, kOpImageQuerySizeLod, {resTy, resId, rawImg, lodId});
+            m_nodeSpvId[n] = resId;
+            return;
+        }
         case RvsdgOp::Gamma: {
             const RvsdgRegionId gammaReg = m_graph.nodeAux[n];
             const uint32_t condId = getNodeVal(m_graph.regionPredNode[gammaReg]);
@@ -2270,6 +2943,9 @@ private:
             return;
         }
         case RvsdgOp::Return:
+            if (m_ki.stage != ShaderStage::Compute && !m_ki.outputs.empty() && ic >= 2U) {
+                emitStageOutputs(getNodeVal(m_graph.inputPool[is + 1U]));
+            }
             emitInst(m_fnBody, kOpReturn, {});
             m_blockTerminated = true;
             return;

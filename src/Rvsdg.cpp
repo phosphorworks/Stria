@@ -284,6 +284,26 @@ const char* rvsdgOpName(RvsdgOp op)
         return "SimdSum";
     case RvsdgOp::SimdScale:
         return "SimdScale";
+    case RvsdgOp::SimdSwizzle:
+        return "SimdSwizzle";
+    case RvsdgOp::SimdExtract:
+        return "SimdExtract";
+    case RvsdgOp::SimdInsert:
+        return "SimdInsert";
+    case RvsdgOp::SimdFloor:
+        return "SimdFloor";
+    case RvsdgOp::SimdCeil:
+        return "SimdCeil";
+    case RvsdgOp::GpuMath:
+        return "GpuMath";
+    case RvsdgOp::GpuDiscard:
+        return "GpuDiscard";
+    case RvsdgOp::SamplerSample:
+        return "SamplerSample";
+    case RvsdgOp::SamplerSampleLod:
+        return "SamplerSampleLod";
+    case RvsdgOp::SamplerSize:
+        return "SamplerSize";
     case RvsdgOp::LocalAlloc:
         return "LocalAlloc";
     case RvsdgOp::LocalLoad:
@@ -1315,7 +1335,18 @@ private:
                 return m_graph.addNode(region, RvsdgOp::SimdLane, ty, sp, id, {bv}, 0, m_sema.nodeTargets[id], 0,
                                        kRvsdgFlagPure);
             }
-            const TypeId bt = m_sema.nodeTypes[base];
+            if (tk == TargetKind::SimdSwizzle) {
+                const RvsdgNodeId bv = lowerExpr(region, base);
+                if (bv == kInvalidRvsdgNode) {
+                    return kInvalidRvsdgNode;
+                }
+                return m_graph.addNode(region, RvsdgOp::SimdSwizzle, ty, sp, id, {bv}, 0, m_sema.nodeTargets[id], 0,
+                                       kRvsdgFlagPure);
+            }
+            TypeId bt = m_sema.nodeTypes[base];
+            if (m_sema.types.kindOf(bt) == TypeKind::Uniform) {
+                bt = m_sema.types.uniformInfo(bt).inner;
+            }
             if (m_sema.types.kindOf(bt) == TypeKind::Struct) {
                 const RvsdgNodeId bv = lowerExpr(region, base);
                 if (bv == kInvalidRvsdgNode) {
@@ -1537,7 +1568,38 @@ private:
         case TargetKind::SimdMax:
             return m_graph.addNode(region, RvsdgOp::FloatMax, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
         case TargetKind::FloatSqrt:
+        case TargetKind::SimdSqrt:
             return m_graph.addNode(region, RvsdgOp::FloatSqrt, ty, sp, id, argVals, 0, 0, 0, fpFlags(ty));
+        case TargetKind::SimdExtract:
+            return m_graph.addNode(region, RvsdgOp::SimdExtract, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
+        case TargetKind::SimdInsert:
+            return m_graph.addNode(region, RvsdgOp::SimdInsert, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
+        case TargetKind::SimdFloor:
+            return m_graph.addNode(region, RvsdgOp::SimdFloor, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
+        case TargetKind::SimdCeil:
+            return m_graph.addNode(region, RvsdgOp::SimdCeil, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
+        case TargetKind::GpuMath:
+            return m_graph.addNode(region, RvsdgOp::GpuMath, ty, sp, id, argVals, 0, m_sema.nodeTargets[id], 0,
+                                   fpFlags(ty));
+        case TargetKind::GpuDiscard: {
+            const RvsdgNodeId dn = m_graph.addNode(region, RvsdgOp::GpuDiscard, kUnitType, sp, id, {m_state});
+            m_state = dn;
+            m_graph.regionTerminates[region] = 1;
+            return kInvalidRvsdgNode;
+        }
+        case TargetKind::SamplerSample:
+            return m_graph.addNode(region, RvsdgOp::SamplerSample, ty, sp, id, argVals, 0, m_sema.nodeTargets[id], 0,
+                                   0);
+        case TargetKind::SamplerSampleLod:
+            return m_graph.addNode(region, RvsdgOp::SamplerSampleLod, ty, sp, id, argVals, 0, m_sema.nodeTargets[id], 0,
+                                   0);
+        case TargetKind::SamplerSize:
+            return m_graph.addNode(region, RvsdgOp::SamplerSize, ty, sp, id, argVals, 0, 0, 0, 0);
+        case TargetKind::UniformGet:
+            if (argVals.size() == 1U) {
+                return argVals[0];
+            }
+            return kInvalidRvsdgNode;
         case TargetKind::SimdAbs:
             return m_graph.addNode(region, RvsdgOp::SimdAbs, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
         case TargetKind::SimdDot:
