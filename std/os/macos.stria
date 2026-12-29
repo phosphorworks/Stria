@@ -132,6 +132,20 @@ pub const MAP_ANON: i32 = 0x1000
 pub const MAP_ANONYMOUS: i32 = 0x1000
 pub const MAP_FAILED: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
+// Memory advice values for madvise on Darwin (<sys/mman.h>).
+pub const MADV_NORMAL: i32 = 0
+pub const MADV_RANDOM: i32 = 1
+pub const MADV_SEQUENTIAL: i32 = 2
+pub const MADV_WILLNEED: i32 = 3
+pub const MADV_DONTNEED: i32 = 4
+pub const MADV_FREE: i32 = 5
+
+// Advisory flock operation flags for Darwin (<sys/file.h>).
+pub const LOCK_SH: i32 = 1
+pub const LOCK_EX: i32 = 2
+pub const LOCK_NB: i32 = 4
+pub const LOCK_UN: i32 = 8
+
 // Socket address families, types, and options for Darwin (<sys/socket.h>).
 pub const AF_UNIX: i32 = 1
 pub const AF_INET: i32 = 2
@@ -171,17 +185,28 @@ pub const TIOCGPGRP: u64 = 0x40047477u64
 pub const SIGHUP: i32 = 1
 pub const SIGINT: i32 = 2
 pub const SIGQUIT: i32 = 3
+pub const SIGILL: i32 = 4
+pub const SIGTRAP: i32 = 5
+pub const SIGABRT: i32 = 6
+pub const SIGFPE: i32 = 8
 pub const SIGKILL: i32 = 9
+pub const SIGBUS: i32 = 10
+pub const SIGSEGV: i32 = 11
 pub const SIGPIPE: i32 = 13
 pub const SIGALRM: i32 = 14
 pub const SIGTERM: i32 = 15
+pub const SIGSTOP: i32 = 17
 pub const SIGTSTP: i32 = 18
+pub const SIGCONT: i32 = 19
 pub const SIGCHLD: i32 = 20
 pub const SIGTTIN: i32 = 21
 pub const SIGTTOU: i32 = 22
 pub const SIGWINCH: i32 = 28
 pub const SIGUSR1: i32 = 30
 pub const SIGUSR2: i32 = 31
+pub const SIG_BLOCK: i32 = 1
+pub const SIG_UNBLOCK: i32 = 2
+pub const SIG_SETMASK: i32 = 3
 pub const WNOHANG: i32 = 1
 pub const RLIMIT_NOFILE: i32 = 8
 pub const SC_NPROCESSORS_ONLN: i32 = 58
@@ -376,6 +401,24 @@ fn darwin_mmap(addr: CPtr[mut ()], len: usize, prot: i32, flags: i32, fd: i32, o
 
 @extern("C", symbol = "munmap")
 fn darwin_munmap(addr: CPtr[mut ()], len: usize) -> i32 needs Ffi
+
+@extern("C", symbol = "mprotect")
+fn darwin_mprotect(addr: CPtr[mut ()], len: usize, prot: i32) -> i32 needs Ffi
+
+@extern("C", symbol = "madvise")
+fn darwin_madvise(addr: CPtr[mut ()], len: usize, advice: i32) -> i32 needs Ffi
+
+@extern("C", symbol = "flock")
+fn darwin_flock(fd: i32, operation: i32) -> i32 needs Ffi
+
+@extern("C", symbol = "sigprocmask")
+fn darwin_sigprocmask(how: i32, set_ptr: CPtr[()], oset_ptr: CPtr[mut ()]) -> i32 needs Ffi
+
+@extern("C", symbol = "sigpending")
+fn darwin_sigpending(set_ptr: CPtr[mut ()]) -> i32 needs Ffi
+
+@extern("C", symbol = "sigwait")
+fn darwin_sigwait(set_ptr: CPtr[()], sig_ptr: CPtr[mut ()]) -> i32 needs Ffi
 
 @extern("C", symbol = "socket")
 fn darwin_socket(domain: i32, sock_type: i32, protocol: i32) -> i32 needs Ffi
@@ -1146,15 +1189,41 @@ pub fn kevent(
     } else {
         CPtr.null_mut.[()]()
     }
-    var ts_buf = TimespecBytes.{ ..zeroed }
-    var ts_ptr = CPtr.null.[()]()
-    if timeout_ns >= 0i64 {
-        var tsm = Slice.as_mut(inout ts_buf.bytes)
-        write_le_i64(inout tsm, 0usize, timeout_ns / 1_000_000_000i64)
-        write_le_i64(inout tsm, 8usize, timeout_ns % 1_000_000_000i64)
-        ts_ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(ts_buf.bytes))))
+    if timeout_ns < 0i64 {
+        loop {
+            let r = trust("changelist and eventlist pointers are bounds-checked") {
+                darwin_kevent(kq, cur_ch_ptr, cur_nchanges, ev_ptr, nevents, CPtr.null.[()]())
+            }
+            if r >= 0 {
+                return r
+            }
+            let ecode = read_darwin_errno()
+            if ecode != EINTR {
+                return -ecode
+            }
+            if nevents == 0 {
+                return 0
+            }
+            cur_ch_ptr = CPtr.null.[()]()
+            cur_nchanges = 0
+        }
     }
+    let has_deadline = timeout_ns > 0i64
+    let start_ns = if has_deadline { clock_monotonic_ns() } else { 0i64 }
+    let has_valid_deadline = has_deadline and (start_ns >= 0i64)
+    let max_i64: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
+    let deadline_ns = if has_valid_deadline {
+        if timeout_ns > (max_i64 - start_ns) { max_i64 } else { start_ns + timeout_ns }
+    } else {
+        0i64
+    }
+    var ts_buf = TimespecBytes.{ ..zeroed }
+    var rem_ns = timeout_ns
     loop {
+        var tsm = Slice.as_mut(inout ts_buf.bytes)
+        write_le_i64(inout tsm, 0usize, rem_ns / 1_000_000_000i64)
+        write_le_i64(inout tsm, 8usize, rem_ns % 1_000_000_000i64)
+        let ts_ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(ts_buf.bytes))))
         let r = trust("changelist, eventlist, and timeout pointers are bounds-checked") {
             darwin_kevent(kq, cur_ch_ptr, cur_nchanges, ev_ptr, nevents, ts_ptr)
         }
@@ -1162,7 +1231,7 @@ pub fn kevent(
             return r
         }
         let ecode = read_darwin_errno()
-        if (ecode != EINTR) or (timeout_ns >= 0i64) {
+        if ecode != EINTR {
             return -ecode
         }
         if nevents == 0 {
@@ -1170,6 +1239,13 @@ pub fn kevent(
         }
         cur_ch_ptr = CPtr.null.[()]()
         cur_nchanges = 0
+        if has_valid_deadline {
+            let now = clock_monotonic_ns()
+            if (now < 0i64) or (now >= deadline_ns) {
+                return 0
+            }
+            rem_ns = deadline_ns - now
+        }
     }
 }
 
@@ -1288,6 +1364,102 @@ pub fn munmap(addr: u64, len: usize) -> i32 {
         return -read_darwin_errno()
     }
     0
+}
+
+// Updates memory protection flags for a mapped region and returns 0 or negative Darwin errno.
+pub fn mprotect(addr: u64, len: usize, prot: i32) -> i32 {
+    let vrc = validate_munmap_args(addr, len)
+    if vrc < 0 {
+        return vrc
+    }
+    let p = CPtr.from_addr_mut.[()](addr)
+    let r = trust("mprotect receives non-null address and positive length") {
+        darwin_mprotect(p, len, prot)
+    }
+    if r < 0 {
+        return -read_darwin_errno()
+    }
+    0
+}
+
+// Advises the Darwin VM system on a mapped address range and returns 0 or negative Darwin errno.
+pub fn madvise(addr: usize, len: usize, advice: i32) -> i64 {
+    if (addr == 0usize) or (len == 0usize) {
+        return -i64.from(EINVAL)
+    }
+    let p = CPtr.from_addr_mut.[()](u64.from(addr))
+    let r = trust("madvise receives non-null address and positive length") {
+        darwin_madvise(p, len, advice)
+    }
+    if r < 0 {
+        return -i64.from(read_darwin_errno())
+    }
+    0i64
+}
+
+// Applies or removes an advisory flock lock on fd and retries on EINTR.
+pub fn flock(fd: i32, operation: i32) -> i32 {
+    if fd < 0 {
+        return -EBADF
+    }
+    loop {
+        let r = trust("flock receives a valid non-negative file descriptor") {
+            darwin_flock(fd, operation)
+        }
+        if r == 0 {
+            return 0
+        }
+        let code = read_darwin_errno()
+        if code != EINTR {
+            return -code
+        }
+    }
+}
+
+// Updates the calling thread's blocked signal mask and returns 0 or negative Darwin errno.
+pub fn sigprocmask(how: i32, set_mask: u64) -> i32 {
+    var sbuf = IntBuf.{ ..zeroed }
+    var sm = Slice.as_mut(inout sbuf.bytes)
+    write_le_u32(inout sm, 0usize, u32.trunc(set_mask & 0xFFFF_FFFFu64))
+    let sp = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(sbuf.bytes))))
+    let r = trust("sigprocmask reads a 4-byte Darwin sigset_t buffer") {
+        darwin_sigprocmask(how, sp, CPtr.null_mut.[()]())
+    }
+    if r < 0 {
+        return -read_darwin_errno()
+    }
+    0
+}
+
+// Queries pending blocked signals and returns (0, mask) or (-errno, 0).
+pub fn sigpending() -> (i32, u64) {
+    var sbuf = IntBuf.{ ..zeroed }
+    let sp = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout sbuf.bytes))))
+    let r = trust("sigpending writes a 4-byte Darwin sigset_t buffer") {
+        darwin_sigpending(sp)
+    }
+    if r < 0 {
+        return (-read_darwin_errno(), 0u64)
+    }
+    let pending_u32 = read_le_u32(Slice.as_view(sbuf.bytes), 0usize)
+    (0, u64.from(pending_u32))
+}
+
+// Dequeues one pending blocked signal matching set_mask and returns (0, sig) or (-errno, 0).
+pub fn sigwait(set_mask: u64) -> (i32, i32) {
+    var sbuf = IntBuf.{ ..zeroed }
+    var sm = Slice.as_mut(inout sbuf.bytes)
+    write_le_u32(inout sm, 0usize, u32.trunc(set_mask & 0xFFFF_FFFFu64))
+    let sp = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(sbuf.bytes))))
+    var out_buf = IntBuf.{ ..zeroed }
+    let op = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(Slice.as_mut(inout out_buf.bytes))))
+    let r = trust("sigwait reads a 4-byte sigset_t and writes a 4-byte signal number") {
+        darwin_sigwait(sp, op)
+    }
+    if r != 0 {
+        return (-r, 0)
+    }
+    (0, read_le_i32(Slice.as_view(out_buf.bytes), 0usize))
 }
 
 // Creates a socket descriptor and returns the fd or negative Darwin errno.

@@ -1,0 +1,1049 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sys/poller
+
+// Portable cross-OS readiness event poller backed by epoll on Linux,
+// kqueue on FreeBSD and macOS, and WSAPoll on Windows.
+
+import std/os/errno as errno
+import std/traits as traits
+
+@target(os = .Linux)
+import std/os/linux as linux
+
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+
+@target(os = .MacOS)
+import std/os/macos as macos
+
+@target(os = .Windows)
+import std/os/windows as windows
+
+const INTEREST_READABLE_BIT: u32 = 1u32
+const INTEREST_WRITABLE_BIT: u32 = 2u32
+const INTEREST_ONESHOT_BIT: u32 = 4u32
+
+const EPOLL_EVENT_BYTES: usize = 12usize
+const WSAPOLLFD_BYTES: usize = 16usize
+const WAIT_BATCH_CAP: usize = 64usize
+
+// Readiness interest bitset passed to Poller.register and Poller.modify.
+@flat
+pub struct Interest {
+    bits: u32,
+}
+
+pub const READABLE: Interest = Interest.{ bits: INTEREST_READABLE_BIT }
+pub const WRITABLE: Interest = Interest.{ bits: INTEREST_WRITABLE_BIT }
+pub const ONESHOT: Interest = Interest.{ bits: INTEREST_ONESHOT_BIT }
+
+impl Interest {
+    // Returns an empty interest set.
+    pub fn empty() -> Interest {
+        Interest.{ bits: 0u32 }
+    }
+
+    // Returns readability interest.
+    pub fn readable() -> Interest {
+        READABLE
+    }
+
+    // Returns writability interest.
+    pub fn writable() -> Interest {
+        WRITABLE
+    }
+
+    // Returns combined readability and writability interest.
+    pub fn both() -> Interest {
+        Interest.{ bits: INTEREST_READABLE_BIT | INTEREST_WRITABLE_BIT }
+    }
+
+    // Returns the oneshot modifier flag.
+    pub fn oneshot() -> Interest {
+        ONESHOT
+    }
+
+    // Constructs an Interest from raw flag bits.
+    pub fn from_bits(bits: u32) -> Interest {
+        Interest.{ bits: bits & (INTEREST_READABLE_BIT | INTEREST_WRITABLE_BIT | INTEREST_ONESHOT_BIT) }
+    }
+
+    // Combines two interest sets with bitwise OR.
+    pub fn union(a: Interest, b: Interest) -> Interest {
+        Interest.{ bits: a.bits | b.bits }
+    }
+
+    // Adds the ONESHOT modifier to i.
+    pub fn with_oneshot(i: Interest) -> Interest {
+        Interest.{ bits: i.bits | INTEREST_ONESHOT_BIT }
+    }
+
+    // Returns true when readability interest is set.
+    pub fn is_readable(i: Interest) -> bool {
+        (i.bits & INTEREST_READABLE_BIT) != 0u32
+    }
+
+    // Returns true when writability interest is set.
+    pub fn is_writable(i: Interest) -> bool {
+        (i.bits & INTEREST_WRITABLE_BIT) != 0u32
+    }
+
+    // Returns true when oneshot disarming is enabled.
+    pub fn is_oneshot(i: Interest) -> bool {
+        (i.bits & INTEREST_ONESHOT_BIT) != 0u32
+    }
+
+    // Returns true when neither readable nor writable interest is set.
+    pub fn is_empty(i: Interest) -> bool {
+        (i.bits & (INTEREST_READABLE_BIT | INTEREST_WRITABLE_BIT)) == 0u32
+    }
+}
+
+impl traits.Eq for Interest {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        a.bits == b.bits
+    }
+}
+
+// Single readiness notification returned by Poller.wait.
+@flat
+pub struct PollEvent {
+    fd: i32,
+    token: u64,
+    readable: bool,
+    writable: bool,
+    hup: bool,
+    error: bool,
+}
+
+@flat
+struct PollerEntry {
+    fd: i32,
+    token: u64,
+    interest_bits: u32,
+    disarmed: bool,
+}
+
+// Move-only (Affine) cross-OS readiness poller.
+// Call Poller.close(inout p) or Poller.drop(move p) to release kernel descriptors.
+pub struct Poller {
+    fd: i32,
+    closed: bool,
+    entries: Vec[PollerEntry],
+}
+
+@target(os = .FreeBSD | .MacOS)
+@flat
+struct EmptyBytes {
+    bytes: [u8; 1],
+}
+
+@target(os = .FreeBSD)
+@flat @align(8)
+struct KeventPairFreeBsd {
+    bytes: [u8; 128],
+}
+
+@target(os = .MacOS)
+@flat @align(8)
+struct KeventPairMacOs {
+    bytes: [u8; 64],
+}
+
+@target(os = .Linux)
+@flat @align(8)
+struct EpollWaitBuf {
+    bytes: [u8; 768],
+}
+
+@target(os = .FreeBSD)
+@flat @align(8)
+struct FreeBsdWaitBuf {
+    bytes: [u8; 4096],
+}
+
+@target(os = .MacOS)
+@flat @align(8)
+struct MacOsWaitBuf {
+    bytes: [u8; 2048],
+}
+
+@target(os = .Linux)
+@flat
+struct PipeDrainBuf {
+    bytes: [u8; 16],
+}
+
+@target(os = .Windows)
+fn read_le_u16(buf: view [u8], off: usize) -> u16 {
+    u16.from(buf[off]) | (u16.from(buf[off + 1usize]) << 8u16)
+}
+
+@target(os = .Windows)
+fn read_le_i16(buf: view [u8], off: usize) -> i16 {
+    bitcast.[i16](read_le_u16(buf, off))
+}
+
+@target(os = .Linux)
+fn read_le_u32(buf: view [u8], off: usize) -> u32 {
+    u32.from(buf[off]) |
+    (u32.from(buf[off + 1usize]) << 8u32) |
+    (u32.from(buf[off + 2usize]) << 16u32) |
+    (u32.from(buf[off + 3usize]) << 24u32)
+}
+
+@target(os = .Linux)
+fn read_le_u64(buf: view [u8], off: usize) -> u64 {
+    var acc: u64 = 0u64
+    for i in 0usize..8usize {
+        acc = acc | (u64.from(buf[off + i]) << u64.from(i * 8usize))
+    }
+    acc
+}
+
+@target(os = .Windows)
+fn write_le_u16(inout buf: view mut [u8], off: usize, v: u16) {
+    buf[off] = u8.trunc(v & 0xFFu16)
+    buf[off + 1usize] = u8.trunc((v >> 8u16) & 0xFFu16)
+}
+
+@target(os = .Windows)
+fn write_le_i16(inout buf: view mut [u8], off: usize, v: i16) {
+    write_le_u16(inout buf, off, bitcast.[u16](v))
+}
+
+@target(os = .Windows)
+fn write_le_u32(inout buf: view mut [u8], off: usize, v: u32) {
+    buf[off] = u8.trunc(v & 0xFFu32)
+    buf[off + 1usize] = u8.trunc((v >> 8u32) & 0xFFu32)
+    buf[off + 2usize] = u8.trunc((v >> 16u32) & 0xFFu32)
+    buf[off + 3usize] = u8.trunc((v >> 24u32) & 0xFFu32)
+}
+
+@target(os = .Windows)
+fn write_le_u64(inout buf: view mut [u8], off: usize, v: u64) {
+    for i in 0usize..8usize {
+        buf[off + i] = u8.trunc((v >> u64.from(i * 8usize)) & 0xFFu64)
+    }
+}
+
+fn find_entry_index(in entries: Vec[PollerEntry], fd: i32) -> Option[usize] {
+    let n = Vec.len(entries)
+    for i in 0usize..n {
+        if entries[i].fd == fd {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+fn remove_entry_at(inout entries: Vec[PollerEntry], idx: usize) {
+    let n = Vec.len(entries)
+    if idx >= n {
+        return
+    }
+    let last = n - 1usize
+    if idx < last {
+        entries[idx] = entries[last]
+    }
+    let _ = Vec.pop(inout entries)
+}
+
+@target(os = .Windows)
+fn wsa_err_to_errno(wsa_code: i32) -> i32 {
+    if wsa_code == windows.WSAEINTR {
+        return errno.EINTR
+    }
+    if (wsa_code == windows.WSAEBADF) or (wsa_code == windows.WSAENOTSOCK) {
+        return errno.EBADF
+    }
+    if wsa_code == windows.WSAEACCES {
+        return errno.EACCES
+    }
+    if wsa_code == windows.WSAEFAULT {
+        return errno.EFAULT
+    }
+    if wsa_code == windows.WSAEINVAL {
+        return errno.EINVAL
+    }
+    if wsa_code == windows.WSAEMFILE {
+        return errno.EMFILE
+    }
+    if wsa_code == windows.WSAEWOULDBLOCK {
+        return errno.EAGAIN
+    }
+    if wsa_code == windows.WSAENOBUFS {
+        return errno.ENOMEM
+    }
+    errno.EIO
+}
+
+@target(os = .FreeBSD | .MacOS)
+fn push_or_merge_event(inout out: Vec[PollEvent], ev: PollEvent) needs Alloc {
+    let n = Vec.len(out)
+    for i in 0usize..n {
+        if out[i].fd == ev.fd {
+            out[i].readable = out[i].readable or ev.readable
+            out[i].writable = out[i].writable or ev.writable
+            out[i].hup = out[i].hup or ev.hup
+            out[i].error = out[i].error or ev.error
+            return
+        }
+    }
+    Vec.push(inout out, ev)
+}
+
+@target(os = .Linux)
+fn linux_epoll_mask(interest: Interest) -> u32 {
+    var mask: u32 = 0u32
+    if Interest.is_readable(interest) {
+        mask = mask | linux.EPOLLIN | linux.EPOLLRDHUP
+    }
+    if Interest.is_writable(interest) {
+        mask = mask | linux.EPOLLOUT
+    }
+    if Interest.is_oneshot(interest) {
+        mask = mask | linux.EPOLLONESHOT
+    }
+    mask
+}
+
+@target(os = .FreeBSD)
+fn freebsd_apply_filters(kq: i32, fd: i32, token: u64, interest: Interest) -> i32 {
+    var buf = KeventPairFreeBsd.{ ..zeroed }
+    var chg = Slice.as_mut(inout buf.bytes)
+    var flags: u16 = freebsd.EV_ADD | freebsd.EV_ENABLE
+    if Interest.is_oneshot(interest) {
+        flags = flags | freebsd.EV_ONESHOT
+    }
+    var nchanges: i32 = 0
+    if Interest.is_readable(interest) {
+        let ev = freebsd.Kevent.{
+            ident: u64.from(u32.trunc(fd)),
+            filter: freebsd.EVFILT_READ,
+            flags: flags,
+            fflags: 0u32,
+            data: 0i64,
+            udata: token,
+        }
+        let _ = freebsd.encode_kevent(inout chg, usize.from(u32.trunc(nchanges)) * freebsd.KEVENT_SIZE, ev)
+        nchanges = nchanges + 1
+    }
+    if Interest.is_writable(interest) {
+        let ev = freebsd.Kevent.{
+            ident: u64.from(u32.trunc(fd)),
+            filter: freebsd.EVFILT_WRITE,
+            flags: flags,
+            fflags: 0u32,
+            data: 0i64,
+            udata: token,
+        }
+        let _ = freebsd.encode_kevent(inout chg, usize.from(u32.trunc(nchanges)) * freebsd.KEVENT_SIZE, ev)
+        nchanges = nchanges + 1
+    }
+    var empty = EmptyBytes.{ ..zeroed }
+    var empty_m = Slice.as_mut(inout empty.bytes)
+    let rc = freebsd.kevent(kq, Slice.as_view(buf.bytes), nchanges, inout empty_m, 0, 0i64)
+    if rc < 0 { rc } else { 0 }
+}
+
+@target(os = .FreeBSD)
+fn freebsd_delete_filter(kq: i32, fd: i32, filter: i16) -> i32 {
+    var buf = KeventPairFreeBsd.{ ..zeroed }
+    var chg = Slice.as_mut(inout buf.bytes)
+    let ev = freebsd.Kevent.{
+        ident: u64.from(u32.trunc(fd)),
+        filter: filter,
+        flags: freebsd.EV_DELETE,
+        fflags: 0u32,
+        data: 0i64,
+        udata: 0u64,
+    }
+    let _ = freebsd.encode_kevent(inout chg, 0usize, ev)
+    var empty = EmptyBytes.{ ..zeroed }
+    var empty_m = Slice.as_mut(inout empty.bytes)
+    let rc = freebsd.kevent(kq, Slice.as_view(buf.bytes), 1, inout empty_m, 0, 0i64)
+    if (rc < 0) and (rc != -freebsd.ENOENT) {
+        return rc
+    }
+    0
+}
+
+@target(os = .MacOS)
+fn macos_apply_filters(kq: i32, fd: i32, token: u64, interest: Interest) -> i32 {
+    var buf = KeventPairMacOs.{ ..zeroed }
+    var chg = Slice.as_mut(inout buf.bytes)
+    var flags: u16 = macos.EV_ADD | macos.EV_ENABLE
+    if Interest.is_oneshot(interest) {
+        flags = flags | macos.EV_ONESHOT
+    }
+    var nchanges: i32 = 0
+    if Interest.is_readable(interest) {
+        let ev = macos.make_kevent(
+            usize.from(u32.trunc(fd)),
+            macos.EVFILT_READ,
+            flags,
+            0u32,
+            0isize,
+            usize.trunc(token),
+        )
+        let _ = macos.encode_kevent(inout chg, usize.from(u32.trunc(nchanges)) * macos.KEVENT_SIZE, ev)
+        nchanges = nchanges + 1
+    }
+    if Interest.is_writable(interest) {
+        let ev = macos.make_kevent(
+            usize.from(u32.trunc(fd)),
+            macos.EVFILT_WRITE,
+            flags,
+            0u32,
+            0isize,
+            usize.trunc(token),
+        )
+        let _ = macos.encode_kevent(inout chg, usize.from(u32.trunc(nchanges)) * macos.KEVENT_SIZE, ev)
+        nchanges = nchanges + 1
+    }
+    var empty = EmptyBytes.{ ..zeroed }
+    var empty_m = Slice.as_mut(inout empty.bytes)
+    let rc = macos.kevent(kq, Slice.as_view(buf.bytes), nchanges, inout empty_m, 0, 0i64)
+    if rc < 0 { rc } else { 0 }
+}
+
+@target(os = .MacOS)
+fn macos_delete_filter(kq: i32, fd: i32, filter: i16) -> i32 {
+    var buf = KeventPairMacOs.{ ..zeroed }
+    var chg = Slice.as_mut(inout buf.bytes)
+    let ev = macos.make_kevent(
+        usize.from(u32.trunc(fd)),
+        filter,
+        macos.EV_DELETE,
+        0u32,
+        0isize,
+        0usize,
+    )
+    let _ = macos.encode_kevent(inout chg, 0usize, ev)
+    var empty = EmptyBytes.{ ..zeroed }
+    var empty_m = Slice.as_mut(inout empty.bytes)
+    let rc = macos.kevent(kq, Slice.as_view(buf.bytes), 1, inout empty_m, 0, 0i64)
+    if (rc < 0) and (rc != -macos.ENOENT) {
+        return rc
+    }
+    0
+}
+
+impl Poller {
+    // Creates a new cross-OS Poller instance.
+    pub fn new() -> Poller fails i32 {
+        match target.os {
+            .Linux => {
+                let epfd = linux.epoll_create1(linux.EPOLL_CLOEXEC)
+                if epfd < 0 {
+                    fail -epfd
+                }
+                Poller.{ fd: epfd, closed: false, entries: Vec.[PollerEntry].new() }
+            }
+            .FreeBSD => {
+                let kq = freebsd.kqueue()
+                if kq < 0 {
+                    fail -kq
+                }
+                let _ = freebsd.fcntl_setfd(kq, freebsd.FD_CLOEXEC)
+                Poller.{ fd: kq, closed: false, entries: Vec.[PollerEntry].new() }
+            }
+            .MacOS => {
+                let kq = macos.kqueue()
+                if kq < 0 {
+                    fail -kq
+                }
+                let _ = macos.fcntl(kq, macos.F_SETFD, i64.from(macos.FD_CLOEXEC))
+                Poller.{ fd: kq, closed: false, entries: Vec.[PollerEntry].new() }
+            }
+            .Windows => {
+                Poller.{ fd: -1, closed: false, entries: Vec.[PollerEntry].new() }
+            }
+            .Wasi => fail errno.EOPNOTSUPP,
+        }
+    }
+
+    // Returns the number of currently registered descriptors.
+    pub fn len(in self: Poller) -> usize {
+        Vec.len(self.entries)
+    }
+
+    // Returns true when this poller is closed.
+    pub fn is_closed(in self: Poller) -> bool {
+        self.closed
+    }
+
+    // Registers descriptor fd with caller token and readiness interest.
+    pub fn register(inout self: Poller, fd: i32, token: u64, interest: Interest) needs Alloc fails i32 {
+        if self.closed or (fd < 0) {
+            fail errno.EBADF
+        }
+        if Interest.is_empty(interest) {
+            fail errno.EINVAL
+        }
+        match find_entry_index(in self.entries, fd) {
+            .Some(_) => fail errno.EEXIST,
+            .None => {},
+        }
+        match target.os {
+            .Linux => {
+                let mask = linux_epoll_mask(interest)
+                let rc = linux.epoll_ctl(self.fd, linux.EPOLL_CTL_ADD, fd, mask, u64.from(u32.trunc(fd)))
+                if rc < 0 {
+                    fail -rc
+                }
+            }
+            .FreeBSD => {
+                let rc = freebsd_apply_filters(self.fd, fd, token, interest)
+                if rc < 0 {
+                    if Interest.is_readable(interest) and Interest.is_writable(interest) {
+                        let _ = freebsd_delete_filter(self.fd, fd, freebsd.EVFILT_READ)
+                    }
+                    fail -rc
+                }
+            }
+            .MacOS => {
+                let rc = macos_apply_filters(self.fd, fd, token, interest)
+                if rc < 0 {
+                    if Interest.is_readable(interest) and Interest.is_writable(interest) {
+                        let _ = macos_delete_filter(self.fd, fd, macos.EVFILT_READ)
+                    }
+                    fail -rc
+                }
+            }
+            .Windows => {},
+            .Wasi => fail errno.EOPNOTSUPP,
+        }
+        Vec.push(
+            inout self.entries,
+            PollerEntry.{
+                fd: fd,
+                token: token,
+                interest_bits: interest.bits,
+                disarmed: false,
+            },
+        )
+    }
+
+    // Updates token and readiness interest for an already-registered descriptor and re-arms ONESHOT.
+    pub fn modify(inout self: Poller, fd: i32, token: u64, interest: Interest) fails i32 {
+        if self.closed or (fd < 0) {
+            fail errno.EBADF
+        }
+        if Interest.is_empty(interest) {
+            fail errno.EINVAL
+        }
+        let idx = match find_entry_index(in self.entries, fd) {
+            .Some(i) => i,
+            .None => fail errno.ENOENT,
+        }
+        let old_interest = Interest.from_bits(self.entries[idx].interest_bits)
+        match target.os {
+            .Linux => {
+                let mask = linux_epoll_mask(interest)
+                let rc = linux.epoll_ctl(self.fd, linux.EPOLL_CTL_MOD, fd, mask, u64.from(u32.trunc(fd)))
+                if rc < 0 {
+                    fail -rc
+                }
+            }
+            .FreeBSD => {
+                let rc = freebsd_apply_filters(self.fd, fd, token, interest)
+                if rc < 0 {
+                    fail -rc
+                }
+                if Interest.is_readable(old_interest) and (!Interest.is_readable(interest)) {
+                    let drc = freebsd_delete_filter(self.fd, fd, freebsd.EVFILT_READ)
+                    if drc < 0 {
+                        fail -drc
+                    }
+                }
+                if Interest.is_writable(old_interest) and (!Interest.is_writable(interest)) {
+                    let drc = freebsd_delete_filter(self.fd, fd, freebsd.EVFILT_WRITE)
+                    if drc < 0 {
+                        fail -drc
+                    }
+                }
+            }
+            .MacOS => {
+                let rc = macos_apply_filters(self.fd, fd, token, interest)
+                if rc < 0 {
+                    fail -rc
+                }
+                if Interest.is_readable(old_interest) and (!Interest.is_readable(interest)) {
+                    let drc = macos_delete_filter(self.fd, fd, macos.EVFILT_READ)
+                    if drc < 0 {
+                        fail -drc
+                    }
+                }
+                if Interest.is_writable(old_interest) and (!Interest.is_writable(interest)) {
+                    let drc = macos_delete_filter(self.fd, fd, macos.EVFILT_WRITE)
+                    if drc < 0 {
+                        fail -drc
+                    }
+                }
+            }
+            .Windows => {},
+            .Wasi => fail errno.EOPNOTSUPP,
+        }
+        self.entries[idx].token = token
+        self.entries[idx].interest_bits = interest.bits
+        self.entries[idx].disarmed = false
+    }
+
+    // Removes descriptor fd from this poller.
+    pub fn deregister(inout self: Poller, fd: i32) fails i32 {
+        if self.closed or (fd < 0) {
+            fail errno.EBADF
+        }
+        let idx = match find_entry_index(in self.entries, fd) {
+            .Some(i) => i,
+            .None => fail errno.ENOENT,
+        }
+        let old_interest = Interest.from_bits(self.entries[idx].interest_bits)
+        match target.os {
+            .Linux => {
+                let rc = linux.epoll_ctl(self.fd, linux.EPOLL_CTL_DEL, fd, 0u32, 0u64)
+                remove_entry_at(inout self.entries, idx)
+                if (rc < 0) and (rc != -linux.ENOENT) {
+                    fail -rc
+                }
+            }
+            .FreeBSD => {
+                var err_rc: i32 = 0
+                if Interest.is_readable(old_interest) {
+                    let r1 = freebsd_delete_filter(self.fd, fd, freebsd.EVFILT_READ)
+                    if r1 < 0 {
+                        err_rc = r1
+                    }
+                }
+                if Interest.is_writable(old_interest) {
+                    let r2 = freebsd_delete_filter(self.fd, fd, freebsd.EVFILT_WRITE)
+                    if (err_rc == 0) and (r2 < 0) {
+                        err_rc = r2
+                    }
+                }
+                remove_entry_at(inout self.entries, idx)
+                if err_rc < 0 {
+                    fail -err_rc
+                }
+            }
+            .MacOS => {
+                var err_rc: i32 = 0
+                if Interest.is_readable(old_interest) {
+                    let r1 = macos_delete_filter(self.fd, fd, macos.EVFILT_READ)
+                    if r1 < 0 {
+                        err_rc = r1
+                    }
+                }
+                if Interest.is_writable(old_interest) {
+                    let r2 = macos_delete_filter(self.fd, fd, macos.EVFILT_WRITE)
+                    if (err_rc == 0) and (r2 < 0) {
+                        err_rc = r2
+                    }
+                }
+                remove_entry_at(inout self.entries, idx)
+                if err_rc < 0 {
+                    fail -err_rc
+                }
+            }
+            .Windows => {
+                remove_entry_at(inout self.entries, idx)
+            }
+            .Wasi => fail errno.EOPNOTSUPP,
+        }
+    }
+
+    // Waits up to timeout_ms milliseconds (negative waits indefinitely), clears out,
+    // appends ready PollEvent values into out, and returns the ready event count.
+    pub fn wait(inout self: Poller, inout out: Vec[PollEvent], timeout_ms: i32) -> usize needs Alloc fails i32 {
+        Vec.clear(inout out)
+        if self.closed {
+            fail errno.EBADF
+        }
+        match target.os {
+            .Linux => {
+                var raw = EpollWaitBuf.{ ..zeroed }
+                var raw_m = Slice.as_mut(inout raw.bytes)
+                let n = linux.epoll_wait(self.fd, inout raw_m, i32.trunc(WAIT_BATCH_CAP), timeout_ms)
+                if n < 0 {
+                    fail -n
+                }
+                let count = usize.from(u32.trunc(n))
+                let raw_v = Slice.as_view(raw.bytes)
+                for i in 0usize..count {
+                    let base = i * EPOLL_EVENT_BYTES
+                    let ev_mask = read_le_u32(raw_v, base)
+                    let ev_fd = i32.trunc(read_le_u64(raw_v, base + 4usize))
+                    var tok: u64 = 0u64
+                    match find_entry_index(in self.entries, ev_fd) {
+                        .Some(ei) => {
+                            tok = self.entries[ei].token
+                            if (self.entries[ei].interest_bits & INTEREST_ONESHOT_BIT) != 0u32 {
+                                self.entries[ei].disarmed = true
+                            }
+                        }
+                        .None => {},
+                    }
+                    Vec.push(
+                        inout out,
+                        PollEvent.{
+                            fd: ev_fd,
+                            token: tok,
+                            readable: (ev_mask & linux.EPOLLIN) != 0u32,
+                            writable: (ev_mask & linux.EPOLLOUT) != 0u32,
+                            hup: ((ev_mask & linux.EPOLLHUP) != 0u32) or ((ev_mask & linux.EPOLLRDHUP) != 0u32),
+                            error: (ev_mask & linux.EPOLLERR) != 0u32,
+                        },
+                    )
+                }
+                Vec.len(out)
+            }
+            .FreeBSD => {
+                let timeout_ns = if timeout_ms < 0 { -1i64 } else { i64.from(timeout_ms) * 1_000_000i64 }
+                var raw = FreeBsdWaitBuf.{ ..zeroed }
+                var raw_m = Slice.as_mut(inout raw.bytes)
+                let empty = EmptyBytes.{ ..zeroed }
+                let n = freebsd.kevent(
+                    self.fd,
+                    Slice.as_view(empty.bytes),
+                    0,
+                    inout raw_m,
+                    i32.trunc(WAIT_BATCH_CAP),
+                    timeout_ns,
+                )
+                if n < 0 {
+                    fail -n
+                }
+                let count = usize.from(u32.trunc(n))
+                let raw_v = Slice.as_view(raw.bytes)
+                for i in 0usize..count {
+                    let (drc, kev) = freebsd.decode_kevent(raw_v, i * freebsd.KEVENT_SIZE)
+                    if drc < 0 {
+                        continue
+                    }
+                    let ev_fd = i32.trunc(kev.ident)
+                    var tok = kev.udata
+                    match find_entry_index(in self.entries, ev_fd) {
+                        .Some(ei) => {
+                            tok = self.entries[ei].token
+                            let bits = self.entries[ei].interest_bits
+                            if (bits & INTEREST_ONESHOT_BIT) != 0u32 {
+                                self.entries[ei].disarmed = true
+                                let both_mask = INTEREST_READABLE_BIT | INTEREST_WRITABLE_BIT
+                                if (bits & both_mask) == both_mask {
+                                    if kev.filter == freebsd.EVFILT_READ {
+                                        let _ = freebsd_delete_filter(self.fd, ev_fd, freebsd.EVFILT_WRITE)
+                                    } else if kev.filter == freebsd.EVFILT_WRITE {
+                                        let _ = freebsd_delete_filter(self.fd, ev_fd, freebsd.EVFILT_READ)
+                                    }
+                                }
+                            }
+                        }
+                        .None => {},
+                    }
+                    let is_err = (kev.flags & freebsd.EV_ERROR) != 0u16
+                    push_or_merge_event(
+                        inout out,
+                        PollEvent.{
+                            fd: ev_fd,
+                            token: tok,
+                            readable: (!is_err) and (kev.filter == freebsd.EVFILT_READ),
+                            writable: (!is_err) and (kev.filter == freebsd.EVFILT_WRITE),
+                            hup: (kev.flags & freebsd.EV_EOF) != 0u16,
+                            error: is_err,
+                        },
+                    )
+                }
+                Vec.len(out)
+            }
+            .MacOS => {
+                let timeout_ns = if timeout_ms < 0 { -1i64 } else { i64.from(timeout_ms) * 1_000_000i64 }
+                var raw = MacOsWaitBuf.{ ..zeroed }
+                var raw_m = Slice.as_mut(inout raw.bytes)
+                let empty = EmptyBytes.{ ..zeroed }
+                let n = macos.kevent(
+                    self.fd,
+                    Slice.as_view(empty.bytes),
+                    0,
+                    inout raw_m,
+                    i32.trunc(WAIT_BATCH_CAP),
+                    timeout_ns,
+                )
+                if n < 0 {
+                    fail -n
+                }
+                let count = usize.from(u32.trunc(n))
+                let raw_v = Slice.as_view(raw.bytes)
+                for i in 0usize..count {
+                    let (drc, kev) = macos.decode_kevent(raw_v, i * macos.KEVENT_SIZE)
+                    if drc < 0 {
+                        continue
+                    }
+                    let ev_fd = i32.trunc(kev.ident)
+                    var tok = u64.from(kev.udata)
+                    match find_entry_index(in self.entries, ev_fd) {
+                        .Some(ei) => {
+                            tok = self.entries[ei].token
+                            let bits = self.entries[ei].interest_bits
+                            if (bits & INTEREST_ONESHOT_BIT) != 0u32 {
+                                self.entries[ei].disarmed = true
+                                let both_mask = INTEREST_READABLE_BIT | INTEREST_WRITABLE_BIT
+                                if (bits & both_mask) == both_mask {
+                                    if kev.filter == macos.EVFILT_READ {
+                                        let _ = macos_delete_filter(self.fd, ev_fd, macos.EVFILT_WRITE)
+                                    } else if kev.filter == macos.EVFILT_WRITE {
+                                        let _ = macos_delete_filter(self.fd, ev_fd, macos.EVFILT_READ)
+                                    }
+                                }
+                            }
+                        }
+                        .None => {},
+                    }
+                    let is_err = (kev.flags & macos.EV_ERROR) != 0u16
+                    push_or_merge_event(
+                        inout out,
+                        PollEvent.{
+                            fd: ev_fd,
+                            token: tok,
+                            readable: (!is_err) and (kev.filter == macos.EVFILT_READ),
+                            writable: (!is_err) and (kev.filter == macos.EVFILT_WRITE),
+                            hup: (kev.flags & macos.EV_EOF) != 0u16,
+                            error: is_err,
+                        },
+                    )
+                }
+                Vec.len(out)
+            }
+            .Windows => {
+                let total = Vec.len(self.entries)
+                var active_indices = Vec.[usize].new()
+                for i in 0usize..total {
+                    if !self.entries[i].disarmed {
+                        Vec.push(inout active_indices, i)
+                    }
+                }
+                let nfds = Vec.len(active_indices)
+                if nfds == 0usize {
+                    if timeout_ms < 0 {
+                        windows.sleep_ms(0xFFFF_FFFFu32)
+                    } else if timeout_ms > 0 {
+                        windows.sleep_ms(u32.trunc(timeout_ms))
+                    }
+                    return 0usize
+                }
+                let need = nfds * WSAPOLLFD_BYTES
+                var raw = Vec.[u8].new()
+                Vec.resize(inout raw, need + 7usize, 0u8)
+                let pad = windows.align8_offset(Vec.as_slice(raw))
+                var raw_m = Slice.sub(Vec.as_mut_slice(inout raw), pad, pad + need)
+                for j in 0usize..nfds {
+                    let ei = active_indices[j]
+                    let off = j * WSAPOLLFD_BYTES
+                    let entry = self.entries[ei]
+                    var ev_bits: i16 = 0i16
+                    if (entry.interest_bits & INTEREST_READABLE_BIT) != 0u32 {
+                        ev_bits = ev_bits | windows.POLLIN
+                    }
+                    if (entry.interest_bits & INTEREST_WRITABLE_BIT) != 0u32 {
+                        ev_bits = ev_bits | windows.POLLOUT
+                    }
+                    write_le_u64(inout raw_m, off, u64.from(u32.trunc(entry.fd)))
+                    write_le_i16(inout raw_m, off + 8usize, ev_bits)
+                    write_le_i16(inout raw_m, off + 10usize, 0i16)
+                    write_le_u32(inout raw_m, off + 12usize, 0u32)
+                }
+                let rc = windows.wsa_poll(inout raw_m, u32.trunc(nfds), timeout_ms)
+                if rc < 0 {
+                    fail wsa_err_to_errno(-rc)
+                }
+                if rc == 0 {
+                    return 0usize
+                }
+                let raw_v = Slice.sub(Vec.as_slice(raw), pad, pad + need)
+                for j in 0usize..nfds {
+                    let off = j * WSAPOLLFD_BYTES
+                    let revents = read_le_i16(raw_v, off + 10usize)
+                    if revents != 0i16 {
+                        let ei = active_indices[j]
+                        let entry = self.entries[ei]
+                        if (entry.interest_bits & INTEREST_ONESHOT_BIT) != 0u32 {
+                            self.entries[ei].disarmed = true
+                        }
+                        Vec.push(
+                            inout out,
+                            PollEvent.{
+                                fd: entry.fd,
+                                token: entry.token,
+                                readable: (revents & windows.POLLIN) != 0i16,
+                                writable: (revents & windows.POLLOUT) != 0i16,
+                                hup: (revents & windows.POLLHUP) != 0i16,
+                                error: ((revents & windows.POLLERR) != 0i16) or ((revents & windows.POLLNVAL) != 0i16),
+                            },
+                        )
+                    }
+                }
+                Vec.len(out)
+            }
+            .Wasi => fail errno.EOPNOTSUPP,
+        }
+    }
+
+    // Closes this poller idempotently and clears all registered entries.
+    pub fn close(inout self: Poller) -> i32 {
+        if self.closed {
+            return 0
+        }
+        self.closed = true
+        Vec.clear(inout self.entries)
+        match target.os {
+            .Linux => {
+                if self.fd >= 0 {
+                    let rc = linux.close(self.fd)
+                    self.fd = -1
+                    return rc
+                }
+                0
+            }
+            .FreeBSD => {
+                if self.fd >= 0 {
+                    let rc = freebsd.close(self.fd)
+                    self.fd = -1
+                    return rc
+                }
+                0
+            }
+            .MacOS => {
+                if self.fd >= 0 {
+                    let rc = macos.close(self.fd)
+                    self.fd = -1
+                    return rc
+                }
+                0
+            }
+            .Windows => {
+                self.fd = -1
+                0
+            }
+            .Wasi => {
+                self.fd = -1
+                0
+            }
+        }
+    }
+
+    // Closes and consumes this poller safely.
+    pub fn drop(move self: Poller) {
+        var p = move self
+        let _ = Poller.close(inout p)
+    }
+}
+
+test "poller interest flags and portable helpers" {
+    assert(Interest.is_empty(Interest.empty()))
+    assert(Interest.is_empty(ONESHOT))
+    assert(Interest.is_readable(READABLE) and (!Interest.is_writable(READABLE)))
+    assert(Interest.is_writable(WRITABLE) and (!Interest.is_readable(WRITABLE)))
+    let both = Interest.union(READABLE, WRITABLE)
+    assert(Interest.is_readable(both) and Interest.is_writable(both) and (!Interest.is_oneshot(both)))
+    let one = Interest.with_oneshot(READABLE)
+    assert(Interest.is_readable(one) and Interest.is_oneshot(one))
+    assert(Interest.eq(in both, in Interest.both()))
+}
+
+@target(os = .Linux)
+test "poller monitors pipes for readable writable oneshot hup timeout and close" {
+    let (p_rc, rfd, wfd) = linux.pipe2(linux.O_CLOEXEC | linux.O_NONBLOCK)
+    assert(p_rc == 0)
+
+    var p = Poller.new() catch |_| {
+        assert(false)
+        Poller.{ fd: -1, closed: true, entries: Vec.[PollerEntry].new() }
+    }
+    var events = Vec.[PollEvent].new()
+
+    // Empty poller with timeout 0 returns immediately with 0 events.
+    let n0 = Poller.wait(inout p, inout events, 0) catch |_| {
+        assert(false)
+        1usize
+    }
+    assert((n0 == 0usize) and Vec.is_empty(events))
+
+    // Register pipe read end with READABLE and write end with WRITABLE.
+    let _ = (Poller.register(inout p, rfd, 101u64, READABLE) catch |_| assert(false))
+    let _ = (Poller.register(inout p, wfd, 202u64, WRITABLE) catch |_| assert(false))
+    assert(Poller.len(in p) == 2usize)
+
+    // Duplicate registration fails with EEXIST.
+    var dup_hit = false
+    let _ = (Poller.register(inout p, rfd, 999u64, READABLE) catch |e| {
+        assert(e == errno.EEXIST)
+        dup_hit = true
+    })
+    assert(dup_hit)
+
+    // Empty write pipe is immediately writable.
+    let nw = Poller.wait(inout p, inout events, 100) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(nw == 1usize)
+    assert((events[0usize].fd == wfd) and (events[0usize].token == 202u64))
+    assert(events[0usize].writable and (!events[0usize].readable))
+
+    // Deregister wfd, write data, and verify rfd becomes readable with token 101.
+    let _ = (Poller.deregister(inout p, wfd) catch |_| assert(false))
+    assert(Poller.len(in p) == 1usize)
+    assert(linux.write(wfd, "hi") == 2i64)
+    let nr = Poller.wait(inout p, inout events, 100) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(nr == 1usize)
+    assert((events[0usize].fd == rfd) and (events[0usize].token == 101u64))
+    assert(events[0usize].readable)
+
+    // Modify rfd to ONESHOT with a new token and verify single firing until re-armed.
+    let _ = (Poller.modify(inout p, rfd, 303u64, Interest.with_oneshot(READABLE)) catch |_| assert(false))
+    let n_one = Poller.wait(inout p, inout events, 100) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert((n_one == 1usize) and (events[0usize].token == 303u64))
+    let n_disarmed = Poller.wait(inout p, inout events, 0) catch |_| {
+        assert(false)
+        1usize
+    }
+    assert(n_disarmed == 0usize)
+
+    // Drain bytes, re-arm READABLE, close the write end, and verify HUP.
+    var dbuf = PipeDrainBuf.{ ..zeroed }
+    var dslice = Slice.as_mut(inout dbuf.bytes)
+    assert(linux.read_mut(rfd, inout dslice) == 2i64)
+    let _ = (Poller.modify(inout p, rfd, 404u64, READABLE) catch |_| assert(false))
+    assert(linux.close(wfd) == 0)
+    let n_hup = Poller.wait(inout p, inout events, 100) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert((n_hup == 1usize) and (events[0usize].fd == rfd) and (events[0usize].token == 404u64))
+    assert(events[0usize].hup)
+
+    assert(Poller.close(inout p) == 0)
+    assert(Poller.close(inout p) == 0)
+    assert(Poller.is_closed(in p))
+
+    // Operations after close fail with EBADF.
+    var closed_wait = false
+    let _ = (Poller.wait(inout p, inout events, 0) catch |e| {
+        assert(e == errno.EBADF)
+        closed_wait = true
+        0usize
+    })
+    assert(closed_wait)
+
+    assert(linux.close(rfd) == 0)
+    Poller.drop(move p)
+}

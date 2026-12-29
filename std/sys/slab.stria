@@ -3,11 +3,10 @@
 
 module std/sys/slab
 
-// Targets Linux x86-64 via std/os/linux and std/sys/mmap.
-// Provides zero-libc, mmap-backed PageArena and size-class SlabAllocator.
+// Cross-OS mmap-backed PageArena and size-class SlabAllocator via std/sys/mmap.
 
 import std/mem as mem
-import std/os/linux as linux
+import std/os/errno as errno
 import std/sys/mmap as mmap
 
 pub const PAGE_SIZE: usize = mmap.PAGE_SIZE
@@ -16,8 +15,9 @@ pub const NUM_SIZE_CLASSES: usize = 8usize
 pub const MAX_SLAB_ALLOC_SIZE: usize = 2048usize
 pub const HOT_SLABS_PER_CLASS: usize = 1usize
 
-const PAGE_MASK: usize = 4095usize
-const MAX_USIZE: usize = 0xFFFF_FFFF_FFFF_FFFFusize
+const PAGE_MASK: usize = PAGE_SIZE - 1usize
+const SLAB_PAGE_MASK: usize = SLAB_PAGE_SIZE - 1usize
+const MAX_USIZE: usize = ~0usize
 const NO_SLAB: u32 = 0xFFFF_FFFFu32
 const NO_SLOT: u16 = 0xFFFFu16
 
@@ -113,13 +113,13 @@ impl PageArena {
         PageArena.{ mapping: mmap.Mapping.empty(), offset: 0usize }
     }
 
-    // Reserves at least reserve_bytes (rounded up to 4096-byte pages) of anonymous private memory.
+    // Reserves at least reserve_bytes (rounded up to PAGE_SIZE) of anonymous private memory.
     pub fn new(reserve_bytes: usize) -> PageArena fails i32 {
         if reserve_bytes == 0usize {
-            fail linux.EINVAL
+            fail errno.EINVAL
         }
         if reserve_bytes > (MAX_USIZE - PAGE_MASK) {
-            fail linux.ENOMEM
+            fail errno.ENOMEM
         }
         let aligned_cap = (reserve_bytes + PAGE_MASK) & ~PAGE_MASK
         let m = mmap.Mapping.map_anonymous(aligned_cap, mmap.PROT_READ | mmap.PROT_WRITE)?
@@ -129,24 +129,24 @@ impl PageArena {
     // Bumps the arena by size bytes aligned to power-of-two align and returns the virtual address.
     pub fn alloc(inout a: PageArena, size: usize, align: usize) -> usize fails i32 {
         if (a.mapping.addr == 0u64) or (a.mapping.len == 0usize) or (a.offset > a.mapping.len) or (size == 0usize) {
-            fail linux.EINVAL
+            fail errno.EINVAL
         }
         if !is_pow2(align) {
-            fail linux.EINVAL
+            fail errno.EINVAL
         }
         let base = usize.trunc(a.mapping.addr)
         if a.offset > (MAX_USIZE - base) {
-            fail linux.ENOMEM
+            fail errno.ENOMEM
         }
         let cur_addr = base + a.offset
         let mask = align - 1usize
         if cur_addr > (MAX_USIZE - mask) {
-            fail linux.ENOMEM
+            fail errno.ENOMEM
         }
         let aligned_addr = (cur_addr + mask) & ~mask
         let aligned_off = aligned_addr - base
         if (aligned_off > a.mapping.len) or (size > (a.mapping.len - aligned_off)) {
-            fail linux.ENOMEM
+            fail errno.ENOMEM
         }
         a.offset = aligned_off + size
         aligned_addr
@@ -545,7 +545,7 @@ fn ensure_desc_capacity(inout s: SlabAllocator) -> i32 {
     var new_cap: u32 = INIT_DESC_CAP
     if s.desc_cap > 0u32 {
         if s.desc_cap > 0x0100_0000u32 {
-            return linux.ENOMEM
+            return errno.ENOMEM
         }
         new_cap = s.desc_cap * 2u32
     }
@@ -592,7 +592,7 @@ fn ensure_hash_capacity(inout s: SlabAllocator) -> i32 {
     var new_cap = s.hash_cap
     if ((u64.from(s.hash_live) + 1u64) * 4u64) > u64.from(s.hash_cap) {
         if s.hash_cap > 0x0400_0000u32 {
-            return linux.ENOMEM
+            return errno.ENOMEM
         }
         new_cap = s.hash_cap * 2u32
     }
@@ -748,8 +748,8 @@ fn resolve_live_slot(in s: SlabAllocator, ptr: usize) -> (bool, u64, usize, usiz
     if (ptr < SLAB_PAGE_SIZE) or (s.desc_map.addr == 0u64) or (s.hash_cap == 0u32) {
         return (false, 0u64, 0usize, 0usize)
     }
-    let page_addr = u64.from(ptr & ~PAGE_MASK)
-    let page_off = ptr & PAGE_MASK
+    let page_addr = u64.from(ptr & ~SLAB_PAGE_MASK)
+    let page_off = ptr & SLAB_PAGE_MASK
     let idx = hash_lookup(in s.hash_map, s.hash_cap, page_addr)
     if idx == NO_SLAB {
         return (false, 0u64, 0usize, 0usize)
@@ -796,7 +796,7 @@ impl SlabAllocator {
     // Allocates one slot from size class cls (0..7) in O(1) time and returns its virtual address.
     pub fn alloc_class(inout s: SlabAllocator, cls: usize) -> usize fails i32 {
         if cls >= NUM_SIZE_CLASSES {
-            fail linux.EINVAL
+            fail errno.EINVAL
         }
         var idx = s.avail_head[cls]
         if idx == NO_SLAB {
@@ -847,7 +847,7 @@ impl SlabAllocator {
     pub fn alloc(inout s: SlabAllocator, size: usize) -> usize fails i32 {
         match size_to_class(size) {
             .Some(cls) => SlabAllocator.alloc_class(inout s, cls)?,
-            .None => fail linux.EINVAL,
+            .None => fail errno.EINVAL,
         }
     }
 
@@ -857,8 +857,8 @@ impl SlabAllocator {
         if (ptr < SLAB_PAGE_SIZE) or (cls >= NUM_SIZE_CLASSES) or (s.desc_map.addr == 0u64) or (s.hash_cap == 0u32) {
             return false
         }
-        let page_addr = u64.from(ptr & ~PAGE_MASK)
-        let page_off = ptr & PAGE_MASK
+        let page_addr = u64.from(ptr & ~SLAB_PAGE_MASK)
+        let page_off = ptr & SLAB_PAGE_MASK
         let idx = hash_lookup(in s.hash_map, s.hash_cap, page_addr)
         if idx == NO_SLAB {
             return false
@@ -1109,8 +1109,8 @@ fn slab_classify_inactive_ptr(in s: SlabAllocator, ptr: usize, expected_cls: usi
     if (ptr < SLAB_PAGE_SIZE) or (s.desc_map.addr == 0u64) or (s.hash_cap == 0u32) {
         return mem.AllocError.InvalidPointer
     }
-    let page_addr = u64.from(ptr & ~PAGE_MASK)
-    let page_off = ptr & PAGE_MASK
+    let page_addr = u64.from(ptr & ~SLAB_PAGE_MASK)
+    let page_off = ptr & SLAB_PAGE_MASK
     let idx = hash_lookup(in s.hash_map, s.hash_cap, page_addr)
     if idx == NO_SLAB {
         return mem.AllocError.InvalidPointer
@@ -1305,7 +1305,7 @@ struct PatternBuf {
 test "page arena aligns allocations detects oom resets trims and destroys cleanly" {
     var zero_err = false
     let _ = (PageArena.new(0usize) catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == errno.EINVAL)
         zero_err = true
         PageArena.empty()
     })
@@ -1322,7 +1322,7 @@ test "page arena aligns allocations detects oom resets trims and destroys cleanl
     // Zero size, zero alignment, and non-power-of-two alignment fail with EINVAL.
     var zero_size = false
     let _ = (PageArena.alloc(inout arena, 0usize, 8usize) catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == errno.EINVAL)
         zero_size = true
         0usize
     })
@@ -1330,7 +1330,7 @@ test "page arena aligns allocations detects oom resets trims and destroys cleanl
 
     var zero_align = false
     let _ = (PageArena.alloc(inout arena, 16usize, 0usize) catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == errno.EINVAL)
         zero_align = true
         0usize
     })
@@ -1338,7 +1338,7 @@ test "page arena aligns allocations detects oom resets trims and destroys cleanl
 
     var bad_align = false
     let _ = (PageArena.alloc(inout arena, 16usize, 3usize) catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == errno.EINVAL)
         bad_align = true
         0usize
     })
@@ -1385,7 +1385,7 @@ test "page arena aligns allocations detects oom resets trims and destroys cleanl
     let used_before_oom = PageArena.used(in arena)
     var oom_hit = false
     let _ = (PageArena.alloc(inout arena, 4096usize, 8usize) catch |e| {
-        assert(e == linux.ENOMEM)
+        assert(e == errno.ENOMEM)
         oom_hit = true
         0usize
     })
@@ -1443,14 +1443,14 @@ test "slab allocator handles all size classes reuse multi-page growth validation
     // Invalid alloc sizes fail cleanly with EINVAL.
     var bad_zero = false
     let _ = (SlabAllocator.alloc(inout slab, 0usize) catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == errno.EINVAL)
         bad_zero = true
         0usize
     })
     assert(bad_zero)
     var bad_big = false
     let _ = (SlabAllocator.alloc(inout slab, 2049usize) catch |e| {
-        assert(e == linux.EINVAL)
+        assert(e == errno.EINVAL)
         bad_big = true
         0usize
     })

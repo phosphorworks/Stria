@@ -3,40 +3,120 @@
 
 module std/os/signals
 
-// Targets Linux x86-64 via std/os/linux.
+// Cross-OS POSIX signal handling dispatching across Linux (signalfd), FreeBSD and macOS (kqueue EVFILT_SIGNAL),
+// and safe unsupported fallbacks on Windows and WASI.
 
 import std/os/errno as errno
+
+@target(os = .Linux)
 import std/os/linux as linux
 
-// Linux x86-64 signal numbers.
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+
+@target(os = .MacOS)
+import std/os/macos as macos
+
+// Target-accurate POSIX signal numbers.
 pub const SIGHUP: i32 = 1
 pub const SIGINT: i32 = 2
 pub const SIGQUIT: i32 = 3
 pub const SIGILL: i32 = 4
 pub const SIGTRAP: i32 = 5
 pub const SIGABRT: i32 = 6
-pub const SIGBUS: i32 = 7
+
+pub const SIGBUS: i32 = match target.os {
+    .Linux => 7,
+    .FreeBSD => freebsd.SIGBUS,
+    .MacOS => macos.SIGBUS,
+    .Windows => 7,
+    .Wasi => 7,
+}
+
 pub const SIGFPE: i32 = 8
 pub const SIGKILL: i32 = 9
-pub const SIGUSR1: i32 = 10
+
+pub const SIGUSR1: i32 = match target.os {
+    .Linux => linux.SIGUSR1,
+    .FreeBSD => freebsd.SIGUSR1,
+    .MacOS => macos.SIGUSR1,
+    .Windows => 10,
+    .Wasi => 10,
+}
+
 pub const SIGSEGV: i32 = 11
-pub const SIGUSR2: i32 = 12
+
+pub const SIGUSR2: i32 = match target.os {
+    .Linux => linux.SIGUSR2,
+    .FreeBSD => freebsd.SIGUSR2,
+    .MacOS => macos.SIGUSR2,
+    .Windows => 12,
+    .Wasi => 12,
+}
+
 pub const SIGPIPE: i32 = 13
 pub const SIGALRM: i32 = 14
 pub const SIGTERM: i32 = 15
-pub const SIGCHLD: i32 = 17
-pub const SIGCONT: i32 = 18
-pub const SIGSTOP: i32 = 19
-pub const SIGTSTP: i32 = 20
+
+pub const SIGCHLD: i32 = match target.os {
+    .Linux => linux.SIGCHLD,
+    .FreeBSD => freebsd.SIGCHLD,
+    .MacOS => macos.SIGCHLD,
+    .Windows => 17,
+    .Wasi => 17,
+}
+
+pub const SIGCONT: i32 = match target.os {
+    .Linux => 18,
+    .FreeBSD => freebsd.SIGCONT,
+    .MacOS => macos.SIGCONT,
+    .Windows => 18,
+    .Wasi => 18,
+}
+
+pub const SIGSTOP: i32 = match target.os {
+    .Linux => linux.SIGSTOP,
+    .FreeBSD => freebsd.SIGSTOP,
+    .MacOS => macos.SIGSTOP,
+    .Windows => 19,
+    .Wasi => 19,
+}
+
+pub const SIGTSTP: i32 = match target.os {
+    .Linux => linux.SIGTSTP,
+    .FreeBSD => freebsd.SIGTSTP,
+    .MacOS => macos.SIGTSTP,
+    .Windows => 20,
+    .Wasi => 20,
+}
+
 pub const SIGWINCH: i32 = 28
 
-// Async-signal-safe atomic flag for coordinating signal receipt across threads or via rt_sigaction.
+@target(os = .FreeBSD | .MacOS)
+@flat
+struct EmptySigBytes {
+    bytes: [u8; 1],
+}
+
+@target(os = .FreeBSD)
+@flat @align(8)
+struct FreeBsdSigKeventBuf {
+    bytes: [u8; 64],
+}
+
+@target(os = .MacOS)
+@flat @align(8)
+struct MacOsSigKeventBuf {
+    bytes: [u8; 32],
+}
+
+// Async-signal-safe atomic flag for coordinating signal receipt across threads or via OS signal handlers.
 pub struct SignalFlag {
     raw: Atomic[u32],
     signum: i32,
 }
 
-// Non-blocking signalfd watcher owning a blocked signal mask and file descriptor.
+// Non-blocking signal watcher owning a blocked signal mask and kernel descriptor (signalfd on Linux, kqueue on BSD/macOS).
 @flat
 pub struct SignalWatcher {
     sfd: i32,
@@ -49,8 +129,11 @@ impl SignalFlag {
         SignalFlag.{ raw: Atomic.new(0u32), signum: 0 }
     }
 
-    // Installs an async-signal-safe rt_sigaction handler for sig and returns a zero-syscall polling flag.
+    // Installs an async-signal-safe handler for sig and returns a zero-syscall polling flag.
     pub fn install(sig: i32) -> SignalFlag fails i32 {
+        if (target.os == .Windows) or (target.os == .Wasi) {
+            fail errno.EOPNOTSUPP
+        }
         let rc = Sys.signal_flag_install(sig)
         if rc < 0 {
             fail errno.from_syscall(i64.from(rc))
@@ -65,7 +148,7 @@ impl SignalFlag {
 
     // Returns true when flag is currently set (zero syscalls).
     pub fn is_set(in flag: SignalFlag) -> bool {
-        if flag.signum > 0 {
+        if (target.os != .Windows) and (target.os != .Wasi) and (flag.signum > 0) {
             return Sys.signal_flag_check(flag.signum) or (Atomic.load(flag.raw, .acquire) != 0u32)
         }
         Atomic.load(flag.raw, .acquire) != 0u32
@@ -73,7 +156,7 @@ impl SignalFlag {
 
     // Atomically clears flag and returns its previous state (zero syscalls).
     pub fn take(in flag: SignalFlag) -> bool {
-        if flag.signum > 0 {
+        if (target.os != .Windows) and (target.os != .Wasi) and (flag.signum > 0) {
             let k = Sys.signal_flag_take(flag.signum)
             let m = Atomic.swap(flag.raw, 0u32, .acq_rel) != 0u32
             return k or m
@@ -83,7 +166,7 @@ impl SignalFlag {
 
     // Clears flag without returning its previous state.
     pub fn clear(in flag: SignalFlag) {
-        if flag.signum > 0 {
+        if (target.os != .Windows) and (target.os != .Wasi) and (flag.signum > 0) {
             let _ = Sys.signal_flag_take(flag.signum)
             Atomic.store(flag.raw, 0u32, .release)
             return
@@ -94,7 +177,8 @@ impl SignalFlag {
     // Restores SIG_DFL for an installed signal flag and clears its pending state.
     pub fn restore(inout flag: SignalFlag) -> i32 {
         Atomic.store(flag.raw, 0u32, .release)
-        if flag.signum <= 0 {
+        if (target.os == .Windows) or (target.os == .Wasi) or (flag.signum <= 0) {
+            flag.signum = 0
             return 0
         }
         let rc = Sys.signal_flag_restore(flag.signum)
@@ -184,24 +268,106 @@ pub fn standard_mask() -> u64 {
 }
 
 impl SignalWatcher {
-    // Blocks mask on the calling thread and opens a non-blocking signalfd watcher.
+    // Blocks mask on the calling thread and opens a non-blocking signal watcher.
     pub fn watch(mask: u64) -> SignalWatcher fails i32 {
         if mask == 0u64 {
             fail errno.EINVAL
         }
-        let brc = linux.rt_sigprocmask(linux.SIG_BLOCK, mask)
-        if brc < 0 {
-            fail errno.from_syscall(i64.from(brc))
+        match target.os {
+            .Linux => {
+                let brc = linux.rt_sigprocmask(linux.SIG_BLOCK, mask)
+                if brc < 0 {
+                    fail errno.from_syscall(i64.from(brc))
+                }
+                let sfd = linux.signalfd4(-1, mask, linux.SFD_CLOEXEC | linux.SFD_NONBLOCK)
+                if sfd < 0 {
+                    let _ = linux.rt_sigprocmask(linux.SIG_UNBLOCK, mask)
+                    fail errno.from_syscall(i64.from(sfd))
+                }
+                SignalWatcher.{ sfd: sfd, mask: mask }
+            }
+            .FreeBSD => {
+                let brc = freebsd.sigprocmask(freebsd.SIG_BLOCK, mask)
+                if brc < 0 {
+                    fail -brc
+                }
+                let kq = freebsd.kqueue()
+                if kq < 0 {
+                    let _ = freebsd.sigprocmask(freebsd.SIG_UNBLOCK, mask)
+                    fail -kq
+                }
+                let _ = freebsd.fcntl_setfd(kq, freebsd.FD_CLOEXEC)
+                var kbuf = FreeBsdSigKeventBuf.{ ..zeroed }
+                var empty = EmptySigBytes.{ ..zeroed }
+                var empty_m = Slice.as_mut(inout empty.bytes)
+                for sig in 1..65 {
+                    if (mask & bit(sig)) != 0u64 {
+                        var km = Slice.as_mut(inout kbuf.bytes)
+                        let ev = freebsd.Kevent.{
+                            ident: u64.from(sig),
+                            filter: freebsd.EVFILT_SIGNAL,
+                            flags: freebsd.EV_ADD | freebsd.EV_ENABLE,
+                            fflags: 0u32,
+                            data: 0i64,
+                            udata: 0u64,
+                        }
+                        let _ = freebsd.encode_kevent(inout km, 0usize, ev)
+                        let rc = freebsd.kevent(kq, Slice.as_view(kbuf.bytes), 1, inout empty_m, 0, 0i64)
+                        if rc < 0 {
+                            let _ = freebsd.close(kq)
+                            let _ = freebsd.sigprocmask(freebsd.SIG_UNBLOCK, mask)
+                            fail -rc
+                        }
+                    }
+                }
+                SignalWatcher.{ sfd: kq, mask: mask }
+            }
+            .MacOS => {
+                // Darwin NSIG is 32, so valid signal numbers are 1 through 31.
+                if (mask & ~0x7FFF_FFFFu64) != 0u64 {
+                    fail errno.EINVAL
+                }
+                let brc = macos.sigprocmask(macos.SIG_BLOCK, mask)
+                if brc < 0 {
+                    fail -brc
+                }
+                let kq = macos.kqueue()
+                if kq < 0 {
+                    let _ = macos.sigprocmask(macos.SIG_UNBLOCK, mask)
+                    fail -kq
+                }
+                let _ = macos.fcntl(kq, macos.F_SETFD, i64.from(macos.FD_CLOEXEC))
+                var kbuf = MacOsSigKeventBuf.{ ..zeroed }
+                var empty = EmptySigBytes.{ ..zeroed }
+                var empty_m = Slice.as_mut(inout empty.bytes)
+                for sig in 1..32 {
+                    if (mask & bit(sig)) != 0u64 {
+                        var km = Slice.as_mut(inout kbuf.bytes)
+                        let ev = macos.make_kevent(
+                            usize.from(u32.trunc(sig)),
+                            macos.EVFILT_SIGNAL,
+                            macos.EV_ADD | macos.EV_ENABLE,
+                            0u32,
+                            0isize,
+                            0usize,
+                        )
+                        let _ = macos.encode_kevent(inout km, 0usize, ev)
+                        let rc = macos.kevent(kq, Slice.as_view(kbuf.bytes), 1, inout empty_m, 0, 0i64)
+                        if rc < 0 {
+                            let _ = macos.close(kq)
+                            let _ = macos.sigprocmask(macos.SIG_UNBLOCK, mask)
+                            fail -rc
+                        }
+                    }
+                }
+                SignalWatcher.{ sfd: kq, mask: mask }
+            }
+            .Windows => fail errno.EOPNOTSUPP,
+            .Wasi => fail errno.EOPNOTSUPP,
         }
-        let sfd = linux.signalfd4(-1, mask, linux.SFD_CLOEXEC | linux.SFD_NONBLOCK)
-        if sfd < 0 {
-            let _ = linux.rt_sigprocmask(linux.SIG_UNBLOCK, mask)
-            fail errno.from_syscall(i64.from(sfd))
-        }
-        SignalWatcher.{ sfd: sfd, mask: mask }
     }
 
-    // Watches SIGHUP, SIGINT, SIGTERM, and SIGWINCH via signalfd.
+    // Watches SIGHUP, SIGINT, SIGTERM, and SIGWINCH.
     pub fn watch_standard() -> SignalWatcher fails i32 {
         SignalWatcher.watch(standard_mask())?
     }
@@ -211,11 +377,62 @@ impl SignalWatcher {
         if (w.mask == 0u64) or (w.sfd < 0) {
             return Option.[i32].None
         }
-        let sig = linux.read_signalfd_signo(w.sfd)
-        if sig > 0 {
-            return Option.[i32].Some(sig)
+        match target.os {
+            .Linux => {
+                let sig = linux.read_signalfd_signo(w.sfd)
+                if sig > 0 {
+                    return Option.[i32].Some(sig)
+                }
+                Option.[i32].None
+            }
+            .FreeBSD => {
+                let empty = EmptySigBytes.{ ..zeroed }
+                var kbuf = FreeBsdSigKeventBuf.{ ..zeroed }
+                var km = Slice.as_mut(inout kbuf.bytes)
+                let rc = freebsd.kevent(w.sfd, Slice.as_view(empty.bytes), 0, inout km, 1, 0i64)
+                if rc == 1 {
+                    let (drc, kev) = freebsd.decode_kevent(Slice.as_view(kbuf.bytes), 0usize)
+                    if (drc == 0) and (kev.ident > 0u64) {
+                        let sig = i32.trunc(kev.ident)
+                        let sbit = bit(sig)
+                        if sbit != 0u64 {
+                            // EVFILT_SIGNAL does not dequeue blocked pending signals.
+                            for _ in 0usize..64usize {
+                                if freebsd.sigtimedwait_nonblock(sbit) <= 0 {
+                                    break
+                                }
+                            }
+                        }
+                        return Option.[i32].Some(sig)
+                    }
+                }
+                Option.[i32].None
+            }
+            .MacOS => {
+                let empty = EmptySigBytes.{ ..zeroed }
+                var kbuf = MacOsSigKeventBuf.{ ..zeroed }
+                var km = Slice.as_mut(inout kbuf.bytes)
+                let rc = macos.kevent(w.sfd, Slice.as_view(empty.bytes), 0, inout km, 1, 0i64)
+                if rc == 1 {
+                    let (drc, kev) = macos.decode_kevent(Slice.as_view(kbuf.bytes), 0usize)
+                    if (drc == 0) and (kev.ident > 0usize) {
+                        let sig = i32.trunc(kev.ident)
+                        let sbit = bit(sig)
+                        if sbit != 0u64 {
+                            // EVFILT_SIGNAL does not dequeue blocked pending signals.
+                            let (prc, pend) = macos.sigpending()
+                            if (prc == 0) and ((pend & sbit) != 0u64) {
+                                let _ = macos.sigwait(sbit)
+                            }
+                        }
+                        return Option.[i32].Some(sig)
+                    }
+                }
+                Option.[i32].None
+            }
+            .Windows => Option.[i32].None,
+            .Wasi => Option.[i32].None,
         }
-        Option.[i32].None
     }
 
     // Drains all pending signals from w, sets flag when any arrive, and returns the drained count.
@@ -238,7 +455,7 @@ impl SignalWatcher {
         count
     }
 
-    // Closes w's signalfd and unblocks its signal mask when active.
+    // Closes w's descriptor and unblocks its signal mask when active.
     pub fn close(inout w: SignalWatcher) {
         if (w.mask == 0u64) or (w.sfd < 0) {
             w.sfd = -1
@@ -249,20 +466,64 @@ impl SignalWatcher {
         let mask = w.mask
         w.sfd = -1
         w.mask = 0u64
-        let _ = linux.close(sfd)
-        let _ = linux.rt_sigprocmask(linux.SIG_UNBLOCK, mask)
+        match target.os {
+            .Linux => {
+                let _ = linux.close(sfd)
+                let _ = linux.rt_sigprocmask(linux.SIG_UNBLOCK, mask)
+            }
+            .FreeBSD => {
+                let _ = freebsd.close(sfd)
+                // Drain remaining blocked pending signals before unblocking to avoid SIG_DFL delivery.
+                for _ in 0usize..256usize {
+                    if freebsd.sigtimedwait_nonblock(mask) <= 0 {
+                        break
+                    }
+                }
+                let _ = freebsd.sigprocmask(freebsd.SIG_UNBLOCK, mask)
+            }
+            .MacOS => {
+                let _ = macos.close(sfd)
+                // Drain remaining blocked pending signals before unblocking to avoid SIG_DFL delivery.
+                for _ in 0usize..64usize {
+                    let (prc, pend) = macos.sigpending()
+                    let hit = pend & mask
+                    if (prc < 0) or (hit == 0u64) {
+                        break
+                    }
+                    let (wrc, _) = macos.sigwait(hit)
+                    if wrc < 0 {
+                        break
+                    }
+                }
+                let _ = macos.sigprocmask(macos.SIG_UNBLOCK, mask)
+            }
+            .Windows => {},
+            .Wasi => {},
+        }
     }
 
     // Closes w safely and re-raises sig against the current process.
     pub fn close_and_reraise(inout w: SignalWatcher, sig: i32) {
         SignalWatcher.close(inout w)
         if (sig >= 1) and (sig <= 64) {
-            let _ = linux.kill(linux.getpid(), sig)
+            match target.os {
+                .Linux => {
+                    let _ = linux.kill(linux.getpid(), sig)
+                }
+                .FreeBSD => {
+                    let _ = freebsd.kill(freebsd.getpid(), sig)
+                }
+                .MacOS => {
+                    let _ = macos.kill(macos.getpid(), sig)
+                }
+                .Windows => {},
+                .Wasi => {},
+            }
         }
     }
 }
 
-test "signal flag bit name zero watcher and self-sent SIGHUP delivery" {
+test "signal flag bit name and zero watcher portable behavior" {
     assert(bit(0) == 0u64)
     assert(bit(-1) == 0u64)
     assert(bit(65) == 0u64)
@@ -280,15 +541,9 @@ test "signal flag bit name zero watcher and self-sent SIGHUP delivery" {
     assert(name(SIGWINCH) == "SIGWINCH")
     assert(name(999) == "SIGUNKNOWN")
 
-    // SignalFlag updates across scoped worker threads.
     let flag = SignalFlag.new()
     assert(!SignalFlag.is_set(in flag))
-    scope |s| {
-        let t = Scope.spawn(inout s, par || {
-            SignalFlag.set(in flag)
-        })
-        Task.join(move t)
-    }
+    SignalFlag.set(in flag)
     assert(SignalFlag.is_set(in flag))
     assert(SignalFlag.take(in flag))
     assert(!SignalFlag.is_set(in flag))
@@ -316,6 +571,22 @@ test "signal flag bit name zero watcher and self-sent SIGHUP delivery" {
         SignalWatcher.{ sfd: -1, mask: 0u64 }
     })
     assert(empty_rejected)
+}
+
+@target(os = .Linux)
+test "signal flag bit name zero watcher and self-sent SIGHUP delivery" {
+    // SignalFlag updates across scoped worker threads.
+    let flag = SignalFlag.new()
+    assert(!SignalFlag.is_set(in flag))
+    scope |s| {
+        let t = Scope.spawn(inout s, par || {
+            SignalFlag.set(in flag)
+        })
+        Task.join(move t)
+    }
+    assert(SignalFlag.is_set(in flag))
+    assert(SignalFlag.take(in flag))
+    assert(!SignalFlag.is_set(in flag))
 
     // Block SIGHUP, deliver to self, poll via poll_signal, then deliver again and drain_into.
     var w = SignalWatcher.watch(bit(SIGHUP)) catch |_| {

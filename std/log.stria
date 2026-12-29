@@ -3,11 +3,12 @@
 
 module std/log
 
-import std/io/fd as io_fd
+import std/core as core
 import std/io/stream as stream
 import std/mem as mem
+import std/os as os_facade
 import std/time/civil as civil
-import std/time/system as system
+import std/time/instant as instant
 import std/traits as traits
 
 // Log severity level ordered from most verbose to disabled.
@@ -83,6 +84,9 @@ pub struct LogField {
     value: String,
 }
 
+// Short alias for structured key-value log fields.
+pub type Field = LogField
+
 impl LogField {
     // Creates a structured log field with string key and value.
     pub fn new(key: Str, value: Str) -> Self needs Alloc {
@@ -156,6 +160,233 @@ impl traits.Debug for LogField {
     }
 }
 
+// Single target-prefix rule inside a LevelFilter.
+pub struct FilterRule {
+    target: String,
+    level: Level,
+}
+
+// RUST_LOG-style per-target severity filter supporting longest-prefix matching.
+pub struct LevelFilter {
+    default_level: Level,
+    rules: Vec[FilterRule],
+}
+
+fn is_filter_space(b: u8) -> bool {
+    (b == ' ') or (b == '\t') or (b == '\r') or (b == '\n')
+}
+
+fn trim_filter_ascii(s: Str) -> Str {
+    let n = Slice.len(s)
+    var start: usize = 0usize
+    loop {
+        if (start >= n) or (!is_filter_space(s[start])) {
+            break
+        }
+        start = start + 1usize
+    }
+    var end = n
+    loop {
+        if (end <= start) or (!is_filter_space(s[end - 1usize])) {
+            break
+        }
+        end = end - 1usize
+    }
+    Slice.sub(s, start, end)
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if (b >= 'A') and (b <= 'Z') {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+fn eq_ascii_ignore_case(a: Str, lower_lit: Str) -> bool {
+    let n = Slice.len(a)
+    if n != Slice.len(lower_lit) {
+        return false
+    }
+    for i in 0usize..n {
+        if ascii_lower(a[i]) != lower_lit[i] {
+            return false
+        }
+    }
+    true
+}
+
+// Parses a case-insensitive ASCII log severity name (trace, debug, info, warn, warning, error, off).
+pub fn parse_level(s: Str) -> Option[Level] {
+    let trimmed = trim_filter_ascii(s)
+    if eq_ascii_ignore_case(trimmed, "trace") {
+        return Option.[Level].Some(Level.Trace)
+    }
+    if eq_ascii_ignore_case(trimmed, "debug") {
+        return Option.[Level].Some(Level.Debug)
+    }
+    if eq_ascii_ignore_case(trimmed, "info") {
+        return Option.[Level].Some(Level.Info)
+    }
+    if eq_ascii_ignore_case(trimmed, "warn") or eq_ascii_ignore_case(trimmed, "warning") {
+        return Option.[Level].Some(Level.Warn)
+    }
+    if eq_ascii_ignore_case(trimmed, "error") {
+        return Option.[Level].Some(Level.Error)
+    }
+    if eq_ascii_ignore_case(trimmed, "off") {
+        return Option.[Level].Some(Level.Off)
+    }
+    Option.[Level].None
+}
+
+fn target_matches_prefix(target: Str, prefix: Str) -> bool {
+    let tlen = Slice.len(target)
+    let plen = Slice.len(prefix)
+    if (plen == 0usize) or (tlen < plen) {
+        return false
+    }
+    if Slice.sub(target, 0usize, plen) != prefix {
+        return false
+    }
+    if tlen == plen {
+        return true
+    }
+    let next = target[plen]
+    if (next == '.') or (next == '/') {
+        return true
+    }
+    if (next == ':') and ((plen + 1usize) < tlen) and (target[plen + 1usize] == ':') {
+        return true
+    }
+    false
+}
+
+impl LevelFilter {
+    // Creates a LevelFilter with default_level and no target overrides.
+    pub fn new(default_level: Level) -> LevelFilter {
+        LevelFilter.{
+            default_level: default_level,
+            rules: Vec.[FilterRule].new(),
+        }
+    }
+
+    // Adds or updates a target-prefix severity rule.
+    pub fn add_rule(inout f: LevelFilter, target: Str, level: Level) needs Alloc {
+        let trimmed = trim_filter_ascii(target)
+        if (Slice.len(trimmed) == 0usize) or (trimmed == "*") {
+            f.default_level = level
+            return
+        }
+        let n = Vec.len(f.rules)
+        for i in 0usize..n {
+            if String.as_str(f.rules[i].target) == trimmed {
+                f.rules[i].level = level
+                return
+            }
+        }
+        Vec.push(
+            inout f.rules,
+            FilterRule.{
+                target: String.from_str(trimmed),
+                level: level,
+            },
+        )
+    }
+
+    // Parses a comma-separated RUST_LOG-style filter specification using default_level as fallback.
+    pub fn parse_with_default(spec: Str, default_level: Level) -> LevelFilter needs Alloc {
+        var f = LevelFilter.new(default_level)
+        let n = Slice.len(spec)
+        var pos: usize = 0usize
+        loop {
+            if pos >= n {
+                break
+            }
+            let start = pos
+            loop {
+                if (pos >= n) or (spec[pos] == ',') {
+                    break
+                }
+                pos = pos + 1usize
+            }
+            let part = trim_filter_ascii(Slice.sub(spec, start, pos))
+            if pos < n {
+                pos = pos + 1usize
+            }
+            let plen = Slice.len(part)
+            if plen == 0usize {
+                continue
+            }
+            var eq_idx = plen
+            for i in 0usize..plen {
+                if part[i] == '=' {
+                    eq_idx = i
+                    break
+                }
+            }
+            if eq_idx < plen {
+                let lhs = trim_filter_ascii(Slice.sub(part, 0usize, eq_idx))
+                let rhs = trim_filter_ascii(Slice.sub(part, eq_idx + 1usize, plen))
+                match parse_level(rhs) {
+                    .Some(lvl) => LevelFilter.add_rule(inout f, lhs, lvl),
+                    .None => {},
+                }
+            } else {
+                match parse_level(part) {
+                    .Some(lvl) => {
+                        f.default_level = lvl
+                    }
+                    .None => {
+                        // A bare target without '=level' enables Trace for that module (RUST_LOG convention).
+                        LevelFilter.add_rule(inout f, part, Level.Trace)
+                    }
+                }
+            }
+        }
+        move f
+    }
+
+    // Parses a comma-separated RUST_LOG-style filter specification with Level.Error as the fallback level.
+    pub fn parse(spec: Str) -> LevelFilter needs Alloc {
+        LevelFilter.parse_with_default(spec, Level.Error)
+    }
+
+    // Returns the number of per-target override rules stored in f.
+    pub fn rule_count(in f: LevelFilter) -> usize {
+        Vec.len(f.rules)
+    }
+
+    // Returns the effective minimum severity for target using longest-prefix matching.
+    pub fn level_for(in f: LevelFilter, target: Str) -> Level {
+        var best_len: usize = 0usize
+        var matched = false
+        var best_level = f.default_level
+        let n = Vec.len(f.rules)
+        for i in 0usize..n {
+            let prefix = String.as_str(f.rules[i].target)
+            let plen = Slice.len(prefix)
+            if target_matches_prefix(target, prefix) and ((!matched) or (plen > best_len)) {
+                matched = true
+                best_len = plen
+                best_level = f.rules[i].level
+            }
+        }
+        best_level
+    }
+
+    // Reports whether a record at level for target passes filter f.
+    pub fn is_enabled(in f: LevelFilter, level: Level, target: Str) -> bool {
+        let min_lvl = LevelFilter.level_for(in f, target)
+        (Level.rank(level) < Level.rank(Level.Off)) and (Level.rank(level) >= Level.rank(min_lvl))
+    }
+}
+
+// Parses a RUST_LOG-style filter specification into a LevelFilter.
+pub fn parse_filter(spec: Str) -> LevelFilter needs Alloc {
+    LevelFilter.parse(spec)
+}
+
 fn push_log_byte(inout out: String, b: u8) needs Alloc {
     var one: [u8; 1] = [b]
     String.push_str(inout out, Slice.as_view(one))
@@ -224,13 +455,24 @@ fn append_fields_text(inout out: String, fields: view [LogField]) needs Alloc {
     }
 }
 
-// Structured logger supporting stderr emission, pluggable stream.Write sinks, and in-memory capture.
+fn current_utc_datetime() -> civil.DateTime {
+    civil.DateTime.from_unix_nanos(instant.unix_epoch_ns())
+}
+
+// Structured logger supporting cross-OS stderr emission, stream.Write sinks, per-target filters, and capture.
 pub struct Logger {
     min_level: Level,
     capture: bool,
     timestamps: bool,
     json_format: bool,
+    has_filter: bool,
+    filter: LevelFilter,
     entries: Vec[String],
+}
+
+// Capability interface for scoped and testable structured logging via `with Log = ...`.
+pub cap Log {
+    mut fn emit(level: Level, target: Str, msg: Str, fields: view [LogField])
 }
 
 // Formats a structured log record as "[LEVEL] target: message".
@@ -302,6 +544,17 @@ pub fn format_record_json(
     move out
 }
 
+// Alias for format_record_json formatting a log record as a single-line JSON object.
+pub fn format_json_record(
+    ts: Option[civil.DateTime],
+    level: Level,
+    target: Str,
+    msg: Str,
+    fields: view [LogField]
+) -> String needs Alloc {
+    format_record_json(ts, level, target, msg, fields)
+}
+
 fn format_for_logger(
     in l: Logger,
     ts: Option[civil.DateTime],
@@ -320,7 +573,6 @@ fn format_for_logger(
 }
 
 // Formats and writes an enabled log record followed by a newline to any stream.Write sink.
-// Reads Linux x86-64 SystemTime.now() when timestamps are enabled on l. Use Logger.write_to_sink_at for portable timestamps.
 pub fn write_to_sink[W: stream.Write](
     in l: Logger,
     inout sink: W,
@@ -332,14 +584,28 @@ pub fn write_to_sink[W: stream.Write](
     Logger.write_to_sink(in l, inout sink, level, target, msg, fields)?
 }
 
+// Formats and writes an enabled log record followed by a newline to any stream.Write sink.
+pub fn write_to_stream[W: stream.Write](
+    in l: Logger,
+    inout sink: W,
+    level: Level,
+    target: Str,
+    msg: Str,
+    fields: view [LogField]
+) needs Alloc fails stream.IoError {
+    Logger.write_to_sink(in l, inout sink, level, target, msg, fields)?
+}
+
 impl Logger {
-    // Creates a logger that writes enabled records to stderr via std/io/fd (Linux x86-64 only).
+    // Creates a logger that writes enabled records to stderr via cross-OS std/os.write_stderr.
     pub fn new(min_level: Level) -> Logger {
         Logger.{
             min_level: min_level,
             capture: false,
             timestamps: false,
             json_format: false,
+            has_filter: false,
+            filter: LevelFilter.new(min_level),
             entries: Vec.[String].new(),
         }
     }
@@ -351,13 +617,13 @@ impl Logger {
             capture: true,
             timestamps: false,
             json_format: false,
+            has_filter: false,
+            filter: LevelFilter.new(min_level),
             entries: Vec.[String].new(),
         }
     }
 
     // Returns a copy of l with UTC RFC 3339 timestamps enabled or disabled.
-    // Enabled timestamps read Linux x86-64 SystemTime.now() in emit_fields and write_to_sink.
-    // Portable callers should pass explicit timestamps via emit_fields_at or write_to_sink_at.
     pub fn with_timestamps(move l: Logger, enabled: bool) -> Logger {
         var out = move l
         out.timestamps = enabled
@@ -371,8 +637,15 @@ impl Logger {
         move out
     }
 
-    // Enables or disables UTC RFC 3339 timestamps on l (uses Linux x86-64 SystemTime.now() when enabled).
-    // Portable callers should use emit_fields_at or write_to_sink_at with explicit timestamps.
+    // Returns a copy of l configured with a RUST_LOG-style per-target LevelFilter.
+    pub fn with_filter(move l: Logger, move filter: LevelFilter) -> Logger {
+        var out = move l
+        out.has_filter = true
+        out.filter = move filter
+        move out
+    }
+
+    // Enables or disables UTC RFC 3339 timestamps on l.
     pub fn set_timestamps(inout l: Logger, enabled: bool) {
         l.timestamps = enabled
     }
@@ -382,17 +655,33 @@ impl Logger {
         l.json_format = enabled
     }
 
-    // Reports whether records at level pass the logger's minimum severity filter.
-    pub fn is_enabled(in l: Logger, level: Level) -> bool {
-        (Level.rank(level) < Level.rank(Level.Off)) and (Level.rank(level) >= Level.rank(l.min_level))
+    // Installs a RUST_LOG-style per-target LevelFilter on l.
+    pub fn set_filter(inout l: Logger, move filter: LevelFilter) {
+        l.has_filter = true
+        l.filter = move filter
     }
 
-    // Updates the logger's minimum severity level.
+    // Reports whether records at level pass the logger's global minimum severity filter.
+    pub fn is_enabled(in l: Logger, level: Level) -> bool {
+        let min_lvl = if l.has_filter { l.filter.default_level } else { l.min_level }
+        (Level.rank(level) < Level.rank(Level.Off)) and (Level.rank(level) >= Level.rank(min_lvl))
+    }
+
+    // Reports whether records at level for target pass the logger's active filter.
+    pub fn is_enabled_for(in l: Logger, level: Level, target: Str) -> bool {
+        if l.has_filter {
+            return LevelFilter.is_enabled(in l.filter, level, target)
+        }
+        Logger.is_enabled(in l, level)
+    }
+
+    // Updates the logger's minimum severity level and disables any per-target filter override.
     pub fn set_level(inout l: Logger, level: Level) {
         l.min_level = level
+        l.has_filter = false
     }
 
-    // Emits a structured log record using an explicit timestamp if level is enabled.
+    // Emits a structured log record using an explicit timestamp if level is enabled for target.
     pub fn emit_fields_at(
         inout l: Logger,
         ts: Option[civil.DateTime],
@@ -401,7 +690,7 @@ impl Logger {
         msg: Str,
         fields: view [LogField]
     ) needs Alloc {
-        if !Logger.is_enabled(in l, level) {
+        if !Logger.is_enabled_for(in l, level, target) {
             return
         }
         var rec = format_for_logger(in l, ts, level, target, msg, fields)
@@ -410,11 +699,10 @@ impl Logger {
             return
         }
         String.push_str(inout rec, "\n")
-        let _ = (io_fd.write_stderr(String.as_bytes(rec)) catch |_| 0usize)
+        let _ = os_facade.write_stderr(String.as_bytes(rec))
     }
 
-    // Emits a structured log record if level is enabled.
-    // Reads Linux x86-64 SystemTime.now() when timestamps are enabled on l. Use emit_fields_at for portable timestamps.
+    // Emits a structured log record if level is enabled for target.
     pub fn emit_fields(
         inout l: Logger,
         level: Level,
@@ -422,18 +710,29 @@ impl Logger {
         msg: Str,
         fields: view [LogField]
     ) needs Alloc {
-        if !Logger.is_enabled(in l, level) {
+        if !Logger.is_enabled_for(in l, level, target) {
             return
         }
         let ts = if l.timestamps {
-            Option.[civil.DateTime].Some(system.SystemTime.to_utc_datetime(system.SystemTime.now()))
+            Option.[civil.DateTime].Some(current_utc_datetime())
         } else {
             Option.[civil.DateTime].None
         }
         Logger.emit_fields_at(inout l, ts, level, target, msg, fields)
     }
 
-    // Emits a log record if level is enabled.
+    // Alias for emit_fields.
+    pub fn log_fields(
+        inout l: Logger,
+        level: Level,
+        target: Str,
+        msg: Str,
+        fields: view [LogField]
+    ) needs Alloc {
+        Logger.emit_fields(inout l, level, target, msg, fields)
+    }
+
+    // Emits a log record if level is enabled for target.
     pub fn emit(inout l: Logger, level: Level, target: Str, msg: Str) needs Alloc {
         let empty = Vec.[LogField].new()
         Logger.emit_fields(inout l, level, target, msg, Vec.as_slice(empty))
@@ -449,7 +748,7 @@ impl Logger {
         msg: Str,
         fields: view [LogField]
     ) needs Alloc fails stream.IoError {
-        if !Logger.is_enabled(in l, level) {
+        if !Logger.is_enabled_for(in l, level, target) {
             return
         }
         var rec = format_for_logger(in l, ts, level, target, msg, fields)
@@ -458,7 +757,6 @@ impl Logger {
     }
 
     // Writes an enabled structured log record to any stream.Write sink.
-    // Reads Linux x86-64 SystemTime.now() when timestamps are enabled on l. Use write_to_sink_at for portable timestamps.
     pub fn write_to_sink[W: stream.Write](
         in l: Logger,
         inout sink: W,
@@ -467,11 +765,11 @@ impl Logger {
         msg: Str,
         fields: view [LogField]
     ) needs Alloc fails stream.IoError {
-        if !Logger.is_enabled(in l, level) {
+        if !Logger.is_enabled_for(in l, level, target) {
             return
         }
         let ts = if l.timestamps {
-            Option.[civil.DateTime].Some(system.SystemTime.to_utc_datetime(system.SystemTime.now()))
+            Option.[civil.DateTime].Some(current_utc_datetime())
         } else {
             Option.[civil.DateTime].None
         }
@@ -528,6 +826,31 @@ impl Logger {
         Logger.emit_fields(inout l, Level.Error, target, msg, fields)
     }
 
+    // Emits a Trace record with structured key-value fields if enabled.
+    pub fn trace_kv(inout l: Logger, target: Str, msg: Str, fields: view [LogField]) needs Alloc {
+        Logger.emit_fields(inout l, Level.Trace, target, msg, fields)
+    }
+
+    // Emits a Debug record with structured key-value fields if enabled.
+    pub fn debug_kv(inout l: Logger, target: Str, msg: Str, fields: view [LogField]) needs Alloc {
+        Logger.emit_fields(inout l, Level.Debug, target, msg, fields)
+    }
+
+    // Emits an Info record with structured key-value fields if enabled.
+    pub fn info_kv(inout l: Logger, target: Str, msg: Str, fields: view [LogField]) needs Alloc {
+        Logger.emit_fields(inout l, Level.Info, target, msg, fields)
+    }
+
+    // Emits a Warn record with structured key-value fields if enabled.
+    pub fn warn_kv(inout l: Logger, target: Str, msg: Str, fields: view [LogField]) needs Alloc {
+        Logger.emit_fields(inout l, Level.Warn, target, msg, fields)
+    }
+
+    // Emits an Error record with structured key-value fields if enabled.
+    pub fn error_kv(inout l: Logger, target: Str, msg: Str, fields: view [LogField]) needs Alloc {
+        Logger.emit_fields(inout l, Level.Error, target, msg, fields)
+    }
+
     // Returns the number of captured records stored in l.
     pub fn captured_len(in l: Logger) -> usize {
         Vec.len(l.entries)
@@ -547,11 +870,67 @@ impl Logger {
     }
 }
 
+// Emits a structured log record through the active Log capability.
+pub fn emit(level: Level, target: Str, msg: Str, fields: view [LogField]) needs Log {
+    Log.emit(level, target, msg, fields)
+}
+
+// Emits a plain log record without extra fields through the active Log capability.
+pub fn emit_msg(level: Level, target: Str, msg: Str) needs Log {
+    let empty = Vec.[LogField].new()
+    Log.emit(level, target, msg, Vec.as_slice(empty))
+}
+
+// Emits a Trace message through the active Log capability.
+pub fn emit_trace(target: Str, msg: Str) needs Log {
+    emit_msg(Level.Trace, target, msg)
+}
+
+// Emits a Debug message through the active Log capability.
+pub fn emit_debug(target: Str, msg: Str) needs Log {
+    emit_msg(Level.Debug, target, msg)
+}
+
+// Emits an Info message through the active Log capability.
+pub fn emit_info(target: Str, msg: Str) needs Log {
+    emit_msg(Level.Info, target, msg)
+}
+
+// Emits a Warn message through the active Log capability.
+pub fn emit_warn(target: Str, msg: Str) needs Log {
+    emit_msg(Level.Warn, target, msg)
+}
+
+// Emits an Error message through the active Log capability.
+pub fn emit_error(target: Str, msg: Str) needs Log {
+    emit_msg(Level.Error, target, msg)
+}
+
+// Executes f with the Log capability bound to logger.
+pub fn with_logger[R](inout logger: Logger, f: fn mut() -> R needs Log) -> R needs Alloc {
+    var cb = f
+    with Log = Log.{
+        emit: |level: Level, target: Str, msg: Str, fields: view [LogField]| {
+            Logger.emit_fields(inout logger, level, target, msg, fields)
+        },
+    } {
+        cb()
+    }
+}
+
+// Executes f with an in-memory capture logger at min_level and returns (result, captured_records).
+pub fn with_capture_log[R](min_level: Level, f: fn mut() -> R needs Log) -> (R, Vec[String]) needs Alloc {
+    var logger = Logger.with_capture(min_level)
+    let res = with_logger.[R](inout logger, f)
+    let captured = core.replace.[Vec[String]](inout logger.entries, Vec.[String].new())
+    (move res, move captured)
+}
+
 fn verify_structured_logging() needs Alloc {
-    var fields = Vec.[LogField].new()
-    Vec.push(inout fields, LogField.uint("port", 8080u64))
-    Vec.push(inout fields, LogField.flag("tls", true))
-    Vec.push(inout fields, LogField.str("note", "ready now"))
+    var fields = Vec.[Field].new()
+    Vec.push(inout fields, Field.uint("port", 8080u64))
+    Vec.push(inout fields, Field.flag("tls", true))
+    Vec.push(inout fields, Field.str("note", "ready now"))
     let fview = Vec.as_slice(fields)
 
     let txt = format_record_fields(Level.Info, "net.http", "listening", fview)
@@ -564,7 +943,7 @@ fn verify_structured_logging() needs Alloc {
         "2023-11-14T22:13:20Z [WARN] net.http: slow port=8080 tls=true note=\"ready now\""
     )
 
-    let js = format_record_json(Option.[civil.DateTime].Some(fixed_dt), Level.Error, "db", "bad \"quote\"", fview)
+    let js = format_json_record(Option.[civil.DateTime].Some(fixed_dt), Level.Error, "db", "bad \"quote\"", fview)
     assert(
         String.as_str(js) ==
         "{\"ts\":\"2023-11-14T22:13:20Z\",\"level\":\"ERROR\",\"target\":\"db\",\"msg\":\"bad \\\"quote\\\"\",\"fields\":{\"port\":\"8080\",\"tls\":\"true\",\"note\":\"ready now\"}}"
@@ -594,8 +973,8 @@ fn verify_structured_logging() needs Alloc {
     )
 
     var cap_log = Logger.with_capture(Level.Debug)
-    Logger.debug_fields(inout cap_log, "app", "dbg", fview)
-    Logger.info_fields(inout cap_log, "app", "inf", fview)
+    Logger.debug_kv(inout cap_log, "app", "dbg", fview)
+    Logger.info_kv(inout cap_log, "app", "inf", fview)
     Logger.warn_fields(inout cap_log, "app", "wrn", fview)
     Logger.error_fields(inout cap_log, "app", "err", fview)
     assert(Logger.captured_len(in cap_log) == 4usize)
@@ -624,7 +1003,7 @@ fn verify_structured_logging() needs Alloc {
     // Stream sink dogfooding via stream.Write (Cursor).
     var sink = stream.Cursor.new()
     let sink_log = Logger.with_capture(Level.Warn)
-    let _ = (write_to_sink(in sink_log, inout sink, Level.Info, "svc", "filtered", fview) catch |_| assert(false))
+    let _ = (write_to_stream(in sink_log, inout sink, Level.Info, "svc", "filtered", fview) catch |_| assert(false))
     assert(Slice.len(stream.Cursor.as_slice(in sink)) == 0usize)
     let _ = (Logger.write_to_sink_at(
         in sink_log,
@@ -639,6 +1018,32 @@ fn verify_structured_logging() needs Alloc {
         stream.Cursor.as_str(in sink) ==
         "2023-11-14T22:13:20Z [ERROR] svc: boom port=8080 tls=true note=\"ready now\"\n"
     )
+
+    // RUST_LOG-style LevelFilter with longest-prefix precedence.
+    let flt = parse_filter("warn,net=info,net.http=debug,db::pool=off")
+    assert(LevelFilter.rule_count(in flt) == 3usize)
+    assert(LevelFilter.is_enabled(in flt, Level.Warn, "other"))
+    assert(!LevelFilter.is_enabled(in flt, Level.Info, "other"))
+    assert(LevelFilter.is_enabled(in flt, Level.Info, "net"))
+    assert(LevelFilter.is_enabled(in flt, Level.Info, "net.tcp"))
+    assert(!LevelFilter.is_enabled(in flt, Level.Debug, "net.tcp"))
+    assert(LevelFilter.is_enabled(in flt, Level.Debug, "net.http"))
+    assert(LevelFilter.is_enabled(in flt, Level.Debug, "net.http.v2"))
+    assert(!LevelFilter.is_enabled(in flt, Level.Info, "network"))
+    assert(!LevelFilter.is_enabled(in flt, Level.Error, "db::pool"))
+    assert(!LevelFilter.is_enabled(in flt, Level.Error, "db::pool::conn"))
+
+    // Scoped Log capability via with_logger and with_capture_log.
+    let (cap_res, cap_records) = with_capture_log.[i32](Level.Info, || {
+        emit_debug("cap", "filtered")
+        emit_info("cap", "hello")
+        emit(Level.Warn, "cap", "structured", fview)
+        77
+    })
+    assert(cap_res == 77)
+    assert(Vec.len(cap_records) == 2usize)
+    assert(String.as_str(cap_records[0usize]) == "[INFO] cap: hello")
+    assert(String.as_str(cap_records[1usize]) == "[WARN] cap: structured port=8080 tls=true note=\"ready now\"")
 
     // LogField traits: Eq, Clone, Display, Debug.
     let lf = LogField.int("delta", -5i64)
