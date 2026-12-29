@@ -68,6 +68,11 @@ std::optional<std::string> sha256RegularFileHex(const std::filesystem::path& pat
 // GetModuleFileNameW on Windows. Returns nullopt if unreadable so callers fail closed.
 std::optional<std::string> runningCompilerFingerprint(const std::filesystem::path& cacheDir = {});
 
+// Collect canonical paths of embedded assets referenced in active declarations.
+// When stopOnInvalid is true, returns false on any invalid, escaping, or missing asset.
+bool collectEmbedAssetPaths(const Program& program, const AstPool& ast, const StringPool& strings, bool stopOnInvalid,
+                            std::vector<std::string>& outPaths);
+
 // Compute the content-hashed build cache key for a loaded program and request.
 // Returns nullopt when the caller must bypass the cache.
 std::optional<std::string> computeBuildCacheKey(const Program& program, const AstPool& ast,

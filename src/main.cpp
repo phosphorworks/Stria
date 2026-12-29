@@ -1447,6 +1447,12 @@ std::vector<std::string> collectDepfileInputs(const Stria::Program& program, con
         }
     }
 
+    std::vector<std::string> embedDeps;
+    (void)Stria::collectEmbedAssetPaths(program, ast, strings, /*stopOnInvalid=*/false, embedDeps);
+    for (const auto& ep : embedDeps) {
+        addIfRegularFile(ep);
+    }
+
     if (program.manifest) {
         const auto& m = *program.manifest;
         addIfRegularFile(m.manifestPath);

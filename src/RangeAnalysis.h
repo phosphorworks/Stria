@@ -958,7 +958,7 @@ inline bool isSideEffectFreeExpr(const AstPool& ast, const SemaResult& sema, Nod
         return false;
     }
     const NodeKind nk = ast.kinds[id];
-    if (nk == NodeKind::LiteralExpr || nk == NodeKind::DotVariantExpr) {
+    if (nk == NodeKind::LiteralExpr || nk == NodeKind::DotVariantExpr || nk == NodeKind::EmbedExpr) {
         return true;
     }
     if (nk == NodeKind::IdentExpr) {
@@ -1996,7 +1996,7 @@ inline bool isExprTrapFree(const RangeState& st, const AstPool& ast, const SemaR
         return false;
     }
     const NodeKind nk = ast.kinds[id];
-    if (nk == NodeKind::LiteralExpr || nk == NodeKind::DotVariantExpr) {
+    if (nk == NodeKind::LiteralExpr || nk == NodeKind::DotVariantExpr || nk == NodeKind::EmbedExpr) {
         return true;
     }
     if (nk == NodeKind::IdentExpr) {
@@ -2363,6 +2363,7 @@ inline void invalidateMutatedInExpr(RangeState& st, const AstPool& ast, const Se
     case NodeKind::LiteralExpr:
     case NodeKind::IdentExpr:
     case NodeKind::DotVariantExpr:
+    case NodeKind::EmbedExpr:
         return;
     case NodeKind::UnaryExpr:
     case NodeKind::MoveExpr:
@@ -2578,6 +2579,7 @@ inline bool isLocalMutatedInExpr(const AstPool& ast, const SemaResult& sema, Nod
     case NodeKind::LiteralExpr:
     case NodeKind::IdentExpr:
     case NodeKind::DotVariantExpr:
+    case NodeKind::EmbedExpr:
         return false;
     case NodeKind::UnaryExpr:
     case NodeKind::MoveExpr:

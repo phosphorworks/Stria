@@ -38,6 +38,7 @@ struct CxExternReloc {
 struct CxEmitter {
     cb: x86_64.CodeBuf,
     rodata: Vec[u8],
+    embed_rodata_offs: Vec[u32],
     fn_labels: Vec[u32],
     local_slots: Vec[i32],
     local_is_ptr: Vec[u8],
@@ -142,6 +143,89 @@ fn cx_add_rodata(inout cx: CxEmitter, s: Str) -> u32 needs Alloc {
     }
     Vec.push(inout cx.rodata, 0u8)
     off
+}
+
+fn cx_add_rodata_embed(inout cx: CxEmitter, in sr: sema.SemaResult, embed_id: u32) -> (u32, usize) needs Alloc {
+    let eid = usize.from(embed_id)
+    if eid >= Vec.len(sr.embedded_assets) {
+        return (cx_add_rodata(inout cx, ""), 0usize)
+    }
+    let blen = Vec.len(sr.embedded_assets[eid].bytes)
+    if (eid < Vec.len(cx.embed_rodata_offs)) and (cx.embed_rodata_offs[eid] != x86_64.INVALID_POS) {
+        return (cx.embed_rodata_offs[eid], blen)
+    }
+    if blen >= 8usize {
+        let rem = Vec.len(cx.rodata) % 8usize
+        if rem != 0usize {
+            let pad = 8usize - rem
+            for _ in 0usize..pad {
+                Vec.push(inout cx.rodata, 0u8)
+            }
+        }
+    }
+    let off = u32.trunc(Vec.len(cx.rodata))
+    Vec.extend_from_slice(inout cx.rodata, Vec.as_slice(sr.embedded_assets[eid].bytes))
+    Vec.push(inout cx.rodata, 0u8)
+    if eid < Vec.len(cx.embed_rodata_offs) {
+        cx.embed_rodata_offs[eid] = off
+    }
+    (off, blen)
+}
+
+fn cx_emit_const_target(inout cx: CxEmitter, in sr: sema.SemaResult, idx: usize, tgt: u32, ty: u32) -> bool needs Alloc {
+    let cv = sr.const_vals[usize.from(sr.consts[usize.from(tgt)].val_idx)]
+    if cv.kind == sema.CV_SIGNED {
+        x86_64.mov_ri64(inout cx.cb, x86_64.RAX, bitcast.[u64](cv.signed_val))
+        return true
+    }
+    if cv.kind == sema.CV_UNSIGNED {
+        x86_64.mov_ri64(inout cx.cb, x86_64.RAX, cv.unsigned_val)
+        return true
+    }
+    if cv.kind == sema.CV_BOOL {
+        x86_64.mov_ri32(inout cx.cb, x86_64.RAX, if cv.bool_val { 1u32 } else { 0u32 })
+        return true
+    }
+    if cv.kind == sema.CV_FLOAT {
+        if types.kind_of(sr.types, ty) == types.TK_F32 {
+            x86_64.mov_ri32(inout cx.cb, x86_64.RAX, bitcast.[u32](f32.trunc(cv.float_val)))
+            x86_64.movd_xr(inout cx.cb, x86_64.XMM0, x86_64.RAX)
+        } else {
+            x86_64.mov_ri64(inout cx.cb, x86_64.RAX, bitcast.[u64](cv.float_val))
+            x86_64.movq_xr(inout cx.cb, x86_64.XMM0, x86_64.RAX)
+        }
+        return true
+    }
+    if cv.kind == sema.CV_EMBED {
+        let (ro_off, blen) = cx_add_rodata_embed(inout cx, sr, cv.str_idx)
+        let ssl = cx.expr_slots[idx]
+        x86_64.lea_rip_rodata(inout cx.cb, x86_64.R10, ro_off)
+        x86_64.mov_ri64(inout cx.cb, x86_64.R11, u64.from(blen))
+        x86_64.mov_mr64(inout cx.cb, x86_64.RBP, ssl, x86_64.R10)
+        x86_64.mov_mr64(inout cx.cb, x86_64.RBP, ssl + 8, x86_64.R11)
+        x86_64.lea_rm64(inout cx.cb, x86_64.RAX, x86_64.RBP, ssl)
+        return true
+    }
+    if cv.kind == sema.CV_STR {
+        let s = if usize.from(cv.str_idx) < Vec.len(sr.const_strs) {
+            String.as_str(sr.const_strs[usize.from(cv.str_idx)])
+        } else {
+            ""
+        }
+        let ro_off = cx_add_rodata(inout cx, s)
+        if types.kind_of(sr.types, ty) == types.TK_CSTR {
+            x86_64.lea_rip_rodata(inout cx.cb, x86_64.RAX, ro_off)
+            return true
+        }
+        let ssl = cx.expr_slots[idx]
+        x86_64.lea_rip_rodata(inout cx.cb, x86_64.R10, ro_off)
+        x86_64.mov_ri64(inout cx.cb, x86_64.R11, u64.from(Slice.len(s)))
+        x86_64.mov_mr64(inout cx.cb, x86_64.RBP, ssl, x86_64.R10)
+        x86_64.mov_mr64(inout cx.cb, x86_64.RBP, ssl + 8, x86_64.R11)
+        x86_64.lea_rm64(inout cx.cb, x86_64.RAX, x86_64.RBP, ssl)
+        return true
+    }
+    false
 }
 
 fn cx_gp_arg_reg(is_win64: bool, idx: usize) -> u8 {
@@ -331,7 +415,12 @@ fn cx_collect_locals(inout cx: CxEmitter, in pool: ast.AstPool, in sr: sema.Sema
         }
         return
     }
-    if k == ast.NODE_IDENT_EXPR {
+    if k == ast.NODE_EMBED_EXPR {
+        let ssl = cx_alloc_slot(inout cx, 16u32)
+        cx.expr_slots[idx] = ssl
+        return
+    }
+    if (k == ast.NODE_IDENT_EXPR) or ((k == ast.NODE_FIELD_EXPR) and (sr.node_target_kinds[idx] == sema.TGT_CONST)) {
         if sr.node_target_kinds[idx] == sema.TGT_CONST {
             let ty = emit_native_model.unwrap_distinct(sr.types, sr.node_types[idx])
             if types.kind_of(sr.types, ty) == types.TK_STR {
@@ -1621,6 +1710,16 @@ fn cx_emit_expr(
         diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "unsupported literal in x86-64 container emitter")
         return false
     }
+    if k == ast.NODE_EMBED_EXPR {
+        let (ro_off, blen) = cx_add_rodata_embed(inout cx, sr, sr.node_targets[idx])
+        let ssl = cx.expr_slots[idx]
+        x86_64.lea_rip_rodata(inout cx.cb, x86_64.R10, ro_off)
+        x86_64.mov_ri64(inout cx.cb, x86_64.R11, u64.from(blen))
+        x86_64.mov_mr64(inout cx.cb, x86_64.RBP, ssl, x86_64.R10)
+        x86_64.mov_mr64(inout cx.cb, x86_64.RBP, ssl + 8, x86_64.R11)
+        x86_64.lea_rm64(inout cx.cb, x86_64.RAX, x86_64.RBP, ssl)
+        return true
+    }
     if k == ast.NODE_IDENT_EXPR {
         let tk = sr.node_target_kinds[idx]
         let tgt = sr.node_targets[idx]
@@ -1644,46 +1743,7 @@ fn cx_emit_expr(
             return true
         }
         if tk == sema.TGT_CONST {
-            let cv = sr.const_vals[usize.from(sr.consts[usize.from(tgt)].val_idx)]
-            if cv.kind == sema.CV_SIGNED {
-                x86_64.mov_ri64(inout cx.cb, x86_64.RAX, bitcast.[u64](cv.signed_val))
-                return true
-            }
-            if cv.kind == sema.CV_UNSIGNED {
-                x86_64.mov_ri64(inout cx.cb, x86_64.RAX, cv.unsigned_val)
-                return true
-            }
-            if cv.kind == sema.CV_BOOL {
-                x86_64.mov_ri32(inout cx.cb, x86_64.RAX, if cv.bool_val { 1u32 } else { 0u32 })
-                return true
-            }
-            if cv.kind == sema.CV_FLOAT {
-                if types.kind_of(sr.types, ty) == types.TK_F32 {
-                    x86_64.mov_ri32(inout cx.cb, x86_64.RAX, bitcast.[u32](f32.trunc(cv.float_val)))
-                    x86_64.movd_xr(inout cx.cb, x86_64.XMM0, x86_64.RAX)
-                } else {
-                    x86_64.mov_ri64(inout cx.cb, x86_64.RAX, bitcast.[u64](cv.float_val))
-                    x86_64.movq_xr(inout cx.cb, x86_64.XMM0, x86_64.RAX)
-                }
-                return true
-            }
-            if cv.kind == sema.CV_STR {
-                let s = if usize.from(cv.str_idx) < Vec.len(sr.const_strs) {
-                    String.as_str(sr.const_strs[usize.from(cv.str_idx)])
-                } else {
-                    ""
-                }
-                let ro_off = cx_add_rodata(inout cx, s)
-                if types.kind_of(sr.types, ty) == types.TK_CSTR {
-                    x86_64.lea_rip_rodata(inout cx.cb, x86_64.RAX, ro_off)
-                    return true
-                }
-                let ssl = cx.expr_slots[idx]
-                x86_64.lea_rip_rodata(inout cx.cb, x86_64.R10, ro_off)
-                x86_64.mov_ri64(inout cx.cb, x86_64.R11, u64.from(Slice.len(s)))
-                x86_64.mov_mr64(inout cx.cb, x86_64.RBP, ssl, x86_64.R10)
-                x86_64.mov_mr64(inout cx.cb, x86_64.RBP, ssl + 8, x86_64.R11)
-                x86_64.lea_rm64(inout cx.cb, x86_64.RAX, x86_64.RBP, ssl)
+            if cx_emit_const_target(inout cx, sr, idx, tgt, ty) {
                 return true
             }
         }
@@ -1784,6 +1844,11 @@ fn cx_emit_expr(
     }
     if k == ast.NODE_CALL_EXPR {
         return cx_emit_call(inout cx, pool, sr, strings, id, ty, inout diags)
+    }
+    if (k == ast.NODE_FIELD_EXPR) and (sr.node_target_kinds[idx] == sema.TGT_CONST) {
+        if cx_emit_const_target(inout cx, sr, idx, sr.node_targets[idx], ty) {
+            return true
+        }
     }
     if (k == ast.NODE_FIELD_EXPR) or (k == ast.NODE_TUPLE_INDEX_EXPR) or (k == ast.NODE_INDEX_EXPR) {
         if !cx_emit_place_addr(inout cx, pool, sr, strings, id, x86_64.R8, inout diags) { return false }
@@ -2031,9 +2096,14 @@ fn init_cx_emitter(
     var expr_slots = Vec.[i32].with_capacity(node_count)
     Vec.resize(inout expr_slots, node_count, 0)
 
+    let embed_count = Vec.len(sr.embedded_assets)
+    var embed_rodata_offs = Vec.[u32].with_capacity(embed_count)
+    Vec.resize(inout embed_rodata_offs, embed_count, x86_64.INVALID_POS)
+
     CxEmitter.{
         cb: move cb,
         rodata: Vec.[u8].with_capacity(128usize),
+        embed_rodata_offs: move embed_rodata_offs,
         fn_labels: move fn_labels,
         local_slots: move local_slots,
         local_is_ptr: move local_is_ptr,

@@ -113,6 +113,7 @@ enum class NodeKind : uint8_t {
     StructLitExpr,
     FieldInit,
     TryExpr,
+    EmbedExpr,
 
     // Patterns
     PatternWild,

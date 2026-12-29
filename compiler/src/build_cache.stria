@@ -20,11 +20,13 @@ import std/text/str as tstr
 import std/traits as traits
 import sys/os as os
 import target_info
+import token
 
 const BUILD_SCHEMA: Str = "stria-build-cache-v1"
 const CHECK_SCHEMA: Str = "stria-check-cache-v1"
 const FP_SCHEMA: Str = "stria-fp-v1"
 const MAX_HASH_FILE_BYTES: u64 = 1073741824u64
+const MAX_EMBED_HASH_BYTES: u64 = 67108864u64
 const MAX_META_FILE_BYTES: usize = 4096usize
 
 @flat
@@ -225,6 +227,28 @@ pub fn sha256_file_hex(file_path: Str) -> Option[String] needs Alloc {
         return Option.[String].None
     }
     let res = sha256_fd_hex(fd, MAX_HASH_FILE_BYTES)
+    let _ = linux.close(fd)
+    res
+}
+
+fn sha256_embed_file_hex(file_path: Str) -> Option[String] needs Alloc {
+    let flags = linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK | linux.O_NOFOLLOW
+    var fd: i32 = -1
+    loop {
+        fd = linux.openat(linux.AT_FDCWD, file_path, flags, 0u32)
+        if fd != -linux.EINTR {
+            break
+        }
+    }
+    if fd < 0 {
+        return Option.[String].None
+    }
+    let (sz, mode) = linux.fstat_size_and_mode(fd)
+    if (sz < 0i64) or ((mode & linux.S_IFMT) != linux.S_IFREG) or (u64.trunc(sz) > MAX_EMBED_HASH_BYTES) {
+        let _ = linux.close(fd)
+        return Option.[String].None
+    }
+    let res = sha256_fd_hex(fd, MAX_EMBED_HASH_BYTES)
     let _ = linux.close(fd)
     res
 }
@@ -639,8 +663,252 @@ pub fn compute_build_cache_key(
         feed_field(inout h, "mod_sha256", String.as_str(mod_hashes[idx]))
     }
 
+    let (embeds_ok, embed_paths) = collect_embed_asset_paths(prog, pool, strings, true)
+    if !embeds_ok {
+        return Option.[String].None
+    }
+    let emb_order = sort_string_indices(embed_paths)
+    var prev_emb = String.new()
+    for oi in 0usize..Vec.len(emb_order) {
+        let cur_p = String.as_str(embed_paths[emb_order[oi]])
+        if (!String.is_empty(prev_emb)) and (String.as_str(prev_emb) == cur_p) {
+            continue
+        }
+        prev_emb = String.from_str(cur_p)
+        match sha256_embed_file_hex(cur_p) {
+            .Some(eh) => {
+                feed_field(inout h, "embed_path", cur_p)
+                feed_field(inout h, "embed_sha256", String.as_str(eh))
+            }
+            .None => {
+                return Option.[String].None
+            }
+        }
+    }
+
     let final_digest = sha256.Sha256.finish(inout h)
     Option.[String].Some(hex.encode(Slice.as_view(final_digest)))
+}
+
+fn is_safe_relative_embed_path(rel: Str) -> bool {
+    let n = Slice.len(rel)
+    if n == 0usize {
+        return false
+    }
+    for i in 0usize..n {
+        if rel[i] == 0u8 {
+            return false
+        }
+    }
+    if (rel[0usize] == '/') or (rel[0usize] == '\\') {
+        return false
+    }
+    if (n >= 2usize) and (rel[1usize] == ':') and
+        (((rel[0usize] >= 'A') and (rel[0usize] <= 'Z')) or ((rel[0usize] >= 'a') and (rel[0usize] <= 'z'))) {
+        return false
+    }
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        var end = pos
+        loop {
+            if (end >= n) or (rel[end] == '/') or (rel[end] == '\\') {
+                break
+            }
+            end = end + 1usize
+        }
+        if Slice.sub(rel, pos, end) == ".." {
+            return false
+        }
+        pos = if end < n { end + 1usize } else { end }
+    }
+    true
+}
+
+fn is_strictly_under_dir(canon_file: Str, canon_root: Str) -> bool {
+    let rlen = Slice.len(canon_root)
+    let flen = Slice.len(canon_file)
+    if rlen == 0usize {
+        return false
+    }
+    if canon_root == "/" {
+        return (flen > 1usize) and (canon_file[0usize] == '/')
+    }
+    (flen > rlen) and manifest.starts_with(canon_file, canon_root) and (canon_file[rlen] == '/')
+}
+
+fn push_ast_node_opt(inout stack: Vec[u32], in pool: ast.AstPool, n: u32) needs Alloc {
+    if (n != ast.INVALID_NODE) and (usize.from(n) < Vec.len(pool.kinds)) {
+        Vec.push(inout stack, n)
+    }
+}
+
+fn push_ast_list(inout stack: Vec[u32], in pool: ast.AstPool, start: u32, count: u32) needs Alloc {
+    let total = Vec.len(pool.lists)
+    for i in 0u32..count {
+        let pos = usize.from(start) + usize.from(i)
+        if pos >= total {
+            break
+        }
+        push_ast_node_opt(inout stack, pool, pool.lists[pos])
+    }
+}
+
+fn collect_embed_asset_paths(
+    in prog: modules.Program,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    stop_on_invalid: bool,
+) -> (bool, Vec[String]) needs Alloc {
+    var out = Vec.[String].new()
+    let n_nodes = Vec.len(pool.kinds)
+    let mcount = Vec.len(prog.modules)
+    var stack = Vec.[u32].with_capacity(64usize)
+
+    for mi in 0usize..mcount {
+        let froot = prog.modules[mi].file_root
+        let ridx = usize.from(froot)
+        if (froot == ast.INVALID_NODE) or (ridx >= n_nodes) {
+            continue
+        }
+        let dstart = pool.a[ridx]
+        let dcount = pool.b[ridx]
+        for di in 0u32..dcount {
+            let dpos = usize.from(dstart) + usize.from(di)
+            if dpos >= Vec.len(pool.lists) {
+                break
+            }
+            let decl = pool.lists[dpos]
+            if (decl == ast.INVALID_NODE) or (usize.from(decl) >= n_nodes) {
+                continue
+            }
+            if !target_info.is_decl_active_for_target(pool, strings, decl, prog.target) {
+                continue
+            }
+            Vec.clear(inout stack)
+            push_ast_node_opt(inout stack, pool, decl)
+            loop {
+                if Vec.len(stack) == 0usize {
+                    break
+                }
+                let nid = Vec.pop(inout stack) ?? ast.INVALID_NODE
+                let idx = usize.from(nid)
+                if (nid == ast.INVALID_NODE) or (idx >= n_nodes) {
+                    continue
+                }
+                let nk = pool.kinds[idx]
+                if nk == ast.NODE_EMBED_EXPR {
+                    if (pool.b[idx] != 1u32) or (usize.from(pool.a[idx]) >= Vec.len(pool.lists)) {
+                        if stop_on_invalid { return (false, move out) }
+                        continue
+                    }
+                    let arg = pool.lists[usize.from(pool.a[idx])]
+                    let aidx = usize.from(arg)
+                    if (arg == ast.INVALID_NODE) or (aidx >= n_nodes) or
+                        (pool.kinds[aidx] != ast.NODE_LITERAL_EXPR) or (u8.trunc(pool.c[aidx]) != token.TOK_STRING_LIT) {
+                        if stop_on_invalid { return (false, move out) }
+                        continue
+                    }
+                    var rel_str = String.new()
+                    match manifest.try_unquote_string_lit(intern.get(strings, pool.names[aidx])) {
+                        .Some(r) => { rel_str = move r }
+                        .None => {
+                            if stop_on_invalid { return (false, move out) }
+                            continue
+                        }
+                    }
+                    let rel = String.as_str(rel_str)
+                    if !is_safe_relative_embed_path(rel) {
+                        if stop_on_invalid { return (false, move out) }
+                        continue
+                    }
+                    var pkg_root = String.new()
+                    if !String.is_empty(prog.modules[mi].package_root) {
+                        pkg_root = String.from_str(String.as_str(prog.modules[mi].package_root))
+                    } else if !String.is_empty(prog.modules[mi].file_path) {
+                        let parent_dir = manifest.path_parent(String.as_str(prog.modules[mi].file_path))
+                        if Slice.len(parent_dir) > 0usize {
+                            pkg_root = String.from_str(parent_dir)
+                        } else {
+                            pkg_root = String.from_str(".")
+                        }
+                    }
+                    if String.is_empty(pkg_root) {
+                        if stop_on_invalid { return (false, move out) }
+                        continue
+                    }
+                    var canon_root = String.new()
+                    match os.canonicalize_checked(String.as_str(pkg_root)) {
+                        .Some(cr) => { canon_root = move cr }
+                        .None => {
+                            if stop_on_invalid { return (false, move out) }
+                            continue
+                        }
+                    }
+                    if !os.is_dir(String.as_str(canon_root)) {
+                        if stop_on_invalid { return (false, move out) }
+                        continue
+                    }
+                    let joined = manifest.path_join(String.as_str(canon_root), rel)
+                    var canon_file = String.new()
+                    match os.canonicalize_checked(String.as_str(joined)) {
+                        .Some(cf) => { canon_file = move cf }
+                        .None => {
+                            if stop_on_invalid { return (false, move out) }
+                            continue
+                        }
+                    }
+                    if (!is_strictly_under_dir(String.as_str(canon_file), String.as_str(canon_root))) or
+                        (!os.file_exists(String.as_str(canon_file))) {
+                        if stop_on_invalid { return (false, move out) }
+                        continue
+                    }
+                    Vec.push(inout out, move canon_file)
+                    continue
+                }
+                if (nk == ast.NODE_FILE) or (nk == ast.NODE_BLOCK) or (nk == ast.NODE_TUPLE_EXPR) or
+                    (nk == ast.NODE_ARRAY_EXPR) or (nk == ast.NODE_STRUCT_DECL) or (nk == ast.NODE_TABLE_DECL) or
+                    (nk == ast.NODE_ENUM_DECL) or (nk == ast.NODE_TRAIT_DECL) or (nk == ast.NODE_VARIANT) {
+                    push_ast_list(inout stack, pool, pool.a[idx], pool.b[idx])
+                } else if (nk == ast.NODE_FN_DECL) or (nk == ast.NODE_IMPL_DECL) or (nk == ast.NODE_LAMBDA_EXPR) {
+                    push_ast_list(inout stack, pool, pool.a[idx], pool.b[idx])
+                    push_ast_node_opt(inout stack, pool, pool.c[idx])
+                    push_ast_node_opt(inout stack, pool, pool.extra[idx])
+                } else if nk == ast.NODE_CONST_DECL {
+                    push_ast_node_opt(inout stack, pool, pool.a[idx])
+                    push_ast_node_opt(inout stack, pool, pool.b[idx])
+                } else if (nk == ast.NODE_TEST_DECL) or (nk == ast.NODE_STATIC_ASSERT_DECL) {
+                    push_ast_node_opt(inout stack, pool, pool.a[idx])
+                } else if (nk == ast.NODE_WITH_STMT) or (nk == ast.NODE_CALL_EXPR) or
+                    (nk == ast.NODE_STRUCT_LIT_EXPR) or (nk == ast.NODE_GENERIC_APPLY_EXPR) or
+                    (nk == ast.NODE_MATCH_EXPR) {
+                    push_ast_list(inout stack, pool, pool.a[idx], pool.b[idx])
+                    push_ast_node_opt(inout stack, pool, pool.c[idx])
+                } else if (nk == ast.NODE_MATCH_ARM) or (nk == ast.NODE_IF_EXPR) or (nk == ast.NODE_FOR_STMT) or
+                    (nk == ast.NODE_WEAK_STMT) or (nk == ast.NODE_LET_STMT) {
+                    push_ast_node_opt(inout stack, pool, pool.a[idx])
+                    push_ast_node_opt(inout stack, pool, pool.b[idx])
+                    push_ast_node_opt(inout stack, pool, pool.c[idx])
+                } else if (nk == ast.NODE_VAR_STMT) or (nk == ast.NODE_CATCH_EXPR) or (nk == ast.NODE_BINARY_EXPR) or
+                    (nk == ast.NODE_RANGE_EXPR) or (nk == ast.NODE_ASSIGN_STMT) or (nk == ast.NODE_COALESCE_EXPR) or
+                    (nk == ast.NODE_INDEX_EXPR) {
+                    push_ast_node_opt(inout stack, pool, pool.a[idx])
+                    push_ast_node_opt(inout stack, pool, pool.b[idx])
+                } else if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FAIL_EXPR) or
+                    (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_DEFER_STMT) or (nk == ast.NODE_ERRDEFER_STMT) or
+                    (nk == ast.NODE_RETURN_STMT) or (nk == ast.NODE_BREAK_STMT) or (nk == ast.NODE_EXPR_STMT) or
+                    (nk == ast.NODE_LOOP_EXPR) or (nk == ast.NODE_TRUST_EXPR) or (nk == ast.NODE_SCOPE_STMT) or
+                    (nk == ast.NODE_CALL_ARG) or (nk == ast.NODE_FIELD_DECL) or (nk == ast.NODE_COL_DECL) or
+                    (nk == ast.NODE_PARAM) or (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or
+                    (nk == ast.NODE_FIELD_INIT) or (nk == ast.NODE_CAP_BIND) or (nk == ast.NODE_CONTRACT) {
+                    push_ast_node_opt(inout stack, pool, pool.a[idx])
+                }
+            }
+        }
+    }
+    (true, move out)
 }
 
 pub fn build_stamp_path(cache_dir: Str, output_path: Str) -> String needs Alloc {
@@ -1277,6 +1545,11 @@ pub fn collect_depfile_inputs(
                 }
             }
         }
+    }
+
+    let (_, dep_embeds) = collect_embed_asset_paths(prog, pool, strings, false)
+    for ei in 0usize..Vec.len(dep_embeds) {
+        push_dep_if_file(String.as_str(dep_embeds[ei]), inout raw)
     }
 
     if prog.has_manifest {

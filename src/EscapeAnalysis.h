@@ -328,6 +328,7 @@ struct Analyzer
         case NodeKind::RaceExpr:
         case NodeKind::ContinueStmt:
         case NodeKind::LiteralExpr:
+        case NodeKind::EmbedExpr:
         case NodeKind::IdentExpr:
         case NodeKind::DotVariantExpr:
         case NodeKind::GenericApplyExpr:
@@ -470,6 +471,7 @@ struct Analyzer
         }
         case NodeKind::ContinueStmt:
         case NodeKind::LiteralExpr:
+        case NodeKind::EmbedExpr:
         case NodeKind::DotVariantExpr:
         case NodeKind::GenericApplyExpr:
             return;
@@ -736,6 +738,7 @@ struct Analyzer
         }
         case NodeKind::ContinueStmt:
         case NodeKind::LiteralExpr:
+        case NodeKind::EmbedExpr:
         case NodeKind::DotVariantExpr:
         case NodeKind::GenericApplyExpr:
             return;

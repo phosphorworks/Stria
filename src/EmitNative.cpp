@@ -801,6 +801,7 @@ private:
 
     X64Buf m_cb;
     std::vector<uint8_t> m_rodata;
+    std::unordered_map<uint32_t, uint32_t> m_embedRodataOffs;
     std::vector<uint32_t> m_fnLabels;
     std::unordered_map<uint32_t, int32_t> m_localSlots; // negative RBP offsets
     std::unordered_map<uint32_t, bool> m_localIsPtr;
@@ -922,6 +923,27 @@ private:
         return off;
     }
 
+    uint32_t addRodataEmbed(uint32_t embedId)
+    {
+        if (const auto it = m_embedRodataOffs.find(embedId); it != m_embedRodataOffs.end()) {
+            return it->second;
+        }
+        if (embedId >= m_sema.embeddedAssets.size()) {
+            return addRodataString({});
+        }
+        const auto& bytes = m_sema.embeddedAssets[embedId].bytes;
+        if (bytes.size() >= 8U) {
+            while ((m_rodata.size() % 8U) != 0U) {
+                m_rodata.push_back(0U);
+            }
+        }
+        const uint32_t off = static_cast<uint32_t>(m_rodata.size());
+        m_rodata.insert(m_rodata.end(), bytes.begin(), bytes.end());
+        m_rodata.push_back(0U);
+        m_embedRodataOffs[embedId] = off;
+        return off;
+    }
+
     void collectLocals(NodeId id)
     {
         if (id == kInvalidNode || id >= m_ast.kinds.size()) {
@@ -952,6 +974,16 @@ private:
         if (k == NodeKind::LiteralExpr && static_cast<TokenKind>(m_ast.c[id]) == TokenKind::StringLit) {
             m_exprSlots[id] = allocSlot(16U); // {ptr, len} fat pointer
             return;
+        }
+        if (k == NodeKind::EmbedExpr) {
+            m_exprSlots[id] = allocSlot(16U); // {ptr, len} fat pointer
+            return;
+        }
+        if ((k == NodeKind::IdentExpr || k == NodeKind::FieldExpr) && m_sema.nodeTargetKinds[id] == TargetKind::Const) {
+            const uint32_t cid = m_sema.nodeTargets[id];
+            if (cid < m_sema.consts.size() && m_sema.consts[cid].foldedValue.kind == ConstValue::Kind::Embed) {
+                m_exprSlots[id] = allocSlot(16U);
+            }
         }
         if (k == NodeKind::StructLitExpr || k == NodeKind::ArrayExpr) {
             m_exprSlots[id] = allocSlot(typeSize(m_sema.nodeTypes[id]));
@@ -1535,6 +1567,8 @@ private:
             return emitBlock(id, wantValue);
         case NodeKind::LiteralExpr:
             return emitLiteral(id, ty);
+        case NodeKind::EmbedExpr:
+            return emitEmbed(id);
         case NodeKind::IdentExpr:
             return emitIdent(id, ty);
         case NodeKind::MoveExpr:
@@ -1617,6 +1651,35 @@ private:
         return false;
     }
 
+    bool emitEmbedValue(NodeId id, uint32_t embedId)
+    {
+        if (embedId >= m_sema.embeddedAssets.size()) {
+            fail(m_ast.spans[id], "invalid embedded asset id in x86-64 lowering");
+            return false;
+        }
+        const uint32_t off = addRodataEmbed(embedId);
+        const auto slotIt = m_exprSlots.find(id);
+        if (slotIt == m_exprSlots.end()) {
+            fail(m_ast.spans[id], "missing preallocated stack slot for embedded asset");
+            return false;
+        }
+        m_cb.leaRipRodata(kR10, off);
+        m_cb.movRI64(kR11, m_sema.embeddedAssets[embedId].bytes.size());
+        m_cb.movMR64(kRbp, slotIt->second, kR10);
+        m_cb.movMR64(kRbp, slotIt->second + 8, kR11);
+        m_cb.leaRM(kRax, kRbp, slotIt->second);
+        return true;
+    }
+
+    bool emitEmbed(NodeId id)
+    {
+        if (m_sema.nodeTargetKinds[id] != TargetKind::EmbedAsset) {
+            fail(m_ast.spans[id], "unresolved embedded asset in x86-64 lowering");
+            return false;
+        }
+        return emitEmbedValue(id, m_sema.nodeTargets[id]);
+    }
+
     bool emitIdent(NodeId id, TypeId ty)
     {
         const TargetKind tk = m_sema.nodeTargetKinds[id];
@@ -1664,6 +1727,9 @@ private:
                     m_cb.movqXmmGp(0U, kRax);
                 }
                 return true;
+            }
+            if (ci.foldedValue.kind == ConstValue::Kind::Embed) {
+                return emitEmbedValue(id, static_cast<uint32_t>(ci.foldedValue.unsignedVal));
             }
         }
         if (tk == TargetKind::ConstParam) {
@@ -2536,6 +2602,9 @@ private:
         if (m_sema.nodeTargetKinds[id] == TargetKind::EnumVariant) {
             m_cb.movRI32(kRax, m_sema.nodeTargets[id]);
             return true;
+        }
+        if (m_sema.nodeTargetKinds[id] == TargetKind::Const) {
+            return emitIdent(id, ty);
         }
         if (!emitPlaceAddr(id, kR10)) {
             return false;

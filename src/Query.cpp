@@ -428,6 +428,8 @@ std::string formatConstValRecursive(const ConstValue& cv, TypeId ty, const TypeP
     }
     case ConstValue::Kind::Str:
         return escapeConstString(cv.strVal);
+    case ConstValue::Kind::Embed:
+        return "<embed:" + std::to_string(cv.unsignedVal) + ">";
     case ConstValue::Kind::IdNull:
         return types.format(ty, strings) + ".NULL";
     case ConstValue::Kind::Zeroed:
@@ -1346,6 +1348,7 @@ private:
         case NodeKind::Block:
         case NodeKind::TupleExpr:
         case NodeKind::ArrayExpr:
+        case NodeKind::EmbedExpr:
             walkList(m_ast.a[id], m_ast.b[id]);
             return;
         case NodeKind::StructLitExpr:

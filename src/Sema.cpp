@@ -7,15 +7,24 @@
 #include "CacheDir.h"
 #include "Manifest.h"
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <set>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -71,6 +80,135 @@ bool isPathUnderDir(const std::filesystem::path& target, const std::filesystem::
     }
     const auto first = *rel.begin();
     return first != "..";
+}
+
+constexpr size_t kMaxEmbedBytes = 64ULL * 1024ULL * 1024ULL;
+
+bool isValidRelativeEmbedPath(std::string_view rel, std::string& reasonOut)
+{
+    if (rel.empty()) {
+        reasonOut = "embedded asset path cannot be empty";
+        return false;
+    }
+    if (rel.find('\0') != std::string_view::npos) {
+        reasonOut = "embedded asset path cannot contain NUL bytes";
+        return false;
+    }
+    if (rel.front() == '/' || rel.front() == '\\') {
+        reasonOut = "embedded asset path must be relative to the package root";
+        return false;
+    }
+    if (rel.size() >= 2U && std::isalpha(static_cast<unsigned char>(rel[0])) != 0 && rel[1] == ':') {
+        reasonOut = "embedded asset path cannot use a drive prefix";
+        return false;
+    }
+    size_t pos = 0;
+    while (pos < rel.size()) {
+        size_t end = pos;
+        while (end < rel.size() && rel[end] != '/' && rel[end] != '\\') {
+            ++end;
+        }
+        const std::string_view seg = rel.substr(pos, end - pos);
+        if (seg == "..") {
+            reasonOut = "embedded asset path cannot contain '..' segments";
+            return false;
+        }
+        pos = (end < rel.size()) ? (end + 1U) : end;
+    }
+    return true;
+}
+
+bool isStrictlyUnderCanonicalDir(const std::filesystem::path& canonFile, const std::filesystem::path& canonRoot)
+{
+    const auto rel = canonFile.lexically_relative(canonRoot);
+    if (rel.empty() || rel.is_absolute()) {
+        return false;
+    }
+    const auto first = *rel.begin();
+    return first != ".." && first != ".";
+}
+
+bool isValidUtf8Bytes(std::span<const uint8_t> bytes)
+{
+    const size_t n = bytes.size();
+    size_t i = 0;
+    while (i < n) {
+        const uint8_t b0 = bytes[i];
+        if (b0 <= 0x7FU) {
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xC2U && b0 <= 0xDFU) {
+            if (i + 1U >= n) {
+                return false;
+            }
+            const uint8_t b1 = bytes[i + 1U];
+            if ((b1 & 0xC0U) != 0x80U) {
+                return false;
+            }
+            i += 2U;
+            continue;
+        }
+        if (b0 >= 0xE0U && b0 <= 0xEFU) {
+            if (i + 2U >= n) {
+                return false;
+            }
+            const uint8_t b1 = bytes[i + 1U];
+            const uint8_t b2 = bytes[i + 2U];
+            if ((b2 & 0xC0U) != 0x80U) {
+                return false;
+            }
+            if (b0 == 0xE0U) {
+                if (b1 < 0xA0U || b1 > 0xBFU) {
+                    return false;
+                }
+            } else if (b0 == 0xEDU) {
+                if (b1 < 0x80U || b1 > 0x9FU) {
+                    return false;
+                }
+            } else if ((b1 & 0xC0U) != 0x80U) {
+                return false;
+            }
+            i += 3U;
+            continue;
+        }
+        if (b0 >= 0xF0U && b0 <= 0xF4U) {
+            if (i + 3U >= n) {
+                return false;
+            }
+            const uint8_t b1 = bytes[i + 1U];
+            const uint8_t b2 = bytes[i + 2U];
+            const uint8_t b3 = bytes[i + 3U];
+            if ((b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U) {
+                return false;
+            }
+            if (b0 == 0xF0U) {
+                if (b1 < 0x90U || b1 > 0xBFU) {
+                    return false;
+                }
+            } else if (b0 == 0xF4U) {
+                if (b1 < 0x80U || b1 > 0x8FU) {
+                    return false;
+                }
+            } else if ((b1 & 0xC0U) != 0x80U) {
+                return false;
+            }
+            i += 4U;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+uint64_t fnv1a64Bytes(std::span<const uint8_t> bytes)
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (uint8_t b : bytes) {
+        h ^= static_cast<uint64_t>(b);
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
 bool isValidOverlayIdent(std::string_view s)
@@ -433,6 +571,9 @@ public:
             env.filePath = lm.filePath;
             env.packageRoot = lm.packageRoot;
             env.fileRoot = lm.fileRoot;
+            if (lm.fileId != kInvalidFile) {
+                m_fileIdToMod[lm.fileId] = static_cast<uint32_t>(i);
+            }
             env.isStd = lm.isStd;
             env.fromPathDep = lm.fromPathDep;
             env.depAlias = lm.depAlias;
@@ -1874,6 +2015,8 @@ private:
     std::vector<TypeId> m_cppOpaqueTypes;
 
     std::vector<ModuleEnv> m_modules;
+    std::unordered_map<FileId, uint32_t> m_fileIdToMod;
+    std::unordered_set<NodeId> m_embedFailedNodes;
     uint32_t m_curMod = 0;
     uint32_t m_entryMod = 0;
     bool m_hasManifest = false;
@@ -9325,6 +9468,14 @@ private:
             }
             return false;
         }
+        case NodeKind::EmbedExpr: {
+            if (m_out.nodeTargetKinds[id] == TargetKind::EmbedAsset) {
+                out.kind = ConstValue::Kind::Embed;
+                out.unsignedVal = m_out.nodeTargets[id];
+                return true;
+            }
+            return false;
+        }
         case NodeKind::DotVariantExpr: {
             const TargetKind tk = m_out.nodeTargetKinds[id];
             if (tk == TargetKind::OptionNone) {
@@ -9870,6 +10021,30 @@ private:
             }
             if (op == TokenKind::EqEq || op == TokenKind::BangEq || op == TokenKind::Lt || op == TokenKind::LtEq
                 || op == TokenKind::Gt || op == TokenKind::GtEq) {
+                auto constBytesView = [&](const ConstValue& cv, std::string_view& svOut) -> bool {
+                    if (cv.kind == ConstValue::Kind::Str) {
+                        svOut = cv.strVal;
+                        return true;
+                    }
+                    if (cv.kind == ConstValue::Kind::Embed && cv.unsignedVal < m_out.embeddedAssets.size()) {
+                        const auto& b = m_out.embeddedAssets[static_cast<size_t>(cv.unsignedVal)].bytes;
+                        svOut = std::string_view(reinterpret_cast<const char*>(b.data()), b.size());
+                        return true;
+                    }
+                    return false;
+                };
+                if ((op == TokenKind::EqEq || op == TokenKind::BangEq)
+                    && (lv.kind == ConstValue::Kind::Str || lv.kind == ConstValue::Kind::Embed)
+                    && (rv.kind == ConstValue::Kind::Str || rv.kind == ConstValue::Kind::Embed)) {
+                    std::string_view lsv;
+                    std::string_view rsv;
+                    if (!constBytesView(lv, lsv) || !constBytesView(rv, rsv)) {
+                        return false;
+                    }
+                    out.kind = ConstValue::Kind::Bool;
+                    out.boolVal = (op == TokenKind::EqEq) ? (lsv == rsv) : (lsv != rsv);
+                    return true;
+                }
                 if (lv.kind != rv.kind) {
                     return false;
                 }
@@ -10246,6 +10421,9 @@ private:
                     hasSigned = true;
                 }
             }
+            return;
+        }
+        if (m_ast.kinds[id] == NodeKind::EmbedExpr) {
             return;
         }
         if ((m_ast.kinds[id] == NodeKind::IdentExpr || m_ast.kinds[id] == NodeKind::FieldExpr)
@@ -14219,6 +14397,217 @@ private:
         return false;
     }
 
+    TypeId checkEmbedExpr(NodeId id)
+    {
+        if (id < m_out.nodeTargetKinds.size() && m_out.nodeTargetKinds[id] == TargetKind::EmbedAsset) {
+            return kStrType;
+        }
+        if (m_embedFailedNodes.contains(id)) {
+            return kErrorType;
+        }
+        auto failEmbed = [&](std::string code, std::string msg) -> TypeId {
+            m_embedFailedNodes.insert(id);
+            m_diags.error(std::move(code), m_ast.spans[id], std::move(msg));
+            setNode(id, kErrorType);
+            return kErrorType;
+        };
+
+        const bool isStr = (m_ast.c[id] != 0U);
+        const char* builtinName = isStr ? "@embed_str" : "@embed_bytes";
+        const uint32_t argStart = m_ast.a[id];
+        const uint32_t argCount = m_ast.b[id];
+        if (argCount != 1U) {
+            return failEmbed("E_SEMA_EMBED_PATH",
+                             std::string("'") + builtinName + "' requires exactly 1 string literal path argument");
+        }
+        const NodeId argNode = listItem(argStart, 0);
+        if (argNode == kInvalidNode || m_ast.kinds[argNode] != NodeKind::LiteralExpr
+            || static_cast<TokenKind>(m_ast.c[argNode]) != TokenKind::StringLit) {
+            return failEmbed("E_SEMA_EMBED_PATH",
+                             std::string("'") + builtinName + "' path argument must be a string literal");
+        }
+
+        std::string relPath;
+        if (!unquoteStringLit(m_strings.view(m_ast.names[argNode]), relPath)) {
+            return failEmbed("E_SEMA_EMBED_PATH", std::string("invalid string literal in '") + builtinName + "'");
+        }
+
+        std::string pathReason;
+        if (!isValidRelativeEmbedPath(relPath, pathReason)) {
+            return failEmbed("E_SEMA_EMBED_PATH", pathReason);
+        }
+
+        uint32_t ownerMod = m_curMod;
+        const FileId fid = m_ast.spans[id].file;
+        if (const auto fit = m_fileIdToMod.find(fid); fit != m_fileIdToMod.end()) {
+            ownerMod = fit->second;
+        }
+        std::filesystem::path pkgRoot;
+        if (ownerMod < m_modules.size()) {
+            pkgRoot = m_modules[ownerMod].packageRoot;
+            if (pkgRoot.empty() && !m_modules[ownerMod].filePath.empty()) {
+                pkgRoot = m_modules[ownerMod].filePath.parent_path();
+                if (pkgRoot.empty()) {
+                    pkgRoot = std::filesystem::path(".");
+                }
+            }
+        }
+        if (pkgRoot.empty()) {
+            return failEmbed("E_SEMA_EMBED_PATH",
+                             std::string("cannot resolve '") + builtinName
+                                 + "' without a package root or source directory");
+        }
+
+        std::error_code ecRoot;
+        const auto canonRoot = std::filesystem::canonical(pkgRoot, ecRoot);
+        if (ecRoot || !std::filesystem::is_directory(canonRoot, ecRoot)) {
+            return failEmbed("E_SEMA_EMBED_PATH",
+                             "cannot resolve package root '" + pkgRoot.string() + "' for embedded asset");
+        }
+
+        const std::filesystem::path joined = canonRoot / std::filesystem::path(relPath);
+        std::error_code ecWeak;
+        const auto weakTarget = std::filesystem::weakly_canonical(joined, ecWeak);
+        if (!ecWeak && !isStrictlyUnderCanonicalDir(weakTarget, canonRoot)) {
+            return failEmbed("E_SEMA_EMBED_PATH", "embedded asset path '" + relPath + "' escapes package root");
+        }
+
+        std::error_code ecCanon;
+        const auto canonFile = std::filesystem::canonical(joined, ecCanon);
+        if (ecCanon) {
+            return failEmbed("E_SEMA_EMBED_PATH", "embedded asset file '" + relPath + "' does not exist");
+        }
+        if (!isStrictlyUnderCanonicalDir(canonFile, canonRoot)) {
+            return failEmbed("E_SEMA_EMBED_PATH", "embedded asset path '" + relPath + "' escapes package root");
+        }
+
+        std::vector<uint8_t> bytes;
+#if defined(__unix__) || defined(__APPLE__)
+        int fd = -1;
+        do {
+            fd = ::open(canonFile.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+        } while (fd < 0 && errno == EINTR);
+        if (fd < 0) {
+            const int openErr = errno;
+            if (openErr == ENOENT) {
+                return failEmbed("E_SEMA_EMBED_PATH", "embedded asset file '" + relPath + "' does not exist");
+            }
+            if (openErr == EISDIR) {
+                return failEmbed("E_SEMA_EMBED_PATH",
+                                 "embedded asset path '" + relPath + "' is a directory, expected a regular file");
+            }
+            if (openErr == ELOOP) {
+                return failEmbed("E_SEMA_EMBED_PATH", "embedded asset path '" + relPath + "' is not a regular file");
+            }
+            return failEmbed("E_SEMA_EMBED_PATH", "failed to open embedded asset '" + relPath + "'");
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0) {
+            ::close(fd);
+            return failEmbed("E_SEMA_EMBED_PATH", "cannot inspect embedded asset '" + relPath + "'");
+        }
+        if (S_ISDIR(st.st_mode)) {
+            ::close(fd);
+            return failEmbed("E_SEMA_EMBED_PATH",
+                             "embedded asset path '" + relPath + "' is a directory, expected a regular file");
+        }
+        if (!S_ISREG(st.st_mode)) {
+            ::close(fd);
+            return failEmbed("E_SEMA_EMBED_PATH", "embedded asset path '" + relPath + "' is not a regular file");
+        }
+        if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > kMaxEmbedBytes) {
+            ::close(fd);
+            return failEmbed("E_SEMA_EMBED_SIZE", "embedded asset '" + relPath + "' exceeds maximum size of 64 MiB");
+        }
+        if (st.st_size > 0) {
+            bytes.reserve(static_cast<size_t>(st.st_size));
+        }
+        uint8_t buf[16384];
+        for (;;) {
+            const ssize_t n = ::read(fd, buf, sizeof(buf));
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                ::close(fd);
+                return failEmbed("E_SEMA_EMBED_PATH", "failed to read embedded asset '" + relPath + "'");
+            }
+            if (n == 0) {
+                break;
+            }
+            const size_t gotSz = static_cast<size_t>(n);
+            if (gotSz > kMaxEmbedBytes - bytes.size()) {
+                ::close(fd);
+                return failEmbed("E_SEMA_EMBED_SIZE",
+                                 "embedded asset '" + relPath + "' exceeds maximum size of 64 MiB");
+            }
+            bytes.insert(bytes.end(), buf, buf + gotSz);
+        }
+        ::close(fd);
+#else
+        std::error_code ecStat;
+        const auto st = std::filesystem::status(canonFile, ecStat);
+        if (ecStat) {
+            return failEmbed("E_SEMA_EMBED_PATH", "cannot inspect embedded asset '" + relPath + "'");
+        }
+        if (std::filesystem::is_directory(st)) {
+            return failEmbed("E_SEMA_EMBED_PATH",
+                             "embedded asset path '" + relPath + "' is a directory, expected a regular file");
+        }
+        if (!std::filesystem::is_regular_file(st)) {
+            return failEmbed("E_SEMA_EMBED_PATH", "embedded asset path '" + relPath + "' is not a regular file");
+        }
+
+        std::error_code ecSize;
+        const auto fsz = std::filesystem::file_size(canonFile, ecSize);
+        if (!ecSize && fsz > kMaxEmbedBytes) {
+            return failEmbed("E_SEMA_EMBED_SIZE", "embedded asset '" + relPath + "' exceeds maximum size of 64 MiB");
+        }
+
+        std::ifstream ifs(canonFile, std::ios::binary);
+        if (!ifs) {
+            return failEmbed("E_SEMA_EMBED_PATH", "failed to open embedded asset '" + relPath + "'");
+        }
+        if (!ecSize && fsz > 0U) {
+            bytes.reserve(static_cast<size_t>(fsz));
+        }
+        uint8_t buf[16384];
+        while (ifs) {
+            ifs.read(reinterpret_cast<char*>(buf), static_cast<std::streamsize>(sizeof(buf)));
+            const std::streamsize got = ifs.gcount();
+            if (got > 0) {
+                const size_t gotSz = static_cast<size_t>(got);
+                if (gotSz > kMaxEmbedBytes - bytes.size()) {
+                    return failEmbed("E_SEMA_EMBED_SIZE",
+                                     "embedded asset '" + relPath + "' exceeds maximum size of 64 MiB");
+                }
+                bytes.insert(bytes.end(), buf, buf + gotSz);
+            }
+        }
+        if (ifs.bad()) {
+            return failEmbed("E_SEMA_EMBED_PATH", "failed to read embedded asset '" + relPath + "'");
+        }
+#endif
+
+        if (isStr && !isValidUtf8Bytes(bytes)) {
+            return failEmbed("E_SEMA_EMBED_UTF8", "embedded string file '" + relPath + "' contains invalid UTF-8");
+        }
+
+        const uint64_t hash = fnv1a64Bytes(bytes);
+        uint32_t embedId = static_cast<uint32_t>(m_out.embeddedAssets.size());
+        for (uint32_t i = 0; i < m_out.embeddedAssets.size(); ++i) {
+            if (m_out.embeddedAssets[i].contentHash == hash && m_out.embeddedAssets[i].bytes == bytes) {
+                embedId = i;
+                break;
+            }
+        }
+        if (embedId == m_out.embeddedAssets.size()) {
+            m_out.embeddedAssets.push_back(EmbeddedAsset{canonFile.string(), std::move(bytes), hash});
+        }
+        setNode(id, kStrType, TargetKind::EmbedAsset, embedId);
+        return kStrType;
+    }
+
     TypeId checkExpr(NodeId id, TypeId expected, bool forPlaceWrite = false, bool allowTableColAccess = false,
                      bool allowTempTableCol = false, bool allowFallible = false, bool allowFnValue = false,
                      const PartialFnHint* partialFnHint = nullptr)
@@ -14288,6 +14677,9 @@ private:
             }
             setNode(id, ty);
             return ty;
+        }
+        case NodeKind::EmbedExpr: {
+            return checkEmbedExpr(id);
         }
         case NodeKind::IdentExpr: {
             const SymId name = m_ast.names[id];

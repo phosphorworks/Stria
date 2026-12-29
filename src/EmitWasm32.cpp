@@ -3695,6 +3695,9 @@ private:
         case NodeKind::LiteralExpr:
             ok = emitLiteral(id, ty);
             break;
+        case NodeKind::EmbedExpr:
+            fail(m_ast.spans[id], std::string("embedded assets are not supported in ") + targetTag());
+            return false;
         case NodeKind::IdentExpr:
             ok = emitIdent(id, ty);
             break;
