@@ -1171,53 +1171,73 @@ constexpr std::array<BuiltinMember, 6> kWeakBoxMethods = {{
     {"ptr_eq", 2, "fn ptr_eq(in a: WeakBox[T], in b: WeakBox[T]) -> bool"},
 }};
 
-constexpr std::array<BuiltinMember, 3> kKernelMethods = {{
-    {"dispatch_cpu", 3, "fn dispatch_cpu(kernel_fn, ...)"},
+constexpr std::array<BuiltinMember, 3> kShaderMethods = {{
+    {"dispatch_cpu", 3, "fn dispatch_cpu(compute_fn, ...)"},
     {"spirv", 3, "fn spirv(shader_fn) -> view [u32]"},
     {"Push", 25, "type Push[shader_fn]"},
 }};
 
-constexpr std::array<BuiltinMember, 2> kShaderMethods = {{
-    {"spirv", 3, "fn spirv(shader_fn) -> view [u32]"},
-    {"Push", 25, "type Push[shader_fn]"},
-}};
-
-constexpr std::array<BuiltinMember, 3> kSampler2DMethods = {{
+constexpr std::array<BuiltinMember, 4> kSampler2DMethods = {{
     {"sample", 3, "fn sample(tex: Sampler2D, uv: f32x2) -> f32x4"},
     {"sample_lod", 3, "fn sample_lod(tex: Sampler2D, uv: f32x2, lod: f32) -> f32x4"},
+    {"texel_fetch", 3, "fn texel_fetch(tex: Sampler2D, coord: i32x2, lod: i32) -> f32x4"},
     {"size", 3, "fn size(tex: Sampler2D, lod: i32) -> i32x2"},
 }};
 
-constexpr std::array<BuiltinMember, 2> kSampler2DArrayMethods = {{
+constexpr std::array<BuiltinMember, 4> kSampler2DArrayMethods = {{
     {"sample", 3, "fn sample(tex: Sampler2DArray, uv: f32x2, layer: f32) -> f32x4"},
     {"sample_lod", 3, "fn sample_lod(tex: Sampler2DArray, uv: f32x2, layer: f32, lod: f32) -> f32x4"},
+    {"texel_fetch", 3, "fn texel_fetch(tex: Sampler2DArray, coord: i32x3, lod: i32) -> f32x4"},
+    {"size", 3, "fn size(tex: Sampler2DArray, lod: i32) -> i32x3"},
 }};
 
 constexpr std::array<BuiltinMember, 1> kUniformMethods = {{
     {"get", 3, "fn get(ubo: Uniform[T]) -> T"},
 }};
 
-constexpr std::array<BuiltinMember, 20> kGpuMethods = {{
+constexpr std::array<BuiltinMember, 42> kGpuMethods = {{
     {"discard", 3, "fn discard()"},
+    {"dpdx", 3, "fn dpdx(x)"},
+    {"dpdy", 3, "fn dpdy(x)"},
+    {"fwidth", 3, "fn fwidth(x)"},
     {"abs", 3, "fn abs(x)"},
+    {"sign", 3, "fn sign(x)"},
     {"floor", 3, "fn floor(x)"},
     {"ceil", 3, "fn ceil(x)"},
+    {"round", 3, "fn round(x)"},
+    {"trunc", 3, "fn trunc(x)"},
     {"fract", 3, "fn fract(x)"},
     {"sin", 3, "fn sin(x)"},
     {"cos", 3, "fn cos(x)"},
+    {"tan", 3, "fn tan(x)"},
+    {"asin", 3, "fn asin(x)"},
+    {"acos", 3, "fn acos(x)"},
+    {"atan", 3, "fn atan(x)"},
     {"atan2", 3, "fn atan2(y, x)"},
+    {"radians", 3, "fn radians(x)"},
+    {"degrees", 3, "fn degrees(x)"},
     {"pow", 3, "fn pow(x, y)"},
     {"exp", 3, "fn exp(x)"},
+    {"exp2", 3, "fn exp2(x)"},
+    {"log", 3, "fn log(x)"},
+    {"log2", 3, "fn log2(x)"},
     {"sqrt", 3, "fn sqrt(x)"},
+    {"inverse_sqrt", 3, "fn inverse_sqrt(x)"},
     {"min", 3, "fn min(a, b)"},
     {"max", 3, "fn max(a, b)"},
     {"clamp", 3, "fn clamp(x, lo, hi)"},
+    {"step", 3, "fn step(edge, x)"},
     {"mix", 3, "fn mix(x, y, a)"},
     {"smoothstep", 3, "fn smoothstep(edge0, edge1, x)"},
     {"fma", 3, "fn fma(a, b, c)"},
     {"length", 3, "fn length(x) -> f32"},
+    {"distance", 3, "fn distance(a, b) -> f32"},
     {"normalize", 3, "fn normalize(x)"},
     {"dot", 3, "fn dot(a, b) -> f32"},
+    {"cross", 3, "fn cross(a: f32x3, b: f32x3) -> f32x3"},
+    {"reflect", 3, "fn reflect(i, n)"},
+    {"refract", 3, "fn refract(i, n, eta)"},
+    {"face_forward", 3, "fn face_forward(n, i, nref)"},
 }};
 
 constexpr std::array<BuiltinMember, 3> kCPtrAllMethods = {{
@@ -1397,9 +1417,6 @@ std::span<const BuiltinMember> builtinNamespaceMembers(std::string_view name)
     }
     if (name == "WeakBox") {
         return kWeakBoxMethods;
-    }
-    if (name == "Kernel") {
-        return kKernelMethods;
     }
     if (name == "Shader") {
         return kShaderMethods;
@@ -5913,66 +5930,15 @@ private:
 
             // 4. Built-in types, built-in functions, and canonical lexer keywords.
             static constexpr const char* kTypes[] = {
-                "bool",
-                "i8",
-                "i16",
-                "i32",
-                "i64",
-                "u8",
-                "u16",
-                "u32",
-                "u64",
-                "f32",
-                "f64",
-                "isize",
-                "usize",
-                "str",
-                "Str",
-                "CStr",
-                "Option",
-                "Vec",
-                "Slice",
-                "String",
-                "TempVec",
-                "TempStr",
-                "BumpArena",
-                "Table",
-                "Id",
-                "Atomic",
-                "WeakLock",
-                "CPtr",
-                "CFn",
-                "Scope",
-                "Task",
-                "Thread",
-                "JoinHandle",
-                "ArcBox",
-                "WeakBox",
-                "ErrorTrace",
-                "Sys",
-                "fmt",
-                "io",
-                "Kernel",
-                "Shader",
-                "Sampler2D",
-                "Sampler2DArray",
-                "Uniform",
-                "gpu",
-                "f32x3",
-                "i32x2",
-                "u32x2",
-                "target",
-                "TargetOs",
-                "TargetArch",
-                "f32x2",
-                "f32x4",
-                "f64x2",
-                "i32x4",
-                "u32x4",
-                "u8x16",
-                "i8x16",
-                "i16x8",
-                "u16x8",
+                "bool",       "i8",        "i16",    "i32",    "i64",        "u8",        "u16",
+                "u32",        "u64",       "f32",    "f64",    "isize",      "usize",     "str",
+                "Str",        "CStr",      "Option", "Vec",    "Slice",      "String",    "TempVec",
+                "TempStr",    "BumpArena", "Table",  "Id",     "Atomic",     "WeakLock",  "CPtr",
+                "CFn",        "Scope",     "Task",   "Thread", "JoinHandle", "ArcBox",    "WeakBox",
+                "ErrorTrace", "Sys",       "fmt",    "io",     "Shader",     "Sampler2D", "Sampler2DArray",
+                "Uniform",    "gpu",       "f32x3",  "i32x2",  "u32x2",      "target",    "TargetOs",
+                "TargetArch", "f32x2",     "f32x4",  "f64x2",  "i32x4",      "u32x4",     "u8x16",
+                "i8x16",      "i16x8",     "u16x8",
             };
             for (const char* t : kTypes) {
                 addItem(t, 25 /* TypeParameter */, "type");

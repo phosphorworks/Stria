@@ -228,7 +228,7 @@ void verifySysSemaChecks(const std::string& compilerBin, const std::filesystem::
         },
         {
             "sys_rejects_kernel",
-            "module app\n@kernel\nfn k() -> i64 {\n    Sys.syscall0(39i64)\n}\n"
+            "module app\n@compute\nfn k() -> i64 {\n    Sys.syscall0(39i64)\n}\n"
             "fn main() -> i32 {\n    0\n}\n",
             "E_SEMA_KERNEL_UNSUPPORTED_CALL",
         },
@@ -255,7 +255,7 @@ void verifySysSemaChecks(const std::string& compilerBin, const std::filesystem::
         },
         {
             "sys_atomic_load_rejects_kernel",
-            "module app\n@kernel\nfn k() -> u32 {\n    Sys.atomic_load_u32_acq(4u64)\n}\n"
+            "module app\n@compute\nfn k() -> u32 {\n    Sys.atomic_load_u32_acq(4u64)\n}\n"
             "fn main() -> i32 {\n    0\n}\n",
             "E_SEMA_KERNEL_UNSUPPORTED_CALL",
         },

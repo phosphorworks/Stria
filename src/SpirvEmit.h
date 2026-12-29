@@ -20,7 +20,7 @@ struct SpirvEmitResult
     std::string error;
 };
 
-// Emit a SPIR-V 1.3 binary compute shader for a lowered `@kernel` RVSDG function.
+// Emit a Vulkan 1.2 SPIR-V 1.5 binary shader for a lowered `@compute`, `@vertex` or `@fragment` RVSDG function.
 SpirvEmitResult emitKernelSpirv(const RvsdgModule& mod, uint32_t rvsdgFnIdx, const SemaResult& sema,
                                 const StringPool& strings);
 

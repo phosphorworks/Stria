@@ -123,7 +123,7 @@ void validateKernelSpirvWords(const std::vector<uint32_t>& words, const char* la
 {
     ASSERT_GE(words.size(), 5U) << label;
     EXPECT_EQ(words[0], 0x07230203U) << label; // SPIR-V magic number.
-    EXPECT_EQ(words[1], 0x00010300U) << label; // SPIR-V 1.3.
+    EXPECT_EQ(words[1], 0x00010500U) << label; // SPIR-V 1.5.
     EXPECT_GT(words[3], 1U) << label; // Valid ID bound.
     EXPECT_EQ(words[4], 0U) << label; // Schema 0.
 
@@ -140,7 +140,7 @@ void validateKernelSpirvWords(const std::vector<uint32_t>& words, const char* la
                   static_cast<std::streamsize>(words.size() * sizeof(uint32_t)));
         ASSERT_TRUE(out.good());
     }
-    const auto valRes = StriaTest::runCommand({"spirv-val", "--target-env", "vulkan1.1", spvPath.string()});
+    const auto valRes = StriaTest::runCommand({"spirv-val", "--target-env", "vulkan1.2", spvPath.string()});
     if (valRes.exitCode != 0 && StriaTest::hasExecutableInPath("spirv-dis")) {
         const auto disRes = StriaTest::runCommand({"spirv-dis", spvPath.string()});
         ADD_FAILURE() << "spirv-val failed for " << label << "\nstderr:\n"
@@ -376,7 +376,7 @@ pub struct Particle {
     vel: vec[f32, 4],
 }
 
-@kernel(wg = (4, 1, 1), fp = .exact)
+@compute(wg = (4, 1, 1), fp = .exact)
 pub fn saxpy_exact(
     gid: vec[u32, 3],
     push: SaxpyPush,
@@ -392,7 +392,7 @@ pub fn saxpy_exact(
     dst[i] = f32.sqrt(clamped) + push.beta
 }
 
-@kernel(wg = (8, 1, 1), fp = .fast_gpu)
+@compute(wg = (8, 1, 1), fp = .fast_gpu)
 pub fn int_math_kernel(
     gid: u32,
     lhs: view [i32],
@@ -408,7 +408,7 @@ pub fn int_math_kernel(
     out_r[gid] = r +| 2
 }
 
-@kernel(wg = (4, 1, 1), fp = .exact)
+@compute(wg = (4, 1, 1), fp = .exact)
 pub fn integrate_particles(
     gid: vec[u32, 3],
     push: SaxpyPush,
@@ -440,20 +440,20 @@ fn test_host_div_rem_or() {
 fn main() {
     test_host_div_rem_or()
 
-    // Test Kernel.Push[k] in type position and struct literal expression position.
-    let push: Kernel.Push[saxpy_exact] = Kernel.Push.[saxpy_exact].{
+    // Test Shader.Push[k] in type position and struct literal expression position.
+    let push: Shader.Push[saxpy_exact] = Shader.Push.[saxpy_exact].{
         alpha: 2.0f32,
         beta: 1.0f32,
         count: 3u32,
         pad: 0u32,
     }
-    static_assert(size_of.[Kernel.Push[saxpy_exact]]() == 16usize)
+    static_assert(size_of.[Shader.Push[saxpy_exact]]() == 16usize)
 
     // Dispatch 1 workgroup of 4 threads over 3-element buffers to verify OOB zero-read and no-op write.
     let xs: [f32; 3] = [4.0f32, 12.0f32, 20.0f32]
     let ys: [f32; 3] = [1.0f32, 1.0f32, 9.0f32]
     var dst: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
-    Kernel.dispatch_cpu(saxpy_exact, (1u32, 1u32, 1u32), push, Slice.as_view(xs), Slice.as_view(ys), Slice.as_mut(inout dst))
+    Shader.dispatch_cpu(saxpy_exact, (1u32, 1u32, 1u32), push, Slice.as_view(xs), Slice.as_view(ys), Slice.as_mut(inout dst))
 
     // Lane 0: sqrt(fma(2, 4, 1)) + 1 = sqrt(9) + 1 = 4.0
     // Lane 1: sqrt(fma(2, 12, 1)) + 1 = sqrt(25) + 1 = 6.0
@@ -468,14 +468,14 @@ fn main() {
     let sub_y: [f32; 1] = [0.0f32]
     var sub_dst: [f32; 1] = [1.0f32]
     let sub_push = SaxpyPush.{ alpha: 1.0f32, beta: 0.0f32, count: 1u32, pad: 0u32 }
-    Kernel.dispatch_cpu(saxpy_exact, (1u32, 1u32, 1u32), sub_push, Slice.as_view(sub_x), Slice.as_view(sub_y), Slice.as_mut(inout sub_dst))
+    Shader.dispatch_cpu(saxpy_exact, (1u32, 1u32, 1u32), sub_push, Slice.as_view(sub_x), Slice.as_view(sub_y), Slice.as_mut(inout sub_dst))
     assert(sub_dst[0] == 0.0f32)
     assert((sub_x[0] + 0.0f32) > 0.0f32)
 
     // Test OOB read returning zero when input slice is shorter than output slice.
     let short_xs: [f32; 1] = [8.0f32]
     var dst2: [f32; 4] = [99.0f32, 99.0f32, 99.0f32, 99.0f32]
-    Kernel.dispatch_cpu(saxpy_exact, (1u32, 1u32, 1u32), push, Slice.as_view(short_xs), Slice.as_view(ys), Slice.as_mut(inout dst2))
+    Shader.dispatch_cpu(saxpy_exact, (1u32, 1u32, 1u32), push, Slice.as_view(short_xs), Slice.as_view(ys), Slice.as_mut(inout dst2))
     // Lane 1 reads x = 0 (OOB) and y = 1, producing sqrt(1) + 1 = 2.0.
     // Lane 2 reads x = 0 (OOB) and y = 9, producing sqrt(9) + 1 = 4.0.
     // Lane 3 reads x = 0 and y = 0 (both OOB), producing sqrt(0) + 1 = 1.0.
@@ -488,7 +488,7 @@ fn main() {
     let rhs: [i32; 4] = [4, 0, -1, 2]
     var oq: [i32; 4] = [0, 0, 0, 0]
     var orr: [i32; 4] = [0, 0, 0, 0]
-    Kernel.dispatch_cpu(int_math_kernel, (1u32, 1u32, 1u32), Slice.as_view(lhs), Slice.as_view(rhs), Slice.as_mut(inout oq), Slice.as_mut(inout orr))
+    Shader.dispatch_cpu(int_math_kernel, (1u32, 1u32, 1u32), Slice.as_view(lhs), Slice.as_view(rhs), Slice.as_mut(inout oq), Slice.as_mut(inout orr))
     assert(oq[0] == 6)
     assert(orr[0] == 2)
     assert(oq[1] == -998)
@@ -504,7 +504,7 @@ fn main() {
         Particle.{ pos: f32x4.new(10.0f32, 0.0f32, 0.0f32, 0.0f32), vel: f32x4.new(-1.0f32, 0.0f32, 0.0f32, 0.0f32) },
     ]
     let ppush = SaxpyPush.{ alpha: 0.5f32, beta: 0.0f32, count: 2u32, pad: 0u32 }
-    Kernel.dispatch_cpu(integrate_particles, (1u32, 1u32, 1u32), ppush, Slice.as_mut(inout parts))
+    Shader.dispatch_cpu(integrate_particles, (1u32, 1u32, 1u32), ppush, Slice.as_mut(inout parts))
     // 2 steps of vel * 0.5 => +vel
     assert(parts[0].pos.x == 1.5f32)
     assert(parts[0].pos.y == 3.0f32)
@@ -512,15 +512,15 @@ fn main() {
     assert(parts[0].pos.w == 6.0f32)
     assert(parts[1].pos.x == 9.0f32)
 
-    // Test Kernel.spirv(k) returns valid SPIR-V 1.3 words.
-    let spv1 = Kernel.spirv(saxpy_exact)
+    // Test Shader.spirv(k) returns valid SPIR-V 1.5 words.
+    let spv1 = Shader.spirv(saxpy_exact)
     assert(Slice.len(spv1) > 10usize)
     assert(spv1[0] == 0x07230203u32)
-    assert(spv1[1] == 0x00010300u32)
-    let spv2 = Kernel.spirv(int_math_kernel)
+    assert(spv1[1] == 0x00010500u32)
+    let spv2 = Shader.spirv(int_math_kernel)
     assert(Slice.len(spv2) > 10usize)
     assert(spv2[0] == 0x07230203u32)
-    let spv3 = Kernel.spirv(integrate_particles)
+    let spv3 = Shader.spirv(integrate_particles)
     assert(Slice.len(spv3) > 10usize)
     assert(spv3[0] == 0x07230203u32)
 }
@@ -529,7 +529,7 @@ fn main() {
     const auto u = checkKernelRvsdgSource(kSrc);
     ASSERT_FALSE(u.diags.hasErrors()) << u.diags.renderHuman(u.sources);
 
-    // Validate every kernel's SPIR-V binary directly with spirv-val --target-env vulkan1.1.
+    // Validate every compute shader's SPIR-V binary directly with spirv-val --target-env vulkan1.2.
     const Stria::RvsdgModule mod = Stria::buildAndOptimizeRvsdg(u.ast, u.strings, u.sema);
     uint32_t kernelCount = 0;
     for (uint32_t ri = 0; ri < mod.functions.size(); ++ri) {
@@ -550,11 +550,11 @@ fn main() {
 
 TEST(KernelRvsdgTest, KernelNegativeDiagnostics)
 {
-    // 1. Trapping integer operators inside @kernel.
+    // 1. Trapping integer operators inside @compute.
     for (const char* expr : {"a + b", "a - b", "a * b", "a / b", "a % b", "-a"}) {
         const std::string src = std::string(R"(
 module m
-@kernel
+@compute
 fn bad_int(gid: u32, src: view [i32], dst: view mut [i32]) {
     let a = src[gid]
     let b = src[gid +% 1u32]
@@ -569,7 +569,7 @@ fn bad_int(gid: u32, src: view [i32], dst: view mut [i32]) {
     {
         const auto uBool = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, b: view [bool]) { let _ = b[gid] }
 fn main() {}
 )");
@@ -577,7 +577,7 @@ fn main() {}
 
         const auto uUsize = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, b: view [usize]) { let _ = b[gid] }
 fn main() {}
 )");
@@ -585,7 +585,7 @@ fn main() {}
 
         const auto uIsize = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, b: view [isize]) { let _ = b[gid] }
 fn main() {}
 )");
@@ -594,7 +594,7 @@ fn main() {}
         const auto uEnum = checkKernelRvsdgSource(R"(
 module m
 enum Mode { A, B }
-@kernel
+@compute
 fn k(gid: u32, b: view [Mode]) { let _ = b[gid] }
 fn main() {}
 )");
@@ -602,7 +602,7 @@ fn main() {}
 
         const auto uStr = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, b: view [Str]) { let _ = b[gid] }
 fn main() {}
 )");
@@ -612,7 +612,7 @@ fn main() {}
 module m
 @flat
 struct PlainData { x: f32, y: f32 }
-@kernel
+@compute
 fn k(gid: u32, b: view [PlainData]) { let _ = b[gid] }
 fn main() {}
 )");
@@ -620,13 +620,13 @@ fn main() {}
             << uNonStd430.diags.renderHuman(uNonStd430.sources);
     }
 
-    // 3. Push constant rejections (> 128 bytes, non-std430, and Kernel.Push on push-less kernel).
+    // 3. Push constant rejections (> 128 bytes, non-std430, and Shader.Push on push-less kernel).
     {
         const auto uBigPush = checkKernelRvsdgSource(R"(
 module m
 @flat @layout(std430)
 struct HugePush { data: [u32; 33] }
-@kernel
+@compute
 fn k(gid: u32, p: HugePush, out: view mut [u32]) { out[gid] = p.data[0] }
 fn main() {}
 )");
@@ -635,7 +635,7 @@ fn main() {}
         const auto uBadPush = checkKernelRvsdgSource(R"(
 module m
 struct BadPush { x: f32 }
-@kernel
+@compute
 fn k(gid: u32, p: BadPush, out: view mut [f32]) { out[gid] = p.x }
 fn main() {}
 )");
@@ -643,10 +643,10 @@ fn main() {}
 
         const auto uNoPush = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, out: view mut [f32]) { out[gid] = 1.0f32 }
 fn main() {
-    let _sz = size_of.[Kernel.Push[k]]()
+    let _sz = size_of.[Shader.Push[k]]()
 }
 )");
         EXPECT_TRUE(uNoPush.hasCode("E_SEMA_KERNEL_NO_PUSH")) << uNoPush.diags.renderHuman(uNoPush.sources);
@@ -656,7 +656,7 @@ fn main() {
     {
         const auto uCap = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, out: view mut [u32]) needs Alloc { out[gid] = gid }
 fn main() {}
 )");
@@ -665,7 +665,7 @@ fn main() {}
         const auto uFails = checkKernelRvsdgSource(R"(
 module m
 struct Err {}
-@kernel
+@compute
 fn k(gid: u32, out: view mut [u32]) fails Err { out[gid] = gid }
 fn main() {}
 )");
@@ -673,7 +673,7 @@ fn main() {}
 
         const auto uWgZero = checkKernelRvsdgSource(R"(
 module m
-@kernel(wg = (0, 1, 1))
+@compute(wg = (0, 1, 1))
 fn k(gid: u32, out: view mut [u32]) { out[gid] = gid }
 fn main() {}
 )");
@@ -681,7 +681,7 @@ fn main() {}
 
         const auto uWgBig = checkKernelRvsdgSource(R"(
 module m
-@kernel(wg = (32, 32, 2))
+@compute(wg = (32, 32, 2))
 fn k(gid: u32, out: view mut [u32]) { out[gid] = gid }
 fn main() {}
 )");
@@ -689,7 +689,7 @@ fn main() {}
 
         const auto uFpBad = checkKernelRvsdgSource(R"(
 module m
-@kernel(fp = .bogus)
+@compute(fp = .bogus)
 fn k(gid: u32, out: view mut [u32]) { out[gid] = gid }
 fn main() {}
 )");
@@ -697,7 +697,7 @@ fn main() {}
 
         const auto uDirect = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, out: view mut [u32]) { out[gid] = gid }
 fn main() {
     var a: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
@@ -708,7 +708,7 @@ fn main() {
 
         const auto uClosure = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, out: view mut [u32]) {
     let f = |x: u32| x +% 1u32
     out[gid] = f(gid)
@@ -726,7 +726,7 @@ fn ping(x: u32) -> u32 {
 fn pong(x: u32) -> u32 {
     return ping(x)
 }
-@kernel
+@compute
 fn k(gid: u32, out: view mut [u32]) {
     out[gid] = ping(gid)
 }
@@ -736,17 +736,17 @@ fn main() {}
 
         const auto uNoBuf = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32) { let _ = gid }
 fn main() {}
 )");
-        EXPECT_TRUE(uNoBuf.hasCode("E_SEMA_KERNEL_SIGNATURE")) << uNoBuf.diags.renderHuman(uNoBuf.sources);
+        EXPECT_FALSE(uNoBuf.diags.hasErrors()) << uNoBuf.diags.renderHuman(uNoBuf.sources);
 
         const auto uNonKernel = checkKernelRvsdgSource(R"(
 module m
 fn regular(x: u32) -> u32 { return x }
 fn main() {
-    let _ = Kernel.spirv(regular)
+    let _ = Shader.spirv(regular)
 }
 )");
         EXPECT_TRUE(uNonKernel.hasCode("E_SEMA_KERNEL_EXPECTED")) << uNonKernel.diags.renderHuman(uNonKernel.sources);
@@ -812,7 +812,7 @@ pub struct Bucket {
     vals: [f32; 4],
 }
 
-@kernel(wg = (4, 1, 1), fp = .exact)
+@compute(wg = (4, 1, 1), fp = .exact)
 pub fn array_kernel(
     gid: u32,
     push: WeightsPush,
@@ -836,7 +836,7 @@ fn main() {
         Bucket.{ vals: [0.0f32, 0.0f32, 0.0f32, 0.0f32] },
         Bucket.{ vals: [0.0f32, 0.0f32, 0.0f32, 0.0f32] },
     ]
-    Kernel.dispatch_cpu(array_kernel, (1u32, 1u32, 1u32), push, Slice.as_mut(inout out))
+    Shader.dispatch_cpu(array_kernel, (1u32, 1u32, 1u32), push, Slice.as_mut(inout out))
     assert(out[0].vals[0] == 10.0f32)
     assert(out[1].vals[0] == 22.0f32)
     assert(out[1].vals[1] == 20.0f32)
@@ -875,7 +875,7 @@ pub struct Pair {
     b: i32,
 }
 
-@kernel(wg = (4, 1, 1), fp = .exact)
+@compute(wg = (4, 1, 1), fp = .exact)
 pub fn ops_kernel(
     gid: u32,
     in_f: view [f32],
@@ -939,7 +939,7 @@ fn main() {
     var out_i: [i32; 4] = [0, 0, 0, 0]
     var out_u: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
     var out_flags: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
-    Kernel.dispatch_cpu(
+    Shader.dispatch_cpu(
         ops_kernel,
         (1u32, 1u32, 1u32),
         Slice.as_view(in_f),
@@ -977,11 +977,11 @@ fn main() {
 
 TEST(KernelRvsdgTest, KernelExtendedNegativeDiagnostics)
 {
-    // 1. Non-range `for` loop inside @kernel.
+    // 1. Non-range `for` loop inside @compute.
     {
         const auto u = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, src: view [u32], dst: view mut [u32]) {
     var acc: u32 = 0u32
     for x in src {
@@ -994,31 +994,31 @@ fn main() {}
         EXPECT_TRUE(u.hasCode("E_SEMA_KERNEL_UNSUPPORTED")) << u.diags.renderHuman(u.sources);
     }
 
-    // 2. Aliased mutable and read+write buffers in Kernel.dispatch_cpu, plus unexpected `inout`.
+    // 2. Aliased mutable and read+write buffers in Shader.dispatch_cpu, plus unexpected `inout`.
     {
         const auto uMutAlias = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, a: view mut [u32], b: view mut [u32]) {
     a[gid] = gid
     b[gid] = gid
 }
 fn main() {
     var buf: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
-    Kernel.dispatch_cpu(k, (1u32, 1u32, 1u32), Slice.as_mut(inout buf), Slice.as_mut(inout buf))
+    Shader.dispatch_cpu(k, (1u32, 1u32, 1u32), Slice.as_mut(inout buf), Slice.as_mut(inout buf))
 }
 )");
         EXPECT_TRUE(uMutAlias.hasCode("E_SEMA_ALIAS_CONFLICT")) << uMutAlias.diags.renderHuman(uMutAlias.sources);
 
         const auto uReadWriteAlias = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, src: view [u32], dst: view mut [u32]) {
     dst[gid] = src[gid]
 }
 fn main() {
     var buf: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
-    Kernel.dispatch_cpu(k, (1u32, 1u32, 1u32), Slice.as_view(buf), Slice.as_mut(inout buf))
+    Shader.dispatch_cpu(k, (1u32, 1u32, 1u32), Slice.as_view(buf), Slice.as_mut(inout buf))
 }
 )");
         EXPECT_TRUE(uReadWriteAlias.hasCode("E_SEMA_ALIAS_CONFLICT"))
@@ -1026,13 +1026,13 @@ fn main() {
 
         const auto uDupSliceVar = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, a: view mut [f32], b: view mut [f32]) {
     a[gid] = 1.0f32
     b[gid] = 2.0f32
 }
 fn run_dup(s: view mut [f32]) {
-    Kernel.dispatch_cpu(k, (1u32, 1u32, 1u32), s, s)
+    Shader.dispatch_cpu(k, (1u32, 1u32, 1u32), s, s)
 }
 fn main() {}
 )");
@@ -1041,25 +1041,25 @@ fn main() {}
 
         const auto uInoutGrid = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, dst: view mut [u32]) {
     dst[gid] = gid
 }
 fn main() {
     var g = (1u32, 1u32, 1u32)
     var buf: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
-    Kernel.dispatch_cpu(k, inout g, Slice.as_mut(inout buf))
+    Shader.dispatch_cpu(k, inout g, Slice.as_mut(inout buf))
 }
 )");
         EXPECT_TRUE(uInoutGrid.hasCode("E_SEMA_INOUT_UNEXPECTED")) << uInoutGrid.diags.renderHuman(uInoutGrid.sources);
     }
 
-    // 3. Self-referential Kernel.Push[k] cycle.
+    // 3. Self-referential Shader.Push[k] cycle.
     {
         const auto uCycle = checkKernelRvsdgSource(R"(
 module m
-@kernel
-fn k(gid: u32, p: Kernel.Push[k], dst: view mut [u32]) {
+@compute
+fn k(gid: u32, p: Shader.Push[k], dst: view mut [u32]) {
     let _ = p
     dst[gid] = gid
 }
@@ -1068,7 +1068,7 @@ fn main() {}
         EXPECT_TRUE(uCycle.hasCode("E_SEMA_KERNEL_PUSH_TYPE")) << uCycle.diags.renderHuman(uCycle.sources);
     }
 
-    // 4. Private imported kernel referenced through Kernel.Push[other.secret_k].
+    // 4. Private imported kernel referenced through Shader.Push[other.secret_k].
     {
         const auto tmpDir = StriaTest::makeUniqueTempDir("stria_kernel_priv");
         ASSERT_FALSE(tmpDir.empty());
@@ -1089,7 +1089,7 @@ pub struct P {
     x: u32,
 }
 
-@kernel
+@compute
 fn secret_k(gid: u32, p: P, dst: view mut [u32]) {
     dst[gid] = p.x
 }
@@ -1099,7 +1099,7 @@ module main
 import other
 
 fn main() {
-    let _sz = size_of.[Kernel.Push[other.secret_k]]()
+    let _sz = size_of.[Shader.Push[other.secret_k]]()
 }
 )"));
 
@@ -1121,12 +1121,12 @@ fn main() {
         EXPECT_TRUE(sawPrivate) << diags.renderHuman(sources);
     }
 
-    // 5. Unsupported extern, container, assert, and indirect calls inside @kernel.
+    // 5. Unsupported extern, container, assert, and indirect calls inside @compute.
     {
         const auto uExtern = checkKernelRvsdgSource(R"(
 module m
 @extern("C") fn ext_helper(x: u32) -> u32
-@kernel
+@compute
 fn k(gid: u32, dst: view mut [u32]) {
     dst[gid] = ext_helper(gid)
 }
@@ -1136,7 +1136,7 @@ fn main() {}
 
         const auto uAssert = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, dst: view mut [u32]) {
     assert(gid < 4u32)
     dst[gid] = gid
@@ -1147,7 +1147,7 @@ fn main() {}
 
         const auto uVec = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, dst: view mut [u32]) {
     let _v = Vec.[u32].new()
     dst[gid] = gid
@@ -1159,7 +1159,7 @@ fn main() {}
         const auto uIndirect = checkKernelRvsdgSource(R"(
 module m
 fn inc(x: u32) -> u32 { return x +% 1u32 }
-@kernel
+@compute
 fn k(gid: u32, dst: view mut [u32]) {
     let cb: fn(u32) -> u32 = inc
     dst[gid] = cb(gid)
@@ -1173,7 +1173,7 @@ fn main() {}
 module m
 @flat @layout(std430) @abi_hash
 struct S { x: u32 }
-@kernel
+@compute
 fn k(gid: u32, dst: view mut [u32]) {
     let _h = abi_hash.[S]()
     dst[gid] = gid
@@ -1183,11 +1183,11 @@ fn main() {}
         EXPECT_TRUE(uAbiHash.hasCode("E_SEMA_KERNEL_UNSUPPORTED_CALL")) << uAbiHash.diags.renderHuman(uAbiHash.sources);
     }
 
-    // 6. Illegal non-GPU local types inside @kernel.
+    // 6. Illegal non-GPU local types inside @compute.
     {
         const auto uF64 = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, dst: view mut [f32]) {
     let x: f64 = 1.0f64
     let _ = x
@@ -1199,7 +1199,7 @@ fn main() {}
 
         const auto uI64 = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, dst: view mut [u32]) {
     let x: i64 = 1i64
     let _ = x
@@ -1211,7 +1211,7 @@ fn main() {}
 
         const auto uStr = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, dst: view mut [u32]) {
     let s: Str = "hi"
     let _ = s
@@ -1223,7 +1223,7 @@ fn main() {}
 
         const auto uOpt = checkKernelRvsdgSource(R"(
 module m
-@kernel
+@compute
 fn k(gid: u32, dst: view mut [u32]) {
     let o: Option[i32] = Option.Some(1)
     let _ = o
@@ -1236,7 +1236,7 @@ fn main() {}
         const auto uEnum = checkKernelRvsdgSource(R"(
 module m
 enum Tag { A, B }
-@kernel
+@compute
 fn k(gid: u32, dst: view mut [u32]) {
     let t = Tag.A
     let _ = t
@@ -1261,7 +1261,7 @@ pub struct GainPair {
     b: f32,
 }
 
-@kernel(wg = (4, 1, 1), fp = .exact)
+@compute(wg = (4, 1, 1), fp = .exact)
 pub fn scale_gain(
     gid: u32,
     dst: view mut [f32],
@@ -1276,13 +1276,13 @@ pub fn scale_gain(
 }
 
 fn dispatch_via_param(buf: view mut [f32]) {
-    Kernel.dispatch_cpu(scale_gain, (1u32, 1u32, 1u32), buf)
+    Shader.dispatch_cpu(scale_gain, (1u32, 1u32, 1u32), buf)
 }
 
 fn main() {
     var a: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
     let s: view mut [f32] = Slice.as_mut(inout a)
-    Kernel.dispatch_cpu(scale_gain, (1u32, 1u32, 1u32), s)
+    Shader.dispatch_cpu(scale_gain, (1u32, 1u32, 1u32), s)
     // Each element becomes x * 2 + (4 + 4 + 4) = 2x + 12.
     assert(a[0] == 14.0f32)
     assert(a[1] == 16.0f32)

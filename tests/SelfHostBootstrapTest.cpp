@@ -229,7 +229,7 @@ struct ComputePush {
     denom: i32,
 }
 
-@kernel(wg = (4, 1, 1), fp = .exact)
+@compute(wg = (4, 1, 1), fp = .exact)
 fn compute_step(gid: u32, p: ComputePush, src: view [f32], dst: view mut [f32]) {
     let q = div_or(100, p.denom, 7)
     let r = rem_or(100, p.denom, 3)
@@ -240,7 +240,7 @@ fn compute_step(gid: u32, p: ComputePush, src: view [f32], dst: view mut [f32]) 
     dst[gid +% 100u32] = oob_val
 }
 
-@kernel(wg = (4, 1, 1), fp = .exact)
+@compute(wg = (4, 1, 1), fp = .exact)
 fn distinct_and_neg_zero(gid: u32, out_i: view mut [i32], out_u: view mut [u32]) {
     let d: Offset = BIAS
     out_i[gid] = Offset.raw(d) +% i32.trunc(gid)
@@ -252,8 +252,8 @@ fn distinct_and_neg_zero(gid: u32, out_i: view mut [i32], out_u: view mut [u32])
 fn main() -> i32 {
     let input = [4.0f32, 9.0f32, 16.0f32, 25.0f32]
     var output = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
-    let push: Kernel.Push[compute_step] = Kernel.Push.[compute_step].{ scale: 2.0f32, denom: 0 }
-    Kernel.dispatch_cpu(compute_step, (1u32, 1u32, 1u32), push, Slice.as_view(input), Slice.as_mut(inout output))
+    let push: Shader.Push[compute_step] = Shader.Push.[compute_step].{ scale: 2.0f32, denom: 0 }
+    Shader.dispatch_cpu(compute_step, (1u32, 1u32, 1u32), push, Slice.as_view(input), Slice.as_mut(inout output))
     assert(f32.to_i32_sat(output[0usize]) == 14)
     assert(f32.to_i32_sat(output[1usize]) == 16)
     assert(f32.to_i32_sat(output[2usize]) == 18)
@@ -261,19 +261,19 @@ fn main() -> i32 {
 
     var out_i = [0, 0, 0, 0]
     var out_u = [0u32, 0u32, 0u32, 0u32]
-    Kernel.dispatch_cpu(distinct_and_neg_zero, (1u32, 1u32, 1u32), Slice.as_mut(inout out_i), Slice.as_mut(inout out_u))
+    Shader.dispatch_cpu(distinct_and_neg_zero, (1u32, 1u32, 1u32), Slice.as_mut(inout out_i), Slice.as_mut(inout out_u))
     assert(out_i[0usize] == -3)
     assert(out_i[3usize] == 0)
     assert(out_u[0usize] == 0x80000000u32)
 
-    let spv = Kernel.spirv(compute_step)
+    let spv = Shader.spirv(compute_step)
     assert(Slice.len(spv) >= 5usize)
     assert(spv[0usize] == 0x07230203u32)
-    assert(spv[1usize] == 0x00010300u32)
-    let spv2 = Kernel.spirv(distinct_and_neg_zero)
+    assert(spv[1usize] == 0x00010500u32)
+    let spv2 = Shader.spirv(distinct_and_neg_zero)
     assert(Slice.len(spv2) >= 5usize)
     assert(spv2[0usize] == 0x07230203u32)
-    assert(spv2[1usize] == 0x00010300u32)
+    assert(spv2[1usize] == 0x00010500u32)
     io.println(Slice.len(spv))
     for i in 0usize..Slice.len(spv) {
         io.println(spv[i])
@@ -323,9 +323,9 @@ fn main() -> i32 {
     const std::vector<uint32_t> spv1(spvAll.begin() + 1, spvAll.begin() + 1 + static_cast<std::ptrdiff_t>(spv1Len));
     const std::vector<uint32_t> spv2(spvAll.begin() + 1 + static_cast<std::ptrdiff_t>(spv1Len), spvAll.end());
     EXPECT_EQ(spv1[0], 0x07230203U);
-    EXPECT_EQ(spv1[1], 0x00010300U);
+    EXPECT_EQ(spv1[1], 0x00010500U);
     EXPECT_EQ(spv2[0], 0x07230203U);
-    EXPECT_EQ(spv2[1], 0x00010300U);
+    EXPECT_EQ(spv2[1], 0x00010500U);
 
     if (StriaTest::hasExecutableInPath("spirv-val")) {
         const std::pair<const char*, const std::vector<uint32_t>*> modulesToValidate[] = {
@@ -343,7 +343,7 @@ fn main() -> i32 {
                     continue;
                 }
             }
-            const ProcResult valRes = runCommand({"spirv-val", "--target-env", "vulkan1.1", spvPath.string()});
+            const ProcResult valRes = runCommand({"spirv-val", "--target-env", "vulkan1.2", spvPath.string()});
             EXPECT_EQ(valRes.exitCode, 0) << name << " spirv-val stderr:\n" << valRes.stderrText;
         }
     }
@@ -425,31 +425,34 @@ fn main() -> i32 needs Alloc {
         },
         {
             "kernel_trap_add.stria",
-            "module neg_kadd\n@kernel(wg = (4, 1, 1), fp = .exact)\nfn k(gid: u32, dst: view mut [i32]) {\n    "
+            "module neg_kadd\n@compute(wg = (4, 1, 1), fp = .exact)\nfn k(gid: u32, dst: view mut [i32]) {\n    "
             "dst[gid] = dst[gid] + 1\n}\n",
             "E_SEMA_KERNEL_TRAPPING_OP",
         },
         {
             "kernel_trap_neg.stria",
-            "module neg_kneg\n@kernel(wg = (4, 1, 1), fp = .exact)\nfn k(gid: u32, dst: view mut [i32]) {\n    let v = "
+            "module neg_kneg\n@compute(wg = (4, 1, 1), fp = .exact)\nfn k(gid: u32, dst: view mut [i32]) {\n    let v "
+            "= "
             "dst[gid]\n    dst[gid] = -v\n}\n",
             "E_SEMA_KERNEL_TRAPPING_OP",
         },
         {
             "kernel_wg_overflow.stria",
-            "module neg_kwg\n@kernel(wg = (4294967296, 1, 1), fp = .exact)\nfn k(gid: u32, dst: view mut [u32]) {\n    "
+            "module neg_kwg\n@compute(wg = (4294967296, 1, 1), fp = .exact)\nfn k(gid: u32, dst: view mut [u32]) {\n   "
+            " "
             "dst[gid] = gid\n}\n",
             "E_SEMA_KERNEL_ATTR",
         },
         {
             "kernel_dup_gid.stria",
-            "module neg_kgid\n@kernel(wg = (4, 1, 1), fp = .exact)\nfn k(gid1: u32, gid2: u32, dst: view mut [u32]) "
+            "module neg_kgid\n@compute(wg = (4, 1, 1), fp = .exact)\nfn k(gid1: u32, gid2: u32, dst: view mut [u32]) "
             "{\n    dst[gid1] = gid2\n}\n",
             "E_SEMA_KERNEL_SIGNATURE",
         },
         {
             "kernel_bad_fp.stria",
-            "module neg_kfp\n@kernel(wg = (4, 1, 1), fp = .bogus)\nfn k(gid: u32, dst: view mut [u32]) {\n    dst[gid] "
+            "module neg_kfp\n@compute(wg = (4, 1, 1), fp = .bogus)\nfn k(gid: u32, dst: view mut [u32]) {\n    "
+            "dst[gid] "
             "= gid\n}\n",
             "E_SEMA_KERNEL_ATTR",
         },
@@ -1084,7 +1087,7 @@ fn main() -> i32 needs Alloc {
     EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
     EXPECT_EQ(runNat.stdoutText, "count=40 sum=2112 tag=alpha_rodata_key\n");
 
-    // Two independent emit-c processes on a @kernel program exercising spirv_emit U64Map.with_seed(0)
+    // Two independent emit-c processes on a @compute program exercising spirv_emit U64Map.with_seed(0)
     // must produce byte-for-byte identical C11 (including embedded SPIR-V tables).
     constexpr std::string_view kKernelDetSrc = R"(module det_kernel
 
@@ -1095,7 +1098,7 @@ struct KernelParams {
     count: u32,
 }
 
-@kernel(wg = (4, 1, 1), fp = .exact)
+@compute(wg = (4, 1, 1), fp = .exact)
 fn saxpy_det(gid: u32, p: KernelParams, src: view [f32], dst: view mut [f32]) {
     if gid < p.count {
         let base = if gid == 0u32 { 0.0f32 } else { src[gid] }
@@ -1104,7 +1107,7 @@ fn saxpy_det(gid: u32, p: KernelParams, src: view [f32], dst: view mut [f32]) {
 }
 
 fn main() -> i32 {
-    let spv = Kernel.spirv(saxpy_det)
+    let spv = Shader.spirv(saxpy_det)
     io.println(Slice.len(spv))
     0
 }

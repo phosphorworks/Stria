@@ -286,7 +286,7 @@ fn simple_frag(
 }
 
 static_assert(size_of.[Shader.Push[sprite_vert]]() == size_of.[VertPush]())
-static_assert(size_of.[Kernel.Push[palette_frag]]() == size_of.[FragPush]())
+static_assert(size_of.[Shader.Push[palette_frag]]() == size_of.[FragPush]())
 
 fn dump_words(tag: Str, words: view [u32]) {
     io.println("BEGIN")
@@ -343,13 +343,8 @@ fn check_cpu_vec3_and_swizzles() {
 fn main() {
     check_cpu_vec3_and_swizzles()
     let sv = Shader.spirv(sprite_vert)
-    let kv = Kernel.spirv(sprite_vert)
-    assert(Slice.len(sv) == Slice.len(kv))
     assert(sv[0] == 0x07230203u32)
     assert(sv[1] == 0x00010500u32)
-    for i in 0usize..Slice.len(sv) {
-        assert(sv[i] == kv[i])
-    }
 
     dump_words("sprite_vert", sv)
     dump_words("exact_vert", Shader.spirv(exact_vert))
@@ -404,10 +399,10 @@ fn bad_vert(@location(0) uv: f32x2) -> VOut {
 )stria",
     },
     {
-        "DiscardInComputeKernel",
+        "DiscardInComputeShader",
         "E_SEMA_GPU_STAGE",
         R"stria(module neg4
-@kernel(wg = (64, 1, 1), fp = .exact)
+@compute(wg = (64, 1, 1), fp = .exact)
 fn bad_kern(dst: view mut [f32]) {
     gpu.discard()
     dst[0] = 1.0f32
@@ -517,7 +512,7 @@ fn v(@location(0) pos: f32x2) -> VOut {
     return VOut.{ p: f32x4.new(pos.x, pos.y, 0.0f32, 1.0f32) }
 }
 fn main() {
-    Kernel.dispatch_cpu(v, (1u32, 1u32, 1u32), f32x2.new(0.0f32, 0.0f32))
+    Shader.dispatch_cpu(v, (1u32, 1u32, 1u32), f32x2.new(0.0f32, 0.0f32))
 }
 )stria",
     },
@@ -720,7 +715,235 @@ fn bad_swizzle() {
 )stria",
         "E_SEMA_NO_FIELD",
     },
+    {
+        "LegacyKernelAttrRejected",
+        "E_SEMA_UNKNOWN_ATTR",
+        R"stria(module neg32
+@kernel(wg = (4, 1, 1), fp = .exact)
+fn old_k(gid: u32, dst: view mut [u32]) {
+    dst[gid] = gid
+}
+)stria",
+    },
+    {
+        "LegacyKernelSpirvRejected",
+        "E_SEMA_UNKNOWN_IDENT",
+        R"stria(module neg33
+@compute(wg = (4, 1, 1), fp = .exact)
+fn comp_ok(gid: u32, dst: view mut [u32]) {
+    dst[gid] = gid
+}
+fn main() {
+    let _w = Kernel.spirv(comp_ok)
+}
+)stria",
+    },
+    {
+        "ImplicitLodSampleInCompute",
+        "E_SEMA_GPU_STAGE",
+        R"stria(module neg34
+@compute(wg = (8, 1, 1), fp = .exact)
+fn bad_sample(
+    gid: u32,
+    @binding(set = 0, binding = 0) in tex: Sampler2D,
+    @binding(set = 0, binding = 1) dst: view mut [f32],
+) {
+    let c = Sampler2D.sample(tex, f32x2.new(0.5f32, 0.5f32))
+    dst[gid] = c.x
+}
+)stria",
+    },
+    {
+        "ImplicitLodSampleArrayInCompute",
+        "E_SEMA_GPU_STAGE",
+        R"stria(module neg35
+@compute(wg = (8, 1, 1), fp = .exact)
+fn bad_sample_arr(
+    gid: u32,
+    @binding(set = 0, binding = 0) in tex: Sampler2DArray,
+    @binding(set = 0, binding = 1) dst: view mut [f32],
+) {
+    let c = Sampler2DArray.sample(tex, f32x2.new(0.5f32, 0.5f32), 0.0f32)
+    dst[gid] = c.x
+}
+)stria",
+    },
+    {
+        "DuplicateBindingInCompute",
+        "E_SEMA_SHADER_ATTR",
+        R"stria(module neg36
+@compute(wg = (8, 1, 1), fp = .exact)
+fn dup_bind(
+    gid: u32,
+    @binding(set = 1, binding = 2) src: view [f32],
+    @binding(set = 1, binding = 2) dst: view mut [f32],
+) {
+    dst[gid] = src[gid]
+}
+)stria",
+    },
+    {
+        "MixedExplicitImplicitBindingInCompute",
+        "E_SEMA_SHADER_ATTR",
+        R"stria(module neg37
+@compute(wg = (8, 1, 1), fp = .exact)
+fn mix_bind(
+    gid: u32,
+    @binding(set = 0, binding = 0) src: view [f32],
+    dst: view mut [f32],
+) {
+    dst[gid] = src[gid]
+}
+)stria",
+    },
+    {
+        "DispatchCpuOnUniformCompute",
+        "E_SEMA_GPU_STAGE",
+        R"stria(module neg38
+@flat @layout(std140)
+struct UboCfg {
+    scale: f32,
+    p0: f32,
+    p1: f32,
+    p2: f32,
+}
+@compute(wg = (4, 1, 1), fp = .exact)
+fn with_ubo(
+    gid: u32,
+    @binding(set = 0, binding = 0) in cfg: Uniform[UboCfg],
+    @binding(set = 0, binding = 1) dst: view mut [f32],
+) {
+    dst[gid] = Uniform.get(cfg).scale
+}
+fn main() {
+    var out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    Shader.dispatch_cpu(with_ubo, (1u32, 1u32, 1u32), Slice.as_mut(inout out))
+}
+)stria",
+    },
+    {
+        "DispatchCpuTooFewArgs",
+        "E_SEMA_CALL_ARITY",
+        R"stria(module neg39
+@compute(wg = (4, 1, 1), fp = .exact)
+fn one_buf(gid: u32, dst: view mut [f32]) {
+    dst[gid] = f32.from(gid)
+}
+fn main() {
+    Shader.dispatch_cpu(one_buf, (1u32, 1u32, 1u32))
+}
+)stria",
+    },
+    {
+        "ImplMethodLegacyKernelAttrRejected",
+        "E_SEMA_UNKNOWN_ATTR",
+        R"stria(module neg40
+struct Item { x: i32 }
+impl Item {
+    @kernel
+    fn bad(in self: Item) -> i32 {
+        return self.x
+    }
+}
+)stria",
+    },
 };
+
+constexpr std::string_view kComputeSpirv15Program = R"stria(module compute_spv15
+
+import std/io as io
+
+@flat @layout(std140)
+struct ComputeUbo {
+    tint: f32x4,
+    gain: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
+}
+
+@flat @layout(std430)
+struct ComputePush {
+    bias: f32,
+    count: u32,
+}
+
+fn compute_helper(v: f32x4, bias: f32) -> f32 {
+    return gpu.dot(v, f32x4.new(0.25f32, 0.25f32, 0.25f32, 0.25f32)) + bias
+}
+
+@compute(wg = (8, 1, 1), fp = .exact)
+fn sample_and_reduce(
+    gid: u32,
+    push: ComputePush,
+    @binding(set = 0, binding = 0) in ubo: Uniform[ComputeUbo],
+    @binding(set = 0, binding = 1) in tex: Sampler2D,
+    @binding(set = 0, binding = 2) in tex_arr: Sampler2DArray,
+    @binding(set = 1, binding = 0) src: view [f32],
+    @binding(set = 1, binding = 1) dst: view mut [f32],
+) {
+    let cfg = Uniform.get(ubo)
+    let sz2 = Sampler2D.size(tex, 0i32)
+    let sz3 = Sampler2DArray.size(tex_arr, 0i32)
+    let c0 = Sampler2D.sample_lod(tex, f32x2.new(0.5f32, 0.5f32), 0.0f32)
+    let c1 = Sampler2D.texel_fetch(tex, i32x2.new(0i32, 0i32), 0i32)
+    let c2 = Sampler2DArray.texel_fetch(tex_arr, i32x3.new(0i32, 0i32, 0i32), 0i32)
+    if gid < push.count {
+        let sum = (c0 + c1 + c2) * cfg.tint
+        let dims = f32.from(sz2.x +% sz3.z)
+        dst[gid] = compute_helper(sum, push.bias) * cfg.gain + src[gid] + dims
+    }
+}
+
+@compute(wg = (4, 1, 1), fp = .exact)
+fn cpu_parity_compute(
+    gid: u32,
+    push: ComputePush,
+    src: view [f32],
+    dst: view mut [f32],
+) {
+    if gid < push.count {
+        let v = f32x4.splat(src[gid])
+        dst[gid] = compute_helper(v, push.bias)
+    }
+}
+
+@compute(wg = (4, 1, 1), fp = .fast_gpu)
+fn push_only_compute(gid: u32, push: ComputePush) {
+    let _acc = f32.from(gid) + push.bias
+}
+
+static_assert(size_of.[Shader.Push[sample_and_reduce]]() == size_of.[ComputePush]())
+static_assert(size_of.[Shader.Push[cpu_parity_compute]]() == size_of.[ComputePush]())
+
+fn dump_words(tag: Str, words: view [u32]) {
+    io.println("BEGIN")
+    io.println(tag)
+    io.println(Slice.len(words))
+    for i in 0usize..Slice.len(words) {
+        io.println(words[i])
+    }
+    io.println("END")
+}
+
+fn main() {
+    let push: Shader.Push[cpu_parity_compute] = Shader.Push.[cpu_parity_compute].{ bias: 2.5f32, count: 4u32 }
+    let src: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    var dst: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    Shader.dispatch_cpu(cpu_parity_compute, (1u32, 1u32, 1u32), push, Slice.as_view(src), Slice.as_mut(inout dst))
+    assert(dst[0] == 3.5f32)
+    assert(dst[1] == 4.5f32)
+    assert(dst[2] == 5.5f32)
+    assert(dst[3] == 6.5f32)
+
+    let spv0 = Shader.spirv(sample_and_reduce)
+    assert(spv0[0] == 0x07230203u32)
+    assert(spv0[1] == 0x00010500u32)
+    dump_words("sample_and_reduce", spv0)
+    dump_words("cpu_parity_compute", Shader.spirv(cpu_parity_compute))
+    dump_words("push_only_compute", Shader.spirv(push_only_compute))
+}
+)stria";
 
 } // namespace SpirvGraphicsDetail
 
@@ -815,6 +1038,66 @@ TEST(SpirvGraphicsShaderTest, BootstrapFormatLintAndQueryPreserveGraphicsShaders
     EXPECT_NE(qr.human.find("@fragment gfx_demo.palette_frag"), std::string::npos);
 }
 
+TEST(SpirvGraphicsShaderTest, ComputeSpirv15UnifiedBindingsSpirvValAndCpuDispatch)
+{
+    const auto u = SpirvGraphicsDetail::checkShaderSource(SpirvGraphicsDetail::kComputeSpirv15Program);
+    ASSERT_FALSE(u.diags.hasErrors()) << u.diags.renderHuman(u.sources);
+
+    const Stria::RvsdgModule mod = Stria::buildAndOptimizeRvsdg(u.ast, u.strings, u.sema);
+    std::map<std::string, std::vector<uint32_t>> directWords;
+    for (uint32_t ri = 0; ri < mod.functions.size(); ++ri) {
+        if (!mod.functions[ri].isKernel) {
+            continue;
+        }
+        const auto sr = Stria::emitKernelSpirv(mod, ri, u.sema, u.strings);
+        ASSERT_TRUE(sr.ok) << sr.error;
+        const std::string name(u.strings.view(mod.functions[ri].name));
+        SpirvGraphicsDetail::validateGraphicsSpirvWords(sr.words, "bootstrap-compute:" + name);
+        directWords[name] = sr.words;
+    }
+    ASSERT_EQ(directWords.size(), 3U);
+    EXPECT_TRUE(directWords.contains("sample_and_reduce"));
+    EXPECT_TRUE(directWords.contains("cpu_parity_compute"));
+    EXPECT_TRUE(directWords.contains("push_only_compute"));
+
+    Stria::DiagSink emitDiags;
+    const std::string cSrc = Stria::emitC11(u.ast, u.root, u.strings, u.sema, emitDiags, &u.sources);
+    ASSERT_FALSE(emitDiags.hasErrors()) << emitDiags.renderHuman(u.sources);
+
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_compute_spv15");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+    const auto cPath = tmpDir / "compute_spv15.c";
+    ASSERT_TRUE(StriaTest::writeTextFile(cPath, cSrc));
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    for (const auto& cc : compilers) {
+        const auto binPath = tmpDir / ("compute_spv15_" + std::filesystem::path(cc).filename().string());
+        std::string buildErr;
+        ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(cPath, cc, binPath, buildErr)) << "cc=" << cc << "\n"
+                                                                                         << buildErr;
+        const auto runRes = StriaTest::runCommand({binPath.string()});
+        ASSERT_EQ(runRes.exitCode, 0) << "cc=" << cc << "\nstderr:\n" << runRes.stderrText;
+        EXPECT_TRUE(runRes.stderrText.empty()) << "cc=" << cc << "\nstderr:\n" << runRes.stderrText;
+        const auto dumped = SpirvGraphicsDetail::parseDumpedSpirvStdout(runRes.stdoutText);
+        ASSERT_EQ(dumped.size(), 3U);
+        for (const auto& [name, words] : directWords) {
+            ASSERT_TRUE(dumped.contains(name)) << name;
+            EXPECT_EQ(dumped.at(name), words) << "mismatch for " << name;
+        }
+    }
+
+    const auto srcPath = tmpDir / "compute_spv15.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, SpirvGraphicsDetail::kComputeSpirv15Program));
+    Stria::IrQueryOptions opts;
+    opts.path = srcPath.string();
+    const auto qr = Stria::queryIr(opts);
+    ASSERT_TRUE(qr.ok) << qr.human;
+    EXPECT_NE(qr.json.find("\"stage\":\"compute\""), std::string::npos);
+    EXPECT_NE(qr.human.find("@compute compute_spv15.sample_and_reduce"), std::string::npos);
+}
+
 #if defined(__linux__) && defined(__x86_64__)
 TEST(SpirvGraphicsShaderTest, SelfHostC11NativeParitySpirvValToolingAndNegatives)
 {
@@ -894,6 +1177,51 @@ TEST(SpirvGraphicsShaderTest, SelfHostC11NativeParitySpirvValToolingAndNegatives
         const char* wantCode = tc.selfHostExpectedCode != nullptr ? tc.selfHostExpectedCode : tc.expectedCode;
         EXPECT_NE(combined.find(wantCode), std::string::npos) << tc.name << " expected " << wantCode << ", got:\n"
                                                               << combined;
+    }
+
+    // 5. Self-hosted @compute SPIR-V 1.5 byte-for-byte parity with bootstrap and spirv-val --target-env vulkan1.2.
+    {
+        const auto uBoot = SpirvGraphicsDetail::checkShaderSource(SpirvGraphicsDetail::kComputeSpirv15Program);
+        ASSERT_FALSE(uBoot.diags.hasErrors()) << uBoot.diags.renderHuman(uBoot.sources);
+        const Stria::RvsdgModule bootMod = Stria::buildAndOptimizeRvsdg(uBoot.ast, uBoot.strings, uBoot.sema);
+        std::map<std::string, std::vector<uint32_t>> bootWords;
+        for (uint32_t ri = 0; ri < bootMod.functions.size(); ++ri) {
+            if (!bootMod.functions[ri].isKernel) {
+                continue;
+            }
+            const auto sr = Stria::emitKernelSpirv(bootMod, ri, uBoot.sema, uBoot.strings);
+            ASSERT_TRUE(sr.ok) << sr.error;
+            bootWords[std::string(uBoot.strings.view(bootMod.functions[ri].name))] = sr.words;
+        }
+        ASSERT_EQ(bootWords.size(), 3U);
+
+        const auto compPath = tmpDir / "compute_spv15.stria";
+        ASSERT_TRUE(StriaTest::writeTextFile(compPath, SpirvGraphicsDetail::kComputeSpirv15Program));
+        const auto compCPath = tmpDir / "compute_spv15_sh.c";
+        const auto compEmit =
+            StriaTest::runCommand({selfHost->native.string(), "emit-c", compPath.string(), "-o", compCPath.string()});
+        ASSERT_EQ(compEmit.exitCode, 0) << compEmit.stderrText;
+        EXPECT_TRUE(compEmit.stderrText.empty()) << compEmit.stderrText;
+
+        const auto compBin = tmpDir / "compute_spv15_sh";
+        std::string compBuildErr;
+        ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(compCPath, compilers.front(), compBin, compBuildErr))
+            << compBuildErr;
+        const auto compRun = StriaTest::runCommand({compBin.string()});
+        ASSERT_EQ(compRun.exitCode, 0) << compRun.stderrText;
+        EXPECT_TRUE(compRun.stderrText.empty()) << compRun.stderrText;
+        const auto shWords = SpirvGraphicsDetail::parseDumpedSpirvStdout(compRun.stdoutText);
+        ASSERT_EQ(shWords.size(), 3U);
+        for (const auto& [name, words] : bootWords) {
+            ASSERT_TRUE(shWords.contains(name)) << name;
+            SpirvGraphicsDetail::validateGraphicsSpirvWords(shWords.at(name), "selfhost-compute:" + name);
+            EXPECT_EQ(shWords.at(name), words) << "bootstrap vs selfhost SPIR-V 1.5 mismatch for " << name;
+        }
+
+        const auto compQ = StriaTest::runCommand({selfHost->native.string(), "query", "ir", compPath.string()});
+        ASSERT_EQ(compQ.exitCode, 0) << compQ.stderrText;
+        EXPECT_TRUE(compQ.stderrText.empty()) << compQ.stderrText;
+        EXPECT_NE(compQ.stdoutText.find("@compute compute_spv15.sample_and_reduce"), std::string::npos);
     }
 }
 #endif

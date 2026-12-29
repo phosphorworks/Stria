@@ -14,12 +14,10 @@ namespace {
 
 // SPIR-V binary header constants.
 inline constexpr uint32_t kSpvMagic = 0x07230203U;
-inline constexpr uint32_t kSpvVersion13 = 0x00010300U;
 inline constexpr uint32_t kSpvVersion15 = 0x00010500U;
 inline constexpr uint32_t kSpvGenerator = 0U;
 
 // SPIR-V opcodes (verified against SPIRV-Tools unified1).
-inline constexpr uint16_t kOpExtension = 10U;
 inline constexpr uint16_t kOpExtInstImport = 11U;
 inline constexpr uint16_t kOpExtInst = 12U;
 inline constexpr uint16_t kOpMemoryModel = 14U;
@@ -270,13 +268,13 @@ public:
     {
         SpirvEmitResult res;
         if (!m_rf.isKernel) {
-            res.error = "SPIR-V emission requires a '@kernel' function";
+            res.error = "SPIR-V emission requires a shader function";
             return res;
         }
 
         const bool exactFp = (m_ki.fpMode == KernelFpMode::Exact);
         const bool isGraphics = (m_ki.stage != ShaderStage::Compute);
-        const uint32_t spvVersion = isGraphics ? kSpvVersion15 : kSpvVersion13;
+        const uint32_t spvVersion = kSpvVersion15;
 
         // 1. Capabilities and extensions.
         emitInst(m_secCaps, kOpCapability, {kCapShader});
@@ -284,11 +282,6 @@ public:
             emitInst(m_secCaps, kOpCapability, {kCapDenormFlushToZero});
             emitInst(m_secCaps, kOpCapability, {kCapSignedZeroInfNanPreserve});
             emitInst(m_secCaps, kOpCapability, {kCapRoundingModeRTE});
-            if (!isGraphics) {
-                std::vector<uint32_t> extOps;
-                appendStringWords(extOps, "SPV_KHR_float_controls");
-                emitInst(m_secExts, kOpExtension, extOps);
-            }
         }
 
         // 2. Extended instruction set import.
@@ -333,9 +326,7 @@ public:
                 m_pushVarId = nextId();
                 emitInst(m_secTypes, kOpVariable, {ptrPush, m_pushVarId, kStoragePushConstant});
                 m_pushParamLocal = paramLocal;
-                if (isGraphics) {
-                    entryInterface.push_back(m_pushVarId);
-                }
+                entryInterface.push_back(m_pushVarId);
             } else if (bind.kind == KernelParamBinding::Kind::StorageRead
                        || bind.kind == KernelParamBinding::Kind::StorageReadWrite) {
                 const uint32_t elemSpvTy = getValueType(bind.elemType);
@@ -363,9 +354,7 @@ public:
                 emitInst(m_secTypes, kOpVariable, {ptrBlk, varId, kStorageBuffer});
                 emitInst(m_secAnnot, kOpDecorate, {varId, kDecDescriptorSet, bind.setIdx});
                 emitInst(m_secAnnot, kOpDecorate, {varId, kDecBinding, bind.bindingIdx});
-                if (isGraphics) {
-                    entryInterface.push_back(varId);
-                }
+                entryInterface.push_back(varId);
 
                 SsboBinding sb;
                 sb.varId = varId;
@@ -403,9 +392,7 @@ public:
                 emitInst(m_secTypes, kOpVariable, {ptrUbo, varId, kStorageUniform});
                 emitInst(m_secAnnot, kOpDecorate, {varId, kDecDescriptorSet, bind.setIdx});
                 emitInst(m_secAnnot, kOpDecorate, {varId, kDecBinding, bind.bindingIdx});
-                if (isGraphics) {
-                    entryInterface.push_back(varId);
-                }
+                entryInterface.push_back(varId);
                 m_uboByParam[bind.paramIdx] = UboBinding{varId, bind.elemType};
             } else if (bind.kind == KernelParamBinding::Kind::Sampler2D
                        || bind.kind == KernelParamBinding::Kind::Sampler2DArray) {
@@ -417,9 +404,7 @@ public:
                 emitInst(m_secTypes, kOpVariable, {ptrSi, varId, kStorageUniformConstant});
                 emitInst(m_secAnnot, kOpDecorate, {varId, kDecDescriptorSet, bind.setIdx});
                 emitInst(m_secAnnot, kOpDecorate, {varId, kDecBinding, bind.bindingIdx});
-                if (isGraphics) {
-                    entryInterface.push_back(varId);
-                }
+                entryInterface.push_back(varId);
                 m_samplerByLocal[paramLocal] = SamplerBinding{varId, imgTy, siTy, isArr};
             }
         }
@@ -1365,7 +1350,7 @@ private:
             }
             return acc;
         }
-        fail("unsupported equality operand type in '@kernel' SPIR-V emission");
+        fail("unsupported equality operand type in shader SPIR-V emission");
         return getConstBool(false);
     }
 
@@ -2041,7 +2026,7 @@ private:
         case RvsdgOp::SliceLen: {
             SsboBinding sb;
             if (!findSsbo(m_graph.inputPool[is], sb)) {
-                fail("Slice.len inside '@kernel' requires a storage buffer slice");
+                fail("Slice.len inside shader requires a storage buffer slice");
                 return;
             }
             m_nodeSpvId[n] = getHoistedArrayLength(sb);
@@ -2127,7 +2112,7 @@ private:
                 m_nodeSpvId[n] = phiId;
                 return;
             }
-            fail("unsupported index base inside '@kernel' SPIR-V emitter");
+            fail("unsupported index base inside shader SPIR-V emitter");
             return;
         }
         case RvsdgOp::IndexStore: {
@@ -2261,7 +2246,7 @@ private:
                     }
                 }
             }
-            fail("unsupported index store target inside '@kernel' SPIR-V emitter");
+            fail("unsupported index store target inside shader SPIR-V emitter");
             return;
         }
         case RvsdgOp::FieldProj:
@@ -2439,7 +2424,7 @@ private:
             const TypeId elemTy = m_sema.types.isSimdVec(ty) ? m_sema.types.simdVecInfo(ty).elem : ty;
             const bool isFlt = m_sema.types.isFloat(elemTy);
             if (!isFlt && (op == RvsdgOp::Div || !m_sema.types.isInt(elemTy))) {
-                fail("checked integer division is forbidden in '@kernel' SPIR-V emission");
+                fail("checked integer division is forbidden in shader SPIR-V emission");
                 return;
             }
             const uint32_t resTy = getValueType(ty);
@@ -3293,7 +3278,7 @@ private:
             }
 
             if (ic > 1U) {
-                fail("unsupported non-range 'for' loop in '@kernel' SPIR-V emission");
+                fail("unsupported non-range 'for' loop in shader SPIR-V emission");
                 return;
             }
 
@@ -3339,7 +3324,7 @@ private:
             return;
         case RvsdgOp::Break:
             if (m_loopStack.empty()) {
-                fail("'break' outside loop in '@kernel'");
+                fail("'break' outside loop in shader");
                 return;
             }
             emitInst(m_fnBody, kOpBranch, {m_loopStack.back().mergeLbl});
@@ -3347,14 +3332,14 @@ private:
             return;
         case RvsdgOp::Continue:
             if (m_loopStack.empty()) {
-                fail("'continue' outside loop in '@kernel'");
+                fail("'continue' outside loop in shader");
                 return;
             }
             emitInst(m_fnBody, kOpBranch, {m_loopStack.back().contLbl});
             m_blockTerminated = true;
             return;
         default:
-            fail(std::string("unsupported RVSDG operation '") + rvsdgOpName(op) + "' in '@kernel' SPIR-V emission");
+            fail(std::string("unsupported RVSDG operation '") + rvsdgOpName(op) + "' in shader SPIR-V emission");
             return;
         }
     }
@@ -3370,7 +3355,7 @@ SpirvEmitResult emitKernelSpirv(const RvsdgModule& mod, uint32_t rvsdgFnIdx, con
     }
     const auto& rf = mod.functions[rvsdgFnIdx];
     if (!rf.isKernel || rf.kernelIdx >= sema.kernels.size()) {
-        return SpirvEmitResult{false, {}, "SPIR-V emission requires a '@kernel' function"};
+        return SpirvEmitResult{false, {}, "SPIR-V emission requires a shader function"};
     }
     SpirvEmitter emitter(mod, rvsdgFnIdx, sema, strings);
     return emitter.run();

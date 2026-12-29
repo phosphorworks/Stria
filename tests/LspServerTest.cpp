@@ -5,8 +5,13 @@
 #include "LspServer.h"
 #include "McpServer.h"
 #include "Query.h"
+#include "SelfHostTestHelpers.h"
 #include "Source.h"
 #include "TestHelpers.h"
+
+#if defined(__linux__) && defined(__x86_64__)
+#include <fcntl.h>
+#endif
 
 #include <gtest/gtest.h>
 
@@ -426,16 +431,37 @@ TEST(LspServerTest, BuiltinTypeReceiverAndImplDotCompletions)
         std::string line;
     };
     const std::vector<ProbeCase> probes = {
-        {10, "Vec."},     {11, "Vec.pu"},        {12, "Vec.[i32].pu"},
-        {13, "Slice."},   {14, "Str."},          {15, "String."},
-        {16, "TempVec."}, {17, "TempStr."},      {18, "BumpArena."},
-        {19, "Option."},  {20, "Sys."},          {21, "fmt."},
-        {22, "Table."},   {23, "Point."},        {24, "Result."},
-        {25, "pos."},     {26, "nums."},         {27, "s."},
-        {28, "owned."},   {29, "sl."},           {30, "tbl."},
-        {31, "tbl.col."}, {32, "v4."},           {33, "f32x4."},
-        {34, "Kernel."},  {35, "outer.mid.pt."}, {36, "outer.mid.nope."},
+        {10, "Vec."},
+        {11, "Vec.pu"},
+        {12, "Vec.[i32].pu"},
+        {13, "Slice."},
+        {14, "Str."},
+        {15, "String."},
+        {16, "TempVec."},
+        {17, "TempStr."},
+        {18, "BumpArena."},
+        {19, "Option."},
+        {20, "Sys."},
+        {21, "fmt."},
+        {22, "Table."},
+        {23, "Point."},
+        {24, "Result."},
+        {25, "pos."},
+        {26, "nums."},
+        {27, "s."},
+        {28, "owned."},
+        {29, "sl."},
+        {30, "tbl."},
+        {31, "tbl.col."},
+        {32, "v4."},
+        {33, "f32x4."},
+        {34, "Shader."},
+        {35, "outer.mid.pt."},
+        {36, "outer.mid.nope."},
         {37, "nums[0]."},
+        {38, "gpu."},
+        {39, "Sampler2D."},
+        {40, "Sampler2DArray."},
     };
 
     int64_t ver = 2;
@@ -546,7 +572,7 @@ TEST(LspServerTest, BuiltinTypeReceiverAndImplDotCompletions)
         EXPECT_TRUE(hasCompletionLabel(msgs, 33, m)) << "f32x4. missing: " << m;
     }
 
-    // Verify Kernel namespace includes Push alongside dispatch_cpu and spirv.
+    // Verify Shader namespace includes Push alongside dispatch_cpu and spirv.
     EXPECT_TRUE(hasCompletionLabel(msgs, 34, "dispatch_cpu"));
     EXPECT_TRUE(hasCompletionLabel(msgs, 34, "spirv"));
     EXPECT_TRUE(hasCompletionLabel(msgs, 34, "Push"));
@@ -560,6 +586,20 @@ TEST(LspServerTest, BuiltinTypeReceiverAndImplDotCompletions)
     // Verify indexing `nums[0].` does not strip `[0]` to suggest Vec methods.
     EXPECT_FALSE(hasCompletionLabel(msgs, 37, "push"));
     EXPECT_FALSE(hasCompletionLabel(msgs, 37, "len"));
+
+    // Verify gpu.*, Sampler2D.*, and Sampler2DArray.* completions include all shader intrinsics.
+    for (std::string_view m :
+         {"discard",   "dpdx",    "dpdy",  "fwidth",  "abs",     "sign",        "floor", "ceil",   "round",
+          "trunc",     "fract",   "sin",   "cos",     "tan",     "asin",        "acos",  "atan",   "atan2",
+          "radians",   "degrees", "pow",   "exp",     "exp2",    "log",         "log2",  "sqrt",   "inverse_sqrt",
+          "min",       "max",     "clamp", "step",    "mix",     "smoothstep",  "fma",   "length", "distance",
+          "normalize", "dot",     "cross", "reflect", "refract", "face_forward"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 38, m)) << "gpu. missing: " << m;
+    }
+    for (std::string_view m : {"sample", "sample_lod", "texel_fetch", "size"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 39, m)) << "Sampler2D. missing: " << m;
+        EXPECT_TRUE(hasCompletionLabel(msgs, 40, m)) << "Sampler2DArray. missing: " << m;
+    }
 }
 
 TEST(LspServerTest, UnfinishedLinesPreserveLocalsWithoutLeakingSiblingBlocks)
@@ -1343,3 +1383,158 @@ TEST(LspServerTest, CodeActionsPropagateMissingNeedsAndUnhandledFails)
         "fn main() {}\n",
         "fail \"msg\"");
 }
+
+#if defined(__linux__) && defined(__x86_64__)
+TEST(LspServerTest, SelfHostShaderGpuAndSamplerCompletionParity)
+{
+    using namespace LspServerTestDetail;
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const StriaTest::ScopedSetEnv stdEnv("STRIA_STD_DIR", selfHost->stdDir.string());
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_lsp_shader_parity");
+    ASSERT_FALSE(tmpDir.empty());
+    const StriaTest::TempDirGuard guard(tmpDir);
+
+    const std::filesystem::path docPath = tmpDir / "shader_probe.stria";
+    const std::string docUri = Stria::encodeFileUri(docPath);
+    const std::string baseSrc = "module shader_probe\nfn main() {\n    \n}\n";
+    ASSERT_TRUE(StriaTest::writeTextFile(docPath, baseSrc));
+
+    auto makeEdited = [&](const std::string& probeLine) {
+        return std::string("module shader_probe\nfn main() {\n    ") + probeLine + "\n}\n";
+    };
+
+    std::string wire = makeInitFrame();
+    wire += makeDidOpenFrame(docUri, baseSrc, 1);
+    struct ShaderProbe
+    {
+        int64_t id;
+        std::string line;
+    };
+    const std::vector<ShaderProbe> probes = {
+        {10, "Shader."},
+        {11, "gpu."},
+        {12, "Sampler2D."},
+        {13, "Sampler2DArray."},
+    };
+    int64_t ver = 2;
+    for (const auto& p : probes) {
+        wire += makeDidChangeFrame(docUri, makeEdited(p.line), ver++);
+        wire += makeCompletionFrame(p.id, docUri, 2U, static_cast<uint32_t>(4U + p.line.size()));
+    }
+    wire += makeShutdownExitFrames(99);
+
+    const auto wirePath = tmpDir / "lsp_wire.bin";
+    ASSERT_TRUE(StriaTest::writeTextFile(wirePath, wire));
+
+    // Run self-hosted `stria lsp` reading framed requests from `wirePath` and draining both stdout and stderr.
+    int outPipe[2] = {-1, -1};
+    int errPipe[2] = {-1, -1};
+    ASSERT_EQ(pipe(outPipe), 0);
+    if (pipe(errPipe) != 0) {
+        close(outPipe[0]);
+        close(outPipe[1]);
+        FAIL() << "pipe(errPipe) failed";
+    }
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, wirePath.c_str(), O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, outPipe[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, errPipe[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, outPipe[0]);
+    posix_spawn_file_actions_addclose(&actions, outPipe[1]);
+    posix_spawn_file_actions_addclose(&actions, errPipe[0]);
+    posix_spawn_file_actions_addclose(&actions, errPipe[1]);
+
+    const std::string binStr = selfHost->native.string();
+    std::string lspArg = "lsp";
+    char* argv[] = {const_cast<char*>(binStr.c_str()), lspArg.data(), nullptr};
+    pid_t pid = 0;
+    const int rc = posix_spawn(&pid, binStr.c_str(), &actions, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(outPipe[1]);
+    close(errPipe[1]);
+    if (rc != 0) {
+        close(outPipe[0]);
+        close(errPipe[0]);
+        FAIL() << "posix_spawn failed with rc=" << rc;
+    }
+
+    std::string stdoutText;
+    std::string stderrText;
+    pollfd fds[2];
+    fds[0].fd = outPipe[0];
+    fds[0].events = POLLIN;
+    fds[1].fd = errPipe[0];
+    fds[1].events = POLLIN;
+    int openReaders = 2;
+    char buf[4096];
+    while (openReaders > 0) {
+        const int pr = poll(fds, 2, -1);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (fds[i].fd < 0) {
+                continue;
+            }
+            if ((fds[i].revents & POLLNVAL) != 0) {
+                fds[i].fd = -1;
+                --openReaders;
+                continue;
+            }
+            if ((fds[i].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                const ssize_t n = read(fds[i].fd, buf, sizeof(buf));
+                if (n > 0) {
+                    if (i == 0) {
+                        stdoutText.append(buf, static_cast<size_t>(n));
+                    } else {
+                        stderrText.append(buf, static_cast<size_t>(n));
+                    }
+                } else if (n == 0 || errno != EINTR) {
+                    close(fds[i].fd);
+                    fds[i].fd = -1;
+                    --openReaders;
+                }
+            }
+        }
+    }
+    if (fds[0].fd >= 0) {
+        close(fds[0].fd);
+    }
+    if (fds[1].fd >= 0) {
+        close(fds[1].fd);
+    }
+    int status = 0;
+    pid_t waited = -1;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    ASSERT_EQ(waited, pid);
+    ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << stderrText;
+    EXPECT_TRUE(stderrText.empty()) << stderrText;
+
+    std::vector<JsonValue> msgs;
+    std::string decodeErr;
+    ASSERT_TRUE(decodeLspFrames(stdoutText, msgs, decodeErr)) << decodeErr;
+
+    for (std::string_view m : {"dispatch_cpu", "spirv", "Push"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 10, m)) << "selfhost Shader. missing: " << m;
+    }
+    for (std::string_view m : {"dpdx", "dpdy", "fwidth", "reflect",      "refract", "face_forward", "cross", "distance",
+                               "step", "sign", "round",  "trunc",        "tan",     "asin",         "acos",  "atan",
+                               "exp2", "log",  "log2",   "inverse_sqrt", "radians", "degrees"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 11, m)) << "selfhost gpu. missing: " << m;
+    }
+    for (std::string_view m : {"sample", "sample_lod", "texel_fetch", "size"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 12, m)) << "selfhost Sampler2D. missing: " << m;
+        EXPECT_TRUE(hasCompletionLabel(msgs, 13, m)) << "selfhost Sampler2DArray. missing: " << m;
+    }
+}
+#endif
