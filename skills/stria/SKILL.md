@@ -70,6 +70,8 @@ Mark data-parallel GPU and CPU compute functions with `@compute`, and graphics s
 - Annotate storage structs with `@flat @zero_pad @layout(std430)` and use GPU-legal `ZeroValid` types.
 - Use wrapping or saturating integer operators (`+%`, `-%`, `*%`, `+|`, `-|`) inside shader bodies.
 - Declare compute `@builtin(...)` parameters and `@workgroup var` shared memory inside `@compute` shaders.
+- Bind `StorageImage2D` with `@format(...)`, `@readonly`, or `@writeonly`, and call `StorageImage2D.image_load`, `StorageImage2D.image_store`, or `StorageImage2D.image_size`.
+- Annotate `@fragment` functions with `@early_fragment_tests` or `@depth(greater | less | unchanged)`, and dual-source outputs with `@location(0) @index(0 | 1)`.
 - Call `gpu.barrier()`, `gpu.memory_barrier()`, and `gpu.atomic_*` ops on `i32` or `u32` storage or workgroup targets.
 - Run storage-and-push compute shaders deterministically on the CPU with `Shader.dispatch_cpu` for tests.
 - Retrieve embedded Vulkan 1.2 SPIR-V 1.5 words with `Shader.spirv(shader_fn)` and push layouts with `Shader.Push[shader_fn]`.

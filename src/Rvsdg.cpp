@@ -314,6 +314,12 @@ const char* rvsdgOpName(RvsdgOp op)
         return "SamplerSize";
     case RvsdgOp::SamplerTexelFetch:
         return "SamplerTexelFetch";
+    case RvsdgOp::StorageImageLoad:
+        return "StorageImageLoad";
+    case RvsdgOp::StorageImageStore:
+        return "StorageImageStore";
+    case RvsdgOp::StorageImageSize:
+        return "StorageImageSize";
     case RvsdgOp::LocalAlloc:
         return "LocalAlloc";
     case RvsdgOp::LocalLoad:
@@ -1754,6 +1760,26 @@ private:
         case TargetKind::SamplerTexelFetch:
             return m_graph.addNode(region, RvsdgOp::SamplerTexelFetch, ty, sp, id, argVals, 0, m_sema.nodeTargets[id],
                                    0, 0);
+        case TargetKind::StorageImageLoad: {
+            std::vector<RvsdgNodeId> ins;
+            ins.reserve(1U + argVals.size());
+            ins.push_back(m_state);
+            ins.insert(ins.end(), argVals.begin(), argVals.end());
+            return m_graph.addNode(region, RvsdgOp::StorageImageLoad, ty, sp, id, ins, 0, m_sema.nodeTargets[id], 0, 0);
+        }
+        case TargetKind::StorageImageStore: {
+            std::vector<RvsdgNodeId> ins;
+            ins.reserve(1U + argVals.size());
+            ins.push_back(m_state);
+            ins.insert(ins.end(), argVals.begin(), argVals.end());
+            const RvsdgNodeId sn = m_graph.addNode(region, RvsdgOp::StorageImageStore, kUnitType, sp, id, ins, 0,
+                                                   m_sema.nodeTargets[id], 0, 0);
+            m_state = sn;
+            return sn;
+        }
+        case TargetKind::StorageImageSize:
+            return m_graph.addNode(region, RvsdgOp::StorageImageSize, ty, sp, id, argVals, 0, m_sema.nodeTargets[id], 0,
+                                   0);
         case TargetKind::UniformGet:
             if (argVals.size() == 1U) {
                 return argVals[0];

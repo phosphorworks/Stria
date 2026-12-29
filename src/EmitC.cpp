@@ -1080,6 +1080,7 @@ private:
             return "stria_id_" + std::to_string(m_sema.types.idInfo(tid).tableType);
         case TypeKind::Sampler2D:
         case TypeKind::Sampler2DArray:
+        case TypeKind::StorageImage2D:
         case TypeKind::Uniform:
             return "stria_unit";
         }
@@ -5822,6 +5823,7 @@ private:
         for (const auto& b : ki.bindings) {
             if (b.kind == KernelParamBinding::Kind::UniformBuffer || b.kind == KernelParamBinding::Kind::Sampler2D
                 || b.kind == KernelParamBinding::Kind::Sampler2DArray
+                || b.kind == KernelParamBinding::Kind::StorageImage2D
                 || b.kind == KernelParamBinding::Kind::BuiltInInput) {
                 return true;
             }

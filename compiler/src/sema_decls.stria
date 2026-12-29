@@ -2711,11 +2711,24 @@ pub fn register_module_decls(
         } else if dk == ast.NODE_FN_DECL {
             let fn_ls = pool.a[usize.from(decl)]
             let fn_lc = pool.b[usize.from(decl)]
+            var has_frag_attr = false
+            for ai in 0u32..fn_lc {
+                let anode = sema_model.list_item(pool, fn_ls, ai)
+                if (anode != ast.INVALID_NODE) and (pool.kinds[usize.from(anode)] == ast.NODE_ATTR) {
+                    if intern.equals_str(strings, pool.names[usize.from(anode)], "fragment") {
+                        has_frag_attr = true
+                    }
+                }
+            }
             for ai in 0u32..fn_lc {
                 let anode = sema_model.list_item(pool, fn_ls, ai)
                 if (anode != ast.INVALID_NODE) and (pool.kinds[usize.from(anode)] == ast.NODE_ATTR) {
                     let an = intern.get(strings, pool.names[usize.from(anode)])
-                    if (an != "extern") and (an != "compute") and (an != "vertex") and (an != "fragment") and
+                    if ((an == "early_fragment_tests") or (an == "depth")) and (!has_frag_attr) {
+                        let fmsg = String.fmt("'@{}' is only valid on '@fragment' functions", an)
+                        diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, anode), String.as_str(fmsg))
+                    } else if (an != "extern") and (an != "compute") and (an != "vertex") and (an != "fragment") and
+                        (an != "early_fragment_tests") and (an != "depth") and
                         (an != "tailcall") and (an != "target") and (an != "no_drop_alloc") and
                         (an != "export") and (an != "cold") and (an != "opt") {
                         let umsg = String.fmt("unknown function attribute '@{}'", an)
@@ -2861,6 +2874,8 @@ pub fn register_module_decls(
                             wg_y: 1u32,
                             wg_z: 1u32,
                             is_fast_gpu: shader_stage != sema_model.SHADER_STAGE_COMPUTE,
+                            early_fragment_tests: false,
+                            depth_mode: sema_model.FRAG_DEPTH_NONE,
                             has_global_id: false,
                             global_id_is_vec3: false,
                             global_id_param_idx: 0u32,
@@ -3394,7 +3409,11 @@ pub fn resolve_all_decls(
                 if pt == types.TY_ERROR { continue }
                 let pk = types.kind_of(ck.out[0usize].types, pt)
                 let is_desc_ty = (pk == types.TK_VIEW_SLICE) or (pk == types.TK_UNIFORM) or
-                    (pk == types.TK_SAMPLER2D) or (pk == types.TK_SAMPLER2D_ARRAY)
+                    (pk == types.TK_SAMPLER2D) or (pk == types.TK_SAMPLER2D_ARRAY) or
+                    (pk == types.TK_STORAGE_IMAGE2D)
+                if (pk != types.TK_STORAGE_IMAGE2D) and (attrs.has_format or (attrs.image_access_flags != 0u8)) {
+                    diag.error(inout diags, "E_SEMA_SHADER_ATTR", p_span, "'@format', '@readonly' and '@writeonly' are only valid on 'StorageImage2D' parameters")
+                }
                 var is_gid_vec3 = false
                 if pk == types.TK_SIMD_VEC {
                     let sv = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, pt))]
@@ -3411,7 +3430,7 @@ pub fn resolve_all_decls(
                             Vec.push(inout seen_builtins, bi_key)
                         }
                         validate_shader_builtin_type(ck.out[0usize].types, attrs.builtin_kind, pt, p_span, inout diags)
-                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_BUILTIN_INPUT, param_idx: p_idx_u32, binding_idx: 0u32, elem_type: pt, set_idx: 0u32, location: 0u32, builtin_kind: attrs.builtin_kind, interp_flags: 0u8 })
+                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_BUILTIN_INPUT, param_idx: p_idx_u32, binding_idx: 0u32, elem_type: pt, set_idx: 0u32, location: 0u32, builtin_kind: attrs.builtin_kind, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8 })
                     }
                 } else if attrs.has_binding or is_desc_ty {
                     var set_i: u32 = 0u32
@@ -3438,19 +3457,21 @@ pub fn resolve_all_decls(
                             diag.error(inout diags, "E_SEMA_KERNEL_BUFFER_TYPE", p_span, "storage buffer element type must satisfy ZeroValid and std430 GPU layout")
                         }
                         let bk = if vs.is_mut { sema_model.KPARAM_STORAGE_READ_WRITE } else { sema_model.KPARAM_STORAGE_READ }
-                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: bk, param_idx: p_idx_u32, binding_idx: bind_i, elem_type: vs.elem, set_idx: set_i, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8 })
+                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: bk, param_idx: p_idx_u32, binding_idx: bind_i, elem_type: vs.elem, set_idx: set_i, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8 })
                     } else if pk == types.TK_UNIFORM {
                         let inner = ck.out[0usize].types.uniforms[usize.from(types.payload_of(ck.out[0usize].types, pt))]
                         if (types.kind_of(ck.out[0usize].types, inner) != types.TK_STRUCT) or (!types.is_shader_ubo_legal(ck.out[0usize].types, inner)) {
                             diag.error(inout diags, "E_SEMA_SHADER_TYPE", p_span, "Uniform[T] requires a ZeroValid @flat @layout(std140) struct")
                         }
-                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_UNIFORM_BUFFER, param_idx: p_idx_u32, binding_idx: bind_i, elem_type: inner, set_idx: set_i, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8 })
+                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_UNIFORM_BUFFER, param_idx: p_idx_u32, binding_idx: bind_i, elem_type: inner, set_idx: set_i, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8 })
                     } else if pk == types.TK_SAMPLER2D {
-                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_SAMPLER2D, param_idx: p_idx_u32, binding_idx: bind_i, elem_type: pt, set_idx: set_i, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8 })
+                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_SAMPLER2D, param_idx: p_idx_u32, binding_idx: bind_i, elem_type: pt, set_idx: set_i, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8 })
                     } else if pk == types.TK_SAMPLER2D_ARRAY {
-                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_SAMPLER2D_ARRAY, param_idx: p_idx_u32, binding_idx: bind_i, elem_type: pt, set_idx: set_i, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8 })
+                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_SAMPLER2D_ARRAY, param_idx: p_idx_u32, binding_idx: bind_i, elem_type: pt, set_idx: set_i, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8 })
+                    } else if pk == types.TK_STORAGE_IMAGE2D {
+                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_STORAGE_IMAGE2D, param_idx: p_idx_u32, binding_idx: bind_i, elem_type: pt, set_idx: set_i, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: attrs.image_format, image_access_flags: attrs.image_access_flags })
                     } else {
-                        diag.error(inout diags, "E_SEMA_SHADER_TYPE", p_span, "'@binding' requires 'Uniform[T]', 'Sampler2D', 'Sampler2DArray' or 'view [T]'")
+                        diag.error(inout diags, "E_SEMA_SHADER_TYPE", p_span, "'@binding' requires 'Uniform[T]', 'Sampler2D', 'Sampler2DArray', 'StorageImage2D' or 'view [T]'")
                     }
                 } else if is_gid_vec3 or (pt == types.TY_U32) {
                     if (!has_gid) and (!vec_contains_u32(seen_builtins, u32.from(sema_model.SHADER_BUILTIN_GLOBAL_INVOCATION_ID))) {
@@ -3459,7 +3480,7 @@ pub fn resolve_all_decls(
                         gid_vec3 = is_gid_vec3
                         gid_pidx = p_idx_u32
                         let bk = if is_gid_vec3 { sema_model.KPARAM_GLOBAL_ID_VEC3 } else { sema_model.KPARAM_GLOBAL_ID_U32 }
-                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: bk, param_idx: p_idx_u32, binding_idx: 0u32, elem_type: pt, set_idx: 0u32, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8 })
+                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: bk, param_idx: p_idx_u32, binding_idx: 0u32, elem_type: pt, set_idx: 0u32, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8 })
                     } else {
                         diag.error(inout diags, "E_SEMA_KERNEL_PARAM", p_span, "'@compute' function accepts at most one invocation ID parameter")
                     }
@@ -3477,7 +3498,7 @@ pub fn resolve_all_decls(
                         has_push = true
                         push_pidx = p_idx_u32
                         push_ty = pt
-                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_PUSH_CONSTANT, param_idx: p_idx_u32, binding_idx: 0u32, elem_type: pt, set_idx: 0u32, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8 })
+                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_PUSH_CONSTANT, param_idx: p_idx_u32, binding_idx: 0u32, elem_type: pt, set_idx: 0u32, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8 })
                     } else {
                         diag.error(inout diags, "E_SEMA_KERNEL_SIGNATURE", p_span, "'@compute' function accepts at most one push constant struct parameter")
                     }
@@ -3509,7 +3530,7 @@ fn contains_shader_only_handle_rec(in tpool: types.TypePool, ty: u32, inout visi
     if vec_contains_u32(visited, ty) { return false }
     Vec.push(inout visited, ty)
     let k = types.kind_of(tpool, ty)
-    if (k == types.TK_SAMPLER2D) or (k == types.TK_SAMPLER2D_ARRAY) or (k == types.TK_UNIFORM) {
+    if (k == types.TK_SAMPLER2D) or (k == types.TK_SAMPLER2D_ARRAY) or (k == types.TK_STORAGE_IMAGE2D) or (k == types.TK_UNIFORM) {
         return true
     }
     let p = usize.from(types.payload_of(tpool, ty))
@@ -3608,12 +3629,17 @@ pub fn contains_shader_only_handle(in tpool: types.TypePool, ty: u32) -> bool ne
 struct ParsedShaderSlotAttrs {
     has_location: bool,
     location: u32,
+    has_index: bool,
+    blend_index: u32,
     has_builtin: bool,
     builtin_kind: u8,
     interp_flags: u8,
     has_binding: bool,
     set_idx: u32,
     binding_idx: u32,
+    has_format: bool,
+    image_format: u8,
+    image_access_flags: u8,
 }
 
 fn parse_shader_slot_attrs(
@@ -3631,14 +3657,21 @@ fn parse_shader_slot_attrs(
     var out = ParsedShaderSlotAttrs.{
         has_location: false,
         location: 0u32,
+        has_index: false,
+        blend_index: 0u32,
         has_builtin: false,
         builtin_kind: sema_model.SHADER_BUILTIN_NONE,
         interp_flags: 0u8,
         has_binding: false,
         set_idx: 0u32,
         binding_idx: 0u32,
+        has_format: false,
+        image_format: sema_model.IMG_FMT_RGBA8,
+        image_access_flags: 0u8,
     }
     var interp_span = source.Span.{ file_id: 0u32, off: 0u32, len: 0u32 }
+    var index_span = source.Span.{ file_id: 0u32, off: 0u32, len: 0u32 }
+    var access_span = source.Span.{ file_id: 0u32, off: 0u32, len: 0u32 }
     for ai in 0u32..attr_count {
         let attr = sema_model.list_item(pool, attr_start, ai)
         if (attr == ast.INVALID_NODE) or (pool.kinds[usize.from(attr)] != ast.NODE_ATTR) { continue }
@@ -3750,6 +3783,74 @@ fn parse_shader_slot_attrs(
                 } else {
                     diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(local_invocation_index)' is only valid on '@compute' inputs")
                 }
+            } else if bname == "base_vertex" {
+                if (stage == sema_model.SHADER_STAGE_VERTEX) and (!is_output) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_BASE_VERTEX
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(base_vertex)' is only valid on '@vertex' inputs")
+                }
+            } else if bname == "base_instance" {
+                if (stage == sema_model.SHADER_STAGE_VERTEX) and (!is_output) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_BASE_INSTANCE
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(base_instance)' is only valid on '@vertex' inputs")
+                }
+            } else if bname == "draw_index" {
+                if (stage == sema_model.SHADER_STAGE_VERTEX) and (!is_output) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_DRAW_INDEX
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(draw_index)' is only valid on '@vertex' inputs")
+                }
+            } else if bname == "point_size" {
+                if (stage == sema_model.SHADER_STAGE_VERTEX) and is_output {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_POINT_SIZE
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(point_size)' is only valid on '@vertex' outputs")
+                }
+            } else if bname == "layer" {
+                if ((stage == sema_model.SHADER_STAGE_VERTEX) and is_output) or
+                    ((stage == sema_model.SHADER_STAGE_FRAGMENT) and (!is_output)) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_LAYER
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(layer)' is only valid on '@vertex' outputs or '@fragment' inputs")
+                }
+            } else if bname == "viewport_index" {
+                if ((stage == sema_model.SHADER_STAGE_VERTEX) and is_output) or
+                    ((stage == sema_model.SHADER_STAGE_FRAGMENT) and (!is_output)) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_VIEWPORT_INDEX
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(viewport_index)' is only valid on '@vertex' outputs or '@fragment' inputs")
+                }
+            } else if bname == "point_coord" {
+                if (stage == sema_model.SHADER_STAGE_FRAGMENT) and (!is_output) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_POINT_COORD
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(point_coord)' is only valid on '@fragment' inputs")
+                }
+            } else if bname == "sample_id" {
+                if (stage == sema_model.SHADER_STAGE_FRAGMENT) and (!is_output) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_SAMPLE_ID
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(sample_id)' is only valid on '@fragment' inputs")
+                }
+            } else if bname == "sample_position" {
+                if (stage == sema_model.SHADER_STAGE_FRAGMENT) and (!is_output) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_SAMPLE_POSITION
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(sample_position)' is only valid on '@fragment' inputs")
+                }
+            } else if bname == "sample_mask" {
+                if stage == sema_model.SHADER_STAGE_FRAGMENT {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_SAMPLE_MASK
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(sample_mask)' is only valid on '@fragment' inputs or outputs")
+                }
+            } else if bname == "helper_invocation" {
+                if (stage == sema_model.SHADER_STAGE_FRAGMENT) and (!is_output) {
+                    out.builtin_kind = sema_model.SHADER_BUILTIN_HELPER_INVOCATION
+                } else {
+                    diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, attr), "'@builtin(helper_invocation)' is only valid on '@fragment' inputs")
+                }
             } else {
                 diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "unknown '@builtin' name")
             }
@@ -3841,8 +3942,130 @@ fn parse_shader_slot_attrs(
                 out.set_idx = set_v
                 out.binding_idx = bind_v
             }
+        } else if aname == "index" {
+            if out.has_index {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "duplicate '@index' attribute")
+                continue
+            }
+            if aac != 1u32 {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@index' requires 1 integer value (0 or 1)")
+                continue
+            }
+            let arg = sema_model.list_item(pool, aas, 0u32)
+            if pool.names[usize.from(arg)] != intern.INVALID_SYM {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@index' value must be 0 or 1")
+                continue
+            }
+            match eval_const_u64(inout ck, pool, prog, pool.a[usize.from(arg)], inout strings, inout diags) {
+                .Some(v) => {
+                    if v <= 1u64 {
+                        out.has_index = true
+                        out.blend_index = u32.trunc(v)
+                        index_span = ast.span_of(pool, attr)
+                    } else {
+                        diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@index' value must be 0 or 1")
+                    }
+                }
+                .None => {
+                    diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@index' value must be 0 or 1")
+                }
+            }
+        } else if aname == "format" {
+            if is_output {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@format' is only valid on 'StorageImage2D' parameters")
+                continue
+            }
+            if out.has_format {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "duplicate '@format' attribute")
+                continue
+            }
+            if aac != 1u32 {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@format' requires 1 image format name")
+                continue
+            }
+            let arg = sema_model.list_item(pool, aas, 0u32)
+            let val_node = pool.a[usize.from(arg)]
+            if (pool.names[usize.from(arg)] != intern.INVALID_SYM) or (val_node == ast.INVALID_NODE) or
+                ((pool.kinds[usize.from(val_node)] != ast.NODE_IDENT_EXPR) and (pool.kinds[usize.from(val_node)] != ast.NODE_DOT_VARIANT_EXPR)) {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@format' expects an image format identifier such as 'rgba8'")
+                continue
+            }
+            let fname = intern.get(strings, pool.names[usize.from(val_node)])
+            var fmt_ok = true
+            if fname == "rgba8" {
+                out.image_format = sema_model.IMG_FMT_RGBA8
+            } else if fname == "rgba8_snorm" {
+                out.image_format = sema_model.IMG_FMT_RGBA8_SNORM
+            } else if fname == "rgba16f" {
+                out.image_format = sema_model.IMG_FMT_RGBA16F
+            } else if fname == "rgba32f" {
+                out.image_format = sema_model.IMG_FMT_RGBA32F
+            } else if fname == "r32f" {
+                out.image_format = sema_model.IMG_FMT_R32F
+            } else if fname == "rg32f" {
+                out.image_format = sema_model.IMG_FMT_RG32F
+            } else if fname == "r32u" {
+                out.image_format = sema_model.IMG_FMT_R32U
+            } else if fname == "rgba8u" {
+                out.image_format = sema_model.IMG_FMT_RGBA8U
+            } else if fname == "rgba16u" {
+                out.image_format = sema_model.IMG_FMT_RGBA16U
+            } else if fname == "rgba32u" {
+                out.image_format = sema_model.IMG_FMT_RGBA32U
+            } else if fname == "r32i" {
+                out.image_format = sema_model.IMG_FMT_R32I
+            } else if fname == "rgba8i" {
+                out.image_format = sema_model.IMG_FMT_RGBA8I
+            } else if fname == "rgba16i" {
+                out.image_format = sema_model.IMG_FMT_RGBA16I
+            } else if fname == "rgba32i" {
+                out.image_format = sema_model.IMG_FMT_RGBA32I
+            } else {
+                fmt_ok = false
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "unknown '@format' image format")
+            }
+            if fmt_ok {
+                out.has_format = true
+            }
+        } else if aname == "readonly" {
+            if is_output {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@readonly' is only valid on 'StorageImage2D' parameters")
+                continue
+            }
+            if aac != 0u32 {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@readonly' takes no arguments")
+            }
+            if (out.image_access_flags & sema_model.IMG_ACCESS_READONLY) != 0u8 {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "duplicate '@readonly' attribute")
+            }
+            out.image_access_flags = out.image_access_flags | sema_model.IMG_ACCESS_READONLY
+            access_span = ast.span_of(pool, attr)
+        } else if aname == "writeonly" {
+            if is_output {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@writeonly' is only valid on 'StorageImage2D' parameters")
+                continue
+            }
+            if aac != 0u32 {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@writeonly' takes no arguments")
+            }
+            if (out.image_access_flags & sema_model.IMG_ACCESS_WRITEONLY) != 0u8 {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "duplicate '@writeonly' attribute")
+            }
+            out.image_access_flags = out.image_access_flags | sema_model.IMG_ACCESS_WRITEONLY
+            access_span = ast.span_of(pool, attr)
         } else {
             diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "unsupported shader attribute")
+        }
+    }
+    if ((out.image_access_flags & sema_model.IMG_ACCESS_READONLY) != 0u8) and
+        ((out.image_access_flags & sema_model.IMG_ACCESS_WRITEONLY) != 0u8) {
+        diag.error(inout diags, "E_SEMA_SHADER_ATTR", access_span, "'@readonly' and '@writeonly' cannot be combined")
+    }
+    if out.has_index {
+        if (stage != sema_model.SHADER_STAGE_FRAGMENT) or (!is_output) {
+            diag.error(inout diags, "E_SEMA_SHADER_ATTR", index_span, "'@index' is only valid on '@fragment' outputs")
+        } else if (!out.has_location) or (out.location != 0u32) {
+            diag.error(inout diags, "E_SEMA_SHADER_ATTR", index_span, "'@index' requires '@location(0)'")
         }
     }
     if out.interp_flags != 0u8 {
@@ -3904,6 +4127,33 @@ fn validate_shader_builtin_type(in tpool: types.TypePool, bi: u8, ty: u32, sp: s
         if cur != types.TY_U32 {
             diag.error(inout diags, "E_SEMA_SHADER_TYPE", sp, "'@builtin(local_invocation_index)' requires type 'u32'")
         }
+    } else if (bi == sema_model.SHADER_BUILTIN_BASE_VERTEX) or (bi == sema_model.SHADER_BUILTIN_BASE_INSTANCE) or
+        (bi == sema_model.SHADER_BUILTIN_DRAW_INDEX) or (bi == sema_model.SHADER_BUILTIN_LAYER) or
+        (bi == sema_model.SHADER_BUILTIN_VIEWPORT_INDEX) or (bi == sema_model.SHADER_BUILTIN_SAMPLE_ID) {
+        if cur != types.TY_I32 {
+            diag.error(inout diags, "E_SEMA_SHADER_TYPE", sp, "integer graphics '@builtin(...)' requires type 'i32'")
+        }
+    } else if bi == sema_model.SHADER_BUILTIN_POINT_SIZE {
+        if cur != types.TY_F32 {
+            diag.error(inout diags, "E_SEMA_SHADER_TYPE", sp, "'@builtin(point_size)' requires type 'f32'")
+        }
+    } else if (bi == sema_model.SHADER_BUILTIN_POINT_COORD) or (bi == sema_model.SHADER_BUILTIN_SAMPLE_POSITION) {
+        var ok = false
+        if types.kind_of(tpool, cur) == types.TK_SIMD_VEC {
+            let sv = tpool.simd_vecs[usize.from(types.payload_of(tpool, cur))]
+            ok = (sv.elem == types.TY_F32) and (sv.lanes == 2u32)
+        }
+        if !ok {
+            diag.error(inout diags, "E_SEMA_SHADER_TYPE", sp, "'@builtin(point_coord)' / '@builtin(sample_position)' requires type 'f32x2'")
+        }
+    } else if bi == sema_model.SHADER_BUILTIN_SAMPLE_MASK {
+        if cur != types.TY_U32 {
+            diag.error(inout diags, "E_SEMA_SHADER_TYPE", sp, "'@builtin(sample_mask)' requires type 'u32'")
+        }
+    } else if bi == sema_model.SHADER_BUILTIN_HELPER_INVOCATION {
+        if cur != types.TY_BOOL {
+            diag.error(inout diags, "E_SEMA_SHADER_TYPE", sp, "'@builtin(helper_invocation)' requires type 'bool'")
+        }
     }
 }
 
@@ -3945,12 +4195,62 @@ fn validate_graphics_shader_fn(
     }
     var is_fast_gpu = true
     var seen_fp = false
+    var early_frag_tests = false
+    var seen_early_frag_tests = false
+    var depth_mode = sema_model.FRAG_DEPTH_NONE
+    var seen_depth_mode = false
+    var depth_attr_span = ast.span_of(pool, decl)
     let ls = pool.a[usize.from(decl)]
     let lc = pool.b[usize.from(decl)]
     for ai in 0u32..lc {
         let anode = sema_model.list_item(pool, ls, ai)
         if (anode == ast.INVALID_NODE) or (pool.kinds[usize.from(anode)] != ast.NODE_ATTR) { continue }
-        if !intern.equals_str(strings, pool.names[usize.from(anode)], stage_attr) { continue }
+        let aname = intern.get(strings, pool.names[usize.from(anode)])
+        if (stage == sema_model.SHADER_STAGE_FRAGMENT) and (aname == "early_fragment_tests") {
+            if seen_early_frag_tests {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, anode), "duplicate '@early_fragment_tests' attribute")
+                continue
+            }
+            seen_early_frag_tests = true
+            if pool.b[usize.from(anode)] != 0u32 {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, anode), "'@early_fragment_tests' takes no arguments")
+            }
+            early_frag_tests = true
+            continue
+        }
+        if (stage == sema_model.SHADER_STAGE_FRAGMENT) and (aname == "depth") {
+            if seen_depth_mode {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, anode), "duplicate '@depth' attribute")
+                continue
+            }
+            seen_depth_mode = true
+            depth_attr_span = ast.span_of(pool, anode)
+            let das = pool.a[usize.from(anode)]
+            let dac = pool.b[usize.from(anode)]
+            if dac != 1u32 {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, anode), "'@depth' requires 1 mode: 'greater', 'less' or 'unchanged'")
+                continue
+            }
+            let arg = sema_model.list_item(pool, das, 0u32)
+            let val_node = if arg != ast.INVALID_NODE { pool.a[usize.from(arg)] } else { ast.INVALID_NODE }
+            if (arg == ast.INVALID_NODE) or (pool.names[usize.from(arg)] != intern.INVALID_SYM) or (val_node == ast.INVALID_NODE) or
+                ((pool.kinds[usize.from(val_node)] != ast.NODE_IDENT_EXPR) and (pool.kinds[usize.from(val_node)] != ast.NODE_DOT_VARIANT_EXPR)) {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, anode), "'@depth' expects 'greater', 'less' or 'unchanged'")
+                continue
+            }
+            let dstr = intern.get(strings, pool.names[usize.from(val_node)])
+            if dstr == "greater" {
+                depth_mode = sema_model.FRAG_DEPTH_GREATER
+            } else if dstr == "less" {
+                depth_mode = sema_model.FRAG_DEPTH_LESS
+            } else if dstr == "unchanged" {
+                depth_mode = sema_model.FRAG_DEPTH_UNCHANGED
+            } else {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, anode), "unknown '@depth' mode, expected 'greater', 'less' or 'unchanged'")
+            }
+            continue
+        }
+        if aname != stage_attr { continue }
         let aas = pool.a[usize.from(anode)]
         let aac = pool.b[usize.from(anode)]
         for aj in 0u32..aac {
@@ -4012,6 +4312,9 @@ fn validate_graphics_shader_fn(
         }
         if pt == types.TY_ERROR { continue }
         let pk = types.kind_of(ck.out[0usize].types, pt)
+        if (pk != types.TK_STORAGE_IMAGE2D) and (attrs.has_format or (attrs.image_access_flags != 0u8)) {
+            diag.error(inout diags, "E_SEMA_SHADER_ATTR", p_span, "'@format', '@readonly' and '@writeonly' are only valid on 'StorageImage2D' parameters")
+        }
         if attrs.has_location {
             if vec_contains_u32(seen_in_locs, attrs.location) {
                 diag.error(inout diags, "E_SEMA_SHADER_ATTR", p_span, "duplicate input '@location' in shader")
@@ -4033,6 +4336,8 @@ fn validate_graphics_shader_fn(
                 location: attrs.location,
                 builtin_kind: sema_model.SHADER_BUILTIN_NONE,
                 interp_flags: attrs.interp_flags,
+                image_format: sema_model.IMG_FMT_RGBA8,
+                image_access_flags: 0u8,
             })
         } else if attrs.has_builtin {
             if attrs.builtin_kind != sema_model.SHADER_BUILTIN_NONE {
@@ -4052,6 +4357,8 @@ fn validate_graphics_shader_fn(
                     location: 0u32,
                     builtin_kind: attrs.builtin_kind,
                     interp_flags: 0u8,
+                    image_format: sema_model.IMG_FMT_RGBA8,
+                    image_access_flags: 0u8,
                 })
             }
         } else if attrs.has_binding {
@@ -4075,6 +4382,8 @@ fn validate_graphics_shader_fn(
                     location: 0u32,
                     builtin_kind: sema_model.SHADER_BUILTIN_NONE,
                     interp_flags: 0u8,
+                    image_format: sema_model.IMG_FMT_RGBA8,
+                    image_access_flags: 0u8,
                 })
             } else if pk == types.TK_SAMPLER2D {
                 Vec.push(inout binds, sema_model.KernelParamBinding.{
@@ -4086,6 +4395,8 @@ fn validate_graphics_shader_fn(
                     location: 0u32,
                     builtin_kind: sema_model.SHADER_BUILTIN_NONE,
                     interp_flags: 0u8,
+                    image_format: sema_model.IMG_FMT_RGBA8,
+                    image_access_flags: 0u8,
                 })
             } else if pk == types.TK_SAMPLER2D_ARRAY {
                 Vec.push(inout binds, sema_model.KernelParamBinding.{
@@ -4097,6 +4408,21 @@ fn validate_graphics_shader_fn(
                     location: 0u32,
                     builtin_kind: sema_model.SHADER_BUILTIN_NONE,
                     interp_flags: 0u8,
+                    image_format: sema_model.IMG_FMT_RGBA8,
+                    image_access_flags: 0u8,
+                })
+            } else if pk == types.TK_STORAGE_IMAGE2D {
+                Vec.push(inout binds, sema_model.KernelParamBinding.{
+                    kind: sema_model.KPARAM_STORAGE_IMAGE2D,
+                    param_idx: p_idx_u32,
+                    binding_idx: attrs.binding_idx,
+                    elem_type: pt,
+                    set_idx: attrs.set_idx,
+                    location: 0u32,
+                    builtin_kind: sema_model.SHADER_BUILTIN_NONE,
+                    interp_flags: 0u8,
+                    image_format: attrs.image_format,
+                    image_access_flags: attrs.image_access_flags,
                 })
             } else if pk == types.TK_VIEW_SLICE {
                 let vs = ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, pt))]
@@ -4113,9 +4439,11 @@ fn validate_graphics_shader_fn(
                     location: 0u32,
                     builtin_kind: sema_model.SHADER_BUILTIN_NONE,
                     interp_flags: 0u8,
+                    image_format: sema_model.IMG_FMT_RGBA8,
+                    image_access_flags: 0u8,
                 })
             } else {
-                diag.error(inout diags, "E_SEMA_SHADER_TYPE", p_span, "'@binding' requires 'Uniform[T]', 'Sampler2D', 'Sampler2DArray' or 'view [T]'")
+                diag.error(inout diags, "E_SEMA_SHADER_TYPE", p_span, "'@binding' requires 'Uniform[T]', 'Sampler2D', 'Sampler2DArray', 'StorageImage2D' or 'view [T]'")
             }
         } else if pk == types.TK_STRUCT {
             if has_push {
@@ -4142,6 +4470,8 @@ fn validate_graphics_shader_fn(
                     location: 0u32,
                     builtin_kind: sema_model.SHADER_BUILTIN_NONE,
                     interp_flags: 0u8,
+                    image_format: sema_model.IMG_FMT_RGBA8,
+                    image_access_flags: 0u8,
                 })
             }
         } else {
@@ -4151,6 +4481,7 @@ fn validate_graphics_shader_fn(
 
     var outputs = Vec.[sema_model.ShaderOutputField].new()
     var ret_is_struct = false
+    var has_frag_depth_out = false
     if (rty != types.TY_UNIT) and (rty != types.TY_ERROR) {
         if types.kind_of(ck.out[0usize].types, rty) == types.TK_STRUCT {
             ret_is_struct = true
@@ -4163,7 +4494,9 @@ fn validate_graphics_shader_fn(
             } else if s_decl != ast.INVALID_NODE {
                 let ss = pool.a[usize.from(s_decl)]
                 let sc = pool.b[usize.from(s_decl)]
-                var seen_out_locs = Vec.[u32].new()
+                var seen_out_loc_plain = Vec.[u32].new()
+                var seen_out_loc_any_idx = Vec.[u32].new()
+                var seen_out_loc_idx = Vec.[u64].new()
                 var seen_out_builtins = Vec.[u32].new()
                 var fidx: usize = 0usize
                 var has_vert_pos_out = false
@@ -4176,10 +4509,28 @@ fn validate_graphics_shader_fn(
                     if fattrs.has_location == fattrs.has_builtin {
                         diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, fnode), "shader output field requires exactly one of '@location(N)' or '@builtin(...)'")
                     } else if fattrs.has_location {
-                        if vec_contains_u32(seen_out_locs, fattrs.location) {
-                            diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, fnode), "duplicate output '@location' in shader")
+                        if fattrs.has_index {
+                            if vec_contains_u32(seen_out_loc_plain, fattrs.location) {
+                                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, fnode), "cannot mix indexed and non-indexed '@location' outputs on the same location")
+                            }
+                            let li_key = (u64.from(fattrs.location) << 32u64) | u64.from(fattrs.blend_index)
+                            if vec_contains_u64(seen_out_loc_idx, li_key) {
+                                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, fnode), "duplicate output '@location' and '@index' in shader")
+                            } else {
+                                Vec.push(inout seen_out_loc_idx, li_key)
+                            }
+                            if !vec_contains_u32(seen_out_loc_any_idx, fattrs.location) {
+                                Vec.push(inout seen_out_loc_any_idx, fattrs.location)
+                            }
                         } else {
-                            Vec.push(inout seen_out_locs, fattrs.location)
+                            if vec_contains_u32(seen_out_loc_any_idx, fattrs.location) {
+                                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, fnode), "cannot mix indexed and non-indexed '@location' outputs on the same location")
+                            }
+                            if vec_contains_u32(seen_out_loc_plain, fattrs.location) {
+                                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, fnode), "duplicate output '@location' in shader")
+                            } else {
+                                Vec.push(inout seen_out_loc_plain, fattrs.location)
+                            }
                         }
                         if !types.is_shader_stage_io_type(ck.out[0usize].types, fty) {
                             diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, fnode), "invalid shader output field type")
@@ -4194,6 +4545,8 @@ fn validate_graphics_shader_fn(
                             builtin_kind: sema_model.SHADER_BUILTIN_NONE,
                             location: fattrs.location,
                             interp_flags: fattrs.interp_flags,
+                            has_index: fattrs.has_index,
+                            blend_index: fattrs.blend_index,
                         })
                     } else if fattrs.builtin_kind != sema_model.SHADER_BUILTIN_NONE {
                         let bku = u32.from(fattrs.builtin_kind)
@@ -4206,6 +4559,9 @@ fn validate_graphics_shader_fn(
                         if fattrs.builtin_kind == sema_model.SHADER_BUILTIN_POSITION {
                             has_vert_pos_out = true
                         }
+                        if fattrs.builtin_kind == sema_model.SHADER_BUILTIN_FRAG_DEPTH {
+                            has_frag_depth_out = true
+                        }
                         Vec.push(inout outputs, sema_model.ShaderOutputField.{
                             field_idx: u32.trunc(fidx),
                             ty: fty,
@@ -4213,6 +4569,8 @@ fn validate_graphics_shader_fn(
                             builtin_kind: fattrs.builtin_kind,
                             location: 0u32,
                             interp_flags: 0u8,
+                            has_index: false,
+                            blend_index: 0u32,
                         })
                     }
                     fidx = fidx + 1usize
@@ -4232,6 +4590,8 @@ fn validate_graphics_shader_fn(
                 builtin_kind: sema_model.SHADER_BUILTIN_NONE,
                 location: 0u32,
                 interp_flags: 0u8,
+                has_index: false,
+                blend_index: 0u32,
             })
         } else {
             diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, decl), "unsupported graphics shader return type")
@@ -4239,11 +4599,16 @@ fn validate_graphics_shader_fn(
     } else if stage == sema_model.SHADER_STAGE_VERTEX {
         diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, decl), "'@vertex' function must output a '@builtin(position)' field")
     }
+    if (stage == sema_model.SHADER_STAGE_FRAGMENT) and (depth_mode != sema_model.FRAG_DEPTH_NONE) and (!has_frag_depth_out) {
+        diag.error(inout diags, "E_SEMA_SHADER_ATTR", depth_attr_span, "'@depth(...)' requires a '@builtin(frag_depth)' output field")
+    }
 
     ck.out[0usize].kernels[ki_idx].wg_x = 1u32
     ck.out[0usize].kernels[ki_idx].wg_y = 1u32
     ck.out[0usize].kernels[ki_idx].wg_z = 1u32
     ck.out[0usize].kernels[ki_idx].is_fast_gpu = is_fast_gpu
+    ck.out[0usize].kernels[ki_idx].early_fragment_tests = early_frag_tests
+    ck.out[0usize].kernels[ki_idx].depth_mode = depth_mode
     ck.out[0usize].kernels[ki_idx].has_push_constant = has_push
     ck.out[0usize].kernels[ki_idx].push_param_idx = push_pidx
     ck.out[0usize].kernels[ki_idx].push_type = push_ty

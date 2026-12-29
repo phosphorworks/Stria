@@ -1191,6 +1191,12 @@ constexpr std::array<BuiltinMember, 4> kSampler2DArrayMethods = {{
     {"size", 3, "fn size(tex: Sampler2DArray, lod: i32) -> i32x3"},
 }};
 
+constexpr std::array<BuiltinMember, 3> kStorageImage2DMethods = {{
+    {"image_load", 3, "fn image_load(img: StorageImage2D, coord: i32x2) -> f32x4 | u32x4 | i32x4"},
+    {"image_store", 3, "fn image_store(img: StorageImage2D, coord: i32x2, value: f32x4 | u32x4 | i32x4)"},
+    {"image_size", 3, "fn image_size(img: StorageImage2D) -> u32x2"},
+}};
+
 constexpr std::array<BuiltinMember, 1> kUniformMethods = {{
     {"get", 3, "fn get(ubo: Uniform[T]) -> T"},
 }};
@@ -1438,6 +1444,9 @@ std::span<const BuiltinMember> builtinNamespaceMembers(std::string_view name)
     }
     if (name == "Sampler2DArray") {
         return kSampler2DArrayMethods;
+    }
+    if (name == "StorageImage2D") {
+        return kStorageImage2DMethods;
     }
     if (name == "Uniform") {
         return kUniformMethods;
@@ -5942,15 +5951,66 @@ private:
 
             // 4. Built-in types, built-in functions, and canonical lexer keywords.
             static constexpr const char* kTypes[] = {
-                "bool",       "i8",        "i16",    "i32",    "i64",        "u8",        "u16",
-                "u32",        "u64",       "f32",    "f64",    "isize",      "usize",     "str",
-                "Str",        "CStr",      "Option", "Vec",    "Slice",      "String",    "TempVec",
-                "TempStr",    "BumpArena", "Table",  "Id",     "Atomic",     "WeakLock",  "CPtr",
-                "CFn",        "Scope",     "Task",   "Thread", "JoinHandle", "ArcBox",    "WeakBox",
-                "ErrorTrace", "Sys",       "fmt",    "io",     "Shader",     "Sampler2D", "Sampler2DArray",
-                "Uniform",    "gpu",       "f32x3",  "i32x2",  "u32x2",      "target",    "TargetOs",
-                "TargetArch", "f32x2",     "f32x4",  "f64x2",  "i32x4",      "u32x4",     "u8x16",
-                "i8x16",      "i16x8",     "u16x8",
+                "bool",
+                "i8",
+                "i16",
+                "i32",
+                "i64",
+                "u8",
+                "u16",
+                "u32",
+                "u64",
+                "f32",
+                "f64",
+                "isize",
+                "usize",
+                "str",
+                "Str",
+                "CStr",
+                "Option",
+                "Vec",
+                "Slice",
+                "String",
+                "TempVec",
+                "TempStr",
+                "BumpArena",
+                "Table",
+                "Id",
+                "Atomic",
+                "WeakLock",
+                "CPtr",
+                "CFn",
+                "Scope",
+                "Task",
+                "Thread",
+                "JoinHandle",
+                "ArcBox",
+                "WeakBox",
+                "ErrorTrace",
+                "Sys",
+                "fmt",
+                "io",
+                "Shader",
+                "Sampler2D",
+                "Sampler2DArray",
+                "StorageImage2D",
+                "Uniform",
+                "gpu",
+                "f32x3",
+                "i32x2",
+                "u32x2",
+                "target",
+                "TargetOs",
+                "TargetArch",
+                "f32x2",
+                "f32x4",
+                "f64x2",
+                "i32x4",
+                "u32x4",
+                "u8x16",
+                "i8x16",
+                "i16x8",
+                "u16x8",
             };
             for (const char* t : kTypes) {
                 addItem(t, 25 /* TypeParameter */, "type");

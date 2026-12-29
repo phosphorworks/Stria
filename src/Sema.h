@@ -297,6 +297,9 @@ enum class TargetKind : uint16_t {
     SamplerSampleLod,
     SamplerSize,
     SamplerTexelFetch,
+    StorageImageLoad,
+    StorageImageStore,
+    StorageImageSize,
     UniformGet,
     SimdSwizzle,
     CFnNull,
@@ -553,7 +556,45 @@ enum class ShaderBuiltIn : uint8_t {
     WorkgroupId,
     NumWorkgroups,
     LocalInvocationIndex,
+    BaseVertex,
+    BaseInstance,
+    DrawIndex,
+    PointSize,
+    Layer,
+    ViewportIndex,
+    PointCoord,
+    SampleId,
+    SamplePosition,
+    SampleMask,
+    HelperInvocation,
 };
+
+enum class FragmentDepthMode : uint8_t {
+    None = 0,
+    Greater,
+    Less,
+    Unchanged,
+};
+
+enum class StorageImageFormat : uint8_t {
+    Rgba8 = 0,
+    Rgba8Snorm,
+    Rgba16f,
+    Rgba32f,
+    R32f,
+    Rg32f,
+    R32u,
+    Rgba8u,
+    Rgba16u,
+    Rgba32u,
+    R32i,
+    Rgba8i,
+    Rgba16i,
+    Rgba32i,
+};
+
+inline constexpr uint8_t kStorageImageReadOnly = 1U << 0U;
+inline constexpr uint8_t kStorageImageWriteOnly = 1U << 1U;
 
 inline constexpr uint8_t kShaderInterpFlat = 1U << 0U;
 inline constexpr uint8_t kShaderInterpNoPerspective = 1U << 1U;
@@ -568,6 +609,8 @@ struct ShaderOutputField
     ShaderBuiltIn builtIn = ShaderBuiltIn::None;
     uint32_t location = 0;
     uint8_t interpFlags = 0;
+    bool hasIndex = false;
+    uint32_t blendIndex = 0;
 };
 
 struct KernelParamBinding
@@ -583,6 +626,7 @@ struct KernelParamBinding
         UniformBuffer,
         Sampler2D,
         Sampler2DArray,
+        StorageImage2D,
     };
     Kind kind = Kind::StorageRead;
     uint32_t paramIdx = 0;
@@ -592,6 +636,8 @@ struct KernelParamBinding
     uint32_t location = 0;
     ShaderBuiltIn builtIn = ShaderBuiltIn::None;
     uint8_t interpFlags = 0;
+    StorageImageFormat imageFormat = StorageImageFormat::Rgba8;
+    uint8_t imageAccessFlags = 0;
 };
 
 struct KernelInfo
@@ -602,6 +648,8 @@ struct KernelInfo
     uint32_t wgY = 1;
     uint32_t wgZ = 1;
     KernelFpMode fpMode = KernelFpMode::Exact;
+    bool earlyFragmentTests = false;
+    FragmentDepthMode depthMode = FragmentDepthMode::None;
     bool hasGlobalId = false;
     bool globalIdIsVec3 = false;
     uint32_t globalIdParamIdx = 0;

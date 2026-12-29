@@ -55,6 +55,7 @@ inline constexpr TypeId kI128Type = 35;
 inline constexpr TypeId kU128Type = 36;
 inline constexpr TypeId kSampler2DType = 37;
 inline constexpr TypeId kSampler2DArrayType = 38;
+inline constexpr TypeId kStorageImage2DType = 39;
 
 enum class TypeKind : uint8_t {
     Error = 0,
@@ -120,6 +121,7 @@ enum class TypeKind : uint8_t {
     U128,
     Sampler2D,
     Sampler2DArray,
+    StorageImage2D,
     Uniform,
     CFn,
 };
