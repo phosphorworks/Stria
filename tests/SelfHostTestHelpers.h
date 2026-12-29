@@ -56,17 +56,25 @@ inline bool copyDirExcludingCache(const std::filesystem::path& src, const std::f
     return true;
 }
 
-inline void addActiveSanitizerFlags([[maybe_unused]] std::vector<std::string>& args)
-{
+inline constexpr bool kSanitizersActive =
 #if defined(__SANITIZE_ADDRESS__)
-    args.emplace_back("-fsanitize=address,undefined");
-    args.emplace_back("-fno-sanitize-recover=all");
+    true;
 #elif defined(__has_feature)
 #if __has_feature(address_sanitizer)
-    args.emplace_back("-fsanitize=address,undefined");
-    args.emplace_back("-fno-sanitize-recover=all");
+    true;
+#else
+    false;
 #endif
+#else
+    false;
 #endif
+
+inline void addActiveSanitizerFlags([[maybe_unused]] std::vector<std::string>& args)
+{
+    if constexpr (kSanitizersActive) {
+        args.emplace_back("-fsanitize=address,undefined");
+        args.emplace_back("-fno-sanitize-recover=all");
+    }
 }
 
 inline uint64_t extractJsonUint(std::string_view json, std::string_view key)
@@ -101,8 +109,17 @@ inline bool buildStandaloneProgram(const std::filesystem::path& cPath, const std
                                    const std::filesystem::path& outBin, std::string& errOut)
 {
     std::vector<std::string> args = {
-        cc,    "-std=c11",     "-Wall", "-Wextra",       "-Wpedantic", "-Werror",
-        "-O2", cPath.string(), "-o",    outBin.string(), "-lm",
+        cc,
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+        "-Werror",
+        kSanitizersActive ? "-O1" : "-O2",
+        cPath.string(),
+        "-o",
+        outBin.string(),
+        "-lm",
     };
     addActiveSanitizerFlags(args);
     const StriaTest::ProcResult res = StriaTest::runCommand(args);

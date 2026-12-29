@@ -2026,37 +2026,35 @@ version = "0.1.0"
     compileAndRunStrictC11(cPath, guard.path(), "net protocols ok\n", "stdnetprotoe2e_cc");
 }
 
-TEST(StdNetProtocolsTest, SelfHostGen2TypechecksAllModulesAndCombinedProgram)
+TEST(StdNetProtocolsTest, SelfHostNativeTypechecksAllModulesAndCombinedProgram)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto compilers = StriaTest::detectCCompilers();
-    ASSERT_FALSE(compilers.empty());
 
-    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
     for (const char* mod : kAllModules) {
         SCOPED_TRACE(mod);
         const auto modPath = selfHost->stdDir / mod;
-        const ProcResult res = runCommand({selfHost->gen2.string(), "check", "--json", modPath.string()});
+        const ProcResult res = runCommand({selfHost->native.string(), "check", "--json", modPath.string()});
         EXPECT_EQ(res.exitCode, 0) << mod << " stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
         EXPECT_TRUE(res.stderrText.empty()) << mod << " stderr:\n" << res.stderrText;
         EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << mod << ":\n" << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << mod << ":\n" << res.stdoutText;
     }
 
-    const auto dir = StriaTest::makeUniqueTempDir("stria_std_net_proto_gen2");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_std_net_proto_native");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
     ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
 [package]
-name = "stdnetprotogen2"
+name = "stdnetprotonative"
 version = "0.1.0"
 )"));
     ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", kCombinedMainSrc));
 
-    const ProcResult progRes = runCommand({selfHost->gen2.string(), "check", "--json", guard.path().string()});
+    const ProcResult progRes = runCommand({selfHost->native.string(), "check", "--json", guard.path().string()});
     EXPECT_EQ(progRes.exitCode, 0) << progRes.stdoutText << "\n" << progRes.stderrText;
     EXPECT_TRUE(progRes.stderrText.empty()) << progRes.stderrText;
     EXPECT_NE(progRes.stdoutText.find("\"ok\":true"), std::string::npos) << progRes.stdoutText;

@@ -532,9 +532,9 @@ TEST(NativeTortureTest, NativeVsC11TortureSelfHostFixedPointAndEmitCParity)
     ASSERT_TRUE(StriaSelfHost::copyDirExcludingCache(srcRoot / "compiler", projDir, copyErr)) << copyErr;
     ASSERT_TRUE(StriaSelfHost::copyDirExcludingCache(srcRoot / "std", stdDir, copyErr)) << copyErr;
 
-    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const std::filesystem::path& gen2Bin = selfHost->gen2;
+    const std::filesystem::path& selfHostBin = selfHost->native;
 
     // 1. Verify C++ and self-hosted SPIR-V CSE/DCE output match word-for-word.
     {
@@ -558,7 +558,7 @@ TEST(NativeTortureTest, NativeVsC11TortureSelfHostFixedPointAndEmitCParity)
         const auto emittedCPath = guard.path() / "cse_kernel.c";
         ASSERT_TRUE(StriaTest::writeTextFile(kernelPath, kCseKernelSrc));
         const ProcResult emitRes =
-            runCommand({gen2Bin.string(), "emit-c", kernelPath.string(), "-o", emittedCPath.string()});
+            runCommand({selfHostBin.string(), "emit-c", kernelPath.string(), "-o", emittedCPath.string()});
         ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
 
         std::string emittedCSrc;
@@ -574,7 +574,7 @@ TEST(NativeTortureTest, NativeVsC11TortureSelfHostFixedPointAndEmitCParity)
     const auto native2 = guard.path() / "stria_native2";
     const auto native3 = guard.path() / "stria_native3";
 
-    const ProcResult b1 = runCommand({gen2Bin.string(), "build-native", projDir.string(), "-o", native1.string()});
+    const ProcResult b1 = runCommand({selfHostBin.string(), "build-native", projDir.string(), "-o", native1.string()});
     ASSERT_EQ(b1.exitCode, 0) << b1.stderrText;
     {
         const ScopedEnvValue emptyPath("PATH", "");
@@ -689,7 +689,7 @@ fn main() -> i32 {
 
     ASSERT_EQ(runCommand({STRIA_BIN_PATH, "emit-c", tryAtomicPath.string(), "-o", tryAtomicCppC.string()}).exitCode, 0);
     const ProcResult shEmit =
-        runCommand({gen2Bin.string(), "emit-c", tryAtomicPath.string(), "-o", tryAtomicShC.string()});
+        runCommand({selfHostBin.string(), "emit-c", tryAtomicPath.string(), "-o", tryAtomicShC.string()});
     ASSERT_EQ(shEmit.exitCode, 0) << shEmit.stderrText;
 
     std::string tryAtomicShCSrc;

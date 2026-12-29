@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -493,6 +494,25 @@ bool ensureStdSymlink(const std::filesystem::path& cacheDir, const std::filesyst
     return true;
 }
 
+bool ensureStdSymlinkLocked(const std::filesystem::path& cacheDir, const std::filesystem::path& sourceStdDir,
+                            std::string& errOut)
+{
+    const auto stdLink = cacheDir / "std";
+    std::error_code ec;
+    const auto st = std::filesystem::symlink_status(stdLink, ec);
+    if (!ec && std::filesystem::is_symlink(st)) {
+        const auto target = std::filesystem::read_symlink(stdLink, ec);
+        if (!ec && target == sourceStdDir) {
+            return true;
+        }
+    }
+    FileLockGuard stdLock;
+    if (!stdLock.lock(cacheDir / ".std.lock", errOut)) {
+        return false;
+    }
+    return ensureStdSymlink(cacheDir, sourceStdDir, errOut);
+}
+
 bool compileCachedSelfHostC(const std::filesystem::path& cPath, const std::string& cc,
                             const std::filesystem::path& outBin, std::string& errOut)
 {
@@ -513,7 +533,7 @@ bool compileCachedSelfHostC(const std::filesystem::path& cPath, const std::strin
     return true;
 }
 
-bool canReuseBuiltSelfHost(const std::filesystem::path& sourceRoot)
+std::optional<std::filesystem::path> reusableBuiltSelfHostPath(const std::filesystem::path& sourceRoot)
 {
 #if defined(STRIA_SELFHOST_BIN_PATH) && defined(STRIA_SELFHOST_STAMP_PATH) && defined(STRIA_CMAKE_COMMAND)             \
     && defined(STRIA_BOOTSTRAP_BIN_PATH)
@@ -521,22 +541,22 @@ bool canReuseBuiltSelfHost(const std::filesystem::path& sourceRoot)
     const std::filesystem::path stampPath(STRIA_SELFHOST_STAMP_PATH);
     std::error_code ec;
     if (!isExecutableFile(selfHostBin) || !std::filesystem::is_regular_file(stampPath, ec) || ec) {
-        return false;
+        return std::nullopt;
     }
     if (!isStaticElf64X8664(selfHostBin)) {
-        return false;
+        return std::nullopt;
     }
 
     std::string recordedStamp;
     if (!StriaSelfHost::readFileBytes(stampPath, recordedStamp) || recordedStamp.empty()) {
-        return false;
+        return std::nullopt;
     }
 
     std::string err;
     std::vector<std::pair<std::string, std::filesystem::path>> compilerSources;
     if (!collectSortedStriaFiles(sourceRoot / "compiler" / "src", sourceRoot, compilerSources, err)
         || compilerSources.empty()) {
-        return false;
+        return std::nullopt;
     }
     std::sort(compilerSources.begin(), compilerSources.end(), [](const auto& a, const auto& b) {
         return a.second.generic_string() < b.second.generic_string();
@@ -544,7 +564,7 @@ bool canReuseBuiltSelfHost(const std::filesystem::path& sourceRoot)
 
     std::vector<std::pair<std::string, std::filesystem::path>> stdSources;
     if (!collectSortedStriaFiles(sourceRoot / "std", sourceRoot, stdSources, err) || stdSources.empty()) {
-        return false;
+        return std::nullopt;
     }
     std::sort(stdSources.begin(), stdSources.end(), [](const auto& a, const auto& b) {
         return a.second.generic_string() < b.second.generic_string();
@@ -568,10 +588,13 @@ bool canReuseBuiltSelfHost(const std::filesystem::path& sourceRoot)
     args.emplace_back(selfHostBin.generic_string());
 
     const StriaTest::ProcResult sumRes = StriaTest::runCommand(args);
-    return sumRes.exitCode == 0 && sumRes.stderrText.empty() && sumRes.stdoutText == recordedStamp;
+    if (sumRes.exitCode == 0 && sumRes.stderrText.empty() && sumRes.stdoutText == recordedStamp) {
+        return selfHostBin;
+    }
+    return std::nullopt;
 #else
     (void)sourceRoot;
-    return false;
+    return std::nullopt;
 #endif
 }
 
@@ -610,12 +633,7 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
     }
 
     std::string err;
-    FileLockGuard lockGuard;
-    if (!lockGuard.lock(cacheDir / ".build.lock", err)) {
-        return std::unexpected(err);
-    }
-
-    if (!ensureStdSymlink(cacheDir, sourceStdDir, err)) {
+    if (!ensureStdSymlinkLocked(cacheDir, sourceStdDir, err)) {
         return std::unexpected(err);
     }
 
@@ -623,6 +641,62 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
     const std::filesystem::path gen1Path = cacheDir / "stria_gen1";
     const std::filesystem::path gen2Path = cacheDir / "stria_gen2";
     const std::filesystem::path nativePath = cacheDir / "stria_native";
+
+    // Use .native.lock for native reuse so callers never block on a slow gen1/gen2 C11 build.
+    if (needNative) {
+        FileLockGuard nativeLock;
+        if (!nativeLock.lock(cacheDir / ".native.lock", err)) {
+            return std::unexpected(err);
+        }
+        if (isExecutableFile(nativePath)) {
+            const bool haveGen2 = isExecutableFile(gen1Path) && isExecutableFile(gen2Path);
+            return StriaTest::SelfHostBinaries{
+                .cacheDir = cacheDir,
+                .stdDir = stdLink,
+                .gen1 = haveGen2 ? gen1Path : std::filesystem::path{},
+                .gen2 = haveGen2 ? gen2Path : std::filesystem::path{},
+                .native = nativePath,
+            };
+        }
+        if (const auto builtSelfHost = reusableBuiltSelfHostPath(sourceRoot); builtSelfHost.has_value()) {
+            const std::filesystem::path nativeTmp = cacheDir / ("stria_native.tmp." + makeUniqueTempTag());
+            std::filesystem::remove(nativeTmp, ec);
+            ec.clear();
+            TempFileGuard nativeTmpGuard(nativeTmp);
+            std::filesystem::copy_file(*builtSelfHost, nativeTmpGuard.path(),
+                                       std::filesystem::copy_options::overwrite_existing, ec);
+            if (!ec) {
+                std::filesystem::permissions(
+                    nativeTmpGuard.path(),
+                    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write
+                        | std::filesystem::perms::owner_exec | std::filesystem::perms::group_read
+                        | std::filesystem::perms::group_exec | std::filesystem::perms::others_read
+                        | std::filesystem::perms::others_exec,
+                    std::filesystem::perm_options::replace, ec);
+            }
+            if (!ec && isExecutableFile(nativeTmpGuard.path())) {
+                std::filesystem::rename(nativeTmpGuard.path(), nativePath, ec);
+                if (!ec && isExecutableFile(nativePath)) {
+                    nativeTmpGuard.release();
+                    const bool haveGen2 = isExecutableFile(gen1Path) && isExecutableFile(gen2Path);
+                    return StriaTest::SelfHostBinaries{
+                        .cacheDir = cacheDir,
+                        .stdDir = stdLink,
+                        .gen1 = haveGen2 ? gen1Path : std::filesystem::path{},
+                        .gen2 = haveGen2 ? gen2Path : std::filesystem::path{},
+                        .native = nativePath,
+                    };
+                }
+            }
+        }
+        // Release .native.lock before taking .build.lock to keep a strict lock order (.build.lock -> .native.lock).
+        nativeLock.unlock();
+    }
+
+    FileLockGuard lockGuard;
+    if (!lockGuard.lock(cacheDir / ".build.lock", err)) {
+        return std::unexpected(err);
+    }
 
     const bool haveGen2 = isExecutableFile(gen1Path) && isExecutableFile(gen2Path);
     const bool haveNative = isExecutableFile(nativePath);
@@ -643,36 +717,6 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
             .gen2 = gen2Path,
             .native = haveNative ? nativePath : std::filesystem::path{},
         };
-    }
-
-    if (needNative && !haveNative && canReuseBuiltSelfHost(sourceRoot)) {
-        const std::filesystem::path nativeTmp = cacheDir / ("stria_native.tmp." + makeUniqueTempTag());
-        std::filesystem::remove(nativeTmp, ec);
-        ec.clear();
-        TempFileGuard nativeTmpGuard(nativeTmp);
-        std::filesystem::copy_file(std::filesystem::path(STRIA_SELFHOST_BIN_PATH), nativeTmpGuard.path(),
-                                   std::filesystem::copy_options::overwrite_existing, ec);
-        if (!ec) {
-            std::filesystem::permissions(nativeTmpGuard.path(),
-                                         std::filesystem::perms::owner_read | std::filesystem::perms::owner_write
-                                             | std::filesystem::perms::owner_exec | std::filesystem::perms::group_read
-                                             | std::filesystem::perms::group_exec | std::filesystem::perms::others_read
-                                             | std::filesystem::perms::others_exec,
-                                         std::filesystem::perm_options::replace, ec);
-        }
-        if (!ec && isExecutableFile(nativeTmpGuard.path())) {
-            std::filesystem::rename(nativeTmpGuard.path(), nativePath, ec);
-            if (!ec && isExecutableFile(nativePath)) {
-                nativeTmpGuard.release();
-                return StriaTest::SelfHostBinaries{
-                    .cacheDir = cacheDir,
-                    .stdDir = stdLink,
-                    .gen1 = haveGen2 ? gen1Path : std::filesystem::path{},
-                    .gen2 = haveGen2 ? gen2Path : std::filesystem::path{},
-                    .native = nativePath,
-                };
-            }
-        }
     }
 
     const std::string tempTag = makeUniqueTempTag();
@@ -745,38 +789,53 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
         gen2TmpGuard.release();
     }
 
-    if (needNative && !haveNative) {
-        const std::filesystem::path native1Path = workDir / "stria_native1";
-        const std::filesystem::path nativeTmp = cacheDir / ("stria_native.tmp." + makeUniqueTempTag());
-        std::filesystem::remove(nativeTmp, ec);
-        TempFileGuard nativeTmpGuard(nativeTmp);
-        {
-            const StriaTest::ScopedSetEnv emptyPath("PATH", "");
-            const StriaTest::ProcResult r1 = StriaTest::runCommand(
-                {gen2Path.string(), "build-native", projDir.string(), "-o", native1Path.string()});
-            if (r1.exitCode != 0 || !r1.stderrText.empty()) {
-                return std::unexpected("stria_native1 build-native failed (exit " + std::to_string(r1.exitCode) + "):\n"
-                                       + r1.stderrText);
+    if (needNative) {
+        FileLockGuard nativeLock;
+        if (!nativeLock.lock(cacheDir / ".native.lock", err)) {
+            return std::unexpected(err);
+        }
+        if (!isExecutableFile(nativePath)) {
+            const std::filesystem::path native1Path = workDir / "stria_native1";
+            const std::filesystem::path nativeTmp = cacheDir / ("stria_native.tmp." + makeUniqueTempTag());
+            std::filesystem::remove(nativeTmp, ec);
+            TempFileGuard nativeTmpGuard(nativeTmp);
+            {
+                const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+                const StriaTest::ProcResult r1 = StriaTest::runCommand(
+                    {gen2Path.string(), "build-native", projDir.string(), "-o", native1Path.string()});
+                if (r1.exitCode != 0 || !r1.stderrText.empty()) {
+                    return std::unexpected("stria_native1 build-native failed (exit " + std::to_string(r1.exitCode)
+                                           + "):\n" + r1.stderrText);
+                }
+
+                const StriaTest::ProcResult r2 = StriaTest::runCommand(
+                    {native1Path.string(), "build-native", projDir.string(), "-o", nativeTmpGuard.path().string()});
+                if (r2.exitCode != 0 || !r2.stderrText.empty()) {
+                    return std::unexpected("stria_native2 build-native failed (exit " + std::to_string(r2.exitCode)
+                                           + "):\n" + r2.stderrText);
+                }
+            }
+            if (!isExecutableFile(nativeTmpGuard.path())) {
+                return std::unexpected("stria_native build did not produce an executable file: "
+                                       + nativeTmpGuard.path().string());
+            }
+            std::string native1Bytes;
+            std::string native2Bytes;
+            if (!StriaSelfHost::readFileBytes(native1Path, native1Bytes)
+                || !StriaSelfHost::readFileBytes(nativeTmpGuard.path(), native2Bytes)) {
+                return std::unexpected("failed reading stria_native1 or stria_native2 for fixed-point check");
+            }
+            if (native1Bytes != native2Bytes) {
+                return std::unexpected("stria_native1 and stria_native2 differ on C11-to-native fixed point");
             }
 
-            const StriaTest::ProcResult r2 = StriaTest::runCommand(
-                {native1Path.string(), "build-native", projDir.string(), "-o", nativeTmpGuard.path().string()});
-            if (r2.exitCode != 0 || !r2.stderrText.empty()) {
-                return std::unexpected("stria_native2 build-native failed (exit " + std::to_string(r2.exitCode) + "):\n"
-                                       + r2.stderrText);
+            ec.clear();
+            std::filesystem::rename(nativeTmpGuard.path(), nativePath, ec);
+            if (ec) {
+                return std::unexpected("cannot publish stria_native: " + ec.message());
             }
+            nativeTmpGuard.release();
         }
-        if (!isExecutableFile(nativeTmpGuard.path())) {
-            return std::unexpected("stria_native build did not produce an executable file: "
-                                   + nativeTmpGuard.path().string());
-        }
-
-        ec.clear();
-        std::filesystem::rename(nativeTmpGuard.path(), nativePath, ec);
-        if (ec) {
-            return std::unexpected("cannot publish stria_native: " + ec.message());
-        }
-        nativeTmpGuard.release();
     }
 
     const bool finalHasNative = isExecutableFile(nativePath);

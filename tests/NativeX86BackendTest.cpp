@@ -338,16 +338,16 @@ TEST(NativeX86BackendTest, StandaloneNativeElf64ProgramsTrapsSyscallsAndDetermin
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
-    const auto selfHost = StriaTest::ensureSelfHostGen2();
+    const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const std::filesystem::path& gen2Bin = selfHost->gen2;
+    const std::filesystem::path& selfHostBin = selfHost->native;
 
     // 1. Verify self-hosted compiler enforces all Sys quarantine and Sema checks.
     const auto selfCheckDir = guard.path() / "self_sys_checks";
     std::error_code ec;
     std::filesystem::create_directories(selfCheckDir, ec);
     ASSERT_FALSE(ec);
-    verifySysSemaChecks(gen2Bin.string(), selfCheckDir);
+    verifySysSemaChecks(selfHostBin.string(), selfCheckDir);
 
     // 2. Compile and execute examples/hello.stria natively with PATH cleared, and check determinism.
     const auto helloSrc = std::filesystem::path(STRIA_SOURCE_DIR) / "examples" / "hello.stria";
@@ -356,12 +356,12 @@ TEST(NativeX86BackendTest, StandaloneNativeElf64ProgramsTrapsSyscallsAndDetermin
     {
         const ScopedEnvValue emptyPath("PATH", "");
         const ProcResult b1 =
-            runCommand({gen2Bin.string(), "build-native", helloSrc.string(), "-o", helloExe1.string()});
+            runCommand({selfHostBin.string(), "build-native", helloSrc.string(), "-o", helloExe1.string()});
         ASSERT_EQ(b1.exitCode, 0) << "hello build-native stderr:\n" << b1.stderrText;
         EXPECT_TRUE(b1.stderrText.empty()) << b1.stderrText;
 
         const ProcResult b2 =
-            runCommand({gen2Bin.string(), "build-native", helloSrc.string(), "-o", helloExe2.string()});
+            runCommand({selfHostBin.string(), "build-native", helloSrc.string(), "-o", helloExe2.string()});
         ASSERT_EQ(b2.exitCode, 0) << "hello second build-native stderr:\n" << b2.stderrText;
     }
 
@@ -382,21 +382,21 @@ TEST(NativeX86BackendTest, StandaloneNativeElf64ProgramsTrapsSyscallsAndDetermin
     EXPECT_EQ(helloCustom.stdoutText, "Stria\n35\n");
 
     // 3. Verify build-native CLI rejects invalid arguments cleanly.
-    const ProcResult cliNoOut = runCommand({gen2Bin.string(), "build-native", helloSrc.string()});
+    const ProcResult cliNoOut = runCommand({selfHostBin.string(), "build-native", helloSrc.string()});
     EXPECT_NE(cliNoOut.exitCode, 0);
     EXPECT_FALSE(cliNoOut.stderrText.empty());
 
-    const ProcResult cliNoTarget = runCommand({gen2Bin.string(), "build-native", "-o", helloExe1.string()});
+    const ProcResult cliNoTarget = runCommand({selfHostBin.string(), "build-native", "-o", helloExe1.string()});
     EXPECT_NE(cliNoTarget.exitCode, 0);
     EXPECT_FALSE(cliNoTarget.stderrText.empty());
 
-    const ProcResult cliExtraArg =
-        runCommand({gen2Bin.string(), "build-native", helloSrc.string(), helloSrc.string(), "-o", helloExe1.string()});
+    const ProcResult cliExtraArg = runCommand(
+        {selfHostBin.string(), "build-native", helloSrc.string(), helloSrc.string(), "-o", helloExe1.string()});
     EXPECT_NE(cliExtraArg.exitCode, 0);
     EXPECT_FALSE(cliExtraArg.stderrText.empty());
 
     const ProcResult cliUnknownFlag =
-        runCommand({gen2Bin.string(), "build-native", "--bogus", helloSrc.string(), "-o", helloExe1.string()});
+        runCommand({selfHostBin.string(), "build-native", "--bogus", helloSrc.string(), "-o", helloExe1.string()});
     EXPECT_NE(cliUnknownFlag.exitCode, 0);
     EXPECT_FALSE(cliUnknownFlag.stderrText.empty());
 
@@ -438,7 +438,7 @@ TEST(NativeX86BackendTest, StandaloneNativeElf64ProgramsTrapsSyscallsAndDetermin
         ProcResult bu;
         {
             const ScopedEnvValue emptyPath("PATH", "");
-            bu = runCommand({gen2Bin.string(), "build-native", up.string(), "-o", ue.string()});
+            bu = runCommand({selfHostBin.string(), "build-native", up.string(), "-o", ue.string()});
         }
         EXPECT_NE(bu.exitCode, 0) << uc.name << " expected E_EMIT_NATIVE failure";
         EXPECT_NE(bu.stderrText.find("E_EMIT_NATIVE"), std::string::npos) << uc.name << " stderr:\n" << bu.stderrText;
@@ -749,7 +749,8 @@ fn main(args: view [Str]) -> i32 needs Alloc {
     const auto fullExe = guard.path() / "full_native";
     {
         const ScopedEnvValue emptyPath("PATH", "");
-        const ProcResult bf = runCommand({gen2Bin.string(), "build-native", fullPath.string(), "-o", fullExe.string()});
+        const ProcResult bf =
+            runCommand({selfHostBin.string(), "build-native", fullPath.string(), "-o", fullExe.string()});
         ASSERT_EQ(bf.exitCode, 0) << "full_native build-native stderr:\n" << bf.stderrText;
         EXPECT_TRUE(bf.stderrText.empty()) << bf.stderrText;
     }
@@ -799,7 +800,7 @@ fn main(args: view [Str]) -> i32 needs Alloc {
     {
         const ScopedEnvValue emptyPath("PATH", "");
         const ProcResult bl =
-            runCommand({gen2Bin.string(), "build-native", linuxPath.string(), "-o", linuxExe.string()});
+            runCommand({selfHostBin.string(), "build-native", linuxPath.string(), "-o", linuxExe.string()});
         ASSERT_EQ(bl.exitCode, 0) << "linux_direct build-native stderr:\n" << bl.stderrText;
         EXPECT_TRUE(bl.stderrText.empty()) << bl.stderrText;
     }
@@ -853,7 +854,7 @@ fn main(args: view [Str]) -> i32 needs Alloc {
         ProcResult bt;
         {
             const ScopedEnvValue emptyPath("PATH", "");
-            bt = runCommand({gen2Bin.string(), "build-native", tp.string(), "-o", te.string()});
+            bt = runCommand({selfHostBin.string(), "build-native", tp.string(), "-o", te.string()});
         }
         EXPECT_EQ(bt.exitCode, 0) << tc.name << " stderr:\n" << bt.stderrText;
         if (bt.exitCode != 0) {
@@ -879,9 +880,9 @@ TEST(NativeX86BackendTest, NativeSelfHostingFixedPointAndExamples)
     ASSERT_TRUE(copyDirExcludingCache(srcRoot / "compiler", projDir, copyErr)) << copyErr;
     ASSERT_TRUE(copyDirExcludingCache(srcRoot / "std", stdDir, copyErr)) << copyErr;
 
-    const auto selfHost = StriaTest::ensureSelfHostGen2();
+    const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const std::filesystem::path& gen2Bin = selfHost->gen2;
+    const std::filesystem::path& selfHostBin = selfHost->native;
 
     const auto native1 = guard.path() / "stria_native1";
     const auto native2 = guard.path() / "stria_native2";
@@ -889,7 +890,8 @@ TEST(NativeX86BackendTest, NativeSelfHostingFixedPointAndExamples)
     {
         const ScopedEnvValue emptyPath("PATH", "");
 
-        const ProcResult r1 = runCommand({gen2Bin.string(), "build-native", projDir.string(), "-o", native1.string()});
+        const ProcResult r1 =
+            runCommand({selfHostBin.string(), "build-native", projDir.string(), "-o", native1.string()});
         ASSERT_EQ(r1.exitCode, 0) << "stria_native1 build-native stderr:\n" << r1.stderrText;
         EXPECT_TRUE(r1.stderrText.empty()) << r1.stderrText;
 
@@ -902,12 +904,16 @@ TEST(NativeX86BackendTest, NativeSelfHostingFixedPointAndExamples)
         EXPECT_TRUE(r3.stderrText.empty()) << r3.stderrText;
     }
 
+    std::string bytes0;
     std::string bytes1;
     std::string bytes2;
     std::string bytes3;
+    ASSERT_NO_FATAL_FAILURE(verifyStaticX86_64Elf64(selfHostBin, bytes0));
     ASSERT_NO_FATAL_FAILURE(verifyStaticX86_64Elf64(native1, bytes1));
     ASSERT_NO_FATAL_FAILURE(verifyStaticX86_64Elf64(native2, bytes2));
     ASSERT_NO_FATAL_FAILURE(verifyStaticX86_64Elf64(native3, bytes3));
+    EXPECT_EQ(bytes0.size(), bytes1.size());
+    EXPECT_EQ(bytes0, bytes1) << "C11-built stria_native and stria_native1 differ";
     EXPECT_EQ(bytes1.size(), bytes2.size());
     EXPECT_EQ(bytes1, bytes2) << "stria_native1 and stria_native2 differ";
     EXPECT_EQ(bytes2.size(), bytes3.size());

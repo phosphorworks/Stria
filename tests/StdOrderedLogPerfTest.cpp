@@ -231,23 +231,20 @@ fn main() -> i32 needs Alloc {
     EXPECT_EQ(runRes.stderrText, "[WARN] boot: stderr ok\n");
 }
 
-TEST(StdOrderedLogPerfTest, SelfHostGen2ChecksOrderedLogAndPerf)
+TEST(StdOrderedLogPerfTest, SelfHostNativeChecksOrderedLogAndPerf)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto dir = StriaTest::makeUniqueTempDir("stria_std_ordered_log_perf_gen2");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
-    const auto compilers = StriaTest::detectCCompilers();
-    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
-
-    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
     for (const char* mod : kStdSubmodules) {
         SCOPED_TRACE(mod);
         const ProcResult checkRes =
-            runCommand({selfHost->gen2.string(), "check", "--json", (selfHost->stdDir / mod).string()});
+            runCommand({selfHost->native.string(), "check", "--json", (selfHost->stdDir / mod).string()});
         EXPECT_EQ(checkRes.exitCode, 0) << "stdout:\n" << checkRes.stdoutText << "\nstderr:\n" << checkRes.stderrText;
         if (checkRes.exitCode != 0) {
             continue;
@@ -259,7 +256,7 @@ TEST(StdOrderedLogPerfTest, SelfHostGen2ChecksOrderedLogAndPerf)
 
     const auto mainPath = guard.path() / "combined.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(mainPath, kCombinedUserProgram));
-    const ProcResult combCheck = runCommand({selfHost->gen2.string(), "check", "--json", mainPath.string()});
+    const ProcResult combCheck = runCommand({selfHost->native.string(), "check", "--json", mainPath.string()});
     EXPECT_EQ(combCheck.exitCode, 0) << "stdout:\n" << combCheck.stdoutText << "\nstderr:\n" << combCheck.stderrText;
     EXPECT_TRUE(combCheck.stderrText.empty()) << combCheck.stderrText;
     EXPECT_NE(combCheck.stdoutText.find("\"ok\":true"), std::string::npos) << combCheck.stdoutText;

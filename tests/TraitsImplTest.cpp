@@ -1791,10 +1791,10 @@ fn main() -> i32 needs Alloc {
 }
 )stria";
 
-TEST(TraitsImplTest, SelfHostGen2PositiveAndNegativeParity)
+TEST(TraitsImplTest, SelfHostC11PositiveAndNegativeParity)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto bins = StriaTest::ensureSelfHostGen2();
+    const auto bins = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(bins.has_value()) << bins.error();
 
     const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", bins->stdDir.string());
@@ -1820,7 +1820,8 @@ TEST(TraitsImplTest, SelfHostGen2PositiveAndNegativeParity)
         const auto cPath = guard.path() / (std::string(pc.name) + "_gen2.c");
         ASSERT_TRUE(StriaTest::writeTextFile(srcPath, pc.src));
 
-        const ProcResult emitRes = runCommand({bins->gen2.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
+        const ProcResult emitRes =
+            runCommand({bins->native.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
         EXPECT_EQ(emitRes.exitCode, 0) << "stdout:\n" << emitRes.stdoutText << "\nstderr:\n" << emitRes.stderrText;
         if (emitRes.exitCode != 0) {
             continue;
@@ -1832,12 +1833,13 @@ TEST(TraitsImplTest, SelfHostGen2PositiveAndNegativeParity)
     const auto crossDir = guard.path() / "cross_mod";
     ASSERT_TRUE(writeCrossModuleProject(crossDir));
     const auto crossC = guard.path() / "cross_gen2.c";
-    const ProcResult crossEmit = runCommand({bins->gen2.string(), "emit-c", crossDir.string(), "-o", crossC.string()});
+    const ProcResult crossEmit =
+        runCommand({bins->native.string(), "emit-c", crossDir.string(), "-o", crossC.string()});
     ASSERT_EQ(crossEmit.exitCode, 0) << "stdout:\n" << crossEmit.stdoutText << "\nstderr:\n" << crossEmit.stderrText;
     EXPECT_TRUE(crossEmit.stderrText.empty()) << crossEmit.stderrText;
     compileAndRunStrictC11(crossC, guard.path(), "cross-mod-ok\n", "gen2_cross");
 
-    runNegativeSuite(bins->gen2.string(), guard.path() / "neg");
+    runNegativeSuite(bins->native.string(), guard.path() / "neg");
 }
 
 TEST(TraitsImplTest, SelfHostNativeBackendParity)

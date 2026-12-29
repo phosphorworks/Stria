@@ -224,7 +224,8 @@ bool isValidJson(std::string_view text)
     return validator.parseAll();
 }
 
-TEST(SelfHostSemaTest, SelfChecksCompilerPackageAndRepoExamplesWithStrictC11AndAsan)
+// Strict GCC, Clang, and ASan gen1/gen2 C11 builds are verified in SelfHostBootstrapTest.
+TEST(SelfHostSemaTest, SelfChecksCompilerPackageAndRepoExamples)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
 
@@ -236,36 +237,28 @@ TEST(SelfHostSemaTest, SelfChecksCompilerPackageAndRepoExamplesWithStrictC11AndA
         root / "examples" / "containers_arena.stria",
     };
 
-    const auto compilers = StriaTest::detectCCompilers();
-    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& binPath = selfHost->native;
 
-    for (const std::string& cc : compilers) {
-        const auto selfHost = StriaTest::ensureSelfHostGen2(cc);
-        if (!selfHost.has_value()) {
-            ADD_FAILURE() << cc << ":\n" << selfHost.error();
+    for (size_t ti = 0; ti < targets.size(); ++ti) {
+        const ProcResult checkRes = runCommand({binPath.string(), "check", targets[ti].string(), "--json"});
+        EXPECT_EQ(checkRes.exitCode, 0) << "target=" << targets[ti] << "\nstdout:\n"
+                                        << checkRes.stdoutText << "\nstderr:\n"
+                                        << checkRes.stderrText;
+        EXPECT_TRUE(checkRes.stderrText.empty()) << "stderr:\n" << checkRes.stderrText;
+        if (!isValidJson(checkRes.stdoutText)) {
+            ADD_FAILURE() << "invalid JSON for " << targets[ti] << ":\n" << checkRes.stdoutText;
             continue;
         }
-        const std::filesystem::path& binPath = selfHost->gen2;
-
-        for (size_t ti = 0; ti < targets.size(); ++ti) {
-            const ProcResult checkRes = runCommand({binPath.string(), "check", targets[ti].string(), "--json"});
-            EXPECT_EQ(checkRes.exitCode, 0) << cc << " target=" << targets[ti] << "\nstdout:\n"
-                                            << checkRes.stdoutText << "\nstderr:\n"
-                                            << checkRes.stderrText;
-            EXPECT_TRUE(checkRes.stderrText.empty()) << cc << " stderr:\n" << checkRes.stderrText;
-            if (!isValidJson(checkRes.stdoutText)) {
-                ADD_FAILURE() << cc << " invalid JSON for " << targets[ti] << ":\n" << checkRes.stdoutText;
-                continue;
-            }
-            EXPECT_NE(checkRes.stdoutText.find("\"ok\":true"), std::string::npos) << checkRes.stdoutText;
-            EXPECT_NE(checkRes.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << checkRes.stdoutText;
-            EXPECT_GT(extractJsonUint(checkRes.stdoutText, "modules"), 0ULL) << checkRes.stdoutText;
-            EXPECT_GT(extractJsonUint(checkRes.stdoutText, "types"), 0ULL) << checkRes.stdoutText;
-            EXPECT_GT(extractJsonUint(checkRes.stdoutText, "fns"), 0ULL) << checkRes.stdoutText;
-            if (ti == 0) {
-                EXPECT_GE(extractJsonUint(checkRes.stdoutText, "modules"), 12ULL) << checkRes.stdoutText;
-                EXPECT_GT(extractJsonUint(checkRes.stdoutText, "fns"), 100ULL) << checkRes.stdoutText;
-            }
+        EXPECT_NE(checkRes.stdoutText.find("\"ok\":true"), std::string::npos) << checkRes.stdoutText;
+        EXPECT_NE(checkRes.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << checkRes.stdoutText;
+        EXPECT_GT(extractJsonUint(checkRes.stdoutText, "modules"), 0ULL) << checkRes.stdoutText;
+        EXPECT_GT(extractJsonUint(checkRes.stdoutText, "types"), 0ULL) << checkRes.stdoutText;
+        EXPECT_GT(extractJsonUint(checkRes.stdoutText, "fns"), 0ULL) << checkRes.stdoutText;
+        if (ti == 0) {
+            EXPECT_GE(extractJsonUint(checkRes.stdoutText, "modules"), 12ULL) << checkRes.stdoutText;
+            EXPECT_GT(extractJsonUint(checkRes.stdoutText, "fns"), 100ULL) << checkRes.stdoutText;
         }
     }
 }
@@ -277,11 +270,9 @@ TEST(SelfHostSemaTest, RejectsSemanticOwnershipCapabilityAndQuarantineErrors)
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
-    const auto compilers = StriaTest::detectCCompilers();
-    ASSERT_FALSE(compilers.empty());
-    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const std::filesystem::path& binPath = selfHost->gen2;
+    const std::filesystem::path& binPath = selfHost->native;
 
     struct NegCase
     {
@@ -448,11 +439,9 @@ TEST(SelfHostSemaTest, PreservesPerFunctionLocalStateAndTypePropCacheAcrossFunct
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
-    const auto compilers = StriaTest::detectCCompilers();
-    ASSERT_FALSE(compilers.empty());
-    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const std::filesystem::path& binPath = selfHost->gen2;
+    const std::filesystem::path& binPath = selfHost->native;
 
     struct NegCase
     {

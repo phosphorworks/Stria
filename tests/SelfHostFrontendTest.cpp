@@ -251,7 +251,8 @@ bool isValidJson(std::string_view text)
     return checker.parseAll();
 }
 
-TEST(SelfHostFrontendTest, StrictGccAndClangBuildAndParseAllRepoStriaFiles)
+// Strict GCC, Clang, and ASan gen1/gen2 C11 builds are verified in SelfHostBootstrapTest.
+TEST(SelfHostFrontendTest, SelfHostNativeParsesAllRepoStriaFiles)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
 
@@ -268,55 +269,45 @@ TEST(SelfHostFrontendTest, StrictGccAndClangBuildAndParseAllRepoStriaFiles)
     allFiles.insert(allFiles.end(), exampleFiles.begin(), exampleFiles.end());
     allFiles.insert(allFiles.end(), stdFiles.begin(), stdFiles.end());
 
-    const auto compilers = StriaTest::detectCCompilers();
-    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& binPath = selfHost->native;
 
-    for (const std::string& cc : compilers) {
-        const auto selfHost = StriaTest::ensureSelfHostGen2(cc);
-        if (!selfHost.has_value()) {
-            ADD_FAILURE() << cc << ":\n" << selfHost.error();
-            continue;
-        }
-        const std::filesystem::path& binPath = selfHost->gen2;
+    std::vector<std::string> checkArgs = {binPath.string(), "check-syntax", "--json"};
+    for (const auto& f : allFiles) {
+        checkArgs.push_back(f.string());
+    }
+    const ProcResult checkRes = runCommand(checkArgs);
+    EXPECT_EQ(checkRes.exitCode, 0) << "stdout:\n" << checkRes.stdoutText << "\nstderr:\n" << checkRes.stderrText;
+    EXPECT_TRUE(checkRes.stderrText.empty()) << "stderr:\n" << checkRes.stderrText;
+    if (isValidJson(checkRes.stdoutText)) {
+        EXPECT_NE(checkRes.stdoutText.find("\"ok\":true"), std::string::npos) << checkRes.stdoutText;
+        EXPECT_NE(checkRes.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << checkRes.stdoutText;
+        EXPECT_EQ(extractJsonUint(checkRes.stdoutText, "files"), allFiles.size()) << checkRes.stdoutText;
+        EXPECT_GT(extractJsonUint(checkRes.stdoutText, "tokens"), 1000ULL) << checkRes.stdoutText;
+        EXPECT_GT(extractJsonUint(checkRes.stdoutText, "nodes"), 1000ULL) << checkRes.stdoutText;
+        EXPECT_GT(extractJsonUint(checkRes.stdoutText, "decls"), 50ULL) << checkRes.stdoutText;
+    } else {
+        ADD_FAILURE() << "invalid JSON:\n" << checkRes.stdoutText;
+    }
 
-        std::vector<std::string> checkArgs = {binPath.string(), "check-syntax", "--json"};
-        for (const auto& f : allFiles) {
-            checkArgs.push_back(f.string());
-        }
-        const ProcResult checkRes = runCommand(checkArgs);
-        EXPECT_EQ(checkRes.exitCode, 0) << cc << " stdout:\n"
-                                        << checkRes.stdoutText << "\nstderr:\n"
-                                        << checkRes.stderrText;
-        EXPECT_TRUE(checkRes.stderrText.empty()) << cc << " stderr:\n" << checkRes.stderrText;
-        if (isValidJson(checkRes.stdoutText)) {
-            EXPECT_NE(checkRes.stdoutText.find("\"ok\":true"), std::string::npos) << checkRes.stdoutText;
-            EXPECT_NE(checkRes.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << checkRes.stdoutText;
-            EXPECT_EQ(extractJsonUint(checkRes.stdoutText, "files"), allFiles.size()) << checkRes.stdoutText;
-            EXPECT_GT(extractJsonUint(checkRes.stdoutText, "tokens"), 1000ULL) << checkRes.stdoutText;
-            EXPECT_GT(extractJsonUint(checkRes.stdoutText, "nodes"), 1000ULL) << checkRes.stdoutText;
-            EXPECT_GT(extractJsonUint(checkRes.stdoutText, "decls"), 50ULL) << checkRes.stdoutText;
-        } else {
-            ADD_FAILURE() << cc << " invalid JSON:\n" << checkRes.stdoutText;
-        }
+    const auto parserFile = root / "compiler" / "src" / "parser.stria";
+    const ProcResult lexRes = runCommand({binPath.string(), "lex", parserFile.string(), "--json"});
+    EXPECT_EQ(lexRes.exitCode, 0) << "stderr:\n" << lexRes.stderrText;
+    if (isValidJson(lexRes.stdoutText)) {
+        EXPECT_NE(lexRes.stdoutText.find("\"ok\":true"), std::string::npos) << lexRes.stdoutText;
+        EXPECT_GT(extractJsonUint(lexRes.stdoutText, "tokens"), 1000ULL) << lexRes.stdoutText;
+    } else {
+        ADD_FAILURE() << "invalid lex JSON:\n" << lexRes.stdoutText;
+    }
 
-        const auto parserFile = root / "compiler" / "src" / "parser.stria";
-        const ProcResult lexRes = runCommand({binPath.string(), "lex", parserFile.string(), "--json"});
-        EXPECT_EQ(lexRes.exitCode, 0) << cc << " stderr:\n" << lexRes.stderrText;
-        if (isValidJson(lexRes.stdoutText)) {
-            EXPECT_NE(lexRes.stdoutText.find("\"ok\":true"), std::string::npos) << lexRes.stdoutText;
-            EXPECT_GT(extractJsonUint(lexRes.stdoutText, "tokens"), 1000ULL) << lexRes.stdoutText;
-        } else {
-            ADD_FAILURE() << cc << " invalid lex JSON:\n" << lexRes.stdoutText;
-        }
-
-        const ProcResult parseRes = runCommand({binPath.string(), "parse", parserFile.string(), "--json"});
-        EXPECT_EQ(parseRes.exitCode, 0) << cc << " stderr:\n" << parseRes.stderrText;
-        if (isValidJson(parseRes.stdoutText)) {
-            EXPECT_NE(parseRes.stdoutText.find("\"ok\":true"), std::string::npos) << parseRes.stdoutText;
-            EXPECT_GT(extractJsonUint(parseRes.stdoutText, "nodes"), 1000ULL) << parseRes.stdoutText;
-        } else {
-            ADD_FAILURE() << cc << " invalid parse JSON:\n" << parseRes.stdoutText;
-        }
+    const ProcResult parseRes = runCommand({binPath.string(), "parse", parserFile.string(), "--json"});
+    EXPECT_EQ(parseRes.exitCode, 0) << "stderr:\n" << parseRes.stderrText;
+    if (isValidJson(parseRes.stdoutText)) {
+        EXPECT_NE(parseRes.stdoutText.find("\"ok\":true"), std::string::npos) << parseRes.stdoutText;
+        EXPECT_GT(extractJsonUint(parseRes.stdoutText, "nodes"), 1000ULL) << parseRes.stdoutText;
+    } else {
+        ADD_FAILURE() << "invalid parse JSON:\n" << parseRes.stdoutText;
     }
 }
 
@@ -327,11 +318,9 @@ TEST(SelfHostFrontendTest, RejectsMalformedInputsWithStructuredJsonDiagnostics)
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
-    const auto compilers = StriaTest::detectCCompilers();
-    ASSERT_FALSE(compilers.empty());
-    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const std::filesystem::path& binPath = selfHost->gen2;
+    const std::filesystem::path& binPath = selfHost->native;
 
     struct BadCase
     {

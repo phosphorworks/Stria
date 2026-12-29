@@ -1867,18 +1867,16 @@ TEST(NativeTargetsTest, Wasm3Memory64LiveInNodeV8)
 }
 
 #if defined(__linux__) && defined(__x86_64__)
-TEST(NativeTargetsTest, SelfHostGen2ParityAcrossAllNewTargets)
+TEST(NativeTargetsTest, SelfHostNativeParityAcrossAllNewTargets)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto dir = StriaTest::makeUniqueTempDir("stria_target_gen2_parity");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_target_selfhost_parity");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
-    const auto compilers = StriaTest::detectCCompilers();
-    ASSERT_FALSE(compilers.empty());
-    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const std::string gen2 = selfHost->gen2.string();
+    const std::string selfHostBin = selfHost->native.string();
 
     const auto armSrc = guard.path() / "neon.stria";
     const auto wasmSrc = guard.path() / "suite.stria";
@@ -1887,174 +1885,172 @@ TEST(NativeTargetsTest, SelfHostGen2ParityAcrossAllNewTargets)
     ASSERT_TRUE(StriaTest::writeTextFile(wasmSrc, kWasmSuiteSource));
     ASSERT_TRUE(StriaTest::writeTextFile(objSrc, kObjTargetSource));
 
-    // 1. Unknown target rejected by stria_gen2.
-    const auto badOut = guard.path() / "gen2_bad";
+    // 1. Unknown target rejected by self-hosted stria.
+    const auto badOut = guard.path() / "selfhost_bad";
     const ProcResult badTarget =
-        runCommand({gen2, "build-native", objSrc.string(), "--target", "sparc-solaris", "-o", badOut.string()});
+        runCommand({selfHostBin, "build-native", objSrc.string(), "--target", "sparc-solaris", "-o", badOut.string()});
     EXPECT_NE(badTarget.exitCode, 0);
     EXPECT_NE(badTarget.stderrText.find("unknown target"), std::string::npos) << badTarget.stderrText;
     EXPECT_FALSE(std::filesystem::exists(badOut));
 
-    // 2. aarch64-linux-elf via stria_gen2.
-    const auto gen2Arm = guard.path() / "gen2_aarch64";
-    const ProcResult rArm =
-        runCommand({gen2, "build-native", armSrc.string(), "--target", "aarch64-linux-elf", "-o", gen2Arm.string()});
+    // 2. aarch64-linux-elf via self-hosted stria.
+    const auto shArm = guard.path() / "selfhost_aarch64";
+    const ProcResult rArm = runCommand(
+        {selfHostBin, "build-native", armSrc.string(), "--target", "aarch64-linux-elf", "-o", shArm.string()});
     ASSERT_EQ(rArm.exitCode, 0) << rArm.stderrText;
     EXPECT_TRUE(rArm.stderrText.empty()) << rArm.stderrText;
     std::string armBytes;
-    ASSERT_NO_FATAL_FAILURE(verifyAarch64Elf64(gen2Arm, armBytes));
+    ASSERT_NO_FATAL_FAILURE(verifyAarch64Elf64(shArm, armBytes));
 
-    // 3. wasm32 & wasm64 (Wasm 2.0/3.0 SIMD, bulk memory, sign-ext, return_call, memory64) via stria_gen2 in Node V8.
-    const auto gen2Wasm = guard.path() / "gen2_suite.wasm";
+    // 3. wasm32 & wasm64 (Wasm 2.0/3.0 SIMD, bulk memory, sign-ext, return_call, memory64) via self-hosted stria.
+    const auto shWasm = guard.path() / "selfhost_suite.wasm";
     const ProcResult rWasm =
-        runCommand({gen2, "build-native", wasmSrc.string(), "--target=wasm32", "-o", gen2Wasm.string()});
+        runCommand({selfHostBin, "build-native", wasmSrc.string(), "--target=wasm32", "-o", shWasm.string()});
     ASSERT_EQ(rWasm.exitCode, 0) << rWasm.stderrText;
     EXPECT_TRUE(rWasm.stderrText.empty()) << rWasm.stderrText;
     std::string wasmBytes;
-    ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(gen2Wasm, wasmBytes,
+    ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(shWasm, wasmBytes,
                                                       {"memory", "main", "add_i32", "arith_i64", "sum_for", "fact_rec",
                                                        "loop_break_cont", "float_calc", "struct_and_array"},
                                                       false));
-    runNodeWasmVerification(gen2Wasm, guard.path());
+    runNodeWasmVerification(shWasm, guard.path());
 
-    const auto v2Src = guard.path() / "gen2_v2.stria";
-    const auto v2Wasm32 = guard.path() / "gen2_v2_32.wasm";
-    const auto v2Wasm64 = guard.path() / "gen2_v2_64.wasm";
-    const auto tailSrc = guard.path() / "gen2_tail.stria";
-    const auto tailWasm = guard.path() / "gen2_tail.wasm";
-    const auto fbSrc = guard.path() / "gen2_fb.stria";
-    const auto fbWasm = guard.path() / "gen2_fb.wasm";
-    const auto w64Src = guard.path() / "gen2_w64.stria";
-    const auto w64Wasm = guard.path() / "gen2_w64.wasm";
+    const auto v2Src = guard.path() / "selfhost_v2.stria";
+    const auto v2Wasm32 = guard.path() / "selfhost_v2_32.wasm";
+    const auto v2Wasm64 = guard.path() / "selfhost_v2_64.wasm";
+    const auto tailSrc = guard.path() / "selfhost_tail.stria";
+    const auto tailWasm = guard.path() / "selfhost_tail.wasm";
+    const auto fbSrc = guard.path() / "selfhost_fb.stria";
+    const auto fbWasm = guard.path() / "selfhost_fb.wasm";
+    const auto w64Src = guard.path() / "selfhost_w64.stria";
+    const auto w64Wasm = guard.path() / "selfhost_w64.wasm";
     ASSERT_TRUE(StriaTest::writeTextFile(v2Src, kWasmV2SimdBulkSextSource));
     ASSERT_TRUE(StriaTest::writeTextFile(tailSrc, kWasmV3TailCallSource));
     ASSERT_TRUE(StriaTest::writeTextFile(fbSrc, kWasmV3TailInoutFallbackSource));
     ASSERT_TRUE(StriaTest::writeTextFile(w64Src, kWasm64SuiteSource));
 
-    const ProcResult rGen2V2 =
-        runCommand({gen2, "build-native", v2Src.string(), "--target=wasm32", "-o", v2Wasm32.string()});
-    ASSERT_EQ(rGen2V2.exitCode, 0) << rGen2V2.stderrText;
-    EXPECT_TRUE(rGen2V2.stderrText.empty()) << rGen2V2.stderrText;
-    std::string g2V2Bytes;
+    const ProcResult rShV2 =
+        runCommand({selfHostBin, "build-native", v2Src.string(), "--target=wasm32", "-o", v2Wasm32.string()});
+    ASSERT_EQ(rShV2.exitCode, 0) << rShV2.stderrText;
+    EXPECT_TRUE(rShV2.stderrText.empty()) << rShV2.stderrText;
+    std::string shV2Bytes;
     ASSERT_NO_FATAL_FAILURE(
-        verifyWasmBinaryStructure(v2Wasm32, g2V2Bytes,
+        verifyWasmBinaryStructure(v2Wasm32, shV2Bytes,
                                   {"memory", "main", "test_f32x4", "test_u8x16", "test_sign_ext", "test_simd_extra",
                                    "test_shifts_and_bitcasts", "test_never_call"},
                                   false));
-    const std::string g2V2Code = extractWasmCodeSection(g2V2Bytes);
-    ASSERT_FALSE(g2V2Code.empty());
-    EXPECT_TRUE(bytesContainSeq(g2V2Code, {0xFCU, 0x0AU, 0x00U, 0x00U}));
-    EXPECT_TRUE(bytesContainSeq(g2V2Code, {0xFCU, 0x0BU, 0x00U}));
-    EXPECT_TRUE(bytesContainSeq(g2V2Code, {0xFDU}));
-    const std::string g2SextBody = extractWasmFunctionBody(g2V2Bytes, 10U);
-    ASSERT_FALSE(g2SextBody.empty());
-    EXPECT_TRUE(bytesContainSeq(g2SextBody, {0xC0U}));
-    EXPECT_TRUE(bytesContainSeq(g2SextBody, {0xC1U}));
-    EXPECT_TRUE(bytesContainSeq(g2SextBody, {0xADU, 0xC2U}));
-    EXPECT_TRUE(bytesContainSeq(g2SextBody, {0xADU, 0xC3U}));
+    const std::string shV2Code = extractWasmCodeSection(shV2Bytes);
+    ASSERT_FALSE(shV2Code.empty());
+    EXPECT_TRUE(bytesContainSeq(shV2Code, {0xFCU, 0x0AU, 0x00U, 0x00U}));
+    EXPECT_TRUE(bytesContainSeq(shV2Code, {0xFCU, 0x0BU, 0x00U}));
+    EXPECT_TRUE(bytesContainSeq(shV2Code, {0xFDU}));
+    const std::string shSextBody = extractWasmFunctionBody(shV2Bytes, 10U);
+    ASSERT_FALSE(shSextBody.empty());
+    EXPECT_TRUE(bytesContainSeq(shSextBody, {0xC0U}));
+    EXPECT_TRUE(bytesContainSeq(shSextBody, {0xC1U}));
+    EXPECT_TRUE(bytesContainSeq(shSextBody, {0xADU, 0xC2U}));
+    EXPECT_TRUE(bytesContainSeq(shSextBody, {0xADU, 0xC3U}));
     runNodeWasmV2SimdBulkSext(v2Wasm32, guard.path(), false);
 
-    const ProcResult rGen2V2W64 =
-        runCommand({gen2, "build-native", v2Src.string(), "--target=wasm64", "-o", v2Wasm64.string()});
-    ASSERT_EQ(rGen2V2W64.exitCode, 0) << rGen2V2W64.stderrText;
-    EXPECT_TRUE(rGen2V2W64.stderrText.empty()) << rGen2V2W64.stderrText;
-    std::string g2V2W64Bytes;
+    const ProcResult rShV2W64 =
+        runCommand({selfHostBin, "build-native", v2Src.string(), "--target=wasm64", "-o", v2Wasm64.string()});
+    ASSERT_EQ(rShV2W64.exitCode, 0) << rShV2W64.stderrText;
+    EXPECT_TRUE(rShV2W64.stderrText.empty()) << rShV2W64.stderrText;
+    std::string shV2W64Bytes;
     ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(
-        v2Wasm64, g2V2W64Bytes,
+        v2Wasm64, shV2W64Bytes,
         {"memory", "main", "test_f32x4", "test_simd_extra", "test_shifts_and_bitcasts", "test_never_call"}, true));
     runNodeWasmV2SimdBulkSext(v2Wasm64, guard.path(), true);
 
-    const ProcResult rGen2Tail =
-        runCommand({gen2, "build-native", tailSrc.string(), "--target=wasm32", "-o", tailWasm.string()});
-    ASSERT_EQ(rGen2Tail.exitCode, 0) << rGen2Tail.stderrText;
-    EXPECT_TRUE(rGen2Tail.stderrText.empty()) << rGen2Tail.stderrText;
-    const ProcResult rGen2Fb =
-        runCommand({gen2, "build-native", fbSrc.string(), "--target=wasm32", "-o", fbWasm.string()});
-    ASSERT_EQ(rGen2Fb.exitCode, 0) << rGen2Fb.stderrText;
-    EXPECT_TRUE(rGen2Fb.stderrText.empty()) << rGen2Fb.stderrText;
-    std::string g2TailBytes;
+    const ProcResult rShTail =
+        runCommand({selfHostBin, "build-native", tailSrc.string(), "--target=wasm32", "-o", tailWasm.string()});
+    ASSERT_EQ(rShTail.exitCode, 0) << rShTail.stderrText;
+    EXPECT_TRUE(rShTail.stderrText.empty()) << rShTail.stderrText;
+    const ProcResult rShFb =
+        runCommand({selfHostBin, "build-native", fbSrc.string(), "--target=wasm32", "-o", fbWasm.string()});
+    ASSERT_EQ(rShFb.exitCode, 0) << rShFb.stderrText;
+    EXPECT_TRUE(rShFb.stderrText.empty()) << rShFb.stderrText;
+    std::string shTailBytes;
     ASSERT_NO_FATAL_FAILURE(
-        verifyWasmBinaryStructure(tailWasm, g2TailBytes, {"memory", "main", "tail_sum", "tail_sum_with_frame"}, false));
-    EXPECT_TRUE(bytesContainSeq(extractWasmFunctionBody(g2TailBytes, 0U), {0x12U, 0x00U}));
-    EXPECT_TRUE(bytesContainSeq(extractWasmFunctionBody(g2TailBytes, 1U), {0x12U, 0x01U}));
-    std::string g2FbBytes;
+        verifyWasmBinaryStructure(tailWasm, shTailBytes, {"memory", "main", "tail_sum", "tail_sum_with_frame"}, false));
+    EXPECT_TRUE(bytesContainSeq(extractWasmFunctionBody(shTailBytes, 0U), {0x12U, 0x00U}));
+    EXPECT_TRUE(bytesContainSeq(extractWasmFunctionBody(shTailBytes, 1U), {0x12U, 0x01U}));
+    std::string shFbBytes;
     ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(
-        fbWasm, g2FbBytes,
+        fbWasm, shFbBytes,
         {"memory", "main", "caller_borrows_local", "caller_agg_param", "caller_sret", "test_sret_caller"}, false));
-    const std::string g2CallerBody = extractWasmFunctionBody(g2FbBytes, 1U);
-    EXPECT_TRUE(bytesContainSeq(g2CallerBody, {0x10U, 0x00U}));
-    EXPECT_FALSE(bytesContainSeq(g2CallerBody, {0x12U, 0x00U}));
-    const std::string g2AggBody = extractWasmFunctionBody(g2FbBytes, 3U);
-    EXPECT_TRUE(bytesContainSeq(g2AggBody, {0x10U, 0x02U}));
-    EXPECT_FALSE(bytesContainSeq(g2AggBody, {0x12U, 0x02U}));
-    const std::string g2SretBody = extractWasmFunctionBody(g2FbBytes, 5U);
-    EXPECT_TRUE(bytesContainSeq(g2SretBody, {0x10U, 0x04U}));
-    EXPECT_FALSE(bytesContainSeq(g2SretBody, {0x12U, 0x04U}));
+    const std::string shCallerBody = extractWasmFunctionBody(shFbBytes, 1U);
+    EXPECT_TRUE(bytesContainSeq(shCallerBody, {0x10U, 0x00U}));
+    EXPECT_FALSE(bytesContainSeq(shCallerBody, {0x12U, 0x00U}));
+    const std::string shAggBody = extractWasmFunctionBody(shFbBytes, 3U);
+    EXPECT_TRUE(bytesContainSeq(shAggBody, {0x10U, 0x02U}));
+    EXPECT_FALSE(bytesContainSeq(shAggBody, {0x12U, 0x02U}));
+    const std::string shSretBody = extractWasmFunctionBody(shFbBytes, 5U);
+    EXPECT_TRUE(bytesContainSeq(shSretBody, {0x10U, 0x04U}));
+    EXPECT_FALSE(bytesContainSeq(shSretBody, {0x12U, 0x04U}));
     runNodeWasmV3TailCalls(tailWasm, fbWasm, guard.path());
 
-    const ProcResult rGen2W64 =
-        runCommand({gen2, "build-native", w64Src.string(), "--target=wasm64", "-o", w64Wasm.string()});
-    ASSERT_EQ(rGen2W64.exitCode, 0) << rGen2W64.stderrText;
-    EXPECT_TRUE(rGen2W64.stderrText.empty()) << rGen2W64.stderrText;
-    std::string g2W64Bytes;
+    const ProcResult rShW64 =
+        runCommand({selfHostBin, "build-native", w64Src.string(), "--target=wasm64", "-o", w64Wasm.string()});
+    ASSERT_EQ(rShW64.exitCode, 0) << rShW64.stderrText;
+    EXPECT_TRUE(rShW64.stderrText.empty()) << rShW64.stderrText;
+    std::string shW64Bytes;
     ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(
-        w64Wasm, g2W64Bytes, {"memory", "main", "wide_usize_arith", "wide_struct_and_array", "tail_sum64"}, true));
-    const std::string g2W64Code = extractWasmCodeSection(g2W64Bytes);
-    ASSERT_FALSE(g2W64Code.empty());
-    EXPECT_TRUE(bytesContainSeq(g2W64Code, {0xFCU, 0x0AU, 0x00U, 0x00U}));
-    EXPECT_TRUE(bytesContainSeq(g2W64Code, {0xFCU, 0x0BU, 0x00U}));
-    EXPECT_TRUE(bytesContainSeq(g2W64Code, {0xFDU}));
-    EXPECT_TRUE(bytesContainSeq(extractWasmFunctionBody(g2W64Bytes, 3U), {0x12U, 0x03U}));
+        w64Wasm, shW64Bytes, {"memory", "main", "wide_usize_arith", "wide_struct_and_array", "tail_sum64"}, true));
+    const std::string shW64Code = extractWasmCodeSection(shW64Bytes);
+    ASSERT_FALSE(shW64Code.empty());
+    EXPECT_TRUE(bytesContainSeq(shW64Code, {0xFCU, 0x0AU, 0x00U, 0x00U}));
+    EXPECT_TRUE(bytesContainSeq(shW64Code, {0xFCU, 0x0BU, 0x00U}));
+    EXPECT_TRUE(bytesContainSeq(shW64Code, {0xFDU}));
+    EXPECT_TRUE(bytesContainSeq(extractWasmFunctionBody(shW64Bytes, 3U), {0x12U, 0x03U}));
     runNodeWasm64Suite(w64Wasm, guard.path());
 
-    // 4. x86_64-windows-pe & COFF via stria_gen2.
-    const auto gen2Pe = guard.path() / "gen2_app.exe";
-    const auto gen2Coff = guard.path() / "gen2_app.obj";
-    const ProcResult rGen2Pe =
-        runCommand({gen2, "build-native", objSrc.string(), "--target", "x86_64-windows-pe", "-o", gen2Pe.string()});
-    ASSERT_EQ(rGen2Pe.exitCode, 0) << rGen2Pe.stderrText;
-    EXPECT_TRUE(rGen2Pe.stderrText.empty()) << rGen2Pe.stderrText;
-    verifyPe32PlusExecutable(gen2Pe);
-    const ProcResult rGen2Coff =
-        runCommand({gen2, "build-native", objSrc.string(), "--target", "x86_64-windows-coff", "-o", gen2Coff.string()});
-    ASSERT_EQ(rGen2Coff.exitCode, 0) << rGen2Coff.stderrText;
-    EXPECT_TRUE(rGen2Coff.stderrText.empty()) << rGen2Coff.stderrText;
-    verifyCoffObject(gen2Coff, {".text", "compute_sum", "main"});
+    // 4. x86_64-windows-pe & COFF via self-hosted stria.
+    const auto shPe = guard.path() / "selfhost_app.exe";
+    const auto shCoff = guard.path() / "selfhost_app.obj";
+    const ProcResult rShPe = runCommand(
+        {selfHostBin, "build-native", objSrc.string(), "--target", "x86_64-windows-pe", "-o", shPe.string()});
+    ASSERT_EQ(rShPe.exitCode, 0) << rShPe.stderrText;
+    EXPECT_TRUE(rShPe.stderrText.empty()) << rShPe.stderrText;
+    verifyPe32PlusExecutable(shPe);
+    const ProcResult rShCoff = runCommand(
+        {selfHostBin, "build-native", objSrc.string(), "--target", "x86_64-windows-coff", "-o", shCoff.string()});
+    ASSERT_EQ(rShCoff.exitCode, 0) << rShCoff.stderrText;
+    EXPECT_TRUE(rShCoff.stderrText.empty()) << rShCoff.stderrText;
+    verifyCoffObject(shCoff, {".text", "compute_sum", "main"});
 
-    // 5. aarch64-macos-macho & x86_64-macos-macho (exe + object) via stria_gen2.
-    const auto gen2ArmMacho = guard.path() / "gen2_arm64_macho";
-    const auto gen2ArmMachoObj = guard.path() / "gen2_arm64_macho.o";
-    const auto gen2X64Macho = guard.path() / "gen2_x64_macho";
-    const auto gen2X64MachoObj = guard.path() / "gen2_x64_macho.o";
+    // 5. aarch64-macos-macho & x86_64-macos-macho (exe + object) via self-hosted stria.
+    const auto shArmMacho = guard.path() / "selfhost_arm64_macho";
+    const auto shArmMachoObj = guard.path() / "selfhost_arm64_macho.o";
+    const auto shX64Macho = guard.path() / "selfhost_x64_macho";
+    const auto shX64MachoObj = guard.path() / "selfhost_x64_macho.o";
 
-    const ProcResult rGen2ArmMacho = runCommand(
-        {gen2, "build-native", objSrc.string(), "--target", "aarch64-macos-macho", "-o", gen2ArmMacho.string()});
-    ASSERT_EQ(rGen2ArmMacho.exitCode, 0) << rGen2ArmMacho.stderrText;
-    EXPECT_TRUE(rGen2ArmMacho.stderrText.empty()) << rGen2ArmMacho.stderrText;
-    verifyMachO64(gen2ArmMacho, 0x0100000CU, false, {});
-    const ProcResult rGen2ArmMachoObj =
-        runCommand({gen2, "build-native", objSrc.string(), "--target", "aarch64-macos-macho", "--emit-obj", "-o",
-                    gen2ArmMachoObj.string()});
-    ASSERT_EQ(rGen2ArmMachoObj.exitCode, 0) << rGen2ArmMachoObj.stderrText;
-    EXPECT_TRUE(rGen2ArmMachoObj.stderrText.empty()) << rGen2ArmMachoObj.stderrText;
-    verifyMachO64(gen2ArmMachoObj, 0x0100000CU, true, {"_compute_sum", "_main"});
+    const ProcResult rShArmMacho = runCommand(
+        {selfHostBin, "build-native", objSrc.string(), "--target", "aarch64-macos-macho", "-o", shArmMacho.string()});
+    ASSERT_EQ(rShArmMacho.exitCode, 0) << rShArmMacho.stderrText;
+    EXPECT_TRUE(rShArmMacho.stderrText.empty()) << rShArmMacho.stderrText;
+    verifyMachO64(shArmMacho, 0x0100000CU, false, {});
+    const ProcResult rShArmMachoObj = runCommand({selfHostBin, "build-native", objSrc.string(), "--target",
+                                                  "aarch64-macos-macho", "--emit-obj", "-o", shArmMachoObj.string()});
+    ASSERT_EQ(rShArmMachoObj.exitCode, 0) << rShArmMachoObj.stderrText;
+    EXPECT_TRUE(rShArmMachoObj.stderrText.empty()) << rShArmMachoObj.stderrText;
+    verifyMachO64(shArmMachoObj, 0x0100000CU, true, {"_compute_sum", "_main"});
 
-    const ProcResult rGen2X64Macho = runCommand(
-        {gen2, "build-native", objSrc.string(), "--target", "x86_64-macos-macho", "-o", gen2X64Macho.string()});
-    ASSERT_EQ(rGen2X64Macho.exitCode, 0) << rGen2X64Macho.stderrText;
-    EXPECT_TRUE(rGen2X64Macho.stderrText.empty()) << rGen2X64Macho.stderrText;
-    verifyMachO64(gen2X64Macho, 0x01000007U, false, {});
-    const ProcResult rGen2X64MachoObj =
-        runCommand({gen2, "build-native", objSrc.string(), "--target", "x86_64-macos-macho", "--emit-obj", "-o",
-                    gen2X64MachoObj.string()});
-    ASSERT_EQ(rGen2X64MachoObj.exitCode, 0) << rGen2X64MachoObj.stderrText;
-    EXPECT_TRUE(rGen2X64MachoObj.stderrText.empty()) << rGen2X64MachoObj.stderrText;
-    verifyMachO64(gen2X64MachoObj, 0x01000007U, true, {"_compute_sum", "_main"});
+    const ProcResult rShX64Macho = runCommand(
+        {selfHostBin, "build-native", objSrc.string(), "--target", "x86_64-macos-macho", "-o", shX64Macho.string()});
+    ASSERT_EQ(rShX64Macho.exitCode, 0) << rShX64Macho.stderrText;
+    EXPECT_TRUE(rShX64Macho.stderrText.empty()) << rShX64Macho.stderrText;
+    verifyMachO64(shX64Macho, 0x01000007U, false, {});
+    const ProcResult rShX64MachoObj = runCommand({selfHostBin, "build-native", objSrc.string(), "--target",
+                                                  "x86_64-macos-macho", "--emit-obj", "-o", shX64MachoObj.string()});
+    ASSERT_EQ(rShX64MachoObj.exitCode, 0) << rShX64MachoObj.stderrText;
+    EXPECT_TRUE(rShX64MachoObj.stderrText.empty()) << rShX64MachoObj.stderrText;
+    verifyMachO64(shX64MachoObj, 0x01000007U, true, {"_compute_sum", "_main"});
 
-    // 6. Verify gen2 CxEmitter passes scalar and float params by value (not pointer deref) on Win64 & SysV.
-    const auto sfSrc = guard.path() / "gen2_scalar_float.stria";
-    const auto sfWinObj = guard.path() / "gen2_sf_win64.obj";
-    const auto sfMacObj = guard.path() / "gen2_sf_macos.o";
+    // 6. Verify self-hosted CxEmitter passes scalar and float params by value (not pointer deref) on Win64 & SysV.
+    const auto sfSrc = guard.path() / "selfhost_scalar_float.stria";
+    const auto sfWinObj = guard.path() / "selfhost_sf_win64.obj";
+    const auto sfMacObj = guard.path() / "selfhost_sf_macos.o";
     ASSERT_TRUE(StriaTest::writeTextFile(sfSrc,
                                          "module sf\n"
                                          "type Meter = distinct i32\n"
@@ -2064,13 +2060,13 @@ TEST(NativeTargetsTest, SelfHostGen2ParityAcrossAllNewTargets)
                                          "    assert(scalar_and_float(2, 3.0) > 4.0)\n"
                                          "    unwrap_distinct(Meter.new(41))\n"
                                          "}\n"));
-    const ProcResult rSfWin =
-        runCommand({gen2, "build-native", sfSrc.string(), "--target", "x86_64-windows-coff", "-o", sfWinObj.string()});
+    const ProcResult rSfWin = runCommand(
+        {selfHostBin, "build-native", sfSrc.string(), "--target", "x86_64-windows-coff", "-o", sfWinObj.string()});
     ASSERT_EQ(rSfWin.exitCode, 0) << rSfWin.stderrText;
     EXPECT_TRUE(rSfWin.stderrText.empty()) << rSfWin.stderrText;
     verifyCoffObject(sfWinObj, {".text", "scalar_and_float", "unwrap_distinct", "main"});
 
-    const ProcResult rSfMac = runCommand({gen2, "build-native", sfSrc.string(), "--target", "x86_64-macos-macho",
+    const ProcResult rSfMac = runCommand({selfHostBin, "build-native", sfSrc.string(), "--target", "x86_64-macos-macho",
                                           "--emit-obj", "-o", sfMacObj.string()});
     ASSERT_EQ(rSfMac.exitCode, 0) << rSfMac.stderrText;
     EXPECT_TRUE(rSfMac.stderrText.empty()) << rSfMac.stderrText;
@@ -2246,11 +2242,9 @@ console.log('TC_WASM_OK');
     verifyCompiler(STRIA_BIN_PATH, "bootstrap");
 
 #if defined(__linux__) && defined(__x86_64__)
-    const auto compilers = StriaTest::detectCCompilers();
-    ASSERT_FALSE(compilers.empty());
-    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    verifyCompiler(selfHost->gen2.string(), "gen2");
+    verifyCompiler(selfHost->native.string(), "selfhost-native");
 #endif
 }
 
@@ -2630,24 +2624,9 @@ fn main() -> i32 {
     }
 
 #if defined(__linux__) && defined(__x86_64__)
-    // 4. Self-hosted gen2 and native parity for aarch64-freebsd-elf and x86_64-freebsd-elf.
-    const auto compilers = StriaTest::detectCCompilers();
-    ASSERT_FALSE(compilers.empty());
-    const auto selfHostGen2 = StriaTest::ensureSelfHostGen2(compilers[0]);
-    ASSERT_TRUE(selfHostGen2.has_value()) << selfHostGen2.error();
-    const auto selfHostNative = StriaTest::ensureSelfHostNative(compilers[0]);
+    // 4. Self-hosted native parity and determinism for aarch64-freebsd-elf and x86_64-freebsd-elf.
+    const auto selfHostNative = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHostNative.has_value()) << selfHostNative.error();
-
-    const auto gen2ArmPath = guard.path() / "gen2_arm64_freebsd";
-    const ProcResult rGen2Arm = runCommand({selfHostGen2->gen2.string(), "build-native", srcPath.string(),
-                                            "--target=aarch64-freebsd-elf", "-o", gen2ArmPath.string()});
-    ASSERT_EQ(rGen2Arm.exitCode, 0) << rGen2Arm.stderrText;
-    EXPECT_TRUE(rGen2Arm.stderrText.empty()) << rGen2Arm.stderrText;
-    std::string gen2ArmBytes;
-    uint64_t gen2ArmOff = 0ULL;
-    uint64_t gen2ArmEnd = 0ULL;
-    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(gen2ArmPath, 183U, gen2ArmBytes, gen2ArmOff, gen2ArmEnd));
-    EXPECT_EQ(gen2ArmBytes, armBytes) << "gen2 aarch64-freebsd-elf output must match bootstrap byte-for-byte";
 
     const auto natArmPath = guard.path() / "native_arm64_freebsd";
     const ProcResult rNatArm = runCommand({selfHostNative->native.string(), "build-native", srcPath.string(),
@@ -2660,8 +2639,7 @@ fn main() -> i32 {
     ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(natArmPath, 183U, natArmBytes, natOff, natEnd));
     EXPECT_EQ(natArmBytes, armBytes) << "self-hosted native aarch64-freebsd-elf output must match bootstrap";
 
-    // Self-hosted x86_64-freebsd-elf emits a full FreeBSD 14 static ELF64 with FreeBSD runtime syscalls,
-    // and gen2 and native self-hosted compilers match byte-for-byte.
+    // Self-hosted x86_64-freebsd-elf emits a deterministic FreeBSD 14 static ELF64 with FreeBSD runtime syscalls.
     const auto natX64Path = guard.path() / "native_x64_freebsd";
     const ProcResult rNatX64 = runCommand({selfHostNative->native.string(), "build-native", srcPath.string(),
                                            "--target=x86_64-freebsd-elf", "-o", natX64Path.string()});
@@ -2675,16 +2653,16 @@ fn main() -> i32 {
     ASSERT_GT(natX64End, natX64Off);
     ASSERT_LE(natX64End, natX64Bytes.size());
 
-    const auto gen2X64Path = guard.path() / "gen2_x64_freebsd";
-    const ProcResult rGen2X64 = runCommand({selfHostGen2->gen2.string(), "build-native", srcPath.string(),
-                                            "--target=x86_64-freebsd-elf", "-o", gen2X64Path.string()});
-    ASSERT_EQ(rGen2X64.exitCode, 0) << rGen2X64.stderrText;
-    EXPECT_TRUE(rGen2X64.stderrText.empty()) << rGen2X64.stderrText;
-    std::string gen2X64Bytes;
-    uint64_t gen2X64Off = 0ULL;
-    uint64_t gen2X64End = 0ULL;
-    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(gen2X64Path, 62U, gen2X64Bytes, gen2X64Off, gen2X64End));
-    EXPECT_EQ(gen2X64Bytes, natX64Bytes) << "gen2 and native x86_64-freebsd-elf outputs must match byte-for-byte";
+    const auto natX64Path2 = guard.path() / "native_x64_freebsd_2";
+    const ProcResult rNatX64Second = runCommand({selfHostNative->native.string(), "build-native", srcPath.string(),
+                                                 "--target=x86_64-freebsd-elf", "-o", natX64Path2.string()});
+    ASSERT_EQ(rNatX64Second.exitCode, 0) << rNatX64Second.stderrText;
+    EXPECT_TRUE(rNatX64Second.stderrText.empty()) << rNatX64Second.stderrText;
+    std::string natX64Bytes2;
+    uint64_t natX64Off2 = 0ULL;
+    uint64_t natX64End2 = 0ULL;
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(natX64Path2, 62U, natX64Bytes2, natX64Off2, natX64End2));
+    EXPECT_EQ(natX64Bytes2, natX64Bytes) << "self-hosted x86_64-freebsd-elf output must be deterministic";
 
     const std::string_view natX64Text(natX64Bytes.data() + natX64Off, static_cast<size_t>(natX64End - natX64Off));
     // FreeBSD amd64 _start loads argc from [rdi] and argv from [rdi + 8].

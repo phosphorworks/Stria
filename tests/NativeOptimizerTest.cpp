@@ -504,15 +504,15 @@ fn main() -> i32 {
     ASSERT_NO_FATAL_FAILURE(validateSpirvWithVulkan11(spv.words, "cpp_hoisted_loop_slice_len"));
 
 #if defined(__linux__) && defined(__x86_64__)
-    const auto selfHost = StriaTest::ensureSelfHostGen2();
+    const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const std::filesystem::path& gen2Bin = selfHost->gen2;
+    const std::filesystem::path& selfHostBin = selfHost->native;
 
     const auto kernelPath = guard.path() / "hoist_kernel.stria";
     const auto emittedCPath = guard.path() / "hoist_kernel.c";
     ASSERT_TRUE(StriaTest::writeTextFile(kernelPath, kKernelSrc));
     const ProcResult emitRes =
-        runCommand({gen2Bin.string(), "emit-c", kernelPath.string(), "-o", emittedCPath.string()});
+        runCommand({selfHostBin.string(), "emit-c", kernelPath.string(), "-o", emittedCPath.string()});
     ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
 
     std::string emittedCSrc;
@@ -2755,7 +2755,7 @@ fn mixed_simd_inout_closure() -> u64 {
     var live_a: f32 = 1.5f32
     var live_b: f64 = 4.5
     var v: u8x16 = u8x16.splat(10u8)
-    let bump: fn(f64) -> f64 = |delta: f64| -> f64 {
+    var bump: fn mut(f64) -> f64 = |delta: f64| -> f64 {
         cap_f = cap_f + delta
         cap_f * 2.0
     }

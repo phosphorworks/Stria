@@ -465,13 +465,10 @@ fn main() needs Alloc {
     compileAndRunStrictC11(cPath, guard.path(), "linux sys compose ok\n", "stdlinuxsyse2e_cc");
 }
 
-TEST(StdLinuxSysTest, SelfHostGen2TypechecksAllNewStdLinuxSysModules)
+TEST(StdLinuxSysTest, SelfHostNativeTypechecksAllNewStdLinuxSysModules)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto compilers = StriaTest::detectCCompilers();
-    ASSERT_FALSE(compilers.empty());
-
-    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
     const char* modules[] = {
@@ -482,7 +479,7 @@ TEST(StdLinuxSysTest, SelfHostGen2TypechecksAllNewStdLinuxSysModules)
     for (const char* mod : modules) {
         SCOPED_TRACE(mod);
         const auto modPath = selfHost->stdDir / mod;
-        const ProcResult res = runCommand({selfHost->gen2.string(), "check", "--json", modPath.string()});
+        const ProcResult res = runCommand({selfHost->native.string(), "check", "--json", modPath.string()});
         EXPECT_EQ(res.exitCode, 0) << mod << " stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
         EXPECT_TRUE(res.stderrText.empty()) << mod << " stderr:\n" << res.stderrText;
         EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << mod << ":\n" << res.stdoutText;
