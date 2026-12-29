@@ -16,8 +16,7 @@ const TAR_BLOCK_SIZE: usize = 512usize
 const MAX_USTAR_OCTAL_7: u64 = 2097151u64
 const MAX_USTAR_OCTAL_11: u64 = 8589934591u64
 const MAX_META_PAYLOAD: u64 = 1048576u64
-const U64_MAX: u64 = 18446744073709551615u64
-const MAX_USIZE: usize = ~0usize
+const MAX_CONSECUTIVE_META_HEADERS: usize = 64usize
 
 // Classification of a tar archive entry.
 @flat
@@ -800,7 +799,7 @@ fn parse_octal_or_bin(field: view [u8]) -> u64 fails TarError {
         }
         var acc: u64 = u64.from(field[0usize] & 0x7Fu8)
         for i in 1usize..n {
-            if acc > (U64_MAX >> 8u64) {
+            if acc > (u64.MAX >> 8u64) {
                 fail TarError.InvalidOctal
             }
             acc = (acc << 8u64) | u64.from(field[i])
@@ -826,10 +825,20 @@ fn parse_octal_or_bin(field: view [u8]) -> u64 fails TarError {
         if (b < '0') or (b > '7') {
             fail TarError.InvalidOctal
         }
-        if val > (U64_MAX >> 3u64) {
+        if val > (u64.MAX >> 3u64) {
             fail TarError.InvalidOctal
         }
         val = (val << 3u64) | u64.from(b - '0')
+        i = i + 1usize
+    }
+    loop {
+        if i >= n {
+            break
+        }
+        let tc = field[i]
+        if (tc != 0u8) and (tc != ' ') {
+            fail TarError.InvalidOctal
+        }
         i = i + 1usize
     }
     val
@@ -847,7 +856,7 @@ fn parse_decimal_u64_strict(s: Str) -> u64 fails TarError {
             fail TarError.InvalidPaxHeader
         }
         let d = u64.from(b - '0')
-        if acc > ((U64_MAX - d) / 10u64) {
+        if acc > ((u64.MAX - d) / 10u64) {
             fail TarError.InvalidPaxHeader
         }
         acc = (acc * 10u64) + d
@@ -891,7 +900,7 @@ fn parse_pax_records(data: view [u8], inout ov: PaxOverrides) needs Alloc fails 
             fail TarError.InvalidPaxHeader
         }
         let rec_len_u64 = parse_decimal_u64_strict(Slice.sub(data, pos, sp))?
-        if rec_len_u64 > u64.from(MAX_USIZE) {
+        if rec_len_u64 > u64.from(usize.MAX) {
             fail TarError.InvalidPaxHeader
         }
         let rec_len = usize.trunc(rec_len_u64)
@@ -910,7 +919,7 @@ fn parse_pax_records(data: view [u8], inout ov: PaxOverrides) needs Alloc fails 
             }
             eq_pos = eq_pos + 1usize
         }
-        if eq_pos >= (rec_end - 1usize) {
+        if (eq_pos == (sp + 1usize)) or (eq_pos >= (rec_end - 1usize)) {
             fail TarError.InvalidPaxHeader
         }
         let key = Slice.sub(data, sp + 1usize, eq_pos)
@@ -959,7 +968,9 @@ fn trim_cstr_slice(field: view [u8]) -> Str {
 
 fn verify_header_checksum(in blk: TarBlock) fails TarError {
     let chk_field = Slice.sub(Slice.as_view(blk.bytes), 148usize, 156usize)
-    let want = parse_octal_or_bin(chk_field)?
+    let want = parse_octal_or_bin(chk_field) catch |_| {
+        fail TarError.ChecksumMismatch
+    }
     var sum: u64 = 0u64
     for i in 0usize..TAR_BLOCK_SIZE {
         if (i >= 148usize) and (i < 156usize) {
@@ -1123,6 +1134,7 @@ impl[R: stream.Read] TarReader[R] {
         var gnu_name = String.new()
         var has_gnu_link = false
         var gnu_link = String.new()
+        var meta_count: usize = 0usize
 
         loop {
             var blk = TarBlock.{ ..zeroed }
@@ -1151,26 +1163,23 @@ impl[R: stream.Read] TarReader[R] {
             let raw_mtime = parse_octal_or_bin(Slice.sub(bv, 136usize, 148usize))?
             let tf = blk.bytes[156usize]
 
-            if tf == 'x' {
+            if (tf == 'x') or (tf == 'g') or (tf == 'L') or (tf == 'K') {
+                meta_count = meta_count + 1usize
+                if meta_count > MAX_CONSECUTIVE_META_HEADERS {
+                    fail TarError.InvalidHeader
+                }
                 let payload = read_meta_payload(inout self.inner, raw_size)?
-                parse_pax_records(Vec.as_slice(payload), inout local_pax)?
-                continue
-            }
-            if tf == 'g' {
-                let payload = read_meta_payload(inout self.inner, raw_size)?
-                parse_pax_records(Vec.as_slice(payload), inout self.global_pax)?
-                continue
-            }
-            if tf == 'L' {
-                let payload = read_meta_payload(inout self.inner, raw_size)?
-                gnu_name = String.from_str(trim_cstr_slice(Vec.as_slice(payload)))
-                has_gnu_name = true
-                continue
-            }
-            if tf == 'K' {
-                let payload = read_meta_payload(inout self.inner, raw_size)?
-                gnu_link = String.from_str(trim_cstr_slice(Vec.as_slice(payload)))
-                has_gnu_link = true
+                if tf == 'x' {
+                    parse_pax_records(Vec.as_slice(payload), inout local_pax)?
+                } else if tf == 'g' {
+                    parse_pax_records(Vec.as_slice(payload), inout self.global_pax)?
+                } else if tf == 'L' {
+                    gnu_name = String.from_str(trim_cstr_slice(Vec.as_slice(payload)))
+                    has_gnu_name = true
+                } else {
+                    gnu_link = String.from_str(trim_cstr_slice(Vec.as_slice(payload)))
+                    has_gnu_link = true
+                }
                 continue
             }
 
@@ -1302,7 +1311,7 @@ impl[R: stream.Read] TarReader[R] {
 
     // Reads all remaining bytes of the current entry incrementally into a byte vector.
     pub fn read_entry_to_vec(inout self: Self) -> Vec[u8] needs Alloc fails TarError {
-        if self.entry_rem > u64.from(MAX_USIZE) {
+        if self.entry_rem > u64.from(usize.MAX) {
             fail TarError.EntryTooLarge
         }
         var out = Vec.[u8].new()
@@ -1528,6 +1537,52 @@ test "tar USTAR PAX GNU extensions skip unread checksum and size cap" {
         0u64
     }
     assert(saw_neg_b256)
+
+    // Trailing non-padding bytes in octal field fail InvalidOctal, while NUL+space padding succeeds.
+    var saw_trailing_octal = false
+    let _ = parse_octal_or_bin("000123 xyz") catch |e| {
+        saw_trailing_octal = TarError.eq(in e, in TarError.InvalidOctal)
+        0u64
+    }
+    assert(saw_trailing_octal)
+    let nul_space_octal: [u8; 8] = ['0', '0', '0', '1', '2', '3', 0u8, ' ']
+    let parsed_oct = parse_octal_or_bin(Slice.as_view(nul_space_octal)) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert(parsed_oct == 83u64)
+
+    // Empty PAX key ("5 =a\n") fails InvalidPaxHeader.
+    var empty_key_pax = pax_empty()
+    var saw_empty_pax_key = false
+    let _ = (parse_pax_records("5 =a\n", inout empty_key_pax) catch |e| {
+        saw_empty_pax_key = TarError.eq(in e, in TarError.InvalidPaxHeader)
+    })
+    assert(saw_empty_pax_key)
+
+    // Non-octal checksum field maps to ChecksumMismatch.
+    var bad_chk_oct = build_ustar_block("badchk.txt", "", "", "", "", 420u32, 0u64, 0u64, 0u64, 0u64, '0')
+    bad_chk_oct.bytes[148usize] = 'Z'
+    var saw_bad_chk_oct = false
+    let _ = (verify_header_checksum(in bad_chk_oct) catch |e| {
+        saw_bad_chk_oct = TarError.eq(in e, in TarError.ChecksumMismatch)
+    })
+    assert(saw_bad_chk_oct)
+
+    // More than 64 consecutive metadata headers fail InvalidHeader.
+    var meta_flood = stream.Cursor.new()
+    let empty_pax_blk = build_ustar_block("PaxHeaders.0/flood", "", "", "", "", 420u32, 0u64, 0u64, 0u64, 0u64, 'x')
+    for _ in 0usize..(MAX_CONSECUTIVE_META_HEADERS + 1usize) {
+        let _ = (stream.write_all(inout meta_flood, Slice.as_view(empty_pax_blk.bytes)) catch |_| assert(false))
+    }
+    let _ = (stream.rewind(inout meta_flood) catch |_| assert(false))
+    var tr_flood = TarReader.[stream.Cursor].new(move meta_flood)
+    var saw_meta_flood = false
+    let _ = TarReader.[stream.Cursor].next_entry(inout tr_flood) catch |e| {
+        saw_meta_flood = TarError.eq(in e, in TarError.InvalidHeader)
+        Option.[TarHeader].None
+    }
+    assert(saw_meta_flood)
 
     // Unsafe hardlink target is rejected when require_safe_paths is enabled.
     var tw_hl = TarWriter.[stream.Cursor].new(stream.Cursor.new())

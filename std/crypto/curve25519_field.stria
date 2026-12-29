@@ -1,0 +1,229 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/crypto/curve25519_field
+
+// Constant-time GF(2^255 - 19) field arithmetic shared by X25519 and Ed25519.
+
+import std/crypto/ct as ct
+
+// Element of GF(2^255 - 19) represented as 16 signed 16-bit-radix limbs.
+@flat
+pub struct Fe {
+    limbs: [i64; 16],
+}
+
+@flat
+struct WideProd {
+    limbs: [i64; 31],
+}
+
+@flat
+struct Buf32 {
+    bytes: [u8; 32],
+}
+
+// Returns the additive identity 0 in GF(2^255 - 19).
+pub fn zero() -> Fe {
+    Fe.{ ..zeroed }
+}
+
+// Returns the multiplicative identity 1 in GF(2^255 - 19).
+pub fn one() -> Fe {
+    var r = Fe.{ ..zeroed }
+    r.limbs[0usize] = 1i64
+    r
+}
+
+// Constructs a field element from 16 signed 16-bit-radix limbs.
+pub fn from_limbs(vals: [i64; 16]) -> Fe {
+    Fe.{ limbs: vals }
+}
+
+// Decodes a 32-byte little-endian integer into GF(2^255 - 19), clearing bit 255.
+pub fn unpack(n: [u8; 32]) -> Fe {
+    var o = Fe.{ ..zeroed }
+    for i in 0usize..16usize {
+        o.limbs[i] = i64.from(n[2usize * i]) +% (i64.from(n[(2usize * i) + 1usize]) << 8i64)
+    }
+    o.limbs[15usize] = o.limbs[15usize] & 0x7FFFi64
+    o
+}
+
+// Propagates carries across all 16 limbs with reduction modulo 2^255 - 19.
+pub fn carry(inout o: Fe) {
+    for i in 0usize..16usize {
+        o.limbs[i] = o.limbs[i] +% 65536i64
+        let c = o.limbs[i] >> 16i64
+        if i < 15usize {
+            o.limbs[i + 1usize] = o.limbs[i + 1usize] +% (c -% 1i64)
+        } else {
+            o.limbs[0usize] = o.limbs[0usize] +% ((c -% 1i64) *% 38i64)
+        }
+        o.limbs[i] = o.limbs[i] -% (c << 16i64)
+    }
+}
+
+// Swaps p and q in constant time when b == 1 (requires b in {0, 1}).
+pub fn cswap(inout p: Fe, inout q: Fe, b: i64) {
+    let c = 0i64 -% b
+    for i in 0usize..16usize {
+        let t = c & (p.limbs[i] ^ q.limbs[i])
+        p.limbs[i] = p.limbs[i] ^ t
+        q.limbs[i] = q.limbs[i] ^ t
+    }
+}
+
+// Computes a + b in GF(2^255 - 19).
+pub fn add(a: Fe, b: Fe) -> Fe {
+    var o = Fe.{ ..zeroed }
+    for i in 0usize..16usize {
+        o.limbs[i] = a.limbs[i] +% b.limbs[i]
+    }
+    o
+}
+
+// Computes a - b in GF(2^255 - 19).
+pub fn sub(a: Fe, b: Fe) -> Fe {
+    var o = Fe.{ ..zeroed }
+    for i in 0usize..16usize {
+        o.limbs[i] = a.limbs[i] -% b.limbs[i]
+    }
+    o
+}
+
+// Computes -a in GF(2^255 - 19).
+pub fn neg(a: Fe) -> Fe {
+    sub(zero(), a)
+}
+
+// Computes a * b in GF(2^255 - 19) with two carry-reduction steps.
+pub fn mul(a: Fe, b: Fe) -> Fe {
+    var t = WideProd.{ ..zeroed }
+    for i in 0usize..16usize {
+        for j in 0usize..16usize {
+            t.limbs[i + j] = t.limbs[i + j] +% (a.limbs[i] *% b.limbs[j])
+        }
+    }
+    for i in 0usize..15usize {
+        t.limbs[i] = t.limbs[i] +% (38i64 *% t.limbs[i + 16usize])
+    }
+    var o = Fe.{ ..zeroed }
+    for i in 0usize..16usize {
+        o.limbs[i] = t.limbs[i]
+    }
+    carry(inout o)
+    carry(inout o)
+    o
+}
+
+// Computes a^2 in GF(2^255 - 19).
+pub fn sq(a: Fe) -> Fe {
+    mul(a, a)
+}
+
+// Computes the multiplicative inverse x^(p - 2) in GF(2^255 - 19) (returns 0 for x == 0).
+pub fn inv(x: Fe) -> Fe {
+    var c = x
+    var a: i32 = 253
+    loop {
+        if a < 0 {
+            break
+        }
+        c = sq(c)
+        if (a != 2) and (a != 4) {
+            c = mul(c, x)
+        }
+        a = a - 1
+    }
+    c
+}
+
+// Computes x^((p - 5) / 8) = x^(2^252 - 3) in GF(2^255 - 19) for Ed25519 square roots.
+pub fn pow2523(x: Fe) -> Fe {
+    var c = x
+    var a: i32 = 250
+    loop {
+        if a < 0 {
+            break
+        }
+        c = sq(c)
+        if a != 1 {
+            c = mul(c, x)
+        }
+        a = a - 1
+    }
+    c
+}
+
+// Reduces n canonically modulo 2^255 - 19 and encodes it as 32 little-endian bytes.
+pub fn pack(n: Fe) -> [u8; 32] {
+    var t = n
+    carry(inout t)
+    carry(inout t)
+    carry(inout t)
+    var m = Fe.{ ..zeroed }
+    for _j in 0usize..2usize {
+        m.limbs[0usize] = t.limbs[0usize] -% 0xFFEDi64
+        for i in 1usize..15usize {
+            m.limbs[i] = (t.limbs[i] -% 0xFFFFi64) -% ((m.limbs[i - 1usize] >> 16i64) & 1i64)
+            m.limbs[i - 1usize] = m.limbs[i - 1usize] & 0xFFFFi64
+        }
+        m.limbs[15usize] = (t.limbs[15usize] -% 0x7FFFi64) -% ((m.limbs[14usize] >> 16i64) & 1i64)
+        let b = (m.limbs[15usize] >> 16i64) & 1i64
+        m.limbs[14usize] = m.limbs[14usize] & 0xFFFFi64
+        cswap(inout t, inout m, 1i64 -% b)
+    }
+    var out = Buf32.{ ..zeroed }
+    for i in 0usize..16usize {
+        out.bytes[2usize * i] = u8.trunc(t.limbs[i] & 0xFFi64)
+        out.bytes[(2usize * i) + 1usize] = u8.trunc((t.limbs[i] >> 8i64) & 0xFFi64)
+    }
+    out.bytes
+}
+
+// Reports whether a reduces to zero in GF(2^255 - 19) in constant time.
+pub fn is_zero(a: Fe) -> bool {
+    let packed = pack(a)
+    let zeros = Buf32.{ ..zeroed }
+    ct.eq_bytes(Slice.as_view(packed), Slice.as_view(zeros.bytes))
+}
+
+test "curve25519 field identities inverse canonical reduction and cswap" {
+    assert(is_zero(zero()))
+    assert(!is_zero(one()))
+
+    // a + (-a) == 0 and a * inv(a) == 1.
+    var raw = Buf32.{ ..zeroed }
+    raw.bytes[0usize] = 42u8
+    raw.bytes[1usize] = 0x13u8
+    raw.bytes[31usize] = 0x55u8
+    let a = unpack(raw.bytes)
+    assert(is_zero(add(a, neg(a))))
+    let a_inv = inv(a)
+    let prod = pack(mul(a, a_inv))
+    let one_bytes = pack(one())
+    assert(ct.eq_bytes(Slice.as_view(prod), Slice.as_view(one_bytes)))
+
+    // p = 2^255 - 19 packs canonically to zero.
+    var p_bytes = Buf32.{ ..zeroed }
+    p_bytes.bytes[0usize] = 0xEDu8
+    for i in 1usize..31usize {
+        p_bytes.bytes[i] = 0xFFu8
+    }
+    p_bytes.bytes[31usize] = 0x7Fu8
+    assert(is_zero(unpack(p_bytes.bytes)))
+
+    // cswap swaps on b == 1 and leaves unchanged on b == 0.
+    let a_bytes = pack(a)
+    var x = a
+    var y = one()
+    cswap(inout x, inout y, 0i64)
+    let x0_bytes = pack(x)
+    assert(ct.eq_bytes(Slice.as_view(x0_bytes), Slice.as_view(a_bytes)))
+    cswap(inout x, inout y, 1i64)
+    let x1_bytes = pack(x)
+    let y1_bytes = pack(y)
+    assert(ct.eq_bytes(Slice.as_view(x1_bytes), Slice.as_view(one_bytes)))
+    assert(ct.eq_bytes(Slice.as_view(y1_bytes), Slice.as_view(a_bytes)))
+}

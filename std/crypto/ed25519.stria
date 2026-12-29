@@ -4,6 +4,7 @@
 module std/crypto/ed25519
 
 import std/crypto/ct as ct
+import std/crypto/curve25519_field as fe
 import std/crypto/sha512 as sha512
 
 const ED_D: [i64; 16] = [
@@ -40,26 +41,16 @@ const ED_L: [u8; 32] = [
 ]
 
 @flat
-struct Gf {
-    limbs: [i64; 16],
-}
-
-@flat
-struct WideProd {
-    limbs: [i64; 31],
-}
-
-@flat
 struct ScalarWide {
     bytes: [i64; 64],
 }
 
 @flat
 struct Point {
-    x: Gf,
-    y: Gf,
-    z: Gf,
-    t: Gf,
+    x: fe.Fe,
+    y: fe.Fe,
+    z: fe.Fe,
+    t: fe.Fe,
 }
 
 @flat
@@ -78,191 +69,49 @@ struct Buf64 {
     bytes: [u8; 64],
 }
 
-fn gf_zero() -> Gf {
-    Gf.{ ..zeroed }
-}
-
-fn gf_one() -> Gf {
-    var r = Gf.{ ..zeroed }
-    r.limbs[0usize] = 1i64
-    r
-}
-
-fn gf_from_const(vals: [i64; 16]) -> Gf {
-    Gf.{ limbs: vals }
-}
-
-fn gf_carry(inout o: Gf) {
-    for i in 0usize..16usize {
-        o.limbs[i] = o.limbs[i] +% 65536i64
-        let c = o.limbs[i] >> 16i64
-        if i < 15usize {
-            o.limbs[i + 1usize] = o.limbs[i + 1usize] +% (c -% 1i64)
-        } else {
-            o.limbs[0usize] = o.limbs[0usize] +% ((c -% 1i64) *% 38i64)
-        }
-        o.limbs[i] = o.limbs[i] -% (c << 16i64)
-    }
-}
-
-fn gf_sel(inout p: Gf, inout q: Gf, b: i64) {
-    let c = 0i64 -% b
-    for i in 0usize..16usize {
-        let t = c & (p.limbs[i] ^ q.limbs[i])
-        p.limbs[i] = p.limbs[i] ^ t
-        q.limbs[i] = q.limbs[i] ^ t
-    }
-}
-
-fn gf_add(a: Gf, b: Gf) -> Gf {
-    var o = Gf.{ ..zeroed }
-    for i in 0usize..16usize {
-        o.limbs[i] = a.limbs[i] +% b.limbs[i]
-    }
-    o
-}
-
-fn gf_sub(a: Gf, b: Gf) -> Gf {
-    var o = Gf.{ ..zeroed }
-    for i in 0usize..16usize {
-        o.limbs[i] = a.limbs[i] -% b.limbs[i]
-    }
-    o
-}
-
-fn gf_neg(a: Gf) -> Gf {
-    gf_sub(gf_zero(), a)
-}
-
-fn gf_mul(a: Gf, b: Gf) -> Gf {
-    var t = WideProd.{ ..zeroed }
-    for i in 0usize..16usize {
-        for j in 0usize..16usize {
-            t.limbs[i + j] = t.limbs[i + j] +% (a.limbs[i] *% b.limbs[j])
-        }
-    }
-    for i in 0usize..15usize {
-        t.limbs[i] = t.limbs[i] +% (38i64 *% t.limbs[i + 16usize])
-    }
-    var o = Gf.{ ..zeroed }
-    for i in 0usize..16usize {
-        o.limbs[i] = t.limbs[i]
-    }
-    gf_carry(inout o)
-    gf_carry(inout o)
-    o
-}
-
-fn gf_sq(a: Gf) -> Gf {
-    gf_mul(a, a)
-}
-
-fn gf_inv(x: Gf) -> Gf {
-    var c = x
-    var a: i32 = 253
-    loop {
-        if a < 0 {
-            break
-        }
-        c = gf_sq(c)
-        if (a != 2) and (a != 4) {
-            c = gf_mul(c, x)
-        }
-        a = a - 1
-    }
-    c
-}
-
-fn gf_pow2523(x: Gf) -> Gf {
-    var c = x
-    var a: i32 = 250
-    loop {
-        if a < 0 {
-            break
-        }
-        c = gf_sq(c)
-        if a != 1 {
-            c = gf_mul(c, x)
-        }
-        a = a - 1
-    }
-    c
-}
-
-fn gf_pack(n: Gf) -> [u8; 32] {
-    var t = n
-    gf_carry(inout t)
-    gf_carry(inout t)
-    gf_carry(inout t)
-    var m = Gf.{ ..zeroed }
-    for _j in 0usize..2usize {
-        m.limbs[0usize] = t.limbs[0usize] -% 0xFFEDi64
-        for i in 1usize..15usize {
-            m.limbs[i] = (t.limbs[i] -% 0xFFFFi64) -% ((m.limbs[i - 1usize] >> 16i64) & 1i64)
-            m.limbs[i - 1usize] = m.limbs[i - 1usize] & 0xFFFFi64
-        }
-        m.limbs[15usize] = (t.limbs[15usize] -% 0x7FFFi64) -% ((m.limbs[14usize] >> 16i64) & 1i64)
-        let b = (m.limbs[15usize] >> 16i64) & 1i64
-        m.limbs[14usize] = m.limbs[14usize] & 0xFFFFi64
-        gf_sel(inout t, inout m, 1i64 -% b)
-    }
-    var out = Buf32.{ ..zeroed }
-    for i in 0usize..16usize {
-        out.bytes[2usize * i] = u8.trunc(t.limbs[i] & 0xFFi64)
-        out.bytes[(2usize * i) + 1usize] = u8.trunc((t.limbs[i] >> 8i64) & 0xFFi64)
-    }
-    out.bytes
-}
-
-fn gf_is_zero(a: Gf) -> bool {
-    let packed = gf_pack(a)
-    let zeros = Buf32.{ ..zeroed }
-    ct.eq_bytes(Slice.as_view(packed), Slice.as_view(zeros.bytes))
-}
-
 fn point_neutral() -> Point {
     Point.{
-        x: gf_zero(),
-        y: gf_one(),
-        z: gf_one(),
-        t: gf_zero(),
+        x: fe.zero(),
+        y: fe.one(),
+        z: fe.one(),
+        t: fe.zero(),
     }
 }
 
 fn point_base() -> Point {
-    let bx = gf_from_const(ED_BX)
-    let by = gf_from_const(ED_BY)
+    let bx = fe.from_limbs(ED_BX)
+    let by = fe.from_limbs(ED_BY)
     Point.{
         x: bx,
         y: by,
-        z: gf_one(),
-        t: gf_mul(bx, by),
+        z: fe.one(),
+        t: fe.mul(bx, by),
     }
 }
 
 fn point_cswap(inout p: Point, inout q: Point, b: i64) {
-    gf_sel(inout p.x, inout q.x, b)
-    gf_sel(inout p.y, inout q.y, b)
-    gf_sel(inout p.z, inout q.z, b)
-    gf_sel(inout p.t, inout q.t, b)
+    fe.cswap(inout p.x, inout q.x, b)
+    fe.cswap(inout p.y, inout q.y, b)
+    fe.cswap(inout p.z, inout q.z, b)
+    fe.cswap(inout p.t, inout q.t, b)
 }
 
 fn point_add(inout p: Point, q: Point) {
-    let a = gf_mul(gf_sub(p.y, p.x), gf_sub(q.y, q.x))
-    let b = gf_mul(gf_add(p.y, p.x), gf_add(q.y, q.x))
-    let d2 = gf_from_const(ED_D2)
-    let c = gf_mul(gf_mul(p.t, q.t), d2)
-    let zz = gf_mul(p.z, q.z)
-    let d = gf_add(zz, zz)
-    let e = gf_sub(b, a)
-    let f = gf_sub(d, c)
-    let g = gf_add(d, c)
-    let h = gf_add(b, a)
+    let a = fe.mul(fe.sub(p.y, p.x), fe.sub(q.y, q.x))
+    let b = fe.mul(fe.add(p.y, p.x), fe.add(q.y, q.x))
+    let d2 = fe.from_limbs(ED_D2)
+    let c = fe.mul(fe.mul(p.t, q.t), d2)
+    let zz = fe.mul(p.z, q.z)
+    let d = fe.add(zz, zz)
+    let e = fe.sub(b, a)
+    let f = fe.sub(d, c)
+    let g = fe.add(d, c)
+    let h = fe.add(b, a)
 
-    p.x = gf_mul(e, f)
-    p.y = gf_mul(h, g)
-    p.t = gf_mul(e, h)
-    p.z = gf_mul(g, f)
+    p.x = fe.mul(e, f)
+    p.y = fe.mul(h, g)
+    p.t = fe.mul(e, h)
+    p.z = fe.mul(g, f)
 }
 
 fn point_scalarmult(base: Point, scalar: view [u8]) -> Point {
@@ -288,11 +137,11 @@ fn point_scalarmult(base: Point, scalar: view [u8]) -> Point {
 }
 
 fn point_pack(p: Point) -> [u8; 32] {
-    let zi = gf_inv(p.z)
-    let tx = gf_mul(p.x, zi)
-    let ty = gf_mul(p.y, zi)
-    var out = gf_pack(ty)
-    let x_bytes = gf_pack(tx)
+    let zi = fe.inv(p.z)
+    let tx = fe.mul(p.x, zi)
+    let ty = fe.mul(p.y, zi)
+    var out = fe.pack(ty)
+    let x_bytes = fe.pack(tx)
     let sign = (x_bytes[0usize] & 1u8) << 7u8
     out[31usize] = out[31usize] | sign
     out
@@ -316,39 +165,35 @@ fn point_unpack_strict(encoded: [u8; 32]) -> UnpackResult {
     if !is_canonical_field_bytes(encoded) {
         return UnpackResult.{ ok: false, point: point_neutral() }
     }
-    var y = Gf.{ ..zeroed }
-    for i in 0usize..16usize {
-        y.limbs[i] = i64.from(encoded[2usize * i]) +% (i64.from(encoded[(2usize * i) + 1usize]) << 8i64)
-    }
-    y.limbs[15usize] = y.limbs[15usize] & 0x7FFFi64
+    let y = fe.unpack(encoded)
 
-    let y2 = gf_sq(y)
-    let u = gf_sub(y2, gf_one())
-    let d = gf_from_const(ED_D)
-    let v = gf_add(gf_mul(d, y2), gf_one())
+    let y2 = fe.sq(y)
+    let u = fe.sub(y2, fe.one())
+    let d = fe.from_limbs(ED_D)
+    let v = fe.add(fe.mul(d, y2), fe.one())
 
-    let v2 = gf_sq(v)
-    let v3 = gf_mul(v2, v)
-    let v7 = gf_mul(gf_sq(v3), v)
-    var x = gf_mul(gf_mul(u, v3), gf_pow2523(gf_mul(u, v7)))
+    let v2 = fe.sq(v)
+    let v3 = fe.mul(v2, v)
+    let v7 = fe.mul(fe.sq(v3), v)
+    var x = fe.mul(fe.mul(u, v3), fe.pow2523(fe.mul(u, v7)))
 
-    let chk1 = gf_sub(gf_mul(v, gf_sq(x)), u)
-    if !gf_is_zero(chk1) {
-        x = gf_mul(x, gf_from_const(ED_I))
-        let chk2 = gf_sub(gf_mul(v, gf_sq(x)), u)
-        if !gf_is_zero(chk2) {
+    let chk1 = fe.sub(fe.mul(v, fe.sq(x)), u)
+    if !fe.is_zero(chk1) {
+        x = fe.mul(x, fe.from_limbs(ED_I))
+        let chk2 = fe.sub(fe.mul(v, fe.sq(x)), u)
+        if !fe.is_zero(chk2) {
             return UnpackResult.{ ok: false, point: point_neutral() }
         }
     }
 
     let sign = (encoded[31usize] >> 7u8) & 1u8
-    let x_bytes = gf_pack(x)
+    let x_bytes = fe.pack(x)
     let zeros = Buf32.{ ..zeroed }
     if ct.eq_bytes(Slice.as_view(x_bytes), Slice.as_view(zeros.bytes)) and (sign == 1u8) {
         return UnpackResult.{ ok: false, point: point_neutral() }
     }
     if (x_bytes[0usize] & 1u8) != sign {
-        x = gf_neg(x)
+        x = fe.neg(x)
     }
 
     UnpackResult.{
@@ -356,8 +201,8 @@ fn point_unpack_strict(encoded: [u8; 32]) -> UnpackResult {
         point: Point.{
             x: x,
             y: y,
-            z: gf_one(),
-            t: gf_mul(x, y),
+            z: fe.one(),
+            t: fe.mul(x, y),
         },
     }
 }
@@ -548,10 +393,10 @@ pub fn verify(pub_key: [u8; 32], msg: view [u8], sig: [u8; 64]) -> bool {
     let k = reduce_hash_mod_l(k_digest)
 
     let neg_a = Point.{
-        x: gf_neg(pub_dec.point.x),
+        x: fe.neg(pub_dec.point.x),
         y: pub_dec.point.y,
         z: pub_dec.point.z,
-        t: gf_neg(pub_dec.point.t),
+        t: fe.neg(pub_dec.point.t),
     }
 
     var lhs = point_scalarmult(point_base(), Slice.as_view(s_enc.bytes))
