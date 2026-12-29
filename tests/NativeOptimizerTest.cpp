@@ -5177,6 +5177,1244 @@ pub fn main() -> i32 needs Alloc {
     EXPECT_NE(runSc.stderrText.find("index out of bounds"), std::string::npos) << runSc.stderrText;
 }
 
+TEST(NativeOptimizerTest, DirectCallArgMarshalingSoundnessAndDisassembly)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_direct_arg_marshal");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& nativeCompiler = selfHost->native;
+
+    // 1. Verify strict left-to-right evaluation when later arguments mutate earlier locals.
+    constexpr std::string_view kSoundSrc = R"(
+module direct_arg_sound
+
+import std/io as io
+
+@flat
+struct Pair {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+fn bump(inout x: u64, delta: u64) -> u64 {
+    x = x +% delta
+    x
+}
+
+fn combine6(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    var acc: u64 = 14695981039346656037u64
+    for i in 0u64..4u64 {
+        acc = (acc ^ (a +% i)) *% 1099511628211u64
+        acc = (acc ^ (b +% i)) *% 1099511628211u64
+        acc = (acc ^ (c +% i)) *% 1099511628211u64
+        acc = (acc ^ (d +% i)) *% 1099511628211u64
+        acc = (acc ^ (e +% i)) *% 1099511628211u64
+        acc = (acc ^ (f +% i)) *% 1099511628211u64
+    }
+    acc
+}
+
+fn sum_pair_and_args(in p: Pair, inout slot: u64, k1: u64, k2: u64) -> u64 {
+    var acc: u64 = p.a +% p.b +% p.c +% slot
+    for i in 0u64..4u64 {
+        acc = (acc *% 31u64) +% k1 +% k2 +% i
+    }
+    slot = slot +% 3u64
+    acc
+}
+
+pub fn main() -> i32 {
+    var x: u64 = 10u64
+    let r1 = combine6(x, bump(inout x, 5u64), x, bump(inout x, 7u64), x, 99u64)
+    var p = Pair.{ a: 11u64, b: 22u64, c: 33u64 }
+    var q = Pair.{ a: 44u64, b: 55u64, c: 66u64 }
+    var s: u64 = 100u64
+    let r2 = sum_pair_and_args(in p, inout s, 42u64, x)
+    let r3 = sum_pair_and_args(in p, inout q.b, s, 7u64)
+    io.println(r1)
+    io.println(r2)
+    io.println(r3)
+    io.println(x)
+    io.println(s)
+    io.println(q.b)
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "direct_arg_sound.stria";
+    const auto cPath = guard.path() / "direct_arg_sound.c";
+    const auto cBin = guard.path() / "direct_arg_sound_c11";
+    const auto natBin = guard.path() / "direct_arg_sound_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSoundSrc));
+
+    {
+        const ProcResult emitC =
+            runCommand({nativeCompiler.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
+        ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+        EXPECT_TRUE(emitC.stderrText.empty()) << emitC.stderrText;
+        std::string cErr;
+        ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(cPath, compilers[0], cBin, cErr)) << cErr;
+    }
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildNat =
+            runCommand({nativeCompiler.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+        EXPECT_TRUE(buildNat.stderrText.empty()) << buildNat.stderrText;
+    }
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    ASSERT_EQ(runC.exitCode, 0) << runC.stderrText;
+    EXPECT_TRUE(runC.stderrText.empty()) << runC.stderrText;
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    // Native evaluates combine6(x, bump(inout x, 5), x, bump(inout x, 7), x, 99) strictly left-to-right.
+    EXPECT_EQ(runNat.stdoutText, "1486768576204340241\n155275688\n115133307\n22\n103\n58\n");
+    // Compare the non-aliasing tail lines against C11 as well.
+    const size_t natNl = runNat.stdoutText.find('\n');
+    const size_t cNl = runC.stdoutText.find('\n');
+    ASSERT_NE(natNl, std::string::npos);
+    ASSERT_NE(cNl, std::string::npos);
+    EXPECT_EQ(runNat.stdoutText.substr(natNl), runC.stdoutText.substr(cNl));
+
+    // 2. Verify trivial direct-call arguments load straight into SysV GP registers without stack spills.
+    constexpr std::string_view kDisSrc = R"(
+module direct_arg_dis
+
+@flat
+struct Pair24 {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+fn non_inline_sink(in p: Pair24, x: u64, k1: u64, k2: u64) -> u64 {
+    var acc: u64 = p.a +% p.b +% p.c
+    for i in 0u64..8u64 {
+        acc = (acc *% 131u64) +% x +% k1 +% k2 +% i
+    }
+    acc
+}
+
+fn forward_direct(in p: Pair24, x: u64) -> u64 {
+    let a = non_inline_sink(in p, x, 42u64, 7u64)
+    let b = non_inline_sink(in p, x, 99u64, 13u64)
+    a +% b
+}
+
+pub fn main() -> i32 {
+    let p = Pair24.{ a: 1u64, b: 2u64, c: 3u64 }
+    if forward_direct(in p, 5u64) != 0u64 { 0 } else { 1 }
+}
+)";
+    const auto disSrcPath = guard.path() / "direct_arg_dis.stria";
+    const auto disBin = guard.path() / "direct_arg_dis_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(disSrcPath, kDisSrc));
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildDis =
+            runCommand({nativeCompiler.string(), "build-native", disSrcPath.string(), "-o", disBin.string()});
+        ASSERT_EQ(buildDis.exitCode, 0) << buildDis.stderrText;
+        EXPECT_TRUE(buildDis.stderrText.empty()) << buildDis.stderrText;
+    }
+    const ProcResult runDis = runCommand({disBin.string()});
+    EXPECT_EQ(runDis.exitCode, 0) << runDis.stderrText;
+    EXPECT_TRUE(runDis.stderrText.empty()) << runDis.stderrText;
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleElfExecSegment(disBin, guard.path(), "direct_arg_dis");
+        ASSERT_FALSE(dis.empty());
+        const size_t mainPush = dis.rfind("push   rbp");
+        ASSERT_NE(mainPush, std::string::npos);
+        ASSERT_GT(mainPush, 0U);
+        const size_t fnPush = dis.rfind("push   rbp", mainPush - 1U);
+        ASSERT_NE(fnPush, std::string::npos);
+        const std::string_view fnAsm = std::string_view(dis).substr(fnPush, mainPush - fnPush);
+        const size_t firstCall = fnAsm.find("\tcall ");
+        ASSERT_NE(firstCall, std::string_view::npos) << fnAsm;
+        const std::string_view preCall = fnAsm.substr(0U, firstCall);
+        EXPECT_NE(preCall.find("0x2a"), std::string_view::npos) << fnAsm;
+        EXPECT_NE(preCall.find("0x7"), std::string_view::npos) << fnAsm;
+        EXPECT_EQ(preCall.find("mov    QWORD PTR [rbp-"), std::string_view::npos)
+            << "forward_direct must marshal trivial GP args directly without spilling to [rbp-]:\n"
+            << fnAsm;
+    }
+}
+
+TEST(NativeOptimizerTest, DestinationSretAndAggregateMoveCopyElision)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_dest_sret_elision");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& nativeCompiler = selfHost->native;
+
+    // 1. Verify direct sret, return move, and Option.Some construction with zero leaks or double drops.
+    constexpr std::string_view kSrc = R"(
+module dest_sret_elision
+
+import std/io as io
+import std/mem as mem
+
+struct Record {
+    tag: u64,
+    name: String,
+    items: Vec[String],
+}
+
+fn make_record(tag: u64, label: Str) -> Record needs Alloc {
+    var items = Vec.[String].with_capacity(4usize)
+    Vec.push(inout items, String.from_str(label))
+    Vec.push(inout items, String.fmt("{}-{}", label, tag))
+    Record.{
+        tag: tag,
+        name: String.from_str(label),
+        items: move items,
+    }
+}
+
+fn return_moved_record(tag: u64, early: bool) -> Record needs Alloc {
+    let scratch = String.from_str("ephemeral-local")
+    let rec = make_record(tag, "moved-rec")
+    if early {
+        return move rec
+    }
+    var extra = make_record(tag +% u64.from(String.len(scratch)), "tail-rec")
+    Vec.push(inout extra.items, String.from_str("tail-extra"))
+    move extra
+}
+
+fn make_opt_record(tag: u64, present: bool) -> Option[Record] needs Alloc {
+    if !present {
+        return Option.None
+    }
+    Option.Some(Record.{
+        tag: tag,
+        name: String.fmt("opt-{}", tag),
+        items: Vec.[String].new(),
+    })
+}
+
+fn forward_opt_record(tag: u64, present: bool) -> Option[Record] needs Alloc {
+    make_opt_record(tag +% 1u64, present)
+}
+
+pub fn main() -> i32 needs Alloc {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 4096usize)
+    var acc: u64 = 0u64
+    with Alloc = ta {
+        let r1 = make_record(10u64, "direct-let")
+        var r2 = return_moved_record(20u64, true)
+        let r3 = return_moved_record(30u64, false)
+        let o1 = forward_opt_record(40u64, true)
+        let o2 = forward_opt_record(50u64, false)
+        Vec.push(inout r2.items, String.from_str("mut-var"))
+        acc = r1.tag +% r2.tag +% r3.tag +% u64.from(Vec.len(r1.items)) +% u64.from(Vec.len(r2.items)) +% u64.from(Vec.len(r3.items))
+        match o1 {
+            .Some(rec) => { acc = acc +% rec.tag +% u64.from(String.len(rec.name)) }
+            .None => {}
+        }
+        match o2 {
+            .Some(rec) => { acc = acc +% rec.tag }
+            .None => { acc = acc +% 7u64 }
+        }
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+    io.println(acc)
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "dest_sret_elision.stria";
+    const auto cPath = guard.path() / "dest_sret_elision.c";
+    const auto cBin = guard.path() / "dest_sret_elision_c11";
+    const auto natBin = guard.path() / "dest_sret_elision_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    {
+        const ProcResult emitC =
+            runCommand({nativeCompiler.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
+        ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+        EXPECT_TRUE(emitC.stderrText.empty()) << emitC.stderrText;
+        std::string cErr;
+        ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(cPath, compilers[0], cBin, cErr)) << cErr;
+    }
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildNat =
+            runCommand({nativeCompiler.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+        EXPECT_TRUE(buildNat.stderrText.empty()) << buildNat.stderrText;
+    }
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    ASSERT_EQ(runC.exitCode, 0) << runC.stderrText;
+    EXPECT_TRUE(runC.stderrText.empty()) << runC.stderrText;
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
+
+    // 2. Verify Option.Some(BigPod.{...}) constructs straight into caller sret with zero memcpy calls.
+    constexpr std::string_view kDisSrc = R"(
+module dest_sret_dis
+
+@flat
+struct BigPod {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+}
+
+fn make_opt_pod(x: u64, y: u64) -> Option[BigPod] {
+    Option.Some(BigPod.{ a: x, b: y, c: x +% y, d: x ^ y, e: 99u64 })
+}
+
+pub fn main() -> i32 {
+    let o = make_opt_pod(11u64, 22u64)
+    match o {
+        .Some(p) => { if (p.c == 33u64) and (p.e == 99u64) { 0 } else { 1 } }
+        .None => 2
+    }
+}
+)";
+    const auto disSrcPath = guard.path() / "dest_sret_dis.stria";
+    const auto disBin = guard.path() / "dest_sret_dis_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(disSrcPath, kDisSrc));
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildDis =
+            runCommand({nativeCompiler.string(), "build-native", disSrcPath.string(), "-o", disBin.string()});
+        ASSERT_EQ(buildDis.exitCode, 0) << buildDis.stderrText;
+        EXPECT_TRUE(buildDis.stderrText.empty()) << buildDis.stderrText;
+    }
+    const ProcResult runDis = runCommand({disBin.string()});
+    EXPECT_EQ(runDis.exitCode, 0) << runDis.stderrText;
+    EXPECT_TRUE(runDis.stderrText.empty()) << runDis.stderrText;
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleElfExecSegment(disBin, guard.path(), "dest_sret_dis");
+        ASSERT_FALSE(dis.empty());
+        const size_t mainPush = dis.rfind("push   rbp");
+        ASSERT_NE(mainPush, std::string::npos);
+        ASSERT_GT(mainPush, 0U);
+        const size_t fnPush = dis.rfind("push   rbp", mainPush - 1U);
+        ASSERT_NE(fnPush, std::string::npos);
+        const std::string_view fnAsm = std::string_view(dis).substr(fnPush, mainPush - fnPush);
+        EXPECT_NE(fnAsm.find("0x63"), std::string_view::npos) << fnAsm;
+        EXPECT_NE(fnAsm.find("\txor "), std::string_view::npos) << fnAsm;
+        EXPECT_NE(fnAsm.find("\tret"), std::string_view::npos) << fnAsm;
+        EXPECT_EQ(fnAsm.find("\tcall "), std::string_view::npos)
+            << "make_opt_pod must write Option.Some(BigPod.{...}) straight into sret with no rt.memcpy call:\n"
+            << fnAsm;
+    }
+}
+
+TEST(NativeOptimizerTest, LeafLoopExtendedGpBorrowOuterSvdHoistAndBoidsParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_outer_svd_boids");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& nativeCompiler = selfHost->native;
+
+    // 1. Verify outer-loop struct_vec_dom hoisting and 5-column extended GP borrowing match C11.
+    constexpr std::string_view kNestedSrc = R"(
+module outer_svd_probe
+
+import std/io as io
+
+struct Sim {
+    next: Vec[i32],
+    px: Vec[f32],
+    py: Vec[f32],
+    vx: Vec[f32],
+    vy: Vec[f32],
+}
+
+fn nested_walk(in s: Sim, start: i32) -> f32 {
+    var acc: f32 = 0.0f32
+    for ry in 0usize..3usize {
+        for rx in 0usize..3usize {
+            var j_i32 = start
+            var seen: u32 = 0u32
+            loop {
+                if (j_i32 < 0) or (seen >= 8u32) {
+                    break
+                }
+                let j = usize.from(j_i32)
+                j_i32 = s.next[j]
+                let dx = s.px[j] - f32.from(rx)
+                let dy = s.py[j] - f32.from(ry)
+                acc = acc + dx + dy + s.vx[j] + s.vy[j]
+                seen = seen + 1u32
+            }
+        }
+    }
+    acc
+}
+
+pub fn main() -> i32 needs Alloc {
+    var s = Sim.{
+        next: Vec.[i32].new(),
+        px: Vec.[f32].new(),
+        py: Vec.[f32].new(),
+        vx: Vec.[f32].new(),
+        vy: Vec.[f32].new(),
+    }
+    Vec.push(inout s.next, 1)
+    Vec.push(inout s.next, 2)
+    Vec.push(inout s.next, -1)
+    Vec.push(inout s.px, 1.0f32)
+    Vec.push(inout s.px, 2.0f32)
+    Vec.push(inout s.px, 3.0f32)
+    Vec.push(inout s.py, 4.0f32)
+    Vec.push(inout s.py, 5.0f32)
+    Vec.push(inout s.py, 6.0f32)
+    Vec.push(inout s.vx, 0.25f32)
+    Vec.push(inout s.vx, 0.5f32)
+    Vec.push(inout s.vx, 0.75f32)
+    Vec.push(inout s.vy, 1.25f32)
+    Vec.push(inout s.vy, 1.5f32)
+    Vec.push(inout s.vy, 1.75f32)
+    io.println(bitcast.[u32](nested_walk(in s, 0)))
+    0
+}
+)";
+    const auto nestedSrcPath = guard.path() / "outer_svd_probe.stria";
+    const auto nestedCPath = guard.path() / "outer_svd_probe.c";
+    const auto nestedCBin = guard.path() / "outer_svd_probe_c11";
+    const auto nestedNatBin = guard.path() / "outer_svd_probe_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(nestedSrcPath, kNestedSrc));
+    {
+        const ProcResult emitC =
+            runCommand({nativeCompiler.string(), "emit-c", nestedSrcPath.string(), "-o", nestedCPath.string()});
+        ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+        EXPECT_TRUE(emitC.stderrText.empty()) << emitC.stderrText;
+        std::string cErr;
+        ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(nestedCPath, compilers[0], nestedCBin, cErr)) << cErr;
+    }
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildNat =
+            runCommand({nativeCompiler.string(), "build-native", nestedSrcPath.string(), "-o", nestedNatBin.string()});
+        ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+        EXPECT_TRUE(buildNat.stderrText.empty()) << buildNat.stderrText;
+    }
+    const ProcResult runNC = runCommand({nestedCBin.string()});
+    const ProcResult runNN = runCommand({nestedNatBin.string()});
+    ASSERT_EQ(runNC.exitCode, 0) << runNC.stderrText;
+    EXPECT_TRUE(runNC.stderrText.empty()) << runNC.stderrText;
+    ASSERT_EQ(runNN.exitCode, 0) << runNN.stderrText;
+    EXPECT_TRUE(runNN.stderrText.empty()) << runNN.stderrText;
+    EXPECT_EQ(runNN.stdoutText, runNC.stdoutText);
+
+    // 2. Verify mismatched column lengths still trap under outer-loop hoisting.
+    constexpr std::string_view kTrapSrc = R"(
+module outer_svd_trap
+
+struct Sim {
+    next: Vec[i32],
+    px: Vec[f32],
+    py: Vec[f32],
+    vx: Vec[f32],
+    vy: Vec[f32],
+}
+
+fn nested_walk(in s: Sim, start: i32) -> f32 {
+    var acc: f32 = 0.0f32
+    for ry in 0usize..2usize {
+        var j_i32 = start
+        var seen: u32 = 0u32
+        loop {
+            if (j_i32 < 0) or (seen >= 4u32) {
+                break
+            }
+            let j = usize.from(j_i32)
+            j_i32 = s.next[j]
+            acc = acc + s.px[j] + s.py[j] + s.vx[j] + s.vy[j] + f32.from(ry)
+            seen = seen + 1u32
+        }
+    }
+    acc
+}
+
+pub fn main() -> i32 needs Alloc {
+    var s = Sim.{
+        next: Vec.[i32].new(),
+        px: Vec.[f32].new(),
+        py: Vec.[f32].new(),
+        vx: Vec.[f32].new(),
+        vy: Vec.[f32].new(),
+    }
+    Vec.push(inout s.next, 1)
+    Vec.push(inout s.next, -1)
+    Vec.push(inout s.px, 1.0f32)
+    Vec.push(inout s.py, 2.0f32)
+    Vec.push(inout s.vx, 3.0f32)
+    Vec.push(inout s.vy, 4.0f32)
+    if nested_walk(in s, 0) == 0.0f32 { 0 } else { 1 }
+}
+)";
+    const auto trapSrcPath = guard.path() / "outer_svd_trap.stria";
+    const auto trapBin = guard.path() / "outer_svd_trap_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(trapSrcPath, kTrapSrc));
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildTrap =
+            runCommand({nativeCompiler.string(), "build-native", trapSrcPath.string(), "-o", trapBin.string()});
+        ASSERT_EQ(buildTrap.exitCode, 0) << buildTrap.stderrText;
+        EXPECT_TRUE(buildTrap.stderrText.empty()) << buildTrap.stderrText;
+    }
+    const ProcResult runTrap = runCommand({trapBin.string()});
+    EXPECT_NE(runTrap.exitCode, 0);
+    EXPECT_NE(runTrap.stderrText.find("index out of bounds"), std::string::npos) << runTrap.stderrText;
+
+    // 3. Verify examples/boids native prints the expected reference checksum.
+    const auto boidsDir = std::filesystem::path(STRIA_SOURCE_DIR) / "examples" / "boids";
+    const auto boidsBin = guard.path() / "boids_native";
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildBoids =
+            runCommand({nativeCompiler.string(), "build-native", boidsDir.string(), "-o", boidsBin.string()});
+        ASSERT_EQ(buildBoids.exitCode, 0) << buildBoids.stderrText;
+        EXPECT_TRUE(buildBoids.stderrText.empty()) << buildBoids.stderrText;
+    }
+    const ProcResult runBoids = runCommand(
+        {boidsBin.string(), "--count", "4000", "--steps", "400", "--seed", "42", "--width", "800", "--height", "600"});
+    ASSERT_EQ(runBoids.exitCode, 0) << runBoids.stderrText;
+    EXPECT_TRUE(runBoids.stderrText.empty()) << runBoids.stderrText;
+    EXPECT_NE(runBoids.stdoutText.find("checksum=10753819802300872771"), std::string::npos) << runBoids.stdoutText;
+}
+
+TEST(NativeOptimizerTest, InlinedCheckedArithAndNativeTableColLowering)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_checked_table_col");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& nativeCompiler = selfHost->native;
+
+    // 1. Verify checked_add, checked_sub, checked_mul and Table t.col.<field> operations match C11.
+    constexpr std::string_view kSrc = R"(
+module checked_table_col
+
+import std/io as io
+
+table Particle {
+    x: f32,
+    y: f32,
+    tag: u32,
+}
+
+fn opt_u64_score(o: Option[u64]) -> u64 {
+    match o {
+        .Some(v) => v ^ 0xA5A5u64,
+        .None => 0xDEADu64,
+    }
+}
+
+fn opt_i64_score(o: Option[i64]) -> u64 {
+    match o {
+        .Some(v) => bitcast.[u64](v) ^ 0x5A5Au64,
+        .None => 0xBEEFu64,
+    }
+}
+
+fn opt_u32_score(o: Option[u32]) -> u64 {
+    match o {
+        .Some(v) => u64.from(v) ^ 0x1357u64,
+        .None => 0xCAFEu64,
+    }
+}
+
+fn opt_i32_score(o: Option[i32]) -> u64 {
+    match o {
+        .Some(v) => u64.from(bitcast.[u32](v)) ^ 0x2468u64,
+        .None => 0xF00Du64,
+    }
+}
+
+pub fn main() -> i32 needs Alloc {
+    var acc: u64 = 0u64
+    let u64_max: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let i64_max: i64 = 9223372036854775807i64
+    let i64_min: i64 = -9223372036854775807i64 - 1i64
+    let u32_max: u32 = 0xFFFFFFFFu32
+    let i32_max: i32 = 2147483647i32
+    let i32_min: i32 = -2147483647i32 - 1i32
+
+    acc = (acc *% 131u64) +% opt_u64_score(u64.checked_add(10u64, 20u64))
+    acc = (acc *% 131u64) +% opt_u64_score(u64.checked_add(u64_max, 1u64))
+    acc = (acc *% 131u64) +% opt_u64_score(u64.checked_sub(20u64, 7u64))
+    acc = (acc *% 131u64) +% opt_u64_score(u64.checked_sub(5u64, 6u64))
+    acc = (acc *% 131u64) +% opt_u64_score(u64.checked_mul(70000u64, 70000u64))
+    acc = (acc *% 131u64) +% opt_u64_score(u64.checked_mul(0x100000000u64, 0x100000000u64))
+
+    acc = (acc *% 131u64) +% opt_i64_score(i64.checked_add(i64_max, 1i64))
+    acc = (acc *% 131u64) +% opt_i64_score(i64.checked_sub(i64_min, 1i64))
+    acc = (acc *% 131u64) +% opt_i64_score(i64.checked_mul(i64_min, -1i64))
+    acc = (acc *% 131u64) +% opt_i64_score(i64.checked_mul(-12345i64, 6789i64))
+
+    acc = (acc *% 131u64) +% opt_u32_score(u32.checked_add(u32_max, 1u32))
+    acc = (acc *% 131u64) +% opt_u32_score(u32.checked_sub(10u32, 3u32))
+    acc = (acc *% 131u64) +% opt_u32_score(u32.checked_mul(u32_max, 2u32))
+    acc = (acc *% 131u64) +% opt_i32_score(i32.checked_add(i32_max, 1i32))
+    acc = (acc *% 131u64) +% opt_i32_score(i32.checked_mul(i32_min, -1i32))
+
+    var t = Particle.new(4usize)
+    let id0 = Table.insert(inout t, Particle.{ x: 1.5f32, y: 10.0f32, tag: 100u32 })
+    let id1 = Table.insert(inout t, Particle.{ x: 2.5f32, y: 20.0f32, tag: 200u32 })
+    let id2 = Table.insert(inout t, Particle.{ x: 3.5f32, y: 30.0f32, tag: 300u32 })
+    let _ = id0
+    let _ = id2
+
+    // Dense table column slice and index read.
+    let xs: view [f32] = t.col.x
+    assert(Slice.len(xs) == 3usize)
+    let dense_x0 = xs[0usize] + t.col.x[2usize]
+    assert(t.col.tag[1usize] == 200u32)
+
+    // Remove row 1 so the table becomes sparse, then iterate and mutate via Table.each.
+    let _ = Table.remove(inout t, id1)
+    var sum_x: f32 = 0.0f32
+    for v in t.col.x {
+        sum_x = sum_x + v
+    }
+    Table.each(inout t.col.y, |_, inout yv| {
+        yv = yv + 5.0f32
+    })
+    var sum_y: f32 = 0.0f32
+    for yv in t.col.y {
+        sum_y = sum_y + yv
+    }
+    var sum_tags: u64 = 0u64
+    for tg in t.col.tag {
+        sum_tags = sum_tags +% u64.from(tg)
+    }
+    io.println(acc)
+    io.println(bitcast.[u32](dense_x0))
+    io.println(bitcast.[u32](sum_x))
+    io.println(bitcast.[u32](sum_y))
+    io.println(sum_tags)
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "checked_table_col.stria";
+    const auto cPath = guard.path() / "checked_table_col.c";
+    const auto cBin = guard.path() / "checked_table_col_c11";
+    const auto natBin = guard.path() / "checked_table_col_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+    {
+        const ProcResult emitC =
+            runCommand({nativeCompiler.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
+        ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+        EXPECT_TRUE(emitC.stderrText.empty()) << emitC.stderrText;
+        std::string cErr;
+        ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(cPath, compilers[0], cBin, cErr)) << cErr;
+    }
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildNat =
+            runCommand({nativeCompiler.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+        EXPECT_TRUE(buildNat.stderrText.empty()) << buildNat.stderrText;
+    }
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    ASSERT_EQ(runC.exitCode, 0) << runC.stderrText;
+    EXPECT_TRUE(runC.stderrText.empty()) << runC.stderrText;
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
+
+    // 2. Verify sparse table column indexing traps on a dead slot and dense slice traps on sparse table.
+    constexpr std::string_view kDeadIdxTrap = R"(
+module table_col_dead_trap
+
+table Particle {
+    x: f32,
+}
+
+pub fn main() -> i32 needs Alloc {
+    var t = Particle.new(4usize)
+    let id0 = Table.insert(inout t, Particle.{ x: 1.0f32 })
+    let _ = Table.insert(inout t, Particle.{ x: 2.0f32 })
+    let _ = Table.remove(inout t, id0)
+    if t.col.x[0usize] == 0.0f32 { 0 } else { 1 }
+}
+)";
+    const auto deadSrc = guard.path() / "table_col_dead_trap.stria";
+    const auto deadBin = guard.path() / "table_col_dead_trap_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(deadSrc, kDeadIdxTrap));
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildDead =
+            runCommand({nativeCompiler.string(), "build-native", deadSrc.string(), "-o", deadBin.string()});
+        ASSERT_EQ(buildDead.exitCode, 0) << buildDead.stderrText;
+        EXPECT_TRUE(buildDead.stderrText.empty()) << buildDead.stderrText;
+    }
+    const ProcResult runDead = runCommand({deadBin.string()});
+    EXPECT_NE(runDead.exitCode, 0);
+    EXPECT_NE(runDead.stderrText.find("index out of bounds"), std::string::npos) << runDead.stderrText;
+
+    constexpr std::string_view kSparseSliceTrap = R"(
+module table_col_sparse_trap
+
+table Particle {
+    x: f32,
+}
+
+pub fn main() -> i32 needs Alloc {
+    var t = Particle.new(4usize)
+    let id0 = Table.insert(inout t, Particle.{ x: 1.0f32 })
+    let _ = Table.insert(inout t, Particle.{ x: 2.0f32 })
+    let _ = Table.remove(inout t, id0)
+    let xs: view [f32] = t.col.x
+    if Slice.len(xs) == 0usize { 0 } else { 1 }
+}
+)";
+    const auto sparseSrc = guard.path() / "table_col_sparse_trap.stria";
+    const auto sparseBin = guard.path() / "table_col_sparse_trap_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(sparseSrc, kSparseSliceTrap));
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildSparse =
+            runCommand({nativeCompiler.string(), "build-native", sparseSrc.string(), "-o", sparseBin.string()});
+        ASSERT_EQ(buildSparse.exitCode, 0) << buildSparse.stderrText;
+        EXPECT_TRUE(buildSparse.stderrText.empty()) << buildSparse.stderrText;
+    }
+    const ProcResult runSparse = runCommand({sparseBin.string()});
+    EXPECT_NE(runSparse.exitCode, 0);
+    EXPECT_NE(runSparse.stderrText.find("index out of bounds"), std::string::npos) << runSparse.stderrText;
+
+    // 3. Verify a wrapper calling u64.checked_add inlines without a function call.
+    constexpr std::string_view kChkDisSrc = R"(
+module checked_inline_dis
+
+fn add_u64(a: u64, b: u64) -> Option[u64] {
+    u64.checked_add(a, b)
+}
+
+fn use_checked(x: u64, y: u64) -> u64 {
+    match add_u64(x, y) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+}
+
+pub fn main() -> i32 {
+    if use_checked(12u64, 30u64) == 42u64 { 0 } else { 1 }
+}
+)";
+    const auto chkDisSrc = guard.path() / "checked_inline_dis.stria";
+    const auto chkDisBin = guard.path() / "checked_inline_dis_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(chkDisSrc, kChkDisSrc));
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildChk =
+            runCommand({nativeCompiler.string(), "build-native", chkDisSrc.string(), "-o", chkDisBin.string()});
+        ASSERT_EQ(buildChk.exitCode, 0) << buildChk.stderrText;
+        EXPECT_TRUE(buildChk.stderrText.empty()) << buildChk.stderrText;
+    }
+    const ProcResult runChk = runCommand({chkDisBin.string()});
+    EXPECT_EQ(runChk.exitCode, 0) << runChk.stderrText;
+    EXPECT_TRUE(runChk.stderrText.empty()) << runChk.stderrText;
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string chkDis = disassembleElfExecSegment(chkDisBin, guard.path(), "checked_inline_dis");
+        ASSERT_FALSE(chkDis.empty());
+        const size_t mainPush = chkDis.rfind("push   rbp");
+        ASSERT_NE(mainPush, std::string::npos);
+        ASSERT_GT(mainPush, 0U);
+        const size_t fnPush = chkDis.rfind("push   rbp", mainPush - 1U);
+        ASSERT_NE(fnPush, std::string::npos);
+        const std::string_view fnAsm = std::string_view(chkDis).substr(fnPush, mainPush - fnPush);
+        EXPECT_NE(fnAsm.find("\tadd "), std::string_view::npos) << fnAsm;
+        EXPECT_NE(fnAsm.find("\tsetae "), std::string_view::npos) << fnAsm;
+        EXPECT_NE(fnAsm.find("\tret"), std::string_view::npos) << fnAsm;
+        EXPECT_EQ(fnAsm.find("\tcall "), std::string_view::npos)
+            << "use_checked must inline add_u64 and u64.checked_add with zero calls:\n"
+            << fnAsm;
+    }
+}
+
+TEST(NativeOptimizerTest, TightIntSliceSibTruncMaskAndBoundedMulOverflowElision)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_int_slice_mul_opt");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& nativeCompiler = selfHost->native;
+
+    // 1. Verify C11 parity for u32 multiply-accumulate, trunc-mask elision, and Vec[u32] SIB loads.
+    constexpr std::string_view kSrc = R"(
+module int_slice_mul_opt
+
+import std/io as io
+
+fn u32_mul_acc(in a: Vec[u32], in b: Vec[u32], inout out: Vec[u32]) {
+    let an = Vec.len(a)
+    let bn = Vec.len(b)
+    for i in 0usize..an {
+        let av = u64.from(a[i])
+        var carry: u64 = 0u64
+        for j in 0usize..bn {
+            let idx = i + j
+            let acc = u64.from(out[idx]) + (av * u64.from(b[j])) + carry
+            out[idx] = u32.trunc(acc & 0xFFFFFFFFu64)
+            carry = acc >> 32u64
+        }
+        var k = i + bn
+        loop {
+            if carry == 0u64 {
+                break
+            }
+            let acc = u64.from(out[k]) + carry
+            out[k] = u32.trunc(acc & 0xFFFFFFFFu64)
+            carry = acc >> 32u64
+            k = k + 1usize
+        }
+    }
+}
+
+fn trunc_masks(x: u64) -> u64 {
+    let a = u32.trunc(x & 0xFFFFFFFFu64)
+    let b = u16.trunc(x & 0xFFFFu64)
+    let c = u8.trunc(x & 0xFFu64)
+    u64.from(a) +% (u64.from(b) << 16u64) +% u64.from(c)
+}
+
+pub fn main() -> i32 needs Alloc {
+    var a = Vec.[u32].new()
+    var b = Vec.[u32].new()
+    var out = Vec.[u32].new()
+    Vec.push(inout a, 0xFFFFFFFFu32)
+    Vec.push(inout a, 0xFFFFFFFFu32)
+    Vec.push(inout a, 0x12345678u32)
+    Vec.push(inout b, 0xFFFFFFFFu32)
+    Vec.push(inout b, 0xFFFFFFFFu32)
+    Vec.push(inout b, 0x9ABCDEF0u32)
+    Vec.resize(inout out, 8usize, 0u32)
+    u32_mul_acc(in a, in b, inout out)
+    for i in 0usize..Vec.len(out) {
+        io.println(out[i])
+    }
+    io.println(trunc_masks(0x1122334455667788u64))
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "int_slice_mul_opt.stria";
+    const auto cPath = guard.path() / "int_slice_mul_opt.c";
+    const auto cBin = guard.path() / "int_slice_mul_opt_c11";
+    const auto natBin = guard.path() / "int_slice_mul_opt_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+    {
+        const ProcResult emitC =
+            runCommand({nativeCompiler.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
+        ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+        EXPECT_TRUE(emitC.stderrText.empty()) << emitC.stderrText;
+        std::string cErr;
+        ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(cPath, compilers[0], cBin, cErr)) << cErr;
+    }
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildNat =
+            runCommand({nativeCompiler.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+        EXPECT_TRUE(buildNat.stderrText.empty()) << buildNat.stderrText;
+    }
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    ASSERT_EQ(runC.exitCode, 0) << runC.stderrText;
+    EXPECT_TRUE(runC.stderrText.empty()) << runC.stderrText;
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
+
+    // 2. Verify scaled SIB u32 load, trunc-mask elision, and overflow-trap elision in disassembly.
+    constexpr std::string_view kDisSrc = R"(
+module int_slice_dis
+
+fn mul_u32_sum(in v: Vec[u32], b: u32) -> u32 {
+    let bv = u64.from(b)
+    var carry: u64 = 0u64
+    var acc_lo: u32 = 0u32
+    for i in 0usize..Vec.len(v) {
+        let p = (u64.from(v[i]) * bv) + carry
+        acc_lo = acc_lo ^ u32.trunc(p & 0xFFFFFFFFu64)
+        carry = p >> 32u64
+    }
+    acc_lo
+}
+
+pub fn main() -> i32 needs Alloc {
+    var v = Vec.[u32].new()
+    Vec.push(inout v, 0xFFFFFFFFu32)
+    Vec.push(inout v, 0x12345678u32)
+    if mul_u32_sum(in v, 0xFFFFFFFFu32) != 0u32 { 0 } else { 1 }
+}
+)";
+    const auto disSrcPath = guard.path() / "int_slice_dis.stria";
+    const auto disBin = guard.path() / "int_slice_dis_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(disSrcPath, kDisSrc));
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildDis =
+            runCommand({nativeCompiler.string(), "build-native", disSrcPath.string(), "-o", disBin.string()});
+        ASSERT_EQ(buildDis.exitCode, 0) << buildDis.stderrText;
+        EXPECT_TRUE(buildDis.stderrText.empty()) << buildDis.stderrText;
+    }
+    const ProcResult runDis = runCommand({disBin.string()});
+    EXPECT_EQ(runDis.exitCode, 0) << runDis.stderrText;
+    EXPECT_TRUE(runDis.stderrText.empty()) << runDis.stderrText;
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const std::string dis = disassembleElfExecSegment(disBin, guard.path(), "int_slice_dis");
+        ASSERT_FALSE(dis.empty());
+        const size_t mainPush = dis.rfind("push   rbp");
+        ASSERT_NE(mainPush, std::string::npos);
+        ASSERT_GT(mainPush, 0U);
+        const size_t fnPush = dis.rfind("push   rbp", mainPush - 1U);
+        ASSERT_NE(fnPush, std::string::npos);
+        const std::string_view fnAsm = std::string_view(dis).substr(fnPush, mainPush - fnPush);
+        EXPECT_NE(fnAsm.find("*4]"), std::string_view::npos) << "mul_u32_sum must emit a scaled SIB u32 load:\n"
+                                                             << fnAsm;
+        EXPECT_EQ(fnAsm.find("0xffffffff"), std::string_view::npos)
+            << "mul_u32_sum must elide redundant & 0xFFFFFFFFu64 before u32.trunc:\n"
+            << fnAsm;
+        EXPECT_EQ(fnAsm.find("\tjo "), std::string_view::npos)
+            << "mul_u32_sum must elide unreachable multiply overflow trap on u64.from(u32) inputs:\n"
+            << fnAsm;
+    }
+
+    // 3. Verify unbounded u64 * u64 still traps on overflow.
+    constexpr std::string_view kTrapSrc = R"(
+module unbounded_mul_trap
+
+fn mul_unbounded(a: u64, b: u64) -> u64 {
+    a * b
+}
+
+pub fn main() -> i32 {
+    if mul_unbounded(0x100000000u64, 0x100000000u64) == 0u64 { 0 } else { 1 }
+}
+)";
+    const auto trapSrcPath = guard.path() / "unbounded_mul_trap.stria";
+    const auto trapBin = guard.path() / "unbounded_mul_trap_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(trapSrcPath, kTrapSrc));
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildTrap =
+            runCommand({nativeCompiler.string(), "build-native", trapSrcPath.string(), "-o", trapBin.string()});
+        ASSERT_EQ(buildTrap.exitCode, 0) << buildTrap.stderrText;
+        EXPECT_TRUE(buildTrap.stderrText.empty()) << buildTrap.stderrText;
+    }
+    const ProcResult runTrap = runCommand({trapBin.string()});
+    EXPECT_NE(runTrap.exitCode, 0);
+    EXPECT_NE(runTrap.stderrText.find("overflow"), std::string::npos) << runTrap.stderrText;
+}
+
+TEST(NativeOptimizerTest, OuterSvdScopeXmm2AndRdxBorrowSoundness)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_opt_soundness_regress");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& nativeCompiler = selfHost->native;
+
+    // 1. Verify XMM2 preservation across auto-vectorized loops, SIMD *%, and inlined float helpers.
+    //    Also verify RDX preservation across scalar GP if-cmov and 64-bit indexed stores.
+    constexpr std::string_view kParitySrc = R"(
+module opt_soundness_parity
+
+import std/io as io
+
+view struct ViewCols {
+    next: view [i32],
+    px: view [f32],
+    py: view [f32],
+}
+
+struct RdxSim {
+    next: Vec[i32],
+    vals: Vec[u64],
+    out: Vec[u64],
+}
+
+fn tiny_min_fma(a: f32, b: f32, c: f32) -> f32 {
+    f32.min(f32.fma(a, b, c), a + b)
+}
+
+fn xmm2_across_vec_loop(in a: Vec[f32], in b: Vec[f32], inout dst: Vec[f32]) -> u32 {
+    var f0: f32 = 1.25f32
+    var f1: f32 = 2.5f32
+    var f2: f32 = 3.75f32
+    var f3: f32 = 4.125f32
+    var f4: f32 = 5.25f32
+    var f5: f32 = 6.5f32
+    var f6: f32 = 7.75f32
+    var f7: f32 = 8.125f32
+    var f8: f32 = 9.25f32
+    var f9: f32 = 10.5f32
+    var f10: f32 = 11.75f32
+    var f11: f32 = 12.125f32
+    var f12: f32 = 13.25f32
+    var f13: f32 = 14.5f32
+    let n = Vec.len(a)
+    let sa = Vec.as_slice(a)
+    let sb = Vec.as_slice(b)
+    var sd = Vec.as_mut_slice(inout dst)
+    for r in 0usize..2usize {
+        for i in 0usize..n {
+            sd[i] = sa[i] + sb[i]
+        }
+        let v0 = u32x4.new(u32.trunc(r) +% 3u32, 5u32, 7u32, 9u32)
+        let v1 = u32x4.new(11u32, 13u32, 17u32, 19u32)
+        let vp = v0 *% v1
+        let m = tiny_min_fma(f0, f1, f2)
+        f0 = f0 + 0.125f32 + m
+        f1 = f1 + 0.25f32
+        f2 = f2 + 0.5f32
+        f3 = f3 + 0.125f32
+        f4 = f4 + 0.25f32
+        f5 = f5 + 0.5f32
+        f6 = f6 + 0.125f32
+        f7 = f7 + 0.25f32
+        f8 = f8 + 0.5f32
+        f9 = f9 + 0.125f32
+        f10 = f10 + 0.25f32
+        f11 = f11 + 0.5f32
+        f12 = f12 + 0.125f32
+        f13 = f13 + f32.from(vp.x)
+    }
+    let total = (((f0 + f1) + (f2 + f3)) + ((f4 + f5) + (f6 + f7))) +
+        (((f8 + f9) + (f10 + f11)) + (f12 + f13)) + sd[n - 1usize]
+    bitcast.[u32](total)
+}
+
+fn inner_view_struct_valid(in next_v: Vec[i32], in px_v: Vec[f32], in py_v: Vec[f32]) -> u32 {
+    let sn = Vec.as_slice(next_v)
+    let sx = Vec.as_slice(px_v)
+    let sy = Vec.as_slice(py_v)
+    var acc: f32 = 0.0f32
+    for outer in 0usize..2usize {
+        let lim = if outer == 0usize { 3usize } else { 2usize }
+        let cols = ViewCols.{
+            next: Slice.sub(sn, 0usize, lim),
+            px: Slice.sub(sx, 0usize, lim),
+            py: Slice.sub(sy, 0usize, lim),
+        }
+        var j_i32: i32 = 0
+        var steps: u32 = 0u32
+        loop {
+            if (j_i32 < 0) or (steps >= 4u32) {
+                break
+            }
+            let j = usize.from(j_i32)
+            j_i32 = cols.next[j]
+            acc = acc + cols.px[j] + cols.py[j]
+            steps = steps + 1u32
+        }
+    }
+    bitcast.[u32](acc)
+}
+
+fn rdx_leaf_cmov_and_store(inout sim: RdxSim, start: i32) -> u64 {
+    var j_i32 = start
+    var acc: u64 = 0u64
+    var steps: u32 = 0u32
+    loop {
+        if (j_i32 < 0) or (steps >= 8u32) {
+            break
+        }
+        let j = usize.from(j_i32)
+        j_i32 = sim.next[j]
+        let v = sim.vals[j]
+        let pick: u64 = if (v & 1u64) == 0u64 { v +% 10u64 } else { v ^ 0x55u64 }
+        sim.out[j] = 0x1122334455667788u64
+        acc = (acc *% 131u64) +% pick +% sim.out[j]
+        steps = steps + 1u32
+    }
+    acc
+}
+
+pub fn main() -> i32 needs Alloc {
+    var a = Vec.[f32].new()
+    var b = Vec.[f32].new()
+    var dst = Vec.[f32].new()
+    for i in 0usize..32usize {
+        Vec.push(inout a, f32.from(i) * 0.5f32)
+        Vec.push(inout b, f32.from(i) * 0.25f32 + 1.0f32)
+        Vec.push(inout dst, 0.0f32)
+    }
+    io.println(xmm2_across_vec_loop(in a, in b, inout dst))
+
+    var nv = Vec.[i32].new()
+    var px = Vec.[f32].new()
+    var py = Vec.[f32].new()
+    Vec.push(inout nv, 1)
+    Vec.push(inout nv, -1)
+    Vec.push(inout nv, -1)
+    Vec.push(inout px, 1.5f32)
+    Vec.push(inout px, 2.5f32)
+    Vec.push(inout px, 3.5f32)
+    Vec.push(inout py, 10.0f32)
+    Vec.push(inout py, 20.0f32)
+    Vec.push(inout py, 30.0f32)
+    io.println(inner_view_struct_valid(in nv, in px, in py))
+
+    var sim = RdxSim.{ next: Vec.[i32].new(), vals: Vec.[u64].new(), out: Vec.[u64].new() }
+    Vec.push(inout sim.next, 1)
+    Vec.push(inout sim.next, 2)
+    Vec.push(inout sim.next, -1)
+    Vec.push(inout sim.vals, 100u64)
+    Vec.push(inout sim.vals, 101u64)
+    Vec.push(inout sim.vals, 102u64)
+    Vec.push(inout sim.out, 0u64)
+    Vec.push(inout sim.out, 0u64)
+    Vec.push(inout sim.out, 0u64)
+    io.println(rdx_leaf_cmov_and_store(inout sim, 0))
+    io.println(sim.out[0usize])
+    io.println(sim.out[2usize])
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "opt_soundness_parity.stria";
+    const auto cPath = guard.path() / "opt_soundness_parity.c";
+    const auto cBin = guard.path() / "opt_soundness_parity_c11";
+    const auto natBin = guard.path() / "opt_soundness_parity_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kParitySrc));
+    {
+        const ProcResult emitC =
+            runCommand({nativeCompiler.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
+        ASSERT_EQ(emitC.exitCode, 0) << emitC.stderrText;
+        EXPECT_TRUE(emitC.stderrText.empty()) << emitC.stderrText;
+        std::string cErr;
+        ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(cPath, compilers[0], cBin, cErr)) << cErr;
+    }
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildNat =
+            runCommand({nativeCompiler.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(buildNat.exitCode, 0) << buildNat.stderrText;
+        EXPECT_TRUE(buildNat.stderrText.empty()) << buildNat.stderrText;
+    }
+    const ProcResult runC = runCommand({cBin.string()});
+    const ProcResult runNat = runCommand({natBin.string()});
+    ASSERT_EQ(runC.exitCode, 0) << runC.stderrText;
+    EXPECT_TRUE(runC.stderrText.empty()) << runC.stderrText;
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    EXPECT_EQ(runNat.stdoutText, runC.stdoutText);
+
+    // 2. Verify a ViewCols struct declared inside an outer loop never hoists past its declaration and traps on OOB.
+    constexpr std::string_view kInnerScopeTrapSrc = R"(
+module outer_svd_inner_scope_trap
+
+view struct ViewCols {
+    next: view [i32],
+    px: view [f32],
+    py: view [f32],
+}
+
+fn walk_inner_declared(in next_v: Vec[i32], in px_v: Vec[f32], in py_v: Vec[f32]) -> f32 {
+    let sn = Vec.as_slice(next_v)
+    let sx = Vec.as_slice(px_v)
+    let sy = Vec.as_slice(py_v)
+    var acc: f32 = 0.0f32
+    for outer in 0usize..2usize {
+        let px_len = if outer == 0usize { 3usize } else { 1usize }
+        let cols = ViewCols.{
+            next: Slice.sub(sn, 0usize, 3usize),
+            px: Slice.sub(sx, 0usize, px_len),
+            py: Slice.sub(sy, 0usize, 3usize),
+        }
+        var j_i32: i32 = 0
+        var steps: u32 = 0u32
+        loop {
+            if (j_i32 < 0) or (steps >= 4u32) {
+                break
+            }
+            let j = usize.from(j_i32)
+            j_i32 = cols.next[j]
+            acc = acc + cols.px[j] + cols.py[j]
+            steps = steps + 1u32
+        }
+    }
+    acc
+}
+
+pub fn main() -> i32 needs Alloc {
+    var nv = Vec.[i32].new()
+    var px = Vec.[f32].new()
+    var py = Vec.[f32].new()
+    Vec.push(inout nv, 1)
+    Vec.push(inout nv, 2)
+    Vec.push(inout nv, -1)
+    Vec.push(inout px, 1.0f32)
+    Vec.push(inout px, 2.0f32)
+    Vec.push(inout px, 3.0f32)
+    Vec.push(inout py, 4.0f32)
+    Vec.push(inout py, 5.0f32)
+    Vec.push(inout py, 6.0f32)
+    if walk_inner_declared(in nv, in px, in py) == 0.0f32 { 0 } else { 1 }
+}
+)";
+    const auto innerTrapSrc = guard.path() / "outer_svd_inner_scope_trap.stria";
+    const auto innerTrapBin = guard.path() / "outer_svd_inner_scope_trap_native";
+    ASSERT_TRUE(StriaTest::writeTextFile(innerTrapSrc, kInnerScopeTrapSrc));
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult buildTrap =
+            runCommand({nativeCompiler.string(), "build-native", innerTrapSrc.string(), "-o", innerTrapBin.string()});
+        ASSERT_EQ(buildTrap.exitCode, 0) << buildTrap.stderrText;
+        EXPECT_TRUE(buildTrap.stderrText.empty()) << buildTrap.stderrText;
+    }
+    const ProcResult runInnerTrap = runCommand({innerTrapBin.string()});
+    EXPECT_NE(runInnerTrap.exitCode, 0);
+    EXPECT_NE(runInnerTrap.stderrText.find("index out of bounds"), std::string::npos) << runInnerTrap.stderrText;
+}
+
 #endif
 
 } // namespace NativeOptimizerDetail

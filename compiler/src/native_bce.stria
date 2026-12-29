@@ -1052,7 +1052,7 @@ fn bce_is_side_effect_free_depth(in pool: ast.AstPool, in sr: sema.SemaResult, i
     if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) {
         return bce_is_side_effect_free_depth(pool, sr, pool.a[idx], depth + 1u32)
     }
-    if nk == ast.NODE_BINARY_EXPR {
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_INDEX_EXPR) {
         return bce_is_side_effect_free_depth(pool, sr, pool.a[idx], depth + 1u32) and
             bce_is_side_effect_free_depth(pool, sr, pool.b[idx], depth + 1u32)
     }
@@ -2741,4 +2741,148 @@ pub fn bce_is_local_mutated_in_expr(
         return false
     }
     true
+}
+
+// Collects context-independent ranges for all direct assignments to target_lid in blk.
+// Returns false when blk mutates target_lid through inout, closures, or unsupported constructs.
+fn bce_collect_loop_assign_ranges_block(
+    in empty_st: BceState,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    blk: u32,
+    target_lid: u32,
+    has_closures: bool,
+    inout acc: IntRange,
+) -> bool needs Alloc {
+    if (blk == ast.INVALID_NODE) or (target_lid == 0u32) { return true }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        let snode = bce_list_item(pool, st_s, i)
+        let si = usize.from(snode)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            if bce_is_local_mutated_in_expr(pool, sr, pool.c[si], target_lid, has_closures) { return false }
+        } else if k == ast.NODE_VAR_STMT {
+            if bce_node_tgt(sr, snode) == target_lid { return false }
+            if bce_is_local_mutated_in_expr(pool, sr, pool.b[si], target_lid, has_closures) { return false }
+        } else if k == ast.NODE_ASSIGN_STMT {
+            let lhs = pool.a[si]
+            let rhs = pool.b[si]
+            if bce_is_local_mutated_in_expr(pool, sr, rhs, target_lid, has_closures) { return false }
+            if (pool.kinds[usize.from(lhs)] == ast.NODE_IDENT_EXPR) and (bce_node_tk(sr, lhs) == sema.TGT_LOCAL) and
+                (bce_node_tgt(sr, lhs) == target_lid) {
+                if !bce_is_side_effect_free_expr(pool, sr, rhs) { return false }
+                let rr = bce_eval_expr_range(empty_st, pool, sr, strings, rhs, 0u32, int_range_invalid(), 0u32)
+                if (!rr.valid) or (rr.is_signed != acc.is_signed) or (rr.bits != acc.bits) { return false }
+                let joined = int_range_union(acc, rr)
+                if !joined.valid { return false }
+                acc = joined
+            } else {
+                if bce_place_root_local(pool, sr, lhs) == target_lid { return false }
+                if bce_is_local_mutated_in_expr(pool, sr, lhs, target_lid, has_closures) { return false }
+            }
+        } else if k == ast.NODE_FOR_STMT {
+            if bce_is_local_mutated_in_expr(pool, sr, pool.b[si], target_lid, has_closures) { return false }
+            if !bce_collect_loop_assign_ranges_block(empty_st, pool, sr, strings, pool.c[si], target_lid, has_closures, inout acc) {
+                return false
+            }
+        } else if k == ast.NODE_EXPR_STMT {
+            let en = pool.a[si]
+            if en != ast.INVALID_NODE {
+                let ek = pool.kinds[usize.from(en)]
+                if ek == ast.NODE_IF_EXPR {
+                    if bce_is_local_mutated_in_expr(pool, sr, pool.a[usize.from(en)], target_lid, has_closures) { return false }
+                    if !bce_collect_loop_assign_ranges_block(empty_st, pool, sr, strings, pool.b[usize.from(en)], target_lid, has_closures, inout acc) {
+                        return false
+                    }
+                    let el = pool.c[usize.from(en)]
+                    if el != ast.INVALID_NODE {
+                        if pool.kinds[usize.from(el)] == ast.NODE_BLOCK {
+                            if !bce_collect_loop_assign_ranges_block(empty_st, pool, sr, strings, el, target_lid, has_closures, inout acc) {
+                                return false
+                            }
+                        } else if bce_is_local_mutated_in_expr(pool, sr, el, target_lid, has_closures) {
+                            return false
+                        }
+                    }
+                } else if ek == ast.NODE_BLOCK {
+                    if !bce_collect_loop_assign_ranges_block(empty_st, pool, sr, strings, en, target_lid, has_closures, inout acc) {
+                        return false
+                    }
+                } else if ek == ast.NODE_LOOP_EXPR {
+                    if !bce_collect_loop_assign_ranges_block(empty_st, pool, sr, strings, pool.a[usize.from(en)], target_lid, has_closures, inout acc) {
+                        return false
+                    }
+                } else if bce_is_local_mutated_in_expr(pool, sr, en, target_lid, has_closures) {
+                    return false
+                }
+            }
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) {
+            if bce_is_local_mutated_in_expr(pool, sr, pool.a[si], target_lid, has_closures) { return false }
+        } else if k == ast.NODE_BLOCK {
+            if !bce_collect_loop_assign_ranges_block(empty_st, pool, sr, strings, snode, target_lid, has_closures, inout acc) {
+                return false
+            }
+        } else if k != ast.NODE_CONTINUE_STMT {
+            return false
+        }
+    }
+    true
+}
+
+// Restores provably loop-invariant unsigned value ranges for loop-mutated locals.
+pub fn bce_preserve_loop_invariant_ranges(
+    inout st: BceState,
+    in pre_st: BceState,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    blk: u32,
+    has_closures: bool,
+) needs Alloc {
+    if has_closures or (blk == ast.INVALID_NODE) or (Vec.len(pre_st.range_facts) == 0usize) {
+        return
+    }
+    let empty_st = new_bce_state()
+    let rn = Vec.len(pre_st.range_facts)
+    for ri in 0usize..rn {
+        let rf = pre_st.range_facts[ri]
+        if (rf.lid == 0u32) or rf.is_signed {
+            continue
+        }
+        let (ok_t, is_s_t, bits_t) = bce_int_type_info(sr.types, sema.local_at(sr, usize.from(rf.lid)).ty)
+        if (!ok_t) or is_s_t {
+            continue
+        }
+        // Examine only locals that the loop body invalidates.
+        var still_present = false
+        for si in 0usize..Vec.len(st.range_facts) {
+            if st.range_facts[si].lid == rf.lid {
+                still_present = true
+                break
+            }
+        }
+        if still_present {
+            continue
+        }
+        var acc = IntRange.{
+            valid: true,
+            is_signed: false,
+            bits: bits_t,
+            non_zero: rf.non_zero,
+            not_neg_one: rf.not_neg_one,
+            lo_s: 0i64,
+            hi_s: 0i64,
+            lo_u: rf.lo_u,
+            hi_u: rf.hi_u,
+        }
+        if bce_collect_loop_assign_ranges_block(empty_st, pool, sr, strings, blk, rf.lid, has_closures, inout acc) {
+            if acc.valid and (acc.hi_u < type_max_u64(acc.bits)) {
+                bce_record_int_range(inout st, rf.lid, acc)
+            }
+        }
+    }
 }
