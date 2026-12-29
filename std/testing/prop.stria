@@ -3,6 +3,9 @@
 
 module std/testing/prop
 
+import std/mem as mem
+import std/text/utf8 as utf8
+
 @flat
 pub struct PropRng {
     state: u64,
@@ -239,6 +242,209 @@ pub fn shrink_bytes_candidates(src: view [u8]) -> Vec[Vec[u8]] needs Alloc {
         }
     }
     move out
+}
+
+fn build_string_replacing(s: Str, rep_start: usize, rep_end: usize, repl: Str) -> String needs Alloc {
+    let n = Slice.len(s)
+    var out = String.with_capacity((n - (rep_end - rep_start)) + Slice.len(repl))
+    if rep_start > 0usize {
+        String.push_str(inout out, Slice.sub(s, 0usize, rep_start))
+    }
+    if Slice.len(repl) > 0usize {
+        String.push_str(inout out, repl)
+    }
+    if rep_end < n {
+        String.push_str(inout out, Slice.sub(s, rep_end, n))
+    }
+    move out
+}
+
+// Produces smaller UTF-8-boundary-safe candidate strings by halving, deleting scalars, and simplifying scalars toward 'a'.
+pub fn shrink_string(s: Str) -> Vec[String] needs Alloc {
+    var out = Vec.[String].new()
+    let n = Slice.len(s)
+    if n == 0usize {
+        return move out
+    }
+    var boundaries = Vec.[usize].new()
+    var pos: usize = 0usize
+    loop {
+        Vec.push(inout boundaries, pos)
+        if pos >= n {
+            break
+        }
+        let dec = utf8.decode_next(s, pos)
+        if dec.ok and (dec.len > 0usize) {
+            pos = pos + dec.len
+        } else {
+            pos = pos + 1usize
+        }
+    }
+    let char_len = Vec.len(boundaries) - 1usize
+    if char_len == 0usize {
+        return move out
+    }
+
+    // 1. Try empty string first.
+    Vec.push(inout out, String.new())
+
+    // 2. Halve on a UTF-8 scalar boundary and delete individual scalar characters.
+    if char_len > 1usize {
+        let half_c = char_len / 2usize
+        if half_c > 0usize {
+            let mid_byte = boundaries[half_c]
+            Vec.push(inout out, String.from_str(Slice.sub(s, 0usize, mid_byte)))
+            Vec.push(inout out, String.from_str(Slice.sub(s, mid_byte, n)))
+        }
+        let remove_limit = if char_len < 32usize { char_len } else { 32usize }
+        for i in 0usize..remove_limit {
+            let cs = boundaries[i]
+            let ce = boundaries[i + 1usize]
+            Vec.push(inout out, build_string_replacing(s, cs, ce, ""))
+        }
+    }
+
+    // 3. Simplify individual scalars strictly toward 'a'.
+    let elem_limit = if char_len < 32usize { char_len } else { 32usize }
+    for i in 0usize..elem_limit {
+        let cs = boundaries[i]
+        let ce = boundaries[i + 1usize]
+        let dec = utf8.decode_next(s, cs)
+        if !dec.ok {
+            Vec.push(inout out, build_string_replacing(s, cs, ce, "a"))
+            continue
+        }
+        let cp = dec.codepoint
+        if cp == u32.from('a') {
+            continue
+        }
+        Vec.push(inout out, build_string_replacing(s, cs, ce, "a"))
+        if (cp > u32.from('a')) and (cp <= u32.from('z')) {
+            let prev = cp - 1u32
+            if prev != u32.from('a') {
+                var cbuf: [u8; 1] = [u8.trunc(prev)]
+                Vec.push(inout out, build_string_replacing(s, cs, ce, Slice.as_view(cbuf)))
+            }
+        }
+    }
+    move out
+}
+
+fn clone_i64_vec(src: view [i64]) -> Vec[i64] needs Alloc {
+    let n = Slice.len(src)
+    var out = Vec.[i64].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout out, src[i])
+    }
+    move out
+}
+
+fn clone_i64_sub(src: view [i64], start: usize, end: usize) -> Vec[i64] needs Alloc {
+    var out = Vec.[i64].with_capacity(end - start)
+    for i in start..end {
+        Vec.push(inout out, src[i])
+    }
+    move out
+}
+
+fn clone_i64_without(src: view [i64], skip: usize) -> Vec[i64] needs Alloc {
+    let n = Slice.len(src)
+    var out = Vec.[i64].with_capacity(n - 1usize)
+    for i in 0usize..n {
+        if i != skip {
+            Vec.push(inout out, src[i])
+        }
+    }
+    move out
+}
+
+// Produces smaller i64 vector candidates by halving, deleting elements, and shrinking values toward zero.
+pub fn shrink_vec_i64(xs: view [i64]) -> Vec[Vec[i64]] needs Alloc {
+    var out = Vec.[Vec[i64]].new()
+    let n = Slice.len(xs)
+    if n == 0usize {
+        return move out
+    }
+    let min_i64: i64 = -9223372036854775808i64
+
+    // 1. Try empty vector first.
+    Vec.push(inout out, Vec.[i64].new())
+
+    // 2. Halve and remove individual elements.
+    if n > 1usize {
+        let half = n / 2usize
+        if half > 0usize {
+            Vec.push(inout out, clone_i64_sub(xs, 0usize, half))
+            Vec.push(inout out, clone_i64_sub(xs, half, n))
+        }
+        let remove_limit = if n < 32usize { n } else { 32usize }
+        for i in 0usize..remove_limit {
+            Vec.push(inout out, clone_i64_without(xs, i))
+        }
+    }
+
+    // 3. Shrink individual elements toward zero.
+    let elem_limit = if n < 32usize { n } else { 32usize }
+    for i in 0usize..elem_limit {
+        let v = xs[i]
+        if v == 0i64 {
+            continue
+        }
+        var z = clone_i64_vec(xs)
+        z[i] = 0i64
+        Vec.push(inout out, move z)
+        if (v < 0i64) and (v != min_i64) {
+            var pos = clone_i64_vec(xs)
+            pos[i] = -v
+            Vec.push(inout out, move pos)
+        }
+        let half_v = v / 2i64
+        if half_v != 0i64 {
+            var h = clone_i64_vec(xs)
+            h[i] = half_v
+            Vec.push(inout out, move h)
+        }
+        if (v > 1i64) and ((v - 1i64) != half_v) {
+            var p = clone_i64_vec(xs)
+            p[i] = v - 1i64
+            Vec.push(inout out, move p)
+        } else if (v < -1i64) and ((v + 1i64) != half_v) {
+            var p = clone_i64_vec(xs)
+            p[i] = v + 1i64
+            Vec.push(inout out, move p)
+        }
+    }
+    move out
+}
+
+// Runs a seeded property callback for up to iterations cases, stopping on the first failure.
+pub fn check_with_seed(
+    seed: u64,
+    iterations: usize,
+    move prop: fn mut(inout PropRng) -> bool needs ..
+) -> PropResult needs .. {
+    var cb = move prop
+    var rng = PropRng.new(seed)
+    for i in 0usize..iterations {
+        if !cb(inout rng) {
+            return PropResult.{
+                passed: false,
+                seed: seed,
+                cases_run: u32.trunc(i + 1usize),
+                shrinks: 0u32,
+                failed_i64: i64.trunc(i),
+                failed_u64: u64.from(i),
+            }
+        }
+    }
+    PropResult.{
+        passed: true,
+        seed: seed,
+        cases_run: u32.trunc(iterations),
+        shrinks: 0u32,
+        failed_i64: 0i64,
+        failed_u64: 0u64,
+    }
 }
 
 pub fn check_i64(
@@ -557,4 +763,71 @@ test "prop drivers shrink to minimal counterexamples deterministically" {
     assert(!fail_b2.passed)
     assert(fail_b2.failed_u64 == 3u64)
     assert(fail_b2.failed_i64 == 0i64)
+}
+
+test "prop shrink_string shrink_vec_i64 check_with_seed and zero leaks" {
+    // Empty string produces zero shrink candidates.
+    let se = shrink_string("")
+    assert(Vec.len(se) == 0usize)
+
+    // Multi-byte UTF-8 string shrinking preserves valid UTF-8 on every candidate.
+    let utf8_in = "h\xC3\xA9l\xF0\x9F\x98\x80z"
+    assert(utf8.is_valid_utf8(utf8_in))
+    let ss = shrink_string(utf8_in)
+    assert(Vec.len(ss) >= 6usize)
+    assert(String.as_str(ss[0usize]) == "")
+    for i in 0usize..Vec.len(ss) {
+        let cand = String.as_str(ss[i])
+        assert(utf8.is_valid_utf8(cand))
+        assert(cand != utf8_in)
+    }
+
+    // shrink_vec_i64 handles empty, positive, negative, and i64::MIN elements.
+    var empty_i64 = Vec.[i64].new()
+    let sv0 = shrink_vec_i64(Vec.as_slice(empty_i64))
+    assert(Vec.len(sv0) == 0usize)
+
+    let sample_i64: [i64; 3] = [-10i64, 0i64, -9223372036854775808i64]
+    let sv = shrink_vec_i64(Slice.as_view(sample_i64))
+    assert(Vec.len(sv) >= 7usize)
+    assert(Vec.len(sv[0usize]) == 0usize)
+    var saw_pos10 = false
+    for i in 0usize..Vec.len(sv) {
+        if (Vec.len(sv[i]) == 3usize) and (sv[i][0usize] == 10i64) {
+            saw_pos10 = true
+        }
+    }
+    assert(saw_pos10)
+
+    // check_with_seed works with both pure and allocating callbacks deterministically.
+    let p_ok = check_with_seed(1337u64, 32usize, |inout rng| {
+        let v = PropRng.range_u64(inout rng, 1u64, 100u64)
+        (v >= 1u64) and (v <= 100u64)
+    })
+    assert(p_ok.passed and (p_ok.seed == 1337u64) and (p_ok.cases_run == 32u32))
+
+    let p_fail1 = check_with_seed(777u64, 100usize, |inout rng| {
+        PropRng.range_u64(inout rng, 0u64, 10u64) < 8u64
+    })
+    let p_fail2 = check_with_seed(777u64, 100usize, |inout rng| {
+        PropRng.range_u64(inout rng, 0u64, 10u64) < 8u64
+    })
+    assert((!p_fail1.passed) and (p_fail1.cases_run == p_fail2.cases_run) and (p_fail1.cases_run > 0u32))
+
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        let _ = shrink_string(utf8_in)
+        let _ = shrink_vec_i64(Slice.as_view(sample_i64))
+        let alloc_res = check_with_seed(42u64, 16usize, |inout rng| {
+            let s = PropRng.gen_ascii_string(inout rng, 12usize)
+            String.len(s) <= 12usize
+        })
+        assert(alloc_res.passed and (alloc_res.cases_run == 16u32))
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

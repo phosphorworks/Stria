@@ -3,8 +3,10 @@
 
 module std/perf
 
+import std/algo as algo
 import std/math as math
-import std/os/linux as linux
+import std/mem as mem
+import std/time/instant as instant
 
 // Summary statistics produced by a micro-benchmark run.
 @flat
@@ -16,8 +18,27 @@ pub struct BenchStats {
     mean_ns: f64,
     stddev_ns: f64,
     median_ns: u64,
+    p50_ns: u64,
     p95_ns: u64,
+    p99_ns: u64,
     ops_per_sec: f64,
+}
+
+// Summary of a paired comparison between baseline and candidate duration samples.
+@flat
+pub struct PairedComparison {
+    pairs: usize,
+    baseline_median_ns: u64,
+    candidate_median_ns: u64,
+    median_delta_ns: f64,
+    median_pct_change: f64,
+    baseline_mean_ns: f64,
+    candidate_mean_ns: f64,
+    mean_delta_ns: f64,
+    mean_pct_change: f64,
+    wins: usize,
+    losses: usize,
+    ties: usize,
 }
 
 // Best-effort pure-Stria optimization barrier for a u64 value.
@@ -33,65 +54,39 @@ pub fn black_box_f64(v: f64) -> f64 {
     bitcast.[f64](black_box_u64(bitcast.[u64](v)))
 }
 
-// Reads the Linux x86-64 monotonic clock in nanoseconds. Returns 0 on error, and traps on non-Linux targets.
+// Reads the platform monotonic clock in nanoseconds via std/time/instant, returning 0 on error or WASI.
 pub fn monotonic_clock_ns() -> u64 {
-    let raw = linux.clock_monotonic_ns()
-    if raw <= 0i64 {
+    let t = instant.Instant.now()
+    if t.ns <= 0i64 {
         return 0u64
     }
-    u64.from(raw)
-}
-
-fn sift_down_u64(inout data: Vec[u64], start: usize, end: usize) {
-    let half = end / 2usize
-    var root = start
-    loop {
-        if root >= half {
-            break
-        }
-        let left = (root * 2usize) + 1usize
-        var largest = root
-        if data[left] > data[largest] {
-            largest = left
-        }
-        let right = left + 1usize
-        if (right < end) and (data[right] > data[largest]) {
-            largest = right
-        }
-        if largest == root {
-            break
-        }
-        let tmp = data[root]
-        data[root] = data[largest]
-        data[largest] = tmp
-        root = largest
-    }
+    u64.from(t.ns)
 }
 
 fn sort_u64_in_place(inout data: Vec[u64]) {
-    let n = Vec.len(data)
-    if n < 2usize {
-        return
+    var s = Vec.as_mut_slice(inout data)
+    algo.sort.[u64](inout s)
+}
+
+fn percentile_sorted(sorted: view [u64], pct: u64) -> u64 {
+    let n = Slice.len(sorted)
+    if n == 0usize {
+        return 0u64
     }
-    var start = n / 2usize
-    loop {
-        if start == 0usize {
-            break
-        }
-        start = start - 1usize
-        sift_down_u64(inout data, start, n)
+    if pct == 0u64 {
+        return sorted[0usize]
     }
-    var end = n
-    loop {
-        if end <= 1usize {
-            break
-        }
-        end = end - 1usize
-        let tmp = data[0usize]
-        data[0usize] = data[end]
-        data[end] = tmp
-        sift_down_u64(inout data, 0usize, end)
+    if pct >= 100u64 {
+        return sorted[n - 1usize]
     }
+    let q = n / 100usize
+    let r = n % 100usize
+    let rank = (q * usize.trunc(pct)) + usize.trunc(math.div_ceil_u64(u64.from(r) * pct, 100u64))
+    var idx = if rank > 0usize { rank - 1usize } else { 0usize }
+    if idx >= n {
+        idx = n - 1usize
+    }
+    sorted[idx]
 }
 
 // Computes the population standard deviation of a slice of nanosecond durations.
@@ -123,6 +118,7 @@ fn stats_from_sorted(
     if (n == 0usize) or (total_iters == 0u64) {
         return BenchStats.{ ..zeroed }
     }
+    let sorted_s = Vec.as_slice(sorted)
     let min_v = sorted[0usize]
     let max_v = sorted[n - 1usize]
     let mid = n / 2usize
@@ -131,16 +127,10 @@ fn stats_from_sorted(
     } else {
         math.midpoint_u64(sorted[mid - 1usize], sorted[mid])
     }
-    let q = n / 100usize
-    let r = n % 100usize
-    let p95_rank = (q * 95usize) + usize.from(math.div_ceil_u64(u64.from(r) * 95u64, 100u64))
-    var p95_idx = if p95_rank > 0usize { p95_rank - 1usize } else { 0usize }
-    if p95_idx >= n {
-        p95_idx = n - 1usize
-    }
-    let p95_v = sorted[p95_idx]
+    let p95_v = percentile_sorted(sorted_s, 95u64)
+    let p99_v = percentile_sorted(sorted_s, 99u64)
     let mean_v = f64.from(total_ns) / f64.from(total_iters)
-    let stddev_v = compute_stddev_ns(Vec.as_slice(sorted))
+    let stddev_v = compute_stddev_ns(sorted_s)
     let ops = if mean_v > 0.0 { 1000000000.0 / mean_v } else { 0.0 }
     BenchStats.{
         iters: total_iters,
@@ -150,7 +140,9 @@ fn stats_from_sorted(
         mean_ns: mean_v,
         stddev_ns: stddev_v,
         median_ns: median_v,
+        p50_ns: median_v,
         p95_ns: p95_v,
+        p99_ns: p99_v,
         ops_per_sec: ops,
     }
 }
@@ -248,17 +240,120 @@ pub fn run(
 // Formats a single-line human-readable benchmark summary.
 pub fn format_summary(name: Str, stats: BenchStats) -> String needs Alloc {
     String.fmt(
-        "{}: iters={} min={}ns median={}ns p95={}ns max={}ns mean={}ns stddev={}ns ops/s={}",
+        "{}: iters={} min={}ns median={}ns p95={}ns p99={}ns max={}ns mean={}ns stddev={}ns ops/s={}",
         name,
         stats.iters,
         stats.min_ns,
         stats.median_ns,
         stats.p95_ns,
+        stats.p99_ns,
         stats.max_ns,
         stats.mean_ns,
         stats.stddev_ns,
         stats.ops_per_sec,
     )
+}
+
+// Compares paired baseline and candidate sample slices, where lower duration counts as a win.
+pub fn compare_paired(baseline_ns: view [u64], candidate_ns: view [u64]) -> PairedComparison needs Alloc {
+    let blen = Slice.len(baseline_ns)
+    let clen = Slice.len(candidate_ns)
+    let pairs = if blen < clen { blen } else { clen }
+    if pairs == 0usize {
+        return PairedComparison.{ ..zeroed }
+    }
+    let b_slice = Slice.sub(baseline_ns, 0usize, pairs)
+    let c_slice = Slice.sub(candidate_ns, 0usize, pairs)
+    let b_stats = compute_stats(b_slice)
+    let c_stats = compute_stats(c_slice)
+    var wins: usize = 0usize
+    var losses: usize = 0usize
+    var ties: usize = 0usize
+    for i in 0usize..pairs {
+        if c_slice[i] < b_slice[i] {
+            wins = wins + 1usize
+        } else if c_slice[i] > b_slice[i] {
+            losses = losses + 1usize
+        } else {
+            ties = ties + 1usize
+        }
+    }
+    let med_delta = f64.from(c_stats.median_ns) - f64.from(b_stats.median_ns)
+    let med_pct = if b_stats.median_ns > 0u64 {
+        (med_delta / f64.from(b_stats.median_ns)) * 100.0
+    } else {
+        0.0
+    }
+    let mean_delta = c_stats.mean_ns - b_stats.mean_ns
+    let mean_pct = if b_stats.mean_ns > 0.0 {
+        (mean_delta / b_stats.mean_ns) * 100.0
+    } else {
+        0.0
+    }
+    PairedComparison.{
+        pairs: pairs,
+        baseline_median_ns: b_stats.median_ns,
+        candidate_median_ns: c_stats.median_ns,
+        median_delta_ns: med_delta,
+        median_pct_change: med_pct,
+        baseline_mean_ns: b_stats.mean_ns,
+        candidate_mean_ns: c_stats.mean_ns,
+        mean_delta_ns: mean_delta,
+        mean_pct_change: mean_pct,
+        wins: wins,
+        losses: losses,
+        ties: ties,
+    }
+}
+
+// Formats a single-line human-readable paired comparison report.
+pub fn format_paired(name: Str, cmp: PairedComparison) -> String needs Alloc {
+    let head = String.fmt(
+        "{}: pairs={} baseline_median={}ns candidate_median={}ns delta={}ns ({}%)",
+        name,
+        cmp.pairs,
+        cmp.baseline_median_ns,
+        cmp.candidate_median_ns,
+        cmp.median_delta_ns,
+        cmp.median_pct_change,
+    )
+    let tail = String.fmt(
+        " mean_delta={}ns W/L/T={}/{}/{}",
+        cmp.mean_delta_ns,
+        cmp.wins,
+        cmp.losses,
+        cmp.ties,
+    )
+    var out = String.with_capacity(String.len(head) + String.len(tail))
+    String.push_str(inout out, String.as_str(head))
+    String.push_str(inout out, String.as_str(tail))
+    move out
+}
+
+// Computes throughput in bytes per second for bytes processed in elapsed_ns nanoseconds.
+pub fn throughput_bytes_per_sec(bytes: u64, elapsed_ns: u64) -> f64 {
+    if (bytes == 0u64) or (elapsed_ns == 0u64) {
+        return 0.0
+    }
+    (f64.from(bytes) * 1000000000.0) / f64.from(elapsed_ns)
+}
+
+// Formats byte throughput using binary IEC units (B/s, KiB/s, MiB/s, GiB/s).
+pub fn format_throughput(bytes: u64, elapsed_ns: u64) -> String needs Alloc {
+    let bps = throughput_bytes_per_sec(bytes, elapsed_ns)
+    let gib = 1073741824.0
+    let mib = 1048576.0
+    let kib = 1024.0
+    if bps >= gib {
+        return String.fmt("{} GiB/s", bps / gib)
+    }
+    if bps >= mib {
+        return String.fmt("{} MiB/s", bps / mib)
+    }
+    if bps >= kib {
+        return String.fmt("{} KiB/s", bps / kib)
+    }
+    String.fmt("{} B/s", bps)
 }
 
 test "perf stats black_box summary and deterministic run_samples" {
@@ -285,7 +380,9 @@ test "perf stats black_box summary and deterministic run_samples" {
     assert(st.min_ns == 10u64)
     assert(st.max_ns == 200u64)
     assert(st.median_ns == 105u64)
+    assert(st.p50_ns == 105u64)
     assert(st.p95_ns == 190u64)
+    assert(st.p99_ns == 200u64)
     assert((st.mean_ns > 104.999) and (st.mean_ns < 105.001))
     // Population stddev of 10, 20, ..., 200 is sqrt(3325) = 57.66281297335398.
     assert(math.approx_eq(st.stddev_ns, 57.66281297335398, 1.0e-9))
@@ -362,4 +459,67 @@ test "perf stats black_box summary and deterministic run_samples" {
     })
     assert(live_acc == 16u64)
     assert(live_st.iters == 12u64)
+}
+
+test "perf p99 paired comparison throughput and zero leaks" {
+    // 100 samples 1..100 verify exact p50, p95, and p99 percentiles.
+    var hundred = Vec.[u64].with_capacity(100usize)
+    for i in 0u64..100u64 {
+        Vec.push(inout hundred, 100u64 - i)
+    }
+    let h_st = compute_stats(Vec.as_slice(hundred))
+    assert(h_st.min_ns == 1u64)
+    assert(h_st.max_ns == 100u64)
+    assert((h_st.median_ns == 50u64) and (h_st.p50_ns == 50u64))
+    assert(h_st.p95_ns == 95u64)
+    assert(h_st.p99_ns == 99u64)
+
+    // Paired comparison: 3 wins, 1 loss, 1 tie.
+    let base: [u64; 5] = [100u64, 120u64, 100u64, 140u64, 100u64]
+    let cand: [u64; 5] = [80u64, 90u64, 100u64, 150u64, 80u64]
+    let cmp = compare_paired(Slice.as_view(base), Slice.as_view(cand))
+    assert(cmp.pairs == 5usize)
+    assert(cmp.baseline_median_ns == 100u64)
+    assert(cmp.candidate_median_ns == 90u64)
+    assert(math.approx_eq(cmp.median_delta_ns, -10.0, 1.0e-9))
+    assert(math.approx_eq(cmp.median_pct_change, -10.0, 1.0e-9))
+    assert(math.approx_eq(cmp.mean_delta_ns, -12.0, 1.0e-9))
+    assert((cmp.wins == 3usize) and (cmp.losses == 1usize) and (cmp.ties == 1usize))
+
+    let paired_txt = format_paired("sort_v2", cmp)
+    let paired_s = String.as_str(paired_txt)
+    assert(Slice.len(paired_s) > 30usize)
+    assert(Slice.sub(paired_s, 0usize, 16usize) == "sort_v2: pairs=5")
+
+    // Empty paired comparison returns zeroed struct.
+    let empty_a = Vec.[u64].new()
+    let empty_cmp = compare_paired(Vec.as_slice(empty_a), Slice.as_view(cand))
+    assert((empty_cmp.pairs == 0usize) and (empty_cmp.wins == 0usize) and (empty_cmp.losses == 0usize))
+
+    // Throughput helpers across B/s, KiB/s, MiB/s, GiB/s, and zero elapsed.
+    assert(throughput_bytes_per_sec(1024u64, 0u64) == 0.0)
+    assert(throughput_bytes_per_sec(0u64, 1000u64) == 0.0)
+    assert(math.approx_eq(throughput_bytes_per_sec(1048576u64, 1000000000u64), 1048576.0, 1.0e-6))
+
+    var ta = mem.TestingAllocator.with_capacity(131072usize, 2048usize)
+    with Alloc = ta {
+        let s_b = format_throughput(512u64, 1000000000u64)
+        let s_k = format_throughput(4096u64, 1000000000u64)
+        let s_m = format_throughput(1048576u64, 1000000000u64)
+        let s_g = format_throughput(2147483648u64, 1000000000u64)
+        let p_s = format_paired("leak_check", compare_paired(Slice.as_view(base), Slice.as_view(cand)))
+        assert(String.len(s_b) > 3usize)
+        assert(String.len(s_k) > 5usize)
+        assert(String.len(s_m) > 5usize)
+        assert(String.len(s_g) > 5usize)
+        assert(String.len(p_s) > 20usize)
+    }
+    let ta_st = mem.TestingAllocator.stats(in ta)
+    assert((ta_st.alloc_count > 0usize) and (ta_st.free_count == ta_st.alloc_count))
+    assert((ta_st.live_allocs == 0usize) and (ta_st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }
