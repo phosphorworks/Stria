@@ -310,6 +310,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/StdSysFoundationsTest.cpp
         tests/StdSyncTest.cpp
         tests/StdCompressUuidTest.cpp
+        tests/StdCompressArchiveFullSpecTest.cpp
         tests/StdLinuxSysTest.cpp
         tests/StdSysIoUringProcTest.cpp
         tests/StdOrderedLogPerfTest.cpp

@@ -76,6 +76,8 @@ pub enum DeflateError {
     InvalidZlibHeader,
     Adler32Mismatch,
     TrailingData,
+    InvalidLevel,
+    DictMismatch,
 }
 
 view struct BitReader {
@@ -116,6 +118,82 @@ struct OffsetScratch {
 @flat
 struct StreamScratch4096 {
     bytes: [u8; 4096],
+}
+
+@flat
+struct DeflateToken {
+    lit_or_len: u16,
+    dist: u16,
+}
+
+@flat
+struct HuffLeaf {
+    freq: u32,
+    sym: u16,
+}
+
+@flat
+struct HuffBuildScratch {
+    leaves: [HuffLeaf; 288],
+    parent: [u16; 576],
+    weight: [u32; 576],
+    depth: [u16; 576],
+    bl_count: [u16; 16],
+    next_code: [u32; 16],
+}
+
+@flat
+struct LitLenFreqs {
+    freqs: [u32; 286],
+}
+
+@flat
+struct DistFreqs {
+    freqs: [u32; 30],
+}
+
+@flat
+struct ClFreqs {
+    freqs: [u32; 19],
+}
+
+@flat
+struct LitLenCodes {
+    lens: [u8; 286],
+    codes: [u16; 286],
+}
+
+@flat
+struct DistCodes {
+    lens: [u8; 30],
+    codes: [u16; 30],
+}
+
+@flat
+struct ClCodes {
+    lens: [u8; 19],
+    codes: [u16; 19],
+}
+
+@flat
+struct RleClBuf {
+    syms: [u8; 320],
+    extra: [u8; 320],
+    len: usize,
+}
+
+@flat
+struct DeflateLevelParams {
+    max_chain: usize,
+    nice_len: usize,
+    lazy_min_gain: usize,
+    insert_match_max: usize,
+}
+
+@flat
+struct MatchResult {
+    len: usize,
+    dist: usize,
 }
 
 // Computes the RFC 1950 Adler-32 checksum of a byte slice.
@@ -313,13 +391,16 @@ fn decode_stored_block(inout r: BitReader, inout out: Vec[u8], max_out: usize) n
     r.pos = r.pos + blen
 }
 
-fn decode_huffman_block(
+fn decode_huffman_block_with_dict(
     inout r: BitReader,
     in lit_tree: HuffmanTree,
     in dist_tree: HuffmanTree,
+    dict_tail: view [u8],
+    out_start: usize,
     inout out: Vec[u8],
     max_out: usize,
 ) needs Alloc fails DeflateError {
+    let dict_len = Slice.len(dict_tail)
     loop {
         let sym = huff_decode(inout r, lit_tree)?
         if sym < 256u16 {
@@ -346,22 +427,37 @@ fn decode_huffman_block(
             let dist = usize.from(DIST_BASE[didx]) + usize.from(dextra)
 
             let cur_len = Vec.len(out)
-            if (dist == 0usize) or (dist > cur_len) {
+            let produced = cur_len - out_start
+            let avail = produced + dict_len
+            if (dist == 0usize) or (dist > avail) or (dist > WINDOW_SIZE) {
                 fail DeflateError.InvalidDistance
             }
             if match_len > (max_out - cur_len) {
                 fail DeflateError.OutputLimitExceeded
             }
             for _ in 0usize..match_len {
-                let src_idx = Vec.len(out) - dist
-                let b = out[src_idx]
+                let cur_prod = Vec.len(out) - out_start
+                var b: u8 = 0u8
+                if dist <= cur_prod {
+                    let src_idx = Vec.len(out) - dist
+                    b = out[src_idx]
+                } else {
+                    let back = dist - cur_prod
+                    b = dict_tail[dict_len - back]
+                }
                 Vec.push(inout out, b)
             }
         }
     }
 }
 
-fn decode_dynamic_block(inout r: BitReader, inout out: Vec[u8], max_out: usize) needs Alloc fails DeflateError {
+fn decode_dynamic_block_with_dict(
+    inout r: BitReader,
+    dict_tail: view [u8],
+    out_start: usize,
+    inout out: Vec[u8],
+    max_out: usize,
+) needs Alloc fails DeflateError {
     let hlit = usize.from(br_read_bits(inout r, 5u32)?) + 257usize
     let hdist = usize.from(br_read_bits(inout r, 5u32)?) + 1usize
     let hclen = usize.from(br_read_bits(inout r, 4u32)?) + 4usize
@@ -429,14 +525,23 @@ fn decode_dynamic_block(inout r: BitReader, inout out: Vec[u8], max_out: usize) 
     let all_view = Slice.as_view(all_lens.lens)
     let lit_tree = huff_build(Slice.sub(all_view, 0usize, hlit), hlit, false, true)?
     let dist_tree = huff_build(Slice.sub(all_view, hlit, total_codes), hdist, true, true)?
-    decode_huffman_block(inout r, lit_tree, dist_tree, inout out, max_out)?
+    decode_huffman_block_with_dict(inout r, lit_tree, dist_tree, dict_tail, out_start, inout out, max_out)?
 }
 
-// Inflates a raw RFC 1951 DEFLATE prefix into out up to max_out total bytes, returning bytes consumed.
-pub fn inflate_into_limited(data: view [u8], inout out: Vec[u8], max_out: usize) -> usize needs Alloc fails DeflateError {
+fn inflate_into_with_dict_limited(
+    data: view [u8],
+    dict: view [u8],
+    inout out: Vec[u8],
+    max_out: usize,
+) -> usize needs Alloc fails DeflateError {
     if Vec.len(out) > max_out {
         fail DeflateError.OutputLimitExceeded
     }
+    let dict_n = Slice.len(dict)
+    let dict_start = if dict_n > WINDOW_SIZE { dict_n - WINDOW_SIZE } else { 0usize }
+    let dict_tail = Slice.sub(dict, dict_start, dict_n)
+    let out_start = Vec.len(out)
+
     var r = br_new(data)
     var fixed_ready = false
     var fixed_lit = HuffmanTree.{ ..zeroed }
@@ -453,9 +558,9 @@ pub fn inflate_into_limited(data: view [u8], inout out: Vec[u8], max_out: usize)
                 fixed_dist = build_fixed_dist()?
                 fixed_ready = true
             }
-            decode_huffman_block(inout r, fixed_lit, fixed_dist, inout out, max_out)?
+            decode_huffman_block_with_dict(inout r, fixed_lit, fixed_dist, dict_tail, out_start, inout out, max_out)?
         } else if btype == 2u32 {
-            decode_dynamic_block(inout r, inout out, max_out)?
+            decode_dynamic_block_with_dict(inout r, dict_tail, out_start, inout out, max_out)?
         } else {
             fail DeflateError.InvalidBlockType
         }
@@ -465,6 +570,11 @@ pub fn inflate_into_limited(data: view [u8], inout out: Vec[u8], max_out: usize)
     }
     br_align_byte(inout r)
     r.pos
+}
+
+// Inflates a raw RFC 1951 DEFLATE prefix into out up to max_out total bytes, returning bytes consumed.
+pub fn inflate_into_limited(data: view [u8], inout out: Vec[u8], max_out: usize) -> usize needs Alloc fails DeflateError {
+    inflate_into_with_dict_limited(data, "", inout out, max_out)?
 }
 
 // Inflates a complete raw RFC 1951 DEFLATE stream with a caller-specified output limit.
@@ -525,6 +635,67 @@ pub fn zlib_decompress_limited(data: view [u8], max_out: usize) -> Vec[u8] needs
 // Decompresses an RFC 1950 zlib stream with the default 64 MiB output limit.
 pub fn zlib_decompress(data: view [u8]) -> Vec[u8] needs Alloc fails DeflateError {
     zlib_decompress_limited(data, DEFAULT_MAX_OUTPUT)?
+}
+
+// Decompresses an RFC 1950 zlib stream with an optional preset dictionary and output limit.
+pub fn zlib_decompress_with_dict_limited(
+    data: view [u8],
+    dict: view [u8],
+    max_out: usize,
+) -> Vec[u8] needs Alloc fails DeflateError {
+    let n = Slice.len(data)
+    if n < 2usize {
+        fail DeflateError.UnexpectedEof
+    }
+    let cmf = data[0usize]
+    let flg = data[1usize]
+    if (cmf & 0x0Fu8) != 8u8 {
+        fail DeflateError.InvalidZlibHeader
+    }
+    if (cmf >> 4u8) > 7u8 {
+        fail DeflateError.InvalidZlibHeader
+    }
+    let hdr_check = ((u32.from(cmf) * 256u32) + u32.from(flg)) % 31u32
+    if hdr_check != 0u32 {
+        fail DeflateError.InvalidZlibHeader
+    }
+
+    var body_start: usize = 2usize
+    let has_fdict = (flg & 0x20u8) != 0u8
+    if has_fdict {
+        if (n - 2usize) < 4usize {
+            fail DeflateError.UnexpectedEof
+        }
+        let want_dict_id = bin.read_u32_be(data, 2usize)
+        let got_dict_id = adler32(dict)
+        if got_dict_id != want_dict_id {
+            fail DeflateError.DictMismatch
+        }
+        body_start = 6usize
+    }
+
+    let body = Slice.sub(data, body_start, n)
+    var out = Vec.[u8].new()
+    let use_dict: view [u8] = if has_fdict { dict } else { "" }
+    let consumed = inflate_into_with_dict_limited(body, use_dict, inout out, max_out)?
+    let trailer_pos = body_start + consumed
+    if (n - trailer_pos) < 4usize {
+        fail DeflateError.UnexpectedEof
+    }
+    if (trailer_pos + 4usize) != n {
+        fail DeflateError.TrailingData
+    }
+    let expected_adler = bin.read_u32_be(data, trailer_pos)
+    let actual_adler = adler32(Vec.as_slice(out))
+    if actual_adler != expected_adler {
+        fail DeflateError.Adler32Mismatch
+    }
+    move out
+}
+
+// Decompresses an RFC 1950 zlib stream with a preset dictionary and the default 64 MiB limit.
+pub fn zlib_decompress_with_dict(data: view [u8], dict: view [u8]) -> Vec[u8] needs Alloc fails DeflateError {
+    zlib_decompress_with_dict_limited(data, dict, DEFAULT_MAX_OUTPUT)?
 }
 
 fn bw_write_bits(inout out: Vec[u8], inout w: BitWriterState, val: u32, count: u32) needs Alloc {
@@ -651,117 +822,707 @@ pub fn deflate_stored(data: view [u8]) -> Vec[u8] needs Alloc {
     move out
 }
 
-fn deflate_fixed_body(
+fn deflate_params_for_level(level: u8) -> DeflateLevelParams {
+    if level == 1u8 {
+        return DeflateLevelParams.{ max_chain: 4usize, nice_len: 8usize, lazy_min_gain: 0usize, insert_match_max: 4usize }
+    }
+    if level == 2u8 {
+        return DeflateLevelParams.{ max_chain: 8usize, nice_len: 16usize, lazy_min_gain: 0usize, insert_match_max: 8usize }
+    }
+    if level == 3u8 {
+        return DeflateLevelParams.{ max_chain: 16usize, nice_len: 32usize, lazy_min_gain: 0usize, insert_match_max: 16usize }
+    }
+    if level == 4u8 {
+        return DeflateLevelParams.{ max_chain: 32usize, nice_len: 32usize, lazy_min_gain: 2usize, insert_match_max: 32usize }
+    }
+    if level == 5u8 {
+        return DeflateLevelParams.{ max_chain: 64usize, nice_len: 64usize, lazy_min_gain: 1usize, insert_match_max: 64usize }
+    }
+    if level == 6u8 {
+        return DeflateLevelParams.{ max_chain: 128usize, nice_len: 128usize, lazy_min_gain: 1usize, insert_match_max: 128usize }
+    }
+    if level == 7u8 {
+        return DeflateLevelParams.{ max_chain: 256usize, nice_len: 128usize, lazy_min_gain: 1usize, insert_match_max: 258usize }
+    }
+    if level == 8u8 {
+        return DeflateLevelParams.{ max_chain: 512usize, nice_len: 258usize, lazy_min_gain: 1usize, insert_match_max: 258usize }
+    }
+    DeflateLevelParams.{ max_chain: 1024usize, nice_len: 258usize, lazy_min_gain: 1usize, insert_match_max: 258usize }
+}
+
+fn fixed_litlen_bits(sym: usize) -> u32 {
+    if sym <= 143usize {
+        return 8u32
+    }
+    if sym <= 255usize {
+        return 9u32
+    }
+    if sym <= 279usize {
+        return 7u32
+    }
+    8u32
+}
+
+fn build_huff_lengths(
+    freqs: view [u32],
+    num_syms: usize,
+    max_bits: usize,
+    allow_single: bool,
+    inout out_lens: view mut [u8],
+) {
+    for i in 0usize..num_syms {
+        out_lens[i] = 0u8
+    }
+    var sc = HuffBuildScratch.{ ..zeroed }
+    var k: usize = 0usize
+    for s in 0usize..num_syms {
+        if freqs[s] > 0u32 {
+            sc.leaves[k] = HuffLeaf.{ freq: freqs[s], sym: u16.trunc(s) }
+            k = k + 1usize
+        }
+    }
+    if k == 0usize {
+        return
+    }
+    if k == 1usize {
+        let s0 = usize.from(sc.leaves[0usize].sym)
+        out_lens[s0] = 1u8
+        if !allow_single {
+            let s1: usize = if s0 == 0usize { 1usize } else { 0usize }
+            out_lens[s1] = 1u8
+        }
+        return
+    }
+
+    // Shell sort leaves ascending by (freq, sym).
+    let gaps: [usize; 5] = [109usize, 41usize, 19usize, 5usize, 1usize]
+    for gi in 0usize..5usize {
+        let gap = gaps[gi]
+        var i = gap
+        loop {
+            if i >= k {
+                break
+            }
+            let tmp = sc.leaves[i]
+            var j = i
+            loop {
+                if j < gap {
+                    break
+                }
+                let prev = sc.leaves[j - gap]
+                let greater = (prev.freq > tmp.freq) or ((prev.freq == tmp.freq) and (prev.sym > tmp.sym))
+                if !greater {
+                    break
+                }
+                sc.leaves[j] = prev
+                j = j - gap
+            }
+            sc.leaves[j] = tmp
+            i = i + 1usize
+        }
+    }
+
+    // Two-queue Huffman tree construction.
+    for i in 0usize..k {
+        sc.weight[i] = sc.leaves[i].freq
+    }
+    var leaf_i: usize = 0usize
+    var node_i = k
+    var node_end = k
+    for _ in 0usize..(k - 1usize) {
+        var a: usize = 0usize
+        if (leaf_i < k) and ((node_i >= node_end) or (sc.weight[leaf_i] <= sc.weight[node_i])) {
+            a = leaf_i
+            leaf_i = leaf_i + 1usize
+        } else {
+            a = node_i
+            node_i = node_i + 1usize
+        }
+        var b: usize = 0usize
+        if (leaf_i < k) and ((node_i >= node_end) or (sc.weight[leaf_i] <= sc.weight[node_i])) {
+            b = leaf_i
+            leaf_i = leaf_i + 1usize
+        } else {
+            b = node_i
+            node_i = node_i + 1usize
+        }
+        let p = node_end
+        sc.weight[p] = sc.weight[a] + sc.weight[b]
+        sc.parent[a] = u16.trunc(p)
+        sc.parent[b] = u16.trunc(p)
+        node_end = node_end + 1usize
+    }
+
+    let root = node_end - 1usize
+    sc.depth[root] = 0u16
+    var rev = root
+    loop {
+        if rev == 0usize {
+            break
+        }
+        rev = rev - 1usize
+        sc.depth[rev] = sc.depth[usize.from(sc.parent[rev])] + 1u16
+    }
+
+    for i in 0usize..k {
+        var d = usize.from(sc.depth[i])
+        if d == 0usize {
+            d = 1usize
+        }
+        if d > max_bits {
+            d = max_bits
+        }
+        sc.bl_count[d] = sc.bl_count[d] + 1u16
+    }
+
+    // Reduces the Kraft sum to exact 2^max_bits when depth clamping occurs.
+    let target = 1u32 << u32.trunc(max_bits)
+    var kraft: u32 = 0u32
+    for l in 1usize..=max_bits {
+        kraft = kraft + (u32.from(sc.bl_count[l]) << u32.trunc(max_bits - l))
+    }
+    loop {
+        if kraft <= target {
+            break
+        }
+        var b = max_bits - 1usize
+        loop {
+            if (b == 0usize) or (sc.bl_count[b] > 0u16) {
+                break
+            }
+            b = b - 1usize
+        }
+        if b == 0usize {
+            break
+        }
+        sc.bl_count[b] = sc.bl_count[b] - 1u16
+        sc.bl_count[b + 1usize] = sc.bl_count[b + 1usize] + 2u16
+        sc.bl_count[max_bits] = sc.bl_count[max_bits] - 1u16
+        kraft = kraft - 1u32
+    }
+
+    // Assign longest lengths to least frequent leaves.
+    var leaf_pos: usize = 0usize
+    var l = max_bits
+    loop {
+        let cnt = usize.from(sc.bl_count[l])
+        for _ in 0usize..cnt {
+            let sym = usize.from(sc.leaves[leaf_pos].sym)
+            out_lens[sym] = u8.trunc(l)
+            leaf_pos = leaf_pos + 1usize
+        }
+        if l == 1usize {
+            break
+        }
+        l = l - 1usize
+    }
+}
+
+fn build_canonical_codes(
+    lens: view [u8],
+    num_syms: usize,
+    max_bits: usize,
+    inout codes: view mut [u16],
+) {
+    var sc = HuffBuildScratch.{ ..zeroed }
+    for s in 0usize..num_syms {
+        let l = usize.from(lens[s])
+        if l > 0usize {
+            sc.bl_count[l] = sc.bl_count[l] + 1u16
+        }
+    }
+    var code: u32 = 0u32
+    for bits in 1usize..=max_bits {
+        code = (code + u32.from(sc.bl_count[bits - 1usize])) << 1u32
+        sc.next_code[bits] = code
+    }
+    for s in 0usize..num_syms {
+        let l = usize.from(lens[s])
+        if l > 0usize {
+            let c = sc.next_code[l]
+            sc.next_code[l] = c + 1u32
+            codes[s] = u16.trunc(reverse_bits(c, u32.trunc(l)))
+        } else {
+            codes[s] = 0u16
+        }
+    }
+}
+
+fn rle_encode_code_lens(
+    all_lens: view [u8],
+    total: usize,
+    inout rle: RleClBuf,
+    inout cl_freqs: ClFreqs,
+) {
+    rle.len = 0usize
+    var i: usize = 0usize
+    loop {
+        if i >= total {
+            break
+        }
+        let v = all_lens[i]
+        var run: usize = 1usize
+        loop {
+            if ((i + run) >= total) or (all_lens[i + run] != v) {
+                break
+            }
+            run = run + 1usize
+        }
+        if v == 0u8 {
+            var rem = run
+            loop {
+                if rem == 0usize {
+                    break
+                }
+                if rem >= 11usize {
+                    let take = if rem > 138usize { 138usize } else { rem }
+                    rle.syms[rle.len] = 18u8
+                    rle.extra[rle.len] = u8.trunc(take - 11usize)
+                    rle.len = rle.len + 1usize
+                    cl_freqs.freqs[18usize] = cl_freqs.freqs[18usize] + 1u32
+                    rem = rem - take
+                } else if rem >= 3usize {
+                    rle.syms[rle.len] = 17u8
+                    rle.extra[rle.len] = u8.trunc(rem - 3usize)
+                    rle.len = rle.len + 1usize
+                    cl_freqs.freqs[17usize] = cl_freqs.freqs[17usize] + 1u32
+                    rem = 0usize
+                } else {
+                    for _ in 0usize..rem {
+                        rle.syms[rle.len] = 0u8
+                        rle.extra[rle.len] = 0u8
+                        rle.len = rle.len + 1usize
+                        cl_freqs.freqs[0usize] = cl_freqs.freqs[0usize] + 1u32
+                    }
+                    rem = 0usize
+                }
+            }
+        } else {
+            rle.syms[rle.len] = v
+            rle.extra[rle.len] = 0u8
+            rle.len = rle.len + 1usize
+            cl_freqs.freqs[usize.from(v)] = cl_freqs.freqs[usize.from(v)] + 1u32
+            var rem = run - 1usize
+            loop {
+                if rem == 0usize {
+                    break
+                }
+                if rem >= 3usize {
+                    let take = if rem > 6usize { 6usize } else { rem }
+                    rle.syms[rle.len] = 16u8
+                    rle.extra[rle.len] = u8.trunc(take - 3usize)
+                    rle.len = rle.len + 1usize
+                    cl_freqs.freqs[16usize] = cl_freqs.freqs[16usize] + 1u32
+                    rem = rem - take
+                } else {
+                    for _ in 0usize..rem {
+                        rle.syms[rle.len] = v
+                        rle.extra[rle.len] = 0u8
+                        rle.len = rle.len + 1usize
+                        cl_freqs.freqs[usize.from(v)] = cl_freqs.freqs[usize.from(v)] + 1u32
+                    }
+                    rem = 0usize
+                }
+            }
+        }
+        i = i + run
+    }
+}
+
+fn find_best_match(
     data: view [u8],
+    pos: usize,
+    limit: usize,
+    in head: Vec[u32],
+    in prev: Vec[u32],
+    max_chain: usize,
+    nice_len: usize,
+) -> MatchResult {
+    if (pos + MIN_MATCH) > limit {
+        return MatchResult.{ len: 0usize, dist: 0usize }
+    }
+    let h = hash3(data, pos)
+    var cand = head[h]
+    let max_l = if (limit - pos) < MAX_MATCH { limit - pos } else { MAX_MATCH }
+    var best_len: usize = 0usize
+    var best_dist: usize = 0usize
+    var chain: usize = 0usize
+    loop {
+        if (cand == NO_POS) or (chain >= max_chain) {
+            break
+        }
+        let cpos = usize.from(cand)
+        if cpos >= pos {
+            break
+        }
+        let dist = pos - cpos
+        if dist > WINDOW_SIZE {
+            break
+        }
+        if (best_len < max_l) and (data[cpos + best_len] == data[pos + best_len]) {
+            var mlen: usize = 0usize
+            loop {
+                if (mlen >= max_l) or (data[cpos + mlen] != data[pos + mlen]) {
+                    break
+                }
+                mlen = mlen + 1usize
+            }
+            if mlen > best_len {
+                best_len = mlen
+                best_dist = dist
+                if (best_len >= nice_len) or (best_len == max_l) {
+                    break
+                }
+            }
+        }
+        let next_cand = prev[cpos & WINDOW_MASK]
+        if (next_cand != NO_POS) and (usize.from(next_cand) >= cpos) {
+            break
+        }
+        cand = next_cand
+        chain = chain + 1usize
+    }
+    MatchResult.{ len: best_len, dist: best_dist }
+}
+
+fn insert_hash3(data: view [u8], pos: usize, limit: usize, inout head: Vec[u32], inout prev: Vec[u32]) {
+    if (pos + MIN_MATCH) <= limit {
+        let h = hash3(data, pos)
+        prev[pos & WINDOW_MASK] = head[h]
+        head[h] = u32.trunc(pos)
+    }
+}
+
+fn emit_stored_block(
+    raw_block: view [u8],
     is_final: bool,
     inout w: BitWriterState,
     inout out: Vec[u8],
 ) needs Alloc {
-    let n = Slice.len(data)
+    let n = Slice.len(raw_block)
     let bfinal_bit: u32 = if is_final { 1u32 } else { 0u32 }
-    // Emit BFINAL and BTYPE=01 (fixed Huffman).
     bw_write_bits(inout out, inout w, bfinal_bit, 1u32)
-    bw_write_bits(inout out, inout w, 1u32, 2u32)
+    bw_write_bits(inout out, inout w, 0u32, 2u32)
+    bw_flush(inout out, inout w)
+    let len_u16 = u16.trunc(n)
+    let nlen_u16 = len_u16 ^ 0xFFFFu16
+    Vec.push(inout out, u8.trunc(len_u16 & 0xFFu16))
+    Vec.push(inout out, u8.trunc((len_u16 >> 8u16) & 0xFFu16))
+    Vec.push(inout out, u8.trunc(nlen_u16 & 0xFFu16))
+    Vec.push(inout out, u8.trunc((nlen_u16 >> 8u16) & 0xFFu16))
+    Vec.extend_from_slice(inout out, raw_block)
+}
 
-    var head = Vec.[u32].new()
-    Vec.resize(inout head, HASH_SIZE, NO_POS)
-    var prev = Vec.[u32].new()
-    Vec.resize(inout prev, WINDOW_SIZE, NO_POS)
+fn emit_tokens_block(
+    raw_block: view [u8],
+    in tokens: Vec[DeflateToken],
+    in lit_freqs: LitLenFreqs,
+    in dist_freqs: DistFreqs,
+    is_final: bool,
+    inout w: BitWriterState,
+    inout out: Vec[u8],
+) needs Alloc {
+    let block_len = Slice.len(raw_block)
+    let tok_cnt = Vec.len(tokens)
 
-    var pos: usize = 0usize
-    loop {
-        if pos >= n {
+    // 1. Stored block bit cost.
+    let pad_bits = (8u32 - ((w.bit_cnt + 3u32) & 7u32)) & 7u32
+    let stored_bits = u64.from(3u32 + pad_bits + 32u32) + (u64.from(block_len) * 8u64)
+
+    // 2. Fixed Huffman bit cost.
+    var fixed_bits: u64 = 3u64
+    for s in 0usize..286usize {
+        if lit_freqs.freqs[s] > 0u32 {
+            var b = fixed_litlen_bits(s)
+            if s >= 257usize {
+                b = b + u32.from(LEN_EXTRA[s - 257usize])
+            }
+            fixed_bits = fixed_bits + (u64.from(lit_freqs.freqs[s]) * u64.from(b))
+        }
+    }
+    for d in 0usize..30usize {
+        if dist_freqs.freqs[d] > 0u32 {
+            let b = 5u32 + u32.from(DIST_EXTRA[d])
+            fixed_bits = fixed_bits + (u64.from(dist_freqs.freqs[d]) * u64.from(b))
+        }
+    }
+
+    // 3. Build dynamic Huffman trees and compute exact bit cost.
+    var lit_codes = LitLenCodes.{ ..zeroed }
+    var dist_codes = DistCodes.{ ..zeroed }
+    {
+        var ll_mut = Slice.as_mut(inout lit_codes.lens)
+        build_huff_lengths(Slice.as_view(lit_freqs.freqs), 286usize, 15usize, false, inout ll_mut)
+    }
+    {
+        var dl_mut = Slice.as_mut(inout dist_codes.lens)
+        build_huff_lengths(Slice.as_view(dist_freqs.freqs), 30usize, 15usize, true, inout dl_mut)
+    }
+    var has_dist = false
+    for d in 0usize..30usize {
+        if dist_codes.lens[d] > 0u8 {
+            has_dist = true
             break
         }
-        var best_len: usize = 0usize
-        var best_dist: usize = 0usize
+    }
+    if !has_dist {
+        dist_codes.lens[0usize] = 1u8
+    }
 
-        if (pos + MIN_MATCH) <= n {
-            let h = hash3(data, pos)
-            var cand = head[h]
-            prev[pos & WINDOW_MASK] = cand
-            head[h] = u32.trunc(pos)
+    var hlit: usize = 286usize
+    loop {
+        if (hlit <= 257usize) or (lit_codes.lens[hlit - 1usize] > 0u8) {
+            break
+        }
+        hlit = hlit - 1usize
+    }
+    var hdist: usize = 30usize
+    loop {
+        if (hdist <= 1usize) or (dist_codes.lens[hdist - 1usize] > 0u8) {
+            break
+        }
+        hdist = hdist - 1usize
+    }
 
-            let max_l = if (n - pos) < MAX_MATCH { n - pos } else { MAX_MATCH }
-            var chain: usize = 0usize
-            loop {
-                if (cand == NO_POS) or (chain >= MAX_CHAIN) {
-                    break
-                }
-                let cpos = usize.from(cand)
-                if cpos >= pos {
-                    break
-                }
-                let dist = pos - cpos
-                if dist > WINDOW_SIZE {
-                    break
-                }
-                if (best_len < max_l) and (data[cpos + best_len] == data[pos + best_len]) {
-                    var mlen: usize = 0usize
-                    loop {
-                        if (mlen >= max_l) or (data[cpos + mlen] != data[pos + mlen]) {
-                            break
-                        }
-                        mlen = mlen + 1usize
-                    }
-                    if mlen > best_len {
-                        best_len = mlen
-                        best_dist = dist
-                        if best_len == max_l {
-                            break
-                        }
-                    }
-                }
-                let next_cand = prev[cpos & WINDOW_MASK]
-                if (next_cand != NO_POS) and (usize.from(next_cand) >= cpos) {
-                    break
-                }
-                cand = next_cand
-                chain = chain + 1usize
+    var all_lens = CodeLenBuf.{ ..zeroed }
+    for i in 0usize..hlit {
+        all_lens.lens[i] = lit_codes.lens[i]
+    }
+    for i in 0usize..hdist {
+        all_lens.lens[hlit + i] = dist_codes.lens[i]
+    }
+
+    var rle = RleClBuf.{ ..zeroed }
+    var cl_freqs = ClFreqs.{ ..zeroed }
+    rle_encode_code_lens(Slice.as_view(all_lens.lens), hlit + hdist, inout rle, inout cl_freqs)
+
+    var cl_codes = ClCodes.{ ..zeroed }
+    {
+        var cl_mut = Slice.as_mut(inout cl_codes.lens)
+        build_huff_lengths(Slice.as_view(cl_freqs.freqs), 19usize, 7usize, false, inout cl_mut)
+    }
+
+    var hclen: usize = 19usize
+    loop {
+        if (hclen <= 4usize) or (cl_codes.lens[usize.from(CL_ORDER[hclen - 1usize])] > 0u8) {
+            break
+        }
+        hclen = hclen - 1usize
+    }
+
+    var dyn_bits: u64 = 3u64 + 5u64 + 5u64 + 4u64 + (u64.from(hclen) * 3u64)
+    for i in 0usize..rle.len {
+        let cs = usize.from(rle.syms[i])
+        dyn_bits = dyn_bits + u64.from(cl_codes.lens[cs])
+        if cs == 16usize {
+            dyn_bits = dyn_bits + 2u64
+        } else if cs == 17usize {
+            dyn_bits = dyn_bits + 3u64
+        } else if cs == 18usize {
+            dyn_bits = dyn_bits + 7u64
+        }
+    }
+    for s in 0usize..286usize {
+        if lit_freqs.freqs[s] > 0u32 {
+            var b = u32.from(lit_codes.lens[s])
+            if s >= 257usize {
+                b = b + u32.from(LEN_EXTRA[s - 257usize])
             }
+            dyn_bits = dyn_bits + (u64.from(lit_freqs.freqs[s]) * u64.from(b))
+        }
+    }
+    for d in 0usize..30usize {
+        if dist_freqs.freqs[d] > 0u32 {
+            let b = u32.from(dist_codes.lens[d]) + u32.from(DIST_EXTRA[d])
+            dyn_bits = dyn_bits + (u64.from(dist_freqs.freqs[d]) * u64.from(b))
+        }
+    }
+
+    // Chooses the smallest block representation among stored, fixed Huffman, and dynamic Huffman.
+    if (stored_bits <= fixed_bits) and (stored_bits <= dyn_bits) {
+        emit_stored_block(raw_block, is_final, inout w, inout out)
+        return
+    }
+
+    let bfinal_bit: u32 = if is_final { 1u32 } else { 0u32 }
+    if dyn_bits < fixed_bits {
+        let lit_snap = lit_codes
+        {
+            var lc_mut = Slice.as_mut(inout lit_codes.codes)
+            build_canonical_codes(Slice.as_view(lit_snap.lens), 286usize, 15usize, inout lc_mut)
+        }
+        let dist_snap = dist_codes
+        {
+            var dc_mut = Slice.as_mut(inout dist_codes.codes)
+            build_canonical_codes(Slice.as_view(dist_snap.lens), 30usize, 15usize, inout dc_mut)
+        }
+        let cl_snap = cl_codes
+        {
+            var cc_mut = Slice.as_mut(inout cl_codes.codes)
+            build_canonical_codes(Slice.as_view(cl_snap.lens), 19usize, 7usize, inout cc_mut)
         }
 
-        if best_len >= MIN_MATCH {
-            let lidx = find_len_code(best_len)
+        bw_write_bits(inout out, inout w, bfinal_bit, 1u32)
+        bw_write_bits(inout out, inout w, 2u32, 2u32)
+        bw_write_bits(inout out, inout w, u32.trunc(hlit - 257usize), 5u32)
+        bw_write_bits(inout out, inout w, u32.trunc(hdist - 1usize), 5u32)
+        bw_write_bits(inout out, inout w, u32.trunc(hclen - 4usize), 4u32)
+        for i in 0usize..hclen {
+            let ord = usize.from(CL_ORDER[i])
+            bw_write_bits(inout out, inout w, u32.from(cl_codes.lens[ord]), 3u32)
+        }
+        for i in 0usize..rle.len {
+            let cs = usize.from(rle.syms[i])
+            bw_write_bits(inout out, inout w, u32.from(cl_codes.codes[cs]), u32.from(cl_codes.lens[cs]))
+            if cs == 16usize {
+                bw_write_bits(inout out, inout w, u32.from(rle.extra[i]), 2u32)
+            } else if cs == 17usize {
+                bw_write_bits(inout out, inout w, u32.from(rle.extra[i]), 3u32)
+            } else if cs == 18usize {
+                bw_write_bits(inout out, inout w, u32.from(rle.extra[i]), 7u32)
+            }
+        }
+        for ti in 0usize..tok_cnt {
+            let tok = tokens[ti]
+            if tok.dist == 0u16 {
+                let s = usize.from(tok.lit_or_len)
+                bw_write_bits(inout out, inout w, u32.from(lit_codes.codes[s]), u32.from(lit_codes.lens[s]))
+            } else {
+                let mlen = usize.from(tok.lit_or_len)
+                let dist = usize.from(tok.dist)
+                let lidx = find_len_code(mlen)
+                let lsym = 257usize + lidx
+                bw_write_bits(inout out, inout w, u32.from(lit_codes.codes[lsym]), u32.from(lit_codes.lens[lsym]))
+                let lextra_bits = u32.from(LEN_EXTRA[lidx])
+                if lextra_bits > 0u32 {
+                    bw_write_bits(inout out, inout w, u32.trunc(mlen - usize.from(LEN_BASE[lidx])), lextra_bits)
+                }
+                let didx = find_dist_code(dist)
+                bw_write_bits(inout out, inout w, u32.from(dist_codes.codes[didx]), u32.from(dist_codes.lens[didx]))
+                let dextra_bits = u32.from(DIST_EXTRA[didx])
+                if dextra_bits > 0u32 {
+                    bw_write_bits(inout out, inout w, u32.trunc(dist - usize.from(DIST_BASE[didx])), dextra_bits)
+                }
+            }
+        }
+        bw_write_bits(inout out, inout w, u32.from(lit_codes.codes[256usize]), u32.from(lit_codes.lens[256usize]))
+        return
+    }
+
+    // Emit fixed Huffman block (BTYPE=01).
+    bw_write_bits(inout out, inout w, bfinal_bit, 1u32)
+    bw_write_bits(inout out, inout w, 1u32, 2u32)
+    for ti in 0usize..tok_cnt {
+        let tok = tokens[ti]
+        if tok.dist == 0u16 {
+            bw_write_fixed_litlen(inout out, inout w, u32.from(tok.lit_or_len))
+        } else {
+            let mlen = usize.from(tok.lit_or_len)
+            let dist = usize.from(tok.dist)
+            let lidx = find_len_code(mlen)
             bw_write_fixed_litlen(inout out, inout w, 257u32 + u32.trunc(lidx))
             let lextra_bits = u32.from(LEN_EXTRA[lidx])
             if lextra_bits > 0u32 {
-                let lextra_val = u32.trunc(best_len - usize.from(LEN_BASE[lidx]))
-                bw_write_bits(inout out, inout w, lextra_val, lextra_bits)
+                bw_write_bits(inout out, inout w, u32.trunc(mlen - usize.from(LEN_BASE[lidx])), lextra_bits)
             }
-
-            let didx = find_dist_code(best_dist)
+            let didx = find_dist_code(dist)
             bw_write_fixed_dist(inout out, inout w, u32.trunc(didx))
             let dextra_bits = u32.from(DIST_EXTRA[didx])
             if dextra_bits > 0u32 {
-                let dextra_val = u32.trunc(best_dist - usize.from(DIST_BASE[didx]))
-                bw_write_bits(inout out, inout w, dextra_val, dextra_bits)
+                bw_write_bits(inout out, inout w, u32.trunc(dist - usize.from(DIST_BASE[didx])), dextra_bits)
             }
+        }
+    }
+    bw_write_fixed_litlen(inout out, inout w, 256u32)
+}
 
-            // Insert intermediate positions into the hash chain for future matches.
-            let end_pos = pos + best_len
-            var ins = pos + 1usize
-            loop {
-                if (ins >= end_pos) or ((ins + MIN_MATCH) > n) {
-                    break
+fn deflate_block_with_history(
+    full_data: view [u8],
+    block_start: usize,
+    block_end: usize,
+    level: u8,
+    is_final: bool,
+    inout head: Vec[u32],
+    inout prev: Vec[u32],
+    inout w: BitWriterState,
+    inout out: Vec[u8],
+) needs Alloc {
+    let raw_block = Slice.sub(full_data, block_start, block_end)
+    let block_len = block_end - block_start
+    if block_len == 0usize {
+        if is_final {
+            bw_write_bits(inout out, inout w, 1u32, 1u32)
+            bw_write_bits(inout out, inout w, 1u32, 2u32)
+            bw_write_fixed_litlen(inout out, inout w, 256u32)
+        }
+        return
+    }
+    if level == 0u8 {
+        emit_stored_block(raw_block, is_final, inout w, inout out)
+        return
+    }
+
+    let params = deflate_params_for_level(level)
+    let total_len = Slice.len(full_data)
+    var tokens = Vec.[DeflateToken].with_capacity(block_len)
+    var lit_freqs = LitLenFreqs.{ ..zeroed }
+    var dist_freqs = DistFreqs.{ ..zeroed }
+
+    var pos = block_start
+    loop {
+        if pos >= block_end {
+            break
+        }
+        var m = find_best_match(full_data, pos, block_end, in head, in prev, params.max_chain, params.nice_len)
+        insert_hash3(full_data, pos, total_len, inout head, inout prev)
+
+        // Lazy matching for higher levels checks pos + 1 for a strictly longer match.
+        if (m.len >= MIN_MATCH) and (params.lazy_min_gain > 0usize) and (m.len < params.nice_len) and ((pos + 1usize + MIN_MATCH) <= block_end) {
+            let m2 = find_best_match(full_data, pos + 1usize, block_end, in head, in prev, params.max_chain, params.nice_len)
+            if m2.len >= (m.len + params.lazy_min_gain) {
+                let lit = full_data[pos]
+                Vec.push(inout tokens, DeflateToken.{ lit_or_len: u16.from(lit), dist: 0u16 })
+                lit_freqs.freqs[usize.from(lit)] = lit_freqs.freqs[usize.from(lit)] + 1u32
+                pos = pos + 1usize
+                insert_hash3(full_data, pos, total_len, inout head, inout prev)
+                m = m2
+            }
+        }
+
+        if m.len >= MIN_MATCH {
+            Vec.push(inout tokens, DeflateToken.{ lit_or_len: u16.trunc(m.len), dist: u16.trunc(m.dist) })
+            let lidx = find_len_code(m.len)
+            lit_freqs.freqs[257usize + lidx] = lit_freqs.freqs[257usize + lidx] + 1u32
+            let didx = find_dist_code(m.dist)
+            dist_freqs.freqs[didx] = dist_freqs.freqs[didx] + 1u32
+
+            let end_pos = pos + m.len
+            if m.len <= params.insert_match_max {
+                var ins = pos + 1usize
+                loop {
+                    if ins >= end_pos {
+                        break
+                    }
+                    insert_hash3(full_data, ins, total_len, inout head, inout prev)
+                    ins = ins + 1usize
                 }
-                let ih = hash3(data, ins)
-                prev[ins & WINDOW_MASK] = head[ih]
-                head[ih] = u32.trunc(ins)
-                ins = ins + 1usize
             }
             pos = end_pos
         } else {
-            bw_write_fixed_litlen(inout out, inout w, u32.from(data[pos]))
+            let lit = full_data[pos]
+            Vec.push(inout tokens, DeflateToken.{ lit_or_len: u16.from(lit), dist: 0u16 })
+            lit_freqs.freqs[usize.from(lit)] = lit_freqs.freqs[usize.from(lit)] + 1u32
             pos = pos + 1usize
         }
     }
 
-    bw_write_fixed_litlen(inout out, inout w, 256u32)
+    lit_freqs.freqs[256usize] = 1u32
+    emit_tokens_block(raw_block, in tokens, in lit_freqs, in dist_freqs, is_final, inout w, inout out)
 }
 
 fn deflate_chunk_into(
     data: view [u8],
+    level: u8,
     is_final: bool,
     inout w: BitWriterState,
     inout out: Vec[u8],
@@ -776,33 +1537,25 @@ fn deflate_chunk_into(
         }
         return
     }
-    var tmp_out = Vec.[u8].with_capacity(n + 16usize)
-    var tmp_w = w
-    deflate_fixed_body(data, is_final, inout tmp_w, inout tmp_out)
-    if is_final {
-        bw_flush(inout tmp_out, inout tmp_w)
-    }
-    if Vec.len(tmp_out) < (n + 5usize) {
-        w = tmp_w
-        Vec.extend_from_slice(inout out, Vec.as_slice(tmp_out))
+    if level == 0u8 {
+        emit_stored_block(data, is_final, inout w, inout out)
         return
     }
-    let bfinal_bit: u32 = if is_final { 1u32 } else { 0u32 }
-    bw_write_bits(inout out, inout w, bfinal_bit, 1u32)
-    bw_write_bits(inout out, inout w, 0u32, 2u32)
-    bw_flush(inout out, inout w)
-    let len_u16 = u16.trunc(n)
-    let nlen_u16 = len_u16 ^ 0xFFFFu16
-    Vec.push(inout out, u8.trunc(len_u16 & 0xFFu16))
-    Vec.push(inout out, u8.trunc((len_u16 >> 8u16) & 0xFFu16))
-    Vec.push(inout out, u8.trunc(nlen_u16 & 0xFFu16))
-    Vec.push(inout out, u8.trunc((nlen_u16 >> 8u16) & 0xFFu16))
-    Vec.extend_from_slice(inout out, data)
+    var head = Vec.[u32].new()
+    Vec.resize(inout head, HASH_SIZE, NO_POS)
+    var prev = Vec.[u32].new()
+    Vec.resize(inout prev, WINDOW_SIZE, NO_POS)
+    deflate_block_with_history(data, 0usize, n, level, is_final, inout head, inout prev, inout w, inout out)
+    if is_final {
+        bw_flush(inout out, inout w)
+    }
 }
 
-// Compresses bytes into a raw RFC 1951 DEFLATE stream using LZ77 and fixed Huffman coding.
-pub fn deflate(data: view [u8]) -> Vec[u8] needs Alloc {
+fn deflate_with_dict_internal(data: view [u8], dict: view [u8], level: u8) -> Vec[u8] needs Alloc {
     let n = Slice.len(data)
+    if level == 0u8 {
+        return deflate_stored(data)
+    }
     if n == 0usize {
         var empty_out = Vec.[u8].with_capacity(2usize)
         Vec.push(inout empty_out, 0x03u8)
@@ -810,30 +1563,134 @@ pub fn deflate(data: view [u8]) -> Vec[u8] needs Alloc {
         return move empty_out
     }
 
+    let dict_n = Slice.len(dict)
+    let dict_start = if dict_n > WINDOW_SIZE { dict_n - WINDOW_SIZE } else { 0usize }
+    let dict_tail = Slice.sub(dict, dict_start, dict_n)
+    let dict_len = Slice.len(dict_tail)
+
+    var combined = Vec.[u8].new()
+    if dict_len > 0usize {
+        Vec.reserve(inout combined, dict_len + n)
+        Vec.extend_from_slice(inout combined, dict_tail)
+        Vec.extend_from_slice(inout combined, data)
+    }
+    let work: view [u8] = if dict_len > 0usize { Vec.as_slice(combined) } else { data }
+    let work_len = Slice.len(work)
+
+    var head = Vec.[u32].new()
+    Vec.resize(inout head, HASH_SIZE, NO_POS)
+    var prev = Vec.[u32].new()
+    Vec.resize(inout prev, WINDOW_SIZE, NO_POS)
+
+    for i in 0usize..dict_len {
+        insert_hash3(work, i, work_len, inout head, inout prev)
+    }
+
     var out = Vec.[u8].with_capacity(n + 16usize)
     var w = BitWriterState.{ ..zeroed }
-    deflate_fixed_body(data, true, inout w, inout out)
-    bw_flush(inout out, inout w)
-
-    let stored_size = n + (((n + 65534usize) / 65535usize) * 5usize)
-    if Vec.len(out) >= stored_size {
-        return deflate_stored(data)
+    var pos = dict_len
+    loop {
+        if pos >= work_len {
+            break
+        }
+        let rem = work_len - pos
+        let chunk = if rem > STREAM_WRITER_CHUNK { STREAM_WRITER_CHUNK } else { rem }
+        let bend = pos + chunk
+        let is_final = bend >= work_len
+        deflate_block_with_history(work, pos, bend, level, is_final, inout head, inout prev, inout w, inout out)
+        pos = bend
     }
+    bw_flush(inout out, inout w)
     move out
 }
 
-// Compresses bytes into an RFC 1950 zlib stream with an Adler-32 trailer.
-pub fn zlib_compress(data: view [u8]) -> Vec[u8] needs Alloc {
-    let raw = deflate(data)
+// Compresses bytes into a raw RFC 1951 DEFLATE stream at compression level 0..=9.
+pub fn deflate_level(data: view [u8], level: u8) -> Vec[u8] needs Alloc fails DeflateError {
+    if level > 9u8 {
+        fail DeflateError.InvalidLevel
+    }
+    deflate_with_dict_internal(data, "", level)
+}
+
+// Compresses bytes into a raw RFC 1951 DEFLATE stream at default level 6.
+pub fn deflate(data: view [u8]) -> Vec[u8] needs Alloc {
+    deflate_with_dict_internal(data, "", 6u8)
+}
+
+fn zlib_flevel_for_level(level: u8) -> u8 {
+    if level <= 1u8 {
+        return 0u8
+    }
+    if level <= 5u8 {
+        return 1u8
+    }
+    if level == 6u8 {
+        return 2u8
+    }
+    3u8
+}
+
+fn write_zlib_header(inout out: Vec[u8], level: u8, has_dict: bool) needs Alloc {
+    let cmf: u8 = 0x78u8
+    let flevel = zlib_flevel_for_level(level)
+    let fdict_bit: u8 = if has_dict { 0x20u8 } else { 0x00u8 }
+    let flg_base = (flevel << 6u8) | fdict_bit
+    let rem = ((u32.from(cmf) * 256u32) + u32.from(flg_base)) % 31u32
+    let fcheck = (31u32 - rem) % 31u32
+    let flg = flg_base | u8.trunc(fcheck)
+    Vec.push(inout out, cmf)
+    Vec.push(inout out, flg)
+}
+
+fn push_u32_be(inout out: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout out, u8.trunc((v >> 24u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc(v & 0xFFu32))
+}
+
+// Compresses bytes into an RFC 1950 zlib stream at compression level 0..=9.
+pub fn zlib_compress_level(data: view [u8], level: u8) -> Vec[u8] needs Alloc fails DeflateError {
+    if level > 9u8 {
+        fail DeflateError.InvalidLevel
+    }
+    let raw = deflate_with_dict_internal(data, "", level)
     let chk = adler32(data)
     var out = Vec.[u8].with_capacity(2usize + Vec.len(raw) + 4usize)
-    Vec.push(inout out, 0x78u8)
-    Vec.push(inout out, 0x9Cu8)
+    write_zlib_header(inout out, level, false)
     Vec.extend_from_slice(inout out, Vec.as_slice(raw))
-    Vec.push(inout out, u8.trunc((chk >> 24u32) & 0xFFu32))
-    Vec.push(inout out, u8.trunc((chk >> 16u32) & 0xFFu32))
-    Vec.push(inout out, u8.trunc((chk >> 8u32) & 0xFFu32))
-    Vec.push(inout out, u8.trunc(chk & 0xFFu32))
+    push_u32_be(inout out, chk)
+    move out
+}
+
+// Compresses bytes into an RFC 1950 zlib stream with a preset dictionary (FDICT) at level 0..=9.
+pub fn zlib_compress_with_dict(
+    data: view [u8],
+    dict: view [u8],
+    level: u8,
+) -> Vec[u8] needs Alloc fails DeflateError {
+    if level > 9u8 {
+        fail DeflateError.InvalidLevel
+    }
+    let raw = deflate_with_dict_internal(data, dict, level)
+    let dict_id = adler32(dict)
+    let chk = adler32(data)
+    var out = Vec.[u8].with_capacity(6usize + Vec.len(raw) + 4usize)
+    write_zlib_header(inout out, level, true)
+    push_u32_be(inout out, dict_id)
+    Vec.extend_from_slice(inout out, Vec.as_slice(raw))
+    push_u32_be(inout out, chk)
+    move out
+}
+
+// Compresses bytes into an RFC 1950 zlib stream at default level 6 with an Adler-32 trailer.
+pub fn zlib_compress(data: view [u8]) -> Vec[u8] needs Alloc {
+    let raw = deflate_with_dict_internal(data, "", 6u8)
+    let chk = adler32(data)
+    var out = Vec.[u8].with_capacity(2usize + Vec.len(raw) + 4usize)
+    write_zlib_header(inout out, 6u8, false)
+    Vec.extend_from_slice(inout out, Vec.as_slice(raw))
+    push_u32_be(inout out, chk)
     move out
 }
 
@@ -1339,20 +2196,37 @@ pub struct DeflateWriter[W] {
     inner: W,
     buf: Vec[u8],
     bit_w: BitWriterState,
+    level: u8,
     total_in: u64,
     finished: bool,
 }
 
 impl[W: stream.Write] DeflateWriter[W] {
-    // Creates a streaming DEFLATE writer targeting inner.
+    // Creates a streaming DEFLATE writer targeting inner at default level 6.
     pub fn new(move inner: W) -> Self needs Alloc {
         Self.{
             inner: move inner,
             buf: Vec.[u8].with_capacity(STREAM_WRITER_CHUNK),
             bit_w: BitWriterState.{ ..zeroed },
+            level: 6u8,
             total_in: 0u64,
             finished: false,
         }
+    }
+
+    // Sets the compression level (0..=9), failing with InvalidLevel when above 9.
+    pub fn with_level(move self: Self, level: u8) -> Self fails DeflateError {
+        if level > 9u8 {
+            fail DeflateError.InvalidLevel
+        }
+        var s = move self
+        s.level = level
+        move s
+    }
+
+    // Returns the configured compression level (0..=9).
+    pub fn level(in self: Self) -> u8 {
+        self.level
     }
 
     // Returns the total number of uncompressed bytes written so far.
@@ -1367,12 +2241,12 @@ impl[W: stream.Write] DeflateWriter[W] {
 
     // Emits the final DEFLATE block, flushes the underlying writer, and returns inner.
     pub fn finish(move self: Self) -> W needs Alloc fails stream.IoError {
-        let Self { inner, buf, bit_w, finished, .. } = move self
+        let Self { inner, buf, bit_w, level, finished, .. } = move self
         var out_inner = move inner
         if !finished {
             var bw = bit_w
             var chunk_out = Vec.[u8].new()
-            deflate_chunk_into(Vec.as_slice(buf), true, inout bw, inout chunk_out)
+            deflate_chunk_into(Vec.as_slice(buf), level, true, inout bw, inout chunk_out)
             if Vec.len(chunk_out) > 0usize {
                 stream.write_all(inout out_inner, Vec.as_slice(chunk_out))?
             }
@@ -1404,7 +2278,7 @@ impl[W: stream.Write] stream.Write for DeflateWriter[W] {
             if Vec.len(self.buf) >= STREAM_WRITER_CHUNK {
                 var bw = self.bit_w
                 var chunk_out = Vec.[u8].new()
-                deflate_chunk_into(Vec.as_slice(self.buf), false, inout bw, inout chunk_out)
+                deflate_chunk_into(Vec.as_slice(self.buf), self.level, false, inout bw, inout chunk_out)
                 self.bit_w = bw
                 Vec.clear(inout self.buf)
                 if Vec.len(chunk_out) > 0usize {
@@ -1424,7 +2298,7 @@ impl[W: stream.Write] stream.Write for DeflateWriter[W] {
         var bw = self.bit_w
         var chunk_out = Vec.[u8].new()
         if Vec.len(self.buf) > 0usize {
-            deflate_chunk_into(Vec.as_slice(self.buf), false, inout bw, inout chunk_out)
+            deflate_chunk_into(Vec.as_slice(self.buf), self.level, false, inout bw, inout chunk_out)
             Vec.clear(inout self.buf)
         }
         // Emit a Z_SYNC_FLUSH empty stored block to byte-align the output stream.
@@ -1440,6 +2314,9 @@ impl[W: stream.Write] stream.Write for DeflateWriter[W] {
         W.flush(inout self.inner)?
     }
 }
+
+pub type DeflateEncoder[W] = DeflateWriter[W]
+pub type DeflateDecoder[R] = DeflateReader[R]
 
 fn bytes_eq(a: view [u8], b: view [u8]) -> bool {
     let n = Slice.len(a)
@@ -1809,5 +2686,92 @@ test "streaming DeflateWriter and DeflateReader multi-chunk flush limit and leak
     assert(st.live_bytes == 0usize)
     assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
     assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
+}
+
+test "deflate levels 0..=9 dynamic huffman flevel fdict and encoder with_level" {
+    var ta = mem.TestingAllocator.with_capacity(4194304usize, 8192usize)
+    with Alloc = ta {
+        // Structured corpus with skewed byte frequencies so dynamic Huffman beats fixed.
+        var corpus = Vec.[u8].with_capacity(4096usize)
+        for i in 0usize..64usize {
+            Vec.extend_from_slice(inout corpus, "{\"kind\":\"event\",\"status\":\"ok\",\"code\":")
+            Vec.push(inout corpus, u8.trunc(48usize + (i % 10usize)))
+            Vec.extend_from_slice(inout corpus, ",\"msg\":\"aaaaabbbbbcccccdddddeeeee\"}\n")
+        }
+        let cv = Vec.as_slice(corpus)
+
+        let c0 = deflate_level(cv, 0u8) catch |_| Vec.[u8].new()
+        let c1 = deflate_level(cv, 1u8) catch |_| Vec.[u8].new()
+        let c3 = deflate_level(cv, 3u8) catch |_| Vec.[u8].new()
+        let c6 = deflate_level(cv, 6u8) catch |_| Vec.[u8].new()
+        let c9 = deflate_level(cv, 9u8) catch |_| Vec.[u8].new()
+
+        // Level 0 uses stored blocks (BTYPE=00). Level 6 uses dynamic Huffman (BTYPE=10).
+        assert(((c0[0usize] >> 1u8) & 3u8) == 0u8)
+        assert(((c6[0usize] >> 1u8) & 3u8) == 2u8)
+        assert(Vec.len(c9) <= Vec.len(c1))
+        assert(Vec.len(c1) < Vec.len(c0))
+
+        let levels: [u8; 5] = [0u8, 1u8, 3u8, 6u8, 9u8]
+        for li in 0usize..5usize {
+            let lv = levels[li]
+            let raw = deflate_level(cv, lv) catch |_| Vec.[u8].new()
+            let dec = inflate(Vec.as_slice(raw)) catch |_| Vec.[u8].new()
+            assert(bytes_eq(Vec.as_slice(dec), cv))
+
+            let z = zlib_compress_level(cv, lv) catch |_| Vec.[u8].new()
+            let flevel = (z[1usize] >> 6u8) & 3u8
+            let want_fl = zlib_flevel_for_level(lv)
+            assert(flevel == want_fl)
+            let zdec = zlib_decompress(Vec.as_slice(z)) catch |_| Vec.[u8].new()
+            assert(bytes_eq(Vec.as_slice(zdec), cv))
+        }
+
+        // Invalid level fails DeflateError.InvalidLevel.
+        var saw_bad_lv = false
+        let _ = deflate_level(cv, 10u8) catch |e| {
+            match e {
+                .InvalidLevel => { saw_bad_lv = true },
+                _ => assert(false),
+            }
+            Vec.[u8].new()
+        }
+        assert(saw_bad_lv)
+
+        // Preset dictionary (FDICT) compresses better and verifies DICTID.
+        let dict = "{\"kind\":\"event\",\"status\":\"ok\",\"msg\":\"aaaaabbbbbcccccdddddeeeee\"}"
+        let zd = zlib_compress_with_dict(cv, dict, 6u8) catch |_| Vec.[u8].new()
+        assert((zd[1usize] & 0x20u8) != 0u8)
+        let zd_out = zlib_decompress_with_dict(Vec.as_slice(zd), dict) catch |_| Vec.[u8].new()
+        assert(bytes_eq(Vec.as_slice(zd_out), cv))
+
+        var saw_dict_mismatch = false
+        let _ = zlib_decompress_with_dict(Vec.as_slice(zd), "wrong-dict") catch |e| {
+            match e {
+                .DictMismatch => { saw_dict_mismatch = true },
+                _ => assert(false),
+            }
+            Vec.[u8].new()
+        }
+        assert(saw_dict_mismatch)
+
+        // DeflateEncoder alias with_level.
+        var enc = DeflateEncoder.[stream.Cursor].with_level(
+            DeflateEncoder.[stream.Cursor].new(stream.Cursor.new()),
+            9u8,
+        ) catch |_| {
+            assert(false)
+            DeflateEncoder.[stream.Cursor].new(stream.Cursor.new())
+        }
+        assert(DeflateEncoder.[stream.Cursor].level(in enc) == 9u8)
+        let _ = (stream.write_all(inout enc, cv) catch |_| assert(false))
+        let ecur = DeflateEncoder.[stream.Cursor].finish(move enc) catch |_| stream.Cursor.new()
+        let edec = inflate(stream.Cursor.as_slice(in ecur)) catch |_| Vec.[u8].new()
+        assert(bytes_eq(Vec.as_slice(edec), cv))
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
 }
