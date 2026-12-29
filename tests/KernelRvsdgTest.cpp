@@ -1121,18 +1121,18 @@ fn main() {
         EXPECT_TRUE(sawPrivate) << diags.renderHuman(sources);
     }
 
-    // 5. Unsupported helper, container, assert, and indirect calls inside @kernel.
+    // 5. Unsupported extern, container, assert, and indirect calls inside @kernel.
     {
-        const auto uHelper = checkKernelRvsdgSource(R"(
+        const auto uExtern = checkKernelRvsdgSource(R"(
 module m
-fn helper(x: u32) -> u32 { return x +% 1u32 }
+@extern("C") fn ext_helper(x: u32) -> u32
 @kernel
 fn k(gid: u32, dst: view mut [u32]) {
-    dst[gid] = helper(gid)
+    dst[gid] = ext_helper(gid)
 }
 fn main() {}
 )");
-        EXPECT_TRUE(uHelper.hasCode("E_SEMA_KERNEL_UNSUPPORTED_CALL")) << uHelper.diags.renderHuman(uHelper.sources);
+        EXPECT_TRUE(uExtern.hasCode("E_SEMA_KERNEL_UNSUPPORTED_CALL")) << uExtern.diags.renderHuman(uExtern.sources);
 
         const auto uAssert = checkKernelRvsdgSource(R"(
 module m

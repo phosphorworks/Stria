@@ -63,6 +63,9 @@ bool programHasExternalFfi(const Program& program, const AstPool& ast, const Str
 // Compute the lowercase SHA-256 hex digest of a regular file, or nullopt on error.
 std::optional<std::string> sha256RegularFileHex(const std::filesystem::path& path);
 
+// Compute the lowercase SHA-256 hex digest of a regular embedded asset file (bounded to 64 MiB, no symlink follow).
+std::optional<std::string> sha256EmbedFileHex(const std::filesystem::path& path);
+
 // Compute the lowercase SHA-256 hex digest of the running compiler executable.
 // Uses /proc/self/exe on Linux, _NSGetExecutablePath on macOS, sysctl on FreeBSD, and
 // GetModuleFileNameW on Windows. Returns nullopt if unreadable so callers fail closed.
@@ -70,8 +73,9 @@ std::optional<std::string> runningCompilerFingerprint(const std::filesystem::pat
 
 // Collect canonical paths of embedded assets referenced in active declarations.
 // When stopOnInvalid is true, returns false on any invalid, escaping, or missing asset.
+// When includeSymlinkPaths is true, also includes the lexical in-package path when it resolves through a symlink.
 bool collectEmbedAssetPaths(const Program& program, const AstPool& ast, const StringPool& strings, bool stopOnInvalid,
-                            std::vector<std::string>& outPaths);
+                            std::vector<std::string>& outPaths, bool includeSymlinkPaths = false);
 
 // Compute the content-hashed build cache key for a loaded program and request.
 // Returns nullopt when the caller must bypass the cache.

@@ -663,7 +663,7 @@ pub fn compute_build_cache_key(
         feed_field(inout h, "mod_sha256", String.as_str(mod_hashes[idx]))
     }
 
-    let (embeds_ok, embed_paths) = collect_embed_asset_paths(prog, pool, strings, true)
+    let (embeds_ok, embed_paths) = collect_embed_asset_paths(prog, pool, strings, true, false)
     if !embeds_ok {
         return Option.[String].None
     }
@@ -761,6 +761,7 @@ fn collect_embed_asset_paths(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     stop_on_invalid: bool,
+    include_symlink_paths: bool,
 ) -> (bool, Vec[String]) needs Alloc {
     var out = Vec.[String].new()
     let n_nodes = Vec.len(pool.kinds)
@@ -852,8 +853,9 @@ fn collect_embed_asset_paths(
                         continue
                     }
                     let joined = manifest.path_join(String.as_str(canon_root), rel)
+                    let lexical_file = manifest.path_normalize(String.as_str(joined))
                     var canon_file = String.new()
-                    match os.canonicalize_checked(String.as_str(joined)) {
+                    match os.canonicalize_checked(String.as_str(lexical_file)) {
                         .Some(cf) => { canon_file = move cf }
                         .None => {
                             if stop_on_invalid { return (false, move out) }
@@ -865,14 +867,41 @@ fn collect_embed_asset_paths(
                         if stop_on_invalid { return (false, move out) }
                         continue
                     }
+                    if include_symlink_paths and (String.as_str(lexical_file) != String.as_str(canon_file)) {
+                        Vec.push(inout out, move lexical_file)
+                    }
                     Vec.push(inout out, move canon_file)
                     continue
                 }
                 if (nk == ast.NODE_FILE) or (nk == ast.NODE_BLOCK) or (nk == ast.NODE_TUPLE_EXPR) or
-                    (nk == ast.NODE_ARRAY_EXPR) or (nk == ast.NODE_STRUCT_DECL) or (nk == ast.NODE_TABLE_DECL) or
-                    (nk == ast.NODE_ENUM_DECL) or (nk == ast.NODE_TRAIT_DECL) or (nk == ast.NODE_VARIANT) {
+                    (nk == ast.NODE_ARRAY_EXPR) or (nk == ast.NODE_RACE_EXPR) or (nk == ast.NODE_STRUCT_DECL) or
+                    (nk == ast.NODE_TABLE_DECL) or (nk == ast.NODE_ENUM_DECL) or (nk == ast.NODE_TRAIT_DECL) or
+                    (nk == ast.NODE_VARIANT) or (nk == ast.NODE_TYPE_TUPLE) or (nk == ast.NODE_TYPE_ERROR_UNION) or
+                    (nk == ast.NODE_ATTR) {
                     push_ast_list(inout stack, pool, pool.a[idx], pool.b[idx])
-                } else if (nk == ast.NODE_FN_DECL) or (nk == ast.NODE_IMPL_DECL) or (nk == ast.NODE_LAMBDA_EXPR) {
+                } else if nk == ast.NODE_IMPL_DECL {
+                    let istart = pool.a[idx]
+                    let icount = pool.b[idx]
+                    let total_lists = Vec.len(pool.lists)
+                    for ii in 0u32..icount {
+                        let ipos = usize.from(istart) + usize.from(ii)
+                        if ipos >= total_lists {
+                            break
+                        }
+                        let child = pool.lists[ipos]
+                        let cidx = usize.from(child)
+                        if (child == ast.INVALID_NODE) or (cidx >= n_nodes) {
+                            continue
+                        }
+                        if (pool.kinds[cidx] == ast.NODE_FN_DECL) and
+                            (!target_info.is_decl_active_for_target(pool, strings, child, prog.target)) {
+                            continue
+                        }
+                        push_ast_node_opt(inout stack, pool, child)
+                    }
+                    push_ast_node_opt(inout stack, pool, pool.c[idx])
+                    push_ast_node_opt(inout stack, pool, pool.extra[idx])
+                } else if (nk == ast.NODE_FN_DECL) or (nk == ast.NODE_LAMBDA_EXPR) {
                     push_ast_list(inout stack, pool, pool.a[idx], pool.b[idx])
                     push_ast_node_opt(inout stack, pool, pool.c[idx])
                     push_ast_node_opt(inout stack, pool, pool.extra[idx])
@@ -883,7 +912,8 @@ fn collect_embed_asset_paths(
                     push_ast_node_opt(inout stack, pool, pool.a[idx])
                 } else if (nk == ast.NODE_WITH_STMT) or (nk == ast.NODE_CALL_EXPR) or
                     (nk == ast.NODE_STRUCT_LIT_EXPR) or (nk == ast.NODE_GENERIC_APPLY_EXPR) or
-                    (nk == ast.NODE_MATCH_EXPR) {
+                    (nk == ast.NODE_MATCH_EXPR) or (nk == ast.NODE_TYPE_PATH) or (nk == ast.NODE_TYPE_FN) or
+                    (nk == ast.NODE_TYPE_DECL) {
                     push_ast_list(inout stack, pool, pool.a[idx], pool.b[idx])
                     push_ast_node_opt(inout stack, pool, pool.c[idx])
                 } else if (nk == ast.NODE_MATCH_ARM) or (nk == ast.NODE_IF_EXPR) or (nk == ast.NODE_FOR_STMT) or
@@ -893,7 +923,7 @@ fn collect_embed_asset_paths(
                     push_ast_node_opt(inout stack, pool, pool.c[idx])
                 } else if (nk == ast.NODE_VAR_STMT) or (nk == ast.NODE_CATCH_EXPR) or (nk == ast.NODE_BINARY_EXPR) or
                     (nk == ast.NODE_RANGE_EXPR) or (nk == ast.NODE_ASSIGN_STMT) or (nk == ast.NODE_COALESCE_EXPR) or
-                    (nk == ast.NODE_INDEX_EXPR) {
+                    (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_TYPE_ARRAY) {
                     push_ast_node_opt(inout stack, pool, pool.a[idx])
                     push_ast_node_opt(inout stack, pool, pool.b[idx])
                 } else if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FAIL_EXPR) or
@@ -902,7 +932,8 @@ fn collect_embed_asset_paths(
                     (nk == ast.NODE_LOOP_EXPR) or (nk == ast.NODE_TRUST_EXPR) or (nk == ast.NODE_SCOPE_STMT) or
                     (nk == ast.NODE_CALL_ARG) or (nk == ast.NODE_COL_DECL) or
                     (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or
-                    (nk == ast.NODE_FIELD_INIT) or (nk == ast.NODE_CAP_BIND) or (nk == ast.NODE_CONTRACT) {
+                    (nk == ast.NODE_FIELD_INIT) or (nk == ast.NODE_CAP_BIND) or (nk == ast.NODE_CONTRACT) or
+                    (nk == ast.NODE_TYPE_VIEW) or (nk == ast.NODE_ATTR_ARG) {
                     push_ast_node_opt(inout stack, pool, pool.a[idx])
                 } else if (nk == ast.NODE_FIELD_DECL) or (nk == ast.NODE_PARAM) {
                     push_ast_node_opt(inout stack, pool, pool.a[idx])
@@ -1550,7 +1581,7 @@ pub fn collect_depfile_inputs(
         }
     }
 
-    let (_, dep_embeds) = collect_embed_asset_paths(prog, pool, strings, false)
+    let (_, dep_embeds) = collect_embed_asset_paths(prog, pool, strings, false, true)
     for ei in 0usize..Vec.len(dep_embeds) {
         push_dep_if_file(String.as_str(dep_embeds[ei]), inout raw)
     }
@@ -1818,4 +1849,40 @@ test "build cache stamp roundtrip validation and file hashing" {
         inout diags2,
     )
     assert(program_has_external_ffi(ffi_prog, pool2, strings2))
+
+    // Verify collect_embed_asset_paths traverses NODE_RACE_EXPR and skips inactive @target impl methods.
+    match os.make_temp_dir("stria_bcache_race_embed") {
+        .Some(root) => {
+            defer {
+                let _ = os.remove_dir_all(String.as_str(root))
+            }
+            let root_s = String.as_str(root)
+            let asset_a = fpath.join(root_s, "race_a.bin")
+            let asset_b = fpath.join(root_s, "race_b.bin")
+            assert(os.write_file(String.as_str(asset_a), "RACE_A"))
+            assert(os.write_file(String.as_str(asset_b), "RACE_B"))
+            let src_p = fpath.join(root_s, "race_embed.stria")
+            let src_code = "module race_embed\nstruct S { x: u32 }\nimpl S {\n    @target(os = .Wasi)\n    fn skipped() -> view [u8] { @embed_bytes(\"missing_wasi.bin\") }\n}\nfn f() {\n    let _ = race { @embed_bytes(\"race_a.bin\"), @embed_bytes(\"race_b.bin\") }\n}\n"
+            assert(os.write_file(String.as_str(src_p), src_code))
+            var sm3 = source.new()
+            var strings3 = intern.new()
+            var pool3 = ast.new()
+            var diags3 = diag.new()
+            var rprog = modules.program_from_single_source(
+                String.as_str(src_p),
+                src_code,
+                true,
+                inout sm3,
+                inout strings3,
+                inout pool3,
+                inout diags3,
+            )
+            assert(!diag.has_errors(diags3))
+            rprog.modules[0usize].package_root = String.from_str(root_s)
+            let (ok_e, paths_e) = collect_embed_asset_paths(rprog, pool3, strings3, true, false)
+            assert(ok_e)
+            assert(Vec.len(paths_e) == 2usize)
+        }
+        .None => assert(false),
+    }
 }

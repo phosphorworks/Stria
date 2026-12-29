@@ -13414,6 +13414,335 @@ private:
             }
             return "((stria_unit){0})";
         }
+        if (tk == TargetKind::GpuMath) {
+            std::vector<std::string> argTmps;
+            std::vector<TypeId> argTys;
+            argTmps.reserve(c);
+            argTys.reserve(c);
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId argExpr = m_ast.a[listItem(s, i)];
+                const TypeId at = m_sema.nodeTypes[argExpr];
+                const std::string av = emitExpr(argExpr, out, ind);
+                if (at == kNeverType || av.empty()) {
+                    for (const auto& prev : argTmps) {
+                        indent(out, ind);
+                        out << "(void)" << prev << ";\n";
+                    }
+                    return {};
+                }
+                const std::string t = freshTmp();
+                indent(out, ind);
+                out << cType(at) << " " << t << " = " << av << ";\n";
+                argTmps.push_back(t);
+                argTys.push_back(at);
+            }
+            auto unwrapDistinctTy = [&](TypeId t) {
+                while (m_sema.types.kindOf(t) == TypeKind::Distinct) {
+                    t = m_sema.types.distinctInfo(t).underlying;
+                }
+                return t;
+            };
+            const TypeId resBaseTy = unwrapDistinctTy(ty);
+            const bool resIsVec = m_sema.types.isSimdVec(resBaseTy);
+            const uint32_t resLanes = resIsVec ? m_sema.types.simdVecInfo(resBaseTy).lanes : 1U;
+            const TypeId resElemTy = resIsVec ? unwrapDistinctTy(m_sema.types.simdVecInfo(resBaseTy).elem) : resBaseTy;
+            const bool resIsFloat = m_sema.types.isFloat(resElemTy);
+            const bool resIsSigned = m_sema.types.isSignedInt(resElemTy);
+            const std::string resTmp = freshTmp();
+            indent(out, ind);
+            out << cType(ty) << " " << resTmp << ";\n";
+
+            auto laneRef = [&](size_t argIdx, uint32_t lane) -> std::string {
+                const TypeId at = unwrapDistinctTy(argTys[argIdx]);
+                if (m_sema.types.isSimdVec(at)) {
+                    return argTmps[argIdx] + ".v[" + std::to_string(lane) + "]";
+                }
+                return argTmps[argIdx];
+            };
+            auto dstRef = [&](uint32_t lane) -> std::string {
+                return resIsVec ? (resTmp + ".v[" + std::to_string(lane) + "]") : resTmp;
+            };
+
+            const auto mop = static_cast<GpuMathOp>(target);
+            if (mop == GpuMathOp::Dot || mop == GpuMathOp::Length || mop == GpuMathOp::Distance) {
+                const TypeId a0Ty = unwrapDistinctTy(argTys[0]);
+                const uint32_t n0 = m_sema.types.isSimdVec(a0Ty) ? m_sema.types.simdVecInfo(a0Ty).lanes : 1U;
+                const std::string acc = freshTmp();
+                indent(out, ind);
+                out << "float " << acc << " = 0.0f;\n";
+                for (uint32_t l = 0; l < n0; ++l) {
+                    const std::string x = laneRef(0U, l);
+                    if (mop == GpuMathOp::Dot) {
+                        indent(out, ind);
+                        out << acc << " += (" << x << ") * (" << laneRef(1U, l) << ");\n";
+                    } else if (mop == GpuMathOp::Length) {
+                        indent(out, ind);
+                        out << acc << " += (" << x << ") * (" << x << ");\n";
+                    } else {
+                        const std::string d = freshTmp();
+                        indent(out, ind);
+                        out << "float " << d << " = (" << x << ") - (" << laneRef(1U, l) << ");\n";
+                        indent(out, ind);
+                        out << acc << " += " << d << " * " << d << ";\n";
+                    }
+                }
+                indent(out, ind);
+                if (mop == GpuMathOp::Dot) {
+                    out << resTmp << " = " << acc << ";\n";
+                } else {
+                    out << resTmp << " = sqrtf(" << acc << ");\n";
+                }
+                return resTmp;
+            }
+            if (mop == GpuMathOp::Normalize) {
+                const std::string acc = freshTmp();
+                indent(out, ind);
+                out << "float " << acc << " = 0.0f;\n";
+                for (uint32_t l = 0; l < resLanes; ++l) {
+                    const std::string x = laneRef(0U, l);
+                    indent(out, ind);
+                    out << acc << " += (" << x << ") * (" << x << ");\n";
+                }
+                const std::string lenTmp = freshTmp();
+                indent(out, ind);
+                out << "float " << lenTmp << " = sqrtf(" << acc << ");\n";
+                for (uint32_t l = 0; l < resLanes; ++l) {
+                    indent(out, ind);
+                    out << dstRef(l) << " = (" << laneRef(0U, l) << ") / " << lenTmp << ";\n";
+                }
+                return resTmp;
+            }
+            if (mop == GpuMathOp::Cross) {
+                indent(out, ind);
+                out << resTmp << ".v[0] = " << argTmps[0] << ".v[1] * " << argTmps[1] << ".v[2] - " << argTmps[0]
+                    << ".v[2] * " << argTmps[1] << ".v[1];\n";
+                indent(out, ind);
+                out << resTmp << ".v[1] = " << argTmps[0] << ".v[2] * " << argTmps[1] << ".v[0] - " << argTmps[0]
+                    << ".v[0] * " << argTmps[1] << ".v[2];\n";
+                indent(out, ind);
+                out << resTmp << ".v[2] = " << argTmps[0] << ".v[0] * " << argTmps[1] << ".v[1] - " << argTmps[0]
+                    << ".v[1] * " << argTmps[1] << ".v[0];\n";
+                return resTmp;
+            }
+            if (mop == GpuMathOp::Reflect) {
+                const std::string d = freshTmp();
+                indent(out, ind);
+                out << "float " << d << " = 0.0f;\n";
+                for (uint32_t l = 0; l < resLanes; ++l) {
+                    indent(out, ind);
+                    out << d << " += (" << laneRef(0U, l) << ") * (" << laneRef(1U, l) << ");\n";
+                }
+                for (uint32_t l = 0; l < resLanes; ++l) {
+                    indent(out, ind);
+                    out << dstRef(l) << " = (" << laneRef(0U, l) << ") - 2.0f * " << d << " * (" << laneRef(1U, l)
+                        << ");\n";
+                }
+                return resTmp;
+            }
+            if (mop == GpuMathOp::Refract) {
+                const std::string ndi = freshTmp();
+                indent(out, ind);
+                out << "float " << ndi << " = 0.0f;\n";
+                for (uint32_t l = 0; l < resLanes; ++l) {
+                    indent(out, ind);
+                    out << ndi << " += (" << laneRef(1U, l) << ") * (" << laneRef(0U, l) << ");\n";
+                }
+                const std::string kv = freshTmp();
+                indent(out, ind);
+                out << "float " << kv << " = 1.0f - (" << argTmps[2] << ") * (" << argTmps[2] << ") * (1.0f - " << ndi
+                    << " * " << ndi << ");\n";
+                indent(out, ind);
+                out << "if (" << kv << " < 0.0f) {\n";
+                for (uint32_t l = 0; l < resLanes; ++l) {
+                    indent(out, ind + 1);
+                    out << dstRef(l) << " = 0.0f;\n";
+                }
+                indent(out, ind);
+                out << "} else {\n";
+                const std::string sv = freshTmp();
+                indent(out, ind + 1);
+                out << "float " << sv << " = (" << argTmps[2] << ") * " << ndi << " + sqrtf(" << kv << ");\n";
+                for (uint32_t l = 0; l < resLanes; ++l) {
+                    indent(out, ind + 1);
+                    out << dstRef(l) << " = (" << argTmps[2] << ") * (" << laneRef(0U, l) << ") - " << sv << " * ("
+                        << laneRef(1U, l) << ");\n";
+                }
+                indent(out, ind);
+                out << "}\n";
+                return resTmp;
+            }
+            if (mop == GpuMathOp::FaceForward) {
+                const std::string d = freshTmp();
+                indent(out, ind);
+                out << "float " << d << " = 0.0f;\n";
+                for (uint32_t l = 0; l < resLanes; ++l) {
+                    indent(out, ind);
+                    out << d << " += (" << laneRef(2U, l) << ") * (" << laneRef(1U, l) << ");\n";
+                }
+                for (uint32_t l = 0; l < resLanes; ++l) {
+                    indent(out, ind);
+                    out << dstRef(l) << " = (" << d << " < 0.0f) ? (" << laneRef(0U, l) << ") : (-(" << laneRef(0U, l)
+                        << "));\n";
+                }
+                return resTmp;
+            }
+            if (mop == GpuMathOp::Dpdx || mop == GpuMathOp::Dpdy || mop == GpuMathOp::Fwidth) {
+                indent(out, ind);
+                out << "(void)" << argTmps[0] << ";\n";
+                for (uint32_t l = 0; l < resLanes; ++l) {
+                    indent(out, ind);
+                    out << dstRef(l) << " = 0.0f;\n";
+                }
+                return resTmp;
+            }
+            for (uint32_t l = 0; l < resLanes; ++l) {
+                const std::string dstL = dstRef(l);
+                const std::string x = laneRef(0U, l);
+                if (mop == GpuMathOp::SmoothStep) {
+                    const std::string y = laneRef(1U, l);
+                    const std::string z = laneRef(2U, l);
+                    const std::string tv = freshTmp();
+                    indent(out, ind);
+                    out << "float " << tv << " = fminf(fmaxf(((" << z << ") - (" << x << ")) / ((" << y << ") - (" << x
+                        << ")), 0.0f), 1.0f);\n";
+                    indent(out, ind);
+                    out << dstL << " = " << tv << " * " << tv << " * (3.0f - 2.0f * " << tv << ");\n";
+                    continue;
+                }
+                indent(out, ind);
+                out << dstL << " = ";
+                switch (mop) {
+                case GpuMathOp::Abs:
+                    if (resIsFloat) {
+                        out << "fabsf(" << x << ")";
+                    } else if (resIsSigned) {
+                        out << "(((" << x << ") == INT32_MIN) ? INT32_MAX : (((" << x << ") < 0) ? (-(" << x << ")) : ("
+                            << x << ")))";
+                    } else {
+                        out << "(" << x << ")";
+                    }
+                    break;
+                case GpuMathOp::Floor:
+                    out << "floorf(" << x << ")";
+                    break;
+                case GpuMathOp::Ceil:
+                    out << "ceilf(" << x << ")";
+                    break;
+                case GpuMathOp::Fract:
+                    out << "((" << x << ") - floorf(" << x << "))";
+                    break;
+                case GpuMathOp::Sin:
+                    out << "sinf(" << x << ")";
+                    break;
+                case GpuMathOp::Cos:
+                    out << "cosf(" << x << ")";
+                    break;
+                case GpuMathOp::Tan:
+                    out << "tanf(" << x << ")";
+                    break;
+                case GpuMathOp::Asin:
+                    out << "asinf(" << x << ")";
+                    break;
+                case GpuMathOp::Acos:
+                    out << "acosf(" << x << ")";
+                    break;
+                case GpuMathOp::Atan:
+                    out << "atanf(" << x << ")";
+                    break;
+                case GpuMathOp::Exp:
+                    out << "expf(" << x << ")";
+                    break;
+                case GpuMathOp::Exp2:
+                    out << "exp2f(" << x << ")";
+                    break;
+                case GpuMathOp::Log:
+                    out << "logf(" << x << ")";
+                    break;
+                case GpuMathOp::Log2:
+                    out << "log2f(" << x << ")";
+                    break;
+                case GpuMathOp::Sqrt:
+                    out << "sqrtf(" << x << ")";
+                    break;
+                case GpuMathOp::InverseSqrt:
+                    out << "(1.0f / sqrtf(" << x << "))";
+                    break;
+                case GpuMathOp::Round:
+                    out << "roundf(" << x << ")";
+                    break;
+                case GpuMathOp::Trunc:
+                    out << "truncf(" << x << ")";
+                    break;
+                case GpuMathOp::Sign:
+                    if (resIsFloat) {
+                        out << "(((" << x << ") > 0.0f) ? 1.0f : (((" << x << ") < 0.0f) ? -1.0f : 0.0f))";
+                    } else {
+                        out << "(int32_t)(((" << x << ") > 0) ? 1 : (((" << x << ") < 0) ? -1 : 0))";
+                    }
+                    break;
+                case GpuMathOp::Radians:
+                    out << "((" << x << ") * 0.017453292519943295f)";
+                    break;
+                case GpuMathOp::Degrees:
+                    out << "((" << x << ") * 57.29577951308232f)";
+                    break;
+                case GpuMathOp::Atan2:
+                    out << "atan2f(" << x << ", " << laneRef(1U, l) << ")";
+                    break;
+                case GpuMathOp::Pow:
+                    out << "powf(" << x << ", " << laneRef(1U, l) << ")";
+                    break;
+                case GpuMathOp::Min: {
+                    const std::string y = laneRef(1U, l);
+                    if (resIsFloat) {
+                        out << "fminf(" << x << ", " << y << ")";
+                    } else {
+                        out << "(((" << x << ") < (" << y << ")) ? (" << x << ") : (" << y << "))";
+                    }
+                    break;
+                }
+                case GpuMathOp::Max: {
+                    const std::string y = laneRef(1U, l);
+                    if (resIsFloat) {
+                        out << "fmaxf(" << x << ", " << y << ")";
+                    } else {
+                        out << "(((" << x << ") > (" << y << ")) ? (" << x << ") : (" << y << "))";
+                    }
+                    break;
+                }
+                case GpuMathOp::Step: {
+                    const std::string y = laneRef(1U, l);
+                    out << "(((" << y << ") < (" << x << ")) ? 0.0f : 1.0f)";
+                    break;
+                }
+                case GpuMathOp::Clamp: {
+                    const std::string y = laneRef(1U, l);
+                    const std::string z = laneRef(2U, l);
+                    if (resIsFloat) {
+                        out << "fminf(fmaxf(" << x << ", " << y << "), " << z << ")";
+                    } else {
+                        out << "(((" << x << ") < (" << y << ")) ? (" << y << ") : (((" << x << ") > (" << z << ")) ? ("
+                            << z << ") : (" << x << ")))";
+                    }
+                    break;
+                }
+                case GpuMathOp::Mix: {
+                    const std::string y = laneRef(1U, l);
+                    const std::string z = laneRef(2U, l);
+                    out << "((" << x << ") * (1.0f - (" << z << ")) + (" << y << ") * (" << z << "))";
+                    break;
+                }
+                case GpuMathOp::Fma:
+                    out << "fmaf(" << x << ", " << laneRef(1U, l) << ", " << laneRef(2U, l) << ")";
+                    break;
+                default:
+                    out << "0";
+                    break;
+                }
+                out << ";\n";
+            }
+            return resTmp;
+        }
         if (tk == TargetKind::SimdMin || tk == TargetKind::SimdMax || tk == TargetKind::SimdDot) {
             const NodeId aExpr = m_ast.a[listItem(s, 0)];
             const NodeId bExpr = m_ast.a[listItem(s, 1)];

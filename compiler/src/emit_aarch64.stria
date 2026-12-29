@@ -9,8 +9,10 @@ import diag
 import intern
 import modules
 import obj_formats
+import rvsdg
 import sema
 import source
+import spirv_emit
 import std/collections/stable_vec as stable_vec
 import std/collections/str_map as str_map
 import std/encoding/bin as bin
@@ -97,6 +99,9 @@ struct Aarch64Emitter {
     rodata_fixups: stable_vec.StableVec[obj_formats.Arm64RodataFixup],
     rodata: Vec[u8],
     embed_rodata_offs: Vec[u32],
+    spirv_rodata_offs: Vec[u32],
+    spirv_word_counts: Vec[u32],
+    rvsdg_mod: Vec[rvsdg.RvsdgModule],
     fn_labels: Vec[u32],
     local_offs: Vec[u32],
     local_is_ptr: Vec[u8],
@@ -1016,6 +1021,10 @@ fn collect_locals(inout em: Aarch64Emitter, in pool: ast.AstPool, in sr: sema.Se
         let sl = alloc_slot(inout em, type_size_u32(sr.types, ty), 16u32)
         em.expr_slots[idx] = sl
     }
+    if (k == ast.NODE_CALL_EXPR) and (sr.node_target_kinds[idx] == sema.TGT_KERNEL_SPIRV) {
+        let ssl = alloc_slot(inout em, 16u32, 16u32)
+        em.expr_slots[idx] = ssl
+    }
     if (k == ast.NODE_CALL_EXPR) and (sr.node_target_kinds[idx] == sema.TGT_FN) {
         let rty = types.unwrap_distinct(sr.types, sr.node_types[idx])
         if is_aggregate(sr.types, rty) {
@@ -1113,7 +1122,32 @@ fn emit_place_addr(
         let base = pool.a[idx]
         let idx_node = pool.b[idx]
         let bty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(base)])
-        if types.kind_of(sr.types, bty) != types.TK_ARRAY {
+        let bk = types.kind_of(sr.types, bty)
+        if (bk == types.TK_VIEW_SLICE) or (bk == types.TK_STR) {
+            if !emit_expr(inout em, pool, sr, strings, base, true, inout diags) { return false }
+            push_gp(inout em, X0)
+            if !emit_expr(inout em, pool, sr, strings, idx_node, true, inout diags) { return false }
+            pop_gp(inout em, X9)
+            a64_ldr64(inout em, X10, X9, 8u32)
+            a64_cmp_reg(inout em, X0, X10, true)
+            let ok_lbl = new_label(inout em)
+            a64_bcond(inout em, COND_CC, ok_lbl)
+            a64_brk0(inout em)
+            bind_label(inout em, ok_lbl)
+            a64_ldr64(inout em, X9, X9, 0u32)
+            let esz = if bk == types.TK_STR {
+                1u32
+            } else {
+                type_size_u32(sr.types, sr.types.view_slices[usize.from(types.payload_of(sr.types, bty))].elem)
+            }
+            if esz != 1u32 {
+                a64_mov_imm64(inout em, X10, u64.from(esz))
+                a64_mul_reg(inout em, X0, X0, X10, true)
+            }
+            a64_add_reg(inout em, dst_reg, X9, X0, true)
+            return true
+        }
+        if bk != types.TK_ARRAY {
             em.failed = true
             diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "unsupported index base in AArch64")
             return false
@@ -2198,6 +2232,88 @@ fn emit_call(
         return false
     }
 
+    if tk == sema.TGT_KERNEL_SPIRV {
+        let ki = usize.from(target)
+        var ro_off: u32 = INVALID_POS
+        var ro_len: u32 = 0u32
+        if (ki < Vec.len(em.spirv_rodata_offs)) and (em.spirv_rodata_offs[ki] != INVALID_POS) {
+            ro_off = em.spirv_rodata_offs[ki]
+            ro_len = em.spirv_word_counts[ki]
+        } else {
+            if ki >= Vec.len(sr.kernels) {
+                em.failed = true
+                diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "invalid shader index for SPIR-V emission")
+                return false
+            }
+            if Vec.len(em.rvsdg_mod) == 0usize {
+                Vec.push(inout em.rvsdg_mod, rvsdg.build_and_optimize(pool, strings, sr))
+            }
+            let k_fn_idx = sr.kernels[ki].fn_idx
+            var rvsdg_idx = sema.INVALID_INDEX
+            let rfn_count = Vec.len(em.rvsdg_mod[0usize].functions)
+            for ri in 0usize..rfn_count {
+                if em.rvsdg_mod[0usize].functions[ri].fn_idx == k_fn_idx {
+                    rvsdg_idx = u32.trunc(ri)
+                    break
+                }
+            }
+            if rvsdg_idx == sema.INVALID_INDEX {
+                em.failed = true
+                diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "failed to locate lowered RVSDG for shader")
+                return false
+            }
+            let spv = spirv_emit.emit_kernel_spirv(em.rvsdg_mod[0usize], rvsdg_idx, sr, strings)
+            if !spv.ok {
+                em.failed = true
+                let err_msg = if String.is_empty(spv.error) { "failed to emit SPIR-V binary for shader" } else { String.as_str(spv.error) }
+                diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), err_msg)
+                return false
+            }
+            loop {
+                if (Vec.len(em.rodata) % 4usize) == 0usize { break }
+                Vec.push(inout em.rodata, 0u8)
+            }
+            ro_off = u32.trunc(Vec.len(em.rodata))
+            let wn = Vec.len(spv.words)
+            ro_len = u32.trunc(wn)
+            for wi in 0usize..wn {
+                let w = spv.words[wi]
+                Vec.push(inout em.rodata, u8.trunc(w & 0xFFu32))
+                Vec.push(inout em.rodata, u8.trunc((w >> 8u32) & 0xFFu32))
+                Vec.push(inout em.rodata, u8.trunc((w >> 16u32) & 0xFFu32))
+                Vec.push(inout em.rodata, u8.trunc((w >> 24u32) & 0xFFu32))
+            }
+            if ki < Vec.len(em.spirv_rodata_offs) {
+                em.spirv_rodata_offs[ki] = ro_off
+                em.spirv_word_counts[ki] = ro_len
+            }
+        }
+        let ssl = em.expr_slots[idx]
+        compute_fp_addr(inout em, X16, ssl)
+        a64_adrp_add_rodata(inout em, X9, ro_off)
+        a64_mov_imm64(inout em, X10, u64.from(ro_len))
+        a64_str64(inout em, X9, X16, 0u32)
+        a64_str64(inout em, X10, X16, 8u32)
+        a64_mov_reg(inout em, X0, X16, true)
+        return true
+    }
+
+    if (tk == sema.TGT_SLICE_LEN) and (c >= 1u32) {
+        let ae = pool.a[usize.from(pool.lists[usize.from(s)])]
+        let aty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(ae)])
+        let ak = types.kind_of(sr.types, aty)
+        if (ak == types.TK_VIEW_SLICE) or (ak == types.TK_STR) {
+            if !emit_expr(inout em, pool, sr, strings, ae, true, inout diags) { return false }
+            a64_ldr64(inout em, X0, X0, 8u32)
+            return true
+        }
+        if ak == types.TK_ARRAY {
+            let ai = sr.types.arrays[usize.from(types.payload_of(sr.types, aty))]
+            a64_mov_imm64(inout em, X0, ai.length)
+            return true
+        }
+    }
+
     if (tk == sema.TGT_BUILTIN_CAST_FROM) or (tk == sema.TGT_BUILTIN_CAST_TRUNC) or
         (tk == sema.TGT_BUILTIN_CAST_SAT) or (tk == sema.TGT_BUILTIN_BITCAST) {
         let ae = pool.a[usize.from(pool.lists[usize.from(s)])]
@@ -2569,6 +2685,71 @@ fn patch_branches(inout em: Aarch64Emitter) -> bool {
     true
 }
 
+fn collect_a64_callee_edges(in pool: ast.AstPool, in sr: sema.SemaResult, nid: u32, inout out_edges: Vec[u32]) needs Alloc {
+    if nid == ast.INVALID_NODE { return }
+    let idx = usize.from(nid)
+    if idx >= Vec.len(pool.kinds) { return }
+    let nk = pool.kinds[idx]
+    if ((nk == ast.NODE_CALL_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_FIELD_EXPR)) and
+        (sr.node_target_kinds[idx] == sema.TGT_FN) {
+        let callee = sr.node_targets[idx]
+        if (usize.from(callee) < Vec.len(sr.fns)) and (!sr.fns[usize.from(callee)].is_kernel) {
+            Vec.push(inout out_edges, callee)
+        }
+    }
+    if (nk == ast.NODE_BLOCK) or (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) or
+        (nk == ast.NODE_RACE_EXPR) {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            collect_a64_callee_edges(pool, sr, pool.lists[usize.from(s + i)], inout out_edges)
+        }
+        return
+    }
+    if (nk == ast.NODE_WITH_STMT) or (nk == ast.NODE_CALL_EXPR) or (nk == ast.NODE_STRUCT_LIT_EXPR) or
+        (nk == ast.NODE_GENERIC_APPLY_EXPR) or (nk == ast.NODE_MATCH_EXPR) {
+        collect_a64_callee_edges(pool, sr, pool.c[idx], inout out_edges)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            collect_a64_callee_edges(pool, sr, pool.lists[usize.from(s + i)], inout out_edges)
+        }
+        return
+    }
+    if nk == ast.NODE_LAMBDA_EXPR {
+        collect_a64_callee_edges(pool, sr, pool.c[idx], inout out_edges)
+        collect_a64_callee_edges(pool, sr, pool.extra[idx], inout out_edges)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            collect_a64_callee_edges(pool, sr, pool.lists[usize.from(s + i)], inout out_edges)
+        }
+        return
+    }
+    if (nk == ast.NODE_MATCH_ARM) or (nk == ast.NODE_IF_EXPR) or (nk == ast.NODE_FOR_STMT) or
+        (nk == ast.NODE_WEAK_STMT) or (nk == ast.NODE_LET_STMT) {
+        collect_a64_callee_edges(pool, sr, pool.a[idx], inout out_edges)
+        collect_a64_callee_edges(pool, sr, pool.b[idx], inout out_edges)
+        collect_a64_callee_edges(pool, sr, pool.c[idx], inout out_edges)
+        return
+    }
+    if (nk == ast.NODE_VAR_STMT) or (nk == ast.NODE_CATCH_EXPR) or (nk == ast.NODE_BINARY_EXPR) or
+        (nk == ast.NODE_RANGE_EXPR) or (nk == ast.NODE_ASSIGN_STMT) or (nk == ast.NODE_COALESCE_EXPR) or
+        (nk == ast.NODE_INDEX_EXPR) {
+        collect_a64_callee_edges(pool, sr, pool.a[idx], inout out_edges)
+        collect_a64_callee_edges(pool, sr, pool.b[idx], inout out_edges)
+        return
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FAIL_EXPR) or
+        (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_DEFER_STMT) or (nk == ast.NODE_ERRDEFER_STMT) or
+        (nk == ast.NODE_RETURN_STMT) or (nk == ast.NODE_BREAK_STMT) or (nk == ast.NODE_EXPR_STMT) or
+        (nk == ast.NODE_LOOP_EXPR) or (nk == ast.NODE_TRUST_EXPR) or (nk == ast.NODE_SCOPE_STMT) or
+        (nk == ast.NODE_CALL_ARG) or (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or
+        (nk == ast.NODE_FIELD_INIT) or (nk == ast.NODE_CAP_BIND) {
+        collect_a64_callee_edges(pool, sr, pool.a[idx], inout out_edges)
+    }
+}
+
 fn emit_aarch64_core(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
@@ -2606,6 +2787,83 @@ fn emit_aarch64_core(
         a64_svc0(inout em)
     }
 
+    var skip_shader_helper = Vec.[u8].with_capacity(fn_count)
+    Vec.resize(inout skip_shader_helper, fn_count, 0u8)
+    if Vec.len(sr.kernels) > 0usize {
+        var edge_start = Vec.[u32].with_capacity(fn_count)
+        var edge_count = Vec.[u32].with_capacity(fn_count)
+        var edges = Vec.[u32].new()
+        for fi in 0usize..fn_count {
+            Vec.push(inout edge_start, u32.trunc(Vec.len(edges)))
+            if sr.fns[fi].has_body and (sr.fns[fi].decl_node != ast.INVALID_NODE) {
+                collect_a64_callee_edges(pool, sr, pool.extra[usize.from(sr.fns[fi].decl_node)], inout edges)
+            }
+            Vec.push(inout edge_count, u32.trunc(Vec.len(edges)) - edge_start[fi])
+        }
+        var k_reach = Vec.[u8].with_capacity(fn_count)
+        Vec.resize(inout k_reach, fn_count, 0u8)
+        var wl = Vec.[u32].new()
+        for fi in 0usize..fn_count {
+            if sr.fns[fi].is_kernel {
+                k_reach[fi] = 1u8
+                Vec.push(inout wl, u32.trunc(fi))
+            }
+        }
+        loop {
+            match Vec.pop(inout wl) {
+                .None => { break }
+                .Some(cur) => {
+                    let ci = usize.from(cur)
+                    let es = usize.from(edge_start[ci])
+                    let ec = usize.from(edge_count[ci])
+                    for ei in 0usize..ec {
+                        let dst = usize.from(edges[es + ei])
+                        if k_reach[dst] == 0u8 {
+                            k_reach[dst] = 1u8
+                            Vec.push(inout wl, u32.trunc(dst))
+                        }
+                    }
+                }
+            }
+        }
+        var c_reach = Vec.[u8].with_capacity(fn_count)
+        Vec.resize(inout c_reach, fn_count, 0u8)
+        if (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (usize.from(sr.entry_main_fn_idx) < fn_count) {
+            c_reach[usize.from(sr.entry_main_fn_idx)] = 1u8
+            Vec.push(inout wl, sr.entry_main_fn_idx)
+        }
+        if emit_obj_only {
+            for fi in 0usize..fn_count {
+                if (!sr.fns[fi].is_kernel) and sr.fns[fi].is_pub and (c_reach[fi] == 0u8) {
+                    c_reach[fi] = 1u8
+                    Vec.push(inout wl, u32.trunc(fi))
+                }
+            }
+        }
+        loop {
+            match Vec.pop(inout wl) {
+                .None => { break }
+                .Some(cur) => {
+                    let ci = usize.from(cur)
+                    let es = usize.from(edge_start[ci])
+                    let ec = usize.from(edge_count[ci])
+                    for ei in 0usize..ec {
+                        let dst = usize.from(edges[es + ei])
+                        if c_reach[dst] == 0u8 {
+                            c_reach[dst] = 1u8
+                            Vec.push(inout wl, u32.trunc(dst))
+                        }
+                    }
+                }
+            }
+        }
+        for fi in 0usize..fn_count {
+            if (k_reach[fi] != 0u8) and (c_reach[fi] == 0u8) {
+                skip_shader_helper[fi] = 1u8
+            }
+        }
+    }
+
     for fi in 0usize..fn_count {
         if sr.fns[fi].is_extern_c {
             if !allow_extern_calls {
@@ -2614,8 +2872,8 @@ fn emit_aarch64_core(
             }
             continue
         }
-        if !sr.fns[fi].has_body { continue }
-        if sr.fns[fi].is_overlay_wrapper or sr.fns[fi].is_kernel {
+        if (!sr.fns[fi].has_body) or sr.fns[fi].is_kernel or (skip_shader_helper[fi] != 0u8) { continue }
+        if sr.fns[fi].is_overlay_wrapper {
             diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, sr.fns[fi].decl_node), "unsupported function kind in AArch64")
             return false
         }
@@ -2784,6 +3042,9 @@ fn init_aarch64_emitter(
         rodata_fixups: stable_vec.StableVec.[obj_formats.Arm64RodataFixup].with_capacity(16usize),
         rodata: Vec.[u8].with_capacity(128usize),
         embed_rodata_offs: Vec.[u32].with_capacity(Vec.len(sr.embedded_assets)),
+        spirv_rodata_offs: Vec.[u32].with_capacity(Vec.len(sr.kernels)),
+        spirv_word_counts: Vec.[u32].with_capacity(Vec.len(sr.kernels)),
+        rvsdg_mod: Vec.[rvsdg.RvsdgModule].new(),
         fn_labels: Vec.[u32].with_capacity(fn_count),
         local_offs: Vec.[u32].with_capacity(local_count),
         local_is_ptr: Vec.[u8].with_capacity(local_count),
@@ -2807,6 +3068,8 @@ fn init_aarch64_emitter(
     Vec.resize(inout em.local_is_ptr, local_count, 0u8)
     Vec.resize(inout em.expr_slots, node_count, 0u32)
     Vec.resize(inout em.embed_rodata_offs, Vec.len(sr.embedded_assets), INVALID_POS)
+    Vec.resize(inout em.spirv_rodata_offs, Vec.len(sr.kernels), INVALID_POS)
+    Vec.resize(inout em.spirv_word_counts, Vec.len(sr.kernels), 0u32)
     em
 }
 

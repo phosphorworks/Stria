@@ -407,6 +407,7 @@ private:
     std::vector<uint32_t> m_wasmFnIndex;
     std::vector<bool> m_fnHasSret;
     std::vector<uint8_t> m_dataSeg;
+    std::unordered_map<uint32_t, uint32_t> m_embedHeaderAddr;
     uint32_t m_allocFnIdx = 0;
     uint32_t m_freeFnIdx = 0;
     uint32_t m_reallocFnIdx = 0;
@@ -2949,7 +2950,7 @@ private:
             fail(m_ast.spans[id], std::string("cannot take linear-memory address of scalar local in ") + targetTag());
             return false;
         }
-        if (k == NodeKind::FieldExpr) {
+        if (k == NodeKind::FieldExpr && m_sema.nodeTargetKinds[id] != TargetKind::Const) {
             const NodeId base = m_ast.a[id];
             const TypeId baseTy = unwrapDistinct(m_sema.nodeTypes[base]);
             const TypeKind btk = m_sema.types.kindOf(baseTy);
@@ -3702,8 +3703,12 @@ private:
             ok = emitLiteral(id, ty);
             break;
         case NodeKind::EmbedExpr:
-            fail(m_ast.spans[id], std::string("embedded assets are not supported in ") + targetTag());
-            return false;
+            if (m_sema.nodeTargetKinds[id] != TargetKind::EmbedAsset) {
+                fail(m_ast.spans[id], std::string("unresolved embedded asset in ") + targetTag());
+                return false;
+            }
+            ok = emitEmbedValue(id, m_sema.nodeTargets[id]);
+            break;
         case NodeKind::IdentExpr:
             ok = emitIdent(id, ty);
             break;
@@ -3779,6 +3784,49 @@ private:
                 op(0x1AU); // drop
             }
         }
+        return true;
+    }
+
+    uint32_t internEmbedSliceHeader(uint32_t embedId)
+    {
+        if (const auto it = m_embedHeaderAddr.find(embedId); it != m_embedHeaderAddr.end()) {
+            return it->second;
+        }
+        const uint32_t ps = ptrSize();
+        auto padTo = [&](uint32_t align) {
+            while ((m_dataSeg.size() % align) != 0U) {
+                m_dataSeg.push_back(0U);
+            }
+        };
+        auto appendPtrWord = [&](uint64_t val) {
+            for (uint32_t b = 0U; b < ps; ++b) {
+                m_dataSeg.push_back(static_cast<uint8_t>((val >> (b * 8U)) & 0xFFULL));
+            }
+        };
+        padTo(ps);
+        const uint32_t dataAddr = 1024U + static_cast<uint32_t>(m_dataSeg.size());
+        uint64_t byteLen = 0ULL;
+        if (embedId < m_sema.embeddedAssets.size()) {
+            const auto& bytes = m_sema.embeddedAssets[embedId].bytes;
+            byteLen = static_cast<uint64_t>(bytes.size());
+            m_dataSeg.insert(m_dataSeg.end(), bytes.begin(), bytes.end());
+        }
+        padTo(ps);
+        const uint32_t headerAddr = 1024U + static_cast<uint32_t>(m_dataSeg.size());
+        appendPtrWord(static_cast<uint64_t>(dataAddr));
+        appendPtrWord(byteLen);
+        m_embedHeaderAddr[embedId] = headerAddr;
+        return headerAddr;
+    }
+
+    bool emitEmbedValue(NodeId id, uint32_t embedId)
+    {
+        if (embedId >= m_sema.embeddedAssets.size()) {
+            fail(m_ast.spans[id], std::string("invalid embedded asset id in ") + targetTag());
+            return false;
+        }
+        const uint32_t headerAddr = internEmbedSliceHeader(embedId);
+        ptrConst(static_cast<uint64_t>(headerAddr));
         return true;
     }
 
@@ -3873,6 +3921,9 @@ private:
                     f64Const(ci.foldedValue.floatVal);
                 }
                 return true;
+            }
+            if (ci.foldedValue.kind == ConstValue::Kind::Embed) {
+                return emitEmbedValue(id, static_cast<uint32_t>(ci.foldedValue.unsignedVal));
             }
         }
         if (tk == TargetKind::ConstParam) {
@@ -6574,6 +6625,9 @@ private:
     bool emitField(NodeId id, TypeId ty)
     {
         const TargetKind ftk = m_sema.nodeTargetKinds[id];
+        if (ftk == TargetKind::Const) {
+            return emitIdent(id, ty);
+        }
         if (ftk == TargetKind::SimdLane) {
             const NodeId base = m_ast.a[id];
             const TypeId vecTy = unwrapDistinct(m_sema.nodeTypes[base]);

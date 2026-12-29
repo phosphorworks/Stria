@@ -7,11 +7,14 @@
 #include "EmitWasm32.h"
 #include "NativeUtil.h"
 #include "ObjectFormats.h"
+#include "Rvsdg.h"
+#include "SpirvEmit.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <limits>
+#include <optional>
 #include <unordered_map>
 
 namespace Stria {
@@ -746,15 +749,150 @@ public:
             m_cb.ret();
         }
 
+        std::vector<uint8_t> skipShaderHelper(m_sema.fns.size(), 0U);
+        if (!m_sema.kernels.empty()) {
+            std::vector<std::vector<uint32_t>> callEdges(m_sema.fns.size());
+            auto collectCalleeEdges = [&](auto& self, NodeId nid, std::vector<uint32_t>& outEdges) -> void {
+                if (nid == kInvalidNode || nid >= m_ast.kinds.size()) {
+                    return;
+                }
+                const NodeKind nk = m_ast.kinds[nid];
+                if ((nk == NodeKind::CallExpr || nk == NodeKind::IdentExpr || nk == NodeKind::FieldExpr)
+                    && m_sema.nodeTargetKinds[nid] == TargetKind::Fn) {
+                    const uint32_t callee = m_sema.nodeTargets[nid];
+                    if (callee < m_sema.fns.size() && !m_sema.fns[callee].isKernel) {
+                        outEdges.push_back(callee);
+                    }
+                }
+                switch (nk) {
+                case NodeKind::Block:
+                case NodeKind::TupleExpr:
+                case NodeKind::ArrayExpr:
+                case NodeKind::RaceExpr:
+                    for (uint32_t i = 0; i < m_ast.b[nid]; ++i) {
+                        self(self, m_ast.listPool[m_ast.a[nid] + i], outEdges);
+                    }
+                    break;
+                case NodeKind::WithStmt:
+                case NodeKind::CallExpr:
+                case NodeKind::StructLitExpr:
+                case NodeKind::GenericApplyExpr:
+                case NodeKind::MatchExpr:
+                    self(self, m_ast.c[nid], outEdges);
+                    for (uint32_t i = 0; i < m_ast.b[nid]; ++i) {
+                        self(self, m_ast.listPool[m_ast.a[nid] + i], outEdges);
+                    }
+                    break;
+                case NodeKind::LambdaExpr:
+                    self(self, m_ast.c[nid], outEdges);
+                    self(self, m_ast.d[nid], outEdges);
+                    for (uint32_t i = 0; i < m_ast.b[nid]; ++i) {
+                        self(self, m_ast.listPool[m_ast.a[nid] + i], outEdges);
+                    }
+                    break;
+                case NodeKind::MatchArm:
+                case NodeKind::IfExpr:
+                case NodeKind::ForStmt:
+                case NodeKind::WeakStmt:
+                case NodeKind::LetStmt:
+                    self(self, m_ast.a[nid], outEdges);
+                    self(self, m_ast.b[nid], outEdges);
+                    self(self, m_ast.c[nid], outEdges);
+                    break;
+                case NodeKind::VarStmt:
+                case NodeKind::CatchExpr:
+                case NodeKind::BinaryExpr:
+                case NodeKind::RangeExpr:
+                case NodeKind::AssignStmt:
+                case NodeKind::CoalesceExpr:
+                case NodeKind::IndexExpr:
+                    self(self, m_ast.a[nid], outEdges);
+                    self(self, m_ast.b[nid], outEdges);
+                    break;
+                case NodeKind::UnaryExpr:
+                case NodeKind::MoveExpr:
+                case NodeKind::FailExpr:
+                case NodeKind::TryExpr:
+                case NodeKind::DeferStmt:
+                case NodeKind::ErrDeferStmt:
+                case NodeKind::ReturnStmt:
+                case NodeKind::BreakStmt:
+                case NodeKind::ExprStmt:
+                case NodeKind::LoopExpr:
+                case NodeKind::TrustExpr:
+                case NodeKind::ScopeStmt:
+                case NodeKind::CallArg:
+                case NodeKind::FieldExpr:
+                case NodeKind::TupleIndexExpr:
+                case NodeKind::FieldInit:
+                case NodeKind::CapBind:
+                    self(self, m_ast.a[nid], outEdges);
+                    break;
+                default:
+                    break;
+                }
+            };
+            for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
+                if (m_sema.fns[fi].hasBody && m_sema.fns[fi].declNode != kInvalidNode) {
+                    collectCalleeEdges(collectCalleeEdges, m_ast.d[m_sema.fns[fi].declNode], callEdges[fi]);
+                }
+            }
+            std::vector<uint8_t> kernelReach(m_sema.fns.size(), 0U);
+            std::vector<uint32_t> wl;
+            for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
+                if (m_sema.fns[fi].isKernel) {
+                    kernelReach[fi] = 1U;
+                    wl.push_back(static_cast<uint32_t>(fi));
+                }
+            }
+            while (!wl.empty()) {
+                const uint32_t cur = wl.back();
+                wl.pop_back();
+                for (uint32_t c : callEdges[cur]) {
+                    if (kernelReach[c] == 0U) {
+                        kernelReach[c] = 1U;
+                        wl.push_back(c);
+                    }
+                }
+            }
+            std::vector<uint8_t> cpuReach(m_sema.fns.size(), 0U);
+            if (m_sema.entryMainFnIdx < m_sema.fns.size()) {
+                cpuReach[m_sema.entryMainFnIdx] = 1U;
+                wl.push_back(m_sema.entryMainFnIdx);
+            }
+            if (m_emitObj) {
+                for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
+                    if (!m_sema.fns[fi].isKernel && m_sema.fns[fi].isPub && cpuReach[fi] == 0U) {
+                        cpuReach[fi] = 1U;
+                        wl.push_back(static_cast<uint32_t>(fi));
+                    }
+                }
+            }
+            while (!wl.empty()) {
+                const uint32_t cur = wl.back();
+                wl.pop_back();
+                for (uint32_t c : callEdges[cur]) {
+                    if (cpuReach[c] == 0U) {
+                        cpuReach[c] = 1U;
+                        wl.push_back(c);
+                    }
+                }
+            }
+            for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
+                if (kernelReach[fi] != 0U && cpuReach[fi] == 0U) {
+                    skipShaderHelper[fi] = 1U;
+                }
+            }
+        }
+
         std::vector<ObjSymbol> symbols;
         for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
             const auto& fn = m_sema.fns[fi];
-            if (!fn.hasBody) {
+            if (!fn.hasBody || fn.isKernel || skipShaderHelper[fi] != 0U) {
                 continue;
             }
-            if (fn.isExternC || fn.isOverlayWrapper || fn.isKernel || fn.isCppBridge) {
-                fail(m_ast.spans[fn.declNode],
-                     "x86-64 native backend does not support extern/kernel/C++ bridge functions");
+            if (fn.isExternC || fn.isOverlayWrapper || fn.isCppBridge) {
+                fail(m_ast.spans[fn.declNode], "x86-64 native backend does not support extern/C++ bridge functions");
                 return std::unexpected(m_errorMsg);
             }
             if (!emitFunction(fi, symbols)) {
@@ -802,6 +940,8 @@ private:
     X64Buf m_cb;
     std::vector<uint8_t> m_rodata;
     std::unordered_map<uint32_t, uint32_t> m_embedRodataOffs;
+    std::optional<RvsdgModule> m_rvsdg;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> m_spirvRodata;
     std::vector<uint32_t> m_fnLabels;
     std::unordered_map<uint32_t, int32_t> m_localSlots; // negative RBP offsets
     std::unordered_map<uint32_t, bool> m_localIsPtr;
@@ -945,6 +1085,52 @@ private:
         return off;
     }
 
+    bool addRodataSpirv(Span sp, uint32_t kernelIdx, uint32_t& outOff, uint32_t& outWords)
+    {
+        if (const auto it = m_spirvRodata.find(kernelIdx); it != m_spirvRodata.end()) {
+            outOff = it->second.first;
+            outWords = it->second.second;
+            return true;
+        }
+        if (kernelIdx >= m_sema.kernels.size()) {
+            fail(sp, "invalid shader index for SPIR-V emission");
+            return false;
+        }
+        if (!m_rvsdg.has_value()) {
+            m_rvsdg = buildAndOptimizeRvsdg(m_ast, m_strings, m_sema);
+        }
+        const uint32_t kFnIdx = m_sema.kernels[kernelIdx].fnIdx;
+        uint32_t rvsdgIdx = std::numeric_limits<uint32_t>::max();
+        for (uint32_t ri = 0; ri < m_rvsdg->functions.size(); ++ri) {
+            if (m_rvsdg->functions[ri].fnIdx == kFnIdx) {
+                rvsdgIdx = ri;
+                break;
+            }
+        }
+        if (rvsdgIdx == std::numeric_limits<uint32_t>::max()) {
+            fail(sp, "failed to locate lowered RVSDG for shader");
+            return false;
+        }
+        const SpirvEmitResult spv = emitKernelSpirv(*m_rvsdg, rvsdgIdx, m_sema, m_strings);
+        if (!spv.ok) {
+            fail(sp, spv.error.empty() ? "failed to emit SPIR-V binary for shader" : spv.error);
+            return false;
+        }
+        while ((m_rodata.size() % 4U) != 0U) {
+            m_rodata.push_back(0U);
+        }
+        outOff = static_cast<uint32_t>(m_rodata.size());
+        outWords = static_cast<uint32_t>(spv.words.size());
+        for (uint32_t w : spv.words) {
+            m_rodata.push_back(static_cast<uint8_t>(w & 0xFFU));
+            m_rodata.push_back(static_cast<uint8_t>((w >> 8U) & 0xFFU));
+            m_rodata.push_back(static_cast<uint8_t>((w >> 16U) & 0xFFU));
+            m_rodata.push_back(static_cast<uint8_t>((w >> 24U) & 0xFFU));
+        }
+        m_spirvRodata[kernelIdx] = {outOff, outWords};
+        return true;
+    }
+
     void collectLocals(NodeId id)
     {
         if (id == kInvalidNode || id >= m_ast.kinds.size()) {
@@ -988,6 +1174,9 @@ private:
         }
         if (k == NodeKind::StructLitExpr || k == NodeKind::ArrayExpr) {
             m_exprSlots[id] = allocSlot(typeSize(m_sema.nodeTypes[id]));
+        }
+        if (k == NodeKind::CallExpr && m_sema.nodeTargetKinds[id] == TargetKind::KernelSpirv) {
+            m_exprSlots[id] = allocSlot(16U);
         }
         if (k == NodeKind::CallExpr && m_sema.nodeTargetKinds[id] == TargetKind::Fn
             && isAggregate(m_sema.nodeTypes[id])) {
@@ -1312,7 +1501,33 @@ private:
             const NodeId base = m_ast.a[id];
             const NodeId idxNode = m_ast.b[id];
             const TypeId baseTy = unwrapDistinct(m_sema.nodeTypes[base]);
-            if (m_sema.types.kindOf(baseTy) != TypeKind::Array) {
+            const TypeKind bk = m_sema.types.kindOf(baseTy);
+            if (bk == TypeKind::ViewSlice || bk == TypeKind::Str) {
+                if (!emitExpr(base, true)) {
+                    return false;
+                }
+                m_cb.pushAligned(kRax);
+                if (!emitExpr(idxNode, true)) {
+                    return false;
+                }
+                m_cb.popAligned(kR10);
+                m_cb.movRM64(kR11, kR10, 8);
+                m_cb.cmpRR(kRax, kR11, true);
+                const uint32_t okLbl = m_cb.newLabel();
+                m_cb.jccLabel(kCcB, okLbl);
+                m_cb.ud2();
+                m_cb.bindLabel(okLbl);
+                m_cb.movRM64(kR10, kR10, 0);
+                const uint32_t elemSz = (bk == TypeKind::Str) ? 1U : typeSize(m_sema.types.viewSliceInfo(baseTy).elem);
+                if (elemSz != 1U) {
+                    m_cb.movRI64(kR11, elemSz);
+                    m_cb.imulRR(kRax, kR11, true);
+                }
+                m_cb.addRR(kR10, kRax, true);
+                m_cb.movRR(dstReg, kR10, true);
+                return true;
+            }
+            if (bk != TypeKind::Array) {
                 fail(m_ast.spans[id], "unsupported index base in x86-64 lowering");
                 return false;
             }
@@ -2482,6 +2697,42 @@ private:
                 }
             }
             return true;
+        }
+
+        if (tk == TargetKind::KernelSpirv) {
+            uint32_t roOff = 0U;
+            uint32_t wordCount = 0U;
+            if (!addRodataSpirv(m_ast.spans[id], target, roOff, wordCount)) {
+                return false;
+            }
+            const auto slotIt = m_exprSlots.find(id);
+            if (slotIt == m_exprSlots.end()) {
+                fail(m_ast.spans[id], "missing preallocated stack slot for Shader.spirv");
+                return false;
+            }
+            m_cb.leaRipRodata(kR10, roOff);
+            m_cb.movRI64(kR11, wordCount);
+            m_cb.movMR64(kRbp, slotIt->second, kR10);
+            m_cb.movMR64(kRbp, slotIt->second + 8, kR11);
+            m_cb.leaRM(kRax, kRbp, slotIt->second);
+            return true;
+        }
+
+        if (tk == TargetKind::SliceLen && argCount >= 1U) {
+            const NodeId argExpr = m_ast.a[m_ast.listPool[argStart]];
+            const TypeId argTy = unwrapDistinct(m_sema.nodeTypes[argExpr]);
+            const TypeKind ak = m_sema.types.kindOf(argTy);
+            if (ak == TypeKind::ViewSlice || ak == TypeKind::Str) {
+                if (!emitExpr(argExpr, true)) {
+                    return false;
+                }
+                m_cb.movRM64(kRax, kRax, 8);
+                return true;
+            }
+            if (ak == TypeKind::Array) {
+                m_cb.movRI64(kRax, m_sema.types.arrayInfo(argTy).length);
+                return true;
+            }
         }
 
         if (tk == TargetKind::Fn && target < m_sema.fns.size()) {

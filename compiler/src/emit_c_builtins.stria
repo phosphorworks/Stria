@@ -1690,3 +1690,321 @@ pub fn emit_tco_commit(
     emit_c_model.push_indent(inout dst, ind)
     String.push_str(inout dst, "goto stria_tco_entry;\n")
 }
+
+fn unwrap_distinct_ty(in tp: types.TypePool, start: u32) -> u32 {
+    var ty = start
+    loop {
+        if types.kind_of(tp, ty) != types.TK_DISTINCT { break }
+        ty = tp.distincts[usize.from(types.payload_of(tp, ty))].underlying
+    }
+    ty
+}
+
+fn gpu_lane_ref(in tp: types.TypePool, in arg_tmps: Vec[String], in arg_tys: Vec[u32], arg_idx: usize, lane: u32) -> String needs Alloc {
+    let at = unwrap_distinct_ty(tp, arg_tys[arg_idx])
+    if types.is_simd_vec(tp, at) {
+        return String.fmt("{}.v[{}]", String.as_str(arg_tmps[arg_idx]), lane)
+    }
+    String.from_str(String.as_str(arg_tmps[arg_idx]))
+}
+
+fn gpu_dst_ref(res_is_vec: bool, res_tmp: Str, lane: u32) -> String needs Alloc {
+    if res_is_vec {
+        return String.fmt("{}.v[{}]", res_tmp, lane)
+    }
+    String.from_str(res_tmp)
+}
+
+pub fn emit_gpu_math_body(
+    inout em: emit_c_model.Emitter,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    mop: u32,
+    ty: u32,
+    in arg_tmps: Vec[String],
+    in arg_tys: Vec[u32],
+    inout dst: String,
+    ind: u32,
+) -> String needs Alloc {
+    let res_base_ty = unwrap_distinct_ty(sr.types, ty)
+    let res_is_vec = types.is_simd_vec(sr.types, res_base_ty)
+    let res_lanes = if res_is_vec { sr.types.simd_vecs[usize.from(types.payload_of(sr.types, res_base_ty))].lanes } else { 1u32 }
+    let res_elem_ty = if res_is_vec {
+        unwrap_distinct_ty(sr.types, sr.types.simd_vecs[usize.from(types.payload_of(sr.types, res_base_ty))].elem)
+    } else {
+        res_base_ty
+    }
+    let res_is_float = types.is_float(sr.types, res_elem_ty)
+    let res_is_signed = types.is_signed_int(sr.types, res_elem_ty)
+    let res_tmp = emit_c_model.fresh_tmp(inout em)
+    let res_ct = emit_c_model.c_type(sr.types, strings, ty)
+    emit_c_model.push_indent(inout dst, ind)
+    emit_c_model.push_owned(inout dst, String.fmt("{} {};\n", String.as_str(res_ct), String.as_str(res_tmp)))
+
+    if (mop == sema.GPU_MATH_DOT) or (mop == sema.GPU_MATH_LENGTH) or (mop == sema.GPU_MATH_DISTANCE) {
+        let a0_ty = unwrap_distinct_ty(sr.types, arg_tys[0usize])
+        let n0 = if types.is_simd_vec(sr.types, a0_ty) { sr.types.simd_vecs[usize.from(types.payload_of(sr.types, a0_ty))].lanes } else { 1u32 }
+        let acc = emit_c_model.fresh_tmp(inout em)
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("float {} = 0.0f;\n", String.as_str(acc)))
+        for l in 0u32..n0 {
+            let x = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 0usize, l)
+            if mop == sema.GPU_MATH_DOT {
+                let y = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 1usize, l)
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("{} += ({}) * ({});\n", String.as_str(acc), String.as_str(x), String.as_str(y)))
+            } else if mop == sema.GPU_MATH_LENGTH {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("{} += ({}) * ({});\n", String.as_str(acc), String.as_str(x), String.as_str(x)))
+            } else {
+                let y = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 1usize, l)
+                let d = emit_c_model.fresh_tmp(inout em)
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("float {} = ({}) - ({});\n", String.as_str(d), String.as_str(x), String.as_str(y)))
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("{} += {} * {};\n", String.as_str(acc), String.as_str(d), String.as_str(d)))
+            }
+        }
+        emit_c_model.push_indent(inout dst, ind)
+        if mop == sema.GPU_MATH_DOT {
+            emit_c_model.push_owned(inout dst, String.fmt("{} = {};\n", String.as_str(res_tmp), String.as_str(acc)))
+        } else {
+            emit_c_model.push_owned(inout dst, String.fmt("{} = sqrtf({});\n", String.as_str(res_tmp), String.as_str(acc)))
+        }
+        return res_tmp
+    }
+    if mop == sema.GPU_MATH_NORMALIZE {
+        let acc = emit_c_model.fresh_tmp(inout em)
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("float {} = 0.0f;\n", String.as_str(acc)))
+        for l in 0u32..res_lanes {
+            let x = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 0usize, l)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} += ({}) * ({});\n", String.as_str(acc), String.as_str(x), String.as_str(x)))
+        }
+        let len_tmp = emit_c_model.fresh_tmp(inout em)
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("float {} = sqrtf({});\n", String.as_str(len_tmp), String.as_str(acc)))
+        for l in 0u32..res_lanes {
+            let dl = gpu_dst_ref(res_is_vec, String.as_str(res_tmp), l)
+            let x = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 0usize, l)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} = ({}) / {};\n", String.as_str(dl), String.as_str(x), String.as_str(len_tmp)))
+        }
+        return res_tmp
+    }
+    if mop == sema.GPU_MATH_CROSS {
+        let a0 = String.as_str(arg_tmps[0usize])
+        let a1 = String.as_str(arg_tmps[1usize])
+        let rt = String.as_str(res_tmp)
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("{}.v[0] = {}.v[1] * {}.v[2] - {}.v[2] * {}.v[1];\n", rt, a0, a1, a0, a1))
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("{}.v[1] = {}.v[2] * {}.v[0] - {}.v[0] * {}.v[2];\n", rt, a0, a1, a0, a1))
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("{}.v[2] = {}.v[0] * {}.v[1] - {}.v[1] * {}.v[0];\n", rt, a0, a1, a0, a1))
+        return res_tmp
+    }
+    if mop == sema.GPU_MATH_REFLECT {
+        let d = emit_c_model.fresh_tmp(inout em)
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("float {} = 0.0f;\n", String.as_str(d)))
+        for l in 0u32..res_lanes {
+            let x = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 0usize, l)
+            let y = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 1usize, l)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} += ({}) * ({});\n", String.as_str(d), String.as_str(x), String.as_str(y)))
+        }
+        for l in 0u32..res_lanes {
+            let dl = gpu_dst_ref(res_is_vec, String.as_str(res_tmp), l)
+            let x = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 0usize, l)
+            let y = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 1usize, l)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} = ({}) - 2.0f * {} * ({});\n", String.as_str(dl), String.as_str(x), String.as_str(d), String.as_str(y)))
+        }
+        return res_tmp
+    }
+    if mop == sema.GPU_MATH_REFRACT {
+        let ndi = emit_c_model.fresh_tmp(inout em)
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("float {} = 0.0f;\n", String.as_str(ndi)))
+        for l in 0u32..res_lanes {
+            let y = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 1usize, l)
+            let x = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 0usize, l)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} += ({}) * ({});\n", String.as_str(ndi), String.as_str(y), String.as_str(x)))
+        }
+        let kv = emit_c_model.fresh_tmp(inout em)
+        let eta = String.as_str(arg_tmps[2usize])
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("float {} = 1.0f - ({}) * ({}) * (1.0f - {} * {});\n", String.as_str(kv), eta, eta, String.as_str(ndi), String.as_str(ndi)))
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("if ({} < 0.0f) {{\n", String.as_str(kv)))
+        for l in 0u32..res_lanes {
+            let dl = gpu_dst_ref(res_is_vec, String.as_str(res_tmp), l)
+            emit_c_model.push_indent(inout dst, ind + 1u32)
+            emit_c_model.push_owned(inout dst, String.fmt("{} = 0.0f;\n", String.as_str(dl)))
+        }
+        emit_c_model.push_indent(inout dst, ind)
+        String.push_str(inout dst, "} else {\n")
+        let sv = emit_c_model.fresh_tmp(inout em)
+        emit_c_model.push_indent(inout dst, ind + 1u32)
+        emit_c_model.push_owned(inout dst, String.fmt("float {} = ({}) * {} + sqrtf({});\n", String.as_str(sv), eta, String.as_str(ndi), String.as_str(kv)))
+        for l in 0u32..res_lanes {
+            let dl = gpu_dst_ref(res_is_vec, String.as_str(res_tmp), l)
+            let x = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 0usize, l)
+            let y = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 1usize, l)
+            emit_c_model.push_indent(inout dst, ind + 1u32)
+            emit_c_model.push_owned(inout dst, String.fmt("{} = ({}) * ({}) - {} * ({});\n", String.as_str(dl), eta, String.as_str(x), String.as_str(sv), String.as_str(y)))
+        }
+        emit_c_model.push_indent(inout dst, ind)
+        String.push_str(inout dst, "}\n")
+        return res_tmp
+    }
+    if mop == sema.GPU_MATH_FACE_FORWARD {
+        let d = emit_c_model.fresh_tmp(inout em)
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("float {} = 0.0f;\n", String.as_str(d)))
+        for l in 0u32..res_lanes {
+            let z = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 2usize, l)
+            let y = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 1usize, l)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} += ({}) * ({});\n", String.as_str(d), String.as_str(z), String.as_str(y)))
+        }
+        for l in 0u32..res_lanes {
+            let dl = gpu_dst_ref(res_is_vec, String.as_str(res_tmp), l)
+            let x = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 0usize, l)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} = ({} < 0.0f) ? ({}) : (-({}));\n", String.as_str(dl), String.as_str(d), String.as_str(x), String.as_str(x)))
+        }
+        return res_tmp
+    }
+    if (mop == sema.GPU_MATH_DPDX) or (mop == sema.GPU_MATH_DPDY) or (mop == sema.GPU_MATH_FWIDTH) {
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(arg_tmps[0usize])))
+        for l in 0u32..res_lanes {
+            let dl = gpu_dst_ref(res_is_vec, String.as_str(res_tmp), l)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} = 0.0f;\n", String.as_str(dl)))
+        }
+        return res_tmp
+    }
+    for l in 0u32..res_lanes {
+        let dl = gpu_dst_ref(res_is_vec, String.as_str(res_tmp), l)
+        let x = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 0usize, l)
+        if mop == sema.GPU_MATH_SMOOTHSTEP {
+            let y = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 1usize, l)
+            let z = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 2usize, l)
+            let tv = emit_c_model.fresh_tmp(inout em)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("float {} = fminf(fmaxf((({}) - ({})) / (({}) - ({})), 0.0f), 1.0f);\n", String.as_str(tv), String.as_str(z), String.as_str(x), String.as_str(y), String.as_str(x)))
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} = {} * {} * (3.0f - 2.0f * {});\n", String.as_str(dl), String.as_str(tv), String.as_str(tv), String.as_str(tv)))
+            continue
+        }
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("{} = ", String.as_str(dl)))
+        let xs = String.as_str(x)
+        if mop == sema.GPU_MATH_ABS {
+            if res_is_float {
+                emit_c_model.push_owned(inout dst, String.fmt("fabsf({})", xs))
+            } else if res_is_signed {
+                emit_c_model.push_owned(inout dst, String.fmt("((({}) == INT32_MIN) ? INT32_MAX : ((({}) < 0) ? (-({})) : ({})))", xs, xs, xs, xs))
+            } else {
+                emit_c_model.push_owned(inout dst, String.fmt("({})", xs))
+            }
+        } else if mop == sema.GPU_MATH_FLOOR {
+            emit_c_model.push_owned(inout dst, String.fmt("floorf({})", xs))
+        } else if mop == sema.GPU_MATH_CEIL {
+            emit_c_model.push_owned(inout dst, String.fmt("ceilf({})", xs))
+        } else if mop == sema.GPU_MATH_FRACT {
+            emit_c_model.push_owned(inout dst, String.fmt("(({}) - floorf({}))", xs, xs))
+        } else if mop == sema.GPU_MATH_SIN {
+            emit_c_model.push_owned(inout dst, String.fmt("sinf({})", xs))
+        } else if mop == sema.GPU_MATH_COS {
+            emit_c_model.push_owned(inout dst, String.fmt("cosf({})", xs))
+        } else if mop == sema.GPU_MATH_TAN {
+            emit_c_model.push_owned(inout dst, String.fmt("tanf({})", xs))
+        } else if mop == sema.GPU_MATH_ASIN {
+            emit_c_model.push_owned(inout dst, String.fmt("asinf({})", xs))
+        } else if mop == sema.GPU_MATH_ACOS {
+            emit_c_model.push_owned(inout dst, String.fmt("acosf({})", xs))
+        } else if mop == sema.GPU_MATH_ATAN {
+            emit_c_model.push_owned(inout dst, String.fmt("atanf({})", xs))
+        } else if mop == sema.GPU_MATH_EXP {
+            emit_c_model.push_owned(inout dst, String.fmt("expf({})", xs))
+        } else if mop == sema.GPU_MATH_EXP2 {
+            emit_c_model.push_owned(inout dst, String.fmt("exp2f({})", xs))
+        } else if mop == sema.GPU_MATH_LOG {
+            emit_c_model.push_owned(inout dst, String.fmt("logf({})", xs))
+        } else if mop == sema.GPU_MATH_LOG2 {
+            emit_c_model.push_owned(inout dst, String.fmt("log2f({})", xs))
+        } else if mop == sema.GPU_MATH_SQRT {
+            emit_c_model.push_owned(inout dst, String.fmt("sqrtf({})", xs))
+        } else if mop == sema.GPU_MATH_INVERSE_SQRT {
+            emit_c_model.push_owned(inout dst, String.fmt("(1.0f / sqrtf({}))", xs))
+        } else if mop == sema.GPU_MATH_ROUND {
+            emit_c_model.push_owned(inout dst, String.fmt("roundf({})", xs))
+        } else if mop == sema.GPU_MATH_TRUNC {
+            emit_c_model.push_owned(inout dst, String.fmt("truncf({})", xs))
+        } else if mop == sema.GPU_MATH_SIGN {
+            if res_is_float {
+                emit_c_model.push_owned(inout dst, String.fmt("((({}) > 0.0f) ? 1.0f : ((({}) < 0.0f) ? -1.0f : 0.0f))", xs, xs))
+            } else {
+                emit_c_model.push_owned(inout dst, String.fmt("(int32_t)((({}) > 0) ? 1 : ((({}) < 0) ? -1 : 0))", xs, xs))
+            }
+        } else if mop == sema.GPU_MATH_RADIANS {
+            emit_c_model.push_owned(inout dst, String.fmt("(({}) * 0.017453292519943295f)", xs))
+        } else if mop == sema.GPU_MATH_DEGREES {
+            emit_c_model.push_owned(inout dst, String.fmt("(({}) * 57.29577951308232f)", xs))
+        } else if mop == sema.GPU_MATH_ATAN2 {
+            let y = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 1usize, l)
+            emit_c_model.push_owned(inout dst, String.fmt("atan2f({}, {})", xs, String.as_str(y)))
+        } else if mop == sema.GPU_MATH_POW {
+            let y = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 1usize, l)
+            emit_c_model.push_owned(inout dst, String.fmt("powf({}, {})", xs, String.as_str(y)))
+        } else if mop == sema.GPU_MATH_MIN {
+            let y = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 1usize, l)
+            let ys = String.as_str(y)
+            if res_is_float {
+                emit_c_model.push_owned(inout dst, String.fmt("fminf({}, {})", xs, ys))
+            } else {
+                emit_c_model.push_owned(inout dst, String.fmt("((({}) < ({})) ? ({}) : ({}))", xs, ys, xs, ys))
+            }
+        } else if mop == sema.GPU_MATH_MAX {
+            let y = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 1usize, l)
+            let ys = String.as_str(y)
+            if res_is_float {
+                emit_c_model.push_owned(inout dst, String.fmt("fmaxf({}, {})", xs, ys))
+            } else {
+                emit_c_model.push_owned(inout dst, String.fmt("((({}) > ({})) ? ({}) : ({}))", xs, ys, xs, ys))
+            }
+        } else if mop == sema.GPU_MATH_STEP {
+            let y = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 1usize, l)
+            emit_c_model.push_owned(inout dst, String.fmt("((({}) < ({})) ? 0.0f : 1.0f)", String.as_str(y), xs))
+        } else if mop == sema.GPU_MATH_CLAMP {
+            let y = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 1usize, l)
+            let z = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 2usize, l)
+            let ys = String.as_str(y)
+            let zs = String.as_str(z)
+            if res_is_float {
+                emit_c_model.push_owned(inout dst, String.fmt("fminf(fmaxf({}, {}), {})", xs, ys, zs))
+            } else {
+                emit_c_model.push_owned(inout dst, String.fmt("((({}) < ({})) ? ({}) : ((({}) > ({})) ? ({}) : ({})))", xs, ys, ys, xs, zs, zs, xs))
+            }
+        } else if mop == sema.GPU_MATH_MIX {
+            let y = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 1usize, l)
+            let z = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 2usize, l)
+            let zs = String.as_str(z)
+            emit_c_model.push_owned(inout dst, String.fmt("(({}) * (1.0f - ({})) + ({}) * ({}))", xs, zs, String.as_str(y), zs))
+        } else if mop == sema.GPU_MATH_FMA {
+            let y = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 1usize, l)
+            let z = gpu_lane_ref(sr.types, arg_tmps, arg_tys, 2usize, l)
+            emit_c_model.push_owned(inout dst, String.fmt("fmaf({}, {}, {})", xs, String.as_str(y), String.as_str(z)))
+        } else {
+            String.push_str(inout dst, "0")
+        }
+        String.push_str(inout dst, ";\n")
+    }
+    res_tmp
+}
