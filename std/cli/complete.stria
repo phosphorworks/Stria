@@ -47,6 +47,16 @@ fn flag_is_visible(in f: parser.FlagSpec) -> bool {
     (!f.hidden) and (!flag_is_empty(in f))
 }
 
+fn should_emit_negated(in f: parser.FlagSpec, in scope_long_index: smap.StrMap[usize]) -> bool needs Alloc {
+    if (!f.negatable) or f.takes_value or (String.len(f.long_name) == 0usize) {
+        return false
+    }
+    var neg = String.with_capacity(3usize + String.len(f.long_name))
+    String.push_str(inout neg, "no-")
+    String.push_str(inout neg, String.as_str(f.long_name))
+    !smap.StrMap.contains(in scope_long_index, String.as_str(neg))
+}
+
 fn sanitize_ident(name: Str) -> String needs Alloc {
     let n = Slice.len(name)
     if n == 0usize {
@@ -347,7 +357,12 @@ fn ps_root_emits_long_help(in s: parser.Spec) -> bool {
     false
 }
 
-fn push_bash_flag_array_items(inout dst: String, in f: parser.FlagSpec, inout first: bool) needs Alloc {
+fn push_bash_flag_array_items(
+    inout dst: String,
+    in f: parser.FlagSpec,
+    in scope_long_index: smap.StrMap[usize],
+    inout first: bool,
+) needs Alloc {
     if !flag_is_visible(in f) {
         return
     }
@@ -370,6 +385,16 @@ fn push_bash_flag_array_items(inout dst: String, in f: parser.FlagSpec, inout fi
             String.push_str(inout dst, " ")
         }
         push_bash_long_token(inout dst, String.as_str(f.aliases[ai]))
+        first = false
+    }
+    if should_emit_negated(in f, in scope_long_index) {
+        var neg = String.with_capacity(3usize + String.len(f.long_name))
+        String.push_str(inout neg, "no-")
+        String.push_str(inout neg, String.as_str(f.long_name))
+        if !first {
+            String.push_str(inout dst, " ")
+        }
+        push_bash_long_token(inout dst, String.as_str(neg))
         first = false
     }
 }
@@ -541,7 +566,12 @@ fn push_bash_nested_candidate_cases(
     }
     let fn_len = Vec.len(s.nested_specs[node_idx].flags)
     for j in 0usize..fn_len {
-        push_bash_flag_array_items(inout sc_opts, in s.nested_specs[node_idx].flags[j], inout sc_first)
+        push_bash_flag_array_items(
+            inout sc_opts,
+            in s.nested_specs[node_idx].flags[j],
+            in s.nested_specs[node_idx].long_index,
+            inout sc_first,
+        )
     }
     String.push_str(inout out, "            ")
     push_shell_word(inout out, path_key)
@@ -618,7 +648,7 @@ pub fn bash(in s: parser.Spec) -> String needs Alloc {
     let flag_count = Vec.len(s.flags)
     for i in 0usize..flag_count {
         if !s.flags[i].has_subcmd {
-            push_bash_flag_array_items(inout global_opts, in s.flags[i], inout first_opt)
+            push_bash_flag_array_items(inout global_opts, in s.flags[i], in s.global_long_index, inout first_opt)
         }
     }
     if !spec_has_global_short(in s, 'h') {
@@ -864,7 +894,7 @@ pub fn bash(in s: parser.Spec) -> String needs Alloc {
             let fi_len = Vec.len(s.subcmds[i].flag_indices)
             for j in 0usize..fi_len {
                 let fidx = s.subcmds[i].flag_indices[j]
-                push_bash_flag_array_items(inout sc_opts, in s.flags[fidx], inout sc_first)
+                push_bash_flag_array_items(inout sc_opts, in s.flags[fidx], in s.subcmds[i].long_index, inout sc_first)
             }
             String.push_str(inout out, "            ")
             push_shell_word(inout out, String.as_str(s.subcmds[i].name))
@@ -976,7 +1006,12 @@ fn push_zsh_flag_spec(inout out: String, in f: parser.FlagSpec) needs Alloc {
     String.push_str(inout out, "'")
 }
 
-fn push_zsh_flag_with_aliases(inout out: String, in f: parser.FlagSpec, indent: Str) needs Alloc {
+fn push_zsh_flag_with_aliases(
+    inout out: String,
+    in f: parser.FlagSpec,
+    in scope_long_index: smap.StrMap[usize],
+    indent: Str,
+) needs Alloc {
     if !flag_is_visible(in f) {
         return
     }
@@ -997,13 +1032,28 @@ fn push_zsh_flag_with_aliases(inout out: String, in f: parser.FlagSpec, indent: 
         push_zsh_value_action(inout out, in f)
         String.push_str(inout out, "' \\\n")
     }
+    if should_emit_negated(in f, in scope_long_index) {
+        var neg = String.with_capacity(3usize + String.len(f.long_name))
+        String.push_str(inout neg, "no-")
+        String.push_str(inout neg, String.as_str(f.long_name))
+        String.push_str(inout out, indent)
+        if f.multiple {
+            String.push_str(inout out, "'*--")
+        } else {
+            String.push_str(inout out, "'--")
+        }
+        push_zsh_opt_escaped(inout out, String.as_str(neg))
+        String.push_str(inout out, "[Disable ")
+        push_zsh_desc_escaped(inout out, String.as_str(f.long_name))
+        String.push_str(inout out, "]' \\\n")
+    }
 }
 
 fn push_zsh_global_flags(inout out: String, in s: parser.Spec, indent: Str) needs Alloc {
     let flag_count = Vec.len(s.flags)
     for i in 0usize..flag_count {
         if (!s.flags[i].has_subcmd) and flag_is_visible(in s.flags[i]) {
-            push_zsh_flag_with_aliases(inout out, in s.flags[i], indent)
+            push_zsh_flag_with_aliases(inout out, in s.flags[i], in s.global_long_index, indent)
         }
     }
     let show_h = !spec_has_global_short(in s, 'h')
@@ -1088,7 +1138,12 @@ fn push_zsh_nested_fn(
     push_zsh_global_flags(inout out, in s, "        ")
     let fn_len = Vec.len(s.nested_specs[node_idx].flags)
     for j in 0usize..fn_len {
-        push_zsh_flag_with_aliases(inout out, in s.nested_specs[node_idx].flags[j], "        ")
+        push_zsh_flag_with_aliases(
+            inout out,
+            in s.nested_specs[node_idx].flags[j],
+            in s.nested_specs[node_idx].long_index,
+            "        ",
+        )
     }
     if vis_children > 0usize {
         String.push_str(inout out, "        '1: :->cmds' \\\n")
@@ -1224,7 +1279,12 @@ pub fn zsh(in s: parser.Spec) -> String needs Alloc {
                 for j in 0usize..fi_len {
                     let fidx = s.subcmds[i].flag_indices[j]
                     if flag_is_visible(in s.flags[fidx]) {
-                        push_zsh_flag_with_aliases(inout out, in s.flags[fidx], "                        ")
+                        push_zsh_flag_with_aliases(
+                            inout out,
+                            in s.flags[fidx],
+                            in s.subcmds[i].long_index,
+                            "                        ",
+                        )
                     }
                 }
                 String.push_str(inout out, "                        '*:file:_files'\n")
@@ -1245,7 +1305,13 @@ pub fn zsh(in s: parser.Spec) -> String needs Alloc {
     move out
 }
 
-fn push_fish_flag_line_with_cond(inout out: String, cmd_name: Str, cond: Str, in f: parser.FlagSpec) needs Alloc {
+fn push_fish_flag_line_with_cond(
+    inout out: String,
+    cmd_name: Str,
+    cond: Str,
+    in f: parser.FlagSpec,
+    in scope_long_index: smap.StrMap[usize],
+) needs Alloc {
     if !flag_is_visible(in f) {
         return
     }
@@ -1299,6 +1365,26 @@ fn push_fish_flag_line_with_cond(inout out: String, cmd_name: Str, cond: Str, in
         }
         String.push_str(inout out, "\n")
     }
+
+    if should_emit_negated(in f, in scope_long_index) {
+        var neg = String.with_capacity(3usize + String.len(f.long_name))
+        String.push_str(inout neg, "no-")
+        String.push_str(inout neg, String.as_str(f.long_name))
+        var neg_desc = String.with_capacity(8usize + String.len(f.long_name))
+        String.push_str(inout neg_desc, "Disable ")
+        String.push_str(inout neg_desc, String.as_str(f.long_name))
+        String.push_str(inout out, "complete -c ")
+        push_fish_word(inout out, cmd_name)
+        if Slice.len(cond) > 0usize {
+            String.push_str(inout out, " -n ")
+            push_fish_word(inout out, cond)
+        }
+        String.push_str(inout out, " -l ")
+        push_fish_word(inout out, String.as_str(neg))
+        String.push_str(inout out, " -d ")
+        push_fish_word(inout out, String.as_str(neg_desc))
+        String.push_str(inout out, "\n")
+    }
 }
 
 fn push_fish_seen_subcmd_cond(inout cond: String, name: Str, in aliases: Vec[String]) needs Alloc {
@@ -1310,14 +1396,20 @@ fn push_fish_seen_subcmd_cond(inout cond: String, name: Str, in aliases: Vec[Str
     }
 }
 
-fn push_fish_flag_line(inout out: String, cmd_name: Str, subcmd_cond: Str, in f: parser.FlagSpec) needs Alloc {
+fn push_fish_flag_line(
+    inout out: String,
+    cmd_name: Str,
+    subcmd_cond: Str,
+    in f: parser.FlagSpec,
+    in scope_long_index: smap.StrMap[usize],
+) needs Alloc {
     if Slice.len(subcmd_cond) > 0usize {
         var inner_cond = String.with_capacity(32usize + Slice.len(subcmd_cond))
         String.push_str(inout inner_cond, "__fish_seen_subcommand_from ")
         push_fish_word(inout inner_cond, subcmd_cond)
-        push_fish_flag_line_with_cond(inout out, cmd_name, String.as_str(inner_cond), in f)
+        push_fish_flag_line_with_cond(inout out, cmd_name, String.as_str(inner_cond), in f, in scope_long_index)
     } else {
-        push_fish_flag_line_with_cond(inout out, cmd_name, "", in f)
+        push_fish_flag_line_with_cond(inout out, cmd_name, "", in f, in scope_long_index)
     }
 }
 
@@ -1330,7 +1422,13 @@ fn push_fish_nested_node(
 ) needs Alloc {
     let fn_len = Vec.len(s.nested_specs[node_idx].flags)
     for j in 0usize..fn_len {
-        push_fish_flag_line_with_cond(inout out, cmd_name, parent_cond, in s.nested_specs[node_idx].flags[j])
+        push_fish_flag_line_with_cond(
+            inout out,
+            cmd_name,
+            parent_cond,
+            in s.nested_specs[node_idx].flags[j],
+            in s.nested_specs[node_idx].long_index,
+        )
     }
     let cn = Vec.len(s.nested_specs[node_idx].child_indices)
     for ci in 0usize..cn {
@@ -1372,7 +1470,7 @@ pub fn fish(in s: parser.Spec) -> String needs Alloc {
 
     for i in 0usize..flag_count {
         if !s.flags[i].has_subcmd {
-            push_fish_flag_line(inout out, cmd_name, "", in s.flags[i])
+            push_fish_flag_line(inout out, cmd_name, "", in s.flags[i], in s.global_long_index)
         }
     }
 
@@ -1430,7 +1528,13 @@ pub fn fish(in s: parser.Spec) -> String needs Alloc {
             let fi_len = Vec.len(s.subcmds[i].flag_indices)
             for j in 0usize..fi_len {
                 let fidx = s.subcmds[i].flag_indices[j]
-                push_fish_flag_line_with_cond(inout out, cmd_name, String.as_str(cond), in s.flags[fidx])
+                push_fish_flag_line_with_cond(
+                    inout out,
+                    cmd_name,
+                    String.as_str(cond),
+                    in s.flags[fidx],
+                    in s.subcmds[i].long_index,
+                )
             }
         }
     }
@@ -1455,7 +1559,12 @@ fn push_ps_completion_item(inout out: String, text: Str, kind: Str, tip: Str, in
     String.push_str(inout out, ")\n")
 }
 
-fn push_ps_flag_items(inout out: String, in f: parser.FlagSpec, indent: Str) needs Alloc {
+fn push_ps_flag_items(
+    inout out: String,
+    in f: parser.FlagSpec,
+    in scope_long_index: smap.StrMap[usize],
+    indent: Str,
+) needs Alloc {
     if !flag_is_visible(in f) {
         return
     }
@@ -1475,6 +1584,15 @@ fn push_ps_flag_items(inout out: String, in f: parser.FlagSpec, indent: Str) nee
         String.push_str(inout tok, "--")
         String.push_str(inout tok, String.as_str(f.aliases[ai]))
         push_ps_completion_item(inout out, String.as_str(tok), "ParameterName", tip, indent)
+    }
+    if should_emit_negated(in f, in scope_long_index) {
+        var tok = String.with_capacity(5usize + String.len(f.long_name))
+        String.push_str(inout tok, "--no-")
+        String.push_str(inout tok, String.as_str(f.long_name))
+        var neg_tip = String.with_capacity(8usize + String.len(f.long_name))
+        String.push_str(inout neg_tip, "Disable ")
+        String.push_str(inout neg_tip, String.as_str(f.long_name))
+        push_ps_completion_item(inout out, String.as_str(tok), "ParameterName", String.as_str(neg_tip), indent)
     }
 }
 
@@ -1600,7 +1718,12 @@ fn push_ps_nested_cases(inout out: String, in s: parser.Spec, node_idx: usize, p
         )
     }
     for j in 0usize..fn_len {
-        push_ps_flag_items(inout out, in s.nested_specs[node_idx].flags[j], "                ")
+        push_ps_flag_items(
+            inout out,
+            in s.nested_specs[node_idx].flags[j],
+            in s.nested_specs[node_idx].long_index,
+            "                ",
+        )
     }
     if (!ps_root_emits_short_h(in s)) and (!subspec_has_short(in s.nested_specs[node_idx], 'h')) {
         push_ps_completion_item(inout out, "-h", "ParameterName", "Print help information", "                ")
@@ -1700,7 +1823,7 @@ pub fn generate_powershell(in spec: parser.Spec) -> String needs Alloc {
     String.push_str(inout out, "    $items = @(\n")
     for i in 0usize..flag_count {
         if !spec.flags[i].has_subcmd {
-            push_ps_flag_items(inout out, in spec.flags[i], "        ")
+            push_ps_flag_items(inout out, in spec.flags[i], in spec.global_long_index, "        ")
         }
     }
     if !spec_has_global_short(in spec, 'h') {
@@ -1757,7 +1880,7 @@ pub fn generate_powershell(in spec: parser.Spec) -> String needs Alloc {
             String.push_str(inout out, "            $items += @(\n")
             for j in 0usize..fi_len {
                 let fidx = spec.subcmds[i].flag_indices[j]
-                push_ps_flag_items(inout out, in spec.flags[fidx], "                ")
+                push_ps_flag_items(inout out, in spec.flags[fidx], in spec.subcmds[i].long_index, "                ")
             }
             String.push_str(inout out, "            )\n")
             String.push_str(inout out, "        }\n")
@@ -1776,6 +1899,11 @@ pub fn generate_powershell(in spec: parser.Spec) -> String needs Alloc {
     String.push_str(inout out, "}\n")
 
     move out
+}
+
+// Generates a PowerShell completion script for the given CLI specification.
+pub fn powershell(in spec: parser.Spec) -> String needs Alloc {
+    generate_powershell(in spec)
 }
 
 test "bash zsh and fish completions include flags subcommands and escaping" {
@@ -1917,6 +2045,8 @@ test "completions respect hidden aliases possible_values nested subcommands and 
 
     let ps = generate_powershell(in spec)
     let pss = String.as_str(ps)
+    let ps_alias = powershell(in spec)
+    assert(String.as_str(ps_alias) == pss)
     assert(tstr.contains(pss, "Register-ArgumentCompleter -Native -CommandName 'gitx' -ScriptBlock"))
     assert(tstr.contains(pss, "Build''s mode"))
     assert(tstr.contains(pss, "if ($prev -cin @('-m', '--mode', '--profile'))"))
@@ -2041,6 +2171,59 @@ fn verify_complete_alloc_lifecycle() needs Alloc {
     let _ = zsh(in spec)
     let _ = fish(in spec)
     let _ = generate_powershell(in spec)
+}
+
+test "completions emit negated flags in all four shells without duplicates" {
+    var nested = parser.Spec.new("run", "Run task")
+    parser.Spec.add_negatable_flag(inout nested, "cache", 0u8, "Use build cache")
+
+    var spec = parser.Spec.new("negcli", "Negatable completion test")
+    parser.Spec.add_negatable_flag(inout spec, "color", 'c', "Enable color")
+    parser.Spec.add_negatable_flag(inout spec, "lint", 0u8, "Run linter")
+    parser.Spec.add_flag(inout spec, "no-lint", 0u8, "Explicit no-lint flag")
+    parser.Spec.add_subcommand(inout spec, "check", "Check files")
+    assert(parser.Spec.add_subcommand_negatable_flag(inout spec, "check", "strict", 0u8, "Strict mode"))
+    assert(parser.Spec.subcommand_spec(inout spec, move nested))
+
+    let b = bash(in spec)
+    let bs = String.as_str(b)
+    assert(tstr.contains(bs, "--no-color"))
+    assert(tstr.contains(bs, "--no-strict"))
+    assert(tstr.contains(bs, "--no-cache"))
+    let first_b_nolint = match tstr.find(bs, "--no-lint") {
+        .Some(p) => p,
+        .None => 0usize,
+    }
+    assert(first_b_nolint > 0usize)
+    let rest_b_nolint = Slice.sub(bs, first_b_nolint + 1usize, Slice.len(bs))
+    assert(!tstr.contains(rest_b_nolint, "--no-lint"))
+
+    let z = zsh(in spec)
+    let zs = String.as_str(z)
+    assert(tstr.contains(zs, "'--no-color[Disable color]'"))
+    assert(tstr.contains(zs, "'--no-strict[Disable strict]'"))
+    assert(tstr.contains(zs, "'--no-cache[Disable cache]'"))
+    assert(!tstr.contains(zs, "'--no-lint[Disable lint]'"))
+
+    let f = fish(in spec)
+    let fs = String.as_str(f)
+    assert(tstr.contains(fs, "-l 'no-color' -d 'Disable color'"))
+    assert(tstr.contains(fs, "-l 'no-strict' -d 'Disable strict'"))
+    assert(tstr.contains(fs, "-l 'no-cache' -d 'Disable cache'"))
+    assert(!tstr.contains(fs, "-l 'no-lint' -d 'Disable lint'"))
+
+    let ps = powershell(in spec)
+    let pss = String.as_str(ps)
+    assert(tstr.contains(pss, "CompletionResult]::new('--no-color'"))
+    assert(tstr.contains(pss, "CompletionResult]::new('--no-strict'"))
+    assert(tstr.contains(pss, "CompletionResult]::new('--no-cache'"))
+    let first_ps_nolint = match tstr.find(pss, "CompletionResult]::new('--no-lint'") {
+        .Some(p) => p,
+        .None => 0usize,
+    }
+    assert(first_ps_nolint > 0usize)
+    let rest_ps_nolint = Slice.sub(pss, first_ps_nolint + 1usize, Slice.len(pss))
+    assert(!tstr.contains(rest_ps_nolint, "CompletionResult]::new('--no-lint'"))
 }
 
 test "cli complete passes strict TestingAllocator leak checks" {

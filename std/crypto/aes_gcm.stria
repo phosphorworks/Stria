@@ -101,6 +101,23 @@ fn expand_key_128(key: [u8; 16]) -> AesRoundKeys {
     rk
 }
 
+fn expand_key_192(key: [u8; 24]) -> AesRoundKeys {
+    var rk = AesRoundKeys.{ ..zeroed }
+    rk.rounds = 12usize
+    let kv = Slice.as_view(key)
+    for i in 0usize..6usize {
+        rk.words[i] = bin.read_u32_be(kv, i * 4usize)
+    }
+    for i in 6usize..52usize {
+        var temp = rk.words[i - 1usize]
+        if (i % 6usize) == 0usize {
+            temp = sub_word(rot_word(temp)) ^ AES_RCON[(i / 6usize) - 1usize]
+        }
+        rk.words[i] = rk.words[i - 6usize] ^ temp
+    }
+    rk
+}
+
 fn expand_key_256(key: [u8; 32]) -> AesRoundKeys {
     var rk = AesRoundKeys.{ ..zeroed }
     rk.rounds = 14usize
@@ -413,6 +430,19 @@ fn gcm_open_with_rk(
     move pt_buf
 }
 
+fn gcm_seal_in_place_with_rk(
+    inout rk: AesRoundKeys,
+    nonce: [u8; 12],
+    aad: view [u8],
+    inout buf: view mut [u8],
+) -> [u8; 16] {
+    let j0 = gcm_j0(nonce)
+    gcm_gctr(inout rk, j0, inout buf)
+    let tag = gcm_tag(inout rk, j0, aad, Slice.as_view(buf))
+    zeroize_round_keys(inout rk)
+    tag
+}
+
 fn gcm_open_in_place_with_rk(
     inout rk: AesRoundKeys,
     nonce: [u8; 12],
@@ -434,6 +464,42 @@ fn gcm_open_in_place_with_rk(
     zeroize_round_keys(inout rk)
 }
 
+// Encrypts buf in place under NIST SP 800-38D AES-128-GCM and returns the 16-byte tag without heap allocation.
+pub fn seal_128_in_place(
+    key: [u8; 16],
+    nonce: [u8; 12],
+    aad: view [u8],
+    inout buf: view mut [u8],
+) -> [u8; 16] fails AeadError {
+    check_gcm_lengths(Slice.len(buf), Slice.len(aad))?
+    var rk = expand_key_128(key)
+    gcm_seal_in_place_with_rk(inout rk, nonce, aad, inout buf)
+}
+
+// Encrypts buf in place under NIST SP 800-38D AES-192-GCM and returns the 16-byte tag without heap allocation.
+pub fn seal_192_in_place(
+    key: [u8; 24],
+    nonce: [u8; 12],
+    aad: view [u8],
+    inout buf: view mut [u8],
+) -> [u8; 16] fails AeadError {
+    check_gcm_lengths(Slice.len(buf), Slice.len(aad))?
+    var rk = expand_key_192(key)
+    gcm_seal_in_place_with_rk(inout rk, nonce, aad, inout buf)
+}
+
+// Encrypts buf in place under NIST SP 800-38D AES-256-GCM and returns the 16-byte tag without heap allocation.
+pub fn seal_256_in_place(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: view [u8],
+    inout buf: view mut [u8],
+) -> [u8; 16] fails AeadError {
+    check_gcm_lengths(Slice.len(buf), Slice.len(aad))?
+    var rk = expand_key_256(key)
+    gcm_seal_in_place_with_rk(inout rk, nonce, aad, inout buf)
+}
+
 // Verifies the AES-128-GCM tag in constant time and decrypts buf in place without heap allocation.
 pub fn open_128_in_place(
     key: [u8; 16],
@@ -444,6 +510,19 @@ pub fn open_128_in_place(
 ) fails AeadError {
     check_gcm_lengths(Slice.len(buf), Slice.len(aad))?
     var rk = expand_key_128(key)
+    gcm_open_in_place_with_rk(inout rk, nonce, aad, inout buf, tag)?
+}
+
+// Verifies the AES-192-GCM tag in constant time and decrypts buf in place without heap allocation.
+pub fn open_192_in_place(
+    key: [u8; 24],
+    nonce: [u8; 12],
+    aad: view [u8],
+    inout buf: view mut [u8],
+    tag: [u8; 16],
+) fails AeadError {
+    check_gcm_lengths(Slice.len(buf), Slice.len(aad))?
+    var rk = expand_key_192(key)
     gcm_open_in_place_with_rk(inout rk, nonce, aad, inout buf, tag)?
 }
 
@@ -484,6 +563,34 @@ pub fn open_128(
 ) -> Vec[u8] needs Alloc fails AeadError {
     check_gcm_lengths(Slice.len(ciphertext), Slice.len(aad))?
     var rk = expand_key_128(key)
+    let pt = gcm_open_with_rk(inout rk, nonce, aad, ciphertext, tag)?
+    move pt
+}
+
+// Encrypts and authenticates plaintext and aad under NIST SP 800-38D AES-192-GCM.
+// Fails with AeadError.InputTooLong if plaintext or aad exceeds NIST SP 800-38D length limits.
+pub fn seal_192(
+    key: [u8; 24],
+    nonce: [u8; 12],
+    aad: view [u8],
+    plaintext: view [u8],
+) -> (Vec[u8], [u8; 16]) needs Alloc fails AeadError {
+    check_gcm_lengths(Slice.len(plaintext), Slice.len(aad))?
+    var rk = expand_key_192(key)
+    gcm_seal_with_rk(inout rk, nonce, aad, plaintext)
+}
+
+// Verifies the AES-192-GCM authentication tag in constant time before decrypting.
+// Fails with AeadError.InputTooLong on oversized inputs, or AeadError.AuthFailed without decrypting on tag mismatch.
+pub fn open_192(
+    key: [u8; 24],
+    nonce: [u8; 12],
+    aad: view [u8],
+    ciphertext: view [u8],
+    tag: [u8; 16],
+) -> Vec[u8] needs Alloc fails AeadError {
+    check_gcm_lengths(Slice.len(ciphertext), Slice.len(aad))?
+    var rk = expand_key_192(key)
     let pt = gcm_open_with_rk(inout rk, nonce, aad, ciphertext, tag)?
     move pt
 }
@@ -545,6 +652,11 @@ fn fill_hex(inout dst: view mut [u8], src_hex: Str) {
         let lo = hex_nibble(src_hex[(i * 2usize) + 1usize])
         dst[i] = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
     }
+}
+
+@flat
+struct Key24 {
+    bytes: [u8; 24],
 }
 
 @flat
@@ -773,5 +885,120 @@ test "aes128 and aes256 gcm match nist sp 800-38d test cases and reject tamperin
     assert(rej256_ip)
     for i in 0usize..60usize {
         assert(ip256_bad.bytes[i] == 0u8)
+    }
+
+    // AES-192-GCM official NIST SP 800-38D Test Cases 7, 8, 9, and 10.
+    let k_z24 = Key24.{ ..zeroed }
+    var k_fe24 = Key24.{ ..zeroed }
+    var k_fe24_m = Slice.as_mut(inout k_fe24.bytes)
+    fill_hex(inout k_fe24_m, "feffe9928665731c6d6a8f9467308308feffe9928665731c")
+
+    // Test Case 7 uses empty plaintext and empty AAD.
+    let (c7, t7) = seal_192(k_z24.bytes, iv_z12.bytes, "", "") catch |_| {
+        assert(false)
+        (Vec.[u8].new(), (Block16.{ ..zeroed }).bytes)
+    }
+    assert(Vec.is_empty(c7))
+    assert_hex_eq(Slice.as_view(t7), "cd33b28ac773f74ba00ed1f312572435")
+
+    // Test Case 8 uses 16 zero plaintext bytes and empty AAD.
+    let (c8, t8) = seal_192(k_z24.bytes, iv_z12.bytes, "", Slice.as_view(pt_z16.bytes)) catch |_| {
+        assert(false)
+        (Vec.[u8].new(), (Block16.{ ..zeroed }).bytes)
+    }
+    assert_hex_eq(Vec.as_slice(c8), "98e7247c07f0fe411c267e4384b0f600")
+    assert_hex_eq(Slice.as_view(t8), "2ff58d80033927ab8ef4d4587514f0fb")
+
+    // Test Case 9 uses 64-byte plaintext and empty AAD.
+    let (c9, t9) = seal_192(k_fe24.bytes, iv_ca12.bytes, "", Slice.as_view(pt64.bytes)) catch |_| {
+        assert(false)
+        (Vec.[u8].new(), (Block16.{ ..zeroed }).bytes)
+    }
+    assert_hex_eq(
+        Vec.as_slice(c9),
+        "3980ca0b3c00e841eb06fac4872a2757859e1ceaa6efd984628593b40ca1e19c7d773d00c144c525ac619d18c84a3f4718e2448b2fe324d9ccda2710acade256",
+    )
+    assert_hex_eq(Slice.as_view(t9), "9924a7c8587336bfb118024db8674a14")
+
+    // Test Case 10 uses 60-byte plaintext and 20-byte AAD.
+    let (c10, t10) = seal_192(k_fe24.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), Slice.as_view(pt60.bytes)) catch |_| {
+        assert(false)
+        (Vec.[u8].new(), (Block16.{ ..zeroed }).bytes)
+    }
+    assert_hex_eq(
+        Vec.as_slice(c10),
+        "3980ca0b3c00e841eb06fac4872a2757859e1ceaa6efd984628593b40ca1e19c7d773d00c144c525ac619d18c84a3f4718e2448b2fe324d9ccda2710",
+    )
+    assert_hex_eq(Slice.as_view(t10), "2519498e80f1478f37ba55bd6d27618c")
+    let p10 = open_192(k_fe24.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), Vec.as_slice(c10), t10) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(ct.eq_bytes(Vec.as_slice(p10), Slice.as_view(pt60.bytes)))
+
+    // Zero-allocation in-place seal and open round-trips for AES-128, AES-192, and AES-256.
+    var s128_buf = pt60
+    {
+        var s128_m = Slice.as_mut(inout s128_buf.bytes)
+        let s128_tag = seal_128_in_place(k_fe16.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), inout s128_m) catch |_| {
+            assert(false)
+            (Block16.{ ..zeroed }).bytes
+        }
+        assert(ct.eq_bytes(Slice.as_view(s128_m), Vec.as_slice(c4)))
+        assert(ct.eq_bytes(Slice.as_view(s128_tag), Slice.as_view(t4)))
+        open_128_in_place(k_fe16.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), inout s128_m, s128_tag) catch |_| {
+            assert(false)
+        }
+    }
+    assert(ct.eq_bytes(Slice.as_view(s128_buf.bytes), Slice.as_view(pt60.bytes)))
+
+    var s192_buf = pt60
+    {
+        var s192_m = Slice.as_mut(inout s192_buf.bytes)
+        let s192_tag = seal_192_in_place(k_fe24.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), inout s192_m) catch |_| {
+            assert(false)
+            (Block16.{ ..zeroed }).bytes
+        }
+        assert(ct.eq_bytes(Slice.as_view(s192_m), Vec.as_slice(c10)))
+        assert(ct.eq_bytes(Slice.as_view(s192_tag), Slice.as_view(t10)))
+        open_192_in_place(k_fe24.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), inout s192_m, s192_tag) catch |_| {
+            assert(false)
+        }
+    }
+    assert(ct.eq_bytes(Slice.as_view(s192_buf.bytes), Slice.as_view(pt60.bytes)))
+
+    var s256_buf = pt60
+    {
+        var s256_m = Slice.as_mut(inout s256_buf.bytes)
+        let s256_tag = seal_256_in_place(k_fe32.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), inout s256_m) catch |_| {
+            assert(false)
+            (Block16.{ ..zeroed }).bytes
+        }
+        assert(ct.eq_bytes(Slice.as_view(s256_m), Vec.as_slice(c16)))
+        assert(ct.eq_bytes(Slice.as_view(s256_tag), Slice.as_view(t16)))
+        open_256_in_place(k_fe32.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), inout s256_m, s256_tag) catch |_| {
+            assert(false)
+        }
+    }
+    assert(ct.eq_bytes(Slice.as_view(s256_buf.bytes), Slice.as_view(pt60.bytes)))
+
+    // Tampered AES-192-GCM in-place open fails with AuthFailed and zeroizes the buffer.
+    var bad_t10 = t10
+    bad_t10[0usize] = bad_t10[0usize] ^ 0x80u8
+    var ip192_bad = Buf60.{ ..zeroed }
+    for i in 0usize..60usize {
+        ip192_bad.bytes[i] = c10[i]
+    }
+    var ip192_bad_m = Slice.as_mut(inout ip192_bad.bytes)
+    var rej192_ip = false
+    open_192_in_place(k_fe24.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), inout ip192_bad_m, bad_t10) catch |e| {
+        match e {
+            .AuthFailed => { rej192_ip = true },
+            .InputTooLong => { assert(false) },
+        }
+    }
+    assert(rej192_ip)
+    for i in 0usize..60usize {
+        assert(ip192_bad.bytes[i] == 0u8)
     }
 }

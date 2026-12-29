@@ -6,14 +6,19 @@ module std/uuid
 // RFC 9562 UUID helpers. Functions new_v4 and new_v7 target Linux x86-64 via std/rand/entropy and std/time/system.
 
 import std/crypto/sha1 as sha1
+import std/encoding/bin as bin
 import std/encoding/hex as hex
 import std/hash/wyhash as wyhash
 import std/mem as mem
+import std/rand/dist as dist
 import std/rand/entropy as entropy
+import std/rand/xoshiro256 as xoshiro256
 import std/time/system as system
 import std/traits as traits
 
 const UUID_HASH_SEED: u64 = 0x9E3779B97F4A7C15u64
+const V7_MAX_MS: u64 = 0x0000_FFFF_FFFF_FFFFu64
+const V7_COUNTER_MASK: u16 = 0x0FFFu16
 
 pub enum UuidError {
     InvalidLength,
@@ -64,6 +69,19 @@ struct Buf16 {
 @flat
 struct Buf10 {
     bytes: [u8; 10],
+}
+
+@flat
+struct Buf8 {
+    bytes: [u8; 8],
+}
+
+// Stateful RFC 9562 Section 6.2 monotonic UUIDv7 generator with a 12-bit sub-millisecond counter.
+@flat
+pub struct V7Generator {
+    last_ms: u64,
+    counter: u16,
+    initialized: bool,
 }
 
 fn hex_nibble(ch: u8) -> u8 fails UuidError {
@@ -303,6 +321,82 @@ impl Uuid {
             fail UuidError.EntropyFailed
         }
         Self.from_v7_parts(ms, raw.bytes)
+    }
+}
+
+impl V7Generator {
+    // Creates a new uninitialized RFC 9562 Section 6.2 monotonic UUIDv7 generator.
+    pub fn new() -> Self {
+        Self.{
+            last_ms: 0u64,
+            counter: 0u16,
+            initialized: false,
+        }
+    }
+
+    // Returns the last millisecond timestamp emitted by gen.
+    pub fn last_ms(in gen: Self) -> u64 {
+        gen.last_ms
+    }
+
+    // Returns the current 12-bit sub-millisecond counter value of gen.
+    pub fn counter(in gen: Self) -> u16 {
+        gen.counter
+    }
+
+    // Generates the next strictly monotonic RFC 9562 version 7 UUID using now_ms and 62 random bits from rand_b.
+    pub fn generate_with_rand(inout gen: Self, now_ms: u64, rand_b: u64) -> Uuid {
+        let ts = if now_ms > V7_MAX_MS { V7_MAX_MS } else { now_ms }
+        if (!gen.initialized) or (ts > gen.last_ms) {
+            gen.last_ms = ts
+            gen.counter = 0u16
+            gen.initialized = true
+        } else if gen.counter < V7_COUNTER_MASK {
+            gen.counter = gen.counter + 1u16
+        } else {
+            assert(gen.last_ms < V7_MAX_MS)
+            gen.counter = 0u16
+            gen.last_ms = gen.last_ms + 1u64
+        }
+        let ms = gen.last_ms
+        let ctr = gen.counter
+        var u = Uuid.{ ..zeroed }
+        u.bytes[0usize] = u8.trunc((ms >> 40u64) & 0xFFu64)
+        u.bytes[1usize] = u8.trunc((ms >> 32u64) & 0xFFu64)
+        u.bytes[2usize] = u8.trunc((ms >> 24u64) & 0xFFu64)
+        u.bytes[3usize] = u8.trunc((ms >> 16u64) & 0xFFu64)
+        u.bytes[4usize] = u8.trunc((ms >> 8u64) & 0xFFu64)
+        u.bytes[5usize] = u8.trunc(ms & 0xFFu64)
+        u.bytes[6usize] = 0x70u8 | u8.trunc((ctr >> 8u16) & 0x0Fu16)
+        u.bytes[7usize] = u8.trunc(ctr & 0xFFu16)
+        u.bytes[8usize] = 0x80u8 | u8.trunc((rand_b >> 56u64) & 0x3Fu64)
+        u.bytes[9usize] = u8.trunc((rand_b >> 48u64) & 0xFFu64)
+        u.bytes[10usize] = u8.trunc((rand_b >> 40u64) & 0xFFu64)
+        u.bytes[11usize] = u8.trunc((rand_b >> 32u64) & 0xFFu64)
+        u.bytes[12usize] = u8.trunc((rand_b >> 24u64) & 0xFFu64)
+        u.bytes[13usize] = u8.trunc((rand_b >> 16u64) & 0xFFu64)
+        u.bytes[14usize] = u8.trunc((rand_b >> 8u64) & 0xFFu64)
+        u.bytes[15usize] = u8.trunc(rand_b & 0xFFu64)
+        u
+    }
+
+    // Generates the next strictly monotonic RFC 9562 version 7 UUID using now_ms and random bits from rng.
+    pub fn generate[R: dist.RngCore](inout gen: Self, now_ms: u64, inout rng: R) -> Uuid {
+        let rand_b = R.next_u64(inout rng)
+        Self.generate_with_rand(inout gen, now_ms, rand_b)
+    }
+
+    // Generates the next strictly monotonic RFC 9562 version 7 UUID using SystemTime.now() and OS entropy.
+    pub fn generate_now(inout gen: Self) -> Uuid fails UuidError {
+        let ms_i = system.SystemTime.unix_millis(system.SystemTime.now())
+        let ms = if ms_i > 0i64 { u64.trunc(ms_i) } else { 0u64 }
+        var raw = Buf8.{ ..zeroed }
+        var s = Slice.as_mut(inout raw.bytes)
+        if !entropy.fill(inout s) {
+            fail UuidError.EntropyFailed
+        }
+        let rand_b = bin.read_u64_be(Slice.as_view(raw.bytes), 0usize)
+        Self.generate_with_rand(inout gen, ms, rand_b)
     }
 }
 
@@ -580,4 +674,68 @@ test "uuid formatting helpers have zero leaks" {
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
         assert(false)
     })
+}
+
+test "uuid v7 generator enforces rfc 9562 section 6.2 monotonicity and 12-bit rollover" {
+    var gen = V7Generator.new()
+    var rng = xoshiro256.Xoshiro256.from_seed(0xC0FFEE1234u64)
+    let base_ms: u64 = 1735459200000u64
+
+    // Generate 4100 UUIDs in the same millisecond to verify strict order and 12-bit counter rollover at 4096.
+    var prev = V7Generator.generate(inout gen, base_ms, inout rng)
+    assert((Uuid.version(prev) == 7u8) and (Uuid.variant(prev) == 2u8))
+    assert((V7Generator.last_ms(in gen) == base_ms) and (V7Generator.counter(in gen) == 0u16))
+    for step in 1usize..4100usize {
+        let cur = V7Generator.generate(inout gen, base_ms, inout rng)
+        assert((Uuid.version(cur) == 7u8) and (Uuid.variant(cur) == 2u8))
+        assert(Uuid.cmp(in prev, in cur) < 0)
+        if step == 4095usize {
+            assert((V7Generator.last_ms(in gen) == base_ms) and (V7Generator.counter(in gen) == 4095u16))
+        }
+        if step == 4096usize {
+            assert((V7Generator.last_ms(in gen) == (base_ms + 1u64)) and (V7Generator.counter(in gen) == 0u16))
+            match Uuid.timestamp_ms(cur) {
+                .Some(ts) => assert(ts == (base_ms + 1u64)),
+                .None => assert(false),
+            }
+        }
+        prev = cur
+    }
+
+    // Backward clock jump keeps strict monotonicity without retreating last_ms.
+    let back = V7Generator.generate(inout gen, base_ms - 500u64, inout rng)
+    assert(Uuid.cmp(in prev, in back) < 0)
+    assert(V7Generator.last_ms(in gen) == (base_ms + 1u64))
+    prev = back
+
+    // Forward timestamp resets counter to 0 and advances timestamp_ms.
+    let fwd = V7Generator.generate(inout gen, base_ms + 50u64, inout rng)
+    assert(Uuid.cmp(in prev, in fwd) < 0)
+    assert((V7Generator.last_ms(in gen) == (base_ms + 50u64)) and (V7Generator.counter(in gen) == 0u16))
+
+    // Timestamps above 48 bits clamp to V7_MAX_MS instead of wrapping to epoch zero.
+    var clamp_gen = V7Generator.new()
+    let over_ms = 1u64 << 48u64
+    let clamped_a = V7Generator.generate(inout clamp_gen, over_ms, inout rng)
+    let clamped_b = V7Generator.generate(inout clamp_gen, over_ms + 99u64, inout rng)
+    assert(V7Generator.last_ms(in clamp_gen) == V7_MAX_MS)
+    assert(V7Generator.counter(in clamp_gen) == 1u16)
+    match Uuid.timestamp_ms(clamped_a) {
+        .Some(ts) => assert(ts == V7_MAX_MS),
+        .None => assert(false),
+    }
+    assert(Uuid.cmp(in clamped_a, in clamped_b) < 0)
+
+    // Live OS clock generator produces strictly increasing UUIDv7 values.
+    var live_gen = V7Generator.new()
+    let l1 = V7Generator.generate_now(inout live_gen) catch |_| {
+        assert(false)
+        Uuid.nil()
+    }
+    let l2 = V7Generator.generate_now(inout live_gen) catch |_| {
+        assert(false)
+        Uuid.nil()
+    }
+    assert((Uuid.version(l1) == 7u8) and (Uuid.variant(l1) == 2u8))
+    assert(Uuid.cmp(in l1, in l2) < 0)
 }

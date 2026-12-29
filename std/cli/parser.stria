@@ -26,6 +26,15 @@ pub struct FlagSpec {
     env_var: String,
     possible_values: Vec[String],
     aliases: Vec[String],
+    negatable: bool,
+    value_delimiter: u8,
+}
+
+// Describes a group of mutually exclusive flags or options.
+pub struct ConflictGroup {
+    members: Vec[String],
+    has_subcmd: bool,
+    subcmd_idx: usize,
 }
 
 // Describes a named positional argument specification.
@@ -48,6 +57,7 @@ pub struct SubSpec {
     long_index: smap.StrMap[usize],
     child_indices: Vec[usize],
     child_name_index: smap.StrMap[usize],
+    conflict_groups: Vec[ConflictGroup],
 }
 
 // Describes a CLI subcommand and the indices of its scoped flags or nested spec.
@@ -73,6 +83,7 @@ pub struct Spec {
     global_long_index: smap.StrMap[usize],
     subcmd_index: smap.StrMap[usize],
     nested_specs: Vec[SubSpec],
+    conflict_groups: Vec[ConflictGroup],
 }
 
 // Categorizes CLI argument parsing errors.
@@ -84,7 +95,11 @@ pub enum ErrorKind: u8 {
     InvalidValue,
     MissingPositional,
     TooManyPositionals,
+    Conflict,
 }
+
+// Alias for ErrorKind.
+pub type CliError = ErrorKind
 
 // Describes a CLI argument parsing failure.
 pub struct ParseError {
@@ -98,6 +113,7 @@ pub struct SubMatchFrame {
     name: String,
     flag_names: Vec[String],
     flag_present: Vec[bool],
+    flag_negated: Vec[bool],
     flag_counts: Vec[usize],
     flag_is_subcmd: Vec[bool],
     flag_val_idx: Vec[usize],
@@ -119,6 +135,7 @@ pub struct SubMatchFrame {
 pub struct Matches {
     flag_names: Vec[String],
     flag_present: Vec[bool],
+    flag_negated: Vec[bool],
     flag_counts: Vec[usize],
     flag_is_subcmd: Vec[bool],
     flag_val_idx: Vec[usize],
@@ -179,7 +196,25 @@ fn clone_flag_spec(in f: FlagSpec) -> FlagSpec needs Alloc {
         env_var: String.from_str(String.as_str(f.env_var)),
         possible_values: clone_str_vec(in f.possible_values),
         aliases: clone_str_vec(in f.aliases),
+        negatable: f.negatable,
+        value_delimiter: f.value_delimiter,
     }
+}
+
+fn clone_conflict_groups(in src: Vec[ConflictGroup]) -> Vec[ConflictGroup] needs Alloc {
+    let n = Vec.len(src)
+    var out = Vec.[ConflictGroup].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(
+            inout out,
+            ConflictGroup.{
+                members: clone_str_vec(in src[i].members),
+                has_subcmd: src[i].has_subcmd,
+                subcmd_idx: src[i].subcmd_idx,
+            },
+        )
+    }
+    move out
 }
 
 fn make_flag_spec(
@@ -211,6 +246,8 @@ fn make_flag_spec(
         env_var: String.new(),
         possible_values: Vec.[String].new(),
         aliases: Vec.[String].new(),
+        negatable: false,
+        value_delimiter: 0u8,
     }
 }
 
@@ -240,6 +277,118 @@ fn find_flag_by_long(in s: Spec, name: Str, has_subcmd: bool, subcmd_idx: usize)
         }
     }
     smap.StrMap.get(in s.global_long_index, name)
+}
+
+fn strip_no_prefix(name: Str) -> Option[Str] {
+    let n = Slice.len(name)
+    if (n > 3usize) and (name[0usize] == 'n') and (name[1usize] == 'o') and (name[2usize] == '-') {
+        return Option.[Str].Some(Slice.sub(name, 3usize, n))
+    }
+    Option.[Str].None
+}
+
+@flat
+struct LongLookup {
+    found: bool,
+    in_sub: bool,
+    negated: bool,
+    idx: usize,
+}
+
+@flat
+struct ConflictHit {
+    found: bool,
+    active: bool,
+    scope_id: usize,
+    flag_idx: usize,
+}
+
+// Resolves long flag name using unified precedence across active flat subcommand and global scopes.
+fn resolve_spec_long(in s: Spec, name: Str, has_subcmd: bool, subcmd_idx: usize) -> LongLookup {
+    var sub_shadows_base = false
+    if has_subcmd {
+        match smap.StrMap.get(in s.subcmds[subcmd_idx].long_index, name) {
+            .Some(idx) => {
+                return LongLookup.{ found: true, in_sub: true, negated: false, idx: idx }
+            },
+            .None => {},
+        }
+        match strip_no_prefix(name) {
+            .Some(base) => match smap.StrMap.get(in s.subcmds[subcmd_idx].long_index, base) {
+                .Some(idx) => {
+                    if (!s.flags[idx].takes_value) and s.flags[idx].negatable {
+                        return LongLookup.{ found: true, in_sub: true, negated: true, idx: idx }
+                    }
+                    sub_shadows_base = true
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    match smap.StrMap.get(in s.global_long_index, name) {
+        .Some(gidx) => {
+            return LongLookup.{ found: true, in_sub: false, negated: false, idx: gidx }
+        },
+        .None => {},
+    }
+    if !sub_shadows_base {
+        match strip_no_prefix(name) {
+            .Some(base) => match smap.StrMap.get(in s.global_long_index, base) {
+                .Some(gidx) => {
+                    if (!s.flags[gidx].takes_value) and s.flags[gidx].negatable {
+                        return LongLookup.{ found: true, in_sub: false, negated: true, idx: gidx }
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    LongLookup.{ found: false, in_sub: false, negated: false, idx: 0usize }
+}
+
+// Resolves long flag name using unified precedence across active nested SubSpec and global scopes.
+fn resolve_nested_long(in s: Spec, node_idx: usize, name: Str) -> LongLookup {
+    var sub_shadows_base = false
+    match smap.StrMap.get(in s.nested_specs[node_idx].long_index, name) {
+        .Some(idx) => {
+            return LongLookup.{ found: true, in_sub: true, negated: false, idx: idx }
+        },
+        .None => {},
+    }
+    match strip_no_prefix(name) {
+        .Some(base) => match smap.StrMap.get(in s.nested_specs[node_idx].long_index, base) {
+            .Some(idx) => {
+                if (!s.nested_specs[node_idx].flags[idx].takes_value) and s.nested_specs[node_idx].flags[idx].negatable {
+                    return LongLookup.{ found: true, in_sub: true, negated: true, idx: idx }
+                }
+                sub_shadows_base = true
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match smap.StrMap.get(in s.global_long_index, name) {
+        .Some(gidx) => {
+            return LongLookup.{ found: true, in_sub: false, negated: false, idx: gidx }
+        },
+        .None => {},
+    }
+    if !sub_shadows_base {
+        match strip_no_prefix(name) {
+            .Some(base) => match smap.StrMap.get(in s.global_long_index, base) {
+                .Some(gidx) => {
+                    if (!s.flags[gidx].takes_value) and s.flags[gidx].negatable {
+                        return LongLookup.{ found: true, in_sub: false, negated: true, idx: gidx }
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    LongLookup.{ found: false, in_sub: false, negated: false, idx: 0usize }
 }
 
 fn find_flag_by_short(in s: Spec, ch: u8, has_subcmd: bool, subcmd_idx: usize) -> Option[usize] {
@@ -352,13 +501,21 @@ fn format_flag_left(in f: FlagSpec) -> String needs Alloc {
     if has_short and has_long {
         String.push_str(inout out, "  -")
         push_byte(inout out, f.short_ch)
-        String.push_str(inout out, ", --")
+        if f.negatable {
+            String.push_str(inout out, ", --[no-]")
+        } else {
+            String.push_str(inout out, ", --")
+        }
         String.push_str(inout out, String.as_str(f.long_name))
     } else if has_short {
         String.push_str(inout out, "  -")
         push_byte(inout out, f.short_ch)
     } else {
-        String.push_str(inout out, "      --")
+        if f.negatable {
+            String.push_str(inout out, "      --[no-]")
+        } else {
+            String.push_str(inout out, "      --")
+        }
         String.push_str(inout out, String.as_str(f.long_name))
     }
     if f.takes_value {
@@ -464,6 +621,46 @@ fn set_flag_value(inout m: Matches, idx: usize, val: Str, record_multi: bool) ne
     }
 }
 
+fn set_flag_value_delimited(inout m: Matches, idx: usize, val: Str) needs Alloc {
+    Vec.push(inout m.values, String.from_str(val))
+    let vidx = Vec.len(m.values)
+    m.flag_val_idx[idx] = vidx
+    Vec.push(inout m.multi_flag_idx, idx)
+    Vec.push(inout m.multi_val_idx, vidx)
+}
+
+fn record_flag_values(
+    in f: FlagSpec,
+    inout m: Matches,
+    idx: usize,
+    raw_val: Str,
+    record_cli: bool,
+) needs Alloc fails ParseError {
+    if f.value_delimiter == 0u8 {
+        validate_possible_value(in f, raw_val)?
+        set_flag_value(inout m, idx, raw_val, record_cli)
+        return
+    }
+    let delim = f.value_delimiter
+    let n = Slice.len(raw_val)
+    var start: usize = 0usize
+    for pos in 0usize..n {
+        if raw_val[pos] == delim {
+            let part = Slice.sub(raw_val, start, pos)
+            validate_possible_value(in f, part)?
+            set_flag_value_delimited(inout m, idx, part)
+            start = pos + 1usize
+        }
+    }
+    let tail = Slice.sub(raw_val, start, n)
+    validate_possible_value(in f, tail)?
+    set_flag_value_delimited(inout m, idx, tail)
+    if record_cli {
+        m.flag_present[idx] = true
+        m.flag_counts[idx] = m.flag_counts[idx] + 1usize
+    }
+}
+
 fn set_frame_flag_value(inout fr: SubMatchFrame, idx: usize, val: Str, record_multi: bool) needs Alloc {
     Vec.push(inout fr.values, String.from_str(val))
     let vidx = Vec.len(fr.values)
@@ -473,6 +670,170 @@ fn set_frame_flag_value(inout fr: SubMatchFrame, idx: usize, val: Str, record_mu
         fr.flag_counts[idx] = fr.flag_counts[idx] + 1usize
         Vec.push(inout fr.multi_flag_idx, idx)
         Vec.push(inout fr.multi_val_idx, vidx)
+    }
+}
+
+fn set_frame_flag_value_delimited(inout fr: SubMatchFrame, idx: usize, val: Str) needs Alloc {
+    Vec.push(inout fr.values, String.from_str(val))
+    let vidx = Vec.len(fr.values)
+    fr.flag_val_idx[idx] = vidx
+    Vec.push(inout fr.multi_flag_idx, idx)
+    Vec.push(inout fr.multi_val_idx, vidx)
+}
+
+fn record_frame_flag_values(
+    in f: FlagSpec,
+    inout fr: SubMatchFrame,
+    idx: usize,
+    raw_val: Str,
+    record_cli: bool,
+) needs Alloc fails ParseError {
+    if f.value_delimiter == 0u8 {
+        validate_possible_value(in f, raw_val)?
+        set_frame_flag_value(inout fr, idx, raw_val, record_cli)
+        return
+    }
+    let delim = f.value_delimiter
+    let n = Slice.len(raw_val)
+    var start: usize = 0usize
+    for pos in 0usize..n {
+        if raw_val[pos] == delim {
+            let part = Slice.sub(raw_val, start, pos)
+            validate_possible_value(in f, part)?
+            set_frame_flag_value_delimited(inout fr, idx, part)
+            start = pos + 1usize
+        }
+    }
+    let tail = Slice.sub(raw_val, start, n)
+    validate_possible_value(in f, tail)?
+    set_frame_flag_value_delimited(inout fr, idx, tail)
+    if record_cli {
+        fr.flag_present[idx] = true
+        fr.flag_counts[idx] = fr.flag_counts[idx] + 1usize
+    }
+}
+
+fn validate_spec_conflicts(
+    in s: Spec,
+    in m: Matches,
+    matched_nested: bool,
+    matched_subcmd_idx: usize,
+) needs Alloc fails ParseError {
+    let gn = Vec.len(s.conflict_groups)
+    for gi in 0usize..gn {
+        let active = (!s.conflict_groups[gi].has_subcmd) or
+            (m.has_subcmd and (!matched_nested) and (s.conflict_groups[gi].subcmd_idx == matched_subcmd_idx))
+        if !active {
+            continue
+        }
+        var has_first = false
+        var first_idx: usize = 0usize
+        let mn = Vec.len(s.conflict_groups[gi].members)
+        for mi in 0usize..mn {
+            let mname = String.as_str(s.conflict_groups[gi].members[mi])
+            match find_flag_by_long(in s, mname, s.conflict_groups[gi].has_subcmd, s.conflict_groups[gi].subcmd_idx) {
+                .Some(fidx) => {
+                    if m.flag_present[fidx] {
+                        if !has_first {
+                            has_first = true
+                            first_idx = fidx
+                        } else if fidx != first_idx {
+                            let d1 = flag_display_name(in s.flags[first_idx])
+                            let d2 = flag_display_name(in s.flags[fidx])
+                            let msg = String.fmt(
+                                "option '{}' cannot be used with '{}'",
+                                String.as_str(d2),
+                                String.as_str(d1),
+                            )
+                            fail make_error(ErrorKind.Conflict, String.as_str(d2), String.as_str(msg))
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+}
+
+fn resolve_nested_conflict_member(
+    in s: Spec,
+    in m: Matches,
+    in node_indices: Vec[usize],
+    base_chain_len: usize,
+    cur_lvl: usize,
+    mname: Str,
+) -> ConflictHit {
+    for step in 0usize..(cur_lvl + 1usize) {
+        let anc = cur_lvl - step
+        let anc_nidx = node_indices[anc]
+        let anc_fidx = base_chain_len + anc
+        match smap.StrMap.get(in s.nested_specs[anc_nidx].long_index, mname) {
+            .Some(idx) => {
+                return ConflictHit.{
+                    found: true,
+                    active: m.nested_chain[anc_fidx].flag_present[idx],
+                    scope_id: anc + 1usize,
+                    flag_idx: idx,
+                }
+            },
+            .None => {},
+        }
+    }
+    match smap.StrMap.get(in s.global_long_index, mname) {
+        .Some(gidx) => {
+            return ConflictHit.{
+                found: true,
+                active: m.flag_present[gidx],
+                scope_id: 0usize,
+                flag_idx: gidx,
+            }
+        },
+        .None => {},
+    }
+    ConflictHit.{ found: false, active: false, scope_id: 0usize, flag_idx: 0usize }
+}
+
+fn conflict_hit_display(in s: Spec, in node_indices: Vec[usize], scope_id: usize, flag_idx: usize) -> String needs Alloc {
+    if scope_id == 0usize {
+        return flag_display_name(in s.flags[flag_idx])
+    }
+    flag_display_name(in s.nested_specs[node_indices[scope_id - 1usize]].flags[flag_idx])
+}
+
+fn validate_subspec_conflicts(
+    in s: Spec,
+    in m: Matches,
+    in node_indices: Vec[usize],
+    base_chain_len: usize,
+    cur_lvl: usize,
+) needs Alloc fails ParseError {
+    let nidx = node_indices[cur_lvl]
+    let gn = Vec.len(s.nested_specs[nidx].conflict_groups)
+    for gi in 0usize..gn {
+        var has_first = false
+        var first_scope: usize = 0usize
+        var first_idx: usize = 0usize
+        let mn = Vec.len(s.nested_specs[nidx].conflict_groups[gi].members)
+        for mi in 0usize..mn {
+            let mname = String.as_str(s.nested_specs[nidx].conflict_groups[gi].members[mi])
+            let hit = resolve_nested_conflict_member(in s, in m, in node_indices, base_chain_len, cur_lvl, mname)
+            if hit.found and hit.active {
+                if !has_first {
+                    has_first = true
+                    first_scope = hit.scope_id
+                    first_idx = hit.flag_idx
+                } else if (hit.scope_id != first_scope) or (hit.flag_idx != first_idx) {
+                    let d1 = conflict_hit_display(in s, in node_indices, first_scope, first_idx)
+                    let d2 = conflict_hit_display(in s, in node_indices, hit.scope_id, hit.flag_idx)
+                    let msg = String.fmt(
+                        "option '{}' cannot be used with '{}'",
+                        String.as_str(d2),
+                        String.as_str(d1),
+                    )
+                    fail make_error(ErrorKind.Conflict, String.as_str(d2), String.as_str(msg))
+                }
+            }
+        }
     }
 }
 
@@ -548,6 +909,7 @@ fn clone_sub_spec_shifted(in src: SubSpec, offset: usize) -> SubSpec needs Alloc
         long_index: move long_idx,
         child_indices: move c_indices,
         child_name_index: move cmap,
+        conflict_groups: clone_conflict_groups(in src.conflict_groups),
     }
 }
 
@@ -570,6 +932,20 @@ fn import_spec_into_arena(inout arena: Vec[SubSpec], in child: Spec) -> usize ne
         }
     }
 
+    var root_conflicts = Vec.[ConflictGroup].new()
+    for gi in 0usize..Vec.len(child.conflict_groups) {
+        if !child.conflict_groups[gi].has_subcmd {
+            Vec.push(
+                inout root_conflicts,
+                ConflictGroup.{
+                    members: clone_str_vec(in child.conflict_groups[gi].members),
+                    has_subcmd: false,
+                    subcmd_idx: 0usize,
+                },
+            )
+        }
+    }
+
     var root_node = SubSpec.{
         name: String.from_str(String.as_str(child.name)),
         about: String.from_str(String.as_str(child.about)),
@@ -581,6 +957,7 @@ fn import_spec_into_arena(inout arena: Vec[SubSpec], in child: Spec) -> usize ne
         long_index: move root_long_idx,
         child_indices: Vec.[usize].new(),
         child_name_index: smap.StrMap.[usize].new(),
+        conflict_groups: move root_conflicts,
     }
     Vec.push(inout arena, move root_node)
 
@@ -624,6 +1001,19 @@ fn import_spec_into_arena(inout arena: Vec[SubSpec], in child: Spec) -> usize ne
                 }
                 Vec.push(inout leaf_flags, move fcopy)
             }
+            var leaf_conflicts = Vec.[ConflictGroup].new()
+            for gi in 0usize..Vec.len(child.conflict_groups) {
+                if child.conflict_groups[gi].has_subcmd and (child.conflict_groups[gi].subcmd_idx == i) {
+                    Vec.push(
+                        inout leaf_conflicts,
+                        ConflictGroup.{
+                            members: clone_str_vec(in child.conflict_groups[gi].members),
+                            has_subcmd: false,
+                            subcmd_idx: 0usize,
+                        },
+                    )
+                }
+            }
             let leaf = SubSpec.{
                 name: String.from_str(String.as_str(child.subcmds[i].name)),
                 about: String.from_str(String.as_str(child.subcmds[i].about)),
@@ -635,6 +1025,7 @@ fn import_spec_into_arena(inout arena: Vec[SubSpec], in child: Spec) -> usize ne
                 long_index: move leaf_long_idx,
                 child_indices: Vec.[usize].new(),
                 child_name_index: smap.StrMap.[usize].new(),
+                conflict_groups: move leaf_conflicts,
             }
             Vec.push(inout arena, move leaf)
             Vec.push(inout arena[root_idx].child_indices, leaf_idx)
@@ -675,6 +1066,7 @@ fn parse_nested_chain(
             name: String.from_str(String.as_str(s.nested_specs[node_idx].name)),
             flag_names: Vec.[String].with_capacity(flag_count),
             flag_present: Vec.[bool].with_capacity(flag_count),
+            flag_negated: Vec.[bool].with_capacity(flag_count),
             flag_counts: Vec.[usize].with_capacity(flag_count),
             flag_is_subcmd: Vec.[bool].with_capacity(flag_count),
             flag_val_idx: Vec.[usize].with_capacity(flag_count),
@@ -695,6 +1087,7 @@ fn parse_nested_chain(
         for k in 0usize..flag_count {
             Vec.push(inout fr.flag_names, canonical_flag_key(in s.nested_specs[node_idx].flags[k]))
             Vec.push(inout fr.flag_present, false)
+            Vec.push(inout fr.flag_negated, false)
             Vec.push(inout fr.flag_counts, 0usize)
             Vec.push(inout fr.flag_is_subcmd, false)
             Vec.push(inout fr.flag_val_idx, 0usize)
@@ -738,81 +1131,83 @@ fn parse_nested_chain(
                     .Some(eq_pos) => {
                         let name = Slice.sub(body, 0usize, eq_pos)
                         let val = Slice.sub(body, eq_pos + 1usize, Slice.len(body))
-                        match smap.StrMap.get(in s.nested_specs[node_idx].long_index, name) {
-                            .Some(idx) => {
-                                if !s.nested_specs[node_idx].flags[idx].takes_value {
+                        let hit = resolve_nested_long(in s, node_idx, name)
+                        if hit.found {
+                            if hit.negated {
+                                let msg = String.fmt("flag '--{}' does not accept a value", name)
+                                fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
+                            }
+                            if hit.in_sub {
+                                if !s.nested_specs[node_idx].flags[hit.idx].takes_value {
                                     let msg = String.fmt("flag '--{}' does not accept a value", name)
                                     fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
                                 }
-                                validate_possible_value(in s.nested_specs[node_idx].flags[idx], val)?
-                                set_frame_flag_value(inout fr, idx, val, true)
-                            },
-                            .None => {
-                                match smap.StrMap.get(in s.global_long_index, name) {
-                                    .Some(gidx) => {
-                                        if !s.flags[gidx].takes_value {
-                                            let msg = String.fmt("flag '--{}' does not accept a value", name)
-                                            fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
-                                        }
-                                        validate_possible_value(in s.flags[gidx], val)?
-                                        set_flag_value(inout m, gidx, val, true)
-                                    },
-                                    .None => {
-                                        if (name == "help") or (has_version and (name == "version")) {
-                                            let msg = String.fmt("flag '--{}' does not accept a value", name)
-                                            fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
-                                        }
-                                        let msg = String.fmt("unknown flag '--{}'", name)
-                                        fail make_error(ErrorKind.UnknownFlag, arg, String.as_str(msg))
-                                    },
+                                record_frame_flag_values(in s.nested_specs[node_idx].flags[hit.idx], inout fr, hit.idx, val, true)?
+                            } else {
+                                if !s.flags[hit.idx].takes_value {
+                                    let msg = String.fmt("flag '--{}' does not accept a value", name)
+                                    fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
                                 }
-                            },
+                                record_flag_values(in s.flags[hit.idx], inout m, hit.idx, val, true)?
+                            }
+                        } else {
+                            if (name == "help") or (has_version and (name == "version")) {
+                                let msg = String.fmt("flag '--{}' does not accept a value", name)
+                                fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
+                            }
+                            let msg = String.fmt("unknown flag '--{}'", name)
+                            fail make_error(ErrorKind.UnknownFlag, arg, String.as_str(msg))
                         }
                     },
                     .None => {
-                        match smap.StrMap.get(in s.nested_specs[node_idx].long_index, body) {
-                            .Some(idx) => {
-                                if s.nested_specs[node_idx].flags[idx].takes_value {
+                        let hit = resolve_nested_long(in s, node_idx, body)
+                        if hit.found {
+                            if hit.negated {
+                                if hit.in_sub {
+                                    fr.flag_present[hit.idx] = false
+                                    fr.flag_negated[hit.idx] = true
+                                    fr.flag_counts[hit.idx] = fr.flag_counts[hit.idx] + 1usize
+                                } else {
+                                    m.flag_present[hit.idx] = false
+                                    m.flag_negated[hit.idx] = true
+                                    m.flag_counts[hit.idx] = m.flag_counts[hit.idx] + 1usize
+                                }
+                            } else if hit.in_sub {
+                                if s.nested_specs[node_idx].flags[hit.idx].takes_value {
                                     if (i + 1usize) >= argc {
                                         let msg = String.fmt("option '--{}' requires a value", body)
                                         fail make_error(ErrorKind.MissingValue, arg, String.as_str(msg))
                                     }
                                     i = i + 1usize
-                                    validate_possible_value(in s.nested_specs[node_idx].flags[idx], args[i])?
-                                    set_frame_flag_value(inout fr, idx, args[i], true)
+                                    record_frame_flag_values(in s.nested_specs[node_idx].flags[hit.idx], inout fr, hit.idx, args[i], true)?
                                 } else {
-                                    fr.flag_present[idx] = true
-                                    fr.flag_counts[idx] = fr.flag_counts[idx] + 1usize
+                                    fr.flag_present[hit.idx] = true
+                                    fr.flag_negated[hit.idx] = false
+                                    fr.flag_counts[hit.idx] = fr.flag_counts[hit.idx] + 1usize
                                 }
-                            },
-                            .None => {
-                                match smap.StrMap.get(in s.global_long_index, body) {
-                                    .Some(gidx) => {
-                                        if s.flags[gidx].takes_value {
-                                            if (i + 1usize) >= argc {
-                                                let msg = String.fmt("option '--{}' requires a value", body)
-                                                fail make_error(ErrorKind.MissingValue, arg, String.as_str(msg))
-                                            }
-                                            i = i + 1usize
-                                            validate_possible_value(in s.flags[gidx], args[i])?
-                                            set_flag_value(inout m, gidx, args[i], true)
-                                        } else {
-                                            m.flag_present[gidx] = true
-                                            m.flag_counts[gidx] = m.flag_counts[gidx] + 1usize
-                                        }
-                                    },
-                                    .None => {
-                                        if body == "help" {
-                                            fr.help_requested = true
-                                        } else if has_version and (body == "version") {
-                                            fr.version_requested = true
-                                        } else {
-                                            let msg = String.fmt("unknown flag '--{}'", body)
-                                            fail make_error(ErrorKind.UnknownFlag, arg, String.as_str(msg))
-                                        }
-                                    },
+                            } else {
+                                if s.flags[hit.idx].takes_value {
+                                    if (i + 1usize) >= argc {
+                                        let msg = String.fmt("option '--{}' requires a value", body)
+                                        fail make_error(ErrorKind.MissingValue, arg, String.as_str(msg))
+                                    }
+                                    i = i + 1usize
+                                    record_flag_values(in s.flags[hit.idx], inout m, hit.idx, args[i], true)?
+                                } else {
+                                    m.flag_present[hit.idx] = true
+                                    m.flag_negated[hit.idx] = false
+                                    m.flag_counts[hit.idx] = m.flag_counts[hit.idx] + 1usize
                                 }
-                            },
+                            }
+                        } else {
+                            if body == "help" {
+                                fr.help_requested = true
+                            } else if has_version and (body == "version") {
+                                fr.version_requested = true
+                            } else {
+                                let msg = String.fmt("unknown flag '--{}'", body)
+                                fail make_error(ErrorKind.UnknownFlag, arg, String.as_str(msg))
+                            }
                         }
                     },
                 }
@@ -833,8 +1228,7 @@ fn parse_nested_chain(
                                 let msg = String.fmt("flag '{}' does not accept a value", String.as_str(flag_str))
                                 fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
                             }
-                            validate_possible_value(in s.nested_specs[node_idx].flags[idx], val)?
-                            set_frame_flag_value(inout fr, idx, val, true)
+                            record_frame_flag_values(in s.nested_specs[node_idx].flags[idx], inout fr, idx, val, true)?
                         },
                         .None => {
                             match find_flag_by_short(in s, ch, false, 0usize) {
@@ -846,8 +1240,7 @@ fn parse_nested_chain(
                                         let msg = String.fmt("flag '{}' does not accept a value", String.as_str(flag_str))
                                         fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
                                     }
-                                    validate_possible_value(in s.flags[gidx], val)?
-                                    set_flag_value(inout m, gidx, val, true)
+                                    record_flag_values(in s.flags[gidx], inout m, gidx, val, true)?
                                 },
                                 .None => {
                                     var flag_str = String.with_capacity(2usize)
@@ -878,8 +1271,7 @@ fn parse_nested_chain(
                             if s.nested_specs[node_idx].flags[idx].takes_value {
                                 if (j + 1usize) < alen {
                                     let rest = Slice.sub(arg, j + 1usize, alen)
-                                    validate_possible_value(in s.nested_specs[node_idx].flags[idx], rest)?
-                                    set_frame_flag_value(inout fr, idx, rest, true)
+                                    record_frame_flag_values(in s.nested_specs[node_idx].flags[idx], inout fr, idx, rest, true)?
                                     break
                                 }
                                 if (i + 1usize) >= argc {
@@ -890,11 +1282,11 @@ fn parse_nested_chain(
                                     fail make_error(ErrorKind.MissingValue, String.as_str(flag_str), String.as_str(msg))
                                 }
                                 i = i + 1usize
-                                validate_possible_value(in s.nested_specs[node_idx].flags[idx], args[i])?
-                                set_frame_flag_value(inout fr, idx, args[i], true)
+                                record_frame_flag_values(in s.nested_specs[node_idx].flags[idx], inout fr, idx, args[i], true)?
                                 break
                             } else {
                                 fr.flag_present[idx] = true
+                                fr.flag_negated[idx] = false
                                 fr.flag_counts[idx] = fr.flag_counts[idx] + 1usize
                             }
                         },
@@ -904,8 +1296,7 @@ fn parse_nested_chain(
                                     if s.flags[gidx].takes_value {
                                         if (j + 1usize) < alen {
                                             let rest = Slice.sub(arg, j + 1usize, alen)
-                                            validate_possible_value(in s.flags[gidx], rest)?
-                                            set_flag_value(inout m, gidx, rest, true)
+                                            record_flag_values(in s.flags[gidx], inout m, gidx, rest, true)?
                                             break
                                         }
                                         if (i + 1usize) >= argc {
@@ -916,11 +1307,11 @@ fn parse_nested_chain(
                                             fail make_error(ErrorKind.MissingValue, String.as_str(flag_str), String.as_str(msg))
                                         }
                                         i = i + 1usize
-                                        validate_possible_value(in s.flags[gidx], args[i])?
-                                        set_flag_value(inout m, gidx, args[i], true)
+                                        record_flag_values(in s.flags[gidx], inout m, gidx, args[i], true)?
                                         break
                                     } else {
                                         m.flag_present[gidx] = true
+                                        m.flag_negated[gidx] = false
                                         m.flag_counts[gidx] = m.flag_counts[gidx] + 1usize
                                     }
                                 },
@@ -969,14 +1360,18 @@ fn parse_nested_chain(
                 if String.len(s.nested_specs[node_idx].flags[k].env_var) > 0usize {
                     match env_fn(String.as_str(s.nested_specs[node_idx].flags[k].env_var)) {
                         .Some(ev) => {
-                            validate_possible_value(in s.nested_specs[node_idx].flags[k], String.as_str(ev))?
-                            set_frame_flag_value(inout fr, k, String.as_str(ev), false)
+                            record_frame_flag_values(in s.nested_specs[node_idx].flags[k], inout fr, k, String.as_str(ev), false)?
                         },
                         .None => {},
                     }
                 }
                 if (fr.flag_val_idx[k] == 0usize) and s.nested_specs[node_idx].flags[k].has_default {
-                    set_frame_flag_value(inout fr, k, String.as_str(s.nested_specs[node_idx].flags[k].default_val), false)
+                    let dval = String.as_str(s.nested_specs[node_idx].flags[k].default_val)
+                    if s.nested_specs[node_idx].flags[k].value_delimiter != 0u8 {
+                        record_frame_flag_values(in s.nested_specs[node_idx].flags[k], inout fr, k, dval, false)?
+                    } else {
+                        set_frame_flag_value(inout fr, k, dval, false)
+                    }
                 }
             }
         }
@@ -995,14 +1390,18 @@ fn parse_nested_chain(
             if String.len(s.flags[k].env_var) > 0usize {
                 match env_fn(String.as_str(s.flags[k].env_var)) {
                     .Some(ev) => {
-                        validate_possible_value(in s.flags[k], String.as_str(ev))?
-                        set_flag_value(inout m, k, String.as_str(ev), false)
+                        record_flag_values(in s.flags[k], inout m, k, String.as_str(ev), false)?
                     },
                     .None => {},
                 }
             }
             if (m.flag_val_idx[k] == 0usize) and s.flags[k].has_default {
-                set_flag_value(inout m, k, String.as_str(s.flags[k].default_val), false)
+                let dval = String.as_str(s.flags[k].default_val)
+                if s.flags[k].value_delimiter != 0u8 {
+                    record_flag_values(in s.flags[k], inout m, k, dval, false)?
+                } else {
+                    set_flag_value(inout m, k, dval, false)
+                }
             }
         }
     }
@@ -1020,6 +1419,7 @@ fn parse_nested_chain(
         for lvl in 0usize..levels {
             let nidx = node_indices[lvl]
             let fidx = base_chain_len + lvl
+            validate_subspec_conflicts(in s, in m, in node_indices, base_chain_len, lvl)?
             let fcnt = Vec.len(s.nested_specs[nidx].flags)
             for k in 0usize..fcnt {
                 if s.nested_specs[nidx].flags[k].required and (m.nested_chain[fidx].flag_val_idx[k] == 0usize) {
@@ -1239,6 +1639,7 @@ impl Spec {
             global_long_index: smap.StrMap.[usize].new(),
             subcmd_index: smap.StrMap.[usize].new(),
             nested_specs: Vec.[SubSpec].new(),
+            conflict_groups: Vec.[ConflictGroup].new(),
         }
     }
 
@@ -1260,6 +1661,93 @@ impl Spec {
         if Slice.len(long_name) > 0usize {
             let _ = smap.StrMap.insert(inout s.global_long_index, long_name, idx)
         }
+    }
+
+    // Adds a negatable global boolean flag accepting both --<name> and --no-<name>.
+    pub fn add_negatable_flag(inout s: Spec, long_name: Str, short_ch: u8, help: Str) needs Alloc {
+        if Slice.len(long_name) == 0usize {
+            return
+        }
+        if has_flag_conflict(in s, long_name, short_ch, false, 0usize) {
+            return
+        }
+        let idx = Vec.len(s.flags)
+        var f = make_flag_spec(long_name, short_ch, false, "", "", false, false, help, false, 0usize, false)
+        f.negatable = true
+        Vec.push(inout s.flags, move f)
+        let _ = smap.StrMap.insert(inout s.global_long_index, long_name, idx)
+    }
+
+    // Marks an existing global boolean flag as negatable via --no-<name>.
+    pub fn flag_negatable(inout s: Spec, long_name: Str) -> bool {
+        match smap.StrMap.get(in s.global_long_index, long_name) {
+            .Some(idx) => {
+                if s.flags[idx].takes_value or (String.len(s.flags[idx].long_name) == 0usize) {
+                    return false
+                }
+                s.flags[idx].negatable = true
+                true
+            },
+            .None => false,
+        }
+    }
+
+    // Configures a single-byte value delimiter on an existing global option (for example ',').
+    pub fn option_value_delimiter(inout s: Spec, long_name: Str, delim: u8) -> bool {
+        if delim == 0u8 {
+            return false
+        }
+        match smap.StrMap.get(in s.global_long_index, long_name) {
+            .Some(idx) => {
+                if !s.flags[idx].takes_value {
+                    return false
+                }
+                s.flags[idx].value_delimiter = delim
+                s.flags[idx].multiple = true
+                true
+            },
+            .None => false,
+        }
+    }
+
+    // Registers a mutually exclusive conflict group of two or more global flags or options.
+    pub fn add_conflict_group(inout s: Spec, names: view [Str]) -> bool needs Alloc {
+        let n = Slice.len(names)
+        var members = Vec.[String].new()
+        for i in 0usize..n {
+            let name = names[i]
+            if Slice.len(name) == 0usize {
+                continue
+            }
+            var dup = false
+            for j in 0usize..Vec.len(members) {
+                if String.as_str(members[j]) == name {
+                    dup = true
+                    break
+                }
+            }
+            if !dup {
+                Vec.push(inout members, String.from_str(name))
+            }
+        }
+        if Vec.len(members) < 2usize {
+            return false
+        }
+        Vec.push(
+            inout s.conflict_groups,
+            ConflictGroup.{
+                members: move members,
+                has_subcmd: false,
+                subcmd_idx: 0usize,
+            },
+        )
+        true
+    }
+
+    // Registers two global flags or options as mutually exclusive.
+    pub fn conflicts_with(inout s: Spec, first: Str, second: Str) -> bool needs Alloc {
+        let pair: [Str; 2] = [first, second]
+        Spec.add_conflict_group(inout s, Slice.as_view(pair))
     }
 
     // Adds a global value-taking option to the specification.
@@ -1598,6 +2086,111 @@ impl Spec {
         }
     }
 
+    // Adds a negatable boolean flag scoped to a named flat subcommand.
+    pub fn add_subcommand_negatable_flag(
+        inout s: Spec,
+        subcmd_name: Str,
+        long_name: Str,
+        short_ch: u8,
+        help: Str,
+    ) -> bool needs Alloc {
+        if Slice.len(long_name) == 0usize {
+            return false
+        }
+        match find_subcmd_index(in s, subcmd_name) {
+            .Some(sc_idx) => {
+                if s.subcmds[sc_idx].has_nested or has_flag_conflict(in s, long_name, short_ch, true, sc_idx) {
+                    return false
+                }
+                let flag_idx = Vec.len(s.flags)
+                var f = make_flag_spec(long_name, short_ch, false, "", "", false, false, help, true, sc_idx, false)
+                f.negatable = true
+                Vec.push(inout s.flags, move f)
+                Vec.push(inout s.subcmds[sc_idx].flag_indices, flag_idx)
+                let _ = smap.StrMap.insert(inout s.subcmds[sc_idx].long_index, long_name, flag_idx)
+                true
+            },
+            .None => false,
+        }
+    }
+
+    // Configures a single-byte value delimiter on an existing flat subcommand option.
+    pub fn add_subcommand_option_delimiter(
+        inout s: Spec,
+        subcmd_name: Str,
+        long_name: Str,
+        delim: u8,
+    ) -> bool {
+        if delim == 0u8 {
+            return false
+        }
+        match find_subcmd_index(in s, subcmd_name) {
+            .Some(sc_idx) => {
+                if s.subcmds[sc_idx].has_nested {
+                    return false
+                }
+                match smap.StrMap.get(in s.subcmds[sc_idx].long_index, long_name) {
+                    .Some(idx) => {
+                        if !s.flags[idx].takes_value {
+                            return false
+                        }
+                        s.flags[idx].value_delimiter = delim
+                        s.flags[idx].multiple = true
+                        true
+                    },
+                    .None => false,
+                }
+            },
+            .None => false,
+        }
+    }
+
+    // Registers a mutually exclusive conflict group scoped to a named flat subcommand.
+    pub fn add_subcommand_conflict_group(
+        inout s: Spec,
+        subcmd_name: Str,
+        names: view [Str],
+    ) -> bool needs Alloc {
+        match find_subcmd_index(in s, subcmd_name) {
+            .Some(sc_idx) => {
+                if s.subcmds[sc_idx].has_nested {
+                    return false
+                }
+                let n = Slice.len(names)
+                var members = Vec.[String].new()
+                for i in 0usize..n {
+                    let name = names[i]
+                    if Slice.len(name) == 0usize {
+                        continue
+                    }
+                    var dup = false
+                    for j in 0usize..Vec.len(members) {
+                        if String.as_str(members[j]) == name {
+                            dup = true
+                            break
+                        }
+                    }
+                    if !dup {
+                        Vec.push(inout members, String.from_str(name))
+                    }
+                }
+                if Vec.len(members) < 2usize {
+                    return false
+                }
+                Vec.push(
+                    inout s.conflict_groups,
+                    ConflictGroup.{
+                        members: move members,
+                        has_subcmd: true,
+                        subcmd_idx: sc_idx,
+                    },
+                )
+                true
+            },
+            .None => false,
+        }
+    }
+
     // Parses command-line arguments against the specification with an injected environment lookup closure.
     pub fn parse_with_env(
         in s: Spec,
@@ -1610,6 +2203,7 @@ impl Spec {
         var m = Matches.{
             flag_names: Vec.[String].with_capacity(flag_count),
             flag_present: Vec.[bool].with_capacity(flag_count),
+            flag_negated: Vec.[bool].with_capacity(flag_count),
             flag_counts: Vec.[usize].with_capacity(flag_count),
             flag_is_subcmd: Vec.[bool].with_capacity(flag_count),
             flag_val_idx: Vec.[usize].with_capacity(flag_count),
@@ -1639,6 +2233,7 @@ impl Spec {
             }
             Vec.push(inout m.flag_names, move key)
             Vec.push(inout m.flag_present, false)
+            Vec.push(inout m.flag_negated, false)
             Vec.push(inout m.flag_counts, 0usize)
             Vec.push(inout m.flag_is_subcmd, s.flags[k].has_subcmd)
             Vec.push(inout m.flag_val_idx, 0usize)
@@ -1685,51 +2280,50 @@ impl Spec {
                     .Some(eq_pos) => {
                         let name = Slice.sub(body, 0usize, eq_pos)
                         let val = Slice.sub(body, eq_pos + 1usize, Slice.len(body))
-                        match find_flag_by_long(in s, name, m.has_subcmd, matched_subcmd_idx) {
-                            .Some(idx) => {
-                                if !s.flags[idx].takes_value {
-                                    let msg = String.fmt("flag '--{}' does not accept a value", name)
-                                    fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
-                                }
-                                validate_possible_value(in s.flags[idx], val)?
-                                set_flag_value(inout m, idx, val, true)
-                            },
-                            .None => {
-                                if (name == "help") or (has_version and (name == "version")) {
-                                    let msg = String.fmt("flag '--{}' does not accept a value", name)
-                                    fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
-                                }
-                                let msg = String.fmt("unknown flag '--{}'", name)
-                                fail make_error(ErrorKind.UnknownFlag, arg, String.as_str(msg))
-                            },
+                        let hit = resolve_spec_long(in s, name, m.has_subcmd, matched_subcmd_idx)
+                        if hit.found {
+                            if hit.negated or (!s.flags[hit.idx].takes_value) {
+                                let msg = String.fmt("flag '--{}' does not accept a value", name)
+                                fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
+                            }
+                            record_flag_values(in s.flags[hit.idx], inout m, hit.idx, val, true)?
+                        } else {
+                            if (name == "help") or (has_version and (name == "version")) {
+                                let msg = String.fmt("flag '--{}' does not accept a value", name)
+                                fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
+                            }
+                            let msg = String.fmt("unknown flag '--{}'", name)
+                            fail make_error(ErrorKind.UnknownFlag, arg, String.as_str(msg))
                         }
                     },
                     .None => {
-                        match find_flag_by_long(in s, body, m.has_subcmd, matched_subcmd_idx) {
-                            .Some(idx) => {
-                                if s.flags[idx].takes_value {
-                                    if (i + 1usize) >= argc {
-                                        let msg = String.fmt("option '--{}' requires a value", body)
-                                        fail make_error(ErrorKind.MissingValue, arg, String.as_str(msg))
-                                    }
-                                    i = i + 1usize
-                                    validate_possible_value(in s.flags[idx], args[i])?
-                                    set_flag_value(inout m, idx, args[i], true)
-                                } else {
-                                    m.flag_present[idx] = true
-                                    m.flag_counts[idx] = m.flag_counts[idx] + 1usize
+                        let hit = resolve_spec_long(in s, body, m.has_subcmd, matched_subcmd_idx)
+                        if hit.found {
+                            if hit.negated {
+                                m.flag_present[hit.idx] = false
+                                m.flag_negated[hit.idx] = true
+                                m.flag_counts[hit.idx] = m.flag_counts[hit.idx] + 1usize
+                            } else if s.flags[hit.idx].takes_value {
+                                if (i + 1usize) >= argc {
+                                    let msg = String.fmt("option '--{}' requires a value", body)
+                                    fail make_error(ErrorKind.MissingValue, arg, String.as_str(msg))
                                 }
-                            },
-                            .None => {
-                                if body == "help" {
-                                    m.help_requested = true
-                                } else if has_version and (body == "version") {
-                                    m.version_requested = true
-                                } else {
-                                    let msg = String.fmt("unknown flag '--{}'", body)
-                                    fail make_error(ErrorKind.UnknownFlag, arg, String.as_str(msg))
-                                }
-                            },
+                                i = i + 1usize
+                                record_flag_values(in s.flags[hit.idx], inout m, hit.idx, args[i], true)?
+                            } else {
+                                m.flag_present[hit.idx] = true
+                                m.flag_negated[hit.idx] = false
+                                m.flag_counts[hit.idx] = m.flag_counts[hit.idx] + 1usize
+                            }
+                        } else {
+                            if body == "help" {
+                                m.help_requested = true
+                            } else if has_version and (body == "version") {
+                                m.version_requested = true
+                            } else {
+                                let msg = String.fmt("unknown flag '--{}'", body)
+                                fail make_error(ErrorKind.UnknownFlag, arg, String.as_str(msg))
+                            }
                         }
                     },
                 }
@@ -1751,8 +2345,7 @@ impl Spec {
                                 let msg = String.fmt("flag '{}' does not accept a value", String.as_str(flag_str))
                                 fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
                             }
-                            validate_possible_value(in s.flags[idx], val)?
-                            set_flag_value(inout m, idx, val, true)
+                            record_flag_values(in s.flags[idx], inout m, idx, val, true)?
                         },
                         .None => {
                             var flag_str = String.with_capacity(2usize)
@@ -1781,8 +2374,7 @@ impl Spec {
                             if s.flags[idx].takes_value {
                                 if (j + 1usize) < alen {
                                     let rest = Slice.sub(arg, j + 1usize, alen)
-                                    validate_possible_value(in s.flags[idx], rest)?
-                                    set_flag_value(inout m, idx, rest, true)
+                                    record_flag_values(in s.flags[idx], inout m, idx, rest, true)?
                                     break
                                 }
                                 if (i + 1usize) >= argc {
@@ -1793,11 +2385,11 @@ impl Spec {
                                     fail make_error(ErrorKind.MissingValue, String.as_str(flag_str), String.as_str(msg))
                                 }
                                 i = i + 1usize
-                                validate_possible_value(in s.flags[idx], args[i])?
-                                set_flag_value(inout m, idx, args[i], true)
+                                record_flag_values(in s.flags[idx], inout m, idx, args[i], true)?
                                 break
                             } else {
                                 m.flag_present[idx] = true
+                                m.flag_negated[idx] = false
                                 m.flag_counts[idx] = m.flag_counts[idx] + 1usize
                             }
                         },
@@ -1878,14 +2470,18 @@ impl Spec {
                     if String.len(s.flags[k].env_var) > 0usize {
                         match env_fn(String.as_str(s.flags[k].env_var)) {
                             .Some(ev) => {
-                                validate_possible_value(in s.flags[k], String.as_str(ev))?
-                                set_flag_value(inout m, k, String.as_str(ev), false)
+                                record_flag_values(in s.flags[k], inout m, k, String.as_str(ev), false)?
                             },
                             .None => {},
                         }
                     }
                     if (m.flag_val_idx[k] == 0usize) and s.flags[k].has_default {
-                        set_flag_value(inout m, k, String.as_str(s.flags[k].default_val), false)
+                        let dval = String.as_str(s.flags[k].default_val)
+                        if s.flags[k].value_delimiter != 0u8 {
+                            record_flag_values(in s.flags[k], inout m, k, dval, false)?
+                        } else {
+                            set_flag_value(inout m, k, dval, false)
+                        }
                     }
                 }
             }
@@ -1899,8 +2495,9 @@ impl Spec {
             }
         }
 
-        // Validate required options and positional specs unless arguments request help or version.
+        // Validate conflict groups, required options, and positional specs unless arguments request help or version.
         if (!m.help_requested) and (!m.version_requested) and (!nested_help_or_ver) {
+            validate_spec_conflicts(in s, in m, matched_nested, matched_subcmd_idx)?
             for k in 0usize..flag_count {
                 let active = (!s.flags[k].has_subcmd) or
                     (m.has_subcmd and (!matched_nested) and (s.flags[k].subcmd_idx == matched_subcmd_idx))
@@ -2202,6 +2799,10 @@ fn clone_sub_match_frame(in src: SubMatchFrame) -> SubMatchFrame needs Alloc {
     for i in 0usize..Vec.len(src.flag_present) {
         Vec.push(inout present, src.flag_present[i])
     }
+    var negated = Vec.[bool].with_capacity(Vec.len(src.flag_negated))
+    for i in 0usize..Vec.len(src.flag_negated) {
+        Vec.push(inout negated, src.flag_negated[i])
+    }
     var counts = Vec.[usize].with_capacity(Vec.len(src.flag_counts))
     for i in 0usize..Vec.len(src.flag_counts) {
         Vec.push(inout counts, src.flag_counts[i])
@@ -2234,6 +2835,7 @@ fn clone_sub_match_frame(in src: SubMatchFrame) -> SubMatchFrame needs Alloc {
         name: String.from_str(String.as_str(src.name)),
         flag_names: clone_str_vec(in src.flag_names),
         flag_present: move present,
+        flag_negated: move negated,
         flag_counts: move counts,
         flag_is_subcmd: move is_sc,
         flag_val_idx: move vidx,
@@ -2291,6 +2893,9 @@ impl Matches {
                 if m.flag_present[idx] {
                     return true
                 }
+                if m.flag_negated[idx] {
+                    return false
+                }
             },
             .None => {},
         }
@@ -2300,7 +2905,34 @@ impl Matches {
         }
     }
 
-    // Counts how many times a flag or option appears on the command line (for counting flags such as -vvv).
+    // Returns Some(true) when enabled, Some(false) when explicitly negated via --no-<flag>, or None when omitted.
+    pub fn flag_value(in m: Matches, name: Str) -> Option[bool] {
+        match smap.StrMap.get(in m.subcmd_flag_index, name) {
+            .Some(idx) => {
+                if m.flag_present[idx] {
+                    return Option.[bool].Some(true)
+                }
+                if m.flag_negated[idx] {
+                    return Option.[bool].Some(false)
+                }
+            },
+            .None => {},
+        }
+        match smap.StrMap.get(in m.global_flag_index, name) {
+            .Some(idx) => {
+                if m.flag_present[idx] {
+                    return Option.[bool].Some(true)
+                }
+                if m.flag_negated[idx] {
+                    return Option.[bool].Some(false)
+                }
+                Option.[bool].None
+            },
+            .None => Option.[bool].None,
+        }
+    }
+
+    // Counts CLI occurrences of a flag or option, including positive and negated forms for negatable flags.
     pub fn flag_count(in m: Matches, long_name: Str) -> usize {
         var total: usize = 0usize
         match smap.StrMap.get(in m.subcmd_flag_index, long_name) {
@@ -2499,6 +3131,10 @@ impl Matches {
         for i in 0usize..Vec.len(m.nested_chain[0usize].flag_present) {
             Vec.push(inout present, m.nested_chain[0usize].flag_present[i])
         }
+        var negated = Vec.[bool].with_capacity(Vec.len(m.nested_chain[0usize].flag_negated))
+        for i in 0usize..Vec.len(m.nested_chain[0usize].flag_negated) {
+            Vec.push(inout negated, m.nested_chain[0usize].flag_negated[i])
+        }
         var counts = Vec.[usize].with_capacity(Vec.len(m.nested_chain[0usize].flag_counts))
         for i in 0usize..Vec.len(m.nested_chain[0usize].flag_counts) {
             Vec.push(inout counts, m.nested_chain[0usize].flag_counts[i])
@@ -2530,6 +3166,7 @@ impl Matches {
         let sub_m = Matches.{
             flag_names: clone_str_vec(in m.nested_chain[0usize].flag_names),
             flag_present: move present,
+            flag_negated: move negated,
             flag_counts: move counts,
             flag_is_subcmd: move is_sc,
             flag_val_idx: move vidx,
@@ -2589,6 +3226,7 @@ fn empty_matches() -> Matches needs Alloc {
     Matches.{
         flag_names: Vec.[String].new(),
         flag_present: Vec.[bool].new(),
+        flag_negated: Vec.[bool].new(),
         flag_counts: Vec.[usize].new(),
         flag_is_subcmd: Vec.[bool].new(),
         flag_val_idx: Vec.[usize].new(),
@@ -3306,6 +3944,265 @@ fn verify_cli_parser_alloc_lifecycle() needs Alloc {
         .None => assert(false),
     }
     let _ = Spec.format_help(in spec)
+}
+
+test "negatable flags conflict groups and value delimiters work across root and nested specs" {
+    var spec = Spec.new("ergo", "CLI ergonomics test")
+    Spec.add_negatable_flag(inout spec, "color", 'c', "Enable color output")
+    Spec.add_flag(inout spec, "plain", 0u8, "Plain output")
+    Spec.add_flag(inout spec, "json", 0u8, "JSON output")
+    Spec.add_flag(inout spec, "yaml", 0u8, "YAML output")
+    Spec.multi_option(inout spec, "items", 'i', "ITEM", "Comma-separated items")
+    assert(Spec.option_value_delimiter(inout spec, "items", ','))
+    let allowed: [Str; 4] = ["a", "b", "c", "d"]
+    assert(Spec.option_possible_values(inout spec, "items", Slice.as_view(allowed)))
+    let fmt_group: [Str; 3] = ["plain", "json", "yaml"]
+    assert(Spec.add_conflict_group(inout spec, Slice.as_view(fmt_group)))
+    assert(Spec.conflicts_with(inout spec, "color", "plain"))
+
+    // --no-color disables color (last flag wins) and allows --plain without conflict.
+    let argv1: [Str; 5] = ["--color", "--no-color", "--plain", "--items", "a,b,c"]
+    let m1 = Spec.parse(in spec, Slice.as_view(argv1)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(!Matches.has_flag(in m1, "color"))
+    match Matches.flag_value(in m1, "color") {
+        .Some(v) => assert(!v),
+        .None => assert(false),
+    }
+    assert(Matches.has_flag(in m1, "plain"))
+    let items1 = Matches.get_option_all(in m1, "items")
+    assert(Vec.len(items1) == 3usize)
+    assert(String.as_str(items1[0usize]) == "a")
+    assert(String.as_str(items1[1usize]) == "b")
+    assert(String.as_str(items1[2usize]) == "c")
+
+    // --no-color followed by -c turns color back on and combines repeated delimited options.
+    let argv2: [Str; 4] = ["--no-color", "-c", "-i=a,b", "--items=c,d"]
+    let m2 = Spec.parse(in spec, Slice.as_view(argv2)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Matches.has_flag(in m2, "color"))
+    match Matches.flag_value(in m2, "color") {
+        .Some(v) => assert(v),
+        .None => assert(false),
+    }
+    let items2 = Matches.get_option_all(in m2, "items")
+    assert(Vec.len(items2) == 4usize)
+    assert(String.as_str(items2[3usize]) == "d")
+
+    // Conflicting options fail with CliError.Conflict.
+    let argv_conflict: [Str; 2] = ["--json", "--yaml"]
+    var saw_conflict = false
+    let _ = Spec.parse(in spec, Slice.as_view(argv_conflict)) catch |e| {
+        assert(e.kind == CliError.Conflict)
+        assert(tstr.contains(ParseError.format(in e), "--yaml"))
+        saw_conflict = true
+        empty_matches()
+    }
+    assert(saw_conflict)
+
+    // Non-negatable --no-json fails with UnknownFlag, and --no-color=1 fails with UnexpectedValue.
+    let argv_bad_neg: [Str; 1] = ["--no-json"]
+    var saw_unknown_neg = false
+    let _ = Spec.parse(in spec, Slice.as_view(argv_bad_neg)) catch |e| {
+        assert(e.kind == ErrorKind.UnknownFlag)
+        saw_unknown_neg = true
+        empty_matches()
+    }
+    assert(saw_unknown_neg)
+
+    let argv_neg_val: [Str; 1] = ["--no-color=1"]
+    var saw_neg_val = false
+    let _ = Spec.parse(in spec, Slice.as_view(argv_neg_val)) catch |e| {
+        assert(e.kind == ErrorKind.UnexpectedValue)
+        saw_neg_val = true
+        empty_matches()
+    }
+    assert(saw_neg_val)
+
+    // Invalid element inside delimited list fails with InvalidValue.
+    let argv_bad_elem: [Str; 2] = ["--items", "a,z,b"]
+    var saw_bad_elem = false
+    let _ = Spec.parse(in spec, Slice.as_view(argv_bad_elem)) catch |e| {
+        assert(e.kind == ErrorKind.InvalidValue)
+        saw_bad_elem = true
+        empty_matches()
+    }
+    assert(saw_bad_elem)
+
+    // Help renders --[no-]color cleanly.
+    let help = Spec.format_help(in spec)
+    assert(tstr.contains(String.as_str(help), "--[no-]color"))
+
+    // Delimited options increment flag_count once per CLI occurrence.
+    assert(Matches.flag_count(in m1, "items") == 1usize)
+    assert(Matches.flag_count(in m2, "items") == 2usize)
+}
+
+test "negated flag shadowing cross-scope nested conflicts and delimited counts" {
+    // Verify that a subcommand non-negatable or value-taking flag blocks global negation fallthrough.
+    var nested_shadow = Spec.new("nshadow", "Nested shadow")
+    Spec.add_flag(inout nested_shadow, "color", 0u8, "Subcommand non-negatable color")
+    Spec.multi_option(inout nested_shadow, "tags", 't', "TAG", "Delimited tags")
+    assert(Spec.option_value_delimiter(inout nested_shadow, "tags", ','))
+
+    var s1 = Spec.new("sh1", "Shadowing test 1")
+    Spec.add_negatable_flag(inout s1, "color", 'c', "Global negatable color")
+    Spec.add_subcommand(inout s1, "flat", "Flat subcommand")
+    assert(Spec.add_subcommand_flag(inout s1, "flat", "color", 0u8, "Flat non-negatable color"))
+    Spec.add_subcommand(inout s1, "flatval", "Flat value subcommand")
+    assert(Spec.add_subcommand_option(inout s1, "flatval", "color", 0u8, "MODE", "", false, "Color mode"))
+    assert(Spec.subcommand_spec(inout s1, move nested_shadow))
+
+    let a_flat: [Str; 2] = ["flat", "--no-color"]
+    var saw_flat_unknown = false
+    let _ = Spec.parse(in s1, Slice.as_view(a_flat)) catch |e| {
+        assert(e.kind == ErrorKind.UnknownFlag)
+        saw_flat_unknown = true
+        empty_matches()
+    }
+    assert(saw_flat_unknown)
+
+    let a_flat_eq: [Str; 2] = ["flat", "--no-color=1"]
+    var saw_flat_eq_unknown = false
+    let _ = Spec.parse(in s1, Slice.as_view(a_flat_eq)) catch |e| {
+        assert(e.kind == ErrorKind.UnknownFlag)
+        saw_flat_eq_unknown = true
+        empty_matches()
+    }
+    assert(saw_flat_eq_unknown)
+
+    let a_flatval: [Str; 2] = ["flatval", "--no-color"]
+    var saw_flatval_unknown = false
+    let _ = Spec.parse(in s1, Slice.as_view(a_flatval)) catch |e| {
+        assert(e.kind == ErrorKind.UnknownFlag)
+        saw_flatval_unknown = true
+        empty_matches()
+    }
+    assert(saw_flatval_unknown)
+
+    let a_nested: [Str; 2] = ["nshadow", "--no-color"]
+    var saw_nested_unknown = false
+    let _ = Spec.parse(in s1, Slice.as_view(a_nested)) catch |e| {
+        assert(e.kind == ErrorKind.UnknownFlag)
+        saw_nested_unknown = true
+        empty_matches()
+    }
+    assert(saw_nested_unknown)
+
+    let a_ntags: [Str; 3] = ["nshadow", "--tags", "x,y,z"]
+    let m_ntags = Spec.parse(in s1, Slice.as_view(a_ntags)) catch |_| {
+        assert(false)
+        return
+    }
+    match Matches.subcommand_matches(in m_ntags) {
+        .Some(sm) => {
+            assert(Matches.flag_count(in sm, "tags") == 1usize)
+            let tv = Matches.get_option_all(in sm, "tags")
+            assert(Vec.len(tv) == 3usize)
+        },
+        .None => assert(false),
+    }
+
+    // Verify that a subcommand negatable flag shadows a global explicit --no-<flag>.
+    var nested_neg = Spec.new("nneg", "Nested negatable")
+    Spec.add_negatable_flag(inout nested_neg, "color", 0u8, "Nested negatable color")
+
+    var s2 = Spec.new("sh2", "Shadowing test 2")
+    Spec.add_flag(inout s2, "no-color", 0u8, "Global explicit no-color")
+    Spec.add_subcommand(inout s2, "fneg", "Flat negatable")
+    assert(Spec.add_subcommand_negatable_flag(inout s2, "fneg", "color", 0u8, "Flat negatable color"))
+    assert(Spec.subcommand_spec(inout s2, move nested_neg))
+
+    let a_fneg: [Str; 2] = ["fneg", "--no-color"]
+    let m_fneg = Spec.parse(in s2, Slice.as_view(a_fneg)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(!Matches.has_flag(in m_fneg, "no-color"))
+    match Matches.flag_value(in m_fneg, "color") {
+        .Some(v) => assert(!v),
+        .None => assert(false),
+    }
+
+    let a_fneg_eq: [Str; 2] = ["fneg", "--no-color=1"]
+    var saw_fneg_eq = false
+    let _ = Spec.parse(in s2, Slice.as_view(a_fneg_eq)) catch |e| {
+        assert(e.kind == ErrorKind.UnexpectedValue)
+        saw_fneg_eq = true
+        empty_matches()
+    }
+    assert(saw_fneg_eq)
+
+    let a_nneg: [Str; 2] = ["nneg", "--no-color"]
+    let m_nneg = Spec.parse(in s2, Slice.as_view(a_nneg)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(!Matches.has_flag(in m_nneg, "no-color"))
+    match Matches.subcommand_matches(in m_nneg) {
+        .Some(sm) => {
+            match Matches.flag_value(in sm, "color") {
+                .Some(v) => assert(!v),
+                .None => assert(false),
+            }
+        },
+        .None => assert(false),
+    }
+
+    let a_nneg_eq: [Str; 2] = ["nneg", "--no-color=1"]
+    var saw_nneg_eq = false
+    let _ = Spec.parse(in s2, Slice.as_view(a_nneg_eq)) catch |e| {
+        assert(e.kind == ErrorKind.UnexpectedValue)
+        saw_nneg_eq = true
+        empty_matches()
+    }
+    assert(saw_nneg_eq)
+
+    // Cross-scope conflict groups in nested SubSpec compare (scope, index) pairs.
+    var leaf = Spec.new("push", "Push changes")
+    Spec.add_flag(inout leaf, "force", 'f', "Force push")
+    assert(Spec.conflicts_with(inout leaf, "quiet", "force"))
+    assert(Spec.conflicts_with(inout leaf, "dry-run", "force"))
+
+    var mid = Spec.new("repo", "Repo actions")
+    Spec.add_flag(inout mid, "dry-run", 'n', "Dry run")
+    assert(Spec.subcommand_spec(inout mid, move leaf))
+
+    var root_c = Spec.new("xscope", "Cross-scope conflict test")
+    Spec.add_flag(inout root_c, "quiet", 'q', "Quiet output")
+    assert(Spec.subcommand_spec(inout root_c, move mid))
+
+    // Root index 0 (quiet) and leaf index 0 (force) conflict across scopes.
+    let a_rc: [Str; 4] = ["-q", "repo", "push", "-f"]
+    var saw_rc = false
+    let _ = Spec.parse(in root_c, Slice.as_view(a_rc)) catch |e| {
+        assert(e.kind == CliError.Conflict)
+        saw_rc = true
+        empty_matches()
+    }
+    assert(saw_rc)
+
+    // Parent nested index 0 (dry-run) and leaf index 0 (force) conflict across scopes.
+    let a_mc: [Str; 4] = ["repo", "-n", "push", "-f"]
+    var saw_mc = false
+    let _ = Spec.parse(in root_c, Slice.as_view(a_mc)) catch |e| {
+        assert(e.kind == CliError.Conflict)
+        saw_mc = true
+        empty_matches()
+    }
+    assert(saw_mc)
+
+    // Only one member present succeeds cleanly.
+    let a_ok: [Str; 3] = ["repo", "push", "-f"]
+    let m_ok = Spec.parse(in root_c, Slice.as_view(a_ok)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(!Matches.has_flag(in m_ok, "quiet"))
 }
 
 test "cli parser passes strict TestingAllocator leak checks" {
