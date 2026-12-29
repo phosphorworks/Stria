@@ -3,6 +3,7 @@
 
 module std/bigint
 
+import std/mem as mem
 import std/traits as traits
 
 const MAX_LIMBS: usize = 1048576usize
@@ -13,6 +14,7 @@ pub enum BigIntError {
     DivisionByZero,
     NegativeShift,
     ShiftOverflow,
+    InvalidRadix,
 }
 
 // Arbitrary-precision unsigned integer stored as normalized little-endian base-2^32 limbs.
@@ -297,6 +299,318 @@ fn u_bit_len(in a: BigUint) -> usize {
         bits = bits + 1usize
     }
     ((n - 1usize) * 32usize) + bits
+}
+
+fn u_bit(in a: BigUint, idx: usize) -> bool {
+    let word = idx / 32usize
+    if word >= Vec.len(a.limbs) {
+        return false
+    }
+    ((a.limbs[word] >> u32.trunc(idx % 32usize)) & 1u32) != 0u32
+}
+
+fn u_from_be_bytes(bytes: view [u8]) -> BigUint needs Alloc {
+    let n = Slice.len(bytes)
+    var start: usize = 0usize
+    loop {
+        if (start >= n) or (bytes[start] != 0u8) {
+            break
+        }
+        start = start + 1usize
+    }
+    if start >= n {
+        return u_zero()
+    }
+    let rem = n - start
+    var out = BigUint.{ limbs: Vec.[u32].with_capacity((rem + 3usize) / 4usize) }
+    var pos = n
+    loop {
+        if pos <= start {
+            break
+        }
+        var limb: u32 = 0u32
+        var shift: u32 = 0u32
+        var k: usize = 0usize
+        loop {
+            if (k >= 4usize) or (pos <= start) {
+                break
+            }
+            pos = pos - 1usize
+            limb = limb | (u32.from(bytes[pos]) << shift)
+            shift = shift + 8u32
+            k = k + 1usize
+        }
+        Vec.push(inout out.limbs, limb)
+    }
+    normalize(inout out)
+    move out
+}
+
+fn u_to_be_bytes(in a: BigUint) -> Vec[u8] needs Alloc {
+    let n = Vec.len(a.limbs)
+    if n == 0usize {
+        var z = Vec.[u8].with_capacity(1usize)
+        Vec.push(inout z, 0u8)
+        return move z
+    }
+    let top = a.limbs[n - 1usize]
+    var top_bytes: usize = 1usize
+    if (top >> 24u32) != 0u32 {
+        top_bytes = 4usize
+    } else if (top >> 16u32) != 0u32 {
+        top_bytes = 3usize
+    } else if (top >> 8u32) != 0u32 {
+        top_bytes = 2usize
+    }
+    let total = ((n - 1usize) * 4usize) + top_bytes
+    var out = Vec.[u8].with_capacity(total)
+    var tb = top_bytes
+    loop {
+        if tb == 0usize {
+            break
+        }
+        tb = tb - 1usize
+        Vec.push(inout out, u8.trunc((top >> u32.trunc(tb * 8usize)) & 0xFFu32))
+    }
+    var idx = n - 1usize
+    loop {
+        if idx == 0usize {
+            break
+        }
+        idx = idx - 1usize
+        let w = a.limbs[idx]
+        Vec.push(inout out, u8.trunc((w >> 24u32) & 0xFFu32))
+        Vec.push(inout out, u8.trunc((w >> 16u32) & 0xFFu32))
+        Vec.push(inout out, u8.trunc((w >> 8u32) & 0xFFu32))
+        Vec.push(inout out, u8.trunc(w & 0xFFu32))
+    }
+    move out
+}
+
+fn u_to_be_bytes_padded(in a: BigUint, len: usize) -> Option[Vec[u8]] needs Alloc {
+    let n = Vec.len(a.limbs)
+    if n == 0usize {
+        var z = Vec.[u8].new()
+        Vec.resize(inout z, len, 0u8)
+        return Option.[Vec[u8]].Some(move z)
+    }
+    let top = a.limbs[n - 1usize]
+    var top_bytes: usize = 1usize
+    if (top >> 24u32) != 0u32 {
+        top_bytes = 4usize
+    } else if (top >> 16u32) != 0u32 {
+        top_bytes = 3usize
+    } else if (top >> 8u32) != 0u32 {
+        top_bytes = 2usize
+    }
+    let min_bytes = ((n - 1usize) * 4usize) + top_bytes
+    if min_bytes > len {
+        return Option.[Vec[u8]].None
+    }
+    let raw = u_to_be_bytes(in a)
+    let raw_len = Vec.len(raw)
+    if raw_len == len {
+        return Option.[Vec[u8]].Some(move raw)
+    }
+    var out = Vec.[u8].with_capacity(len)
+    let pad = len - raw_len
+    for _ in 0usize..pad {
+        Vec.push(inout out, 0u8)
+    }
+    Vec.extend_from_slice(inout out, Vec.as_slice(raw))
+    Option.[Vec[u8]].Some(move out)
+}
+
+fn u_from_le_bytes(bytes: view [u8]) -> BigUint needs Alloc {
+    var end = Slice.len(bytes)
+    loop {
+        if (end == 0usize) or (bytes[end - 1usize] != 0u8) {
+            break
+        }
+        end = end - 1usize
+    }
+    if end == 0usize {
+        return u_zero()
+    }
+    var out = BigUint.{ limbs: Vec.[u32].with_capacity((end + 3usize) / 4usize) }
+    var pos: usize = 0usize
+    loop {
+        if pos >= end {
+            break
+        }
+        var limb: u32 = 0u32
+        var shift: u32 = 0u32
+        var k: usize = 0usize
+        loop {
+            if (k >= 4usize) or (pos >= end) {
+                break
+            }
+            limb = limb | (u32.from(bytes[pos]) << shift)
+            pos = pos + 1usize
+            shift = shift + 8u32
+            k = k + 1usize
+        }
+        Vec.push(inout out.limbs, limb)
+    }
+    normalize(inout out)
+    move out
+}
+
+fn u_to_le_bytes(in a: BigUint) -> Vec[u8] needs Alloc {
+    let n = Vec.len(a.limbs)
+    if n == 0usize {
+        var z = Vec.[u8].with_capacity(1usize)
+        Vec.push(inout z, 0u8)
+        return move z
+    }
+    let top = a.limbs[n - 1usize]
+    var top_bytes: usize = 1usize
+    if (top >> 24u32) != 0u32 {
+        top_bytes = 4usize
+    } else if (top >> 16u32) != 0u32 {
+        top_bytes = 3usize
+    } else if (top >> 8u32) != 0u32 {
+        top_bytes = 2usize
+    }
+    let total = ((n - 1usize) * 4usize) + top_bytes
+    var out = Vec.[u8].with_capacity(total)
+    for idx in 0usize..(n - 1usize) {
+        let w = a.limbs[idx]
+        Vec.push(inout out, u8.trunc(w & 0xFFu32))
+        Vec.push(inout out, u8.trunc((w >> 8u32) & 0xFFu32))
+        Vec.push(inout out, u8.trunc((w >> 16u32) & 0xFFu32))
+        Vec.push(inout out, u8.trunc((w >> 24u32) & 0xFFu32))
+    }
+    for tb in 0usize..top_bytes {
+        Vec.push(inout out, u8.trunc((top >> u32.trunc(tb * 8usize)) & 0xFFu32))
+    }
+    move out
+}
+
+fn radix_chunk_params(radix: u32) -> (u32, usize) {
+    let limit = 0xFFFFFFFFu32 / radix
+    var pow_v: u32 = 1u32
+    var digits: usize = 0usize
+    loop {
+        if pow_v > limit {
+            break
+        }
+        pow_v = pow_v * radix
+        digits = digits + 1usize
+    }
+    (pow_v, digits)
+}
+
+fn u_from_str_radix(s: Str, radix: u32) -> BigUint needs Alloc fails BigIntError {
+    if (radix < 2u32) or (radix > 36u32) {
+        fail BigIntError.InvalidRadix
+    }
+    let n = Slice.len(s)
+    if n == 0usize {
+        fail BigIntError.EmptyInput
+    }
+    let (_, max_chunk_digits) = radix_chunk_params(radix)
+    var out = u_zero()
+    var chunk: u32 = 0u32
+    var chunk_pow: u32 = 1u32
+    var chunk_len: usize = 0usize
+    for i in 0usize..n {
+        let ch = s[i]
+        var d: u32 = 99u32
+        if (ch >= '0') and (ch <= '9') {
+            d = u32.from(ch - '0')
+        } else if (ch >= 'a') and (ch <= 'z') {
+            d = u32.from(ch - 'a') + 10u32
+        } else if (ch >= 'A') and (ch <= 'Z') {
+            d = u32.from(ch - 'A') + 10u32
+        }
+        if d >= radix {
+            fail BigIntError.InvalidDigit
+        }
+        chunk = (chunk * radix) + d
+        chunk_pow = chunk_pow * radix
+        chunk_len = chunk_len + 1usize
+        if chunk_len == max_chunk_digits {
+            mul_add_u32_in_place(inout out, chunk_pow, chunk)
+            chunk = 0u32
+            chunk_pow = 1u32
+            chunk_len = 0usize
+        }
+    }
+    if chunk_len > 0usize {
+        mul_add_u32_in_place(inout out, chunk_pow, chunk)
+    }
+    move out
+}
+
+fn u_to_str_radix(in a: BigUint, radix: u32) -> String needs Alloc fails BigIntError {
+    if (radix < 2u32) or (radix > 36u32) {
+        fail BigIntError.InvalidRadix
+    }
+    if u_is_zero(in a) {
+        return String.from_str("0")
+    }
+    let alphabet: Str = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let (chunk_base, chunk_digits) = radix_chunk_params(radix)
+    var cur = clone_uint(in a)
+    var chunks = Vec.[u32].new()
+    loop {
+        if u_is_zero(in cur) {
+            break
+        }
+        Vec.push(inout chunks, div_rem_u32_in_place(inout cur, chunk_base))
+    }
+    let ccount = Vec.len(chunks)
+    var out = Vec.[u8].with_capacity(ccount * chunk_digits)
+
+    var top = chunks[ccount - 1usize]
+    var top_buf: [u8; 32] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    var tlen: usize = 0usize
+    loop {
+        if top == 0u32 {
+            break
+        }
+        top_buf[tlen] = alphabet[usize.from(top % radix)]
+        top = top / radix
+        tlen = tlen + 1usize
+    }
+    var ti = tlen
+    loop {
+        if ti == 0usize {
+            break
+        }
+        ti = ti - 1usize
+        Vec.push(inout out, top_buf[ti])
+    }
+
+    var ci = ccount - 1usize
+    loop {
+        if ci == 0usize {
+            break
+        }
+        ci = ci - 1usize
+        var v = chunks[ci]
+        var grp: [u8; 32] = [
+            '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0',
+            '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0',
+        ]
+        var gi = chunk_digits
+        loop {
+            if gi == 0usize {
+                break
+            }
+            gi = gi - 1usize
+            grp[gi] = alphabet[usize.from(v % radix)]
+            v = v / radix
+        }
+        for k in 0usize..chunk_digits {
+            Vec.push(inout out, grp[k])
+        }
+    }
+    String.from_str(Vec.as_slice(out))
 }
 
 fn u_cmp(in a: BigUint, in b: BigUint) -> i32 {
@@ -663,6 +977,71 @@ fn u_mod_pow(in base: BigUint, in exp: BigUint, in modulus: BigUint) -> BigUint 
     move res
 }
 
+fn u_isqrt(in a: BigUint) -> BigUint needs Alloc {
+    if u_is_zero(in a) {
+        return u_zero()
+    }
+    let bits = u_bit_len(in a)
+    if bits <= 2usize {
+        return u_one()
+    }
+    let k = (bits / 2usize) + (bits % 2usize)
+    let word_shift = k / 32usize
+    let bit_shift = u32.trunc(k % 32usize)
+    var init_limbs = Vec.[u32].with_capacity(word_shift + 1usize)
+    for _ in 0usize..word_shift {
+        Vec.push(inout init_limbs, 0u32)
+    }
+    Vec.push(inout init_limbs, 1u32 << bit_shift)
+    var x = BigUint.{ limbs: move init_limbs }
+    loop {
+        let (q, _) = u_div_rem(in a, in x) catch |_| (u_zero(), u_zero())
+        let sum = u_add(in x, in q)
+        let next = u_shr(in sum, 1) catch |_| u_zero()
+        if u_cmp(in next, in x) >= 0 {
+            return move x
+        }
+        x = move next
+    }
+}
+
+fn u_mod_inv(in a: BigUint, in m: BigUint) -> Option[BigUint] needs Alloc {
+    if u_is_zero(in m) {
+        return Option.[BigUint].None
+    }
+    if (Vec.len(m.limbs) == 1usize) and (m.limbs[0usize] == 1u32) {
+        return Option.[BigUint].None
+    }
+    let (_, a_mod) = u_div_rem(in a, in m) catch |_| (u_zero(), u_zero())
+    if u_is_zero(in a_mod) {
+        return Option.[BigUint].None
+    }
+    var old_r = clone_uint(in m)
+    var r = move a_mod
+    var old_t = BigInt.zero()
+    var t = BigInt.from_i64(1i64)
+    loop {
+        if u_is_zero(in r) {
+            break
+        }
+        let (q, rem) = u_div_rem(in old_r, in r) catch |_| (u_zero(), u_zero())
+        old_r = move r
+        r = move rem
+        let q_signed = make_signed(false, move q)
+        let qt = BigInt.mul(in q_signed, in t)
+        let next_t = BigInt.sub(in old_t, in qt)
+        old_t = move t
+        t = move next_t
+    }
+    if (Vec.len(old_r.limbs) != 1usize) or (old_r.limbs[0usize] != 1u32) {
+        return Option.[BigUint].None
+    }
+    if BigInt.is_neg(in old_t) {
+        return Option.[BigUint].Some(sub_unchecked(in m, in old_t.mag))
+    }
+    Option.[BigUint].Some(clone_uint(in old_t.mag))
+}
+
 fn u_hash(in a: BigUint) -> u64 {
     let n = Vec.len(a.limbs)
     var h = usize.hash(n)
@@ -678,10 +1057,18 @@ impl BigUint {
     pub fn from_u64(v: u64) -> Self needs Alloc { u_from_u64(v) }
     pub fn from_str(s: Str) -> Self needs Alloc fails BigIntError { u_from_str(s)? }
     pub fn from_hex(s: Str) -> Self needs Alloc fails BigIntError { u_from_hex(s)? }
+    pub fn from_str_radix(s: Str, radix: u32) -> Self needs Alloc fails BigIntError { u_from_str_radix(s, radix)? }
+    pub fn from_be_bytes(bytes: view [u8]) -> Self needs Alloc { u_from_be_bytes(bytes) }
+    pub fn from_le_bytes(bytes: view [u8]) -> Self needs Alloc { u_from_le_bytes(bytes) }
     pub fn to_str(in a: Self) -> String needs Alloc { u_to_str(in a) }
     pub fn to_hex(in a: Self) -> String needs Alloc { u_to_hex(in a) }
+    pub fn to_str_radix(in a: Self, radix: u32) -> String needs Alloc fails BigIntError { u_to_str_radix(in a, radix)? }
+    pub fn to_be_bytes(in a: Self) -> Vec[u8] needs Alloc { u_to_be_bytes(in a) }
+    pub fn to_be_bytes_padded(in a: Self, len: usize) -> Option[Vec[u8]] needs Alloc { u_to_be_bytes_padded(in a, len) }
+    pub fn to_le_bytes(in a: Self) -> Vec[u8] needs Alloc { u_to_le_bytes(in a) }
     pub fn is_zero(in a: Self) -> bool { u_is_zero(in a) }
     pub fn bit_len(in a: Self) -> usize { u_bit_len(in a) }
+    pub fn bit(in a: Self, idx: usize) -> bool { u_bit(in a, idx) }
     pub fn add(in a: Self, in b: Self) -> Self needs Alloc { u_add(in a, in b) }
     pub fn sub_sat(in a: Self, in b: Self) -> Self needs Alloc { u_sub_sat(in a, in b) }
     pub fn checked_sub(in a: Self, in b: Self) -> Option[Self] needs Alloc { u_checked_sub(in a, in b) }
@@ -694,6 +1081,8 @@ impl BigUint {
     pub fn bit_xor(in a: Self, in b: Self) -> Self needs Alloc { u_bit_xor(in a, in b) }
     pub fn pow(in base: Self, exp: u32) -> Self needs Alloc { u_pow(in base, exp) }
     pub fn gcd(in a: Self, in b: Self) -> Self needs Alloc { u_gcd(in a, in b) }
+    pub fn isqrt(in a: Self) -> Self needs Alloc { u_isqrt(in a) }
+    pub fn mod_inv(in a: Self, in m: Self) -> Option[Self] needs Alloc { u_mod_inv(in a, in m) }
     pub fn mod_pow(in base: Self, in exp: Self, in modulus: Self) -> Self needs Alloc fails BigIntError {
         u_mod_pow(in base, in exp, in modulus)?
     }
@@ -740,6 +1129,26 @@ impl BigInt {
     // Returns the signed integer 0.
     pub fn zero() -> Self {
         Self.{ neg: false, mag: u_zero() }
+    }
+
+    // Returns the signed integer 1.
+    pub fn one() -> Self needs Alloc {
+        make_signed(false, u_one())
+    }
+
+    // Constructs a non-negative BigInt from a BigUint magnitude.
+    pub fn from_biguint(move mag: BigUint) -> Self {
+        make_signed(false, move mag)
+    }
+
+    // Returns a cloned copy of the unsigned magnitude of a.
+    pub fn magnitude(in a: Self) -> BigUint needs Alloc {
+        clone_uint(in a.mag)
+    }
+
+    // Returns the number of bits needed to represent the magnitude of a.
+    pub fn bit_len(in a: Self) -> usize {
+        u_bit_len(in a.mag)
     }
 
     // Constructs a BigInt from a signed 64-bit integer.
@@ -825,6 +1234,106 @@ impl BigInt {
         let q = make_signed(a.neg != b.neg, move q_mag)
         let r = make_signed(a.neg, move r_mag)
         (move q, move r)
+    }
+
+    // Raises signed BigInt a to an unsigned 32-bit exponent exp.
+    pub fn pow(in a: Self, exp: u32) -> Self needs Alloc {
+        let mag = u_pow(in a.mag, exp)
+        let neg = a.neg and ((exp & 1u32) != 0u32)
+        make_signed(neg, move mag)
+    }
+
+    // Returns the non-negative greatest common divisor of a and b.
+    pub fn gcd(in a: Self, in b: Self) -> Self needs Alloc {
+        make_signed(false, u_gcd(in a.mag, in b.mag))
+    }
+
+    // Parses a signed integer string in base radix (2 to 36), canonicalizing -0 to 0.
+    pub fn from_str_radix(s: Str, radix: u32) -> Self needs Alloc fails BigIntError {
+        if (radix < 2u32) or (radix > 36u32) {
+            fail BigIntError.InvalidRadix
+        }
+        let n = Slice.len(s)
+        if n == 0usize {
+            fail BigIntError.EmptyInput
+        }
+        var neg = false
+        var start: usize = 0usize
+        if s[0usize] == '-' {
+            neg = true
+            start = 1usize
+        } else if s[0usize] == '+' {
+            start = 1usize
+        }
+        if start >= n {
+            fail BigIntError.EmptyInput
+        }
+        let mag = u_from_str_radix(Slice.sub(s, start, n), radix)?
+        make_signed(neg, move mag)
+    }
+
+    // Formats a BigInt as a signed lowercase string in base radix (2 to 36).
+    pub fn to_str_radix(in a: Self, radix: u32) -> String needs Alloc fails BigIntError {
+        let mag_s = u_to_str_radix(in a.mag, radix)?
+        if a.neg and (!u_is_zero(in a.mag)) {
+            var out = String.with_capacity(String.len(mag_s) + 1usize)
+            String.push_str(inout out, "-")
+            String.push_str(inout out, String.as_str(mag_s))
+            return move out
+        }
+        move mag_s
+    }
+
+    // Decodes a signed two's-complement big-endian byte slice (such as ASN.1 DER INTEGER bytes).
+    pub fn from_be_bytes_signed(bytes: view [u8]) -> Self needs Alloc {
+        let n = Slice.len(bytes)
+        if n == 0usize {
+            return BigInt.zero()
+        }
+        if (bytes[0usize] & 0x80u8) == 0u8 {
+            return make_signed(false, u_from_be_bytes(bytes))
+        }
+        var inv = Vec.[u8].with_capacity(n)
+        for i in 0usize..n {
+            Vec.push(inout inv, ~bytes[i])
+        }
+        let mag_m1 = u_from_be_bytes(Vec.as_slice(inv))
+        let one = u_one()
+        let mag = u_add(in mag_m1, in one)
+        make_signed(true, move mag)
+    }
+
+    // Encodes a BigInt as minimal signed two's-complement big-endian bytes for ASN.1 DER INTEGER.
+    pub fn to_be_bytes_signed(in a: Self) -> Vec[u8] needs Alloc {
+        if u_is_zero(in a.mag) {
+            var z = Vec.[u8].with_capacity(1usize)
+            Vec.push(inout z, 0u8)
+            return move z
+        }
+        if !a.neg {
+            let raw = u_to_be_bytes(in a.mag)
+            if (raw[0usize] & 0x80u8) == 0u8 {
+                return move raw
+            }
+            var out = Vec.[u8].with_capacity(Vec.len(raw) + 1usize)
+            Vec.push(inout out, 0u8)
+            Vec.extend_from_slice(inout out, Vec.as_slice(raw))
+            return move out
+        }
+        let one = u_one()
+        let m_minus_1 = sub_unchecked(in a.mag, in one)
+        let raw = u_to_be_bytes(in m_minus_1)
+        let rlen = Vec.len(raw)
+        let first_inv = ~raw[0usize]
+        let need_prefix = (first_inv & 0x80u8) == 0u8
+        var out = Vec.[u8].with_capacity(rlen + (if need_prefix { 1usize } else { 0usize }))
+        if need_prefix {
+            Vec.push(inout out, 0xFFu8)
+        }
+        for i in 0usize..rlen {
+            Vec.push(inout out, ~raw[i])
+        }
+        move out
     }
 }
 
@@ -1096,4 +1605,221 @@ test "bigint 256-bit arithmetic shifts bitwise gcd rsa mod_pow signed ops and er
         BigUint.zero()
     }
     assert(saw_ovf_sh)
+}
+
+test "bigint bytes bit isqrt mod_inv radix signed der bytes and zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 4096usize)
+    with Alloc = ta {
+        // Big-endian and little-endian byte conversions and padded RSA encoding.
+        let empty_v = Vec.[u8].new()
+        let zero_from_empty = BigUint.from_be_bytes(Vec.as_slice(empty_v))
+        assert(BigUint.is_zero(in zero_from_empty))
+        let zero_from_le = BigUint.from_le_bytes(Vec.as_slice(empty_v))
+        assert(BigUint.is_zero(in zero_from_le))
+
+        let z_be = BigUint.to_be_bytes(in zero_from_empty)
+        assert((Vec.len(z_be) == 1usize) and (z_be[0usize] == 0u8))
+        let z_le = BigUint.to_le_bytes(in zero_from_empty)
+        assert((Vec.len(z_le) == 1usize) and (z_le[0usize] == 0u8))
+
+        let sample_be: [u8; 7] = [0x00u8, 0x00u8, 0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9Au8]
+        let u_be = BigUint.from_be_bytes(Slice.as_view(sample_be))
+        let u_be_hex = BigUint.to_hex(in u_be)
+        assert(String.as_str(u_be_hex) == "123456789a")
+        let rt_be = BigUint.to_be_bytes(in u_be)
+        assert(Vec.len(rt_be) == 5usize)
+        assert((rt_be[0usize] == 0x12u8) and (rt_be[4usize] == 0x9Au8))
+
+        match BigUint.to_be_bytes_padded(in u_be, 8usize) {
+            .Some(padded) => {
+                assert(Vec.len(padded) == 8usize)
+                assert((padded[0usize] == 0u8) and (padded[2usize] == 0u8) and (padded[3usize] == 0x12u8))
+                assert(padded[7usize] == 0x9Au8)
+            }
+            .None => assert(false),
+        }
+        match BigUint.to_be_bytes_padded(in u_be, 4usize) {
+            .Some(_) => assert(false),
+            .None => {},
+        }
+        match BigUint.to_be_bytes_padded(in zero_from_empty, 0usize) {
+            .Some(p0) => assert(Vec.len(p0) == 0usize),
+            .None => assert(false),
+        }
+        match BigUint.to_be_bytes_padded(in zero_from_empty, 4usize) {
+            .Some(p4) => {
+                assert(Vec.len(p4) == 4usize)
+                assert((p4[0usize] == 0u8) and (p4[3usize] == 0u8))
+            }
+            .None => assert(false),
+        }
+
+        let sample_le: [u8; 7] = [0x9Au8, 0x78u8, 0x56u8, 0x34u8, 0x12u8, 0x00u8, 0x00u8]
+        let u_le = BigUint.from_le_bytes(Slice.as_view(sample_le))
+        assert(BigUint.eq(in u_be, in u_le))
+        let rt_le = BigUint.to_le_bytes(in u_le)
+        assert(Vec.len(rt_le) == 5usize)
+        assert((rt_le[0usize] == 0x9Au8) and (rt_le[4usize] == 0x12u8))
+
+        // Bit indexing checks across limb boundaries.
+        assert(!BigUint.bit(in zero_from_empty, 0usize))
+        assert(BigUint.bit(in u_be, 1usize))
+        assert(!BigUint.bit(in u_be, 0usize))
+        assert(BigUint.bit(in u_be, 36usize))
+        assert(!BigUint.bit(in u_be, 37usize))
+        assert(!BigUint.bit(in u_be, 200usize))
+
+        // Verify the exact integer square root invariant r*r <= a < (r+1)*(r+1).
+        let isqrt_cases: [u64; 10] = [0u64, 1u64, 2u64, 3u64, 4u64, 8u64, 9u64, 15u64, 16u64, 1000000u64]
+        let isqrt_exp: [u64; 10] = [0u64, 1u64, 1u64, 1u64, 2u64, 2u64, 3u64, 3u64, 4u64, 1000u64]
+        for i in 0usize..10usize {
+            let av = BigUint.from_u64(isqrt_cases[i])
+            let r = BigUint.isqrt(in av)
+            let exp_r = BigUint.from_u64(isqrt_exp[i])
+            assert(BigUint.eq(in r, in exp_r))
+        }
+        let one = BigUint.one()
+        let p128 = BigUint.shl(in one, 128) catch |_| {
+            assert(false)
+            BigUint.zero()
+        }
+        let p128_m1 = BigUint.sub_sat(in p128, in one)
+        let r_p128 = BigUint.isqrt(in p128)
+        let r_p128_m1 = BigUint.isqrt(in p128_m1)
+        let p64 = BigUint.shl(in one, 64) catch |_| {
+            assert(false)
+            BigUint.zero()
+        }
+        let p64_m1 = BigUint.sub_sat(in p64, in one)
+        assert(BigUint.eq(in r_p128, in p64))
+        assert(BigUint.eq(in r_p128_m1, in p64_m1))
+
+        // Modular inverse checks including 128-bit RSA key derivation.
+        let m0 = BigUint.zero()
+        let m1 = BigUint.one()
+        let u3 = BigUint.from_u64(3u64)
+        let u6 = BigUint.from_u64(6u64)
+        let u7 = BigUint.from_u64(7u64)
+        let u9 = BigUint.from_u64(9u64)
+        let u11 = BigUint.from_u64(11u64)
+        assert(match BigUint.mod_inv(in u3, in m0) { .None => true, .Some(_) => false })
+        assert(match BigUint.mod_inv(in u3, in m1) { .None => true, .Some(_) => false })
+        assert(match BigUint.mod_inv(in u6, in u9) { .None => true, .Some(_) => false })
+        match BigUint.mod_inv(in u3, in u11) {
+            .Some(inv) => assert(BigUint.eq(in inv, in BigUint.from_u64(4u64))),
+            .None => assert(false),
+        }
+        match BigUint.mod_inv(in u7, in u11) {
+            .Some(inv) => assert(BigUint.eq(in inv, in BigUint.from_u64(8u64))),
+            .None => assert(false),
+        }
+        let p_rsa = BigUint.from_str("18446744073709551557") catch |_| {
+            assert(false)
+            BigUint.zero()
+        }
+        let q_rsa = BigUint.from_str("18446744073709551533") catch |_| {
+            assert(false)
+            BigUint.zero()
+        }
+        let phi = BigUint.mul(in BigUint.sub_sat(in p_rsa, in one), in BigUint.sub_sat(in q_rsa, in one))
+        let rsa_e = BigUint.from_u64(65537u64)
+        match BigUint.mod_inv(in rsa_e, in phi) {
+            .Some(rsa_d) => {
+                let prod = BigUint.mul(in rsa_e, in rsa_d)
+                let (_, rem) = BigUint.div_rem(in prod, in phi) catch |_| {
+                    assert(false)
+                    (BigUint.zero(), BigUint.zero())
+                }
+                assert(BigUint.eq(in rem, in one))
+            }
+            .None => assert(false),
+        }
+
+        // Radix 2..=36 parsing and formatting for BigUint and BigInt.
+        let b2 = BigUint.from_str_radix("110101011010110011110000101001011111", 2u32) catch |_| {
+            assert(false)
+            BigUint.zero()
+        }
+        let b2_s = BigUint.to_str_radix(in b2, 2u32) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(b2_s) == "110101011010110011110000101001011111")
+        let b36 = BigUint.from_str_radix("ZZZZZZZZZZZZZZZZ", 36u32) catch |_| {
+            assert(false)
+            BigUint.zero()
+        }
+        let b36_s = BigUint.to_str_radix(in b36, 36u32) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(b36_s) == "zzzzzzzzzzzzzzzz")
+
+        var saw_bad_radix = false
+        let _ = BigUint.from_str_radix("10", 37u32) catch |e| {
+            match e {
+                .InvalidRadix => { saw_bad_radix = true },
+                _ => {},
+            }
+            BigUint.zero()
+        }
+        assert(saw_bad_radix)
+
+        var saw_bad_radix2 = false
+        let _ = BigUint.to_str_radix(in one, 1u32) catch |e| {
+            match e {
+                .InvalidRadix => { saw_bad_radix2 = true },
+                _ => {},
+            }
+            String.new()
+        }
+        assert(saw_bad_radix2)
+
+        // Signed BigInt pow, gcd, bit_len, radix, and minimal DER signed big-endian bytes.
+        let neg2 = BigInt.from_i64(-2i64)
+        let n2_p0 = BigInt.pow(in neg2, 0u32)
+        let n2_p3 = BigInt.pow(in neg2, 3u32)
+        let n2_p4 = BigInt.pow(in neg2, 4u32)
+        assert(BigInt.eq(in n2_p0, in BigInt.one()))
+        assert(BigInt.eq(in n2_p3, in BigInt.from_i64(-8i64)))
+        assert(BigInt.eq(in n2_p4, in BigInt.from_i64(16i64)))
+        assert(BigInt.bit_len(in n2_p4) == 5usize)
+        assert(BigInt.eq(in BigInt.gcd(in BigInt.from_i64(-48i64), in BigInt.from_i64(18i64)), in BigInt.from_i64(6i64)))
+
+        let neg_b36 = BigInt.from_str_radix("-stria2026", 36u32) catch |_| {
+            assert(false)
+            BigInt.zero()
+        }
+        let neg_b36_s = BigInt.to_str_radix(in neg_b36, 36u32) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(neg_b36_s) == "-stria2026")
+
+        let der_vals: [i64; 12] = [0i64, 1i64, 127i64, 128i64, 255i64, 256i64, -1i64, -127i64, -128i64, -129i64, -256i64, -32768i64]
+        let der_lens: [usize; 12] = [1usize, 1usize, 1usize, 2usize, 2usize, 2usize, 1usize, 1usize, 1usize, 2usize, 2usize, 2usize]
+        for i in 0usize..12usize {
+            let v = BigInt.from_i64(der_vals[i])
+            let enc = BigInt.to_be_bytes_signed(in v)
+            assert(Vec.len(enc) == der_lens[i])
+            let dec = BigInt.from_be_bytes_signed(Vec.as_slice(enc))
+            assert(BigInt.eq(in dec, in v))
+        }
+        let enc_128 = BigInt.to_be_bytes_signed(in BigInt.from_i64(128i64))
+        assert((enc_128[0usize] == 0x00u8) and (enc_128[1usize] == 0x80u8))
+        let enc_m128 = BigInt.to_be_bytes_signed(in BigInt.from_i64(-128i64))
+        assert((Vec.len(enc_m128) == 1usize) and (enc_m128[0usize] == 0x80u8))
+        let enc_m129 = BigInt.to_be_bytes_signed(in BigInt.from_i64(-129i64))
+        assert((enc_m129[0usize] == 0xFFu8) and (enc_m129[1usize] == 0x7Fu8))
+        let non_min_m1: [u8; 3] = [0xFFu8, 0xFFu8, 0xFFu8]
+        assert(BigInt.eq(in BigInt.from_be_bytes_signed(Slice.as_view(non_min_m1)), in BigInt.from_i64(-1i64)))
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

@@ -3,6 +3,8 @@
 
 module std/os/linux
 
+import std/text/utf8 as utf8
+
 // Linux x86-64 system call numbers.
 pub const SYS_READ: i64 = 0i64
 pub const SYS_WRITE: i64 = 1i64
@@ -57,6 +59,7 @@ pub const SYS_SETSID: i64 = 112i64
 pub const SYS_GETPGID: i64 = 121i64
 pub const SYS_RT_SIGPENDING: i64 = 127i64
 pub const SYS_RT_SIGTIMEDWAIT: i64 = 128i64
+pub const SYS_PRCTL: i64 = 157i64
 pub const SYS_GETTID: i64 = 186i64
 pub const SYS_FUTEX: i64 = 202i64
 pub const SYS_SCHED_GETAFFINITY: i64 = 204i64
@@ -1150,6 +1153,66 @@ pub fn gettid() -> u64 {
     } else {
         u64.trunc(tid)
     }
+}
+
+// Linux prctl options for thread naming.
+pub const PR_SET_NAME: i64 = 15i64
+pub const PR_GET_NAME: i64 = 16i64
+
+@flat
+struct ThreadNameBuf {
+    bytes: [u8; 16],
+}
+
+// Sets the calling Linux thread name via prctl(PR_SET_NAME), truncating at a UTF-8 boundary within 15 bytes.
+pub fn set_thread_name(name: Str) -> i32 {
+    var buf = ThreadNameBuf.{ ..zeroed }
+    let n = Slice.len(name)
+    var eff_n: usize = 0usize
+    loop {
+        if (eff_n >= n) or (name[eff_n] == 0u8) {
+            break
+        }
+        eff_n = eff_n + 1usize
+    }
+    var limit = if eff_n < 15usize { eff_n } else { 15usize }
+    if limit < eff_n {
+        loop {
+            if (limit == 0usize) or ((name[limit] & 0xC0u8) != 0x80u8) {
+                break
+            }
+            limit = limit - 1usize
+        }
+    }
+    for i in 0usize..limit {
+        buf.bytes[i] = name[i]
+    }
+    let sys_prctl = if target.arch == .Aarch64 { 167i64 } else { SYS_PRCTL }
+    let ptr = Sys.mut_slice_ptr(Slice.as_mut(inout buf.bytes))
+    i32.trunc(Sys.syscall5(sys_prctl, PR_SET_NAME, bitcast.[i64](ptr), 0i64, 0i64, 0i64))
+}
+
+// Reads the calling Linux thread name via prctl(PR_GET_NAME), returning empty on error or invalid UTF-8.
+pub fn get_thread_name() -> String needs Alloc {
+    var buf = ThreadNameBuf.{ ..zeroed }
+    let sys_prctl = if target.arch == .Aarch64 { 167i64 } else { SYS_PRCTL }
+    let ptr = Sys.mut_slice_ptr(Slice.as_mut(inout buf.bytes))
+    let rc = Sys.syscall5(sys_prctl, PR_GET_NAME, bitcast.[i64](ptr), 0i64, 0i64, 0i64)
+    if rc < 0i64 {
+        return String.new()
+    }
+    var len: usize = 0usize
+    loop {
+        if (len >= 16usize) or (buf.bytes[len] == 0u8) {
+            break
+        }
+        len = len + 1usize
+    }
+    let name_bytes = Slice.sub(Slice.as_view(buf.bytes), 0usize, len)
+    if !utf8.is_valid_utf8(name_bytes) {
+        return String.new()
+    }
+    String.from_str(name_bytes)
 }
 
 @flat
