@@ -3,7 +3,7 @@
 
 module std/encoding/pem
 
-// Pure portable RFC 7468 PEM encoder and decoder dogfooding std/encoding/base64.
+// Pure portable RFC 7468 and RFC 1421 PEM encoder and decoder using std/encoding/base64.
 
 import std/encoding/base64 as base64
 import std/mem as mem
@@ -14,7 +14,7 @@ const BEGIN_PREFIX: Str = "-----BEGIN "
 const END_PREFIX: Str = "-----END "
 const BOUNDARY_SUFFIX: Str = "-----"
 
-// Error returned when encoding or decoding RFC 7468 PEM blocks.
+// Error returned when encoding or decoding PEM blocks.
 @flat
 pub enum PemError {
     InvalidLabel,
@@ -22,16 +22,22 @@ pub enum PemError {
     MissingEnd,
     LabelMismatch,
     InvalidBase64,
+    InvalidLineLength,
+    InvalidWhitespace,
+    InvalidHeader,
 }
 
 impl traits.Eq for PemError {
-    fn eq(in a: Self, in b: Self) -> bool {
+    pub fn eq(in a: Self, in b: Self) -> bool {
         match a {
             .InvalidLabel => match b { .InvalidLabel => true, _ => false },
             .MissingBegin => match b { .MissingBegin => true, _ => false },
             .MissingEnd => match b { .MissingEnd => true, _ => false },
             .LabelMismatch => match b { .LabelMismatch => true, _ => false },
             .InvalidBase64 => match b { .InvalidBase64 => true, _ => false },
+            .InvalidLineLength => match b { .InvalidLineLength => true, _ => false },
+            .InvalidWhitespace => match b { .InvalidWhitespace => true, _ => false },
+            .InvalidHeader => match b { .InvalidHeader => true, _ => false },
         }
     }
 }
@@ -44,6 +50,9 @@ impl traits.Display for PemError {
             .MissingEnd => String.push_str(inout out, "missing PEM END boundary"),
             .LabelMismatch => String.push_str(inout out, "PEM END label does not match BEGIN label"),
             .InvalidBase64 => String.push_str(inout out, "invalid Base64 payload in PEM block"),
+            .InvalidLineLength => String.push_str(inout out, "invalid Base64 line length in strict PEM block"),
+            .InvalidWhitespace => String.push_str(inout out, "disallowed whitespace or stray text in strict PEM block"),
+            .InvalidHeader => String.push_str(inout out, "invalid RFC 1421 encapsulated PEM header"),
         }
     }
 }
@@ -56,14 +65,103 @@ impl traits.Debug for PemError {
             .MissingEnd => String.push_str(inout out, "PemError.MissingEnd"),
             .LabelMismatch => String.push_str(inout out, "PemError.LabelMismatch"),
             .InvalidBase64 => String.push_str(inout out, "PemError.InvalidBase64"),
+            .InvalidLineLength => String.push_str(inout out, "PemError.InvalidLineLength"),
+            .InvalidWhitespace => String.push_str(inout out, "PemError.InvalidWhitespace"),
+            .InvalidHeader => String.push_str(inout out, "PemError.InvalidHeader"),
         }
     }
 }
 
-// Decoded or encodable RFC 7468 PEM encapsulation block.
+// Configures PEM encoding and decoding behavior.
+@flat
+pub struct PemOptions {
+    strict: bool,
+    crlf: bool,
+    allow_headers: bool,
+}
+
+impl PemOptions {
+    // Returns default lax decoding and LF encoding options with RFC 1421 header support.
+    pub fn default() -> Self {
+        Self.{
+            strict: false,
+            crlf: false,
+            allow_headers: true,
+        }
+    }
+
+    // Returns strict RFC 7468 Section 3 decoding options.
+    pub fn strict() -> Self {
+        Self.{
+            strict: true,
+            crlf: false,
+            allow_headers: false,
+        }
+    }
+
+    // Returns options that emit CRLF line endings.
+    pub fn crlf() -> Self {
+        Self.{
+            strict: false,
+            crlf: true,
+            allow_headers: true,
+        }
+    }
+}
+
+// Key-value RFC 1421 encapsulated header entry (for example Proc-Type or DEK-Info).
+pub struct PemHeader {
+    key: String,
+    value: String,
+}
+
+impl PemHeader {
+    // Creates an owned PemHeader from key and value strings.
+    pub fn new(key: Str, value: Str) -> Self needs Alloc {
+        Self.{
+            key: String.from_str(key),
+            value: String.from_str(value),
+        }
+    }
+
+    // Returns the borrowed header name.
+    pub fn key(in h: Self) -> Str {
+        String.as_str(h.key)
+    }
+
+    // Returns the borrowed header value.
+    pub fn value(in h: Self) -> Str {
+        String.as_str(h.value)
+    }
+}
+
+impl traits.Eq for PemHeader {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        (String.as_str(a.key) == String.as_str(b.key)) and (String.as_str(a.value) == String.as_str(b.value))
+    }
+}
+
+impl traits.Clone for PemHeader {
+    fn clone(in self: Self) -> Self needs Alloc {
+        PemHeader.new(String.as_str(self.key), String.as_str(self.value))
+    }
+}
+
+impl traits.Debug for PemHeader {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "PemHeader(")
+        Str.fmt_debug(String.as_str(self.key), inout out)
+        String.push_str(inout out, ": ")
+        Str.fmt_debug(String.as_str(self.value), inout out)
+        String.push_str(inout out, ")")
+    }
+}
+
+// Decoded or encodable RFC 7468 PEM encapsulation block with optional RFC 1421 headers.
 pub struct PemBlock {
     label: String,
     der: Vec[u8],
+    headers: Vec[PemHeader],
 }
 
 impl PemBlock {
@@ -72,6 +170,7 @@ impl PemBlock {
         Self.{
             label: String.from_str(label),
             der: move der,
+            headers: Vec.[PemHeader].new(),
         }
     }
 
@@ -82,6 +181,7 @@ impl PemBlock {
         Self.{
             label: String.from_str(label),
             der: move der,
+            headers: Vec.[PemHeader].new(),
         }
     }
 
@@ -94,20 +194,58 @@ impl PemBlock {
     pub fn der(in b: Self) -> view [u8] {
         Vec.as_slice(b.der)
     }
+
+    // Returns a read-only slice of any RFC 1421 encapsulated headers on b.
+    pub fn headers(in b: Self) -> view [PemHeader] {
+        Vec.as_slice(b.headers)
+    }
+
+    // Looks up the first RFC 1421 header matching key on b.
+    pub fn header(in b: Self, key: Str) -> Option[Str] {
+        let n = Vec.len(b.headers)
+        for i in 0usize..n {
+            if String.as_str(b.headers[i].key) == key {
+                return Option.[Str].Some(String.as_str(b.headers[i].value))
+            }
+        }
+        Option.[Str].None
+    }
+
+    // Appends an RFC 1421 encapsulated header entry to b.
+    pub fn add_header(inout b: Self, key: Str, value: Str) needs Alloc {
+        Vec.push(inout b.headers, PemHeader.new(key, value))
+    }
 }
 
 impl traits.Eq for PemBlock {
-    fn eq(in a: Self, in b: Self) -> bool {
+    pub fn eq(in a: Self, in b: Self) -> bool {
         if String.as_str(a.label) != String.as_str(b.label) {
             return false
         }
-        Vec.as_slice(a.der) == Vec.as_slice(b.der)
+        if Vec.as_slice(a.der) != Vec.as_slice(b.der) {
+            return false
+        }
+        let ha = Vec.len(a.headers)
+        if ha != Vec.len(b.headers) {
+            return false
+        }
+        for i in 0usize..ha {
+            if !PemHeader.eq(in a.headers[i], in b.headers[i]) {
+                return false
+            }
+        }
+        true
     }
 }
 
 impl traits.Clone for PemBlock {
     fn clone(in self: Self) -> Self needs Alloc {
-        PemBlock.from_bytes(String.as_str(self.label), Vec.as_slice(self.der))
+        var out = PemBlock.from_bytes(String.as_str(self.label), Vec.as_slice(self.der))
+        let n = Vec.len(self.headers)
+        for i in 0usize..n {
+            Vec.push(inout out.headers, PemHeader.clone(in self.headers[i]))
+        }
+        move out
     }
 }
 
@@ -118,7 +256,14 @@ impl traits.Debug for PemBlock {
         String.push_str(inout out, ", ")
         let n = Vec.len(self.der)
         usize.fmt_display(in n, inout out)
-        String.push_str(inout out, " bytes)")
+        String.push_str(inout out, " bytes")
+        let hn = Vec.len(self.headers)
+        if hn > 0usize {
+            String.push_str(inout out, ", ")
+            usize.fmt_display(in hn, inout out)
+            String.push_str(inout out, " headers")
+        }
+        String.push_str(inout out, ")")
     }
 }
 
@@ -148,6 +293,31 @@ pub fn is_valid_label(label: Str) -> bool {
     true
 }
 
+fn is_valid_header_key(key: Str) -> bool {
+    let n = Slice.len(key)
+    if n == 0usize {
+        return false
+    }
+    for i in 0usize..n {
+        let ch = key[i]
+        if (ch <= 0x20u8) or (ch > 0x7Eu8) or (ch == ':') {
+            return false
+        }
+    }
+    true
+}
+
+fn is_valid_header_value(val: Str) -> bool {
+    let n = Slice.len(val)
+    for i in 0usize..n {
+        let ch = val[i]
+        if (ch == '\r') or (ch == '\n') or (ch == 0u8) {
+            return false
+        }
+    }
+    true
+}
+
 fn str_starts_with(s: Str, prefix: Str) -> bool {
     let pn = Slice.len(prefix)
     if Slice.len(s) < pn {
@@ -163,6 +333,14 @@ fn str_ends_with(s: Str, suffix: Str) -> bool {
         return false
     }
     Slice.sub(s, sn - xn, sn) == suffix
+}
+
+fn strip_single_cr(line: Str) -> Str {
+    let n = Slice.len(line)
+    if (n > 0usize) and (line[n - 1usize] == '\r') {
+        return Slice.sub(line, 0usize, n - 1usize)
+    }
+    line
 }
 
 fn trim_line_end(line: Str) -> Str {
@@ -181,62 +359,134 @@ fn trim_line_end(line: Str) -> Str {
     Slice.sub(line, 0usize, end)
 }
 
-fn extract_boundary_label(line: Str, prefix: Str) -> Option[Str] {
-    let trimmed = trim_line_end(line)
+fn trim_hws(s: Str) -> Str {
+    let n = Slice.len(s)
+    var start: usize = 0usize
+    loop {
+        if (start >= n) or ((s[start] != ' ') and (s[start] != '\t')) {
+            break
+        }
+        start = start + 1usize
+    }
+    var end = n
+    loop {
+        if (end <= start) or ((s[end - 1usize] != ' ') and (s[end - 1usize] != '\t')) {
+            break
+        }
+        end = end - 1usize
+    }
+    Slice.sub(s, start, end)
+}
+
+fn find_colon(line: Str) -> Option[usize] {
+    let n = Slice.len(line)
+    for i in 0usize..n {
+        if line[i] == ':' {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+fn extract_boundary_label(line: Str, prefix: Str, strict: bool) -> Option[Str] {
+    let clean = if strict { strip_single_cr(line) } else { trim_line_end(line) }
     let pn = Slice.len(prefix)
     let sn = Slice.len(BOUNDARY_SUFFIX)
-    let tn = Slice.len(trimmed)
+    let tn = Slice.len(clean)
     if tn < (pn + sn) {
         return Option.[Str].None
     }
-    if (!str_starts_with(trimmed, prefix)) or (!str_ends_with(trimmed, BOUNDARY_SUFFIX)) {
+    if (!str_starts_with(clean, prefix)) or (!str_ends_with(clean, BOUNDARY_SUFFIX)) {
         return Option.[Str].None
     }
-    Option.[Str].Some(Slice.sub(trimmed, pn, tn - sn))
+    Option.[Str].Some(Slice.sub(clean, pn, tn - sn))
 }
 
 fn next_line_span(input: Str, start: usize) -> (usize, usize) {
     let n = Slice.len(input)
     var end = start
     loop {
-        if (end >= n) or (input[end] == '\n') {
+        if (end >= n) or (input[end] == '\n') or (input[end] == '\r') {
             break
         }
         end = end + 1usize
     }
-    let next_pos = if end < n { end + 1usize } else { n }
+    var next_pos = end
+    if end < n {
+        if (input[end] == '\r') and ((end + 1usize) < n) and (input[end + 1usize] == '\n') {
+            next_pos = end + 2usize
+        } else {
+            next_pos = end + 1usize
+        }
+    }
     (end, next_pos)
 }
 
-fn decode_next_block(input: Str, inout pos: usize) -> Option[PemBlock] needs Alloc fails PemError {
+fn decode_next_block(input: Str, inout pos: usize, in opts: PemOptions) -> Option[PemBlock] needs Alloc fails PemError {
     let n = Slice.len(input)
+    if pos >= n {
+        return Option.[PemBlock].None
+    }
     var found_begin = false
     var begin_label = String.new()
-    loop {
-        if pos >= n {
-            break
-        }
+    if opts.strict {
         let span = next_line_span(input, pos)
         let line = Slice.sub(input, pos, span.0)
         pos = span.1
-        match extract_boundary_label(line, BEGIN_PREFIX) {
+        match extract_boundary_label(line, BEGIN_PREFIX, true) {
             .Some(lbl) => {
                 if !is_valid_label(lbl) {
                     fail PemError.InvalidLabel
                 }
                 found_begin = true
                 begin_label = String.from_str(lbl)
+            }
+            .None => {
+                // Distinguish leading or trailing whitespace from completely missing BEGIN markers.
+                let stripped = strip_single_cr(line)
+                let trimmed_h = trim_hws(stripped)
+                if str_starts_with(trimmed_h, BEGIN_PREFIX) or (Slice.len(trimmed_h) == 0usize) {
+                    fail PemError.InvalidWhitespace
+                }
+                if (Slice.len(stripped) > 0usize) and ((stripped[0usize] == ' ') or (stripped[0usize] == '\t')) {
+                    fail PemError.InvalidWhitespace
+                }
+                fail PemError.MissingBegin
+            }
+        }
+    } else {
+        loop {
+            if pos >= n {
                 break
             }
-            .None => {},
+            let span = next_line_span(input, pos)
+            let line = Slice.sub(input, pos, span.0)
+            pos = span.1
+            match extract_boundary_label(line, BEGIN_PREFIX, false) {
+                .Some(lbl) => {
+                    if !is_valid_label(lbl) {
+                        fail PemError.InvalidLabel
+                    }
+                    found_begin = true
+                    begin_label = String.from_str(lbl)
+                    break
+                }
+                .None => {},
+            }
         }
     }
     if !found_begin {
         return Option.[PemBlock].None
     }
 
+    var headers = Vec.[PemHeader].new()
     var b64_buf = Vec.[u8].new()
     var found_end = false
+    var in_headers = false
+    var checked_first_body_line = false
+    var saw_short_strict_line = false
+    var saw_pad_strict_line = false
+
     loop {
         if pos >= n {
             break
@@ -244,8 +494,11 @@ fn decode_next_block(input: Str, inout pos: usize) -> Option[PemBlock] needs All
         let span = next_line_span(input, pos)
         let line = Slice.sub(input, pos, span.0)
         pos = span.1
-        match extract_boundary_label(line, END_PREFIX) {
+        match extract_boundary_label(line, END_PREFIX, opts.strict) {
             .Some(end_lbl) => {
+                if in_headers {
+                    fail PemError.InvalidHeader
+                }
                 if end_lbl != String.as_str(begin_label) {
                     fail PemError.LabelMismatch
                 }
@@ -253,15 +506,85 @@ fn decode_next_block(input: Str, inout pos: usize) -> Option[PemBlock] needs All
                 break
             }
             .None => {
-                let trimmed = trim_line_end(line)
-                if str_starts_with(trimmed, END_PREFIX) {
+                let clean = if opts.strict { strip_single_cr(line) } else { trim_line_end(line) }
+                if str_starts_with(clean, END_PREFIX) {
+                    if opts.strict {
+                        let lax = extract_boundary_label(line, END_PREFIX, false)
+                        match lax {
+                            .Some(_) => {
+                                fail PemError.InvalidWhitespace
+                            }
+                            .None => {
+                                fail PemError.LabelMismatch
+                            }
+                        }
+                    }
                     fail PemError.LabelMismatch
                 }
-                let ln = Slice.len(line)
-                for i in 0usize..ln {
-                    let ch = line[i]
-                    if (ch != ' ') and (ch != '\t') and (ch != '\r') and (ch != '\n') {
+                if (!checked_first_body_line) and opts.allow_headers {
+                    checked_first_body_line = true
+                    match find_colon(clean) {
+                        .Some(_) => {
+                            in_headers = true
+                        }
+                        .None => {},
+                    }
+                }
+                if in_headers {
+                    if Slice.len(clean) == 0usize {
+                        in_headers = false
+                        continue
+                    }
+                    match find_colon(clean) {
+                        .Some(colon) => {
+                            let key = Slice.sub(clean, 0usize, colon)
+                            if !is_valid_header_key(key) {
+                                fail PemError.InvalidHeader
+                            }
+                            let val = trim_hws(Slice.sub(clean, colon + 1usize, Slice.len(clean)))
+                            Vec.push(inout headers, PemHeader.new(key, val))
+                        }
+                        .None => {
+                            fail PemError.InvalidHeader
+                        }
+                    }
+                    continue
+                }
+                if opts.strict {
+                    let cn = Slice.len(clean)
+                    if (cn == 0usize) or (cn > PEM_LINE_WIDTH) {
+                        fail PemError.InvalidLineLength
+                    }
+                    if saw_short_strict_line {
+                        fail PemError.InvalidLineLength
+                    }
+                    if saw_pad_strict_line {
+                        fail PemError.InvalidBase64
+                    }
+                    var line_has_pad = false
+                    for i in 0usize..cn {
+                        let ch = clean[i]
+                        if (ch == ' ') or (ch == '\t') or (ch == '\r') or (ch == '\n') {
+                            fail PemError.InvalidWhitespace
+                        }
+                        if ch == '=' {
+                            line_has_pad = true
+                        }
                         Vec.push(inout b64_buf, ch)
+                    }
+                    if cn < PEM_LINE_WIDTH {
+                        saw_short_strict_line = true
+                    }
+                    if line_has_pad {
+                        saw_pad_strict_line = true
+                    }
+                } else {
+                    let ln = Slice.len(line)
+                    for i in 0usize..ln {
+                        let ch = line[i]
+                        if (ch != ' ') and (ch != '\t') and (ch != '\r') and (ch != '\n') {
+                            Vec.push(inout b64_buf, ch)
+                        }
                     }
                 }
             }
@@ -274,23 +597,50 @@ fn decode_next_block(input: Str, inout pos: usize) -> Option[PemBlock] needs All
     let der = base64.decode(Vec.as_slice(b64_buf)) catch |_| {
         fail PemError.InvalidBase64
     }
-    Option.[PemBlock].Some(PemBlock.{ label: move begin_label, der: move der })
+    Option.[PemBlock].Some(PemBlock.{
+        label: move begin_label,
+        der: move der,
+        headers: move headers,
+    })
 }
 
-// Encodes block into RFC 7468 PEM text with 64-character wrapped Base64 lines.
-pub fn encode(in block: PemBlock) -> String needs Alloc fails PemError {
+// Encodes block into PEM text using explicit encoding options (LF or CRLF line endings).
+pub fn encode_with_options(in block: PemBlock, in opts: PemOptions) -> String needs Alloc fails PemError {
     let lbl = String.as_str(block.label)
     if !is_valid_label(lbl) {
         fail PemError.InvalidLabel
     }
+    let hn = Vec.len(block.headers)
+    if (hn > 0usize) and (!opts.allow_headers) {
+        fail PemError.InvalidHeader
+    }
+    for i in 0usize..hn {
+        if (!is_valid_header_key(String.as_str(block.headers[i].key))) or
+            (!is_valid_header_value(String.as_str(block.headers[i].value))) {
+            fail PemError.InvalidHeader
+        }
+    }
+    let eol: Str = if opts.crlf { "\r\n" } else { "\n" }
     let b64 = base64.encode(Vec.as_slice(block.der))
     let b64_s = String.as_str(b64)
     let b64_len = Slice.len(b64_s)
 
-    var out = String.with_capacity(b64_len + (Slice.len(lbl) * 2usize) + 48usize)
+    var out = String.with_capacity(b64_len + (Slice.len(lbl) * 2usize) + 64usize)
     String.push_str(inout out, BEGIN_PREFIX)
     String.push_str(inout out, lbl)
-    String.push_str(inout out, "-----\n")
+    String.push_str(inout out, BOUNDARY_SUFFIX)
+    String.push_str(inout out, eol)
+
+    if hn > 0usize {
+        for i in 0usize..hn {
+            String.push_str(inout out, String.as_str(block.headers[i].key))
+            String.push_str(inout out, ": ")
+            String.push_str(inout out, String.as_str(block.headers[i].value))
+            String.push_str(inout out, eol)
+        }
+        String.push_str(inout out, eol)
+    }
+
     var off: usize = 0usize
     loop {
         if off >= b64_len {
@@ -299,46 +649,93 @@ pub fn encode(in block: PemBlock) -> String needs Alloc fails PemError {
         let rem = b64_len - off
         let step = if rem < PEM_LINE_WIDTH { rem } else { PEM_LINE_WIDTH }
         String.push_str(inout out, Slice.sub(b64_s, off, off + step))
-        String.push_str(inout out, "\n")
+        String.push_str(inout out, eol)
         off = off + step
     }
     String.push_str(inout out, END_PREFIX)
     String.push_str(inout out, lbl)
-    String.push_str(inout out, "-----\n")
+    String.push_str(inout out, BOUNDARY_SUFFIX)
+    String.push_str(inout out, eol)
     move out
 }
 
-// Encodes a sequence of PEM blocks into concatenated RFC 7468 PEM text.
-pub fn encode_all(blocks: view [PemBlock]) -> String needs Alloc fails PemError {
+// Encodes block into RFC 7468 PEM text with 64-character wrapped Base64 lines and LF endings.
+pub fn encode(in block: PemBlock) -> String needs Alloc fails PemError {
+    let opts = PemOptions.default()
+    encode_with_options(in block, in opts)?
+}
+
+// Encodes block into RFC 7468 PEM text with 64-character wrapped Base64 lines and CRLF endings.
+pub fn encode_crlf(in block: PemBlock) -> String needs Alloc fails PemError {
+    let opts = PemOptions.crlf()
+    encode_with_options(in block, in opts)?
+}
+
+// Encodes a sequence of PEM blocks into concatenated PEM text using explicit options.
+pub fn encode_all_with_options(blocks: view [PemBlock], in opts: PemOptions) -> String needs Alloc fails PemError {
     var out = String.new()
     let n = Slice.len(blocks)
     for i in 0usize..n {
-        let part = encode(in blocks[i])?
+        let part = encode_with_options(in blocks[i], in opts)?
         String.push_str(inout out, String.as_str(part))
     }
     move out
 }
 
-// Decodes the first RFC 7468 PEM block in input, failing with MissingBegin if none is present.
-pub fn decode(input: Str) -> PemBlock needs Alloc fails PemError {
-    var pos: usize = 0usize
-    match decode_next_block(input, inout pos)? {
-        .Some(blk) => move blk,
-        .None => fail PemError.MissingBegin,
-    }
+// Encodes a sequence of PEM blocks into concatenated RFC 7468 PEM text.
+pub fn encode_all(blocks: view [PemBlock]) -> String needs Alloc fails PemError {
+    let opts = PemOptions.default()
+    encode_all_with_options(blocks, in opts)?
 }
 
-// Decodes all RFC 7468 PEM blocks in input in document order.
-pub fn decode_all(input: Str) -> Vec[PemBlock] needs Alloc fails PemError {
+// Decodes a single PEM block using explicit PemOptions.
+pub fn decode_with_options(input: Str, in opts: PemOptions) -> PemBlock needs Alloc fails PemError {
+    let n = Slice.len(input)
+    if n == 0usize {
+        fail PemError.MissingBegin
+    }
+    var pos: usize = 0usize
+    let blk = match decode_next_block(input, inout pos, in opts)? {
+        .Some(b) => move b,
+        .None => {
+            fail PemError.MissingBegin
+        }
+    }
+    if opts.strict and (pos < n) {
+        fail PemError.InvalidWhitespace
+    }
+    move blk
+}
+
+// Strictly decodes a single RFC 7468 Section 3 PEM block with exact 64-char lines and no stray text.
+pub fn decode_strict(input: Str) -> PemBlock needs Alloc fails PemError {
+    let opts = PemOptions.strict()
+    decode_with_options(input, in opts)?
+}
+
+// Decodes the first RFC 7468 PEM block in input, failing with MissingBegin if none is present.
+pub fn decode(input: Str) -> PemBlock needs Alloc fails PemError {
+    let opts = PemOptions.default()
+    decode_with_options(input, in opts)?
+}
+
+// Decodes all PEM blocks in input in document order using explicit PemOptions.
+pub fn decode_all_with_options(input: Str, in opts: PemOptions) -> Vec[PemBlock] needs Alloc fails PemError {
     var out = Vec.[PemBlock].new()
     var pos: usize = 0usize
     loop {
-        match decode_next_block(input, inout pos)? {
+        match decode_next_block(input, inout pos, in opts)? {
             .Some(blk) => Vec.push(inout out, move blk),
             .None => { break }
         }
     }
     move out
+}
+
+// Decodes all RFC 7468 PEM blocks in input in document order.
+pub fn decode_all(input: Str) -> Vec[PemBlock] needs Alloc fails PemError {
+    let opts = PemOptions.default()
+    decode_all_with_options(input, in opts)?
 }
 
 fn verify_pem_all() needs Alloc {
@@ -355,7 +752,6 @@ fn verify_pem_all() needs Alloc {
     let enc_s = String.as_str(encoded)
     assert(str_starts_with(enc_s, "-----BEGIN CERTIFICATE-----\n"))
     assert(str_ends_with(enc_s, "-----END CERTIFICATE-----\n"))
-    // 64 DER bytes -> 88 Base64 chars -> 64 chars on line 2 + 24 chars on line 3.
     let line2_start = 28usize
     assert(enc_s[line2_start + 64usize] == '\n')
 
@@ -366,6 +762,103 @@ fn verify_pem_all() needs Alloc {
     assert(PemBlock.eq(in blk, in decoded))
     assert(PemBlock.label(in decoded) == "CERTIFICATE")
     assert(PemBlock.der(in decoded) == Vec.as_slice(payload))
+
+    // Strict RFC 7468 Section 3 accepts canonical LF and CRLF output.
+    let strict_ok = decode_strict(enc_s) catch |_| {
+        assert(false)
+        PemBlock.from_bytes("ERR", "")
+    }
+    assert(PemBlock.eq(in blk, in strict_ok))
+
+    let crlf_pem = encode_crlf(in blk) catch |_| {
+        assert(false)
+        String.new()
+    }
+    let crlf_s = String.as_str(crlf_pem)
+    assert(str_starts_with(crlf_s, "-----BEGIN CERTIFICATE-----\r\n"))
+    assert(str_ends_with(crlf_s, "-----END CERTIFICATE-----\r\n"))
+    let strict_crlf = decode_strict(crlf_s) catch |_| {
+        assert(false)
+        PemBlock.from_bytes("ERR", "")
+    }
+    assert(PemBlock.eq(in blk, in strict_crlf))
+
+    // Strict rejects short non-final line, leading/trailing whitespace, and in-body whitespace.
+    var saw_short_line = false
+    let _ = decode_strict("-----BEGIN TEST-----\nZm9v\nYmFy\n-----END TEST-----\n") catch |e| {
+        saw_short_line = PemError.eq(in e, in PemError.InvalidLineLength)
+        PemBlock.from_bytes("ERR", "")
+    }
+    assert(saw_short_line)
+
+    var saw_lead_ws = false
+    let _ = decode_strict(" \n-----BEGIN TEST-----\nZm9v\n-----END TEST-----\n") catch |e| {
+        saw_lead_ws = PemError.eq(in e, in PemError.InvalidWhitespace)
+        PemBlock.from_bytes("ERR", "")
+    }
+    assert(saw_lead_ws)
+
+    var saw_trail_ws = false
+    let _ = decode_strict("-----BEGIN TEST-----\nZm9v\n-----END TEST-----\n \n") catch |e| {
+        saw_trail_ws = PemError.eq(in e, in PemError.InvalidWhitespace)
+        PemBlock.from_bytes("ERR", "")
+    }
+    assert(saw_trail_ws)
+
+    var saw_body_ws = false
+    let _ = decode_strict("-----BEGIN TEST-----\nZm 9v\n-----END TEST-----\n") catch |e| {
+        saw_body_ws = PemError.eq(in e, in PemError.InvalidWhitespace)
+        PemBlock.from_bytes("ERR", "")
+    }
+    assert(saw_body_ws)
+
+    // RFC 1421 encapsulated headers round-trip (Proc-Type and DEK-Info).
+    var enc_key = PemBlock.from_bytes("RSA PRIVATE KEY", "secret-key-der")
+    PemBlock.add_header(inout enc_key, "Proc-Type", "4,ENCRYPTED")
+    PemBlock.add_header(inout enc_key, "DEK-Info", "AES-128-CBC,0123456789ABCDEF0123456789ABCDEF")
+    let rfc1421_txt = encode(in enc_key) catch |_| {
+        assert(false)
+        String.new()
+    }
+    let rfc1421_dec = decode(String.as_str(rfc1421_txt)) catch |_| {
+        assert(false)
+        PemBlock.from_bytes("ERR", "")
+    }
+    assert(PemBlock.eq(in enc_key, in rfc1421_dec))
+    assert(Slice.len(PemBlock.headers(in rfc1421_dec)) == 2usize)
+    match PemBlock.header(in rfc1421_dec, "Proc-Type") {
+        .Some(v) => assert(v == "4,ENCRYPTED"),
+        .None => assert(false),
+    }
+    match PemBlock.header(in rfc1421_dec, "DEK-Info") {
+        .Some(v) => assert(v == "AES-128-CBC,0123456789ABCDEF0123456789ABCDEF"),
+        .None => assert(false),
+    }
+
+    // Strict encoding rejects blocks that carry RFC 1421 headers when allow_headers is false.
+    var saw_strict_enc_hdr = false
+    let strict_opts = PemOptions.strict()
+    let _ = encode_with_options(in enc_key, in strict_opts) catch |e| {
+        saw_strict_enc_hdr = PemError.eq(in e, in PemError.InvalidHeader)
+        String.new()
+    }
+    assert(saw_strict_enc_hdr)
+
+    // Bare CR line endings decode cleanly per RFC 7468 Section 3.
+    let cr_pem = "-----BEGIN TEST-----\rZm9vYmFy\r-----END TEST-----\r"
+    let cr_dec = decode_strict(cr_pem) catch |_| {
+        assert(false)
+        PemBlock.from_bytes("ERR", "")
+    }
+    assert((PemBlock.label(in cr_dec) == "TEST") and (PemBlock.der(in cr_dec) == "foobar"))
+
+    // Malformed RFC 1421 header without blank separator line fails with InvalidHeader.
+    var saw_bad_hdr = false
+    let _ = decode("-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nZm9v\n-----END RSA PRIVATE KEY-----\n") catch |e| {
+        saw_bad_hdr = PemError.eq(in e, in PemError.InvalidHeader)
+        PemBlock.from_bytes("ERR", "")
+    }
+    assert(saw_bad_hdr)
 
     // 2. Empty DER payload round-trip.
     let empty_blk = PemBlock.from_bytes("PUBLIC KEY", "")
@@ -387,7 +880,7 @@ fn verify_pem_all() needs Alloc {
     assert(PemBlock.eq(in chain_out[0usize], in b1))
     assert(PemBlock.eq(in chain_out[1usize], in b2))
 
-    // Exact 48-byte DER payload produces a single 64-character Base64 line with no second payload line.
+    // Exact 48-byte DER payload produces a single 64-character Base64 line.
     var exact48 = Vec.[u8].with_capacity(48usize)
     for i in 0usize..48usize {
         Vec.push(inout exact48, u8.trunc(i + 1usize))
@@ -398,7 +891,6 @@ fn verify_pem_all() needs Alloc {
         String.new()
     }
     let pem48_s = String.as_str(pem48)
-    // "-----BEGIN KEY-----\n" (20) + 64 Base64 chars + "\n" (1) + "-----END KEY-----\n" (18) = 103 bytes.
     assert(Slice.len(pem48_s) == 103usize)
     assert(pem48_s[20usize + 64usize] == '\n')
     let dec48 = decode(pem48_s) catch |_| {
@@ -407,7 +899,7 @@ fn verify_pem_all() needs Alloc {
     }
     assert(PemBlock.eq(in blk48, in dec48))
 
-    // Whitespace inside Base64 payload lines is ignored during decode.
+    // Whitespace inside Base64 payload lines is ignored during lax decode.
     let ws_pem = "-----BEGIN TEST-----\r\n  Zm 9v \t YmFy \r\n-----END TEST-----\r\n"
     let ws_dec = decode(ws_pem) catch |_| {
         assert(false)
@@ -415,7 +907,7 @@ fn verify_pem_all() needs Alloc {
     }
     assert((PemBlock.label(in ws_dec) == "TEST") and (PemBlock.der(in ws_dec) == "foobar"))
 
-    // Empty input to decode_all returns an empty vector. Single decode fails with MissingBegin.
+    // Error cases.
     let none_all = decode_all("just comments\nno pem here\n") catch |_| Vec.[PemBlock].new()
     assert(Vec.is_empty(none_all))
 
@@ -440,7 +932,6 @@ fn verify_pem_all() needs Alloc {
     }
     assert(saw_mismatch)
 
-    // Malformed END boundary with trailing non-whitespace garbage must fail explicitly.
     var saw_end_garbage = false
     let _ = decode("-----BEGIN ALPHA-----\nZm9v\n-----END ALPHA-----garbage\n-----END ALPHA-----\n") catch |e| {
         saw_end_garbage = PemError.eq(e, PemError.LabelMismatch)

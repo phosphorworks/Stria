@@ -11,7 +11,7 @@ import std/unicode/case as ucase
 const NODE_NONE: u32 = 0xFFFFFFFFu32
 const REPEAT_INF: u32 = 0xFFFFFFFFu32
 const INVALID_CP: u32 = 0xFFFFFFFFu32
-const SLOT_NONE: usize = 0xFFFFFFFFFFFFFFFFusize
+const SLOT_NONE: usize = ~0usize
 
 const MAX_PATTERN_LEN: usize = 65536usize
 const MAX_NESTING_DEPTH: usize = 64usize
@@ -363,6 +363,40 @@ fn parse_hex2(pat: Str, inout pos: usize) -> u32 fails RegexError {
     (hi << 4u32) | lo
 }
 
+fn parse_unicode_brace_escape(pat: Str, inout pos: usize) -> u32 fails RegexError {
+    let n = Slice.len(pat)
+    if (pos >= n) or (pat[pos] != '{') {
+        fail RegexError.InvalidEscape
+    }
+    pos = pos + 1usize
+    var cp: u32 = 0u32
+    var digits: usize = 0usize
+    loop {
+        if pos >= n {
+            fail RegexError.InvalidEscape
+        }
+        let ch = pat[pos]
+        if ch == '}' {
+            pos = pos + 1usize
+            break
+        }
+        if digits >= 6usize {
+            fail RegexError.InvalidEscape
+        }
+        let nib = hex_val(ch)?
+        cp = (cp << 4u32) | nib
+        digits = digits + 1usize
+        pos = pos + 1usize
+    }
+    if (digits == 0usize) or (cp > 0x10FFFFu32) {
+        fail RegexError.InvalidEscape
+    }
+    if (cp >= 0xD800u32) and (cp <= 0xDFFFu32) {
+        fail RegexError.InvalidEscape
+    }
+    cp
+}
+
 fn push_node(inout p: Parser, node: AstNode) -> u32 needs Alloc fails RegexError {
     let n = Vec.len(p.nodes)
     if n >= MAX_AST_NODES {
@@ -643,6 +677,10 @@ fn parse_class_atom(pat: Str, inout pos: usize) -> ClassAtom fails RegexError {
             let cp = parse_hex2(pat, inout pos)?
             return ClassAtom.{ is_single: true, is_unicode: false, unicode_neg: false, cp: cp, shorthand: 0u8 }
         }
+        if esc == 'u' {
+            let cp = parse_unicode_brace_escape(pat, inout pos)?
+            return ClassAtom.{ is_single: true, is_unicode: false, unicode_neg: false, cp: cp, shorthand: 0u8 }
+        }
         if (esc == 'p') or (esc == 'P') {
             let prop_id = parse_unicode_prop(pat, inout pos)?
             return ClassAtom.{
@@ -750,6 +788,10 @@ fn parse_escape_atom(pat: Str, inout p: Parser, inout ranges: Vec[CharRange]) ->
     }
     if esc == 'x' {
         let cp = parse_hex2(pat, inout p.pos)?
+        return push_flagged_leaf(inout p, AstKind.Char, cp, 0u32, false)?
+    }
+    if esc == 'u' {
+        let cp = parse_unicode_brace_escape(pat, inout p.pos)?
         return push_flagged_leaf(inout p, AstKind.Char, cp, 0u32, false)?
     }
     if esc == 'A' {
@@ -1404,14 +1446,20 @@ fn is_word_boundary(text: Str, pos: usize) -> bool {
 }
 
 fn fold_cp(cp: u32) -> u32 {
-    if (cp == 0x0130u32) or (cp == 0x0131u32) {
-        return cp
-    }
-    ucase.to_lower_char(ucase.to_upper_char(cp))
+    ucase.fold_char(cp)
 }
 
 fn is_unicode_titlecase(cp: u32) -> bool {
-    (cp == 0x01C5u32) or (cp == 0x01C8u32) or (cp == 0x01CBu32) or (cp == 0x01F2u32)
+    (cp == 0x01C5u32) or
+        (cp == 0x01C8u32) or
+        (cp == 0x01CBu32) or
+        (cp == 0x01F2u32) or
+        ((cp >= 0x1F88u32) and (cp <= 0x1F8Fu32)) or
+        ((cp >= 0x1F98u32) and (cp <= 0x1F9Fu32)) or
+        ((cp >= 0x1FA8u32) and (cp <= 0x1FAFu32)) or
+        (cp == 0x1FBCu32) or
+        (cp == 0x1FCCu32) or
+        (cp == 0x1FFCu32)
 }
 
 fn is_unicode_lu(cp: u32) -> bool {
@@ -1419,6 +1467,10 @@ fn is_unicode_lu(cp: u32) -> bool {
         return true
     }
     if is_unicode_titlecase(cp) {
+        return false
+    }
+    // Exclude non-letter cased Roman numerals (Nl) and circled Latin symbols (So).
+    if ((cp >= 0x2160u32) and (cp <= 0x216Fu32)) or ((cp >= 0x24B6u32) and (cp <= 0x24CFu32)) {
         return false
     }
     if ucase.to_lower_char(cp) != cp {
@@ -1432,6 +1484,12 @@ fn is_unicode_ll(cp: u32) -> bool {
         return true
     }
     if is_unicode_titlecase(cp) {
+        return false
+    }
+    // Exclude non-letter cased combining mark (Mn), Roman numerals (Nl), and circled symbols (So).
+    if (cp == 0x0345u32) or
+        ((cp >= 0x2170u32) and (cp <= 0x217Fu32)) or
+        ((cp >= 0x24D0u32) and (cp <= 0x24E9u32)) {
         return false
     }
     if ucase.to_upper_char(cp) != cp {
@@ -2493,8 +2551,9 @@ impl Regex {
     }
 
     // Compiles a regular expression pattern into a linear-time Thompson NFA program.
+    // Supports greedy and lazy quantifiers (*?, +?, ??, {m,n}?, {m,}?, {m}?).
+    // Supports '\xHH' and '\u{X}'..'\u{XXXXXX}' Unicode scalar escapes.
     // Escape literal ']' as '\]' inside [...] or [^...].
-    // Escape '\xHH' matches Unicode scalars U+0000 through U+00FF.
     // Shorthands '\d', '\w', '\s', and '\b' match ASCII characters only.
     // Wildcard '.' matches any Unicode scalar value except '\n' unless flag 's' is active.
     pub fn compile(pattern: Str) -> Self needs Alloc fails RegexError {
@@ -4347,4 +4406,178 @@ test "regex new features pass strict TestingAllocator leak checks" {
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
         assert(false)
     })
+}
+
+test "regex lazy quantifiers unicode brace escapes and lazy redos immunity" {
+    // Lazy vs greedy capture spans on "<a><b>".
+    let re_tag_greedy = compile("<(.*)>") catch |_| {
+        assert(false)
+        return
+    }
+    let re_tag_lazy = compile("<(.*?)>") catch |_| {
+        assert(false)
+        return
+    }
+    let tags: Str = "<a><b>"
+    match captures(in re_tag_greedy, tags) {
+        .Some(c) => {
+            assert(Match.as_str(Captures.full(in c), tags) == "<a><b>")
+            match Captures.get_str(in c, 1usize, tags) {
+                .Some(s) => assert(s == "a><b"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+    match captures(in re_tag_lazy, tags) {
+        .Some(c) => {
+            assert(Match.as_str(Captures.full(in c), tags) == "<a>")
+            match Captures.get_str(in c, 1usize, tags) {
+                .Some(s) => assert(s == "a"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+    let all_tags = find_all(in re_tag_lazy, tags)
+    assert(Vec.len(all_tags) == 2usize)
+    assert(match_slice(tags, all_tags[0usize]) == "<a>")
+    assert(match_slice(tags, all_tags[1usize]) == "<b>")
+
+    // Lazy {m,}? and {m}? quantifiers plus nested lazy and greedy groups.
+    let re_atleast_lazy = compile("a{2,}?") catch |_| {
+        assert(false)
+        return
+    }
+    match find(in re_atleast_lazy, "aaaaa") {
+        .Some(m) => assert((m.start == 0usize) and (m.end == 2usize)),
+        .None => assert(false),
+    }
+    let re_exact_lazy = compile("a{2}?") catch |_| {
+        assert(false)
+        return
+    }
+    match find(in re_exact_lazy, "aaaaa") {
+        .Some(m) => assert((m.start == 0usize) and (m.end == 2usize)),
+        .None => assert(false),
+    }
+    let re_nested_lg = compile("(a+?)(a+)") catch |_| {
+        assert(false)
+        return
+    }
+    match captures(in re_nested_lg, "aaaa") {
+        .Some(c) => {
+            match Captures.get_str(in c, 1usize, "aaaa") {
+                .Some(s) => assert(s == "a"),
+                .None => assert(false),
+            }
+            match Captures.get_str(in c, 2usize, "aaaa") {
+                .Some(s) => assert(s == "aaa"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+    let re_nested_gl = compile("(a+)(a+?)") catch |_| {
+        assert(false)
+        return
+    }
+    match captures(in re_nested_gl, "aaaa") {
+        .Some(c) => {
+            match Captures.get_str(in c, 1usize, "aaaa") {
+                .Some(s) => assert(s == "aaa"),
+                .None => assert(false),
+            }
+            match Captures.get_str(in c, 2usize, "aaaa") {
+                .Some(s) => assert(s == "a"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+
+    // Unicode \u{XXXX} escapes in atoms, character classes, and case-insensitive mode.
+    let re_u_alpha = compile("\\u{03B1}\\u{1F600}") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(in re_u_alpha, "go α😀 end"))
+    assert(!is_match(in re_u_alpha, "go β😀 end"))
+
+    let re_u_range = compile("^[\\u{03B1}-\\u{03C9}]+$") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(in re_u_range, "αβγδε"))
+    assert(!is_match(in re_u_range, "abc"))
+
+    let re_u_ci = compile("(?i)\\u{03B1}\\u{10400}") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(in re_u_ci, "Α𐐨"))
+
+    let re_u_zero = compile("\\u{0}") catch |_| {
+        assert(false)
+        return
+    }
+    let nul_buf: [u8; 1] = [0u8]
+    assert(is_match(in re_u_zero, Slice.as_view(nul_buf)))
+
+    // Invalid \u{...} escapes fail with InvalidEscape.
+    expect_compile_err("\\u{}", RegexError.InvalidEscape)
+    expect_compile_err("\\u{D800}", RegexError.InvalidEscape)
+    expect_compile_err("\\u{DFFF}", RegexError.InvalidEscape)
+    expect_compile_err("\\u{110000}", RegexError.InvalidEscape)
+    expect_compile_err("\\u{0000041}", RegexError.InvalidEscape)
+    expect_compile_err("\\u{03G1}", RegexError.InvalidEscape)
+    expect_compile_err("\\u{03B1", RegexError.InvalidEscape)
+    expect_compile_err("\\u03B1", RegexError.InvalidEscape)
+    expect_compile_err("[\\u{D800}]", RegexError.InvalidEscape)
+    expect_compile_err("[\\u{110000}]", RegexError.InvalidEscape)
+
+    // Linear-time ReDoS immunity on lazy nested quantifiers.
+    let re_lazy_evil = compile("(a+?)+b") catch |_| {
+        assert(false)
+        return
+    }
+    let re_lazy_null = compile("(a*?)+?b") catch |_| {
+        assert(false)
+        return
+    }
+    var hundred_a = String.with_capacity(101usize)
+    for _ in 0usize..100usize {
+        String.push_str(inout hundred_a, "a")
+    }
+    assert(!is_match(in re_lazy_evil, String.as_str(hundred_a)))
+    assert(!is_match(in re_lazy_null, String.as_str(hundred_a)))
+    String.push_str(inout hundred_a, "b")
+    assert(is_match(in re_lazy_evil, String.as_str(hundred_a)))
+    assert(is_match(in re_lazy_null, String.as_str(hundred_a)))
+
+    // Non-letter cased symbols, Roman numerals, and combining marks must not match \p{Lu}, \p{Ll}, or \p{L}.
+    let re_lu = compile("^\\p{Lu}$") catch |_| {
+        assert(false)
+        return
+    }
+    let re_ll = compile("^\\p{Ll}$") catch |_| {
+        assert(false)
+        return
+    }
+    let re_l = compile("^\\p{L}$") catch |_| {
+        assert(false)
+        return
+    }
+    let non_letters: [Str; 5] = [
+        "\xE2\x85\xA0",
+        "\xE2\x92\xB6",
+        "\xCD\x85",
+        "\xE2\x85\xB0",
+        "\xE2\x93\x90",
+    ]
+    for i in 0usize..5usize {
+        assert(!is_match(in re_lu, non_letters[i]))
+        assert(!is_match(in re_ll, non_letters[i]))
+        assert(!is_match(in re_l, non_letters[i]))
+    }
 }
