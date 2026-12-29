@@ -3,30 +3,172 @@
 
 module std/sys/mmap
 
-// Targets Linux x86-64 via std/os/linux.
+// Cross-OS virtual memory mappings (mmap on POSIX, VirtualAlloc/VirtualProtect/VirtualFree on Windows)
+// and Linux memfd with fcntl file sealing support.
 
+import std/os/errno as errno
+
+@target(os = .Linux)
 import std/os/linux as linux
 
-pub const PAGE_SIZE: usize = 4096usize
-pub const PROT_NONE: i32 = linux.PROT_NONE
-pub const PROT_READ: i32 = linux.PROT_READ
-pub const PROT_WRITE: i32 = linux.PROT_WRITE
-pub const PROT_EXEC: i32 = linux.PROT_EXEC
-pub const MAP_SHARED: i32 = linux.MAP_SHARED
-pub const MAP_PRIVATE: i32 = linux.MAP_PRIVATE
-pub const MAP_ANONYMOUS: i32 = linux.MAP_ANONYMOUS
-pub const MFD_CLOEXEC: u32 = linux.MFD_CLOEXEC
-pub const MFD_ALLOW_SEALING: u32 = linux.MFD_ALLOW_SEALING
-pub const MADV_NORMAL: i32 = linux.MADV_NORMAL
-pub const MADV_RANDOM: i32 = linux.MADV_RANDOM
-pub const MADV_SEQUENTIAL: i32 = linux.MADV_SEQUENTIAL
-pub const MADV_WILLNEED: i32 = linux.MADV_WILLNEED
-pub const MADV_DONTNEED: i32 = linux.MADV_DONTNEED
-pub const MADV_FREE: i32 = linux.MADV_FREE
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
 
-const PAGE_MASK: usize = 4095usize
-const MAX_USIZE: usize = 0xFFFF_FFFF_FFFF_FFFFusize
+@target(os = .MacOS)
+import std/os/macos as macos
+
+@target(os = .Windows)
+import std/os/windows as windows
+
+pub const PAGE_SIZE: usize = if (target.os == .MacOS) and (target.arch == .Aarch64) {
+    16384usize
+} else {
+    4096usize
+}
+pub const PROT_NONE: i32 = 0
+pub const PROT_READ: i32 = 1
+pub const PROT_WRITE: i32 = 2
+pub const PROT_EXEC: i32 = 4
+
+pub const MAP_SHARED: i32 = match target.os {
+    .Linux => linux.MAP_SHARED,
+    .FreeBSD => freebsd.MAP_SHARED,
+    .MacOS => macos.MAP_SHARED,
+    .Windows => 1,
+    .Wasi => 1,
+}
+
+pub const MAP_PRIVATE: i32 = match target.os {
+    .Linux => linux.MAP_PRIVATE,
+    .FreeBSD => freebsd.MAP_PRIVATE,
+    .MacOS => macos.MAP_PRIVATE,
+    .Windows => 2,
+    .Wasi => 2,
+}
+
+pub const MAP_ANONYMOUS: i32 = match target.os {
+    .Linux => linux.MAP_ANONYMOUS,
+    .FreeBSD => freebsd.MAP_ANONYMOUS,
+    .MacOS => macos.MAP_ANONYMOUS,
+    .Windows => 32,
+    .Wasi => 32,
+}
+
+pub const MFD_CLOEXEC: u32 = 1u32
+pub const MFD_ALLOW_SEALING: u32 = 2u32
+
+// Linux memfd sealing flags for MemFd.add_seals and MemFd.get_seals.
+pub const F_SEAL_SEAL: u32 = 0x0001u32
+pub const F_SEAL_SHRINK: u32 = 0x0002u32
+pub const F_SEAL_GROW: u32 = 0x0004u32
+pub const F_SEAL_WRITE: u32 = 0x0008u32
+pub const F_SEAL_FUTURE_WRITE: u32 = 0x0010u32
+
+pub const MADV_NORMAL: i32 = match target.os {
+    .Linux => linux.MADV_NORMAL,
+    .FreeBSD => freebsd.MADV_NORMAL,
+    .MacOS => macos.MADV_NORMAL,
+    .Windows => 0,
+    .Wasi => 0,
+}
+
+pub const MADV_RANDOM: i32 = match target.os {
+    .Linux => linux.MADV_RANDOM,
+    .FreeBSD => freebsd.MADV_RANDOM,
+    .MacOS => macos.MADV_RANDOM,
+    .Windows => 1,
+    .Wasi => 1,
+}
+
+pub const MADV_SEQUENTIAL: i32 = match target.os {
+    .Linux => linux.MADV_SEQUENTIAL,
+    .FreeBSD => freebsd.MADV_SEQUENTIAL,
+    .MacOS => macos.MADV_SEQUENTIAL,
+    .Windows => 2,
+    .Wasi => 2,
+}
+
+pub const MADV_WILLNEED: i32 = match target.os {
+    .Linux => linux.MADV_WILLNEED,
+    .FreeBSD => freebsd.MADV_WILLNEED,
+    .MacOS => macos.MADV_WILLNEED,
+    .Windows => 3,
+    .Wasi => 3,
+}
+
+pub const MADV_DONTNEED: i32 = match target.os {
+    .Linux => linux.MADV_DONTNEED,
+    .FreeBSD => freebsd.MADV_DONTNEED,
+    .MacOS => macos.MADV_DONTNEED,
+    .Windows => 4,
+    .Wasi => 4,
+}
+
+pub const MADV_FREE: i32 = match target.os {
+    .Linux => linux.MADV_FREE,
+    .FreeBSD => freebsd.MADV_FREE,
+    .MacOS => macos.MADV_FREE,
+    .Windows => 8,
+    .Wasi => 8,
+}
+
+const PAGE_MASK: usize = PAGE_SIZE - 1usize
+const COPY_CHUNK_SIZE: usize = 4096usize
+const MAX_USIZE: usize = ~0usize
 const MAX_U64: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+fn err_notsup() -> i32 {
+    match target.os {
+        .Linux => linux.ENOTSUP,
+        .FreeBSD => freebsd.ENOTSUP,
+        .MacOS => macos.ENOTSUP,
+        .Windows => errno.EOPNOTSUPP,
+        .Wasi => errno.EOPNOTSUPP,
+    }
+}
+
+@target(os = .Windows)
+fn win_err_to_errno(werr: u32) -> i32 {
+    if (werr == windows.ERROR_NOT_ENOUGH_MEMORY) or (werr == windows.ERROR_OUTOFMEMORY) {
+        return errno.ENOMEM
+    }
+    if werr == windows.ERROR_INVALID_PARAMETER {
+        return errno.EINVAL
+    }
+    if werr == windows.ERROR_INVALID_HANDLE {
+        return errno.EBADF
+    }
+    if werr == windows.ERROR_ACCESS_DENIED {
+        return errno.EACCES
+    }
+    if werr == windows.ERROR_TOO_MANY_OPEN_FILES {
+        return errno.EMFILE
+    }
+    if werr == windows.ERROR_INVALID_ADDRESS {
+        return errno.EFAULT
+    }
+    errno.EIO
+}
+
+@target(os = .Windows)
+fn win_page_protect(prot: i32) -> u32 {
+    let r = (prot & PROT_READ) != 0
+    let w = (prot & PROT_WRITE) != 0
+    let x = (prot & PROT_EXEC) != 0
+    if x and w {
+        return windows.PAGE_EXECUTE_READWRITE
+    }
+    if x {
+        return windows.PAGE_EXECUTE_READ
+    }
+    if w {
+        return windows.PAGE_READWRITE
+    }
+    if r {
+        return windows.PAGE_READONLY
+    }
+    windows.PAGE_NOACCESS
+}
 
 // Handle to an anonymous Linux memfd file descriptor.
 @flat
@@ -35,7 +177,7 @@ pub struct MemFd {
     size: usize,
 }
 
-// Handle to a virtual memory region created with mmap.
+// Handle to a virtual memory region created with mmap or VirtualAlloc.
 @flat
 pub struct Mapping {
     addr: u64,
@@ -63,6 +205,7 @@ struct PageCopyBuf {
     bytes: [u8; 4096],
 }
 
+@target(os = .Linux)
 @flat
 struct TestReadBuf {
     bytes: [u8; 32],
@@ -71,47 +214,130 @@ struct TestReadBuf {
 impl MemFd {
     // Creates a close-on-exec memfd with extra flags (always setting MFD_CLOEXEC) sized to size bytes.
     pub fn create_with_flags(name: Str, size: usize, flags: u32) -> MemFd fails i32 {
-        let fd = linux.memfd_create(name, flags | linux.MFD_CLOEXEC)
-        if fd < 0 {
-            fail -fd
-        }
-        if size > 0usize {
-            let rc = linux.ftruncate(fd, i64.trunc(size))
-            if rc < 0 {
-                let _ = linux.close(fd)
-                fail -rc
+        match target.os {
+            .Linux => {
+                let fd = linux.memfd_create(name, flags | linux.MFD_CLOEXEC)
+                if fd < 0 {
+                    fail -fd
+                }
+                if size > 0usize {
+                    let rc = linux.ftruncate(fd, i64.trunc(size))
+                    if rc < 0 {
+                        let _ = linux.close(fd)
+                        fail -rc
+                    }
+                }
+                MemFd.{ fd: fd, size: size }
             }
+            .FreeBSD => fail err_notsup(),
+            .MacOS => fail err_notsup(),
+            .Windows => fail err_notsup(),
+            .Wasi => fail err_notsup(),
         }
-        MemFd.{ fd: fd, size: size }
     }
 
     // Creates a close-on-exec memfd sized to size bytes via ftruncate.
     pub fn create(name: Str, size: usize) -> MemFd fails i32 {
-        MemFd.create_with_flags(name, size, linux.MFD_CLOEXEC)?
+        MemFd.create_with_flags(name, size, MFD_CLOEXEC)?
+    }
+
+    // Resizes memfd self to new_size bytes via ftruncate.
+    pub fn truncate(inout self: MemFd, new_size: usize) fails i32 {
+        if self.fd < 0 {
+            fail errno.EBADF
+        }
+        match target.os {
+            .Linux => {
+                let rc = linux.ftruncate(self.fd, i64.trunc(new_size))
+                if rc < 0 {
+                    fail -rc
+                }
+                self.size = new_size
+            }
+            .FreeBSD => fail err_notsup(),
+            .MacOS => fail err_notsup(),
+            .Windows => fail err_notsup(),
+            .Wasi => fail err_notsup(),
+        }
+    }
+
+    // Adds seal flags (F_SEAL_*) to a sealing-enabled memfd via fcntl F_ADD_SEALS.
+    pub fn add_seals(in self: MemFd, seals: u32) fails i32 {
+        if self.fd < 0 {
+            fail errno.EBADF
+        }
+        match target.os {
+            .Linux => {
+                let rc = linux.fcntl_add_seals(self.fd, seals)
+                if rc < 0 {
+                    fail -rc
+                }
+            }
+            .FreeBSD => fail err_notsup(),
+            .MacOS => fail err_notsup(),
+            .Windows => fail err_notsup(),
+            .Wasi => fail err_notsup(),
+        }
+    }
+
+    // Returns the active seal bitmask of memfd self via fcntl F_GET_SEALS.
+    pub fn get_seals(in self: MemFd) -> u32 fails i32 {
+        if self.fd < 0 {
+            fail errno.EBADF
+        }
+        match target.os {
+            .Linux => {
+                let rc = linux.fcntl_get_seals(self.fd)
+                if rc < 0 {
+                    fail -rc
+                }
+                u32.trunc(rc)
+            }
+            .FreeBSD => fail err_notsup(),
+            .MacOS => fail err_notsup(),
+            .Windows => fail err_notsup(),
+            .Wasi => fail err_notsup(),
+        }
     }
 
     // Reads bytes from memfd m at offset without modifying its file cursor.
     pub fn read_at(in m: MemFd, offset: i64, inout dst: view mut [u8]) -> usize fails i32 {
         if m.fd < 0 {
-            fail linux.EBADF
+            fail errno.EBADF
         }
-        let nr = linux.pread(m.fd, inout dst, offset)
-        if nr < 0i64 {
-            fail i32.trunc(-nr)
+        match target.os {
+            .Linux => {
+                let nr = linux.pread(m.fd, inout dst, offset)
+                if nr < 0i64 {
+                    fail i32.trunc(-nr)
+                }
+                usize.trunc(nr)
+            }
+            .FreeBSD => fail err_notsup(),
+            .MacOS => fail err_notsup(),
+            .Windows => fail err_notsup(),
+            .Wasi => fail err_notsup(),
         }
-        usize.trunc(nr)
     }
 
     // Writes bytes to memfd m at offset without modifying its file cursor.
     pub fn write_at(in m: MemFd, offset: i64, src: view [u8]) -> usize fails i32 {
         if m.fd < 0 {
-            fail linux.EBADF
+            fail errno.EBADF
         }
-        let nw = linux.pwrite(m.fd, src, offset)
-        if nw < 0i64 {
-            fail i32.trunc(-nw)
+        match target.os {
+            .Linux => {
+                let nw = linux.pwrite(m.fd, src, offset)
+                if nw < 0i64 {
+                    fail i32.trunc(-nw)
+                }
+                usize.trunc(nw)
+            }
+            .FreeBSD => fail err_notsup(),
+            .MacOS => fail err_notsup(),
+            .Windows => fail err_notsup(),
+            .Wasi => fail err_notsup(),
         }
-        usize.trunc(nw)
     }
 
     // Closes memfd m and marks its descriptor invalid.
@@ -119,7 +345,13 @@ impl MemFd {
         if m.fd < 0 {
             return 0
         }
-        let rc = linux.close(m.fd)
+        let rc = match target.os {
+            .Linux => linux.close(m.fd),
+            .FreeBSD => freebsd.close(m.fd),
+            .MacOS => macos.close(m.fd),
+            .Windows => 0,
+            .Wasi => 0,
+        }
         m.fd = -1
         m.size = 0usize
         rc
@@ -135,35 +367,109 @@ impl Mapping {
     // Maps len anonymous private bytes with protection mask prot.
     pub fn map_anonymous(len: usize, prot: i32) -> Mapping fails i32 {
         if len == 0usize {
-            fail linux.EINVAL
+            fail errno.EINVAL
         }
-        let (rc, addr) = linux.mmap(0u64, len, prot, linux.MAP_PRIVATE | linux.MAP_ANONYMOUS, -1, 0i64)
-        if rc < 0 {
-            fail -rc
+        match target.os {
+            .Linux => {
+                let (rc, addr) = linux.mmap(0u64, len, prot, linux.MAP_PRIVATE | linux.MAP_ANONYMOUS, -1, 0i64)
+                if rc < 0 {
+                    fail -rc
+                }
+                Mapping.{ addr: addr, len: len, prot: prot }
+            }
+            .FreeBSD => {
+                let (rc, addr) = freebsd.mmap(0u64, len, prot, freebsd.MAP_PRIVATE | freebsd.MAP_ANONYMOUS, -1, 0i64)
+                if rc < 0 {
+                    fail -rc
+                }
+                Mapping.{ addr: addr, len: len, prot: prot }
+            }
+            .MacOS => {
+                let (rc, addr) = macos.mmap(0u64, len, prot, macos.MAP_PRIVATE | macos.MAP_ANONYMOUS, -1, 0i64)
+                if rc < 0 {
+                    fail -rc
+                }
+                Mapping.{ addr: addr, len: len, prot: prot }
+            }
+            .Windows => {
+                let (werr, addr) = windows.virtual_alloc(
+                    0u64,
+                    len,
+                    windows.MEM_COMMIT | windows.MEM_RESERVE,
+                    win_page_protect(prot),
+                )
+                if werr != windows.ERROR_SUCCESS {
+                    fail win_err_to_errno(werr)
+                }
+                Mapping.{ addr: addr, len: len, prot: prot }
+            }
+            .Wasi => fail err_notsup(),
         }
-        Mapping.{ addr: addr, len: len, prot: prot }
     }
 
     // Maps len bytes from file descriptor fd at offset with protection prot and visibility flags.
     pub fn map_file(fd: i32, len: usize, prot: i32, flags: i32, offset: i64) -> Mapping fails i32 {
         if (fd < 0) or (len == 0usize) or (offset < 0i64) {
-            fail linux.EINVAL
+            fail errno.EINVAL
         }
-        let (rc, addr) = linux.mmap(0u64, len, prot, flags, fd, offset)
-        if rc < 0 {
-            fail -rc
+        match target.os {
+            .Linux => {
+                let (rc, addr) = linux.mmap(0u64, len, prot, flags, fd, offset)
+                if rc < 0 {
+                    fail -rc
+                }
+                Mapping.{ addr: addr, len: len, prot: prot }
+            }
+            .FreeBSD => {
+                let (rc, addr) = freebsd.mmap(0u64, len, prot, flags, fd, offset)
+                if rc < 0 {
+                    fail -rc
+                }
+                Mapping.{ addr: addr, len: len, prot: prot }
+            }
+            .MacOS => {
+                let (rc, addr) = macos.mmap(0u64, len, prot, flags, fd, offset)
+                if rc < 0 {
+                    fail -rc
+                }
+                Mapping.{ addr: addr, len: len, prot: prot }
+            }
+            .Windows => fail err_notsup(),
+            .Wasi => fail err_notsup(),
         }
-        Mapping.{ addr: addr, len: len, prot: prot }
     }
 
-    // Updates memory protection flags for mapping m via mprotect.
+    // Updates memory protection flags for mapping m via mprotect or VirtualProtect.
     pub fn protect(inout m: Mapping, prot: i32) fails i32 {
         if (m.addr == 0u64) or (m.len == 0usize) {
-            fail linux.EINVAL
+            fail errno.EINVAL
         }
-        let rc = linux.mprotect(m.addr, m.len, prot)
-        if rc < 0 {
-            fail -rc
+        match target.os {
+            .Linux => {
+                let rc = linux.mprotect(m.addr, m.len, prot)
+                if rc < 0 {
+                    fail -rc
+                }
+            }
+            .FreeBSD => {
+                let rc = freebsd.mprotect(m.addr, m.len, prot)
+                if rc < 0 {
+                    fail -rc
+                }
+            }
+            .MacOS => {
+                let rc = macos.mprotect(m.addr, m.len, prot)
+                if rc < 0 {
+                    fail -rc
+                }
+            }
+            .Windows => {
+                let (werr, _) = windows.virtual_protect(m.addr, m.len, win_page_protect(prot))
+                if werr != windows.ERROR_SUCCESS {
+                    fail win_err_to_errno(werr)
+                }
+            }
+            .Wasi => fail err_notsup(),
         }
         m.prot = prot
     }
@@ -285,7 +591,7 @@ impl Mapping {
                 if rem == 0usize {
                     break
                 }
-                let step = if rem > PAGE_SIZE { PAGE_SIZE } else { rem }
+                let step = if rem > COPY_CHUNK_SIZE { COPY_CHUNK_SIZE } else { rem }
                 let chunk_off = rem - step
                 var sm = Slice.sub(Slice.as_mut(inout scratch.bytes), 0usize, step)
                 let nr = Sys.raw_copy_from(inout sm, src_start + u64.from(chunk_off), step)
@@ -306,7 +612,7 @@ impl Mapping {
                 break
             }
             let rem = len - done
-            let step = if rem > PAGE_SIZE { PAGE_SIZE } else { rem }
+            let step = if rem > COPY_CHUNK_SIZE { COPY_CHUNK_SIZE } else { rem }
             var sm = Slice.sub(Slice.as_mut(inout scratch.bytes), 0usize, step)
             let nr = Sys.raw_copy_from(inout sm, src_start + u64.from(done), step)
             assert(nr == step)
@@ -320,14 +626,14 @@ impl Mapping {
         }
     }
 
-    // Advises the kernel on whole 4096-byte pages strictly inside [offset, offset + len).
+    // Advises the kernel on whole target pages strictly inside [offset, offset + len).
     // Excludes partial boundary pages so live data outside the range stays intact.
     pub fn advise(in m: Mapping, offset: usize, len: usize, advice: i32) -> i64 {
         if (m.addr == 0u64) or (m.len == 0usize) or ((m.addr & u64.from(PAGE_MASK)) != 0u64) {
-            return -i64.from(linux.EINVAL)
+            return -i64.from(errno.EINVAL)
         }
         if (offset > m.len) or (len > (m.len - offset)) {
-            return -i64.from(linux.EINVAL)
+            return -i64.from(errno.EINVAL)
         }
         if len == 0usize {
             return 0i64
@@ -342,22 +648,42 @@ impl Mapping {
             return 0i64
         }
         if u64.from(aligned_start) > (MAX_U64 - m.addr) {
-            return -i64.from(linux.EINVAL)
+            return -i64.from(errno.EINVAL)
         }
         let start_addr = usize.trunc(m.addr +% u64.from(aligned_start))
-        linux.madvise(start_addr, aligned_end - aligned_start, advice)
+        let adv_len = aligned_end - aligned_start
+        match target.os {
+            .Linux => linux.madvise(start_addr, adv_len, advice),
+            .FreeBSD => freebsd.madvise(start_addr, adv_len, advice),
+            .MacOS => macos.madvise(start_addr, adv_len, advice),
+            .Windows => {
+                if (advice == MADV_DONTNEED) or (advice == MADV_FREE) {
+                    let (werr, _) = windows.virtual_alloc(
+                        m.addr +% u64.from(aligned_start),
+                        adv_len,
+                        windows.MEM_RESET,
+                        win_page_protect(m.prot),
+                    )
+                    if werr != windows.ERROR_SUCCESS {
+                        return -i64.from(win_err_to_errno(werr))
+                    }
+                }
+                0i64
+            }
+            .Wasi => 0i64,
+        }
     }
 
-    // Releases whole 4096-byte pages strictly inside [offset, offset + len) via MADV_DONTNEED.
+    // Releases whole target pages strictly inside [offset, offset + len) via MADV_DONTNEED.
     pub fn dontneed_range(in m: Mapping, offset: usize, len: usize) -> i64 {
         Mapping.advise(in m, offset, len, MADV_DONTNEED)
     }
 
-    // Releases unused tail pages beyond keep_bytes (rounded up to 4096 bytes) via MADV_DONTNEED.
+    // Releases unused tail pages beyond keep_bytes (rounded up to PAGE_SIZE) via MADV_DONTNEED.
     // Returns 0 when nothing beyond the live prefix needs trimming.
     pub fn trim_tail(in m: Mapping, keep_bytes: usize) -> i64 {
         if (m.addr == 0u64) or (m.len == 0usize) or ((m.addr & u64.from(PAGE_MASK)) != 0u64) {
-            return -i64.from(linux.EINVAL)
+            return -i64.from(errno.EINVAL)
         }
         if keep_bytes >= m.len {
             return 0i64
@@ -370,10 +696,28 @@ impl Mapping {
             return 0i64
         }
         if u64.from(aligned_keep) > (MAX_U64 - m.addr) {
-            return -i64.from(linux.EINVAL)
+            return -i64.from(errno.EINVAL)
         }
         let trim_addr = usize.trunc(m.addr +% u64.from(aligned_keep))
-        linux.madvise(trim_addr, m.len - aligned_keep, MADV_DONTNEED)
+        let trim_len = m.len - aligned_keep
+        match target.os {
+            .Linux => linux.madvise(trim_addr, trim_len, MADV_DONTNEED),
+            .FreeBSD => freebsd.madvise(trim_addr, trim_len, MADV_DONTNEED),
+            .MacOS => macos.madvise(trim_addr, trim_len, MADV_DONTNEED),
+            .Windows => {
+                let (werr, _) = windows.virtual_alloc(
+                    m.addr +% u64.from(aligned_keep),
+                    trim_len,
+                    windows.MEM_RESET,
+                    win_page_protect(m.prot),
+                )
+                if werr != windows.ERROR_SUCCESS {
+                    return -i64.from(win_err_to_errno(werr))
+                }
+                0i64
+            }
+            .Wasi => 0i64,
+        }
     }
 
     // Unmaps mapping m and clears its address, length, and protection mask.
@@ -382,7 +726,16 @@ impl Mapping {
             m.prot = PROT_NONE
             return 0
         }
-        let rc = linux.munmap(m.addr, m.len)
+        let rc = match target.os {
+            .Linux => linux.munmap(m.addr, m.len),
+            .FreeBSD => freebsd.munmap(m.addr, m.len),
+            .MacOS => macos.munmap(m.addr, m.len),
+            .Windows => {
+                let werr = windows.virtual_free(m.addr, 0usize, windows.MEM_RELEASE)
+                if werr == windows.ERROR_SUCCESS { 0 } else { -win_err_to_errno(werr) }
+            }
+            .Wasi => 0,
+        }
         m.addr = 0u64
         m.len = 0usize
         m.prot = PROT_NONE
@@ -390,7 +743,21 @@ impl Mapping {
     }
 }
 
-test "memfd shared mapping anonymous mapping protect and error checks work" {
+test "mapping empty validation is portable" {
+    let empty = Mapping.empty()
+    assert(Mapping.advise(in empty, 0usize, 4096usize, MADV_DONTNEED) == -i64.from(errno.EINVAL))
+    assert(Mapping.trim_tail(in empty, 0usize) == -i64.from(errno.EINVAL))
+    var anon_zero = false
+    let _ = (Mapping.map_anonymous(0usize, PROT_READ) catch |e| {
+        assert(e == errno.EINVAL)
+        anon_zero = true
+        Mapping.empty()
+    })
+    assert(anon_zero)
+}
+
+@target(os = .Linux)
+test "memfd shared mapping sealing anonymous mapping protect and error checks work" {
     var mfd = MemFd.create("stria_mmap_test", 4096usize) catch |_| {
         assert(false)
         MemFd.{ fd: -1, size: 0usize }
@@ -403,6 +770,64 @@ test "memfd shared mapping anonymous mapping protect and error checks work" {
         MemFd.{ fd: -1, size: 0usize }
     }
     assert(sealed.fd >= 0)
+    let init_seals = MemFd.get_seals(in sealed) catch |_| {
+        assert(false)
+        0xFFFFu32
+    }
+    assert(init_seals == 0u32)
+    let _ = (MemFd.write_at(in sealed, 0i64, "before-seal") catch |_| {
+        assert(false)
+        0usize
+    })
+    let _ = (MemFd.add_seals(in sealed, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE) catch |_| {
+        assert(false)
+    })
+    let cur_seals = MemFd.get_seals(in sealed) catch |_| {
+        assert(false)
+        0u32
+    }
+    assert((cur_seals & F_SEAL_SHRINK) != 0u32)
+    assert((cur_seals & F_SEAL_GROW) != 0u32)
+    assert((cur_seals & F_SEAL_WRITE) != 0u32)
+
+    // Writes and size changes fail with EPERM after sealing.
+    var sealed_write_denied = false
+    let _ = (MemFd.write_at(in sealed, 0i64, "denied") catch |e| {
+        assert(e == linux.EPERM)
+        sealed_write_denied = true
+        0usize
+    })
+    assert(sealed_write_denied)
+
+    var sealed_shrink_denied = false
+    let _ = (MemFd.truncate(inout sealed, 1024usize) catch |e| {
+        assert(e == linux.EPERM)
+        sealed_shrink_denied = true
+    })
+    assert(sealed_shrink_denied)
+
+    var sealed_grow_denied = false
+    let _ = (MemFd.truncate(inout sealed, 8192usize) catch |e| {
+        assert(e == linux.EPERM)
+        sealed_grow_denied = true
+    })
+    assert(sealed_grow_denied)
+
+    // Lock seals permanently with F_SEAL_SEAL and verify subsequent add_seals fails with EPERM.
+    let _ = (MemFd.add_seals(in sealed, F_SEAL_SEAL) catch |_| {
+        assert(false)
+    })
+    let locked_seals = MemFd.get_seals(in sealed) catch |_| {
+        assert(false)
+        0u32
+    }
+    assert((locked_seals & F_SEAL_SEAL) != 0u32)
+    var lock_denied = false
+    let _ = (MemFd.add_seals(in sealed, F_SEAL_FUTURE_WRITE) catch |e| {
+        assert(e == linux.EPERM)
+        lock_denied = true
+    })
+    assert(lock_denied)
     assert(MemFd.close(inout sealed) == 0)
 
     var fm = Mapping.map_file(mfd.fd, 4096usize, PROT_READ | PROT_WRITE, MAP_SHARED, 0i64) catch |_| {
@@ -551,6 +976,7 @@ test "memfd shared mapping anonymous mapping protect and error checks work" {
     assert(Mapping.unmap(inout am) == 0)
 }
 
+@target(os = .Linux)
 test "mapping advise dontneed_range trim_tail and typed accessors enforce bounds" {
     let empty = Mapping.empty()
     assert(Mapping.advise(in empty, 0usize, 4096usize, MADV_DONTNEED) == -i64.from(linux.EINVAL))
