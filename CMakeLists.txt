@@ -311,6 +311,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/StdCoreFoundationsTest.cpp
         tests/StdSysFoundationsTest.cpp
         tests/StdSyncTest.cpp
+        tests/UnifiedWorkstealingPoolTest.cpp
         tests/StdSpscRingTest.cpp
         tests/StdCompressUuidTest.cpp
         tests/StdCompressArchiveFullSpecTest.cpp

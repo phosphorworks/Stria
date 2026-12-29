@@ -659,9 +659,58 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
 
     let has_with_alloc = Vec.len(sr.with_alloc_binds) > 0usize
     let need_heap_lock = (!is_freebsd) and
-        (sr.uses_threads or (Vec.len(sr.thread_spawns) > 0usize) or (Vec.len(sr.types.join_handle_types) > 0usize) or
-            (Vec.len(sr.table_eaches) > 0usize) or program_uses_tasks_or_threads(sr))
+        (sr.uses_threads or (Vec.len(sr.thread_spawns) > 0usize) or (Vec.len(sr.scope_spawns) > 0usize) or
+            (Vec.len(sr.types.join_handle_types) > 0usize) or (Vec.len(sr.table_eaches) > 0usize) or
+            program_uses_tasks_or_threads(sr))
     let need_try_alloc = program_uses_try_push(sr)
+
+    // 3a. Per-thread TLS slot lookup for multi-threaded scope_cancel and Clock handlers.
+    // Slot layout (32 bytes): [0..3]=tid (u32), [4..7]=pad, [8..15]=scope_cancel, [16..23]=clock_handler, [24..31]=rsv.
+    if em.need_mt_tls {
+        x86_64.bind_label(inout em.cb, rt.tls_slot)
+        let tls_mt = x86_64.new_label(inout em.cb)
+        let tls_scan = x86_64.new_label(inout em.cb)
+        let tls_claim = x86_64.new_label(inout em.cb)
+        let tls_claimed = x86_64.new_label(inout em.cb)
+        let tls_found = x86_64.new_label(inout em.cb)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R10, rvsdg_native.BSS_THREAD_TLS_TABLE_OFF)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R11, rvsdg_native.BSS_THREADS_ACTIVE_OFF)
+        x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.R11, 0)
+        x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tls_mt)
+        x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.R10)
+        x86_64.ret(inout em.cb)
+        x86_64.bind_label(inout em.cb, tls_mt)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_GETTID)
+        x86_64.syscall(inout em.cb)
+        x86_64.mov_rr32(inout em.cb, x86_64.R11, x86_64.RAX)
+        x86_64.mov_ri32(inout em.cb, x86_64.RCX, 64u32)
+        x86_64.bind_label(inout em.cb, tls_scan)
+        x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.R10, 0)
+        x86_64.cmp_rr32(inout em.cb, x86_64.RAX, x86_64.R11)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tls_found)
+        x86_64.add_ri64(inout em.cb, x86_64.R10, 32)
+        x86_64.dec_r64(inout em.cb, x86_64.RCX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tls_scan)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R10, rvsdg_native.BSS_THREAD_TLS_TABLE_OFF)
+        x86_64.mov_ri32(inout em.cb, x86_64.RCX, 64u32)
+        x86_64.bind_label(inout em.cb, tls_claim)
+        x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.lock_cmpxchg_mr32(inout em.cb, x86_64.R10, 0, x86_64.R11)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tls_claimed)
+        x86_64.add_ri64(inout em.cb, x86_64.R10, 32)
+        x86_64.dec_r64(inout em.cb, x86_64.RCX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tls_claim)
+        x86_64.jmp_label(inout em.cb, rt.trap_alloc)
+        x86_64.bind_label(inout em.cb, tls_claimed)
+        x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.mov_mr64(inout em.cb, x86_64.R10, 8, x86_64.RAX)
+        x86_64.mov_mr64(inout em.cb, x86_64.R10, 16, x86_64.RAX)
+        x86_64.mov_mr64(inout em.cb, x86_64.R10, 24, x86_64.RAX)
+        x86_64.bind_label(inout em.cb, tls_found)
+        x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.R10)
+        x86_64.ret(inout em.cb)
+    }
 
     // 3b. Per-thread scoped Allocator hook lookup and acquisition helpers (emitted only when with Alloc is used).
     // Slot layout (40 bytes): [0..3]=tid (u32), [4..7]=depth (u32), [8..39]={ctx, alloc_fn, realloc_fn, free_fn}.
@@ -2602,6 +2651,18 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
         let ts_fail_unmap = x86_64.new_label(inout em.cb)
         x86_64.push_r(inout em.cb, x86_64.RBX)
         x86_64.mov_rr64(inout em.cb, x86_64.RBX, x86_64.RDI)
+        // Record main thread TID in TLS slot 0 before marking threads active.
+        if em.need_mt_tls {
+            let ts_tid_ok = x86_64.new_label(inout em.cb)
+            x86_64.lea_rip_rw(inout em.cb, x86_64.R10, rvsdg_native.BSS_THREAD_TLS_TABLE_OFF)
+            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.R10, 0)
+            x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_NE, ts_tid_ok)
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_GETTID)
+            x86_64.syscall(inout em.cb)
+            x86_64.mov_mr32(inout em.cb, x86_64.R10, 0, x86_64.RAX)
+            x86_64.bind_label(inout em.cb, ts_tid_ok)
+        }
         // Mark heap spinlock active before creating a second thread.
         x86_64.lea_rip_rw(inout em.cb, x86_64.R11, rvsdg_native.BSS_THREADS_ACTIVE_OFF)
         x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
@@ -2660,6 +2721,31 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
         x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RBX)
         x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBX, 24)
         x86_64.call_r(inout em.cb, x86_64.RAX)
+        if em.need_mt_tls {
+            let tsc_scan = x86_64.new_label(inout em.cb)
+            let tsc_next = x86_64.new_label(inout em.cb)
+            let tsc_done = x86_64.new_label(inout em.cb)
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_GETTID)
+            x86_64.syscall(inout em.cb)
+            x86_64.mov_rr32(inout em.cb, x86_64.R11, x86_64.RAX)
+            x86_64.lea_rip_rw(inout em.cb, x86_64.R10, rvsdg_native.BSS_THREAD_TLS_TABLE_OFF)
+            x86_64.mov_ri32(inout em.cb, x86_64.RCX, 64u32)
+            x86_64.bind_label(inout em.cb, tsc_scan)
+            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.R10, 0)
+            x86_64.cmp_rr32(inout em.cb, x86_64.RAX, x86_64.R11)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tsc_next)
+            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.R10, 8, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.R10, 16, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.R10, 24, x86_64.RAX)
+            x86_64.xchg_rm32(inout em.cb, x86_64.RAX, x86_64.R10, 0)
+            x86_64.jmp_label(inout em.cb, tsc_done)
+            x86_64.bind_label(inout em.cb, tsc_next)
+            x86_64.add_ri64(inout em.cb, x86_64.R10, 32)
+            x86_64.dec_r64(inout em.cb, x86_64.RCX)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tsc_scan)
+            x86_64.bind_label(inout em.cb, tsc_done)
+        }
         x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
         x86_64.mov_mr32(inout em.cb, x86_64.RBX, 4, x86_64.RAX)
         x86_64.xor_rr32(inout em.cb, x86_64.RDI, x86_64.RDI)
@@ -4061,8 +4147,13 @@ pub fn emit_cap_runtime_stubs(inout em: emit_native_model.NativeEmitter) needs A
     let clk_ret = x86_64.new_label(inout em.cb)
     x86_64.push_r(inout em.cb, x86_64.RBP)
     x86_64.mov_rr64(inout em.cb, x86_64.RBP, x86_64.RSP)
-    x86_64.lea_rip_rw(inout em.cb, x86_64.R11, rvsdg_native.BSS_USER_CAP_BASE + (sema.CAP_CLOCK * 8u32))
-    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.R11, 0)
+    if em.need_mt_tls {
+        x86_64.call_label(inout em.cb, rt.tls_slot)
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RAX, 16)
+    } else {
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R11, rvsdg_native.BSS_USER_CAP_BASE + (sema.CAP_CLOCK * 8u32))
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.R11, 0)
+    }
     x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
     x86_64.jcc_label(inout em.cb, x86_64.CC_E, clk_default)
     x86_64.mov_rm64(inout em.cb, x86_64.R11, x86_64.RAX, 0)
