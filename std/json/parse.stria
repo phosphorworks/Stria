@@ -9,11 +9,66 @@ import std/json/doc as jdoc
 import std/mem as mem
 import std/text/parse as tparse
 import std/text/utf8 as utf8
+import std/traits as traits
 
 const MAX_DEPTH: usize = 256usize
 const OBJECT_HASH_THRESHOLD: usize = 16usize
 const READ_SCRATCH_SIZE: usize = 4096usize
 
+@flat
+pub enum DupKeyPolicy {
+    LastWins,
+    FirstWins,
+    Reject,
+}
+
+impl traits.Eq for DupKeyPolicy {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .LastWins => match b { .LastWins => true, _ => false },
+            .FirstWins => match b { .FirstWins => true, _ => false },
+            .Reject => match b { .Reject => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for DupKeyPolicy {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .LastWins => String.push_str(inout out, "last-wins"),
+            .FirstWins => String.push_str(inout out, "first-wins"),
+            .Reject => String.push_str(inout out, "reject"),
+        }
+    }
+}
+
+impl traits.Debug for DupKeyPolicy {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .LastWins => String.push_str(inout out, "DupKeyPolicy.LastWins"),
+            .FirstWins => String.push_str(inout out, "DupKeyPolicy.FirstWins"),
+            .Reject => String.push_str(inout out, "DupKeyPolicy.Reject"),
+        }
+    }
+}
+
+@flat
+pub struct ParseOptions {
+    max_depth: usize,
+    dup_key_policy: DupKeyPolicy,
+}
+
+impl ParseOptions {
+    // Returns the default JSON parser options (depth 256 and last-key-wins duplicate policy).
+    pub fn default() -> Self {
+        Self.{
+            max_depth: MAX_DEPTH,
+            dup_key_policy: DupKeyPolicy.LastWins,
+        }
+    }
+}
+
+@flat
 pub enum JsonError {
     UnexpectedEof,
     UnexpectedToken,
@@ -22,6 +77,34 @@ pub enum JsonError {
     InvalidNumber,
     MaxDepthExceeded,
     TrailingTokens,
+    DuplicateKey,
+}
+
+impl traits.Eq for JsonError {
+    fn eq(in a: Self, in b: Self) -> bool {
+        error_code(a) == error_code(b)
+    }
+}
+
+impl traits.Display for JsonError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, error_message(self))
+    }
+}
+
+impl traits.Debug for JsonError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .UnexpectedEof => String.push_str(inout out, "JsonError.UnexpectedEof"),
+            .UnexpectedToken => String.push_str(inout out, "JsonError.UnexpectedToken"),
+            .InvalidString => String.push_str(inout out, "JsonError.InvalidString"),
+            .InvalidEscape => String.push_str(inout out, "JsonError.InvalidEscape"),
+            .InvalidNumber => String.push_str(inout out, "JsonError.InvalidNumber"),
+            .MaxDepthExceeded => String.push_str(inout out, "JsonError.MaxDepthExceeded"),
+            .TrailingTokens => String.push_str(inout out, "JsonError.TrailingTokens"),
+            .DuplicateKey => String.push_str(inout out, "JsonError.DuplicateKey"),
+        }
+    }
 }
 
 @flat
@@ -41,6 +124,7 @@ pub fn error_code(e: JsonError) -> u32 {
         .InvalidNumber => 4u32,
         .MaxDepthExceeded => 5u32,
         .TrailingTokens => 6u32,
+        .DuplicateKey => 7u32,
     }
 }
 
@@ -64,7 +148,10 @@ pub fn error_message_by_code(code: u32) -> Str {
     if code == 5u32 {
         return "JSON nesting depth exceeds limit"
     }
-    "unexpected trailing tokens after JSON value"
+    if code == 6u32 {
+        return "unexpected trailing tokens after JSON value"
+    }
+    "duplicate key in JSON object"
 }
 
 // Returns a human-readable description for e.
@@ -380,9 +467,10 @@ fn obj_set_hashed(
     obj_id: u32,
     key: Str,
     val_id: u32,
+    dup_policy: DupKeyPolicy,
     inout slots: Vec[u32],
     inout used: usize,
-) needs Alloc {
+) needs Alloc fails JsonError {
     let slot_cap = Vec.len(slots)
     if ((used + 1usize) * 2usize) > slot_cap {
         obj_slots_grow(doc, inout slots, slot_cap * 2usize)
@@ -399,14 +487,52 @@ fn obj_set_hashed(
             return
         }
         if jdoc.JsonDoc.object_entry_key(doc, eidx) == key {
-            jdoc.JsonDoc.object_update_entry_val(inout doc, eidx, val_id)
+            match dup_policy {
+                .LastWins => {
+                    jdoc.JsonDoc.object_update_entry_val(inout doc, eidx, val_id)
+                }
+                .FirstWins => {},
+                .Reject => {
+                    fail JsonError.DuplicateKey
+                }
+            }
             return
         }
         idx = (idx + 1usize) & mask
     }
 }
 
-fn parse_value(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize, depth: usize, max_depth: usize) -> u32 needs Alloc fails JsonError {
+fn obj_set_linear(
+    inout doc: jdoc.JsonDoc,
+    obj_id: u32,
+    key: Str,
+    val_id: u32,
+    dup_policy: DupKeyPolicy,
+) needs Alloc fails JsonError {
+    match jdoc.JsonDoc.object_get(in doc, obj_id, key) {
+        .Some(_) => match dup_policy {
+            .LastWins => {
+                jdoc.JsonDoc.object_set(inout doc, obj_id, key, val_id)
+            }
+            .FirstWins => {},
+            .Reject => {
+                fail JsonError.DuplicateKey
+            }
+        },
+        .None => {
+            let _ = jdoc.JsonDoc.object_append_entry(inout doc, obj_id, key, val_id)
+        }
+    }
+}
+
+fn parse_value(
+    inout doc: jdoc.JsonDoc,
+    input: Str,
+    inout pos: usize,
+    depth: usize,
+    max_depth: usize,
+    dup_policy: DupKeyPolicy,
+) -> u32 needs Alloc fails JsonError {
     if depth > max_depth {
         fail JsonError.MaxDepthExceeded
     }
@@ -459,7 +585,7 @@ fn parse_value(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize, depth: usi
             return arr_id
         }
         loop {
-            let elem_id = parse_value(inout doc, input, inout pos, depth + 1usize, max_depth)?
+            let elem_id = parse_value(inout doc, input, inout pos, depth + 1usize, max_depth, dup_policy)?
             jdoc.JsonDoc.array_push(inout doc, arr_id, elem_id)
             skip_ws(input, inout pos)
             if pos >= n {
@@ -509,7 +635,7 @@ fn parse_value(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize, depth: usi
                 fail JsonError.UnexpectedToken
             }
             pos = pos + 1usize
-            let val_id = parse_value(inout doc, input, inout pos, depth + 1usize, max_depth)?
+            let val_id = parse_value(inout doc, input, inout pos, depth + 1usize, max_depth, dup_policy)?
             let key_slice = Vec.as_slice(key_bytes)
             if (!obj_hashed) and (jdoc.JsonDoc.object_len(doc, obj_id) >= OBJECT_HASH_THRESHOLD) {
                 obj_slots_init_from_node(doc, obj_id, inout obj_slots)
@@ -517,9 +643,9 @@ fn parse_value(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize, depth: usi
                 obj_hashed = true
             }
             if obj_hashed {
-                obj_set_hashed(inout doc, obj_id, key_slice, val_id, inout obj_slots, inout obj_used)
+                obj_set_hashed(inout doc, obj_id, key_slice, val_id, dup_policy, inout obj_slots, inout obj_used)?
             } else {
-                jdoc.JsonDoc.object_set(inout doc, obj_id, key_slice, val_id)
+                obj_set_linear(inout doc, obj_id, key_slice, val_id, dup_policy)?
             }
             skip_ws(input, inout pos)
             if pos >= n {
@@ -538,11 +664,11 @@ fn parse_value(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize, depth: usi
     fail JsonError.UnexpectedToken
 }
 
-// Parses an RFC 8259 JSON document into a chunked-pool JsonDoc using an explicit nesting depth limit.
-pub fn parse_with_max_depth(input: Str, max_depth: usize) -> jdoc.JsonDoc needs Alloc fails JsonError {
+// Parses an RFC 8259 JSON document into a chunked-pool JsonDoc using explicit options.
+pub fn parse_with_options(input: Str, opts: ParseOptions) -> jdoc.JsonDoc needs Alloc fails JsonError {
     var doc = jdoc.JsonDoc.new()
     var pos: usize = 0usize
-    let root_id = parse_value(inout doc, input, inout pos, 0usize, max_depth)?
+    let root_id = parse_value(inout doc, input, inout pos, 0usize, opts.max_depth, opts.dup_key_policy)?
     skip_ws(input, inout pos)
     if pos != Slice.len(input) {
         fail JsonError.TrailingTokens
@@ -551,9 +677,14 @@ pub fn parse_with_max_depth(input: Str, max_depth: usize) -> jdoc.JsonDoc needs 
     move doc
 }
 
+// Parses an RFC 8259 JSON document into a chunked-pool JsonDoc using an explicit nesting depth limit.
+pub fn parse_with_max_depth(input: Str, max_depth: usize) -> jdoc.JsonDoc needs Alloc fails JsonError {
+    parse_with_options(input, ParseOptions.{ max_depth: max_depth, dup_key_policy: DupKeyPolicy.LastWins })?
+}
+
 // Parses an RFC 8259 JSON document into a chunked-pool JsonDoc.
 pub fn parse(input: Str) -> jdoc.JsonDoc needs Alloc fails JsonError {
-    parse_with_max_depth(input, MAX_DEPTH)?
+    parse_with_options(input, ParseOptions.default())?
 }
 
 fn read_bounded_bytes[R: stream.Read](inout r: R, max_bytes: usize) -> Vec[u8] needs Alloc fails JsonReadError {
@@ -597,21 +728,34 @@ fn read_bounded_bytes[R: stream.Read](inout r: R, max_bytes: usize) -> Vec[u8] n
     }
 }
 
+// Reads up to max_bytes from r and parses a JSON document using explicit parser options.
+pub fn parse_reader_with_options[R: stream.Read](
+    inout r: R,
+    max_bytes: usize,
+    opts: ParseOptions,
+) -> jdoc.JsonDoc needs Alloc fails JsonReadError {
+    let raw = read_bounded_bytes(inout r, max_bytes)?
+    parse_with_options(Vec.as_slice(raw), opts) catch |e| {
+        fail JsonReadError.Parse(e)
+    }
+}
+
 // Reads up to max_bytes from r and parses a JSON document using an explicit nesting depth limit.
 pub fn parse_reader_with_max_depth[R: stream.Read](
     inout r: R,
     max_bytes: usize,
     max_depth: usize,
 ) -> jdoc.JsonDoc needs Alloc fails JsonReadError {
-    let raw = read_bounded_bytes(inout r, max_bytes)?
-    parse_with_max_depth(Vec.as_slice(raw), max_depth) catch |e| {
-        fail JsonReadError.Parse(e)
-    }
+    parse_reader_with_options(
+        inout r,
+        max_bytes,
+        ParseOptions.{ max_depth: max_depth, dup_key_policy: DupKeyPolicy.LastWins },
+    )?
 }
 
 // Reads up to max_bytes from r and parses an RFC 8259 JSON document.
 pub fn parse_reader[R: stream.Read](inout r: R, max_bytes: usize) -> jdoc.JsonDoc needs Alloc fails JsonReadError {
-    parse_reader_with_max_depth(inout r, max_bytes, MAX_DEPTH)?
+    parse_reader_with_options(inout r, max_bytes, ParseOptions.default())?
 }
 
 test "json parse handles escapes surrogate pairs and nested values" {
@@ -1086,4 +1230,65 @@ test "json parse_reader enforces max_bytes handles errors and passes TestingAllo
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
         assert(false)
     })
+}
+
+test "json parse_with_options enforces DupKeyPolicy and JsonError traits" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        let dup_small: Str = "{\"a\":1,\"b\":2,\"a\":3}"
+
+        let opts_last = ParseOptions.default()
+        let d_last = parse_with_options(dup_small, opts_last) catch |_| {
+            assert(false)
+            jdoc.JsonDoc.new()
+        }
+        assert(match jdoc.JsonDoc.get_i64(in d_last, jdoc.JsonDoc.root(in d_last), "a") { .Some(v) => v == 3i64, .None => false })
+
+        let opts_first = ParseOptions.{ max_depth: MAX_DEPTH, dup_key_policy: DupKeyPolicy.FirstWins }
+        let d_first = parse_with_options(dup_small, opts_first) catch |_| {
+            assert(false)
+            jdoc.JsonDoc.new()
+        }
+        assert(match jdoc.JsonDoc.get_i64(in d_first, jdoc.JsonDoc.root(in d_first), "a") { .Some(v) => v == 1i64, .None => false })
+
+        let opts_reject = ParseOptions.{ max_depth: MAX_DEPTH, dup_key_policy: DupKeyPolicy.Reject }
+        var saw_dup = false
+        let _ = parse_with_options(dup_small, opts_reject) catch |e| {
+            saw_dup = JsonError.eq(in e, in JsonError.DuplicateKey)
+            jdoc.JsonDoc.new()
+        }
+        assert(saw_dup)
+
+        // Nested duplicate keys and large hash-indexed objects follow the same policy.
+        var big = String.with_capacity(512usize)
+        String.push_str(inout big, "{")
+        for i in 0usize..24usize {
+            if i > 0usize {
+                String.push_str(inout big, ",")
+            }
+            let kv = String.fmt("\"k{}\":{}", i, i)
+            String.push_str(inout big, String.as_str(kv))
+        }
+        String.push_str(inout big, ",\"k0\":999}")
+        let d_big_first = parse_with_options(String.as_str(big), opts_first) catch |_| {
+            assert(false)
+            jdoc.JsonDoc.new()
+        }
+        assert(match jdoc.JsonDoc.get_i64(in d_big_first, jdoc.JsonDoc.root(in d_big_first), "k0") { .Some(v) => v == 0i64, .None => false })
+
+        var saw_big_dup = false
+        let _ = parse_with_options(String.as_str(big), opts_reject) catch |e| {
+            saw_big_dup = JsonError.eq(in e, in JsonError.DuplicateKey)
+            jdoc.JsonDoc.new()
+        }
+        assert(saw_big_dup)
+
+        let disp = traits.to_display_string(in JsonError.DuplicateKey)
+        let dbg = traits.to_debug_string(in JsonError.DuplicateKey)
+        assert(String.as_str(disp) == "duplicate key in JSON object")
+        assert(String.as_str(dbg) == "JsonError.DuplicateKey")
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
 }

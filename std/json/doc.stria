@@ -21,15 +21,37 @@ pub enum PointerError {
     InvalidEscape,
     InvalidArrayIndex,
     PastEndIndex,
+    TargetNotFound,
+    IndexOutOfBounds,
+    NotContainer,
+    CannotRemoveRoot,
+    CannotReplaceSubtreeRoot,
 }
 
 impl traits.Eq for PointerError {
     fn eq(in a: Self, in b: Self) -> bool {
-        match a {
-            .MissingLeadingSlash => match b { .MissingLeadingSlash => true, _ => false },
-            .InvalidEscape => match b { .InvalidEscape => true, _ => false },
-            .InvalidArrayIndex => match b { .InvalidArrayIndex => true, _ => false },
-            .PastEndIndex => match b { .PastEndIndex => true, _ => false },
+        pointer_error_code(a) == pointer_error_code(b)
+    }
+}
+
+impl traits.Display for PointerError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, pointer_error_message(self))
+    }
+}
+
+impl traits.Debug for PointerError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .MissingLeadingSlash => String.push_str(inout out, "PointerError.MissingLeadingSlash"),
+            .InvalidEscape => String.push_str(inout out, "PointerError.InvalidEscape"),
+            .InvalidArrayIndex => String.push_str(inout out, "PointerError.InvalidArrayIndex"),
+            .PastEndIndex => String.push_str(inout out, "PointerError.PastEndIndex"),
+            .TargetNotFound => String.push_str(inout out, "PointerError.TargetNotFound"),
+            .IndexOutOfBounds => String.push_str(inout out, "PointerError.IndexOutOfBounds"),
+            .NotContainer => String.push_str(inout out, "PointerError.NotContainer"),
+            .CannotRemoveRoot => String.push_str(inout out, "PointerError.CannotRemoveRoot"),
+            .CannotReplaceSubtreeRoot => String.push_str(inout out, "PointerError.CannotReplaceSubtreeRoot"),
         }
     }
 }
@@ -41,6 +63,11 @@ pub fn pointer_error_code(e: PointerError) -> u32 {
         .InvalidEscape => 1u32,
         .InvalidArrayIndex => 2u32,
         .PastEndIndex => 3u32,
+        .TargetNotFound => 4u32,
+        .IndexOutOfBounds => 5u32,
+        .NotContainer => 6u32,
+        .CannotRemoveRoot => 7u32,
+        .CannotReplaceSubtreeRoot => 8u32,
     }
 }
 
@@ -55,7 +82,22 @@ pub fn pointer_error_message_by_code(code: u32) -> Str {
     if code == 2u32 {
         return "invalid array index in JSON Pointer"
     }
-    "JSON Pointer '-' references past-end array element"
+    if code == 3u32 {
+        return "JSON Pointer '-' references past-end array element"
+    }
+    if code == 4u32 {
+        return "JSON Pointer target not found"
+    }
+    if code == 5u32 {
+        return "JSON Pointer array index out of bounds"
+    }
+    if code == 6u32 {
+        return "JSON Pointer parent is not an object or array"
+    }
+    if code == 7u32 {
+        return "cannot remove root node with JSON Pointer"
+    }
+    "cannot replace non-root subtree with empty JSON Pointer"
 }
 
 // Returns a human-readable description for a JSON Pointer error.
@@ -404,6 +446,160 @@ impl JsonDoc {
         }
     }
 
+    // Replaces the element at index elem_idx of array node arr_id and returns true on success.
+    pub fn array_set(inout doc: JsonDoc, arr_id: u32, elem_idx: usize, elem_id: u32) -> bool {
+        let node = match svec.StableVec.get(in doc.nodes, usize.from(arr_id)) {
+            .Some(n) => n,
+            .None => {
+                return false
+            }
+        }
+        if (node.kind != JsonKind.Array) or (elem_idx >= node.count) {
+            return false
+        }
+        var cur = node.head
+        var pos: usize = 0usize
+        loop {
+            if cur == JSON_NONE {
+                return false
+            }
+            if pos == elem_idx {
+                var its = svec.StableVec.elem_mut_slice(inout doc.array_items, usize.from(cur))
+                its[0usize].val = elem_id
+                return true
+            }
+            let item = match svec.StableVec.get(in doc.array_items, usize.from(cur)) {
+                .Some(it) => it,
+                .None => {
+                    return false
+                }
+            }
+            cur = item.next
+            pos = pos + 1usize
+        }
+    }
+
+    // Inserts elem_id at index elem_idx (0..=len) of array node arr_id and returns true on success.
+    pub fn array_insert(inout doc: JsonDoc, arr_id: u32, elem_idx: usize, elem_id: u32) -> bool needs Alloc {
+        let idx = usize.from(arr_id)
+        let node = match svec.StableVec.get(in doc.nodes, idx) {
+            .Some(n) => n,
+            .None => {
+                return false
+            }
+        }
+        if (node.kind != JsonKind.Array) or (elem_idx > node.count) {
+            return false
+        }
+        if elem_idx == node.count {
+            JsonDoc.array_push(inout doc, arr_id, elem_id)
+            return true
+        }
+        if elem_idx == 0usize {
+            let new_item = u32.trunc(svec.StableVec.push(
+                inout doc.array_items,
+                JsonArrayItem.{ val: elem_id, next: node.head },
+            ))
+            var ns = svec.StableVec.elem_mut_slice(inout doc.nodes, idx)
+            ns[0usize].head = new_item
+            if ns[0usize].tail == JSON_NONE {
+                ns[0usize].tail = new_item
+            }
+            ns[0usize].count = ns[0usize].count + 1usize
+            return true
+        }
+        var cur = node.head
+        var pos: usize = 0usize
+        loop {
+            if cur == JSON_NONE {
+                return false
+            }
+            let item = match svec.StableVec.get(in doc.array_items, usize.from(cur)) {
+                .Some(it) => it,
+                .None => {
+                    return false
+                }
+            }
+            if (pos + 1usize) == elem_idx {
+                let next_id = item.next
+                let new_item = u32.trunc(svec.StableVec.push(
+                    inout doc.array_items,
+                    JsonArrayItem.{ val: elem_id, next: next_id },
+                ))
+                {
+                    var ps = svec.StableVec.elem_mut_slice(inout doc.array_items, usize.from(cur))
+                    ps[0usize].next = new_item
+                }
+                {
+                    var ns = svec.StableVec.elem_mut_slice(inout doc.nodes, idx)
+                    if next_id == JSON_NONE {
+                        ns[0usize].tail = new_item
+                    }
+                    ns[0usize].count = ns[0usize].count + 1usize
+                }
+                return true
+            }
+            cur = item.next
+            pos = pos + 1usize
+        }
+    }
+
+    // Removes the element at index elem_idx of array node arr_id and returns its node identifier.
+    pub fn array_remove(inout doc: JsonDoc, arr_id: u32, elem_idx: usize) -> Option[u32] {
+        let idx = usize.from(arr_id)
+        let node = match svec.StableVec.get(in doc.nodes, idx) {
+            .Some(n) => n,
+            .None => {
+                return Option.[u32].None
+            }
+        }
+        if (node.kind != JsonKind.Array) or (elem_idx >= node.count) {
+            return Option.[u32].None
+        }
+        var prev = JSON_NONE
+        var cur = node.head
+        var pos: usize = 0usize
+        loop {
+            if cur == JSON_NONE {
+                return Option.[u32].None
+            }
+            let item = match svec.StableVec.get(in doc.array_items, usize.from(cur)) {
+                .Some(it) => it,
+                .None => {
+                    return Option.[u32].None
+                }
+            }
+            if pos == elem_idx {
+                let removed_val = item.val
+                let next_id = item.next
+                if prev == JSON_NONE {
+                    var ns = svec.StableVec.elem_mut_slice(inout doc.nodes, idx)
+                    ns[0usize].head = next_id
+                    if next_id == JSON_NONE {
+                        ns[0usize].tail = JSON_NONE
+                    }
+                    ns[0usize].count = ns[0usize].count - 1usize
+                } else {
+                    {
+                        var ps = svec.StableVec.elem_mut_slice(inout doc.array_items, usize.from(prev))
+                        ps[0usize].next = next_id
+                    }
+                    {
+                        var ns = svec.StableVec.elem_mut_slice(inout doc.nodes, idx)
+                        if next_id == JSON_NONE {
+                            ns[0usize].tail = prev
+                        }
+                        ns[0usize].count = ns[0usize].count - 1usize
+                    }
+                }
+                return Option.[u32].Some(removed_val)
+            }
+            prev = cur
+            cur = item.next
+            pos = pos + 1usize
+        }
+    }
+
     // Appends a new key-value entry to object node obj_id without checking for duplicates and returns its entry index.
     pub fn object_append_entry(inout doc: JsonDoc, obj_id: u32, key: Str, val_id: u32) -> u32 needs Alloc {
         let idx = usize.from(obj_id)
@@ -538,19 +734,19 @@ impl JsonDoc {
         }
     }
 
-    // Removes key from object node obj_id and returns true when it removes an entry.
-    pub fn object_remove(inout doc: JsonDoc, obj_id: u32, key: Str) -> bool {
+    // Removes key from object node obj_id and returns its first removed value node identifier.
+    pub fn object_remove_val(inout doc: JsonDoc, obj_id: u32, key: Str) -> Option[u32] {
         let idx = usize.from(obj_id)
         let obj_node = match svec.StableVec.get(in doc.nodes, idx) {
             .Some(n) => n,
             .None => {
-                return false
+                return Option.[u32].None
             }
         }
         if obj_node.kind != JsonKind.Object {
-            return false
+            return Option.[u32].None
         }
-        var removed = false
+        var removed = Option.[u32].None
         var prev = JSON_NONE
         var cur = obj_node.head
         loop {
@@ -565,6 +761,12 @@ impl JsonDoc {
             }
             let next_id = entry.next
             if entry_key_eq(doc, entry, key) {
+                match removed {
+                    .None => {
+                        removed = Option.[u32].Some(entry.val)
+                    }
+                    .Some(_) => {},
+                }
                 if prev == JSON_NONE {
                     var ns = svec.StableVec.elem_mut_slice(inout doc.nodes, idx)
                     ns[0usize].head = next_id
@@ -585,11 +787,18 @@ impl JsonDoc {
                         ns[0usize].count = ns[0usize].count - 1usize
                     }
                 }
-                removed = true
             } else {
                 prev = cur
             }
             cur = next_id
+        }
+    }
+
+    // Removes key from object node obj_id and returns true when it removes an entry.
+    pub fn object_remove(inout doc: JsonDoc, obj_id: u32, key: Str) -> bool {
+        match JsonDoc.object_remove_val(inout doc, obj_id, key) {
+            .Some(_) => true,
+            .None => false,
         }
     }
 
@@ -842,6 +1051,18 @@ impl JsonDoc {
     pub fn pointer_get(in doc: JsonDoc, ptr: Str) -> Option[u32] needs Alloc fails PointerError {
         pointer_get(in doc, doc.root, ptr)?
     }
+
+    // Mutates the target referenced by an RFC 6901 JSON Pointer starting at the document root.
+    pub fn pointer_set(inout doc: JsonDoc, ptr: Str, val: u32) needs Alloc fails PointerError {
+        let root_id = doc.root
+        pointer_set(inout doc, root_id, ptr, val)?
+    }
+
+    // Removes the target referenced by an RFC 6901 JSON Pointer starting at the document root.
+    pub fn pointer_remove(inout doc: JsonDoc, ptr: Str) -> u32 needs Alloc fails PointerError {
+        let root_id = doc.root
+        pointer_remove(inout doc, root_id, ptr)?
+    }
 }
 
 // ============================================================================
@@ -1017,6 +1238,202 @@ pub fn pointer_get(in doc: JsonDoc, root: u32, ptr: Str) -> Option[u32] needs Al
             return Option.[u32].Some(cur)
         }
         pos = end + 1usize
+    }
+}
+
+fn find_last_slash(ptr: Str) -> usize {
+    var pos = Slice.len(ptr)
+    loop {
+        if pos == 0usize {
+            return 0usize
+        }
+        pos = pos - 1usize
+        if ptr[pos] == '/' {
+            return pos
+        }
+    }
+}
+
+fn pointer_walk_parent(in doc: JsonDoc, root: u32, ptr: Str, stop_pos: usize) -> u32 needs Alloc fails PointerError {
+    match JsonDoc.node_at(in doc, root) {
+        .Some(_) => {},
+        .None => fail PointerError.TargetNotFound,
+    }
+    var cur = root
+    if stop_pos == 0usize {
+        return cur
+    }
+    var pos: usize = 1usize
+    loop {
+        var end = pos
+        loop {
+            if (end >= stop_pos) or (ptr[end] == '/') {
+                break
+            }
+            end = end + 1usize
+        }
+        let raw_tok = Slice.sub(ptr, pos, end)
+        let next_opt = if iter.any.[u8](raw_tok, |b| b == '~') {
+            let decoded = unescape_pointer_token(raw_tok)?
+            pointer_step(in doc, cur, String.as_str(decoded))?
+        } else {
+            pointer_step(in doc, cur, raw_tok)?
+        }
+        match next_opt {
+            .Some(next_id) => {
+                cur = next_id
+            }
+            .None => {
+                fail PointerError.TargetNotFound
+            }
+        }
+        if end >= stop_pos {
+            return cur
+        }
+        pos = end + 1usize
+    }
+}
+
+fn node_reachable_from(in doc: JsonDoc, cur: u32, target: u32, depth: usize) -> bool {
+    if cur == target {
+        return true
+    }
+    if depth > MAX_DOC_DEPTH {
+        return true
+    }
+    let node = match JsonDoc.node_at(in doc, cur) {
+        .Some(n) => n,
+        .None => {
+            return false
+        }
+    }
+    match node.kind {
+        .Array => {
+            var item = node.head
+            loop {
+                if item == JSON_NONE {
+                    return false
+                }
+                if node_reachable_from(in doc, JsonDoc.array_item_val(in doc, item), target, depth + 1usize) {
+                    return true
+                }
+                item = JsonDoc.array_item_next(in doc, item)
+            }
+        }
+        .Object => {
+            var entry = node.head
+            loop {
+                if entry == JSON_NONE {
+                    return false
+                }
+                if node_reachable_from(in doc, JsonDoc.object_entry_val(in doc, entry), target, depth + 1usize) {
+                    return true
+                }
+                entry = JsonDoc.object_entry_next(in doc, entry)
+            }
+        }
+        _ => false,
+    }
+}
+
+fn pointer_set_leaf(inout doc: JsonDoc, parent_id: u32, key: Str, val: u32) needs Alloc fails PointerError {
+    let parent = match JsonDoc.node_at(in doc, parent_id) {
+        .Some(n) => n,
+        .None => fail PointerError.TargetNotFound,
+    }
+    match parent.kind {
+        .Object => {
+            JsonDoc.object_set(inout doc, parent_id, key, val)
+        }
+        .Array => {
+            if (Slice.len(key) == 1usize) and (key[0usize] == '-') {
+                JsonDoc.array_push(inout doc, parent_id, val)
+                return
+            }
+            let idx = parse_pointer_array_index(key)?
+            if !JsonDoc.array_set(inout doc, parent_id, idx, val) {
+                fail PointerError.IndexOutOfBounds
+            }
+        }
+        _ => fail PointerError.NotContainer,
+    }
+}
+
+// Sets the value at an RFC 6901 JSON Pointer, supporting '-' array append, valid indices, and object keys.
+// An empty pointer replaces doc.root when root equals doc.root, and fails CannotReplaceSubtreeRoot on non-root subtrees.
+// Container values already reachable from root are deep-cloned before attachment to prevent cycles and aliasing.
+pub fn pointer_set(inout doc: JsonDoc, root: u32, ptr: Str, val: u32) needs Alloc fails PointerError {
+    validate_pointer_syntax(ptr)?
+    let val_node = match JsonDoc.node_at(in doc, val) {
+        .Some(n) => n,
+        .None => fail PointerError.TargetNotFound,
+    }
+    let n = Slice.len(ptr)
+    if n == 0usize {
+        match JsonDoc.node_at(in doc, root) {
+            .Some(_) => {},
+            .None => fail PointerError.TargetNotFound,
+        }
+        if doc.root == root {
+            doc.root = val
+            return
+        }
+        fail PointerError.CannotReplaceSubtreeRoot
+    }
+    let last_slash = find_last_slash(ptr)
+    let parent_id = pointer_walk_parent(in doc, root, ptr, last_slash)?
+    var attach_val = val
+    if ((val_node.kind == JsonKind.Array) or (val_node.kind == JsonKind.Object)) and
+        (node_reachable_from(in doc, root, val, 0usize) or node_reachable_from(in doc, val, parent_id, 0usize)) {
+        var tmp = JsonDoc.new()
+        let tmp_id = clone_subtree(inout tmp, in doc, val)
+        attach_val = clone_subtree(inout doc, in tmp, tmp_id)
+    }
+    let raw_last = Slice.sub(ptr, last_slash + 1usize, n)
+    if iter.any.[u8](raw_last, |b| b == '~') {
+        let decoded = unescape_pointer_token(raw_last)?
+        pointer_set_leaf(inout doc, parent_id, String.as_str(decoded), attach_val)?
+    } else {
+        pointer_set_leaf(inout doc, parent_id, raw_last, attach_val)?
+    }
+}
+
+fn pointer_remove_leaf(inout doc: JsonDoc, parent_id: u32, key: Str) -> u32 fails PointerError {
+    let parent = match JsonDoc.node_at(in doc, parent_id) {
+        .Some(n) => n,
+        .None => fail PointerError.TargetNotFound,
+    }
+    match parent.kind {
+        .Object => match JsonDoc.object_remove_val(inout doc, parent_id, key) {
+            .Some(removed) => removed,
+            .None => fail PointerError.TargetNotFound,
+        },
+        .Array => {
+            let idx = parse_pointer_array_index(key)?
+            match JsonDoc.array_remove(inout doc, parent_id, idx) {
+                .Some(removed) => removed,
+                .None => fail PointerError.IndexOutOfBounds,
+            }
+        }
+        _ => fail PointerError.NotContainer,
+    }
+}
+
+// Removes and returns the node referenced by an RFC 6901 JSON Pointer starting at root.
+pub fn pointer_remove(inout doc: JsonDoc, root: u32, ptr: Str) -> u32 needs Alloc fails PointerError {
+    validate_pointer_syntax(ptr)?
+    let n = Slice.len(ptr)
+    if n == 0usize {
+        fail PointerError.CannotRemoveRoot
+    }
+    let last_slash = find_last_slash(ptr)
+    let parent_id = pointer_walk_parent(in doc, root, ptr, last_slash)?
+    let raw_last = Slice.sub(ptr, last_slash + 1usize, n)
+    if iter.any.[u8](raw_last, |b| b == '~') {
+        let decoded = unescape_pointer_token(raw_last)?
+        pointer_remove_leaf(inout doc, parent_id, String.as_str(decoded))?
+    } else {
+        pointer_remove_leaf(inout doc, parent_id, raw_last)?
     }
 }
 
@@ -1740,4 +2157,105 @@ test "json doc object_remove pointer_get clone_subtree doc_equals merge_patch an
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
         assert(false)
     })
+}
+
+test "json doc pointer_set pointer_remove array mutators and PointerError traits" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 2048usize)
+    with Alloc = ta {
+        var doc = JsonDoc.new()
+        let root = JsonDoc.add_object(inout doc)
+        let arr = JsonDoc.add_array(inout doc)
+        let n10 = JsonDoc.add_i64(inout doc, 10i64)
+        let n20 = JsonDoc.add_i64(inout doc, 20i64)
+        JsonDoc.array_push(inout doc, arr, n10)
+        JsonDoc.array_push(inout doc, arr, n20)
+        JsonDoc.object_set(inout doc, root, "arr", arr)
+        JsonDoc.set_root(inout doc, root)
+
+        // Append via '-' and replace via index.
+        let n30 = JsonDoc.add_i64(inout doc, 30i64)
+        pointer_set(inout doc, root, "/arr/-", n30) catch |_| { assert(false) }
+        assert(JsonDoc.array_len(in doc, arr) == 3usize)
+        let n25 = JsonDoc.add_i64(inout doc, 25i64)
+        pointer_set(inout doc, root, "/arr/1", n25) catch |_| { assert(false) }
+        assert(match JsonDoc.array_get(in doc, arr, 1usize) { .Some(id) => match JsonDoc.as_i64(in doc, id) { .Some(v) => v == 25i64, .None => false }, .None => false })
+
+        // Create and update escaped object key.
+        let s1 = JsonDoc.add_string(inout doc, "v1")
+        let s2 = JsonDoc.add_string(inout doc, "v2")
+        pointer_set(inout doc, root, "/a~1b", s1) catch |_| { assert(false) }
+        assert(match JsonDoc.get_str(in doc, root, "a/b") { .Some(s) => s == "v1", .None => false })
+        pointer_set(inout doc, root, "/a~1b", s2) catch |_| { assert(false) }
+        assert(match JsonDoc.get_str(in doc, root, "a/b") { .Some(s) => s == "v2", .None => false })
+
+        // Remove array element and object key.
+        let rem_arr = pointer_remove(inout doc, root, "/arr/1") catch |_| {
+            assert(false)
+            JSON_NONE
+        }
+        assert(rem_arr == n25)
+        assert(JsonDoc.array_len(in doc, arr) == 2usize)
+        let rem_obj = pointer_remove(inout doc, root, "/a~1b") catch |_| {
+            assert(false)
+            JSON_NONE
+        }
+        assert(rem_obj == s2)
+        assert(match JsonDoc.object_get(in doc, root, "a/b") { .None => true, .Some(_) => false })
+
+        // Error checks for OOB, leading zero, invalid val, non-root empty pointer, and root remove.
+        var saw_oob = false
+        let _ = (pointer_set(inout doc, root, "/arr/9", n30) catch |e| {
+            saw_oob = PointerError.eq(in e, in PointerError.IndexOutOfBounds)
+        })
+        assert(saw_oob)
+
+        var saw_bad_val = false
+        let _ = (pointer_set(inout doc, root, "/arr/0", JSON_NONE) catch |e| {
+            saw_bad_val = PointerError.eq(in e, in PointerError.TargetNotFound)
+        })
+        assert(saw_bad_val)
+
+        var saw_subroot = false
+        let _ = (pointer_set(inout doc, arr, "", n30) catch |e| {
+            saw_subroot = PointerError.eq(in e, in PointerError.CannotReplaceSubtreeRoot)
+        })
+        assert(saw_subroot)
+
+        // Self-cycle attachment and sibling container reuse clone cleanly without cycles or aliasing.
+        pointer_set(inout doc, root, "/self_copy", root) catch |_| { assert(false) }
+        let self_copy = match JsonDoc.object_get(in doc, root, "self_copy") {
+            .Some(id) => id,
+            .None => {
+                assert(false)
+                JSON_NONE
+            }
+        }
+        assert(self_copy != root)
+        pointer_set(inout doc, root, "/arr_copy", arr) catch |_| { assert(false) }
+        let n99 = JsonDoc.add_i64(inout doc, 99i64)
+        pointer_set(inout doc, root, "/arr_copy/0", n99) catch |_| { assert(false) }
+        assert(match JsonDoc.array_get(in doc, arr, 0usize) { .Some(id) => match JsonDoc.as_i64(in doc, id) { .Some(v) => v == 10i64, .None => false }, .None => false })
+
+        var saw_lead0 = false
+        let _ = (pointer_set(inout doc, root, "/arr/01", n30) catch |e| {
+            saw_lead0 = PointerError.eq(in e, in PointerError.InvalidArrayIndex)
+        })
+        assert(saw_lead0)
+
+        var saw_root_rm = false
+        let _ = pointer_remove(inout doc, root, "") catch |e| {
+            saw_root_rm = PointerError.eq(in e, in PointerError.CannotRemoveRoot)
+            JSON_NONE
+        }
+        assert(saw_root_rm)
+
+        // Display and Debug trait formatting on PointerError.
+        let disp = traits.to_display_string(in PointerError.IndexOutOfBounds)
+        let dbg = traits.to_debug_string(in PointerError.IndexOutOfBounds)
+        assert(String.len(disp) > 0usize)
+        assert(String.as_str(dbg) == "PointerError.IndexOutOfBounds")
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
 }

@@ -1,0 +1,878 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/json/patch
+
+// RFC 6902 JSON Patch implementation with atomic failure rollback.
+
+import std/iter as iter
+import std/json/doc as jdoc
+import std/json/format as jfmt
+import std/json/parse as jparse
+import std/mem as mem
+import std/traits as traits
+
+const MAX_USIZE: usize = ~0usize
+const MAX_PATCH_NODES: usize = 65536usize
+const MAX_PATCH_DEPTH: usize = 1024usize
+
+// Operation kind defined by RFC 6902 Section 4.
+@flat
+pub enum PatchOpKind {
+    Add,
+    Remove,
+    Replace,
+    Move,
+    Copy,
+    Test,
+}
+
+impl traits.Eq for PatchOpKind {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Add => match b { .Add => true, _ => false },
+            .Remove => match b { .Remove => true, _ => false },
+            .Replace => match b { .Replace => true, _ => false },
+            .Move => match b { .Move => true, _ => false },
+            .Copy => match b { .Copy => true, _ => false },
+            .Test => match b { .Test => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for PatchOpKind {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Add => String.push_str(inout out, "add"),
+            .Remove => String.push_str(inout out, "remove"),
+            .Replace => String.push_str(inout out, "replace"),
+            .Move => String.push_str(inout out, "move"),
+            .Copy => String.push_str(inout out, "copy"),
+            .Test => String.push_str(inout out, "test"),
+        }
+    }
+}
+
+impl traits.Debug for PatchOpKind {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Add => String.push_str(inout out, "PatchOpKind.Add"),
+            .Remove => String.push_str(inout out, "PatchOpKind.Remove"),
+            .Replace => String.push_str(inout out, "PatchOpKind.Replace"),
+            .Move => String.push_str(inout out, "PatchOpKind.Move"),
+            .Copy => String.push_str(inout out, "PatchOpKind.Copy"),
+            .Test => String.push_str(inout out, "PatchOpKind.Test"),
+        }
+    }
+}
+
+// Error returned when validating or applying an RFC 6902 JSON Patch document.
+@flat
+pub enum PatchError {
+    InvalidPatch,
+    MissingField,
+    InvalidPointer,
+    TargetNotFound,
+    IndexOutOfBounds,
+    TestFailed,
+    CannotMoveIntoChild,
+    LimitExceeded,
+}
+
+// Maps a PatchError variant to a numeric code for single-source message lookup.
+pub fn patch_error_code(e: PatchError) -> u32 {
+    match e {
+        .InvalidPatch => 0u32,
+        .MissingField => 1u32,
+        .InvalidPointer => 2u32,
+        .TargetNotFound => 3u32,
+        .IndexOutOfBounds => 4u32,
+        .TestFailed => 5u32,
+        .CannotMoveIntoChild => 6u32,
+        .LimitExceeded => 7u32,
+    }
+}
+
+// Returns a human-readable description for a numeric PatchError code.
+pub fn patch_error_message_by_code(code: u32) -> Str {
+    if code == 0u32 {
+        return "invalid JSON Patch document or operation"
+    }
+    if code == 1u32 {
+        return "missing required JSON Patch operation field"
+    }
+    if code == 2u32 {
+        return "invalid JSON Pointer in JSON Patch operation"
+    }
+    if code == 3u32 {
+        return "JSON Patch target location not found"
+    }
+    if code == 4u32 {
+        return "JSON Patch array index out of bounds"
+    }
+    if code == 5u32 {
+        return "JSON Patch test operation failed"
+    }
+    if code == 6u32 {
+        return "cannot move JSON value into a child of itself"
+    }
+    "JSON Patch exceeded node or nesting depth limit"
+}
+
+// Returns a human-readable description for a JSON Patch error.
+pub fn patch_error_message(e: PatchError) -> Str {
+    patch_error_message_by_code(patch_error_code(e))
+}
+
+impl traits.Eq for PatchError {
+    fn eq(in a: Self, in b: Self) -> bool {
+        patch_error_code(a) == patch_error_code(b)
+    }
+}
+
+impl traits.Display for PatchError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, patch_error_message(self))
+    }
+}
+
+impl traits.Debug for PatchError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .InvalidPatch => String.push_str(inout out, "PatchError.InvalidPatch"),
+            .MissingField => String.push_str(inout out, "PatchError.MissingField"),
+            .InvalidPointer => String.push_str(inout out, "PatchError.InvalidPointer"),
+            .TargetNotFound => String.push_str(inout out, "PatchError.TargetNotFound"),
+            .IndexOutOfBounds => String.push_str(inout out, "PatchError.IndexOutOfBounds"),
+            .TestFailed => String.push_str(inout out, "PatchError.TestFailed"),
+            .CannotMoveIntoChild => String.push_str(inout out, "PatchError.CannotMoveIntoChild"),
+            .LimitExceeded => String.push_str(inout out, "PatchError.LimitExceeded"),
+        }
+    }
+}
+
+fn validate_patch_pointer(ptr: Str) fails PatchError {
+    let n = Slice.len(ptr)
+    if n == 0usize {
+        return
+    }
+    if ptr[0usize] != '/' {
+        fail PatchError.InvalidPointer
+    }
+    var i: usize = 1usize
+    loop {
+        if i >= n {
+            return
+        }
+        if ptr[i] == '~' {
+            if (i + 1usize) >= n {
+                fail PatchError.InvalidPointer
+            }
+            let nxt = ptr[i + 1usize]
+            if (nxt != '0') and (nxt != '1') {
+                fail PatchError.InvalidPointer
+            }
+            i = i + 2usize
+        } else {
+            i = i + 1usize
+        }
+    }
+}
+
+fn parse_strict_array_index(token: Str) -> usize fails PatchError {
+    let n = Slice.len(token)
+    if n == 0usize {
+        fail PatchError.InvalidPointer
+    }
+    if (n > 1usize) and (token[0usize] == '0') {
+        fail PatchError.InvalidPointer
+    }
+    var acc: usize = 0usize
+    for i in 0usize..n {
+        let ch = token[i]
+        if (ch < '0') or (ch > '9') {
+            fail PatchError.InvalidPointer
+        }
+        let d = usize.from(ch - '0')
+        if acc > ((MAX_USIZE - d) / 10usize) {
+            fail PatchError.IndexOutOfBounds
+        }
+        acc = (acc * 10usize) + d
+    }
+    acc
+}
+
+fn find_last_slash(ptr: Str) -> usize {
+    var pos = Slice.len(ptr)
+    loop {
+        if pos == 0usize {
+            return 0usize
+        }
+        pos = pos - 1usize
+        if ptr[pos] == '/' {
+            return pos
+        }
+    }
+}
+
+fn unescape_patch_token(raw_tok: Str) -> String needs Alloc fails PatchError {
+    jdoc.unescape_pointer_token(raw_tok) catch |_| {
+        fail PatchError.InvalidPointer
+    }
+}
+
+fn walk_step(in doc: jdoc.JsonDoc, cur: jdoc.NodeId, key: Str) -> jdoc.NodeId fails PatchError {
+    let node = match jdoc.JsonDoc.node_at(in doc, cur) {
+        .Some(n) => n,
+        .None => fail PatchError.TargetNotFound,
+    }
+    match node.kind {
+        .Object => match jdoc.JsonDoc.object_get(in doc, cur, key) {
+            .Some(id) => id,
+            .None => fail PatchError.TargetNotFound,
+        },
+        .Array => {
+            if (Slice.len(key) == 1usize) and (key[0usize] == '-') {
+                fail PatchError.TargetNotFound
+            }
+            let idx = parse_strict_array_index(key)?
+            match jdoc.JsonDoc.array_get(in doc, cur, idx) {
+                .Some(id) => id,
+                .None => fail PatchError.TargetNotFound,
+            }
+        }
+        _ => fail PatchError.TargetNotFound,
+    }
+}
+
+fn walk_parent(in doc: jdoc.JsonDoc, root: jdoc.NodeId, ptr: Str, stop_pos: usize) -> jdoc.NodeId needs Alloc fails PatchError {
+    match jdoc.JsonDoc.node_at(in doc, root) {
+        .Some(_) => {},
+        .None => fail PatchError.TargetNotFound,
+    }
+    var cur = root
+    if stop_pos == 0usize {
+        return cur
+    }
+    var pos: usize = 1usize
+    loop {
+        var end = pos
+        loop {
+            if (end >= stop_pos) or (ptr[end] == '/') {
+                break
+            }
+            end = end + 1usize
+        }
+        let raw_tok = Slice.sub(ptr, pos, end)
+        cur = if iter.any.[u8](raw_tok, |b| b == '~') {
+            let decoded = unescape_patch_token(raw_tok)?
+            walk_step(in doc, cur, String.as_str(decoded))?
+        } else {
+            walk_step(in doc, cur, raw_tok)?
+        }
+        if end >= stop_pos {
+            return cur
+        }
+        pos = end + 1usize
+    }
+}
+
+fn lookup_leaf(in doc: jdoc.JsonDoc, parent_id: jdoc.NodeId, key: Str) -> jdoc.NodeId fails PatchError {
+    let parent = match jdoc.JsonDoc.node_at(in doc, parent_id) {
+        .Some(n) => n,
+        .None => fail PatchError.TargetNotFound,
+    }
+    match parent.kind {
+        .Object => match jdoc.JsonDoc.object_get(in doc, parent_id, key) {
+            .Some(id) => id,
+            .None => fail PatchError.TargetNotFound,
+        },
+        .Array => {
+            if (Slice.len(key) == 1usize) and (key[0usize] == '-') {
+                fail PatchError.IndexOutOfBounds
+            }
+            let idx = parse_strict_array_index(key)?
+            match jdoc.JsonDoc.array_get(in doc, parent_id, idx) {
+                .Some(id) => id,
+                .None => fail PatchError.IndexOutOfBounds,
+            }
+        }
+        _ => fail PatchError.TargetNotFound,
+    }
+}
+
+fn patch_lookup(in doc: jdoc.JsonDoc, root: jdoc.NodeId, ptr: Str) -> jdoc.NodeId needs Alloc fails PatchError {
+    validate_patch_pointer(ptr)?
+    let n = Slice.len(ptr)
+    if n == 0usize {
+        return match jdoc.JsonDoc.node_at(in doc, root) {
+            .Some(_) => root,
+            .None => fail PatchError.TargetNotFound,
+        }
+    }
+    let last_slash = find_last_slash(ptr)
+    let parent_id = walk_parent(in doc, root, ptr, last_slash)?
+    let raw_last = Slice.sub(ptr, last_slash + 1usize, n)
+    if iter.any.[u8](raw_last, |b| b == '~') {
+        let decoded = unescape_patch_token(raw_last)?
+        lookup_leaf(in doc, parent_id, String.as_str(decoded))?
+    } else {
+        lookup_leaf(in doc, parent_id, raw_last)?
+    }
+}
+
+fn add_leaf(inout doc: jdoc.JsonDoc, parent_id: jdoc.NodeId, key: Str, val_id: jdoc.NodeId) needs Alloc fails PatchError {
+    let parent = match jdoc.JsonDoc.node_at(in doc, parent_id) {
+        .Some(n) => n,
+        .None => fail PatchError.TargetNotFound,
+    }
+    match parent.kind {
+        .Object => {
+            jdoc.JsonDoc.object_set(inout doc, parent_id, key, val_id)
+        }
+        .Array => {
+            if (Slice.len(key) == 1usize) and (key[0usize] == '-') {
+                jdoc.JsonDoc.array_push(inout doc, parent_id, val_id)
+                return
+            }
+            let idx = parse_strict_array_index(key)?
+            if !jdoc.JsonDoc.array_insert(inout doc, parent_id, idx, val_id) {
+                fail PatchError.IndexOutOfBounds
+            }
+        }
+        _ => fail PatchError.TargetNotFound,
+    }
+}
+
+fn patch_add_node(inout doc: jdoc.JsonDoc, root: jdoc.NodeId, ptr: Str, val_id: jdoc.NodeId) -> jdoc.NodeId needs Alloc fails PatchError {
+    validate_patch_pointer(ptr)?
+    let n = Slice.len(ptr)
+    if n == 0usize {
+        return val_id
+    }
+    let last_slash = find_last_slash(ptr)
+    let parent_id = walk_parent(in doc, root, ptr, last_slash)?
+    let raw_last = Slice.sub(ptr, last_slash + 1usize, n)
+    if iter.any.[u8](raw_last, |b| b == '~') {
+        let decoded = unescape_patch_token(raw_last)?
+        add_leaf(inout doc, parent_id, String.as_str(decoded), val_id)?
+    } else {
+        add_leaf(inout doc, parent_id, raw_last, val_id)?
+    }
+    root
+}
+
+fn remove_leaf(inout doc: jdoc.JsonDoc, parent_id: jdoc.NodeId, key: Str) -> jdoc.NodeId fails PatchError {
+    let parent = match jdoc.JsonDoc.node_at(in doc, parent_id) {
+        .Some(n) => n,
+        .None => fail PatchError.TargetNotFound,
+    }
+    match parent.kind {
+        .Object => match jdoc.JsonDoc.object_remove_val(inout doc, parent_id, key) {
+            .Some(removed) => removed,
+            .None => fail PatchError.TargetNotFound,
+        },
+        .Array => {
+            if (Slice.len(key) == 1usize) and (key[0usize] == '-') {
+                fail PatchError.IndexOutOfBounds
+            }
+            let idx = parse_strict_array_index(key)?
+            match jdoc.JsonDoc.array_remove(inout doc, parent_id, idx) {
+                .Some(removed) => removed,
+                .None => fail PatchError.IndexOutOfBounds,
+            }
+        }
+        _ => fail PatchError.TargetNotFound,
+    }
+}
+
+fn patch_remove_node(inout doc: jdoc.JsonDoc, root: jdoc.NodeId, ptr: Str) -> jdoc.NodeId needs Alloc fails PatchError {
+    validate_patch_pointer(ptr)?
+    let n = Slice.len(ptr)
+    if n == 0usize {
+        fail PatchError.InvalidPointer
+    }
+    let last_slash = find_last_slash(ptr)
+    let parent_id = walk_parent(in doc, root, ptr, last_slash)?
+    let raw_last = Slice.sub(ptr, last_slash + 1usize, n)
+    if iter.any.[u8](raw_last, |b| b == '~') {
+        let decoded = unescape_patch_token(raw_last)?
+        remove_leaf(inout doc, parent_id, String.as_str(decoded))?
+    } else {
+        remove_leaf(inout doc, parent_id, raw_last)?
+    }
+}
+
+fn replace_leaf(inout doc: jdoc.JsonDoc, parent_id: jdoc.NodeId, key: Str, val_id: jdoc.NodeId) needs Alloc fails PatchError {
+    let parent = match jdoc.JsonDoc.node_at(in doc, parent_id) {
+        .Some(n) => n,
+        .None => fail PatchError.TargetNotFound,
+    }
+    match parent.kind {
+        .Object => {
+            match jdoc.JsonDoc.object_get(in doc, parent_id, key) {
+                .Some(_) => {},
+                .None => fail PatchError.TargetNotFound,
+            }
+            jdoc.JsonDoc.object_set(inout doc, parent_id, key, val_id)
+        }
+        .Array => {
+            if (Slice.len(key) == 1usize) and (key[0usize] == '-') {
+                fail PatchError.IndexOutOfBounds
+            }
+            let idx = parse_strict_array_index(key)?
+            if !jdoc.JsonDoc.array_set(inout doc, parent_id, idx, val_id) {
+                fail PatchError.IndexOutOfBounds
+            }
+        }
+        _ => fail PatchError.TargetNotFound,
+    }
+}
+
+fn patch_replace_node(inout doc: jdoc.JsonDoc, root: jdoc.NodeId, ptr: Str, val_id: jdoc.NodeId) -> jdoc.NodeId needs Alloc fails PatchError {
+    validate_patch_pointer(ptr)?
+    let n = Slice.len(ptr)
+    if n == 0usize {
+        return val_id
+    }
+    let last_slash = find_last_slash(ptr)
+    let parent_id = walk_parent(in doc, root, ptr, last_slash)?
+    let raw_last = Slice.sub(ptr, last_slash + 1usize, n)
+    if iter.any.[u8](raw_last, |b| b == '~') {
+        let decoded = unescape_patch_token(raw_last)?
+        replace_leaf(inout doc, parent_id, String.as_str(decoded), val_id)?
+    } else {
+        replace_leaf(inout doc, parent_id, raw_last, val_id)?
+    }
+    root
+}
+
+fn is_proper_pointer_prefix(from_ptr: Str, path_ptr: Str) -> bool {
+    let flen = Slice.len(from_ptr)
+    let plen = Slice.len(path_ptr)
+    if flen == 0usize {
+        return plen > 0usize
+    }
+    if plen <= flen {
+        return false
+    }
+    (Slice.sub(path_ptr, 0usize, flen) == from_ptr) and (path_ptr[flen] == '/')
+}
+
+fn parse_op_kind(op_str: Str) -> PatchOpKind fails PatchError {
+    if op_str == "add" {
+        return PatchOpKind.Add
+    }
+    if op_str == "remove" {
+        return PatchOpKind.Remove
+    }
+    if op_str == "replace" {
+        return PatchOpKind.Replace
+    }
+    if op_str == "move" {
+        return PatchOpKind.Move
+    }
+    if op_str == "copy" {
+        return PatchOpKind.Copy
+    }
+    if op_str == "test" {
+        return PatchOpKind.Test
+    }
+    fail PatchError.InvalidPatch
+}
+
+fn require_string_field(in patch_doc: jdoc.JsonDoc, obj_id: jdoc.NodeId, key: Str, bad_err: PatchError) -> Str fails PatchError {
+    let field_id = match jdoc.JsonDoc.object_get(in patch_doc, obj_id, key) {
+        .Some(id) => id,
+        .None => fail PatchError.MissingField,
+    }
+    match jdoc.JsonDoc.as_str(in patch_doc, field_id) {
+        .Some(s) => s,
+        .None => fail bad_err,
+    }
+}
+
+fn clone_subtree_bounded(
+    inout dst: jdoc.JsonDoc,
+    in src: jdoc.JsonDoc,
+    src_id: jdoc.NodeId,
+    depth: usize,
+    inout budget: usize,
+) -> jdoc.NodeId needs Alloc fails PatchError {
+    if depth > MAX_PATCH_DEPTH {
+        fail PatchError.LimitExceeded
+    }
+    if budget == 0usize {
+        fail PatchError.LimitExceeded
+    }
+    budget = budget - 1usize
+    let node = match jdoc.JsonDoc.node_at(in src, src_id) {
+        .Some(n) => n,
+        .None => fail PatchError.TargetNotFound,
+    }
+    match node.kind {
+        .Null => jdoc.JsonDoc.add_null(inout dst),
+        .Bool => jdoc.JsonDoc.add_bool(inout dst, node.bool_val),
+        .Number => match node.num_kind {
+            .Int => {
+                if (node.int_val == 0i64) and ((bitcast.[u64](node.num_val) >> 63u64) != 0u64) {
+                    jdoc.JsonDoc.add_neg_zero(inout dst)
+                } else {
+                    jdoc.JsonDoc.add_i64(inout dst, node.int_val)
+                }
+            }
+            .Uint => jdoc.JsonDoc.add_u64(inout dst, node.uint_val),
+            .Float => jdoc.JsonDoc.add_number(inout dst, node.num_val),
+        },
+        .String => match jdoc.JsonDoc.as_str(in src, src_id) {
+            .Some(s) => jdoc.JsonDoc.add_string(inout dst, s),
+            .None => jdoc.JsonDoc.add_string(inout dst, ""),
+        },
+        .Array => {
+            let arr_id = jdoc.JsonDoc.add_array(inout dst)
+            var cur = jdoc.JsonDoc.array_head(in src, src_id)
+            loop {
+                if cur == jdoc.JSON_NONE {
+                    break
+                }
+                let child_src = jdoc.JsonDoc.array_item_val(in src, cur)
+                let child_dst = clone_subtree_bounded(inout dst, in src, child_src, depth + 1usize, inout budget)?
+                jdoc.JsonDoc.array_push(inout dst, arr_id, child_dst)
+                cur = jdoc.JsonDoc.array_item_next(in src, cur)
+            }
+            arr_id
+        }
+        .Object => {
+            let obj_id = jdoc.JsonDoc.add_object(inout dst)
+            var cur = jdoc.JsonDoc.object_head(in src, src_id)
+            loop {
+                if cur == jdoc.JSON_NONE {
+                    break
+                }
+                let key = jdoc.JsonDoc.object_entry_key(in src, cur)
+                let val_src = jdoc.JsonDoc.object_entry_val(in src, cur)
+                let val_dst = clone_subtree_bounded(inout dst, in src, val_src, depth + 1usize, inout budget)?
+                let _ = jdoc.JsonDoc.object_append_entry(inout dst, obj_id, key, val_dst)
+                cur = jdoc.JsonDoc.object_entry_next(in src, cur)
+            }
+            obj_id
+        }
+    }
+}
+
+fn apply_single_op(
+    inout work: jdoc.JsonDoc,
+    work_root: jdoc.NodeId,
+    in patch_doc: jdoc.JsonDoc,
+    op_obj: jdoc.NodeId,
+    inout budget: usize,
+) -> jdoc.NodeId needs Alloc fails PatchError {
+    if jdoc.JsonDoc.node_kind(in patch_doc, op_obj) != jdoc.JsonKind.Object {
+        fail PatchError.InvalidPatch
+    }
+    let op_str = require_string_field(in patch_doc, op_obj, "op", PatchError.InvalidPatch)?
+    let op_kind = parse_op_kind(op_str)?
+    let path_str = require_string_field(in patch_doc, op_obj, "path", PatchError.InvalidPointer)?
+    validate_patch_pointer(path_str)?
+
+    match op_kind {
+        .Add => {
+            let val_src = match jdoc.JsonDoc.object_get(in patch_doc, op_obj, "value") {
+                .Some(id) => id,
+                .None => fail PatchError.MissingField,
+            }
+            let val_dst = clone_subtree_bounded(inout work, in patch_doc, val_src, 0usize, inout budget)?
+            patch_add_node(inout work, work_root, path_str, val_dst)?
+        }
+        .Remove => {
+            let _ = patch_remove_node(inout work, work_root, path_str)?
+            work_root
+        }
+        .Replace => {
+            let val_src = match jdoc.JsonDoc.object_get(in patch_doc, op_obj, "value") {
+                .Some(id) => id,
+                .None => fail PatchError.MissingField,
+            }
+            let val_dst = clone_subtree_bounded(inout work, in patch_doc, val_src, 0usize, inout budget)?
+            patch_replace_node(inout work, work_root, path_str, val_dst)?
+        }
+        .Move => {
+            let from_str = require_string_field(in patch_doc, op_obj, "from", PatchError.InvalidPointer)?
+            validate_patch_pointer(from_str)?
+            if is_proper_pointer_prefix(from_str, path_str) {
+                fail PatchError.CannotMoveIntoChild
+            }
+            if from_str == path_str {
+                let _ = patch_lookup(in work, work_root, from_str)?
+                return work_root
+            }
+            let moved_val = patch_remove_node(inout work, work_root, from_str)?
+            patch_add_node(inout work, work_root, path_str, moved_val)?
+        }
+        .Copy => {
+            let from_str = require_string_field(in patch_doc, op_obj, "from", PatchError.InvalidPointer)?
+            validate_patch_pointer(from_str)?
+            let src_id = patch_lookup(in work, work_root, from_str)?
+            var tmp = jdoc.JsonDoc.new()
+            var tmp_budget = budget
+            let tmp_id = clone_subtree_bounded(inout tmp, in work, src_id, 0usize, inout tmp_budget)?
+            let copied = clone_subtree_bounded(inout work, in tmp, tmp_id, 0usize, inout budget)?
+            patch_add_node(inout work, work_root, path_str, copied)?
+        }
+        .Test => {
+            let val_src = match jdoc.JsonDoc.object_get(in patch_doc, op_obj, "value") {
+                .Some(id) => id,
+                .None => fail PatchError.MissingField,
+            }
+            let target_id = patch_lookup(in work, work_root, path_str)?
+            if !jdoc.doc_equals(in work, target_id, in patch_doc, val_src) {
+                fail PatchError.TestFailed
+            }
+            work_root
+        }
+    }
+}
+
+// Atomically applies an RFC 6902 JSON Patch array onto root in doc and returns the new root identifier.
+pub fn apply_patch(
+    inout doc: jdoc.JsonDoc,
+    root: jdoc.NodeId,
+    in patch_doc: jdoc.JsonDoc,
+    patch_root: jdoc.NodeId,
+) -> jdoc.NodeId needs Alloc fails PatchError {
+    if jdoc.JsonDoc.node_kind(in patch_doc, patch_root) != jdoc.JsonKind.Array {
+        fail PatchError.InvalidPatch
+    }
+    match jdoc.JsonDoc.node_at(in doc, root) {
+        .Some(_) => {},
+        .None => fail PatchError.TargetNotFound,
+    }
+    var work = jdoc.JsonDoc.new()
+    var budget: usize = MAX_PATCH_NODES
+    var work_root = clone_subtree_bounded(inout work, in doc, root, 0usize, inout budget)?
+    var cur = jdoc.JsonDoc.array_head(in patch_doc, patch_root)
+    loop {
+        if cur == jdoc.JSON_NONE {
+            break
+        }
+        let op_id = jdoc.JsonDoc.array_item_val(in patch_doc, cur)
+        work_root = apply_single_op(inout work, work_root, in patch_doc, op_id, inout budget)?
+        cur = jdoc.JsonDoc.array_item_next(in patch_doc, cur)
+    }
+    if jdoc.JsonDoc.root(in doc) == root {
+        jdoc.JsonDoc.set_root(inout work, work_root)
+        doc = move work
+        return work_root
+    }
+    var out_budget: usize = MAX_PATCH_NODES
+    clone_subtree_bounded(inout doc, in work, work_root, 0usize, inout out_budget)?
+}
+
+// Parses doc_json and patch_json, atomically applies the RFC 6902 patch, and returns compact JSON.
+pub fn apply_patch_str(doc_json: Str, patch_json: Str) -> String needs Alloc fails PatchError {
+    var doc = jparse.parse(doc_json) catch |_| {
+        fail PatchError.InvalidPatch
+    }
+    let patch_doc = jparse.parse(patch_json) catch |_| {
+        fail PatchError.InvalidPatch
+    }
+    let doc_root = jdoc.JsonDoc.root(in doc)
+    let patch_root = jdoc.JsonDoc.root(in patch_doc)
+    let out_root = apply_patch(inout doc, doc_root, in patch_doc, patch_root)?
+    jfmt.node_to_string(in doc, out_root)
+}
+
+// ---- Inline Tests ----
+
+fn assert_patch_case(doc_json: Str, patch_json: Str, expected_json: Str) needs Alloc {
+    let out_str = apply_patch_str(doc_json, patch_json) catch |_| {
+        assert(false)
+        String.new()
+    }
+    let out_doc = jparse.parse(String.as_str(out_str)) catch |_| {
+        assert(false)
+        jdoc.JsonDoc.new()
+    }
+    let exp_doc = jparse.parse(expected_json) catch |_| {
+        assert(false)
+        jdoc.JsonDoc.new()
+    }
+    assert(jdoc.doc_equals(in out_doc, jdoc.JsonDoc.root(in out_doc), in exp_doc, jdoc.JsonDoc.root(in exp_doc)))
+}
+
+fn assert_patch_err(doc_json: Str, patch_json: Str, expected_err: PatchError) needs Alloc {
+    var got_expected = false
+    let _ = apply_patch_str(doc_json, patch_json) catch |e| {
+        got_expected = PatchError.eq(in e, in expected_err)
+        String.new()
+    }
+    assert(got_expected)
+}
+
+test "std json patch RFC 6902 operations atomic rollback and leak check" {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 8192usize)
+    with Alloc = ta {
+        // RFC 6902 Appendix A.1 through A.16 core vectors.
+        assert_patch_case(
+            "{\"foo\":\"bar\"}",
+            "[{\"op\":\"add\",\"path\":\"/baz\",\"value\":\"qux\"}]",
+            "{\"baz\":\"qux\",\"foo\":\"bar\"}",
+        )
+        assert_patch_case(
+            "{\"foo\":[\"bar\",\"baz\"]}",
+            "[{\"op\":\"add\",\"path\":\"/foo/1\",\"value\":\"qux\"}]",
+            "{\"foo\":[\"bar\",\"qux\",\"baz\"]}",
+        )
+        assert_patch_case(
+            "{\"baz\":\"qux\",\"foo\":\"bar\"}",
+            "[{\"op\":\"remove\",\"path\":\"/baz\"}]",
+            "{\"foo\":\"bar\"}",
+        )
+        assert_patch_case(
+            "{\"foo\":[\"bar\",\"qux\",\"baz\"]}",
+            "[{\"op\":\"remove\",\"path\":\"/foo/1\"}]",
+            "{\"foo\":[\"bar\",\"baz\"]}",
+        )
+        assert_patch_case(
+            "{\"baz\":\"qux\",\"foo\":\"bar\"}",
+            "[{\"op\":\"replace\",\"path\":\"/baz\",\"value\":\"boo\"}]",
+            "{\"baz\":\"boo\",\"foo\":\"bar\"}",
+        )
+        assert_patch_case(
+            "{\"foo\":{\"bar\":\"baz\",\"waldo\":\"fred\"},\"qux\":{\"corge\":\"grault\"}}",
+            "[{\"op\":\"move\",\"from\":\"/foo/waldo\",\"path\":\"/qux/thud\"}]",
+            "{\"foo\":{\"bar\":\"baz\"},\"qux\":{\"corge\":\"grault\",\"thud\":\"fred\"}}",
+        )
+        assert_patch_case(
+            "{\"foo\":[\"all\",\"grass\",\"cows\",\"eat\"]}",
+            "[{\"op\":\"move\",\"from\":\"/foo/1\",\"path\":\"/foo/3\"}]",
+            "{\"foo\":[\"all\",\"cows\",\"eat\",\"grass\"]}",
+        )
+        assert_patch_case(
+            "{\"baz\":\"qux\",\"foo\":[\"a\",2,\"c\"]}",
+            "[{\"op\":\"test\",\"path\":\"/baz\",\"value\":\"qux\"},{\"op\":\"test\",\"path\":\"/foo/1\",\"value\":2.0}]",
+            "{\"baz\":\"qux\",\"foo\":[\"a\",2,\"c\"]}",
+        )
+        assert_patch_case(
+            "{\"foo\":[\"bar\"]}",
+            "[{\"op\":\"add\",\"path\":\"/foo/-\",\"value\":[\"abc\",\"def\"]}]",
+            "{\"foo\":[\"bar\",[\"abc\",\"def\"]]}",
+        )
+        assert_patch_case(
+            "{\"a\":{\"b\":[1,2]}}",
+            "[{\"op\":\"copy\",\"from\":\"/a\",\"path\":\"/c\"},{\"op\":\"replace\",\"path\":\"/c/b/0\",\"value\":9}]",
+            "{\"a\":{\"b\":[1,2]},\"c\":{\"b\":[9,2]}}",
+        )
+        // Root replacement and escaped tokens (~0, ~1).
+        assert_patch_case("{\"a\":1}", "[{\"op\":\"replace\",\"path\":\"\",\"value\":[1,2]}]", "[1,2]")
+        assert_patch_case(
+            "{\"/\":9,\"~1\":10}",
+            "[{\"op\":\"test\",\"path\":\"/~01\",\"value\":10},{\"op\":\"test\",\"path\":\"/~1\",\"value\":9}]",
+            "{\"/\":9,\"~1\":10}",
+        )
+
+        // Verify test failure, move into child, leading-zero index, missing target, and missing field errors.
+        assert_patch_err("{\"baz\":\"qux\"}", "[{\"op\":\"test\",\"path\":\"/baz\",\"value\":\"bar\"}]", PatchError.TestFailed)
+        assert_patch_err(
+            "{\"a\":{\"b\":1}}",
+            "[{\"op\":\"move\",\"from\":\"/a\",\"path\":\"/a/b\"}]",
+            PatchError.CannotMoveIntoChild,
+        )
+        assert_patch_err(
+            "{\"a\":1}",
+            "[{\"op\":\"move\",\"from\":\"\",\"path\":\"/b\"}]",
+            PatchError.CannotMoveIntoChild,
+        )
+        assert_patch_err(
+            "{\"arr\":[1,2]}",
+            "[{\"op\":\"add\",\"path\":\"/arr/01\",\"value\":3}]",
+            PatchError.InvalidPointer,
+        )
+        assert_patch_err(
+            "{\"arr\":[1,2]}",
+            "[{\"op\":\"add\",\"path\":\"/arr/3\",\"value\":3}]",
+            PatchError.IndexOutOfBounds,
+        )
+        assert_patch_err("{\"a\":1}", "[{\"op\":\"remove\",\"path\":\"/missing\"}]", PatchError.TargetNotFound)
+        assert_patch_err("{\"a\":1}", "[{\"op\":\"replace\",\"path\":\"/missing\",\"value\":2}]", PatchError.TargetNotFound)
+        assert_patch_err("{\"a\":1}", "[{\"op\":\"add\",\"path\":\"/a\"}]", PatchError.MissingField)
+        assert_patch_err("{\"a\":1}", "{\"op\":\"add\"}", PatchError.InvalidPatch)
+
+        // Verify atomic rollback keeps the original document unchanged when a later operation fails.
+        var doc = jparse.parse("{\"x\":1,\"y\":2}") catch |_| {
+            assert(false)
+            jdoc.JsonDoc.new()
+        }
+        let orig = jparse.parse("{\"x\":1,\"y\":2}") catch |_| {
+            assert(false)
+            jdoc.JsonDoc.new()
+        }
+        let bad_patch = jparse.parse("[{\"op\":\"replace\",\"path\":\"/x\",\"value\":99},{\"op\":\"test\",\"path\":\"/y\",\"value\":0}]") catch |_| {
+            assert(false)
+            jdoc.JsonDoc.new()
+        }
+        var rolled_back = false
+        let doc_root_id = jdoc.JsonDoc.root(in doc)
+        let bad_patch_root = jdoc.JsonDoc.root(in bad_patch)
+        let _ = apply_patch(inout doc, doc_root_id, in bad_patch, bad_patch_root) catch |e| {
+            rolled_back = PatchError.eq(in e, in PatchError.TestFailed)
+            jdoc.JSON_NONE
+        }
+        assert(rolled_back)
+        assert(jdoc.doc_equals(in doc, jdoc.JsonDoc.root(in doc), in orig, jdoc.JsonDoc.root(in orig)))
+
+        // Trait checks on PatchOpKind and PatchError.
+        assert(PatchOpKind.eq(in PatchOpKind.Add, in PatchOpKind.Add))
+        let op_disp = traits.to_display_string(in PatchOpKind.Move)
+        let op_dbg = traits.to_debug_string(in PatchOpKind.Test)
+        let err_disp = traits.to_display_string(in PatchError.CannotMoveIntoChild)
+        let err_dbg = traits.to_debug_string(in PatchError.TestFailed)
+        let lim_disp = traits.to_display_string(in PatchError.LimitExceeded)
+        let lim_dbg = traits.to_debug_string(in PatchError.LimitExceeded)
+        assert(String.as_str(op_disp) == "move")
+        assert(String.as_str(op_dbg) == "PatchOpKind.Test")
+        assert(String.len(err_disp) > 0usize)
+        assert(String.as_str(err_dbg) == "PatchError.TestFailed")
+        assert(String.len(lim_disp) > 0usize)
+        assert(String.as_str(lim_dbg) == "PatchError.LimitExceeded")
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+}
+
+test "std json patch rejects exponential copy bomb with LimitExceeded" {
+    var bomb_patch = String.with_capacity(1200usize)
+    String.push_str(inout bomb_patch, "[")
+    for i in 0usize..25usize {
+        if i > 0usize {
+            String.push_str(inout bomb_patch, ",")
+        }
+        String.push_str(inout bomb_patch, "{\"op\":\"copy\",\"from\":\"/v\",\"path\":\"/v/-\"}")
+    }
+    String.push_str(inout bomb_patch, "]")
+
+    var doc = jparse.parse("{\"v\":[1]}") catch |_| {
+        assert(false)
+        jdoc.JsonDoc.new()
+    }
+    let orig = jparse.parse("{\"v\":[1]}") catch |_| {
+        assert(false)
+        jdoc.JsonDoc.new()
+    }
+    let pdoc = jparse.parse(String.as_str(bomb_patch)) catch |_| {
+        assert(false)
+        jdoc.JsonDoc.new()
+    }
+    var saw_limit = false
+    let doc_root_id = jdoc.JsonDoc.root(in doc)
+    let pdoc_root_id = jdoc.JsonDoc.root(in pdoc)
+    let _ = apply_patch(inout doc, doc_root_id, in pdoc, pdoc_root_id) catch |e| {
+        saw_limit = PatchError.eq(in e, in PatchError.LimitExceeded)
+        jdoc.JSON_NONE
+    }
+    assert(saw_limit)
+    assert(jdoc.doc_equals(in doc, jdoc.JsonDoc.root(in doc), in orig, jdoc.JsonDoc.root(in orig)))
+}

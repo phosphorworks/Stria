@@ -410,6 +410,30 @@ impl Version {
         !Vec.is_empty(v.pre)
     }
 
+    // Returns the next major release version with minor, patch, pre-release, and build metadata cleared.
+    pub fn bump_major(in v: Self) -> Self fails SemverError {
+        if v.major == U64_MAX_VAL {
+            fail SemverError.Overflow
+        }
+        Version.new(v.major + 1u64, 0u64, 0u64)
+    }
+
+    // Returns the next minor release version with patch, pre-release, and build metadata cleared.
+    pub fn bump_minor(in v: Self) -> Self fails SemverError {
+        if v.minor == U64_MAX_VAL {
+            fail SemverError.Overflow
+        }
+        Version.new(v.major, v.minor + 1u64, 0u64)
+    }
+
+    // Returns the next patch release version with pre-release and build metadata cleared.
+    pub fn bump_patch(in v: Self) -> Self fails SemverError {
+        if v.patch == U64_MAX_VAL {
+            fail SemverError.Overflow
+        }
+        Version.new(v.major, v.minor, v.patch + 1u64)
+    }
+
     // Compares two versions by SemVer 2.0.0 Section 11 precedence, ignoring build metadata.
     pub fn cmp_precedence(in a: Self, in b: Self) -> i32 {
         let mc = u64.cmp(a.major, b.major)
@@ -532,6 +556,21 @@ pub enum Op {
     Wildcard,
 }
 
+impl traits.Eq for Op {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Exact => match b { .Exact => true, _ => false },
+            .Greater => match b { .Greater => true, _ => false },
+            .GreaterEq => match b { .GreaterEq => true, _ => false },
+            .Less => match b { .Less => true, _ => false },
+            .LessEq => match b { .LessEq => true, _ => false },
+            .Tilde => match b { .Tilde => true, _ => false },
+            .Caret => match b { .Caret => true, _ => false },
+            .Wildcard => match b { .Wildcard => true, _ => false },
+        }
+    }
+}
+
 // Single parsed requirement clause such as "^1.2.3", ">=1.0.0", or "1.2.*".
 pub struct Comparator {
     op: Op,
@@ -542,9 +581,226 @@ pub struct Comparator {
     pre: Vec[String],
 }
 
-// Conjunction of one or more SemVer comparators separated by commas.
-pub struct Req {
+fn opt_u64_eq(a: Option[u64], b: Option[u64]) -> bool {
+    match a {
+        .None => match b { .None => true, .Some(_) => false },
+        .Some(va) => match b { .Some(vb) => va == vb, .None => false },
+    }
+}
+
+fn str_vec_eq(in a: Vec[String], in b: Vec[String]) -> bool {
+    let n = Vec.len(a)
+    if n != Vec.len(b) {
+        return false
+    }
+    for i in 0usize..n {
+        if String.as_str(a[i]) != String.as_str(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn clone_str_vec(in src: Vec[String]) -> Vec[String] needs Alloc {
+    let n = Vec.len(src)
+    var out = Vec.[String].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout out, String.from_str(String.as_str(src[i])))
+    }
+    move out
+}
+
+fn fmt_comparator(in c: Comparator, inout out: String) needs Alloc {
+    match c.op {
+        .Wildcard => {
+            if !c.has_major {
+                String.push_str(inout out, "*")
+                return
+            }
+            let maj = String.fmt("{}", c.major)
+            String.push_str(inout out, String.as_str(maj))
+            match c.minor {
+                .None => {
+                    String.push_str(inout out, ".*")
+                }
+                .Some(m) => {
+                    let ms = String.fmt(".{}", m)
+                    String.push_str(inout out, String.as_str(ms))
+                    match c.patch {
+                        .None => String.push_str(inout out, ".*"),
+                        .Some(p) => {
+                            let ps = String.fmt(".{}", p)
+                            String.push_str(inout out, String.as_str(ps))
+                        }
+                    }
+                }
+            }
+            return
+        }
+        .Exact => String.push_str(inout out, "="),
+        .Greater => String.push_str(inout out, ">"),
+        .GreaterEq => String.push_str(inout out, ">="),
+        .Less => String.push_str(inout out, "<"),
+        .LessEq => String.push_str(inout out, "<="),
+        .Tilde => String.push_str(inout out, "~"),
+        .Caret => String.push_str(inout out, "^"),
+    }
+    let maj = String.fmt("{}", c.major)
+    String.push_str(inout out, String.as_str(maj))
+    match c.minor {
+        .Some(m) => {
+            let ms = String.fmt(".{}", m)
+            String.push_str(inout out, String.as_str(ms))
+        }
+        .None => {},
+    }
+    match c.patch {
+        .Some(p) => {
+            let ps = String.fmt(".{}", p)
+            String.push_str(inout out, String.as_str(ps))
+        }
+        .None => {},
+    }
+    let pn = Vec.len(c.pre)
+    if pn > 0usize {
+        String.push_str(inout out, "-")
+        for i in 0usize..pn {
+            if i > 0usize {
+                String.push_str(inout out, ".")
+            }
+            String.push_str(inout out, String.as_str(c.pre[i]))
+        }
+    }
+}
+
+impl traits.Eq for Comparator {
+    fn eq(in a: Self, in b: Self) -> bool {
+        if !Op.eq(in a.op, in b.op) {
+            return false
+        }
+        if (a.has_major != b.has_major) or (a.major != b.major) {
+            return false
+        }
+        if (!opt_u64_eq(a.minor, b.minor)) or (!opt_u64_eq(a.patch, b.patch)) {
+            return false
+        }
+        str_vec_eq(in a.pre, in b.pre)
+    }
+}
+
+impl traits.Clone for Comparator {
+    fn clone(in self: Self) -> Self needs Alloc {
+        Comparator.{
+            op: self.op,
+            has_major: self.has_major,
+            major: self.major,
+            minor: self.minor,
+            patch: self.patch,
+            pre: clone_str_vec(in self.pre),
+        }
+    }
+}
+
+impl traits.Display for Comparator {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        fmt_comparator(in self, inout out)
+    }
+}
+
+impl traits.Debug for Comparator {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "Comparator(")
+        fmt_comparator(in self, inout out)
+        String.push_str(inout out, ")")
+    }
+}
+
+// Conjunction of one or more SemVer comparators inside one OR branch.
+pub struct ReqClause {
     comparators: Vec[Comparator],
+}
+
+impl traits.Eq for ReqClause {
+    fn eq(in a: Self, in b: Self) -> bool {
+        let n = Vec.len(a.comparators)
+        if n != Vec.len(b.comparators) {
+            return false
+        }
+        for i in 0usize..n {
+            if !Comparator.eq(in a.comparators[i], in b.comparators[i]) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl traits.Clone for ReqClause {
+    fn clone(in self: Self) -> Self needs Alloc {
+        let n = Vec.len(self.comparators)
+        var out = Vec.[Comparator].with_capacity(n)
+        for i in 0usize..n {
+            Vec.push(inout out, Comparator.clone(in self.comparators[i]))
+        }
+        ReqClause.{ comparators: move out }
+    }
+}
+
+// Disjunction (||) of one or more comparator conjunctions.
+pub struct Req {
+    clauses: Vec[ReqClause],
+}
+
+impl traits.Eq for Req {
+    fn eq(in a: Self, in b: Self) -> bool {
+        let n = Vec.len(a.clauses)
+        if n != Vec.len(b.clauses) {
+            return false
+        }
+        for i in 0usize..n {
+            if !ReqClause.eq(in a.clauses[i], in b.clauses[i]) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl traits.Clone for Req {
+    fn clone(in self: Self) -> Self needs Alloc {
+        let n = Vec.len(self.clauses)
+        var out = Vec.[ReqClause].with_capacity(n)
+        for i in 0usize..n {
+            Vec.push(inout out, ReqClause.clone(in self.clauses[i]))
+        }
+        Req.{ clauses: move out }
+    }
+}
+
+impl traits.Display for Req {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        let cn = Vec.len(self.clauses)
+        for ci in 0usize..cn {
+            if ci > 0usize {
+                String.push_str(inout out, " || ")
+            }
+            let n = Vec.len(self.clauses[ci].comparators)
+            for i in 0usize..n {
+                if i > 0usize {
+                    String.push_str(inout out, ", ")
+                }
+                fmt_comparator(in self.clauses[ci].comparators[i], inout out)
+            }
+        }
+    }
+}
+
+impl traits.Debug for Req {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "Req(")
+        Req.fmt_display(in self, inout out)
+        String.push_str(inout out, ")")
+    }
 }
 
 fn trim_spaces(s: Str) -> Str {
@@ -890,21 +1146,231 @@ fn matches_comparator(in c: Comparator, in v: Version) -> bool {
     }
 }
 
-fn prerelease_permitted(in req: Req, in v: Version) -> bool {
+fn prerelease_permitted_clause(in clause: ReqClause, in v: Version) -> bool {
     if Vec.is_empty(v.pre) {
         return true
     }
-    let n = Vec.len(req.comparators)
+    let n = Vec.len(clause.comparators)
     for i in 0usize..n {
-        if !Vec.is_empty(req.comparators[i].pre) {
-            let cm = req.comparators[i].minor ?? 0u64
-            let cp = req.comparators[i].patch ?? 0u64
-            if (req.comparators[i].major == v.major) and (cm == v.minor) and (cp == v.patch) {
+        if !Vec.is_empty(clause.comparators[i].pre) {
+            let cm = clause.comparators[i].minor ?? 0u64
+            let cp = clause.comparators[i].patch ?? 0u64
+            if (clause.comparators[i].major == v.major) and (cm == v.minor) and (cp == v.patch) {
                 return true
             }
         }
     }
     false
+}
+
+fn clause_matches(in clause: ReqClause, in v: Version) -> bool {
+    if !prerelease_permitted_clause(in clause, in v) {
+        return false
+    }
+    let n = Vec.len(clause.comparators)
+    for i in 0usize..n {
+        if !matches_comparator(in clause.comparators[i], in v) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_space(c: u8) -> bool {
+    (c == ' ') or (c == '\t')
+}
+
+// Finds a single whitespace-delimited hyphen separator (" - ") inside seg, returning None when absent.
+fn find_hyphen_sep(seg: Str) -> Option[usize] fails SemverError {
+    let n = Slice.len(seg)
+    var found = Option.[usize].None
+    for i in 1usize..n {
+        if ((i + 1usize) < n) and (seg[i] == '-') and is_space(seg[i - 1usize]) and is_space(seg[i + 1usize]) {
+            match found {
+                .Some(_) => fail SemverError.InvalidReq,
+                .None => {
+                    found = Option.[usize].Some(i)
+                }
+            }
+        }
+    }
+    found
+}
+
+fn parse_hyphen_bound(raw: Str) -> Comparator needs Alloc fails SemverError {
+    let s = trim_spaces(raw)
+    let n = Slice.len(s)
+    if n == 0usize {
+        fail SemverError.InvalidReq
+    }
+    // Reject explicit operators on hyphen bounds.
+    let c0 = s[0usize]
+    if (c0 == '>') or (c0 == '<') or (c0 == '=') or (c0 == '^') or (c0 == '~') {
+        fail SemverError.InvalidReq
+    }
+    let comp = parse_comparator(s)?
+    if !comp.has_major {
+        fail SemverError.InvalidReq
+    }
+    move comp
+}
+
+fn parse_hyphen_range(left_raw: Str, right_raw: Str, inout comps: Vec[Comparator]) needs Alloc fails SemverError {
+    let left = parse_hyphen_bound(left_raw)?
+    let right = parse_hyphen_bound(right_raw)?
+
+    // Lower bound is >= major.(minor ?? 0).(patch ?? 0)(-pre).
+    Vec.push(
+        inout comps,
+        Comparator.{
+            op: Op.GreaterEq,
+            has_major: true,
+            major: left.major,
+            minor: Option.[u64].Some(left.minor ?? 0u64),
+            patch: Option.[u64].Some(left.patch ?? 0u64),
+            pre: clone_str_vec(in left.pre),
+        },
+    )
+
+    // Partial X emits <=X, partial X.Y emits <=X.Y, and full X.Y.Z emits <=X.Y.Z.
+    // Using LessEq blocks prereleases of the next bumped component and avoids u64 overflow.
+    match right.minor {
+        .None => {
+            Vec.push(
+                inout comps,
+                Comparator.{
+                    op: Op.LessEq,
+                    has_major: true,
+                    major: right.major,
+                    minor: Option.[u64].None,
+                    patch: Option.[u64].None,
+                    pre: Vec.[String].new(),
+                },
+            )
+        }
+        .Some(rm) => match right.patch {
+            .None => {
+                Vec.push(
+                    inout comps,
+                    Comparator.{
+                        op: Op.LessEq,
+                        has_major: true,
+                        major: right.major,
+                        minor: Option.[u64].Some(rm),
+                        patch: Option.[u64].None,
+                        pre: Vec.[String].new(),
+                    },
+                )
+            }
+            .Some(rp) => {
+                Vec.push(
+                    inout comps,
+                    Comparator.{
+                        op: Op.LessEq,
+                        has_major: true,
+                        major: right.major,
+                        minor: Option.[u64].Some(rm),
+                        patch: Option.[u64].Some(rp),
+                        pre: clone_str_vec(in right.pre),
+                    },
+                )
+            }
+        },
+    }
+}
+
+fn parse_space_comparators(seg: Str, inout comps: Vec[Comparator]) needs Alloc fails SemverError {
+    let n = Slice.len(seg)
+    var pos: usize = 0usize
+    var count: usize = 0usize
+    loop {
+        loop {
+            if (pos >= n) or (!is_space(seg[pos])) {
+                break
+            }
+            pos = pos + 1usize
+        }
+        if pos >= n {
+            break
+        }
+        let tok_start = pos
+        // Consume optional comparison operator and any spaces separating it from its version operand.
+        if ((pos + 1usize) < n) and (((seg[pos] == '>') or (seg[pos] == '<')) and (seg[pos + 1usize] == '=')) {
+            pos = pos + 2usize
+            loop {
+                if (pos >= n) or (!is_space(seg[pos])) {
+                    break
+                }
+                pos = pos + 1usize
+            }
+        } else if (seg[pos] == '>') or (seg[pos] == '<') or (seg[pos] == '=') or (seg[pos] == '^') or (seg[pos] == '~') {
+            pos = pos + 1usize
+            loop {
+                if (pos >= n) or (!is_space(seg[pos])) {
+                    break
+                }
+                pos = pos + 1usize
+            }
+        }
+        if pos >= n {
+            fail SemverError.InvalidReq
+        }
+        loop {
+            if (pos >= n) or is_space(seg[pos]) {
+                break
+            }
+            pos = pos + 1usize
+        }
+        let comp = parse_comparator(Slice.sub(seg, tok_start, pos))?
+        Vec.push(inout comps, move comp)
+        count = count + 1usize
+    }
+    if count == 0usize {
+        fail SemverError.InvalidReq
+    }
+}
+
+fn parse_req_clause(raw_branch: Str) -> ReqClause needs Alloc fails SemverError {
+    let trimmed = trim_spaces(raw_branch)
+    let n = Slice.len(trimmed)
+    if n == 0usize {
+        fail SemverError.InvalidReq
+    }
+    var comps = Vec.[Comparator].new()
+    var start: usize = 0usize
+    loop {
+        var end = start
+        loop {
+            if (end >= n) or (trimmed[end] == ',') {
+                break
+            }
+            end = end + 1usize
+        }
+        let seg = trim_spaces(Slice.sub(trimmed, start, end))
+        if Slice.len(seg) == 0usize {
+            fail SemverError.InvalidReq
+        }
+        match find_hyphen_sep(seg)? {
+            .Some(hpos) => {
+                parse_hyphen_range(
+                    Slice.sub(seg, 0usize, hpos),
+                    Slice.sub(seg, hpos + 1usize, Slice.len(seg)),
+                    inout comps,
+                )?
+            }
+            .None => {
+                parse_space_comparators(seg, inout comps)?
+            }
+        }
+        if end >= n {
+            break
+        }
+        start = end + 1usize
+        if start >= n {
+            fail SemverError.InvalidReq
+        }
+    }
+    ReqClause.{ comparators: move comps }
 }
 
 impl Req {
@@ -922,10 +1388,12 @@ impl Req {
                 pre: Vec.[String].new(),
             },
         )
-        Self.{ comparators: move comps }
+        var clauses = Vec.[ReqClause].with_capacity(1usize)
+        Vec.push(inout clauses, ReqClause.{ comparators: move comps })
+        Self.{ clauses: move clauses }
     }
 
-    // Parses a comma-separated SemVer requirement string supporting ^, ~, >=, <=, >, <, =, and *.
+    // Parses a Cargo/npm SemVer requirement supporting || unions, hyphen ranges, commas, spaces, ^, ~, >=, <=, >, <, =, and *.
     // A bare version without an operator (such as "1.2.3") is parsed as an exact match ("=1.2.3").
     pub fn parse(s: Str) -> Self needs Alloc fails SemverError {
         let trimmed = trim_spaces(s)
@@ -933,41 +1401,39 @@ impl Req {
         if n == 0usize {
             fail SemverError.InvalidReq
         }
-        var comps = Vec.[Comparator].new()
+        var clauses = Vec.[ReqClause].new()
         var start: usize = 0usize
+        var pos: usize = 0usize
         loop {
-            var end = start
-            loop {
-                if (end >= n) or (trimmed[end] == ',') {
-                    break
-                }
-                end = end + 1usize
-            }
-            let comp = parse_comparator(Slice.sub(trimmed, start, end))?
-            Vec.push(inout comps, move comp)
-            if end >= n {
+            if pos >= n {
+                let clause = parse_req_clause(Slice.sub(trimmed, start, n))?
+                Vec.push(inout clauses, move clause)
                 break
             }
-            start = end + 1usize
-            if start >= n {
-                fail SemverError.InvalidReq
+            if ((pos + 1usize) < n) and (trimmed[pos] == '|') and (trimmed[pos + 1usize] == '|') {
+                let clause = parse_req_clause(Slice.sub(trimmed, start, pos))?
+                Vec.push(inout clauses, move clause)
+                pos = pos + 2usize
+                start = pos
+                if start >= n {
+                    fail SemverError.InvalidReq
+                }
+            } else {
+                pos = pos + 1usize
             }
         }
-        Self.{ comparators: move comps }
+        Self.{ clauses: move clauses }
     }
 
-    // Reports whether version v satisfies every comparator in req.
+    // Reports whether version v satisfies at least one OR clause in req.
     pub fn matches(in req: Self, in v: Version) -> bool {
-        if !prerelease_permitted(in req, in v) {
-            return false
-        }
-        let n = Vec.len(req.comparators)
-        for i in 0usize..n {
-            if !matches_comparator(in req.comparators[i], in v) {
-                return false
+        let cn = Vec.len(req.clauses)
+        for ci in 0usize..cn {
+            if clause_matches(in req.clauses[ci], in v) {
+                return true
             }
         }
-        true
+        false
     }
 }
 
@@ -981,7 +1447,7 @@ fn must_ver(s: Str) -> Version needs Alloc {
 fn must_req(s: Str) -> Req needs Alloc {
     Req.parse(s) catch |_| {
         assert(false)
-        Req.{ comparators: Vec.[Comparator].new() }
+        Req.{ clauses: Vec.[ReqClause].new() }
     }
 }
 
@@ -1136,9 +1602,106 @@ fn verify_semver_all() needs Alloc {
     var saw_bad_req = false
     let _ = Req.parse(">=1.0.0, ") catch |e| {
         saw_bad_req = SemverError.eq(e, SemverError.InvalidReq)
-        Req.{ comparators: Vec.[Comparator].new() }
+        Req.{ clauses: Vec.[ReqClause].new() }
     }
     assert(saw_bad_req)
+
+    // 4. Union (||), hyphen ranges, space-separated comparators, Version.bump_*, and Req traits.
+    let r_union = must_req("^1.2 || ^2.0")
+    assert(matches_ver(in r_union, "1.2.0"))
+    assert(matches_ver(in r_union, "1.9.5"))
+    assert(matches_ver(in r_union, "2.0.0"))
+    assert(matches_ver(in r_union, "2.4.1"))
+    assert(!matches_ver(in r_union, "1.1.9"))
+    assert(!matches_ver(in r_union, "3.0.0"))
+
+    let r_multi = must_req(">=1.0, <1.5 || >=2.0 <3.0")
+    assert(matches_ver(in r_multi, "1.0.0"))
+    assert(matches_ver(in r_multi, "1.4.9"))
+    assert(!matches_ver(in r_multi, "1.5.0"))
+    assert(matches_ver(in r_multi, "2.0.0"))
+    assert(matches_ver(in r_multi, "2.9.9"))
+    assert(!matches_ver(in r_multi, "3.0.0"))
+
+    let r_hy_full = must_req("1.0.0 - 2.0.0")
+    assert(matches_ver(in r_hy_full, "1.0.0"))
+    assert(matches_ver(in r_hy_full, "1.5.0"))
+    assert(matches_ver(in r_hy_full, "2.0.0"))
+    assert(!matches_ver(in r_hy_full, "0.9.9"))
+    assert(!matches_ver(in r_hy_full, "2.0.1"))
+
+    let r_hy_minor = must_req("1.2 - 2.3")
+    assert(matches_ver(in r_hy_minor, "1.2.0"))
+    assert(matches_ver(in r_hy_minor, "2.3.9"))
+    assert(!matches_ver(in r_hy_minor, "1.1.9"))
+    assert(!matches_ver(in r_hy_minor, "2.4.0"))
+
+    let r_hy_major = must_req("1 - 2")
+    assert(matches_ver(in r_hy_major, "1.0.0"))
+    assert(matches_ver(in r_hy_major, "2.9.9"))
+    assert(!matches_ver(in r_hy_major, "0.9.9"))
+    assert(!matches_ver(in r_hy_major, "3.0.0"))
+
+    // Partial hyphen upper bounds block prereleases of the next component and handle u64.MAX.
+    let r_hy_pre_guard = must_req("1.2 - 2.3, >=2.4.0-alpha.0")
+    assert(!matches_ver(in r_hy_pre_guard, "2.4.0-alpha.1"))
+    let r_hy_umax = must_req("1 - 18446744073709551615")
+    assert(matches_ver(in r_hy_umax, "18446744073709551615.9.9"))
+
+    let v_src = must_ver("1.2.3-alpha.1+build.9")
+    let v_bmaj = Version.bump_major(in v_src) catch |_| {
+        assert(false)
+        Version.new(0u64, 0u64, 0u64)
+    }
+    let v_bmin = Version.bump_minor(in v_src) catch |_| {
+        assert(false)
+        Version.new(0u64, 0u64, 0u64)
+    }
+    let v_bpat = Version.bump_patch(in v_src) catch |_| {
+        assert(false)
+        Version.new(0u64, 0u64, 0u64)
+    }
+    let f_bmaj = Version.format(in v_bmaj)
+    let f_bmin = Version.format(in v_bmin)
+    let f_bpat = Version.format(in v_bpat)
+    assert(String.as_str(f_bmaj) == "2.0.0")
+    assert(String.as_str(f_bmin) == "1.3.0")
+    assert(String.as_str(f_bpat) == "1.2.4")
+
+    // Bumping u64.MAX fails with SemverError.Overflow.
+    let v_max = Version.new(U64_MAX_VAL, U64_MAX_VAL, U64_MAX_VAL)
+    var saw_ovf_maj = false
+    let _ = Version.bump_major(in v_max) catch |e| {
+        saw_ovf_maj = SemverError.eq(in e, in SemverError.Overflow)
+        Version.new(0u64, 0u64, 0u64)
+    }
+    var saw_ovf_min = false
+    let _ = Version.bump_minor(in v_max) catch |e| {
+        saw_ovf_min = SemverError.eq(in e, in SemverError.Overflow)
+        Version.new(0u64, 0u64, 0u64)
+    }
+    var saw_ovf_pat = false
+    let _ = Version.bump_patch(in v_max) catch |e| {
+        saw_ovf_pat = SemverError.eq(in e, in SemverError.Overflow)
+        Version.new(0u64, 0u64, 0u64)
+    }
+    assert(saw_ovf_maj and saw_ovf_min and saw_ovf_pat)
+
+    let r_clone = Req.clone(in r_union)
+    assert(Req.eq(in r_union, in r_clone))
+    let r_disp = traits.to_display_string(in r_union)
+    assert(String.as_str(r_disp) == "^1.2 || ^2.0")
+    let r_reparsed = must_req(String.as_str(r_disp))
+    assert(Req.eq(in r_union, in r_reparsed))
+    let r_dbg = traits.to_debug_string(in r_union)
+    assert(String.as_str(r_dbg) == "Req(^1.2 || ^2.0)")
+
+    var saw_bad_or = false
+    let _ = Req.parse("^1.0 ||") catch |e| {
+        saw_bad_or = SemverError.eq(e, SemverError.InvalidReq)
+        Req.{ clauses: Vec.[ReqClause].new() }
+    }
+    assert(saw_bad_or)
 }
 
 test "semver 2.0.0 parse format precedence and requirement matching with zero leaks" {

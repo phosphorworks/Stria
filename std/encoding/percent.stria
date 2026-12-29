@@ -4,11 +4,180 @@
 module std/encoding/percent
 
 import std/text/utf8 as utf8
+import std/traits as traits
 
+@flat
 pub enum PercentError {
     TruncatedEscape,
     InvalidHex,
     InvalidUtf8,
+}
+
+impl traits.Eq for PercentError {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .TruncatedEscape => match b { .TruncatedEscape => true, _ => false },
+            .InvalidHex => match b { .InvalidHex => true, _ => false },
+            .InvalidUtf8 => match b { .InvalidUtf8 => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for PercentError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .TruncatedEscape => String.push_str(inout out, "truncated percent-escape sequence"),
+            .InvalidHex => String.push_str(inout out, "invalid hexadecimal digit in percent-escape"),
+            .InvalidUtf8 => String.push_str(inout out, "decoded percent sequence is not valid UTF-8"),
+        }
+    }
+}
+
+impl traits.Debug for PercentError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .TruncatedEscape => String.push_str(inout out, "PercentError.TruncatedEscape"),
+            .InvalidHex => String.push_str(inout out, "PercentError.InvalidHex"),
+            .InvalidUtf8 => String.push_str(inout out, "PercentError.InvalidUtf8"),
+        }
+    }
+}
+
+// Standard WHATWG URL and RFC 3986 percent-encode set presets.
+@flat
+pub enum EncodeSet {
+    Controls,
+    Fragment,
+    Query,
+    Path,
+    Userinfo,
+    Component,
+    FormUrlencoded,
+}
+
+impl traits.Eq for EncodeSet {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Controls => match b { .Controls => true, _ => false },
+            .Fragment => match b { .Fragment => true, _ => false },
+            .Query => match b { .Query => true, _ => false },
+            .Path => match b { .Path => true, _ => false },
+            .Userinfo => match b { .Userinfo => true, _ => false },
+            .Component => match b { .Component => true, _ => false },
+            .FormUrlencoded => match b { .FormUrlencoded => true, _ => false },
+        }
+    }
+}
+
+// 128-bit ASCII bitmask marking bytes that must be percent-encoded. Non-ASCII bytes are always encoded.
+@flat
+pub struct AsciiSet {
+    bits: [u64; 2],
+}
+
+impl traits.Eq for AsciiSet {
+    fn eq(in a: Self, in b: Self) -> bool {
+        (a.bits[0usize] == b.bits[0usize]) and (a.bits[1usize] == b.bits[1usize])
+    }
+}
+
+impl AsciiSet {
+    // Returns an empty ASCII encode set that encodes only non-ASCII bytes (>= 0x80).
+    pub fn empty() -> Self {
+        Self.{ bits: [0u64, 0u64] }
+    }
+
+    // Returns a copy of self with ASCII byte b added to the encode set.
+    pub fn add(self: Self, b: u8) -> Self {
+        var next = self
+        if b < 64u8 {
+            next.bits[0usize] = next.bits[0usize] | (1u64 << u64.from(b))
+        } else if b < 128u8 {
+            next.bits[1usize] = next.bits[1usize] | (1u64 << u64.from(b - 64u8))
+        }
+        next
+    }
+
+    // Returns a copy of self with ASCII byte b removed from the encode set.
+    pub fn remove(self: Self, b: u8) -> Self {
+        var next = self
+        if b < 64u8 {
+            next.bits[0usize] = next.bits[0usize] & (~(1u64 << u64.from(b)))
+        } else if b < 128u8 {
+            next.bits[1usize] = next.bits[1usize] & (~(1u64 << u64.from(b - 64u8)))
+        }
+        next
+    }
+
+    // Returns a copy of self with every ASCII byte in chars added to the encode set.
+    pub fn add_str(self: Self, chars: Str) -> Self {
+        var next = self
+        let n = Slice.len(chars)
+        for i in 0usize..n {
+            next = AsciiSet.add(next, chars[i])
+        }
+        next
+    }
+
+    // Reports whether byte b must be percent-encoded under self.
+    pub fn contains(self: Self, b: u8) -> bool {
+        if b >= 128u8 {
+            return true
+        }
+        if b < 64u8 {
+            return (self.bits[0usize] & (1u64 << u64.from(b))) != 0u64
+        }
+        (self.bits[1usize] & (1u64 << u64.from(b - 64u8))) != 0u64
+    }
+
+    // Returns the WHATWG C0 control encode set for bytes 0x00 through 0x1F, 0x7F, and non-ASCII.
+    pub fn controls() -> Self {
+        // Low 32 bits cover 0x00..=0x1F and bit 63 of bits[1] covers 0x7F.
+        Self.{ bits: [0x00000000FFFFFFFFu64, 0x8000000000000000u64] }
+    }
+
+    // Returns the WHATWG fragment encode set extending Controls with space, quote, angle brackets, and backtick.
+    pub fn fragment() -> Self {
+        AsciiSet.add_str(AsciiSet.controls(), " \"<>`")
+    }
+
+    // Returns the WHATWG query encode set extending Controls with space, quote, hash, and angle brackets.
+    pub fn query() -> Self {
+        AsciiSet.add_str(AsciiSet.controls(), " \"#<>")
+    }
+
+    // Returns the WHATWG path encode set keeping RFC 3986 pchar bytes and slash literal.
+    pub fn path() -> Self {
+        AsciiSet.add_str(AsciiSet.query(), "?^`{}")
+    }
+
+    // Returns the WHATWG userinfo encode set extending Path with delimiter and bracket characters.
+    pub fn userinfo() -> Self {
+        AsciiSet.add_str(AsciiSet.path(), "/:;=@[\\]|")
+    }
+
+    // Returns the WHATWG component encode set extending Userinfo with dollar, percent, ampersand, plus, and comma.
+    pub fn component() -> Self {
+        AsciiSet.add_str(AsciiSet.userinfo(), "$%&+,")
+    }
+
+    // Returns the WHATWG form-urlencoded encode set keeping ASCII alphanumerics, asterisk, hyphen, dot, and underscore.
+    pub fn form_urlencoded() -> Self {
+        AsciiSet.add_str(AsciiSet.component(), "!'()~")
+    }
+
+    // Builds an AsciiSet from a named EncodeSet preset.
+    pub fn from_preset(preset: EncodeSet) -> Self {
+        match preset {
+            .Controls => AsciiSet.controls(),
+            .Fragment => AsciiSet.fragment(),
+            .Query => AsciiSet.query(),
+            .Path => AsciiSet.path(),
+            .Userinfo => AsciiSet.userinfo(),
+            .Component => AsciiSet.component(),
+            .FormUrlencoded => AsciiSet.form_urlencoded(),
+        }
+    }
 }
 
 fn is_unreserved(b: u8) -> bool {
@@ -36,6 +205,26 @@ fn hex_nibble(b: u8) -> u8 fails PercentError {
         return (b - 'a') + 10u8
     }
     fail PercentError.InvalidHex
+}
+
+// Percent-encodes raw bytes using a configurable AsciiSet and uppercase %XX escapes.
+pub fn encode_with_set(input: view [u8], set: AsciiSet) -> String needs Alloc {
+    let n = Slice.len(input)
+    var out = Vec.[u8].with_capacity(n)
+    for i in 0usize..n {
+        let b = input[i]
+        if AsciiSet.contains(set, b) {
+            push_pct_hex(inout out, b)
+        } else {
+            Vec.push(inout out, b)
+        }
+    }
+    String.from_str(Vec.as_slice(out))
+}
+
+// Percent-encodes a UTF-8 string using a configurable AsciiSet and uppercase %XX escapes.
+pub fn encode_str_with_set(input: Str, set: AsciiSet) -> String needs Alloc {
+    encode_with_set(input, set)
 }
 
 // Percent-encodes every byte outside the RFC 3986 unreserved set using uppercase hex escapes.
@@ -117,6 +306,11 @@ fn decode_impl(s: Str, plus_as_space: bool) -> Vec[u8] needs Alloc fails Percent
 // Decodes percent-encoded %XX escapes into raw bytes.
 pub fn decode_bytes(s: Str) -> Vec[u8] needs Alloc fails PercentError {
     decode_impl(s, false)?
+}
+
+// Decodes a query component by mapping '+' to ASCII space and %XX escapes into arbitrary raw bytes.
+pub fn decode_query_bytes(input: Str) -> Vec[u8] needs Alloc fails PercentError {
+    decode_impl(input, true)?
 }
 
 // Decodes percent-encoded %XX escapes into a valid UTF-8 string.
@@ -220,4 +414,28 @@ test "percent encode decode path query and error handling" {
         String.new()
     }
     assert(saw_q_utf8)
+
+    // Configurable AsciiSet presets, custom add/remove, decode_query_bytes, and PercentError traits.
+    let pchar_sample: Str = "/a:b@!$&'()*+,;= ?#^{}`"
+    let path_enc = encode_str_with_set(pchar_sample, AsciiSet.path())
+    assert(String.as_str(path_enc) == "/a:b@!$&'()*+,;=%20%3F%23%5E%7B%7D%60")
+
+    let custom_set = AsciiSet.remove(AsciiSet.add(AsciiSet.empty(), 'a'), 'b')
+    let custom_enc = encode_str_with_set("ab c\x00", custom_set)
+    assert(String.as_str(custom_enc) == "%61b c\x00")
+    assert(AsciiSet.eq(in AsciiSet.from_preset(EncodeSet.Controls), in AsciiSet.controls()))
+    assert(AsciiSet.eq(in AsciiSet.from_preset(EncodeSet.FormUrlencoded), in AsciiSet.form_urlencoded()))
+
+    let raw_q = decode_query_bytes("a+b=%FF%00") catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.len(raw_q) == 6usize)
+    assert((raw_q[1usize] == ' ') and (raw_q[4usize] == 0xFFu8) and (raw_q[5usize] == 0x00u8))
+
+    assert(PercentError.eq(in PercentError.InvalidHex, in PercentError.InvalidHex))
+    let pe_disp = traits.to_display_string(in PercentError.TruncatedEscape)
+    let pe_dbg = traits.to_debug_string(in PercentError.InvalidUtf8)
+    assert(String.len(pe_disp) > 0usize)
+    assert(String.as_str(pe_dbg) == "PercentError.InvalidUtf8")
 }

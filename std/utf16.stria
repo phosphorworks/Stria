@@ -4,11 +4,77 @@
 module std/utf16
 
 import std/text/utf8 as utf8
+import std/traits as traits
 
+@flat
 pub enum Utf16Error {
     UnpairedHighSurrogate,
     UnpairedLowSurrogate,
     OddByteLength,
+}
+
+impl traits.Eq for Utf16Error {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .UnpairedHighSurrogate => match b { .UnpairedHighSurrogate => true, _ => false },
+            .UnpairedLowSurrogate => match b { .UnpairedLowSurrogate => true, _ => false },
+            .OddByteLength => match b { .OddByteLength => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for Utf16Error {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .UnpairedHighSurrogate => String.push_str(inout out, "unpaired high UTF-16 surrogate"),
+            .UnpairedLowSurrogate => String.push_str(inout out, "unpaired low UTF-16 surrogate"),
+            .OddByteLength => String.push_str(inout out, "UTF-16 byte input has odd length"),
+        }
+    }
+}
+
+impl traits.Debug for Utf16Error {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .UnpairedHighSurrogate => String.push_str(inout out, "Utf16Error.UnpairedHighSurrogate"),
+            .UnpairedLowSurrogate => String.push_str(inout out, "Utf16Error.UnpairedLowSurrogate"),
+            .OddByteLength => String.push_str(inout out, "Utf16Error.OddByteLength"),
+        }
+    }
+}
+
+// Byte order for serialized UTF-16 byte streams per RFC 2781.
+@flat
+pub enum ByteOrder {
+    LittleEndian,
+    BigEndian,
+}
+
+impl traits.Eq for ByteOrder {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .LittleEndian => match b { .LittleEndian => true, _ => false },
+            .BigEndian => match b { .BigEndian => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for ByteOrder {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .LittleEndian => String.push_str(inout out, "UTF-16LE"),
+            .BigEndian => String.push_str(inout out, "UTF-16BE"),
+        }
+    }
+}
+
+impl traits.Debug for ByteOrder {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .LittleEndian => String.push_str(inout out, "ByteOrder.LittleEndian"),
+            .BigEndian => String.push_str(inout out, "ByteOrder.BigEndian"),
+        }
+    }
 }
 
 @flat
@@ -172,6 +238,100 @@ pub fn decode_le_bytes(bytes: view [u8]) -> String needs Alloc fails Utf16Error 
     decode(Vec.as_slice(units))?
 }
 
+// Encodes a UTF-8 string into big-endian UTF-16 bytes.
+pub fn encode_be_bytes(s: Str) -> Vec[u8] needs Alloc {
+    let units = encode(s)
+    let n = Vec.len(units)
+    var out = Vec.[u8].with_capacity(n * 2usize)
+    for i in 0usize..n {
+        let u = units[i]
+        Vec.push(inout out, u8.trunc(u >> 8u16))
+        Vec.push(inout out, u8.trunc(u & 0xFFu16))
+    }
+    move out
+}
+
+// Strictly decodes big-endian UTF-16 bytes into a UTF-8 string.
+pub fn decode_be_bytes(bytes: view [u8]) -> String needs Alloc fails Utf16Error {
+    let n = Slice.len(bytes)
+    if (n % 2usize) != 0usize {
+        fail Utf16Error.OddByteLength
+    }
+    let unit_count = n / 2usize
+    var units = Vec.[u16].with_capacity(unit_count)
+    for i in 0usize..unit_count {
+        let hi = u16.from(bytes[i * 2usize])
+        let lo = u16.from(bytes[(i * 2usize) + 1usize])
+        Vec.push(inout units, (hi << 8u16) | lo)
+    }
+    decode(Vec.as_slice(units))?
+}
+
+// Encodes a UTF-8 string into little-endian UTF-16 bytes prefixed with an FF FE BOM.
+pub fn encode_le_bytes_with_bom(s: Str) -> Vec[u8] needs Alloc {
+    let units = encode(s)
+    let n = Vec.len(units)
+    var out = Vec.[u8].with_capacity((n * 2usize) + 2usize)
+    Vec.push(inout out, 0xFFu8)
+    Vec.push(inout out, 0xFEu8)
+    for i in 0usize..n {
+        let u = units[i]
+        Vec.push(inout out, u8.trunc(u & 0xFFu16))
+        Vec.push(inout out, u8.trunc(u >> 8u16))
+    }
+    move out
+}
+
+// Encodes a UTF-8 string into big-endian UTF-16 bytes prefixed with an FE FF BOM.
+pub fn encode_be_bytes_with_bom(s: Str) -> Vec[u8] needs Alloc {
+    let units = encode(s)
+    let n = Vec.len(units)
+    var out = Vec.[u8].with_capacity((n * 2usize) + 2usize)
+    Vec.push(inout out, 0xFEu8)
+    Vec.push(inout out, 0xFFu8)
+    for i in 0usize..n {
+        let u = units[i]
+        Vec.push(inout out, u8.trunc(u >> 8u16))
+        Vec.push(inout out, u8.trunc(u & 0xFFu16))
+    }
+    move out
+}
+
+// Inspects the first two bytes for a UTF-16 byte order mark (FF FE or FE FF).
+pub fn detect_bom(bytes: view [u8]) -> Option[ByteOrder] {
+    if Slice.len(bytes) < 2usize {
+        return Option.[ByteOrder].None
+    }
+    if (bytes[0usize] == 0xFFu8) and (bytes[1usize] == 0xFEu8) {
+        return Option.[ByteOrder].Some(ByteOrder.LittleEndian)
+    }
+    if (bytes[0usize] == 0xFEu8) and (bytes[1usize] == 0xFFu8) {
+        return Option.[ByteOrder].Some(ByteOrder.BigEndian)
+    }
+    Option.[ByteOrder].None
+}
+
+// Decodes UTF-16 bytes, stripping a leading BOM if present or falling back to default_order per RFC 2781.
+pub fn decode_bytes_bom(bytes: view [u8], default_order: ByteOrder) -> String needs Alloc fails Utf16Error {
+    let n = Slice.len(bytes)
+    if (n % 2usize) != 0usize {
+        fail Utf16Error.OddByteLength
+    }
+    match detect_bom(bytes) {
+        .Some(order) => {
+            let body = Slice.sub(bytes, 2usize, n)
+            match order {
+                .LittleEndian => decode_le_bytes(body)?,
+                .BigEndian => decode_be_bytes(body)?,
+            }
+        }
+        .None => match default_order {
+            .LittleEndian => decode_le_bytes(bytes)?,
+            .BigEndian => decode_be_bytes(bytes)?,
+        },
+    }
+}
+
 test "utf16 encode decode surrogate pairs lossy fallback and byte errors" {
     assert(encoded_len("") == 0usize)
     assert(encoded_len("hello") == 5usize)
@@ -252,4 +412,63 @@ test "utf16 encode decode surrogate pairs lossy fallback and byte errors" {
         String.new()
     }
     assert(saw_odd)
+
+    // Verify UTF-16BE, BOM encoding, BOM detection, and RFC 2781 Section 4.3 decoding.
+    let be = encode_be_bytes(Slice.as_view(mixed))
+    assert(Vec.len(be) == 10usize)
+    assert((be[0usize] == 0x00u8) and (be[1usize] == 0x41u8))
+    assert((be[6usize] == 0xD8u8) and (be[7usize] == 0x3Du8))
+    assert((be[8usize] == 0xDEu8) and (be[9usize] == 0x00u8))
+    let rt_be = decode_be_bytes(Vec.as_slice(be)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(rt_be) == Slice.as_view(mixed))
+
+    let le_bom = encode_le_bytes_with_bom(Slice.as_view(mixed))
+    let be_bom = encode_be_bytes_with_bom(Slice.as_view(mixed))
+    assert(match detect_bom(Vec.as_slice(le_bom)) { .Some(o) => ByteOrder.eq(in o, in ByteOrder.LittleEndian), .None => false })
+    assert(match detect_bom(Vec.as_slice(be_bom)) { .Some(o) => ByteOrder.eq(in o, in ByteOrder.BigEndian), .None => false })
+    assert(match detect_bom(Vec.as_slice(be)) { .None => true, .Some(_) => false })
+
+    // Leading BOM overrides default_order and strips only the first BOM unit.
+    let dec_le_bom = decode_bytes_bom(Vec.as_slice(le_bom), ByteOrder.BigEndian) catch |_| {
+        assert(false)
+        String.new()
+    }
+    let dec_be_bom = decode_bytes_bom(Vec.as_slice(be_bom), ByteOrder.LittleEndian) catch |_| {
+        assert(false)
+        String.new()
+    }
+    let dec_no_bom = decode_bytes_bom(Vec.as_slice(be), ByteOrder.BigEndian) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(dec_le_bom) == Slice.as_view(mixed))
+    assert(String.as_str(dec_be_bom) == Slice.as_view(mixed))
+    assert(String.as_str(dec_no_bom) == Slice.as_view(mixed))
+
+    // BOM-only stream decodes to an empty string and odd length fails OddByteLength.
+    let bom_only: [u8; 2] = [0xFEu8, 0xFFu8]
+    let dec_empty = decode_bytes_bom(Slice.as_view(bom_only), ByteOrder.LittleEndian) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(dec_empty) == "")
+
+    var saw_odd_bom = false
+    let _ = decode_bytes_bom(Slice.as_view(odd), ByteOrder.BigEndian) catch |e| {
+        saw_odd_bom = Utf16Error.eq(in e, in Utf16Error.OddByteLength)
+        String.new()
+    }
+    assert(saw_odd_bom)
+
+    let ue_disp = traits.to_display_string(in Utf16Error.UnpairedHighSurrogate)
+    let ue_dbg = traits.to_debug_string(in Utf16Error.OddByteLength)
+    let bo_disp = traits.to_display_string(in ByteOrder.BigEndian)
+    let bo_dbg = traits.to_debug_string(in ByteOrder.LittleEndian)
+    assert(String.len(ue_disp) > 0usize)
+    assert(String.as_str(ue_dbg) == "Utf16Error.OddByteLength")
+    assert(String.as_str(bo_disp) == "UTF-16BE")
+    assert(String.as_str(bo_dbg) == "ByteOrder.LittleEndian")
 }
