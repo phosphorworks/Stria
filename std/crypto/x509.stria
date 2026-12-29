@@ -15,6 +15,7 @@ import std/env/vars as env_vars
 import std/fs/ops as fs_ops
 import std/mem as mem
 import std/net/addr as addr
+import std/rand/csprng as csprng
 import std/time/civil as civil
 import std/traits as traits
 
@@ -48,12 +49,19 @@ const OID_LOCALITY: [u64; 4] = [2u64, 5u64, 4u64, 7u64]
 const OID_STATE: [u64; 4] = [2u64, 5u64, 4u64, 8u64]
 const OID_ORG: [u64; 4] = [2u64, 5u64, 4u64, 10u64]
 const OID_OU: [u64; 4] = [2u64, 5u64, 4u64, 11u64]
+const OID_EMAIL_ADDRESS: [u64; 7] = [1u64, 2u64, 840u64, 113549u64, 1u64, 9u64, 1u64]
 
+const OID_EXT_SKI: [u64; 4] = [2u64, 5u64, 29u64, 14u64]
 const OID_EXT_KEY_USAGE_BIT: [u64; 4] = [2u64, 5u64, 29u64, 15u64]
 const OID_EXT_SAN: [u64; 4] = [2u64, 5u64, 29u64, 17u64]
 const OID_EXT_BASIC_CONSTRAINTS: [u64; 4] = [2u64, 5u64, 29u64, 19u64]
 const OID_EXT_NAME_CONSTRAINTS: [u64; 4] = [2u64, 5u64, 29u64, 30u64]
+const OID_EXT_AKI: [u64; 4] = [2u64, 5u64, 29u64, 35u64]
 const OID_EXT_EKU: [u64; 4] = [2u64, 5u64, 29u64, 37u64]
+
+const MAX_POOL_CERTS: usize = 64usize
+const MAX_DFS_DEPTH: usize = 16usize
+const MAX_DFS_VISITS: usize = 128usize
 
 const OID_EKU_ANY: [u64; 5] = [2u64, 5u64, 29u64, 37u64, 0u64]
 const OID_EKU_SERVER_AUTH: [u64; 9] = [1u64, 3u64, 6u64, 1u64, 5u64, 5u64, 7u64, 3u64, 1u64]
@@ -244,6 +252,19 @@ struct Buf16 {
     bytes: [u8; 16],
 }
 
+// Single AttributeTypeAndValue entry within an X.509 RelativeDistinguishedName.
+pub struct DnAttribute {
+    oid: asn1.Oid,
+    string_tag: u32,
+    text: String,
+    raw_value: Vec[u8],
+}
+
+// Single RelativeDistinguishedName SET inside an X.509 DistinguishedName.
+pub struct DnRdn {
+    attrs: Vec[DnAttribute],
+}
+
 pub struct DistinguishedName {
     raw: Vec[u8],
     common_name: String,
@@ -252,6 +273,175 @@ pub struct DistinguishedName {
     country: String,
     state: String,
     locality: String,
+    rdns: Vec[DnRdn],
+}
+
+fn empty_dn() -> DistinguishedName {
+    DistinguishedName.{
+        raw: Vec.[u8].new(),
+        common_name: String.new(),
+        organization: String.new(),
+        organizational_unit: String.new(),
+        country: String.new(),
+        state: String.new(),
+        locality: String.new(),
+        rdns: Vec.[DnRdn].new(),
+    }
+}
+
+fn is_dn_space(b: u8) -> bool {
+    (b == ' ') or (b == '\t') or (b == '\r') or (b == '\n')
+}
+
+fn dn_ascii_lower(b: u8) -> u8 {
+    if (b >= 'A') and (b <= 'Z') {
+        return b + 32u8
+    }
+    b
+}
+
+// Compares two directory strings with RFC 5280 Section 7.1 case-insensitive whitespace-collapsed equality.
+fn eq_dn_string_rfc5280(a: Str, b: Str) -> bool {
+    let na = Slice.len(a)
+    let nb = Slice.len(b)
+    var ia: usize = 0usize
+    var ib: usize = 0usize
+    var ea = na
+    var eb = nb
+    loop {
+        if (ia >= ea) or (!is_dn_space(a[ia])) {
+            break
+        }
+        ia = ia + 1usize
+    }
+    loop {
+        if (ea <= ia) or (!is_dn_space(a[ea - 1usize])) {
+            break
+        }
+        ea = ea - 1usize
+    }
+    loop {
+        if (ib >= eb) or (!is_dn_space(b[ib])) {
+            break
+        }
+        ib = ib + 1usize
+    }
+    loop {
+        if (eb <= ib) or (!is_dn_space(b[eb - 1usize])) {
+            break
+        }
+        eb = eb - 1usize
+    }
+    loop {
+        if (ia >= ea) and (ib >= eb) {
+            return true
+        }
+        if (ia >= ea) or (ib >= eb) {
+            return false
+        }
+        let ca = a[ia]
+        let cb = b[ib]
+        let sa = is_dn_space(ca)
+        let sb = is_dn_space(cb)
+        if sa != sb {
+            return false
+        }
+        if sa {
+            loop {
+                if (ia >= ea) or (!is_dn_space(a[ia])) {
+                    break
+                }
+                ia = ia + 1usize
+            }
+            loop {
+                if (ib >= eb) or (!is_dn_space(b[ib])) {
+                    break
+                }
+                ib = ib + 1usize
+            }
+        } else {
+            if dn_ascii_lower(ca) != dn_ascii_lower(cb) {
+                return false
+            }
+            ia = ia + 1usize
+            ib = ib + 1usize
+        }
+    }
+}
+
+fn dn_attr_equiv(in a: DnAttribute, in b: DnAttribute) -> bool {
+    if !asn1.Oid.eq(in a.oid, in b.oid) {
+        return false
+    }
+    if (a.string_tag != 0u32) and (b.string_tag != 0u32) {
+        return eq_dn_string_rfc5280(String.as_str(a.text), String.as_str(b.text))
+    }
+    Vec.as_slice(a.raw_value) == Vec.as_slice(b.raw_value)
+}
+
+fn dn_rdn_equiv(in a: DnRdn, in b: DnRdn) -> bool {
+    let n = Vec.len(a.attrs)
+    if n != Vec.len(b.attrs) {
+        return false
+    }
+    if n == 1usize {
+        return dn_attr_equiv(in a.attrs[0usize], in b.attrs[0usize])
+    }
+    if n > 64usize {
+        for i in 0usize..n {
+            if !dn_attr_equiv(in a.attrs[i], in b.attrs[i]) {
+                return false
+            }
+        }
+        return true
+    }
+    var used_b: u64 = 0u64
+    for i in 0usize..n {
+        var matched = false
+        for j in 0usize..n {
+            let bit = 1u64 << u64.from(j)
+            if ((used_b & bit) == 0u64) and dn_attr_equiv(in a.attrs[i], in b.attrs[j]) {
+                used_b = used_b | bit
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
+// Reports whether two DistinguishedNames are equivalent under RFC 5280 Section 7.1.
+fn dn_equiv(in a: DistinguishedName, in b: DistinguishedName) -> bool {
+    if Vec.as_slice(a.raw) == Vec.as_slice(b.raw) {
+        return true
+    }
+    let na = Vec.len(a.rdns)
+    if na != Vec.len(b.rdns) {
+        return false
+    }
+    for i in 0usize..na {
+        if !dn_rdn_equiv(in a.rdns[i], in b.rdns[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// Reports whether name lies within the directoryName subtree per RFC 5280 Section 4.2.1.10.
+fn dn_is_subtree_of(in name: DistinguishedName, in subtree: DistinguishedName) -> bool {
+    let sn = Vec.len(subtree.rdns)
+    if sn > Vec.len(name.rdns) {
+        return false
+    }
+    for i in 0usize..sn {
+        if !dn_rdn_equiv(in name.rdns[i], in subtree.rdns[i]) {
+            return false
+        }
+    }
+    true
 }
 
 impl DistinguishedName {
@@ -266,11 +456,16 @@ impl DistinguishedName {
     pub fn raw_der(in dn: Self) -> view [u8] {
         Vec.as_slice(dn.raw)
     }
+
+    // Reports whether a and b are equivalent under RFC 5280 Section 7.1 rules.
+    pub fn equivalent(in a: Self, in b: Self) -> bool {
+        dn_equiv(in a, in b)
+    }
 }
 
 impl traits.Eq for DistinguishedName {
     pub fn eq(in a: Self, in b: Self) -> bool {
-        Vec.as_slice(a.raw) == Vec.as_slice(b.raw)
+        dn_equiv(in a, in b)
     }
 }
 
@@ -312,7 +507,22 @@ pub struct SubjectAltName {
     present: bool,
     dns_names: Vec[String],
     ip_addrs: Vec[addr.IpAddr],
+    emails: Vec[String],
+    uris: Vec[String],
+    directory_names: Vec[DistinguishedName],
     other_san_tags: u16,
+}
+
+fn empty_san() -> SubjectAltName {
+    SubjectAltName.{
+        present: false,
+        dns_names: Vec.[String].new(),
+        ip_addrs: Vec.[addr.IpAddr].new(),
+        emails: Vec.[String].new(),
+        uris: Vec.[String].new(),
+        directory_names: Vec.[DistinguishedName].new(),
+        other_san_tags: 0u16,
+    }
 }
 
 // IPv4 or IPv6 address and subnet mask entry inside RFC 5280 NameConstraints.
@@ -412,6 +622,12 @@ pub struct NameConstraints {
     excluded_dns: Vec[String],
     permitted_ips: Vec[IpSubtree],
     excluded_ips: Vec[IpSubtree],
+    permitted_emails: Vec[String],
+    excluded_emails: Vec[String],
+    permitted_uris: Vec[String],
+    excluded_uris: Vec[String],
+    permitted_dir_names: Vec[DistinguishedName],
+    excluded_dir_names: Vec[DistinguishedName],
     unsupported_tags: u16,
 }
 
@@ -423,6 +639,12 @@ fn empty_name_constraints() -> NameConstraints {
         excluded_dns: Vec.[String].new(),
         permitted_ips: Vec.[IpSubtree].new(),
         excluded_ips: Vec.[IpSubtree].new(),
+        permitted_emails: Vec.[String].new(),
+        excluded_emails: Vec.[String].new(),
+        permitted_uris: Vec.[String].new(),
+        excluded_uris: Vec.[String].new(),
+        permitted_dir_names: Vec.[DistinguishedName].new(),
+        excluded_dir_names: Vec.[DistinguishedName].new(),
         unsupported_tags: 0u16,
     }
 }
@@ -446,6 +668,10 @@ pub struct Certificate {
     ext_key_usage: ExtendedKeyUsage,
     san: SubjectAltName,
     name_constraints: NameConstraints,
+    has_ski: bool,
+    subject_key_id: Vec[u8],
+    has_aki: bool,
+    authority_key_id: Vec[u8],
     tbs_raw: Vec[u8],
     signature: Vec[u8],
     der: Vec[u8],
@@ -519,6 +745,22 @@ impl Certificate {
 
     pub fn is_valid_at(in c: Self, now_unix_secs: i64) -> bool {
         (now_unix_secs >= c.not_before_unix) and (now_unix_secs <= c.not_after_unix)
+    }
+
+    // Returns the SubjectKeyIdentifier bytes if the extension is present.
+    pub fn subject_key_id(in c: Self) -> Option[view [u8]] {
+        if c.has_ski {
+            return Option.[view [u8]].Some(Vec.as_slice(c.subject_key_id))
+        }
+        Option.[view [u8]].None
+    }
+
+    // Returns the AuthorityKeyIdentifier keyIdentifier bytes if present.
+    pub fn authority_key_id(in c: Self) -> Option[view [u8]] {
+        if c.has_aki {
+            return Option.[view [u8]].Some(Vec.as_slice(c.authority_key_id))
+        }
+        Option.[view [u8]].None
     }
 }
 
@@ -734,6 +976,26 @@ fn parse_sig_alg_id(inout r: asn1.DerReader) -> (SignatureAlgorithm, Vec[u8]) ne
     fail X509Error.UnsupportedAlgorithm
 }
 
+fn is_dn_string_tag(tag: asn1.Tag) -> u32 {
+    if (!asn1.TagClass.eq(in tag.tag_class, in asn1.TagClass.Universal)) or tag.constructed {
+        return 0u32
+    }
+    let num = tag.number
+    if (num == 12u32) or (num == 19u32) or (num == 20u32) or (num == 22u32) or (num == 30u32) {
+        return num
+    }
+    0u32
+}
+
+fn parse_name_from_bytes(name_der: view [u8]) -> DistinguishedName needs Alloc fails X509Error {
+    var r = asn1.DerReader.new(name_der)
+    let dn = parse_name(inout r)?
+    asn1.DerReader.expect_end(in r) catch |_| {
+        fail X509Error.InvalidDer
+    }
+    move dn
+}
+
 fn parse_name(inout r: asn1.DerReader) -> DistinguishedName needs Alloc fails X509Error {
     let span = asn1.DerReader.read_sequence(inout r) catch |_| {
         fail X509Error.InvalidDer
@@ -748,6 +1010,7 @@ fn parse_name(inout r: asn1.DerReader) -> DistinguishedName needs Alloc fails X5
     var country = String.new()
     var state = String.new()
     var locality = String.new()
+    var rdns = Vec.[DnRdn].new()
 
     loop {
         if asn1.DerReader.is_empty(in sub) {
@@ -762,6 +1025,7 @@ fn parse_name(inout r: asn1.DerReader) -> DistinguishedName needs Alloc fails X5
         if asn1.DerReader.is_empty(in rdn) {
             fail X509Error.InvalidDer
         }
+        var rdn_attrs = Vec.[DnAttribute].new()
         loop {
             if asn1.DerReader.is_empty(in rdn) {
                 break
@@ -769,47 +1033,79 @@ fn parse_name(inout r: asn1.DerReader) -> DistinguishedName needs Alloc fails X5
             let atv_span = asn1.DerReader.read_sequence(inout rdn) catch |_| {
                 fail X509Error.InvalidDer
             }
-            var atv = asn1.DerReader.sub_reader(in rdn, atv_span) catch |_| {
-                fail X509Error.InvalidDer
-            }
+            let atv_bytes = asn1.DerReader.slice_of(in rdn, atv_span)
+            var atv = asn1.DerReader.new(atv_bytes)
             let oid = asn1.DerReader.read_oid(inout atv) catch |_| {
                 fail X509Error.InvalidDer
             }
+            let val_tag = asn1.DerReader.peek_tag(in atv) catch |_| {
+                fail X509Error.InvalidDer
+            }
+            let str_tag = is_dn_string_tag(val_tag)
             let is_cn = asn1.Oid.eq_slice(in oid, Slice.as_view(OID_CN))
             let is_org = asn1.Oid.eq_slice(in oid, Slice.as_view(OID_ORG))
             let is_ou = asn1.Oid.eq_slice(in oid, Slice.as_view(OID_OU))
             let is_c = asn1.Oid.eq_slice(in oid, Slice.as_view(OID_COUNTRY))
             let is_st = asn1.Oid.eq_slice(in oid, Slice.as_view(OID_STATE))
             let is_l = asn1.Oid.eq_slice(in oid, Slice.as_view(OID_LOCALITY))
-            if is_cn or is_org or is_ou or is_c or is_st or is_l {
-                let val = asn1.DerReader.read_string(inout atv) catch |_| {
+            let is_email = asn1.Oid.eq_slice(in oid, Slice.as_view(OID_EMAIL_ADDRESS))
+            if (is_cn or is_org or is_ou or is_c or is_st or is_l or is_email) and (str_tag == 0u32) {
+                fail X509Error.InvalidDer
+            }
+            if str_tag != 0u32 {
+                let val_span = asn1.DerReader.read_tlv(inout atv) catch |_| {
                     fail X509Error.InvalidDer
                 }
+                let raw_val = clone_vec_u8(asn1.DerReader.encoded_of(in atv, val_span))
                 asn1.DerReader.expect_end(in atv) catch |_| {
+                    fail X509Error.InvalidDer
+                }
+                var sv_r = asn1.DerReader.new(Vec.as_slice(raw_val))
+                let val = asn1.DerReader.read_string(inout sv_r) catch |_| {
                     fail X509Error.InvalidDer
                 }
                 if is_cn and String.is_empty(cn) {
-                    cn = move val
+                    cn = String.from_str(String.as_str(val))
                 } else if is_org and String.is_empty(org) {
-                    org = move val
+                    org = String.from_str(String.as_str(val))
                 } else if is_ou and String.is_empty(ou) {
-                    ou = move val
+                    ou = String.from_str(String.as_str(val))
                 } else if is_c and String.is_empty(country) {
-                    country = move val
+                    country = String.from_str(String.as_str(val))
                 } else if is_st and String.is_empty(state) {
-                    state = move val
+                    state = String.from_str(String.as_str(val))
                 } else if is_l and String.is_empty(locality) {
-                    locality = move val
+                    locality = String.from_str(String.as_str(val))
                 }
+                Vec.push(
+                    inout rdn_attrs,
+                    DnAttribute.{
+                        oid: move oid,
+                        string_tag: str_tag,
+                        text: move val,
+                        raw_value: move raw_val,
+                    },
+                )
             } else {
-                let _ = asn1.DerReader.read_tlv(inout atv) catch |_| {
+                let val_span = asn1.DerReader.read_tlv(inout atv) catch |_| {
                     fail X509Error.InvalidDer
                 }
+                let raw_val = clone_vec_u8(asn1.DerReader.encoded_of(in atv, val_span))
                 asn1.DerReader.expect_end(in atv) catch |_| {
                     fail X509Error.InvalidDer
                 }
+                Vec.push(
+                    inout rdn_attrs,
+                    DnAttribute.{
+                        oid: move oid,
+                        string_tag: 0u32,
+                        text: String.new(),
+                        raw_value: move raw_val,
+                    },
+                )
             }
         }
+        Vec.push(inout rdns, DnRdn.{ attrs: move rdn_attrs })
     }
 
     DistinguishedName.{
@@ -820,6 +1116,7 @@ fn parse_name(inout r: asn1.DerReader) -> DistinguishedName needs Alloc fails X5
         country: move country,
         state: move state,
         locality: move locality,
+        rdns: move rdns,
     }
 }
 
@@ -1086,6 +1383,9 @@ fn parse_san(val: view [u8]) -> SubjectAltName needs Alloc fails X509Error {
     }
     var dns_names = Vec.[String].new()
     var ip_addrs = Vec.[addr.IpAddr].new()
+    var emails = Vec.[String].new()
+    var uris = Vec.[String].new()
+    var directory_names = Vec.[DistinguishedName].new()
     var other_san_tags: u16 = 0u16
     loop {
         if asn1.DerReader.is_empty(in sub) {
@@ -1098,7 +1398,17 @@ fn parse_san(val: view [u8]) -> SubjectAltName needs Alloc fails X509Error {
             fail X509Error.InvalidExtension
         }
         let body = asn1.DerReader.slice_of(in sub, gn)
-        if gn.tag.number == 2u32 {
+        if gn.tag.number == 1u32 {
+            if gn.tag.constructed {
+                fail X509Error.InvalidExtension
+            }
+            for i in 0usize..Slice.len(body) {
+                if body[i] > 0x7Fu8 {
+                    fail X509Error.InvalidExtension
+                }
+            }
+            Vec.push(inout emails, String.from_str(body))
+        } else if gn.tag.number == 2u32 {
             if gn.tag.constructed {
                 fail X509Error.InvalidExtension
             }
@@ -1110,6 +1420,24 @@ fn parse_san(val: view [u8]) -> SubjectAltName needs Alloc fails X509Error {
                 }
             }
             Vec.push(inout dns_names, String.from_str(body))
+        } else if gn.tag.number == 4u32 {
+            if !gn.tag.constructed {
+                fail X509Error.InvalidExtension
+            }
+            let dn = parse_name_from_bytes(body) catch |_| {
+                fail X509Error.InvalidExtension
+            }
+            Vec.push(inout directory_names, move dn)
+        } else if gn.tag.number == 6u32 {
+            if gn.tag.constructed {
+                fail X509Error.InvalidExtension
+            }
+            for i in 0usize..Slice.len(body) {
+                if body[i] > 0x7Fu8 {
+                    fail X509Error.InvalidExtension
+                }
+            }
+            Vec.push(inout uris, String.from_str(body))
         } else if gn.tag.number == 7u32 {
             if gn.tag.constructed {
                 fail X509Error.InvalidExtension
@@ -1138,8 +1466,68 @@ fn parse_san(val: view [u8]) -> SubjectAltName needs Alloc fails X509Error {
         present: true,
         dns_names: move dns_names,
         ip_addrs: move ip_addrs,
+        emails: move emails,
+        uris: move uris,
+        directory_names: move directory_names,
         other_san_tags: other_san_tags,
     }
+}
+
+fn parse_ski(val: view [u8]) -> Vec[u8] needs Alloc fails X509Error {
+    var r = asn1.DerReader.new(val)
+    let kid = asn1.DerReader.read_octet_string(inout r) catch |_| {
+        fail X509Error.InvalidExtension
+    }
+    asn1.DerReader.expect_end(in r) catch |_| {
+        fail X509Error.InvalidExtension
+    }
+    move kid
+}
+
+fn parse_aki(val: view [u8]) -> (bool, Vec[u8]) needs Alloc fails X509Error {
+    var r = asn1.DerReader.new(val)
+    let seq = asn1.DerReader.read_sequence(inout r) catch |_| {
+        fail X509Error.InvalidExtension
+    }
+    asn1.DerReader.expect_end(in r) catch |_| {
+        fail X509Error.InvalidExtension
+    }
+    var sub = asn1.DerReader.sub_reader(in r, seq) catch |_| {
+        fail X509Error.InvalidExtension
+    }
+    var has_kid = false
+    var kid = Vec.[u8].new()
+    var last_tag: i32 = -1
+    loop {
+        if asn1.DerReader.is_empty(in sub) {
+            break
+        }
+        let span = asn1.DerReader.read_tlv(inout sub) catch |_| {
+            fail X509Error.InvalidExtension
+        }
+        if (!asn1.TagClass.eq(in span.tag.tag_class, in asn1.TagClass.ContextSpecific)) or (span.tag.number > 2u32) {
+            fail X509Error.InvalidExtension
+        }
+        let tag_i = i32.trunc(span.tag.number)
+        if tag_i <= last_tag {
+            fail X509Error.InvalidExtension
+        }
+        last_tag = tag_i
+        if tag_i == 0 {
+            if span.tag.constructed {
+                fail X509Error.InvalidExtension
+            }
+            kid = clone_vec_u8(asn1.DerReader.slice_of(in sub, span))
+            has_kid = true
+        } else if tag_i == 1 {
+            if !span.tag.constructed {
+                fail X509Error.InvalidExtension
+            }
+        } else if span.tag.constructed {
+            fail X509Error.InvalidExtension
+        }
+    }
+    (has_kid, move kid)
 }
 
 fn parse_version_field(val: view [u8]) -> u8 fails X509Error {
@@ -1221,16 +1609,28 @@ fn is_contiguous_cidr_mask(mask: view [u8]) -> bool {
     true
 }
 
+struct ParsedSubtrees {
+    dns: Vec[String],
+    ips: Vec[IpSubtree],
+    emails: Vec[String],
+    uris: Vec[String],
+    dir_names: Vec[DistinguishedName],
+    unsupported_tags: u16,
+}
+
 fn parse_general_subtrees(
     val: view [u8],
     critical: bool,
-) -> (Vec[String], Vec[IpSubtree], u16) needs Alloc fails X509Error {
+) -> ParsedSubtrees needs Alloc fails X509Error {
     var r = asn1.DerReader.new(val)
     if asn1.DerReader.is_empty(in r) {
         fail X509Error.InvalidExtension
     }
     var dns_out = Vec.[String].new()
     var ip_out = Vec.[IpSubtree].new()
+    var email_out = Vec.[String].new()
+    var uri_out = Vec.[String].new()
+    var dir_out = Vec.[DistinguishedName].new()
     var unsupported_tags: u16 = 0u16
     loop {
         if asn1.DerReader.is_empty(in r) {
@@ -1269,7 +1669,17 @@ fn parse_general_subtrees(
         }
 
         let body = asn1.DerReader.slice_of(in st, base)
-        if base.tag.number == 2u32 {
+        if base.tag.number == 1u32 {
+            if base.tag.constructed {
+                fail X509Error.InvalidExtension
+            }
+            for i in 0usize..Slice.len(body) {
+                if body[i] > 0x7Fu8 {
+                    fail X509Error.InvalidExtension
+                }
+            }
+            Vec.push(inout email_out, String.from_str(body))
+        } else if base.tag.number == 2u32 {
             if base.tag.constructed {
                 fail X509Error.InvalidExtension
             }
@@ -1280,6 +1690,24 @@ fn parse_general_subtrees(
                 }
             }
             Vec.push(inout dns_out, String.from_str(body))
+        } else if base.tag.number == 4u32 {
+            if !base.tag.constructed {
+                fail X509Error.InvalidExtension
+            }
+            let dn = parse_name_from_bytes(body) catch |_| {
+                fail X509Error.InvalidExtension
+            }
+            Vec.push(inout dir_out, move dn)
+        } else if base.tag.number == 6u32 {
+            if base.tag.constructed {
+                fail X509Error.InvalidExtension
+            }
+            for i in 0usize..Slice.len(body) {
+                if body[i] > 0x7Fu8 {
+                    fail X509Error.InvalidExtension
+                }
+            }
+            Vec.push(inout uri_out, String.from_str(body))
         } else if base.tag.number == 7u32 {
             if base.tag.constructed {
                 fail X509Error.InvalidExtension
@@ -1325,7 +1753,14 @@ fn parse_general_subtrees(
             unsupported_tags = unsupported_tags | (1u16 << u16.trunc(base.tag.number))
         }
     }
-    (move dns_out, move ip_out, unsupported_tags)
+    ParsedSubtrees.{
+        dns: move dns_out,
+        ips: move ip_out,
+        emails: move email_out,
+        uris: move uri_out,
+        dir_names: move dir_out,
+        unsupported_tags: unsupported_tags,
+    }
 }
 
 fn parse_name_constraints(val: view [u8], critical: bool) -> NameConstraints needs Alloc fails X509Error {
@@ -1364,19 +1799,27 @@ fn parse_name_constraints(val: view [u8], critical: bool) -> NameConstraints nee
                 fail X509Error.InvalidExtension
             }
             saw_permitted = true
-            let (p_dns, p_ips, p_unsup) = parse_general_subtrees(body, critical)?
-            nc.permitted_dns = move p_dns
-            nc.permitted_ips = move p_ips
-            nc.unsupported_tags = nc.unsupported_tags | p_unsup
+            let parsed_p = parse_general_subtrees(body, critical)?
+            let ParsedSubtrees { dns, ips, emails, uris, dir_names, unsupported_tags } = move parsed_p
+            nc.permitted_dns = move dns
+            nc.permitted_ips = move ips
+            nc.permitted_emails = move emails
+            nc.permitted_uris = move uris
+            nc.permitted_dir_names = move dir_names
+            nc.unsupported_tags = nc.unsupported_tags | unsupported_tags
         } else if span.tag.number == 1u32 {
             if saw_excluded {
                 fail X509Error.InvalidExtension
             }
             saw_excluded = true
-            let (e_dns, e_ips, e_unsup) = parse_general_subtrees(body, critical)?
-            nc.excluded_dns = move e_dns
-            nc.excluded_ips = move e_ips
-            nc.unsupported_tags = nc.unsupported_tags | e_unsup
+            let parsed_e = parse_general_subtrees(body, critical)?
+            let ParsedSubtrees { dns, ips, emails, uris, dir_names, unsupported_tags } = move parsed_e
+            nc.excluded_dns = move dns
+            nc.excluded_ips = move ips
+            nc.excluded_emails = move emails
+            nc.excluded_uris = move uris
+            nc.excluded_dir_names = move dir_names
+            nc.unsupported_tags = nc.unsupported_tags | unsupported_tags
         } else {
             fail X509Error.InvalidExtension
         }
@@ -1387,6 +1830,22 @@ fn parse_name_constraints(val: view [u8], critical: bool) -> NameConstraints nee
     move nc
 }
 
+struct ParsedKeyIds {
+    has_ski: bool,
+    ski: Vec[u8],
+    has_aki: bool,
+    aki: Vec[u8],
+}
+
+fn empty_key_ids() -> ParsedKeyIds {
+    ParsedKeyIds.{
+        has_ski: false,
+        ski: Vec.[u8].new(),
+        has_aki: false,
+        aki: Vec.[u8].new(),
+    }
+}
+
 fn parse_single_extension(
     ext_bytes: view [u8],
     inout seen_oids: Vec[asn1.Oid],
@@ -1395,6 +1854,7 @@ fn parse_single_extension(
     inout eku: ExtendedKeyUsage,
     inout san: SubjectAltName,
     inout nc: NameConstraints,
+    inout key_ids: ParsedKeyIds,
 ) needs Alloc fails X509Error {
     var ext_r = asn1.DerReader.new(ext_bytes)
     let oid = asn1.DerReader.read_oid(inout ext_r) catch |_| {
@@ -1438,6 +1898,13 @@ fn parse_single_extension(
         san = parse_san(Vec.as_slice(ext_val))?
     } else if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_EXT_NAME_CONSTRAINTS)) {
         nc = parse_name_constraints(Vec.as_slice(ext_val), critical)?
+    } else if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_EXT_SKI)) {
+        key_ids.ski = parse_ski(Vec.as_slice(ext_val))?
+        key_ids.has_ski = true
+    } else if asn1.Oid.eq_slice(in oid, Slice.as_view(OID_EXT_AKI)) {
+        let (has_a, a_bytes) = parse_aki(Vec.as_slice(ext_val))?
+        key_ids.has_aki = has_a
+        key_ids.aki = move a_bytes
     } else if critical {
         fail X509Error.UnsupportedCriticalExtension
     }
@@ -1450,6 +1917,7 @@ fn parse_extensions_field(
     inout eku: ExtendedKeyUsage,
     inout san: SubjectAltName,
     inout nc: NameConstraints,
+    inout key_ids: ParsedKeyIds,
 ) needs Alloc fails X509Error {
     var exts_outer = asn1.DerReader.new(val)
     let exts_seq = asn1.DerReader.read_sequence(inout exts_outer) catch |_| {
@@ -1480,6 +1948,7 @@ fn parse_extensions_field(
             inout eku,
             inout san,
             inout nc,
+            inout key_ids,
         )?
     }
 }
@@ -1503,6 +1972,7 @@ struct ParsedTbs {
     eku: ExtendedKeyUsage,
     san: SubjectAltName,
     nc: NameConstraints,
+    key_ids: ParsedKeyIds,
 }
 
 fn parse_tbs_cert(tbs_val: view [u8]) -> ParsedTbs needs Alloc fails X509Error {
@@ -1559,13 +2029,9 @@ fn parse_tbs_cert(tbs_val: view [u8]) -> ParsedTbs needs Alloc fails X509Error {
         time_stamping: false,
         ocsp_signing: false,
     }
-    var san = SubjectAltName.{
-        present: false,
-        dns_names: Vec.[String].new(),
-        ip_addrs: Vec.[addr.IpAddr].new(),
-        other_san_tags: 0u16,
-    }
+    var san = empty_san()
     var nc = empty_name_constraints()
+    var key_ids = empty_key_ids()
 
     if !asn1.DerReader.is_empty(in tbs) {
         let t = asn1.DerReader.peek_tag(in tbs) catch |_| {
@@ -1625,6 +2091,7 @@ fn parse_tbs_cert(tbs_val: view [u8]) -> ParsedTbs needs Alloc fails X509Error {
             inout eku,
             inout san,
             inout nc,
+            inout key_ids,
         )?
     }
     asn1.DerReader.expect_end(in tbs) catch |_| {
@@ -1650,6 +2117,7 @@ fn parse_tbs_cert(tbs_val: view [u8]) -> ParsedTbs needs Alloc fails X509Error {
         eku: eku,
         san: move san,
         nc: move nc,
+        key_ids: move key_ids,
     }
 }
 
@@ -1709,8 +2177,11 @@ pub fn parse_der(der: view [u8]) -> Certificate needs Alloc fails X509Error {
         eku,
         san,
         nc,
+        key_ids,
         ..
     } = move parsed
+
+    let ParsedKeyIds { has_ski, ski, has_aki, aki } = move key_ids
 
     Certificate.{
         version: version,
@@ -1730,6 +2201,10 @@ pub fn parse_der(der: view [u8]) -> Certificate needs Alloc fails X509Error {
         ext_key_usage: eku,
         san: move san,
         name_constraints: move nc,
+        has_ski: has_ski,
+        subject_key_id: move ski,
+        has_aki: has_aki,
+        authority_key_id: move aki,
         tbs_raw: move tbs_raw,
         signature: move signature,
         der: clone_vec_u8(der),
@@ -1968,6 +2443,7 @@ pub fn matches_hostname(in cert: Certificate, host: Str) -> bool {
 @flat
 pub struct VerifyOptions {
     require_server_auth: bool,
+    require_client_auth: bool,
     min_rsa_bits: usize,
 }
 
@@ -1976,6 +2452,16 @@ impl VerifyOptions {
     pub fn default() -> Self {
         Self.{
             require_server_auth: true,
+            require_client_auth: false,
+            min_rsa_bits: DEFAULT_MIN_RSA_BITS,
+        }
+    }
+
+    // Returns options requiring clientAuth EKU and at least 2048-bit RSA keys.
+    pub fn client_auth() -> Self {
+        Self.{
+            require_server_auth: false,
+            require_client_auth: true,
             min_rsa_bits: DEFAULT_MIN_RSA_BITS,
         }
     }
@@ -1984,6 +2470,7 @@ impl VerifyOptions {
     pub fn with_min_rsa_bits(opts: Self, min_bits: usize) -> Self {
         Self.{
             require_server_auth: opts.require_server_auth,
+            require_client_auth: opts.require_client_auth,
             min_rsa_bits: min_bits,
         }
     }
@@ -1992,6 +2479,16 @@ impl VerifyOptions {
     pub fn with_require_server_auth(opts: Self, require_server_auth: bool) -> Self {
         Self.{
             require_server_auth: require_server_auth,
+            require_client_auth: opts.require_client_auth,
+            min_rsa_bits: opts.min_rsa_bits,
+        }
+    }
+
+    // Returns a copy of opts with require_client_auth set to the given value.
+    pub fn with_require_client_auth(opts: Self, require_client_auth: bool) -> Self {
+        Self.{
+            require_server_auth: opts.require_server_auth,
+            require_client_auth: require_client_auth,
             min_rsa_bits: opts.min_rsa_bits,
         }
     }
@@ -2116,25 +2613,314 @@ fn check_ip_against_nc(in ip: addr.IpAddr, in nc: NameConstraints) fails X509Err
     }
 }
 
-fn check_name_constraints_for_leaf(
-    in leaf: Certificate,
+// Validates an RFC 822 email address for NameConstraints matching.
+fn is_valid_rfc822_email(email: Str) -> bool {
+    let elen = Slice.len(email)
+    if elen < 3usize {
+        return false
+    }
+    for i in 0usize..elen {
+        let ch = email[i]
+        if (ch < 0x20u8) or (ch == 0x7Fu8) {
+            return false
+        }
+    }
+    let at_idx = match find_char(email, '@', 0usize) {
+        .Some(idx) => idx,
+        .None => { return false }
+    }
+    if (at_idx == 0usize) or ((at_idx + 1usize) >= elen) {
+        return false
+    }
+    match find_char(email, '@', at_idx + 1usize) {
+        .Some(_) => false,
+        .None => true,
+    }
+}
+
+// Matches an rfc822Name email address against an RFC 5280 Section 4.2.1.10 constraint.
+fn email_matches_subtree(email: Str, constraint: Str) -> bool {
+    if !is_valid_rfc822_email(email) {
+        return false
+    }
+    let at_idx = match find_char(email, '@', 0usize) {
+        .Some(idx) => idx,
+        .None => { return false }
+    }
+    let elen = Slice.len(email)
+    let clen = Slice.len(constraint)
+    if clen == 0usize {
+        return true
+    }
+    let e_local = Slice.sub(email, 0usize, at_idx)
+    let e_host = Slice.sub(email, at_idx + 1usize, elen)
+    match find_char(constraint, '@', 0usize) {
+        .Some(c_at) => {
+            if (c_at == 0usize) or ((c_at + 1usize) >= clen) {
+                return false
+            }
+            match find_char(constraint, '@', c_at + 1usize) {
+                .Some(_) => { return false }
+                .None => {},
+            }
+            let c_local = Slice.sub(constraint, 0usize, c_at)
+            let c_host = Slice.sub(constraint, c_at + 1usize, clen)
+            (e_local == c_local) and
+                eq_ascii_ci(strip_single_trailing_dot(e_host), strip_single_trailing_dot(c_host))
+        }
+        .None => {
+            if constraint[0usize] == '.' {
+                return dns_matches_subtree(e_host, constraint)
+            }
+            eq_ascii_ci(strip_single_trailing_dot(e_host), strip_single_trailing_dot(constraint))
+        }
+    }
+}
+
+fn is_ascii_alpha(ch: u8) -> bool {
+    ((ch >= 'a') and (ch <= 'z')) or ((ch >= 'A') and (ch <= 'Z'))
+}
+
+fn is_ascii_digit(ch: u8) -> bool {
+    (ch >= '0') and (ch <= '9')
+}
+
+fn is_uri_scheme_char(ch: u8) -> bool {
+    is_ascii_alpha(ch) or is_ascii_digit(ch) or (ch == '+') or (ch == '-') or (ch == '.')
+}
+
+fn is_nonempty_ascii_digits(s: Str) -> bool {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return false
+    }
+    for i in 0usize..n {
+        if !is_ascii_digit(s[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// Extracts the authority host from a URI per RFC 3986 and RFC 5280 Section 4.2.1.10.
+fn extract_uri_host(uri: Str) -> Option[Str] {
+    let n = Slice.len(uri)
+    if n < 4usize {
+        return Option.[Str].None
+    }
+    for i in 0usize..n {
+        let ch = uri[i]
+        if (ch < 0x20u8) or (ch == 0x7Fu8) {
+            return Option.[Str].None
+        }
+    }
+    if !is_ascii_alpha(uri[0usize]) {
+        return Option.[Str].None
+    }
+    var scheme_end: usize = 0usize
+    var found = false
+    var i: usize = 1usize
+    loop {
+        if i >= n {
+            break
+        }
+        let ch = uri[i]
+        if ch == ':' {
+            if ((i + 2usize) < n) and (uri[i + 1usize] == '/') and (uri[i + 2usize] == '/') {
+                scheme_end = i + 3usize
+                found = true
+            }
+            break
+        }
+        if !is_uri_scheme_char(ch) {
+            return Option.[Str].None
+        }
+        i = i + 1usize
+    }
+    if (!found) or (scheme_end >= n) {
+        return Option.[Str].None
+    }
+    var auth_end = scheme_end
+    loop {
+        if auth_end >= n {
+            break
+        }
+        let ch = uri[auth_end]
+        if (ch == '/') or (ch == '?') or (ch == '#') {
+            break
+        }
+        auth_end = auth_end + 1usize
+    }
+    if auth_end <= scheme_end {
+        return Option.[Str].None
+    }
+    let auth = Slice.sub(uri, scheme_end, auth_end)
+    let alen = Slice.len(auth)
+    var host_start: usize = 0usize
+    for j in 0usize..alen {
+        if auth[j] == '@' {
+            host_start = j + 1usize
+        }
+    }
+    if host_start >= alen {
+        return Option.[Str].None
+    }
+    let host_port = Slice.sub(auth, host_start, alen)
+    let hplen = Slice.len(host_port)
+    if hplen == 0usize {
+        return Option.[Str].None
+    }
+    if host_port[0usize] == '[' {
+        match find_char(host_port, ']', 1usize) {
+            .Some(rb) => {
+                if rb <= 1usize {
+                    return Option.[Str].None
+                }
+                if (rb + 1usize) < hplen {
+                    if host_port[rb + 1usize] != ':' {
+                        return Option.[Str].None
+                    }
+                    if !is_nonempty_ascii_digits(Slice.sub(host_port, rb + 2usize, hplen)) {
+                        return Option.[Str].None
+                    }
+                }
+                return Option.[Str].Some(Slice.sub(host_port, 1usize, rb))
+            }
+            .None => { return Option.[Str].None }
+        }
+    }
+    let host = match find_char(host_port, ':', 0usize) {
+        .Some(colon) => {
+            if !is_nonempty_ascii_digits(Slice.sub(host_port, colon + 1usize, hplen)) {
+                return Option.[Str].None
+            }
+            Slice.sub(host_port, 0usize, colon)
+        }
+        .None => host_port,
+    }
+    let hlen = Slice.len(host)
+    if hlen == 0usize {
+        return Option.[Str].None
+    }
+    for j in 0usize..hlen {
+        if (host[j] == '[') or (host[j] == ']') {
+            return Option.[Str].None
+        }
+    }
+    Option.[Str].Some(host)
+}
+
+// Matches a URI against an RFC 5280 Section 4.2.1.10 host or leading-dot domain constraint.
+fn uri_matches_subtree(uri: Str, constraint: Str) -> bool {
+    let host = match extract_uri_host(uri) {
+        .Some(h) => h,
+        .None => { return false }
+    }
+    let clen = Slice.len(constraint)
+    if clen == 0usize {
+        return true
+    }
+    if constraint[0usize] == '.' {
+        return dns_matches_subtree(host, constraint)
+    }
+    eq_ascii_ci(strip_single_trailing_dot(host), strip_single_trailing_dot(constraint))
+}
+
+fn check_email_against_nc(email: Str, in nc: NameConstraints) fails X509Error {
+    let perm_n = Vec.len(nc.permitted_emails)
+    let excl_n = Vec.len(nc.excluded_emails)
+    if ((perm_n > 0usize) or (excl_n > 0usize)) and (!is_valid_rfc822_email(email)) {
+        fail X509Error.NameConstraintsViolation
+    }
+    if perm_n > 0usize {
+        var matched = false
+        for i in 0usize..perm_n {
+            if email_matches_subtree(email, String.as_str(nc.permitted_emails[i])) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            fail X509Error.NameConstraintsViolation
+        }
+    }
+    for i in 0usize..excl_n {
+        if email_matches_subtree(email, String.as_str(nc.excluded_emails[i])) {
+            fail X509Error.NameConstraintsViolation
+        }
+    }
+}
+
+fn check_uri_against_nc(uri: Str, in nc: NameConstraints) fails X509Error {
+    let perm_n = Vec.len(nc.permitted_uris)
+    let excl_n = Vec.len(nc.excluded_uris)
+    if (perm_n > 0usize) or (excl_n > 0usize) {
+        match extract_uri_host(uri) {
+            .None => fail X509Error.NameConstraintsViolation,
+            .Some(_) => {},
+        }
+    }
+    if perm_n > 0usize {
+        var matched = false
+        for i in 0usize..perm_n {
+            if uri_matches_subtree(uri, String.as_str(nc.permitted_uris[i])) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            fail X509Error.NameConstraintsViolation
+        }
+    }
+    for i in 0usize..excl_n {
+        if uri_matches_subtree(uri, String.as_str(nc.excluded_uris[i])) {
+            fail X509Error.NameConstraintsViolation
+        }
+    }
+}
+
+fn check_dn_against_nc(in dn: DistinguishedName, in nc: NameConstraints) fails X509Error {
+    let perm_n = Vec.len(nc.permitted_dir_names)
+    if perm_n > 0usize {
+        var matched = false
+        for i in 0usize..perm_n {
+            if dn_is_subtree_of(in dn, in nc.permitted_dir_names[i]) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            fail X509Error.NameConstraintsViolation
+        }
+    }
+    let excl_n = Vec.len(nc.excluded_dir_names)
+    for i in 0usize..excl_n {
+        if dn_is_subtree_of(in dn, in nc.excluded_dir_names[i]) {
+            fail X509Error.NameConstraintsViolation
+        }
+    }
+}
+
+fn check_name_constraints_for_cert(
+    in cert: Certificate,
     expected_host: Option[Str],
     in ca: Certificate,
+    is_leaf: bool,
 ) fails X509Error {
     if !ca.name_constraints.present {
         return
     }
-    if ((ca.name_constraints.unsupported_tags & (1u16 << 4u16)) != 0u16) or
-        ((ca.name_constraints.unsupported_tags & leaf.san.other_san_tags) != 0u16) {
+    // Fail closed when CA carries any unhandled GeneralName constraint tag.
+    if ca.name_constraints.unsupported_tags != 0u16 {
         fail X509Error.NameConstraintsViolation
     }
-    let dns_n = Vec.len(leaf.san.dns_names)
+    let dns_n = Vec.len(cert.san.dns_names)
     if dns_n > 0usize {
         for i in 0usize..dns_n {
-            check_dns_against_nc(String.as_str(leaf.san.dns_names[i]), in ca.name_constraints)?
+            check_dns_against_nc(String.as_str(cert.san.dns_names[i]), in ca.name_constraints)?
         }
-    } else if !leaf.san.present {
-        let cn = String.as_str(leaf.subject.common_name)
+    } else if is_leaf and (!cert.san.present) {
+        let cn = String.as_str(cert.subject.common_name)
         if Slice.len(cn) > 0usize {
             var cn_is_ip = true
             let _ = addr.IpAddr.parse(cn) catch |_| {
@@ -2146,9 +2932,44 @@ fn check_name_constraints_for_leaf(
             }
         }
     }
-    let ip_n = Vec.len(leaf.san.ip_addrs)
+    let ip_n = Vec.len(cert.san.ip_addrs)
     for i in 0usize..ip_n {
-        check_ip_against_nc(in leaf.san.ip_addrs[i], in ca.name_constraints)?
+        check_ip_against_nc(in cert.san.ip_addrs[i], in ca.name_constraints)?
+    }
+    let email_n = Vec.len(cert.san.emails)
+    for i in 0usize..email_n {
+        check_email_against_nc(String.as_str(cert.san.emails[i]), in ca.name_constraints)?
+    }
+    // Enforce rfc822Name constraints on legacy Subject emailAddress only when SAN has no email.
+    if email_n == 0usize {
+        let has_email_nc = (Vec.len(ca.name_constraints.permitted_emails) > 0usize) or
+            (Vec.len(ca.name_constraints.excluded_emails) > 0usize)
+        let rdn_n = Vec.len(cert.subject.rdns)
+        for ri in 0usize..rdn_n {
+            let attr_n = Vec.len(cert.subject.rdns[ri].attrs)
+            for ai in 0usize..attr_n {
+                if asn1.Oid.eq_slice(in cert.subject.rdns[ri].attrs[ai].oid, Slice.as_view(OID_EMAIL_ADDRESS)) {
+                    if cert.subject.rdns[ri].attrs[ai].string_tag == 0u32 {
+                        if has_email_nc {
+                            fail X509Error.NameConstraintsViolation
+                        }
+                    } else {
+                        check_email_against_nc(String.as_str(cert.subject.rdns[ri].attrs[ai].text), in ca.name_constraints)?
+                    }
+                }
+            }
+        }
+    }
+    let uri_n = Vec.len(cert.san.uris)
+    for i in 0usize..uri_n {
+        check_uri_against_nc(String.as_str(cert.san.uris[i]), in ca.name_constraints)?
+    }
+    if Vec.len(cert.subject.rdns) > 0usize {
+        check_dn_against_nc(in cert.subject, in ca.name_constraints)?
+    }
+    let dir_n = Vec.len(cert.san.directory_names)
+    for i in 0usize..dir_n {
+        check_dn_against_nc(in cert.san.directory_names[i], in ca.name_constraints)?
     }
     match expected_host {
         .Some(host) => {
@@ -2167,6 +2988,32 @@ fn check_name_constraints_for_leaf(
     }
 }
 
+@flat
+struct InterPath {
+    items: [usize; 16],
+}
+
+fn check_name_constraints_along_path(
+    in leaf: Certificate,
+    expected_host: Option[Str],
+    intermediates: view [Certificate],
+    in path: InterPath,
+    path_len: usize,
+    in ca: Certificate,
+) fails X509Error {
+    if !ca.name_constraints.present {
+        return
+    }
+    check_name_constraints_for_cert(in leaf, expected_host, in ca, true)?
+    // Enforce superior CA NameConstraints on every non-self-issued subordinate intermediate.
+    for i in 0usize..path_len {
+        let sub_idx = path.items[i]
+        if !DistinguishedName.eq(in intermediates[sub_idx].issuer, in intermediates[sub_idx].subject) {
+            check_name_constraints_for_cert(in intermediates[sub_idx], Option.[Str].None, in ca, false)?
+        }
+    }
+}
+
 fn check_validity_window(in cert: Certificate, now_unix_secs: i64) fails X509Error {
     if now_unix_secs < cert.not_before_unix {
         fail X509Error.NotYetValid
@@ -2176,19 +3023,274 @@ fn check_validity_window(in cert: Certificate, now_unix_secs: i64) fails X509Err
     }
 }
 
-fn check_ca_constraints(in ca: Certificate, intermediate_count: u32, require_server_auth: bool) fails X509Error {
+fn check_ca_constraints(in ca: Certificate, intermediate_count: u32, opts: VerifyOptions) fails X509Error {
     if !ca.basic_constraints.is_ca {
         fail X509Error.NotACa
     }
     if ca.key_usage.present and (!ca.key_usage.key_cert_sign) {
         fail X509Error.KeyUsageViolation
     }
-    if require_server_auth and ca.ext_key_usage.present and
+    if opts.require_server_auth and ca.ext_key_usage.present and
         (!ca.ext_key_usage.server_auth) and (!ca.ext_key_usage.any_extended_key_usage) {
+        fail X509Error.ExtendedKeyUsageViolation
+    }
+    if opts.require_client_auth and ca.ext_key_usage.present and
+        (!ca.ext_key_usage.client_auth) and (!ca.ext_key_usage.any_extended_key_usage) {
         fail X509Error.ExtendedKeyUsageViolation
     }
     if ca.basic_constraints.has_path_len and (intermediate_count > ca.basic_constraints.path_len) {
         fail X509Error.PathLengthExceeded
+    }
+}
+
+fn aki_matches_ski(in child: Certificate, in issuer: Certificate) -> bool {
+    if (!child.has_aki) or (!issuer.has_ski) {
+        return false
+    }
+    Vec.as_slice(child.authority_key_id) == Vec.as_slice(issuer.subject_key_id)
+}
+
+fn record_chain_err(inout best_err: Option[X509Error], cause: X509Error) {
+    match best_err {
+        .None => { best_err = Option.[X509Error].Some(cause) }
+        .Some(_) => {},
+    }
+}
+
+fn dfs_verify_path(
+    in leaf: Certificate,
+    in cur: Certificate,
+    intermediates: view [Certificate],
+    trust_anchors: view [Certificate],
+    now_unix_secs: i64,
+    expected_host: Option[Str],
+    opts: VerifyOptions,
+    depth: usize,
+    intermediate_count: u32,
+    visited_mask: u64,
+    inout path: InterPath,
+    inout visits: usize,
+    inout best_err: Option[X509Error],
+) -> bool needs Alloc {
+    if visits >= MAX_DFS_VISITS {
+        return false
+    }
+    visits = visits + 1usize
+    if depth >= MAX_DFS_DEPTH {
+        record_chain_err(inout best_err, X509Error.ChainTooDeep)
+        return false
+    }
+
+    let anchor_len = Slice.len(trust_anchors)
+    // Try exact DER and AKI/SKI matches first. Try remaining DN matches next.
+    for pass in 0usize..2usize {
+        for a in 0usize..anchor_len {
+            let same_cert = Vec.as_slice(cur.der) == Vec.as_slice(trust_anchors[a].der)
+            let issuer_matches = DistinguishedName.eq(in cur.issuer, in trust_anchors[a].subject)
+            if (!same_cert) and (!issuer_matches) {
+                continue
+            }
+            let preferred = same_cert or aki_matches_ski(in cur, in trust_anchors[a])
+            if ((pass == 0usize) and (!preferred)) or ((pass == 1usize) and preferred) {
+                continue
+            }
+            var anchor_ok = true
+            check_validity_window(in trust_anchors[a], now_unix_secs) catch |e| {
+                anchor_ok = false
+                record_chain_err(inout best_err, e)
+            }
+            if anchor_ok {
+                check_key_strength(in trust_anchors[a], opts.min_rsa_bits) catch |e| {
+                    anchor_ok = false
+                    record_chain_err(inout best_err, e)
+                }
+            }
+            if anchor_ok and same_cert {
+                return true
+            }
+            if anchor_ok {
+                check_ca_constraints(in trust_anchors[a], intermediate_count, opts) catch |e| {
+                    anchor_ok = false
+                    record_chain_err(inout best_err, e)
+                }
+            }
+            if anchor_ok {
+                check_name_constraints_along_path(
+                    in leaf,
+                    expected_host,
+                    intermediates,
+                    in path,
+                    depth,
+                    in trust_anchors[a],
+                ) catch |e| {
+                    anchor_ok = false
+                    record_chain_err(inout best_err, e)
+                }
+            }
+            if anchor_ok {
+                if verify_signature(in cur, in trust_anchors[a]) {
+                    return true
+                }
+                record_chain_err(inout best_err, X509Error.InvalidSignature)
+            }
+        }
+    }
+
+    let inter_len = Slice.len(intermediates)
+    for pass in 0usize..2usize {
+        for idx in 0usize..inter_len {
+            let bit = 1u64 << u64.from(idx)
+            if (visited_mask & bit) != 0u64 {
+                continue
+            }
+            if Vec.as_slice(intermediates[idx].der) == Vec.as_slice(cur.der) {
+                continue
+            }
+            if !DistinguishedName.eq(in cur.issuer, in intermediates[idx].subject) {
+                continue
+            }
+            let preferred = aki_matches_ski(in cur, in intermediates[idx])
+            if ((pass == 0usize) and (!preferred)) or ((pass == 1usize) and preferred) {
+                continue
+            }
+            var cand_ok = true
+            check_validity_window(in intermediates[idx], now_unix_secs) catch |e| {
+                cand_ok = false
+                record_chain_err(inout best_err, e)
+            }
+            if cand_ok {
+                check_key_strength(in intermediates[idx], opts.min_rsa_bits) catch |e| {
+                    cand_ok = false
+                    record_chain_err(inout best_err, e)
+                }
+            }
+            if cand_ok {
+                check_ca_constraints(in intermediates[idx], intermediate_count, opts) catch |e| {
+                    cand_ok = false
+                    record_chain_err(inout best_err, e)
+                }
+            }
+            if cand_ok {
+                check_name_constraints_along_path(
+                    in leaf,
+                    expected_host,
+                    intermediates,
+                    in path,
+                    depth,
+                    in intermediates[idx],
+                ) catch |e| {
+                    cand_ok = false
+                    record_chain_err(inout best_err, e)
+                }
+            }
+            if cand_ok {
+                if !verify_signature(in cur, in intermediates[idx]) {
+                    cand_ok = false
+                    record_chain_err(inout best_err, X509Error.InvalidSignature)
+                }
+            }
+            if !cand_ok {
+                continue
+            }
+            path.items[depth] = idx
+            let next_inter_count = if DistinguishedName.eq(in intermediates[idx].issuer, in intermediates[idx].subject) {
+                intermediate_count
+            } else {
+                intermediate_count + 1u32
+            }
+            if dfs_verify_path(
+                in leaf,
+                in intermediates[idx],
+                intermediates,
+                trust_anchors,
+                now_unix_secs,
+                expected_host,
+                opts,
+                depth + 1usize,
+                next_inter_count,
+                visited_mask | bit,
+                inout path,
+                inout visits,
+                inout best_err,
+            ) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Verifies a leaf certificate against an unordered intermediate pool and trust anchors.
+pub fn verify_leaf_with_intermediates(
+    in leaf: Certificate,
+    intermediates: view [Certificate],
+    trust_anchors: view [Certificate],
+    now_unix_secs: i64,
+    expected_host: Option[Str],
+    opts: VerifyOptions,
+) needs Alloc fails X509Error {
+    if Slice.len(intermediates) > MAX_POOL_CERTS {
+        fail X509Error.ChainTooDeep
+    }
+
+    // 1. Validate leaf validity window, key strength, key usage, EKU, and hostname or IP.
+    check_validity_window(in leaf, now_unix_secs)?
+    check_key_strength(in leaf, opts.min_rsa_bits)?
+    if leaf.key_usage.present and (!leaf.key_usage.digital_signature) {
+        fail X509Error.KeyUsageViolation
+    }
+    if opts.require_server_auth and leaf.ext_key_usage.present and
+        (!leaf.ext_key_usage.server_auth) and (!leaf.ext_key_usage.any_extended_key_usage) {
+        fail X509Error.ExtendedKeyUsageViolation
+    }
+    if opts.require_client_auth and leaf.ext_key_usage.present and
+        (!leaf.ext_key_usage.client_auth) and (!leaf.ext_key_usage.any_extended_key_usage) {
+        fail X509Error.ExtendedKeyUsageViolation
+    }
+    match expected_host {
+        .Some(host) => {
+            var is_ip = true
+            let target_ip = addr.IpAddr.parse(host) catch |_| {
+                is_ip = false
+                addr.IpAddr.V4(addr.IPV4_UNSPECIFIED)
+            }
+            if is_ip {
+                if !matches_ip(in leaf, in target_ip) {
+                    fail X509Error.IpMismatch
+                }
+            } else {
+                if !matches_hostname(in leaf, host) {
+                    fail X509Error.HostnameMismatch
+                }
+            }
+        }
+        .None => {},
+    }
+
+    // 2. Discover a valid path from leaf to a trusted anchor with backtracking and cycle prevention.
+    var path = InterPath.{ ..zeroed }
+    var visits: usize = 0usize
+    var best_err = Option.[X509Error].None
+    if dfs_verify_path(
+        in leaf,
+        in leaf,
+        intermediates,
+        trust_anchors,
+        now_unix_secs,
+        expected_host,
+        opts,
+        0usize,
+        0u32,
+        0u64,
+        inout path,
+        inout visits,
+        inout best_err,
+    ) {
+        return
+    }
+    match best_err {
+        .Some(e) => fail e,
+        .None => fail X509Error.UntrustedRoot,
     }
 }
 
@@ -2204,120 +3306,17 @@ pub fn verify_chain_with_options(
     if chain_len == 0usize {
         fail X509Error.EmptyChain
     }
-    if chain_len > MAX_CHAIN_DEPTH {
+    if chain_len > MAX_POOL_CERTS {
         fail X509Error.ChainTooDeep
     }
-
-    // 1. Validate leaf certificate window, key strength, key usage, EKU, and hostname or IP.
-    check_validity_window(in chain[0usize], now_unix_secs)?
-    check_key_strength(in chain[0usize], opts.min_rsa_bits)?
-    if chain[0usize].key_usage.present and (!chain[0usize].key_usage.digital_signature) {
-        fail X509Error.KeyUsageViolation
-    }
-    if opts.require_server_auth and chain[0usize].ext_key_usage.present and
-        (!chain[0usize].ext_key_usage.server_auth) and (!chain[0usize].ext_key_usage.any_extended_key_usage) {
-        fail X509Error.ExtendedKeyUsageViolation
-    }
-    match expected_host {
-        .Some(host) => {
-            var is_ip = true
-            let target_ip = addr.IpAddr.parse(host) catch |_| {
-                is_ip = false
-                addr.IpAddr.V4(addr.IPV4_UNSPECIFIED)
-            }
-            if is_ip {
-                if !matches_ip(in chain[0usize], in target_ip) {
-                    fail X509Error.IpMismatch
-                }
-            } else {
-                if !matches_hostname(in chain[0usize], host) {
-                    fail X509Error.HostnameMismatch
-                }
-            }
-        }
-        .None => {},
-    }
-
-    // 2. Walk the chain from leaf upward, checking trust anchors and NameConstraints at every step.
-    let anchor_len = Slice.len(trust_anchors)
-    var intermediate_count: u32 = 0u32
-    var has_anchor_err = false
-    var last_anchor_err = X509Error.UntrustedRoot
-    for i in 0usize..chain_len {
-        check_validity_window(in chain[i], now_unix_secs)?
-        check_key_strength(in chain[i], opts.min_rsa_bits)?
-
-        // Check whether chain[i] is directly pinned in or issued by a trusted anchor.
-        for a in 0usize..anchor_len {
-            let same_cert = Vec.as_slice(chain[i].der) == Vec.as_slice(trust_anchors[a].der)
-            let issuer_matches = DistinguishedName.eq(in chain[i].issuer, in trust_anchors[a].subject)
-            if same_cert or issuer_matches {
-                var anchor_ok = true
-                check_validity_window(in trust_anchors[a], now_unix_secs) catch |e| {
-                    anchor_ok = false
-                    has_anchor_err = true
-                    last_anchor_err = e
-                }
-                if anchor_ok {
-                    check_key_strength(in trust_anchors[a], opts.min_rsa_bits) catch |e| {
-                        anchor_ok = false
-                        has_anchor_err = true
-                        last_anchor_err = e
-                    }
-                }
-                if anchor_ok and same_cert {
-                    // Exact DER match against a pinned trust anchor terminates chain verification
-                    // once validity and any prior CA constraints in the path have passed.
-                    return
-                }
-                if anchor_ok {
-                    check_ca_constraints(in trust_anchors[a], intermediate_count, opts.require_server_auth) catch |e| {
-                        anchor_ok = false
-                        has_anchor_err = true
-                        last_anchor_err = e
-                    }
-                }
-                if anchor_ok {
-                    check_name_constraints_for_leaf(in chain[0usize], expected_host, in trust_anchors[a]) catch |e| {
-                        anchor_ok = false
-                        has_anchor_err = true
-                        last_anchor_err = e
-                    }
-                }
-                if anchor_ok {
-                    if verify_signature(in chain[i], in trust_anchors[a]) {
-                        return
-                    }
-                    has_anchor_err = true
-                    last_anchor_err = X509Error.InvalidSignature
-                }
-            }
-        }
-
-        if (i + 1usize) >= chain_len {
-            if has_anchor_err {
-                fail last_anchor_err
-            }
-            fail X509Error.UntrustedRoot
-        }
-        if !DistinguishedName.eq(in chain[i].issuer, in chain[i + 1usize].subject) {
-            fail X509Error.IssuerMismatch
-        }
-        check_validity_window(in chain[i + 1usize], now_unix_secs)?
-        check_key_strength(in chain[i + 1usize], opts.min_rsa_bits)?
-        check_ca_constraints(in chain[i + 1usize], intermediate_count, opts.require_server_auth)?
-        check_name_constraints_for_leaf(in chain[0usize], expected_host, in chain[i + 1usize])?
-        if !verify_signature(in chain[i], in chain[i + 1usize]) {
-            fail X509Error.InvalidSignature
-        }
-        if !DistinguishedName.eq(in chain[i + 1usize].issuer, in chain[i + 1usize].subject) {
-            intermediate_count = intermediate_count + 1u32
-        }
-    }
-    if has_anchor_err {
-        fail last_anchor_err
-    }
-    fail X509Error.UntrustedRoot
+    verify_leaf_with_intermediates(
+        in chain[0usize],
+        Slice.sub(chain, 1usize, chain_len),
+        trust_anchors,
+        now_unix_secs,
+        expected_host,
+        opts,
+    )?
 }
 
 // Verifies an X.509 certificate chain (leaf at index 0) against trust_anchors at now_unix_secs.
@@ -2330,6 +3329,7 @@ pub fn verify_chain(
 ) needs Alloc fails X509Error {
     let opts = VerifyOptions.{
         require_server_auth: require_server_auth,
+        require_client_auth: false,
         min_rsa_bits: DEFAULT_MIN_RSA_BITS,
     }
     verify_chain_with_options(chain, trust_anchors, now_unix_secs, expected_host, opts)?
@@ -2413,28 +3413,12 @@ pub fn parse_pem_roots_best_effort(pem_text: Str) -> Vec[Certificate] needs Allo
                 version: 0u8,
                 serial_number: Vec.[u8].new(),
                 signature_algorithm: SignatureAlgorithm.Ed25519,
-                issuer: DistinguishedName.{
-                    raw: Vec.[u8].new(),
-                    common_name: String.new(),
-                    organization: String.new(),
-                    organizational_unit: String.new(),
-                    country: String.new(),
-                    state: String.new(),
-                    locality: String.new(),
-                },
+                issuer: empty_dn(),
                 not_before: civil.DateTime.default(),
                 not_after: civil.DateTime.default(),
                 not_before_unix: 0i64,
                 not_after_unix: 0i64,
-                subject: DistinguishedName.{
-                    raw: Vec.[u8].new(),
-                    common_name: String.new(),
-                    organization: String.new(),
-                    organizational_unit: String.new(),
-                    country: String.new(),
-                    state: String.new(),
-                    locality: String.new(),
-                },
+                subject: empty_dn(),
                 public_key: PublicKey.Ed25519((Buf32.{ ..zeroed }).bytes),
                 rsa_keys: Vec.[rsa.RsaPublicKey].new(),
                 spki_raw: Vec.[u8].new(),
@@ -2461,13 +3445,12 @@ pub fn parse_pem_roots_best_effort(pem_text: Str) -> Vec[Certificate] needs Allo
                     time_stamping: false,
                     ocsp_signing: false,
                 },
-                san: SubjectAltName.{
-                    present: false,
-                    dns_names: Vec.[String].new(),
-                    ip_addrs: Vec.[addr.IpAddr].new(),
-                    other_san_tags: 0u16,
-                },
+                san: empty_san(),
                 name_constraints: empty_name_constraints(),
+                has_ski: false,
+                subject_key_id: Vec.[u8].new(),
+                has_aki: false,
+                authority_key_id: Vec.[u8].new(),
                 tbs_raw: Vec.[u8].new(),
                 signature: Vec.[u8].new(),
                 der: Vec.[u8].new(),
@@ -2724,6 +3707,8 @@ pub struct CertParams {
     serial_number: u64,
     subject_cn: String,
     issuer_cn: String,
+    subject_dn_der: Vec[u8],
+    issuer_dn_der: Vec[u8],
     not_before: civil.DateTime,
     not_after: civil.DateTime,
     is_ca: bool,
@@ -2735,11 +3720,22 @@ pub struct CertParams {
     eku_client_auth: bool,
     san_dns: Vec[String],
     san_ips: Vec[addr.IpAddr],
+    san_emails: Vec[String],
+    san_uris: Vec[String],
+    san_dir_names_der: Vec[Vec[u8]],
     nc_permitted_dns: Vec[String],
     nc_excluded_dns: Vec[String],
     nc_permitted_ips: Vec[IpSubtree],
     nc_excluded_ips: Vec[IpSubtree],
+    nc_permitted_emails: Vec[String],
+    nc_excluded_emails: Vec[String],
+    nc_permitted_uris: Vec[String],
+    nc_excluded_uris: Vec[String],
+    nc_permitted_dir_names_der: Vec[Vec[u8]],
+    nc_excluded_dir_names_der: Vec[Vec[u8]],
     nc_critical: bool,
+    ski: Vec[u8],
+    aki_key_id: Vec[u8],
 }
 
 impl CertParams {
@@ -2754,6 +3750,8 @@ impl CertParams {
             serial_number: serial,
             subject_cn: String.from_str(subject_cn),
             issuer_cn: String.from_str(issuer_cn),
+            subject_dn_der: Vec.[u8].new(),
+            issuer_dn_der: Vec.[u8].new(),
             not_before: not_before,
             not_after: not_after,
             is_ca: false,
@@ -2765,11 +3763,22 @@ impl CertParams {
             eku_client_auth: false,
             san_dns: Vec.[String].new(),
             san_ips: Vec.[addr.IpAddr].new(),
+            san_emails: Vec.[String].new(),
+            san_uris: Vec.[String].new(),
+            san_dir_names_der: Vec.[Vec[u8]].new(),
             nc_permitted_dns: Vec.[String].new(),
             nc_excluded_dns: Vec.[String].new(),
             nc_permitted_ips: Vec.[IpSubtree].new(),
             nc_excluded_ips: Vec.[IpSubtree].new(),
+            nc_permitted_emails: Vec.[String].new(),
+            nc_excluded_emails: Vec.[String].new(),
+            nc_permitted_uris: Vec.[String].new(),
+            nc_excluded_uris: Vec.[String].new(),
+            nc_permitted_dir_names_der: Vec.[Vec[u8]].new(),
+            nc_excluded_dir_names_der: Vec.[Vec[u8]].new(),
             nc_critical: true,
+            ski: Vec.[u8].new(),
+            aki_key_id: Vec.[u8].new(),
         }
     }
 
@@ -2786,6 +3795,8 @@ impl CertParams {
             serial_number: serial,
             subject_cn: String.from_str(subject_cn),
             issuer_cn: String.from_str(issuer_cn),
+            subject_dn_der: Vec.[u8].new(),
+            issuer_dn_der: Vec.[u8].new(),
             not_before: not_before,
             not_after: not_after,
             is_ca: true,
@@ -2797,12 +3808,39 @@ impl CertParams {
             eku_client_auth: false,
             san_dns: Vec.[String].new(),
             san_ips: Vec.[addr.IpAddr].new(),
+            san_emails: Vec.[String].new(),
+            san_uris: Vec.[String].new(),
+            san_dir_names_der: Vec.[Vec[u8]].new(),
             nc_permitted_dns: Vec.[String].new(),
             nc_excluded_dns: Vec.[String].new(),
             nc_permitted_ips: Vec.[IpSubtree].new(),
             nc_excluded_ips: Vec.[IpSubtree].new(),
+            nc_permitted_emails: Vec.[String].new(),
+            nc_excluded_emails: Vec.[String].new(),
+            nc_permitted_uris: Vec.[String].new(),
+            nc_excluded_uris: Vec.[String].new(),
+            nc_permitted_dir_names_der: Vec.[Vec[u8]].new(),
+            nc_excluded_dir_names_der: Vec.[Vec[u8]].new(),
             nc_critical: true,
+            ski: Vec.[u8].new(),
+            aki_key_id: Vec.[u8].new(),
         }
+    }
+
+    pub fn set_subject_dn_der(inout p: Self, dn_der: view [u8]) needs Alloc {
+        p.subject_dn_der = clone_vec_u8(dn_der)
+    }
+
+    pub fn set_issuer_dn_der(inout p: Self, dn_der: view [u8]) needs Alloc {
+        p.issuer_dn_der = clone_vec_u8(dn_der)
+    }
+
+    pub fn set_eku_server_auth(inout p: Self, enable: bool) {
+        p.eku_server_auth = enable
+    }
+
+    pub fn set_eku_client_auth(inout p: Self, enable: bool) {
+        p.eku_client_auth = enable
     }
 
     pub fn add_dns(inout p: Self, name: Str) needs Alloc {
@@ -2811,6 +3849,18 @@ impl CertParams {
 
     pub fn add_ip(inout p: Self, ip: addr.IpAddr) needs Alloc {
         Vec.push(inout p.san_ips, ip)
+    }
+
+    pub fn add_email(inout p: Self, email: Str) needs Alloc {
+        Vec.push(inout p.san_emails, String.from_str(email))
+    }
+
+    pub fn add_uri(inout p: Self, uri: Str) needs Alloc {
+        Vec.push(inout p.san_uris, String.from_str(uri))
+    }
+
+    pub fn add_dir_name_der(inout p: Self, dn_der: view [u8]) needs Alloc {
+        Vec.push(inout p.san_dir_names_der, clone_vec_u8(dn_der))
     }
 
     pub fn add_permitted_dns(inout p: Self, domain: Str) needs Alloc {
@@ -2828,23 +3878,108 @@ impl CertParams {
     pub fn add_excluded_ip(inout p: Self, sub: IpSubtree) needs Alloc {
         Vec.push(inout p.nc_excluded_ips, sub)
     }
+
+    pub fn add_permitted_email(inout p: Self, email: Str) needs Alloc {
+        Vec.push(inout p.nc_permitted_emails, String.from_str(email))
+    }
+
+    pub fn add_excluded_email(inout p: Self, email: Str) needs Alloc {
+        Vec.push(inout p.nc_excluded_emails, String.from_str(email))
+    }
+
+    pub fn add_permitted_uri(inout p: Self, uri: Str) needs Alloc {
+        Vec.push(inout p.nc_permitted_uris, String.from_str(uri))
+    }
+
+    pub fn add_excluded_uri(inout p: Self, uri: Str) needs Alloc {
+        Vec.push(inout p.nc_excluded_uris, String.from_str(uri))
+    }
+
+    pub fn add_permitted_dir_name_der(inout p: Self, dn_der: view [u8]) needs Alloc {
+        Vec.push(inout p.nc_permitted_dir_names_der, clone_vec_u8(dn_der))
+    }
+
+    pub fn add_excluded_dir_name_der(inout p: Self, dn_der: view [u8]) needs Alloc {
+        Vec.push(inout p.nc_excluded_dir_names_der, clone_vec_u8(dn_der))
+    }
+
+    pub fn set_ski(inout p: Self, key_id: view [u8]) needs Alloc {
+        p.ski = clone_vec_u8(key_id)
+    }
+
+    pub fn set_aki_key_id(inout p: Self, key_id: view [u8]) needs Alloc {
+        p.aki_key_id = clone_vec_u8(key_id)
+    }
+}
+
+fn write_dn_rdn(inout seq_body: asn1.DerWriter, oid_arcs: view [u64], value: Str, use_printable: bool) needs Alloc fails X509Error {
+    var atv_body = asn1.DerWriter.new()
+    let oid = asn1.Oid.from_slice(oid_arcs) catch |_| {
+        fail X509Error.InvalidDer
+    }
+    asn1.DerWriter.write_oid(inout atv_body, in oid) catch |_| {
+        fail X509Error.InvalidDer
+    }
+    if use_printable {
+        asn1.DerWriter.write_printable_string(inout atv_body, value) catch |_| {
+            fail X509Error.InvalidDer
+        }
+    } else {
+        asn1.DerWriter.write_utf8_string(inout atv_body, value)
+    }
+    var atv = asn1.DerWriter.new()
+    asn1.DerWriter.write_sequence(inout atv, asn1.DerWriter.as_slice(in atv_body))
+    asn1.DerWriter.write_set(inout seq_body, asn1.DerWriter.as_slice(in atv))
+}
+
+// Encodes a Distinguished Name containing an Organization and Common Name.
+pub fn encode_dn_org_cn(org: Str, cn: Str, use_printable: bool) -> Vec[u8] needs Alloc fails X509Error {
+    var body = asn1.DerWriter.new()
+    if Slice.len(org) > 0usize {
+        write_dn_rdn(inout body, Slice.as_view(OID_ORG), org, use_printable)?
+    }
+    if Slice.len(cn) > 0usize {
+        write_dn_rdn(inout body, Slice.as_view(OID_CN), cn, use_printable)?
+    }
+    var name = asn1.DerWriter.new()
+    asn1.DerWriter.write_sequence(inout name, asn1.DerWriter.as_slice(in body))
+    asn1.DerWriter.into_vec(move name)
+}
+
+// Encodes a Distinguished Name containing an Organization, Common Name, and emailAddress.
+pub fn encode_dn_org_cn_email(org: Str, cn: Str, email: Str) -> Vec[u8] needs Alloc fails X509Error {
+    var body = asn1.DerWriter.new()
+    if Slice.len(org) > 0usize {
+        write_dn_rdn(inout body, Slice.as_view(OID_ORG), org, false)?
+    }
+    if Slice.len(cn) > 0usize {
+        write_dn_rdn(inout body, Slice.as_view(OID_CN), cn, false)?
+    }
+    if Slice.len(email) > 0usize {
+        var atv_body = asn1.DerWriter.new()
+        let oid = asn1.Oid.from_slice(Slice.as_view(OID_EMAIL_ADDRESS)) catch |_| {
+            fail X509Error.InvalidDer
+        }
+        asn1.DerWriter.write_oid(inout atv_body, in oid) catch |_| {
+            fail X509Error.InvalidDer
+        }
+        asn1.DerWriter.write_ia5_string(inout atv_body, email) catch |_| {
+            fail X509Error.InvalidDer
+        }
+        var atv = asn1.DerWriter.new()
+        asn1.DerWriter.write_sequence(inout atv, asn1.DerWriter.as_slice(in atv_body))
+        asn1.DerWriter.write_set(inout body, asn1.DerWriter.as_slice(in atv))
+    }
+    var name = asn1.DerWriter.new()
+    asn1.DerWriter.write_sequence(inout name, asn1.DerWriter.as_slice(in body))
+    asn1.DerWriter.into_vec(move name)
 }
 
 fn encode_dn_cn(cn: Str) -> Vec[u8] needs Alloc fails X509Error {
-    var atv_body = asn1.DerWriter.new()
-    let oid_cn = asn1.Oid.from_slice(Slice.as_view(OID_CN)) catch |_| {
-        fail X509Error.InvalidDer
-    }
-    asn1.DerWriter.write_oid(inout atv_body, in oid_cn) catch |_| {
-        fail X509Error.InvalidDer
-    }
-    asn1.DerWriter.write_utf8_string(inout atv_body, cn)
-    var atv = asn1.DerWriter.new()
-    asn1.DerWriter.write_sequence(inout atv, asn1.DerWriter.as_slice(in atv_body))
-    var rdn = asn1.DerWriter.new()
-    asn1.DerWriter.write_set(inout rdn, asn1.DerWriter.as_slice(in atv))
+    var body = asn1.DerWriter.new()
+    write_dn_rdn(inout body, Slice.as_view(OID_CN), cn, false)?
     var name = asn1.DerWriter.new()
-    asn1.DerWriter.write_sequence(inout name, asn1.DerWriter.as_slice(in rdn))
+    asn1.DerWriter.write_sequence(inout name, asn1.DerWriter.as_slice(in body))
     asn1.DerWriter.into_vec(move name)
 }
 
@@ -3046,7 +4181,7 @@ fn write_extension(inout exts: asn1.DerWriter, oid_arcs: view [u64], critical: b
     asn1.DerWriter.write_sequence(inout exts, asn1.DerWriter.as_slice(in body))
 }
 
-fn build_tbs(in params: CertParams, subject_pub: PublicKey, sig_alg: SignatureAlgorithm) -> Vec[u8] needs Alloc fails X509Error {
+fn build_tbs_with_spki(in params: CertParams, spki_der: view [u8], sig_alg: SignatureAlgorithm) -> Vec[u8] needs Alloc fails X509Error {
     var tbs_body = asn1.DerWriter.with_capacity(256usize)
     // [0] EXPLICIT version = 2 (v3)
     var ver = asn1.DerWriter.new()
@@ -3061,8 +4196,12 @@ fn build_tbs(in params: CertParams, subject_pub: PublicKey, sig_alg: SignatureAl
     asn1.DerWriter.write_raw(inout tbs_body, Vec.as_slice(alg_der))
 
     // issuer
-    let iss_der = encode_dn_cn(String.as_str(params.issuer_cn))?
-    asn1.DerWriter.write_raw(inout tbs_body, Vec.as_slice(iss_der))
+    if !Vec.is_empty(params.issuer_dn_der) {
+        asn1.DerWriter.write_raw(inout tbs_body, Vec.as_slice(params.issuer_dn_der))
+    } else {
+        let iss_der = encode_dn_cn(String.as_str(params.issuer_cn))?
+        asn1.DerWriter.write_raw(inout tbs_body, Vec.as_slice(iss_der))
+    }
 
     // validity
     var val_body = asn1.DerWriter.new()
@@ -3071,12 +4210,15 @@ fn build_tbs(in params: CertParams, subject_pub: PublicKey, sig_alg: SignatureAl
     asn1.DerWriter.write_sequence(inout tbs_body, asn1.DerWriter.as_slice(in val_body))
 
     // subject
-    let subj_der = encode_dn_cn(String.as_str(params.subject_cn))?
-    asn1.DerWriter.write_raw(inout tbs_body, Vec.as_slice(subj_der))
+    if !Vec.is_empty(params.subject_dn_der) {
+        asn1.DerWriter.write_raw(inout tbs_body, Vec.as_slice(params.subject_dn_der))
+    } else {
+        let subj_der = encode_dn_cn(String.as_str(params.subject_cn))?
+        asn1.DerWriter.write_raw(inout tbs_body, Vec.as_slice(subj_der))
+    }
 
     // subjectPublicKeyInfo
-    let spki_der = encode_spki(subject_pub)?
-    asn1.DerWriter.write_raw(inout tbs_body, Vec.as_slice(spki_der))
+    asn1.DerWriter.write_raw(inout tbs_body, spki_der)
 
     // extensions [3] EXPLICIT SEQUENCE OF Extension
     var exts_body = asn1.DerWriter.new()
@@ -3153,11 +4295,39 @@ fn build_tbs(in params: CertParams, subject_pub: PublicKey, sig_alg: SignatureAl
         write_extension(inout exts_body, Slice.as_view(OID_EXT_EKU), false, asn1.DerWriter.as_slice(in eku_seq))?
     }
 
+    // SubjectKeyIdentifier (RFC 5280 4.2.1.2).
+    if !Vec.is_empty(params.ski) {
+        var ski_w = asn1.DerWriter.new()
+        asn1.DerWriter.write_octet_string(inout ski_w, Vec.as_slice(params.ski))
+        write_extension(inout exts_body, Slice.as_view(OID_EXT_SKI), false, asn1.DerWriter.as_slice(in ski_w))?
+    }
+
+    // AuthorityKeyIdentifier (RFC 5280 4.2.1.1).
+    if !Vec.is_empty(params.aki_key_id) {
+        var aki_inner = asn1.DerWriter.new()
+        asn1.DerWriter.write_context_implicit(inout aki_inner, 0u32, false, Vec.as_slice(params.aki_key_id))
+        var aki_seq = asn1.DerWriter.new()
+        asn1.DerWriter.write_sequence(inout aki_seq, asn1.DerWriter.as_slice(in aki_inner))
+        write_extension(inout exts_body, Slice.as_view(OID_EXT_AKI), false, asn1.DerWriter.as_slice(in aki_seq))?
+    }
+
     // SubjectAlternativeName.
-    if (!Vec.is_empty(params.san_dns)) or (!Vec.is_empty(params.san_ips)) {
+    let has_san = (!Vec.is_empty(params.san_dns)) or (!Vec.is_empty(params.san_ips)) or
+        (!Vec.is_empty(params.san_emails)) or (!Vec.is_empty(params.san_uris)) or
+        (!Vec.is_empty(params.san_dir_names_der))
+    if has_san {
         var san_inner = asn1.DerWriter.new()
+        for i in 0usize..Vec.len(params.san_emails) {
+            asn1.DerWriter.write_context_implicit(inout san_inner, 1u32, false, String.as_str(params.san_emails[i]))
+        }
         for i in 0usize..Vec.len(params.san_dns) {
             asn1.DerWriter.write_context_implicit(inout san_inner, 2u32, false, String.as_str(params.san_dns[i]))
+        }
+        for i in 0usize..Vec.len(params.san_dir_names_der) {
+            asn1.DerWriter.write_context_explicit(inout san_inner, 4u32, Vec.as_slice(params.san_dir_names_der[i]))
+        }
+        for i in 0usize..Vec.len(params.san_uris) {
+            asn1.DerWriter.write_context_implicit(inout san_inner, 6u32, false, String.as_str(params.san_uris[i]))
         }
         for i in 0usize..Vec.len(params.san_ips) {
             match params.san_ips[i] {
@@ -3177,15 +4347,34 @@ fn build_tbs(in params: CertParams, subject_pub: PublicKey, sig_alg: SignatureAl
     }
 
     // NameConstraints.
-    let has_perm = (!Vec.is_empty(params.nc_permitted_dns)) or (!Vec.is_empty(params.nc_permitted_ips))
-    let has_excl = (!Vec.is_empty(params.nc_excluded_dns)) or (!Vec.is_empty(params.nc_excluded_ips))
+    let has_perm = (!Vec.is_empty(params.nc_permitted_dns)) or (!Vec.is_empty(params.nc_permitted_ips)) or
+        (!Vec.is_empty(params.nc_permitted_emails)) or (!Vec.is_empty(params.nc_permitted_uris)) or
+        (!Vec.is_empty(params.nc_permitted_dir_names_der))
+    let has_excl = (!Vec.is_empty(params.nc_excluded_dns)) or (!Vec.is_empty(params.nc_excluded_ips)) or
+        (!Vec.is_empty(params.nc_excluded_emails)) or (!Vec.is_empty(params.nc_excluded_uris)) or
+        (!Vec.is_empty(params.nc_excluded_dir_names_der))
     if has_perm or has_excl {
         var nc_inner = asn1.DerWriter.new()
         if has_perm {
             var perm_w = asn1.DerWriter.new()
+            for i in 0usize..Vec.len(params.nc_permitted_emails) {
+                var st = asn1.DerWriter.new()
+                asn1.DerWriter.write_context_implicit(inout st, 1u32, false, String.as_str(params.nc_permitted_emails[i]))
+                asn1.DerWriter.write_sequence(inout perm_w, asn1.DerWriter.as_slice(in st))
+            }
             for i in 0usize..Vec.len(params.nc_permitted_dns) {
                 var st = asn1.DerWriter.new()
                 asn1.DerWriter.write_context_implicit(inout st, 2u32, false, String.as_str(params.nc_permitted_dns[i]))
+                asn1.DerWriter.write_sequence(inout perm_w, asn1.DerWriter.as_slice(in st))
+            }
+            for i in 0usize..Vec.len(params.nc_permitted_dir_names_der) {
+                var st = asn1.DerWriter.new()
+                asn1.DerWriter.write_context_explicit(inout st, 4u32, Vec.as_slice(params.nc_permitted_dir_names_der[i]))
+                asn1.DerWriter.write_sequence(inout perm_w, asn1.DerWriter.as_slice(in st))
+            }
+            for i in 0usize..Vec.len(params.nc_permitted_uris) {
+                var st = asn1.DerWriter.new()
+                asn1.DerWriter.write_context_implicit(inout st, 6u32, false, String.as_str(params.nc_permitted_uris[i]))
                 asn1.DerWriter.write_sequence(inout perm_w, asn1.DerWriter.as_slice(in st))
             }
             for i in 0usize..Vec.len(params.nc_permitted_ips) {
@@ -3211,9 +4400,24 @@ fn build_tbs(in params: CertParams, subject_pub: PublicKey, sig_alg: SignatureAl
         }
         if has_excl {
             var excl_w = asn1.DerWriter.new()
+            for i in 0usize..Vec.len(params.nc_excluded_emails) {
+                var st = asn1.DerWriter.new()
+                asn1.DerWriter.write_context_implicit(inout st, 1u32, false, String.as_str(params.nc_excluded_emails[i]))
+                asn1.DerWriter.write_sequence(inout excl_w, asn1.DerWriter.as_slice(in st))
+            }
             for i in 0usize..Vec.len(params.nc_excluded_dns) {
                 var st = asn1.DerWriter.new()
                 asn1.DerWriter.write_context_implicit(inout st, 2u32, false, String.as_str(params.nc_excluded_dns[i]))
+                asn1.DerWriter.write_sequence(inout excl_w, asn1.DerWriter.as_slice(in st))
+            }
+            for i in 0usize..Vec.len(params.nc_excluded_dir_names_der) {
+                var st = asn1.DerWriter.new()
+                asn1.DerWriter.write_context_explicit(inout st, 4u32, Vec.as_slice(params.nc_excluded_dir_names_der[i]))
+                asn1.DerWriter.write_sequence(inout excl_w, asn1.DerWriter.as_slice(in st))
+            }
+            for i in 0usize..Vec.len(params.nc_excluded_uris) {
+                var st = asn1.DerWriter.new()
+                asn1.DerWriter.write_context_implicit(inout st, 6u32, false, String.as_str(params.nc_excluded_uris[i]))
                 asn1.DerWriter.write_sequence(inout excl_w, asn1.DerWriter.as_slice(in st))
             }
             for i in 0usize..Vec.len(params.nc_excluded_ips) {
@@ -3256,6 +4460,11 @@ fn build_tbs(in params: CertParams, subject_pub: PublicKey, sig_alg: SignatureAl
     asn1.DerWriter.into_vec(move tbs_seq)
 }
 
+fn build_tbs(in params: CertParams, subject_pub: PublicKey, sig_alg: SignatureAlgorithm) -> Vec[u8] needs Alloc fails X509Error {
+    let spki_der = encode_spki(subject_pub)?
+    build_tbs_with_spki(in params, Vec.as_slice(spki_der), sig_alg)?
+}
+
 fn assemble_certificate_der(tbs_der: view [u8], sig_alg: SignatureAlgorithm, sig_bytes: view [u8]) -> Vec[u8] needs Alloc fails X509Error {
     var cert_body = asn1.DerWriter.with_capacity(Slice.len(tbs_der) + Slice.len(sig_bytes) + 32usize)
     asn1.DerWriter.write_raw(inout cert_body, tbs_der)
@@ -3278,6 +4487,51 @@ pub fn build_certificate_ed25519(
     let tbs = build_tbs(in params, subject_pub, SignatureAlgorithm.Ed25519)?
     let sig = ed25519.sign(issuer_ed25519_seed, Vec.as_slice(tbs))
     assemble_certificate_der(Vec.as_slice(tbs), SignatureAlgorithm.Ed25519, Slice.as_view(sig))?
+}
+
+// Builds and signs a DER-encoded X.509 v3 certificate using a pre-encoded SPKI and Ed25519 issuer.
+pub fn build_certificate_ed25519_spki(
+    in params: CertParams,
+    subject_spki_der: view [u8],
+    issuer_ed25519_seed: [u8; 32],
+) -> Vec[u8] needs Alloc fails X509Error {
+    let tbs = build_tbs_with_spki(in params, subject_spki_der, SignatureAlgorithm.Ed25519)?
+    let sig = ed25519.sign(issuer_ed25519_seed, Vec.as_slice(tbs))
+    assemble_certificate_der(Vec.as_slice(tbs), SignatureAlgorithm.Ed25519, Slice.as_view(sig))?
+}
+
+// Builds and signs a DER-encoded X.509 v3 certificate with an RSA issuer key using PKCS#1 v1.5 SHA-256.
+pub fn build_certificate_rsa_pkcs1_sha256(
+    in params: CertParams,
+    subject_spki_der: view [u8],
+    in issuer_rsa_key: rsa.RsaPrivateKey,
+) -> Vec[u8] needs Alloc fails X509Error {
+    let tbs = build_tbs_with_spki(in params, subject_spki_der, SignatureAlgorithm.RsaPkcs1Sha256)?
+    let sig = rsa.sign_pkcs1v15(in issuer_rsa_key, rsa.RsaHash.Sha256, Vec.as_slice(tbs)) catch |_| {
+        fail X509Error.InvalidSignature
+    }
+    assemble_certificate_der(Vec.as_slice(tbs), SignatureAlgorithm.RsaPkcs1Sha256, Vec.as_slice(sig))?
+}
+
+// Builds and signs a DER-encoded X.509 v3 certificate with an RSA issuer key using RSASSA-PSS.
+pub fn build_certificate_rsa_pss(
+    in params: CertParams,
+    subject_spki_der: view [u8],
+    in issuer_rsa_key: rsa.RsaPrivateKey,
+    hash: rsa.RsaHash,
+    inout rng: csprng.Csprng,
+) -> Vec[u8] needs Alloc fails X509Error {
+    let salt_len = match hash {
+        .Sha256 => 32usize,
+        .Sha384 => 48usize,
+        .Sha512 => 64usize,
+    }
+    let alg = SignatureAlgorithm.RsaPss(RsaPssParams.{ hash: hash, salt_len: salt_len })
+    let tbs = build_tbs_with_spki(in params, subject_spki_der, alg)?
+    let sig = rsa.sign_pss(in issuer_rsa_key, hash, salt_len, Vec.as_slice(tbs), inout rng) catch |_| {
+        fail X509Error.InvalidSignature
+    }
+    assemble_certificate_der(Vec.as_slice(tbs), alg, Vec.as_slice(sig))?
 }
 
 // Builds and signs a DER-encoded X.509 v3 certificate with a NIST P-256 issuer scalar.
@@ -3623,13 +4877,9 @@ fn verify_x509_all() needs Alloc fails X509Error {
             time_stamping: false,
             ocsp_signing: false,
         }
-        var dummy_san = SubjectAltName.{
-            present: false,
-            dns_names: Vec.[String].new(),
-            ip_addrs: Vec.[addr.IpAddr].new(),
-            other_san_tags: 0u16,
-        }
+        var dummy_san = empty_san()
         var dummy_nc = empty_name_constraints()
+        var dummy_key_ids = empty_key_ids()
         var saw_unk_crit = false
         parse_extensions_field(
             asn1.DerWriter.as_slice(in exts_s),
@@ -3638,6 +4888,7 @@ fn verify_x509_all() needs Alloc fails X509Error {
             inout dummy_eku,
             inout dummy_san,
             inout dummy_nc,
+            inout dummy_key_ids,
         ) catch |e| {
             saw_unk_crit = X509Error.eq(in e, in X509Error.UnsupportedCriticalExtension)
         }
@@ -3657,6 +4908,7 @@ fn verify_x509_all() needs Alloc fails X509Error {
             inout dummy_eku,
             inout dummy_san,
             inout dummy_nc,
+            inout dummy_key_ids,
         ) catch |e| {
             saw_dup = X509Error.eq(in e, in X509Error.DuplicateExtension)
         }
@@ -3684,6 +4936,7 @@ fn verify_x509_all() needs Alloc fails X509Error {
             inout dummy_eku,
             inout dummy_san,
             inout dummy_nc,
+            inout dummy_key_ids,
         ) catch |e| {
             saw_bad_def = X509Error.eq(in e, in X509Error.InvalidExtension)
         }

@@ -5,6 +5,7 @@ module std/crypto/tls13
 
 // Pure portable RFC 8446 TLS 1.3 record layer, key schedule, and Client/Server state machines.
 
+import std/core as core
 import std/crypto/aes_gcm as aes_gcm
 import std/crypto/chacha20 as chacha20
 import std/crypto/ct as ct
@@ -58,6 +59,7 @@ pub const HS_SERVER_HELLO: u8 = 2u8
 pub const HS_NEW_SESSION_TICKET: u8 = 4u8
 pub const HS_ENCRYPTED_EXTENSIONS: u8 = 8u8
 pub const HS_CERTIFICATE: u8 = 11u8
+pub const HS_CERTIFICATE_REQUEST: u8 = 13u8
 pub const HS_CERTIFICATE_VERIFY: u8 = 15u8
 pub const HS_FINISHED: u8 = 20u8
 pub const HS_KEY_UPDATE: u8 = 24u8
@@ -67,9 +69,14 @@ pub const EXT_SERVER_NAME: u16 = 0x0000u16
 pub const EXT_SUPPORTED_GROUPS: u16 = 0x000Au16
 pub const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000Du16
 pub const EXT_ALPN: u16 = 0x0010u16
+pub const EXT_PRE_SHARED_KEY: u16 = 0x0029u16
 pub const EXT_SUPPORTED_VERSIONS: u16 = 0x002Bu16
 pub const EXT_COOKIE: u16 = 0x002Cu16
+pub const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 0x002Du16
 pub const EXT_KEY_SHARE: u16 = 0x0033u16
+
+pub const PSK_KE: u8 = 0u8
+pub const PSK_DHE_KE: u8 = 1u8
 
 pub const ALERT_WARNING: u8 = 1u8
 pub const ALERT_FATAL: u8 = 2u8
@@ -84,6 +91,7 @@ pub const ALERT_DECODE_ERROR: u8 = 50u8
 pub const ALERT_DECRYPT_ERROR: u8 = 51u8
 pub const ALERT_PROTOCOL_VERSION: u8 = 70u8
 pub const ALERT_MISSING_EXTENSION: u8 = 109u8
+pub const ALERT_CERTIFICATE_REQUIRED: u8 = 116u8
 pub const ALERT_NO_APPLICATION_PROTOCOL: u8 = 120u8
 
 pub const MAX_PLAINTEXT_LEN: usize = 16384usize
@@ -104,6 +112,10 @@ const HRR_RANDOM: [u8; 32] = [
     0x07u8, 0x9Eu8, 0x09u8, 0xE2u8, 0xC8u8, 0xA8u8, 0x33u8, 0x9Cu8,
 ]
 const SERVER_CERT_VERIFY_CONTEXT: Str = "TLS 1.3, server CertificateVerify"
+const CLIENT_CERT_VERIFY_CONTEXT: Str = "TLS 1.3, client CertificateVerify"
+const TICKET_AAD: Str = "stria-tls13-ticket-v2"
+const MAX_SESSION_TICKETS: usize = 8usize
+const MAX_TICKET_LIFETIME_SECS: u32 = 604800u32
 
 @flat
 pub enum CipherSuite {
@@ -265,43 +277,234 @@ impl traits.Eq for SignatureScheme {
     }
 }
 
-@flat
 pub enum ServerPrivateKey {
     Ed25519([u8; 32]),
     P256([u8; 32]),
     P384([u8; 48]),
+    Rsa(rsa.RsaPrivateKey),
 }
 
 impl ServerPrivateKey {
-    pub fn scheme(in k: Self) -> SignatureScheme {
-        match k {
-            .Ed25519(_) => SignatureScheme.Ed25519,
-            .P256(_) => SignatureScheme.EcdsaSecp256r1Sha256,
-            .P384(_) => SignatureScheme.EcdsaSecp384r1Sha384,
-        }
-    }
-
     pub fn zeroize(inout k: Self) {
-        match k {
+        var old = ServerPrivateKey.Ed25519((Buf32.{ ..zeroed }).bytes)
+        core.swap(inout k, inout old)
+        match move old {
             .Ed25519(seed) => {
                 var s = seed
                 var sm = Slice.as_mut(inout s)
                 ct.zeroize(inout sm)
-                k = ServerPrivateKey.Ed25519(s)
             }
             .P256(sec) => {
                 var s = sec
                 var sm = Slice.as_mut(inout s)
                 ct.zeroize(inout sm)
-                k = ServerPrivateKey.P256(s)
             }
             .P384(sec) => {
                 var s = sec
                 var sm = Slice.as_mut(inout s)
                 ct.zeroize(inout sm)
-                k = ServerPrivateKey.P384(s)
+            }
+            .Rsa(sk) => {
+                var r = move sk
+                rsa.RsaPrivateKey.zeroize(inout r)
             }
         }
+    }
+}
+
+@flat
+enum PrivateKeyKind {
+    None,
+    Ed25519,
+    P256,
+    P384,
+    Rsa,
+}
+
+struct StoredPrivateKey {
+    kind: PrivateKeyKind,
+    raw: [u8; 48],
+    rsa_keys: Vec[rsa.RsaPrivateKey],
+}
+
+impl StoredPrivateKey {
+    fn empty() -> Self {
+        Self.{
+            kind: PrivateKeyKind.None,
+            raw: (Buf48.{ ..zeroed }).bytes,
+            rsa_keys: Vec.[rsa.RsaPrivateKey].new(),
+        }
+    }
+
+    fn from_server_key(move key: ServerPrivateKey) -> Self needs Alloc {
+        var raw = Buf48.{ ..zeroed }
+        var rkeys = Vec.[rsa.RsaPrivateKey].new()
+        var kind = PrivateKeyKind.None
+        match move key {
+            .Ed25519(seed) => {
+                var seed_copy = seed
+                kind = PrivateKeyKind.Ed25519
+                for i in 0usize..32usize {
+                    raw.bytes[i] = seed_copy[i]
+                }
+                zeroize_32(inout seed_copy)
+            }
+            .P256(sec) => {
+                var sec_copy = sec
+                kind = PrivateKeyKind.P256
+                for i in 0usize..32usize {
+                    raw.bytes[i] = sec_copy[i]
+                }
+                zeroize_32(inout sec_copy)
+            }
+            .P384(sec) => {
+                var sec_copy = sec
+                kind = PrivateKeyKind.P384
+                raw.bytes = sec_copy
+                zeroize_48(inout sec_copy)
+            }
+            .Rsa(sk) => {
+                kind = PrivateKeyKind.Rsa
+                Vec.push(inout rkeys, move sk)
+            }
+        }
+        let out = Self.{
+            kind: kind,
+            raw: raw.bytes,
+            rsa_keys: move rkeys,
+        }
+        zeroize_48(inout raw.bytes)
+        move out
+    }
+
+    fn is_present(in s: Self) -> bool {
+        match s.kind {
+            .None => false,
+            _ => true,
+        }
+    }
+
+    fn default_scheme(in s: Self) -> SignatureScheme {
+        match s.kind {
+            .Ed25519 => SignatureScheme.Ed25519,
+            .P256 => SignatureScheme.EcdsaSecp256r1Sha256,
+            .P384 => SignatureScheme.EcdsaSecp384r1Sha384,
+            .Rsa => SignatureScheme.RsaPssRsaeSha256,
+            .None => SignatureScheme.Ed25519,
+        }
+    }
+
+    fn clone_stored(in s: Self) -> Self needs Alloc {
+        var rkeys = Vec.[rsa.RsaPrivateKey].new()
+        let n = Vec.len(s.rsa_keys)
+        for i in 0usize..n {
+            Vec.push(inout rkeys, rsa.RsaPrivateKey.clone_key(in s.rsa_keys[i]))
+        }
+        Self.{
+            kind: s.kind,
+            raw: s.raw,
+            rsa_keys: move rkeys,
+        }
+    }
+
+    fn zeroize(inout s: Self) {
+        zeroize_48(inout s.raw)
+        loop {
+            match Vec.pop(inout s.rsa_keys) {
+                .Some(sk) => {
+                    var rz = move sk
+                    rsa.RsaPrivateKey.zeroize(inout rz)
+                }
+                .None => { break }
+            }
+        }
+        s.kind = PrivateKeyKind.None
+    }
+}
+
+// Stored RFC 8446 Section 4.6.1 resumption session ticket and derived PSK.
+pub struct SessionTicket {
+    cipher_suite: CipherSuite,
+    lifetime_secs: u32,
+    age_add: u32,
+    created_unix_secs: i64,
+    ticket: Vec[u8],
+    psk: [u8; 48],
+    psk_len: usize,
+}
+
+impl SessionTicket {
+    fn empty() -> Self {
+        Self.{
+            cipher_suite: CipherSuite.Aes128GcmSha256,
+            lifetime_secs: 0u32,
+            age_add: 0u32,
+            created_unix_secs: 0i64,
+            ticket: Vec.[u8].new(),
+            psk: (Buf48.{ ..zeroed }).bytes,
+            psk_len: 0usize,
+        }
+    }
+
+    pub fn cipher_suite(in t: Self) -> CipherSuite {
+        t.cipher_suite
+    }
+
+    pub fn lifetime_secs(in t: Self) -> u32 {
+        t.lifetime_secs
+    }
+
+    pub fn age_add(in t: Self) -> u32 {
+        t.age_add
+    }
+
+    pub fn created_unix_secs(in t: Self) -> i64 {
+        t.created_unix_secs
+    }
+
+    pub fn ticket_bytes(in t: Self) -> view [u8] {
+        Vec.as_slice(t.ticket)
+    }
+
+    pub fn psk_bytes(in t: Self) -> view [u8] {
+        Slice.sub(Slice.as_view(t.psk), 0usize, t.psk_len)
+    }
+
+    pub fn is_expired(in t: Self, now_unix_secs: i64) -> bool {
+        if (t.lifetime_secs == 0u32) or (t.psk_len == 0usize) or Vec.is_empty(t.ticket) {
+            return true
+        }
+        if now_unix_secs < t.created_unix_secs {
+            return true
+        }
+        (now_unix_secs - t.created_unix_secs) > i64.from(t.lifetime_secs)
+    }
+
+    pub fn clone_ticket(in t: Self) -> Self needs Alloc {
+        var tk = Vec.[u8].with_capacity(Vec.len(t.ticket))
+        Vec.extend_from_slice(inout tk, Vec.as_slice(t.ticket))
+        Self.{
+            cipher_suite: t.cipher_suite,
+            lifetime_secs: t.lifetime_secs,
+            age_add: t.age_add,
+            created_unix_secs: t.created_unix_secs,
+            ticket: move tk,
+            psk: t.psk,
+            psk_len: t.psk_len,
+        }
+    }
+
+    pub fn zeroize(inout t: Self) {
+        if !Vec.is_empty(t.ticket) {
+            var tm = Vec.as_mut_slice(inout t.ticket)
+            ct.zeroize(inout tm)
+            Vec.clear(inout t.ticket)
+        }
+        var pm = Slice.as_mut(inout t.psk)
+        ct.zeroize(inout pm)
+        t.psk_len = 0usize
+        t.lifetime_secs = 0u32
+        t.age_add = 0u32
     }
 }
 
@@ -432,6 +635,11 @@ struct Buf128 {
 }
 
 @flat
+struct Buf520 {
+    bytes: [u8; 520],
+}
+
+@flat
 struct Buf4 {
     bytes: [u8; 4],
 }
@@ -492,10 +700,10 @@ fn suite_hkdf_expand_label_into(
     let full_label_len = 6usize + l_len
     let ctx_len = Slice.len(context)
     let info_len = 4usize + full_label_len + ctx_len
-    if (out_len > 65535usize) or (full_label_len > 255usize) or (ctx_len > 255usize) or (info_len > 128usize) {
+    if (out_len > 65535usize) or (full_label_len > 255usize) or (ctx_len > 255usize) {
         fail TlsError.HandshakeFailure
     }
-    var info = Buf128.{ ..zeroed }
+    var info = Buf520.{ ..zeroed }
     info.bytes[0usize] = u8.trunc((out_len >> 8usize) & 0xFFusize)
     info.bytes[1usize] = u8.trunc(out_len & 0xFFusize)
     info.bytes[2usize] = u8.trunc(full_label_len)
@@ -515,13 +723,19 @@ fn suite_hkdf_expand_label_into(
     let sec_view = Slice.sub(Slice.as_view(secret.bytes), 0usize, secret.len)
     if CipherSuite.is_sha384(suite) {
         hkdf.expand_384_into(sec_view, info_view, inout out) catch |_| {
+            var im = Slice.as_mut(inout info.bytes)
+            ct.zeroize(inout im)
             fail TlsError.HandshakeFailure
         }
     } else {
         hkdf.expand_256_into(sec_view, info_view, inout out) catch |_| {
+            var im = Slice.as_mut(inout info.bytes)
+            ct.zeroize(inout im)
             fail TlsError.HandshakeFailure
         }
     }
+    var im = Slice.as_mut(inout info.bytes)
+    ct.zeroize(inout im)
 }
 
 fn suite_hash(suite: CipherSuite, data: view [u8]) -> SecretBuf {
@@ -539,6 +753,51 @@ fn suite_early_secret(suite: CipherSuite) -> SecretBuf {
     } else {
         SecretBuf.from_32(early_secret_no_psk())
     }
+}
+
+fn suite_early_secret_with_psk(suite: CipherSuite, psk: view [u8]) -> SecretBuf {
+    if CipherSuite.is_sha384(suite) {
+        let zeros = Buf48.{ ..zeroed }
+        SecretBuf.from_48(hkdf.extract_384(Slice.as_view(zeros.bytes), psk))
+    } else {
+        let zeros = Buf32.{ ..zeroed }
+        SecretBuf.from_32(hkdf.extract(Slice.as_view(zeros.bytes), psk))
+    }
+}
+
+fn derive_resumption_psk(
+    suite: CipherSuite,
+    in res_master: SecretBuf,
+    ticket_nonce: view [u8],
+) -> SecretBuf fails TlsError {
+    let hlen = CipherSuite.hash_len(suite)
+    var out = SecretBuf.zero(hlen)
+    {
+        var om = Slice.sub(Slice.as_mut(inout out.bytes), 0usize, hlen)
+        suite_hkdf_expand_label_into(suite, in res_master, "resumption", ticket_nonce, inout om)?
+    }
+    out
+}
+
+fn compute_psk_binder(
+    suite: CipherSuite,
+    in psk: SecretBuf,
+    in truncated_hash: SecretBuf,
+) -> SecretBuf fails TlsError {
+    let psk_view = Slice.sub(Slice.as_view(psk.bytes), 0usize, psk.len)
+    var early_s = suite_early_secret_with_psk(suite, psk_view)
+    let empty_hash = suite_hash(suite, "")
+    var binder_key = suite_derive_secret(suite, in early_s, "res binder", in empty_hash) catch |e| {
+        SecretBuf.zeroize(inout early_s)
+        fail e
+    }
+    SecretBuf.zeroize(inout early_s)
+    let binder = suite_finished_verify_data(suite, in binder_key, in truncated_hash) catch |e| {
+        SecretBuf.zeroize(inout binder_key)
+        fail e
+    }
+    SecretBuf.zeroize(inout binder_key)
+    binder
 }
 
 fn suite_derive_secret(suite: CipherSuite, in secret: SecretBuf, label: Str, in transcript_hash: SecretBuf) -> SecretBuf fails TlsError {
@@ -1439,15 +1698,535 @@ fn read_handshake_msg[R: stream.Read](
     }
 }
 
-fn build_cert_verify_input(transcript_hash: SecretBuf) -> Vec[u8] needs Alloc {
-    var out = Vec.[u8].with_capacity(64usize + Slice.len(SERVER_CERT_VERIFY_CONTEXT) + 1usize + transcript_hash.len)
+fn push_u32_be(inout buf: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout buf, u8.trunc((v >> 24u32) & 0xFFu32))
+    Vec.push(inout buf, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout buf, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout buf, u8.trunc(v & 0xFFu32))
+}
+
+fn push_u64_be(inout buf: Vec[u8], v: u64) needs Alloc {
+    Vec.push(inout buf, u8.trunc((v >> 56u64) & 0xFFu64))
+    Vec.push(inout buf, u8.trunc((v >> 48u64) & 0xFFu64))
+    Vec.push(inout buf, u8.trunc((v >> 40u64) & 0xFFu64))
+    Vec.push(inout buf, u8.trunc((v >> 32u64) & 0xFFu64))
+    Vec.push(inout buf, u8.trunc((v >> 24u64) & 0xFFu64))
+    Vec.push(inout buf, u8.trunc((v >> 16u64) & 0xFFu64))
+    Vec.push(inout buf, u8.trunc((v >> 8u64) & 0xFFu64))
+    Vec.push(inout buf, u8.trunc(v & 0xFFu64))
+}
+
+fn build_cert_verify_input_ctx(context: Str, transcript_hash: SecretBuf) -> Vec[u8] needs Alloc {
+    var out = Vec.[u8].with_capacity(64usize + Slice.len(context) + 1usize + transcript_hash.len)
     for _ in 0usize..64usize {
         Vec.push(inout out, 0x20u8)
     }
-    Vec.extend_from_slice(inout out, SERVER_CERT_VERIFY_CONTEXT)
+    Vec.extend_from_slice(inout out, context)
     Vec.push(inout out, 0x00u8)
     Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(transcript_hash.bytes), 0usize, transcript_hash.len))
     move out
+}
+
+fn build_cert_verify_input(transcript_hash: SecretBuf) -> Vec[u8] needs Alloc {
+    build_cert_verify_input_ctx(SERVER_CERT_VERIFY_CONTEXT, transcript_hash)
+}
+
+fn rsa_pss_scheme_fits(
+    in info: x509.RsaKeyInfo,
+    hash: rsa.RsaHash,
+    is_pss_oid: bool,
+) -> bool {
+    if info.pss_only != is_pss_oid {
+        return false
+    }
+    let h_len = rsa.RsaHash.digest_len(hash)
+    if info.bits < rsa.MIN_RSA_BITS {
+        return false
+    }
+    let em_len = ((info.bits - 1usize) + 7usize) / 8usize
+    if em_len < ((2usize * h_len) + 2usize) {
+        return false
+    }
+    if info.pss_only {
+        match info.pss_hash {
+            .Some(req_h) => {
+                if !rsa.RsaHash.eq(in req_h, in hash) {
+                    return false
+                }
+            }
+            .None => {},
+        }
+        match info.pss_min_salt_len {
+            .Some(min_salt) => {
+                if h_len < min_salt {
+                    return false
+                }
+            }
+            .None => {},
+        }
+    }
+    true
+}
+
+fn select_signing_scheme(
+    in key: StoredPrivateKey,
+    cert_chain_der: view [Vec[u8]],
+    peer_sig_algs: view [u16],
+) -> Option[SignatureScheme] needs Alloc {
+    match key.kind {
+        .Ed25519 => {
+            if has_seen_u16(peer_sig_algs, SIG_ED25519) {
+                return Option.[SignatureScheme].Some(SignatureScheme.Ed25519)
+            }
+            Option.[SignatureScheme].None
+        }
+        .P256 => {
+            if has_seen_u16(peer_sig_algs, SIG_ECDSA_SECP256R1_SHA256) {
+                return Option.[SignatureScheme].Some(SignatureScheme.EcdsaSecp256r1Sha256)
+            }
+            Option.[SignatureScheme].None
+        }
+        .P384 => {
+            if has_seen_u16(peer_sig_algs, SIG_ECDSA_SECP384R1_SHA384) {
+                return Option.[SignatureScheme].Some(SignatureScheme.EcdsaSecp384r1Sha384)
+            }
+            Option.[SignatureScheme].None
+        }
+        .Rsa => {
+            if Vec.is_empty(key.rsa_keys) or (Slice.len(cert_chain_der) == 0usize) {
+                return Option.[SignatureScheme].None
+            }
+            let leaf = x509.parse_der(Vec.as_slice(cert_chain_der[0usize])) catch |_| {
+                return Option.[SignatureScheme].None
+            }
+            let info = match leaf.public_key {
+                .Rsa(rk) => rk,
+                _ => { return Option.[SignatureScheme].None }
+            }
+            let n = Slice.len(peer_sig_algs)
+            for i in 0usize..n {
+                let id = peer_sig_algs[i]
+                if (id == SIG_RSA_PSS_RSAE_SHA256) and rsa_pss_scheme_fits(in info, rsa.RsaHash.Sha256, false) {
+                    return Option.[SignatureScheme].Some(SignatureScheme.RsaPssRsaeSha256)
+                }
+                if (id == SIG_RSA_PSS_RSAE_SHA384) and rsa_pss_scheme_fits(in info, rsa.RsaHash.Sha384, false) {
+                    return Option.[SignatureScheme].Some(SignatureScheme.RsaPssRsaeSha384)
+                }
+                if (id == SIG_RSA_PSS_RSAE_SHA512) and rsa_pss_scheme_fits(in info, rsa.RsaHash.Sha512, false) {
+                    return Option.[SignatureScheme].Some(SignatureScheme.RsaPssRsaeSha512)
+                }
+                if (id == SIG_RSA_PSS_PSS_SHA256) and rsa_pss_scheme_fits(in info, rsa.RsaHash.Sha256, true) {
+                    return Option.[SignatureScheme].Some(SignatureScheme.RsaPssPssSha256)
+                }
+                if (id == SIG_RSA_PSS_PSS_SHA384) and rsa_pss_scheme_fits(in info, rsa.RsaHash.Sha384, true) {
+                    return Option.[SignatureScheme].Some(SignatureScheme.RsaPssPssSha384)
+                }
+                if (id == SIG_RSA_PSS_PSS_SHA512) and rsa_pss_scheme_fits(in info, rsa.RsaHash.Sha512, true) {
+                    return Option.[SignatureScheme].Some(SignatureScheme.RsaPssPssSha512)
+                }
+            }
+            Option.[SignatureScheme].None
+        }
+        .None => Option.[SignatureScheme].None,
+    }
+}
+
+fn sign_cert_verify_body(
+    in key: StoredPrivateKey,
+    scheme: SignatureScheme,
+    cv_input: view [u8],
+    inout rng: csprng.Csprng,
+) -> Vec[u8] needs Alloc fails TlsError {
+    var cv_body = Vec.[u8].with_capacity(260usize)
+    match key.kind {
+        .Ed25519 => {
+            var seed = Buf32.{ ..zeroed }
+            for i in 0usize..32usize {
+                seed.bytes[i] = key.raw[i]
+            }
+            let sig = ed25519.sign(seed.bytes, cv_input)
+            zeroize_32(inout seed.bytes)
+            push_u16_be(inout cv_body, SIG_ED25519)
+            push_u16_be(inout cv_body, 64u16)
+            Vec.extend_from_slice(inout cv_body, Slice.as_view(sig))
+        }
+        .P256 => {
+            var sec = Buf32.{ ..zeroed }
+            for i in 0usize..32usize {
+                sec.bytes[i] = key.raw[i]
+            }
+            let sig_der = p256.sign_der(sec.bytes, cv_input) catch |_| {
+                zeroize_32(inout sec.bytes)
+                fail TlsError.HandshakeFailure
+            }
+            zeroize_32(inout sec.bytes)
+            push_u16_be(inout cv_body, SIG_ECDSA_SECP256R1_SHA256)
+            push_u16_be(inout cv_body, u16.trunc(Vec.len(sig_der)))
+            Vec.extend_from_slice(inout cv_body, Vec.as_slice(sig_der))
+        }
+        .P384 => {
+            let sig_der = p384.sign_der(Slice.as_view(key.raw), cv_input) catch |_| {
+                fail TlsError.HandshakeFailure
+            }
+            push_u16_be(inout cv_body, SIG_ECDSA_SECP384R1_SHA384)
+            push_u16_be(inout cv_body, u16.trunc(Vec.len(sig_der)))
+            Vec.extend_from_slice(inout cv_body, Vec.as_slice(sig_der))
+        }
+        .Rsa => {
+            if Vec.is_empty(key.rsa_keys) {
+                fail TlsError.HandshakeFailure
+            }
+            let (hash_alg, salt_len) = match scheme {
+                .RsaPssRsaeSha256 => (rsa.RsaHash.Sha256, 32usize),
+                .RsaPssRsaeSha384 => (rsa.RsaHash.Sha384, 48usize),
+                .RsaPssRsaeSha512 => (rsa.RsaHash.Sha512, 64usize),
+                .RsaPssPssSha256 => (rsa.RsaHash.Sha256, 32usize),
+                .RsaPssPssSha384 => (rsa.RsaHash.Sha384, 48usize),
+                .RsaPssPssSha512 => (rsa.RsaHash.Sha512, 64usize),
+                _ => fail TlsError.UnsupportedSignatureScheme,
+            }
+            let sig = rsa.sign_pss(in key.rsa_keys[0usize], hash_alg, salt_len, cv_input, inout rng) catch |_| {
+                fail TlsError.HandshakeFailure
+            }
+            if Vec.len(sig) > 65535usize {
+                fail TlsError.HandshakeFailure
+            }
+            push_u16_be(inout cv_body, SignatureScheme.wire_id(scheme))
+            push_u16_be(inout cv_body, u16.trunc(Vec.len(sig)))
+            Vec.extend_from_slice(inout cv_body, Vec.as_slice(sig))
+        }
+        .None => fail TlsError.HandshakeFailure,
+    }
+    move cv_body
+}
+
+fn verify_cert_verify_sig(
+    in cert: x509.Certificate,
+    scheme_id: u16,
+    signed_view: view [u8],
+    sig_bytes: view [u8],
+) -> bool needs Alloc {
+    let leaf_pub = x509.Certificate.public_key(in cert)
+    let sig_len = Slice.len(sig_bytes)
+    match leaf_pub {
+        .Ed25519(pk) => {
+            if (scheme_id != SIG_ED25519) or (sig_len != 64usize) {
+                false
+            } else {
+                var sig64 = Buf64.{ ..zeroed }
+                for i in 0usize..64usize {
+                    sig64.bytes[i] = sig_bytes[i]
+                }
+                ed25519.verify(pk, signed_view, sig64.bytes)
+            }
+        }
+        .P256(pk) => {
+            if scheme_id != SIG_ECDSA_SECP256R1_SHA256 {
+                false
+            } else {
+                p256.verify_der(Slice.as_view(pk), signed_view, sig_bytes)
+            }
+        }
+        .P384(pk) => {
+            if scheme_id != SIG_ECDSA_SECP384R1_SHA384 {
+                false
+            } else {
+                p384.verify_der(Slice.as_view(pk), signed_view, sig_bytes)
+            }
+        }
+        .Rsa(_) => {
+            if scheme_id == SIG_RSA_PSS_RSAE_SHA256 {
+                x509.Certificate.verify_rsa_pss_scheme(in cert, rsa.RsaHash.Sha256, 32usize, false, signed_view, sig_bytes)
+            } else if scheme_id == SIG_RSA_PSS_RSAE_SHA384 {
+                x509.Certificate.verify_rsa_pss_scheme(in cert, rsa.RsaHash.Sha384, 48usize, false, signed_view, sig_bytes)
+            } else if scheme_id == SIG_RSA_PSS_RSAE_SHA512 {
+                x509.Certificate.verify_rsa_pss_scheme(in cert, rsa.RsaHash.Sha512, 64usize, false, signed_view, sig_bytes)
+            } else if scheme_id == SIG_RSA_PSS_PSS_SHA256 {
+                x509.Certificate.verify_rsa_pss_scheme(in cert, rsa.RsaHash.Sha256, 32usize, true, signed_view, sig_bytes)
+            } else if scheme_id == SIG_RSA_PSS_PSS_SHA384 {
+                x509.Certificate.verify_rsa_pss_scheme(in cert, rsa.RsaHash.Sha384, 48usize, true, signed_view, sig_bytes)
+            } else if scheme_id == SIG_RSA_PSS_PSS_SHA512 {
+                x509.Certificate.verify_rsa_pss_scheme(in cert, rsa.RsaHash.Sha512, 64usize, true, signed_view, sig_bytes)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn encode_cert_list_msg(ctx: view [u8], in chain_der: Vec[Vec[u8]]) -> Vec[u8] needs Alloc {
+    var cert_entries = Vec.[u8].new()
+    let chain_n = Vec.len(chain_der)
+    for i in 0usize..chain_n {
+        let cbytes = Vec.as_slice(chain_der[i])
+        push_u24_be(inout cert_entries, Slice.len(cbytes))
+        Vec.extend_from_slice(inout cert_entries, cbytes)
+        push_u16_be(inout cert_entries, 0u16)
+    }
+    var cert_body = Vec.[u8].with_capacity(4usize + Slice.len(ctx) + Vec.len(cert_entries))
+    Vec.push(inout cert_body, u8.trunc(Slice.len(ctx)))
+    Vec.extend_from_slice(inout cert_body, ctx)
+    push_u24_be(inout cert_body, Vec.len(cert_entries))
+    Vec.extend_from_slice(inout cert_body, Vec.as_slice(cert_entries))
+    wrap_handshake_msg(HS_CERTIFICATE, Vec.as_slice(cert_body))
+}
+
+fn parse_cert_list_body(cert_body: view [u8], expected_ctx: view [u8]) -> Vec[x509.Certificate] needs Alloc fails TlsError {
+    let cblen = Slice.len(cert_body)
+    let want_ctx_len = Slice.len(expected_ctx)
+    if cblen < (4usize + want_ctx_len) {
+        fail TlsError.InvalidRecord
+    }
+    let ctx_len = usize.from(cert_body[0usize])
+    if (ctx_len != want_ctx_len) or ((1usize + ctx_len + 3usize) > cblen) {
+        fail TlsError.InvalidRecord
+    }
+    if Slice.sub(cert_body, 1usize, 1usize + ctx_len) != expected_ctx {
+        fail TlsError.InvalidRecord
+    }
+    let list_len = read_u24_be(cert_body, 1usize + ctx_len)
+    if (4usize + ctx_len + list_len) != cblen {
+        fail TlsError.InvalidRecord
+    }
+    var cpos = 4usize + ctx_len
+    var parsed_chain = Vec.[x509.Certificate].new()
+    loop {
+        if cpos >= cblen {
+            break
+        }
+        if (cpos + 3usize) > cblen {
+            fail TlsError.InvalidRecord
+        }
+        let clen = read_u24_be(cert_body, cpos)
+        cpos = cpos + 3usize
+        if (cpos + clen + 2usize) > cblen {
+            fail TlsError.InvalidRecord
+        }
+        let cder = Slice.sub(cert_body, cpos, cpos + clen)
+        cpos = cpos + clen
+        let cext_len = usize.from(bin.read_u16_be(cert_body, cpos))
+        cpos = cpos + 2usize
+        if (cpos + cext_len) > cblen {
+            fail TlsError.InvalidRecord
+        }
+        if cext_len != 0usize {
+            fail TlsError.UnexpectedMessage
+        }
+        if Vec.len(parsed_chain) >= x509.MAX_CHAIN_DEPTH {
+            fail TlsError.BadCertificate(x509.X509Error.ChainTooDeep)
+        }
+        let parsed_c = x509.parse_der(cder) catch |e| {
+            fail TlsError.BadCertificate(e)
+        }
+        Vec.push(inout parsed_chain, move parsed_c)
+    }
+    move parsed_chain
+}
+
+fn clone_vec_vec_u8(in src: Vec[Vec[u8]]) -> Vec[Vec[u8]] needs Alloc {
+    let n = Vec.len(src)
+    var out = Vec.[Vec[u8]].with_capacity(n)
+    for i in 0usize..n {
+        var item = Vec.[u8].with_capacity(Vec.len(src[i]))
+        Vec.extend_from_slice(inout item, Vec.as_slice(src[i]))
+        Vec.push(inout out, move item)
+    }
+    move out
+}
+
+// Encodes an AEAD-encrypted self-contained session ticket for server resumption.
+fn encode_self_contained_ticket(
+    suite: CipherSuite,
+    ticket_key: [u8; 32],
+    created_unix_secs: i64,
+    lifetime_secs: u32,
+    age_add: u32,
+    peer_authenticated: bool,
+    in psk: SecretBuf,
+    inout rng: csprng.Csprng,
+) -> Vec[u8] needs Alloc fails TlsError {
+    var nonce = Buf12.{ ..zeroed }
+    {
+        var nm = Slice.as_mut(inout nonce.bytes)
+        csprng.Csprng.fill_bytes(inout rng, inout nm)
+    }
+    var pt = Vec.[u8].with_capacity(72usize)
+    Vec.extend_from_slice(inout pt, "STKT")
+    push_u16_be(inout pt, CipherSuite.wire_id(suite))
+    bin.push_i64_be(inout pt, created_unix_secs)
+    push_u32_be(inout pt, lifetime_secs)
+    push_u32_be(inout pt, age_add)
+    Vec.push(inout pt, if peer_authenticated { 1u8 } else { 0u8 })
+    Vec.push(inout pt, u8.trunc(psk.len))
+    Vec.extend_from_slice(inout pt, Slice.as_view(psk.bytes))
+
+    let (ct_vec, tag) = aes_gcm.seal_256(ticket_key, nonce.bytes, TICKET_AAD, Vec.as_slice(pt)) catch |_| {
+        var pm = Vec.as_mut_slice(inout pt)
+        ct.zeroize(inout pm)
+        fail TlsError.HandshakeFailure
+    }
+    {
+        var pm = Vec.as_mut_slice(inout pt)
+        ct.zeroize(inout pm)
+    }
+    var wire = Vec.[u8].with_capacity(12usize + Vec.len(ct_vec) + 16usize)
+    Vec.extend_from_slice(inout wire, Slice.as_view(nonce.bytes))
+    Vec.extend_from_slice(inout wire, Vec.as_slice(ct_vec))
+    Vec.extend_from_slice(inout wire, Slice.as_view(tag))
+    move wire
+}
+
+// Decrypts and validates a self-contained session ticket. Writes the PSK into out_psk on success.
+fn decode_self_contained_ticket(
+    ticket_key: [u8; 32],
+    wire_ticket: view [u8],
+    inout out_psk: SecretBuf,
+) -> Option[(CipherSuite, i64, u32, u32, bool)] needs Alloc {
+    SecretBuf.zeroize(inout out_psk)
+    let wlen = Slice.len(wire_ticket)
+    if wlen != (12usize + 72usize + 16usize) {
+        return Option.[(CipherSuite, i64, u32, u32, bool)].None
+    }
+    var nonce = Buf12.{ ..zeroed }
+    for i in 0usize..12usize {
+        nonce.bytes[i] = wire_ticket[i]
+    }
+    var tag = Buf16.{ ..zeroed }
+    for i in 0usize..16usize {
+        tag.bytes[i] = wire_ticket[12usize + 72usize + i]
+    }
+    var open_ok = true
+    var pt = aes_gcm.open_256(
+        ticket_key,
+        nonce.bytes,
+        TICKET_AAD,
+        Slice.sub(wire_ticket, 12usize, 12usize + 72usize),
+        tag.bytes,
+    ) catch |_| {
+        open_ok = false
+        Vec.[u8].new()
+    }
+    if (!open_ok) or (Vec.len(pt) != 72usize) {
+        if !Vec.is_empty(pt) {
+            var pm = Vec.as_mut_slice(inout pt)
+            ct.zeroize(inout pm)
+        }
+        return Option.[(CipherSuite, i64, u32, u32, bool)].None
+    }
+    let pt_v = Vec.as_slice(pt)
+    if Slice.sub(pt_v, 0usize, 4usize) != "STKT" {
+        var pm = Vec.as_mut_slice(inout pt)
+        ct.zeroize(inout pm)
+        return Option.[(CipherSuite, i64, u32, u32, bool)].None
+    }
+    let suite_id = bin.read_u16_be(pt_v, 4usize)
+    let suite = match CipherSuite.from_wire_id(suite_id) {
+        .Some(s) => s,
+        .None => {
+            var pm = Vec.as_mut_slice(inout pt)
+            ct.zeroize(inout pm)
+            return Option.[(CipherSuite, i64, u32, u32, bool)].None
+        }
+    }
+    let created_secs = bin.read_i64_be(pt_v, 6usize)
+    let lifetime_secs = bin.read_u32_be(pt_v, 14usize)
+    let age_add = bin.read_u32_be(pt_v, 18usize)
+    let auth_byte = pt_v[22usize]
+    if ((auth_byte != 0u8) and (auth_byte != 1u8)) or (lifetime_secs == 0u32) or (lifetime_secs > MAX_TICKET_LIFETIME_SECS) {
+        var pm = Vec.as_mut_slice(inout pt)
+        ct.zeroize(inout pm)
+        return Option.[(CipherSuite, i64, u32, u32, bool)].None
+    }
+    let peer_auth = auth_byte == 1u8
+    let psk_len = usize.from(pt_v[23usize])
+    if psk_len != CipherSuite.hash_len(suite) {
+        var pm = Vec.as_mut_slice(inout pt)
+        ct.zeroize(inout pm)
+        return Option.[(CipherSuite, i64, u32, u32, bool)].None
+    }
+    out_psk.len = psk_len
+    for i in 0usize..psk_len {
+        out_psk.bytes[i] = pt_v[24usize + i]
+    }
+    {
+        var pm = Vec.as_mut_slice(inout pt)
+        ct.zeroize(inout pm)
+    }
+    Option.[(CipherSuite, i64, u32, u32, bool)].Some((suite, created_secs, lifetime_secs, age_add, peer_auth))
+}
+
+// Parses an RFC 8446 Section 4.6.1 NewSessionTicket body and derives its resumption PSK.
+fn parse_new_session_ticket_body(
+    body: view [u8],
+    suite: CipherSuite,
+    in res_master: SecretBuf,
+    created_unix_secs: i64,
+) -> Option[SessionTicket] needs Alloc fails TlsError {
+    let blen = Slice.len(body)
+    if blen < 14usize {
+        fail TlsError.InvalidRecord
+    }
+    let raw_lifetime = bin.read_u32_be(body, 0usize)
+    let age_add = bin.read_u32_be(body, 4usize)
+    let nonce_len = usize.from(body[8usize])
+    var pos = 9usize
+    if (pos + nonce_len + 2usize) > blen {
+        fail TlsError.InvalidRecord
+    }
+    let nonce = Slice.sub(body, pos, pos + nonce_len)
+    pos = pos + nonce_len
+    let ticket_len = usize.from(bin.read_u16_be(body, pos))
+    pos = pos + 2usize
+    if (ticket_len == 0usize) or ((pos + ticket_len + 2usize) > blen) {
+        fail TlsError.InvalidRecord
+    }
+    let ticket_slice = Slice.sub(body, pos, pos + ticket_len)
+    pos = pos + ticket_len
+    let exts_len = usize.from(bin.read_u16_be(body, pos))
+    pos = pos + 2usize
+    if (pos + exts_len) != blen {
+        fail TlsError.InvalidRecord
+    }
+    // Validate NewSessionTicket extension framing. Reject duplicates and ignore unknown extensions.
+    var seen_nst_exts = Vec.[u16].new()
+    var epos = pos
+    loop {
+        if epos >= blen {
+            break
+        }
+        if (epos + 4usize) > blen {
+            fail TlsError.InvalidRecord
+        }
+        let etype = bin.read_u16_be(body, epos)
+        let elen = usize.from(bin.read_u16_be(body, epos + 2usize))
+        epos = epos + 4usize
+        if (epos + elen) > blen {
+            fail TlsError.InvalidRecord
+        }
+        if has_seen_u16(Vec.as_slice(seen_nst_exts), etype) {
+            fail TlsError.InvalidRecord
+        }
+        Vec.push(inout seen_nst_exts, etype)
+        epos = epos + elen
+    }
+    if (raw_lifetime == 0u32) or (res_master.len != CipherSuite.hash_len(suite)) {
+        return Option.[SessionTicket].None
+    }
+    let eff_lifetime = if raw_lifetime > MAX_TICKET_LIFETIME_SECS { MAX_TICKET_LIFETIME_SECS } else { raw_lifetime }
+    var psk = derive_resumption_psk(suite, in res_master, nonce)?
+    var ticket_vec = Vec.[u8].with_capacity(ticket_len)
+    Vec.extend_from_slice(inout ticket_vec, ticket_slice)
+    let out = SessionTicket.{
+        cipher_suite: suite,
+        lifetime_secs: eff_lifetime,
+        age_add: age_add,
+        created_unix_secs: created_unix_secs,
+        ticket: move ticket_vec,
+        psk: psk.bytes,
+        psk_len: psk.len,
+    }
+    SecretBuf.zeroize(inout psk)
+    Option.[SessionTicket].Some(move out)
 }
 
 fn clone_string_vec(in src: Vec[String]) -> Vec[String] needs Alloc {
@@ -1543,6 +2322,10 @@ pub struct ClientConfig {
     preferred_group: NamedGroup,
     preferred_cipher: CipherSuite,
     alpn_protocols: Vec[String],
+    has_resumption_ticket: bool,
+    resumption_ticket: SessionTicket,
+    client_cert_chain_der: Vec[Vec[u8]],
+    client_key: StoredPrivateKey,
 }
 
 impl ClientConfig {
@@ -1561,6 +2344,10 @@ impl ClientConfig {
             preferred_group: NamedGroup.X25519,
             preferred_cipher: CipherSuite.ChaCha20Poly1305Sha256,
             alpn_protocols: Vec.[String].new(),
+            has_resumption_ticket: false,
+            resumption_ticket: SessionTicket.empty(),
+            client_cert_chain_der: Vec.[Vec[u8]].new(),
+            client_key: StoredPrivateKey.empty(),
         }
     }
 
@@ -1574,6 +2361,27 @@ impl ClientConfig {
 
     pub fn set_preferred_cipher(inout cfg: Self, cipher: CipherSuite) {
         cfg.preferred_cipher = cipher
+    }
+
+    // Configures a stored session ticket for RFC 8446 psk_dhe_ke session resumption.
+    pub fn set_resumption_ticket(inout cfg: Self, move ticket: SessionTicket) {
+        SessionTicket.zeroize(inout cfg.resumption_ticket)
+        cfg.resumption_ticket = move ticket
+        cfg.has_resumption_ticket = true
+    }
+
+    // Configures a client certificate chain and private key for mTLS client authentication.
+    pub fn set_client_identity(inout cfg: Self, move cert_chain_der: Vec[Vec[u8]], move key: ServerPrivateKey) needs Alloc {
+        StoredPrivateKey.zeroize(inout cfg.client_key)
+        cfg.client_cert_chain_der = move cert_chain_der
+        cfg.client_key = StoredPrivateKey.from_server_key(move key)
+    }
+
+    // Zeroizes any stored client private key and resumption PSK material.
+    pub fn zeroize_key(inout cfg: Self) {
+        StoredPrivateKey.zeroize(inout cfg.client_key)
+        SessionTicket.zeroize(inout cfg.resumption_ticket)
+        cfg.has_resumption_ticket = false
     }
 
     // Appends one RFC 7301 ALPN protocol name to the client offer list.
@@ -1597,20 +2405,32 @@ impl ClientConfig {
 
 pub struct ServerConfig {
     cert_chain_der: Vec[Vec[u8]],
-    private_key: ServerPrivateKey,
+    private_key: StoredPrivateKey,
     preferred_cipher: CipherSuite,
     alpn_protocols: Vec[String],
+    has_ticket_key: bool,
+    ticket_key: [u8; 32],
+    ticket_now_unix_secs: i64,
+    client_roots: Vec[x509.Certificate],
+    require_client_cert: bool,
+    client_auth_now_unix_secs: i64,
 }
 
 impl ServerConfig {
-    pub fn new(move leaf_cert_der: Vec[u8], private_key: ServerPrivateKey) -> Self needs Alloc {
+    pub fn new(move leaf_cert_der: Vec[u8], move private_key: ServerPrivateKey) -> Self needs Alloc {
         var chain = Vec.[Vec[u8]].new()
         Vec.push(inout chain, move leaf_cert_der)
         Self.{
             cert_chain_der: move chain,
-            private_key: private_key,
+            private_key: StoredPrivateKey.from_server_key(move private_key),
             preferred_cipher: CipherSuite.ChaCha20Poly1305Sha256,
             alpn_protocols: Vec.[String].new(),
+            has_ticket_key: false,
+            ticket_key: (Buf32.{ ..zeroed }).bytes,
+            ticket_now_unix_secs: 0i64,
+            client_roots: Vec.[x509.Certificate].new(),
+            require_client_cert: false,
+            client_auth_now_unix_secs: 0i64,
         }
     }
 
@@ -1620,6 +2440,24 @@ impl ServerConfig {
 
     pub fn set_preferred_cipher(inout cfg: Self, cipher: CipherSuite) {
         cfg.preferred_cipher = cipher
+    }
+
+    // Enables RFC 8446 psk_dhe_ke session resumption with an AEAD ticket encryption key.
+    pub fn enable_session_tickets(inout cfg: Self, ticket_key: [u8; 32], now_unix_secs: i64) {
+        cfg.has_ticket_key = true
+        cfg.ticket_key = ticket_key
+        cfg.ticket_now_unix_secs = now_unix_secs
+    }
+
+    // Adds a trusted root CA certificate for mTLS client certificate verification.
+    pub fn add_client_root(inout cfg: Self, move cert: x509.Certificate) needs Alloc {
+        Vec.push(inout cfg.client_roots, move cert)
+    }
+
+    // Enables or disables mandatory mTLS client certificate authentication at now_unix_secs.
+    pub fn set_require_client_cert(inout cfg: Self, require: bool, now_unix_secs: i64) {
+        cfg.require_client_cert = require
+        cfg.client_auth_now_unix_secs = now_unix_secs
     }
 
     // Appends one RFC 7301 ALPN protocol name to the server preference list.
@@ -1641,7 +2479,9 @@ impl ServerConfig {
     }
 
     pub fn zeroize_key(inout cfg: Self) {
-        ServerPrivateKey.zeroize(inout cfg.private_key)
+        StoredPrivateKey.zeroize(inout cfg.private_key)
+        zeroize_32(inout cfg.ticket_key)
+        cfg.has_ticket_key = false
     }
 }
 
@@ -1654,6 +2494,11 @@ pub struct TlsSession {
     peer_sni: String,
     has_negotiated_alpn: bool,
     negotiated_alpn: String,
+    resumed: bool,
+    peer_authenticated: bool,
+    created_unix_secs: i64,
+    resumption_master_secret: SecretBuf,
+    received_tickets: Vec[SessionTicket],
     read_cipher: RecordCipher,
     write_cipher: RecordCipher,
     app_read_buf: Vec[u8],
@@ -1682,6 +2527,11 @@ impl TlsSession {
             peer_sni: String.new(),
             has_negotiated_alpn: false,
             negotiated_alpn: String.new(),
+            resumed: false,
+            peer_authenticated: false,
+            created_unix_secs: 0i64,
+            resumption_master_secret: SecretBuf.zero(0usize),
+            received_tickets: Vec.[SessionTicket].new(),
             read_cipher: RecordCipher.inactive(),
             write_cipher: RecordCipher.inactive(),
             app_read_buf: Vec.[u8].new(),
@@ -1715,6 +2565,25 @@ impl TlsSession {
         Option.[Str].None
     }
 
+    pub fn is_resumed(in s: Self) -> bool {
+        s.resumed
+    }
+
+    pub fn is_peer_authenticated(in s: Self) -> bool {
+        s.peer_authenticated
+    }
+
+    pub fn session_ticket_count(in s: Self) -> usize {
+        Vec.len(s.received_tickets)
+    }
+
+    // Moves all received RFC 8446 resumption tickets out of s.
+    pub fn take_session_tickets(inout s: Self) -> Vec[SessionTicket] {
+        var out = Vec.[SessionTicket].new()
+        core.swap(inout s.received_tickets, inout out)
+        move out
+    }
+
     pub fn key_updates_received(in s: Self) -> u32 {
         s.key_updates_received
     }
@@ -1731,10 +2600,20 @@ impl TlsSession {
         s.failed
     }
 
-    // Zeroizes all active traffic secrets, keys, IVs, and buffered plaintext, and closes the session.
+    // Zeroizes all active traffic secrets, keys, IVs, tickets, and buffered plaintext, and closes the session.
     pub fn zeroize(inout s: Self) {
         RecordCipher.zeroize(inout s.read_cipher)
         RecordCipher.zeroize(inout s.write_cipher)
+        SecretBuf.zeroize(inout s.resumption_master_secret)
+        loop {
+            match Vec.pop(inout s.received_tickets) {
+                .Some(t) => {
+                    var tz = move t
+                    SessionTicket.zeroize(inout tz)
+                }
+                .None => { break }
+            }
+        }
         if !Vec.is_empty(s.app_read_buf) {
             var bm = Vec.as_mut_slice(inout s.app_read_buf)
             ct.zeroize(inout bm)
@@ -1822,6 +2701,83 @@ impl TlsSession {
         write_all_tls(inout writer, Vec.as_slice(rec)) catch |e| {
             Self.abort_session(inout s)
             fail e
+        }
+    }
+
+    // Builds an encrypted RFC 8446 Section 4.6.1 NewSessionTicket record on a server session.
+    fn encode_new_session_ticket(
+        inout s: Self,
+        ticket_key: [u8; 32],
+        lifetime_secs: u32,
+        now_unix_secs: i64,
+        inout rng: csprng.Csprng,
+    ) -> Vec[u8] needs Alloc fails TlsError {
+        if s.failed or s.self_closed or (!s.is_server) {
+            fail TlsError.UnexpectedMessage
+        }
+        let eff_life = if lifetime_secs > MAX_TICKET_LIFETIME_SECS { MAX_TICKET_LIFETIME_SECS } else { lifetime_secs }
+        if (eff_life == 0u32) or (s.resumption_master_secret.len != CipherSuite.hash_len(s.cipher_suite)) {
+            fail TlsError.InvalidConfig
+        }
+        var nonce8: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        {
+            var nm = Slice.as_mut(inout nonce8)
+            csprng.Csprng.fill_bytes(inout rng, inout nm)
+        }
+        var age_buf = Buf4.{ ..zeroed }
+        {
+            var am = Slice.as_mut(inout age_buf.bytes)
+            csprng.Csprng.fill_bytes(inout rng, inout am)
+        }
+        let age_add = bin.read_u32_be(Slice.as_view(age_buf.bytes), 0usize)
+        var psk = derive_resumption_psk(s.cipher_suite, in s.resumption_master_secret, Slice.as_view(nonce8))?
+        let ticket_wire = encode_self_contained_ticket(
+            s.cipher_suite,
+            ticket_key,
+            now_unix_secs,
+            eff_life,
+            age_add,
+            s.peer_authenticated,
+            in psk,
+            inout rng,
+        ) catch |e| {
+            SecretBuf.zeroize(inout psk)
+            fail e
+        }
+        SecretBuf.zeroize(inout psk)
+        var body = Vec.[u8].with_capacity(20usize + Vec.len(ticket_wire))
+        push_u32_be(inout body, eff_life)
+        push_u32_be(inout body, age_add)
+        Vec.push(inout body, 8u8)
+        Vec.extend_from_slice(inout body, Slice.as_view(nonce8))
+        push_u16_be(inout body, u16.trunc(Vec.len(ticket_wire)))
+        Vec.extend_from_slice(inout body, Vec.as_slice(ticket_wire))
+        push_u16_be(inout body, 0u16)
+        let nst_msg = wrap_handshake_msg(HS_NEW_SESSION_TICKET, Vec.as_slice(body))
+        let rec = RecordCipher.encrypt_record(inout s.write_cipher, CT_HANDSHAKE, Vec.as_slice(nst_msg)) catch |e| {
+            Self.abort_session(inout s)
+            fail e
+        }
+        move rec
+    }
+
+    // Issues and writes an encrypted RFC 8446 Section 4.6.1 NewSessionTicket from a server session.
+    pub fn send_new_session_ticket[W: stream.Write](
+        inout s: Self,
+        inout writer: W,
+        ticket_key: [u8; 32],
+        lifetime_secs: u32,
+        now_unix_secs: i64,
+        inout rng: csprng.Csprng,
+    ) needs Alloc fails TlsError {
+        let rec = Self.encode_new_session_ticket(inout s, ticket_key, lifetime_secs, now_unix_secs, inout rng)?
+        write_all_tls(inout writer, Vec.as_slice(rec)) catch |e| {
+            Self.abort_session(inout s)
+            fail e
+        }
+        W.flush(inout writer) catch |e| {
+            Self.abort_session(inout s)
+            fail TlsError.Io(e)
         }
     }
 
@@ -1972,6 +2928,27 @@ impl TlsSession {
                         Self.abort_session(inout s)
                         fail TlsError.UnexpectedMessage
                     }
+                    let nst_body = Slice.sub(Vec.as_slice(s.post_hs_buf), msg_off + 4usize, msg_off + msg_total)
+                    let parsed_ticket = parse_new_session_ticket_body(
+                        nst_body,
+                        s.cipher_suite,
+                        in s.resumption_master_secret,
+                        s.created_unix_secs,
+                    ) catch |e| {
+                        Self.abort_session(inout s)
+                        fail e
+                    }
+                    match move parsed_ticket {
+                        .Some(tk) => {
+                            if Vec.len(s.received_tickets) < MAX_SESSION_TICKETS {
+                                Vec.push(inout s.received_tickets, move tk)
+                            } else {
+                                var drop_tk = move tk
+                                SessionTicket.zeroize(inout drop_tk)
+                            }
+                        }
+                        .None => {},
+                    }
                     continue
                 }
                 Self.abort_session(inout s)
@@ -2057,7 +3034,13 @@ pub struct ClientHandshake {
     client_random: [u8; 32],
     session_id: [u8; 32],
     hrr_rng_seed: [u8; 32],
+    client_sign_rng_seed: [u8; 32],
     alpn_protocols: Vec[String],
+    has_resumption_ticket: bool,
+    resumption_ticket: SessionTicket,
+    offered_psk: bool,
+    client_cert_chain_der: Vec[Vec[u8]],
+    client_key: StoredPrivateKey,
     transcript: Vec[u8],
     server_name: String,
     now_unix_secs: i64,
@@ -2081,7 +3064,18 @@ impl ClientHandshake {
             var hm = Slice.as_mut(inout hrr_seed.bytes)
             csprng.Csprng.fill_bytes(inout rng, inout hm)
         }
+        var sign_seed = Buf32.{ ..zeroed }
+        {
+            var sgm = Slice.as_mut(inout sign_seed.bytes)
+            csprng.Csprng.fill_bytes(inout rng, inout sgm)
+        }
         var eph = generate_ephemeral_secret(cfg.preferred_group, inout rng)
+        var has_ticket = false
+        var cloned_ticket = SessionTicket.empty()
+        if cfg.has_resumption_ticket and (!SessionTicket.is_expired(in cfg.resumption_ticket, cfg.now_unix_secs)) {
+            has_ticket = true
+            cloned_ticket = SessionTicket.clone_ticket(in cfg.resumption_ticket)
+        }
         let res = Self.{
             initial_group: cfg.preferred_group,
             group: cfg.preferred_group,
@@ -2090,7 +3084,13 @@ impl ClientHandshake {
             client_random: (Buf32.{ ..zeroed }).bytes,
             session_id: sid.bytes,
             hrr_rng_seed: hrr_seed.bytes,
+            client_sign_rng_seed: sign_seed.bytes,
             alpn_protocols: clone_string_vec(in cfg.alpn_protocols),
+            has_resumption_ticket: has_ticket,
+            resumption_ticket: move cloned_ticket,
+            offered_psk: false,
+            client_cert_chain_der: clone_vec_vec_u8(in cfg.client_cert_chain_der),
+            client_key: StoredPrivateKey.clone_stored(in cfg.client_key),
             transcript: Vec.[u8].with_capacity(512usize),
             server_name: String.from_str(String.as_str(cfg.server_name)),
             now_unix_secs: cfg.now_unix_secs,
@@ -2102,11 +3102,12 @@ impl ClientHandshake {
             failed: false,
         }
         zeroize_32(inout hrr_seed.bytes)
+        zeroize_32(inout sign_seed.bytes)
         zeroize_48(inout eph)
         move res
     }
 
-    pub fn zeroize(inout hs: Self) {
+    fn zeroize_ephemeral(inout hs: Self) {
         {
             var em = Slice.as_mut(inout hs.ephemeral_secret)
             ct.zeroize(inout em)
@@ -2115,6 +3116,17 @@ impl ClientHandshake {
             var hm = Slice.as_mut(inout hs.hrr_rng_seed)
             ct.zeroize(inout hm)
         }
+    }
+
+    pub fn zeroize(inout hs: Self) {
+        Self.zeroize_ephemeral(inout hs)
+        {
+            var sgm = Slice.as_mut(inout hs.client_sign_rng_seed)
+            ct.zeroize(inout sgm)
+        }
+        SessionTicket.zeroize(inout hs.resumption_ticket)
+        hs.has_resumption_ticket = false
+        StoredPrivateKey.zeroize(inout hs.client_key)
     }
 
     fn abort_handshake(inout hs: Self) {
@@ -2130,15 +3142,22 @@ impl ClientHandshake {
             fail TlsError.InvalidConfig
         }
 
-        var body = Vec.[u8].with_capacity(320usize)
+        // Put ticket cipher suite first when resuming so servers with first-match preference select it.
+        let offer_cipher = if hs.has_resumption_ticket {
+            hs.resumption_ticket.cipher_suite
+        } else {
+            hs.preferred_cipher
+        }
+
+        var body = Vec.[u8].with_capacity(384usize)
         push_u16_be(inout body, TLS_VERSION_1_2)
         Vec.extend_from_slice(inout body, Slice.as_view(hs.client_random))
         Vec.push(inout body, 32u8)
         Vec.extend_from_slice(inout body, Slice.as_view(hs.session_id))
 
-        // Cipher suites (preferred first, all three TLS 1.3 suites offered).
+        // Cipher suites (preferred or ticket suite first, all three TLS 1.3 suites offered).
         push_u16_be(inout body, 6u16)
-        match hs.preferred_cipher {
+        match offer_cipher {
             .Aes256GcmSha384 => {
                 push_u16_be(inout body, CIPHER_AES_256_GCM_SHA384)
                 push_u16_be(inout body, CIPHER_AES_128_GCM_SHA256)
@@ -2160,7 +3179,7 @@ impl ClientHandshake {
         Vec.push(inout body, 0u8)
 
         // Extensions.
-        var exts = Vec.[u8].with_capacity(256usize)
+        var exts = Vec.[u8].with_capacity(320usize)
         // 1. SNI (only for DNS hostnames, never IP literals per RFC 6066).
         if !sni_is_ip {
             push_u16_be(inout exts, EXT_SERVER_NAME)
@@ -2283,13 +3302,86 @@ impl ClientHandshake {
             }
         }
 
+        // 8. Emit psk_key_exchange_modes with psk_dhe_ke (1) per RFC 8446 Section 4.2.9.
+        push_u16_be(inout exts, EXT_PSK_KEY_EXCHANGE_MODES)
+        push_u16_be(inout exts, 2u16)
+        Vec.push(inout exts, 1u8)
+        Vec.push(inout exts, PSK_DHE_KE)
+
+        // 9. Emit pre_shared_key as the last ClientHello extension per RFC 8446 Section 4.2.11.
+        var offer_psk = false
+        var psk_suite = CipherSuite.Aes128GcmSha256
+        var psk_buf = SecretBuf.zero(0usize)
+        var binders_block_len: usize = 0usize
+        if hs.has_resumption_ticket {
+            let can_offer_hrr = match hs.hrr_cipher {
+                .Some(hcs) => CipherSuite.eq(in hcs, in hs.resumption_ticket.cipher_suite),
+                .None => true,
+            }
+            if can_offer_hrr and (!SessionTicket.is_expired(in hs.resumption_ticket, hs.now_unix_secs)) {
+                let tlen = Vec.len(hs.resumption_ticket.ticket)
+                let binder_len = CipherSuite.hash_len(hs.resumption_ticket.cipher_suite)
+                let ids_len = 2usize + tlen + 4usize
+                let bnd_list_len = 1usize + binder_len
+                let psk_ext_len = 2usize + ids_len + 2usize + bnd_list_len
+                if (tlen > 0usize) and (tlen <= 65500usize) and (psk_ext_len <= 65535usize) {
+                    let age_secs = if hs.now_unix_secs >= hs.resumption_ticket.created_unix_secs {
+                        u64.from(hs.now_unix_secs - hs.resumption_ticket.created_unix_secs)
+                    } else {
+                        0u64
+                    }
+                    let age_ms = u32.trunc(age_secs * 1000u64)
+                    let obf_age = age_ms +% hs.resumption_ticket.age_add
+                    push_u16_be(inout exts, EXT_PRE_SHARED_KEY)
+                    push_u16_be(inout exts, u16.trunc(psk_ext_len))
+                    push_u16_be(inout exts, u16.trunc(ids_len))
+                    push_u16_be(inout exts, u16.trunc(tlen))
+                    Vec.extend_from_slice(inout exts, Vec.as_slice(hs.resumption_ticket.ticket))
+                    push_u32_be(inout exts, obf_age)
+                    push_u16_be(inout exts, u16.trunc(bnd_list_len))
+                    Vec.push(inout exts, u8.trunc(binder_len))
+                    for _ in 0usize..binder_len {
+                        Vec.push(inout exts, 0u8)
+                    }
+                    offer_psk = true
+                    psk_suite = hs.resumption_ticket.cipher_suite
+                    psk_buf = SecretBuf.{ bytes: hs.resumption_ticket.psk, len: hs.resumption_ticket.psk_len }
+                    binders_block_len = 2usize + bnd_list_len
+                }
+            }
+        }
+
         if Vec.len(exts) > 65535usize {
+            SecretBuf.zeroize(inout psk_buf)
             fail TlsError.InvalidConfig
         }
         push_u16_be(inout body, u16.trunc(Vec.len(exts)))
         Vec.extend_from_slice(inout body, Vec.as_slice(exts))
 
-        wrap_handshake_msg(HS_CLIENT_HELLO, Vec.as_slice(body))
+        var ch_msg = wrap_handshake_msg(HS_CLIENT_HELLO, Vec.as_slice(body))
+        hs.offered_psk = offer_psk
+        if offer_psk {
+            let trunc_len = Vec.len(ch_msg) - binders_block_len
+            let trunc_ch = Slice.sub(Vec.as_slice(ch_msg), 0usize, trunc_len)
+            let trunc_hash = if hs.saw_hrr {
+                var binder_tr = Vec.[u8].with_capacity(Vec.len(hs.transcript) + trunc_len)
+                Vec.extend_from_slice(inout binder_tr, Vec.as_slice(hs.transcript))
+                Vec.extend_from_slice(inout binder_tr, trunc_ch)
+                suite_hash(psk_suite, Vec.as_slice(binder_tr))
+            } else {
+                suite_hash(psk_suite, trunc_ch)
+            }
+            let binder = compute_psk_binder(psk_suite, in psk_buf, in trunc_hash) catch |e| {
+                SecretBuf.zeroize(inout psk_buf)
+                fail e
+            }
+            SecretBuf.zeroize(inout psk_buf)
+            let binder_off = Vec.len(ch_msg) - binder.len
+            for i in 0usize..binder.len {
+                ch_msg[binder_off + i] = binder.bytes[i]
+            }
+        }
+        move ch_msg
     }
 
     // Serializes and writes the ClientHello flight.
@@ -2525,6 +3617,7 @@ impl ClientHandshake {
 
         var saw_tls13 = false
         var saw_key_share = false
+        var used_psk = false
         var seen_exts = Vec.[u16].new()
         var peer_key_share = Vec.[u8].new()
         loop {
@@ -2563,6 +3656,14 @@ impl ClientHandshake {
                 Vec.clear(inout peer_key_share)
                 Vec.extend_from_slice(inout peer_key_share, Slice.sub(edata, 4usize, elen))
                 saw_key_share = true
+            } else if etype == EXT_PRE_SHARED_KEY {
+                if (!hs.offered_psk) or (!hs.has_resumption_ticket) or (elen != 2usize) or (bin.read_u16_be(edata, 0usize) != 0u16) {
+                    fail TlsError.UnexpectedMessage
+                }
+                if !CipherSuite.eq(in cipher_suite, in hs.resumption_ticket.cipher_suite) {
+                    fail TlsError.HandshakeFailure
+                }
+                used_psk = true
             } else {
                 // RFC 8446 Section 4.1.3/4.2: reject unsolicited ServerHello extensions.
                 fail TlsError.UnexpectedMessage
@@ -2628,13 +3729,23 @@ impl ClientHandshake {
                 zeroize_48(inout dh48)
             }
         }
-        Self.zeroize(inout hs)
+        Self.zeroize_ephemeral(inout hs)
 
         Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(sh_raw))
         let ch_sh_hash = suite_hash(cipher_suite, Vec.as_slice(hs.transcript))
 
-        // Derive handshake secrets and switch ciphers.
-        var early_s = suite_early_secret(cipher_suite)
+        // Derive handshake secrets (using resumption PSK early_secret when resumed).
+        var early_s = if used_psk {
+            if !hs.has_resumption_ticket {
+                SecretBuf.zeroize(inout shared_sec)
+                fail TlsError.HandshakeFailure
+            }
+            suite_early_secret_with_psk(cipher_suite, SessionTicket.psk_bytes(in hs.resumption_ticket))
+        } else {
+            suite_early_secret(cipher_suite)
+        }
+        SessionTicket.zeroize(inout hs.resumption_ticket)
+        hs.has_resumption_ticket = false
         var hs_s = suite_handshake_secret(
             cipher_suite,
             in early_s,
@@ -2660,6 +3771,7 @@ impl ClientHandshake {
             inout reader,
             trust_anchors,
             cipher_suite,
+            used_psk,
             in hs_s,
             in c_hs_s,
             in s_hs_s,
@@ -2672,6 +3784,7 @@ impl ClientHandshake {
         SecretBuf.zeroize(inout hs_s)
         SecretBuf.zeroize(inout c_hs_s)
         SecretBuf.zeroize(inout s_hs_s)
+        Self.zeroize(inout hs)
         ServerFlightStep.Finished(move sess, move cf_rec)
     }
 
@@ -2680,6 +3793,7 @@ impl ClientHandshake {
         inout reader: R,
         trust_anchors: view [x509.Certificate],
         cipher_suite: CipherSuite,
+        used_psk: bool,
         in hs_s: SecretBuf,
         in c_hs_s: SecretBuf,
         in s_hs_s: SecretBuf,
@@ -2702,6 +3816,7 @@ impl ClientHandshake {
             inout write_c,
             trust_anchors,
             cipher_suite,
+            used_psk,
             in hs_s,
             in c_hs_s,
             in s_hs_s,
@@ -2720,6 +3835,7 @@ impl ClientHandshake {
         inout write_c: RecordCipher,
         trust_anchors: view [x509.Certificate],
         cipher_suite: CipherSuite,
+        used_psk: bool,
         in hs_s: SecretBuf,
         in c_hs_s: SecretBuf,
         in s_hs_s: SecretBuf,
@@ -2802,182 +3918,129 @@ impl ClientHandshake {
         }
         Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(ee_raw))
 
-        // 3. Read Certificate and verify X.509 chain.
-        let (cert_type, cert_raw) = read_handshake_msg(inout reader, inout read_c, inout hs_buf, inout hs_pos, true, false, false)?
-        if cert_type != HS_CERTIFICATE {
-            fail TlsError.UnexpectedMessage
-        }
-        let cert_body = Slice.sub(Vec.as_slice(cert_raw), 4usize, Vec.len(cert_raw))
-        let cblen = Slice.len(cert_body)
-        if cblen < 4usize {
-            fail TlsError.InvalidRecord
-        }
-        let ctx_len = usize.from(cert_body[0usize])
-        if (ctx_len != 0usize) or ((1usize + ctx_len + 3usize) > cblen) {
-            fail TlsError.InvalidRecord
-        }
-        let list_len = read_u24_be(cert_body, 1usize)
-        if (4usize + list_len) != cblen {
-            fail TlsError.InvalidRecord
-        }
-        var cpos = 4usize
-        var parsed_chain = Vec.[x509.Certificate].new()
-        loop {
-            if cpos >= cblen {
-                break
-            }
-            if (cpos + 3usize) > cblen {
-                fail TlsError.InvalidRecord
-            }
-            let clen = read_u24_be(cert_body, cpos)
-            cpos = cpos + 3usize
-            if (cpos + clen + 2usize) > cblen {
-                fail TlsError.InvalidRecord
-            }
-            let cder = Slice.sub(cert_body, cpos, cpos + clen)
-            cpos = cpos + clen
-            let cext_len = usize.from(bin.read_u16_be(cert_body, cpos))
-            cpos = cpos + 2usize
-            if (cpos + cext_len) > cblen {
-                fail TlsError.InvalidRecord
-            }
-            if cext_len != 0usize {
+        // 3. For full handshakes, handle optional CertificateRequest, then Certificate and CertificateVerify.
+        //    For PSK-resumed handshakes, skip CertificateRequest, Certificate, and CertificateVerify per RFC 8446 2.2.
+        var saw_cert_request = false
+        var cert_req_ctx = Vec.[u8].new()
+        var req_sig_algs = Vec.[u16].new()
+        if !used_psk {
+            let (m1_type, m1_raw) = read_handshake_msg(inout reader, inout read_c, inout hs_buf, inout hs_pos, true, false, false)?
+            var cert_raw = Vec.[u8].new()
+            if m1_type == HS_CERTIFICATE_REQUEST {
+                // Parse RFC 8446 Section 4.3.2 CertificateRequest.
+                let cr_body = Slice.sub(Vec.as_slice(m1_raw), 4usize, Vec.len(m1_raw))
+                let cr_len = Slice.len(cr_body)
+                if cr_len < 3usize {
+                    fail TlsError.InvalidRecord
+                }
+                let cctx_len = usize.from(cr_body[0usize])
+                if (cctx_len != 0usize) or ((1usize + cctx_len + 2usize) > cr_len) {
+                    fail TlsError.InvalidRecord
+                }
+                Vec.extend_from_slice(inout cert_req_ctx, Slice.sub(cr_body, 1usize, 1usize + cctx_len))
+                let cr_ext_len = usize.from(bin.read_u16_be(cr_body, 1usize + cctx_len))
+                var cr_pos = 3usize + cctx_len
+                if (cr_pos + cr_ext_len) != cr_len {
+                    fail TlsError.InvalidRecord
+                }
+                var saw_cr_sigs = false
+                var cr_seen = Vec.[u16].new()
+                loop {
+                    if cr_pos >= cr_len {
+                        break
+                    }
+                    if (cr_pos + 4usize) > cr_len {
+                        fail TlsError.InvalidRecord
+                    }
+                    let et = bin.read_u16_be(cr_body, cr_pos)
+                    let el = usize.from(bin.read_u16_be(cr_body, cr_pos + 2usize))
+                    cr_pos = cr_pos + 4usize
+                    if (cr_pos + el) > cr_len {
+                        fail TlsError.InvalidRecord
+                    }
+                    if has_seen_u16(Vec.as_slice(cr_seen), et) {
+                        fail TlsError.InvalidRecord
+                    }
+                    Vec.push(inout cr_seen, et)
+                    let ed = Slice.sub(cr_body, cr_pos, cr_pos + el)
+                    cr_pos = cr_pos + el
+                    if et == EXT_SIGNATURE_ALGORITHMS {
+                        if el < 4usize {
+                            fail TlsError.InvalidRecord
+                        }
+                        let slen = usize.from(bin.read_u16_be(ed, 0usize))
+                        if (slen == 0usize) or ((2usize + slen) != el) or ((slen % 2usize) != 0usize) {
+                            fail TlsError.InvalidRecord
+                        }
+                        var so = 2usize
+                        loop {
+                            if so >= el {
+                                break
+                            }
+                            Vec.push(inout req_sig_algs, bin.read_u16_be(ed, so))
+                            so = so + 2usize
+                        }
+                        saw_cr_sigs = true
+                    }
+                }
+                if !saw_cr_sigs {
+                    fail TlsError.MissingExtension
+                }
+                Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(m1_raw))
+                saw_cert_request = true
+
+                let (c_type, c_raw) = read_handshake_msg(inout reader, inout read_c, inout hs_buf, inout hs_pos, true, false, false)?
+                if c_type != HS_CERTIFICATE {
+                    fail TlsError.UnexpectedMessage
+                }
+                cert_raw = move c_raw
+            } else if m1_type == HS_CERTIFICATE {
+                cert_raw = move m1_raw
+            } else {
                 fail TlsError.UnexpectedMessage
             }
-            if Vec.len(parsed_chain) >= x509.MAX_CHAIN_DEPTH {
-                fail TlsError.BadCertificate(x509.X509Error.ChainTooDeep)
+
+            let cert_body = Slice.sub(Vec.as_slice(cert_raw), 4usize, Vec.len(cert_raw))
+            let parsed_chain = parse_cert_list_body(cert_body, "")?
+            if Vec.is_empty(parsed_chain) {
+                fail TlsError.BadCertificate(x509.X509Error.EmptyChain)
             }
-            let parsed_c = x509.parse_der(cder) catch |e| {
+            let expected_host = Option.[Str].Some(String.as_str(hs.server_name))
+            x509.verify_chain(
+                Vec.as_slice(parsed_chain),
+                trust_anchors,
+                hs.now_unix_secs,
+                expected_host,
+                true,
+            ) catch |e| {
                 fail TlsError.BadCertificate(e)
             }
-            Vec.push(inout parsed_chain, move parsed_c)
-        }
-        if Vec.is_empty(parsed_chain) {
-            fail TlsError.BadCertificate(x509.X509Error.EmptyChain)
-        }
-        let expected_host = Option.[Str].Some(String.as_str(hs.server_name))
-        x509.verify_chain(
-            Vec.as_slice(parsed_chain),
-            trust_anchors,
-            hs.now_unix_secs,
-            expected_host,
-            true,
-        ) catch |e| {
-            fail TlsError.BadCertificate(e)
-        }
-        let leaf_pub = x509.Certificate.public_key(in parsed_chain[0usize])
 
-        Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(cert_raw))
-        let ch_cert_hash = suite_hash(cipher_suite, Vec.as_slice(hs.transcript))
+            Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(cert_raw))
+            let ch_cert_hash = suite_hash(cipher_suite, Vec.as_slice(hs.transcript))
 
-        // 4. Read and verify CertificateVerify.
-        let (cv_type, cv_raw) = read_handshake_msg(inout reader, inout read_c, inout hs_buf, inout hs_pos, true, false, false)?
-        if cv_type != HS_CERTIFICATE_VERIFY {
-            fail TlsError.UnexpectedMessage
-        }
-        let cv_body = Slice.sub(Vec.as_slice(cv_raw), 4usize, Vec.len(cv_raw))
-        if Slice.len(cv_body) < 4usize {
-            fail TlsError.BadCertificateVerify
-        }
-        let scheme_id = bin.read_u16_be(cv_body, 0usize)
-        let sig_len = usize.from(bin.read_u16_be(cv_body, 2usize))
-        if (4usize + sig_len) != Slice.len(cv_body) {
-            fail TlsError.BadCertificateVerify
-        }
-        let sig_bytes = Slice.sub(cv_body, 4usize, 4usize + sig_len)
-        let signed_input = build_cert_verify_input(ch_cert_hash)
-        let signed_view = Vec.as_slice(signed_input)
-        let cv_ok = match leaf_pub {
-            .Ed25519(pk) => {
-                if (scheme_id != SIG_ED25519) or (sig_len != 64usize) {
-                    false
-                } else {
-                    var sig64 = Buf64.{ ..zeroed }
-                    for i in 0usize..64usize {
-                        sig64.bytes[i] = sig_bytes[i]
-                    }
-                    ed25519.verify(pk, signed_view, sig64.bytes)
-                }
+            // 4. Read and verify Server CertificateVerify.
+            let (cv_type, cv_raw) = read_handshake_msg(inout reader, inout read_c, inout hs_buf, inout hs_pos, true, false, false)?
+            if cv_type != HS_CERTIFICATE_VERIFY {
+                fail TlsError.UnexpectedMessage
             }
-            .P256(pk) => {
-                if scheme_id != SIG_ECDSA_SECP256R1_SHA256 {
-                    false
-                } else {
-                    p256.verify_der(Slice.as_view(pk), signed_view, sig_bytes)
-                }
+            let cv_body = Slice.sub(Vec.as_slice(cv_raw), 4usize, Vec.len(cv_raw))
+            if Slice.len(cv_body) < 4usize {
+                fail TlsError.BadCertificateVerify
             }
-            .P384(pk) => {
-                if scheme_id != SIG_ECDSA_SECP384R1_SHA384 {
-                    false
-                } else {
-                    p384.verify_der(Slice.as_view(pk), signed_view, sig_bytes)
-                }
+            let scheme_id = bin.read_u16_be(cv_body, 0usize)
+            let sig_len = usize.from(bin.read_u16_be(cv_body, 2usize))
+            if (4usize + sig_len) != Slice.len(cv_body) {
+                fail TlsError.BadCertificateVerify
             }
-            .Rsa(_) => {
-                if scheme_id == SIG_RSA_PSS_RSAE_SHA256 {
-                    x509.Certificate.verify_rsa_pss_scheme(
-                        in parsed_chain[0usize],
-                        rsa.RsaHash.Sha256,
-                        32usize,
-                        false,
-                        signed_view,
-                        sig_bytes,
-                    )
-                } else if scheme_id == SIG_RSA_PSS_RSAE_SHA384 {
-                    x509.Certificate.verify_rsa_pss_scheme(
-                        in parsed_chain[0usize],
-                        rsa.RsaHash.Sha384,
-                        48usize,
-                        false,
-                        signed_view,
-                        sig_bytes,
-                    )
-                } else if scheme_id == SIG_RSA_PSS_RSAE_SHA512 {
-                    x509.Certificate.verify_rsa_pss_scheme(
-                        in parsed_chain[0usize],
-                        rsa.RsaHash.Sha512,
-                        64usize,
-                        false,
-                        signed_view,
-                        sig_bytes,
-                    )
-                } else if scheme_id == SIG_RSA_PSS_PSS_SHA256 {
-                    x509.Certificate.verify_rsa_pss_scheme(
-                        in parsed_chain[0usize],
-                        rsa.RsaHash.Sha256,
-                        32usize,
-                        true,
-                        signed_view,
-                        sig_bytes,
-                    )
-                } else if scheme_id == SIG_RSA_PSS_PSS_SHA384 {
-                    x509.Certificate.verify_rsa_pss_scheme(
-                        in parsed_chain[0usize],
-                        rsa.RsaHash.Sha384,
-                        48usize,
-                        true,
-                        signed_view,
-                        sig_bytes,
-                    )
-                } else if scheme_id == SIG_RSA_PSS_PSS_SHA512 {
-                    x509.Certificate.verify_rsa_pss_scheme(
-                        in parsed_chain[0usize],
-                        rsa.RsaHash.Sha512,
-                        64usize,
-                        true,
-                        signed_view,
-                        sig_bytes,
-                    )
-                } else {
-                    false
-                }
+            let sig_bytes = Slice.sub(cv_body, 4usize, 4usize + sig_len)
+            let signed_input = build_cert_verify_input_ctx(SERVER_CERT_VERIFY_CONTEXT, ch_cert_hash)
+            if !verify_cert_verify_sig(in parsed_chain[0usize], scheme_id, Vec.as_slice(signed_input), sig_bytes) {
+                fail TlsError.BadCertificateVerify
             }
+            Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(cv_raw))
         }
-        if !cv_ok {
-            fail TlsError.BadCertificateVerify
-        }
-        Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(cv_raw))
-        let ch_cv_hash = suite_hash(cipher_suite, Vec.as_slice(hs.transcript))
+        let ch_before_sf_hash = suite_hash(cipher_suite, Vec.as_slice(hs.transcript))
 
         // 5. Read and verify Server Finished in constant time.
         let (sf_type, sf_raw) = read_handshake_msg(inout reader, inout read_c, inout hs_buf, inout hs_pos, true, false, false)?
@@ -2989,22 +4052,58 @@ impl ClientHandshake {
             fail TlsError.UnexpectedMessage
         }
         let sf_body = Slice.sub(Vec.as_slice(sf_raw), 4usize, Vec.len(sf_raw))
-        let expected_sf = suite_finished_verify_data(cipher_suite, in s_hs_s, in ch_cv_hash)?
+        let expected_sf = suite_finished_verify_data(cipher_suite, in s_hs_s, in ch_before_sf_hash)?
         if !ct.eq_bytes(sf_body, Slice.sub(Slice.as_view(expected_sf.bytes), 0usize, expected_sf.len)) {
             fail TlsError.BadFinished
         }
         Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(sf_raw))
         let ch_sf_hash = suite_hash(cipher_suite, Vec.as_slice(hs.transcript))
 
-        // 6. Encrypt Client Finished under client handshake key.
-        let client_fin_data = suite_finished_verify_data(cipher_suite, in c_hs_s, in ch_sf_hash)?
+        // 6. Encrypt client flight under client handshake key (optional Certificate + CertificateVerify, then Finished).
+        var client_flight = MemPipe.new()
+        if saw_cert_request {
+            let matched_scheme = if (!Vec.is_empty(hs.client_cert_chain_der)) and StoredPrivateKey.is_present(in hs.client_key) {
+                select_signing_scheme(in hs.client_key, Vec.as_slice(hs.client_cert_chain_der), Vec.as_slice(req_sig_algs))
+            } else {
+                Option.[SignatureScheme].None
+            }
+            match matched_scheme {
+                .Some(cscheme) => {
+                    let ccert_msg = encode_cert_list_msg(Vec.as_slice(cert_req_ctx), in hs.client_cert_chain_der)
+                    send_record(inout client_flight, inout write_c, CT_HANDSHAKE, Vec.as_slice(ccert_msg))?
+                    Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(ccert_msg))
+                    let ch_ccert_hash = suite_hash(cipher_suite, Vec.as_slice(hs.transcript))
+                    let ccv_input = build_cert_verify_input_ctx(CLIENT_CERT_VERIFY_CONTEXT, ch_ccert_hash)
+                    var sign_rng = csprng.Csprng.from_seed(hs.client_sign_rng_seed)
+                    zeroize_32(inout hs.client_sign_rng_seed)
+                    let ccv_body = sign_cert_verify_body(in hs.client_key, cscheme, Vec.as_slice(ccv_input), inout sign_rng) catch |e| {
+                        csprng.Csprng.zeroize(inout sign_rng)
+                        fail e
+                    }
+                    csprng.Csprng.zeroize(inout sign_rng)
+                    let ccv_msg = wrap_handshake_msg(HS_CERTIFICATE_VERIFY, Vec.as_slice(ccv_body))
+                    send_record(inout client_flight, inout write_c, CT_HANDSHAKE, Vec.as_slice(ccv_msg))?
+                    Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(ccv_msg))
+                }
+                .None => {
+                    let empty_chain = Vec.[Vec[u8]].new()
+                    let ccert_msg = encode_cert_list_msg(Vec.as_slice(cert_req_ctx), in empty_chain)
+                    send_record(inout client_flight, inout write_c, CT_HANDSHAKE, Vec.as_slice(ccert_msg))?
+                    Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(ccert_msg))
+                }
+            }
+        }
+        let ch_before_cf_hash = suite_hash(cipher_suite, Vec.as_slice(hs.transcript))
+        let client_fin_data = suite_finished_verify_data(cipher_suite, in c_hs_s, in ch_before_cf_hash)?
         let cf_msg = wrap_handshake_msg(
             HS_FINISHED,
             Slice.sub(Slice.as_view(client_fin_data.bytes), 0usize, client_fin_data.len),
         )
-        let cf_rec = RecordCipher.encrypt_record(inout write_c, CT_HANDSHAKE, Vec.as_slice(cf_msg))?
+        send_record(inout client_flight, inout write_c, CT_HANDSHAKE, Vec.as_slice(cf_msg))?
+        Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(cf_msg))
+        let ch_cf_hash = suite_hash(cipher_suite, Vec.as_slice(hs.transcript))
 
-        // 7. Derive application traffic secrets and zeroize intermediate secret material.
+        // 7. Derive application traffic secrets (from ch_sf_hash) and resumption_master_secret (from ch_cf_hash).
         var master_s = suite_master_secret(cipher_suite, in hs_s)?
         var c_ap_s = suite_derive_secret(cipher_suite, in master_s, "c ap traffic", in ch_sf_hash) catch |e| {
             SecretBuf.zeroize(inout master_s)
@@ -3015,15 +4114,23 @@ impl ClientHandshake {
             SecretBuf.zeroize(inout c_ap_s)
             fail e
         }
+        var res_master = suite_derive_secret(cipher_suite, in master_s, "res master", in ch_cf_hash) catch |e| {
+            SecretBuf.zeroize(inout master_s)
+            SecretBuf.zeroize(inout c_ap_s)
+            SecretBuf.zeroize(inout s_ap_s)
+            fail e
+        }
         SecretBuf.zeroize(inout master_s)
         RecordCipher.install_secret_buf(inout read_c, cipher_suite, in s_ap_s) catch |e| {
             SecretBuf.zeroize(inout c_ap_s)
             SecretBuf.zeroize(inout s_ap_s)
+            SecretBuf.zeroize(inout res_master)
             fail e
         }
         RecordCipher.install_secret_buf(inout write_c, cipher_suite, in c_ap_s) catch |e| {
             SecretBuf.zeroize(inout c_ap_s)
             SecretBuf.zeroize(inout s_ap_s)
+            SecretBuf.zeroize(inout res_master)
             fail e
         }
         SecretBuf.zeroize(inout c_ap_s)
@@ -3041,6 +4148,11 @@ impl ClientHandshake {
             peer_sni: String.from_str(String.as_str(hs.server_name)),
             has_negotiated_alpn: has_negotiated_alpn,
             negotiated_alpn: move negotiated_alpn,
+            resumed: used_psk,
+            peer_authenticated: true,
+            created_unix_secs: hs.now_unix_secs,
+            resumption_master_secret: res_master,
+            received_tickets: Vec.[SessionTicket].new(),
             read_cipher: rc_out,
             write_cipher: wc_out,
             app_read_buf: Vec.[u8].new(),
@@ -3053,7 +4165,9 @@ impl ClientHandshake {
             key_updates_received: 0u32,
             key_updates_sent: 0u32,
         }
-        (move sess, move cf_rec)
+        SecretBuf.zeroize(inout res_master)
+        let MemPipe { buf, .. } = move client_flight
+        (move sess, move buf)
     }
 
     // Handles optional HRR, verifies the server flight, and sends Client Finished over one stream.
@@ -3132,6 +4246,15 @@ pub struct ServerHandshake {
     peer_sni: String,
     has_negotiated_alpn: bool,
     negotiated_alpn: String,
+    resumed: bool,
+    resumed_peer_authenticated: bool,
+    requested_client_cert: bool,
+    require_client_cert: bool,
+    client_auth_now_unix_secs: i64,
+    created_unix_secs: i64,
+    client_roots: Vec[x509.Certificate],
+    transcript: Vec[u8],
+    master_secret: SecretBuf,
     client_hs_secret: SecretBuf,
     client_ap_secret: SecretBuf,
     ch_sf_hash: SecretBuf,
@@ -3150,6 +4273,15 @@ impl ServerHandshake {
             peer_sni: String.new(),
             has_negotiated_alpn: false,
             negotiated_alpn: String.new(),
+            resumed: false,
+            resumed_peer_authenticated: false,
+            requested_client_cert: false,
+            require_client_cert: false,
+            client_auth_now_unix_secs: 0i64,
+            created_unix_secs: 0i64,
+            client_roots: Vec.[x509.Certificate].new(),
+            transcript: Vec.[u8].new(),
+            master_secret: SecretBuf.zero(0usize),
             client_hs_secret: SecretBuf.zero(0usize),
             client_ap_secret: SecretBuf.zero(0usize),
             ch_sf_hash: SecretBuf.zero(0usize),
@@ -3162,11 +4294,13 @@ impl ServerHandshake {
     }
 
     pub fn zeroize(inout hs: Self) {
+        SecretBuf.zeroize(inout hs.master_secret)
         SecretBuf.zeroize(inout hs.client_hs_secret)
         SecretBuf.zeroize(inout hs.client_ap_secret)
         SecretBuf.zeroize(inout hs.ch_sf_hash)
         RecordCipher.zeroize(inout hs.read_cipher)
         RecordCipher.zeroize(inout hs.write_cipher)
+        hs.resumed_peer_authenticated = false
     }
 
     fn abort_handshake(inout hs: Self) {
@@ -3253,7 +4387,7 @@ impl ServerHandshake {
             cs_off = cs_off + 2usize
         }
         pos = pos + cs_len
-        let chosen_cipher = match cfg.preferred_cipher {
+        var chosen_cipher = match cfg.preferred_cipher {
             .ChaCha20Poly1305Sha256 => {
                 if client_has_chacha {
                     CipherSuite.ChaCha20Poly1305Sha256
@@ -3311,19 +4445,28 @@ impl ServerHandshake {
         }
         let exts_end = pos + exts_len
         var saw_tls13 = false
-        var saw_sig_alg = false
         var saw_supported_groups = false
+        var saw_sig_algs = false
         var saw_key_share = false
+        var saw_psk_modes_ext = false
+        var saw_psk_dhe_ke = false
+        var saw_psk_ext = false
+        var psk_data_start: usize = 0usize
+        var psk_data_len: usize = 0usize
         var seen_exts = Vec.[u16].new()
         var supported_groups = Vec.[u16].new()
+        var client_sig_algs = Vec.[u16].new()
         var client_alpns = Vec.[String].new()
         var chosen_group = NamedGroup.X25519
         var client_key_share = Vec.[u8].new()
-        let want_sig_id = SignatureScheme.wire_id(ServerPrivateKey.scheme(in cfg.private_key))
 
         loop {
             if pos >= exts_end {
                 break
+            }
+            // Require pre_shared_key to appear last in ClientHello per RFC 8446 Section 4.2.11.
+            if saw_psk_ext {
+                fail TlsError.InvalidRecord
             }
             if (pos + 4usize) > exts_end {
                 fail TlsError.InvalidRecord
@@ -3338,6 +4481,7 @@ impl ServerHandshake {
                 fail TlsError.InvalidRecord
             }
             Vec.push(inout seen_exts, etype)
+            let edata_start = pos
             let edata = Slice.sub(ch_body, pos, pos + elen)
             pos = pos + elen
 
@@ -3402,11 +4546,10 @@ impl ServerHandshake {
                     if so >= elen {
                         break
                     }
-                    if bin.read_u16_be(edata, so) == want_sig_id {
-                        saw_sig_alg = true
-                    }
+                    Vec.push(inout client_sig_algs, bin.read_u16_be(edata, so))
                     so = so + 2usize
                 }
+                saw_sig_algs = true
             } else if etype == EXT_ALPN {
                 if elen < 4usize {
                     fail TlsError.InvalidRecord
@@ -3428,6 +4571,24 @@ impl ServerHandshake {
                     Vec.push(inout client_alpns, String.from_str(Slice.sub(edata, ao, ao + plen)))
                     ao = ao + plen
                 }
+            } else if etype == EXT_PSK_KEY_EXCHANGE_MODES {
+                if elen < 2usize {
+                    fail TlsError.InvalidRecord
+                }
+                let mlen = usize.from(edata[0usize])
+                if (mlen == 0usize) or ((1usize + mlen) != elen) {
+                    fail TlsError.InvalidRecord
+                }
+                saw_psk_modes_ext = true
+                for mi in 1usize..elen {
+                    if edata[mi] == PSK_DHE_KE {
+                        saw_psk_dhe_ke = true
+                    }
+                }
+            } else if etype == EXT_PRE_SHARED_KEY {
+                saw_psk_ext = true
+                psk_data_start = edata_start
+                psk_data_len = elen
             } else if etype == EXT_KEY_SHARE {
                 if elen < 2usize {
                     fail TlsError.InvalidRecord
@@ -3491,15 +4652,146 @@ impl ServerHandshake {
         if !saw_tls13 {
             fail TlsError.ProtocolVersion
         }
-        if !saw_sig_alg {
-            fail TlsError.UnsupportedSignatureScheme
-        }
         if (!saw_supported_groups) or (!saw_key_share) {
             fail TlsError.UnsupportedGroup
         }
         if !has_seen_u16(Vec.as_slice(supported_groups), NamedGroup.wire_id(chosen_group)) {
             fail TlsError.UnsupportedGroup
         }
+
+        // Validate pre_shared_key extension and attempt psk_dhe_ke resumption if enabled.
+        var resumed = false
+        var resumed_peer_auth = false
+        var selected_psk_id: u16 = 0u16
+        var resumed_psk = SecretBuf.zero(0usize)
+        if saw_psk_ext {
+            if !saw_psk_modes_ext {
+                fail TlsError.MissingExtension
+            }
+            if psk_data_len < 12usize {
+                fail TlsError.InvalidRecord
+            }
+            let psk_data = Slice.sub(ch_body, psk_data_start, psk_data_start + psk_data_len)
+            let ids_len = usize.from(bin.read_u16_be(psk_data, 0usize))
+            if (ids_len < 7usize) or ((2usize + ids_len + 2usize) > psk_data_len) {
+                fail TlsError.InvalidRecord
+            }
+            var id_starts = Vec.[usize].new()
+            var id_lens = Vec.[usize].new()
+            var ioff: usize = 2usize
+            let ids_end = 2usize + ids_len
+            loop {
+                if ioff >= ids_end {
+                    break
+                }
+                if (ioff + 2usize) > ids_end {
+                    fail TlsError.InvalidRecord
+                }
+                let ilen = usize.from(bin.read_u16_be(psk_data, ioff))
+                ioff = ioff + 2usize
+                if (ilen == 0usize) or ((ioff + ilen + 4usize) > ids_end) {
+                    fail TlsError.InvalidRecord
+                }
+                Vec.push(inout id_starts, ioff)
+                Vec.push(inout id_lens, ilen)
+                ioff = ioff + ilen + 4usize
+            }
+            let binders_rel_off = ids_end
+            let binders_len = usize.from(bin.read_u16_be(psk_data, binders_rel_off))
+            if (binders_len < 33usize) or ((binders_rel_off + 2usize + binders_len) != psk_data_len) {
+                fail TlsError.InvalidRecord
+            }
+            var b_starts = Vec.[usize].new()
+            var b_lens = Vec.[usize].new()
+            var boff = binders_rel_off + 2usize
+            loop {
+                if boff >= psk_data_len {
+                    break
+                }
+                let blen = usize.from(psk_data[boff])
+                boff = boff + 1usize
+                if (blen < 32usize) or ((boff + blen) > psk_data_len) {
+                    fail TlsError.InvalidRecord
+                }
+                Vec.push(inout b_starts, boff)
+                Vec.push(inout b_lens, blen)
+                boff = boff + blen
+            }
+            let id_count = Vec.len(id_starts)
+            if (id_count == 0usize) or (id_count != Vec.len(b_starts)) {
+                fail TlsError.InvalidRecord
+            }
+            if cfg.has_ticket_key and saw_psk_dhe_ke {
+                let trunc_end_in_raw = 4usize + psk_data_start + binders_rel_off
+                let trunc_ch = Slice.sub(Vec.as_slice(ch_raw), 0usize, trunc_end_in_raw)
+                var psk_cand = SecretBuf.zero(0usize)
+                for idx in 0usize..id_count {
+                    let wire_t = Slice.sub(psk_data, id_starts[idx], id_starts[idx] + id_lens[idx])
+                    let decoded = decode_self_contained_ticket(cfg.ticket_key, wire_t, inout psk_cand)
+                    match decoded {
+                        .Some((t_suite, t_created, t_life, _, t_peer_auth)) => {
+                            let suite_offered = match t_suite {
+                                .Aes128GcmSha256 => client_has_aes128,
+                                .Aes256GcmSha384 => client_has_aes256,
+                                .ChaCha20Poly1305Sha256 => client_has_chacha,
+                            }
+                            let not_expired = (t_life > 0u32) and
+                                (t_life <= MAX_TICKET_LIFETIME_SECS) and
+                                (cfg.ticket_now_unix_secs >= t_created) and
+                                ((cfg.ticket_now_unix_secs - t_created) <= i64.from(t_life))
+                            let auth_ok = (!cfg.require_client_cert) or t_peer_auth
+                            if suite_offered and not_expired and auth_ok {
+                                let offered_binder = Slice.sub(psk_data, b_starts[idx], b_starts[idx] + b_lens[idx])
+                                let trunc_hash = suite_hash(t_suite, trunc_ch)
+                                var expected_binder = compute_psk_binder(t_suite, in psk_cand, in trunc_hash) catch |e| {
+                                    SecretBuf.zeroize(inout psk_cand)
+                                    fail e
+                                }
+                                let binder_ok = ct.eq_bytes(
+                                    offered_binder,
+                                    Slice.sub(Slice.as_view(expected_binder.bytes), 0usize, expected_binder.len),
+                                )
+                                SecretBuf.zeroize(inout expected_binder)
+                                if !binder_ok {
+                                    SecretBuf.zeroize(inout psk_cand)
+                                    fail TlsError.BadFinished
+                                }
+                                chosen_cipher = t_suite
+                                resumed = true
+                                resumed_peer_auth = t_peer_auth
+                                selected_psk_id = u16.trunc(idx)
+                                resumed_psk = psk_cand
+                                SecretBuf.zeroize(inout psk_cand)
+                                break
+                            }
+                            SecretBuf.zeroize(inout psk_cand)
+                        }
+                        .None => {},
+                    }
+                }
+                SecretBuf.zeroize(inout psk_cand)
+            }
+        }
+
+        var chosen_sig_scheme = StoredPrivateKey.default_scheme(in cfg.private_key)
+        if !resumed {
+            if !saw_sig_algs {
+                SecretBuf.zeroize(inout resumed_psk)
+                fail TlsError.MissingExtension
+            }
+            chosen_sig_scheme = match select_signing_scheme(
+                in cfg.private_key,
+                Vec.as_slice(cfg.cert_chain_der),
+                Vec.as_slice(client_sig_algs),
+            ) {
+                .Some(sc) => sc,
+                .None => {
+                    SecretBuf.zeroize(inout resumed_psk)
+                    fail TlsError.UnsupportedSignatureScheme
+                }
+            }
+        }
+        hs.resumed_peer_authenticated = resumed_peer_auth
 
         // Negotiate ALPN in server preference order when both sides offer protocols.
         hs.has_negotiated_alpn = false
@@ -3515,6 +4807,7 @@ impl ServerHandshake {
                 }
             }
             if !hs.has_negotiated_alpn {
+                SecretBuf.zeroize(inout resumed_psk)
                 fail TlsError.NoApplicationProtocol
             }
         }
@@ -3540,6 +4833,7 @@ impl ServerHandshake {
                 var dh32 = x25519.diffie_hellman(eph.bytes, peer32.bytes) catch |_| {
                     var em = Slice.as_mut(inout eph.bytes)
                     ct.zeroize(inout em)
+                    SecretBuf.zeroize(inout resumed_psk)
                     fail TlsError.HandshakeFailure
                 }
                 var em = Slice.as_mut(inout eph.bytes)
@@ -3552,6 +4846,7 @@ impl ServerHandshake {
                 Vec.extend_from_slice(inout server_pub_share, Slice.as_view(kp.public_key))
                 var dh32 = p256.ecdh(kp.secret, Vec.as_slice(client_key_share)) catch |_| {
                     p256.KeyPair.zeroize_secret(inout kp)
+                    SecretBuf.zeroize(inout resumed_psk)
                     fail TlsError.HandshakeFailure
                 }
                 p256.KeyPair.zeroize_secret(inout kp)
@@ -3563,6 +4858,7 @@ impl ServerHandshake {
                 Vec.extend_from_slice(inout server_pub_share, Slice.as_view(kp.public_key))
                 var dh48 = p384.ecdh(Slice.as_view(kp.secret), Vec.as_slice(client_key_share)) catch |_| {
                     p384.KeyPair.zeroize_secret(inout kp)
+                    SecretBuf.zeroize(inout resumed_psk)
                     fail TlsError.HandshakeFailure
                 }
                 p384.KeyPair.zeroize_secret(inout kp)
@@ -3591,7 +4887,7 @@ impl ServerHandshake {
         push_u16_be(inout sh_body, CipherSuite.wire_id(chosen_cipher))
         Vec.push(inout sh_body, 0u8)
 
-        var sh_exts = Vec.[u8].with_capacity(128usize)
+        var sh_exts = Vec.[u8].with_capacity(140usize)
         push_u16_be(inout sh_exts, EXT_SUPPORTED_VERSIONS)
         push_u16_be(inout sh_exts, 2u16)
         push_u16_be(inout sh_exts, TLS_VERSION_1_3)
@@ -3600,6 +4896,11 @@ impl ServerHandshake {
         push_u16_be(inout sh_exts, NamedGroup.wire_id(chosen_group))
         push_u16_be(inout sh_exts, u16.trunc(Vec.len(server_pub_share)))
         Vec.extend_from_slice(inout sh_exts, Vec.as_slice(server_pub_share))
+        if resumed {
+            push_u16_be(inout sh_exts, EXT_PRE_SHARED_KEY)
+            push_u16_be(inout sh_exts, 2u16)
+            push_u16_be(inout sh_exts, selected_psk_id)
+        }
 
         push_u16_be(inout sh_body, u16.trunc(Vec.len(sh_exts)))
         Vec.extend_from_slice(inout sh_body, Vec.as_slice(sh_exts))
@@ -3608,13 +4909,22 @@ impl ServerHandshake {
         var out_flight = MemPipe.new()
         send_record(inout out_flight, inout wc, CT_HANDSHAKE, Vec.as_slice(sh_msg)) catch |e| {
             SecretBuf.zeroize(inout shared_sec)
+            SecretBuf.zeroize(inout resumed_psk)
             fail e
         }
         Vec.extend_from_slice(inout transcript, Vec.as_slice(sh_msg))
         let ch_sh_hash = suite_hash(chosen_cipher, Vec.as_slice(transcript))
 
-        // 4. Derive handshake secrets and activate handshake ciphers.
-        var early_s = suite_early_secret(chosen_cipher)
+        // 4. Derive handshake secrets (using resumed PSK early_secret when resumed).
+        var early_s = if resumed {
+            suite_early_secret_with_psk(
+                chosen_cipher,
+                Slice.sub(Slice.as_view(resumed_psk.bytes), 0usize, resumed_psk.len),
+            )
+        } else {
+            suite_early_secret(chosen_cipher)
+        }
+        SecretBuf.zeroize(inout resumed_psk)
         var hs_s = suite_handshake_secret(
             chosen_cipher,
             in early_s,
@@ -3642,9 +4952,12 @@ impl ServerHandshake {
             in cfg,
             chosen_cipher,
             chosen_group,
+            chosen_sig_scheme,
+            resumed,
             in hs_s,
             in c_hs_s,
             in s_hs_s,
+            inout rng,
         ) catch |e| {
             SecretBuf.zeroize(inout hs_s)
             SecretBuf.zeroize(inout c_hs_s)
@@ -3665,9 +4978,12 @@ impl ServerHandshake {
         in cfg: ServerConfig,
         chosen_cipher: CipherSuite,
         chosen_group: NamedGroup,
+        chosen_sig_scheme: SignatureScheme,
+        resumed: bool,
         in hs_s: SecretBuf,
         in c_hs_s: SecretBuf,
         in s_hs_s: SecretBuf,
+        inout rng: csprng.Csprng,
     ) needs Alloc fails TlsError {
         var rc = RecordCipher.inactive()
         var wc = RecordCipher.inactive()
@@ -3689,9 +5005,12 @@ impl ServerHandshake {
             in cfg,
             chosen_cipher,
             chosen_group,
+            chosen_sig_scheme,
+            resumed,
             in hs_s,
             in c_hs_s,
             in s_hs_s,
+            inout rng,
         ) catch |e| {
             RecordCipher.zeroize(inout rc)
             RecordCipher.zeroize(inout wc)
@@ -3708,9 +5027,12 @@ impl ServerHandshake {
         in cfg: ServerConfig,
         chosen_cipher: CipherSuite,
         chosen_group: NamedGroup,
+        chosen_sig_scheme: SignatureScheme,
+        resumed: bool,
         in hs_s: SecretBuf,
         in c_hs_s: SecretBuf,
         in s_hs_s: SecretBuf,
+        inout rng: csprng.Csprng,
     ) needs Alloc fails TlsError {
         // 5. Send EncryptedExtensions (with selected ALPN if negotiated).
         var ee_exts = Vec.[u8].new()
@@ -3730,58 +5052,58 @@ impl ServerHandshake {
         send_record(inout out_flight, inout wc, CT_HANDSHAKE, Vec.as_slice(ee_msg))?
         Vec.extend_from_slice(inout transcript, Vec.as_slice(ee_msg))
 
-        // 6. Send Certificate.
-        var cert_entries = Vec.[u8].new()
-        let chain_n = Vec.len(cfg.cert_chain_der)
-        for i in 0usize..chain_n {
-            let cbytes = Vec.as_slice(cfg.cert_chain_der[i])
-            push_u24_be(inout cert_entries, Slice.len(cbytes))
-            Vec.extend_from_slice(inout cert_entries, cbytes)
-            push_u16_be(inout cert_entries, 0u16)
-        }
-        var cert_body = Vec.[u8].with_capacity(4usize + Vec.len(cert_entries))
-        Vec.push(inout cert_body, 0u8)
-        push_u24_be(inout cert_body, Vec.len(cert_entries))
-        Vec.extend_from_slice(inout cert_body, Vec.as_slice(cert_entries))
-        let cert_msg = wrap_handshake_msg(HS_CERTIFICATE, Vec.as_slice(cert_body))
-        send_record(inout out_flight, inout wc, CT_HANDSHAKE, Vec.as_slice(cert_msg))?
-        Vec.extend_from_slice(inout transcript, Vec.as_slice(cert_msg))
-        let ch_cert_hash = suite_hash(chosen_cipher, Vec.as_slice(transcript))
+        var requested_client_cert = false
+        Vec.clear(inout hs.client_roots)
+        if !resumed {
+            // 5b. Send CertificateRequest when the server enables mTLS client authentication.
+            if cfg.require_client_cert or (!Vec.is_empty(cfg.client_roots)) {
+                var cr_exts = Vec.[u8].with_capacity(24usize)
+                push_u16_be(inout cr_exts, EXT_SIGNATURE_ALGORITHMS)
+                push_u16_be(inout cr_exts, 20u16)
+                push_u16_be(inout cr_exts, 18u16)
+                push_u16_be(inout cr_exts, SIG_ED25519)
+                push_u16_be(inout cr_exts, SIG_ECDSA_SECP256R1_SHA256)
+                push_u16_be(inout cr_exts, SIG_ECDSA_SECP384R1_SHA384)
+                push_u16_be(inout cr_exts, SIG_RSA_PSS_RSAE_SHA256)
+                push_u16_be(inout cr_exts, SIG_RSA_PSS_RSAE_SHA384)
+                push_u16_be(inout cr_exts, SIG_RSA_PSS_RSAE_SHA512)
+                push_u16_be(inout cr_exts, SIG_RSA_PSS_PSS_SHA256)
+                push_u16_be(inout cr_exts, SIG_RSA_PSS_PSS_SHA384)
+                push_u16_be(inout cr_exts, SIG_RSA_PSS_PSS_SHA512)
+                var cr_body = Vec.[u8].with_capacity(3usize + Vec.len(cr_exts))
+                Vec.push(inout cr_body, 0u8)
+                push_u16_be(inout cr_body, u16.trunc(Vec.len(cr_exts)))
+                Vec.extend_from_slice(inout cr_body, Vec.as_slice(cr_exts))
+                let cr_msg = wrap_handshake_msg(HS_CERTIFICATE_REQUEST, Vec.as_slice(cr_body))
+                send_record(inout out_flight, inout wc, CT_HANDSHAKE, Vec.as_slice(cr_msg))?
+                Vec.extend_from_slice(inout transcript, Vec.as_slice(cr_msg))
+                requested_client_cert = true
+                let cr_n = Vec.len(cfg.client_roots)
+                for i in 0usize..cr_n {
+                    let parsed_root = x509.parse_der(x509.Certificate.der_bytes(in cfg.client_roots[i])) catch |e| {
+                        fail TlsError.BadCertificate(e)
+                    }
+                    Vec.push(inout hs.client_roots, move parsed_root)
+                }
+            }
 
-        // 7. Send CertificateVerify.
-        let cv_input = build_cert_verify_input(ch_cert_hash)
-        var cv_body = Vec.[u8].with_capacity(120usize)
-        match cfg.private_key {
-            .Ed25519(seed) => {
-                let sig = ed25519.sign(seed, Vec.as_slice(cv_input))
-                push_u16_be(inout cv_body, SIG_ED25519)
-                push_u16_be(inout cv_body, 64u16)
-                Vec.extend_from_slice(inout cv_body, Slice.as_view(sig))
-            }
-            .P256(sec) => {
-                let sig_der = p256.sign_der(sec, Vec.as_slice(cv_input)) catch |_| {
-                    fail TlsError.HandshakeFailure
-                }
-                push_u16_be(inout cv_body, SIG_ECDSA_SECP256R1_SHA256)
-                push_u16_be(inout cv_body, u16.trunc(Vec.len(sig_der)))
-                Vec.extend_from_slice(inout cv_body, Vec.as_slice(sig_der))
-            }
-            .P384(sec) => {
-                let sig_der = p384.sign_der(Slice.as_view(sec), Vec.as_slice(cv_input)) catch |_| {
-                    fail TlsError.HandshakeFailure
-                }
-                push_u16_be(inout cv_body, SIG_ECDSA_SECP384R1_SHA384)
-                push_u16_be(inout cv_body, u16.trunc(Vec.len(sig_der)))
-                Vec.extend_from_slice(inout cv_body, Vec.as_slice(sig_der))
-            }
+            // 6. Send Certificate.
+            let cert_msg = encode_cert_list_msg("", in cfg.cert_chain_der)
+            send_record(inout out_flight, inout wc, CT_HANDSHAKE, Vec.as_slice(cert_msg))?
+            Vec.extend_from_slice(inout transcript, Vec.as_slice(cert_msg))
+            let ch_cert_hash = suite_hash(chosen_cipher, Vec.as_slice(transcript))
+
+            // 7. Send CertificateVerify.
+            let cv_input = build_cert_verify_input_ctx(SERVER_CERT_VERIFY_CONTEXT, ch_cert_hash)
+            let cv_body = sign_cert_verify_body(in cfg.private_key, chosen_sig_scheme, Vec.as_slice(cv_input), inout rng)?
+            let cv_msg = wrap_handshake_msg(HS_CERTIFICATE_VERIFY, Vec.as_slice(cv_body))
+            send_record(inout out_flight, inout wc, CT_HANDSHAKE, Vec.as_slice(cv_msg))?
+            Vec.extend_from_slice(inout transcript, Vec.as_slice(cv_msg))
         }
-        let cv_msg = wrap_handshake_msg(HS_CERTIFICATE_VERIFY, Vec.as_slice(cv_body))
-        send_record(inout out_flight, inout wc, CT_HANDSHAKE, Vec.as_slice(cv_msg))?
-        Vec.extend_from_slice(inout transcript, Vec.as_slice(cv_msg))
-        let ch_cv_hash = suite_hash(chosen_cipher, Vec.as_slice(transcript))
+        let ch_before_sf_hash = suite_hash(chosen_cipher, Vec.as_slice(transcript))
 
         // 8. Send Server Finished.
-        let sf_data = suite_finished_verify_data(chosen_cipher, in s_hs_s, in ch_cv_hash)?
+        let sf_data = suite_finished_verify_data(chosen_cipher, in s_hs_s, in ch_before_sf_hash)?
         let sf_msg = wrap_handshake_msg(HS_FINISHED, Slice.sub(Slice.as_view(sf_data.bytes), 0usize, sf_data.len))
         send_record(inout out_flight, inout wc, CT_HANDSHAKE, Vec.as_slice(sf_msg))?
         Vec.extend_from_slice(inout transcript, Vec.as_slice(sf_msg))
@@ -3798,8 +5120,8 @@ impl ServerHandshake {
             SecretBuf.zeroize(inout c_ap_s)
             fail e
         }
-        SecretBuf.zeroize(inout master_s)
         RecordCipher.install_secret_buf(inout wc, chosen_cipher, in s_ap_s) catch |e| {
+            SecretBuf.zeroize(inout master_s)
             SecretBuf.zeroize(inout c_ap_s)
             SecretBuf.zeroize(inout s_ap_s)
             fail e
@@ -3812,6 +5134,15 @@ impl ServerHandshake {
         RecordCipher.zeroize(inout wc)
         hs.cipher_suite = chosen_cipher
         hs.negotiated_group = chosen_group
+        hs.resumed = resumed
+        hs.requested_client_cert = requested_client_cert
+        hs.require_client_cert = cfg.require_client_cert
+        hs.client_auth_now_unix_secs = cfg.client_auth_now_unix_secs
+        hs.created_unix_secs = cfg.ticket_now_unix_secs
+        Vec.clear(inout hs.transcript)
+        Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(transcript))
+        hs.master_secret = master_s
+        SecretBuf.zeroize(inout master_s)
         hs.client_hs_secret = c_hs_s
         hs.client_ap_secret = c_ap_s
         SecretBuf.zeroize(inout c_ap_s)
@@ -3886,6 +5217,34 @@ impl ServerHandshake {
         }
     }
 
+    // Reads Client Finished over one stream and sends certificate_required alert on missing mTLS cert.
+    pub fn read_client_finish_stream[S: stream.Read + stream.Write](
+        inout hs: Self,
+        inout transport: S,
+    ) -> TlsSession needs Alloc fails TlsError {
+        if hs.failed or hs.completed or (!hs.sent_flight) {
+            Self.abort_handshake(inout hs)
+            fail TlsError.UnexpectedMessage
+        }
+        let sess = Self.read_client_finish_inner(inout hs, inout transport) catch |e| {
+            if hs.requested_client_cert and hs.require_client_cert and
+                TlsError.eq(in e, in TlsError.BadCertificate(x509.X509Error.EmptyChain)) {
+                let alert: [u8; 2] = [ALERT_FATAL, ALERT_CERTIFICATE_REQUIRED]
+                let rec = RecordCipher.encrypt_record(inout hs.write_cipher, CT_ALERT, Slice.as_view(alert)) catch |_| {
+                    Vec.[u8].new()
+                }
+                if !Vec.is_empty(rec) {
+                    let _ = (write_all_tls(inout transport, Vec.as_slice(rec)) catch |_| {})
+                    let _ = (S.flush(inout transport) catch |_| {})
+                }
+            }
+            Self.abort_handshake(inout hs)
+            fail e
+        }
+        hs.completed = true
+        move sess
+    }
+
     // Reads and verifies Client Finished and switches the read cipher to client app traffic.
     pub fn read_client_finish[R: stream.Read](inout hs: Self, inout reader: R) -> TlsSession needs Alloc fails TlsError {
         if hs.failed or hs.completed or (!hs.sent_flight) {
@@ -3905,6 +5264,71 @@ impl ServerHandshake {
         RecordCipher.zeroize(inout hs.read_cipher)
         var local_hs_buf = Vec.[u8].new()
         var local_hs_pos: usize = 0usize
+        let suite = hs.cipher_suite
+        var peer_authenticated = hs.resumed_peer_authenticated
+
+        if hs.requested_client_cert {
+            let (cc_type, cc_raw) = read_handshake_msg(inout reader, inout rc, inout local_hs_buf, inout local_hs_pos, true, true, false) catch |e| {
+                RecordCipher.zeroize(inout rc)
+                fail e
+            }
+            if cc_type != HS_CERTIFICATE {
+                RecordCipher.zeroize(inout rc)
+                fail TlsError.UnexpectedMessage
+            }
+            let cc_body = Slice.sub(Vec.as_slice(cc_raw), 4usize, Vec.len(cc_raw))
+            let client_chain = parse_cert_list_body(cc_body, "") catch |e| {
+                RecordCipher.zeroize(inout rc)
+                fail e
+            }
+            Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(cc_raw))
+            if Vec.is_empty(client_chain) {
+                if hs.require_client_cert {
+                    RecordCipher.zeroize(inout rc)
+                    fail TlsError.BadCertificate(x509.X509Error.EmptyChain)
+                }
+            } else {
+                x509.verify_chain_with_options(
+                    Vec.as_slice(client_chain),
+                    Vec.as_slice(hs.client_roots),
+                    hs.client_auth_now_unix_secs,
+                    Option.[Str].None,
+                    x509.VerifyOptions.client_auth(),
+                ) catch |e| {
+                    RecordCipher.zeroize(inout rc)
+                    fail TlsError.BadCertificate(e)
+                }
+                let ch_ccert_hash = suite_hash(suite, Vec.as_slice(hs.transcript))
+                let (ccv_type, ccv_raw) = read_handshake_msg(inout reader, inout rc, inout local_hs_buf, inout local_hs_pos, true, false, false) catch |e| {
+                    RecordCipher.zeroize(inout rc)
+                    fail e
+                }
+                if ccv_type != HS_CERTIFICATE_VERIFY {
+                    RecordCipher.zeroize(inout rc)
+                    fail TlsError.UnexpectedMessage
+                }
+                let ccv_body = Slice.sub(Vec.as_slice(ccv_raw), 4usize, Vec.len(ccv_raw))
+                if Slice.len(ccv_body) < 4usize {
+                    RecordCipher.zeroize(inout rc)
+                    fail TlsError.BadCertificateVerify
+                }
+                let scheme_id = bin.read_u16_be(ccv_body, 0usize)
+                let sig_len = usize.from(bin.read_u16_be(ccv_body, 2usize))
+                if (4usize + sig_len) != Slice.len(ccv_body) {
+                    RecordCipher.zeroize(inout rc)
+                    fail TlsError.BadCertificateVerify
+                }
+                let sig_bytes = Slice.sub(ccv_body, 4usize, 4usize + sig_len)
+                let signed_input = build_cert_verify_input_ctx(CLIENT_CERT_VERIFY_CONTEXT, ch_ccert_hash)
+                if !verify_cert_verify_sig(in client_chain[0usize], scheme_id, Vec.as_slice(signed_input), sig_bytes) {
+                    RecordCipher.zeroize(inout rc)
+                    fail TlsError.BadCertificateVerify
+                }
+                Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(ccv_raw))
+                peer_authenticated = true
+            }
+        }
+
         let (cf_type, cf_raw) = read_handshake_msg(inout reader, inout rc, inout local_hs_buf, inout local_hs_pos, true, true, false) catch |e| {
             RecordCipher.zeroize(inout rc)
             fail e
@@ -3918,8 +5342,8 @@ impl ServerHandshake {
             fail TlsError.UnexpectedMessage
         }
         let cf_body = Slice.sub(Vec.as_slice(cf_raw), 4usize, Vec.len(cf_raw))
-        let suite = hs.cipher_suite
-        let expected_cf = suite_finished_verify_data(suite, in hs.client_hs_secret, in hs.ch_sf_hash) catch |e| {
+        let ch_before_cf_hash = suite_hash(suite, Vec.as_slice(hs.transcript))
+        let expected_cf = suite_finished_verify_data(suite, in hs.client_hs_secret, in ch_before_cf_hash) catch |e| {
             RecordCipher.zeroize(inout rc)
             fail e
         }
@@ -3927,10 +5351,18 @@ impl ServerHandshake {
             RecordCipher.zeroize(inout rc)
             fail TlsError.BadFinished
         }
-        RecordCipher.install_secret_buf(inout rc, suite, in hs.client_ap_secret) catch |e| {
+        Vec.extend_from_slice(inout hs.transcript, Vec.as_slice(cf_raw))
+        let ch_cf_hash = suite_hash(suite, Vec.as_slice(hs.transcript))
+        var res_master = suite_derive_secret(suite, in hs.master_secret, "res master", in ch_cf_hash) catch |e| {
             RecordCipher.zeroize(inout rc)
             fail e
         }
+        RecordCipher.install_secret_buf(inout rc, suite, in hs.client_ap_secret) catch |e| {
+            SecretBuf.zeroize(inout res_master)
+            RecordCipher.zeroize(inout rc)
+            fail e
+        }
+        SecretBuf.zeroize(inout hs.master_secret)
         SecretBuf.zeroize(inout hs.client_hs_secret)
         SecretBuf.zeroize(inout hs.client_ap_secret)
         SecretBuf.zeroize(inout hs.ch_sf_hash)
@@ -3938,13 +5370,18 @@ impl ServerHandshake {
         let wc = hs.write_cipher
         RecordCipher.zeroize(inout hs.write_cipher)
 
-        TlsSession.{
+        let sess = TlsSession.{
             is_server: true,
             cipher_suite: suite,
             negotiated_group: hs.negotiated_group,
             peer_sni: String.from_str(String.as_str(hs.peer_sni)),
             has_negotiated_alpn: hs.has_negotiated_alpn,
             negotiated_alpn: String.from_str(String.as_str(hs.negotiated_alpn)),
+            resumed: hs.resumed,
+            peer_authenticated: peer_authenticated,
+            created_unix_secs: hs.created_unix_secs,
+            resumption_master_secret: res_master,
+            received_tickets: Vec.[SessionTicket].new(),
             read_cipher: rc,
             write_cipher: wc,
             app_read_buf: Vec.[u8].new(),
@@ -3957,6 +5394,8 @@ impl ServerHandshake {
             key_updates_received: 0u32,
             key_updates_sent: 0u32,
         }
+        SecretBuf.zeroize(inout res_master)
+        move sess
     }
 }
 
@@ -4017,7 +5456,7 @@ pub fn perform_server_handshake[S: stream.Read + stream.Write](
         ServerHandshake.abort_handshake(inout hs)
         fail e
     }
-    let session = ServerHandshake.read_client_finish(inout hs, inout transport) catch |e| {
+    let session = ServerHandshake.read_client_finish_stream(inout hs, inout transport) catch |e| {
         ServerHandshake.abort_handshake(inout hs)
         fail e
     }
@@ -4068,6 +5507,47 @@ impl[S: stream.Read + stream.Write] TlsStream[S] {
 
     pub fn negotiated_alpn(in self: Self) -> Option[Str] {
         TlsSession.negotiated_alpn(in self.session)
+    }
+
+    pub fn is_resumed(in self: Self) -> bool {
+        TlsSession.is_resumed(in self.session)
+    }
+
+    pub fn is_peer_authenticated(in self: Self) -> bool {
+        TlsSession.is_peer_authenticated(in self.session)
+    }
+
+    pub fn session_ticket_count(in self: Self) -> usize {
+        TlsSession.session_ticket_count(in self.session)
+    }
+
+    pub fn take_session_tickets(inout self: Self) -> Vec[SessionTicket] {
+        TlsSession.take_session_tickets(inout self.session)
+    }
+
+    pub fn send_new_session_ticket(
+        inout self: Self,
+        ticket_key: [u8; 32],
+        lifetime_secs: u32,
+        now_unix_secs: i64,
+        inout rng: csprng.Csprng,
+    ) needs Alloc fails TlsError {
+        Self.flush_pending_key_update(inout self)?
+        let rec = TlsSession.encode_new_session_ticket(
+            inout self.session,
+            ticket_key,
+            lifetime_secs,
+            now_unix_secs,
+            inout rng,
+        ) catch |e| {
+            Self.zeroize(inout self)
+            fail e
+        }
+        write_all_tls(inout self.inner, Vec.as_slice(rec)) catch |e| {
+            Self.zeroize(inout self)
+            fail e
+        }
+        Self.flush(inout self)?
     }
 
     pub fn is_peer_closed(in self: Self) -> bool {
@@ -4371,7 +5851,129 @@ impl[S: stream.Read + stream.Write] TlsStream[S] {
         }
     }
 
-    // Reads decrypted application bytes and flushes any pending KeyUpdate reply immediately.
+    // Reads one TLS 1.3 record, parsing NewSessionTicket and KeyUpdate messages via TlsSession.
+    fn step_read_record_alloc(inout self: Self, inout dst: view mut [u8]) -> (bool, usize) needs Alloc fails TlsError {
+        let got_sess = TlsSession.drain_app_buf(inout self.session, inout dst)
+        if got_sess > 0usize {
+            return (true, got_sess)
+        }
+        let got_local = Self.drain_stream_buf(inout self, inout dst)
+        if got_local > 0usize {
+            return (true, got_local)
+        }
+        if self.session.peer_closed {
+            return (true, 0usize)
+        }
+        var hdr = Buf5.{ ..zeroed }
+        {
+            var hm = Slice.as_mut(inout hdr.bytes)
+            read_exact_tls(inout self.inner, inout hm) catch |e| {
+                Self.zeroize(inout self)
+                fail e
+            }
+        }
+        if (hdr.bytes[0usize] != CT_APPLICATION_DATA) or (hdr.bytes[1usize] != 0x03u8) or (hdr.bytes[2usize] != 0x03u8) {
+            Self.zeroize(inout self)
+            fail TlsError.InvalidRecord
+        }
+        let rec_len = usize.from(bin.read_u16_be(Slice.as_view(hdr.bytes), 3usize))
+        if (rec_len < 17usize) or (rec_len > MAX_CIPHERTEXT_LEN) {
+            Self.zeroize(inout self)
+            fail TlsError.RecordOverflow
+        }
+        {
+            var tmp = Buf4096.{ ..zeroed }
+            var done: usize = 0usize
+            loop {
+                if done >= rec_len {
+                    break
+                }
+                let rem = rec_len - done
+                let step = if rem < 4096usize { rem } else { 4096usize }
+                {
+                    var sub = Slice.sub(Slice.as_mut(inout tmp.bytes), 0usize, step)
+                    read_exact_tls(inout self.inner, inout sub) catch |e| {
+                        var wipe = Slice.as_mut(inout tmp.bytes)
+                        ct.zeroize(inout wipe)
+                        Self.zeroize(inout self)
+                        fail e
+                    }
+                }
+                {
+                    let dst_buf = Vec.as_mut_slice(inout self.stream_buf)
+                    for i in 0usize..step {
+                        dst_buf[done + i] = tmp.bytes[i]
+                    }
+                }
+                done = done + step
+            }
+            var wipe = Slice.as_mut(inout tmp.bytes)
+            ct.zeroize(inout wipe)
+        }
+        var rc = self.session.read_cipher
+        var inner_type: u8 = 0u8
+        var pt_len: usize = 0usize
+        let ct_len = rec_len - 16usize
+        var tag = Buf16.{ ..zeroed }
+        for i in 0usize..16usize {
+            tag.bytes[i] = self.stream_buf[ct_len + i]
+        }
+        {
+            var ct_mut = Slice.sub(Vec.as_mut_slice(inout self.stream_buf), 0usize, ct_len)
+            let (it, pl) = RecordCipher.decrypt_record_in_place(inout rc, hdr.bytes, inout ct_mut, tag.bytes) catch |e| {
+                RecordCipher.zeroize(inout rc)
+                Self.zeroize(inout self)
+                fail e
+            }
+            inner_type = it
+            pt_len = pl
+        }
+        self.session.read_cipher = rc
+        RecordCipher.zeroize(inout rc)
+
+        var rec_copy = Vec.[u8].with_capacity(pt_len)
+        Vec.extend_from_slice(inout rec_copy, Slice.sub(Vec.as_slice(self.stream_buf), 0usize, pt_len))
+        Self.zeroize_stream_prefix(inout self, pt_len)
+
+        var pending = Vec.[u8].new()
+        let eof = TlsSession.ingest_decrypted_record(
+            inout self.session,
+            inner_type,
+            Vec.as_slice(rec_copy),
+            inout pending,
+        ) catch |e| {
+            if !Vec.is_empty(rec_copy) {
+                var rcm = Vec.as_mut_slice(inout rec_copy)
+                ct.zeroize(inout rcm)
+            }
+            Self.zeroize(inout self)
+            fail e
+        }
+        if !Vec.is_empty(rec_copy) {
+            var rcm = Vec.as_mut_slice(inout rec_copy)
+            ct.zeroize(inout rcm)
+        }
+        if !Vec.is_empty(pending) {
+            write_all_tls(inout self.inner, Vec.as_slice(pending)) catch |e| {
+                Self.zeroize(inout self)
+                fail e
+            }
+            S.flush(inout self.inner) catch |e| {
+                Self.zeroize(inout self)
+                fail TlsError.Io(e)
+            }
+        }
+        if eof {
+            return (true, 0usize)
+        }
+        let got_after = TlsSession.drain_app_buf(inout self.session, inout dst)
+        if got_after > 0usize {
+            return (true, got_after)
+        }
+        (false, 0usize)
+    }
+
+    // Reads decrypted application bytes, captures NewSessionTickets, and flushes pending KeyUpdate replies.
     pub fn read_app(inout self: Self, inout dst: view mut [u8]) -> usize needs Alloc fails TlsError {
         if self.session.failed {
             fail TlsError.Closed
@@ -4386,7 +5988,7 @@ impl[S: stream.Read + stream.Write] TlsStream[S] {
         var zero_app_count: usize = 0usize
         loop {
             Self.flush_pending_key_update(inout self)?
-            let (done, got) = Self.step_read_record_no_alloc(inout self, inout dst)?
+            let (done, got) = Self.step_read_record_alloc(inout self, inout dst)?
             Self.flush_pending_key_update(inout self)?
             if done {
                 return got
@@ -4648,25 +6250,7 @@ fn verify_rfc8448_key_schedule() needs Alloc fails TlsError {
 }
 
 fn dummy_closed_session() -> TlsSession {
-    TlsSession.{
-        is_server: false,
-        cipher_suite: CipherSuite.Aes128GcmSha256,
-        negotiated_group: NamedGroup.X25519,
-        peer_sni: String.new(),
-        has_negotiated_alpn: false,
-        negotiated_alpn: String.new(),
-        read_cipher: RecordCipher.inactive(),
-        write_cipher: RecordCipher.inactive(),
-        app_read_buf: Vec.[u8].new(),
-        app_read_pos: 0usize,
-        post_hs_buf: Vec.[u8].new(),
-        post_hs_pos: 0usize,
-        peer_closed: true,
-        self_closed: true,
-        failed: true,
-        key_updates_received: 0u32,
-        key_updates_sent: 0u32,
-    }
+    TlsSession.closed()
 }
 
 fn build_test_server_hello(
@@ -4765,6 +6349,10 @@ fn verify_tls13_handshake_and_attacks() needs Alloc fails TlsError {
                 preferred_group: NamedGroup.X25519,
                 preferred_cipher: CipherSuite.ChaCha20Poly1305Sha256,
                 alpn_protocols: Vec.[String].new(),
+                has_resumption_ticket: false,
+                resumption_ticket: SessionTicket.empty(),
+                client_cert_chain_der: Vec.[Vec[u8]].new(),
+                client_key: StoredPrivateKey.empty(),
             }
         }
         assert(saw_empty_sni)
@@ -4783,6 +6371,10 @@ fn verify_tls13_handshake_and_attacks() needs Alloc fails TlsError {
                 preferred_group: NamedGroup.X25519,
                 preferred_cipher: CipherSuite.ChaCha20Poly1305Sha256,
                 alpn_protocols: Vec.[String].new(),
+                has_resumption_ticket: false,
+                resumption_ticket: SessionTicket.empty(),
+                client_cert_chain_der: Vec.[Vec[u8]].new(),
+                client_key: StoredPrivateKey.empty(),
             }
         }
         assert(saw_long_sni)

@@ -707,25 +707,7 @@ fn run_e2e() needs Alloc {
             Vec.as_slice(c_cfg.trust_anchors),
         ) catch |e| {
             saw_dg = tls13.TlsError.eq(in e, in tls13.TlsError.DowngradeDetected)
-            tls13.TlsSession.{
-                is_server: false,
-                cipher_suite: tls13.CipherSuite.Aes128GcmSha256,
-                negotiated_group: tls13.NamedGroup.X25519,
-                peer_sni: String.new(),
-                has_negotiated_alpn: false,
-                negotiated_alpn: String.new(),
-                read_cipher: tls13.RecordCipher.inactive(),
-                write_cipher: tls13.RecordCipher.inactive(),
-                app_read_buf: Vec.[u8].new(),
-                app_read_pos: 0usize,
-                post_hs_buf: Vec.[u8].new(),
-                post_hs_pos: 0usize,
-                peer_closed: true,
-                self_closed: true,
-                failed: true,
-                key_updates_received: 0u32,
-                key_updates_sent: 0u32,
-            }
+            tls13.TlsSession.closed()
         }
         assert(saw_dg)
         tls13.ServerHandshake.zeroize(inout s_hs)
@@ -779,25 +761,7 @@ fn run_e2e() needs Alloc {
         var saw_fin_reject = false
         let _ = tls13.ServerHandshake.read_client_finish(inout s_hs, inout c2s) catch |e| {
             saw_fin_reject = tls13.TlsError.eq(in e, in tls13.TlsError.DecryptError)
-            tls13.TlsSession.{
-                is_server: true,
-                cipher_suite: tls13.CipherSuite.Aes128GcmSha256,
-                negotiated_group: tls13.NamedGroup.X25519,
-                peer_sni: String.new(),
-                has_negotiated_alpn: false,
-                negotiated_alpn: String.new(),
-                read_cipher: tls13.RecordCipher.inactive(),
-                write_cipher: tls13.RecordCipher.inactive(),
-                app_read_buf: Vec.[u8].new(),
-                app_read_pos: 0usize,
-                post_hs_buf: Vec.[u8].new(),
-                post_hs_pos: 0usize,
-                peer_closed: true,
-                self_closed: true,
-                failed: true,
-                key_updates_received: 0u32,
-                key_updates_sent: 0u32,
-            }
+            tls13.TlsSession.closed()
         }
         assert(saw_fin_reject)
         tls13.TlsSession.zeroize(inout c_sess)

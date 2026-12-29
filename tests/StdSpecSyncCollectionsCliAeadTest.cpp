@@ -510,6 +510,7 @@ fn verify_aead_and_poly1305_spec() needs Alloc {
         match e {
             .AuthFailed => assert(false),
             .InputTooLong => assert(false),
+            .InvalidIv => assert(false),
         }
         (Vec.[u8].new(), (Tag16.{ ..zeroed }).bytes)
     }
@@ -520,6 +521,7 @@ fn verify_aead_and_poly1305_spec() needs Alloc {
         match e {
             .AuthFailed => assert(false),
             .InputTooLong => assert(false),
+            .InvalidIv => assert(false),
         }
         (Vec.[u8].new(), (Tag16.{ ..zeroed }).bytes)
     }
@@ -537,6 +539,7 @@ fn verify_aead_and_poly1305_spec() needs Alloc {
             match e {
                 .AuthFailed => assert(false),
                 .InputTooLong => assert(false),
+                .InvalidIv => assert(false),
             }
             (Tag16.{ ..zeroed }).bytes
         }
@@ -545,6 +548,7 @@ fn verify_aead_and_poly1305_spec() needs Alloc {
             match e {
                 .AuthFailed => assert(false),
                 .InputTooLong => assert(false),
+                .InvalidIv => assert(false),
             }
         }
     }
@@ -557,6 +561,7 @@ fn verify_aead_and_poly1305_spec() needs Alloc {
             match e {
                 .AuthFailed => assert(false),
                 .InputTooLong => assert(false),
+                .InvalidIv => assert(false),
             }
             (Tag16.{ ..zeroed }).bytes
         }
@@ -565,6 +570,7 @@ fn verify_aead_and_poly1305_spec() needs Alloc {
             match e {
                 .AuthFailed => assert(false),
                 .InputTooLong => assert(false),
+                .InvalidIv => assert(false),
             }
         }
     }
@@ -577,6 +583,7 @@ fn verify_aead_and_poly1305_spec() needs Alloc {
             match e {
                 .AuthFailed => assert(false),
                 .InputTooLong => assert(false),
+                .InvalidIv => assert(false),
             }
             (Tag16.{ ..zeroed }).bytes
         }
@@ -585,6 +592,7 @@ fn verify_aead_and_poly1305_spec() needs Alloc {
             match e {
                 .AuthFailed => assert(false),
                 .InputTooLong => assert(false),
+                .InvalidIv => assert(false),
             }
         }
     }
