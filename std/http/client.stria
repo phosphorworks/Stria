@@ -805,11 +805,12 @@ pub struct ClientConfig {
     keep_alive: bool,
     user_agent: String,
     trust_anchors: Vec[x509.Certificate],
+    use_system_roots: bool,
     now_unix_secs_override: Option[i64],
 }
 
 impl ClientConfig {
-    // Returns the default HttpClient configuration.
+    // Returns the default HttpClient configuration using OS system roots when no custom roots are set.
     pub fn default() -> Self needs Alloc {
         Self.{
             max_redirects: DEFAULT_MAX_REDIRECTS,
@@ -821,8 +822,36 @@ impl ClientConfig {
             keep_alive: true,
             user_agent: String.from_str("stria-http/1.0"),
             trust_anchors: Vec.[x509.Certificate].new(),
+            use_system_roots: true,
             now_unix_secs_override: Option.[i64].None,
         }
+    }
+
+    // Creates a default ClientConfig preloaded with OS system root CA certificates.
+    pub fn with_system_roots() -> Self needs Alloc fails ClientError {
+        var cfg = Self.default()
+        let _ = Self.add_system_roots(inout cfg)?
+        move cfg
+    }
+
+    // Loads OS system root CA certificates into cfg and returns the count added.
+    pub fn add_system_roots(inout cfg: Self) -> usize needs Alloc fails ClientError {
+        var roots = x509.load_system_roots() catch |e| {
+            fail ClientError.TlsFailed(tls13.TlsError.BadCertificate(e))
+        }
+        let added = Vec.len(roots)
+        loop {
+            match Vec.pop(inout roots) {
+                .Some(c) => Vec.push(inout cfg.trust_anchors, move c),
+                .None => { break }
+            }
+        }
+        added
+    }
+
+    // Controls whether HTTPS automatically loads OS system roots when trust_anchors is empty.
+    pub fn set_use_system_roots(inout cfg: Self, enabled: bool) {
+        cfg.use_system_roots = enabled
     }
 
     // Adds a parsed X.509 trust anchor certificate for HTTPS verification.
@@ -989,13 +1018,30 @@ fn upgrade_tcp_to_tls(
         let _ = tcp.TcpStream.close(inout sock)
         fail ClientError.TlsFailed(e)
     }
-    for i in 0usize..Vec.len(cfg.trust_anchors) {
-        let der = x509.Certificate.der_bytes(in cfg.trust_anchors[i])
-        let cloned = x509.parse_der(der) catch |e| {
+    tls13.ClientConfig.add_alpn_protocol(inout tls_cfg, "http/1.1") catch |e| {
+        let _ = tcp.TcpStream.close(inout sock)
+        fail ClientError.TlsFailed(e)
+    }
+    if !Vec.is_empty(cfg.trust_anchors) {
+        for i in 0usize..Vec.len(cfg.trust_anchors) {
+            let der = x509.Certificate.der_bytes(in cfg.trust_anchors[i])
+            let cloned = x509.parse_der(der) catch |e| {
+                let _ = tcp.TcpStream.close(inout sock)
+                fail ClientError.TlsFailed(tls13.TlsError.BadCertificate(e))
+            }
+            tls13.ClientConfig.add_trust_anchor(inout tls_cfg, move cloned)
+        }
+    } else if cfg.use_system_roots {
+        var sys_roots = x509.load_system_roots() catch |e| {
             let _ = tcp.TcpStream.close(inout sock)
             fail ClientError.TlsFailed(tls13.TlsError.BadCertificate(e))
         }
-        tls13.ClientConfig.add_trust_anchor(inout tls_cfg, move cloned)
+        loop {
+            match Vec.pop(inout sys_roots) {
+                .Some(c) => tls13.ClientConfig.add_trust_anchor(inout tls_cfg, move c),
+                .None => { break }
+            }
+        }
     }
     var rng = csprng.Csprng.from_os_entropy() catch |_| {
         let _ = tcp.TcpStream.close(inout sock)
@@ -2213,6 +2259,7 @@ fn verify_loopback_http_and_https_client() needs Alloc, Tasks {
 
         // Untrusted HTTPS client (empty trust anchors) rejects with TlsFailed(BadCertificate(UntrustedRoot)).
         var cfg_bad = ClientConfig.default()
+        ClientConfig.set_use_system_roots(inout cfg_bad, false)
         ClientConfig.set_now_unix_secs(inout cfg_bad, now_valid)
         var bad_cli = HttpClient.with_config(move cfg_bad)
         var saw_untrusted = false

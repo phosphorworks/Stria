@@ -319,6 +319,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/StdOsRaceTest.cpp
         tests/StdCryptoTest.cpp
         tests/StdCryptoRsaP384Test.cpp
+        tests/StdTls13X509FullSpecTest.cpp
         tests/StdNetProtocolsTest.cpp
         tests/TraitsImplTest.cpp
         tests/FunctionalIterTest.cpp
