@@ -18,9 +18,9 @@ Stria targets real-time systems workloads such as compositors, GPU renderers, te
 | Generational handles and hot/cold SoA tables | Built-in `table` with 64-byte aligned hot columns, `cold` slabs, 64-bit `Id[T]` and forest-verified `Table.walk_topology` |
 | Per-frame bump arenas and single-allocation slabs | Lexical `with Scratch = inout arena` with static region IDs `R_k` and monotonic `BlockLayout` |
 | Exact bit, GPU and cache-line layouts | `@flat`, `@zero_pad`, `BitValid`, `ZeroValid`, `@packed`, `@layout(std140 \| std430)`, `@align(cacheline)`, `u32_le`, `u32_be`, `@abi_hash` |
-| Defined arithmetic and explicit atomics | `in a: Atomic[T]` with mandatory ordering, all-profile trapping scalar math, explicit `+%`/`+|` for integer SIMD and `@kernel`, `FP_CONTRACT OFF` |
+| Defined arithmetic and explicit atomics | `in a: Atomic[T]` with mandatory ordering, all-profile trapping scalar math, explicit `+%`/`+|` for integer SIMD and `@compute`, `FP_CONTRACT OFF` |
 | Zero-allocation callbacks and C/C++ interop | 7-type closure lattice, `defer`/`errdefer`, opt-in `linear` tokens, manifest-gated `ffi_modules`, `overlay c` and `overlay cpp` |
-| Portable SIMD and dual CPU/SPIR-V compute | First-class `vec[T, N]` and `@kernel(fp = .exact \| .fast_gpu)` |
+| Portable SIMD and dual CPU/SPIR-V compute | First-class `vec[T, N]` and `@compute(fp = .exact \| .fast_gpu)` |
 | Low build memory and layer firewalls | Acyclic file-as-module compilation, transitive `[[dep_rules]]` in `stria.toml`, `@opt(speed)` and `--no-tests=error` |
 
 ## Core soundness architecture
@@ -101,10 +101,10 @@ Other C++ classes box behind opaque `void*` handles with non-owning `view` types
 maps to `view [u8]`. C++ methods default to `inout` and `@thread_confined`. Exceptions map to fixed-size `Plain`
 `CppError`.
 
-`@kernel` compute shaders are barrier-free in v0. `@kernel(fp = .exact)` emits `NoContraction`,
-`SignedZeroInfNanPreserve 32`, `RoundingModeRTE 32` and `DenormFlushToZero 32`. `Kernel.dispatch_cpu` executes
-deterministically on one thread. GPU buffer and push types must satisfy `ZeroValid` and forbid `bool`, `usize` and
-closed Stria enums.
+`@compute` shaders are barrier-free in v0 and emit Vulkan 1.2 SPIR-V 1.5. `@compute(fp = .exact)` emits
+`NoContraction`, `SignedZeroInfNanPreserve 32`, `RoundingModeRTE 32` and `DenormFlushToZero 32`.
+`Shader.dispatch_cpu` executes storage-and-push compute shaders deterministically on one thread. GPU buffer and
+push types must satisfy `ZeroValid` and forbid `bool`, `usize` and closed Stria enums.
 
 ## Compiler pipeline
 
@@ -117,7 +117,7 @@ flowchart LR
     IR["Unified SoA RVSDG IR<br/>Hash-consed CSE, state edges"]
     BE1["C backend (--backend=c)<br/>ISO C11 + C++23 FFI bridges"]
     BE2["Native backend (default)<br/>ELF64, Wasm, PE, Mach-O"]
-    GPU["@kernel dual target<br/>SPIR-V + CPU runner"]
+    GPU["@compute/@vertex/@fragment<br/>SPIR-V 1.5 + CPU runner"]
 
     SRC --> FE --> CHK
     CHK --> ORACLE

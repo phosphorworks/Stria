@@ -2424,7 +2424,7 @@ bool TypePool::isKernelGpuLegalType(TypeId id, std::string* reasonOut, bool insi
             return false;
         default:
             if (reasonOut) {
-                *reasonOut = "type is not legal in GPU @kernel buffers or push constants";
+                *reasonOut = "type is not legal in GPU shader buffers or push constants";
             }
             return false;
         }

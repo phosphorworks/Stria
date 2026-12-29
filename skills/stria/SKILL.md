@@ -1,6 +1,6 @@
 ---
 name: stria
-description: "Write, check, format, lint, test, and build Stria programs and libraries. Covers CLI commands, ownership and borrowing, capabilities, Table and Id, compute kernels, C and C++ interop, and C library emission. Use when: stria, .stria, stria.toml, cimport, cppimport, overlay, @kernel."
+description: "Write, check, format, lint, test, and build Stria programs and libraries. Covers CLI commands, ownership and borrowing, capabilities, Table and Id, GPU shaders, C and C++ interop, and C library emission. Use when: stria, .stria, stria.toml, cimport, cppimport, overlay, @compute, @vertex, @fragment."
 ---
 
 <!-- SPDX-FileCopyrightText: 2026 Phosphor Works Team -->
@@ -63,14 +63,14 @@ Define Structure-of-Arrays storage with `table` and reference rows with 64-bit `
 - Stale `Id[T]` handles return `.None` after removal or slot reuse.
 - Project disjoint columns (`in t.col.vel`, `inout t.col.pos`) inside `Table.each` and `Table.par_each` for alias-free iteration.
 
-## Compute kernels
+## GPU shaders
 
-Mark data-parallel GPU and CPU compute functions with `@kernel`.
+Mark data-parallel GPU and CPU compute functions with `@compute`, and graphics shaders with `@vertex` or `@fragment`.
 
 - Annotate storage structs with `@flat @zero_pad @layout(std430)` and use GPU-legal `ZeroValid` types.
-- Use wrapping or saturating integer operators (`+%`, `-%`, `*%`, `+|`, `-|`) inside `@kernel` bodies.
-- Run kernels deterministically on the CPU with `Kernel.dispatch_cpu` for tests and reference checks.
-- Retrieve embedded SPIR-V words with `Kernel.spirv(kernel_fn)` and push constant layouts with `Kernel.Push[kernel_fn]`.
+- Use wrapping or saturating integer operators (`+%`, `-%`, `*%`, `+|`, `-|`) inside shader bodies.
+- Run storage-and-push compute shaders deterministically on the CPU with `Shader.dispatch_cpu` for tests.
+- Retrieve embedded Vulkan 1.2 SPIR-V 1.5 words with `Shader.spirv(shader_fn)` and push layouts with `Shader.Push[shader_fn]`.
 
 ## C and C++ interop
 

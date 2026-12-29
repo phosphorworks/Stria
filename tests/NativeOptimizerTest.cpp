@@ -167,11 +167,11 @@ SpirvArrayLengthStats inspectSpirvArrayLengths(const std::vector<uint32_t>& word
     return stats;
 }
 
-void validateSpirvWithVulkan11(const std::vector<uint32_t>& words, const char* label)
+void validateSpirvWithVulkan12(const std::vector<uint32_t>& words, const char* label)
 {
     ASSERT_GE(words.size(), 5U) << label;
     EXPECT_EQ(words[0], 0x07230203U) << label;
-    EXPECT_EQ(words[1], 0x00010300U) << label;
+    EXPECT_EQ(words[1], 0x00010500U) << label;
 
     if (!StriaTest::hasExecutableInPath("spirv-val")) {
         return;
@@ -186,7 +186,7 @@ void validateSpirvWithVulkan11(const std::vector<uint32_t>& words, const char* l
                   static_cast<std::streamsize>(words.size() * sizeof(uint32_t)));
         ASSERT_TRUE(out.good());
     }
-    const ProcResult valRes = runCommand({"spirv-val", "--target-env", "vulkan1.1", spvPath.string()});
+    const ProcResult valRes = runCommand({"spirv-val", "--target-env", "vulkan1.2", spvPath.string()});
     if (valRes.exitCode != 0 && StriaTest::hasExecutableInPath("spirv-dis")) {
         const ProcResult disRes = runCommand({"spirv-dis", spvPath.string()});
         ADD_FAILURE() << "spirv-val failed for " << label << "\nstderr:\n"
@@ -448,7 +448,7 @@ struct Params {
     iters: u32,
 }
 
-@kernel(wg = (64, 1, 1), fp = .exact)
+@compute(wg = (64, 1, 1), fp = .exact)
 fn loop_slice_len(gid: u32, p: Params, src: view [f32], dst: view mut [f32]) {
     var acc: f32 = 0.0f32
     var i: u32 = 0u32
@@ -472,7 +472,7 @@ fn loop_slice_len(gid: u32, p: Params, src: view [f32], dst: view mut [f32]) {
 }
 
 fn main() -> i32 {
-    let spv = Kernel.spirv(loop_slice_len)
+    let spv = Shader.spirv(loop_slice_len)
     if Slice.len(spv) >= 5usize { 0 } else { 1 }
 }
 )";
@@ -501,7 +501,7 @@ fn main() -> i32 {
     EXPECT_EQ(stats.totalArrayLengths, 2U);
     EXPECT_EQ(stats.entryBlockArrayLengths, 2U);
     EXPECT_EQ(stats.nonEntryArrayLengths, 0U);
-    ASSERT_NO_FATAL_FAILURE(validateSpirvWithVulkan11(spv.words, "cpp_hoisted_loop_slice_len"));
+    ASSERT_NO_FATAL_FAILURE(validateSpirvWithVulkan12(spv.words, "cpp_hoisted_loop_slice_len"));
 
 #if defined(__linux__) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
@@ -526,7 +526,7 @@ fn main() -> i32 {
     EXPECT_EQ(shStats.entryBlockArrayLengths, 2U);
     EXPECT_EQ(shStats.nonEntryArrayLengths, 0U);
     EXPECT_EQ(selfHostWords, spv.words) << "C++ and self-hosted SPIR-V emitters diverged";
-    ASSERT_NO_FATAL_FAILURE(validateSpirvWithVulkan11(selfHostWords, "selfhost_hoisted_loop_slice_len"));
+    ASSERT_NO_FATAL_FAILURE(validateSpirvWithVulkan12(selfHostWords, "selfhost_hoisted_loop_slice_len"));
 #endif
 }
 

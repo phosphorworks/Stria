@@ -3647,7 +3647,7 @@ QueryResult queryIr(const IrQueryOptions& opts)
                                                                       : "compute";
             stagePrefix = (ki.stage == ShaderStage::Vertex) ? "@vertex "
                 : (ki.stage == ShaderStage::Fragment)       ? "@fragment "
-                                                            : "@kernel ";
+                                                            : "@compute ";
             json += ",\"stage\":\"" + std::string(stageName) + "\",\"workgroup\":[" + std::to_string(ki.wgX) + ","
                 + std::to_string(ki.wgY) + "," + std::to_string(ki.wgZ)
                 + "],\"fp_mode\":" + (ki.fpMode == KernelFpMode::Exact ? "\"exact\"" : "\"fast_gpu\"");

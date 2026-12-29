@@ -5606,6 +5606,20 @@ private:
         return "0";
     }
 
+    static bool isGpuOnlyShader(const KernelInfo& ki)
+    {
+        if (ki.stage != ShaderStage::Compute) {
+            return true;
+        }
+        for (const auto& b : ki.bindings) {
+            if (b.kind == KernelParamBinding::Kind::UniformBuffer || b.kind == KernelParamBinding::Kind::Sampler2D
+                || b.kind == KernelParamBinding::Kind::Sampler2DArray) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void emitKernelSpirvData()
     {
         m_kernelSpirvWordCounts.assign(m_sema.kernels.size(), 0U);
@@ -5621,13 +5635,13 @@ private:
             const auto it = fnIdxToRvsdg.find(kinfo.fnIdx);
             if (it == fnIdxToRvsdg.end()) {
                 m_diags.error("E_EMIT_SPIRV", m_ast.spans[m_sema.fns[kinfo.fnIdx].declNode],
-                              "failed to locate lowered RVSDG for '@kernel'");
+                              "failed to locate lowered RVSDG for shader");
                 continue;
             }
             const SpirvEmitResult sr = emitKernelSpirv(m_rvsdg, it->second, m_sema, m_strings);
             if (!sr.ok || sr.words.empty()) {
                 m_diags.error("E_EMIT_SPIRV", m_ast.spans[m_sema.fns[kinfo.fnIdx].declNode],
-                              sr.error.empty() ? "failed to emit SPIR-V binary for '@kernel'" : sr.error);
+                              sr.error.empty() ? "failed to emit SPIR-V binary for shader" : sr.error);
                 continue;
             }
             m_kernelSpirvWordCounts[ki] = static_cast<uint32_t>(sr.words.size());
@@ -5952,8 +5966,7 @@ private:
             if (!fn.hasBody) {
                 continue;
             }
-            if (fn.isKernel && fn.kernelIdx < m_sema.kernels.size()
-                && m_sema.kernels[fn.kernelIdx].stage != ShaderStage::Compute) {
+            if (fn.isKernel && fn.kernelIdx < m_sema.kernels.size() && isGpuOnlyShader(m_sema.kernels[fn.kernelIdx])) {
                 continue;
             }
             emitFnSignature(fnIdx, m_out, /*isProto=*/true);
@@ -7119,8 +7132,7 @@ private:
             if (!fn.hasBody) {
                 continue;
             }
-            if (fn.isKernel && fn.kernelIdx < m_sema.kernels.size()
-                && m_sema.kernels[fn.kernelIdx].stage != ShaderStage::Compute) {
+            if (fn.isKernel && fn.kernelIdx < m_sema.kernels.size() && isGpuOnlyShader(m_sema.kernels[fn.kernelIdx])) {
                 continue;
             }
             if (fn.isCppBridge) {

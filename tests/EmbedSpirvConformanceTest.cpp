@@ -755,7 +755,7 @@ fn vs(@location(0) p: f32x3) -> VOut {
         EXPECT_TRUE(u.hasCode("E_SEMA_KERNEL_CAP"));
     }
 
-    // 4. Reject gpu.dpdx in @vertex and gpu.dpdy in @kernel.
+    // 4. Reject gpu.dpdx in @vertex and gpu.dpdy in @compute.
     {
         const auto uv = checkShaderSource(R"STRIA(
 module bad_v_deriv
@@ -771,7 +771,7 @@ fn vs(@location(0) p: f32x3) -> VOut {
 
         const auto uk = checkShaderSource(R"STRIA(
 module bad_k_deriv
-@kernel(wg = (4, 1, 1), fp = .exact)
+@compute(wg = (4, 1, 1), fp = .exact)
 fn ks(gid: u32, dst: view mut [f32]) {
     if gid < Slice.len(dst) {
         dst[gid] = gpu.dpdy(f32.from(gid))
@@ -1025,14 +1025,14 @@ TEST(EmbedSpirvConformanceTest, DualCompilerSpirvByteParityAndC11DispatchCpu)
     EXPECT_NE(rBadDiv.exitCode, 0);
     EXPECT_NE(rBadDiv.stderrText.find("E_SEMA_KERNEL_UNSUPPORTED"), std::string::npos) << rBadDiv.stderrText;
 
-    // 3. Verify Kernel.dispatch_cpu C11 execution of gpu.* math intrinsics.
+    // 3. Verify Shader.dispatch_cpu C11 execution of gpu.* math intrinsics.
     const auto kSrc = tmpDir / "gpu_math_cpu.stria";
     ASSERT_TRUE(writeTextFile(kSrc, R"STRIA(
 module gpu_math_cpu
 
 import std/io as io
 
-@kernel(wg = (1, 1, 1), fp = .exact)
+@compute(wg = (1, 1, 1), fp = .exact)
 fn math_kernel(gid: u32, out_f: view mut [f32], out_i: view mut [i32]) {
     if gid == 0u32 {
         out_f[0usize] = gpu.abs(-3.5f32)
@@ -1100,7 +1100,7 @@ fn main() {
         0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
     ]
     var ibuf: [i32; 7] = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]
-    Kernel.dispatch_cpu(math_kernel, (1u32, 1u32, 1u32), Slice.as_mut(inout fbuf), Slice.as_mut(inout ibuf))
+    Shader.dispatch_cpu(math_kernel, (1u32, 1u32, 1u32), Slice.as_mut(inout fbuf), Slice.as_mut(inout ibuf))
     assert(near(fbuf[0usize], 3.5f32))
     assert(near(fbuf[1usize], 2.0f32))
     assert(near(fbuf[2usize], 5.0f32))

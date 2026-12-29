@@ -132,11 +132,11 @@ uint32_t countSpirvOp(const std::vector<uint32_t>& words, uint16_t targetOp)
     return count;
 }
 
-void validateSpirvWithVulkan11(const std::vector<uint32_t>& words, const char* label)
+void validateSpirvWithVulkan12(const std::vector<uint32_t>& words, const char* label)
 {
     ASSERT_GE(words.size(), 5U) << label;
     EXPECT_EQ(words[0], 0x07230203U) << label;
-    EXPECT_EQ(words[1], 0x00010300U) << label;
+    EXPECT_EQ(words[1], 0x00010500U) << label;
 
     if (!StriaTest::hasExecutableInPath("spirv-val")) {
         return;
@@ -151,7 +151,7 @@ void validateSpirvWithVulkan11(const std::vector<uint32_t>& words, const char* l
                   static_cast<std::streamsize>(words.size() * sizeof(uint32_t)));
         ASSERT_TRUE(out.good());
     }
-    const ProcResult valRes = runCommand({"spirv-val", "--target-env", "vulkan1.1", spvPath.string()});
+    const ProcResult valRes = runCommand({"spirv-val", "--target-env", "vulkan1.2", spvPath.string()});
     if (valRes.exitCode != 0 && StriaTest::hasExecutableInPath("spirv-dis")) {
         const ProcResult disRes = runCommand({"spirv-dis", spvPath.string()});
         ADD_FAILURE() << "spirv-val failed for " << label << "\nstderr:\n"
@@ -172,7 +172,7 @@ struct Params {
     n: u32,
 }
 
-@kernel(wg = (64, 1, 1), fp = .exact)
+@compute(wg = (64, 1, 1), fp = .exact)
 fn cse_kernel(gid: u32, p: Params, src: view [f32], dst: view mut [f32]) {
     if gid < u32.trunc(Slice.len(src)) {
         let a = src[gid]
@@ -190,7 +190,7 @@ fn cse_kernel(gid: u32, p: Params, src: view [f32], dst: view mut [f32]) {
 }
 
 fn main() -> i32 {
-    let spv = Kernel.spirv(cse_kernel)
+    let spv = Shader.spirv(cse_kernel)
     if Slice.len(spv) >= 5usize { 0 } else { 1 }
 }
 )";
@@ -508,7 +508,7 @@ TEST(NativeTortureTest, SpirvCseDceValid)
     EXPECT_EQ(countSpirvOp(spv.words, kOpFAdd), 4U);
     EXPECT_EQ(countSpirvOp(spv.words, kOpULessThan), 3U);
     EXPECT_GE(countSpirvOp(spv.words, kOpPhi), 1U);
-    ASSERT_NO_FATAL_FAILURE(validateSpirvWithVulkan11(spv.words, "cpp_cse_dce_kernel"));
+    ASSERT_NO_FATAL_FAILURE(validateSpirvWithVulkan12(spv.words, "cpp_cse_dce_kernel"));
 }
 
 #if defined(__linux__) && defined(__x86_64__)
@@ -566,7 +566,7 @@ TEST(NativeTortureTest, NativeVsC11TortureSelfHostFixedPointAndEmitCParity)
         std::vector<uint32_t> selfHostWords;
         ASSERT_TRUE(extractSpirvWordsFromGeneratedC(emittedCSrc, selfHostWords));
         EXPECT_EQ(selfHostWords, cppSpv.words) << "C++ and self-hosted SPIR-V CSE/DCE output diverged";
-        ASSERT_NO_FATAL_FAILURE(validateSpirvWithVulkan11(selfHostWords, "selfhost_cse_dce_kernel"));
+        ASSERT_NO_FATAL_FAILURE(validateSpirvWithVulkan12(selfHostWords, "selfhost_cse_dce_kernel"));
     }
 
     // 2. Verify 3-generation byte-for-byte native self-host fixed point under empty PATH.
