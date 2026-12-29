@@ -198,6 +198,49 @@ pub const TGT_WEAK_BOX_UPGRADE: u8 = 177u8
 pub const TGT_WEAK_BOX_STRONG_COUNT: u8 = 178u8
 pub const TGT_WEAK_BOX_WEAK_COUNT: u8 = 179u8
 pub const TGT_WEAK_BOX_PTR_EQ: u8 = 180u8
+pub const TGT_BUILTIN_EPRINT: u8 = 181u8
+pub const TGT_SCOPE_CANCEL: u8 = 182u8
+pub const TGT_SCOPE_CANCELLED: u8 = 183u8
+pub const TGT_BUILTIN_ERROR_TRACE_LEN: u8 = 184u8
+pub const TGT_BUILTIN_ERROR_TRACE_PRINT: u8 = 185u8
+pub const TGT_RNG_OP: u8 = 186u8
+pub const TGT_TEMP_VEC_IS_EMPTY: u8 = 187u8
+pub const TGT_TEMP_VEC_CAPACITY: u8 = 188u8
+pub const TGT_TEMP_VEC_POP: u8 = 189u8
+pub const TGT_TEMP_VEC_CLEAR: u8 = 190u8
+pub const TGT_TEMP_VEC_RESERVE: u8 = 191u8
+pub const TGT_TEMP_VEC_RESIZE: u8 = 192u8
+pub const TGT_TEMP_VEC_EXTEND_FROM_SLICE: u8 = 193u8
+pub const TGT_TEMP_VEC_FIRST: u8 = 194u8
+pub const TGT_TEMP_VEC_LAST: u8 = 195u8
+pub const TGT_TEMP_VEC_GET: u8 = 196u8
+pub const TGT_TEMP_VEC_INSERT: u8 = 197u8
+pub const TGT_TEMP_VEC_REMOVE: u8 = 198u8
+pub const TGT_TEMP_VEC_SWAP_REMOVE: u8 = 199u8
+pub const TGT_TEMP_VEC_TRUNCATE: u8 = 200u8
+pub const TGT_TEMP_VEC_RETAIN: u8 = 201u8
+pub const TGT_BUMP_ARENA_USED_BYTES: u8 = 202u8
+pub const TGT_BUMP_ARENA_CAPACITY: u8 = 203u8
+pub const TGT_BUMP_ARENA_REMAINING: u8 = 204u8
+pub const TGT_TABLE_RESERVE: u8 = 205u8
+pub const TGT_TABLE_CAPACITY: u8 = 206u8
+pub const TGT_TABLE_IS_EMPTY: u8 = 207u8
+pub const TGT_TABLE_CLEAR: u8 = 208u8
+pub const TGT_CSTR_OP: u8 = 209u8
+
+// Sub-operation ids for TGT_RNG_OP.
+pub const RNG_OP_RANGE_U64: u32 = 0u32
+pub const RNG_OP_UNIFORM_U64: u32 = 1u32
+pub const RNG_OP_UNIFORM_I64: u32 = 2u32
+pub const RNG_OP_NEXT_F64: u32 = 3u32
+pub const RNG_OP_NEXT_BOOL: u32 = 4u32
+pub const RNG_OP_FILL_BYTES: u32 = 5u32
+
+// Sub-operation ids for TGT_CSTR_OP.
+pub const CSTR_OP_LEN: u32 = 0u32
+pub const CSTR_OP_AS_BYTES: u32 = 1u32
+pub const CSTR_OP_AS_BYTES_WITH_NUL: u32 = 2u32
+pub const CSTR_OP_TO_STR: u32 = 3u32
 
 // Kernel parameter binding kinds.
 pub const KPARAM_GLOBAL_ID_VEC3: u8 = 0u8
@@ -573,6 +616,14 @@ pub struct WithAllocBindInfo {
 }
 
 @flat
+pub struct ScopeSpawnInfo {
+    task_type: u32,
+    fn_type: u32,
+    fn_arg_expr: u32,
+    direct_lambda_id: u32,
+}
+
+@flat
 pub struct ThreadSpawnInfo {
     handle_type: u32,
     fn_type: u32,
@@ -616,6 +667,7 @@ pub struct SemaResult {
     table_eaches: Vec[TableEachInfo],
     fmt_calls: stable_vec.StableVec[FmtCallInfo],
     with_alloc_binds: Vec[WithAllocBindInfo],
+    scope_spawns: Vec[ScopeSpawnInfo],
     thread_spawns: Vec[ThreadSpawnInfo],
     arc_box_withs: Vec[ArcBoxWithInfo],
     kernels: Vec[KernelInfo],
@@ -628,6 +680,7 @@ pub struct SemaResult {
     entry_main_fn_idx: u32,
     uses_syscall: bool,
     uses_atomics: bool,
+    uses_concurrency: bool,
     uses_threads: bool,
 }
 
@@ -713,6 +766,7 @@ pub fn make_sema_result(node_count: usize, entry_mod: u32) -> SemaResult needs A
         table_eaches: Vec.[TableEachInfo].new(),
         fmt_calls: stable_vec.StableVec.[FmtCallInfo].new(),
         with_alloc_binds: Vec.[WithAllocBindInfo].new(),
+        scope_spawns: Vec.[ScopeSpawnInfo].new(),
         thread_spawns: Vec.[ThreadSpawnInfo].new(),
         arc_box_withs: Vec.[ArcBoxWithInfo].new(),
         kernels: Vec.[KernelInfo].new(),
@@ -724,6 +778,7 @@ pub fn make_sema_result(node_count: usize, entry_mod: u32) -> SemaResult needs A
         entry_main_fn_idx: INVALID_INDEX,
         uses_syscall: false,
         uses_atomics: false,
+        uses_concurrency: false,
         uses_threads: false,
     }
 }
@@ -1409,7 +1464,7 @@ pub fn check_ffi_quarantine(
     if usize.from(mod_id) >= Vec.len(prog.modules) {
         return true
     }
-    if prog.modules[usize.from(mod_id)].package_ffi_allowed {
+    if prog.modules[usize.from(mod_id)].is_std or prog.modules[usize.from(mod_id)].package_ffi_allowed {
         return true
     }
     let mod_name = String.as_str(prog.modules[usize.from(mod_id)].path_str)
@@ -1449,7 +1504,7 @@ pub fn check_sys_intrinsic_access_ext(
             ((ps == "std/os/linux") or (ps == "std/os/freebsd") or (ps == "std/os/macos") or
                 (ps == "std/os/windows") or (ps == "std/os/signals") or (ps == "std/os/dl") or
                 (ps == "std/sys/io_uring") or (ps == "std/sys/mmap") or (ps == "std/rand/entropy") or
-                (allow_std_mem_ptr and (ps == "std/mem"))) {
+                (ps == "std/ffi/cstr") or (allow_std_mem_ptr and (ps == "std/mem"))) {
             return true
         }
         if prog.has_manifest and (!prog.modules[mi].is_std) and prog.modules[mi].package_ffi_allowed {

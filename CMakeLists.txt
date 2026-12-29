@@ -321,6 +321,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/TraitsImplTest.cpp
         tests/FunctionalIterTest.cpp
         tests/BuiltinsNumericParityTest.cpp
+        tests/BuiltinsCompletenessTest.cpp
         tests/TargetDispatchTest.cpp
         tests/StdCollectionsAllocTest.cpp
         tests/StdPathPerfUuidTest.cpp

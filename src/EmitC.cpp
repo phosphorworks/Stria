@@ -2333,7 +2333,17 @@ private:
               << "STRIA_MAYBE_UNUSED static inline void stria_print_u64(uint64_t v, bool nl) { "
               << "printf(\"%\" PRIu64 \"%s\", v, nl ? \"\\n\" : \"\"); }\n"
               << "STRIA_MAYBE_UNUSED static inline void stria_print_f64(double v, bool nl) { "
-              << "printf(\"%.6g%s\", v, nl ? \"\\n\" : \"\"); }\n\n";
+              << "printf(\"%.6g%s\", v, nl ? \"\\n\" : \"\"); }\n"
+              << "STRIA_MAYBE_UNUSED static inline void stria_eprint_str(stria_str s, bool nl) { "
+              << "if (s.len > 0) fwrite(s.data, 1, s.len, stderr); if (nl) fputc('\\n', stderr); }\n"
+              << "STRIA_MAYBE_UNUSED static inline void stria_eprint_bool(bool b, bool nl) { "
+              << "fputs(b ? \"true\" : \"false\", stderr); if (nl) fputc('\\n', stderr); }\n"
+              << "STRIA_MAYBE_UNUSED static inline void stria_eprint_i64(int64_t v, bool nl) { "
+              << "fprintf(stderr, \"%\" PRId64 \"%s\", v, nl ? \"\\n\" : \"\"); }\n"
+              << "STRIA_MAYBE_UNUSED static inline void stria_eprint_u64(uint64_t v, bool nl) { "
+              << "fprintf(stderr, \"%\" PRIu64 \"%s\", v, nl ? \"\\n\" : \"\"); }\n"
+              << "STRIA_MAYBE_UNUSED static inline void stria_eprint_f64(double v, bool nl) { "
+              << "fprintf(stderr, \"%.6g%s\", v, nl ? \"\\n\" : \"\"); }\n\n";
     }
 
     static const char* unsignedCTypeForIntKind(TypeKind k)
@@ -2725,7 +2735,34 @@ private:
                   << "u; ++i) acc += a.v[i] * b.v[i]; return acc; }\n"
                   << "STRIA_MAYBE_UNUSED static inline " << et << " " << vt << "_sum(" << vt << " a) { " << et
                   << " acc = " << (isF32 ? "0.0f" : "0.0") << "; for (size_t i = 0; i < " << n
-                  << "u; ++i) acc += a.v[i]; return acc; }\n\n";
+                  << "u; ++i) acc += a.v[i]; return acc; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << et << " " << vt << "_extract(" << vt
+                  << " a, size_t lane) { if (STRIA_UNLIKELY(lane >= " << n
+                  << "u)) { stria_trap(\"vec.extract lane out of bounds\"); } return a.v[lane]; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_insert(" << vt << " a, size_t lane, "
+                  << et << " val) { if (STRIA_UNLIKELY(lane >= " << n
+                  << "u)) { stria_trap(\"vec.insert lane out of bounds\"); } a.v[lane] = val; return a; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << et << " " << vt << "_reduce_min(" << vt << " a) { " << et
+                  << " acc = a.v[0]; for (size_t i = 1u; i < " << n << "u; ++i) acc = " << fminFn
+                  << "(acc, a.v[i]); return acc; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << et << " " << vt << "_reduce_max(" << vt << " a) { " << et
+                  << " acc = a.v[0]; for (size_t i = 1u; i < " << n << "u; ++i) acc = " << fmaxFn
+                  << "(acc, a.v[i]); return acc; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_sqrt(" << vt << " a) { " << vt
+                  << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = " << (isF32 ? "sqrtf" : "sqrt")
+                  << "(a.v[i]); return r; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_floor(" << vt << " a) { " << vt
+                  << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = " << (isF32 ? "floorf" : "floor")
+                  << "(a.v[i]); return r; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_ceil(" << vt << " a) { " << vt
+                  << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = " << (isF32 ? "ceilf" : "ceil")
+                  << "(a.v[i]); return r; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_round(" << vt << " a) { " << vt
+                  << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = " << (isF32 ? "roundf" : "round")
+                  << "(a.v[i]); return r; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_trunc(" << vt << " a) { " << vt
+                  << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = " << (isF32 ? "truncf" : "trunc")
+                  << "(a.v[i]); return r; }\n\n";
         } else {
             const char* tag = typeShortTag(ek);
             const char* uty = unsignedCTypeForIntKind(ek);
@@ -2850,7 +2887,23 @@ private:
                   << "STRIA_MAYBE_UNUSED static inline uint32_t " << vt << "_bitmask(" << vt
                   << " a) { uint32_t m = 0u; for (size_t i = 0; i < " << n << "u; ++i) { " << uty << " u = 0; "
                   << "memcpy(&u, &a.v[i], sizeof(u)); m |= ((uint32_t)((u >> " << (bits - 1U)
-                  << "u) & 1u)) << i; } return m; }\n";
+                  << "u) & 1u)) << i; } return m; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << et << " " << vt << "_extract(" << vt
+                  << " a, size_t lane) { if (STRIA_UNLIKELY(lane >= " << n
+                  << "u)) { stria_trap(\"vec.extract lane out of bounds\"); } return a.v[lane]; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_insert(" << vt << " a, size_t lane, "
+                  << et << " val) { if (STRIA_UNLIKELY(lane >= " << n
+                  << "u)) { stria_trap(\"vec.insert lane out of bounds\"); } a.v[lane] = val; return a; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << et << " " << vt << "_reduce_min(" << vt << " a) { " << et
+                  << " acc = a.v[0]; for (size_t i = 1u; i < " << n
+                  << "u; ++i) { if (a.v[i] < acc) acc = a.v[i]; } return acc; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << et << " " << vt << "_reduce_max(" << vt << " a) { " << et
+                  << " acc = a.v[0]; for (size_t i = 1u; i < " << n
+                  << "u; ++i) { if (a.v[i] > acc) acc = a.v[i]; } return acc; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline bool " << vt << "_any(" << vt << " a) { for (size_t i = 0u; i < "
+                  << n << "u; ++i) { if (a.v[i] != 0) return true; } return false; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline bool " << vt << "_all(" << vt << " a) { for (size_t i = 0u; i < "
+                  << n << "u; ++i) { if (a.v[i] == 0) return false; } return true; }\n";
             if (isSigned) {
                 m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_abs(" << vt << " a) { " << vt
                       << " r; for (size_t i = 0; i < " << n << "u; ++i) { if (a.v[i] == " << signedMinMacroForKind(ek)
@@ -3462,8 +3515,63 @@ private:
                   << " stria_default_clock = { stria_default_clock_now_ns_cap, NULL };\n";
         }
         if (capHasHandler(kCapRng)) {
-            m_out << "STRIA_MAYBE_UNUSED static const " << capCType(kCapRng)
-                  << " stria_default_rng = { stria_default_rng_next_u64_cap, NULL };\n\n";
+            const std::string rngCt = capCType(kCapRng);
+            m_out << "STRIA_MAYBE_UNUSED static const " << rngCt
+                  << " stria_default_rng = { stria_default_rng_next_u64_cap, NULL };\n"
+                  << "STRIA_MAYBE_UNUSED static inline uint64_t stria_rng_mul_wide_hi(uint64_t a, uint64_t b, "
+                     "uint64_t* out_lo) {\n"
+                  << "    uint64_t a0 = a & 0xFFFFFFFFULL, a1 = a >> 32;\n"
+                  << "    uint64_t b0 = b & 0xFFFFFFFFULL, b1 = b >> 32;\n"
+                  << "    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;\n"
+                  << "    uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);\n"
+                  << "    *out_lo = (p00 & 0xFFFFFFFFULL) | (mid << 32);\n"
+                  << "    return p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline uint64_t stria_rng_range_u64(const " << rngCt
+                  << "* h, uint64_t bound) {\n"
+                  << "    if (STRIA_UNLIKELY(bound == 0ULL)) { stria_trap(\"Rng.range_u64: bound must be positive\"); "
+                     "}\n"
+                  << "    uint64_t lo = 0ULL;\n"
+                  << "    uint64_t hi = stria_rng_mul_wide_hi(h->m_next_u64(h->m_next_u64_env), bound, &lo);\n"
+                  << "    if (lo < bound) {\n"
+                  << "        uint64_t threshold = (0ULL - bound) % bound;\n"
+                  << "        while (lo < threshold) {\n"
+                  << "            hi = stria_rng_mul_wide_hi(h->m_next_u64(h->m_next_u64_env), bound, &lo);\n"
+                  << "        }\n"
+                  << "    }\n"
+                  << "    return hi;\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline uint64_t stria_rng_uniform_u64(const " << rngCt
+                  << "* h, uint64_t lo, uint64_t hi) {\n"
+                  << "    if (STRIA_UNLIKELY(lo >= hi)) { stria_trap(\"Rng.uniform_u64: expected lo < hi\"); }\n"
+                  << "    return lo + stria_rng_range_u64(h, hi - lo);\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline int64_t stria_rng_uniform_i64(const " << rngCt
+                  << "* h, int64_t lo, int64_t hi) {\n"
+                  << "    if (STRIA_UNLIKELY(lo >= hi)) { stria_trap(\"Rng.uniform_i64: expected lo < hi\"); }\n"
+                  << "    uint64_t lo_u = (uint64_t)lo;\n"
+                  << "    uint64_t hi_u = (uint64_t)hi;\n"
+                  << "    return (int64_t)(lo_u + stria_rng_range_u64(h, hi_u - lo_u));\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline double stria_rng_next_f64(const " << rngCt << "* h) {\n"
+                  << "    return (double)(h->m_next_u64(h->m_next_u64_env) >> 11) * (1.0 / 9007199254740992.0);\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline bool stria_rng_next_bool(const " << rngCt << "* h) {\n"
+                  << "    return (h->m_next_u64(h->m_next_u64_env) >> 63) != 0ULL;\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline void stria_rng_fill_bytes(const " << rngCt
+                  << "* h, uint8_t* dst, size_t len) {\n"
+                  << "    size_t i = 0u;\n"
+                  << "    while (len - i >= 8u) {\n"
+                  << "        uint64_t w = h->m_next_u64(h->m_next_u64_env);\n"
+                  << "        for (size_t b = 0u; b < 8u; ++b) { dst[i + b] = (uint8_t)(w >> (b * 8u)); }\n"
+                  << "        i += 8u;\n"
+                  << "    }\n"
+                  << "    if (i < len) {\n"
+                  << "        uint64_t w = h->m_next_u64(h->m_next_u64_env);\n"
+                  << "        for (size_t b = 0u; i + b < len; ++b) { dst[i + b] = (uint8_t)(w >> (b * 8u)); }\n"
+                  << "    }\n"
+                  << "}\n\n";
         }
 
         // Emit lifted closure environment structs.
@@ -3836,6 +3944,66 @@ private:
             }
             m_out << "    t->cap = next_cap;\n}\n\n";
 
+            m_out << "STRIA_MAYBE_UNUSED static inline void " << tn << "_reserve(" << tn << "* t, size_t extra) {\n"
+                  << "    if (STRIA_UNLIKELY(extra > SIZE_MAX - t->len)) { stria_trap(\"out of memory\"); }\n"
+                  << "    size_t need = t->len + extra;\n"
+                  << "    if (need <= t->cap) return;\n"
+                  << "    size_t next_cap = (t->cap == 0u) ? 16u : t->cap;\n"
+                  << "    while (next_cap < need) {\n"
+                  << "        if (next_cap > SIZE_MAX / 2u) { next_cap = need; break; }\n"
+                  << "        next_cap *= 2u;\n"
+                  << "    }\n"
+                  << "    uint32_t* ng = (uint32_t*)stria_aligned_alloc64(stria_checked_mul_size(next_cap, "
+                     "sizeof(uint32_t)));\n"
+                  << "    if (t->len > 0u && t->_gen) memcpy(ng, t->_gen, stria_checked_mul_size(t->len, "
+                     "sizeof(uint32_t)));\n"
+                  << "    stria_aligned_free64(t->_gen, stria_checked_mul_size(t->cap, sizeof(uint32_t))); t->_gen = "
+                     "ng;\n"
+                  << "    uint8_t* na = (uint8_t*)stria_aligned_alloc64(next_cap);\n"
+                  << "    if (t->len > 0u && t->_alive) memcpy(na, t->_alive, t->len);\n"
+                  << "    stria_aligned_free64(t->_alive, t->cap); t->_alive = na;\n";
+            for (const auto& c : ti.cols) {
+                const std::string cn = "c_" + std::string(m_strings.view(c.name));
+                m_out << "    " << cType(c.type) << "* nc_" << m_strings.view(c.name) << " = (" << cType(c.type)
+                      << "*)stria_aligned_alloc64(stria_checked_mul_size(next_cap, sizeof(" << cType(c.type) << ")));\n"
+                      << "    if (t->len > 0u && t->" << cn << ") memcpy(nc_" << m_strings.view(c.name) << ", t->" << cn
+                      << ", stria_checked_mul_size(t->len, sizeof(" << cType(c.type) << ")));\n"
+                      << "    stria_aligned_free64(t->" << cn << ", stria_checked_mul_size(t->cap, sizeof("
+                      << cType(c.type) << ")));\n"
+                      << "    t->" << cn << " = nc_" << m_strings.view(c.name) << ";\n";
+            }
+            m_out << "    t->cap = next_cap;\n}\n\n";
+
+            m_out << "STRIA_MAYBE_UNUSED static inline void " << tn << "_clear(" << tn << "* t) {\n"
+                  << "    if (t->_alive && t->_gen) {\n"
+                  << "        for (size_t i = 0u; i < t->len; ++i) {\n"
+                  << "            if (t->_alive[i] != 0u) {\n";
+            for (const auto& c : ti.cols) {
+                if (m_sema.types.needsDrop(c.type)) {
+                    const std::string cn = "c_" + std::string(m_strings.view(c.name));
+                    m_out << "                " << dropFnName(c.type) << "(&t->" << cn << "[i]);\n";
+                }
+            }
+            m_out << "                t->_alive[i] = 0u;\n"
+                  << "                if (t->_gen[i] < UINT32_MAX) {\n"
+                  << "                    t->_gen[i] += 1u;\n"
+                  << "                    if (t->_free_len == t->_free_cap) {\n"
+                  << "                        if (t->_free_cap > SIZE_MAX / 2u) { stria_trap(\"out of memory\"); }\n"
+                  << "                        size_t nc = (t->_free_cap == 0u) ? 16u : t->_free_cap * 2u;\n"
+                  << "                        uint32_t* nf = (uint32_t*)stria_realloc(t->_free, "
+                     "stria_checked_mul_size(t->_free_cap, sizeof(uint32_t)), stria_checked_mul_size(nc, "
+                     "sizeof(uint32_t)), _Alignof(uint32_t));\n"
+                  << "                        t->_free = nf;\n"
+                  << "                        t->_free_cap = nc;\n"
+                  << "                    }\n"
+                  << "                    t->_free[t->_free_len++] = (uint32_t)i;\n"
+                  << "                }\n"
+                  << "            }\n"
+                  << "        }\n"
+                  << "    }\n"
+                  << "    t->_alive_count = 0u;\n"
+                  << "    t->epoch++;\n}\n\n";
+
             m_out << "STRIA_MAYBE_UNUSED static inline size_t " << tn << "_push(" << tn << "* t, " << tn
                   << "_row row) {\n"
                   << "    if (t->len == t->cap) { " << tn << "_grow(t); }\n"
@@ -4108,28 +4276,88 @@ private:
             const TypeId elem = m_sema.types.tempVecInfo(tid).elem;
             const std::string vn = cType(tid);
             const std::string en = cType(elem);
-            m_out << "STRIA_MAYBE_UNUSED static inline " << vn << " " << vn << "_new(void) {\n"
-                  << "    return (" << vn << "){ NULL, 0u, 0u };\n}\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << vn << " " << vn
-                  << "_with_capacity(stria_bump_arena* a, size_t cap) {\n"
-                  << "    if (cap == 0u) return (" << vn << "){ NULL, 0u, 0u };\n"
-                  << "    " << en << "* p = (" << en << "*)stria_arena_alloc(a, stria_checked_mul_size(cap, sizeof("
-                  << en << ")), _Alignof(" << en << "));\n"
-                  << "    return (" << vn << "){ p, 0u, cap };\n}\n"
-                  << "STRIA_MAYBE_UNUSED static inline void " << vn << "_push(stria_bump_arena* a, " << vn << "* v, "
-                  << en << " val) {\n"
-                  << "    if (v->len == v->cap) {\n"
-                  << "        if (v->cap > SIZE_MAX / 2u) { stria_trap(\"bump arena out of memory\"); }\n"
-                  << "        size_t next_cap = (v->cap == 0u) ? 8u : v->cap * 2u;\n"
-                  << "        " << en << "* np = (" << en
-                  << "*)stria_arena_alloc(a, stria_checked_mul_size(next_cap, sizeof(" << en << ")), _Alignof(" << en
-                  << "));\n"
-                  << "        if (v->len > 0u) memcpy(np, v->data, stria_checked_mul_size(v->len, sizeof(" << en
-                  << ")));\n"
-                  << "        v->data = np;\n"
-                  << "        v->cap = next_cap;\n"
-                  << "    }\n"
-                  << "    v->data[v->len++] = val;\n}\n\n";
+            m_out
+                << "STRIA_MAYBE_UNUSED static inline " << vn << " " << vn << "_new(void) {\n"
+                << "    return (" << vn << "){ NULL, 0u, 0u };\n}\n"
+                << "STRIA_MAYBE_UNUSED static inline " << vn << " " << vn
+                << "_with_capacity(stria_bump_arena* a, size_t cap) {\n"
+                << "    if (cap == 0u) return (" << vn << "){ NULL, 0u, 0u };\n"
+                << "    " << en << "* p = (" << en << "*)stria_arena_alloc(a, stria_checked_mul_size(cap, sizeof(" << en
+                << ")), _Alignof(" << en << "));\n"
+                << "    return (" << vn << "){ p, 0u, cap };\n}\n"
+                << "STRIA_MAYBE_UNUSED static inline void " << vn << "_reserve(stria_bump_arena* a, " << vn
+                << "* v, size_t extra) {\n"
+                << "    if (STRIA_UNLIKELY(extra > SIZE_MAX - v->len)) { stria_trap(\"bump arena out of memory\"); }\n"
+                << "    size_t need = v->len + extra;\n"
+                << "    if (need <= v->cap) return;\n"
+                << "    size_t next_cap = (v->cap == 0u) ? 8u : v->cap;\n"
+                << "    while (next_cap < need) {\n"
+                << "        if (next_cap > SIZE_MAX / 2u) { next_cap = need; break; }\n"
+                << "        next_cap *= 2u;\n"
+                << "    }\n"
+                << "    " << en << "* np = (" << en << "*)stria_arena_alloc(a, stria_checked_mul_size(next_cap, sizeof("
+                << en << ")), _Alignof(" << en << "));\n"
+                << "    if (v->len > 0u) memcpy(np, v->data, stria_checked_mul_size(v->len, sizeof(" << en << ")));\n"
+                << "    v->data = np;\n"
+                << "    v->cap = next_cap;\n}\n"
+                << "STRIA_MAYBE_UNUSED static inline void " << vn << "_push(stria_bump_arena* a, " << vn << "* v, "
+                << en << " val) {\n"
+                << "    if (v->len == v->cap) { " << vn << "_reserve(a, v, 1u); }\n"
+                << "    v->data[v->len++] = val;\n}\n"
+                << "STRIA_MAYBE_UNUSED static inline void " << vn << "_clear(" << vn << "* v) {\n"
+                << "    v->len = 0u;\n}\n"
+                << "STRIA_MAYBE_UNUSED static inline void " << vn << "_truncate(" << vn << "* v, size_t new_len) {\n"
+                << "    if (new_len < v->len) { v->len = new_len; }\n}\n"
+                << "STRIA_MAYBE_UNUSED static inline void " << vn << "_insert(stria_bump_arena* a, " << vn
+                << "* v, size_t idx, " << en << " val) {\n"
+                << "    if (STRIA_UNLIKELY(idx > v->len)) { stria_trap(\"TempVec.insert index out of bounds\"); }\n"
+                << "    if (v->len == v->cap) { " << vn << "_reserve(a, v, 1u); }\n"
+                << "    if (idx < v->len) { memmove(&v->data[idx + 1u], &v->data[idx], (v->len - idx) * sizeof(" << en
+                << ")); }\n"
+                << "    v->data[idx] = val;\n"
+                << "    v->len++;\n}\n"
+                << "STRIA_MAYBE_UNUSED static inline " << en << " " << vn << "_remove(" << vn << "* v, size_t idx) {\n"
+                << "    if (STRIA_UNLIKELY(idx >= v->len)) { stria_trap(\"TempVec.remove index out of bounds\"); }\n"
+                << "    " << en << " out = v->data[idx];\n"
+                << "    v->len--;\n"
+                << "    if (idx < v->len) { memmove(&v->data[idx], &v->data[idx + 1u], (v->len - idx) * sizeof(" << en
+                << ")); }\n"
+                << "    return out;\n}\n"
+                << "STRIA_MAYBE_UNUSED static inline " << en << " " << vn << "_swap_remove(" << vn
+                << "* v, size_t idx) {\n"
+                << "    if (STRIA_UNLIKELY(idx >= v->len)) { stria_trap(\"TempVec.swap_remove index out of "
+                   "bounds\"); }\n"
+                << "    " << en << " out = v->data[idx];\n"
+                << "    v->len--;\n"
+                << "    if (idx < v->len) { v->data[idx] = v->data[v->len]; }\n"
+                << "    return out;\n}\n";
+            const TypeId optElem = findInternedOption(elem);
+            if (optElem != kErrorType) {
+                const std::string optCn = cType(optElem);
+                m_out << "STRIA_MAYBE_UNUSED static inline " << optCn << " " << vn << "_pop(" << vn << "* v) {\n"
+                      << "    " << optCn << " res;\n"
+                      << "    memset(&res, 0, sizeof(res));\n"
+                      << "    if (v->len == 0u) return res;\n"
+                      << "    res.has_value = true;\n"
+                      << "    res.value = v->data[--v->len];\n"
+                      << "    return res;\n}\n";
+            }
+            if (m_sema.types.isPlain(elem)) {
+                m_out << "STRIA_MAYBE_UNUSED static inline void " << vn << "_resize(stria_bump_arena* a, " << vn
+                      << "* v, size_t new_len, " << en << " fill) {\n"
+                      << "    if (new_len > v->len) {\n"
+                      << "        " << vn << "_reserve(a, v, new_len - v->len);\n"
+                      << "        for (size_t i = v->len; i < new_len; ++i) { v->data[i] = fill; }\n"
+                      << "    }\n"
+                      << "    v->len = new_len;\n}\n"
+                      << "STRIA_MAYBE_UNUSED static inline void " << vn << "_extend_from_ptr(stria_bump_arena* a, "
+                      << vn << "* v, const " << en << "* src, size_t n) {\n"
+                      << "    if (n == 0u) return;\n"
+                      << "    " << vn << "_reserve(a, v, n);\n"
+                      << "    memcpy(v->data + v->len, src, stria_checked_mul_size(n, sizeof(" << en << ")));\n"
+                      << "    v->len += n;\n}\n";
+            }
+            m_out << "\n";
         }
     }
 
@@ -11538,8 +11766,11 @@ private:
             RangeDetail::invalidateMutatedInExpr(m_range, m_ast, m_sema, argExpr, !m_sema.lambdas.empty());
             return "((stria_unit){0})";
         }
-        if (tk == TargetKind::BuiltinPrintln || tk == TargetKind::BuiltinPrint) {
-            const bool nl = (tk == TargetKind::BuiltinPrintln);
+        if (tk == TargetKind::BuiltinPrintln || tk == TargetKind::BuiltinPrint || tk == TargetKind::BuiltinEprintln
+            || tk == TargetKind::BuiltinEprint) {
+            const bool nl = (tk == TargetKind::BuiltinPrintln || tk == TargetKind::BuiltinEprintln);
+            const char* pfx = (tk == TargetKind::BuiltinEprintln || tk == TargetKind::BuiltinEprint) ? "stria_eprint_"
+                                                                                                     : "stria_print_";
             const NodeId argExpr = m_ast.a[listItem(s, 0)];
             const TypeId at = m_sema.nodeTypes[argExpr];
             const std::string av = emitExpr(argExpr, out, ind);
@@ -11548,15 +11779,15 @@ private:
             }
             indent(out, ind);
             if (at == kStrType) {
-                out << "stria_print_str(" << av << ", " << (nl ? "true" : "false") << ");\n";
+                out << pfx << "str(" << av << ", " << (nl ? "true" : "false") << ");\n";
             } else if (at == kBoolType) {
-                out << "stria_print_bool(" << av << ", " << (nl ? "true" : "false") << ");\n";
+                out << pfx << "bool(" << av << ", " << (nl ? "true" : "false") << ");\n";
             } else if (m_sema.types.isSignedInt(at)) {
-                out << "stria_print_i64((int64_t)(" << av << "), " << (nl ? "true" : "false") << ");\n";
+                out << pfx << "i64((int64_t)(" << av << "), " << (nl ? "true" : "false") << ");\n";
             } else if (m_sema.types.isUnsignedInt(at) || m_sema.types.isBitUInt(at)) {
-                out << "stria_print_u64((uint64_t)(" << av << "), " << (nl ? "true" : "false") << ");\n";
+                out << pfx << "u64((uint64_t)(" << av << "), " << (nl ? "true" : "false") << ");\n";
             } else {
-                out << "stria_print_f64((double)(" << av << "), " << (nl ? "true" : "false") << ");\n";
+                out << pfx << "f64((double)(" << av << "), " << (nl ? "true" : "false") << ");\n";
             }
             return "((stria_unit){0})";
         }
@@ -12087,16 +12318,60 @@ private:
             const char* fn = (tk == TargetKind::SimdMin) ? "_min(" : ((tk == TargetKind::SimdMax) ? "_max(" : "_dot(");
             return vt + fn + av + ", " + bv + ")";
         }
-        if (tk == TargetKind::SimdAbs || tk == TargetKind::SimdSum || tk == TargetKind::SimdBitmask) {
+        if (tk == TargetKind::SimdAbs || tk == TargetKind::SimdSum || tk == TargetKind::SimdBitmask
+            || tk == TargetKind::SimdReduceMin || tk == TargetKind::SimdReduceMax || tk == TargetKind::SimdAny
+            || tk == TargetKind::SimdAll || tk == TargetKind::SimdSqrt || tk == TargetKind::SimdFloor
+            || tk == TargetKind::SimdCeil || tk == TargetKind::SimdRound || tk == TargetKind::SimdTrunc) {
             const NodeId aExpr = m_ast.a[listItem(s, 0)];
             const std::string av = emitExpr(aExpr, out, ind);
             if (m_sema.nodeTypes[aExpr] == kNeverType || av.empty()) {
                 return {};
             }
             const std::string vt = cType(static_cast<TypeId>(target));
-            const char* fn =
-                (tk == TargetKind::SimdAbs) ? "_abs(" : ((tk == TargetKind::SimdSum) ? "_sum(" : "_bitmask(");
+            const char* fn = (tk == TargetKind::SimdAbs) ? "_abs("
+                : (tk == TargetKind::SimdSum)            ? "_sum("
+                : (tk == TargetKind::SimdBitmask)        ? "_bitmask("
+                : (tk == TargetKind::SimdReduceMin)      ? "_reduce_min("
+                : (tk == TargetKind::SimdReduceMax)      ? "_reduce_max("
+                : (tk == TargetKind::SimdAny)            ? "_any("
+                : (tk == TargetKind::SimdAll)            ? "_all("
+                : (tk == TargetKind::SimdSqrt)           ? "_sqrt("
+                : (tk == TargetKind::SimdFloor)          ? "_floor("
+                : (tk == TargetKind::SimdCeil)           ? "_ceil("
+                : (tk == TargetKind::SimdRound)          ? "_round("
+                                                         : "_trunc(";
             return vt + fn + av + ")";
+        }
+        if (tk == TargetKind::SimdExtract) {
+            const NodeId vExpr = m_ast.a[listItem(s, 0)];
+            const NodeId lExpr = m_ast.a[listItem(s, 1)];
+            const std::string vv = emitExpr(vExpr, out, ind);
+            if (m_sema.nodeTypes[vExpr] == kNeverType || vv.empty()) {
+                return {};
+            }
+            const std::string lv = emitExpr(lExpr, out, ind);
+            if (m_sema.nodeTypes[lExpr] == kNeverType || lv.empty()) {
+                return {};
+            }
+            return cType(static_cast<TypeId>(target)) + "_extract(" + vv + ", " + lv + ")";
+        }
+        if (tk == TargetKind::SimdInsert) {
+            const NodeId vExpr = m_ast.a[listItem(s, 0)];
+            const NodeId lExpr = m_ast.a[listItem(s, 1)];
+            const NodeId valExpr = m_ast.a[listItem(s, 2)];
+            const std::string vv = emitExpr(vExpr, out, ind);
+            if (m_sema.nodeTypes[vExpr] == kNeverType || vv.empty()) {
+                return {};
+            }
+            const std::string lv = emitExpr(lExpr, out, ind);
+            if (m_sema.nodeTypes[lExpr] == kNeverType || lv.empty()) {
+                return {};
+            }
+            const std::string valv = emitExpr(valExpr, out, ind);
+            if (m_sema.nodeTypes[valExpr] == kNeverType || valv.empty()) {
+                return {};
+            }
+            return cType(static_cast<TypeId>(target)) + "_insert(" + vv + ", " + lv + ", " + valv + ")";
         }
         if (tk == TargetKind::SimdFma) {
             const NodeId aExpr = m_ast.a[listItem(s, 0)];
@@ -12301,6 +12576,61 @@ private:
                 return {};
             }
             return "(" + tbl + "._alive_count)";
+        }
+        if (tk == TargetKind::TableCapacity || tk == TargetKind::TableIsEmpty) {
+            const NodeId tblNode = m_ast.a[listItem(s, 0)];
+            const TypeId bt = m_sema.nodeTypes[tblNode];
+            if (bt == kNeverType) {
+                (void)emitExpr(tblNode, out, ind);
+                return {};
+            }
+            const char* suffix = (tk == TargetKind::TableCapacity) ? ".cap" : "._alive_count == 0u";
+            if (!isPlaceExpr(tblNode) && m_sema.types.needsDrop(bt)) {
+                const std::string tv = emitExpr(tblNode, out, ind);
+                if (tv.empty()) {
+                    return {};
+                }
+                const std::string cTmp = freshTmp();
+                const std::string resTmp = freshTmp();
+                indent(out, ind);
+                out << cType(bt) << " " << cTmp << " = " << tv << ";\n";
+                indent(out, ind);
+                out << cType(ty) << " " << resTmp << " = (" << cTmp << suffix << ");\n";
+                emitDropCall(out, cTmp, bt, ind);
+                return resTmp;
+            }
+            const std::string tbl = emitPlace(tblNode, out, ind, /*isReadOnly=*/true);
+            if (tbl.empty()) {
+                return {};
+            }
+            return "(" + tbl + suffix + ")";
+        }
+        if (tk == TargetKind::TableClear) {
+            const NodeId tblNode = m_ast.a[listItem(s, 0)];
+            const std::string tbl = emitPlace(tblNode, out, ind);
+            if (m_sema.nodeTypes[tblNode] == kNeverType || tbl.empty()) {
+                return {};
+            }
+            indent(out, ind);
+            out << cType(static_cast<TypeId>(target)) << "_clear(&(" << tbl << "));\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::TableReserve) {
+            const NodeId tblNode = m_ast.a[listItem(s, 0)];
+            const std::string tbl = emitPlace(tblNode, out, ind);
+            if (m_sema.nodeTypes[tblNode] == kNeverType || tbl.empty()) {
+                return {};
+            }
+            const NodeId exNode = m_ast.a[listItem(s, 1)];
+            const std::string ev = emitExpr(exNode, out, ind);
+            if (m_sema.nodeTypes[exNode] == kNeverType || ev.empty()) {
+                indent(out, ind);
+                out << "(void)&(" << tbl << ");\n";
+                return {};
+            }
+            indent(out, ind);
+            out << cType(static_cast<TypeId>(target)) << "_reserve(&(" << tbl << "), " << ev << ");\n";
+            return "((stria_unit){0})";
         }
         if (tk == TargetKind::TablePush || tk == TargetKind::TableInsert) {
             const NodeId tblNode = m_ast.a[listItem(s, 0)];
@@ -13007,6 +13337,43 @@ private:
             out << "(" << ap << ").len = 0u;\n";
             return "((stria_unit){0})";
         }
+        if (tk == TargetKind::BumpArenaUsedBytes || tk == TargetKind::BumpArenaCapacity
+            || tk == TargetKind::BumpArenaRemaining) {
+            const NodeId aNode = m_ast.a[listItem(s, 0)];
+            const TypeId at = m_sema.nodeTypes[aNode];
+            if (at == kNeverType) {
+                (void)emitExpr(aNode, out, ind);
+                return {};
+            }
+            auto fmtExpr = [&](const std::string& p) -> std::string {
+                if (tk == TargetKind::BumpArenaUsedBytes) {
+                    return "((" + p + ").len)";
+                }
+                if (tk == TargetKind::BumpArenaCapacity) {
+                    return "((" + p + ").cap)";
+                }
+                return "(((" + p + ").cap >= (" + p + ").len) ? ((" + p + ").cap - (" + p + ").len) : 0u)";
+            };
+            if (!isPlaceExpr(aNode) && m_sema.types.needsDrop(at)) {
+                const std::string av = emitExpr(aNode, out, ind);
+                if (av.empty()) {
+                    return {};
+                }
+                const std::string cTmp = freshTmp();
+                const std::string resTmp = freshTmp();
+                indent(out, ind);
+                out << "stria_bump_arena " << cTmp << " = " << av << ";\n";
+                indent(out, ind);
+                out << "size_t " << resTmp << " = " << fmtExpr(cTmp) << ";\n";
+                emitDropCall(out, cTmp, at, ind);
+                return resTmp;
+            }
+            const std::string ap = emitPlace(aNode, out, ind, /*isReadOnly=*/true);
+            if (ap.empty()) {
+                return {};
+            }
+            return fmtExpr(ap);
+        }
         if (tk == TargetKind::TempVecNew) {
             return cType(static_cast<TypeId>(target)) + "_new()";
         }
@@ -13040,13 +13407,239 @@ private:
                 << "), " << av << ");\n";
             return "((stria_unit){0})";
         }
-        if (tk == TargetKind::TempVecLen) {
+        if (tk == TargetKind::TempVecLen || tk == TargetKind::TempVecCapacity || tk == TargetKind::TempVecIsEmpty) {
             const NodeId vNode = m_ast.a[listItem(s, 0)];
             const std::string vv = emitExpr(vNode, out, ind);
             if (m_sema.nodeTypes[vNode] == kNeverType || vv.empty()) {
                 return {};
             }
-            return "(" + vv + ".len)";
+            const char* suffix = (tk == TargetKind::TempVecLen) ? ".len"
+                : (tk == TargetKind::TempVecCapacity)           ? ".cap"
+                                                                : ".len == 0u";
+            return "(" + vv + suffix + ")";
+        }
+        if (tk == TargetKind::TempVecPop) {
+            const NodeId vNode = m_ast.a[listItem(s, 0)];
+            const std::string vp = emitPlace(vNode, out, ind);
+            if (m_sema.nodeTypes[vNode] == kNeverType || vp.empty()) {
+                return {};
+            }
+            const std::string tmp = freshTmp();
+            indent(out, ind);
+            out << cType(ty) << " " << tmp << " = " << cType(static_cast<TypeId>(target)) << "_pop(&(" << vp << "));\n";
+            return tmp;
+        }
+        if (tk == TargetKind::TempVecClear) {
+            const NodeId vNode = m_ast.a[listItem(s, 0)];
+            const std::string vp = emitPlace(vNode, out, ind);
+            if (m_sema.nodeTypes[vNode] == kNeverType || vp.empty()) {
+                return {};
+            }
+            indent(out, ind);
+            out << cType(static_cast<TypeId>(target)) << "_clear(&(" << vp << "));\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::TempVecReserve) {
+            const NodeId vNode = m_ast.a[listItem(s, 0)];
+            const std::string vp = emitPlace(vNode, out, ind);
+            if (m_sema.nodeTypes[vNode] == kNeverType || vp.empty()) {
+                return {};
+            }
+            const NodeId aNode = m_ast.a[listItem(s, 1)];
+            const std::string av = emitExpr(aNode, out, ind);
+            if (m_sema.nodeTypes[aNode] == kNeverType || av.empty()) {
+                indent(out, ind);
+                out << "(void)&(" << vp << ");\n";
+                return {};
+            }
+            indent(out, ind);
+            out << cType(static_cast<TypeId>(target)) << "_reserve(" << m_capVarNames.at(kCapScratch) << ", &(" << vp
+                << "), " << av << ");\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::TempVecResize) {
+            const NodeId vNode = m_ast.a[listItem(s, 0)];
+            const std::string vp = emitPlace(vNode, out, ind);
+            if (m_sema.nodeTypes[vNode] == kNeverType || vp.empty()) {
+                return {};
+            }
+            const NodeId nNode = m_ast.a[listItem(s, 1)];
+            const std::string nv = emitExpr(nNode, out, ind);
+            if (m_sema.nodeTypes[nNode] == kNeverType || nv.empty()) {
+                indent(out, ind);
+                out << "(void)&(" << vp << ");\n";
+                return {};
+            }
+            const NodeId fNode = m_ast.a[listItem(s, 2)];
+            const std::string fv = emitExpr(fNode, out, ind);
+            if (m_sema.nodeTypes[fNode] == kNeverType || fv.empty()) {
+                indent(out, ind);
+                out << "(void)&(" << vp << ");\n";
+                return {};
+            }
+            indent(out, ind);
+            out << cType(static_cast<TypeId>(target)) << "_resize(" << m_capVarNames.at(kCapScratch) << ", &(" << vp
+                << "), " << nv << ", " << fv << ");\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::TempVecExtendFromSlice) {
+            const NodeId vNode = m_ast.a[listItem(s, 0)];
+            const std::string vp = emitPlace(vNode, out, ind);
+            if (m_sema.nodeTypes[vNode] == kNeverType || vp.empty()) {
+                return {};
+            }
+            const NodeId sNode = m_ast.a[listItem(s, 1)];
+            const std::string sv = emitExpr(sNode, out, ind);
+            if (m_sema.nodeTypes[sNode] == kNeverType || sv.empty()) {
+                indent(out, ind);
+                out << "(void)&(" << vp << ");\n";
+                return {};
+            }
+            const TypeId tvTy = static_cast<TypeId>(target);
+            const TypeId elem = m_sema.types.tempVecInfo(tvTy).elem;
+            const std::string sTmp = freshTmp();
+            indent(out, ind);
+            out << cType(m_sema.nodeTypes[sNode]) << " " << sTmp << " = " << sv << ";\n";
+            indent(out, ind);
+            out << cType(tvTy) << "_extend_from_ptr(" << m_capVarNames.at(kCapScratch) << ", &(" << vp << "), (const "
+                << cType(elem) << "*)" << sTmp << ".data, " << sTmp << ".len);\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::TempVecFirst || tk == TargetKind::TempVecLast || tk == TargetKind::TempVecGet) {
+            const NodeId vNode = m_ast.a[listItem(s, 0)];
+            const std::string vv = emitExpr(vNode, out, ind);
+            if (m_sema.nodeTypes[vNode] == kNeverType || vv.empty()) {
+                return {};
+            }
+            const std::string vTmp = freshTmp();
+            indent(out, ind);
+            out << cType(static_cast<TypeId>(target)) << " " << vTmp << " = " << vv << ";\n";
+            std::string iv;
+            if (tk == TargetKind::TempVecGet) {
+                const NodeId iNode = m_ast.a[listItem(s, 1)];
+                iv = emitExpr(iNode, out, ind);
+                if (m_sema.nodeTypes[iNode] == kNeverType || iv.empty()) {
+                    indent(out, ind);
+                    out << "(void)" << vTmp << ";\n";
+                    return {};
+                }
+            }
+            const std::string resTmp = freshTmp();
+            indent(out, ind);
+            out << cType(ty) << " " << resTmp << " = {0};\n";
+            if (tk == TargetKind::TempVecFirst) {
+                indent(out, ind);
+                out << "if (" << vTmp << ".len > 0u) { " << resTmp << ".has_value = true; " << resTmp
+                    << ".value = " << vTmp << ".data[0]; }\n";
+            } else if (tk == TargetKind::TempVecLast) {
+                indent(out, ind);
+                out << "if (" << vTmp << ".len > 0u) { " << resTmp << ".has_value = true; " << resTmp
+                    << ".value = " << vTmp << ".data[" << vTmp << ".len - 1u]; }\n";
+            } else {
+                const std::string iTmp = freshTmp();
+                indent(out, ind);
+                out << "size_t " << iTmp << " = " << iv << ";\n";
+                indent(out, ind);
+                out << "if (" << iTmp << " < " << vTmp << ".len) { " << resTmp << ".has_value = true; " << resTmp
+                    << ".value = " << vTmp << ".data[" << iTmp << "]; }\n";
+            }
+            return resTmp;
+        }
+        if (tk == TargetKind::TempVecInsert) {
+            const NodeId vNode = m_ast.a[listItem(s, 0)];
+            const std::string vp = emitPlace(vNode, out, ind);
+            if (m_sema.nodeTypes[vNode] == kNeverType || vp.empty()) {
+                return {};
+            }
+            const NodeId iNode = m_ast.a[listItem(s, 1)];
+            const std::string iv = emitExpr(iNode, out, ind);
+            if (m_sema.nodeTypes[iNode] == kNeverType || iv.empty()) {
+                return {};
+            }
+            const NodeId valNode = m_ast.a[listItem(s, 2)];
+            const std::string valV = emitMoveOrExpr(valNode, out, ind);
+            if (m_sema.nodeTypes[valNode] == kNeverType || valV.empty()) {
+                return {};
+            }
+            indent(out, ind);
+            out << cType(static_cast<TypeId>(target)) << "_insert(" << m_capVarNames.at(kCapScratch) << ", &(" << vp
+                << "), " << iv << ", " << valV << ");\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::TempVecRemove || tk == TargetKind::TempVecSwapRemove) {
+            const NodeId vNode = m_ast.a[listItem(s, 0)];
+            const std::string vp = emitPlace(vNode, out, ind);
+            if (m_sema.nodeTypes[vNode] == kNeverType || vp.empty()) {
+                return {};
+            }
+            const NodeId iNode = m_ast.a[listItem(s, 1)];
+            const std::string iv = emitExpr(iNode, out, ind);
+            if (m_sema.nodeTypes[iNode] == kNeverType || iv.empty()) {
+                return {};
+            }
+            const std::string resTmp = freshTmp();
+            indent(out, ind);
+            out << cType(ty) << " " << resTmp << " = " << cType(static_cast<TypeId>(target))
+                << (tk == TargetKind::TempVecRemove ? "_remove(&(" : "_swap_remove(&(") << vp << "), " << iv << ");\n";
+            return resTmp;
+        }
+        if (tk == TargetKind::TempVecTruncate) {
+            const NodeId vNode = m_ast.a[listItem(s, 0)];
+            const std::string vp = emitPlace(vNode, out, ind);
+            if (m_sema.nodeTypes[vNode] == kNeverType || vp.empty()) {
+                return {};
+            }
+            const NodeId nNode = m_ast.a[listItem(s, 1)];
+            const std::string nv = emitExpr(nNode, out, ind);
+            if (m_sema.nodeTypes[nNode] == kNeverType || nv.empty()) {
+                return {};
+            }
+            indent(out, ind);
+            out << cType(static_cast<TypeId>(target)) << "_truncate(&(" << vp << "), " << nv << ");\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::TempVecRetain) {
+            const NodeId vNode = m_ast.a[listItem(s, 0)];
+            const std::string vp = emitPlace(vNode, out, ind);
+            if (m_sema.nodeTypes[vNode] == kNeverType || vp.empty()) {
+                return {};
+            }
+            const NodeId pNode = m_ast.a[listItem(s, 1)];
+            const TypeId pTy = m_sema.nodeTypes[pNode];
+            const std::string pv = emitExpr(pNode, out, ind);
+            if (pTy == kNeverType || pv.empty()) {
+                return {};
+            }
+            const TypeId tv = static_cast<TypeId>(target);
+            const TypeId elem = m_sema.types.tempVecInfo(tv).elem;
+            const std::string vPtr = freshTmp();
+            const std::string fnTmp = freshTmp();
+            const std::string rIdx = freshTmp();
+            const std::string wIdx = freshTmp();
+            const bool byPtr = passParamByPtr(elem, ParamMode::InBorrow);
+            indent(out, ind);
+            out << cType(tv) << "* " << vPtr << " = &(" << vp << ");\n";
+            indent(out, ind);
+            out << cType(pTy) << " " << fnTmp << " = " << pv << ";\n";
+            indent(out, ind);
+            out << "size_t " << wIdx << " = 0u;\n";
+            indent(out, ind);
+            out << "for (size_t " << rIdx << " = 0u; " << rIdx << " < " << vPtr << "->len; ++" << rIdx << ") {\n";
+            indent(out, ind + 1);
+            out << "if (" << fnTmp << ".call(" << fnTmp << ".env, " << (byPtr ? "&" : "") << vPtr << "->data[" << rIdx
+                << "])) {\n";
+            indent(out, ind + 2);
+            out << "if (" << wIdx << " != " << rIdx << ") { " << vPtr << "->data[" << wIdx << "] = " << vPtr
+                << "->data[" << rIdx << "]; }\n";
+            indent(out, ind + 2);
+            out << "++" << wIdx << ";\n";
+            indent(out, ind + 1);
+            out << "}\n";
+            indent(out, ind);
+            out << "}\n";
+            indent(out, ind);
+            out << vPtr << "->len = " << wIdx << ";\n";
+            return "((stria_unit){0})";
         }
         if (tk == TargetKind::TempStrNew) {
             return "stria_temp_str_new()";
@@ -14335,6 +14928,192 @@ private:
                 return {};
             }
             return "((stria_cstr)(" + av + "))";
+        }
+        if (tk == TargetKind::CPtrOffset || tk == TargetKind::CPtrAdd || tk == TargetKind::CPtrSub) {
+            const NodeId pExpr = m_ast.a[listItem(s, 0)];
+            const NodeId dExpr = m_ast.a[listItem(s, 1)];
+            const std::string pv = emitExpr(pExpr, out, ind);
+            if (m_sema.nodeTypes[pExpr] == kNeverType || pv.empty()) {
+                return {};
+            }
+            const std::string dv = emitExpr(dExpr, out, ind);
+            if (m_sema.nodeTypes[dExpr] == kNeverType || dv.empty()) {
+                return {};
+            }
+            const std::string pTmp = freshTmp();
+            const std::string dTmp = freshTmp();
+            indent(out, ind);
+            out << cType(ty) << " " << pTmp << " = " << pv << ";\n";
+            const bool isUnitPointee =
+                (m_sema.types.kindOf(ty) == TypeKind::CPtr && m_sema.types.cPtrInfo(ty).pointee == kUnitType);
+            if (isUnitPointee) {
+                indent(out, ind);
+                out << "(void)(" << dv << ");\n";
+                return pTmp;
+            }
+            indent(out, ind);
+            if (tk == TargetKind::CPtrOffset) {
+                out << "ptrdiff_t " << dTmp << " = (ptrdiff_t)(" << dv << ");\n";
+                return "(" + dTmp + " == 0 ? " + pTmp + " : (" + pTmp + " + " + dTmp + "))";
+            }
+            out << "size_t " << dTmp << " = (size_t)(" << dv << ");\n";
+            if (tk == TargetKind::CPtrSub) {
+                return "(" + dTmp + " == 0u ? " + pTmp + " : (" + pTmp + " - " + dTmp + "))";
+            }
+            return "(" + dTmp + " == 0u ? " + pTmp + " : (" + pTmp + " + " + dTmp + "))";
+        }
+        if (tk == TargetKind::CPtrCast) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            return "((" + cType(static_cast<TypeId>(target)) + ")(uintptr_t)(" + av + "))";
+        }
+        if (tk == TargetKind::CPtrRead) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            const std::string pTmp = freshTmp();
+            const std::string rTmp = freshTmp();
+            indent(out, ind);
+            out << "const void* " << pTmp << " = (const void*)(" << av << ");\n";
+            indent(out, ind);
+            out << "if (STRIA_UNLIKELY(" << pTmp << " == NULL)) { stria_trap(\"CPtr.read: null pointer\"); }\n";
+            indent(out, ind);
+            out << cType(ty) << " " << rTmp << ";\n";
+            indent(out, ind);
+            out << "memcpy(&" << rTmp << ", " << pTmp << ", sizeof(" << rTmp << "));\n";
+            return rTmp;
+        }
+        if (tk == TargetKind::CPtrWrite) {
+            const NodeId pExpr = m_ast.a[listItem(s, 0)];
+            const NodeId vExpr = m_ast.a[listItem(s, 1)];
+            const std::string pv = emitExpr(pExpr, out, ind);
+            if (m_sema.nodeTypes[pExpr] == kNeverType || pv.empty()) {
+                return {};
+            }
+            const std::string pTmp = freshTmp();
+            indent(out, ind);
+            out << "void* " << pTmp << " = (void*)(" << pv << ");\n";
+            const std::string vv = emitExpr(vExpr, out, ind);
+            if (m_sema.nodeTypes[vExpr] == kNeverType || vv.empty()) {
+                indent(out, ind);
+                out << "(void)" << pTmp << ";\n";
+                return {};
+            }
+            const std::string vTmp = freshTmp();
+            indent(out, ind);
+            out << cType(static_cast<TypeId>(target)) << " " << vTmp << " = " << vv << ";\n";
+            indent(out, ind);
+            out << "if (STRIA_UNLIKELY(" << pTmp << " == NULL)) { stria_trap(\"CPtr.write: null pointer\"); }\n";
+            indent(out, ind);
+            out << "memcpy(" << pTmp << ", &" << vTmp << ", sizeof(" << vTmp << "));\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::CStrLen) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            const std::string cTmp = freshTmp();
+            indent(out, ind);
+            out << "stria_cstr " << cTmp << " = " << av << ";\n";
+            return "(" + cTmp + " ? strlen(" + cTmp + ") : 0u)";
+        }
+        if (tk == TargetKind::CStrAsBytes || tk == TargetKind::CStrAsBytesWithNul) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            const std::string cTmp = freshTmp();
+            const std::string sTmp = freshTmp();
+            indent(out, ind);
+            out << "stria_cstr " << cTmp << " = " << av << ";\n";
+            indent(out, ind);
+            if (tk == TargetKind::CStrAsBytesWithNul) {
+                out << "stria_str " << sTmp << " = " << cTmp << " ? ((stria_str){ " << cTmp << ", strlen(" << cTmp
+                    << ") + 1u }) : ((stria_str){ NULL, 0u });\n";
+            } else {
+                out << "stria_str " << sTmp << " = " << cTmp << " ? ((stria_str){ " << cTmp << ", strlen(" << cTmp
+                    << ") }) : ((stria_str){ NULL, 0u });\n";
+            }
+            return sTmp;
+        }
+        if (tk == TargetKind::CStrToStr) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            const std::string cTmp = freshTmp();
+            const std::string lTmp = freshTmp();
+            const std::string resTmp = freshTmp();
+            indent(out, ind);
+            out << "stria_cstr " << cTmp << " = " << av << ";\n";
+            indent(out, ind);
+            out << cType(ty) << " " << resTmp << " = {0};\n";
+            indent(out, ind);
+            out << "if (" << cTmp << " != NULL) {\n";
+            indent(out, ind + 1);
+            out << "size_t " << lTmp << " = strlen(" << cTmp << ");\n";
+            indent(out, ind + 1);
+            out << "if (stria_utf8_validate((const uint8_t*)" << cTmp << ", " << lTmp << ")) {\n";
+            indent(out, ind + 2);
+            out << resTmp << ".has_value = true;\n";
+            indent(out, ind + 2);
+            out << resTmp << ".value = (stria_str){ " << cTmp << ", " << lTmp << " };\n";
+            indent(out, ind + 1);
+            out << "}\n";
+            indent(out, ind);
+            out << "}\n";
+            return resTmp;
+        }
+        if (tk == TargetKind::RngNextF64) {
+            return "stria_rng_next_f64(" + m_capVarNames.at(kCapRng) + ")";
+        }
+        if (tk == TargetKind::RngNextBool) {
+            return "stria_rng_next_bool(" + m_capVarNames.at(kCapRng) + ")";
+        }
+        if (tk == TargetKind::RngRangeU64) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            return "stria_rng_range_u64(" + m_capVarNames.at(kCapRng) + ", " + av + ")";
+        }
+        if (tk == TargetKind::RngUniformU64 || tk == TargetKind::RngUniformI64) {
+            const NodeId a0 = m_ast.a[listItem(s, 0)];
+            const NodeId a1 = m_ast.a[listItem(s, 1)];
+            const std::string v0 = emitExpr(a0, out, ind);
+            if (m_sema.nodeTypes[a0] == kNeverType || v0.empty()) {
+                return {};
+            }
+            const std::string v1 = emitExpr(a1, out, ind);
+            if (m_sema.nodeTypes[a1] == kNeverType || v1.empty()) {
+                return {};
+            }
+            const char* fn = (tk == TargetKind::RngUniformI64) ? "stria_rng_uniform_i64(" : "stria_rng_uniform_u64(";
+            return std::string(fn) + m_capVarNames.at(kCapRng) + ", " + v0 + ", " + v1 + ")";
+        }
+        if (tk == TargetKind::RngFillBytes) {
+            const NodeId arg0 = m_ast.a[listItem(s, 0)];
+            const std::string av0 = emitExpr(arg0, out, ind);
+            if (m_sema.nodeTypes[arg0] == kNeverType || av0.empty()) {
+                return {};
+            }
+            const std::string dstTmp = freshTmp();
+            indent(out, ind);
+            out << cType(m_sema.nodeTypes[arg0]) << " " << dstTmp << " = " << av0 << ";\n";
+            indent(out, ind);
+            out << "stria_rng_fill_bytes(" << m_capVarNames.at(kCapRng) << ", (uint8_t*)(" << dstTmp << ".data), "
+                << dstTmp << ".len);\n";
+            return "((stria_unit){0})";
         }
         if (tk == TargetKind::BuiltinErrorTraceLen) {
             const NodeId argExpr = m_ast.a[listItem(s, 0)];

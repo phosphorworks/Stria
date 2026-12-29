@@ -2410,7 +2410,10 @@ private:
             return true;
         }
 
-        if (tk == TargetKind::BuiltinPrint || tk == TargetKind::BuiltinPrintln) {
+        if (tk == TargetKind::BuiltinPrint || tk == TargetKind::BuiltinPrintln || tk == TargetKind::BuiltinEprint
+            || tk == TargetKind::BuiltinEprintln) {
+            const uint16_t fd = (tk == TargetKind::BuiltinEprint || tk == TargetKind::BuiltinEprintln) ? 2U : 1U;
+            const bool addNl = (tk == TargetKind::BuiltinPrintln || tk == TargetKind::BuiltinEprintln);
             const bool isFreeBsd = (m_opts.targetOs == Aarch64TargetOs::FreeBsd);
             const bool allowElfSyscalls =
                 (m_opts.targetOs == Aarch64TargetOs::Linux || isFreeBsd) && !m_opts.emitObjectOnly;
@@ -2424,7 +2427,7 @@ private:
                 if (m_sema.types.kindOf(argTy) == TypeKind::Str && m_ast.kinds[argExpr] == NodeKind::LiteralExpr
                     && static_cast<TokenKind>(m_ast.c[argExpr]) == TokenKind::StringLit) {
                     std::string decoded = unquoteStringLit(m_strings.view(m_ast.names[argExpr]));
-                    if (tk == TargetKind::BuiltinPrintln) {
+                    if (addNl) {
                         decoded.push_back('\n');
                     }
                     if (!decoded.empty()) {
@@ -2439,7 +2442,7 @@ private:
                         m_cb.movImm64(kX11, decoded.size());
                         m_cb.bindLabel(loopLbl);
                         m_cb.cbzLabel(kX11, doneLbl, true);
-                        m_cb.movz(kX0, 1U, 0U, true); // fd = stdout
+                        m_cb.movz(kX0, fd, 0U, true); // fd = stdout or stderr
                         m_cb.movReg(kX1, kX10, true);
                         m_cb.movReg(kX2, kX11, true);
                         m_cb.movz(kX8, isFreeBsd ? kFreeBsdAarch64SysWrite : kLinuxAarch64SysWrite, 0U, true);

@@ -466,8 +466,9 @@ pub fn emit_prelude(inout em: emit_c_model.Emitter, in sr: sema.SemaResult) need
         String.push_str(inout em.out, "#endif\n")
         String.push_str(inout em.out, "#endif\n")
     }
-    let need_threads = sr.uses_threads or (Vec.len(sr.types.weak_lock_types) > 0usize) or (Vec.len(sr.types.join_handle_types) > 0usize)
-    let need_atomics = sr.uses_atomics or need_threads or (Vec.len(sr.types.atomic_types) > 0usize) or
+    let need_threads = sr.uses_threads or sr.uses_concurrency or (Vec.len(sr.types.weak_lock_types) > 0usize) or
+        (Vec.len(sr.types.join_handle_types) > 0usize) or (Vec.len(sr.types.task_types) > 0usize)
+    let need_atomics = sr.uses_atomics or sr.uses_concurrency or need_threads or (Vec.len(sr.types.atomic_types) > 0usize) or
         (Vec.len(sr.types.arc_box_types) > 0usize) or (Vec.len(sr.types.weak_box_types) > 0usize)
     if need_threads {
         String.push_str(inout em.out, "#ifndef _POSIX_C_SOURCE\n")
@@ -551,6 +552,17 @@ pub fn emit_prelude(inout em: emit_c_model.Emitter, in sr: sema.SemaResult) need
         String.push_str(inout em.out, "#else\n")
         String.push_str(inout em.out, "    atomic_signal_fence(memory_order_seq_cst);\n")
         String.push_str(inout em.out, "#endif\n}\n\n")
+    }
+    if sr.uses_concurrency or (Vec.len(sr.types.task_types) > 0usize) {
+        String.push_str(inout em.out, "typedef struct stria_cancel_node stria_cancel_node;\n")
+        String.push_str(inout em.out, "struct stria_cancel_node {\n    _Atomic bool cancelled;\n    const stria_cancel_node* parent;\n};\n")
+        String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static _Thread_local const stria_cancel_node* stria_tls_cancel = NULL;\n")
+        String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline void stria_scope_cancel(stria_cancel_node* c) {\n    if (c) { atomic_store_explicit(&c->cancelled, true, memory_order_release); }\n}\n")
+        String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline bool stria_scope_is_cancelled(const stria_cancel_node* c) {\n    while (c) {\n        if (atomic_load_explicit(&c->cancelled, memory_order_acquire)) { return true; }\n        c = c->parent;\n    }\n    return false;\n}\n")
+        String.push_str(inout em.out, "typedef struct stria_scope_node stria_scope_node;\n")
+        String.push_str(inout em.out, "struct stria_scope_node {\n    pthread_t thread;\n    stria_scope_node* next;\n    void (*cleanup)(stria_scope_node* node, bool drop_result);\n    const stria_cancel_node* parent_cancel;\n    bool joined;\n};\n")
+        String.push_str(inout em.out, "typedef struct stria_scope {\n    stria_scope_node* head;\n    stria_cancel_node* cancel;\n    const stria_cancel_node* prev_cancel;\n} stria_scope;\n")
+        String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline void stria_scope_finish(stria_scope* sc) {\n    if (!sc) return;\n    stria_scope_node* cur = sc->head;\n    sc->head = NULL;\n    while (cur) {\n        stria_scope_node* next = cur->next;\n        if (!cur->joined) {\n            pthread_join(cur->thread, NULL);\n            cur->joined = true;\n            cur->cleanup(cur, true);\n        } else {\n            cur->cleanup(cur, false);\n        }\n        free(cur);\n        cur = next;\n    }\n    stria_tls_cancel = sc->prev_cancel;\n    (void)stria_tls_cancel;\n}\n\n")
     }
     String.push_str(inout em.out, "typedef struct { uint8_t _unit; } stria_unit;\n")
     String.push_str(inout em.out, "typedef struct { const char* data; size_t len; } stria_str;\n")

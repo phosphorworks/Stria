@@ -2641,3 +2641,184 @@ pub fn emit_float_cmp_jcc(
     }
     emit_float_cmp_jcc_flags(inout em, op, target_lbl, branch_on_true)
 }
+
+// Emits bounds-checked lane extraction from vec_slot with lane index in RAX.
+pub fn emit_simd_extract_from_slot(
+    inout em: emit_native_model.NativeEmitter,
+    in ts: types.TypePool,
+    elem_ty: u32,
+    lanes: u32,
+    vec_slot: i32,
+) needs Alloc {
+    let elem_u = emit_native_model.unwrap_distinct(ts, elem_ty)
+    let ek = types.kind_of(ts, elem_u)
+    let esz = emit_native_model.type_size(ts, elem_u)
+    x86_64.cmp_ri64(inout em.cb, x86_64.RAX, i32.trunc(lanes))
+    emit_native_model.emit_jcc_cold_oob(inout em, x86_64.CC_AE)
+    if esz == 2u64 { x86_64.shl_ri64(inout em.cb, x86_64.RAX, 1u8) }
+    else if esz == 4u64 { x86_64.shl_ri64(inout em.cb, x86_64.RAX, 2u8) }
+    else if esz == 8u64 { x86_64.shl_ri64(inout em.cb, x86_64.RAX, 3u8) }
+    x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, vec_slot)
+    x86_64.add_rr64(inout em.cb, x86_64.RSI, x86_64.RAX)
+    if ek == types.TK_F32 {
+        x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RSI, 0)
+    } else if ek == types.TK_F64 {
+        x86_64.movsd_xm(inout em.cb, x86_64.XMM0, x86_64.RSI, 0)
+    } else {
+        emit_native_model.emit_load_scalar_gp(inout em, ts, elem_u, x86_64.RAX, x86_64.RSI, 0)
+    }
+}
+
+// Emits bounds-checked lane insertion into vec_slot using lane_slot and value in XMM0 or RAX.
+pub fn emit_simd_insert_into_slot(
+    inout em: emit_native_model.NativeEmitter,
+    in ts: types.TypePool,
+    elem_ty: u32,
+    lanes: u32,
+    vec_slot: i32,
+    lane_slot: i32,
+) needs Alloc {
+    let elem_u = emit_native_model.unwrap_distinct(ts, elem_ty)
+    let ek = types.kind_of(ts, elem_u)
+    let esz = emit_native_model.type_size(ts, elem_u)
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, lane_slot)
+    x86_64.cmp_ri64(inout em.cb, x86_64.RCX, i32.trunc(lanes))
+    emit_native_model.emit_jcc_cold_oob(inout em, x86_64.CC_AE)
+    if esz == 2u64 { x86_64.shl_ri64(inout em.cb, x86_64.RCX, 1u8) }
+    else if esz == 4u64 { x86_64.shl_ri64(inout em.cb, x86_64.RCX, 2u8) }
+    else if esz == 8u64 { x86_64.shl_ri64(inout em.cb, x86_64.RCX, 3u8) }
+    x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, vec_slot)
+    x86_64.add_rr64(inout em.cb, x86_64.RDI, x86_64.RCX)
+    if ek == types.TK_F32 {
+        x86_64.movss_mx(inout em.cb, x86_64.RDI, 0, x86_64.XMM0)
+    } else if ek == types.TK_F64 {
+        x86_64.movsd_mx(inout em.cb, x86_64.RDI, 0, x86_64.XMM0)
+    } else {
+        emit_native_model.emit_store_scalar_gp(inout em, ts, elem_u, x86_64.RDI, 0, x86_64.RAX)
+    }
+}
+
+// Emits horizontal reduce_min or reduce_max across lanes stored at vec_slot -> XMM0 or RAX.
+pub fn emit_simd_reduce_minmax_from_slot(
+    inout em: emit_native_model.NativeEmitter,
+    in ts: types.TypePool,
+    elem_ty: u32,
+    lanes: u32,
+    is_min: bool,
+    vec_slot: i32,
+) needs Alloc {
+    let elem_u = emit_native_model.unwrap_distinct(ts, elem_ty)
+    let ek = types.kind_of(ts, elem_u)
+    let esz = emit_native_model.type_size(ts, elem_u)
+    if (ek == types.TK_F32) or (ek == types.TK_F64) {
+        let is_f32 = ek == types.TK_F32
+        if is_f32 { x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, vec_slot) }
+        else { x86_64.movsd_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, vec_slot) }
+        for li in 1u32..lanes {
+            let off = vec_slot + i32.trunc(u64.from(li) * esz)
+            let take = x86_64.new_label(inout em.cb)
+            let skip = x86_64.new_label(inout em.cb)
+            let check_nan = x86_64.new_label(inout em.cb)
+            if is_f32 {
+                x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, off)
+                x86_64.ucomiss(inout em.cb, x86_64.XMM1, x86_64.XMM0)
+            } else {
+                x86_64.movsd_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, off)
+                x86_64.ucomisd(inout em.cb, x86_64.XMM1, x86_64.XMM0)
+            }
+            if is_min {
+                x86_64.jcc_label(inout em.cb, x86_64.CC_P, check_nan)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_AE, skip)
+                x86_64.jmp_label(inout em.cb, take)
+            } else {
+                x86_64.jcc_label(inout em.cb, x86_64.CC_A, take)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_NP, skip)
+            }
+            // Unordered comparison (PF=1): replace XMM0 with XMM1 iff XMM0 is NaN, matching C11 fmin/fmax.
+            x86_64.bind_label(inout em.cb, check_nan)
+            if is_f32 {
+                x86_64.ucomiss(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+            } else {
+                x86_64.ucomisd(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+            }
+            x86_64.jcc_label(inout em.cb, x86_64.CC_NP, skip)
+            x86_64.bind_label(inout em.cb, take)
+            x86_64.movaps_xx(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            x86_64.bind_label(inout em.cb, skip)
+        }
+        return
+    }
+    let is_signed = types.is_signed_int(ts, elem_u)
+    let cc = if is_min {
+        if is_signed { x86_64.CC_L } else { x86_64.CC_B }
+    } else {
+        if is_signed { x86_64.CC_G } else { x86_64.CC_A }
+    }
+    emit_native_model.emit_load_scalar_gp(inout em, ts, elem_u, x86_64.RAX, x86_64.RBP, vec_slot)
+    for li in 1u32..lanes {
+        let off = vec_slot + i32.trunc(u64.from(li) * esz)
+        emit_native_model.emit_load_scalar_gp(inout em, ts, elem_u, x86_64.RCX, x86_64.RBP, off)
+        x86_64.cmp_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
+        x86_64.cmovcc64(inout em.cb, cc, x86_64.RAX, x86_64.RCX)
+    }
+}
+
+// Emits mask reduction any (is_all=false) or all (is_all=true) across lanes at vec_slot -> RAX (bool).
+pub fn emit_simd_any_all_from_slot(
+    inout em: emit_native_model.NativeEmitter,
+    in ts: types.TypePool,
+    elem_ty: u32,
+    lanes: u32,
+    is_all: bool,
+    vec_slot: i32,
+) needs Alloc {
+    let elem_u = emit_native_model.unwrap_distinct(ts, elem_ty)
+    let esz = emit_native_model.type_size(ts, elem_u)
+    let early = x86_64.new_label(inout em.cb)
+    let done = x86_64.new_label(inout em.cb)
+    for li in 0u32..lanes {
+        let off = vec_slot + i32.trunc(u64.from(li) * esz)
+        emit_native_model.emit_load_scalar_gp(inout em, ts, elem_u, x86_64.RCX, x86_64.RBP, off)
+        x86_64.test_rr64(inout em.cb, x86_64.RCX, x86_64.RCX)
+        if is_all {
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, early)
+        } else {
+            x86_64.jcc_label(inout em.cb, x86_64.CC_NE, early)
+        }
+    }
+    if is_all {
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
+        x86_64.jmp_label(inout em.cb, done)
+        x86_64.bind_label(inout em.cb, early)
+        x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    } else {
+        x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jmp_label(inout em.cb, done)
+        x86_64.bind_label(inout em.cb, early)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
+    }
+    x86_64.bind_label(inout em.cb, done)
+}
+
+// Emits per-lane float rounding (0=trunc, 1=floor, 2=ceil, 3=round) from src_slot to out_slot.
+pub fn emit_simd_round_from_slot(
+    inout em: emit_native_model.NativeEmitter,
+    is_f32: bool,
+    lanes: u32,
+    mode: u32,
+    src_slot: i32,
+    out_slot: i32,
+) needs Alloc {
+    let rt = em.rt
+    let esz: u64 = if is_f32 { 4u64 } else { 8u64 }
+    let rlbl = if is_f32 { rt.f32_round_op } else { rt.f64_round_op }
+    for li in 0u32..lanes {
+        let off = i32.trunc(u64.from(li) * esz)
+        if is_f32 { x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, src_slot + off) }
+        else { x86_64.movsd_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, src_slot + off) }
+        x86_64.mov_ri32(inout em.cb, x86_64.RDI, mode)
+        emit_native_model.call_label_preserving_xmm(inout em, rlbl)
+        if is_f32 { x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + off, x86_64.XMM0) }
+        else { x86_64.movsd_mx(inout em.cb, x86_64.RBP, out_slot + off, x86_64.XMM0) }
+    }
+}
