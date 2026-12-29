@@ -388,16 +388,16 @@ TEST(StdCoreFoundationsTest, ViewStructInoutAndGenericLambdaSemaRegressions)
 }
 
 #if defined(__linux__) && defined(__x86_64__)
-TEST(StdCoreFoundationsTest, SelfHostGen2TypechecksAllNewStdModules)
+TEST(StdCoreFoundationsTest, SelfHostNativeTypechecksAllNewStdModules)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto dir = StriaTest::makeUniqueTempDir("stria_std_selfhost_check");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
-    const auto selfHost = StriaTest::ensureSelfHostGen2();
+    const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const std::filesystem::path& gen2Bin = selfHost->gen2;
+    const std::filesystem::path& selfHostBin = selfHost->native;
     const std::filesystem::path& stdDir = selfHost->stdDir;
 
     const char* modules[] = {
@@ -441,14 +441,14 @@ TEST(StdCoreFoundationsTest, SelfHostGen2TypechecksAllNewStdModules)
     for (const char* mod : modules) {
         SCOPED_TRACE(mod);
         const auto modPath = stdDir / mod;
-        const ProcResult res = runCommand({gen2Bin.string(), "check", "--json", modPath.string()});
+        const ProcResult res = runCommand({selfHostBin.string(), "check", "--json", modPath.string()});
         EXPECT_EQ(res.exitCode, 0) << mod << " stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
         EXPECT_TRUE(res.stderrText.empty()) << mod << " stderr:\n" << res.stderrText;
         EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << mod << ":\n" << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << mod << ":\n" << res.stdoutText;
     }
 
-    checkSemaRegressionsWithCompiler(gen2Bin.string(), guard.path() / "sema_regs", "stria-gen2");
+    checkSemaRegressionsWithCompiler(selfHostBin.string(), guard.path() / "sema_regs", "selfhost-native");
 }
 
 TEST(StdCoreFoundationsTest, HashCollectionsDefaultSeededAndWithSeedDeterministicAcrossBackends)
@@ -619,19 +619,17 @@ fn main() needs Alloc {
     verifyTwoRunsDiffer(bootBin, "bootstrap-c11");
 
     // 2. Self-hosted C11 backend.
-    const auto selfHostGen2 = StriaTest::ensureSelfHostGen2(compilers[0]);
-    ASSERT_TRUE(selfHostGen2.has_value()) << selfHostGen2.error();
+    const auto selfHostNative = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHostNative.has_value()) << selfHostNative.error();
     const auto selfCPath = guard.path() / "seeded_self.c";
     const ProcResult selfEmit =
-        runCommand({selfHostGen2->gen2.string(), "emit-c", guard.path().string(), "-o", selfCPath.string()});
+        runCommand({selfHostNative->native.string(), "emit-c", guard.path().string(), "-o", selfCPath.string()});
     ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stderrText;
     const auto selfCBin = guard.path() / "seeded_self_c";
     ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(selfCPath, compilers[0], selfCBin, buildErr)) << buildErr;
     verifyTwoRunsDiffer(selfCBin, "selfhost-c11");
 
     // 3. Self-hosted native x86-64 backend.
-    const auto selfHostNative = StriaTest::ensureSelfHostNative(compilers[0]);
-    ASSERT_TRUE(selfHostNative.has_value()) << selfHostNative.error();
     const auto nativeBin = guard.path() / "seeded_native";
     const ProcResult nativeBuild = runCommand({
         selfHostNative->native.string(),

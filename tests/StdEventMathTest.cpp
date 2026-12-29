@@ -301,25 +301,25 @@ TEST(StdEventMathTest, RejectsInvalidBorrowMovesAndMutViewAliasing)
 }
 
 #if defined(__linux__) && defined(__x86_64__)
-TEST(StdEventMathTest, SelfHostGen2ChecksAndEmitsEventMathAndCNode)
+TEST(StdEventMathTest, SelfHostNativeChecksAndEmitsEventMathAndCNode)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto dir = StriaTest::makeUniqueTempDir("stria_std_event_math_gen2");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_std_event_math_selfhost");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
 
-    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const std::filesystem::path& gen2Bin = selfHost->gen2;
+    const std::filesystem::path& selfHostBin = selfHost->native;
     const std::filesystem::path& stdDir = selfHost->stdDir;
     std::string buildErr;
 
     for (const char* mod : kStdSubmodules) {
         SCOPED_TRACE(mod);
-        const ProcResult checkRes = runCommand({gen2Bin.string(), "check", "--json", (stdDir / mod).string()});
+        const ProcResult checkRes = runCommand({selfHostBin.string(), "check", "--json", (stdDir / mod).string()});
         EXPECT_EQ(checkRes.exitCode, 0) << "stdout:\n" << checkRes.stdoutText << "\nstderr:\n" << checkRes.stderrText;
         if (checkRes.exitCode != 0) {
             continue;
@@ -329,24 +329,25 @@ TEST(StdEventMathTest, SelfHostGen2ChecksAndEmitsEventMathAndCNode)
         EXPECT_NE(checkRes.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << checkRes.stdoutText;
     }
 
-    // Check, emit C11, compile, and run the combined program through stria_gen2.
+    // Check, emit C11, compile, and run the combined program through self-hosted stria.
     const auto mainPath = guard.path() / "combined.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(mainPath, kCombinedUserProgram));
-    const ProcResult combCheck = runCommand({gen2Bin.string(), "check", "--json", mainPath.string()});
+    const ProcResult combCheck = runCommand({selfHostBin.string(), "check", "--json", mainPath.string()});
     EXPECT_EQ(combCheck.exitCode, 0) << "stdout:\n" << combCheck.stdoutText << "\nstderr:\n" << combCheck.stderrText;
     EXPECT_TRUE(combCheck.stderrText.empty()) << combCheck.stderrText;
     EXPECT_NE(combCheck.stdoutText.find("\"ok\":true"), std::string::npos) << combCheck.stdoutText;
     EXPECT_NE(combCheck.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << combCheck.stdoutText;
 
-    const auto gen2C = guard.path() / "combined_gen2.c";
-    const ProcResult gen2Emit = runCommand({gen2Bin.string(), "emit-c", mainPath.string(), "-o", gen2C.string()});
-    EXPECT_EQ(gen2Emit.exitCode, 0) << gen2Emit.stderrText;
-    EXPECT_TRUE(gen2Emit.stderrText.empty()) << gen2Emit.stderrText;
-    if (gen2Emit.exitCode == 0) {
+    const auto selfHostC = guard.path() / "combined_selfhost.c";
+    const ProcResult selfHostEmit =
+        runCommand({selfHostBin.string(), "emit-c", mainPath.string(), "-o", selfHostC.string()});
+    EXPECT_EQ(selfHostEmit.exitCode, 0) << selfHostEmit.stderrText;
+    EXPECT_TRUE(selfHostEmit.stderrText.empty()) << selfHostEmit.stderrText;
+    if (selfHostEmit.exitCode == 0) {
         for (size_t i = 0; i < compilers.size(); ++i) {
             SCOPED_TRACE(compilers[i]);
-            const auto binPath = guard.path() / ("combined_gen2_cc_" + std::to_string(i));
-            const bool built = buildStandaloneProgram(gen2C, compilers[i], binPath, buildErr);
+            const auto binPath = guard.path() / ("combined_selfhost_cc_" + std::to_string(i));
+            const bool built = buildStandaloneProgram(selfHostC, compilers[i], binPath, buildErr);
             EXPECT_TRUE(built) << compilers[i] << ":\n" << buildErr;
             if (!built) {
                 continue;
@@ -358,18 +359,18 @@ TEST(StdEventMathTest, SelfHostGen2ChecksAndEmitsEventMathAndCNode)
         }
     }
 
-    // Verify stria_gen2 rejects negative borrow, private unpack, and multi-hop alias cases.
+    // Verify self-hosted stria rejects negative borrow, private unpack, and multi-hop alias cases.
     for (const auto& tc : kNegativeCases) {
         if (!tc.checkInGen2) {
             continue;
         }
         SCOPED_TRACE(tc.name);
-        const auto negPath = guard.path() / (std::string("gen2_") + tc.name + ".stria");
+        const auto negPath = guard.path() / (std::string("selfhost_") + tc.name + ".stria");
         ASSERT_TRUE(StriaTest::writeTextFile(negPath, tc.src));
-        const ProcResult negRes = runCommand({gen2Bin.string(), "check", "--json", negPath.string()});
-        EXPECT_NE(negRes.exitCode, 0) << "gen2 should fail for " << tc.name << ", stdout:\n" << negRes.stdoutText;
+        const ProcResult negRes = runCommand({selfHostBin.string(), "check", "--json", negPath.string()});
+        EXPECT_NE(negRes.exitCode, 0) << "selfhost should fail for " << tc.name << ", stdout:\n" << negRes.stdoutText;
         EXPECT_NE(negRes.stdoutText.find(tc.expectedCode), std::string::npos)
-            << "gen2 expected " << tc.expectedCode << ", got stdout:\n"
+            << "selfhost expected " << tc.expectedCode << ", got stdout:\n"
             << negRes.stdoutText << "\nstderr:\n"
             << negRes.stderrText;
     }
@@ -397,7 +398,7 @@ fn main() -> i32 {
     const auto nativeExe = guard.path() / "native_unpack_bin";
     ASSERT_TRUE(StriaTest::writeTextFile(nativeSrc, kNativeUnpackSrc));
     const ProcResult natBuild =
-        runCommand({gen2Bin.string(), "build-native", nativeSrc.string(), "-o", nativeExe.string()});
+        runCommand({selfHostBin.string(), "build-native", nativeSrc.string(), "-o", nativeExe.string()});
     EXPECT_EQ(natBuild.exitCode, 0) << "stderr:\n" << natBuild.stderrText << "\nstdout:\n" << natBuild.stdoutText;
     if (natBuild.exitCode == 0) {
         const ProcResult natRun = runCommand({nativeExe.string()});

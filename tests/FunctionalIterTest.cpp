@@ -1181,10 +1181,10 @@ TEST(FunctionalIterTest, CppCompilerNegativeDiagnostics)
 
 #if defined(__linux__) && defined(__x86_64__)
 
-TEST(FunctionalIterTest, SelfHostGen2PositiveAndNegativeParity)
+TEST(FunctionalIterTest, SelfHostC11PositiveAndNegativeParity)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto bins = StriaTest::ensureSelfHostGen2();
+    const auto bins = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(bins.has_value()) << bins.error();
 
     const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", bins->stdDir.string());
@@ -1198,7 +1198,8 @@ TEST(FunctionalIterTest, SelfHostGen2PositiveAndNegativeParity)
         const auto cPath = guard.path() / (std::string(pc.name) + "_gen2.c");
         ASSERT_TRUE(StriaTest::writeTextFile(srcPath, pc.src));
 
-        const ProcResult emitRes = runCommand({bins->gen2.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
+        const ProcResult emitRes =
+            runCommand({bins->native.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
         EXPECT_EQ(emitRes.exitCode, 0) << "stdout:\n" << emitRes.stdoutText << "\nstderr:\n" << emitRes.stderrText;
         if (emitRes.exitCode != 0) {
             return;
@@ -1211,7 +1212,7 @@ TEST(FunctionalIterTest, SelfHostGen2PositiveAndNegativeParity)
     }
     runOne({"tailcall_atomic", kTailCallAtomicProgram, "tailcall-atomic-ok\n"});
 
-    runNegativeSuite(bins->gen2.string(), guard.path() / "neg");
+    runNegativeSuite(bins->native.string(), guard.path() / "neg");
 }
 
 TEST(FunctionalIterTest, SelfHostNativeBackendParity)

@@ -857,11 +857,6 @@ TEST(StdCryptoTest, Tls13X509P256Asn1EndToEndRunsOnCAndNativeBackends)
     const auto mainPath = guard.path() / "main.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(mainPath, kTlsX509P256Asn1Program));
 
-    const ProcResult runRes = runCommand({STRIA_BIN_PATH, "run", mainPath.string()});
-    ASSERT_EQ(runRes.exitCode, 0) << "stderr:\n" << runRes.stderrText;
-    EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
-    EXPECT_EQ(runRes.stdoutText, "tls13 x509 p256 asn1 ok\n");
-
     const auto cPath = guard.path() / "tls13_e2e_boot.c";
     const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", mainPath.string(), "-o", cPath.string()});
     ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;

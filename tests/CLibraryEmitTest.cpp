@@ -385,9 +385,9 @@ TEST(CLibraryEmitTest, StaticLibCdylibAndSelfHostHeadersWorkWithStrictC11AndCpp2
 #if defined(__linux__) && defined(__x86_64__)
     // 4. Emit C library TU and header via the self-hosted compiler and run C11/C++23 consumers.
     {
-        const auto selfHost = StriaTest::ensureSelfHostGen2(cc);
+        const auto selfHost = StriaTest::ensureSelfHostNative();
         ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-        const std::filesystem::path& gen2Bin = selfHost->gen2;
+        const std::filesystem::path& selfHostBin = selfHost->native;
 
         const auto selfhostDir = guard.path() / "selfhost_out";
         std::error_code ec;
@@ -396,7 +396,7 @@ TEST(CLibraryEmitTest, StaticLibCdylibAndSelfHostHeadersWorkWithStrictC11AndCpp2
         const auto selfhostC = selfhostDir / "demo_selfhost.c";
         const auto selfhostHdr = selfhostDir / "demo.h";
         const ProcResult selfEmit = runCommand({
-            gen2Bin.string(),
+            selfHostBin.string(),
             "emit-c",
             demoSrc.string(),
             "--lib",
@@ -783,9 +783,9 @@ int main()
     // Verify self-hosted compiler parity on edge header, W_CLIB_SKIPPED_FN warning, prefix sanitization, and CLI
     // checks.
     {
-        const auto selfHost = StriaTest::ensureSelfHostGen2(cc);
+        const auto selfHost = StriaTest::ensureSelfHostNative();
         ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-        const std::filesystem::path& gen2Bin = selfHost->gen2;
+        const std::filesystem::path& selfHostBin = selfHost->native;
 
         const auto selfEdgeDir = guard.path() / "edge_selfhost_out";
         std::error_code selfEc;
@@ -794,7 +794,7 @@ int main()
         const auto selfEdgeC = selfEdgeDir / "edge_selfhost.c";
         const auto selfEdgeH = selfEdgeDir / "edge.h";
         const ProcResult selfEdgeRes = runCommand({
-            gen2Bin.string(),
+            selfHostBin.string(),
             "emit-c",
             edgeSrc.string(),
             "--lib",
@@ -879,7 +879,7 @@ int main()
         const auto selfBadC = guard.path() / "bad_prefix_selfhost.c";
         const auto selfBadH = guard.path() / "bad_prefix_selfhost.h";
         const ProcResult selfBadRes = runCommand({
-            gen2Bin.string(),
+            selfHostBin.string(),
             "emit-c",
             badPkgDir.string(),
             "--lib",
@@ -894,21 +894,21 @@ int main()
         EXPECT_EQ(selfBadHdrText, badPrefixHdrText);
 
         const ProcResult selfNoLib =
-            runCommand({gen2Bin.string(), "emit-c", edgeSrc.string(), "--emit-header", unusedHdr.string()});
+            runCommand({selfHostBin.string(), "emit-c", edgeSrc.string(), "--emit-header", unusedHdr.string()});
         EXPECT_NE(selfNoLib.exitCode, 0);
         EXPECT_FALSE(selfNoLib.stderrText.empty());
 
         const ProcResult selfEmptyEq =
-            runCommand({gen2Bin.string(), "emit-c", edgeSrc.string(), "--lib", "--emit-header="});
+            runCommand({selfHostBin.string(), "emit-c", edgeSrc.string(), "--lib", "--emit-header="});
         EXPECT_NE(selfEmptyEq.exitCode, 0);
         EXPECT_FALSE(selfEmptyEq.stderrText.empty());
 
         const ProcResult selfEmptyArg =
-            runCommand({gen2Bin.string(), "emit-c", edgeSrc.string(), "--lib", "--emit-header", ""});
+            runCommand({selfHostBin.string(), "emit-c", edgeSrc.string(), "--lib", "--emit-header", ""});
         EXPECT_NE(selfEmptyArg.exitCode, 0);
         EXPECT_FALSE(selfEmptyArg.stderrText.empty());
 
-        const ProcResult selfUnknownFlag = runCommand({gen2Bin.string(), "emit-c", "--bogus", edgeSrc.string()});
+        const ProcResult selfUnknownFlag = runCommand({selfHostBin.string(), "emit-c", "--bogus", edgeSrc.string()});
         EXPECT_NE(selfUnknownFlag.exitCode, 0);
         EXPECT_FALSE(selfUnknownFlag.stderrText.empty());
     }

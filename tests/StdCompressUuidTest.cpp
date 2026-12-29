@@ -513,18 +513,16 @@ fn main() needs Alloc {
 }
 
 #if defined(__linux__) && defined(__x86_64__)
-TEST(StdCompressUuidTest, SelfHostGen2TypechecksAllFourModulesAndCombinedProgram)
+TEST(StdCompressUuidTest, SelfHostNativeTypechecksAllFourModulesAndCombinedProgram)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto dir = StriaTest::makeUniqueTempDir("stria_std_comp_uuid_gen2");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_std_comp_uuid_selfhost");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
-    const auto compilers = StriaTest::detectCCompilers();
-    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
-    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const std::filesystem::path& gen2Bin = selfHost->gen2;
+    const std::filesystem::path& selfHostBin = selfHost->native;
     const std::filesystem::path& stdDir = selfHost->stdDir;
 
     const char* modules[] = {
@@ -536,7 +534,7 @@ TEST(StdCompressUuidTest, SelfHostGen2TypechecksAllFourModulesAndCombinedProgram
     for (const char* mod : modules) {
         SCOPED_TRACE(mod);
         const auto modPath = stdDir / mod;
-        const ProcResult res = runCommand({gen2Bin.string(), "check", "--json", modPath.string()});
+        const ProcResult res = runCommand({selfHostBin.string(), "check", "--json", modPath.string()});
         EXPECT_EQ(res.exitCode, 0) << mod << " stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
         EXPECT_TRUE(res.stderrText.empty()) << mod << " stderr:\n" << res.stderrText;
         EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << mod << ":\n" << res.stdoutText;
@@ -577,7 +575,7 @@ fn main() needs Alloc {
 }
 )"));
 
-    const ProcResult combRes = runCommand({gen2Bin.string(), "check", "--json", combinedFile.string()});
+    const ProcResult combRes = runCommand({selfHostBin.string(), "check", "--json", combinedFile.string()});
     EXPECT_EQ(combRes.exitCode, 0) << combRes.stdoutText << "\n" << combRes.stderrText;
     EXPECT_TRUE(combRes.stderrText.empty()) << combRes.stderrText;
     EXPECT_NE(combRes.stdoutText.find("\"ok\":true"), std::string::npos) << combRes.stdoutText;

@@ -7,7 +7,9 @@
 #include <gtest/gtest.h>
 
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -15,7 +17,10 @@
 #include <vector>
 
 #if defined(__linux__) && defined(__x86_64__)
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace SelfHostBootstrapDetail {
@@ -176,9 +181,9 @@ TEST(SelfHostBootstrapTest, SelfCompiledBinaryBuildsAndRunsExamplesAndKernelSpir
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty());
 
-    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const std::filesystem::path& gen2Bin = selfHost->gen2;
+    const std::filesystem::path& selfHostBin = selfHost->native;
     std::string buildErr;
 
     // Emit and run repository examples with each detected host C compiler.
@@ -198,7 +203,7 @@ TEST(SelfHostBootstrapTest, SelfCompiledBinaryBuildsAndRunsExamplesAndKernelSpir
 
     for (const auto& ex : examples) {
         const auto exC = guard.path() / (std::string(ex.name) + ".c");
-        const ProcResult emitRes = runCommand({gen2Bin.string(), "emit-c", ex.path.string(), "-o", exC.string()});
+        const ProcResult emitRes = runCommand({selfHostBin.string(), "emit-c", ex.path.string(), "-o", exC.string()});
         EXPECT_EQ(emitRes.exitCode, 0) << ex.name << " emit-c stderr:\n" << emitRes.stderrText;
         EXPECT_TRUE(emitRes.stderrText.empty()) << ex.name << " emit-c stderr:\n" << emitRes.stderrText;
         if (emitRes.exitCode != 0) {
@@ -289,7 +294,7 @@ fn main() -> i32 {
     ASSERT_TRUE(StriaTest::writeTextFile(kernelPath, kKernelSrc));
 
     const auto kernelC = guard.path() / "kernel_boot.c";
-    const ProcResult kEmit = runCommand({gen2Bin.string(), "emit-c", kernelPath.string(), "-o", kernelC.string()});
+    const ProcResult kEmit = runCommand({selfHostBin.string(), "emit-c", kernelPath.string(), "-o", kernelC.string()});
     ASSERT_EQ(kEmit.exitCode, 0) << kEmit.stderrText;
     EXPECT_TRUE(kEmit.stderrText.empty()) << kEmit.stderrText;
 
@@ -389,7 +394,7 @@ fn main() -> i32 needs Alloc {
     const auto regPath = guard.path() / "codegen_reg.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(regPath, kRegSrc));
     const auto regC = guard.path() / "codegen_reg.c";
-    const ProcResult regEmit = runCommand({gen2Bin.string(), "emit-c", regPath.string(), "-o", regC.string()});
+    const ProcResult regEmit = runCommand({selfHostBin.string(), "emit-c", regPath.string(), "-o", regC.string()});
     ASSERT_EQ(regEmit.exitCode, 0) << regEmit.stderrText;
     EXPECT_TRUE(regEmit.stderrText.empty()) << regEmit.stderrText;
     for (size_t ci = 0; ci < compilers.size(); ++ci) {
@@ -461,7 +466,7 @@ fn main() -> i32 needs Alloc {
             ADD_FAILURE() << "failed to write " << nc.name;
             continue;
         }
-        const ProcResult r = runCommand({gen2Bin.string(), "check", "--json", p.string()});
+        const ProcResult r = runCommand({selfHostBin.string(), "check", "--json", p.string()});
         EXPECT_NE(r.exitCode, 0) << nc.name << " stdout:\n" << r.stdoutText;
         EXPECT_TRUE(r.stderrText.empty()) << nc.name << " stderr:\n" << r.stderrText;
         EXPECT_NE(r.stdoutText.find(nc.expectedCode), std::string::npos) << nc.name << " stdout:\n" << r.stdoutText;
@@ -482,7 +487,7 @@ fn cse_and_bce(xs: view [i32], a: i32, b: i32) -> i32 {
 )";
     const auto irPath = guard.path() / "ir_probe.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(irPath, kIrProbe));
-    const ProcResult irRes = runCommand({gen2Bin.string(), "query", "ir", irPath.string(), "--json"});
+    const ProcResult irRes = runCommand({selfHostBin.string(), "query", "ir", irPath.string(), "--json"});
     ASSERT_EQ(irRes.exitCode, 0) << irRes.stderrText;
     EXPECT_TRUE(irRes.stderrText.empty()) << irRes.stderrText;
     EXPECT_NE(irRes.stdoutText.find("\"ok\":true"), std::string::npos) << irRes.stdoutText;
@@ -534,7 +539,31 @@ TEST(SelfHostBootstrapTest, SharedSelfHostCacheBuildsAndReusesGen2AndNative)
     struct stat nativeStatFirst{};
     ASSERT_EQ(::stat(nativeFirst->native.c_str(), &nativeStatFirst), 0);
 
-    const auto nativeSecond = StriaTest::ensureSelfHostNative();
+    std::expected<StriaTest::SelfHostBinaries, std::string> nativeSecond;
+    {
+        // Verify ensureSelfHostNative() never blocks on .build.lock held by a concurrent gen2 build.
+        const auto buildLockPath = gen2First->cacheDir / ".build.lock";
+        struct BuildLockHolder
+        {
+            int fd = -1;
+            ~BuildLockHolder()
+            {
+                if (fd >= 0) {
+                    ::flock(fd, LOCK_UN);
+                    ::close(fd);
+                }
+            }
+        } buildLock;
+        buildLock.fd = ::open(buildLockPath.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        ASSERT_GE(buildLock.fd, 0);
+        int flockRc = 0;
+        do {
+            flockRc = ::flock(buildLock.fd, LOCK_EX);
+        } while (flockRc != 0 && errno == EINTR);
+        ASSERT_EQ(flockRc, 0);
+
+        nativeSecond = StriaTest::ensureSelfHostNative();
+    }
     ASSERT_TRUE(nativeSecond.has_value()) << nativeSecond.error();
 
     struct stat nativeStatSecond{};
@@ -564,9 +593,7 @@ TEST(SelfHostBootstrapTest, SliceFillCopyAndCopyAtParity)
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty());
 
-    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
-    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const auto selfHostNative = StriaTest::ensureSelfHostNative(compilers[0]);
+    const auto selfHostNative = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHostNative.has_value()) << selfHostNative.error();
 
     // Test Slice.fill, Slice.copy, and five-argument Slice.copy_at on u8, i64, and 16-byte struct slices and arrays.
@@ -731,7 +758,6 @@ fn main() -> i32 {
     };
     const EmitDriver drivers[] = {
         {"bootstrap", STRIA_BIN_PATH},
-        {"gen2", selfHost->gen2.string()},
         {"native_emit_c", selfHostNative->native.string()},
     };
 
@@ -861,7 +887,7 @@ fn main() -> i32 {
         }
     }
 
-    // Verify gen2 rejects invalid Slice.copy, Slice.copy_at, and Slice.fill calls.
+    // Verify self-hosted compiler rejects invalid Slice.copy, Slice.copy_at, and Slice.fill calls.
     struct SliceNegCase
     {
         const char* name;
@@ -927,7 +953,7 @@ fn main() -> i32 {
             ADD_FAILURE() << "failed to write " << nc.name;
             continue;
         }
-        const ProcResult r = runCommand({selfHost->gen2.string(), "check", "--json", p.string()});
+        const ProcResult r = runCommand({selfHostNative->native.string(), "check", "--json", p.string()});
         EXPECT_NE(r.exitCode, 0) << nc.name << " stdout:\n" << r.stdoutText;
         EXPECT_TRUE(r.stderrText.empty()) << nc.name << " stderr:\n" << r.stderrText;
         EXPECT_NE(r.stdoutText.find(nc.expectedCode), std::string::npos) << nc.name << " stdout:\n" << r.stdoutText;

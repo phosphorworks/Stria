@@ -1529,16 +1529,12 @@ if (got !== 26792) {
     }
 
 #if defined(__linux__) && defined(__x86_64__)
-    // 4. Self-hosted compiler parity: gen2 emit-c, gen2 wasm32, and self-hosted native x86-64.
+    // 4. Self-hosted compiler parity: emit-c, wasm32, and native x86-64.
     {
-        const auto compilers = StriaTest::detectCCompilers();
-        ASSERT_FALSE(compilers.empty());
-        const auto selfHostGen2 = StriaTest::ensureSelfHostGen2(compilers[0]);
-        ASSERT_TRUE(selfHostGen2.has_value()) << selfHostGen2.error();
-        const auto selfHostNative = StriaTest::ensureSelfHostNative(compilers[0]);
+        const auto selfHostNative = StriaTest::ensureSelfHostNative();
         ASSERT_TRUE(selfHostNative.has_value()) << selfHostNative.error();
 
-        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHostGen2->stdDir.string());
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHostNative->stdDir.string());
         const auto dir = StriaTest::makeUniqueTempDir("stria_reorder_selfhost");
         ASSERT_FALSE(dir.empty());
         const StriaTest::TempDirGuard guard(dir);
@@ -1788,18 +1784,18 @@ fn main() {
         ASSERT_TRUE(StriaTest::writeTextFile(nativePath, nativeSrc));
         ASSERT_TRUE(StriaTest::writeTextFile(wasmSrcPath, wasmSrc));
 
-        // Self-hosted gen2 C11 emission + strict GCC/Clang compile + run (including exact abi_hash parity).
+        // Self-hosted C11 emission + strict GCC/Clang compile + run (including exact abi_hash parity).
         const auto gen2C = guard.path() / "gen2.c";
         const ProcResult gen2Emit =
-            runCommand({selfHostGen2->gen2.string(), "emit-c", fullPath.string(), "-o", gen2C.string()});
+            runCommand({selfHostNative->native.string(), "emit-c", fullPath.string(), "-o", gen2C.string()});
         ASSERT_EQ(gen2Emit.exitCode, 0) << gen2Emit.stderrText;
         EXPECT_TRUE(gen2Emit.stderrText.empty()) << gen2Emit.stderrText;
         compileAndRunLayoutsSimdC11(gen2C, guard.path(), expectedStdout, "reorder_gen2");
 
-        // Self-hosted gen2 Wasm32 emission + Node V8 validation/execution.
+        // Self-hosted Wasm32 emission + Node V8 validation/execution.
         const auto gen2Wasm = guard.path() / "gen2.wasm";
-        const ProcResult gen2WasmBuild = runCommand({selfHostGen2->gen2.string(), "build-native", wasmSrcPath.string(),
-                                                     "--target=wasm32", "-o", gen2Wasm.string()});
+        const ProcResult gen2WasmBuild = runCommand({selfHostNative->native.string(), "build-native",
+                                                     wasmSrcPath.string(), "--target=wasm32", "-o", gen2Wasm.string()});
         ASSERT_EQ(gen2WasmBuild.exitCode, 0) << gen2WasmBuild.stderrText << gen2WasmBuild.stdoutText;
         EXPECT_TRUE(gen2WasmBuild.stderrText.empty()) << gen2WasmBuild.stderrText;
         if (StriaTest::hasExecutableInPath("node")) {
