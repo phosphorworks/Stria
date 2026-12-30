@@ -414,6 +414,8 @@ fn helper_expr_may_clobber_xmm2(
         } else if tk == sema.TGT_FN {
             let cfi = usize.from(emit_native_model.node_tgt(sr, id))
             if helper_fn_may_clobber_xmm2(pool, sr, strings, cfi, depth + 1u32) { return true }
+        } else if tk == sema.TGT_ATOMIC_OP {
+            if captures.callee_method_name(pool, strings, id) != "load" { return true }
         } else if !rvsdg_native.is_inline_pure_builtin(tk) {
             return true
         }
@@ -1047,7 +1049,8 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
             }
             if (!will_inline) or has_post_drop {
                 scan_record_call(inout rs)
-            } else if ((inline_tag > 20u8) and (inline_tag <= 30u8)) or (inline_tag > 40u8) {
+            } else if ((inline_tag > 20u8) and (inline_tag <= 30u8)) or
+                ((inline_tag > 40u8) and (inline_tag <= 50u8)) or (inline_tag > 70u8) {
                 scan_record_call(inout rs)
             } else {
                 if inline_tag > 6u8 {
@@ -1233,6 +1236,11 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
         if rvsdg_native.is_inline_pure_builtin(tk) {
             return
         }
+        if tk == sema.TGT_ATOMIC_OP {
+            if captures.callee_method_name(pool, strings, id) == "load" {
+                return
+            }
+        }
         if (tk == sema.TGT_BUILTIN_DIV_OR) or (tk == sema.TGT_BUILTIN_REM_OR) {
             if emit_native_model.is_int128(sr.types, call_res_ty) {
                 scan_record_call(inout rs)
@@ -1283,7 +1291,29 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
         scan_record_scratch_gp(inout rs)
         return
     }
-    if (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
+    if nk == ast.NODE_TRY_EXPR {
+        let inner = pool.a[idx]
+        scan_expr_regalloc(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, inner)
+        var inlined_no_call_try = false
+        if (inner != ast.INVALID_NODE) and (pool.kinds[usize.from(inner)] == ast.NODE_CALL_EXPR) and
+            (emit_native_model.node_tk(sr, inner) == sema.TGT_FN) {
+            let cfi = usize.from(emit_native_model.node_tgt(sr, inner))
+            if scan_is_call_inlined(inline_cands, inline_plan, inner, cfi, cur_fn) and
+                (cfi < Vec.len(inline_cands)) {
+                let ctag = inline_cands[cfi]
+                if (ctag > 50u8) and (ctag <= 70u8) {
+                    inlined_no_call_try = true
+                }
+            }
+        }
+        if inlined_no_call_try {
+            scan_record_scratch_gp(inout rs)
+        } else {
+            scan_record_call(inout rs)
+        }
+        return
+    }
+    if nk == ast.NODE_FAIL_EXPR {
         scan_expr_regalloc(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, pool.a[idx])
         scan_record_call(inout rs)
         return
@@ -1676,7 +1706,7 @@ fn scan_block_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.
     for i in 0u32..st_c {
         let st = emit_native_model.list_item(pool, st_s, i)
         let sk = pool.kinds[usize.from(st)]
-        if sk == ast.NODE_DEFER_STMT {
+        if (sk == ast.NODE_DEFER_STMT) or (sk == ast.NODE_ERRDEFER_STMT) {
             let dexpr = pool.a[usize.from(st)]
             Vec.push(inout defers, dexpr)
             scan_expr_regalloc(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, dexpr)
@@ -1972,7 +2002,8 @@ pub fn analyze_function_regalloc(
     // Compute ABI incoming register hints for 64-bit scalar GP, by-ptr aggregate, and float/SIMD XMM parameters.
     let pcount = Vec.len(sr.fns[fidx].params)
     let ret_ty_p = emit_native_model.unwrap_distinct(sr.types, sr.fns[fidx].return_type)
-    let ret_is_agg_p = emit_native_model.is_aggregate(sr.types, ret_ty_p) or (sr.fns[fidx].error_type != types.TY_ERROR)
+    let ret_is_agg_p = (emit_native_model.is_aggregate(sr.types, ret_ty_p) or (sr.fns[fidx].error_type != types.TY_ERROR)) and
+        (emit_native_model.fn_ret_abi_of(em, fidx) == emit_native_model.RET_ABI_DEFAULT)
     let is_tco_fn = sr.fns[fidx].is_tailcall
     var has_large_agg_p = false
     for pi in 0usize..pcount {
