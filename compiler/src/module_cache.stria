@@ -5,6 +5,7 @@ module module_cache
 
 import ast
 import build_cache
+import diag
 import intern
 import manifest
 import modules
@@ -224,7 +225,12 @@ fn hash_canonical_node(
         saw_embed = true
     }
     feed_u32(inout h, u32.from(kind) + 1u32)
-    feed_u32(inout h, pool.flags[idx])
+    let flags = if skip_fn_body and (kind == ast.NODE_FN_DECL) {
+        pool.flags[idx] & (~ast.FLAG_HAS_TARGET_EXPR)
+    } else {
+        pool.flags[idx]
+    }
+    feed_u32(inout h, flags)
     feed_sym(inout h, strings, pool.names[idx])
 
     let fa = pool.a[idx]
@@ -1271,4 +1277,35 @@ pub fn store_cached_object_bytes(obj_path: Str, stamp_path: Str, obj_key: Str, b
         return false
     }
     build_cache.store_build_cache_stamp(stamp_path, obj_key, obj_path, false, "", false, "")
+}
+
+test "module_cache interface hash ignores body-only target.os edits" {
+    let src_plain = "module m\npub fn pick() -> i32 { 1 }\n"
+    let src_target = "module m\npub fn pick() -> i32 {\n    if target.os == TargetOs.Wasi { 2 } else { 1 }\n}\n"
+
+    var sm1 = source.new()
+    var strings1 = intern.new()
+    var pool1 = ast.new()
+    var diags1 = diag.new()
+    let prog1 = modules.program_from_single_source("m.stria", src_plain, true, inout sm1, inout strings1, inout pool1, inout diags1)
+    assert(!diag.has_errors(diags1))
+
+    var sm2 = source.new()
+    var strings2 = intern.new()
+    var pool2 = ast.new()
+    var diags2 = diag.new()
+    let prog2 = modules.program_from_single_source("m.stria", src_target, true, inout sm2, inout strings2, inout pool2, inout diags2)
+    assert(!diag.has_errors(diags2))
+
+    let embeds = Vec.[String].new()
+    let h1 = match compute_module_interface_hash(prog1, 0usize, pool1, strings1, "fp", "linux-x86_64", embeds) {
+        .Some(v) => move v,
+        .None => String.new(),
+    }
+    let h2 = match compute_module_interface_hash(prog2, 0usize, pool2, strings2, "fp", "linux-x86_64", embeds) {
+        .Some(v) => move v,
+        .None => String.new(),
+    }
+    assert(!String.is_empty(h1))
+    assert(String.as_str(h1) == String.as_str(h2))
 }

@@ -44,6 +44,7 @@ fn emit_cleanups_range(
     loop {
         if d <= eff_stop { break }
         d = d - 1usize
+        if Vec.len(em.scopes[d].items) == 0usize { continue }
         // Snapshot scope items so nested defer emission cannot invalidate iteration.
         var snap = Vec.[emit_c_model.CleanupItem].with_capacity(Vec.len(em.scopes[d].items))
         for si in 0usize..Vec.len(em.scopes[d].items) {
@@ -94,20 +95,28 @@ fn emit_cleanups_range(
                 emit_c_model.push_owned(inout dst, String.fmt("stria_env_drop_{}(&{});\n", snap[i].drop_env_lam_id, String.as_str(snap[i].tmp_name)))
             } else if k == emit_c_model.CLEAN_DROP_LOCAL {
                 let dlid = snap[i].drop_local_id
-                let lnm = emit_c_model.local_c_name(sr, strings, dlid)
                 match escape.find_promoted(em.cur_escape, dlid) {
                     .Some(pi) => {
-                        let sbuf = emit_c_model.local_sbuf_name(sr, strings, dlid)
                         emit_c_model.push_indent(inout dst, ind)
                         if pi.is_string {
-                            emit_c_model.push_owned(inout dst, String.fmt("stria_string_drop_stack(&{}, {});\n", String.as_str(lnm), String.as_str(sbuf)))
+                            String.push_str(inout dst, "stria_string_drop_stack(&")
                         } else {
-                            let df = emit_c_model.drop_fn_name(snap[i].drop_type)
-                            emit_c_model.push_owned(inout dst, String.fmt("{}_stack(&{}, {});\n", String.as_str(df), String.as_str(lnm), String.as_str(sbuf)))
+                            emit_c_model.write_drop_fn_name(inout dst, snap[i].drop_type)
+                            String.push_str(inout dst, "_stack(&")
                         }
+                        emit_c_model.write_local_c_name(inout dst, sr, strings, dlid)
+                        String.push_str(inout dst, ", ")
+                        emit_c_model.write_local_c_name(inout dst, sr, strings, dlid)
+                        String.push_str(inout dst, "_sbuf);\n")
                     }
                     .None => {
-                        emit_c_model.emit_drop_call(sr.types, inout dst, String.as_str(lnm), snap[i].drop_type, ind)
+                        if types.needs_drop(sr.types, snap[i].drop_type) {
+                            emit_c_model.push_indent(inout dst, ind)
+                            emit_c_model.write_drop_fn_name(inout dst, snap[i].drop_type)
+                            String.push_str(inout dst, "(&")
+                            emit_c_model.write_local_c_name(inout dst, sr, strings, dlid)
+                            String.push_str(inout dst, ");\n")
+                        }
                     }
                 }
             } else if k == emit_c_model.CLEAN_DROP_TMP {
@@ -152,9 +161,13 @@ fn emit_block(
         let blk_ty = emit_c_model.node_ty(sr, blk)
         if want_value and (!String.is_empty(result)) and (blk_ty != types.TY_UNIT) and (blk_ty != types.TY_NEVER) {
             let res_tmp = emit_c_model.fresh_tmp(inout em)
-            let ct = emit_c_model.c_type(sr.types, strings, blk_ty)
             emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(ct), String.as_str(res_tmp), String.as_str(result)))
+            emit_c_model.write_c_type(inout dst, sr.types, strings, blk_ty)
+            String.push_str(inout dst, " ")
+            String.push_str(inout dst, String.as_str(res_tmp))
+            String.push_str(inout dst, " = ")
+            String.push_str(inout dst, String.as_str(result))
+            String.push_str(inout dst, ";\n")
             emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout dst, my_depth, ind, false, inout diags)
             result = move res_tmp
         } else {
@@ -356,8 +369,6 @@ struct LoopHoistPlace {
 }
 
 struct LoopHoistScan {
-    declared_locals: Vec[u32],
-    disqualified_roots: Vec[u32],
     candidates: Vec[emit_c_model.HoistedContainer],
     range_idx_nodes: Vec[u32],
     range_idx_cis: Vec[u32],
@@ -372,6 +383,18 @@ struct LoopHoistPlan {
     dom_b: Vec[u32],
     dom_a: Vec[u32],
     allow_vec_restrict: bool,
+}
+
+fn hoist_mark_excluded(inout em: emit_c_model.Emitter, lid: u32) {
+    let idx = usize.from(lid)
+    if (lid != 0u32) and (idx < Vec.len(em.hoist_stamp_table)) {
+        em.hoist_stamp_table[idx] = em.hoist_gen
+    }
+}
+
+fn hoist_is_excluded(in em: emit_c_model.Emitter, lid: u32) -> bool {
+    let idx = usize.from(lid)
+    (lid == 0u32) or ((idx < Vec.len(em.hoist_stamp_table)) and (em.hoist_stamp_table[idx] == em.hoist_gen))
 }
 
 fn vec_u32_contains(in v: Vec[u32], val: u32) -> bool {
@@ -489,21 +512,21 @@ fn is_scalar_type_for_restrict(in tp: types.TypePool, ty: u32) -> bool {
     (k == types.TK_UNIT) or (k == types.TK_BOOL) or ((k >= types.TK_I8) and (k <= types.TK_F64))
 }
 
-fn hoist_record_pattern_locals(inout sc: LoopHoistScan, in pool: ast.AstPool, in sr: sema.SemaResult, pat: u32) needs Alloc {
+fn hoist_record_pattern_locals(inout em: emit_c_model.Emitter, in pool: ast.AstPool, in sr: sema.SemaResult, pat: u32) {
     if (pat == ast.INVALID_NODE) or (usize.from(pat) >= Vec.len(pool.kinds)) {
         return
     }
     let idx = usize.from(pat)
     let pk = pool.kinds[idx]
     if (pk == ast.NODE_PATTERN_PATH) and (emit_c_model.node_tk(sr, pat) == sema.TGT_LOCAL) {
-        vec_u32_push_unique(inout sc.declared_locals, emit_c_model.node_tgt(sr, pat))
+        hoist_mark_excluded(inout em, emit_c_model.node_tgt(sr, pat))
         return
     }
     if (pk == ast.NODE_PATTERN_TUPLE) or (pk == ast.NODE_PATTERN_OR) {
         let s = pool.a[idx]
         let c = pool.b[idx]
         for i in 0u32..c {
-            hoist_record_pattern_locals(inout sc, pool, sr, emit_c_model.list_item(pool, s, i))
+            hoist_record_pattern_locals(inout em, pool, sr, emit_c_model.list_item(pool, s, i))
         }
         return
     }
@@ -513,7 +536,7 @@ fn hoist_record_pattern_locals(inout sc: LoopHoistScan, in pool: ast.AstPool, in
         for i in 0u32..c {
             let pf = emit_c_model.list_item(pool, s, i)
             if pf != ast.INVALID_NODE {
-                hoist_record_pattern_locals(inout sc, pool, sr, pool.a[usize.from(pf)])
+                hoist_record_pattern_locals(inout em, pool, sr, pool.a[usize.from(pf)])
             }
         }
     }
@@ -597,7 +620,7 @@ fn hoist_find_or_add_cand(inout sc: LoopHoistScan, in pool: ast.AstPool, in sr: 
     i32.trunc(n)
 }
 
-fn hoist_scan_node(inout sc: LoopHoistScan, in pool: ast.AstPool, in sr: sema.SemaResult, in rm: rvsdg.RvsdgModule, id: u32, range_ind_lid: u32) needs Alloc {
+fn hoist_scan_node(inout em: emit_c_model.Emitter, inout sc: LoopHoistScan, in pool: ast.AstPool, in sr: sema.SemaResult, in rm: rvsdg.RvsdgModule, id: u32, range_ind_lid: u32) needs Alloc {
     if sc.abort_scan or (id == ast.INVALID_NODE) or (usize.from(id) >= Vec.len(pool.kinds)) {
         return
     }
@@ -613,7 +636,7 @@ fn hoist_scan_node(inout sc: LoopHoistScan, in pool: ast.AstPool, in sr: sema.Se
     }
     if k == ast.NODE_IDENT_EXPR {
         if (emit_c_model.node_tk(sr, id) == sema.TGT_LOCAL) and hoist_is_unsafe_unhoisted_type(sr.types, emit_c_model.node_ty(sr, id)) {
-            vec_u32_push_unique(inout sc.disqualified_roots, emit_c_model.node_tgt(sr, id))
+            hoist_mark_excluded(inout em, emit_c_model.node_tgt(sr, id))
             sc.allow_restrict = false
         }
         return
@@ -627,23 +650,23 @@ fn hoist_scan_node(inout sc: LoopHoistScan, in pool: ast.AstPool, in sr: sema.Se
         let s = pool.a[idx]
         let c = pool.b[idx]
         for i in 0u32..c {
-            hoist_scan_node(inout sc, pool, sr, rm, emit_c_model.list_item(pool, s, i), range_ind_lid)
+            hoist_scan_node(inout em, inout sc, pool, sr, rm, emit_c_model.list_item(pool, s, i), range_ind_lid)
         }
-        hoist_scan_node(inout sc, pool, sr, rm, pool.c[idx], range_ind_lid)
+        hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.c[idx], range_ind_lid)
         return
     }
     if k == ast.NODE_LET_STMT {
-        hoist_record_pattern_locals(inout sc, pool, sr, pool.a[idx])
-        hoist_scan_node(inout sc, pool, sr, rm, pool.c[idx], range_ind_lid)
+        hoist_record_pattern_locals(inout em, pool, sr, pool.a[idx])
+        hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.c[idx], range_ind_lid)
         return
     }
     if k == ast.NODE_VAR_STMT {
-        vec_u32_push_unique(inout sc.declared_locals, emit_c_model.node_tgt(sr, id))
-        hoist_scan_node(inout sc, pool, sr, rm, pool.b[idx], range_ind_lid)
+        hoist_mark_excluded(inout em, emit_c_model.node_tgt(sr, id))
+        hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.b[idx], range_ind_lid)
         return
     }
     if k == ast.NODE_FOR_STMT {
-        hoist_record_pattern_locals(inout sc, pool, sr, pool.a[idx])
+        hoist_record_pattern_locals(inout em, pool, sr, pool.a[idx])
         let iter = pool.b[idx]
         if (iter == ast.INVALID_NODE) or (pool.kinds[usize.from(iter)] != ast.NODE_RANGE_EXPR) {
             sc.allow_restrict = false
@@ -652,16 +675,16 @@ fn hoist_scan_node(inout sc: LoopHoistScan, in pool: ast.AstPool, in sr: sema.Se
                 let it_tk = types.kind_of(sr.types, emit_c_model.node_ty(sr, iter))
                 if ((pool.flags[idx] & ast.FLAG_INOUT) != 0u32) or (it_tk == types.TK_VEC) or
                     (it_tk == types.TK_TEMP_VEC) or (it_tk == types.TK_VIEW_SLICE) {
-                    vec_u32_push_unique(inout sc.disqualified_roots, root)
+                    hoist_mark_excluded(inout em, root)
                 }
             }
         }
-        hoist_scan_node(inout sc, pool, sr, rm, iter, range_ind_lid)
-        hoist_scan_node(inout sc, pool, sr, rm, pool.c[idx], range_ind_lid)
+        hoist_scan_node(inout em, inout sc, pool, sr, rm, iter, range_ind_lid)
+        hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.c[idx], range_ind_lid)
         return
     }
     if k == ast.NODE_LOOP_EXPR {
-        hoist_scan_node(inout sc, pool, sr, rm, pool.a[idx], range_ind_lid)
+        hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.a[idx], range_ind_lid)
         return
     }
     if k == ast.NODE_ASSIGN_STMT {
@@ -700,24 +723,24 @@ fn hoist_scan_node(inout sc: LoopHoistScan, in pool: ast.AstPool, in sr: sema.Se
                     Vec.push(inout sc.range_idx_cis, u32.trunc(ci))
                 }
                 for ie_i in 0usize..Vec.len(chain_idx_exprs) {
-                    hoist_scan_node(inout sc, pool, sr, rm, chain_idx_exprs[ie_i], range_ind_lid)
+                    hoist_scan_node(inout em, inout sc, pool, sr, rm, chain_idx_exprs[ie_i], range_ind_lid)
                 }
             } else {
-                hoist_scan_node(inout sc, pool, sr, rm, lhs, range_ind_lid)
+                hoist_scan_node(inout em, inout sc, pool, sr, rm, lhs, range_ind_lid)
             }
         } else {
             let root = hoist_root_local_through_index(pool, sr, lhs)
-            vec_u32_push_unique(inout sc.disqualified_roots, root)
-            hoist_scan_node(inout sc, pool, sr, rm, lhs, range_ind_lid)
+            hoist_mark_excluded(inout em, root)
+            hoist_scan_node(inout em, inout sc, pool, sr, rm, lhs, range_ind_lid)
         }
-        hoist_scan_node(inout sc, pool, sr, rm, pool.b[idx], range_ind_lid)
+        hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.b[idx], range_ind_lid)
         return
     }
     if k == ast.NODE_MOVE_EXPR {
         let root = hoist_root_local_through_index(pool, sr, pool.a[idx])
-        vec_u32_push_unique(inout sc.disqualified_roots, root)
+        hoist_mark_excluded(inout em, root)
         sc.allow_restrict = false
-        hoist_scan_node(inout sc, pool, sr, rm, pool.a[idx], range_ind_lid)
+        hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.a[idx], range_ind_lid)
         return
     }
     if k == ast.NODE_INDEX_EXPR {
@@ -730,10 +753,10 @@ fn hoist_scan_node(inout sc: LoopHoistScan, in pool: ast.AstPool, in sr: sema.Se
                 Vec.push(inout sc.range_idx_nodes, id)
                 Vec.push(inout sc.range_idx_cis, u32.trunc(ci))
             }
-            hoist_scan_node(inout sc, pool, sr, rm, idx_expr, range_ind_lid)
+            hoist_scan_node(inout em, inout sc, pool, sr, rm, idx_expr, range_ind_lid)
         } else {
-            hoist_scan_node(inout sc, pool, sr, rm, pool.a[idx], range_ind_lid)
-            hoist_scan_node(inout sc, pool, sr, rm, pool.b[idx], range_ind_lid)
+            hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.a[idx], range_ind_lid)
+            hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.b[idx], range_ind_lid)
         }
         return
     }
@@ -750,7 +773,7 @@ fn hoist_scan_node(inout sc: LoopHoistScan, in pool: ast.AstPool, in sr: sema.Se
                 sc.allow_restrict = false
             }
         }
-        hoist_scan_node(inout sc, pool, sr, rm, pool.c[idx], range_ind_lid)
+        hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.c[idx], range_ind_lid)
         let s = pool.a[idx]
         let c = pool.b[idx]
         for i in 0u32..c {
@@ -759,57 +782,57 @@ fn hoist_scan_node(inout sc: LoopHoistScan, in pool: ast.AstPool, in sr: sema.Se
             let ae = pool.a[usize.from(arg)]
             if (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32 {
                 let root = hoist_root_local_through_index(pool, sr, ae)
-                vec_u32_push_unique(inout sc.disqualified_roots, root)
+                hoist_mark_excluded(inout em, root)
                 sc.allow_restrict = false
             } else if (ae != ast.INVALID_NODE) and (!is_scalar_type_for_restrict(sr.types, emit_c_model.node_ty(sr, ae))) {
                 sc.allow_restrict = false
             }
-            hoist_scan_node(inout sc, pool, sr, rm, ae, range_ind_lid)
+            hoist_scan_node(inout em, inout sc, pool, sr, rm, ae, range_ind_lid)
         }
         return
     }
     if (k == ast.NODE_FIELD_EXPR) or (k == ast.NODE_TUPLE_INDEX_EXPR) {
         if hoist_is_unsafe_unhoisted_type(sr.types, emit_c_model.node_ty(sr, id)) {
             let root = hoist_root_local_through_index(pool, sr, id)
-            vec_u32_push_unique(inout sc.disqualified_roots, root)
+            hoist_mark_excluded(inout em, root)
             sc.allow_restrict = false
         }
         if !hoist_is_pure_local_field_chain(pool, sr, pool.a[idx]) {
-            hoist_scan_node(inout sc, pool, sr, rm, pool.a[idx], range_ind_lid)
+            hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.a[idx], range_ind_lid)
         }
         return
     }
     if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or
         (k == ast.NODE_UNARY_EXPR) or (k == ast.NODE_TRY_EXPR) or (k == ast.NODE_FAIL_EXPR) {
-        hoist_scan_node(inout sc, pool, sr, rm, pool.a[idx], range_ind_lid)
+        hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.a[idx], range_ind_lid)
         return
     }
     if (k == ast.NODE_BINARY_EXPR) or (k == ast.NODE_COALESCE_EXPR) or (k == ast.NODE_RANGE_EXPR) or (k == ast.NODE_CATCH_EXPR) {
-        hoist_scan_node(inout sc, pool, sr, rm, pool.a[idx], range_ind_lid)
-        hoist_scan_node(inout sc, pool, sr, rm, pool.b[idx], range_ind_lid)
+        hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.a[idx], range_ind_lid)
+        hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.b[idx], range_ind_lid)
         return
     }
     if k == ast.NODE_GENERIC_APPLY_EXPR {
-        hoist_scan_node(inout sc, pool, sr, rm, pool.c[idx], range_ind_lid)
+        hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.c[idx], range_ind_lid)
         return
     }
     if k == ast.NODE_IF_EXPR {
-        hoist_scan_node(inout sc, pool, sr, rm, pool.a[idx], range_ind_lid)
-        hoist_scan_node(inout sc, pool, sr, rm, pool.b[idx], range_ind_lid)
-        hoist_scan_node(inout sc, pool, sr, rm, pool.c[idx], range_ind_lid)
+        hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.a[idx], range_ind_lid)
+        hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.b[idx], range_ind_lid)
+        hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.c[idx], range_ind_lid)
         return
     }
     if k == ast.NODE_MATCH_EXPR {
-        hoist_scan_node(inout sc, pool, sr, rm, pool.c[idx], range_ind_lid)
+        hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.c[idx], range_ind_lid)
         let s = pool.a[idx]
         let c = pool.b[idx]
         for i in 0u32..c {
             let arm = emit_c_model.list_item(pool, s, i)
             if arm == ast.INVALID_NODE { continue }
             let ai = usize.from(arm)
-            hoist_record_pattern_locals(inout sc, pool, sr, pool.a[ai])
-            hoist_scan_node(inout sc, pool, sr, rm, pool.b[ai], range_ind_lid)
-            hoist_scan_node(inout sc, pool, sr, rm, pool.c[ai], range_ind_lid)
+            hoist_record_pattern_locals(inout em, pool, sr, pool.a[ai])
+            hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.b[ai], range_ind_lid)
+            hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.c[ai], range_ind_lid)
         }
         return
     }
@@ -817,7 +840,7 @@ fn hoist_scan_node(inout sc: LoopHoistScan, in pool: ast.AstPool, in sr: sema.Se
         let s = pool.a[idx]
         let c = pool.b[idx]
         for i in 0u32..c {
-            hoist_scan_node(inout sc, pool, sr, rm, emit_c_model.list_item(pool, s, i), range_ind_lid)
+            hoist_scan_node(inout em, inout sc, pool, sr, rm, emit_c_model.list_item(pool, s, i), range_ind_lid)
         }
         return
     }
@@ -827,7 +850,7 @@ fn hoist_scan_node(inout sc: LoopHoistScan, in pool: ast.AstPool, in sr: sema.Se
         for i in 0u32..c {
             let fi = emit_c_model.list_item(pool, s, i)
             if fi != ast.INVALID_NODE {
-                hoist_scan_node(inout sc, pool, sr, rm, pool.a[usize.from(fi)], range_ind_lid)
+                hoist_scan_node(inout em, inout sc, pool, sr, rm, pool.a[usize.from(fi)], range_ind_lid)
             }
         }
         return
@@ -1087,7 +1110,7 @@ fn scan_blocks_for_dom(inout plan: LoopHoistPlan, in pool: ast.AstPool, in sr: s
 }
 
 fn analyze_loop_hoist(
-    in em: emit_c_model.Emitter,
+    inout em: emit_c_model.Emitter,
     in pool: ast.AstPool,
     in sr: sema.SemaResult,
     in rm: rvsdg.RvsdgModule,
@@ -1099,15 +1122,18 @@ fn analyze_loop_hoist(
         (Vec.len(em.cur_lam_cap_locals) > 0usize) or (Vec.len(em.hoisted_containers) > 0usize) {
         return false
     }
-    var captured_locals = Vec.[u32].new()
-    for li in 0usize..Vec.len(em.lam_captures) {
-        for ci in 0usize..Vec.len(em.lam_captures[li].local_ids) {
-            vec_u32_push_unique(inout captured_locals, em.lam_captures[li].local_ids[ci])
+    let loc_n = sema.local_count(sr)
+    if Vec.len(em.hoist_stamp_table) < loc_n {
+        Vec.resize(inout em.hoist_stamp_table, loc_n, 0u32)
+    }
+    em.hoist_gen = em.hoist_gen +% 1u32
+    if em.hoist_gen == 0u32 {
+        for si in 0usize..Vec.len(em.hoist_stamp_table) {
+            em.hoist_stamp_table[si] = 0u32
         }
+        em.hoist_gen = 1u32
     }
     var sc = LoopHoistScan.{
-        declared_locals: Vec.[u32].new(),
-        disqualified_roots: Vec.[u32].new(),
         candidates: Vec.[emit_c_model.HoistedContainer].new(),
         range_idx_nodes: Vec.[u32].new(),
         range_idx_cis: Vec.[u32].new(),
@@ -1115,16 +1141,18 @@ fn analyze_loop_hoist(
         abort_scan: false,
         budget: 768u32,
     }
-    hoist_scan_node(inout sc, pool, sr, rm, body, range_ind_lid)
+    hoist_scan_node(inout em, inout sc, pool, sr, rm, body, range_ind_lid)
     if sc.abort_scan or (Vec.len(sc.candidates) == 0usize) {
         return false
     }
+    let cap_bits_len = Vec.len(em.captured_local_bits)
     let cn = Vec.len(sc.candidates)
     var old_to_new = Vec.[i32].with_capacity(cn)
     for i in 0usize..cn {
         let r = sc.candidates[i].root_lid
-        if (r == 0u32) or vec_u32_contains(sc.declared_locals, r) or
-            vec_u32_contains(sc.disqualified_roots, r) or vec_u32_contains(captured_locals, r) {
+        let ru = usize.from(r)
+        let is_captured = (ru < cap_bits_len) and (em.captured_local_bits[ru] != 0u8)
+        if hoist_is_excluded(em, r) or is_captured {
             Vec.push(inout old_to_new, -1)
         } else {
             let nidx = i32.trunc(Vec.len(plan.containers))
@@ -1187,9 +1215,18 @@ fn emit_range_loop_body(
     let iv = emit_c_model.fresh_tmp(inout em)
     let brk = emit_c_model.fresh_label(inout em, "brk")
     let cont = emit_c_model.fresh_label(inout em, "cont")
-    let ect = emit_c_model.c_type(sr.types, strings, elem_ty)
     emit_c_model.push_indent(inout dst, loop_ind)
-    emit_c_model.push_owned(inout dst, String.fmt("for ({} {} = {}; {} {} {}; ) {{\n", String.as_str(ect), String.as_str(iv), lo_expr, String.as_str(iv), if inclusive { "<=" } else { "<" }, hi_var))
+    String.push_str(inout dst, "for (")
+    emit_c_model.write_c_type(inout dst, sr.types, strings, elem_ty)
+    String.push_str(inout dst, " ")
+    String.push_str(inout dst, String.as_str(iv))
+    String.push_str(inout dst, " = ")
+    String.push_str(inout dst, lo_expr)
+    String.push_str(inout dst, "; ")
+    String.push_str(inout dst, String.as_str(iv))
+    String.push_str(inout dst, if inclusive { " <= " } else { " < " })
+    String.push_str(inout dst, hi_var)
+    String.push_str(inout dst, "; ) {\n")
     native_bce.bce_copy_from(inout em.bce, entry_bce)
     native_bce.bce_invalidate_mutated_in_block_state(inout em.bce, pool, sr, body, has_closures)
     if for_ind_lid != 0u32 {
@@ -1822,15 +1859,19 @@ fn emit_for_stmt(
             dom_a: Vec.[u32].new(),
             allow_vec_restrict: true,
         }
-        let can_version = (!inclusive) and is_unsigned_range and analyze_loop_hoist(em, pool, sr, rm, body, for_ind_lid, inout plan)
+        let can_version = (!inclusive) and is_unsigned_range and analyze_loop_hoist(inout em, pool, sr, rm, body, for_ind_lid, inout plan)
 
         let hi_tmp = emit_c_model.fresh_tmp(inout em)
-        let ect = emit_c_model.c_type(sr.types, strings, elem_ty)
         let bce_saved = native_bce.bce_clone(em.bce)
         emit_c_model.push_indent(inout dst, ind)
         String.push_str(inout dst, "{\n")
         emit_c_model.push_indent(inout dst, ind + 1u32)
-        emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(ect), String.as_str(hi_tmp), String.as_str(hi)))
+        emit_c_model.write_c_type(inout dst, sr.types, strings, elem_ty)
+        String.push_str(inout dst, " ")
+        String.push_str(inout dst, String.as_str(hi_tmp))
+        String.push_str(inout dst, " = ")
+        String.push_str(inout dst, String.as_str(hi))
+        String.push_str(inout dst, ";\n")
 
         if range_par_plan.eligible {
             let lo_par = emit_c_model.fresh_tmp(inout em)
@@ -1845,7 +1886,12 @@ fn emit_for_stmt(
                 pat, body, range_par_plan, inout cap_ids, inout diags,
             )
             emit_c_model.push_indent(inout dst, ind + 1u32)
-            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(ect), String.as_str(lo_par), String.as_str(lo)))
+            emit_c_model.write_c_type(inout dst, sr.types, strings, elem_ty)
+            String.push_str(inout dst, " ")
+            String.push_str(inout dst, String.as_str(lo_par))
+            String.push_str(inout dst, " = ")
+            String.push_str(inout dst, String.as_str(lo))
+            String.push_str(inout dst, ";\n")
             emit_c_model.push_indent(inout dst, ind + 1u32)
             emit_c_model.push_owned(inout dst, String.fmt("uint64_t {} = ({} < {}) ? ((uint64_t){} - (uint64_t){}) : 0u;\n", String.as_str(span_var), String.as_str(lo_par), String.as_str(hi_tmp), String.as_str(hi_tmp), String.as_str(lo_par)))
             emit_c_model.push_indent(inout dst, ind + 1u32)
@@ -1890,7 +1936,12 @@ fn emit_for_stmt(
         } else if can_version {
             let lo_tmp = emit_c_model.fresh_tmp(inout em)
             emit_c_model.push_indent(inout dst, ind + 1u32)
-            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(ect), String.as_str(lo_tmp), String.as_str(lo)))
+            emit_c_model.write_c_type(inout dst, sr.types, strings, elem_ty)
+            String.push_str(inout dst, " ")
+            String.push_str(inout dst, String.as_str(lo_tmp))
+            String.push_str(inout dst, " = ")
+            String.push_str(inout dst, String.as_str(lo))
+            String.push_str(inout dst, ";\n")
 
             var guard = String.with_capacity(128usize)
             var any_guard = false
@@ -2316,12 +2367,17 @@ fn emit_stmt(
         if (emit_c_model.node_ty(sr, init) == types.TY_NEVER) or String.is_empty(val) {
             return String.new()
         }
-        let ct = emit_c_model.c_type(sr.types, strings, ty)
-        let lnm = emit_c_model.local_c_name(sr, strings, lid)
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(ct), String.as_str(lnm), String.as_str(val)))
+        emit_c_model.write_c_type(inout dst, sr.types, strings, ty)
+        String.push_str(inout dst, " ")
+        emit_c_model.write_local_c_name(inout dst, sr, strings, lid)
+        String.push_str(inout dst, " = ")
+        String.push_str(inout dst, String.as_str(val))
+        String.push_str(inout dst, ";\n")
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(lnm)))
+        String.push_str(inout dst, "(void)")
+        emit_c_model.write_local_c_name(inout dst, sr, strings, lid)
+        String.push_str(inout dst, ";\n")
         if types.needs_drop(sr.types, ty) {
             emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_local(lid, ty))
         }
@@ -2394,22 +2450,35 @@ fn emit_stmt(
         }
         let lval = emit_place(inout em, pool, sr, rm, sm, strings, lhs, inout dst, ind, false, inout diags)
         if (lhs_ty == types.TY_NEVER) or String.is_empty(lval) { return String.new() }
-        let p_tmp = emit_c_model.fresh_tmp(inout em)
-        let lct = emit_c_model.c_type(sr.types, strings, lhs_ty)
+        let p_id = emit_c_model.next_tmp_id(inout em)
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("{}* {} = &({});\n", String.as_str(lct), String.as_str(p_tmp), String.as_str(lval)))
+        emit_c_model.write_c_type(inout dst, sr.types, strings, lhs_ty)
+        String.push_str(inout dst, "* ")
+        emit_c_model.write_tmp(inout dst, p_id)
+        String.push_str(inout dst, " = &(")
+        String.push_str(inout dst, String.as_str(lval))
+        String.push_str(inout dst, ");\n")
         let rval = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, rhs, inout dst, ind, inout diags)
         if (rhs_ty == types.TY_NEVER) or String.is_empty(rval) {
             emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(p_tmp)))
+            String.push_str(inout dst, "(void)")
+            emit_c_model.write_tmp(inout dst, p_id)
+            String.push_str(inout dst, ";\n")
             return String.new()
         }
         if types.needs_drop(sr.types, lhs_ty) {
-            let deref = String.fmt("(*{})", String.as_str(p_tmp))
-            emit_c_model.emit_drop_call(sr.types, inout dst, String.as_str(deref), lhs_ty, ind)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.write_drop_fn_name(inout dst, lhs_ty)
+            String.push_str(inout dst, "(&(*")
+            emit_c_model.write_tmp(inout dst, p_id)
+            String.push_str(inout dst, "));\n")
         }
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("(*{}) = {};\n", String.as_str(p_tmp), String.as_str(rval)))
+        String.push_str(inout dst, "(*")
+        emit_c_model.write_tmp(inout dst, p_id)
+        String.push_str(inout dst, ") = ")
+        String.push_str(inout dst, String.as_str(rval))
+        String.push_str(inout dst, ";\n")
         if root_mut != 0u32 {
             native_bce.bce_invalidate_local(inout em.bce, root_mut)
             if is_direct_local {
@@ -2729,17 +2798,25 @@ fn emit_stmt(
         if (val_node != ast.INVALID_NODE) and (em.cur_return_type != types.TY_UNIT) and (em.cur_return_type != types.TY_NEVER) {
             let v = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, val_node, inout dst, ind, inout diags)
             if (emit_c_model.node_ty(sr, val_node) == types.TY_NEVER) or String.is_empty(v) { return String.new() }
-            let rt = emit_c_model.fresh_tmp(inout em)
-            let rct = emit_c_model.c_type(sr.types, strings, em.cur_return_type)
+            let rt_id = emit_c_model.next_tmp_id(inout em)
             emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(rct), String.as_str(rt), String.as_str(v)))
-            if em.cur_fn_idx != usize.from(sema.INVALID_INDEX) {
+            emit_c_model.write_c_type(inout dst, sr.types, strings, em.cur_return_type)
+            String.push_str(inout dst, " ")
+            emit_c_model.write_tmp(inout dst, rt_id)
+            String.push_str(inout dst, " = ")
+            String.push_str(inout dst, String.as_str(v))
+            String.push_str(inout dst, ";\n")
+            if (em.cur_fn_idx != usize.from(sema.INVALID_INDEX)) and (Vec.len(sr.fns[em.cur_fn_idx].ensures_exprs) > 0usize) {
                 let cfi = em.cur_fn_idx
-                emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, cfi, val_node, String.as_str(rt), true, inout dst, ind, inout diags)
+                var rt_str = String.with_capacity(12usize)
+                emit_c_model.write_tmp(inout rt_str, rt_id)
+                emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, cfi, val_node, String.as_str(rt_str), true, inout dst, ind, inout diags)
             }
             emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout dst, 0usize, ind, false, inout diags)
             emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("return {};\n", String.as_str(rt)))
+            String.push_str(inout dst, "return ")
+            emit_c_model.write_tmp(inout dst, rt_id)
+            String.push_str(inout dst, ";\n")
         } else {
             if val_node != ast.INVALID_NODE {
                 let v = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, val_node, inout dst, ind, inout diags)
@@ -3100,14 +3177,23 @@ fn emit_place(
         }
         let pfx = emit_c_model.struct_field_prefix(sr.types, emit_c_model.node_ty(sr, base))
         let fnm = intern.get(strings, pool.names[idx])
-        return String.fmt("{}.{}{}", String.as_str(b), pfx, fnm)
+        var out_p = String.with_capacity(String.len(b) + Slice.len(pfx) + Slice.len(fnm) + 2usize)
+        String.push_str(inout out_p, String.as_str(b))
+        String.push_str(inout out_p, ".")
+        String.push_str(inout out_p, pfx)
+        String.push_str(inout out_p, fnm)
+        return out_p
     }
     if k == ast.NODE_TUPLE_INDEX_EXPR {
         let base = pool.a[idx]
         let b = emit_place(inout em, pool, sr, rm, sm, strings, base, inout dst, ind, is_read_only, inout diags)
         if (emit_c_model.node_ty(sr, base) == types.TY_NEVER) or String.is_empty(b) { return String.new() }
         let fnm = intern.get(strings, pool.names[idx])
-        return String.fmt("{}.f{}", String.as_str(b), fnm)
+        var out_p = String.with_capacity(String.len(b) + Slice.len(fnm) + 3usize)
+        String.push_str(inout out_p, String.as_str(b))
+        String.push_str(inout out_p, ".f")
+        String.push_str(inout out_p, fnm)
+        return out_p
     }
     if k == ast.NODE_INDEX_EXPR {
         let base = pool.a[idx]
@@ -3191,42 +3277,75 @@ fn emit_place(
         if bk == types.TK_VIEW_SLICE {
             let b = emit_expr(inout em, pool, sr, rm, sm, strings, base, inout dst, ind, inout diags)
             if (bt == types.TY_NEVER) or String.is_empty(b) { return String.new() }
-            let s_tmp = emit_c_model.fresh_tmp(inout em)
-            let bct = emit_c_model.c_type(sr.types, strings, bt)
+            let s_id = emit_c_model.next_tmp_id(inout em)
             emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(bct), String.as_str(s_tmp), String.as_str(b)))
+            emit_c_model.write_c_type(inout dst, sr.types, strings, bt)
+            String.push_str(inout dst, " ")
+            emit_c_model.write_tmp(inout dst, s_id)
+            String.push_str(inout dst, " = ")
+            String.push_str(inout dst, String.as_str(b))
+            String.push_str(inout dst, ";\n")
             let iv = emit_expr(inout em, pool, sr, rm, sm, strings, idx_node, inout dst, ind, inout diags)
             if (emit_c_model.node_ty(sr, idx_node) == types.TY_NEVER) or String.is_empty(iv) {
                 emit_c_model.push_indent(inout dst, ind)
-                emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(s_tmp)))
+                String.push_str(inout dst, "(void)")
+                emit_c_model.write_tmp(inout dst, s_id)
+                String.push_str(inout dst, ";\n")
                 return String.new()
             }
             let elem_ty = sr.types.view_slices[usize.from(types.payload_of(sr.types, bt))].elem
-            let data_e = String.fmt("{}.data", String.as_str(s_tmp))
-            let len_e = String.fmt("{}.len", String.as_str(s_tmp))
+            var data_e = String.with_capacity(20usize)
+            emit_c_model.write_tmp(inout data_e, s_id)
+            String.push_str(inout data_e, ".data")
+            var len_e = String.with_capacity(20usize)
+            emit_c_model.write_tmp(inout len_e, s_id)
+            String.push_str(inout len_e, ".len")
             return emit_c_builtins.emit_kernel_or_bce_index_place(inout em, sr, strings, String.as_str(data_e), String.as_str(len_e), String.as_str(iv), elem_ty, is_read_only, emit_c_model.is_proven_in_bounds(rm, id), inout dst, ind)
         }
         if (bk == types.TK_VEC) or (bk == types.TK_TEMP_VEC) {
             let b = emit_place(inout em, pool, sr, rm, sm, strings, base, inout dst, ind, is_read_only, inout diags)
             if (bt == types.TY_NEVER) or String.is_empty(b) { return String.new() }
-            let v_ptr = emit_c_model.fresh_tmp(inout em)
+            let v_id = emit_c_model.next_tmp_id(inout em)
             let use_const = is_read_only and (!types.is_interior_mut(sr.types, bt))
-            let bct = emit_c_model.c_type(sr.types, strings, bt)
             emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("{}{}* {} = &({});\n", if use_const { "const " } else { "" }, String.as_str(bct), String.as_str(v_ptr), String.as_str(b)))
+            if use_const { String.push_str(inout dst, "const ") }
+            emit_c_model.write_c_type(inout dst, sr.types, strings, bt)
+            String.push_str(inout dst, "* ")
+            emit_c_model.write_tmp(inout dst, v_id)
+            String.push_str(inout dst, " = &(")
+            String.push_str(inout dst, String.as_str(b))
+            String.push_str(inout dst, ");\n")
             let iv = emit_expr(inout em, pool, sr, rm, sm, strings, idx_node, inout dst, ind, inout diags)
             if (emit_c_model.node_ty(sr, idx_node) == types.TY_NEVER) or String.is_empty(iv) {
                 emit_c_model.push_indent(inout dst, ind)
-                emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(v_ptr)))
+                String.push_str(inout dst, "(void)")
+                emit_c_model.write_tmp(inout dst, v_id)
+                String.push_str(inout dst, ";\n")
                 return String.new()
             }
             if emit_c_model.is_proven_in_bounds(rm, id) {
-                return String.fmt("{}->data[(size_t)({})]", String.as_str(v_ptr), String.as_str(iv))
+                var res = String.with_capacity(String.len(iv) + 32usize)
+                emit_c_model.write_tmp(inout res, v_id)
+                String.push_str(inout res, "->data[(size_t)(")
+                String.push_str(inout res, String.as_str(iv))
+                String.push_str(inout res, ")]")
+                return res
             }
-            let i_tmp = emit_c_model.fresh_tmp(inout em)
+            let i_id = emit_c_model.next_tmp_id(inout em)
             emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("size_t {} = stria_bounds_check({}, {}->len);\n", String.as_str(i_tmp), String.as_str(iv), String.as_str(v_ptr)))
-            return String.fmt("{}->data[{}]", String.as_str(v_ptr), String.as_str(i_tmp))
+            String.push_str(inout dst, "size_t ")
+            emit_c_model.write_tmp(inout dst, i_id)
+            String.push_str(inout dst, " = stria_bounds_check(")
+            String.push_str(inout dst, String.as_str(iv))
+            String.push_str(inout dst, ", ")
+            emit_c_model.write_tmp(inout dst, v_id)
+            String.push_str(inout dst, "->len);\n")
+            var res = String.with_capacity(32usize)
+            emit_c_model.write_tmp(inout res, v_id)
+            String.push_str(inout res, "->data[")
+            emit_c_model.write_tmp(inout res, i_id)
+            String.push_str(inout res, "]")
+            return res
         }
         if bk == types.TK_SIMD_VEC {
             let b = emit_place(inout em, pool, sr, rm, sm, strings, base, inout dst, ind, is_read_only, inout diags)
@@ -3484,13 +3603,15 @@ fn emit_binary_expr(
         if lt == types.TY_NEVER { return String.new() }
         let res = emit_c_model.fresh_tmp(inout em)
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("bool {} = {};\n", String.as_str(res), String.as_str(lv)))
+        String.push_str(inout dst, "bool ")
+        String.push_str(inout dst, String.as_str(res))
+        String.push_str(inout dst, " = ")
+        String.push_str(inout dst, String.as_str(lv))
+        String.push_str(inout dst, ";\n")
         emit_c_model.push_indent(inout dst, ind)
-        if op == token.TOK_KW_AND {
-            emit_c_model.push_owned(inout dst, String.fmt("if ({}) {{\n", String.as_str(res)))
-        } else {
-            emit_c_model.push_owned(inout dst, String.fmt("if (!{}) {{\n", String.as_str(res)))
-        }
+        String.push_str(inout dst, if op == token.TOK_KW_AND { "if (" } else { "if (!" })
+        String.push_str(inout dst, String.as_str(res))
+        String.push_str(inout dst, ") {\n")
         let bce_saved = native_bce.bce_clone(em.bce)
         native_bce.bce_record_cond_facts(inout em.bce, pool, sr, strings, lhs, op == token.TOK_KW_OR)
         native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, lhs, has_closures)
@@ -3499,7 +3620,10 @@ fn emit_binary_expr(
         native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, rhs, has_closures)
         if rt != types.TY_NEVER {
             emit_c_model.push_indent(inout dst, ind + 1u32)
-            emit_c_model.push_owned(inout dst, String.fmt("{} = {};\n", String.as_str(res), String.as_str(rv)))
+            String.push_str(inout dst, String.as_str(res))
+            String.push_str(inout dst, " = ")
+            String.push_str(inout dst, String.as_str(rv))
+            String.push_str(inout dst, ";\n")
         }
         emit_c_model.push_indent(inout dst, ind)
         String.push_str(inout dst, "}\n")
@@ -3794,22 +3918,34 @@ fn emit_expr(
         var res_tmp = String.new()
         if has_value {
             res_tmp = emit_c_model.fresh_tmp(inout em)
-            let ct = emit_c_model.c_type(sr.types, strings, ty)
             emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("STRIA_MAYBE_UNUSED {} {} = {{0}};\n", String.as_str(ct), String.as_str(res_tmp)))
+            String.push_str(inout dst, "STRIA_MAYBE_UNUSED ")
+            emit_c_model.write_c_type(inout dst, sr.types, strings, ty)
+            String.push_str(inout dst, " ")
+            String.push_str(inout dst, String.as_str(res_tmp))
+            String.push_str(inout dst, " = {0};\n")
         }
-        let cond_tmp = emit_c_model.fresh_tmp(inout em)
+        let cond_id = emit_c_model.next_tmp_id(inout em)
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("bool {} = {};\n", String.as_str(cond_tmp), String.as_str(cond)))
+        String.push_str(inout dst, "bool ")
+        emit_c_model.write_tmp(inout dst, cond_id)
+        String.push_str(inout dst, " = ")
+        String.push_str(inout dst, String.as_str(cond))
+        String.push_str(inout dst, ";\n")
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("if ({}) {{\n", String.as_str(cond_tmp)))
+        String.push_str(inout dst, "if (")
+        emit_c_model.write_tmp(inout dst, cond_id)
+        String.push_str(inout dst, ") {\n")
         let bce_saved = native_bce.bce_clone(em.bce)
         native_bce.bce_record_cond_facts(inout em.bce, pool, sr, strings, cond_node, false)
         native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, cond_node, has_closures)
         let tv = emit_block(inout em, pool, sr, rm, sm, strings, then_node, has_value, inout dst, ind + 1u32, inout diags)
         if has_value and (emit_c_model.node_ty(sr, then_node) != types.TY_NEVER) and (!String.is_empty(tv)) {
             emit_c_model.push_indent(inout dst, ind + 1u32)
-            emit_c_model.push_owned(inout dst, String.fmt("{} = {};\n", String.as_str(res_tmp), String.as_str(tv)))
+            String.push_str(inout dst, String.as_str(res_tmp))
+            String.push_str(inout dst, " = ")
+            String.push_str(inout dst, String.as_str(tv))
+            String.push_str(inout dst, ";\n")
         }
         native_bce.bce_copy_from(inout em.bce, bce_saved)
         if else_node != ast.INVALID_NODE {
@@ -3824,7 +3960,10 @@ fn emit_expr(
             }
             if has_value and (emit_c_model.node_ty(sr, else_node) != types.TY_NEVER) and (!String.is_empty(ev)) {
                 emit_c_model.push_indent(inout dst, ind + 1u32)
-                emit_c_model.push_owned(inout dst, String.fmt("{} = {};\n", String.as_str(res_tmp), String.as_str(ev)))
+                String.push_str(inout dst, String.as_str(res_tmp))
+                String.push_str(inout dst, " = ")
+                String.push_str(inout dst, String.as_str(ev))
+                String.push_str(inout dst, ";\n")
             }
             native_bce.bce_copy_from(inout em.bce, bce_saved)
         }
@@ -4116,7 +4255,14 @@ fn emit_expr(
         if (!emit_c_model.is_place_expr(pool, sr, base, false)) and types.needs_drop(sr.types, bt) {
             return emit_c_builtins.emit_drop_field_extract(inout em, sr, strings, String.as_str(b), bt, ty, pfx, fnm, false, inout dst, ind)
         }
-        return String.fmt("({}.{}{})", String.as_str(b), pfx, fnm)
+        var res = String.with_capacity(String.len(b) + Slice.len(pfx) + Slice.len(fnm) + 4usize)
+        String.push_str(inout res, "(")
+        String.push_str(inout res, String.as_str(b))
+        String.push_str(inout res, ".")
+        String.push_str(inout res, pfx)
+        String.push_str(inout res, fnm)
+        String.push_str(inout res, ")")
+        return res
     }
     if k == ast.NODE_TUPLE_INDEX_EXPR {
         let base = pool.a[idx]
@@ -4127,7 +4273,13 @@ fn emit_expr(
         if (!emit_c_model.is_place_expr(pool, sr, base, false)) and types.needs_drop(sr.types, bt) {
             return emit_c_builtins.emit_drop_field_extract(inout em, sr, strings, String.as_str(b), bt, ty, "", fnm, true, inout dst, ind)
         }
-        return String.fmt("({}.f{})", String.as_str(b), fnm)
+        var res = String.with_capacity(String.len(b) + Slice.len(fnm) + 5usize)
+        String.push_str(inout res, "(")
+        String.push_str(inout res, String.as_str(b))
+        String.push_str(inout res, ".f")
+        String.push_str(inout res, fnm)
+        String.push_str(inout res, ")")
+        return res
     }
     if k == ast.NODE_INDEX_EXPR {
         let base = pool.a[idx]
@@ -4206,20 +4358,26 @@ fn emit_expr(
             }
         }
         if (bk == types.TK_VEC) or (bk == types.TK_TEMP_VEC) {
-            let bct = emit_c_model.c_type(sr.types, strings, bt)
             if (!emit_c_model.is_place_expr(pool, sr, base, false)) and types.needs_drop(sr.types, bt) {
                 let b = emit_expr(inout em, pool, sr, rm, sm, strings, base, inout dst, ind, inout diags)
                 if String.is_empty(b) { return String.new() }
                 let c_tmp = emit_c_model.fresh_tmp(inout em)
                 emit_c_model.push_indent(inout dst, ind)
-                emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(bct), String.as_str(c_tmp), String.as_str(b)))
+                emit_c_model.write_c_type(inout dst, sr.types, strings, bt)
+                String.push_str(inout dst, " ")
+                String.push_str(inout dst, String.as_str(c_tmp))
+                String.push_str(inout dst, " = ")
+                String.push_str(inout dst, String.as_str(b))
+                String.push_str(inout dst, ";\n")
                 emit_c_model.push_scope(inout em)
                 emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_tmp(String.as_str(c_tmp), bt))
                 let iv = emit_expr(inout em, pool, sr, rm, sm, strings, idx_node, inout dst, ind, inout diags)
                 emit_c_model.pop_scope(inout em)
                 if (emit_c_model.node_ty(sr, idx_node) == types.TY_NEVER) or String.is_empty(iv) {
                     emit_c_model.push_indent(inout dst, ind)
-                    emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(c_tmp)))
+                    String.push_str(inout dst, "(void)")
+                    String.push_str(inout dst, String.as_str(c_tmp))
+                    String.push_str(inout dst, ";\n")
                     return String.new()
                 }
                 let len_e = String.fmt("{}.len", String.as_str(c_tmp))
@@ -4228,32 +4386,69 @@ fn emit_expr(
             if emit_c_model.is_place_expr(pool, sr, base, false) {
                 let b = emit_place(inout em, pool, sr, rm, sm, strings, base, inout dst, ind, true, inout diags)
                 if String.is_empty(b) { return String.new() }
-                let v_ptr = emit_c_model.fresh_tmp(inout em)
+                let v_id = emit_c_model.next_tmp_id(inout em)
                 emit_c_model.push_indent(inout dst, ind)
-                emit_c_model.push_owned(inout dst, String.fmt("const {}* {} = &({});\n", String.as_str(bct), String.as_str(v_ptr), String.as_str(b)))
+                String.push_str(inout dst, "const ")
+                emit_c_model.write_c_type(inout dst, sr.types, strings, bt)
+                String.push_str(inout dst, "* ")
+                emit_c_model.write_tmp(inout dst, v_id)
+                String.push_str(inout dst, " = &(")
+                String.push_str(inout dst, String.as_str(b))
+                String.push_str(inout dst, ");\n")
                 let iv = emit_expr(inout em, pool, sr, rm, sm, strings, idx_node, inout dst, ind, inout diags)
                 if (emit_c_model.node_ty(sr, idx_node) == types.TY_NEVER) or String.is_empty(iv) {
                     emit_c_model.push_indent(inout dst, ind)
-                    emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(v_ptr)))
+                    String.push_str(inout dst, "(void)")
+                    emit_c_model.write_tmp(inout dst, v_id)
+                    String.push_str(inout dst, ";\n")
                     return String.new()
                 }
                 if emit_c_model.is_proven_in_bounds(rm, id) {
-                    return String.fmt("({}->data[(size_t)({})])", String.as_str(v_ptr), String.as_str(iv))
+                    var res = String.with_capacity(String.len(iv) + 32usize)
+                    String.push_str(inout res, "(")
+                    emit_c_model.write_tmp(inout res, v_id)
+                    String.push_str(inout res, "->data[(size_t)(")
+                    String.push_str(inout res, String.as_str(iv))
+                    String.push_str(inout res, ")])")
+                    return res
                 }
-                return String.fmt("({}->data[stria_bounds_check({}, {}->len)])", String.as_str(v_ptr), String.as_str(iv), String.as_str(v_ptr))
+                var res = String.with_capacity(String.len(iv) + 56usize)
+                String.push_str(inout res, "(")
+                emit_c_model.write_tmp(inout res, v_id)
+                String.push_str(inout res, "->data[stria_bounds_check(")
+                String.push_str(inout res, String.as_str(iv))
+                String.push_str(inout res, ", ")
+                emit_c_model.write_tmp(inout res, v_id)
+                String.push_str(inout res, "->len)])")
+                return res
             }
             let b = emit_expr(inout em, pool, sr, rm, sm, strings, base, inout dst, ind, inout diags)
             if String.is_empty(b) { return String.new() }
-            let v_tmp = emit_c_model.fresh_tmp(inout em)
+            let v_id = emit_c_model.next_tmp_id(inout em)
             emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(bct), String.as_str(v_tmp), String.as_str(b)))
+            emit_c_model.write_c_type(inout dst, sr.types, strings, bt)
+            String.push_str(inout dst, " ")
+            emit_c_model.write_tmp(inout dst, v_id)
+            String.push_str(inout dst, " = ")
+            String.push_str(inout dst, String.as_str(b))
+            String.push_str(inout dst, ";\n")
             let iv = emit_expr(inout em, pool, sr, rm, sm, strings, idx_node, inout dst, ind, inout diags)
             if (emit_c_model.node_ty(sr, idx_node) == types.TY_NEVER) or String.is_empty(iv) {
                 emit_c_model.push_indent(inout dst, ind)
-                emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(v_tmp)))
+                String.push_str(inout dst, "(void)")
+                emit_c_model.write_tmp(inout dst, v_id)
+                String.push_str(inout dst, ";\n")
                 return String.new()
             }
-            return String.fmt("({}.data[stria_bounds_check({}, {}.len)])", String.as_str(v_tmp), String.as_str(iv), String.as_str(v_tmp))
+            var res = String.with_capacity(String.len(iv) + 56usize)
+            String.push_str(inout res, "(")
+            emit_c_model.write_tmp(inout res, v_id)
+            String.push_str(inout res, ".data[stria_bounds_check(")
+            String.push_str(inout res, String.as_str(iv))
+            String.push_str(inout res, ", ")
+            emit_c_model.write_tmp(inout res, v_id)
+            String.push_str(inout res, ".len)])")
+            return res
         }
         if bk == types.TK_SIMD_VEC {
             let lanes = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, bt))].lanes
@@ -5379,17 +5574,25 @@ fn emit_call_expr(
         return emit_c_builtins.emit_table_each_loop(inout em, sr, strings, te_idx, tbl_ty, fn_ty, String.as_str(tbl_ptr), String.as_str(fv), inout dst, ind)
     }
     if tk == sema.TGT_VEC_NEW {
-        let ct = emit_c_model.c_type(sr.types, strings, target)
-        return String.fmt("{}_new()", String.as_str(ct))
+        var res = String.with_capacity(24usize)
+        emit_c_model.write_c_type(inout res, sr.types, strings, target)
+        String.push_str(inout res, "_new()")
+        return res
     }
     if tk == sema.TGT_VEC_WITH_CAPACITY {
         let cap_expr = pool.a[usize.from(emit_c_model.list_item(pool, s, 0u32))]
         let cap_v = emit_expr(inout em, pool, sr, rm, sm, strings, cap_expr, inout dst, ind, inout diags)
         if (emit_c_model.node_ty(sr, cap_expr) == types.TY_NEVER) or String.is_empty(cap_v) { return String.new() }
         let tmp = emit_c_model.fresh_tmp(inout em)
-        let ct = emit_c_model.c_type(sr.types, strings, target)
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("{} {} = {}_with_capacity({});\n", String.as_str(ct), String.as_str(tmp), String.as_str(ct), String.as_str(cap_v)))
+        emit_c_model.write_c_type(inout dst, sr.types, strings, target)
+        String.push_str(inout dst, " ")
+        String.push_str(inout dst, String.as_str(tmp))
+        String.push_str(inout dst, " = ")
+        emit_c_model.write_c_type(inout dst, sr.types, strings, target)
+        String.push_str(inout dst, "_with_capacity(")
+        String.push_str(inout dst, String.as_str(cap_v))
+        String.push_str(inout dst, ");\n")
         return tmp
     }
     if (tk == sema.TGT_VEC_LEN) or (tk == sema.TGT_VEC_CAPACITY) or (tk == sema.TGT_VEC_IS_EMPTY) {
@@ -5407,7 +5610,12 @@ fn emit_call_expr(
         }
         let vp = emit_place(inout em, pool, sr, rm, sm, strings, v_node, inout dst, ind, true, inout diags)
         if String.is_empty(vp) { return String.new() }
-        return String.fmt("({}{})", String.as_str(vp), fsuf)
+        var res = String.with_capacity(String.len(vp) + Slice.len(fsuf) + 2usize)
+        String.push_str(inout res, "(")
+        String.push_str(inout res, String.as_str(vp))
+        String.push_str(inout res, fsuf)
+        String.push_str(inout res, ")")
+        return res
     }
     if (tk == sema.TGT_VEC_PUSH) or (tk == sema.TGT_VEC_RESERVE) {
         let v_node = pool.a[usize.from(emit_c_model.list_item(pool, s, 0u32))]
@@ -5673,7 +5881,11 @@ fn emit_call_expr(
         if (emit_c_model.node_ty(sr, arg_expr) == types.TY_NEVER) or String.is_empty(av) { return String.new() }
         let tmp = emit_c_model.fresh_tmp(inout em)
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("stria_string {} = {}({});\n", String.as_str(tmp), if tk == sema.TGT_STRING_WITH_CAPACITY { "stria_string_with_capacity" } else { "stria_string_from_str" }, String.as_str(av)))
+        String.push_str(inout dst, "stria_string ")
+        String.push_str(inout dst, String.as_str(tmp))
+        String.push_str(inout dst, if tk == sema.TGT_STRING_WITH_CAPACITY { " = stria_string_with_capacity(" } else { " = stria_string_from_str(" })
+        String.push_str(inout dst, String.as_str(av))
+        String.push_str(inout dst, ");\n")
         return tmp
     }
     if tk == sema.TGT_STRING_PUSH_STR {
@@ -5694,15 +5906,27 @@ fn emit_call_expr(
         if emit_c_model.is_place_expr(pool, sr, s_node, false) {
             let sp = emit_place(inout em, pool, sr, rm, sm, strings, s_node, inout dst, ind, true, inout diags)
             if (emit_c_model.node_ty(sr, s_node) == types.TY_NEVER) or String.is_empty(sp) { return String.new() }
-            return String.fmt("stria_string_as_str({})", String.as_str(sp))
+            var res = String.with_capacity(String.len(sp) + 21usize)
+            String.push_str(inout res, "stria_string_as_str(")
+            String.push_str(inout res, String.as_str(sp))
+            String.push_str(inout res, ")")
+            return res
         }
         let sv = emit_expr(inout em, pool, sr, rm, sm, strings, s_node, inout dst, ind, inout diags)
         if (emit_c_model.node_ty(sr, s_node) == types.TY_NEVER) or String.is_empty(sv) { return String.new() }
         let s_tmp = emit_c_model.fresh_tmp(inout em)
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("stria_string {} = {};\n", String.as_str(s_tmp), String.as_str(sv)))
+        String.push_str(inout dst, "stria_string ")
+        String.push_str(inout dst, String.as_str(s_tmp))
+        String.push_str(inout dst, " = ")
+        String.push_str(inout dst, String.as_str(sv))
+        String.push_str(inout dst, ";\n")
         emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_tmp(String.as_str(s_tmp), types.TY_STRING))
-        return String.fmt("stria_string_as_str({})", String.as_str(s_tmp))
+        var res = String.with_capacity(String.len(s_tmp) + 21usize)
+        String.push_str(inout res, "stria_string_as_str(")
+        String.push_str(inout res, String.as_str(s_tmp))
+        String.push_str(inout res, ")")
+        return res
     }
     if (tk == sema.TGT_STRING_LEN) or (tk == sema.TGT_STRING_IS_EMPTY) or (tk == sema.TGT_STRING_CAPACITY) {
         let s_node = pool.a[usize.from(emit_c_model.list_item(pool, s, 0u32))]
@@ -5718,14 +5942,21 @@ fn emit_call_expr(
         }
         let sp = emit_place(inout em, pool, sr, rm, sm, strings, s_node, inout dst, ind, true, inout diags)
         if String.is_empty(sp) { return String.new() }
-        return String.fmt("({}{})", String.as_str(sp), esuf)
+        var res = String.with_capacity(String.len(sp) + Slice.len(esuf) + 2usize)
+        String.push_str(inout res, "(")
+        String.push_str(inout res, String.as_str(sp))
+        String.push_str(inout res, esuf)
+        String.push_str(inout res, ")")
+        return res
     }
     if tk == sema.TGT_STRING_CLEAR {
         let s_node = pool.a[usize.from(emit_c_model.list_item(pool, s, 0u32))]
         let sp = emit_place(inout em, pool, sr, rm, sm, strings, s_node, inout dst, ind, false, inout diags)
         if (emit_c_model.node_ty(sr, s_node) == types.TY_NEVER) or String.is_empty(sp) { return String.new() }
         emit_c_model.push_indent(inout dst, ind)
-        emit_c_model.push_owned(inout dst, String.fmt("({}).len = 0u;\n", String.as_str(sp)))
+        String.push_str(inout dst, "(")
+        String.push_str(inout dst, String.as_str(sp))
+        String.push_str(inout dst, ").len = 0u;\n")
         return String.from_str("((stria_unit){0})")
     }
     if tk == sema.TGT_STRING_PUSH_CHAR {
@@ -6849,12 +7080,22 @@ fn emit_call_expr(
                 emit_c_model.emit_discard_value(inout em, sr.types, strings, inout dst, String.as_str(sv), st, ind)
             } else {
                 emit_c_model.push_indent(inout dst, ind)
-                emit_c_model.push_owned(inout dst, String.fmt("(void)({});\n", String.as_str(sv)))
+                String.push_str(inout dst, "(void)(")
+                String.push_str(inout dst, String.as_str(sv))
+                String.push_str(inout dst, ");\n")
             }
             let alen = sr.types.arrays[usize.from(types.payload_of(sr.types, st))].length
-            return String.fmt("((size_t){}ULL)", alen)
+            var res = String.with_capacity(24usize)
+            String.push_str(inout res, "((size_t)")
+            emit_c_model.append_u64_dec(inout res, alen)
+            String.push_str(inout res, "ULL)")
+            return res
         }
-        return String.fmt("({}.len)", String.as_str(sv))
+        var res = String.with_capacity(String.len(sv) + 6usize)
+        String.push_str(inout res, "(")
+        String.push_str(inout res, String.as_str(sv))
+        String.push_str(inout res, ".len)")
+        return res
     }
     if tk == sema.TGT_SLICE_AS_VIEW {
         let arg_expr = pool.a[usize.from(emit_c_model.list_item(pool, s, 0u32))]
@@ -7807,14 +8048,43 @@ fn emit_call_expr(
                 }
             }
         }
-        var call_s = emit_c_model.fn_c_name(sr, strings, target)
-        String.push_str(inout call_s, "(")
-        for i in 0usize..Vec.len(args) {
-            if i > 0usize { String.push_str(inout call_s, ", ") }
-            String.push_str(inout call_s, String.as_str(args[i]))
+        let fn_ret_ty = sr.fns[fi].return_type
+        let fn_err_ty = sr.fns[fi].error_type
+        var call_res = String.new()
+        var has_call_tmp = false
+        emit_c_model.push_indent(inout dst, ind)
+        if fn_err_ty != types.TY_ERROR {
+            call_res = emit_c_model.fresh_tmp(inout em)
+            has_call_tmp = true
+            emit_c_model.write_result_c_type(inout dst, fn_ret_ty, fn_err_ty)
+            String.push_str(inout dst, " ")
+            String.push_str(inout dst, String.as_str(call_res))
+            String.push_str(inout dst, " = ")
+        } else if (fn_ret_ty != types.TY_UNIT) and (fn_ret_ty != types.TY_NEVER) {
+            call_res = emit_c_model.fresh_tmp(inout em)
+            has_call_tmp = true
+            emit_c_model.write_c_type(inout dst, sr.types, strings, fn_ret_ty)
+            String.push_str(inout dst, " ")
+            String.push_str(inout dst, String.as_str(call_res))
+            String.push_str(inout dst, " = ")
         }
-        String.push_str(inout call_s, ")")
-        return emit_c_builtins.emit_call_finish(inout em, sr, strings, String.as_str(call_s), sr.fns[fi].return_type, sr.fns[fi].error_type, post_names, post_tys, inout dst, ind)
+        emit_c_model.write_fn_c_name(inout dst, sr, strings, target)
+        String.push_str(inout dst, "(")
+        for i in 0usize..Vec.len(args) {
+            if i > 0usize { String.push_str(inout dst, ", ") }
+            String.push_str(inout dst, String.as_str(args[i]))
+        }
+        String.push_str(inout dst, ");\n")
+        var di = Vec.len(post_names)
+        loop {
+            if di == 0usize { break }
+            di = di - 1usize
+            emit_c_model.emit_drop_call(sr.types, inout dst, String.as_str(post_names[di]), post_tys[di], ind)
+        }
+        if has_call_tmp {
+            return call_res
+        }
+        return String.from_str("((stria_unit){0})")
     }
     String.from_str("((stria_unit){0})")
 }
@@ -7827,6 +8097,7 @@ fn emit_fn_body_one(
     in sm: source.SourceMap,
     in strings: intern.StringInterner,
     fi: usize,
+    inout body_code: String,
     inout diags: diag.DiagBag,
 ) needs Alloc {
     if (!sr.fns[fi].has_body) or sr.fns[fi].has_shader_handle_param { return }
@@ -7872,8 +8143,9 @@ fn emit_fn_body_one(
     emit_c_model.push_scope(inout em)
     for pi in 0usize..Vec.len(sr.fns[fi].params) {
         let p = sr.fns[fi].params[pi]
-        let pnm = emit_c_model.param_c_name(sr, strings, p.local_id, pi)
-        emit_c_model.push_owned(inout em.out, String.fmt("    (void){};\n", String.as_str(pnm)))
+        String.push_str(inout em.out, "    (void)")
+        emit_c_model.write_param_c_name(inout em.out, sr, strings, p.local_id, pi)
+        String.push_str(inout em.out, ";\n")
         let caller_keeps_lin = ((p.mode == types.PARAM_IN) or (p.mode == types.PARAM_IN_BORROW)) and types.is_linear(sr.types, p.ty)
         if (!emit_c_model.pass_param_by_ptr(sr.types, p.ty, p.mode)) and (!caller_keeps_lin) and types.needs_drop(sr.types, p.ty) and (p.local_id != 0u32) {
             emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_local(p.local_id, p.ty))
@@ -7882,11 +8154,13 @@ fn emit_fn_body_one(
     for ci in 0usize..Vec.len(sr.fns[fi].needs_caps) {
         let cid = sr.fns[fi].needs_caps[ci]
         if emit_c_model.cap_has_handler(sr, cid) {
-            emit_c_model.push_owned(inout em.out, String.fmt("    (void)_cap_{};\n", cid))
+            String.push_str(inout em.out, "    (void)_cap_")
+            emit_c_model.append_u64_dec(inout em.out, u64.from(cid))
+            String.push_str(inout em.out, ";\n")
         }
     }
 
-    var body_code = String.with_capacity(512usize)
+    String.clear(inout body_code)
     String.clear(inout em.fn_env_decls)
     if sr.fns[fi].is_tailcall {
         String.push_str(inout body_code, "stria_tco_entry:;\n")
@@ -7899,34 +8173,66 @@ fn emit_fn_body_one(
     if err_ty != types.TY_ERROR {
         if (emit_c_model.node_ty(sr, body) != types.TY_NEVER) and (!String.is_empty(tail)) {
             let res_tmp = emit_c_model.fresh_tmp(inout em)
-            let rct = emit_c_model.result_c_type(ret_ty, err_ty)
-            emit_c_model.push_owned(inout body_code, String.fmt("    {} {} = {{0}};\n    {}.is_err = false;\n", String.as_str(rct), String.as_str(res_tmp), String.as_str(res_tmp)))
+            String.push_str(inout body_code, "    ")
+            emit_c_model.write_result_c_type(inout body_code, ret_ty, err_ty)
+            String.push_str(inout body_code, " ")
+            String.push_str(inout body_code, String.as_str(res_tmp))
+            String.push_str(inout body_code, " = {0};\n    ")
+            String.push_str(inout body_code, String.as_str(res_tmp))
+            String.push_str(inout body_code, ".is_err = false;\n")
             if returns_val {
-                emit_c_model.push_owned(inout body_code, String.fmt("    {}.u.ok = {};\n", String.as_str(res_tmp), String.as_str(tail)))
-                let ok_val = String.fmt("{}.u.ok", String.as_str(res_tmp))
-                emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, c_block_tail_expr(pool, body), String.as_str(ok_val), true, inout body_code, 1u32, inout diags)
+                String.push_str(inout body_code, "    ")
+                String.push_str(inout body_code, String.as_str(res_tmp))
+                String.push_str(inout body_code, ".u.ok = ")
+                String.push_str(inout body_code, String.as_str(tail))
+                String.push_str(inout body_code, ";\n")
+                if Vec.len(sr.fns[fi].ensures_exprs) > 0usize {
+                    let ok_val = String.fmt("{}.u.ok", String.as_str(res_tmp))
+                    emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, c_block_tail_expr(pool, body), String.as_str(ok_val), true, inout body_code, 1u32, inout diags)
+                }
             } else {
-                emit_c_model.push_owned(inout body_code, String.fmt("    {}.u.ok = ((stria_unit){{0}});\n", String.as_str(res_tmp)))
-                emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, ast.INVALID_NODE, "", false, inout body_code, 1u32, inout diags)
+                String.push_str(inout body_code, "    ")
+                String.push_str(inout body_code, String.as_str(res_tmp))
+                String.push_str(inout body_code, ".u.ok = ((stria_unit){0});\n")
+                if Vec.len(sr.fns[fi].ensures_exprs) > 0usize {
+                    emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, ast.INVALID_NODE, "", false, inout body_code, 1u32, inout diags)
+                }
             }
             emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
-            emit_c_model.push_owned(inout body_code, String.fmt("    return {};\n", String.as_str(res_tmp)))
+            String.push_str(inout body_code, "    return ")
+            String.push_str(inout body_code, String.as_str(res_tmp))
+            String.push_str(inout body_code, ";\n")
         }
     } else if returns_val {
         if (emit_c_model.node_ty(sr, body) != types.TY_NEVER) and (!String.is_empty(tail)) {
-            let ret_tmp = emit_c_model.fresh_tmp(inout em)
-            let rct = emit_c_model.c_type(sr.types, strings, ret_ty)
-            emit_c_model.push_owned(inout body_code, String.fmt("    {} {} = {};\n", String.as_str(rct), String.as_str(ret_tmp), String.as_str(tail)))
-            emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, c_block_tail_expr(pool, body), String.as_str(ret_tmp), true, inout body_code, 1u32, inout diags)
+            let ret_id = emit_c_model.next_tmp_id(inout em)
+            String.push_str(inout body_code, "    ")
+            emit_c_model.write_c_type(inout body_code, sr.types, strings, ret_ty)
+            String.push_str(inout body_code, " ")
+            emit_c_model.write_tmp(inout body_code, ret_id)
+            String.push_str(inout body_code, " = ")
+            String.push_str(inout body_code, String.as_str(tail))
+            String.push_str(inout body_code, ";\n")
+            if Vec.len(sr.fns[fi].ensures_exprs) > 0usize {
+                var ret_s = String.with_capacity(12usize)
+                emit_c_model.write_tmp(inout ret_s, ret_id)
+                emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, c_block_tail_expr(pool, body), String.as_str(ret_s), true, inout body_code, 1u32, inout diags)
+            }
             emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
-            emit_c_model.push_owned(inout body_code, String.fmt("    return {};\n", String.as_str(ret_tmp)))
+            String.push_str(inout body_code, "    return ")
+            emit_c_model.write_tmp(inout body_code, ret_id)
+            String.push_str(inout body_code, ";\n")
         }
     } else if (emit_c_model.node_ty(sr, body) != types.TY_NEVER) and (!String.is_empty(tail)) {
-        emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, ast.INVALID_NODE, "", false, inout body_code, 1u32, inout diags)
+        if Vec.len(sr.fns[fi].ensures_exprs) > 0usize {
+            emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, ast.INVALID_NODE, "", false, inout body_code, 1u32, inout diags)
+        }
         emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
     }
-    let fn_env_copy = String.from_str(String.as_str(em.fn_env_decls))
-    String.push_str(inout em.out, String.as_str(fn_env_copy))
+    if !String.is_empty(em.fn_env_decls) {
+        let fn_env_copy = String.from_str(String.as_str(em.fn_env_decls))
+        String.push_str(inout em.out, String.as_str(fn_env_copy))
+    }
     String.push_str(inout em.out, String.as_str(body_code))
     em.cur_escape = escape.empty_result()
     em.cur_fn_idx = usize.from(sema.INVALID_INDEX)
@@ -7948,8 +8254,9 @@ fn emit_fn_bodies(
     in strings: intern.StringInterner,
     inout diags: diag.DiagBag,
 ) needs Alloc {
+    var body_code = String.with_capacity(4096usize)
     for fi in 0usize..Vec.len(sr.fns) {
-        emit_fn_body_one(inout em, pool, sr, rm, sm, strings, fi, inout diags)
+        emit_fn_body_one(inout em, pool, sr, rm, sm, strings, fi, inout body_code, inout diags)
     }
 }
 
@@ -8475,6 +8782,7 @@ pub fn emit_program_c11_split(
         String.clear(inout em.par_for_protos)
         String.clear(inout em.par_for_defs)
         em.indfor_next_id = 0u32
+        var split_body_buf = String.with_capacity(1024usize)
         for fi in 0usize..Vec.len(sr.fns) {
             if (!sr.fns[fi].has_body) or sr.fns[fi].has_shader_handle_param or sr.fns[fi].is_generic_inst or sr.fns[fi].is_overlay_wrapper {
                 continue
@@ -8489,7 +8797,7 @@ pub fn emit_program_c11_split(
             String.clear(inout em.out)
             em.tmp_counter = 0u32
             em.label_counter = 0u32
-            emit_fn_body_one(inout em, pool, sr, rm, sm, strings, fi, inout diags)
+            emit_fn_body_one(inout em, pool, sr, rm, sm, strings, fi, inout split_body_buf, inout diags)
             let norm = normalize_split_fn_locals(String.as_str(em.out))
             String.push_str(inout bodies, String.as_str(norm))
         }
@@ -8514,11 +8822,12 @@ pub fn emit_program_c11_split(
     String.clear(inout em.par_for_protos)
     String.clear(inout em.par_for_defs)
     em.indfor_next_id = 0u32
+    var shared_body_buf = String.with_capacity(1024usize)
     for si in 0usize..Vec.len(shared_fns) {
         String.clear(inout em.out)
         em.tmp_counter = 0u32
         em.label_counter = 0u32
-        emit_fn_body_one(inout em, pool, sr, rm, sm, strings, shared_fns[si], inout diags)
+        emit_fn_body_one(inout em, pool, sr, rm, sm, strings, shared_fns[si], inout shared_body_buf, inout diags)
         let norm = normalize_split_fn_locals(String.as_str(em.out))
         String.push_str(inout shared_bodies, String.as_str(norm))
     }
@@ -8557,6 +8866,25 @@ pub fn emit_program_c11_split(
     }
 }
 
+fn finalize_c11_sections(inout em: emit_c_model.Emitter, prefix_end: usize) needs Alloc {
+    if !String.is_empty(em.par_for_protos) {
+        let total = String.len(em.out) + String.len(em.par_for_protos) + String.len(em.par_for_defs) + 512usize
+        var merged = String.with_capacity(total)
+        let cur = String.as_str(em.out)
+        let cur_len = Slice.len(cur)
+        String.push_str(inout merged, Slice.sub(cur, 0usize, prefix_end))
+        String.push_str(inout merged, String.as_str(em.par_for_protos))
+        String.push_str(inout merged, Slice.sub(cur, prefix_end, cur_len))
+        if !String.is_empty(em.par_for_defs) {
+            String.push_str(inout merged, String.as_str(em.par_for_defs))
+        }
+        em.out = move merged
+    } else if !String.is_empty(em.par_for_defs) {
+        let defs_copy = String.from_str(String.as_str(em.par_for_defs))
+        String.push_str(inout em.out, String.as_str(defs_copy))
+    }
+}
+
 pub fn emit_program_c11(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
@@ -8565,7 +8893,8 @@ pub fn emit_program_c11(
     in sm: source.SourceMap,
     inout diags: diag.DiagBag,
 ) -> String needs Alloc {
-    var em = emit_c_model.new_emitter()
+    let est_cap = 65536usize + (Vec.len(sr.fns) * 6600usize)
+    var em = emit_c_model.new_emitter_with_capacity(est_cap)
     emit_c_model.analyze_program_metadata(inout em, pool, sr)
     emit_c_runtime.emit_prelude(inout em, sr)
     emit_c_types.emit_type_defs(inout em, sr, strings)
@@ -8578,20 +8907,12 @@ pub fn emit_program_c11(
     emit_c_types.emit_fn_prototypes(inout em, pool, sr, strings)
     emit_c_types.emit_concurrency_helpers(inout em, sr, strings)
     emit_c_types.emit_with_alloc_trampolines(inout em, sr, strings)
-    let prefix_str = String.from_str(String.as_str(em.out))
-    String.clear(inout em.out)
+    let prefix_end = String.len(em.out)
     emit_fn_bodies(inout em, pool, sr, rm, sm, strings, inout diags)
     emit_lambda_bodies(inout em, pool, sr, rm, sm, strings, inout diags)
-    let bodies_str = String.from_str(String.as_str(em.out))
-    let protos_str = String.from_str(String.as_str(em.par_for_protos))
-    let defs_str = String.from_str(String.as_str(em.par_for_defs))
-    String.clear(inout em.out)
-    String.push_str(inout em.out, String.as_str(prefix_str))
-    String.push_str(inout em.out, String.as_str(protos_str))
-    String.push_str(inout em.out, String.as_str(bodies_str))
-    String.push_str(inout em.out, String.as_str(defs_str))
+    finalize_c11_sections(inout em, prefix_end)
     emit_c_types.emit_main_wrapper(inout em, sr, strings)
-    String.from_str(String.as_str(em.out))
+    emit_c_model.into_output(move em)
 }
 
 pub fn emit_program_c11_lib(
@@ -8603,7 +8924,8 @@ pub fn emit_program_c11_lib(
     export_prefix: Str,
     inout diags: diag.DiagBag,
 ) -> String needs Alloc {
-    var em = emit_c_model.new_emitter()
+    let est_cap = 65536usize + (Vec.len(sr.fns) * 6600usize)
+    var em = emit_c_model.new_emitter_with_capacity(est_cap)
     em.library_mode = true
     em.export_prefix = String.from_str(export_prefix)
     emit_c_model.analyze_program_metadata(inout em, pool, sr)
@@ -8618,20 +8940,12 @@ pub fn emit_program_c11_lib(
     emit_c_types.emit_fn_prototypes(inout em, pool, sr, strings)
     emit_c_types.emit_concurrency_helpers(inout em, sr, strings)
     emit_c_types.emit_with_alloc_trampolines(inout em, sr, strings)
-    let prefix_str = String.from_str(String.as_str(em.out))
-    String.clear(inout em.out)
+    let prefix_end = String.len(em.out)
     emit_fn_bodies(inout em, pool, sr, rm, sm, strings, inout diags)
     emit_lambda_bodies(inout em, pool, sr, rm, sm, strings, inout diags)
-    let bodies_str = String.from_str(String.as_str(em.out))
-    let protos_str = String.from_str(String.as_str(em.par_for_protos))
-    let defs_str = String.from_str(String.as_str(em.par_for_defs))
-    String.clear(inout em.out)
-    String.push_str(inout em.out, String.as_str(prefix_str))
-    String.push_str(inout em.out, String.as_str(protos_str))
-    String.push_str(inout em.out, String.as_str(bodies_str))
-    String.push_str(inout em.out, String.as_str(defs_str))
+    finalize_c11_sections(inout em, prefix_end)
     emit_c_header.emit_c_library_exports(inout em, pool, sr, strings, inout diags)
-    String.from_str(String.as_str(em.out))
+    emit_c_model.into_output(move em)
 }
 
 test "c11 string escaping protects trigraphs and uses 3-digit octal" {

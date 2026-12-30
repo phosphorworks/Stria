@@ -6,8 +6,12 @@
 module emit_native_dce
 
 import ast
+import diag
+import intern
+import modules
 import native_common
 import sema
+import source
 import std/collections/stable_vec as stable_vec
 import x86_64
 
@@ -18,6 +22,8 @@ pub const DCE_MODE_CONTAINER: u8 = 2u8
 
 pub struct DceReachability {
     fns: Vec[u8],
+    spirv_fns: Vec[u8],
+    has_spirv_kernels: bool,
     extern_fns: Vec[u8],
     lambdas: Vec[u8],
     consts: Vec[u8],
@@ -28,6 +34,7 @@ pub struct DceReachability {
 struct DceWorklists {
     fns: Vec[usize],
     lambdas: Vec[usize],
+    spirv_fns: Vec[usize],
 }
 
 fn is_emittable_fn(in sr: sema.SemaResult, fidx: usize) -> bool {
@@ -69,6 +76,24 @@ fn mark_kernel_reachable(in sr: sema.SemaResult, fidx: usize, inout out: DceReac
     }
     out.fns[fidx] = 1u8
     Vec.push(inout wl.fns, fidx)
+}
+
+fn mark_spirv_fn_reachable(in sr: sema.SemaResult, fidx: usize, inout out: DceReachability, inout wl: DceWorklists) needs Alloc {
+    if fidx >= Vec.len(sr.fns) {
+        return
+    }
+    if (!sr.fns[fidx].has_body) or sr.fns[fidx].is_extern_c or sr.fns[fidx].is_overlay_wrapper {
+        return
+    }
+    if fidx >= Vec.len(out.spirv_fns) {
+        return
+    }
+    if out.spirv_fns[fidx] != 0u8 {
+        return
+    }
+    out.spirv_fns[fidx] = 1u8
+    out.has_spirv_kernels = true
+    Vec.push(inout wl.spirv_fns, fidx)
 }
 
 fn mark_lambda_reachable(in sr: sema.SemaResult, li: usize, inout out: DceReachability, inout wl: DceWorklists) needs Alloc {
@@ -157,6 +182,10 @@ fn walk_expr_dce(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, inout ou
     } else if tk == sema.TGT_KERNEL_DISPATCH_CPU {
         if tgt_i < Vec.len(sr.kernels) {
             mark_kernel_reachable(sr, usize.from(sr.kernels[tgt_i].fn_idx), inout out, inout wl)
+        }
+    } else if tk == sema.TGT_KERNEL_SPIRV {
+        if tgt_i < Vec.len(sr.kernels) {
+            mark_spirv_fn_reachable(sr, usize.from(sr.kernels[tgt_i].fn_idx), inout out, inout wl)
         }
     } else if tk == sema.TGT_LAMBDA {
         mark_lambda_reachable(sr, tgt_i, inout out, inout wl)
@@ -305,6 +334,100 @@ fn walk_block_dce(in pool: ast.AstPool, in sr: sema.SemaResult, blk: u32, inout 
     }
 }
 
+fn walk_spirv_node(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, inout out: DceReachability, inout wl: DceWorklists) needs Alloc {
+    if id == ast.INVALID_NODE {
+        return
+    }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    let tk = native_common.node_tk(sr, id)
+    if (tk == sema.TGT_FN) or (tk == sema.TGT_FN_VALUE) {
+        mark_spirv_fn_reachable(sr, usize.from(native_common.node_tgt(sr, id)), inout out, inout wl)
+    }
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_EMBED_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) or
+        (nk == ast.NODE_TRUST_EXPR) or (nk == ast.NODE_LOOP_EXPR) or (nk == ast.NODE_RETURN_STMT) or
+        (nk == ast.NODE_BREAK_STMT) or (nk == ast.NODE_EXPR_STMT) or (nk == ast.NODE_DEFER_STMT) or
+        (nk == ast.NODE_ERRDEFER_STMT) or (nk == ast.NODE_SCOPE_STMT) {
+        walk_spirv_node(pool, sr, pool.a[idx], inout out, inout wl)
+        return
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or (nk == ast.NODE_RANGE_EXPR) or
+        (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_CATCH_EXPR) or (nk == ast.NODE_ASSIGN_STMT) {
+        walk_spirv_node(pool, sr, pool.a[idx], inout out, inout wl)
+        walk_spirv_node(pool, sr, pool.b[idx], inout out, inout wl)
+        return
+    }
+    if nk == ast.NODE_LET_STMT {
+        walk_spirv_node(pool, sr, pool.c[idx], inout out, inout wl)
+        return
+    }
+    if nk == ast.NODE_VAR_STMT {
+        walk_spirv_node(pool, sr, pool.b[idx], inout out, inout wl)
+        return
+    }
+    if (nk == ast.NODE_IF_EXPR) or (nk == ast.NODE_FOR_STMT) or (nk == ast.NODE_WEAK_STMT) {
+        walk_spirv_node(pool, sr, pool.a[idx], inout out, inout wl)
+        walk_spirv_node(pool, sr, pool.b[idx], inout out, inout wl)
+        walk_spirv_node(pool, sr, pool.c[idx], inout out, inout wl)
+        return
+    }
+    if nk == ast.NODE_BLOCK {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            walk_spirv_node(pool, sr, native_common.list_item(pool, s, i), inout out, inout wl)
+        }
+        return
+    }
+    if nk == ast.NODE_MATCH_EXPR {
+        walk_spirv_node(pool, sr, pool.c[idx], inout out, inout wl)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arm = native_common.list_item(pool, s, i)
+            walk_spirv_node(pool, sr, pool.b[usize.from(arm)], inout out, inout wl)
+            walk_spirv_node(pool, sr, pool.c[usize.from(arm)], inout out, inout wl)
+        }
+        return
+    }
+    if nk == ast.NODE_STRUCT_LIT_EXPR {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let finit = native_common.list_item(pool, s, i)
+            walk_spirv_node(pool, sr, pool.a[usize.from(finit)], inout out, inout wl)
+        }
+        return
+    }
+    if (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            walk_spirv_node(pool, sr, native_common.list_item(pool, s, i), inout out, inout wl)
+        }
+        return
+    }
+    if nk == ast.NODE_GENERIC_APPLY_EXPR {
+        walk_spirv_node(pool, sr, pool.c[idx], inout out, inout wl)
+        return
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        if tk != sema.TGT_FN {
+            walk_spirv_node(pool, sr, pool.c[idx], inout out, inout wl)
+        }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arg = native_common.list_item(pool, s, i)
+            walk_spirv_node(pool, sr, pool.a[usize.from(arg)], inout out, inout wl)
+        }
+    }
+}
+
 // Computes reachable functions, lambdas, constants, address-taken flags, and direct call counts.
 pub fn compute_dce_reachability(
     in pool: ast.AstPool,
@@ -317,6 +440,8 @@ pub fn compute_dce_reachability(
 
     var out = DceReachability.{
         fns: Vec.[u8].with_capacity(fn_count),
+        spirv_fns: Vec.[u8].with_capacity(fn_count),
+        has_spirv_kernels: false,
         extern_fns: Vec.[u8].with_capacity(fn_count),
         lambdas: Vec.[u8].with_capacity(lam_count),
         consts: Vec.[u8].with_capacity(const_count),
@@ -324,6 +449,7 @@ pub fn compute_dce_reachability(
         direct_call_counts: Vec.[u32].with_capacity(fn_count),
     }
     Vec.resize(inout out.fns, fn_count, 0u8)
+    Vec.resize(inout out.spirv_fns, fn_count, 0u8)
     Vec.resize(inout out.extern_fns, fn_count, 0u8)
     Vec.resize(inout out.lambdas, lam_count, 0u8)
     Vec.resize(inout out.consts, const_count, 0u8)
@@ -333,6 +459,7 @@ pub fn compute_dce_reachability(
     var wl = DceWorklists.{
         fns: Vec.[usize].with_capacity(64usize),
         lambdas: Vec.[usize].with_capacity(16usize),
+        spirv_fns: Vec.[usize].new(),
     }
 
     if (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (usize.from(sr.entry_main_fn_idx) < fn_count) {
@@ -383,7 +510,33 @@ pub fn compute_dce_reachability(
         break
     }
 
+    // Walk reachable SPIR-V shader kernels and their helper callees separately from CPU functions.
+    var spirv_cursor: usize = 0usize
+    loop {
+        if spirv_cursor >= Vec.len(wl.spirv_fns) {
+            break
+        }
+        let fi = wl.spirv_fns[spirv_cursor]
+        spirv_cursor = spirv_cursor + 1usize
+        let body = pool.extra[usize.from(sr.fns[fi].decl_node)]
+        walk_spirv_node(pool, sr, body, inout out, inout wl)
+    }
+
     out
+}
+
+// Combines CPU and SPIR-V reachable function masks for filtered RVSDG lowering.
+pub fn build_rvsdg_live_mask(in dce: DceReachability) -> Vec[u8] needs Alloc {
+    let n = Vec.len(dce.fns)
+    var mask = Vec.[u8].with_capacity(n)
+    Vec.resize(inout mask, n, 0u8)
+    let sn = Vec.len(dce.spirv_fns)
+    for fi in 0usize..n {
+        if (dce.fns[fi] != 0u8) or ((fi < sn) and (dce.spirv_fns[fi] != 0u8)) {
+            mask[fi] = 1u8
+        }
+    }
+    mask
 }
 
 // Builds a reverse map from code buffer label id to function index (or sema.INVALID_INDEX).
@@ -424,4 +577,54 @@ pub fn scan_new_fn_fixups(
             }
         }
     }
+}
+
+test "emit_native_dce tracks spirv kernel helpers separately from cpu reachability" {
+    let src = "module dce_t\n@flat @layout(std430)\nstruct Push { a: f32 }\nfn gpu_helper(x: f32, a: f32) -> f32 { x + a }\n@compute(wg = (4, 1, 1), fp = .exact)\nfn gpu_kern(gid: u32, p: Push, src: view [f32], dst: view mut [f32]) {\n    dst[gid] = gpu_helper(src[gid], p.a)\n}\nfn live_cpu() -> i32 { 7 }\nfn dead_fn() -> i32 { 99 }\nfn main() -> i32 {\n    let bytes = Shader.spirv(gpu_kern)\n    if Slice.len(bytes) > 0usize { live_cpu() } else { 0 }\n}\n"
+    var sm = source.new()
+    var strings = intern.new()
+    var pool = ast.new()
+    var diags = diag.new()
+    let prog = modules.program_from_single_source("dce_t.stria", src, true, inout sm, inout strings, inout pool, inout diags)
+    assert(!diag.has_errors(diags))
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+
+    let dce = compute_dce_reachability(pool, sr, DCE_MODE_EXECUTABLE)
+    let live_mask = build_rvsdg_live_mask(dce)
+    assert(dce.has_spirv_kernels)
+
+    var saw_main = false
+    var saw_live = false
+    var saw_dead = false
+    var saw_kern = false
+    var saw_helper = false
+    for fi in 0usize..Vec.len(sr.fns) {
+        let nm = intern.get(strings, sr.fns[fi].name)
+        if nm == "main" {
+            saw_main = true
+            assert(dce.fns[fi] == 1u8)
+            assert(live_mask[fi] == 1u8)
+        } else if nm == "live_cpu" {
+            saw_live = true
+            assert(dce.fns[fi] == 1u8)
+            assert(live_mask[fi] == 1u8)
+        } else if nm == "dead_fn" {
+            saw_dead = true
+            assert(dce.fns[fi] == 0u8)
+            assert(dce.spirv_fns[fi] == 0u8)
+            assert(live_mask[fi] == 0u8)
+        } else if nm == "gpu_kern" {
+            saw_kern = true
+            assert(dce.fns[fi] == 0u8)
+            assert(dce.spirv_fns[fi] == 1u8)
+            assert(live_mask[fi] == 1u8)
+        } else if nm == "gpu_helper" {
+            saw_helper = true
+            assert(dce.fns[fi] == 0u8)
+            assert(dce.spirv_fns[fi] == 1u8)
+            assert(live_mask[fi] == 1u8)
+        }
+    }
+    assert(saw_main and saw_live and saw_dead and saw_kern and saw_helper)
 }

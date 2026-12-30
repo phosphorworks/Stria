@@ -24750,28 +24750,18 @@ fn emit_cfn_cb_thunk(
     x86_64.ret(inout em.cb)
 }
 
-fn emit_program_native_elf64_for_os(
+fn emit_program_native_elf64_for_os_with_dce(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     in sr: sema.SemaResult,
     in rm: rvsdg.RvsdgModule,
+    in dce: emit_native_dce.DceReachability,
     in sm: source.SourceMap,
     target_os: u8,
     in link_opts: NativeLinkOptions,
     inout diags: diag.DiagBag,
 ) -> Vec[u8] needs Alloc {
-    if (sr.entry_main_fn_idx == sema.INVALID_INDEX) or (usize.from(sr.entry_main_fn_idx) >= Vec.len(sr.fns)) {
-        diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "native executable requires a main function")
-        return Vec.[u8].new()
-    }
     let main_fi = usize.from(sr.entry_main_fn_idx)
-    if (!sr.fns[main_fi].has_body) or sr.fns[main_fi].is_extern_c or sr.fns[main_fi].is_overlay_wrapper or sr.fns[main_fi].is_kernel {
-        diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "native executable requires a main function body")
-        return Vec.[u8].new()
-    }
-
-    // Reachability-based DCE and combined small-helper inline analysis (single AST walk).
-    let dce = emit_native_dce.compute_dce_reachability(pool, sr, emit_native_dce.DCE_MODE_EXECUTABLE)
     let inline_info = emit_native_inline.compute_combined_inline_analysis(pool, sr, strings, dce)
     var em = emit_native_model.new_native_emitter_for_os(sr, inline_info, target_os)
     em.emit_debug_info = link_opts.emit_debug_info
@@ -25173,6 +25163,82 @@ fn emit_program_native_elf64_for_os(
             Vec.[u8].new()
         }
     }
+}
+
+fn validate_native_main_fn(in sr: sema.SemaResult, inout diags: diag.DiagBag) -> bool needs Alloc {
+    if (sr.entry_main_fn_idx == sema.INVALID_INDEX) or (usize.from(sr.entry_main_fn_idx) >= Vec.len(sr.fns)) {
+        diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "native executable requires a main function")
+        return false
+    }
+    let main_fi = usize.from(sr.entry_main_fn_idx)
+    if (!sr.fns[main_fi].has_body) or sr.fns[main_fi].is_extern_c or sr.fns[main_fi].is_overlay_wrapper or sr.fns[main_fi].is_kernel {
+        diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "native executable requires a main function body")
+        return false
+    }
+    true
+}
+
+fn emit_program_native_elf64_for_os(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
+    target_os: u8,
+    in link_opts: NativeLinkOptions,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc {
+    if !validate_native_main_fn(sr, inout diags) {
+        return Vec.[u8].new()
+    }
+    let dce = emit_native_dce.compute_dce_reachability(pool, sr, emit_native_dce.DCE_MODE_EXECUTABLE)
+    emit_program_native_elf64_for_os_with_dce(pool, strings, sr, rm, dce, sm, target_os, link_opts, inout diags)
+}
+
+fn emit_program_native_elf64_for_os_filtered(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in sm: source.SourceMap,
+    target_os: u8,
+    in link_opts: NativeLinkOptions,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc {
+    if !validate_native_main_fn(sr, inout diags) {
+        return Vec.[u8].new()
+    }
+    let dce = emit_native_dce.compute_dce_reachability(pool, sr, emit_native_dce.DCE_MODE_EXECUTABLE)
+    if dce.has_spirv_kernels {
+        let live_mask = emit_native_dce.build_rvsdg_live_mask(dce)
+        let rm = rvsdg.build_and_optimize_filtered(pool, strings, sr, Vec.as_slice(live_mask))
+        return emit_program_native_elf64_for_os_with_dce(pool, strings, sr, rm, dce, sm, target_os, link_opts, inout diags)
+    }
+    let rm = rvsdg.build_and_optimize_filtered(pool, strings, sr, Vec.as_slice(dce.fns))
+    emit_program_native_elf64_for_os_with_dce(pool, strings, sr, rm, dce, sm, target_os, link_opts, inout diags)
+}
+
+// Emits a Linux x86-64 ELF64 executable using DCE-filtered RVSDG lowering.
+pub fn emit_program_native_elf64_with_options_sm_filtered(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in sm: source.SourceMap,
+    in link_opts: NativeLinkOptions,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc {
+    emit_program_native_elf64_for_os_filtered(pool, strings, sr, sm, emit_native_model.TARGET_OS_LINUX, link_opts, inout diags)
+}
+
+// Emits a FreeBSD x86-64 ELF64 executable using DCE-filtered RVSDG lowering.
+pub fn emit_program_native_freebsd_elf64_with_options_sm_filtered(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in sm: source.SourceMap,
+    in link_opts: NativeLinkOptions,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc {
+    emit_program_native_elf64_for_os_filtered(pool, strings, sr, sm, emit_native_model.TARGET_OS_FREEBSD, link_opts, inout diags)
 }
 
 // Emits a Linux x86-64 ELF64 executable with custom link options and SourceMap for DWARF v5 debug info.

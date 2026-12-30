@@ -20,21 +20,66 @@ struct NumBuf24 {
     bytes: [u8; 24],
 }
 
+const DEC_DIGITS_200: Str = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+const INDENT_64: Str = "                                                                "
+
 pub fn append_u64_dec(inout out: String, v: u64) needs Alloc {
-    if v == 0u64 {
-        String.push_str(inout out, "0")
+    if v < 10u64 {
+        let off = (usize.trunc(v) * 2usize) + 1usize
+        String.push_str(inout out, Slice.sub(DEC_DIGITS_200, off, off + 1usize))
+        return
+    }
+    if v < 100u64 {
+        let off = usize.trunc(v) * 2usize
+        String.push_str(inout out, Slice.sub(DEC_DIGITS_200, off, off + 2usize))
         return
     }
     var buf = NumBuf24.{ ..zeroed }
     var pos: usize = 24usize
     var cur = v
     loop {
-        if cur == 0u64 { break }
+        if cur <= 4294967295u64 { break }
+        let q = cur / 100u64
+        let rem = usize.trunc(cur - (q * 100u64)) * 2usize
+        pos = pos - 2usize
+        buf.bytes[pos] = DEC_DIGITS_200[rem]
+        buf.bytes[pos + 1usize] = DEC_DIGITS_200[rem + 1usize]
+        cur = q
+    }
+    var cur32 = u32.trunc(cur)
+    loop {
+        if cur32 < 100u32 { break }
+        let q = cur32 / 100u32
+        let rem = usize.from(cur32 - (q * 100u32)) * 2usize
+        pos = pos - 2usize
+        buf.bytes[pos] = DEC_DIGITS_200[rem]
+        buf.bytes[pos + 1usize] = DEC_DIGITS_200[rem + 1usize]
+        cur32 = q
+    }
+    if cur32 >= 10u32 {
+        let rem = usize.from(cur32) * 2usize
+        pos = pos - 2usize
+        buf.bytes[pos] = DEC_DIGITS_200[rem]
+        buf.bytes[pos + 1usize] = DEC_DIGITS_200[rem + 1usize]
+    } else {
         pos = pos - 1usize
-        buf.bytes[pos] = 48u8 + u8.trunc(cur % 10u64)
-        cur = cur / 10u64
+        buf.bytes[pos] = 48u8 + u8.trunc(cur32)
     }
     String.push_str(inout out, Slice.sub(Slice.as_view(buf.bytes), pos, 24usize))
+}
+
+pub fn append_i64_dec(inout out: String, v: i64) needs Alloc {
+    if v >= 0i64 {
+        append_u64_dec(inout out, bitcast.[u64](v))
+        return
+    }
+    String.push_str(inout out, "-")
+    if v == -9223372036854775808i64 {
+        String.push_str(inout out, "9223372036854775808")
+        return
+    }
+    append_u64_dec(inout out, bitcast.[u64](0i64 - v))
 }
 
 pub fn append_u32_hex8(inout out: String, v: u32) needs Alloc {
@@ -310,12 +355,19 @@ fn decode_byte_lit(raw: Str) -> Option[u8] {
 }
 
 // Escape bytes as an ISO C11 string literal with trigraph protection and 3-digit octal escapes.
-pub fn c_string_literal(s: Str) -> String needs Alloc {
+pub fn write_c_string_literal(inout out: String, s: Str) needs Alloc {
     let n = Slice.len(s)
-    var out = String.with_capacity(n + 8usize)
     String.push_str(inout out, "\"")
+    var run_start: usize = 0usize
     for i in 0usize..n {
         let ch = s[i]
+        let is_plain = (ch >= 32u8) and (ch < 127u8) and (ch != 92u8) and (ch != 34u8) and (ch != 63u8)
+        if is_plain {
+            continue
+        }
+        if i > run_start {
+            String.push_str(inout out, Slice.sub(s, run_start, i))
+        }
         if ch == 92u8 {
             String.push_str(inout out, "\\\\")
         } else if ch == 34u8 {
@@ -328,9 +380,6 @@ pub fn c_string_literal(s: Str) -> String needs Alloc {
             String.push_str(inout out, "\\r")
         } else if ch == 9u8 {
             String.push_str(inout out, "\\t")
-        } else if (ch >= 32u8) and (ch < 127u8) {
-            let b = [ch]
-            String.push_str(inout out, Slice.as_view(b))
         } else {
             let d2 = 48u8 + ((ch >> 6u8) & 7u8)
             let d1 = 48u8 + ((ch >> 3u8) & 7u8)
@@ -338,8 +387,17 @@ pub fn c_string_literal(s: Str) -> String needs Alloc {
             let esc = [92u8, d2, d1, d0]
             String.push_str(inout out, Slice.as_view(esc))
         }
+        run_start = i + 1usize
+    }
+    if n > run_start {
+        String.push_str(inout out, Slice.sub(s, run_start, n))
     }
     String.push_str(inout out, "\"")
+}
+
+pub fn c_string_literal(s: Str) -> String needs Alloc {
+    var out = String.with_capacity(Slice.len(s) + 8usize)
+    write_c_string_literal(inout out, s)
     out
 }
 
@@ -496,8 +554,23 @@ fn str_contains_byte(s: Str, target: u8) -> bool {
 }
 
 pub fn push_indent(inout out: String, level: u32) needs Alloc {
-    for _ in 0u32..level {
-        String.push_str(inout out, "    ")
+    if level == 0u32 {
+        return
+    }
+    if level <= 16u32 {
+        String.push_str(inout out, Slice.sub(INDENT_64, 0usize, usize.from(level) * 4usize))
+        return
+    }
+    var rem = level
+    loop {
+        if rem <= 16u32 {
+            if rem > 0u32 {
+                String.push_str(inout out, Slice.sub(INDENT_64, 0usize, usize.from(rem) * 4usize))
+            }
+            break
+        }
+        String.push_str(inout out, INDENT_64)
+        rem = rem - 16u32
     }
 }
 
@@ -596,6 +669,9 @@ pub struct Emitter {
     par_for_defs: String,
     indfor_next_id: u32,
     lam_captures: Vec[captures.LambdaCaptureData],
+    captured_local_bits: Vec[u8],
+    hoist_stamp_table: Vec[u32],
+    hoist_gen: u32,
     cur_escape: escape.EscapeResult,
     bce: native_bce.BceState,
     hoisted_containers: Vec[HoistedContainer],
@@ -613,9 +689,10 @@ pub struct Emitter {
     export_prefix: String,
 }
 
-pub fn new_emitter() -> Emitter needs Alloc {
+pub fn new_emitter_with_capacity(out_cap: usize) -> Emitter needs Alloc {
+    let init_cap = if out_cap < 65536usize { 65536usize } else { out_cap }
     Emitter.{
-        out: String.with_capacity(65536usize),
+        out: String.with_capacity(init_cap),
         fn_env_decls: String.with_capacity(512usize),
         tmp_counter: 0u32,
         label_counter: 0u32,
@@ -630,6 +707,9 @@ pub fn new_emitter() -> Emitter needs Alloc {
         par_for_defs: String.new(),
         indfor_next_id: 0u32,
         lam_captures: Vec.[captures.LambdaCaptureData].new(),
+        captured_local_bits: Vec.[u8].new(),
+        hoist_stamp_table: Vec.[u32].new(),
+        hoist_gen: 0u32,
         cur_escape: escape.empty_result(),
         bce: native_bce.new_portable_bce_state(),
         hoisted_containers: Vec.[HoistedContainer].new(),
@@ -648,20 +728,47 @@ pub fn new_emitter() -> Emitter needs Alloc {
     }
 }
 
-pub fn fresh_tmp(inout em: Emitter) -> String needs Alloc {
+pub fn new_emitter() -> Emitter needs Alloc {
+    new_emitter_with_capacity(65536usize)
+}
+
+pub fn into_output(move em: Emitter) -> String {
+    let Emitter { out, .. } = move em
+    move out
+}
+
+pub fn next_tmp_id(inout em: Emitter) -> u32 {
     em.tmp_counter = em.tmp_counter + 1u32
+    em.tmp_counter
+}
+
+pub fn write_tmp(inout dst: String, id: u32) needs Alloc {
+    String.push_str(inout dst, "_t")
+    append_u64_dec(inout dst, u64.from(id))
+}
+
+pub fn fresh_tmp(inout em: Emitter) -> String needs Alloc {
+    let id = next_tmp_id(inout em)
     var s = String.with_capacity(12usize)
-    String.push_str(inout s, "_t")
-    append_u64_dec(inout s, u64.from(em.tmp_counter))
+    write_tmp(inout s, id)
     s
 }
 
-pub fn fresh_label(inout em: Emitter, prefix: Str) -> String needs Alloc {
+pub fn next_label_id(inout em: Emitter) -> u32 {
     em.label_counter = em.label_counter + 1u32
-    var s = String.with_capacity(16usize)
-    String.push_str(inout s, prefix)
-    String.push_str(inout s, "_")
-    append_u64_dec(inout s, u64.from(em.label_counter))
+    em.label_counter
+}
+
+pub fn write_label(inout dst: String, prefix: Str, id: u32) needs Alloc {
+    String.push_str(inout dst, prefix)
+    String.push_str(inout dst, "_")
+    append_u64_dec(inout dst, u64.from(id))
+}
+
+pub fn fresh_label(inout em: Emitter, prefix: Str) -> String needs Alloc {
+    let id = next_label_id(inout em)
+    var s = String.with_capacity(Slice.len(prefix) + 12usize)
+    write_label(inout s, prefix, id)
     s
 }
 
@@ -742,14 +849,32 @@ pub fn cap_has_handler(in sr: sema.SemaResult, cid: u32) -> bool {
     captures.cap_has_handler(sr, cid)
 }
 
+pub fn write_cap_c_type(inout dst: String, cid: u32) needs Alloc {
+    if cid == sema.CAP_SCRATCH {
+        String.push_str(inout dst, "stria_bump_arena")
+        return
+    }
+    String.push_str(inout dst, "stria_cap_")
+    append_u64_dec(inout dst, u64.from(cid))
+}
+
 pub fn cap_c_type(cid: u32) -> String needs Alloc {
     if cid == sema.CAP_SCRATCH {
         return String.from_str("stria_bump_arena")
     }
     var s = String.with_capacity(16usize)
-    String.push_str(inout s, "stria_cap_")
-    append_u64_dec(inout s, u64.from(cid))
+    write_cap_c_type(inout s, cid)
     s
+}
+
+pub fn write_cap_ptr_c_type(inout dst: String, cid: u32) needs Alloc {
+    if cid == sema.CAP_SCRATCH {
+        String.push_str(inout dst, "stria_bump_arena*")
+        return
+    }
+    String.push_str(inout dst, "const stria_cap_")
+    append_u64_dec(inout dst, u64.from(cid))
+    String.push_str(inout dst, "*")
 }
 
 pub fn cap_ptr_c_type(cid: u32) -> String needs Alloc {
@@ -757,9 +882,7 @@ pub fn cap_ptr_c_type(cid: u32) -> String needs Alloc {
         return String.from_str("stria_bump_arena*")
     }
     var s = String.with_capacity(24usize)
-    String.push_str(inout s, "const stria_cap_")
-    append_u64_dec(inout s, u64.from(cid))
-    String.push_str(inout s, "*")
+    write_cap_ptr_c_type(inout s, cid)
     s
 }
 
@@ -770,37 +893,58 @@ pub fn norm_ok_type(ok_ty: u32) -> u32 {
     ok_ty
 }
 
+pub fn write_result_c_type(inout dst: String, ok_ty: u32, err_ty: u32) needs Alloc {
+    String.push_str(inout dst, "stria_res_")
+    append_u64_dec(inout dst, u64.from(norm_ok_type(ok_ty)))
+    String.push_str(inout dst, "_")
+    append_u64_dec(inout dst, u64.from(err_ty))
+}
+
 pub fn result_c_type(ok_ty: u32, err_ty: u32) -> String needs Alloc {
     var s = String.with_capacity(24usize)
-    String.push_str(inout s, "stria_res_")
-    append_u64_dec(inout s, u64.from(norm_ok_type(ok_ty)))
-    String.push_str(inout s, "_")
-    append_u64_dec(inout s, u64.from(err_ty))
+    write_result_c_type(inout s, ok_ty, err_ty)
     s
+}
+
+pub fn write_drop_fn_name(inout dst: String, tid: u32) needs Alloc {
+    String.push_str(inout dst, "stria_drop_t")
+    append_u64_dec(inout dst, u64.from(tid))
 }
 
 pub fn drop_fn_name(tid: u32) -> String needs Alloc {
     var s = String.with_capacity(16usize)
-    String.push_str(inout s, "stria_drop_t")
-    append_u64_dec(inout s, u64.from(tid))
+    write_drop_fn_name(inout s, tid)
     s
 }
 
-pub fn local_c_name(in sr: sema.SemaResult, in strings: intern.StringInterner, lid: u32) -> String needs Alloc {
-    var s = String.with_capacity(24usize)
-    String.push_str(inout s, "l_")
-    append_u64_dec(inout s, u64.from(lid))
-    String.push_str(inout s, "_")
+pub fn write_local_c_name(inout dst: String, in sr: sema.SemaResult, in strings: intern.StringInterner, lid: u32) needs Alloc {
+    String.push_str(inout dst, "l_")
+    append_u64_dec(inout dst, u64.from(lid))
+    String.push_str(inout dst, "_")
     let idx = usize.from(lid)
     if (idx > 0usize) and (idx < sema.local_count(sr)) {
         let nm = intern.get(strings, sema.local_at(sr, idx).name)
         if Slice.len(nm) > 0usize {
-            String.push_str(inout s, nm)
-            return s
+            String.push_str(inout dst, nm)
+            return
         }
     }
-    String.push_str(inout s, "anon")
+    String.push_str(inout dst, "anon")
+}
+
+pub fn local_c_name(in sr: sema.SemaResult, in strings: intern.StringInterner, lid: u32) -> String needs Alloc {
+    var s = String.with_capacity(24usize)
+    write_local_c_name(inout s, sr, strings, lid)
     s
+}
+
+pub fn write_param_c_name(inout dst: String, in sr: sema.SemaResult, in strings: intern.StringInterner, lid: u32, pidx: usize) needs Alloc {
+    if lid != 0u32 {
+        write_local_c_name(inout dst, sr, strings, lid)
+        return
+    }
+    String.push_str(inout dst, "_unused_p")
+    append_u64_dec(inout dst, u64.from(pidx))
 }
 
 pub fn param_c_name(in sr: sema.SemaResult, in strings: intern.StringInterner, lid: u32, pidx: usize) -> String needs Alloc {
@@ -808,8 +952,7 @@ pub fn param_c_name(in sr: sema.SemaResult, in strings: intern.StringInterner, l
         return local_c_name(sr, strings, lid)
     }
     var s = String.with_capacity(16usize)
-    String.push_str(inout s, "_unused_p")
-    append_u64_dec(inout s, u64.from(pidx))
+    write_param_c_name(inout s, sr, strings, lid, pidx)
     s
 }
 
@@ -821,286 +964,257 @@ pub fn pass_param_const_ptr(in tp: types.TypePool, ty: u32, mode: u8) -> bool {
     (mode == types.PARAM_IN_BORROW) and (!types.is_interior_mut(tp, ty)) and pass_param_by_ptr(tp, ty, mode)
 }
 
+pub fn write_fn_c_name(inout dst: String, in sr: sema.SemaResult, in strings: intern.StringInterner, fn_idx: u32) needs Alloc {
+    let fi = usize.from(fn_idx)
+    if sr.fns[fi].is_extern_c {
+        String.push_str(inout dst, String.as_str(sr.fns[fi].extern_symbol))
+        return
+    }
+    String.push_str(inout dst, "stria_m")
+    append_u64_dec(inout dst, u64.from(sr.fns[fi].module_id))
+    if sr.fns[fi].is_generic_inst {
+        String.push_str(inout dst, "_gfn_")
+        append_u64_dec(inout dst, u64.from(fn_idx))
+        String.push_str(inout dst, "_")
+    } else if sr.fns[fi].is_impl_method {
+        String.push_str(inout dst, "_ifn_")
+        append_u64_dec(inout dst, u64.from(fn_idx))
+        String.push_str(inout dst, "_")
+    } else {
+        String.push_str(inout dst, "_fn_")
+    }
+    String.push_str(inout dst, intern.get(strings, sr.fns[fi].name))
+}
+
 pub fn fn_c_name(in sr: sema.SemaResult, in strings: intern.StringInterner, fn_idx: u32) -> String needs Alloc {
     let fi = usize.from(fn_idx)
     if sr.fns[fi].is_extern_c {
         return String.from_str(String.as_str(sr.fns[fi].extern_symbol))
     }
     var s = String.with_capacity(32usize)
-    String.push_str(inout s, "stria_m")
-    append_u64_dec(inout s, u64.from(sr.fns[fi].module_id))
-    if sr.fns[fi].is_generic_inst {
-        String.push_str(inout s, "_gfn_")
-        append_u64_dec(inout s, u64.from(fn_idx))
-        String.push_str(inout s, "_")
-    } else if sr.fns[fi].is_impl_method {
-        String.push_str(inout s, "_ifn_")
-        append_u64_dec(inout s, u64.from(fn_idx))
-        String.push_str(inout s, "_")
-    } else {
-        String.push_str(inout s, "_fn_")
-    }
-    String.push_str(inout s, intern.get(strings, sr.fns[fi].name))
+    write_fn_c_name(inout s, sr, strings, fn_idx)
     s
+}
+
+pub fn write_const_c_name(inout dst: String, in sr: sema.SemaResult, in strings: intern.StringInterner, cid: u32) needs Alloc {
+    let ci = usize.from(cid)
+    String.push_str(inout dst, "stria_m")
+    append_u64_dec(inout dst, u64.from(sr.consts[ci].module_id))
+    String.push_str(inout dst, "_const_")
+    String.push_str(inout dst, intern.get(strings, sr.consts[ci].name))
 }
 
 pub fn const_c_name(in sr: sema.SemaResult, in strings: intern.StringInterner, cid: u32) -> String needs Alloc {
-    let ci = usize.from(cid)
     var s = String.with_capacity(32usize)
-    String.push_str(inout s, "stria_m")
-    append_u64_dec(inout s, u64.from(sr.consts[ci].module_id))
-    String.push_str(inout s, "_const_")
-    String.push_str(inout s, intern.get(strings, sr.consts[ci].name))
+    write_const_c_name(inout s, sr, strings, cid)
     s
 }
 
-pub fn c_type(in tp: types.TypePool, in strings: intern.StringInterner, tid: u32) -> String needs Alloc {
+fn simple_c_type_str(k: u8) -> Str {
+    if (k == types.TK_ERROR) or (k == types.TK_UNIT) or (k == types.TK_NEVER) { return "stria_unit" }
+    if k == types.TK_BOOL { return "bool" }
+    if k == types.TK_I8 { return "int8_t" }
+    if k == types.TK_I16 { return "int16_t" }
+    if k == types.TK_I32 { return "int32_t" }
+    if k == types.TK_I64 { return "int64_t" }
+    if k == types.TK_I128 { return "stria_i128" }
+    if k == types.TK_ISIZE { return "ptrdiff_t" }
+    if k == types.TK_U8 { return "uint8_t" }
+    if k == types.TK_U16 { return "uint16_t" }
+    if k == types.TK_U32 { return "uint32_t" }
+    if k == types.TK_U64 { return "uint64_t" }
+    if k == types.TK_U128 { return "stria_u128" }
+    if k == types.TK_USIZE { return "size_t" }
+    if k == types.TK_F32 { return "float" }
+    if k == types.TK_F64 { return "double" }
+    if k == types.TK_STR { return "stria_str" }
+    if k == types.TK_U16_LE { return "stria_u16_le" }
+    if k == types.TK_U32_LE { return "stria_u32_le" }
+    if k == types.TK_U64_LE { return "stria_u64_le" }
+    if k == types.TK_U16_BE { return "stria_u16_be" }
+    if k == types.TK_U32_BE { return "stria_u32_be" }
+    if k == types.TK_U64_BE { return "stria_u64_be" }
+    if k == types.TK_I16_LE { return "stria_i16_le" }
+    if k == types.TK_I32_LE { return "stria_i32_le" }
+    if k == types.TK_I64_LE { return "stria_i64_le" }
+    if k == types.TK_I16_BE { return "stria_i16_be" }
+    if k == types.TK_I32_BE { return "stria_i32_be" }
+    if k == types.TK_I64_BE { return "stria_i64_be" }
+    if k == types.TK_ERROR_TRACE { return "stria_error_trace" }
+    if k == types.TK_CSTR { return "stria_cstr" }
+    if k == types.TK_STRING { return "stria_string" }
+    if k == types.TK_BUMP_ARENA { return "stria_bump_arena" }
+    if k == types.TK_TEMP_STR { return "stria_temp_str" }
+    if k == types.TK_SCOPE_HANDLE { return "stria_scope" }
+    if k == types.TK_MAT2 { return "stria_mat2" }
+    if k == types.TK_MAT3 { return "stria_mat3" }
+    if k == types.TK_MAT4 { return "stria_mat4" }
+    ""
+}
+
+fn id_prefixed_c_type_prefix(k: u8) -> Str {
+    if k == types.TK_TUPLE { return "stria_tup_" }
+    if k == types.TK_OPTION { return "stria_opt_" }
+    if k == types.TK_ARRAY { return "stria_arr_" }
+    if k == types.TK_VIEW_SLICE { return "stria_slice_" }
+    if k == types.TK_ERROR_UNION { return "stria_eu_" }
+    if k == types.TK_FN_TYPE { return "stria_fn_" }
+    if k == types.TK_SIMD_VEC { return "stria_simd_" }
+    if k == types.TK_ATOMIC { return "stria_atomic_" }
+    if k == types.TK_WEAK_LOCK { return "stria_wlock_" }
+    if k == types.TK_TASK { return "stria_task_" }
+    if k == types.TK_JOIN_HANDLE { return "stria_jhandle_" }
+    if k == types.TK_ARC_BOX { return "stria_arc_" }
+    if k == types.TK_WEAK_BOX { return "stria_weak_" }
+    if k == types.TK_VEC { return "stria_vec_" }
+    if k == types.TK_TEMP_VEC { return "stria_tvec_" }
+    if k == types.TK_CFN { return "stria_cfn_" }
+    ""
+}
+
+pub fn write_c_type(inout dst: String, in tp: types.TypePool, in strings: intern.StringInterner, tid: u32) needs Alloc {
     let k = types.kind_of(tp, tid)
-    if (k == types.TK_ERROR) or (k == types.TK_UNIT) or (k == types.TK_NEVER) { return String.from_str("stria_unit") }
-    if k == types.TK_BOOL { return String.from_str("bool") }
-    if k == types.TK_I8 { return String.from_str("int8_t") }
-    if k == types.TK_I16 { return String.from_str("int16_t") }
-    if k == types.TK_I32 { return String.from_str("int32_t") }
-    if k == types.TK_I64 { return String.from_str("int64_t") }
-    if k == types.TK_I128 { return String.from_str("stria_i128") }
-    if k == types.TK_ISIZE { return String.from_str("ptrdiff_t") }
-    if k == types.TK_U8 { return String.from_str("uint8_t") }
-    if k == types.TK_U16 { return String.from_str("uint16_t") }
-    if k == types.TK_U32 { return String.from_str("uint32_t") }
-    if k == types.TK_U64 { return String.from_str("uint64_t") }
-    if k == types.TK_U128 { return String.from_str("stria_u128") }
-    if k == types.TK_USIZE { return String.from_str("size_t") }
-    if k == types.TK_F32 { return String.from_str("float") }
-    if k == types.TK_F64 { return String.from_str("double") }
-    if k == types.TK_STR { return String.from_str("stria_str") }
-    if k == types.TK_U16_LE { return String.from_str("stria_u16_le") }
-    if k == types.TK_U32_LE { return String.from_str("stria_u32_le") }
-    if k == types.TK_U64_LE { return String.from_str("stria_u64_le") }
-    if k == types.TK_U16_BE { return String.from_str("stria_u16_be") }
-    if k == types.TK_U32_BE { return String.from_str("stria_u32_be") }
-    if k == types.TK_U64_BE { return String.from_str("stria_u64_be") }
-    if k == types.TK_I16_LE { return String.from_str("stria_i16_le") }
-    if k == types.TK_I32_LE { return String.from_str("stria_i32_le") }
-    if k == types.TK_I64_LE { return String.from_str("stria_i64_le") }
-    if k == types.TK_I16_BE { return String.from_str("stria_i16_be") }
-    if k == types.TK_I32_BE { return String.from_str("stria_i32_be") }
-    if k == types.TK_I64_BE { return String.from_str("stria_i64_be") }
-    if k == types.TK_ERROR_TRACE { return String.from_str("stria_error_trace") }
-    if k == types.TK_CSTR { return String.from_str("stria_cstr") }
-    if k == types.TK_STRING { return String.from_str("stria_string") }
-    if k == types.TK_BUMP_ARENA { return String.from_str("stria_bump_arena") }
-    if k == types.TK_TEMP_STR { return String.from_str("stria_temp_str") }
-    if k == types.TK_SCOPE_HANDLE { return String.from_str("stria_scope") }
+    let simple = simple_c_type_str(k)
+    if Slice.len(simple) > 0usize {
+        String.push_str(inout dst, simple)
+        return
+    }
+    let pfx = id_prefixed_c_type_prefix(k)
+    if Slice.len(pfx) > 0usize {
+        String.push_str(inout dst, pfx)
+        append_u64_dec(inout dst, u64.from(tid))
+        return
+    }
     let p = usize.from(types.payload_of(tp, tid))
     if k == types.TK_STRUCT {
         if tp.structs[p].is_extern_c and (!tp.structs[p].is_opaque) and (!String.is_empty(tp.structs[p].extern_c_name)) {
-            return String.from_str(String.as_str(tp.structs[p].extern_c_name))
+            String.push_str(inout dst, String.as_str(tp.structs[p].extern_c_name))
+            return
         }
-        var s = String.with_capacity(32usize)
-        String.push_str(inout s, "stria_m")
-        append_u64_dec(inout s, u64.from(tp.structs[p].module_id))
+        String.push_str(inout dst, "stria_m")
+        append_u64_dec(inout dst, u64.from(tp.structs[p].module_id))
         if tp.structs[p].is_generic_inst {
-            String.push_str(inout s, "_gs_")
+            String.push_str(inout dst, "_gs_")
         } else {
-            String.push_str(inout s, "_s_")
+            String.push_str(inout dst, "_s_")
         }
-        append_u64_dec(inout s, u64.from(tid))
-        String.push_str(inout s, "_")
-        String.push_str(inout s, intern.get(strings, tp.structs[p].name))
-        return s
+        append_u64_dec(inout dst, u64.from(tid))
+        String.push_str(inout dst, "_")
+        String.push_str(inout dst, intern.get(strings, tp.structs[p].name))
+        return
     }
     if k == types.TK_TABLE {
-        var s = String.with_capacity(32usize)
-        String.push_str(inout s, "stria_m")
-        append_u64_dec(inout s, u64.from(tp.tables[p].module_id))
-        String.push_str(inout s, "_tbl_")
-        String.push_str(inout s, intern.get(strings, tp.tables[p].name))
-        return s
+        String.push_str(inout dst, "stria_m")
+        append_u64_dec(inout dst, u64.from(tp.tables[p].module_id))
+        String.push_str(inout dst, "_tbl_")
+        String.push_str(inout dst, intern.get(strings, tp.tables[p].name))
+        return
     }
     if k == types.TK_TABLE_ROW {
-        var s = c_type(tp, strings, tp.table_row_targets[p])
-        String.push_str(inout s, "_row")
-        return s
+        write_c_type(inout dst, tp, strings, tp.table_row_targets[p])
+        String.push_str(inout dst, "_row")
+        return
     }
     if k == types.TK_ENUM {
         if tp.enums[p].is_open_extern_c {
             if !String.is_empty(tp.enums[p].extern_c_name) {
-                return String.from_str(String.as_str(tp.enums[p].extern_c_name))
+                String.push_str(inout dst, String.as_str(tp.enums[p].extern_c_name))
+            } else {
+                String.push_str(inout dst, "int32_t")
             }
-            return String.from_str("int32_t")
+            return
         }
-        var s = String.with_capacity(32usize)
-        String.push_str(inout s, "stria_m")
-        append_u64_dec(inout s, u64.from(tp.enums[p].module_id))
+        String.push_str(inout dst, "stria_m")
+        append_u64_dec(inout dst, u64.from(tp.enums[p].module_id))
         if tp.enums[p].is_generic_inst {
-            String.push_str(inout s, "_ge_")
-            append_u64_dec(inout s, u64.from(tid))
-            String.push_str(inout s, "_")
+            String.push_str(inout dst, "_ge_")
+            append_u64_dec(inout dst, u64.from(tid))
+            String.push_str(inout dst, "_")
         } else {
-            String.push_str(inout s, "_e_")
+            String.push_str(inout dst, "_e_")
         }
-        String.push_str(inout s, intern.get(strings, tp.enums[p].name))
-        return s
+        String.push_str(inout dst, intern.get(strings, tp.enums[p].name))
+        return
     }
     if k == types.TK_DISTINCT {
-        var s = String.with_capacity(32usize)
-        String.push_str(inout s, "stria_m")
-        append_u64_dec(inout s, u64.from(tp.distincts[p].module_id))
-        String.push_str(inout s, "_d_")
-        append_u64_dec(inout s, u64.from(tid))
-        String.push_str(inout s, "_")
-        String.push_str(inout s, intern.get(strings, tp.distincts[p].name))
-        return s
-    }
-    if k == types.TK_TUPLE {
-        var s = String.with_capacity(16usize)
-        String.push_str(inout s, "stria_tup_")
-        append_u64_dec(inout s, u64.from(tid))
-        return s
-    }
-    if k == types.TK_OPTION {
-        var s = String.with_capacity(16usize)
-        String.push_str(inout s, "stria_opt_")
-        append_u64_dec(inout s, u64.from(tid))
-        return s
-    }
-    if k == types.TK_ARRAY {
-        var s = String.with_capacity(16usize)
-        String.push_str(inout s, "stria_arr_")
-        append_u64_dec(inout s, u64.from(tid))
-        return s
-    }
-    if k == types.TK_VIEW_SLICE {
-        var s = String.with_capacity(16usize)
-        String.push_str(inout s, "stria_slice_")
-        append_u64_dec(inout s, u64.from(tid))
-        return s
-    }
-    if k == types.TK_ERROR_UNION {
-        var s = String.with_capacity(16usize)
-        String.push_str(inout s, "stria_eu_")
-        append_u64_dec(inout s, u64.from(tid))
-        return s
+        String.push_str(inout dst, "stria_m")
+        append_u64_dec(inout dst, u64.from(tp.distincts[p].module_id))
+        String.push_str(inout dst, "_d_")
+        append_u64_dec(inout dst, u64.from(tid))
+        String.push_str(inout dst, "_")
+        String.push_str(inout dst, intern.get(strings, tp.distincts[p].name))
+        return
     }
     if k == types.TK_CAP_HANDLER {
-        return cap_c_type(tp.cap_handlers[p].cap_id)
-    }
-    if k == types.TK_FN_TYPE {
-        var s = String.with_capacity(16usize)
-        String.push_str(inout s, "stria_fn_")
-        append_u64_dec(inout s, u64.from(tid))
-        return s
+        write_cap_c_type(inout dst, tp.cap_handlers[p].cap_id)
+        return
     }
     if k == types.TK_BIT_UINT {
         let bits = tp.bit_uints[p]
-        if bits <= 8u8 { return String.from_str("uint8_t") }
-        if bits <= 16u8 { return String.from_str("uint16_t") }
-        if bits <= 32u8 { return String.from_str("uint32_t") }
-        return String.from_str("uint64_t")
-    }
-    if k == types.TK_SIMD_VEC {
-        var s = String.with_capacity(16usize)
-        String.push_str(inout s, "stria_simd_")
-        append_u64_dec(inout s, u64.from(tid))
-        return s
-    }
-    if k == types.TK_MAT2 { return String.from_str("stria_mat2") }
-    if k == types.TK_MAT3 { return String.from_str("stria_mat3") }
-    if k == types.TK_MAT4 { return String.from_str("stria_mat4") }
-    if k == types.TK_ATOMIC {
-        var s = String.with_capacity(16usize)
-        String.push_str(inout s, "stria_atomic_")
-        append_u64_dec(inout s, u64.from(tid))
-        return s
-    }
-    if k == types.TK_WEAK_LOCK {
-        var s = String.with_capacity(16usize)
-        String.push_str(inout s, "stria_wlock_")
-        append_u64_dec(inout s, u64.from(tid))
-        return s
-    }
-    if k == types.TK_TASK {
-        var s = String.with_capacity(16usize)
-        String.push_str(inout s, "stria_task_")
-        append_u64_dec(inout s, u64.from(tid))
-        return s
-    }
-    if k == types.TK_JOIN_HANDLE {
-        var s = String.with_capacity(18usize)
-        String.push_str(inout s, "stria_jhandle_")
-        append_u64_dec(inout s, u64.from(tid))
-        return s
-    }
-    if k == types.TK_ARC_BOX {
-        var s = String.with_capacity(16usize)
-        String.push_str(inout s, "stria_arc_")
-        append_u64_dec(inout s, u64.from(tid))
-        return s
-    }
-    if k == types.TK_WEAK_BOX {
-        var s = String.with_capacity(16usize)
-        String.push_str(inout s, "stria_weak_")
-        append_u64_dec(inout s, u64.from(tid))
-        return s
-    }
-    if k == types.TK_VEC {
-        var s = String.with_capacity(16usize)
-        String.push_str(inout s, "stria_vec_")
-        append_u64_dec(inout s, u64.from(tid))
-        return s
-    }
-    if k == types.TK_TEMP_VEC {
-        var s = String.with_capacity(16usize)
-        String.push_str(inout s, "stria_tvec_")
-        append_u64_dec(inout s, u64.from(tid))
-        return s
+        if bits <= 8u8 {
+            String.push_str(inout dst, "uint8_t")
+            return
+        }
+        if bits <= 16u8 {
+            String.push_str(inout dst, "uint16_t")
+            return
+        }
+        if bits <= 32u8 {
+            String.push_str(inout dst, "uint32_t")
+            return
+        }
+        String.push_str(inout dst, "uint64_t")
+        return
     }
     if k == types.TK_ID {
-        var s = String.with_capacity(16usize)
-        String.push_str(inout s, "stria_id_")
-        append_u64_dec(inout s, u64.from(tp.ids[p]))
-        return s
+        String.push_str(inout dst, "stria_id_")
+        append_u64_dec(inout dst, u64.from(tp.ids[p]))
+        return
     }
     if k == types.TK_CPTR {
         let cp = tp.c_ptrs[p]
         if cp.pointee == types.TY_UNIT {
-            return String.from_str(if cp.is_mut { "void*" } else { "void const*" })
+            String.push_str(inout dst, if cp.is_mut { "void*" } else { "void const*" })
+            return
         }
-        var inner = String.new()
         if types.kind_of(tp, cp.pointee) == types.TK_STRUCT {
             let sp = usize.from(types.payload_of(tp, cp.pointee))
             if tp.structs[sp].is_extern_c and (!String.is_empty(tp.structs[sp].extern_c_name)) {
-                inner = String.from_str(String.as_str(tp.structs[sp].extern_c_name))
+                String.push_str(inout dst, String.as_str(tp.structs[sp].extern_c_name))
             } else {
-                inner = c_type(tp, strings, cp.pointee)
+                write_c_type(inout dst, tp, strings, cp.pointee)
             }
         } else {
-            inner = c_type(tp, strings, cp.pointee)
+            write_c_type(inout dst, tp, strings, cp.pointee)
         }
-        if cp.is_mut {
-            String.push_str(inout inner, "*")
-        } else {
-            String.push_str(inout inner, " const*")
-        }
-        return inner
+        String.push_str(inout dst, if cp.is_mut { "*" } else { " const*" })
+        return
     }
-    if k == types.TK_CFN {
-        var s = String.with_capacity(16usize)
-        String.push_str(inout s, "stria_cfn_")
-        append_u64_dec(inout s, u64.from(tid))
-        return s
+    String.push_str(inout dst, "stria_unit")
+}
+
+pub fn c_type(in tp: types.TypePool, in strings: intern.StringInterner, tid: u32) -> String needs Alloc {
+    var s = String.with_capacity(24usize)
+    write_c_type(inout s, tp, strings, tid)
+    s
+}
+
+pub fn write_c_fn_return_type(inout dst: String, in tp: types.TypePool, in strings: intern.StringInterner, tid: u32, err_ty: u32) needs Alloc {
+    if err_ty != types.TY_ERROR {
+        write_result_c_type(inout dst, tid, err_ty)
+        return
     }
-    String.from_str("stria_unit")
+    if (tid == types.TY_UNIT) or (tid == types.TY_NEVER) or (tid == types.TY_ERROR) {
+        String.push_str(inout dst, "void")
+        return
+    }
+    write_c_type(inout dst, tp, strings, tid)
 }
 
 pub fn c_fn_return_type(in tp: types.TypePool, in strings: intern.StringInterner, tid: u32, err_ty: u32) -> String needs Alloc {
-    if err_ty != types.TY_ERROR {
-        return result_c_type(tid, err_ty)
-    }
-    if (tid == types.TY_UNIT) or (tid == types.TY_NEVER) or (tid == types.TY_ERROR) {
-        return String.from_str("void")
-    }
-    c_type(tp, strings, tid)
+    var s = String.with_capacity(24usize)
+    write_c_fn_return_type(inout s, tp, strings, tid, err_ty)
+    s
 }
 
 pub fn struct_field_prefix(in tp: types.TypePool, tid: u32) -> Str {
@@ -1119,8 +1233,7 @@ pub fn push_param_c_type(in tp: types.TypePool, in strings: intern.StringInterne
     if pass_param_const_ptr(tp, ty, mode) {
         String.push_str(inout dst, "const ")
     }
-    let ct = c_type(tp, strings, ty)
-    String.push_str(inout dst, String.as_str(ct))
+    write_c_type(inout dst, tp, strings, ty)
     if pass_param_by_ptr(tp, ty, mode) {
         String.push_str(inout dst, "*")
         if allow_restrict and ((mode == types.PARAM_INOUT) or (mode == types.PARAM_IN_BORROW)) and
@@ -1130,38 +1243,41 @@ pub fn push_param_c_type(in tp: types.TypePool, in strings: intern.StringInterne
     }
 }
 
-pub fn local_ref(in em: Emitter, in sr: sema.SemaResult, in strings: intern.StringInterner, lid: u32) -> String needs Alloc {
+pub fn write_local_ref(inout dst: String, in em: Emitter, in sr: sema.SemaResult, in strings: intern.StringInterner, lid: u32) needs Alloc {
     for i in 0usize..Vec.len(em.cur_indfor_caps) {
         if em.cur_indfor_caps[i] == lid {
-            var s = String.with_capacity(20usize)
-            String.push_str(inout s, "(*_par->l_")
-            append_u64_dec(inout s, u64.from(i))
-            String.push_str(inout s, ")")
-            return s
+            String.push_str(inout dst, "(*_par->l_")
+            append_u64_dec(inout dst, u64.from(i))
+            String.push_str(inout dst, ")")
+            return
         }
     }
     for i in 0usize..Vec.len(em.cur_lam_cap_locals) {
         if em.cur_lam_cap_locals[i] == lid {
             if em.cur_lam_cap_modes[i] == captures.CAP_MODE_MOVE {
-                return local_c_name(sr, strings, lid)
+                write_local_c_name(inout dst, sr, strings, lid)
+                return
             }
-            var s = String.with_capacity(20usize)
-            String.push_str(inout s, "(*_env->c_")
-            append_u64_dec(inout s, u64.from(lid))
-            String.push_str(inout s, ")")
-            return s
+            String.push_str(inout dst, "(*_env->c_")
+            append_u64_dec(inout dst, u64.from(lid))
+            String.push_str(inout dst, ")")
+            return
         }
     }
     let idx = usize.from(lid)
     if (idx < sema.local_count(sr)) and sema.local_at(sr, idx).is_passed_by_ptr {
-        var s = String.with_capacity(24usize)
-        String.push_str(inout s, "(*")
-        let nm = local_c_name(sr, strings, lid)
-        String.push_str(inout s, String.as_str(nm))
-        String.push_str(inout s, ")")
-        return s
+        String.push_str(inout dst, "(*")
+        write_local_c_name(inout dst, sr, strings, lid)
+        String.push_str(inout dst, ")")
+        return
     }
-    local_c_name(sr, strings, lid)
+    write_local_c_name(inout dst, sr, strings, lid)
+}
+
+pub fn local_ref(in em: Emitter, in sr: sema.SemaResult, in strings: intern.StringInterner, lid: u32) -> String needs Alloc {
+    var s = String.with_capacity(28usize)
+    write_local_ref(inout s, em, sr, strings, lid)
+    s
 }
 
 pub fn is_strided_std140_field_kind(in tp: types.TypePool, struct_ty: u32, field_sym: u32) -> u8 needs Alloc {
@@ -1209,9 +1325,19 @@ pub fn analyze_program_metadata(inout em: Emitter, in pool: ast.AstPool, in sr: 
         }
     }
 
-    // Collect deterministic lambda captures and captured capabilities.
+    // Collect deterministic lambda captures, captured capabilities, and flat captured-local mask.
+    let loc_count = sema.local_count(sr)
+    Vec.clear(inout em.captured_local_bits)
+    Vec.resize(inout em.captured_local_bits, loc_count, 0u8)
     for li in 0usize..Vec.len(sr.lambdas) {
-        Vec.push(inout em.lam_captures, captures.collect_lambda_captures(pool, sr, li))
+        let lam_cap = captures.collect_lambda_captures(pool, sr, li)
+        for ci in 0usize..Vec.len(lam_cap.local_ids) {
+            let lid = usize.from(lam_cap.local_ids[ci])
+            if lid < loc_count {
+                em.captured_local_bits[lid] = 1u8
+            }
+        }
+        Vec.push(inout em.lam_captures, move lam_cap)
     }
 }
 
@@ -1502,6 +1628,39 @@ fn format_folded_const(in sr: sema.SemaResult, in strings: intern.StringInterner
     String.from_str("0")
 }
 
+fn clean_int_lit_prefix(raw: Str) -> Str {
+    let n = Slice.len(raw)
+    if (n >= 2usize) and (raw[0usize] == 48u8) and ((raw[1usize] == 120u8) or (raw[1usize] == 88u8)) {
+        if raw[1usize] == 88u8 {
+            return ""
+        }
+        var end: usize = 2usize
+        loop {
+            if end >= n { break }
+            let c = raw[end]
+            if c == 95u8 { return "" }
+            if hex_digit_val(c) < 0 { break }
+            end = end + 1usize
+        }
+        return Slice.sub(raw, 0usize, end)
+    }
+    if (n >= 2usize) and (raw[0usize] == 48u8) and ((raw[1usize] == 98u8) or (raw[1usize] == 66u8)) {
+        return ""
+    }
+    var end: usize = 0usize
+    loop {
+        if end >= n { break }
+        let c = raw[end]
+        if c == 95u8 { return "" }
+        if (c >= 48u8) and (c <= 57u8) {
+            end = end + 1usize
+        } else {
+            break
+        }
+    }
+    Slice.sub(raw, 0usize, end)
+}
+
 pub fn emit_literal(in pool: ast.AstPool, in sr: sema.SemaResult, in strings: intern.StringInterner, id: u32, ty: u32) -> String needs Alloc {
     let idx = usize.from(id)
     let tk = u8.trunc(pool.c[idx])
@@ -1510,16 +1669,29 @@ pub fn emit_literal(in pool: ast.AstPool, in sr: sema.SemaResult, in strings: in
     if tk == token.TOK_KW_FALSE { return String.from_str("false") }
     if tk == token.TOK_BYTE_LIT {
         return match decode_byte_lit(raw) {
-            .Some(bv) => String.fmt("((uint8_t){}u)", bv),
+            .Some(bv) => {
+                var s = String.with_capacity(16usize)
+                String.push_str(inout s, "((uint8_t)")
+                append_u64_dec(inout s, u64.from(bv))
+                String.push_str(inout s, "u)")
+                s
+            }
             .None => String.fmt("((uint8_t){})", raw),
         }
     }
     if tk == token.TOK_STRING_LIT {
         match unquote_string_lit(raw) {
             .Some(dec) => {
-                let clit = c_string_literal(String.as_str(dec))
-                if ty == types.TY_CSTR { return clit }
-                return String.fmt("((stria_str){{{}, {}u}})", String.as_str(clit), String.len(dec))
+                if ty == types.TY_CSTR {
+                    return c_string_literal(String.as_str(dec))
+                }
+                var out = String.with_capacity(String.len(dec) + 32usize)
+                String.push_str(inout out, "((stria_str){")
+                write_c_string_literal(inout out, String.as_str(dec))
+                String.push_str(inout out, ", ")
+                append_u64_dec(inout out, u64.from(String.len(dec)))
+                String.push_str(inout out, "u})")
+                return out
             }
             .None => {
                 if ty == types.TY_CSTR { return String.from_str(raw) }
@@ -1528,12 +1700,11 @@ pub fn emit_literal(in pool: ast.AstPool, in sr: sema.SemaResult, in strings: in
         }
     }
     if tk == token.TOK_INT_LIT {
-        let num = strip_numeric_literal(raw)
-        let ct = c_type(sr.types, strings, ty)
         let k = types.kind_of(sr.types, ty)
         if (k == types.TK_I128) or (k == types.TK_U128) {
             let p128 = parse_u128_magnitude(raw)
             if p128.0 {
+                let ct = c_type(sr.types, strings, ty)
                 if p128.1 == 0u64 {
                     return String.fmt("(({}){}ULL)", String.as_str(ct), p128.2)
                 }
@@ -1541,12 +1712,38 @@ pub fn emit_literal(in pool: ast.AstPool, in sr: sema.SemaResult, in strings: in
             }
         }
         if types.is_bit_uint(sr.types, ty) {
+            let num = strip_numeric_literal(raw)
             let bits = types.bit_uint_bits(sr.types, ty)
             let mask = if bits < 64u8 { (1u64 << u64.from(bits)) - 1u64 } else { 18446744073709551615u64 }
-            return String.fmt("(({})({}ULL & {}ULL))", String.as_str(ct), String.as_str(num), mask)
+            var out = String.with_capacity(String.len(num) + 40usize)
+            String.push_str(inout out, "((")
+            write_c_type(inout out, sr.types, strings, ty)
+            String.push_str(inout out, ")(")
+            String.push_str(inout out, String.as_str(num))
+            String.push_str(inout out, "ULL & ")
+            append_u64_dec(inout out, mask)
+            String.push_str(inout out, "ULL))")
+            return out
         }
-        let suf = if types.is_unsigned_int(sr.types, ty) { "ULL" } else { "LL" }
-        return String.fmt("(({}){}{})", String.as_str(ct), String.as_str(num), suf)
+        let fast_num = clean_int_lit_prefix(raw)
+        let suf = if types.is_unsigned_int(sr.types, ty) { "ULL)" } else { "LL)" }
+        if Slice.len(fast_num) > 0usize {
+            var out = String.with_capacity(Slice.len(fast_num) + 20usize)
+            String.push_str(inout out, "((")
+            write_c_type(inout out, sr.types, strings, ty)
+            String.push_str(inout out, ")")
+            String.push_str(inout out, fast_num)
+            String.push_str(inout out, suf)
+            return out
+        }
+        let num = strip_numeric_literal(raw)
+        var out = String.with_capacity(String.len(num) + 20usize)
+        String.push_str(inout out, "((")
+        write_c_type(inout out, sr.types, strings, ty)
+        String.push_str(inout out, ")")
+        String.push_str(inout out, String.as_str(num))
+        String.push_str(inout out, suf)
+        return out
     }
     if tk == token.TOK_FLOAT_LIT {
         var num = strip_numeric_literal(raw)
@@ -1933,8 +2130,10 @@ pub fn make_scope_finish(sc_var: Str) -> CleanupItem needs Alloc {
 pub fn emit_drop_call(in tp: types.TypePool, inout dst: String, lval: Str, tid: u32, ind: u32) needs Alloc {
     if types.needs_drop(tp, tid) {
         push_indent(inout dst, ind)
-        let df = drop_fn_name(tid)
-        push_owned(inout dst, String.fmt("{}(&{});\n", String.as_str(df), lval))
+        write_drop_fn_name(inout dst, tid)
+        String.push_str(inout dst, "(&")
+        String.push_str(inout dst, lval)
+        String.push_str(inout dst, ");\n")
     }
 }
 
@@ -1943,14 +2142,24 @@ pub fn emit_discard_value(inout em: Emitter, in tp: types.TypePool, in strings: 
         return
     }
     if types.needs_drop(tp, tid) {
-        let tmp = fresh_tmp(inout em)
-        let ct = c_type(tp, strings, tid)
+        let tid_num = next_tmp_id(inout em)
         push_indent(inout dst, ind)
-        push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(ct), String.as_str(tmp), val))
-        emit_drop_call(tp, inout dst, String.as_str(tmp), tid, ind)
+        write_c_type(inout dst, tp, strings, tid)
+        String.push_str(inout dst, " ")
+        write_tmp(inout dst, tid_num)
+        String.push_str(inout dst, " = ")
+        String.push_str(inout dst, val)
+        String.push_str(inout dst, ";\n")
+        push_indent(inout dst, ind)
+        write_drop_fn_name(inout dst, tid)
+        String.push_str(inout dst, "(&")
+        write_tmp(inout dst, tid_num)
+        String.push_str(inout dst, ");\n")
     } else if tid != types.TY_UNIT {
         push_indent(inout dst, ind)
-        push_owned(inout dst, String.fmt("(void)({});\n", val))
+        String.push_str(inout dst, "(void)(")
+        String.push_str(inout dst, val)
+        String.push_str(inout dst, ");\n")
     }
 }
 
@@ -2138,4 +2347,82 @@ pub fn atomic_order_c_name(in pool: ast.AstPool, in strings: intern.StringIntern
         if onm == "acq_rel" { return "memory_order_acq_rel" }
     }
     "memory_order_seq_cst"
+}
+
+test "append_u64_dec and append_i64_dec format boundary integers accurately" {
+    var s = String.new()
+    append_u64_dec(inout s, 0u64)
+    assert(String.as_str(s) == "0")
+
+    String.clear(inout s)
+    append_u64_dec(inout s, 1u64)
+    assert(String.as_str(s) == "1")
+
+    String.clear(inout s)
+    append_u64_dec(inout s, 9u64)
+    assert(String.as_str(s) == "9")
+
+    String.clear(inout s)
+    append_u64_dec(inout s, 10u64)
+    assert(String.as_str(s) == "10")
+
+    String.clear(inout s)
+    append_u64_dec(inout s, 99u64)
+    assert(String.as_str(s) == "99")
+
+    String.clear(inout s)
+    append_u64_dec(inout s, 100u64)
+    assert(String.as_str(s) == "100")
+
+    String.clear(inout s)
+    append_u64_dec(inout s, 999u64)
+    assert(String.as_str(s) == "999")
+
+    String.clear(inout s)
+    append_u64_dec(inout s, 1000u64)
+    assert(String.as_str(s) == "1000")
+
+    String.clear(inout s)
+    append_u64_dec(inout s, 4294967295u64)
+    assert(String.as_str(s) == "4294967295")
+
+    String.clear(inout s)
+    append_u64_dec(inout s, 4294967296u64)
+    assert(String.as_str(s) == "4294967296")
+
+    String.clear(inout s)
+    append_u64_dec(inout s, 18446744073709551615u64)
+    assert(String.as_str(s) == "18446744073709551615")
+
+    String.clear(inout s)
+    append_i64_dec(inout s, 0i64)
+    assert(String.as_str(s) == "0")
+
+    String.clear(inout s)
+    append_i64_dec(inout s, -1i64)
+    assert(String.as_str(s) == "-1")
+
+    String.clear(inout s)
+    append_i64_dec(inout s, -9i64)
+    assert(String.as_str(s) == "-9")
+
+    String.clear(inout s)
+    append_i64_dec(inout s, -10i64)
+    assert(String.as_str(s) == "-10")
+
+    String.clear(inout s)
+    append_i64_dec(inout s, -99i64)
+    assert(String.as_str(s) == "-99")
+
+    String.clear(inout s)
+    append_i64_dec(inout s, -100i64)
+    assert(String.as_str(s) == "-100")
+
+    String.clear(inout s)
+    append_i64_dec(inout s, -9223372036854775808i64)
+    assert(String.as_str(s) == "-9223372036854775808")
+
+    String.clear(inout s)
+    append_i64_dec(inout s, 9223372036854775807i64)
+    assert(String.as_str(s) == "9223372036854775807")
 }
