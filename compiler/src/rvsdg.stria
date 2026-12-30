@@ -5718,11 +5718,22 @@ fn merge_rvsdg_chunk(
     total_dce = total_dce + chunk.total_dce_eliminated
 }
 
+fn effective_worker_count(jobs: u32) -> usize {
+    if jobs == 0u32 {
+        8usize
+    } else if jobs > 8u32 {
+        8usize
+    } else {
+        usize.from(jobs)
+    }
+}
+
 // Finds contiguous chunk boundaries balanced by AST declaration span length.
-fn compute_weighted_splits_8(
+fn compute_weighted_splits(
     in pool: ast.AstPool,
     in sr: sema.SemaResult,
     in work_fns: Vec[u32],
+    chunk_count: usize,
     inout bounds: Vec[usize],
 ) needs Alloc {
     let n = Vec.len(work_fns)
@@ -5743,8 +5754,9 @@ fn compute_weighted_splits_8(
         Vec.push(inout prefix, total_w)
     }
     var cur: usize = 0usize
-    for k in 1usize..8usize {
-        let target = (total_w * u64.from(k)) / 8u64
+    let denom = u64.from(chunk_count)
+    for k in 1usize..chunk_count {
+        let target = (total_w * u64.from(k)) / denom
         loop {
             if (cur >= n) or (prefix[cur] >= target) {
                 break
@@ -5802,13 +5814,18 @@ pub fn build_and_optimize_filtered(
     }
 }
 
-// Builds and optimizes RVSDG across worker tasks while preserving exact serial graph layout.
-pub fn build_and_optimize_filtered_parallel(
+// Builds and optimizes RVSDG across worker tasks bounded by jobs (0 auto, 1 serial).
+pub fn build_and_optimize_filtered_parallel_with_jobs(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     in sr: sema.SemaResult,
     live_fns: view [u8],
+    jobs: u32,
 ) -> RvsdgModule needs Alloc, Tasks {
+    let w = effective_worker_count(jobs)
+    if w <= 1usize {
+        return build_and_optimize_filtered(pool, strings, sr, live_fns)
+    }
     let live_len = Slice.len(live_fns)
     let filter_active = live_len > 0usize
     let fn_count = Vec.len(sr.fns)
@@ -5829,17 +5846,17 @@ pub fn build_and_optimize_filtered_parallel(
         return build_and_optimize_filtered(pool, strings, sr, live_fns)
     }
 
-    var bounds = Vec.[usize].with_capacity(9usize)
-    compute_weighted_splits_8(pool, sr, work_fns, inout bounds)
+    var bounds = Vec.[usize].with_capacity(w + 1usize)
+    compute_weighted_splits(pool, sr, work_fns, w, inout bounds)
     let c0 = bounds[0usize]
     let c1 = bounds[1usize]
-    let c2 = bounds[2usize]
-    let c3 = bounds[3usize]
-    let c4 = bounds[4usize]
-    let c5 = bounds[5usize]
-    let c6 = bounds[6usize]
-    let c7 = bounds[7usize]
-    let c8 = bounds[8usize]
+    let c2 = if w >= 2usize { bounds[2usize] } else { n }
+    let c3 = if w >= 3usize { bounds[3usize] } else { n }
+    let c4 = if w >= 4usize { bounds[4usize] } else { n }
+    let c5 = if w >= 5usize { bounds[5usize] } else { n }
+    let c6 = if w >= 6usize { bounds[6usize] } else { n }
+    let c7 = if w >= 7usize { bounds[7usize] } else { n }
+    let c8 = if w >= 8usize { bounds[8usize] } else { n }
 
     var r0 = empty_rvsdg_chunk()
     var r1 = empty_rvsdg_chunk()
@@ -5850,36 +5867,146 @@ pub fn build_and_optimize_filtered_parallel(
     var r6 = empty_rvsdg_chunk()
     var r7 = empty_rvsdg_chunk()
 
-    scope |s| {
-        let t1 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
-            build_rvsdg_chunk(pool, strings, sr, work_fns, c1, c2)
-        })
-        let t2 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
-            build_rvsdg_chunk(pool, strings, sr, work_fns, c2, c3)
-        })
-        let t3 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
-            build_rvsdg_chunk(pool, strings, sr, work_fns, c3, c4)
-        })
-        let t4 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
-            build_rvsdg_chunk(pool, strings, sr, work_fns, c4, c5)
-        })
-        let t5 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
-            build_rvsdg_chunk(pool, strings, sr, work_fns, c5, c6)
-        })
-        let t6 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
-            build_rvsdg_chunk(pool, strings, sr, work_fns, c6, c7)
-        })
-        let t7 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
-            build_rvsdg_chunk(pool, strings, sr, work_fns, c7, c8)
-        })
-        r0 = build_rvsdg_chunk(pool, strings, sr, work_fns, c0, c1)
-        r1 = Task.join(move t1)
-        r2 = Task.join(move t2)
-        r3 = Task.join(move t3)
-        r4 = Task.join(move t4)
-        r5 = Task.join(move t5)
-        r6 = Task.join(move t6)
-        r7 = Task.join(move t7)
+    if w == 2usize {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c1, c2)
+            })
+            r0 = build_rvsdg_chunk(pool, strings, sr, work_fns, c0, c1)
+            r1 = Task.join(move t1)
+        }
+    } else if w == 3usize {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c1, c2)
+            })
+            let t2 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c2, c3)
+            })
+            r0 = build_rvsdg_chunk(pool, strings, sr, work_fns, c0, c1)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+        }
+    } else if w == 4usize {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c1, c2)
+            })
+            let t2 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c2, c3)
+            })
+            let t3 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c3, c4)
+            })
+            r0 = build_rvsdg_chunk(pool, strings, sr, work_fns, c0, c1)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+            r3 = Task.join(move t3)
+        }
+    } else if w == 5usize {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c1, c2)
+            })
+            let t2 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c2, c3)
+            })
+            let t3 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c3, c4)
+            })
+            let t4 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c4, c5)
+            })
+            r0 = build_rvsdg_chunk(pool, strings, sr, work_fns, c0, c1)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+            r3 = Task.join(move t3)
+            r4 = Task.join(move t4)
+        }
+    } else if w == 6usize {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c1, c2)
+            })
+            let t2 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c2, c3)
+            })
+            let t3 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c3, c4)
+            })
+            let t4 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c4, c5)
+            })
+            let t5 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c5, c6)
+            })
+            r0 = build_rvsdg_chunk(pool, strings, sr, work_fns, c0, c1)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+            r3 = Task.join(move t3)
+            r4 = Task.join(move t4)
+            r5 = Task.join(move t5)
+        }
+    } else if w == 7usize {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c1, c2)
+            })
+            let t2 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c2, c3)
+            })
+            let t3 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c3, c4)
+            })
+            let t4 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c4, c5)
+            })
+            let t5 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c5, c6)
+            })
+            let t6 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c6, c7)
+            })
+            r0 = build_rvsdg_chunk(pool, strings, sr, work_fns, c0, c1)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+            r3 = Task.join(move t3)
+            r4 = Task.join(move t4)
+            r5 = Task.join(move t5)
+            r6 = Task.join(move t6)
+        }
+    } else {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c1, c2)
+            })
+            let t2 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c2, c3)
+            })
+            let t3 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c3, c4)
+            })
+            let t4 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c4, c5)
+            })
+            let t5 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c5, c6)
+            })
+            let t6 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c6, c7)
+            })
+            let t7 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+                build_rvsdg_chunk(pool, strings, sr, work_fns, c7, c8)
+            })
+            r0 = build_rvsdg_chunk(pool, strings, sr, work_fns, c0, c1)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+            r3 = Task.join(move t3)
+            r4 = Task.join(move t4)
+            r5 = Task.join(move t5)
+            r6 = Task.join(move t6)
+            r7 = Task.join(move t7)
+        }
     }
 
     var dst_g = new_graph()
@@ -5909,12 +6036,12 @@ pub fn build_and_optimize_filtered_parallel(
 
     merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r0, inout total_cse, inout total_const, inout total_bce, inout total_dce)
     merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r1, inout total_cse, inout total_const, inout total_bce, inout total_dce)
-    merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r2, inout total_cse, inout total_const, inout total_bce, inout total_dce)
-    merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r3, inout total_cse, inout total_const, inout total_bce, inout total_dce)
-    merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r4, inout total_cse, inout total_const, inout total_bce, inout total_dce)
-    merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r5, inout total_cse, inout total_const, inout total_bce, inout total_dce)
-    merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r6, inout total_cse, inout total_const, inout total_bce, inout total_dce)
-    merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r7, inout total_cse, inout total_const, inout total_bce, inout total_dce)
+    if w >= 3usize { merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r2, inout total_cse, inout total_const, inout total_bce, inout total_dce) }
+    if w >= 4usize { merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r3, inout total_cse, inout total_const, inout total_bce, inout total_dce) }
+    if w >= 5usize { merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r4, inout total_cse, inout total_const, inout total_bce, inout total_dce) }
+    if w >= 6usize { merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r5, inout total_cse, inout total_const, inout total_bce, inout total_dce) }
+    if w >= 7usize { merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r6, inout total_cse, inout total_const, inout total_bce, inout total_dce) }
+    if w >= 8usize { merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r7, inout total_cse, inout total_const, inout total_bce, inout total_dce) }
 
     RvsdgModule.{
         graph: move dst_g,
@@ -5927,6 +6054,16 @@ pub fn build_and_optimize_filtered_parallel(
     }
 }
 
+// Builds and optimizes RVSDG across worker tasks while preserving exact serial graph layout.
+pub fn build_and_optimize_filtered_parallel(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    live_fns: view [u8],
+) -> RvsdgModule needs Alloc, Tasks {
+    build_and_optimize_filtered_parallel_with_jobs(pool, strings, sr, live_fns, 0u32)
+}
+
 // Builds and optimizes RVSDG for all body-bearing functions in the checked program.
 pub fn build_and_optimize(
     in pool: ast.AstPool,
@@ -5937,14 +6074,24 @@ pub fn build_and_optimize(
     build_and_optimize_filtered(pool, strings, sr, Vec.as_slice(empty))
 }
 
+// Builds and optimizes RVSDG for all body-bearing functions across worker tasks bounded by jobs.
+pub fn build_and_optimize_parallel_with_jobs(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    jobs: u32,
+) -> RvsdgModule needs Alloc, Tasks {
+    let empty = Vec.[u8].new()
+    build_and_optimize_filtered_parallel_with_jobs(pool, strings, sr, Vec.as_slice(empty), jobs)
+}
+
 // Builds and optimizes RVSDG for all body-bearing functions across worker tasks.
 pub fn build_and_optimize_parallel(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     in sr: sema.SemaResult,
 ) -> RvsdgModule needs Alloc, Tasks {
-    let empty = Vec.[u8].new()
-    build_and_optimize_filtered_parallel(pool, strings, sr, Vec.as_slice(empty))
+    build_and_optimize_parallel_with_jobs(pool, strings, sr, 0u32)
 }
 
 // ============================================================================
@@ -6426,4 +6573,18 @@ test "rvsdg build_and_optimize_filtered_parallel matches serial graph identicall
         .None => String.new(),
     }
     assert(String.as_str(jf_s) == String.as_str(jf_p))
+
+    // Verify parameterized job counts 1..8 and clamped 16 match serial graph output identically.
+    let job_counts: [u32; 9] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 16u32]
+    for ji in 0usize..9usize {
+        let rm_j = build_and_optimize_filtered_parallel_with_jobs(pool, strings, sr, Vec.as_slice(mask), job_counts[ji])
+        assert(Vec.len(rm_j.functions) == Vec.len(rm_fs.functions))
+        assert(graph_node_count(rm_j.graph) == graph_node_count(rm_fs.graph))
+        assert(rm_j.total_bce_eliminated == rm_fs.total_bce_eliminated)
+        let jf_j = match format_ir_json(rm_j, prog, sr, strings, "") {
+            .Some(v) => move v,
+            .None => String.new(),
+        }
+        assert(String.as_str(jf_j) == String.as_str(jf_s))
+    }
 }

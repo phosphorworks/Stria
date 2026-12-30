@@ -97,6 +97,7 @@ TEST(SelfHostBootstrapTest, InlineUnitTestsPassCleanly)
     EXPECT_NE(res.stdoutText.find("PASS sema_model::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS sema_ownership::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS sema::"), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find("PASS cli_test::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS rvsdg::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS spirv_emit::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS emit_c_model::"), std::string::npos) << res.stdoutText;

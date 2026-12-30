@@ -22,6 +22,9 @@ pub const BACKEND_AUTO: u8 = 0u8
 pub const BACKEND_NATIVE: u8 = 1u8
 pub const BACKEND_C: u8 = 2u8
 
+pub const JOBS_PARSE_INVALID: i32 = -1
+pub const JOBS_PARSE_MISSING: i32 = -2
+
 pub struct DiscoveredTest {
     mod_id: u32,
     decl_node: u32,
@@ -49,6 +52,7 @@ pub struct TestCliOptions {
     no_tests_policy: String,
     has_no_tests_cli: bool,
     offline: bool,
+    jobs: u32,
     overrides: Vec[lockfile.DepOverride],
     target: target_info.TargetInfo,
 }
@@ -189,6 +193,121 @@ pub fn resolve_filter_pattern(raw: Str, force_regex: bool) -> (Str, bool) {
     (raw, false)
 }
 
+// Parses a positive base-10 job count fitting in u32.
+pub fn parse_jobs_value(raw: Str) -> (bool, u32) {
+    let n = Slice.len(raw)
+    if n == 0usize {
+        return (false, 0u32)
+    }
+    var acc: u64 = 0u64
+    for i in 0usize..n {
+        let ch = raw[i]
+        if (ch < '0') or (ch > '9') {
+            return (false, 0u32)
+        }
+        let d = u64.from(ch - '0')
+        if acc > 429496729u64 {
+            return (false, 0u32)
+        }
+        acc = (acc * 10u64) + d
+        if acc > 4294967295u64 {
+            return (false, 0u32)
+        }
+    }
+    if acc == 0u64 {
+        return (false, 0u32)
+    }
+    (true, u32.trunc(acc))
+}
+
+// Parses -j <N>, -j<N>, --jobs <N>, or --jobs=<N>.
+// Returns 0 if unmatched, 1 or 2 for arguments consumed, or a negative JOBS_PARSE_* code with err_out set.
+pub fn try_parse_jobs_flag(
+    args: view [Str],
+    i: usize,
+    inout jobs_out: u32,
+    inout has_cli_jobs: bool,
+    inout err_out: String,
+) -> i32 needs Alloc {
+    let argc = Slice.len(args)
+    let arg = args[i]
+    if arg == "-j" {
+        if (i + 1usize) >= argc {
+            err_out = String.from_str("missing value for '-j'")
+            return JOBS_PARSE_MISSING
+        }
+        let val = args[i + 1usize]
+        let (ok, n) = parse_jobs_value(val)
+        if !ok {
+            err_out = String.fmt("invalid '-j' value '{}' (expected positive integer)", val)
+            return JOBS_PARSE_INVALID
+        }
+        jobs_out = n
+        has_cli_jobs = true
+        return 2
+    }
+    if (Slice.len(arg) > 2usize) and (Slice.sub(arg, 0usize, 2usize) == "-j") {
+        let val = Slice.sub(arg, 2usize, Slice.len(arg))
+        let (ok, n) = parse_jobs_value(val)
+        if !ok {
+            err_out = String.fmt("invalid '-j' value '{}' (expected positive integer)", val)
+            return JOBS_PARSE_INVALID
+        }
+        jobs_out = n
+        has_cli_jobs = true
+        return 1
+    }
+    if arg == "--jobs" {
+        if (i + 1usize) >= argc {
+            err_out = String.from_str("missing value for '--jobs'")
+            return JOBS_PARSE_MISSING
+        }
+        let val = args[i + 1usize]
+        let (ok, n) = parse_jobs_value(val)
+        if !ok {
+            err_out = String.fmt("invalid '--jobs' value '{}' (expected positive integer)", val)
+            return JOBS_PARSE_INVALID
+        }
+        jobs_out = n
+        has_cli_jobs = true
+        return 2
+    }
+    if manifest.starts_with(arg, "--jobs=") {
+        let val = Slice.sub(arg, 7usize, Slice.len(arg))
+        let (ok, n) = parse_jobs_value(val)
+        if !ok {
+            err_out = String.fmt("invalid '--jobs' value '{}' (expected positive integer)", val)
+            return JOBS_PARSE_INVALID
+        }
+        jobs_out = n
+        has_cli_jobs = true
+        return 1
+    }
+    0
+}
+
+// Resolves final job count from CLI flag or STRIA_JOBS environment variable.
+pub fn resolve_effective_jobs(has_cli_jobs: bool, cli_jobs: u32, inout err_out: String) -> (bool, u32) needs Alloc {
+    if has_cli_jobs {
+        return (true, cli_jobs)
+    }
+    match os.get_env("STRIA_JOBS") {
+        .Some(raw) => {
+            let s = String.as_str(raw)
+            if Slice.len(s) == 0usize {
+                return (true, 0u32)
+            }
+            let (ok, n) = parse_jobs_value(s)
+            if !ok {
+                err_out = String.fmt("invalid STRIA_JOBS value '{}' (expected positive integer)", s)
+                return (false, 0u32)
+            }
+            (true, n)
+        }
+        .None => (true, 0u32),
+    }
+}
+
 fn empty_test_cli_options() -> TestCliOptions needs Alloc {
     TestCliOptions.{
         ok: false,
@@ -203,6 +322,7 @@ fn empty_test_cli_options() -> TestCliOptions needs Alloc {
         no_tests_policy: String.from_str("ok"),
         has_no_tests_cli: false,
         offline: false,
+        jobs: 0u32,
         overrides: Vec.[lockfile.DepOverride].new(),
         target: target_info.host_target_info(),
     }
@@ -224,11 +344,25 @@ pub fn parse_test_args(args: view [Str]) -> TestCliOptions needs Alloc {
     var no_tests_policy = "ok"
     var has_no_tests_cli = false
     var offline = false
+    var cli_jobs: u32 = 0u32
+    var has_cli_jobs = false
     var overrides = Vec.[lockfile.DepOverride].new()
 
-    for k in 2usize..argc {
-        if args[k] == "--json" {
+    var k: usize = 2usize
+    loop {
+        if k >= argc {
+            break
+        }
+        let ka = args[k]
+        if ka == "--json" {
             json_mode = true
+            k = k + 1usize
+        } else if (ka == "--filter") or (ka == "--filter-regex") or (ka == "--backend") or
+            (ka == "--cc") or (ka == "--no-tests") or (ka == "--override") or (ka == "--target") or
+            (ka == "-j") or (ka == "--jobs") {
+            k = k + 2usize
+        } else {
+            k = k + 1usize
         }
     }
 
@@ -318,63 +452,79 @@ pub fn parse_test_args(args: view [Str]) -> TestCliOptions needs Alloc {
         } else if arg == "--offline" {
             offline = true
             i = i + 1usize
-        } else if arg == "--override" {
-            if (i + 1usize) >= argc {
-                emit_test_error(json_mode, "missing value for '--override'")
-                return empty_test_cli_options()
-            }
-            let parsed = lockfile.parse_dep_override_arg(args[i + 1usize])
-            if !parsed.ok {
-                let msg = String.fmt("{}: {}", String.as_str(parsed.code), String.as_str(parsed.message))
-                emit_test_error(json_mode, String.as_str(msg))
-                return empty_test_cli_options()
-            }
-            lockfile.set_dep_override(inout overrides, parsed.item)
-            i = i + 2usize
-        } else if manifest.starts_with(arg, "--override=") {
-            let val = Slice.sub(arg, 11usize, Slice.len(arg))
-            let parsed = lockfile.parse_dep_override_arg(val)
-            if !parsed.ok {
-                let msg = String.fmt("{}: {}", String.as_str(parsed.code), String.as_str(parsed.message))
-                emit_test_error(json_mode, String.as_str(msg))
-                return empty_test_cli_options()
-            }
-            lockfile.set_dep_override(inout overrides, parsed.item)
-            i = i + 1usize
-        } else if arg == "--target" {
-            if (i + 1usize) >= argc {
-                emit_test_error(json_mode, "missing value for '--target'")
-                return empty_test_cli_options()
-            }
-            let parsed = target_info.parse_target_triple(args[i + 1usize])
-            if !parsed.ok {
-                emit_test_error(json_mode, String.as_str(parsed.error))
-                return empty_test_cli_options()
-            }
-            test_target = parsed.info
-            i = i + 2usize
-        } else if manifest.starts_with(arg, "--target=") {
-            let val = Slice.sub(arg, 9usize, Slice.len(arg))
-            let parsed = target_info.parse_target_triple(val)
-            if !parsed.ok {
-                emit_test_error(json_mode, String.as_str(parsed.error))
-                return empty_test_cli_options()
-            }
-            test_target = parsed.info
-            i = i + 1usize
-        } else if (Slice.len(arg) > 0usize) and (arg[0usize] == '-') {
-            let msg = String.fmt("unknown flag '{}'", arg)
-            emit_test_error(json_mode, String.as_str(msg))
-            return empty_test_cli_options()
-        } else if !has_input {
-            input_path = arg
-            has_input = true
-            i = i + 1usize
         } else {
-            let msg = String.fmt("unexpected extra argument '{}'", arg)
-            emit_test_error(json_mode, String.as_str(msg))
-            return empty_test_cli_options()
+            var jobs_err = String.new()
+            let jrc = try_parse_jobs_flag(args, i, inout cli_jobs, inout has_cli_jobs, inout jobs_err)
+            if jrc < 0 {
+                emit_test_error(json_mode, String.as_str(jobs_err))
+                return empty_test_cli_options()
+            } else if jrc > 0 {
+                i = i + usize.from(jrc)
+            } else if arg == "--override" {
+                if (i + 1usize) >= argc {
+                    emit_test_error(json_mode, "missing value for '--override'")
+                    return empty_test_cli_options()
+                }
+                let parsed = lockfile.parse_dep_override_arg(args[i + 1usize])
+                if !parsed.ok {
+                    let msg = String.fmt("{}: {}", String.as_str(parsed.code), String.as_str(parsed.message))
+                    emit_test_error(json_mode, String.as_str(msg))
+                    return empty_test_cli_options()
+                }
+                lockfile.set_dep_override(inout overrides, parsed.item)
+                i = i + 2usize
+            } else if manifest.starts_with(arg, "--override=") {
+                let val = Slice.sub(arg, 11usize, Slice.len(arg))
+                let parsed = lockfile.parse_dep_override_arg(val)
+                if !parsed.ok {
+                    let msg = String.fmt("{}: {}", String.as_str(parsed.code), String.as_str(parsed.message))
+                    emit_test_error(json_mode, String.as_str(msg))
+                    return empty_test_cli_options()
+                }
+                lockfile.set_dep_override(inout overrides, parsed.item)
+                i = i + 1usize
+            } else if arg == "--target" {
+                if (i + 1usize) >= argc {
+                    emit_test_error(json_mode, "missing value for '--target'")
+                    return empty_test_cli_options()
+                }
+                let parsed = target_info.parse_target_triple(args[i + 1usize])
+                if !parsed.ok {
+                    emit_test_error(json_mode, String.as_str(parsed.error))
+                    return empty_test_cli_options()
+                }
+                test_target = parsed.info
+                i = i + 2usize
+            } else if manifest.starts_with(arg, "--target=") {
+                let val = Slice.sub(arg, 9usize, Slice.len(arg))
+                let parsed = target_info.parse_target_triple(val)
+                if !parsed.ok {
+                    emit_test_error(json_mode, String.as_str(parsed.error))
+                    return empty_test_cli_options()
+                }
+                test_target = parsed.info
+                i = i + 1usize
+            } else if (Slice.len(arg) > 0usize) and (arg[0usize] == '-') {
+                let msg = String.fmt("unknown flag '{}'", arg)
+                emit_test_error(json_mode, String.as_str(msg))
+                return empty_test_cli_options()
+            } else if !has_input {
+                input_path = arg
+                has_input = true
+                i = i + 1usize
+            } else {
+                let msg = String.fmt("unexpected extra argument '{}'", arg)
+                emit_test_error(json_mode, String.as_str(msg))
+                return empty_test_cli_options()
+            }
         }
+    }
+
+    var env_jobs_err = String.new()
+    let (jobs_ok, eff_jobs) = resolve_effective_jobs(has_cli_jobs, cli_jobs, inout env_jobs_err)
+    if !jobs_ok {
+        emit_test_error(json_mode, String.as_str(env_jobs_err))
+        return empty_test_cli_options()
     }
 
     if has_filter and has_filter_regex {
@@ -413,6 +563,7 @@ pub fn parse_test_args(args: view [Str]) -> TestCliOptions needs Alloc {
         no_tests_policy: String.from_str(no_tests_policy),
         has_no_tests_cli: has_no_tests_cli,
         offline: offline,
+        jobs: eff_jobs,
         overrides: move overrides,
         target: test_target,
     }
@@ -620,7 +771,7 @@ pub fn prepare_test_harness(
     inout strings: intern.StringInterner,
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
-) -> PreparedTestHarness needs Alloc {
+) -> PreparedTestHarness needs Alloc, Tasks {
     let input_path = String.as_str(opts.input_path)
     let filter = String.as_str(opts.filter)
     let json_mode = opts.json_mode
@@ -661,7 +812,7 @@ pub fn prepare_test_harness(
         overrides: move ov_copy,
         target: opts.target,
     }
-    var prog = modules.load_program_with_options(input_path, load_opts, inout sm, inout strings, inout pool, inout diags)
+    var prog = modules.load_program_with_options_parallel_with_jobs(input_path, load_opts, opts.jobs, inout sm, inout strings, inout pool, inout diags)
     if diag.has_errors(diags) or (prog.entry_module_id == modules.INVALID_MOD) {
         if diag.has_errors(diags) {
             emit_test_diags(json_mode, diags, sm)
@@ -1065,4 +1216,62 @@ test "cli test helpers unquote names and format millisecond durations" {
     }
     assert(regex.is_match(in re_lit, "std/foo::bar[0].baz(a+b)"))
     assert(!regex.is_match(in re_lit, "std/foo::bar0Xbaz(ab)"))
+}
+
+test "cli jobs flag parser validates positive integers and forms" {
+    let (ok1, v1) = parse_jobs_value("1")
+    assert(ok1 and (v1 == 1u32))
+    let (ok4, v4) = parse_jobs_value("4")
+    assert(ok4 and (v4 == 4u32))
+    let (okm, vm) = parse_jobs_value("4294967295")
+    assert(okm and (vm == 4294967295u32))
+
+    let (b0, _) = parse_jobs_value("0")
+    assert(!b0)
+    let (be, _) = parse_jobs_value("")
+    assert(!be)
+    let (bn, _) = parse_jobs_value("-2")
+    assert(!bn)
+    let (ba, _) = parse_jobs_value("abc")
+    assert(!ba)
+    let (bo, _) = parse_jobs_value("4294967296")
+    assert(!bo)
+    let (bh, _) = parse_jobs_value("99999999999999999999")
+    assert(!bh)
+
+    var out_j: u32 = 0u32
+    var has_j = false
+    var err_s = String.new()
+
+    let a_sp = ["stria", "check", "-j", "2", "a.stria"]
+    assert(try_parse_jobs_flag(Slice.as_view(a_sp), 2usize, inout out_j, inout has_j, inout err_s) == 2)
+    assert(has_j and (out_j == 2u32))
+
+    let a_at = ["stria", "check", "-j4", "a.stria"]
+    assert(try_parse_jobs_flag(Slice.as_view(a_at), 2usize, inout out_j, inout has_j, inout err_s) == 1)
+    assert(out_j == 4u32)
+
+    let a_lg = ["stria", "check", "--jobs", "3", "a.stria"]
+    assert(try_parse_jobs_flag(Slice.as_view(a_lg), 2usize, inout out_j, inout has_j, inout err_s) == 2)
+    assert(out_j == 3u32)
+
+    let a_eq = ["stria", "check", "--jobs=8", "a.stria"]
+    assert(try_parse_jobs_flag(Slice.as_view(a_eq), 2usize, inout out_j, inout has_j, inout err_s) == 1)
+    assert(out_j == 8u32)
+
+    let a_un = ["stria", "check", "--offline", "a.stria"]
+    assert(try_parse_jobs_flag(Slice.as_view(a_un), 2usize, inout out_j, inout has_j, inout err_s) == 0)
+
+    let a_miss1 = ["stria", "check", "-j"]
+    assert(try_parse_jobs_flag(Slice.as_view(a_miss1), 2usize, inout out_j, inout has_j, inout err_s) == JOBS_PARSE_MISSING)
+    let a_miss2 = ["stria", "check", "--jobs"]
+    assert(try_parse_jobs_flag(Slice.as_view(a_miss2), 2usize, inout out_j, inout has_j, inout err_s) == JOBS_PARSE_MISSING)
+    let a_zero = ["stria", "check", "--jobs=0"]
+    assert(try_parse_jobs_flag(Slice.as_view(a_zero), 2usize, inout out_j, inout has_j, inout err_s) == JOBS_PARSE_INVALID)
+    let a_bad = ["stria", "check", "-jabc"]
+    assert(try_parse_jobs_flag(Slice.as_view(a_bad), 2usize, inout out_j, inout has_j, inout err_s) == JOBS_PARSE_INVALID)
+
+    var env_err = String.new()
+    let (rok, rval) = resolve_effective_jobs(true, 5u32, inout env_err)
+    assert(rok and (rval == 5u32))
 }
