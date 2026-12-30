@@ -242,13 +242,148 @@ void patchU64Le(std::vector<uint8_t>& buf, size_t offset, uint64_t v)
 
 std::expected<void, std::string> validateArchFixups(const MachineCodePayload& payload)
 {
-    if (payload.arch == ObjArch::X86_64 && !payload.arm64RodataFixups.empty()) {
-        return std::unexpected("x86-64 payload contains AArch64 .rodata fixups");
+    if (payload.arch == ObjArch::X86_64 && (!payload.arm64RodataFixups.empty() || !payload.arm64RwFixups.empty())) {
+        return std::unexpected("x86-64 payload contains AArch64 fixups");
     }
-    if (payload.arch == ObjArch::AArch64 && !payload.x86RodataFixups.empty()) {
-        return std::unexpected("AArch64 payload contains x86-64 .rodata fixups");
+    if (payload.arch == ObjArch::AArch64 && (!payload.x86RodataFixups.empty() || !payload.x86RwFixups.empty())) {
+        return std::unexpected("AArch64 payload contains x86-64 fixups");
     }
     return {};
+}
+
+void objFmtPushUleb128(std::vector<uint8_t>& out, uint64_t val)
+{
+    do {
+        uint8_t byte = static_cast<uint8_t>(val & 0x7FU);
+        val >>= 7U;
+        if (val != 0ULL) {
+            byte |= 0x80U;
+        }
+        out.push_back(byte);
+    } while (val != 0ULL);
+}
+
+std::string normalizeElfSoname(std::string_view raw, bool isFreeBsd)
+{
+    if (raw.empty()) {
+        return isFreeBsd ? "libc.so.7" : "libc.so.6";
+    }
+    if (raw.find('/') != std::string_view::npos || raw.find(".so") != std::string_view::npos) {
+        return std::string(raw);
+    }
+    if (raw == "c") {
+        return isFreeBsd ? "libc.so.7" : "libc.so.6";
+    }
+    if (raw == "m") {
+        return isFreeBsd ? "libm.so.5" : "libm.so.6";
+    }
+    if (raw == "dl") {
+        return isFreeBsd ? "libc.so.7" : "libdl.so.2";
+    }
+    if (raw == "pthread") {
+        return isFreeBsd ? "libthr.so.3" : "libpthread.so.0";
+    }
+    if (raw.starts_with("lib")) {
+        return std::string(raw) + ".so";
+    }
+    return "lib" + std::string(raw) + ".so";
+}
+
+std::string normalizePeDllName(std::string_view raw)
+{
+    if (raw.empty()) {
+        return "kernel32.dll";
+    }
+    std::string out(raw);
+    std::string lower = out;
+    for (char& ch : lower) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    if (lower.ends_with(".dll")) {
+        return out;
+    }
+    if (lower == "c" || lower == "m") {
+        return "ucrtbase.dll";
+    }
+    if (lower == "kernel32") {
+        return "kernel32.dll";
+    }
+    return out + ".dll";
+}
+
+std::string normalizeMachODylibPath(std::string_view raw)
+{
+    if (raw.empty() || raw == "c" || raw == "m" || raw == "pthread" || raw == "System" || raw == "System.B") {
+        return "/usr/lib/libSystem.B.dylib";
+    }
+    if (raw.find('/') != std::string_view::npos || raw.starts_with("@") || raw.ends_with(".dylib")) {
+        return std::string(raw);
+    }
+    if (raw.starts_with("lib")) {
+        return "@rpath/" + std::string(raw) + ".dylib";
+    }
+    return "@rpath/lib" + std::string(raw) + ".dylib";
+}
+
+bool isKnownWindowsCrtSymbol(std::string_view sym)
+{
+    static constexpr std::string_view kCrtSyms[] = {
+        "puts",  "printf", "fprintf", "sprintf", "snprintf", "malloc", "calloc", "realloc",
+        "free",  "strlen", "memcpy",  "memmove", "memset",   "memcmp", "strcmp", "exit",
+        "_exit", "abort",  "atoi",    "abs",     "sin",      "cos",    "tan",    "sqrt",
+        "fabs",  "floor",  "ceil",    "fopen",   "fclose",   "fread",  "fwrite", "fflush",
+    };
+    for (std::string_view s : kCrtSyms) {
+        if (s == sym) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isKnownWindowsKernel32Symbol(std::string_view sym)
+{
+    static constexpr std::string_view kK32Syms[] = {
+        "ExitProcess",
+        "GetStdHandle",
+        "WriteFile",
+        "ReadFile",
+        "CloseHandle",
+        "VirtualAlloc",
+        "VirtualFree",
+        "GetProcessHeap",
+        "HeapAlloc",
+        "HeapFree",
+        "HeapReAlloc",
+        "LoadLibraryA",
+        "GetProcAddress",
+        "FreeLibrary",
+        "GetLastError",
+        "Sleep",
+        "GetCommandLineA",
+        "GetTickCount64",
+        "QueryPerformanceCounter",
+        "QueryPerformanceFrequency",
+    };
+    for (std::string_view s : kK32Syms) {
+        if (s == sym) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string objFmtToLowerAscii(std::string_view s)
+{
+    std::string out(s);
+    for (char& ch : out) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    return out;
 }
 
 std::expected<void, std::string> patchX86RodataFixups(std::vector<uint8_t>& text,
@@ -405,6 +540,7 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64Executable(const Mach
         rwVaddr = kBaseVaddr + rwFileOff;
     }
 
+    const uint64_t rwMemSize = payload.data.size() + payload.bssSize;
     std::vector<uint8_t> text = payload.text;
     if (payload.arch == ObjArch::X86_64) {
         if (auto ok =
@@ -412,10 +548,16 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64Executable(const Mach
             !ok) {
             return std::unexpected(ok.error());
         }
+        if (auto ok = patchX86RodataFixups(text, payload.x86RwFixups, textVaddr, rwVaddr, rwMemSize); !ok) {
+            return std::unexpected(ok.error());
+        }
     } else {
         if (auto ok =
                 patchArm64RodataFixups(text, payload.arm64RodataFixups, textVaddr, rodataVaddr, payload.rodata.size());
             !ok) {
+            return std::unexpected(ok.error());
+        }
+        if (auto ok = patchArm64RodataFixups(text, payload.arm64RwFixups, textVaddr, rwVaddr, rwMemSize); !ok) {
             return std::unexpected(ok.error());
         }
     }
@@ -497,6 +639,591 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64Executable(const Mach
         padTo(out, static_cast<size_t>(rwFileOff));
         out.insert(out.end(), payload.data.begin(), payload.data.end());
     }
+
+    return out;
+}
+
+std::expected<std::vector<uint8_t>, std::string> buildElf64DynamicExecutable(const MachineCodePayload& payload,
+                                                                             ElfOsAbi osAbi)
+{
+    using namespace ObjectFormatsDetail;
+
+    if (osAbi != ElfOsAbi::SysV && osAbi != ElfOsAbi::FreeBsd) {
+        return std::unexpected("unsupported ELF64 OS/ABI value");
+    }
+    if (auto ok = validateArchFixups(payload); !ok) {
+        return std::unexpected(ok.error());
+    }
+    if (payload.text.empty() || payload.entryOffset >= payload.text.size()) {
+        return std::unexpected("cannot build dynamic ELF64 executable with empty text or invalid entry offset");
+    }
+    if (payload.data.size() > std::numeric_limits<uint64_t>::max() - payload.bssSize) {
+        return std::unexpected("ELF64 dynamic RW segment size overflow");
+    }
+
+    const bool isArm64 = (payload.arch == ObjArch::AArch64);
+    const bool isFreeBsd = (osAbi == ElfOsAbi::FreeBsd);
+    constexpr uint64_t kBaseVaddr = 0x400000ULL;
+    const uint64_t pageSize = isArm64 ? 0x10000ULL : 0x1000ULL;
+    constexpr uint64_t kEhdrSize = 64ULL;
+    constexpr uint64_t kPhdrSize = 56ULL;
+    constexpr uint64_t kShdrSize = 64ULL;
+    constexpr uint64_t kSymSize = 24ULL;
+    constexpr uint64_t kRelaSize = 24ULL;
+    constexpr uint64_t kFreeBsdAbiNoteSize = 24ULL;
+    constexpr uint32_t kNtFreeBsdAbiTag = 1U;
+    constexpr uint32_t kFreeBsdAbiVersion = 1400000U;
+
+    constexpr uint16_t kEtExec = 2U;
+    constexpr uint16_t kEmX86_64 = 62U;
+    constexpr uint16_t kEmAArch64 = 183U;
+    constexpr uint32_t kPtLoad = 1U;
+    constexpr uint32_t kPtDynamic = 2U;
+    constexpr uint32_t kPtInterp = 3U;
+    constexpr uint32_t kPtNote = 4U;
+    constexpr uint32_t kPtPhdr = 6U;
+    constexpr uint32_t kPtGnuStack = 0x6474E551U;
+    constexpr uint32_t kPtGnuRelro = 0x6474E552U;
+    constexpr uint32_t kPfX = 1U;
+    constexpr uint32_t kPfW = 2U;
+    constexpr uint32_t kPfR = 4U;
+
+    constexpr uint32_t kShtNull = 0U;
+    constexpr uint32_t kShtProgbits = 1U;
+    constexpr uint32_t kShtStrtab = 3U;
+    constexpr uint32_t kShtRela = 4U;
+    constexpr uint32_t kShtHash = 5U;
+    constexpr uint32_t kShtDynamic = 6U;
+    constexpr uint32_t kShtNote = 7U;
+    constexpr uint32_t kShtNobits = 8U;
+    constexpr uint32_t kShtDynsym = 11U;
+    constexpr uint64_t kShfWrite = 0x1ULL;
+    constexpr uint64_t kShfAlloc = 0x2ULL;
+    constexpr uint64_t kShfExecinstr = 0x4ULL;
+
+    constexpr uint64_t kDtNull = 0ULL;
+    constexpr uint64_t kDtNeeded = 1ULL;
+    constexpr uint64_t kDtHash = 4ULL;
+    constexpr uint64_t kDtStrtab = 5ULL;
+    constexpr uint64_t kDtSymtab = 6ULL;
+    constexpr uint64_t kDtRela = 7ULL;
+    constexpr uint64_t kDtRelasz = 8ULL;
+    constexpr uint64_t kDtRelaent = 9ULL;
+    constexpr uint64_t kDtStrsz = 10ULL;
+    constexpr uint64_t kDtSyment = 11ULL;
+    constexpr uint64_t kDtRunpath = 29ULL;
+    constexpr uint64_t kDtFlags = 30ULL;
+    constexpr uint64_t kDtFlags1 = 0x6FFFFFFBULL;
+    constexpr uint64_t kDfBindNow = 0x8ULL;
+    constexpr uint64_t kDf1Now = 0x1ULL;
+
+    constexpr uint8_t kStbGlobal = 1U;
+    constexpr uint8_t kSttFunc = 2U;
+    constexpr uint16_t kShnUndef = 0U;
+    constexpr uint32_t kRX86_64GlobDat = 6U;
+    constexpr uint32_t kRAArch64GlobDat = 1025U;
+
+    const std::string interpStr = !payload.dynamicLinker.empty()
+        ? payload.dynamicLinker
+        : (isFreeBsd
+               ? std::string("/libexec/ld-elf.so.1")
+               : (isArm64 ? std::string("/lib/ld-linux-aarch64.so.1") : std::string("/lib64/ld-linux-x86-64.so.2")));
+
+    // Deduplicate DT_NEEDED library names, always including default libc when external imports are present.
+    std::vector<std::string> neededLibs;
+    std::unordered_set<std::string> seenLibs;
+    for (const auto& raw : payload.linkLibs) {
+        const std::string norm = normalizeElfSoname(raw, isFreeBsd);
+        if (seenLibs.insert(norm).second) {
+            neededLibs.push_back(norm);
+        }
+    }
+    const std::string defaultLibc = isFreeBsd ? "libc.so.7" : "libc.so.6";
+    if ((neededLibs.empty() || !payload.externImportSyms.empty()) && seenLibs.insert(defaultLibc).second) {
+        neededLibs.push_back(defaultLibc);
+    }
+
+    std::string runpathStr;
+    for (size_t i = 0; i < payload.rpaths.size(); ++i) {
+        if (i > 0U) {
+            runpathStr.push_back(':');
+        }
+        runpathStr += payload.rpaths[i];
+    }
+    const bool hasRunpath = !runpathStr.empty();
+    const size_t symCount = payload.externImportSyms.size();
+    const bool hasImports = symCount > 0U;
+    const bool hasRodata = !payload.rodata.empty();
+    const bool hasData = !payload.data.empty();
+    const bool hasBss = payload.bssSize > 0U;
+
+    // Build .dynstr.
+    std::vector<uint8_t> dynstr;
+    dynstr.push_back(0U);
+    std::vector<uint32_t> libStrOffs;
+    libStrOffs.reserve(neededLibs.size());
+    for (const auto& lib : neededLibs) {
+        auto off = pushElfStrtab(dynstr, lib);
+        if (!off) {
+            return std::unexpected(off.error());
+        }
+        libStrOffs.push_back(*off);
+    }
+    uint32_t runpathStrOff = 0U;
+    if (hasRunpath) {
+        auto off = pushElfStrtab(dynstr, runpathStr);
+        if (!off) {
+            return std::unexpected(off.error());
+        }
+        runpathStrOff = *off;
+    }
+    std::vector<uint32_t> symStrOffs;
+    symStrOffs.reserve(symCount);
+    for (const auto& sym : payload.externImportSyms) {
+        auto off = pushElfStrtab(dynstr, sym);
+        if (!off) {
+            return std::unexpected(off.error());
+        }
+        symStrOffs.push_back(*off);
+    }
+
+    // SysV .hash table.
+    const uint32_t nchain = static_cast<uint32_t>(1U + symCount);
+    const uint32_t nbucket = nchain;
+    std::vector<uint32_t> buckets(nbucket, 0U);
+    std::vector<uint32_t> chains(nchain, 0U);
+    for (size_t i = 0; i < symCount; ++i) {
+        const uint32_t sidx = static_cast<uint32_t>(i + 1U);
+        const uint32_t b = sysvElfHash(payload.externImportSyms[i]) % nbucket;
+        chains[sidx] = buckets[b];
+        buckets[b] = sidx;
+    }
+
+    const uint16_t phnum = isFreeBsd ? 9U : 8U;
+    const uint64_t phdrOff = kEhdrSize;
+    const uint64_t phdrSize = static_cast<uint64_t>(phnum) * kPhdrSize;
+    const uint64_t interpOff = phdrOff + phdrSize;
+    const uint64_t interpLen = interpStr.size() + 1U;
+    uint64_t cursor = interpOff + interpLen;
+
+    uint64_t noteOff = 0ULL;
+    if (isFreeBsd) {
+        auto no = checkedAlignUpU64(cursor, 4ULL);
+        if (!no) {
+            return std::unexpected(no.error());
+        }
+        noteOff = *no;
+        cursor = noteOff + kFreeBsdAbiNoteSize;
+    }
+    auto hashOffExp = checkedAlignUpU64(cursor, 4ULL);
+    if (!hashOffExp) {
+        return std::unexpected(hashOffExp.error());
+    }
+    const uint64_t hashOff = *hashOffExp;
+    const uint64_t hashSize = (2ULL + nbucket + nchain) * 4ULL;
+    auto dynsymOffExp = checkedAlignUpU64(hashOff + hashSize, 8ULL);
+    if (!dynsymOffExp) {
+        return std::unexpected(dynsymOffExp.error());
+    }
+    const uint64_t dynsymOff = *dynsymOffExp;
+    const uint64_t dynsymSize = static_cast<uint64_t>(nchain) * kSymSize;
+    const uint64_t dynstrOff = dynsymOff + dynsymSize;
+    const uint64_t dynstrLen = dynstr.size();
+    cursor = dynstrOff + dynstrLen;
+
+    uint64_t relaOff = 0ULL;
+    uint64_t relaSize = 0ULL;
+    if (hasImports) {
+        auto ro = checkedAlignUpU64(cursor, 8ULL);
+        if (!ro) {
+            return std::unexpected(ro.error());
+        }
+        relaOff = *ro;
+        relaSize = static_cast<uint64_t>(symCount) * kRelaSize;
+        cursor = relaOff + relaSize;
+    }
+    uint64_t rodataOff = 0ULL;
+    if (hasRodata) {
+        auto ro = checkedAlignUpU64(cursor, 16ULL);
+        if (!ro) {
+            return std::unexpected(ro.error());
+        }
+        rodataOff = *ro;
+        cursor = rodataOff + payload.rodata.size();
+    }
+    const uint64_t roEnd = cursor;
+
+    // RX segment: .text + optional .plt
+    auto textOffExp = checkedAlignUpU64(roEnd, pageSize);
+    if (!textOffExp) {
+        return std::unexpected(textOffExp.error());
+    }
+    const uint64_t textOff = *textOffExp;
+    const uint64_t textLen = payload.text.size();
+    const uint64_t pltEntrySize = isArm64 ? 16ULL : 8ULL;
+    uint64_t pltOff = 0ULL;
+    uint64_t pltSize = 0ULL;
+    uint64_t rxEnd = textOff + textLen;
+    if (hasImports) {
+        auto po = checkedAlignUpU64(rxEnd, 16ULL);
+        if (!po) {
+            return std::unexpected(po.error());
+        }
+        pltOff = *po;
+        pltSize = static_cast<uint64_t>(symCount) * pltEntrySize;
+        rxEnd = pltOff + pltSize;
+    }
+
+    // RW segment: Full RELRO (.dynamic + .got padded to page boundary) followed by .data + .bss.
+    auto rwOffExp = checkedAlignUpU64(rxEnd, pageSize);
+    if (!rwOffExp) {
+        return std::unexpected(rwOffExp.error());
+    }
+    const uint64_t rwOff = *rwOffExp;
+    const uint64_t rwVaddr = kBaseVaddr + rwOff;
+    const uint64_t dynEntryCount = neededLibs.size() + (hasRunpath ? 1ULL : 0ULL) + (hasImports ? 3ULL : 0ULL) + 8ULL;
+    const uint64_t dynSize = dynEntryCount * 16ULL;
+    const uint64_t gotOff = rwOff + dynSize;
+    const uint64_t gotVaddr = kBaseVaddr + gotOff;
+    const uint64_t gotSize = static_cast<uint64_t>(symCount) * 8ULL;
+    auto relroEndExp = checkedAlignUpU64(dynSize + gotSize, pageSize);
+    if (!relroEndExp) {
+        return std::unexpected(relroEndExp.error());
+    }
+    const uint64_t relroEndInRw = *relroEndExp;
+    const uint64_t dataOff = rwOff + relroEndInRw;
+    const uint64_t dataVaddr = kBaseVaddr + dataOff;
+    const uint64_t bssOff = dataOff + payload.data.size();
+    const uint64_t bssVaddr = kBaseVaddr + bssOff;
+    const uint64_t rwFilesz = relroEndInRw + payload.data.size();
+    const uint64_t rwMemsz = rwFilesz + payload.bssSize;
+
+    const uint64_t textVaddr = kBaseVaddr + textOff;
+    const uint64_t pltVaddr = kBaseVaddr + pltOff;
+    const uint64_t rodataVaddr = kBaseVaddr + rodataOff;
+    const uint64_t entryVaddr = textVaddr + payload.entryOffset;
+
+    // Build .plt stubs targeting each import's .got slot.
+    std::vector<uint8_t> pltBytes;
+    pltBytes.reserve(static_cast<size_t>(pltSize));
+    for (size_t i = 0; i < symCount; ++i) {
+        const uint64_t stubVa = pltVaddr + (static_cast<uint64_t>(i) * pltEntrySize);
+        const uint64_t slotVa = gotVaddr + (static_cast<uint64_t>(i) * 8ULL);
+        if (isArm64) {
+            const int64_t pageDelta =
+                (static_cast<int64_t>(slotVa & ~0xFFFULL) - static_cast<int64_t>(stubVa & ~0xFFFULL)) >> 12;
+            if (pageDelta < -(1LL << 20) || pageDelta >= (1LL << 20)) {
+                return std::unexpected("AArch64 dynamic PLT ADRP page delta out of range");
+            }
+            const uint32_t imm = static_cast<uint32_t>(pageDelta);
+            const uint32_t adrpWord = 0x90000010U | ((imm & 0x3U) << 29U) | (((imm >> 2U) & 0x7FFFFU) << 5U);
+            const uint32_t pageOff = static_cast<uint32_t>(slotVa & 0xFFFULL);
+            const uint32_t ldrWord = 0xF9400210U | ((pageOff >> 3U) << 10U);
+            pushU32Le(pltBytes, adrpWord); // adrp x16, slot@PAGE
+            pushU32Le(pltBytes, ldrWord); // ldr x16, [x16, slot@PAGEOFF]
+            pushU32Le(pltBytes, 0xD61F0200U); // br x16
+            pushU32Le(pltBytes, 0xD503201FU); // nop
+        } else {
+            const int64_t disp = static_cast<int64_t>(slotVa) - static_cast<int64_t>(stubVa + 6ULL);
+            if (disp < std::numeric_limits<int32_t>::min() || disp > std::numeric_limits<int32_t>::max()) {
+                return std::unexpected("x86-64 dynamic PLT GOT displacement out of range");
+            }
+            pltBytes.push_back(0xFFU);
+            pltBytes.push_back(0x25U);
+            pushU32Le(pltBytes, static_cast<uint32_t>(static_cast<int32_t>(disp)));
+            pltBytes.push_back(0x66U);
+            pltBytes.push_back(0x90U);
+        }
+    }
+
+    // Patch .rodata, .data/.bss, and external call fixups in .text.
+    std::vector<uint8_t> text = payload.text;
+    const uint64_t rwUserSize = payload.data.size() + payload.bssSize;
+    if (isArm64) {
+        if (auto ok =
+                patchArm64RodataFixups(text, payload.arm64RodataFixups, textVaddr, rodataVaddr, payload.rodata.size());
+            !ok) {
+            return std::unexpected(ok.error());
+        }
+        if (auto ok = patchArm64RodataFixups(text, payload.arm64RwFixups, textVaddr, dataVaddr, rwUserSize); !ok) {
+            return std::unexpected(ok.error());
+        }
+        for (const auto& fx : payload.externCallFixups) {
+            if (fx.importIndex >= symCount || (fx.patchOffset & 3U) != 0U
+                || static_cast<uint64_t>(fx.patchOffset) + 4ULL > text.size()) {
+                return std::unexpected("AArch64 dynamic extern call fixup out of bounds");
+            }
+            const uint64_t placeVa = textVaddr + fx.patchOffset;
+            const uint64_t targetVa = pltVaddr + (static_cast<uint64_t>(fx.importIndex) * pltEntrySize);
+            const int64_t diffBytes = static_cast<int64_t>(targetVa) - static_cast<int64_t>(placeVa);
+            const int64_t diffInsns = diffBytes / 4LL;
+            if ((diffBytes & 3LL) != 0LL || diffInsns < -(1LL << 25) || diffInsns >= (1LL << 25)) {
+                return std::unexpected("AArch64 dynamic PLT BL target out of range");
+            }
+            const uint32_t word = readU32Le(text, fx.patchOffset);
+            patchU32Le(text, fx.patchOffset, (word & 0xFC000000U) | (static_cast<uint32_t>(diffInsns) & 0x03FFFFFFU));
+        }
+    } else {
+        if (auto ok =
+                patchX86RodataFixups(text, payload.x86RodataFixups, textVaddr, rodataVaddr, payload.rodata.size());
+            !ok) {
+            return std::unexpected(ok.error());
+        }
+        if (auto ok = patchX86RodataFixups(text, payload.x86RwFixups, textVaddr, dataVaddr, rwUserSize); !ok) {
+            return std::unexpected(ok.error());
+        }
+        for (const auto& fx : payload.externCallFixups) {
+            if (fx.importIndex >= symCount || static_cast<uint64_t>(fx.patchOffset) + 4ULL > text.size()
+                || static_cast<uint64_t>(fx.nextIpOffset) > text.size()) {
+                return std::unexpected("x86-64 dynamic extern call fixup out of bounds");
+            }
+            const uint64_t nextVa = textVaddr + fx.nextIpOffset;
+            const uint64_t targetVa = pltVaddr + (static_cast<uint64_t>(fx.importIndex) * pltEntrySize);
+            const int64_t disp = static_cast<int64_t>(targetVa) - static_cast<int64_t>(nextVa);
+            if (disp < std::numeric_limits<int32_t>::min() || disp > std::numeric_limits<int32_t>::max()) {
+                return std::unexpected("x86-64 dynamic PLT call displacement out of range");
+            }
+            patchU32Le(text, fx.patchOffset, static_cast<uint32_t>(static_cast<int32_t>(disp)));
+        }
+    }
+
+    // Build .shstrtab and section indices.
+    std::vector<uint8_t> shstrtab;
+    shstrtab.push_back(0U);
+    uint16_t secIdx = 1U;
+    const uint16_t secInterp = secIdx++;
+    const uint16_t secNote = isFreeBsd ? secIdx++ : 0U;
+    const uint16_t secHash = secIdx++;
+    const uint16_t secDynsym = secIdx++;
+    const uint16_t secDynstr = secIdx++;
+    const uint16_t secRelaDyn = hasImports ? secIdx++ : 0U;
+    const uint16_t secRodata = hasRodata ? secIdx++ : 0U;
+    const uint16_t secText = secIdx++;
+    const uint16_t secPlt = hasImports ? secIdx++ : 0U;
+    const uint16_t secDynamic = secIdx++;
+    const uint16_t secGot = hasImports ? secIdx++ : 0U;
+    const uint16_t secData = hasData ? secIdx++ : 0U;
+    const uint16_t secBss = hasBss ? secIdx++ : 0U;
+    const uint16_t secShstrtab = secIdx++;
+    const uint16_t shnum = secIdx;
+    (void)secInterp;
+    (void)secNote;
+    (void)secHash;
+    (void)secRelaDyn;
+    (void)secRodata;
+    (void)secText;
+    (void)secPlt;
+    (void)secDynamic;
+    (void)secGot;
+    (void)secData;
+    (void)secBss;
+
+    const auto shnInterp = pushElfStrtab(shstrtab, ".interp");
+    const auto shnNote = isFreeBsd ? pushElfStrtab(shstrtab, ".note.tag") : std::expected<uint32_t, std::string>(0U);
+    const auto shnHash = pushElfStrtab(shstrtab, ".hash");
+    const auto shnDynsym = pushElfStrtab(shstrtab, ".dynsym");
+    const auto shnDynstr = pushElfStrtab(shstrtab, ".dynstr");
+    const auto shnRelaDyn =
+        hasImports ? pushElfStrtab(shstrtab, ".rela.dyn") : std::expected<uint32_t, std::string>(0U);
+    const auto shnRodata = hasRodata ? pushElfStrtab(shstrtab, ".rodata") : std::expected<uint32_t, std::string>(0U);
+    const auto shnText = pushElfStrtab(shstrtab, ".text");
+    const auto shnPlt = hasImports ? pushElfStrtab(shstrtab, ".plt") : std::expected<uint32_t, std::string>(0U);
+    const auto shnDynamic = pushElfStrtab(shstrtab, ".dynamic");
+    const auto shnGot = hasImports ? pushElfStrtab(shstrtab, ".got") : std::expected<uint32_t, std::string>(0U);
+    const auto shnData = hasData ? pushElfStrtab(shstrtab, ".data") : std::expected<uint32_t, std::string>(0U);
+    const auto shnBss = hasBss ? pushElfStrtab(shstrtab, ".bss") : std::expected<uint32_t, std::string>(0U);
+    const auto shnShstrtab = pushElfStrtab(shstrtab, ".shstrtab");
+    if (!shnInterp || !shnNote || !shnHash || !shnDynsym || !shnDynstr || !shnRelaDyn || !shnRodata || !shnText
+        || !shnPlt || !shnDynamic || !shnGot || !shnData || !shnBss || !shnShstrtab) {
+        return std::unexpected("ELF64 dynamic .shstrtab overflow");
+    }
+
+    const uint64_t shstrOff = rwOff + rwFilesz;
+    auto shoffExp = checkedAlignUpU64(shstrOff + shstrtab.size(), 8ULL);
+    if (!shoffExp) {
+        return std::unexpected(shoffExp.error());
+    }
+    const uint64_t shoff = *shoffExp;
+
+    std::vector<uint8_t> out;
+    out.reserve(static_cast<size_t>(shoff + (static_cast<uint64_t>(shnum) * kShdrSize)));
+
+    // Elf64_Ehdr.
+    out.push_back(0x7FU);
+    out.push_back(static_cast<uint8_t>('E'));
+    out.push_back(static_cast<uint8_t>('L'));
+    out.push_back(static_cast<uint8_t>('F'));
+    out.push_back(2U);
+    out.push_back(1U);
+    out.push_back(1U);
+    out.push_back(static_cast<uint8_t>(osAbi));
+    for (int i = 0; i < 8; ++i) {
+        out.push_back(0U);
+    }
+    pushU16Le(out, kEtExec);
+    pushU16Le(out, isArm64 ? kEmAArch64 : kEmX86_64);
+    pushU32Le(out, 1U);
+    pushU64Le(out, entryVaddr);
+    pushU64Le(out, phdrOff);
+    pushU64Le(out, shoff);
+    pushU32Le(out, 0U);
+    pushU16Le(out, static_cast<uint16_t>(kEhdrSize));
+    pushU16Le(out, static_cast<uint16_t>(kPhdrSize));
+    pushU16Le(out, phnum);
+    pushU16Le(out, static_cast<uint16_t>(kShdrSize));
+    pushU16Le(out, shnum);
+    pushU16Le(out, secShstrtab);
+
+    // Program Headers.
+    pushElf64Phdr(out, kPtPhdr, kPfR, phdrOff, kBaseVaddr + phdrOff, phdrSize, phdrSize, 8ULL);
+    pushElf64Phdr(out, kPtInterp, kPfR, interpOff, kBaseVaddr + interpOff, interpLen, interpLen, 1ULL);
+    pushElf64Phdr(out, kPtLoad, kPfR, 0ULL, kBaseVaddr, roEnd, roEnd, pageSize);
+    pushElf64Phdr(out, kPtLoad, kPfR | kPfX, textOff, textVaddr, rxEnd - textOff, rxEnd - textOff, pageSize);
+    pushElf64Phdr(out, kPtLoad, kPfR | kPfW, rwOff, rwVaddr, rwFilesz, rwMemsz, pageSize);
+    pushElf64Phdr(out, kPtDynamic, kPfR | kPfW, rwOff, rwVaddr, dynSize, dynSize, 8ULL);
+    pushElf64Phdr(out, kPtGnuStack, kPfR | kPfW, 0ULL, 0ULL, 0ULL, 0ULL, 16ULL);
+    pushElf64Phdr(out, kPtGnuRelro, kPfR, rwOff, rwVaddr, relroEndInRw, relroEndInRw, 1ULL);
+    if (isFreeBsd) {
+        pushElf64Phdr(out, kPtNote, kPfR, noteOff, kBaseVaddr + noteOff, kFreeBsdAbiNoteSize, kFreeBsdAbiNoteSize,
+                      4ULL);
+    }
+
+    // .interp
+    padTo(out, static_cast<size_t>(interpOff));
+    out.insert(out.end(), interpStr.begin(), interpStr.end());
+    out.push_back(0U);
+
+    if (isFreeBsd) {
+        padTo(out, static_cast<size_t>(noteOff));
+        pushU32Le(out, 8U);
+        pushU32Le(out, 4U);
+        pushU32Le(out, kNtFreeBsdAbiTag);
+        pushFixedName(out, "FreeBSD", 8U);
+        pushU32Le(out, kFreeBsdAbiVersion);
+    }
+
+    // .hash
+    padTo(out, static_cast<size_t>(hashOff));
+    pushU32Le(out, nbucket);
+    pushU32Le(out, nchain);
+    for (uint32_t b : buckets) {
+        pushU32Le(out, b);
+    }
+    for (uint32_t c : chains) {
+        pushU32Le(out, c);
+    }
+
+    // .dynsym
+    padTo(out, static_cast<size_t>(dynsymOff));
+    pushElf64Sym(out, 0U, 0U, 0U, kShnUndef, 0ULL, 0ULL);
+    for (size_t i = 0; i < symCount; ++i) {
+        pushElf64Sym(out, symStrOffs[i], kStbGlobal, kSttFunc, kShnUndef, 0ULL, 0ULL);
+    }
+
+    // .dynstr
+    padTo(out, static_cast<size_t>(dynstrOff));
+    out.insert(out.end(), dynstr.begin(), dynstr.end());
+
+    // .rela.dyn
+    if (hasImports) {
+        padTo(out, static_cast<size_t>(relaOff));
+        const uint32_t globDat = isArm64 ? kRAArch64GlobDat : kRX86_64GlobDat;
+        for (size_t i = 0; i < symCount; ++i) {
+            const uint64_t rOff = gotVaddr + (static_cast<uint64_t>(i) * 8ULL);
+            const uint64_t rInfo = (static_cast<uint64_t>(i + 1U) << 32U) | static_cast<uint64_t>(globDat);
+            pushU64Le(out, rOff);
+            pushU64Le(out, rInfo);
+            pushU64Le(out, 0ULL);
+        }
+    }
+
+    // .rodata
+    if (hasRodata) {
+        padTo(out, static_cast<size_t>(rodataOff));
+        out.insert(out.end(), payload.rodata.begin(), payload.rodata.end());
+    }
+
+    // .text and .plt
+    padTo(out, static_cast<size_t>(textOff));
+    out.insert(out.end(), text.begin(), text.end());
+    if (hasImports) {
+        padTo(out, static_cast<size_t>(pltOff));
+        out.insert(out.end(), pltBytes.begin(), pltBytes.end());
+    }
+
+    // RW segment: .dynamic, .got (zeroed), RELRO padding, .data
+    padTo(out, static_cast<size_t>(rwOff));
+    for (uint32_t off : libStrOffs) {
+        pushDynEntry(out, kDtNeeded, off);
+    }
+    if (hasRunpath) {
+        pushDynEntry(out, kDtRunpath, runpathStrOff);
+    }
+    pushDynEntry(out, kDtHash, kBaseVaddr + hashOff);
+    pushDynEntry(out, kDtStrtab, kBaseVaddr + dynstrOff);
+    pushDynEntry(out, kDtSymtab, kBaseVaddr + dynsymOff);
+    pushDynEntry(out, kDtStrsz, dynstrLen);
+    pushDynEntry(out, kDtSyment, kSymSize);
+    if (hasImports) {
+        pushDynEntry(out, kDtRela, kBaseVaddr + relaOff);
+        pushDynEntry(out, kDtRelasz, relaSize);
+        pushDynEntry(out, kDtRelaent, kRelaSize);
+    }
+    pushDynEntry(out, kDtFlags, kDfBindNow);
+    pushDynEntry(out, kDtFlags1, kDf1Now);
+    pushDynEntry(out, kDtNull, 0ULL);
+
+    padTo(out, static_cast<size_t>(dataOff));
+    if (hasData) {
+        out.insert(out.end(), payload.data.begin(), payload.data.end());
+    }
+
+    // .shstrtab + section headers
+    padTo(out, static_cast<size_t>(shstrOff));
+    out.insert(out.end(), shstrtab.begin(), shstrtab.end());
+    padTo(out, static_cast<size_t>(shoff));
+
+    pushElf64Shdr(out, 0U, kShtNull, 0ULL, 0ULL, 0ULL, 0ULL, 0U, 0U, 0ULL, 0ULL);
+    pushElf64Shdr(out, *shnInterp, kShtProgbits, kShfAlloc, kBaseVaddr + interpOff, interpOff, interpLen, 0U, 0U, 1ULL,
+                  0ULL);
+    if (isFreeBsd) {
+        pushElf64Shdr(out, *shnNote, kShtNote, kShfAlloc, kBaseVaddr + noteOff, noteOff, kFreeBsdAbiNoteSize, 0U, 0U,
+                      4ULL, 0ULL);
+    }
+    pushElf64Shdr(out, *shnHash, kShtHash, kShfAlloc, kBaseVaddr + hashOff, hashOff, hashSize, secDynsym, 0U, 4ULL,
+                  4ULL);
+    pushElf64Shdr(out, *shnDynsym, kShtDynsym, kShfAlloc, kBaseVaddr + dynsymOff, dynsymOff, dynsymSize, secDynstr, 1U,
+                  8ULL, kSymSize);
+    pushElf64Shdr(out, *shnDynstr, kShtStrtab, kShfAlloc, kBaseVaddr + dynstrOff, dynstrOff, dynstrLen, 0U, 0U, 1ULL,
+                  0ULL);
+    if (hasImports) {
+        pushElf64Shdr(out, *shnRelaDyn, kShtRela, kShfAlloc, kBaseVaddr + relaOff, relaOff, relaSize, secDynsym, 0U,
+                      8ULL, kRelaSize);
+    }
+    if (hasRodata) {
+        pushElf64Shdr(out, *shnRodata, kShtProgbits, kShfAlloc, rodataVaddr, rodataOff, payload.rodata.size(), 0U, 0U,
+                      16ULL, 0ULL);
+    }
+    pushElf64Shdr(out, *shnText, kShtProgbits, kShfAlloc | kShfExecinstr, textVaddr, textOff, textLen, 0U, 0U, 16ULL,
+                  0ULL);
+    if (hasImports) {
+        pushElf64Shdr(out, *shnPlt, kShtProgbits, kShfAlloc | kShfExecinstr, pltVaddr, pltOff, pltSize, 0U, 0U, 16ULL,
+                      pltEntrySize);
+    }
+    pushElf64Shdr(out, *shnDynamic, kShtDynamic, kShfAlloc | kShfWrite, rwVaddr, rwOff, dynSize, secDynstr, 0U, 8ULL,
+                  16ULL);
+    if (hasImports) {
+        pushElf64Shdr(out, *shnGot, kShtProgbits, kShfAlloc | kShfWrite, gotVaddr, gotOff, gotSize, 0U, 0U, 8ULL, 8ULL);
+    }
+    if (hasData) {
+        pushElf64Shdr(out, *shnData, kShtProgbits, kShfAlloc | kShfWrite, dataVaddr, dataOff, payload.data.size(), 0U,
+                      0U, 8ULL, 0ULL);
+    }
+    if (hasBss) {
+        pushElf64Shdr(out, *shnBss, kShtNobits, kShfAlloc | kShfWrite, bssVaddr, bssOff, payload.bssSize, 0U, 0U, 8ULL,
+                      0ULL);
+    }
+    pushElf64Shdr(out, *shnShstrtab, kShtStrtab, 0ULL, 0ULL, shstrOff, shstrtab.size(), 0U, 0U, 1ULL, 0ULL);
 
     return out;
 }
@@ -2170,9 +2897,6 @@ std::expected<std::vector<uint8_t>, std::string> buildPe32PlusExecutable(const M
     if (auto ok = validateArchFixups(payload); !ok) {
         return std::unexpected(ok.error());
     }
-    if (!payload.data.empty() || payload.bssSize > 0U) {
-        return std::unexpected("PE32+ executable output does not support mutable .data or .bss sections");
-    }
     if (payload.text.empty() || payload.entryOffset >= payload.text.size()) {
         return std::unexpected("cannot build PE32+ executable with empty text or invalid entry offset");
     }
@@ -2187,7 +2911,118 @@ std::expected<std::vector<uint8_t>, std::string> buildPe32PlusExecutable(const M
     constexpr uint16_t kSubsystemConsole = 3U;
 
     const bool hasRdata = !payload.rodata.empty();
-    const uint16_t numSections = hasRdata ? 2U : 1U;
+    const bool hasImports = !payload.externImportSyms.empty();
+    const bool hasRw = !payload.data.empty() || payload.bssSize > 0U;
+
+    // Group imported symbols across DLLs (multi-DLL PE IAT support).
+    struct PeDllGroup
+    {
+        std::string dllName;
+        std::vector<uint32_t> importIndices;
+    };
+    std::vector<PeDllGroup> dllGroups;
+    if (hasImports) {
+        std::vector<std::string> candidateDlls;
+        std::unordered_set<std::string> seenLower;
+        auto addCandidateDll = [&](std::string_view rawLib) -> int {
+            const std::string norm = normalizePeDllName(rawLib);
+            const std::string low = objFmtToLowerAscii(norm);
+            if (seenLower.insert(low).second) {
+                candidateDlls.push_back(norm);
+                return static_cast<int>(candidateDlls.size() - 1U);
+            }
+            for (size_t i = 0; i < candidateDlls.size(); ++i) {
+                if (objFmtToLowerAscii(candidateDlls[i]) == low) {
+                    return static_cast<int>(i);
+                }
+            }
+            return 0;
+        };
+        for (const auto& lib : payload.linkLibs) {
+            (void)addCandidateDll(lib);
+        }
+        for (const auto& lib : payload.externImportLibs) {
+            if (!lib.empty()) {
+                (void)addCandidateDll(lib);
+            }
+        }
+        bool needAutoCrt = false;
+        bool needAutoK32 = false;
+        for (size_t si = 0; si < payload.externImportSyms.size(); ++si) {
+            const bool hasExplicit = si < payload.externImportLibs.size() && !payload.externImportLibs[si].empty();
+            if (!hasExplicit) {
+                if (isKnownWindowsKernel32Symbol(payload.externImportSyms[si])) {
+                    needAutoK32 = true;
+                } else if (isKnownWindowsCrtSymbol(payload.externImportSyms[si])) {
+                    needAutoCrt = true;
+                }
+            }
+        }
+        if (needAutoK32 && !seenLower.contains("kernel32.dll")) {
+            (void)addCandidateDll("kernel32.dll");
+        }
+        if (needAutoCrt && !seenLower.contains("msvcrt.dll") && !seenLower.contains("ucrtbase.dll")) {
+            (void)addCandidateDll("msvcrt.dll");
+        }
+        if (candidateDlls.empty()) {
+            (void)addCandidateDll("kernel32.dll");
+        }
+        auto findDllIdx = [&](std::string_view needleLower) -> int {
+            for (size_t i = 0; i < candidateDlls.size(); ++i) {
+                if (objFmtToLowerAscii(candidateDlls[i]) == needleLower) {
+                    return static_cast<int>(i);
+                }
+            }
+            return -1;
+        };
+        const int k32Idx = findDllIdx("kernel32.dll");
+        int crtIdx = findDllIdx("msvcrt.dll");
+        if (crtIdx < 0) {
+            crtIdx = findDllIdx("ucrtbase.dll");
+        }
+        int fallbackIdx = 0;
+        for (size_t i = 0; i < candidateDlls.size(); ++i) {
+            const std::string low = objFmtToLowerAscii(candidateDlls[i]);
+            if (low != "kernel32.dll" && low != "msvcrt.dll" && low != "ucrtbase.dll") {
+                fallbackIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        std::vector<std::vector<uint32_t>> buckets(candidateDlls.size());
+        for (uint32_t si = 0; si < payload.externImportSyms.size(); ++si) {
+            const std::string& sym = payload.externImportSyms[si];
+            int targetDll = fallbackIdx;
+            if (si < payload.externImportLibs.size() && !payload.externImportLibs[si].empty()) {
+                const int explicitIdx =
+                    findDllIdx(objFmtToLowerAscii(normalizePeDllName(payload.externImportLibs[si])));
+                if (explicitIdx >= 0) {
+                    targetDll = explicitIdx;
+                }
+            } else if (isKnownWindowsKernel32Symbol(sym) && k32Idx >= 0) {
+                targetDll = k32Idx;
+            } else if (isKnownWindowsCrtSymbol(sym) && crtIdx >= 0) {
+                targetDll = crtIdx;
+            }
+            buckets[static_cast<size_t>(targetDll)].push_back(si);
+        }
+        for (size_t i = 0; i < candidateDlls.size(); ++i) {
+            if (!buckets[i].empty()) {
+                dllGroups.push_back(PeDllGroup{candidateDlls[i], std::move(buckets[i])});
+            }
+        }
+    }
+
+    uint16_t numSections = 1U;
+    if (hasRdata) {
+        ++numSections;
+    }
+    if (hasImports) {
+        ++numSections;
+    }
+    if (hasRw) {
+        ++numSections;
+    }
+
     const uint64_t headersEnd =
         kPeOffset + 4ULL + 20ULL + kOptHeaderSize + (static_cast<uint64_t>(numSections) * 40ULL);
     const auto sizeOfHeadersExp = checkedAlignUpU64(headersEnd, kFileAlign);
@@ -2248,6 +3083,150 @@ std::expected<std::vector<uint8_t>, std::string> buildPe32PlusExecutable(const M
         lastRawEnd = static_cast<uint64_t>(rdataRawOff) + rdataRawSize;
     }
 
+    // Optional .idata section containing Import Directory Table, IAT, ILT, Hint/Name table, and DLL strings.
+    uint32_t idataRva = 0U;
+    uint32_t idataVirtualSize = 0U;
+    uint32_t idataRawSize = 0U;
+    uint32_t idataRawOff = 0U;
+    uint32_t importDirRva = 0U;
+    uint32_t importDirSize = 0U;
+    uint32_t iatDirRva = 0U;
+    uint32_t iatDirSize = 0U;
+    std::vector<uint8_t> idataBytes;
+    std::vector<uint32_t> symIatRva(payload.externImportSyms.size(), 0U);
+
+    if (hasImports) {
+        const auto idataRva64 = checkedAlignUpU64(lastEndRva, kSectionAlign);
+        if (!idataRva64) {
+            return std::unexpected(idataRva64.error());
+        }
+        const auto idataRvaExp = checkedU32(*idataRva64, "PE .idata RVA");
+        if (!idataRvaExp) {
+            return std::unexpected(idataRvaExp.error());
+        }
+        idataRva = *idataRvaExp;
+
+        // Layout inside .idata:
+        //   [0 .. importDirSize)     : IMAGE_IMPORT_DESCRIPTOR[dllGroups.size() + 1]
+        //   [iatOff .. iltOff)       : IAT (8-byte thunks + 8-byte null per DLL)
+        //   [iltOff .. hintsOff)     : ILT (8-byte thunks + 8-byte null per DLL)
+        //   [hintsOff .. namesOff)   : IMAGE_IMPORT_BY_NAME entries (2-byte aligned)
+        //   [namesOff .. end)        : NUL-terminated DLL name strings
+        importDirRva = idataRva;
+        importDirSize = static_cast<uint32_t>((dllGroups.size() + 1U) * 20U);
+        const uint32_t iatOff = NativeUtil::alignUpU32(importDirSize, 8U);
+        uint32_t totalThunks = 0U;
+        for (const auto& grp : dllGroups) {
+            totalThunks += static_cast<uint32_t>(grp.importIndices.size() + 1U);
+        }
+        const uint32_t iatBytes = totalThunks * 8U;
+        const uint32_t iltOff = iatOff + iatBytes;
+        const uint32_t hintsOff = iltOff + iatBytes;
+
+        iatDirRva = idataRva + iatOff;
+        iatDirSize = iatBytes;
+
+        std::vector<uint8_t> hintsBlob;
+        std::vector<uint32_t> symHintRva(payload.externImportSyms.size(), 0U);
+        for (uint32_t si = 0; si < payload.externImportSyms.size(); ++si) {
+            if ((hintsBlob.size() & 1U) != 0U) {
+                hintsBlob.push_back(0U);
+            }
+            symHintRva[si] = idataRva + hintsOff + static_cast<uint32_t>(hintsBlob.size());
+            pushU16Le(hintsBlob, 0U); // Hint
+            const auto& nm = payload.externImportSyms[si];
+            hintsBlob.insert(hintsBlob.end(), nm.begin(), nm.end());
+            hintsBlob.push_back(0U);
+        }
+        if ((hintsBlob.size() & 1U) != 0U) {
+            hintsBlob.push_back(0U);
+        }
+        const uint32_t dllNamesOff = hintsOff + static_cast<uint32_t>(hintsBlob.size());
+        std::vector<uint8_t> dllNamesBlob;
+        std::vector<uint32_t> dllNameRvas(dllGroups.size(), 0U);
+        for (size_t gi = 0; gi < dllGroups.size(); ++gi) {
+            dllNameRvas[gi] = idataRva + dllNamesOff + static_cast<uint32_t>(dllNamesBlob.size());
+            const auto& dn = dllGroups[gi].dllName;
+            dllNamesBlob.insert(dllNamesBlob.end(), dn.begin(), dn.end());
+            dllNamesBlob.push_back(0U);
+        }
+
+        const uint32_t totalIdata = dllNamesOff + static_cast<uint32_t>(dllNamesBlob.size());
+        idataBytes.assign(totalIdata, 0U);
+
+        uint32_t curThunkOff = 0U;
+        for (size_t gi = 0; gi < dllGroups.size(); ++gi) {
+            const uint32_t descOff = static_cast<uint32_t>(gi * 20U);
+            const uint32_t grpIltRva = idataRva + iltOff + curThunkOff;
+            const uint32_t grpIatRva = idataRva + iatOff + curThunkOff;
+            patchU32Le(idataBytes, descOff + 0U, grpIltRva); // OriginalFirstThunk
+            patchU32Le(idataBytes, descOff + 4U, 0U); // TimeDateStamp
+            patchU32Le(idataBytes, descOff + 8U, 0U); // ForwarderChain
+            patchU32Le(idataBytes, descOff + 12U, dllNameRvas[gi]); // Name RVA
+            patchU32Le(idataBytes, descOff + 16U, grpIatRva); // FirstThunk
+
+            for (uint32_t si : dllGroups[gi].importIndices) {
+                symIatRva[si] = idataRva + iatOff + curThunkOff;
+                patchU64Le(idataBytes, iatOff + curThunkOff, symHintRva[si]);
+                patchU64Le(idataBytes, iltOff + curThunkOff, symHintRva[si]);
+                curThunkOff += 8U;
+            }
+            curThunkOff += 8U; // Null terminator thunk
+        }
+        std::memcpy(idataBytes.data() + hintsOff, hintsBlob.data(), hintsBlob.size());
+        std::memcpy(idataBytes.data() + dllNamesOff, dllNamesBlob.data(), dllNamesBlob.size());
+
+        idataVirtualSize = static_cast<uint32_t>(idataBytes.size());
+        const auto idataRawSize64 = checkedAlignUpU64(idataVirtualSize, kFileAlign);
+        if (!idataRawSize64) {
+            return std::unexpected(idataRawSize64.error());
+        }
+        const auto idataRawSizeExp = checkedU32(*idataRawSize64, "PE .idata SizeOfRawData");
+        const auto idataRawOffExp = checkedU32(lastRawEnd, "PE .idata PointerToRawData");
+        if (!idataRawSizeExp || !idataRawOffExp) {
+            return std::unexpected("PE .idata offset overflow");
+        }
+        idataRawSize = *idataRawSizeExp;
+        idataRawOff = *idataRawOffExp;
+        lastEndRva = static_cast<uint64_t>(idataRva) + idataVirtualSize;
+        lastRawEnd = static_cast<uint64_t>(idataRawOff) + idataRawSize;
+    }
+
+    // Optional .data / .bss section.
+    uint32_t rwRva = 0U;
+    uint32_t rwVirtualSize = 0U;
+    uint32_t rwRawSize = 0U;
+    uint32_t rwRawOff = 0U;
+    const uint64_t rwMemSize = payload.data.size() + payload.bssSize;
+    if (hasRw) {
+        const auto rwRva64 = checkedAlignUpU64(lastEndRva, kSectionAlign);
+        if (!rwRva64) {
+            return std::unexpected(rwRva64.error());
+        }
+        const auto rwRvaExp = checkedU32(*rwRva64, "PE .bss RVA");
+        const auto rwVSizeExp = checkedU32(rwMemSize, "PE .bss VirtualSize");
+        if (!rwRvaExp || !rwVSizeExp) {
+            return std::unexpected("PE .bss size overflow");
+        }
+        rwRva = *rwRvaExp;
+        rwVirtualSize = *rwVSizeExp;
+        if (!payload.data.empty()) {
+            const auto rwRawSize64 = checkedAlignUpU64(payload.data.size(), kFileAlign);
+            if (!rwRawSize64) {
+                return std::unexpected(rwRawSize64.error());
+            }
+            const auto rwRawSizeExp = checkedU32(*rwRawSize64, "PE .data SizeOfRawData");
+            const auto rwRawOffExp = checkedU32(lastRawEnd, "PE .data PointerToRawData");
+            if (!rwRawSizeExp || !rwRawOffExp) {
+                return std::unexpected("PE .data offset overflow");
+            }
+            rwRawSize = *rwRawSizeExp;
+            rwRawOff = *rwRawOffExp;
+            lastRawEnd = static_cast<uint64_t>(rwRawOff) + rwRawSize;
+        }
+        lastEndRva = static_cast<uint64_t>(rwRva) + rwVirtualSize;
+    }
+
     const auto sizeOfImage64 = checkedAlignUpU64(lastEndRva, kSectionAlign);
     if (!sizeOfImage64 || *sizeOfImage64 >= 0x80000000ULL) {
         return std::unexpected("PE SizeOfImage exceeds 2 GiB PE32+ limit");
@@ -2263,6 +3242,23 @@ std::expected<std::vector<uint8_t>, std::string> buildPe32PlusExecutable(const M
                                        payload.rodata.size());
         !ok) {
         return std::unexpected(ok.error());
+    }
+    if (auto ok = patchX86RodataFixups(text, payload.x86RwFixups, kImageBase + textRva, kImageBase + rwRva, rwMemSize);
+        !ok) {
+        return std::unexpected(ok.error());
+    }
+    for (const auto& fx : payload.externCallFixups) {
+        if (fx.importIndex >= symIatRva.size() || symIatRva[fx.importIndex] == 0U
+            || static_cast<uint64_t>(fx.patchOffset) + 4ULL > text.size()
+            || static_cast<uint64_t>(fx.nextIpOffset) > text.size()) {
+            return std::unexpected("PE extern IAT call fixup out of bounds");
+        }
+        const int64_t disp =
+            static_cast<int64_t>(symIatRva[fx.importIndex]) - static_cast<int64_t>(textRva + fx.nextIpOffset);
+        if (disp < std::numeric_limits<int32_t>::min() || disp > std::numeric_limits<int32_t>::max()) {
+            return std::unexpected("PE IAT call displacement out of 32-bit range");
+        }
+        patchU32Le(text, fx.patchOffset, static_cast<uint32_t>(static_cast<int32_t>(disp)));
     }
 
     std::vector<uint8_t> out;
@@ -2294,8 +3290,8 @@ std::expected<std::vector<uint8_t>, std::string> buildPe32PlusExecutable(const M
     out.push_back(14U);
     out.push_back(0U);
     pushU32Le(out, textRawSize);
-    pushU32Le(out, rdataRawSize);
-    pushU32Le(out, 0U);
+    pushU32Le(out, rdataRawSize + idataRawSize + rwRawSize);
+    pushU32Le(out, hasRw && payload.data.empty() ? rwVirtualSize : 0U);
     pushU32Le(out, textRva + payload.entryOffset);
     pushU32Le(out, textRva);
     pushU64Le(out, kImageBase);
@@ -2320,7 +3316,15 @@ std::expected<std::vector<uint8_t>, std::string> buildPe32PlusExecutable(const M
     pushU32Le(out, 0U);
     pushU32Le(out, 16U);
     for (int i = 0; i < 16; ++i) {
-        pushU64Le(out, 0ULL);
+        if (i == 1 && hasImports) {
+            pushU32Le(out, importDirRva);
+            pushU32Le(out, importDirSize);
+        } else if (i == 12 && hasImports) {
+            pushU32Le(out, iatDirRva);
+            pushU32Le(out, iatDirSize);
+        } else {
+            pushU64Le(out, 0ULL);
+        }
     }
 
     // Section header: .text (40 bytes).
@@ -2348,6 +3352,32 @@ std::expected<std::vector<uint8_t>, std::string> buildPe32PlusExecutable(const M
         pushU32Le(out, 0x40000040U);
     }
 
+    if (hasImports) {
+        pushFixedName(out, ".idata", 8U);
+        pushU32Le(out, idataVirtualSize);
+        pushU32Le(out, idataRva);
+        pushU32Le(out, idataRawSize);
+        pushU32Le(out, idataRawOff);
+        pushU32Le(out, 0U);
+        pushU32Le(out, 0U);
+        pushU16Le(out, 0U);
+        pushU16Le(out, 0U);
+        pushU32Le(out, 0xC0000040U); // CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE
+    }
+
+    if (hasRw) {
+        pushFixedName(out, payload.data.empty() ? ".bss" : ".data", 8U);
+        pushU32Le(out, rwVirtualSize);
+        pushU32Le(out, rwRva);
+        pushU32Le(out, rwRawSize);
+        pushU32Le(out, rwRawOff);
+        pushU32Le(out, 0U);
+        pushU32Le(out, 0U);
+        pushU16Le(out, 0U);
+        pushU16Le(out, 0U);
+        pushU32Le(out, payload.data.empty() ? 0xC0000080U : 0xC0000040U);
+    }
+
     padTo(out, textRawOff);
     out.insert(out.end(), text.begin(), text.end());
     padTo(out, static_cast<size_t>(textRawOff) + textRawSize);
@@ -2356,6 +3386,18 @@ std::expected<std::vector<uint8_t>, std::string> buildPe32PlusExecutable(const M
         padTo(out, rdataRawOff);
         out.insert(out.end(), payload.rodata.begin(), payload.rodata.end());
         padTo(out, static_cast<size_t>(rdataRawOff) + rdataRawSize);
+    }
+
+    if (hasImports) {
+        padTo(out, idataRawOff);
+        out.insert(out.end(), idataBytes.begin(), idataBytes.end());
+        padTo(out, static_cast<size_t>(idataRawOff) + idataRawSize);
+    }
+
+    if (hasRw && !payload.data.empty()) {
+        padTo(out, rwRawOff);
+        out.insert(out.end(), payload.data.begin(), payload.data.end());
+        padTo(out, static_cast<size_t>(rwRawOff) + rwRawSize);
     }
 
     return out;
@@ -2371,13 +3413,12 @@ std::expected<std::vector<uint8_t>, std::string> buildCoffObject(const MachineCo
     if (auto ok = validateArchFixups(payload); !ok) {
         return std::unexpected(ok.error());
     }
-    if (!payload.data.empty() || payload.bssSize > 0U) {
-        return std::unexpected("COFF object output does not support mutable .data or .bss sections");
-    }
     if (payload.text.empty()) {
         return std::unexpected("cannot build COFF object with empty text");
     }
-    if (payload.x86RodataFixups.size() > 0xFFFFU) {
+    const size_t totalRelocs =
+        payload.x86RodataFixups.size() + payload.x86RwFixups.size() + payload.externCallFixups.size();
+    if (totalRelocs > 0xFFFFU) {
         return std::unexpected("COFF .text relocation count exceeds 16-bit limit");
     }
 
@@ -2385,11 +3426,28 @@ std::expected<std::vector<uint8_t>, std::string> buildCoffObject(const MachineCo
     constexpr uint16_t kRelAmd64Rel32 = 0x0004U;
 
     const bool hasRdata = !payload.rodata.empty();
+    const bool hasRw = !payload.data.empty() || payload.bssSize > 0U;
     if (!payload.x86RodataFixups.empty() && !hasRdata) {
         return std::unexpected("COFF .rodata fixup references empty .rdata section");
     }
+    if (!payload.x86RwFixups.empty() && !hasRw) {
+        return std::unexpected("COFF .bss/.data fixup references empty RW section");
+    }
 
-    const uint16_t numSections = hasRdata ? 2U : 1U;
+    uint16_t numSections = 1U;
+    uint16_t rdataSecNum = 0U;
+    uint16_t rwSecNum = 0U;
+    uint32_t rdataSymIdx = 0U;
+    uint32_t rwSymIdx = 0U;
+    if (hasRdata) {
+        rdataSecNum = ++numSections;
+        rdataSymIdx = static_cast<uint32_t>(rdataSecNum - 1U);
+    }
+    if (hasRw) {
+        rwSecNum = ++numSections;
+        rwSymIdx = static_cast<uint32_t>(rwSecNum - 1U);
+    }
+
     const uint64_t textRawOff64 = 20ULL + (static_cast<uint64_t>(numSections) * 40ULL);
     const auto textRawSizeExp = checkedU32(payload.text.size(), "COFF .text SizeOfRawData");
     if (!textRawSizeExp) {
@@ -2398,10 +3456,26 @@ std::expected<std::vector<uint8_t>, std::string> buildCoffObject(const MachineCo
     const uint32_t textRawOff = static_cast<uint32_t>(textRawOff64);
     const uint32_t textRawSize = *textRawSizeExp;
 
-    // Validate fixups and patch in-section rodata offset addend for COFF REL32 relocations.
+    // Build symbol indices: [section syms] [defined syms] [extern undef syms].
+    const uint32_t sectionSymCount = static_cast<uint32_t>(numSections);
+    const uint32_t firstExternSymIdx = sectionSymCount + static_cast<uint32_t>(payload.symbols.size());
+    const auto totalSymCountExp =
+        checkedU32(static_cast<uint64_t>(firstExternSymIdx) + payload.externImportSyms.size(), "COFF NumberOfSymbols");
+    if (!totalSymCountExp) {
+        return std::unexpected(totalSymCountExp.error());
+    }
+    const uint32_t totalSymCount = *totalSymCountExp;
+
+    // Validate fixups and build COFF IMAGE_RELOCATION records.
+    struct CoffRelocEntry
+    {
+        uint32_t vaddr = 0;
+        uint32_t symIdx = 0;
+        uint16_t type = 0;
+    };
     std::vector<uint8_t> text = payload.text;
-    std::vector<uint16_t> relocTypes;
-    relocTypes.reserve(payload.x86RodataFixups.size());
+    std::vector<CoffRelocEntry> relocs;
+    relocs.reserve(totalRelocs);
     for (const auto& fx : payload.x86RodataFixups) {
         if (fx.rodataOffset > payload.rodata.size() || static_cast<uint64_t>(fx.patchOffset) + 4ULL > text.size()
             || static_cast<uint64_t>(fx.nextIpOffset) > text.size()
@@ -2412,30 +3486,84 @@ std::expected<std::vector<uint8_t>, std::string> buildCoffObject(const MachineCo
         if (delta > 5ULL) {
             return std::unexpected("COFF REL32 relocation trailing immediate exceeds 5 bytes");
         }
-        relocTypes.push_back(static_cast<uint16_t>(kRelAmd64Rel32 + delta));
+        relocs.push_back(CoffRelocEntry{fx.patchOffset, rdataSymIdx, static_cast<uint16_t>(kRelAmd64Rel32 + delta)});
         patchU32Le(text, fx.patchOffset, fx.rodataOffset);
     }
+    const uint64_t rwSize = payload.data.size() + payload.bssSize;
+    for (const auto& fx : payload.x86RwFixups) {
+        if (fx.rodataOffset > rwSize || static_cast<uint64_t>(fx.patchOffset) + 4ULL > text.size()
+            || static_cast<uint64_t>(fx.nextIpOffset) > text.size()
+            || static_cast<uint64_t>(fx.nextIpOffset) < static_cast<uint64_t>(fx.patchOffset) + 4ULL) {
+            return std::unexpected("COFF .bss/.data relocation is out of bounds");
+        }
+        const uint64_t delta = static_cast<uint64_t>(fx.nextIpOffset) - (static_cast<uint64_t>(fx.patchOffset) + 4ULL);
+        if (delta > 5ULL) {
+            return std::unexpected("COFF RW REL32 relocation trailing immediate exceeds 5 bytes");
+        }
+        relocs.push_back(CoffRelocEntry{fx.patchOffset, rwSymIdx, static_cast<uint16_t>(kRelAmd64Rel32 + delta)});
+        patchU32Le(text, fx.patchOffset, fx.rodataOffset);
+    }
+    for (const auto& fx : payload.externCallFixups) {
+        if (fx.importIndex >= payload.externImportSyms.size()
+            || static_cast<uint64_t>(fx.patchOffset) + 4ULL > text.size()
+            || static_cast<uint64_t>(fx.nextIpOffset) != static_cast<uint64_t>(fx.patchOffset) + 4ULL) {
+            return std::unexpected("COFF extern call relocation is out of bounds");
+        }
+        relocs.push_back(CoffRelocEntry{fx.patchOffset, firstExternSymIdx + fx.importIndex, kRelAmd64Rel32});
+        patchU32Le(text, fx.patchOffset, 0U);
+    }
 
-    const uint64_t relocBytes = static_cast<uint64_t>(payload.x86RodataFixups.size()) * 10ULL;
-    const uint64_t textRelocOff64 = payload.x86RodataFixups.empty() ? 0ULL : (textRawOff64 + textRawSize);
-    const uint64_t afterText = textRawOff64 + textRawSize + relocBytes;
-    const auto rdataRawOff64 =
-        hasRdata ? checkedAlignUpU64(afterText, 16ULL) : std::expected<uint64_t, std::string>(0ULL);
-    if (!rdataRawOff64) {
-        return std::unexpected(rdataRawOff64.error());
+    const uint64_t relocBytes = static_cast<uint64_t>(relocs.size()) * 10ULL;
+    const uint64_t textRelocOff64 = relocs.empty() ? 0ULL : (textRawOff64 + textRawSize);
+    uint64_t cursor = textRawOff64 + textRawSize + relocBytes;
+
+    uint32_t rdataRawOff = 0U;
+    uint32_t rdataRawSize = 0U;
+    if (hasRdata) {
+        const auto roOff64 = checkedAlignUpU64(cursor, 16ULL);
+        if (!roOff64) {
+            return std::unexpected(roOff64.error());
+        }
+        const auto roSizeExp = checkedU32(payload.rodata.size(), "COFF .rdata SizeOfRawData");
+        const auto roOffExp = checkedU32(*roOff64, "COFF .rdata PointerToRawData");
+        if (!roSizeExp || !roOffExp) {
+            return std::unexpected("COFF .rdata offset overflow");
+        }
+        rdataRawOff = *roOffExp;
+        rdataRawSize = *roSizeExp;
+        cursor = *roOff64 + rdataRawSize;
     }
-    const auto rdataRawSizeExp = checkedU32(payload.rodata.size(), "COFF .rdata SizeOfRawData");
-    const auto rdataRawOffExp = checkedU32(*rdataRawOff64, "COFF .rdata PointerToRawData");
+
+    uint32_t rwRawOff = 0U;
+    uint32_t rwRawSize = 0U;
+    const bool rwIsBssOnly = hasRw && payload.data.empty();
+    if (hasRw) {
+        const auto rwSzExp = checkedU32(rwSize, "COFF .bss/.data SizeOfRawData");
+        if (!rwSzExp) {
+            return std::unexpected(rwSzExp.error());
+        }
+        rwRawSize = *rwSzExp;
+        if (!rwIsBssOnly) {
+            const auto rwOff64 = checkedAlignUpU64(cursor, 16ULL);
+            if (!rwOff64) {
+                return std::unexpected(rwOff64.error());
+            }
+            const auto rwOffExp = checkedU32(*rwOff64, "COFF .data PointerToRawData");
+            if (!rwOffExp) {
+                return std::unexpected(rwOffExp.error());
+            }
+            rwRawOff = *rwOffExp;
+            cursor = *rwOff64 + rwRawSize;
+        }
+    }
+
     const auto textRelocOffExp = checkedU32(textRelocOff64, "COFF .text PointerToRelocations");
-    if (!rdataRawSizeExp || !rdataRawOffExp || !textRelocOffExp) {
-        return std::unexpected("COFF section offset overflow");
+    if (!textRelocOffExp) {
+        return std::unexpected(textRelocOffExp.error());
     }
-    const uint32_t rdataRawOff = *rdataRawOffExp;
-    const uint32_t rdataRawSize = *rdataRawSizeExp;
     const uint32_t textRelocOff = *textRelocOffExp;
 
-    const uint64_t beforeSymtab = hasRdata ? (*rdataRawOff64 + rdataRawSize) : afterText;
-    const auto symtabOff64 = checkedAlignUpU64(beforeSymtab, 4ULL);
+    const auto symtabOff64 = checkedAlignUpU64(cursor, 4ULL);
     if (!symtabOff64) {
         return std::unexpected(symtabOff64.error());
     }
@@ -2445,16 +3573,8 @@ std::expected<std::vector<uint8_t>, std::string> buildCoffObject(const MachineCo
     }
     const uint32_t symtabOff = *symtabOffExp;
 
-    // Build symbol table entries: section symbols (.text, optional .rdata) + defined symbols.
-    const uint64_t sectionSymCount = hasRdata ? 2ULL : 1ULL;
-    const auto totalSymCountExp = checkedU32(sectionSymCount + payload.symbols.size(), "COFF NumberOfSymbols");
-    if (!totalSymCountExp) {
-        return std::unexpected(totalSymCountExp.error());
-    }
-    const uint32_t totalSymCount = *totalSymCountExp;
-
     std::vector<uint8_t> strtab;
-    pushU32Le(strtab, 4U); // String table byte size placeholder.
+    pushU32Le(strtab, 4U);
 
     std::vector<uint8_t> symtab;
     symtab.reserve(static_cast<size_t>(totalSymCount) * 18U);
@@ -2485,7 +3605,12 @@ std::expected<std::vector<uint8_t>, std::string> buildCoffObject(const MachineCo
         return std::unexpected(ok.error());
     }
     if (hasRdata) {
-        if (auto ok = pushCoffSym(".rdata", 0U, 2, 0U, 3U); !ok) {
+        if (auto ok = pushCoffSym(".rdata", 0U, static_cast<int16_t>(rdataSecNum), 0U, 3U); !ok) {
+            return std::unexpected(ok.error());
+        }
+    }
+    if (hasRw) {
+        if (auto ok = pushCoffSym(rwIsBssOnly ? ".bss" : ".data", 0U, static_cast<int16_t>(rwSecNum), 0U, 3U); !ok) {
             return std::unexpected(ok.error());
         }
     }
@@ -2494,6 +3619,11 @@ std::expected<std::vector<uint8_t>, std::string> buildCoffObject(const MachineCo
             return std::unexpected("COFF symbol offset exceeds .text size");
         }
         if (auto ok = pushCoffSym(sym.name, sym.offset, 1, 0x0020U, sym.isGlobal ? 2U : 3U); !ok) {
+            return std::unexpected(ok.error());
+        }
+    }
+    for (const auto& extName : payload.externImportSyms) {
+        if (auto ok = pushCoffSym(extName, 0U, 0, 0x0020U, 2U); !ok) {
             return std::unexpected(ok.error());
         }
     }
@@ -2523,7 +3653,7 @@ std::expected<std::vector<uint8_t>, std::string> buildCoffObject(const MachineCo
     pushU32Le(out, textRawOff);
     pushU32Le(out, textRelocOff);
     pushU32Le(out, 0U);
-    pushU16Le(out, static_cast<uint16_t>(payload.x86RodataFixups.size()));
+    pushU16Le(out, static_cast<uint16_t>(relocs.size()));
     pushU16Le(out, 0U);
     pushU32Le(out, 0x60500020U); // CNT_CODE | ALIGN_16BYTES | MEM_EXECUTE | MEM_READ
 
@@ -2540,19 +3670,39 @@ std::expected<std::vector<uint8_t>, std::string> buildCoffObject(const MachineCo
         pushU32Le(out, 0x40500040U); // CNT_INITIALIZED_DATA | ALIGN_16BYTES | MEM_READ
     }
 
+    if (hasRw) {
+        pushFixedName(out, rwIsBssOnly ? ".bss" : ".data", 8U);
+        pushU32Le(out, 0U);
+        pushU32Le(out, 0U);
+        pushU32Le(out, rwRawSize);
+        pushU32Le(out, rwRawOff);
+        pushU32Le(out, 0U);
+        pushU32Le(out, 0U);
+        pushU16Le(out, 0U);
+        pushU16Le(out, 0U);
+        pushU32Le(out, rwIsBssOnly ? 0xC0500080U : 0xC0500040U);
+    }
+
     padTo(out, textRawOff);
     out.insert(out.end(), text.begin(), text.end());
 
-    // IMAGE_RELOCATION entries (10 bytes each), targeting symbol index 1 (.rdata).
-    for (size_t i = 0; i < payload.x86RodataFixups.size(); ++i) {
-        pushU32Le(out, payload.x86RodataFixups[i].patchOffset);
-        pushU32Le(out, 1U); // Symbol index of .rdata section symbol
-        pushU16Le(out, relocTypes[i]);
+    // IMAGE_RELOCATION entries (10 bytes each).
+    for (const auto& r : relocs) {
+        pushU32Le(out, r.vaddr);
+        pushU32Le(out, r.symIdx);
+        pushU16Le(out, r.type);
     }
 
     if (hasRdata) {
         padTo(out, rdataRawOff);
         out.insert(out.end(), payload.rodata.begin(), payload.rodata.end());
+    }
+    if (hasRw && !rwIsBssOnly) {
+        padTo(out, rwRawOff);
+        out.insert(out.end(), payload.data.begin(), payload.data.end());
+        if (payload.bssSize > 0ULL) {
+            out.insert(out.end(), static_cast<size_t>(payload.bssSize), 0U);
+        }
     }
 
     padTo(out, symtabOff);
@@ -2569,9 +3719,6 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Executable(const Ma
     if (auto ok = validateArchFixups(payload); !ok) {
         return std::unexpected(ok.error());
     }
-    if (!payload.data.empty() || payload.bssSize > 0U) {
-        return std::unexpected("Mach-O 64 executable output does not support mutable .data or .bss sections");
-    }
     if (payload.text.empty() || payload.entryOffset >= payload.text.size()) {
         return std::unexpected("cannot build Mach-O 64 executable with empty text or invalid entry offset");
     }
@@ -2583,29 +3730,91 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Executable(const Ma
     constexpr uint32_t kCpuSubtypeArm64All = 0U;
     constexpr uint32_t kMhExecute = 2U;
     constexpr uint32_t kMhFlags = 0x00200085U; // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
-    constexpr uint32_t kLcSegment64 = 0x19U;
+    constexpr uint32_t kLcSymtab = 0x02U;
+    constexpr uint32_t kLcDysymtab = 0x0BU;
     constexpr uint32_t kLcLoadDylib = 0x0CU;
     constexpr uint32_t kLcLoadDylinker = 0x0EU;
+    constexpr uint32_t kLcSegment64 = 0x19U;
+    constexpr uint32_t kLcBuildVersion = 0x32U;
+    constexpr uint32_t kLcRpath = 0x8000001CU;
+    constexpr uint32_t kLcDyldInfoOnly = 0x80000022U;
     constexpr uint32_t kLcMain = 0x80000028U;
     constexpr uint32_t kVmProtR = 1U;
+    constexpr uint32_t kVmProtW = 2U;
     constexpr uint32_t kVmProtX = 4U;
     constexpr uint32_t kSecAttrPureInstr = 0x80000400U;
+    constexpr uint32_t kSecSymbolStubs = 0x80000408U;
+    constexpr uint32_t kSecNonLazySymPtrs = 0x00000006U;
+    constexpr uint32_t kSecZerofill = 0x00000001U;
     constexpr uint64_t kTextBaseVmaddr = 0x100000000ULL;
 
-    const std::string dyldPath = "/usr/lib/dyld";
-    const std::string libSystemPath = "/usr/lib/libSystem.B.dylib";
+    const std::string dyldPath = payload.dynamicLinker.empty() ? std::string("/usr/lib/dyld") : payload.dynamicLinker;
+    std::vector<std::string> dylibPaths;
+    dylibPaths.push_back("/usr/lib/libSystem.B.dylib");
+    std::unordered_set<std::string> seenDylibs;
+    seenDylibs.insert(dylibPaths[0]);
+    for (const auto& rawLib : payload.linkLibs) {
+        const std::string p = normalizeMachODylibPath(rawLib);
+        if (seenDylibs.insert(p).second) {
+            dylibPaths.push_back(p);
+        }
+    }
+    for (const auto& rawLib : payload.externImportLibs) {
+        if (!rawLib.empty()) {
+            const std::string p = normalizeMachODylibPath(rawLib);
+            if (seenDylibs.insert(p).second) {
+                dylibPaths.push_back(p);
+            }
+        }
+    }
 
     const bool isArm64 = (payload.arch == ObjArch::AArch64);
     const uint64_t pageSize = isArm64 ? 0x4000ULL : 0x1000ULL;
     const bool hasRodata = !payload.rodata.empty();
-    const uint32_t textNSects = hasRodata ? 2U : 1U;
+    const bool hasImports = !payload.externImportSyms.empty();
+    const bool hasData = !payload.data.empty();
+    const bool hasBss = payload.bssSize > 0U;
+    const bool hasRw = hasData || hasBss;
+    const bool hasDataSeg = hasImports || hasRw;
+    const size_t symCount = payload.externImportSyms.size();
+    const uint32_t stubEntrySize = isArm64 ? 12U : 6U;
+
+    const uint32_t textNSects = 1U + (hasImports ? 1U : 0U) + (hasRodata ? 1U : 0U);
+    const uint32_t dataNSects = (hasImports ? 1U : 0U) + (hasData ? 1U : 0U) + (hasBss ? 1U : 0U);
 
     const uint32_t pagezeroCmdSize = 72U;
     const uint32_t textCmdSize = 72U + (textNSects * 80U);
+    const uint32_t dataCmdSize = hasDataSeg ? (72U + (dataNSects * 80U)) : 0U;
+    const uint32_t linkeditCmdSize = hasImports ? 72U : 0U;
+    const uint32_t dyldInfoCmdSize = hasImports ? 48U : 0U;
+    const uint32_t symtabCmdSize = hasImports ? 24U : 0U;
+    const uint32_t dysymtabCmdSize = hasImports ? 80U : 0U;
     const uint32_t dylinkerCmdSize = NativeUtil::alignUpU32(12U + static_cast<uint32_t>(dyldPath.size()) + 1U, 8U);
-    const uint32_t dylibCmdSize = NativeUtil::alignUpU32(24U + static_cast<uint32_t>(libSystemPath.size()) + 1U, 8U);
+    const uint32_t buildVerCmdSize = 24U;
     const uint32_t mainCmdSize = 24U;
-    const uint32_t sizeofcmds = pagezeroCmdSize + textCmdSize + dylinkerCmdSize + dylibCmdSize + mainCmdSize;
+
+    uint32_t allDylibCmdSize = 0U;
+    std::vector<uint32_t> dylibCmdSizes;
+    dylibCmdSizes.reserve(dylibPaths.size());
+    for (const auto& dp : dylibPaths) {
+        const uint32_t sz = NativeUtil::alignUpU32(24U + static_cast<uint32_t>(dp.size()) + 1U, 8U);
+        dylibCmdSizes.push_back(sz);
+        allDylibCmdSize += sz;
+    }
+    uint32_t allRpathCmdSize = 0U;
+    std::vector<uint32_t> rpathCmdSizes;
+    rpathCmdSizes.reserve(payload.rpaths.size());
+    for (const auto& rp : payload.rpaths) {
+        const uint32_t sz = NativeUtil::alignUpU32(12U + static_cast<uint32_t>(rp.size()) + 1U, 8U);
+        rpathCmdSizes.push_back(sz);
+        allRpathCmdSize += sz;
+    }
+
+    const uint32_t ncmds = 5U + static_cast<uint32_t>(dylibPaths.size()) + static_cast<uint32_t>(payload.rpaths.size())
+        + (hasDataSeg ? 1U : 0U) + (hasImports ? 4U : 0U);
+    const uint32_t sizeofcmds = pagezeroCmdSize + textCmdSize + dataCmdSize + linkeditCmdSize + dyldInfoCmdSize
+        + symtabCmdSize + dysymtabCmdSize + dylinkerCmdSize + buildVerCmdSize + allDylibCmdSize + allRpathCmdSize
+        + mainCmdSize;
     const uint64_t headerAndCmdsEnd = 32ULL + sizeofcmds;
 
     const auto textFileOffExp = checkedAlignUpU64(headerAndCmdsEnd, 16ULL);
@@ -2618,13 +3827,29 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Executable(const Ma
     }
     const uint32_t textFileOff = *textFileOffU32;
     const uint64_t textVmaddr = kTextBaseVmaddr + textFileOff;
-    const uint64_t textEnd = static_cast<uint64_t>(textFileOff) + payload.text.size();
+    uint64_t contentEnd = static_cast<uint64_t>(textFileOff) + payload.text.size();
+
+    uint32_t stubsFileOff = 0U;
+    uint64_t stubsVmaddr = 0ULL;
+    const uint64_t stubsSize = static_cast<uint64_t>(symCount) * stubEntrySize;
+    if (hasImports) {
+        const auto stOff64 = checkedAlignUpU64(contentEnd, 16ULL);
+        if (!stOff64) {
+            return std::unexpected(stOff64.error());
+        }
+        const auto stOffU32 = checkedU32(*stOff64, "Mach-O __stubs file offset");
+        if (!stOffU32) {
+            return std::unexpected(stOffU32.error());
+        }
+        stubsFileOff = *stOffU32;
+        stubsVmaddr = kTextBaseVmaddr + stubsFileOff;
+        contentEnd = static_cast<uint64_t>(stubsFileOff) + stubsSize;
+    }
 
     uint32_t rodataFileOff = 0U;
-    uint64_t rodataVmaddr = 0U;
-    uint64_t contentEnd = textEnd;
+    uint64_t rodataVmaddr = 0ULL;
     if (hasRodata) {
-        const auto roOff64 = checkedAlignUpU64(textEnd, 16ULL);
+        const auto roOff64 = checkedAlignUpU64(contentEnd, 16ULL);
         if (!roOff64) {
             return std::unexpected(roOff64.error());
         }
@@ -2643,12 +3868,218 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Executable(const Ma
     }
     const uint64_t textSegSize = *textSegSizeExp;
 
+    // Optional __DATA segment layout: __got, __data, __bss.
+    uint64_t dataSegVmaddr = kTextBaseVmaddr + textSegSize;
+    uint64_t dataSegFileOff = textSegSize;
+    uint64_t dataSegFileSize = 0ULL;
+    uint64_t dataSegVmSize = 0ULL;
+    uint64_t gotVmaddr = 0ULL;
+    uint32_t gotFileOff = 0U;
+    const uint64_t gotSize = static_cast<uint64_t>(symCount) * 8ULL;
+    uint64_t dataSecVmaddr = 0ULL;
+    uint32_t dataSecFileOff = 0U;
+    uint64_t bssSecVmaddr = 0ULL;
+    uint64_t rwUserBaseVmaddr = 0ULL;
+
+    if (hasDataSeg) {
+        uint64_t dCur = 0ULL;
+        if (hasImports) {
+            gotVmaddr = dataSegVmaddr;
+            gotFileOff = static_cast<uint32_t>(dataSegFileOff);
+            dCur += gotSize;
+        }
+        if (hasData) {
+            auto dOff = checkedAlignUpU64(dCur, 16ULL);
+            if (!dOff) {
+                return std::unexpected(dOff.error());
+            }
+            dataSecVmaddr = dataSegVmaddr + *dOff;
+            dataSecFileOff = static_cast<uint32_t>(dataSegFileOff + *dOff);
+            rwUserBaseVmaddr = dataSecVmaddr;
+            dCur = *dOff + payload.data.size();
+        }
+        const uint64_t rawDataBytes = dCur;
+        if (rawDataBytes > 0ULL) {
+            auto fsExp = checkedAlignUpU64(rawDataBytes, pageSize);
+            if (!fsExp) {
+                return std::unexpected(fsExp.error());
+            }
+            dataSegFileSize = *fsExp;
+        }
+        if (hasBss) {
+            // Keep .bss contiguous immediately after .data when .data is present so rwFixups need no alignment delta.
+            uint64_t bOff = dCur;
+            if (!hasData) {
+                auto bOffExp = checkedAlignUpU64(dCur, 16ULL);
+                if (!bOffExp) {
+                    return std::unexpected(bOffExp.error());
+                }
+                bOff = *bOffExp;
+            }
+            bssSecVmaddr = dataSegVmaddr + bOff;
+            if (!hasData) {
+                rwUserBaseVmaddr = bssSecVmaddr;
+            }
+            dCur = bOff + payload.bssSize;
+        }
+        auto vsExp = checkedAlignUpU64(std::max(dCur, dataSegFileSize), pageSize);
+        if (!vsExp) {
+            return std::unexpected(vsExp.error());
+        }
+        dataSegVmSize = *vsExp;
+    }
+
+    // Build __TEXT,__stubs machine code targeting __DATA,__got slots.
+    std::vector<uint8_t> stubsBytes;
+    stubsBytes.reserve(static_cast<size_t>(stubsSize));
+    for (size_t i = 0; i < symCount; ++i) {
+        const uint64_t stubVa = stubsVmaddr + (static_cast<uint64_t>(i) * stubEntrySize);
+        const uint64_t slotVa = gotVmaddr + (static_cast<uint64_t>(i) * 8ULL);
+        if (isArm64) {
+            const int64_t pageDelta =
+                (static_cast<int64_t>(slotVa & ~0xFFFULL) - static_cast<int64_t>(stubVa & ~0xFFFULL)) >> 12;
+            if (pageDelta < -(1LL << 20) || pageDelta >= (1LL << 20)) {
+                return std::unexpected("Mach-O ARM64 stub ADRP page delta out of range");
+            }
+            const uint32_t imm = static_cast<uint32_t>(pageDelta);
+            const uint32_t adrpWord = 0x90000010U | ((imm & 0x3U) << 29U) | (((imm >> 2U) & 0x7FFFFU) << 5U);
+            const uint32_t pageOff = static_cast<uint32_t>(slotVa & 0xFFFULL);
+            const uint32_t ldrWord = 0xF9400210U | ((pageOff >> 3U) << 10U);
+            pushU32Le(stubsBytes, adrpWord); // adrp x16, got_slot@PAGE
+            pushU32Le(stubsBytes, ldrWord); // ldr x16, [x16, got_slot@PAGEOFF]
+            pushU32Le(stubsBytes, 0xD61F0200U); // br x16
+        } else {
+            const int64_t disp = static_cast<int64_t>(slotVa) - static_cast<int64_t>(stubVa + 6ULL);
+            if (disp < std::numeric_limits<int32_t>::min() || disp > std::numeric_limits<int32_t>::max()) {
+                return std::unexpected("Mach-O x86-64 stub GOT displacement out of range");
+            }
+            stubsBytes.push_back(0xFFU);
+            stubsBytes.push_back(0x25U);
+            pushU32Le(stubsBytes, static_cast<uint32_t>(static_cast<int32_t>(disp)));
+        }
+    }
+
+    // Build __LINKEDIT contents when imports are present: dyld bind info + symtab + indirect symtab + strtab.
+    std::vector<uint8_t> bindInfo;
+    std::vector<uint8_t> symtabBytes;
+    std::vector<uint8_t> indirectSymBytes;
+    std::vector<uint8_t> strtabBytes;
+    uint32_t bindFileOff = 0U;
+    uint32_t symtabFileOff = 0U;
+    uint32_t indirectSymFileOff = 0U;
+    uint32_t strtabFileOff = 0U;
+    uint64_t linkeditVmaddr = dataSegVmaddr + dataSegVmSize;
+    uint64_t linkeditFileOff = dataSegFileOff + dataSegFileSize;
+    uint64_t linkeditFileSize = 0ULL;
+    uint64_t linkeditVmSize = 0ULL;
+
+    if (hasImports) {
+        strtabBytes.push_back(0U);
+        auto findDylibOrdinal = [&](std::string_view rawLib) -> uint32_t {
+            if (rawLib.empty()) {
+                return 0U;
+            }
+            const std::string norm = normalizeMachODylibPath(rawLib);
+            for (size_t di = 0; di < dylibPaths.size(); ++di) {
+                if (dylibPaths[di] == norm) {
+                    return static_cast<uint32_t>(di + 1U);
+                }
+            }
+            return 0U;
+        };
+        for (size_t i = 0; i < symCount; ++i) {
+            const std::string mangled = "_" + payload.externImportSyms[i];
+            uint32_t ord = 0U;
+            if (i < payload.externImportLibs.size() && !payload.externImportLibs[i].empty()) {
+                ord = findDylibOrdinal(payload.externImportLibs[i]);
+            }
+            if (ord == 0U && dylibPaths.size() == 1U) {
+                ord = 1U;
+            }
+            const bool useFlatLookup = (ord == 0U);
+            // Dyld bind opcode sequence for __DATA,__got[i].
+            if (useFlatLookup) {
+                bindInfo.push_back(0x3EU); // BIND_OPCODE_SET_DYLIB_SPECIAL_IMM | (BIND_SPECIAL_DYLIB_FLAT_LOOKUP & 0xF)
+            } else if (ord <= 15U) {
+                bindInfo.push_back(static_cast<uint8_t>(0x10U | ord)); // BIND_OPCODE_SET_DYLIB_ORDINAL_IMM
+            } else {
+                bindInfo.push_back(0x20U); // BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB
+                objFmtPushUleb128(bindInfo, ord);
+            }
+            bindInfo.push_back(0x40U); // BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM (flags=0)
+            bindInfo.insert(bindInfo.end(), mangled.begin(), mangled.end());
+            bindInfo.push_back(0U);
+            bindInfo.push_back(0x51U); // BIND_OPCODE_SET_TYPE_IMM | BIND_TYPE_POINTER
+            bindInfo.push_back(0x72U); // BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | seg 2 (__DATA)
+            objFmtPushUleb128(bindInfo, static_cast<uint64_t>(i) * 8ULL);
+            bindInfo.push_back(0x90U); // BIND_OPCODE_DO_BIND
+
+            const uint32_t strx = static_cast<uint32_t>(strtabBytes.size());
+            strtabBytes.insert(strtabBytes.end(), mangled.begin(), mangled.end());
+            strtabBytes.push_back(0U);
+            pushU32Le(symtabBytes, strx);
+            symtabBytes.push_back(0x01U); // N_UNDF | N_EXT
+            symtabBytes.push_back(0U); // NO_SECT
+            const uint16_t descOrd = useFlatLookup ? 0xFE00U : static_cast<uint16_t>(static_cast<uint16_t>(ord) << 8U);
+            pushU16Le(symtabBytes, descOrd);
+            pushU64Le(symtabBytes, 0ULL);
+        }
+        // Indirect symbol table: first symCount entries for __stubs, next symCount entries for __got.
+        for (size_t i = 0; i < symCount; ++i) {
+            pushU32Le(indirectSymBytes, static_cast<uint32_t>(i));
+        }
+        for (size_t i = 0; i < symCount; ++i) {
+            pushU32Le(indirectSymBytes, static_cast<uint32_t>(i));
+        }
+        bindInfo.push_back(0x00U); // BIND_OPCODE_DONE
+        while ((bindInfo.size() % 8U) != 0U) {
+            bindInfo.push_back(0U);
+        }
+        while ((indirectSymBytes.size() % 8U) != 0U) {
+            indirectSymBytes.push_back(0U);
+        }
+        while ((strtabBytes.size() % 8U) != 0U) {
+            strtabBytes.push_back(0U);
+        }
+        bindFileOff = static_cast<uint32_t>(linkeditFileOff);
+        symtabFileOff = bindFileOff + static_cast<uint32_t>(bindInfo.size());
+        indirectSymFileOff = symtabFileOff + static_cast<uint32_t>(symtabBytes.size());
+        strtabFileOff = indirectSymFileOff + static_cast<uint32_t>(indirectSymBytes.size());
+        linkeditFileSize = bindInfo.size() + symtabBytes.size() + indirectSymBytes.size() + strtabBytes.size();
+        auto lvExp = checkedAlignUpU64(linkeditFileSize, pageSize);
+        if (!lvExp) {
+            return std::unexpected(lvExp.error());
+        }
+        linkeditVmSize = *lvExp;
+    }
+
+    // Patch .rodata, .bss/.data, and extern calls in __TEXT,__text.
     std::vector<uint8_t> text = payload.text;
+    const uint64_t rwUserSize = payload.data.size() + payload.bssSize;
     if (isArm64) {
         if (auto ok = patchArm64RodataFixups(text, payload.arm64RodataFixups, textVmaddr, rodataVmaddr,
                                              payload.rodata.size());
             !ok) {
             return std::unexpected(ok.error());
+        }
+        if (auto ok = patchArm64RodataFixups(text, payload.arm64RwFixups, textVmaddr, rwUserBaseVmaddr, rwUserSize);
+            !ok) {
+            return std::unexpected(ok.error());
+        }
+        for (const auto& fx : payload.externCallFixups) {
+            if (fx.importIndex >= symCount || (fx.patchOffset & 3U) != 0U
+                || static_cast<uint64_t>(fx.patchOffset) + 4ULL > text.size()) {
+                return std::unexpected("Mach-O ARM64 extern call fixup out of bounds");
+            }
+            const uint64_t placeVa = textVmaddr + fx.patchOffset;
+            const uint64_t targetVa = stubsVmaddr + (static_cast<uint64_t>(fx.importIndex) * stubEntrySize);
+            const int64_t diffBytes = static_cast<int64_t>(targetVa) - static_cast<int64_t>(placeVa);
+            const int64_t diffInsns = diffBytes / 4LL;
+            if ((diffBytes & 3LL) != 0LL || diffInsns < -(1LL << 25) || diffInsns >= (1LL << 25)) {
+                return std::unexpected("Mach-O ARM64 stub BL target out of range");
+            }
+            const uint32_t word = readU32Le(text, fx.patchOffset);
+            patchU32Le(text, fx.patchOffset, (word & 0xFC000000U) | (static_cast<uint32_t>(diffInsns) & 0x03FFFFFFU));
         }
     } else {
         if (auto ok =
@@ -2656,22 +4087,39 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Executable(const Ma
             !ok) {
             return std::unexpected(ok.error());
         }
+        if (auto ok = patchX86RodataFixups(text, payload.x86RwFixups, textVmaddr, rwUserBaseVmaddr, rwUserSize); !ok) {
+            return std::unexpected(ok.error());
+        }
+        for (const auto& fx : payload.externCallFixups) {
+            if (fx.importIndex >= symCount || static_cast<uint64_t>(fx.patchOffset) + 4ULL > text.size()
+                || static_cast<uint64_t>(fx.nextIpOffset) > text.size()) {
+                return std::unexpected("Mach-O x86-64 extern call fixup out of bounds");
+            }
+            const uint64_t nextVa = textVmaddr + fx.nextIpOffset;
+            const uint64_t targetVa = stubsVmaddr + (static_cast<uint64_t>(fx.importIndex) * stubEntrySize);
+            const int64_t disp = static_cast<int64_t>(targetVa) - static_cast<int64_t>(nextVa);
+            if (disp < std::numeric_limits<int32_t>::min() || disp > std::numeric_limits<int32_t>::max()) {
+                return std::unexpected("Mach-O x86-64 stub call displacement out of range");
+            }
+            patchU32Le(text, fx.patchOffset, static_cast<uint32_t>(static_cast<int32_t>(disp)));
+        }
     }
 
+    const uint64_t finalFileSize = textSegSize + dataSegFileSize + linkeditFileSize;
     std::vector<uint8_t> out;
-    out.reserve(static_cast<size_t>(textSegSize));
+    out.reserve(static_cast<size_t>(finalFileSize));
 
     // mach_header_64 (32 bytes).
     pushU32Le(out, kMhMagic64);
     pushU32Le(out, isArm64 ? kCpuTypeArm64 : kCpuTypeX86_64);
     pushU32Le(out, isArm64 ? kCpuSubtypeArm64All : kCpuSubtypeX86_64All);
     pushU32Le(out, kMhExecute);
-    pushU32Le(out, 5U); // __PAGEZERO, __TEXT, LC_LOAD_DYLINKER, LC_LOAD_DYLIB, LC_MAIN
+    pushU32Le(out, ncmds);
     pushU32Le(out, sizeofcmds);
     pushU32Le(out, kMhFlags);
     pushU32Le(out, 0U);
 
-    // Load command 1: __PAGEZERO (72 bytes).
+    // Load command: __PAGEZERO (72 bytes).
     pushU32Le(out, kLcSegment64);
     pushU32Le(out, pagezeroCmdSize);
     pushFixedName(out, "__PAGEZERO", 16U);
@@ -2684,7 +4132,7 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Executable(const Ma
     pushU32Le(out, 0U);
     pushU32Le(out, 0U);
 
-    // Load command 2: __TEXT (72 + 80*nsects bytes).
+    // Load command: __TEXT.
     pushU32Le(out, kLcSegment64);
     pushU32Le(out, textCmdSize);
     pushFixedName(out, "__TEXT", 16U);
@@ -2697,7 +4145,7 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Executable(const Ma
     pushU32Le(out, textNSects);
     pushU32Le(out, 0U);
 
-    // Section 1: __TEXT,__text (80 bytes).
+    // Section: __TEXT,__text.
     pushFixedName(out, "__text", 16U);
     pushFixedName(out, "__TEXT", 16U);
     pushU64Le(out, textVmaddr);
@@ -2711,8 +4159,23 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Executable(const Ma
     pushU32Le(out, 0U);
     pushU32Le(out, 0U);
 
+    if (hasImports) {
+        // Section: __TEXT,__stubs.
+        pushFixedName(out, "__stubs", 16U);
+        pushFixedName(out, "__TEXT", 16U);
+        pushU64Le(out, stubsVmaddr);
+        pushU64Le(out, stubsSize);
+        pushU32Le(out, stubsFileOff);
+        pushU32Le(out, isArm64 ? 2U : 1U);
+        pushU32Le(out, 0U);
+        pushU32Le(out, 0U);
+        pushU32Le(out, kSecSymbolStubs);
+        pushU32Le(out, 0U); // reserved1 (indirect sym index)
+        pushU32Le(out, stubEntrySize); // reserved2 (stub size)
+        pushU32Le(out, 0U);
+    }
+
     if (hasRodata) {
-        // Section 2: __TEXT,__const (80 bytes).
         pushFixedName(out, "__const", 16U);
         pushFixedName(out, "__TEXT", 16U);
         pushU64Le(out, rodataVmaddr);
@@ -2727,7 +4190,123 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Executable(const Ma
         pushU32Le(out, 0U);
     }
 
-    // Load command 3: LC_LOAD_DYLINKER.
+    if (hasDataSeg) {
+        pushU32Le(out, kLcSegment64);
+        pushU32Le(out, dataCmdSize);
+        pushFixedName(out, "__DATA", 16U);
+        pushU64Le(out, dataSegVmaddr);
+        pushU64Le(out, dataSegVmSize);
+        pushU64Le(out, dataSegFileSize > 0ULL ? dataSegFileOff : 0ULL);
+        pushU64Le(out, dataSegFileSize);
+        pushU32Le(out, kVmProtR | kVmProtW);
+        pushU32Le(out, kVmProtR | kVmProtW);
+        pushU32Le(out, dataNSects);
+        pushU32Le(out, 0U);
+
+        if (hasImports) {
+            pushFixedName(out, "__got", 16U);
+            pushFixedName(out, "__DATA", 16U);
+            pushU64Le(out, gotVmaddr);
+            pushU64Le(out, gotSize);
+            pushU32Le(out, gotFileOff);
+            pushU32Le(out, 3U);
+            pushU32Le(out, 0U);
+            pushU32Le(out, 0U);
+            pushU32Le(out, kSecNonLazySymPtrs);
+            pushU32Le(out, static_cast<uint32_t>(symCount)); // reserved1 (indirect sym index for __got)
+            pushU32Le(out, 0U);
+            pushU32Le(out, 0U);
+        }
+        if (hasData) {
+            pushFixedName(out, "__data", 16U);
+            pushFixedName(out, "__DATA", 16U);
+            pushU64Le(out, dataSecVmaddr);
+            pushU64Le(out, payload.data.size());
+            pushU32Le(out, dataSecFileOff);
+            pushU32Le(out, 4U);
+            pushU32Le(out, 0U);
+            pushU32Le(out, 0U);
+            pushU32Le(out, 0U);
+            pushU32Le(out, 0U);
+            pushU32Le(out, 0U);
+            pushU32Le(out, 0U);
+        }
+        if (hasBss) {
+            pushFixedName(out, "__bss", 16U);
+            pushFixedName(out, "__DATA", 16U);
+            pushU64Le(out, bssSecVmaddr);
+            pushU64Le(out, payload.bssSize);
+            pushU32Le(out, 0U);
+            pushU32Le(out, 4U);
+            pushU32Le(out, 0U);
+            pushU32Le(out, 0U);
+            pushU32Le(out, kSecZerofill);
+            pushU32Le(out, 0U);
+            pushU32Le(out, 0U);
+            pushU32Le(out, 0U);
+        }
+    }
+
+    if (hasImports) {
+        // __LINKEDIT
+        pushU32Le(out, kLcSegment64);
+        pushU32Le(out, linkeditCmdSize);
+        pushFixedName(out, "__LINKEDIT", 16U);
+        pushU64Le(out, linkeditVmaddr);
+        pushU64Le(out, linkeditVmSize);
+        pushU64Le(out, linkeditFileOff);
+        pushU64Le(out, linkeditFileSize);
+        pushU32Le(out, kVmProtR);
+        pushU32Le(out, kVmProtR);
+        pushU32Le(out, 0U);
+        pushU32Le(out, 0U);
+
+        // LC_DYLD_INFO_ONLY (48 bytes)
+        pushU32Le(out, kLcDyldInfoOnly);
+        pushU32Le(out, dyldInfoCmdSize);
+        pushU32Le(out, 0U); // rebase_off
+        pushU32Le(out, 0U); // rebase_size
+        pushU32Le(out, bindFileOff); // bind_off
+        pushU32Le(out, static_cast<uint32_t>(bindInfo.size())); // bind_size
+        pushU32Le(out, 0U); // weak_bind_off
+        pushU32Le(out, 0U); // weak_bind_size
+        pushU32Le(out, 0U); // lazy_bind_off
+        pushU32Le(out, 0U); // lazy_bind_size
+        pushU32Le(out, 0U); // export_off
+        pushU32Le(out, 0U); // export_size
+
+        // LC_SYMTAB (24 bytes)
+        pushU32Le(out, kLcSymtab);
+        pushU32Le(out, symtabCmdSize);
+        pushU32Le(out, symtabFileOff);
+        pushU32Le(out, static_cast<uint32_t>(symCount));
+        pushU32Le(out, strtabFileOff);
+        pushU32Le(out, static_cast<uint32_t>(strtabBytes.size()));
+
+        // LC_DYSYMTAB (80 bytes)
+        pushU32Le(out, kLcDysymtab);
+        pushU32Le(out, dysymtabCmdSize);
+        pushU32Le(out, 0U); // ilocalsym
+        pushU32Le(out, 0U); // nlocalsym
+        pushU32Le(out, 0U); // iextdefsym
+        pushU32Le(out, 0U); // nextdefsym
+        pushU32Le(out, 0U); // iundefsym
+        pushU32Le(out, static_cast<uint32_t>(symCount)); // nundefsym
+        pushU32Le(out, 0U); // tocoff
+        pushU32Le(out, 0U); // ntoc
+        pushU32Le(out, 0U); // modtaboff
+        pushU32Le(out, 0U); // nmodtab
+        pushU32Le(out, 0U); // extrefsymoff
+        pushU32Le(out, 0U); // nextrefsyms
+        pushU32Le(out, indirectSymFileOff); // indirectsymoff
+        pushU32Le(out, static_cast<uint32_t>(symCount * 2U)); // nindirectsyms
+        pushU32Le(out, 0U); // extreloff
+        pushU32Le(out, 0U); // nextrel
+        pushU32Le(out, 0U); // locreloff
+        pushU32Le(out, 0U); // nlocrel
+    }
+
+    // LC_LOAD_DYLINKER.
     const size_t dylinkerStart = out.size();
     pushU32Le(out, kLcLoadDylinker);
     pushU32Le(out, dylinkerCmdSize);
@@ -2736,31 +4315,75 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Executable(const Ma
     out.push_back(0U);
     padTo(out, dylinkerStart + dylinkerCmdSize);
 
-    // Load command 4: LC_LOAD_DYLIB (/usr/lib/libSystem.B.dylib).
-    const size_t dylibStart = out.size();
-    pushU32Le(out, kLcLoadDylib);
-    pushU32Le(out, dylibCmdSize);
-    pushU32Le(out, 24U);
-    pushU32Le(out, 2U); // timestamp
-    pushU32Le(out, 0x00010000U); // current_version 1.0.0
-    pushU32Le(out, 0x00010000U); // compatibility_version 1.0.0
-    out.insert(out.end(), libSystemPath.begin(), libSystemPath.end());
-    out.push_back(0U);
-    padTo(out, dylibStart + dylibCmdSize);
+    // LC_BUILD_VERSION (24 bytes: macOS 14.0.0).
+    pushU32Le(out, kLcBuildVersion);
+    pushU32Le(out, buildVerCmdSize);
+    pushU32Le(out, 1U); // PLATFORM_MACOS
+    pushU32Le(out, 0x000E0000U); // minos 14.0.0
+    pushU32Le(out, 0x000E0000U); // sdk 14.0.0
+    pushU32Le(out, 0U); // ntools
 
-    // Load command 5: LC_MAIN (24 bytes).
+    // LC_LOAD_DYLIB entries.
+    for (size_t di = 0; di < dylibPaths.size(); ++di) {
+        const size_t dylibStart = out.size();
+        pushU32Le(out, kLcLoadDylib);
+        pushU32Le(out, dylibCmdSizes[di]);
+        pushU32Le(out, 24U);
+        pushU32Le(out, 2U);
+        pushU32Le(out, 0x00010000U);
+        pushU32Le(out, 0x00010000U);
+        out.insert(out.end(), dylibPaths[di].begin(), dylibPaths[di].end());
+        out.push_back(0U);
+        padTo(out, dylibStart + dylibCmdSizes[di]);
+    }
+
+    // Optional LC_RPATH entries.
+    for (size_t ri = 0; ri < payload.rpaths.size(); ++ri) {
+        const size_t rpathStart = out.size();
+        pushU32Le(out, kLcRpath);
+        pushU32Le(out, rpathCmdSizes[ri]);
+        pushU32Le(out, 12U);
+        out.insert(out.end(), payload.rpaths[ri].begin(), payload.rpaths[ri].end());
+        out.push_back(0U);
+        padTo(out, rpathStart + rpathCmdSizes[ri]);
+    }
+
+    // LC_MAIN (24 bytes).
     pushU32Le(out, kLcMain);
     pushU32Le(out, mainCmdSize);
     pushU64Le(out, static_cast<uint64_t>(textFileOff) + payload.entryOffset);
     pushU64Le(out, 0ULL);
 
+    // __TEXT contents.
     padTo(out, textFileOff);
     out.insert(out.end(), text.begin(), text.end());
+    if (hasImports) {
+        padTo(out, stubsFileOff);
+        out.insert(out.end(), stubsBytes.begin(), stubsBytes.end());
+    }
     if (hasRodata) {
         padTo(out, rodataFileOff);
         out.insert(out.end(), payload.rodata.begin(), payload.rodata.end());
     }
     padTo(out, static_cast<size_t>(textSegSize));
+
+    // __DATA contents.
+    if (hasDataSeg && dataSegFileSize > 0ULL) {
+        if (hasData) {
+            padTo(out, dataSecFileOff);
+            out.insert(out.end(), payload.data.begin(), payload.data.end());
+        }
+        padTo(out, static_cast<size_t>(dataSegFileOff + dataSegFileSize));
+    }
+
+    // __LINKEDIT contents.
+    if (hasImports) {
+        padTo(out, static_cast<size_t>(linkeditFileOff));
+        out.insert(out.end(), bindInfo.begin(), bindInfo.end());
+        out.insert(out.end(), symtabBytes.begin(), symtabBytes.end());
+        out.insert(out.end(), indirectSymBytes.begin(), indirectSymBytes.end());
+        out.insert(out.end(), strtabBytes.begin(), strtabBytes.end());
+    }
 
     return out;
 }
@@ -2771,9 +4394,6 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Object(const Machin
 
     if (auto ok = validateArchFixups(payload); !ok) {
         return std::unexpected(ok.error());
-    }
-    if (!payload.data.empty() || payload.bssSize > 0U) {
-        return std::unexpected("Mach-O 64 object output does not support mutable .data or .bss sections");
     }
     if (payload.text.empty()) {
         return std::unexpected("cannot build Mach-O 64 object with empty text");
@@ -2788,10 +4408,22 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Object(const Machin
     constexpr uint32_t kLcSegment64 = 0x19U;
     constexpr uint32_t kLcSymtab = 0x02U;
     constexpr uint32_t kSecAttrPureInstr = 0x80000400U;
+    constexpr uint32_t kSecZerofill = 0x00000001U;
 
     const bool isArm64 = (payload.arch == ObjArch::AArch64);
     const bool hasRodata = !payload.rodata.empty();
-    const uint32_t nsects = hasRodata ? 2U : 1U;
+    const bool hasData = !payload.data.empty();
+    const bool hasBss = payload.bssSize > 0U;
+    const bool hasRw = hasData || hasBss;
+    uint32_t nsects = 1U;
+    uint8_t rodataSecNum = 0U;
+    uint8_t rwSecNum = 0U;
+    if (hasRodata) {
+        rodataSecNum = static_cast<uint8_t>(++nsects);
+    }
+    if (hasRw) {
+        rwSecNum = static_cast<uint8_t>(++nsects);
+    }
 
     const uint32_t segCmdSize = 72U + (nsects * 80U);
     const uint32_t symCmdSize = 24U;
@@ -2804,7 +4436,7 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Object(const Machin
     const uint32_t textSize = *textSizeExp;
 
     uint32_t rodataFileOff = 0U;
-    uint64_t rodataVmaddr = 0U;
+    uint64_t rodataVmaddr = 0ULL;
     uint64_t segDataEnd = static_cast<uint64_t>(textFileOff) + textSize;
     if (hasRodata) {
         const auto roOff64 = checkedAlignUpU64(segDataEnd, 16ULL);
@@ -2819,6 +4451,28 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Object(const Machin
         rodataVmaddr = static_cast<uint64_t>(rodataFileOff - textFileOff);
         segDataEnd = static_cast<uint64_t>(rodataFileOff) + payload.rodata.size();
     }
+
+    uint32_t rwFileOff = 0U;
+    uint64_t rwVmaddr = 0ULL;
+    const uint64_t rwSize = payload.data.size() + payload.bssSize;
+    const bool rwIsBssOnly = hasRw && !hasData;
+    uint64_t segVmEnd = segDataEnd - textFileOff;
+    if (hasRw) {
+        const auto rwVm64 = checkedAlignUpU64(segVmEnd, 16ULL);
+        if (!rwVm64) {
+            return std::unexpected(rwVm64.error());
+        }
+        rwVmaddr = *rwVm64;
+        if (!rwIsBssOnly) {
+            const auto rwOffExp = checkedU32(textFileOff + rwVmaddr, "Mach-O __data file offset");
+            if (!rwOffExp) {
+                return std::unexpected(rwOffExp.error());
+            }
+            rwFileOff = *rwOffExp;
+            segDataEnd = static_cast<uint64_t>(rwFileOff) + rwSize;
+        }
+        segVmEnd = rwVmaddr + rwSize;
+    }
     const uint64_t segFileSize = segDataEnd - textFileOff;
 
     // Build Mach-O symbol table (nlist_64, 16 bytes each) and string table.
@@ -2826,8 +4480,9 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Object(const Machin
     strtab.push_back(0U);
 
     const bool needArm64RodataSym = isArm64 && !payload.arm64RodataFixups.empty();
+    const bool needArm64RwSym = isArm64 && !payload.arm64RwFixups.empty();
     std::vector<uint8_t> symtab;
-    symtab.reserve((payload.symbols.size() + (needArm64RodataSym ? 1U : 0U)) * 16U);
+    symtab.reserve((payload.symbols.size() + payload.externImportSyms.size() + 2U) * 16U);
     uint32_t nsyms = 0U;
 
     for (const auto& sym : payload.symbols) {
@@ -2865,10 +4520,50 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Object(const Machin
         strtab.push_back(0U);
 
         pushU32Le(symtab, *strxExp);
-        symtab.push_back(0x0EU); // N_SECT (local)
-        symtab.push_back(2U); // Section 2 (__const)
+        symtab.push_back(0x0EU);
+        symtab.push_back(rodataSecNum);
         pushU16Le(symtab, 0U);
         pushU64Le(symtab, rodataVmaddr);
+        ++nsyms;
+    }
+
+    uint32_t rwSymIdx = 0U;
+    if (needArm64RwSym) {
+        if (!hasRw) {
+            return std::unexpected("Mach-O AArch64 RW fixup references empty __bss/__data section");
+        }
+        rwSymIdx = nsyms;
+        const auto strxExp = checkedU32(strtab.size(), "Mach-O string table offset");
+        if (!strxExp) {
+            return std::unexpected(strxExp.error());
+        }
+        const std::string localName = "L_stria_bss";
+        strtab.insert(strtab.end(), localName.begin(), localName.end());
+        strtab.push_back(0U);
+
+        pushU32Le(symtab, *strxExp);
+        symtab.push_back(0x0EU);
+        symtab.push_back(rwSecNum);
+        pushU16Le(symtab, 0U);
+        pushU64Le(symtab, rwVmaddr);
+        ++nsyms;
+    }
+
+    const uint32_t firstExternSymIdx = nsyms;
+    for (const auto& extName : payload.externImportSyms) {
+        const auto strxExp = checkedU32(strtab.size(), "Mach-O extern string table offset");
+        if (!strxExp) {
+            return std::unexpected(strxExp.error());
+        }
+        const std::string mangled = "_" + extName;
+        strtab.insert(strtab.end(), mangled.begin(), mangled.end());
+        strtab.push_back(0U);
+
+        pushU32Le(symtab, *strxExp);
+        symtab.push_back(0x01U); // N_UNDF | N_EXT
+        symtab.push_back(0U);
+        pushU16Le(symtab, 0U);
+        pushU64Le(symtab, 0ULL);
         ++nsyms;
     }
 
@@ -2877,58 +4572,98 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Object(const Machin
     std::vector<uint8_t> textRelocs;
     uint32_t nreloc = 0U;
     if (isArm64) {
-        for (const auto& fx : payload.arm64RodataFixups) {
-            if (!hasRodata || fx.rodataOffset > payload.rodata.size() || (fx.adrpOffset & 3U) != 0U
-                || (fx.addOffset & 3U) != 0U || static_cast<uint64_t>(fx.adrpOffset) + 4ULL > text.size()
-                || static_cast<uint64_t>(fx.addOffset) + 4ULL > text.size()) {
-                return std::unexpected("Mach-O AArch64 .rodata relocation is out of bounds or misaligned");
-            }
-            if (fx.rodataOffset >= (1U << 23U)) {
-                return std::unexpected("Mach-O ARM64_RELOC_ADDEND offset exceeds signed 24-bit limit");
-            }
-            // Zero immediate fields. The linker applies PAGE21 + PAGEOFF12 (+ ADDEND).
-            const uint32_t adrpWord = readU32Le(text, fx.adrpOffset);
-            patchU32Le(text, fx.adrpOffset, adrpWord & 0x9F00001FU);
-            const uint32_t addWord = readU32Le(text, fx.addOffset);
-            patchU32Le(text, fx.addOffset, addWord & 0xFFC003FFU);
+        auto emitArm64PageRelocs = [&](const std::vector<Arm64RodataFixup>& fixups, uint32_t symIdx,
+                                       uint64_t secSize) -> std::expected<void, std::string> {
+            for (const auto& fx : fixups) {
+                if (secSize == 0U || fx.rodataOffset > secSize || (fx.adrpOffset & 3U) != 0U
+                    || (fx.addOffset & 3U) != 0U || static_cast<uint64_t>(fx.adrpOffset) + 4ULL > text.size()
+                    || static_cast<uint64_t>(fx.addOffset) + 4ULL > text.size()) {
+                    return std::unexpected("Mach-O AArch64 section relocation is out of bounds or misaligned");
+                }
+                if (fx.rodataOffset >= (1U << 23U)) {
+                    return std::unexpected("Mach-O ARM64_RELOC_ADDEND offset exceeds signed 24-bit limit");
+                }
+                const uint32_t adrpWord = readU32Le(text, fx.adrpOffset);
+                patchU32Le(text, fx.adrpOffset, adrpWord & 0x9F00001FU);
+                const uint32_t addWord = readU32Le(text, fx.addOffset);
+                patchU32Le(text, fx.addOffset, addWord & 0xFFC003FFU);
 
-            if (fx.rodataOffset != 0U) {
-                pushMachOReloc(textRelocs, fx.adrpOffset, fx.rodataOffset, false, 2U, false, 10U); // ARM64_RELOC_ADDEND
+                if (fx.rodataOffset != 0U) {
+                    pushMachOReloc(textRelocs, fx.adrpOffset, fx.rodataOffset, false, 2U, false, 10U);
+                    ++nreloc;
+                }
+                pushMachOReloc(textRelocs, fx.adrpOffset, symIdx, true, 2U, true, 3U); // ARM64_RELOC_PAGE21
+                ++nreloc;
+                if (fx.rodataOffset != 0U) {
+                    pushMachOReloc(textRelocs, fx.addOffset, fx.rodataOffset, false, 2U, false, 10U);
+                    ++nreloc;
+                }
+                pushMachOReloc(textRelocs, fx.addOffset, symIdx, false, 2U, true, 4U); // ARM64_RELOC_PAGEOFF12
                 ++nreloc;
             }
-            pushMachOReloc(textRelocs, fx.adrpOffset, rodataSymIdx, true, 2U, true, 3U); // ARM64_RELOC_PAGE21
-            ++nreloc;
-            if (fx.rodataOffset != 0U) {
-                pushMachOReloc(textRelocs, fx.addOffset, fx.rodataOffset, false, 2U, false, 10U); // ARM64_RELOC_ADDEND
-                ++nreloc;
+            return {};
+        };
+        if (auto ok = emitArm64PageRelocs(payload.arm64RodataFixups, rodataSymIdx, payload.rodata.size()); !ok) {
+            return std::unexpected(ok.error());
+        }
+        if (auto ok = emitArm64PageRelocs(payload.arm64RwFixups, rwSymIdx, rwSize); !ok) {
+            return std::unexpected(ok.error());
+        }
+        for (const auto& fx : payload.externCallFixups) {
+            if (fx.importIndex >= payload.externImportSyms.size() || (fx.patchOffset & 3U) != 0U
+                || static_cast<uint64_t>(fx.patchOffset) + 4ULL > text.size()) {
+                return std::unexpected("Mach-O ARM64 extern branch relocation out of bounds");
             }
-            pushMachOReloc(textRelocs, fx.addOffset, rodataSymIdx, false, 2U, true, 4U); // ARM64_RELOC_PAGEOFF12
+            const uint32_t word = readU32Le(text, fx.patchOffset);
+            patchU32Le(text, fx.patchOffset, word & 0xFC000000U);
+            pushMachOReloc(textRelocs, fx.patchOffset, firstExternSymIdx + fx.importIndex, true, 2U, true,
+                           2U); // ARM64_RELOC_BRANCH26
             ++nreloc;
         }
     } else {
-        if (auto ok = patchX86RodataFixups(text, payload.x86RodataFixups, 0ULL, rodataVmaddr, payload.rodata.size());
+        auto emitX64SecRelocs = [&](const std::vector<X86RodataFixup>& fixups, uint8_t secNum, uint64_t secVmaddr,
+                                    uint64_t secSize) -> std::expected<void, std::string> {
+            if (auto ok = patchX86RodataFixups(text, fixups, 0ULL, secVmaddr, secSize); !ok) {
+                return std::unexpected(ok.error());
+            }
+            for (const auto& fx : fixups) {
+                if (static_cast<uint64_t>(fx.nextIpOffset) < static_cast<uint64_t>(fx.patchOffset) + 4ULL) {
+                    return std::unexpected("Mach-O x86-64 relocation has invalid next-IP offset");
+                }
+                const uint64_t delta =
+                    static_cast<uint64_t>(fx.nextIpOffset) - (static_cast<uint64_t>(fx.patchOffset) + 4ULL);
+                uint8_t relType = 1U;
+                if (delta == 0ULL) {
+                    relType = 1U;
+                } else if (delta == 1ULL) {
+                    relType = 6U;
+                } else if (delta == 2ULL) {
+                    relType = 7U;
+                } else if (delta == 4ULL) {
+                    relType = 8U;
+                } else {
+                    return std::unexpected("Mach-O x86-64 RIP-relative relocation has unsupported trailing size");
+                }
+                pushMachOReloc(textRelocs, fx.patchOffset, secNum, true, 2U, false, relType);
+                ++nreloc;
+            }
+            return {};
+        };
+        if (auto ok = emitX64SecRelocs(payload.x86RodataFixups, rodataSecNum, rodataVmaddr, payload.rodata.size());
             !ok) {
             return std::unexpected(ok.error());
         }
-        for (const auto& fx : payload.x86RodataFixups) {
-            if (static_cast<uint64_t>(fx.nextIpOffset) < static_cast<uint64_t>(fx.patchOffset) + 4ULL) {
-                return std::unexpected("Mach-O x86-64 .rodata relocation has invalid next-IP offset");
+        if (auto ok = emitX64SecRelocs(payload.x86RwFixups, rwSecNum, rwVmaddr, rwSize); !ok) {
+            return std::unexpected(ok.error());
+        }
+        for (const auto& fx : payload.externCallFixups) {
+            if (fx.importIndex >= payload.externImportSyms.size()
+                || static_cast<uint64_t>(fx.patchOffset) + 4ULL > text.size()) {
+                return std::unexpected("Mach-O x86-64 extern call relocation out of bounds");
             }
-            const uint64_t delta =
-                static_cast<uint64_t>(fx.nextIpOffset) - (static_cast<uint64_t>(fx.patchOffset) + 4ULL);
-            uint8_t relType = 1U; // X86_64_RELOC_SIGNED
-            if (delta == 0ULL) {
-                relType = 1U;
-            } else if (delta == 1ULL) {
-                relType = 6U; // X86_64_RELOC_SIGNED_1
-            } else if (delta == 2ULL) {
-                relType = 7U; // X86_64_RELOC_SIGNED_2
-            } else if (delta == 4ULL) {
-                relType = 8U; // X86_64_RELOC_SIGNED_4
-            } else {
-                return std::unexpected("Mach-O x86-64 RIP-relative relocation has unsupported trailing size");
-            }
-            pushMachOReloc(textRelocs, fx.patchOffset, 2U, true, 2U, false, relType);
+            patchU32Le(text, fx.patchOffset, 0U);
+            pushMachOReloc(textRelocs, fx.patchOffset, firstExternSymIdx + fx.importIndex, true, 2U, true,
+                           2U); // X86_64_RELOC_BRANCH
             ++nreloc;
         }
     }
@@ -2985,7 +4720,7 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Object(const Machin
     pushU32Le(out, segCmdSize);
     pushFixedName(out, "", 16U);
     pushU64Le(out, 0ULL);
-    pushU64Le(out, segFileSize);
+    pushU64Le(out, segVmEnd);
     pushU64Le(out, textFileOff);
     pushU64Le(out, segFileSize);
     pushU32Le(out, 7U); // VM_PROT_READ | WRITE | EXECUTE
@@ -3008,7 +4743,6 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Object(const Machin
     pushU32Le(out, 0U);
 
     if (hasRodata) {
-        // Section 2: __TEXT,__const.
         pushFixedName(out, "__const", 16U);
         pushFixedName(out, "__TEXT", 16U);
         pushU64Le(out, rodataVmaddr);
@@ -3018,6 +4752,21 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Object(const Machin
         pushU32Le(out, 0U);
         pushU32Le(out, 0U);
         pushU32Le(out, 0U);
+        pushU32Le(out, 0U);
+        pushU32Le(out, 0U);
+        pushU32Le(out, 0U);
+    }
+
+    if (hasRw) {
+        pushFixedName(out, rwIsBssOnly ? "__bss" : "__data", 16U);
+        pushFixedName(out, "__DATA", 16U);
+        pushU64Le(out, rwVmaddr);
+        pushU64Le(out, rwSize);
+        pushU32Le(out, rwIsBssOnly ? 0U : rwFileOff);
+        pushU32Le(out, 4U);
+        pushU32Le(out, 0U);
+        pushU32Le(out, 0U);
+        pushU32Le(out, rwIsBssOnly ? kSecZerofill : 0U);
         pushU32Le(out, 0U);
         pushU32Le(out, 0U);
         pushU32Le(out, 0U);
@@ -3036,6 +4785,13 @@ std::expected<std::vector<uint8_t>, std::string> buildMachO64Object(const Machin
     if (hasRodata) {
         padTo(out, rodataFileOff);
         out.insert(out.end(), payload.rodata.begin(), payload.rodata.end());
+    }
+    if (hasRw && !rwIsBssOnly) {
+        padTo(out, rwFileOff);
+        out.insert(out.end(), payload.data.begin(), payload.data.end());
+        if (payload.bssSize > 0ULL) {
+            out.insert(out.end(), static_cast<size_t>(payload.bssSize), 0U);
+        }
     }
     if (nreloc > 0U) {
         padTo(out, reloff);

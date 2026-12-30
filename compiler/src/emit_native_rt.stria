@@ -550,13 +550,29 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
     rvsdg_native.emit_cpuid_detect_in_start(inout em.cb)
 
     let main_idx = sr.entry_main_fn_idx
-    let main_lbl = em.fn_labels[usize.from(main_idx)]
-    let main_has_args = Vec.len(sr.fns[usize.from(main_idx)].params) == 1usize
-    let main_returns_i32 = sr.fns[usize.from(main_idx)].return_type == types.TY_I32
+    let main_fi = usize.from(main_idx)
+    let main_lbl = em.fn_labels[main_fi]
+    let main_has_args = Vec.len(sr.fns[main_fi].params) == 1usize
+    let main_ret_ty = emit_native_model.unwrap_distinct(sr.types, sr.fns[main_fi].return_type)
+    let main_err_ty = sr.fns[main_fi].error_type
+    let main_fallible = main_err_ty != types.TY_ERROR
+    let main_returns_i32 = main_ret_ty == types.TY_I32
+    let main_res_sz = if main_fallible {
+        emit_native_model.align_up_u64(emit_native_model.result_layout_size(sr.types, main_ret_ty, main_err_ty), 16u64)
+    } else {
+        0u64
+    }
+    let main_res_poff = if main_fallible {
+        i32.trunc(emit_native_model.result_payload_offset(sr.types, main_ret_ty, main_err_ty))
+    } else {
+        0
+    }
 
     if main_has_args {
-        // Reserve a 16-byte Str slice descriptor on the stack ([rsp] = data, [rsp + 8] = len).
-        x86_64.sub_ri64(inout em.cb, x86_64.RSP, 16)
+        // Reserve a 16-byte Str slice descriptor on the stack ([rsp] = data, [rsp + 8] = len)
+        // plus optional fallible Result sret buffer at [rsp + 16].
+        let stack_bytes = i32.trunc(16u64 + main_res_sz)
+        x86_64.sub_ri64(inout em.cb, x86_64.RSP, stack_bytes)
         x86_64.xor_rr32(inout em.cb, x86_64.R14, x86_64.R14)
         let args_done = x86_64.new_label(inout em.cb)
         x86_64.test_rr64(inout em.cb, x86_64.R12, x86_64.R12)
@@ -600,21 +616,63 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
         x86_64.bind_label(inout em.cb, args_done)
         x86_64.mov_mr64(inout em.cb, x86_64.RSP, 0, x86_64.R14)
         x86_64.mov_mr64(inout em.cb, x86_64.RSP, 8, x86_64.R12)
-        x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RSP)
-        x86_64.call_label(inout em.cb, main_lbl)
+        if main_fallible {
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RSP, 16)
+            x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.RSP)
+            x86_64.call_label(inout em.cb, main_lbl)
+            x86_64.movzx_r64_m8(inout em.cb, x86_64.R10, x86_64.RSP, 16)
+            x86_64.test_rr32(inout em.cb, x86_64.R10, x86_64.R10)
+            let ok_l = x86_64.new_label(inout em.cb)
+            let done_l = x86_64.new_label(inout em.cb)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, ok_l)
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
+            x86_64.jmp_label(inout em.cb, done_l)
+            x86_64.bind_label(inout em.cb, ok_l)
+            if main_returns_i32 {
+                x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RSP, 16 + main_res_poff)
+            } else {
+                x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+            }
+            x86_64.bind_label(inout em.cb, done_l)
+        } else {
+            x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RSP)
+            x86_64.call_label(inout em.cb, main_lbl)
+        }
         x86_64.mov_rr64(inout em.cb, x86_64.R12, x86_64.RAX)
         x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.R14)
         x86_64.call_label(inout em.cb, rt.free)
         x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.R12)
         if em.is_dynamic_elf {
-            x86_64.add_ri64(inout em.cb, x86_64.RSP, 16)
+            x86_64.add_ri64(inout em.cb, x86_64.RSP, stack_bytes)
+        }
+    } else if main_fallible {
+        let stack_bytes = i32.trunc(main_res_sz)
+        x86_64.sub_ri64(inout em.cb, x86_64.RSP, stack_bytes)
+        x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RSP)
+        x86_64.call_label(inout em.cb, main_lbl)
+        x86_64.movzx_r64_m8(inout em.cb, x86_64.R10, x86_64.RSP, 0)
+        x86_64.test_rr32(inout em.cb, x86_64.R10, x86_64.R10)
+        let ok_l = x86_64.new_label(inout em.cb)
+        let done_l = x86_64.new_label(inout em.cb)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, ok_l)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
+        x86_64.jmp_label(inout em.cb, done_l)
+        x86_64.bind_label(inout em.cb, ok_l)
+        if main_returns_i32 {
+            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RSP, main_res_poff)
+        } else {
+            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        }
+        x86_64.bind_label(inout em.cb, done_l)
+        if em.is_dynamic_elf {
+            x86_64.add_ri64(inout em.cb, x86_64.RSP, stack_bytes)
         }
     } else {
         x86_64.call_label(inout em.cb, main_lbl)
     }
 
     if em.is_dynamic_elf {
-        if !main_returns_i32 {
+        if (!main_returns_i32) and (!main_fallible) {
             x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
         }
         x86_64.add_ri64(inout em.cb, x86_64.RSP, 8)
@@ -626,7 +684,7 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
         x86_64.pop_r(inout em.cb, x86_64.RBP)
         x86_64.ret(inout em.cb)
     } else {
-        if main_returns_i32 {
+        if main_returns_i32 or main_fallible {
             x86_64.movsx_r64_r32(inout em.cb, x86_64.RDI, x86_64.RAX)
         } else {
             x86_64.xor_rr32(inout em.cb, x86_64.RDI, x86_64.RDI)

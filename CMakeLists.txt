@@ -307,6 +307,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/NativeDwarfDebugTest.cpp
         tests/NativeElfObjectLibTest.cpp
         tests/NativeTargetsTest.cpp
+        tests/NativeAarch64PeMachoParityTest.cpp
         tests/NativeOptimizerTest.cpp
         tests/NativePerfParityTest.cpp
         tests/NativeTortureTest.cpp

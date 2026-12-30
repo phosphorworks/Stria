@@ -27,6 +27,9 @@ struct Aarch64EmitOptions
     Aarch64TargetOs targetOs = Aarch64TargetOs::Linux;
     bool emitObjectOnly = false;
     bool allowExternCalls = false;
+    std::vector<std::string> extraLinkLibs;
+    std::vector<std::string> rpaths;
+    std::string dynamicLinker;
 };
 
 std::expected<MachineCodePayload, std::string> emitProgramAarch64Payload(const AstPool& ast, const StringPool& strings,
@@ -38,9 +41,12 @@ std::expected<ObjectPayload, std::string> emitProgramAarch64ObjectPayload(const 
                                                                           Aarch64TargetOs targetOs, DiagSink& diags);
 
 std::expected<std::vector<uint8_t>, std::string> emitProgramAarch64Elf64(const AstPool& ast, const StringPool& strings,
-                                                                         const SemaResult& sema, DiagSink& diags);
+                                                                         const SemaResult& sema, DiagSink& diags,
+                                                                         const Aarch64EmitOptions& opts = {});
 
-std::expected<std::vector<uint8_t>, std::string>
-emitProgramAarch64FreeBsdElf64(const AstPool& ast, const StringPool& strings, const SemaResult& sema, DiagSink& diags);
+std::expected<std::vector<uint8_t>, std::string> emitProgramAarch64FreeBsdElf64(const AstPool& ast,
+                                                                                const StringPool& strings,
+                                                                                const SemaResult& sema, DiagSink& diags,
+                                                                                const Aarch64EmitOptions& opts = {});
 
 } // namespace Stria

@@ -58,9 +58,17 @@ constexpr uint8_t kCcG = 0xF;
 constexpr uint32_t kInvalidLabelPos = 0xFFFFFFFFU;
 
 constexpr uint32_t kLinuxX64SysWrite = 1U;
+constexpr uint32_t kLinuxX64SysMmap = 9U;
 constexpr uint32_t kLinuxX64SysExitGroup = 231U;
 constexpr uint32_t kFreeBsdX64SysExit = 1U;
 constexpr uint32_t kFreeBsdX64SysWrite = 4U;
+constexpr uint32_t kFreeBsdX64SysMmap = 477U;
+
+constexpr uint32_t kBssAllocHookOff = 0U; // 32 bytes: {ctx, alloc, realloc, free}
+constexpr uint32_t kBssBumpCurOff = 32U; // 16 bytes: {cur, end}
+constexpr uint32_t kBssStaticPoolOff = 48U;
+constexpr uint32_t kBssStaticPoolBytes = 65536U;
+constexpr uint32_t kBssTotalBytes = kBssStaticPoolOff + kBssStaticPoolBytes;
 
 enum class X64Abi : uint8_t {
     SysVLinux = 0,
@@ -83,6 +91,7 @@ public:
     std::vector<uint32_t> labels;
     std::vector<X64LabelFixup> fixups;
     std::vector<X86RodataFixup> rodataFixups;
+    std::vector<X86RodataFixup> rwFixups;
 
     uint32_t pos() const
     {
@@ -587,12 +596,205 @@ public:
         modrm(3U, dst, src);
     }
 
+    void shlRI8(uint8_t r, uint8_t imm, bool is64)
+    {
+        rex(is64, 0U, r);
+        u8(0xC1U);
+        modrm(3U, 4U, r);
+        u8(imm);
+    }
+
     void shrRI8(uint8_t r, uint8_t imm, bool is64)
     {
         rex(is64, 0U, r);
         u8(0xC1U);
         modrm(3U, 5U, r);
         u8(imm);
+    }
+
+    void leaRipRw(uint8_t dst, uint32_t rwOff)
+    {
+        rex(true, dst, 0U);
+        u8(0x8DU);
+        modrm(0U, dst, 5U);
+        const uint32_t p = pos();
+        i32(0);
+        rwFixups.push_back(X86RodataFixup{p, pos(), rwOff});
+    }
+
+    void leaRipLabel(uint8_t dst, uint32_t lbl)
+    {
+        rex(true, dst, 0U);
+        u8(0x8DU);
+        modrm(0U, dst, 5U);
+        const uint32_t p = pos();
+        i32(0);
+        fixups.push_back(X64LabelFixup{p, pos(), lbl});
+    }
+
+    uint32_t subRspPatchable()
+    {
+        u8(0x48U);
+        u8(0x81U);
+        u8(0xECU);
+        const uint32_t p = pos();
+        i32(0);
+        return p;
+    }
+
+    void patchSubRsp(uint32_t patchOff, uint32_t frameBytes)
+    {
+        bytes[patchOff] = static_cast<uint8_t>(frameBytes & 0xFFU);
+        bytes[patchOff + 1U] = static_cast<uint8_t>((frameBytes >> 8U) & 0xFFU);
+        bytes[patchOff + 2U] = static_cast<uint8_t>((frameBytes >> 16U) & 0xFFU);
+        bytes[patchOff + 3U] = static_cast<uint8_t>((frameBytes >> 24U) & 0xFFU);
+    }
+
+    void movupsLoad(uint8_t xmm, uint8_t base, int32_t disp)
+    {
+        if (xmm >= 8U || base >= 8U) {
+            rex(false, xmm, base);
+        }
+        u8(0x0FU);
+        u8(0x10U);
+        memDisp(xmm, base, disp);
+    }
+
+    void movupsStore(uint8_t base, int32_t disp, uint8_t xmm)
+    {
+        if (xmm >= 8U || base >= 8U) {
+            rex(false, xmm, base);
+        }
+        u8(0x0FU);
+        u8(0x11U);
+        memDisp(xmm, base, disp);
+    }
+
+    void movapsRR(uint8_t dst, uint8_t src)
+    {
+        if (dst >= 8U || src >= 8U) {
+            rex(false, dst, src);
+        }
+        u8(0x0FU);
+        u8(0x28U);
+        modrm(3U, dst, src);
+    }
+
+    void pushXmm(uint8_t xmm)
+    {
+        subRI32(kRsp, 16);
+        movupsStore(kRsp, 0, xmm);
+        pushedBytes += 16U;
+    }
+
+    void popXmm(uint8_t xmm)
+    {
+        movupsLoad(xmm, kRsp, 0);
+        addRI32(kRsp, 16);
+        if (pushedBytes >= 16U) {
+            pushedBytes -= 16U;
+        }
+    }
+
+    void ssePsBin(uint8_t op, uint8_t dst, uint8_t src)
+    {
+        if (dst >= 8U || src >= 8U) {
+            rex(false, dst, src);
+        }
+        u8(0x0FU);
+        u8(op);
+        modrm(3U, dst, src);
+    }
+
+    void ssePdBin(uint8_t op, uint8_t dst, uint8_t src)
+    {
+        u8(0x66U);
+        if (dst >= 8U || src >= 8U) {
+            rex(false, dst, src);
+        }
+        u8(0x0FU);
+        u8(op);
+        modrm(3U, dst, src);
+    }
+
+    void sseIntBin(uint8_t op, uint8_t dst, uint8_t src)
+    {
+        u8(0x66U);
+        if (dst >= 8U || src >= 8U) {
+            rex(false, dst, src);
+        }
+        u8(0x0FU);
+        u8(op);
+        modrm(3U, dst, src);
+    }
+
+    void sse38Bin(uint8_t op, uint8_t dst, uint8_t src)
+    {
+        u8(0x66U);
+        if (dst >= 8U || src >= 8U) {
+            rex(false, dst, src);
+        }
+        u8(0x0FU);
+        u8(0x38U);
+        u8(op);
+        modrm(3U, dst, src);
+    }
+
+    void sse3ABinImm(uint8_t op, uint8_t dst, uint8_t src, uint8_t imm)
+    {
+        u8(0x66U);
+        if (dst >= 8U || src >= 8U) {
+            rex(false, dst, src);
+        }
+        u8(0x0FU);
+        u8(0x3AU);
+        u8(op);
+        modrm(3U, dst, src);
+        u8(imm);
+    }
+
+    void cmpps(uint8_t dst, uint8_t src, uint8_t imm)
+    {
+        if (dst >= 8U || src >= 8U) {
+            rex(false, dst, src);
+        }
+        u8(0x0FU);
+        u8(0xC2U);
+        modrm(3U, dst, src);
+        u8(imm);
+    }
+
+    void cmppd(uint8_t dst, uint8_t src, uint8_t imm)
+    {
+        u8(0x66U);
+        if (dst >= 8U || src >= 8U) {
+            rex(false, dst, src);
+        }
+        u8(0x0FU);
+        u8(0xC2U);
+        modrm(3U, dst, src);
+        u8(imm);
+    }
+
+    void pshufd(uint8_t dst, uint8_t src, uint8_t imm)
+    {
+        u8(0x66U);
+        if (dst >= 8U || src >= 8U) {
+            rex(false, dst, src);
+        }
+        u8(0x0FU);
+        u8(0x70U);
+        modrm(3U, dst, src);
+        u8(imm);
+    }
+
+    uint32_t callRipIndirect()
+    {
+        u8(0xFFU);
+        u8(0x15U);
+        const uint32_t p = pos();
+        i32(0);
+        return p;
     }
 
     void andRI8(uint8_t r, uint8_t imm, bool is64)
@@ -712,7 +914,9 @@ class X64Emitter
 {
 public:
     X64Emitter(const AstPool& ast, const StringPool& strings, const SemaResult& sema, DiagSink& diags, X64Abi abi,
-               bool emitObj, bool emitDebugInfo = false, bool allowExternCalls = false)
+               bool emitObj, bool emitDebugInfo = false, bool allowExternCalls = false,
+               std::vector<std::string> extraLinkLibs = {}, std::vector<std::string> rpaths = {},
+               std::string dynamicLinker = {})
         : m_ast(ast)
         , m_strings(strings)
         , m_sema(sema)
@@ -721,6 +925,9 @@ public:
         , m_emitObj(emitObj)
         , m_emitDebugInfo(emitDebugInfo)
         , m_allowExternCalls(allowExternCalls)
+        , m_extraLinkLibs(std::move(extraLinkLibs))
+        , m_rpaths(std::move(rpaths))
+        , m_dynamicLinker(std::move(dynamicLinker))
     {
     }
 
@@ -741,9 +948,38 @@ public:
         payload.arch = ObjArch::X86_64;
         payload.text = std::move(m_cb.bytes);
         payload.rodata = std::move(m_rodata);
+        payload.bssSize = m_needRtAlloc ? kBssTotalBytes : 0U;
         payload.entryOffset = entryOffset;
         payload.symbols = std::move(symbols);
         payload.x86RodataFixups = std::move(m_cb.rodataFixups);
+        payload.x86RwFixups = std::move(m_cb.rwFixups);
+        payload.linkLibs = m_extraLinkLibs;
+        payload.rpaths = m_rpaths;
+        payload.dynamicLinker = m_dynamicLinker;
+
+        if (!m_externRelocs.empty()) {
+            std::unordered_map<std::string, uint32_t> symIdxByName;
+            std::unordered_set<std::string> seenLinkLibs(payload.linkLibs.begin(), payload.linkLibs.end());
+            for (const auto& er : m_externRelocs) {
+                const auto& fn = m_sema.fns[er.fnIdx];
+                const std::string extName =
+                    !fn.externSymbol.empty() ? fn.externSymbol : std::string(m_strings.view(fn.name));
+                if (!fn.externLinkLib.empty() && !seenLinkLibs.contains(fn.externLinkLib)) {
+                    seenLinkLibs.insert(fn.externLinkLib);
+                    payload.linkLibs.push_back(fn.externLinkLib);
+                }
+                uint32_t sidx = 0U;
+                if (const auto it = symIdxByName.find(extName); it != symIdxByName.end()) {
+                    sidx = it->second;
+                } else {
+                    sidx = static_cast<uint32_t>(payload.externImportSyms.size());
+                    symIdxByName.emplace(extName, sidx);
+                    payload.externImportSyms.push_back(extName);
+                    payload.externImportLibs.push_back(fn.externLinkLib);
+                }
+                payload.externCallFixups.push_back(ExternCallFixup{er.patchOffset, er.patchOffset + 4U, sidx});
+            }
+        }
         return payload;
     }
 
@@ -756,12 +992,18 @@ public:
         }
 
         std::vector<ObjectReloc> relocs;
-        relocs.reserve(m_cb.rodataFixups.size() + m_externRelocs.size());
+        relocs.reserve(m_cb.rodataFixups.size() + m_cb.rwFixups.size() + m_externRelocs.size());
         for (const auto& fx : m_cb.rodataFixups) {
             const int64_t dispToNext = static_cast<int64_t>(fx.nextIpOffset) - static_cast<int64_t>(fx.patchOffset);
             const int64_t addend = static_cast<int64_t>(fx.rodataOffset) - dispToNext;
             relocs.push_back(ObjectReloc{fx.patchOffset, ObjRelocKind::X86_64_PC32, ObjSection::Rodata,
                                          kObjRelocSectionSym, addend});
+        }
+        for (const auto& fx : m_cb.rwFixups) {
+            const int64_t dispToNext = static_cast<int64_t>(fx.nextIpOffset) - static_cast<int64_t>(fx.patchOffset);
+            const int64_t addend = static_cast<int64_t>(fx.rodataOffset) - dispToNext;
+            relocs.push_back(
+                ObjectReloc{fx.patchOffset, ObjRelocKind::X86_64_PC32, ObjSection::Bss, kObjRelocSectionSym, addend});
         }
 
         std::unordered_set<std::string> definedGlobals;
@@ -793,6 +1035,7 @@ public:
         ObjectPayload payload;
         payload.text = std::move(m_cb.bytes);
         payload.rodata = std::move(m_rodata);
+        payload.bssSize = m_needRtAlloc ? kBssTotalBytes : 0U;
         payload.symbols = std::move(symbols);
         payload.relocs = std::move(relocs);
         return payload;
@@ -805,22 +1048,82 @@ private:
         uint32_t fnIdx = 0;
     };
 
+    struct WithAllocTrampLabels
+    {
+        uint32_t allocLbl = 0;
+        uint32_t reallocLbl = 0;
+        uint32_t freeLbl = 0;
+    };
+
+    enum class CleanupKind : uint8_t {
+        Defer = 0,
+        ErrDefer,
+        WithAllocRestore,
+    };
+
+    struct CleanupEntry
+    {
+        CleanupKind kind = CleanupKind::Defer;
+        NodeId body = kInvalidNode;
+        int32_t savedHookSlot = 0;
+    };
+
     bool runCore(uint32_t& entryOffset, std::vector<ObjSymbol>* outMachSyms, std::vector<ObjectSymbol>* outObjSyms)
     {
         m_fnLabels.resize(m_sema.fns.size(), 0U);
         for (size_t i = 0; i < m_sema.fns.size(); ++i) {
             m_fnLabels[i] = m_cb.newLabel();
         }
+        m_lamLabels.resize(m_sema.lambdas.size(), 0U);
+        for (size_t i = 0; i < m_sema.lambdas.size(); ++i) {
+            m_lamLabels[i] = m_cb.newLabel();
+        }
+        m_withAllocLabels.resize(m_sema.withAllocBinds.size());
+        for (size_t i = 0; i < m_sema.withAllocBinds.size(); ++i) {
+            m_withAllocLabels[i].allocLbl = m_cb.newLabel();
+            m_withAllocLabels[i].reallocLbl = m_cb.newLabel();
+            m_withAllocLabels[i].freeLbl = m_cb.newLabel();
+        }
+        m_rtAllocLabel = m_cb.newLabel();
+        m_rtReallocLabel = m_cb.newLabel();
+        m_rtFreeLabel = m_cb.newLabel();
 
         entryOffset = 0U;
+        const bool hasEntryMain = (m_sema.entryMainFnIdx < m_sema.fns.size());
+        const bool mainIsFallible = hasEntryMain && (m_sema.fns[m_sema.entryMainFnIdx].errorType != kErrorType);
         if (!m_emitObj && (m_abi == X64Abi::SysVLinux || m_abi == X64Abi::SysVFreeBsd)) {
-            if (m_sema.entryMainFnIdx < m_sema.fns.size()) {
-                m_cb.callLabel(m_fnLabels[m_sema.entryMainFnIdx]);
-                const TypeId rt = unwrapDistinct(m_sema.fns[m_sema.entryMainFnIdx].returnType);
-                if (isUnitOrNever(rt)) {
-                    m_cb.xorRR(kRdi, kRdi, false);
+            if (hasEntryMain) {
+                const auto& mainFn = m_sema.fns[m_sema.entryMainFnIdx];
+                const TypeId rt = unwrapDistinct(mainFn.returnType);
+                if (mainIsFallible) {
+                    const uint32_t resSize = alignUpU32(resultLayoutSize(rt, mainFn.errorType), 16U);
+                    m_cb.subRI32(kRsp, static_cast<int32_t>(resSize));
+                    m_cb.movRR(kRdi, kRsp, true);
+                    m_cb.callLabel(m_fnLabels[m_sema.entryMainFnIdx]);
+                    m_cb.movzxRM8(kR10, kRsp, 0);
+                    m_cb.testRR(kR10, kR10, false);
+                    const uint32_t okLbl = m_cb.newLabel();
+                    const uint32_t exitLbl = m_cb.newLabel();
+                    m_cb.jccLabel(kCcE, okLbl);
+                    m_cb.movRI32(kRdi, 1U);
+                    m_cb.jmpLabel(exitLbl);
+                    m_cb.bindLabel(okLbl);
+                    if (isUnitOrNever(rt)) {
+                        m_cb.xorRR(kRdi, kRdi, false);
+                    } else {
+                        const uint32_t poff = resultPayloadOffset(rt, mainFn.errorType);
+                        loadTyped(kRsp, static_cast<int32_t>(poff), rt);
+                        m_cb.movRR(kRdi, kRax, true);
+                    }
+                    m_cb.bindLabel(exitLbl);
+                    m_cb.addRI32(kRsp, static_cast<int32_t>(resSize));
                 } else {
-                    m_cb.movRR(kRdi, kRax, true);
+                    m_cb.callLabel(m_fnLabels[m_sema.entryMainFnIdx]);
+                    if (isUnitOrNever(rt)) {
+                        m_cb.xorRR(kRdi, kRdi, false);
+                    } else {
+                        m_cb.movRR(kRdi, kRax, true);
+                    }
                 }
             } else {
                 m_cb.xorRR(kRdi, kRdi, false);
@@ -829,17 +1132,72 @@ private:
             m_cb.movRI32(kRax, sysExit);
             m_cb.syscall();
         } else if (!m_emitObj && m_abi == X64Abi::Win64) {
-            // Win64 entry stub: allocate 40-byte stack alignment + shadow space, call main, return exit code in EAX.
-            m_cb.subRI32(kRsp, 40);
-            if (m_sema.entryMainFnIdx < m_sema.fns.size()) {
+            // Win64 entry stub: keep 16-byte stack alignment plus 32-byte shadow space, call main, return code in EAX.
+            if (hasEntryMain && mainIsFallible) {
+                const auto& mainFn = m_sema.fns[m_sema.entryMainFnIdx];
+                const TypeId rt = unwrapDistinct(mainFn.returnType);
+                const uint32_t resSize = alignUpU32(resultLayoutSize(rt, mainFn.errorType), 16U);
+                const uint32_t frameBytes = 40U + resSize;
+                m_cb.subRI32(kRsp, static_cast<int32_t>(frameBytes));
+                m_cb.leaRM(kRcx, kRsp, 32);
                 m_cb.callLabel(m_fnLabels[m_sema.entryMainFnIdx]);
-                if (isUnitOrNever(m_sema.fns[m_sema.entryMainFnIdx].returnType)) {
+                m_cb.movzxRM8(kR10, kRsp, 32);
+                m_cb.testRR(kR10, kR10, false);
+                const uint32_t okLbl = m_cb.newLabel();
+                const uint32_t doneLbl = m_cb.newLabel();
+                m_cb.jccLabel(kCcE, okLbl);
+                m_cb.movRI32(kRax, 1U);
+                m_cb.jmpLabel(doneLbl);
+                m_cb.bindLabel(okLbl);
+                if (isUnitOrNever(rt)) {
+                    m_cb.xorRR(kRax, kRax, false);
+                } else {
+                    const uint32_t poff = resultPayloadOffset(rt, mainFn.errorType);
+                    loadTyped(kRsp, static_cast<int32_t>(32U + poff), rt);
+                }
+                m_cb.bindLabel(doneLbl);
+                m_cb.addRI32(kRsp, static_cast<int32_t>(frameBytes));
+                m_cb.ret();
+            } else {
+                m_cb.subRI32(kRsp, 40);
+                if (hasEntryMain) {
+                    m_cb.callLabel(m_fnLabels[m_sema.entryMainFnIdx]);
+                    if (isUnitOrNever(m_sema.fns[m_sema.entryMainFnIdx].returnType)) {
+                        m_cb.xorRR(kRax, kRax, false);
+                    }
+                } else {
                     m_cb.xorRR(kRax, kRax, false);
                 }
-            } else {
-                m_cb.xorRR(kRax, kRax, false);
+                m_cb.addRI32(kRsp, 40);
+                m_cb.ret();
             }
-            m_cb.addRI32(kRsp, 40);
+        } else if (!m_emitObj && m_abi == X64Abi::SysVMacos && mainIsFallible) {
+            // macOS LC_MAIN fallible wrapper: allocate 16-byte aligned Result buffer, pass sret in RDI, unwrap code.
+            const auto& mainFn = m_sema.fns[m_sema.entryMainFnIdx];
+            const TypeId rt = unwrapDistinct(mainFn.returnType);
+            const uint32_t resSize = alignUpU32(resultLayoutSize(rt, mainFn.errorType), 16U);
+            m_cb.pushReg(kRbp);
+            m_cb.movRR(kRbp, kRsp, true);
+            m_cb.subRI32(kRsp, static_cast<int32_t>(resSize));
+            m_cb.movRR(kRdi, kRsp, true);
+            m_cb.callLabel(m_fnLabels[m_sema.entryMainFnIdx]);
+            m_cb.movzxRM8(kR10, kRsp, 0);
+            m_cb.testRR(kR10, kR10, false);
+            const uint32_t okLbl = m_cb.newLabel();
+            const uint32_t doneLbl = m_cb.newLabel();
+            m_cb.jccLabel(kCcE, okLbl);
+            m_cb.movRI32(kRax, 1U);
+            m_cb.jmpLabel(doneLbl);
+            m_cb.bindLabel(okLbl);
+            if (isUnitOrNever(rt)) {
+                m_cb.xorRR(kRax, kRax, false);
+            } else {
+                const uint32_t poff = resultPayloadOffset(rt, mainFn.errorType);
+                loadTyped(kRsp, static_cast<int32_t>(poff), rt);
+            }
+            m_cb.bindLabel(doneLbl);
+            m_cb.movRR(kRsp, kRbp, true);
+            m_cb.popReg(kRbp);
             m_cb.ret();
         }
         if (m_emitDebugInfo) {
@@ -854,18 +1212,54 @@ private:
         }
 
         std::vector<uint8_t> skipFn(m_sema.fns.size(), 0U);
-        if (!m_sema.kernels.empty() || m_emitObj) {
+        std::vector<uint8_t> lamReach(m_sema.lambdas.size(), 0U);
+        {
             std::vector<std::vector<uint32_t>> callEdges(m_sema.fns.size());
-            auto collectCalleeEdges = [&](auto& self, NodeId nid, std::vector<uint32_t>& outEdges) -> void {
+            std::vector<std::vector<uint32_t>> lamEdges(m_sema.fns.size());
+            std::vector<std::vector<uint32_t>> lamToFnEdges(m_sema.lambdas.size());
+            std::vector<std::vector<uint32_t>> lamToLamEdges(m_sema.lambdas.size());
+            auto collectCalleeEdges = [&](auto& self, NodeId nid, std::vector<uint32_t>& outEdges,
+                                          std::vector<uint32_t>& outLams) -> void {
                 if (nid == kInvalidNode || nid >= m_ast.kinds.size()) {
                     return;
                 }
                 const NodeKind nk = m_ast.kinds[nid];
+                const TargetKind ntk = m_sema.nodeTargetKinds[nid];
                 if ((nk == NodeKind::CallExpr || nk == NodeKind::IdentExpr || nk == NodeKind::FieldExpr)
-                    && m_sema.nodeTargetKinds[nid] == TargetKind::Fn) {
+                    && (ntk == TargetKind::Fn || ntk == TargetKind::FnValue)) {
                     const uint32_t callee = m_sema.nodeTargets[nid];
                     if (callee < m_sema.fns.size() && !m_sema.fns[callee].isKernel) {
                         outEdges.push_back(callee);
+                    }
+                }
+                if (nk == NodeKind::LambdaExpr && ntk == TargetKind::Lambda) {
+                    const uint32_t lid = m_sema.nodeTargets[nid];
+                    if (lid < m_sema.lambdas.size()) {
+                        outLams.push_back(lid);
+                    }
+                    return;
+                }
+                if (nk == NodeKind::CallExpr && (ntk == TargetKind::TableEach || ntk == TargetKind::TableParEach)) {
+                    const uint32_t tei = m_sema.nodeTargets[nid];
+                    if (tei < m_sema.tableEaches.size()) {
+                        self(self, m_sema.tableEaches[tei].tableExpr, outEdges, outLams);
+                        self(self, m_sema.tableEaches[tei].lambdaExpr, outEdges, outLams);
+                    }
+                    return;
+                }
+                if (nk == NodeKind::CapBind && ntk == TargetKind::WithAllocBind) {
+                    const uint32_t bi = m_sema.nodeTargets[nid];
+                    if (bi < m_sema.withAllocBinds.size()) {
+                        const auto& wb = m_sema.withAllocBinds[bi];
+                        if (wb.allocFnIdx < m_sema.fns.size()) {
+                            outEdges.push_back(wb.allocFnIdx);
+                        }
+                        if (wb.reallocFnIdx < m_sema.fns.size()) {
+                            outEdges.push_back(wb.reallocFnIdx);
+                        }
+                        if (wb.freeFnIdx < m_sema.fns.size()) {
+                            outEdges.push_back(wb.freeFnIdx);
+                        }
                     }
                 }
                 switch (nk) {
@@ -874,7 +1268,7 @@ private:
                 case NodeKind::ArrayExpr:
                 case NodeKind::RaceExpr:
                     for (uint32_t i = 0; i < m_ast.b[nid]; ++i) {
-                        self(self, m_ast.listPool[m_ast.a[nid] + i], outEdges);
+                        self(self, m_ast.listPool[m_ast.a[nid] + i], outEdges, outLams);
                     }
                     break;
                 case NodeKind::WithStmt:
@@ -882,16 +1276,16 @@ private:
                 case NodeKind::StructLitExpr:
                 case NodeKind::GenericApplyExpr:
                 case NodeKind::MatchExpr:
-                    self(self, m_ast.c[nid], outEdges);
+                    self(self, m_ast.c[nid], outEdges, outLams);
                     for (uint32_t i = 0; i < m_ast.b[nid]; ++i) {
-                        self(self, m_ast.listPool[m_ast.a[nid] + i], outEdges);
+                        self(self, m_ast.listPool[m_ast.a[nid] + i], outEdges, outLams);
                     }
                     break;
                 case NodeKind::LambdaExpr:
-                    self(self, m_ast.c[nid], outEdges);
-                    self(self, m_ast.d[nid], outEdges);
+                    self(self, m_ast.c[nid], outEdges, outLams);
+                    self(self, m_ast.d[nid], outEdges, outLams);
                     for (uint32_t i = 0; i < m_ast.b[nid]; ++i) {
-                        self(self, m_ast.listPool[m_ast.a[nid] + i], outEdges);
+                        self(self, m_ast.listPool[m_ast.a[nid] + i], outEdges, outLams);
                     }
                     break;
                 case NodeKind::MatchArm:
@@ -899,9 +1293,9 @@ private:
                 case NodeKind::ForStmt:
                 case NodeKind::WeakStmt:
                 case NodeKind::LetStmt:
-                    self(self, m_ast.a[nid], outEdges);
-                    self(self, m_ast.b[nid], outEdges);
-                    self(self, m_ast.c[nid], outEdges);
+                    self(self, m_ast.a[nid], outEdges, outLams);
+                    self(self, m_ast.b[nid], outEdges, outLams);
+                    self(self, m_ast.c[nid], outEdges, outLams);
                     break;
                 case NodeKind::VarStmt:
                 case NodeKind::CatchExpr:
@@ -910,8 +1304,8 @@ private:
                 case NodeKind::AssignStmt:
                 case NodeKind::CoalesceExpr:
                 case NodeKind::IndexExpr:
-                    self(self, m_ast.a[nid], outEdges);
-                    self(self, m_ast.b[nid], outEdges);
+                    self(self, m_ast.a[nid], outEdges, outLams);
+                    self(self, m_ast.b[nid], outEdges, outLams);
                     break;
                 case NodeKind::UnaryExpr:
                 case NodeKind::MoveExpr:
@@ -930,7 +1324,7 @@ private:
                 case NodeKind::TupleIndexExpr:
                 case NodeKind::FieldInit:
                 case NodeKind::CapBind:
-                    self(self, m_ast.a[nid], outEdges);
+                    self(self, m_ast.a[nid], outEdges, outLams);
                     break;
                 default:
                     break;
@@ -938,56 +1332,67 @@ private:
             };
             for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
                 if (m_sema.fns[fi].hasBody && m_sema.fns[fi].declNode != kInvalidNode) {
-                    collectCalleeEdges(collectCalleeEdges, m_ast.d[m_sema.fns[fi].declNode], callEdges[fi]);
+                    collectCalleeEdges(collectCalleeEdges, m_ast.d[m_sema.fns[fi].declNode], callEdges[fi],
+                                       lamEdges[fi]);
                 }
             }
-            std::vector<uint8_t> kernelReach(m_sema.fns.size(), 0U);
-            std::vector<uint32_t> wl;
-            for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
-                if (m_sema.fns[fi].isKernel) {
-                    kernelReach[fi] = 1U;
-                    wl.push_back(static_cast<uint32_t>(fi));
-                }
-            }
-            while (!wl.empty()) {
-                const uint32_t cur = wl.back();
-                wl.pop_back();
-                for (uint32_t c : callEdges[cur]) {
-                    if (kernelReach[c] == 0U) {
-                        kernelReach[c] = 1U;
-                        wl.push_back(c);
-                    }
+            for (size_t li = 0; li < m_sema.lambdas.size(); ++li) {
+                const NodeId exprNode = m_sema.lambdas[li].exprNode;
+                if (exprNode != kInvalidNode && exprNode < m_ast.d.size()) {
+                    collectCalleeEdges(collectCalleeEdges, m_ast.d[exprNode], lamToFnEdges[li], lamToLamEdges[li]);
                 }
             }
             std::vector<uint8_t> cpuReach(m_sema.fns.size(), 0U);
+            std::vector<uint32_t> fnWl;
+            std::vector<uint32_t> lamWl;
             if (m_sema.entryMainFnIdx < m_sema.fns.size()) {
                 cpuReach[m_sema.entryMainFnIdx] = 1U;
-                wl.push_back(m_sema.entryMainFnIdx);
+                fnWl.push_back(m_sema.entryMainFnIdx);
             }
-            if (m_emitObj) {
-                for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
-                    const auto& fn = m_sema.fns[fi];
-                    const bool isExportRoot = !fn.isKernel && fn.hasBody && !fn.isExternC
-                        && ((fn.moduleId == m_sema.entryModuleId && fn.isPub && !fn.isGenericInst && !fn.isImplMethod)
-                            || (!m_allowExternCalls && fn.isPub));
-                    if (isExportRoot && cpuReach[fi] == 0U) {
-                        cpuReach[fi] = 1U;
-                        wl.push_back(static_cast<uint32_t>(fi));
-                    }
+            for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
+                const auto& fn = m_sema.fns[fi];
+                const bool isExportRoot = !fn.isKernel && fn.hasBody && !fn.isExternC
+                    && fn.moduleId == m_sema.entryModuleId && fn.isPub && !fn.isGenericInst && !fn.isImplMethod;
+                if (isExportRoot && cpuReach[fi] == 0U) {
+                    cpuReach[fi] = 1U;
+                    fnWl.push_back(static_cast<uint32_t>(fi));
                 }
             }
-            while (!wl.empty()) {
-                const uint32_t cur = wl.back();
-                wl.pop_back();
-                for (uint32_t c : callEdges[cur]) {
-                    if (cpuReach[c] == 0U) {
-                        cpuReach[c] = 1U;
-                        wl.push_back(c);
+            while (!fnWl.empty() || !lamWl.empty()) {
+                if (!fnWl.empty()) {
+                    const uint32_t cur = fnWl.back();
+                    fnWl.pop_back();
+                    for (uint32_t c : callEdges[cur]) {
+                        if (cpuReach[c] == 0U) {
+                            cpuReach[c] = 1U;
+                            fnWl.push_back(c);
+                        }
+                    }
+                    for (uint32_t l : lamEdges[cur]) {
+                        if (lamReach[l] == 0U) {
+                            lamReach[l] = 1U;
+                            lamWl.push_back(l);
+                        }
+                    }
+                } else {
+                    const uint32_t cur = lamWl.back();
+                    lamWl.pop_back();
+                    for (uint32_t c : lamToFnEdges[cur]) {
+                        if (cpuReach[c] == 0U) {
+                            cpuReach[c] = 1U;
+                            fnWl.push_back(c);
+                        }
+                    }
+                    for (uint32_t l : lamToLamEdges[cur]) {
+                        if (lamReach[l] == 0U) {
+                            lamReach[l] = 1U;
+                            lamWl.push_back(l);
+                        }
                     }
                 }
             }
             for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
-                if ((m_allowExternCalls && cpuReach[fi] == 0U) || (kernelReach[fi] != 0U && cpuReach[fi] == 0U)) {
+                if (cpuReach[fi] == 0U) {
                     skipFn[fi] = 1U;
                 }
             }
@@ -1008,9 +1413,22 @@ private:
             if (!emitFunction(fi, outMachSyms, outObjSyms)) {
                 return false;
             }
-            if (m_abi == X64Abi::SysVMacos && fi == m_sema.entryMainFnIdx) {
+            if (m_abi == X64Abi::SysVMacos && fi == m_sema.entryMainFnIdx && !mainIsFallible) {
                 entryOffset = m_cb.labels[m_fnLabels[fi]];
             }
+        }
+
+        for (uint32_t li = 0U; li < m_sema.lambdas.size(); ++li) {
+            if (lamReach[li] != 0U && m_sema.lambdas[li].exprNode != kInvalidNode) {
+                if (!emitLambdaFunction(li)) {
+                    return false;
+                }
+            }
+        }
+
+        if (m_needRtAlloc) {
+            emitRtAllocStubs();
+            emitWithAllocTrampolines(skipFn);
         }
 
         if (m_failed) {
@@ -1022,12 +1440,14 @@ private:
         }
         return true;
     }
+
     struct LoopTarget
     {
         SymId label = kInvalidSym;
         uint32_t breakLabel = 0;
         uint32_t continueLabel = 0;
         uint32_t pushedBytes = 0;
+        size_t cleanupFloor = 0;
     };
 
     const AstPool& m_ast;
@@ -1038,6 +1458,9 @@ private:
     bool m_emitObj = false;
     bool m_emitDebugInfo = false;
     bool m_allowExternCalls = false;
+    std::vector<std::string> m_extraLinkLibs;
+    std::vector<std::string> m_rpaths;
+    std::string m_dynamicLinker;
     DwarfProgramInfo m_dwarfInfo;
     DwarfFuncInfo* m_curDbgFunc = nullptr;
     bool m_pendingPrologueEnd = false;
@@ -1048,9 +1471,15 @@ private:
     std::optional<RvsdgModule> m_rvsdg;
     std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> m_spirvRodata;
     std::vector<uint32_t> m_fnLabels;
+    std::vector<uint32_t> m_lamLabels;
+    std::vector<WithAllocTrampLabels> m_withAllocLabels;
+    uint32_t m_rtAllocLabel = 0;
+    uint32_t m_rtReallocLabel = 0;
+    uint32_t m_rtFreeLabel = 0;
+    bool m_needRtAlloc = false;
+
     std::unordered_map<uint32_t, int32_t> m_localSlots; // negative RBP offsets
     std::unordered_map<uint32_t, bool> m_localIsPtr;
-    std::unordered_map<NodeId, int32_t> m_exprSlots;
     uint32_t m_frameBytes = 0;
     uint32_t m_epilogueLabel = 0;
     int32_t m_sretSlot = 0;
@@ -1062,7 +1491,9 @@ private:
     bool m_destUsed = false;
     bool m_isEntryMain = false;
     TypeId m_curRetTy = kUnitType;
+    TypeId m_curErrTy = kErrorType;
     std::vector<LoopTarget> m_loops;
+    std::vector<CleanupEntry> m_cleanups;
     std::vector<X64ExternReloc> m_externRelocs;
     bool m_failed = false;
     std::string m_errorMsg;
@@ -1111,6 +1542,41 @@ private:
         return k == TypeKind::F32 || k == TypeKind::F64;
     }
 
+    bool isSimdVec(TypeId ty) const
+    {
+        return m_sema.types.kindOf(unwrapDistinct(ty)) == TypeKind::SimdVec;
+    }
+
+    bool isSimd128(TypeId ty) const
+    {
+        const TypeId u = unwrapDistinct(ty);
+        if (m_sema.types.kindOf(u) != TypeKind::SimdVec) {
+            return false;
+        }
+        const auto& sv = m_sema.types.simdVecInfo(u);
+        return (sv.lanes * typeSize(sv.elem)) == 16U;
+    }
+
+    bool isSimd96(TypeId ty) const
+    {
+        const TypeId u = unwrapDistinct(ty);
+        if (m_sema.types.kindOf(u) != TypeKind::SimdVec) {
+            return false;
+        }
+        const auto& sv = m_sema.types.simdVecInfo(u);
+        return (sv.lanes * typeSize(sv.elem)) == 12U;
+    }
+
+    bool isSimd64(TypeId ty) const
+    {
+        const TypeId u = unwrapDistinct(ty);
+        if (m_sema.types.kindOf(u) != TypeKind::SimdVec) {
+            return false;
+        }
+        const auto& sv = m_sema.types.simdVecInfo(u);
+        return (sv.lanes * typeSize(sv.elem)) == 8U;
+    }
+
     bool isScalarGp(TypeId ty) const
     {
         const TypeId u = unwrapDistinct(ty);
@@ -1130,6 +1596,7 @@ private:
         case TypeKind::CPtr:
         case TypeKind::CFn:
         case TypeKind::CStr:
+        case TypeKind::Id:
             return true;
         case TypeKind::Enum: {
             for (const auto& v : m_sema.types.enumInfo(u).variants) {
@@ -1146,19 +1613,62 @@ private:
 
     bool isAggregate(TypeId ty) const
     {
-        return !isUnitOrNever(ty) && !isScalarGp(ty) && !isFloat(ty);
+        return !isUnitOrNever(ty) && !isScalarGp(ty) && !isFloat(ty) && !isSimdVec(ty);
     }
 
     bool isInt64(TypeId ty) const
     {
         const TypeKind k = m_sema.types.kindOf(unwrapDistinct(ty));
         return k == TypeKind::I64 || k == TypeKind::U64 || k == TypeKind::ISize || k == TypeKind::USize
-            || k == TypeKind::CPtr || k == TypeKind::CFn || k == TypeKind::CStr;
+            || k == TypeKind::CPtr || k == TypeKind::CFn || k == TypeKind::CStr || k == TypeKind::Id;
     }
 
     bool isSigned(TypeId ty) const
     {
         return m_sema.types.isSignedInt(unwrapDistinct(ty));
+    }
+
+    uint32_t typeAlign(TypeId ty) const
+    {
+        const TypeId u = unwrapDistinct(ty);
+        if (isUnitOrNever(u)) {
+            return 1U;
+        }
+        const TypeKind k = m_sema.types.kindOf(u);
+        if (k == TypeKind::Table || k == TypeKind::FnType) {
+            return 8U;
+        }
+        if (k == TypeKind::Id) {
+            return 4U;
+        }
+        if (k == TypeKind::TableRow) {
+            const auto& ti = m_sema.types.tableInfo(m_sema.types.tableRowTarget(u));
+            uint32_t ma = 1U;
+            for (const auto& col : ti.cols) {
+                ma = std::max(ma, typeAlign(col.type));
+            }
+            return ma;
+        }
+        if (k == TypeKind::Option) {
+            const TypeId inner = m_sema.types.optionInfo(u).inner;
+            return isUnitOrNever(inner) ? 1U : typeAlign(inner);
+        }
+        if (k == TypeKind::Tuple) {
+            uint32_t ma = 1U;
+            for (TypeId e : m_sema.types.tupleInfo(u).elems) {
+                ma = std::max(ma, typeAlign(e));
+            }
+            return ma;
+        }
+        if (k == TypeKind::ErrorUnion) {
+            uint32_t ma = 4U;
+            for (TypeId v : m_sema.types.errorUnionInfo(u).variants) {
+                ma = std::max(ma, typeAlign(v));
+            }
+            return ma;
+        }
+        const auto lay = m_sema.types.layoutOf(u);
+        return (lay.valid && lay.align > 0U) ? static_cast<uint32_t>(lay.align) : 8U;
     }
 
     uint32_t typeSize(TypeId ty) const
@@ -1167,14 +1677,167 @@ private:
         if (isUnitOrNever(u)) {
             return 0U;
         }
+        const TypeKind k = m_sema.types.kindOf(u);
+        if (k == TypeKind::FnType) {
+            return 16U;
+        }
+        if (k == TypeKind::Id) {
+            return 8U;
+        }
+        if (k == TypeKind::Table) {
+            return static_cast<uint32_t>(72U + m_sema.types.tableInfo(u).cols.size() * 8U);
+        }
+        if (k == TypeKind::TableRow) {
+            const auto& ti = m_sema.types.tableInfo(m_sema.types.tableRowTarget(u));
+            uint32_t off = 0U;
+            uint32_t ma = 1U;
+            for (const auto& col : ti.cols) {
+                const uint32_t ca = typeAlign(col.type);
+                ma = std::max(ma, ca);
+                off = alignUpU32(off, ca) + typeSize(col.type);
+            }
+            return std::max<uint32_t>(alignUpU32(off, ma), 1U);
+        }
+        if (k == TypeKind::Option) {
+            const TypeId inner = m_sema.types.optionInfo(u).inner;
+            if (isUnitOrNever(inner)) {
+                return 1U;
+            }
+            const uint32_t ia = typeAlign(inner);
+            return alignUpU32(alignUpU32(1U, ia) + typeSize(inner), ia);
+        }
+        if (k == TypeKind::Tuple) {
+            uint32_t off = 0U;
+            uint32_t ma = 1U;
+            for (TypeId e : m_sema.types.tupleInfo(u).elems) {
+                const uint32_t ea = typeAlign(e);
+                ma = std::max(ma, ea);
+                off = alignUpU32(off, ea) + typeSize(e);
+            }
+            return std::max<uint32_t>(alignUpU32(off, ma), 1U);
+        }
+        if (k == TypeKind::ErrorUnion) {
+            uint32_t maxPay = 0U;
+            uint32_t maxAl = 4U;
+            for (TypeId v : m_sema.types.errorUnionInfo(u).variants) {
+                maxPay = std::max(maxPay, typeSize(v));
+                maxAl = std::max(maxAl, typeAlign(v));
+            }
+            return alignUpU32(alignUpU32(4U, maxAl) + maxPay, maxAl);
+        }
         const auto lay = m_sema.types.layoutOf(u);
         return (lay.valid && lay.size > 0U) ? static_cast<uint32_t>(lay.size) : 8U;
     }
 
-    int32_t allocSlot(uint32_t size)
+    uint32_t tableRowColOffset(TypeId rowTy, size_t colIdx) const
     {
-        m_frameBytes = alignUpU32(m_frameBytes + std::max<uint32_t>(size, 8U), 8U);
+        const auto& ti = m_sema.types.tableInfo(m_sema.types.tableRowTarget(unwrapDistinct(rowTy)));
+        uint32_t off = 0U;
+        for (size_t i = 0; i < colIdx && i < ti.cols.size(); ++i) {
+            off = alignUpU32(off, typeAlign(ti.cols[i].type)) + typeSize(ti.cols[i].type);
+        }
+        return (colIdx < ti.cols.size()) ? alignUpU32(off, typeAlign(ti.cols[colIdx].type)) : off;
+    }
+
+    uint32_t tupleElemOffset(TypeId tupTy, size_t idx) const
+    {
+        const auto& elems = m_sema.types.tupleInfo(unwrapDistinct(tupTy)).elems;
+        uint32_t off = 0U;
+        for (size_t i = 0; i < idx && i < elems.size(); ++i) {
+            off = alignUpU32(off, typeAlign(elems[i])) + typeSize(elems[i]);
+        }
+        return (idx < elems.size()) ? alignUpU32(off, typeAlign(elems[idx])) : off;
+    }
+
+    uint32_t optionPayloadOffset(TypeId optTy) const
+    {
+        const TypeId inner = m_sema.types.optionInfo(unwrapDistinct(optTy)).inner;
+        return isUnitOrNever(inner) ? 1U : alignUpU32(1U, typeAlign(inner));
+    }
+
+    uint32_t errorUnionPayloadOffset(TypeId euTy) const
+    {
+        uint32_t maxAl = 4U;
+        for (TypeId v : m_sema.types.errorUnionInfo(unwrapDistinct(euTy)).variants) {
+            maxAl = std::max(maxAl, typeAlign(v));
+        }
+        return alignUpU32(4U, maxAl);
+    }
+
+    uint32_t enumVariantPayloadOffset(TypeId enumTy, uint32_t vIdx, uint32_t pIdx) const
+    {
+        const auto& ei = m_sema.types.enumInfo(unwrapDistinct(enumTy));
+        uint32_t unionAl = 4U;
+        for (const auto& v : ei.variants) {
+            for (TypeId p : v.payloads) {
+                unionAl = std::max(unionAl, typeAlign(p));
+            }
+        }
+        uint32_t off = alignUpU32(4U, unionAl);
+        const auto& payloads = ei.variants[vIdx].payloads;
+        for (uint32_t i = 0; i < pIdx && i < payloads.size(); ++i) {
+            off = alignUpU32(off, typeAlign(payloads[i])) + typeSize(payloads[i]);
+        }
+        return (pIdx < payloads.size()) ? alignUpU32(off, typeAlign(payloads[pIdx])) : off;
+    }
+
+    uint32_t resultPayloadOffset(TypeId okTy, TypeId errTy) const
+    {
+        const uint32_t okAl = isUnitOrNever(okTy) ? 1U : typeAlign(okTy);
+        const uint32_t errAl = isUnitOrNever(errTy) ? 1U : typeAlign(errTy);
+        return alignUpU32(1U, std::max(okAl, errAl));
+    }
+
+    uint32_t resultLayoutSize(TypeId okTy, TypeId errTy) const
+    {
+        const uint32_t okSz = isUnitOrNever(okTy) ? 0U : typeSize(okTy);
+        const uint32_t errSz = isUnitOrNever(errTy) ? 0U : typeSize(errTy);
+        const uint32_t okAl = isUnitOrNever(okTy) ? 1U : typeAlign(okTy);
+        const uint32_t errAl = isUnitOrNever(errTy) ? 1U : typeAlign(errTy);
+        const uint32_t ma = std::max(okAl, errAl);
+        return alignUpU32(alignUpU32(1U, ma) + std::max(okSz, errSz), ma);
+    }
+
+    static bool isOwningClosureKind(ClosureKind k)
+    {
+        return k == ClosureKind::OwnFn || k == ClosureKind::OwnFnMut || k == ClosureKind::OwnFnOnce;
+    }
+
+    uint32_t ownLambdaCaptureOffset(const LambdaInfo& lam, size_t ci) const
+    {
+        uint32_t off = 0U;
+        for (size_t i = 0; i < ci && i < lam.captures.size(); ++i) {
+            const TypeId cty = m_sema.locals[lam.captures[i].localId].type;
+            off = alignUpU32(off, typeAlign(cty)) + typeSize(cty);
+        }
+        const TypeId cty = m_sema.locals[lam.captures[ci].localId].type;
+        return alignUpU32(off, typeAlign(cty));
+    }
+
+    uint32_t ownLambdaEnvSize(const LambdaInfo& lam) const
+    {
+        uint32_t off = 0U;
+        for (const auto& cap : lam.captures) {
+            const TypeId cty = m_sema.locals[cap.localId].type;
+            off = alignUpU32(off, typeAlign(cty)) + typeSize(cty);
+        }
+        return std::max<uint32_t>(alignUpU32(off, 8U), 8U);
+    }
+
+    int32_t allocSlot(uint32_t size, uint32_t align = 8U)
+    {
+        const uint32_t effAlign = std::max<uint32_t>(align, 8U);
+        m_frameBytes = alignUpU32(m_frameBytes + std::max<uint32_t>(size, 8U), effAlign);
         return -static_cast<int32_t>(m_frameBytes);
+    }
+
+    void ensureLocalSlot(uint32_t lid)
+    {
+        if (lid > 0U && lid < m_sema.locals.size() && !m_localSlots.contains(lid)) {
+            const TypeId ty = m_sema.locals[lid].type;
+            m_localSlots[lid] = allocSlot(typeSize(ty), std::max<uint32_t>(typeAlign(ty), 16U));
+            m_localIsPtr[lid] = false;
+        }
     }
 
     uint32_t addRodataString(std::string_view s)
@@ -1252,121 +1915,658 @@ private:
         return true;
     }
 
-    void collectLocals(NodeId id)
+    uint8_t rtArg0() const
     {
-        if (id == kInvalidNode || id >= m_ast.kinds.size()) {
-            return;
+        return (m_abi == X64Abi::Win64) ? kRcx : kRdi;
+    }
+
+    uint8_t rtArg1() const
+    {
+        return (m_abi == X64Abi::Win64) ? kRdx : kRsi;
+    }
+
+    uint8_t rtArg2() const
+    {
+        return (m_abi == X64Abi::Win64) ? kR8 : kRdx;
+    }
+
+    uint8_t rtArg3() const
+    {
+        return (m_abi == X64Abi::Win64) ? kR9 : kRcx;
+    }
+
+    void emitRtAllocStubs()
+    {
+        // Target-native volatile ABI: (RDI, RSI, RDX, RCX) on SysV, (RCX, RDX, R8, R9) on Win64.
+        // rt_alloc(size: arg0, align: arg1) -> RAX
+        m_cb.bindLabel(m_rtAllocLabel);
+        m_cb.pushReg(kRbp);
+        m_cb.movRR(kRbp, kRsp, true);
+        m_cb.subRI32(kRsp, 32);
+        m_cb.movMR64(kRbp, -8, rtArg0()); // size
+        m_cb.movMR64(kRbp, -16, rtArg1()); // align
+        // Check custom allocator hook at .bss + 8.
+        m_cb.leaRipRw(kR10, kBssAllocHookOff);
+        m_cb.movRM64(kR11, kR10, 8);
+        const uint32_t defaultAllocLbl = m_cb.newLabel();
+        m_cb.testRR(kR11, kR11, true);
+        m_cb.jccLabel(kCcE, defaultAllocLbl);
+        // Dispatch to trampoline(ctx, size, align) using target ABI.
+        if (m_abi == X64Abi::Win64) {
+            m_cb.movRM64(kRcx, kR10, 0);
+            m_cb.movRM64(kRdx, kRbp, -8);
+            m_cb.movRM64(kR8, kRbp, -16);
+            m_cb.subRI32(kRsp, 32);
+            m_cb.callReg(kR11);
+            m_cb.addRI32(kRsp, 32);
+        } else {
+            m_cb.movRM64(kRdi, kR10, 0);
+            m_cb.movRM64(kRsi, kRbp, -8);
+            m_cb.movRM64(kRdx, kRbp, -16);
+            m_cb.callReg(kR11);
         }
-        const NodeKind k = m_ast.kinds[id];
-        if (k == NodeKind::VarStmt) {
-            const uint32_t lid = m_sema.nodeTargets[id];
-            if (lid > 0U && lid < m_sema.locals.size() && !m_localSlots.contains(lid)) {
-                m_localSlots[lid] = allocSlot(typeSize(m_sema.locals[lid].type));
-                m_localIsPtr[lid] = false;
+        m_cb.movRR(kRsp, kRbp, true);
+        m_cb.popReg(kRbp);
+        m_cb.ret();
+
+        m_cb.bindLabel(defaultAllocLbl);
+        // Guard against unsigned wraparound before aligning size up to 16 bytes.
+        m_cb.movRM64(kRcx, kRbp, -8);
+        m_cb.movRI64(kR11, std::numeric_limits<uint64_t>::max() - 65536ULL);
+        const uint32_t szSafeLbl = m_cb.newLabel();
+        m_cb.cmpRR(kRcx, kR11, true);
+        m_cb.jccLabel(kCcBe, szSafeLbl);
+        m_cb.ud2();
+        m_cb.bindLabel(szSafeLbl);
+        m_cb.addRI32(kRcx, 15);
+        m_cb.andRI8(kRcx, static_cast<uint8_t>(~15U), true);
+        const uint32_t szNzLbl = m_cb.newLabel();
+        m_cb.testRR(kRcx, kRcx, true);
+        m_cb.jccLabel(kCcNe, szNzLbl);
+        m_cb.movRI32(kRcx, 16U);
+        m_cb.bindLabel(szNzLbl);
+
+        // Initialize static bump pool on first call.
+        m_cb.leaRipRw(kR10, kBssBumpCurOff);
+        m_cb.movRM64(kRax, kR10, 0);
+        const uint32_t poolInitedLbl = m_cb.newLabel();
+        m_cb.testRR(kRax, kRax, true);
+        m_cb.jccLabel(kCcNe, poolInitedLbl);
+        m_cb.leaRipRw(kRax, kBssStaticPoolOff);
+        m_cb.movMR64(kR10, 0, kRax);
+        m_cb.movRR(kR11, kRax, true);
+        m_cb.addRI32(kR11, static_cast<int32_t>(kBssStaticPoolBytes));
+        m_cb.movMR64(kR10, 8, kR11);
+        m_cb.bindLabel(poolInitedLbl);
+
+        // Check cur + size does not wrap and cur + size <= end.
+        m_cb.movRR(kR11, kRax, true);
+        m_cb.addRR(kR11, kRcx, true);
+        m_cb.cmpRR(kR11, kRax, true);
+        const uint32_t oomLbl = m_cb.newLabel();
+        m_cb.jccLabel(kCcB, oomLbl);
+        m_cb.movRM64(kRdx, kR10, 8);
+        m_cb.cmpRR(kR11, kRdx, true);
+        m_cb.jccLabel(kCcA, oomLbl);
+        m_cb.movMR64(kR10, 0, kR11);
+        m_cb.movRR(kRsp, kRbp, true);
+        m_cb.popReg(kRbp);
+        m_cb.ret();
+
+        m_cb.bindLabel(oomLbl);
+        if (!m_emitObj && (m_abi == X64Abi::SysVLinux || m_abi == X64Abi::SysVFreeBsd)) {
+            // Refill via mmap(0, max(size, 65536), PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0).
+            m_cb.movRR(kRsi, kRcx, true);
+            m_cb.movRI32(kR11, 65536U);
+            m_cb.cmpRR(kRsi, kR11, true);
+            m_cb.cmovcc(kCcB, kRsi, kR11, true);
+            m_cb.movMR64(kRbp, -8, kRcx);
+            m_cb.movMR64(kRbp, -16, kRsi);
+            m_cb.xorRR(kRdi, kRdi, false); // addr = 0
+            m_cb.movRI32(kRdx, 3U); // PROT_READ | PROT_WRITE
+            m_cb.movRI32(kR10, (m_abi == X64Abi::SysVFreeBsd) ? 0x1002U : 0x22U);
+            m_cb.movRI64(kR8, ~0ULL); // fd = -1
+            m_cb.xorRR(kR9, kR9, false); // offset = 0
+            m_cb.movRI32(kRax, (m_abi == X64Abi::SysVFreeBsd) ? kFreeBsdX64SysMmap : kLinuxX64SysMmap);
+            m_cb.syscall();
+            const uint32_t mmapTrapLbl = m_cb.newLabel();
+            if (m_abi == X64Abi::SysVFreeBsd) {
+                m_cb.jccLabel(kCcB, mmapTrapLbl); // FreeBSD sets CF=1 on syscall error
+            } else {
+                m_cb.movRI64(kR11, static_cast<uint64_t>(static_cast<int64_t>(-4095)));
+                m_cb.cmpRR(kRax, kR11, true);
+                m_cb.jccLabel(kCcAe, mmapTrapLbl);
             }
-            collectLocals(m_ast.b[id]);
-            return;
+            m_cb.testRR(kRax, kRax, true);
+            m_cb.jccLabel(kCcE, mmapTrapLbl);
+            m_cb.movRM64(kRcx, kRbp, -8);
+            m_cb.movRM64(kRsi, kRbp, -16);
+            m_cb.leaRipRw(kR10, kBssBumpCurOff);
+            m_cb.movRR(kR11, kRax, true);
+            m_cb.addRR(kR11, kRcx, true);
+            m_cb.cmpRR(kR11, kRax, true);
+            m_cb.jccLabel(kCcB, mmapTrapLbl);
+            m_cb.movMR64(kR10, 0, kR11);
+            m_cb.movRR(kR11, kRax, true);
+            m_cb.addRR(kR11, kRsi, true);
+            m_cb.cmpRR(kR11, kRax, true);
+            m_cb.jccLabel(kCcB, mmapTrapLbl);
+            m_cb.movMR64(kR10, 8, kR11);
+            m_cb.movRR(kRsp, kRbp, true);
+            m_cb.popReg(kRbp);
+            m_cb.ret();
+            m_cb.bindLabel(mmapTrapLbl);
+            m_cb.ud2();
+        } else {
+            m_cb.ud2();
         }
-        if (k == NodeKind::LetStmt) {
-            collectPat(m_ast.a[id]);
-            collectLocals(m_ast.c[id]);
-            return;
+
+        // rt_realloc(ptr: arg0, old_sz: arg1, new_sz: arg2, align: arg3) -> RAX
+        m_cb.bindLabel(m_rtReallocLabel);
+        m_cb.pushReg(kRbp);
+        m_cb.movRR(kRbp, kRsp, true);
+        m_cb.subRI32(kRsp, 32);
+        m_cb.movMR64(kRbp, -8, rtArg0()); // ptr
+        m_cb.movMR64(kRbp, -16, rtArg1()); // old_sz
+        m_cb.movMR64(kRbp, -24, rtArg2()); // new_sz
+        m_cb.movMR64(kRbp, -32, rtArg3()); // align
+        // Check custom realloc hook at .bss + 16.
+        m_cb.leaRipRw(kR10, kBssAllocHookOff);
+        m_cb.movRM64(kR11, kR10, 16);
+        const uint32_t defaultReallocLbl = m_cb.newLabel();
+        m_cb.testRR(kR11, kR11, true);
+        m_cb.jccLabel(kCcE, defaultReallocLbl);
+        if (m_abi == X64Abi::Win64) {
+            m_cb.movRM64(kRcx, kR10, 0);
+            m_cb.movRM64(kRdx, kRbp, -8);
+            m_cb.movRM64(kR8, kRbp, -16);
+            m_cb.movRM64(kR9, kRbp, -24);
+            m_cb.subRI32(kRsp, 48); // 32 shadow + 8 5th arg (align) + 8 pad
+            m_cb.movRM64(kRax, kRbp, -32);
+            m_cb.movMR64(kRsp, 32, kRax);
+            m_cb.callReg(kR11);
+            m_cb.addRI32(kRsp, 48);
+        } else {
+            m_cb.movRM64(kRdi, kR10, 0);
+            m_cb.movRM64(kRsi, kRbp, -8);
+            m_cb.movRM64(kRdx, kRbp, -16);
+            m_cb.movRM64(kRcx, kRbp, -24);
+            m_cb.movRM64(kR8, kRbp, -32);
+            m_cb.callReg(kR11);
         }
-        if (k == NodeKind::ForStmt) {
-            m_exprSlots[id] = allocSlot(16U); // cur (+0) and end (+8)
-            collectPat(m_ast.a[id]);
-            collectLocals(m_ast.b[id]);
-            collectLocals(m_ast.c[id]);
-            return;
+        m_cb.movRR(kRsp, kRbp, true);
+        m_cb.popReg(kRbp);
+        m_cb.ret();
+
+        m_cb.bindLabel(defaultReallocLbl);
+        m_cb.movRM64(rtArg0(), kRbp, -24); // new_sz
+        m_cb.movRM64(rtArg1(), kRbp, -32); // align
+        m_cb.callLabel(m_rtAllocLabel);
+        m_cb.movRM64(kR10, kRbp, -8); // old ptr
+        const uint32_t reallocDoneLbl = m_cb.newLabel();
+        m_cb.testRR(kR10, kR10, true);
+        m_cb.jccLabel(kCcE, reallocDoneLbl);
+        m_cb.movRM64(kRcx, kRbp, -16); // old_sz
+        m_cb.movRM64(kRdx, kRbp, -24); // new_sz
+        m_cb.cmpRR(kRcx, kRdx, true);
+        m_cb.cmovcc(kCcA, kRcx, kRdx, true); // min(old_sz, new_sz)
+        m_cb.movRR(kR11, kRax, true); // dst cursor
+        const uint32_t cpTop = m_cb.newLabel();
+        m_cb.bindLabel(cpTop);
+        m_cb.testRR(kRcx, kRcx, true);
+        m_cb.jccLabel(kCcE, reallocDoneLbl);
+        m_cb.movzxRM8(kRdx, kR10, 0);
+        m_cb.movMR8(kR11, 0, kRdx);
+        m_cb.addRI32(kR10, 1);
+        m_cb.addRI32(kR11, 1);
+        m_cb.subRI32(kRcx, 1);
+        m_cb.jmpLabel(cpTop);
+        m_cb.bindLabel(reallocDoneLbl);
+        m_cb.movRR(kRsp, kRbp, true);
+        m_cb.popReg(kRbp);
+        m_cb.ret();
+
+        // rt_free(ptr: arg0, size: arg1, align: arg2)
+        m_cb.bindLabel(m_rtFreeLabel);
+        m_cb.pushReg(kRbp);
+        m_cb.movRR(kRbp, kRsp, true);
+        m_cb.subRI32(kRsp, 32);
+        m_cb.movMR64(kRbp, -8, rtArg0()); // ptr
+        m_cb.movMR64(kRbp, -16, rtArg1()); // size
+        m_cb.movMR64(kRbp, -24, rtArg2()); // align
+        m_cb.leaRipRw(kR10, kBssAllocHookOff);
+        m_cb.movRM64(kR11, kR10, 24);
+        const uint32_t freeDoneLbl = m_cb.newLabel();
+        m_cb.testRR(kR11, kR11, true);
+        m_cb.jccLabel(kCcE, freeDoneLbl);
+        if (m_abi == X64Abi::Win64) {
+            m_cb.movRM64(kRcx, kR10, 0);
+            m_cb.movRM64(kRdx, kRbp, -8);
+            m_cb.movRM64(kR8, kRbp, -16);
+            m_cb.movRM64(kR9, kRbp, -24);
+            m_cb.subRI32(kRsp, 32);
+            m_cb.callReg(kR11);
+            m_cb.addRI32(kRsp, 32);
+        } else {
+            m_cb.movRM64(kRdi, kR10, 0);
+            m_cb.movRM64(kRsi, kRbp, -8);
+            m_cb.movRM64(kRdx, kRbp, -16);
+            m_cb.movRM64(kRcx, kRbp, -24);
+            m_cb.callReg(kR11);
         }
-        if (k == NodeKind::LiteralExpr && static_cast<TokenKind>(m_ast.c[id]) == TokenKind::StringLit) {
-            if (m_sema.types.kindOf(unwrapDistinct(m_sema.nodeTypes[id])) != TypeKind::CStr) {
-                m_exprSlots[id] = allocSlot(16U); // {ptr, len} fat pointer
+        m_cb.bindLabel(freeDoneLbl);
+        m_cb.movRR(kRsp, kRbp, true);
+        m_cb.popReg(kRbp);
+        m_cb.ret();
+    }
+
+    void emitWithAllocTrampolines(const std::vector<uint8_t>& skipFn)
+    {
+        for (size_t i = 0; i < m_sema.withAllocBinds.size(); ++i) {
+            const auto& wb = m_sema.withAllocBinds[i];
+            if (wb.allocFnIdx < skipFn.size() && skipFn[wb.allocFnIdx] != 0U) {
+                continue;
             }
-            return;
-        }
-        if (k == NodeKind::EmbedExpr) {
-            m_exprSlots[id] = allocSlot(16U); // {ptr, len} fat pointer
-            return;
-        }
-        if ((k == NodeKind::IdentExpr || k == NodeKind::FieldExpr) && m_sema.nodeTargetKinds[id] == TargetKind::Const) {
-            const uint32_t cid = m_sema.nodeTargets[id];
-            if (cid < m_sema.consts.size() && m_sema.consts[cid].foldedValue.kind == ConstValue::Kind::Embed) {
-                m_exprSlots[id] = allocSlot(16U);
+            const auto& lbls = m_withAllocLabels[i];
+
+            const auto& allocFn = m_sema.fns[wb.allocFnIdx];
+            const bool allocFallible = (allocFn.errorType != kErrorType);
+            const bool allocSret = allocFallible || isAggregate(allocFn.returnType);
+            const uint32_t allocResSize = allocFallible
+                ? alignUpU32(resultLayoutSize(allocFn.returnType, allocFn.errorType), 16U)
+                : alignUpU32(typeSize(allocFn.returnType), 16U);
+            const uint32_t allocPayloadOff =
+                allocFallible ? resultPayloadOffset(allocFn.returnType, allocFn.errorType) : 0U;
+
+            // alloc(ctx, size, align) -> *u8
+            m_cb.bindLabel(lbls.allocLbl);
+            m_cb.pushReg(kRbp);
+            m_cb.movRR(kRbp, kRsp, true);
+            const int32_t allocResOff = -64 - static_cast<int32_t>(allocResSize);
+            const uint32_t allocFrame = alignUpU32(64U + allocResSize, 16U);
+            m_cb.subRI32(kRsp, static_cast<int32_t>(allocFrame));
+            if (m_abi == X64Abi::Win64) {
+                m_cb.movMR64(kRbp, -8, kRcx);
+                m_cb.movMR64(kRbp, -16, kRdx);
+                m_cb.movMR64(kRbp, -24, kR8);
+            } else {
+                m_cb.movMR64(kRbp, -8, kRdi);
+                m_cb.movMR64(kRbp, -16, kRsi);
+                m_cb.movMR64(kRbp, -24, kRdx);
             }
-        }
-        if (k == NodeKind::StructLitExpr || k == NodeKind::ArrayExpr) {
-            m_exprSlots[id] = allocSlot(typeSize(m_sema.nodeTypes[id]));
-        }
-        if (k == NodeKind::CallExpr
-            && (m_sema.nodeTargetKinds[id] == TargetKind::KernelSpirv
-                || m_sema.nodeTargetKinds[id] == TargetKind::SliceAsView
-                || m_sema.nodeTargetKinds[id] == TargetKind::SliceAsMut)) {
-            m_exprSlots[id] = allocSlot(16U);
-        }
-        if (k == NodeKind::CallExpr && m_sema.nodeTargetKinds[id] == TargetKind::Fn
-            && isAggregate(m_sema.nodeTypes[id])) {
-            m_exprSlots[id] = allocSlot(typeSize(m_sema.nodeTypes[id]));
-        }
-        switch (k) {
-        case NodeKind::Block:
-        case NodeKind::TupleExpr:
-        case NodeKind::ArrayExpr:
-            for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
-                collectLocals(m_ast.listPool[m_ast.a[id] + i]);
+            // Save and clear .bss hook to prevent re-entrant recursion.
+            m_cb.leaRipRw(kR10, kBssAllocHookOff);
+            m_cb.leaRM(kR11, kRbp, -56);
+            memcpyConst(kR11, kR10, 32U);
+            m_cb.xorRR(kRax, kRax, false);
+            for (int32_t off = 0; off < 32; off += 8) {
+                m_cb.movMR64(kR10, off, kRax);
             }
-            break;
-        case NodeKind::CallExpr:
-        case NodeKind::StructLitExpr:
-            collectLocals(m_ast.c[id]);
-            for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
-                collectLocals(m_ast.a[m_ast.listPool[m_ast.a[id] + i]]);
+            if (allocSret) {
+                if (m_abi == X64Abi::Win64) {
+                    m_cb.leaRM(kRcx, kRbp, allocResOff);
+                    m_cb.movRM64(kRdx, kRbp, -8);
+                    m_cb.movRM64(kR8, kRbp, -16);
+                    m_cb.movRM64(kR9, kRbp, -24);
+                    m_cb.subRI32(kRsp, 32);
+                    m_cb.callLabel(m_fnLabels[wb.allocFnIdx]);
+                    m_cb.addRI32(kRsp, 32);
+                } else {
+                    m_cb.leaRM(kRdi, kRbp, allocResOff);
+                    m_cb.movRM64(kRsi, kRbp, -8);
+                    m_cb.movRM64(kRdx, kRbp, -16);
+                    m_cb.movRM64(kRcx, kRbp, -24);
+                    m_cb.callLabel(m_fnLabels[wb.allocFnIdx]);
+                }
+            } else {
+                if (m_abi == X64Abi::Win64) {
+                    m_cb.movRM64(kRcx, kRbp, -8);
+                    m_cb.movRM64(kRdx, kRbp, -16);
+                    m_cb.movRM64(kR8, kRbp, -24);
+                    m_cb.subRI32(kRsp, 32);
+                    m_cb.callLabel(m_fnLabels[wb.allocFnIdx]);
+                    m_cb.addRI32(kRsp, 32);
+                } else {
+                    m_cb.movRM64(kRdi, kRbp, -8);
+                    m_cb.movRM64(kRsi, kRbp, -16);
+                    m_cb.movRM64(kRdx, kRbp, -24);
+                    m_cb.callLabel(m_fnLabels[wb.allocFnIdx]);
+                }
+                m_cb.movMR64(kRbp, -64, kRax);
             }
-            break;
-        case NodeKind::IfExpr:
-            collectLocals(m_ast.a[id]);
-            collectLocals(m_ast.b[id]);
-            collectLocals(m_ast.c[id]);
-            break;
-        case NodeKind::LoopExpr:
-        case NodeKind::ReturnStmt:
-        case NodeKind::BreakStmt:
-        case NodeKind::ExprStmt:
-        case NodeKind::UnaryExpr:
-        case NodeKind::MoveExpr:
-        case NodeKind::FieldExpr:
-        case NodeKind::TupleIndexExpr:
-            collectLocals(m_ast.a[id]);
-            break;
-        case NodeKind::AssignStmt:
-        case NodeKind::BinaryExpr:
-        case NodeKind::RangeExpr:
-        case NodeKind::IndexExpr:
-            collectLocals(m_ast.a[id]);
-            collectLocals(m_ast.b[id]);
-            break;
-        default:
-            break;
+            m_cb.leaRipRw(kR10, kBssAllocHookOff);
+            m_cb.leaRM(kR11, kRbp, -56);
+            memcpyConst(kR10, kR11, 32U);
+            if (allocFallible) {
+                m_cb.movzxRM8(kR10, kRbp, allocResOff);
+                m_cb.testRR(kR10, kR10, false);
+                const uint32_t okLbl = m_cb.newLabel();
+                const uint32_t doneLbl = m_cb.newLabel();
+                m_cb.jccLabel(kCcE, okLbl);
+                m_cb.xorRR(kRax, kRax, false);
+                m_cb.jmpLabel(doneLbl);
+                m_cb.bindLabel(okLbl);
+                m_cb.movRM64(kRax, kRbp, allocResOff + static_cast<int32_t>(allocPayloadOff));
+                m_cb.bindLabel(doneLbl);
+            } else if (allocSret) {
+                m_cb.movRM64(kRax, kRbp, allocResOff);
+            } else {
+                m_cb.movRM64(kRax, kRbp, -64);
+            }
+            m_cb.movRR(kRsp, kRbp, true);
+            m_cb.popReg(kRbp);
+            m_cb.ret();
+
+            const auto& reallocFn = m_sema.fns[wb.reallocFnIdx];
+            const bool reallocFallible = (reallocFn.errorType != kErrorType);
+            const bool reallocSret = reallocFallible || isAggregate(reallocFn.returnType);
+            const uint32_t reallocResSize = reallocFallible
+                ? alignUpU32(resultLayoutSize(reallocFn.returnType, reallocFn.errorType), 16U)
+                : alignUpU32(typeSize(reallocFn.returnType), 16U);
+            const uint32_t reallocPayloadOff =
+                reallocFallible ? resultPayloadOffset(reallocFn.returnType, reallocFn.errorType) : 0U;
+
+            // realloc(ctx, ptr, old_sz, new_sz, align) -> *u8
+            m_cb.bindLabel(lbls.reallocLbl);
+            m_cb.pushReg(kRbp);
+            m_cb.movRR(kRbp, kRsp, true);
+            const int32_t reallocBlkOff = -104; // 24-byte AllocBlock{ptr, old_sz, align}
+            const int32_t reallocResOff = -112 - static_cast<int32_t>(reallocResSize);
+            const uint32_t reallocFrame = alignUpU32(112U + reallocResSize, 16U);
+            m_cb.subRI32(kRsp, static_cast<int32_t>(reallocFrame));
+            if (m_abi == X64Abi::Win64) {
+                m_cb.movMR64(kRbp, -8, kRcx);
+                m_cb.movMR64(kRbp, -16, kRdx);
+                m_cb.movMR64(kRbp, -24, kR8);
+                m_cb.movMR64(kRbp, -32, kR9);
+                m_cb.movRM64(kRax, kRbp, 48); // 5th arg on Win64 stack
+                m_cb.movMR64(kRbp, -40, kRax);
+            } else {
+                m_cb.movMR64(kRbp, -8, kRdi);
+                m_cb.movMR64(kRbp, -16, kRsi);
+                m_cb.movMR64(kRbp, -24, kRdx);
+                m_cb.movMR64(kRbp, -32, kRcx);
+                m_cb.movMR64(kRbp, -40, kR8);
+            }
+            // Populate AllocBlock{ptr, old_sz, align} at reallocBlkOff.
+            m_cb.movRM64(kRax, kRbp, -16);
+            m_cb.movMR64(kRbp, reallocBlkOff, kRax);
+            m_cb.movRM64(kRax, kRbp, -24);
+            m_cb.movMR64(kRbp, reallocBlkOff + 8, kRax);
+            m_cb.movRM64(kRax, kRbp, -40);
+            m_cb.movMR64(kRbp, reallocBlkOff + 16, kRax);
+            // Save and clear .bss hook.
+            m_cb.leaRipRw(kR10, kBssAllocHookOff);
+            m_cb.leaRM(kR11, kRbp, -72);
+            memcpyConst(kR11, kR10, 32U);
+            m_cb.xorRR(kRax, kRax, false);
+            for (int32_t off = 0; off < 32; off += 8) {
+                m_cb.movMR64(kR10, off, kRax);
+            }
+            if (reallocSret) {
+                if (m_abi == X64Abi::Win64) {
+                    m_cb.leaRM(kRcx, kRbp, reallocResOff);
+                    m_cb.movRM64(kRdx, kRbp, -8);
+                    m_cb.leaRM(kR8, kRbp, reallocBlkOff);
+                    m_cb.movRM64(kR9, kRbp, -32);
+                    m_cb.subRI32(kRsp, 48); // 32 shadow + 8 5th arg (new_align) + 8 pad
+                    m_cb.movRM64(kRax, kRbp, -40);
+                    m_cb.movMR64(kRsp, 32, kRax);
+                    m_cb.callLabel(m_fnLabels[wb.reallocFnIdx]);
+                    m_cb.addRI32(kRsp, 48);
+                } else {
+                    m_cb.leaRM(kRdi, kRbp, reallocResOff);
+                    m_cb.movRM64(kRsi, kRbp, -8);
+                    m_cb.leaRM(kRdx, kRbp, reallocBlkOff);
+                    m_cb.movRM64(kRcx, kRbp, -32);
+                    m_cb.movRM64(kR8, kRbp, -40);
+                    m_cb.callLabel(m_fnLabels[wb.reallocFnIdx]);
+                }
+            } else {
+                if (m_abi == X64Abi::Win64) {
+                    m_cb.movRM64(kRcx, kRbp, -8);
+                    m_cb.leaRM(kRdx, kRbp, reallocBlkOff);
+                    m_cb.movRM64(kR8, kRbp, -32);
+                    m_cb.movRM64(kR9, kRbp, -40);
+                    m_cb.subRI32(kRsp, 32);
+                    m_cb.callLabel(m_fnLabels[wb.reallocFnIdx]);
+                    m_cb.addRI32(kRsp, 32);
+                } else {
+                    m_cb.movRM64(kRdi, kRbp, -8);
+                    m_cb.leaRM(kRsi, kRbp, reallocBlkOff);
+                    m_cb.movRM64(kRdx, kRbp, -32);
+                    m_cb.movRM64(kRcx, kRbp, -40);
+                    m_cb.callLabel(m_fnLabels[wb.reallocFnIdx]);
+                }
+                m_cb.movMR64(kRbp, -112, kRax);
+            }
+            m_cb.leaRipRw(kR10, kBssAllocHookOff);
+            m_cb.leaRM(kR11, kRbp, -72);
+            memcpyConst(kR10, kR11, 32U);
+            if (reallocFallible) {
+                m_cb.movzxRM8(kR10, kRbp, reallocResOff);
+                m_cb.testRR(kR10, kR10, false);
+                const uint32_t okLbl = m_cb.newLabel();
+                const uint32_t doneLbl = m_cb.newLabel();
+                m_cb.jccLabel(kCcE, okLbl);
+                m_cb.xorRR(kRax, kRax, false);
+                m_cb.jmpLabel(doneLbl);
+                m_cb.bindLabel(okLbl);
+                m_cb.movRM64(kRax, kRbp, reallocResOff + static_cast<int32_t>(reallocPayloadOff));
+                m_cb.bindLabel(doneLbl);
+            } else if (reallocSret) {
+                m_cb.movRM64(kRax, kRbp, reallocResOff);
+            } else {
+                m_cb.movRM64(kRax, kRbp, -112);
+            }
+            m_cb.movRR(kRsp, kRbp, true);
+            m_cb.popReg(kRbp);
+            m_cb.ret();
+
+            const auto& freeFn = m_sema.fns[wb.freeFnIdx];
+            const bool freeFallible = (freeFn.errorType != kErrorType);
+            const bool freeSret = freeFallible || isAggregate(freeFn.returnType);
+            const uint32_t freeResSize = freeFallible
+                ? alignUpU32(resultLayoutSize(freeFn.returnType, freeFn.errorType), 16U)
+                : (freeSret ? alignUpU32(typeSize(freeFn.returnType), 16U) : 0U);
+
+            // free(ctx, ptr, size, align)
+            m_cb.bindLabel(lbls.freeLbl);
+            m_cb.pushReg(kRbp);
+            m_cb.movRR(kRbp, kRsp, true);
+            const int32_t freeBlkOff = -96; // 24-byte AllocBlock{ptr, size, align}
+            const int32_t freeResOff = -96 - static_cast<int32_t>(freeResSize);
+            const uint32_t freeFrame = alignUpU32(96U + freeResSize, 16U);
+            m_cb.subRI32(kRsp, static_cast<int32_t>(freeFrame));
+            if (m_abi == X64Abi::Win64) {
+                m_cb.movMR64(kRbp, -8, kRcx);
+                m_cb.movMR64(kRbp, -16, kRdx);
+                m_cb.movMR64(kRbp, -24, kR8);
+                m_cb.movMR64(kRbp, -32, kR9);
+            } else {
+                m_cb.movMR64(kRbp, -8, kRdi);
+                m_cb.movMR64(kRbp, -16, kRsi);
+                m_cb.movMR64(kRbp, -24, kRdx);
+                m_cb.movMR64(kRbp, -32, kRcx);
+            }
+            m_cb.movRM64(kRax, kRbp, -16);
+            m_cb.movMR64(kRbp, freeBlkOff, kRax);
+            m_cb.movRM64(kRax, kRbp, -24);
+            m_cb.movMR64(kRbp, freeBlkOff + 8, kRax);
+            m_cb.movRM64(kRax, kRbp, -32);
+            m_cb.movMR64(kRbp, freeBlkOff + 16, kRax);
+            m_cb.leaRipRw(kR10, kBssAllocHookOff);
+            m_cb.leaRM(kR11, kRbp, -64);
+            memcpyConst(kR11, kR10, 32U);
+            m_cb.xorRR(kRax, kRax, false);
+            for (int32_t off = 0; off < 32; off += 8) {
+                m_cb.movMR64(kR10, off, kRax);
+            }
+            if (freeSret) {
+                if (m_abi == X64Abi::Win64) {
+                    m_cb.leaRM(kRcx, kRbp, freeResOff);
+                    m_cb.movRM64(kRdx, kRbp, -8);
+                    m_cb.leaRM(kR8, kRbp, freeBlkOff);
+                    m_cb.subRI32(kRsp, 32);
+                    m_cb.callLabel(m_fnLabels[wb.freeFnIdx]);
+                    m_cb.addRI32(kRsp, 32);
+                } else {
+                    m_cb.leaRM(kRdi, kRbp, freeResOff);
+                    m_cb.movRM64(kRsi, kRbp, -8);
+                    m_cb.leaRM(kRdx, kRbp, freeBlkOff);
+                    m_cb.callLabel(m_fnLabels[wb.freeFnIdx]);
+                }
+            } else {
+                if (m_abi == X64Abi::Win64) {
+                    m_cb.movRM64(kRcx, kRbp, -8);
+                    m_cb.leaRM(kRdx, kRbp, freeBlkOff);
+                    m_cb.subRI32(kRsp, 32);
+                    m_cb.callLabel(m_fnLabels[wb.freeFnIdx]);
+                    m_cb.addRI32(kRsp, 32);
+                } else {
+                    m_cb.movRM64(kRdi, kRbp, -8);
+                    m_cb.leaRM(kRsi, kRbp, freeBlkOff);
+                    m_cb.callLabel(m_fnLabels[wb.freeFnIdx]);
+                }
+            }
+            m_cb.leaRipRw(kR10, kBssAllocHookOff);
+            m_cb.leaRM(kR11, kRbp, -64);
+            memcpyConst(kR10, kR11, 32U);
+            m_cb.movRR(kRsp, kRbp, true);
+            m_cb.popReg(kRbp);
+            m_cb.ret();
         }
     }
 
-    void collectPat(NodeId pat)
+    bool emitCleanupsDownTo(size_t floor, bool isErrorExit)
     {
-        if (pat == kInvalidNode || pat >= m_ast.kinds.size()) {
+        for (size_t i = m_cleanups.size(); i > floor; --i) {
+            const auto entry = m_cleanups[i - 1U];
+            if (entry.kind == CleanupKind::WithAllocRestore) {
+                m_cb.leaRipRw(kR10, kBssAllocHookOff);
+                m_cb.leaRM(kR11, kRbp, entry.savedHookSlot);
+                memcpyConst(kR10, kR11, 32U);
+            } else if (entry.kind == CleanupKind::Defer || (entry.kind == CleanupKind::ErrDefer && isErrorExit)) {
+                auto savedCleanups = std::move(m_cleanups);
+                m_cleanups.clear();
+                const bool ok = emitExpr(entry.body, false);
+                m_cleanups = std::move(savedCleanups);
+                if (!ok) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    void emitWidenError(int32_t srcSlot, TypeId srcTy, int32_t dstSlot, TypeId dstTy)
+    {
+        const TypeId sU = unwrapDistinct(srcTy);
+        const TypeId dU = unwrapDistinct(dstTy);
+        if (sU == dU) {
+            m_cb.leaRM(kR10, kRbp, dstSlot);
+            m_cb.leaRM(kR11, kRbp, srcSlot);
+            memcpyConst(kR10, kR11, typeSize(dU));
             return;
         }
-        if (m_ast.kinds[pat] == NodeKind::PatternPath && m_sema.nodeTargetKinds[pat] == TargetKind::Local) {
-            const uint32_t lid = m_sema.nodeTargets[pat];
-            if (lid > 0U && lid < m_sema.locals.size() && !m_localSlots.contains(lid)) {
-                m_localSlots[lid] = allocSlot(typeSize(m_sema.locals[lid].type));
-                m_localIsPtr[lid] = false;
+        const uint32_t dstSz = typeSize(dU);
+        m_cb.leaRM(kR10, kRbp, dstSlot);
+        memzeroConst(kR10, dstSz);
+        if (m_sema.types.kindOf(dU) == TypeKind::ErrorUnion) {
+            const auto& dstEu = m_sema.types.errorUnionInfo(dU);
+            const uint32_t dstPayOff = errorUnionPayloadOffset(dU);
+            if (m_sema.types.kindOf(sU) == TypeKind::ErrorUnion) {
+                const auto& srcEu = m_sema.types.errorUnionInfo(sU);
+                const uint32_t srcPayOff = errorUnionPayloadOffset(sU);
+                const uint32_t doneLbl = m_cb.newLabel();
+                m_cb.movRM32(kRax, kRbp, srcSlot);
+                for (uint32_t si = 0; si < srcEu.variants.size(); ++si) {
+                    const uint32_t nextLbl = m_cb.newLabel();
+                    m_cb.movRI32(kR10, si);
+                    m_cb.cmpRR(kRax, kR10, false);
+                    m_cb.jccLabel(kCcNe, nextLbl);
+                    uint32_t dstTag = 0U;
+                    for (uint32_t di = 0; di < dstEu.variants.size(); ++di) {
+                        if (unwrapDistinct(dstEu.variants[di]) == unwrapDistinct(srcEu.variants[si])) {
+                            dstTag = di;
+                            break;
+                        }
+                    }
+                    m_cb.movRI32(kR10, dstTag);
+                    m_cb.movMR32(kRbp, dstSlot, kR10);
+                    m_cb.leaRM(kR10, kRbp, dstSlot + static_cast<int32_t>(dstPayOff));
+                    m_cb.leaRM(kR11, kRbp, srcSlot + static_cast<int32_t>(srcPayOff));
+                    memcpyConst(kR10, kR11, typeSize(srcEu.variants[si]));
+                    m_cb.jmpLabel(doneLbl);
+                    m_cb.bindLabel(nextLbl);
+                }
+                m_cb.bindLabel(doneLbl);
+                return;
             }
+            uint32_t dstTag = 0U;
+            for (uint32_t di = 0; di < dstEu.variants.size(); ++di) {
+                if (unwrapDistinct(dstEu.variants[di]) == sU) {
+                    dstTag = di;
+                    break;
+                }
+            }
+            m_cb.movRI32(kR10, dstTag);
+            m_cb.movMR32(kRbp, dstSlot, kR10);
+            m_cb.leaRM(kR10, kRbp, dstSlot + static_cast<int32_t>(dstPayOff));
+            m_cb.leaRM(kR11, kRbp, srcSlot);
+            memcpyConst(kR10, kR11, typeSize(sU));
+            return;
+        }
+        m_cb.leaRM(kR10, kRbp, dstSlot);
+        m_cb.leaRM(kR11, kRbp, srcSlot);
+        memcpyConst(kR10, kR11, std::min(typeSize(sU), dstSz));
+    }
+
+    void memzeroConst(uint8_t dstReg, uint32_t bytes)
+    {
+        if (bytes == 0U) {
+            return;
+        }
+        const uint8_t zeroReg = (dstReg == kR11) ? kR10 : kR11;
+        m_cb.xorRR(zeroReg, zeroReg, false);
+        uint32_t off = 0U;
+        while (off + 8U <= bytes) {
+            m_cb.movMR64(dstReg, static_cast<int32_t>(off), zeroReg);
+            off += 8U;
+        }
+        while (off + 4U <= bytes) {
+            m_cb.movMR32(dstReg, static_cast<int32_t>(off), zeroReg);
+            off += 4U;
+        }
+        while (off < bytes) {
+            m_cb.movMR8(dstReg, static_cast<int32_t>(off), zeroReg);
+            off += 1U;
         }
     }
 
     void loadTyped(uint8_t base, int32_t disp, TypeId ty)
     {
         const TypeId u = unwrapDistinct(ty);
+        if (isSimd128(u)) {
+            m_cb.movupsLoad(0U, base, disp);
+            return;
+        }
+        if (isSimd96(u)) {
+            const int32_t tmp = allocSlot(16U, 16U);
+            m_cb.xorRR(kR11, kR11, false);
+            m_cb.movMR64(kRbp, tmp + 8, kR11);
+            m_cb.movRM64(kR11, base, disp);
+            m_cb.movMR64(kRbp, tmp, kR11);
+            m_cb.movRM32(kR11, base, disp + 8);
+            m_cb.movMR32(kRbp, tmp + 8, kR11);
+            m_cb.movupsLoad(0U, kRbp, tmp);
+            return;
+        }
+        if (isSimd64(u)) {
+            m_cb.movRM64(kRax, base, disp);
+            m_cb.movqXmmGp(0U, kRax);
+            return;
+        }
         if (isFloat(u)) {
             if (m_sema.types.kindOf(u) == TypeKind::F32) {
                 m_cb.movRM32(kRax, base, disp);
@@ -1404,6 +2604,24 @@ private:
     void storeTyped(uint8_t base, int32_t disp, TypeId ty)
     {
         const TypeId u = unwrapDistinct(ty);
+        if (isSimd128(u)) {
+            m_cb.movupsStore(base, disp, 0U);
+            return;
+        }
+        if (isSimd96(u)) {
+            const int32_t tmp = allocSlot(16U, 16U);
+            m_cb.movupsStore(kRbp, tmp, 0U);
+            m_cb.movRM64(kR11, kRbp, tmp);
+            m_cb.movMR64(base, disp, kR11);
+            m_cb.movRM32(kR11, kRbp, tmp + 8);
+            m_cb.movMR32(base, disp + 8, kR11);
+            return;
+        }
+        if (isSimd64(u)) {
+            m_cb.movqGpXmm(kRax, 0U);
+            m_cb.movMR64(base, disp, kRax);
+            return;
+        }
         if (isFloat(u)) {
             if (m_sema.types.kindOf(u) == TypeKind::F32) {
                 m_cb.movdGpXmm(kRax, 0U);
@@ -1428,21 +2646,42 @@ private:
 
     void memcpyConst(uint8_t dstReg, uint8_t srcReg, uint32_t bytes)
     {
+        if (bytes == 0U) {
+            return;
+        }
+        uint8_t tmpReg = kR11;
+        bool preserveTmp = false;
+        if (dstReg == kR11 || srcReg == kR11) {
+            const uint8_t candidates[] = {kR10, kR9, kR8, kRax};
+            for (const uint8_t cand : candidates) {
+                if (cand != dstReg && cand != srcReg) {
+                    tmpReg = cand;
+                    break;
+                }
+            }
+            preserveTmp = true;
+            m_cb.pushAligned(tmpReg);
+        }
+        const int32_t srcBias = (preserveTmp && srcReg == kRsp) ? 16 : 0;
+        const int32_t dstBias = (preserveTmp && dstReg == kRsp) ? 16 : 0;
         uint32_t off = 0U;
         while (off + 8U <= bytes) {
-            m_cb.movRM64(kR11, srcReg, static_cast<int32_t>(off));
-            m_cb.movMR64(dstReg, static_cast<int32_t>(off), kR11);
+            m_cb.movRM64(tmpReg, srcReg, static_cast<int32_t>(off) + srcBias);
+            m_cb.movMR64(dstReg, static_cast<int32_t>(off) + dstBias, tmpReg);
             off += 8U;
         }
         while (off + 4U <= bytes) {
-            m_cb.movRM32(kR11, srcReg, static_cast<int32_t>(off));
-            m_cb.movMR32(dstReg, static_cast<int32_t>(off), kR11);
+            m_cb.movRM32(tmpReg, srcReg, static_cast<int32_t>(off) + srcBias);
+            m_cb.movMR32(dstReg, static_cast<int32_t>(off) + dstBias, tmpReg);
             off += 4U;
         }
         while (off < bytes) {
-            m_cb.movzxRM8(kR11, srcReg, static_cast<int32_t>(off));
-            m_cb.movMR8(dstReg, static_cast<int32_t>(off), kR11);
+            m_cb.movzxRM8(tmpReg, srcReg, static_cast<int32_t>(off) + srcBias);
+            m_cb.movMR8(dstReg, static_cast<int32_t>(off) + dstBias, tmpReg);
             off += 1U;
+        }
+        if (preserveTmp) {
+            m_cb.popAligned(tmpReg);
         }
     }
 
@@ -1469,16 +2708,135 @@ private:
         }
     }
 
+    void emitSpillIncomingParams(const std::vector<FnParamInfo>& params)
+    {
+        constexpr std::array<uint8_t, 6> kSysVGpRegs = {kRdi, kRsi, kRdx, kRcx, kR8, kR9};
+        constexpr std::array<uint8_t, 4> kWin64GpRegs = {kRcx, kRdx, kR8, kR9};
+        size_t gpIdx = 0U;
+        size_t fpIdx = 0U;
+        size_t winSlot = 0U;
+        if (m_hasSret) {
+            if (m_abi == X64Abi::Win64) {
+                m_cb.movMR64(kRbp, m_sretSlot, kWin64GpRegs[winSlot++]);
+            } else {
+                m_cb.movMR64(kRbp, m_sretSlot, kSysVGpRegs[gpIdx++]);
+            }
+        }
+        for (size_t i = 0; i < params.size(); ++i) {
+            const auto& p = params[i];
+            const int32_t slot = m_localSlots[p.localId];
+            const bool byPtr = m_localIsPtr[p.localId];
+            if (m_abi == X64Abi::Win64) {
+                const size_t wIdx = winSlot++;
+                if (wIdx >= 4U) {
+                    // Win64 stack argument at [rbp + 16 + 32 + (wIdx - 4) * 8]
+                    const int32_t stkOff = static_cast<int32_t>(48U + (wIdx - 4U) * 8U);
+                    m_cb.movRM64(kRax, kRbp, stkOff);
+                    if (!byPtr && (isSimd128(p.type) || isSimd96(p.type))) {
+                        m_cb.movupsLoad(0U, kRax, 0);
+                        if (isSimd128(p.type)) {
+                            m_cb.movupsStore(kRbp, slot, 0U);
+                        } else {
+                            storeTyped(kRbp, slot, p.type);
+                        }
+                    } else {
+                        m_cb.movMR64(kRbp, slot, kRax);
+                    }
+                } else if (!byPtr && isSimdVec(p.type)) {
+                    const uint8_t xmm = static_cast<uint8_t>(wIdx);
+                    if (isSimd128(p.type)) {
+                        m_cb.movupsStore(kRbp, slot, xmm);
+                    } else if (isSimd96(p.type)) {
+                        m_cb.movapsRR(0U, xmm);
+                        storeTyped(kRbp, slot, p.type);
+                    } else {
+                        m_cb.movqGpXmm(kRax, xmm);
+                        m_cb.movMR64(kRbp, slot, kRax);
+                    }
+                } else if (!byPtr && isFloat(p.type)) {
+                    const uint8_t xmm = static_cast<uint8_t>(wIdx);
+                    if (m_sema.types.kindOf(unwrapDistinct(p.type)) == TypeKind::F32) {
+                        m_cb.movdGpXmm(kRax, xmm);
+                        m_cb.movMR32(kRbp, slot, kRax);
+                    } else {
+                        m_cb.movqGpXmm(kRax, xmm);
+                        m_cb.movMR64(kRbp, slot, kRax);
+                    }
+                } else {
+                    m_cb.movMR64(kRbp, slot, kWin64GpRegs[wIdx]);
+                }
+            } else {
+                if (!byPtr && isSimdVec(p.type)) {
+                    const uint8_t xmm = static_cast<uint8_t>(fpIdx++);
+                    if (isSimd128(p.type)) {
+                        m_cb.movupsStore(kRbp, slot, xmm);
+                    } else if (isSimd96(p.type)) {
+                        m_cb.movapsRR(0U, xmm);
+                        storeTyped(kRbp, slot, p.type);
+                    } else {
+                        m_cb.movqGpXmm(kRax, xmm);
+                        m_cb.movMR64(kRbp, slot, kRax);
+                    }
+                } else if (!byPtr && isFloat(p.type)) {
+                    const uint8_t xmm = static_cast<uint8_t>(fpIdx++);
+                    if (m_sema.types.kindOf(unwrapDistinct(p.type)) == TypeKind::F32) {
+                        m_cb.movdGpXmm(kRax, xmm);
+                        m_cb.movMR32(kRbp, slot, kRax);
+                    } else {
+                        m_cb.movqGpXmm(kRax, xmm);
+                        m_cb.movMR64(kRbp, slot, kRax);
+                    }
+                } else {
+                    m_cb.movMR64(kRbp, slot, kSysVGpRegs[gpIdx++]);
+                }
+            }
+        }
+    }
+
+    void emitReturnValueStore()
+    {
+        if (m_curErrTy != kErrorType) {
+            const int32_t okSlot = isUnitOrNever(m_curRetTy)
+                ? 0
+                : allocSlot(typeSize(m_curRetTy), std::max<uint32_t>(typeAlign(m_curRetTy), 16U));
+            if (!isUnitOrNever(m_curRetTy)) {
+                if (isAggregate(m_curRetTy)) {
+                    m_cb.leaRM(kR10, kRbp, okSlot);
+                    memcpyConst(kR10, kRax, typeSize(m_curRetTy));
+                } else {
+                    storeTyped(kRbp, okSlot, m_curRetTy);
+                }
+            }
+            m_cb.movRM64(kR10, kRbp, m_sretSlot);
+            m_cb.xorRR(kR11, kR11, false);
+            m_cb.movMR8(kR10, 0, kR11); // is_err = 0
+            if (!isUnitOrNever(m_curRetTy)) {
+                const uint32_t poff = resultPayloadOffset(m_curRetTy, m_curErrTy);
+                m_cb.leaRM(kR10, kR10, static_cast<int32_t>(poff));
+                m_cb.leaRM(kR11, kRbp, okSlot);
+                memcpyConst(kR10, kR11, typeSize(m_curRetTy));
+            }
+            m_cb.movRM64(kRax, kRbp, m_sretSlot);
+        } else if (m_hasSret) {
+            m_cb.movRM64(kR10, kRbp, m_sretSlot);
+            memcpyConst(kR10, kRax, typeSize(m_curRetTy));
+            m_cb.movRR(kRax, kR10, true);
+        } else if (m_isEntryMain && isUnitOrNever(m_curRetTy)) {
+            m_cb.xorRR(kRax, kRax, false);
+        }
+    }
+
     bool emitFunction(size_t fi, std::vector<ObjSymbol>* outMachSyms, std::vector<ObjectSymbol>* outObjSyms)
     {
         const auto& fn = m_sema.fns[fi];
         m_localSlots.clear();
         m_localIsPtr.clear();
-        m_exprSlots.clear();
         m_loops.clear();
+        m_cleanups.clear();
         m_frameBytes = 0U;
         m_curRetTy = unwrapDistinct(fn.returnType);
-        m_hasSret = isAggregate(m_curRetTy);
+        m_curErrTy = fn.errorType;
+        m_hasSret = isAggregate(m_curRetTy) || (m_curErrTy != kErrorType);
         m_sretSlot = 0;
         m_destMode = 0;
         m_destSlot = 0;
@@ -1488,26 +2846,20 @@ private:
         m_isEntryMain = (fi == m_sema.entryMainFnIdx);
         m_epilogueLabel = m_cb.newLabel();
 
-        const size_t maxParams = (m_abi == X64Abi::Win64) ? 4U : 6U;
-        const size_t totalParams = fn.params.size() + (m_hasSret ? 1U : 0U);
-        if (totalParams > maxParams) {
-            fail(m_ast.spans[fn.declNode], "x86-64 backend exceeded register parameter limit for target ABI");
+        if (m_abi != X64Abi::Win64 && (fn.params.size() + (m_hasSret ? 1U : 0U)) > 6U) {
+            fail(m_ast.spans[fn.declNode], "x86-64 backend exceeded register parameter limit for SysV ABI");
             return false;
         }
 
         if (m_hasSret) {
-            m_sretSlot = allocSlot(8U);
+            m_sretSlot = allocSlot(8U, 16U);
         }
         for (const auto& p : fn.params) {
             const bool byPtr = (p.mode == ParamMode::Inout) || isAggregate(p.type);
             m_localIsPtr[p.localId] = byPtr;
-            m_localSlots[p.localId] = allocSlot(byPtr ? 8U : typeSize(p.type));
+            m_localSlots[p.localId] =
+                allocSlot(byPtr ? 8U : typeSize(p.type), std::max<uint32_t>(typeAlign(p.type), 16U));
         }
-        const NodeId body = m_ast.d[fn.declNode];
-        collectLocals(body);
-
-        // Keep the frame 16-byte aligned. Win64 call sites allocate 32-byte shadow space around each call.
-        m_frameBytes = alignUpU32(m_frameBytes, 16U);
 
         m_cb.bindLabel(m_fnLabels[fi]);
         const uint32_t fnStart = m_cb.labels[m_fnLabels[fi]];
@@ -1539,60 +2891,15 @@ private:
         m_cb.pushedBytes = 0U;
         m_cb.pushReg(kRbp);
         m_cb.movRR(kRbp, kRsp, true);
-        if (m_frameBytes > 0U) {
-            m_cb.subRI32(kRsp, static_cast<int32_t>(m_frameBytes));
-        }
+        const uint32_t framePatchOff = m_cb.subRspPatchable();
 
-        constexpr std::array<uint8_t, 6> kSysVGpRegs = {kRdi, kRsi, kRdx, kRcx, kR8, kR9};
-        constexpr std::array<uint8_t, 4> kWin64GpRegs = {kRcx, kRdx, kR8, kR9};
-        size_t gpIdx = 0U;
-        size_t fpIdx = 0U;
-        size_t winSlot = 0U;
-        if (m_hasSret) {
-            if (m_abi == X64Abi::Win64) {
-                m_cb.movMR64(kRbp, m_sretSlot, kWin64GpRegs[winSlot++]);
-            } else {
-                m_cb.movMR64(kRbp, m_sretSlot, kSysVGpRegs[gpIdx++]);
-            }
-        }
-        for (size_t i = 0; i < fn.params.size(); ++i) {
-            const auto& p = fn.params[i];
-            const int32_t slot = m_localSlots[p.localId];
-            const bool byPtr = m_localIsPtr[p.localId];
-            if (m_abi == X64Abi::Win64) {
-                const size_t wIdx = winSlot++;
-                if (!byPtr && isFloat(p.type)) {
-                    const uint8_t xmm = static_cast<uint8_t>(wIdx);
-                    if (m_sema.types.kindOf(unwrapDistinct(p.type)) == TypeKind::F32) {
-                        m_cb.movdGpXmm(kRax, xmm);
-                        m_cb.movMR32(kRbp, slot, kRax);
-                    } else {
-                        m_cb.movqGpXmm(kRax, xmm);
-                        m_cb.movMR64(kRbp, slot, kRax);
-                    }
-                } else {
-                    m_cb.movMR64(kRbp, slot, kWin64GpRegs[wIdx]);
-                }
-            } else {
-                if (!byPtr && isFloat(p.type)) {
-                    const uint8_t xmm = static_cast<uint8_t>(fpIdx++);
-                    if (m_sema.types.kindOf(unwrapDistinct(p.type)) == TypeKind::F32) {
-                        m_cb.movdGpXmm(kRax, xmm);
-                        m_cb.movMR32(kRbp, slot, kRax);
-                    } else {
-                        m_cb.movqGpXmm(kRax, xmm);
-                        m_cb.movMR64(kRbp, slot, kRax);
-                    }
-                } else {
-                    m_cb.movMR64(kRbp, slot, kSysVGpRegs[gpIdx++]);
-                }
-            }
-        }
+        emitSpillIncomingParams(fn.params);
 
         if (m_emitDebugInfo) {
             m_pendingPrologueEnd = true;
         }
-        const bool useBodySretDest = m_hasSret && !isUnitOrNever(m_curRetTy);
+        const NodeId body = m_ast.d[fn.declNode];
+        const bool useBodySretDest = m_hasSret && (m_curErrTy == kErrorType) && !isUnitOrNever(m_curRetTy);
         if (useBodySretDest) {
             m_destMode = 2U;
             m_destSlot = m_sretSlot;
@@ -1615,20 +2922,39 @@ private:
             m_curDbgFunc->lines.push_back(DwarfLineEntry{m_cb.pos(), m_curDbgFunc->declSpan, true, true});
             m_pendingPrologueEnd = false;
         }
-        if (m_hasSret && m_sema.nodeTypes[body] != kNeverType) {
-            m_cb.movRM64(kR10, kRbp, m_sretSlot);
-            if (!bodyDestUsed) {
-                memcpyConst(kR10, kRax, typeSize(m_curRetTy));
+        if (m_sema.nodeTypes[body] != kNeverType) {
+            if (bodyDestUsed) {
+                m_cb.movRM64(kRax, kRbp, m_sretSlot);
+            } else {
+                emitReturnValueStore();
             }
-            m_cb.movRR(kRax, kR10, true);
-        } else if (m_isEntryMain && isUnitOrNever(m_curRetTy)) {
-            m_cb.xorRR(kRax, kRax, false);
+            if (!m_cleanups.empty()) {
+                const bool retInFp =
+                    (m_curErrTy == kErrorType) && !m_hasSret && (isFloat(m_curRetTy) || isSimdVec(m_curRetTy));
+                const int32_t retSlot = allocSlot(16U, 16U);
+                if (retInFp) {
+                    m_cb.movupsStore(kRbp, retSlot, 0U);
+                } else {
+                    m_cb.movMR64(kRbp, retSlot, kRax);
+                }
+                if (!emitCleanupsDownTo(0U, false)) {
+                    return false;
+                }
+                if (retInFp) {
+                    m_cb.movupsLoad(0U, kRbp, retSlot);
+                } else {
+                    m_cb.movRM64(kRax, kRbp, retSlot);
+                }
+            }
         }
 
         m_cb.bindLabel(m_epilogueLabel);
         m_cb.movRR(kRsp, kRbp, true);
         m_cb.popReg(kRbp);
         m_cb.ret();
+
+        m_frameBytes = alignUpU32(m_frameBytes, 16U);
+        m_cb.patchSubRsp(framePatchOff, m_frameBytes);
 
         if (outObjSyms != nullptr) {
             const uint32_t fnEnd = m_cb.pos();
@@ -1694,6 +3020,105 @@ private:
         return !m_failed;
     }
 
+    bool emitLambdaFunction(uint32_t lamId)
+    {
+        const auto& lam = m_sema.lambdas[lamId];
+        m_localSlots.clear();
+        m_localIsPtr.clear();
+        m_loops.clear();
+        m_cleanups.clear();
+        m_frameBytes = 0U;
+        m_curRetTy = unwrapDistinct(lam.returnType);
+        m_curErrTy = lam.errorType;
+        m_hasSret = isAggregate(m_curRetTy) || (m_curErrTy != kErrorType);
+        m_sretSlot = 0;
+        m_destMode = 0;
+        m_destSlot = 0;
+        m_destOff = 0;
+        m_destTy = kErrorType;
+        m_destUsed = false;
+        m_isEntryMain = false;
+        m_epilogueLabel = m_cb.newLabel();
+
+        if (m_hasSret) {
+            m_sretSlot = allocSlot(8U, 16U);
+        }
+        const int32_t envPtrSlot = allocSlot(8U, 16U);
+        for (const auto& p : lam.params) {
+            const bool byPtr = (p.mode == ParamMode::Inout) || isAggregate(p.type);
+            m_localIsPtr[p.localId] = byPtr;
+            m_localSlots[p.localId] =
+                allocSlot(byPtr ? 8U : typeSize(p.type), std::max<uint32_t>(typeAlign(p.type), 16U));
+        }
+        for (const auto& cap : lam.captures) {
+            m_localIsPtr[cap.localId] = true;
+            m_localSlots[cap.localId] = allocSlot(8U, 16U);
+        }
+
+        m_cb.bindLabel(m_lamLabels[lamId]);
+        m_cb.pushedBytes = 0U;
+        m_cb.pushReg(kRbp);
+        m_cb.movRR(kRbp, kRsp, true);
+        const uint32_t framePatchOff = m_cb.subRspPatchable();
+
+        // Save env_ptr passed in R10.
+        m_cb.movMR64(kRbp, envPtrSlot, kR10);
+        emitSpillIncomingParams(lam.params);
+
+        const TypeId fnTyU = unwrapDistinct(lam.fnType);
+        const bool isOwn = (m_sema.types.kindOf(fnTyU) == TypeKind::FnType)
+            && isOwningClosureKind(m_sema.types.fnTypeInfo(fnTyU).kind);
+        if (!lam.captures.empty()) {
+            m_cb.movRM64(kR10, kRbp, envPtrSlot);
+            for (size_t ci = 0; ci < lam.captures.size(); ++ci) {
+                const uint32_t clid = lam.captures[ci].localId;
+                if (isOwn) {
+                    const uint32_t off = ownLambdaCaptureOffset(lam, ci);
+                    m_cb.leaRM(kR11, kR10, static_cast<int32_t>(off));
+                    m_cb.movMR64(kRbp, m_localSlots[clid], kR11);
+                } else {
+                    m_cb.movRM64(kR11, kR10, static_cast<int32_t>(ci * 8U));
+                    m_cb.movMR64(kRbp, m_localSlots[clid], kR11);
+                }
+            }
+        }
+
+        const NodeId body = m_ast.d[lam.exprNode];
+        if (!emitExpr(body, !isUnitOrNever(m_curRetTy))) {
+            return false;
+        }
+        if (m_sema.nodeTypes[body] != kNeverType) {
+            emitReturnValueStore();
+            if (!m_cleanups.empty()) {
+                const bool retInFp =
+                    (m_curErrTy == kErrorType) && !m_hasSret && (isFloat(m_curRetTy) || isSimdVec(m_curRetTy));
+                const int32_t retSlot = allocSlot(16U, 16U);
+                if (retInFp) {
+                    m_cb.movupsStore(kRbp, retSlot, 0U);
+                } else {
+                    m_cb.movMR64(kRbp, retSlot, kRax);
+                }
+                if (!emitCleanupsDownTo(0U, false)) {
+                    return false;
+                }
+                if (retInFp) {
+                    m_cb.movupsLoad(0U, kRbp, retSlot);
+                } else {
+                    m_cb.movRM64(kRax, kRbp, retSlot);
+                }
+            }
+        }
+
+        m_cb.bindLabel(m_epilogueLabel);
+        m_cb.movRR(kRsp, kRbp, true);
+        m_cb.popReg(kRbp);
+        m_cb.ret();
+
+        m_frameBytes = alignUpU32(m_frameBytes, 16U);
+        m_cb.patchSubRsp(framePatchOff, m_frameBytes);
+        return !m_failed;
+    }
+
     bool emitPlaceAddr(NodeId id, uint8_t dstReg)
     {
         if (id == kInvalidNode) {
@@ -1702,22 +3127,53 @@ private:
         const NodeKind k = m_ast.kinds[id];
         if (k == NodeKind::IdentExpr && m_sema.nodeTargetKinds[id] == TargetKind::Local) {
             const uint32_t lid = m_sema.nodeTargets[id];
-            const auto it = m_localSlots.find(lid);
-            if (it == m_localSlots.end()) {
-                fail(m_ast.spans[id], "unknown local in x86-64 lowering");
+            ensureLocalSlot(lid);
+            if (m_localIsPtr[lid]) {
+                m_cb.movRM64(dstReg, kRbp, m_localSlots[lid]);
+            } else {
+                m_cb.leaRM(dstReg, kRbp, m_localSlots[lid]);
+            }
+            return true;
+        }
+        if (k == NodeKind::TupleIndexExpr) {
+            const NodeId base = m_ast.a[id];
+            const TypeId baseTy = unwrapDistinct(m_sema.nodeTypes[base]);
+            if (m_sema.types.kindOf(baseTy) != TypeKind::Tuple) {
+                fail(m_ast.spans[id], "unsupported tuple index address in x86-64 lowering");
                 return false;
             }
-            if (m_localIsPtr[lid]) {
-                m_cb.movRM64(dstReg, kRbp, it->second);
-            } else {
-                m_cb.leaRM(dstReg, kRbp, it->second);
+            if (!emitPlaceAddr(base, dstReg)) {
+                return false;
+            }
+            const uint32_t idx = static_cast<uint32_t>(parseU64Literal(m_strings.view(m_ast.names[id])));
+            const uint32_t off = tupleElemOffset(baseTy, idx);
+            if (off > 0U) {
+                m_cb.addRI32(dstReg, static_cast<int32_t>(off));
             }
             return true;
         }
         if (k == NodeKind::FieldExpr) {
             const NodeId base = m_ast.a[id];
             const TypeId baseTy = unwrapDistinct(m_sema.nodeTypes[base]);
-            if (m_sema.types.kindOf(baseTy) != TypeKind::Struct) {
+            const TypeKind bk = m_sema.types.kindOf(baseTy);
+            if (bk == TypeKind::TableRow) {
+                if (!emitPlaceAddr(base, dstReg)) {
+                    return false;
+                }
+                const auto& ti = m_sema.types.tableInfo(m_sema.types.tableRowTarget(baseTy));
+                for (size_t i = 0; i < ti.cols.size(); ++i) {
+                    if (ti.cols[i].name == m_ast.names[id]) {
+                        const uint32_t off = tableRowColOffset(baseTy, i);
+                        if (off > 0U) {
+                            m_cb.addRI32(dstReg, static_cast<int32_t>(off));
+                        }
+                        return true;
+                    }
+                }
+                fail(m_ast.spans[id], "table row field not found in x86-64 lowering");
+                return false;
+            }
+            if (bk != TypeKind::Struct) {
                 fail(m_ast.spans[id], "unsupported field base in x86-64 lowering");
                 return false;
             }
@@ -1744,6 +3200,54 @@ private:
         if (k == NodeKind::IndexExpr) {
             const NodeId base = m_ast.a[id];
             const NodeId idxNode = m_ast.b[id];
+            if (m_sema.nodeTargetKinds[base] == TargetKind::TableColField) {
+                const NodeId colAccess = m_ast.a[base];
+                const NodeId tblNode = m_ast.a[colAccess];
+                const TypeId tblTy = unwrapDistinct(m_sema.nodeTypes[tblNode]);
+                const auto& ti = m_sema.types.tableInfo(tblTy);
+                size_t colIdx = ti.cols.size();
+                for (size_t ci = 0; ci < ti.cols.size(); ++ci) {
+                    if (ti.cols[ci].name == m_ast.names[base]) {
+                        colIdx = ci;
+                        break;
+                    }
+                }
+                if (colIdx >= ti.cols.size()) {
+                    fail(m_ast.spans[id], "table column not found in x86-64 lowering");
+                    return false;
+                }
+                if (!emitPlaceAddr(tblNode, kR10)) {
+                    return false;
+                }
+                m_cb.pushAligned(kR10);
+                if (!emitExpr(idxNode, true)) {
+                    return false;
+                }
+                m_cb.popAligned(kR10);
+                m_cb.movRM64(kR11, kR10, 0); // len
+                m_cb.cmpRR(kRax, kR11, true);
+                const uint32_t bOk = m_cb.newLabel();
+                m_cb.jccLabel(kCcB, bOk);
+                m_cb.ud2();
+                m_cb.bindLabel(bOk);
+                m_cb.movRM64(kR11, kR10, 40); // _alive
+                m_cb.addRR(kR11, kRax, true);
+                m_cb.movzxRM8(kR11, kR11, 0);
+                m_cb.testRR(kR11, kR11, false);
+                const uint32_t aOk = m_cb.newLabel();
+                m_cb.jccLabel(kCcNe, aOk);
+                m_cb.ud2();
+                m_cb.bindLabel(aOk);
+                m_cb.movRM64(kR10, kR10, static_cast<int32_t>(72U + colIdx * 8U));
+                const uint32_t elemSz = typeSize(ti.cols[colIdx].type);
+                if (elemSz != 1U) {
+                    m_cb.movRI64(kR11, elemSz);
+                    m_cb.imulRR(kRax, kR11, true);
+                }
+                m_cb.addRR(kR10, kRax, true);
+                m_cb.movRR(dstReg, kR10, true);
+                return true;
+            }
             const TypeId baseTy = unwrapDistinct(m_sema.nodeTypes[base]);
             const TypeKind bk = m_sema.types.kindOf(baseTy);
             if (bk == TypeKind::ViewSlice || bk == TypeKind::Str) {
@@ -1811,6 +3315,256 @@ private:
         return false;
     }
 
+    bool emitPatternMatchAtSlot(NodeId pat, int32_t scrutSlot, uint32_t baseOff, TypeId st, uint32_t failLbl)
+    {
+        if (pat == kInvalidNode) {
+            return true;
+        }
+        const TypeId sty = unwrapDistinct(st);
+        const NodeKind pk = m_ast.kinds[pat];
+        if (pk == NodeKind::PatternWild) {
+            return true;
+        }
+        if (pk == NodeKind::PatternLit) {
+            const auto tk = static_cast<TokenKind>(m_ast.c[pat]);
+            const bool neg = (m_ast.flags[pat] & kFlagNeg) != 0U;
+            loadTyped(kRbp, scrutSlot + static_cast<int32_t>(baseOff), sty);
+            if (tk == TokenKind::KwTrue || tk == TokenKind::KwFalse) {
+                m_cb.movRI32(kR10, tk == TokenKind::KwTrue ? 1U : 0U);
+                m_cb.cmpRR(kRax, kR10, false);
+                m_cb.jccLabel(kCcNe, failLbl);
+                return true;
+            }
+            if (tk == TokenKind::IntLit) {
+                uint64_t val = parseU64Literal(m_strings.view(m_ast.names[pat]));
+                if (neg) {
+                    val = 0ULL - val;
+                }
+                m_cb.movRI64(kR10, val);
+                m_cb.cmpRR(kRax, kR10, isInt64(sty));
+                m_cb.jccLabel(kCcNe, failLbl);
+                return true;
+            }
+            fail(m_ast.spans[pat], "unsupported literal pattern in x86-64 lowering");
+            return false;
+        }
+        if (pk == NodeKind::PatternOr) {
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            const uint32_t matchedLbl = m_cb.newLabel();
+            for (uint32_t i = 0; i < c; ++i) {
+                const uint32_t nextAlt = (i + 1U < c) ? m_cb.newLabel() : failLbl;
+                if (!emitPatternMatchAtSlot(m_ast.listPool[s + i], scrutSlot, baseOff, sty, nextAlt)) {
+                    return false;
+                }
+                m_cb.jmpLabel(matchedLbl);
+                if (i + 1U < c) {
+                    m_cb.bindLabel(nextAlt);
+                }
+            }
+            m_cb.bindLabel(matchedLbl);
+            return true;
+        }
+        if (pk == NodeKind::PatternTuple) {
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            const auto& elems = m_sema.types.tupleInfo(sty).elems;
+            for (uint32_t i = 0; i < c && i < elems.size(); ++i) {
+                if (!emitPatternMatchAtSlot(m_ast.listPool[s + i], scrutSlot, baseOff + tupleElemOffset(sty, i),
+                                            elems[i], failLbl)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (pk == NodeKind::PatternStruct) {
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            const auto& fields = m_sema.types.structInfo(sty).fields;
+            const auto sl = m_sema.types.structLayoutOf(sty);
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId fp = m_ast.listPool[s + i];
+                const uint32_t fidx = m_sema.nodeTargets[fp];
+                if (fidx < fields.size() && fidx < sl.fields.size()) {
+                    if (!emitPatternMatchAtSlot(m_ast.a[fp], scrutSlot,
+                                                baseOff + static_cast<uint32_t>(sl.fields[fidx].byteOffset),
+                                                fields[fidx].type, failLbl)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        if (pk == NodeKind::PatternPath || pk == NodeKind::PatternDotVariant) {
+            const TargetKind tk = m_sema.nodeTargetKinds[pat];
+            if (tk == TargetKind::Local) {
+                const uint32_t lid = m_sema.nodeTargets[pat];
+                ensureLocalSlot(lid);
+                m_cb.leaRM(kR10, kRbp, m_localSlots[lid]);
+                m_cb.leaRM(kR11, kRbp, scrutSlot + static_cast<int32_t>(baseOff));
+                memcpyConst(kR10, kR11, typeSize(sty));
+                return true;
+            }
+            if (tk == TargetKind::OptionNone) {
+                m_cb.movzxRM8(kRax, kRbp, scrutSlot + static_cast<int32_t>(baseOff));
+                m_cb.testRR(kRax, kRax, false);
+                m_cb.jccLabel(kCcNe, failLbl);
+                return true;
+            }
+            if (tk == TargetKind::OptionSome) {
+                m_cb.movzxRM8(kRax, kRbp, scrutSlot + static_cast<int32_t>(baseOff));
+                m_cb.testRR(kRax, kRax, false);
+                m_cb.jccLabel(kCcE, failLbl);
+                if (m_ast.b[pat] == 1U) {
+                    const TypeId inner = m_sema.types.optionInfo(sty).inner;
+                    return emitPatternMatchAtSlot(m_ast.listPool[m_ast.a[pat]], scrutSlot,
+                                                  baseOff + optionPayloadOffset(sty), inner, failLbl);
+                }
+                return true;
+            }
+            if (tk == TargetKind::EnumVariant) {
+                const uint32_t vIdx = m_sema.nodeTargets[pat];
+                m_cb.movRM32(kRax, kRbp, scrutSlot + static_cast<int32_t>(baseOff));
+                m_cb.movRI32(kR10, vIdx);
+                m_cb.cmpRR(kRax, kR10, false);
+                m_cb.jccLabel(kCcNe, failLbl);
+                if (m_sema.types.kindOf(sty) == TypeKind::Enum) {
+                    const auto& payloads = m_sema.types.enumInfo(sty).variants[vIdx].payloads;
+                    const uint32_t n = std::min(m_ast.b[pat], static_cast<uint32_t>(payloads.size()));
+                    for (uint32_t j = 0; j < n; ++j) {
+                        if (!emitPatternMatchAtSlot(m_ast.listPool[m_ast.a[pat] + j], scrutSlot,
+                                                    baseOff + enumVariantPayloadOffset(sty, vIdx, j), payloads[j],
+                                                    failLbl)) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+            if (tk == TargetKind::ErrorUnionVariant) {
+                const uint32_t vIdx = m_sema.nodeTargets[pat];
+                m_cb.movRM32(kRax, kRbp, scrutSlot + static_cast<int32_t>(baseOff));
+                m_cb.movRI32(kR10, vIdx);
+                m_cb.cmpRR(kRax, kR10, false);
+                m_cb.jccLabel(kCcNe, failLbl);
+                if (m_ast.b[pat] == 1U) {
+                    const TypeId varTy = m_sema.types.errorUnionInfo(sty).variants[vIdx];
+                    return emitPatternMatchAtSlot(m_ast.listPool[m_ast.a[pat]], scrutSlot,
+                                                  baseOff + errorUnionPayloadOffset(sty), varTy, failLbl);
+                }
+                return true;
+            }
+        }
+        fail(m_ast.spans[pat], "unsupported pattern in x86-64 lowering");
+        return false;
+    }
+
+    int32_t saveValueAcrossCleanups(TypeId ty)
+    {
+        if (isUnitOrNever(ty)) {
+            return 0;
+        }
+        const int32_t slot = allocSlot(typeSize(ty), std::max<uint32_t>(typeAlign(ty), 16U));
+        if (isAggregate(ty)) {
+            m_cb.leaRM(kR10, kRbp, slot);
+            memcpyConst(kR10, kRax, typeSize(ty));
+        } else {
+            storeTyped(kRbp, slot, ty);
+        }
+        return slot;
+    }
+
+    void restoreValueAfterCleanups(TypeId ty, int32_t slot)
+    {
+        if (isUnitOrNever(ty)) {
+            return;
+        }
+        if (isAggregate(ty)) {
+            m_cb.leaRM(kRax, kRbp, slot);
+        } else {
+            loadTyped(kRbp, slot, ty);
+        }
+    }
+
+    bool emitWithStmt(NodeId st, bool wantValue)
+    {
+        const uint32_t bs = m_ast.a[st];
+        const uint32_t bc = m_ast.b[st];
+        const NodeId body = m_ast.c[st];
+        const size_t floor = m_cleanups.size();
+
+        for (uint32_t i = 0; i < bc; ++i) {
+            const NodeId bind = m_ast.listPool[bs + i];
+            if (bind == kInvalidNode || m_ast.kinds[bind] != NodeKind::CapBind) {
+                continue;
+            }
+            const TargetKind btk = m_sema.nodeTargetKinds[bind];
+            const NodeId valNode = m_ast.a[bind];
+            if (btk == TargetKind::WithAllocBind) {
+                const uint32_t bindIdx = m_sema.nodeTargets[bind];
+                if (bindIdx >= m_withAllocLabels.size()) {
+                    fail(m_ast.spans[bind], "invalid with Alloc bind index in x86-64 lowering");
+                    return false;
+                }
+                m_needRtAlloc = true;
+                const TypeId allocTy = unwrapDistinct(m_sema.nodeTypes[valNode]);
+                if (m_ast.kinds[valNode] == NodeKind::IdentExpr || m_ast.kinds[valNode] == NodeKind::FieldExpr
+                    || m_ast.kinds[valNode] == NodeKind::IndexExpr) {
+                    if (!emitPlaceAddr(valNode, kRax)) {
+                        return false;
+                    }
+                } else {
+                    const int32_t tmpSlot = allocSlot(typeSize(allocTy), std::max<uint32_t>(typeAlign(allocTy), 16U));
+                    if (!emitExprIntoSlot(valNode, tmpSlot, allocTy)) {
+                        return false;
+                    }
+                    m_cb.leaRM(kRax, kRbp, tmpSlot);
+                }
+                const int32_t savedSlot = allocSlot(32U, 16U);
+                m_cb.pushAligned(kRax);
+                m_cb.leaRM(kR10, kRbp, savedSlot);
+                m_cb.leaRipRw(kR11, kBssAllocHookOff);
+                memcpyConst(kR10, kR11, 32U);
+                m_cb.popAligned(kRax);
+
+                m_cb.leaRipRw(kR10, kBssAllocHookOff);
+                m_cb.movMR64(kR10, 0, kRax);
+                m_cb.leaRipLabel(kR11, m_withAllocLabels[bindIdx].allocLbl);
+                m_cb.movMR64(kR10, 8, kR11);
+                m_cb.leaRipLabel(kR11, m_withAllocLabels[bindIdx].reallocLbl);
+                m_cb.movMR64(kR10, 16, kR11);
+                m_cb.leaRipLabel(kR11, m_withAllocLabels[bindIdx].freeLbl);
+                m_cb.movMR64(kR10, 24, kR11);
+
+                m_cleanups.push_back(CleanupEntry{CleanupKind::WithAllocRestore, kInvalidNode, savedSlot});
+                continue;
+            }
+            if (!emitExpr(valNode, false)) {
+                m_cleanups.resize(floor);
+                return false;
+            }
+        }
+
+        const TypeId stmtTy = unwrapDistinct(m_sema.nodeTypes[st]);
+        const bool hasVal = wantValue && !isUnitOrNever(stmtTy);
+        if (!emitExpr(body, hasVal)) {
+            m_cleanups.resize(floor);
+            return false;
+        }
+        if (m_sema.nodeTypes[body] != kNeverType && m_cleanups.size() > floor) {
+            const int32_t savedSlot = hasVal ? saveValueAcrossCleanups(stmtTy) : 0;
+            if (!emitCleanupsDownTo(floor, false)) {
+                m_cleanups.resize(floor);
+                return false;
+            }
+            if (hasVal) {
+                restoreValueAfterCleanups(stmtTy, savedSlot);
+            }
+        }
+        m_cleanups.resize(floor);
+        return true;
+    }
+
     bool emitStmt(NodeId st, bool wantValue)
     {
         const uint8_t stmtDestMode = m_destMode;
@@ -1832,15 +3586,32 @@ private:
             if (m_ast.kinds[pat] == NodeKind::PatternWild) {
                 return emitExpr(init, false);
             }
-            if (m_ast.kinds[pat] != NodeKind::PatternPath || m_sema.nodeTargetKinds[pat] != TargetKind::Local) {
-                fail(m_ast.spans[st], "unsupported let pattern in x86-64 lowering");
+            if (m_ast.kinds[pat] == NodeKind::PatternPath && m_sema.nodeTargetKinds[pat] == TargetKind::Local) {
+                const uint32_t lid = m_sema.nodeTargets[pat];
+                ensureLocalSlot(lid);
+                return emitInitLocal(lid, init);
+            }
+            const TypeId initTy = unwrapDistinct(m_sema.nodeTypes[init]);
+            const int32_t tmpSlot = allocSlot(typeSize(initTy), std::max<uint32_t>(typeAlign(initTy), 16U));
+            if (!emitExprIntoSlot(init, tmpSlot, initTy)) {
                 return false;
             }
-            const uint32_t lid = m_sema.nodeTargets[pat];
-            return emitInitLocal(lid, init);
+            const uint32_t failLbl = m_cb.newLabel();
+            const uint32_t okLbl = m_cb.newLabel();
+            if (!emitPatternMatchAtSlot(pat, tmpSlot, 0U, initTy, failLbl)) {
+                return false;
+            }
+            m_cb.jmpLabel(okLbl);
+            m_cb.bindLabel(failLbl);
+            m_cb.ud2();
+            m_cb.bindLabel(okLbl);
+            return true;
         }
-        case NodeKind::VarStmt:
-            return emitInitLocal(m_sema.nodeTargets[st], m_ast.b[st]);
+        case NodeKind::VarStmt: {
+            const uint32_t lid = m_sema.nodeTargets[st];
+            ensureLocalSlot(lid);
+            return emitInitLocal(lid, m_ast.b[st]);
+        }
         case NodeKind::AssignStmt: {
             const NodeId lhs = m_ast.a[st];
             const NodeId rhs = m_ast.b[st];
@@ -1860,10 +3631,19 @@ private:
             }
             return true;
         }
+        case NodeKind::DeferStmt:
+            m_cleanups.push_back(CleanupEntry{CleanupKind::Defer, m_ast.a[st], 0});
+            return true;
+        case NodeKind::ErrDeferStmt:
+            m_cleanups.push_back(CleanupEntry{CleanupKind::ErrDefer, m_ast.a[st], 0});
+            return true;
+        case NodeKind::WithStmt:
+            return emitWithStmt(st, wantValue);
         case NodeKind::ReturnStmt: {
             const NodeId val = m_ast.a[st];
+            bool retDestUsed = false;
             if (val != kInvalidNode) {
-                const bool useRetDest = m_hasSret && !isUnitOrNever(m_curRetTy);
+                const bool useRetDest = m_hasSret && (m_curErrTy == kErrorType) && !isUnitOrNever(m_curRetTy);
                 if (useRetDest) {
                     m_destMode = 2U;
                     m_destSlot = m_sretSlot;
@@ -1876,19 +3656,32 @@ private:
                     m_destUsed = false;
                     return false;
                 }
-                const bool retDestUsed = useRetDest && m_destUsed;
+                retDestUsed = useRetDest && m_destUsed;
                 m_destMode = 0U;
                 m_destUsed = false;
-                if (m_hasSret) {
-                    m_cb.movRM64(kR10, kRbp, m_sretSlot);
-                    if (!retDestUsed) {
-                        memcpyConst(kR10, kRax, typeSize(m_curRetTy));
-                    }
-                    m_cb.movRR(kRax, kR10, true);
-                }
             }
-            if (m_isEntryMain && isUnitOrNever(m_curRetTy)) {
-                m_cb.xorRR(kRax, kRax, false);
+            if (retDestUsed) {
+                m_cb.movRM64(kRax, kRbp, m_sretSlot);
+            } else {
+                emitReturnValueStore();
+            }
+            if (!m_cleanups.empty()) {
+                const bool retInFp =
+                    (m_curErrTy == kErrorType) && !m_hasSret && (isFloat(m_curRetTy) || isSimdVec(m_curRetTy));
+                const int32_t retSlot = allocSlot(16U, 16U);
+                if (retInFp) {
+                    m_cb.movupsStore(kRbp, retSlot, 0U);
+                } else {
+                    m_cb.movMR64(kRbp, retSlot, kRax);
+                }
+                if (!emitCleanupsDownTo(0U, false)) {
+                    return false;
+                }
+                if (retInFp) {
+                    m_cb.movupsLoad(0U, kRbp, retSlot);
+                } else {
+                    m_cb.movRM64(kRax, kRbp, retSlot);
+                }
             }
             m_cb.jmpLabel(m_epilogueLabel);
             return true;
@@ -1907,6 +3700,9 @@ private:
                         break;
                     }
                 }
+            }
+            if (!emitCleanupsDownTo(tgt->cleanupFloor, false)) {
+                return false;
             }
             if (m_cb.pushedBytes > tgt->pushedBytes) {
                 m_cb.addRI32(kRsp, static_cast<int32_t>(m_cb.pushedBytes - tgt->pushedBytes));
@@ -1928,6 +3724,9 @@ private:
                         break;
                     }
                 }
+            }
+            if (!emitCleanupsDownTo(tgt->cleanupFloor, false)) {
+                return false;
             }
             if (m_cb.pushedBytes > tgt->pushedBytes) {
                 m_cb.addRI32(kRsp, static_cast<int32_t>(m_cb.pushedBytes - tgt->pushedBytes));
@@ -2031,34 +3830,39 @@ private:
         }
     }
 
-    bool emitInitLocal(uint32_t lid, NodeId init)
+    bool emitExprIntoSlot(NodeId expr, int32_t slot, TypeId ty)
     {
-        const TypeId ty = unwrapDistinct(m_sema.locals[lid].type);
-        const bool useLocalDest = isAggregate(ty);
-        if (useLocalDest) {
+        const bool useSlotDest = isAggregate(ty);
+        if (useSlotDest) {
             m_destMode = 1U;
-            m_destSlot = m_localSlots[lid];
+            m_destSlot = slot;
             m_destOff = 0;
             m_destTy = ty;
             m_destUsed = false;
         }
-        if (!emitExpr(init, true)) {
+        if (!emitExpr(expr, true)) {
             m_destMode = 0U;
             m_destUsed = false;
             return false;
         }
-        const bool usedDest = useLocalDest && m_destUsed;
+        const bool usedDest = useSlotDest && m_destUsed;
         m_destMode = 0U;
         m_destUsed = false;
         if (isAggregate(ty)) {
             if (!usedDest) {
-                m_cb.leaRM(kR10, kRbp, m_localSlots[lid]);
+                m_cb.leaRM(kR10, kRbp, slot);
                 memcpyConst(kR10, kRax, typeSize(ty));
             }
         } else {
-            storeTyped(kRbp, m_localSlots[lid], ty);
+            storeTyped(kRbp, slot, ty);
         }
         return true;
+    }
+
+    bool emitInitLocal(uint32_t lid, NodeId init)
+    {
+        ensureLocalSlot(lid);
+        return emitExprIntoSlot(init, m_localSlots[lid], unwrapDistinct(m_sema.locals[lid].type));
     }
 
     bool emitForStmt(NodeId st)
@@ -2075,19 +3879,20 @@ private:
         const bool is64 = isInt64(elemTy);
         const bool sgn = isSigned(elemTy);
 
-        const int32_t forSlot = m_exprSlots[st];
+        const int32_t forSlot = allocSlot(16U, 16U);
         if (!emitExpr(m_ast.a[iter], true)) {
             return false;
         }
-        m_cb.movMR64(kRbp, forSlot, kRax); // cur at [rbp + forSlot]
+        m_cb.movMR64(kRbp, forSlot, kRax);
         if (!emitExpr(m_ast.b[iter], true)) {
             return false;
         }
-        m_cb.movMR64(kRbp, forSlot + 8, kRax); // end at [rbp + forSlot + 8]
+        m_cb.movMR64(kRbp, forSlot + 8, kRax);
 
         uint32_t lid = 0U;
         if (m_ast.kinds[pat] == NodeKind::PatternPath && m_sema.nodeTargetKinds[pat] == TargetKind::Local) {
             lid = m_sema.nodeTargets[pat];
+            ensureLocalSlot(lid);
         }
 
         const uint32_t topLbl = m_cb.newLabel();
@@ -2105,7 +3910,7 @@ private:
             storeTyped(kRbp, m_localSlots[lid], elemTy);
         }
 
-        m_loops.push_back(LoopTarget{m_ast.names[st], brkLbl, contLbl, m_cb.pushedBytes});
+        m_loops.push_back(LoopTarget{m_ast.names[st], brkLbl, contLbl, m_cb.pushedBytes, m_cleanups.size()});
         if (!emitExpr(body, false)) {
             m_loops.pop_back();
             return false;
@@ -2138,6 +3943,7 @@ private:
         const uint32_t s = m_ast.a[id];
         const uint32_t c = m_ast.b[id];
         bool lastDestUsed = false;
+        const size_t floor = m_cleanups.size();
         for (uint32_t i = 0; i < c; ++i) {
             const NodeId st = m_ast.listPool[s + i];
             const bool isLast = (i + 1U == c);
@@ -2151,6 +3957,7 @@ private:
             if (!emitStmt(st, wantValue && isLast)) {
                 m_destMode = 0U;
                 m_destUsed = false;
+                m_cleanups.resize(floor);
                 return false;
             }
             if (wantValue && isLast) {
@@ -2159,7 +3966,393 @@ private:
             m_destMode = 0U;
             m_destUsed = false;
         }
+        if (m_sema.nodeTypes[id] != kNeverType && m_cleanups.size() > floor) {
+            const TypeId blkTy = unwrapDistinct(m_sema.nodeTypes[id]);
+            const bool hasVal = wantValue && !isUnitOrNever(blkTy) && !lastDestUsed;
+            const int32_t savedSlot = hasVal ? saveValueAcrossCleanups(blkTy) : 0;
+            if (!emitCleanupsDownTo(floor, false)) {
+                m_cleanups.resize(floor);
+                return false;
+            }
+            if (hasVal) {
+                restoreValueAfterCleanups(blkTy, savedSlot);
+            }
+        }
+        m_cleanups.resize(floor);
         m_destUsed = lastDestUsed;
+        return true;
+    }
+
+    bool emitLambdaExpr(NodeId id)
+    {
+        const uint32_t lamId = m_sema.nodeTargets[id];
+        if (lamId >= m_sema.lambdas.size() || lamId >= m_lamLabels.size()) {
+            fail(m_ast.spans[id], "invalid lambda target in x86-64 lowering");
+            return false;
+        }
+        const auto& lam = m_sema.lambdas[lamId];
+        const TypeId fnTyU = unwrapDistinct(lam.fnType);
+        const bool isOwn = (m_sema.types.kindOf(fnTyU) == TypeKind::FnType)
+            && isOwningClosureKind(m_sema.types.fnTypeInfo(fnTyU).kind);
+
+        const int32_t closSlot = allocSlot(16U, 16U);
+        if (lam.captures.empty()) {
+            m_cb.leaRipLabel(kR10, m_lamLabels[lamId]);
+            m_cb.xorRR(kR11, kR11, false);
+            m_cb.movMR64(kRbp, closSlot, kR10);
+            m_cb.movMR64(kRbp, closSlot + 8, kR11);
+            m_cb.leaRM(kRax, kRbp, closSlot);
+            return true;
+        }
+        if (isOwn) {
+            m_needRtAlloc = true;
+            m_cb.movRI64(rtArg0(), ownLambdaEnvSize(lam));
+            m_cb.movRI32(rtArg1(), 16U);
+            m_cb.callLabel(m_rtAllocLabel);
+            const int32_t envPtrSlot = allocSlot(8U, 16U);
+            m_cb.movMR64(kRbp, envPtrSlot, kRax);
+            for (size_t ci = 0; ci < lam.captures.size(); ++ci) {
+                const uint32_t clid = lam.captures[ci].localId;
+                ensureLocalSlot(clid);
+                if (m_localIsPtr[clid]) {
+                    m_cb.movRM64(kR11, kRbp, m_localSlots[clid]);
+                } else {
+                    m_cb.leaRM(kR11, kRbp, m_localSlots[clid]);
+                }
+                m_cb.movRM64(kR10, kRbp, envPtrSlot);
+                const uint32_t off = ownLambdaCaptureOffset(lam, ci);
+                if (off > 0U) {
+                    m_cb.addRI32(kR10, static_cast<int32_t>(off));
+                }
+                memcpyConst(kR10, kR11, typeSize(m_sema.locals[clid].type));
+            }
+            m_cb.leaRipLabel(kR10, m_lamLabels[lamId]);
+            m_cb.movRM64(kR11, kRbp, envPtrSlot);
+            m_cb.movMR64(kRbp, closSlot, kR10);
+            m_cb.movMR64(kRbp, closSlot + 8, kR11);
+            m_cb.leaRM(kRax, kRbp, closSlot);
+            return true;
+        }
+
+        const int32_t envSlot = allocSlot(static_cast<uint32_t>(lam.captures.size() * 8U), 16U);
+        for (size_t ci = 0; ci < lam.captures.size(); ++ci) {
+            const uint32_t clid = lam.captures[ci].localId;
+            ensureLocalSlot(clid);
+            if (m_localIsPtr[clid]) {
+                m_cb.movRM64(kR10, kRbp, m_localSlots[clid]);
+            } else {
+                m_cb.leaRM(kR10, kRbp, m_localSlots[clid]);
+            }
+            m_cb.movMR64(kRbp, envSlot + static_cast<int32_t>(ci * 8U), kR10);
+        }
+        m_cb.leaRipLabel(kR10, m_lamLabels[lamId]);
+        m_cb.leaRM(kR11, kRbp, envSlot);
+        m_cb.movMR64(kRbp, closSlot, kR10);
+        m_cb.movMR64(kRbp, closSlot + 8, kR11);
+        m_cb.leaRM(kRax, kRbp, closSlot);
+        return true;
+    }
+
+    bool emitFailExpr(NodeId id)
+    {
+        const NodeId valNode = m_ast.a[id];
+        const TypeId srcErrTy = unwrapDistinct(m_sema.nodeTypes[valNode]);
+        const int32_t srcSlot = allocSlot(typeSize(srcErrTy), std::max<uint32_t>(typeAlign(srcErrTy), 16U));
+        if (!emitExprIntoSlot(valNode, srcSlot, srcErrTy)) {
+            return false;
+        }
+        const int32_t dstSlot = allocSlot(typeSize(m_curErrTy), std::max<uint32_t>(typeAlign(m_curErrTy), 16U));
+        emitWidenError(srcSlot, srcErrTy, dstSlot, m_curErrTy);
+
+        m_cb.movRM64(kR10, kRbp, m_sretSlot);
+        m_cb.movRI32(kR11, 1U);
+        m_cb.movMR8(kR10, 0, kR11); // is_err = 1
+        m_cb.leaRM(kR10, kR10, static_cast<int32_t>(resultPayloadOffset(m_curRetTy, m_curErrTy)));
+        m_cb.leaRM(kR11, kRbp, dstSlot);
+        memcpyConst(kR10, kR11, typeSize(m_curErrTy));
+
+        if (!emitCleanupsDownTo(0U, true)) {
+            return false;
+        }
+        m_cb.movRM64(kRax, kRbp, m_sretSlot);
+        m_cb.jmpLabel(m_epilogueLabel);
+        return true;
+    }
+
+    bool emitTryExpr(NodeId id, TypeId ty)
+    {
+        const NodeId inner = m_ast.a[id];
+        const TypeId calleeErrTy = static_cast<TypeId>(m_sema.nodeTargets[id]);
+        if (calleeErrTy == kErrorType) {
+            return emitExpr(inner, !isUnitOrNever(ty));
+        }
+        if (!emitExpr(inner, true)) {
+            return false;
+        }
+        const int32_t resPtrSlot = allocSlot(8U, 16U);
+        m_cb.movMR64(kRbp, resPtrSlot, kRax);
+
+        const uint32_t okLbl = m_cb.newLabel();
+        m_cb.movzxRM8(kR10, kRax, 0);
+        m_cb.testRR(kR10, kR10, false);
+        m_cb.jccLabel(kCcE, okLbl);
+
+        const uint32_t calleeOff = resultPayloadOffset(ty, calleeErrTy);
+        const int32_t srcErrSlot = allocSlot(typeSize(calleeErrTy), std::max<uint32_t>(typeAlign(calleeErrTy), 16U));
+        m_cb.movRM64(kR11, kRbp, resPtrSlot);
+        m_cb.leaRM(kR11, kR11, static_cast<int32_t>(calleeOff));
+        m_cb.leaRM(kR10, kRbp, srcErrSlot);
+        memcpyConst(kR10, kR11, typeSize(calleeErrTy));
+
+        const int32_t dstErrSlot = allocSlot(typeSize(m_curErrTy), std::max<uint32_t>(typeAlign(m_curErrTy), 16U));
+        emitWidenError(srcErrSlot, calleeErrTy, dstErrSlot, m_curErrTy);
+
+        m_cb.movRM64(kR10, kRbp, m_sretSlot);
+        m_cb.movRI32(kR11, 1U);
+        m_cb.movMR8(kR10, 0, kR11);
+        m_cb.leaRM(kR10, kR10, static_cast<int32_t>(resultPayloadOffset(m_curRetTy, m_curErrTy)));
+        m_cb.leaRM(kR11, kRbp, dstErrSlot);
+        memcpyConst(kR10, kR11, typeSize(m_curErrTy));
+
+        if (!emitCleanupsDownTo(0U, true)) {
+            return false;
+        }
+        m_cb.movRM64(kRax, kRbp, m_sretSlot);
+        m_cb.jmpLabel(m_epilogueLabel);
+
+        m_cb.bindLabel(okLbl);
+        if (!isUnitOrNever(ty)) {
+            m_cb.movRM64(kR10, kRbp, resPtrSlot);
+            m_cb.leaRM(kR10, kR10, static_cast<int32_t>(calleeOff));
+            if (isAggregate(ty)) {
+                m_cb.movRR(kRax, kR10, true);
+            } else {
+                loadTyped(kR10, 0, ty);
+            }
+        }
+        return true;
+    }
+
+    bool emitCatchExpr(NodeId id, TypeId ty)
+    {
+        const NodeId lhs = m_ast.a[id];
+        const NodeId handler = m_ast.b[id];
+        const auto& ci = m_sema.catches[m_sema.nodeTargets[id]];
+        const TypeId okTy = unwrapDistinct(m_sema.nodeTypes[lhs]);
+        const bool hasVal = !isUnitOrNever(ty);
+
+        if (!emitExpr(lhs, true)) {
+            return false;
+        }
+        const int32_t resPtrSlot = allocSlot(8U, 16U);
+        m_cb.movMR64(kRbp, resPtrSlot, kRax);
+
+        const int32_t outSlot = hasVal ? allocSlot(typeSize(ty), std::max<uint32_t>(typeAlign(ty), 16U)) : 0;
+        const uint32_t errLbl = m_cb.newLabel();
+        const uint32_t doneLbl = m_cb.newLabel();
+
+        m_cb.movzxRM8(kR10, kRax, 0);
+        m_cb.testRR(kR10, kR10, false);
+        m_cb.jccLabel(kCcNe, errLbl);
+
+        const uint32_t poff = resultPayloadOffset(okTy, ci.errType);
+        if (hasVal) {
+            m_cb.movRM64(kR11, kRbp, resPtrSlot);
+            m_cb.leaRM(kR11, kR11, static_cast<int32_t>(poff));
+            m_cb.leaRM(kR10, kRbp, outSlot);
+            memcpyConst(kR10, kR11, typeSize(okTy));
+        }
+        m_cb.jmpLabel(doneLbl);
+
+        m_cb.bindLabel(errLbl);
+        if (ci.errLocalId != 0U) {
+            ensureLocalSlot(ci.errLocalId);
+            m_cb.movRM64(kR11, kRbp, resPtrSlot);
+            m_cb.leaRM(kR11, kR11, static_cast<int32_t>(poff));
+            m_cb.leaRM(kR10, kRbp, m_localSlots[ci.errLocalId]);
+            memcpyConst(kR10, kR11, typeSize(ci.errType));
+        }
+        if (ci.traceLocalId != 0U) {
+            ensureLocalSlot(ci.traceLocalId);
+            m_cb.leaRM(kR10, kRbp, m_localSlots[ci.traceLocalId]);
+            memzeroConst(kR10, typeSize(m_sema.locals[ci.traceLocalId].type));
+        }
+        if (!emitExpr(handler, hasVal)) {
+            return false;
+        }
+        if (m_sema.nodeTypes[handler] != kNeverType && hasVal) {
+            if (isAggregate(ty)) {
+                m_cb.leaRM(kR10, kRbp, outSlot);
+                memcpyConst(kR10, kRax, typeSize(ty));
+            } else {
+                storeTyped(kRbp, outSlot, ty);
+            }
+        }
+
+        m_cb.bindLabel(doneLbl);
+        if (hasVal) {
+            if (isAggregate(ty)) {
+                m_cb.leaRM(kRax, kRbp, outSlot);
+            } else {
+                loadTyped(kRbp, outSlot, ty);
+            }
+        }
+        return true;
+    }
+
+    bool emitCoalesceExpr(NodeId id, TypeId ty)
+    {
+        const NodeId optNode = m_ast.a[id];
+        const NodeId fbNode = m_ast.b[id];
+        const TypeId optTy = unwrapDistinct(m_sema.nodeTypes[optNode]);
+        const bool hasVal = !isUnitOrNever(ty);
+
+        if (!emitExpr(optNode, true)) {
+            return false;
+        }
+        const int32_t optPtrSlot = allocSlot(8U, 16U);
+        m_cb.movMR64(kRbp, optPtrSlot, kRax);
+
+        const int32_t outSlot = hasVal ? allocSlot(typeSize(ty), std::max<uint32_t>(typeAlign(ty), 16U)) : 0;
+        const uint32_t noneLbl = m_cb.newLabel();
+        const uint32_t doneLbl = m_cb.newLabel();
+
+        m_cb.movzxRM8(kR10, kRax, 0);
+        m_cb.testRR(kR10, kR10, false);
+        m_cb.jccLabel(kCcE, noneLbl);
+
+        if (hasVal) {
+            m_cb.movRM64(kR11, kRbp, optPtrSlot);
+            m_cb.leaRM(kR11, kR11, static_cast<int32_t>(optionPayloadOffset(optTy)));
+            m_cb.leaRM(kR10, kRbp, outSlot);
+            memcpyConst(kR10, kR11, typeSize(ty));
+        }
+        m_cb.jmpLabel(doneLbl);
+
+        m_cb.bindLabel(noneLbl);
+        if (!emitExpr(fbNode, hasVal)) {
+            return false;
+        }
+        if (m_sema.nodeTypes[fbNode] != kNeverType && hasVal) {
+            if (isAggregate(ty)) {
+                m_cb.leaRM(kR10, kRbp, outSlot);
+                memcpyConst(kR10, kRax, typeSize(ty));
+            } else {
+                storeTyped(kRbp, outSlot, ty);
+            }
+        }
+
+        m_cb.bindLabel(doneLbl);
+        if (hasVal) {
+            if (isAggregate(ty)) {
+                m_cb.leaRM(kRax, kRbp, outSlot);
+            } else {
+                loadTyped(kRbp, outSlot, ty);
+            }
+        }
+        return true;
+    }
+
+    bool emitMatchExpr(NodeId id, TypeId ty, bool wantValue)
+    {
+        const NodeId scrut = m_ast.c[id];
+        const TypeId scrutTy = unwrapDistinct(m_sema.nodeTypes[scrut]);
+        const bool hasVal = wantValue && !isUnitOrNever(ty);
+
+        const int32_t scrutSlot = allocSlot(typeSize(scrutTy), std::max<uint32_t>(typeAlign(scrutTy), 16U));
+        if (!emitExprIntoSlot(scrut, scrutSlot, scrutTy)) {
+            return false;
+        }
+        const int32_t outSlot = hasVal ? allocSlot(typeSize(ty), std::max<uint32_t>(typeAlign(ty), 16U)) : 0;
+        const uint32_t endLbl = m_cb.newLabel();
+
+        const uint32_t s = m_ast.a[id];
+        const uint32_t c = m_ast.b[id];
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId arm = m_ast.listPool[s + i];
+            const NodeId pat = m_ast.a[arm];
+            const NodeId guard = m_ast.b[arm];
+            const NodeId body = m_ast.c[arm];
+            const uint32_t nextLbl = m_cb.newLabel();
+            if (!emitPatternMatchAtSlot(pat, scrutSlot, 0U, scrutTy, nextLbl)) {
+                return false;
+            }
+            if (guard != kInvalidNode) {
+                if (!emitExpr(guard, true)) {
+                    return false;
+                }
+                m_cb.testRR(kRax, kRax, false);
+                m_cb.jccLabel(kCcE, nextLbl);
+            }
+            if (!emitExpr(body, hasVal)) {
+                return false;
+            }
+            if (m_sema.nodeTypes[body] != kNeverType) {
+                if (hasVal) {
+                    if (isAggregate(ty)) {
+                        m_cb.leaRM(kR10, kRbp, outSlot);
+                        memcpyConst(kR10, kRax, typeSize(ty));
+                    } else {
+                        storeTyped(kRbp, outSlot, ty);
+                    }
+                }
+                m_cb.jmpLabel(endLbl);
+            }
+            m_cb.bindLabel(nextLbl);
+        }
+        m_cb.ud2();
+        m_cb.bindLabel(endLbl);
+        if (hasVal) {
+            if (isAggregate(ty)) {
+                m_cb.leaRM(kRax, kRbp, outSlot);
+            } else {
+                loadTyped(kRbp, outSlot, ty);
+            }
+        }
+        return true;
+    }
+
+    bool emitTupleExpr(NodeId id, TypeId ty)
+    {
+        const uint32_t sz = alignUpU32(std::max<uint32_t>(typeSize(ty), 8U), 8U);
+        const int32_t slot = allocSlot(sz, 16U);
+        m_cb.leaRM(kR10, kRbp, slot);
+        memzeroConst(kR10, sz);
+
+        const uint32_t s = m_ast.a[id];
+        const uint32_t c = m_ast.b[id];
+        const auto& elems = m_sema.types.tupleInfo(ty).elems;
+        for (uint32_t i = 0; i < c && i < elems.size(); ++i) {
+            if (!emitExpr(m_ast.listPool[s + i], true)) {
+                return false;
+            }
+            const int32_t eoff = slot + static_cast<int32_t>(tupleElemOffset(ty, i));
+            if (isAggregate(elems[i])) {
+                m_cb.leaRM(kR10, kRbp, eoff);
+                memcpyConst(kR10, kRax, typeSize(elems[i]));
+            } else {
+                storeTyped(kRbp, eoff, elems[i]);
+            }
+        }
+        m_cb.leaRM(kRax, kRbp, slot);
+        return true;
+    }
+
+    bool emitTupleIndex(NodeId id, TypeId ty)
+    {
+        const NodeId base = m_ast.a[id];
+        const TypeId baseTy = unwrapDistinct(m_sema.nodeTypes[base]);
+        if (!emitExpr(base, true)) {
+            return false;
+        }
+        const uint32_t idx = static_cast<uint32_t>(parseU64Literal(m_strings.view(m_ast.names[id])));
+        const uint32_t off = tupleElemOffset(baseTy, idx);
+        m_cb.leaRM(kR10, kRax, static_cast<int32_t>(off));
+        if (isAggregate(ty)) {
+            m_cb.movRR(kRax, kR10, true);
+        } else {
+            loadTyped(kR10, 0, ty);
+        }
         return true;
     }
 
@@ -2210,19 +4403,56 @@ private:
             return emitCall(id, ty);
         case NodeKind::FieldExpr:
             return emitField(id, ty);
-        case NodeKind::DotVariantExpr:
-            if (m_sema.nodeTargetKinds[id] == TargetKind::EnumVariant) {
-                m_cb.movRI32(kRax, m_sema.nodeTargets[id]);
+        case NodeKind::DotVariantExpr: {
+            const TargetKind dtk = m_sema.nodeTargetKinds[id];
+            if (dtk == TargetKind::OptionNone) {
+                const int32_t slot = allocSlot(typeSize(ty), std::max<uint32_t>(typeAlign(ty), 16U));
+                m_cb.leaRM(kR10, kRbp, slot);
+                memzeroConst(kR10, typeSize(ty));
+                m_cb.leaRM(kRax, kRbp, slot);
+                return true;
+            }
+            if (dtk == TargetKind::EnumVariant) {
+                const uint32_t tag = m_sema.nodeTargets[id];
+                if (isAggregate(ty)) {
+                    const int32_t slot = allocSlot(typeSize(ty), std::max<uint32_t>(typeAlign(ty), 16U));
+                    m_cb.leaRM(kR10, kRbp, slot);
+                    memzeroConst(kR10, typeSize(ty));
+                    m_cb.movRI32(kR11, tag);
+                    m_cb.movMR32(kRbp, slot, kR11);
+                    m_cb.leaRM(kRax, kRbp, slot);
+                } else {
+                    m_cb.movRI32(kRax, tag);
+                }
                 return true;
             }
             fail(m_ast.spans[id], "unsupported dot-variant expression in x86-64 lowering");
             return false;
+        }
         case NodeKind::IndexExpr:
             return emitIndex(id, ty);
         case NodeKind::StructLitExpr:
             return emitStructLit(id, ty, hintMode, hintSlot, hintOff, hintTy);
         case NodeKind::ArrayExpr:
             return emitArrayLit(id, ty, hintMode, hintSlot, hintOff, hintTy);
+        case NodeKind::TupleExpr:
+            return emitTupleExpr(id, ty);
+        case NodeKind::TupleIndexExpr:
+            return emitTupleIndex(id, ty);
+        case NodeKind::LambdaExpr:
+            return emitLambdaExpr(id);
+        case NodeKind::FailExpr:
+            return emitFailExpr(id);
+        case NodeKind::TryExpr:
+            return emitTryExpr(id, ty);
+        case NodeKind::CatchExpr:
+            return emitCatchExpr(id, ty);
+        case NodeKind::CoalesceExpr:
+            return emitCoalesceExpr(id, ty);
+        case NodeKind::MatchExpr:
+            return emitMatchExpr(id, ty, wantValue);
+        case NodeKind::WithStmt:
+            return emitWithStmt(id, wantValue);
         default:
             fail(m_ast.spans[id],
                  std::string("unsupported expression in x86-64 lowering: ") + nodeKindName(m_ast.kinds[id]));
@@ -2264,16 +4494,12 @@ private:
                 m_cb.leaRipRodata(kRax, off);
                 return true;
             }
-            const auto slotIt = m_exprSlots.find(id);
-            if (slotIt == m_exprSlots.end()) {
-                fail(m_ast.spans[id], "missing preallocated stack slot for string literal");
-                return false;
-            }
+            const int32_t slot = allocSlot(16U, 16U);
             m_cb.leaRipRodata(kR10, off);
             m_cb.movRI64(kR11, decoded.size());
-            m_cb.movMR64(kRbp, slotIt->second, kR10);
-            m_cb.movMR64(kRbp, slotIt->second + 8, kR11);
-            m_cb.leaRM(kRax, kRbp, slotIt->second);
+            m_cb.movMR64(kRbp, slot, kR10);
+            m_cb.movMR64(kRbp, slot + 8, kR11);
+            m_cb.leaRM(kRax, kRbp, slot);
             return true;
         }
         fail(m_ast.spans[id], "unsupported literal in x86-64 lowering");
@@ -2287,16 +4513,12 @@ private:
             return false;
         }
         const uint32_t off = addRodataEmbed(embedId);
-        const auto slotIt = m_exprSlots.find(id);
-        if (slotIt == m_exprSlots.end()) {
-            fail(m_ast.spans[id], "missing preallocated stack slot for embedded asset");
-            return false;
-        }
+        const int32_t slot = allocSlot(16U, 16U);
         m_cb.leaRipRodata(kR10, off);
         m_cb.movRI64(kR11, m_sema.embeddedAssets[embedId].bytes.size());
-        m_cb.movMR64(kRbp, slotIt->second, kR10);
-        m_cb.movMR64(kRbp, slotIt->second + 8, kR11);
-        m_cb.leaRM(kRax, kRbp, slotIt->second);
+        m_cb.movMR64(kRbp, slot, kR10);
+        m_cb.movMR64(kRbp, slot + 8, kR11);
+        m_cb.leaRM(kRax, kRbp, slot);
         return true;
     }
 
@@ -2314,23 +4536,44 @@ private:
         const TargetKind tk = m_sema.nodeTargetKinds[id];
         const uint32_t target = m_sema.nodeTargets[id];
         if (tk == TargetKind::Local) {
-            const auto it = m_localSlots.find(target);
-            if (it == m_localSlots.end()) {
-                fail(m_ast.spans[id], "unknown local in x86-64 lowering");
-                return false;
-            }
+            ensureLocalSlot(target);
+            const int32_t slot = m_localSlots[target];
             if (isAggregate(ty)) {
                 if (m_localIsPtr[target]) {
-                    m_cb.movRM64(kRax, kRbp, it->second);
+                    m_cb.movRM64(kRax, kRbp, slot);
                 } else {
-                    m_cb.leaRM(kRax, kRbp, it->second);
+                    m_cb.leaRM(kRax, kRbp, slot);
                 }
             } else if (m_localIsPtr[target]) {
-                m_cb.movRM64(kR10, kRbp, it->second);
+                m_cb.movRM64(kR10, kRbp, slot);
                 loadTyped(kR10, 0, ty);
             } else {
-                loadTyped(kRbp, it->second, ty);
+                loadTyped(kRbp, slot, ty);
             }
+            return true;
+        }
+        if (tk == TargetKind::FnValue) {
+            if (target >= m_fnLabels.size()) {
+                fail(m_ast.spans[id], "invalid function value target in x86-64 lowering");
+                return false;
+            }
+            const int32_t slot = allocSlot(16U, 16U);
+            m_cb.leaRipLabel(kR10, m_fnLabels[target]);
+            m_cb.xorRR(kR11, kR11, false);
+            m_cb.movMR64(kRbp, slot, kR10);
+            m_cb.movMR64(kRbp, slot + 8, kR11);
+            m_cb.leaRM(kRax, kRbp, slot);
+            return true;
+        }
+        if (tk == TargetKind::OptionNone) {
+            const int32_t slot = allocSlot(typeSize(ty), std::max<uint32_t>(typeAlign(ty), 16U));
+            m_cb.leaRM(kR10, kRbp, slot);
+            memzeroConst(kR10, typeSize(ty));
+            m_cb.leaRM(kRax, kRbp, slot);
+            return true;
+        }
+        if (tk == TargetKind::IdNull) {
+            m_cb.xorRR(kRax, kRax, false);
             return true;
         }
         if (tk == TargetKind::Const) {
@@ -2360,6 +4603,10 @@ private:
             if (ci.foldedValue.kind == ConstValue::Kind::Embed) {
                 return emitEmbedValue(id, static_cast<uint32_t>(ci.foldedValue.unsignedVal));
             }
+            if (ci.foldedValue.kind == ConstValue::Kind::IdNull) {
+                m_cb.xorRR(kRax, kRax, false);
+                return true;
+            }
         }
         if (tk == TargetKind::ConstParam) {
             m_cb.movRI64(kRax, m_sema.constParamValues[target]);
@@ -2385,6 +4632,50 @@ private:
             return true;
         }
         if (!emitExpr(inner, true)) {
+            return false;
+        }
+        if (isSimdVec(ty)) {
+            const auto& sv = m_sema.types.simdVecInfo(ty);
+            const TypeKind ek = m_sema.types.kindOf(unwrapDistinct(sv.elem));
+            if (op == TokenKind::Tilde) {
+                m_cb.sseIntBin(0x76U, 1U, 1U); // pcmpeqd xmm1, xmm1 (all 1s)
+                m_cb.sseIntBin(0xEFU, 0U, 1U); // pxor xmm0, xmm1
+                return true;
+            }
+            if (op == TokenKind::Minus) {
+                m_cb.sseIntBin(0xEFU, 1U, 1U); // pxor xmm1, xmm1 (zero)
+                if (ek == TypeKind::F32) {
+                    m_cb.ssePsBin(0x5CU, 1U, 0U); // subps xmm1, xmm0
+                    m_cb.movapsRR(0U, 1U);
+                    return true;
+                }
+                if (ek == TypeKind::F64) {
+                    m_cb.ssePdBin(0x5CU, 1U, 0U); // subpd xmm1, xmm0
+                    m_cb.movapsRR(0U, 1U);
+                    return true;
+                }
+                if (ek == TypeKind::I32 || ek == TypeKind::U32) {
+                    m_cb.sseIntBin(0xFAU, 1U, 0U); // psubd
+                    m_cb.movapsRR(0U, 1U);
+                    return true;
+                }
+                if (ek == TypeKind::I64 || ek == TypeKind::U64) {
+                    m_cb.sseIntBin(0xFBU, 1U, 0U); // psubq
+                    m_cb.movapsRR(0U, 1U);
+                    return true;
+                }
+                if (ek == TypeKind::I16 || ek == TypeKind::U16) {
+                    m_cb.sseIntBin(0xF9U, 1U, 0U); // psubw
+                    m_cb.movapsRR(0U, 1U);
+                    return true;
+                }
+                if (ek == TypeKind::I8 || ek == TypeKind::U8) {
+                    m_cb.sseIntBin(0xF8U, 1U, 0U); // psubb
+                    m_cb.movapsRR(0U, 1U);
+                    return true;
+                }
+            }
+            fail(m_ast.spans[id], "unsupported SSE SIMD unary operator in x86-64 lowering");
             return false;
         }
         if (op == TokenKind::Minus) {
@@ -2487,6 +4778,10 @@ private:
             }
             m_cb.bindLabel(skipLbl);
             return true;
+        }
+
+        if (isSimdVec(lt) && isSimdVec(unwrapDistinct(m_sema.nodeTypes[rhs]))) {
+            return emitSimdBinary(id, op, lt, lhs, rhs);
         }
 
         if (isFloat(lt)) {
@@ -2766,12 +5061,241 @@ private:
         return true;
     }
 
+    bool emitSimdBinary(NodeId id, TokenKind op, TypeId vecTy, NodeId lhs, NodeId rhs)
+    {
+        const auto& sv = m_sema.types.simdVecInfo(vecTy);
+        const TypeKind ek = m_sema.types.kindOf(unwrapDistinct(sv.elem));
+
+        if (!emitExpr(lhs, true)) {
+            return false;
+        }
+        m_cb.pushXmm(0U);
+        if (!emitExpr(rhs, true)) {
+            return false;
+        }
+        m_cb.movapsRR(1U, 0U); // xmm1 = rhs
+        m_cb.popXmm(0U); // xmm0 = lhs
+
+        if (op == TokenKind::Amp) {
+            m_cb.sseIntBin(0xDBU, 0U, 1U); // pand
+            return true;
+        }
+        if (op == TokenKind::Pipe) {
+            m_cb.sseIntBin(0xEBU, 0U, 1U); // por
+            return true;
+        }
+        if (op == TokenKind::Caret) {
+            m_cb.sseIntBin(0xEFU, 0U, 1U); // pxor
+            return true;
+        }
+
+        if (ek == TypeKind::F32) {
+            switch (op) {
+            case TokenKind::Plus:
+                m_cb.ssePsBin(0x58U, 0U, 1U);
+                return true;
+            case TokenKind::Minus:
+                m_cb.ssePsBin(0x5CU, 0U, 1U);
+                return true;
+            case TokenKind::Star:
+                m_cb.ssePsBin(0x59U, 0U, 1U);
+                return true;
+            case TokenKind::Slash:
+                m_cb.ssePsBin(0x5EU, 0U, 1U);
+                return true;
+            case TokenKind::EqEq:
+                m_cb.cmpps(0U, 1U, 0U);
+                return true;
+            case TokenKind::Lt:
+                m_cb.cmpps(0U, 1U, 1U);
+                return true;
+            case TokenKind::LtEq:
+                m_cb.cmpps(0U, 1U, 2U);
+                return true;
+            case TokenKind::BangEq:
+                m_cb.cmpps(0U, 1U, 4U);
+                return true;
+            case TokenKind::Gt:
+                m_cb.cmpps(1U, 0U, 1U);
+                m_cb.movapsRR(0U, 1U);
+                return true;
+            case TokenKind::GtEq:
+                m_cb.cmpps(1U, 0U, 2U);
+                m_cb.movapsRR(0U, 1U);
+                return true;
+            default:
+                break;
+            }
+        } else if (ek == TypeKind::F64) {
+            switch (op) {
+            case TokenKind::Plus:
+                m_cb.ssePdBin(0x58U, 0U, 1U);
+                return true;
+            case TokenKind::Minus:
+                m_cb.ssePdBin(0x5CU, 0U, 1U);
+                return true;
+            case TokenKind::Star:
+                m_cb.ssePdBin(0x59U, 0U, 1U);
+                return true;
+            case TokenKind::Slash:
+                m_cb.ssePdBin(0x5EU, 0U, 1U);
+                return true;
+            case TokenKind::EqEq:
+                m_cb.cmppd(0U, 1U, 0U);
+                return true;
+            case TokenKind::Lt:
+                m_cb.cmppd(0U, 1U, 1U);
+                return true;
+            case TokenKind::LtEq:
+                m_cb.cmppd(0U, 1U, 2U);
+                return true;
+            case TokenKind::BangEq:
+                m_cb.cmppd(0U, 1U, 4U);
+                return true;
+            case TokenKind::Gt:
+                m_cb.cmppd(1U, 0U, 1U);
+                m_cb.movapsRR(0U, 1U);
+                return true;
+            case TokenKind::GtEq:
+                m_cb.cmppd(1U, 0U, 2U);
+                m_cb.movapsRR(0U, 1U);
+                return true;
+            default:
+                break;
+            }
+        } else if (ek == TypeKind::I32 || ek == TypeKind::U32) {
+            switch (op) {
+            case TokenKind::Plus:
+            case TokenKind::PlusPercent:
+                m_cb.sseIntBin(0xFEU, 0U, 1U); // paddd
+                return true;
+            case TokenKind::Minus:
+            case TokenKind::MinusPercent:
+                m_cb.sseIntBin(0xFAU, 0U, 1U); // psubd
+                return true;
+            case TokenKind::Star:
+            case TokenKind::StarPercent:
+                m_cb.sse38Bin(0x40U, 0U, 1U); // pmulld
+                return true;
+            case TokenKind::EqEq:
+                m_cb.sseIntBin(0x76U, 0U, 1U); // pcmpeqd
+                return true;
+            case TokenKind::BangEq:
+                m_cb.sseIntBin(0x76U, 0U, 1U);
+                m_cb.sseIntBin(0x76U, 2U, 2U);
+                m_cb.sseIntBin(0xEFU, 0U, 2U);
+                return true;
+            case TokenKind::Gt:
+            case TokenKind::Lt:
+            case TokenKind::GtEq:
+            case TokenKind::LtEq: {
+                if (ek == TypeKind::U32) {
+                    // Bias by 0x80000000 for unsigned compare using signed pcmpgtd.
+                    m_cb.movRI32(kR10, 0x80000000U);
+                    m_cb.movdXmmGp(2U, kR10);
+                    m_cb.pshufd(2U, 2U, 0U);
+                    m_cb.sseIntBin(0xEFU, 0U, 2U);
+                    m_cb.sseIntBin(0xEFU, 1U, 2U);
+                }
+                if (op == TokenKind::Gt) {
+                    m_cb.sseIntBin(0x66U, 0U, 1U);
+                } else if (op == TokenKind::Lt) {
+                    m_cb.sseIntBin(0x66U, 1U, 0U);
+                    m_cb.movapsRR(0U, 1U);
+                } else if (op == TokenKind::GtEq) {
+                    m_cb.sseIntBin(0x66U, 1U, 0U);
+                    m_cb.sseIntBin(0x76U, 2U, 2U);
+                    m_cb.sseIntBin(0xEFU, 1U, 2U);
+                    m_cb.movapsRR(0U, 1U);
+                } else {
+                    m_cb.sseIntBin(0x66U, 0U, 1U);
+                    m_cb.sseIntBin(0x76U, 2U, 2U);
+                    m_cb.sseIntBin(0xEFU, 0U, 2U);
+                }
+                return true;
+            }
+            default:
+                break;
+            }
+        } else if (ek == TypeKind::I64 || ek == TypeKind::U64) {
+            switch (op) {
+            case TokenKind::Plus:
+            case TokenKind::PlusPercent:
+                m_cb.sseIntBin(0xD4U, 0U, 1U); // paddq
+                return true;
+            case TokenKind::Minus:
+            case TokenKind::MinusPercent:
+                m_cb.sseIntBin(0xFBU, 0U, 1U); // psubq
+                return true;
+            case TokenKind::EqEq:
+                m_cb.sse38Bin(0x29U, 0U, 1U); // pcmpeqq
+                return true;
+            case TokenKind::BangEq:
+                m_cb.sse38Bin(0x29U, 0U, 1U);
+                m_cb.sseIntBin(0x76U, 2U, 2U);
+                m_cb.sseIntBin(0xEFU, 0U, 2U);
+                return true;
+            default:
+                break;
+            }
+        } else if (ek == TypeKind::I16 || ek == TypeKind::U16) {
+            switch (op) {
+            case TokenKind::Plus:
+            case TokenKind::PlusPercent:
+                m_cb.sseIntBin(0xFDU, 0U, 1U); // paddw
+                return true;
+            case TokenKind::Minus:
+            case TokenKind::MinusPercent:
+                m_cb.sseIntBin(0xF9U, 0U, 1U); // psubw
+                return true;
+            case TokenKind::Star:
+            case TokenKind::StarPercent:
+                m_cb.sseIntBin(0xD5U, 0U, 1U); // pmullw
+                return true;
+            case TokenKind::EqEq:
+                m_cb.sseIntBin(0x75U, 0U, 1U); // pcmpeqw
+                return true;
+            case TokenKind::BangEq:
+                m_cb.sseIntBin(0x75U, 0U, 1U);
+                m_cb.sseIntBin(0x76U, 2U, 2U);
+                m_cb.sseIntBin(0xEFU, 0U, 2U);
+                return true;
+            default:
+                break;
+            }
+        } else if (ek == TypeKind::U8 || ek == TypeKind::I8) {
+            switch (op) {
+            case TokenKind::Plus:
+            case TokenKind::PlusPercent:
+                m_cb.sseIntBin(0xFCU, 0U, 1U); // paddb
+                return true;
+            case TokenKind::Minus:
+            case TokenKind::MinusPercent:
+                m_cb.sseIntBin(0xF8U, 0U, 1U); // psubb
+                return true;
+            case TokenKind::EqEq:
+                m_cb.sseIntBin(0x74U, 0U, 1U); // pcmpeqb
+                return true;
+            case TokenKind::BangEq:
+                m_cb.sseIntBin(0x74U, 0U, 1U);
+                m_cb.sseIntBin(0x76U, 2U, 2U);
+                m_cb.sseIntBin(0xEFU, 0U, 2U);
+                return true;
+            default:
+                break;
+            }
+        }
+
+        fail(m_ast.spans[id], "unsupported SSE SIMD binary operator in x86-64 lowering");
+        return false;
+    }
+
     bool emitLoop(NodeId id)
     {
         const uint32_t topLbl = m_cb.newLabel();
         const uint32_t brkLbl = m_cb.newLabel();
         m_cb.bindLabel(topLbl);
-        m_loops.push_back(LoopTarget{m_ast.names[id], brkLbl, topLbl, m_cb.pushedBytes});
+        m_loops.push_back(LoopTarget{m_ast.names[id], brkLbl, topLbl, m_cb.pushedBytes, m_cleanups.size()});
         if (!emitExpr(m_ast.a[id], false)) {
             m_loops.pop_back();
             return false;
@@ -2780,6 +5304,1128 @@ private:
         m_cb.jmpLabel(topLbl);
         m_cb.bindLabel(brkLbl);
         return true;
+    }
+
+    void emitTableGrow(int32_t tblPtrSlot, TypeId tblTy, uint8_t newCapReg)
+    {
+        const auto& ti = m_sema.types.tableInfo(tblTy);
+        m_needRtAlloc = true;
+        const int32_t oldCapSlot = allocSlot(8U, 16U);
+        const int32_t newCapSlot = allocSlot(8U, 16U);
+        m_cb.movMR64(kRbp, newCapSlot, newCapReg);
+        m_cb.movRM64(kR10, kRbp, tblPtrSlot);
+        m_cb.movRM64(kR11, kR10, 8);
+        m_cb.movMR64(kRbp, oldCapSlot, kR11);
+
+        auto reallocField = [&](int32_t fieldOff, uint32_t elemSz, bool zeroTail) {
+            m_cb.movRM64(kR10, kRbp, tblPtrSlot);
+            m_cb.movRM64(kRax, kR10, fieldOff);
+            m_cb.movRM64(kR10, kRbp, oldCapSlot);
+            m_cb.movRI64(kR11, elemSz);
+            m_cb.imulRR(kR10, kR11, true);
+            m_cb.movRM64(kR11, kRbp, newCapSlot);
+            m_cb.movRI64(rtArg3(), elemSz);
+            m_cb.imulRR(kR11, rtArg3(), true);
+            m_cb.movRR(rtArg0(), kRax, true);
+            m_cb.movRR(rtArg1(), kR10, true);
+            m_cb.movRR(rtArg2(), kR11, true);
+            m_cb.movRI32(rtArg3(), 16U);
+            m_cb.callLabel(m_rtReallocLabel);
+            m_cb.movRM64(kR10, kRbp, tblPtrSlot);
+            m_cb.movMR64(kR10, fieldOff, kRax);
+            if (zeroTail) {
+                m_cb.movRM64(kRcx, kRbp, newCapSlot);
+                m_cb.movRM64(kR10, kRbp, oldCapSlot);
+                m_cb.subRR(kRcx, kR10, true);
+                m_cb.movRI64(kR11, elemSz);
+                m_cb.imulRR(kR10, kR11, true);
+                m_cb.imulRR(kRcx, kR11, true);
+                m_cb.addRR(kRax, kR10, true);
+                m_cb.xorRR(kRdx, kRdx, false);
+                const uint32_t zt = m_cb.newLabel();
+                const uint32_t zd = m_cb.newLabel();
+                m_cb.bindLabel(zt);
+                m_cb.testRR(kRcx, kRcx, true);
+                m_cb.jccLabel(kCcE, zd);
+                m_cb.movMR8(kRax, 0, kRdx);
+                m_cb.addRI32(kRax, 1);
+                m_cb.subRI32(kRcx, 1);
+                m_cb.jmpLabel(zt);
+                m_cb.bindLabel(zd);
+            }
+        };
+
+        reallocField(32, 4U, true); // _gen
+        reallocField(40, 1U, true); // _alive
+        for (size_t ci = 0; ci < ti.cols.size(); ++ci) {
+            reallocField(static_cast<int32_t>(72U + ci * 8U), typeSize(ti.cols[ci].type), false);
+        }
+
+        m_cb.movRM64(kR10, kRbp, tblPtrSlot);
+        m_cb.movRM64(kR11, kRbp, newCapSlot);
+        m_cb.movMR64(kR10, 8, kR11);
+    }
+
+    bool emitSimdCall(NodeId id, TargetKind tk, uint32_t target, TypeId ty, uint32_t argStart, uint32_t argCount)
+    {
+        const TypeId vecTy = unwrapDistinct(static_cast<TypeId>(target));
+        const TypeId resVecTy = isSimdVec(vecTy) ? vecTy : ty;
+        const auto& sv = m_sema.types.simdVecInfo(resVecTy);
+        const TypeKind ek = m_sema.types.kindOf(unwrapDistinct(sv.elem));
+        const uint32_t elemSz = typeSize(sv.elem);
+
+        if (tk == TargetKind::SimdSplat) {
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            const int32_t tmpSlot = allocSlot(16U, 16U);
+            m_cb.leaRM(kR10, kRbp, tmpSlot);
+            memzeroConst(kR10, 16U);
+            for (uint32_t lane = 0U; lane < sv.lanes; ++lane) {
+                storeTyped(kRbp, tmpSlot + static_cast<int32_t>(lane * elemSz), sv.elem);
+            }
+            m_cb.movupsLoad(0U, kRbp, tmpSlot);
+            return true;
+        }
+
+        if (tk == TargetKind::SimdNew) {
+            const int32_t tmpSlot = allocSlot(16U, 16U);
+            m_cb.leaRM(kR10, kRbp, tmpSlot);
+            memzeroConst(kR10, 16U);
+            for (uint32_t i = 0; i < argCount; ++i) {
+                if (!emitExpr(m_ast.a[m_ast.listPool[argStart + i]], true)) {
+                    return false;
+                }
+                storeTyped(kRbp, tmpSlot + static_cast<int32_t>(i * elemSz), sv.elem);
+            }
+            m_cb.movupsLoad(0U, kRbp, tmpSlot);
+            return true;
+        }
+
+        if (tk == TargetKind::SimdLoad) {
+            const NodeId srcExpr = m_ast.a[m_ast.listPool[argStart]];
+            const NodeId offExpr = m_ast.a[m_ast.listPool[argStart + 1U]];
+            const TypeId srcTy = unwrapDistinct(m_sema.nodeTypes[srcExpr]);
+            const bool isSlice =
+                (m_sema.types.kindOf(srcTy) == TypeKind::ViewSlice || m_sema.types.kindOf(srcTy) == TypeKind::Str);
+            if (isSlice) {
+                if (!emitExpr(srcExpr, true)) {
+                    return false;
+                }
+                m_cb.pushAligned(kRax);
+            } else {
+                if (!emitPlaceAddr(srcExpr, kR10)) {
+                    return false;
+                }
+                m_cb.pushAligned(kR10);
+            }
+            if (!emitExpr(offExpr, true)) {
+                return false;
+            }
+            m_cb.popAligned(kR10);
+            if (isSlice) {
+                m_cb.movRM64(kR11, kR10, 8);
+                m_cb.movRI64(kRcx, sv.lanes);
+                const uint32_t lenOkLbl = m_cb.newLabel();
+                m_cb.cmpRR(kR11, kRcx, true);
+                m_cb.jccLabel(kCcAe, lenOkLbl);
+                m_cb.ud2();
+                m_cb.bindLabel(lenOkLbl);
+                m_cb.subRR(kR11, kRcx, true);
+                m_cb.cmpRR(kRax, kR11, true);
+                const uint32_t okLbl = m_cb.newLabel();
+                m_cb.jccLabel(kCcBe, okLbl);
+                m_cb.ud2();
+                m_cb.bindLabel(okLbl);
+                m_cb.movRM64(kR10, kR10, 0);
+            } else if (m_sema.types.kindOf(srcTy) == TypeKind::Array) {
+                const auto& ai = m_sema.types.arrayInfo(srcTy);
+                if (sv.lanes > ai.length) {
+                    m_cb.ud2();
+                } else {
+                    const uint32_t okLbl = m_cb.newLabel();
+                    m_cb.movRI64(kR11, ai.length - sv.lanes);
+                    m_cb.cmpRR(kRax, kR11, true);
+                    m_cb.jccLabel(kCcBe, okLbl);
+                    m_cb.ud2();
+                    m_cb.bindLabel(okLbl);
+                }
+            }
+            m_cb.movRI64(kR11, elemSz);
+            m_cb.imulRR(kRax, kR11, true);
+            m_cb.addRR(kR10, kRax, true);
+            loadTyped(kR10, 0, resVecTy);
+            return true;
+        }
+
+        if (tk == TargetKind::SimdStore) {
+            const NodeId dstExpr = m_ast.a[m_ast.listPool[argStart]];
+            const NodeId offExpr = m_ast.a[m_ast.listPool[argStart + 1U]];
+            const NodeId valExpr = m_ast.a[m_ast.listPool[argStart + 2U]];
+            const TypeId dstTy = unwrapDistinct(m_sema.nodeTypes[dstExpr]);
+            const bool isSlice = (m_sema.types.kindOf(dstTy) == TypeKind::ViewSlice);
+            if (isSlice) {
+                if (!emitExpr(dstExpr, true)) {
+                    return false;
+                }
+                m_cb.pushAligned(kRax);
+            } else {
+                if (!emitPlaceAddr(dstExpr, kR10)) {
+                    return false;
+                }
+                m_cb.pushAligned(kR10);
+            }
+            if (!emitExpr(offExpr, true)) {
+                return false;
+            }
+            m_cb.pushAligned(kRax);
+            if (!emitExpr(valExpr, true)) {
+                return false;
+            }
+            m_cb.popAligned(kRax); // off
+            m_cb.popAligned(kR10); // base
+            if (isSlice) {
+                m_cb.movRM64(kR11, kR10, 8);
+                m_cb.movRI64(kRcx, sv.lanes);
+                const uint32_t lenOkLbl = m_cb.newLabel();
+                m_cb.cmpRR(kR11, kRcx, true);
+                m_cb.jccLabel(kCcAe, lenOkLbl);
+                m_cb.ud2();
+                m_cb.bindLabel(lenOkLbl);
+                m_cb.subRR(kR11, kRcx, true);
+                m_cb.cmpRR(kRax, kR11, true);
+                const uint32_t okLbl = m_cb.newLabel();
+                m_cb.jccLabel(kCcBe, okLbl);
+                m_cb.ud2();
+                m_cb.bindLabel(okLbl);
+                m_cb.movRM64(kR10, kR10, 0);
+            } else if (m_sema.types.kindOf(dstTy) == TypeKind::Array) {
+                const auto& ai = m_sema.types.arrayInfo(dstTy);
+                if (sv.lanes > ai.length) {
+                    m_cb.ud2();
+                } else {
+                    const uint32_t okLbl = m_cb.newLabel();
+                    m_cb.movRI64(kR11, ai.length - sv.lanes);
+                    m_cb.cmpRR(kRax, kR11, true);
+                    m_cb.jccLabel(kCcBe, okLbl);
+                    m_cb.ud2();
+                    m_cb.bindLabel(okLbl);
+                }
+            }
+            m_cb.movRI64(kR11, elemSz);
+            m_cb.imulRR(kRax, kR11, true);
+            m_cb.addRR(kR10, kRax, true);
+            storeTyped(kR10, 0, resVecTy);
+            return true;
+        }
+
+        if (tk == TargetKind::SimdFma) {
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            m_cb.pushXmm(0U);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                return false;
+            }
+            m_cb.pushXmm(0U);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 2U]], true)) {
+                return false;
+            }
+            m_cb.movapsRR(2U, 0U); // c
+            m_cb.popXmm(1U); // b
+            m_cb.popXmm(0U); // a
+            if (ek == TypeKind::F32) {
+                m_cb.ssePsBin(0x59U, 0U, 1U); // mulps
+                m_cb.ssePsBin(0x58U, 0U, 2U); // addps
+                return true;
+            }
+            if (ek == TypeKind::F64) {
+                m_cb.ssePdBin(0x59U, 0U, 1U); // mulpd
+                m_cb.ssePdBin(0x58U, 0U, 2U); // addpd
+                return true;
+            }
+            fail(m_ast.spans[id], "unsupported SSE fma element type");
+            return false;
+        }
+
+        if (tk == TargetKind::SimdMin || tk == TargetKind::SimdMax) {
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            m_cb.pushXmm(0U);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                return false;
+            }
+            m_cb.movapsRR(1U, 0U); // b
+            m_cb.popXmm(0U); // a
+            const bool isMin = (tk == TargetKind::SimdMin);
+            if (ek == TypeKind::F32) {
+                m_cb.ssePsBin(isMin ? 0x5DU : 0x5FU, 0U, 1U);
+                return true;
+            }
+            if (ek == TypeKind::F64) {
+                m_cb.ssePdBin(isMin ? 0x5DU : 0x5FU, 0U, 1U);
+                return true;
+            }
+            if (ek == TypeKind::I32) {
+                m_cb.sse38Bin(isMin ? 0x39U : 0x3DU, 0U, 1U);
+                return true;
+            }
+            if (ek == TypeKind::U32) {
+                m_cb.sse38Bin(isMin ? 0x3BU : 0x3FU, 0U, 1U);
+                return true;
+            }
+            if (ek == TypeKind::I16) {
+                m_cb.sseIntBin(isMin ? 0xEAU : 0xEEU, 0U, 1U);
+                return true;
+            }
+            if (ek == TypeKind::U16) {
+                m_cb.sse38Bin(isMin ? 0x3AU : 0x3EU, 0U, 1U);
+                return true;
+            }
+            if (ek == TypeKind::I8) {
+                m_cb.sse38Bin(isMin ? 0x38U : 0x3CU, 0U, 1U);
+                return true;
+            }
+            if (ek == TypeKind::U8) {
+                m_cb.sseIntBin(isMin ? 0xDAU : 0xDEU, 0U, 1U);
+                return true;
+            }
+            // I64/U64 lane-wise fallback.
+            const int32_t aSlot = allocSlot(16U, 16U);
+            const int32_t bSlot = allocSlot(16U, 16U);
+            m_cb.movupsStore(kRbp, aSlot, 0U);
+            m_cb.movupsStore(kRbp, bSlot, 1U);
+            const bool sgn = (ek == TypeKind::I64);
+            for (uint32_t lane = 0U; lane < sv.lanes; ++lane) {
+                const int32_t off = static_cast<int32_t>(lane * 8U);
+                m_cb.movRM64(kRax, kRbp, aSlot + off);
+                m_cb.movRM64(kR10, kRbp, bSlot + off);
+                m_cb.cmpRR(kR10, kRax, true);
+                m_cb.cmovcc(isMin ? (sgn ? kCcL : kCcB) : (sgn ? kCcG : kCcA), kRax, kR10, true);
+                m_cb.movMR64(kRbp, aSlot + off, kRax);
+            }
+            m_cb.movupsLoad(0U, kRbp, aSlot);
+            return true;
+        }
+
+        if (tk == TargetKind::SimdAbs || tk == TargetKind::SimdSqrt || tk == TargetKind::SimdFloor
+            || tk == TargetKind::SimdCeil || tk == TargetKind::SimdRound || tk == TargetKind::SimdTrunc) {
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            if (tk == TargetKind::SimdAbs) {
+                if (ek == TypeKind::F32) {
+                    m_cb.movRI32(kR10, 0x7FFFFFFFU);
+                    m_cb.movdXmmGp(1U, kR10);
+                    m_cb.pshufd(1U, 1U, 0U);
+                    m_cb.ssePsBin(0x54U, 0U, 1U); // andps
+                } else if (ek == TypeKind::F64) {
+                    const int32_t mSlot = allocSlot(16U, 16U);
+                    m_cb.movRI64(kR10, 0x7FFFFFFFFFFFFFFFULL);
+                    m_cb.movMR64(kRbp, mSlot, kR10);
+                    m_cb.movMR64(kRbp, mSlot + 8, kR10);
+                    m_cb.movupsLoad(1U, kRbp, mSlot);
+                    m_cb.ssePsBin(0x54U, 0U, 1U);
+                } else if (ek == TypeKind::I32) {
+                    m_cb.sse38Bin(0x1EU, 0U, 0U); // pabsd
+                } else if (ek == TypeKind::I16) {
+                    m_cb.sse38Bin(0x1DU, 0U, 0U); // pabsw
+                } else if (ek == TypeKind::I8) {
+                    m_cb.sse38Bin(0x1CU, 0U, 0U); // pabsb
+                } else if (ek == TypeKind::I64) {
+                    const int32_t s = allocSlot(16U, 16U);
+                    m_cb.movupsStore(kRbp, s, 0U);
+                    for (uint32_t lane = 0U; lane < sv.lanes; ++lane) {
+                        m_cb.movRM64(kRax, kRbp, s + static_cast<int32_t>(lane * 8U));
+                        m_cb.movRR(kR10, kRax, true);
+                        m_cb.negR(kR10, true);
+                        m_cb.testRR(kRax, kRax, true);
+                        m_cb.cmovcc(kCcS, kRax, kR10, true);
+                        m_cb.movMR64(kRbp, s + static_cast<int32_t>(lane * 8U), kRax);
+                    }
+                    m_cb.movupsLoad(0U, kRbp, s);
+                }
+                return true;
+            }
+            if (tk == TargetKind::SimdSqrt) {
+                if (ek == TypeKind::F32) {
+                    m_cb.ssePsBin(0x51U, 0U, 0U);
+                    return true;
+                }
+                if (ek == TypeKind::F64) {
+                    m_cb.ssePdBin(0x51U, 0U, 0U);
+                    return true;
+                }
+            }
+            if (tk == TargetKind::SimdRound) {
+                // Round half away from zero: trunc(x + copysign(prev_half, x)), matching C99 round() and ARM64 frinta.
+                if (ek == TypeKind::F32) {
+                    m_cb.movRI32(kR10, 0x80000000U);
+                    m_cb.movdXmmGp(1U, kR10);
+                    m_cb.pshufd(1U, 1U, 0U);
+                    m_cb.ssePsBin(0x54U, 1U, 0U); // signbit(x)
+                    m_cb.movRI32(kR10, 0x3EFFFFFFU); // 0.5 - 2^-25
+                    m_cb.movdXmmGp(2U, kR10);
+                    m_cb.pshufd(2U, 2U, 0U);
+                    m_cb.ssePsBin(0x56U, 1U, 2U); // copysign(prev_half, x)
+                    m_cb.ssePsBin(0x58U, 0U, 1U); // x + copysign(prev_half, x)
+                    m_cb.sse3ABinImm(0x08U, 0U, 0U, 0x0BU); // roundps trunc
+                    return true;
+                }
+                if (ek == TypeKind::F64) {
+                    const int32_t sSlot = allocSlot(16U, 16U);
+                    const int32_t hSlot = allocSlot(16U, 16U);
+                    m_cb.movRI64(kR10, 0x8000000000000000ULL);
+                    m_cb.movMR64(kRbp, sSlot, kR10);
+                    m_cb.movMR64(kRbp, sSlot + 8, kR10);
+                    m_cb.movupsLoad(1U, kRbp, sSlot);
+                    m_cb.ssePsBin(0x54U, 1U, 0U); // signbit(x)
+                    m_cb.movRI64(kR10, 0x3FDFFFFFFFFFFFFFULL); // 0.5 - 2^-54
+                    m_cb.movMR64(kRbp, hSlot, kR10);
+                    m_cb.movMR64(kRbp, hSlot + 8, kR10);
+                    m_cb.movupsLoad(2U, kRbp, hSlot);
+                    m_cb.ssePsBin(0x56U, 1U, 2U); // copysign(prev_half, x)
+                    m_cb.ssePdBin(0x58U, 0U, 1U); // x + copysign(prev_half, x)
+                    m_cb.sse3ABinImm(0x09U, 0U, 0U, 0x0BU); // roundpd trunc
+                    return true;
+                }
+                fail(m_ast.spans[id], "unsupported SSE unary math op");
+                return false;
+            }
+            const uint8_t roundMode = (tk == TargetKind::SimdFloor) ? 0x09U
+                : (tk == TargetKind::SimdCeil)                      ? 0x0AU
+                                                                    : 0x0BU;
+            if (ek == TypeKind::F32) {
+                m_cb.sse3ABinImm(0x08U, 0U, 0U, roundMode); // roundps
+                return true;
+            }
+            if (ek == TypeKind::F64) {
+                m_cb.sse3ABinImm(0x09U, 0U, 0U, roundMode); // roundpd
+                return true;
+            }
+            fail(m_ast.spans[id], "unsupported SSE unary math op");
+            return false;
+        }
+
+        if (tk == TargetKind::SimdSelect) {
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            m_cb.pushXmm(0U);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                return false;
+            }
+            m_cb.pushXmm(0U);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 2U]], true)) {
+                return false;
+            }
+            m_cb.movapsRR(2U, 0U); // b
+            m_cb.popXmm(1U); // a
+            m_cb.popXmm(0U); // mask
+            // (mask & a) | (~mask & b)
+            m_cb.sseIntBin(0xDBU, 1U, 0U); // a & mask
+            m_cb.sseIntBin(0x76U, 3U, 3U); // all 1s
+            m_cb.sseIntBin(0xEFU, 0U, 3U); // ~mask
+            m_cb.sseIntBin(0xDBU, 2U, 0U); // b & ~mask
+            m_cb.sseIntBin(0xEBU, 1U, 2U); // combine
+            m_cb.movapsRR(0U, 1U);
+            return true;
+        }
+
+        if (tk == TargetKind::SimdDot || tk == TargetKind::SimdSum || tk == TargetKind::SimdReduceMin
+            || tk == TargetKind::SimdReduceMax) {
+            if (tk == TargetKind::SimdDot) {
+                if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                    return false;
+                }
+                m_cb.pushXmm(0U);
+                if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                    return false;
+                }
+                m_cb.movapsRR(1U, 0U);
+                m_cb.popXmm(0U);
+                if (ek == TypeKind::F32) {
+                    m_cb.ssePsBin(0x59U, 0U, 1U);
+                } else if (ek == TypeKind::F64) {
+                    m_cb.ssePdBin(0x59U, 0U, 1U);
+                } else if (ek == TypeKind::I32 || ek == TypeKind::U32) {
+                    m_cb.sse38Bin(0x40U, 0U, 1U);
+                } else if (ek == TypeKind::I16 || ek == TypeKind::U16) {
+                    m_cb.sseIntBin(0xD5U, 0U, 1U);
+                } else {
+                    fail(m_ast.spans[id], "unsupported SSE dot element type");
+                    return false;
+                }
+            } else {
+                if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                    return false;
+                }
+            }
+            const int32_t tmpSlot = allocSlot(16U, 16U);
+            m_cb.movupsStore(kRbp, tmpSlot, 0U);
+            const bool isFp = isFloat(sv.elem);
+            const bool isFp64 = (ek == TypeKind::F64);
+            const bool sgn = isSigned(sv.elem);
+            const bool is64 = isInt64(sv.elem);
+            loadTyped(kRbp, tmpSlot, sv.elem);
+            for (uint32_t lane = 1U; lane < sv.lanes; ++lane) {
+                const int32_t off = tmpSlot + static_cast<int32_t>(lane * elemSz);
+                if (isFp) {
+                    if (isFp64) {
+                        m_cb.movRM64(kR10, kRbp, off);
+                        m_cb.movqXmmGp(1U, kR10);
+                    } else {
+                        m_cb.movRM32(kR10, kRbp, off);
+                        m_cb.movdXmmGp(1U, kR10);
+                    }
+                    if (tk == TargetKind::SimdDot || tk == TargetKind::SimdSum) {
+                        m_cb.sseBin(0x58U, 0U, 1U, isFp64);
+                    } else if (tk == TargetKind::SimdReduceMin) {
+                        m_cb.sseBin(0x5DU, 0U, 1U, isFp64);
+                    } else {
+                        m_cb.sseBin(0x5FU, 0U, 1U, isFp64);
+                    }
+                } else {
+                    if (elemSz == 1U) {
+                        if (sgn) {
+                            m_cb.movsxRM8(kR10, kRbp, off);
+                        } else {
+                            m_cb.movzxRM8(kR10, kRbp, off);
+                        }
+                    } else if (elemSz == 2U) {
+                        if (sgn) {
+                            m_cb.movsxRM16(kR10, kRbp, off);
+                        } else {
+                            m_cb.movzxRM16(kR10, kRbp, off);
+                        }
+                    } else if (elemSz == 4U) {
+                        if (sgn) {
+                            m_cb.movsxdRM(kR10, kRbp, off);
+                        } else {
+                            m_cb.movRM32(kR10, kRbp, off);
+                        }
+                    } else {
+                        m_cb.movRM64(kR10, kRbp, off);
+                    }
+                    if (tk == TargetKind::SimdDot || tk == TargetKind::SimdSum) {
+                        m_cb.addRR(kRax, kR10, is64);
+                    } else if (tk == TargetKind::SimdReduceMin) {
+                        m_cb.cmpRR(kR10, kRax, is64);
+                        m_cb.cmovcc(sgn ? kCcL : kCcB, kRax, kR10, is64);
+                    } else {
+                        m_cb.cmpRR(kR10, kRax, is64);
+                        m_cb.cmovcc(sgn ? kCcG : kCcA, kRax, kR10, is64);
+                    }
+                }
+            }
+            if (!isFp) {
+                emitNarrowScalar(sv.elem);
+            }
+            return true;
+        }
+
+        if (tk == TargetKind::SimdBitmask || tk == TargetKind::SimdAny || tk == TargetKind::SimdAll) {
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            const int32_t tmpSlot = allocSlot(16U, 16U);
+            m_cb.movupsStore(kRbp, tmpSlot, 0U);
+            m_cb.xorRR(kRax, kRax, false);
+            for (uint32_t lane = 0U; lane < sv.lanes; ++lane) {
+                const int32_t off = tmpSlot + static_cast<int32_t>(lane * elemSz);
+                if (elemSz == 1U) {
+                    m_cb.movzxRM8(kR10, kRbp, off);
+                } else if (elemSz == 2U) {
+                    m_cb.movzxRM16(kR10, kRbp, off);
+                } else if (elemSz == 4U) {
+                    m_cb.movRM32(kR10, kRbp, off);
+                } else {
+                    m_cb.movRM64(kR10, kRbp, off);
+                }
+                if (tk == TargetKind::SimdBitmask) {
+                    m_cb.shrRI8(kR10, static_cast<uint8_t>(elemSz * 8U - 1U), true);
+                } else {
+                    m_cb.testRR(kR10, kR10, true);
+                    m_cb.setcc(kCcNe, kR10);
+                    m_cb.movzxR64R8(kR10, kR10);
+                }
+                if (lane > 0U) {
+                    m_cb.shlRI8(kR10, static_cast<uint8_t>(lane), true);
+                }
+                m_cb.orRR(kRax, kR10, true);
+            }
+            if (tk == TargetKind::SimdAny) {
+                m_cb.testRR(kRax, kRax, true);
+                m_cb.setcc(kCcNe, kRax);
+                m_cb.movzxR64R8(kRax, kRax);
+            } else if (tk == TargetKind::SimdAll) {
+                const uint64_t allMask = (sv.lanes >= 64U) ? ~0ULL : ((1ULL << sv.lanes) - 1ULL);
+                m_cb.movRI64(kR10, allMask);
+                m_cb.cmpRR(kRax, kR10, true);
+                m_cb.setcc(kCcE, kRax);
+                m_cb.movzxR64R8(kRax, kRax);
+            }
+            return true;
+        }
+
+        if (tk == TargetKind::SimdExtract) {
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            const int32_t tmpSlot = allocSlot(16U, 16U);
+            m_cb.movupsStore(kRbp, tmpSlot, 0U);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                return false;
+            }
+            m_cb.movRI64(kR10, sv.lanes);
+            m_cb.cmpRR(kRax, kR10, true);
+            const uint32_t okLbl = m_cb.newLabel();
+            m_cb.jccLabel(kCcB, okLbl);
+            m_cb.ud2();
+            m_cb.bindLabel(okLbl);
+            m_cb.movRI64(kR10, elemSz);
+            m_cb.imulRR(kRax, kR10, true);
+            m_cb.leaRM(kR10, kRbp, tmpSlot);
+            m_cb.addRR(kR10, kRax, true);
+            loadTyped(kR10, 0, sv.elem);
+            return true;
+        }
+
+        if (tk == TargetKind::SimdInsert) {
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            const int32_t tmpSlot = allocSlot(16U, 16U);
+            m_cb.movupsStore(kRbp, tmpSlot, 0U);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                return false;
+            }
+            m_cb.movRI64(kR10, sv.lanes);
+            m_cb.cmpRR(kRax, kR10, true);
+            const uint32_t okLbl = m_cb.newLabel();
+            m_cb.jccLabel(kCcB, okLbl);
+            m_cb.ud2();
+            m_cb.bindLabel(okLbl);
+            m_cb.pushAligned(kRax);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 2U]], true)) {
+                return false;
+            }
+            m_cb.popAligned(kR10);
+            m_cb.movRI64(kR11, elemSz);
+            m_cb.imulRR(kR10, kR11, true);
+            m_cb.leaRM(kR11, kRbp, tmpSlot);
+            m_cb.addRR(kR11, kR10, true);
+            storeTyped(kR11, 0, sv.elem);
+            m_cb.movupsLoad(0U, kRbp, tmpSlot);
+            return true;
+        }
+
+        fail(m_ast.spans[id], "unsupported SSE SIMD call in x86-64 lowering");
+        return false;
+    }
+
+    bool emitTableCall(NodeId id, TargetKind tk, uint32_t target, TypeId ty, uint32_t argStart)
+    {
+        if (tk == TargetKind::TableNew) {
+            m_needRtAlloc = true;
+            const TypeId tblTy = unwrapDistinct(ty);
+            const auto& ti = m_sema.types.tableInfo(tblTy);
+            const int32_t tblSlot = allocSlot(typeSize(tblTy), 16U);
+            m_cb.leaRM(kR10, kRbp, tblSlot);
+            memzeroConst(kR10, typeSize(tblTy));
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            const int32_t capSlot = allocSlot(8U, 16U);
+            m_cb.movMR64(kRbp, capSlot, kRax);
+            const uint32_t zeroCapLbl = m_cb.newLabel();
+            m_cb.testRR(kRax, kRax, true);
+            m_cb.jccLabel(kCcE, zeroCapLbl);
+
+            m_cb.movMR64(kRbp, tblSlot + 8, kRax); // cap
+            m_cb.movMR64(kRbp, tblSlot + 64, kRax); // _free_cap
+
+            auto allocCol = [&](int32_t fieldOff, uint32_t elemSz, bool zeroAll) {
+                m_cb.movRM64(rtArg0(), kRbp, capSlot);
+                m_cb.movRI64(kR11, elemSz);
+                m_cb.imulRR(rtArg0(), kR11, true);
+                m_cb.movRI32(rtArg1(), 16U);
+                m_cb.callLabel(m_rtAllocLabel);
+                m_cb.movMR64(kRbp, tblSlot + fieldOff, kRax);
+                if (zeroAll) {
+                    m_cb.movRM64(kRcx, kRbp, capSlot);
+                    m_cb.movRI64(kR11, elemSz);
+                    m_cb.imulRR(kRcx, kR11, true);
+                    m_cb.xorRR(kRdx, kRdx, false);
+                    const uint32_t zt = m_cb.newLabel();
+                    const uint32_t zd = m_cb.newLabel();
+                    m_cb.bindLabel(zt);
+                    m_cb.testRR(kRcx, kRcx, true);
+                    m_cb.jccLabel(kCcE, zd);
+                    m_cb.movMR8(kRax, 0, kRdx);
+                    m_cb.addRI32(kRax, 1);
+                    m_cb.subRI32(kRcx, 1);
+                    m_cb.jmpLabel(zt);
+                    m_cb.bindLabel(zd);
+                }
+            };
+            allocCol(32, 4U, true);
+            allocCol(40, 1U, true);
+            allocCol(48, 4U, false);
+            for (size_t ci = 0; ci < ti.cols.size(); ++ci) {
+                allocCol(static_cast<int32_t>(72U + ci * 8U), typeSize(ti.cols[ci].type), false);
+            }
+            m_cb.bindLabel(zeroCapLbl);
+            m_cb.leaRM(kRax, kRbp, tblSlot);
+            return true;
+        }
+
+        if (tk == TargetKind::TableLen || tk == TargetKind::TableCapacity || tk == TargetKind::TableIsEmpty) {
+            if (!emitPlaceAddr(m_ast.a[m_ast.listPool[argStart]], kR10)) {
+                return false;
+            }
+            if (tk == TargetKind::TableCapacity) {
+                m_cb.movRM64(kRax, kR10, 8);
+            } else if (tk == TargetKind::TableLen) {
+                m_cb.movRM64(kRax, kR10, 24);
+            } else {
+                m_cb.movRM64(kRax, kR10, 24);
+                m_cb.testRR(kRax, kRax, true);
+                m_cb.setcc(kCcE, kRax);
+                m_cb.movzxR64R8(kRax, kRax);
+            }
+            return true;
+        }
+
+        if (tk == TargetKind::TableClear) {
+            if (!emitPlaceAddr(m_ast.a[m_ast.listPool[argStart]], kR10)) {
+                return false;
+            }
+            m_cb.xorRR(kR11, kR11, false);
+            m_cb.movMR64(kR10, 0, kR11);
+            m_cb.movMR64(kR10, 24, kR11);
+            m_cb.movMR64(kR10, 56, kR11);
+            m_cb.movRM64(kR11, kR10, 16);
+            m_cb.addRI32(kR11, 1);
+            m_cb.movMR64(kR10, 16, kR11);
+            return true;
+        }
+
+        if (tk == TargetKind::TableReserve) {
+            const TypeId tblTy = unwrapDistinct(static_cast<TypeId>(target));
+            const int32_t tblPtrSlot = allocSlot(8U, 16U);
+            if (!emitPlaceAddr(m_ast.a[m_ast.listPool[argStart]], kR10)) {
+                return false;
+            }
+            m_cb.movMR64(kRbp, tblPtrSlot, kR10);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                return false;
+            }
+            m_cb.movRM64(kR10, kRbp, tblPtrSlot);
+            m_cb.movRM64(kR11, kR10, 0);
+            m_cb.addRR(kR11, kRax, true); // need = len + extra
+            m_cb.movRM64(kRcx, kR10, 8); // cap
+            const uint32_t doneLbl = m_cb.newLabel();
+            m_cb.cmpRR(kR11, kRcx, true);
+            m_cb.jccLabel(kCcBe, doneLbl);
+            m_cb.addRR(kRcx, kRcx, true);
+            m_cb.cmpRR(kRcx, kR11, true);
+            m_cb.cmovcc(kCcB, kRcx, kR11, true);
+            m_cb.movRI64(kRdx, 4U);
+            m_cb.cmpRR(kRcx, kRdx, true);
+            m_cb.cmovcc(kCcB, kRcx, kRdx, true);
+            emitTableGrow(tblPtrSlot, tblTy, kRcx);
+            m_cb.bindLabel(doneLbl);
+            return true;
+        }
+
+        if (tk == TargetKind::TableInsert || tk == TargetKind::TablePush) {
+            const NodeId tblNode = m_ast.a[m_ast.listPool[argStart]];
+            const NodeId rowNode = m_ast.a[m_ast.listPool[argStart + 1U]];
+            const TypeId tblTy = unwrapDistinct(static_cast<TypeId>(target));
+            const TypeId rowTy = unwrapDistinct(m_sema.nodeTypes[rowNode]);
+            const auto& ti = m_sema.types.tableInfo(tblTy);
+
+            const int32_t tblPtrSlot = allocSlot(8U, 16U);
+            if (!emitPlaceAddr(tblNode, kR10)) {
+                return false;
+            }
+            m_cb.movMR64(kRbp, tblPtrSlot, kR10);
+
+            const int32_t rowSlot = allocSlot(typeSize(rowTy), std::max<uint32_t>(typeAlign(rowTy), 16U));
+            if (!emitExprIntoSlot(rowNode, rowSlot, rowTy)) {
+                return false;
+            }
+
+            const int32_t slotIdxSlot = allocSlot(8U, 16U);
+            const uint32_t haveSlotLbl = m_cb.newLabel();
+            const uint32_t appendLbl = m_cb.newLabel();
+            if (tk == TargetKind::TableInsert) {
+                m_cb.movRM64(kR10, kRbp, tblPtrSlot);
+                m_cb.movRM64(kR11, kR10, 56); // _free_len
+                m_cb.testRR(kR11, kR11, true);
+                m_cb.jccLabel(kCcE, appendLbl);
+                m_cb.subRI32(kR11, 1);
+                m_cb.movMR64(kR10, 56, kR11);
+                m_cb.movRM64(kRcx, kR10, 48); // _free
+                m_cb.movRI64(kRdx, 4U);
+                m_cb.imulRR(kR11, kRdx, true);
+                m_cb.addRR(kRcx, kR11, true);
+                m_cb.movRM32(kR11, kRcx, 0);
+                m_cb.movMR64(kRbp, slotIdxSlot, kR11);
+                m_cb.jmpLabel(haveSlotLbl);
+            }
+
+            m_cb.bindLabel(appendLbl);
+            m_cb.movRM64(kR10, kRbp, tblPtrSlot);
+            m_cb.movRM64(kR11, kR10, 0); // len
+            m_cb.movRM64(kRcx, kR10, 8); // cap
+            const uint32_t capOkLbl = m_cb.newLabel();
+            m_cb.cmpRR(kR11, kRcx, true);
+            m_cb.jccLabel(kCcB, capOkLbl);
+            m_cb.addRR(kRcx, kRcx, true);
+            m_cb.movRI64(kRdx, 4U);
+            m_cb.cmpRR(kRcx, kRdx, true);
+            m_cb.cmovcc(kCcB, kRcx, kRdx, true);
+            emitTableGrow(tblPtrSlot, tblTy, kRcx);
+            m_cb.bindLabel(capOkLbl);
+
+            m_cb.movRM64(kR10, kRbp, tblPtrSlot);
+            m_cb.movRM64(kR11, kR10, 0);
+            m_cb.movMR64(kRbp, slotIdxSlot, kR11);
+            m_cb.addRI32(kR11, 1);
+            m_cb.movMR64(kR10, 0, kR11);
+
+            m_cb.bindLabel(haveSlotLbl);
+            m_cb.movRM64(kR10, kRbp, tblPtrSlot);
+            m_cb.movRM64(kRcx, kRbp, slotIdxSlot);
+
+            m_cb.movRM64(kR11, kR10, 32); // _gen
+            m_cb.movRR(kRdx, kRcx, true);
+            m_cb.shlRI8(kRdx, 2U, true);
+            m_cb.addRR(kR11, kRdx, true);
+            m_cb.movRM32(kRax, kR11, 0);
+            m_cb.addRI32(kRax, 1);
+            m_cb.movRR(kRax, kRax, false);
+            const uint32_t genNzLbl = m_cb.newLabel();
+            m_cb.testRR(kRax, kRax, false);
+            m_cb.jccLabel(kCcNe, genNzLbl);
+            m_cb.movRI32(kRax, 1U);
+            m_cb.bindLabel(genNzLbl);
+            m_cb.movMR32(kR11, 0, kRax);
+            const int32_t genSlot = allocSlot(8U, 16U);
+            m_cb.movMR64(kRbp, genSlot, kRax);
+
+            m_cb.movRM64(kR11, kR10, 40); // _alive
+            m_cb.addRR(kR11, kRcx, true);
+            m_cb.movRI32(kRdx, 1U);
+            m_cb.movMR8(kR11, 0, kRdx);
+
+            m_cb.movRM64(kR11, kR10, 24);
+            m_cb.addRI32(kR11, 1);
+            m_cb.movMR64(kR10, 24, kR11);
+            m_cb.movRM64(kR11, kR10, 16);
+            m_cb.addRI32(kR11, 1);
+            m_cb.movMR64(kR10, 16, kR11);
+
+            for (size_t ci = 0; ci < ti.cols.size(); ++ci) {
+                const uint32_t colSz = typeSize(ti.cols[ci].type);
+                m_cb.movRM64(kR10, kRbp, tblPtrSlot);
+                m_cb.movRM64(kR10, kR10, static_cast<int32_t>(72U + ci * 8U));
+                m_cb.movRM64(kRcx, kRbp, slotIdxSlot);
+                m_cb.movRI64(kRdx, colSz);
+                m_cb.imulRR(kRcx, kRdx, true);
+                m_cb.addRR(kR10, kRcx, true);
+                m_cb.leaRM(kRcx, kRbp, rowSlot + static_cast<int32_t>(tableRowColOffset(rowTy, ci)));
+                memcpyConst(kR10, kRcx, colSz);
+            }
+
+            if (tk == TargetKind::TablePush) {
+                m_cb.movRM64(kRax, kRbp, slotIdxSlot);
+            } else {
+                m_cb.movRM32(kRax, kRbp, slotIdxSlot);
+                m_cb.movRM32(kR10, kRbp, genSlot);
+                m_cb.shlRI8(kR10, 32U, true);
+                m_cb.orRR(kRax, kR10, true);
+            }
+            return true;
+        }
+
+        if (tk == TargetKind::TableIsAlive || tk == TargetKind::TableGet || tk == TargetKind::TableRemove) {
+            const TypeId tblTy = unwrapDistinct(static_cast<TypeId>(target));
+            const auto& ti = m_sema.types.tableInfo(tblTy);
+            const int32_t tblPtrSlot = allocSlot(8U, 16U);
+            if (!emitPlaceAddr(m_ast.a[m_ast.listPool[argStart]], kR10)) {
+                return false;
+            }
+            m_cb.movMR64(kRbp, tblPtrSlot, kR10);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                return false;
+            }
+            const int32_t idSlot = allocSlot(8U, 16U);
+            m_cb.movMR64(kRbp, idSlot, kRax);
+
+            const int32_t optSlot =
+                (tk == TargetKind::TableGet) ? allocSlot(typeSize(ty), std::max<uint32_t>(typeAlign(ty), 16U)) : 0;
+            if (tk == TargetKind::TableGet) {
+                m_cb.leaRM(kR10, kRbp, optSlot);
+                memzeroConst(kR10, typeSize(ty));
+            }
+
+            const uint32_t deadLbl = m_cb.newLabel();
+            const uint32_t doneLbl = m_cb.newLabel();
+
+            m_cb.movRM32(kRcx, kRbp, idSlot); // slot
+            m_cb.movRM32(kRdx, kRbp, idSlot + 4); // gen
+            m_cb.testRR(kRdx, kRdx, false);
+            m_cb.jccLabel(kCcE, deadLbl);
+            m_cb.movRM64(kR10, kRbp, tblPtrSlot);
+            m_cb.movRM64(kR11, kR10, 0); // len
+            m_cb.cmpRR(kRcx, kR11, true);
+            m_cb.jccLabel(kCcAe, deadLbl);
+            m_cb.movRM64(kR11, kR10, 40); // _alive
+            m_cb.testRR(kR11, kR11, true);
+            m_cb.jccLabel(kCcE, deadLbl);
+            m_cb.addRR(kR11, kRcx, true);
+            m_cb.movzxRM8(kR11, kR11, 0);
+            m_cb.testRR(kR11, kR11, false);
+            m_cb.jccLabel(kCcE, deadLbl);
+            m_cb.movRM64(kR11, kR10, 32); // _gen
+            m_cb.movRR(kRax, kRcx, true);
+            m_cb.shlRI8(kRax, 2U, true);
+            m_cb.addRR(kR11, kRax, true);
+            m_cb.movRM32(kR11, kR11, 0);
+            m_cb.cmpRR(kR11, kRdx, false);
+            m_cb.jccLabel(kCcNe, deadLbl);
+
+            if (tk == TargetKind::TableIsAlive) {
+                m_cb.movRI32(kRax, 1U);
+                m_cb.jmpLabel(doneLbl);
+                m_cb.bindLabel(deadLbl);
+                m_cb.xorRR(kRax, kRax, false);
+                m_cb.bindLabel(doneLbl);
+                return true;
+            }
+            if (tk == TargetKind::TableGet) {
+                const TypeId rowTy = unwrapDistinct(m_sema.types.optionInfo(ty).inner);
+                const uint32_t pOff = optionPayloadOffset(ty);
+                m_cb.movRI32(kR11, 1U);
+                m_cb.movMR8(kRbp, optSlot, kR11);
+                for (size_t ci = 0; ci < ti.cols.size(); ++ci) {
+                    const uint32_t colSz = typeSize(ti.cols[ci].type);
+                    m_cb.movRM64(kR10, kRbp, tblPtrSlot);
+                    m_cb.movRM64(kR10, kR10, static_cast<int32_t>(72U + ci * 8U));
+                    m_cb.movRM32(kRcx, kRbp, idSlot);
+                    m_cb.movRI64(kRdx, colSz);
+                    m_cb.imulRR(kRcx, kRdx, true);
+                    m_cb.addRR(kR10, kRcx, true);
+                    m_cb.leaRM(kRcx, kRbp, optSlot + static_cast<int32_t>(pOff + tableRowColOffset(rowTy, ci)));
+                    memcpyConst(kRcx, kR10, colSz);
+                }
+                m_cb.bindLabel(deadLbl);
+                m_cb.leaRM(kRax, kRbp, optSlot);
+                return true;
+            }
+
+            // TableRemove
+            m_cb.movRM64(kR11, kR10, 40);
+            m_cb.addRR(kR11, kRcx, true);
+            m_cb.xorRR(kRdx, kRdx, false);
+            m_cb.movMR8(kR11, 0, kRdx);
+            m_cb.movRM64(kR11, kR10, 24);
+            m_cb.subRI32(kR11, 1);
+            m_cb.movMR64(kR10, 24, kR11);
+            m_cb.movRM64(kR11, kR10, 16);
+            m_cb.addRI32(kR11, 1);
+            m_cb.movMR64(kR10, 16, kR11);
+            m_cb.movRM64(kR11, kR10, 32);
+            m_cb.movRR(kRdx, kRcx, true);
+            m_cb.shlRI8(kRdx, 2U, true);
+            m_cb.addRR(kR11, kRdx, true);
+            m_cb.movRM32(kRax, kR11, 0);
+            m_cb.addRI32(kRax, 1);
+            m_cb.movRR(kRax, kRax, false);
+            const uint32_t gnz = m_cb.newLabel();
+            m_cb.testRR(kRax, kRax, false);
+            m_cb.jccLabel(kCcNe, gnz);
+            m_cb.movRI32(kRax, 1U);
+            m_cb.bindLabel(gnz);
+            m_cb.movMR32(kR11, 0, kRax);
+
+            m_cb.movRM64(kRcx, kR10, 56); // _free_len
+            m_cb.movRM64(kRdx, kR10, 64); // _free_cap
+            const uint32_t freeOk = m_cb.newLabel();
+            m_cb.cmpRR(kRcx, kRdx, true);
+            m_cb.jccLabel(kCcB, freeOk);
+            m_needRtAlloc = true;
+            m_cb.movRR(kR11, kRdx, true); // oldCap
+            m_cb.movRR(kRax, kRdx, true);
+            m_cb.addRR(kRax, kRax, true);
+            m_cb.movRI64(kRcx, 4U);
+            m_cb.cmpRR(kRax, kRcx, true);
+            m_cb.cmovcc(kCcB, kRax, kRcx, true); // newCap = max(oldCap * 2, 4)
+            m_cb.pushAligned(kRax);
+            m_cb.shlRI8(kR11, 2U, true); // old_bytes
+            m_cb.shlRI8(kRax, 2U, true); // new_bytes
+            m_cb.movRM64(kR10, kR10, 48); // old_ptr
+            m_cb.movRR(rtArg0(), kR10, true);
+            m_cb.movRR(rtArg1(), kR11, true);
+            m_cb.movRR(rtArg2(), kRax, true);
+            m_cb.movRI32(rtArg3(), 16U);
+            m_cb.callLabel(m_rtReallocLabel);
+            m_cb.popAligned(kRdx);
+            m_cb.movRM64(kR10, kRbp, tblPtrSlot);
+            m_cb.movMR64(kR10, 48, kRax);
+            m_cb.movMR64(kR10, 64, kRdx);
+            m_cb.bindLabel(freeOk);
+
+            m_cb.movRM64(kR10, kRbp, tblPtrSlot);
+            m_cb.movRM32(kRax, kRbp, idSlot);
+            m_cb.movRM64(kRcx, kR10, 56);
+            m_cb.movRM64(kR11, kR10, 48);
+            m_cb.movRR(kRdx, kRcx, true);
+            m_cb.shlRI8(kRdx, 2U, true);
+            m_cb.addRR(kR11, kRdx, true);
+            m_cb.movMR32(kR11, 0, kRax);
+            m_cb.addRI32(kRcx, 1);
+            m_cb.movMR64(kR10, 56, kRcx);
+            m_cb.movRI32(kRax, 1U);
+            m_cb.jmpLabel(doneLbl);
+            m_cb.bindLabel(deadLbl);
+            m_cb.xorRR(kRax, kRax, false);
+            m_cb.bindLabel(doneLbl);
+            return true;
+        }
+
+        if (tk == TargetKind::TableEach || tk == TargetKind::TableParEach) {
+            const auto& te = m_sema.tableEaches[target];
+            const auto& ti = m_sema.types.tableInfo(te.tableType);
+            const int32_t tblPtrSlot = allocSlot(8U, 16U);
+            if (!emitPlaceAddr(te.tableExpr, kR10)) {
+                return false;
+            }
+            m_cb.movMR64(kRbp, tblPtrSlot, kR10);
+
+            const int32_t fnSlot = allocSlot(16U, 16U);
+            if (!emitExprIntoSlot(te.lambdaExpr, fnSlot, te.fnType)) {
+                return false;
+            }
+
+            const int32_t idxSlot = allocSlot(8U, 16U);
+            m_cb.xorRR(kRax, kRax, false);
+            m_cb.movMR64(kRbp, idxSlot, kRax);
+
+            const uint32_t loopTop = m_cb.newLabel();
+            const uint32_t loopNext = m_cb.newLabel();
+            const uint32_t loopEnd = m_cb.newLabel();
+
+            m_cb.bindLabel(loopTop);
+            m_cb.movRM64(kRcx, kRbp, idxSlot);
+            m_cb.movRM64(kR10, kRbp, tblPtrSlot);
+            m_cb.movRM64(kR11, kR10, 0); // len
+            m_cb.cmpRR(kRcx, kR11, true);
+            m_cb.jccLabel(kCcAe, loopEnd);
+
+            m_cb.movRM64(kR11, kR10, 40); // _alive
+            m_cb.testRR(kR11, kR11, true);
+            m_cb.jccLabel(kCcE, loopNext);
+            m_cb.addRR(kR11, kRcx, true);
+            m_cb.movzxRM8(kR11, kR11, 0);
+            m_cb.testRR(kR11, kR11, false);
+            m_cb.jccLabel(kCcE, loopNext);
+
+            constexpr std::array<uint8_t, 6> kSysVGpRegs = {kRdi, kRsi, kRdx, kRcx, kR8, kR9};
+            constexpr std::array<uint8_t, 4> kWin64GpRegs = {kRcx, kRdx, kR8, kR9};
+            const size_t totalArgs = 1U + te.cols.size();
+            const int32_t argSlotsBase = allocSlot(static_cast<uint32_t>(totalArgs * 16U), 16U);
+            m_cb.movRM64(kRax, kRbp, idxSlot);
+            m_cb.movMR64(kRbp, argSlotsBase, kRax);
+            for (size_t ci = 0; ci < te.cols.size(); ++ci) {
+                const auto& col = te.cols[ci];
+                const auto& cinfo = ti.cols[col.colIndex];
+                const TypeId cty = unwrapDistinct(cinfo.type);
+                const uint32_t csz = typeSize(cty);
+                m_cb.movRM64(kR10, kRbp, tblPtrSlot);
+                m_cb.movRM64(kR10, kR10, static_cast<int32_t>(72U + col.colIndex * 8U));
+                m_cb.movRM64(kRcx, kRbp, idxSlot);
+                m_cb.movRI64(kRdx, csz);
+                m_cb.imulRR(kRcx, kRdx, true);
+                m_cb.addRR(kR10, kRcx, true);
+                const int32_t aSlot = argSlotsBase + static_cast<int32_t>((ci + 1U) * 16U);
+                if (col.isInout || isAggregate(cty)) {
+                    m_cb.movMR64(kRbp, aSlot, kR10);
+                } else {
+                    loadTyped(kR10, 0, cty);
+                    if (isFloat(cty) || isSimdVec(cty)) {
+                        m_cb.movupsStore(kRbp, aSlot, 0U);
+                    } else {
+                        m_cb.movMR64(kRbp, aSlot, kRax);
+                    }
+                }
+            }
+            // Load into ABI registers.
+            uint32_t winExtraStack = 0U;
+            if (m_abi == X64Abi::Win64) {
+                const size_t stackCount = (totalArgs > 4U) ? (totalArgs - 4U) : 0U;
+                winExtraStack = alignUpU32(static_cast<uint32_t>(32U + stackCount * 8U), 16U);
+                m_cb.subRI32(kRsp, static_cast<int32_t>(winExtraStack));
+                for (size_t ai = 4U; ai < totalArgs; ++ai) {
+                    const int32_t aSlot = argSlotsBase + static_cast<int32_t>(ai * 16U);
+                    const bool isWideSimd = !te.cols[ai - 1U].isInout
+                        && (isSimd128(ti.cols[te.cols[ai - 1U].colIndex].type)
+                            || isSimd96(ti.cols[te.cols[ai - 1U].colIndex].type));
+                    if (isWideSimd) {
+                        m_cb.leaRM(kRax, kRbp, aSlot);
+                    } else {
+                        m_cb.movRM64(kRax, kRbp, aSlot);
+                    }
+                    m_cb.movMR64(kRsp, static_cast<int32_t>(32U + (ai - 4U) * 8U), kRax);
+                }
+                for (size_t ai = 0U; ai < std::min<size_t>(totalArgs, 4U); ++ai) {
+                    const int32_t aSlot = argSlotsBase + static_cast<int32_t>(ai * 16U);
+                    const bool isFp = (ai > 0U) && !te.cols[ai - 1U].isInout
+                        && (isFloat(ti.cols[te.cols[ai - 1U].colIndex].type)
+                            || isSimdVec(ti.cols[te.cols[ai - 1U].colIndex].type));
+                    if (isFp) {
+                        m_cb.movupsLoad(static_cast<uint8_t>(ai), kRbp, aSlot);
+                    } else {
+                        m_cb.movRM64(kWin64GpRegs[ai], kRbp, aSlot);
+                    }
+                }
+            } else {
+                size_t gp = 0U;
+                size_t fp = 0U;
+                for (size_t ai = 0U; ai < totalArgs; ++ai) {
+                    const int32_t aSlot = argSlotsBase + static_cast<int32_t>(ai * 16U);
+                    const bool isFp = (ai > 0U) && !te.cols[ai - 1U].isInout
+                        && (isFloat(ti.cols[te.cols[ai - 1U].colIndex].type)
+                            || isSimdVec(ti.cols[te.cols[ai - 1U].colIndex].type));
+                    if (isFp) {
+                        m_cb.movupsLoad(static_cast<uint8_t>(fp++), kRbp, aSlot);
+                    } else {
+                        m_cb.movRM64(kSysVGpRegs[gp++], kRbp, aSlot);
+                    }
+                }
+            }
+            m_cb.movRM64(kR10, kRbp, fnSlot + 8); // env_ptr
+            m_cb.movRM64(kR11, kRbp, fnSlot); // fn_ptr
+            m_cb.callReg(kR11);
+            if (winExtraStack > 0U) {
+                m_cb.addRI32(kRsp, static_cast<int32_t>(winExtraStack));
+            }
+
+            m_cb.bindLabel(loopNext);
+            m_cb.movRM64(kRcx, kRbp, idxSlot);
+            m_cb.addRI32(kRcx, 1);
+            m_cb.movMR64(kRbp, idxSlot, kRcx);
+            m_cb.jmpLabel(loopTop);
+            m_cb.bindLabel(loopEnd);
+            return true;
+        }
+
+        fail(m_ast.spans[id], "unsupported Table operation in x86-64 lowering");
+        return false;
     }
 
     bool emitCall(NodeId id, TypeId ty)
@@ -3159,22 +6805,93 @@ private:
             return true;
         }
 
+        if (tk == TargetKind::DistinctNew || tk == TargetKind::DistinctRaw) {
+            return emitExpr(m_ast.a[m_ast.listPool[argStart]], true);
+        }
+
+        if (tk == TargetKind::OptionSome) {
+            const NodeId argExpr = m_ast.a[m_ast.listPool[argStart]];
+            const TypeId inner = unwrapDistinct(m_sema.types.optionInfo(ty).inner);
+            const int32_t slot = allocSlot(typeSize(ty), std::max<uint32_t>(typeAlign(ty), 16U));
+            m_cb.leaRM(kR10, kRbp, slot);
+            memzeroConst(kR10, typeSize(ty));
+            if (!isUnitOrNever(inner)) {
+                if (!emitExpr(argExpr, true)) {
+                    return false;
+                }
+                const int32_t poff = slot + static_cast<int32_t>(optionPayloadOffset(ty));
+                if (isAggregate(inner)) {
+                    m_cb.leaRM(kR10, kRbp, poff);
+                    memcpyConst(kR10, kRax, typeSize(inner));
+                } else {
+                    storeTyped(kRbp, poff, inner);
+                }
+            }
+            m_cb.movRI32(kR11, 1U);
+            m_cb.movMR8(kRbp, slot, kR11);
+            m_cb.leaRM(kRax, kRbp, slot);
+            return true;
+        }
+
+        if (tk == TargetKind::EnumVariant) {
+            const uint32_t tag = target;
+            if (!isAggregate(ty)) {
+                m_cb.movRI32(kRax, tag);
+                return true;
+            }
+            const int32_t slot = allocSlot(typeSize(ty), std::max<uint32_t>(typeAlign(ty), 16U));
+            m_cb.leaRM(kR10, kRbp, slot);
+            memzeroConst(kR10, typeSize(ty));
+            m_cb.movRI32(kR11, tag);
+            m_cb.movMR32(kRbp, slot, kR11);
+            const auto& payloads = m_sema.types.enumInfo(ty).variants[tag].payloads;
+            for (uint32_t i = 0; i < argCount && i < payloads.size(); ++i) {
+                if (!emitExpr(m_ast.a[m_ast.listPool[argStart + i]], true)) {
+                    return false;
+                }
+                const int32_t poff = slot + static_cast<int32_t>(enumVariantPayloadOffset(ty, tag, i));
+                if (isAggregate(payloads[i])) {
+                    m_cb.leaRM(kR10, kRbp, poff);
+                    memcpyConst(kR10, kRax, typeSize(payloads[i]));
+                } else {
+                    storeTyped(kRbp, poff, payloads[i]);
+                }
+            }
+            m_cb.leaRM(kRax, kRbp, slot);
+            return true;
+        }
+
+        if (tk == TargetKind::SimdSplat || tk == TargetKind::SimdNew || tk == TargetKind::SimdLoad
+            || tk == TargetKind::SimdStore || tk == TargetKind::SimdMin || tk == TargetKind::SimdMax
+            || tk == TargetKind::SimdAbs || tk == TargetKind::SimdDot || tk == TargetKind::SimdFma
+            || tk == TargetKind::SimdSum || tk == TargetKind::SimdBitmask || tk == TargetKind::SimdSelect
+            || tk == TargetKind::SimdExtract || tk == TargetKind::SimdInsert || tk == TargetKind::SimdReduceMin
+            || tk == TargetKind::SimdReduceMax || tk == TargetKind::SimdAny || tk == TargetKind::SimdAll
+            || tk == TargetKind::SimdSqrt || tk == TargetKind::SimdFloor || tk == TargetKind::SimdCeil
+            || tk == TargetKind::SimdRound || tk == TargetKind::SimdTrunc) {
+            return emitSimdCall(id, tk, target, ty, argStart, argCount);
+        }
+
+        if (tk == TargetKind::TableNew || tk == TargetKind::TableInsert || tk == TargetKind::TablePush
+            || tk == TargetKind::TableGet || tk == TargetKind::TableIsAlive || tk == TargetKind::TableRemove
+            || tk == TargetKind::TableLen || tk == TargetKind::TableCapacity || tk == TargetKind::TableIsEmpty
+            || tk == TargetKind::TableClear || tk == TargetKind::TableReserve || tk == TargetKind::TableEach
+            || tk == TargetKind::TableParEach) {
+            return emitTableCall(id, tk, target, ty, argStart);
+        }
+
         if (tk == TargetKind::KernelSpirv) {
             uint32_t roOff = 0U;
             uint32_t wordCount = 0U;
             if (!addRodataSpirv(m_ast.spans[id], target, roOff, wordCount)) {
                 return false;
             }
-            const auto slotIt = m_exprSlots.find(id);
-            if (slotIt == m_exprSlots.end()) {
-                fail(m_ast.spans[id], "missing preallocated stack slot for Shader.spirv");
-                return false;
-            }
+            const int32_t slot = allocSlot(16U, 16U);
             m_cb.leaRipRodata(kR10, roOff);
             m_cb.movRI64(kR11, wordCount);
-            m_cb.movMR64(kRbp, slotIt->second, kR10);
-            m_cb.movMR64(kRbp, slotIt->second + 8, kR11);
-            m_cb.leaRM(kRax, kRbp, slotIt->second);
+            m_cb.movMR64(kRbp, slot, kR10);
+            m_cb.movMR64(kRbp, slot + 8, kR11);
+            m_cb.leaRM(kRax, kRbp, slot);
             return true;
         }
 
@@ -3183,25 +6900,25 @@ private:
             if (!emitExpr(argExpr, true)) {
                 return false;
             }
-            // RAX holds pointer to {data: *u64, len: usize} slice header.
-            m_cb.movRM64(kRdi, kRax, 0);
-            m_cb.movRM64(kRsi, kRax, 8);
+            // RAX holds pointer to {data: *u64, len: usize} slice header. Use only volatile registers (safe on Win64).
+            m_cb.movRM64(kRdx, kRax, 0); // out_ptr
+            m_cb.movRM64(kRcx, kRax, 8); // max_len
             m_cb.xorRR(kRax, kRax, false); // count = 0
             const uint32_t capOkLbl = m_cb.newLabel();
             const uint32_t loopLbl = m_cb.newLabel();
             const uint32_t doneLbl = m_cb.newLabel();
-            m_cb.testRR(kRdi, kRdi, true);
+            m_cb.testRR(kRdx, kRdx, true);
             m_cb.jccLabel(kCcE, doneLbl);
-            m_cb.testRR(kRsi, kRsi, true);
+            m_cb.testRR(kRcx, kRcx, true);
             m_cb.jccLabel(kCcE, doneLbl);
             m_cb.movRI64(kR10, 128ULL);
-            m_cb.cmpRR(kRsi, kR10, true);
+            m_cb.cmpRR(kRcx, kR10, true);
             m_cb.jccLabel(kCcBe, capOkLbl);
-            m_cb.movRI32(kRsi, 128U);
+            m_cb.movRI32(kRcx, 128U);
             m_cb.bindLabel(capOkLbl);
             m_cb.movRR(kR8, kRbp, true); // cur = rbp
             m_cb.bindLabel(loopLbl);
-            m_cb.cmpRR(kRax, kRsi, true);
+            m_cb.cmpRR(kRax, kRcx, true);
             m_cb.jccLabel(kCcAe, doneLbl);
             m_cb.testRR(kR8, kR8, true);
             m_cb.jccLabel(kCcE, doneLbl);
@@ -3213,14 +6930,14 @@ private:
             m_cb.jccLabel(kCcBe, doneLbl);
             m_cb.movRR(kR11, kR10, true);
             m_cb.subRR(kR11, kR8, true); // delta = prev_rbp - cur
-            m_cb.movRI64(kRcx, 8ULL * 1024ULL * 1024ULL);
-            m_cb.cmpRR(kR11, kRcx, true);
+            m_cb.movRI64(kR9, 8ULL * 1024ULL * 1024ULL);
+            m_cb.cmpRR(kR11, kR9, true);
             m_cb.jccLabel(kCcA, doneLbl);
             m_cb.movRM64(kR9, kR8, 8); // ret_addr = [cur + 8]
             m_cb.testRR(kR9, kR9, true);
             m_cb.jccLabel(kCcE, doneLbl);
-            m_cb.movMR64(kRdi, 0, kR9);
-            m_cb.addRI32(kRdi, 8);
+            m_cb.movMR64(kRdx, 0, kR9);
+            m_cb.addRI32(kRdx, 8);
             m_cb.addRI32(kRax, 1);
             m_cb.movRR(kR8, kR10, true);
             m_cb.jmpLabel(loopLbl);
@@ -3232,19 +6949,15 @@ private:
             const NodeId argExpr = m_ast.a[m_ast.listPool[argStart]];
             const TypeId argTy = unwrapDistinct(m_sema.nodeTypes[argExpr]);
             const TypeKind ak = m_sema.types.kindOf(argTy);
-            const auto slotIt = m_exprSlots.find(id);
-            if (slotIt == m_exprSlots.end()) {
-                fail(m_ast.spans[id], "missing preallocated stack slot for Slice.as_view/as_mut");
-                return false;
-            }
+            const int32_t slot = allocSlot(16U, 16U);
             if (ak == TypeKind::Array) {
                 if (!emitPlaceAddr(argExpr, kR10)) {
                     return false;
                 }
                 m_cb.movRI64(kR11, m_sema.types.arrayInfo(argTy).length);
-                m_cb.movMR64(kRbp, slotIt->second, kR10);
-                m_cb.movMR64(kRbp, slotIt->second + 8, kR11);
-                m_cb.leaRM(kRax, kRbp, slotIt->second);
+                m_cb.movMR64(kRbp, slot, kR10);
+                m_cb.movMR64(kRbp, slot + 8, kR11);
+                m_cb.leaRM(kRax, kRbp, slot);
                 return true;
             }
             if (ak == TypeKind::ViewSlice || ak == TypeKind::Str) {
@@ -3253,11 +6966,20 @@ private:
                 }
                 m_cb.movRM64(kR10, kRax, 0);
                 m_cb.movRM64(kR11, kRax, 8);
-                m_cb.movMR64(kRbp, slotIt->second, kR10);
-                m_cb.movMR64(kRbp, slotIt->second + 8, kR11);
-                m_cb.leaRM(kRax, kRbp, slotIt->second);
+                m_cb.movMR64(kRbp, slot, kR10);
+                m_cb.movMR64(kRbp, slot + 8, kR11);
+                m_cb.leaRM(kRax, kRbp, slot);
                 return true;
             }
+        }
+
+        if ((tk == TargetKind::SysSlicePtr || tk == TargetKind::SysMutSlicePtr) && argCount == 1U) {
+            const NodeId argExpr = m_ast.a[m_ast.listPool[argStart]];
+            if (!emitExpr(argExpr, true)) {
+                return false;
+            }
+            m_cb.movRM64(kRax, kRax, 0);
+            return true;
         }
 
         if (tk == TargetKind::SliceLen && argCount >= 1U) {
@@ -3282,16 +7004,17 @@ private:
                 fail(m_ast.spans[id], "CFn call returning an aggregate by value is not supported in x86-64 lowering");
                 return false;
             }
+            const int32_t fnPtrSlot = allocSlot(8U, 16U);
             if (!emitExpr(m_ast.c[id], true)) {
                 return false;
             }
-            m_cb.pushAligned(kRax);
+            m_cb.movMR64(kRbp, fnPtrSlot, kRax);
 
-            const size_t maxParams = (m_abi == X64Abi::Win64) ? 4U : 6U;
             struct ArgSlot
             {
                 bool isFp = false;
                 bool isF32 = false;
+                int32_t spillSlot = 0;
             };
             std::vector<ArgSlot> slots;
             slots.reserve(argCount);
@@ -3308,6 +7031,7 @@ private:
                 if (!emitExpr(argExpr, true)) {
                     return false;
                 }
+                const int32_t sp = allocSlot(8U, 16U);
                 if (isFloat(argTy)) {
                     const bool f32 = (m_sema.types.kindOf(argTy) == TypeKind::F32);
                     if (f32) {
@@ -3315,64 +7039,70 @@ private:
                     } else {
                         m_cb.movqGpXmm(kRax, 0U);
                     }
-                    m_cb.pushAligned(kRax);
-                    slots.push_back(ArgSlot{true, f32});
+                    m_cb.movMR64(kRbp, sp, kRax);
+                    slots.push_back(ArgSlot{true, f32, sp});
                     ++fpCount;
                 } else {
-                    m_cb.pushAligned(kRax);
-                    slots.push_back(ArgSlot{false, false});
+                    m_cb.movMR64(kRbp, sp, kRax);
+                    slots.push_back(ArgSlot{false, false, sp});
                     ++gpCount;
                 }
             }
-            if ((m_abi == X64Abi::Win64 && slots.size() > 4U)
-                || (m_abi != X64Abi::Win64 && (gpCount > maxParams || fpCount > maxParams))) {
+            if (m_abi != X64Abi::Win64 && (gpCount > 6U || fpCount > 8U)) {
                 fail(m_ast.spans[id], "x86-64 CFn call exceeded register argument limit");
                 return false;
             }
             constexpr std::array<uint8_t, 6> kSysVGpRegs = {kRdi, kRsi, kRdx, kRcx, kR8, kR9};
             constexpr std::array<uint8_t, 4> kWin64GpRegs = {kRcx, kRdx, kR8, kR9};
+            uint32_t winCallFrame = 0U;
             if (m_abi == X64Abi::Win64) {
-                for (size_t i = slots.size(); i > 0U; --i) {
-                    const size_t idx = i - 1U;
-                    m_cb.popAligned(kRax);
-                    if (slots[idx].isFp) {
-                        if (slots[idx].isF32) {
-                            m_cb.movdXmmGp(static_cast<uint8_t>(idx), kRax);
+                const size_t stkCount = (slots.size() > 4U) ? (slots.size() - 4U) : 0U;
+                winCallFrame = alignUpU32(static_cast<uint32_t>(32U + stkCount * 8U), 16U);
+                m_cb.subRI32(kRsp, static_cast<int32_t>(winCallFrame));
+                for (size_t i = 4U; i < slots.size(); ++i) {
+                    m_cb.movRM64(kRax, kRbp, slots[i].spillSlot);
+                    m_cb.movMR64(kRsp, static_cast<int32_t>(32U + (i - 4U) * 8U), kRax);
+                }
+                for (size_t i = 0U; i < std::min<size_t>(slots.size(), 4U); ++i) {
+                    m_cb.movRM64(kRax, kRbp, slots[i].spillSlot);
+                    if (slots[i].isFp) {
+                        if (slots[i].isF32) {
+                            m_cb.movdXmmGp(static_cast<uint8_t>(i), kRax);
                         } else {
-                            m_cb.movqXmmGp(static_cast<uint8_t>(idx), kRax);
+                            m_cb.movqXmmGp(static_cast<uint8_t>(i), kRax);
                         }
+                        // Mirror float bits in corresponding Win64 GP register for variadic C functions.
+                        m_cb.movRR(kWin64GpRegs[i], kRax, true);
                     } else {
-                        m_cb.movRR(kWin64GpRegs[idx], kRax, true);
+                        m_cb.movRR(kWin64GpRegs[i], kRax, true);
                     }
                 }
             } else {
-                size_t gpPos = gpCount;
-                size_t fpPos = fpCount;
-                for (size_t i = slots.size(); i > 0U; --i) {
-                    const auto& s = slots[i - 1U];
-                    m_cb.popAligned(kRax);
+                size_t gpPos = 0U;
+                size_t fpPos = 0U;
+                for (const auto& s : slots) {
+                    m_cb.movRM64(kRax, kRbp, s.spillSlot);
                     if (s.isFp) {
-                        const uint8_t xmm = static_cast<uint8_t>(--fpPos);
+                        const uint8_t xmm = static_cast<uint8_t>(fpPos++);
                         if (s.isF32) {
                             m_cb.movdXmmGp(xmm, kRax);
                         } else {
                             m_cb.movqXmmGp(xmm, kRax);
                         }
                     } else {
-                        m_cb.movRR(kSysVGpRegs[--gpPos], kRax, true);
+                        m_cb.movRR(kSysVGpRegs[gpPos++], kRax, true);
                     }
                 }
             }
-            m_cb.popAligned(kR10);
+            m_cb.movRM64(kR10, kRbp, fnPtrSlot);
             const uint32_t okLbl = m_cb.newLabel();
             m_cb.testRR(kR10, kR10, true);
             m_cb.jccLabel(kCcNe, okLbl);
             m_cb.ud2();
             m_cb.bindLabel(okLbl);
             if (m_abi == X64Abi::Win64) {
-                m_cb.subRI32(kRsp, 32);
                 m_cb.callReg(kR10);
-                m_cb.addRI32(kRsp, 32);
+                m_cb.addRI32(kRsp, static_cast<int32_t>(winCallFrame));
             } else {
                 if (fpCount == 0U) {
                     m_cb.xorRR(kRax, kRax, false);
@@ -3387,113 +7117,93 @@ private:
             return true;
         }
 
-        if (tk == TargetKind::Fn && target < m_sema.fns.size()) {
-            const auto& callee = m_sema.fns[target];
-            const bool isExtern = callee.isExternC;
-            if (isExtern && !m_allowExternCalls) {
-                fail(m_ast.spans[id], "extern C call is not supported on this x86-64 target");
+        if (tk == TargetKind::ClosureCall) {
+            const NodeId calleeExpr = m_ast.c[id];
+            const TypeId fnTyU = unwrapDistinct(m_sema.nodeTypes[calleeExpr]);
+            const auto& fti = m_sema.types.fnTypeInfo(fnTyU);
+            const int32_t closSlot = allocSlot(16U, 16U);
+            if (!emitExprIntoSlot(calleeExpr, closSlot, fnTyU)) {
                 return false;
             }
-            const bool calleeSret = isAggregate(callee.returnType);
-            if (isExtern && calleeSret) {
-                fail(m_ast.spans[id],
-                     "extern C call returning an aggregate by value is not supported in ELF64 object emission");
-                return false;
-            }
-            const size_t maxParams = (m_abi == X64Abi::Win64) ? 4U : 6U;
-            if (m_abi == X64Abi::Win64 && argCount + (calleeSret ? 1U : 0U) > maxParams) {
-                fail(m_ast.spans[id], "x86-64 call exceeded register argument limit");
-                return false;
-            }
-            struct ArgSlot
+            const bool calleeSret = (fti.errorType != kErrorType) || isAggregate(fti.retType);
+            struct CArgSlot
             {
                 bool isFp = false;
+                bool isWideSimd = false;
                 bool isF32 = false;
+                int32_t spillSlot = 0;
             };
-            std::vector<ArgSlot> slots;
+            std::vector<CArgSlot> slots;
             slots.reserve(argCount + (calleeSret ? 1U : 0U));
-            const bool useDestSret = calleeSret && (hintMode != 0U) && (hintTy == ty);
+            const bool useDestSret = calleeSret && (fti.errorType == kErrorType) && (hintMode != 0U) && (hintTy == ty);
             if (calleeSret) {
+                const int32_t ptrSlot = allocSlot(8U, 16U);
                 if (useDestSret) {
                     emitDestAddrToReg(kRax, hintMode, hintSlot, hintOff);
                 } else {
-                    const auto slotIt = m_exprSlots.find(id);
-                    if (slotIt == m_exprSlots.end()) {
-                        fail(m_ast.spans[id], "missing preallocated sret slot for x86-64 call");
-                        return false;
-                    }
-                    m_cb.leaRM(kRax, kRbp, slotIt->second);
+                    const uint32_t sz = (fti.errorType != kErrorType) ? resultLayoutSize(fti.retType, fti.errorType)
+                                                                      : typeSize(fti.retType);
+                    const int32_t sretSlot = allocSlot(sz, 16U);
+                    m_cb.leaRM(kRax, kRbp, sretSlot);
                 }
-                m_cb.pushAligned(kRax);
-                slots.push_back(ArgSlot{false, false});
+                m_cb.movMR64(kRbp, ptrSlot, kRax);
+                slots.push_back(CArgSlot{false, false, false, ptrSlot});
             }
             for (uint32_t i = 0; i < argCount; ++i) {
                 const NodeId argExpr = m_ast.a[m_ast.listPool[argStart + i]];
-                const bool isInout = (i < callee.params.size()) && (callee.params[i].mode == ParamMode::Inout);
-                const TypeId paramTy = (i < callee.params.size()) ? callee.params[i].type : m_sema.nodeTypes[argExpr];
-                if (isExtern && !isInout && isAggregate(paramTy)) {
-                    fail(m_ast.spans[id],
-                         "extern C call with by-value aggregate parameter is not supported in ELF64 object emission");
-                    return false;
-                }
-                const bool byPtr = isInout || ((i < callee.params.size()) && isAggregate(callee.params[i].type));
+                const bool isInout = (i < fti.paramModes.size()) && (fti.paramModes[i] == ParamMode::Inout);
+                const TypeId argTy = unwrapDistinct(m_sema.nodeTypes[argExpr]);
+                const bool byPtr = isInout || isAggregate(argTy);
+                const int32_t sp = allocSlot(16U, 16U);
                 if (byPtr) {
                     if (isInout) {
                         if (!emitPlaceAddr(argExpr, kRax)) {
                             return false;
                         }
-                    } else {
-                        if (!emitExpr(argExpr, true)) {
-                            return false;
-                        }
+                    } else if (!emitExpr(argExpr, true)) {
+                        return false;
                     }
-                    m_cb.pushAligned(kRax);
-                    slots.push_back(ArgSlot{false, false});
+                    m_cb.movMR64(kRbp, sp, kRax);
+                    slots.push_back(CArgSlot{false, false, false, sp});
                 } else {
-                    const TypeId argTy = unwrapDistinct(m_sema.nodeTypes[argExpr]);
                     if (!emitExpr(argExpr, true)) {
                         return false;
                     }
-                    if (isFloat(argTy)) {
-                        const bool isVarF32 = isExtern && (callee.externVariadicAfter > 0U)
-                            && (i >= callee.externVariadicAfter) && (m_sema.types.kindOf(argTy) == TypeKind::F32);
-                        if (isVarF32) {
-                            m_cb.cvtss2sd(0U, 0U);
-                        }
-                        const bool f32 = !isVarF32 && (m_sema.types.kindOf(argTy) == TypeKind::F32);
-                        if (f32) {
-                            m_cb.movdGpXmm(kRax, 0U);
-                        } else {
-                            m_cb.movqGpXmm(kRax, 0U);
-                        }
-                        m_cb.pushAligned(kRax);
-                        slots.push_back(ArgSlot{true, f32});
+                    if (isSimdVec(argTy)) {
+                        m_cb.movupsStore(kRbp, sp, 0U);
+                        slots.push_back(CArgSlot{true, isSimd128(argTy) || isSimd96(argTy), false, sp});
+                    } else if (isFloat(argTy)) {
+                        const bool f32 = (m_sema.types.kindOf(argTy) == TypeKind::F32);
+                        m_cb.movupsStore(kRbp, sp, 0U);
+                        slots.push_back(CArgSlot{true, false, f32, sp});
                     } else {
-                        m_cb.pushAligned(kRax);
-                        slots.push_back(ArgSlot{false, false});
+                        m_cb.movMR64(kRbp, sp, kRax);
+                        slots.push_back(CArgSlot{false, false, false, sp});
                     }
                 }
             }
-
             constexpr std::array<uint8_t, 6> kSysVGpRegs = {kRdi, kRsi, kRdx, kRcx, kR8, kR9};
             constexpr std::array<uint8_t, 4> kWin64GpRegs = {kRcx, kRdx, kR8, kR9};
+            uint32_t winExtraStack = 0U;
             if (m_abi == X64Abi::Win64) {
-                for (size_t i = slots.size(); i > 0U; --i) {
-                    const size_t idx = i - 1U;
-                    m_cb.popAligned(kRax);
-                    if (slots[idx].isFp) {
-                        if (slots[idx].isF32) {
-                            m_cb.movdXmmGp(static_cast<uint8_t>(idx), kRax);
-                        } else {
-                            m_cb.movqXmmGp(static_cast<uint8_t>(idx), kRax);
-                        }
+                const size_t stkCount = (slots.size() > 4U) ? (slots.size() - 4U) : 0U;
+                winExtraStack = alignUpU32(static_cast<uint32_t>(32U + stkCount * 8U), 16U);
+                m_cb.subRI32(kRsp, static_cast<int32_t>(winExtraStack));
+                for (size_t i = 4U; i < slots.size(); ++i) {
+                    if (slots[i].isWideSimd) {
+                        m_cb.leaRM(kRax, kRbp, slots[i].spillSlot);
                     } else {
-                        m_cb.movRR(kWin64GpRegs[idx], kRax, true);
+                        m_cb.movRM64(kRax, kRbp, slots[i].spillSlot);
+                    }
+                    m_cb.movMR64(kRsp, static_cast<int32_t>(32U + (i - 4U) * 8U), kRax);
+                }
+                for (size_t i = 0U; i < std::min<size_t>(slots.size(), 4U); ++i) {
+                    if (slots[i].isFp) {
+                        m_cb.movupsLoad(static_cast<uint8_t>(i), kRbp, slots[i].spillSlot);
+                    } else {
+                        m_cb.movRM64(kWin64GpRegs[i], kRbp, slots[i].spillSlot);
                     }
                 }
-                m_cb.subRI32(kRsp, 32); // Win64 32-byte shadow space
-                m_cb.callLabel(m_fnLabels[target]);
-                m_cb.addRI32(kRsp, 32);
             } else {
                 size_t gpCount = 0U;
                 size_t fpCount = 0U;
@@ -3504,36 +7214,200 @@ private:
                         ++gpCount;
                     }
                 }
-                if (gpCount > maxParams || fpCount > maxParams) {
-                    fail(m_ast.spans[id], "x86-64 call exceeded register argument limit");
+                if (gpCount > 6U || fpCount > 8U) {
+                    fail(m_ast.spans[id], "x86-64 SysV closure call exceeded register argument limit");
                     return false;
                 }
-                const size_t savedFpCount = fpCount;
-                for (size_t i = slots.size(); i > 0U; --i) {
-                    const auto& s = slots[i - 1U];
-                    m_cb.popAligned(kRax);
+                size_t gp = 0U;
+                size_t fp = 0U;
+                for (const auto& s : slots) {
                     if (s.isFp) {
-                        const uint8_t xmm = static_cast<uint8_t>(--fpCount);
-                        if (s.isF32) {
-                            m_cb.movdXmmGp(xmm, kRax);
-                        } else {
-                            m_cb.movqXmmGp(xmm, kRax);
+                        m_cb.movupsLoad(static_cast<uint8_t>(fp++), kRbp, s.spillSlot);
+                    } else {
+                        m_cb.movRM64(kSysVGpRegs[gp++], kRbp, s.spillSlot);
+                    }
+                }
+            }
+            m_cb.movRM64(kR10, kRbp, closSlot + 8); // env_ptr in R10
+            m_cb.movRM64(kR11, kRbp, closSlot); // fn_ptr in R11
+            const uint32_t okLbl = m_cb.newLabel();
+            m_cb.testRR(kR11, kR11, true);
+            m_cb.jccLabel(kCcNe, okLbl);
+            m_cb.ud2();
+            m_cb.bindLabel(okLbl);
+            m_cb.callReg(kR11);
+            if (winExtraStack > 0U) {
+                m_cb.addRI32(kRsp, static_cast<int32_t>(winExtraStack));
+            }
+            if (useDestSret) {
+                m_destUsed = true;
+            }
+            return true;
+        }
+
+        if (tk == TargetKind::Fn && target < m_sema.fns.size()) {
+            const auto& callee = m_sema.fns[target];
+            const bool isExtern = callee.isExternC;
+            if (isExtern && !m_allowExternCalls) {
+                fail(m_ast.spans[id], "extern C call is not supported on this x86-64 target");
+                return false;
+            }
+            const bool calleeSret = (callee.errorType != kErrorType) || isAggregate(callee.returnType);
+            if (isExtern && calleeSret) {
+                fail(m_ast.spans[id],
+                     "extern C call returning an aggregate by value is not supported in x86-64 lowering");
+                return false;
+            }
+            struct ArgSlot
+            {
+                bool isFp = false;
+                bool isWideSimd = false;
+                bool isF32 = false;
+                bool isVariadicFloat = false;
+                int32_t spillSlot = 0;
+            };
+            std::vector<ArgSlot> slots;
+            slots.reserve(argCount + (calleeSret ? 1U : 0U));
+            const bool useDestSret =
+                calleeSret && (callee.errorType == kErrorType) && (hintMode != 0U) && (hintTy == ty);
+            if (calleeSret) {
+                const int32_t ptrSlot = allocSlot(8U, 16U);
+                if (useDestSret) {
+                    emitDestAddrToReg(kRax, hintMode, hintSlot, hintOff);
+                } else {
+                    const uint32_t sz = (callee.errorType != kErrorType)
+                        ? resultLayoutSize(callee.returnType, callee.errorType)
+                        : typeSize(callee.returnType);
+                    const int32_t sretSlot = allocSlot(sz, 16U);
+                    m_cb.leaRM(kRax, kRbp, sretSlot);
+                }
+                m_cb.movMR64(kRbp, ptrSlot, kRax);
+                slots.push_back(ArgSlot{false, false, false, false, ptrSlot});
+            }
+            for (uint32_t i = 0; i < argCount; ++i) {
+                const NodeId argExpr = m_ast.a[m_ast.listPool[argStart + i]];
+                const bool isInout = (i < callee.params.size()) && (callee.params[i].mode == ParamMode::Inout);
+                const TypeId paramTy = (i < callee.params.size()) ? callee.params[i].type : m_sema.nodeTypes[argExpr];
+                if (isExtern && !isInout && isAggregate(paramTy)) {
+                    fail(m_ast.spans[id],
+                         "extern C call with by-value aggregate parameter is not supported in x86-64 lowering");
+                    return false;
+                }
+                const bool byPtr = isInout || ((i < callee.params.size()) && isAggregate(callee.params[i].type));
+                const int32_t sp = allocSlot(16U, 16U);
+                if (byPtr) {
+                    if (isInout) {
+                        if (!emitPlaceAddr(argExpr, kRax)) {
+                            return false;
+                        }
+                    } else if (!emitExpr(argExpr, true)) {
+                        return false;
+                    }
+                    m_cb.movMR64(kRbp, sp, kRax);
+                    slots.push_back(ArgSlot{false, false, false, false, sp});
+                } else {
+                    const TypeId argTy = unwrapDistinct(m_sema.nodeTypes[argExpr]);
+                    if (!emitExpr(argExpr, true)) {
+                        return false;
+                    }
+                    if (isSimdVec(argTy)) {
+                        m_cb.movupsStore(kRbp, sp, 0U);
+                        slots.push_back(ArgSlot{true, isSimd128(argTy) || isSimd96(argTy), false, false, sp});
+                    } else if (isFloat(argTy)) {
+                        const bool isVarArg =
+                            isExtern && (callee.externVariadicAfter > 0U) && (i >= callee.externVariadicAfter);
+                        const bool isVarF32 = isVarArg && (m_sema.types.kindOf(argTy) == TypeKind::F32);
+                        if (isVarF32) {
+                            m_cb.cvtss2sd(0U, 0U);
+                        }
+                        const bool f32 = !isVarF32 && (m_sema.types.kindOf(argTy) == TypeKind::F32);
+                        m_cb.movupsStore(kRbp, sp, 0U);
+                        slots.push_back(ArgSlot{true, false, f32, isVarArg, sp});
+                    } else {
+                        m_cb.movMR64(kRbp, sp, kRax);
+                        slots.push_back(ArgSlot{false, false, false, false, sp});
+                    }
+                }
+            }
+
+            constexpr std::array<uint8_t, 6> kSysVGpRegs = {kRdi, kRsi, kRdx, kRcx, kR8, kR9};
+            constexpr std::array<uint8_t, 4> kWin64GpRegs = {kRcx, kRdx, kR8, kR9};
+            if (m_abi == X64Abi::Win64) {
+                const size_t stkCount = (slots.size() > 4U) ? (slots.size() - 4U) : 0U;
+                const uint32_t callFrame = alignUpU32(static_cast<uint32_t>(32U + stkCount * 8U), 16U);
+                m_cb.subRI32(kRsp, static_cast<int32_t>(callFrame));
+                for (size_t i = 4U; i < slots.size(); ++i) {
+                    if (slots[i].isWideSimd) {
+                        m_cb.leaRM(kRax, kRbp, slots[i].spillSlot);
+                    } else {
+                        m_cb.movRM64(kRax, kRbp, slots[i].spillSlot);
+                    }
+                    m_cb.movMR64(kRsp, static_cast<int32_t>(32U + (i - 4U) * 8U), kRax);
+                }
+                for (size_t i = 0U; i < std::min<size_t>(slots.size(), 4U); ++i) {
+                    if (slots[i].isFp) {
+                        m_cb.movupsLoad(static_cast<uint8_t>(i), kRbp, slots[i].spillSlot);
+                        if (slots[i].isVariadicFloat) {
+                            // Win64 ABI: variadic float args in slots 0..3 must be mirrored in corresponding GP reg.
+                            m_cb.movRM64(kWin64GpRegs[i], kRbp, slots[i].spillSlot);
                         }
                     } else {
-                        m_cb.movRR(kSysVGpRegs[--gpCount], kRax, true);
+                        m_cb.movRM64(kWin64GpRegs[i], kRbp, slots[i].spillSlot);
                     }
                 }
                 if (isExtern) {
-                    if (savedFpCount == 0U) {
+                    if (!m_emitObj) {
+                        // PE32+ executable: indirect call through IAT slot (`call qword ptr [rip + disp32]`).
+                        const uint32_t patchOff = m_cb.callRipIndirect();
+                        m_externRelocs.push_back(X64ExternReloc{patchOff, target});
+                    } else {
+                        // COFF object: direct rel32 call (`IMAGE_REL_AMD64_REL32`).
+                        m_cb.u8(0xE8U);
+                        const uint32_t patchOff = m_cb.pos();
+                        m_cb.i32(0);
+                        m_externRelocs.push_back(X64ExternReloc{patchOff, target});
+                    }
+                    if (!calleeSret && !isUnitOrNever(ty) && !isFloat(ty) && !isSimdVec(ty)) {
+                        emitNarrowScalar(ty);
+                    }
+                } else {
+                    m_cb.callLabel(m_fnLabels[target]);
+                }
+                m_cb.addRI32(kRsp, static_cast<int32_t>(callFrame));
+            } else {
+                size_t gpCount = 0U;
+                size_t fpCount = 0U;
+                for (const auto& s : slots) {
+                    if (s.isFp) {
+                        ++fpCount;
+                    } else {
+                        ++gpCount;
+                    }
+                }
+                if (gpCount > 6U || fpCount > 8U) {
+                    fail(m_ast.spans[id], "x86-64 SysV call exceeded register argument limit");
+                    return false;
+                }
+                size_t gpPos = 0U;
+                size_t fpPos = 0U;
+                for (const auto& s : slots) {
+                    if (s.isFp) {
+                        m_cb.movupsLoad(static_cast<uint8_t>(fpPos++), kRbp, s.spillSlot);
+                    } else {
+                        m_cb.movRM64(kSysVGpRegs[gpPos++], kRbp, s.spillSlot);
+                    }
+                }
+                if (isExtern) {
+                    if (fpCount == 0U) {
                         m_cb.xorRR(kRax, kRax, false);
                     } else {
-                        m_cb.movRI32(kRax, static_cast<uint32_t>(savedFpCount));
+                        m_cb.movRI32(kRax, static_cast<uint32_t>(fpCount));
                     }
                     m_cb.u8(0xE8U);
                     const uint32_t patchOff = m_cb.pos();
                     m_cb.i32(0);
                     m_externRelocs.push_back(X64ExternReloc{patchOff, target});
-                    if (!calleeSret && !isUnitOrNever(ty) && !isFloat(ty)) {
+                    if (!calleeSret && !isUnitOrNever(ty) && !isFloat(ty) && !isSimdVec(ty)) {
                         emitNarrowScalar(ty);
                     }
                 } else {
@@ -3552,12 +7426,103 @@ private:
 
     bool emitField(NodeId id, TypeId ty)
     {
-        if (m_sema.nodeTargetKinds[id] == TargetKind::EnumVariant) {
-            m_cb.movRI32(kRax, m_sema.nodeTargets[id]);
+        const TargetKind tk = m_sema.nodeTargetKinds[id];
+        if (tk == TargetKind::OptionNone) {
+            const int32_t slot = allocSlot(typeSize(ty), std::max<uint32_t>(typeAlign(ty), 16U));
+            m_cb.leaRM(kR10, kRbp, slot);
+            memzeroConst(kR10, typeSize(ty));
+            m_cb.leaRM(kRax, kRbp, slot);
             return true;
         }
-        if (m_sema.nodeTargetKinds[id] == TargetKind::Const) {
+        if (tk == TargetKind::IdNull) {
+            m_cb.xorRR(kRax, kRax, false);
+            return true;
+        }
+        if (tk == TargetKind::EnumVariant) {
+            const uint32_t tag = m_sema.nodeTargets[id];
+            if (isAggregate(ty)) {
+                const int32_t slot = allocSlot(typeSize(ty), std::max<uint32_t>(typeAlign(ty), 16U));
+                m_cb.leaRM(kR10, kRbp, slot);
+                memzeroConst(kR10, typeSize(ty));
+                m_cb.movRI32(kR11, tag);
+                m_cb.movMR32(kRbp, slot, kR11);
+                m_cb.leaRM(kRax, kRbp, slot);
+            } else {
+                m_cb.movRI32(kRax, tag);
+            }
+            return true;
+        }
+        if (tk == TargetKind::Const) {
             return emitIdent(id, ty);
+        }
+        if (tk == TargetKind::TableColField) {
+            const NodeId colAccess = m_ast.a[id];
+            const NodeId tblNode = m_ast.a[colAccess];
+            const TypeId tblTy = unwrapDistinct(m_sema.nodeTypes[tblNode]);
+            const auto& ti = m_sema.types.tableInfo(tblTy);
+            size_t colIdx = ti.cols.size();
+            for (size_t ci = 0; ci < ti.cols.size(); ++ci) {
+                if (ti.cols[ci].name == m_ast.names[id]) {
+                    colIdx = ci;
+                    break;
+                }
+            }
+            if (colIdx >= ti.cols.size()) {
+                fail(m_ast.spans[id], "table column not found in x86-64 lowering");
+                return false;
+            }
+            if (!emitPlaceAddr(tblNode, kR10)) {
+                return false;
+            }
+            m_cb.movRM64(kRcx, kR10, 0);
+            m_cb.movRM64(kRdx, kR10, 24);
+            m_cb.cmpRR(kRcx, kRdx, true);
+            const uint32_t okLbl = m_cb.newLabel();
+            m_cb.jccLabel(kCcE, okLbl);
+            m_cb.ud2();
+            m_cb.bindLabel(okLbl);
+            const int32_t sliceSlot = allocSlot(16U, 16U);
+            m_cb.movRM64(kR11, kR10, static_cast<int32_t>(72U + colIdx * 8U));
+            m_cb.movMR64(kRbp, sliceSlot, kR11);
+            m_cb.movMR64(kRbp, sliceSlot + 8, kRcx);
+            m_cb.leaRM(kRax, kRbp, sliceSlot);
+            return true;
+        }
+        const NodeId base = m_ast.a[id];
+        if (tk == TargetKind::SimdLane) {
+            const uint32_t lane = m_sema.nodeTargets[id];
+            const TypeId vecTy = unwrapDistinct(m_sema.nodeTypes[base]);
+            if (!emitExpr(base, true)) {
+                return false;
+            }
+            const auto& sv = m_sema.types.simdVecInfo(vecTy);
+            const int32_t tmpSlot = allocSlot(16U, 16U);
+            m_cb.movupsStore(kRbp, tmpSlot, 0U);
+            loadTyped(kRbp, tmpSlot + static_cast<int32_t>(lane * typeSize(sv.elem)), sv.elem);
+            return true;
+        }
+        if (tk == TargetKind::SimdSwizzle) {
+            const uint32_t mask = m_sema.nodeTargets[id];
+            const uint32_t count = mask >> 16U;
+            const TypeId baseVecTy = unwrapDistinct(m_sema.nodeTypes[base]);
+            const auto& sv = m_sema.types.simdVecInfo(baseVecTy);
+            const uint32_t elemSz = typeSize(sv.elem);
+            if (!emitExpr(base, true)) {
+                return false;
+            }
+            const int32_t srcSlot = allocSlot(16U, 16U);
+            const int32_t dstSlot = allocSlot(16U, 16U);
+            m_cb.movupsStore(kRbp, srcSlot, 0U);
+            m_cb.leaRM(kR10, kRbp, dstSlot);
+            memzeroConst(kR10, 16U);
+            for (uint32_t i = 0U; i < count; ++i) {
+                const uint32_t lane = (mask >> (i * 2U)) & 3U;
+                m_cb.leaRM(kR10, kRbp, dstSlot + static_cast<int32_t>(i * elemSz));
+                m_cb.leaRM(kRcx, kRbp, srcSlot + static_cast<int32_t>(lane * elemSz));
+                memcpyConst(kR10, kRcx, elemSz);
+            }
+            m_cb.movupsLoad(0U, kRbp, dstSlot);
+            return true;
         }
         if (!emitPlaceAddr(id, kR10)) {
             return false;
@@ -3572,6 +7537,33 @@ private:
 
     bool emitIndex(NodeId id, TypeId ty)
     {
+        const NodeId base = m_ast.a[id];
+        const NodeId idxNode = m_ast.b[id];
+        const TypeId baseTy = unwrapDistinct(m_sema.nodeTypes[base]);
+        if (isSimdVec(baseTy)) {
+            if (!emitExpr(base, true)) {
+                return false;
+            }
+            const int32_t tmpSlot = allocSlot(16U, 16U);
+            m_cb.movupsStore(kRbp, tmpSlot, 0U);
+            if (!emitExpr(idxNode, true)) {
+                return false;
+            }
+            const auto& sv = m_sema.types.simdVecInfo(baseTy);
+            const uint32_t elemSz = typeSize(sv.elem);
+            m_cb.movRI64(kR10, sv.lanes);
+            m_cb.cmpRR(kRax, kR10, true);
+            const uint32_t okLbl = m_cb.newLabel();
+            m_cb.jccLabel(kCcB, okLbl);
+            m_cb.ud2();
+            m_cb.bindLabel(okLbl);
+            m_cb.movRI64(kR10, elemSz);
+            m_cb.imulRR(kRax, kR10, true);
+            m_cb.leaRM(kR10, kRbp, tmpSlot);
+            m_cb.addRR(kR10, kRax, true);
+            loadTyped(kR10, 0, sv.elem);
+            return true;
+        }
         if (!emitPlaceAddr(id, kR10)) {
             return false;
         }
@@ -3585,14 +7577,44 @@ private:
 
     bool emitStructLit(NodeId id, TypeId ty, uint8_t hintMode, int32_t hintSlot, int32_t hintOff, TypeId hintTy)
     {
-        if (m_sema.types.kindOf(ty) != TypeKind::Struct) {
+        const TypeKind tk = m_sema.types.kindOf(ty);
+        if (tk != TypeKind::Struct && tk != TypeKind::TableRow) {
             fail(m_ast.spans[id], "unsupported struct literal type in x86-64 lowering");
             return false;
         }
-        const auto& si = m_sema.types.structInfo(ty);
-        const auto sl = m_sema.types.structLayoutOf(ty);
         const uint32_t s = m_ast.a[id];
         const uint32_t c = m_ast.b[id];
+        if (tk == TypeKind::TableRow) {
+            const uint32_t sz = alignUpU32(std::max<uint32_t>(typeSize(ty), 8U), 8U);
+            const int32_t slot = allocSlot(sz, 16U);
+            m_cb.leaRM(kR10, kRbp, slot);
+            memzeroConst(kR10, sz);
+            const auto& ti = m_sema.types.tableInfo(m_sema.types.tableRowTarget(ty));
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId fi = m_ast.listPool[s + i];
+                const SymId fname = m_ast.names[fi];
+                for (size_t k = 0; k < ti.cols.size(); ++k) {
+                    if (ti.cols[k].name == fname) {
+                        if (!emitExpr(m_ast.a[fi], true)) {
+                            return false;
+                        }
+                        const int32_t foff = slot + static_cast<int32_t>(tableRowColOffset(ty, k));
+                        if (isAggregate(ti.cols[k].type)) {
+                            m_cb.leaRM(kR10, kRbp, foff);
+                            memcpyConst(kR10, kRax, typeSize(ti.cols[k].type));
+                        } else {
+                            storeTyped(kRbp, foff, ti.cols[k].type);
+                        }
+                        break;
+                    }
+                }
+            }
+            m_cb.leaRM(kRax, kRbp, slot);
+            return true;
+        }
+
+        const auto& si = m_sema.types.structInfo(ty);
+        const auto sl = m_sema.types.structLayoutOf(ty);
         const uint32_t rawSz = typeSize(ty);
         bool allDense = !si.isUnion && (c == si.fields.size());
         if (allDense) {
@@ -3622,26 +7644,17 @@ private:
         if (canDest) {
             if (!allDense && rawSz > 0U) {
                 emitDestAddrToReg(kR10, hintMode, hintSlot, hintOff);
-                m_cb.xorRR(kR11, kR11, false);
-                uint32_t off = 0U;
-                while (off + 8U <= rawSz) {
-                    m_cb.movMR64(kR10, static_cast<int32_t>(off), kR11);
-                    off += 8U;
-                }
-                while (off + 4U <= rawSz) {
-                    m_cb.movMR32(kR10, static_cast<int32_t>(off), kR11);
-                    off += 4U;
-                }
-                while (off < rawSz) {
-                    m_cb.movMR8(kR10, static_cast<int32_t>(off), kR11);
-                    off += 1U;
-                }
+                memzeroConst(kR10, rawSz);
             }
             for (uint32_t i = 0; i < c; ++i) {
                 const NodeId fi = m_ast.listPool[s + i];
                 const SymId fname = m_ast.names[fi];
                 for (size_t k = 0; k < si.fields.size() && k < sl.fields.size(); ++k) {
                     if (si.fields[k].name == fname) {
+                        if (sl.fields[k].isStridedStd140Array || sl.fields[k].isStridedStd140Matrix) {
+                            fail(m_ast.spans[id], "strided std140 field is not supported in x86-64 lowering");
+                            return false;
+                        }
                         const TypeId ft = unwrapDistinct(si.fields[k].type);
                         const int32_t foff = static_cast<int32_t>(sl.fields[k].byteOffset);
                         if (isAggregate(ft)) {
@@ -3680,13 +7693,11 @@ private:
             m_destUsed = true;
             return true;
         }
-        const int32_t slot = m_exprSlots[id];
+        const uint32_t sz = alignUpU32(std::max<uint32_t>(rawSz, 8U), 8U);
+        const int32_t slot = allocSlot(sz, 16U);
         if (!allDense) {
-            const uint32_t sz = alignUpU32(std::max<uint32_t>(rawSz, 8U), 8U);
-            m_cb.xorRR(kR11, kR11, false);
-            for (uint32_t off = 0U; off < sz; off += 8U) {
-                m_cb.movMR64(kRbp, slot + static_cast<int32_t>(off), kR11);
-            }
+            m_cb.leaRM(kR10, kRbp, slot);
+            memzeroConst(kR10, sz);
         }
         for (uint32_t i = 0; i < c; ++i) {
             const NodeId fi = m_ast.listPool[s + i];
@@ -3783,7 +7794,7 @@ private:
             m_destUsed = true;
             return true;
         }
-        const int32_t slot = m_exprSlots[id];
+        const int32_t slot = allocSlot(typeSize(ty), std::max<uint32_t>(typeAlign(ty), 16U));
         for (uint32_t i = 0; i < c; ++i) {
             const int32_t eoff = slot + static_cast<int32_t>(i * elemSz);
             if (isAggregate(elemTy)) {
@@ -3987,9 +7998,9 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
         diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
         return std::unexpected(msg);
     }
-    if (!opts.extraLinkLibs.empty() || !opts.rpaths.empty() || !opts.dynamicLinker.empty()) {
-        const std::string msg =
-            "bootstrap 'build-native' does not support '--link', '--rpath', or '--dynamic-linker'. Use 'stria' instead";
+    const bool hasLinkFlags = !opts.extraLinkLibs.empty() || !opts.rpaths.empty() || !opts.dynamicLinker.empty();
+    if (hasLinkFlags && !isExecutableOutput(opts.target, opts.emitObj, opts.emitStaticLib, opts.emitSharedLib)) {
+        const std::string msg = "'--link', '--rpath', and '--dynamic-linker' require an executable output target";
         diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
         return std::unexpected(msg);
     }
@@ -4062,10 +8073,15 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
             return emitElfArtifact(ObjArch::X86_64, ElfOsAbi::SysV);
         }
         const bool wantDebug = opts.emitDebugInfo && (opts.sources != nullptr);
-        X64Emitter emitter(ast, strings, sema, diags, X64Abi::SysVLinux, false, wantDebug);
+        X64Emitter emitter(ast, strings, sema, diags, X64Abi::SysVLinux, false, wantDebug, /*allowExternCalls=*/true,
+                           opts.extraLinkLibs, opts.rpaths, opts.dynamicLinker);
         auto payload = emitter.run();
         if (!payload) {
             return std::unexpected(payload.error());
+        }
+        if (!payload->externImportSyms.empty() || !payload->linkLibs.empty() || !payload->rpaths.empty()
+            || !payload->dynamicLinker.empty()) {
+            return buildElf64DynamicExecutable(*payload, ElfOsAbi::SysV);
         }
         if (wantDebug) {
             auto textVaddr = elf64StaticTextVaddr(*payload, ElfOsAbi::SysV);
@@ -4085,17 +8101,26 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
         if (opts.emitObj || opts.emitStaticLib || opts.emitSharedLib) {
             return emitElfArtifact(ObjArch::AArch64, ElfOsAbi::SysV);
         }
-        return emitProgramAarch64Elf64(ast, strings, sema, diags);
+        Aarch64EmitOptions aopts;
+        aopts.extraLinkLibs = opts.extraLinkLibs;
+        aopts.rpaths = opts.rpaths;
+        aopts.dynamicLinker = opts.dynamicLinker;
+        return emitProgramAarch64Elf64(ast, strings, sema, diags, aopts);
     }
     case NativeTarget::X86_64FreeBsdElf: {
         if (opts.emitObj || opts.emitStaticLib || opts.emitSharedLib) {
             return emitElfArtifact(ObjArch::X86_64, ElfOsAbi::FreeBsd);
         }
         const bool wantDebug = opts.emitDebugInfo && (opts.sources != nullptr);
-        X64Emitter emitter(ast, strings, sema, diags, X64Abi::SysVFreeBsd, false, wantDebug);
+        X64Emitter emitter(ast, strings, sema, diags, X64Abi::SysVFreeBsd, false, wantDebug, /*allowExternCalls=*/true,
+                           opts.extraLinkLibs, opts.rpaths, opts.dynamicLinker);
         auto payload = emitter.run();
         if (!payload) {
             return std::unexpected(payload.error());
+        }
+        if (!payload->externImportSyms.empty() || !payload->linkLibs.empty() || !payload->rpaths.empty()
+            || !payload->dynamicLinker.empty()) {
+            return buildElf64DynamicExecutable(*payload, ElfOsAbi::FreeBsd);
         }
         if (wantDebug) {
             auto textVaddr = elf64StaticTextVaddr(*payload, ElfOsAbi::FreeBsd);
@@ -4115,7 +8140,11 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
         if (opts.emitObj || opts.emitStaticLib || opts.emitSharedLib) {
             return emitElfArtifact(ObjArch::AArch64, ElfOsAbi::FreeBsd);
         }
-        return emitProgramAarch64FreeBsdElf64(ast, strings, sema, diags);
+        Aarch64EmitOptions aopts;
+        aopts.extraLinkLibs = opts.extraLinkLibs;
+        aopts.rpaths = opts.rpaths;
+        aopts.dynamicLinker = opts.dynamicLinker;
+        return emitProgramAarch64FreeBsdElf64(ast, strings, sema, diags, aopts);
     }
     case NativeTarget::Wasm32: {
         return emitProgramWasm32(ast, strings, sema, diags, false);
@@ -4125,7 +8154,8 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
     }
     case NativeTarget::X86_64WindowsPe: {
         const bool obj = opts.emitObj;
-        X64Emitter emitter(ast, strings, sema, diags, X64Abi::Win64, obj);
+        X64Emitter emitter(ast, strings, sema, diags, X64Abi::Win64, obj, false, /*allowExternCalls=*/true,
+                           opts.extraLinkLibs, opts.rpaths, opts.dynamicLinker);
         auto payload = emitter.run();
         if (!payload) {
             return std::unexpected(payload.error());
@@ -4133,7 +8163,7 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
         return obj ? buildCoffObject(*payload) : buildPe32PlusExecutable(*payload);
     }
     case NativeTarget::X86_64WindowsCoff: {
-        X64Emitter emitter(ast, strings, sema, diags, X64Abi::Win64, true);
+        X64Emitter emitter(ast, strings, sema, diags, X64Abi::Win64, true, false, /*allowExternCalls=*/true);
         auto payload = emitter.run();
         if (!payload) {
             return std::unexpected(payload.error());
@@ -4144,6 +8174,10 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
         Aarch64EmitOptions aopts;
         aopts.targetOs = Aarch64TargetOs::MacOs;
         aopts.emitObjectOnly = opts.emitObj;
+        aopts.allowExternCalls = true;
+        aopts.extraLinkLibs = opts.extraLinkLibs;
+        aopts.rpaths = opts.rpaths;
+        aopts.dynamicLinker = opts.dynamicLinker;
         auto payload = emitProgramAarch64Payload(ast, strings, sema, diags, aopts);
         if (!payload) {
             return std::unexpected(payload.error());
@@ -4151,7 +8185,8 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
         return opts.emitObj ? buildMachO64Object(*payload) : buildMachO64Executable(*payload);
     }
     case NativeTarget::X86_64MacosMacho: {
-        X64Emitter emitter(ast, strings, sema, diags, X64Abi::SysVMacos, opts.emitObj);
+        X64Emitter emitter(ast, strings, sema, diags, X64Abi::SysVMacos, opts.emitObj, false,
+                           /*allowExternCalls=*/true, opts.extraLinkLibs, opts.rpaths, opts.dynamicLinker);
         auto payload = emitter.run();
         if (!payload) {
             return std::unexpected(payload.error());
