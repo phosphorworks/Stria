@@ -5524,6 +5524,615 @@ fn main() -> i32 needs Alloc {
         << rShortLoop.stderrText;
 }
 
+TEST(NativePerfParityTest, DirectSretInliningConstStrArrayAndOuterLoopHoistingRegressions)
+{
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_sret_stlf_hoist");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kParitySrc = R"(module sret_stlf_hoist_parity
+import std/io as io
+
+@flat
+struct Span {
+    file_id: u32,
+    off: u32,
+    len: u32,
+}
+
+@flat
+struct WideVal {
+    tag: u8,
+    a: u64,
+    b: u64,
+    c: u64,
+    flag: u8,
+}
+
+view struct OuterSpan {
+    span: Span,
+    name: Str,
+}
+
+struct Holder {
+    spans: Vec[Span],
+}
+
+const KEYWORDS: [Str; 5] = ["fn", "let", "var", "loop", "match"]
+
+fn span_new(file_id: u32, off: u32, len: u32) -> Span {
+    Span.{ file_id: file_id, off: off, len: len }
+}
+
+fn span_invalid() -> Span {
+    Span.{ file_id: 0u32, off: 0u32, len: 0u32 }
+}
+
+fn span_of(in h: Holder, idx: u32) -> Span {
+    let i = usize.from(idx)
+    if i >= Vec.len(h.spans) {
+        return span_invalid()
+    }
+    let s = h.spans[i]
+    span_new(s.file_id, s.off, s.len)
+}
+
+fn swap_span(s: Span) -> Span {
+    span_new(s.len, s.file_id, s.off)
+}
+
+fn pick_wide(k: u32) -> WideVal {
+    match k {
+        0u32 => WideVal.{ tag: 1u8, a: 10u64, b: 20u64, c: 30u64, flag: 0u8 },
+        1u32 => WideVal.{ tag: 2u8, a: 40u64, b: 50u64, c: 60u64, flag: 1u8 },
+        _ => WideVal.{ tag: 3u8, a: 70u64, b: 80u64, c: 90u64, flag: 0u8 },
+    }
+}
+
+fn kw_at(i: usize) -> Str {
+    KEYWORDS[i]
+}
+
+fn apply_fn(f: fn(u32, u32) -> Span, a: u32, b: u32) -> Span {
+    f(a, b)
+}
+
+fn mk_pair(a: u32, b: u32) -> Span {
+    span_new(a, b, a +% b)
+}
+
+fn clamp_cell(v: f32, limit: usize) -> usize {
+    if (limit == 0usize) or (!(v >= 0.0f32)) {
+        return 0usize
+    }
+    let mf = f32.from(limit)
+    if !(v < mf) {
+        return limit - 1usize
+    }
+    let ci = usize.from(i32.trunc(v))
+    if ci >= limit { limit - 1usize } else { ci }
+}
+
+struct GridSim {
+    next: Vec[i32],
+    px: Vec[f32],
+    py: Vec[f32],
+    vx: Vec[f32],
+    vy: Vec[f32],
+    head: Vec[i32],
+}
+
+fn run_outer_hoist(inout sim: GridSim, n: usize, cols: usize, rows: usize) -> u64 {
+    var acc: u64 = 0u64
+    for i in 0usize..n {
+        let xi = sim.px[i]
+        let yi = sim.py[i]
+        let cx = clamp_cell(xi, cols)
+        let cy = clamp_cell(yi, rows)
+        var sum: f32 = 0.0f32
+        var seen: u32 = 0u32
+        for ry in 0usize..3usize {
+            let ny = if ry == 0usize {
+                if cy == 0usize { rows - 1usize } else { cy - 1usize }
+            } else if ry == 1usize {
+                cy
+            } else {
+                if (cy + 1usize) == rows { 0usize } else { cy + 1usize }
+            }
+            let row_base = ny * cols
+            for rx in 0usize..3usize {
+                let nx = if rx == 0usize {
+                    if cx == 0usize { cols - 1usize } else { cx - 1usize }
+                } else if rx == 1usize {
+                    cx
+                } else {
+                    if (cx + 1usize) == cols { 0usize } else { cx + 1usize }
+                }
+                var cur = sim.head[row_base + nx]
+                loop {
+                    if (cur < 0) or (seen >= 8u32) {
+                        break
+                    }
+                    let j = usize.from(cur)
+                    cur = sim.next[j]
+                    if j == i {
+                        continue
+                    }
+                    let dx = sim.px[j] - xi
+                    let dy = sim.py[j] - yi
+                    sum = sum + dx + dy + sim.vx[j] + sim.vy[j]
+                    seen = seen + 1u32
+                }
+            }
+        }
+        let mag = f32.sqrt((sum * sum) + 1.0f32)
+        acc = acc +% u64.from(bitcast.[u32](mag)) +% u64.from(seen)
+    }
+    acc
+}
+
+// Negative hoisting test: mutating Vec via push/reassign inside outer loop must inhibit hoisting.
+fn run_mutating_outer(inout sim: GridSim) -> u64 needs Alloc {
+    var acc: u64 = 0u64
+    for step in 0usize..4usize {
+        var cur = sim.head[0usize]
+        var seen: u32 = 0u32
+        loop {
+            if (cur < 0) or (seen >= 4u32) {
+                break
+            }
+            let j = usize.from(cur)
+            cur = sim.next[j]
+            acc = acc +% u64.from(bitcast.[u32](sim.px[j] + sim.py[j]))
+            seen = seen + 1u32
+        }
+        let new_idx = i32.trunc(Vec.len(sim.next))
+        let prev_head = sim.head[0usize]
+        Vec.push(inout sim.next, prev_head)
+        Vec.push(inout sim.px, f32.from(step) + 10.0f32)
+        Vec.push(inout sim.py, f32.from(step) + 20.0f32)
+        Vec.push(inout sim.vx, 1.0f32)
+        Vec.push(inout sim.vy, 2.0f32)
+        sim.head[0usize] = new_idx
+    }
+    acc
+}
+
+// Negative unroll test: break/continue in tiny constant-bound loop must preserve exact semantics.
+fn tiny_for_exits() -> u32 {
+    var total: u32 = 0u32
+    for k in 0u32..3u32 {
+        if k == 1u32 {
+            continue
+        }
+        total = total +% (k *% 10u32) +% 1u32
+    }
+    for k in 0u32..3u32 {
+        if k == 2u32 {
+            break
+        }
+        total = total +% (k +% 5u32)
+    }
+    total
+}
+
+// Regression: unary `!` on constant comparison inside tiny unrolled `for` loop.
+fn tiny_for_neg_cond() -> u64 {
+    var acc: u64 = 0u64
+    for ui in 0u64..3u64 {
+        if !(ui == 1u64) {
+            acc = acc +% (ui +% 10u64)
+        }
+    }
+    acc
+}
+
+fn add_one_u32(x: u32) -> u32 {
+    x +% 1u32
+}
+
+// Regression: break/continue inside indirect call callee expression must inhibit tiny unroll.
+fn tiny_for_callee_exit() -> u32 {
+    let inc_fn: fn(u32) -> u32 = add_one_u32
+    var acc: u32 = 0u32
+    for k in 0u32..3u32 {
+        acc = acc +% ({
+            if k == 1u32 {
+                break
+            }
+            inc_fn
+        })(k)
+    }
+    for k in 0u32..3u32 {
+        acc = acc +% ({
+            if k == 1u32 {
+                continue
+            }
+            inc_fn
+        })(k)
+    }
+    acc
+}
+
+// Regression: small helper calling TGT_SIMD_OP (vec.floor) preserves promoted scalar GP args.
+fn simd_floor_helper(a: u64, b: u64, v: f32x4) -> u64 {
+    let fl = vec.floor(v)
+    let lane0 = bitcast.[u32](fl.x)
+    (a *% 3u64) +% b +% u64.from(lane0)
+}
+
+struct BigDrop {
+    items: Vec[u64],
+    f0: u64,
+    f1: u64,
+    f2: u64,
+    f3: u64,
+    f4: u64,
+    f5: u64,
+    f6: u64,
+    f7: u64,
+}
+
+// Regression: promoted scalar GP arg before >64B droppable move arg.
+fn take_gp_and_big(tag: u64, move big: BigDrop) -> u64 {
+    tag +% big.f0 +% big.f7 +% u64.from(Vec.len(big.items))
+}
+
+// Regression: promoted scalar GP arg before aggregate bitcast arg.
+fn take_gp_and_bitcast(tag: u64, arr: [u32; 4]) -> u64 {
+    tag +% u64.from(arr[0usize]) +% u64.from(arr[3usize])
+}
+
+// Classic 1-expression inline helper calling TGT_SIMD_OP for outer-hoist clobber regression.
+fn floor_lane0(v: f32x4) -> f32 {
+    vec.floor(v).x
+}
+
+// Regression: outer-loop Vec hoisting must handle classic inline SIMD floor without corrupting hoisted regs.
+fn run_outer_hoist_clobbers(inout sim: GridSim, n: usize) -> u64 {
+    var acc: u64 = 0u64
+    for i in 0usize..n {
+        let fl = floor_lane0(f32x4.new(sim.px[i] + 0.75f32, 1.5f32, 2.5f32, 3.5f32))
+        var cur = sim.head[i % Vec.len(sim.head)]
+        var seen: u32 = 0u32
+        var sum: f32 = fl
+        loop {
+            if (cur < 0) or (seen >= 4u32) {
+                break
+            }
+            let j = usize.from(cur)
+            cur = sim.next[j]
+            sum = sum + sim.px[j] + sim.py[j] + sim.vx[j] + sim.vy[j]
+            seen = seen + 1u32
+        }
+        acc = acc +% u64.from(bitcast.[u32](sum))
+    }
+    for i in 0usize..n {
+        let _ = u32.checked_div(u32.trunc(i) +% 10u32, 3u32)
+        let _ = i128.checked_add(i128.from(i), 7i128)
+        var cur = sim.head[i % Vec.len(sim.head)]
+        var seen: u32 = 0u32
+        var sum: f32 = 0.0f32
+        loop {
+            if (cur < 0) or (seen >= 4u32) {
+                break
+            }
+            let j = usize.from(cur)
+            cur = sim.next[j]
+            sum = sum + sim.px[j] + sim.py[j] + sim.vx[j] + sim.vy[j]
+            seen = seen + 1u32
+        }
+        acc = acc +% u64.from(bitcast.[u32](sum))
+    }
+    acc
+}
+
+fn main() -> i32 needs Alloc {
+    var h = Holder.{ spans: Vec.[Span].new() }
+    Vec.push(inout h.spans, span_new(1u32, 10u32, 5u32))
+    Vec.push(inout h.spans, span_new(2u32, 20u32, 8u32))
+
+    // Direct sret + aliasing self-assignment + nested struct literal + Option/match/Vec.pop.
+    var s = span_of(in h, 0u32)
+    s = swap_span(s)
+    s = Span.{ file_id: s.len, off: s.file_id, len: s.off }
+    let inv = span_of(in h, 99u32)
+    let outer = OuterSpan.{ span: span_of(in h, 1u32), name: kw_at(3usize) }
+    io.println(s.file_id)
+    io.println(s.off)
+    io.println(s.len)
+    io.println(inv.file_id +% inv.off +% inv.len)
+    io.println(outer.span.file_id +% outer.span.off +% outer.span.len)
+    io.println(outer.name)
+
+    // Wide 40-byte struct returned through match direct-to-sret.
+    let w0 = pick_wide(0u32)
+    let w1 = pick_wide(1u32)
+    let w2 = pick_wide(2u32)
+    io.println(u64.from(w0.tag) +% w0.a +% w1.b +% w2.c +% u64.from(w1.flag))
+
+    // Indirect fn pointer and capturing closure returning Span.
+    let fp: fn(u32, u32) -> Span = mk_pair
+    let fs = apply_fn(fp, 7u32, 9u32)
+    let bias: u32 = 100u32
+    let clo = |x: u32, y: u32| -> Span { span_new(x +% bias, y, x +% y) }
+    let cs = apply_fn(clo, 3u32, 4u32)
+    io.println(fs.file_id +% fs.off +% fs.len)
+    io.println(cs.file_id +% cs.off +% cs.len)
+
+    // Vec.pop into match direct-to-dest + const [Str; N] comparisons.
+    var nums = Vec.[u32].new()
+    Vec.push(inout nums, 11u32)
+    Vec.push(inout nums, 22u32)
+    var pop_sum: u32 = 0u32
+    loop {
+        match Vec.pop(inout nums) {
+            .Some(v) => { pop_sum = pop_sum +% v }
+            .None => { break }
+        }
+    }
+    io.println(pop_sum)
+    var kw_hits: u32 = 0u32
+    for ki in 0usize..5usize {
+        if (KEYWORDS[ki] == "loop") or (KEYWORDS[ki] == "match") {
+            kw_hits = kw_hits +% u32.trunc(ki) +% 1u32
+        }
+    }
+    io.println(kw_hits)
+
+    // Outer-loop Vec hoisting positive & negative tests + tiny-for exit semantics.
+    var sim = GridSim.{
+        next: Vec.[i32].new(),
+        px: Vec.[f32].new(),
+        py: Vec.[f32].new(),
+        vx: Vec.[f32].new(),
+        vy: Vec.[f32].new(),
+        head: Vec.[i32].new(),
+    }
+    Vec.resize(inout sim.head, 9usize, -1)
+    for i in 0usize..6usize {
+        let cell = i % 9usize
+        let prev_cell = sim.head[cell]
+        Vec.push(inout sim.next, prev_cell)
+        sim.head[cell] = i32.trunc(i)
+        Vec.push(inout sim.px, f32.from(i % 3usize) + 0.5f32)
+        Vec.push(inout sim.py, f32.from(i / 3usize) + 0.5f32)
+        Vec.push(inout sim.vx, 0.25f32 * f32.from(i))
+        Vec.push(inout sim.vy, -0.125f32 * f32.from(i))
+    }
+    io.println(run_outer_hoist(inout sim, 6usize, 3usize, 3usize))
+    io.println(run_outer_hoist_clobbers(inout sim, 6usize))
+    io.println(run_mutating_outer(inout sim))
+    io.println(tiny_for_exits())
+    io.println(tiny_for_neg_cond())
+    io.println(tiny_for_callee_exit())
+
+    // Promoted scalar GP arg regressions (SIMD floor helper, >64B droppable move, aggregate bitcast).
+    let a_gp: u64 = 17u64
+    let b_gp: u64 = 29u64
+    io.println(simd_floor_helper(a_gp, b_gp, f32x4.new(3.9f32, 1.2f32, -0.5f32, 4.1f32)))
+    var big = BigDrop.{
+        items: Vec.[u64].new(),
+        f0: 100u64,
+        f1: 1u64,
+        f2: 2u64,
+        f3: 3u64,
+        f4: 4u64,
+        f5: 5u64,
+        f6: 6u64,
+        f7: 200u64,
+    }
+    Vec.push(inout big.items, 99u64)
+    io.println(take_gp_and_big(a_gp +% 5u64, move big))
+    io.println(take_gp_and_bitcast(b_gp +% 7u64, bitcast.[[u32; 4]](f32x4.new(1.0f32, 2.0f32, 3.0f32, 4.0f32))))
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "sret_hoist.stria";
+    const auto natPath = guard.path() / "sret_hoist_nat";
+    const auto dbgPath = guard.path() / "sret_hoist_dbg";
+    const auto cPath = guard.path() / "sret_hoist_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kParitySrc));
+
+    const auto hasDwarfSections = [](const std::filesystem::path& binPath) {
+        std::string raw;
+        if (!readFileBytes(binPath, raw)) {
+            return false;
+        }
+        return raw.find(".debug_info") != std::string::npos && raw.find(".debug_line") != std::string::npos;
+    };
+
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string());
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult natBuild =
+            runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natPath.string()});
+        ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+        EXPECT_TRUE(natBuild.stderrText.empty()) << natBuild.stderrText;
+
+        const ProcResult dbgBuild =
+            runCommand({selfHost->native.string(), "build-native", "-g", srcPath.string(), "-o", dbgPath.string()});
+        ASSERT_EQ(dbgBuild.exitCode, 0) << dbgBuild.stderrText;
+        EXPECT_TRUE(dbgBuild.stderrText.empty()) << dbgBuild.stderrText;
+    }
+    EXPECT_TRUE(hasDwarfSections(dbgPath)) << "expected .debug_info and .debug_line in self-host -g binary";
+
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cPath.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natPath.string()});
+    const ProcResult dbgRun = runCommand({dbgPath.string()});
+    const ProcResult cRun = runCommand({cPath.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(dbgRun.exitCode, 0) << dbgRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+    EXPECT_TRUE(dbgRun.stderrText.empty()) << dbgRun.stderrText;
+    EXPECT_TRUE(cRun.stderrText.empty()) << cRun.stderrText;
+    ASSERT_FALSE(cRun.stdoutText.empty());
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+    EXPECT_EQ(dbgRun.stdoutText, cRun.stdoutText);
+    EXPECT_NE(cRun.stdoutText.find("10\n5\n1\n0\n30\nloop\n"), std::string::npos) << cRun.stdoutText;
+    EXPECT_NE(cRun.stdoutText.find("\n33\n9\n"), std::string::npos) << cRun.stdoutText;
+    EXPECT_NE(cRun.stdoutText.find("\n33\n22\n5\n"), std::string::npos) << cRun.stdoutText;
+    EXPECT_NE(cRun.stdoutText.find("\n323\n"), std::string::npos) << cRun.stdoutText;
+
+    // Bootstrap C++ EmitNative direct-to-sret parity (both without and with `-g` DWARF v5).
+    constexpr std::string_view kBootstrapDirectSretSrc = R"(module boot_sret_parity
+
+@flat
+struct Span {
+    file_id: u32,
+    off: u32,
+    len: u32,
+}
+
+@flat
+struct PairSpan {
+    first: Span,
+    second: Span,
+}
+
+fn span_new(file_id: u32, off: u32, len: u32) -> Span {
+    Span.{ file_id: file_id, off: off, len: len }
+}
+
+fn swap_span(s: Span) -> Span {
+    span_new(s.len, s.file_id, s.off)
+}
+
+fn pick_span(flag: bool, a: u32, b: u32) -> Span {
+    if flag {
+        return Span.{ file_id: a, off: b, len: a +% b }
+    }
+    span_new(b, a, a *% 2u32)
+}
+
+fn make_pair(a: u32, b: u32) -> PairSpan {
+    PairSpan.{ first: pick_span(true, a, b), second: pick_span(false, a, b) }
+}
+
+fn main() -> i32 {
+    var s = span_new(1u32, 10u32, 5u32)
+    s = swap_span(s)
+    s = Span.{ file_id: s.len, off: s.file_id, len: s.off }
+    let p = make_pair(3u32, 7u32)
+    if (s.file_id == 10u32) and (s.off == 5u32) and (s.len == 1u32) and
+        (p.first.file_id == 3u32) and (p.first.off == 7u32) and (p.first.len == 10u32) and
+        (p.second.file_id == 7u32) and (p.second.off == 3u32) and (p.second.len == 6u32) {
+        io.println("sret_ok")
+        return 0
+    }
+    io.println("sret_mismatch")
+    1
+}
+)";
+    const auto bootSrc = guard.path() / "boot_sret.stria";
+    const auto bootNat = guard.path() / "boot_sret_nat";
+    const auto bootDbg = guard.path() / "boot_sret_dbg";
+    const auto bootSelf = guard.path() / "boot_sret_self";
+    const auto bootC = guard.path() / "boot_sret_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(bootSrc, kBootstrapDirectSretSrc));
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult bootBuild =
+            runCommand({STRIA_BOOTSTRAP_BIN_PATH, "build-native", bootSrc.string(), "-o", bootNat.string()});
+        ASSERT_EQ(bootBuild.exitCode, 0) << bootBuild.stderrText;
+        EXPECT_TRUE(bootBuild.stderrText.empty()) << bootBuild.stderrText;
+
+        const ProcResult bootDbgBuild =
+            runCommand({STRIA_BOOTSTRAP_BIN_PATH, "build-native", "-g", bootSrc.string(), "-o", bootDbg.string()});
+        ASSERT_EQ(bootDbgBuild.exitCode, 0) << bootDbgBuild.stderrText;
+        EXPECT_TRUE(bootDbgBuild.stderrText.empty()) << bootDbgBuild.stderrText;
+
+        const ProcResult selfBootBuild =
+            runCommand({selfHost->native.string(), "build-native", bootSrc.string(), "-o", bootSelf.string()});
+        ASSERT_EQ(selfBootBuild.exitCode, 0) << selfBootBuild.stderrText;
+        EXPECT_TRUE(selfBootBuild.stderrText.empty()) << selfBootBuild.stderrText;
+    }
+    EXPECT_TRUE(hasDwarfSections(bootDbg)) << "expected .debug_info and .debug_line in bootstrap -g binary";
+
+    const ProcResult bootCBuild = runCommand({STRIA_BIN_PATH, "build", bootSrc.string(), "-o", bootC.string()});
+    ASSERT_EQ(bootCBuild.exitCode, 0) << bootCBuild.stderrText;
+
+    const ProcResult bootRun = runCommand({bootNat.string()});
+    const ProcResult bootDbgRun = runCommand({bootDbg.string()});
+    const ProcResult bootSelfRun = runCommand({bootSelf.string()});
+    const ProcResult bootCRun = runCommand({bootC.string()});
+    ASSERT_EQ(bootRun.exitCode, 0) << bootRun.stderrText;
+    ASSERT_EQ(bootDbgRun.exitCode, 0) << bootDbgRun.stderrText;
+    ASSERT_EQ(bootSelfRun.exitCode, 0) << bootSelfRun.stderrText;
+    ASSERT_EQ(bootCRun.exitCode, 0) << bootCRun.stderrText;
+    EXPECT_TRUE(bootRun.stderrText.empty()) << bootRun.stderrText;
+    EXPECT_TRUE(bootDbgRun.stderrText.empty()) << bootDbgRun.stderrText;
+    EXPECT_TRUE(bootSelfRun.stderrText.empty()) << bootSelfRun.stderrText;
+    EXPECT_TRUE(bootCRun.stderrText.empty()) << bootCRun.stderrText;
+    EXPECT_EQ(bootCRun.stdoutText, "sret_ok\n");
+    EXPECT_EQ(bootRun.stdoutText, bootCRun.stdoutText);
+    EXPECT_EQ(bootDbgRun.stdoutText, bootCRun.stdoutText);
+    EXPECT_EQ(bootSelfRun.stdoutText, bootCRun.stdoutText);
+
+    // Negative OOB test: mutating an outer index inside a tiny unrolled `for` loop must invalidate pre-loop BCE.
+    constexpr std::string_view kUnrollBceOobSrc = R"(module unroll_bce_oob
+fn run(xs: view [u32]) -> u32 {
+    var idx: usize = 0usize
+    var acc: u32 = 0u32
+    for k in 0usize..3usize {
+        if k == 0usize {
+            acc = acc +% 1u32
+        }
+        acc = acc +% xs[idx]
+        idx = idx + 1usize
+    }
+    acc
+}
+fn main() -> i32 {
+    let arr: [u32; 2] = [10u32, 20u32]
+    i32.trunc(run(Slice.as_view(arr)))
+}
+)";
+    const auto bceOobSrc = guard.path() / "unroll_bce_oob.stria";
+    const auto bceOobNat = guard.path() / "unroll_bce_oob_nat";
+    ASSERT_TRUE(StriaTest::writeTextFile(bceOobSrc, kUnrollBceOobSrc));
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult b =
+            runCommand({selfHost->native.string(), "build-native", bceOobSrc.string(), "-o", bceOobNat.string()});
+        ASSERT_EQ(b.exitCode, 0) << b.stderrText;
+        EXPECT_TRUE(b.stderrText.empty()) << b.stderrText;
+    }
+    const ProcResult bceOobRun = runCommand({bceOobNat.string()});
+    EXPECT_NE(bceOobRun.exitCode, 0);
+    EXPECT_NE(bceOobRun.stderrText.find("stria trap: index out of bounds"), std::string::npos) << bceOobRun.stderrText;
+
+    // Negative OOB test: const [Str; N] PIC .rodata table lookup still traps on out-of-bounds index.
+    constexpr std::string_view kConstStrOobSrc = R"(module const_str_arr_oob
+const KWS: [Str; 3] = ["a", "bb", "ccc"]
+fn get_kw(i: usize) -> Str { KWS[i] }
+fn main() -> i32 {
+    let s = get_kw(3usize)
+    if s == "a" { 1 } else { 0 }
+}
+)";
+    const auto oobSrc = guard.path() / "const_str_oob.stria";
+    const auto oobNat = guard.path() / "const_str_oob_nat";
+    ASSERT_TRUE(StriaTest::writeTextFile(oobSrc, kConstStrOobSrc));
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult b =
+            runCommand({selfHost->native.string(), "build-native", oobSrc.string(), "-o", oobNat.string()});
+        ASSERT_EQ(b.exitCode, 0) << b.stderrText;
+        EXPECT_TRUE(b.stderrText.empty()) << b.stderrText;
+    }
+    const ProcResult oobRun = runCommand({oobNat.string()});
+    EXPECT_NE(oobRun.exitCode, 0);
+    EXPECT_NE(oobRun.stderrText.find("stria trap: index out of bounds"), std::string::npos) << oobRun.stderrText;
+}
+
 #endif
 
 } // namespace NativePerfParityDetail

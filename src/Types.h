@@ -434,6 +434,7 @@ public:
     bool isInteriorMut(TypeId id) const;
     bool isSend(TypeId id) const;
     bool isShare(TypeId id) const;
+    bool containsShaderOnlyHandle(TypeId id) const;
     TypeLayout layoutOf(TypeId id) const;
     StructLayout structLayoutOf(TypeId id) const;
     uint64_t packedBitWidthOf(TypeId id) const;
@@ -588,6 +589,7 @@ public:
     void invalidatePropertyCache();
 
 private:
+    friend struct TypePropEvaluator;
     TypeId pushType(TypeKind kind, uint32_t payloadIdx = 0);
     bool cachedProp(TypeId id, uint32_t validBit, uint32_t valBit, bool (*compute)(const TypePool&, TypeId)) const;
 

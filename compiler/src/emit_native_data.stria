@@ -1668,3 +1668,66 @@ pub fn emit_const_value(
     x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, slot)
     true
 }
+
+// Emits or retrieves a PIC .rodata table of (back_delta: u32, len: u32) pairs.
+// Indexes a compile-time `[Str; N]` constant array without materializing it on the stack.
+pub fn get_or_emit_const_str_array_rodata(
+    inout em: emit_native_model.NativeEmitter,
+    in sr: sema.SemaResult,
+    const_idx: usize,
+) -> (u32, u64) needs Alloc {
+    if (const_idx >= Vec.len(sr.consts)) or (const_idx >= Vec.len(em.const_str_arr_rodata_offs)) {
+        return (x86_64.INVALID_POS, 0u64)
+    }
+    let cty = emit_native_model.unwrap_distinct(sr.types, sr.consts[const_idx].ty)
+    if types.kind_of(sr.types, cty) != types.TK_ARRAY {
+        return (x86_64.INVALID_POS, 0u64)
+    }
+    let arr = sr.types.arrays[usize.from(types.payload_of(sr.types, cty))]
+    let ety = emit_native_model.unwrap_distinct(sr.types, arr.elem)
+    if (types.kind_of(sr.types, ety) != types.TK_STR) or (arr.length == 0u64) or (arr.length > 1048576u64) {
+        return (x86_64.INVALID_POS, 0u64)
+    }
+    let cached = em.const_str_arr_rodata_offs[const_idx]
+    if cached != x86_64.INVALID_POS {
+        return (cached, arr.length)
+    }
+    let vi = usize.from(sr.consts[const_idx].val_idx)
+    if vi >= Vec.len(sr.const_vals) {
+        return (x86_64.INVALID_POS, 0u64)
+    }
+    let cv = sr.const_vals[vi]
+    if (cv.kind != sema.CV_ARRAY) or (u64.from(cv.elem_count) != arr.length) {
+        return (x86_64.INVALID_POS, 0u64)
+    }
+    let elem_n = usize.from(cv.elem_count)
+    for i in 0usize..elem_n {
+        let ev_idx = usize.from(cv.elem_start) + i
+        if ev_idx >= Vec.len(sr.const_elems) {
+            return (x86_64.INVALID_POS, 0u64)
+        }
+        let ev = usize.from(sr.const_elems[ev_idx])
+        if (ev >= Vec.len(sr.const_vals)) or (sr.const_vals[ev].kind != sema.CV_STR) {
+            return (x86_64.INVALID_POS, 0u64)
+        }
+    }
+    var offs = Vec.[u32].with_capacity(elem_n)
+    var lens = Vec.[u32].with_capacity(elem_n)
+    for i in 0usize..elem_n {
+        let ev = usize.from(sr.const_elems[usize.from(cv.elem_start) + i])
+        let sidx = usize.from(sr.const_vals[ev].str_idx)
+        let s = if sidx < Vec.len(sr.const_strs) { String.as_str(sr.const_strs[sidx]) } else { "" }
+        let ro = emit_native_model.add_rodata_cstr(inout em, s)
+        Vec.push(inout offs, ro.off)
+        Vec.push(inout lens, ro.len)
+    }
+    emit_native_model.align_rodata(inout em, 8usize)
+    let tbl_off = u32.trunc(Vec.len(em.rodata))
+    for i in 0usize..elem_n {
+        let delta = tbl_off - offs[i]
+        write_le_bytes(inout em.rodata, u64.from(delta), 4usize)
+        write_le_bytes(inout em.rodata, u64.from(lens[i]), 4usize)
+    }
+    em.const_str_arr_rodata_offs[const_idx] = tbl_off
+    (tbl_off, arr.length)
+}
