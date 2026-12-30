@@ -69,12 +69,20 @@ struct IrQueryOptions
     std::string moduleFilter;
 };
 
+struct ShaderQueryOptions
+{
+    std::string path;
+    std::string shaderFilter;
+    std::string moduleFilter;
+};
+
 QueryResult querySymbols(const SymbolsQueryOptions& opts);
 QueryResult queryType(const TypeQueryOptions& opts);
 QueryResult queryLayout(const LayoutQueryOptions& opts);
 QueryResult queryCapTrace(const CapTraceQueryOptions& opts);
 QueryResult queryHeader(const HeaderQueryOptions& opts);
 QueryResult queryIr(const IrQueryOptions& opts);
+QueryResult queryShader(const ShaderQueryOptions& opts);
 QueryResult queryCheck(const std::string& path);
 
 } // namespace Stria

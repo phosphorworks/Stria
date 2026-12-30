@@ -4,10 +4,13 @@
 #include "EmitWasm32.h"
 
 #include "NativeUtil.h"
+#include "Rvsdg.h"
+#include "SpirvEmit.h"
 
 #include <algorithm>
 #include <bit>
 #include <limits>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -117,6 +120,172 @@ public:
 
     std::expected<std::vector<uint8_t>, std::string> run()
     {
+        // Compute host-only reachability from main and entry-module pub functions, excluding shader bodies.
+        std::vector<uint8_t> reachableFn(m_sema.fns.size(), 0U);
+        std::vector<size_t> worklist;
+        auto markHostFn = [&](size_t fidx) {
+            if (fidx >= m_sema.fns.size() || reachableFn[fidx] != 0U) {
+                return;
+            }
+            const auto& f = m_sema.fns[fidx];
+            if (!f.hasBody || f.isKernel || f.hasShaderHandleParam) {
+                return;
+            }
+            reachableFn[fidx] = 1U;
+            worklist.push_back(fidx);
+        };
+        if (m_sema.entryMainFnIdx < m_sema.fns.size()) {
+            markHostFn(m_sema.entryMainFnIdx);
+        }
+        for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
+            const auto& fn = m_sema.fns[fi];
+            if (fn.moduleId == m_sema.entryModuleId && fn.isPub && !fn.isGenericInst && !fn.isImplMethod) {
+                markHostFn(fi);
+            }
+        }
+        if (worklist.empty()) {
+            for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
+                markHostFn(fi);
+            }
+        }
+        auto walkAst = [&](auto&& self, NodeId nid) -> void {
+            if (nid == kInvalidNode || nid >= m_ast.kinds.size()) {
+                return;
+            }
+            if (nid < m_sema.nodeTargetKinds.size() && nid < m_sema.nodeTargets.size()) {
+                const auto tk = m_sema.nodeTargetKinds[nid];
+                if (tk == TargetKind::Fn || tk == TargetKind::FnValue) {
+                    markHostFn(m_sema.nodeTargets[nid]);
+                }
+            }
+            const NodeKind nk = m_ast.kinds[nid];
+            switch (nk) {
+            case NodeKind::Block:
+            case NodeKind::TupleExpr:
+            case NodeKind::ArrayExpr: {
+                const uint32_t s = m_ast.a[nid];
+                const uint32_t c = m_ast.b[nid];
+                for (uint32_t i = 0; i < c; ++i) {
+                    self(self, m_ast.listPool[s + i]);
+                }
+                break;
+            }
+            case NodeKind::LetStmt:
+                self(self, m_ast.c[nid]);
+                break;
+            case NodeKind::VarStmt:
+                self(self, m_ast.b[nid]);
+                break;
+            case NodeKind::AssignStmt:
+            case NodeKind::BinaryExpr:
+            case NodeKind::CoalesceExpr:
+            case NodeKind::RangeExpr:
+            case NodeKind::IndexExpr:
+            case NodeKind::CatchExpr:
+                self(self, m_ast.a[nid]);
+                self(self, m_ast.b[nid]);
+                break;
+            case NodeKind::ForStmt:
+                self(self, m_ast.b[nid]);
+                self(self, m_ast.c[nid]);
+                break;
+            case NodeKind::IfExpr:
+                self(self, m_ast.a[nid]);
+                self(self, m_ast.b[nid]);
+                self(self, m_ast.c[nid]);
+                break;
+            case NodeKind::MatchExpr: {
+                self(self, m_ast.c[nid]);
+                const uint32_t s = m_ast.a[nid];
+                const uint32_t c = m_ast.b[nid];
+                for (uint32_t i = 0; i < c; ++i) {
+                    const NodeId arm = m_ast.listPool[s + i];
+                    if (arm != kInvalidNode && arm < m_ast.kinds.size()) {
+                        self(self, m_ast.b[arm]);
+                        self(self, m_ast.c[arm]);
+                    }
+                }
+                break;
+            }
+            case NodeKind::StructLitExpr: {
+                const uint32_t s = m_ast.a[nid];
+                const uint32_t c = m_ast.b[nid];
+                for (uint32_t i = 0; i < c; ++i) {
+                    const NodeId fi = m_ast.listPool[s + i];
+                    if (fi != kInvalidNode && fi < m_ast.kinds.size()) {
+                        self(self, m_ast.a[fi]);
+                    }
+                }
+                break;
+            }
+            case NodeKind::CallExpr: {
+                self(self, m_ast.c[nid]);
+                const uint32_t s = m_ast.a[nid];
+                const uint32_t c = m_ast.b[nid];
+                for (uint32_t i = 0; i < c; ++i) {
+                    const NodeId arg = m_ast.listPool[s + i];
+                    if (arg != kInvalidNode && arg < m_ast.kinds.size()) {
+                        self(self, m_ast.a[arg]);
+                    }
+                }
+                break;
+            }
+            case NodeKind::WithStmt: {
+                const uint32_t s = m_ast.a[nid];
+                const uint32_t c = m_ast.b[nid];
+                for (uint32_t i = 0; i < c; ++i) {
+                    const NodeId b = m_ast.listPool[s + i];
+                    if (b != kInvalidNode && b < m_ast.kinds.size()) {
+                        self(self, m_ast.a[b]);
+                    }
+                }
+                self(self, m_ast.c[nid]);
+                break;
+            }
+            case NodeKind::GenericApplyExpr:
+                self(self, m_ast.c[nid]);
+                break;
+            case NodeKind::LambdaExpr:
+                self(self, m_ast.d[nid]);
+                break;
+            case NodeKind::UnaryExpr:
+            case NodeKind::MoveExpr:
+            case NodeKind::FieldExpr:
+            case NodeKind::TupleIndexExpr:
+            case NodeKind::TryExpr:
+            case NodeKind::FailExpr:
+            case NodeKind::ReturnStmt:
+            case NodeKind::BreakStmt:
+            case NodeKind::ExprStmt:
+            case NodeKind::DeferStmt:
+            case NodeKind::ErrDeferStmt:
+            case NodeKind::TrustExpr:
+            case NodeKind::LoopExpr:
+            case NodeKind::ScopeStmt:
+                self(self, m_ast.a[nid]);
+                break;
+            case NodeKind::WeakStmt:
+                self(self, m_ast.a[nid]);
+                self(self, m_ast.b[nid]);
+                self(self, m_ast.c[nid]);
+                break;
+            default:
+                break;
+            }
+        };
+        for (size_t wi = 0; wi < worklist.size(); ++wi) {
+            const auto& f = m_sema.fns[worklist[wi]];
+            if (f.declNode < m_ast.d.size()) {
+                walkAst(walkAst, m_ast.d[f.declNode]);
+            }
+            for (NodeId r : f.requiresExprs) {
+                walkAst(walkAst, r);
+            }
+            for (NodeId e : f.ensuresExprs) {
+                walkAst(walkAst, e);
+            }
+        }
+
         // Map emitted functions (index in sema.fns -> Wasm function index).
         std::vector<size_t> emittedFns;
         m_wasmFnIndex.assign(m_sema.fns.size(), std::numeric_limits<uint32_t>::max());
@@ -124,12 +293,12 @@ public:
 
         for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
             const auto& fn = m_sema.fns[fi];
-            if (!fn.hasBody) {
+            if (!fn.hasBody || fn.isKernel || fn.hasShaderHandleParam || reachableFn[fi] == 0U) {
                 continue;
             }
-            if (fn.isExternC || fn.isOverlayWrapper || fn.isKernel || fn.hasShaderHandleParam || fn.isCppBridge) {
+            if (fn.isExternC || fn.isOverlayWrapper || fn.isCppBridge) {
                 fail(m_ast.spans[fn.declNode],
-                     std::string(targetTag()) + " backend does not support extern/kernel/C++ bridge functions");
+                     std::string(targetTag()) + " backend does not support extern/C++ bridge functions");
                 return std::unexpected(m_errorMsg);
             }
             m_wasmFnIndex[fi] = static_cast<uint32_t>(emittedFns.size());
@@ -408,6 +577,8 @@ private:
     std::vector<bool> m_fnHasSret;
     std::vector<uint8_t> m_dataSeg;
     std::unordered_map<uint32_t, uint32_t> m_embedHeaderAddr;
+    std::unique_ptr<RvsdgModule> m_rvsdg;
+    std::unordered_map<uint32_t, uint32_t> m_kernelSpirvHeaderAddr;
     uint32_t m_allocFnIdx = 0;
     uint32_t m_freeFnIdx = 0;
     uint32_t m_reallocFnIdx = 0;
@@ -3819,6 +3990,66 @@ private:
         return headerAddr;
     }
 
+    bool internKernelSpirvSliceHeader(NodeId id, uint32_t kIdx, uint32_t& outHeaderAddr)
+    {
+        if (const auto it = m_kernelSpirvHeaderAddr.find(kIdx); it != m_kernelSpirvHeaderAddr.end()) {
+            outHeaderAddr = it->second;
+            return true;
+        }
+        if (kIdx >= m_sema.kernels.size()) {
+            fail(m_ast.spans[id], std::string("invalid shader index for SPIR-V emission in ") + targetTag());
+            return false;
+        }
+        if (!m_rvsdg) {
+            m_rvsdg = std::make_unique<RvsdgModule>(buildAndOptimizeRvsdg(m_ast, m_strings, m_sema));
+        }
+        const uint32_t kFnIdx = m_sema.kernels[kIdx].fnIdx;
+        uint32_t rvsdgIdx = std::numeric_limits<uint32_t>::max();
+        for (uint32_t ri = 0; ri < static_cast<uint32_t>(m_rvsdg->functions.size()); ++ri) {
+            if (m_rvsdg->functions[ri].fnIdx == kFnIdx) {
+                rvsdgIdx = ri;
+                break;
+            }
+        }
+        if (rvsdgIdx == std::numeric_limits<uint32_t>::max()) {
+            fail(m_ast.spans[id], std::string("failed to locate lowered RVSDG for shader in ") + targetTag());
+            return false;
+        }
+        const SpirvEmitResult spv = emitKernelSpirv(*m_rvsdg, rvsdgIdx, m_sema, m_strings);
+        if (!spv.ok) {
+            fail(m_ast.spans[id], spv.error.empty() ? "failed to emit SPIR-V binary for shader" : spv.error);
+            return false;
+        }
+
+        const uint32_t ps = ptrSize();
+        const uint32_t wordAlign = std::max<uint32_t>(4U, ps);
+        auto padTo = [&](uint32_t align) {
+            while ((m_dataSeg.size() % align) != 0U) {
+                m_dataSeg.push_back(0U);
+            }
+        };
+        auto appendPtrWord = [&](uint64_t val) {
+            for (uint32_t b = 0U; b < ps; ++b) {
+                m_dataSeg.push_back(static_cast<uint8_t>((val >> (b * 8U)) & 0xFFULL));
+            }
+        };
+        padTo(wordAlign);
+        const uint32_t dataAddr = 1024U + static_cast<uint32_t>(m_dataSeg.size());
+        for (uint32_t w : spv.words) {
+            m_dataSeg.push_back(static_cast<uint8_t>(w & 0xFFU));
+            m_dataSeg.push_back(static_cast<uint8_t>((w >> 8U) & 0xFFU));
+            m_dataSeg.push_back(static_cast<uint8_t>((w >> 16U) & 0xFFU));
+            m_dataSeg.push_back(static_cast<uint8_t>((w >> 24U) & 0xFFU));
+        }
+        padTo(ps);
+        const uint32_t headerAddr = 1024U + static_cast<uint32_t>(m_dataSeg.size());
+        appendPtrWord(static_cast<uint64_t>(dataAddr));
+        appendPtrWord(static_cast<uint64_t>(spv.words.size()));
+        m_kernelSpirvHeaderAddr[kIdx] = headerAddr;
+        outHeaderAddr = headerAddr;
+        return true;
+    }
+
     bool emitEmbedValue(NodeId id, uint32_t embedId)
     {
         if (embedId >= m_sema.embeddedAssets.size()) {
@@ -5171,6 +5402,20 @@ private:
             }
             ptrConst(0U);
             return true;
+        }
+
+        if (tk == TargetKind::KernelSpirv) {
+            uint32_t headerAddr = 0U;
+            if (!internKernelSpirvSliceHeader(id, target, headerAddr)) {
+                return false;
+            }
+            ptrConst(static_cast<uint64_t>(headerAddr));
+            return true;
+        }
+
+        if (tk == TargetKind::KernelDispatchCpu) {
+            fail(m_ast.spans[id], std::string(targetTag()) + " backend does not support 'Shader.dispatch_cpu'");
+            return false;
         }
 
         if (tk == TargetKind::SliceLen || tk == TargetKind::SliceAsView || tk == TargetKind::SliceAsMut

@@ -1148,7 +1148,7 @@ TEST(SelfHostToolingTest, McpEndToEndNdjsonAndFramedSessions)
     EXPECT_TRUE(serverName != nullptr && serverName->kind == JsonValue::Kind::String && serverName->strVal == "stria");
     EXPECT_NE(findPath(findResponseById(msgs, 2), {"result"}), nullptr);
 
-    // Verify tools/list returns the exact 8 tools matching the bootstrap MCP server.
+    // Verify tools/list returns the exact 9 tools matching the bootstrap MCP server.
     const JsonValue* toolsArr = findPath(findResponseById(msgs, 3), {"result", "tools"});
     EXPECT_TRUE(toolsArr != nullptr && toolsArr->kind == JsonValue::Kind::Array);
     if (toolsArr != nullptr && toolsArr->kind == JsonValue::Kind::Array) {
@@ -1162,8 +1162,8 @@ TEST(SelfHostToolingTest, McpEndToEndNdjsonAndFramedSessions)
             }
         }
         const std::vector<std::string> expectedTools = {
-            "stria_check",           "stria_query_symbols", "stria_query_type", "stria_query_layout",
-            "stria_query_cap_trace", "stria_query_c",       "stria_query_cpp",  "stria_query_ir",
+            "stria_check",   "stria_query_symbols", "stria_query_type", "stria_query_layout", "stria_query_cap_trace",
+            "stria_query_c", "stria_query_cpp",     "stria_query_ir",   "stria_query_shader",
         };
         EXPECT_EQ(names, expectedTools);
     }

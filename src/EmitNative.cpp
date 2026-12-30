@@ -612,6 +612,57 @@ public:
         u8(imm);
     }
 
+    void sarRI8(uint8_t r, uint8_t imm, bool is64)
+    {
+        rex(is64, 0U, r);
+        u8(0xC1U);
+        modrm(3U, 7U, r);
+        u8(imm);
+    }
+
+    void stmxcsr(uint8_t base, int32_t disp)
+    {
+        rex(false, 0U, base);
+        u8(0x0FU);
+        u8(0xAEU);
+        memDisp(3U, base, disp);
+    }
+
+    void ldmxcsr(uint8_t base, int32_t disp)
+    {
+        rex(false, 0U, base);
+        u8(0x0FU);
+        u8(0xAEU);
+        memDisp(2U, base, disp);
+    }
+
+    void bsrRR(uint8_t dst, uint8_t src, bool is64)
+    {
+        rex(is64, dst, src);
+        u8(0x0FU);
+        u8(0xBDU);
+        modrm(3U, dst, src);
+    }
+
+    void bsfRR(uint8_t dst, uint8_t src, bool is64)
+    {
+        rex(is64, dst, src);
+        u8(0x0FU);
+        u8(0xBCU);
+        modrm(3U, dst, src);
+    }
+
+    void roundScalar(uint8_t dst, uint8_t src, uint8_t imm, bool is64)
+    {
+        u8(0x66U);
+        rex(false, dst, src);
+        u8(0x0FU);
+        u8(0x3AU);
+        u8(is64 ? 0x0BU : 0x0AU);
+        modrm(3U, dst, src);
+        u8(imm);
+    }
+
     void leaRipRw(uint8_t dst, uint32_t rwOff)
     {
         rex(true, dst, 0U);
@@ -1232,6 +1283,15 @@ private:
                         outEdges.push_back(callee);
                     }
                 }
+                if (nk == NodeKind::CallExpr && ntk == TargetKind::KernelDispatchCpu) {
+                    const uint32_t kIdx = m_sema.nodeTargets[nid];
+                    if (kIdx < m_sema.kernels.size()) {
+                        const uint32_t kFnIdx = m_sema.kernels[kIdx].fnIdx;
+                        if (kFnIdx < m_sema.fns.size()) {
+                            outEdges.push_back(kFnIdx);
+                        }
+                    }
+                }
                 if (nk == NodeKind::LambdaExpr && ntk == TargetKind::Lambda) {
                     const uint32_t lid = m_sema.nodeTargets[nid];
                     if (lid < m_sema.lambdas.size()) {
@@ -1403,7 +1463,7 @@ private:
             if (fn.isExternC && m_allowExternCalls) {
                 continue;
             }
-            if (!fn.hasBody || fn.isKernel || fn.hasShaderHandleParam || skipFn[fi] != 0U) {
+            if (!fn.hasBody || fn.hasShaderHandleParam || skipFn[fi] != 0U) {
                 continue;
             }
             if (fn.isExternC || fn.isOverlayWrapper || fn.isCppBridge) {
@@ -1490,6 +1550,7 @@ private:
     TypeId m_destTy = kErrorType;
     bool m_destUsed = false;
     bool m_isEntryMain = false;
+    bool m_inKernel = false;
     TypeId m_curRetTy = kUnitType;
     TypeId m_curErrTy = kErrorType;
     std::vector<LoopTarget> m_loops;
@@ -2567,6 +2628,21 @@ private:
             m_cb.movqXmmGp(0U, kRax);
             return;
         }
+        if (m_sema.types.isBoolVec(u)) {
+            const uint32_t lanes = m_sema.types.simdVecInfo(u).lanes;
+            if (lanes == 4U) {
+                m_cb.movRM32(kRax, base, disp);
+            } else if (lanes == 2U) {
+                m_cb.movzxRM16(kRax, base, disp);
+            } else {
+                m_cb.movzxRM16(kRax, base, disp);
+                m_cb.movzxRM8(kR11, base, disp + 2);
+                m_cb.shlRI8(kR11, 16U, false);
+                m_cb.orRR(kRax, kR11, false);
+            }
+            m_cb.movdXmmGp(0U, kRax);
+            return;
+        }
         if (isFloat(u)) {
             if (m_sema.types.kindOf(u) == TypeKind::F32) {
                 m_cb.movRM32(kRax, base, disp);
@@ -2620,6 +2696,21 @@ private:
         if (isSimd64(u)) {
             m_cb.movqGpXmm(kRax, 0U);
             m_cb.movMR64(base, disp, kRax);
+            return;
+        }
+        if (m_sema.types.isBoolVec(u)) {
+            const uint32_t lanes = m_sema.types.simdVecInfo(u).lanes;
+            m_cb.movdGpXmm(kRax, 0U);
+            if (lanes == 4U) {
+                m_cb.movMR32(base, disp, kRax);
+            } else if (lanes == 2U) {
+                m_cb.movMR16(base, disp, kRax);
+            } else {
+                m_cb.movMR16(base, disp, kRax);
+                m_cb.movRR(kR11, kRax, false);
+                m_cb.shrRI8(kR11, 16U, false);
+                m_cb.movMR8(base, disp + 2, kR11);
+            }
             return;
         }
         if (isFloat(u)) {
@@ -2844,11 +2935,25 @@ private:
         m_destTy = kErrorType;
         m_destUsed = false;
         m_isEntryMain = (fi == m_sema.entryMainFnIdx);
+        m_inKernel = fn.isKernel;
         m_epilogueLabel = m_cb.newLabel();
 
-        if (m_abi != X64Abi::Win64 && (fn.params.size() + (m_hasSret ? 1U : 0U)) > 6U) {
-            fail(m_ast.spans[fn.declNode], "x86-64 backend exceeded register parameter limit for SysV ABI");
-            return false;
+        if (m_abi != X64Abi::Win64) {
+            size_t gpNeeded = m_hasSret ? 1U : 0U;
+            size_t fpNeeded = 0U;
+            for (const auto& p : fn.params) {
+                const bool byPtr = (p.mode == ParamMode::Inout) || isAggregate(p.type);
+                if (!byPtr && (isFloat(p.type) || isSimdVec(p.type))) {
+                    ++fpNeeded;
+                } else {
+                    ++gpNeeded;
+                }
+            }
+            if (gpNeeded > 6U || fpNeeded > 8U) {
+                fail(m_ast.spans[fn.declNode], "x86-64 backend exceeded register parameter limit for SysV ABI");
+                m_inKernel = false;
+                return false;
+            }
         }
 
         if (m_hasSret) {
@@ -2910,6 +3015,7 @@ private:
         if (!emitExpr(body, !isUnitOrNever(m_curRetTy))) {
             m_destMode = 0U;
             m_destUsed = false;
+            m_inKernel = false;
             m_curDbgFunc = nullptr;
             m_pendingPrologueEnd = false;
             return false;
@@ -2952,6 +3058,7 @@ private:
         m_cb.movRR(kRsp, kRbp, true);
         m_cb.popReg(kRbp);
         m_cb.ret();
+        m_inKernel = false;
 
         m_frameBytes = alignUpU32(m_frameBytes, 16U);
         m_cb.patchSubRsp(framePatchOff, m_frameBytes);
@@ -3113,6 +3220,7 @@ private:
         m_cb.movRR(kRsp, kRbp, true);
         m_cb.popReg(kRbp);
         m_cb.ret();
+        m_inKernel = false;
 
         m_frameBytes = alignUpU32(m_frameBytes, 16U);
         m_cb.patchSubRsp(framePatchOff, m_frameBytes);
@@ -3250,6 +3358,57 @@ private:
             }
             const TypeId baseTy = unwrapDistinct(m_sema.nodeTypes[base]);
             const TypeKind bk = m_sema.types.kindOf(baseTy);
+            if (m_sema.types.isMatrix(baseTy)) {
+                const uint32_t dim = m_sema.types.matrixDim(baseTy);
+                const uint32_t colStride = (dim == 2U) ? 8U : 16U;
+                const NodeKind baseK = m_ast.kinds[base];
+                const bool baseIsPlace =
+                    (baseK == NodeKind::IdentExpr && m_sema.nodeTargetKinds[base] == TargetKind::Local)
+                    || baseK == NodeKind::FieldExpr || baseK == NodeKind::IndexExpr
+                    || baseK == NodeKind::TupleIndexExpr;
+                if (baseIsPlace) {
+                    if (!emitPlaceAddr(base, kR10)) {
+                        return false;
+                    }
+                } else {
+                    if (!emitExpr(base, true)) {
+                        return false;
+                    }
+                    m_cb.movRR(kR10, kRax, true);
+                }
+                m_cb.pushAligned(kR10);
+                if (!emitExpr(idxNode, true)) {
+                    return false;
+                }
+                m_cb.popAligned(kR10);
+                m_cb.movRI64(kR11, dim);
+                m_cb.cmpRR(kRax, kR11, true);
+                const uint32_t okLbl = m_cb.newLabel();
+                if (m_inKernel) {
+                    const uint32_t doneLbl = m_cb.newLabel();
+                    m_cb.jccLabel(kCcB, okLbl);
+                    const int32_t oobSlot = allocSlot(16U, 16U);
+                    m_cb.leaRM(kR10, kRbp, oobSlot);
+                    memzeroConst(kR10, 16U);
+                    m_cb.movRR(dstReg, kR10, true);
+                    m_cb.jmpLabel(doneLbl);
+                    m_cb.bindLabel(okLbl);
+                    m_cb.movRI64(kR11, colStride);
+                    m_cb.imulRR(kRax, kR11, true);
+                    m_cb.addRR(kR10, kRax, true);
+                    m_cb.movRR(dstReg, kR10, true);
+                    m_cb.bindLabel(doneLbl);
+                    return true;
+                }
+                m_cb.jccLabel(kCcB, okLbl);
+                m_cb.ud2();
+                m_cb.bindLabel(okLbl);
+                m_cb.movRI64(kR11, colStride);
+                m_cb.imulRR(kRax, kR11, true);
+                m_cb.addRR(kR10, kRax, true);
+                m_cb.movRR(dstReg, kR10, true);
+                return true;
+            }
             if (bk == TypeKind::ViewSlice || bk == TypeKind::Str) {
                 if (!emitExpr(base, true)) {
                     return false;
@@ -3262,11 +3421,31 @@ private:
                 m_cb.movRM64(kR11, kR10, 8);
                 m_cb.cmpRR(kRax, kR11, true);
                 const uint32_t okLbl = m_cb.newLabel();
+                const uint32_t elemSz = (bk == TypeKind::Str) ? 1U : typeSize(m_sema.types.viewSliceInfo(baseTy).elem);
+                if (m_inKernel && bk == TypeKind::ViewSlice) {
+                    const uint32_t doneLbl = m_cb.newLabel();
+                    m_cb.jccLabel(kCcB, okLbl);
+                    const uint32_t oobSz = std::max<uint32_t>(elemSz, 8U);
+                    const int32_t oobSlot = allocSlot(oobSz, 16U);
+                    m_cb.leaRM(kR10, kRbp, oobSlot);
+                    memzeroConst(kR10, oobSz);
+                    m_cb.movRR(dstReg, kR10, true);
+                    m_cb.jmpLabel(doneLbl);
+                    m_cb.bindLabel(okLbl);
+                    m_cb.movRM64(kR10, kR10, 0);
+                    if (elemSz != 1U) {
+                        m_cb.movRI64(kR11, elemSz);
+                        m_cb.imulRR(kRax, kR11, true);
+                    }
+                    m_cb.addRR(kR10, kRax, true);
+                    m_cb.movRR(dstReg, kR10, true);
+                    m_cb.bindLabel(doneLbl);
+                    return true;
+                }
                 m_cb.jccLabel(kCcB, okLbl);
                 m_cb.ud2();
                 m_cb.bindLabel(okLbl);
                 m_cb.movRM64(kR10, kR10, 0);
-                const uint32_t elemSz = (bk == TypeKind::Str) ? 1U : typeSize(m_sema.types.viewSliceInfo(baseTy).elem);
                 if (elemSz != 1U) {
                     m_cb.movRI64(kR11, elemSz);
                     m_cb.imulRR(kRax, kR11, true);
@@ -3292,6 +3471,23 @@ private:
             m_cb.movRI64(kR11, ai.length);
             m_cb.cmpRR(kRax, kR11, true);
             const uint32_t okLbl = m_cb.newLabel();
+            if (m_inKernel) {
+                const uint32_t doneLbl = m_cb.newLabel();
+                m_cb.jccLabel(kCcB, okLbl);
+                const uint32_t oobSz = std::max<uint32_t>(elemSz, 8U);
+                const int32_t oobSlot = allocSlot(oobSz, 16U);
+                m_cb.leaRM(kR10, kRbp, oobSlot);
+                memzeroConst(kR10, oobSz);
+                m_cb.movRR(dstReg, kR10, true);
+                m_cb.jmpLabel(doneLbl);
+                m_cb.bindLabel(okLbl);
+                m_cb.movRI64(kR11, elemSz);
+                m_cb.imulRR(kRax, kR11, true);
+                m_cb.addRR(kR10, kRax, true);
+                m_cb.movRR(dstReg, kR10, true);
+                m_cb.bindLabel(doneLbl);
+                return true;
+            }
             m_cb.jccLabel(kCcB, okLbl);
             m_cb.ud2();
             m_cb.bindLabel(okLbl);
@@ -4619,12 +4815,50 @@ private:
     bool emitUnary(NodeId id, TypeId ty)
     {
         const TypeId rawTy = unwrapDistinct(ty);
+        const auto op = static_cast<TokenKind>(m_ast.c[id]);
+        const NodeId inner = m_ast.a[id];
+        if (m_sema.types.isMatrix(rawTy) && op == TokenKind::Minus) {
+            if (!emitExpr(inner, true)) {
+                return false;
+            }
+            const uint32_t dim = m_sema.types.matrixDim(rawTy);
+            const uint32_t colStride = (dim == 2U) ? 8U : 16U;
+            const uint32_t sz = typeSize(rawTy);
+            const int32_t srcPtrSlot = allocSlot(8U, 16U);
+            const int32_t outSlot = allocSlot(sz, 16U);
+            m_cb.movMR64(kRbp, srcPtrSlot, kRax);
+            m_cb.leaRM(kR10, kRbp, outSlot);
+            memzeroConst(kR10, sz);
+            m_cb.movRM64(kR10, kRbp, srcPtrSlot);
+            m_cb.movRI32(kR11, 0x80000000U);
+            for (uint32_t c = 0U; c < dim; ++c) {
+                for (uint32_t r = 0U; r < dim; ++r) {
+                    const int32_t off = static_cast<int32_t>(c * colStride + r * 4U);
+                    m_cb.movRM32(kRax, kR10, off);
+                    m_cb.xorRR(kRax, kR11, false);
+                    m_cb.movMR32(kRbp, outSlot + off, kRax);
+                }
+            }
+            m_cb.leaRM(kRax, kRbp, outSlot);
+            return true;
+        }
+        if (m_sema.types.isBoolVec(rawTy) && op == TokenKind::Bang) {
+            if (!emitExpr(inner, true)) {
+                return false;
+            }
+            const uint32_t lanes = m_sema.types.simdVecInfo(rawTy).lanes;
+            const uint32_t mask = (lanes == 2U) ? 0x00000101U : ((lanes == 3U) ? 0x00010101U : 0x01010101U);
+            m_cb.movdGpXmm(kRax, 0U);
+            m_cb.movRI32(kR10, mask);
+            m_cb.xorRR(kRax, kR10, false);
+            m_cb.andRR(kRax, kR10, false);
+            m_cb.movdXmmGp(0U, kRax);
+            return true;
+        }
         if (m_sema.types.isMatrix(rawTy) || m_sema.types.isBoolVec(rawTy)) {
             fail(m_ast.spans[id], "matrix and boolean vector unary operators are not supported in x86-64 lowering");
             return false;
         }
-        const auto op = static_cast<TokenKind>(m_ast.c[id]);
-        const NodeId inner = m_ast.a[id];
         if (op == TokenKind::Minus && inner != kInvalidNode && m_ast.kinds[inner] == NodeKind::LiteralExpr
             && static_cast<TokenKind>(m_ast.c[inner]) == TokenKind::IntLit && isSigned(ty)) {
             const uint64_t mag = parseU64Literal(m_strings.view(m_ast.names[inner]));
@@ -4760,9 +4994,91 @@ private:
         const TypeId lt = unwrapDistinct(m_sema.nodeTypes[lhs]);
         const TypeId rt = unwrapDistinct(m_sema.nodeTypes[rhs]);
         const TypeId resTy = unwrapDistinct(ty);
-        if (m_sema.types.isMatrix(lt) || m_sema.types.isMatrix(rt) || m_sema.types.isMatrix(resTy)
-            || m_sema.types.isBoolVec(lt) || m_sema.types.isBoolVec(rt) || m_sema.types.isBoolVec(resTy)) {
-            fail(m_ast.spans[id], "matrix and boolean vector binary operators are not supported in x86-64 lowering");
+        if (m_sema.types.isMatrix(lt) || m_sema.types.isMatrix(rt)) {
+            return emitMatrixBinary(id, op, lt, rt, resTy, lhs, rhs);
+        }
+        if (op == TokenKind::Star && isSimdVec(lt) && !isSimdVec(rt) && isFloat(rt)) {
+            if (!emitExpr(lhs, true)) {
+                return false;
+            }
+            m_cb.pushXmm(0U);
+            if (!emitExpr(rhs, true)) {
+                return false;
+            }
+            m_cb.movapsRR(1U, 0U);
+            m_cb.popXmm(0U);
+            if (m_sema.types.kindOf(rt) == TypeKind::F32) {
+                m_cb.pshufd(1U, 1U, 0U);
+                m_cb.ssePsBin(0x59U, 0U, 1U);
+            } else {
+                m_cb.pshufd(1U, 1U, 0x44U);
+                m_cb.ssePdBin(0x59U, 0U, 1U);
+            }
+            return true;
+        }
+        if (op == TokenKind::Star && !isSimdVec(lt) && isSimdVec(rt) && isFloat(lt)) {
+            if (!emitExpr(lhs, true)) {
+                return false;
+            }
+            m_cb.pushXmm(0U);
+            if (!emitExpr(rhs, true)) {
+                return false;
+            }
+            m_cb.movapsRR(1U, 0U);
+            m_cb.popXmm(0U);
+            if (m_sema.types.kindOf(lt) == TypeKind::F32) {
+                m_cb.pshufd(0U, 0U, 0U);
+                m_cb.ssePsBin(0x59U, 0U, 1U);
+            } else {
+                m_cb.pshufd(0U, 0U, 0x44U);
+                m_cb.ssePdBin(0x59U, 0U, 1U);
+            }
+            return true;
+        }
+        if (m_sema.types.isBoolVec(lt) && m_sema.types.isBoolVec(rt)) {
+            if (!emitExpr(lhs, true)) {
+                return false;
+            }
+            m_cb.movdGpXmm(kRax, 0U);
+            m_cb.pushAligned(kRax);
+            if (!emitExpr(rhs, true)) {
+                return false;
+            }
+            m_cb.movdGpXmm(kR11, 0U);
+            m_cb.popAligned(kR10);
+            const uint32_t lanes = m_sema.types.simdVecInfo(lt).lanes;
+            const uint32_t mask = (lanes == 2U) ? 0x00000101U : ((lanes == 3U) ? 0x00010101U : 0x01010101U);
+            m_cb.movRI32(kRax, mask);
+            m_cb.andRR(kR10, kRax, false);
+            m_cb.andRR(kR11, kRax, false);
+            if (op == TokenKind::Amp || op == TokenKind::KwAnd) {
+                m_cb.andRR(kR10, kR11, false);
+                m_cb.movdXmmGp(0U, kR10);
+                return true;
+            }
+            if (op == TokenKind::Pipe || op == TokenKind::KwOr) {
+                m_cb.orRR(kR10, kR11, false);
+                m_cb.movdXmmGp(0U, kR10);
+                return true;
+            }
+            if (op == TokenKind::Caret || (op == TokenKind::BangEq && m_sema.types.isBoolVec(resTy))) {
+                m_cb.xorRR(kR10, kR11, false);
+                m_cb.movdXmmGp(0U, kR10);
+                return true;
+            }
+            if (op == TokenKind::EqEq && m_sema.types.isBoolVec(resTy)) {
+                m_cb.xorRR(kR10, kR11, false);
+                m_cb.xorRR(kR10, kRax, false);
+                m_cb.movdXmmGp(0U, kR10);
+                return true;
+            }
+            if (op == TokenKind::EqEq || op == TokenKind::BangEq) {
+                m_cb.cmpRR(kR10, kR11, false);
+                m_cb.setcc(op == TokenKind::EqEq ? kCcE : kCcNe, kRax);
+                m_cb.movzxR64R8(kRax, kRax);
+                return true;
+            }
+            fail(m_ast.spans[id], "unsupported boolean vector binary operator in x86-64 lowering");
             return false;
         }
 
@@ -4780,8 +5096,27 @@ private:
             return true;
         }
 
-        if (isSimdVec(lt) && isSimdVec(unwrapDistinct(m_sema.nodeTypes[rhs]))) {
-            return emitSimdBinary(id, op, lt, lhs, rhs);
+        if (isSimdVec(lt) && isSimdVec(rt)) {
+            if (!emitSimdBinary(id, op, lt, lhs, rhs)) {
+                return false;
+            }
+            if (m_sema.types.isBoolVec(resTy)) {
+                const auto& sv = m_sema.types.simdVecInfo(lt);
+                const uint32_t elemSz = typeSize(sv.elem);
+                const int32_t tmpSlot = allocSlot(16U, 16U);
+                m_cb.movupsStore(kRbp, tmpSlot, 0U);
+                m_cb.xorRR(kR10, kR10, false);
+                for (uint32_t l = 0U; l < sv.lanes; ++l) {
+                    m_cb.movzxRM8(kR11, kRbp, tmpSlot + static_cast<int32_t>(l * elemSz));
+                    m_cb.andRI8(kR11, 1U, false);
+                    if (l > 0U) {
+                        m_cb.shlRI8(kR11, static_cast<uint8_t>(l * 8U), false);
+                    }
+                    m_cb.orRR(kR10, kR11, false);
+                }
+                m_cb.movdXmmGp(0U, kR10);
+            }
+            return true;
         }
 
         if (isFloat(lt)) {
@@ -6428,6 +6763,2038 @@ private:
         return false;
     }
 
+    // Emit NMin/NMax on scalar f32/f64 in xmm0 and xmm1, result in xmm0.
+    void emitScalarFMinMax(bool isMax, bool is64)
+    {
+        const uint32_t aNanLbl = m_cb.newLabel();
+        const uint32_t doneLbl = m_cb.newLabel();
+        m_cb.ucomis(0U, 0U, is64);
+        m_cb.jccLabel(kCcP, aNanLbl);
+        m_cb.ucomis(1U, 1U, is64);
+        m_cb.jccLabel(kCcP, doneLbl);
+        m_cb.sseBin(isMax ? 0x5FU : 0x5DU, 0U, 1U, is64);
+        m_cb.jmpLabel(doneLbl);
+        m_cb.bindLabel(aNanLbl);
+        m_cb.movapsRR(0U, 1U);
+        m_cb.bindLabel(doneLbl);
+    }
+
+    // Emit single-rounded f32 FMA (a * b + c) from stack slots into xmm0 via f64 TwoSum and round-to-odd.
+    void emitSoftFmaF32(int32_t aSlot, int32_t bSlot, int32_t cSlot)
+    {
+        const int32_t sSlot = allocSlot(8U, 8U);
+        const int32_t cdSlot = allocSlot(8U, 8U);
+        const uint32_t skipAdj = m_cb.newLabel();
+        const uint32_t decLbl = m_cb.newLabel();
+        const uint32_t storeS = m_cb.newLabel();
+        m_cb.movRM32(kRax, kRbp, aSlot);
+        m_cb.movdXmmGp(0U, kRax);
+        m_cb.movRM32(kRax, kRbp, bSlot);
+        m_cb.movdXmmGp(1U, kRax);
+        m_cb.movRM32(kRax, kRbp, cSlot);
+        m_cb.movdXmmGp(2U, kRax);
+        m_cb.cvtss2sd(0U, 0U);
+        m_cb.cvtss2sd(1U, 1U);
+        m_cb.cvtss2sd(2U, 2U);
+        m_cb.sseBin(0x59U, 0U, 1U, true);
+        m_cb.movqGpXmm(kRax, 2U);
+        m_cb.movMR64(kRbp, cdSlot, kRax);
+        m_cb.movapsRR(1U, 0U);
+        m_cb.sseBin(0x58U, 1U, 2U, true);
+        m_cb.movqGpXmm(kRax, 1U);
+        m_cb.movMR64(kRbp, sSlot, kRax);
+        m_cb.movapsRR(2U, 1U);
+        m_cb.sseBin(0x5CU, 2U, 0U, true);
+        m_cb.sseBin(0x5CU, 1U, 2U, true);
+        m_cb.sseBin(0x5CU, 0U, 1U, true);
+        m_cb.movRM64(kRax, kRbp, cdSlot);
+        m_cb.movqXmmGp(1U, kRax);
+        m_cb.sseBin(0x5CU, 1U, 2U, true);
+        m_cb.sseBin(0x58U, 0U, 1U, true);
+        m_cb.sseIntBin(0xEFU, 2U, 2U);
+        m_cb.ucomis(0U, 2U, true);
+        m_cb.jccLabel(kCcP, skipAdj);
+        m_cb.jccLabel(kCcE, skipAdj);
+        m_cb.movRM64(kRax, kRbp, sSlot);
+        m_cb.movRR(kRcx, kRax, true);
+        m_cb.andRI8(kRcx, 1U, false);
+        m_cb.testRR(kRcx, kRcx, false);
+        m_cb.jccLabel(kCcNe, skipAdj);
+        m_cb.movqGpXmm(kRdx, 0U);
+        m_cb.xorRR(kRdx, kRax, true);
+        m_cb.testRR(kRdx, kRdx, true);
+        m_cb.jccLabel(kCcS, decLbl);
+        m_cb.addRI32(kRax, 1);
+        m_cb.jmpLabel(storeS);
+        m_cb.bindLabel(decLbl);
+        m_cb.subRI32(kRax, 1);
+        m_cb.bindLabel(storeS);
+        m_cb.movMR64(kRbp, sSlot, kRax);
+        m_cb.bindLabel(skipAdj);
+        m_cb.movRM64(kRax, kRbp, sSlot);
+        m_cb.movqXmmGp(0U, kRax);
+        m_cb.cvtsd2ss(0U, 0U);
+    }
+
+    // Emit Dekker TwoProd and TwoSum f64 FMA (a * b + c) from stack slots into xmm0.
+    void emitSoftFmaF64(int32_t aSlot, int32_t bSlot, int32_t cSlot)
+    {
+        const int32_t tmpBase = allocSlot(56U, 8U);
+        const int32_t sPHi = tmpBase;
+        const int32_t sAHi = tmpBase + 8;
+        const int32_t sALo = tmpBase + 16;
+        const int32_t sBHi = tmpBase + 24;
+        const int32_t sBLo = tmpBase + 32;
+        const int32_t sPLo = tmpBase + 40;
+        const int32_t sSHi = tmpBase + 48;
+        const uint32_t simpleLbl = m_cb.newLabel();
+        const uint32_t doneLbl = m_cb.newLabel();
+
+        auto loadF64 = [&](uint8_t xmm, int32_t slot) {
+            m_cb.movRM64(kRax, kRbp, slot);
+            m_cb.movqXmmGp(xmm, kRax);
+        };
+        auto storeF64 = [&](int32_t slot, uint8_t xmm) {
+            m_cb.movqGpXmm(kRax, xmm);
+            m_cb.movMR64(kRbp, slot, kRax);
+        };
+
+        loadF64(0U, aSlot);
+        loadF64(1U, bSlot);
+        m_cb.sseBin(0x59U, 0U, 1U, true);
+        storeF64(sPHi, 0U);
+
+        // Split a using Veltkamp factor 2^27 + 1 (0x41A0000002000000).
+        m_cb.movRI64(kRax, 0x41A0000002000000ULL);
+        m_cb.movqXmmGp(2U, kRax);
+        loadF64(0U, aSlot);
+        m_cb.movapsRR(1U, 0U);
+        m_cb.sseBin(0x59U, 1U, 2U, true);
+        m_cb.movapsRR(2U, 1U);
+        m_cb.sseBin(0x5CU, 2U, 0U, true);
+        m_cb.sseBin(0x5CU, 1U, 2U, true);
+        storeF64(sAHi, 1U);
+        m_cb.sseBin(0x5CU, 0U, 1U, true);
+        storeF64(sALo, 0U);
+
+        // Split b using the same factor.
+        m_cb.movRI64(kRax, 0x41A0000002000000ULL);
+        m_cb.movqXmmGp(2U, kRax);
+        loadF64(0U, bSlot);
+        m_cb.movapsRR(1U, 0U);
+        m_cb.sseBin(0x59U, 1U, 2U, true);
+        m_cb.movapsRR(2U, 1U);
+        m_cb.sseBin(0x5CU, 2U, 0U, true);
+        m_cb.sseBin(0x5CU, 1U, 2U, true);
+        storeF64(sBHi, 1U);
+        m_cb.sseBin(0x5CU, 0U, 1U, true);
+        storeF64(sBLo, 0U);
+
+        // Compute p_lo = (((a_hi * b_hi - p_hi) + a_hi * b_lo) + a_lo * b_hi) + a_lo * b_lo.
+        loadF64(0U, sAHi);
+        loadF64(1U, sBHi);
+        m_cb.sseBin(0x59U, 0U, 1U, true);
+        loadF64(1U, sPHi);
+        m_cb.sseBin(0x5CU, 0U, 1U, true);
+        loadF64(1U, sAHi);
+        loadF64(2U, sBLo);
+        m_cb.sseBin(0x59U, 1U, 2U, true);
+        m_cb.sseBin(0x58U, 0U, 1U, true);
+        loadF64(1U, sALo);
+        loadF64(2U, sBHi);
+        m_cb.sseBin(0x59U, 1U, 2U, true);
+        m_cb.sseBin(0x58U, 0U, 1U, true);
+        loadF64(1U, sALo);
+        loadF64(2U, sBLo);
+        m_cb.sseBin(0x59U, 1U, 2U, true);
+        m_cb.sseBin(0x58U, 0U, 1U, true);
+        m_cb.ucomis(0U, 0U, true);
+        m_cb.jccLabel(kCcP, simpleLbl);
+        storeF64(sPLo, 0U);
+
+        // TwoSum(p_hi, c) into (s_hi, s_lo).
+        loadF64(0U, sPHi);
+        loadF64(2U, cSlot);
+        m_cb.movapsRR(1U, 0U);
+        m_cb.sseBin(0x58U, 1U, 2U, true);
+        storeF64(sSHi, 1U);
+        m_cb.movapsRR(2U, 1U);
+        m_cb.sseBin(0x5CU, 2U, 0U, true);
+        m_cb.sseBin(0x5CU, 1U, 2U, true);
+        m_cb.sseBin(0x5CU, 0U, 1U, true);
+        loadF64(1U, cSlot);
+        m_cb.sseBin(0x5CU, 1U, 2U, true);
+        m_cb.sseBin(0x58U, 0U, 1U, true);
+        loadF64(1U, sPLo);
+        m_cb.sseBin(0x58U, 0U, 1U, true);
+        m_cb.ucomis(0U, 0U, true);
+        m_cb.jccLabel(kCcP, simpleLbl);
+        m_cb.sseIntBin(0xEFU, 2U, 2U);
+        m_cb.ucomis(0U, 2U, true);
+        m_cb.jccLabel(kCcE, simpleLbl);
+        loadF64(1U, sSHi);
+        m_cb.sseBin(0x58U, 0U, 1U, true);
+        m_cb.jmpLabel(doneLbl);
+
+        m_cb.bindLabel(simpleLbl);
+        loadF64(0U, sPHi);
+        loadF64(1U, cSlot);
+        m_cb.sseBin(0x58U, 0U, 1U, true);
+        m_cb.bindLabel(doneLbl);
+    }
+
+    // Emit roundf (half away from zero) on scalar f32 in xmm0, result in xmm0. Clobbers xmm1, xmm2, kR10.
+    void emitScalarRoundF32()
+    {
+        m_cb.movRI32(kR10, 0x80000000U);
+        m_cb.movdXmmGp(1U, kR10);
+        m_cb.ssePsBin(0x54U, 1U, 0U);
+        m_cb.movRI32(kR10, 0x3EFFFFFFU);
+        m_cb.movdXmmGp(2U, kR10);
+        m_cb.ssePsBin(0x56U, 1U, 2U);
+        m_cb.sseBin(0x58U, 0U, 1U, false);
+        m_cb.roundScalar(0U, 0U, 0x0BU, false);
+    }
+
+    // Emit f32-to-f16 conversion matching EmitC: input f32 bits in r10, output u16 in rax.
+    void emitF32ToF16()
+    {
+        const int32_t signSlot = allocSlot(8U, 16U);
+        const int32_t expSlot = allocSlot(8U, 16U);
+        const int32_t mantSlot = allocSlot(8U, 16U);
+        const uint32_t notNanInf = m_cb.newLabel();
+        const uint32_t nanLbl = m_cb.newLabel();
+        const uint32_t notSub = m_cb.newLabel();
+        const uint32_t subRetZero = m_cb.newLabel();
+        const uint32_t subNoInc = m_cb.newLabel();
+        const uint32_t notOvf = m_cb.newLabel();
+        const uint32_t normNoInc = m_cb.newLabel();
+        const uint32_t doneLbl = m_cb.newLabel();
+
+        m_cb.movRR(kRax, kR10, false);
+        m_cb.shrRI8(kRax, 16U, false);
+        m_cb.movRI32(kR11, 0x8000U);
+        m_cb.andRR(kRax, kR11, false);
+        m_cb.movMR32(kRbp, signSlot, kRax);
+
+        m_cb.movRR(kRax, kR10, false);
+        m_cb.shrRI8(kRax, 23U, false);
+        m_cb.movRI32(kR11, 0xFFU);
+        m_cb.andRR(kRax, kR11, false);
+        m_cb.movMR32(kRbp, expSlot, kRax);
+
+        m_cb.movRI32(kR11, 0x7FFFFFU);
+        m_cb.andRR(kR10, kR11, false);
+        m_cb.movMR32(kRbp, mantSlot, kR10);
+
+        m_cb.movRI32(kR11, 255U);
+        m_cb.cmpRR(kRax, kR11, false);
+        m_cb.jccLabel(kCcNe, notNanInf);
+        m_cb.testRR(kR10, kR10, false);
+        m_cb.jccLabel(kCcNe, nanLbl);
+        m_cb.movRM32(kRax, kRbp, signSlot);
+        m_cb.movRI32(kR11, 0x7C00U);
+        m_cb.orRR(kRax, kR11, false);
+        m_cb.jmpLabel(doneLbl);
+        m_cb.bindLabel(nanLbl);
+        m_cb.shrRI8(kR10, 13U, false);
+        m_cb.movRI32(kR11, 0x0200U);
+        m_cb.orRR(kR10, kR11, false);
+        m_cb.movRM32(kRax, kRbp, signSlot);
+        m_cb.movRI32(kR11, 0x7C00U);
+        m_cb.orRR(kRax, kR11, false);
+        m_cb.orRR(kRax, kR10, false);
+        m_cb.jmpLabel(doneLbl);
+
+        m_cb.bindLabel(notNanInf);
+        m_cb.movRM32(kRax, kRbp, expSlot);
+        m_cb.subRI32(kRax, 112);
+        m_cb.movMR32(kRbp, expSlot, kRax);
+        m_cb.xorRR(kR11, kR11, false);
+        m_cb.cmpRR(kRax, kR11, false);
+        m_cb.jccLabel(kCcG, notSub);
+        m_cb.movRI32(kR11, static_cast<uint32_t>(-10));
+        m_cb.cmpRR(kRax, kR11, false);
+        m_cb.jccLabel(kCcL, subRetZero);
+        m_cb.movRI32(kRcx, 14U);
+        m_cb.subRR(kRcx, kRax, false);
+        m_cb.movRM32(kR10, kRbp, mantSlot);
+        m_cb.movRI32(kR11, 0x800000U);
+        m_cb.orRR(kR10, kR11, false);
+        m_cb.movRR(kRax, kR10, false);
+        m_cb.shrCl(kRax, false);
+        m_cb.subRI32(kRcx, 1);
+        m_cb.movRI32(kRdx, 1U);
+        m_cb.shlCl(kRdx, false);
+        m_cb.movRR(kR11, kRdx, false);
+        m_cb.shlRI8(kR11, 1U, false);
+        m_cb.subRI32(kR11, 1);
+        m_cb.andRR(kR10, kR11, false);
+        m_cb.cmpRR(kR10, kRdx, false);
+        m_cb.jccLabel(kCcB, subNoInc);
+        const uint32_t subInc = m_cb.newLabel();
+        m_cb.jccLabel(kCcA, subInc);
+        m_cb.movRR(kR11, kRax, false);
+        m_cb.andRI8(kR11, 1U, false);
+        m_cb.testRR(kR11, kR11, false);
+        m_cb.jccLabel(kCcE, subNoInc);
+        m_cb.bindLabel(subInc);
+        m_cb.addRI32(kRax, 1);
+        m_cb.bindLabel(subNoInc);
+        m_cb.movRM32(kR11, kRbp, signSlot);
+        m_cb.orRR(kRax, kR11, false);
+        m_cb.jmpLabel(doneLbl);
+        m_cb.bindLabel(subRetZero);
+        m_cb.movRM32(kRax, kRbp, signSlot);
+        m_cb.jmpLabel(doneLbl);
+
+        m_cb.bindLabel(notSub);
+        m_cb.movRI32(kR11, 31U);
+        m_cb.cmpRR(kRax, kR11, false);
+        m_cb.jccLabel(kCcL, notOvf);
+        m_cb.movRM32(kRax, kRbp, signSlot);
+        m_cb.movRI32(kR11, 0x7C00U);
+        m_cb.orRR(kRax, kR11, false);
+        m_cb.jmpLabel(doneLbl);
+
+        m_cb.bindLabel(notOvf);
+        m_cb.shlRI8(kRax, 10U, false);
+        m_cb.movRM32(kR10, kRbp, mantSlot);
+        m_cb.movRR(kR11, kR10, false);
+        m_cb.shrRI8(kR11, 13U, false);
+        m_cb.addRR(kRax, kR11, false);
+        m_cb.movRI32(kR11, 0x1FFFU);
+        m_cb.andRR(kR10, kR11, false);
+        m_cb.movRI32(kRdx, 0x1000U);
+        m_cb.cmpRR(kR10, kRdx, false);
+        m_cb.jccLabel(kCcB, normNoInc);
+        const uint32_t normInc = m_cb.newLabel();
+        m_cb.jccLabel(kCcA, normInc);
+        m_cb.movRR(kR11, kRax, false);
+        m_cb.andRI8(kR11, 1U, false);
+        m_cb.testRR(kR11, kR11, false);
+        m_cb.jccLabel(kCcE, normNoInc);
+        m_cb.bindLabel(normInc);
+        m_cb.addRI32(kRax, 1);
+        m_cb.bindLabel(normNoInc);
+        m_cb.movRI32(kR11, 0x7C00U);
+        m_cb.cmpRR(kRax, kR11, false);
+        const uint32_t noClampInf = m_cb.newLabel();
+        m_cb.jccLabel(kCcB, noClampInf);
+        m_cb.movRI32(kRax, 0x7C00U);
+        m_cb.bindLabel(noClampInf);
+        m_cb.movRM32(kR11, kRbp, signSlot);
+        m_cb.orRR(kRax, kR11, false);
+        m_cb.bindLabel(doneLbl);
+    }
+
+    // Emit f16-to-f32 conversion matching EmitC: input u16 in r10, output f32 bits in rax.
+    void emitF16ToF32()
+    {
+        const uint32_t expNotZero = m_cb.newLabel();
+        const uint32_t expNot31 = m_cb.newLabel();
+        const uint32_t subLoop = m_cb.newLabel();
+        const uint32_t subDone = m_cb.newLabel();
+        const uint32_t doneLbl = m_cb.newLabel();
+
+        m_cb.movRR(kRdx, kR10, false);
+        m_cb.movRI32(kR11, 0x8000U);
+        m_cb.andRR(kRdx, kR11, false);
+        m_cb.shlRI8(kRdx, 16U, false);
+
+        m_cb.movRR(kRcx, kR10, false);
+        m_cb.shrRI8(kRcx, 10U, false);
+        m_cb.andRI8(kRcx, 0x1FU, false);
+
+        m_cb.movRI32(kR11, 0x3FFU);
+        m_cb.andRR(kR10, kR11, false);
+
+        m_cb.testRR(kRcx, kRcx, false);
+        m_cb.jccLabel(kCcNe, expNotZero);
+        m_cb.testRR(kR10, kR10, false);
+        const uint32_t subNonZero = m_cb.newLabel();
+        m_cb.jccLabel(kCcNe, subNonZero);
+        m_cb.movRR(kRax, kRdx, false);
+        m_cb.jmpLabel(doneLbl);
+        m_cb.bindLabel(subNonZero);
+        m_cb.movRI32(kRcx, 113U);
+        m_cb.bindLabel(subLoop);
+        m_cb.movRR(kR11, kR10, false);
+        m_cb.movRI32(kRax, 0x400U);
+        m_cb.andRR(kR11, kRax, false);
+        m_cb.testRR(kR11, kR11, false);
+        m_cb.jccLabel(kCcNe, subDone);
+        m_cb.shlRI8(kR10, 1U, false);
+        m_cb.subRI32(kRcx, 1);
+        m_cb.jmpLabel(subLoop);
+        m_cb.bindLabel(subDone);
+        m_cb.movRI32(kR11, 0x3FFU);
+        m_cb.andRR(kR10, kR11, false);
+        m_cb.shlRI8(kRcx, 23U, false);
+        m_cb.shlRI8(kR10, 13U, false);
+        m_cb.movRR(kRax, kRdx, false);
+        m_cb.orRR(kRax, kRcx, false);
+        m_cb.orRR(kRax, kR10, false);
+        m_cb.jmpLabel(doneLbl);
+
+        m_cb.bindLabel(expNotZero);
+        m_cb.movRI32(kR11, 31U);
+        m_cb.cmpRR(kRcx, kR11, false);
+        m_cb.jccLabel(kCcNe, expNot31);
+        m_cb.shlRI8(kR10, 13U, false);
+        m_cb.movRI32(kRax, 0x7F800000U);
+        m_cb.orRR(kRax, kRdx, false);
+        m_cb.orRR(kRax, kR10, false);
+        m_cb.jmpLabel(doneLbl);
+
+        m_cb.bindLabel(expNot31);
+        m_cb.addRI32(kRcx, 112);
+        m_cb.shlRI8(kRcx, 23U, false);
+        m_cb.shlRI8(kR10, 13U, false);
+        m_cb.movRR(kRax, kRdx, false);
+        m_cb.orRR(kRax, kRcx, false);
+        m_cb.orRR(kRax, kR10, false);
+        m_cb.bindLabel(doneLbl);
+    }
+
+    bool emitDivRemOr(NodeId id, bool isRem, TypeId ty, uint32_t argStart, uint32_t argCount)
+    {
+        if (argCount != 3U) {
+            fail(m_ast.spans[id], "div_or/rem_or requires 3 arguments");
+            return false;
+        }
+        const TypeId u = unwrapDistinct(ty);
+        const bool is64 = isInt64(u);
+        const bool sgn = isSigned(u);
+        const int32_t aSlot = allocSlot(8U, 16U);
+        const int32_t bSlot = allocSlot(8U, 16U);
+        const int32_t fbSlot = allocSlot(8U, 16U);
+        if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+            return false;
+        }
+        m_cb.movMR64(kRbp, aSlot, kRax);
+        if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+            return false;
+        }
+        m_cb.movMR64(kRbp, bSlot, kRax);
+        if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 2U]], true)) {
+            return false;
+        }
+        m_cb.movMR64(kRbp, fbSlot, kRax);
+
+        const uint32_t useFb = m_cb.newLabel();
+        const uint32_t doDiv = m_cb.newLabel();
+        const uint32_t doneLbl = m_cb.newLabel();
+
+        m_cb.movRM64(kR10, kRbp, bSlot);
+        m_cb.testRR(kR10, kR10, is64);
+        m_cb.jccLabel(kCcE, useFb);
+        m_cb.movRM64(kRax, kRbp, aSlot);
+        if (sgn) {
+            const uint32_t sz = typeSize(u);
+            if (sz == 1U) {
+                m_cb.movsxR64R8(kRax, kRax);
+                m_cb.movsxR64R8(kR10, kR10);
+            } else if (sz == 2U) {
+                m_cb.movsxR64R16(kRax, kRax);
+                m_cb.movsxR64R16(kR10, kR10);
+            }
+            const uint64_t minVal = (sz == 1U) ? 0xFFFFFFFFFFFFFF80ULL
+                : (sz == 2U)                   ? 0xFFFFFFFFFFFF8000ULL
+                : (sz == 4U)                   ? 0x0000000080000000ULL
+                                               : 0x8000000000000000ULL;
+            const bool chk64 = (sz != 4U);
+            m_cb.movRI64(kR11, minVal);
+            m_cb.cmpRR(kRax, kR11, chk64);
+            m_cb.jccLabel(kCcNe, doDiv);
+            m_cb.movRI64(kR11, UINT64_MAX);
+            m_cb.cmpRR(kR10, kR11, chk64);
+            m_cb.jccLabel(kCcE, useFb);
+            m_cb.bindLabel(doDiv);
+            m_cb.cqo(chk64);
+            m_cb.idivR(kR10, chk64);
+        } else {
+            const uint32_t sz = typeSize(u);
+            if (sz == 1U) {
+                m_cb.movzxR64R8(kRax, kRax);
+                m_cb.movzxR64R8(kR10, kR10);
+            } else if (sz == 2U) {
+                m_cb.movzxR64R16(kRax, kRax);
+                m_cb.movzxR64R16(kR10, kR10);
+            }
+            m_cb.xorRR(kRdx, kRdx, false);
+            m_cb.divR(kR10, is64);
+        }
+        if (isRem) {
+            m_cb.movRR(kRax, kRdx, true);
+        }
+        emitNarrowScalar(u);
+        m_cb.jmpLabel(doneLbl);
+        m_cb.bindLabel(useFb);
+        m_cb.movRM64(kRax, kRbp, fbSlot);
+        m_cb.bindLabel(doneLbl);
+        return true;
+    }
+
+    bool emitScalarFloatOp(NodeId id, TargetKind tk, TypeId fty, uint32_t argStart, uint32_t argCount)
+    {
+        const bool is64 = (m_sema.types.kindOf(unwrapDistinct(fty)) == TypeKind::F64);
+        if (tk == TargetKind::FloatSqrt && argCount == 1U) {
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            m_cb.sseBin(0x51U, 0U, 0U, is64);
+            return true;
+        }
+        if ((tk == TargetKind::FloatMin || tk == TargetKind::FloatMax) && argCount == 2U) {
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            m_cb.pushXmm(0U);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                return false;
+            }
+            m_cb.movapsRR(1U, 0U);
+            m_cb.popXmm(0U);
+            emitScalarFMinMax(tk == TargetKind::FloatMax, is64);
+            return true;
+        }
+        if (tk == TargetKind::FloatFma && argCount == 3U) {
+            const int32_t aSlot = allocSlot(16U, 16U);
+            const int32_t bSlot = allocSlot(16U, 16U);
+            const int32_t cSlot = allocSlot(16U, 16U);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            m_cb.movupsStore(kRbp, aSlot, 0U);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                return false;
+            }
+            m_cb.movupsStore(kRbp, bSlot, 0U);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 2U]], true)) {
+                return false;
+            }
+            m_cb.movupsStore(kRbp, cSlot, 0U);
+            if (is64) {
+                emitSoftFmaF64(aSlot, bSlot, cSlot);
+            } else {
+                emitSoftFmaF32(aSlot, bSlot, cSlot);
+            }
+            return true;
+        }
+        fail(m_ast.spans[id], "unsupported scalar float op in x86-64 lowering");
+        return false;
+    }
+
+    bool emitMatrixCall(NodeId id, TargetKind tk, TypeId matTy, uint32_t argStart, uint32_t argCount)
+    {
+        const uint32_t dim = m_sema.types.matrixDim(matTy);
+        const uint32_t colStride = (dim == 2U) ? 8U : 16U;
+        const uint32_t sz = typeSize(matTy);
+        const int32_t outSlot = allocSlot(sz, 16U);
+        m_cb.leaRM(kR10, kRbp, outSlot);
+        memzeroConst(kR10, sz);
+        if (tk == TargetKind::MatrixDiag) {
+            if (argCount != 1U || !emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            m_cb.movdGpXmm(kR10, 0U);
+            for (uint32_t i = 0U; i < dim; ++i) {
+                m_cb.movMR32(kRbp, outSlot + static_cast<int32_t>(i * colStride + i * 4U), kR10);
+            }
+            m_cb.leaRM(kRax, kRbp, outSlot);
+            return true;
+        }
+        if (tk == TargetKind::MatrixNew) {
+            const int32_t colTmp = allocSlot(16U, 16U);
+            for (uint32_t c = 0U; c < dim && c < argCount; ++c) {
+                if (!emitExpr(m_ast.a[m_ast.listPool[argStart + c]], true)) {
+                    return false;
+                }
+                m_cb.movupsStore(kRbp, colTmp, 0U);
+                for (uint32_t r = 0U; r < dim; ++r) {
+                    m_cb.movRM32(kR10, kRbp, colTmp + static_cast<int32_t>(r * 4U));
+                    m_cb.movMR32(kRbp, outSlot + static_cast<int32_t>(c * colStride + r * 4U), kR10);
+                }
+            }
+            m_cb.leaRM(kRax, kRbp, outSlot);
+            return true;
+        }
+        fail(m_ast.spans[id], "unsupported matrix call in x86-64 lowering");
+        return false;
+    }
+
+    bool emitMatrixBinary(NodeId id, TokenKind op, TypeId lt, TypeId rt, TypeId resTy, NodeId lhs, NodeId rhs)
+    {
+        const bool lMat = m_sema.types.isMatrix(lt);
+        const bool rMat = m_sema.types.isMatrix(rt);
+        const TypeId matTy = lMat ? lt : rt;
+        const uint32_t dim = m_sema.types.matrixDim(matTy);
+        const uint32_t colStride = (dim == 2U) ? 8U : 16U;
+        const uint32_t matSz = typeSize(matTy);
+
+        if (lMat && rMat && (op == TokenKind::Plus || op == TokenKind::Minus)) {
+            const int32_t aPtrSlot = allocSlot(8U, 16U);
+            const int32_t bPtrSlot = allocSlot(8U, 16U);
+            const int32_t outSlot = allocSlot(matSz, 16U);
+            if (!emitExpr(lhs, true)) {
+                return false;
+            }
+            m_cb.movMR64(kRbp, aPtrSlot, kRax);
+            if (!emitExpr(rhs, true)) {
+                return false;
+            }
+            m_cb.movMR64(kRbp, bPtrSlot, kRax);
+            m_cb.leaRM(kR10, kRbp, outSlot);
+            memzeroConst(kR10, matSz);
+            m_cb.movRM64(kR10, kRbp, aPtrSlot);
+            m_cb.movRM64(kR11, kRbp, bPtrSlot);
+            for (uint32_t c = 0U; c < dim; ++c) {
+                for (uint32_t r = 0U; r < dim; ++r) {
+                    const int32_t off = static_cast<int32_t>(c * colStride + r * 4U);
+                    m_cb.movRM32(kRax, kR10, off);
+                    m_cb.movdXmmGp(0U, kRax);
+                    m_cb.movRM32(kRax, kR11, off);
+                    m_cb.movdXmmGp(1U, kRax);
+                    m_cb.sseBin(op == TokenKind::Plus ? 0x58U : 0x5CU, 0U, 1U, false);
+                    m_cb.movdGpXmm(kRax, 0U);
+                    m_cb.movMR32(kRbp, outSlot + off, kRax);
+                }
+            }
+            m_cb.leaRM(kRax, kRbp, outSlot);
+            return true;
+        }
+        if (lMat && rMat && (op == TokenKind::EqEq || op == TokenKind::BangEq)) {
+            const int32_t aPtrSlot = allocSlot(8U, 16U);
+            const int32_t bPtrSlot = allocSlot(8U, 16U);
+            if (!emitExpr(lhs, true)) {
+                return false;
+            }
+            m_cb.movMR64(kRbp, aPtrSlot, kRax);
+            if (!emitExpr(rhs, true)) {
+                return false;
+            }
+            m_cb.movMR64(kRbp, bPtrSlot, kRax);
+            m_cb.movRM64(kR10, kRbp, aPtrSlot);
+            m_cb.movRM64(kR11, kRbp, bPtrSlot);
+            const uint32_t neqLbl = m_cb.newLabel();
+            const uint32_t doneLbl = m_cb.newLabel();
+            for (uint32_t c = 0U; c < dim; ++c) {
+                for (uint32_t r = 0U; r < dim; ++r) {
+                    const int32_t off = static_cast<int32_t>(c * colStride + r * 4U);
+                    m_cb.movRM32(kRax, kR10, off);
+                    m_cb.movdXmmGp(0U, kRax);
+                    m_cb.movRM32(kRax, kR11, off);
+                    m_cb.movdXmmGp(1U, kRax);
+                    m_cb.ucomis(0U, 1U, false);
+                    m_cb.jccLabel(kCcP, neqLbl);
+                    m_cb.jccLabel(kCcNe, neqLbl);
+                }
+            }
+            m_cb.movRI32(kRax, op == TokenKind::EqEq ? 1U : 0U);
+            m_cb.jmpLabel(doneLbl);
+            m_cb.bindLabel(neqLbl);
+            m_cb.movRI32(kRax, op == TokenKind::EqEq ? 0U : 1U);
+            m_cb.bindLabel(doneLbl);
+            return true;
+        }
+        if (op == TokenKind::Star && lMat && rMat) {
+            const int32_t aPtrSlot = allocSlot(8U, 16U);
+            const int32_t bPtrSlot = allocSlot(8U, 16U);
+            const int32_t outSlot = allocSlot(matSz, 16U);
+            if (!emitExpr(lhs, true)) {
+                return false;
+            }
+            m_cb.movMR64(kRbp, aPtrSlot, kRax);
+            if (!emitExpr(rhs, true)) {
+                return false;
+            }
+            m_cb.movMR64(kRbp, bPtrSlot, kRax);
+            m_cb.leaRM(kR10, kRbp, outSlot);
+            memzeroConst(kR10, matSz);
+            m_cb.movRM64(kR10, kRbp, aPtrSlot);
+            m_cb.movRM64(kR11, kRbp, bPtrSlot);
+            for (uint32_t c = 0U; c < dim; ++c) {
+                for (uint32_t r = 0U; r < dim; ++r) {
+                    m_cb.sseIntBin(0xEFU, 0U, 0U);
+                    for (uint32_t k = 0U; k < dim; ++k) {
+                        m_cb.movRM32(kRax, kR10, static_cast<int32_t>(k * colStride + r * 4U));
+                        m_cb.movdXmmGp(1U, kRax);
+                        m_cb.movRM32(kRax, kR11, static_cast<int32_t>(c * colStride + k * 4U));
+                        m_cb.movdXmmGp(2U, kRax);
+                        m_cb.sseBin(0x59U, 1U, 2U, false);
+                        m_cb.sseBin(0x58U, 0U, 1U, false);
+                    }
+                    m_cb.movdGpXmm(kRax, 0U);
+                    m_cb.movMR32(kRbp, outSlot + static_cast<int32_t>(c * colStride + r * 4U), kRax);
+                }
+            }
+            m_cb.leaRM(kRax, kRbp, outSlot);
+            return true;
+        }
+        if (op == TokenKind::Star && ((lMat && rt == kF32Type) || (lt == kF32Type && rMat))) {
+            const int32_t matPtrSlot = allocSlot(8U, 16U);
+            const int32_t scalarSlot = allocSlot(8U, 16U);
+            const int32_t outSlot = allocSlot(matSz, 16U);
+            if (!emitExpr(lhs, true)) {
+                return false;
+            }
+            if (lMat) {
+                m_cb.movMR64(kRbp, matPtrSlot, kRax);
+            } else {
+                m_cb.movdGpXmm(kRax, 0U);
+                m_cb.movMR32(kRbp, scalarSlot, kRax);
+            }
+            if (!emitExpr(rhs, true)) {
+                return false;
+            }
+            if (rMat) {
+                m_cb.movMR64(kRbp, matPtrSlot, kRax);
+            } else {
+                m_cb.movdGpXmm(kRax, 0U);
+                m_cb.movMR32(kRbp, scalarSlot, kRax);
+            }
+            m_cb.leaRM(kR10, kRbp, outSlot);
+            memzeroConst(kR10, matSz);
+            m_cb.movRM64(kR10, kRbp, matPtrSlot);
+            m_cb.movRM32(kRax, kRbp, scalarSlot);
+            m_cb.movdXmmGp(1U, kRax);
+            for (uint32_t c = 0U; c < dim; ++c) {
+                for (uint32_t r = 0U; r < dim; ++r) {
+                    const int32_t off = static_cast<int32_t>(c * colStride + r * 4U);
+                    m_cb.movRM32(kRax, kR10, off);
+                    m_cb.movdXmmGp(0U, kRax);
+                    m_cb.sseBin(0x59U, 0U, 1U, false);
+                    m_cb.movdGpXmm(kRax, 0U);
+                    m_cb.movMR32(kRbp, outSlot + off, kRax);
+                }
+            }
+            m_cb.leaRM(kRax, kRbp, outSlot);
+            return true;
+        }
+        if (op == TokenKind::Star && ((lMat && isSimdVec(rt)) || (isSimdVec(lt) && rMat))) {
+            const int32_t matPtrSlot = allocSlot(8U, 16U);
+            const int32_t vecSlot = allocSlot(16U, 16U);
+            const int32_t outSlot = allocSlot(16U, 16U);
+            if (!emitExpr(lhs, true)) {
+                return false;
+            }
+            if (lMat) {
+                m_cb.movMR64(kRbp, matPtrSlot, kRax);
+            } else {
+                m_cb.movupsStore(kRbp, vecSlot, 0U);
+            }
+            if (!emitExpr(rhs, true)) {
+                return false;
+            }
+            if (rMat) {
+                m_cb.movMR64(kRbp, matPtrSlot, kRax);
+            } else {
+                m_cb.movupsStore(kRbp, vecSlot, 0U);
+            }
+            m_cb.leaRM(kR10, kRbp, outSlot);
+            memzeroConst(kR10, 16U);
+            m_cb.movRM64(kR10, kRbp, matPtrSlot);
+            for (uint32_t i = 0U; i < dim; ++i) {
+                m_cb.sseIntBin(0xEFU, 0U, 0U);
+                for (uint32_t j = 0U; j < dim; ++j) {
+                    const uint32_t c = lMat ? j : i;
+                    const uint32_t r = lMat ? i : j;
+                    m_cb.movRM32(kRax, kR10, static_cast<int32_t>(c * colStride + r * 4U));
+                    m_cb.movdXmmGp(1U, kRax);
+                    m_cb.movRM32(kRax, kRbp, vecSlot + static_cast<int32_t>(j * 4U));
+                    m_cb.movdXmmGp(2U, kRax);
+                    m_cb.sseBin(0x59U, 1U, 2U, false);
+                    m_cb.sseBin(0x58U, 0U, 1U, false);
+                }
+                m_cb.movdGpXmm(kRax, 0U);
+                m_cb.movMR32(kRbp, outSlot + static_cast<int32_t>(i * 4U), kRax);
+            }
+            m_cb.movupsLoad(0U, kRbp, outSlot);
+            (void)resTy;
+            return true;
+        }
+        fail(m_ast.spans[id], "unsupported matrix binary operator in x86-64 lowering");
+        return false;
+    }
+
+    bool emitGpuMathCall(NodeId id, GpuMathOp mop, TypeId ty, uint32_t argStart, uint32_t argCount)
+    {
+        std::vector<int32_t> argSlots;
+        std::vector<TypeId> argTys;
+        argSlots.reserve(argCount);
+        argTys.reserve(argCount);
+        for (uint32_t i = 0U; i < argCount; ++i) {
+            const NodeId argExpr = m_ast.a[m_ast.listPool[argStart + i]];
+            const TypeId at = unwrapDistinct(m_sema.nodeTypes[argExpr]);
+            if (!emitExpr(argExpr, true)) {
+                return false;
+            }
+            if (isAggregate(at)) {
+                const int32_t pSlot = allocSlot(8U, 16U);
+                m_cb.movMR64(kRbp, pSlot, kRax);
+                argSlots.push_back(pSlot);
+            } else {
+                const int32_t vSlot = allocSlot(16U, 16U);
+                if (isSimdVec(at) || isFloat(at)) {
+                    m_cb.movupsStore(kRbp, vSlot, 0U);
+                } else {
+                    m_cb.movMR64(kRbp, vSlot, kRax);
+                }
+                argSlots.push_back(vSlot);
+            }
+            argTys.push_back(at);
+        }
+
+        const TypeId resBaseTy = unwrapDistinct(ty);
+        const bool resIsVec = isSimdVec(resBaseTy);
+        const uint32_t resLanes = resIsVec ? m_sema.types.simdVecInfo(resBaseTy).lanes : 1U;
+        const TypeId resElemTy = resIsVec ? unwrapDistinct(m_sema.types.simdVecInfo(resBaseTy).elem) : resBaseTy;
+        const bool resIsFloat = isFloat(resElemTy);
+        const bool resIsSigned = isSigned(resElemTy);
+
+        auto loadF32Lane = [&](uint8_t xmmReg, size_t argIdx, uint32_t lane) {
+            const uint32_t l = isSimdVec(argTys[argIdx]) ? lane : 0U;
+            m_cb.movRM32(kR10, kRbp, argSlots[argIdx] + static_cast<int32_t>(l * 4U));
+            m_cb.movdXmmGp(xmmReg, kR10);
+        };
+        auto loadU32Lane = [&](uint8_t gpReg, size_t argIdx, uint32_t lane) {
+            const uint32_t l = isSimdVec(argTys[argIdx]) ? lane : 0U;
+            m_cb.movRM32(gpReg, kRbp, argSlots[argIdx] + static_cast<int32_t>(l * 4U));
+        };
+
+        if (mop == GpuMathOp::Transpose) {
+            const uint32_t dim = m_sema.types.matrixDim(argTys[0]);
+            const uint32_t colStride = (dim == 2U) ? 8U : 16U;
+            const uint32_t sz = typeSize(resBaseTy);
+            const int32_t outSlot = allocSlot(sz, 16U);
+            m_cb.leaRM(kR10, kRbp, outSlot);
+            memzeroConst(kR10, sz);
+            m_cb.movRM64(kR10, kRbp, argSlots[0]);
+            for (uint32_t c = 0U; c < dim; ++c) {
+                for (uint32_t r = 0U; r < dim; ++r) {
+                    m_cb.movRM32(kRax, kR10, static_cast<int32_t>(r * colStride + c * 4U));
+                    m_cb.movMR32(kRbp, outSlot + static_cast<int32_t>(c * colStride + r * 4U), kRax);
+                }
+            }
+            m_cb.leaRM(kRax, kRbp, outSlot);
+            return true;
+        }
+        if (mop == GpuMathOp::Determinant) {
+            const uint32_t dim = m_sema.types.matrixDim(argTys[0]);
+            const uint32_t colStride = (dim == 2U) ? 8U : 16U;
+            m_cb.movRM64(kR10, kRbp, argSlots[0]);
+            auto loadM = [&](uint8_t xmm, uint32_t c, uint32_t r) {
+                m_cb.movRM32(kRax, kR10, static_cast<int32_t>(c * colStride + r * 4U));
+                m_cb.movdXmmGp(xmm, kRax);
+            };
+            if (dim == 2U) {
+                loadM(0U, 0U, 0U);
+                loadM(1U, 1U, 1U);
+                m_cb.sseBin(0x59U, 0U, 1U, false);
+                loadM(1U, 1U, 0U);
+                loadM(2U, 0U, 1U);
+                m_cb.sseBin(0x59U, 1U, 2U, false);
+                m_cb.sseBin(0x5CU, 0U, 1U, false);
+                return true;
+            }
+            if (dim == 3U) {
+                const int32_t accSlot = allocSlot(16U, 16U);
+                m_cb.sseIntBin(0xEFU, 0U, 0U);
+                m_cb.movupsStore(kRbp, accSlot, 0U);
+                const uint32_t c1[3] = {1U, 0U, 0U};
+                const uint32_t c2[3] = {2U, 2U, 1U};
+                for (uint32_t i = 0U; i < 3U; ++i) {
+                    loadM(0U, c1[i], 1U);
+                    loadM(1U, c2[i], 2U);
+                    m_cb.sseBin(0x59U, 0U, 1U, false);
+                    loadM(1U, c2[i], 1U);
+                    loadM(2U, c1[i], 2U);
+                    m_cb.sseBin(0x59U, 1U, 2U, false);
+                    m_cb.sseBin(0x5CU, 0U, 1U, false);
+                    loadM(1U, i, 0U);
+                    m_cb.sseBin(0x59U, 0U, 1U, false);
+                    m_cb.movupsLoad(1U, kRbp, accSlot);
+                    m_cb.sseBin((i == 1U) ? 0x5CU : 0x58U, 1U, 0U, false);
+                    m_cb.movupsStore(kRbp, accSlot, 1U);
+                }
+                m_cb.movupsLoad(0U, kRbp, accSlot);
+                return true;
+            }
+            const int32_t subSlot = allocSlot(64U, 16U);
+            const uint32_t pairs[6][2] = {{0U, 1U}, {0U, 2U}, {0U, 3U}, {1U, 2U}, {1U, 3U}, {2U, 3U}};
+            for (uint32_t p = 0U; p < 6U; ++p) {
+                loadM(0U, pairs[p][0], 0U);
+                loadM(1U, pairs[p][1], 1U);
+                m_cb.sseBin(0x59U, 0U, 1U, false);
+                loadM(1U, pairs[p][1], 0U);
+                loadM(2U, pairs[p][0], 1U);
+                m_cb.sseBin(0x59U, 1U, 2U, false);
+                m_cb.sseBin(0x5CU, 0U, 1U, false);
+                m_cb.movdGpXmm(kRax, 0U);
+                m_cb.movMR32(kRbp, subSlot + static_cast<int32_t>(p * 4U), kRax);
+                loadM(0U, pairs[p][0], 2U);
+                loadM(1U, pairs[p][1], 3U);
+                m_cb.sseBin(0x59U, 0U, 1U, false);
+                loadM(1U, pairs[p][1], 2U);
+                loadM(2U, pairs[p][0], 3U);
+                m_cb.sseBin(0x59U, 1U, 2U, false);
+                m_cb.sseBin(0x5CU, 0U, 1U, false);
+                m_cb.movdGpXmm(kRax, 0U);
+                m_cb.movMR32(kRbp, subSlot + 24 + static_cast<int32_t>(p * 4U), kRax);
+            }
+            const bool negTerm[6] = {false, true, false, false, true, false};
+            m_cb.sseIntBin(0xEFU, 0U, 0U);
+            for (uint32_t p = 0U; p < 6U; ++p) {
+                m_cb.movRM32(kRax, kRbp, subSlot + static_cast<int32_t>(p * 4U));
+                m_cb.movdXmmGp(1U, kRax);
+                m_cb.movRM32(kRax, kRbp, subSlot + 24 + static_cast<int32_t>((5U - p) * 4U));
+                m_cb.movdXmmGp(2U, kRax);
+                m_cb.sseBin(0x59U, 1U, 2U, false);
+                m_cb.sseBin(negTerm[p] ? 0x5CU : 0x58U, 0U, 1U, false);
+            }
+            return true;
+        }
+        if (mop == GpuMathOp::Inverse) {
+            const uint32_t dim = m_sema.types.matrixDim(argTys[0]);
+            const uint32_t colStride = (dim == 2U) ? 8U : 16U;
+            const uint32_t sz = typeSize(resBaseTy);
+            const int32_t outSlot = allocSlot(sz, 16U);
+            m_cb.leaRM(kR10, kRbp, outSlot);
+            memzeroConst(kR10, sz);
+            m_cb.movRM64(kR10, kRbp, argSlots[0]);
+            auto loadM = [&](uint8_t xmm, uint32_t c, uint32_t r) {
+                m_cb.movRM32(kRax, kR10, static_cast<int32_t>(c * colStride + r * 4U));
+                m_cb.movdXmmGp(xmm, kRax);
+            };
+            if (dim == 2U) {
+                const int32_t invDetSlot = allocSlot(8U, 16U);
+                loadM(0U, 0U, 0U);
+                loadM(1U, 1U, 1U);
+                m_cb.sseBin(0x59U, 0U, 1U, false);
+                loadM(1U, 1U, 0U);
+                loadM(2U, 0U, 1U);
+                m_cb.sseBin(0x59U, 1U, 2U, false);
+                m_cb.sseBin(0x5CU, 0U, 1U, false);
+                m_cb.movRI32(kRax, 0x3F800000U);
+                m_cb.movdXmmGp(1U, kRax);
+                m_cb.sseBin(0x5EU, 1U, 0U, false);
+                m_cb.movdGpXmm(kRax, 1U);
+                m_cb.movMR32(kRbp, invDetSlot, kRax);
+                auto emitEntry = [&](uint32_t dc, uint32_t dr, uint32_t sc, uint32_t sr, bool neg) {
+                    loadM(0U, sc, sr);
+                    m_cb.movRM32(kRax, kRbp, invDetSlot);
+                    m_cb.movdXmmGp(1U, kRax);
+                    m_cb.sseBin(0x59U, 0U, 1U, false);
+                    m_cb.movdGpXmm(kRax, 0U);
+                    if (neg) {
+                        m_cb.movRI32(kR11, 0x80000000U);
+                        m_cb.xorRR(kRax, kR11, false);
+                    }
+                    m_cb.movMR32(kRbp, outSlot + static_cast<int32_t>(dc * colStride + dr * 4U), kRax);
+                };
+                emitEntry(0U, 0U, 1U, 1U, false);
+                emitEntry(0U, 1U, 0U, 1U, true);
+                emitEntry(1U, 0U, 1U, 0U, true);
+                emitEntry(1U, 1U, 0U, 0U, false);
+                m_cb.leaRM(kRax, kRbp, outSlot);
+                return true;
+            }
+            if (dim == 3U) {
+                const int32_t cofSlot = allocSlot(48U, 16U);
+                const int32_t invDetSlot = allocSlot(8U, 16U);
+                for (uint32_t c = 0U; c < 3U; ++c) {
+                    const uint32_t c1 = (c + 1U) % 3U;
+                    const uint32_t c2 = (c + 2U) % 3U;
+                    for (uint32_t r = 0U; r < 3U; ++r) {
+                        const uint32_t r1 = (r + 1U) % 3U;
+                        const uint32_t r2 = (r + 2U) % 3U;
+                        loadM(0U, c1, r1);
+                        loadM(1U, c2, r2);
+                        m_cb.sseBin(0x59U, 0U, 1U, false);
+                        loadM(1U, c2, r1);
+                        loadM(2U, c1, r2);
+                        m_cb.sseBin(0x59U, 1U, 2U, false);
+                        m_cb.sseBin(0x5CU, 0U, 1U, false);
+                        m_cb.movdGpXmm(kRax, 0U);
+                        m_cb.movMR32(kRbp, cofSlot + static_cast<int32_t>(r * 16U + c * 4U), kRax);
+                    }
+                }
+                m_cb.sseIntBin(0xEFU, 0U, 0U);
+                for (uint32_t c = 0U; c < 3U; ++c) {
+                    loadM(1U, c, 0U);
+                    m_cb.movRM32(kRax, kRbp, cofSlot + static_cast<int32_t>(c * 4U));
+                    m_cb.movdXmmGp(2U, kRax);
+                    m_cb.sseBin(0x59U, 1U, 2U, false);
+                    m_cb.sseBin(0x58U, 0U, 1U, false);
+                }
+                m_cb.movRI32(kRax, 0x3F800000U);
+                m_cb.movdXmmGp(1U, kRax);
+                m_cb.sseBin(0x5EU, 1U, 0U, false);
+                m_cb.movdGpXmm(kRax, 1U);
+                m_cb.movMR32(kRbp, invDetSlot, kRax);
+                for (uint32_t c = 0U; c < 3U; ++c) {
+                    for (uint32_t r = 0U; r < 3U; ++r) {
+                        const int32_t off = static_cast<int32_t>(c * 16U + r * 4U);
+                        m_cb.movRM32(kRax, kRbp, cofSlot + off);
+                        m_cb.movdXmmGp(0U, kRax);
+                        m_cb.movRM32(kRax, kRbp, invDetSlot);
+                        m_cb.movdXmmGp(1U, kRax);
+                        m_cb.sseBin(0x59U, 0U, 1U, false);
+                        m_cb.movdGpXmm(kRax, 0U);
+                        m_cb.movMR32(kRbp, outSlot + off, kRax);
+                    }
+                }
+                m_cb.leaRM(kRax, kRbp, outSlot);
+                return true;
+            }
+            const int32_t cofSlot = allocSlot(64U, 16U);
+            const int32_t invDetSlot = allocSlot(8U, 16U);
+            for (uint32_t c = 0U; c < 4U; ++c) {
+                uint32_t cs[3];
+                uint32_t ci = 0U;
+                for (uint32_t k = 0U; k < 4U; ++k) {
+                    if (k != c) {
+                        cs[ci++] = k;
+                    }
+                }
+                for (uint32_t r = 0U; r < 4U; ++r) {
+                    uint32_t rs[3];
+                    uint32_t ri = 0U;
+                    for (uint32_t k = 0U; k < 4U; ++k) {
+                        if (k != r) {
+                            rs[ri++] = k;
+                        }
+                    }
+                    const int32_t accSlot = allocSlot(16U, 16U);
+                    m_cb.sseIntBin(0xEFU, 0U, 0U);
+                    m_cb.movupsStore(kRbp, accSlot, 0U);
+                    const uint32_t p1[3] = {1U, 0U, 0U};
+                    const uint32_t p2[3] = {2U, 2U, 1U};
+                    for (uint32_t i = 0U; i < 3U; ++i) {
+                        loadM(0U, cs[p1[i]], rs[1]);
+                        loadM(1U, cs[p2[i]], rs[2]);
+                        m_cb.sseBin(0x59U, 0U, 1U, false);
+                        loadM(1U, cs[p2[i]], rs[1]);
+                        loadM(2U, cs[p1[i]], rs[2]);
+                        m_cb.sseBin(0x59U, 1U, 2U, false);
+                        m_cb.sseBin(0x5CU, 0U, 1U, false);
+                        loadM(1U, cs[i], rs[0]);
+                        m_cb.sseBin(0x59U, 0U, 1U, false);
+                        m_cb.movupsLoad(1U, kRbp, accSlot);
+                        m_cb.sseBin((i == 1U) ? 0x5CU : 0x58U, 1U, 0U, false);
+                        m_cb.movupsStore(kRbp, accSlot, 1U);
+                    }
+                    m_cb.movRM32(kRax, kRbp, accSlot);
+                    if (((c + r) & 1U) != 0U) {
+                        m_cb.movRI32(kR11, 0x80000000U);
+                        m_cb.xorRR(kRax, kR11, false);
+                    }
+                    m_cb.movMR32(kRbp, cofSlot + static_cast<int32_t>(r * 16U + c * 4U), kRax);
+                }
+            }
+            m_cb.sseIntBin(0xEFU, 0U, 0U);
+            for (uint32_t c = 0U; c < 4U; ++c) {
+                loadM(1U, c, 0U);
+                m_cb.movRM32(kRax, kRbp, cofSlot + static_cast<int32_t>(c * 4U));
+                m_cb.movdXmmGp(2U, kRax);
+                m_cb.sseBin(0x59U, 1U, 2U, false);
+                m_cb.sseBin(0x58U, 0U, 1U, false);
+            }
+            m_cb.movRI32(kRax, 0x3F800000U);
+            m_cb.movdXmmGp(1U, kRax);
+            m_cb.sseBin(0x5EU, 1U, 0U, false);
+            m_cb.movdGpXmm(kRax, 1U);
+            m_cb.movMR32(kRbp, invDetSlot, kRax);
+            for (uint32_t c = 0U; c < 4U; ++c) {
+                for (uint32_t r = 0U; r < 4U; ++r) {
+                    const int32_t off = static_cast<int32_t>(c * 16U + r * 4U);
+                    m_cb.movRM32(kRax, kRbp, cofSlot + off);
+                    m_cb.movdXmmGp(0U, kRax);
+                    m_cb.movRM32(kRax, kRbp, invDetSlot);
+                    m_cb.movdXmmGp(1U, kRax);
+                    m_cb.sseBin(0x59U, 0U, 1U, false);
+                    m_cb.movdGpXmm(kRax, 0U);
+                    m_cb.movMR32(kRbp, outSlot + off, kRax);
+                }
+            }
+            m_cb.leaRM(kRax, kRbp, outSlot);
+            return true;
+        }
+
+        if (mop == GpuMathOp::Any || mop == GpuMathOp::All) {
+            const uint32_t lanes = m_sema.types.simdVecInfo(argTys[0]).lanes;
+            const uint32_t mask = (lanes == 2U) ? 0x00000101U : ((lanes == 3U) ? 0x00010101U : 0x01010101U);
+            m_cb.movRM32(kRax, kRbp, argSlots[0]);
+            m_cb.movRI32(kR10, mask);
+            m_cb.andRR(kRax, kR10, false);
+            if (mop == GpuMathOp::Any) {
+                m_cb.testRR(kRax, kRax, false);
+                m_cb.setcc(kCcNe, kRax);
+            } else {
+                m_cb.cmpRR(kRax, kR10, false);
+                m_cb.setcc(kCcE, kRax);
+            }
+            m_cb.movzxR64R8(kRax, kRax);
+            return true;
+        }
+
+        if (mop == GpuMathOp::Select) {
+            const bool condIsVec = m_sema.types.isBoolVec(argTys[0]);
+            if (resIsVec) {
+                const uint32_t elemSz = typeSize(resElemTy);
+                const int32_t outSlot = allocSlot(16U, 16U);
+                m_cb.leaRM(kR10, kRbp, outSlot);
+                memzeroConst(kR10, 16U);
+                for (uint32_t l = 0U; l < resLanes; ++l) {
+                    const uint32_t falseLbl = m_cb.newLabel();
+                    const uint32_t nextLbl = m_cb.newLabel();
+                    m_cb.movzxRM8(kR10, kRbp, argSlots[0] + (condIsVec ? static_cast<int32_t>(l) : 0));
+                    m_cb.testRR(kR10, kR10, false);
+                    m_cb.jccLabel(kCcE, falseLbl);
+                    const int32_t off = static_cast<int32_t>(l * elemSz);
+                    if (elemSz == 1U) {
+                        m_cb.movzxRM8(kRax, kRbp, argSlots[1] + off);
+                        m_cb.movMR8(kRbp, outSlot + off, kRax);
+                    } else {
+                        m_cb.movRM32(kRax, kRbp, argSlots[1] + off);
+                        m_cb.movMR32(kRbp, outSlot + off, kRax);
+                    }
+                    m_cb.jmpLabel(nextLbl);
+                    m_cb.bindLabel(falseLbl);
+                    if (elemSz == 1U) {
+                        m_cb.movzxRM8(kRax, kRbp, argSlots[2] + off);
+                        m_cb.movMR8(kRbp, outSlot + off, kRax);
+                    } else {
+                        m_cb.movRM32(kRax, kRbp, argSlots[2] + off);
+                        m_cb.movMR32(kRbp, outSlot + off, kRax);
+                    }
+                    m_cb.bindLabel(nextLbl);
+                }
+                m_cb.movupsLoad(0U, kRbp, outSlot);
+                return true;
+            }
+            const uint32_t falseLbl = m_cb.newLabel();
+            const uint32_t doneLbl = m_cb.newLabel();
+            m_cb.movzxRM8(kR10, kRbp, argSlots[0]);
+            m_cb.testRR(kR10, kR10, false);
+            m_cb.jccLabel(kCcE, falseLbl);
+            loadTyped(kRbp, argSlots[1], resBaseTy);
+            m_cb.jmpLabel(doneLbl);
+            m_cb.bindLabel(falseLbl);
+            loadTyped(kRbp, argSlots[2], resBaseTy);
+            m_cb.bindLabel(doneLbl);
+            return true;
+        }
+
+        if (mop == GpuMathOp::Dot || mop == GpuMathOp::Length || mop == GpuMathOp::Distance) {
+            const uint32_t n0 = isSimdVec(argTys[0]) ? m_sema.types.simdVecInfo(argTys[0]).lanes : 1U;
+            m_cb.sseIntBin(0xEFU, 0U, 0U);
+            for (uint32_t l = 0U; l < n0; ++l) {
+                loadF32Lane(1U, 0U, l);
+                if (mop == GpuMathOp::Dot) {
+                    loadF32Lane(2U, 1U, l);
+                    m_cb.sseBin(0x59U, 1U, 2U, false);
+                } else if (mop == GpuMathOp::Length) {
+                    m_cb.sseBin(0x59U, 1U, 1U, false);
+                } else {
+                    loadF32Lane(2U, 1U, l);
+                    m_cb.sseBin(0x5CU, 1U, 2U, false);
+                    m_cb.sseBin(0x59U, 1U, 1U, false);
+                }
+                m_cb.sseBin(0x58U, 0U, 1U, false);
+            }
+            if (mop != GpuMathOp::Dot) {
+                m_cb.sseBin(0x51U, 0U, 0U, false);
+            }
+            return true;
+        }
+
+        if (mop == GpuMathOp::Normalize) {
+            const int32_t outSlot = allocSlot(16U, 16U);
+            m_cb.leaRM(kR10, kRbp, outSlot);
+            memzeroConst(kR10, 16U);
+            m_cb.sseIntBin(0xEFU, 2U, 2U);
+            for (uint32_t l = 0U; l < resLanes; ++l) {
+                loadF32Lane(1U, 0U, l);
+                m_cb.sseBin(0x59U, 1U, 1U, false);
+                m_cb.sseBin(0x58U, 2U, 1U, false);
+            }
+            m_cb.sseBin(0x51U, 2U, 2U, false);
+            for (uint32_t l = 0U; l < resLanes; ++l) {
+                loadF32Lane(0U, 0U, l);
+                m_cb.sseBin(0x5EU, 0U, 2U, false);
+                m_cb.movdGpXmm(kRax, 0U);
+                m_cb.movMR32(kRbp, outSlot + static_cast<int32_t>(l * 4U), kRax);
+            }
+            m_cb.movupsLoad(0U, kRbp, outSlot);
+            return true;
+        }
+
+        if (mop == GpuMathOp::Cross) {
+            const int32_t outSlot = allocSlot(16U, 16U);
+            m_cb.leaRM(kR10, kRbp, outSlot);
+            memzeroConst(kR10, 16U);
+            const uint32_t a1[3] = {1U, 2U, 0U};
+            const uint32_t b1[3] = {2U, 0U, 1U};
+            for (uint32_t l = 0U; l < 3U; ++l) {
+                loadF32Lane(0U, 0U, a1[l]);
+                loadF32Lane(1U, 1U, b1[l]);
+                m_cb.sseBin(0x59U, 0U, 1U, false);
+                loadF32Lane(1U, 0U, b1[l]);
+                loadF32Lane(2U, 1U, a1[l]);
+                m_cb.sseBin(0x59U, 1U, 2U, false);
+                m_cb.sseBin(0x5CU, 0U, 1U, false);
+                m_cb.movdGpXmm(kRax, 0U);
+                m_cb.movMR32(kRbp, outSlot + static_cast<int32_t>(l * 4U), kRax);
+            }
+            m_cb.movupsLoad(0U, kRbp, outSlot);
+            return true;
+        }
+
+        if (mop == GpuMathOp::Reflect || mop == GpuMathOp::FaceForward || mop == GpuMathOp::Refract) {
+            const int32_t outSlot = allocSlot(16U, 16U);
+            const int32_t dotSlot = allocSlot(8U, 16U);
+            m_cb.leaRM(kR10, kRbp, outSlot);
+            memzeroConst(kR10, 16U);
+            const size_t dotA = (mop == GpuMathOp::FaceForward) ? 2U : 1U;
+            const size_t dotB = (mop == GpuMathOp::FaceForward) ? 1U : 0U;
+            m_cb.sseIntBin(0xEFU, 0U, 0U);
+            for (uint32_t l = 0U; l < resLanes; ++l) {
+                loadF32Lane(1U, dotA, l);
+                loadF32Lane(2U, dotB, l);
+                m_cb.sseBin(0x59U, 1U, 2U, false);
+                m_cb.sseBin(0x58U, 0U, 1U, false);
+            }
+            m_cb.movdGpXmm(kRax, 0U);
+            m_cb.movMR32(kRbp, dotSlot, kRax);
+            if (mop == GpuMathOp::Reflect) {
+                m_cb.movRI32(kRax, 0x40000000U);
+                m_cb.movdXmmGp(2U, kRax);
+                m_cb.sseBin(0x59U, 2U, 0U, false);
+                for (uint32_t l = 0U; l < resLanes; ++l) {
+                    loadF32Lane(0U, 0U, l);
+                    loadF32Lane(1U, 1U, l);
+                    m_cb.sseBin(0x59U, 1U, 2U, false);
+                    m_cb.sseBin(0x5CU, 0U, 1U, false);
+                    m_cb.movdGpXmm(kRax, 0U);
+                    m_cb.movMR32(kRbp, outSlot + static_cast<int32_t>(l * 4U), kRax);
+                }
+            } else if (mop == GpuMathOp::FaceForward) {
+                const uint32_t negLbl = m_cb.newLabel();
+                const uint32_t doneLbl = m_cb.newLabel();
+                m_cb.sseIntBin(0xEFU, 1U, 1U);
+                m_cb.ucomis(1U, 0U, false);
+                m_cb.jccLabel(kCcA, negLbl);
+                m_cb.movRI32(kR11, 0x80000000U);
+                for (uint32_t l = 0U; l < resLanes; ++l) {
+                    m_cb.movRM32(kRax, kRbp, argSlots[0] + static_cast<int32_t>(l * 4U));
+                    m_cb.xorRR(kRax, kR11, false);
+                    m_cb.movMR32(kRbp, outSlot + static_cast<int32_t>(l * 4U), kRax);
+                }
+                m_cb.jmpLabel(doneLbl);
+                m_cb.bindLabel(negLbl);
+                for (uint32_t l = 0U; l < resLanes; ++l) {
+                    m_cb.movRM32(kRax, kRbp, argSlots[0] + static_cast<int32_t>(l * 4U));
+                    m_cb.movMR32(kRbp, outSlot + static_cast<int32_t>(l * 4U), kRax);
+                }
+                m_cb.bindLabel(doneLbl);
+            } else {
+                const int32_t coeffSlot = allocSlot(8U, 16U);
+                const uint32_t doneLbl = m_cb.newLabel();
+                m_cb.movRM32(kRax, kRbp, dotSlot);
+                m_cb.movdXmmGp(0U, kRax);
+                m_cb.sseBin(0x59U, 0U, 0U, false);
+                m_cb.movRI32(kRax, 0x3F800000U);
+                m_cb.movdXmmGp(1U, kRax);
+                m_cb.sseBin(0x5CU, 1U, 0U, false);
+                loadF32Lane(2U, 2U, 0U);
+                m_cb.sseBin(0x59U, 2U, 2U, false);
+                m_cb.sseBin(0x59U, 1U, 2U, false);
+                m_cb.movRI32(kRax, 0x3F800000U);
+                m_cb.movdXmmGp(0U, kRax);
+                m_cb.sseBin(0x5CU, 0U, 1U, false);
+                m_cb.sseIntBin(0xEFU, 1U, 1U);
+                m_cb.ucomis(1U, 0U, false);
+                m_cb.jccLabel(kCcA, doneLbl);
+                m_cb.sseBin(0x51U, 0U, 0U, false);
+                loadF32Lane(1U, 2U, 0U);
+                m_cb.movRM32(kRax, kRbp, dotSlot);
+                m_cb.movdXmmGp(2U, kRax);
+                m_cb.sseBin(0x59U, 1U, 2U, false);
+                m_cb.sseBin(0x58U, 0U, 1U, false);
+                m_cb.movdGpXmm(kRax, 0U);
+                m_cb.movMR32(kRbp, coeffSlot, kRax);
+                for (uint32_t l = 0U; l < resLanes; ++l) {
+                    loadF32Lane(0U, 0U, l);
+                    loadF32Lane(1U, 2U, 0U);
+                    m_cb.sseBin(0x59U, 0U, 1U, false);
+                    loadF32Lane(1U, 1U, l);
+                    m_cb.movRM32(kRax, kRbp, coeffSlot);
+                    m_cb.movdXmmGp(2U, kRax);
+                    m_cb.sseBin(0x59U, 1U, 2U, false);
+                    m_cb.sseBin(0x5CU, 0U, 1U, false);
+                    m_cb.movdGpXmm(kRax, 0U);
+                    m_cb.movMR32(kRbp, outSlot + static_cast<int32_t>(l * 4U), kRax);
+                }
+                m_cb.bindLabel(doneLbl);
+            }
+            if (resIsVec) {
+                m_cb.movupsLoad(0U, kRbp, outSlot);
+            } else {
+                loadTyped(kRbp, outSlot, resBaseTy);
+            }
+            return true;
+        }
+
+        if (mop == GpuMathOp::PackUnorm4x8 || mop == GpuMathOp::PackSnorm4x8 || mop == GpuMathOp::PackUnorm2x16
+            || mop == GpuMathOp::PackSnorm2x16 || mop == GpuMathOp::PackHalf2x16) {
+            const int32_t accSlot = allocSlot(8U, 16U);
+            m_cb.xorRR(kRax, kRax, false);
+            m_cb.movMR32(kRbp, accSlot, kRax);
+            if (mop == GpuMathOp::PackHalf2x16) {
+                m_cb.movRM32(kR10, kRbp, argSlots[0]);
+                emitF32ToF16();
+                m_cb.movMR32(kRbp, accSlot, kRax);
+                m_cb.movRM32(kR10, kRbp, argSlots[0] + 4);
+                emitF32ToF16();
+                m_cb.shlRI8(kRax, 16U, false);
+                m_cb.movRM32(kR10, kRbp, accSlot);
+                m_cb.orRR(kRax, kR10, false);
+                return true;
+            }
+            const bool is4x8 = (mop == GpuMathOp::PackUnorm4x8 || mop == GpuMathOp::PackSnorm4x8);
+            const bool isSignedNorm = (mop == GpuMathOp::PackSnorm4x8 || mop == GpuMathOp::PackSnorm2x16);
+            const uint32_t cnt = is4x8 ? 4U : 2U;
+            const uint32_t shift = is4x8 ? 8U : 16U;
+            const uint32_t scaleBits =
+                is4x8 ? (isSignedNorm ? 0x42FE0000U : 0x437F0000U) : (isSignedNorm ? 0x46FFFE00U : 0x477FFF00U);
+            const uint32_t loBits = isSignedNorm ? 0xBF800000U : 0x00000000U;
+            const uint32_t mask = is4x8 ? 0xFFU : 0xFFFFU;
+            for (uint32_t l = 0U; l < cnt; ++l) {
+                loadF32Lane(0U, 0U, l);
+                m_cb.movRI32(kR10, loBits);
+                m_cb.movdXmmGp(1U, kR10);
+                emitScalarFMinMax(true, false);
+                m_cb.movRI32(kR10, 0x3F800000U);
+                m_cb.movdXmmGp(1U, kR10);
+                emitScalarFMinMax(false, false);
+                m_cb.movRI32(kR10, scaleBits);
+                m_cb.movdXmmGp(1U, kR10);
+                m_cb.sseBin(0x59U, 0U, 1U, false);
+                emitScalarRoundF32();
+                m_cb.cvtts2si(kRax, 0U, false, false);
+                m_cb.movRI32(kR10, mask);
+                m_cb.andRR(kRax, kR10, false);
+                if (l > 0U) {
+                    m_cb.shlRI8(kRax, static_cast<uint8_t>(l * shift), false);
+                }
+                m_cb.movRM32(kR10, kRbp, accSlot);
+                m_cb.orRR(kR10, kRax, false);
+                m_cb.movMR32(kRbp, accSlot, kR10);
+            }
+            m_cb.movRM32(kRax, kRbp, accSlot);
+            return true;
+        }
+
+        if (mop == GpuMathOp::UnpackUnorm4x8 || mop == GpuMathOp::UnpackSnorm4x8 || mop == GpuMathOp::UnpackUnorm2x16
+            || mop == GpuMathOp::UnpackSnorm2x16 || mop == GpuMathOp::UnpackHalf2x16) {
+            const int32_t outSlot = allocSlot(16U, 16U);
+            m_cb.leaRM(kR10, kRbp, outSlot);
+            memzeroConst(kR10, 16U);
+            if (mop == GpuMathOp::UnpackHalf2x16) {
+                m_cb.movRM32(kR10, kRbp, argSlots[0]);
+                m_cb.movRI32(kR11, 0xFFFFU);
+                m_cb.andRR(kR10, kR11, false);
+                emitF16ToF32();
+                m_cb.movMR32(kRbp, outSlot, kRax);
+                m_cb.movRM32(kR10, kRbp, argSlots[0]);
+                m_cb.shrRI8(kR10, 16U, false);
+                emitF16ToF32();
+                m_cb.movMR32(kRbp, outSlot + 4, kRax);
+                m_cb.movupsLoad(0U, kRbp, outSlot);
+                return true;
+            }
+            const bool is4x8 = (mop == GpuMathOp::UnpackUnorm4x8 || mop == GpuMathOp::UnpackSnorm4x8);
+            const bool isSignedNorm = (mop == GpuMathOp::UnpackSnorm4x8 || mop == GpuMathOp::UnpackSnorm2x16);
+            const uint32_t cnt = is4x8 ? 4U : 2U;
+            const uint32_t shift = is4x8 ? 8U : 16U;
+            const uint32_t divBits =
+                is4x8 ? (isSignedNorm ? 0x42FE0000U : 0x437F0000U) : (isSignedNorm ? 0x46FFFE00U : 0x477FFF00U);
+            for (uint32_t l = 0U; l < cnt; ++l) {
+                m_cb.movRM32(kRax, kRbp, argSlots[0]);
+                if (l > 0U) {
+                    m_cb.shrRI8(kRax, static_cast<uint8_t>(l * shift), false);
+                }
+                if (isSignedNorm) {
+                    if (is4x8) {
+                        m_cb.movsxR64R8(kRax, kRax);
+                    } else {
+                        m_cb.movsxR64R16(kRax, kRax);
+                    }
+                    m_cb.cvtsi2s(0U, kRax, true, false);
+                } else {
+                    if (is4x8) {
+                        m_cb.movzxR64R8(kRax, kRax);
+                    } else {
+                        m_cb.movzxR64R16(kRax, kRax);
+                    }
+                    m_cb.cvtsi2s(0U, kRax, true, false);
+                }
+                m_cb.movRI32(kR10, divBits);
+                m_cb.movdXmmGp(1U, kR10);
+                m_cb.sseBin(0x5EU, 0U, 1U, false);
+                if (isSignedNorm) {
+                    m_cb.movRI32(kR10, 0xBF800000U);
+                    m_cb.movdXmmGp(1U, kR10);
+                    emitScalarFMinMax(true, false);
+                }
+                m_cb.movdGpXmm(kRax, 0U);
+                m_cb.movMR32(kRbp, outSlot + static_cast<int32_t>(l * 4U), kRax);
+            }
+            m_cb.movupsLoad(0U, kRbp, outSlot);
+            return true;
+        }
+
+        const int32_t outSlot = allocSlot(16U, 16U);
+        m_cb.leaRM(kR10, kRbp, outSlot);
+        memzeroConst(kR10, 16U);
+        const uint32_t outElemSz = typeSize(resElemTy);
+        for (uint32_t l = 0U; l < resLanes; ++l) {
+            const int32_t outOff = static_cast<int32_t>(l * outElemSz);
+            switch (mop) {
+            case GpuMathOp::Abs:
+                if (resIsFloat) {
+                    loadU32Lane(kRax, 0U, l);
+                    m_cb.movRI32(kR10, 0x7FFFFFFFU);
+                    m_cb.andRR(kRax, kR10, false);
+                    m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                } else if (resIsSigned) {
+                    loadU32Lane(kRax, 0U, l);
+                    const uint32_t nonNeg = m_cb.newLabel();
+                    const uint32_t doneL = m_cb.newLabel();
+                    m_cb.testRR(kRax, kRax, false);
+                    m_cb.jccLabel(kCcGe, nonNeg);
+                    m_cb.movRI32(kR10, 0x80000000U);
+                    m_cb.cmpRR(kRax, kR10, false);
+                    const uint32_t notMin = m_cb.newLabel();
+                    m_cb.jccLabel(kCcNe, notMin);
+                    m_cb.movRI32(kRax, 0x7FFFFFFFU);
+                    m_cb.jmpLabel(doneL);
+                    m_cb.bindLabel(notMin);
+                    m_cb.negR(kRax, false);
+                    m_cb.bindLabel(nonNeg);
+                    m_cb.bindLabel(doneL);
+                    m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                } else {
+                    loadU32Lane(kRax, 0U, l);
+                    m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                }
+                break;
+            case GpuMathOp::Floor:
+            case GpuMathOp::Ceil:
+            case GpuMathOp::Trunc: {
+                loadF32Lane(0U, 0U, l);
+                const uint8_t rm = (mop == GpuMathOp::Floor) ? 0x09U : ((mop == GpuMathOp::Ceil) ? 0x0AU : 0x0BU);
+                m_cb.roundScalar(0U, 0U, rm, false);
+                m_cb.movdGpXmm(kRax, 0U);
+                m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                break;
+            }
+            case GpuMathOp::Round:
+                loadF32Lane(0U, 0U, l);
+                emitScalarRoundF32();
+                m_cb.movdGpXmm(kRax, 0U);
+                m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                break;
+            case GpuMathOp::Fract:
+                loadF32Lane(0U, 0U, l);
+                m_cb.roundScalar(1U, 0U, 0x09U, false);
+                m_cb.sseBin(0x5CU, 0U, 1U, false);
+                m_cb.movdGpXmm(kRax, 0U);
+                m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                break;
+            case GpuMathOp::Sqrt:
+                loadF32Lane(0U, 0U, l);
+                m_cb.sseBin(0x51U, 0U, 0U, false);
+                m_cb.movdGpXmm(kRax, 0U);
+                m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                break;
+            case GpuMathOp::InverseSqrt:
+                loadF32Lane(1U, 0U, l);
+                m_cb.sseBin(0x51U, 1U, 1U, false);
+                m_cb.movRI32(kRax, 0x3F800000U);
+                m_cb.movdXmmGp(0U, kRax);
+                m_cb.sseBin(0x5EU, 0U, 1U, false);
+                m_cb.movdGpXmm(kRax, 0U);
+                m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                break;
+            case GpuMathOp::Radians:
+            case GpuMathOp::Degrees:
+                loadF32Lane(0U, 0U, l);
+                m_cb.movRI32(kRax, (mop == GpuMathOp::Radians) ? 0x3C8EFA35U : 0x42652EE1U);
+                m_cb.movdXmmGp(1U, kRax);
+                m_cb.sseBin(0x59U, 0U, 1U, false);
+                m_cb.movdGpXmm(kRax, 0U);
+                m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                break;
+            case GpuMathOp::Sign:
+                if (resIsFloat) {
+                    const uint32_t posLbl = m_cb.newLabel();
+                    const uint32_t negLbl = m_cb.newLabel();
+                    const uint32_t doneL = m_cb.newLabel();
+                    loadF32Lane(0U, 0U, l);
+                    m_cb.sseIntBin(0xEFU, 1U, 1U);
+                    m_cb.ucomis(0U, 1U, false);
+                    m_cb.jccLabel(kCcA, posLbl);
+                    m_cb.ucomis(1U, 0U, false);
+                    m_cb.jccLabel(kCcA, negLbl);
+                    m_cb.xorRR(kRax, kRax, false);
+                    m_cb.jmpLabel(doneL);
+                    m_cb.bindLabel(posLbl);
+                    m_cb.movRI32(kRax, 0x3F800000U);
+                    m_cb.jmpLabel(doneL);
+                    m_cb.bindLabel(negLbl);
+                    m_cb.movRI32(kRax, 0xBF800000U);
+                    m_cb.bindLabel(doneL);
+                    m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                } else {
+                    const uint32_t posLbl = m_cb.newLabel();
+                    const uint32_t negLbl = m_cb.newLabel();
+                    const uint32_t doneL = m_cb.newLabel();
+                    loadU32Lane(kR10, 0U, l);
+                    m_cb.testRR(kR10, kR10, false);
+                    m_cb.jccLabel(kCcG, posLbl);
+                    m_cb.jccLabel(kCcL, negLbl);
+                    m_cb.xorRR(kRax, kRax, false);
+                    m_cb.jmpLabel(doneL);
+                    m_cb.bindLabel(posLbl);
+                    m_cb.movRI32(kRax, 1U);
+                    m_cb.jmpLabel(doneL);
+                    m_cb.bindLabel(negLbl);
+                    m_cb.movRI32(kRax, 0xFFFFFFFFU);
+                    m_cb.bindLabel(doneL);
+                    m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                }
+                break;
+            case GpuMathOp::Min:
+            case GpuMathOp::Max:
+                if (resIsFloat) {
+                    loadF32Lane(0U, 0U, l);
+                    loadF32Lane(1U, 1U, l);
+                    emitScalarFMinMax(mop == GpuMathOp::Max, false);
+                    m_cb.movdGpXmm(kRax, 0U);
+                    m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                } else {
+                    loadU32Lane(kRax, 0U, l);
+                    loadU32Lane(kR10, 1U, l);
+                    m_cb.cmpRR(kRax, kR10, false);
+                    const uint8_t takeR10 =
+                        (mop == GpuMathOp::Min) ? (resIsSigned ? kCcG : kCcA) : (resIsSigned ? kCcL : kCcB);
+                    m_cb.cmovcc(takeR10, kRax, kR10, false);
+                    m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                }
+                break;
+            case GpuMathOp::Clamp:
+                if (resIsFloat) {
+                    loadF32Lane(0U, 0U, l);
+                    loadF32Lane(1U, 1U, l);
+                    emitScalarFMinMax(true, false);
+                    loadF32Lane(1U, 2U, l);
+                    emitScalarFMinMax(false, false);
+                    m_cb.movdGpXmm(kRax, 0U);
+                    m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                } else {
+                    loadU32Lane(kRax, 0U, l);
+                    loadU32Lane(kR10, 1U, l);
+                    m_cb.cmpRR(kRax, kR10, false);
+                    m_cb.cmovcc(resIsSigned ? kCcL : kCcB, kRax, kR10, false);
+                    loadU32Lane(kR10, 2U, l);
+                    m_cb.cmpRR(kRax, kR10, false);
+                    m_cb.cmovcc(resIsSigned ? kCcG : kCcA, kRax, kR10, false);
+                    m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                }
+                break;
+            case GpuMathOp::Step: {
+                const uint32_t zeroL = m_cb.newLabel();
+                const uint32_t doneL = m_cb.newLabel();
+                loadF32Lane(0U, 0U, l);
+                loadF32Lane(1U, 1U, l);
+                m_cb.ucomis(0U, 1U, false);
+                m_cb.jccLabel(kCcA, zeroL);
+                m_cb.movRI32(kRax, 0x3F800000U);
+                m_cb.jmpLabel(doneL);
+                m_cb.bindLabel(zeroL);
+                m_cb.xorRR(kRax, kRax, false);
+                m_cb.bindLabel(doneL);
+                m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                break;
+            }
+            case GpuMathOp::Mix:
+                loadF32Lane(0U, 0U, l);
+                loadF32Lane(1U, 1U, l);
+                loadF32Lane(2U, 2U, l);
+                m_cb.sseBin(0x59U, 1U, 2U, false);
+                m_cb.movRI32(kRax, 0x3F800000U);
+                m_cb.movdXmmGp(3U, kRax);
+                m_cb.sseBin(0x5CU, 3U, 2U, false);
+                m_cb.sseBin(0x59U, 0U, 3U, false);
+                m_cb.sseBin(0x58U, 0U, 1U, false);
+                m_cb.movdGpXmm(kRax, 0U);
+                m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                break;
+            case GpuMathOp::SmoothStep:
+                loadF32Lane(0U, 2U, l);
+                loadF32Lane(1U, 0U, l);
+                loadF32Lane(2U, 1U, l);
+                m_cb.sseBin(0x5CU, 0U, 1U, false);
+                m_cb.sseBin(0x5CU, 2U, 1U, false);
+                m_cb.sseBin(0x5EU, 0U, 2U, false);
+                m_cb.sseIntBin(0xEFU, 1U, 1U);
+                emitScalarFMinMax(true, false);
+                m_cb.movRI32(kRax, 0x3F800000U);
+                m_cb.movdXmmGp(1U, kRax);
+                emitScalarFMinMax(false, false);
+                m_cb.movapsRR(1U, 0U);
+                m_cb.sseBin(0x59U, 1U, 0U, false);
+                m_cb.movRI32(kRax, 0x40000000U);
+                m_cb.movdXmmGp(2U, kRax);
+                m_cb.sseBin(0x59U, 0U, 2U, false);
+                m_cb.movRI32(kRax, 0x40400000U);
+                m_cb.movdXmmGp(2U, kRax);
+                m_cb.sseBin(0x5CU, 2U, 0U, false);
+                m_cb.sseBin(0x59U, 1U, 2U, false);
+                m_cb.movdGpXmm(kRax, 1U);
+                m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                break;
+            case GpuMathOp::Fma: {
+                const int32_t aTmp = allocSlot(4U, 4U);
+                const int32_t bTmp = allocSlot(4U, 4U);
+                const int32_t cTmp = allocSlot(4U, 4U);
+                loadU32Lane(kRax, 0U, l);
+                m_cb.movMR32(kRbp, aTmp, kRax);
+                loadU32Lane(kRax, 1U, l);
+                m_cb.movMR32(kRbp, bTmp, kRax);
+                loadU32Lane(kRax, 2U, l);
+                m_cb.movMR32(kRbp, cTmp, kRax);
+                emitSoftFmaF32(aTmp, bTmp, cTmp);
+                m_cb.movdGpXmm(kRax, 0U);
+                m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                break;
+            }
+            case GpuMathOp::Clz: {
+                const uint32_t zeroL = m_cb.newLabel();
+                const uint32_t doneL = m_cb.newLabel();
+                loadU32Lane(kR10, 0U, l);
+                m_cb.testRR(kR10, kR10, false);
+                m_cb.jccLabel(kCcE, zeroL);
+                m_cb.bsrRR(kR11, kR10, false);
+                m_cb.movRI32(kRax, 31U);
+                m_cb.subRR(kRax, kR11, false);
+                m_cb.jmpLabel(doneL);
+                m_cb.bindLabel(zeroL);
+                m_cb.movRI32(kRax, 32U);
+                m_cb.bindLabel(doneL);
+                m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                break;
+            }
+            case GpuMathOp::Ctz: {
+                const uint32_t zeroL = m_cb.newLabel();
+                const uint32_t doneL = m_cb.newLabel();
+                loadU32Lane(kR10, 0U, l);
+                m_cb.testRR(kR10, kR10, false);
+                m_cb.jccLabel(kCcE, zeroL);
+                m_cb.bsfRR(kRax, kR10, false);
+                m_cb.jmpLabel(doneL);
+                m_cb.bindLabel(zeroL);
+                m_cb.movRI32(kRax, 32U);
+                m_cb.bindLabel(doneL);
+                m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                break;
+            }
+            case GpuMathOp::Popcnt: {
+                loadU32Lane(kRax, 0U, l);
+                m_cb.movRR(kR10, kRax, false);
+                m_cb.shrRI8(kR10, 1U, false);
+                m_cb.movRI32(kR11, 0x55555555U);
+                m_cb.andRR(kR10, kR11, false);
+                m_cb.subRR(kRax, kR10, false);
+                m_cb.movRR(kR10, kRax, false);
+                m_cb.shrRI8(kR10, 2U, false);
+                m_cb.movRI32(kR11, 0x33333333U);
+                m_cb.andRR(kRax, kR11, false);
+                m_cb.andRR(kR10, kR11, false);
+                m_cb.addRR(kRax, kR10, false);
+                m_cb.movRR(kR10, kRax, false);
+                m_cb.shrRI8(kR10, 4U, false);
+                m_cb.addRR(kRax, kR10, false);
+                m_cb.movRI32(kR11, 0x0F0F0F0FU);
+                m_cb.andRR(kRax, kR11, false);
+                m_cb.movRI32(kR11, 0x01010101U);
+                m_cb.imulRR(kRax, kR11, false);
+                m_cb.shrRI8(kRax, 24U, false);
+                m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                break;
+            }
+            case GpuMathOp::ReverseBits: {
+                loadU32Lane(kR10, 0U, l);
+                m_cb.xorRR(kRax, kRax, false);
+                m_cb.movRI32(kRcx, 32U);
+                const uint32_t revLoop = m_cb.newLabel();
+                m_cb.bindLabel(revLoop);
+                m_cb.shlRI8(kRax, 1U, false);
+                m_cb.movRR(kR11, kR10, false);
+                m_cb.andRI8(kR11, 1U, false);
+                m_cb.orRR(kRax, kR11, false);
+                m_cb.shrRI8(kR10, 1U, false);
+                m_cb.subRI32(kRcx, 1);
+                m_cb.jccLabel(kCcNe, revLoop);
+                m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                break;
+            }
+            case GpuMathOp::BitfieldExtract: {
+                const uint32_t zeroL = m_cb.newLabel();
+                const uint32_t fullL = m_cb.newLabel();
+                const uint32_t doneL = m_cb.newLabel();
+                loadU32Lane(kRax, 0U, l);
+                m_cb.movRM32(kRcx, kRbp, argSlots[1]);
+                m_cb.movRM32(kR10, kRbp, argSlots[2]);
+                m_cb.testRR(kR10, kR10, false);
+                m_cb.jccLabel(kCcE, zeroL);
+                m_cb.movRI32(kR11, 32U);
+                m_cb.cmpRR(kRcx, kR11, false);
+                m_cb.jccLabel(kCcAe, zeroL);
+                m_cb.cmpRR(kR10, kR11, false);
+                m_cb.jccLabel(kCcAe, fullL);
+                if (resIsSigned) {
+                    m_cb.movRR(kRdx, kRcx, false);
+                    m_cb.addRR(kRdx, kR10, false);
+                    m_cb.cmpRR(kRdx, kR11, false);
+                    const uint32_t noClamp = m_cb.newLabel();
+                    m_cb.jccLabel(kCcBe, noClamp);
+                    m_cb.movRI32(kR10, 32U);
+                    m_cb.subRR(kR10, kRcx, false);
+                    m_cb.bindLabel(noClamp);
+                    m_cb.movRI32(kRdx, 32U);
+                    m_cb.subRR(kRdx, kRcx, false);
+                    m_cb.subRR(kRdx, kR10, false);
+                    m_cb.movRR(kRcx, kRdx, false);
+                    m_cb.shlCl(kRax, false);
+                    m_cb.movRI32(kRcx, 32U);
+                    m_cb.subRR(kRcx, kR10, false);
+                    m_cb.sarCl(kRax, false);
+                } else {
+                    m_cb.shrCl(kRax, false);
+                    m_cb.movRR(kRcx, kR10, false);
+                    m_cb.movRI32(kR11, 1U);
+                    m_cb.shlCl(kR11, false);
+                    m_cb.subRI32(kR11, 1);
+                    m_cb.andRR(kRax, kR11, false);
+                }
+                m_cb.jmpLabel(doneL);
+                m_cb.bindLabel(fullL);
+                if (resIsSigned) {
+                    m_cb.sarCl(kRax, false);
+                } else {
+                    m_cb.shrCl(kRax, false);
+                }
+                m_cb.jmpLabel(doneL);
+                m_cb.bindLabel(zeroL);
+                m_cb.xorRR(kRax, kRax, false);
+                m_cb.bindLabel(doneL);
+                m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                break;
+            }
+            case GpuMathOp::BitfieldInsert: {
+                const uint32_t doneL = m_cb.newLabel();
+                const uint32_t maskFull = m_cb.newLabel();
+                const uint32_t haveMask = m_cb.newLabel();
+                loadU32Lane(kRax, 0U, l);
+                loadU32Lane(kRdx, 1U, l);
+                m_cb.movRM32(kRcx, kRbp, argSlots[2]);
+                m_cb.movRM32(kR10, kRbp, argSlots[3]);
+                m_cb.testRR(kR10, kR10, false);
+                m_cb.jccLabel(kCcE, doneL);
+                m_cb.movRI32(kR11, 32U);
+                m_cb.cmpRR(kRcx, kR11, false);
+                m_cb.jccLabel(kCcAe, doneL);
+                m_cb.cmpRR(kR10, kR11, false);
+                m_cb.jccLabel(kCcAe, maskFull);
+                m_cb.pushAligned(kRcx);
+                m_cb.movRR(kRcx, kR10, false);
+                m_cb.movRI32(kR11, 1U);
+                m_cb.shlCl(kR11, false);
+                m_cb.subRI32(kR11, 1);
+                m_cb.popAligned(kRcx);
+                m_cb.jmpLabel(haveMask);
+                m_cb.bindLabel(maskFull);
+                m_cb.movRI32(kR11, 0xFFFFFFFFU);
+                m_cb.bindLabel(haveMask);
+                m_cb.andRR(kRdx, kR11, false);
+                m_cb.shlCl(kRdx, false);
+                m_cb.shlCl(kR11, false);
+                m_cb.notR(kR11, false);
+                m_cb.andRR(kRax, kR11, false);
+                m_cb.orRR(kRax, kRdx, false);
+                m_cb.bindLabel(doneL);
+                m_cb.movMR32(kRbp, outSlot + outOff, kRax);
+                break;
+            }
+            case GpuMathOp::IsNan:
+                loadF32Lane(0U, 0U, l);
+                m_cb.ucomis(0U, 0U, false);
+                m_cb.setcc(kCcP, kRax);
+                m_cb.movMR8(kRbp, outSlot + outOff, kRax);
+                break;
+            case GpuMathOp::IsInf:
+                loadU32Lane(kRax, 0U, l);
+                m_cb.movRI32(kR10, 0x7FFFFFFFU);
+                m_cb.andRR(kRax, kR10, false);
+                m_cb.movRI32(kR10, 0x7F800000U);
+                m_cb.cmpRR(kRax, kR10, false);
+                m_cb.setcc(kCcE, kRax);
+                m_cb.movMR8(kRbp, outSlot + outOff, kRax);
+                break;
+            default:
+                fail(m_ast.spans[id], "unsupported gpu math operation in x86-64 lowering");
+                return false;
+            }
+        }
+
+        if (resIsVec) {
+            m_cb.movupsLoad(0U, kRbp, outSlot);
+        } else {
+            loadTyped(kRbp, outSlot, resBaseTy);
+        }
+        return true;
+    }
+
+    bool emitKernelDispatchCpu(NodeId id, uint32_t kIdx, uint32_t argStart, uint32_t argCount)
+    {
+        if (kIdx >= m_sema.kernels.size() || argCount < 2U) {
+            fail(m_ast.spans[id], "invalid Shader.dispatch_cpu call in x86-64 lowering");
+            return false;
+        }
+        const auto& ki = m_sema.kernels[kIdx];
+        const auto& kfn = m_sema.fns[ki.fnIdx];
+
+        const NodeId gridExpr = m_ast.a[m_ast.listPool[argStart + 1U]];
+        if (!emitExpr(gridExpr, true)) {
+            return false;
+        }
+        const int32_t txSlot = allocSlot(8U, 16U);
+        const int32_t tySlot = allocSlot(8U, 16U);
+        const int32_t tzSlot = allocSlot(8U, 16U);
+        const int32_t kxSlot = allocSlot(8U, 16U);
+        const int32_t kySlot = allocSlot(8U, 16U);
+        const int32_t kzSlot = allocSlot(8U, 16U);
+
+        m_cb.movRR(kR10, kRax, true);
+        m_cb.movRM32(kRax, kR10, 0);
+        m_cb.movRI64(kR11, ki.wgX);
+        m_cb.imulRR(kRax, kR11, true);
+        m_cb.movMR64(kRbp, txSlot, kRax);
+
+        m_cb.movRM32(kRax, kR10, 4);
+        m_cb.movRI64(kR11, ki.wgY);
+        m_cb.imulRR(kRax, kR11, true);
+        m_cb.movMR64(kRbp, tySlot, kRax);
+
+        m_cb.movRM32(kRax, kR10, 8);
+        m_cb.movRI64(kR11, ki.wgZ);
+        m_cb.imulRR(kRax, kR11, true);
+        m_cb.movMR64(kRbp, tzSlot, kRax);
+
+        m_cb.movRM64(kRax, kRbp, txSlot);
+        m_cb.movRM64(kR10, kRbp, tySlot);
+        m_cb.orRR(kRax, kR10, true);
+        m_cb.movRM64(kR10, kRbp, tzSlot);
+        m_cb.orRR(kRax, kR10, true);
+        m_cb.shrRI8(kRax, 32U, true);
+        const uint32_t dimOkLbl = m_cb.newLabel();
+        m_cb.testRR(kRax, kRax, true);
+        m_cb.jccLabel(kCcE, dimOkLbl);
+        m_cb.ud2();
+        m_cb.bindLabel(dimOkLbl);
+
+        struct DispatchArg
+        {
+            bool isFp = false;
+            bool isWideSimd = false;
+            int32_t spillSlot = 0;
+        };
+        std::vector<DispatchArg> paramArgs(kfn.params.size());
+        uint32_t callArgIdx = 2U;
+        for (const auto& b : ki.bindings) {
+            if (b.kind != KernelParamBinding::Kind::PushConstant && b.kind != KernelParamBinding::Kind::StorageRead
+                && b.kind != KernelParamBinding::Kind::StorageReadWrite) {
+                continue;
+            }
+            const NodeId argExpr = m_ast.a[m_ast.listPool[argStart + callArgIdx++]];
+            const TypeId paramTy = kfn.params[b.paramIdx].type;
+            const bool byPtr = (kfn.params[b.paramIdx].mode == ParamMode::Inout) || isAggregate(paramTy);
+            if (!emitExpr(argExpr, true)) {
+                return false;
+            }
+            const int32_t sp = allocSlot(16U, 16U);
+            if (byPtr) {
+                const uint32_t psz = typeSize(paramTy);
+                const int32_t copySlot =
+                    allocSlot(std::max<uint32_t>(psz, 16U), std::max<uint32_t>(typeAlign(paramTy), 16U));
+                m_cb.leaRM(kR10, kRbp, copySlot);
+                memcpyConst(kR10, kRax, psz);
+                m_cb.leaRM(kR10, kRbp, copySlot);
+                m_cb.movMR64(kRbp, sp, kR10);
+                paramArgs[b.paramIdx] = DispatchArg{false, false, sp};
+            } else if (isSimdVec(paramTy)) {
+                m_cb.movupsStore(kRbp, sp, 0U);
+                paramArgs[b.paramIdx] = DispatchArg{true, isSimd128(paramTy) || isSimd96(paramTy), sp};
+            } else if (isFloat(paramTy)) {
+                m_cb.movupsStore(kRbp, sp, 0U);
+                paramArgs[b.paramIdx] = DispatchArg{true, false, sp};
+            } else {
+                m_cb.movMR64(kRbp, sp, kRax);
+                paramArgs[b.paramIdx] = DispatchArg{false, false, sp};
+            }
+        }
+
+        int32_t gidSlot = 0;
+        if (ki.hasGlobalId) {
+            gidSlot = allocSlot(16U, 16U);
+            paramArgs[ki.globalIdParamIdx] = DispatchArg{ki.globalIdIsVec3, ki.globalIdIsVec3, gidSlot};
+        }
+
+        int32_t mxcsrSavedSlot = 0;
+        int32_t mxcsrExactSlot = 0;
+        if (ki.fpMode == KernelFpMode::Exact) {
+            mxcsrSavedSlot = allocSlot(8U, 16U);
+            mxcsrExactSlot = allocSlot(8U, 16U);
+            m_cb.stmxcsr(kRbp, mxcsrSavedSlot);
+            m_cb.movRM32(kRax, kRbp, mxcsrSavedSlot);
+            m_cb.movRI32(kR10, ~0x6000U);
+            m_cb.andRR(kRax, kR10, false);
+            m_cb.movRI32(kR10, 0x8040U);
+            m_cb.orRR(kRax, kR10, false);
+            m_cb.movMR32(kRbp, mxcsrExactSlot, kRax);
+            m_cb.ldmxcsr(kRbp, mxcsrExactSlot);
+        }
+
+        const uint32_t zLoop = m_cb.newLabel();
+        const uint32_t zDone = m_cb.newLabel();
+        const uint32_t yLoop = m_cb.newLabel();
+        const uint32_t yDone = m_cb.newLabel();
+        const uint32_t xLoop = m_cb.newLabel();
+        const uint32_t xDone = m_cb.newLabel();
+
+        m_cb.xorRR(kRax, kRax, false);
+        m_cb.movMR64(kRbp, kzSlot, kRax);
+        m_cb.bindLabel(zLoop);
+        m_cb.movRM64(kRax, kRbp, kzSlot);
+        m_cb.movRM64(kR10, kRbp, tzSlot);
+        m_cb.cmpRR(kRax, kR10, true);
+        m_cb.jccLabel(kCcAe, zDone);
+
+        m_cb.xorRR(kRax, kRax, false);
+        m_cb.movMR64(kRbp, kySlot, kRax);
+        m_cb.bindLabel(yLoop);
+        m_cb.movRM64(kRax, kRbp, kySlot);
+        m_cb.movRM64(kR10, kRbp, tySlot);
+        m_cb.cmpRR(kRax, kR10, true);
+        m_cb.jccLabel(kCcAe, yDone);
+
+        m_cb.xorRR(kRax, kRax, false);
+        m_cb.movMR64(kRbp, kxSlot, kRax);
+        m_cb.bindLabel(xLoop);
+        m_cb.movRM64(kRax, kRbp, kxSlot);
+        m_cb.movRM64(kR10, kRbp, txSlot);
+        m_cb.cmpRR(kRax, kR10, true);
+        m_cb.jccLabel(kCcAe, xDone);
+
+        if (ki.hasGlobalId) {
+            if (ki.globalIdIsVec3) {
+                m_cb.movRM32(kRax, kRbp, kxSlot);
+                m_cb.movMR32(kRbp, gidSlot, kRax);
+                m_cb.movRM32(kRax, kRbp, kySlot);
+                m_cb.movMR32(kRbp, gidSlot + 4, kRax);
+                m_cb.movRM32(kRax, kRbp, kzSlot);
+                m_cb.movMR32(kRbp, gidSlot + 8, kRax);
+                m_cb.xorRR(kRax, kRax, false);
+                m_cb.movMR32(kRbp, gidSlot + 12, kRax);
+            } else {
+                m_cb.movRM32(kRax, kRbp, kxSlot);
+                m_cb.movMR64(kRbp, gidSlot, kRax);
+            }
+        }
+
+        constexpr std::array<uint8_t, 6> kSysVGpRegs = {kRdi, kRsi, kRdx, kRcx, kR8, kR9};
+        constexpr std::array<uint8_t, 4> kWin64GpRegs = {kRcx, kRdx, kR8, kR9};
+        if (m_abi == X64Abi::Win64) {
+            const size_t stkCount = (paramArgs.size() > 4U) ? (paramArgs.size() - 4U) : 0U;
+            const uint32_t callFrame = alignUpU32(static_cast<uint32_t>(32U + stkCount * 8U), 16U);
+            m_cb.subRI32(kRsp, static_cast<int32_t>(callFrame));
+            for (size_t pi = 4U; pi < paramArgs.size(); ++pi) {
+                if (paramArgs[pi].isWideSimd) {
+                    m_cb.leaRM(kRax, kRbp, paramArgs[pi].spillSlot);
+                } else {
+                    m_cb.movRM64(kRax, kRbp, paramArgs[pi].spillSlot);
+                }
+                m_cb.movMR64(kRsp, static_cast<int32_t>(32U + (pi - 4U) * 8U), kRax);
+            }
+            for (size_t pi = 0U; pi < std::min<size_t>(paramArgs.size(), 4U); ++pi) {
+                if (paramArgs[pi].isFp) {
+                    m_cb.movupsLoad(static_cast<uint8_t>(pi), kRbp, paramArgs[pi].spillSlot);
+                } else {
+                    m_cb.movRM64(kWin64GpRegs[pi], kRbp, paramArgs[pi].spillSlot);
+                }
+            }
+            m_cb.callLabel(m_fnLabels[ki.fnIdx]);
+            m_cb.addRI32(kRsp, static_cast<int32_t>(callFrame));
+        } else {
+            size_t gpIdx = 0U;
+            size_t fpIdx = 0U;
+            for (const auto& pa : paramArgs) {
+                if (pa.isFp) {
+                    if (fpIdx >= 8U) {
+                        fail(m_ast.spans[id], "Shader.dispatch_cpu exceeded x86-64 SysV FP register limit");
+                        return false;
+                    }
+                    m_cb.movupsLoad(static_cast<uint8_t>(fpIdx++), kRbp, pa.spillSlot);
+                } else {
+                    if (gpIdx >= 6U) {
+                        fail(m_ast.spans[id], "Shader.dispatch_cpu exceeded x86-64 SysV GP register limit");
+                        return false;
+                    }
+                    m_cb.movRM64(kSysVGpRegs[gpIdx++], kRbp, pa.spillSlot);
+                }
+            }
+            m_cb.callLabel(m_fnLabels[ki.fnIdx]);
+        }
+
+        m_cb.movRM64(kRax, kRbp, kxSlot);
+        m_cb.addRI32(kRax, 1);
+        m_cb.movMR64(kRbp, kxSlot, kRax);
+        m_cb.jmpLabel(xLoop);
+        m_cb.bindLabel(xDone);
+
+        m_cb.movRM64(kRax, kRbp, kySlot);
+        m_cb.addRI32(kRax, 1);
+        m_cb.movMR64(kRbp, kySlot, kRax);
+        m_cb.jmpLabel(yLoop);
+        m_cb.bindLabel(yDone);
+
+        m_cb.movRM64(kRax, kRbp, kzSlot);
+        m_cb.addRI32(kRax, 1);
+        m_cb.movMR64(kRbp, kzSlot, kRax);
+        m_cb.jmpLabel(zLoop);
+        m_cb.bindLabel(zDone);
+
+        if (ki.fpMode == KernelFpMode::Exact) {
+            m_cb.ldmxcsr(kRbp, mxcsrSavedSlot);
+        }
+        m_cb.xorRR(kRax, kRax, false);
+        return true;
+    }
+
     bool emitCall(NodeId id, TypeId ty)
     {
         const uint8_t hintMode = m_destMode;
@@ -6893,6 +9260,27 @@ private:
             m_cb.movMR64(kRbp, slot + 8, kR11);
             m_cb.leaRM(kRax, kRbp, slot);
             return true;
+        }
+
+        if (tk == TargetKind::KernelDispatchCpu) {
+            return emitKernelDispatchCpu(id, target, argStart, argCount);
+        }
+
+        if (tk == TargetKind::BuiltinDivOr || tk == TargetKind::BuiltinRemOr) {
+            return emitDivRemOr(id, tk == TargetKind::BuiltinRemOr, ty, argStart, argCount);
+        }
+
+        if (tk == TargetKind::FloatFma || tk == TargetKind::FloatMin || tk == TargetKind::FloatMax
+            || tk == TargetKind::FloatSqrt) {
+            return emitScalarFloatOp(id, tk, static_cast<TypeId>(target), argStart, argCount);
+        }
+
+        if (tk == TargetKind::MatrixNew || tk == TargetKind::MatrixDiag) {
+            return emitMatrixCall(id, tk, static_cast<TypeId>(target), argStart, argCount);
+        }
+
+        if (tk == TargetKind::GpuMath) {
+            return emitGpuMathCall(id, static_cast<GpuMathOp>(target), ty, argStart, argCount);
         }
 
         if (tk == TargetKind::SysCaptureBacktrace && argCount == 1U) {
@@ -7554,6 +9942,23 @@ private:
             m_cb.movRI64(kR10, sv.lanes);
             m_cb.cmpRR(kRax, kR10, true);
             const uint32_t okLbl = m_cb.newLabel();
+            if (m_inKernel) {
+                const uint32_t doneLbl = m_cb.newLabel();
+                m_cb.jccLabel(kCcB, okLbl);
+                const int32_t oobSlot = allocSlot(16U, 16U);
+                m_cb.leaRM(kR10, kRbp, oobSlot);
+                memzeroConst(kR10, 16U);
+                loadTyped(kR10, 0, sv.elem);
+                m_cb.jmpLabel(doneLbl);
+                m_cb.bindLabel(okLbl);
+                m_cb.movRI64(kR10, elemSz);
+                m_cb.imulRR(kRax, kR10, true);
+                m_cb.leaRM(kR10, kRbp, tmpSlot);
+                m_cb.addRR(kR10, kRax, true);
+                loadTyped(kR10, 0, sv.elem);
+                m_cb.bindLabel(doneLbl);
+                return true;
+            }
             m_cb.jccLabel(kCcB, okLbl);
             m_cb.ud2();
             m_cb.bindLabel(okLbl);

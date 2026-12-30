@@ -13,8 +13,10 @@ import emit_native_model
 import intern
 import modules
 import obj_formats
+import rvsdg
 import sema
 import source
+import spirv_emit
 import std/collections/stable_vec as stable_vec
 import std/collections/str_map as str_map
 import std/encoding/hex as hex
@@ -65,6 +67,9 @@ struct CxEmitter {
     cb: x86_64.CodeBuf,
     rodata: Vec[u8],
     embed_rodata_offs: Vec[u32],
+    spirv_rodata_offs: Vec[u32],
+    spirv_word_counts: Vec[u32],
+    rvsdg_mod: Vec[rvsdg.RvsdgModule],
     fn_labels: Vec[u32],
     lam_labels: Vec[u32],
     used_lambdas: Vec[u8],
@@ -3089,6 +3094,76 @@ fn cx_emit_call(
     let st = pool.a[idx]
     let cnt = pool.b[idx]
 
+    if tk == sema.TGT_KERNEL_SPIRV {
+        let ki = usize.from(target)
+        var ro_off: u32 = x86_64.INVALID_POS
+        var ro_len: u32 = 0u32
+        if (ki < Vec.len(cx.spirv_rodata_offs)) and (cx.spirv_rodata_offs[ki] != x86_64.INVALID_POS) {
+            ro_off = cx.spirv_rodata_offs[ki]
+            ro_len = cx.spirv_word_counts[ki]
+        } else {
+            if ki >= Vec.len(sr.kernels) {
+                cx.failed = true
+                diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "invalid shader index for SPIR-V emission")
+                return false
+            }
+            if Vec.len(cx.rvsdg_mod) == 0usize {
+                Vec.push(inout cx.rvsdg_mod, rvsdg.build_and_optimize(pool, strings, sr))
+            }
+            let k_fn_idx = sr.kernels[ki].fn_idx
+            var rvsdg_idx = sema.INVALID_INDEX
+            for ri in 0usize..Vec.len(cx.rvsdg_mod[0usize].functions) {
+                if cx.rvsdg_mod[0usize].functions[ri].fn_idx == k_fn_idx {
+                    rvsdg_idx = u32.trunc(ri)
+                    break
+                }
+            }
+            if rvsdg_idx == sema.INVALID_INDEX {
+                cx.failed = true
+                diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "failed to locate lowered RVSDG for shader")
+                return false
+            }
+            let spv = spirv_emit.emit_kernel_spirv(cx.rvsdg_mod[0usize], rvsdg_idx, sr, strings)
+            if !spv.ok {
+                cx.failed = true
+                let err_msg = if String.is_empty(spv.error) { "failed to emit SPIR-V binary for shader" } else { String.as_str(spv.error) }
+                diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), err_msg)
+                return false
+            }
+            loop {
+                if (Vec.len(cx.rodata) % 4usize) == 0usize { break }
+                Vec.push(inout cx.rodata, 0u8)
+            }
+            ro_off = u32.trunc(Vec.len(cx.rodata))
+            let wn = Vec.len(spv.words)
+            ro_len = u32.trunc(wn)
+            for wi in 0usize..wn {
+                let w = spv.words[wi]
+                Vec.push(inout cx.rodata, u8.trunc(w & 0xFFu32))
+                Vec.push(inout cx.rodata, u8.trunc((w >> 8u32) & 0xFFu32))
+                Vec.push(inout cx.rodata, u8.trunc((w >> 16u32) & 0xFFu32))
+                Vec.push(inout cx.rodata, u8.trunc((w >> 24u32) & 0xFFu32))
+            }
+            if ki < Vec.len(cx.spirv_rodata_offs) {
+                cx.spirv_rodata_offs[ki] = ro_off
+                cx.spirv_word_counts[ki] = ro_len
+            }
+        }
+        let slot = cx_alloc_slot_aligned(inout cx, 16u32, 8u32)
+        x86_64.lea_rip_rodata(inout cx.cb, x86_64.RCX, ro_off)
+        x86_64.mov_mr64(inout cx.cb, x86_64.RBP, slot, x86_64.RCX)
+        x86_64.mov_ri64_fast(inout cx.cb, x86_64.RDX, u64.from(ro_len))
+        x86_64.mov_mr64(inout cx.cb, x86_64.RBP, slot + 8, x86_64.RDX)
+        x86_64.lea_rm64(inout cx.cb, x86_64.RAX, x86_64.RBP, slot)
+        return true
+    }
+
+    if tk == sema.TGT_KERNEL_DISPATCH_CPU {
+        cx.failed = true
+        diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "Shader.dispatch_cpu is not supported on this x86-64 container target")
+        return false
+    }
+
     if (tk == sema.TGT_BUILTIN_CAST_FROM) or (tk == sema.TGT_BUILTIN_CAST_TRUNC) or
         (tk == sema.TGT_BUILTIN_CAST_SAT) or (tk == sema.TGT_BUILTIN_BITCAST) {
         if cnt != 1u32 {
@@ -5526,11 +5601,19 @@ fn init_cx_emitter(
     let embed_count = Vec.len(sr.embedded_assets)
     var embed_rodata_offs = Vec.[u32].with_capacity(embed_count)
     Vec.resize(inout embed_rodata_offs, embed_count, x86_64.INVALID_POS)
+    let kernel_count = Vec.len(sr.kernels)
+    var spirv_rodata_offs = Vec.[u32].with_capacity(kernel_count)
+    Vec.resize(inout spirv_rodata_offs, kernel_count, x86_64.INVALID_POS)
+    var spirv_word_counts = Vec.[u32].with_capacity(kernel_count)
+    Vec.resize(inout spirv_word_counts, kernel_count, 0u32)
 
     CxEmitter.{
         cb: move cb,
         rodata: Vec.[u8].with_capacity(128usize),
         embed_rodata_offs: move embed_rodata_offs,
+        spirv_rodata_offs: move spirv_rodata_offs,
+        spirv_word_counts: move spirv_word_counts,
+        rvsdg_mod: Vec.[rvsdg.RvsdgModule].new(),
         fn_labels: move fn_labels,
         lam_labels: move lam_labels,
         used_lambdas: move used_lambdas,

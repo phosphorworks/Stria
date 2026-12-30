@@ -21,6 +21,7 @@
 #include "Rvsdg.h"
 #include "Sema.h"
 #include "Source.h"
+#include "SpirvEmit.h"
 
 #include <fcntl.h>
 #include <spawn.h>
@@ -747,6 +748,8 @@ void printUsage()
            "[--cache-dir <dir>] [--json] <file.stria | dir | stria.toml>...\n"
         << "  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>] "
            "[--emit-cpp-header <out.hpp>] [--depfile <out.d>] [--symbols] [--offline] [--override <name>=<path>]\n"
+        << "  stria emit-spirv <file.stria | dir | stria.toml> [-o <out_file_or_dir>] [--shader <name>] "
+           "[--target <target>] [--offline] [--override <name>=<path>]\n"
         << "  stria build <file.stria | dir | stria.toml> [-o <output>] [--target <target>] "
            "[--emit-obj | --emit-staticlib | --emit-sharedlib] "
            "[--emit <exe|staticlib|cdylib>] [--emit-header <out.h>] [--emit-cpp-header <out.hpp>] [--depfile <out.d>] "
@@ -774,6 +777,7 @@ void printUsage()
         << "  stria query layout <path> <TypeName> [--module <mod>] [--json]\n"
         << "  stria query cap-trace <path> <fn_name> [--cap <CapName>] [--module <mod>] [--json]\n"
         << "  stria query ir <path> [fn_name] [--module <mod>] [--json]\n"
+        << "  stria query shader <path> [--shader <name>] [--module <mod>] [--json]\n"
         << "  stria query c <path_or_header> [--filter <substr|/regex/>] [--filter-regex <regex>] [--regex] "
            "[--include-dir <dir>] [--define <K=V>] "
            "[--json]\n"
@@ -2220,6 +2224,257 @@ int main(int argc, char** argv)
                                                       + ".c")));
             if (!writeDepfile(depfilePath, depTarget, depInputs, ioErr)) {
                 std::cerr << "stria emit-c: " << ioErr << '\n';
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (cmd == "emit-spirv") {
+        std::string inputPath;
+        std::string outputPath;
+        bool hasOutputPath = false;
+        std::string shaderFilter;
+        bool hasShaderFilter = false;
+        Stria::LoadOptions loadOpts;
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "-o") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria emit-spirv: missing value for '-o'\n";
+                    return 1;
+                }
+                hasOutputPath = true;
+                outputPath = argv[++i];
+            } else if (arg == "--shader") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria emit-spirv: missing value for '--shader'\n";
+                    return 1;
+                }
+                hasShaderFilter = true;
+                shaderFilter = argv[++i];
+            } else if (arg.starts_with("--shader=")) {
+                hasShaderFilter = true;
+                shaderFilter = std::string(arg.substr(9));
+            } else if (arg == "--offline") {
+                loadOpts.offline = true;
+            } else if (arg == "--override") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria emit-spirv: missing value for '--override'\n";
+                    return 1;
+                }
+                auto parsed = Stria::parseDepOverrideArg(argv[++i]);
+                if (!parsed) {
+                    std::cerr << "stria emit-spirv: " << parsed.error().message << '\n';
+                    return 1;
+                }
+                loadOpts.depOverrides[parsed->first] = parsed->second;
+            } else if (arg.starts_with("--override=")) {
+                auto parsed = Stria::parseDepOverrideArg(arg.substr(11));
+                if (!parsed) {
+                    std::cerr << "stria emit-spirv: " << parsed.error().message << '\n';
+                    return 1;
+                }
+                loadOpts.depOverrides[parsed->first] = parsed->second;
+            } else if (arg == "--target") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria emit-spirv: missing value for '--target'\n";
+                    return 1;
+                }
+                auto parsedTarget = Stria::parseTargetTriple(argv[++i]);
+                if (!parsedTarget) {
+                    std::cerr << "stria emit-spirv: " << parsedTarget.error() << '\n';
+                    return 1;
+                }
+                loadOpts.target = *parsedTarget;
+            } else if (arg.starts_with("--target=")) {
+                auto parsedTarget = Stria::parseTargetTriple(arg.substr(9));
+                if (!parsedTarget) {
+                    std::cerr << "stria emit-spirv: " << parsedTarget.error() << '\n';
+                    return 1;
+                }
+                loadOpts.target = *parsedTarget;
+            } else if (arg.starts_with("-")) {
+                std::cerr << "stria emit-spirv: unknown flag '" << arg << "'\n";
+                return 1;
+            } else if (inputPath.empty()) {
+                inputPath = std::string(arg);
+            } else {
+                std::cerr << "stria emit-spirv: unexpected extra argument '" << arg << "'\n";
+                return 1;
+            }
+        }
+        if (hasOutputPath && outputPath.empty()) {
+            std::cerr << "stria emit-spirv: '-o' requires a non-empty path\n";
+            return 1;
+        }
+        if (hasShaderFilter && shaderFilter.empty()) {
+            std::cerr << "stria emit-spirv: '--shader' requires a non-empty name\n";
+            return 1;
+        }
+        if (inputPath.empty()) {
+            std::cerr << "stria emit-spirv: expected <file.stria | dir | stria.toml>\n";
+            return 1;
+        }
+
+        Stria::SourceManager sources;
+        Stria::StringPool strings;
+        Stria::DiagSink diags;
+        Stria::AstPool ast;
+        Stria::Program program;
+        if (!Stria::loadProgram(inputPath, sources, strings, ast, diags, program, loadOpts) || diags.hasErrors()) {
+            std::cerr << diags.renderHuman(sources);
+            return 1;
+        }
+        const Stria::SemaResult sema = Stria::checkProgram(ast, program, strings, diags);
+        if (diags.hasErrors()) {
+            std::cerr << diags.renderHuman(sources);
+            return 1;
+        }
+        if (!diags.diagnostics().empty()) {
+            std::cerr << diags.renderHuman(sources);
+        }
+
+        std::vector<uint32_t> selected;
+        for (uint32_t ki = 0; ki < static_cast<uint32_t>(sema.kernels.size()); ++ki) {
+            const auto& fn = sema.fns[sema.kernels[ki].fnIdx];
+            const std::string fnName(strings.view(fn.name));
+            const std::string modPath =
+                (fn.moduleId < program.modules.size()) ? program.modules[fn.moduleId].pathStr : "";
+            if (!shaderFilter.empty()) {
+                const std::string qual = modPath.empty() ? fnName : (modPath + "." + fnName);
+                if (fnName != shaderFilter && qual != shaderFilter) {
+                    continue;
+                }
+            }
+            selected.push_back(ki);
+        }
+
+        if (selected.empty()) {
+            if (!shaderFilter.empty()) {
+                std::cerr << "stria emit-spirv: shader '" << shaderFilter << "' not found\n";
+            } else {
+                std::cerr << "stria emit-spirv: no shaders found in '" << inputPath << "'\n";
+            }
+            return 1;
+        }
+        if (!shaderFilter.empty() && selected.size() > 1U) {
+            std::cerr << "stria emit-spirv: shader '" << shaderFilter
+                      << "' is ambiguous. Qualify it as '<module>.<name>'\n";
+            return 1;
+        }
+
+        bool writeSingleDirectFile = false;
+        std::filesystem::path outDir;
+        if (selected.size() == 1U && hasOutputPath) {
+            std::error_code ec;
+            const bool isDir = std::filesystem::is_directory(outputPath, ec) && !ec;
+            const bool endsWithSep = (outputPath.back() == '/' || outputPath.back() == '\\');
+            if (!isDir && !endsWithSep) {
+                writeSingleDirectFile = true;
+            } else {
+                outDir = std::filesystem::path(outputPath);
+            }
+        } else if (selected.size() > 1U && hasOutputPath) {
+            std::error_code ec;
+            const bool exists = std::filesystem::exists(outputPath, ec) && !ec;
+            const bool isDir = exists && std::filesystem::is_directory(outputPath, ec) && !ec;
+            const bool looksLikeSpvFile = outputPath.ends_with(".spv");
+            if ((exists && !isDir) || looksLikeSpvFile) {
+                std::cerr << "stria emit-spirv: multiple shaders require an output directory for '-o' or '--shader "
+                             "<name>'\n";
+                return 1;
+            }
+            outDir = std::filesystem::path(outputPath);
+        } else if (hasOutputPath) {
+            outDir = std::filesystem::path(outputPath);
+        }
+
+        if (!writeSingleDirectFile && !outDir.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(outDir, ec);
+            if (ec) {
+                std::cerr << "stria emit-spirv: failed to create directory '" << outDir.string()
+                          << "': " << ec.message() << '\n';
+                return 1;
+            }
+        }
+
+        const Stria::RvsdgModule rvsdg = Stria::buildAndOptimizeRvsdg(ast, strings, sema);
+        std::unordered_map<uint32_t, uint32_t> rvsdgByFn;
+        for (uint32_t ri = 0; ri < static_cast<uint32_t>(rvsdg.functions.size()); ++ri) {
+            rvsdgByFn[rvsdg.functions[ri].fnIdx] = ri;
+        }
+
+        std::unordered_map<std::string, uint32_t> nameCounts;
+        for (uint32_t ki : selected) {
+            const auto& fn = sema.fns[sema.kernels[ki].fnIdx];
+            nameCounts[std::string(strings.view(fn.name))]++;
+        }
+
+        std::vector<std::pair<std::filesystem::path, std::string>> outputs;
+        outputs.reserve(selected.size());
+        for (uint32_t ki : selected) {
+            const auto& kinfo = sema.kernels[ki];
+            const auto& fn = sema.fns[kinfo.fnIdx];
+            const std::string fnName(strings.view(fn.name));
+            const auto it = rvsdgByFn.find(kinfo.fnIdx);
+            if (it == rvsdgByFn.end()) {
+                std::cerr << "stria emit-spirv: failed to locate lowered RVSDG for shader '" << fnName << "'\n";
+                return 1;
+            }
+            const Stria::SpirvEmitResult spv = Stria::emitKernelSpirv(rvsdg, it->second, sema, strings);
+            if (!spv.ok) {
+                std::cerr << "stria emit-spirv: "
+                          << (spv.error.empty() ? ("failed to emit SPIR-V for shader '" + fnName + "'") : spv.error)
+                          << '\n';
+                return 1;
+            }
+            std::string rawBytes;
+            rawBytes.reserve(spv.words.size() * 4U);
+            for (uint32_t w : spv.words) {
+                rawBytes.push_back(static_cast<char>(w & 0xFFU));
+                rawBytes.push_back(static_cast<char>((w >> 8U) & 0xFFU));
+                rawBytes.push_back(static_cast<char>((w >> 16U) & 0xFFU));
+                rawBytes.push_back(static_cast<char>((w >> 24U) & 0xFFU));
+            }
+            std::filesystem::path dest;
+            if (writeSingleDirectFile) {
+                dest = std::filesystem::path(outputPath);
+            } else {
+                std::string fileName = fnName;
+                if (nameCounts[fnName] > 1U && fn.moduleId < program.modules.size()
+                    && !program.modules[fn.moduleId].pathStr.empty()) {
+                    std::string modPrefix = program.modules[fn.moduleId].pathStr;
+                    for (char& ch : modPrefix) {
+                        if (ch == '/' || ch == '\\') {
+                            ch = '_';
+                        }
+                    }
+                    fileName = modPrefix + "." + fnName;
+                }
+                fileName += ".spv";
+                dest = outDir.empty() ? std::filesystem::path(fileName) : (outDir / fileName);
+            }
+            outputs.emplace_back(std::move(dest), std::move(rawBytes));
+        }
+
+        // Check for duplicate destination paths (for example, modules 'a/b' and 'a_b').
+        std::unordered_set<std::string> seenDests;
+        for (const auto& [dest, bytes] : outputs) {
+            (void)bytes;
+            const std::string key = dest.string();
+            if (!seenDests.insert(key).second) {
+                std::cerr << "stria emit-spirv: duplicate output path '" << key
+                          << "'. Use '--shader <module>.<name>' with '-o'\n";
+                return 1;
+            }
+        }
+
+        for (const auto& [dest, bytes] : outputs) {
+            std::string ioErr;
+            if (!writeFileText(dest, bytes, ioErr)) {
+                std::cerr << "stria emit-spirv: " << ioErr << '\n';
                 return 1;
             }
         }
@@ -3896,19 +4151,21 @@ int main(int argc, char** argv)
             }
         }
         if (argc < 3) {
-            return emitCliError(anyJsonFlag, "expected subcommand (symbols, type, layout, cap-trace, ir, c, cpp)");
+            return emitCliError(anyJsonFlag,
+                                "expected subcommand (symbols, type, layout, cap-trace, ir, shader, c, cpp)");
         }
 
         const std::string_view sub = argv[2];
-        if (sub != "symbols" && sub != "type" && sub != "layout" && sub != "cap-trace" && sub != "ir" && sub != "c"
-            && sub != "cpp") {
+        if (sub != "symbols" && sub != "type" && sub != "layout" && sub != "cap-trace" && sub != "ir" && sub != "shader"
+            && sub != "c" && sub != "cpp") {
             return emitCliError(anyJsonFlag, "unknown query subcommand '" + std::string(sub) + "'");
         }
 
-        const bool allowModule =
-            (sub == "symbols" || sub == "type" || sub == "layout" || sub == "cap-trace" || sub == "ir");
+        const bool allowModule = (sub == "symbols" || sub == "type" || sub == "layout" || sub == "cap-trace"
+                                  || sub == "ir" || sub == "shader");
         const bool allowFilter = (sub == "symbols" || sub == "c" || sub == "cpp");
         const bool allowCap = (sub == "cap-trace");
+        const bool allowShader = (sub == "shader");
         const bool allowStd = (sub == "cpp");
         const bool allowHeaderFlags = (sub == "c" || sub == "cpp");
 
@@ -3919,6 +4176,8 @@ int main(int argc, char** argv)
         bool hasFilterRegexFlag = false;
         bool hasRegexFlag = false;
         std::string capFilter;
+        std::string shaderFilter;
+        bool hasShaderFlag = false;
         std::string cppStd = "c++23";
         std::vector<std::string> includeDirs;
         std::vector<std::string> defines;
@@ -4000,6 +4259,20 @@ int main(int argc, char** argv)
                     return rejectFlagForSub("--cap");
                 }
                 capFilter = std::string(arg.substr(6));
+            } else if (arg == "--shader") {
+                if (!allowShader) {
+                    return rejectFlagForSub("--shader");
+                }
+                if (!takeOptVal(i, arg, shaderFilter)) {
+                    return emitCliError(anyJsonFlag, "missing value for '--shader'");
+                }
+                hasShaderFlag = true;
+            } else if (arg.starts_with("--shader=")) {
+                if (!allowShader) {
+                    return rejectFlagForSub("--shader");
+                }
+                shaderFilter = std::string(arg.substr(9));
+                hasShaderFlag = true;
             } else if (arg == "--std") {
                 if (!allowStd) {
                     return rejectFlagForSub("--std");
@@ -4099,6 +4372,20 @@ int main(int argc, char** argv)
             }
             const std::string fnName = (positional.size() == 2) ? positional[1] : std::string{};
             return finishQuery(Stria::queryIr(Stria::IrQueryOptions{positional[0], fnName, moduleFilter}));
+        }
+        if (sub == "shader") {
+            if (positional.empty() || positional.size() > 2) {
+                return emitCliError(anyJsonFlag, "expected: stria query shader <path> [--shader <name>]");
+            }
+            if (hasShaderFlag && shaderFilter.empty()) {
+                return emitCliError(anyJsonFlag, "'--shader' requires a non-empty name");
+            }
+            if (hasShaderFlag && positional.size() == 2) {
+                return emitCliError(anyJsonFlag, "cannot combine positional shader name with '--shader'");
+            }
+            const std::string sFilter =
+                hasShaderFlag ? shaderFilter : ((positional.size() == 2) ? positional[1] : std::string{});
+            return finishQuery(Stria::queryShader(Stria::ShaderQueryOptions{positional[0], sFilter, moduleFilter}));
         }
         if (sub == "c" || sub == "cpp") {
             if (positional.size() != 1) {

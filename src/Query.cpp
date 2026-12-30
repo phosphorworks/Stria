@@ -3748,6 +3748,606 @@ QueryResult queryIr(const IrQueryOptions& opts)
     return QueryResult{true, std::move(json), human.str()};
 }
 
+namespace {
+
+const char* shaderStageName(ShaderStage stage)
+{
+    switch (stage) {
+    case ShaderStage::Vertex:
+        return "vertex";
+    case ShaderStage::Fragment:
+        return "fragment";
+    case ShaderStage::Compute:
+        return "compute";
+    }
+    return "compute";
+}
+
+const char* shaderBindingKindName(KernelParamBinding::Kind kind)
+{
+    switch (kind) {
+    case KernelParamBinding::Kind::StorageRead:
+    case KernelParamBinding::Kind::StorageReadWrite:
+        return "storage_buffer";
+    case KernelParamBinding::Kind::UniformBuffer:
+        return "uniform_buffer";
+    case KernelParamBinding::Kind::Sampler2D:
+        return "sampler_2d";
+    case KernelParamBinding::Kind::Sampler2DArray:
+        return "sampler_2d_array";
+    case KernelParamBinding::Kind::Sampler3D:
+        return "sampler_3d";
+    case KernelParamBinding::Kind::SamplerCube:
+        return "sampler_cube";
+    case KernelParamBinding::Kind::Sampler2DShadow:
+        return "sampler_2d_shadow";
+    case KernelParamBinding::Kind::Texture2D:
+        return "texture_2d";
+    case KernelParamBinding::Kind::Sampler:
+        return "sampler";
+    case KernelParamBinding::Kind::StorageImage2D:
+        return "storage_image_2d";
+    default:
+        return "";
+    }
+}
+
+bool isResourceBindingKind(KernelParamBinding::Kind kind)
+{
+    return shaderBindingKindName(kind)[0] != '\0';
+}
+
+const char* shaderBindingAccessName(const KernelParamBinding& b)
+{
+    if (b.kind == KernelParamBinding::Kind::StorageReadWrite) {
+        return "read_write";
+    }
+    if (b.kind == KernelParamBinding::Kind::StorageImage2D) {
+        if ((b.imageAccessFlags & kStorageImageReadOnly) != 0U) {
+            return "read_only";
+        }
+        if ((b.imageAccessFlags & kStorageImageWriteOnly) != 0U) {
+            return "write_only";
+        }
+        return "read_write";
+    }
+    return "read_only";
+}
+
+const char* storageImageFormatName(StorageImageFormat fmt)
+{
+    switch (fmt) {
+    case StorageImageFormat::Rgba8:
+        return "rgba8";
+    case StorageImageFormat::Rgba8Snorm:
+        return "rgba8_snorm";
+    case StorageImageFormat::Rgba16f:
+        return "rgba16f";
+    case StorageImageFormat::Rgba32f:
+        return "rgba32f";
+    case StorageImageFormat::R32f:
+        return "r32f";
+    case StorageImageFormat::Rg32f:
+        return "rg32f";
+    case StorageImageFormat::R32u:
+        return "r32u";
+    case StorageImageFormat::Rgba8u:
+        return "rgba8u";
+    case StorageImageFormat::Rgba16u:
+        return "rgba16u";
+    case StorageImageFormat::Rgba32u:
+        return "rgba32u";
+    case StorageImageFormat::R32i:
+        return "r32i";
+    case StorageImageFormat::Rgba8i:
+        return "rgba8i";
+    case StorageImageFormat::Rgba16i:
+        return "rgba16i";
+    case StorageImageFormat::Rgba32i:
+        return "rgba32i";
+    }
+    return "rgba8";
+}
+
+const char* shaderBuiltInName(ShaderBuiltIn bi)
+{
+    switch (bi) {
+    case ShaderBuiltIn::Position:
+        return "position";
+    case ShaderBuiltIn::FragCoord:
+        return "frag_coord";
+    case ShaderBuiltIn::VertexIndex:
+        return "vertex_index";
+    case ShaderBuiltIn::InstanceIndex:
+        return "instance_index";
+    case ShaderBuiltIn::FrontFacing:
+        return "front_facing";
+    case ShaderBuiltIn::FragDepth:
+        return "frag_depth";
+    case ShaderBuiltIn::GlobalInvocationId:
+        return "global_invocation_id";
+    case ShaderBuiltIn::LocalInvocationId:
+        return "local_invocation_id";
+    case ShaderBuiltIn::WorkgroupId:
+        return "workgroup_id";
+    case ShaderBuiltIn::NumWorkgroups:
+        return "num_workgroups";
+    case ShaderBuiltIn::LocalInvocationIndex:
+        return "local_invocation_index";
+    case ShaderBuiltIn::BaseVertex:
+        return "base_vertex";
+    case ShaderBuiltIn::BaseInstance:
+        return "base_instance";
+    case ShaderBuiltIn::DrawIndex:
+        return "draw_index";
+    case ShaderBuiltIn::PointSize:
+        return "point_size";
+    case ShaderBuiltIn::Layer:
+        return "layer";
+    case ShaderBuiltIn::ViewportIndex:
+        return "viewport_index";
+    case ShaderBuiltIn::PointCoord:
+        return "point_coord";
+    case ShaderBuiltIn::SampleId:
+        return "sample_id";
+    case ShaderBuiltIn::SamplePosition:
+        return "sample_position";
+    case ShaderBuiltIn::SampleMask:
+        return "sample_mask";
+    case ShaderBuiltIn::HelperInvocation:
+        return "helper_invocation";
+    case ShaderBuiltIn::None:
+        return "";
+    }
+    return "";
+}
+
+void appendInterpFlagsJson(std::string& out, uint8_t flags)
+{
+    out.push_back('[');
+    bool first = true;
+    auto push = [&](const char* name) {
+        if (!first) {
+            out.push_back(',');
+        }
+        first = false;
+        out.push_back('"');
+        out += name;
+        out.push_back('"');
+    };
+    if ((flags & kShaderInterpFlat) != 0U) {
+        push("flat");
+    }
+    if ((flags & kShaderInterpNoPerspective) != 0U) {
+        push("noperspective");
+    }
+    if ((flags & kShaderInterpCentroid) != 0U) {
+        push("centroid");
+    }
+    if ((flags & kShaderInterpSample) != 0U) {
+        push("sample");
+    }
+    out.push_back(']');
+}
+
+void appendJsonSpecFloat(std::string& out, double v)
+{
+    if (!(v == v) || v > 1e308 || v < -1e308) {
+        out += "null";
+        return;
+    }
+    if (v == 0.0) {
+        out += "0.0";
+        return;
+    }
+    if (v < 0.0) {
+        out.push_back('-');
+        v = -v;
+    }
+    if (v >= 1000000000.0 || v < 0.0001) {
+        int32_t exp10 = 0;
+        while (v >= 10.0) {
+            v *= 0.1;
+            ++exp10;
+        }
+        while (v < 1.0) {
+            v *= 10.0;
+            --exp10;
+        }
+        uint64_t scaled = static_cast<uint64_t>(v * 1000000.0 + 0.5);
+        if (scaled >= 10000000ULL) {
+            scaled /= 10ULL;
+            ++exp10;
+        }
+        const uint64_t whole = scaled / 1000000ULL;
+        const uint64_t frac = scaled % 1000000ULL;
+        out += std::to_string(whole);
+        if (frac > 0ULL) {
+            char digits[6];
+            uint64_t f = frac;
+            for (int i = 5; i >= 0; --i) {
+                digits[i] = static_cast<char>('0' + (f % 10ULL));
+                f /= 10ULL;
+            }
+            int len = 6;
+            while (len > 0 && digits[len - 1] == '0') {
+                --len;
+            }
+            out.push_back('.');
+            out.append(digits, static_cast<size_t>(len));
+        }
+        out.push_back('e');
+        out += std::to_string(exp10);
+        return;
+    }
+    uint64_t whole = static_cast<uint64_t>(v);
+    const double rem = v - static_cast<double>(whole);
+    uint64_t frac = static_cast<uint64_t>(rem * 1000000.0 + 0.5);
+    if (frac >= 1000000ULL) {
+        ++whole;
+        frac = 0ULL;
+    }
+    out += std::to_string(whole);
+    if (frac == 0ULL) {
+        out += ".0";
+    } else {
+        char digits[6];
+        uint64_t f = frac;
+        for (int i = 5; i >= 0; --i) {
+            digits[i] = static_cast<char>('0' + (f % 10ULL));
+            f /= 10ULL;
+        }
+        int len = 6;
+        while (len > 0 && digits[len - 1] == '0') {
+            --len;
+        }
+        out.push_back('.');
+        out.append(digits, static_cast<size_t>(len));
+    }
+}
+
+void appendSpecConstDefaultJson(std::string& out, const ConstValue& cv)
+{
+    switch (cv.kind) {
+    case ConstValue::Kind::Bool:
+        out += cv.boolVal ? "true" : "false";
+        break;
+    case ConstValue::Kind::Signed:
+        out += std::to_string(cv.signedVal);
+        break;
+    case ConstValue::Kind::Unsigned:
+        out += std::to_string(cv.unsignedVal);
+        break;
+    case ConstValue::Kind::Float:
+        appendJsonSpecFloat(out, cv.floatVal);
+        break;
+    default:
+        out += "null";
+        break;
+    }
+}
+
+} // namespace
+
+QueryResult queryShader(const ShaderQueryOptions& opts)
+{
+    LoadedCheckedProgram lcp;
+    std::string err;
+    if (!loadAndCheckForQuery(opts.path, lcp, err)) {
+        return makeQueryError(err);
+    }
+
+    std::vector<uint32_t> selected;
+    if (!opts.shaderFilter.empty()) {
+        const QualifiedQuery q = splitQualifiedName(opts.shaderFilter);
+        const std::vector<uint32_t> mods =
+            resolveCandidateModules(lcp.program, lcp.strings, q.modQualifier, opts.moduleFilter);
+        for (uint32_t ki = 0; ki < static_cast<uint32_t>(lcp.sema.kernels.size()); ++ki) {
+            const auto& fn = lcp.sema.fns[lcp.sema.kernels[ki].fnIdx];
+            if (std::find(mods.begin(), mods.end(), fn.moduleId) == mods.end()) {
+                continue;
+            }
+            if (lcp.strings.view(fn.name) == q.itemName) {
+                selected.push_back(ki);
+            }
+        }
+        if (selected.empty()) {
+            return makeQueryError("shader '" + opts.shaderFilter + "' not found");
+        }
+    } else {
+        const std::vector<uint32_t> mods = resolveCandidateModules(lcp.program, lcp.strings, {}, opts.moduleFilter);
+        for (uint32_t ki = 0; ki < static_cast<uint32_t>(lcp.sema.kernels.size()); ++ki) {
+            const auto& fn = lcp.sema.fns[lcp.sema.kernels[ki].fnIdx];
+            if (fn.moduleId < lcp.program.modules.size() && lcp.program.modules[fn.moduleId].isStd
+                && opts.moduleFilter.empty()) {
+                continue;
+            }
+            if (std::find(mods.begin(), mods.end(), fn.moduleId) == mods.end()) {
+                continue;
+            }
+            selected.push_back(ki);
+        }
+    }
+
+    std::string json = "{\"ok\":true,\"query\":\"shader\",\"shaders\":[";
+    std::ostringstream human;
+
+    for (size_t si = 0; si < selected.size(); ++si) {
+        const auto& kinfo = lcp.sema.kernels[selected[si]];
+        const auto& fn = lcp.sema.fns[kinfo.fnIdx];
+        const std::string fnName(lcp.strings.view(fn.name));
+        const std::string modPath =
+            (fn.moduleId < lcp.program.modules.size()) ? lcp.program.modules[fn.moduleId].pathStr : "";
+        const char* stageStr = shaderStageName(kinfo.stage);
+        const char* fpStr = (kinfo.fpMode == KernelFpMode::Exact) ? "exact" : "fast_gpu";
+
+        if (si > 0U) {
+            json.push_back(',');
+        }
+        json += "{\"name\":";
+        appendJsonString(json, fnName);
+        json += ",\"module\":";
+        appendJsonString(json, modPath);
+        json += ",\"stage\":";
+        appendJsonString(json, stageStr);
+        json += ",\"fp_mode\":";
+        appendJsonString(json, fpStr);
+
+        human << "@" << stageStr << " " << (modPath.empty() ? fnName : (modPath + "." + fnName)) << " (fp=" << fpStr
+              << ")\n";
+
+        // Resource bindings.
+        json += ",\"bindings\":[";
+        bool firstBind = true;
+        for (const auto& b : kinfo.bindings) {
+            if (!isResourceBindingKind(b.kind)) {
+                continue;
+            }
+            const auto& param = fn.params[b.paramIdx];
+            const std::string pName(lcp.strings.view(param.name));
+            const std::string pTy = lcp.sema.types.format(param.type, lcp.strings);
+            const char* kindStr = shaderBindingKindName(b.kind);
+            const char* accessStr = shaderBindingAccessName(b);
+            if (!firstBind) {
+                json.push_back(',');
+            }
+            firstBind = false;
+            json += "{\"name\":";
+            appendJsonString(json, pName);
+            json +=
+                ",\"set\":" + std::to_string(b.setIdx) + ",\"binding\":" + std::to_string(b.bindingIdx) + ",\"kind\":";
+            appendJsonString(json, kindStr);
+            json += ",\"type\":";
+            appendJsonString(json, pTy);
+            json += ",\"access\":";
+            appendJsonString(json, accessStr);
+            json += ",\"format\":";
+            if (b.kind == KernelParamBinding::Kind::StorageImage2D) {
+                appendJsonString(json, storageImageFormatName(b.imageFormat));
+            } else {
+                json += "null";
+            }
+            json += ",\"array_len\":";
+            if (b.descriptorArrayKind == kDescArrayFixed) {
+                json += std::to_string(b.descriptorArrayLen);
+            } else {
+                json += "null";
+            }
+            json += ",\"runtime_array\":";
+            json += (b.descriptorArrayKind == kDescArrayRuntime) ? "true" : "false";
+            json.push_back('}');
+
+            human << "  binding (set=" << b.setIdx << ", binding=" << b.bindingIdx << ") " << pName << ": " << pTy
+                  << " [" << kindStr << ", " << accessStr << "]\n";
+        }
+        json += "]";
+
+        // Stage inputs.
+        json += ",\"inputs\":[";
+        bool firstIn = true;
+        for (const auto& b : kinfo.bindings) {
+            if (b.kind != KernelParamBinding::Kind::StageInput) {
+                continue;
+            }
+            const auto& param = fn.params[b.paramIdx];
+            const std::string pName(lcp.strings.view(param.name));
+            const std::string pTy = lcp.sema.types.format(param.type, lcp.strings);
+            const bool isFlat = (b.interpFlags & kShaderInterpFlat) != 0U;
+            if (!firstIn) {
+                json.push_back(',');
+            }
+            firstIn = false;
+            json += "{\"name\":";
+            appendJsonString(json, pName);
+            json += ",\"location\":" + std::to_string(b.location) + ",\"type\":";
+            appendJsonString(json, pTy);
+            json += ",\"flat\":";
+            json += isFlat ? "true" : "false";
+            json += ",\"interp\":";
+            appendInterpFlagsJson(json, b.interpFlags);
+            json.push_back('}');
+
+            human << "  input @location(" << b.location << ") " << pName << ": " << pTy << "\n";
+        }
+        json += "]";
+
+        // Stage outputs.
+        json += ",\"outputs\":[";
+        bool firstOut = true;
+        for (const auto& o : kinfo.outputs) {
+            if (o.isBuiltIn) {
+                continue;
+            }
+            std::string oName = "return";
+            if (kinfo.returnIsStruct && lcp.sema.types.kindOf(kinfo.returnType) == TypeKind::Struct) {
+                const auto& st = lcp.sema.types.structInfo(kinfo.returnType);
+                if (o.fieldIdx < st.fields.size()) {
+                    oName = std::string(lcp.strings.view(st.fields[o.fieldIdx].name));
+                }
+            }
+            const std::string oTy = lcp.sema.types.format(o.type, lcp.strings);
+            const bool isFlat = (o.interpFlags & kShaderInterpFlat) != 0U;
+            if (!firstOut) {
+                json.push_back(',');
+            }
+            firstOut = false;
+            json += "{\"name\":";
+            appendJsonString(json, oName);
+            json += ",\"location\":" + std::to_string(o.location) + ",\"index\":";
+            if (o.hasIndex) {
+                json += std::to_string(o.blendIndex);
+            } else {
+                json += "null";
+            }
+            json += ",\"type\":";
+            appendJsonString(json, oTy);
+            json += ",\"flat\":";
+            json += isFlat ? "true" : "false";
+            json += ",\"interp\":";
+            appendInterpFlagsJson(json, o.interpFlags);
+            json.push_back('}');
+
+            human << "  output @location(" << o.location << ")";
+            if (o.hasIndex) {
+                human << " @index(" << o.blendIndex << ")";
+            }
+            human << " " << oName << ": " << oTy << "\n";
+        }
+        json += "]";
+
+        // Builtins (inputs then outputs).
+        json += ",\"builtins\":[";
+        bool firstBi = true;
+        for (const auto& b : kinfo.bindings) {
+            const char* biName = nullptr;
+            if (b.kind == KernelParamBinding::Kind::GlobalIdU32 || b.kind == KernelParamBinding::Kind::GlobalIdVec3) {
+                biName = "global_invocation_id";
+            } else if (b.kind == KernelParamBinding::Kind::BuiltInInput) {
+                biName = shaderBuiltInName(b.builtIn);
+            } else {
+                continue;
+            }
+            const std::string pTy = lcp.sema.types.format(fn.params[b.paramIdx].type, lcp.strings);
+            if (!firstBi) {
+                json.push_back(',');
+            }
+            firstBi = false;
+            json += "{\"name\":";
+            appendJsonString(json, biName);
+            json += ",\"direction\":\"input\",\"type\":";
+            appendJsonString(json, pTy);
+            json.push_back('}');
+            human << "  builtin input " << biName << ": " << pTy << "\n";
+        }
+        for (const auto& o : kinfo.outputs) {
+            if (!o.isBuiltIn) {
+                continue;
+            }
+            const char* biName = shaderBuiltInName(o.builtIn);
+            const std::string oTy = lcp.sema.types.format(o.type, lcp.strings);
+            if (!firstBi) {
+                json.push_back(',');
+            }
+            firstBi = false;
+            json += "{\"name\":";
+            appendJsonString(json, biName);
+            json += ",\"direction\":\"output\",\"type\":";
+            appendJsonString(json, oTy);
+            json.push_back('}');
+            human << "  builtin output " << biName << ": " << oTy << "\n";
+        }
+        json += "]";
+
+        // Push constants.
+        const uint64_t pushSz = kinfo.hasPushConstant ? kinfo.pushSizeBytes : 0ULL;
+        json += ",\"push_size\":" + std::to_string(pushSz) + ",\"push_type\":";
+        if (kinfo.hasPushConstant && kinfo.pushType != kErrorType) {
+            const std::string ptStr = lcp.sema.types.format(kinfo.pushType, lcp.strings);
+            appendJsonString(json, ptStr);
+            human << "  push " << ptStr << " (" << pushSz << " bytes)\n";
+        } else {
+            json += "null";
+        }
+
+        // Workgroup size and spec-const IDs.
+        if (kinfo.stage == ShaderStage::Compute) {
+            json += ",\"workgroup_size\":[" + std::to_string(kinfo.wgX) + "," + std::to_string(kinfo.wgY) + ","
+                + std::to_string(kinfo.wgZ) + "],\"workgroup_spec_const_ids\":[";
+            const uint32_t wgCids[3] = {kinfo.wgSpecConstX, kinfo.wgSpecConstY, kinfo.wgSpecConstZ};
+            for (int axis = 0; axis < 3; ++axis) {
+                if (axis > 0) {
+                    json.push_back(',');
+                }
+                if (wgCids[axis] < lcp.sema.consts.size() && lcp.sema.consts[wgCids[axis]].isSpecConst) {
+                    json += std::to_string(lcp.sema.consts[wgCids[axis]].specConstId);
+                } else {
+                    json += "null";
+                }
+            }
+            json.push_back(']');
+            human << "  workgroup (" << kinfo.wgX << ", " << kinfo.wgY << ", " << kinfo.wgZ << ")\n";
+        } else {
+            json += ",\"workgroup_size\":null,\"workgroup_spec_const_ids\":null";
+        }
+
+        // Execution modes.
+        json += ",\"execution_modes\":[";
+        bool firstMode = true;
+        auto pushMode = [&](const char* modeName) {
+            if (!firstMode) {
+                json.push_back(',');
+            }
+            firstMode = false;
+            appendJsonString(json, modeName);
+            human << "  execution_mode " << modeName << "\n";
+        };
+        if (kinfo.earlyFragmentTests) {
+            pushMode("early_fragment_tests");
+        }
+        if (kinfo.depthMode == FragmentDepthMode::Greater) {
+            pushMode("depth_greater");
+        } else if (kinfo.depthMode == FragmentDepthMode::Less) {
+            pushMode("depth_less");
+        } else if (kinfo.depthMode == FragmentDepthMode::Unchanged) {
+            pushMode("depth_unchanged");
+        }
+        json.push_back(']');
+
+        // Specialization constants (sorted deterministically by specialization ID).
+        json += ",\"spec_consts\":[";
+        std::vector<size_t> scOrder(kinfo.specConsts.size());
+        for (size_t sci = 0; sci < scOrder.size(); ++sci) {
+            scOrder[sci] = sci;
+        }
+        std::sort(scOrder.begin(), scOrder.end(), [&](size_t a, size_t b) {
+            if (kinfo.specConsts[a].specId != kinfo.specConsts[b].specId) {
+                return kinfo.specConsts[a].specId < kinfo.specConsts[b].specId;
+            }
+            return a < b;
+        });
+        for (size_t oi = 0; oi < scOrder.size(); ++oi) {
+            const auto& sc = kinfo.specConsts[scOrder[oi]];
+            const std::string scName(lcp.strings.view(sc.name));
+            const std::string scTy = lcp.sema.types.format(sc.type, lcp.strings);
+            if (oi > 0U) {
+                json.push_back(',');
+            }
+            json += "{\"id\":" + std::to_string(sc.specId) + ",\"name\":";
+            appendJsonString(json, scName);
+            json += ",\"type\":";
+            appendJsonString(json, scTy);
+            json += ",\"default\":";
+            appendSpecConstDefaultJson(json, sc.defaultValue);
+            json.push_back('}');
+            human << "  spec_const @" << sc.specId << " " << scName << ": " << scTy << "\n";
+        }
+        json += "]}";
+    }
+
+    json += "]}\n";
+    return QueryResult{true, std::move(json), human.str()};
+}
+
 QueryResult queryCheck(const std::string& path)
 {
     SourceManager sources;
