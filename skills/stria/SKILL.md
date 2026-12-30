@@ -71,6 +71,8 @@ Mark data-parallel GPU and CPU compute functions with `@compute`, and graphics s
 - Use wrapping or saturating integer operators (`+%`, `-%`, `*%`, `+|`, `-|`) inside shader bodies.
 - Declare compute `@builtin(...)` parameters and `@workgroup var` shared memory inside `@compute` shaders.
 - Bind `StorageImage2D` with `@format(...)`, `@readonly`, or `@writeonly`, and call `StorageImage2D.image_load`, `StorageImage2D.image_store`, or `StorageImage2D.image_size`.
+- Bind `Texture2D`, `Sampler`, `Sampler3D`, `SamplerCube`, or `Sampler2DShadow`, and call `sample_grad`, `sample_bias`, `gather`, `query_levels`, or shadow compare methods.
+- Declare descriptor arrays with `[T; N]` or read-only `view [T]`, and wrap divergent indices in `gpu.non_uniform(idx)`.
 - Annotate `@fragment` functions with `@early_fragment_tests` or `@depth(greater | less | unchanged)`, and dual-source outputs with `@location(0) @index(0 | 1)`.
 - Call `gpu.barrier()`, `gpu.memory_barrier()`, and `gpu.atomic_*` ops on `i32` or `u32` storage or workgroup targets.
 - Run storage-and-push compute shaders deterministically on the CPU with `Shader.dispatch_cpu` for tests.

@@ -203,6 +203,24 @@ pub fn eval_const_u64(
     Option.[u64].None
 }
 
+pub fn eval_const_i64(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    expr: u32,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> Option[i64] needs Alloc {
+    let cv = eval_const_expr(inout ck, pool, prog, expr, types.TY_I32, inout strings, inout diags)
+    if cv.kind == sema_model.CV_SIGNED {
+        return Option.[i64].Some(cv.signed_val)
+    }
+    if (cv.kind == sema_model.CV_UNSIGNED) and (cv.unsigned_val <= 9223372036854775807u64) {
+        return Option.[i64].Some(i64.trunc(cv.unsigned_val))
+    }
+    Option.[i64].None
+}
+
 pub fn instantiate_generic_type(
     inout ck: sema_model.Checker,
     in pool: ast.AstPool,
@@ -1623,6 +1641,11 @@ fn eval_const_expr(
     }
 
     if (nk == ast.NODE_IDENT_EXPR) or ((nk == ast.NODE_TYPE_PATH) and (pool.b[usize.from(expr)] == 0u32)) {
+        if (nk == ast.NODE_IDENT_EXPR) and (usize.from(expr) < Vec.len(ck.out[0usize].node_target_kinds)) {
+            if ck.out[0usize].node_target_kinds[usize.from(expr)] == sema_model.TGT_LOCAL {
+                return sema_model.empty_const_val()
+            }
+        }
         let sym = pool.names[usize.from(expr)]
         match sema_model.lookup_active_gen_const(ck, sym) {
             .Some(v) => {
@@ -3410,10 +3433,10 @@ pub fn resolve_all_decls(
                 }
                 if pt == types.TY_ERROR { continue }
                 let pk = types.kind_of(ck.out[0usize].types, pt)
-                let is_desc_ty = (pk == types.TK_VIEW_SLICE) or (pk == types.TK_UNIFORM) or
-                    (pk == types.TK_SAMPLER2D) or (pk == types.TK_SAMPLER2D_ARRAY) or
-                    (pk == types.TK_STORAGE_IMAGE2D)
-                if (pk != types.TK_STORAGE_IMAGE2D) and (attrs.has_format or (attrs.image_access_flags != 0u8)) {
+                let dshape = classify_descriptor_param(ck.out[0usize].types, pt)
+                let is_desc_ty = (pk == types.TK_VIEW_SLICE) or (pk == types.TK_UNIFORM) or dshape.is_descriptor
+                let is_storage_img_desc = dshape.is_descriptor and (dshape.kind == sema_model.KPARAM_STORAGE_IMAGE2D)
+                if (!is_storage_img_desc) and (attrs.has_format or (attrs.image_access_flags != 0u8)) {
                     diag.error(inout diags, "E_SEMA_SHADER_ATTR", p_span, "'@format', '@readonly' and '@writeonly' are only valid on 'StorageImage2D' parameters")
                 }
                 var is_gid_vec3 = false
@@ -3432,7 +3455,7 @@ pub fn resolve_all_decls(
                             Vec.push(inout seen_builtins, bi_key)
                         }
                         validate_shader_builtin_type(ck.out[0usize].types, attrs.builtin_kind, pt, p_span, inout diags)
-                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_BUILTIN_INPUT, param_idx: p_idx_u32, binding_idx: 0u32, elem_type: pt, set_idx: 0u32, location: 0u32, builtin_kind: attrs.builtin_kind, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8 })
+                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_BUILTIN_INPUT, param_idx: p_idx_u32, binding_idx: 0u32, elem_type: pt, set_idx: 0u32, location: 0u32, builtin_kind: attrs.builtin_kind, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8, descriptor_array_kind: sema_model.DESC_ARRAY_NONE, descriptor_array_len: 0u32 })
                     }
                 } else if attrs.has_binding or is_desc_ty {
                     var set_i: u32 = 0u32
@@ -3453,27 +3476,30 @@ pub fn resolve_all_decls(
                     } else {
                         Vec.push(inout seen_binds, bkey)
                     }
-                    if pk == types.TK_VIEW_SLICE {
+                    if dshape.is_descriptor {
+                        if (dshape.array_kind == sema_model.DESC_ARRAY_RUNTIME) and dshape.is_mut_runtime {
+                            diag.error(inout diags, "E_SEMA_SHADER_TYPE", p_span, "runtime descriptor array requires read-only 'view [T]', not 'view mut [T]'")
+                        } else if (dshape.array_kind == sema_model.DESC_ARRAY_FIXED) and ((dshape.array_len == 0u64) or (dshape.array_len > 4294967295u64)) {
+                            diag.error(inout diags, "E_SEMA_SHADER_TYPE", p_span, "fixed-size descriptor array requires length >= 1")
+                        }
+                        let img_fmt = if dshape.kind == sema_model.KPARAM_STORAGE_IMAGE2D { attrs.image_format } else { sema_model.IMG_FMT_RGBA8 }
+                        let img_acc = if dshape.kind == sema_model.KPARAM_STORAGE_IMAGE2D { attrs.image_access_flags } else { 0u8 }
+                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: dshape.kind, param_idx: p_idx_u32, binding_idx: bind_i, elem_type: dshape.handle_type, set_idx: set_i, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: img_fmt, image_access_flags: img_acc, descriptor_array_kind: dshape.array_kind, descriptor_array_len: u32.trunc(dshape.array_len) })
+                    } else if pk == types.TK_VIEW_SLICE {
                         let vs = ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, pt))]
                         if (!types.is_zero_valid(ck.out[0usize].types, vs.elem)) or (!types.is_kernel_gpu_legal_ex(ck.out[0usize].types, vs.elem, true)) {
                             diag.error(inout diags, "E_SEMA_KERNEL_BUFFER_TYPE", p_span, "storage buffer element type must satisfy ZeroValid and std430 GPU layout")
                         }
                         let bk = if vs.is_mut { sema_model.KPARAM_STORAGE_READ_WRITE } else { sema_model.KPARAM_STORAGE_READ }
-                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: bk, param_idx: p_idx_u32, binding_idx: bind_i, elem_type: vs.elem, set_idx: set_i, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8 })
+                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: bk, param_idx: p_idx_u32, binding_idx: bind_i, elem_type: vs.elem, set_idx: set_i, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8, descriptor_array_kind: sema_model.DESC_ARRAY_NONE, descriptor_array_len: 0u32 })
                     } else if pk == types.TK_UNIFORM {
                         let inner = ck.out[0usize].types.uniforms[usize.from(types.payload_of(ck.out[0usize].types, pt))]
                         if (types.kind_of(ck.out[0usize].types, inner) != types.TK_STRUCT) or (!types.is_shader_ubo_legal(ck.out[0usize].types, inner)) {
                             diag.error(inout diags, "E_SEMA_SHADER_TYPE", p_span, "Uniform[T] requires a ZeroValid @flat @layout(std140) struct")
                         }
-                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_UNIFORM_BUFFER, param_idx: p_idx_u32, binding_idx: bind_i, elem_type: inner, set_idx: set_i, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8 })
-                    } else if pk == types.TK_SAMPLER2D {
-                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_SAMPLER2D, param_idx: p_idx_u32, binding_idx: bind_i, elem_type: pt, set_idx: set_i, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8 })
-                    } else if pk == types.TK_SAMPLER2D_ARRAY {
-                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_SAMPLER2D_ARRAY, param_idx: p_idx_u32, binding_idx: bind_i, elem_type: pt, set_idx: set_i, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8 })
-                    } else if pk == types.TK_STORAGE_IMAGE2D {
-                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_STORAGE_IMAGE2D, param_idx: p_idx_u32, binding_idx: bind_i, elem_type: pt, set_idx: set_i, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: attrs.image_format, image_access_flags: attrs.image_access_flags })
+                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_UNIFORM_BUFFER, param_idx: p_idx_u32, binding_idx: bind_i, elem_type: inner, set_idx: set_i, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8, descriptor_array_kind: sema_model.DESC_ARRAY_NONE, descriptor_array_len: 0u32 })
                     } else {
-                        diag.error(inout diags, "E_SEMA_SHADER_TYPE", p_span, "'@binding' requires 'Uniform[T]', 'Sampler2D', 'Sampler2DArray', 'StorageImage2D' or 'view [T]'")
+                        diag.error(inout diags, "E_SEMA_SHADER_TYPE", p_span, "'@binding' requires 'Uniform[T]', a descriptor handle or descriptor array, or 'view [T]'")
                     }
                 } else if is_gid_vec3 or (pt == types.TY_U32) {
                     if (!has_gid) and (!vec_contains_u32(seen_builtins, u32.from(sema_model.SHADER_BUILTIN_GLOBAL_INVOCATION_ID))) {
@@ -3482,7 +3508,7 @@ pub fn resolve_all_decls(
                         gid_vec3 = is_gid_vec3
                         gid_pidx = p_idx_u32
                         let bk = if is_gid_vec3 { sema_model.KPARAM_GLOBAL_ID_VEC3 } else { sema_model.KPARAM_GLOBAL_ID_U32 }
-                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: bk, param_idx: p_idx_u32, binding_idx: 0u32, elem_type: pt, set_idx: 0u32, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8 })
+                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: bk, param_idx: p_idx_u32, binding_idx: 0u32, elem_type: pt, set_idx: 0u32, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8, descriptor_array_kind: sema_model.DESC_ARRAY_NONE, descriptor_array_len: 0u32 })
                     } else {
                         diag.error(inout diags, "E_SEMA_KERNEL_PARAM", p_span, "'@compute' function accepts at most one invocation ID parameter")
                     }
@@ -3500,7 +3526,7 @@ pub fn resolve_all_decls(
                         has_push = true
                         push_pidx = p_idx_u32
                         push_ty = pt
-                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_PUSH_CONSTANT, param_idx: p_idx_u32, binding_idx: 0u32, elem_type: pt, set_idx: 0u32, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8 })
+                        Vec.push(inout binds, sema_model.KernelParamBinding.{ kind: sema_model.KPARAM_PUSH_CONSTANT, param_idx: p_idx_u32, binding_idx: 0u32, elem_type: pt, set_idx: 0u32, location: 0u32, builtin_kind: sema_model.SHADER_BUILTIN_NONE, interp_flags: 0u8, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8, descriptor_array_kind: sema_model.DESC_ARRAY_NONE, descriptor_array_len: 0u32 })
                     } else {
                         diag.error(inout diags, "E_SEMA_KERNEL_SIGNATURE", p_span, "'@compute' function accepts at most one push constant struct parameter")
                     }
@@ -3532,7 +3558,9 @@ fn contains_shader_only_handle_rec(in tpool: types.TypePool, ty: u32, inout visi
     if vec_contains_u32(visited, ty) { return false }
     Vec.push(inout visited, ty)
     let k = types.kind_of(tpool, ty)
-    if (k == types.TK_SAMPLER2D) or (k == types.TK_SAMPLER2D_ARRAY) or (k == types.TK_STORAGE_IMAGE2D) or (k == types.TK_UNIFORM) {
+    if (k == types.TK_SAMPLER2D) or (k == types.TK_SAMPLER2D_ARRAY) or (k == types.TK_STORAGE_IMAGE2D) or
+        (k == types.TK_TEXTURE2D) or (k == types.TK_SAMPLER) or (k == types.TK_SAMPLER3D) or
+        (k == types.TK_SAMPLER_CUBE) or (k == types.TK_SAMPLER2D_SHADOW) or (k == types.TK_UNIFORM) {
         return true
     }
     let p = usize.from(types.payload_of(tpool, ty))
@@ -3625,6 +3653,79 @@ pub fn contains_shader_only_handle(in tpool: types.TypePool, ty: u32) -> bool ne
     if ty == types.TY_ERROR { return false }
     var visited = Vec.[u32].new()
     contains_shader_only_handle_rec(tpool, ty, inout visited)
+}
+
+@flat
+pub struct DescriptorParamShape {
+    is_descriptor: bool,
+    kind: u8,
+    handle_type: u32,
+    array_kind: u8,
+    array_len: u64,
+    is_mut_runtime: bool,
+}
+
+pub fn descriptor_handle_kind_for_tk(k: u8) -> u8 {
+    if k == types.TK_SAMPLER2D { return sema_model.KPARAM_SAMPLER2D }
+    if k == types.TK_SAMPLER2D_ARRAY { return sema_model.KPARAM_SAMPLER2D_ARRAY }
+    if k == types.TK_STORAGE_IMAGE2D { return sema_model.KPARAM_STORAGE_IMAGE2D }
+    if k == types.TK_TEXTURE2D { return sema_model.KPARAM_TEXTURE2D }
+    if k == types.TK_SAMPLER { return sema_model.KPARAM_SAMPLER }
+    if k == types.TK_SAMPLER3D { return sema_model.KPARAM_SAMPLER3D }
+    if k == types.TK_SAMPLER_CUBE { return sema_model.KPARAM_SAMPLER_CUBE }
+    if k == types.TK_SAMPLER2D_SHADOW { return sema_model.KPARAM_SAMPLER2D_SHADOW }
+    255u8
+}
+
+pub fn classify_descriptor_param(in tpool: types.TypePool, ty: u32) -> DescriptorParamShape {
+    let k = types.kind_of(tpool, ty)
+    let dk = descriptor_handle_kind_for_tk(k)
+    if dk != 255u8 {
+        return DescriptorParamShape.{
+            is_descriptor: true,
+            kind: dk,
+            handle_type: ty,
+            array_kind: sema_model.DESC_ARRAY_NONE,
+            array_len: 0u64,
+            is_mut_runtime: false,
+        }
+    }
+    if k == types.TK_ARRAY {
+        let ai = tpool.arrays[usize.from(types.payload_of(tpool, ty))]
+        let edk = descriptor_handle_kind_for_tk(types.kind_of(tpool, ai.elem))
+        if edk != 255u8 {
+            return DescriptorParamShape.{
+                is_descriptor: true,
+                kind: edk,
+                handle_type: ai.elem,
+                array_kind: sema_model.DESC_ARRAY_FIXED,
+                array_len: ai.length,
+                is_mut_runtime: false,
+            }
+        }
+    }
+    if k == types.TK_VIEW_SLICE {
+        let vs = tpool.view_slices[usize.from(types.payload_of(tpool, ty))]
+        let edk = descriptor_handle_kind_for_tk(types.kind_of(tpool, vs.elem))
+        if edk != 255u8 {
+            return DescriptorParamShape.{
+                is_descriptor: true,
+                kind: edk,
+                handle_type: vs.elem,
+                array_kind: sema_model.DESC_ARRAY_RUNTIME,
+                array_len: 0u64,
+                is_mut_runtime: vs.is_mut,
+            }
+        }
+    }
+    DescriptorParamShape.{
+        is_descriptor: false,
+        kind: 0u8,
+        handle_type: types.TY_ERROR,
+        array_kind: sema_model.DESC_ARRAY_NONE,
+        array_len: 0u64,
+        is_mut_runtime: false,
+    }
 }
 
 @flat
@@ -4314,7 +4415,9 @@ fn validate_graphics_shader_fn(
         }
         if pt == types.TY_ERROR { continue }
         let pk = types.kind_of(ck.out[0usize].types, pt)
-        if (pk != types.TK_STORAGE_IMAGE2D) and (attrs.has_format or (attrs.image_access_flags != 0u8)) {
+        let dshape = classify_descriptor_param(ck.out[0usize].types, pt)
+        let is_storage_img_desc = dshape.is_descriptor and (dshape.kind == sema_model.KPARAM_STORAGE_IMAGE2D)
+        if (!is_storage_img_desc) and (attrs.has_format or (attrs.image_access_flags != 0u8)) {
             diag.error(inout diags, "E_SEMA_SHADER_ATTR", p_span, "'@format', '@readonly' and '@writeonly' are only valid on 'StorageImage2D' parameters")
         }
         if attrs.has_location {
@@ -4340,6 +4443,8 @@ fn validate_graphics_shader_fn(
                 interp_flags: attrs.interp_flags,
                 image_format: sema_model.IMG_FMT_RGBA8,
                 image_access_flags: 0u8,
+                descriptor_array_kind: sema_model.DESC_ARRAY_NONE,
+                descriptor_array_len: 0u32,
             })
         } else if attrs.has_builtin {
             if attrs.builtin_kind != sema_model.SHADER_BUILTIN_NONE {
@@ -4361,6 +4466,8 @@ fn validate_graphics_shader_fn(
                     interp_flags: 0u8,
                     image_format: sema_model.IMG_FMT_RGBA8,
                     image_access_flags: 0u8,
+                    descriptor_array_kind: sema_model.DESC_ARRAY_NONE,
+                    descriptor_array_len: 0u32,
                 })
             }
         } else if attrs.has_binding {
@@ -4386,45 +4493,30 @@ fn validate_graphics_shader_fn(
                     interp_flags: 0u8,
                     image_format: sema_model.IMG_FMT_RGBA8,
                     image_access_flags: 0u8,
+                    descriptor_array_kind: sema_model.DESC_ARRAY_NONE,
+                    descriptor_array_len: 0u32,
                 })
-            } else if pk == types.TK_SAMPLER2D {
+            } else if dshape.is_descriptor {
+                if (dshape.array_kind == sema_model.DESC_ARRAY_RUNTIME) and dshape.is_mut_runtime {
+                    diag.error(inout diags, "E_SEMA_SHADER_TYPE", p_span, "runtime descriptor array requires read-only 'view [T]', not 'view mut [T]'")
+                } else if (dshape.array_kind == sema_model.DESC_ARRAY_FIXED) and ((dshape.array_len == 0u64) or (dshape.array_len > 4294967295u64)) {
+                    diag.error(inout diags, "E_SEMA_SHADER_TYPE", p_span, "fixed-size descriptor array requires length >= 1")
+                }
+                let img_fmt = if dshape.kind == sema_model.KPARAM_STORAGE_IMAGE2D { attrs.image_format } else { sema_model.IMG_FMT_RGBA8 }
+                let img_acc = if dshape.kind == sema_model.KPARAM_STORAGE_IMAGE2D { attrs.image_access_flags } else { 0u8 }
                 Vec.push(inout binds, sema_model.KernelParamBinding.{
-                    kind: sema_model.KPARAM_SAMPLER2D,
+                    kind: dshape.kind,
                     param_idx: p_idx_u32,
                     binding_idx: attrs.binding_idx,
-                    elem_type: pt,
+                    elem_type: dshape.handle_type,
                     set_idx: attrs.set_idx,
                     location: 0u32,
                     builtin_kind: sema_model.SHADER_BUILTIN_NONE,
                     interp_flags: 0u8,
-                    image_format: sema_model.IMG_FMT_RGBA8,
-                    image_access_flags: 0u8,
-                })
-            } else if pk == types.TK_SAMPLER2D_ARRAY {
-                Vec.push(inout binds, sema_model.KernelParamBinding.{
-                    kind: sema_model.KPARAM_SAMPLER2D_ARRAY,
-                    param_idx: p_idx_u32,
-                    binding_idx: attrs.binding_idx,
-                    elem_type: pt,
-                    set_idx: attrs.set_idx,
-                    location: 0u32,
-                    builtin_kind: sema_model.SHADER_BUILTIN_NONE,
-                    interp_flags: 0u8,
-                    image_format: sema_model.IMG_FMT_RGBA8,
-                    image_access_flags: 0u8,
-                })
-            } else if pk == types.TK_STORAGE_IMAGE2D {
-                Vec.push(inout binds, sema_model.KernelParamBinding.{
-                    kind: sema_model.KPARAM_STORAGE_IMAGE2D,
-                    param_idx: p_idx_u32,
-                    binding_idx: attrs.binding_idx,
-                    elem_type: pt,
-                    set_idx: attrs.set_idx,
-                    location: 0u32,
-                    builtin_kind: sema_model.SHADER_BUILTIN_NONE,
-                    interp_flags: 0u8,
-                    image_format: attrs.image_format,
-                    image_access_flags: attrs.image_access_flags,
+                    image_format: img_fmt,
+                    image_access_flags: img_acc,
+                    descriptor_array_kind: dshape.array_kind,
+                    descriptor_array_len: u32.trunc(dshape.array_len),
                 })
             } else if pk == types.TK_VIEW_SLICE {
                 let vs = ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, pt))]
@@ -4443,9 +4535,11 @@ fn validate_graphics_shader_fn(
                     interp_flags: 0u8,
                     image_format: sema_model.IMG_FMT_RGBA8,
                     image_access_flags: 0u8,
+                    descriptor_array_kind: sema_model.DESC_ARRAY_NONE,
+                    descriptor_array_len: 0u32,
                 })
             } else {
-                diag.error(inout diags, "E_SEMA_SHADER_TYPE", p_span, "'@binding' requires 'Uniform[T]', 'Sampler2D', 'Sampler2DArray', 'StorageImage2D' or 'view [T]'")
+                diag.error(inout diags, "E_SEMA_SHADER_TYPE", p_span, "'@binding' requires 'Uniform[T]', a descriptor handle or descriptor array, or 'view [T]'")
             }
         } else if pk == types.TK_STRUCT {
             if has_push {
@@ -4474,6 +4568,8 @@ fn validate_graphics_shader_fn(
                     interp_flags: 0u8,
                     image_format: sema_model.IMG_FMT_RGBA8,
                     image_access_flags: 0u8,
+                    descriptor_array_kind: sema_model.DESC_ARRAY_NONE,
+                    descriptor_array_len: 0u32,
                 })
             }
         } else {

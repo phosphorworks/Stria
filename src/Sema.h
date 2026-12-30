@@ -293,10 +293,18 @@ enum class TargetKind : uint16_t {
     GpuBarrier,
     GpuMemoryBarrier,
     GpuAtomic,
+    GpuNonUniform,
     SamplerSample,
     SamplerSampleLod,
+    SamplerSampleGrad,
+    SamplerSampleBias,
+    SamplerGather,
     SamplerSize,
     SamplerTexelFetch,
+    SamplerQueryLevels,
+    SamplerSampleCompare,
+    SamplerSampleCompareLod,
+    SamplerGatherCompare,
     StorageImageLoad,
     StorageImageStore,
     StorageImageSize,
@@ -596,6 +604,17 @@ enum class StorageImageFormat : uint8_t {
 inline constexpr uint8_t kStorageImageReadOnly = 1U << 0U;
 inline constexpr uint8_t kStorageImageWriteOnly = 1U << 1U;
 
+inline constexpr uint8_t kDescArrayNone = 0U;
+inline constexpr uint8_t kDescArrayFixed = 1U;
+inline constexpr uint8_t kDescArrayRuntime = 2U;
+
+inline constexpr uint32_t kDescKindSampler2D = 0U;
+inline constexpr uint32_t kDescKindSampler2DArray = 1U;
+inline constexpr uint32_t kDescKindTexture2D = 2U;
+inline constexpr uint32_t kDescKindSampler3D = 3U;
+inline constexpr uint32_t kDescKindSamplerCube = 4U;
+inline constexpr uint32_t kDescKindSampler2DShadow = 5U;
+
 inline constexpr uint8_t kShaderInterpFlat = 1U << 0U;
 inline constexpr uint8_t kShaderInterpNoPerspective = 1U << 1U;
 inline constexpr uint8_t kShaderInterpCentroid = 1U << 2U;
@@ -627,6 +646,11 @@ struct KernelParamBinding
         Sampler2D,
         Sampler2DArray,
         StorageImage2D,
+        Texture2D,
+        Sampler,
+        Sampler3D,
+        SamplerCube,
+        Sampler2DShadow,
     };
     Kind kind = Kind::StorageRead;
     uint32_t paramIdx = 0;
@@ -638,6 +662,8 @@ struct KernelParamBinding
     uint8_t interpFlags = 0;
     StorageImageFormat imageFormat = StorageImageFormat::Rgba8;
     uint8_t imageAccessFlags = 0;
+    uint8_t descriptorArrayKind = kDescArrayNone;
+    uint32_t descriptorArrayLen = 0;
 };
 
 struct KernelInfo

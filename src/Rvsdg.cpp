@@ -305,16 +305,32 @@ const char* rvsdgOpName(RvsdgOp op)
         return "GpuMemoryBarrier";
     case RvsdgOp::GpuAtomic:
         return "GpuAtomic";
+    case RvsdgOp::GpuNonUniform:
+        return "GpuNonUniform";
     case RvsdgOp::WorkgroupRef:
         return "WorkgroupRef";
     case RvsdgOp::SamplerSample:
         return "SamplerSample";
     case RvsdgOp::SamplerSampleLod:
         return "SamplerSampleLod";
+    case RvsdgOp::SamplerSampleGrad:
+        return "SamplerSampleGrad";
+    case RvsdgOp::SamplerSampleBias:
+        return "SamplerSampleBias";
+    case RvsdgOp::SamplerGather:
+        return "SamplerGather";
     case RvsdgOp::SamplerSize:
         return "SamplerSize";
     case RvsdgOp::SamplerTexelFetch:
         return "SamplerTexelFetch";
+    case RvsdgOp::SamplerQueryLevels:
+        return "SamplerQueryLevels";
+    case RvsdgOp::SamplerSampleCompare:
+        return "SamplerSampleCompare";
+    case RvsdgOp::SamplerSampleCompareLod:
+        return "SamplerSampleCompareLod";
+    case RvsdgOp::SamplerGatherCompare:
+        return "SamplerGatherCompare";
     case RvsdgOp::StorageImageLoad:
         return "StorageImageLoad";
     case RvsdgOp::StorageImageStore:
@@ -1764,9 +1780,10 @@ private:
             return an;
         }
 
+        const uint32_t lowerArgCount = (tk == TargetKind::SamplerGather && c > 0U) ? (c - 1U) : c;
         std::vector<RvsdgNodeId> argVals;
-        argVals.reserve(c);
-        for (uint32_t i = 0; i < c; ++i) {
+        argVals.reserve(lowerArgCount);
+        for (uint32_t i = 0; i < lowerArgCount; ++i) {
             const NodeId arg = listItem(s, i);
             const RvsdgNodeId v = lowerExpr(region, m_ast.a[arg]);
             if (v == kInvalidRvsdgNode) {
@@ -1818,17 +1835,40 @@ private:
             m_graph.regionTerminates[region] = 1;
             return kInvalidRvsdgNode;
         }
+        case TargetKind::GpuNonUniform:
+            return m_graph.addNode(region, RvsdgOp::GpuNonUniform, ty, sp, id, argVals, 0, 0, 0, 0);
         case TargetKind::SamplerSample:
             return m_graph.addNode(region, RvsdgOp::SamplerSample, ty, sp, id, argVals, 0, m_sema.nodeTargets[id], 0,
                                    0);
         case TargetKind::SamplerSampleLod:
             return m_graph.addNode(region, RvsdgOp::SamplerSampleLod, ty, sp, id, argVals, 0, m_sema.nodeTargets[id], 0,
                                    0);
+        case TargetKind::SamplerSampleGrad:
+            return m_graph.addNode(region, RvsdgOp::SamplerSampleGrad, ty, sp, id, argVals, 0, m_sema.nodeTargets[id],
+                                   0, 0);
+        case TargetKind::SamplerSampleBias:
+            return m_graph.addNode(region, RvsdgOp::SamplerSampleBias, ty, sp, id, argVals, 0, m_sema.nodeTargets[id],
+                                   0, 0);
+        case TargetKind::SamplerGather:
+            return m_graph.addNode(region, RvsdgOp::SamplerGather, ty, sp, id, argVals, 0,
+                                   m_sema.nodeTargets[id] & 0xFFU, (m_sema.nodeTargets[id] >> 8U) & 0xFFU, 0);
         case TargetKind::SamplerSize:
             return m_graph.addNode(region, RvsdgOp::SamplerSize, ty, sp, id, argVals, 0, m_sema.nodeTargets[id], 0, 0);
         case TargetKind::SamplerTexelFetch:
             return m_graph.addNode(region, RvsdgOp::SamplerTexelFetch, ty, sp, id, argVals, 0, m_sema.nodeTargets[id],
                                    0, 0);
+        case TargetKind::SamplerQueryLevels:
+            return m_graph.addNode(region, RvsdgOp::SamplerQueryLevels, ty, sp, id, argVals, 0, m_sema.nodeTargets[id],
+                                   0, 0);
+        case TargetKind::SamplerSampleCompare:
+            return m_graph.addNode(region, RvsdgOp::SamplerSampleCompare, ty, sp, id, argVals, 0,
+                                   m_sema.nodeTargets[id], 0, 0);
+        case TargetKind::SamplerSampleCompareLod:
+            return m_graph.addNode(region, RvsdgOp::SamplerSampleCompareLod, ty, sp, id, argVals, 0,
+                                   m_sema.nodeTargets[id], 0, 0);
+        case TargetKind::SamplerGatherCompare:
+            return m_graph.addNode(region, RvsdgOp::SamplerGatherCompare, ty, sp, id, argVals, 0,
+                                   m_sema.nodeTargets[id], 0, 0);
         case TargetKind::StorageImageLoad: {
             std::vector<RvsdgNodeId> ins;
             ins.reserve(1U + argVals.size());

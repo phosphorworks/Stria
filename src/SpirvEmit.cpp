@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Stria {
 namespace {
@@ -30,6 +31,7 @@ inline constexpr uint16_t kOpTypeInt = 21U;
 inline constexpr uint16_t kOpTypeFloat = 22U;
 inline constexpr uint16_t kOpTypeVector = 23U;
 inline constexpr uint16_t kOpTypeImage = 25U;
+inline constexpr uint16_t kOpTypeSampler = 26U;
 inline constexpr uint16_t kOpTypeSampledImage = 27U;
 inline constexpr uint16_t kOpTypeArray = 28U;
 inline constexpr uint16_t kOpTypeRuntimeArray = 29U;
@@ -57,14 +59,21 @@ inline constexpr uint16_t kOpVectorInsertDynamic = 78U;
 inline constexpr uint16_t kOpVectorShuffle = 79U;
 inline constexpr uint16_t kOpCompositeConstruct = 80U;
 inline constexpr uint16_t kOpCompositeExtract = 81U;
+inline constexpr uint16_t kOpCopyObject = 83U;
+inline constexpr uint16_t kOpSampledImage = 86U;
 inline constexpr uint16_t kOpImageSampleImplicitLod = 87U;
 inline constexpr uint16_t kOpImageSampleExplicitLod = 88U;
+inline constexpr uint16_t kOpImageSampleDrefImplicitLod = 89U;
+inline constexpr uint16_t kOpImageSampleDrefExplicitLod = 90U;
 inline constexpr uint16_t kOpImageFetch = 95U;
+inline constexpr uint16_t kOpImageGather = 96U;
+inline constexpr uint16_t kOpImageDrefGather = 97U;
 inline constexpr uint16_t kOpImageRead = 98U;
 inline constexpr uint16_t kOpImageWrite = 99U;
 inline constexpr uint16_t kOpImage = 100U;
 inline constexpr uint16_t kOpImageQuerySizeLod = 103U;
 inline constexpr uint16_t kOpImageQuerySize = 104U;
+inline constexpr uint16_t kOpImageQueryLevels = 106U;
 inline constexpr uint16_t kOpConvertFToU = 109U;
 inline constexpr uint16_t kOpConvertFToS = 110U;
 inline constexpr uint16_t kOpConvertSToF = 111U;
@@ -156,6 +165,10 @@ inline constexpr uint32_t kCapDrawParameters = 4427U;
 inline constexpr uint32_t kCapDenormFlushToZero = 4465U;
 inline constexpr uint32_t kCapSignedZeroInfNanPreserve = 4466U;
 inline constexpr uint32_t kCapRoundingModeRTE = 4467U;
+inline constexpr uint32_t kCapShaderNonUniform = 5301U;
+inline constexpr uint32_t kCapRuntimeDescriptorArray = 5302U;
+inline constexpr uint32_t kCapSampledImageArrayNonUniformIndexing = 5307U;
+inline constexpr uint32_t kCapStorageImageArrayNonUniformIndexing = 5309U;
 
 inline constexpr uint32_t kAddrLogical = 0U;
 inline constexpr uint32_t kMemGlsl450 = 1U;
@@ -197,6 +210,7 @@ inline constexpr uint32_t kDecBinding = 33U;
 inline constexpr uint32_t kDecDescriptorSet = 34U;
 inline constexpr uint32_t kDecOffset = 35U;
 inline constexpr uint32_t kDecNoContraction = 42U;
+inline constexpr uint32_t kDecNonUniform = 5300U;
 
 inline constexpr uint32_t kBuiltInPosition = 0U;
 inline constexpr uint32_t kBuiltInPointSize = 1U;
@@ -247,7 +261,11 @@ inline constexpr uint32_t kMemSemWorkgroupMemory = 0x00000100U;
 inline constexpr uint32_t kMemSemImageMemory = 0x00000800U;
 
 inline constexpr uint32_t kDim2D = 1U;
+inline constexpr uint32_t kDim3D = 2U;
+inline constexpr uint32_t kDimCube = 3U;
+inline constexpr uint32_t kImageOperandsBias = 1U;
 inline constexpr uint32_t kImageOperandsLod = 2U;
+inline constexpr uint32_t kImageOperandsGrad = 4U;
 
 // GLSL.std.450 instruction numbers.
 inline constexpr uint32_t kGlslRound = 1U;
@@ -471,32 +489,62 @@ public:
                 entryInterface.push_back(varId);
                 m_uboByParam[bind.paramIdx] = UboBinding{varId, bind.elemType};
             } else if (bind.kind == KernelParamBinding::Kind::Sampler2D
-                       || bind.kind == KernelParamBinding::Kind::Sampler2DArray) {
-                const bool isArr = (bind.kind == KernelParamBinding::Kind::Sampler2DArray);
-                const uint32_t imgTy = getImage2DType(isArr);
-                const uint32_t siTy = getSampledImageType(isArr);
-                const uint32_t ptrSi = getPointerType(kStorageUniformConstant, siTy);
+                       || bind.kind == KernelParamBinding::Kind::Sampler2DArray
+                       || bind.kind == KernelParamBinding::Kind::StorageImage2D
+                       || bind.kind == KernelParamBinding::Kind::Texture2D
+                       || bind.kind == KernelParamBinding::Kind::Sampler
+                       || bind.kind == KernelParamBinding::Kind::Sampler3D
+                       || bind.kind == KernelParamBinding::Kind::SamplerCube
+                       || bind.kind == KernelParamBinding::Kind::Sampler2DShadow) {
+                uint32_t imgTy = 0U;
+                uint32_t elemSpvTy = 0U;
+                if (bind.kind == KernelParamBinding::Kind::Sampler2D) {
+                    imgTy = getImage2DType(false);
+                    elemSpvTy = getSampledImageType(false);
+                } else if (bind.kind == KernelParamBinding::Kind::Sampler2DArray) {
+                    imgTy = getImage2DType(true);
+                    elemSpvTy = getSampledImageType(true);
+                } else if (bind.kind == KernelParamBinding::Kind::Texture2D) {
+                    imgTy = getImage2DType(false);
+                    elemSpvTy = imgTy;
+                } else if (bind.kind == KernelParamBinding::Kind::Sampler) {
+                    elemSpvTy = getSamplerType();
+                } else if (bind.kind == KernelParamBinding::Kind::Sampler3D) {
+                    imgTy = getImage3DType();
+                    elemSpvTy = getSampledImage3DType();
+                } else if (bind.kind == KernelParamBinding::Kind::SamplerCube) {
+                    imgTy = getImageCubeType();
+                    elemSpvTy = getSampledImageCubeType();
+                } else if (bind.kind == KernelParamBinding::Kind::Sampler2DShadow) {
+                    imgTy = getImage2DShadowType();
+                    elemSpvTy = getSampledImage2DShadowType();
+                } else {
+                    imgTy = getStorageImage2DType(bind.imageFormat);
+                    elemSpvTy = imgTy;
+                }
+                uint32_t varSpvTy = elemSpvTy;
+                if (bind.descriptorArrayKind == kDescArrayFixed) {
+                    varSpvTy = getFixedArrayType(elemSpvTy, bind.descriptorArrayLen);
+                } else if (bind.descriptorArrayKind == kDescArrayRuntime) {
+                    ensureRuntimeDescriptorArrayCap();
+                    varSpvTy = getRuntimeArrayType(elemSpvTy);
+                }
+                const uint32_t ptrDesc = getPointerType(kStorageUniformConstant, varSpvTy);
                 const uint32_t varId = nextId();
-                emitInst(m_secTypes, kOpVariable, {ptrSi, varId, kStorageUniformConstant});
+                emitInst(m_secTypes, kOpVariable, {ptrDesc, varId, kStorageUniformConstant});
                 emitInst(m_secAnnot, kOpDecorate, {varId, kDecDescriptorSet, bind.setIdx});
                 emitInst(m_secAnnot, kOpDecorate, {varId, kDecBinding, bind.bindingIdx});
-                entryInterface.push_back(varId);
-                m_samplerByLocal[paramLocal] = SamplerBinding{varId, imgTy, siTy, isArr};
-            } else if (bind.kind == KernelParamBinding::Kind::StorageImage2D) {
-                const uint32_t imgTy = getStorageImage2DType(bind.imageFormat);
-                const uint32_t ptrImg = getPointerType(kStorageUniformConstant, imgTy);
-                const uint32_t varId = nextId();
-                emitInst(m_secTypes, kOpVariable, {ptrImg, varId, kStorageUniformConstant});
-                emitInst(m_secAnnot, kOpDecorate, {varId, kDecDescriptorSet, bind.setIdx});
-                emitInst(m_secAnnot, kOpDecorate, {varId, kDecBinding, bind.bindingIdx});
-                if ((bind.imageAccessFlags & kStorageImageReadOnly) != 0U) {
-                    emitInst(m_secAnnot, kOpDecorate, {varId, kDecNonWritable});
-                }
-                if ((bind.imageAccessFlags & kStorageImageWriteOnly) != 0U) {
-                    emitInst(m_secAnnot, kOpDecorate, {varId, kDecNonReadable});
+                if (bind.kind == KernelParamBinding::Kind::StorageImage2D) {
+                    if ((bind.imageAccessFlags & kStorageImageReadOnly) != 0U) {
+                        emitInst(m_secAnnot, kOpDecorate, {varId, kDecNonWritable});
+                    }
+                    if ((bind.imageAccessFlags & kStorageImageWriteOnly) != 0U) {
+                        emitInst(m_secAnnot, kOpDecorate, {varId, kDecNonReadable});
+                    }
                 }
                 entryInterface.push_back(varId);
-                m_storageImgByLocal[paramLocal] = StorageImageBinding{varId, imgTy, bind.imageFormat};
+                m_descByLocal[paramLocal] =
+                    DescriptorBinding{varId, imgTy, elemSpvTy, bind.kind, bind.descriptorArrayKind, bind.imageFormat};
             }
         }
 
@@ -631,10 +679,8 @@ public:
             } else if (const auto uboIt = m_uboByParam.find(paramIdx); uboIt != m_uboByParam.end()) {
                 const uint32_t uboVal = emitLoadUniformStruct(uboIt->second.varId, uboIt->second.structType);
                 m_nodeSpvId[argNode] = uboVal;
-            } else if (const auto sampIt = m_samplerByLocal.find(localId); sampIt != m_samplerByLocal.end()) {
-                m_samplerByNode[argNode] = sampIt->second;
-            } else if (const auto imgIt = m_storageImgByLocal.find(localId); imgIt != m_storageImgByLocal.end()) {
-                m_storageImgByNode[argNode] = imgIt->second;
+            } else if (const auto descIt = m_descByLocal.find(localId); descIt != m_descByLocal.end()) {
+                m_descByNode[argNode] = descIt->second;
             } else if (m_ssboByLocal.contains(localId)) {
                 m_ssboByNode[argNode] = m_ssboByLocal[localId];
             }
@@ -725,19 +771,23 @@ private:
         TypeId structType = kErrorType;
     };
 
-    struct SamplerBinding
+    struct DescriptorBinding
     {
         uint32_t varId = 0;
         uint32_t imgTy = 0;
-        uint32_t sampledImgTy = 0;
-        bool isArray = false;
+        uint32_t elemSpvTy = 0;
+        KernelParamBinding::Kind kind = KernelParamBinding::Kind::Sampler2D;
+        uint8_t arrayKind = kDescArrayNone;
+        StorageImageFormat format = StorageImageFormat::Rgba8;
     };
 
-    struct StorageImageBinding
+    struct LoadedDescriptor
     {
-        uint32_t varId = 0;
+        uint32_t loadedId = 0;
         uint32_t imgTy = 0;
-        StorageImageFormat format = StorageImageFormat::Rgba8;
+        uint32_t elemSpvTy = 0;
+        KernelParamBinding::Kind kind = KernelParamBinding::Kind::Sampler2D;
+        bool isNonUniform = false;
     };
 
     struct LoopTarget
@@ -803,13 +853,25 @@ private:
     uint32_t m_sampledImg2DTy = 0;
     uint32_t m_img2DArrayTy = 0;
     uint32_t m_sampledImg2DArrayTy = 0;
+    uint32_t m_samplerTy = 0;
+    uint32_t m_img3DTy = 0;
+    uint32_t m_sampledImg3DTy = 0;
+    uint32_t m_imgCubeTy = 0;
+    uint32_t m_sampledImgCubeTy = 0;
+    uint32_t m_img2DShadowTy = 0;
+    uint32_t m_sampledImg2DShadowTy = 0;
     std::unordered_map<uint64_t, uint32_t> m_storageImg2DCache;
+    std::unordered_map<uint32_t, uint32_t> m_runtimeArrTypeCache;
     bool m_hasCapImageQuery = false;
     bool m_hasCapSampleRateShading = false;
     bool m_hasCapDrawParameters = false;
     bool m_hasCapShaderLayer = false;
     bool m_hasCapShaderViewportIndex = false;
     bool m_hasCapStorageImageExtFmts = false;
+    bool m_hasCapRuntimeDescArray = false;
+    bool m_hasCapShaderNonUniform = false;
+    bool m_hasCapSampledImgNonUniform = false;
+    bool m_hasCapStorageImgNonUniform = false;
 
     std::vector<std::pair<std::vector<uint32_t>, uint32_t>> m_fnTypeCache;
     std::unordered_map<uint32_t, uint32_t> m_helperFnId;
@@ -820,10 +882,11 @@ private:
     std::unordered_map<TypeId, uint32_t> m_std430StructCache;
     std::unordered_map<uint32_t, StageVarBinding> m_inputVarByParam;
     std::unordered_map<uint32_t, UboBinding> m_uboByParam;
-    std::unordered_map<uint32_t, SamplerBinding> m_samplerByLocal;
-    std::unordered_map<RvsdgNodeId, SamplerBinding> m_samplerByNode;
-    std::unordered_map<uint32_t, StorageImageBinding> m_storageImgByLocal;
-    std::unordered_map<RvsdgNodeId, StorageImageBinding> m_storageImgByNode;
+    std::unordered_map<uint32_t, DescriptorBinding> m_descByLocal;
+    std::unordered_map<RvsdgNodeId, DescriptorBinding> m_descByNode;
+    std::unordered_map<RvsdgNodeId, LoadedDescriptor> m_loadedDescByNode;
+    std::unordered_set<uint32_t> m_nonUniformSpvIds;
+    std::unordered_set<uint32_t> m_nonUniformLocals;
     std::vector<StageVarBinding> m_outputVars;
     std::unordered_map<uint32_t, SsboBinding> m_ssboByLocal;
     std::unordered_map<RvsdgNodeId, SsboBinding> m_ssboByNode;
@@ -941,13 +1004,14 @@ private:
 
     static bool spvHasResultId(uint16_t op)
     {
-        return op == kOpLoad || op == kOpPhi || op == kOpFunctionCall || op == kOpImageSampleImplicitLod
-            || op == kOpImageSampleExplicitLod || op == kOpImageFetch || op == kOpImageRead || op == kOpImage
-            || op == kOpImageQuerySizeLod || op == kOpImageQuerySize || op == kOpDPdx || op == kOpDPdy
-            || op == kOpFwidth || op == kOpAtomicLoad || op == kOpAtomicExchange || op == kOpAtomicCompareExchange
-            || op == kOpAtomicIAdd || op == kOpAtomicSMin || op == kOpAtomicUMin || op == kOpAtomicSMax
-            || op == kOpAtomicUMax || op == kOpAtomicAnd || op == kOpAtomicOr || op == kOpAtomicXor
-            || isSpvPureCseOp(op);
+        return op == kOpLoad || op == kOpPhi || op == kOpFunctionCall || op == kOpCopyObject || op == kOpSampledImage
+            || op == kOpImageSampleImplicitLod || op == kOpImageSampleExplicitLod || op == kOpImageSampleDrefImplicitLod
+            || op == kOpImageSampleDrefExplicitLod || op == kOpImageFetch || op == kOpImageGather
+            || op == kOpImageDrefGather || op == kOpImageRead || op == kOpImage || op == kOpImageQuerySizeLod
+            || op == kOpImageQuerySize || op == kOpImageQueryLevels || op == kOpDPdx || op == kOpDPdy || op == kOpFwidth
+            || op == kOpAtomicLoad || op == kOpAtomicExchange || op == kOpAtomicCompareExchange || op == kOpAtomicIAdd
+            || op == kOpAtomicSMin || op == kOpAtomicUMin || op == kOpAtomicSMax || op == kOpAtomicUMax
+            || op == kOpAtomicAnd || op == kOpAtomicOr || op == kOpAtomicXor || isSpvPureCseOp(op);
     }
 
     static bool spvOperandIsId(uint16_t op, uint32_t opIdx)
@@ -975,20 +1039,28 @@ private:
         case kOpAtomicStore:
             return opIdx <= 3U;
         case kOpLoad:
+        case kOpCopyObject:
         case kOpImage:
         case kOpImageQuerySize:
+        case kOpImageQueryLevels:
             return opIdx == 2U;
         case kOpCompositeExtract:
         case kOpArrayLength:
             return opIdx == 2U;
         case kOpVectorShuffle:
-        case kOpImageSampleImplicitLod:
+        case kOpSampledImage:
         case kOpImageQuerySizeLod:
         case kOpImageRead:
             return opIdx == 2U || opIdx == 3U;
+        case kOpImageSampleImplicitLod:
         case kOpImageSampleExplicitLod:
         case kOpImageFetch:
-            return opIdx == 2U || opIdx == 3U || opIdx == 5U;
+            return opIdx == 2U || opIdx == 3U || opIdx >= 5U;
+        case kOpImageSampleDrefImplicitLod:
+        case kOpImageSampleDrefExplicitLod:
+        case kOpImageGather:
+        case kOpImageDrefGather:
+            return opIdx == 2U || opIdx == 3U || opIdx == 4U || opIdx >= 6U;
         case kOpExtInst:
             return opIdx == 2U || opIdx >= 4U;
         default:
@@ -1024,6 +1096,7 @@ private:
         const size_t idBound = static_cast<size_t>(m_nextId);
 
         std::vector<uint8_t> hasNoContraction(idBound, 0U);
+        std::vector<uint8_t> hasNonUniform(idBound, 0U);
         {
             size_t pos = 0U;
             while (pos < m_secAnnot.size()) {
@@ -1033,10 +1106,13 @@ private:
                 if (wc == 0U || pos + wc > m_secAnnot.size()) {
                     break;
                 }
-                if (op == kOpDecorate && wc >= 3U && m_secAnnot[pos + 2U] == kDecNoContraction) {
+                if (op == kOpDecorate && wc >= 3U) {
                     const uint32_t tid = m_secAnnot[pos + 1U];
-                    if (tid < idBound) {
+                    const uint32_t dec = m_secAnnot[pos + 2U];
+                    if (tid < idBound && dec == kDecNoContraction) {
                         hasNoContraction[tid] = 1U;
+                    } else if (tid < idBound && dec == kDecNonUniform) {
+                        hasNonUniform[tid] = 1U;
                     }
                 }
                 pos += wc;
@@ -1066,7 +1142,8 @@ private:
             }
             const uint32_t ra = words[sa + 2U];
             const uint32_t rb = words[sb + 2U];
-            if (ra < idBound && rb < idBound && hasNoContraction[ra] != hasNoContraction[rb]) {
+            if (ra < idBound && rb < idBound
+                && (hasNoContraction[ra] != hasNoContraction[rb] || hasNonUniform[ra] != hasNonUniform[rb])) {
                 return false;
             }
             const uint16_t op = static_cast<uint16_t>(words[sa] & 0xFFFFU);
@@ -1705,6 +1782,38 @@ private:
         }
     }
 
+    void ensureRuntimeDescriptorArrayCap()
+    {
+        if (!m_hasCapRuntimeDescArray) {
+            m_hasCapRuntimeDescArray = true;
+            emitInst(m_secCaps, kOpCapability, {kCapRuntimeDescriptorArray});
+        }
+    }
+
+    void ensureShaderNonUniformCap()
+    {
+        if (!m_hasCapShaderNonUniform) {
+            m_hasCapShaderNonUniform = true;
+            emitInst(m_secCaps, kOpCapability, {kCapShaderNonUniform});
+        }
+    }
+
+    void ensureSampledImageArrayNonUniformCap()
+    {
+        if (!m_hasCapSampledImgNonUniform) {
+            m_hasCapSampledImgNonUniform = true;
+            emitInst(m_secCaps, kOpCapability, {kCapSampledImageArrayNonUniformIndexing});
+        }
+    }
+
+    void ensureStorageImageArrayNonUniformCap()
+    {
+        if (!m_hasCapStorageImgNonUniform) {
+            m_hasCapStorageImgNonUniform = true;
+            emitInst(m_secCaps, kOpCapability, {kCapStorageImageArrayNonUniformIndexing});
+        }
+    }
+
     void ensureBuiltInCap(ShaderBuiltIn bi)
     {
         if (bi == ShaderBuiltIn::BaseVertex || bi == ShaderBuiltIn::BaseInstance || bi == ShaderBuiltIn::DrawIndex) {
@@ -1824,6 +1933,7 @@ private:
         m_loopStack.clear();
         m_localVarSpvId.clear();
         m_localVarType.clear();
+        m_nonUniformLocals.clear();
         m_inHelper = true;
         m_curHelperRetTy = fnInfo.returnType;
 
@@ -1901,6 +2011,86 @@ private:
             emitInst(m_secTypes, kOpTypeSampledImage, {slot, imgTy});
         }
         return slot;
+    }
+
+    uint32_t getSamplerType()
+    {
+        if (m_samplerTy == 0U) {
+            m_samplerTy = nextId();
+            emitInst(m_secTypes, kOpTypeSampler, {m_samplerTy});
+        }
+        return m_samplerTy;
+    }
+
+    uint32_t getImage3DType()
+    {
+        if (m_img3DTy == 0U) {
+            const uint32_t f32Ty = getF32Type();
+            m_img3DTy = nextId();
+            emitInst(m_secTypes, kOpTypeImage, {m_img3DTy, f32Ty, kDim3D, 0U, 0U, 0U, 1U, 0U});
+        }
+        return m_img3DTy;
+    }
+
+    uint32_t getSampledImage3DType()
+    {
+        if (m_sampledImg3DTy == 0U) {
+            const uint32_t imgTy = getImage3DType();
+            m_sampledImg3DTy = nextId();
+            emitInst(m_secTypes, kOpTypeSampledImage, {m_sampledImg3DTy, imgTy});
+        }
+        return m_sampledImg3DTy;
+    }
+
+    uint32_t getImageCubeType()
+    {
+        if (m_imgCubeTy == 0U) {
+            const uint32_t f32Ty = getF32Type();
+            m_imgCubeTy = nextId();
+            emitInst(m_secTypes, kOpTypeImage, {m_imgCubeTy, f32Ty, kDimCube, 0U, 0U, 0U, 1U, 0U});
+        }
+        return m_imgCubeTy;
+    }
+
+    uint32_t getSampledImageCubeType()
+    {
+        if (m_sampledImgCubeTy == 0U) {
+            const uint32_t imgTy = getImageCubeType();
+            m_sampledImgCubeTy = nextId();
+            emitInst(m_secTypes, kOpTypeSampledImage, {m_sampledImgCubeTy, imgTy});
+        }
+        return m_sampledImgCubeTy;
+    }
+
+    uint32_t getImage2DShadowType()
+    {
+        if (m_img2DShadowTy == 0U) {
+            const uint32_t f32Ty = getF32Type();
+            m_img2DShadowTy = nextId();
+            emitInst(m_secTypes, kOpTypeImage, {m_img2DShadowTy, f32Ty, kDim2D, 1U, 0U, 0U, 1U, 0U});
+        }
+        return m_img2DShadowTy;
+    }
+
+    uint32_t getSampledImage2DShadowType()
+    {
+        if (m_sampledImg2DShadowTy == 0U) {
+            const uint32_t imgTy = getImage2DShadowType();
+            m_sampledImg2DShadowTy = nextId();
+            emitInst(m_secTypes, kOpTypeSampledImage, {m_sampledImg2DShadowTy, imgTy});
+        }
+        return m_sampledImg2DShadowTy;
+    }
+
+    uint32_t getRuntimeArrayType(uint32_t elemSpvTy)
+    {
+        if (const auto it = m_runtimeArrTypeCache.find(elemSpvTy); it != m_runtimeArrTypeCache.end()) {
+            return it->second;
+        }
+        const uint32_t id = nextId();
+        emitInst(m_secTypes, kOpTypeRuntimeArray, {id, elemSpvTy});
+        m_runtimeArrTypeCache[elemSpvTy] = id;
+        return id;
     }
 
     static uint32_t spvStorageImageFormatCode(StorageImageFormat fmt)
@@ -2221,22 +2411,78 @@ private:
         return id;
     }
 
-    bool findSampler(RvsdgNodeId node, SamplerBinding& out) const
+    bool findDescriptor(RvsdgNodeId node, DescriptorBinding& out) const
     {
-        if (const auto it = m_samplerByNode.find(node); it != m_samplerByNode.end()) {
+        if (const auto it = m_descByNode.find(node); it != m_descByNode.end()) {
             out = it->second;
             return true;
         }
         return false;
     }
 
-    bool findStorageImage(RvsdgNodeId node, StorageImageBinding& out) const
+    bool loadDescriptor(RvsdgNodeId node, LoadedDescriptor& out)
     {
-        if (const auto it = m_storageImgByNode.find(node); it != m_storageImgByNode.end()) {
+        if (const auto it = m_loadedDescByNode.find(node); it != m_loadedDescByNode.end()) {
             out = it->second;
             return true;
         }
+        if (const auto it = m_descByNode.find(node); it != m_descByNode.end()) {
+            const DescriptorBinding& db = it->second;
+            if (db.arrayKind != kDescArrayNone) {
+                return false;
+            }
+            const uint32_t loadedId = nextId();
+            emitInst(m_fnBody, kOpLoad, {db.elemSpvTy, loadedId, db.varId});
+            out = LoadedDescriptor{loadedId, db.imgTy, db.elemSpvTy, db.kind, false};
+            return true;
+        }
         return false;
+    }
+
+    bool loadSampledImageHandle(uint32_t descKind, uint32_t is, uint32_t& outSiId, uint32_t& outCoordArgOffset)
+    {
+        if (descKind == kDescKindTexture2D) {
+            LoadedDescriptor tex;
+            LoadedDescriptor samp;
+            if (!loadDescriptor(m_graph.inputPool[is], tex) || !loadDescriptor(m_graph.inputPool[is + 1U], samp)) {
+                return false;
+            }
+            const uint32_t siTy = getSampledImageType(false);
+            const uint32_t combId = nextId();
+            emitInst(m_fnBody, kOpSampledImage, {siTy, combId, tex.loadedId, samp.loadedId});
+            if (tex.isNonUniform || samp.isNonUniform) {
+                emitInst(m_secAnnot, kOpDecorate, {combId, kDecNonUniform});
+            }
+            outSiId = combId;
+            outCoordArgOffset = 2U;
+            return true;
+        }
+        LoadedDescriptor sd;
+        if (!loadDescriptor(m_graph.inputPool[is], sd)) {
+            return false;
+        }
+        outSiId = sd.loadedId;
+        outCoordArgOffset = 1U;
+        return true;
+    }
+
+    bool loadRawImageHandle(RvsdgNodeId node, uint32_t& outImgId)
+    {
+        LoadedDescriptor d;
+        if (!loadDescriptor(node, d)) {
+            return false;
+        }
+        if (d.kind == KernelParamBinding::Kind::Texture2D || d.kind == KernelParamBinding::Kind::StorageImage2D) {
+            outImgId = d.loadedId;
+            return true;
+        }
+        const uint32_t rawImg = nextId();
+        emitInst(m_fnBody, kOpImage, {d.imgTy, rawImg, d.loadedId});
+        if (d.isNonUniform) {
+            emitInst(m_secAnnot, kOpDecorate, {rawImg, kDecNonUniform});
+        }
+        outImgId = rawImg;
+        return true;
     }
 
     void maybeDecorateNoContraction(uint32_t id, uint8_t flags)
@@ -2319,6 +2565,10 @@ private:
             const uint32_t spvTy = getValueType(ty);
             const uint32_t id = nextId();
             emitInst(m_fnBody, kOpLoad, {spvTy, id, varId});
+            if (m_nonUniformLocals.contains(lid)) {
+                emitInst(m_secAnnot, kOpDecorate, {id, kDecNonUniform});
+                m_nonUniformSpvIds.insert(id);
+            }
             m_nodeSpvId[n] = id;
             return;
         }
@@ -2331,6 +2581,9 @@ private:
             const uint32_t rhsId = getNodeVal(m_graph.inputPool[is + 1U]);
             if (fpCount == 0U) {
                 emitInst(m_fnBody, kOpStore, {varId, rhsId});
+                if (m_nonUniformSpvIds.contains(rhsId)) {
+                    m_nonUniformLocals.insert(lid);
+                }
             } else {
                 const uint32_t fieldSpvTy = getValueType(ty);
                 const uint32_t ptrTy = getPointerType(localStorageClass(lid), fieldSpvTy);
@@ -2378,6 +2631,33 @@ private:
         case RvsdgOp::IndexLoad: {
             const RvsdgNodeId baseNode = m_graph.inputPool[is + 1U];
             const RvsdgNodeId idxNode = m_graph.inputPool[is + 2U];
+            DescriptorBinding db;
+            if (findDescriptor(baseNode, db) && db.arrayKind != kDescArrayNone) {
+                const uint32_t idxId = getNodeVal(idxNode);
+                const bool isNu = m_nonUniformSpvIds.contains(idxId);
+                if (isNu) {
+                    ensureShaderNonUniformCap();
+                    if (db.kind == KernelParamBinding::Kind::StorageImage2D) {
+                        ensureStorageImageArrayNonUniformCap();
+                    } else {
+                        ensureSampledImageArrayNonUniformCap();
+                    }
+                }
+                const uint32_t ptrElemTy = getPointerType(kStorageUniformConstant, db.elemSpvTy);
+                const uint32_t ptrId = nextId();
+                emitInst(m_fnBody, kOpAccessChain, {ptrElemTy, ptrId, db.varId, idxId});
+                if (isNu) {
+                    emitInst(m_secAnnot, kOpDecorate, {ptrId, kDecNonUniform});
+                }
+                const uint32_t loadedId = nextId();
+                emitInst(m_fnBody, kOpLoad, {db.elemSpvTy, loadedId, ptrId});
+                if (isNu) {
+                    emitInst(m_secAnnot, kOpDecorate, {loadedId, kDecNonUniform});
+                    m_nonUniformSpvIds.insert(loadedId);
+                }
+                m_loadedDescByNode[n] = LoadedDescriptor{loadedId, db.imgTy, db.elemSpvTy, db.kind, isNu};
+                return;
+            }
             const uint32_t idxId = ensureU32Index(idxNode);
             SsboBinding sb;
             if (findSsbo(baseNode, sb)) {
@@ -3693,24 +3973,35 @@ private:
             }
             return;
         }
+        case RvsdgOp::GpuNonUniform: {
+            ensureShaderNonUniformCap();
+            const uint32_t srcId = getNodeVal(m_graph.inputPool[is]);
+            const uint32_t spvTy = getValueType(ty);
+            const uint32_t resId = nextId();
+            emitInst(m_fnBody, kOpCopyObject, {spvTy, resId, srcId});
+            emitInst(m_secAnnot, kOpDecorate, {resId, kDecNonUniform});
+            m_nonUniformSpvIds.insert(resId);
+            m_nodeSpvId[n] = resId;
+            return;
+        }
         case RvsdgOp::SamplerSample:
         case RvsdgOp::SamplerSampleLod: {
-            SamplerBinding sb;
-            if (!findSampler(m_graph.inputPool[is], sb)) {
-                fail("sampler operation requires a Sampler2D or Sampler2DArray parameter");
+            const uint32_t descKind = m_graph.nodeAux[n];
+            uint32_t loadedSi = 0U;
+            uint32_t coordOff = 1U;
+            if (!loadSampledImageHandle(descKind, is, loadedSi, coordOff)) {
+                fail("sampler operation requires a valid texture or sampler descriptor");
                 return;
             }
-            const bool isArr = (m_graph.nodeAux[n] != 0U) || sb.isArray;
-            const uint32_t loadedSi = nextId();
-            emitInst(m_fnBody, kOpLoad, {sb.sampledImgTy, loadedSi, sb.varId});
-            uint32_t coordId = getNodeVal(m_graph.inputPool[is + 1U]);
-            if (isArr) {
+            const bool isArr2D = (descKind == kDescKindSampler2DArray);
+            uint32_t coordId = getNodeVal(m_graph.inputPool[is + coordOff]);
+            if (isArr2D) {
                 const uint32_t f32Ty = getF32Type();
                 const uint32_t uId = nextId();
                 emitInst(m_fnBody, kOpCompositeExtract, {f32Ty, uId, coordId, 0U});
                 const uint32_t vId = nextId();
                 emitInst(m_fnBody, kOpCompositeExtract, {f32Ty, vId, coordId, 1U});
-                const uint32_t layerId = getNodeVal(m_graph.inputPool[is + 2U]);
+                const uint32_t layerId = getNodeVal(m_graph.inputPool[is + coordOff + 1U]);
                 const uint32_t v3fTy = getVecType(kF32Type, 3U);
                 const uint32_t c3 = nextId();
                 emitInst(m_fnBody, kOpCompositeConstruct, {v3fTy, c3, uId, vId, layerId});
@@ -3721,7 +4012,7 @@ private:
             if (op == RvsdgOp::SamplerSample) {
                 emitInst(m_fnBody, kOpImageSampleImplicitLod, {resTy, resId, loadedSi, coordId});
             } else {
-                const uint32_t lodIdx = isArr ? 3U : 2U;
+                const uint32_t lodIdx = isArr2D ? (coordOff + 2U) : (coordOff + 1U);
                 const uint32_t lodId = getNodeVal(m_graph.inputPool[is + lodIdx]);
                 emitInst(m_fnBody, kOpImageSampleExplicitLod,
                          {resTy, resId, loadedSi, coordId, kImageOperandsLod, lodId});
@@ -3729,17 +4020,65 @@ private:
             m_nodeSpvId[n] = resId;
             return;
         }
-        case RvsdgOp::SamplerSize: {
-            SamplerBinding sb;
-            if (!findSampler(m_graph.inputPool[is], sb)) {
-                fail("sampler size requires a Sampler2D or Sampler2DArray parameter");
+        case RvsdgOp::SamplerSampleGrad: {
+            const uint32_t descKind = m_graph.nodeAux[n];
+            uint32_t loadedSi = 0U;
+            uint32_t coordOff = 1U;
+            if (!loadSampledImageHandle(descKind, is, loadedSi, coordOff)) {
+                fail("sample_grad requires a valid texture or sampler descriptor");
                 return;
             }
+            const uint32_t coordId = getNodeVal(m_graph.inputPool[is + coordOff]);
+            const uint32_t ddxId = getNodeVal(m_graph.inputPool[is + coordOff + 1U]);
+            const uint32_t ddyId = getNodeVal(m_graph.inputPool[is + coordOff + 2U]);
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t resId = nextId();
+            emitInst(m_fnBody, kOpImageSampleExplicitLod,
+                     {resTy, resId, loadedSi, coordId, kImageOperandsGrad, ddxId, ddyId});
+            m_nodeSpvId[n] = resId;
+            return;
+        }
+        case RvsdgOp::SamplerSampleBias: {
+            const uint32_t descKind = m_graph.nodeAux[n];
+            uint32_t loadedSi = 0U;
+            uint32_t coordOff = 1U;
+            if (!loadSampledImageHandle(descKind, is, loadedSi, coordOff)) {
+                fail("sample_bias requires a valid texture or sampler descriptor");
+                return;
+            }
+            const uint32_t coordId = getNodeVal(m_graph.inputPool[is + coordOff]);
+            const uint32_t biasId = getNodeVal(m_graph.inputPool[is + coordOff + 1U]);
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t resId = nextId();
+            emitInst(m_fnBody, kOpImageSampleImplicitLod,
+                     {resTy, resId, loadedSi, coordId, kImageOperandsBias, biasId});
+            m_nodeSpvId[n] = resId;
+            return;
+        }
+        case RvsdgOp::SamplerGather: {
+            const uint32_t descKind = m_graph.nodeAux[n];
+            const int32_t compVal = static_cast<int32_t>(m_graph.nodeAux2[n]);
+            uint32_t loadedSi = 0U;
+            uint32_t coordOff = 1U;
+            if (!loadSampledImageHandle(descKind, is, loadedSi, coordOff)) {
+                fail("gather requires a valid texture or sampler descriptor");
+                return;
+            }
+            const uint32_t coordId = getNodeVal(m_graph.inputPool[is + coordOff]);
+            const uint32_t compId = getConstI32(compVal);
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t resId = nextId();
+            emitInst(m_fnBody, kOpImageGather, {resTy, resId, loadedSi, coordId, compId});
+            m_nodeSpvId[n] = resId;
+            return;
+        }
+        case RvsdgOp::SamplerSize: {
             ensureImageQueryCap();
-            const uint32_t loadedSi = nextId();
-            emitInst(m_fnBody, kOpLoad, {sb.sampledImgTy, loadedSi, sb.varId});
-            const uint32_t rawImg = nextId();
-            emitInst(m_fnBody, kOpImage, {sb.imgTy, rawImg, loadedSi});
+            uint32_t rawImg = 0U;
+            if (!loadRawImageHandle(m_graph.inputPool[is], rawImg)) {
+                fail("sampler size requires a valid texture or sampler descriptor");
+                return;
+            }
             const uint32_t lodId = getNodeVal(m_graph.inputPool[is + 1U]);
             const uint32_t resTy = getValueType(ty);
             const uint32_t resId = nextId();
@@ -3748,15 +4087,11 @@ private:
             return;
         }
         case RvsdgOp::SamplerTexelFetch: {
-            SamplerBinding sb;
-            if (!findSampler(m_graph.inputPool[is], sb)) {
-                fail("texel_fetch requires a Sampler2D or Sampler2DArray parameter");
+            uint32_t rawImg = 0U;
+            if (!loadRawImageHandle(m_graph.inputPool[is], rawImg)) {
+                fail("texel_fetch requires a valid texture or sampler descriptor");
                 return;
             }
-            const uint32_t loadedSi = nextId();
-            emitInst(m_fnBody, kOpLoad, {sb.sampledImgTy, loadedSi, sb.varId});
-            const uint32_t rawImg = nextId();
-            emitInst(m_fnBody, kOpImage, {sb.imgTy, rawImg, loadedSi});
             const uint32_t coordId = getNodeVal(m_graph.inputPool[is + 1U]);
             const uint32_t lodId = getNodeVal(m_graph.inputPool[is + 2U]);
             const uint32_t resTy = getValueType(ty);
@@ -3765,46 +4100,99 @@ private:
             m_nodeSpvId[n] = resId;
             return;
         }
-        case RvsdgOp::StorageImageLoad: {
-            StorageImageBinding ib;
-            if (!findStorageImage(m_graph.inputPool[is + 1U], ib)) {
-                fail("image_load requires a StorageImage2D parameter");
+        case RvsdgOp::SamplerQueryLevels: {
+            ensureImageQueryCap();
+            uint32_t rawImg = 0U;
+            if (!loadRawImageHandle(m_graph.inputPool[is], rawImg)) {
+                fail("query_levels requires a valid texture or sampler descriptor");
                 return;
             }
-            const uint32_t loadedImg = nextId();
-            emitInst(m_fnBody, kOpLoad, {ib.imgTy, loadedImg, ib.varId});
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t resId = nextId();
+            emitInst(m_fnBody, kOpImageQueryLevels, {resTy, resId, rawImg});
+            m_nodeSpvId[n] = resId;
+            return;
+        }
+        case RvsdgOp::SamplerSampleCompare: {
+            LoadedDescriptor sd;
+            if (!loadDescriptor(m_graph.inputPool[is], sd)) {
+                fail("sample_compare requires a Sampler2DShadow descriptor");
+                return;
+            }
+            const uint32_t uvId = getNodeVal(m_graph.inputPool[is + 1U]);
+            const uint32_t drefId = getNodeVal(m_graph.inputPool[is + 2U]);
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t resId = nextId();
+            emitInst(m_fnBody, kOpImageSampleDrefImplicitLod, {resTy, resId, sd.loadedId, uvId, drefId});
+            m_nodeSpvId[n] = resId;
+            return;
+        }
+        case RvsdgOp::SamplerSampleCompareLod: {
+            LoadedDescriptor sd;
+            if (!loadDescriptor(m_graph.inputPool[is], sd)) {
+                fail("sample_compare_lod requires a Sampler2DShadow descriptor");
+                return;
+            }
+            const uint32_t uvId = getNodeVal(m_graph.inputPool[is + 1U]);
+            const uint32_t drefId = getNodeVal(m_graph.inputPool[is + 2U]);
+            const uint32_t lodId = getNodeVal(m_graph.inputPool[is + 3U]);
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t resId = nextId();
+            emitInst(m_fnBody, kOpImageSampleDrefExplicitLod,
+                     {resTy, resId, sd.loadedId, uvId, drefId, kImageOperandsLod, lodId});
+            m_nodeSpvId[n] = resId;
+            return;
+        }
+        case RvsdgOp::SamplerGatherCompare: {
+            LoadedDescriptor sd;
+            if (!loadDescriptor(m_graph.inputPool[is], sd)) {
+                fail("gather_compare requires a Sampler2DShadow descriptor");
+                return;
+            }
+            const uint32_t uvId = getNodeVal(m_graph.inputPool[is + 1U]);
+            const uint32_t drefId = getNodeVal(m_graph.inputPool[is + 2U]);
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t resId = nextId();
+            emitInst(m_fnBody, kOpImageDrefGather, {resTy, resId, sd.loadedId, uvId, drefId});
+            m_nodeSpvId[n] = resId;
+            return;
+        }
+        case RvsdgOp::StorageImageLoad: {
+            LoadedDescriptor ib;
+            if (!loadDescriptor(m_graph.inputPool[is + 1U], ib)
+                || ib.kind != KernelParamBinding::Kind::StorageImage2D) {
+                fail("image_load requires a StorageImage2D descriptor");
+                return;
+            }
             const uint32_t coordId = getNodeVal(m_graph.inputPool[is + 2U]);
             const uint32_t resTy = getValueType(ty);
             const uint32_t resId = nextId();
-            emitInst(m_fnBody, kOpImageRead, {resTy, resId, loadedImg, coordId});
+            emitInst(m_fnBody, kOpImageRead, {resTy, resId, ib.loadedId, coordId});
             m_nodeSpvId[n] = resId;
             return;
         }
         case RvsdgOp::StorageImageStore: {
-            StorageImageBinding ib;
-            if (!findStorageImage(m_graph.inputPool[is + 1U], ib)) {
-                fail("image_store requires a StorageImage2D parameter");
+            LoadedDescriptor ib;
+            if (!loadDescriptor(m_graph.inputPool[is + 1U], ib)
+                || ib.kind != KernelParamBinding::Kind::StorageImage2D) {
+                fail("image_store requires a StorageImage2D descriptor");
                 return;
             }
-            const uint32_t loadedImg = nextId();
-            emitInst(m_fnBody, kOpLoad, {ib.imgTy, loadedImg, ib.varId});
             const uint32_t coordId = getNodeVal(m_graph.inputPool[is + 2U]);
             const uint32_t valId = getNodeVal(m_graph.inputPool[is + 3U]);
-            emitInst(m_fnBody, kOpImageWrite, {loadedImg, coordId, valId});
+            emitInst(m_fnBody, kOpImageWrite, {ib.loadedId, coordId, valId});
             return;
         }
         case RvsdgOp::StorageImageSize: {
-            StorageImageBinding ib;
-            if (!findStorageImage(m_graph.inputPool[is], ib)) {
-                fail("image_size requires a StorageImage2D parameter");
+            ensureImageQueryCap();
+            LoadedDescriptor ib;
+            if (!loadDescriptor(m_graph.inputPool[is], ib) || ib.kind != KernelParamBinding::Kind::StorageImage2D) {
+                fail("image_size requires a StorageImage2D descriptor");
                 return;
             }
-            ensureImageQueryCap();
-            const uint32_t loadedImg = nextId();
-            emitInst(m_fnBody, kOpLoad, {ib.imgTy, loadedImg, ib.varId});
             const uint32_t resTy = getValueType(ty);
             const uint32_t resId = nextId();
-            emitInst(m_fnBody, kOpImageQuerySize, {resTy, resId, loadedImg});
+            emitInst(m_fnBody, kOpImageQuerySize, {resTy, resId, ib.loadedId});
             m_nodeSpvId[n] = resId;
             return;
         }
@@ -3898,6 +4286,10 @@ private:
                     }
                     const uint32_t phiId = nextId();
                     emitInst(m_fnBody, kOpPhi, {resTy, phiId, thenValId, thenEndLbl, elseValId, elseEndLbl});
+                    if (m_nonUniformSpvIds.contains(thenValId) || m_nonUniformSpvIds.contains(elseValId)) {
+                        emitInst(m_secAnnot, kOpDecorate, {phiId, kDecNonUniform});
+                        m_nonUniformSpvIds.insert(phiId);
+                    }
                     m_nodeSpvId[n] = phiId;
                 } else if (!thenTerm) {
                     if (thenValId == 0U) {

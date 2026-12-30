@@ -1177,18 +1177,65 @@ constexpr std::array<BuiltinMember, 3> kShaderMethods = {{
     {"Push", 25, "type Push[shader_fn]"},
 }};
 
-constexpr std::array<BuiltinMember, 4> kSampler2DMethods = {{
+constexpr std::array<BuiltinMember, 8> kSampler2DMethods = {{
     {"sample", 3, "fn sample(tex: Sampler2D, uv: f32x2) -> f32x4"},
     {"sample_lod", 3, "fn sample_lod(tex: Sampler2D, uv: f32x2, lod: f32) -> f32x4"},
+    {"sample_grad", 3, "fn sample_grad(tex: Sampler2D, uv: f32x2, ddx: f32x2, ddy: f32x2) -> f32x4"},
+    {"sample_bias", 3, "fn sample_bias(tex: Sampler2D, uv: f32x2, bias: f32) -> f32x4"},
+    {"gather", 3, "fn gather(tex: Sampler2D, uv: f32x2, comp: i32) -> f32x4"},
     {"texel_fetch", 3, "fn texel_fetch(tex: Sampler2D, coord: i32x2, lod: i32) -> f32x4"},
     {"size", 3, "fn size(tex: Sampler2D, lod: i32) -> i32x2"},
+    {"query_levels", 3, "fn query_levels(tex: Sampler2D) -> u32"},
 }};
 
-constexpr std::array<BuiltinMember, 4> kSampler2DArrayMethods = {{
+constexpr std::array<BuiltinMember, 8> kSampler2DArrayMethods = {{
     {"sample", 3, "fn sample(tex: Sampler2DArray, uv: f32x2, layer: f32) -> f32x4"},
     {"sample_lod", 3, "fn sample_lod(tex: Sampler2DArray, uv: f32x2, layer: f32, lod: f32) -> f32x4"},
+    {"sample_grad", 3, "fn sample_grad(tex: Sampler2DArray, uv: f32x3, ddx: f32x2, ddy: f32x2) -> f32x4"},
+    {"sample_bias", 3, "fn sample_bias(tex: Sampler2DArray, uv: f32x3, bias: f32) -> f32x4"},
+    {"gather", 3, "fn gather(tex: Sampler2DArray, uv: f32x3, comp: i32) -> f32x4"},
     {"texel_fetch", 3, "fn texel_fetch(tex: Sampler2DArray, coord: i32x3, lod: i32) -> f32x4"},
     {"size", 3, "fn size(tex: Sampler2DArray, lod: i32) -> i32x3"},
+    {"query_levels", 3, "fn query_levels(tex: Sampler2DArray) -> u32"},
+}};
+
+constexpr std::array<BuiltinMember, 8> kTexture2DMethods = {{
+    {"sample", 3, "fn sample(tex: Texture2D, samp: Sampler, uv: f32x2) -> f32x4"},
+    {"sample_lod", 3, "fn sample_lod(tex: Texture2D, samp: Sampler, uv: f32x2, lod: f32) -> f32x4"},
+    {"sample_grad", 3, "fn sample_grad(tex: Texture2D, samp: Sampler, uv: f32x2, ddx: f32x2, ddy: f32x2) -> f32x4"},
+    {"sample_bias", 3, "fn sample_bias(tex: Texture2D, samp: Sampler, uv: f32x2, bias: f32) -> f32x4"},
+    {"gather", 3, "fn gather(tex: Texture2D, samp: Sampler, uv: f32x2, comp: i32) -> f32x4"},
+    {"texel_fetch", 3, "fn texel_fetch(tex: Texture2D, coord: i32x2, lod: i32) -> f32x4"},
+    {"size", 3, "fn size(tex: Texture2D, lod: i32) -> u32x2"},
+    {"query_levels", 3, "fn query_levels(tex: Texture2D) -> u32"},
+}};
+
+constexpr std::array<BuiltinMember, 7> kSampler3DMethods = {{
+    {"sample", 3, "fn sample(tex: Sampler3D, uvw: f32x3) -> f32x4"},
+    {"sample_lod", 3, "fn sample_lod(tex: Sampler3D, uvw: f32x3, lod: f32) -> f32x4"},
+    {"sample_grad", 3, "fn sample_grad(tex: Sampler3D, uvw: f32x3, ddx: f32x3, ddy: f32x3) -> f32x4"},
+    {"sample_bias", 3, "fn sample_bias(tex: Sampler3D, uvw: f32x3, bias: f32) -> f32x4"},
+    {"texel_fetch", 3, "fn texel_fetch(tex: Sampler3D, coord: i32x3, lod: i32) -> f32x4"},
+    {"size", 3, "fn size(tex: Sampler3D, lod: i32) -> u32x3"},
+    {"query_levels", 3, "fn query_levels(tex: Sampler3D) -> u32"},
+}};
+
+constexpr std::array<BuiltinMember, 7> kSamplerCubeMethods = {{
+    {"sample", 3, "fn sample(tex: SamplerCube, dir: f32x3) -> f32x4"},
+    {"sample_lod", 3, "fn sample_lod(tex: SamplerCube, dir: f32x3, lod: f32) -> f32x4"},
+    {"sample_grad", 3, "fn sample_grad(tex: SamplerCube, dir: f32x3, ddx: f32x3, ddy: f32x3) -> f32x4"},
+    {"sample_bias", 3, "fn sample_bias(tex: SamplerCube, dir: f32x3, bias: f32) -> f32x4"},
+    {"gather", 3, "fn gather(tex: SamplerCube, dir: f32x3, comp: i32) -> f32x4"},
+    {"size", 3, "fn size(tex: SamplerCube, lod: i32) -> u32x2"},
+    {"query_levels", 3, "fn query_levels(tex: SamplerCube) -> u32"},
+}};
+
+constexpr std::array<BuiltinMember, 5> kSampler2DShadowMethods = {{
+    {"sample_compare", 3, "fn sample_compare(tex: Sampler2DShadow, uv: f32x2, dref: f32) -> f32"},
+    {"sample_compare_lod", 3, "fn sample_compare_lod(tex: Sampler2DShadow, uv: f32x2, dref: f32, lod: f32) -> f32"},
+    {"gather_compare", 3, "fn gather_compare(tex: Sampler2DShadow, uv: f32x2, dref: f32) -> f32x4"},
+    {"size", 3, "fn size(tex: Sampler2DShadow, lod: i32) -> u32x2"},
+    {"query_levels", 3, "fn query_levels(tex: Sampler2DShadow) -> u32"},
 }};
 
 constexpr std::array<BuiltinMember, 3> kStorageImage2DMethods = {{
@@ -1201,10 +1248,11 @@ constexpr std::array<BuiltinMember, 1> kUniformMethods = {{
     {"get", 3, "fn get(ubo: Uniform[T]) -> T"},
 }};
 
-constexpr std::array<BuiltinMember, 54> kGpuMethods = {{
+constexpr std::array<BuiltinMember, 55> kGpuMethods = {{
     {"discard", 3, "fn discard()"},
     {"barrier", 3, "fn barrier()"},
     {"memory_barrier", 3, "fn memory_barrier()"},
+    {"non_uniform", 3, "fn non_uniform(idx: u32 | i32) -> u32 | i32"},
     {"atomic_add", 3, "fn atomic_add(inout target: T, value: T) -> T"},
     {"atomic_min", 3, "fn atomic_min(inout target: T, value: T) -> T"},
     {"atomic_max", 3, "fn atomic_max(inout target: T, value: T) -> T"},
@@ -1444,6 +1492,18 @@ std::span<const BuiltinMember> builtinNamespaceMembers(std::string_view name)
     }
     if (name == "Sampler2DArray") {
         return kSampler2DArrayMethods;
+    }
+    if (name == "Texture2D") {
+        return kTexture2DMethods;
+    }
+    if (name == "Sampler3D") {
+        return kSampler3DMethods;
+    }
+    if (name == "SamplerCube") {
+        return kSamplerCubeMethods;
+    }
+    if (name == "Sampler2DShadow") {
+        return kSampler2DShadowMethods;
     }
     if (name == "StorageImage2D") {
         return kStorageImage2DMethods;
@@ -5993,6 +6053,11 @@ private:
                 "Shader",
                 "Sampler2D",
                 "Sampler2DArray",
+                "Texture2D",
+                "Sampler",
+                "Sampler3D",
+                "SamplerCube",
+                "Sampler2DShadow",
                 "StorageImage2D",
                 "Uniform",
                 "gpu",
