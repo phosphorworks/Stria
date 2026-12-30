@@ -691,7 +691,7 @@ ffi_modules = ["ffi_ok"]
         EXPECT_TRUE(sawQuar) << diags.renderHuman(sources);
     }
 
-    // Negative 5: bootstrap build-native rejects dynamic-linking CLI flags cleanly instead of ignoring them.
+    // Negative 5: bootstrap build-native rejects dynamic-linking CLI flags on non-executable outputs.
     {
         const auto dir = makeUniqueTempDir("stria_dl_cabi_bs_dynflag_");
         ASSERT_FALSE(dir.empty());
@@ -702,9 +702,9 @@ ffi_modules = ["ffi_ok"]
         ScopedSetEnv stdEnv("STRIA_STD_DIR", (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string());
         ScopedSetEnv noCache("STRIA_NO_CACHE", "1");
         const std::vector<std::vector<std::string>> flagCases = {
-            {"--link", "z"},
-            {"--rpath", dir.string()},
-            {"--dynamic-linker", "/lib64/ld-linux-x86-64.so.2"},
+            {"--emit-obj", "--link", "z"},
+            {"--emit-staticlib", "--rpath", dir.string()},
+            {"--target", "x86_64-windows-coff", "--dynamic-linker", "/lib64/ld-linux-x86-64.so.2"},
         };
         for (const auto& extra : flagCases) {
             std::vector<std::string> cmd = {STRIA_BOOTSTRAP_BIN_PATH, "build-native", srcPath.string(), "-o",
@@ -713,6 +713,7 @@ ffi_modules = ["ffi_ok"]
             const auto res = runCommand(cmd);
             EXPECT_NE(res.exitCode, 0) << "flag " << extra[0] << " unexpectedly succeeded in bootstrap";
             EXPECT_NE(res.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << res.stderrText;
+            EXPECT_NE(res.stderrText.find("require an executable output target"), std::string::npos) << res.stderrText;
         }
     }
 }
@@ -1518,7 +1519,7 @@ TEST(DynLinkCAbiThreadConformanceTest, SelfHostNegativeSemaAndSevenTargetErrnoTh
     }
 
     // Negative CLI check: self-hosted build-native rejects dynamic-link flags for --emit-obj, --emit-staticlib, and
-    // non-Linux targets.
+    // non-executable targets.
     {
         const auto trivialPath = dir / "trivial.stria";
         const auto outPath = dir / "trivial_out";
@@ -1531,12 +1532,12 @@ TEST(DynLinkCAbiThreadConformanceTest, SelfHostNegativeSemaAndSevenTargetErrnoTh
             {selfHost->native.string(), "build-native", trivialPath.string(), "-o", outPath.string(),
              "--emit-staticlib", "--link", "z"},
             {selfHost->native.string(), "build-native", trivialPath.string(), "-o", outPath.string(), "--target",
-             "x86_64-freebsd-elf", "--rpath", dir.string()},
+             "x86_64-windows-coff", "--rpath", dir.string()},
         };
         for (const auto& cmd : badCmds) {
             const auto res = runCommand(cmd);
             EXPECT_NE(res.exitCode, 0) << "unexpectedly accepted unsupported dynamic-link flag combination";
-            EXPECT_NE(res.stderrText.find("x86_64-linux-elf"), std::string::npos) << res.stderrText;
+            EXPECT_NE(res.stderrText.find("require an executable output target"), std::string::npos) << res.stderrText;
         }
     }
 

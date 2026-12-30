@@ -91,6 +91,13 @@ struct Arm64RodataFixup
     uint32_t rodataOffset = 0;
 };
 
+struct ExternCallFixup
+{
+    uint32_t patchOffset = 0;
+    uint32_t nextIpOffset = 0;
+    uint32_t importIndex = 0;
+};
+
 struct MachineCodePayload
 {
     ObjArch arch = ObjArch::X86_64;
@@ -101,7 +108,15 @@ struct MachineCodePayload
     uint32_t entryOffset = 0;
     std::vector<ObjSymbol> symbols;
     std::vector<X86RodataFixup> x86RodataFixups;
+    std::vector<X86RodataFixup> x86RwFixups;
     std::vector<Arm64RodataFixup> arm64RodataFixups;
+    std::vector<Arm64RodataFixup> arm64RwFixups;
+    std::vector<std::string> externImportSyms;
+    std::vector<std::string> externImportLibs;
+    std::vector<ExternCallFixup> externCallFixups;
+    std::vector<std::string> linkLibs;
+    std::vector<std::string> rpaths;
+    std::string dynamicLinker;
 };
 
 struct ElfFuncSymbol
@@ -125,6 +140,8 @@ std::expected<uint64_t, std::string> elf64StaticTextVaddr(const MachineCodePaylo
                                                           ElfOsAbi osAbi = ElfOsAbi::SysV);
 std::expected<std::vector<uint8_t>, std::string> buildElf64Executable(const MachineCodePayload& payload,
                                                                       ElfOsAbi osAbi = ElfOsAbi::SysV);
+std::expected<std::vector<uint8_t>, std::string> buildElf64DynamicExecutable(const MachineCodePayload& payload,
+                                                                             ElfOsAbi osAbi = ElfOsAbi::SysV);
 std::expected<std::vector<uint8_t>, std::string> buildElf64ExecutableWithDebug(const MachineCodePayload& payload,
                                                                                const ElfDebugSections& debugSecs,
                                                                                ElfOsAbi osAbi = ElfOsAbi::SysV);
