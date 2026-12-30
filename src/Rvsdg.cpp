@@ -11,6 +11,7 @@
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace Stria {
 
@@ -541,6 +542,9 @@ public:
         , m_strings(strings)
         , m_sema(sema)
         , m_graph(graph)
+        , m_localSsa(sema.locals.size(), kInvalidRvsdgNode)
+        , m_mutableLocals(sema.locals.size(), 0)
+        , m_localAllocNode(sema.locals.size(), kInvalidRvsdgNode)
     {
     }
 
@@ -549,9 +553,7 @@ public:
         const auto& fn = m_sema.fns[fnIdx];
         m_isKernel = fn.isKernel;
         m_exactFp = fn.isKernel && (m_sema.kernels[fn.kernelIdx].fpMode == KernelFpMode::Exact);
-        m_localSsa.clear();
-        m_mutableLocals.clear();
-        m_localAllocNode.clear();
+        resetPerFunctionState();
 
         RvsdgFunction rf;
         rf.fnIdx = fnIdx;
@@ -577,15 +579,15 @@ public:
             const RvsdgNodeId argNode = m_graph.addNode(root, RvsdgOp::RegionArg, p.type, m_ast.spans[decl], decl, {},
                                                         static_cast<uint64_t>(i), p.localId, 0, kRvsdgFlagPure);
             argNodes.push_back(argNode);
-            if (p.mode == ParamMode::Inout || m_mutableLocals.contains(p.localId)) {
-                m_mutableLocals.insert(p.localId);
+            if (p.mode == ParamMode::Inout || isMutLocal(p.localId)) {
+                markMutLocal(p.localId);
                 const RvsdgNodeId slot =
                     m_graph.addNode(root, RvsdgOp::LocalAlloc, p.type, m_ast.spans[decl], decl, {}, 0, p.localId, 0, 0);
-                m_localAllocNode[p.localId] = slot;
+                setLocalAlloc(p.localId, slot);
                 m_state = m_graph.addNode(root, RvsdgOp::LocalStore, kUnitType, m_ast.spans[decl], decl,
                                           {m_state, argNode}, 0, p.localId, 0, 0);
             } else {
-                m_localSsa[p.localId] = argNode;
+                setLocalSsa(p.localId, argNode);
             }
         }
         m_graph.setRegionArgs(root, argNodes);
@@ -601,7 +603,7 @@ public:
         return rf;
     }
 
-    const std::unordered_set<uint32_t>& mutatedLocals() const
+    const std::vector<uint8_t>& mutatedLocals() const
     {
         return m_mutableLocals;
     }
@@ -615,9 +617,76 @@ private:
     RvsdgNodeId m_state = kInvalidRvsdgNode;
     bool m_isKernel = false;
     bool m_exactFp = false;
-    std::unordered_map<uint32_t, RvsdgNodeId> m_localSsa;
-    std::unordered_set<uint32_t> m_mutableLocals;
-    std::unordered_map<uint32_t, RvsdgNodeId> m_localAllocNode;
+    std::vector<RvsdgNodeId> m_localSsa;
+    std::vector<uint8_t> m_mutableLocals;
+    std::vector<RvsdgNodeId> m_localAllocNode;
+    std::vector<std::pair<uint32_t, RvsdgNodeId>> m_ssaTrail;
+    std::vector<uint32_t> m_touchedSsa;
+    std::vector<uint32_t> m_touchedMut;
+    std::vector<uint32_t> m_touchedAlloc;
+
+    void resetPerFunctionState()
+    {
+        for (uint32_t lid : m_touchedSsa) {
+            m_localSsa[lid] = kInvalidRvsdgNode;
+        }
+        m_touchedSsa.clear();
+        m_ssaTrail.clear();
+        for (uint32_t lid : m_touchedMut) {
+            m_mutableLocals[lid] = 0;
+        }
+        m_touchedMut.clear();
+        for (uint32_t lid : m_touchedAlloc) {
+            m_localAllocNode[lid] = kInvalidRvsdgNode;
+        }
+        m_touchedAlloc.clear();
+    }
+
+    void markMutLocal(uint32_t lid)
+    {
+        if (lid != 0 && lid < m_mutableLocals.size() && m_mutableLocals[lid] == 0) {
+            m_mutableLocals[lid] = 1;
+            m_touchedMut.push_back(lid);
+        }
+    }
+
+    bool isMutLocal(uint32_t lid) const
+    {
+        return lid != 0 && lid < m_mutableLocals.size() && m_mutableLocals[lid] != 0;
+    }
+
+    void setLocalAlloc(uint32_t lid, RvsdgNodeId slot)
+    {
+        if (lid < m_localAllocNode.size()) {
+            if (m_localAllocNode[lid] == kInvalidRvsdgNode) {
+                m_touchedAlloc.push_back(lid);
+            }
+            m_localAllocNode[lid] = slot;
+        }
+    }
+
+    void setLocalSsa(uint32_t lid, RvsdgNodeId val)
+    {
+        if (lid < m_localSsa.size()) {
+            const RvsdgNodeId prev = m_localSsa[lid];
+            if (prev != val) {
+                if (prev == kInvalidRvsdgNode) {
+                    m_touchedSsa.push_back(lid);
+                }
+                m_ssaTrail.emplace_back(lid, prev);
+                m_localSsa[lid] = val;
+            }
+        }
+    }
+
+    void unwindLocalSsa(size_t mark)
+    {
+        while (m_ssaTrail.size() > mark) {
+            const auto [lid, prev] = m_ssaTrail.back();
+            m_ssaTrail.pop_back();
+            m_localSsa[lid] = prev;
+        }
+    }
 
     NodeId listItem(uint32_t start, uint32_t idx) const
     {
@@ -660,7 +729,7 @@ private:
         const NodeKind k = m_ast.kinds[n];
         if (k == NodeKind::VarStmt) {
             if (m_sema.nodeTargetKinds[n] == TargetKind::Local) {
-                m_mutableLocals.insert(m_sema.nodeTargets[n]);
+                markMutLocal(m_sema.nodeTargets[n]);
             }
             collectMutatedLocals(m_ast.b[n]);
             return;
@@ -669,12 +738,12 @@ private:
             const NodeId lhs = m_ast.a[n];
             if (lhs != kInvalidNode && m_ast.kinds[lhs] == NodeKind::IdentExpr
                 && m_sema.nodeTargetKinds[lhs] == TargetKind::Local) {
-                m_mutableLocals.insert(m_sema.nodeTargets[lhs]);
+                markMutLocal(m_sema.nodeTargets[lhs]);
             } else if (lhs != kInvalidNode && m_ast.kinds[lhs] != NodeKind::IndexExpr) {
                 // Struct/tuple/array field mutation on a local variable mutates the local slot.
                 const uint32_t root = rootLocalOf(lhs);
                 if (root != 0 && m_sema.types.kindOf(m_sema.locals[root].type) != TypeKind::ViewSlice) {
-                    m_mutableLocals.insert(root);
+                    markMutLocal(root);
                 }
             }
             collectMutatedLocals(lhs);
@@ -688,7 +757,7 @@ private:
                 if (root != 0 && root < m_sema.locals.size()
                     && (argExpr == kInvalidNode || m_ast.kinds[argExpr] == NodeKind::IdentExpr
                         || m_sema.types.kindOf(m_sema.locals[root].type) != TypeKind::ViewSlice)) {
-                    m_mutableLocals.insert(root);
+                    markMutLocal(root);
                 }
             }
             collectMutatedLocals(m_ast.a[n]);
@@ -754,7 +823,7 @@ private:
                     if ((m_ast.flags[bind] & kFlagInout) != 0) {
                         const uint32_t root = rootLocalOf(m_ast.a[bind]);
                         if (root != 0) {
-                            m_mutableLocals.insert(root);
+                            markMutLocal(root);
                         }
                     }
                     collectMutatedLocals(m_ast.a[bind]);
@@ -797,12 +866,12 @@ private:
 
     RvsdgNodeId ensureLocalAlloc(uint32_t localId, TypeId ty, Span sp, NodeId astNode)
     {
-        if (const auto it = m_localAllocNode.find(localId); it != m_localAllocNode.end()) {
-            return it->second;
+        if (localId < m_localAllocNode.size() && m_localAllocNode[localId] != kInvalidRvsdgNode) {
+            return m_localAllocNode[localId];
         }
         const RvsdgNodeId slot =
             m_graph.addNode(m_rootRegion, RvsdgOp::LocalAlloc, ty, sp, astNode, {}, 0, localId, 0, 0);
-        m_localAllocNode[localId] = slot;
+        setLocalAlloc(localId, slot);
         return slot;
     }
 
@@ -877,12 +946,12 @@ private:
         const NodeKind pk = m_ast.kinds[pat];
         if (pk == NodeKind::PatternPath && m_sema.nodeTargetKinds[pat] == TargetKind::Local) {
             const uint32_t lid = m_sema.nodeTargets[pat];
-            if (m_mutableLocals.contains(lid)) {
+            if (isMutLocal(lid)) {
                 (void)ensureLocalAlloc(lid, m_sema.locals[lid].type, m_ast.spans[pat], pat);
                 m_state = m_graph.addNode(region, RvsdgOp::LocalStore, kUnitType, m_ast.spans[pat], pat, {m_state, val},
                                           0, lid, 0, 0);
             } else {
-                m_localSsa[lid] = val;
+                setLocalSsa(lid, val);
             }
             return;
         }
@@ -941,7 +1010,7 @@ private:
             if (m_sema.nodeTargetKinds[st] == TargetKind::Local) {
                 const uint32_t lid = m_sema.nodeTargets[st];
                 if (lid < m_sema.locals.size() && m_sema.locals[lid].isWorkgroup) {
-                    m_mutableLocals.insert(lid);
+                    markMutLocal(lid);
                     (void)ensureLocalAlloc(lid, m_sema.locals[lid].type, m_ast.spans[st], st);
                     return kInvalidRvsdgNode;
                 }
@@ -949,7 +1018,7 @@ private:
             const RvsdgNodeId val = lowerExpr(region, init);
             if (m_sema.nodeTargetKinds[st] == TargetKind::Local && val != kInvalidRvsdgNode) {
                 const uint32_t lid = m_sema.nodeTargets[st];
-                m_mutableLocals.insert(lid);
+                markMutLocal(lid);
                 (void)ensureLocalAlloc(lid, m_sema.locals[lid].type, m_ast.spans[st], st);
                 m_state = m_graph.addNode(region, RvsdgOp::LocalStore, kUnitType, m_ast.spans[st], st, {m_state, val},
                                           0, lid, 0, 0);
@@ -1070,14 +1139,14 @@ private:
                 m_graph.setRegionArgs(thetaReg, {loopState, indVar});
 
                 const RvsdgNodeId savedState = m_state;
-                const auto savedSsa = m_localSsa;
+                const size_t ssaMark = m_ssaTrail.size();
                 m_state = loopState;
                 if (patLocalId != 0) {
-                    m_localSsa[patLocalId] = indVar;
+                    setLocalSsa(patLocalId, indVar);
                 }
                 (void)lowerBlock(thetaReg, body);
                 m_graph.setRegionResults(thetaReg, {m_state});
-                m_localSsa = savedSsa;
+                unwindLocalSsa(ssaMark);
 
                 std::vector<RvsdgNodeId> thetaInputs = {savedState};
                 if (startVal != kInvalidRvsdgNode) {
@@ -1099,18 +1168,18 @@ private:
                 m_graph.addNode(thetaReg, RvsdgOp::StateToken, kUnitType, m_ast.spans[st], st, {});
             m_graph.setRegionArgs(thetaReg, {loopState});
             const RvsdgNodeId savedState = m_state;
-            const auto savedSsa = m_localSsa;
+            const size_t ssaMark = m_ssaTrail.size();
             m_state = loopState;
             if (pat != kInvalidNode && m_ast.kinds[pat] == NodeKind::PatternPath
                 && m_sema.nodeTargetKinds[pat] == TargetKind::Local) {
                 const uint32_t lid = m_sema.nodeTargets[pat];
                 const RvsdgNodeId elemArg = m_graph.addNode(thetaReg, RvsdgOp::RegionArg, m_sema.locals[lid].type,
                                                             m_ast.spans[pat], pat, {}, 0, lid, 0, kRvsdgFlagPure);
-                m_localSsa[lid] = elemArg;
+                setLocalSsa(lid, elemArg);
             }
             (void)lowerBlock(thetaReg, body);
             m_graph.setRegionResults(thetaReg, {m_state});
-            m_localSsa = savedSsa;
+            unwindLocalSsa(ssaMark);
             std::vector<RvsdgNodeId> thetaInputs = {savedState};
             if (iterVal != kInvalidRvsdgNode) {
                 thetaInputs.push_back(iterVal);
@@ -1192,11 +1261,11 @@ private:
             const TargetKind tk = m_sema.nodeTargetKinds[id];
             if (tk == TargetKind::Local) {
                 const uint32_t lid = m_sema.nodeTargets[id];
-                if (m_mutableLocals.contains(lid)) {
+                if (isMutLocal(lid)) {
                     return m_graph.addNode(region, RvsdgOp::LocalLoad, ty, sp, id, {m_state}, 0, lid, 0, 0);
                 }
-                if (const auto it = m_localSsa.find(lid); it != m_localSsa.end()) {
-                    return it->second;
+                if (lid < m_localSsa.size() && m_localSsa[lid] != kInvalidRvsdgNode) {
+                    return m_localSsa[lid];
                 }
                 return m_graph.addNode(region, RvsdgOp::LocalLoad, ty, sp, id, {m_state}, 0, lid, 0, 0);
             }
@@ -1262,7 +1331,7 @@ private:
                 m_graph.setRegionSubregions(gammaReg, {thenReg, elseReg});
 
                 const RvsdgNodeId savedState = m_state;
-                const auto savedSsa = m_localSsa;
+                const size_t ssaMark = m_ssaTrail.size();
 
                 const RvsdgNodeId thenSt = m_graph.addNode(thenReg, RvsdgOp::StateToken, kUnitType, sp, id, {});
                 m_graph.setRegionArgs(thenReg, {thenSt});
@@ -1280,7 +1349,7 @@ private:
                 }
                 m_graph.setRegionResults(thenReg, thenRes);
 
-                m_localSsa = savedSsa;
+                unwindLocalSsa(ssaMark);
                 const RvsdgNodeId elseSt = m_graph.addNode(elseReg, RvsdgOp::StateToken, kUnitType, sp, id, {});
                 m_graph.setRegionArgs(elseReg, {elseSt});
                 m_state = elseSt;
@@ -1297,7 +1366,7 @@ private:
                 }
                 m_graph.setRegionResults(elseReg, elseRes);
 
-                m_localSsa = savedSsa;
+                unwindLocalSsa(ssaMark);
                 const RvsdgNodeId gammaNode =
                     m_graph.addNode(region, RvsdgOp::Gamma, kBoolType, sp, id, {lv, savedState}, 0, gammaReg, 0, 0);
                 m_graph.regionOwnerNodes[gammaReg] = gammaNode;
@@ -1525,7 +1594,7 @@ private:
             m_graph.setRegionSubregions(gammaReg, {thenReg, elseReg});
 
             const RvsdgNodeId savedState = m_state;
-            const auto savedSsa = m_localSsa;
+            const size_t ssaMark = m_ssaTrail.size();
 
             const RvsdgNodeId thenSt = m_graph.addNode(thenReg, RvsdgOp::StateToken, kUnitType, sp, id, {});
             m_graph.setRegionArgs(thenReg, {thenSt});
@@ -1537,7 +1606,7 @@ private:
             }
             m_graph.setRegionResults(thenReg, thenRes);
 
-            m_localSsa = savedSsa;
+            unwindLocalSsa(ssaMark);
             const RvsdgNodeId elseSt = m_graph.addNode(elseReg, RvsdgOp::StateToken, kUnitType, sp, id, {});
             m_graph.setRegionArgs(elseReg, {elseSt});
             m_state = elseSt;
@@ -1555,7 +1624,7 @@ private:
             }
             m_graph.setRegionResults(elseReg, elseRes);
 
-            m_localSsa = savedSsa;
+            unwindLocalSsa(ssaMark);
             const RvsdgNodeId gammaNode =
                 m_graph.addNode(region, RvsdgOp::Gamma, ty, sp, id, {condVal, savedState}, 0, gammaReg, 0, 0);
             m_graph.regionOwnerNodes[gammaReg] = gammaNode;
@@ -1570,11 +1639,11 @@ private:
             const RvsdgNodeId loopState = m_graph.addNode(thetaReg, RvsdgOp::StateToken, kUnitType, sp, id, {});
             m_graph.setRegionArgs(thetaReg, {loopState});
             const RvsdgNodeId savedState = m_state;
-            const auto savedSsa = m_localSsa;
+            const size_t ssaMark = m_ssaTrail.size();
             m_state = loopState;
             (void)lowerBlock(thetaReg, m_ast.a[id]);
             m_graph.setRegionResults(thetaReg, {m_state});
-            m_localSsa = savedSsa;
+            unwindLocalSsa(ssaMark);
             const RvsdgNodeId thetaNode =
                 m_graph.addNode(region, RvsdgOp::Theta, ty, sp, id, {savedState}, 0, thetaReg, 0, 0);
             m_graph.regionOwnerNodes[thetaReg] = thetaNode;
@@ -1868,19 +1937,21 @@ struct GvnKeyHash
 class GvnConstFoldPass
 {
 public:
-    GvnConstFoldPass(RvsdgGraph& graph, const TypePool& types, bool exactFp)
+    GvnConstFoldPass(RvsdgGraph& graph, const TypePool& types)
         : m_graph(graph)
         , m_types(types)
-        , m_exactFp(exactFp)
-        , m_repl(graph.nodeOps.size(), kInvalidRvsdgNode)
-        , m_knownZero(graph.nodeOps.size(), 0ULL)
-        , m_knownOne(graph.nodeOps.size(), 0ULL)
-        , m_minSignBits(graph.nodeOps.size(), 1U)
     {
     }
 
-    void run(RvsdgRegionId root, uint32_t& cseEliminated, uint32_t& constFolded)
+    void run(RvsdgRegionId root, size_t nodeBase, bool exactFp, uint32_t& cseEliminated, uint32_t& constFolded)
     {
+        m_exactFp = exactFp;
+        m_nodeBase = nodeBase;
+        const size_t count = m_graph.nodeOps.size() - nodeBase;
+        m_repl.assign(count, kInvalidRvsdgNode);
+        m_knownZero.assign(count, 0ULL);
+        m_knownOne.assign(count, 0ULL);
+        m_minSignBits.assign(count, 1U);
         std::vector<std::unordered_map<GvnKey, RvsdgNodeId, GvnKeyHash>> scopes;
         visitRegion(root, scopes, cseEliminated, constFolded);
     }
@@ -1889,15 +1960,63 @@ private:
     RvsdgGraph& m_graph;
     const TypePool& m_types;
     bool m_exactFp = false;
+    size_t m_nodeBase = 0;
     std::vector<RvsdgNodeId> m_repl;
     std::vector<uint64_t> m_knownZero;
     std::vector<uint64_t> m_knownOne;
     std::vector<uint32_t> m_minSignBits;
 
+    uint64_t kzOf(RvsdgNodeId n) const
+    {
+        if (n >= m_nodeBase) {
+            const size_t rel = static_cast<size_t>(n) - m_nodeBase;
+            if (rel < m_knownZero.size()) {
+                return m_knownZero[rel];
+            }
+        }
+        return 0ULL;
+    }
+
+    uint64_t koOf(RvsdgNodeId n) const
+    {
+        if (n >= m_nodeBase) {
+            const size_t rel = static_cast<size_t>(n) - m_nodeBase;
+            if (rel < m_knownOne.size()) {
+                return m_knownOne[rel];
+            }
+        }
+        return 0ULL;
+    }
+
+    uint32_t sbOf(RvsdgNodeId n) const
+    {
+        if (n >= m_nodeBase) {
+            const size_t rel = static_cast<size_t>(n) - m_nodeBase;
+            if (rel < m_minSignBits.size()) {
+                return m_minSignBits[rel];
+            }
+        }
+        return 1U;
+    }
+
+    void setRepl(RvsdgNodeId n, RvsdgNodeId target)
+    {
+        if (n >= m_nodeBase) {
+            const size_t rel = static_cast<size_t>(n) - m_nodeBase;
+            if (rel < m_repl.size()) {
+                m_repl[rel] = target;
+            }
+        }
+    }
+
     RvsdgNodeId resolve(RvsdgNodeId n) const
     {
-        while (n != kInvalidRvsdgNode && n < m_repl.size() && m_repl[n] != kInvalidRvsdgNode) {
-            n = m_repl[n];
+        while (n != kInvalidRvsdgNode && n >= m_nodeBase) {
+            const size_t rel = static_cast<size_t>(n) - m_nodeBase;
+            if (rel >= m_repl.size() || m_repl[rel] == kInvalidRvsdgNode) {
+                break;
+            }
+            n = m_repl[rel];
         }
         return n;
     }
@@ -2427,7 +2546,11 @@ private:
 
     void updateKnownBits(RvsdgNodeId n)
     {
-        if (n >= m_knownZero.size()) {
+        if (n < m_nodeBase) {
+            return;
+        }
+        const size_t rel = static_cast<size_t>(n) - m_nodeBase;
+        if (rel >= m_knownZero.size()) {
             return;
         }
         const TypeId ty = m_graph.nodeTypes[n];
@@ -2458,26 +2581,30 @@ private:
         } else if (op == RvsdgOp::BitAnd && ic == 2U) {
             const RvsdgNodeId a = m_graph.inputPool[is];
             const RvsdgNodeId b = m_graph.inputPool[is + 1U];
-            kz = (m_knownZero[a] | m_knownZero[b]) & mask;
-            ko = (m_knownOne[a] & m_knownOne[b]) & mask;
+            kz = (kzOf(a) | kzOf(b)) & mask;
+            ko = (koOf(a) & koOf(b)) & mask;
         } else if (op == RvsdgOp::BitOr && ic == 2U) {
             const RvsdgNodeId a = m_graph.inputPool[is];
             const RvsdgNodeId b = m_graph.inputPool[is + 1U];
-            kz = (m_knownZero[a] & m_knownZero[b]) & mask;
-            ko = (m_knownOne[a] | m_knownOne[b]) & mask;
+            kz = (kzOf(a) & kzOf(b)) & mask;
+            ko = (koOf(a) | koOf(b)) & mask;
         } else if (op == RvsdgOp::BitXor && ic == 2U) {
             const RvsdgNodeId a = m_graph.inputPool[is];
             const RvsdgNodeId b = m_graph.inputPool[is + 1U];
-            kz = ((m_knownZero[a] & m_knownZero[b]) | (m_knownOne[a] & m_knownOne[b])) & mask;
-            ko = ((m_knownZero[a] & m_knownOne[b]) | (m_knownOne[a] & m_knownZero[b])) & mask;
+            const uint64_t kza = kzOf(a);
+            const uint64_t kzb = kzOf(b);
+            const uint64_t koa = koOf(a);
+            const uint64_t kob = koOf(b);
+            kz = ((kza & kzb) | (koa & kob)) & mask;
+            ko = ((kza & kob) | (koa & kzb)) & mask;
         } else if (op == RvsdgOp::Shl && ic == 2U) {
             const RvsdgNodeId a = m_graph.inputPool[is];
             const RvsdgNodeId b = m_graph.inputPool[is + 1U];
             if (m_graph.nodeOps[b] == RvsdgOp::ConstInt) {
                 const uint32_t sh = static_cast<uint32_t>(m_graph.nodeImmU64[b]) & (bits - 1U);
                 const uint64_t lowM = (sh == 0U) ? 0ULL : ((1ULL << sh) - 1ULL);
-                kz = ((m_knownZero[a] << sh) | lowM) & mask;
-                ko = (m_knownOne[a] << sh) & mask;
+                kz = ((kzOf(a) << sh) | lowM) & mask;
+                ko = (koOf(a) << sh) & mask;
             }
         } else if (op == RvsdgOp::Shr && ic == 2U) {
             const RvsdgNodeId a = m_graph.inputPool[is];
@@ -2485,16 +2612,18 @@ private:
             if (m_graph.nodeOps[b] == RvsdgOp::ConstInt) {
                 const uint32_t sh = static_cast<uint32_t>(m_graph.nodeImmU64[b]) & (bits - 1U);
                 const uint64_t hiM = topKMask(bits, sh);
+                const uint64_t kza = kzOf(a);
+                const uint64_t koa = koOf(a);
                 if (!isSigned) {
-                    kz = ((m_knownZero[a] >> sh) | hiM) & mask;
-                    ko = (m_knownOne[a] >> sh) & mask;
+                    kz = ((kza >> sh) | hiM) & mask;
+                    ko = (koa >> sh) & mask;
                 } else {
                     const uint64_t sbit = 1ULL << (bits - 1U);
-                    const uint64_t fillZ = ((m_knownZero[a] & sbit) != 0ULL) ? hiM : 0ULL;
-                    const uint64_t fillO = ((m_knownOne[a] & sbit) != 0ULL) ? hiM : 0ULL;
-                    kz = ((m_knownZero[a] >> sh) | fillZ) & mask;
-                    ko = ((m_knownOne[a] >> sh) | fillO) & mask;
-                    sb = std::min(bits, m_minSignBits[a] + sh);
+                    const uint64_t fillZ = ((kza & sbit) != 0ULL) ? hiM : 0ULL;
+                    const uint64_t fillO = ((koa & sbit) != 0ULL) ? hiM : 0ULL;
+                    kz = ((kza >> sh) | fillZ) & mask;
+                    ko = ((koa >> sh) | fillO) & mask;
+                    sb = std::min(bits, sbOf(a) + sh);
                 }
             }
         } else if (op == RvsdgOp::CastFrom && ic == 1U) {
@@ -2505,53 +2634,55 @@ private:
                 if (srcBits > 0U && srcBits < bits) {
                     const uint64_t srcMask = maskForBits(srcBits);
                     const uint64_t hiM = mask & (~srcMask);
+                    const uint64_t kza = kzOf(a);
+                    const uint64_t koa = koOf(a);
                     if (!m_types.isSignedInt(srcTy)) {
-                        kz = (m_knownZero[a] & srcMask) | hiM;
-                        ko = m_knownOne[a] & srcMask;
+                        kz = (kza & srcMask) | hiM;
+                        ko = koa & srcMask;
                     } else {
                         const uint64_t sbit = 1ULL << (srcBits - 1U);
-                        const uint64_t fillZ = ((m_knownZero[a] & sbit) != 0ULL) ? hiM : 0ULL;
-                        const uint64_t fillO = ((m_knownOne[a] & sbit) != 0ULL) ? hiM : 0ULL;
-                        kz = (m_knownZero[a] & srcMask) | fillZ;
-                        ko = (m_knownOne[a] & srcMask) | fillO;
-                        sb = std::min(bits, (bits - srcBits) + m_minSignBits[a]);
+                        const uint64_t fillZ = ((kza & sbit) != 0ULL) ? hiM : 0ULL;
+                        const uint64_t fillO = ((koa & sbit) != 0ULL) ? hiM : 0ULL;
+                        kz = (kza & srcMask) | fillZ;
+                        ko = (koa & srcMask) | fillO;
+                        sb = std::min(bits, (bits - srcBits) + sbOf(a));
                     }
                 }
             }
         } else if (op == RvsdgOp::BitNot && ic == 1U) {
             const RvsdgNodeId a = m_graph.inputPool[is];
-            kz = m_knownOne[a] & mask;
-            ko = m_knownZero[a] & mask;
+            kz = koOf(a) & mask;
+            ko = kzOf(a) & mask;
         } else if (op == RvsdgOp::CastTrunc && ic == 1U) {
             const RvsdgNodeId a = m_graph.inputPool[is];
             const TypeId srcTy = m_graph.nodeTypes[a];
             if (m_types.isInt(srcTy)) {
-                kz = m_knownZero[a] & mask;
-                ko = m_knownOne[a] & mask;
+                kz = kzOf(a) & mask;
+                ko = koOf(a) & mask;
             }
         } else if (!isSigned && (op == RvsdgOp::Add || op == RvsdgOp::WrapAdd) && ic == 2U) {
             const RvsdgNodeId a = m_graph.inputPool[is];
             const RvsdgNodeId b = m_graph.inputPool[is + 1U];
-            const uint64_t uMaxA = (~m_knownZero[a]) & mask;
-            const uint64_t uMaxB = (~m_knownZero[b]) & mask;
+            const uint64_t uMaxA = (~kzOf(a)) & mask;
+            const uint64_t uMaxB = (~kzOf(b)) & mask;
             if (uMaxA <= mask - uMaxB) {
                 kz = knownZeroAboveMax(uMaxA + uMaxB, bits);
                 if ((uMaxA & uMaxB) == 0ULL) {
-                    ko = (m_knownOne[a] | m_knownOne[b]) & mask;
+                    ko = (koOf(a) | koOf(b)) & mask;
                 }
             }
         } else if (!isSigned && op == RvsdgOp::SatAdd && ic == 2U) {
             const RvsdgNodeId a = m_graph.inputPool[is];
             const RvsdgNodeId b = m_graph.inputPool[is + 1U];
-            const uint64_t uMaxA = (~m_knownZero[a]) & mask;
-            const uint64_t uMaxB = (~m_knownZero[b]) & mask;
+            const uint64_t uMaxA = (~kzOf(a)) & mask;
+            const uint64_t uMaxB = (~kzOf(b)) & mask;
             const uint64_t sumMax = (uMaxA > mask - uMaxB) ? mask : (uMaxA + uMaxB);
             kz = knownZeroAboveMax(sumMax, bits);
         } else if (!isSigned && op == RvsdgOp::SatSub && ic == 2U) {
             const RvsdgNodeId a = m_graph.inputPool[is];
             const RvsdgNodeId b = m_graph.inputPool[is + 1U];
-            const uint64_t uMaxA = (~m_knownZero[a]) & mask;
-            const uint64_t uMinB = m_knownOne[b] & mask;
+            const uint64_t uMaxA = (~kzOf(a)) & mask;
+            const uint64_t uMinB = koOf(b) & mask;
             const uint64_t diffMax = (uMaxA >= uMinB) ? (uMaxA - uMinB) : 0ULL;
             kz = knownZeroAboveMax(diffMax, bits);
         } else if (!isSigned && (op == RvsdgOp::Div || op == RvsdgOp::DivOr) && ic >= 2U) {
@@ -2580,9 +2711,9 @@ private:
         }
         sb = std::min(sb, bits);
 
-        m_knownZero[n] = kz;
-        m_knownOne[n] = ko;
-        m_minSignBits[n] = sb;
+        m_knownZero[rel] = kz;
+        m_knownOne[rel] = ko;
+        m_minSignBits[rel] = sb;
     }
 
     void seedThetaKnownBits(RvsdgRegionId thetaReg)
@@ -2593,7 +2724,12 @@ private:
         const RvsdgNodeId startN = m_graph.regionLoopStart[thetaReg];
         const RvsdgNodeId endN = m_graph.regionLoopEnd[thetaReg];
         const RvsdgNodeId varN = m_graph.regionLoopVarNode[thetaReg];
-        if (startN == kInvalidRvsdgNode || endN == kInvalidRvsdgNode || varN == kInvalidRvsdgNode) {
+        if (startN == kInvalidRvsdgNode || endN == kInvalidRvsdgNode || varN == kInvalidRvsdgNode
+            || varN < m_nodeBase) {
+            return;
+        }
+        const size_t vrel = static_cast<size_t>(varN) - m_nodeBase;
+        if (vrel >= m_knownZero.size()) {
             return;
         }
         if (m_graph.nodeOps[startN] != RvsdgOp::ConstInt || m_graph.nodeOps[endN] != RvsdgOp::ConstInt) {
@@ -2617,9 +2753,9 @@ private:
             }
             const uint64_t maxV = inc ? eu : ((eu > 0ULL) ? (eu - 1ULL) : 0ULL);
             const uint64_t kz = knownZeroAboveMax(maxV, bits);
-            m_knownZero[varN] = kz;
+            m_knownZero[vrel] = kz;
             const uint32_t lz = countLeadingSetBitsInWidth(kz, bits);
-            m_minSignBits[varN] = std::max(1U, lz);
+            m_minSignBits[vrel] = std::max(1U, lz);
         } else {
             const int64_t ss = signExtend(m_graph.nodeImmU64[startN], bits);
             const int64_t es = signExtend(m_graph.nodeImmU64[endN], bits);
@@ -2628,15 +2764,15 @@ private:
             }
             const int64_t maxS = inc ? es : ((es > 0) ? (es - 1) : 0);
             const uint64_t kz = knownZeroAboveMax(static_cast<uint64_t>(maxS), bits);
-            m_knownZero[varN] = kz;
+            m_knownZero[vrel] = kz;
             const uint32_t lz = countLeadingSetBitsInWidth(kz, bits);
-            m_minSignBits[varN] = std::max(1U, lz);
+            m_minSignBits[vrel] = std::max(1U, lz);
         }
     }
 
     uint8_t replaceNodeWith(RvsdgNodeId cur, RvsdgNodeId target)
     {
-        m_repl[cur] = target;
+        setRepl(cur, target);
         m_graph.nodeFlags[cur] |= kRvsdgFlagDead;
         m_graph.unlinkNode(cur);
         return 2U;
@@ -2715,10 +2851,10 @@ private:
                         const uint32_t abits = intBitWidth(m_types, argTy);
                         if (abits > 0U) {
                             const uint64_t amask = maskForBits(abits);
-                            const uint64_t lkz = m_knownZero[lhs] & amask;
-                            const uint64_t lko = m_knownOne[lhs] & amask;
-                            const uint64_t rkz = m_knownZero[rhs] & amask;
-                            const uint64_t rko = m_knownOne[rhs] & amask;
+                            const uint64_t lkz = kzOf(lhs) & amask;
+                            const uint64_t lko = koOf(lhs) & amask;
+                            const uint64_t rkz = kzOf(rhs) & amask;
+                            const uint64_t rko = koOf(rhs) & amask;
                             if ((op == RvsdgOp::Eq || op == RvsdgOp::Ne) && (((lkz & rko) | (lko & rkz)) != 0ULL)) {
                                 mutateToConstBool(n, op == RvsdgOp::Ne);
                                 return 1U;
@@ -2854,8 +2990,8 @@ private:
                     mutateToConstInt(n, mask, false);
                     return 1U;
                 }
-                const uint64_t uMaxL = (~m_knownZero[lhs]) & mask;
-                const uint64_t uMaxR = (~m_knownZero[rhs]) & mask;
+                const uint64_t uMaxL = (~kzOf(lhs)) & mask;
+                const uint64_t uMaxR = (~kzOf(rhs)) & mask;
                 if (uMaxL <= mask - uMaxR) {
                     m_graph.nodeOps[n] = RvsdgOp::WrapAdd;
                     return 1U;
@@ -2887,8 +3023,8 @@ private:
                     mutateToConstInt(n, 0ULL, false);
                     return 1U;
                 }
-                const uint64_t uMinL = m_knownOne[lhs] & mask;
-                const uint64_t uMaxR = (~m_knownZero[rhs]) & mask;
+                const uint64_t uMinL = koOf(lhs) & mask;
+                const uint64_t uMaxR = (~kzOf(rhs)) & mask;
                 if (uMinL >= uMaxR) {
                     m_graph.nodeOps[n] = RvsdgOp::WrapSub;
                     return 1U;
@@ -2921,7 +3057,7 @@ private:
             if (rhsConst && isPowerOfTwoGt1(rc)) {
                 const uint32_t k = ctzU64(rc);
                 const uint64_t topM = topKMask(bits, k);
-                if (op == RvsdgOp::WrapMul || (!isSigned && (m_knownZero[lhs] & topM) == topM)) {
+                if (op == RvsdgOp::WrapMul || (!isSigned && (kzOf(lhs) & topM) == topM)) {
                     const RvsdgNodeId cnode = insertConstIntBefore(reg, n, ty, sp, k, isSigned, scopes);
                     updateKnownBits(cnode);
                     m_graph.nodeOps[n] = RvsdgOp::Shl;
@@ -2934,7 +3070,7 @@ private:
             if (lhsConst && isPowerOfTwoGt1(lc)) {
                 const uint32_t k = ctzU64(lc);
                 const uint64_t topM = topKMask(bits, k);
-                if (op == RvsdgOp::WrapMul || (!isSigned && (m_knownZero[rhs] & topM) == topM)) {
+                if (op == RvsdgOp::WrapMul || (!isSigned && (kzOf(rhs) & topM) == topM)) {
                     const RvsdgNodeId cnode = insertConstIntBefore(reg, n, ty, sp, k, isSigned, scopes);
                     updateKnownBits(cnode);
                     m_graph.nodeOps[n] = RvsdgOp::Shl;
@@ -2961,14 +3097,14 @@ private:
             if (lhs == rhs) {
                 return replaceNodeWith(n, lhs);
             }
-            if (((m_knownZero[lhs] | m_knownZero[rhs]) & mask) == mask) {
+            if (((kzOf(lhs) | kzOf(rhs)) & mask) == mask) {
                 mutateToConstInt(n, 0ULL, isSigned);
                 return 1U;
             }
-            if (rhsConst && ((m_knownZero[lhs] & (~rc & mask)) == (~rc & mask))) {
+            if (rhsConst && ((kzOf(lhs) & (~rc & mask)) == (~rc & mask))) {
                 return replaceNodeWith(n, lhs);
             }
-            if (lhsConst && ((m_knownZero[rhs] & (~lc & mask)) == (~lc & mask))) {
+            if (lhsConst && ((kzOf(rhs) & (~lc & mask)) == (~lc & mask))) {
                 return replaceNodeWith(n, rhs);
             }
             return 0U;
@@ -2988,14 +3124,14 @@ private:
             if (lhs == rhs) {
                 return replaceNodeWith(n, lhs);
             }
-            if (((m_knownOne[lhs] | m_knownOne[rhs]) & mask) == mask) {
+            if (((koOf(lhs) | koOf(rhs)) & mask) == mask) {
                 mutateToConstInt(n, mask, isSigned);
                 return 1U;
             }
-            if (rhsConst && ((m_knownOne[lhs] & rc) == rc)) {
+            if (rhsConst && ((koOf(lhs) & rc) == rc)) {
                 return replaceNodeWith(n, lhs);
             }
-            if (lhsConst && ((m_knownOne[rhs] & lc) == lc)) {
+            if (lhsConst && ((koOf(rhs) & lc) == lc)) {
                 return replaceNodeWith(n, rhs);
             }
             return 0U;
@@ -3102,10 +3238,10 @@ private:
                     if (k0 == k1 && k0 > 0U) {
                         if (!isSigned) {
                             const uint64_t topM = topKMask(bits, k0);
-                            if ((m_knownZero[innerX] & topM) == topM) {
+                            if ((kzOf(innerX) & topM) == topM) {
                                 return replaceNodeWith(n, innerX);
                             }
-                        } else if (m_minSignBits[innerX] >= (k0 + 1U)) {
+                        } else if (sbOf(innerX) >= (k0 + 1U)) {
                             return replaceNodeWith(n, innerX);
                         }
                     }
@@ -3195,7 +3331,7 @@ private:
                     }
                 }
                 if (existing != kInvalidRvsdgNode) {
-                    m_repl[cur] = existing;
+                    setRepl(cur, existing);
                     m_graph.nodeFlags[cur] |= kRvsdgFlagDead;
                     m_graph.unlinkNode(cur);
                     if (!isConstOp(curOp)) {
@@ -3224,7 +3360,7 @@ struct BoundFact
 class BcePass
 {
 public:
-    BcePass(RvsdgGraph& graph, const TypePool& types, const std::unordered_set<uint32_t>& mutatedLocals,
+    BcePass(RvsdgGraph& graph, const TypePool& types, const std::vector<uint8_t>& mutatedLocals,
             std::unordered_set<NodeId>& provenAstNodes)
         : m_graph(graph)
         , m_types(types)
@@ -3233,18 +3369,44 @@ public:
     {
     }
 
-    void run(RvsdgRegionId root, uint32_t& bceEliminated)
+    void run(RvsdgRegionId root, size_t nodeBase, uint32_t& bceEliminated)
     {
-        std::vector<BoundFact> facts;
-        std::unordered_set<RvsdgNodeId> nonNeg;
-        visitRegion(root, facts, nonNeg, bceEliminated);
+        m_nodeBase = nodeBase;
+        m_facts.clear();
+        m_nonNeg.assign(m_graph.nodeOps.size() - nodeBase, 0);
+        m_nonNegTrail.clear();
+        visitRegion(root, bceEliminated);
     }
 
 private:
     RvsdgGraph& m_graph;
     const TypePool& m_types;
-    const std::unordered_set<uint32_t>& m_mutatedLocals;
+    const std::vector<uint8_t>& m_mutatedLocals;
     std::unordered_set<NodeId>& m_provenAstNodes;
+    size_t m_nodeBase = 0;
+    std::vector<BoundFact> m_facts;
+    std::vector<uint8_t> m_nonNeg;
+    std::vector<std::pair<uint32_t, uint8_t>> m_nonNegTrail;
+
+    void setNonNeg(RvsdgNodeId n, uint8_t val)
+    {
+        if (n >= m_nodeBase) {
+            const size_t rel = static_cast<size_t>(n) - m_nodeBase;
+            if (rel < m_nonNeg.size() && m_nonNeg[rel] != val) {
+                m_nonNegTrail.emplace_back(static_cast<uint32_t>(rel), m_nonNeg[rel]);
+                m_nonNeg[rel] = val;
+            }
+        }
+    }
+
+    void unwindNonNeg(size_t mark)
+    {
+        while (m_nonNegTrail.size() > mark) {
+            const auto [rel, prev] = m_nonNegTrail.back();
+            m_nonNegTrail.pop_back();
+            m_nonNeg[rel] = prev;
+        }
+    }
 
     // Canonicalize an SSA index value by unwrapping widening unsigned casts.
     RvsdgNodeId canonicalVar(RvsdgNodeId n) const
@@ -3280,7 +3442,7 @@ private:
         }
         if (m_graph.nodeOps[base] == RvsdgOp::RegionArg) {
             const uint32_t lid = m_graph.nodeAux[base];
-            if (lid != 0 && m_mutatedLocals.contains(lid)) {
+            if (lid != 0 && lid < m_mutatedLocals.size() && m_mutatedLocals[lid] != 0) {
                 return kInvalidRvsdgNode;
             }
         }
@@ -3327,7 +3489,7 @@ private:
         return true;
     }
 
-    bool isNonNeg(RvsdgNodeId n, const std::unordered_set<RvsdgNodeId>& nonNeg) const
+    bool isNonNeg(RvsdgNodeId n) const
     {
         if (n == kInvalidRvsdgNode) {
             return false;
@@ -3339,7 +3501,12 @@ private:
         if (isConstNonNeg(n, cv)) {
             return true;
         }
-        return nonNeg.contains(canonicalVar(n));
+        const RvsdgNodeId canon = canonicalVar(n);
+        if (canon < m_nodeBase) {
+            return false;
+        }
+        const size_t rel = static_cast<size_t>(canon) - m_nodeBase;
+        return rel < m_nonNeg.size() && m_nonNeg[rel] != 0;
     }
 
     void extractCondFacts(RvsdgNodeId cond, bool positive, std::vector<BoundFact>& outFacts) const
@@ -3443,10 +3610,9 @@ private:
         }
     }
 
-    bool hasSliceBound(RvsdgNodeId vkey, uint32_t sliceLid, bool requireStrict,
-                       const std::vector<BoundFact>& facts) const
+    bool hasSliceBound(RvsdgNodeId vkey, uint32_t sliceLid, bool requireStrict) const
     {
-        for (const auto& f : facts) {
+        for (const auto& f : m_facts) {
             if (f.isSlice && f.varKey == vkey && f.sliceLocal == sliceLid && (!requireStrict || f.strict)) {
                 return true;
             }
@@ -3454,9 +3620,9 @@ private:
         return false;
     }
 
-    bool hasConstBoundLessThan(RvsdgNodeId vkey, uint64_t limit, const std::vector<BoundFact>& facts) const
+    bool hasConstBoundLessThan(RvsdgNodeId vkey, uint64_t limit) const
     {
-        for (const auto& f : facts) {
+        for (const auto& f : m_facts) {
             if (!f.isSlice && f.varKey == vkey) {
                 if (f.strict && f.constBound <= limit) {
                     return true;
@@ -3469,10 +3635,9 @@ private:
         return false;
     }
 
-    bool checkAccessSafe(RvsdgNodeId base, RvsdgNodeId idx, const std::vector<BoundFact>& facts,
-                         const std::unordered_set<RvsdgNodeId>& nonNeg) const
+    bool checkAccessSafe(RvsdgNodeId base, RvsdgNodeId idx) const
     {
-        if (!isNonNeg(idx, nonNeg)) {
+        if (!isNonNeg(idx)) {
             return false;
         }
         const TypeId bt = m_graph.nodeTypes[base];
@@ -3484,20 +3649,20 @@ private:
             if (isConstNonNeg(idx, cv)) {
                 return cv < arrLen;
             }
-            return hasConstBoundLessThan(idxKey, arrLen, facts);
+            return hasConstBoundLessThan(idxKey, arrLen);
         }
 
         const RvsdgNodeId sliceNode = immutableSliceNodeOf(base);
         if (sliceNode != kInvalidRvsdgNode) {
-            return hasSliceBound(idxKey, sliceNode, /*requireStrict=*/true, facts);
+            return hasSliceBound(idxKey, sliceNode, /*requireStrict=*/true);
         }
         return false;
     }
 
-    void visitRegion(RvsdgRegionId reg, std::vector<BoundFact>& facts, std::unordered_set<RvsdgNodeId>& nonNeg,
-                     uint32_t& bceEliminated)
+    void visitRegion(RvsdgRegionId reg, uint32_t& bceEliminated)
     {
-        const size_t savedFactSize = facts.size();
+        const size_t savedFactSize = m_facts.size();
+        const size_t savedNnSize = m_nonNegTrail.size();
         for (RvsdgNodeId cur = m_graph.regionFirstNode[reg]; cur != kInvalidRvsdgNode;
              cur = m_graph.nodeNextInRegion[cur]) {
             const RvsdgOp op = m_graph.nodeOps[cur];
@@ -3506,7 +3671,7 @@ private:
                 if (m_graph.nodeInputCount[cur] >= 3U) {
                     const RvsdgNodeId base = m_graph.inputPool[is + 1U];
                     const RvsdgNodeId idx = m_graph.inputPool[is + 2U];
-                    if (checkAccessSafe(base, idx, facts, nonNeg)) {
+                    if (checkAccessSafe(base, idx)) {
                         m_graph.nodeFlags[cur] |= kRvsdgFlagProvenInBounds;
                         if (m_graph.nodeAstIds[cur] != kInvalidNode) {
                             m_provenAstNodes.insert(m_graph.nodeAstIds[cur]);
@@ -3524,92 +3689,109 @@ private:
                 if (sc >= 2U) {
                     const RvsdgRegionId thenReg = m_graph.subregionPool[ss];
                     const RvsdgRegionId elseReg = m_graph.subregionPool[ss + 1U];
+                    const size_t fmark = m_facts.size();
+                    const size_t nmark = m_nonNegTrail.size();
 
-                    std::vector<BoundFact> thenFacts = facts;
-                    extractCondFacts(cond, /*positive=*/true, thenFacts);
-                    auto thenNonNeg = nonNeg;
-                    visitRegion(thenReg, thenFacts, thenNonNeg, bceEliminated);
+                    extractCondFacts(cond, /*positive=*/true, m_facts);
+                    visitRegion(thenReg, bceEliminated);
+                    m_facts.resize(fmark);
+                    unwindNonNeg(nmark);
 
-                    std::vector<BoundFact> elseFacts = facts;
-                    extractCondFacts(cond, /*positive=*/false, elseFacts);
-                    auto elseNonNeg = nonNeg;
-                    visitRegion(elseReg, elseFacts, elseNonNeg, bceEliminated);
+                    extractCondFacts(cond, /*positive=*/false, m_facts);
+                    visitRegion(elseReg, bceEliminated);
+                    m_facts.resize(fmark);
+                    unwindNonNeg(nmark);
 
                     // Propagate negated condition after an unconditionally terminating branch.
                     if (m_graph.regionTerminates[thenReg] != 0 && m_graph.regionTerminates[elseReg] == 0) {
-                        extractCondFacts(cond, /*positive=*/false, facts);
+                        extractCondFacts(cond, /*positive=*/false, m_facts);
                     } else if (m_graph.regionTerminates[elseReg] != 0 && m_graph.regionTerminates[thenReg] == 0) {
-                        extractCondFacts(cond, /*positive=*/true, facts);
+                        extractCondFacts(cond, /*positive=*/true, m_facts);
                     }
                 }
                 continue;
             }
             if (op == RvsdgOp::Theta) {
                 const RvsdgRegionId thetaReg = m_graph.nodeAux[cur];
-                std::vector<BoundFact> loopFacts = facts;
-                auto loopNonNeg = nonNeg;
+                const size_t fmark = m_facts.size();
+                const size_t nmark = m_nonNegTrail.size();
                 if (m_graph.regionLoopIsCounted[thetaReg] != 0) {
                     const RvsdgNodeId startNode = m_graph.regionLoopStart[thetaReg];
                     const RvsdgNodeId endNode = m_graph.regionLoopEnd[thetaReg];
                     const RvsdgNodeId indVar = m_graph.regionLoopVarNode[thetaReg];
                     const bool inclusive = (m_graph.regionLoopInclusive[thetaReg] != 0);
-                    if (indVar != kInvalidRvsdgNode && isNonNeg(startNode, nonNeg)) {
-                        loopNonNeg.insert(indVar);
+                    if (indVar != kInvalidRvsdgNode && isNonNeg(startNode)) {
+                        setNonNeg(indVar, 1);
                         const RvsdgNodeId endKey = canonicalVar(endNode);
                         if (!inclusive) {
                             if (const RvsdgNodeId sliceNode = sliceLenNodeOf(endNode); sliceNode != kInvalidRvsdgNode) {
-                                loopFacts.push_back(BoundFact{indVar, true, sliceNode, 0, true});
+                                m_facts.push_back(BoundFact{indVar, true, sliceNode, 0, true});
                             }
-                            for (const auto& f : facts) {
+                            for (size_t fi = 0; fi < fmark; ++fi) {
+                                const BoundFact f = m_facts[fi];
                                 if (f.varKey == endKey) {
                                     if (f.isSlice) {
                                         // end <= len(buf) or end < len(buf) implies i < len(buf).
-                                        loopFacts.push_back(BoundFact{indVar, true, f.sliceLocal, 0, true});
+                                        m_facts.push_back(BoundFact{indVar, true, f.sliceLocal, 0, true});
                                     } else {
-                                        loopFacts.push_back(BoundFact{indVar, false, 0, f.constBound, true});
+                                        m_facts.push_back(BoundFact{indVar, false, 0, f.constBound, true});
                                     }
                                 }
                             }
                             uint64_t cv = 0;
                             if (isConstNonNeg(endNode, cv)) {
-                                loopFacts.push_back(BoundFact{indVar, false, 0, cv, true});
+                                m_facts.push_back(BoundFact{indVar, false, 0, cv, true});
                             }
                         } else {
-                            for (const auto& f : facts) {
+                            for (size_t fi = 0; fi < fmark; ++fi) {
+                                const BoundFact f = m_facts[fi];
                                 if (f.varKey == endKey && f.strict) {
                                     if (f.isSlice) {
-                                        loopFacts.push_back(BoundFact{indVar, true, f.sliceLocal, 0, true});
+                                        m_facts.push_back(BoundFact{indVar, true, f.sliceLocal, 0, true});
                                     } else {
-                                        loopFacts.push_back(BoundFact{indVar, false, 0, f.constBound, true});
+                                        m_facts.push_back(BoundFact{indVar, false, 0, f.constBound, true});
                                     }
                                 }
                             }
                             uint64_t cv = 0;
                             if (isConstNonNeg(endNode, cv) && cv < std::numeric_limits<uint64_t>::max()) {
-                                loopFacts.push_back(BoundFact{indVar, false, 0, cv + 1ULL, true});
+                                m_facts.push_back(BoundFact{indVar, false, 0, cv + 1ULL, true});
                             }
                         }
                     }
                 }
-                visitRegion(thetaReg, loopFacts, loopNonNeg, bceEliminated);
+                visitRegion(thetaReg, bceEliminated);
+                m_facts.resize(fmark);
+                unwindNonNeg(nmark);
                 continue;
             }
         }
-        facts.resize(savedFactSize);
+        m_facts.resize(savedFactSize);
+        unwindNonNeg(savedNnSize);
     }
 };
 
-void runDce(RvsdgGraph& graph, const TypePool& types, RvsdgRegionId root, uint32_t& dceEliminated,
-            uint32_t& liveNodeCount, uint32_t& regionCount)
+struct DceScratch
 {
-    std::vector<uint8_t> live(graph.nodeOps.size(), 0);
+    std::vector<uint8_t> live;
     std::vector<RvsdgNodeId> worklist;
     std::vector<RvsdgRegionId> regions;
+};
+
+void runDce(RvsdgGraph& graph, const TypePool& types, RvsdgRegionId root, size_t nodeBase, DceScratch& scratch,
+            uint32_t& dceEliminated, uint32_t& liveNodeCount, uint32_t& regionCount)
+{
+    scratch.live.assign(graph.nodeOps.size() - nodeBase, 0);
+    scratch.worklist.clear();
+    scratch.regions.clear();
 
     auto mark = [&](RvsdgNodeId n) {
-        if (n != kInvalidRvsdgNode && n < live.size() && live[n] == 0 && (graph.nodeFlags[n] & kRvsdgFlagDead) == 0) {
-            live[n] = 1;
-            worklist.push_back(n);
+        if (n != kInvalidRvsdgNode && n >= nodeBase) {
+            const size_t rel = static_cast<size_t>(n) - nodeBase;
+            if (rel < scratch.live.size() && scratch.live[rel] == 0 && (graph.nodeFlags[n] & kRvsdgFlagDead) == 0) {
+                scratch.live[rel] = 1;
+                scratch.worklist.push_back(n);
+            }
         }
     };
 
@@ -3617,7 +3799,7 @@ void runDce(RvsdgGraph& graph, const TypePool& types, RvsdgRegionId root, uint32
         if (reg == kInvalidRvsdgRegion) {
             return;
         }
-        regions.push_back(reg);
+        scratch.regions.push_back(reg);
         const uint32_t as = graph.regionArgStart[reg];
         const uint32_t ac = graph.regionArgCount[reg];
         for (uint32_t i = 0; i < ac; ++i) {
@@ -3642,7 +3824,7 @@ void runDce(RvsdgGraph& graph, const TypePool& types, RvsdgRegionId root, uint32
             }
             if (op == RvsdgOp::Gamma) {
                 const RvsdgRegionId greg = graph.nodeAux[n];
-                regions.push_back(greg);
+                scratch.regions.push_back(greg);
                 mark(graph.regionPredNode[greg]);
                 const uint32_t ss = graph.regionSubStart[greg];
                 const uint32_t sc = graph.regionSubCount[greg];
@@ -3657,9 +3839,9 @@ void runDce(RvsdgGraph& graph, const TypePool& types, RvsdgRegionId root, uint32
 
     collectRegions(collectRegions, root);
 
-    while (!worklist.empty()) {
-        const RvsdgNodeId n = worklist.back();
-        worklist.pop_back();
+    while (!scratch.worklist.empty()) {
+        const RvsdgNodeId n = scratch.worklist.back();
+        scratch.worklist.pop_back();
         const uint32_t is = graph.nodeInputStart[n];
         const uint32_t ic = graph.nodeInputCount[n];
         for (uint32_t i = 0; i < ic; ++i) {
@@ -3667,13 +3849,15 @@ void runDce(RvsdgGraph& graph, const TypePool& types, RvsdgRegionId root, uint32
         }
     }
 
-    regionCount = static_cast<uint32_t>(regions.size());
+    regionCount = static_cast<uint32_t>(scratch.regions.size());
     liveNodeCount = 0;
-    for (RvsdgRegionId reg : regions) {
+    for (RvsdgRegionId reg : scratch.regions) {
         RvsdgNodeId cur = graph.regionFirstNode[reg];
         while (cur != kInvalidRvsdgNode) {
             const RvsdgNodeId next = graph.nodeNextInRegion[cur];
-            if (live[cur] == 0) {
+            const bool isLive = (cur >= nodeBase) && ((static_cast<size_t>(cur) - nodeBase) < scratch.live.size())
+                && (scratch.live[static_cast<size_t>(cur) - nodeBase] != 0);
+            if (!isLive) {
                 graph.nodeFlags[cur] |= kRvsdgFlagDead;
                 graph.unlinkNode(cur);
                 ++dceEliminated;
@@ -3691,21 +3875,24 @@ RvsdgModule buildAndOptimizeRvsdg(const AstPool& ast, const StringPool& strings,
 {
     RvsdgModule mod;
     RvsdgBuilder builder(ast, strings, sema, mod.graph);
+    GvnConstFoldPass gvn(mod.graph, sema.types);
+    BcePass bce(mod.graph, sema.types, builder.mutatedLocals(), mod.provenInBoundsAstNodes);
+    DceScratch dceScratch;
     for (uint32_t fnIdx = 0; fnIdx < sema.fns.size(); ++fnIdx) {
         const auto& fn = sema.fns[fnIdx];
         if (!fn.hasBody || fn.declNode == kInvalidNode || fn.isExternC || fn.isCppBridge || fn.isOverlayWrapper) {
             continue;
         }
+        const size_t fnNodeBase = mod.graph.nodeOps.size();
         RvsdgFunction rf = builder.lowerFunction(fnIdx);
 
         const bool exactFp = fn.isKernel && (sema.kernels[fn.kernelIdx].fpMode == KernelFpMode::Exact);
-        GvnConstFoldPass gvn(mod.graph, sema.types, exactFp);
-        gvn.run(rf.rootRegion, rf.cseEliminated, rf.constFolded);
+        gvn.run(rf.rootRegion, fnNodeBase, exactFp, rf.cseEliminated, rf.constFolded);
 
-        BcePass bce(mod.graph, sema.types, builder.mutatedLocals(), mod.provenInBoundsAstNodes);
-        bce.run(rf.rootRegion, rf.bceEliminated);
+        bce.run(rf.rootRegion, fnNodeBase, rf.bceEliminated);
 
-        runDce(mod.graph, sema.types, rf.rootRegion, rf.dceEliminated, rf.liveNodeCount, rf.regionCount);
+        runDce(mod.graph, sema.types, rf.rootRegion, fnNodeBase, dceScratch, rf.dceEliminated, rf.liveNodeCount,
+               rf.regionCount);
 
         mod.totalCseEliminated += rf.cseEliminated;
         mod.totalConstFolded += rf.constFolded;

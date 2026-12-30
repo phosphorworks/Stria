@@ -162,6 +162,15 @@ const PROP_SHARE_VALID: u32 = 4096u32
 const PROP_SHARE_VAL: u32 = 8192u32
 const PROP_FLAT_VALID: u32 = 16384u32
 const PROP_FLAT_VAL: u32 = 32768u32
+const PROP_CPTR_VALID: u32 = 65536u32
+const PROP_CPTR_VAL: u32 = 131072u32
+const PROP_NON_ESCAPING_FN_VALID: u32 = 262144u32
+const PROP_NON_ESCAPING_FN_VAL: u32 = 524288u32
+const PROP_TEMP_ARENA_VALID: u32 = 1048576u32
+const PROP_TEMP_ARENA_VAL: u32 = 2097152u32
+
+const STRUCT_FLAG_HAS_PADDING: u8 = 1u8
+const STRUCT_FLAG_HAS_STRIDED_STD140: u8 = 2u8
 
 const FIXED_INSERT_OK: u8 = 0u8
 const FIXED_INSERT_CYCLE: u8 = 1u8
@@ -417,6 +426,23 @@ pub struct TypePool {
     prop_cache_epoch: u64,
     prop_cache: Vec[u32],
 
+    layout_cache_epoch: u64,
+    layout_cache_ptr_size: u64,
+    type_layout_state: Vec[u8],
+    type_layout_size: Vec[u64],
+    type_layout_align: Vec[u64],
+    type_layout_has_padding: Vec[u8],
+    struct_layout_state: Vec[u8],
+    struct_layout_size: Vec[u64],
+    struct_layout_align: Vec[u64],
+    struct_layout_nat_align: Vec[u64],
+    struct_layout_total_bits: Vec[u64],
+    struct_layout_flags: Vec[u8],
+    struct_field_start: Vec[u32],
+    struct_field_len: Vec[u32],
+    struct_field_layouts: Vec[FieldLayout],
+    struct_phys_orders: Vec[u32],
+
     structs: Vec[StructInfo],
     tables: Vec[TableInfo],
     table_row_targets: Vec[u32],
@@ -486,6 +512,22 @@ pub fn new() -> TypePool needs Alloc {
         mutation_epoch: 1u64,
         prop_cache_epoch: 0u64,
         prop_cache: Vec.[u32].new(),
+        layout_cache_epoch: 0u64,
+        layout_cache_ptr_size: 0u64,
+        type_layout_state: Vec.[u8].new(),
+        type_layout_size: Vec.[u64].new(),
+        type_layout_align: Vec.[u64].new(),
+        type_layout_has_padding: Vec.[u8].new(),
+        struct_layout_state: Vec.[u8].new(),
+        struct_layout_size: Vec.[u64].new(),
+        struct_layout_align: Vec.[u64].new(),
+        struct_layout_nat_align: Vec.[u64].new(),
+        struct_layout_total_bits: Vec.[u64].new(),
+        struct_layout_flags: Vec.[u8].new(),
+        struct_field_start: Vec.[u32].new(),
+        struct_field_len: Vec.[u32].new(),
+        struct_field_layouts: Vec.[FieldLayout].new(),
+        struct_phys_orders: Vec.[u32].new(),
         structs: Vec.[StructInfo].new(),
         tables: Vec.[TableInfo].new(),
         table_row_targets: Vec.[u32].new(),
@@ -2769,14 +2811,47 @@ fn struct_layout_body(in pool: TypePool, id: u32, inout active: SmallTypeSet, pt
     res
 }
 
+fn layout_cache_ready(in pool: TypePool, ptr_size: u64) -> bool {
+    (pool.layout_cache_epoch == pool.mutation_epoch) and (pool.layout_cache_ptr_size == ptr_size)
+}
+
+fn struct_layout_from_cache(in pool: TypePool, p: usize) -> StructLayout needs Alloc {
+    if pool.struct_layout_state[p] != 2u8 {
+        return empty_struct_layout()
+    }
+    let start = usize.from(pool.struct_field_start[p])
+    let flen = usize.from(pool.struct_field_len[p])
+    var fields = Vec.[FieldLayout].with_capacity(flen)
+    var phys = Vec.[u32].with_capacity(flen)
+    if flen > 0usize {
+        Vec.extend_from_slice(inout fields, Slice.sub(Vec.as_slice(pool.struct_field_layouts), start, start + flen))
+        Vec.extend_from_slice(inout phys, Slice.sub(Vec.as_slice(pool.struct_phys_orders), start, start + flen))
+    }
+    StructLayout.{
+        size: pool.struct_layout_size[p],
+        align: pool.struct_layout_align[p],
+        natural_align: pool.struct_layout_nat_align[p],
+        total_bits: pool.struct_layout_total_bits[p],
+        has_padding: (pool.struct_layout_flags[p] & STRUCT_FLAG_HAS_PADDING) != 0u8,
+        valid: true,
+        fields: move fields,
+        physical_order: move phys,
+    }
+}
+
 fn struct_layout_impl(in pool: TypePool, id: u32, inout active: SmallTypeSet, ptr_size: u64) -> StructLayout needs Alloc {
     if kind_of(pool, id) != TK_STRUCT {
         return empty_struct_layout()
     }
+    let ps = effective_ptr_size(ptr_size)
+    let p = usize.from(payload_of(pool, id))
+    if layout_cache_ready(pool, ps) and (p < Vec.len(pool.struct_layout_state)) and (pool.struct_layout_state[p] != 0u8) {
+        return struct_layout_from_cache(pool, p)
+    }
     if !small_type_set_insert(inout active, id) {
         return empty_struct_layout()
     }
-    let res = struct_layout_body(pool, id, inout active, ptr_size)
+    let res = struct_layout_body(pool, id, inout active, ps)
     small_type_set_pop(inout active)
     res
 }
@@ -3006,21 +3081,54 @@ fn layout_composite_body(in pool: TypePool, id: u32, k: u8, inout active: SmallT
 }
 
 fn layout_impl(in pool: TypePool, id: u32, inout active: SmallTypeSet, ptr_size: u64) -> TypeLayout needs Alloc {
+    let ps = effective_ptr_size(ptr_size)
+    let idx = usize.from(id)
+    if layout_cache_ready(pool, ps) and (idx < Vec.len(pool.type_layout_state)) {
+        let st = pool.type_layout_state[idx]
+        if st == 2u8 {
+            return TypeLayout.{
+                size: pool.type_layout_size[idx],
+                align: pool.type_layout_align[idx],
+                has_padding: pool.type_layout_has_padding[idx] != 0u8,
+                valid: true,
+            }
+        }
+        if st == 1u8 {
+            return empty_type_layout()
+        }
+    }
     let k = kind_of(pool, id)
     if k == TK_STRUCT {
-        let sl = struct_layout_impl(pool, id, inout active, ptr_size)
+        let p = usize.from(payload_of(pool, id))
+        if layout_cache_ready(pool, ps) and (p < Vec.len(pool.struct_layout_state)) {
+            let st = pool.struct_layout_state[p]
+            if st == 2u8 {
+                let zp = pool.structs[p].is_zero_pad
+                let hp = (pool.struct_layout_flags[p] & STRUCT_FLAG_HAS_PADDING) != 0u8
+                return TypeLayout.{
+                    size: pool.struct_layout_size[p],
+                    align: pool.struct_layout_align[p],
+                    has_padding: if zp { false } else { hp },
+                    valid: true,
+                }
+            }
+            if st == 1u8 {
+                return empty_type_layout()
+            }
+        }
+        let sl = struct_layout_impl(pool, id, inout active, ps)
         if !sl.valid { return empty_type_layout() }
-        let zp = pool.structs[usize.from(payload_of(pool, id))].is_zero_pad
+        let zp = pool.structs[p].is_zero_pad
         return TypeLayout.{ size: sl.size, align: sl.align, has_padding: if zp { false } else { sl.has_padding }, valid: true }
     }
-    match layout_primitive_fast(pool, id, k, ptr_size) {
+    match layout_primitive_fast(pool, id, k, ps) {
         .Some(tl) => { return tl }
         .None => {}
     }
     if !small_type_set_insert(inout active, id) {
         return empty_type_layout()
     }
-    let res = layout_composite_body(pool, id, k, inout active, ptr_size)
+    let res = layout_composite_body(pool, id, k, inout active, ps)
     small_type_set_pop(inout active)
     res
 }
@@ -3029,8 +3137,13 @@ pub fn struct_layout_of_for_ptr_size(in pool: TypePool, id: u32, ptr_size: u64) 
     if kind_of(pool, id) != TK_STRUCT {
         return empty_struct_layout()
     }
+    let ps = effective_ptr_size(ptr_size)
+    let p = usize.from(payload_of(pool, id))
+    if layout_cache_ready(pool, ps) and (p < Vec.len(pool.struct_layout_state)) and (pool.struct_layout_state[p] != 0u8) {
+        return struct_layout_from_cache(pool, p)
+    }
     var visited = small_type_set_new()
-    struct_layout_impl(pool, id, inout visited, effective_ptr_size(ptr_size))
+    struct_layout_impl(pool, id, inout visited, ps)
 }
 
 pub fn struct_layout_of(in pool: TypePool, id: u32) -> StructLayout needs Alloc {
@@ -3039,6 +3152,21 @@ pub fn struct_layout_of(in pool: TypePool, id: u32) -> StructLayout needs Alloc 
 
 pub fn layout_of_for_ptr_size(in pool: TypePool, id: u32, ptr_size: u64) -> TypeLayout needs Alloc {
     let ps = effective_ptr_size(ptr_size)
+    let idx = usize.from(id)
+    if layout_cache_ready(pool, ps) and (idx < Vec.len(pool.type_layout_state)) {
+        let st = pool.type_layout_state[idx]
+        if st == 2u8 {
+            return TypeLayout.{
+                size: pool.type_layout_size[idx],
+                align: pool.type_layout_align[idx],
+                has_padding: pool.type_layout_has_padding[idx] != 0u8,
+                valid: true,
+            }
+        }
+        if st == 1u8 {
+            return empty_type_layout()
+        }
+    }
     let k = kind_of(pool, id)
     match layout_primitive_fast(pool, id, k, ps) {
         .Some(tl) => { return tl }
@@ -3075,6 +3203,27 @@ pub fn offset_of_field(in pool: TypePool, struct_ty: u32, field_sym: u32) -> Opt
         return Option.[u64].None
     }
     let p = usize.from(payload_of(pool, struct_ty))
+    let ps = u64.from(size_of.[usize]())
+    if layout_cache_ready(pool, ps) and (p < Vec.len(pool.struct_layout_state)) {
+        let st = pool.struct_layout_state[p]
+        if st == 1u8 {
+            return Option.[u64].None
+        }
+        if st == 2u8 {
+            let start = usize.from(pool.struct_field_start[p])
+            let flen = usize.from(pool.struct_field_len[p])
+            let fn_len = Vec.len(pool.structs[p].fields)
+            for i in 0usize..fn_len {
+                if pool.structs[p].fields[i].name == field_sym {
+                    if i < flen {
+                        return Option.[u64].Some(pool.struct_field_layouts[start + i].byte_offset)
+                    }
+                    return Option.[u64].None
+                }
+            }
+            return Option.[u64].None
+        }
+    }
     let sl = struct_layout_of(pool, struct_ty)
     if !sl.valid {
         return Option.[u64].None
@@ -3089,6 +3238,70 @@ pub fn offset_of_field(in pool: TypePool, struct_ty: u32, field_sym: u32) -> Opt
         }
     }
     Option.[u64].None
+}
+
+pub fn struct_has_strided_std140_array(in pool: TypePool, id: u32) -> bool needs Alloc {
+    if kind_of(pool, id) != TK_STRUCT {
+        return false
+    }
+    let p = usize.from(payload_of(pool, id))
+    let ps = u64.from(size_of.[usize]())
+    if layout_cache_ready(pool, ps) and (p < Vec.len(pool.struct_layout_state)) {
+        let st = pool.struct_layout_state[p]
+        if st == 2u8 {
+            return (pool.struct_layout_flags[p] & STRUCT_FLAG_HAS_STRIDED_STD140) != 0u8
+        }
+        if st == 1u8 {
+            return false
+        }
+    }
+    let sl = struct_layout_of(pool, id)
+    let fcount = Vec.len(sl.fields)
+    for fi in 0usize..fcount {
+        if sl.fields[fi].is_strided_std140_array {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_struct_field_strided_std140(in pool: TypePool, struct_ty: u32, field_sym: u32) -> bool needs Alloc {
+    if kind_of(pool, struct_ty) != TK_STRUCT {
+        return false
+    }
+    let p = usize.from(payload_of(pool, struct_ty))
+    let ps = u64.from(size_of.[usize]())
+    if layout_cache_ready(pool, ps) and (p < Vec.len(pool.struct_layout_state)) {
+        let st = pool.struct_layout_state[p]
+        if st == 1u8 {
+            return false
+        }
+        if st == 2u8 {
+            if (pool.struct_layout_flags[p] & STRUCT_FLAG_HAS_STRIDED_STD140) == 0u8 {
+                return false
+            }
+            let start = usize.from(pool.struct_field_start[p])
+            let flen = usize.from(pool.struct_field_len[p])
+            let fn_len = Vec.len(pool.structs[p].fields)
+            for i in 0usize..fn_len {
+                if pool.structs[p].fields[i].name == field_sym {
+                    return (i < flen) and pool.struct_field_layouts[start + i].is_strided_std140_array
+                }
+            }
+            return false
+        }
+    }
+    let sl = struct_layout_of(pool, struct_ty)
+    if !sl.valid {
+        return false
+    }
+    let fn_len = Vec.len(pool.structs[p].fields)
+    for i in 0usize..fn_len {
+        if pool.structs[p].fields[i].name == field_sym {
+            return (i < Vec.len(sl.fields)) and sl.fields[i].is_strided_std140_array
+        }
+    }
+    false
 }
 
 fn is_bit_valid_fast(in pool: TypePool, id: u32) -> u8 {
@@ -3616,7 +3829,440 @@ pub fn satisfies_bound_cached(inout pool: TypePool, id: u32, bound_name: Str) ->
     false
 }
 
-// Pre-populate cached properties for all composite types so read-only emitters hit O(1) cache.
+fn contains_cptr_fast(in pool: TypePool, id: u32) -> u8 {
+    if (id == TY_ERROR) or (id == TY_NEVER) { return 1u8 }
+    let k = kind_of(pool, id)
+    if (k == TK_CPTR) or (k == TK_CFN) { return 2u8 }
+    if (k == TK_DISTINCT) or (k == TK_STRUCT) or (k == TK_ENUM) or (k == TK_TUPLE) or
+        (k == TK_ARRAY) or (k == TK_VEC) or (k == TK_TEMP_VEC) or (k == TK_VIEW_SLICE) or
+        (k == TK_OPTION) or (k == TK_ERROR_UNION) or (k == TK_TABLE) or (k == TK_TABLE_ROW) {
+        return 0u8
+    }
+    1u8
+}
+
+fn contains_cptr_impl(in pool: TypePool, id: u32, inout active: FixedTypeSet) -> bool {
+    let fast = contains_cptr_fast(pool, id)
+    if fast != 0u8 { return fast == 2u8 }
+    let cached = read_prop_cache(pool, id, PROP_CPTR_VALID, PROP_CPTR_VAL)
+    if cached != 0u8 { return cached == 2u8 }
+    if fixed_type_set_insert(inout active, id) != FIXED_INSERT_OK {
+        return false
+    }
+    let k = kind_of(pool, id)
+    var found = false
+    if k == TK_DISTINCT {
+        found = contains_cptr_impl(pool, pool.distincts[usize.from(payload_of(pool, id))].underlying, inout active)
+    } else if k == TK_STRUCT {
+        let p = usize.from(payload_of(pool, id))
+        let fn_cnt = Vec.len(pool.structs[p].fields)
+        for i in 0usize..fn_cnt {
+            if contains_cptr_impl(pool, pool.structs[p].fields[i].ty, inout active) {
+                found = true
+                break
+            }
+        }
+    } else if k == TK_ENUM {
+        let p = usize.from(payload_of(pool, id))
+        let vn = Vec.len(pool.enums[p].variants)
+        for vi in 0usize..vn {
+            let pn = Vec.len(pool.enums[p].variants[vi].payloads)
+            for pi in 0usize..pn {
+                if contains_cptr_impl(pool, pool.enums[p].variants[vi].payloads[pi], inout active) {
+                    found = true
+                    break
+                }
+            }
+            if found { break }
+        }
+    } else if k == TK_TUPLE {
+        let p = usize.from(payload_of(pool, id))
+        let en = Vec.len(pool.tuples[p].elems)
+        for i in 0usize..en {
+            if contains_cptr_impl(pool, pool.tuples[p].elems[i], inout active) {
+                found = true
+                break
+            }
+        }
+    } else if k == TK_ARRAY {
+        found = contains_cptr_impl(pool, pool.arrays[usize.from(payload_of(pool, id))].elem, inout active)
+    } else if k == TK_VEC {
+        found = contains_cptr_impl(pool, pool.vecs[usize.from(payload_of(pool, id))], inout active)
+    } else if k == TK_TEMP_VEC {
+        found = contains_cptr_impl(pool, pool.temp_vecs[usize.from(payload_of(pool, id))], inout active)
+    } else if k == TK_VIEW_SLICE {
+        found = contains_cptr_impl(pool, pool.view_slices[usize.from(payload_of(pool, id))].elem, inout active)
+    } else if k == TK_OPTION {
+        found = contains_cptr_impl(pool, pool.options[usize.from(payload_of(pool, id))], inout active)
+    } else if k == TK_ERROR_UNION {
+        let p = usize.from(payload_of(pool, id))
+        let vn = Vec.len(pool.error_unions[p].variants)
+        for i in 0usize..vn {
+            if contains_cptr_impl(pool, pool.error_unions[p].variants[i], inout active) {
+                found = true
+                break
+            }
+        }
+    } else if k == TK_TABLE {
+        let p = usize.from(payload_of(pool, id))
+        let cn = Vec.len(pool.tables[p].cols)
+        for i in 0usize..cn {
+            if contains_cptr_impl(pool, pool.tables[p].cols[i].ty, inout active) {
+                found = true
+                break
+            }
+        }
+    } else if k == TK_TABLE_ROW {
+        let tbl_ty = pool.table_row_targets[usize.from(payload_of(pool, id))]
+        let p = usize.from(payload_of(pool, tbl_ty))
+        let cn = Vec.len(pool.tables[p].cols)
+        for i in 0usize..cn {
+            if contains_cptr_impl(pool, pool.tables[p].cols[i].ty, inout active) {
+                found = true
+                break
+            }
+        }
+    }
+    fixed_type_set_pop(inout active)
+    found
+}
+
+pub fn contains_cptr(in pool: TypePool, id: u32) -> bool {
+    let fast = contains_cptr_fast(pool, id)
+    if fast != 0u8 { return fast == 2u8 }
+    let cached = read_prop_cache(pool, id, PROP_CPTR_VALID, PROP_CPTR_VAL)
+    if cached != 0u8 { return cached == 2u8 }
+    var visited = fixed_type_set_new()
+    contains_cptr_impl(pool, id, inout visited)
+}
+
+pub fn contains_cptr_cached(inout pool: TypePool, id: u32) -> bool needs Alloc {
+    let fast = contains_cptr_fast(pool, id)
+    if fast != 0u8 { return fast == 2u8 }
+    let idx = usize.from(id)
+    if idx >= Vec.len(pool.kinds) {
+        var visited = fixed_type_set_new()
+        return contains_cptr_impl(pool, id, inout visited)
+    }
+    ensure_prop_cache(inout pool)
+    let bits = pool.prop_cache[idx]
+    if (bits & PROP_CPTR_VALID) != 0u32 {
+        return (bits & PROP_CPTR_VAL) != 0u32
+    }
+    var visited = fixed_type_set_new()
+    let res = contains_cptr_impl(pool, id, inout visited)
+    pool.prop_cache[idx] = pool.prop_cache[idx] | PROP_CPTR_VALID | (if res { PROP_CPTR_VAL } else { 0u32 })
+    res
+}
+
+fn contains_non_escaping_fn_fast(in pool: TypePool, id: u32) -> u8 {
+    if id == TY_ERROR { return 1u8 }
+    let k = kind_of(pool, id)
+    if k == TK_CAP_HANDLER { return 2u8 }
+    if k == TK_FN_TYPE {
+        let ck = pool.fn_types[usize.from(payload_of(pool, id))].kind
+        if (ck == CLOSURE_FN) or (ck == CLOSURE_FN_MUT) or
+            (ck == CLOSURE_PAR_FN) or (ck == CLOSURE_PAR_FN_ONCE) {
+            return 2u8
+        }
+        return 1u8
+    }
+    if (k == TK_OPTION) or (k == TK_TUPLE) or (k == TK_STRUCT) or
+        (k == TK_TABLE_ROW) or (k == TK_ARRAY) or (k == TK_VIEW_SLICE) or
+        (k == TK_DISTINCT) or (k == TK_ENUM) or (k == TK_ERROR_UNION) {
+        return 0u8
+    }
+    1u8
+}
+
+fn contains_non_escaping_fn_impl(in pool: TypePool, id: u32, inout active: FixedTypeSet) -> bool {
+    let fast = contains_non_escaping_fn_fast(pool, id)
+    if fast != 0u8 { return fast == 2u8 }
+    let cached = read_prop_cache(pool, id, PROP_NON_ESCAPING_FN_VALID, PROP_NON_ESCAPING_FN_VAL)
+    if cached != 0u8 { return cached == 2u8 }
+    if fixed_type_set_insert(inout active, id) != FIXED_INSERT_OK {
+        return false
+    }
+    let k = kind_of(pool, id)
+    var res = false
+    if k == TK_OPTION {
+        res = contains_non_escaping_fn_impl(pool, pool.options[usize.from(payload_of(pool, id))], inout active)
+    } else if k == TK_ARRAY {
+        res = contains_non_escaping_fn_impl(pool, pool.arrays[usize.from(payload_of(pool, id))].elem, inout active)
+    } else if k == TK_VIEW_SLICE {
+        res = contains_non_escaping_fn_impl(pool, pool.view_slices[usize.from(payload_of(pool, id))].elem, inout active)
+    } else if k == TK_DISTINCT {
+        res = contains_non_escaping_fn_impl(pool, pool.distincts[usize.from(payload_of(pool, id))].underlying, inout active)
+    } else if k == TK_TUPLE {
+        let p = usize.from(payload_of(pool, id))
+        let en = Vec.len(pool.tuples[p].elems)
+        for i in 0usize..en {
+            if contains_non_escaping_fn_impl(pool, pool.tuples[p].elems[i], inout active) {
+                res = true
+                break
+            }
+        }
+    } else if k == TK_STRUCT {
+        let p = usize.from(payload_of(pool, id))
+        let fn_cnt = Vec.len(pool.structs[p].fields)
+        for i in 0usize..fn_cnt {
+            if contains_non_escaping_fn_impl(pool, pool.structs[p].fields[i].ty, inout active) {
+                res = true
+                break
+            }
+        }
+    } else if k == TK_TABLE_ROW {
+        let tbl_ty = pool.table_row_targets[usize.from(payload_of(pool, id))]
+        let tp = usize.from(payload_of(pool, tbl_ty))
+        let cn = Vec.len(pool.tables[tp].cols)
+        for i in 0usize..cn {
+            if contains_non_escaping_fn_impl(pool, pool.tables[tp].cols[i].ty, inout active) {
+                res = true
+                break
+            }
+        }
+    } else if k == TK_ENUM {
+        let p = usize.from(payload_of(pool, id))
+        let vn = Vec.len(pool.enums[p].variants)
+        for i in 0usize..vn {
+            let pn = Vec.len(pool.enums[p].variants[i].payloads)
+            for j in 0usize..pn {
+                if contains_non_escaping_fn_impl(pool, pool.enums[p].variants[i].payloads[j], inout active) {
+                    res = true
+                    break
+                }
+            }
+            if res { break }
+        }
+    } else if k == TK_ERROR_UNION {
+        let p = usize.from(payload_of(pool, id))
+        let vn = Vec.len(pool.error_unions[p].variants)
+        for i in 0usize..vn {
+            if contains_non_escaping_fn_impl(pool, pool.error_unions[p].variants[i], inout active) {
+                res = true
+                break
+            }
+        }
+    }
+    fixed_type_set_pop(inout active)
+    res
+}
+
+pub fn contains_non_escaping_fn(in pool: TypePool, id: u32) -> bool {
+    let fast = contains_non_escaping_fn_fast(pool, id)
+    if fast != 0u8 { return fast == 2u8 }
+    let cached = read_prop_cache(pool, id, PROP_NON_ESCAPING_FN_VALID, PROP_NON_ESCAPING_FN_VAL)
+    if cached != 0u8 { return cached == 2u8 }
+    var visited = fixed_type_set_new()
+    contains_non_escaping_fn_impl(pool, id, inout visited)
+}
+
+pub fn contains_non_escaping_fn_cached(inout pool: TypePool, id: u32) -> bool needs Alloc {
+    let fast = contains_non_escaping_fn_fast(pool, id)
+    if fast != 0u8 { return fast == 2u8 }
+    let idx = usize.from(id)
+    if idx >= Vec.len(pool.kinds) {
+        var visited = fixed_type_set_new()
+        return contains_non_escaping_fn_impl(pool, id, inout visited)
+    }
+    ensure_prop_cache(inout pool)
+    let bits = pool.prop_cache[idx]
+    if (bits & PROP_NON_ESCAPING_FN_VALID) != 0u32 {
+        return (bits & PROP_NON_ESCAPING_FN_VAL) != 0u32
+    }
+    var visited = fixed_type_set_new()
+    let res = contains_non_escaping_fn_impl(pool, id, inout visited)
+    pool.prop_cache[idx] = pool.prop_cache[idx] | PROP_NON_ESCAPING_FN_VALID | (if res { PROP_NON_ESCAPING_FN_VAL } else { 0u32 })
+    res
+}
+
+fn contains_temp_arena_fast(in pool: TypePool, id: u32) -> u8 {
+    if id == TY_ERROR { return 1u8 }
+    let k = kind_of(pool, id)
+    if (k == TK_TEMP_STR) or (k == TK_TEMP_VEC) { return 2u8 }
+    if (k == TK_OPTION) or (k == TK_TUPLE) or (k == TK_STRUCT) or
+        (k == TK_ARRAY) or (k == TK_DISTINCT) or (k == TK_ENUM) or
+        (k == TK_ERROR_UNION) {
+        return 0u8
+    }
+    1u8
+}
+
+fn contains_temp_arena_impl(in pool: TypePool, id: u32, inout active: FixedTypeSet) -> bool {
+    let fast = contains_temp_arena_fast(pool, id)
+    if fast != 0u8 { return fast == 2u8 }
+    let cached = read_prop_cache(pool, id, PROP_TEMP_ARENA_VALID, PROP_TEMP_ARENA_VAL)
+    if cached != 0u8 { return cached == 2u8 }
+    if fixed_type_set_insert(inout active, id) != FIXED_INSERT_OK {
+        return false
+    }
+    let k = kind_of(pool, id)
+    var res = false
+    if k == TK_OPTION {
+        res = contains_temp_arena_impl(pool, pool.options[usize.from(payload_of(pool, id))], inout active)
+    } else if k == TK_ARRAY {
+        res = contains_temp_arena_impl(pool, pool.arrays[usize.from(payload_of(pool, id))].elem, inout active)
+    } else if k == TK_DISTINCT {
+        res = contains_temp_arena_impl(pool, pool.distincts[usize.from(payload_of(pool, id))].underlying, inout active)
+    } else if k == TK_TUPLE {
+        let p = usize.from(payload_of(pool, id))
+        let en = Vec.len(pool.tuples[p].elems)
+        for i in 0usize..en {
+            if contains_temp_arena_impl(pool, pool.tuples[p].elems[i], inout active) {
+                res = true
+                break
+            }
+        }
+    } else if k == TK_STRUCT {
+        let p = usize.from(payload_of(pool, id))
+        let fn_cnt = Vec.len(pool.structs[p].fields)
+        for i in 0usize..fn_cnt {
+            if contains_temp_arena_impl(pool, pool.structs[p].fields[i].ty, inout active) {
+                res = true
+                break
+            }
+        }
+    } else if k == TK_ENUM {
+        let p = usize.from(payload_of(pool, id))
+        let vn = Vec.len(pool.enums[p].variants)
+        for i in 0usize..vn {
+            let pn = Vec.len(pool.enums[p].variants[i].payloads)
+            for j in 0usize..pn {
+                if contains_temp_arena_impl(pool, pool.enums[p].variants[i].payloads[j], inout active) {
+                    res = true
+                    break
+                }
+            }
+            if res { break }
+        }
+    } else if k == TK_ERROR_UNION {
+        let p = usize.from(payload_of(pool, id))
+        let vn = Vec.len(pool.error_unions[p].variants)
+        for i in 0usize..vn {
+            if contains_temp_arena_impl(pool, pool.error_unions[p].variants[i], inout active) {
+                res = true
+                break
+            }
+        }
+    }
+    fixed_type_set_pop(inout active)
+    res
+}
+
+pub fn contains_temp_arena(in pool: TypePool, id: u32) -> bool {
+    let fast = contains_temp_arena_fast(pool, id)
+    if fast != 0u8 { return fast == 2u8 }
+    let cached = read_prop_cache(pool, id, PROP_TEMP_ARENA_VALID, PROP_TEMP_ARENA_VAL)
+    if cached != 0u8 { return cached == 2u8 }
+    var visited = fixed_type_set_new()
+    contains_temp_arena_impl(pool, id, inout visited)
+}
+
+pub fn contains_temp_arena_cached(inout pool: TypePool, id: u32) -> bool needs Alloc {
+    let fast = contains_temp_arena_fast(pool, id)
+    if fast != 0u8 { return fast == 2u8 }
+    let idx = usize.from(id)
+    if idx >= Vec.len(pool.kinds) {
+        var visited = fixed_type_set_new()
+        return contains_temp_arena_impl(pool, id, inout visited)
+    }
+    ensure_prop_cache(inout pool)
+    let bits = pool.prop_cache[idx]
+    if (bits & PROP_TEMP_ARENA_VALID) != 0u32 {
+        return (bits & PROP_TEMP_ARENA_VAL) != 0u32
+    }
+    var visited = fixed_type_set_new()
+    let res = contains_temp_arena_impl(pool, id, inout visited)
+    pool.prop_cache[idx] = pool.prop_cache[idx] | PROP_TEMP_ARENA_VALID | (if res { PROP_TEMP_ARENA_VAL } else { 0u32 })
+    res
+}
+
+pub fn populate_layout_cache(inout pool: TypePool, ptr_size: u64) needs Alloc {
+    let ps = effective_ptr_size(ptr_size)
+    let ntypes = Vec.len(pool.kinds)
+    let nstructs = Vec.len(pool.structs)
+
+    pool.layout_cache_epoch = pool.mutation_epoch
+    pool.layout_cache_ptr_size = ps
+
+    Vec.clear(inout pool.type_layout_state)
+    Vec.resize(inout pool.type_layout_state, ntypes, 0u8)
+    Vec.clear(inout pool.type_layout_size)
+    Vec.resize(inout pool.type_layout_size, ntypes, 0u64)
+    Vec.clear(inout pool.type_layout_align)
+    Vec.resize(inout pool.type_layout_align, ntypes, 0u64)
+    Vec.clear(inout pool.type_layout_has_padding)
+    Vec.resize(inout pool.type_layout_has_padding, ntypes, 0u8)
+
+    Vec.clear(inout pool.struct_layout_state)
+    Vec.resize(inout pool.struct_layout_state, nstructs, 0u8)
+    Vec.clear(inout pool.struct_layout_size)
+    Vec.resize(inout pool.struct_layout_size, nstructs, 0u64)
+    Vec.clear(inout pool.struct_layout_align)
+    Vec.resize(inout pool.struct_layout_align, nstructs, 0u64)
+    Vec.clear(inout pool.struct_layout_nat_align)
+    Vec.resize(inout pool.struct_layout_nat_align, nstructs, 0u64)
+    Vec.clear(inout pool.struct_layout_total_bits)
+    Vec.resize(inout pool.struct_layout_total_bits, nstructs, 0u64)
+    Vec.clear(inout pool.struct_layout_flags)
+    Vec.resize(inout pool.struct_layout_flags, nstructs, 0u8)
+    Vec.clear(inout pool.struct_field_start)
+    Vec.resize(inout pool.struct_field_start, nstructs, 0u32)
+    Vec.clear(inout pool.struct_field_len)
+    Vec.resize(inout pool.struct_field_len, nstructs, 0u32)
+    Vec.clear(inout pool.struct_field_layouts)
+    Vec.clear(inout pool.struct_phys_orders)
+
+    let stn = Vec.len(pool.struct_types)
+    for si in 0usize..stn {
+        let tid = pool.struct_types[si]
+        let p = usize.from(payload_of(pool, tid))
+        if (p >= nstructs) or (pool.struct_layout_state[p] != 0u8) {
+            continue
+        }
+        let sl = struct_layout_of_for_ptr_size(pool, tid, ps)
+        if !sl.valid {
+            pool.struct_layout_state[p] = 1u8
+            continue
+        }
+        let flen = Vec.len(sl.fields)
+        var sflags: u8 = if sl.has_padding { STRUCT_FLAG_HAS_PADDING } else { 0u8 }
+        for fi in 0usize..flen {
+            if sl.fields[fi].is_strided_std140_array {
+                sflags = sflags | STRUCT_FLAG_HAS_STRIDED_STD140
+                break
+            }
+        }
+        let start = u32.trunc(Vec.len(pool.struct_field_layouts))
+        if flen > 0usize {
+            Vec.extend_from_slice(inout pool.struct_field_layouts, Vec.as_slice(sl.fields))
+            Vec.extend_from_slice(inout pool.struct_phys_orders, Vec.as_slice(sl.physical_order))
+        }
+        pool.struct_layout_size[p] = sl.size
+        pool.struct_layout_align[p] = sl.align
+        pool.struct_layout_nat_align[p] = sl.natural_align
+        pool.struct_layout_total_bits[p] = sl.total_bits
+        pool.struct_layout_flags[p] = sflags
+        pool.struct_field_start[p] = start
+        pool.struct_field_len[p] = u32.trunc(flen)
+        pool.struct_layout_state[p] = 2u8
+    }
+
+    for idx in 0usize..ntypes {
+        let tid = u32.trunc(idx)
+        let tl = layout_of_for_ptr_size(pool, tid, ps)
+        if tl.valid {
+            pool.type_layout_size[idx] = tl.size
+            pool.type_layout_align[idx] = tl.align
+            pool.type_layout_has_padding[idx] = if tl.has_padding { 1u8 } else { 0u8 }
+            pool.type_layout_state[idx] = 2u8
+        } else {
+            pool.type_layout_state[idx] = 1u8
+        }
+    }
+}
+
+// Pre-populate cached properties and layouts for all types so read-only emitters hit O(1) cache.
 pub fn populate_property_cache(inout pool: TypePool) needs Alloc {
     ensure_prop_cache(inout pool)
     let n = Vec.len(pool.kinds)
@@ -3630,7 +4276,11 @@ pub fn populate_property_cache(inout pool: TypePool) needs Alloc {
         let _ = is_send_cached(inout pool, tid)
         let _ = is_share_cached(inout pool, tid)
         let _ = is_flat_cached(inout pool, tid)
+        let _ = contains_cptr_cached(inout pool, tid)
+        let _ = contains_non_escaping_fn_cached(inout pool, tid)
+        let _ = contains_temp_arena_cached(inout pool, tid)
     }
+    populate_layout_cache(inout pool, u64.from(size_of.[usize]()))
 }
 
 fn abi_mix_byte(inout h: u64, b: u8) {
@@ -4366,4 +5016,100 @@ test "pointer-width parameterized layouts match 32-bit and 64-bit abi rules" {
     assert(is_simd_128(pool, dist_v))
 
     assert(layout_of_for_ptr_size(pool, TY_USIZE, 0u64).size == u64.from(size_of.[usize]()))
+}
+
+test "layout cache respects ptr_size invalidation and cyclic structs" {
+    var strings = intern.new()
+    var pool = new()
+
+    // (a) populate_property_cache caches host 64-bit layouts while 4-byte ptr_size queries still compute 32-bit layouts.
+    let f_tag = intern.intern(inout strings, "tag")
+    let f_ptr = intern.intern(inout strings, "ptr")
+    let f_wide = intern.intern(inout strings, "wide")
+    var s_info = make_struct_info(intern.intern(inout strings, "CachePtrS"), ast.INVALID_NODE, 0u32, true)
+    Vec.push(inout s_info.fields, FieldInfo.{ name: f_tag, ty: TY_U8, is_cold: false })
+    Vec.push(inout s_info.fields, FieldInfo.{ name: f_ptr, ty: TY_USIZE, is_cold: false })
+    Vec.push(inout s_info.fields, FieldInfo.{ name: f_wide, ty: TY_U64, is_cold: false })
+    let s_ty = add_struct(inout pool, move s_info)
+
+    populate_property_cache(inout pool)
+    let l64 = layout_of_for_ptr_size(pool, s_ty, 8u64)
+    let l32 = layout_of_for_ptr_size(pool, s_ty, 4u64)
+    assert(l64.valid and (l64.size == 24u64) and (l64.align == 8u64))
+    assert(l32.valid and (l32.size == 16u64) and (l32.align == 8u64))
+
+    let sl64 = struct_layout_of_for_ptr_size(pool, s_ty, 8u64)
+    let sl32 = struct_layout_of_for_ptr_size(pool, s_ty, 4u64)
+    assert(sl64.valid and (sl64.size == 24u64) and (sl64.physical_order[0usize] == 1u32))
+    assert(sl32.valid and (sl32.size == 16u64) and (sl32.physical_order[0usize] == 2u32))
+
+    // (b) Mutating a struct + invalidate_property_cache recomputes layout, strided-std140, and contains_* predicates.
+    let f_a = intern.intern(inout strings, "a")
+    let f_arr = intern.intern(inout strings, "arr")
+    let f_cp = intern.intern(inout strings, "cp")
+    let f_fn = intern.intern(inout strings, "cb")
+    let f_ts = intern.intern(inout strings, "ts")
+    var m_info = make_struct_info(intern.intern(inout strings, "MutStd140"), ast.INVALID_NODE, 0u32, true)
+    m_info.layout_kind = LAYOUT_STD140
+    Vec.push(inout m_info.fields, FieldInfo.{ name: f_a, ty: TY_F32, is_cold: false })
+    let m_ty = add_struct(inout pool, move m_info)
+
+    populate_property_cache(inout pool)
+    assert(layout_of(pool, m_ty).size == 16u64)
+    assert(!struct_has_strided_std140_array(pool, m_ty))
+    assert(!contains_cptr_cached(inout pool, m_ty))
+    assert(!contains_non_escaping_fn_cached(inout pool, m_ty))
+    assert(!contains_temp_arena_cached(inout pool, m_ty))
+
+    let arr_f32 = intern_array(inout pool, TY_F32, 2u64)
+    let cptr_u8 = intern_c_ptr(inout pool, TY_U8, false)
+    let fn_ty = intern_fn_type(
+        inout pool,
+        FnTypeInfo.{
+            kind: CLOSURE_FN,
+            param_types: Vec.[u32].new(),
+            param_modes: Vec.[u8].new(),
+            ret_type: TY_UNIT,
+            needs_caps: Vec.[u32].new(),
+            error_type: TY_ERROR,
+        },
+    )
+    let mp = usize.from(payload_of(pool, m_ty))
+    Vec.push(inout pool.structs[mp].fields, FieldInfo.{ name: f_arr, ty: arr_f32, is_cold: false })
+    Vec.push(inout pool.structs[mp].fields, FieldInfo.{ name: f_cp, ty: cptr_u8, is_cold: false })
+    Vec.push(inout pool.structs[mp].fields, FieldInfo.{ name: f_fn, ty: fn_ty, is_cold: false })
+    Vec.push(inout pool.structs[mp].fields, FieldInfo.{ name: f_ts, ty: TY_TEMP_STR, is_cold: false })
+    invalidate_property_cache(inout pool)
+
+    assert(struct_has_strided_std140_array(pool, m_ty))
+    assert(is_struct_field_strided_std140(pool, m_ty, f_arr))
+    assert(!is_struct_field_strided_std140(pool, m_ty, f_a))
+    assert(contains_cptr_cached(inout pool, m_ty))
+    assert(contains_non_escaping_fn_cached(inout pool, m_ty))
+    assert(contains_temp_arena_cached(inout pool, m_ty))
+
+    populate_property_cache(inout pool)
+    assert(struct_has_strided_std140_array(pool, m_ty))
+    assert(is_struct_field_strided_std140(pool, m_ty, f_arr))
+    match offset_of_field(pool, m_ty, f_arr) {
+        .Some(off) => assert(off == 16u64),
+        .None => assert(false),
+    }
+
+    // (c) Cyclic struct caches as invalid and returns !valid on repeat calls.
+    var cyc_info = make_struct_info(intern.intern(inout strings, "CyclicS"), ast.INVALID_NODE, 0u32, true)
+    let cyc_ty = add_struct(inout pool, move cyc_info)
+    let cyc_p = usize.from(payload_of(pool, cyc_ty))
+    Vec.push(inout pool.structs[cyc_p].fields, FieldInfo.{ name: f_a, ty: cyc_ty, is_cold: false })
+    invalidate_property_cache(inout pool)
+    populate_property_cache(inout pool)
+
+    assert(!layout_of(pool, cyc_ty).valid)
+    assert(!layout_of(pool, cyc_ty).valid)
+    assert(!struct_layout_of(pool, cyc_ty).valid)
+    assert(!struct_layout_of(pool, cyc_ty).valid)
+    match offset_of_field(pool, cyc_ty, f_a) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
 }

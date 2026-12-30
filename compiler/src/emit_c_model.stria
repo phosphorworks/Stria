@@ -16,63 +16,65 @@ import source
 import token
 import types
 
+struct NumBuf24 {
+    bytes: [u8; 24],
+}
+
 pub fn append_u64_dec(inout out: String, v: u64) needs Alloc {
     if v == 0u64 {
         String.push_str(inout out, "0")
         return
     }
-    var buf = Vec.[u8].with_capacity(24usize)
+    var buf = NumBuf24.{ ..zeroed }
+    var pos: usize = 24usize
     var cur = v
     loop {
         if cur == 0u64 { break }
-        let d = u8.trunc(cur % 10u64)
-        Vec.push(inout buf, 48u8 + d)
+        pos = pos - 1usize
+        buf.bytes[pos] = 48u8 + u8.trunc(cur % 10u64)
         cur = cur / 10u64
     }
-    var i = Vec.len(buf)
-    loop {
-        if i == 0usize { break }
-        i = i - 1usize
-        let b = [buf[i]]
-        String.push_str(inout out, Slice.as_view(b))
-    }
+    String.push_str(inout out, Slice.sub(Slice.as_view(buf.bytes), pos, 24usize))
 }
 
 pub fn append_u32_hex8(inout out: String, v: u32) needs Alloc {
     let hex = "0123456789abcdef"
-    String.push_str(inout out, "0x")
+    var buf = NumBuf24.{ ..zeroed }
+    buf.bytes[0usize] = 48u8
+    buf.bytes[1usize] = 120u8
     var shift: u32 = 28u32
+    var pos: usize = 2usize
     loop {
         let nib = usize.from((v >> shift) & 15u32)
-        String.push_str(inout out, Slice.sub(hex, nib, nib + 1usize))
+        buf.bytes[pos] = hex[nib]
+        pos = pos + 1usize
         if shift == 0u32 { break }
         shift = shift - 4u32
     }
-    String.push_str(inout out, "u")
+    buf.bytes[10usize] = 117u8
+    String.push_str(inout out, Slice.sub(Slice.as_view(buf.bytes), 0usize, 11usize))
 }
 
 fn append_u64_hex(inout out: String, v: u64) needs Alloc {
-    let hex = "0123456789abcdef"
-    String.push_str(inout out, "0x")
     if v == 0u64 {
-        String.push_str(inout out, "0")
+        String.push_str(inout out, "0x0")
         return
     }
-    var buf = Vec.[u8].with_capacity(16usize)
+    let hex = "0123456789abcdef"
+    var buf = NumBuf24.{ ..zeroed }
+    var pos: usize = 24usize
     var cur = v
     loop {
         if cur == 0u64 { break }
-        let nib = usize.from(cur & 15u64)
-        Vec.push(inout buf, hex[nib])
+        pos = pos - 1usize
+        buf.bytes[pos] = hex[usize.from(cur & 15u64)]
         cur = cur >> 4u64
     }
-    var i = Vec.len(buf)
-    loop {
-        if i == 0usize { break }
-        i = i - 1usize
-        let b = [buf[i]]
-        String.push_str(inout out, Slice.as_view(b))
-    }
+    pos = pos - 1usize
+    buf.bytes[pos] = 120u8
+    pos = pos - 1usize
+    buf.bytes[pos] = 48u8
+    String.push_str(inout out, Slice.sub(Slice.as_view(buf.bytes), pos, 24usize))
 }
 
 fn hex_digit_val(ch: u8) -> i32 {
@@ -709,111 +711,8 @@ pub fn is_fast_proven_idx(in em: Emitter, idx_node: u32) -> bool {
     false
 }
 
-struct CptrVisitSet {
-    data: [u32; 64],
-    count: usize,
-}
-
-fn cptr_visit_contains(in s: CptrVisitSet, id: u32) -> bool {
-    for i in 0usize..s.count {
-        if s.data[i] == id {
-            return true
-        }
-    }
-    false
-}
-
-fn contains_cptr_impl(in tp: types.TypePool, ty: u32, inout active: CptrVisitSet) -> bool {
-    if (ty == types.TY_ERROR) or (ty == types.TY_NEVER) or (active.count >= 64usize) or cptr_visit_contains(active, ty) {
-        return false
-    }
-    active.data[active.count] = ty
-    active.count = active.count + 1usize
-    let k = types.kind_of(tp, ty)
-    var found = false
-    if (k == types.TK_CPTR) or (k == types.TK_CFN) {
-        found = true
-    } else if k == types.TK_DISTINCT {
-        found = contains_cptr_impl(tp, tp.distincts[usize.from(types.payload_of(tp, ty))].underlying, inout active)
-    } else if k == types.TK_STRUCT {
-        let p = usize.from(types.payload_of(tp, ty))
-        let fn_cnt = Vec.len(tp.structs[p].fields)
-        for i in 0usize..fn_cnt {
-            if contains_cptr_impl(tp, tp.structs[p].fields[i].ty, inout active) {
-                found = true
-                break
-            }
-        }
-    } else if k == types.TK_ENUM {
-        let p = usize.from(types.payload_of(tp, ty))
-        let vn = Vec.len(tp.enums[p].variants)
-        for vi in 0usize..vn {
-            let pn = Vec.len(tp.enums[p].variants[vi].payloads)
-            for pi in 0usize..pn {
-                if contains_cptr_impl(tp, tp.enums[p].variants[vi].payloads[pi], inout active) {
-                    found = true
-                    break
-                }
-            }
-            if found {
-                break
-            }
-        }
-    } else if k == types.TK_TUPLE {
-        let p = usize.from(types.payload_of(tp, ty))
-        let en = Vec.len(tp.tuples[p].elems)
-        for i in 0usize..en {
-            if contains_cptr_impl(tp, tp.tuples[p].elems[i], inout active) {
-                found = true
-                break
-            }
-        }
-    } else if k == types.TK_ARRAY {
-        found = contains_cptr_impl(tp, tp.arrays[usize.from(types.payload_of(tp, ty))].elem, inout active)
-    } else if k == types.TK_VEC {
-        found = contains_cptr_impl(tp, tp.vecs[usize.from(types.payload_of(tp, ty))], inout active)
-    } else if k == types.TK_TEMP_VEC {
-        found = contains_cptr_impl(tp, tp.temp_vecs[usize.from(types.payload_of(tp, ty))], inout active)
-    } else if k == types.TK_VIEW_SLICE {
-        found = contains_cptr_impl(tp, tp.view_slices[usize.from(types.payload_of(tp, ty))].elem, inout active)
-    } else if k == types.TK_OPTION {
-        found = contains_cptr_impl(tp, tp.options[usize.from(types.payload_of(tp, ty))], inout active)
-    } else if k == types.TK_ERROR_UNION {
-        let p = usize.from(types.payload_of(tp, ty))
-        let vn = Vec.len(tp.error_unions[p].variants)
-        for i in 0usize..vn {
-            if contains_cptr_impl(tp, tp.error_unions[p].variants[i], inout active) {
-                found = true
-                break
-            }
-        }
-    } else if k == types.TK_TABLE {
-        let p = usize.from(types.payload_of(tp, ty))
-        let cn = Vec.len(tp.tables[p].cols)
-        for i in 0usize..cn {
-            if contains_cptr_impl(tp, tp.tables[p].cols[i].ty, inout active) {
-                found = true
-                break
-            }
-        }
-    } else if k == types.TK_TABLE_ROW {
-        let tbl_ty = tp.table_row_targets[usize.from(types.payload_of(tp, ty))]
-        let p = usize.from(types.payload_of(tp, tbl_ty))
-        let cn = Vec.len(tp.tables[p].cols)
-        for i in 0usize..cn {
-            if contains_cptr_impl(tp, tp.tables[p].cols[i].ty, inout active) {
-                found = true
-                break
-            }
-        }
-    }
-    active.count = active.count - 1usize
-    found
-}
-
 pub fn is_cptr_type(in tp: types.TypePool, ty: u32) -> bool {
-    var active = CptrVisitSet.{ ..zeroed }
-    contains_cptr_impl(tp, ty, inout active)
+    types.contains_cptr(tp, ty)
 }
 
 pub fn set_cap_var(inout em: Emitter, cid: u32, name: Str) needs Alloc {
@@ -1266,15 +1165,7 @@ pub fn is_strided_std140_field(in tp: types.TypePool, struct_ty: u32, field_sym:
     if types.kind_of(tp, struct_ty) != types.TK_STRUCT { return false }
     let p = usize.from(types.payload_of(tp, struct_ty))
     if (tp.structs[p].layout_kind != types.LAYOUT_STD140) and (tp.structs[p].layout_kind != types.LAYOUT_STD430) { return false }
-    let sl = types.struct_layout_of(tp, struct_ty)
-    if !sl.valid { return false }
-    let n = Vec.len(tp.structs[p].fields)
-    for i in 0usize..n {
-        if (i < Vec.len(sl.fields)) and (tp.structs[p].fields[i].name == field_sym) {
-            return sl.fields[i].is_strided_std140_array
-        }
-    }
-    false
+    types.is_struct_field_strided_std140(tp, struct_ty, field_sym)
 }
 
 fn vec_contains_u32(in v: Vec[u32], val: u32) -> bool {

@@ -427,6 +427,26 @@ TEST(NativeX86BackendTest, StandaloneNativeElf64ProgramsTrapsSyscallsAndDetermin
             "fn main() -> i32 needs Alloc {\n    var t = BadTbl.new(2usize)\n"
             "    let _ = Table.insert(inout t, BadTbl.{ x: 3u7 })\n    0\n}\n",
         },
+        {
+            "unsup_std140_strided_array",
+            "module unsup_std140\n@flat @layout(std140)\nstruct BadStd140 { a: [f32; 2] }\n"
+            "fn main() -> i32 {\n    let s = BadStd140.{ a: [1.0f32, 2.0f32] }\n    i32.trunc(s.a[0])\n}\n",
+        },
+        {
+            "unsup_deep_repeat_bad_type",
+            "module unsup_deep_repeat\n"
+            "struct L14 { bad: u7 }\n"
+            "struct L13 { f: L14 }\nstruct L12 { f: L13 }\nstruct L11 { f: L12 }\n"
+            "struct L10 { f: L11 }\nstruct L9 { f: L10 }\nstruct L8 { f: L9 }\nstruct L7 { f: L8 }\n"
+            "struct L6 { f: L7 }\nstruct L5 { f: L6 }\nstruct L4 { f: L5 }\nstruct L3 { f: L4 }\n"
+            "struct L2 { f: L3 }\nstruct L1 { f: L2 }\nstruct L0 { f: L1 }\n"
+            "fn touch_deep(x: Option[L0]) -> i32 {\n    let _ = x\n    0\n}\n"
+            "fn touch_leaf(y: Option[L14]) -> i32 {\n    let _ = y\n    0\n}\n"
+            "fn main() -> i32 {\n"
+            "    let _ = touch_deep(Option.[L0].None)\n"
+            "    touch_leaf(Option.[L14].None)\n"
+            "}\n",
+        },
     };
     for (const auto& uc : unsupportedCases) {
         const auto up = guard.path() / (std::string(uc.name) + ".stria");
