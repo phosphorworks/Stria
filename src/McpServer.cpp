@@ -586,7 +586,8 @@ std::string buildToolsListJson()
            R"({"name":"stria_query_cap_trace","description":"Trace direct and transitive capability requirements for a Stria function across calls and discharge scopes.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to a .stria file, project directory, or stria.toml."},"fn_name":{"type":"string","description":"Bare or module-qualified function name."},"cap":{"type":"string","description":"Optional capability name to filter chains."},"module":{"type":"string","description":"Optional module path filter."}},"required":["path","fn_name"],"additionalProperties":false}},)"
            R"({"name":"stria_query_c","description":"Inspect C structs, enums, typedefs, functions, and macros from a project or direct .h header.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to a Stria project/file or direct C header."},"filter":{"type":"string","description":"Optional substring or /regex/ filter."},"regex":{"type":"boolean","description":"When true, treat 'filter' as a linear-time regular expression."},"include_dirs":{"type":"array","items":{"type":"string"},"description":"Optional safe include directories."},"defines":{"type":"array","items":{"type":"string"},"description":"Optional preprocessor defines (NAME or NAME=VALUE)."}},"required":["path"],"additionalProperties":false}},)"
            R"({"name":"stria_query_cpp","description":"Inspect C++ classes, structs, enums, typedefs, functions, methods, and macros from a project or direct .hpp header.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to a Stria project/file or direct C++ header."},"std":{"type":"string","description":"Optional C++ standard (e.g. c++23, c++20)."},"filter":{"type":"string","description":"Optional substring or /regex/ filter."},"regex":{"type":"boolean","description":"When true, treat 'filter' as a linear-time regular expression."},"include_dirs":{"type":"array","items":{"type":"string"},"description":"Optional safe include directories."},"defines":{"type":"array","items":{"type":"string"},"description":"Optional preprocessor defines (NAME or NAME=VALUE)."}},"required":["path"],"additionalProperties":false}},)"
-           R"({"name":"stria_query_ir","description":"Inspect lowered SoA RVSDG IR regions, nodes, and GVN/CSE, constant-folding, and bounds-check elimination counts.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to a .stria file, project directory, or stria.toml."},"fn_name":{"type":"string","description":"Optional bare or module-qualified function name."},"module":{"type":"string","description":"Optional module path filter."}},"required":["path"],"additionalProperties":false}})"
+           R"({"name":"stria_query_ir","description":"Inspect lowered SoA RVSDG IR regions, nodes, and GVN/CSE, constant-folding, and bounds-check elimination counts.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to a .stria file, project directory, or stria.toml."},"fn_name":{"type":"string","description":"Optional bare or module-qualified function name."},"module":{"type":"string","description":"Optional module path filter."}},"required":["path"],"additionalProperties":false}},)"
+           R"({"name":"stria_query_shader","description":"Inspect vertex, fragment, and compute shader reflection metadata, bindings, inputs, outputs, push constants, and specialization constants.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to a .stria file, project directory, or stria.toml."},"shader":{"type":"string","description":"Optional bare or module-qualified shader name."},"module":{"type":"string","description":"Optional module path filter."}},"required":["path"],"additionalProperties":false}})"
            R"(]})";
 }
 
@@ -844,6 +845,21 @@ std::optional<std::string> handleMcpRequest(std::string_view jsonLine)
                                          /*isError=*/true);
             }
             const QueryResult qr = queryIr(opts);
+            return makeMcpToolResult(idVal, qr.json, !qr.ok);
+        }
+
+        if (toolName == "stria_query_shader") {
+            ShaderQueryOptions opts;
+            if (!extractRequiredString(args, "path", opts.path, paramErr)
+                || !extractOptionalString(args, "shader", opts.shaderFilter, paramErr)
+                || !extractOptionalString(args, "module", opts.moduleFilter, paramErr)) {
+                return makeJsonRpcError(idVal, -32602, "Invalid params: " + paramErr);
+            }
+            if (hasEmbeddedNul(opts.path)) {
+                return makeMcpToolResult(idVal, makeMcpToolErrorJson("invalid path containing embedded NUL byte"),
+                                         /*isError=*/true);
+            }
+            const QueryResult qr = queryShader(opts);
             return makeMcpToolResult(idVal, qr.json, !qr.ok);
         }
 

@@ -846,7 +846,7 @@ fn main() -> i32 {
 }
 )stria";
 
-constexpr const char* kNativeUnsupportedMatProgram = R"stria(module main
+constexpr const char* kNativeMatProgram = R"stria(module main
 
 @flat
 struct WrapMat {
@@ -858,6 +858,14 @@ fn main() -> i32 {
     let c = w.m * w.m
     let _ = c
     0
+}
+)stria";
+
+constexpr const char* kNativeUnsupportedGpuSinProgram = R"stria(module main
+
+fn main() -> i32 {
+    let x = gpu.sin(1.0f32)
+    i32.trunc(x)
 }
 )stria";
 
@@ -1442,8 +1450,16 @@ TEST(SpirvMatricesOpsTest, BootstrapSpirvStructuralAndVulkan12Validation)
         EXPECT_TRUE(buildAndRunUbsanC11(hostCPath, compilers.front(), ubsanBin, ubsanErr)) << ubsanErr;
     }
 
-    // Bootstrap native x86-64 emitter rejects unsupported host matrix operations explicitly with E_EMIT_X86_64.
-    const auto uNatUnsup = SpirvMatricesOpsDetail::checkSource(kNativeUnsupportedMatProgram);
+    // Bootstrap native x86-64 emitter compiles host matrix multiplication cleanly and rejects unsupported gpu.sin
+    // explicitly.
+    const auto uNatMat = SpirvMatricesOpsDetail::checkSource(kNativeMatProgram);
+    ASSERT_FALSE(uNatMat.diags.hasErrors()) << uNatMat.diags.renderHuman(uNatMat.sources);
+    Stria::DiagSink natMatDiags;
+    const auto natMatRes = Stria::emitProgramNative(uNatMat.ast, uNatMat.strings, uNatMat.sema, natMatDiags);
+    EXPECT_TRUE(natMatRes.has_value()) << natMatDiags.renderHuman(uNatMat.sources);
+    EXPECT_FALSE(natMatDiags.hasErrors()) << natMatDiags.renderHuman(uNatMat.sources);
+
+    const auto uNatUnsup = SpirvMatricesOpsDetail::checkSource(kNativeUnsupportedGpuSinProgram);
     ASSERT_FALSE(uNatUnsup.diags.hasErrors()) << uNatUnsup.diags.renderHuman(uNatUnsup.sources);
     Stria::DiagSink natDiags;
     const auto natRes = Stria::emitProgramNative(uNatUnsup.ast, uNatUnsup.strings, uNatUnsup.sema, natDiags);
@@ -1566,12 +1582,25 @@ TEST(SpirvMatricesOpsTest, SelfHostByteParitySpirvValNativeElfAndNegatives)
         EXPECT_EQ(shNatWords.at(name), words) << "bootstrap vs selfhost-native mismatch for " << name;
     }
 
-    // 4. Self-hosted build-native rejects unsupported host matrix operations explicitly with E_EMIT_NATIVE.
-    const auto natUnsupPath = tmpDir / "nat_unsup_mat.stria";
-    const auto natUnsupOut = tmpDir / "nat_unsup_mat";
-    ASSERT_TRUE(StriaTest::writeTextFile(natUnsupPath, SpirvMatricesOpsDetail::kNativeUnsupportedMatProgram));
-    const auto natUnsupRes = StriaTest::runCommand(
-        {selfHost->native.string(), "build-native", natUnsupPath.string(), "-o", natUnsupOut.string()});
+    // 4. Self-hosted build-native compiles host matrix multiplication and rejects unsupported gpu.sin explicitly.
+    const auto natMatPath = tmpDir / "nat_mat_ok.stria";
+    const auto natMatOut = tmpDir / "nat_mat_ok";
+    ASSERT_TRUE(StriaTest::writeTextFile(natMatPath, SpirvMatricesOpsDetail::kNativeMatProgram));
+    const auto natMatBuild = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build-native", natMatPath.string(), "-o", natMatOut.string()},
+        {{"PATH", std::string("")}});
+    ASSERT_EQ(natMatBuild.exitCode, 0) << natMatBuild.stderrText;
+    EXPECT_TRUE(natMatBuild.stderrText.empty()) << natMatBuild.stderrText;
+    const auto natMatRun = StriaTest::runCommand({natMatOut.string()});
+    EXPECT_EQ(natMatRun.exitCode, 0) << natMatRun.stderrText;
+    EXPECT_TRUE(natMatRun.stderrText.empty()) << natMatRun.stderrText;
+
+    const auto natUnsupPath = tmpDir / "nat_unsup_sin.stria";
+    const auto natUnsupOut = tmpDir / "nat_unsup_sin";
+    ASSERT_TRUE(StriaTest::writeTextFile(natUnsupPath, SpirvMatricesOpsDetail::kNativeUnsupportedGpuSinProgram));
+    const auto natUnsupRes = StriaTest::runCommandWithEnv(
+        {selfHost->native.string(), "build-native", natUnsupPath.string(), "-o", natUnsupOut.string()},
+        {{"PATH", std::string("")}});
     EXPECT_NE(natUnsupRes.exitCode, 0);
     EXPECT_NE((natUnsupRes.stdoutText + "\n" + natUnsupRes.stderrText).find("E_EMIT_NATIVE"), std::string::npos)
         << natUnsupRes.stderrText;

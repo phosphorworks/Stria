@@ -51,6 +51,7 @@ fn print_usage() {
     let _ = os.write_stderr("  stria check-syntax <file1.stria> [file2.stria ...] [--json]\n")
     let _ = os.write_stderr("  stria check <file.stria | dir | stria.toml> [--incremental] [--cache-stats] [--target <triple>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [--json]\n")
     let _ = os.write_stderr("  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--target <triple>] [--lib] [--emit-header <out.h>] [--emit-cpp-header <out.hpp>] [--depfile <out.d>] [--offline] [--override <name>=<path>]\n")
+    let _ = os.write_stderr("  stria emit-spirv <file.stria | dir | stria.toml> [-o <out_file_or_dir>] [--shader <name>] [--target <triple>] [--offline] [--override <name>=<path>]\n")
     let _ = os.write_stderr("  stria build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj | --emit-staticlib | --emit-sharedlib] [-g | --debug-info] [--link <lib>] [--rpath <dir>] [--dynamic-linker <path>] [--depfile <out.d>] [--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n")
     let _ = os.write_stderr("  stria build [path] [-o <out>] [--backend=native|c] [--target <triple>] [--emit-obj | --emit-staticlib | --emit-sharedlib] [-g | --debug-info] [--release] [--emit <exe|staticlib|cdylib>] [--emit-lib] [--emit-header <out.h>] [--emit-cpp-header <out.hpp>] [--depfile <out.d>] [--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n")
     let _ = os.write_stderr("  stria run [path] [--backend=native|c] [-g | --debug-info] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [-- <args>...]\n")
@@ -65,6 +66,7 @@ fn print_usage() {
     let _ = os.write_stderr("  stria query layout <path> <TypeName> [--module <mod>] [--json]\n")
     let _ = os.write_stderr("  stria query cap-trace <path> <fn_name> [--cap <CapName>] [--module <mod>] [--json]\n")
     let _ = os.write_stderr("  stria query ir <path> [fn_name] [--module <mod>] [--json]\n")
+    let _ = os.write_stderr("  stria query shader <path> [--shader <name>] [--module <mod>] [--json]\n")
     let _ = os.write_stderr("  stria query c <path_or_header> [--filter <substr|/regex/>] [--filter-regex <regex>] [--regex] [--include-dir <dir>] [--define <K=V>] [--json]\n")
     let _ = os.write_stderr("  stria query cpp <path_or_header> [--std <c++23|c++20>] [--filter <substr|/regex/>] [--filter-regex <regex>] [--regex] [--include-dir <dir>] [--define <K=V>] [--json]\n")
     let _ = os.write_stderr("  stria lsp\n")
@@ -753,6 +755,228 @@ fn run_emit_c(
     0
 }
 
+fn ends_with_spv(s: Str) -> bool {
+    let n = Slice.len(s)
+    (n >= 4usize) and (Slice.sub(s, n - 4usize, n) == ".spv")
+}
+
+fn ends_with_path_sep(s: Str) -> bool {
+    let n = Slice.len(s)
+    if n == 0usize { return false }
+    let last = s[n - 1usize]
+    (last == '/') or (last == '\\')
+}
+
+fn join_path(dir: Str, file: Str) -> String needs Alloc {
+    let dn = Slice.len(dir)
+    if dn == 0usize {
+        return String.from_str(file)
+    }
+    if ends_with_path_sep(dir) {
+        return String.fmt("{}{}", dir, file)
+    }
+    String.fmt("{}/{}", dir, file)
+}
+
+fn sanitize_mod_prefix(mod_path: Str) -> String needs Alloc {
+    let n = Slice.len(mod_path)
+    var out = String.with_capacity(n)
+    for i in 0usize..n {
+        let ch = mod_path[i]
+        if (ch == '/') or (ch == '\\') {
+            String.push_str(inout out, "_")
+        } else {
+            String.push_str(inout out, Slice.sub(mod_path, i, i + 1usize))
+        }
+    }
+    out
+}
+
+fn run_emit_spirv(
+    target: Str,
+    out_path: Str,
+    has_out: bool,
+    shader_filter: Str,
+    in load_opts: modules.LoadOptions,
+) -> i32 needs Alloc {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let prog = modules.load_program_with_options(target, load_opts, inout sm, inout strings, inout pool, inout diags)
+    if diag.has_errors(diags) or (prog.entry_module_id == modules.INVALID_MOD) {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+        return 1
+    }
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    if diag.has_errors(diags) {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+        return 1
+    }
+    if Vec.len(diags.items) > 0usize {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+    }
+
+    var selected = Vec.[usize].new()
+    let has_filter = Slice.len(shader_filter) > 0usize
+    for ki in 0usize..Vec.len(sr.kernels) {
+        let k_fn_idx = usize.from(sr.kernels[ki].fn_idx)
+        let fn_name = intern.get(strings, sr.fns[k_fn_idx].name)
+        let mod_id = usize.from(sr.fns[k_fn_idx].module_id)
+        let mod_path = if mod_id < Vec.len(prog.modules) { String.as_str(prog.modules[mod_id].path_str) } else { "" }
+        if has_filter {
+            var matched = fn_name == shader_filter
+            if (!matched) and (Slice.len(mod_path) > 0usize) {
+                let qual = String.fmt("{}.{}", mod_path, fn_name)
+                if String.as_str(qual) == shader_filter {
+                    matched = true
+                }
+            }
+            if !matched {
+                continue
+            }
+        }
+        Vec.push(inout selected, ki)
+    }
+
+    let sel_count = Vec.len(selected)
+    if sel_count == 0usize {
+        if has_filter {
+            let msg = String.fmt("stria emit-spirv: shader '{}' not found\n", shader_filter)
+            let _ = os.write_stderr(String.as_str(msg))
+        } else {
+            let msg = String.fmt("stria emit-spirv: no shaders found in '{}'\n", target)
+            let _ = os.write_stderr(String.as_str(msg))
+        }
+        return 1
+    }
+    if has_filter and (sel_count > 1usize) {
+        let msg = String.fmt("stria emit-spirv: shader '{}' is ambiguous. Qualify it as '<module>.<name>'\n", shader_filter)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+
+    var write_single_direct = false
+    var out_dir = ""
+    if (sel_count == 1usize) and has_out {
+        if (!os.is_dir(out_path)) and (!ends_with_path_sep(out_path)) {
+            write_single_direct = true
+        } else {
+            out_dir = out_path
+        }
+    } else if (sel_count > 1usize) and has_out {
+        let exists = os.path_exists_follow(out_path)
+        let is_d = os.is_dir(out_path)
+        if (exists and (!is_d)) or ends_with_spv(out_path) {
+            let _ = os.write_stderr("stria emit-spirv: multiple shaders require an output directory for '-o' or '--shader <name>'\n")
+            return 1
+        }
+        out_dir = out_path
+    } else if has_out {
+        out_dir = out_path
+    }
+
+    if (!write_single_direct) and (Slice.len(out_dir) > 0usize) {
+        if !os.mkdir_all(out_dir) {
+            let msg = String.fmt("stria emit-spirv: failed to create directory '{}'\n", out_dir)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        }
+    }
+
+    let rm = rvsdg.build_and_optimize(pool, strings, sr)
+    var out_paths = Vec.[String].with_capacity(sel_count)
+    var out_blobs = Vec.[Vec[u8]].with_capacity(sel_count)
+
+    for si in 0usize..sel_count {
+        let ki = selected[si]
+        let k_fn_idx = sr.kernels[ki].fn_idx
+        let fn_name = intern.get(strings, sr.fns[usize.from(k_fn_idx)].name)
+        var rvsdg_idx = sema.INVALID_INDEX
+        for ri in 0usize..Vec.len(rm.functions) {
+            if rm.functions[ri].fn_idx == k_fn_idx {
+                rvsdg_idx = u32.trunc(ri)
+                break
+            }
+        }
+        if rvsdg_idx == sema.INVALID_INDEX {
+            let msg = String.fmt("stria emit-spirv: failed to locate lowered RVSDG for shader '{}'\n", fn_name)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        }
+        let spv = spirv_emit.emit_kernel_spirv(rm, rvsdg_idx, sr, strings)
+        if !spv.ok {
+            if String.is_empty(spv.error) {
+                let msg = String.fmt("stria emit-spirv: failed to emit SPIR-V for shader '{}'\n", fn_name)
+                let _ = os.write_stderr(String.as_str(msg))
+            } else {
+                let msg = String.fmt("stria emit-spirv: {}\n", String.as_str(spv.error))
+                let _ = os.write_stderr(String.as_str(msg))
+            }
+            return 1
+        }
+        let wn = Vec.len(spv.words)
+        var raw_bytes = Vec.[u8].with_capacity(wn * 4usize)
+        for wi in 0usize..wn {
+            let w = spv.words[wi]
+            Vec.push(inout raw_bytes, u8.trunc(w & 0xFFu32))
+            Vec.push(inout raw_bytes, u8.trunc((w >> 8u32) & 0xFFu32))
+            Vec.push(inout raw_bytes, u8.trunc((w >> 16u32) & 0xFFu32))
+            Vec.push(inout raw_bytes, u8.trunc((w >> 24u32) & 0xFFu32))
+        }
+        var dest = String.new()
+        if write_single_direct {
+            dest = String.from_str(out_path)
+        } else {
+            var dup_count: u32 = 0u32
+            for sj in 0usize..sel_count {
+                let kj = selected[sj]
+                if intern.get(strings, sr.fns[usize.from(sr.kernels[kj].fn_idx)].name) == fn_name {
+                    dup_count = dup_count + 1u32
+                }
+            }
+            let mod_id = usize.from(sr.fns[usize.from(k_fn_idx)].module_id)
+            let mod_path = if mod_id < Vec.len(prog.modules) { String.as_str(prog.modules[mod_id].path_str) } else { "" }
+            var file_name = String.new()
+            if (dup_count > 1u32) and (Slice.len(mod_path) > 0usize) {
+                let pref = sanitize_mod_prefix(mod_path)
+                file_name = String.fmt("{}.{}.spv", String.as_str(pref), fn_name)
+            } else {
+                file_name = String.fmt("{}.spv", fn_name)
+            }
+            dest = join_path(out_dir, String.as_str(file_name))
+        }
+        Vec.push(inout out_paths, move dest)
+        Vec.push(inout out_blobs, move raw_bytes)
+    }
+
+    // Check for duplicate destination paths (for example, modules 'a/b' and 'a_b').
+    for si in 0usize..sel_count {
+        let pi = String.as_str(out_paths[si])
+        for sj in (si + 1usize)..sel_count {
+            if String.as_str(out_paths[sj]) == pi {
+                let msg = String.fmt("stria emit-spirv: duplicate output path '{}'. Use '--shader <module>.<name>' with '-o'\n", pi)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+        }
+    }
+
+    for si in 0usize..sel_count {
+        let dp = String.as_str(out_paths[si])
+        if !os.write_file_atomic(dp, Vec.as_slice(out_blobs[si])) {
+            let msg = String.fmt("stria emit-spirv: failed to write '{}'\n", dp)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        }
+    }
+    0
+}
+
 fn run_build_native(
     target: Str,
     out_path: Str,
@@ -1282,6 +1506,123 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             has_depfile,
             load_opts,
         )
+    }
+    if cmd == "emit-spirv" {
+        var target = ""
+        var has_target = false
+        var out_path = ""
+        var has_out = false
+        var shader_filter = ""
+        var has_shader_filter = false
+        var offline = false
+        var emit_target = target_info.host_target_info()
+        var target_triple = ""
+        var has_target_triple = false
+        var overrides = Vec.[lockfile.DepOverride].new()
+        var i: usize = 2usize
+        loop {
+            if i >= argc { break }
+            let arg = args[i]
+            if arg == "-o" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("stria emit-spirv: missing value for '-o'\n")
+                    return 1
+                }
+                out_path = args[i + 1usize]
+                has_out = true
+                i = i + 2usize
+            } else if arg == "--shader" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("stria emit-spirv: missing value for '--shader'\n")
+                    return 1
+                }
+                shader_filter = args[i + 1usize]
+                has_shader_filter = true
+                i = i + 2usize
+            } else if (Slice.len(arg) >= 9usize) and (Slice.sub(arg, 0usize, 9usize) == "--shader=") {
+                shader_filter = Slice.sub(arg, 9usize, Slice.len(arg))
+                has_shader_filter = true
+                i = i + 1usize
+            } else if arg == "--offline" {
+                offline = true
+                i = i + 1usize
+            } else if arg == "--target" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("stria emit-spirv: missing value for '--target'\n")
+                    return 1
+                }
+                target_triple = args[i + 1usize]
+                let parsed_t = target_info.parse_target_triple(target_triple)
+                if !parsed_t.ok {
+                    let msg = String.fmt("stria emit-spirv: E_TARGET_UNSUPPORTED: unknown target '{}'\n", target_triple)
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+                emit_target = parsed_t.info
+                has_target_triple = true
+                i = i + 2usize
+            } else if (Slice.len(arg) >= 9usize) and (Slice.sub(arg, 0usize, 9usize) == "--target=") {
+                target_triple = Slice.sub(arg, 9usize, Slice.len(arg))
+                let parsed_t = target_info.parse_target_triple(target_triple)
+                if !parsed_t.ok {
+                    let msg = String.fmt("stria emit-spirv: E_TARGET_UNSUPPORTED: unknown target '{}'\n", target_triple)
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+                emit_target = parsed_t.info
+                has_target_triple = true
+                i = i + 1usize
+            } else if arg == "--override" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("stria emit-spirv: missing value for '--override'\n")
+                    return 1
+                }
+                let parsed = lockfile.parse_dep_override_arg(args[i + 1usize])
+                if !parsed.ok {
+                    let msg = String.fmt("stria emit-spirv: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+                lockfile.set_dep_override(inout overrides, parsed.item)
+                i = i + 2usize
+            } else if (Slice.len(arg) >= 11usize) and (Slice.sub(arg, 0usize, 11usize) == "--override=") {
+                let parsed = lockfile.parse_dep_override_arg(Slice.sub(arg, 11usize, Slice.len(arg)))
+                if !parsed.ok {
+                    let msg = String.fmt("stria emit-spirv: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+                lockfile.set_dep_override(inout overrides, parsed.item)
+                i = i + 1usize
+            } else if (Slice.len(arg) > 0usize) and (arg[0usize] == 45u8) {
+                let msg = String.fmt("stria emit-spirv: unknown flag '{}'\n", arg)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            } else if !has_target {
+                target = arg
+                has_target = true
+                i = i + 1usize
+            } else {
+                let msg = String.fmt("stria emit-spirv: unexpected extra argument '{}'\n", arg)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+        }
+        if has_out and (Slice.len(out_path) == 0usize) {
+            let _ = os.write_stderr("stria emit-spirv: '-o' requires a non-empty path\n")
+            return 1
+        }
+        if has_shader_filter and (Slice.len(shader_filter) == 0usize) {
+            let _ = os.write_stderr("stria emit-spirv: '--shader' requires a non-empty name\n")
+            return 1
+        }
+        if !has_target {
+            let _ = os.write_stderr("stria emit-spirv: expected <file.stria | dir | stria.toml>\n")
+            return 1
+        }
+        let _ = has_target_triple
+        let load_opts = modules.LoadOptions.{ offline: offline, overrides: move overrides, target: emit_target }
+        return run_emit_spirv(target, out_path, has_out, shader_filter, load_opts)
     }
     if cmd == "build-native" {
         var target = ""

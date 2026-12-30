@@ -8,8 +8,10 @@ import captures
 import diag
 import intern
 import modules
+import rvsdg
 import sema
 import source
+import spirv_emit
 import std/encoding/leb128 as leb128
 import sys/os as os
 import token
@@ -68,6 +70,8 @@ struct WasmEmitter {
     fn_has_sret: Vec[u8],
     data_seg: Vec[u8],
     embed_header_addrs: Vec[u32],
+    rvsdg_mod: Vec[rvsdg.RvsdgModule],
+    spirv_header_addrs: Vec[u32],
     alloc_fn_idx: u32,
     free_fn_idx: u32,
     realloc_fn_idx: u32,
@@ -490,6 +494,86 @@ fn intern_embed_slice_header(inout em: WasmEmitter, in sr: sema.SemaResult, embe
         Vec.push(inout em.data_seg, u8.trunc((byte_len >> u32.trunc(b * 8usize)) & 0xFFu64))
     }
     em.embed_header_addrs[eid] = header_addr
+    header_addr
+}
+
+fn intern_kernel_spirv_slice_header(
+    inout em: WasmEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    k_idx: u32,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    let ki = usize.from(k_idx)
+    if ki < Vec.len(em.spirv_header_addrs) {
+        let cached = em.spirv_header_addrs[ki]
+        if cached != 0u32 {
+            return cached
+        }
+    } else {
+        Vec.resize(inout em.spirv_header_addrs, ki + 1usize, 0u32)
+    }
+    let dcode = if em.is_mem64 { "E_EMIT_WASM64" } else { "E_EMIT_WASM32" }
+    if ki >= Vec.len(sr.kernels) {
+        em.failed = true
+        diag.error(inout diags, dcode, ast.span_of(pool, id), "invalid shader index for SPIR-V emission")
+        return 0u32
+    }
+    if Vec.len(em.rvsdg_mod) == 0usize {
+        Vec.push(inout em.rvsdg_mod, rvsdg.build_and_optimize(pool, strings, sr))
+    }
+    let k_fn_idx = sr.kernels[ki].fn_idx
+    var rvsdg_idx = sema.INVALID_INDEX
+    let rfn_count = Vec.len(em.rvsdg_mod[0usize].functions)
+    for ri in 0usize..rfn_count {
+        if em.rvsdg_mod[0usize].functions[ri].fn_idx == k_fn_idx {
+            rvsdg_idx = u32.trunc(ri)
+            break
+        }
+    }
+    if rvsdg_idx == sema.INVALID_INDEX {
+        em.failed = true
+        diag.error(inout diags, dcode, ast.span_of(pool, id), "failed to locate lowered RVSDG for shader")
+        return 0u32
+    }
+    let spv = spirv_emit.emit_kernel_spirv(em.rvsdg_mod[0usize], rvsdg_idx, sr, strings)
+    if !spv.ok {
+        em.failed = true
+        let err_msg = if String.is_empty(spv.error) { "failed to emit SPIR-V binary for shader" } else { String.as_str(spv.error) }
+        diag.error(inout diags, dcode, ast.span_of(pool, id), err_msg)
+        return 0u32
+    }
+    let ps: usize = if em.is_mem64 { 8usize } else { 4usize }
+    let word_align: usize = if ps > 4usize { ps } else { 4usize }
+    loop {
+        if (Vec.len(em.data_seg) % word_align) == 0usize { break }
+        Vec.push(inout em.data_seg, 0u8)
+    }
+    let data_addr = 1024u32 + u32.trunc(Vec.len(em.data_seg))
+    let wn = Vec.len(spv.words)
+    for wi in 0usize..wn {
+        let w = spv.words[wi]
+        Vec.push(inout em.data_seg, u8.trunc(w & 0xFFu32))
+        Vec.push(inout em.data_seg, u8.trunc((w >> 8u32) & 0xFFu32))
+        Vec.push(inout em.data_seg, u8.trunc((w >> 16u32) & 0xFFu32))
+        Vec.push(inout em.data_seg, u8.trunc((w >> 24u32) & 0xFFu32))
+    }
+    loop {
+        if (Vec.len(em.data_seg) % ps) == 0usize { break }
+        Vec.push(inout em.data_seg, 0u8)
+    }
+    let header_addr = 1024u32 + u32.trunc(Vec.len(em.data_seg))
+    let data_u64 = u64.from(data_addr)
+    let words_u64 = u64.from(wn)
+    for b in 0usize..ps {
+        Vec.push(inout em.data_seg, u8.trunc((data_u64 >> u32.trunc(b * 8usize)) & 0xFFu64))
+    }
+    for b in 0usize..ps {
+        Vec.push(inout em.data_seg, u8.trunc((words_u64 >> u32.trunc(b * 8usize)) & 0xFFu64))
+    }
+    em.spirv_header_addrs[ki] = header_addr
     header_addr
 }
 
@@ -5617,6 +5701,20 @@ fn emit_call(
         return true
     }
 
+    if tk == sema.TGT_KERNEL_SPIRV {
+        let header_addr = intern_kernel_spirv_slice_header(inout em, pool, sr, strings, id, target, inout diags)
+        if em.failed or (header_addr == 0u32) { return false }
+        w_ptr_const(inout em, u64.from(header_addr))
+        return true
+    }
+
+    if tk == sema.TGT_KERNEL_DISPATCH_CPU {
+        em.failed = true
+        let dcode = if em.is_mem64 { "E_EMIT_WASM64" } else { "E_EMIT_WASM32" }
+        diag.error(inout diags, dcode, ast.span_of(pool, id), "wasm backend does not support 'Shader.dispatch_cpu'")
+        return false
+    }
+
     if (tk == sema.TGT_SLICE_LEN) or (tk == sema.TGT_SLICE_AS_VIEW) or (tk == sema.TGT_SLICE_AS_MUT) or
         (tk == sema.TGT_SLICE_SUB) or (tk == sema.TGT_SLICE_COPY) or (tk == sema.TGT_SLICE_COPY_AT) or
         (tk == sema.TGT_SLICE_FILL) {
@@ -7036,6 +7134,136 @@ fn sig_eq(in a: WasmSig, in b: WasmSig) -> bool {
     true
 }
 
+fn wasm_mark_host_fn(in sr: sema.SemaResult, fidx: usize, inout reach: Vec[u8], inout wl: Vec[usize]) needs Alloc {
+    if (fidx >= Vec.len(sr.fns)) or (reach[fidx] != 0u8) {
+        return
+    }
+    if (!sr.fns[fidx].has_body) or sr.fns[fidx].is_kernel or sr.fns[fidx].has_shader_handle_param {
+        return
+    }
+    reach[fidx] = 1u8
+    Vec.push(inout wl, fidx)
+}
+
+fn wasm_walk_host_ast(in pool: ast.AstPool, in sr: sema.SemaResult, nid: u32, inout reach: Vec[u8], inout wl: Vec[usize]) needs Alloc {
+    if nid == ast.INVALID_NODE {
+        return
+    }
+    let idx = usize.from(nid)
+    if idx >= Vec.len(pool.kinds) {
+        return
+    }
+    if (idx < Vec.len(sr.node_target_kinds)) and (idx < Vec.len(sr.node_targets)) {
+        let tk = sr.node_target_kinds[idx]
+        if (tk == sema.TGT_FN) or (tk == sema.TGT_FN_VALUE) {
+            wasm_mark_host_fn(sr, usize.from(sr.node_targets[idx]), inout reach, inout wl)
+        }
+    }
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_BLOCK) or (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            wasm_walk_host_ast(pool, sr, pool.lists[usize.from(s + i)], inout reach, inout wl)
+        }
+        return
+    }
+    if nk == ast.NODE_LET_STMT {
+        wasm_walk_host_ast(pool, sr, pool.c[idx], inout reach, inout wl)
+        return
+    }
+    if nk == ast.NODE_VAR_STMT {
+        wasm_walk_host_ast(pool, sr, pool.b[idx], inout reach, inout wl)
+        return
+    }
+    if (nk == ast.NODE_ASSIGN_STMT) or (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or
+        (nk == ast.NODE_RANGE_EXPR) or (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_CATCH_EXPR) {
+        wasm_walk_host_ast(pool, sr, pool.a[idx], inout reach, inout wl)
+        wasm_walk_host_ast(pool, sr, pool.b[idx], inout reach, inout wl)
+        return
+    }
+    if nk == ast.NODE_FOR_STMT {
+        wasm_walk_host_ast(pool, sr, pool.b[idx], inout reach, inout wl)
+        wasm_walk_host_ast(pool, sr, pool.c[idx], inout reach, inout wl)
+        return
+    }
+    if nk == ast.NODE_IF_EXPR {
+        wasm_walk_host_ast(pool, sr, pool.a[idx], inout reach, inout wl)
+        wasm_walk_host_ast(pool, sr, pool.b[idx], inout reach, inout wl)
+        wasm_walk_host_ast(pool, sr, pool.c[idx], inout reach, inout wl)
+        return
+    }
+    if nk == ast.NODE_MATCH_EXPR {
+        wasm_walk_host_ast(pool, sr, pool.c[idx], inout reach, inout wl)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arm = pool.lists[usize.from(s + i)]
+            if arm != ast.INVALID_NODE {
+                wasm_walk_host_ast(pool, sr, pool.b[usize.from(arm)], inout reach, inout wl)
+                wasm_walk_host_ast(pool, sr, pool.c[usize.from(arm)], inout reach, inout wl)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_STRUCT_LIT_EXPR {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let fi = pool.lists[usize.from(s + i)]
+            if fi != ast.INVALID_NODE {
+                wasm_walk_host_ast(pool, sr, pool.a[usize.from(fi)], inout reach, inout wl)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        wasm_walk_host_ast(pool, sr, pool.c[idx], inout reach, inout wl)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arg = pool.lists[usize.from(s + i)]
+            if arg != ast.INVALID_NODE {
+                wasm_walk_host_ast(pool, sr, pool.a[usize.from(arg)], inout reach, inout wl)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_WITH_STMT {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let b = pool.lists[usize.from(s + i)]
+            if b != ast.INVALID_NODE {
+                wasm_walk_host_ast(pool, sr, pool.a[usize.from(b)], inout reach, inout wl)
+            }
+        }
+        wasm_walk_host_ast(pool, sr, pool.c[idx], inout reach, inout wl)
+        return
+    }
+    if nk == ast.NODE_GENERIC_APPLY_EXPR {
+        wasm_walk_host_ast(pool, sr, pool.c[idx], inout reach, inout wl)
+        return
+    }
+    if nk == ast.NODE_LAMBDA_EXPR {
+        wasm_walk_host_ast(pool, sr, pool.extra[idx], inout reach, inout wl)
+        return
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) or
+        (nk == ast.NODE_RETURN_STMT) or (nk == ast.NODE_BREAK_STMT) or (nk == ast.NODE_EXPR_STMT) or
+        (nk == ast.NODE_DEFER_STMT) or (nk == ast.NODE_ERRDEFER_STMT) or (nk == ast.NODE_TRUST_EXPR) or
+        (nk == ast.NODE_LOOP_EXPR) or (nk == ast.NODE_SCOPE_STMT) {
+        wasm_walk_host_ast(pool, sr, pool.a[idx], inout reach, inout wl)
+        return
+    }
+    if nk == ast.NODE_WEAK_STMT {
+        wasm_walk_host_ast(pool, sr, pool.a[idx], inout reach, inout wl)
+        wasm_walk_host_ast(pool, sr, pool.b[idx], inout reach, inout wl)
+        wasm_walk_host_ast(pool, sr, pool.c[idx], inout reach, inout wl)
+    }
+}
+
 fn emit_program_wasm(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
@@ -7055,6 +7283,8 @@ fn emit_program_wasm(
         fn_has_sret: Vec.[u8].with_capacity(fn_count),
         data_seg: Vec.[u8].new(),
         embed_header_addrs: Vec.[u32].new(),
+        rvsdg_mod: Vec.[rvsdg.RvsdgModule].new(),
+        spirv_header_addrs: Vec.[u32].new(),
         alloc_fn_idx: 0u32,
         free_fn_idx: 0u32,
         realloc_fn_idx: 0u32,
@@ -7089,10 +7319,45 @@ fn emit_program_wasm(
     Vec.resize(inout em.addr_taken, local_count, 0u8)
     Vec.resize(inout em.expr_mem_off, node_count, 0u32)
 
+    // Compute host-only reachability from main and entry-module pub functions, excluding shader bodies.
+    var reachable_fn = Vec.[u8].with_capacity(fn_count)
+    Vec.resize(inout reachable_fn, fn_count, 0u8)
+    var host_wl = Vec.[usize].new()
+    if (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (usize.from(sr.entry_main_fn_idx) < fn_count) {
+        wasm_mark_host_fn(sr, usize.from(sr.entry_main_fn_idx), inout reachable_fn, inout host_wl)
+    }
+    for fi in 0usize..fn_count {
+        if (sr.fns[fi].module_id == sr.entry_module_id) and sr.fns[fi].is_pub and
+            (!sr.fns[fi].is_generic_inst) and (!sr.fns[fi].is_impl_method) {
+            wasm_mark_host_fn(sr, fi, inout reachable_fn, inout host_wl)
+        }
+    }
+    if Vec.len(host_wl) == 0usize {
+        for fi in 0usize..fn_count {
+            wasm_mark_host_fn(sr, fi, inout reachable_fn, inout host_wl)
+        }
+    }
+    var wcur: usize = 0usize
+    loop {
+        if wcur >= Vec.len(host_wl) { break }
+        let fi = host_wl[wcur]
+        wcur = wcur + 1usize
+        let dnode = usize.from(sr.fns[fi].decl_node)
+        if dnode < Vec.len(pool.extra) {
+            wasm_walk_host_ast(pool, sr, pool.extra[dnode], inout reachable_fn, inout host_wl)
+        }
+        for ri in 0usize..Vec.len(sr.fns[fi].requires_exprs) {
+            wasm_walk_host_ast(pool, sr, sr.fns[fi].requires_exprs[ri], inout reachable_fn, inout host_wl)
+        }
+        for ei in 0usize..Vec.len(sr.fns[fi].ensures_exprs) {
+            wasm_walk_host_ast(pool, sr, sr.fns[fi].ensures_exprs[ei], inout reachable_fn, inout host_wl)
+        }
+    }
+
     var emitted_fns = Vec.[usize].new()
     for fi in 0usize..fn_count {
-        if !sr.fns[fi].has_body { continue }
-        if sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper or sr.fns[fi].is_kernel or sr.fns[fi].has_shader_handle_param {
+        if (!sr.fns[fi].has_body) or sr.fns[fi].is_kernel or sr.fns[fi].has_shader_handle_param or (reachable_fn[fi] == 0u8) { continue }
+        if sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper {
             diag.error(inout diags, dcode, ast.span_of(pool, sr.fns[fi].decl_node), "unsupported function kind in wasm")
             return Vec.[u8].new()
         }

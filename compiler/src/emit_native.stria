@@ -1322,10 +1322,146 @@ fn emit_index_addr(
     }
     let base_ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, base_node))
     if types.is_matrix(sr.types, base_ty) {
-        emit_native_model.fail_native(inout em, ast.span_of(pool, id), "matrix column indexing is not supported in native backend", inout diags)
-        return false
+        let dim = types.matrix_dim(sr.types, base_ty)
+        let col_stride: u64 = if dim == 2u32 { 8u64 } else { 16u64 }
+        let base_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        if emit_native_model.is_place_expr(pool, sr, base_node, true) {
+            if !emit_place_addr(inout em, pool, sr, rm, strings, base_node, inout diags) { return false }
+        } else {
+            if !emit_expr(inout em, pool, sr, rm, strings, base_node, inout diags) { return false }
+        }
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, base_slot, x86_64.RAX)
+        if !emit_expr(inout em, pool, sr, rm, strings, index_node, inout diags) { return false }
+        let m_idx_ty = emit_native_model.node_ty(sr, index_node)
+        if types.is_signed_int(sr.types, m_idx_ty) {
+            emit_native_model.emit_normalize_int_rax(inout em, sr.types, m_idx_ty)
+        }
+        if em.in_kernel {
+            let oob_lbl = x86_64.new_label(inout em.cb)
+            let done_lbl = x86_64.new_label(inout em.cb)
+            x86_64.cmp_ri64(inout em.cb, x86_64.RAX, i32.trunc(dim))
+            x86_64.jcc_label(inout em.cb, x86_64.CC_AE, oob_lbl)
+            x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, base_slot)
+            rvsdg_native.emit_scaled_index_lea(inout em.cb, x86_64.RAX, x86_64.RCX, x86_64.RAX, col_stride, 0)
+            x86_64.jmp_label(inout em.cb, done_lbl)
+            x86_64.bind_label(inout em.cb, oob_lbl)
+            let zero_slot = emit_native_model.alloc_slot(inout em, col_stride, 16u64)
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, zero_slot)
+            emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, col_stride)
+            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, zero_slot)
+            x86_64.bind_label(inout em.cb, done_lbl)
+            return true
+        }
+        x86_64.cmp_ri64(inout em.cb, x86_64.RAX, i32.trunc(dim))
+        emit_native_model.emit_jcc_cold_oob(inout em, x86_64.CC_AE)
+        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, base_slot)
+        rvsdg_native.emit_scaled_index_lea(inout em.cb, x86_64.RAX, x86_64.RCX, x86_64.RAX, col_stride, 0)
+        return true
     }
     let bk = types.kind_of(sr.types, base_ty)
+    if bk == types.TK_SIMD_VEC {
+        let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, base_ty))]
+        let v_esz = emit_native_model.type_size(sr.types, sv.elem)
+        let base_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        if emit_native_model.is_simd_128(sr.types, base_ty) {
+            let v_slot = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
+            if emit_native_model.is_place_expr(pool, sr, base_node, true) and
+                (emit_native_model.local_xmm_reg_of(em, pool, sr, base_node) == emit_native_model.REG_NONE) and
+                (emit_native_model.local_reg_of(em, pool, sr, base_node) == emit_native_model.REG_NONE) {
+                if !emit_place_addr(inout em, pool, sr, rm, strings, base_node, inout diags) { return false }
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, base_slot, x86_64.RAX)
+            } else {
+                if !emit_expr(inout em, pool, sr, rm, strings, base_node, inout diags) { return false }
+                x86_64.movdqu_mx(inout em.cb, x86_64.RBP, v_slot, x86_64.XMM0)
+                x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, v_slot)
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, base_slot, x86_64.RAX)
+            }
+        } else {
+            if emit_native_model.is_place_expr(pool, sr, base_node, true) and
+                (emit_native_model.local_xmm_reg_of(em, pool, sr, base_node) == emit_native_model.REG_NONE) and
+                (emit_native_model.local_reg_of(em, pool, sr, base_node) == emit_native_model.REG_NONE) {
+                if !emit_place_addr(inout em, pool, sr, rm, strings, base_node, inout diags) { return false }
+            } else {
+                if !emit_expr(inout em, pool, sr, rm, strings, base_node, inout diags) { return false }
+            }
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, base_slot, x86_64.RAX)
+        }
+        if !emit_expr(inout em, pool, sr, rm, strings, index_node, inout diags) { return false }
+        let v_idx_ty = emit_native_model.node_ty(sr, index_node)
+        if types.is_signed_int(sr.types, v_idx_ty) {
+            emit_native_model.emit_normalize_int_rax(inout em, sr.types, v_idx_ty)
+        }
+        if em.in_kernel {
+            let oob_lbl = x86_64.new_label(inout em.cb)
+            let done_lbl = x86_64.new_label(inout em.cb)
+            x86_64.cmp_ri64(inout em.cb, x86_64.RAX, i32.trunc(sv.lanes))
+            x86_64.jcc_label(inout em.cb, x86_64.CC_AE, oob_lbl)
+            x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, base_slot)
+            rvsdg_native.emit_scaled_index_lea(inout em.cb, x86_64.RAX, x86_64.RCX, x86_64.RAX, v_esz, 0)
+            x86_64.jmp_label(inout em.cb, done_lbl)
+            x86_64.bind_label(inout em.cb, oob_lbl)
+            let zsz = if v_esz > 8u64 { v_esz } else { 8u64 }
+            let zero_slot = emit_native_model.alloc_slot(inout em, zsz, 8u64)
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, zero_slot)
+            emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, zsz)
+            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, zero_slot)
+            x86_64.bind_label(inout em.cb, done_lbl)
+            return true
+        }
+        x86_64.cmp_ri64(inout em.cb, x86_64.RAX, i32.trunc(sv.lanes))
+        emit_native_model.emit_jcc_cold_oob(inout em, x86_64.CC_AE)
+        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, base_slot)
+        rvsdg_native.emit_scaled_index_lea(inout em.cb, x86_64.RAX, x86_64.RCX, x86_64.RAX, v_esz, 0)
+        return true
+    }
+    if em.in_kernel and ((bk == types.TK_VIEW_SLICE) or (bk == types.TK_ARRAY)) {
+        let k_elem_ty = emit_native_model.slice_elem_type(sr.types, base_ty)
+        let k_esz = emit_native_model.type_size(sr.types, k_elem_ty)
+        let k_eal = emit_native_model.type_align(sr.types, k_elem_ty)
+        let k_ptr_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let k_len_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        if bk == types.TK_ARRAY {
+            if emit_native_model.is_place_expr(pool, sr, base_node, true) and
+                (emit_native_model.local_xmm_reg_of(em, pool, sr, base_node) == emit_native_model.REG_NONE) and
+                (emit_native_model.local_reg_of(em, pool, sr, base_node) == emit_native_model.REG_NONE) {
+                if !emit_place_addr(inout em, pool, sr, rm, strings, base_node, inout diags) { return false }
+            } else {
+                if !emit_expr(inout em, pool, sr, rm, strings, base_node, inout diags) { return false }
+            }
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, k_ptr_slot, x86_64.RAX)
+            let alen = sr.types.arrays[usize.from(types.payload_of(sr.types, base_ty))].length
+            x86_64.mov_ri64(inout em.cb, x86_64.RCX, alen)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, k_len_slot, x86_64.RCX)
+        } else {
+            if !emit_expr(inout em, pool, sr, rm, strings, base_node, inout diags) { return false }
+            x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RAX, 0)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, k_ptr_slot, x86_64.RCX)
+            x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RAX, 8)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, k_len_slot, x86_64.RDX)
+        }
+        if !emit_expr(inout em, pool, sr, rm, strings, index_node, inout diags) { return false }
+        let k_idx_ty = emit_native_model.node_ty(sr, index_node)
+        if types.is_signed_int(sr.types, k_idx_ty) {
+            emit_native_model.emit_normalize_int_rax(inout em, sr.types, k_idx_ty)
+        }
+        let oob_lbl = x86_64.new_label(inout em.cb)
+        let done_lbl = x86_64.new_label(inout em.cb)
+        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, k_len_slot)
+        x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, oob_lbl)
+        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, k_ptr_slot)
+        rvsdg_native.emit_scaled_index_lea(inout em.cb, x86_64.RAX, x86_64.RCX, x86_64.RAX, k_esz, 0)
+        x86_64.jmp_label(inout em.cb, done_lbl)
+        x86_64.bind_label(inout em.cb, oob_lbl)
+        let zsz = if k_esz > 8u64 { k_esz } else { 8u64 }
+        let zal = if k_eal > 8u64 { k_eal } else { 8u64 }
+        let zero_slot = emit_native_model.alloc_slot(inout em, zsz, zal)
+        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, zero_slot)
+        emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, zsz)
+        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, zero_slot)
+        x86_64.bind_label(inout em.cb, done_lbl)
+        return true
+    }
     let proven = emit_native_analysis.is_index_proven_in_bounds(em, pool, sr, rm, strings, id, base_node, index_node, base_ty) or
         emit_native_model.is_struct_vec_field_proven(em, pool, sr, base_node, index_node)
     let elem_ty = emit_native_model.slice_elem_type(sr.types, base_ty)
@@ -2536,6 +2672,7 @@ fn try_emit_float_index_load_to_xmm(
     dst_xmm: u8,
     inout diags: diag.DiagBag,
 ) -> i32 needs Alloc {
+    if em.in_kernel { return 0 }
     let idx = usize.from(id)
     let ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, id))
     if !emit_native_model.is_scalar_float(sr.types, ty) { return 0 }
@@ -2838,6 +2975,356 @@ fn emit_simd_96_copy_from_rax(inout em: emit_native_model.NativeEmitter, slot: i
     x86_64.mov_mr32(inout em.cb, x86_64.RBP, slot + 12, x86_64.RCX)
 }
 
+fn emit_shader_load_f32_const(inout em: emit_native_model.NativeEmitter, bits: u32, dst_xmm: u8) needs Alloc {
+    if bits == 0u32 {
+        x86_64.pxor(inout em.cb, dst_xmm, dst_xmm)
+    } else {
+        let ro_off = emit_native_model.add_rodata_f32_dedup(inout em, bits)
+        x86_64.movss_rip_rodata(inout em.cb, dst_xmm, ro_off)
+    }
+}
+
+fn emit_shader_f32_abs(inout em: emit_native_model.NativeEmitter, reg: u8) needs Alloc {
+    x86_64.movd_rx(inout em.cb, x86_64.RAX, reg)
+    x86_64.and_ri32(inout em.cb, x86_64.RAX, 0x7FFFFFFF)
+    x86_64.movd_xr(inout em.cb, reg, x86_64.RAX)
+}
+
+fn emit_shader_f32_neg(inout em: emit_native_model.NativeEmitter, reg: u8) needs Alloc {
+    x86_64.movd_rx(inout em.cb, x86_64.RAX, reg)
+    x86_64.mov_ri32(inout em.cb, x86_64.RCX, 0x80000000u32)
+    x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RCX)
+    x86_64.movd_xr(inout em.cb, reg, x86_64.RAX)
+}
+
+fn emit_shader_store_val_to_slot(inout em: emit_native_model.NativeEmitter, in tpool: types.TypePool, ty: u32, slot: i32) needs Alloc {
+    let u = emit_native_model.unwrap_distinct(tpool, ty)
+    if emit_native_model.is_simd_128(tpool, u) {
+        x86_64.movdqu_mx(inout em.cb, x86_64.RBP, slot, x86_64.XMM0)
+    } else if emit_native_model.is_scalar_float(tpool, u) {
+        if types.kind_of(tpool, u) == types.TK_F32 {
+            x86_64.movss_mx(inout em.cb, x86_64.RBP, slot, x86_64.XMM0)
+        } else {
+            x86_64.movsd_mx(inout em.cb, x86_64.RBP, slot, x86_64.XMM0)
+        }
+    } else if emit_native_model.is_scalar_gp(tpool, u) {
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot, x86_64.RAX)
+    } else {
+        let sz = emit_native_model.type_size(tpool, u)
+        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, slot)
+        emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RAX, sz)
+    }
+}
+
+fn emit_shader_finish_val_from_slot(inout em: emit_native_model.NativeEmitter, in tpool: types.TypePool, ty: u32, slot: i32) needs Alloc {
+    let u = emit_native_model.unwrap_distinct(tpool, ty)
+    if emit_native_model.is_simd_128(tpool, u) {
+        x86_64.movdqu_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, slot)
+    } else if emit_native_model.is_scalar_float(tpool, u) {
+        if types.kind_of(tpool, u) == types.TK_F32 {
+            x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, slot)
+        } else {
+            x86_64.movsd_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, slot)
+        }
+    } else if emit_native_model.is_scalar_gp(tpool, u) {
+        emit_native_model.emit_load_scalar_gp(inout em, tpool, u, x86_64.RAX, x86_64.RBP, slot)
+    } else {
+        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, slot)
+    }
+}
+
+fn emit_matrix_binary_expr(
+    inout em: emit_native_model.NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    lhs_node: u32,
+    rhs_node: u32,
+    op: u8,
+    lhs_ty: u32,
+    rhs_ty: u32,
+    res_ty: u32,
+    id: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let l_is_mat = types.is_matrix(sr.types, lhs_ty)
+    let r_is_mat = types.is_matrix(sr.types, rhs_ty)
+    let dim = if l_is_mat { types.matrix_dim(sr.types, lhs_ty) } else { types.matrix_dim(sr.types, rhs_ty) }
+    let col_stride: i32 = if dim == 2u32 { 8 } else { 16 }
+    let msz = emit_native_model.type_size(sr.types, if l_is_mat { lhs_ty } else { rhs_ty })
+    let mal = emit_native_model.type_align(sr.types, if l_is_mat { lhs_ty } else { rhs_ty })
+
+    // mat op mat
+    if l_is_mat and r_is_mat {
+        let a_slot = emit_native_model.alloc_slot(inout em, msz, mal)
+        let b_slot = emit_native_model.alloc_slot(inout em, msz, mal)
+        if !emit_expr(inout em, pool, sr, rm, strings, lhs_node, inout diags) { return false }
+        emit_shader_store_val_to_slot(inout em, sr.types, lhs_ty, a_slot)
+        if !emit_expr(inout em, pool, sr, rm, strings, rhs_node, inout diags) { return false }
+        emit_shader_store_val_to_slot(inout em, sr.types, rhs_ty, b_slot)
+        if (op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ) {
+            let ne_lbl = x86_64.new_label(inout em.cb)
+            let done_lbl = x86_64.new_label(inout em.cb)
+            for c in 0u32..dim {
+                for r in 0u32..dim {
+                    let off = (i32.trunc(c) * col_stride) + (i32.trunc(r) * 4)
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, a_slot + off)
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, b_slot + off)
+                    x86_64.ucomiss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                    x86_64.jcc_label(inout em.cb, x86_64.CC_P, ne_lbl)
+                    x86_64.jcc_label(inout em.cb, x86_64.CC_NE, ne_lbl)
+                }
+            }
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, if op == token.TOK_EQ_EQ { 1u32 } else { 0u32 })
+            x86_64.jmp_label(inout em.cb, done_lbl)
+            x86_64.bind_label(inout em.cb, ne_lbl)
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, if op == token.TOK_EQ_EQ { 0u32 } else { 1u32 })
+            x86_64.bind_label(inout em.cb, done_lbl)
+            return true
+        }
+        let out_slot = emit_native_model.alloc_slot(inout em, msz, mal)
+        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot)
+        emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, msz)
+        if (op == token.TOK_PLUS) or (op == token.TOK_MINUS) {
+            for c in 0u32..dim {
+                for r in 0u32..dim {
+                    let off = (i32.trunc(c) * col_stride) + (i32.trunc(r) * 4)
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, a_slot + off)
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, b_slot + off)
+                    if op == token.TOK_PLUS {
+                        x86_64.addss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                    } else {
+                        x86_64.subss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                    }
+                    x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + off, x86_64.XMM0)
+                }
+            }
+            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, out_slot)
+            return true
+        }
+        if op == token.TOK_STAR {
+            for c in 0u32..dim {
+                for r in 0u32..dim {
+                    x86_64.pxor(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+                    for k in 0u32..dim {
+                        let a_off = (i32.trunc(k) * col_stride) + (i32.trunc(r) * 4)
+                        let b_off = (i32.trunc(c) * col_stride) + (i32.trunc(k) * 4)
+                        x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, a_slot + a_off)
+                        x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, b_slot + b_off)
+                        x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+                        x86_64.addss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                    }
+                    let o_off = (i32.trunc(c) * col_stride) + (i32.trunc(r) * 4)
+                    x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + o_off, x86_64.XMM0)
+                }
+            }
+            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, out_slot)
+            return true
+        }
+        emit_native_model.fail_native(inout em, ast.span_of(pool, id), "unsupported matrix binary operator in native backend", inout diags)
+        return false
+    }
+
+    // mat * scalar or scalar * mat
+    if (op == token.TOK_STAR) and (emit_native_model.is_scalar_float(sr.types, lhs_ty) or emit_native_model.is_scalar_float(sr.types, rhs_ty)) {
+        let m_slot = emit_native_model.alloc_slot(inout em, msz, mal)
+        let s_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let out_slot = emit_native_model.alloc_slot(inout em, msz, mal)
+        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot)
+        emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, msz)
+        if l_is_mat {
+            if !emit_expr(inout em, pool, sr, rm, strings, lhs_node, inout diags) { return false }
+            emit_shader_store_val_to_slot(inout em, sr.types, lhs_ty, m_slot)
+            if !emit_expr(inout em, pool, sr, rm, strings, rhs_node, inout diags) { return false }
+            x86_64.movss_mx(inout em.cb, x86_64.RBP, s_slot, x86_64.XMM0)
+        } else {
+            if !emit_expr(inout em, pool, sr, rm, strings, lhs_node, inout diags) { return false }
+            x86_64.movss_mx(inout em.cb, x86_64.RBP, s_slot, x86_64.XMM0)
+            if !emit_expr(inout em, pool, sr, rm, strings, rhs_node, inout diags) { return false }
+            emit_shader_store_val_to_slot(inout em, sr.types, rhs_ty, m_slot)
+        }
+        x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, s_slot)
+        for c in 0u32..dim {
+            for r in 0u32..dim {
+                let off = (i32.trunc(c) * col_stride) + (i32.trunc(r) * 4)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, m_slot + off)
+                x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + off, x86_64.XMM0)
+            }
+        }
+        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, out_slot)
+        return true
+    }
+
+    // mat * vec or vec * mat
+    if op == token.TOK_STAR {
+        let m_slot = emit_native_model.alloc_slot(inout em, msz, mal)
+        let v_slot = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
+        let out_slot = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
+        if l_is_mat {
+            if !emit_expr(inout em, pool, sr, rm, strings, lhs_node, inout diags) { return false }
+            emit_shader_store_val_to_slot(inout em, sr.types, lhs_ty, m_slot)
+            if !emit_expr(inout em, pool, sr, rm, strings, rhs_node, inout diags) { return false }
+            emit_shader_store_val_to_slot(inout em, sr.types, rhs_ty, v_slot)
+            for r in 0u32..dim {
+                x86_64.pxor(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+                for c in 0u32..dim {
+                    let m_off = (i32.trunc(c) * col_stride) + (i32.trunc(r) * 4)
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, m_slot + m_off)
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, v_slot + (i32.trunc(c) * 4))
+                    x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+                    x86_64.addss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                }
+                x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + (i32.trunc(r) * 4), x86_64.XMM0)
+            }
+        } else {
+            if !emit_expr(inout em, pool, sr, rm, strings, lhs_node, inout diags) { return false }
+            emit_shader_store_val_to_slot(inout em, sr.types, lhs_ty, v_slot)
+            if !emit_expr(inout em, pool, sr, rm, strings, rhs_node, inout diags) { return false }
+            emit_shader_store_val_to_slot(inout em, sr.types, rhs_ty, m_slot)
+            for c in 0u32..dim {
+                x86_64.pxor(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+                for r in 0u32..dim {
+                    let m_off = (i32.trunc(c) * col_stride) + (i32.trunc(r) * 4)
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, v_slot + (i32.trunc(r) * 4))
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, m_slot + m_off)
+                    x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+                    x86_64.addss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                }
+                x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + (i32.trunc(c) * 4), x86_64.XMM0)
+            }
+        }
+        emit_shader_finish_val_from_slot(inout em, sr.types, res_ty, out_slot)
+        return true
+    }
+
+    emit_native_model.fail_native(inout em, ast.span_of(pool, id), "unsupported matrix binary operator in native backend", inout diags)
+    false
+}
+
+fn emit_bool_vec_binary_expr(
+    inout em: emit_native_model.NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    lhs_node: u32,
+    rhs_node: u32,
+    op: u8,
+    lhs_ty: u32,
+    rhs_ty: u32,
+    res_ty: u32,
+    id: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    // boolxN op boolxN
+    if types.is_bool_vec(sr.types, lhs_ty) {
+        let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, lhs_ty))]
+        let a_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let b_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        if !emit_expr(inout em, pool, sr, rm, strings, lhs_node, inout diags) { return false }
+        emit_shader_store_val_to_slot(inout em, sr.types, lhs_ty, a_slot)
+        if !emit_expr(inout em, pool, sr, rm, strings, rhs_node, inout diags) { return false }
+        emit_shader_store_val_to_slot(inout em, sr.types, rhs_ty, b_slot)
+        if ((op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ)) and !types.is_bool_vec(sr.types, res_ty) {
+            let ne_lbl = x86_64.new_label(inout em.cb)
+            let done_lbl = x86_64.new_label(inout em.cb)
+            for li in 0u32..sv.lanes {
+                let off = i32.trunc(li)
+                x86_64.movzx_r64_m8(inout em.cb, x86_64.RAX, x86_64.RBP, a_slot + off)
+                x86_64.movzx_r64_m8(inout em.cb, x86_64.RCX, x86_64.RBP, b_slot + off)
+                x86_64.and_ri32(inout em.cb, x86_64.RAX, 1)
+                x86_64.and_ri32(inout em.cb, x86_64.RCX, 1)
+                x86_64.cmp_rr32(inout em.cb, x86_64.RAX, x86_64.RCX)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_NE, ne_lbl)
+            }
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, if op == token.TOK_EQ_EQ { 1u32 } else { 0u32 })
+            x86_64.jmp_label(inout em.cb, done_lbl)
+            x86_64.bind_label(inout em.cb, ne_lbl)
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, if op == token.TOK_EQ_EQ { 0u32 } else { 1u32 })
+            x86_64.bind_label(inout em.cb, done_lbl)
+            return true
+        }
+        let out_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, out_slot, x86_64.RAX)
+        for li in 0u32..sv.lanes {
+            let off = i32.trunc(li)
+            x86_64.movzx_r64_m8(inout em.cb, x86_64.RAX, x86_64.RBP, a_slot + off)
+            x86_64.movzx_r64_m8(inout em.cb, x86_64.RCX, x86_64.RBP, b_slot + off)
+            x86_64.and_ri32(inout em.cb, x86_64.RAX, 1)
+            x86_64.and_ri32(inout em.cb, x86_64.RCX, 1)
+            if (op == token.TOK_AMP) or (op == token.TOK_KW_AND) {
+                x86_64.and_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+            } else if (op == token.TOK_PIPE) or (op == token.TOK_KW_OR) {
+                x86_64.or_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+            } else if (op == token.TOK_CARET) or (op == token.TOK_BANG_EQ) {
+                x86_64.xor_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+            } else if op == token.TOK_EQ_EQ {
+                x86_64.xor_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+                x86_64.xor_ri32(inout em.cb, x86_64.RAX, 1)
+            } else {
+                emit_native_model.fail_native(inout em, ast.span_of(pool, id), "unsupported boolean vector binary operator in native backend", inout diags)
+                return false
+            }
+            x86_64.and_ri32(inout em.cb, x86_64.RAX, 1)
+            x86_64.mov_mr8(inout em.cb, x86_64.RBP, out_slot + off, x86_64.RAX)
+        }
+        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, out_slot)
+        return true
+    }
+
+    // Component-wise SIMD comparison returning boolxN.
+    if types.is_bool_vec(sr.types, res_ty) and (types.kind_of(sr.types, lhs_ty) == types.TK_SIMD_VEC) {
+        let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, lhs_ty))]
+        let ek = types.kind_of(sr.types, emit_native_model.unwrap_distinct(sr.types, sv.elem))
+        let esz = i32.trunc(emit_native_model.type_size(sr.types, sv.elem))
+        let vsz = emit_native_model.type_size(sr.types, lhs_ty)
+        let val = emit_native_model.type_align(sr.types, lhs_ty)
+        let a_slot = emit_native_model.alloc_slot(inout em, if vsz < 16u64 { 16u64 } else { vsz }, if val < 16u64 { 16u64 } else { val })
+        let b_slot = emit_native_model.alloc_slot(inout em, if vsz < 16u64 { 16u64 } else { vsz }, if val < 16u64 { 16u64 } else { val })
+        let out_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        if !emit_expr(inout em, pool, sr, rm, strings, lhs_node, inout diags) { return false }
+        emit_shader_store_val_to_slot(inout em, sr.types, lhs_ty, a_slot)
+        if !emit_expr(inout em, pool, sr, rm, strings, rhs_node, inout diags) { return false }
+        emit_shader_store_val_to_slot(inout em, sr.types, rhs_ty, b_slot)
+        for li in 0u32..sv.lanes {
+            let off = i32.trunc(li) * esz
+            if (ek == types.TK_F32) or (ek == types.TK_F64) {
+                let is_f32 = ek == types.TK_F32
+                if is_f32 {
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, a_slot + off)
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, b_slot + off)
+                } else {
+                    x86_64.movsd_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, a_slot + off)
+                    x86_64.movsd_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, b_slot + off)
+                }
+                if !emit_native_simd.emit_float_binop_regs(inout em, op, is_f32, x86_64.XMM1, ast.span_of(pool, id), inout diags) { return false }
+            } else {
+                emit_native_model.emit_load_scalar_gp(inout em, sr.types, sv.elem, x86_64.RAX, x86_64.RBP, a_slot + off)
+                emit_native_model.emit_load_scalar_gp(inout em, sr.types, sv.elem, x86_64.RCX, x86_64.RBP, b_slot + off)
+                x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+                let is_sig = types.is_signed_int(sr.types, sv.elem)
+                let cc = if op == token.TOK_EQ_EQ { x86_64.CC_E }
+                else if op == token.TOK_BANG_EQ { x86_64.CC_NE }
+                else if op == token.TOK_LT { if is_sig { x86_64.CC_L } else { x86_64.CC_B } }
+                else if op == token.TOK_LT_EQ { if is_sig { x86_64.CC_LE } else { x86_64.CC_BE } }
+                else if op == token.TOK_GT { if is_sig { x86_64.CC_G } else { x86_64.CC_A } }
+                else { if is_sig { x86_64.CC_GE } else { x86_64.CC_AE } }
+                x86_64.setcc(inout em.cb, cc, x86_64.RAX)
+                x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
+            }
+            x86_64.mov_mr8(inout em.cb, x86_64.RBP, out_slot + i32.trunc(li), x86_64.RAX)
+        }
+        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, out_slot)
+        return true
+    }
+
+    emit_native_model.fail_native(inout em, ast.span_of(pool, id), "unsupported boolean vector binary operator in native backend", inout diags)
+    false
+}
+
 fn emit_binary_expr(
     inout em: emit_native_model.NativeEmitter,
     in pool: ast.AstPool,
@@ -2855,10 +3342,11 @@ fn emit_binary_expr(
     let lhs_ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, lhs_node))
     let rhs_ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, rhs_node))
     let res_ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, id))
-    if types.is_matrix(sr.types, lhs_ty) or types.is_matrix(sr.types, rhs_ty) or types.is_matrix(sr.types, res_ty) or
-        types.is_bool_vec(sr.types, lhs_ty) or types.is_bool_vec(sr.types, rhs_ty) or types.is_bool_vec(sr.types, res_ty) {
-        emit_native_model.fail_native(inout em, ast.span_of(pool, id), "matrix and boolean vector binary operators are not supported in native backend", inout diags)
-        return false
+    if types.is_matrix(sr.types, lhs_ty) or types.is_matrix(sr.types, rhs_ty) or types.is_matrix(sr.types, res_ty) {
+        return emit_matrix_binary_expr(inout em, pool, sr, rm, strings, lhs_node, rhs_node, op, lhs_ty, rhs_ty, res_ty, id, inout diags)
+    }
+    if types.is_bool_vec(sr.types, lhs_ty) or types.is_bool_vec(sr.types, rhs_ty) or types.is_bool_vec(sr.types, res_ty) {
+        return emit_bool_vec_binary_expr(inout em, pool, sr, rm, strings, lhs_node, rhs_node, op, lhs_ty, rhs_ty, res_ty, id, inout diags)
     }
 
     // Short-circuiting logical AND / OR.
@@ -3603,9 +4091,51 @@ fn emit_unary_expr(
     let inner = pool.a[idx]
     let op = u8.trunc(pool.c[idx])
     let ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, id))
-    if types.is_matrix(sr.types, ty) or types.is_bool_vec(sr.types, ty) {
-        emit_native_model.fail_native(inout em, ast.span_of(pool, id), "matrix and boolean vector unary operators are not supported in native backend", inout diags)
-        return false
+    if types.is_matrix(sr.types, ty) {
+        if op != token.TOK_MINUS {
+            emit_native_model.fail_native(inout em, ast.span_of(pool, id), "unsupported matrix unary operator in native backend", inout diags)
+            return false
+        }
+        let dim = types.matrix_dim(sr.types, ty)
+        let col_stride: i32 = if dim == 2u32 { 8 } else { 16 }
+        let msz = emit_native_model.type_size(sr.types, ty)
+        let mal = emit_native_model.type_align(sr.types, ty)
+        let src_slot = emit_native_model.alloc_slot(inout em, msz, mal)
+        let out_slot = emit_native_model.alloc_slot(inout em, msz, mal)
+        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot)
+        emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, msz)
+        if !emit_expr(inout em, pool, sr, rm, strings, inner, inout diags) { return false }
+        emit_shader_store_val_to_slot(inout em, sr.types, ty, src_slot)
+        for c in 0u32..dim {
+            for r in 0u32..dim {
+                let off = (i32.trunc(c) * col_stride) + (i32.trunc(r) * 4)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, src_slot + off)
+                emit_shader_f32_neg(inout em, x86_64.XMM0)
+                x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + off, x86_64.XMM0)
+            }
+        }
+        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, out_slot)
+        return true
+    }
+    if types.is_bool_vec(sr.types, ty) {
+        if op != token.TOK_BANG {
+            emit_native_model.fail_native(inout em, ast.span_of(pool, id), "unsupported boolean vector unary operator in native backend", inout diags)
+            return false
+        }
+        let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, ty))]
+        let src_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let out_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        if !emit_expr(inout em, pool, sr, rm, strings, inner, inout diags) { return false }
+        emit_shader_store_val_to_slot(inout em, sr.types, ty, src_slot)
+        for li in 0u32..sv.lanes {
+            let off = i32.trunc(li)
+            x86_64.movzx_r64_m8(inout em.cb, x86_64.RAX, x86_64.RBP, src_slot + off)
+            x86_64.xor_ri32(inout em.cb, x86_64.RAX, 1)
+            x86_64.and_ri32(inout em.cb, x86_64.RAX, 1)
+            x86_64.mov_mr8(inout em.cb, x86_64.RBP, out_slot + off, x86_64.RAX)
+        }
+        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, out_slot)
+        return true
     }
 
     // Handle negated integer minimum literals cleanly (e.g. -128i8, -2147483648, -9223372036854775808i64, -i128).
@@ -6493,6 +7023,1527 @@ fn emit_sibling_tailcall(
     true
 }
 
+fn emit_kernel_dispatch_cpu_call(
+    inout em: emit_native_model.NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    id: u32,
+    k_idx: usize,
+    s: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    if k_idx >= Vec.len(sr.kernels) {
+        emit_native_model.fail_native(inout em, ast.span_of(pool, id), "invalid shader index for CPU dispatch", inout diags)
+        return false
+    }
+    let kfi = usize.from(sr.kernels[k_idx].fn_idx)
+    if (kfi >= Vec.len(sr.fns)) or (kfi >= Vec.len(em.fn_labels)) {
+        emit_native_model.fail_native(inout em, ast.span_of(pool, id), "missing shader function for CPU dispatch", inout diags)
+        return false
+    }
+
+    // Evaluate dispatch grid tuple (u32, u32, u32) and compute total invocations.
+    let grid_expr = pool.a[usize.from(emit_native_model.list_item(pool, s, 1u32))]
+    if !emit_expr(inout em, pool, sr, rm, strings, grid_expr, inout diags) { return false }
+    let tx_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+    let ty_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+    let tz_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+    let ovf_lbl = x86_64.new_label(inout em.cb)
+    let dims_ok_lbl = x86_64.new_label(inout em.cb)
+    x86_64.mov_rm32(inout em.cb, x86_64.RCX, x86_64.RAX, 0)
+    x86_64.mov_rm32(inout em.cb, x86_64.RDX, x86_64.RAX, 4)
+    x86_64.mov_rm32(inout em.cb, x86_64.R8, x86_64.RAX, 8)
+    x86_64.mov_ri64_fast(inout em.cb, x86_64.R9, u64.from(sr.kernels[k_idx].wg_x))
+    x86_64.imul_rr64(inout em.cb, x86_64.RCX, x86_64.R9)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, tx_slot, x86_64.RCX)
+    x86_64.mov_ri64_fast(inout em.cb, x86_64.R9, u64.from(sr.kernels[k_idx].wg_y))
+    x86_64.imul_rr64(inout em.cb, x86_64.RDX, x86_64.R9)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, ty_slot, x86_64.RDX)
+    x86_64.mov_ri64_fast(inout em.cb, x86_64.R9, u64.from(sr.kernels[k_idx].wg_z))
+    x86_64.imul_rr64(inout em.cb, x86_64.R8, x86_64.R9)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, tz_slot, x86_64.R8)
+    x86_64.mov_ri64(inout em.cb, x86_64.R9, 0xFFFFFFFFu64)
+    x86_64.cmp_rr64(inout em.cb, x86_64.RCX, x86_64.R9)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_A, ovf_lbl)
+    x86_64.cmp_rr64(inout em.cb, x86_64.RDX, x86_64.R9)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_A, ovf_lbl)
+    x86_64.cmp_rr64(inout em.cb, x86_64.R8, x86_64.R9)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_BE, dims_ok_lbl)
+    x86_64.bind_label(inout em.cb, ovf_lbl)
+    let ovf_trap = em.rt.trap_overflow
+    x86_64.call_label(inout em.cb, ovf_trap)
+    x86_64.bind_label(inout em.cb, dims_ok_lbl)
+
+    let pn = Vec.len(sr.fns[kfi].params)
+    var param_slots = Vec.[i32].with_capacity(pn)
+    var param_kinds = Vec.[u8].with_capacity(pn)
+    Vec.resize(inout param_slots, pn, 0)
+    Vec.resize(inout param_kinds, pn, 0u8)
+
+    // Evaluate all non-gid binding arguments once before the loop.
+    var call_arg_idx: u32 = 2u32
+    for bi in 0usize..Vec.len(sr.kernels[k_idx].bindings) {
+        let b = sr.kernels[k_idx].bindings[bi]
+        if (b.kind != sema.KPARAM_PUSH_CONSTANT) and (b.kind != sema.KPARAM_STORAGE_READ) and (b.kind != sema.KPARAM_STORAGE_READ_WRITE) {
+            continue
+        }
+        let arg_expr = pool.a[usize.from(emit_native_model.list_item(pool, s, call_arg_idx))]
+        call_arg_idx = call_arg_idx + 1u32
+        let p_idx = usize.from(b.param_idx)
+        let param = sr.fns[kfi].params[p_idx]
+        let pty = emit_native_model.unwrap_distinct(sr.types, param.ty)
+        let by_ptr = emit_native_model.is_native_param_by_ptr(sr.types, pty, param.mode)
+        if !emit_expr(inout em, pool, sr, rm, strings, arg_expr, inout diags) { return false }
+        if by_ptr or emit_native_model.is_aggregate(sr.types, pty) {
+            let psz = emit_native_model.type_size(sr.types, pty)
+            let pal = emit_native_model.type_align(sr.types, pty)
+            let val_slot = emit_native_model.alloc_slot(inout em, psz, pal)
+            emit_shader_store_val_to_slot(inout em, sr.types, pty, val_slot)
+            let ptr_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            x86_64.lea_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, val_slot)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, ptr_slot, x86_64.RCX)
+            param_slots[p_idx] = ptr_slot
+            param_kinds[p_idx] = 0u8
+        } else if emit_native_model.is_scalar_float(sr.types, pty) {
+            let val_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            emit_shader_store_val_to_slot(inout em, sr.types, pty, val_slot)
+            param_slots[p_idx] = val_slot
+            param_kinds[p_idx] = if types.kind_of(sr.types, pty) == types.TK_F32 { 1u8 } else { 2u8 }
+        } else if emit_native_model.is_simd_128(sr.types, pty) {
+            let val_slot = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
+            x86_64.movdqu_mx(inout em.cb, x86_64.RBP, val_slot, x86_64.XMM0)
+            param_slots[p_idx] = val_slot
+            param_kinds[p_idx] = 3u8
+        } else {
+            let val_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, val_slot, x86_64.RAX)
+            param_slots[p_idx] = val_slot
+            param_kinds[p_idx] = 0u8
+        }
+    }
+
+    // Reserve global invocation id storage.
+    var gid_val_slot: i32 = 0
+    if sr.kernels[k_idx].has_global_id {
+        let gid_p = usize.from(sr.kernels[k_idx].global_id_param_idx)
+        if sr.kernels[k_idx].global_id_is_vec3 {
+            gid_val_slot = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
+            let gid_ptr_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            x86_64.lea_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, gid_val_slot)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, gid_ptr_slot, x86_64.RCX)
+            param_slots[gid_p] = gid_ptr_slot
+            param_kinds[gid_p] = 0u8
+        } else {
+            gid_val_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            param_slots[gid_p] = gid_val_slot
+            param_kinds[gid_p] = 0u8
+        }
+    }
+
+    // Classify parameters into SysV GP, XMM, and stack arguments matching emit_function_prologue_and_params.
+    var gp_slots = Vec.[i32].new()
+    var xmm_slots = Vec.[i32].new()
+    var xmm_kinds = Vec.[u8].new()
+    var stk_slots = Vec.[i32].new()
+    var stk_kinds = Vec.[u8].new()
+    var stk_offs = Vec.[i32].new()
+    var cur_stk: u32 = 0u32
+    for pi in 0usize..pn {
+        let pk = param_kinds[pi]
+        let pslot = param_slots[pi]
+        if pk == 0u8 {
+            if Vec.len(gp_slots) < 6usize {
+                Vec.push(inout gp_slots, pslot)
+            } else {
+                Vec.push(inout stk_slots, pslot)
+                Vec.push(inout stk_kinds, 0u8)
+                Vec.push(inout stk_offs, i32.trunc(cur_stk))
+                cur_stk = cur_stk + 8u32
+            }
+        } else if (pk == 1u8) or (pk == 2u8) {
+            if Vec.len(xmm_slots) < 8usize {
+                Vec.push(inout xmm_slots, pslot)
+                Vec.push(inout xmm_kinds, if pk == 1u8 { 0u8 } else { 1u8 })
+            } else {
+                Vec.push(inout stk_slots, pslot)
+                Vec.push(inout stk_kinds, pk)
+                Vec.push(inout stk_offs, i32.trunc(cur_stk))
+                cur_stk = cur_stk + 8u32
+            }
+        } else {
+            if Vec.len(xmm_slots) < 8usize {
+                Vec.push(inout xmm_slots, pslot)
+                Vec.push(inout xmm_kinds, 2u8)
+            } else {
+                cur_stk = emit_native_model.align_up_u32(cur_stk, 16u32)
+                Vec.push(inout stk_slots, pslot)
+                Vec.push(inout stk_kinds, 3u8)
+                Vec.push(inout stk_offs, i32.trunc(cur_stk))
+                cur_stk = cur_stk + 16u32
+            }
+        }
+    }
+    let aligned_stk = emit_native_model.align_up_u32(cur_stk, 16u32)
+
+    // Enter exact IEEE-754 MXCSR mode when not @fast_gpu.
+    let is_exact = !sr.kernels[k_idx].is_fast_gpu
+    var mxcsr_save_slot: i32 = 0
+    if is_exact {
+        mxcsr_save_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let mxcsr_new_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        x86_64.stmxcsr_m(inout em.cb, x86_64.RBP, mxcsr_save_slot)
+        x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, mxcsr_save_slot)
+        x86_64.and_ri32(inout em.cb, x86_64.RAX, -24577) // ~0x6000 (clear rounding mode -> RTE)
+        x86_64.or_ri32(inout em.cb, x86_64.RAX, 0x8040) // set FTZ + DAZ
+        x86_64.mov_mr32(inout em.cb, x86_64.RBP, mxcsr_new_slot, x86_64.RAX)
+        x86_64.ldmxcsr_m(inout em.cb, x86_64.RBP, mxcsr_new_slot)
+    }
+
+    // Nested loops: z in 0..tz, y in 0..ty, x in 0..tx.
+    let kz_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+    let ky_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+    let kx_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+    let z_loop = x86_64.new_label(inout em.cb)
+    let z_end = x86_64.new_label(inout em.cb)
+    let y_loop = x86_64.new_label(inout em.cb)
+    let y_end = x86_64.new_label(inout em.cb)
+    let x_loop = x86_64.new_label(inout em.cb)
+    let x_end = x86_64.new_label(inout em.cb)
+
+    x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, kz_slot, x86_64.RAX)
+    x86_64.bind_label(inout em.cb, z_loop)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, kz_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, tz_slot)
+    x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_AE, z_end)
+
+    x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, ky_slot, x86_64.RAX)
+    x86_64.bind_label(inout em.cb, y_loop)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, ky_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, ty_slot)
+    x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_AE, y_end)
+
+    x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, kx_slot, x86_64.RAX)
+    x86_64.bind_label(inout em.cb, x_loop)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, kx_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, tx_slot)
+    x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_AE, x_end)
+
+    if sr.kernels[k_idx].has_global_id {
+        if sr.kernels[k_idx].global_id_is_vec3 {
+            x86_64.mov_mr32(inout em.cb, x86_64.RBP, gid_val_slot, x86_64.RAX)
+            x86_64.mov_rm32(inout em.cb, x86_64.RCX, x86_64.RBP, ky_slot)
+            x86_64.mov_mr32(inout em.cb, x86_64.RBP, gid_val_slot + 4, x86_64.RCX)
+            x86_64.mov_rm32(inout em.cb, x86_64.RDX, x86_64.RBP, kz_slot)
+            x86_64.mov_mr32(inout em.cb, x86_64.RBP, gid_val_slot + 8, x86_64.RDX)
+            x86_64.xor_rr32(inout em.cb, x86_64.RDX, x86_64.RDX)
+            x86_64.mov_mr32(inout em.cb, x86_64.RBP, gid_val_slot + 12, x86_64.RDX)
+        } else {
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, gid_val_slot, x86_64.RAX)
+        }
+    }
+
+    emit_native_abi.emit_sysv_load_call_args(inout em, gp_slots, xmm_slots, xmm_kinds, stk_slots, stk_kinds, stk_offs, aligned_stk)
+    let k_lbl = em.fn_labels[kfi]
+    x86_64.call_label(inout em.cb, k_lbl)
+    if aligned_stk > 0u32 {
+        x86_64.add_ri64(inout em.cb, x86_64.RSP, i32.trunc(aligned_stk))
+    }
+
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, kx_slot)
+    x86_64.add_ri64(inout em.cb, x86_64.RAX, 1)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, kx_slot, x86_64.RAX)
+    x86_64.jmp_label(inout em.cb, x_loop)
+    x86_64.bind_label(inout em.cb, x_end)
+
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, ky_slot)
+    x86_64.add_ri64(inout em.cb, x86_64.RAX, 1)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, ky_slot, x86_64.RAX)
+    x86_64.jmp_label(inout em.cb, y_loop)
+    x86_64.bind_label(inout em.cb, y_end)
+
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, kz_slot)
+    x86_64.add_ri64(inout em.cb, x86_64.RAX, 1)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, kz_slot, x86_64.RAX)
+    x86_64.jmp_label(inout em.cb, z_loop)
+    x86_64.bind_label(inout em.cb, z_end)
+
+    if is_exact {
+        x86_64.ldmxcsr_m(inout em.cb, x86_64.RBP, mxcsr_save_slot)
+    }
+    true
+}
+
+fn emit_matrix_ctor_call(
+    inout em: emit_native_model.NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    id: u32,
+    tk: u8,
+    mat_ty: u32,
+    s: u32,
+    c: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let dim = types.matrix_dim(sr.types, mat_ty)
+    let col_stride: i32 = if dim == 2u32 { 8 } else { 16 }
+    let msz = emit_native_model.type_size(sr.types, mat_ty)
+    let mal = emit_native_model.type_align(sr.types, mat_ty)
+    let out_slot = emit_native_model.alloc_slot(inout em, msz, mal)
+    x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot)
+    emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, msz)
+    if tk == sema.TGT_MATRIX_DIAG {
+        if c == 0u32 {
+            emit_shader_load_f32_const(inout em, 0x3F800000u32, x86_64.XMM0)
+        } else {
+            let ae = pool.a[usize.from(emit_native_model.list_item(pool, s, 0u32))]
+            if !emit_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+        }
+        for i in 0u32..dim {
+            let off = (i32.trunc(i) * col_stride) + (i32.trunc(i) * 4)
+            x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + off, x86_64.XMM0)
+        }
+        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, out_slot)
+        return true
+    }
+    if c == dim {
+        for ci in 0u32..dim {
+            let ae = pool.a[usize.from(emit_native_model.list_item(pool, s, ci))]
+            let aty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, ae))
+            if !emit_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+            let col_off = i32.trunc(ci) * col_stride
+            if emit_native_model.is_simd_128(sr.types, aty) {
+                x86_64.movdqu_mx(inout em.cb, x86_64.RBP, out_slot + col_off, x86_64.XMM0)
+            } else {
+                for r in 0u32..dim {
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RAX, i32.trunc(r) * 4)
+                    x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + col_off + (i32.trunc(r) * 4), x86_64.XMM0)
+                }
+            }
+        }
+        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, out_slot)
+        return true
+    }
+    if c == (dim * dim) {
+        var ai: u32 = 0u32
+        for ci in 0u32..dim {
+            for r in 0u32..dim {
+                let ae = pool.a[usize.from(emit_native_model.list_item(pool, s, ai))]
+                ai = ai + 1u32
+                if !emit_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+                let off = (i32.trunc(ci) * col_stride) + (i32.trunc(r) * 4)
+                x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + off, x86_64.XMM0)
+            }
+        }
+        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, out_slot)
+        return true
+    }
+    emit_native_model.fail_native(inout em, ast.span_of(pool, id), "unsupported matrix constructor in native backend", inout diags)
+    false
+}
+
+fn emit_gpu_f32_scalar_unary(inout em: emit_native_model.NativeEmitter, op: u32) needs Alloc {
+    if op == sema.GPU_MATH_ABS {
+        emit_shader_f32_abs(inout em, x86_64.XMM0)
+    } else if op == sema.GPU_MATH_FLOOR {
+        emit_native_ops.emit_float_round_op(inout em, "floor", true)
+    } else if op == sema.GPU_MATH_CEIL {
+        emit_native_ops.emit_float_round_op(inout em, "ceil", true)
+    } else if op == sema.GPU_MATH_ROUND {
+        emit_native_ops.emit_float_round_op(inout em, "round", true)
+    } else if op == sema.GPU_MATH_TRUNC {
+        emit_native_ops.emit_float_round_op(inout em, "trunc", true)
+    } else if op == sema.GPU_MATH_FRACT {
+        let tmp_s = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        x86_64.movss_mx(inout em.cb, x86_64.RBP, tmp_s, x86_64.XMM0)
+        emit_native_ops.emit_float_round_op(inout em, "floor", true)
+        x86_64.movaps_xx(inout em.cb, x86_64.XMM1, x86_64.XMM0)
+        x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, tmp_s)
+        x86_64.subss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+    } else if op == sema.GPU_MATH_SQRT {
+        x86_64.sqrtss(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+    } else if op == sema.GPU_MATH_INVERSE_SQRT {
+        x86_64.sqrtss(inout em.cb, x86_64.XMM1, x86_64.XMM0)
+        emit_shader_load_f32_const(inout em, 0x3F800000u32, x86_64.XMM0)
+        x86_64.divss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+    } else if op == sema.GPU_MATH_SIGN {
+        let zero_lbl = x86_64.new_label(inout em.cb)
+        let neg_lbl = x86_64.new_label(inout em.cb)
+        let done_lbl = x86_64.new_label(inout em.cb)
+        x86_64.pxor(inout em.cb, x86_64.XMM1, x86_64.XMM1)
+        x86_64.ucomiss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_P, zero_lbl)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, zero_lbl)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_B, neg_lbl)
+        emit_shader_load_f32_const(inout em, 0x3F800000u32, x86_64.XMM0)
+        x86_64.jmp_label(inout em.cb, done_lbl)
+        x86_64.bind_label(inout em.cb, neg_lbl)
+        emit_shader_load_f32_const(inout em, 0xBF800000u32, x86_64.XMM0)
+        x86_64.jmp_label(inout em.cb, done_lbl)
+        x86_64.bind_label(inout em.cb, zero_lbl)
+        x86_64.pxor(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+        x86_64.bind_label(inout em.cb, done_lbl)
+    } else if op == sema.GPU_MATH_RADIANS {
+        emit_shader_load_f32_const(inout em, 0x3C8EFA35u32, x86_64.XMM1)
+        x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+    } else if op == sema.GPU_MATH_DEGREES {
+        emit_shader_load_f32_const(inout em, 0x42652EE1u32, x86_64.XMM1)
+        x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+    }
+}
+
+fn emit_gpu_f32_nminmax(inout em: emit_native_model.NativeEmitter, is_max: bool) needs Alloc {
+    // Computes NaN-ignoring min or max of f32 in XMM0 and XMM1, result in XMM0.
+    let a_nan = x86_64.new_label(inout em.cb)
+    let done = x86_64.new_label(inout em.cb)
+    x86_64.ucomiss(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_P, a_nan)
+    x86_64.ucomiss(inout em.cb, x86_64.XMM1, x86_64.XMM1)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_P, done)
+    if is_max {
+        x86_64.maxss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+    } else {
+        x86_64.minss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+    }
+    x86_64.jmp_label(inout em.cb, done)
+    x86_64.bind_label(inout em.cb, a_nan)
+    x86_64.movaps_xx(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+    x86_64.bind_label(inout em.cb, done)
+}
+
+fn emit_gpu_f32_to_f16_rax(inout em: emit_native_model.NativeEmitter) needs Alloc {
+    // Converts f32 in XMM0 to IEEE-754 binary16 bits in EAX with RNE, subnormal rounding, and NaN payload preservation.
+    let sign_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+    let exp_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+    let mant_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+    let not_nan_inf = x86_64.new_label(inout em.cb)
+    let nan_lbl = x86_64.new_label(inout em.cb)
+    let not_sub = x86_64.new_label(inout em.cb)
+    let sub_ret_zero = x86_64.new_label(inout em.cb)
+    let sub_inc = x86_64.new_label(inout em.cb)
+    let sub_no_inc = x86_64.new_label(inout em.cb)
+    let not_ovf = x86_64.new_label(inout em.cb)
+    let norm_inc = x86_64.new_label(inout em.cb)
+    let norm_no_inc = x86_64.new_label(inout em.cb)
+    let no_clamp_inf = x86_64.new_label(inout em.cb)
+    let done_lbl = x86_64.new_label(inout em.cb)
+
+    x86_64.movd_rx(inout em.cb, x86_64.R8, x86_64.XMM0)
+    x86_64.mov_rr32(inout em.cb, x86_64.RAX, x86_64.R8)
+    x86_64.shr_ri32(inout em.cb, x86_64.RAX, 16u8)
+    x86_64.and_ri32(inout em.cb, x86_64.RAX, 0x8000)
+    x86_64.mov_mr32(inout em.cb, x86_64.RBP, sign_slot, x86_64.RAX)
+
+    x86_64.mov_rr32(inout em.cb, x86_64.RAX, x86_64.R8)
+    x86_64.shr_ri32(inout em.cb, x86_64.RAX, 23u8)
+    x86_64.and_ri32(inout em.cb, x86_64.RAX, 0xFF)
+    x86_64.mov_mr32(inout em.cb, x86_64.RBP, exp_slot, x86_64.RAX)
+
+    x86_64.and_ri32(inout em.cb, x86_64.R8, 0x007FFFFF)
+    x86_64.mov_mr32(inout em.cb, x86_64.RBP, mant_slot, x86_64.R8)
+
+    x86_64.cmp_ri32(inout em.cb, x86_64.RAX, 255)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_NE, not_nan_inf)
+    x86_64.test_rr32(inout em.cb, x86_64.R8, x86_64.R8)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_NE, nan_lbl)
+    x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, sign_slot)
+    x86_64.or_ri32(inout em.cb, x86_64.RAX, 0x7C00)
+    x86_64.jmp_label(inout em.cb, done_lbl)
+    x86_64.bind_label(inout em.cb, nan_lbl)
+    x86_64.shr_ri32(inout em.cb, x86_64.R8, 13u8)
+    x86_64.or_ri32(inout em.cb, x86_64.R8, 0x0200)
+    x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, sign_slot)
+    x86_64.or_ri32(inout em.cb, x86_64.RAX, 0x7C00)
+    x86_64.or_rr64(inout em.cb, x86_64.RAX, x86_64.R8)
+    x86_64.jmp_label(inout em.cb, done_lbl)
+
+    x86_64.bind_label(inout em.cb, not_nan_inf)
+    x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, exp_slot)
+    x86_64.sub_ri32(inout em.cb, x86_64.RAX, 112)
+    x86_64.mov_mr32(inout em.cb, x86_64.RBP, exp_slot, x86_64.RAX)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RAX, 0)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_G, not_sub)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RAX, -10)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_L, sub_ret_zero)
+    x86_64.mov_ri32(inout em.cb, x86_64.RCX, 14u32)
+    x86_64.sub_rr32(inout em.cb, x86_64.RCX, x86_64.RAX)
+    x86_64.mov_rm32(inout em.cb, x86_64.R8, x86_64.RBP, mant_slot)
+    x86_64.or_ri32(inout em.cb, x86_64.R8, 0x00800000)
+    x86_64.mov_rr32(inout em.cb, x86_64.RAX, x86_64.R8)
+    x86_64.shr_cl32(inout em.cb, x86_64.RAX)
+    x86_64.sub_ri32(inout em.cb, x86_64.RCX, 1)
+    x86_64.mov_ri32(inout em.cb, x86_64.RDX, 1u32)
+    x86_64.shl_cl32(inout em.cb, x86_64.RDX)
+    x86_64.mov_rr32(inout em.cb, x86_64.R9, x86_64.RDX)
+    x86_64.shl_ri32(inout em.cb, x86_64.R9, 1u8)
+    x86_64.sub_ri32(inout em.cb, x86_64.R9, 1)
+    x86_64.and_rr64(inout em.cb, x86_64.R8, x86_64.R9)
+    x86_64.cmp_rr32(inout em.cb, x86_64.R8, x86_64.RDX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_B, sub_no_inc)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_A, sub_inc)
+    x86_64.mov_rr32(inout em.cb, x86_64.R9, x86_64.RAX)
+    x86_64.and_ri32(inout em.cb, x86_64.R9, 1)
+    x86_64.test_rr32(inout em.cb, x86_64.R9, x86_64.R9)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, sub_no_inc)
+    x86_64.bind_label(inout em.cb, sub_inc)
+    x86_64.add_ri32(inout em.cb, x86_64.RAX, 1)
+    x86_64.bind_label(inout em.cb, sub_no_inc)
+    x86_64.mov_rm32(inout em.cb, x86_64.R9, x86_64.RBP, sign_slot)
+    x86_64.or_rr64(inout em.cb, x86_64.RAX, x86_64.R9)
+    x86_64.jmp_label(inout em.cb, done_lbl)
+    x86_64.bind_label(inout em.cb, sub_ret_zero)
+    x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, sign_slot)
+    x86_64.jmp_label(inout em.cb, done_lbl)
+
+    x86_64.bind_label(inout em.cb, not_sub)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RAX, 31)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_L, not_ovf)
+    x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, sign_slot)
+    x86_64.or_ri32(inout em.cb, x86_64.RAX, 0x7C00)
+    x86_64.jmp_label(inout em.cb, done_lbl)
+
+    x86_64.bind_label(inout em.cb, not_ovf)
+    x86_64.shl_ri32(inout em.cb, x86_64.RAX, 10u8)
+    x86_64.mov_rm32(inout em.cb, x86_64.R8, x86_64.RBP, mant_slot)
+    x86_64.mov_rr32(inout em.cb, x86_64.R9, x86_64.R8)
+    x86_64.shr_ri32(inout em.cb, x86_64.R9, 13u8)
+    x86_64.add_rr32(inout em.cb, x86_64.RAX, x86_64.R9)
+    x86_64.and_ri32(inout em.cb, x86_64.R8, 0x1FFF)
+    x86_64.cmp_ri32(inout em.cb, x86_64.R8, 0x1000)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_B, norm_no_inc)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_A, norm_inc)
+    x86_64.mov_rr32(inout em.cb, x86_64.R9, x86_64.RAX)
+    x86_64.and_ri32(inout em.cb, x86_64.R9, 1)
+    x86_64.test_rr32(inout em.cb, x86_64.R9, x86_64.R9)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, norm_no_inc)
+    x86_64.bind_label(inout em.cb, norm_inc)
+    x86_64.add_ri32(inout em.cb, x86_64.RAX, 1)
+    x86_64.bind_label(inout em.cb, norm_no_inc)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RAX, 0x7C00)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_B, no_clamp_inf)
+    x86_64.mov_ri32(inout em.cb, x86_64.RAX, 0x7C00u32)
+    x86_64.bind_label(inout em.cb, no_clamp_inf)
+    x86_64.mov_rm32(inout em.cb, x86_64.R9, x86_64.RBP, sign_slot)
+    x86_64.or_rr64(inout em.cb, x86_64.RAX, x86_64.R9)
+    x86_64.bind_label(inout em.cb, done_lbl)
+    x86_64.and_ri32(inout em.cb, x86_64.RAX, 0xFFFF)
+}
+
+fn emit_gpu_f16_to_f32_xmm0(inout em: emit_native_model.NativeEmitter) needs Alloc {
+    // Converts IEEE-754 binary16 bits in EAX to f32 in XMM0 (clobbers RCX, RDX, R8).
+    x86_64.mov_rr32(inout em.cb, x86_64.RCX, x86_64.RAX)
+    x86_64.and_ri32(inout em.cb, x86_64.RCX, 0x8000)
+    x86_64.shl_ri32(inout em.cb, x86_64.RCX, 16u8) // sign
+    x86_64.mov_rr32(inout em.cb, x86_64.RDX, x86_64.RAX)
+    x86_64.shr_ri32(inout em.cb, x86_64.RDX, 10u8)
+    x86_64.and_ri32(inout em.cb, x86_64.RDX, 0x1F) // exp
+    x86_64.and_ri32(inout em.cb, x86_64.RAX, 0x03FF) // mant
+    let z_lbl = x86_64.new_label(inout em.cb)
+    let inf_lbl = x86_64.new_label(inout em.cb)
+    let done_lbl = x86_64.new_label(inout em.cb)
+    x86_64.test_rr32(inout em.cb, x86_64.RDX, x86_64.RDX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, z_lbl)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RDX, 31)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, inf_lbl)
+    x86_64.add_ri32(inout em.cb, x86_64.RDX, 112)
+    x86_64.shl_ri32(inout em.cb, x86_64.RDX, 23u8)
+    x86_64.shl_ri32(inout em.cb, x86_64.RAX, 13u8)
+    x86_64.or_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+    x86_64.or_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+    x86_64.jmp_label(inout em.cb, done_lbl)
+    x86_64.bind_label(inout em.cb, inf_lbl)
+    x86_64.shl_ri32(inout em.cb, x86_64.RAX, 13u8)
+    x86_64.mov_ri32(inout em.cb, x86_64.RDX, 0x7F800000u32)
+    x86_64.or_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+    x86_64.or_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+    x86_64.jmp_label(inout em.cb, done_lbl)
+    x86_64.bind_label(inout em.cb, z_lbl)
+    let sub_loop = x86_64.new_label(inout em.cb)
+    let real_zero = x86_64.new_label(inout em.cb)
+    x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, real_zero)
+    x86_64.mov_ri32(inout em.cb, x86_64.RDX, 113u32)
+    x86_64.bind_label(inout em.cb, sub_loop)
+    x86_64.test_ri32(inout em.cb, x86_64.RAX, 0x0400u32)
+    let sub_done = x86_64.new_label(inout em.cb)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_NE, sub_done)
+    x86_64.shl_ri32(inout em.cb, x86_64.RAX, 1u8)
+    x86_64.sub_ri32(inout em.cb, x86_64.RDX, 1)
+    x86_64.jmp_label(inout em.cb, sub_loop)
+    x86_64.bind_label(inout em.cb, sub_done)
+    x86_64.and_ri32(inout em.cb, x86_64.RAX, 0x03FF)
+    x86_64.shl_ri32(inout em.cb, x86_64.RAX, 13u8)
+    x86_64.shl_ri32(inout em.cb, x86_64.RDX, 23u8)
+    x86_64.or_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+    x86_64.or_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+    x86_64.jmp_label(inout em.cb, done_lbl)
+    x86_64.bind_label(inout em.cb, real_zero)
+    x86_64.mov_rr32(inout em.cb, x86_64.RAX, x86_64.RCX)
+    x86_64.bind_label(inout em.cb, done_lbl)
+    x86_64.movd_xr(inout em.cb, x86_64.XMM0, x86_64.RAX)
+}
+
+fn emit_gpu_u32_bit_unary(inout em: emit_native_model.NativeEmitter, op: u32) needs Alloc {
+    // Input in EAX, output in EAX.
+    if op == sema.GPU_MATH_CLZ {
+        let zero_lbl = x86_64.new_label(inout em.cb)
+        let done_lbl = x86_64.new_label(inout em.cb)
+        x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, zero_lbl)
+        x86_64.bsr_rr32(inout em.cb, x86_64.RCX, x86_64.RAX)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, 31u32)
+        x86_64.sub_rr32(inout em.cb, x86_64.RAX, x86_64.RCX)
+        x86_64.jmp_label(inout em.cb, done_lbl)
+        x86_64.bind_label(inout em.cb, zero_lbl)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, 32u32)
+        x86_64.bind_label(inout em.cb, done_lbl)
+    } else if op == sema.GPU_MATH_CTZ {
+        let zero_lbl = x86_64.new_label(inout em.cb)
+        let done_lbl = x86_64.new_label(inout em.cb)
+        x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, zero_lbl)
+        x86_64.bsf_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jmp_label(inout em.cb, done_lbl)
+        x86_64.bind_label(inout em.cb, zero_lbl)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, 32u32)
+        x86_64.bind_label(inout em.cb, done_lbl)
+    } else if op == sema.GPU_MATH_POPCNT {
+        let pop_lbl = em.rt.popcnt64
+        x86_64.mov_rr32(inout em.cb, x86_64.RDI, x86_64.RAX)
+        x86_64.call_label(inout em.cb, pop_lbl)
+    } else if op == sema.GPU_MATH_REVERSE_BITS {
+        let rev_lbl = em.rt.revbits64
+        x86_64.mov_rr32(inout em.cb, x86_64.RDI, x86_64.RAX)
+        x86_64.call_label(inout em.cb, rev_lbl)
+        x86_64.shr_ri64(inout em.cb, x86_64.RAX, 32u8)
+    }
+}
+
+fn emit_gpu_math_call(
+    inout em: emit_native_model.NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    id: u32,
+    op: u32,
+    s: u32,
+    c: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let res_ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, id))
+    var arg_slots = Vec.[i32].with_capacity(usize.from(c))
+    var arg_tys = Vec.[u32].with_capacity(usize.from(c))
+    for ai in 0u32..c {
+        let ae = pool.a[usize.from(emit_native_model.list_item(pool, s, ai))]
+        let aty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, ae))
+        let asz = emit_native_model.type_size(sr.types, aty)
+        let aal = emit_native_model.type_align(sr.types, aty)
+        let slot = emit_native_model.alloc_slot(inout em, if asz < 16u64 { 16u64 } else { asz }, if aal < 16u64 { 16u64 } else { aal })
+        if !emit_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+        emit_shader_store_val_to_slot(inout em, sr.types, aty, slot)
+        Vec.push(inout arg_slots, slot)
+        Vec.push(inout arg_tys, aty)
+    }
+
+    // Matrix operations: transpose, determinant, inverse.
+    if (op == sema.GPU_MATH_TRANSPOSE) or (op == sema.GPU_MATH_DETERMINANT) or (op == sema.GPU_MATH_INVERSE) {
+        let m_ty = arg_tys[0usize]
+        let dim = types.matrix_dim(sr.types, m_ty)
+        let cs: i32 = if dim == 2u32 { 8 } else { 16 }
+        let msz = emit_native_model.type_size(sr.types, m_ty)
+        let mal = emit_native_model.type_align(sr.types, m_ty)
+        let m_slot = arg_slots[0usize]
+        if op == sema.GPU_MATH_TRANSPOSE {
+            let out_slot = emit_native_model.alloc_slot(inout em, msz, mal)
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot)
+            emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, msz)
+            for ci in 0u32..dim {
+                for r in 0u32..dim {
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, m_slot + (i32.trunc(r) * cs) + (i32.trunc(ci) * 4))
+                    x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + (i32.trunc(ci) * cs) + (i32.trunc(r) * 4), x86_64.XMM0)
+                }
+            }
+            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, out_slot)
+            return true
+        }
+        if (op == sema.GPU_MATH_DETERMINANT) and (dim == 2u32) {
+            x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, m_slot + 0)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, m_slot + cs + 4)
+            x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, m_slot + cs + 0)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, m_slot + 4)
+            x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+            x86_64.subss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            return true
+        }
+        if (op == sema.GPU_MATH_DETERMINANT) and (dim == 3u32) {
+            let acc_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            x86_64.pxor(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+            x86_64.movss_mx(inout em.cb, x86_64.RBP, acc_slot, x86_64.XMM0)
+            for ci in 0u32..3u32 {
+                let c1 = (ci + 1u32) % 3u32
+                let c2 = (ci + 2u32) % 3u32
+                x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, m_slot + (i32.trunc(c1) * cs) + 4)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, m_slot + (i32.trunc(c2) * cs) + 8)
+                x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, m_slot + (i32.trunc(c2) * cs) + 4)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, m_slot + (i32.trunc(c1) * cs) + 8)
+                x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+                x86_64.subss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, m_slot + (i32.trunc(ci) * cs) + 0)
+                x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, acc_slot)
+                x86_64.addss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                x86_64.movss_mx(inout em.cb, x86_64.RBP, acc_slot, x86_64.XMM0)
+            }
+            x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, acc_slot)
+            return true
+        }
+        if (op == sema.GPU_MATH_INVERSE) and (dim == 2u32) {
+            let out_slot = emit_native_model.alloc_slot(inout em, msz, mal)
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot)
+            emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, msz)
+            let invd_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, m_slot + 0)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, m_slot + cs + 4)
+            x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, m_slot + cs + 0)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, m_slot + 4)
+            x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+            x86_64.subss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            emit_shader_load_f32_const(inout em, 0x3F800000u32, x86_64.XMM1)
+            x86_64.divss(inout em.cb, x86_64.XMM1, x86_64.XMM0)
+            x86_64.movss_mx(inout em.cb, x86_64.RBP, invd_slot, x86_64.XMM1)
+            // out[0][0] = m[1][1] * invd
+            x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, m_slot + cs + 4)
+            x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + 0, x86_64.XMM0)
+            // out[0][1] = -m[0][1] * invd
+            x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, m_slot + 4)
+            emit_shader_f32_neg(inout em, x86_64.XMM0)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, invd_slot)
+            x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + 4, x86_64.XMM0)
+            // out[1][0] = -m[1][0] * invd
+            x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, m_slot + cs + 0)
+            emit_shader_f32_neg(inout em, x86_64.XMM0)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, invd_slot)
+            x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + cs + 0, x86_64.XMM0)
+            // out[1][1] = m[0][0] * invd
+            x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, m_slot + 0)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, invd_slot)
+            x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + cs + 4, x86_64.XMM0)
+            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, out_slot)
+            return true
+        }
+        // Generic cofactor determinant/inverse for 3x3 and 4x4 using stack-based Gauss-Jordan elimination (for inverse) and cofactor expansion (for 4x4 det).
+        if (op == sema.GPU_MATH_DETERMINANT) and (dim == 4u32) {
+            // 4x4 determinant via 6 pairs of 2x2 sub-determinants from columns 0,1 and 2,3.
+            let s0 = emit_native_model.alloc_slot(inout em, 48u64, 16u64)
+            // Compute 6 2x2 minors of cols 0,1 (stored at s0 + 0..20) and 6 minors of cols 2,3 (stored at s0 + 24..44).
+            let r_a: [i32; 6] = [0, 0, 0, 1, 1, 2]
+            let r_b: [i32; 6] = [1, 2, 3, 2, 3, 3]
+            for pi in 0usize..6usize {
+                let ra = r_a[pi] * 4
+                let rb = r_b[pi] * 4
+                x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, m_slot + 0 + ra)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, m_slot + cs + rb)
+                x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, m_slot + cs + ra)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, m_slot + 0 + rb)
+                x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+                x86_64.subss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                x86_64.movss_mx(inout em.cb, x86_64.RBP, s0 + i32.trunc(pi * 4usize), x86_64.XMM0)
+
+                x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, m_slot + (2 * cs) + ra)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, m_slot + (3 * cs) + rb)
+                x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, m_slot + (3 * cs) + ra)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, m_slot + (2 * cs) + rb)
+                x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+                x86_64.subss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                x86_64.movss_mx(inout em.cb, x86_64.RBP, s0 + 24 + i32.trunc(pi * 4usize), x86_64.XMM0)
+            }
+            // det = a0*b5 - a1*b4 + a2*b3 + a3*b2 - a4*b1 + a5*b0
+            let b_idx: [i32; 6] = [5, 4, 3, 2, 1, 0]
+            let signs: [i32; 6] = [1, -1, 1, 1, -1, 1]
+            x86_64.pxor(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+            for pi in 0usize..6usize {
+                x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, s0 + i32.trunc(pi * 4usize))
+                x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, s0 + 24 + (b_idx[pi] * 4))
+                x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+                if signs[pi] > 0 {
+                    x86_64.addss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                } else {
+                    x86_64.subss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                }
+            }
+            return true
+        }
+        if op == sema.GPU_MATH_INVERSE {
+            // Gauss-Jordan with partial pivoting on dim x dim work matrix [A | I].
+            let a_work = emit_native_model.alloc_slot(inout em, 64u64, 16u64)
+            let i_work = emit_native_model.alloc_slot(inout em, 64u64, 16u64)
+            let out_slot = emit_native_model.alloc_slot(inout em, msz, mal)
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot)
+            emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, msz)
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, i_work)
+            emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, 64u64)
+            emit_shader_load_f32_const(inout em, 0x3F800000u32, x86_64.XMM1)
+            for ci in 0u32..dim {
+                for r in 0u32..dim {
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, m_slot + (i32.trunc(ci) * cs) + (i32.trunc(r) * 4))
+                    x86_64.movss_mx(inout em.cb, x86_64.RBP, a_work + (i32.trunc(r) * 16) + (i32.trunc(ci) * 4), x86_64.XMM0)
+                }
+                x86_64.movss_mx(inout em.cb, x86_64.RBP, i_work + (i32.trunc(ci) * 16) + (i32.trunc(ci) * 4), x86_64.XMM1)
+            }
+            let piv_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            let fac_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            for k in 0u32..dim {
+                let k_off = i32.trunc(k) * 16
+                // Partial pivot: find best row >= k and swap if needed.
+                for r in (k + 1u32)..dim {
+                    let r_off = i32.trunc(r) * 16
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, a_work + r_off + (i32.trunc(k) * 4))
+                    emit_shader_f32_abs(inout em, x86_64.XMM0)
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, a_work + k_off + (i32.trunc(k) * 4))
+                    emit_shader_f32_abs(inout em, x86_64.XMM1)
+                    let no_swap = x86_64.new_label(inout em.cb)
+                    x86_64.ucomiss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                    x86_64.jcc_label(inout em.cb, x86_64.CC_BE, no_swap)
+                    for j in 0u32..dim {
+                        let jo = i32.trunc(j) * 4
+                        x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, a_work + k_off + jo)
+                        x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, a_work + r_off + jo)
+                        x86_64.movss_mx(inout em.cb, x86_64.RBP, a_work + k_off + jo, x86_64.XMM1)
+                        x86_64.movss_mx(inout em.cb, x86_64.RBP, a_work + r_off + jo, x86_64.XMM0)
+                        x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, i_work + k_off + jo)
+                        x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, i_work + r_off + jo)
+                        x86_64.movss_mx(inout em.cb, x86_64.RBP, i_work + k_off + jo, x86_64.XMM1)
+                        x86_64.movss_mx(inout em.cb, x86_64.RBP, i_work + r_off + jo, x86_64.XMM0)
+                    }
+                    x86_64.bind_label(inout em.cb, no_swap)
+                }
+                emit_shader_load_f32_const(inout em, 0x3F800000u32, x86_64.XMM0)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, a_work + k_off + (i32.trunc(k) * 4))
+                x86_64.divss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                x86_64.movss_mx(inout em.cb, x86_64.RBP, piv_slot, x86_64.XMM0)
+                for j in 0u32..dim {
+                    let jo = i32.trunc(j) * 4
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, piv_slot)
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, a_work + k_off + jo)
+                    x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                    x86_64.movss_mx(inout em.cb, x86_64.RBP, a_work + k_off + jo, x86_64.XMM0)
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, i_work + k_off + jo)
+                    x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                    x86_64.movss_mx(inout em.cb, x86_64.RBP, i_work + k_off + jo, x86_64.XMM0)
+                }
+                for r in 0u32..dim {
+                    if r == k { continue }
+                    let r_off = i32.trunc(r) * 16
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, a_work + r_off + (i32.trunc(k) * 4))
+                    x86_64.movss_mx(inout em.cb, x86_64.RBP, fac_slot, x86_64.XMM0)
+                    for j in 0u32..dim {
+                        let jo = i32.trunc(j) * 4
+                        x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, fac_slot)
+                        x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, a_work + k_off + jo)
+                        x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+                        x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, a_work + r_off + jo)
+                        x86_64.subss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                        x86_64.movss_mx(inout em.cb, x86_64.RBP, a_work + r_off + jo, x86_64.XMM0)
+
+                        x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, i_work + k_off + jo)
+                        x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+                        x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, i_work + r_off + jo)
+                        x86_64.subss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                        x86_64.movss_mx(inout em.cb, x86_64.RBP, i_work + r_off + jo, x86_64.XMM0)
+                    }
+                }
+            }
+            for ci in 0u32..dim {
+                for r in 0u32..dim {
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, i_work + (i32.trunc(r) * 16) + (i32.trunc(ci) * 4))
+                    x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + (i32.trunc(ci) * cs) + (i32.trunc(r) * 4), x86_64.XMM0)
+                }
+            }
+            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, out_slot)
+            return true
+        }
+    }
+
+    // Boolean vector reductions: any, all.
+    if (op == sema.GPU_MATH_ANY) or (op == sema.GPU_MATH_ALL) {
+        let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, arg_tys[0usize]))]
+        if op == sema.GPU_MATH_ANY {
+            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+            for li in 0u32..sv.lanes {
+                x86_64.movzx_r64_m8(inout em.cb, x86_64.RCX, x86_64.RBP, arg_slots[0usize] + i32.trunc(li))
+                x86_64.or_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+            }
+            x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.setcc(inout em.cb, x86_64.CC_NE, x86_64.RAX)
+            x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
+        } else {
+            x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
+            for li in 0u32..sv.lanes {
+                x86_64.movzx_r64_m8(inout em.cb, x86_64.RCX, x86_64.RBP, arg_slots[0usize] + i32.trunc(li))
+                x86_64.and_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+            }
+            x86_64.and_ri32(inout em.cb, x86_64.RAX, 1)
+        }
+        return true
+    }
+
+    // Float classification: isnan, isinf (scalar f32 -> bool, or f32xN -> boolxN).
+    if (op == sema.GPU_MATH_ISNAN) or (op == sema.GPU_MATH_ISINF) {
+        let mname = if op == sema.GPU_MATH_ISNAN { "is_nan" } else { "is_infinite" }
+        if types.kind_of(sr.types, arg_tys[0usize]) == types.TK_SIMD_VEC {
+            let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, arg_tys[0usize]))]
+            let out_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+            for li in 0u32..sv.lanes {
+                x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, arg_slots[0usize] + (i32.trunc(li) * 4))
+                emit_native_ops.emit_float_classify_op(inout em, mname, true)
+                x86_64.mov_mr8(inout em.cb, x86_64.RBP, out_slot + i32.trunc(li), x86_64.RAX)
+            }
+            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, out_slot)
+            return true
+        }
+        x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, arg_slots[0usize])
+        emit_native_ops.emit_float_classify_op(inout em, mname, true)
+        return true
+    }
+
+    // gpu.select(cond, a, b): scalar bool or boolxN condition.
+    if op == sema.GPU_MATH_SELECT {
+        let out_slot = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
+        if types.is_bool_vec(sr.types, arg_tys[0usize]) {
+            let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, res_ty))]
+            let esz = i32.trunc(emit_native_model.type_size(sr.types, sv.elem))
+            for li in 0u32..sv.lanes {
+                let take_b = x86_64.new_label(inout em.cb)
+                let done_l = x86_64.new_label(inout em.cb)
+                let loff = i32.trunc(li) * esz
+                x86_64.movzx_r64_m8(inout em.cb, x86_64.RAX, x86_64.RBP, arg_slots[0usize] + i32.trunc(li))
+                x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_E, take_b)
+                if esz == 1 {
+                    x86_64.movzx_r64_m8(inout em.cb, x86_64.RAX, x86_64.RBP, arg_slots[1usize] + loff)
+                    x86_64.mov_mr8(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.RAX)
+                } else {
+                    x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, arg_slots[1usize] + loff)
+                    x86_64.mov_mr32(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.RAX)
+                }
+                x86_64.jmp_label(inout em.cb, done_l)
+                x86_64.bind_label(inout em.cb, take_b)
+                if esz == 1 {
+                    x86_64.movzx_r64_m8(inout em.cb, x86_64.RAX, x86_64.RBP, arg_slots[2usize] + loff)
+                    x86_64.mov_mr8(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.RAX)
+                } else {
+                    x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, arg_slots[2usize] + loff)
+                    x86_64.mov_mr32(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.RAX)
+                }
+                x86_64.bind_label(inout em.cb, done_l)
+            }
+            emit_shader_finish_val_from_slot(inout em, sr.types, res_ty, out_slot)
+            return true
+        }
+        let rsz = emit_native_model.type_size(sr.types, res_ty)
+        let take_b = x86_64.new_label(inout em.cb)
+        let done_l = x86_64.new_label(inout em.cb)
+        x86_64.movzx_r64_m8(inout em.cb, x86_64.RAX, x86_64.RBP, arg_slots[0usize])
+        x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, take_b)
+        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot)
+        x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, arg_slots[1usize])
+        emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, rsz)
+        x86_64.jmp_label(inout em.cb, done_l)
+        x86_64.bind_label(inout em.cb, take_b)
+        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot)
+        x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, arg_slots[2usize])
+        emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, rsz)
+        x86_64.bind_label(inout em.cb, done_l)
+        emit_shader_finish_val_from_slot(inout em, sr.types, res_ty, out_slot)
+        return true
+    }
+
+    // Integer bit operations: clz, ctz, popcnt, reverse_bits, bitfield_extract, bitfield_insert.
+    if (op == sema.GPU_MATH_CLZ) or (op == sema.GPU_MATH_CTZ) or (op == sema.GPU_MATH_POPCNT) or (op == sema.GPU_MATH_REVERSE_BITS) {
+        let is_vec = types.kind_of(sr.types, res_ty) == types.TK_SIMD_VEC
+        let lanes: u32 = if is_vec { sr.types.simd_vecs[usize.from(types.payload_of(sr.types, res_ty))].lanes } else { 1u32 }
+        let out_slot = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
+        for li in 0u32..lanes {
+            let loff = i32.trunc(li) * 4
+            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, arg_slots[0usize] + loff)
+            emit_gpu_u32_bit_unary(inout em, op)
+            x86_64.mov_mr32(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.RAX)
+        }
+        emit_shader_finish_val_from_slot(inout em, sr.types, res_ty, out_slot)
+        return true
+    }
+    if op == sema.GPU_MATH_BITFIELD_EXTRACT {
+        let is_vec = types.kind_of(sr.types, res_ty) == types.TK_SIMD_VEC
+        let lanes: u32 = if is_vec { sr.types.simd_vecs[usize.from(types.payload_of(sr.types, res_ty))].lanes } else { 1u32 }
+        let elem_ty = if is_vec { sr.types.simd_vecs[usize.from(types.payload_of(sr.types, res_ty))].elem } else { res_ty }
+        let is_sig = types.is_signed_int(sr.types, elem_ty)
+        let out_slot = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
+        for li in 0u32..lanes {
+            let loff = i32.trunc(li) * 4
+            let z_lbl = x86_64.new_label(inout em.cb)
+            let full_lbl = x86_64.new_label(inout em.cb)
+            let done_lbl = x86_64.new_label(inout em.cb)
+            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, arg_slots[0usize] + loff) // val
+            x86_64.mov_rm32(inout em.cb, x86_64.RCX, x86_64.RBP, arg_slots[1usize]) // offset
+            x86_64.mov_rm32(inout em.cb, x86_64.R8, x86_64.RBP, arg_slots[2usize]) // bits
+            x86_64.test_rr32(inout em.cb, x86_64.R8, x86_64.R8)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, z_lbl)
+            x86_64.cmp_ri32(inout em.cb, x86_64.RCX, 32)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_AE, z_lbl)
+            x86_64.cmp_ri32(inout em.cb, x86_64.R8, 32)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_AE, full_lbl)
+            if is_sig {
+                x86_64.mov_rr32(inout em.cb, x86_64.RDX, x86_64.RCX)
+                x86_64.add_rr32(inout em.cb, x86_64.RDX, x86_64.R8)
+                x86_64.cmp_ri32(inout em.cb, x86_64.RDX, 32)
+                let no_clamp = x86_64.new_label(inout em.cb)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_BE, no_clamp)
+                x86_64.mov_ri32(inout em.cb, x86_64.R8, 32u32)
+                x86_64.sub_rr32(inout em.cb, x86_64.R8, x86_64.RCX)
+                x86_64.bind_label(inout em.cb, no_clamp)
+                x86_64.mov_ri32(inout em.cb, x86_64.RDX, 32u32)
+                x86_64.sub_rr32(inout em.cb, x86_64.RDX, x86_64.RCX)
+                x86_64.sub_rr32(inout em.cb, x86_64.RDX, x86_64.R8)
+                x86_64.mov_rr32(inout em.cb, x86_64.RCX, x86_64.RDX)
+                x86_64.shl_cl32(inout em.cb, x86_64.RAX)
+                x86_64.mov_ri32(inout em.cb, x86_64.RCX, 32u32)
+                x86_64.sub_rr32(inout em.cb, x86_64.RCX, x86_64.R8)
+                x86_64.sar_cl32(inout em.cb, x86_64.RAX)
+            } else {
+                x86_64.shr_cl32(inout em.cb, x86_64.RAX)
+                x86_64.mov_rr32(inout em.cb, x86_64.RCX, x86_64.R8)
+                x86_64.mov_ri32(inout em.cb, x86_64.R9, 1u32)
+                x86_64.shl_cl32(inout em.cb, x86_64.R9)
+                x86_64.sub_ri32(inout em.cb, x86_64.R9, 1)
+                x86_64.and_rr64(inout em.cb, x86_64.RAX, x86_64.R9)
+            }
+            x86_64.jmp_label(inout em.cb, done_lbl)
+            x86_64.bind_label(inout em.cb, full_lbl)
+            if is_sig {
+                x86_64.sar_cl32(inout em.cb, x86_64.RAX)
+            } else {
+                x86_64.shr_cl32(inout em.cb, x86_64.RAX)
+            }
+            x86_64.jmp_label(inout em.cb, done_lbl)
+            x86_64.bind_label(inout em.cb, z_lbl)
+            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.bind_label(inout em.cb, done_lbl)
+            x86_64.mov_mr32(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.RAX)
+        }
+        emit_shader_finish_val_from_slot(inout em, sr.types, res_ty, out_slot)
+        return true
+    }
+    if op == sema.GPU_MATH_BITFIELD_INSERT {
+        let is_vec = types.kind_of(sr.types, res_ty) == types.TK_SIMD_VEC
+        let lanes: u32 = if is_vec { sr.types.simd_vecs[usize.from(types.payload_of(sr.types, res_ty))].lanes } else { 1u32 }
+        let out_slot = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
+        for li in 0u32..lanes {
+            let loff = i32.trunc(li) * 4
+            let full_lbl = x86_64.new_label(inout em.cb)
+            let have_mask = x86_64.new_label(inout em.cb)
+            let done_lbl = x86_64.new_label(inout em.cb)
+            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, arg_slots[0usize] + loff) // base
+            x86_64.mov_rm32(inout em.cb, x86_64.RDX, x86_64.RBP, arg_slots[3usize]) // bits
+            x86_64.test_rr32(inout em.cb, x86_64.RDX, x86_64.RDX)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, done_lbl)
+            x86_64.mov_rm32(inout em.cb, x86_64.RCX, x86_64.RBP, arg_slots[2usize]) // offset
+            x86_64.cmp_ri32(inout em.cb, x86_64.RCX, 32)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_AE, done_lbl)
+            x86_64.cmp_ri32(inout em.cb, x86_64.RDX, 32)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_AE, full_lbl)
+            x86_64.mov_ri32(inout em.cb, x86_64.R8, 1u32)
+            x86_64.mov_rr32(inout em.cb, x86_64.RCX, x86_64.RDX)
+            x86_64.shl_cl32(inout em.cb, x86_64.R8)
+            x86_64.sub_ri32(inout em.cb, x86_64.R8, 1) // mask = (1 << bits) - 1
+            x86_64.jmp_label(inout em.cb, have_mask)
+            x86_64.bind_label(inout em.cb, full_lbl)
+            x86_64.mov_ri32(inout em.cb, x86_64.R8, 0xFFFFFFFFu32)
+            x86_64.bind_label(inout em.cb, have_mask)
+            x86_64.mov_rm32(inout em.cb, x86_64.R9, x86_64.RBP, arg_slots[1usize] + loff) // insert
+            x86_64.and_rr64(inout em.cb, x86_64.R9, x86_64.R8)
+            x86_64.mov_rm32(inout em.cb, x86_64.RCX, x86_64.RBP, arg_slots[2usize]) // offset
+            x86_64.shl_cl32(inout em.cb, x86_64.R9)
+            x86_64.shl_cl32(inout em.cb, x86_64.R8)
+            x86_64.not_r64(inout em.cb, x86_64.R8)
+            x86_64.and_rr64(inout em.cb, x86_64.RAX, x86_64.R8)
+            x86_64.or_rr64(inout em.cb, x86_64.RAX, x86_64.R9)
+            x86_64.bind_label(inout em.cb, done_lbl)
+            x86_64.mov_mr32(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.RAX)
+        }
+        emit_shader_finish_val_from_slot(inout em, sr.types, res_ty, out_slot)
+        return true
+    }
+
+    // Pack / Unpack intrinsics.
+    if (op == sema.GPU_MATH_PACK_UNORM4X8) or (op == sema.GPU_MATH_PACK_SNORM4X8) or
+        (op == sema.GPU_MATH_PACK_UNORM2X16) or (op == sema.GPU_MATH_PACK_SNORM2X16) {
+        let is_4x8 = (op == sema.GPU_MATH_PACK_UNORM4X8) or (op == sema.GPU_MATH_PACK_SNORM4X8)
+        let is_snorm = (op == sema.GPU_MATH_PACK_SNORM4X8) or (op == sema.GPU_MATH_PACK_SNORM2X16)
+        let lanes: u32 = if is_4x8 { 4u32 } else { 2u32 }
+        let lo_bits: u32 = if is_snorm { 0xBF800000u32 } else { 0u32 } // -1.0 or 0.0
+        let scale_bits: u32 = if is_4x8 { if is_snorm { 0x42FE0000u32 } else { 0x437F0000u32 } } else { if is_snorm { 0x46FFFE00u32 } else { 0x477FFF00u32 } } // 127, 255, 32767, 65535
+        let mask_val: i32 = if is_4x8 { 0xFF } else { 0xFFFF }
+        let shift_step: u8 = if is_4x8 { 8u8 } else { 16u8 }
+        let acc_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.mov_mr32(inout em.cb, x86_64.RBP, acc_slot, x86_64.RAX)
+        for li in 0u32..lanes {
+            x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, arg_slots[0usize] + (i32.trunc(li) * 4))
+            emit_shader_load_f32_const(inout em, lo_bits, x86_64.XMM1)
+            emit_gpu_f32_nminmax(inout em, true)
+            emit_shader_load_f32_const(inout em, 0x3F800000u32, x86_64.XMM1)
+            emit_gpu_f32_nminmax(inout em, false)
+            emit_shader_load_f32_const(inout em, scale_bits, x86_64.XMM1)
+            x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            emit_native_ops.emit_float_round_op(inout em, "round", true)
+            x86_64.cvttss2si_r32(inout em.cb, x86_64.RAX, x86_64.XMM0)
+            x86_64.and_ri32(inout em.cb, x86_64.RAX, mask_val)
+            let sh = u8.trunc(li) * shift_step
+            if sh != 0u8 {
+                x86_64.shl_ri32(inout em.cb, x86_64.RAX, sh)
+            }
+            x86_64.mov_rm32(inout em.cb, x86_64.RCX, x86_64.RBP, acc_slot)
+            x86_64.or_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+            x86_64.mov_mr32(inout em.cb, x86_64.RBP, acc_slot, x86_64.RAX)
+        }
+        x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, acc_slot)
+        return true
+    }
+    if (op == sema.GPU_MATH_UNPACK_UNORM4X8) or (op == sema.GPU_MATH_UNPACK_SNORM4X8) or
+        (op == sema.GPU_MATH_UNPACK_UNORM2X16) or (op == sema.GPU_MATH_UNPACK_SNORM2X16) {
+        let is_4x8 = (op == sema.GPU_MATH_UNPACK_UNORM4X8) or (op == sema.GPU_MATH_UNPACK_SNORM4X8)
+        let is_snorm = (op == sema.GPU_MATH_UNPACK_SNORM4X8) or (op == sema.GPU_MATH_UNPACK_SNORM2X16)
+        let lanes: u32 = if is_4x8 { 4u32 } else { 2u32 }
+        let div_bits: u32 = if is_4x8 { if is_snorm { 0x42FE0000u32 } else { 0x437F0000u32 } } else { if is_snorm { 0x46FFFE00u32 } else { 0x477FFF00u32 } }
+        let out_slot = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
+        for li in 0u32..lanes {
+            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, arg_slots[0usize])
+            let sh = u8.trunc(li) * (if is_4x8 { 8u8 } else { 16u8 })
+            if sh != 0u8 {
+                x86_64.shr_ri32(inout em.cb, x86_64.RAX, sh)
+            }
+            if is_4x8 {
+                if is_snorm { x86_64.movsx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX) }
+                else { x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX) }
+            } else {
+                if is_snorm { x86_64.movsx_r64_r16(inout em.cb, x86_64.RAX, x86_64.RAX) }
+                else { x86_64.movzx_r64_r16(inout em.cb, x86_64.RAX, x86_64.RAX) }
+            }
+            x86_64.cvtsi2ss_r64(inout em.cb, x86_64.XMM0, x86_64.RAX)
+            emit_shader_load_f32_const(inout em, div_bits, x86_64.XMM1)
+            x86_64.divss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            if is_snorm {
+                emit_shader_load_f32_const(inout em, 0xBF800000u32, x86_64.XMM1)
+                emit_gpu_f32_nminmax(inout em, true)
+            }
+            x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + (i32.trunc(li) * 4), x86_64.XMM0)
+        }
+        emit_shader_finish_val_from_slot(inout em, sr.types, res_ty, out_slot)
+        return true
+    }
+    if op == sema.GPU_MATH_PACK_HALF2X16 {
+        let lo_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, arg_slots[0usize] + 0)
+        emit_gpu_f32_to_f16_rax(inout em)
+        x86_64.mov_mr32(inout em.cb, x86_64.RBP, lo_slot, x86_64.RAX)
+        x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, arg_slots[0usize] + 4)
+        emit_gpu_f32_to_f16_rax(inout em)
+        x86_64.shl_ri32(inout em.cb, x86_64.RAX, 16u8)
+        x86_64.mov_rm32(inout em.cb, x86_64.RCX, x86_64.RBP, lo_slot)
+        x86_64.or_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+        return true
+    }
+    if op == sema.GPU_MATH_UNPACK_HALF2X16 {
+        let out_slot = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
+        x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, arg_slots[0usize])
+        x86_64.and_ri32(inout em.cb, x86_64.RAX, 0xFFFF)
+        emit_gpu_f16_to_f32_xmm0(inout em)
+        x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + 0, x86_64.XMM0)
+        x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, arg_slots[0usize])
+        x86_64.shr_ri32(inout em.cb, x86_64.RAX, 16u8)
+        emit_gpu_f16_to_f32_xmm0(inout em)
+        x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + 4, x86_64.XMM0)
+        emit_shader_finish_val_from_slot(inout em, sr.types, res_ty, out_slot)
+        return true
+    }
+
+    // Geometric vector ops: dot, length, distance, normalize, cross, reflect, refract, face_forward.
+    if (op == sema.GPU_MATH_DOT) or (op == sema.GPU_MATH_LENGTH) or (op == sema.GPU_MATH_DISTANCE) {
+        let a_ty = arg_tys[0usize]
+        let lanes: u32 = if types.kind_of(sr.types, a_ty) == types.TK_SIMD_VEC { sr.types.simd_vecs[usize.from(types.payload_of(sr.types, a_ty))].lanes } else { 1u32 }
+        x86_64.pxor(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+        for li in 0u32..lanes {
+            let loff = i32.trunc(li) * 4
+            if op == sema.GPU_MATH_DOT {
+                x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[0usize] + loff)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, arg_slots[1usize] + loff)
+                x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+            } else if op == sema.GPU_MATH_LENGTH {
+                x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[0usize] + loff)
+                x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM1)
+            } else {
+                x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[0usize] + loff)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, arg_slots[1usize] + loff)
+                x86_64.subss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+                x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM1)
+            }
+            x86_64.addss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+        }
+        if op != sema.GPU_MATH_DOT {
+            x86_64.sqrtss(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+        }
+        return true
+    }
+    if op == sema.GPU_MATH_NORMALIZE {
+        let lanes: u32 = if types.kind_of(sr.types, res_ty) == types.TK_SIMD_VEC { sr.types.simd_vecs[usize.from(types.payload_of(sr.types, res_ty))].lanes } else { 1u32 }
+        let out_slot = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
+        let invl_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        x86_64.pxor(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+        for li in 0u32..lanes {
+            x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[0usize] + (i32.trunc(li) * 4))
+            x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM1)
+            x86_64.addss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+        }
+        x86_64.sqrtss(inout em.cb, x86_64.XMM1, x86_64.XMM0)
+        emit_shader_load_f32_const(inout em, 0x3F800000u32, x86_64.XMM0)
+        x86_64.divss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+        x86_64.movss_mx(inout em.cb, x86_64.RBP, invl_slot, x86_64.XMM0)
+        for li in 0u32..lanes {
+            let loff = i32.trunc(li) * 4
+            x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, arg_slots[0usize] + loff)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, invl_slot)
+            x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.XMM0)
+        }
+        emit_shader_finish_val_from_slot(inout em, sr.types, res_ty, out_slot)
+        return true
+    }
+    if op == sema.GPU_MATH_CROSS {
+        let out_slot = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
+        let a_i: [i32; 3] = [4, 8, 0]
+        let b_i: [i32; 3] = [8, 0, 4]
+        for ci in 0usize..3usize {
+            x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, arg_slots[0usize] + a_i[ci])
+            x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[1usize] + b_i[ci])
+            x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[0usize] + b_i[ci])
+            x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, arg_slots[1usize] + a_i[ci])
+            x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+            x86_64.subss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + i32.trunc(ci * 4usize), x86_64.XMM0)
+        }
+        emit_shader_finish_val_from_slot(inout em, sr.types, res_ty, out_slot)
+        return true
+    }
+    if op == sema.GPU_MATH_REFLECT {
+        let lanes: u32 = if types.kind_of(sr.types, res_ty) == types.TK_SIMD_VEC { sr.types.simd_vecs[usize.from(types.payload_of(sr.types, res_ty))].lanes } else { 1u32 }
+        let out_slot = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
+        let d2_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        x86_64.pxor(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+        for li in 0u32..lanes {
+            let loff = i32.trunc(li) * 4
+            x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[0usize] + loff)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, arg_slots[1usize] + loff)
+            x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+            x86_64.addss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+        }
+        x86_64.addss(inout em.cb, x86_64.XMM0, x86_64.XMM0) // 2 * dot(I, N)
+        x86_64.movss_mx(inout em.cb, x86_64.RBP, d2_slot, x86_64.XMM0)
+        for li in 0u32..lanes {
+            let loff = i32.trunc(li) * 4
+            x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, arg_slots[0usize] + loff)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[1usize] + loff)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, d2_slot)
+            x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+            x86_64.subss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.XMM0)
+        }
+        emit_shader_finish_val_from_slot(inout em, sr.types, res_ty, out_slot)
+        return true
+    }
+    if op == sema.GPU_MATH_REFRACT {
+        let lanes: u32 = if types.kind_of(sr.types, res_ty) == types.TK_SIMD_VEC { sr.types.simd_vecs[usize.from(types.payload_of(sr.types, res_ty))].lanes } else { 1u32 }
+        let out_slot = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
+        let dot_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let k_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        let scale_n_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+        x86_64.pxor(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+        for li in 0u32..lanes {
+            let loff = i32.trunc(li) * 4
+            x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[0usize] + loff)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, arg_slots[1usize] + loff)
+            x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+            x86_64.addss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+        }
+        x86_64.movss_mx(inout em.cb, x86_64.RBP, dot_slot, x86_64.XMM0)
+        // k = 1.0 - eta * eta * (1.0 - dot * dot)
+        x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+        emit_shader_load_f32_const(inout em, 0x3F800000u32, x86_64.XMM1)
+        x86_64.subss(inout em.cb, x86_64.XMM1, x86_64.XMM0)
+        x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, arg_slots[2usize])
+        x86_64.mulss(inout em.cb, x86_64.XMM2, x86_64.XMM2)
+        x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+        emit_shader_load_f32_const(inout em, 0x3F800000u32, x86_64.XMM0)
+        x86_64.subss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+        x86_64.movss_mx(inout em.cb, x86_64.RBP, k_slot, x86_64.XMM0)
+        let tir_lbl = x86_64.new_label(inout em.cb)
+        let done_lbl = x86_64.new_label(inout em.cb)
+        x86_64.pxor(inout em.cb, x86_64.XMM1, x86_64.XMM1)
+        x86_64.ucomiss(inout em.cb, x86_64.XMM1, x86_64.XMM0)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_A, tir_lbl)
+        x86_64.sqrtss(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+        x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[2usize])
+        x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, dot_slot)
+        x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+        x86_64.addss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+        x86_64.movss_mx(inout em.cb, x86_64.RBP, scale_n_slot, x86_64.XMM0)
+        for li in 0u32..lanes {
+            let loff = i32.trunc(li) * 4
+            x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, arg_slots[0usize] + loff)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[2usize])
+            x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[1usize] + loff)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, scale_n_slot)
+            x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+            x86_64.subss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.XMM0)
+        }
+        x86_64.jmp_label(inout em.cb, done_lbl)
+        x86_64.bind_label(inout em.cb, tir_lbl)
+        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot)
+        emit_native_model.emit_zero_bytes(inout em, x86_64.RDI, 16u64)
+        x86_64.bind_label(inout em.cb, done_lbl)
+        emit_shader_finish_val_from_slot(inout em, sr.types, res_ty, out_slot)
+        return true
+    }
+    if op == sema.GPU_MATH_FACE_FORWARD {
+        let lanes: u32 = if types.kind_of(sr.types, res_ty) == types.TK_SIMD_VEC { sr.types.simd_vecs[usize.from(types.payload_of(sr.types, res_ty))].lanes } else { 1u32 }
+        let out_slot = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
+        x86_64.pxor(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+        for li in 0u32..lanes {
+            let loff = i32.trunc(li) * 4
+            x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[2usize] + loff)
+            x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, arg_slots[1usize] + loff)
+            x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+            x86_64.addss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+        }
+        let pos_lbl = x86_64.new_label(inout em.cb)
+        let done_lbl = x86_64.new_label(inout em.cb)
+        x86_64.pxor(inout em.cb, x86_64.XMM1, x86_64.XMM1)
+        x86_64.ucomiss(inout em.cb, x86_64.XMM1, x86_64.XMM0)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_A, pos_lbl)
+        for li in 0u32..lanes {
+            let loff = i32.trunc(li) * 4
+            x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, arg_slots[0usize] + loff)
+            emit_shader_f32_neg(inout em, x86_64.XMM0)
+            x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.XMM0)
+        }
+        x86_64.jmp_label(inout em.cb, done_lbl)
+        x86_64.bind_label(inout em.cb, pos_lbl)
+        for li in 0u32..lanes {
+            let loff = i32.trunc(li) * 4
+            x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, arg_slots[0usize] + loff)
+            x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.XMM0)
+        }
+        x86_64.bind_label(inout em.cb, done_lbl)
+        emit_shader_finish_val_from_slot(inout em, sr.types, res_ty, out_slot)
+        return true
+    }
+
+    // Component-wise float/int math ops: unary, binary, ternary.
+    let is_vec = types.kind_of(sr.types, res_ty) == types.TK_SIMD_VEC
+    let lanes: u32 = if is_vec { sr.types.simd_vecs[usize.from(types.payload_of(sr.types, res_ty))].lanes } else { 1u32 }
+    let elem_ty = if is_vec { emit_native_model.unwrap_distinct(sr.types, sr.types.simd_vecs[usize.from(types.payload_of(sr.types, res_ty))].elem) } else { res_ty }
+    let is_flt = types.is_float(sr.types, elem_ty)
+    let is_sig = types.is_signed_int(sr.types, elem_ty)
+    let out_slot = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
+
+    if (op == sema.GPU_MATH_ABS) or (op == sema.GPU_MATH_SIGN) or (op == sema.GPU_MATH_FLOOR) or
+        (op == sema.GPU_MATH_CEIL) or (op == sema.GPU_MATH_ROUND) or (op == sema.GPU_MATH_TRUNC) or
+        (op == sema.GPU_MATH_FRACT) or (op == sema.GPU_MATH_SQRT) or (op == sema.GPU_MATH_INVERSE_SQRT) or
+        (op == sema.GPU_MATH_RADIANS) or (op == sema.GPU_MATH_DEGREES) {
+        for li in 0u32..lanes {
+            let loff = i32.trunc(li) * 4
+            if is_flt {
+                x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, arg_slots[0usize] + loff)
+                emit_gpu_f32_scalar_unary(inout em, op)
+                x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.XMM0)
+            } else if op == sema.GPU_MATH_ABS {
+                x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, arg_slots[0usize] + loff)
+                if is_sig {
+                    let pos_lbl = x86_64.new_label(inout em.cb)
+                    let not_min = x86_64.new_label(inout em.cb)
+                    let done_lbl = x86_64.new_label(inout em.cb)
+                    x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+                    x86_64.jcc_label(inout em.cb, x86_64.CC_GE, pos_lbl)
+                    x86_64.mov_ri32(inout em.cb, x86_64.RCX, 0x80000000u32)
+                    x86_64.cmp_rr32(inout em.cb, x86_64.RAX, x86_64.RCX)
+                    x86_64.jcc_label(inout em.cb, x86_64.CC_NE, not_min)
+                    x86_64.mov_ri32(inout em.cb, x86_64.RAX, 0x7FFFFFFFu32)
+                    x86_64.jmp_label(inout em.cb, done_lbl)
+                    x86_64.bind_label(inout em.cb, not_min)
+                    x86_64.neg_r32(inout em.cb, x86_64.RAX)
+                    x86_64.bind_label(inout em.cb, pos_lbl)
+                    x86_64.bind_label(inout em.cb, done_lbl)
+                }
+                x86_64.mov_mr32(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.RAX)
+            } else if op == sema.GPU_MATH_SIGN {
+                let z_lbl = x86_64.new_label(inout em.cb)
+                let neg_lbl = x86_64.new_label(inout em.cb)
+                let done_lbl = x86_64.new_label(inout em.cb)
+                x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, arg_slots[0usize] + loff)
+                x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_E, z_lbl)
+                if is_sig {
+                    x86_64.jcc_label(inout em.cb, x86_64.CC_L, neg_lbl)
+                }
+                x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
+                x86_64.jmp_label(inout em.cb, done_lbl)
+                x86_64.bind_label(inout em.cb, neg_lbl)
+                x86_64.mov_ri32(inout em.cb, x86_64.RAX, 0xFFFFFFFFu32)
+                x86_64.jmp_label(inout em.cb, done_lbl)
+                x86_64.bind_label(inout em.cb, z_lbl)
+                x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+                x86_64.bind_label(inout em.cb, done_lbl)
+                x86_64.mov_mr32(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.RAX)
+            }
+        }
+        emit_shader_finish_val_from_slot(inout em, sr.types, res_ty, out_slot)
+        return true
+    }
+
+    if (op == sema.GPU_MATH_MIN) or (op == sema.GPU_MATH_MAX) or (op == sema.GPU_MATH_STEP) {
+        let a0_vec = types.kind_of(sr.types, arg_tys[0usize]) == types.TK_SIMD_VEC
+        let a1_vec = types.kind_of(sr.types, arg_tys[1usize]) == types.TK_SIMD_VEC
+        for li in 0u32..lanes {
+            let loff = i32.trunc(li) * 4
+            let o0 = if a0_vec { loff } else { 0 }
+            let o1 = if a1_vec { loff } else { 0 }
+            if is_flt {
+                x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, arg_slots[0usize] + o0)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[1usize] + o1)
+                if op == sema.GPU_MATH_MIN {
+                    emit_gpu_f32_nminmax(inout em, false)
+                } else if op == sema.GPU_MATH_MAX {
+                    emit_gpu_f32_nminmax(inout em, true)
+                } else {
+                    let lt_lbl = x86_64.new_label(inout em.cb)
+                    let done_lbl = x86_64.new_label(inout em.cb)
+                    x86_64.ucomiss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                    x86_64.jcc_label(inout em.cb, x86_64.CC_A, lt_lbl)
+                    emit_shader_load_f32_const(inout em, 0x3F800000u32, x86_64.XMM0)
+                    x86_64.jmp_label(inout em.cb, done_lbl)
+                    x86_64.bind_label(inout em.cb, lt_lbl)
+                    x86_64.pxor(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+                    x86_64.bind_label(inout em.cb, done_lbl)
+                }
+                x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.XMM0)
+            } else {
+                x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, arg_slots[0usize] + o0)
+                x86_64.mov_rm32(inout em.cb, x86_64.RCX, x86_64.RBP, arg_slots[1usize] + o1)
+                x86_64.cmp_rr32(inout em.cb, x86_64.RAX, x86_64.RCX)
+                let cc = if op == sema.GPU_MATH_MIN {
+                    if is_sig { x86_64.CC_G } else { x86_64.CC_A }
+                } else {
+                    if is_sig { x86_64.CC_L } else { x86_64.CC_B }
+                }
+                x86_64.cmovcc64(inout em.cb, cc, x86_64.RAX, x86_64.RCX)
+                x86_64.mov_mr32(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.RAX)
+            }
+        }
+        emit_shader_finish_val_from_slot(inout em, sr.types, res_ty, out_slot)
+        return true
+    }
+
+    if (op == sema.GPU_MATH_CLAMP) or (op == sema.GPU_MATH_MIX) or (op == sema.GPU_MATH_SMOOTHSTEP) or (op == sema.GPU_MATH_FMA) {
+        let a0_vec = types.kind_of(sr.types, arg_tys[0usize]) == types.TK_SIMD_VEC
+        let a1_vec = types.kind_of(sr.types, arg_tys[1usize]) == types.TK_SIMD_VEC
+        let a2_vec = types.kind_of(sr.types, arg_tys[2usize]) == types.TK_SIMD_VEC
+        for li in 0u32..lanes {
+            let loff = i32.trunc(li) * 4
+            let o0 = if a0_vec { loff } else { 0 }
+            let o1 = if a1_vec { loff } else { 0 }
+            let o2 = if a2_vec { loff } else { 0 }
+            if is_flt {
+                if op == sema.GPU_MATH_CLAMP {
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, arg_slots[0usize] + o0)
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[1usize] + o1)
+                    emit_gpu_f32_nminmax(inout em, true)
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[2usize] + o2)
+                    emit_gpu_f32_nminmax(inout em, false)
+                } else if op == sema.GPU_MATH_FMA {
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, arg_slots[2usize] + o2)
+                    emit_native_simd.emit_scalar_float_fma_from_slots(inout em, true, arg_slots[0usize] + o0, arg_slots[1usize] + o1)
+                } else if op == sema.GPU_MATH_MIX {
+                    // a * (1.0 - t) + b * t
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, arg_slots[2usize] + o2)
+                    emit_shader_load_f32_const(inout em, 0x3F800000u32, x86_64.XMM0)
+                    x86_64.subss(inout em.cb, x86_64.XMM0, x86_64.XMM2)
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[0usize] + o0)
+                    x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[1usize] + o1)
+                    x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+                    x86_64.addss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                } else {
+                    // smoothstep(edge0, edge1, x): t = clamp((x - e0) / (e1 - e0), 0, 1); t * t * (3 - 2 * t)
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, arg_slots[2usize] + o2)
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM1, x86_64.RBP, arg_slots[0usize] + o0)
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM2, x86_64.RBP, arg_slots[1usize] + o1)
+                    x86_64.subss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                    x86_64.subss(inout em.cb, x86_64.XMM2, x86_64.XMM1)
+                    x86_64.divss(inout em.cb, x86_64.XMM0, x86_64.XMM2)
+                    x86_64.pxor(inout em.cb, x86_64.XMM1, x86_64.XMM1)
+                    emit_gpu_f32_nminmax(inout em, true)
+                    emit_shader_load_f32_const(inout em, 0x3F800000u32, x86_64.XMM1)
+                    emit_gpu_f32_nminmax(inout em, false)
+                    x86_64.movaps_xx(inout em.cb, x86_64.XMM2, x86_64.XMM0) // t in XMM2
+                    emit_shader_load_f32_const(inout em, 0x40000000u32, x86_64.XMM1) // 2.0
+                    x86_64.mulss(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+                    emit_shader_load_f32_const(inout em, 0x40400000u32, x86_64.XMM0) // 3.0
+                    x86_64.subss(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+                    x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM2)
+                    x86_64.mulss(inout em.cb, x86_64.XMM0, x86_64.XMM2)
+                }
+                x86_64.movss_mx(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.XMM0)
+            } else if op == sema.GPU_MATH_CLAMP {
+                x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, arg_slots[0usize] + o0)
+                x86_64.mov_rm32(inout em.cb, x86_64.RCX, x86_64.RBP, arg_slots[1usize] + o1)
+                x86_64.mov_rm32(inout em.cb, x86_64.RDX, x86_64.RBP, arg_slots[2usize] + o2)
+                x86_64.cmp_rr32(inout em.cb, x86_64.RAX, x86_64.RCX)
+                x86_64.cmovcc64(inout em.cb, if is_sig { x86_64.CC_L } else { x86_64.CC_B }, x86_64.RAX, x86_64.RCX)
+                x86_64.cmp_rr32(inout em.cb, x86_64.RAX, x86_64.RDX)
+                x86_64.cmovcc64(inout em.cb, if is_sig { x86_64.CC_G } else { x86_64.CC_A }, x86_64.RAX, x86_64.RDX)
+                x86_64.mov_mr32(inout em.cb, x86_64.RBP, out_slot + loff, x86_64.RAX)
+            }
+        }
+        emit_shader_finish_val_from_slot(inout em, sr.types, res_ty, out_slot)
+        return true
+    }
+
+    emit_native_model.fail_native(inout em, ast.span_of(pool, id), "unsupported gpu intrinsic in native backend", inout diags)
+    false
+}
+
 fn emit_call_expr(
     inout em: emit_native_model.NativeEmitter,
     in pool: ast.AstPool,
@@ -9086,6 +11137,52 @@ fn emit_call_expr_inner(
             }
         }
 
+        if types.is_bool_vec(sr.types, target) {
+            if mname == "splat" {
+                let o_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+                if !emit_expr(inout em, pool, sr, rm, strings, pool.a[usize.from(emit_native_model.list_item(pool, s, 0u32))], inout diags) { return false }
+                x86_64.and_ri32(inout em.cb, x86_64.RAX, 1)
+                for li in 0u32..sv.lanes {
+                    x86_64.mov_mr8(inout em.cb, x86_64.RBP, o_slot + i32.trunc(li), x86_64.RAX)
+                }
+                x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, o_slot)
+                return true
+            }
+            if mname == "new" {
+                let o_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+                for li in 0u32..sv.lanes {
+                    if !emit_expr(inout em, pool, sr, rm, strings, pool.a[usize.from(emit_native_model.list_item(pool, s, li))], inout diags) { return false }
+                    x86_64.and_ri32(inout em.cb, x86_64.RAX, 1)
+                    x86_64.mov_mr8(inout em.cb, x86_64.RBP, o_slot + i32.trunc(li), x86_64.RAX)
+                }
+                x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, o_slot)
+                return true
+            }
+            if (mname == "any") or (mname == "all") {
+                let v_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
+                if !emit_expr(inout em, pool, sr, rm, strings, pool.a[usize.from(emit_native_model.list_item(pool, s, 0u32))], inout diags) { return false }
+                emit_shader_store_val_to_slot(inout em, sr.types, target, v_slot)
+                if mname == "any" {
+                    x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+                    for li in 0u32..sv.lanes {
+                        x86_64.movzx_r64_m8(inout em.cb, x86_64.RCX, x86_64.RBP, v_slot + i32.trunc(li))
+                        x86_64.or_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+                    }
+                    x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+                    x86_64.setcc(inout em.cb, x86_64.CC_NE, x86_64.RAX)
+                    x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
+                } else {
+                    x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
+                    for li in 0u32..sv.lanes {
+                        x86_64.movzx_r64_m8(inout em.cb, x86_64.RCX, x86_64.RBP, v_slot + i32.trunc(li))
+                        x86_64.and_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+                    }
+                    x86_64.and_ri32(inout em.cb, x86_64.RAX, 1)
+                }
+                return true
+            }
+        }
+
         emit_native_model.fail_native(inout em, ast.span_of(pool, id), "unsupported SIMD intrinsic in native backend", inout diags)
         return false
     }
@@ -10609,6 +12706,21 @@ fn emit_call_expr_inner(
         x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot + 8, x86_64.RDX)
         x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, slot)
         return true
+    }
+
+    // 16c. Shader.dispatch_cpu CPU compute dispatch loop.
+    if tk == sema.TGT_KERNEL_DISPATCH_CPU {
+        return emit_kernel_dispatch_cpu_call(inout em, pool, sr, rm, strings, id, usize.from(target), s, inout diags)
+    }
+
+    // 16d. Matrix constructors (mat2/mat3/mat4 new and diag).
+    if (tk == sema.TGT_MATRIX_NEW) or (tk == sema.TGT_MATRIX_DIAG) {
+        return emit_matrix_ctor_call(inout em, pool, sr, rm, strings, id, tk, target, s, c, inout diags)
+    }
+
+    // 16e. GPU math, matrix, bit, pack/unpack, and vector query intrinsics.
+    if tk == sema.TGT_GPU_MATH {
+        return emit_gpu_math_call(inout em, pool, sr, rm, strings, id, target, s, c, inout diags)
     }
 
     // 17. Direct Stria function call (with @tailcall self-TCO and small leaf-function inlining)
@@ -13507,6 +15619,9 @@ fn try_emit_direct_sib_index_store(
     val_reg: u8,
     val_const: u64,
 ) -> bool needs Alloc {
+    if em.in_kernel {
+        return false
+    }
     if (lhs == ast.INVALID_NODE) or (pool.kinds[usize.from(lhs)] != ast.NODE_INDEX_EXPR) {
         return false
     }
@@ -14240,7 +16355,7 @@ fn emit_expr(
     // Indexing (array, slice, Str, Vec, TempVec, or SIMD lane).
     if nk == ast.NODE_INDEX_EXPR {
         let base_ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, pool.a[idx]))
-        if emit_native_model.is_simd_128(sr.types, base_ty) {
+        if (!em.in_kernel) and emit_native_model.is_simd_128(sr.types, base_ty) {
             let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, base_ty))]
             let v_slot = emit_native_model.alloc_slot(inout em, 16u64, 16u64)
             if !emit_expr(inout em, pool, sr, rm, strings, pool.a[idx], inout diags) { return false }
@@ -14273,7 +16388,7 @@ fn emit_expr(
         }
         let base_node = pool.a[idx]
         let index_node = pool.b[idx]
-        if emit_native_model.is_scalar_gp(sr.types, ty) and (base_node != ast.INVALID_NODE) and
+        if (!em.in_kernel) and emit_native_model.is_scalar_gp(sr.types, ty) and (base_node != ast.INVALID_NODE) and
             (pool.kinds[usize.from(base_node)] == ast.NODE_IDENT_EXPR) and (emit_native_model.node_tk(sr, base_node) == sema.TGT_LOCAL) and
             (emit_native_model.sroa_kind_of(em, emit_native_model.node_tgt(sr, base_node)) == rvsdg_native.SROA_SLICE) {
             let esz = emit_native_model.type_size(sr.types, ty)
@@ -14326,7 +16441,7 @@ fn emit_expr(
             }
         }
         // Direct SIB scalar GP load from non-SROA Array/Vec/Slice/String without intermediate LEA.
-        if emit_native_model.is_scalar_gp(sr.types, ty) and (base_node != ast.INVALID_NODE) and
+        if (!em.in_kernel) and emit_native_model.is_scalar_gp(sr.types, ty) and (base_node != ast.INVALID_NODE) and
             (emit_native_model.node_tk(sr, base_node) != sema.TGT_TABLE_COL_FIELD) {
             let esz_ns = emit_native_model.type_size(sr.types, ty)
             let bk_ns = types.kind_of(sr.types, base_ty)
@@ -18614,7 +20729,7 @@ fn emit_stmt_inner(
                         }
                     }
                     // Direct SIB load `let val = row[x]` straight into `lreg` in one instruction.
-                    if (init != ast.INVALID_NODE) and (pool.kinds[usize.from(init)] == ast.NODE_INDEX_EXPR) {
+                    if (!em.in_kernel) and (init != ast.INVALID_NODE) and (pool.kinds[usize.from(init)] == ast.NODE_INDEX_EXPR) {
                         let base_n = pool.a[usize.from(init)]
                         let idx_n = pool.b[usize.from(init)]
                         let esz = emit_native_model.type_size(sr.types, pat_ty)
@@ -18967,7 +21082,7 @@ fn emit_stmt_inner(
                 .None => {}
             }
             // Direct SIB load `var lreg = S.field[pure_gp_idx]` straight into lreg_v without LEA or RAX bounce.
-            if (init != ast.INVALID_NODE) and (pool.kinds[usize.from(init)] == ast.NODE_INDEX_EXPR) and emit_native_model.is_scalar_gp(sr.types, ty) {
+            if (!em.in_kernel) and (init != ast.INVALID_NODE) and (pool.kinds[usize.from(init)] == ast.NODE_INDEX_EXPR) and emit_native_model.is_scalar_gp(sr.types, ty) {
                 let vb_n = pool.a[usize.from(init)]
                 let vi_n = pool.b[usize.from(init)]
                 let vb_ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, vb_n))
@@ -19162,7 +21277,7 @@ fn emit_stmt_inner(
         }
 
         // Direct SIB scalar GP store into SROA_SLICE: `s[idx] = val` with no stack spill.
-        if (pool.kinds[usize.from(lhs)] == ast.NODE_INDEX_EXPR) and emit_native_model.is_scalar_gp(sr.types, lty) and
+        if (!em.in_kernel) and (pool.kinds[usize.from(lhs)] == ast.NODE_INDEX_EXPR) and emit_native_model.is_scalar_gp(sr.types, lty) and
             (pool.a[usize.from(lhs)] != ast.INVALID_NODE) and
             (pool.kinds[usize.from(pool.a[usize.from(lhs)])] == ast.NODE_IDENT_EXPR) and
             (emit_native_model.node_tk(sr, pool.a[usize.from(lhs)]) == sema.TGT_LOCAL) and
@@ -19477,7 +21592,7 @@ fn emit_stmt_inner(
                     .None => {}
                 }
                 // Direct SIB load `lreg = S.field[idx_reg]` without intermediate LEA or RAX bounce.
-                if (rhs != ast.INVALID_NODE) and (pool.kinds[usize.from(rhs)] == ast.NODE_INDEX_EXPR) {
+                if (!em.in_kernel) and (rhs != ast.INVALID_NODE) and (pool.kinds[usize.from(rhs)] == ast.NODE_INDEX_EXPR) {
                     let rb_n = pool.a[usize.from(rhs)]
                     let ri_n = pool.b[usize.from(rhs)]
                     let rb_ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, rb_n))
@@ -19552,7 +21667,7 @@ fn emit_stmt_inner(
                                 emit_float_arith_xm(inout em, rop, is_f32_a, lxreg, x86_64.RBP, rrslot)
                                 return true
                             }
-                            if (rrhs != ast.INVALID_NODE) and (pool.kinds[usize.from(rrhs)] == ast.NODE_INDEX_EXPR) {
+                            if (!em.in_kernel) and (rrhs != ast.INVALID_NODE) and (pool.kinds[usize.from(rrhs)] == ast.NODE_INDEX_EXPR) {
                                 let fb_n = pool.a[usize.from(rrhs)]
                                 let fi_n = pool.b[usize.from(rrhs)]
                                 let fb_ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, fb_n))
@@ -19768,7 +21883,7 @@ fn emit_stmt_inner(
                     return true
                 }
                 // Direct SIB float store into SROA_SLICE: `buf[idx_reg] = pure_float_expr` with no LEA or spill.
-                if (pool.kinds[usize.from(lhs)] == ast.NODE_INDEX_EXPR) and
+                if (!em.in_kernel) and (pool.kinds[usize.from(lhs)] == ast.NODE_INDEX_EXPR) and
                     (pool.a[usize.from(lhs)] != ast.INVALID_NODE) and
                     (pool.kinds[usize.from(pool.a[usize.from(lhs)])] == ast.NODE_IDENT_EXPR) and
                     (emit_native_model.node_tk(sr, pool.a[usize.from(lhs)]) == sema.TGT_LOCAL) and
@@ -21367,6 +23482,8 @@ fn emit_function(
 
     let pro = emit_native_abi.emit_function_prologue_and_params(inout em, pool, sr, strings, inline_info, fidx, inout diags)
     if !pro.ok { return false }
+    let prev_in_kernel = em.in_kernel
+    em.in_kernel = sr.fns[fidx].is_kernel
 
     let fn_code_start = em.cb.labels[usize.from(em.fn_labels[fidx])]
     let decl_span = ast.span_of(pool, decl)
@@ -21524,6 +23641,7 @@ fn emit_function(
     }
 
     emit_native_abi.emit_function_epilogue(inout em, pro.frame_patch_off, pro.saved_n)
+    em.in_kernel = prev_in_kernel
 
     if em.emit_debug_info {
         let fn_code_end = u32.trunc(Vec.len(em.cb.bytes))

@@ -14437,6 +14437,13 @@ private:
                         out << "(void)" << vPtr << ";\n";
                         return {};
                     }
+                    if (m_inKernel) {
+                        const std::string iTmp = freshTmp();
+                        indent(out, ind);
+                        out << "size_t " << iTmp << " = (size_t)(" << idx << ");\n";
+                        return "((" + iTmp + " < " + std::to_string(lanes) + "u) ? " + vPtr + "->v[" + iTmp + "] : (("
+                            + cType(ty) + "){0}))";
+                    }
                     return "(" + vPtr + "->v[stria_bounds_check(" + idx + ", " + std::to_string(lanes) + "u)])";
                 }
                 const std::string b = emitExpr(base, out, ind);
@@ -14451,6 +14458,13 @@ private:
                     indent(out, ind);
                     out << "(void)" << vTmp << ";\n";
                     return {};
+                }
+                if (m_inKernel) {
+                    const std::string iTmp = freshTmp();
+                    indent(out, ind);
+                    out << "size_t " << iTmp << " = (size_t)(" << idx << ");\n";
+                    return "((" + iTmp + " < " + std::to_string(lanes) + "u) ? " + vTmp + ".v[" + iTmp + "] : (("
+                        + cType(ty) + "){0}))";
                 }
                 return "(" + vTmp + ".v[stria_bounds_check(" + idx + ", " + std::to_string(lanes) + "u)])";
             }
@@ -14472,12 +14486,26 @@ private:
                 const std::string ciTmp = freshTmp();
                 const std::string resTmp = freshTmp();
                 indent(out, ind);
-                out << "size_t " << ciTmp << " = stria_bounds_check(" << idx << ", " << dim << "u);\n";
-                indent(out, ind);
-                out << cType(ty) << " " << resTmp << " = {0};\n";
-                for (uint32_t r = 0U; r < dim; ++r) {
+                if (m_inKernel) {
+                    out << "size_t " << ciTmp << " = (size_t)(" << idx << ");\n";
                     indent(out, ind);
-                    out << resTmp << ".v[" << r << "] = " << mTmp << ".c[" << ciTmp << "][" << r << "];\n";
+                    out << cType(ty) << " " << resTmp << " = {0};\n";
+                    indent(out, ind);
+                    out << "if (" << ciTmp << " < " << dim << "u) {\n";
+                    for (uint32_t r = 0U; r < dim; ++r) {
+                        indent(out, ind + 1);
+                        out << resTmp << ".v[" << r << "] = " << mTmp << ".c[" << ciTmp << "][" << r << "];\n";
+                    }
+                    indent(out, ind);
+                    out << "}\n";
+                } else {
+                    out << "size_t " << ciTmp << " = stria_bounds_check(" << idx << ", " << dim << "u);\n";
+                    indent(out, ind);
+                    out << cType(ty) << " " << resTmp << " = {0};\n";
+                    for (uint32_t r = 0U; r < dim; ++r) {
+                        indent(out, ind);
+                        out << resTmp << ".v[" << r << "] = " << mTmp << ".c[" << ciTmp << "][" << r << "];\n";
+                    }
                 }
                 return resTmp;
             }

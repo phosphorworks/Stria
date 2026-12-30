@@ -938,13 +938,17 @@ TEST(NativeTargetsTest, NegativeUnknownTargetAndUnsupportedConstructsFailCleanly
     EXPECT_NE(bad4.stderrText.find("cannot be combined"), std::string::npos) << bad4.stderrText;
     EXPECT_FALSE(std::filesystem::exists(outBad));
 
-    // Unsupported construct (@compute) fails cleanly without writing a corrupt binary.
+    // Unsupported construct (Shader.dispatch_cpu) fails cleanly on Wasm without writing a corrupt binary.
     const auto kernelSrc = guard.path() / "unsupported_kernel.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(kernelSrc,
                                          "module unsup\n"
                                          "@compute(wg = (4, 1, 1))\n"
                                          "fn k(gid: u32, dst: view mut [f32]) { dst[gid] = 1.0f32 }\n"
-                                         "fn main() -> i32 { 0 }\n"));
+                                         "fn main() -> i32 {\n"
+                                         "    var buf: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]\n"
+                                         "    Shader.dispatch_cpu(k, (1u32, 1u32, 1u32), Slice.as_mut(inout buf))\n"
+                                         "    0\n"
+                                         "}\n"));
     const ProcResult badWasm =
         runCommand({STRIA_BIN_PATH, "build-native", kernelSrc.string(), "--target", "wasm32", "-o", outBad.string()});
     EXPECT_NE(badWasm.exitCode, 0);
@@ -957,12 +961,12 @@ TEST(NativeTargetsTest, NegativeUnknownTargetAndUnsupportedConstructsFailCleanly
     EXPECT_NE(badWasm64.stderrText.find("E_EMIT_WASM64"), std::string::npos) << badWasm64.stderrText;
     EXPECT_FALSE(std::filesystem::exists(outBad));
 
-    // Unsupported construct (Shader.dispatch_cpu) fails cleanly on AArch64 without writing a corrupt binary.
+    // Unsupported construct (gpu.sin in CPU dispatch) fails cleanly on AArch64 without writing a corrupt binary.
     const auto dispatchSrc = guard.path() / "unsupported_aarch64_dispatch.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(dispatchSrc,
                                          "module unsup_a64\n"
                                          "@compute(wg = (4, 1, 1))\n"
-                                         "fn k(gid: u32, dst: view mut [f32]) { dst[gid] = 1.0f32 }\n"
+                                         "fn k(gid: u32, dst: view mut [f32]) { dst[gid] = gpu.sin(1.0f32) }\n"
                                          "fn main() -> i32 {\n"
                                          "    var buf: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]\n"
                                          "    Shader.dispatch_cpu(k, (1u32, 1u32, 1u32), Slice.as_mut(inout buf))\n"
