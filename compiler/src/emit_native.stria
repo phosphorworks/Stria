@@ -6033,10 +6033,6 @@ fn emit_call_expr_inner(
     if tk == sema.TGT_ARC_BOX_NEW {
         let inner_ty = emit_native_model.unwrap_distinct(sr.types, sr.types.arc_boxes[usize.from(types.payload_of(sr.types, target))])
         let ial = emit_native_model.type_align(sr.types, inner_ty)
-        if ial > 16u64 {
-            emit_native_model.fail_native(inout em, ast.span_of(pool, id), "ArcBox payload alignment > 16 is not supported in native backend", inout diags)
-            return false
-        }
         let isz = emit_native_model.type_size(sr.types, inner_ty)
         let a0 = pool.a[usize.from(emit_native_model.list_item(pool, s, 0u32))]
         let val_slot = emit_native_model.alloc_slot(inout em, isz, ial)
@@ -6045,14 +6041,29 @@ fn emit_call_expr_inner(
             x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, val_slot)
             emit_native_model.emit_store_result_to_addr(inout em, sr.types, inner_ty, x86_64.RDI)
         }
-        x86_64.mov_ri64(inout em.cb, x86_64.RDI, 16u64 + isz)
+        if ial > 16u64 {
+            x86_64.mov_ri64(inout em.cb, x86_64.RDI, 24u64 + (ial - 1u64) + isz)
+        } else {
+            x86_64.mov_ri64(inout em.cb, x86_64.RDI, 16u64 + isz)
+        }
         x86_64.call_label(inout em.cb, rt.alloc)
         let box_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
         x86_64.mov_mr64(inout em.cb, x86_64.RBP, box_slot, x86_64.RAX)
         x86_64.mov_ri64(inout em.cb, x86_64.RCX, 1u64)
         x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.RCX)
         x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RCX)
-        if !emit_native_model.is_unit_or_never(sr.types, inner_ty) {
+        if ial > 16u64 {
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RAX, 24)
+            x86_64.mov_ri64(inout em.cb, x86_64.RCX, ial - 1u64)
+            x86_64.add_rr64(inout em.cb, x86_64.RDI, x86_64.RCX)
+            x86_64.mov_ri64(inout em.cb, x86_64.RCX, ~(ial - 1u64))
+            x86_64.and_rr64(inout em.cb, x86_64.RDI, x86_64.RCX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RAX, 16, x86_64.RDI)
+            if !emit_native_model.is_unit_or_never(sr.types, inner_ty) {
+                x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, val_slot)
+                emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, isz)
+            }
+        } else if !emit_native_model.is_unit_or_never(sr.types, inner_ty) {
             x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RAX, 16)
             x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, val_slot)
             emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, isz)
@@ -6179,7 +6190,11 @@ fn emit_call_expr_inner(
         if !emit_native_model.is_unit_or_never(sr.types, inner_ty) {
             x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, opt_slot + poff)
             x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, cb_slot)
-            x86_64.add_ri64(inout em.cb, x86_64.RSI, 16)
+            if ial > 16u64 {
+                x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RSI, 16)
+            } else {
+                x86_64.add_ri64(inout em.cb, x86_64.RSI, 16)
+            }
             emit_native_model.emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, isz)
         }
         x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, cb_slot)
@@ -6263,19 +6278,28 @@ fn emit_call_expr_inner(
             }
             arg_gp = x86_64.RSI
         }
+        let inner_al = emit_native_model.type_align(sr.types, inner_ty)
+        let payload_off: i32 = if inner_al > 16u64 { 0 } else { 16 }
         x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, cb_slot)
+        if inner_al > 16u64 {
+            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RAX, 16)
+        }
         if pass_ptr {
-            x86_64.lea_rm64(inout em.cb, arg_gp, x86_64.RAX, 16)
+            if payload_off == 0 {
+                x86_64.mov_rr64(inout em.cb, arg_gp, x86_64.RAX)
+            } else {
+                x86_64.lea_rm64(inout em.cb, arg_gp, x86_64.RAX, payload_off)
+            }
         } else if emit_native_model.is_scalar_float(sr.types, inner_ty) {
             if types.kind_of(sr.types, inner_ty) == types.TK_F32 {
-                x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RAX, 16)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RAX, payload_off)
             } else {
-                x86_64.movsd_xm(inout em.cb, x86_64.XMM0, x86_64.RAX, 16)
+                x86_64.movsd_xm(inout em.cb, x86_64.XMM0, x86_64.RAX, payload_off)
             }
         } else if emit_native_model.is_simd_128(sr.types, inner_ty) {
-            x86_64.movdqu_xm(inout em.cb, x86_64.XMM0, x86_64.RAX, 16)
+            x86_64.movdqu_xm(inout em.cb, x86_64.XMM0, x86_64.RAX, payload_off)
         } else if !emit_native_model.is_unit_or_never(sr.types, inner_ty) {
-            emit_native_model.emit_load_scalar_gp(inout em, sr.types, inner_ty, arg_gp, x86_64.RAX, 16)
+            emit_native_model.emit_load_scalar_gp(inout em, sr.types, inner_ty, arg_gp, x86_64.RAX, payload_off)
         }
         x86_64.mov_rm64(inout em.cb, x86_64.R11, x86_64.RBP, clos_slot)
         x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, clos_slot + 8)

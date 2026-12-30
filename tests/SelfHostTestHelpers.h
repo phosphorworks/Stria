@@ -121,6 +121,7 @@ inline bool buildStandaloneProgram(const std::filesystem::path& cPath, const std
         "-Wextra",
         "-Wpedantic",
         "-Werror",
+        "-Wno-psabi",
         kSanitizersActive ? "-O0" : "-O2",
         cPath.string(),
         "-o",

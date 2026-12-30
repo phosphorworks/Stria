@@ -352,6 +352,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/StdSpecTarHttpDnsCryptoTest.cpp
         tests/StdSpecJsonSemverPercentUtf16Test.cpp
         tests/StdSpecSyncCollectionsCliAeadTest.cpp
+        tests/StdP2CompleteTest.cpp
         tests/StdUnicodeRegexConformanceTest.cpp
         tests/StdProtocolsFormatsConformanceTest.cpp
     )

@@ -8,6 +8,7 @@ import std/mem as mem
 import std/slice as slice
 import std/text/parse as tparse
 import std/text/str as tstr
+import std/text/tabwriter as tabwriter
 
 // Describes a single CLI boolean flag or value option.
 pub struct FlagSpec {
@@ -160,9 +161,60 @@ fn push_byte(inout out: String, b: u8) needs Alloc {
     String.push_str(inout out, Slice.as_view(one))
 }
 
-fn push_spaces(inout out: String, count: usize) needs Alloc {
-    for _ in 0usize..count {
-        String.push_str(inout out, " ")
+fn write_sanitized_cell(inout tw: tabwriter.TabWriter, s: Str) needs Alloc {
+    let n = Slice.len(s)
+    var seg_start: usize = 0usize
+    for i in 0usize..n {
+        if (s[i] == '\t') or (s[i] == 0x0Bu8) or (s[i] == 0x0Cu8) {
+            if i > seg_start {
+                tabwriter.TabWriter.write_str(inout tw, Slice.sub(s, seg_start, i))
+            }
+            tabwriter.TabWriter.write_str(inout tw, " ")
+            seg_start = i + 1usize
+        }
+    }
+    if seg_start < n {
+        tabwriter.TabWriter.write_str(inout tw, Slice.sub(s, seg_start, n))
+    }
+}
+
+fn format_two_col_rows(inout out: String, in left_cols: Vec[String], in right_cols: Vec[String]) needs Alloc {
+    let row_count = Vec.len(left_cols)
+    if row_count == 0usize {
+        return
+    }
+    var tw = tabwriter.TabWriter.new(0usize, 0usize, 2usize, ' ', 0u32)
+    for i in 0usize..row_count {
+        write_sanitized_cell(inout tw, String.as_str(left_cols[i]))
+        tabwriter.TabWriter.write_str(inout tw, "\t")
+        write_sanitized_cell(inout tw, String.as_str(right_cols[i]))
+        tabwriter.TabWriter.write_str(inout tw, "\n")
+    }
+    let formatted = tabwriter.TabWriter.flush_to_string(inout tw)
+    let fstr = String.as_str(formatted)
+    let fn_len = Slice.len(fstr)
+    var pos: usize = 0usize
+    loop {
+        if pos >= fn_len {
+            break
+        }
+        var nl = pos
+        loop {
+            if (nl >= fn_len) or (fstr[nl] == '\n') {
+                break
+            }
+            nl = nl + 1usize
+        }
+        var end = nl
+        loop {
+            if (end <= pos) or (fstr[end - 1usize] != ' ') {
+                break
+            }
+            end = end - 1usize
+        }
+        String.push_str(inout out, Slice.sub(fstr, pos, end))
+        String.push_str(inout out, "\n")
+        pos = if nl < fn_len { nl + 1usize } else { fn_len }
     }
 }
 
@@ -1459,8 +1511,8 @@ fn format_arguments_section(inout out: String, in pos: Vec[PositionalSpec]) need
     if n == 0usize {
         return
     }
-    var max_left: usize = 0usize
     var lefts = Vec.[String].with_capacity(n)
+    var rights = Vec.[String].with_capacity(n)
     for i in 0usize..n {
         var lbl = String.from_str("  <")
         String.push_str(inout lbl, String.as_str(pos[i].name))
@@ -1468,23 +1520,11 @@ fn format_arguments_section(inout out: String, in pos: Vec[PositionalSpec]) need
         if pos[i].variadic {
             String.push_str(inout lbl, "...")
         }
-        if String.len(lbl) > max_left {
-            max_left = String.len(lbl)
-        }
         Vec.push(inout lefts, move lbl)
+        Vec.push(inout rights, String.from_str(String.as_str(pos[i].help)))
     }
-    let pad = max_left + 2usize
     String.push_str(inout out, "\nArguments:\n")
-    for i in 0usize..n {
-        let lstr = String.as_str(lefts[i])
-        let hstr = String.as_str(pos[i].help)
-        String.push_str(inout out, lstr)
-        if Slice.len(hstr) > 0usize {
-            push_spaces(inout out, pad - Slice.len(lstr))
-            String.push_str(inout out, hstr)
-        }
-        String.push_str(inout out, "\n")
-    }
+    format_two_col_rows(inout out, in lefts, in rights)
 }
 
 fn format_subspec_help_with_prefix(in s: Spec, node_idx: usize, prefix: Str) -> String needs Alloc {
@@ -1523,7 +1563,6 @@ fn format_subspec_help_with_prefix(in s: Spec, node_idx: usize, prefix: Str) -> 
     let flag_count = Vec.len(s.nested_specs[node_idx].flags)
     var left_cols = Vec.[String].new()
     var right_cols = Vec.[String].new()
-    var max_left: usize = 0usize
 
     for i in 0usize..flag_count {
         if (!s.nested_specs[node_idx].flags[i].hidden) and
@@ -1533,9 +1572,6 @@ fn format_subspec_help_with_prefix(in s: Spec, node_idx: usize, prefix: Str) -> 
         ))
         {
             let left = format_flag_left(in s.nested_specs[node_idx].flags[i])
-            if String.len(left) > max_left {
-                max_left = String.len(left)
-            }
             let desc = format_flag_desc(in s.nested_specs[node_idx].flags[i])
             Vec.push(inout left_cols, move left)
             Vec.push(inout right_cols, move desc)
@@ -1552,11 +1588,7 @@ fn format_subspec_help_with_prefix(in s: Spec, node_idx: usize, prefix: Str) -> 
         } else {
             "      --help"
         }
-        let help_left = String.from_str(help_label)
-        if String.len(help_left) > max_left {
-            max_left = String.len(help_left)
-        }
-        Vec.push(inout left_cols, move help_left)
+        Vec.push(inout left_cols, String.from_str(help_label))
         Vec.push(inout right_cols, String.from_str("Print help information"))
     }
 
@@ -1571,56 +1603,28 @@ fn format_subspec_help_with_prefix(in s: Spec, node_idx: usize, prefix: Str) -> 
             } else {
                 "      --version"
             }
-            let ver_left = String.from_str(ver_label)
-            if String.len(ver_left) > max_left {
-                max_left = String.len(ver_left)
-            }
-            Vec.push(inout left_cols, move ver_left)
+            Vec.push(inout left_cols, String.from_str(ver_label))
             Vec.push(inout right_cols, String.from_str("Print version information"))
         }
     }
 
     String.push_str(inout out, "\nOptions:\n")
-    let row_count = Vec.len(left_cols)
-    let pad_col = max_left + 2usize
-    for i in 0usize..row_count {
-        let lstr = String.as_str(left_cols[i])
-        let rstr = String.as_str(right_cols[i])
-        String.push_str(inout out, lstr)
-        if Slice.len(rstr) > 0usize {
-            push_spaces(inout out, pad_col - Slice.len(lstr))
-            String.push_str(inout out, rstr)
-        }
-        String.push_str(inout out, "\n")
-    }
+    format_two_col_rows(inout out, in left_cols, in right_cols)
 
     if has_visible_child {
-        var max_sub: usize = 0usize
+        var sub_lefts = Vec.[String].new()
+        var sub_rights = Vec.[String].new()
         for i in 0usize..cn {
             let cidx = s.nested_specs[node_idx].child_indices[i]
             if !s.nested_specs[cidx].hidden {
-                let slen = String.len(s.nested_specs[cidx].name) + 2usize
-                if slen > max_sub {
-                    max_sub = slen
-                }
+                var lbl = String.from_str("  ")
+                String.push_str(inout lbl, String.as_str(s.nested_specs[cidx].name))
+                Vec.push(inout sub_lefts, move lbl)
+                Vec.push(inout sub_rights, String.from_str(String.as_str(s.nested_specs[cidx].about)))
             }
         }
-        let sub_pad = max_sub + 2usize
         String.push_str(inout out, "\nCommands:\n")
-        for i in 0usize..cn {
-            let cidx = s.nested_specs[node_idx].child_indices[i]
-            if !s.nested_specs[cidx].hidden {
-                let sname = String.as_str(s.nested_specs[cidx].name)
-                let sabout = String.as_str(s.nested_specs[cidx].about)
-                String.push_str(inout out, "  ")
-                String.push_str(inout out, sname)
-                if Slice.len(sabout) > 0usize {
-                    push_spaces(inout out, sub_pad - (Slice.len(sname) + 2usize))
-                    String.push_str(inout out, sabout)
-                }
-                String.push_str(inout out, "\n")
-            }
-        }
+        format_two_col_rows(inout out, in sub_lefts, in sub_rights)
     }
 
     move out
@@ -2584,7 +2588,6 @@ impl Spec {
 
             var left_cols = Vec.[String].new()
             var right_cols = Vec.[String].new()
-            var max_left: usize = 0usize
             let fi_n = Vec.len(s.subcmds[sc_idx].flag_indices)
             var has_short_h = false
             for j in 0usize..fi_n {
@@ -2596,9 +2599,6 @@ impl Spec {
                     (!flag_spec_is_empty(String.as_str(s.flags[fidx].long_name), s.flags[fidx].short_ch))
                 {
                     let left = format_flag_left(in s.flags[fidx])
-                    if String.len(left) > max_left {
-                        max_left = String.len(left)
-                    }
                     let desc = format_flag_desc(in s.flags[fidx])
                     Vec.push(inout left_cols, move left)
                     Vec.push(inout right_cols, move desc)
@@ -2614,26 +2614,11 @@ impl Spec {
                 } else {
                     "      --help"
                 }
-                let help_left = String.from_str(help_label)
-                if String.len(help_left) > max_left {
-                    max_left = String.len(help_left)
-                }
-                Vec.push(inout left_cols, move help_left)
+                Vec.push(inout left_cols, String.from_str(help_label))
                 Vec.push(inout right_cols, String.from_str("Print help information"))
             }
             String.push_str(inout out, "\nOptions:\n")
-            let row_count = Vec.len(left_cols)
-            let pad_col = max_left + 2usize
-            for r in 0usize..row_count {
-                let lstr = String.as_str(left_cols[r])
-                let rstr = String.as_str(right_cols[r])
-                String.push_str(inout out, lstr)
-                if Slice.len(rstr) > 0usize {
-                    push_spaces(inout out, pad_col - Slice.len(lstr))
-                    String.push_str(inout out, rstr)
-                }
-                String.push_str(inout out, "\n")
-            }
+            format_two_col_rows(inout out, in left_cols, in right_cols)
             return Option.[String].Some(move out)
         }
         var cur_idx = s.subcmds[sc_idx].nested_idx
@@ -2689,11 +2674,10 @@ impl Spec {
 
         format_arguments_section(inout out, in s.positionals)
 
-        // Compute option column labels and maximum width for clean alignment.
+        // Compute option column labels and align through TabWriter.
         let flag_count = Vec.len(s.flags)
         var left_cols = Vec.[String].new()
         var right_cols = Vec.[String].new()
-        var max_left: usize = 0usize
 
         for i in 0usize..flag_count {
             if (!s.flags[i].has_subcmd) and
@@ -2701,10 +2685,6 @@ impl Spec {
                 (!flag_spec_is_empty(String.as_str(s.flags[i].long_name), s.flags[i].short_ch))
             {
                 let left = format_flag_left(in s.flags[i])
-                let llen = String.len(left)
-                if llen > max_left {
-                    max_left = llen
-                }
                 let desc = format_flag_desc(in s.flags[i])
                 Vec.push(inout left_cols, move left)
                 Vec.push(inout right_cols, move desc)
@@ -2721,11 +2701,7 @@ impl Spec {
             } else {
                 "      --help"
             }
-            let help_left = String.from_str(help_label)
-            if String.len(help_left) > max_left {
-                max_left = String.len(help_left)
-            }
-            Vec.push(inout left_cols, move help_left)
+            Vec.push(inout left_cols, String.from_str(help_label))
             Vec.push(inout right_cols, String.from_str("Print help information"))
         }
 
@@ -2740,54 +2716,27 @@ impl Spec {
                 } else {
                     "      --version"
                 }
-                let ver_left = String.from_str(ver_label)
-                if String.len(ver_left) > max_left {
-                    max_left = String.len(ver_left)
-                }
-                Vec.push(inout left_cols, move ver_left)
+                Vec.push(inout left_cols, String.from_str(ver_label))
                 Vec.push(inout right_cols, String.from_str("Print version information"))
             }
         }
 
         String.push_str(inout out, "\nOptions:\n")
-        let row_count = Vec.len(left_cols)
-        let pad_col = max_left + 2usize
-        for i in 0usize..row_count {
-            let lstr = String.as_str(left_cols[i])
-            let rstr = String.as_str(right_cols[i])
-            String.push_str(inout out, lstr)
-            if Slice.len(rstr) > 0usize {
-                push_spaces(inout out, pad_col - Slice.len(lstr))
-                String.push_str(inout out, rstr)
-            }
-            String.push_str(inout out, "\n")
-        }
+        format_two_col_rows(inout out, in left_cols, in right_cols)
 
         if has_visible_subcmd {
-            var max_sub: usize = 0usize
+            var sub_lefts = Vec.[String].new()
+            var sub_rights = Vec.[String].new()
             for i in 0usize..sub_count {
                 if !s.subcmds[i].hidden {
-                    let slen = String.len(s.subcmds[i].name) + 2usize
-                    if slen > max_sub {
-                        max_sub = slen
-                    }
+                    var lbl = String.from_str("  ")
+                    String.push_str(inout lbl, String.as_str(s.subcmds[i].name))
+                    Vec.push(inout sub_lefts, move lbl)
+                    Vec.push(inout sub_rights, String.from_str(String.as_str(s.subcmds[i].about)))
                 }
             }
-            let sub_pad = max_sub + 2usize
             String.push_str(inout out, "\nCommands:\n")
-            for i in 0usize..sub_count {
-                if !s.subcmds[i].hidden {
-                    let sname = String.as_str(s.subcmds[i].name)
-                    let sabout = String.as_str(s.subcmds[i].about)
-                    String.push_str(inout out, "  ")
-                    String.push_str(inout out, sname)
-                    if Slice.len(sabout) > 0usize {
-                        push_spaces(inout out, sub_pad - (Slice.len(sname) + 2usize))
-                        String.push_str(inout out, sabout)
-                    }
-                    String.push_str(inout out, "\n")
-                }
-            }
+            format_two_col_rows(inout out, in sub_lefts, in sub_rights)
         }
 
         move out

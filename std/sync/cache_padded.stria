@@ -1,0 +1,134 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sync/cache_padded
+
+// 128-byte aligned wrapper preventing false sharing across both 64-byte x86-64 and 128-byte AArch64 cache lines.
+
+import std/core as core
+import std/mem as mem
+import std/traits as traits
+
+pub const CACHE_LINE_ALIGN: usize = 128usize
+
+// Pads and aligns a value to a 128-byte cache-line boundary to prevent cross-core false sharing.
+@align(128)
+pub struct CachePadded[T] {
+    value: T,
+}
+
+impl[T] CachePadded[T] {
+    // Wraps val in a 128-byte cache-line-aligned container.
+    pub fn new(move val: T) -> Self {
+        Self.{ value: move val }
+    }
+
+    // Consumes the wrapper and returns the inner value.
+    pub fn into_inner(move cp: Self) -> T {
+        let Self { value } = move cp
+        move value
+    }
+
+    // Borrows the inner value immutably inside f and returns f's result.
+    pub fn get_ref[R](in cp: Self, move f: fn mut(in T) -> R needs ..) -> R needs .. {
+        f(in cp.value)
+    }
+
+    // Borrows the inner value mutably inside f and returns f's result.
+    pub fn get_mut[R](inout cp: Self, move f: fn mut(inout T) -> R needs ..) -> R needs .. {
+        f(inout cp.value)
+    }
+
+    // Replaces the stored value with val and returns the previous value.
+    pub fn replace(inout cp: Self, move val: T) -> T {
+        core.replace(inout cp.value, move val)
+    }
+}
+
+impl[T: Plain] CachePadded[T] {
+    // Copies and returns the Plain inner value.
+    pub fn get(in cp: Self) -> T {
+        cp.value
+    }
+}
+
+impl[T: traits.Eq] traits.Eq for CachePadded[T] {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        T.eq(in a.value, in b.value)
+    }
+}
+
+impl[T: traits.Default] traits.Default for CachePadded[T] {
+    pub fn default() -> Self {
+        Self.new(T.default())
+    }
+}
+
+impl[T: traits.Clone] traits.Clone for CachePadded[T] {
+    pub fn clone(in self: Self) -> Self needs Alloc {
+        Self.new(T.clone(in self.value))
+    }
+}
+
+static_assert(align_of.[CachePadded[u64]]() == 128usize)
+static_assert(size_of.[CachePadded[u64]]() == 128usize)
+static_assert(align_of.[CachePadded[Atomic[usize]]]() == 128usize)
+static_assert(size_of.[CachePadded[Atomic[usize]]]() == 128usize)
+
+struct PaddedPair {
+    a: CachePadded[Atomic[u64]],
+    b: CachePadded[Atomic[u64]],
+}
+
+static_assert(align_of.[PaddedPair]() == 128usize)
+static_assert(offset_of.[PaddedPair, b]() >= 128usize)
+
+fn verify_cache_padded_mut_ops() needs Alloc {
+    var s = CachePadded.[String].new(String.from_str("hello"))
+    let len0 = CachePadded.get_ref.[usize](in s, |in v| String.len(v))
+    assert(len0 == 5usize)
+    CachePadded.get_mut.[()](inout s, |inout v| {
+        String.push_str(inout v, "-padded")
+    })
+    let s2 = CachePadded.[String].new(String.from_str("hello-padded"))
+    assert(CachePadded.eq(in s, in s2))
+    let prev = CachePadded.replace(inout s, String.from_str("next"))
+    assert(String.as_str(prev) == "hello-padded")
+    let cloned = CachePadded.clone(in s)
+    assert(CachePadded.eq(in s, in cloned))
+}
+
+test "cache_padded enforces 128-byte alignment supports plain affine atomic and zero leaks" {
+    var x = CachePadded.[u64].new(42u64)
+    assert(CachePadded.get(in x) == 42u64)
+    let old = CachePadded.replace(inout x, 99u64)
+    assert((old == 42u64) and (CachePadded.get(in x) == 99u64))
+    let y = CachePadded.[u64].new(99u64)
+    assert(CachePadded.eq(in x, in y))
+    let def_z = CachePadded.[u64].default()
+    assert(CachePadded.get(in def_z) == 0u64)
+    assert(CachePadded.into_inner(move x) == 99u64)
+
+    let pair = PaddedPair.{
+        a: CachePadded.[Atomic[u64]].new(Atomic.[u64].new(1u64)),
+        b: CachePadded.[Atomic[u64]].new(Atomic.[u64].new(2u64)),
+    }
+    let _ = Atomic.fetch_add(pair.a.value, 10u64, .acq_rel)
+    let _ = Atomic.fetch_add(pair.b.value, 20u64, .acq_rel)
+    assert(Atomic.load(pair.a.value, .acquire) == 11u64)
+    assert(Atomic.load(pair.b.value, .acquire) == 22u64)
+
+    var ta = mem.TestingAllocator.with_capacity(65536usize, 512usize)
+    with Alloc = ta {
+        verify_cache_padded_mut_ops()
+        let boxed = CachePadded.[String].new(String.from_str("moved-out"))
+        let inner = CachePadded.into_inner(move boxed)
+        assert(String.as_str(inner) == "moved-out")
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}

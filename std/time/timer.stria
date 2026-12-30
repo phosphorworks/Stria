@@ -1,0 +1,386 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/time/timer
+
+// Monotonic one-shot Timer and periodic Ticker with Burst, Delay, and Skip missed-tick policies.
+// Supports both the built-in Clock capability (for real and mocked clocks) and pure timestamp-driven
+// methods (*_at) for deterministic virtual-clock testing across all seven targets.
+
+import std/time/duration as duration
+import std/time/instant as instant
+import std/traits as traits
+
+const U64_MAX: u64 = 18446744073709551615u64
+const MAX_WAIT_CHUNK_NS: u64 = 100000000u64
+
+fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > (U64_MAX - b) {
+        return U64_MAX
+    }
+    a + b
+}
+
+fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if (a == 0u64) or (b == 0u64) {
+        return 0u64
+    }
+    if a > (U64_MAX / b) {
+        return U64_MAX
+    }
+    a * b
+}
+
+fn wait_until_deadline(deadline_ns: u64) needs Clock {
+    loop {
+        let now = Clock.now_ns()
+        if now >= deadline_ns {
+            break
+        }
+        let rem = deadline_ns - now
+        if target.os == .Wasi {
+            // WASI has no blocking OS sleep in this runtime, so return without spinning forever.
+            break
+        }
+        let step = if rem > MAX_WAIT_CHUNK_NS { MAX_WAIT_CHUNK_NS } else { rem }
+        instant.sleep(duration.Duration.from_nanos(step))
+    }
+}
+
+// Monotonic one-shot deadline timer supporting cancellation, reset, and Clock-driven waits.
+@flat
+pub struct Timer {
+    deadline_ns: u64,
+    cancelled: bool,
+}
+
+impl Timer {
+    // Creates a one-shot Timer expiring after dur from the active Clock.
+    pub fn new(dur: duration.Duration) -> Self needs Clock {
+        Self.from_now(Clock.now_ns(), dur)
+    }
+
+    // Creates a one-shot Timer expiring at an explicit monotonic nanosecond timestamp.
+    pub fn at(deadline_ns: u64) -> Self {
+        Self.{
+            deadline_ns: deadline_ns,
+            cancelled: false,
+        }
+    }
+
+    // Creates a one-shot Timer expiring after dur from an explicit nanosecond timestamp now_ns.
+    pub fn from_now(now_ns: u64, dur: duration.Duration) -> Self {
+        Self.{
+            deadline_ns: sat_add_u64(now_ns, duration.Duration.as_nanos(dur)),
+            cancelled: false,
+        }
+    }
+
+    // Returns the configured monotonic deadline in nanoseconds.
+    pub fn deadline_ns(in t: Self) -> u64 {
+        t.deadline_ns
+    }
+
+    // Returns true when the timer has been canceled.
+    pub fn is_cancelled(in t: Self) -> bool {
+        t.cancelled
+    }
+
+    // Returns true when the timer is active and now_ns has reached or passed its deadline.
+    pub fn is_expired_at(in t: Self, now_ns: u64) -> bool {
+        (!t.cancelled) and (now_ns >= t.deadline_ns)
+    }
+
+    // Returns true when the timer is active and the active Clock has reached or passed its deadline.
+    pub fn is_expired(in t: Self) -> bool needs Clock {
+        Self.is_expired_at(in t, Clock.now_ns())
+    }
+
+    // Returns the remaining duration until expiration relative to now_ns, or ZERO if canceled or expired.
+    pub fn remaining_at(in t: Self, now_ns: u64) -> duration.Duration {
+        if t.cancelled or (now_ns >= t.deadline_ns) {
+            return duration.ZERO
+        }
+        duration.Duration.from_nanos(t.deadline_ns - now_ns)
+    }
+
+    // Returns the remaining duration until expiration relative to the active Clock.
+    pub fn remaining(in t: Self) -> duration.Duration needs Clock {
+        Self.remaining_at(in t, Clock.now_ns())
+    }
+
+    // Clears cancellation and sets a new deadline dur after now_ns.
+    pub fn reset_at(inout t: Self, now_ns: u64, dur: duration.Duration) {
+        t.deadline_ns = sat_add_u64(now_ns, duration.Duration.as_nanos(dur))
+        t.cancelled = false
+    }
+
+    // Clears cancellation and sets a new deadline dur after the active Clock.
+    pub fn reset(inout t: Self, dur: duration.Duration) needs Clock {
+        Self.reset_at(inout t, Clock.now_ns(), dur)
+    }
+
+    // Clears cancellation and sets an explicit monotonic deadline in nanoseconds.
+    pub fn reset_deadline(inout t: Self, deadline_ns: u64) {
+        t.deadline_ns = deadline_ns
+        t.cancelled = false
+    }
+
+    // Cancels the timer so expiration queries and wait return false.
+    pub fn cancel(inout t: Self) {
+        t.cancelled = true
+    }
+
+    // Blocks until the timer deadline expires using the active Clock. Returns false if canceled.
+    pub fn wait(in t: Self) -> bool needs Clock {
+        if t.cancelled {
+            return false
+        }
+        wait_until_deadline(t.deadline_ns)
+        true
+    }
+}
+
+impl traits.Eq for Timer {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        (a.deadline_ns == b.deadline_ns) and (a.cancelled == b.cancelled)
+    }
+}
+
+// Policy governing how Ticker schedules subsequent ticks after falling behind real or virtual time.
+@flat
+pub enum MissedTickBehavior {
+    Burst,
+    Delay,
+    Skip,
+}
+
+impl traits.Eq for MissedTickBehavior {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Burst => match b { .Burst => true, _ => false },
+            .Delay => match b { .Delay => true, _ => false },
+            .Skip => match b { .Skip => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for MissedTickBehavior {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Burst => String.push_str(inout out, "Burst"),
+            .Delay => String.push_str(inout out, "Delay"),
+            .Skip => String.push_str(inout out, "Skip"),
+        }
+    }
+}
+
+impl traits.Debug for MissedTickBehavior {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Burst => String.push_str(inout out, "MissedTickBehavior.Burst"),
+            .Delay => String.push_str(inout out, "MissedTickBehavior.Delay"),
+            .Skip => String.push_str(inout out, "MissedTickBehavior.Skip"),
+        }
+    }
+}
+
+// Periodic monotonic ticker supporting Burst, Delay, and Skip missed-tick policies.
+@flat
+pub struct Ticker {
+    period_ns: u64,
+    next_ns: u64,
+    behavior: MissedTickBehavior,
+    stopped: bool,
+    ticks: u64,
+}
+
+impl Ticker {
+    // Creates a periodic Ticker with MissedTickBehavior.Burst whose first tick fires one period from now.
+    pub fn interval(period: duration.Duration) -> Self needs Clock {
+        Self.with_behavior_at(Clock.now_ns(), period, MissedTickBehavior.Burst)
+    }
+
+    // Creates a periodic Ticker anchored at start_ns with MissedTickBehavior.Burst.
+    pub fn interval_at(start_ns: u64, period: duration.Duration) -> Self {
+        Self.with_behavior_at(start_ns, period, MissedTickBehavior.Burst)
+    }
+
+    // Creates a periodic Ticker using the active Clock and an explicit MissedTickBehavior.
+    pub fn with_behavior(period: duration.Duration, behavior: MissedTickBehavior) -> Self needs Clock {
+        Self.with_behavior_at(Clock.now_ns(), period, behavior)
+    }
+
+    // Creates a periodic Ticker anchored at start_ns with an explicit MissedTickBehavior.
+    pub fn with_behavior_at(start_ns: u64, period: duration.Duration, behavior: MissedTickBehavior) -> Self {
+        let pns = duration.Duration.as_nanos(period)
+        assert(pns > 0u64)
+        Self.{
+            period_ns: pns,
+            next_ns: sat_add_u64(start_ns, pns),
+            behavior: behavior,
+            stopped: false,
+            ticks: 0u64,
+        }
+    }
+
+    // Updates the missed-tick scheduling policy of tk.
+    pub fn set_missed_tick_behavior(inout tk: Self, behavior: MissedTickBehavior) {
+        tk.behavior = behavior
+    }
+
+    // Returns the active missed-tick scheduling policy of tk.
+    pub fn missed_tick_behavior(in tk: Self) -> MissedTickBehavior {
+        tk.behavior
+    }
+
+    // Returns the configured tick interval of tk.
+    pub fn period(in tk: Self) -> duration.Duration {
+        duration.Duration.from_nanos(tk.period_ns)
+    }
+
+    // Returns the monotonic nanosecond timestamp scheduled for the next tick.
+    pub fn next_tick_at(in tk: Self) -> u64 {
+        tk.next_ns
+    }
+
+    // Returns true when tk has been stopped.
+    pub fn is_stopped(in tk: Self) -> bool {
+        tk.stopped
+    }
+
+    // Returns the total number of ticks emitted by tk.
+    pub fn tick_count(in tk: Self) -> u64 {
+        tk.ticks
+    }
+
+    // Attempts to fire one tick at timestamp now_ns without sleeping, returning the scheduled tick time if due.
+    pub fn try_tick_at(inout tk: Self, now_ns: u64) -> Option[u64] {
+        if tk.stopped or (now_ns < tk.next_ns) {
+            return Option.[u64].None
+        }
+        let fired = tk.next_ns
+        tk.ticks = tk.ticks +% 1u64
+        match tk.behavior {
+            .Burst => {
+                tk.next_ns = sat_add_u64(tk.next_ns, tk.period_ns)
+            }
+            .Delay => {
+                tk.next_ns = sat_add_u64(now_ns, tk.period_ns)
+            }
+            .Skip => {
+                let late = now_ns - tk.next_ns
+                let steps = sat_add_u64(late / tk.period_ns, 1u64)
+                tk.next_ns = sat_add_u64(tk.next_ns, sat_mul_u64(steps, tk.period_ns))
+            }
+        }
+        Option.[u64].Some(fired)
+    }
+
+    // Attempts to fire one tick against the active Clock without blocking.
+    pub fn try_tick(inout tk: Self) -> Option[u64] needs Clock {
+        Self.try_tick_at(inout tk, Clock.now_ns())
+    }
+
+    // Waits until the next scheduled tick using the active Clock and returns the fired tick timestamp, or None if stopped.
+    pub fn tick(inout tk: Self) -> Option[u64] needs Clock {
+        if tk.stopped {
+            return Option.[u64].None
+        }
+        wait_until_deadline(tk.next_ns)
+        let now = Clock.now_ns()
+        let effective = if now < tk.next_ns { tk.next_ns } else { now }
+        Self.try_tick_at(inout tk, effective)
+    }
+
+    // Resumes tk if stopped and schedules the next tick one period after now_ns.
+    pub fn reset_at(inout tk: Self, now_ns: u64) {
+        tk.stopped = false
+        tk.next_ns = sat_add_u64(now_ns, tk.period_ns)
+    }
+
+    // Resumes tk if stopped and schedules the next tick one period after the active Clock.
+    pub fn reset(inout tk: Self) needs Clock {
+        Self.reset_at(inout tk, Clock.now_ns())
+    }
+
+    // Resumes tk if stopped and schedules the next tick immediately at now_ns.
+    pub fn reset_immediately_at(inout tk: Self, now_ns: u64) {
+        tk.stopped = false
+        tk.next_ns = now_ns
+    }
+
+    // Resumes tk if stopped and schedules the next tick immediately at the active Clock.
+    pub fn reset_immediately(inout tk: Self) needs Clock {
+        Self.reset_immediately_at(inout tk, Clock.now_ns())
+    }
+
+    // Stops the ticker so further try_tick and tick calls return None.
+    pub fn stop(inout tk: Self) {
+        tk.stopped = true
+    }
+}
+
+test "timer and ticker deterministic behavior with burst delay skip and real wait" {
+    // 1. Deterministic Timer via explicit timestamps and mocked Clock capability.
+    var vnow: u64 = 1000u64
+    var t = Timer.from_now(vnow, duration.Duration.from_nanos(500u64))
+    assert(Timer.deadline_ns(in t) == 1500u64)
+    assert(!Timer.is_expired_at(in t, 1499u64))
+    assert(duration.Duration.as_nanos(Timer.remaining_at(in t, 1200u64)) == 300u64)
+    assert(Timer.is_expired_at(in t, 1500u64))
+    assert(duration.Duration.is_zero(Timer.remaining_at(in t, 1600u64)))
+
+    Timer.cancel(inout t)
+    assert(Timer.is_cancelled(in t))
+    assert(!Timer.is_expired_at(in t, 9999u64))
+    assert(duration.Duration.is_zero(Timer.remaining_at(in t, 1000u64)))
+
+    Timer.reset_at(inout t, 2000u64, duration.Duration.from_nanos(250u64))
+    assert((!Timer.is_cancelled(in t)) and (Timer.deadline_ns(in t) == 2250u64))
+
+    // Mocked Clock capability check.
+    with Clock = Clock.{ now_ns: par || 5000u64 } {
+        let ct = Timer.new(duration.Duration.from_nanos(100u64))
+        assert(Timer.deadline_ns(in ct) == 5100u64)
+        assert(!Timer.is_expired(in ct))
+        assert(duration.Duration.as_nanos(Timer.remaining(in ct)) == 100u64)
+    }
+
+    // 2. MissedTickBehavior.Burst catches up missed ticks one interval at a time.
+    var tb = Ticker.with_behavior_at(1000u64, duration.Duration.from_nanos(100u64), MissedTickBehavior.Burst)
+    assert(Ticker.next_tick_at(in tb) == 1100u64)
+    match Ticker.try_tick_at(inout tb, 1099u64) {
+        .None => {},
+        .Some(_) => assert(false),
+    }
+    // Jump ahead to 1350: ticks at 1100, 1200, 1300 all burst immediately, next becomes 1400.
+    match Ticker.try_tick_at(inout tb, 1350u64) { .Some(ts) => assert(ts == 1100u64), .None => assert(false) }
+    match Ticker.try_tick_at(inout tb, 1350u64) { .Some(ts) => assert(ts == 1200u64), .None => assert(false) }
+    match Ticker.try_tick_at(inout tb, 1350u64) { .Some(ts) => assert(ts == 1300u64), .None => assert(false) }
+    match Ticker.try_tick_at(inout tb, 1350u64) { .None => {}, .Some(_) => assert(false) }
+    assert((Ticker.next_tick_at(in tb) == 1400u64) and (Ticker.tick_count(in tb) == 3u64))
+
+    // 3. MissedTickBehavior.Delay reschedules to now + period.
+    var td = Ticker.with_behavior_at(1000u64, duration.Duration.from_nanos(100u64), MissedTickBehavior.Delay)
+    match Ticker.try_tick_at(inout td, 1350u64) { .Some(ts) => assert(ts == 1100u64), .None => assert(false) }
+    assert(Ticker.next_tick_at(in td) == 1450u64)
+
+    // 4. MissedTickBehavior.Skip jumps directly to the next grid-aligned tick strictly after now.
+    var ts_k = Ticker.with_behavior_at(1000u64, duration.Duration.from_nanos(100u64), MissedTickBehavior.Skip)
+    match Ticker.try_tick_at(inout ts_k, 1350u64) { .Some(ts) => assert(ts == 1100u64), .None => assert(false) }
+    assert(Ticker.next_tick_at(in ts_k) == 1400u64)
+    match Ticker.try_tick_at(inout ts_k, 1400u64) { .Some(ts) => assert(ts == 1400u64), .None => assert(false) }
+    assert(Ticker.next_tick_at(in ts_k) == 1500u64)
+
+    Ticker.stop(inout ts_k)
+    assert(Ticker.is_stopped(in ts_k))
+    match Ticker.try_tick_at(inout ts_k, 9999u64) { .None => {}, .Some(_) => assert(false) }
+    Ticker.reset_immediately_at(inout ts_k, 5000u64)
+    assert((!Ticker.is_stopped(in ts_k)) and (Ticker.next_tick_at(in ts_k) == 5000u64))
+
+    // 5. Short real-clock wait (1 ms) verifies Clock + instant.sleep integration.
+    let real_t = Timer.new(duration.Duration.from_millis(1u64))
+    assert(Timer.wait(in real_t))
+    assert(Timer.is_expired(in real_t))
+}

@@ -1,0 +1,626 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/text/tabwriter
+
+// Elastic tab-stop column aligner following Go's text/tabwriter specification.
+// Supports Unicode display widths via std/unicode/width, 0xFF escape spans,
+// HTML tag/entity filtering, right alignment, empty-column discarding, tab
+// indentation, debug column dividers, and streaming Write/flush_to_writer.
+
+import std/io/stream as stream
+import std/mem as mem
+import std/text/utf8 as utf8
+import std/unicode/width as uwidth
+
+// Ignore HTML tags (<...>) and treat HTML entities (&...;) as single-width characters.
+pub const FILTER_HTML: u32 = 1u32
+
+// Strip 0xFF escape bracket bytes from formatted output instead of preserving them.
+pub const STRIP_ESCAPE: u32 = 2u32
+
+// Right-align cell contents instead of left-aligning them.
+pub const ALIGN_RIGHT: u32 = 4u32
+
+// Discard zero-byte empty tab-terminated cells as if consecutive tabs were one.
+pub const DISCARD_EMPTY_COLUMNS: u32 = 8u32
+
+// Always use literal tab characters for leading empty indentation columns.
+pub const TAB_INDENT: u32 = 16u32
+
+// Emit vertical bar ('|') column separators between formatted cells.
+pub const DEBUG: u32 = 32u32
+
+// Escape bracket byte (0xFF) protecting enclosed bytes from tab/newline/HTML parsing.
+pub const ESCAPE: u8 = 0xFFu8
+
+const VTAB: u8 = 0x0Bu8
+const FORM_FEED: u8 = 0x0Cu8
+
+@flat
+struct Cell {
+    start: usize,
+    size: usize,
+    width: usize,
+    htab: bool,
+}
+
+@flat
+struct LineRange {
+    cell_start: usize,
+    cell_count: usize,
+    tail_start: usize,
+    tail_len: usize,
+    term: u8,
+}
+
+// Streaming elastic tab-stop formatter supporting Unicode widths and full tabwriter flags.
+pub struct TabWriter {
+    minwidth: usize,
+    tabwidth: usize,
+    padding: usize,
+    padchar: u8,
+    flags: u32,
+    buf: Vec[u8],
+    cells: Vec[Cell],
+    lines: Vec[LineRange],
+    flushed: Vec[u8],
+    flushed_pos: usize,
+    cur_start: usize,
+    cur_width: usize,
+    line_cell_start: usize,
+    in_escape: bool,
+    in_html_tag: bool,
+    in_html_entity: bool,
+    utf8_buf: [u8; 4],
+    utf8_len: u8,
+    utf8_expected: u8,
+}
+
+fn utf8_lead_len(b: u8) -> u8 {
+    if b < 0x80u8 {
+        return 1u8
+    }
+    if (b >= 0xC2u8) and (b <= 0xDFu8) {
+        return 2u8
+    }
+    if (b >= 0xE0u8) and (b <= 0xEFu8) {
+        return 3u8
+    }
+    if (b >= 0xF0u8) and (b <= 0xF4u8) {
+        return 4u8
+    }
+    1u8
+}
+
+fn flush_utf8_pending(inout tw: TabWriter) {
+    if tw.utf8_len == 0u8 {
+        return
+    }
+    let n = usize.from(tw.utf8_len)
+    let dec = utf8.decode_next(Slice.sub(Slice.as_view(tw.utf8_buf), 0usize, n), 0usize)
+    if dec.ok and (dec.len == n) {
+        let w = uwidth.char_width(dec.codepoint)
+        if w > 0 {
+            tw.cur_width = tw.cur_width + usize.from(w)
+        }
+    } else {
+        tw.cur_width = tw.cur_width + n
+    }
+    tw.utf8_len = 0u8
+    tw.utf8_expected = 0u8
+}
+
+fn feed_width_byte(inout tw: TabWriter, b: u8) {
+    if tw.utf8_len > 0u8 {
+        if (b & 0xC0u8) == 0x80u8 {
+            tw.utf8_buf[usize.from(tw.utf8_len)] = b
+            tw.utf8_len = tw.utf8_len + 1u8
+            if tw.utf8_len >= tw.utf8_expected {
+                flush_utf8_pending(inout tw)
+            }
+            return
+        }
+        flush_utf8_pending(inout tw)
+    }
+    if b < 0x80u8 {
+        let w = uwidth.char_width(u32.from(b))
+        if w > 0 {
+            tw.cur_width = tw.cur_width + usize.from(w)
+        } else if tw.in_escape and ((b == '\t') or (b == VTAB) or (b == '\n') or (b == FORM_FEED)) {
+            tw.cur_width = tw.cur_width + 1usize
+        }
+        return
+    }
+    let exp = utf8_lead_len(b)
+    if exp <= 1u8 {
+        tw.cur_width = tw.cur_width + 1usize
+        return
+    }
+    tw.utf8_buf[0usize] = b
+    tw.utf8_len = 1u8
+    tw.utf8_expected = exp
+}
+
+fn terminate_cell(inout tw: TabWriter, htab: bool) needs Alloc {
+    flush_utf8_pending(inout tw)
+    if tw.in_html_entity {
+        tw.cur_width = tw.cur_width + 1usize
+        tw.in_html_entity = false
+    }
+    tw.in_html_tag = false
+    let size = Vec.len(tw.buf) - tw.cur_start
+    let discard = ((tw.flags & DISCARD_EMPTY_COLUMNS) != 0u32) and (size == 0usize) and htab
+    if !discard {
+        let cell = Cell.{
+            start: tw.cur_start,
+            size: size,
+            width: tw.cur_width,
+            htab: htab,
+        }
+        Vec.push(inout tw.cells, cell)
+    }
+    tw.cur_start = Vec.len(tw.buf)
+    tw.cur_width = 0usize
+}
+
+fn terminate_line(inout tw: TabWriter, term: u8) needs Alloc {
+    flush_utf8_pending(inout tw)
+    if tw.in_html_entity {
+        tw.cur_width = tw.cur_width + 1usize
+        tw.in_html_entity = false
+    }
+    tw.in_html_tag = false
+    let tail_len = Vec.len(tw.buf) - tw.cur_start
+    let cell_count = Vec.len(tw.cells) - tw.line_cell_start
+    let lr = LineRange.{
+        cell_start: tw.line_cell_start,
+        cell_count: cell_count,
+        tail_start: tw.cur_start,
+        tail_len: tail_len,
+        term: term,
+    }
+    Vec.push(inout tw.lines, lr)
+    tw.line_cell_start = Vec.len(tw.cells)
+    tw.cur_start = Vec.len(tw.buf)
+    tw.cur_width = 0usize
+}
+
+fn round_up_multiple(val: usize, unit: usize) -> usize {
+    if unit <= 1usize {
+        return val
+    }
+    let rem = val % unit
+    if rem == 0usize {
+        return val
+    }
+    val + (unit - rem)
+}
+
+fn emit_repeat(inout out: Vec[u8], ch: u8, count: usize) needs Alloc {
+    for _ in 0usize..count {
+        Vec.push(inout out, ch)
+    }
+}
+
+fn emit_block(inout tw: TabWriter, b0: usize, b1: usize) needs Alloc {
+    if b0 >= b1 {
+        return
+    }
+    var max_cols: usize = 0usize
+    for ln in b0..b1 {
+        let cc = tw.lines[ln].cell_count
+        if cc > max_cols {
+            max_cols = cc
+        }
+    }
+
+    // Compute per-cell aligned column widths across contiguous elastic runs.
+    let first_cell = tw.lines[b0].cell_start
+    let last_line = tw.lines[b1 - 1usize]
+    let total_cells = (last_line.cell_start + last_line.cell_count) - first_cell
+    var col_widths = Vec.[usize].with_capacity(total_cells)
+    Vec.resize(inout col_widths, total_cells, tw.minwidth)
+
+    var col: usize = 0usize
+    loop {
+        if col >= max_cols {
+            break
+        }
+        var ln = b0
+        loop {
+            if ln >= b1 {
+                break
+            }
+            if tw.lines[ln].cell_count <= col {
+                ln = ln + 1usize
+                continue
+            }
+            let run_start = ln
+            var block_w = tw.minwidth
+            loop {
+                if (ln >= b1) or (tw.lines[ln].cell_count <= col) {
+                    break
+                }
+                let ci = tw.lines[ln].cell_start + col
+                let need = tw.cells[ci].width + tw.padding
+                if need > block_w {
+                    block_w = need
+                }
+                ln = ln + 1usize
+            }
+            for r in run_start..ln {
+                let ci = tw.lines[r].cell_start + col
+                col_widths[ci - first_cell] = block_w
+            }
+        }
+        col = col + 1usize
+    }
+
+    let align_right = (tw.flags & ALIGN_RIGHT) != 0u32
+    let tab_indent = (tw.flags & TAB_INDENT) != 0u32
+    let debug_bars = (tw.flags & DEBUG) != 0u32
+    let buf_view = Vec.as_slice(tw.buf)
+    var out = Vec.[u8].with_capacity(Vec.len(tw.buf) + (total_cells * (tw.padding + 4usize)))
+
+    for ln in b0..b1 {
+        let lr = tw.lines[ln]
+        var leading_empty = true
+        for cidx in 0usize..lr.cell_count {
+            let ci = lr.cell_start + cidx
+            let cell = tw.cells[ci]
+            let target_w = col_widths[ci - first_cell]
+            let use_tab_pad = (tw.padchar == '\t') or (tab_indent and leading_empty and (cell.size == 0usize) and cell.htab)
+            if (cell.size > 0usize) or (!cell.htab) {
+                leading_empty = false
+            }
+            let cell_slice = Slice.sub(buf_view, cell.start, cell.start + cell.size)
+            if use_tab_pad {
+                Vec.extend_from_slice(inout out, cell_slice)
+                let tw_step = if tw.tabwidth > 0usize { tw.tabwidth } else { 1usize }
+                let aligned = round_up_multiple(target_w, tw_step)
+                let pad_cols = if aligned > cell.width { aligned - cell.width } else { 0usize }
+                let ntabs = (pad_cols + tw_step - 1usize) / tw_step
+                emit_repeat(inout out, '\t', ntabs)
+            } else {
+                let pad_n = if target_w > cell.width { target_w - cell.width } else { 0usize }
+                if align_right {
+                    emit_repeat(inout out, tw.padchar, pad_n)
+                    Vec.extend_from_slice(inout out, cell_slice)
+                } else {
+                    Vec.extend_from_slice(inout out, cell_slice)
+                    emit_repeat(inout out, tw.padchar, pad_n)
+                }
+            }
+            if debug_bars {
+                Vec.push(inout out, '|')
+            }
+        }
+        if lr.tail_len > 0usize {
+            let tail_slice = Slice.sub(buf_view, lr.tail_start, lr.tail_start + lr.tail_len)
+            Vec.extend_from_slice(inout out, tail_slice)
+        }
+        if lr.term != 0u8 {
+            // Both '\n' and form-feed (0x0C) emit a newline terminator in formatted output.
+            Vec.push(inout out, '\n')
+        }
+    }
+    Vec.extend_from_slice(inout tw.flushed, Vec.as_slice(out))
+}
+
+fn flush_pending_into(inout tw: TabWriter) needs Alloc {
+    let has_tail = (Vec.len(tw.buf) > tw.cur_start) or (Vec.len(tw.cells) > tw.line_cell_start) or (tw.utf8_len > 0u8)
+    if has_tail {
+        terminate_line(inout tw, 0u8)
+    }
+    let nlines = Vec.len(tw.lines)
+    var b0: usize = 0usize
+    for i in 0usize..nlines {
+        if tw.lines[i].term == FORM_FEED {
+            emit_block(inout tw, b0, i + 1usize)
+            b0 = i + 1usize
+        }
+    }
+    if b0 < nlines {
+        emit_block(inout tw, b0, nlines)
+    }
+    Vec.clear(inout tw.buf)
+    Vec.clear(inout tw.cells)
+    Vec.clear(inout tw.lines)
+    tw.cur_start = 0usize
+    tw.cur_width = 0usize
+    tw.line_cell_start = 0usize
+    tw.in_escape = false
+    tw.in_html_tag = false
+    tw.in_html_entity = false
+    tw.utf8_len = 0u8
+    tw.utf8_expected = 0u8
+}
+
+impl TabWriter {
+    // Creates a TabWriter configured with minwidth, tabwidth, padding, padchar, and option flags.
+    pub fn new(minwidth: usize, tabwidth: usize, padding: usize, padchar: u8, flags: u32) -> Self {
+        Self.{
+            minwidth: minwidth,
+            tabwidth: tabwidth,
+            padding: padding,
+            padchar: padchar,
+            flags: flags,
+            buf: Vec.[u8].new(),
+            cells: Vec.[Cell].new(),
+            lines: Vec.[LineRange].new(),
+            flushed: Vec.[u8].new(),
+            flushed_pos: 0usize,
+            cur_start: 0usize,
+            cur_width: 0usize,
+            line_cell_start: 0usize,
+            in_escape: false,
+            in_html_tag: false,
+            in_html_entity: false,
+            utf8_buf: [0u8, 0u8, 0u8, 0u8],
+            utf8_len: 0u8,
+            utf8_expected: 0u8,
+        }
+    }
+
+    // Clears all buffered and flushed content while keeping configuration parameters.
+    pub fn reset(inout tw: Self) {
+        Vec.clear(inout tw.buf)
+        Vec.clear(inout tw.cells)
+        Vec.clear(inout tw.lines)
+        Vec.clear(inout tw.flushed)
+        tw.flushed_pos = 0usize
+        tw.cur_start = 0usize
+        tw.cur_width = 0usize
+        tw.line_cell_start = 0usize
+        tw.in_escape = false
+        tw.in_html_tag = false
+        tw.in_html_entity = false
+        tw.utf8_len = 0u8
+        tw.utf8_expected = 0u8
+    }
+
+    // Feeds raw bytes into the TabWriter and returns the number of bytes accepted.
+    pub fn write(inout tw: Self, data: view [u8]) -> usize needs Alloc {
+        let n = Slice.len(data)
+        let filter_html = (tw.flags & FILTER_HTML) != 0u32
+        let strip_escape = (tw.flags & STRIP_ESCAPE) != 0u32
+        for i in 0usize..n {
+            let b = data[i]
+            if tw.in_escape {
+                if b == ESCAPE {
+                    flush_utf8_pending(inout tw)
+                    if !strip_escape {
+                        Vec.push(inout tw.buf, b)
+                    }
+                    tw.in_escape = false
+                } else {
+                    Vec.push(inout tw.buf, b)
+                    feed_width_byte(inout tw, b)
+                }
+                continue
+            }
+            if b == ESCAPE {
+                flush_utf8_pending(inout tw)
+                if !strip_escape {
+                    Vec.push(inout tw.buf, b)
+                }
+                tw.in_escape = true
+                continue
+            }
+            if (b == '\t') or (b == VTAB) {
+                terminate_cell(inout tw, b == '\t')
+                continue
+            }
+            if (b == '\n') or (b == FORM_FEED) {
+                terminate_line(inout tw, b)
+                continue
+            }
+            Vec.push(inout tw.buf, b)
+            if filter_html {
+                if tw.in_html_tag {
+                    if b == '>' {
+                        tw.in_html_tag = false
+                    }
+                    continue
+                }
+                if tw.in_html_entity {
+                    if b == ';' {
+                        tw.in_html_entity = false
+                        tw.cur_width = tw.cur_width + 1usize
+                    } else if b == '<' {
+                        tw.in_html_entity = false
+                        tw.cur_width = tw.cur_width + 1usize
+                        tw.in_html_tag = true
+                    }
+                    continue
+                }
+                if b == '<' {
+                    flush_utf8_pending(inout tw)
+                    tw.in_html_tag = true
+                    continue
+                }
+                if b == '&' {
+                    flush_utf8_pending(inout tw)
+                    tw.in_html_entity = true
+                    continue
+                }
+            }
+            feed_width_byte(inout tw, b)
+        }
+        n
+    }
+
+    // Feeds a UTF-8 string slice into the TabWriter.
+    pub fn write_str(inout tw: Self, s: Str) needs Alloc {
+        let _ = Self.write(inout tw, s)
+    }
+
+    // Flushes all buffered blocks and returns the formatted result as an owned String.
+    pub fn flush_to_string(inout tw: Self) -> String needs Alloc {
+        flush_pending_into(inout tw)
+        let rem = Slice.sub(Vec.as_slice(tw.flushed), tw.flushed_pos, Vec.len(tw.flushed))
+        var out = String.with_capacity(Slice.len(rem))
+        String.push_str(inout out, rem)
+        Vec.clear(inout tw.flushed)
+        tw.flushed_pos = 0usize
+        move out
+    }
+
+    // Flushes all buffered blocks and writes the formatted bytes into writer w.
+    pub fn flush_to_writer[W: stream.Write](inout tw: Self, inout w: W) needs Alloc fails stream.IoError {
+        flush_pending_into(inout tw)
+        let total = Vec.len(tw.flushed)
+        loop {
+            if tw.flushed_pos >= total {
+                break
+            }
+            let nw = W.write(inout w, Slice.sub(Vec.as_slice(tw.flushed), tw.flushed_pos, total))?
+            if nw == 0usize {
+                fail stream.IoError.WriteZero
+            }
+            tw.flushed_pos = tw.flushed_pos + nw
+        }
+        Vec.clear(inout tw.flushed)
+        tw.flushed_pos = 0usize
+        W.flush(inout w)?
+    }
+}
+
+impl stream.Write for TabWriter {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        TabWriter.write(inout self, src)
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {
+        flush_pending_into(inout self)
+    }
+}
+
+fn verify_tabwriter_all() needs Alloc {
+    // 1. Basic multi-line elastic block alignment + block break on untabbed line.
+    var tw = TabWriter.new(0usize, 0usize, 2usize, ' ', 0u32)
+    TabWriter.write_str(inout tw, "a\tb\tc\n")
+    TabWriter.write_str(inout tw, "alpha\tbeta\tgamma\n")
+    TabWriter.write_str(inout tw, "---\n")
+    TabWriter.write_str(inout tw, "x\ty\n")
+    TabWriter.write_str(inout tw, "xy\tz\n")
+    let s1 = TabWriter.flush_to_string(inout tw)
+    let exp1: Str = "a      b     c\nalpha  beta  gamma\n---\nx   y\nxy  z\n"
+    assert(String.as_str(s1) == exp1)
+
+    // 2. ALIGN_RIGHT + DEBUG + minwidth.
+    var tw_r = TabWriter.new(4usize, 0usize, 1usize, '.', ALIGN_RIGHT | DEBUG)
+    TabWriter.write_str(inout tw_r, "1\t20\n100\t3\n")
+    let s_r = TabWriter.flush_to_string(inout tw_r)
+    assert(String.as_str(s_r) == "...1|20\n.100|3\n")
+
+    // 3. FILTER_HTML ignores <tags> and counts &entities; as width 1.
+    var tw_h = TabWriter.new(0usize, 0usize, 1usize, ' ', FILTER_HTML)
+    TabWriter.write_str(inout tw_h, "<b>a&amp;b</b>\tx\n1234\ty\n")
+    let s_h = TabWriter.flush_to_string(inout tw_h)
+    assert(String.as_str(s_h) == "<b>a&amp;b</b>  x\n1234 y\n")
+
+    // 4. 0xFF escape spans protect tabs and STRIP_ESCAPE removes 0xFF markers.
+    var esc_in = Vec.[u8].new()
+    Vec.extend_from_slice(inout esc_in, "a")
+    Vec.push(inout esc_in, ESCAPE)
+    Vec.extend_from_slice(inout esc_in, "\t")
+    Vec.push(inout esc_in, ESCAPE)
+    Vec.extend_from_slice(inout esc_in, "\tb\nxxxx\ty\n")
+    var tw_e = TabWriter.new(0usize, 0usize, 1usize, ' ', STRIP_ESCAPE)
+    let _ = TabWriter.write(inout tw_e, Vec.as_slice(esc_in))
+    let s_e = TabWriter.flush_to_string(inout tw_e)
+    // "a\t" has width 2, "xxxx" has width 4 -> col width 5 -> "a\t" gets 3 spaces, "xxxx" gets 1 space.
+    assert(String.as_str(s_e) == "a\t   b\nxxxx y\n")
+
+    // 5. DISCARD_EMPTY_COLUMNS collapses consecutive tabs.
+    var tw_d = TabWriter.new(0usize, 0usize, 1usize, ' ', DISCARD_EMPTY_COLUMNS)
+    TabWriter.write_str(inout tw_d, "a\t\tb\nccc\td\n")
+    let s_d = TabWriter.flush_to_string(inout tw_d)
+    assert(String.as_str(s_d) == "a   b\nccc d\n")
+
+    // 6. TAB_INDENT uses literal tabs for leading empty indentation columns.
+    var tw_t = TabWriter.new(4usize, 4usize, 1usize, ' ', TAB_INDENT)
+    TabWriter.write_str(inout tw_t, "\talpha\t1\n\tb\t2\n")
+    let s_t = TabWriter.flush_to_string(inout tw_t)
+    assert(String.as_str(s_t) == "\talpha 1\n\tb     2\n")
+
+    // 7. Unicode CJK wide character width via std/unicode/width (U+4E2D = 2 columns).
+    let cjk_line1: [u8; 6] = [0xE4u8, 0xB8u8, 0xADu8, '\t', 'x', '\n']
+    let cjk_line2: [u8; 6] = ['a', 'b', 'c', '\t', 'y', '\n']
+    var tw_u = TabWriter.new(0usize, 0usize, 2usize, ' ', 0u32)
+    let _ = TabWriter.write(inout tw_u, Slice.as_view(cjk_line1))
+    let _ = TabWriter.write(inout tw_u, Slice.as_view(cjk_line2))
+    let s_u = TabWriter.flush_to_string(inout tw_u)
+    // U+4E2D width=2, "abc" width=3 -> col width 5 -> CJK gets 3 spaces, "abc" gets 2 spaces.
+    let exp_u: [u8; 16] = [0xE4u8, 0xB8u8, 0xADu8, ' ', ' ', ' ', 'x', '\n', 'a', 'b', 'c', ' ', ' ', 'y', '\n', 0u8]
+    assert(String.as_str(s_u) == Slice.sub(Slice.as_view(exp_u), 0usize, 15usize))
+
+    // 8. Form-feed (0x0C) splits elastic blocks, 'v'/'f' stay ordinary text, and flush_to_writer writes into stream.Cursor.
+    var tw_f = TabWriter.new(0usize, 0usize, 1usize, ' ', 0u32)
+    let ff_buf: [u8; 18] = [
+        'v', 'e', 'r', 'b', 'o', 's', 'e', '\t', '1', FORM_FEED, 'f', 'o', 'o', '\t', '2', '\n', 0u8, 0u8,
+    ]
+    let _ = TabWriter.write(inout tw_f, Slice.sub(Slice.as_view(ff_buf), 0usize, 16usize))
+    var cur = stream.Cursor.new()
+    let _ = (TabWriter.flush_to_writer.[stream.Cursor](inout tw_f, inout cur) catch |_| {
+        assert(false)
+    })
+    assert(stream.Cursor.as_str(in cur) == "verbose 1\nfoo 2\n")
+
+    // 9. Partial write followed by Interrupted error preserves progress on retry without duplicating bytes.
+    var tw_p = TabWriter.new(0usize, 0usize, 1usize, ' ', 0u32)
+    TabWriter.write_str(inout tw_p, "a\t1\nbb\t2\n")
+    var pfw = PartialFailWriter.{ out: Vec.[u8].new(), fail_on_call: 2u32, calls: 0u32 }
+    var saw_intr = false
+    let _ = (TabWriter.flush_to_writer.[PartialFailWriter](inout tw_p, inout pfw) catch |e| {
+        saw_intr = match e {
+            .Interrupted => true,
+            _ => false,
+        }
+    })
+    assert(saw_intr)
+    let _ = (TabWriter.flush_to_writer.[PartialFailWriter](inout tw_p, inout pfw) catch |_| {
+        assert(false)
+    })
+    assert(mem.eq_bytes(Vec.as_slice(pfw.out), "a  1\nbb 2\n"))
+}
+
+struct PartialFailWriter {
+    out: Vec[u8],
+    fail_on_call: u32,
+    calls: u32,
+}
+
+impl stream.Write for PartialFailWriter {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        self.calls = self.calls + 1u32
+        if self.calls == self.fail_on_call {
+            fail stream.IoError.Interrupted
+        }
+        let n = Slice.len(src)
+        let take = if n > 3usize { 3usize } else { n }
+        Vec.extend_from_slice(inout self.out, Slice.sub(src, 0usize, take))
+        take
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {
+        let _ = self.calls
+    }
+}
+
+test "tabwriter elastic alignment flags unicode escapes and writer flush" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        verify_tabwriter_all()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}

@@ -6652,12 +6652,12 @@ private:
             const TypeId inner = m_sema.types.arcBoxInfo(aid).inner;
             const std::string act = cType(aid);
             const std::string ict = cType(inner);
-            m_out << "STRIA_MAYBE_UNUSED static inline " << act << " " << act << "_new(" << ict << " val) {\n"
+            m_out << "STRIA_MAYBE_UNUSED static inline " << act << " " << act << "_new(const " << ict << "* val) {\n"
                   << "    stria_arc_cb_" << inner << "* cb = (stria_arc_cb_" << inner
                   << "*)stria_alloc(sizeof(stria_arc_cb_" << inner << "), _Alignof(stria_arc_cb_" << inner << "));\n"
                   << "    atomic_init(&cb->strong, (size_t)1u);\n"
                   << "    atomic_init(&cb->weak, (size_t)1u);\n"
-                  << "    cb->val = val;\n"
+                  << "    cb->val = *val;\n"
                   << "    return (" << act << "){ cb };\n"
                   << "}\n"
                   << "STRIA_MAYBE_UNUSED static inline " << act << " " << act << "_clone(const " << act << "* a) {\n"
@@ -17448,12 +17448,16 @@ private:
         }
         if (tk == TargetKind::ArcBoxNew) {
             const TypeId arcTy = static_cast<TypeId>(target);
+            const TypeId inner = m_sema.types.arcBoxInfo(arcTy).inner;
             const NodeId valExpr = m_ast.a[listItem(s, 0)];
             const std::string vv = emitMoveOrExpr(valExpr, out, ind);
             if (m_sema.nodeTypes[valExpr] == kNeverType || vv.empty()) {
                 return {};
             }
-            return cType(arcTy) + "_new(" + vv + ")";
+            const std::string hold = freshTmp();
+            indent(out, ind);
+            out << cType(inner) << " " << hold << " = " << vv << ";\n";
+            return cType(arcTy) + "_new(&" + hold + ")";
         }
         if (tk == TargetKind::WeakBoxNew) {
             const TypeId weakTy = static_cast<TypeId>(target);

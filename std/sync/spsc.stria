@@ -6,11 +6,7 @@ module std/sync/spsc
 // Wait-free, lock-free single-producer single-consumer ring buffer for real-time messaging.
 
 import std/mem as mem
-
-@flat
-struct CachePad {
-    bytes: [u8; 64],
-}
+import std/sync/cache_padded as cache_padded
 
 // Rounds min_capacity up to a power of two of at least 1.
 fn next_pow2_cap(min_capacity: usize) -> usize {
@@ -498,15 +494,11 @@ impl SpscElem for i16x8 {
     }
 }
 
-// Shared ring state with 64-byte padding separating producer, consumer, and close atomics.
+// Shared ring state separating producer, consumer, and close atomics onto distinct 128-byte cache lines.
 struct SpscInner {
-    _pad0: CachePad,
-    tail: Atomic[usize],
-    _pad1: CachePad,
-    head: Atomic[usize],
-    _pad2: CachePad,
-    closed: Atomic[bool],
-    _pad3: CachePad,
+    tail: cache_padded.CachePadded[Atomic[usize]],
+    head: cache_padded.CachePadded[Atomic[usize]],
+    closed: cache_padded.CachePadded[Atomic[bool]],
     slots: Vec[Atomic[u64]],
 }
 
@@ -520,13 +512,9 @@ fn alloc_inner(ring_cap: usize, stride: usize, initial_cursor: usize) -> ArcBox[
         Vec.push(inout slots, Atomic.[u64].new(0u64))
     }
     ArcBox.[SpscInner].new(SpscInner.{
-        _pad0: CachePad.{ ..zeroed },
-        tail: Atomic.[usize].new(initial_cursor),
-        _pad1: CachePad.{ ..zeroed },
-        head: Atomic.[usize].new(initial_cursor),
-        _pad2: CachePad.{ ..zeroed },
-        closed: Atomic.[bool].new(false),
-        _pad3: CachePad.{ ..zeroed },
+        tail: cache_padded.CachePadded.[Atomic[usize]].new(Atomic.[usize].new(initial_cursor)),
+        head: cache_padded.CachePadded.[Atomic[usize]].new(Atomic.[usize].new(initial_cursor)),
+        closed: cache_padded.CachePadded.[Atomic[bool]].new(Atomic.[bool].new(false)),
         slots: move slots,
     })
 }
@@ -600,10 +588,10 @@ impl[T: Send + Plain + SpscElem] SpscProducer[T] {
         let mask = p.mask
         let stride = p.words_per_slot
         let pushed = ArcBox.with_ref(in p.inner, |in st| -> bool {
-            let tail = Atomic.load(st.tail, .relaxed)
+            let tail = Atomic.load(st.tail.value, .relaxed)
             var avail = ring_cap - (tail -% nh)
             if avail == 0usize {
-                nh = Atomic.load(st.head, .acquire)
+                nh = Atomic.load(st.head.value, .acquire)
                 avail = ring_cap - (tail -% nh)
                 if avail == 0usize {
                     return false
@@ -611,7 +599,7 @@ impl[T: Send + Plain + SpscElem] SpscProducer[T] {
             }
             let base = (tail & mask) * stride
             T.write_slot(val, in st.slots, base)
-            Atomic.store(st.tail, tail +% 1usize, .release)
+            Atomic.store(st.tail.value, tail +% 1usize, .release)
             true
         })
         p.cached_head = nh
@@ -630,10 +618,10 @@ impl[T: Send + Plain + SpscElem] SpscProducer[T] {
         let mask = p.mask
         let stride = p.words_per_slot
         let pushed = ArcBox.with_ref(in p.inner, |in st| -> usize {
-            let tail = Atomic.load(st.tail, .relaxed)
+            let tail = Atomic.load(st.tail.value, .relaxed)
             var avail = ring_cap - (tail -% nh)
             if avail < want {
-                nh = Atomic.load(st.head, .acquire)
+                nh = Atomic.load(st.head.value, .acquire)
                 avail = ring_cap - (tail -% nh)
             }
             let count = if want < avail { want } else { avail }
@@ -656,7 +644,7 @@ impl[T: Send + Plain + SpscElem] SpscProducer[T] {
                     wrap_base = wrap_base + stride
                 }
             }
-            Atomic.store(st.tail, tail +% count, .release)
+            Atomic.store(st.tail.value, tail +% count, .release)
             count
         })
         p.cached_head = nh
@@ -673,8 +661,8 @@ impl[T: Send + Plain + SpscElem] SpscProducer[T] {
     @no_drop_alloc
     pub fn len(in p: Self) -> usize {
         ArcBox.with_ref(in p.inner, |in st| -> usize {
-            let tail = Atomic.load(st.tail, .relaxed)
-            let head = Atomic.load(st.head, .acquire)
+            let tail = Atomic.load(st.tail.value, .relaxed)
+            let head = Atomic.load(st.head.value, .acquire)
             tail -% head
         })
     }
@@ -704,14 +692,14 @@ impl[T: Send + Plain + SpscElem] SpscProducer[T] {
             return true
         }
         ArcBox.with_ref(in p.inner, |in st| -> bool {
-            Atomic.load(st.closed, .acquire)
+            Atomic.load(st.closed.value, .acquire)
         })
     }
 
     // Marks the ring closed and releases the producer handle immediately.
     pub fn close(move p: Self) {
         ArcBox.with_ref(in p.inner, |in st| {
-            Atomic.store(st.closed, true, .release)
+            Atomic.store(st.closed.value, true, .release)
         })
         let _ = move p
     }
@@ -725,10 +713,10 @@ impl[T: Send + Plain + SpscElem] SpscConsumer[T] {
         let mask = c.mask
         let stride = c.words_per_slot
         let out = ArcBox.with_ref(in c.inner, |in st| -> Option[T] {
-            let head = Atomic.load(st.head, .relaxed)
+            let head = Atomic.load(st.head.value, .relaxed)
             var avail = nt -% head
             if avail == 0usize {
-                nt = Atomic.load(st.tail, .acquire)
+                nt = Atomic.load(st.tail.value, .acquire)
                 avail = nt -% head
                 if avail == 0usize {
                     return Option.[T].None
@@ -736,7 +724,7 @@ impl[T: Send + Plain + SpscElem] SpscConsumer[T] {
             }
             let base = (head & mask) * stride
             let val = T.read_slot(in st.slots, base)
-            Atomic.store(st.head, head +% 1usize, .release)
+            Atomic.store(st.head.value, head +% 1usize, .release)
             Option.[T].Some(val)
         })
         c.cached_tail = nt
@@ -755,10 +743,10 @@ impl[T: Send + Plain + SpscElem] SpscConsumer[T] {
         let mask = c.mask
         let stride = c.words_per_slot
         let popped = ArcBox.with_ref(in c.inner, |in st| -> usize {
-            let head = Atomic.load(st.head, .relaxed)
+            let head = Atomic.load(st.head.value, .relaxed)
             var avail = nt -% head
             if avail < want {
-                nt = Atomic.load(st.tail, .acquire)
+                nt = Atomic.load(st.tail.value, .acquire)
                 avail = nt -% head
             }
             let count = if want < avail { want } else { avail }
@@ -781,7 +769,7 @@ impl[T: Send + Plain + SpscElem] SpscConsumer[T] {
                     wrap_base = wrap_base + stride
                 }
             }
-            Atomic.store(st.head, head +% count, .release)
+            Atomic.store(st.head.value, head +% count, .release)
             count
         })
         c.cached_tail = nt
@@ -795,10 +783,10 @@ impl[T: Send + Plain + SpscElem] SpscConsumer[T] {
         let mask = c.mask
         let stride = c.words_per_slot
         ArcBox.with_ref(in c.inner, |in st| -> Option[T] {
-            let head = Atomic.load(st.head, .relaxed)
+            let head = Atomic.load(st.head.value, .relaxed)
             var avail = cached -% head
             if avail == 0usize {
-                let tail = Atomic.load(st.tail, .acquire)
+                let tail = Atomic.load(st.tail.value, .acquire)
                 avail = tail -% head
                 if avail == 0usize {
                     return Option.[T].None
@@ -817,17 +805,17 @@ impl[T: Send + Plain + SpscElem] SpscConsumer[T] {
         }
         var nt = c.cached_tail
         let dropped = ArcBox.with_ref(in c.inner, |in st| -> usize {
-            let head = Atomic.load(st.head, .relaxed)
+            let head = Atomic.load(st.head.value, .relaxed)
             var avail = nt -% head
             if avail < max_count {
-                nt = Atomic.load(st.tail, .acquire)
+                nt = Atomic.load(st.tail.value, .acquire)
                 avail = nt -% head
             }
             let count = if max_count < avail { max_count } else { avail }
             if count == 0usize {
                 return 0usize
             }
-            Atomic.store(st.head, head +% count, .release)
+            Atomic.store(st.head.value, head +% count, .release)
             count
         })
         c.cached_tail = nt
@@ -844,8 +832,8 @@ impl[T: Send + Plain + SpscElem] SpscConsumer[T] {
     @no_drop_alloc
     pub fn len(in c: Self) -> usize {
         ArcBox.with_ref(in c.inner, |in st| -> usize {
-            let head = Atomic.load(st.head, .relaxed)
-            let tail = Atomic.load(st.tail, .acquire)
+            let head = Atomic.load(st.head.value, .relaxed)
+            let tail = Atomic.load(st.tail.value, .acquire)
             tail -% head
         })
     }
@@ -875,14 +863,14 @@ impl[T: Send + Plain + SpscElem] SpscConsumer[T] {
             return true
         }
         ArcBox.with_ref(in c.inner, |in st| -> bool {
-            Atomic.load(st.closed, .acquire)
+            Atomic.load(st.closed.value, .acquire)
         })
     }
 
     // Marks the ring closed and releases the consumer handle immediately.
     pub fn close(move c: Self) {
         ArcBox.with_ref(in c.inner, |in st| {
-            Atomic.store(st.closed, true, .release)
+            Atomic.store(st.closed.value, true, .release)
         })
         let _ = move c
     }
@@ -913,10 +901,10 @@ impl[T: Send + Plain + SpscElem] SpscRing[T] {
     pub fn split(move r: Self) -> (SpscProducer[T], SpscConsumer[T]) {
         let Self { inner, capacity, mask, words_per_slot, _marker: _ } = move r
         let cur_head = ArcBox.with_ref(in inner, |in st| -> usize {
-            Atomic.load(st.head, .relaxed)
+            Atomic.load(st.head.value, .relaxed)
         })
         let cur_tail = ArcBox.with_ref(in inner, |in st| -> usize {
-            Atomic.load(st.tail, .relaxed)
+            Atomic.load(st.tail.value, .relaxed)
         })
         let prod = SpscProducer.[T].{
             inner: ArcBox.clone(in inner),
@@ -944,14 +932,14 @@ impl[T: Send + Plain + SpscElem] SpscRing[T] {
         let mask = r.mask
         let stride = r.words_per_slot
         ArcBox.with_ref(in r.inner, |in st| -> bool {
-            let tail = Atomic.load(st.tail, .relaxed)
-            let head = Atomic.load(st.head, .relaxed)
+            let tail = Atomic.load(st.tail.value, .relaxed)
+            let head = Atomic.load(st.head.value, .relaxed)
             if (tail -% head) >= ring_cap {
                 return false
             }
             let base = (tail & mask) * stride
             T.write_slot(val, in st.slots, base)
-            Atomic.store(st.tail, tail +% 1usize, .release)
+            Atomic.store(st.tail.value, tail +% 1usize, .release)
             true
         })
     }
@@ -962,14 +950,14 @@ impl[T: Send + Plain + SpscElem] SpscRing[T] {
         let mask = r.mask
         let stride = r.words_per_slot
         ArcBox.with_ref(in r.inner, |in st| -> Option[T] {
-            let head = Atomic.load(st.head, .relaxed)
-            let tail = Atomic.load(st.tail, .relaxed)
+            let head = Atomic.load(st.head.value, .relaxed)
+            let tail = Atomic.load(st.tail.value, .relaxed)
             if head == tail {
                 return Option.[T].None
             }
             let base = (head & mask) * stride
             let val = T.read_slot(in st.slots, base)
-            Atomic.store(st.head, head +% 1usize, .release)
+            Atomic.store(st.head.value, head +% 1usize, .release)
             Option.[T].Some(val)
         })
     }
@@ -985,8 +973,8 @@ impl[T: Send + Plain + SpscElem] SpscRing[T] {
         let mask = r.mask
         let stride = r.words_per_slot
         ArcBox.with_ref(in r.inner, |in st| -> usize {
-            let tail = Atomic.load(st.tail, .relaxed)
-            let head = Atomic.load(st.head, .relaxed)
+            let tail = Atomic.load(st.tail.value, .relaxed)
+            let head = Atomic.load(st.head.value, .relaxed)
             let avail = ring_cap - (tail -% head)
             let count = if want < avail { want } else { avail }
             if count == 0usize {
@@ -1008,7 +996,7 @@ impl[T: Send + Plain + SpscElem] SpscRing[T] {
                     wrap_base = wrap_base + stride
                 }
             }
-            Atomic.store(st.tail, tail +% count, .release)
+            Atomic.store(st.tail.value, tail +% count, .release)
             count
         })
     }
@@ -1024,8 +1012,8 @@ impl[T: Send + Plain + SpscElem] SpscRing[T] {
         let mask = r.mask
         let stride = r.words_per_slot
         ArcBox.with_ref(in r.inner, |in st| -> usize {
-            let head = Atomic.load(st.head, .relaxed)
-            let tail = Atomic.load(st.tail, .relaxed)
+            let head = Atomic.load(st.head.value, .relaxed)
+            let tail = Atomic.load(st.tail.value, .relaxed)
             let avail = tail -% head
             let count = if want < avail { want } else { avail }
             if count == 0usize {
@@ -1047,7 +1035,7 @@ impl[T: Send + Plain + SpscElem] SpscRing[T] {
                     wrap_base = wrap_base + stride
                 }
             }
-            Atomic.store(st.head, head +% count, .release)
+            Atomic.store(st.head.value, head +% count, .release)
             count
         })
     }
@@ -1058,8 +1046,8 @@ impl[T: Send + Plain + SpscElem] SpscRing[T] {
         let mask = r.mask
         let stride = r.words_per_slot
         ArcBox.with_ref(in r.inner, |in st| -> Option[T] {
-            let head = Atomic.load(st.head, .relaxed)
-            let tail = Atomic.load(st.tail, .relaxed)
+            let head = Atomic.load(st.head.value, .relaxed)
+            let tail = Atomic.load(st.tail.value, .relaxed)
             if head == tail {
                 return Option.[T].None
             }
@@ -1075,14 +1063,14 @@ impl[T: Send + Plain + SpscElem] SpscRing[T] {
             return 0usize
         }
         ArcBox.with_ref(in r.inner, |in st| -> usize {
-            let head = Atomic.load(st.head, .relaxed)
-            let tail = Atomic.load(st.tail, .relaxed)
+            let head = Atomic.load(st.head.value, .relaxed)
+            let tail = Atomic.load(st.tail.value, .relaxed)
             let avail = tail -% head
             let count = if max_count < avail { max_count } else { avail }
             if count == 0usize {
                 return 0usize
             }
-            Atomic.store(st.head, head +% count, .release)
+            Atomic.store(st.head.value, head +% count, .release)
             count
         })
     }
@@ -1091,8 +1079,8 @@ impl[T: Send + Plain + SpscElem] SpscRing[T] {
     @no_drop_alloc
     pub fn clear(inout r: Self) {
         ArcBox.with_ref(in r.inner, |in st| {
-            let tail = Atomic.load(st.tail, .relaxed)
-            Atomic.store(st.head, tail, .release)
+            let tail = Atomic.load(st.tail.value, .relaxed)
+            Atomic.store(st.head.value, tail, .release)
         })
     }
 
@@ -1106,8 +1094,8 @@ impl[T: Send + Plain + SpscElem] SpscRing[T] {
     @no_drop_alloc
     pub fn len(in r: Self) -> usize {
         ArcBox.with_ref(in r.inner, |in st| -> usize {
-            let tail = Atomic.load(st.tail, .relaxed)
-            let head = Atomic.load(st.head, .relaxed)
+            let tail = Atomic.load(st.tail.value, .relaxed)
+            let head = Atomic.load(st.head.value, .relaxed)
             tail -% head
         })
     }

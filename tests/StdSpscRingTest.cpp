@@ -665,7 +665,7 @@ void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::files
         SCOPED_TRACE(compilers[i]);
         const auto outBin = workDir / (binPrefix + "_" + std::to_string(i));
         std::vector<std::string> ccArgs = {
-            compilers[i], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O1", "-pthread",
+            compilers[i], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Wno-psabi", "-O1", "-pthread",
         };
         StriaSelfHost::addActiveSanitizerFlags(ccArgs);
         ccArgs.push_back(cPath.string());
