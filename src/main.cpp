@@ -750,12 +750,13 @@ void printUsage()
         << "  stria build <file.stria | dir | stria.toml> [-o <output>] [--target <target>] [--emit-obj] "
            "[--emit <exe|staticlib|cdylib>] [--emit-header <out.h>] [--emit-cpp-header <out.hpp>] [--depfile <out.d>] "
            "[--cc <compiler>] [--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--keep-c] [--symbols] "
+           "[-g | --debug-info] "
            "[--offline] [--override <name>=<path>]\n"
         << "  stria build-native <file.stria | dir | stria.toml> -o <output> [--target <target>] [--emit-obj] "
-           "[--link <lib>] [--rpath <dir>] [--dynamic-linker <path>] [--depfile <out.d>] [--cache-dir <dir>] "
-           "[--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n"
+           "[-g | --debug-info] [--link <lib>] [--rpath <dir>] [--dynamic-linker <path>] [--depfile <out.d>] "
+           "[--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n"
         << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>] [--cache-dir <dir>] [--no-cache] "
-           "[--symbols] [--offline] [--override <name>=<path>] [-- <args>...]\n"
+           "[--symbols] [-g | --debug-info] [--offline] [--override <name>=<path>] [-- <args>...]\n"
         << "  stria test <file.stria | dir | stria.toml> [--filter <substr|/regex/> | --filter-regex <regex>] [--list] "
            "[--failed] [--slowest <N>] "
            "[--seed <u64>] [--seeds <N>] [--fuzz <N>] [--replay <last|seed|path>] [--cache-dir <dir>] "
@@ -1446,7 +1447,8 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
                        Stria::NativeTarget target, bool emitObj, const Stria::LoadOptions& loadOpts,
                        const std::filesystem::path& cacheDir, bool noCache, const std::string& depfilePath = {},
                        const std::vector<std::string>& extraLinkLibs = {}, const std::vector<std::string>& rpaths = {},
-                       const std::string& dynamicLinker = {}, bool incremental = false, bool cacheStats = false)
+                       const std::string& dynamicLinker = {}, bool incremental = false, bool cacheStats = false,
+                       bool debugInfo = false)
 {
     Stria::SourceManager sources;
     Stria::StringPool strings;
@@ -1492,6 +1494,7 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
     cacheReq.targetTriple = std::string(Stria::nativeTargetName(target));
     cacheReq.emitKind = emitObj ? "obj" : "exe";
     cacheReq.emitObj = emitObj;
+    cacheReq.debugInfo = debugInfo;
     cacheReq.offline = loadOpts.offline;
     cacheReq.depOverrides = loadOpts.depOverrides;
 
@@ -1506,7 +1509,8 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
     std::vector<bool> modIrHit;
     size_t cachedMods = 0;
     if (wantInc) {
-        const std::string modeTag = "native:" + cacheReq.targetTriple + ":" + cacheReq.emitKind;
+        const std::string modeTag =
+            "native:" + cacheReq.targetTriple + ":" + cacheReq.emitKind + (debugInfo ? ":g" : ":nog");
         modFps = Stria::computeProgramModuleFingerprints(program, ast, sources, strings, modeTag, effNoCache, cacheDir);
         if (modFps) {
             modIrHit.assign(modFps->size(), false);
@@ -1569,6 +1573,8 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
     Stria::NativeEmitOptions opts;
     opts.target = target;
     opts.emitObj = emitObj;
+    opts.emitDebugInfo = debugInfo;
+    opts.sources = &sources;
     opts.extraLinkLibs = extraLinkLibs;
     opts.rpaths = rpaths;
     opts.dynamicLinker = dynamicLinker;
@@ -2169,6 +2175,7 @@ int main(int argc, char** argv)
         std::string depfilePath;
         bool depfileFlag = false;
         bool emitObj = false;
+        bool debugInfo = false;
         bool noCache = false;
         bool incremental = false;
         bool cacheStats = false;
@@ -2195,6 +2202,8 @@ int main(int argc, char** argv)
                 targetArg = std::string(arg.substr(9));
             } else if (arg == "--emit-obj") {
                 emitObj = true;
+            } else if (arg == "-g" || arg == "--debug-info") {
+                debugInfo = true;
             } else if (arg == "--link") {
                 if (i + 1 >= argc) {
                     std::cerr << "stria build-native: missing value for '--link'\n";
@@ -2322,7 +2331,8 @@ int main(int argc, char** argv)
         const auto cacheDir = Stria::resolveProjectCacheDir(projRoot, cacheDirArg);
         const Stria::ScopedCacheDirOverride cacheScope(cacheDir);
         return runNativeEmitBuild("build-native", inputPath, outputPath, *parsedTarget, emitObj, loadOpts, cacheDir,
-                                  noCache, depfilePath, extraLinkLibs, rpaths, dynamicLinker, incremental, cacheStats);
+                                  noCache, depfilePath, extraLinkLibs, rpaths, dynamicLinker, incremental, cacheStats,
+                                  debugInfo);
     }
 
     if (cmd == "build" || cmd == "run") {
@@ -2346,6 +2356,7 @@ int main(int argc, char** argv)
         bool releaseMode = false;
         bool keepC = false;
         bool symbols = false;
+        bool debugInfo = false;
         bool noCache = false;
         bool incremental = false;
         bool cacheStats = false;
@@ -2483,6 +2494,8 @@ int main(int argc, char** argv)
                 keepC = true;
             } else if (arg == "--symbols") {
                 symbols = true;
+            } else if (arg == "-g" || arg == "--debug-info") {
+                debugInfo = true;
             } else if (arg == "--offline") {
                 loadOpts.offline = true;
             } else if (arg == "--override") {
@@ -2560,7 +2573,7 @@ int main(int argc, char** argv)
                 return 1;
             }
             return runNativeEmitBuild(cmd, inputPath, outputPath, *parsedTarget, emitObj, loadOpts, cacheDir, noCache,
-                                      depfilePath, {}, {}, {}, incremental, cacheStats);
+                                      depfilePath, {}, {}, {}, incremental, cacheStats, debugInfo);
         }
 
         const bool libraryMode = (emitKind != EmitKind::Exe);
@@ -2618,6 +2631,7 @@ int main(int argc, char** argv)
             (emitKind == EmitKind::StaticLib) ? "staticlib" : ((emitKind == EmitKind::Cdylib) ? "cdylib" : "exe");
         cacheReq.releaseMode = !useFastOpt;
         cacheReq.debugSymbols = symbols;
+        cacheReq.debugInfo = debugInfo;
         cacheReq.keepC = keepC;
         cacheReq.hasHeader = !emitHeaderPath.empty();
         cacheReq.headerPath = emitHeaderPath;
@@ -2694,10 +2708,11 @@ int main(int argc, char** argv)
             return 1;
         }
         const NativeBuildInfo buildInfo = NativeBuildInfo::fromSema(sema);
+        const bool cDebugSymbols = symbols || debugInfo;
         Stria::EmitOptions emitOpts;
         emitOpts.libraryMode = libraryMode;
         emitOpts.exportPrefix = exportPrefix;
-        emitOpts.emitLineDirectives = symbols;
+        emitOpts.emitLineDirectives = cDebugSymbols;
 
         std::filesystem::path tmpDir;
         std::string err;
@@ -2736,8 +2751,8 @@ int main(int argc, char** argv)
                 std::cerr << diags.renderHuman(sources);
             }
             const char* optFlag = useFastOpt ? "-O1" : "-O2";
-            if (!compileAndLinkSplitC11(cc, splitProg, binPath, tmpDir, cacheDir, noCache, buildInfo, symbols, optFlag,
-                                        splitObjCached, splitObjRebuilt, err)) {
+            if (!compileAndLinkSplitC11(cc, splitProg, binPath, tmpDir, cacheDir, noCache, buildInfo, cDebugSymbols,
+                                        optFlag, splitObjCached, splitObjRebuilt, err)) {
                 if (!err.empty()) {
                     std::cerr << "stria " << cmd << ": " << err << '\n';
                 }
@@ -2774,7 +2789,7 @@ int main(int argc, char** argv)
             }
 
             const char* optFlag = useFastOpt ? "-O1" : "-O2";
-            if (!compileAndLinkProgram(cc, cPath, binPath, tmpDir, buildInfo, err, emitKind, symbols, optFlag)) {
+            if (!compileAndLinkProgram(cc, cPath, binPath, tmpDir, buildInfo, err, emitKind, cDebugSymbols, optFlag)) {
                 if (!err.empty()) {
                     std::cerr << "stria " << cmd << ": " << err << '\n';
                 }

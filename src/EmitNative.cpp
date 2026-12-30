@@ -3,6 +3,7 @@
 
 #include "EmitNative.h"
 
+#include "Dwarf5.h"
 #include "EmitAarch64.h"
 #include "EmitWasm32.h"
 #include "NativeUtil.h"
@@ -701,14 +702,20 @@ class X64Emitter
 {
 public:
     X64Emitter(const AstPool& ast, const StringPool& strings, const SemaResult& sema, DiagSink& diags, X64Abi abi,
-               bool emitObj)
+               bool emitObj, bool emitDebugInfo = false)
         : m_ast(ast)
         , m_strings(strings)
         , m_sema(sema)
         , m_diags(diags)
         , m_abi(abi)
         , m_emitObj(emitObj)
+        , m_emitDebugInfo(emitDebugInfo)
     {
+    }
+
+    const DwarfProgramInfo& dwarfInfo() const
+    {
+        return m_dwarfInfo;
     }
 
     std::expected<MachineCodePayload, std::string> run()
@@ -747,6 +754,16 @@ public:
             }
             m_cb.addRI32(kRsp, 40);
             m_cb.ret();
+        }
+        if (m_emitDebugInfo) {
+            m_dwarfInfo.entryStubStart = 0U;
+            m_dwarfInfo.entryStubEnd = m_cb.pos();
+            if (m_sema.entryMainFnIdx < m_sema.fns.size()) {
+                const NodeId mainDecl = m_sema.fns[m_sema.entryMainFnIdx].declNode;
+                if (mainDecl != kInvalidNode && mainDecl < m_ast.spans.size()) {
+                    m_dwarfInfo.primaryFile = m_ast.spans[mainDecl].file;
+                }
+            }
         }
 
         std::vector<uint8_t> skipShaderHelper(m_sema.fns.size(), 0U);
@@ -936,6 +953,10 @@ private:
     DiagSink& m_diags;
     X64Abi m_abi;
     bool m_emitObj = false;
+    bool m_emitDebugInfo = false;
+    DwarfProgramInfo m_dwarfInfo;
+    DwarfFuncInfo* m_curDbgFunc = nullptr;
+    bool m_pendingPrologueEnd = false;
 
     X64Buf m_cb;
     std::vector<uint8_t> m_rodata;
@@ -963,6 +984,16 @@ private:
             m_errorMsg = msg;
             m_diags.error("E_EMIT_X86_64", sp, std::move(msg));
         }
+    }
+
+    void recordDebugLine(Span sp, bool isStmt = true)
+    {
+        if (!m_emitDebugInfo || m_curDbgFunc == nullptr || sp.file == kInvalidFile) {
+            return;
+        }
+        const bool isProEnd = m_pendingPrologueEnd;
+        m_pendingPrologueEnd = false;
+        m_curDbgFunc->lines.push_back(DwarfLineEntry{m_cb.pos(), sp, isStmt, isProEnd});
     }
 
     TypeId unwrapDistinct(TypeId ty) const
@@ -1383,6 +1414,26 @@ private:
             symbols.push_back(ObjSymbol{fnName, m_cb.labels[m_fnLabels[fi]], true});
         }
 
+        if (m_emitDebugInfo) {
+            DwarfFuncInfo dfi;
+            dfi.name = fnName;
+            dfi.declSpan =
+                (fn.declNode != kInvalidNode && fn.declNode < m_ast.spans.size()) ? m_ast.spans[fn.declNode] : Span{};
+            dfi.codeStart = m_cb.pos();
+            dfi.returnType = m_curRetTy;
+            dfi.hasReturnType = !isUnitOrNever(m_curRetTy) && (fn.errorType == kErrorType);
+            dfi.isGlobal = fn.isPub || (fi == m_sema.entryMainFnIdx);
+            if (m_dwarfInfo.primaryFile == kInvalidFile && dfi.declSpan.file != kInvalidFile) {
+                m_dwarfInfo.primaryFile = dfi.declSpan.file;
+            }
+            if (dfi.declSpan.file != kInvalidFile) {
+                dfi.lines.push_back(DwarfLineEntry{dfi.codeStart, dfi.declSpan, true, false});
+            }
+            m_dwarfInfo.funcs.push_back(std::move(dfi));
+            m_curDbgFunc = &m_dwarfInfo.funcs.back();
+            m_pendingPrologueEnd = false;
+        }
+
         m_cb.pushedBytes = 0U;
         m_cb.pushReg(kRbp);
         m_cb.movRR(kRbp, kRsp, true);
@@ -1436,8 +1487,18 @@ private:
             }
         }
 
+        if (m_emitDebugInfo) {
+            m_pendingPrologueEnd = true;
+        }
         if (!emitExpr(body, !isUnitOrNever(m_curRetTy))) {
+            m_curDbgFunc = nullptr;
+            m_pendingPrologueEnd = false;
             return false;
+        }
+        if (m_emitDebugInfo && m_pendingPrologueEnd && m_curDbgFunc != nullptr
+            && m_curDbgFunc->declSpan.file != kInvalidFile) {
+            m_curDbgFunc->lines.push_back(DwarfLineEntry{m_cb.pos(), m_curDbgFunc->declSpan, true, true});
+            m_pendingPrologueEnd = false;
         }
         if (m_hasSret && m_sema.nodeTypes[body] != kNeverType) {
             m_cb.movRM64(kR10, kRbp, m_sretSlot);
@@ -1451,6 +1512,57 @@ private:
         m_cb.movRR(kRsp, kRbp, true);
         m_cb.popReg(kRbp);
         m_cb.ret();
+
+        if (m_emitDebugInfo && m_curDbgFunc != nullptr) {
+            m_curDbgFunc->codeEnd = m_cb.pos();
+            std::unordered_map<uint32_t, bool> paramSet;
+            for (const auto& p : fn.params) {
+                const uint32_t lid = p.localId;
+                paramSet[lid] = true;
+                if (lid == 0U || lid >= m_sema.locals.size()) {
+                    continue;
+                }
+                const auto slotIt = m_localSlots.find(lid);
+                if (slotIt == m_localSlots.end() || slotIt->second == 0) {
+                    continue;
+                }
+                const auto& li = m_sema.locals[lid];
+                DwarfVarInfo vi;
+                vi.name = (li.name != kInvalidSym) ? std::string(m_strings.view(li.name)) : std::string{};
+                vi.span = li.span;
+                vi.type = li.type;
+                vi.rbpOffset = slotIt->second;
+                const auto ptrIt = m_localIsPtr.find(lid);
+                vi.isPtr = (ptrIt != m_localIsPtr.end() && ptrIt->second);
+                vi.isParam = true;
+                m_curDbgFunc->vars.push_back(std::move(vi));
+            }
+            std::vector<uint32_t> bodyLids;
+            bodyLids.reserve(m_localSlots.size());
+            for (const auto& [lid, slot] : m_localSlots) {
+                if (slot != 0 && !paramSet.contains(lid)) {
+                    bodyLids.push_back(lid);
+                }
+            }
+            std::sort(bodyLids.begin(), bodyLids.end());
+            for (uint32_t lid : bodyLids) {
+                if (lid == 0U || lid >= m_sema.locals.size()) {
+                    continue;
+                }
+                const auto& li = m_sema.locals[lid];
+                DwarfVarInfo vi;
+                vi.name = (li.name != kInvalidSym) ? std::string(m_strings.view(li.name)) : std::string{};
+                vi.span = li.span;
+                vi.type = li.type;
+                vi.rbpOffset = m_localSlots[lid];
+                const auto ptrIt = m_localIsPtr.find(lid);
+                vi.isPtr = (ptrIt != m_localIsPtr.end() && ptrIt->second);
+                vi.isParam = false;
+                m_curDbgFunc->vars.push_back(std::move(vi));
+            }
+            m_curDbgFunc = nullptr;
+            m_pendingPrologueEnd = false;
+        }
         return !m_failed;
     }
 
@@ -1571,6 +1683,9 @@ private:
     {
         if (st == kInvalidNode) {
             return true;
+        }
+        if (m_emitDebugInfo) {
+            recordDebugLine(m_ast.spans[st], true);
         }
         switch (m_ast.kinds[st]) {
         case NodeKind::LetStmt: {
@@ -2336,6 +2451,9 @@ private:
 
     bool emitCall(NodeId id, TypeId ty)
     {
+        if (m_emitDebugInfo) {
+            recordDebugLine(m_ast.spans[id], true);
+        }
         const TargetKind tk = m_sema.nodeTargetKinds[id];
         const uint32_t target = m_sema.nodeTargets[id];
         const uint32_t argStart = m_ast.a[id];
@@ -3071,6 +3189,15 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
         diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
         return std::unexpected(msg);
     }
+    if (opts.emitDebugInfo
+        && (opts.emitObj
+            || (opts.target != NativeTarget::X86_64LinuxElf && opts.target != NativeTarget::X86_64FreeBsdElf))) {
+        const std::string msg =
+            "'-g' / '--debug-info' is only supported for 'x86_64-linux-elf' and 'x86_64-freebsd-elf' native "
+            "executables";
+        diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
+        return std::unexpected(msg);
+    }
     using EmitNativeDetail::X64Abi;
     using EmitNativeDetail::X64Emitter;
     switch (opts.target) {
@@ -3080,10 +3207,23 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
             diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
             return std::unexpected(msg);
         }
-        X64Emitter emitter(ast, strings, sema, diags, X64Abi::SysVLinux, false);
+        const bool wantDebug = opts.emitDebugInfo && (opts.sources != nullptr);
+        X64Emitter emitter(ast, strings, sema, diags, X64Abi::SysVLinux, false, wantDebug);
         auto payload = emitter.run();
         if (!payload) {
             return std::unexpected(payload.error());
+        }
+        if (wantDebug) {
+            auto textVaddr = elf64StaticTextVaddr(*payload, ElfOsAbi::SysV);
+            if (!textVaddr) {
+                return std::unexpected(textVaddr.error());
+            }
+            auto dbgSecs = encodeDwarf5(emitter.dwarfInfo(), *opts.sources, sema.types, strings, *textVaddr);
+            if (!dbgSecs) {
+                diags.error("E_EMIT_NATIVE", Span{}, dbgSecs.error());
+                return std::unexpected(dbgSecs.error());
+            }
+            return buildElf64ExecutableWithDebug(*payload, *dbgSecs, ElfOsAbi::SysV);
         }
         return buildElf64Executable(*payload);
     }
@@ -3101,10 +3241,23 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
             diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
             return std::unexpected(msg);
         }
-        X64Emitter emitter(ast, strings, sema, diags, X64Abi::SysVFreeBsd, false);
+        const bool wantDebug = opts.emitDebugInfo && (opts.sources != nullptr);
+        X64Emitter emitter(ast, strings, sema, diags, X64Abi::SysVFreeBsd, false, wantDebug);
         auto payload = emitter.run();
         if (!payload) {
             return std::unexpected(payload.error());
+        }
+        if (wantDebug) {
+            auto textVaddr = elf64StaticTextVaddr(*payload, ElfOsAbi::FreeBsd);
+            if (!textVaddr) {
+                return std::unexpected(textVaddr.error());
+            }
+            auto dbgSecs = encodeDwarf5(emitter.dwarfInfo(), *opts.sources, sema.types, strings, *textVaddr);
+            if (!dbgSecs) {
+                diags.error("E_EMIT_NATIVE", Span{}, dbgSecs.error());
+                return std::unexpected(dbgSecs.error());
+            }
+            return buildElf64ExecutableWithDebug(*payload, *dbgSecs, ElfOsAbi::FreeBsd);
         }
         return buildElf64FreeBsdExecutable(*payload);
     }

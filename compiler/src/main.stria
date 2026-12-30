@@ -51,9 +51,9 @@ fn print_usage() {
     let _ = os.write_stderr("  stria check-syntax <file1.stria> [file2.stria ...] [--json]\n")
     let _ = os.write_stderr("  stria check <file.stria | dir | stria.toml> [--incremental] [--cache-stats] [--target <triple>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [--json]\n")
     let _ = os.write_stderr("  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--target <triple>] [--lib] [--emit-header <out.h>] [--emit-cpp-header <out.hpp>] [--depfile <out.d>] [--offline] [--override <name>=<path>]\n")
-    let _ = os.write_stderr("  stria build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj | --emit-staticlib] [--link <lib>] [--rpath <dir>] [--dynamic-linker <path>] [--depfile <out.d>] [--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n")
-    let _ = os.write_stderr("  stria build [path] [-o <out>] [--backend=native|c] [--target <triple>] [--emit-obj | --emit-staticlib] [--release] [--emit <exe|staticlib|cdylib>] [--emit-lib] [--emit-header <out.h>] [--emit-cpp-header <out.hpp>] [--depfile <out.d>] [--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n")
-    let _ = os.write_stderr("  stria run [path] [--backend=native|c] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [-- <args>...]\n")
+    let _ = os.write_stderr("  stria build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj | --emit-staticlib] [-g | --debug-info] [--link <lib>] [--rpath <dir>] [--dynamic-linker <path>] [--depfile <out.d>] [--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n")
+    let _ = os.write_stderr("  stria build [path] [-o <out>] [--backend=native|c] [--target <triple>] [--emit-obj | --emit-staticlib] [-g | --debug-info] [--release] [--emit <exe|staticlib|cdylib>] [--emit-lib] [--emit-header <out.h>] [--emit-cpp-header <out.hpp>] [--depfile <out.d>] [--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n")
+    let _ = os.write_stderr("  stria run [path] [--backend=native|c] [-g | --debug-info] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [-- <args>...]\n")
     let _ = os.write_stderr("  stria test [path] [--filter <sub|/regex/> | --filter-regex <regex>] [--list] [--json] [--backend=native|c] [--offline] [--override <name>=<path>]\n")
     let _ = os.write_stderr("  stria lock [project_dir] [--offline]\n")
     let _ = os.write_stderr("  stria pkg <add|remove|update|tree|vendor|lock> [args...]\n")
@@ -504,6 +504,7 @@ fn run_check_single(
                     emit_obj: false,
                     release_mode: false,
                     debug_symbols: false,
+                    debug_info: false,
                     keep_c: false,
                     has_header: false,
                     header_path: String.new(),
@@ -758,6 +759,7 @@ fn run_build_native(
     target_triple: Str,
     emit_obj: bool,
     emit_staticlib: bool,
+    debug_info: bool,
     depfile_path: Str,
     has_depfile: bool,
     cache_dir_arg: Str,
@@ -830,6 +832,7 @@ fn run_build_native(
             emit_obj: emit_obj,
             release_mode: false,
             debug_symbols: false,
+            debug_info: debug_info,
             keep_c: false,
             has_header: false,
             header_path: String.new(),
@@ -855,9 +858,10 @@ fn run_build_native(
     var cached_mod_count: usize = 0usize
     if want_inc and has_cache_dir {
         let mode_tag = String.fmt(
-            "native:{}:{}",
+            "native:{}:{}:{}",
             target_triple,
             if emit_staticlib { "staticlib" } else if emit_obj { "obj" } else { "exe" },
+            if debug_info { "g" } else { "nog" },
         )
         match module_cache.compute_program_module_fingerprints(
             prog,
@@ -948,7 +952,14 @@ fn run_build_native(
     var out_bytes = Vec.[u8].new()
     let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
     if !diag.has_errors(diags) {
-        if emit_staticlib {
+        if debug_info and emit_staticlib {
+            diag.error(
+                inout diags,
+                "E_TARGET_UNSUPPORTED",
+                source.span_invalid(),
+                "'-g' / '--debug-info' is only supported for 'x86_64-linux-elf' and 'x86_64-freebsd-elf' native executables",
+            )
+        } else if emit_staticlib {
             let member_name = cli_workflows.derive_archive_member_name(prog, target)
             out_bytes = cli_workflows.emit_native_staticlib_bytes(
                 pool,
@@ -971,7 +982,8 @@ fn run_build_native(
                 link_opts.dynamic_linker = String.from_str(cli_dynamic_linker)
             }
             link_opts.force_dynamic = has_custom_link_flags
-            out_bytes = cli_workflows.emit_native_bytes_with_options(pool, strings, sr, target_triple, emit_obj, link_opts, inout diags)
+            link_opts.emit_debug_info = debug_info
+            out_bytes = cli_workflows.emit_native_bytes_with_options_sm(pool, strings, sr, sm, target_triple, emit_obj, link_opts, inout diags)
         }
     }
 
@@ -1263,6 +1275,7 @@ fn main(args: view [Str]) -> i32 needs Alloc {
         var target_triple = "x86_64-linux-elf"
         var emit_obj = false
         var emit_staticlib = false
+        var debug_info = false
         var depfile_path = ""
         var has_depfile = false
         var cache_dir_arg = ""
@@ -1301,6 +1314,9 @@ fn main(args: view [Str]) -> i32 needs Alloc {
                 i = i + 1usize
             } else if arg == "--emit-staticlib" {
                 emit_staticlib = true
+                i = i + 1usize
+            } else if (arg == "-g") or (arg == "--debug-info") {
+                debug_info = true
                 i = i + 1usize
             } else if arg == "--link" {
                 if (i + 1usize) >= argc {
@@ -1457,6 +1473,7 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             target_triple,
             emit_obj,
             emit_staticlib,
+            debug_info,
             depfile_path,
             has_depfile,
             cache_dir_arg,

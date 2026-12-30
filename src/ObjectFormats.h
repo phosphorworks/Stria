@@ -54,8 +54,30 @@ struct MachineCodePayload
     std::vector<Arm64RodataFixup> arm64RodataFixups;
 };
 
+struct ElfFuncSymbol
+{
+    std::string name;
+    uint32_t textOffset = 0; // Byte offset inside .text.
+    uint32_t size = 0; // Byte length inside .text.
+    bool isGlobal = true;
+};
+
+struct ElfDebugSections
+{
+    std::vector<uint8_t> debugInfo;
+    std::vector<uint8_t> debugAbbrev;
+    std::vector<uint8_t> debugLine;
+    std::vector<uint8_t> debugStr;
+    std::vector<ElfFuncSymbol> funcSymbols;
+};
+
+std::expected<uint64_t, std::string> elf64StaticTextVaddr(const MachineCodePayload& payload,
+                                                          ElfOsAbi osAbi = ElfOsAbi::SysV);
 std::expected<std::vector<uint8_t>, std::string> buildElf64Executable(const MachineCodePayload& payload,
                                                                       ElfOsAbi osAbi = ElfOsAbi::SysV);
+std::expected<std::vector<uint8_t>, std::string> buildElf64ExecutableWithDebug(const MachineCodePayload& payload,
+                                                                               const ElfDebugSections& debugSecs,
+                                                                               ElfOsAbi osAbi = ElfOsAbi::SysV);
 std::expected<std::vector<uint8_t>, std::string> buildElf64FreeBsdExecutable(const MachineCodePayload& payload);
 std::expected<std::vector<uint8_t>, std::string> buildPe32PlusExecutable(const MachineCodePayload& payload);
 std::expected<std::vector<uint8_t>, std::string> buildCoffObject(const MachineCodePayload& payload);

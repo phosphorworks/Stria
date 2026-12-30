@@ -218,10 +218,11 @@ pub fn collect_manifest_native_link_libs(in prog: modules.Program, inout dst: Ve
     }
 }
 
-pub fn emit_native_bytes_with_options(
+pub fn emit_native_bytes_with_options_sm(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     in sr: sema.SemaResult,
+    in sm: source.SourceMap,
     target_triple: Str,
     emit_obj: bool,
     in link_opts: emit_native.NativeLinkOptions,
@@ -243,6 +244,16 @@ pub fn emit_native_bytes_with_options(
         diag.error(inout diags, "E_TARGET_UNSUPPORTED", source.span_invalid(), String.as_str(msg))
         return move out_bytes
     }
+    let is_dwarf5_target = (target_triple == "x86_64-linux-elf") or (target_triple == "x86_64-freebsd-elf")
+    if link_opts.emit_debug_info and (emit_obj or (!is_dwarf5_target)) {
+        diag.error(
+            inout diags,
+            "E_TARGET_UNSUPPORTED",
+            source.span_invalid(),
+            "'-g' / '--debug-info' is only supported for 'x86_64-linux-elf' and 'x86_64-freebsd-elf' native executables",
+        )
+        return move out_bytes
+    }
     if target_triple == "x86_64-linux-elf" {
         if emit_obj {
             match emit_native_cx.emit_program_x86_64_object_payload(pool, strings, sr, inout diags) {
@@ -258,7 +269,7 @@ pub fn emit_native_bytes_with_options(
             }
         } else {
             let rm = rvsdg.build_and_optimize(pool, strings, sr)
-            out_bytes = emit_native.emit_program_native_elf64_with_options(pool, strings, sr, rm, link_opts, inout diags)
+            out_bytes = emit_native.emit_program_native_elf64_with_options_sm(pool, strings, sr, rm, sm, link_opts, inout diags)
         }
     } else if target_triple == "aarch64-linux-elf" {
         if emit_obj {
@@ -307,7 +318,7 @@ pub fn emit_native_bytes_with_options(
             }
         } else {
             let rm = rvsdg.build_and_optimize(pool, strings, sr)
-            out_bytes = emit_native.emit_program_native_freebsd_elf64(pool, strings, sr, rm, inout diags)
+            out_bytes = emit_native.emit_program_native_freebsd_elf64_with_options_sm(pool, strings, sr, rm, sm, link_opts, inout diags)
         }
     } else if (target_triple == "wasm32") or (target_triple == "wasm32-unknown-unknown") or
         (target_triple == "wasm32-wasi") or (target_triple == "wasm32-wasip1") or (target_triple == "wasm32-wasip2") {
@@ -355,6 +366,19 @@ pub fn emit_native_bytes_with_options(
         }
     }
     move out_bytes
+}
+
+pub fn emit_native_bytes_with_options(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    target_triple: Str,
+    emit_obj: bool,
+    in link_opts: emit_native.NativeLinkOptions,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc {
+    let empty_sm = source.new()
+    emit_native_bytes_with_options_sm(pool, strings, sr, empty_sm, target_triple, emit_obj, link_opts, inout diags)
 }
 
 pub fn emit_native_bytes(
@@ -1067,6 +1091,7 @@ fn build_single_artifact(
     release_mode: bool,
     keep_c: bool,
     symbols: bool,
+    debug_info: bool,
     cache_dir_arg: Str,
     no_cache: bool,
     incremental: bool,
@@ -1195,6 +1220,7 @@ fn build_single_artifact(
             emit_obj: emit_obj,
             release_mode: release_mode,
             debug_symbols: symbols,
+            debug_info: debug_info,
             keep_c: keep_c,
             has_header: has_header,
             header_path: String.from_str(header_path),
@@ -1223,7 +1249,12 @@ fn build_single_artifact(
         let mode_tag = if pre_use_c {
             String.from_str("build-c")
         } else {
-            String.fmt("native:{}:{}", target_triple, if emit_staticlib { "staticlib" } else if emit_obj { "obj" } else { "exe" })
+            String.fmt(
+                "native:{}:{}:{}",
+                target_triple,
+                if emit_staticlib { "staticlib" } else if emit_obj { "obj" } else { "exe" },
+                if debug_info { "g" } else { "nog" },
+            )
         }
         match module_cache.compute_program_module_fingerprints(
             prog,
@@ -1363,7 +1394,7 @@ fn build_single_artifact(
                 String.as_str(resolved_out),
                 cc_arg,
                 release_mode,
-                symbols,
+                symbols or debug_info,
                 String.as_str(cache_dir),
                 has_cache_dir,
                 no_cache,
@@ -1388,7 +1419,7 @@ fn build_single_artifact(
                 cc_arg,
                 release_mode,
                 keep_c,
-                symbols,
+                symbols or debug_info,
                 inout diags,
                 inout c_err,
             )
@@ -1440,13 +1471,22 @@ fn build_single_artifact(
         return 0
     }
 
-    let out_bytes = if emit_staticlib {
+    let out_bytes = if debug_info and emit_staticlib {
+        diag.error(
+            inout diags,
+            "E_TARGET_UNSUPPORTED",
+            source.span_invalid(),
+            "'-g' / '--debug-info' is only supported for 'x86_64-linux-elf' and 'x86_64-freebsd-elf' native executables",
+        )
+        Vec.[u8].new()
+    } else if emit_staticlib {
         let member_name = derive_archive_member_name(prog, input_path)
         emit_native_staticlib_bytes(pool, strings, sr, target_triple, String.as_str(member_name), inout diags)
     } else {
         var link_opts = emit_native.default_native_link_options()
+        link_opts.emit_debug_info = debug_info
         collect_manifest_native_link_libs(prog, inout link_opts.extra_link_libs)
-        emit_native_bytes_with_options(pool, strings, sr, target_triple, emit_obj, link_opts, inout diags)
+        emit_native_bytes_with_options_sm(pool, strings, sr, sm, target_triple, emit_obj, link_opts, inout diags)
     }
     if diag.has_errors(diags) {
         let report = diag.render_human(diags, sm)
@@ -1683,6 +1723,7 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc {
     var release_mode = false
     var keep_c = false
     var symbols = false
+    var debug_info = false
     var cache_dir_arg = ""
     var no_cache = false
     var incremental = false
@@ -1828,6 +1869,9 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc {
         } else if arg == "--symbols" {
             symbols = true
             i = i + 1usize
+        } else if (arg == "-g") or (arg == "--debug-info") {
+            debug_info = true
+            i = i + 1usize
         } else if arg == "--cache-dir" {
             if (i + 1usize) >= argc {
                 let _ = os.write_stderr("stria build: missing value for '--cache-dir'\n")
@@ -1931,6 +1975,7 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc {
         release_mode,
         keep_c,
         symbols,
+        debug_info,
         cache_dir_arg,
         no_cache,
         incremental,
@@ -1948,6 +1993,7 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
     var has_cc = false
     var release_mode = false
     var symbols = false
+    var debug_info = false
     var cache_dir_arg = ""
     var no_cache = false
     var offline = false
@@ -2011,6 +2057,9 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
             i = i + 1usize
         } else if arg == "--symbols" {
             symbols = true
+            i = i + 1usize
+        } else if (arg == "-g") or (arg == "--debug-info") {
+            debug_info = true
             i = i + 1usize
         } else if arg == "--cache-dir" {
             if (i + 1usize) >= argc {
@@ -2120,6 +2169,7 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
             emit_obj: false,
             release_mode: release_mode,
             debug_symbols: symbols,
+            debug_info: debug_info,
             keep_c: false,
             has_header: false,
             header_path: String.new(),
@@ -2201,7 +2251,7 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
             cc_arg,
             release_mode,
             false,
-            symbols,
+            symbols or debug_info,
             inout diags,
             inout c_err,
         ) {
@@ -2220,7 +2270,9 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
             let _ = os.write_stderr(String.as_str(report))
         }
     } else {
-        let out_bytes = emit_native_bytes(pool, strings, sr, "x86_64-linux-elf", false, inout diags)
+        var link_opts = emit_native.default_native_link_options()
+        link_opts.emit_debug_info = debug_info
+        let out_bytes = emit_native_bytes_with_options_sm(pool, strings, sr, sm, "x86_64-linux-elf", false, link_opts, inout diags)
         if diag.has_errors(diags) {
             let _ = os.remove_dir_all(tmp_s)
             let report = diag.render_human(diags, sm)

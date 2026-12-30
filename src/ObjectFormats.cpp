@@ -325,6 +325,297 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64Executable(const Mach
     return out;
 }
 
+std::expected<uint64_t, std::string> elf64StaticTextVaddr(const MachineCodePayload& payload, ElfOsAbi osAbi)
+{
+    using namespace ObjectFormatsDetail;
+
+    if (osAbi != ElfOsAbi::SysV && osAbi != ElfOsAbi::FreeBsd) {
+        return std::unexpected("unsupported ELF64 OS/ABI value");
+    }
+    constexpr uint64_t kBaseVaddr = 0x400000ULL;
+    constexpr uint64_t kEhdrSize = 64ULL;
+    constexpr uint64_t kPhdrSize = 56ULL;
+    constexpr uint64_t kFreeBsdAbiNoteSize = 24ULL;
+
+    const bool isFreeBsd = (osAbi == ElfOsAbi::FreeBsd);
+    const bool hasRodata = !payload.rodata.empty();
+    const bool hasRw = !payload.data.empty() || payload.bssSize > 0U;
+
+    uint16_t phnum = 1U;
+    if (hasRodata) {
+        ++phnum;
+    }
+    if (hasRw) {
+        ++phnum;
+    }
+    if (isFreeBsd) {
+        ++phnum;
+    }
+
+    const uint64_t headersEnd = kEhdrSize + (static_cast<uint64_t>(phnum) * kPhdrSize);
+    const uint64_t textAlignBase = isFreeBsd ? (headersEnd + kFreeBsdAbiNoteSize) : headersEnd;
+    const auto textFileOffExp = checkedAlignUpU64(textAlignBase, 16ULL);
+    if (!textFileOffExp) {
+        return std::unexpected(textFileOffExp.error());
+    }
+    return kBaseVaddr + *textFileOffExp;
+}
+
+std::expected<std::vector<uint8_t>, std::string>
+buildElf64ExecutableWithDebug(const MachineCodePayload& payload, const ElfDebugSections& debugSecs, ElfOsAbi osAbi)
+{
+    using namespace ObjectFormatsDetail;
+
+    auto baseImgExp = buildElf64Executable(payload, osAbi);
+    if (!baseImgExp) {
+        return std::unexpected(baseImgExp.error());
+    }
+    std::vector<uint8_t> out = std::move(*baseImgExp);
+
+    constexpr uint64_t kBaseVaddr = 0x400000ULL;
+    const uint64_t pageSize = (payload.arch == ObjArch::AArch64) ? 0x10000ULL : 0x1000ULL;
+    constexpr uint64_t kEhdrSize = 64ULL;
+    constexpr uint64_t kPhdrSize = 56ULL;
+    constexpr uint64_t kShdrSize = 64ULL;
+    constexpr uint64_t kSymSize = 24ULL;
+    constexpr uint64_t kFreeBsdAbiNoteSize = 24ULL;
+
+    constexpr uint32_t kShtNull = 0U;
+    constexpr uint32_t kShtProgbits = 1U;
+    constexpr uint32_t kShtSymtab = 2U;
+    constexpr uint32_t kShtStrtab = 3U;
+    constexpr uint32_t kShtNobits = 8U;
+
+    constexpr uint64_t kShfWrite = 0x1ULL;
+    constexpr uint64_t kShfAlloc = 0x2ULL;
+    constexpr uint64_t kShfExecinstr = 0x4ULL;
+
+    constexpr uint8_t kStbLocal = 0U;
+    constexpr uint8_t kStbGlobal = 1U;
+    constexpr uint8_t kSttFunc = 2U;
+
+    const bool isFreeBsd = (osAbi == ElfOsAbi::FreeBsd);
+    const bool hasRodata = !payload.rodata.empty();
+    const bool hasData = !payload.data.empty();
+    const bool hasBss = payload.bssSize > 0U;
+    const bool hasRw = hasData || hasBss;
+
+    uint16_t phnum = 1U;
+    if (hasRodata) {
+        ++phnum;
+    }
+    if (hasRw) {
+        ++phnum;
+    }
+    if (isFreeBsd) {
+        ++phnum;
+    }
+
+    const uint64_t headersEnd = kEhdrSize + (static_cast<uint64_t>(phnum) * kPhdrSize);
+    const uint64_t textAlignBase = isFreeBsd ? (headersEnd + kFreeBsdAbiNoteSize) : headersEnd;
+    const auto textFileOffExp = checkedAlignUpU64(textAlignBase, 16ULL);
+    if (!textFileOffExp) {
+        return std::unexpected(textFileOffExp.error());
+    }
+    const uint64_t textFileOff = *textFileOffExp;
+    const uint64_t textVaddr = kBaseVaddr + textFileOff;
+    const uint64_t seg0End = textFileOff + payload.text.size();
+
+    uint64_t rodataFileOff = 0U;
+    uint64_t rodataVaddr = 0U;
+    uint64_t prevEnd = seg0End;
+    if (hasRodata) {
+        const auto roOffExp = checkedAlignUpU64(seg0End, pageSize);
+        if (!roOffExp) {
+            return std::unexpected(roOffExp.error());
+        }
+        rodataFileOff = *roOffExp;
+        rodataVaddr = kBaseVaddr + rodataFileOff;
+        prevEnd = rodataFileOff + payload.rodata.size();
+    }
+
+    uint64_t rwFileOff = 0U;
+    uint64_t rwVaddr = 0U;
+    if (hasRw) {
+        const auto rwOffExp = checkedAlignUpU64(prevEnd, pageSize);
+        if (!rwOffExp) {
+            return std::unexpected(rwOffExp.error());
+        }
+        rwFileOff = *rwOffExp;
+        rwVaddr = kBaseVaddr + rwFileOff;
+    }
+
+    // Section indices: [0]=NULL, [1]=.text, optional .rodata/.data/.bss, .symtab, .strtab, .debug_*, .shstrtab.
+    const uint16_t textShndx = 1U;
+    uint32_t nextIdx = 2U;
+    if (hasRodata) {
+        ++nextIdx;
+    }
+    if (hasData) {
+        ++nextIdx;
+    }
+    if (hasBss) {
+        ++nextIdx;
+    }
+    const uint32_t symtabIdx = nextIdx++;
+    const uint32_t strtabIdx = nextIdx++;
+    (void)symtabIdx;
+    const uint32_t debugInfoIdx = nextIdx++;
+    const uint32_t debugAbbrevIdx = nextIdx++;
+    const uint32_t debugLineIdx = nextIdx++;
+    const uint32_t debugStrIdx = nextIdx++;
+    const uint32_t shstrtabIdx = nextIdx++;
+    (void)debugInfoIdx;
+    (void)debugAbbrevIdx;
+    (void)debugLineIdx;
+    (void)debugStrIdx;
+
+    // Build .strtab and .symtab (ELF rule: all STB_LOCAL entries precede STB_GLOBAL entries).
+    std::vector<uint8_t> strtab;
+    strtab.push_back(0U);
+    std::vector<uint8_t> symtab;
+    symtab.resize(kSymSize, 0U); // Index 0 = STN_UNDEF.
+
+    auto appendSym = [&](const ElfFuncSymbol& sym, uint8_t binding) {
+        const uint32_t nameOff = static_cast<uint32_t>(strtab.size());
+        for (char c : sym.name) {
+            const uint8_t b = static_cast<uint8_t>(c);
+            strtab.push_back(b == 0U ? static_cast<uint8_t>('?') : b);
+        }
+        strtab.push_back(0U);
+
+        pushU32Le(symtab, nameOff);
+        symtab.push_back(static_cast<uint8_t>((binding << 4U) | kSttFunc));
+        symtab.push_back(0U); // st_other = STV_DEFAULT
+        pushU16Le(symtab, textShndx);
+        pushU64Le(symtab, textVaddr + sym.textOffset);
+        pushU64Le(symtab, sym.size);
+    };
+
+    uint32_t firstGlobalSym = 1U;
+    for (const auto& sym : debugSecs.funcSymbols) {
+        if (!sym.isGlobal) {
+            appendSym(sym, kStbLocal);
+            ++firstGlobalSym;
+        }
+    }
+    for (const auto& sym : debugSecs.funcSymbols) {
+        if (sym.isGlobal) {
+            appendSym(sym, kStbGlobal);
+        }
+    }
+
+    // Build .shstrtab.
+    std::vector<uint8_t> shstrtab;
+    shstrtab.push_back(0U);
+    auto addShName = [&](std::string_view name) -> uint32_t {
+        const uint32_t off = static_cast<uint32_t>(shstrtab.size());
+        for (char c : name) {
+            shstrtab.push_back(static_cast<uint8_t>(c));
+        }
+        shstrtab.push_back(0U);
+        return off;
+    };
+
+    const uint32_t shnText = addShName(".text");
+    const uint32_t shnRodata = hasRodata ? addShName(".rodata") : 0U;
+    const uint32_t shnData = hasData ? addShName(".data") : 0U;
+    const uint32_t shnBss = hasBss ? addShName(".bss") : 0U;
+    const uint32_t shnSymtab = addShName(".symtab");
+    const uint32_t shnStrtab = addShName(".strtab");
+    const uint32_t shnDbgInfo = addShName(".debug_info");
+    const uint32_t shnDbgAbbrev = addShName(".debug_abbrev");
+    const uint32_t shnDbgLine = addShName(".debug_line");
+    const uint32_t shnDbgStr = addShName(".debug_str");
+    const uint32_t shnShstrtab = addShName(".shstrtab");
+
+    auto alignOut = [&](uint64_t align) {
+        if (align <= 1ULL) {
+            return;
+        }
+        const size_t rem = out.size() % static_cast<size_t>(align);
+        if (rem != 0U) {
+            out.resize(out.size() + (static_cast<size_t>(align) - rem), 0U);
+        }
+    };
+
+    alignOut(8ULL);
+    const uint64_t symtabOff = out.size();
+    out.insert(out.end(), symtab.begin(), symtab.end());
+
+    const uint64_t strtabOff = out.size();
+    out.insert(out.end(), strtab.begin(), strtab.end());
+
+    const uint64_t dbgInfoOff = out.size();
+    out.insert(out.end(), debugSecs.debugInfo.begin(), debugSecs.debugInfo.end());
+
+    const uint64_t dbgAbbrevOff = out.size();
+    out.insert(out.end(), debugSecs.debugAbbrev.begin(), debugSecs.debugAbbrev.end());
+
+    const uint64_t dbgLineOff = out.size();
+    out.insert(out.end(), debugSecs.debugLine.begin(), debugSecs.debugLine.end());
+
+    const uint64_t dbgStrOff = out.size();
+    out.insert(out.end(), debugSecs.debugStr.begin(), debugSecs.debugStr.end());
+
+    const uint64_t shstrtabOff = out.size();
+    out.insert(out.end(), shstrtab.begin(), shstrtab.end());
+
+    alignOut(8ULL);
+    const uint64_t shoff = out.size();
+
+    auto pushShdr = [&](uint32_t name, uint32_t type, uint64_t flags, uint64_t addr, uint64_t off, uint64_t sz,
+                        uint32_t link, uint32_t info, uint64_t align, uint64_t entsz) {
+        pushU32Le(out, name);
+        pushU32Le(out, type);
+        pushU64Le(out, flags);
+        pushU64Le(out, addr);
+        pushU64Le(out, off);
+        pushU64Le(out, sz);
+        pushU32Le(out, link);
+        pushU32Le(out, info);
+        pushU64Le(out, align);
+        pushU64Le(out, entsz);
+    };
+
+    pushShdr(0U, kShtNull, 0ULL, 0ULL, 0ULL, 0ULL, 0U, 0U, 0ULL, 0ULL);
+    pushShdr(shnText, kShtProgbits, kShfAlloc | kShfExecinstr, textVaddr, textFileOff, payload.text.size(), 0U, 0U,
+             16ULL, 0ULL);
+    if (hasRodata) {
+        pushShdr(shnRodata, kShtProgbits, kShfAlloc, rodataVaddr, rodataFileOff, payload.rodata.size(), 0U, 0U, 16ULL,
+                 0ULL);
+    }
+    if (hasData) {
+        pushShdr(shnData, kShtProgbits, kShfAlloc | kShfWrite, rwVaddr, rwFileOff, payload.data.size(), 0U, 0U, 8ULL,
+                 0ULL);
+    }
+    if (hasBss) {
+        pushShdr(shnBss, kShtNobits, kShfAlloc | kShfWrite, rwVaddr + payload.data.size(),
+                 rwFileOff + payload.data.size(), payload.bssSize, 0U, 0U, 8ULL, 0ULL);
+    }
+    pushShdr(shnSymtab, kShtSymtab, 0ULL, 0ULL, symtabOff, symtab.size(), strtabIdx, firstGlobalSym, 8ULL, kSymSize);
+    pushShdr(shnStrtab, kShtStrtab, 0ULL, 0ULL, strtabOff, strtab.size(), 0U, 0U, 1ULL, 0ULL);
+    pushShdr(shnDbgInfo, kShtProgbits, 0ULL, 0ULL, dbgInfoOff, debugSecs.debugInfo.size(), 0U, 0U, 1ULL, 0ULL);
+    pushShdr(shnDbgAbbrev, kShtProgbits, 0ULL, 0ULL, dbgAbbrevOff, debugSecs.debugAbbrev.size(), 0U, 0U, 1ULL, 0ULL);
+    pushShdr(shnDbgLine, kShtProgbits, 0ULL, 0ULL, dbgLineOff, debugSecs.debugLine.size(), 0U, 0U, 1ULL, 0ULL);
+    pushShdr(shnDbgStr, kShtProgbits, 0ULL, 0ULL, dbgStrOff, debugSecs.debugStr.size(), 0U, 0U, 1ULL, 0ULL);
+    pushShdr(shnShstrtab, kShtStrtab, 0ULL, 0ULL, shstrtabOff, shstrtab.size(), 0U, 0U, 1ULL, 0ULL);
+
+    // Patch Elf64_Ehdr fields: e_shoff (offset 40), e_shentsize (58), e_shnum (60), e_shstrndx (62).
+    patchU32Le(out, 40U, static_cast<uint32_t>(shoff & 0xFFFFFFFFULL));
+    patchU32Le(out, 44U, static_cast<uint32_t>((shoff >> 32U) & 0xFFFFFFFFULL));
+    out[58U] = static_cast<uint8_t>(kShdrSize & 0xFFU);
+    out[59U] = static_cast<uint8_t>((kShdrSize >> 8U) & 0xFFU);
+    const uint16_t shnum = static_cast<uint16_t>(nextIdx);
+    out[60U] = static_cast<uint8_t>(shnum & 0xFFU);
+    out[61U] = static_cast<uint8_t>((shnum >> 8U) & 0xFFU);
+    const uint16_t shstrndx = static_cast<uint16_t>(shstrtabIdx);
+    out[62U] = static_cast<uint8_t>(shstrndx & 0xFFU);
+    out[63U] = static_cast<uint8_t>((shstrndx >> 8U) & 0xFFU);
+
+    return out;
+}
+
 std::expected<std::vector<uint8_t>, std::string> buildElf64FreeBsdExecutable(const MachineCodePayload& payload)
 {
     return buildElf64Executable(payload, ElfOsAbi::FreeBsd);

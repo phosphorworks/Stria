@@ -8,6 +8,7 @@ module emit_native
 import ast
 import captures
 import diag
+import dwarf5
 import emit_native_abi
 import emit_native_analysis
 import emit_native_containers
@@ -239,6 +240,7 @@ pub struct NativeLinkOptions {
     rpaths: Vec[String],
     dynamic_linker: String,
     force_dynamic: bool,
+    emit_debug_info: bool,
 }
 
 pub fn default_native_link_options() -> NativeLinkOptions needs Alloc {
@@ -247,6 +249,7 @@ pub fn default_native_link_options() -> NativeLinkOptions needs Alloc {
         rpaths: Vec.[String].new(),
         dynamic_linker: String.new(),
         force_dynamic: false,
+        emit_debug_info: false,
     }
 }
 
@@ -12994,6 +12997,9 @@ fn emit_expr(
         return emit_move_or_expr(inout em, pool, sr, rm, strings, id, inout diags)
     }
     if nk == ast.NODE_CALL_EXPR {
+        if em.emit_debug_info and (em.inline_depth == 0u32) {
+            emit_native_model.record_debug_line(inout em, ast.span_of(pool, id), true)
+        }
         let ctk = emit_native_model.node_tk(sr, id)
         if ((ctk == sema.TGT_SLICE_LEN) or (ctk == sema.TGT_VEC_LEN) or (ctk == sema.TGT_STRING_LEN) or
             (ctk == sema.TGT_TABLE_LEN)) and emit_native_analysis.try_emit_gvn_hit(inout em, pool, sr, strings, id) {
@@ -16310,6 +16316,9 @@ fn emit_stmt(
 ) -> bool needs Alloc {
     let si = usize.from(st)
     let k = pool.kinds[si]
+    if em.emit_debug_info and (em.inline_depth == 0u32) {
+        emit_native_model.record_debug_line(inout em, ast.span_of(pool, st), true)
+    }
     var assign_lid: u32 = 0u32
     var assign_alias_lid: u32 = 0u32
     var assign_new_r = native_bce.int_range_invalid()
@@ -18263,7 +18272,7 @@ fn emit_block_range(
     loop {
         if i >= st_c { break }
         // Coalesce 3 adjacent proven constant u8 writes `s[pos]=c0; s[pos+%1]=c1; s[pos+%2]=c2` into 1 word + 1 byte store.
-        if (i + 2u32) < st_c {
+        if (!em.emit_debug_info) and ((i + 2u32) < st_c) {
             let c0 = emit_native_analysis.try_match_const_u8_slice_store(em, pool, sr, strings, emit_native_model.list_item(pool, st_s, i))
             if c0.matched and (c0.off == 0u64) and (usize.from(c0.idx_lid) < Vec.len(em.local_reg)) and
                 (em.local_reg[usize.from(c0.idx_lid)] != emit_native_model.REG_NONE) and
@@ -18293,7 +18302,7 @@ fn emit_block_range(
         let is_last = (i + 1u32) == st_c
         let st_want = is_last and has_tail_val
         // Eliminate dead stores to non-escaping locals or SROA fields overwritten before any read.
-        if (!st_want) and (em.inline_depth == 0u32) {
+        if (!em.emit_debug_info) and (!st_want) and (em.inline_depth == 0u32) {
             let dse = rvsdg_native.check_dead_store_in_block(
                 pool, sr, em.sroa_kind, em.local_captured, em.local_is_ptr, st_s, st_c, i,
             )
@@ -19027,8 +19036,29 @@ fn emit_function(
     let ret_ty = emit_native_model.unwrap_distinct(sr.types, sr.fns[fidx].return_type)
     let err_ty = sr.fns[fidx].error_type
 
+    if em.emit_debug_info {
+        Vec.clear(inout em.cur_dbg_lines)
+        Vec.clear(inout em.cur_dbg_local_ids)
+        em.cur_dbg_pending_prologue_end = false
+    }
+
     let pro = emit_native_abi.emit_function_prologue_and_params(inout em, pool, sr, strings, inline_info, fidx, inout diags)
     if !pro.ok { return false }
+
+    let fn_code_start = em.cb.labels[usize.from(em.fn_labels[fidx])]
+    let decl_span = ast.span_of(pool, decl)
+    if em.emit_debug_info {
+        Vec.push(
+            inout em.cur_dbg_lines,
+            dwarf5.DwarfLineEntry.{
+                code_offset: fn_code_start,
+                span: decl_span,
+                is_stmt: true,
+                prologue_end: false,
+            },
+        )
+        em.cur_dbg_pending_prologue_end = true
+    }
 
     if !emit_fn_requires_checks(inout em, pool, sr, rm, strings, fidx, inout diags) {
         return false
@@ -19037,7 +19067,7 @@ fn emit_function(
     let want_tail = !emit_native_model.is_unit_or_never(sr.types, ret_ty)
     let has_ens = Vec.len(sr.fns[fidx].ensures_exprs) > 0usize
     let ret_is_agg_fn = emit_native_model.is_aggregate(sr.types, ret_ty)
-    em.cur_tail_pos = (err_ty == types.TY_ERROR) and (!has_ens) and (!ret_is_agg_fn) and (Vec.len(em.cleanups) == 0usize)
+    em.cur_tail_pos = (!em.emit_debug_info) and (err_ty == types.TY_ERROR) and (!has_ens) and (!ret_is_agg_fn) and (Vec.len(em.cleanups) == 0usize)
     em.last_emitted_tailcall = false
     if (err_ty == types.TY_ERROR) and want_tail and ret_is_agg_fn and (em.cur_sret_slot != 0) {
         em.dest_mode = 2u8
@@ -19110,7 +19140,98 @@ fn emit_function(
         emit_cleanups_down_to(inout em, pool, sr, rm, strings, 0u32, inout diags)
     }
 
+    if em.emit_debug_info and em.cur_dbg_pending_prologue_end {
+        emit_native_model.record_debug_line(inout em, decl_span, true)
+    }
+
     emit_native_abi.emit_function_epilogue(inout em, pro.frame_patch_off, pro.saved_n)
+
+    if em.emit_debug_info {
+        let fn_code_end = u32.trunc(Vec.len(em.cb.bytes))
+        let fn_name = intern.get(strings, sr.fns[fidx].name)
+        let has_ret = (err_ty == types.TY_ERROR) and (!emit_native_model.is_unit_or_never(sr.types, ret_ty))
+        var vars = Vec.[dwarf5.DwarfVarInfo].new()
+        let pcount = Vec.len(sr.fns[fidx].params)
+        let total_locals = sema.local_count(sr)
+        for pi in 0usize..pcount {
+            let param = sr.fns[fidx].params[pi]
+            let lid = param.local_id
+            let li = usize.from(lid)
+            if (lid == 0u32) or (li >= total_locals) or (li >= Vec.len(em.local_slots)) {
+                continue
+            }
+            let slot = em.local_slots[li]
+            if slot == 0 {
+                continue
+            }
+            let linfo = sema.local_at(sr, li)
+            let pname = if param.name != intern.INVALID_SYM { intern.get(strings, param.name) } else { intern.get(strings, linfo.name) }
+            Vec.push(
+                inout vars,
+                dwarf5.DwarfVarInfo.{
+                    name: String.from_str(pname),
+                    ty: param.ty,
+                    span: linfo.span,
+                    rbp_offset: slot,
+                    is_param: true,
+                    is_ptr: (li < Vec.len(em.local_is_ptr)) and (em.local_is_ptr[li] != 0u8),
+                },
+            )
+        }
+        for li_idx in 0usize..Vec.len(em.cur_dbg_local_ids) {
+            let lid = em.cur_dbg_local_ids[li_idx]
+            let li = usize.from(lid)
+            if (lid == 0u32) or (li >= total_locals) or (li >= Vec.len(em.local_slots)) {
+                continue
+            }
+            let slot = em.local_slots[li]
+            if slot == 0 {
+                continue
+            }
+            var is_p = false
+            for pi in 0usize..pcount {
+                if sr.fns[fidx].params[pi].local_id == lid {
+                    is_p = true
+                    break
+                }
+            }
+            if is_p {
+                continue
+            }
+            let linfo = sema.local_at(sr, li)
+            let vname = intern.get(strings, linfo.name)
+            if Slice.len(vname) == 0usize {
+                continue
+            }
+            Vec.push(
+                inout vars,
+                dwarf5.DwarfVarInfo.{
+                    name: String.from_str(vname),
+                    ty: linfo.ty,
+                    span: linfo.span,
+                    rbp_offset: slot,
+                    is_param: false,
+                    is_ptr: (li < Vec.len(em.local_is_ptr)) and (em.local_is_ptr[li] != 0u8),
+                },
+            )
+        }
+        var lines_copy = Vec.[dwarf5.DwarfLineEntry].with_capacity(Vec.len(em.cur_dbg_lines))
+        Vec.extend_from_slice(inout lines_copy, Vec.as_slice(em.cur_dbg_lines))
+        Vec.push(
+            inout em.dbg_funcs,
+            dwarf5.DwarfFuncInfo.{
+                name: String.from_str(fn_name),
+                decl_span: decl_span,
+                code_start: fn_code_start,
+                code_end: fn_code_end,
+                return_type: ret_ty,
+                has_return_type: has_ret,
+                is_global: sr.fns[fidx].is_pub or (fidx == usize.from(sr.entry_main_fn_idx)),
+                vars: move vars,
+                lines: move lines_copy,
+            },
+        )
+    }
     true
 }
 
@@ -19581,6 +19702,7 @@ fn emit_program_native_elf64_for_os(
     in strings: intern.StringInterner,
     in sr: sema.SemaResult,
     in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
     target_os: u8,
     in link_opts: NativeLinkOptions,
     inout diags: diag.DiagBag,
@@ -19599,6 +19721,7 @@ fn emit_program_native_elf64_for_os(
     let dce = emit_native_dce.compute_dce_reachability(pool, sr, emit_native_dce.DCE_MODE_EXECUTABLE)
     let inline_info = emit_native_inline.compute_combined_inline_analysis(pool, sr, dce)
     var em = emit_native_model.new_native_emitter_for_os(sr, inline_info, target_os)
+    em.emit_debug_info = link_opts.emit_debug_info
     let fn_count = Vec.len(sr.fns)
     let const_count = Vec.len(sr.consts)
 
@@ -19939,7 +20062,48 @@ fn emit_program_native_elf64_for_os(
             runpath: move runpath_joined,
             interp_path: String.from_str(String.as_str(link_opts.dynamic_linker)),
         }
-        obj_formats.build_elf64_dynamic_executable(payload, dyn_info)
+        if em.emit_debug_info {
+            match obj_formats.elf64_dynamic_text_vaddr(payload, dyn_info) {
+                .Some(text_vaddr) => {
+                    var prim_fid = ast.span_of(pool, sr.fns[main_fi].decl_node).file_id
+                    if (prim_fid == source.INVALID_FILE) and (source.file_count(sm) >= 1u32) {
+                        prim_fid = 1u32
+                    }
+                    let start_off = em.cb.labels[usize.from(em.rt.start_lbl)]
+                    let write_off = em.cb.labels[usize.from(em.rt.write_all)]
+                    let stub_end = if write_off > start_off { write_off } else { start_off }
+                    match dwarf5.encode_dwarf5(prim_fid, start_off, stub_end, em.dbg_funcs, sm, sr.types, strings, text_vaddr) {
+                        .Some(dbg_secs) => obj_formats.build_elf64_dynamic_executable_with_debug(payload, dyn_info, dbg_secs),
+                        .None => Option.[Vec[u8]].None,
+                    }
+                }
+                .None => Option.[Vec[u8]].None,
+            }
+        } else {
+            obj_formats.build_elf64_dynamic_executable(payload, dyn_info)
+        }
+    } else if em.emit_debug_info {
+        let os_abi = if target_os == emit_native_model.TARGET_OS_FREEBSD {
+            obj_formats.ELF_OSABI_FREEBSD
+        } else {
+            obj_formats.ELF_OSABI_SYSV
+        }
+        match obj_formats.elf64_static_text_vaddr(payload, os_abi) {
+            .Some(text_vaddr) => {
+                var prim_fid = ast.span_of(pool, sr.fns[main_fi].decl_node).file_id
+                if (prim_fid == source.INVALID_FILE) and (source.file_count(sm) >= 1u32) {
+                    prim_fid = 1u32
+                }
+                let start_off = em.cb.labels[usize.from(em.rt.start_lbl)]
+                let write_off = em.cb.labels[usize.from(em.rt.write_all)]
+                let stub_end = if write_off > start_off { write_off } else { start_off }
+                match dwarf5.encode_dwarf5(prim_fid, start_off, stub_end, em.dbg_funcs, sm, sr.types, strings, text_vaddr) {
+                    .Some(dbg_secs) => obj_formats.build_elf64_executable_for_os_with_debug(payload, os_abi, dbg_secs),
+                    .None => Option.[Vec[u8]].None,
+                }
+            }
+            .None => Option.[Vec[u8]].None,
+        }
     } else if target_os == emit_native_model.TARGET_OS_FREEBSD {
         obj_formats.build_elf64_freebsd_executable(payload)
     } else {
@@ -19954,6 +20118,32 @@ fn emit_program_native_elf64_for_os(
     }
 }
 
+// Emits a Linux x86-64 ELF64 executable with custom link options and SourceMap for DWARF v5 debug info.
+pub fn emit_program_native_elf64_with_options_sm(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
+    in link_opts: NativeLinkOptions,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc {
+    emit_program_native_elf64_for_os(pool, strings, sr, rm, sm, emit_native_model.TARGET_OS_LINUX, link_opts, inout diags)
+}
+
+// Emits a FreeBSD x86-64 ELF64 executable with custom link options and SourceMap for DWARF v5 debug info.
+pub fn emit_program_native_freebsd_elf64_with_options_sm(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
+    in link_opts: NativeLinkOptions,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc {
+    emit_program_native_elf64_for_os(pool, strings, sr, rm, sm, emit_native_model.TARGET_OS_FREEBSD, link_opts, inout diags)
+}
+
 // Emits a Linux x86-64 ELF64 executable (static zero-libc by default, dynamic with Full RELRO when needed) with custom link options.
 pub fn emit_program_native_elf64_with_options(
     in pool: ast.AstPool,
@@ -19963,7 +20153,8 @@ pub fn emit_program_native_elf64_with_options(
     in link_opts: NativeLinkOptions,
     inout diags: diag.DiagBag,
 ) -> Vec[u8] needs Alloc {
-    emit_program_native_elf64_for_os(pool, strings, sr, rm, emit_native_model.TARGET_OS_LINUX, link_opts, inout diags)
+    let empty_sm = source.new()
+    emit_program_native_elf64_for_os(pool, strings, sr, rm, empty_sm, emit_native_model.TARGET_OS_LINUX, link_opts, inout diags)
 }
 
 // Emits a standalone static Linux x86-64 ELF64 executable directly from SemaResult and RvsdgModule.
@@ -19974,8 +20165,9 @@ pub fn emit_program_native_elf64(
     in rm: rvsdg.RvsdgModule,
     inout diags: diag.DiagBag,
 ) -> Vec[u8] needs Alloc {
+    let empty_sm = source.new()
     let default_opts = default_native_link_options()
-    emit_program_native_elf64_for_os(pool, strings, sr, rm, emit_native_model.TARGET_OS_LINUX, default_opts, inout diags)
+    emit_program_native_elf64_for_os(pool, strings, sr, rm, empty_sm, emit_native_model.TARGET_OS_LINUX, default_opts, inout diags)
 }
 
 // Emits a standalone static FreeBSD 14 x86-64 ELF64 executable directly from SemaResult and RvsdgModule.
@@ -19986,8 +20178,9 @@ pub fn emit_program_native_freebsd_elf64(
     in rm: rvsdg.RvsdgModule,
     inout diags: diag.DiagBag,
 ) -> Vec[u8] needs Alloc {
+    let empty_sm = source.new()
     let default_opts = default_native_link_options()
-    emit_program_native_elf64_for_os(pool, strings, sr, rm, emit_native_model.TARGET_OS_FREEBSD, default_opts, inout diags)
+    emit_program_native_elf64_for_os(pool, strings, sr, rm, empty_sm, emit_native_model.TARGET_OS_FREEBSD, default_opts, inout diags)
 }
 
 // Emits standalone x86-64 machine code payload for Win64 PE32+/COFF and SysV macOS Mach-O 64 containers.
