@@ -34,26 +34,7 @@ using StriaTest::runCommand;
 bool buildConformanceC11Program(const std::filesystem::path& cPath, const std::string& cc,
                                 const std::filesystem::path& outBin, std::string& errOut)
 {
-    std::vector<std::string> args = {
-        cc,
-        "-std=c11",
-        "-Wall",
-        "-Wextra",
-        "-Wpedantic",
-        "-Werror",
-        StriaSelfHost::kSanitizersActive ? "-O1" : "-O2",
-        cPath.string(),
-        "-o",
-        outBin.string(),
-        "-lm",
-    };
-    StriaSelfHost::addActiveSanitizerFlags(args);
-    const ProcResult res = runCommand(args);
-    if (res.exitCode != 0 || !res.stderrText.empty()) {
-        errOut = res.stderrText;
-        return false;
-    }
-    return true;
+    return StriaSelfHost::buildStandaloneProgram(cPath, cc, outBin, errOut);
 }
 
 std::string stdDirStr()
@@ -81,33 +62,28 @@ const std::vector<const char*>& checkMatrixModules()
 
 void verifyCheckMatrix(const std::string& compilerBin)
 {
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDirStr());
     const std::filesystem::path stdRoot = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-
-    for (const char* relMod : checkMatrixModules()) {
-        const auto modPath = stdRoot / relMod;
-        std::error_code ec;
-        const bool exists = std::filesystem::exists(modPath, ec) && !ec;
-        EXPECT_TRUE(exists) << modPath.string();
-        if (!exists) {
-            continue;
-        }
-        for (const char* target : crossOsTargets()) {
-            SCOPED_TRACE(std::string(relMod) + " @ " + target);
-            const ProcResult res = runCommand({
-                compilerBin,
-                "check",
-                "--no-cache",
-                "--json",
-                "--target",
-                target,
-                modPath.string(),
-            });
-            EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-            EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-            EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << res.stdoutText;
-            EXPECT_NE(res.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << res.stdoutText;
-        }
+    std::vector<std::string> mods;
+    for (const char* m : checkMatrixModules()) {
+        mods.emplace_back(m);
+    }
+    std::vector<std::string> tgts;
+    for (const char* t : crossOsTargets()) {
+        tgts.emplace_back(t);
+    }
+    const auto outcome = StriaSelfHost::checkStdModuleMatrix(compilerBin, stdRoot, mods, tgts);
+    for (const auto& missing : outcome.missingModules) {
+        ADD_FAILURE() << "missing std module: " << missing;
+    }
+    ASSERT_EQ(outcome.targets.size(), tgts.size());
+    for (const auto& tc : outcome.targets) {
+        SCOPED_TRACE(tc.target);
+        EXPECT_EQ(tc.result.exitCode, 0) << "stdout:\n"
+                                         << tc.result.stdoutText << "\nstderr:\n"
+                                         << tc.result.stderrText;
+        EXPECT_TRUE(tc.result.stderrText.empty()) << tc.result.stderrText;
+        EXPECT_NE(tc.result.stdoutText.find("\"ok\":true"), std::string::npos) << tc.result.stdoutText;
+        EXPECT_NE(tc.result.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << tc.result.stdoutText;
     }
 }
 
@@ -1577,24 +1553,43 @@ TEST(StdCryptoTlsX509ConformanceTest, BootstrapC11EndToEndCryptoTlsX509Conforman
 
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        const std::string tag = safeCompilerTag(compilers[i], i);
-        SCOPED_TRACE("bootstrap-c11-" + tag);
-        const auto binPath = guard.path() / ("conformance_bs_" + tag);
+    struct CcOutcome
+    {
+        std::string tag;
+        bool built = false;
         std::string buildErr;
-        const bool built = buildConformanceC11Program(cPath, compilers[i], binPath, buildErr);
-        EXPECT_TRUE(built) << compilers[i] << ":\n" << buildErr;
-        if (!built) {
+        bool ran = false;
+        ProcResult execRes;
+    };
+    std::vector<CcOutcome> ccOutcomes(compilers.size());
+    StriaTest::runInParallel(
+        compilers.size(),
+        [&](size_t i) {
+            auto& out = ccOutcomes[i];
+            out.tag = safeCompilerTag(compilers[i], i);
+            const auto binPath = guard.path() / ("conformance_bs_" + out.tag);
+            out.built = buildConformanceC11Program(cPath, compilers[i], binPath, out.buildErr);
+            if (!out.built) {
+                return;
+            }
+            // Under sanitizers, run the first compiler here and the last compiler in the self-hosted test.
+            if (StriaSelfHost::kSanitizersActive && i != 0U) {
+                return;
+            }
+            out.ran = true;
+            out.execRes = runCommand({binPath.string()});
+        },
+        2U);
+    for (size_t i = 0; i < compilers.size(); ++i) {
+        const auto& out = ccOutcomes[i];
+        SCOPED_TRACE("bootstrap-c11-" + out.tag);
+        EXPECT_TRUE(out.built) << compilers[i] << ":\n" << out.buildErr;
+        if (!out.built || !out.ran) {
             continue;
         }
-        // Under sanitizers, run the first compiler here and the last compiler in the self-hosted test.
-        if (StriaSelfHost::kSanitizersActive && i != 0U) {
-            continue;
-        }
-        const ProcResult execRes = runCommand({binPath.string()});
-        EXPECT_EQ(execRes.exitCode, 0) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_TRUE(execRes.stderrText.empty()) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_EQ(execRes.stdoutText, "crypto tls x509 conformance ok\n") << compilers[i];
+        EXPECT_EQ(out.execRes.exitCode, 0) << compilers[i] << ":\n" << out.execRes.stderrText;
+        EXPECT_TRUE(out.execRes.stderrText.empty()) << compilers[i] << ":\n" << out.execRes.stderrText;
+        EXPECT_EQ(out.execRes.stdoutText, "crypto tls x509 conformance ok\n") << compilers[i];
     }
 }
 
@@ -1820,48 +1815,90 @@ TEST(StdCryptoTlsX509ConformanceTest, SelfHostC11AndNativeElf64EndToEndCryptoTls
     const auto nativeBin = guard.path() / "conformance_native";
     ASSERT_TRUE(StriaTest::writeTextFile(mainPath, conformanceProgram()));
 
-    const ProcResult emitRes =
-        runCommand({selfHost->native.string(), "emit-c", mainPath.string(), "-o", cPath.string()});
+    const std::vector<StriaTest::EnvOverride> stdEnv = {
+        {"STRIA_STD_DIR", stdDirStr()},
+        {"SSL_CERT_FILE", std::nullopt},
+        {"SSL_CERT_DIR", std::nullopt},
+    };
+    const std::vector<StriaTest::EnvOverride> nativeBuildEnv = {
+        {"STRIA_STD_DIR", stdDirStr()},
+        {"SSL_CERT_FILE", std::nullopt},
+        {"SSL_CERT_DIR", std::nullopt},
+        {"PATH", std::string{}},
+    };
+
+    struct CcOutcome
+    {
+        std::string tag;
+        bool built = false;
+        std::string buildErr;
+        bool ran = false;
+        ProcResult execRes;
+    };
+    std::vector<CcOutcome> ccOutcomes(compilers.size());
+    ProcResult emitRes;
+    ProcResult nativeBuild;
+    ProcResult nativeRun;
+
+    // Run C11 emission + compilation/execution in parallel with native ELF64 build + execution.
+    StriaTest::runInParallel(
+        2U,
+        [&](size_t lane) {
+            if (lane == 0U) {
+                emitRes = StriaTest::runCommandWithEnv(
+                    {selfHost->native.string(), "emit-c", mainPath.string(), "-o", cPath.string()}, stdEnv);
+                if (emitRes.exitCode != 0) {
+                    return;
+                }
+                StriaTest::runInParallel(
+                    compilers.size(),
+                    [&](size_t i) {
+                        auto& out = ccOutcomes[i];
+                        out.tag = safeCompilerTag(compilers[i], i);
+                        const auto binPath = guard.path() / ("conformance_sh_" + out.tag);
+                        out.built = buildConformanceC11Program(cPath, compilers[i], binPath, out.buildErr);
+                        if (!out.built) {
+                            return;
+                        }
+                        // Under sanitizers, run the last compiler here so both GCC and Clang execute RSA under ASan.
+                        if (StriaSelfHost::kSanitizersActive && i + 1U != compilers.size()) {
+                            return;
+                        }
+                        out.ran = true;
+                        out.execRes = StriaTest::runCommandWithEnv({binPath.string()}, stdEnv);
+                    },
+                    2U);
+            } else {
+                nativeBuild = StriaTest::runCommandWithEnv({selfHost->native.string(), "build-native", "--no-cache",
+                                                            mainPath.string(), "-o", nativeBin.string()},
+                                                           nativeBuildEnv);
+                if (nativeBuild.exitCode == 0) {
+                    nativeRun = StriaTest::runCommandWithEnv({nativeBin.string()}, stdEnv);
+                }
+            }
+        },
+        2U);
+
     ASSERT_EQ(emitRes.exitCode, 0) << "stdout:\n" << emitRes.stdoutText << "\nstderr:\n" << emitRes.stderrText;
     EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
 
     for (size_t i = 0; i < compilers.size(); ++i) {
-        const std::string tag = safeCompilerTag(compilers[i], i);
-        SCOPED_TRACE("selfhost-c11-" + tag);
-        const auto binPath = guard.path() / ("conformance_sh_" + tag);
-        std::string buildErr;
-        const bool built = buildConformanceC11Program(cPath, compilers[i], binPath, buildErr);
-        EXPECT_TRUE(built) << compilers[i] << ":\n" << buildErr;
-        if (!built) {
+        const auto& out = ccOutcomes[i];
+        SCOPED_TRACE("selfhost-c11-" + out.tag);
+        EXPECT_TRUE(out.built) << compilers[i] << ":\n" << out.buildErr;
+        if (!out.built || !out.ran) {
             continue;
         }
-        // Under sanitizers, run the last compiler here so both GCC and Clang execute RSA under ASan.
-        if (StriaSelfHost::kSanitizersActive && i + 1U != compilers.size()) {
-            continue;
-        }
-        const ProcResult execRes = runCommand({binPath.string()});
-        EXPECT_EQ(execRes.exitCode, 0) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_TRUE(execRes.stderrText.empty()) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_EQ(execRes.stdoutText, "crypto tls x509 conformance ok\n") << compilers[i];
+        EXPECT_EQ(out.execRes.exitCode, 0) << compilers[i] << ":\n" << out.execRes.stderrText;
+        EXPECT_TRUE(out.execRes.stderrText.empty()) << compilers[i] << ":\n" << out.execRes.stderrText;
+        EXPECT_EQ(out.execRes.stdoutText, "crypto tls x509 conformance ok\n") << compilers[i];
     }
 
-    {
-        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
-        const ProcResult nativeBuild = runCommand({
-            selfHost->native.string(),
-            "build-native",
-            "--no-cache",
-            mainPath.string(),
-            "-o",
-            nativeBin.string(),
-        });
-        ASSERT_EQ(nativeBuild.exitCode, 0) << "stdout:\n"
-                                           << nativeBuild.stdoutText << "\nstderr:\n"
-                                           << nativeBuild.stderrText;
-        EXPECT_TRUE(nativeBuild.stderrText.empty()) << nativeBuild.stderrText;
-    }
+    ASSERT_EQ(nativeBuild.exitCode, 0) << "stdout:\n"
+                                       << nativeBuild.stdoutText << "\nstderr:\n"
+                                       << nativeBuild.stderrText;
+    EXPECT_TRUE(nativeBuild.stderrText.empty()) << nativeBuild.stderrText;
 
-    const ProcResult nativeRun = runCommand({nativeBin.string()});
     EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stderrText;
     EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
     EXPECT_EQ(nativeRun.stdoutText, "crypto tls x509 conformance ok\n");

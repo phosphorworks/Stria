@@ -106,31 +106,28 @@ fn main() -> i32 {
 
 void verifyCheckMatrix(const std::string& compilerBin)
 {
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDirStr());
     const std::filesystem::path stdRoot = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-
+    std::vector<std::string> mods;
     for (const char* relMod : allVerifiedStdModules()) {
-        const auto modPath = stdRoot / relMod;
-        EXPECT_TRUE(std::filesystem::exists(modPath)) << modPath.string();
-        if (!std::filesystem::exists(modPath)) {
-            continue;
-        }
-        for (const char* target : crossOsTargets()) {
-            SCOPED_TRACE(std::string(relMod) + " @ " + target);
-            const ProcResult res = runCommand({
-                compilerBin,
-                "check",
-                "--no-cache",
-                "--json",
-                "--target",
-                target,
-                modPath.string(),
-            });
-            EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-            EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-            EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << res.stdoutText;
-            EXPECT_NE(res.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << res.stdoutText;
-        }
+        mods.emplace_back(relMod);
+    }
+    std::vector<std::string> tgts;
+    for (const char* target : crossOsTargets()) {
+        tgts.emplace_back(target);
+    }
+    const auto outcome = StriaSelfHost::checkStdModuleMatrix(compilerBin, stdRoot, mods, tgts);
+    for (const auto& missing : outcome.missingModules) {
+        ADD_FAILURE() << "missing std module: " << missing;
+    }
+    ASSERT_EQ(outcome.targets.size(), tgts.size());
+    for (const auto& tc : outcome.targets) {
+        SCOPED_TRACE(tc.target);
+        EXPECT_EQ(tc.result.exitCode, 0) << "stdout:\n"
+                                         << tc.result.stdoutText << "\nstderr:\n"
+                                         << tc.result.stderrText;
+        EXPECT_TRUE(tc.result.stderrText.empty()) << tc.result.stderrText;
+        EXPECT_NE(tc.result.stdoutText.find("\"ok\":true"), std::string::npos) << tc.result.stdoutText;
+        EXPECT_NE(tc.result.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << tc.result.stdoutText;
     }
 }
 

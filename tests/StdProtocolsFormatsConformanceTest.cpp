@@ -1154,41 +1154,31 @@ fn main() needs Alloc {
 
 void checkSevenTargetMatrix(const std::string& compilerBin, const std::string& stdDir)
 {
+    std::vector<std::string> mods;
     for (const char* mod : kConformanceModules) {
-        const std::string fullPath = (std::filesystem::path(stdDir) / mod).string();
-        for (const char* triple : kAllSevenTargetTriples) {
-            SCOPED_TRACE(compilerBin + " check " + mod + " @ " + triple);
-            const ProcResult res = runCommand({
-                compilerBin,
-                "check",
-                "--no-cache",
-                "--json",
-                "--target",
-                triple,
-                fullPath,
-            });
-            EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-            EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-            EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << res.stdoutText;
-            EXPECT_NE(res.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << res.stdoutText;
-        }
+        mods.emplace_back(mod);
     }
+    std::vector<std::string> targets;
+    for (const char* triple : kAllSevenTargetTriples) {
+        targets.emplace_back(triple);
+    }
+    std::vector<std::pair<std::string, std::string>> osExtras;
     for (const OsTargetCheck& check : kOsModuleChecks) {
-        const std::string fullPath = (std::filesystem::path(stdDir) / check.modulePath).string();
-        SCOPED_TRACE(compilerBin + " check " + check.modulePath + " @ " + check.triple);
-        const ProcResult res = runCommand({
-            compilerBin,
-            "check",
-            "--no-cache",
-            "--json",
-            "--target",
-            check.triple,
-            fullPath,
-        });
-        EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-        EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-        EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << res.stdoutText;
+        osExtras.emplace_back(check.modulePath, check.triple);
+    }
+    const auto outcome = StriaSelfHost::checkStdModuleMatrix(compilerBin, stdDir, mods, targets, osExtras);
+    for (const auto& missing : outcome.missingModules) {
+        ADD_FAILURE() << "missing std module: " << missing;
+    }
+    ASSERT_EQ(outcome.targets.size(), targets.size());
+    for (const auto& tc : outcome.targets) {
+        SCOPED_TRACE(compilerBin + " check @ " + tc.target);
+        EXPECT_EQ(tc.result.exitCode, 0) << "stdout:\n"
+                                         << tc.result.stdoutText << "\nstderr:\n"
+                                         << tc.result.stderrText;
+        EXPECT_TRUE(tc.result.stderrText.empty()) << tc.result.stderrText;
+        EXPECT_NE(tc.result.stdoutText.find("\"ok\":true"), std::string::npos) << tc.result.stdoutText;
+        EXPECT_NE(tc.result.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << tc.result.stdoutText;
     }
 }
 
@@ -1221,20 +1211,22 @@ TEST(StdProtocolsFormatsConformanceTest, BootstrapSevenTargetsAndEndToEnd)
 
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        const std::string ccTag = std::filesystem::path(compilers[i]).filename().string();
+    std::vector<std::string> threadFlags;
+#if !defined(_WIN32)
+    threadFlags.emplace_back("-pthread");
+#endif
+    const auto runs =
+        StriaSelfHost::buildAndRunStrictC11Parallel(cPath, guard.path(), "conf_boot", compilers, threadFlags);
+    for (const auto& r : runs) {
+        const std::string ccTag = std::filesystem::path(r.compiler).filename().string();
         SCOPED_TRACE(ccTag);
-        const auto binPath = guard.path() / ("conf_boot_" + ccTag + "_" + std::to_string(i));
-        std::string buildErr;
-        const bool built = buildThreadedProgram(cPath, compilers[i], binPath, buildErr);
-        EXPECT_TRUE(built) << ccTag << ":\n" << buildErr;
-        if (!built) {
+        EXPECT_TRUE(r.built) << ccTag << ":\n" << r.buildErr;
+        if (!r.built) {
             continue;
         }
-        const ProcResult execRes = runCommand({binPath.string()});
-        EXPECT_EQ(execRes.exitCode, 0) << ccTag << ":\n" << execRes.stderrText;
-        EXPECT_TRUE(execRes.stderrText.empty()) << ccTag << ":\n" << execRes.stderrText;
-        EXPECT_EQ(execRes.stdoutText, "protocols-formats-conformance-ok\n") << ccTag;
+        EXPECT_EQ(r.runRes.exitCode, 0) << ccTag << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << ccTag << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, "protocols-formats-conformance-ok\n") << ccTag;
     }
 
     // Verify live lz4 preset-dictionary interoperability when lz4 is on PATH.

@@ -1,0 +1,64 @@
+# SPDX-FileCopyrightText: 2026 Phosphor Works Team
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Assign CTest COST hints so longest-processing-time scheduling launches heavy tests first on CI runners.
+# This also warms the shared self-hosted compiler cache before tests that verify cache reuse.
+# CTest silently ignores set_tests_properties for tests not registered on the current platform.
+
+# Launch fixed-point self-compilation first so it overlaps with the suite and
+# populates the shared self-host cache before SharedSelfHostCacheBuildsAndReusesGen2AndNative.
+set_tests_properties("SelfHostBootstrapTest.FixedPointSelfCompilationMatchesByteForByte" PROPERTIES COST 500)
+set_tests_properties("SelfHostBootstrapTest.SharedSelfHostCacheBuildsAndReusesGen2AndNative" PROPERTIES COST 5)
+
+# Heaviest end-to-end conformance and protocol suites
+set_tests_properties("StdCryptoTlsX509ConformanceTest.BootstrapC11EndToEndCryptoTlsX509Conformance" PROPERTIES COST 120)
+set_tests_properties("StdCryptoTlsX509ConformanceTest.SelfHostC11AndNativeElf64EndToEndCryptoTlsX509Conformance" PROPERTIES COST 120)
+set_tests_properties("StdNetProtocolsTest.HttpWsUrlClientEndToEndAllThreeBackends" PROPERTIES COST 110)
+set_tests_properties("StdNetProtocolsTest.CombinedProgramRunsUnderStriaRunAndStrictC11" PROPERTIES COST 105)
+set_tests_properties("StdTls13X509FullSpecTest.BootstrapC11EndToEndX509AndTls13FullSpec" PROPERTIES COST 100)
+set_tests_properties("StdTls13X509FullSpecTest.SelfHostC11AndNativeElf64EndToEndX509AndTls13FullSpec" PROPERTIES COST 100)
+set_tests_properties("StdProtocolsFormatsConformanceTest.BootstrapSevenTargetsAndEndToEnd" PROPERTIES COST 95)
+set_tests_properties("StdCryptoTest.Tls13X509P256Asn1EndToEndRunsOnCAndNativeBackends" PROPERTIES COST 90)
+set_tests_properties("StdCryptoTest.EndToEndCryptoPipelineRunsCleanlyUnderStrictC11AndSanitizers" PROPERTIES COST 90)
+set_tests_properties("StdCryptoRsaP384Test.BootstrapC11EndToEndRsaAndP384" PROPERTIES COST 85)
+set_tests_properties("StdCryptoRsaP384Test.SelfHostC11AndNativeElf64EndToEndRsaAndP384" PROPERTIES COST 85)
+
+# Multi-backend parity, interop, and large C11 suites
+set_tests_properties("StdCompressArchiveFullSpecTest.CrossToolInteropWithPythonAndZstdCli" PROPERTIES COST 80)
+set_tests_properties("StdCompressUuidTest.CrossInteropWithSystemPythonZlibGzipAndZstd" PROPERTIES COST 80)
+set_tests_properties("StdCompressUuidTest.CrossInteropTarAndZipWithSystemPython" PROPERTIES COST 75)
+set_tests_properties("StdPathPerfUuidTest.CombinedProgramRunsCleanlyUnderBootstrapC11" PROPERTIES COST 75)
+set_tests_properties("TraitsImplTest.CppCompilerPositiveAndStrictC11" PROPERTIES COST 70)
+set_tests_properties("NativeTargetsTest.BoidsFlagshipDemoWasmNativeAndC11Parity" PROPERTIES COST 70)
+set_tests_properties("StdUnicodeTomlBigintTest.CombinedProgramRunsUnderStriaRunAndStrictC11" PROPERTIES COST 65)
+set_tests_properties("StdUnicodeTomlBigintTest.StdJsonAndTomlInlineTestsPassAllBackends" PROPERTIES COST 65)
+set_tests_properties("StdSysFoundationsTest.ScopedWithAllocRunsAllStandardAllocatorsNestedExitsAndOomAcrossC11AndNative" PROPERTIES COST 65)
+set_tests_properties("BuiltinsCompletenessTest.BootstrapCompilerParity" PROPERTIES COST 60)
+set_tests_properties("BuiltinsCompletenessTest.SelfHostC11Parity" PROPERTIES COST 60)
+set_tests_properties("StdOsRaceTest.HermeticMemFsWithCapabilityHandlerRunsCleanlyUnderStrictC11" PROPERTIES COST 60)
+set_tests_properties("UnifiedWorkstealingPoolTest.EmittedC11PassesAsanAndUbsanCleanlyOnGccAndClang" PROPERTIES COST 60)
+set_tests_properties("NativeX86BackendTest.SysIntrinsicsQuarantinedAndStdLinuxPassesUnderC11" PROPERTIES COST 55)
+set_tests_properties("NativeX86BackendTest.SysAtomicsRawCopyAndSignalFlagsC11AndNative" PROPERTIES COST 55)
+set_tests_properties("NativeX86BackendTest.NativeSelfHostingFixedPointAndExamples" PROPERTIES COST 55)
+set_tests_properties("StdOrderedLogPerfTest.TimeCivilLayersLogAndEncodingsThreeBackendParity" PROPERTIES COST 55)
+set_tests_properties("StdOrderedLogPerfTest.LogStderrSinkAndMonotonicClockWorkOnLinux" PROPERTIES COST 50)
+set_tests_properties("StdCrossOsSysLogTest.LogStructuredJsonRfc3339FilterStreamAndCapLogAcrossAllBackends" PROPERTIES COST 50)
+set_tests_properties("StdCrossOsNetProcSysTest.AllElevenModulesCheckAcrossSixTargetsWithBootstrapAndSelfHost" PROPERTIES COST 50)
+set_tests_properties("StdCrossOsNetProcSysTest.TargetSpecificC11SymbolEmissionAcrossAllTargets" PROPERTIES COST 50)
+set_tests_properties("StdCrossOsFsIoSyncTest.BootstrapChecksAllFsIoTimeTempDirAndSyncModulesAcrossAllTargets" PROPERTIES COST 50)
+set_tests_properties("StdSyncTest.ThreadSpawnAndArcSemaRejectionsBothCompilers" PROPERTIES COST 50)
+set_tests_properties("StdSysIoUringProcTest.IoUringCapsAndProcessEndToEndBootstrapC11SelfHostC11AndNative" PROPERTIES COST 50)
+set_tests_properties("StdSpecTarHttpDnsCryptoTest.CombinedSpecProgramBootstrapStrictC11" PROPERTIES COST 45)
+set_tests_properties("StdSpecTarHttpDnsCryptoTest.SelfHostNativeCrossTargetsDnsTcpFallbackAndElf64" PROPERTIES COST 45)
+set_tests_properties("StdSpecSyncCollectionsCliAeadTest.CombinedProgramRunsCleanlyUnderBootstrapC11" PROPERTIES COST 45)
+set_tests_properties("StdSpecSyncCollectionsCliAeadTest.SelfHostChecksSevenTargetsAndRunsC11AndNativeElf64" PROPERTIES COST 45)
+set_tests_properties("StdSpecJsonSemverPercentUtf16Test.SelfHostChecksSevenTargetsAndRunsC11AndNativeElf64" PROPERTIES COST 45)
+set_tests_properties("StdSpecTomlSyncBigintTest.SelfHostC11AndNativeElf64EndToEndTomlDateTimeSyncAndBigint2048" PROPERTIES COST 45)
+set_tests_properties("StdSpecUnicodeRegexEncodingTest.SelfHostChecksSixTargetsAndRunsC11AndNativeElf64" PROPERTIES COST 45)
+set_tests_properties("StdUnicodeRegexConformanceTest.SelfHostChecksSevenTargetsAndRunsC11AndNativeElf64" PROPERTIES COST 45)
+set_tests_properties("StdSpscRingTest.BootstrapC11EndToEndAndMultiThreadStress" PROPERTIES COST 45)
+set_tests_properties("StdSpscRingTest.SelfHostC11EndToEndAndMultiThreadStress" PROPERTIES COST 45)
+set_tests_properties("StdCliTestingTest.StdCliCompleteDualCompilerParity" PROPERTIES COST 45)
+set_tests_properties("StdCompressUuidTest.StreamingCompressArchiveAndLeb128ThreeBackendParity" PROPERTIES COST 45)
+set_tests_properties("StdLz4CsvMimeCivilTest.CombinedProgramRunsUnderBootstrapC11" PROPERTIES COST 45)
+set_tests_properties("ClosuresFfiStdTest.RunsExampleEndToEndWithStrictGccAndClangAndAsanUbsan" PROPERTIES COST 45)

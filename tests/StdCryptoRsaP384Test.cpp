@@ -46,31 +46,28 @@ const std::vector<const char*>& checkMatrixModules()
 
 void verifyCheckMatrix(const std::string& compilerBin)
 {
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDirStr());
     const std::filesystem::path stdRoot = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-
+    std::vector<std::string> mods;
     for (const char* relMod : checkMatrixModules()) {
-        const auto modPath = stdRoot / relMod;
-        EXPECT_TRUE(std::filesystem::exists(modPath)) << modPath.string();
-        if (!std::filesystem::exists(modPath)) {
-            continue;
-        }
-        for (const char* target : crossOsTargets()) {
-            SCOPED_TRACE(std::string(relMod) + " @ " + target);
-            const ProcResult res = runCommand({
-                compilerBin,
-                "check",
-                "--no-cache",
-                "--json",
-                "--target",
-                target,
-                modPath.string(),
-            });
-            EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-            EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-            EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << res.stdoutText;
-            EXPECT_NE(res.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << res.stdoutText;
-        }
+        mods.emplace_back(relMod);
+    }
+    std::vector<std::string> tgts;
+    for (const char* target : crossOsTargets()) {
+        tgts.emplace_back(target);
+    }
+    const auto outcome = StriaSelfHost::checkStdModuleMatrix(compilerBin, stdRoot, mods, tgts);
+    for (const auto& missing : outcome.missingModules) {
+        ADD_FAILURE() << "missing std module: " << missing;
+    }
+    ASSERT_EQ(outcome.targets.size(), tgts.size());
+    for (const auto& tc : outcome.targets) {
+        SCOPED_TRACE(tc.target);
+        EXPECT_EQ(tc.result.exitCode, 0) << "stdout:\n"
+                                         << tc.result.stdoutText << "\nstderr:\n"
+                                         << tc.result.stderrText;
+        EXPECT_TRUE(tc.result.stderrText.empty()) << tc.result.stderrText;
+        EXPECT_NE(tc.result.stdoutText.find("\"ok\":true"), std::string::npos) << tc.result.stdoutText;
+        EXPECT_NE(tc.result.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << tc.result.stdoutText;
     }
 }
 
@@ -338,19 +335,16 @@ TEST(StdCryptoRsaP384Test, BootstrapC11EndToEndRsaAndP384)
 
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        SCOPED_TRACE(compilers[i]);
-        const auto binPath = guard.path() / ("rsa_p384_boot_cc_" + std::to_string(i));
-        std::string buildErr;
-        const bool built = buildStandaloneProgram(cPath, compilers[i], binPath, buildErr);
-        EXPECT_TRUE(built) << compilers[i] << ":\n" << buildErr;
-        if (!built) {
+    const auto runs = StriaSelfHost::buildAndRunStrictC11Parallel(cPath, guard.path(), "rsa_p384_boot_cc", compilers);
+    for (const auto& r : runs) {
+        SCOPED_TRACE(r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
             continue;
         }
-        const ProcResult execRes = runCommand({binPath.string()});
-        EXPECT_EQ(execRes.exitCode, 0) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_TRUE(execRes.stderrText.empty()) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_EQ(execRes.stdoutText, "rsa p384 ok\n") << compilers[i];
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, "rsa p384 ok\n") << r.compiler;
     }
 }
 
@@ -528,24 +522,22 @@ TEST(StdCryptoRsaP384Test, SelfHostInlineTestsPassForRsaAndP384)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDirStr());
     const std::filesystem::path stdRoot = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-    static constexpr const char* kInlineMods[] = {
+    const std::vector<std::string> inlineMods = {
         "crypto/rsa.stria",
         "crypto/p384.stria",
     };
 
-    for (const char* relMod : kInlineMods) {
+    const ProcResult res = StriaSelfHost::runStdModuleBatchInlineTests(selfHost->native.string(), stdRoot, inlineMods,
+                                                                       {"--backend=native"}, {}, true);
+    ASSERT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
+    EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+    EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find(", 0 failed"), std::string::npos) << res.stdoutText;
+    for (const auto& relMod : inlineMods) {
         SCOPED_TRACE(relMod);
-        std::string modStem(relMod);
-        modStem.resize(modStem.size() - 6U);
-        const std::string filter = "std/" + modStem + "::";
-        const ProcResult res = StriaSelfHost::runStdModuleInlineTests(selfHost->native, stdRoot / relMod, filter);
-        EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-        EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+        const std::string filter = StriaSelfHost::stdModuleFilter(relMod);
         EXPECT_NE(res.stdoutText.find("PASS " + filter), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find(", 0 failed"), std::string::npos) << res.stdoutText;
     }
 }
 
@@ -554,7 +546,6 @@ TEST(StdCryptoRsaP384Test, SelfHostC11AndNativeElf64EndToEndRsaAndP384)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDirStr());
     const auto dir = StriaTest::makeUniqueTempDir("stria_rsa_p384_sh");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
@@ -564,45 +555,59 @@ TEST(StdCryptoRsaP384Test, SelfHostC11AndNativeElf64EndToEndRsaAndP384)
     const auto nativeBin = guard.path() / "rsa_p384_native";
     ASSERT_TRUE(StriaTest::writeTextFile(mainPath, kCombinedRsaP384Program));
 
-    const ProcResult emitRes =
-        runCommand({selfHost->native.string(), "emit-c", mainPath.string(), "-o", cPath.string()});
-    ASSERT_EQ(emitRes.exitCode, 0) << "stdout:\n" << emitRes.stdoutText << "\nstderr:\n" << emitRes.stderrText;
-    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
-
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        SCOPED_TRACE("selfhost-c11-" + compilers[i]);
-        const auto binPath = guard.path() / ("rsa_p384_sh_cc_" + std::to_string(i));
-        std::string buildErr;
-        const bool built = buildStandaloneProgram(cPath, compilers[i], binPath, buildErr);
-        EXPECT_TRUE(built) << compilers[i] << ":\n" << buildErr;
-        if (!built) {
+    const std::vector<StriaTest::EnvOverride> stdEnv = {
+        {"STRIA_STD_DIR", stdDirStr()},
+    };
+    const std::vector<StriaTest::EnvOverride> nativeEnv = {
+        {"STRIA_STD_DIR", stdDirStr()},
+        {"PATH", std::string{}},
+    };
+
+    ProcResult emitRes;
+    std::vector<StriaSelfHost::MultiCompilerC11Result> ccRuns;
+    ProcResult nativeBuild;
+    ProcResult nativeRun;
+
+    StriaTest::runInParallel(
+        2U,
+        [&](size_t lane) {
+            if (lane == 0U) {
+                emitRes = StriaTest::runCommandWithEnv(
+                    {selfHost->native.string(), "emit-c", mainPath.string(), "-o", cPath.string()}, stdEnv);
+                if (emitRes.exitCode == 0) {
+                    ccRuns =
+                        StriaSelfHost::buildAndRunStrictC11Parallel(cPath, guard.path(), "rsa_p384_sh_cc", compilers);
+                }
+            } else {
+                nativeBuild = StriaTest::runCommandWithEnv({selfHost->native.string(), "build-native", "--no-cache",
+                                                            mainPath.string(), "-o", nativeBin.string()},
+                                                           nativeEnv);
+                if (nativeBuild.exitCode == 0) {
+                    nativeRun = runCommand({nativeBin.string()});
+                }
+            }
+        },
+        2U);
+
+    ASSERT_EQ(emitRes.exitCode, 0) << "stdout:\n" << emitRes.stdoutText << "\nstderr:\n" << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+    for (const auto& r : ccRuns) {
+        SCOPED_TRACE("selfhost-c11-" + r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
             continue;
         }
-        const ProcResult execRes = runCommand({binPath.string()});
-        EXPECT_EQ(execRes.exitCode, 0) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_TRUE(execRes.stderrText.empty()) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_EQ(execRes.stdoutText, "rsa p384 ok\n") << compilers[i];
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, "rsa p384 ok\n") << r.compiler;
     }
 
-    {
-        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
-        const ProcResult nativeBuild = runCommand({
-            selfHost->native.string(),
-            "build-native",
-            "--no-cache",
-            mainPath.string(),
-            "-o",
-            nativeBin.string(),
-        });
-        ASSERT_EQ(nativeBuild.exitCode, 0) << "stdout:\n"
-                                           << nativeBuild.stdoutText << "\nstderr:\n"
-                                           << nativeBuild.stderrText;
-        EXPECT_TRUE(nativeBuild.stderrText.empty()) << nativeBuild.stderrText;
-    }
-
-    const ProcResult nativeRun = runCommand({nativeBin.string()});
+    ASSERT_EQ(nativeBuild.exitCode, 0) << "stdout:\n"
+                                       << nativeBuild.stdoutText << "\nstderr:\n"
+                                       << nativeBuild.stderrText;
+    EXPECT_TRUE(nativeBuild.stderrText.empty()) << nativeBuild.stderrText;
     EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stderrText;
     EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
     EXPECT_EQ(nativeRun.stdoutText, "rsa p384 ok\n");

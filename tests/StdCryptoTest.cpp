@@ -792,202 +792,157 @@ fn main() -> i32 needs Alloc {
 
 TEST(StdCryptoTest, InlineTestsPassForAllCryptoAndRandSubmodules)
 {
+    std::vector<std::string> modules;
+    for (const char* mod : kCryptoAndRandSubmodules) {
+        modules.emplace_back(mod);
+    }
 #if defined(__linux__) && defined(__x86_64__)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
-    const auto& stdDir = selfHost->stdDir;
+    const ProcResult res = StriaSelfHost::runStdModuleBatchInlineTests(selfHost->native.string(), selfHost->stdDir,
+                                                                       modules, {"--backend=native"}, {}, true);
 #else
     const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDir.string());
+    const ProcResult res = StriaSelfHost::runStdModuleBatchInlineTests(STRIA_BIN_PATH, stdDir, modules);
 #endif
+    ASSERT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
+    EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+    EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
     for (const char* mod : kCryptoAndRandSubmodules) {
         SCOPED_TRACE(mod);
-        std::string modRel(mod);
-        if (modRel.ends_with(".stria")) {
-            modRel.resize(modRel.size() - 6U);
-        }
-        const std::string modFilter = "std/" + modRel + "::";
+        const std::string modFilter = StriaSelfHost::stdModuleFilter(mod);
+        EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << res.stdoutText;
+    }
+}
+
+void runCryptoProgramAllBackends(std::string_view src, std::string_view expectedStdout, const char* tmpPrefix,
+                                 const char* filePrefix)
+{
+    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+    const auto dir = StriaTest::makeUniqueTempDir(tmpPrefix);
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto mainPath = guard.path() / "main.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(mainPath, src));
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
+
+    const std::vector<StriaTest::EnvOverride> stdEnv = {
+        {"STRIA_STD_DIR", stdDir.string()},
+    };
+
 #if defined(__linux__) && defined(__x86_64__)
-        const ProcResult res = StriaSelfHost::runStdModuleInlineTests(selfHost->native, stdDir / mod, modFilter);
-#else
-        const ProcResult res =
-            runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--filter", modFilter, "--no-tests=error"});
-#endif
-        EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-        if (res.exitCode != 0) {
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::vector<StriaTest::EnvOverride> nativeBuildEnv = {
+        {"STRIA_STD_DIR", stdDir.string()},
+        {"PATH", std::string{}},
+    };
+
+    ProcResult bootEmit;
+    std::vector<StriaSelfHost::MultiCompilerC11Result> bootRuns;
+    ProcResult selfEmit;
+    std::vector<StriaSelfHost::MultiCompilerC11Result> selfRuns;
+    ProcResult nativeBuild;
+    ProcResult nativeRun;
+
+    StriaTest::runInParallel(
+        3U,
+        [&](size_t lane) {
+            if (lane == 0U) {
+                const auto cPath = guard.path() / (std::string(filePrefix) + "_boot.c");
+                bootEmit = StriaTest::runCommandWithEnv(
+                    {STRIA_BIN_PATH, "emit-c", mainPath.string(), "-o", cPath.string()}, stdEnv);
+                if (bootEmit.exitCode == 0) {
+                    bootRuns = StriaSelfHost::buildAndRunStrictC11Parallel(
+                        cPath, guard.path(), std::string(filePrefix) + "_boot_cc", compilers);
+                }
+            } else if (lane == 1U) {
+                const auto selfCPath = guard.path() / (std::string(filePrefix) + "_self.c");
+                selfEmit = StriaTest::runCommandWithEnv(
+                    {selfHost->native.string(), "emit-c", mainPath.string(), "-o", selfCPath.string()}, stdEnv);
+                if (selfEmit.exitCode == 0) {
+                    selfRuns = StriaSelfHost::buildAndRunStrictC11Parallel(
+                        selfCPath, guard.path(), std::string(filePrefix) + "_self_cc", compilers);
+                }
+            } else {
+                const auto nativeBin = guard.path() / (std::string(filePrefix) + "_native");
+                nativeBuild = StriaTest::runCommandWithEnv(
+                    {selfHost->native.string(), "build-native", mainPath.string(), "-o", nativeBin.string()},
+                    nativeBuildEnv);
+                if (nativeBuild.exitCode == 0) {
+                    nativeRun = runCommand({nativeBin.string()});
+                }
+            }
+        },
+        3U);
+
+    ASSERT_EQ(bootEmit.exitCode, 0) << bootEmit.stderrText;
+    EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
+    for (const auto& r : bootRuns) {
+        SCOPED_TRACE(r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
             continue;
         }
-        EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-        EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, expectedStdout) << r.compiler;
     }
+
+    ASSERT_EQ(selfEmit.exitCode, 0) << "stdout:\n" << selfEmit.stdoutText << "\nstderr:\n" << selfEmit.stderrText;
+    EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
+    for (const auto& r : selfRuns) {
+        SCOPED_TRACE("selfhost-c11-" + r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
+            continue;
+        }
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, expectedStdout) << r.compiler;
+    }
+
+    ASSERT_EQ(nativeBuild.exitCode, 0) << "stdout:\n"
+                                       << nativeBuild.stdoutText << "\nstderr:\n"
+                                       << nativeBuild.stderrText;
+    EXPECT_TRUE(nativeBuild.stderrText.empty()) << nativeBuild.stderrText;
+    EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stderrText;
+    EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
+    EXPECT_EQ(nativeRun.stdoutText, expectedStdout);
+#else
+    const auto cPath = guard.path() / (std::string(filePrefix) + "_boot.c");
+    const ProcResult bootEmit =
+        StriaTest::runCommandWithEnv({STRIA_BIN_PATH, "emit-c", mainPath.string(), "-o", cPath.string()}, stdEnv);
+    ASSERT_EQ(bootEmit.exitCode, 0) << bootEmit.stderrText;
+    EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
+    const auto bootRuns = StriaSelfHost::buildAndRunStrictC11Parallel(cPath, guard.path(),
+                                                                      std::string(filePrefix) + "_boot_cc", compilers);
+    for (const auto& r : bootRuns) {
+        SCOPED_TRACE(r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
+            continue;
+        }
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, expectedStdout) << r.compiler;
+    }
+#endif
 }
 
 TEST(StdCryptoTest, Tls13X509P256Asn1EndToEndRunsOnCAndNativeBackends)
 {
-    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDir.string());
-    const auto dir = StriaTest::makeUniqueTempDir("stria_std_tls13_e2e");
-    ASSERT_FALSE(dir.empty());
-    const StriaTest::TempDirGuard guard(dir);
-
-    const auto mainPath = guard.path() / "main.stria";
-    ASSERT_TRUE(StriaTest::writeTextFile(mainPath, kTlsX509P256Asn1Program));
-
-    const auto cPath = guard.path() / "tls13_e2e_boot.c";
-    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", mainPath.string(), "-o", cPath.string()});
-    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
-    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
-
-    const auto compilers = StriaTest::detectCCompilers();
-    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        SCOPED_TRACE(compilers[i]);
-        const auto binPath = guard.path() / ("tls13_e2e_boot_cc_" + std::to_string(i));
-        std::string buildErr;
-        const bool built = buildStandaloneProgram(cPath, compilers[i], binPath, buildErr);
-        EXPECT_TRUE(built) << compilers[i] << ":\n" << buildErr;
-        if (!built) {
-            continue;
-        }
-        const ProcResult execRes = runCommand({binPath.string()});
-        EXPECT_EQ(execRes.exitCode, 0) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_TRUE(execRes.stderrText.empty()) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_EQ(execRes.stdoutText, "tls13 x509 p256 asn1 ok\n") << compilers[i];
-    }
-
-#if defined(__linux__) && defined(__x86_64__)
-    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
-    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const StriaTest::ScopedSetEnv setNativeStd("STRIA_STD_DIR", stdDir.string());
-
-    const auto selfCPath = guard.path() / "tls13_e2e_self.c";
-    const ProcResult selfEmit =
-        runCommand({selfHost->native.string(), "emit-c", mainPath.string(), "-o", selfCPath.string()});
-    ASSERT_EQ(selfEmit.exitCode, 0) << "stdout:\n" << selfEmit.stdoutText << "\nstderr:\n" << selfEmit.stderrText;
-    EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
-
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        SCOPED_TRACE("selfhost-c11-" + compilers[i]);
-        const auto binPath = guard.path() / ("tls13_e2e_self_cc_" + std::to_string(i));
-        std::string buildErr;
-        const bool built = buildStandaloneProgram(selfCPath, compilers[i], binPath, buildErr);
-        EXPECT_TRUE(built) << compilers[i] << ":\n" << buildErr;
-        if (!built) {
-            continue;
-        }
-        const ProcResult execRes = runCommand({binPath.string()});
-        EXPECT_EQ(execRes.exitCode, 0) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_TRUE(execRes.stderrText.empty()) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_EQ(execRes.stdoutText, "tls13 x509 p256 asn1 ok\n") << compilers[i];
-    }
-
-    const auto nativeBin = guard.path() / "tls13_e2e_native";
-    {
-        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
-        const ProcResult nativeBuild = runCommand({
-            selfHost->native.string(),
-            "build-native",
-            mainPath.string(),
-            "-o",
-            nativeBin.string(),
-        });
-        ASSERT_EQ(nativeBuild.exitCode, 0) << "stdout:\n"
-                                           << nativeBuild.stdoutText << "\nstderr:\n"
-                                           << nativeBuild.stderrText;
-        EXPECT_TRUE(nativeBuild.stderrText.empty()) << nativeBuild.stderrText;
-    }
-    const ProcResult nativeRun = runCommand({nativeBin.string()});
-    EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stderrText;
-    EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
-    EXPECT_EQ(nativeRun.stdoutText, "tls13 x509 p256 asn1 ok\n");
-#endif
+    runCryptoProgramAllBackends(kTlsX509P256Asn1Program, "tls13 x509 p256 asn1 ok\n", "stria_std_tls13_e2e",
+                                "tls13_e2e");
 }
 
 TEST(StdCryptoTest, EndToEndCryptoPipelineRunsCleanlyUnderStrictC11AndSanitizers)
 {
-    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDir.string());
-    const auto dir = StriaTest::makeUniqueTempDir("stria_std_crypto_e2e");
-    ASSERT_FALSE(dir.empty());
-    const StriaTest::TempDirGuard guard(dir);
-
-    const auto mainPath = guard.path() / "main.stria";
-    ASSERT_TRUE(StriaTest::writeTextFile(mainPath, kCombinedCryptoProgram));
-
-    // 1. Bootstrap C11 backend under strict -Wall -Wextra -Wpedantic -Werror.
-    const auto cPath = guard.path() / "combined_crypto_boot.c";
-    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", mainPath.string(), "-o", cPath.string()});
-    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
-    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
-
-    const auto compilers = StriaTest::detectCCompilers();
-    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        SCOPED_TRACE(compilers[i]);
-        const auto binPath = guard.path() / ("combined_crypto_boot_cc_" + std::to_string(i));
-        std::string buildErr;
-        const bool built = buildStandaloneProgram(cPath, compilers[i], binPath, buildErr);
-        EXPECT_TRUE(built) << compilers[i] << ":\n" << buildErr;
-        if (!built) {
-            continue;
-        }
-        const ProcResult execRes = runCommand({binPath.string()});
-        EXPECT_EQ(execRes.exitCode, 0) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_TRUE(execRes.stderrText.empty()) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_EQ(execRes.stdoutText, "crypto ok\n") << compilers[i];
-    }
-
-#if defined(__linux__) && defined(__x86_64__)
-    // 2. Self-hosted C11 backend under strict -Wall -Wextra -Wpedantic -Werror.
-    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
-    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const StriaTest::ScopedSetEnv setNativeStd("STRIA_STD_DIR", stdDir.string());
-
-    const auto selfCPath = guard.path() / "combined_crypto_self.c";
-    const ProcResult selfEmit =
-        runCommand({selfHost->native.string(), "emit-c", mainPath.string(), "-o", selfCPath.string()});
-    ASSERT_EQ(selfEmit.exitCode, 0) << "stdout:\n" << selfEmit.stdoutText << "\nstderr:\n" << selfEmit.stderrText;
-    EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
-
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        SCOPED_TRACE("selfhost-c11-" + compilers[i]);
-        const auto binPath = guard.path() / ("combined_crypto_self_cc_" + std::to_string(i));
-        std::string buildErr;
-        const bool built = buildStandaloneProgram(selfCPath, compilers[i], binPath, buildErr);
-        EXPECT_TRUE(built) << compilers[i] << ":\n" << buildErr;
-        if (!built) {
-            continue;
-        }
-        const ProcResult execRes = runCommand({binPath.string()});
-        EXPECT_EQ(execRes.exitCode, 0) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_TRUE(execRes.stderrText.empty()) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_EQ(execRes.stdoutText, "crypto ok\n") << compilers[i];
-    }
-
-    // 3. Self-hosted native x86-64 ELF64 backend with PATH="".
-    const auto nativeBin = guard.path() / "combined_crypto_native";
-    {
-        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
-        const ProcResult nativeBuild = runCommand({
-            selfHost->native.string(),
-            "build-native",
-            mainPath.string(),
-            "-o",
-            nativeBin.string(),
-        });
-        ASSERT_EQ(nativeBuild.exitCode, 0) << "stdout:\n"
-                                           << nativeBuild.stdoutText << "\nstderr:\n"
-                                           << nativeBuild.stderrText;
-        EXPECT_TRUE(nativeBuild.stderrText.empty()) << nativeBuild.stderrText;
-    }
-    const ProcResult nativeRun = runCommand({nativeBin.string()});
-    EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stderrText;
-    EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
-    EXPECT_EQ(nativeRun.stdoutText, "crypto ok\n");
-#endif
+    runCryptoProgramAllBackends(kCombinedCryptoProgram, "crypto ok\n", "stria_std_crypto_e2e", "combined_crypto");
 }
 
 #if defined(__linux__) && defined(__x86_64__)
@@ -1003,31 +958,48 @@ TEST(StdCryptoTest, SelfHostNativeTypechecksAllCryptoAndRandSubmodulesAndCombine
 
     const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
-    const StriaTest::ScopedSetEnv setNativeStd("STRIA_STD_DIR", stdDir.string());
 
+    std::vector<std::string> modules;
     for (const char* mod : kCryptoAndRandSubmodules) {
-        SCOPED_TRACE(mod);
-        const ProcResult checkRes = runCommand({selfHost->native.string(), "check", "--json", (stdDir / mod).string()});
-        EXPECT_EQ(checkRes.exitCode, 0) << "stdout:\n" << checkRes.stdoutText << "\nstderr:\n" << checkRes.stderrText;
-        if (checkRes.exitCode != 0) {
-            continue;
-        }
-        EXPECT_TRUE(checkRes.stderrText.empty()) << checkRes.stderrText;
-        EXPECT_NE(checkRes.stdoutText.find("\"ok\":true"), std::string::npos) << checkRes.stdoutText;
-        EXPECT_NE(checkRes.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << checkRes.stdoutText;
+        modules.emplace_back(mod);
     }
 
     const auto mainPath = guard.path() / "combined_crypto.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(mainPath, kCombinedCryptoProgram));
-    const ProcResult combCheck = runCommand({selfHost->native.string(), "check", "--json", mainPath.string()});
+    const auto tlsPath = guard.path() / "tls13_x509_p256_asn1.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(tlsPath, kTlsX509P256Asn1Program));
+
+    const std::vector<StriaTest::EnvOverride> env = {
+        {"STRIA_STD_DIR", stdDir.string()},
+    };
+    ProcResult batchCheck;
+    ProcResult combCheck;
+    ProcResult tlsCheck;
+    StriaTest::runInParallel(
+        3U,
+        [&](size_t lane) {
+            if (lane == 0U) {
+                batchCheck = StriaSelfHost::checkStdModuleBatchHost(selfHost->native.string(), stdDir, modules);
+            } else if (lane == 1U) {
+                combCheck = StriaTest::runCommandWithEnv(
+                    {selfHost->native.string(), "check", "--json", mainPath.string()}, env);
+            } else {
+                tlsCheck =
+                    StriaTest::runCommandWithEnv({selfHost->native.string(), "check", "--json", tlsPath.string()}, env);
+            }
+        },
+        3U);
+
+    EXPECT_EQ(batchCheck.exitCode, 0) << "stdout:\n" << batchCheck.stdoutText << "\nstderr:\n" << batchCheck.stderrText;
+    EXPECT_TRUE(batchCheck.stderrText.empty()) << batchCheck.stderrText;
+    EXPECT_NE(batchCheck.stdoutText.find("\"ok\":true"), std::string::npos) << batchCheck.stdoutText;
+    EXPECT_NE(batchCheck.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << batchCheck.stdoutText;
+
     EXPECT_EQ(combCheck.exitCode, 0) << "stdout:\n" << combCheck.stdoutText << "\nstderr:\n" << combCheck.stderrText;
     EXPECT_TRUE(combCheck.stderrText.empty()) << combCheck.stderrText;
     EXPECT_NE(combCheck.stdoutText.find("\"ok\":true"), std::string::npos) << combCheck.stdoutText;
     EXPECT_NE(combCheck.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << combCheck.stdoutText;
 
-    const auto tlsPath = guard.path() / "tls13_x509_p256_asn1.stria";
-    ASSERT_TRUE(StriaTest::writeTextFile(tlsPath, kTlsX509P256Asn1Program));
-    const ProcResult tlsCheck = runCommand({selfHost->native.string(), "check", "--json", tlsPath.string()});
     EXPECT_EQ(tlsCheck.exitCode, 0) << "stdout:\n" << tlsCheck.stdoutText << "\nstderr:\n" << tlsCheck.stderrText;
     EXPECT_TRUE(tlsCheck.stderrText.empty()) << tlsCheck.stderrText;
     EXPECT_NE(tlsCheck.stdoutText.find("\"ok\":true"), std::string::npos) << tlsCheck.stdoutText;

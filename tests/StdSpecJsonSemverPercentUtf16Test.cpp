@@ -10,10 +10,10 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace StdSpecJsonSemverPercentUtf16Detail {
 
-using StriaSelfHost::buildStandaloneProgram;
 using StriaTest::ProcResult;
 using StriaTest::runCommand;
 
@@ -519,26 +519,19 @@ TEST(StdSpecJsonSemverPercentUtf16Test, InlineTestsPassForJsonPatch)
 
 TEST(StdSpecJsonSemverPercentUtf16Test, BootstrapChecksAllEightModulesAcrossSevenTargets)
 {
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDirStr());
     const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+    const std::vector<std::string> mods(std::begin(kSpecModules), std::end(kSpecModules));
+    const std::vector<std::string> targets(std::begin(kSevenTargets), std::end(kSevenTargets));
 
-    for (const char* mod : kSpecModules) {
-        for (const char* triple : kSevenTargets) {
-            SCOPED_TRACE(std::string(mod) + " @ " + triple);
-            const ProcResult res = runCommand({
-                STRIA_BOOTSTRAP_BIN_PATH,
-                "check",
-                "--no-cache",
-                "--json",
-                "--target",
-                triple,
-                (stdDir / mod).string(),
-            });
-            EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-            EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-            EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << res.stdoutText;
-            EXPECT_NE(res.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << res.stdoutText;
-        }
+    const auto outcome = StriaSelfHost::checkStdModuleMatrix(STRIA_BOOTSTRAP_BIN_PATH, stdDir, mods, targets);
+    ASSERT_TRUE(outcome.missingModules.empty()) << outcome.missingModules.front();
+    ASSERT_EQ(outcome.targets.size(), targets.size());
+    for (const auto& t : outcome.targets) {
+        SCOPED_TRACE(t.target);
+        EXPECT_EQ(t.result.exitCode, 0) << "stdout:\n" << t.result.stdoutText << "\nstderr:\n" << t.result.stderrText;
+        EXPECT_TRUE(t.result.stderrText.empty()) << t.result.stderrText;
+        EXPECT_NE(t.result.stdoutText.find("\"ok\":true"), std::string::npos) << t.result.stdoutText;
+        EXPECT_NE(t.result.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << t.result.stdoutText;
     }
 }
 
@@ -560,19 +553,16 @@ TEST(StdSpecJsonSemverPercentUtf16Test, CombinedProgramRunsCleanlyUnderBootstrap
 
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        SCOPED_TRACE(compilers[i]);
-        const auto binPath = guard.path() / ("combined_cc_" + std::to_string(i));
-        std::string buildErr;
-        const bool built = buildStandaloneProgram(cPath, compilers[i], binPath, buildErr);
-        EXPECT_TRUE(built) << compilers[i] << ":\n" << buildErr;
-        if (!built) {
+    const auto runs = StriaSelfHost::buildAndRunStrictC11Parallel(cPath, guard.path(), "combined_cc", compilers);
+    for (const auto& r : runs) {
+        SCOPED_TRACE(r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
             continue;
         }
-        const ProcResult execRes = runCommand({binPath.string()});
-        EXPECT_EQ(execRes.exitCode, 0) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_TRUE(execRes.stderrText.empty()) << compilers[i] << ":\n" << execRes.stderrText;
-        EXPECT_EQ(execRes.stdoutText, "spec json semver percent utf16 ok\n") << compilers[i];
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, "spec json semver percent utf16 ok\n") << r.compiler;
     }
 }
 
@@ -585,65 +575,74 @@ TEST(StdSpecJsonSemverPercentUtf16Test, SelfHostChecksSevenTargetsAndRunsC11AndN
     const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDirStr());
+    const std::string stdDirStrVal = stdDirStr();
     const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
     const auto dir = StriaTest::makeUniqueTempDir("stria_spec_jspu_selfhost");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
-    for (const char* mod : kSpecModules) {
-        for (const char* triple : kSevenTargets) {
-            SCOPED_TRACE(std::string("selfhost ") + mod + " @ " + triple);
-            const ProcResult res = runCommand({
-                selfHost->native.string(),
-                "check",
-                "--no-cache",
-                "--json",
-                "--target",
-                triple,
-                (stdDir / mod).string(),
-            });
-            EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-            EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-            EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << res.stdoutText;
-            EXPECT_NE(res.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << res.stdoutText;
-        }
+    const std::vector<std::string> mods(std::begin(kSpecModules), std::end(kSpecModules));
+    const std::vector<std::string> targets(std::begin(kSevenTargets), std::end(kSevenTargets));
+    const auto outcome = StriaSelfHost::checkStdModuleMatrix(selfHost->native.string(), stdDir, mods, targets);
+    ASSERT_TRUE(outcome.missingModules.empty()) << outcome.missingModules.front();
+    ASSERT_EQ(outcome.targets.size(), targets.size());
+    for (const auto& t : outcome.targets) {
+        SCOPED_TRACE("selfhost @ " + t.target);
+        EXPECT_EQ(t.result.exitCode, 0) << "stdout:\n" << t.result.stdoutText << "\nstderr:\n" << t.result.stderrText;
+        EXPECT_TRUE(t.result.stderrText.empty()) << t.result.stderrText;
+        EXPECT_NE(t.result.stdoutText.find("\"ok\":true"), std::string::npos) << t.result.stdoutText;
+        EXPECT_NE(t.result.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << t.result.stdoutText;
     }
 
     const auto mainPath = guard.path() / "main.stria";
     ASSERT_TRUE(StriaTest::writeTextFile(mainPath, kCombinedProgram));
+
     const auto shCPath = guard.path() / "selfhost_spec.c";
-    const ProcResult shEmit =
-        runCommand({selfHost->native.string(), "emit-c", mainPath.string(), "-o", shCPath.string()});
+    const auto shCBin = guard.path() / "selfhost_spec_c11";
+    const auto nativeBin = guard.path() / "selfhost_spec_native";
+
+    ProcResult shEmit;
+    bool shBuilt = false;
+    std::string buildErr;
+    ProcResult shCRun;
+    ProcResult buildNative;
+    ProcResult runNative;
+
+    StriaTest::runInParallel(
+        2U,
+        [&](size_t lane) {
+            if (lane == 0U) {
+                shEmit = StriaTest::runCommandWithEnv(
+                    {selfHost->native.string(), "emit-c", mainPath.string(), "-o", shCPath.string()},
+                    {{"STRIA_STD_DIR", stdDirStrVal}});
+                if (shEmit.exitCode == 0) {
+                    shBuilt = StriaSelfHost::buildStandaloneProgram(shCPath, compilers[0], shCBin, buildErr);
+                    if (shBuilt) {
+                        shCRun = runCommand({shCBin.string()});
+                    }
+                }
+            } else {
+                buildNative = StriaTest::runCommandWithEnv({selfHost->native.string(), "build-native", "--no-cache",
+                                                            mainPath.string(), "-o", nativeBin.string()},
+                                                           {{"STRIA_STD_DIR", stdDirStrVal}, {"PATH", ""}});
+                if (buildNative.exitCode == 0) {
+                    runNative = runCommand({nativeBin.string()});
+                }
+            }
+        },
+        2U);
+
     ASSERT_EQ(shEmit.exitCode, 0) << shEmit.stderrText;
     EXPECT_TRUE(shEmit.stderrText.empty()) << shEmit.stderrText;
-
-    const auto shCBin = guard.path() / "selfhost_spec_c11";
-    std::string buildErr;
-    ASSERT_TRUE(buildStandaloneProgram(shCPath, compilers[0], shCBin, buildErr)) << buildErr;
-    const ProcResult shCRun = runCommand({shCBin.string()});
+    ASSERT_TRUE(shBuilt) << buildErr;
     ASSERT_EQ(shCRun.exitCode, 0) << shCRun.stderrText;
     EXPECT_TRUE(shCRun.stderrText.empty()) << shCRun.stderrText;
     EXPECT_EQ(shCRun.stdoutText, "spec json semver percent utf16 ok\n");
 
-    const auto nativeBin = guard.path() / "selfhost_spec_native";
-    {
-        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
-        const ProcResult buildNative = runCommand({
-            selfHost->native.string(),
-            "build-native",
-            "--no-cache",
-            mainPath.string(),
-            "-o",
-            nativeBin.string(),
-        });
-        ASSERT_EQ(buildNative.exitCode, 0) << "stdout:\n"
-                                           << buildNative.stdoutText << "\nstderr:\n"
-                                           << buildNative.stderrText;
-        EXPECT_TRUE(buildNative.stderrText.empty()) << buildNative.stderrText;
-    }
-
-    const ProcResult runNative = runCommand({nativeBin.string()});
+    ASSERT_EQ(buildNative.exitCode, 0) << "stdout:\n"
+                                       << buildNative.stdoutText << "\nstderr:\n"
+                                       << buildNative.stderrText;
+    EXPECT_TRUE(buildNative.stderrText.empty()) << buildNative.stderrText;
     ASSERT_EQ(runNative.exitCode, 0) << runNative.stderrText;
     EXPECT_TRUE(runNative.stderrText.empty()) << runNative.stderrText;
     EXPECT_EQ(runNative.stdoutText, "spec json semver percent utf16 ok\n");

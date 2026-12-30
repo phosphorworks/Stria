@@ -351,48 +351,31 @@ void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::files
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
 
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        const auto outBin = workDir / (binPrefix + "_" + std::to_string(i));
-        std::vector<std::string> ccArgs = {
-            compilers[i], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O1",
-        };
-        StriaSelfHost::addActiveSanitizerFlags(ccArgs);
-        ccArgs.push_back(cPath.string());
-        ccArgs.emplace_back("-o");
-        ccArgs.push_back(outBin.string());
-        ccArgs.emplace_back("-lm");
-
-        const ProcResult ccRes = runCommand(ccArgs);
-        EXPECT_EQ(ccRes.exitCode, 0) << compilers[i] << ":\n" << ccRes.stderrText;
-        if (ccRes.exitCode != 0) {
+    const auto runs = StriaSelfHost::buildAndRunStrictC11Parallel(cPath, workDir, binPrefix, compilers);
+    for (const auto& r : runs) {
+        SCOPED_TRACE(r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
             continue;
         }
-        const ProcResult ccRun = runCommand({outBin.string()});
-        EXPECT_EQ(ccRun.exitCode, 0) << compilers[i] << ":\n" << ccRun.stderrText;
-        EXPECT_TRUE(ccRun.stderrText.empty()) << compilers[i] << ":\n" << ccRun.stderrText;
-        EXPECT_EQ(ccRun.stdoutText, expectedStdout) << compilers[i];
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, expectedStdout) << r.compiler;
     }
 }
 
 TEST(StdCollectionsAllocTest, InlineTestsPassOnBootstrap)
 {
     const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDir.string());
-
-    for (const char* mod : kTestedStdModules) {
-        SCOPED_TRACE(mod);
-        std::string stem(mod);
-        if (stem.size() > 6 && stem.compare(stem.size() - 6, 6, ".stria") == 0) {
-            stem.resize(stem.size() - 6);
-        }
-        const std::string modFilter = "std/" + stem + "::";
-        const ProcResult res = runCommand(
-            {STRIA_BOOTSTRAP_BIN_PATH, "test", (stdDir / mod).string(), "--filter", modFilter, "--no-tests=error"});
-        EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-        EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-        EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
+    const std::vector<std::string> mods(std::begin(kTestedStdModules), std::end(kTestedStdModules));
+    const ProcResult res = StriaSelfHost::runStdModuleBatchInlineTests(STRIA_BOOTSTRAP_BIN_PATH, stdDir, mods);
+    ASSERT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
+    EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+    EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
+    for (const auto& mod : mods) {
+        const std::string modFilter = StriaSelfHost::stdModuleFilter(mod);
+        EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << mod << "\n" << res.stdoutText;
     }
 }
 
@@ -424,33 +407,40 @@ TEST(StdCollectionsAllocTest, SelfHostC11AndInlineTestsParity)
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
     const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDir.string());
     const auto dir = StriaTest::makeUniqueTempDir("stria_std_coll_alloc_selfhost_c11");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
-    for (const char* mod : kTestedStdModules) {
-        SCOPED_TRACE(mod);
-        std::string stem(mod);
-        if (stem.size() > 6 && stem.compare(stem.size() - 6, 6, ".stria") == 0) {
-            stem.resize(stem.size() - 6);
-        }
-        const std::string modFilter = "std/" + stem + "::";
-        const ProcResult testRes = runCommand(
-            {selfHost->native.string(), "test", (stdDir / mod).string(), "--filter", modFilter, "--no-tests=error"});
-        EXPECT_EQ(testRes.exitCode, 0) << "stdout:\n" << testRes.stdoutText << "\nstderr:\n" << testRes.stderrText;
-        EXPECT_TRUE(testRes.stderrText.empty()) << testRes.stderrText;
-        EXPECT_NE(testRes.stdoutText.find("PASS " + modFilter), std::string::npos) << testRes.stdoutText;
-        EXPECT_NE(testRes.stdoutText.find("test result: ok."), std::string::npos) << testRes.stdoutText;
-        EXPECT_NE(testRes.stdoutText.find("0 failed"), std::string::npos) << testRes.stdoutText;
-    }
-
+    const std::vector<std::string> mods(std::begin(kTestedStdModules), std::end(kTestedStdModules));
     const auto srcPath = guard.path() / "main.stria";
     const auto cPath = guard.path() / "main_selfhost.c";
     ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kEndToEndProgram));
 
-    const ProcResult emitRes =
-        runCommand({selfHost->native.string(), "emit-c", srcPath.string(), "-o", cPath.string()});
+    ProcResult testRes;
+    ProcResult emitRes;
+    StriaTest::runInParallel(
+        2U,
+        [&](size_t lane) {
+            if (lane == 0U) {
+                testRes = StriaSelfHost::runStdModuleBatchInlineTests(selfHost->native.string(), stdDir, mods,
+                                                                      {"--backend=native"}, {}, true);
+            } else {
+                emitRes = StriaTest::runCommandWithEnv(
+                    {selfHost->native.string(), "emit-c", srcPath.string(), "-o", cPath.string()},
+                    {{"STRIA_STD_DIR", stdDir.string()}});
+            }
+        },
+        2U);
+
+    ASSERT_EQ(testRes.exitCode, 0) << "stdout:\n" << testRes.stdoutText << "\nstderr:\n" << testRes.stderrText;
+    EXPECT_TRUE(testRes.stderrText.empty()) << testRes.stderrText;
+    EXPECT_NE(testRes.stdoutText.find("test result: ok."), std::string::npos) << testRes.stdoutText;
+    EXPECT_NE(testRes.stdoutText.find("0 failed"), std::string::npos) << testRes.stdoutText;
+    for (const auto& mod : mods) {
+        const std::string modFilter = StriaSelfHost::stdModuleFilter(mod);
+        EXPECT_NE(testRes.stdoutText.find("PASS " + modFilter), std::string::npos) << mod << "\n" << testRes.stdoutText;
+    }
+
     ASSERT_EQ(emitRes.exitCode, 0) << "stdout:\n" << emitRes.stdoutText << "\nstderr:\n" << emitRes.stderrText;
     EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
 

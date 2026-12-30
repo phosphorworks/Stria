@@ -3,20 +3,27 @@
 
 #pragma once
 
+#include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdlib>
+#include <exception>
 #include <expected>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -74,7 +81,7 @@ struct ProcResult
     std::string stderrText;
 };
 
-inline ProcResult runCommand(const std::vector<std::string>& args)
+inline ProcResult runCommandImpl(const std::vector<std::string>& args, char* const* envp)
 {
     ProcResult res;
     if (args.empty()) {
@@ -83,10 +90,21 @@ inline ProcResult runCommand(const std::vector<std::string>& args)
 
     int outPipe[2] = {-1, -1};
     int errPipe[2] = {-1, -1};
-    if (pipe(outPipe) != 0) {
+    pid_t pid = 0;
+    int rc = 0;
+
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const auto& s : args) {
+        argv.push_back(const_cast<char*>(s.c_str()));
+    }
+    argv.push_back(nullptr);
+
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    if (pipe2(outPipe, O_CLOEXEC) != 0) {
         return res;
     }
-    if (pipe(errPipe) != 0) {
+    if (pipe2(errPipe, O_CLOEXEC) != 0) {
         close(outPipe[0]);
         close(outPipe[1]);
         return res;
@@ -96,23 +114,39 @@ inline ProcResult runCommand(const std::vector<std::string>& args)
     posix_spawn_file_actions_init(&actions);
     posix_spawn_file_actions_adddup2(&actions, outPipe[1], STDOUT_FILENO);
     posix_spawn_file_actions_adddup2(&actions, errPipe[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, outPipe[0]);
-    posix_spawn_file_actions_addclose(&actions, outPipe[1]);
-    posix_spawn_file_actions_addclose(&actions, errPipe[0]);
-    posix_spawn_file_actions_addclose(&actions, errPipe[1]);
 
-    std::vector<char*> argv;
-    argv.reserve(args.size() + 1);
-    for (const auto& s : args) {
-        argv.push_back(const_cast<char*>(s.c_str()));
-    }
-    argv.push_back(nullptr);
-
-    pid_t pid = 0;
-    const int rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+    rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), envp);
     posix_spawn_file_actions_destroy(&actions);
     close(outPipe[1]);
     close(errPipe[1]);
+#else
+    {
+        static std::mutex s_spawnPipeMu;
+        std::lock_guard<std::mutex> lock(s_spawnPipeMu);
+        if (pipe(outPipe) != 0) {
+            return res;
+        }
+        if (pipe(errPipe) != 0) {
+            close(outPipe[0]);
+            close(outPipe[1]);
+            return res;
+        }
+        (void)fcntl(outPipe[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(outPipe[1], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(errPipe[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(errPipe[1], F_SETFD, FD_CLOEXEC);
+
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, outPipe[1], STDOUT_FILENO);
+        posix_spawn_file_actions_adddup2(&actions, errPipe[1], STDERR_FILENO);
+
+        rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), envp);
+        posix_spawn_file_actions_destroy(&actions);
+        close(outPipe[1]);
+        close(errPipe[1]);
+    }
+#endif
 
     if (rc != 0) {
         close(outPipe[0]);
@@ -181,6 +215,102 @@ inline ProcResult runCommand(const std::vector<std::string>& args)
         res.exitCode = 128 + WTERMSIG(status);
     }
     return res;
+}
+
+inline ProcResult runCommand(const std::vector<std::string>& args)
+{
+    return runCommandImpl(args, environ);
+}
+
+using EnvOverride = std::pair<std::string, std::optional<std::string>>;
+
+// Thread-safe command runner that applies environment overrides without mutating global environ.
+inline ProcResult runCommandWithEnv(const std::vector<std::string>& args, const std::vector<EnvOverride>& overrides)
+{
+    std::vector<std::string> envStorage;
+    if (environ != nullptr) {
+        for (char** ep = environ; *ep != nullptr; ++ep) {
+            const std::string_view entry(*ep);
+            const size_t eqPos = entry.find('=');
+            const std::string_view key = (eqPos == std::string_view::npos) ? entry : entry.substr(0, eqPos);
+            bool overridden = false;
+            for (const auto& ov : overrides) {
+                if (ov.first == key) {
+                    overridden = true;
+                    break;
+                }
+            }
+            if (!overridden) {
+                envStorage.emplace_back(entry);
+            }
+        }
+    }
+    for (size_t i = 0; i < overrides.size(); ++i) {
+        bool shadowed = false;
+        for (size_t j = i + 1U; j < overrides.size(); ++j) {
+            if (overrides[j].first == overrides[i].first) {
+                shadowed = true;
+                break;
+            }
+        }
+        if (!shadowed && overrides[i].second.has_value()) {
+            envStorage.push_back(overrides[i].first + "=" + *overrides[i].second);
+        }
+    }
+    std::vector<char*> envp;
+    envp.reserve(envStorage.size() + 1U);
+    for (auto& s : envStorage) {
+        envp.push_back(s.data());
+    }
+    envp.push_back(nullptr);
+    return runCommandImpl(args, envp.data());
+}
+
+template<typename Fn>
+inline void runInParallel(size_t count, Fn&& fn, size_t maxWorkers = 4U)
+{
+    if (count == 0U) {
+        return;
+    }
+    const size_t workers = std::min(count, std::max<size_t>(1U, maxWorkers));
+    if (workers <= 1U) {
+        for (size_t i = 0; i < count; ++i) {
+            fn(i);
+        }
+        return;
+    }
+    std::atomic<size_t> nextIdx{0U};
+    std::atomic<bool> failed{false};
+    std::mutex errMu;
+    std::exception_ptr firstErr;
+    auto workerLoop = [&]() {
+        try {
+            while (!failed.load(std::memory_order_relaxed)) {
+                const size_t idx = nextIdx.fetch_add(1U, std::memory_order_relaxed);
+                if (idx >= count) {
+                    break;
+                }
+                fn(idx);
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(errMu);
+            if (!firstErr) {
+                firstErr = std::current_exception();
+            }
+            failed.store(true, std::memory_order_relaxed);
+        }
+    };
+    {
+        std::vector<std::jthread> threads;
+        threads.reserve(workers - 1U);
+        for (size_t w = 1U; w < workers; ++w) {
+            threads.emplace_back(workerLoop);
+        }
+        workerLoop();
+    }
+    if (firstErr) {
+        std::rethrow_exception(firstErr);
+    }
 }
 
 inline bool writeTextFile(const std::filesystem::path& filePath, std::string_view content)

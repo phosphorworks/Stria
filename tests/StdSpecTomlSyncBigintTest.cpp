@@ -21,65 +21,42 @@ std::string stdDirStr()
     return (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string();
 }
 
-const std::vector<const char*>& crossOsTargets()
+const std::vector<std::string>& crossOsTargets()
 {
-    static const std::vector<const char*> kTargets = {
+    static const std::vector<std::string> kTargets = {
         "x86_64-linux-gnu", "aarch64-linux-gnu",  "x86_64-freebsd", "aarch64-macos",
         "x86_64-macos",     "x86_64-windows-gnu", "wasm32-wasi",
     };
     return kTargets;
 }
 
-const std::vector<const char*>& checkMatrixModules()
+const std::vector<std::string>& checkMatrixModules()
 {
-    static const std::vector<const char*> kModules = {
+    static const std::vector<std::string> kModules = {
         "toml.stria",
         "bigint.stria",
     };
     return kModules;
 }
 
-void verifySingleCheck(const std::string& compilerBin, const std::filesystem::path& modPath, const char* relMod,
-                       const char* target)
-{
-    SCOPED_TRACE(std::string(relMod) + " @ " + target);
-    const ProcResult res = runCommand({
-        compilerBin,
-        "check",
-        "--no-cache",
-        "--json",
-        "--target",
-        target,
-        modPath.string(),
-    });
-    EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-    EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-    EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << res.stdoutText;
-    EXPECT_NE(res.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << res.stdoutText;
-}
-
 void verifyCheckMatrix(const std::string& compilerBin)
 {
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDirStr());
     const std::filesystem::path stdRoot = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-
-    for (const char* relMod : checkMatrixModules()) {
-        const auto modPath = stdRoot / relMod;
-        EXPECT_TRUE(std::filesystem::exists(modPath)) << modPath.string();
-        if (!std::filesystem::exists(modPath)) {
-            continue;
-        }
-        for (const char* target : crossOsTargets()) {
-            verifySingleCheck(compilerBin, modPath, relMod, target);
-        }
-    }
-
     // Verify aarch64-linux-gnu on std/sync/thread.stria for AArch64 prctl dispatch.
     // StdCrossOsFsIoSyncTest already checks std/sync/* across the other 6 targets.
-    const auto threadMod = stdRoot / "sync/thread.stria";
-    EXPECT_TRUE(std::filesystem::exists(threadMod)) << threadMod.string();
-    if (std::filesystem::exists(threadMod)) {
-        verifySingleCheck(compilerBin, threadMod, "sync/thread.stria", "aarch64-linux-gnu");
+    const std::vector<std::pair<std::string, std::string>> targetExtras = {
+        {"sync/thread.stria", "aarch64-linux-gnu"},
+    };
+    const auto outcome =
+        StriaSelfHost::checkStdModuleMatrix(compilerBin, stdRoot, checkMatrixModules(), crossOsTargets(), targetExtras);
+    ASSERT_TRUE(outcome.missingModules.empty()) << outcome.missingModules.front();
+    ASSERT_EQ(outcome.targets.size(), crossOsTargets().size());
+    for (const auto& t : outcome.targets) {
+        SCOPED_TRACE(t.target);
+        EXPECT_EQ(t.result.exitCode, 0) << "stdout:\n" << t.result.stdoutText << "\nstderr:\n" << t.result.stderrText;
+        EXPECT_TRUE(t.result.stderrText.empty()) << t.result.stderrText;
+        EXPECT_NE(t.result.stdoutText.find("\"ok\":true"), std::string::npos) << t.result.stdoutText;
+        EXPECT_NE(t.result.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << t.result.stdoutText;
     }
 }
 
@@ -89,33 +66,15 @@ void compileAndRunStrictC11Threaded(const std::filesystem::path& cPath, const st
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
 
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        SCOPED_TRACE(compilers[i]);
-        const auto outBin = workDir / (binPrefix + "_" + std::to_string(i));
-        std::vector<std::string> ccArgs = {
-            compilers[i],
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Wpedantic",
-            "-Werror",
-            StriaSelfHost::kSanitizerAwareOptFlag,
-            "-pthread",
-        };
-        StriaSelfHost::addActiveSanitizerFlags(ccArgs);
-        ccArgs.push_back(cPath.string());
-        ccArgs.emplace_back("-o");
-        ccArgs.push_back(outBin.string());
-        ccArgs.emplace_back("-lm");
-
-        const ProcResult ccRes = runCommand(ccArgs);
-        EXPECT_EQ(ccRes.exitCode, 0) << compilers[i] << ":\n" << ccRes.stderrText;
-        if (ccRes.exitCode != 0) {
+    const auto runs = StriaSelfHost::buildAndRunStrictC11Parallel(cPath, workDir, binPrefix, compilers, {"-pthread"});
+    for (const auto& r : runs) {
+        SCOPED_TRACE(r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
             continue;
         }
-        const ProcResult runRes = runCommand({outBin.string()});
-        EXPECT_EQ(runRes.exitCode, 0) << compilers[i] << ":\n" << runRes.stderrText;
-        EXPECT_TRUE(runRes.stderrText.empty()) << compilers[i] << ":\n" << runRes.stderrText;
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
     }
 }
 
@@ -492,18 +451,9 @@ TEST(StdSpecTomlSyncBigintTest, BootstrapC11EndToEndTomlDateTimeSyncAndBigint204
 
 #if defined(__linux__) && defined(__x86_64__)
 
-std::string moduleFilterForRelPath(std::string_view relPath)
+const std::vector<std::string>& syncInlineTestModules()
 {
-    constexpr std::string_view kSuffix = ".stria";
-    if (relPath.size() > kSuffix.size() && relPath.ends_with(kSuffix)) {
-        relPath.remove_suffix(kSuffix.size());
-    }
-    return "std/" + std::string(relPath) + "::";
-}
-
-const std::vector<const char*>& syncInlineTestModules()
-{
-    static const std::vector<const char*> kModules = {
+    static const std::vector<std::string> kModules = {
         "sync/thread.stria",
         "sync/atomic.stria",
         "sync/mutex.stria",
@@ -524,20 +474,18 @@ TEST(StdSpecTomlSyncBigintTest, SelfHostInlineTestsPassForTomlSyncAndBigint)
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDirStr());
     const std::filesystem::path stdRoot = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
-
     // toml.stria and bigint.stria inline tests already run under selfHost->native in StdUnicodeTomlBigintTest.
-    for (const char* relMod : syncInlineTestModules()) {
-        SCOPED_TRACE(relMod);
-        const auto modPath = stdRoot / relMod;
-        const std::string filter = moduleFilterForRelPath(relMod);
-        const ProcResult res = StriaSelfHost::runStdModuleInlineTests(selfHost->native, modPath, filter);
-        EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
-        EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-        EXPECT_NE(res.stdoutText.find("PASS " + filter), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
-        EXPECT_NE(res.stdoutText.find(", 0 failed"), std::string::npos) << res.stdoutText;
+    const auto& mods = syncInlineTestModules();
+    const ProcResult res = StriaSelfHost::runStdModuleBatchInlineTests(selfHost->native.string(), stdRoot, mods,
+                                                                       {"--backend=native"}, {}, true);
+    ASSERT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
+    EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+    EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find(", 0 failed"), std::string::npos) << res.stdoutText;
+    for (const auto& relMod : mods) {
+        const std::string filter = StriaSelfHost::stdModuleFilter(relMod);
+        EXPECT_NE(res.stdoutText.find("PASS " + filter), std::string::npos) << relMod << "\n" << res.stdoutText;
     }
 }
 
@@ -546,7 +494,7 @@ TEST(StdSpecTomlSyncBigintTest, SelfHostC11AndNativeElf64EndToEndTomlDateTimeSyn
     const auto selfHost = StriaTest::ensureSelfHostNative();
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", stdDirStr());
+    const std::string stdDirStrVal = stdDirStr();
     const auto dir = StriaTest::makeUniqueTempDir("stria_spec_toml_sync_bigint_sh");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
@@ -556,32 +504,33 @@ TEST(StdSpecTomlSyncBigintTest, SelfHostC11AndNativeElf64EndToEndTomlDateTimeSyn
     const auto nativeBin = guard.path() / "spec_e2e_native";
     ASSERT_TRUE(StriaTest::writeTextFile(srcPath, endToEndSpecSource()));
 
-    const ProcResult emitRes = runCommand({
-        selfHost->native.string(),
-        "emit-c",
-        srcPath.string(),
-        "-o",
-        cPath.string(),
-    });
+    ProcResult emitRes;
+    ProcResult buildRes;
+    ProcResult runRes;
+    StriaTest::runInParallel(
+        2U,
+        [&](size_t lane) {
+            if (lane == 0U) {
+                emitRes = StriaTest::runCommandWithEnv(
+                    {selfHost->native.string(), "emit-c", srcPath.string(), "-o", cPath.string()},
+                    {{"STRIA_STD_DIR", stdDirStrVal}});
+            } else {
+                buildRes = StriaTest::runCommandWithEnv({selfHost->native.string(), "build-native", "--no-cache",
+                                                         srcPath.string(), "-o", nativeBin.string()},
+                                                        {{"STRIA_STD_DIR", stdDirStrVal}, {"PATH", ""}});
+                if (buildRes.exitCode == 0) {
+                    runRes = runCommand({nativeBin.string()});
+                }
+            }
+        },
+        2U);
+
     ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
     EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
     compileAndRunStrictC11Threaded(cPath, guard.path(), "sh_spec_e2e");
 
-    {
-        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
-        const ProcResult buildRes = runCommand({
-            selfHost->native.string(),
-            "build-native",
-            "--no-cache",
-            srcPath.string(),
-            "-o",
-            nativeBin.string(),
-        });
-        ASSERT_EQ(buildRes.exitCode, 0) << buildRes.stderrText;
-        EXPECT_TRUE(buildRes.stderrText.empty()) << buildRes.stderrText;
-    }
-
-    const ProcResult runRes = runCommand({nativeBin.string()});
+    ASSERT_EQ(buildRes.exitCode, 0) << buildRes.stderrText;
+    EXPECT_TRUE(buildRes.stderrText.empty()) << buildRes.stderrText;
     EXPECT_EQ(runRes.exitCode, 0) << runRes.stderrText;
     EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
 }

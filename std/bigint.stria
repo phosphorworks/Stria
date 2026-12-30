@@ -745,19 +745,6 @@ fn u_mul(in a: BigUint, in b: BigUint) -> BigUint needs Alloc {
     move out
 }
 
-fn shl1_or_bit_in_place(inout r: BigUint, low_bit: u32) needs Alloc {
-    let n = Vec.len(r.limbs)
-    var carry = low_bit
-    for i in 0usize..n {
-        let w = r.limbs[i]
-        r.limbs[i] = (w << 1u32) | carry
-        carry = w >> 31u32
-    }
-    if carry != 0u32 {
-        Vec.push(inout r.limbs, carry)
-    }
-}
-
 fn u_div_rem(in a: BigUint, in b: BigUint) -> (BigUint, BigUint) needs Alloc fails BigIntError {
     if u_is_zero(b) {
         fail BigIntError.DivisionByZero
@@ -769,33 +756,149 @@ fn u_div_rem(in a: BigUint, in b: BigUint) -> (BigUint, BigUint) needs Alloc fai
     if ord == 0 {
         return (u_one(), u_zero())
     }
-    if Vec.len(b.limbs) == 1usize {
+    let nb = Vec.len(b.limbs)
+    if nb == 1usize {
         var q = clone_uint(a)
         let r_u32 = div_rem_u32_in_place(inout q, b.limbs[0usize])
         return (move q, u_from_u64(u64.from(r_u32)))
     }
 
+    // Knuth Algorithm D in base 2^32.
     let na = Vec.len(a.limbs)
-    var q_limbs = Vec.[u32].new()
-    Vec.resize(inout q_limbs, na, 0u32)
-    var q = BigUint.{ limbs: move q_limbs }
-    var r = BigUint.{ limbs: Vec.[u32].with_capacity(Vec.len(b.limbs) + 1usize) }
+    let m = na - nb
 
-    var bit = u_bit_len(a)
+    // D1: Normalize divisor so the most significant bit of vn[nb - 1] is 1.
+    var shift: u32 = 0u32
+    var top_b = b.limbs[nb - 1usize]
     loop {
-        if bit == 0usize {
+        if (top_b & 0x80000000u32) != 0u32 {
             break
         }
-        bit = bit - 1usize
-        let a_bit = (a.limbs[bit / 32usize] >> u32.trunc(bit % 32usize)) & 1u32
-        shl1_or_bit_in_place(inout r, a_bit)
-        if u_cmp(in r, b) >= 0 {
-            sub_in_place(inout r, b)
-            let q_idx = bit / 32usize
-            let q_off = u32.trunc(bit % 32usize)
-            q.limbs[q_idx] = q.limbs[q_idx] | (1u32 << q_off)
+        top_b = top_b << 1u32
+        shift = shift + 1u32
+    }
+
+    var vn = Vec.[u32].with_capacity(nb)
+    var un = Vec.[u32].with_capacity(na + 1usize)
+    if shift == 0u32 {
+        Vec.extend_from_slice(inout vn, Vec.as_slice(b.limbs))
+        Vec.extend_from_slice(inout un, Vec.as_slice(a.limbs))
+        Vec.push(inout un, 0u32)
+    } else {
+        let inv_shift = 32u32 - shift
+        var carry_b: u32 = 0u32
+        for i in 0usize..nb {
+            let w = b.limbs[i]
+            Vec.push(inout vn, (w << shift) | carry_b)
+            carry_b = w >> inv_shift
+        }
+        var carry_a: u32 = 0u32
+        for i in 0usize..na {
+            let w = a.limbs[i]
+            Vec.push(inout un, (w << shift) | carry_a)
+            carry_a = w >> inv_shift
+        }
+        Vec.push(inout un, carry_a)
+    }
+
+    var q_limbs = Vec.[u32].new()
+    Vec.resize(inout q_limbs, m + 1usize, 0u32)
+
+    let v1 = u64.from(vn[nb - 1usize])
+    let v2 = u64.from(vn[nb - 2usize])
+
+    // D2..D7: Compute quotient limbs from j = m down to 0.
+    var j_step = m + 1usize
+    loop {
+        if j_step == 0usize {
+            break
+        }
+        j_step = j_step - 1usize
+        let j = j_step
+
+        // D3: Estimate trial quotient digit qhat and remainder rhat.
+        let num_hi = u64.from(un[j + nb])
+        let num_lo = u64.from(un[(j + nb) - 1usize])
+        let u_next = u64.from(un[(j + nb) - 2usize])
+        var qhat: u64 = 0u64
+        var rhat: u64 = 0u64
+        if num_hi >= v1 {
+            qhat = 0xFFFFFFFFu64
+            rhat = num_lo + v1
+        } else {
+            let dividend = (num_hi << 32u64) | num_lo
+            qhat = dividend / v1
+            rhat = dividend % v1
+        }
+        loop {
+            if rhat >= 0x100000000u64 {
+                break
+            }
+            if (qhat * v2) <= ((rhat << 32u64) | u_next) {
+                break
+            }
+            qhat = qhat - 1u64
+            rhat = rhat + v1
+        }
+
+        // D4: Multiply and subtract qhat * vn from un[j..=j + nb].
+        var k: u64 = 0u64
+        var sub_borrow: u64 = 0u64
+        for i in 0usize..nb {
+            let prod = (qhat * u64.from(vn[i])) + k
+            let prod_lo = prod & 0xFFFFFFFFu64
+            k = prod >> 32u64
+            let sub_tot = prod_lo + sub_borrow
+            let u_val = u64.from(un[j + i])
+            if u_val >= sub_tot {
+                un[j + i] = u32.trunc(u_val - sub_tot)
+                sub_borrow = 0u64
+            } else {
+                un[j + i] = u32.trunc((0x100000000u64 + u_val) - sub_tot)
+                sub_borrow = 1u64
+            }
+        }
+        let top_sub = k + sub_borrow
+        let top_u = u64.from(un[j + nb])
+        var neg = false
+        if top_u >= top_sub {
+            un[j + nb] = u32.trunc(top_u - top_sub)
+        } else {
+            un[j + nb] = u32.trunc((0x100000000u64 + top_u) - top_sub)
+            neg = true
+        }
+
+        // D5/D6: Add back vn if qhat was 1 too large.
+        if neg {
+            qhat = qhat - 1u64
+            var add_carry: u64 = 0u64
+            for i in 0usize..nb {
+                let sum = u64.from(un[j + i]) + u64.from(vn[i]) + add_carry
+                un[j + i] = u32.trunc(sum & 0xFFFFFFFFu64)
+                add_carry = sum >> 32u64
+            }
+            un[j + nb] = u32.trunc((u64.from(un[j + nb]) + add_carry) & 0xFFFFFFFFu64)
+        }
+        q_limbs[j] = u32.trunc(qhat)
+    }
+
+    // D8: Unnormalize remainder by shifting right by shift.
+    var r_limbs = Vec.[u32].with_capacity(nb)
+    if shift == 0u32 {
+        for i in 0usize..nb {
+            Vec.push(inout r_limbs, un[i])
+        }
+    } else {
+        let inv_shift = 32u32 - shift
+        for i in 0usize..nb {
+            let lo = un[i] >> shift
+            let hi = if (i + 1usize) < nb { un[i + 1usize] << inv_shift } else { 0u32 }
+            Vec.push(inout r_limbs, lo | hi)
         }
     }
+
+    var q = BigUint.{ limbs: move q_limbs }
+    var r = BigUint.{ limbs: move r_limbs }
     normalize(inout q)
     normalize(inout r)
     (move q, move r)
@@ -950,6 +1053,189 @@ fn u_gcd(in a: BigUint, in b: BigUint) -> BigUint needs Alloc {
     move x
 }
 
+fn mont_neg_inv_u32(m0: u32) -> u32 {
+    // Computes -m0^(-1) mod 2^32 for odd m0 via five Newton-Raphson iterations.
+    var inv: u32 = 1u32
+    for _ in 0usize..5usize {
+        inv = inv *% (2u32 -% (m0 *% inv))
+    }
+    0u32 -% inv
+}
+
+fn mont_mul_cios(
+    a: view [u32],
+    b: view [u32],
+    m: view [u32],
+    n0_inv: u32,
+    inout t: Vec[u32],
+    inout out: Vec[u32],
+) {
+    let k = Slice.len(m)
+    for i in 0usize..(k + 2usize) {
+        t[i] = 0u32
+    }
+    for i in 0usize..k {
+        let ai = u64.from(a[i])
+        var c: u64 = 0u64
+        for j in 0usize..k {
+            let sum = u64.from(t[j]) + (ai * u64.from(b[j])) + c
+            t[j] = u32.trunc(sum & 0xFFFFFFFFu64)
+            c = sum >> 32u64
+        }
+        let sum_k = u64.from(t[k]) + c
+        t[k] = u32.trunc(sum_k & 0xFFFFFFFFu64)
+        t[k + 1usize] = u32.trunc(sum_k >> 32u64)
+
+        let m_fac = u64.from(t[0usize] *% n0_inv)
+        let p0 = u64.from(t[0usize]) + (m_fac * u64.from(m[0usize]))
+        var c2 = p0 >> 32u64
+        for j in 1usize..k {
+            let sum = u64.from(t[j]) + (m_fac * u64.from(m[j])) + c2
+            t[j - 1usize] = u32.trunc(sum & 0xFFFFFFFFu64)
+            c2 = sum >> 32u64
+        }
+        let sum_k2 = u64.from(t[k]) + c2
+        t[k - 1usize] = u32.trunc(sum_k2 & 0xFFFFFFFFu64)
+        t[k] = u32.trunc(u64.from(t[k + 1usize]) + (sum_k2 >> 32u64))
+        t[k + 1usize] = 0u32
+    }
+
+    var ge_mod = t[k] != 0u32
+    if !ge_mod {
+        var idx = k
+        loop {
+            if idx == 0usize {
+                ge_mod = true
+                break
+            }
+            idx = idx - 1usize
+            if t[idx] != m[idx] {
+                ge_mod = t[idx] > m[idx]
+                break
+            }
+        }
+    }
+
+    if ge_mod {
+        var borrow: u64 = 0u64
+        for i in 0usize..k {
+            let tv = u64.from(t[i])
+            let sub = u64.from(m[i]) + borrow
+            if tv >= sub {
+                out[i] = u32.trunc(tv - sub)
+                borrow = 0u64
+            } else {
+                out[i] = u32.trunc((0x100000000u64 + tv) - sub)
+                borrow = 1u64
+            }
+        }
+    } else {
+        for i in 0usize..k {
+            out[i] = t[i]
+        }
+    }
+}
+
+fn u_mod_pow_mont(in base: BigUint, in exp: BigUint, in modulus: BigUint) -> BigUint needs Alloc fails BigIntError {
+    let k = Vec.len(modulus.limbs)
+    let n0_inv = mont_neg_inv_u32(modulus.limbs[0usize])
+
+    // Compute R^2 mod modulus where R = 2^(32 * k).
+    var r2_limbs = Vec.[u32].new()
+    Vec.resize(inout r2_limbs, (2usize * k) + 1usize, 0u32)
+    r2_limbs[2usize * k] = 1u32
+    let r2_big = BigUint.{ limbs: move r2_limbs }
+    let (_, r2_mod) = u_div_rem(in r2_big, modulus)?
+
+    var r2_pad = Vec.[u32].new()
+    Vec.resize(inout r2_pad, k, 0u32)
+    for i in 0usize..Vec.len(r2_mod.limbs) {
+        r2_pad[i] = r2_mod.limbs[i]
+    }
+
+    var base_pad = Vec.[u32].new()
+    Vec.resize(inout base_pad, k, 0u32)
+    for i in 0usize..Vec.len(base.limbs) {
+        base_pad[i] = base.limbs[i]
+    }
+
+    var one_pad = Vec.[u32].new()
+    Vec.resize(inout one_pad, k, 0u32)
+    one_pad[0usize] = 1u32
+
+    var scratch = Vec.[u32].new()
+    Vec.resize(inout scratch, k + 2usize, 0u32)
+
+    var cur_mont = Vec.[u32].new()
+    Vec.resize(inout cur_mont, k, 0u32)
+    mont_mul_cios(
+        Vec.as_slice(base_pad),
+        Vec.as_slice(r2_pad),
+        Vec.as_slice(modulus.limbs),
+        n0_inv,
+        inout scratch,
+        inout cur_mont,
+    )
+
+    var res_mont = Vec.[u32].new()
+    Vec.resize(inout res_mont, k, 0u32)
+    mont_mul_cios(
+        Vec.as_slice(one_pad),
+        Vec.as_slice(r2_pad),
+        Vec.as_slice(modulus.limbs),
+        n0_inv,
+        inout scratch,
+        inout res_mont,
+    )
+
+    var tmp_out = Vec.[u32].new()
+    Vec.resize(inout tmp_out, k, 0u32)
+
+    let ebits = u_bit_len(exp)
+    for bit in 0usize..ebits {
+        let w = exp.limbs[bit / 32usize]
+        if ((w >> u32.trunc(bit % 32usize)) & 1u32) != 0u32 {
+            mont_mul_cios(
+                Vec.as_slice(res_mont),
+                Vec.as_slice(cur_mont),
+                Vec.as_slice(modulus.limbs),
+                n0_inv,
+                inout scratch,
+                inout tmp_out,
+            )
+            let swap_r = move res_mont
+            res_mont = move tmp_out
+            tmp_out = move swap_r
+        }
+        if (bit + 1usize) < ebits {
+            mont_mul_cios(
+                Vec.as_slice(cur_mont),
+                Vec.as_slice(cur_mont),
+                Vec.as_slice(modulus.limbs),
+                n0_inv,
+                inout scratch,
+                inout tmp_out,
+            )
+            let swap_c = move cur_mont
+            cur_mont = move tmp_out
+            tmp_out = move swap_c
+        }
+    }
+
+    mont_mul_cios(
+        Vec.as_slice(res_mont),
+        Vec.as_slice(one_pad),
+        Vec.as_slice(modulus.limbs),
+        n0_inv,
+        inout scratch,
+        inout tmp_out,
+    )
+
+    var out = BigUint.{ limbs: move tmp_out }
+    normalize(inout out)
+    move out
+}
+
 fn u_mod_pow(in base: BigUint, in exp: BigUint, in modulus: BigUint) -> BigUint needs Alloc fails BigIntError {
     if u_is_zero(modulus) {
         fail BigIntError.DivisionByZero
@@ -958,6 +1244,9 @@ fn u_mod_pow(in base: BigUint, in exp: BigUint, in modulus: BigUint) -> BigUint 
         return u_zero()
     }
     let (_, bmod) = u_div_rem(base, modulus)?
+    if (modulus.limbs[0usize] & 1u32) != 0u32 {
+        return u_mod_pow_mont(in bmod, exp, modulus)?
+    }
     var cur = move bmod
     var res = u_one()
     let ebits = u_bit_len(exp)
@@ -2050,6 +2339,195 @@ test "bigint bytes bit isqrt mod_inv radix signed der bytes and zero leaks" {
         assert((enc_m129[0usize] == 0xFFu8) and (enc_m129[1usize] == 0x7Fu8))
         let non_min_m1: [u8; 3] = [0xFFu8, 0xFFu8, 0xFFu8]
         assert(BigInt.eq(in BigInt.from_be_bytes_signed(Slice.as_view(non_min_m1)), in BigInt.from_i64(-1i64)))
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
+
+fn assert_div_rem_identity(in a: BigUint, in b: BigUint) needs Alloc {
+    let (q, r) = BigUint.div_rem(in a, in b) catch |_| {
+        assert(false)
+        (BigUint.zero(), BigUint.zero())
+    }
+    assert(BigUint.cmp(in r, in b) < 0)
+    let qb = BigUint.mul(in q, in b)
+    let recon = BigUint.add(in qb, in r)
+    assert(BigUint.eq(in recon, in a))
+}
+
+fn must_hex_uint(s: Str) -> BigUint needs Alloc {
+    BigUint.from_str_radix(s, 16u32) catch |_| {
+        assert(false)
+        BigUint.zero()
+    }
+}
+
+test "knuth division and montgomery mod_pow edge cases" {
+    var ta = mem.TestingAllocator.with_capacity(2097152usize, 8192usize)
+    with Alloc = ta {
+        let zero = BigUint.zero()
+        let one = BigUint.one()
+        let two = BigUint.from_u64(2u64)
+        let three = BigUint.from_u64(3u64)
+        let five = BigUint.from_u64(5u64)
+        let seven = BigUint.from_u64(7u64)
+
+        // Knuth D with shift == 0 (high limb >= 0x80000000).
+        let a_s0 = must_hex_uint("fedcba98765432100123456789abcdef11223344")
+        let b_s0 = must_hex_uint("800000000000000100000003")
+        assert_div_rem_identity(in a_s0, in b_s0)
+
+        // Knuth D with shift > 0 (high limb < 0x80000000).
+        let a_sp = must_hex_uint("abcdef0123456789fedcba9876543210deadbeefcafe0001")
+        let b_sp = must_hex_uint("00000001ffffffff00000005")
+        assert_div_rem_identity(in a_sp, in b_sp)
+        let b_sp2 = must_hex_uint("00000017abcdef0123456789")
+        assert_div_rem_identity(in a_sp, in b_sp2)
+
+        // Knuth D num_hi >= v1 clamping (forces qhat = 0xFFFFFFFF, both kept and adjusted).
+        let a_clamp = must_hex_uint("8000000000000000ffffffff")
+        let b_clamp = must_hex_uint("8000000000000001")
+        let (q_clamp, r_clamp) = BigUint.div_rem(in a_clamp, in b_clamp) catch |_| {
+            assert(false)
+            (BigUint.zero(), BigUint.zero())
+        }
+        assert(BigUint.eq(in q_clamp, in must_hex_uint("ffffffff")))
+        assert(BigUint.eq(in r_clamp, in must_hex_uint("8000000000000000")))
+        assert_div_rem_identity(in a_clamp, in b_clamp)
+        let a_clamp2 = must_hex_uint("800000000000000000000000")
+        let b_clamp2 = must_hex_uint("80000000ffffffff")
+        let (q_clamp2, r_clamp2) = BigUint.div_rem(in a_clamp2, in b_clamp2) catch |_| {
+            assert(false)
+            (BigUint.zero(), BigUint.zero())
+        }
+        assert(BigUint.eq(in q_clamp2, in must_hex_uint("fffffffe")))
+        assert(BigUint.eq(in r_clamp2, in must_hex_uint("00000002fffffffe")))
+        assert_div_rem_identity(in a_clamp2, in b_clamp2)
+
+        // Knuth D6 add-back (underflow triggers adding divisor back and decrementing qhat).
+        let a_d6 = must_hex_uint("7fffffff800000000000000000000000")
+        let b_d6 = must_hex_uint("8000000000000000ffffffff")
+        assert_div_rem_identity(in a_d6, in b_d6)
+        let a_d6_sh = must_hex_uint("0fffffff000000000000000000000000")
+        let b_d6_sh = must_hex_uint("10000000000000001fffffff")
+        assert_div_rem_identity(in a_d6_sh, in b_d6_sh)
+
+        // Multi-limb quotient cases verifying a == q * b + r and r < b.
+        let a_multi = must_hex_uint("123456789abcdef0fedcba987654321000112233445566778899aabbccddeeff0123456789abcdef")
+        let b_multi = must_hex_uint("0000deadbeefcafe11223344")
+        let (q_multi, r_multi) = BigUint.div_rem(in a_multi, in b_multi) catch |_| {
+            assert(false)
+            (BigUint.zero(), BigUint.zero())
+        }
+        assert(Vec.len(q_multi.limbs) >= 6usize)
+        assert(BigUint.cmp(in r_multi, in b_multi) < 0)
+        assert(BigUint.eq(in BigUint.add(in BigUint.mul(in q_multi, in b_multi), in r_multi), in a_multi))
+
+        // CIOS Montgomery edge cases: modulus == 1 with exp == 0 and exp > 0.
+        let mp_001 = BigUint.mod_pow(in zero, in zero, in one) catch |_| BigUint.one()
+        let mp_501 = BigUint.mod_pow(in five, in zero, in one) catch |_| BigUint.one()
+        let mp_5e1 = BigUint.mod_pow(in five, in BigUint.from_u64(17u64), in one) catch |_| BigUint.one()
+        assert(BigUint.is_zero(in mp_001))
+        assert(BigUint.is_zero(in mp_501))
+        assert(BigUint.is_zero(in mp_5e1))
+
+        // Even multi-limb modulus fallback matches direct pow + div_rem.
+        let m_even = must_hex_uint("1000000000000000100000002")
+        let a_even = must_hex_uint("123456789abcdef01234567")
+        let mp_even = BigUint.mod_pow(in a_even, in five, in m_even) catch |_| BigUint.zero()
+        let p_even = BigUint.pow(in a_even, 5u32)
+        let (_, r_even) = BigUint.div_rem(in p_even, in m_even) catch |_| (BigUint.zero(), BigUint.zero())
+        assert(BigUint.eq(in mp_even, in r_even))
+
+        // Single-limb odd modulus (k == 1): exp == 0, base == 0, base >= modulus, and direct value check.
+        let m_k1 = BigUint.from_u64(0xFFFF_FFFBu64)
+        let mp_00_k1 = BigUint.mod_pow(in zero, in zero, in m_k1) catch |_| BigUint.zero()
+        let mp_a0_k1 = BigUint.mod_pow(in five, in zero, in m_k1) catch |_| BigUint.zero()
+        let mp_0e_k1 = BigUint.mod_pow(in zero, in seven, in m_k1) catch |_| BigUint.one()
+        assert(BigUint.eq(in mp_00_k1, in one))
+        assert(BigUint.eq(in mp_a0_k1, in one))
+        assert(BigUint.is_zero(in mp_0e_k1))
+        let base_ge_k1 = BigUint.add(in BigUint.mul(in three, in m_k1), in seven)
+        let mp_ge_k1 = BigUint.mod_pow(in base_ge_k1, in five, in m_k1) catch |_| BigUint.zero()
+        let mp_7_k1 = BigUint.mod_pow(in seven, in five, in m_k1) catch |_| BigUint.zero()
+        assert(BigUint.eq(in mp_ge_k1, in mp_7_k1))
+        assert(BigUint.eq(in mp_7_k1, in BigUint.from_u64(16807u64)))
+        let mp_eq_k1 = BigUint.mod_pow(in m_k1, in three, in m_k1) catch |_| BigUint.one()
+        assert(BigUint.is_zero(in mp_eq_k1))
+
+        // Multi-limb odd modulus: exp == 0, base == 0, base >= modulus.
+        let m_odd = must_hex_uint("d5a7b9c3e1f20489a3b5c7d9e1f30517")
+        let mp_00_odd = BigUint.mod_pow(in zero, in zero, in m_odd) catch |_| BigUint.zero()
+        let mp_a0_odd = BigUint.mod_pow(in a_even, in zero, in m_odd) catch |_| BigUint.zero()
+        let mp_0e_odd = BigUint.mod_pow(in zero, in seven, in m_odd) catch |_| BigUint.one()
+        assert(BigUint.eq(in mp_00_odd, in one))
+        assert(BigUint.eq(in mp_a0_odd, in one))
+        assert(BigUint.is_zero(in mp_0e_odd))
+        let base_ge_odd = BigUint.add(in BigUint.mul(in three, in m_odd), in seven)
+        let mp_ge_odd = BigUint.mod_pow(in base_ge_odd, in five, in m_odd) catch |_| BigUint.zero()
+        let mp_7_odd = BigUint.mod_pow(in seven, in five, in m_odd) catch |_| BigUint.zero()
+        assert(BigUint.eq(in mp_ge_odd, in mp_7_odd))
+        assert(BigUint.eq(in mp_7_odd, in BigUint.from_u64(16807u64)))
+
+        // Exact t == m subtraction boundary in mont_mul_cios (m = 0xFFFFFFFF = 65535 * 65537).
+        var m_exact = Vec.[u32].with_capacity(1usize)
+        Vec.push(inout m_exact, 0xFFFF_FFFFu32)
+        var a_exact = Vec.[u32].with_capacity(1usize)
+        Vec.push(inout a_exact, 65535u32)
+        var b_exact = Vec.[u32].with_capacity(1usize)
+        Vec.push(inout b_exact, 65537u32)
+        var scratch_t = Vec.[u32].with_capacity(3usize)
+        for _ in 0usize..3usize {
+            Vec.push(inout scratch_t, 0u32)
+        }
+        var out_exact = Vec.[u32].with_capacity(1usize)
+        Vec.push(inout out_exact, 99u32)
+        let n0_exact = mont_neg_inv_u32(0xFFFF_FFFFu32)
+        mont_mul_cios(Vec.as_slice(a_exact), Vec.as_slice(b_exact), Vec.as_slice(m_exact), n0_exact, inout scratch_t, inout out_exact)
+        assert(out_exact[0usize] == 0u32)
+
+        // Multi-limb exact multiple reduction: (0xFFFFFFFF)^2 mod (0xFFFFFFFF^2) == 0 and (m - 1)^2 == 1.
+        let half_m = BigUint.from_u64(0xFFFF_FFFFu64)
+        let m_sq = BigUint.mul(in half_m, in half_m)
+        let mp_sq0 = BigUint.mod_pow(in half_m, in two, in m_sq) catch |_| BigUint.one()
+        assert(BigUint.is_zero(in mp_sq0))
+        let m_odd_m1 = BigUint.sub_sat(in m_odd, in one)
+        let mp_m1_sq = BigUint.mod_pow(in m_odd_m1, in two, in m_odd) catch |_| BigUint.zero()
+        let mp_m1_cu = BigUint.mod_pow(in m_odd_m1, in three, in m_odd) catch |_| BigUint.zero()
+        assert(BigUint.eq(in mp_m1_sq, in one))
+        assert(BigUint.eq(in mp_m1_cu, in m_odd_m1))
+
+        // RSA-2048 and RSA-4096 parity checks (multiplicative homomorphism and exponent composition).
+        let p2048 = BigUint.shl(in one, 2048) catch |_| BigUint.zero()
+        let m2048 = BigUint.sub_sat(in p2048, in BigUint.from_u64(105u64))
+        let g1 = must_hex_uint("deadbeefcafebabe0123456789abcdef13579bdf2468ace0")
+        let g2 = must_hex_uint("feedfacebaadf00d9876543210fedcba2468ace013579bdf")
+        let g12 = BigUint.mul(in g1, in g2)
+        let e2048 = BigUint.from_u64(65537u64)
+        let lhs2048 = BigUint.mod_pow(in g12, in e2048, in m2048) catch |_| BigUint.zero()
+        let r1_2048 = BigUint.mod_pow(in g1, in e2048, in m2048) catch |_| BigUint.zero()
+        let r2_2048 = BigUint.mod_pow(in g2, in e2048, in m2048) catch |_| BigUint.zero()
+        let (_, rhs2048) = BigUint.div_rem(in BigUint.mul(in r1_2048, in r2_2048), in m2048) catch |_| (BigUint.zero(), BigUint.zero())
+        assert(BigUint.eq(in lhs2048, in rhs2048))
+
+        let p4096 = BigUint.shl(in one, 4096) catch |_| BigUint.zero()
+        let m4096 = BigUint.sub_sat(in p4096, in BigUint.from_u64(15u64))
+        let e_a = BigUint.from_u64(17u64)
+        let e_b = BigUint.from_u64(257u64)
+        let e_ab = BigUint.from_u64(4369u64)
+        let step1_4096 = BigUint.mod_pow(in g1, in e_a, in m4096) catch |_| BigUint.zero()
+        let step2_4096 = BigUint.mod_pow(in step1_4096, in e_b, in m4096) catch |_| BigUint.zero()
+        let direct_4096 = BigUint.mod_pow(in g1, in e_ab, in m4096) catch |_| BigUint.zero()
+        assert(BigUint.eq(in step2_4096, in direct_4096))
+        let m4096_m1 = BigUint.sub_sat(in m4096, in one)
+        let sq_4096 = BigUint.mod_pow(in m4096_m1, in two, in m4096) catch |_| BigUint.zero()
+        assert(BigUint.eq(in sq_4096, in one))
     }
     let st = mem.TestingAllocator.stats(in ta)
     assert(st.alloc_count > 0usize)

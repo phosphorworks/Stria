@@ -34,27 +34,16 @@ void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::files
                             const std::vector<std::string>& compilers)
 {
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        SCOPED_TRACE(compilers[i]);
-        const auto outBin = workDir / (binPrefix + "_" + std::to_string(i));
-        std::vector<std::string> ccArgs = {
-            compilers[i], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O1", "-pthread",
-        };
-        StriaSelfHost::addActiveSanitizerFlags(ccArgs);
-        ccArgs.push_back(cPath.string());
-        ccArgs.emplace_back("-o");
-        ccArgs.push_back(outBin.string());
-        ccArgs.emplace_back("-lm");
-
-        const ProcResult ccRes = runCommand(ccArgs);
-        EXPECT_EQ(ccRes.exitCode, 0) << compilers[i] << ":\n" << ccRes.stderrText;
-        if (ccRes.exitCode != 0) {
+    const auto runs = StriaSelfHost::buildAndRunStrictC11Parallel(cPath, workDir, binPrefix, compilers, {"-pthread"});
+    for (const auto& r : runs) {
+        SCOPED_TRACE(r.compiler);
+        EXPECT_TRUE(r.built) << r.compiler << ":\n" << r.buildErr;
+        if (!r.built) {
             continue;
         }
-        const ProcResult ccRun = runCommand({outBin.string()});
-        EXPECT_EQ(ccRun.exitCode, 0) << compilers[i] << ":\n" << ccRun.stderrText;
-        EXPECT_TRUE(ccRun.stderrText.empty()) << compilers[i] << ":\n" << ccRun.stderrText;
-        EXPECT_EQ(ccRun.stdoutText, expectedStdout) << compilers[i];
+        EXPECT_EQ(r.runRes.exitCode, 0) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_TRUE(r.runRes.stderrText.empty()) << r.compiler << ":\n" << r.runRes.stderrText;
+        EXPECT_EQ(r.runRes.stdoutText, expectedStdout) << r.compiler;
     }
 }
 
@@ -63,34 +52,47 @@ void compileAndRunAsanUbsanC11(const std::filesystem::path& cPath, const std::fi
                                const std::vector<std::string>& compilers)
 {
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
+    struct SanRun
+    {
+        ProcResult ccRes;
+        ProcResult ccRun;
+    };
+    std::vector<SanRun> runs(compilers.size());
+    StriaTest::runInParallel(
+        compilers.size(),
+        [&](size_t i) {
+            const auto outBin = workDir / (binPrefix + "_asan_" + std::to_string(i));
+            runs[i].ccRes = runCommand({
+                compilers[i],
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic",
+                "-Werror",
+                StriaSelfHost::kSanitizerAwareOptFlag,
+                "-g",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+                "-pthread",
+                cPath.string(),
+                "-o",
+                outBin.string(),
+                "-lm",
+            });
+            if (runs[i].ccRes.exitCode == 0) {
+                runs[i].ccRun = runCommand({outBin.string()});
+            }
+        },
+        2U);
     for (size_t i = 0; i < compilers.size(); ++i) {
         SCOPED_TRACE(compilers[i] + " asan+ubsan");
-        const auto outBin = workDir / (binPrefix + "_asan_" + std::to_string(i));
-        const ProcResult ccRes = runCommand({
-            compilers[i],
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Wpedantic",
-            "-Werror",
-            "-O1",
-            "-g",
-            "-fsanitize=address,undefined",
-            "-fno-sanitize-recover=all",
-            "-pthread",
-            cPath.string(),
-            "-o",
-            outBin.string(),
-            "-lm",
-        });
-        EXPECT_EQ(ccRes.exitCode, 0) << compilers[i] << ":\n" << ccRes.stderrText;
-        if (ccRes.exitCode != 0) {
+        EXPECT_EQ(runs[i].ccRes.exitCode, 0) << compilers[i] << ":\n" << runs[i].ccRes.stderrText;
+        if (runs[i].ccRes.exitCode != 0) {
             continue;
         }
-        const ProcResult ccRun = runCommand({outBin.string()});
-        EXPECT_EQ(ccRun.exitCode, 0) << compilers[i] << ":\n" << ccRun.stderrText;
-        EXPECT_TRUE(ccRun.stderrText.empty()) << compilers[i] << ":\n" << ccRun.stderrText;
-        EXPECT_EQ(ccRun.stdoutText, expectedStdout) << compilers[i];
+        EXPECT_EQ(runs[i].ccRun.exitCode, 0) << compilers[i] << ":\n" << runs[i].ccRun.stderrText;
+        EXPECT_TRUE(runs[i].ccRun.stderrText.empty()) << compilers[i] << ":\n" << runs[i].ccRun.stderrText;
+        EXPECT_EQ(runs[i].ccRun.stdoutText, expectedStdout) << compilers[i];
     }
 }
 
