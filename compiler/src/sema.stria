@@ -973,9 +973,8 @@ fn check_stmt(
     if (sk == ast.NODE_DEFER_STMT) or (sk == ast.NODE_ERRDEFER_STMT) {
         let e = pool.a[usize.from(stmt)]
         let had_lin = Vec.len(ck.fn_linear_locals) > 0usize
-        let saved_moved = sema_model.copy_vec_u8(ck.local_moved)
-        let saved_lin = if had_lin { sema_model.copy_vec_u8(ck.local_linear_consumed) } else { Vec.[u8].new() }
-        let saved_len = Vec.len(saved_moved)
+        let defer_snap = sema_ownership.push_move_snap(inout ck, had_lin)
+        let saved_len = defer_snap.move_len
         let scope_d = sema_ownership.current_scope_depth(ck)
         let my_outer_limit = u32.trunc(sema_model.local_count(ck.out[0usize]))
         let prev_outer_limit = ck.defer_outer_limit
@@ -1028,13 +1027,15 @@ fn check_stmt(
 
         var moved_locals = Vec.[u32].new()
         var lin_locals = Vec.[u32].new()
-        for idx in 0usize..saved_len {
-            let lid = ck.fn_local_base + u32.trunc(idx)
-            if (saved_moved[idx] == 0u8) and (ck.local_moved[idx] != 0u8) {
-                Vec.push(inout moved_locals, lid)
-            }
-            if (!entry_is_err) and had_lin and (saved_lin[idx] == 0u8) and (ck.local_linear_consumed[idx] != 0u8) {
-                Vec.push(inout lin_locals, lid)
+        if (ck.move_epoch != defer_snap.move_epoch) or (had_lin and (ck.lin_epoch != defer_snap.lin_epoch)) {
+            for idx in 0usize..saved_len {
+                let lid = ck.fn_local_base + u32.trunc(idx)
+                if (sema_ownership.snap_move_at(ck, defer_snap, idx) == 0u8) and (ck.local_moved[idx] != 0u8) {
+                    Vec.push(inout moved_locals, lid)
+                }
+                if (!entry_is_err) and had_lin and (sema_ownership.snap_lin_at(ck, defer_snap, idx) == 0u8) and (ck.local_linear_consumed[idx] != 0u8) {
+                    Vec.push(inout lin_locals, lid)
+                }
             }
         }
         Vec.push(
@@ -1049,7 +1050,8 @@ fn check_stmt(
                 lin_locals: move lin_locals,
             },
         )
-        sema_ownership.restore_move_state(inout ck, saved_moved, saved_lin, had_lin)
+        sema_ownership.restore_move_snap(inout ck, defer_snap)
+        sema_ownership.pop_move_snap(inout ck, defer_snap)
         sema_model.set_node_ty(inout ck, stmt, types.TY_UNIT)
         return types.TY_UNIT
     }
@@ -1278,7 +1280,7 @@ fn check_stmt(
             0u32
         }
         let outer_limit = u32.trunc(sema_model.local_count(ck.out[0usize]))
-        let before_moved = sema_model.copy_vec_u8(ck.local_moved)
+        let before_snap = sema_ownership.push_move_snap(inout ck, false)
         sema_ownership.push_scope(inout ck)
         sema_match.bind_pattern(inout ck, pool, prog, pat, elem_ty, is_inout, 0u32, false, 0u32, inout strings, inout diags)
         if is_inout and (pat != ast.INVALID_NODE) and (usize.from(pat) < Vec.len(ck.out[0usize].node_target_kinds)) and
@@ -1296,13 +1298,13 @@ fn check_stmt(
         let _ = Vec.pop(inout ck.loops)
         sema_ownership.pop_scope(inout ck, true, strings, inout diags)
         sema_ownership.prune_borrow_inv_above(inout ck, outer_limit)
-        if (body_ty != types.TY_NEVER) or saw_cont {
-            let bn = Vec.len(before_moved)
+        if ((body_ty != types.TY_NEVER) or saw_cont) and (ck.move_epoch != before_snap.move_epoch) {
+            let bn = before_snap.move_len
             let cn = Vec.len(ck.local_moved)
             let lim = if bn < cn { bn } else { cn }
             for idx in 0usize..lim {
                 let lid = ck.fn_local_base + u32.trunc(idx)
-                let before_m = before_moved[idx] != 0u8
+                let before_m = sema_ownership.snap_move_at(ck, before_snap, idx) != 0u8
                 let after_m = ck.local_moved[idx] != 0u8
                 if (!before_m) and after_m {
                     let lname = intern.get(strings, sema_model.local_at(ck.out[0usize], usize.from(lid)).name)
@@ -1315,6 +1317,7 @@ fn check_stmt(
                 }
             }
         }
+        sema_ownership.pop_move_snap(inout ck, before_snap)
         sema_model.set_node_ty(inout ck, stmt, types.TY_UNIT)
         return types.TY_UNIT
     }
@@ -1598,7 +1601,7 @@ fn check_ident_expr(
         .None => {}
     }
 
-    match sema_model.find_import_target(prog, ck.cur_mod, sym) {
+    match sema_model.find_import_target_in(ck, prog, ck.cur_mod, sym) {
         .Some(tmod) => {
             sema_model.set_node(inout ck, expr, types.TY_UNIT, sema_model.TGT_MODULE_ALIAS, tmod)
             return types.TY_UNIT
@@ -1657,11 +1660,11 @@ fn check_match_expr(
 
     let outer_limit = u32.trunc(sema_model.local_count(ck.out[0usize]))
     let had_lin = Vec.len(ck.fn_linear_locals) > 0usize
-    let base_moved = sema_model.copy_vec_u8(ck.local_moved)
-    let base_lin = if had_lin { sema_model.copy_vec_u8(ck.local_linear_consumed) } else { Vec.[u8].new() }
+    let base_snap = sema_ownership.push_move_snap(inout ck, had_lin)
+    var merged_snap = base_snap
+    var merged_dirty = false
+    var at_base = true
     let base_inv = sema_ownership.copy_borrow_inv(ck.borrow_invalidated)
-    var merged_moved = sema_model.copy_vec_u8(ck.local_moved)
-    var merged_lin = if had_lin { sema_model.copy_vec_u8(ck.local_linear_consumed) } else { Vec.[u8].new() }
     var merged_inv = sema_ownership.copy_borrow_inv(ck.borrow_invalidated)
     var first_normal_arm = true
     var res_ty = if hint != types.TY_ERROR { hint } else { types.TY_NEVER }
@@ -1675,7 +1678,12 @@ fn check_match_expr(
         let guard = pool.b[usize.from(arm)]
         let body = pool.c[usize.from(arm)]
 
-        sema_ownership.restore_move_state(inout ck, base_moved, base_lin, had_lin)
+        if !at_base {
+            sema_ownership.restore_move_snap(inout ck, base_snap)
+            at_base = true
+        }
+        let arm_start_move_epoch = ck.move_epoch
+        let arm_start_lin_epoch = ck.lin_epoch
         sema_ownership.restore_borrow_inv_prefix(inout ck, base_inv, outer_limit)
         sema_ownership.push_scope(inout ck)
 
@@ -1724,19 +1732,21 @@ fn check_match_expr(
         var guard_diverged = false
         if guard != ast.INVALID_NODE {
             let guard_had_lin = Vec.len(ck.fn_linear_locals) > 0usize
-            let guard_pre_moved = sema_model.copy_vec_u8(ck.local_moved)
-            let guard_pre_lin = if guard_had_lin { sema_model.copy_vec_u8(ck.local_linear_consumed) } else { Vec.[u8].new() }
+            let guard_snap = sema_ownership.push_move_snap(inout ck, guard_had_lin)
             let gt = check_expr(inout ck, pool, prog, guard, types.TY_BOOL, inout strings, inout diags)
             sema_model.check_assignable(ck, types.TY_BOOL, gt, ast.span_of(pool, guard), "match guard", strings, inout diags)
-            let gm_n = Vec.len(guard_pre_moved)
-            for gli in 0usize..gm_n {
-                let moved_in_guard = (ck.local_moved[gli] != 0u8) and (guard_pre_moved[gli] == 0u8)
-                let lin_in_guard = guard_had_lin and (ck.local_linear_consumed[gli] != 0u8) and (guard_pre_lin[gli] == 0u8)
-                if moved_in_guard or lin_in_guard {
-                    diag.error(inout diags, "E_SEMA_MOVE_IN_GUARD", ast.span_of(pool, guard), "cannot move or consume an affine or linear value inside a match guard")
-                    break
+            if (ck.move_epoch != guard_snap.move_epoch) or (guard_had_lin and (ck.lin_epoch != guard_snap.lin_epoch)) {
+                let gm_n = guard_snap.move_len
+                for gli in 0usize..gm_n {
+                    let moved_in_guard = (ck.local_moved[gli] != 0u8) and (sema_ownership.snap_move_at(ck, guard_snap, gli) == 0u8)
+                    let lin_in_guard = guard_had_lin and (ck.local_linear_consumed[gli] != 0u8) and (sema_ownership.snap_lin_at(ck, guard_snap, gli) == 0u8)
+                    if moved_in_guard or lin_in_guard {
+                        diag.error(inout diags, "E_SEMA_MOVE_IN_GUARD", ast.span_of(pool, guard), "cannot move or consume an affine or linear value inside a match guard")
+                        break
+                    }
                 }
             }
+            sema_ownership.pop_move_snap(inout ck, guard_snap)
             if gt == types.TY_NEVER {
                 guard_diverged = true
             }
@@ -1764,42 +1774,47 @@ fn check_match_expr(
         }
         sema_ownership.pop_scope(inout ck, !arm_diverged, strings, inout diags)
 
+        let arm_changed = (ck.move_epoch != arm_start_move_epoch) or (had_lin and (ck.lin_epoch != arm_start_lin_epoch))
+        if arm_changed {
+            at_base = false
+        }
+
         if !arm_diverged {
-            let bn = Vec.len(base_moved)
             if first_normal_arm {
-                for idx in 0usize..bn {
-                    merged_moved[idx] = ck.local_moved[idx]
-                    if had_lin { merged_lin[idx] = ck.local_linear_consumed[idx] }
+                if arm_changed {
+                    merged_snap = sema_ownership.push_move_snap_mutable_prefix(inout ck, base_snap.move_len, had_lin)
+                    merged_dirty = true
                 }
                 Vec.clear(inout merged_inv)
                 sema_ownership.merge_borrow_inv_into(inout merged_inv, ck.borrow_invalidated, outer_limit)
                 first_normal_arm = false
             } else {
-                for idx in 0usize..bn {
-                    if ck.local_moved[idx] != 0u8 { merged_moved[idx] = 1u8 }
+                if arm_changed or merged_dirty {
+                    if !merged_dirty {
+                        merged_snap = sema_ownership.materialize_mutable_move_snap(inout ck, base_snap)
+                        merged_dirty = true
+                    }
+                    sema_ownership.merge_cur_into_mutable_snap(inout ck, merged_snap, outer_limit, sp, "match arms disagree on consuming a linear binding", inout diags)
                 }
                 sema_ownership.merge_borrow_inv_into(inout merged_inv, ck.borrow_invalidated, outer_limit)
-                if had_lin {
-                    sema_ownership.check_linear_branch_agreement(ck, merged_lin, ck.local_linear_consumed, outer_limit, sp, "match arms disagree on consuming a linear binding", inout diags)
-                    for idx in 0usize..bn {
-                        if ck.local_linear_consumed[idx] == 0u8 { merged_lin[idx] = 0u8 }
-                    }
-                }
             }
         }
     }
 
     if !first_normal_arm {
-        let bn = Vec.len(base_moved)
-        for idx in 0usize..bn {
-            ck.local_moved[idx] = merged_moved[idx]
-            if had_lin { ck.local_linear_consumed[idx] = merged_lin[idx] }
+        if merged_dirty {
+            sema_ownership.restore_move_snap(inout ck, merged_snap)
+        } else if !at_base {
+            sema_ownership.restore_move_snap(inout ck, base_snap)
         }
         sema_ownership.restore_borrow_inv_prefix(inout ck, merged_inv, outer_limit)
     } else {
-        sema_ownership.restore_move_state(inout ck, base_moved, base_lin, had_lin)
+        if !at_base {
+            sema_ownership.restore_move_snap(inout ck, base_snap)
+        }
         sema_ownership.restore_borrow_inv_prefix(inout ck, base_inv, outer_limit)
     }
+    sema_ownership.pop_move_snap(inout ck, base_snap)
 
     // Check exhaustiveness via Maranget pattern matrix (guarded arms are excluded).
     if scrut_ty != types.TY_ERROR {
@@ -1937,60 +1952,73 @@ fn check_expr_inner(
 
         let outer_limit = u32.trunc(sema_model.local_count(ck.out[0usize]))
         let had_lin = Vec.len(ck.fn_linear_locals) > 0usize
-        let saved_moved = sema_model.copy_vec_u8(ck.local_moved)
-        let saved_lin = if had_lin { sema_model.copy_vec_u8(ck.local_linear_consumed) } else { Vec.[u8].new() }
+        let saved_snap = sema_ownership.push_move_snap(inout ck, had_lin)
         let saved_inv = sema_ownership.copy_borrow_inv(ck.borrow_invalidated)
         let then_ty = check_block(inout ck, pool, prog, then_blk, hint, inout strings, inout diags)
-        let then_moved = sema_model.copy_vec_u8(ck.local_moved)
-        let then_lin = if had_lin { sema_model.copy_vec_u8(ck.local_linear_consumed) } else { Vec.[u8].new() }
+        let then_changed = (ck.move_epoch != saved_snap.move_epoch) or (had_lin and (ck.lin_epoch != saved_snap.lin_epoch))
         let then_inv = sema_ownership.copy_borrow_inv(ck.borrow_invalidated)
-
-        sema_ownership.restore_move_state(inout ck, saved_moved, saved_lin, had_lin)
         sema_ownership.restore_borrow_inv_prefix(inout ck, saved_inv, outer_limit)
 
         if else_br == ast.INVALID_NODE {
             if (then_ty != types.TY_UNIT) and (then_ty != types.TY_NEVER) and (then_ty != types.TY_ERROR) {
                 sema_model.check_assignable(ck, types.TY_UNIT, then_ty, ast.span_of(pool, then_blk), "'if' without 'else'", strings, inout diags)
             }
-            let bn = Vec.len(saved_moved)
             if then_ty != types.TY_NEVER {
-                for idx in 0usize..bn {
-                    if then_moved[idx] != 0u8 { ck.local_moved[idx] = 1u8 }
+                if then_changed {
+                    if had_lin {
+                        sema_ownership.check_linear_snap_agreement_with_cur(ck, saved_snap, outer_limit, sp, "'if' branch consumes a linear binding without an 'else' branch", inout diags)
+                    }
+                    sema_ownership.merge_move_or_from_snap(inout ck, saved_snap)
+                    sema_ownership.clear_moved_above(inout ck, saved_snap.move_len)
+                    if had_lin {
+                        sema_ownership.restore_lin_snap(inout ck, saved_snap)
+                    } else {
+                        sema_ownership.clear_lin_above(inout ck, saved_snap.move_len)
+                    }
                 }
                 sema_ownership.merge_borrow_inv_into(inout ck.borrow_invalidated, then_inv, outer_limit)
-                if had_lin {
-                    sema_ownership.check_linear_branch_agreement(ck, saved_lin, then_lin, outer_limit, sp, "'if' branch consumes a linear binding without an 'else' branch", inout diags)
-                }
+            } else if then_changed {
+                sema_ownership.restore_move_snap(inout ck, saved_snap)
             }
+            sema_ownership.pop_move_snap(inout ck, saved_snap)
             sema_model.set_node_ty(inout ck, expr, types.TY_UNIT)
             return types.TY_UNIT
         }
 
+        var then_snap = saved_snap
+        if then_changed {
+            then_snap = sema_ownership.push_move_snap_mutable_prefix(inout ck, saved_snap.move_len, had_lin)
+            sema_ownership.restore_move_snap(inout ck, saved_snap)
+        }
+        let else_start_move_epoch = ck.move_epoch
+        let else_start_lin_epoch = ck.lin_epoch
         let else_hint = if (then_ty != types.TY_NEVER) and (then_ty != types.TY_ERROR) { then_ty } else { hint }
         let else_ty = check_expr(inout ck, pool, prog, else_br, else_hint, inout strings, inout diags)
+        let else_changed = (ck.move_epoch != else_start_move_epoch) or (had_lin and (ck.lin_epoch != else_start_lin_epoch))
 
-        let bn = Vec.len(saved_moved)
         if (then_ty != types.TY_NEVER) and (else_ty != types.TY_NEVER) {
-            for idx in 0usize..bn {
-                if then_moved[idx] != 0u8 { ck.local_moved[idx] = 1u8 }
+            if then_changed or else_changed {
+                sema_ownership.merge_move_or_from_snap(inout ck, then_snap)
+                sema_ownership.clear_moved_above(inout ck, saved_snap.move_len)
+                if had_lin {
+                    sema_ownership.check_linear_snap_agreement_with_cur(ck, then_snap, outer_limit, sp, "'if' and 'else' branches disagree on consuming a linear binding", inout diags)
+                    sema_ownership.merge_lin_and_from_snap(inout ck, then_snap)
+                }
+                sema_ownership.clear_lin_above(inout ck, saved_snap.move_len)
             }
             sema_ownership.prune_borrow_inv_above(inout ck, outer_limit)
             sema_ownership.merge_borrow_inv_into(inout ck.borrow_invalidated, then_inv, outer_limit)
-            if had_lin {
-                sema_ownership.check_linear_branch_agreement(ck, then_lin, ck.local_linear_consumed, outer_limit, sp, "'if' and 'else' branches disagree on consuming a linear binding", inout diags)
-                for idx in 0usize..bn {
-                    if then_lin[idx] == 0u8 { ck.local_linear_consumed[idx] = 0u8 }
-                }
-            }
         } else if (then_ty != types.TY_NEVER) and (else_ty == types.TY_NEVER) {
-            for idx in 0usize..bn {
-                ck.local_moved[idx] = then_moved[idx]
-                if had_lin { ck.local_linear_consumed[idx] = then_lin[idx] }
+            if then_changed or else_changed {
+                sema_ownership.restore_move_snap(inout ck, then_snap)
             }
             sema_ownership.restore_borrow_inv_prefix(inout ck, then_inv, outer_limit)
         } else {
+            sema_ownership.clear_moved_above(inout ck, saved_snap.move_len)
+            sema_ownership.clear_lin_above(inout ck, saved_snap.move_len)
             sema_ownership.prune_borrow_inv_above(inout ck, outer_limit)
         }
+        sema_ownership.pop_move_snap(inout ck, saved_snap)
 
         var res = types.TY_UNIT
         if (then_ty == types.TY_NEVER) and (else_ty == types.TY_NEVER) {
@@ -2018,7 +2046,7 @@ fn check_expr_inner(
         let label = pool.names[usize.from(expr)]
         let body = pool.a[usize.from(expr)]
         let outer_limit = u32.trunc(sema_model.local_count(ck.out[0usize]))
-        let before_moved = sema_model.copy_vec_u8(ck.local_moved)
+        let before_snap = sema_ownership.push_move_snap(inout ck, false)
         let loop_depth = sema_ownership.current_scope_depth(ck)
         Vec.push(inout ck.loops, sema_model.LoopFrame.{ label: label, break_ty: hint, has_break_val: false, saw_break: false, saw_continue: false, scope_depth: loop_depth })
         let body_ty = check_block(inout ck, pool, prog, body, types.TY_UNIT, inout strings, inout diags)
@@ -2029,13 +2057,13 @@ fn check_expr_inner(
         let saw_cont = ck.loops[frame_idx].saw_continue
         let _ = Vec.pop(inout ck.loops)
         sema_ownership.prune_borrow_inv_above(inout ck, outer_limit)
-        if (body_ty != types.TY_NEVER) or saw_cont {
-            let bn = Vec.len(before_moved)
+        if ((body_ty != types.TY_NEVER) or saw_cont) and (ck.move_epoch != before_snap.move_epoch) {
+            let bn = before_snap.move_len
             let cn = Vec.len(ck.local_moved)
             let lim = if bn < cn { bn } else { cn }
             for idx in 0usize..lim {
                 let lid = ck.fn_local_base + u32.trunc(idx)
-                let before_m = before_moved[idx] != 0u8
+                let before_m = sema_ownership.snap_move_at(ck, before_snap, idx) != 0u8
                 let after_m = ck.local_moved[idx] != 0u8
                 if (!before_m) and after_m {
                     let lname = intern.get(strings, sema_model.local_at(ck.out[0usize], usize.from(lid)).name)
@@ -2048,6 +2076,7 @@ fn check_expr_inner(
                 }
             }
         }
+        sema_ownership.pop_move_snap(inout ck, before_snap)
         let res = if !saw_brk {
             types.TY_NEVER
         } else if has_val {
@@ -2583,8 +2612,7 @@ fn check_expr_inner(
             diag.error(inout diags, "E_SEMA_CATCH_NON_FALLIBLE", sp, "'catch' requires a fallible left expression")
         }
         let had_lin = Vec.len(ck.fn_linear_locals) > 0usize
-        let saved_moved = sema_model.copy_vec_u8(ck.local_moved)
-        let saved_lin = if had_lin { sema_model.copy_vec_u8(ck.local_linear_consumed) } else { Vec.[u8].new() }
+        let catch_snap = sema_ownership.push_move_snap(inout ck, had_lin)
         sema_ownership.push_scope(inout ck)
         var err_lid: u32 = 0u32
         var trace_lid: u32 = 0u32
@@ -2600,8 +2628,9 @@ fn check_expr_inner(
         }
         sema_ownership.pop_scope(inout ck, ht != types.TY_NEVER, strings, inout diags)
         if ht == types.TY_NEVER {
-            sema_ownership.restore_move_state(inout ck, saved_moved, saved_lin, had_lin)
+            sema_ownership.restore_move_snap(inout ck, catch_snap)
         }
+        sema_ownership.pop_move_snap(inout ck, catch_snap)
         let cidx = u32.trunc(stable_vec.StableVec.push(
             inout ck.out[0usize].catches,
             sema_model.CatchInfo.{ err_local_id: err_lid, trace_local_id: trace_lid, err_type: err_ty, ok_type: lt },
@@ -3153,7 +3182,7 @@ fn check_expr_inner(
             let bmod = pool.a[usize.from(base)]
             let tname = pool.names[usize.from(base)]
             if (bmod != ast.INVALID_NODE) and (pool.kinds[usize.from(bmod)] == ast.NODE_IDENT_EXPR) {
-                match sema_model.find_import_target(prog, ck.cur_mod, pool.names[usize.from(bmod)]) {
+                match sema_model.find_import_target_in(ck, prog, ck.cur_mod, pool.names[usize.from(bmod)]) {
                     .Some(tmod) => {
                         match sema_model.find_generic_type_in_env(ck.envs[usize.from(tmod)], tname) {
                             .Some(gi) => {
@@ -3213,7 +3242,7 @@ fn check_field_expr(
         }
 
         // Imported Stria module access.
-        match sema_model.find_import_target(prog, ck.cur_mod, bsym) {
+        match sema_model.find_import_target_in(ck, prog, ck.cur_mod, bsym) {
             .Some(tmod) => {
                 sema_model.set_node(inout ck, base, types.TY_UNIT, sema_model.TGT_MODULE_ALIAS, tmod)
                 match sema_model.find_const_in_env(ck.envs[usize.from(tmod)], fname) {
@@ -5122,7 +5151,7 @@ fn check_call_expr(
                         return res
                     }
                 }
-                match sema_model.find_import_target(prog, ck.cur_mod, bsym) {
+                match sema_model.find_import_target_in(ck, prog, ck.cur_mod, bsym) {
                     .Some(tmod) => {
                         match sema_model.find_generic_fn_in_env(ck.envs[usize.from(tmod)], fname) {
                             .Some(gi) => {
@@ -5166,7 +5195,7 @@ fn check_call_expr(
                 let tname_sym = pool.names[usize.from(bmod)]
                 if (alias_node != ast.INVALID_NODE) and (pool.kinds[usize.from(alias_node)] == ast.NODE_IDENT_EXPR) and
                     (sema_ownership.lookup_local(ck, pool.names[usize.from(alias_node)]) == 0u32) {
-                    match sema_model.find_import_target(prog, ck.cur_mod, pool.names[usize.from(alias_node)]) {
+                    match sema_model.find_import_target_in(ck, prog, ck.cur_mod, pool.names[usize.from(alias_node)]) {
                         .Some(tmod) => {
                             match sema_model.find_generic_type_in_env(ck.envs[usize.from(tmod)], tname_sym) {
                                 .Some(gi) => {
@@ -5824,7 +5853,7 @@ fn check_call_expr(
             }
 
             // Imported module function call `mod.fn(...)`.
-            match sema_model.find_import_target(prog, ck.cur_mod, bsym) {
+            match sema_model.find_import_target_in(ck, prog, ck.cur_mod, bsym) {
                 .Some(tmod) => {
                     match sema_model.find_fn_in_env(ck.envs[usize.from(tmod)], m_sym) {
                         .Some(fidx) => {
@@ -5968,7 +5997,7 @@ fn check_call_expr(
             let tname_sym = pool.names[usize.from(base)]
             if (mod_node != ast.INVALID_NODE) and (pool.kinds[usize.from(mod_node)] == ast.NODE_IDENT_EXPR) and
                 (sema_ownership.lookup_local(ck, pool.names[usize.from(mod_node)]) == 0u32) {
-                match sema_model.find_import_target(prog, ck.cur_mod, pool.names[usize.from(mod_node)]) {
+                match sema_model.find_import_target_in(ck, prog, ck.cur_mod, pool.names[usize.from(mod_node)]) {
                     .Some(tmod) => {
                         match sema_model.find_generic_type_in_env(ck.envs[usize.from(tmod)], tname_sym) {
                             .Some(gi) => {
@@ -13308,15 +13337,15 @@ fn check_fn_body(
         if expr == ast.INVALID_NODE { continue }
         let cname = intern.get(strings, pool.names[usize.from(item)])
         if cname == "requires" {
-            let saved_moved_req = sema_model.copy_vec_u8(ck.local_moved)
-            let saved_lin_req = sema_model.copy_vec_u8(ck.local_linear_consumed)
+            let req_snap = sema_ownership.push_move_snap(inout ck, true)
             let prev_contract_limit = ck.contract_local_limit
             ck.contract_local_limit = u32.trunc(sema_model.local_count(ck.out[0usize]))
             ck.in_contract = true
             let cty = check_expr(inout ck, pool, prog, expr, types.TY_BOOL, inout strings, inout diags)
             ck.in_contract = false
             ck.contract_local_limit = prev_contract_limit
-            sema_ownership.restore_move_state(inout ck, saved_moved_req, saved_lin_req, true)
+            sema_ownership.restore_move_snap(inout ck, req_snap)
+            sema_ownership.pop_move_snap(inout ck, req_snap)
             sema_model.check_assignable(ck, types.TY_BOOL, cty, ast.span_of(pool, expr), "'requires' contract", strings, inout diags)
             Vec.push(inout ck.out[0usize].fns[fi].requires_exprs, expr)
         } else if cname == "ensures" {
@@ -13335,12 +13364,9 @@ fn check_fn_body(
         sema_ownership.verify_tailcall_body(inout ck, pool, fn_idx, body, strings, inout diags)
     }
     if Vec.len(ens_exprs) > 0usize {
-        let saved_moved_ens = sema_model.copy_vec_u8(ck.local_moved)
-        let saved_lin_ens = sema_model.copy_vec_u8(ck.local_linear_consumed)
+        let ens_snap = sema_ownership.push_move_snap(inout ck, true)
         if body_ty == types.TY_NEVER {
-            for mi in 0usize..Vec.len(ck.local_moved) {
-                ck.local_moved[mi] = 0u8
-            }
+            sema_ownership.clear_all_local_moved(inout ck)
         }
         let mr_n = Vec.len(ck.fn_moved_on_return)
         for mri in 0usize..mr_n {
@@ -13375,7 +13401,8 @@ fn check_fn_body(
         ck.in_contract = false
         ck.contract_local_limit = prev_contract_limit
         sema_ownership.pop_scope(inout ck, false, strings, inout diags)
-        sema_ownership.restore_move_state(inout ck, saved_moved_ens, saved_lin_ens, true)
+        sema_ownership.restore_move_snap(inout ck, ens_snap)
+        sema_ownership.pop_move_snap(inout ck, ens_snap)
     }
     sema_ownership.pop_scope(inout ck, body_ty != types.TY_NEVER, strings, inout diags)
     Vec.clear(inout ck.fn_moved_on_return)
@@ -13541,12 +13568,7 @@ fn lookup_active_gen_param_index(in ck: sema_model.Checker, name_sym: u32) -> Op
 }
 
 fn lookup_fn_self_type(in ck: sema_model.Checker, fn_idx: u32) -> u32 {
-    for i in 0usize..Vec.len(ck.fn_self_fn_ids) {
-        if ck.fn_self_fn_ids[i] == fn_idx {
-            return ck.fn_self_types[i]
-        }
-    }
-    types.TY_ERROR
+    sema_model.lookup_fn_self_type(ck, fn_idx)
 }
 
 fn infer_and_call_generic_impl_method(
@@ -14528,7 +14550,7 @@ fn eval_target_const_for_prune(
         if (base != ast.INVALID_NODE) and (bidx < Vec.len(pool.kinds)) and (pool.kinds[bidx] == ast.NODE_IDENT_EXPR) {
             let bsym = pool.names[bidx]
             if !sema_model.vec_contains_u32(shadowed, bsym) {
-                match sema_model.find_import_target(prog, mod_id, bsym) {
+                match sema_model.find_import_target_in(ck, prog, mod_id, bsym) {
                     .Some(tmod) => {
                         match sema_model.find_const_in_env(ck.envs[usize.from(tmod)], field_sym) {
                             .Some(cid) => {
@@ -15199,6 +15221,7 @@ pub fn check_program(
 ) -> SemaResult needs Alloc {
     let mod_count = Vec.len(prog.modules)
     var ck = sema_model.new_checker(Vec.len(pool.kinds), mod_count, prog.entry_module_id, inout strings)
+    sema_model.populate_import_maps(inout ck, prog)
 
     // Register declarations and enforce FFI quarantine in topological module order.
     for mi in 0usize..mod_count {
@@ -15349,6 +15372,9 @@ pub fn check_program(
             }
         }
     }
+
+    // Pre-populate property bitfields for non-generic types so body checking hits O(1) cache.
+    types.populate_prop_bits(inout ck.out[0usize].types)
 
     // Check all non-generic function bodies and test bodies.
     let non_gen_fns = Vec.len(ck.out[0usize].fns)
@@ -15533,4 +15559,36 @@ test "sema target branch pruning handles target files and skips non-target files
     // Skips pruning cleanly in files with no target expressions or with a regular local named target.
     assert(check_snippet_ok("module nt\nfn plain(target: i32) -> i32 {\n    if target == 0 { 1 } else { 2 }\n}\n", true))
     assert(check_snippet_has_code("module nt\nfn bad(flag: bool) -> i32 {\n    if flag { missing_fn() } else { 1 }\n}\n", true, "E_SEMA_UNKNOWN_FN"))
+}
+
+test "sema branch move snapshotting preserves nested if match and loop ownership rules" {
+    // Independent branches may each consume the same affine binding once.
+    assert(check_snippet_ok("module mv\nfn consume(s: String) needs Alloc { let _ = s }\nfn branch_ok(c: bool, k: i32) needs Alloc {\n    let s = String.from_str(\"ok\")\n    if c {\n        consume(move s)\n    } else {\n        match k {\n            0 => consume(move s),\n            _ => consume(move s),\n        }\n    }\n}\n", true))
+    // Use after a move inside an if-without-else fails cleanly.
+    assert(check_snippet_has_code("module mv\nfn consume(s: String) needs Alloc { let _ = s }\nfn branch_uam(c: bool) -> usize needs Alloc {\n    let s = String.from_str(\"bad\")\n    if c {\n        consume(move s)\n    }\n    String.len(s)\n}\n", true, "E_SEMA_USE_AFTER_MOVE"))
+    // Use after a move in one branch of an if/else fails cleanly.
+    assert(check_snippet_has_code("module mv\nfn consume(s: String) needs Alloc { let _ = s }\nfn ifelse_uam(c: bool) -> usize needs Alloc {\n    let s = String.from_str(\"bad\")\n    if c {\n        consume(move s)\n    } else {\n        let _ = 1\n    }\n    String.len(s)\n}\n", true, "E_SEMA_USE_AFTER_MOVE"))
+    // Use after a move in one arm of a match fails cleanly.
+    assert(check_snippet_has_code("module mv\nfn consume(s: String) needs Alloc { let _ = s }\nfn match_uam(k: i32) -> usize needs Alloc {\n    let s = String.from_str(\"bad\")\n    match k {\n        0 => consume(move s),\n        _ => {},\n    }\n    String.len(s)\n}\n", true, "E_SEMA_USE_AFTER_MOVE"))
+    // Moving a value inside a match guard fails cleanly.
+    assert(check_snippet_has_code("module mv\nfn take_bool(s: String) -> bool needs Alloc { String.len(s) > 0usize }\nfn guard_move(k: i32) -> i32 needs Alloc {\n    let s = String.from_str(\"g\")\n    match k {\n        x if take_bool(move s) => x,\n        _ => 0,\n    }\n}\n", true, "E_SEMA_MOVE_IN_GUARD"))
+    // Re-initializing a moved binding in both branches restores availability after if/else and match.
+    assert(check_snippet_ok("module mv\nfn consume(s: String) needs Alloc { let _ = s }\nfn reinit_ok(c: bool, k: i32) -> usize needs Alloc {\n    var s = String.from_str(\"a\")\n    consume(move s)\n    if c {\n        s = String.from_str(\"b\")\n    } else {\n        match k {\n            0 => { s = String.from_str(\"c\") }\n            _ => { s = String.from_str(\"d\") }\n        }\n    }\n    String.len(s)\n}\n", true))
+    // Diverging first branch or arm after a move does not poison the surviving path.
+    assert(check_snippet_ok("module mv\nfn consume(s: String) needs Alloc { let _ = s }\nfn diverge_ok(c: bool, k: i32) -> usize needs Alloc {\n    let s = String.from_str(\"live\")\n    if c {\n        consume(move s)\n        return 0usize\n    }\n    match k {\n        0 => {\n            consume(move s)\n            return 1usize\n        }\n        _ => String.len(s),\n    }\n}\n", true))
+    // Moving an outer affine binding inside a loop fails across iterations.
+    assert(check_snippet_has_code("module mv\nfn consume(s: String) needs Alloc { let _ = s }\nfn loop_uam() needs Alloc {\n    let s = String.from_str(\"bad\")\n    for i in 0i32..3i32 {\n        consume(move s)\n    }\n}\n", true, "E_SEMA_USE_AFTER_MOVE"))
+    // Linear branch agreement succeeds across if/else and match arms.
+    assert(check_snippet_ok("module mv\nlinear struct Tok { v: i32 }\nfn drop_tok(t: Tok) { let Tok { v } = move t\n let _ = v }\nfn lin_ok(c: bool, k: i32) {\n    let t = Tok.{ v: 1 }\n    if c {\n        drop_tok(move t)\n    } else {\n        match k {\n            0 => drop_tok(move t),\n            _ => drop_tok(move t),\n        }\n    }\n}\n", true))
+    // Linear consumption inside an if-without-else fails cleanly.
+    assert(check_snippet_has_code("module mv\nlinear struct Tok { v: i32 }\nfn drop_tok(t: Tok) { let Tok { v } = move t\n let _ = v }\nfn lin_bad_if(c: bool) {\n    let t = Tok.{ v: 1 }\n    if c {\n        drop_tok(move t)\n    }\n}\n", true, "E_SEMA_LINEAR_BRANCH_MISMATCH"))
+    // Linear branch disagreement across if/else fails cleanly.
+    assert(check_snippet_has_code("module mv\nlinear struct Tok { v: i32 }\nfn drop_tok(t: Tok) { let Tok { v } = move t\n let _ = v }\nfn lin_bad_ifelse(c: bool) {\n    let t = Tok.{ v: 1 }\n    if c {\n        drop_tok(move t)\n    } else {\n        let _ = 0\n    }\n}\n", true, "E_SEMA_LINEAR_BRANCH_MISMATCH"))
+    // Linear branch disagreement across match arms fails cleanly.
+    assert(check_snippet_has_code("module mv\nlinear struct Tok { v: i32 }\nfn drop_tok(t: Tok) { let Tok { v } = move t\n let _ = v }\nfn lin_bad_match(k: i32) {\n    let t = Tok.{ v: 1 }\n    match k {\n        0 => drop_tok(move t),\n        _ => {},\n    }\n}\n", true, "E_SEMA_LINEAR_BRANCH_MISMATCH"))
+    // Generic struct and generic enum instantiated during body checking preserve affine ownership.
+    assert(check_snippet_has_code("module mv\nstruct Wrap[T] { val: T }\nfn gen_struct_uam() -> usize needs Alloc {\n    let w = Wrap.[String].{ val: String.from_str(\"x\") }\n    let _w2 = move w\n    String.len(w.val)\n}\n", true, "E_SEMA_USE_AFTER_MOVE"))
+    assert(check_snippet_has_code("module mv\nenum Choice[T] { A(T), B }\nfn gen_enum_uam() needs Alloc {\n    let c = Choice.[String].A(String.from_str(\"y\"))\n    let _c2 = move c\n    let _c3 = move c\n    let _ = _c2\n    let _ = _c3\n}\n", true, "E_SEMA_USE_AFTER_MOVE"))
+    // Shadowed lexical bindings resolve innermost first and restore outer bindings on block exit.
+    assert(check_snippet_ok("module sh\nfn shadow(x: i32) -> i32 {\n    let a = x + 1\n    let b = {\n        let x: bool = true\n        if x { 10 } else { 20 }\n    }\n    a + x + b\n}\n", true))
 }

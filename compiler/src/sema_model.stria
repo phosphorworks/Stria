@@ -1096,14 +1096,112 @@ pub struct GenericDeclEntry {
     is_pub: bool,
 }
 
+const SYM_MAP_EMPTY: u32 = 4294967295u32
+const SYM_MAP_MIN_ENTRIES: usize = 8usize
+
+// Flat open-addressed u32-to-u32 map for hot sema lookups.
+// Uses compact u32 keys, lazy allocation at 8 entries, and first-inserted semantics instead of U64Map.
+pub struct SymU32Map {
+    keys: Vec[u32],
+    vals: Vec[u32],
+    len: usize,
+}
+
+fn sym_map_new() -> SymU32Map needs Alloc {
+    SymU32Map.{
+        keys: Vec.[u32].new(),
+        vals: Vec.[u32].new(),
+        len: 0usize,
+    }
+}
+
+fn sym_map_slot(key: u32, mask: usize) -> usize {
+    let h = key *% 2654435761u32
+    usize.from(h ^ (h >> 16u32)) & mask
+}
+
+fn sym_map_grow(inout m: SymU32Map, new_cap: usize) needs Alloc {
+    var nkeys = Vec.[u32].with_capacity(new_cap)
+    var nvals = Vec.[u32].with_capacity(new_cap)
+    Vec.resize(inout nkeys, new_cap, SYM_MAP_EMPTY)
+    Vec.resize(inout nvals, new_cap, 0u32)
+    let mask = new_cap - 1usize
+    let old_cap = Vec.len(m.keys)
+    for i in 0usize..old_cap {
+        let k = m.keys[i]
+        if k == SYM_MAP_EMPTY {
+            continue
+        }
+        var slot = sym_map_slot(k, mask)
+        loop {
+            if nkeys[slot] == SYM_MAP_EMPTY {
+                nkeys[slot] = k
+                nvals[slot] = m.vals[i]
+                break
+            }
+            slot = (slot + 1usize) & mask
+        }
+    }
+    m.keys = move nkeys
+    m.vals = move nvals
+}
+
+fn sym_map_insert_first(inout m: SymU32Map, key: u32, val: u32) needs Alloc {
+    if key == SYM_MAP_EMPTY {
+        return
+    }
+    let mcap = Vec.len(m.keys)
+    if (mcap == 0usize) or (((m.len + 1usize) * 2usize) > mcap) {
+        let next_cap = if mcap == 0usize { 16usize } else { mcap * 2usize }
+        sym_map_grow(inout m, next_cap)
+    }
+    let mask = Vec.len(m.keys) - 1usize
+    var slot = sym_map_slot(key, mask)
+    loop {
+        let k = m.keys[slot]
+        if k == key {
+            return
+        }
+        if k == SYM_MAP_EMPTY {
+            m.keys[slot] = key
+            m.vals[slot] = val
+            m.len = m.len + 1usize
+            return
+        }
+        slot = (slot + 1usize) & mask
+    }
+}
+
+fn sym_map_get(in m: SymU32Map, key: u32) -> Option[u32] {
+    let mcap = Vec.len(m.keys)
+    if (mcap == 0usize) or (key == SYM_MAP_EMPTY) {
+        return Option.[u32].None
+    }
+    let mask = mcap - 1usize
+    var slot = sym_map_slot(key, mask)
+    loop {
+        let k = m.keys[slot]
+        if k == key {
+            return Option.[u32].Some(m.vals[slot])
+        }
+        if k == SYM_MAP_EMPTY {
+            return Option.[u32].None
+        }
+        slot = (slot + 1usize) & mask
+    }
+}
+
 pub struct ModEnv {
     type_names: Vec[u32],
     type_ids: Vec[u32],
     type_is_pub: Vec[u8],
+    type_map: SymU32Map,
     fn_names: Vec[u32],
     fn_ids: Vec[u32],
+    fn_map: SymU32Map,
     const_names: Vec[u32],
     const_ids: Vec[u32],
+    const_map: SymU32Map,
     cap_names: Vec[u32],
     cap_ids: Vec[u32],
     capset_names: Vec[u32],
@@ -1111,11 +1209,13 @@ pub struct ModEnv {
     trait_names: Vec[u32],
     trait_ids: Vec[u32],
     trait_is_pub: Vec[u8],
+    trait_map: SymU32Map,
     alias_names: Vec[u32],
     alias_ids: Vec[u32],
     generic_fns: Vec[GenericDeclEntry],
     generic_types: Vec[GenericDeclEntry],
     c_imports: Vec[CImportBinding],
+    import_map: SymU32Map,
 }
 
 fn new_mod_env() -> ModEnv needs Alloc {
@@ -1123,10 +1223,13 @@ fn new_mod_env() -> ModEnv needs Alloc {
         type_names: Vec.[u32].new(),
         type_ids: Vec.[u32].new(),
         type_is_pub: Vec.[u8].new(),
+        type_map: sym_map_new(),
         fn_names: Vec.[u32].new(),
         fn_ids: Vec.[u32].new(),
+        fn_map: sym_map_new(),
         const_names: Vec.[u32].new(),
         const_ids: Vec.[u32].new(),
+        const_map: sym_map_new(),
         cap_names: Vec.[u32].new(),
         cap_ids: Vec.[u32].new(),
         capset_names: Vec.[u32].new(),
@@ -1134,11 +1237,90 @@ fn new_mod_env() -> ModEnv needs Alloc {
         trait_names: Vec.[u32].new(),
         trait_ids: Vec.[u32].new(),
         trait_is_pub: Vec.[u8].new(),
+        trait_map: sym_map_new(),
         alias_names: Vec.[u32].new(),
         alias_ids: Vec.[u32].new(),
         generic_fns: Vec.[GenericDeclEntry].new(),
         generic_types: Vec.[GenericDeclEntry].new(),
         c_imports: Vec.[CImportBinding].new(),
+        import_map: sym_map_new(),
+    }
+}
+
+pub fn add_type_to_env(inout env: ModEnv, name: u32, tid: u32, is_pub: u8) needs Alloc {
+    let idx = Vec.len(env.type_names)
+    Vec.push(inout env.type_names, name)
+    Vec.push(inout env.type_ids, tid)
+    Vec.push(inout env.type_is_pub, is_pub)
+    let n = idx + 1usize
+    if n == SYM_MAP_MIN_ENTRIES {
+        for i in 0usize..n {
+            let k = env.type_names[i]
+            sym_map_insert_first(inout env.type_map, k, u32.trunc(i))
+        }
+    } else if n > SYM_MAP_MIN_ENTRIES {
+        sym_map_insert_first(inout env.type_map, name, u32.trunc(idx))
+    }
+}
+
+pub fn add_fn_to_env(inout env: ModEnv, name: u32, fid: u32) needs Alloc {
+    Vec.push(inout env.fn_names, name)
+    Vec.push(inout env.fn_ids, fid)
+    let n = Vec.len(env.fn_names)
+    if n == SYM_MAP_MIN_ENTRIES {
+        for i in 0usize..n {
+            let k = env.fn_names[i]
+            let v = env.fn_ids[i]
+            sym_map_insert_first(inout env.fn_map, k, v)
+        }
+    } else if n > SYM_MAP_MIN_ENTRIES {
+        sym_map_insert_first(inout env.fn_map, name, fid)
+    }
+}
+
+pub fn add_const_to_env(inout env: ModEnv, name: u32, cid: u32) needs Alloc {
+    Vec.push(inout env.const_names, name)
+    Vec.push(inout env.const_ids, cid)
+    let n = Vec.len(env.const_names)
+    if n == SYM_MAP_MIN_ENTRIES {
+        for i in 0usize..n {
+            let k = env.const_names[i]
+            let v = env.const_ids[i]
+            sym_map_insert_first(inout env.const_map, k, v)
+        }
+    } else if n > SYM_MAP_MIN_ENTRIES {
+        sym_map_insert_first(inout env.const_map, name, cid)
+    }
+}
+
+pub fn add_trait_to_env(inout env: ModEnv, name: u32, tr_id: u32, is_pub: u8) needs Alloc {
+    let idx = Vec.len(env.trait_names)
+    Vec.push(inout env.trait_names, name)
+    Vec.push(inout env.trait_ids, tr_id)
+    Vec.push(inout env.trait_is_pub, is_pub)
+    let n = idx + 1usize
+    if n == SYM_MAP_MIN_ENTRIES {
+        for i in 0usize..n {
+            let k = env.trait_names[i]
+            sym_map_insert_first(inout env.trait_map, k, u32.trunc(i))
+        }
+    } else if n > SYM_MAP_MIN_ENTRIES {
+        sym_map_insert_first(inout env.trait_map, name, u32.trunc(idx))
+    }
+}
+
+pub fn populate_import_maps(inout ck: Checker, in prog: modules.Program) needs Alloc {
+    let nmods = Vec.len(prog.modules)
+    let nenvs = Vec.len(ck.envs)
+    let lim = if nmods < nenvs { nmods } else { nenvs }
+    for mi in 0usize..lim {
+        let icount = Vec.len(prog.modules[mi].imports)
+        if icount >= SYM_MAP_MIN_ENTRIES {
+            for ii in 0usize..icount {
+                let imp = prog.modules[mi].imports[ii]
+                sym_map_insert_first(inout ck.envs[mi].import_map, imp.alias, imp.target_mod)
+            }
+        }
     }
 }
 
@@ -1274,8 +1456,7 @@ pub struct Checker {
     self_sym: u32,
     self_type: u32,
     inst_depth: u32,
-    fn_self_fn_ids: Vec[u32],
-    fn_self_types: Vec[u32],
+    fn_self_type_by_fn: Vec[u32],
     trait_check_depth: u32,
     pat_nodes: stable_vec.StableVec[PatNode],
     pat_args: Vec[u32],
@@ -1329,9 +1510,17 @@ pub struct Checker {
     scope_starts: Vec[usize],
     scope_names: Vec[u32],
     scope_locals: Vec[u32],
+    scope_prev_local: Vec[u32],
+    sym_to_local: Vec[u32],
     fn_local_base: u32,
     local_moved: Vec[u8],
     local_linear_consumed: Vec[u8],
+    move_active_count: u32,
+    lin_active_count: u32,
+    move_epoch: u64,
+    lin_epoch: u64,
+    move_snap_pool: Vec[u8],
+    lin_snap_pool: Vec[u8],
     local_scope_depth: Vec[u32],
     local_alloc_origin_depth: Vec[u32],
     local_has_alloc_origin_depth: Vec[u8],
@@ -1627,6 +1816,9 @@ pub fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout st
     )
 
     let builtin_sym_tag = build_builtin_sym_tags(strings)
+    let sym_slots = usize.from(intern.count(strings)) + 1usize
+    var sym_to_local = Vec.[u32].with_capacity(sym_slots)
+    Vec.resize(inout sym_to_local, sym_slots, 0u32)
     var out_box = Vec.[SemaResult].with_capacity(1usize)
     Vec.push(inout out_box, move out)
 
@@ -1647,8 +1839,7 @@ pub fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout st
         self_sym: self_sym,
         self_type: types.TY_ERROR,
         inst_depth: 0u32,
-        fn_self_fn_ids: Vec.[u32].new(),
-        fn_self_types: Vec.[u32].new(),
+        fn_self_type_by_fn: Vec.[u32].new(),
         trait_check_depth: 0u32,
         pat_nodes: move pat_nodes,
         pat_args: Vec.[u32].new(),
@@ -1698,9 +1889,17 @@ pub fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout st
         scope_starts: Vec.[usize].new(),
         scope_names: Vec.[u32].new(),
         scope_locals: Vec.[u32].new(),
+        scope_prev_local: Vec.[u32].new(),
+        sym_to_local: move sym_to_local,
         fn_local_base: 1u32,
         local_moved: Vec.[u8].new(),
         local_linear_consumed: Vec.[u8].new(),
+        move_active_count: 0u32,
+        lin_active_count: 0u32,
+        move_epoch: 1u64,
+        lin_epoch: 1u64,
+        move_snap_pool: Vec.[u8].with_capacity(256usize),
+        lin_snap_pool: Vec.[u8].new(),
         local_scope_depth: Vec.[u32].new(),
         local_alloc_origin_depth: Vec.[u32].new(),
         local_has_alloc_origin_depth: Vec.[u8].new(),
@@ -2347,6 +2546,25 @@ pub fn contains_temp_arena_cached(inout pool: types.TypePool, ty: u32) -> bool n
     types.contains_temp_arena_cached(inout pool, ty)
 }
 
+pub fn record_fn_self_type(inout ck: Checker, fn_idx: u32, self_ty: u32) needs Alloc {
+    let idx = usize.from(fn_idx)
+    if idx >= Vec.len(ck.fn_self_type_by_fn) {
+        Vec.resize(inout ck.fn_self_type_by_fn, idx + 1usize, types.TY_ERROR)
+    }
+    if ck.fn_self_type_by_fn[idx] == types.TY_ERROR {
+        ck.fn_self_type_by_fn[idx] = self_ty
+    }
+}
+
+pub fn lookup_fn_self_type(in ck: Checker, fn_idx: u32) -> u32 {
+    let idx = usize.from(fn_idx)
+    if idx < Vec.len(ck.fn_self_type_by_fn) {
+        ck.fn_self_type_by_fn[idx]
+    } else {
+        types.TY_ERROR
+    }
+}
+
 pub fn find_import_target(in prog: modules.Program, mod_id: u32, alias_sym: u32) -> Option[u32] {
     if usize.from(mod_id) >= Vec.len(prog.modules) {
         return Option.[u32].None
@@ -2359,6 +2577,14 @@ pub fn find_import_target(in prog: modules.Program, mod_id: u32, alias_sym: u32)
         }
     }
     Option.[u32].None
+}
+
+pub fn find_import_target_in(in ck: Checker, in prog: modules.Program, mod_id: u32, alias_sym: u32) -> Option[u32] {
+    let m = usize.from(mod_id)
+    if (m < Vec.len(ck.envs)) and (Vec.len(ck.envs[m].import_map.keys) > 0usize) {
+        return sym_map_get(ck.envs[m].import_map, alias_sym)
+    }
+    find_import_target(prog, mod_id, alias_sym)
 }
 
 pub fn find_cimport_header(in ck: Checker, mod_id: u32, alias_sym: u32) -> Option[u32] {
@@ -2376,6 +2602,12 @@ pub fn find_cimport_header(in ck: Checker, mod_id: u32, alias_sym: u32) -> Optio
 }
 
 pub fn find_type_in_env(in env: ModEnv, name: u32) -> Option[usize] {
+    if Vec.len(env.type_map.keys) > 0usize {
+        return match sym_map_get(env.type_map, name) {
+            .Some(v) => Option.[usize].Some(usize.from(v)),
+            .None => Option.[usize].None,
+        }
+    }
     let n = Vec.len(env.type_names)
     for i in 0usize..n {
         if env.type_names[i] == name {
@@ -2386,6 +2618,9 @@ pub fn find_type_in_env(in env: ModEnv, name: u32) -> Option[usize] {
 }
 
 pub fn find_fn_in_env(in env: ModEnv, name: u32) -> Option[u32] {
+    if Vec.len(env.fn_map.keys) > 0usize {
+        return sym_map_get(env.fn_map, name)
+    }
     let n = Vec.len(env.fn_names)
     for i in 0usize..n {
         if env.fn_names[i] == name {
@@ -2396,6 +2631,9 @@ pub fn find_fn_in_env(in env: ModEnv, name: u32) -> Option[u32] {
 }
 
 pub fn find_const_in_env(in env: ModEnv, name: u32) -> Option[u32] {
+    if Vec.len(env.const_map.keys) > 0usize {
+        return sym_map_get(env.const_map, name)
+    }
     let n = Vec.len(env.const_names)
     for i in 0usize..n {
         if env.const_names[i] == name {
@@ -2456,6 +2694,12 @@ pub fn find_generic_type_in_env(in env: ModEnv, name: u32) -> Option[usize] {
 }
 
 pub fn find_trait_in_env(in env: ModEnv, name: u32) -> Option[usize] {
+    if Vec.len(env.trait_map.keys) > 0usize {
+        return match sym_map_get(env.trait_map, name) {
+            .Some(v) => Option.[usize].Some(usize.from(v)),
+            .None => Option.[usize].None,
+        }
+    }
     let n = Vec.len(env.trait_names)
     for i in 0usize..n {
         if env.trait_names[i] == name {
@@ -3468,4 +3712,185 @@ test "resolve_builtin_type_sym matches resolve_builtin_type_name across all buil
     // Verify fallback path for symbols interned after new_checker.
     let late_u12 = intern.intern(inout strings, "u12")
     assert(resolve_builtin_type_sym(inout ck, late_u12, strings) == resolve_builtin_type_name(inout ck, "u12"))
+}
+
+test "ModEnv hash maps match linear scan across small and large environments" {
+    var env = new_mod_env()
+    // Use linear scan without allocating hash maps below the threshold.
+    for i in 1u32..7u32 {
+        add_fn_to_env(inout env, i, i * 10u32)
+        add_const_to_env(inout env, i + 100u32, i * 20u32)
+        add_type_to_env(inout env, i + 200u32, i * 30u32, 1u8)
+        add_trait_to_env(inout env, i + 300u32, i * 40u32, 1u8)
+    }
+    // Insert a duplicate below the threshold so backfill across 8 entries must keep the first value.
+    add_fn_to_env(inout env, 2u32, 55555u32)
+    add_const_to_env(inout env, 102u32, 55555u32)
+    add_type_to_env(inout env, 202u32, 55555u32, 0u8)
+    add_trait_to_env(inout env, 302u32, 55555u32, 0u8)
+    assert(Vec.len(env.fn_map.keys) == 0usize)
+    assert(Vec.len(env.const_map.keys) == 0usize)
+    assert(Vec.len(env.type_map.keys) == 0usize)
+    assert(Vec.len(env.trait_map.keys) == 0usize)
+    for i in 1u32..7u32 {
+        match find_fn_in_env(env, i) {
+            .Some(v) => assert(v == (i * 10u32)),
+            .None => assert(false),
+        }
+        match find_const_in_env(env, i + 100u32) {
+            .Some(v) => assert(v == (i * 20u32)),
+            .None => assert(false),
+        }
+        match find_type_in_env(env, i + 200u32) {
+            .Some(idx) => assert(env.type_ids[idx] == (i * 30u32)),
+            .None => assert(false),
+        }
+        match find_trait_in_env(env, i + 300u32) {
+            .Some(idx) => assert(env.trait_ids[idx] == (i * 40u32)),
+            .None => assert(false),
+        }
+    }
+    match find_fn_in_env(env, 9999u32) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+
+    // Crossing the 8-entry threshold allocates a 16-slot map and preserves pre-threshold first-match values.
+    add_fn_to_env(inout env, 7u32, 70u32)
+    add_const_to_env(inout env, 107u32, 140u32)
+    add_type_to_env(inout env, 207u32, 210u32, 1u8)
+    add_trait_to_env(inout env, 307u32, 280u32, 1u8)
+    assert(Vec.len(env.fn_map.keys) == 16usize)
+    assert(Vec.len(env.const_map.keys) == 16usize)
+    assert(Vec.len(env.type_map.keys) == 16usize)
+    assert(Vec.len(env.trait_map.keys) == 16usize)
+    match find_fn_in_env(env, 2u32) {
+        .Some(v) => assert(v == 20u32),
+        .None => assert(false),
+    }
+
+    // Grow past multiple rehashes and verify post-threshold duplicates also preserve the first entry.
+    for i in 8u32..65u32 {
+        add_fn_to_env(inout env, i, i * 10u32)
+        add_const_to_env(inout env, i + 100u32, i * 20u32)
+        add_type_to_env(inout env, i + 200u32, i * 30u32, 1u8)
+        add_trait_to_env(inout env, i + 300u32, i * 40u32, 1u8)
+    }
+    add_fn_to_env(inout env, 3u32, 99999u32)
+    add_const_to_env(inout env, 105u32, 88888u32)
+    add_type_to_env(inout env, 207u32, 77777u32, 0u8)
+    add_trait_to_env(inout env, 309u32, 66666u32, 0u8)
+
+    assert(Vec.len(env.fn_map.keys) >= 128usize)
+    for i in 1u32..65u32 {
+        match find_fn_in_env(env, i) {
+            .Some(v) => assert(v == (i * 10u32)),
+            .None => assert(false),
+        }
+        match find_const_in_env(env, i + 100u32) {
+            .Some(v) => assert(v == (i * 20u32)),
+            .None => assert(false),
+        }
+        match find_type_in_env(env, i + 200u32) {
+            .Some(idx) => assert(env.type_ids[idx] == (i * 30u32)),
+            .None => assert(false),
+        }
+        match find_trait_in_env(env, i + 300u32) {
+            .Some(idx) => assert(env.trait_ids[idx] == (i * 40u32)),
+            .None => assert(false),
+        }
+    }
+    match find_fn_in_env(env, 9999u32) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match find_const_in_env(env, 9999u32) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match find_type_in_env(env, 9999u32) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match find_trait_in_env(env, 9999u32) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+
+    // Verify populate_import_maps, find_import_target_in, and flat fn_self_type_by_fn lookups.
+    var strings = intern.new()
+    var prog = modules.empty_program()
+    var small_imports = Vec.[modules.ModuleImport].new()
+    for i in 1u32..4u32 {
+        Vec.push(inout small_imports, modules.ModuleImport.{ alias: i, target_mod: i + 10u32, span: source.span_invalid() })
+    }
+    Vec.push(
+        inout prog.modules,
+        modules.LoadedModule.{
+            id: 0u32,
+            path_str: String.from_str("small"),
+            local_path: String.from_str("small"),
+            path_sym: intern.intern(inout strings, "small"),
+            file_path: String.from_str("small.stria"),
+            package_root: String.new(),
+            file_id: 0u32,
+            file_root: ast.INVALID_NODE,
+            is_std: false,
+            package_ffi_allowed: false,
+            imports: move small_imports,
+        },
+    )
+    var large_imports = Vec.[modules.ModuleImport].new()
+    for i in 1u32..11u32 {
+        Vec.push(inout large_imports, modules.ModuleImport.{ alias: i + 50u32, target_mod: i + 100u32, span: source.span_invalid() })
+    }
+    // Duplicate alias preserves the first target_mod.
+    Vec.push(inout large_imports, modules.ModuleImport.{ alias: 53u32, target_mod: 999u32, span: source.span_invalid() })
+    Vec.push(
+        inout prog.modules,
+        modules.LoadedModule.{
+            id: 1u32,
+            path_str: String.from_str("large"),
+            local_path: String.from_str("large"),
+            path_sym: intern.intern(inout strings, "large"),
+            file_path: String.from_str("large.stria"),
+            package_root: String.new(),
+            file_id: 1u32,
+            file_root: ast.INVALID_NODE,
+            is_std: false,
+            package_ffi_allowed: false,
+            imports: move large_imports,
+        },
+    )
+
+    var ck = new_checker(16usize, 2usize, 0u32, inout strings)
+    populate_import_maps(inout ck, prog)
+    assert(Vec.len(ck.envs[0usize].import_map.keys) == 0usize)
+    assert(Vec.len(ck.envs[1usize].import_map.keys) >= 16usize)
+    match find_import_target_in(ck, prog, 0u32, 2u32) {
+        .Some(tm) => assert(tm == 12u32),
+        .None => assert(false),
+    }
+    match find_import_target_in(ck, prog, 0u32, 99u32) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    for i in 1u32..11u32 {
+        match find_import_target_in(ck, prog, 1u32, i + 50u32) {
+            .Some(tm) => assert(tm == (i + 100u32)),
+            .None => assert(false),
+        }
+    }
+    match find_import_target_in(ck, prog, 1u32, 9999u32) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+
+    assert(lookup_fn_self_type(ck, 0u32) == types.TY_ERROR)
+    assert(lookup_fn_self_type(ck, 12u32) == types.TY_ERROR)
+    record_fn_self_type(inout ck, 5u32, types.TY_I32)
+    record_fn_self_type(inout ck, 5u32, types.TY_U64)
+    assert(lookup_fn_self_type(ck, 5u32) == types.TY_I32)
+    assert(lookup_fn_self_type(ck, 4u32) == types.TY_ERROR)
+    assert(lookup_fn_self_type(ck, 99u32) == types.TY_ERROR)
 }
