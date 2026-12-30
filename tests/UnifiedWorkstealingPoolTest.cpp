@@ -805,7 +805,7 @@ TEST(UnifiedWorkstealingPoolTest, SevenTargetCheckMatrixAndFreeBsdNativeFallback
         EXPECT_TRUE(res.stderrText.empty()) << triple << ":\n" << res.stderrText;
     }
 
-    // 3. FreeBSD native fallback: emits valid FreeBSD ELF64 with zero Linux clone (0x50f00) or lock xadd.
+    // 3. FreeBSD native fallback: emits valid FreeBSD ELF64 with zero Linux clone (0x50f00 / 0xd0f00) or lock xadd.
     const auto freebsdBin = guard.path() / "cross_freebsd_elf";
     {
         const ScopedSetEnv emptyPath("PATH", "");
@@ -848,6 +848,8 @@ TEST(UnifiedWorkstealingPoolTest, SevenTargetCheckMatrixAndFreeBsdNativeFallback
         EXPECT_NE(fbDis.find("syscall"), std::string::npos) << "expected syscall baseline in FreeBSD disassembly";
         EXPECT_EQ(fbDis.find("0x50f00"), std::string::npos)
             << "FreeBSD binary must not contain Linux CLONE_THREAD flags";
+        EXPECT_EQ(fbDis.find("0xd0f00"), std::string::npos)
+            << "FreeBSD binary must not contain Linux CLONE_THREAD | CLONE_SETTLS flags";
         EXPECT_EQ(fbDis.find("lock xadd"), std::string::npos)
             << "FreeBSD binary must fall back serially without Linux pool";
 
@@ -856,6 +858,8 @@ TEST(UnifiedWorkstealingPoolTest, SevenTargetCheckMatrixAndFreeBsdNativeFallback
         EXPECT_NE(helloDis.find("syscall"), std::string::npos) << "expected syscall baseline in hello disassembly";
         EXPECT_EQ(helloDis.find("0x50f00"), std::string::npos)
             << "hello-world binary must not emit Linux worker pool clone";
+        EXPECT_EQ(helloDis.find("0xd0f00"), std::string::npos)
+            << "hello-world binary must not emit Linux worker pool clone with CLONE_SETTLS";
         EXPECT_EQ(helloDis.find("lock xadd"), std::string::npos)
             << "hello-world binary must not emit parallel work-stealing runtime";
     }

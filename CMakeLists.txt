@@ -314,6 +314,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/NativeOptimizerTest.cpp
         tests/NativePerfParityTest.cpp
         tests/NativeTortureTest.cpp
+        tests/NativeMtAllocTest.cpp
         tests/NativeDynLinkCAbiTest.cpp
         tests/DynLinkCAbiThreadConformanceTest.cpp
         tests/CLibraryEmitTest.cpp
