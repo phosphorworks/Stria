@@ -192,6 +192,7 @@ enum class TargetKind : uint16_t {
     SysSignalFlagTake,
     SysSignalFlagRestore,
     SysOsEntropy,
+    SysCaptureBacktrace,
     WithAllocBind,
     NumericConst,
     BuiltinCastTryFrom,
@@ -1026,11 +1027,13 @@ struct SemaResult
     std::vector<uint32_t> coercedFnValues; // Unique fnIdx values coerced to FnType.
     std::unordered_map<NodeId, TypeId> fallibleErrTypes; // Error type produced by a fallible CallExpr.
     std::unordered_set<NodeId> tailCallNodes; // Verified self-tail-call CallExpr nodes inside @tailcall functions.
+    std::vector<uint32_t> captureBacktraceFns; // Functions directly calling Sys.capture_backtrace (must be NOINLINE).
     bool usesAtomics = false;
     bool usesConcurrency = false;
     bool usesTasksPool = false;
     bool testsUseTasksPool = false;
     bool usesSyscall = false;
+    bool usesBacktrace = false;
 
     std::unordered_map<SymId, uint32_t> fnByName;
     std::unordered_map<SymId, TypeId> typeByName;

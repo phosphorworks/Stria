@@ -1206,7 +1206,10 @@ private:
         if (k == NodeKind::StructLitExpr || k == NodeKind::ArrayExpr) {
             m_exprSlots[id] = allocSlot(typeSize(m_sema.nodeTypes[id]));
         }
-        if (k == NodeKind::CallExpr && m_sema.nodeTargetKinds[id] == TargetKind::KernelSpirv) {
+        if (k == NodeKind::CallExpr
+            && (m_sema.nodeTargetKinds[id] == TargetKind::KernelSpirv
+                || m_sema.nodeTargetKinds[id] == TargetKind::SliceAsView
+                || m_sema.nodeTargetKinds[id] == TargetKind::SliceAsMut)) {
             m_exprSlots[id] = allocSlot(16U);
         }
         if (k == NodeKind::CallExpr && m_sema.nodeTargetKinds[id] == TargetKind::Fn
@@ -2834,6 +2837,88 @@ private:
             m_cb.movMR64(kRbp, slotIt->second + 8, kR11);
             m_cb.leaRM(kRax, kRbp, slotIt->second);
             return true;
+        }
+
+        if (tk == TargetKind::SysCaptureBacktrace && argCount == 1U) {
+            const NodeId argExpr = m_ast.a[m_ast.listPool[argStart]];
+            if (!emitExpr(argExpr, true)) {
+                return false;
+            }
+            // RAX holds pointer to {data: *u64, len: usize} slice header.
+            m_cb.movRM64(kRdi, kRax, 0);
+            m_cb.movRM64(kRsi, kRax, 8);
+            m_cb.xorRR(kRax, kRax, false); // count = 0
+            const uint32_t capOkLbl = m_cb.newLabel();
+            const uint32_t loopLbl = m_cb.newLabel();
+            const uint32_t doneLbl = m_cb.newLabel();
+            m_cb.testRR(kRdi, kRdi, true);
+            m_cb.jccLabel(kCcE, doneLbl);
+            m_cb.testRR(kRsi, kRsi, true);
+            m_cb.jccLabel(kCcE, doneLbl);
+            m_cb.movRI64(kR10, 128ULL);
+            m_cb.cmpRR(kRsi, kR10, true);
+            m_cb.jccLabel(kCcBe, capOkLbl);
+            m_cb.movRI32(kRsi, 128U);
+            m_cb.bindLabel(capOkLbl);
+            m_cb.movRR(kR8, kRbp, true); // cur = rbp
+            m_cb.bindLabel(loopLbl);
+            m_cb.cmpRR(kRax, kRsi, true);
+            m_cb.jccLabel(kCcAe, doneLbl);
+            m_cb.testRR(kR8, kR8, true);
+            m_cb.jccLabel(kCcE, doneLbl);
+            m_cb.movRR(kR10, kR8, true);
+            m_cb.andRI8(kR10, 7U, true);
+            m_cb.jccLabel(kCcNe, doneLbl);
+            m_cb.movRM64(kR10, kR8, 0); // prev_rbp = [cur]
+            m_cb.cmpRR(kR10, kR8, true); // stop if prev_rbp <= cur (also stops on prev_rbp == 0)
+            m_cb.jccLabel(kCcBe, doneLbl);
+            m_cb.movRR(kR11, kR10, true);
+            m_cb.subRR(kR11, kR8, true); // delta = prev_rbp - cur
+            m_cb.movRI64(kRcx, 8ULL * 1024ULL * 1024ULL);
+            m_cb.cmpRR(kR11, kRcx, true);
+            m_cb.jccLabel(kCcA, doneLbl);
+            m_cb.movRM64(kR9, kR8, 8); // ret_addr = [cur + 8]
+            m_cb.testRR(kR9, kR9, true);
+            m_cb.jccLabel(kCcE, doneLbl);
+            m_cb.movMR64(kRdi, 0, kR9);
+            m_cb.addRI32(kRdi, 8);
+            m_cb.addRI32(kRax, 1);
+            m_cb.movRR(kR8, kR10, true);
+            m_cb.jmpLabel(loopLbl);
+            m_cb.bindLabel(doneLbl);
+            return true;
+        }
+
+        if ((tk == TargetKind::SliceAsView || tk == TargetKind::SliceAsMut) && argCount == 1U) {
+            const NodeId argExpr = m_ast.a[m_ast.listPool[argStart]];
+            const TypeId argTy = unwrapDistinct(m_sema.nodeTypes[argExpr]);
+            const TypeKind ak = m_sema.types.kindOf(argTy);
+            const auto slotIt = m_exprSlots.find(id);
+            if (slotIt == m_exprSlots.end()) {
+                fail(m_ast.spans[id], "missing preallocated stack slot for Slice.as_view/as_mut");
+                return false;
+            }
+            if (ak == TypeKind::Array) {
+                if (!emitPlaceAddr(argExpr, kR10)) {
+                    return false;
+                }
+                m_cb.movRI64(kR11, m_sema.types.arrayInfo(argTy).length);
+                m_cb.movMR64(kRbp, slotIt->second, kR10);
+                m_cb.movMR64(kRbp, slotIt->second + 8, kR11);
+                m_cb.leaRM(kRax, kRbp, slotIt->second);
+                return true;
+            }
+            if (ak == TypeKind::ViewSlice || ak == TypeKind::Str) {
+                if (!emitExpr(argExpr, true)) {
+                    return false;
+                }
+                m_cb.movRM64(kR10, kRax, 0);
+                m_cb.movRM64(kR11, kRax, 8);
+                m_cb.movMR64(kRbp, slotIt->second, kR10);
+                m_cb.movMR64(kRbp, slotIt->second + 8, kR11);
+                m_cb.leaRM(kRax, kRbp, slotIt->second);
+                return true;
+            }
         }
 
         if (tk == TargetKind::SliceLen && argCount >= 1U) {

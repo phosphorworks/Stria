@@ -1384,7 +1384,9 @@ private:
         }
         case NodeKind::CallExpr: {
             const TypeId retTy = unwrapDistinct(m_sema.nodeTypes[id]);
-            if (m_sema.nodeTargetKinds[id] == TargetKind::KernelSpirv) {
+            if (m_sema.nodeTargetKinds[id] == TargetKind::KernelSpirv
+                || m_sema.nodeTargetKinds[id] == TargetKind::SliceAsView
+                || m_sema.nodeTargetKinds[id] == TargetKind::SliceAsMut) {
                 m_exprSlots[id] = allocStackSlot(16U, 16U);
             } else if (m_sema.nodeTargetKinds[id] == TargetKind::Fn && isAggregate(retTy)) {
                 const uint32_t sz = alignUpU32(std::max<uint32_t>(typeSize(retTy), 8U), 16U);
@@ -2898,6 +2900,15 @@ private:
             return true;
         }
 
+        if (tk == TargetKind::SysCaptureBacktrace && argCount == 1U) {
+            const NodeId argExpr = m_ast.a[m_ast.listPool[argStart]];
+            if (!emitExpr(argExpr, true)) {
+                return false;
+            }
+            m_cb.movz(kX0, 0U, 0U, true);
+            return true;
+        }
+
         // NEON SIMD constructors & memory ops.
         if (tk == TargetKind::SimdSplat && isSimd128(ty)) {
             const auto& sv = m_sema.types.simdVecInfo(ty);
@@ -3054,6 +3065,40 @@ private:
             m_cb.str64(kX10, kX16, 8U);
             m_cb.movReg(kX0, kX16, true);
             return true;
+        }
+
+        if ((tk == TargetKind::SliceAsView || tk == TargetKind::SliceAsMut) && argCount == 1U) {
+            const NodeId argExpr = m_ast.a[m_ast.listPool[argStart]];
+            const TypeId argTy = unwrapDistinct(m_sema.nodeTypes[argExpr]);
+            const TypeKind ak = m_sema.types.kindOf(argTy);
+            const auto slotIt = m_exprSlots.find(id);
+            if (slotIt == m_exprSlots.end()) {
+                fail(m_ast.spans[id], "missing preallocated stack slot for Slice.as_view/as_mut");
+                return false;
+            }
+            if (ak == TypeKind::Array) {
+                if (!emitPlaceAddr(argExpr, kX9)) {
+                    return false;
+                }
+                m_cb.computeFpAddr(kX16, slotIt->second);
+                m_cb.movImm64(kX10, m_sema.types.arrayInfo(argTy).length);
+                m_cb.str64(kX9, kX16, 0U);
+                m_cb.str64(kX10, kX16, 8U);
+                m_cb.movReg(kX0, kX16, true);
+                return true;
+            }
+            if (ak == TypeKind::ViewSlice || ak == TypeKind::Str) {
+                if (!emitExpr(argExpr, true)) {
+                    return false;
+                }
+                m_cb.computeFpAddr(kX16, slotIt->second);
+                m_cb.ldr64(kX9, kX0, 0U);
+                m_cb.ldr64(kX10, kX0, 8U);
+                m_cb.str64(kX9, kX16, 0U);
+                m_cb.str64(kX10, kX16, 8U);
+                m_cb.movReg(kX0, kX16, true);
+                return true;
+            }
         }
 
         if (tk == TargetKind::SliceLen && argCount >= 1U) {

@@ -1,0 +1,2884 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/backtrace
+
+// Runtime stack backtrace capture and pure-Stria ELF64 + DWARF v5/v4 symbolization.
+
+import std/encoding/bin as bin
+import std/encoding/leb128 as leb128
+import std/mem as mem
+import std/traits as traits
+
+@target(os = .Linux)
+import std/os/linux as linux
+
+const MAX_CAPTURE_FRAMES: usize = 128usize
+const MAX_SECTION_BYTES: usize = 33554432usize
+const MAX_PROC_MAPS_SCAN_BYTES: usize = 67108864usize
+const MAX_MAP_LINE_BYTES: usize = 8192usize
+const MAX_SYMBOLS: usize = 262144usize
+const MAX_SYM_NAME_BYTES: usize = 16777216usize
+const MAX_LINE_ENTRIES: usize = 1048576usize
+const MAX_DWARF_OPS: usize = 4194304usize
+const MAX_FMT_ENTRIES: usize = 32usize
+const MAX_CU_TABLE_ENTRIES: usize = 65536usize
+const MAX_TOTAL_FILES: usize = 65536usize
+const MAX_FILE_BYTES: usize = 16777216usize
+const MAX_CSTR_BYTES: usize = 4096usize
+const MAX_PHDRS: usize = 1024usize
+
+const ELF_HEADER_SIZE: usize = 64usize
+const ELF_PHDR_SIZE: u64 = 56u64
+const ELF_SHDR_SIZE: u64 = 64u64
+const ELF_SYM_SIZE: u64 = 24u64
+const ELFCLASS64: u8 = 2u8
+const ELFDATA2LSB: u8 = 1u8
+const ET_DYN: u16 = 3u16
+const PT_LOAD: u32 = 1u32
+const SHT_SYMTAB: u32 = 2u32
+const SHT_STRTAB: u32 = 3u32
+const SHT_NOBITS: u32 = 8u32
+const STT_FUNC: u8 = 2u8
+
+const DW_LNCT_PATH: u64 = 0x01u64
+const DW_LNCT_DIRECTORY_INDEX: u64 = 0x02u64
+
+const DW_FORM_DATA2: u64 = 0x05u64
+const DW_FORM_DATA4: u64 = 0x06u64
+const DW_FORM_DATA8: u64 = 0x07u64
+const DW_FORM_STRING: u64 = 0x08u64
+const DW_FORM_BLOCK: u64 = 0x09u64
+const DW_FORM_DATA1: u64 = 0x0Bu64
+const DW_FORM_SDATA: u64 = 0x0Du64
+const DW_FORM_STRP: u64 = 0x0Eu64
+const DW_FORM_UDATA: u64 = 0x0Fu64
+const DW_FORM_SEC_OFFSET: u64 = 0x17u64
+const DW_FORM_DATA16: u64 = 0x1Eu64
+const DW_FORM_LINE_STRP: u64 = 0x1Fu64
+
+const DW_LNS_COPY: u8 = 1u8
+const DW_LNS_ADVANCE_PC: u8 = 2u8
+const DW_LNS_ADVANCE_LINE: u8 = 3u8
+const DW_LNS_SET_FILE: u8 = 4u8
+const DW_LNS_SET_COLUMN: u8 = 5u8
+const DW_LNS_NEGATE_STMT: u8 = 6u8
+const DW_LNS_SET_BASIC_BLOCK: u8 = 7u8
+const DW_LNS_CONST_ADD_PC: u8 = 8u8
+const DW_LNS_FIXED_ADVANCE_PC: u8 = 9u8
+const DW_LNS_SET_PROLOGUE_END: u8 = 10u8
+const DW_LNS_SET_EPILOGUE_BEGIN: u8 = 11u8
+const DW_LNS_SET_ISA: u8 = 12u8
+
+const DW_LNE_END_SEQUENCE: u8 = 1u8
+const DW_LNE_SET_ADDRESS: u8 = 2u8
+const DW_LNE_DEFINE_FILE: u8 = 3u8
+const DW_LNE_SET_DISCRIMINATOR: u8 = 4u8
+
+// Error returned by symbol index loading and binary debug info parsing.
+@flat
+pub enum BacktraceError {
+    Unsupported,
+    InvalidElf,
+    InvalidDwarf,
+    IoError,
+}
+
+impl traits.Eq for BacktraceError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Unsupported => match b { .Unsupported => true, _ => false },
+            .InvalidElf => match b { .InvalidElf => true, _ => false },
+            .InvalidDwarf => match b { .InvalidDwarf => true, _ => false },
+            .IoError => match b { .IoError => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for BacktraceError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Unsupported => String.push_str(inout out, "backtrace symbolization is unsupported on this platform"),
+            .InvalidElf => String.push_str(inout out, "invalid ELF64 binary"),
+            .InvalidDwarf => String.push_str(inout out, "invalid DWARF line table"),
+            .IoError => String.push_str(inout out, "failed to read executable image"),
+        }
+    }
+}
+
+impl traits.Debug for BacktraceError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Unsupported => String.push_str(inout out, "BacktraceError.Unsupported"),
+            .InvalidElf => String.push_str(inout out, "BacktraceError.InvalidElf"),
+            .InvalidDwarf => String.push_str(inout out, "BacktraceError.InvalidDwarf"),
+            .IoError => String.push_str(inout out, "BacktraceError.IoError"),
+        }
+    }
+}
+
+// One captured stack frame with optional resolved function name and source location.
+pub struct BacktraceFrame {
+    ip: u64,
+    symbol: String,
+    symbol_offset: u64,
+    file: String,
+    line: u32,
+    column: u32,
+    resolved: bool,
+}
+
+// Captured stack trace ordered from innermost caller to outermost frame.
+pub struct Backtrace {
+    frames: Vec[BacktraceFrame],
+}
+
+@flat
+struct SymbolRec {
+    addr: u64,
+    size: u64,
+    name_off: u32,
+    name_len: u32,
+}
+
+@flat
+struct LineRangeEntry {
+    addr: u64,
+    end_addr: u64,
+    file_idx: u32,
+    line: u32,
+    column: u32,
+}
+
+// Parsed in-memory ELF64 function symbol and DWARF line table index.
+pub struct SymbolIndex {
+    symbols: Vec[SymbolRec],
+    sym_names: Vec[u8],
+    files: Vec[String],
+    lines: Vec[LineRangeEntry],
+    load_bias: u64,
+}
+
+@flat
+struct IpScratch {
+    ips: [u64; 128],
+}
+
+@flat
+struct StdOpLengths {
+    lens: [u8; 256],
+}
+
+@flat
+struct DwarfFmtSpec {
+    content_type: u64,
+    form: u64,
+}
+
+@flat
+struct DwarfFmtBuf {
+    entries: [DwarfFmtSpec; 32],
+    count: usize,
+}
+
+@flat
+struct ElfSectionRef {
+    present: bool,
+    offset: usize,
+    size: usize,
+    link: u32,
+    entsize: u64,
+}
+
+@flat
+struct ReadChunkBuf {
+    bytes: [u8; 16384],
+}
+
+@flat
+struct ElfLoadSeg {
+    offset: u64,
+    vaddr: u64,
+}
+
+@flat
+struct ElfHdrBuf {
+    bytes: [u8; 64],
+}
+
+@flat
+struct ElfLocatedSections {
+    symtab: ElfSectionRef,
+    strtab: ElfSectionRef,
+    debug_line: ElfSectionRef,
+    debug_line_str: ElfSectionRef,
+    debug_str: ElfSectionRef,
+}
+
+@flat
+struct LinkPathBuf {
+    bytes: [u8; 4096],
+}
+
+@flat
+struct DecBuf24 {
+    bytes: [u8; 24],
+}
+
+@flat
+struct LineSeqState {
+    has_prev: bool,
+    prev_addr: u64,
+    prev_file: u32,
+    prev_line: u32,
+    prev_col: u32,
+}
+
+fn empty_section_ref() -> ElfSectionRef {
+    ElfSectionRef.{
+        present: false,
+        offset: 0usize,
+        size: 0usize,
+        link: 0u32,
+        entsize: 0u64,
+    }
+}
+
+fn checked_slice_bounds(total_len: usize, off: u64, sz: u64) -> Option[(usize, usize)] {
+    let total_u64 = u64.from(total_len)
+    if (off > total_u64) or (sz > (total_u64 - off)) {
+        return Option.[(usize, usize)].None
+    }
+    Option.[(usize, usize)].Some((usize.trunc(off), usize.trunc(sz)))
+}
+
+fn read_cstr_slice(tab: view [u8], off: usize) -> Str {
+    let n = Slice.len(tab)
+    if off >= n {
+        return ""
+    }
+    var end = off
+    let max_end = if (n - off) > MAX_CSTR_BYTES { off + MAX_CSTR_BYTES } else { n }
+    loop {
+        if (end >= max_end) or (tab[end] == 0u8) {
+            break
+        }
+        end = end + 1usize
+    }
+    Slice.sub(tab, off, end)
+}
+
+fn sym_less(a: SymbolRec, b: SymbolRec) -> bool {
+    if a.addr != b.addr {
+        return a.addr < b.addr
+    }
+    a.size < b.size
+}
+
+fn sift_down_symbols(inout syms: Vec[SymbolRec], start: usize, end: usize) {
+    var root = start
+    loop {
+        let left = (root * 2usize) + 1usize
+        if left >= end {
+            break
+        }
+        var swap_idx = root
+        if sym_less(syms[swap_idx], syms[left]) {
+            swap_idx = left
+        }
+        let right = left + 1usize
+        if (right < end) and sym_less(syms[swap_idx], syms[right]) {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp = syms[root]
+        syms[root] = syms[swap_idx]
+        syms[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+fn sort_symbols(inout syms: Vec[SymbolRec]) {
+    let n = Vec.len(syms)
+    if n < 2usize {
+        return
+    }
+    var start = n / 2usize
+    loop {
+        if start == 0usize {
+            break
+        }
+        start = start - 1usize
+        sift_down_symbols(inout syms, start, n)
+    }
+    var end = n
+    loop {
+        if end <= 1usize {
+            break
+        }
+        end = end - 1usize
+        let tmp = syms[end]
+        syms[end] = syms[0usize]
+        syms[0usize] = tmp
+        sift_down_symbols(inout syms, 0usize, end)
+    }
+}
+
+fn line_less(a: LineRangeEntry, b: LineRangeEntry) -> bool {
+    if a.addr != b.addr {
+        return a.addr < b.addr
+    }
+    a.end_addr < b.end_addr
+}
+
+fn sift_down_lines(inout lines: Vec[LineRangeEntry], start: usize, end: usize) {
+    var root = start
+    loop {
+        let left = (root * 2usize) + 1usize
+        if left >= end {
+            break
+        }
+        var swap_idx = root
+        if line_less(lines[swap_idx], lines[left]) {
+            swap_idx = left
+        }
+        let right = left + 1usize
+        if (right < end) and line_less(lines[swap_idx], lines[right]) {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp = lines[root]
+        lines[root] = lines[swap_idx]
+        lines[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+fn sort_lines(inout lines: Vec[LineRangeEntry]) {
+    let n = Vec.len(lines)
+    if n < 2usize {
+        return
+    }
+    var start = n / 2usize
+    loop {
+        if start == 0usize {
+            break
+        }
+        start = start - 1usize
+        sift_down_lines(inout lines, start, n)
+    }
+    var end = n
+    loop {
+        if end <= 1usize {
+            break
+        }
+        end = end - 1usize
+        let tmp = lines[end]
+        lines[end] = lines[0usize]
+        lines[0usize] = tmp
+        sift_down_lines(inout lines, 0usize, end)
+    }
+}
+
+fn dwarf_read_u8(data: view [u8], inout pos: usize, end: usize) -> u8 fails BacktraceError {
+    if pos >= end {
+        fail BacktraceError.InvalidDwarf
+    }
+    let v = data[pos]
+    pos = pos + 1usize
+    v
+}
+
+fn dwarf_read_u16_le(data: view [u8], inout pos: usize, end: usize) -> u16 fails BacktraceError {
+    if (pos > end) or ((end - pos) < 2usize) {
+        fail BacktraceError.InvalidDwarf
+    }
+    let v = bin.read_u16_le(data, pos)
+    pos = pos + 2usize
+    v
+}
+
+fn dwarf_read_u32_le(data: view [u8], inout pos: usize, end: usize) -> u32 fails BacktraceError {
+    if (pos > end) or ((end - pos) < 4usize) {
+        fail BacktraceError.InvalidDwarf
+    }
+    let v = bin.read_u32_le(data, pos)
+    pos = pos + 4usize
+    v
+}
+
+fn dwarf_read_u64_le(data: view [u8], inout pos: usize, end: usize) -> u64 fails BacktraceError {
+    if (pos > end) or ((end - pos) < 8usize) {
+        fail BacktraceError.InvalidDwarf
+    }
+    let v = bin.read_u64_le(data, pos)
+    pos = pos + 8usize
+    v
+}
+
+fn dwarf_read_uleb(data: view [u8], inout pos: usize, end: usize) -> u64 fails BacktraceError {
+    if pos >= end {
+        fail BacktraceError.InvalidDwarf
+    }
+    let (val, used) = leb128.decode_u64(Slice.sub(data, pos, end)) catch |_| {
+        fail BacktraceError.InvalidDwarf
+    }
+    pos = pos + used
+    val
+}
+
+fn dwarf_read_sleb(data: view [u8], inout pos: usize, end: usize) -> i64 fails BacktraceError {
+    if pos >= end {
+        fail BacktraceError.InvalidDwarf
+    }
+    let (val, used) = leb128.decode_i64(Slice.sub(data, pos, end)) catch |_| {
+        fail BacktraceError.InvalidDwarf
+    }
+    pos = pos + used
+    val
+}
+
+fn dwarf_read_cstr(data: view [u8], inout pos: usize, end: usize) -> Str fails BacktraceError {
+    let start = pos
+    loop {
+        if pos >= end {
+            fail BacktraceError.InvalidDwarf
+        }
+        if data[pos] == 0u8 {
+            let s = Slice.sub(data, start, pos)
+            pos = pos + 1usize
+            return s
+        }
+        pos = pos + 1usize
+    }
+}
+
+fn dwarf_read_offset(data: view [u8], inout pos: usize, end: usize, is_dwarf64: bool) -> u64 fails BacktraceError {
+    if is_dwarf64 {
+        dwarf_read_u64_le(data, inout pos, end)?
+    } else {
+        u64.from(dwarf_read_u32_le(data, inout pos, end)?)
+    }
+}
+
+fn dwarf_skip_bytes(inout pos: usize, end: usize, count: usize) fails BacktraceError {
+    if (pos > end) or (count > (end - pos)) {
+        fail BacktraceError.InvalidDwarf
+    }
+    pos = pos + count
+}
+
+fn dwarf_read_form_str(
+    data: view [u8],
+    inout pos: usize,
+    end: usize,
+    form: u64,
+    is_dwarf64: bool,
+    debug_line_str: view [u8],
+    debug_str: view [u8],
+) -> Str fails BacktraceError {
+    if form == DW_FORM_STRING {
+        return dwarf_read_cstr(data, inout pos, end)?
+    }
+    if form == DW_FORM_LINE_STRP {
+        let off = dwarf_read_offset(data, inout pos, end, is_dwarf64)?
+        if off >= u64.from(Slice.len(debug_line_str)) {
+            fail BacktraceError.InvalidDwarf
+        }
+        return read_cstr_slice(debug_line_str, usize.trunc(off))
+    }
+    if form == DW_FORM_STRP {
+        let off = dwarf_read_offset(data, inout pos, end, is_dwarf64)?
+        if off >= u64.from(Slice.len(debug_str)) {
+            fail BacktraceError.InvalidDwarf
+        }
+        return read_cstr_slice(debug_str, usize.trunc(off))
+    }
+    fail BacktraceError.InvalidDwarf
+}
+
+fn dwarf_read_form_u64(
+    data: view [u8],
+    inout pos: usize,
+    end: usize,
+    form: u64,
+    is_dwarf64: bool,
+) -> u64 fails BacktraceError {
+    if form == DW_FORM_UDATA {
+        return dwarf_read_uleb(data, inout pos, end)?
+    }
+    if form == DW_FORM_DATA1 {
+        return u64.from(dwarf_read_u8(data, inout pos, end)?)
+    }
+    if form == DW_FORM_DATA2 {
+        return u64.from(dwarf_read_u16_le(data, inout pos, end)?)
+    }
+    if form == DW_FORM_DATA4 {
+        return u64.from(dwarf_read_u32_le(data, inout pos, end)?)
+    }
+    if form == DW_FORM_DATA8 {
+        return dwarf_read_u64_le(data, inout pos, end)?
+    }
+    if form == DW_FORM_SEC_OFFSET {
+        return dwarf_read_offset(data, inout pos, end, is_dwarf64)?
+    }
+    fail BacktraceError.InvalidDwarf
+}
+
+fn dwarf_skip_form(
+    data: view [u8],
+    inout pos: usize,
+    end: usize,
+    form: u64,
+    is_dwarf64: bool,
+) fails BacktraceError {
+    if form == DW_FORM_STRING {
+        let _ = dwarf_read_cstr(data, inout pos, end)?
+        return
+    }
+    if (form == DW_FORM_LINE_STRP) or (form == DW_FORM_STRP) or (form == DW_FORM_SEC_OFFSET) {
+        let _ = dwarf_read_offset(data, inout pos, end, is_dwarf64)?
+        return
+    }
+    if form == DW_FORM_UDATA {
+        let _ = dwarf_read_uleb(data, inout pos, end)?
+        return
+    }
+    if form == DW_FORM_SDATA {
+        let _ = dwarf_read_sleb(data, inout pos, end)?
+        return
+    }
+    if form == DW_FORM_DATA1 {
+        dwarf_skip_bytes(inout pos, end, 1usize)?
+        return
+    }
+    if form == DW_FORM_DATA2 {
+        dwarf_skip_bytes(inout pos, end, 2usize)?
+        return
+    }
+    if form == DW_FORM_DATA4 {
+        dwarf_skip_bytes(inout pos, end, 4usize)?
+        return
+    }
+    if form == DW_FORM_DATA8 {
+        dwarf_skip_bytes(inout pos, end, 8usize)?
+        return
+    }
+    if form == DW_FORM_DATA16 {
+        dwarf_skip_bytes(inout pos, end, 16usize)?
+        return
+    }
+    if form == DW_FORM_BLOCK {
+        let blen = dwarf_read_uleb(data, inout pos, end)?
+        if blen > u64.from(end - pos) {
+            fail BacktraceError.InvalidDwarf
+        }
+        pos = pos + usize.trunc(blen)
+        return
+    }
+    fail BacktraceError.InvalidDwarf
+}
+
+fn join_dwarf_path(dir: Str, file: Str) -> String needs Alloc {
+    let flen = Slice.len(file)
+    if flen == 0usize {
+        return String.new()
+    }
+    if (file[0usize] == '/') or (Slice.len(dir) == 0usize) or (dir == ".") {
+        return String.from_str(file)
+    }
+    var out = String.with_capacity(Slice.len(dir) + 1usize + flen)
+    String.push_str(inout out, dir)
+    let dlen = Slice.len(dir)
+    if dir[dlen - 1usize] != '/' {
+        String.push_str(inout out, "/")
+    }
+    String.push_str(inout out, file)
+    move out
+}
+
+fn resolve_cu_file_idx(version: u16, reg_file: u64, file_base: usize, cu_file_count: usize) -> u32 {
+    if cu_file_count == 0usize {
+        return 0xFFFF_FFFFu32
+    }
+    if version >= 5u16 {
+        if reg_file < u64.from(cu_file_count) {
+            return u32.trunc(file_base + usize.trunc(reg_file))
+        }
+        return 0xFFFF_FFFFu32
+    }
+    if (reg_file > 0u64) and ((reg_file - 1u64) < u64.from(cu_file_count)) {
+        return u32.trunc(file_base + usize.trunc(reg_file - 1u64))
+    }
+    0xFFFF_FFFFu32
+}
+
+fn record_line_row(
+    inout seq: LineSeqState,
+    inout lines: Vec[LineRangeEntry],
+    addr: u64,
+    file_idx: u32,
+    line: i64,
+    col: u64,
+) needs Alloc {
+    let line_u32 = if line < 0i64 {
+        0u32
+    } else if line > 0xFFFF_FFFFi64 {
+        0xFFFF_FFFFu32
+    } else {
+        u32.trunc(line)
+    }
+    let col_u32 = if col > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { u32.trunc(col) }
+    if seq.has_prev {
+        if addr > seq.prev_addr {
+            if Vec.len(lines) < MAX_LINE_ENTRIES {
+                Vec.push(
+                    inout lines,
+                    LineRangeEntry.{
+                        addr: seq.prev_addr,
+                        end_addr: addr,
+                        file_idx: seq.prev_file,
+                        line: seq.prev_line,
+                        column: seq.prev_col,
+                    },
+                )
+            }
+        }
+    }
+    seq.has_prev = true
+    seq.prev_addr = addr
+    seq.prev_file = file_idx
+    seq.prev_line = line_u32
+    seq.prev_col = col_u32
+}
+
+fn finish_line_sequence(inout seq: LineSeqState, inout lines: Vec[LineRangeEntry], end_addr: u64) needs Alloc {
+    if seq.has_prev and (end_addr > seq.prev_addr) {
+        if Vec.len(lines) < MAX_LINE_ENTRIES {
+            Vec.push(
+                inout lines,
+                LineRangeEntry.{
+                    addr: seq.prev_addr,
+                    end_addr: end_addr,
+                    file_idx: seq.prev_file,
+                    line: seq.prev_line,
+                    column: seq.prev_col,
+                },
+            )
+        }
+    }
+    seq.has_prev = false
+}
+
+fn push_file_bounded(
+    inout files: Vec[String],
+    inout total_file_bytes: usize,
+    move path: String,
+) needs Alloc fails BacktraceError {
+    if Vec.len(files) >= MAX_TOTAL_FILES {
+        fail BacktraceError.InvalidDwarf
+    }
+    let plen = String.len(path)
+    if plen > (MAX_FILE_BYTES - total_file_bytes) {
+        fail BacktraceError.InvalidDwarf
+    }
+    total_file_bytes = total_file_bytes + plen
+    Vec.push(inout files, move path)
+}
+
+fn parse_debug_line_unit(
+    dline: view [u8],
+    inout pos: usize,
+    total_end: usize,
+    debug_line_str: view [u8],
+    debug_str: view [u8],
+    inout files: Vec[String],
+    inout total_file_bytes: usize,
+    inout lines: Vec[LineRangeEntry],
+) needs Alloc fails BacktraceError {
+    let len32 = dwarf_read_u32_le(dline, inout pos, total_end)?
+    var is_dwarf64 = false
+    var unit_len: u64 = 0u64
+    if len32 == 0xFFFF_FFFFu32 {
+        is_dwarf64 = true
+        unit_len = dwarf_read_u64_le(dline, inout pos, total_end)?
+    } else if len32 >= 0xFFFF_FFF0u32 {
+        fail BacktraceError.InvalidDwarf
+    } else {
+        unit_len = u64.from(len32)
+    }
+    if unit_len > u64.from(total_end - pos) {
+        fail BacktraceError.InvalidDwarf
+    }
+    let unit_end = pos + usize.trunc(unit_len)
+
+    let version = dwarf_read_u16_le(dline, inout pos, unit_end)?
+    if (version < 2u16) or (version > 5u16) {
+        fail BacktraceError.InvalidDwarf
+    }
+
+    var address_size: u8 = 8u8
+    if version >= 5u16 {
+        address_size = dwarf_read_u8(dline, inout pos, unit_end)?
+        let seg_sel_size = dwarf_read_u8(dline, inout pos, unit_end)?
+        if ((address_size != 4u8) and (address_size != 8u8)) or (seg_sel_size != 0u8) {
+            fail BacktraceError.InvalidDwarf
+        }
+    }
+
+    let hdr_len = dwarf_read_offset(dline, inout pos, unit_end, is_dwarf64)?
+    if hdr_len > u64.from(unit_end - pos) {
+        fail BacktraceError.InvalidDwarf
+    }
+    let prog_start = pos + usize.trunc(hdr_len)
+
+    let min_insn_len = dwarf_read_u8(dline, inout pos, prog_start)?
+    if min_insn_len == 0u8 {
+        fail BacktraceError.InvalidDwarf
+    }
+    var max_ops_per_insn: u8 = 1u8
+    if version >= 4u16 {
+        max_ops_per_insn = dwarf_read_u8(dline, inout pos, prog_start)?
+        if max_ops_per_insn == 0u8 {
+            fail BacktraceError.InvalidDwarf
+        }
+    }
+    let default_is_stmt = dwarf_read_u8(dline, inout pos, prog_start)? != 0u8
+    let line_base = bitcast.[i8](dwarf_read_u8(dline, inout pos, prog_start)?)
+    let line_range = dwarf_read_u8(dline, inout pos, prog_start)?
+    let opcode_base = dwarf_read_u8(dline, inout pos, prog_start)?
+    if opcode_base == 0u8 {
+        fail BacktraceError.InvalidDwarf
+    }
+
+    var std_lens = StdOpLengths.{ ..zeroed }
+    let std_count = usize.from(opcode_base - 1u8)
+    for si in 0usize..std_count {
+        std_lens.lens[si] = dwarf_read_u8(dline, inout pos, prog_start)?
+    }
+
+    var cu_dirs = Vec.[String].new()
+    let file_base = Vec.len(files)
+    var cu_file_count: usize = 0usize
+
+    if version >= 5u16 {
+        // DWARF v5 directory table.
+        let dir_fmt_cnt = usize.from(dwarf_read_u8(dline, inout pos, prog_start)?)
+        if dir_fmt_cnt > MAX_FMT_ENTRIES {
+            fail BacktraceError.InvalidDwarf
+        }
+        var dir_fmts = DwarfFmtBuf.{ ..zeroed }
+        dir_fmts.count = dir_fmt_cnt
+        for fi in 0usize..dir_fmt_cnt {
+            let ct = dwarf_read_uleb(dline, inout pos, prog_start)?
+            let fm = dwarf_read_uleb(dline, inout pos, prog_start)?
+            dir_fmts.entries[fi] = DwarfFmtSpec.{ content_type: ct, form: fm }
+        }
+        let dir_cnt_u64 = dwarf_read_uleb(dline, inout pos, prog_start)?
+        if dir_cnt_u64 > u64.from(MAX_CU_TABLE_ENTRIES) {
+            fail BacktraceError.InvalidDwarf
+        }
+        let dir_cnt = usize.trunc(dir_cnt_u64)
+        if (dir_cnt > 0usize) and (dir_fmt_cnt == 0usize) {
+            fail BacktraceError.InvalidDwarf
+        }
+        for _ in 0usize..dir_cnt {
+            var dir_str = String.new()
+            for fi in 0usize..dir_fmts.count {
+                let spec = dir_fmts.entries[fi]
+                if spec.content_type == DW_LNCT_PATH {
+                    let dview = dwarf_read_form_str(
+                        dline,
+                        inout pos,
+                        prog_start,
+                        spec.form,
+                        is_dwarf64,
+                        debug_line_str,
+                        debug_str,
+                    )?
+                    dir_str = String.from_str(dview)
+                } else {
+                    dwarf_skip_form(dline, inout pos, prog_start, spec.form, is_dwarf64)?
+                }
+            }
+            Vec.push(inout cu_dirs, move dir_str)
+        }
+
+        // DWARF v5 file name table.
+        let file_fmt_cnt = usize.from(dwarf_read_u8(dline, inout pos, prog_start)?)
+        if file_fmt_cnt > MAX_FMT_ENTRIES {
+            fail BacktraceError.InvalidDwarf
+        }
+        var file_fmts = DwarfFmtBuf.{ ..zeroed }
+        file_fmts.count = file_fmt_cnt
+        for fi in 0usize..file_fmt_cnt {
+            let ct = dwarf_read_uleb(dline, inout pos, prog_start)?
+            let fm = dwarf_read_uleb(dline, inout pos, prog_start)?
+            file_fmts.entries[fi] = DwarfFmtSpec.{ content_type: ct, form: fm }
+        }
+        let file_cnt_u64 = dwarf_read_uleb(dline, inout pos, prog_start)?
+        if file_cnt_u64 > u64.from(MAX_CU_TABLE_ENTRIES) {
+            fail BacktraceError.InvalidDwarf
+        }
+        let file_cnt = usize.trunc(file_cnt_u64)
+        if (file_cnt > 0usize) and (file_fmt_cnt == 0usize) {
+            fail BacktraceError.InvalidDwarf
+        }
+        for _ in 0usize..file_cnt {
+            var fname = String.new()
+            var didx: u64 = 0u64
+            var has_dir = false
+            for fi in 0usize..file_fmts.count {
+                let spec = file_fmts.entries[fi]
+                if spec.content_type == DW_LNCT_PATH {
+                    let fview = dwarf_read_form_str(
+                        dline,
+                        inout pos,
+                        prog_start,
+                        spec.form,
+                        is_dwarf64,
+                        debug_line_str,
+                        debug_str,
+                    )?
+                    fname = String.from_str(fview)
+                } else if spec.content_type == DW_LNCT_DIRECTORY_INDEX {
+                    didx = dwarf_read_form_u64(dline, inout pos, prog_start, spec.form, is_dwarf64)?
+                    has_dir = true
+                } else {
+                    dwarf_skip_form(dline, inout pos, prog_start, spec.form, is_dwarf64)?
+                }
+            }
+            let dstr = if has_dir and (didx < u64.from(Vec.len(cu_dirs))) {
+                String.as_str(cu_dirs[usize.trunc(didx)])
+            } else {
+                ""
+            }
+            push_file_bounded(inout files, inout total_file_bytes, join_dwarf_path(dstr, String.as_str(fname)))?
+            cu_file_count = cu_file_count + 1usize
+        }
+    } else {
+        // DWARF v2/v3/v4 include directories (1-based, index 0 is compilation directory).
+        Vec.push(inout cu_dirs, String.new())
+        loop {
+            if pos >= prog_start {
+                fail BacktraceError.InvalidDwarf
+            }
+            if dline[pos] == 0u8 {
+                pos = pos + 1usize
+                break
+            }
+            if Vec.len(cu_dirs) >= MAX_CU_TABLE_ENTRIES {
+                fail BacktraceError.InvalidDwarf
+            }
+            let d = dwarf_read_cstr(dline, inout pos, prog_start)?
+            Vec.push(inout cu_dirs, String.from_str(d))
+        }
+        // DWARF v2/v3/v4 file names (1-based).
+        loop {
+            if pos >= prog_start {
+                fail BacktraceError.InvalidDwarf
+            }
+            if dline[pos] == 0u8 {
+                pos = pos + 1usize
+                break
+            }
+            if cu_file_count >= MAX_CU_TABLE_ENTRIES {
+                fail BacktraceError.InvalidDwarf
+            }
+            let fname_view = dwarf_read_cstr(dline, inout pos, prog_start)?
+            let fname = String.from_str(fname_view)
+            let didx = dwarf_read_uleb(dline, inout pos, prog_start)?
+            let _mtime = dwarf_read_uleb(dline, inout pos, prog_start)?
+            let _fsize = dwarf_read_uleb(dline, inout pos, prog_start)?
+            let dstr = if didx < u64.from(Vec.len(cu_dirs)) {
+                String.as_str(cu_dirs[usize.trunc(didx)])
+            } else {
+                ""
+            }
+            push_file_bounded(inout files, inout total_file_bytes, join_dwarf_path(dstr, String.as_str(fname)))?
+            cu_file_count = cu_file_count + 1usize
+        }
+    }
+
+    // Execute the DWARF line number state machine.
+    pos = prog_start
+    var reg_addr: u64 = 0u64
+    var reg_op_idx: u64 = 0u64
+    var reg_file: u64 = 1u64
+    var reg_line: i64 = 1i64
+    var reg_col: u64 = 0u64
+    var reg_is_stmt = default_is_stmt
+    var seq = LineSeqState.{
+        has_prev: false,
+        prev_addr: 0u64,
+        prev_file: 0xFFFF_FFFFu32,
+        prev_line: 0u32,
+        prev_col: 0u32,
+    }
+    var ops: usize = 0usize
+    let min_insn_u64 = u64.from(min_insn_len)
+    let max_ops_u64 = u64.from(max_ops_per_insn)
+
+    loop {
+        if pos >= unit_end {
+            break
+        }
+        ops = ops + 1usize
+        if ops > MAX_DWARF_OPS {
+            fail BacktraceError.InvalidDwarf
+        }
+        let op = dwarf_read_u8(dline, inout pos, unit_end)?
+        if op == 0u8 {
+            // Extended opcode.
+            let ext_len_u64 = dwarf_read_uleb(dline, inout pos, unit_end)?
+            if ext_len_u64 > u64.from(unit_end - pos) {
+                fail BacktraceError.InvalidDwarf
+            }
+            let ext_end = pos + usize.trunc(ext_len_u64)
+            if ext_len_u64 == 0u64 {
+                continue
+            }
+            let ext_op = dwarf_read_u8(dline, inout pos, ext_end)?
+            if ext_op == DW_LNE_END_SEQUENCE {
+                finish_line_sequence(inout seq, inout lines, reg_addr)
+                reg_addr = 0u64
+                reg_op_idx = 0u64
+                reg_file = 1u64
+                reg_line = 1i64
+                reg_col = 0u64
+                reg_is_stmt = default_is_stmt
+            } else if ext_op == DW_LNE_SET_ADDRESS {
+                if address_size == 8u8 {
+                    reg_addr = dwarf_read_u64_le(dline, inout pos, ext_end)?
+                } else {
+                    reg_addr = u64.from(dwarf_read_u32_le(dline, inout pos, ext_end)?)
+                }
+                reg_op_idx = 0u64
+            } else if ext_op == DW_LNE_DEFINE_FILE {
+                if cu_file_count >= MAX_CU_TABLE_ENTRIES {
+                    fail BacktraceError.InvalidDwarf
+                }
+                let fname_view = dwarf_read_cstr(dline, inout pos, ext_end)?
+                let fname = String.from_str(fname_view)
+                let didx = dwarf_read_uleb(dline, inout pos, ext_end)?
+                let _mtime = dwarf_read_uleb(dline, inout pos, ext_end)?
+                let _fsize = dwarf_read_uleb(dline, inout pos, ext_end)?
+                let dstr = if didx < u64.from(Vec.len(cu_dirs)) {
+                    String.as_str(cu_dirs[usize.trunc(didx)])
+                } else {
+                    ""
+                }
+                push_file_bounded(inout files, inout total_file_bytes, join_dwarf_path(dstr, String.as_str(fname)))?
+                cu_file_count = cu_file_count + 1usize
+            } else if ext_op == DW_LNE_SET_DISCRIMINATOR {
+                let _disc = dwarf_read_uleb(dline, inout pos, ext_end)?
+            }
+            pos = ext_end
+        } else if op < opcode_base {
+            // Standard opcode.
+            if op == DW_LNS_COPY {
+                let fidx = resolve_cu_file_idx(version, reg_file, file_base, cu_file_count)
+                record_line_row(inout seq, inout lines, reg_addr, fidx, reg_line, reg_col)
+            } else if op == DW_LNS_ADVANCE_PC {
+                let adv = dwarf_read_uleb(dline, inout pos, unit_end)?
+                let total_ops = reg_op_idx +% adv
+                reg_addr = reg_addr +% ((total_ops / max_ops_u64) *% min_insn_u64)
+                reg_op_idx = total_ops % max_ops_u64
+            } else if op == DW_LNS_ADVANCE_LINE {
+                let delta = dwarf_read_sleb(dline, inout pos, unit_end)?
+                reg_line = reg_line +% delta
+            } else if op == DW_LNS_SET_FILE {
+                reg_file = dwarf_read_uleb(dline, inout pos, unit_end)?
+            } else if op == DW_LNS_SET_COLUMN {
+                reg_col = dwarf_read_uleb(dline, inout pos, unit_end)?
+            } else if op == DW_LNS_NEGATE_STMT {
+                reg_is_stmt = !reg_is_stmt
+            } else if op == DW_LNS_SET_BASIC_BLOCK {
+                // No effect on address-to-line lookup.
+            } else if op == DW_LNS_CONST_ADD_PC {
+                if line_range == 0u8 {
+                    fail BacktraceError.InvalidDwarf
+                }
+                let adj = 255u64 - u64.from(opcode_base)
+                let op_adv = adj / u64.from(line_range)
+                let total_ops = reg_op_idx +% op_adv
+                reg_addr = reg_addr +% ((total_ops / max_ops_u64) *% min_insn_u64)
+                reg_op_idx = total_ops % max_ops_u64
+            } else if op == DW_LNS_FIXED_ADVANCE_PC {
+                let adv16 = dwarf_read_u16_le(dline, inout pos, unit_end)?
+                reg_addr = reg_addr +% u64.from(adv16)
+                reg_op_idx = 0u64
+            } else if (op == DW_LNS_SET_PROLOGUE_END) or (op == DW_LNS_SET_EPILOGUE_BEGIN) {
+                // No effect on address-to-line lookup.
+            } else if op == DW_LNS_SET_ISA {
+                let _isa = dwarf_read_uleb(dline, inout pos, unit_end)?
+            } else {
+                let n_args = usize.from(std_lens.lens[usize.from(op - 1u8)])
+                for _ in 0usize..n_args {
+                    let _ = dwarf_read_uleb(dline, inout pos, unit_end)?
+                }
+            }
+        } else {
+            // Special opcode.
+            if line_range == 0u8 {
+                fail BacktraceError.InvalidDwarf
+            }
+            let adj = u64.from(op - opcode_base)
+            let lr_u64 = u64.from(line_range)
+            let op_adv = adj / lr_u64
+            let total_ops = reg_op_idx +% op_adv
+            reg_addr = reg_addr +% ((total_ops / max_ops_u64) *% min_insn_u64)
+            reg_op_idx = total_ops % max_ops_u64
+            let line_inc = i64.from(line_base) + i64.trunc(adj % lr_u64)
+            reg_line = reg_line +% line_inc
+            let fidx = resolve_cu_file_idx(version, reg_file, file_base, cu_file_count)
+            record_line_row(inout seq, inout lines, reg_addr, fidx, reg_line, reg_col)
+        }
+    }
+    let _ = reg_is_stmt
+    pos = unit_end
+}
+
+fn parse_debug_line_section(
+    dline: view [u8],
+    debug_line_str: view [u8],
+    debug_str: view [u8],
+    inout files: Vec[String],
+    inout lines: Vec[LineRangeEntry],
+) needs Alloc fails BacktraceError {
+    let total = Slice.len(dline)
+    var pos: usize = 0usize
+    var total_file_bytes: usize = 0usize
+    loop {
+        if pos >= total {
+            break
+        }
+        parse_debug_line_unit(
+            dline,
+            inout pos,
+            total,
+            debug_line_str,
+            debug_str,
+            inout files,
+            inout total_file_bytes,
+            inout lines,
+        )?
+    }
+}
+
+@target(os = .Linux)
+fn pread_exact_into(fd: i32, offset: u64, inout dst: view mut [u8]) fails BacktraceError {
+    let total = Slice.len(dst)
+    var done: usize = 0usize
+    var chunk = ReadChunkBuf.{ ..zeroed }
+    loop {
+        if done >= total {
+            return
+        }
+        if (offset > 0x7FFF_FFFF_FFFF_FFFFu64) or (u64.from(done) > (0x7FFF_FFFF_FFFF_FFFFu64 - offset)) {
+            fail BacktraceError.IoError
+        }
+        let cur_off = offset + u64.from(done)
+        let rem = total - done
+        let want = if rem < 16384usize { rem } else { 16384usize }
+        var sub = Slice.sub(Slice.as_mut(inout chunk.bytes), 0usize, want)
+        let got = linux.pread(fd, inout sub, i64.trunc(cur_off))
+        if got <= 0i64 {
+            fail BacktraceError.IoError
+        }
+        let n = usize.trunc(got)
+        let copy_n = if n < want { n } else { want }
+        for i in 0usize..copy_n {
+            dst[done + i] = chunk.bytes[i]
+        }
+        done = done + copy_n
+    }
+}
+
+@target(os = .Linux)
+fn pread_section_vec(fd: i32, sec: ElfSectionRef) -> Vec[u8] needs Alloc fails BacktraceError {
+    if (!sec.present) or (sec.size == 0usize) {
+        return Vec.[u8].new()
+    }
+    if sec.size > MAX_SECTION_BYTES {
+        fail BacktraceError.InvalidElf
+    }
+    var buf = Vec.[u8].with_capacity(sec.size)
+    Vec.resize(inout buf, sec.size, 0u8)
+    var dst = Vec.as_mut_slice(inout buf)
+    pread_exact_into(fd, u64.from(sec.offset), inout dst)?
+    move buf
+}
+
+fn compute_pie_load_bias(map_start: u64, map_file_off: u64, segs: view [ElfLoadSeg]) -> Option[u64] {
+    var seg_off: u64 = 0u64
+    var seg_vaddr: u64 = 0u64
+    var matched = false
+    let n = Slice.len(segs)
+    for i in 0usize..n {
+        if segs[i].offset == map_file_off {
+            seg_off = segs[i].offset
+            seg_vaddr = segs[i].vaddr
+            matched = true
+            break
+        }
+    }
+    if !matched {
+        let map_page_off = map_file_off & (~0xFFFu64)
+        for i in 0usize..n {
+            if (segs[i].offset & (~0xFFFu64)) == map_page_off {
+                seg_off = segs[i].offset
+                seg_vaddr = segs[i].vaddr
+                matched = true
+                break
+            }
+        }
+    }
+    if (!matched) and (n > 0usize) {
+        seg_off = segs[0usize].offset
+        seg_vaddr = segs[0usize].vaddr
+    }
+    if seg_off >= map_file_off {
+        let delta = seg_off - map_file_off
+        if delta > (0xFFFF_FFFF_FFFF_FFFFu64 - map_start) {
+            return Option.[u64].None
+        }
+        let adj = map_start + delta
+        if adj < seg_vaddr {
+            return Option.[u64].None
+        }
+        return Option.[u64].Some(adj - seg_vaddr)
+    }
+    let delta = map_file_off - seg_off
+    if delta > (0xFFFF_FFFF_FFFF_FFFFu64 - seg_vaddr) {
+        return Option.[u64].None
+    }
+    let sub = seg_vaddr + delta
+    if map_start < sub {
+        return Option.[u64].None
+    }
+    Option.[u64].Some(map_start - sub)
+}
+
+fn parse_proc_maps_line_bias(line: Str, exe_path: Str, segs: view [ElfLoadSeg]) -> Option[u64] {
+    let llen = Slice.len(line)
+    var p: usize = 0usize
+    let start_addr = match parse_hex_u64_prefix(line, inout p) {
+        .Some(v) => v,
+        .None => { return Option.[u64].None }
+    }
+    if (p >= llen) or (line[p] != '-') {
+        return Option.[u64].None
+    }
+    p = p + 1usize
+    match parse_hex_u64_prefix(line, inout p) {
+        .Some(_) => {}
+        .None => { return Option.[u64].None }
+    }
+    // Skip spaces and perms field.
+    loop {
+        if (p >= llen) or (line[p] != ' ') {
+            break
+        }
+        p = p + 1usize
+    }
+    loop {
+        if (p >= llen) or (line[p] == ' ') {
+            break
+        }
+        p = p + 1usize
+    }
+    loop {
+        if (p >= llen) or (line[p] != ' ') {
+            break
+        }
+        p = p + 1usize
+    }
+    let file_off = match parse_hex_u64_prefix(line, inout p) {
+        .Some(v) => v,
+        .None => { return Option.[u64].None }
+    }
+    // Skip dev and inode fields to reach pathname.
+    for _ in 0usize..2usize {
+        loop {
+            if (p >= llen) or (line[p] != ' ') {
+                break
+            }
+            p = p + 1usize
+        }
+        loop {
+            if (p >= llen) or (line[p] == ' ') {
+                break
+            }
+            p = p + 1usize
+        }
+    }
+    loop {
+        if (p >= llen) or (line[p] != ' ') {
+            break
+        }
+        p = p + 1usize
+    }
+    if p >= llen {
+        return Option.[u64].None
+    }
+    let map_path = Slice.sub(line, p, llen)
+    if map_path != exe_path {
+        return Option.[u64].None
+    }
+    compute_pie_load_bias(start_addr, file_off, segs)
+}
+
+fn parse_hex_u64_prefix(s: Str, inout pos: usize) -> Option[u64] {
+    let n = Slice.len(s)
+    var val: u64 = 0u64
+    var digits: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let b = s[pos]
+        var d: u64 = 0u64
+        if (b >= '0') and (b <= '9') {
+            d = u64.from(b - '0')
+        } else if (b >= 'a') and (b <= 'f') {
+            d = u64.from(b - 'a') + 10u64
+        } else if (b >= 'A') and (b <= 'F') {
+            d = u64.from(b - 'A') + 10u64
+        } else {
+            break
+        }
+        if digits >= 16usize {
+            return Option.[u64].None
+        }
+        val = (val << 4u64) | d
+        digits = digits + 1usize
+        pos = pos + 1usize
+    }
+    if digits == 0usize {
+        return Option.[u64].None
+    }
+    Option.[u64].Some(val)
+}
+
+@target(os = .Linux)
+fn detect_linux_pie_load_bias(segs: view [ElfLoadSeg]) -> u64 needs Alloc {
+    var lbuf = LinkPathBuf.{ ..zeroed }
+    var lmut = Slice.as_mut(inout lbuf.bytes)
+    let ln = linux.readlink_self(inout lmut)
+    if ln <= 0i64 {
+        return 0u64
+    }
+    let exe_len = usize.trunc(ln)
+    let safe_exe_len = if exe_len > 4096usize { 4096usize } else { exe_len }
+    let exe_path = Slice.sub(Slice.as_view(lbuf.bytes), 0usize, safe_exe_len)
+
+    let fd = linux.openat(linux.AT_FDCWD, "/proc/self/maps", linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
+    if fd < 0 {
+        return 0u64
+    }
+    defer {
+        let _ = linux.close(fd)
+    }
+
+    var chunk = ReadChunkBuf.{ ..zeroed }
+    var line_buf = Vec.[u8].with_capacity(256usize)
+    var line_overflow = false
+    var scanned: usize = 0usize
+
+    loop {
+        if scanned >= MAX_PROC_MAPS_SCAN_BYTES {
+            break
+        }
+        var dst = Slice.as_mut(inout chunk.bytes)
+        let got = linux.read_mut(fd, inout dst)
+        if got <= 0i64 {
+            break
+        }
+        let raw_n = usize.trunc(got)
+        let n = if raw_n > 16384usize { 16384usize } else { raw_n }
+        scanned = scanned + n
+        for i in 0usize..n {
+            let ch = chunk.bytes[i]
+            if ch == '\n' {
+                if !line_overflow {
+                    match parse_proc_maps_line_bias(Vec.as_slice(line_buf), exe_path, segs) {
+                        .Some(bias) => { return bias }
+                        .None => {}
+                    }
+                }
+                Vec.clear(inout line_buf)
+                line_overflow = false
+            } else if !line_overflow {
+                if Vec.len(line_buf) < MAX_MAP_LINE_BYTES {
+                    Vec.push(inout line_buf, ch)
+                } else {
+                    line_overflow = true
+                }
+            }
+        }
+    }
+    if (!line_overflow) and (Vec.len(line_buf) > 0usize) {
+        match parse_proc_maps_line_bias(Vec.as_slice(line_buf), exe_path, segs) {
+            .Some(bias) => { return bias }
+            .None => {}
+        }
+    }
+    0u64
+}
+
+fn push_hex_padded16(inout out: String, val: u64) needs Alloc {
+    let hex_digits = "0123456789abcdef"
+    var shift: u32 = 60u32
+    for _ in 0usize..16usize {
+        let nib = usize.trunc((val >> u64.from(shift)) & 0xFu64)
+        String.push_str(inout out, Slice.sub(hex_digits, nib, nib + 1usize))
+        if shift >= 4u32 {
+            shift = shift - 4u32
+        }
+    }
+}
+
+fn push_hex_min(inout out: String, val: u64) needs Alloc {
+    let hex_digits = "0123456789abcdef"
+    if val == 0u64 {
+        String.push_str(inout out, "0")
+        return
+    }
+    var started = false
+    var shift: u32 = 60u32
+    for _ in 0usize..16usize {
+        let nib = usize.trunc((val >> u64.from(shift)) & 0xFu64)
+        if started or (nib != 0usize) {
+            started = true
+            String.push_str(inout out, Slice.sub(hex_digits, nib, nib + 1usize))
+        }
+        if shift >= 4u32 {
+            shift = shift - 4u32
+        }
+    }
+}
+
+fn push_dec_u64(inout out: String, val: u64) needs Alloc {
+    if val == 0u64 {
+        String.push_str(inout out, "0")
+        return
+    }
+    var buf = DecBuf24.{ ..zeroed }
+    var v = val
+    var n: usize = 0usize
+    loop {
+        if v == 0u64 {
+            break
+        }
+        buf.bytes[n] = '0' + u8.trunc(v % 10u64)
+        v = v / 10u64
+        n = n + 1usize
+    }
+    var i = n
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        String.push_str(inout out, Slice.sub(Slice.as_view(buf.bytes), i, i + 1usize))
+    }
+}
+
+fn clone_frame(in f: BacktraceFrame) -> BacktraceFrame needs Alloc {
+    BacktraceFrame.{
+        ip: f.ip,
+        symbol: String.from_str(String.as_str(f.symbol)),
+        symbol_offset: f.symbol_offset,
+        file: String.from_str(String.as_str(f.file)),
+        line: f.line,
+        column: f.column,
+        resolved: f.resolved,
+    }
+}
+
+fn lookup_symbol_idx(in idx: SymbolIndex, addr: u64) -> Option[usize] {
+    let n = Vec.len(idx.symbols)
+    if n == 0usize {
+        return Option.[usize].None
+    }
+    var lo: usize = 0usize
+    var hi = n
+    loop {
+        if lo >= hi {
+            break
+        }
+        let mid = lo + ((hi - lo) / 2usize)
+        if idx.symbols[mid].addr <= addr {
+            lo = mid + 1usize
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0usize {
+        return Option.[usize].None
+    }
+    var cand = lo - 1usize
+    loop {
+        let sym = idx.symbols[cand]
+        if (addr >= sym.addr) and ((addr - sym.addr) < sym.size) {
+            return Option.[usize].Some(cand)
+        }
+        if cand == 0usize {
+            break
+        }
+        if idx.symbols[cand - 1usize].addr != sym.addr {
+            break
+        }
+        cand = cand - 1usize
+    }
+    Option.[usize].None
+}
+
+fn lookup_line_idx(in idx: SymbolIndex, addr: u64) -> Option[usize] {
+    let n = Vec.len(idx.lines)
+    if n == 0usize {
+        return Option.[usize].None
+    }
+    var lo: usize = 0usize
+    var hi = n
+    loop {
+        if lo >= hi {
+            break
+        }
+        let mid = lo + ((hi - lo) / 2usize)
+        if idx.lines[mid].addr <= addr {
+            lo = mid + 1usize
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0usize {
+        return Option.[usize].None
+    }
+    var cand = lo - 1usize
+    loop {
+        let ent = idx.lines[cand]
+        if (addr >= ent.addr) and (addr < ent.end_addr) {
+            return Option.[usize].Some(cand)
+        }
+        if cand == 0usize {
+            break
+        }
+        if idx.lines[cand - 1usize].addr != ent.addr {
+            break
+        }
+        cand = cand - 1usize
+    }
+    Option.[usize].None
+}
+
+fn locate_elf_sections(
+    sh_table: view [u8],
+    shstrtab: view [u8],
+    e_shentsize: u16,
+    e_shnum: u16,
+    file_len: usize,
+) -> ElfLocatedSections fails BacktraceError {
+    var symtab_sec = empty_section_ref()
+    var strtab_sec = empty_section_ref()
+    var debug_line_sec = empty_section_ref()
+    var debug_line_str_sec = empty_section_ref()
+    var debug_str_sec = empty_section_ref()
+    let ent_u = usize.from(e_shentsize)
+
+    for si in 0usize..usize.from(e_shnum) {
+        let hdr_off = si * ent_u
+        let sh_name = bin.read_u32_le(sh_table, hdr_off)
+        let sh_type = bin.read_u32_le(sh_table, hdr_off + 4usize)
+        let sh_offset = bin.read_u64_le(sh_table, hdr_off + 24usize)
+        let sh_size = bin.read_u64_le(sh_table, hdr_off + 32usize)
+        let sh_link = bin.read_u32_le(sh_table, hdr_off + 40usize)
+        let sh_entsize = bin.read_u64_le(sh_table, hdr_off + 56usize)
+        if sh_type == SHT_NOBITS {
+            continue
+        }
+        let sec_name = read_cstr_slice(shstrtab, usize.from(sh_name))
+        let want_symtab = (sh_type == SHT_SYMTAB) and (!symtab_sec.present)
+        let want_strtab = (sh_type == SHT_STRTAB) and (sec_name == ".strtab") and (!strtab_sec.present)
+        let want_dline = (sec_name == ".debug_line") and (!debug_line_sec.present)
+        let want_dlstr = (sec_name == ".debug_line_str") and (!debug_line_str_sec.present)
+        let want_dstr = (sec_name == ".debug_str") and (!debug_str_sec.present)
+        if want_symtab or want_strtab or want_dline or want_dlstr or want_dstr {
+            let b = checked_slice_bounds(file_len, sh_offset, sh_size)
+            let (so, ss) = match b {
+                .Some(pair) => pair,
+                .None => { fail BacktraceError.InvalidElf }
+            }
+            let sref = ElfSectionRef.{
+                present: true,
+                offset: so,
+                size: ss,
+                link: sh_link,
+                entsize: sh_entsize,
+            }
+            if want_symtab {
+                symtab_sec = sref
+            } else if want_strtab {
+                strtab_sec = sref
+            } else if want_dline {
+                debug_line_sec = sref
+            } else if want_dlstr {
+                debug_line_str_sec = sref
+            } else if want_dstr {
+                debug_str_sec = sref
+            }
+        }
+    }
+
+    // Prefer .symtab's sh_link string table when present and valid.
+    if symtab_sec.present and (symtab_sec.link < u32.from(e_shnum)) {
+        let lhdr = usize.from(symtab_sec.link) * ent_u
+        let ltype = bin.read_u32_le(sh_table, lhdr + 4usize)
+        if ltype == SHT_STRTAB {
+            let loff = bin.read_u64_le(sh_table, lhdr + 24usize)
+            let lsz = bin.read_u64_le(sh_table, lhdr + 32usize)
+            let lb = checked_slice_bounds(file_len, loff, lsz)
+            let (so, ss) = match lb {
+                .Some(pair) => pair,
+                .None => { fail BacktraceError.InvalidElf }
+            }
+            strtab_sec = ElfSectionRef.{
+                present: true,
+                offset: so,
+                size: ss,
+                link: 0u32,
+                entsize: 0u64,
+            }
+        }
+    }
+
+    ElfLocatedSections.{
+        symtab: symtab_sec,
+        strtab: strtab_sec,
+        debug_line: debug_line_sec,
+        debug_line_str: debug_line_str_sec,
+        debug_str: debug_str_sec,
+    }
+}
+
+fn build_symbol_index_from_sections(
+    has_symtab: bool,
+    symtab_bytes: view [u8],
+    sym_entsize: u64,
+    has_strtab: bool,
+    strtab_bytes: view [u8],
+    has_debug_line: bool,
+    dline_bytes: view [u8],
+    dlstr_bytes: view [u8],
+    dstr_bytes: view [u8],
+) -> SymbolIndex needs Alloc fails BacktraceError {
+    var symbols = Vec.[SymbolRec].new()
+    var sym_names = Vec.[u8].new()
+
+    if has_symtab and has_strtab {
+        let entsz = if sym_entsize == 0u64 { ELF_SYM_SIZE } else { sym_entsize }
+        if entsz < ELF_SYM_SIZE {
+            fail BacktraceError.InvalidElf
+        }
+        let sym_cnt_raw = u64.from(Slice.len(symtab_bytes)) / entsz
+        let sym_cnt = if sym_cnt_raw > u64.from(MAX_SYMBOLS) { MAX_SYMBOLS } else { usize.trunc(sym_cnt_raw) }
+        let entsz_u = usize.trunc(entsz)
+        for i in 0usize..sym_cnt {
+            let off = i * entsz_u
+            let st_name = bin.read_u32_le(symtab_bytes, off)
+            let st_info = symtab_bytes[off + 4usize]
+            let st_shndx = bin.read_u16_le(symtab_bytes, off + 6usize)
+            let st_value = bin.read_u64_le(symtab_bytes, off + 8usize)
+            let st_size = bin.read_u64_le(symtab_bytes, off + 16usize)
+            let st_type = st_info & 0x0Fu8
+            if (st_type != STT_FUNC) or (st_shndx == 0u16) or (st_value == 0u64) or (st_size == 0u64) {
+                continue
+            }
+            let sname = read_cstr_slice(strtab_bytes, usize.from(st_name))
+            let slen = Slice.len(sname)
+            if slen == 0usize {
+                continue
+            }
+            let cur_off = Vec.len(sym_names)
+            if slen > (MAX_SYM_NAME_BYTES - cur_off) {
+                break
+            }
+            Vec.extend_from_slice(inout sym_names, sname)
+            Vec.push(
+                inout symbols,
+                SymbolRec.{
+                    addr: st_value,
+                    size: st_size,
+                    name_off: u32.trunc(cur_off),
+                    name_len: u32.trunc(slen),
+                },
+            )
+        }
+        sort_symbols(inout symbols)
+    }
+
+    var files = Vec.[String].new()
+    var lines = Vec.[LineRangeEntry].new()
+
+    if has_debug_line {
+        parse_debug_line_section(dline_bytes, dlstr_bytes, dstr_bytes, inout files, inout lines)?
+        sort_lines(inout lines)
+    }
+
+    SymbolIndex.{
+        symbols: move symbols,
+        sym_names: move sym_names,
+        files: move files,
+        lines: move lines,
+        load_bias: 0u64,
+    }
+}
+
+@target(os = .Linux)
+fn load_self_linux_index() -> SymbolIndex needs Alloc fails BacktraceError {
+    let fd = linux.openat(linux.AT_FDCWD, "/proc/self/exe", linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
+    if fd < 0 {
+        fail BacktraceError.IoError
+    }
+    defer {
+        let _ = linux.close(fd)
+    }
+    let (file_sz_i64, _) = linux.fstat_size_and_mode(fd)
+    if file_sz_i64 < 0i64 {
+        fail BacktraceError.IoError
+    }
+    let file_sz_u64 = u64.trunc(file_sz_i64)
+    if file_sz_u64 > u64.from(~0usize) {
+        fail BacktraceError.InvalidElf
+    }
+    let file_len = usize.trunc(file_sz_u64)
+    if file_len < ELF_HEADER_SIZE {
+        fail BacktraceError.InvalidElf
+    }
+    var hdr_buf = ElfHdrBuf.{ ..zeroed }
+    var hdr_mut = Slice.as_mut(inout hdr_buf.bytes)
+    pread_exact_into(fd, 0u64, inout hdr_mut)?
+    let hdr = Slice.as_view(hdr_buf.bytes)
+    if (hdr[0usize] != 0x7Fu8) or (hdr[1usize] != 'E') or (hdr[2usize] != 'L') or (hdr[3usize] != 'F') {
+        fail BacktraceError.InvalidElf
+    }
+    if (hdr[4usize] != ELFCLASS64) or (hdr[5usize] != ELFDATA2LSB) {
+        fail BacktraceError.InvalidElf
+    }
+    let e_type = bin.read_u16_le(hdr, 16usize)
+    let e_phoff = bin.read_u64_le(hdr, 32usize)
+    let e_shoff = bin.read_u64_le(hdr, 40usize)
+    let e_phentsize = bin.read_u16_le(hdr, 54usize)
+    let e_phnum = bin.read_u16_le(hdr, 56usize)
+    let e_shentsize = bin.read_u16_le(hdr, 58usize)
+    let e_shnum = bin.read_u16_le(hdr, 60usize)
+    let e_shstrndx = bin.read_u16_le(hdr, 62usize)
+    if (e_shoff == 0u64) or (e_shnum == 0u16) {
+        return SymbolIndex.empty()
+    }
+    if (u64.from(e_shentsize) < ELF_SHDR_SIZE) or (e_shstrndx >= e_shnum) {
+        fail BacktraceError.InvalidElf
+    }
+    let sh_bytes = u64.from(e_shnum) * u64.from(e_shentsize)
+    let sh_b = checked_slice_bounds(file_len, e_shoff, sh_bytes)
+    let (sh_off_u, sh_sz_u) = match sh_b {
+        .Some(pair) => pair,
+        .None => { fail BacktraceError.InvalidElf }
+    }
+    let sh_ref = ElfSectionRef.{
+        present: true,
+        offset: sh_off_u,
+        size: sh_sz_u,
+        link: 0u32,
+        entsize: 0u64,
+    }
+    let sh_table_vec = pread_section_vec(fd, sh_ref)?
+    let sh_table = Vec.as_slice(sh_table_vec)
+
+    let shstr_hdr_off = usize.from(e_shstrndx) * usize.from(e_shentsize)
+    let shstr_file_off = bin.read_u64_le(sh_table, shstr_hdr_off + 24usize)
+    let shstr_size = bin.read_u64_le(sh_table, shstr_hdr_off + 32usize)
+    let shstr_b = checked_slice_bounds(file_len, shstr_file_off, shstr_size)
+    let (shstr_off_u, shstr_sz_u) = match shstr_b {
+        .Some(pair) => pair,
+        .None => { fail BacktraceError.InvalidElf }
+    }
+    let shstr_ref = ElfSectionRef.{
+        present: true,
+        offset: shstr_off_u,
+        size: shstr_sz_u,
+        link: 0u32,
+        entsize: 0u64,
+    }
+    let shstr_vec = pread_section_vec(fd, shstr_ref)?
+
+    let secs = locate_elf_sections(sh_table, Vec.as_slice(shstr_vec), e_shentsize, e_shnum, file_len)?
+    let symtab_vec = pread_section_vec(fd, secs.symtab)?
+    let strtab_vec = pread_section_vec(fd, secs.strtab)?
+    let dline_vec = pread_section_vec(fd, secs.debug_line)?
+    let dlstr_vec = pread_section_vec(fd, secs.debug_line_str)?
+    let dstr_vec = pread_section_vec(fd, secs.debug_str)?
+
+    var idx = build_symbol_index_from_sections(
+        secs.symtab.present,
+        Vec.as_slice(symtab_vec),
+        secs.symtab.entsize,
+        secs.strtab.present,
+        Vec.as_slice(strtab_vec),
+        secs.debug_line.present,
+        Vec.as_slice(dline_vec),
+        Vec.as_slice(dlstr_vec),
+        Vec.as_slice(dstr_vec),
+    )?
+    if e_type == ET_DYN {
+        var load_segs = Vec.[ElfLoadSeg].new()
+        if (e_phoff != 0u64) and (e_phnum > 0u16) and (u64.from(e_phentsize) >= ELF_PHDR_SIZE) {
+            let ph_cnt = if usize.from(e_phnum) > MAX_PHDRS { MAX_PHDRS } else { usize.from(e_phnum) }
+            let ph_bytes = u64.from(ph_cnt) * u64.from(e_phentsize)
+            match checked_slice_bounds(file_len, e_phoff, ph_bytes) {
+                .Some(pair) => {
+                    let (ph_off_u, ph_sz_u) = pair
+                    let ph_ref = ElfSectionRef.{
+                        present: true,
+                        offset: ph_off_u,
+                        size: ph_sz_u,
+                        link: 0u32,
+                        entsize: 0u64,
+                    }
+                    let ph_vec = pread_section_vec(fd, ph_ref) catch |_| Vec.[u8].new()
+                    let ph_s = Vec.as_slice(ph_vec)
+                    let ph_ent_u = usize.from(e_phentsize)
+                    if Slice.len(ph_s) >= (ph_cnt * ph_ent_u) {
+                        for pi in 0usize..ph_cnt {
+                            let po = pi * ph_ent_u
+                            let p_type = bin.read_u32_le(ph_s, po)
+                            if p_type == PT_LOAD {
+                                let p_offset = bin.read_u64_le(ph_s, po + 8usize)
+                                let p_vaddr = bin.read_u64_le(ph_s, po + 16usize)
+                                Vec.push(inout load_segs, ElfLoadSeg.{ offset: p_offset, vaddr: p_vaddr })
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        idx.load_bias = detect_linux_pie_load_bias(Vec.as_slice(load_segs))
+    }
+    move idx
+}
+
+impl SymbolIndex {
+    // Creates an empty symbol index that resolves every address as unknown.
+    pub fn empty() -> SymbolIndex {
+        SymbolIndex.{
+            symbols: Vec.[SymbolRec].new(),
+            sym_names: Vec.[u8].new(),
+            files: Vec.[String].new(),
+            lines: Vec.[LineRangeEntry].new(),
+            load_bias: 0u64,
+        }
+    }
+
+    // Returns the number of indexed function symbols.
+    pub fn symbol_count(in idx: SymbolIndex) -> usize {
+        Vec.len(idx.symbols)
+    }
+
+    // Returns the number of indexed DWARF address-to-line ranges.
+    pub fn line_count(in idx: SymbolIndex) -> usize {
+        Vec.len(idx.lines)
+    }
+
+    // Parses an ELF64 binary image and indexes its .symtab and DWARF .debug_line sections.
+    pub fn from_elf64_bytes(bytes: view [u8]) -> SymbolIndex needs Alloc fails BacktraceError {
+        let n = Slice.len(bytes)
+        if n < ELF_HEADER_SIZE {
+            fail BacktraceError.InvalidElf
+        }
+        if (bytes[0usize] != 0x7Fu8) or (bytes[1usize] != 'E') or (bytes[2usize] != 'L') or (bytes[3usize] != 'F') {
+            fail BacktraceError.InvalidElf
+        }
+        if (bytes[4usize] != ELFCLASS64) or (bytes[5usize] != ELFDATA2LSB) {
+            fail BacktraceError.InvalidElf
+        }
+
+        let e_shoff = bin.read_u64_le(bytes, 40usize)
+        let e_shentsize = bin.read_u16_le(bytes, 58usize)
+        let e_shnum = bin.read_u16_le(bytes, 60usize)
+        let e_shstrndx = bin.read_u16_le(bytes, 62usize)
+
+        if (e_shoff == 0u64) or (e_shnum == 0u16) {
+            return SymbolIndex.empty()
+        }
+        if (u64.from(e_shentsize) < ELF_SHDR_SIZE) or (e_shstrndx >= e_shnum) {
+            fail BacktraceError.InvalidElf
+        }
+        let sh_table_bytes = u64.from(e_shnum) * u64.from(e_shentsize)
+        let sh_bounds = checked_slice_bounds(n, e_shoff, sh_table_bytes)
+        let (sh_base, sh_len) = match sh_bounds {
+            .Some(pair) => pair,
+            .None => { fail BacktraceError.InvalidElf }
+        }
+        let sh_table = Slice.sub(bytes, sh_base, sh_base + sh_len)
+
+        let shstr_hdr_off = usize.from(e_shstrndx) * usize.from(e_shentsize)
+        let shstr_file_off = bin.read_u64_le(sh_table, shstr_hdr_off + 24usize)
+        let shstr_size = bin.read_u64_le(sh_table, shstr_hdr_off + 32usize)
+        let shstr_bounds = checked_slice_bounds(n, shstr_file_off, shstr_size)
+        let (shstr_off_u, shstr_sz_u) = match shstr_bounds {
+            .Some(pair) => pair,
+            .None => { fail BacktraceError.InvalidElf }
+        }
+        let shstrtab = Slice.sub(bytes, shstr_off_u, shstr_off_u + shstr_sz_u)
+
+        let secs = locate_elf_sections(sh_table, shstrtab, e_shentsize, e_shnum, n)?
+        let symtab_s = if secs.symtab.present {
+            Slice.sub(bytes, secs.symtab.offset, secs.symtab.offset + secs.symtab.size)
+        } else {
+            ""
+        }
+        let strtab_s = if secs.strtab.present {
+            Slice.sub(bytes, secs.strtab.offset, secs.strtab.offset + secs.strtab.size)
+        } else {
+            ""
+        }
+        let dline_s = if secs.debug_line.present {
+            Slice.sub(bytes, secs.debug_line.offset, secs.debug_line.offset + secs.debug_line.size)
+        } else {
+            ""
+        }
+        let dlstr_s = if secs.debug_line_str.present {
+            Slice.sub(bytes, secs.debug_line_str.offset, secs.debug_line_str.offset + secs.debug_line_str.size)
+        } else {
+            ""
+        }
+        let dstr_s = if secs.debug_str.present {
+            Slice.sub(bytes, secs.debug_str.offset, secs.debug_str.offset + secs.debug_str.size)
+        } else {
+            ""
+        }
+        build_symbol_index_from_sections(
+            secs.symtab.present,
+            symtab_s,
+            secs.symtab.entsize,
+            secs.strtab.present,
+            strtab_s,
+            secs.debug_line.present,
+            dline_s,
+            dlstr_s,
+            dstr_s,
+        )?
+    }
+
+    // Loads symbols and DWARF line info from the running executable (/proc/self/exe on Linux).
+    pub fn from_self() -> SymbolIndex needs Alloc fails BacktraceError {
+        match target.os {
+            .Linux => load_self_linux_index()?,
+            _ => fail BacktraceError.Unsupported,
+        }
+    }
+
+    // Resolves an instruction pointer against the symbol table and DWARF line table.
+    pub fn resolve_ip(in idx: SymbolIndex, ip: u64, adjust_call_site: bool) -> BacktraceFrame needs Alloc {
+        if ip == 0u64 {
+            return BacktraceFrame.{
+                ip: 0u64,
+                symbol: String.new(),
+                symbol_offset: 0u64,
+                file: String.new(),
+                line: 0u32,
+                column: 0u32,
+                resolved: false,
+            }
+        }
+        var rel_ip = ip
+        if idx.load_bias > 0u64 {
+            if ip < idx.load_bias {
+                return BacktraceFrame.{
+                    ip: ip,
+                    symbol: String.new(),
+                    symbol_offset: 0u64,
+                    file: String.new(),
+                    line: 0u32,
+                    column: 0u32,
+                    resolved: false,
+                }
+            }
+            rel_ip = ip - idx.load_bias
+        }
+        let query_addr = if adjust_call_site and (rel_ip > 0u64) { rel_ip - 1u64 } else { rel_ip }
+
+        var sym_name = String.new()
+        var sym_off: u64 = 0u64
+        var resolved = false
+
+        match lookup_symbol_idx(in idx, query_addr) {
+            .Some(si) => {
+                let rec = idx.symbols[si]
+                let start = usize.from(rec.name_off)
+                let end = start + usize.from(rec.name_len)
+                if end <= Vec.len(idx.sym_names) {
+                    sym_name = String.from_str(Slice.sub(Vec.as_slice(idx.sym_names), start, end))
+                    sym_off = rel_ip - rec.addr
+                    resolved = true
+                }
+            }
+            .None => {}
+        }
+
+        var file_name = String.new()
+        var line_num: u32 = 0u32
+        var col_num: u32 = 0u32
+
+        match lookup_line_idx(in idx, query_addr) {
+            .Some(li) => {
+                let ent = idx.lines[li]
+                let fi = usize.from(ent.file_idx)
+                if fi < Vec.len(idx.files) {
+                    file_name = String.from_str(String.as_str(idx.files[fi]))
+                }
+                line_num = ent.line
+                col_num = ent.column
+                if (!String.is_empty(file_name)) or (line_num > 0u32) {
+                    resolved = true
+                }
+            }
+            .None => {}
+        }
+
+        BacktraceFrame.{
+            ip: ip,
+            symbol: move sym_name,
+            symbol_offset: sym_off,
+            file: move file_name,
+            line: line_num,
+            column: col_num,
+            resolved: resolved,
+        }
+    }
+}
+
+// Resolves a slice of captured return instruction pointers using idx.
+pub fn resolve_raw(raw_ips: view [u64], in idx: SymbolIndex) -> Backtrace needs Alloc {
+    let n = Slice.len(raw_ips)
+    var frames = Vec.[BacktraceFrame].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout frames, SymbolIndex.resolve_ip(in idx, raw_ips[i], true))
+    }
+    Backtrace.{ frames: move frames }
+}
+
+// Captures up to max_frames raw return instruction pointers without disk or symbol overhead.
+pub fn capture_raw(max_frames: usize) -> Vec[u64] needs Alloc {
+    let limit = if max_frames > MAX_CAPTURE_FRAMES { MAX_CAPTURE_FRAMES } else { max_frames }
+    if limit == 0usize {
+        return Vec.[u64].new()
+    }
+    var scratch = IpScratch.{ ..zeroed }
+    var dst = Slice.sub(Slice.as_mut(inout scratch.ips), 0usize, limit)
+    let count = Sys.capture_backtrace(inout dst)
+    let n = if count > limit { limit } else { count }
+    var out = Vec.[u64].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout out, scratch.ips[i])
+    }
+    move out
+}
+
+// Captures up to max_frames frames and resolves them using a pre-parsed SymbolIndex.
+pub fn capture_with_index(in idx: SymbolIndex, max_frames: usize) -> Backtrace needs Alloc {
+    let limit = if max_frames > MAX_CAPTURE_FRAMES { MAX_CAPTURE_FRAMES } else { max_frames }
+    if limit == 0usize {
+        return Backtrace.{ frames: Vec.[BacktraceFrame].new() }
+    }
+    var scratch = IpScratch.{ ..zeroed }
+    var dst = Slice.sub(Slice.as_mut(inout scratch.ips), 0usize, limit)
+    let count = Sys.capture_backtrace(inout dst)
+    let n = if count > limit { limit } else { count }
+    resolve_raw(Slice.sub(Slice.as_view(scratch.ips), 0usize, n), in idx)
+}
+
+// Captures the live call stack and automatically symbolizes frames from the current binary when available.
+pub fn capture() -> Backtrace needs Alloc {
+    var scratch = IpScratch.{ ..zeroed }
+    var dst = Slice.as_mut(inout scratch.ips)
+    let count = Sys.capture_backtrace(inout dst)
+    let n = if count > MAX_CAPTURE_FRAMES { MAX_CAPTURE_FRAMES } else { count }
+    let idx = SymbolIndex.from_self() catch |_| SymbolIndex.empty()
+    resolve_raw(Slice.sub(Slice.as_view(scratch.ips), 0usize, n), in idx)
+}
+
+// Formats bt into a multi-line human-readable stack trace.
+pub fn format(in bt: Backtrace) -> String needs Alloc {
+    let n = Vec.len(bt.frames)
+    var out = String.with_capacity(n * 64usize)
+    for i in 0usize..n {
+        String.push_str(inout out, "  #")
+        push_dec_u64(inout out, u64.from(i))
+        String.push_str(inout out, " 0x")
+        push_hex_padded16(inout out, bt.frames[i].ip)
+        String.push_str(inout out, " in ")
+        if !String.is_empty(bt.frames[i].symbol) {
+            String.push_str(inout out, String.as_str(bt.frames[i].symbol))
+            if bt.frames[i].symbol_offset > 0u64 {
+                String.push_str(inout out, "+0x")
+                push_hex_min(inout out, bt.frames[i].symbol_offset)
+            }
+        } else {
+            String.push_str(inout out, "<unknown>")
+        }
+        if (!String.is_empty(bt.frames[i].file)) and (bt.frames[i].line > 0u32) {
+            String.push_str(inout out, " at ")
+            String.push_str(inout out, String.as_str(bt.frames[i].file))
+            String.push_str(inout out, ":")
+            push_dec_u64(inout out, u64.from(bt.frames[i].line))
+        }
+        String.push_str(inout out, "\n")
+    }
+    move out
+}
+
+// Returns the number of captured frames in bt.
+pub fn len(in bt: Backtrace) -> usize {
+    Vec.len(bt.frames)
+}
+
+// Returns true when bt contains zero frames.
+pub fn is_empty(in bt: Backtrace) -> bool {
+    Vec.len(bt.frames) == 0usize
+}
+
+// Returns a copy of the frame at index, or None when index is out of bounds.
+pub fn frame_at(in bt: Backtrace, index: usize) -> Option[BacktraceFrame] needs Alloc {
+    if index >= Vec.len(bt.frames) {
+        return Option.[BacktraceFrame].None
+    }
+    Option.[BacktraceFrame].Some(clone_frame(in bt.frames[index]))
+}
+
+impl Backtrace {
+    // Returns the number of captured frames in bt.
+    pub fn len(in bt: Backtrace) -> usize {
+        Vec.len(bt.frames)
+    }
+
+    // Returns true when bt contains zero frames.
+    pub fn is_empty(in bt: Backtrace) -> bool {
+        Vec.len(bt.frames) == 0usize
+    }
+
+    // Returns a copy of the frame at index, or None when index is out of bounds.
+    pub fn frame_at(in bt: Backtrace, index: usize) -> Option[BacktraceFrame] needs Alloc {
+        frame_at(in bt, index)
+    }
+
+    // Formats bt into a multi-line human-readable stack trace.
+    pub fn format(in bt: Backtrace) -> String needs Alloc {
+        format(in bt)
+    }
+}
+
+// ---- Inline Tests ----
+
+fn test_push_cstr(inout w: bin.BinWriter, s: Str) needs Alloc {
+    bin.BinWriter.write_bytes(inout w, s)
+    bin.BinWriter.write_u8(inout w, 0u8)
+}
+
+fn test_push_shdr(
+    inout w: bin.BinWriter,
+    sh_name: u32,
+    sh_type: u32,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_entsize: u64,
+) needs Alloc {
+    bin.BinWriter.write_u32_le(inout w, sh_name)
+    bin.BinWriter.write_u32_le(inout w, sh_type)
+    bin.BinWriter.write_u64_le(inout w, 0u64) // sh_flags
+    bin.BinWriter.write_u64_le(inout w, 0u64) // sh_addr
+    bin.BinWriter.write_u64_le(inout w, sh_offset)
+    bin.BinWriter.write_u64_le(inout w, sh_size)
+    bin.BinWriter.write_u32_le(inout w, sh_link)
+    bin.BinWriter.write_u32_le(inout w, 0u32) // sh_info
+    bin.BinWriter.write_u64_le(inout w, 1u64) // sh_addralign
+    bin.BinWriter.write_u64_le(inout w, sh_entsize)
+}
+
+fn test_build_synthetic_elf64_dwarf5() -> Vec[u8] needs Alloc {
+    // Build .strtab: "\0inner\0outer\0"
+    var strtab = bin.BinWriter.new()
+    bin.BinWriter.write_u8(inout strtab, 0u8)
+    let inner_name_off = u32.trunc(bin.BinWriter.len(in strtab))
+    test_push_cstr(inout strtab, "inner")
+    let outer_name_off = u32.trunc(bin.BinWriter.len(in strtab))
+    test_push_cstr(inout strtab, "outer")
+
+    // Build .symtab with unsorted symbols (outer before inner) to verify sorting + binary search.
+    var symtab = bin.BinWriter.new()
+    // STN_UNDEF (24 zero bytes)
+    for _ in 0usize..24usize {
+        bin.BinWriter.write_u8(inout symtab, 0u8)
+    }
+    // outer @ [0x401200, 0x401240)
+    bin.BinWriter.write_u32_le(inout symtab, outer_name_off)
+    bin.BinWriter.write_u8(inout symtab, 0x12u8) // STB_GLOBAL | STT_FUNC
+    bin.BinWriter.write_u8(inout symtab, 0u8)
+    bin.BinWriter.write_u16_le(inout symtab, 1u16)
+    bin.BinWriter.write_u64_le(inout symtab, 0x401200u64)
+    bin.BinWriter.write_u64_le(inout symtab, 0x40u64)
+    // inner @ [0x401100, 0x401130)
+    bin.BinWriter.write_u32_le(inout symtab, inner_name_off)
+    bin.BinWriter.write_u8(inout symtab, 0x12u8)
+    bin.BinWriter.write_u8(inout symtab, 0u8)
+    bin.BinWriter.write_u16_le(inout symtab, 1u16)
+    bin.BinWriter.write_u64_le(inout symtab, 0x401100u64)
+    bin.BinWriter.write_u64_le(inout symtab, 0x30u64)
+
+    // Build .debug_line_str: "\0.\0probe.stria\0"
+    var dlstr = bin.BinWriter.new()
+    bin.BinWriter.write_u8(inout dlstr, 0u8)
+    let dir_off = u32.trunc(bin.BinWriter.len(in dlstr))
+    test_push_cstr(inout dlstr, ".")
+    let file_off = u32.trunc(bin.BinWriter.len(in dlstr))
+    test_push_cstr(inout dlstr, "probe.stria")
+
+    // Build DWARF v5 .debug_line using DW_FORM_line_strp and special + standard + extended opcodes.
+    var dline = Vec.[u8].new()
+    bin.push_u32_le(inout dline, 0u32) // unit_length patched later
+    bin.push_u16_le(inout dline, 5u16) // version = 5
+    Vec.push(inout dline, 8u8) // address_size
+    Vec.push(inout dline, 0u8) // segment_selector_size
+    let hdr_len_pos = Vec.len(dline)
+    bin.push_u32_le(inout dline, 0u32) // header_length patched later
+    let hdr_start = Vec.len(dline)
+    Vec.push(inout dline, 1u8) // min_insn_len
+    Vec.push(inout dline, 1u8) // max_ops_per_insn
+    Vec.push(inout dline, 1u8) // default_is_stmt
+    Vec.push(inout dline, 0xFBu8) // line_base = -5
+    Vec.push(inout dline, 14u8) // line_range = 14
+    Vec.push(inout dline, 13u8) // opcode_base = 13
+    let std_l: [u8; 12] = [0u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8]
+    for si in 0usize..12usize {
+        Vec.push(inout dline, std_l[si])
+    }
+    // Directory table: (DW_LNCT_path, DW_FORM_line_strp)
+    Vec.push(inout dline, 1u8)
+    leb128.encode_u64(DW_LNCT_PATH, inout dline)
+    leb128.encode_u64(DW_FORM_LINE_STRP, inout dline)
+    leb128.encode_u64(1u64, inout dline)
+    bin.push_u32_le(inout dline, dir_off)
+    // File table: (DW_LNCT_path, DW_FORM_line_strp), (DW_LNCT_directory_index, DW_FORM_udata)
+    Vec.push(inout dline, 2u8)
+    leb128.encode_u64(DW_LNCT_PATH, inout dline)
+    leb128.encode_u64(DW_FORM_LINE_STRP, inout dline)
+    leb128.encode_u64(DW_LNCT_DIRECTORY_INDEX, inout dline)
+    leb128.encode_u64(DW_FORM_UDATA, inout dline)
+    leb128.encode_u64(1u64, inout dline)
+    bin.push_u32_le(inout dline, file_off)
+    leb128.encode_u64(0u64, inout dline)
+
+    let hdr_len = u32.trunc(Vec.len(dline) - hdr_start)
+    var dl_mut = Vec.as_mut_slice(inout dline)
+    bin.write_u32_le(inout dl_mut, hdr_len_pos, hdr_len)
+
+    // Sequence 1 (inner): 0x401100 -> probe.stria:9:5, then special opcode +0x10 bytes / +2 lines -> line 11, end at 0x401130.
+    Vec.push(inout dline, 0u8)
+    leb128.encode_u64(9u64, inout dline)
+    Vec.push(inout dline, DW_LNE_SET_ADDRESS)
+    bin.push_u64_le(inout dline, 0x401100u64)
+    Vec.push(inout dline, DW_LNS_SET_FILE)
+    leb128.encode_u64(0u64, inout dline)
+    Vec.push(inout dline, DW_LNS_ADVANCE_LINE)
+    leb128.encode_i64(8i64, inout dline) // 1 + 8 = 9
+    Vec.push(inout dline, DW_LNS_SET_COLUMN)
+    leb128.encode_u64(5u64, inout dline)
+    Vec.push(inout dline, DW_LNS_COPY)
+    // Special opcode: op_adv = 16 (0x10), line_inc = +2 -> (2 - (-5)) + 14 * 16 + 13 = 7 + 224 + 13 = 244.
+    Vec.push(inout dline, 244u8)
+    Vec.push(inout dline, DW_LNS_ADVANCE_PC)
+    leb128.encode_u64(0x20u64, inout dline) // 0x401110 + 0x20 = 0x401130
+    Vec.push(inout dline, 0u8)
+    leb128.encode_u64(1u64, inout dline)
+    Vec.push(inout dline, DW_LNE_END_SEQUENCE)
+
+    // Sequence 2 (outer): 0x401200 -> probe.stria:20:3, end at 0x401240.
+    Vec.push(inout dline, 0u8)
+    leb128.encode_u64(9u64, inout dline)
+    Vec.push(inout dline, DW_LNE_SET_ADDRESS)
+    bin.push_u64_le(inout dline, 0x401200u64)
+    Vec.push(inout dline, DW_LNS_SET_FILE)
+    leb128.encode_u64(0u64, inout dline)
+    Vec.push(inout dline, DW_LNS_ADVANCE_LINE)
+    leb128.encode_i64(19i64, inout dline) // 1 + 19 = 20
+    Vec.push(inout dline, DW_LNS_SET_COLUMN)
+    leb128.encode_u64(3u64, inout dline)
+    Vec.push(inout dline, DW_LNS_COPY)
+    Vec.push(inout dline, DW_LNS_FIXED_ADVANCE_PC)
+    bin.push_u16_le(inout dline, 0x40u16)
+    Vec.push(inout dline, 0u8)
+    leb128.encode_u64(1u64, inout dline)
+    Vec.push(inout dline, DW_LNE_END_SEQUENCE)
+
+    let unit_len = u32.trunc(Vec.len(dline) - 4usize)
+    var dl_mut2 = Vec.as_mut_slice(inout dline)
+    bin.write_u32_le(inout dl_mut2, 0usize, unit_len)
+
+    // Build .shstrtab
+    var shstr = bin.BinWriter.new()
+    bin.BinWriter.write_u8(inout shstr, 0u8)
+    let shn_symtab = u32.trunc(bin.BinWriter.len(in shstr))
+    test_push_cstr(inout shstr, ".symtab")
+    let shn_strtab = u32.trunc(bin.BinWriter.len(in shstr))
+    test_push_cstr(inout shstr, ".strtab")
+    let shn_dline = u32.trunc(bin.BinWriter.len(in shstr))
+    test_push_cstr(inout shstr, ".debug_line")
+    let shn_dlstr = u32.trunc(bin.BinWriter.len(in shstr))
+    test_push_cstr(inout shstr, ".debug_line_str")
+    let shn_shstr = u32.trunc(bin.BinWriter.len(in shstr))
+    test_push_cstr(inout shstr, ".shstrtab")
+
+    // Assemble ELF64: [0..64) header, sections, then 6 section headers.
+    var elf = bin.BinWriter.new()
+    bin.BinWriter.write_u8(inout elf, 0x7Fu8)
+    bin.BinWriter.write_bytes(inout elf, "ELF")
+    bin.BinWriter.write_u8(inout elf, ELFCLASS64)
+    bin.BinWriter.write_u8(inout elf, ELFDATA2LSB)
+    bin.BinWriter.write_u8(inout elf, 1u8)
+    for _ in 0usize..9usize {
+        bin.BinWriter.write_u8(inout elf, 0u8)
+    }
+    bin.BinWriter.write_u16_le(inout elf, 2u16) // ET_EXEC
+    bin.BinWriter.write_u16_le(inout elf, 62u16) // EM_X86_64
+    bin.BinWriter.write_u32_le(inout elf, 1u32)
+    bin.BinWriter.write_u64_le(inout elf, 0x401100u64) // e_entry
+    bin.BinWriter.write_u64_le(inout elf, 0u64) // e_phoff
+    let shoff_pos = bin.BinWriter.len(in elf)
+    bin.BinWriter.write_u64_le(inout elf, 0u64) // e_shoff patched later
+    bin.BinWriter.write_u32_le(inout elf, 0u32) // e_flags
+    bin.BinWriter.write_u16_le(inout elf, 64u16) // e_ehsize
+    bin.BinWriter.write_u16_le(inout elf, 0u16) // e_phentsize
+    bin.BinWriter.write_u16_le(inout elf, 0u16) // e_phnum
+    bin.BinWriter.write_u16_le(inout elf, 64u16) // e_shentsize
+    bin.BinWriter.write_u16_le(inout elf, 6u16) // e_shnum
+    bin.BinWriter.write_u16_le(inout elf, 5u16) // e_shstrndx
+
+    let symtab_off = u64.from(bin.BinWriter.len(in elf))
+    bin.BinWriter.write_bytes(inout elf, bin.BinWriter.as_slice(in symtab))
+    let strtab_off = u64.from(bin.BinWriter.len(in elf))
+    bin.BinWriter.write_bytes(inout elf, bin.BinWriter.as_slice(in strtab))
+    let dline_off = u64.from(bin.BinWriter.len(in elf))
+    bin.BinWriter.write_bytes(inout elf, Vec.as_slice(dline))
+    let dlstr_off = u64.from(bin.BinWriter.len(in elf))
+    bin.BinWriter.write_bytes(inout elf, bin.BinWriter.as_slice(in dlstr))
+    let shstr_off = u64.from(bin.BinWriter.len(in elf))
+    bin.BinWriter.write_bytes(inout elf, bin.BinWriter.as_slice(in shstr))
+
+    let shoff = u64.from(bin.BinWriter.len(in elf))
+    // [0] NULL
+    test_push_shdr(inout elf, 0u32, 0u32, 0u64, 0u64, 0u32, 0u64)
+    // [1] .symtab (sh_link = 2 -> .strtab)
+    test_push_shdr(inout elf, shn_symtab, SHT_SYMTAB, symtab_off, u64.from(bin.BinWriter.len(in symtab)), 2u32, 24u64)
+    // [2] .strtab
+    test_push_shdr(inout elf, shn_strtab, SHT_STRTAB, strtab_off, u64.from(bin.BinWriter.len(in strtab)), 0u32, 0u64)
+    // [3] .debug_line
+    test_push_shdr(inout elf, shn_dline, 1u32, dline_off, u64.from(Vec.len(dline)), 0u32, 0u64)
+    // [4] .debug_line_str
+    test_push_shdr(inout elf, shn_dlstr, 1u32, dlstr_off, u64.from(bin.BinWriter.len(in dlstr)), 0u32, 0u64)
+    // [5] .shstrtab
+    test_push_shdr(inout elf, shn_shstr, SHT_STRTAB, shstr_off, u64.from(bin.BinWriter.len(in shstr)), 0u32, 0u64)
+
+    var out = bin.BinWriter.into_vec(move elf)
+    var out_mut = Vec.as_mut_slice(inout out)
+    bin.write_u64_le(inout out_mut, shoff_pos, shoff)
+    move out
+}
+
+fn test_build_synthetic_elf64_dwarf4() -> Vec[u8] needs Alloc {
+    var dline = Vec.[u8].new()
+    bin.push_u32_le(inout dline, 0u32) // unit_length
+    bin.push_u16_le(inout dline, 4u16) // version = 4
+    let hdr_len_pos = Vec.len(dline)
+    bin.push_u32_le(inout dline, 0u32) // header_length
+    let hdr_start = Vec.len(dline)
+    Vec.push(inout dline, 1u8) // min_insn_len
+    Vec.push(inout dline, 1u8) // max_ops_per_insn
+    Vec.push(inout dline, 1u8) // default_is_stmt
+    Vec.push(inout dline, 0xFBu8) // line_base = -5
+    Vec.push(inout dline, 14u8) // line_range
+    Vec.push(inout dline, 13u8) // opcode_base
+    let std_l: [u8; 12] = [0u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8]
+    for si in 0usize..12usize {
+        Vec.push(inout dline, std_l[si])
+    }
+    // Include dirs: "src\0\0"
+    Vec.extend_from_slice(inout dline, "src")
+    Vec.push(inout dline, 0u8)
+    Vec.push(inout dline, 0u8)
+    // File table: ("v4.stria", dir=1, mtime=0, size=0), terminator 0.
+    Vec.extend_from_slice(inout dline, "v4.stria")
+    Vec.push(inout dline, 0u8)
+    leb128.encode_u64(1u64, inout dline)
+    leb128.encode_u64(0u64, inout dline)
+    leb128.encode_u64(0u64, inout dline)
+    Vec.push(inout dline, 0u8)
+
+    let hdr_len = u32.trunc(Vec.len(dline) - hdr_start)
+    var dl_mut = Vec.as_mut_slice(inout dline)
+    bin.write_u32_le(inout dl_mut, hdr_len_pos, hdr_len)
+
+    // Set address 0x500000, line 42, copy, advance 0x10, end_sequence.
+    Vec.push(inout dline, 0u8)
+    leb128.encode_u64(9u64, inout dline)
+    Vec.push(inout dline, DW_LNE_SET_ADDRESS)
+    bin.push_u64_le(inout dline, 0x500000u64)
+    Vec.push(inout dline, DW_LNS_ADVANCE_LINE)
+    leb128.encode_i64(41i64, inout dline)
+    Vec.push(inout dline, DW_LNS_COPY)
+    Vec.push(inout dline, DW_LNS_ADVANCE_PC)
+    leb128.encode_u64(0x10u64, inout dline)
+    Vec.push(inout dline, 0u8)
+    leb128.encode_u64(1u64, inout dline)
+    Vec.push(inout dline, DW_LNE_END_SEQUENCE)
+
+    let unit_len = u32.trunc(Vec.len(dline) - 4usize)
+    var dl_mut2 = Vec.as_mut_slice(inout dline)
+    bin.write_u32_le(inout dl_mut2, 0usize, unit_len)
+
+    var shstr = bin.BinWriter.new()
+    bin.BinWriter.write_u8(inout shstr, 0u8)
+    let shn_dline = u32.trunc(bin.BinWriter.len(in shstr))
+    test_push_cstr(inout shstr, ".debug_line")
+    let shn_shstr = u32.trunc(bin.BinWriter.len(in shstr))
+    test_push_cstr(inout shstr, ".shstrtab")
+
+    var elf = bin.BinWriter.new()
+    bin.BinWriter.write_u8(inout elf, 0x7Fu8)
+    bin.BinWriter.write_bytes(inout elf, "ELF")
+    bin.BinWriter.write_u8(inout elf, ELFCLASS64)
+    bin.BinWriter.write_u8(inout elf, ELFDATA2LSB)
+    bin.BinWriter.write_u8(inout elf, 1u8)
+    for _ in 0usize..9usize {
+        bin.BinWriter.write_u8(inout elf, 0u8)
+    }
+    bin.BinWriter.write_u16_le(inout elf, 2u16)
+    bin.BinWriter.write_u16_le(inout elf, 62u16)
+    bin.BinWriter.write_u32_le(inout elf, 1u32)
+    bin.BinWriter.write_u64_le(inout elf, 0x500000u64)
+    bin.BinWriter.write_u64_le(inout elf, 0u64)
+    let shoff_pos = bin.BinWriter.len(in elf)
+    bin.BinWriter.write_u64_le(inout elf, 0u64)
+    bin.BinWriter.write_u32_le(inout elf, 0u32)
+    bin.BinWriter.write_u16_le(inout elf, 64u16)
+    bin.BinWriter.write_u16_le(inout elf, 0u16)
+    bin.BinWriter.write_u16_le(inout elf, 0u16)
+    bin.BinWriter.write_u16_le(inout elf, 64u16)
+    bin.BinWriter.write_u16_le(inout elf, 3u16)
+    bin.BinWriter.write_u16_le(inout elf, 2u16)
+
+    let dline_off = u64.from(bin.BinWriter.len(in elf))
+    bin.BinWriter.write_bytes(inout elf, Vec.as_slice(dline))
+    let shstr_off = u64.from(bin.BinWriter.len(in elf))
+    bin.BinWriter.write_bytes(inout elf, bin.BinWriter.as_slice(in shstr))
+    let shoff = u64.from(bin.BinWriter.len(in elf))
+    test_push_shdr(inout elf, 0u32, 0u32, 0u64, 0u64, 0u32, 0u64)
+    test_push_shdr(inout elf, shn_dline, 1u32, dline_off, u64.from(Vec.len(dline)), 0u32, 0u64)
+    test_push_shdr(inout elf, shn_shstr, SHT_STRTAB, shstr_off, u64.from(bin.BinWriter.len(in shstr)), 0u32, 0u64)
+
+    var out = bin.BinWriter.into_vec(move elf)
+    var out_mut = Vec.as_mut_slice(inout out)
+    bin.write_u64_le(inout out_mut, shoff_pos, shoff)
+    move out
+}
+
+test "synthetic elf64 dwarf5 and dwarf4 symbolization and formatting" {
+    let elf5 = test_build_synthetic_elf64_dwarf5()
+    let idx = SymbolIndex.from_elf64_bytes(Vec.as_slice(elf5)) catch |_| {
+        assert(false)
+        SymbolIndex.empty()
+    }
+    assert(SymbolIndex.symbol_count(in idx) == 2usize)
+    assert(SymbolIndex.line_count(in idx) == 3usize)
+
+    // Resolve call-site return IP inside inner: 0x401110 - 1 = 0x40110F -> probe.stria:9:5.
+    let f0 = SymbolIndex.resolve_ip(in idx, 0x401110u64, true)
+    assert(f0.resolved)
+    assert(String.as_str(f0.symbol) == "inner")
+    assert(f0.symbol_offset == 0x10u64)
+    assert(String.as_str(f0.file) == "probe.stria")
+    assert((f0.line == 9u32) and (f0.column == 5u32))
+
+    // Exact IP 0x401110 without call-site adjustment -> line 11 from special opcode.
+    let f0_exact = SymbolIndex.resolve_ip(in idx, 0x401110u64, false)
+    assert(f0_exact.resolved)
+    assert(f0_exact.line == 11u32)
+
+    // Resolve raw stack with inner, outer, and an unknown address.
+    let ips: [u64; 3] = [0x401110u64, 0x401220u64, 0x0000_0000_0099_0000u64]
+    let bt = resolve_raw(Slice.as_view(ips), in idx)
+    assert(len(in bt) == 3usize)
+    assert(!is_empty(in bt))
+    assert(Backtrace.len(in bt) == 3usize)
+    assert(!Backtrace.is_empty(in bt))
+
+    match frame_at(in bt, 1usize) {
+        .Some(fr) => {
+            assert(fr.resolved)
+            assert(String.as_str(fr.symbol) == "outer")
+            assert(fr.symbol_offset == 0x20u64)
+            assert(String.as_str(fr.file) == "probe.stria")
+            assert((fr.line == 20u32) and (fr.column == 3u32))
+        }
+        .None => { assert(false) }
+    }
+    match frame_at(in bt, 2usize) {
+        .Some(fr) => {
+            assert(!fr.resolved)
+            assert(String.is_empty(fr.symbol))
+            assert(String.is_empty(fr.file))
+        }
+        .None => { assert(false) }
+    }
+    match frame_at(in bt, 3usize) {
+        .Some(_) => { assert(false) }
+        .None => {}
+    }
+
+    let formatted = format(in bt)
+    let expected = "  #0 0x0000000000401110 in inner+0x10 at probe.stria:9\n  #1 0x0000000000401220 in outer+0x20 at probe.stria:20\n  #2 0x0000000000990000 in <unknown>\n"
+    assert(String.as_str(formatted) == expected)
+
+    // Verify DWARF v4 .debug_line compatibility.
+    let elf4 = test_build_synthetic_elf64_dwarf4()
+    let idx4 = SymbolIndex.from_elf64_bytes(Vec.as_slice(elf4)) catch |_| {
+        assert(false)
+        SymbolIndex.empty()
+    }
+    let fv4 = SymbolIndex.resolve_ip(in idx4, 0x500008u64, true)
+    assert(fv4.resolved)
+    assert(String.as_str(fv4.file) == "src/v4.stria")
+    assert(fv4.line == 42u32)
+}
+
+fn test_expect_elf_err(bytes: view [u8], expected: BacktraceError) needs Alloc {
+    var matched = false
+    let _ = SymbolIndex.from_elf64_bytes(bytes) catch |e| {
+        matched = BacktraceError.eq(in e, in expected)
+        SymbolIndex.empty()
+    }
+    assert(matched)
+}
+
+fn test_wrap_single_dline_elf(dline: view [u8]) -> Vec[u8] needs Alloc {
+    var shstr = bin.BinWriter.new()
+    bin.BinWriter.write_u8(inout shstr, 0u8)
+    let shn_dline = u32.trunc(bin.BinWriter.len(in shstr))
+    test_push_cstr(inout shstr, ".debug_line")
+    let shn_shstr = u32.trunc(bin.BinWriter.len(in shstr))
+    test_push_cstr(inout shstr, ".shstrtab")
+
+    var elf = bin.BinWriter.new()
+    bin.BinWriter.write_u8(inout elf, 0x7Fu8)
+    bin.BinWriter.write_bytes(inout elf, "ELF")
+    bin.BinWriter.write_u8(inout elf, ELFCLASS64)
+    bin.BinWriter.write_u8(inout elf, ELFDATA2LSB)
+    bin.BinWriter.write_u8(inout elf, 1u8)
+    for _ in 0usize..9usize {
+        bin.BinWriter.write_u8(inout elf, 0u8)
+    }
+    bin.BinWriter.write_u16_le(inout elf, 2u16)
+    bin.BinWriter.write_u16_le(inout elf, 62u16)
+    bin.BinWriter.write_u32_le(inout elf, 1u32)
+    bin.BinWriter.write_u64_le(inout elf, 0x500000u64)
+    bin.BinWriter.write_u64_le(inout elf, 0u64)
+    let shoff_pos = bin.BinWriter.len(in elf)
+    bin.BinWriter.write_u64_le(inout elf, 0u64)
+    bin.BinWriter.write_u32_le(inout elf, 0u32)
+    bin.BinWriter.write_u16_le(inout elf, 64u16)
+    bin.BinWriter.write_u16_le(inout elf, 0u16)
+    bin.BinWriter.write_u16_le(inout elf, 0u16)
+    bin.BinWriter.write_u16_le(inout elf, 64u16)
+    bin.BinWriter.write_u16_le(inout elf, 3u16)
+    bin.BinWriter.write_u16_le(inout elf, 2u16)
+
+    let dline_off = u64.from(bin.BinWriter.len(in elf))
+    bin.BinWriter.write_bytes(inout elf, dline)
+    let shstr_off = u64.from(bin.BinWriter.len(in elf))
+    bin.BinWriter.write_bytes(inout elf, bin.BinWriter.as_slice(in shstr))
+    let shoff = u64.from(bin.BinWriter.len(in elf))
+    test_push_shdr(inout elf, 0u32, 0u32, 0u64, 0u64, 0u32, 0u64)
+    test_push_shdr(inout elf, shn_dline, 1u32, dline_off, u64.from(Slice.len(dline)), 0u32, 0u64)
+    test_push_shdr(inout elf, shn_shstr, SHT_STRTAB, shstr_off, u64.from(bin.BinWriter.len(in shstr)), 0u32, 0u64)
+
+    var out = bin.BinWriter.into_vec(move elf)
+    var out_mut = Vec.as_mut_slice(inout out)
+    bin.write_u64_le(inout out_mut, shoff_pos, shoff)
+    move out
+}
+
+test "same-address symbols pie load bias ip zero and line zero edge cases" {
+    // 1. Two STT_FUNC symbols at the same address with sizes 0x10 and 0x80.
+    var strtab = bin.BinWriter.new()
+    bin.BinWriter.write_u8(inout strtab, 0u8)
+    let small_off = u32.trunc(bin.BinWriter.len(in strtab))
+    test_push_cstr(inout strtab, "small_alias")
+    let big_off = u32.trunc(bin.BinWriter.len(in strtab))
+    test_push_cstr(inout strtab, "large_func")
+
+    var symtab = bin.BinWriter.new()
+    for _ in 0usize..24usize {
+        bin.BinWriter.write_u8(inout symtab, 0u8)
+    }
+    // Insert large_func first, then small_alias at the same address 0x402000.
+    bin.BinWriter.write_u32_le(inout symtab, big_off)
+    bin.BinWriter.write_u8(inout symtab, 0x12u8)
+    bin.BinWriter.write_u8(inout symtab, 0u8)
+    bin.BinWriter.write_u16_le(inout symtab, 1u16)
+    bin.BinWriter.write_u64_le(inout symtab, 0x402000u64)
+    bin.BinWriter.write_u64_le(inout symtab, 0x80u64)
+
+    bin.BinWriter.write_u32_le(inout symtab, small_off)
+    bin.BinWriter.write_u8(inout symtab, 0x12u8)
+    bin.BinWriter.write_u8(inout symtab, 0u8)
+    bin.BinWriter.write_u16_le(inout symtab, 1u16)
+    bin.BinWriter.write_u64_le(inout symtab, 0x402000u64)
+    bin.BinWriter.write_u64_le(inout symtab, 0x10u64)
+
+    let idx = build_symbol_index_from_sections(
+        true,
+        bin.BinWriter.as_slice(in symtab),
+        24u64,
+        true,
+        bin.BinWriter.as_slice(in strtab),
+        false,
+        "",
+        "",
+        "",
+    ) catch |_| {
+        assert(false)
+        SymbolIndex.empty()
+    }
+    // Lookup in [addr + 0x10, addr + 0x80) must resolve to large_func, not <unknown>.
+    let f_mid = SymbolIndex.resolve_ip(in idx, 0x402040u64, true)
+    assert(f_mid.resolved)
+    assert(String.as_str(f_mid.symbol) == "large_func")
+    assert(f_mid.symbol_offset == 0x40u64)
+
+    // 2. PT_LOAD non-zero p_vaddr / p_offset PIE load_bias calculation and /proc/self/maps line parser.
+    let segs: [ElfLoadSeg; 2] = [
+        ElfLoadSeg.{ offset: 0x0000u64, vaddr: 0x10000u64 },
+        ElfLoadSeg.{ offset: 0x2000u64, vaddr: 0x12000u64 },
+    ]
+    match compute_pie_load_bias(0x5555_5555_2000u64, 0x2000u64, Slice.as_view(segs)) {
+        .Some(bias) => { assert(bias == (0x5555_5555_2000u64 - 0x12000u64)) }
+        .None => { assert(false) }
+    }
+    // Underflow when map_start < p_vaddr returns None cleanly.
+    match compute_pie_load_bias(0x1000u64, 0x0u64, Slice.as_view(segs)) {
+        .Some(_) => { assert(false) }
+        .None => {}
+    }
+    // Valid maps line matches executable path and computes bias.
+    let good_map = "555555552000-555555554000 r-xp 00002000 08:01 12345 /usr/bin/demo"
+    match parse_proc_maps_line_bias(good_map, "/usr/bin/demo", Slice.as_view(segs)) {
+        .Some(bias) => { assert(bias == (0x5555_5555_2000u64 - 0x12000u64)) }
+        .None => { assert(false) }
+    }
+    // Malformed maps line with missing end address returns None.
+    let bad_map = "555555552000- r-xp 00002000 08:01 12345 /usr/bin/demo"
+    match parse_proc_maps_line_bias(bad_map, "/usr/bin/demo", Slice.as_view(segs)) {
+        .Some(_) => { assert(false) }
+        .None => {}
+    }
+
+    // 3. Tombstone 0x0 address and line == 0 with empty file name.
+    var dline = Vec.[u8].new()
+    bin.push_u32_le(inout dline, 0u32)
+    bin.push_u16_le(inout dline, 5u16)
+    Vec.push(inout dline, 8u8)
+    Vec.push(inout dline, 0u8)
+    let hdr_len_pos = Vec.len(dline)
+    bin.push_u32_le(inout dline, 0u32)
+    let hdr_start = Vec.len(dline)
+    Vec.push(inout dline, 1u8)
+    Vec.push(inout dline, 1u8)
+    Vec.push(inout dline, 1u8)
+    Vec.push(inout dline, 0xFBu8)
+    Vec.push(inout dline, 14u8)
+    Vec.push(inout dline, 13u8)
+    let std_l: [u8; 12] = [0u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8]
+    for si in 0usize..12usize {
+        Vec.push(inout dline, std_l[si])
+    }
+    Vec.push(inout dline, 0u8) // dir_fmt_cnt = 0
+    leb128.encode_u64(0u64, inout dline) // dir_cnt = 0
+    Vec.push(inout dline, 0u8) // file_fmt_cnt = 0
+    leb128.encode_u64(0u64, inout dline) // file_cnt = 0
+    let hdr_len = u32.trunc(Vec.len(dline) - hdr_start)
+    var dl_mut = Vec.as_mut_slice(inout dline)
+    bin.write_u32_le(inout dl_mut, hdr_len_pos, hdr_len)
+    // Sequence 1: tombstone at 0x0..0x20 with line 10.
+    Vec.push(inout dline, 0u8)
+    leb128.encode_u64(9u64, inout dline)
+    Vec.push(inout dline, DW_LNE_SET_ADDRESS)
+    bin.push_u64_le(inout dline, 0u64)
+    Vec.push(inout dline, DW_LNS_ADVANCE_LINE)
+    leb128.encode_i64(9i64, inout dline)
+    Vec.push(inout dline, DW_LNS_COPY)
+    Vec.push(inout dline, DW_LNS_ADVANCE_PC)
+    leb128.encode_u64(0x20u64, inout dline)
+    Vec.push(inout dline, 0u8)
+    leb128.encode_u64(1u64, inout dline)
+    Vec.push(inout dline, DW_LNE_END_SEQUENCE)
+    // Sequence 2: 0x600000..0x600020 with line == 0 and no file.
+    Vec.push(inout dline, 0u8)
+    leb128.encode_u64(9u64, inout dline)
+    Vec.push(inout dline, DW_LNE_SET_ADDRESS)
+    bin.push_u64_le(inout dline, 0x600000u64)
+    Vec.push(inout dline, DW_LNS_ADVANCE_LINE)
+    leb128.encode_i64(-1i64, inout dline) // 1 - 1 = 0
+    Vec.push(inout dline, DW_LNS_COPY)
+    Vec.push(inout dline, DW_LNS_ADVANCE_PC)
+    leb128.encode_u64(0x20u64, inout dline)
+    Vec.push(inout dline, 0u8)
+    leb128.encode_u64(1u64, inout dline)
+    Vec.push(inout dline, DW_LNE_END_SEQUENCE)
+    let unit_len = u32.trunc(Vec.len(dline) - 4usize)
+    var dl_mut2 = Vec.as_mut_slice(inout dline)
+    bin.write_u32_le(inout dl_mut2, 0usize, unit_len)
+
+    let tomb_elf = test_wrap_single_dline_elf(Vec.as_slice(dline))
+    let tomb_idx = SymbolIndex.from_elf64_bytes(Vec.as_slice(tomb_elf)) catch |_| {
+        assert(false)
+        SymbolIndex.empty()
+    }
+    let f_zero_ip = SymbolIndex.resolve_ip(in tomb_idx, 0u64, false)
+    assert(!f_zero_ip.resolved)
+    let f_zero_line = SymbolIndex.resolve_ip(in tomb_idx, 0x600008u64, true)
+    assert(!f_zero_line.resolved)
+}
+
+test "malformed and stripped elf64 and dwarf inputs never panic" {
+    // Empty input -> InvalidElf.
+    test_expect_elf_err("", BacktraceError.InvalidElf)
+
+    // Bad magic -> InvalidElf.
+    var bad_hdr = Vec.[u8].new()
+    Vec.resize(inout bad_hdr, 64usize, 0u8)
+    test_expect_elf_err(Vec.as_slice(bad_hdr), BacktraceError.InvalidElf)
+
+    // Valid stripped ELF64 (e_shoff = 0, e_shnum = 0) -> succeeds with 0 symbols/lines.
+    bad_hdr[0usize] = 0x7Fu8
+    bad_hdr[1usize] = 'E'
+    bad_hdr[2usize] = 'L'
+    bad_hdr[3usize] = 'F'
+    bad_hdr[4usize] = ELFCLASS64
+    bad_hdr[5usize] = ELFDATA2LSB
+    let stripped = SymbolIndex.from_elf64_bytes(Vec.as_slice(bad_hdr)) catch |_| {
+        assert(false)
+        SymbolIndex.empty()
+    }
+    assert((SymbolIndex.symbol_count(in stripped) == 0usize) and (SymbolIndex.line_count(in stripped) == 0usize))
+
+    // Wrong EI_CLASS and EI_DATA -> InvalidElf.
+    var bad_class = Vec.[u8].new()
+    Vec.extend_from_slice(inout bad_class, Vec.as_slice(bad_hdr))
+    bad_class[4usize] = 1u8
+    test_expect_elf_err(Vec.as_slice(bad_class), BacktraceError.InvalidElf)
+
+    var bad_data = Vec.[u8].new()
+    Vec.extend_from_slice(inout bad_data, Vec.as_slice(bad_hdr))
+    bad_data[5usize] = 2u8
+    test_expect_elf_err(Vec.as_slice(bad_data), BacktraceError.InvalidElf)
+
+    // Truncated ELF64 with OOB section header table -> InvalidElf.
+    let good_elf = test_build_synthetic_elf64_dwarf5()
+    test_expect_elf_err(Slice.sub(Vec.as_slice(good_elf), 0usize, Vec.len(good_elf) - 32usize), BacktraceError.InvalidElf)
+
+    // e_shentsize < 64 -> InvalidElf.
+    var bad_shent = Vec.[u8].new()
+    Vec.extend_from_slice(inout bad_shent, Vec.as_slice(good_elf))
+    var bad_shent_m = Vec.as_mut_slice(inout bad_shent)
+    bin.write_u16_le(inout bad_shent_m, 58usize, 32u16)
+    test_expect_elf_err(Vec.as_slice(bad_shent), BacktraceError.InvalidElf)
+
+    // e_shstrndx >= e_shnum -> InvalidElf.
+    var bad_shstrndx = Vec.[u8].new()
+    Vec.extend_from_slice(inout bad_shstrndx, Vec.as_slice(good_elf))
+    var bad_shstrndx_m = Vec.as_mut_slice(inout bad_shstrndx)
+    bin.write_u16_le(inout bad_shstrndx_m, 62usize, 99u16)
+    test_expect_elf_err(Vec.as_slice(bad_shstrndx), BacktraceError.InvalidElf)
+
+    // OOB section sh_offset/sh_size -> InvalidElf.
+    let shoff_good = usize.trunc(bin.read_u64_le(Vec.as_slice(good_elf), 40usize))
+    var bad_sec_oob = Vec.[u8].new()
+    Vec.extend_from_slice(inout bad_sec_oob, Vec.as_slice(good_elf))
+    var bad_sec_oob_m = Vec.as_mut_slice(inout bad_sec_oob)
+    // Section [1] is .symtab. Overwrite sh_size (+32) with an out-of-bounds value.
+    bin.write_u64_le(inout bad_sec_oob_m, shoff_good + 64usize + 32usize, 0x1000000u64)
+    test_expect_elf_err(Vec.as_slice(bad_sec_oob), BacktraceError.InvalidElf)
+
+    // .symtab sh_entsize < 24 -> InvalidElf.
+    var bad_sym_ent = Vec.[u8].new()
+    Vec.extend_from_slice(inout bad_sym_ent, Vec.as_slice(good_elf))
+    var bad_sym_ent_m = Vec.as_mut_slice(inout bad_sym_ent)
+    bin.write_u64_le(inout bad_sym_ent_m, shoff_good + 64usize + 56usize, 8u64)
+    test_expect_elf_err(Vec.as_slice(bad_sym_ent), BacktraceError.InvalidElf)
+
+    // Corrupted DWARF version in .debug_line -> InvalidDwarf.
+    var bad_dwarf = test_build_synthetic_elf64_dwarf4()
+    // .debug_line starts right after the 64-byte ELF header. Version is at offset 64 + 4 = 68.
+    bad_dwarf[68usize] = 99u8
+    bad_dwarf[69usize] = 0u8
+    test_expect_elf_err(Vec.as_slice(bad_dwarf), BacktraceError.InvalidDwarf)
+
+    // Truncated .debug_line unit_len -> InvalidDwarf.
+    var bad_unit_len = test_build_synthetic_elf64_dwarf4()
+    var bad_unit_len_m = Vec.as_mut_slice(inout bad_unit_len)
+    bin.write_u32_le(inout bad_unit_len_m, 64usize, 99999u32)
+    test_expect_elf_err(Vec.as_slice(bad_unit_len), BacktraceError.InvalidDwarf)
+
+    // Truncated .debug_line hdr_len -> InvalidDwarf.
+    var bad_hdr_len = test_build_synthetic_elf64_dwarf4()
+    var bad_hdr_len_m = Vec.as_mut_slice(inout bad_hdr_len)
+    bin.write_u32_le(inout bad_hdr_len_m, 70usize, 99999u32)
+    test_expect_elf_err(Vec.as_slice(bad_hdr_len), BacktraceError.InvalidDwarf)
+
+    // DWARF v4 min_insn_len == 0 (offset 64 + 10 = 74) -> InvalidDwarf.
+    var bad_min_insn = test_build_synthetic_elf64_dwarf4()
+    bad_min_insn[74usize] = 0u8
+    test_expect_elf_err(Vec.as_slice(bad_min_insn), BacktraceError.InvalidDwarf)
+
+    // DWARF v4 opcode_base == 0 (offset 64 + 15 = 79) -> InvalidDwarf.
+    var bad_op_base = test_build_synthetic_elf64_dwarf4()
+    bad_op_base[79usize] = 0u8
+    test_expect_elf_err(Vec.as_slice(bad_op_base), BacktraceError.InvalidDwarf)
+
+    // DWARF v5 dir_fmt_cnt == 0 with dir_cnt > 0 -> InvalidDwarf.
+    var dos_dir2 = Vec.[u8].new()
+    bin.push_u32_le(inout dos_dir2, 0u32)
+    bin.push_u16_le(inout dos_dir2, 5u16)
+    Vec.push(inout dos_dir2, 8u8)
+    Vec.push(inout dos_dir2, 0u8)
+    let dd_hlen_pos = Vec.len(dos_dir2)
+    bin.push_u32_le(inout dos_dir2, 0u32)
+    let dd_hstart = Vec.len(dos_dir2)
+    Vec.push(inout dos_dir2, 1u8)
+    Vec.push(inout dos_dir2, 1u8)
+    Vec.push(inout dos_dir2, 1u8)
+    Vec.push(inout dos_dir2, 0xFBu8)
+    Vec.push(inout dos_dir2, 14u8)
+    Vec.push(inout dos_dir2, 13u8)
+    for _ in 0usize..12usize {
+        Vec.push(inout dos_dir2, 0u8)
+    }
+    Vec.push(inout dos_dir2, 0u8) // dir_fmt_cnt = 0
+    leb128.encode_u64(5u64, inout dos_dir2) // dir_cnt = 5 -> invalid
+    Vec.push(inout dos_dir2, 0u8) // file_fmt_cnt = 0
+    leb128.encode_u64(0u64, inout dos_dir2)
+    let dd_hlen = u32.trunc(Vec.len(dos_dir2) - dd_hstart)
+    let dd_ulen = u32.trunc(Vec.len(dos_dir2) - 4usize)
+    var dd_mut = Vec.as_mut_slice(inout dos_dir2)
+    bin.write_u32_le(inout dd_mut, dd_hlen_pos, dd_hlen)
+    bin.write_u32_le(inout dd_mut, 0usize, dd_ulen)
+    let dos_dir_elf = test_wrap_single_dline_elf(Vec.as_slice(dos_dir2))
+    test_expect_elf_err(Vec.as_slice(dos_dir_elf), BacktraceError.InvalidDwarf)
+
+    // DWARF v5 file_fmt_cnt == 0 with file_cnt > 0 -> InvalidDwarf.
+    var dos_file = Vec.[u8].new()
+    Vec.extend_from_slice(inout dos_file, Vec.as_slice(dos_dir2))
+    dos_file[Vec.len(dos_file) - 3usize] = 0u8 // dir_cnt = 0
+    dos_file[Vec.len(dos_file) - 1usize] = 5u8 // file_cnt = 5 -> invalid
+    let dos_file_elf = test_wrap_single_dline_elf(Vec.as_slice(dos_file))
+    test_expect_elf_err(Vec.as_slice(dos_file_elf), BacktraceError.InvalidDwarf)
+
+    // DWARF v5 line_range == 0 with a special opcode -> InvalidDwarf.
+    var bad_lr = Vec.[u8].new()
+    bin.push_u32_le(inout bad_lr, 0u32)
+    bin.push_u16_le(inout bad_lr, 5u16)
+    Vec.push(inout bad_lr, 8u8)
+    Vec.push(inout bad_lr, 0u8)
+    let lr_hlen_pos = Vec.len(bad_lr)
+    bin.push_u32_le(inout bad_lr, 0u32)
+    let lr_hstart = Vec.len(bad_lr)
+    Vec.push(inout bad_lr, 1u8)
+    Vec.push(inout bad_lr, 1u8)
+    Vec.push(inout bad_lr, 1u8)
+    Vec.push(inout bad_lr, 0xFBu8)
+    Vec.push(inout bad_lr, 0u8) // line_range = 0
+    Vec.push(inout bad_lr, 13u8)
+    for _ in 0usize..12usize {
+        Vec.push(inout bad_lr, 0u8)
+    }
+    Vec.push(inout bad_lr, 0u8)
+    leb128.encode_u64(0u64, inout bad_lr)
+    Vec.push(inout bad_lr, 0u8)
+    leb128.encode_u64(0u64, inout bad_lr)
+    let lr_hlen = u32.trunc(Vec.len(bad_lr) - lr_hstart)
+    Vec.push(inout bad_lr, 20u8) // special opcode (>= 13) with line_range == 0
+    let lr_ulen = u32.trunc(Vec.len(bad_lr) - 4usize)
+    var lr_mut = Vec.as_mut_slice(inout bad_lr)
+    bin.write_u32_le(inout lr_mut, lr_hlen_pos, lr_hlen)
+    bin.write_u32_le(inout lr_mut, 0usize, lr_ulen)
+    let bad_lr_elf = test_wrap_single_dline_elf(Vec.as_slice(bad_lr))
+    test_expect_elf_err(Vec.as_slice(bad_lr_elf), BacktraceError.InvalidDwarf)
+
+    // Error Display and Debug formatting.
+    let ds = traits.to_display_string(BacktraceError.InvalidDwarf)
+    assert(String.as_str(ds) == "invalid DWARF line table")
+    let db = traits.to_debug_string(BacktraceError.Unsupported)
+    assert(String.as_str(db) == "BacktraceError.Unsupported")
+}
+
+test "live capture_raw capture and leak check under TestingAllocator" {
+    var ta = mem.TestingAllocator.new()
+    with Alloc = ta {
+        let syn = test_build_synthetic_elf64_dwarf5()
+        let syn_idx = SymbolIndex.from_elf64_bytes(Vec.as_slice(syn)) catch |_| {
+            assert(false)
+            SymbolIndex.empty()
+        }
+        assert(SymbolIndex.symbol_count(in syn_idx) == 2usize)
+
+        let raw = capture_raw(32usize)
+        if target.os == .Linux {
+            assert(Vec.len(raw) > 0usize)
+            assert(raw[0usize] != 0u64)
+        }
+        let raw_zero = capture_raw(0usize)
+        assert(Vec.len(raw_zero) == 0usize)
+
+        let bt = capture()
+        let txt = format(in bt)
+        if target.os == .Linux {
+            assert(len(in bt) > 0usize)
+            assert(!is_empty(in bt))
+            assert(String.len(txt) > 0usize)
+        }
+
+        let empty_idx = SymbolIndex.empty()
+        let bt2 = capture_with_index(in empty_idx, 16usize)
+        if target.os == .Linux {
+            assert(len(in bt2) > 0usize)
+            match frame_at(in bt2, 0usize) {
+                .Some(fr) => { assert(!fr.resolved) }
+                .None => { assert(false) }
+            }
+        }
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
+}

@@ -2315,7 +2315,8 @@ private:
         return false;
     }
 
-    bool checkSysIntrinsicAccess(uint32_t modId, Span sp, std::string_view construct, bool allowStdMemPointer = false)
+    bool checkSysIntrinsicAccess(uint32_t modId, Span sp, std::string_view construct, bool allowStdMemPointer = false,
+                                 bool allowStdBacktrace = false)
     {
         if (modId < m_modules.size()) {
             const auto& env = m_modules[modId];
@@ -2324,7 +2325,8 @@ private:
                     || env.pathStr == "std/os/windows" || env.pathStr == "std/os/signals" || env.pathStr == "std/os/dl"
                     || env.pathStr == "std/sys/io_uring" || env.pathStr == "std/sys/mmap"
                     || env.pathStr == "std/rand/entropy" || env.pathStr == "std/ffi/cstr"
-                    || (allowStdMemPointer && env.pathStr == "std/mem"))) {
+                    || (allowStdMemPointer && env.pathStr == "std/mem")
+                    || (allowStdBacktrace && env.pathStr == "std/backtrace"))) {
                 return true;
             }
             if (m_hasManifest && !env.isStd && isFfiAllowedInModule(modId)) {
@@ -28918,14 +28920,19 @@ private:
                         (mname == "atomic_load_u32_acq" || mname == "atomic_store_u32_rel" || mname == "atomic_u32_addr"
                          || mname == "atomic_fetch_add_u32_seq_cst");
                     const bool allowStdMemIntrinsic = isPtrIntrinsic || (mname == "raw_copy_from");
+                    const bool isBacktraceIntrinsic = (mname == "capture_backtrace");
                     (void)checkSysIntrinsicAccess(m_curMod, m_ast.spans[id], "'Sys." + std::string(mname) + "'",
-                                                  /*allowStdMemPointer=*/allowStdMemIntrinsic);
+                                                  /*allowStdMemPointer=*/allowStdMemIntrinsic,
+                                                  /*allowStdBacktrace=*/isBacktraceIntrinsic);
                     if (isAtomicIntrinsic) {
                         m_out.usesAtomics = true;
+                    } else if (isBacktraceIntrinsic) {
+                        m_out.usesBacktrace = true;
                     } else if (!isPtrIntrinsic && mname != "raw_copy_from" && mname != "raw_copy_to") {
                         m_out.usesSyscall = true;
                     }
-                    const bool allowFirstInout = (mname == "raw_copy_from" || mname == "os_entropy");
+                    const bool allowFirstInout =
+                        (mname == "raw_copy_from" || mname == "os_entropy" || mname == "capture_backtrace");
                     for (uint32_t i = 0; i < c; ++i) {
                         const NodeId arg = listItem(s, i);
                         if (allowFirstInout && i == 0) {
@@ -29212,6 +29219,43 @@ private:
                         }
                         const TypeId res = (at0 == kNeverType) ? kNeverType : kI64Type;
                         setNode(id, res, TargetKind::SysOsEntropy, 0);
+                        return res;
+                    }
+                    if (mname == "capture_backtrace") {
+                        if (m_lambdaStack.empty() && m_curFnIdx < m_out.fns.size()
+                            && !std::ranges::contains(m_out.captureBacktraceFns, m_curFnIdx)) {
+                            m_out.captureBacktraceFns.push_back(m_curFnIdx);
+                        }
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'Sys.capture_backtrace' takes 1 argument");
+                            return kUSizeType;
+                        }
+                        const NodeId arg0 = listItem(s, 0);
+                        if ((m_ast.flags[arg0] & kFlagInout) == 0) {
+                            m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[arg0],
+                                          "first argument to 'Sys.capture_backtrace' must be passed as `inout`");
+                        }
+                        const NodeId dstExpr = m_ast.a[arg0];
+                        const TypeId mutU64Slice = m_out.types.internViewSlice(kU64Type, true);
+                        const TypeId at0 = checkExpr(dstExpr, mutU64Slice);
+                        const uint32_t lid = checkMutablePlace(dstExpr);
+                        checkPinnedBorrowConflict(lid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true,
+                                                  m_ast.spans[arg0]);
+                        recordMutatedLocal(lid, m_ast.spans[arg0]);
+                        recordLambdaCapture(lid, CaptureMode::Inout, m_ast.spans[arg0]);
+                        if (at0 != kErrorType && at0 != kNeverType) {
+                            const bool isMutU64 = (m_out.types.kindOf(at0) == TypeKind::ViewSlice
+                                                   && m_out.types.viewSliceInfo(at0).elem == kU64Type
+                                                   && m_out.types.viewSliceInfo(at0).isMut);
+                            if (!isMutU64) {
+                                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg0],
+                                              "'Sys.capture_backtrace' expects `view mut [u64]`, got '"
+                                                  + m_out.types.format(at0, m_strings) + "'");
+                            }
+                        }
+                        const TypeId res = (at0 == kNeverType) ? kNeverType : kUSizeType;
+                        setNode(id, res, TargetKind::SysCaptureBacktrace, 0);
                         return res;
                     }
                     m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[id],

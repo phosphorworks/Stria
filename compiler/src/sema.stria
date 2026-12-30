@@ -139,6 +139,7 @@ pub const TGT_SYS_SIGNAL_FLAG_CHECK: u8 = sema_model.TGT_SYS_SIGNAL_FLAG_CHECK
 pub const TGT_SYS_SIGNAL_FLAG_TAKE: u8 = sema_model.TGT_SYS_SIGNAL_FLAG_TAKE
 pub const TGT_SYS_SIGNAL_FLAG_RESTORE: u8 = sema_model.TGT_SYS_SIGNAL_FLAG_RESTORE
 pub const TGT_SYS_OS_ENTROPY: u8 = sema_model.TGT_SYS_OS_ENTROPY
+pub const TGT_SYS_CAPTURE_BACKTRACE: u8 = sema_model.TGT_SYS_CAPTURE_BACKTRACE
 pub const TGT_WITH_ALLOC_BIND: u8 = sema_model.TGT_WITH_ALLOC_BIND
 pub const TGT_SYS_ATOMIC_U32_ADDR: u8 = sema_model.TGT_SYS_ATOMIC_U32_ADDR
 pub const TGT_SYS_ATOMIC_FETCH_ADD_U32_SEQ_CST: u8 = sema_model.TGT_SYS_ATOMIC_FETCH_ADD_U32_SEQ_CST
@@ -10196,13 +10197,16 @@ fn check_runtime_ns_builtin(
         let is_ptr_intrinsic = (mname == "slice_ptr") or (mname == "mut_slice_ptr") or (mname == "cstr_ptr")
         let is_atomic_intrinsic = (mname == "atomic_load_u32_acq") or (mname == "atomic_store_u32_rel") or (mname == "atomic_u32_addr") or (mname == "atomic_fetch_add_u32_seq_cst")
         let allow_std_mem_intrinsic = is_ptr_intrinsic or (mname == "raw_copy_from")
-        let _ = sema_model.check_sys_intrinsic_access_ext(prog, ck.cur_mod, sp, String.as_str(construct), allow_std_mem_intrinsic, inout diags)
+        let is_backtrace_intrinsic = mname == "capture_backtrace"
+        let _ = sema_model.check_sys_intrinsic_access_ext(prog, ck.cur_mod, sp, String.as_str(construct), allow_std_mem_intrinsic, is_backtrace_intrinsic, inout diags)
         if is_atomic_intrinsic {
             ck.out[0usize].uses_atomics = true
+        } else if is_backtrace_intrinsic {
+            ck.out[0usize].uses_backtrace = true
         } else if (!is_ptr_intrinsic) and (mname != "raw_copy_from") and (mname != "raw_copy_to") {
             ck.out[0usize].uses_syscall = true
         }
-        let allow_first_inout = (mname == "raw_copy_from") or (mname == "os_entropy")
+        let allow_first_inout = (mname == "raw_copy_from") or (mname == "os_entropy") or (mname == "capture_backtrace")
         for ai in 0u32..arg_count {
             if allow_first_inout and (ai == 0u32) {
                 continue
@@ -10492,6 +10496,48 @@ fn check_runtime_ns_builtin(
             }
             let res = if at0 == types.TY_NEVER { types.TY_NEVER } else { types.TY_I64 }
             sema_model.set_node(inout ck, expr, res, sema_model.TGT_SYS_OS_ENTROPY, 0u32)
+            return res
+        }
+        if mname == "capture_backtrace" {
+            let cur_fn = ck.cur_fn_idx
+            if (!ck.in_lambda) and (cur_fn != sema_model.INVALID_INDEX) and
+                (usize.from(cur_fn) < Vec.len(ck.out[0usize].fns)) {
+                var seen = false
+                for bi in 0usize..Vec.len(ck.out[0usize].capture_backtrace_fns) {
+                    if ck.out[0usize].capture_backtrace_fns[bi] == cur_fn {
+                        seen = true
+                        break
+                    }
+                }
+                if !seen {
+                    Vec.push(inout ck.out[0usize].capture_backtrace_fns, cur_fn)
+                }
+            }
+            if arg_count != 1u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'Sys.capture_backtrace' takes 1 argument")
+                return types.TY_USIZE
+            }
+            let arg0 = sema_model.list_item(pool, arg_start, 0u32)
+            if (pool.flags[usize.from(arg0)] & ast.FLAG_INOUT) == 0u32 {
+                diag.error(inout diags, "E_SEMA_INOUT_REQUIRED", ast.span_of(pool, arg0), "first argument to 'Sys.capture_backtrace' must be passed as `inout`")
+            }
+            let dst_expr = pool.a[usize.from(arg0)]
+            let mut_u64_slice = types.intern_view_slice(inout ck.out[0usize].types, types.TY_U64, true)
+            let at0 = check_expr(inout ck, pool, prog, dst_expr, mut_u64_slice, inout strings, inout diags)
+            let dlid = sema_ownership.check_mutable_place(ck, pool, dst_expr, strings, inout diags)
+            sema_ownership.invalidate_borrows_of(inout ck, dlid, true)
+            if (at0 != types.TY_ERROR) and (at0 != types.TY_NEVER) {
+                let is_mut_u64 = (types.kind_of(ck.out[0usize].types, at0) == types.TK_VIEW_SLICE) and
+                    (ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, at0))].elem == types.TY_U64) and
+                    ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, at0))].is_mut
+                if !is_mut_u64 {
+                    let got_s = types.format_type(ck.out[0usize].types, at0, strings)
+                    let msg = String.fmt("'Sys.capture_backtrace' expects `view mut [u64]`, got '{}'", String.as_str(got_s))
+                    diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, arg0), String.as_str(msg))
+                }
+            }
+            let res = if at0 == types.TY_NEVER { types.TY_NEVER } else { types.TY_USIZE }
+            sema_model.set_node(inout ck, expr, res, sema_model.TGT_SYS_CAPTURE_BACKTRACE, 0u32)
             return res
         }
         let umsg = String.fmt("unknown Sys intrinsic 'Sys.{}'", mname)
