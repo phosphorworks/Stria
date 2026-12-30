@@ -373,6 +373,10 @@ const char* rvsdgOpName(RvsdgOp op)
         return "IndexLoad";
     case RvsdgOp::IndexStore:
         return "IndexStore";
+    case RvsdgOp::VecAsSlice:
+        return "VecAsSlice";
+    case RvsdgOp::VecLen:
+        return "VecLen";
     case RvsdgOp::Call:
         return "Call";
     case RvsdgOp::Return:
@@ -1968,7 +1972,7 @@ private:
         while (m_sema.types.kindOf(ty) == TypeKind::Distinct) {
             ty = m_sema.types.distinctInfo(ty).underlying;
         }
-        return ty == kI32Type || ty == kU32Type || ty == kISizeType || ty == kUSizeType || isTagOnlyEnum(ty);
+        return ty == kI32Type || ty == kU32Type || isTagOnlyEnum(ty);
     }
 
     bool extractSwitchPattern(NodeId pat, std::vector<uint32_t>& outLits, bool& outIsWild) const
@@ -2895,6 +2899,16 @@ private:
             return m_graph.addNode(region, RvsdgOp::CastSat, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
         case TargetKind::BuiltinBitcast:
             return m_graph.addNode(region, RvsdgOp::Bitcast, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
+        case TargetKind::VecAsSlice:
+            if (argVals.size() == 1U) {
+                return m_graph.addNode(region, RvsdgOp::VecAsSlice, ty, sp, id, {m_state, argVals[0]}, 0, 0, 0, 0);
+            }
+            return kInvalidRvsdgNode;
+        case TargetKind::VecLen:
+            if (argVals.size() == 1U) {
+                return m_graph.addNode(region, RvsdgOp::VecLen, ty, sp, id, {m_state, argVals[0]}, 0, 0, 0, 0);
+            }
+            return kInvalidRvsdgNode;
         case TargetKind::DistinctNew:
         case TargetKind::DistinctRaw:
             if (argVals.size() == 1U) {

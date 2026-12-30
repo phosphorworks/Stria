@@ -783,7 +783,7 @@ fn main() -> i32 needs Alloc {
     EXPECT_EQ(runNative.exitCode, runC.exitCode) << "stderr:\n" << runNative.stderrText;
     EXPECT_EQ(runNative.stdoutText, runC.stdoutText);
 
-    // Verify hot-loop register allocation uses callee-saved registers and eliminates rbp stack reloads.
+    // Verify hot-loop register allocation keeps loop state in registers and eliminates rbp stack reloads.
     constexpr std::string_view kHotLoopSrc = R"(
 module hot_loop_probe
 
@@ -861,15 +861,14 @@ fn main() -> i32 {
         const ProcResult dis =
             runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel", textBinPath.string()});
         ASSERT_EQ(dis.exitCode, 0) << dis.stderrText;
-        // Isolate hot_sum from its prologue push rbx through its ret instruction.
-        const size_t hotPushPos = dis.stdoutText.rfind("push   rbx");
-        ASSERT_NE(hotPushPos, std::string::npos) << "expected callee-saved push rbx in hot_sum\n";
-        const std::string_view fromHot = std::string_view(dis.stdoutText).substr(hotPushPos);
-        const size_t hotRetPos = fromHot.find("\tret");
-        ASSERT_NE(hotRetPos, std::string_view::npos);
-        const std::string_view hotFn = fromHot.substr(0U, hotRetPos + 4U);
-        EXPECT_NE(hotFn.find("pop    rbx"), std::string_view::npos);
-        EXPECT_NE(hotFn.find("inc    "), std::string_view::npos);
+        // Isolate hot_sum from its prologue push rbp (immediately before main) through its ret instruction.
+        const size_t mainPushPos = dis.stdoutText.rfind("push   rbp");
+        ASSERT_NE(mainPushPos, std::string::npos);
+        ASSERT_GT(mainPushPos, 0U);
+        const size_t hotPushPos = dis.stdoutText.rfind("push   rbp", mainPushPos - 1U);
+        ASSERT_NE(hotPushPos, std::string::npos) << "expected prologue push rbp in hot_sum\n";
+        const std::string_view hotFn = std::string_view(dis.stdoutText).substr(hotPushPos, mainPushPos - hotPushPos);
+        EXPECT_NE(hotFn.find("inc    "), std::string_view::npos) << hotFn;
         EXPECT_EQ(countRbpMemoryAccesses(hotFn), 0U)
             << "expected zero [rbp-...] memory accesses in register-allocated hot_sum:\n"
             << hotFn;
@@ -3312,7 +3311,7 @@ fn main() -> i32 {
         << "fp_loop_step must fuse float comparisons directly into jcc without setne:\n"
         << brFnAsm;
 
-    // 2. Verify non-leaf hot FP locals stay in XMM registers and save/restore via movdqu around calls.
+    // 2. Verify non-leaf hot FP locals stay in XMM registers and either avoid spills or save/restore via movdqu.
     constexpr std::string_view kFpCallProbeSrc = R"(
 module fp_call_probe
 
@@ -3385,14 +3384,16 @@ fn main() -> i32 {
     const std::string_view callFnAsm = std::string_view(callDis).substr(callFnPush, callMainPush - callFnPush);
     const size_t callPos = callFnAsm.find("\tcall ");
     ASSERT_NE(callPos, std::string_view::npos) << callFnAsm;
-    EXPECT_NE(callFnAsm.substr(0U, callPos).find("movdqu"), std::string_view::npos)
-        << "non_leaf_hot_fp must save call-crossing XMM registers with movdqu before call:\n"
-        << callFnAsm;
-    EXPECT_NE(callFnAsm.substr(callPos).find("movdqu"), std::string_view::npos)
-        << "non_leaf_hot_fp must restore call-crossing XMM registers with movdqu after call:\n"
+    // SSA rematerializes pre-call constants after the call, eliminating stack spills entirely,
+    // or spills call-crossing XMM registers via movdqu when needed.
+    const bool zeroSpills = (countRbpMemoryAccesses(callFnAsm) == 0U);
+    const bool hasMovdquSaveRestore = (callFnAsm.substr(0U, callPos).find("movdqu") != std::string_view::npos)
+        && (callFnAsm.substr(callPos).find("movdqu") != std::string_view::npos);
+    EXPECT_TRUE(zeroSpills || hasMovdquSaveRestore)
+        << "non_leaf_hot_fp must avoid rbp spills or save/restore XMM registers via movdqu:\n"
         << callFnAsm;
     EXPECT_NE(callFnAsm.find("xmm4"), std::string_view::npos)
-        << "non_leaf_hot_fp must allocate call-crossing FP locals into XMM4..XMM15:\n"
+        << "non_leaf_hot_fp must allocate hot FP locals into XMM4..XMM15:\n"
         << callFnAsm;
 }
 

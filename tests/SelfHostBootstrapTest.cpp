@@ -98,6 +98,9 @@ TEST(SelfHostBootstrapTest, InlineUnitTestsPassCleanly)
     EXPECT_NE(res.stdoutText.find("PASS spirv_emit::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS emit_c::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS x86_64::"), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find("PASS lir::"), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find("PASS lir_opt::"), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find("PASS lir_regalloc::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS rvsdg_native::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS emit_native::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS obj_formats::"), std::string::npos) << res.stdoutText;
