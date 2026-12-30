@@ -34,6 +34,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -285,6 +286,101 @@ bool parseU32Strict(std::string_view text, uint32_t& out)
     }
     out = static_cast<uint32_t>(v);
     return true;
+}
+
+// Parses a positive base-10 job count fitting in uint32_t.
+bool parseJobsValue(std::string_view raw, uint32_t& out)
+{
+    uint32_t v = 0;
+    if (!parseU32Strict(raw, v) || v == 0U) {
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+enum class JobsFlagStatus {
+    Unmatched,
+    Matched,
+    MissingValue,
+    InvalidValue,
+};
+
+// Parses -j <N>, -j<N>, --jobs <N>, or --jobs=<N>, advancing i on two-token forms.
+JobsFlagStatus tryParseJobsFlag(int argc, char** argv, int& i, uint32_t& cliJobs, bool& hasCliJobs, std::string& errOut)
+{
+    const std::string_view arg = argv[i];
+    if (arg == "-j") {
+        if (i + 1 >= argc) {
+            errOut = "missing value for '-j'";
+            return JobsFlagStatus::MissingValue;
+        }
+        const std::string_view val = argv[++i];
+        uint32_t n = 0;
+        if (!parseJobsValue(val, n)) {
+            errOut = "invalid '-j' value '" + std::string(val) + "' (expected positive integer)";
+            return JobsFlagStatus::InvalidValue;
+        }
+        cliJobs = n;
+        hasCliJobs = true;
+        return JobsFlagStatus::Matched;
+    }
+    if (arg.size() > 2 && arg.starts_with("-j")) {
+        const std::string_view val = arg.substr(2);
+        uint32_t n = 0;
+        if (!parseJobsValue(val, n)) {
+            errOut = "invalid '-j' value '" + std::string(val) + "' (expected positive integer)";
+            return JobsFlagStatus::InvalidValue;
+        }
+        cliJobs = n;
+        hasCliJobs = true;
+        return JobsFlagStatus::Matched;
+    }
+    if (arg == "--jobs") {
+        if (i + 1 >= argc) {
+            errOut = "missing value for '--jobs'";
+            return JobsFlagStatus::MissingValue;
+        }
+        const std::string_view val = argv[++i];
+        uint32_t n = 0;
+        if (!parseJobsValue(val, n)) {
+            errOut = "invalid '--jobs' value '" + std::string(val) + "' (expected positive integer)";
+            return JobsFlagStatus::InvalidValue;
+        }
+        cliJobs = n;
+        hasCliJobs = true;
+        return JobsFlagStatus::Matched;
+    }
+    if (arg.starts_with("--jobs=")) {
+        const std::string_view val = arg.substr(7);
+        uint32_t n = 0;
+        if (!parseJobsValue(val, n)) {
+            errOut = "invalid '--jobs' value '" + std::string(val) + "' (expected positive integer)";
+            return JobsFlagStatus::InvalidValue;
+        }
+        cliJobs = n;
+        hasCliJobs = true;
+        return JobsFlagStatus::Matched;
+    }
+    return JobsFlagStatus::Unmatched;
+}
+
+// Resolves final job count from explicit CLI flag or STRIA_JOBS environment variable.
+std::expected<uint32_t, std::string> resolveEffectiveJobs(bool hasCliJobs, uint32_t cliJobs)
+{
+    if (hasCliJobs) {
+        return cliJobs;
+    }
+    const char* rawEnv = std::getenv("STRIA_JOBS");
+    if (rawEnv == nullptr || rawEnv[0] == '\0') {
+        return 0U;
+    }
+    const std::string_view envView(rawEnv);
+    uint32_t n = 0;
+    if (!parseJobsValue(envView, n)) {
+        return std::unexpected("invalid STRIA_JOBS value '" + std::string(envView) + "' (expected positive integer)");
+    }
+    return n;
 }
 
 bool isValidNewPackageName(std::string_view name)
@@ -745,28 +841,31 @@ void printUsage()
     std::cout
         << "Usage:\n"
         << "  stria check [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>] "
-           "[--cache-dir <dir>] [--json] <file.stria | dir | stria.toml>...\n"
+           "[--cache-dir <dir>] [-j <N> | --jobs <N>] [--json] <file.stria | dir | stria.toml>...\n"
         << "  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>] "
-           "[--emit-cpp-header <out.hpp>] [--depfile <out.d>] [--symbols] [--offline] [--override <name>=<path>]\n"
+           "[--emit-cpp-header <out.hpp>] [--depfile <out.d>] [--symbols] [--offline] [--override <name>=<path>] "
+           "[-j <N> | --jobs <N>]\n"
         << "  stria emit-spirv <file.stria | dir | stria.toml> [-o <out_file_or_dir>] [--shader <name>] "
-           "[--target <target>] [--offline] [--override <name>=<path>]\n"
+           "[--target <target>] [--offline] [--override <name>=<path>] [-j <N> | --jobs <N>]\n"
         << "  stria build <file.stria | dir | stria.toml> [-o <output>] [--target <target>] "
            "[--emit-obj | --emit-staticlib | --emit-sharedlib] "
            "[--emit <exe|staticlib|cdylib>] [--emit-header <out.h>] [--emit-cpp-header <out.hpp>] [--depfile <out.d>] "
            "[--cc <compiler>] [--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--keep-c] [--symbols] "
            "[-g | --debug-info] "
-           "[--offline] [--override <name>=<path>]\n"
+           "[--offline] [--override <name>=<path>] [-j <N> | --jobs <N>]\n"
         << "  stria build-native <file.stria | dir | stria.toml> -o <output> [--target <target>] "
            "[--emit-obj | --emit-staticlib | --emit-sharedlib] "
            "[-g | --debug-info] [--link <lib>] [--rpath <dir>] [--dynamic-linker <path>] [--depfile <out.d>] "
-           "[--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n"
+           "[--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>] "
+           "[-j <N> | --jobs <N>]\n"
         << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>] [--cache-dir <dir>] [--no-cache] "
-           "[--symbols] [-g | --debug-info] [--offline] [--override <name>=<path>] [-- <args>...]\n"
+           "[--symbols] [-g | --debug-info] [--offline] [--override <name>=<path>] [-j <N> | --jobs <N>] "
+           "[-- <args>...]\n"
         << "  stria test <file.stria | dir | stria.toml> [--filter <substr|/regex/> | --filter-regex <regex>] [--list] "
            "[--failed] [--slowest <N>] "
            "[--seed <u64>] [--seeds <N>] [--fuzz <N>] [--replay <last|seed|path>] [--cache-dir <dir>] "
            "[--no-tests=error|ok|warn] [--cc <compiler>] [--symbols] [--offline] [--override <name>=<path>] "
-           "[--json]\n"
+           "[-j <N> | --jobs <N>] [--json]\n"
         << "  stria lock [project_dir] [--offline]\n"
         << "  stria new <dir> [--lib] [--name <pkg>]\n"
         << "  stria fmt [--check] <file.stria | dir>...\n"
@@ -1816,6 +1915,8 @@ int main(int argc, char** argv)
         bool incremental = false;
         bool cacheStats = false;
         bool noCache = false;
+        uint32_t cliJobs = 0;
+        bool hasCliJobs = false;
         Stria::LoadOptions loadOpts;
         std::string cacheDirArg;
         std::vector<std::string> files;
@@ -1879,10 +1980,27 @@ int main(int argc, char** argv)
                 } else {
                     loadOpts.target = *parsedTarget;
                 }
-            } else if (arg.starts_with("-")) {
-                diags.error("E_CLI_UNKNOWN_FLAG", Stria::Span{}, "unknown flag '" + std::string(arg) + "'");
             } else {
-                files.emplace_back(arg);
+                std::string jobsErr;
+                const JobsFlagStatus jst = tryParseJobsFlag(argc, argv, i, cliJobs, hasCliJobs, jobsErr);
+                if (jst == JobsFlagStatus::Matched) {
+                    continue;
+                }
+                if (jst == JobsFlagStatus::MissingValue) {
+                    diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, jobsErr);
+                } else if (jst == JobsFlagStatus::InvalidValue) {
+                    diags.error("E_CLI_INVALID_VALUE", Stria::Span{}, jobsErr);
+                } else if (arg.starts_with("-")) {
+                    diags.error("E_CLI_UNKNOWN_FLAG", Stria::Span{}, "unknown flag '" + std::string(arg) + "'");
+                } else {
+                    files.emplace_back(arg);
+                }
+            }
+        }
+        if (!diags.hasErrors()) {
+            const auto effJobs = resolveEffectiveJobs(hasCliJobs, cliJobs);
+            if (!effJobs) {
+                diags.error("E_CLI_INVALID_VALUE", Stria::Span{}, effJobs.error());
             }
         }
         if (files.empty() && !diags.hasErrors()) {
@@ -2047,6 +2165,8 @@ int main(int argc, char** argv)
         bool depfileFlag = false;
         bool libMode = false;
         bool symbols = false;
+        uint32_t cliJobs = 0;
+        bool hasCliJobs = false;
         Stria::LoadOptions loadOpts;
         for (int i = 2; i < argc; ++i) {
             const std::string_view arg = argv[i];
@@ -2134,15 +2254,31 @@ int main(int argc, char** argv)
                     return 1;
                 }
                 loadOpts.target = *parsedTarget;
-            } else if (arg.starts_with("-")) {
-                std::cerr << "stria emit-c: unknown flag '" << arg << "'\n";
-                return 1;
-            } else if (inputPath.empty()) {
-                inputPath = std::string(arg);
             } else {
-                std::cerr << "stria emit-c: unexpected extra argument '" << arg << "'\n";
-                return 1;
+                std::string jobsErr;
+                const JobsFlagStatus jst = tryParseJobsFlag(argc, argv, i, cliJobs, hasCliJobs, jobsErr);
+                if (jst == JobsFlagStatus::Matched) {
+                    continue;
+                }
+                if (jst != JobsFlagStatus::Unmatched) {
+                    std::cerr << "stria emit-c: " << jobsErr << '\n';
+                    return 1;
+                }
+                if (arg.starts_with("-")) {
+                    std::cerr << "stria emit-c: unknown flag '" << arg << "'\n";
+                    return 1;
+                }
+                if (inputPath.empty()) {
+                    inputPath = std::string(arg);
+                } else {
+                    std::cerr << "stria emit-c: unexpected extra argument '" << arg << "'\n";
+                    return 1;
+                }
             }
+        }
+        if (const auto effJobs = resolveEffectiveJobs(hasCliJobs, cliJobs); !effJobs) {
+            std::cerr << "stria emit-c: " << effJobs.error() << '\n';
+            return 1;
         }
         if (emitHeaderFlag && emitHeaderPath.empty()) {
             std::cerr << "stria emit-c: '--emit-header' requires a non-empty path\n";
@@ -2236,6 +2372,8 @@ int main(int argc, char** argv)
         bool hasOutputPath = false;
         std::string shaderFilter;
         bool hasShaderFilter = false;
+        uint32_t cliJobs = 0;
+        bool hasCliJobs = false;
         Stria::LoadOptions loadOpts;
         for (int i = 2; i < argc; ++i) {
             const std::string_view arg = argv[i];
@@ -2294,15 +2432,31 @@ int main(int argc, char** argv)
                     return 1;
                 }
                 loadOpts.target = *parsedTarget;
-            } else if (arg.starts_with("-")) {
-                std::cerr << "stria emit-spirv: unknown flag '" << arg << "'\n";
-                return 1;
-            } else if (inputPath.empty()) {
-                inputPath = std::string(arg);
             } else {
-                std::cerr << "stria emit-spirv: unexpected extra argument '" << arg << "'\n";
-                return 1;
+                std::string jobsErr;
+                const JobsFlagStatus jst = tryParseJobsFlag(argc, argv, i, cliJobs, hasCliJobs, jobsErr);
+                if (jst == JobsFlagStatus::Matched) {
+                    continue;
+                }
+                if (jst != JobsFlagStatus::Unmatched) {
+                    std::cerr << "stria emit-spirv: " << jobsErr << '\n';
+                    return 1;
+                }
+                if (arg.starts_with("-")) {
+                    std::cerr << "stria emit-spirv: unknown flag '" << arg << "'\n";
+                    return 1;
+                }
+                if (inputPath.empty()) {
+                    inputPath = std::string(arg);
+                } else {
+                    std::cerr << "stria emit-spirv: unexpected extra argument '" << arg << "'\n";
+                    return 1;
+                }
             }
+        }
+        if (const auto effJobs = resolveEffectiveJobs(hasCliJobs, cliJobs); !effJobs) {
+            std::cerr << "stria emit-spirv: " << effJobs.error() << '\n';
+            return 1;
         }
         if (hasOutputPath && outputPath.empty()) {
             std::cerr << "stria emit-spirv: '-o' requires a non-empty path\n";
@@ -2498,6 +2652,8 @@ int main(int argc, char** argv)
         std::vector<std::string> extraLinkLibs;
         std::vector<std::string> rpaths;
         std::string dynamicLinker;
+        uint32_t cliJobs = 0;
+        bool hasCliJobs = false;
         Stria::LoadOptions loadOpts;
 
         for (int i = 2; i < argc; ++i) {
@@ -2620,15 +2776,31 @@ int main(int argc, char** argv)
                     return 1;
                 }
                 loadOpts.depOverrides[parsed->first] = parsed->second;
-            } else if (arg.starts_with("-")) {
-                std::cerr << "stria build-native: unknown flag '" << arg << "'\n";
-                return 1;
-            } else if (inputPath.empty()) {
-                inputPath = std::string(arg);
             } else {
-                std::cerr << "stria build-native: unexpected extra argument '" << arg << "'\n";
-                return 1;
+                std::string jobsErr;
+                const JobsFlagStatus jst = tryParseJobsFlag(argc, argv, i, cliJobs, hasCliJobs, jobsErr);
+                if (jst == JobsFlagStatus::Matched) {
+                    continue;
+                }
+                if (jst != JobsFlagStatus::Unmatched) {
+                    std::cerr << "stria build-native: " << jobsErr << '\n';
+                    return 1;
+                }
+                if (arg.starts_with("-")) {
+                    std::cerr << "stria build-native: unknown flag '" << arg << "'\n";
+                    return 1;
+                }
+                if (inputPath.empty()) {
+                    inputPath = std::string(arg);
+                } else {
+                    std::cerr << "stria build-native: unexpected extra argument '" << arg << "'\n";
+                    return 1;
+                }
             }
+        }
+        if (const auto effJobs = resolveEffectiveJobs(hasCliJobs, cliJobs); !effJobs) {
+            std::cerr << "stria build-native: " << effJobs.error() << '\n';
+            return 1;
         }
         if (depfileFlag && depfilePath.empty()) {
             std::cerr << "stria build-native: '--depfile' requires a non-empty path\n";
@@ -2682,6 +2854,8 @@ int main(int argc, char** argv)
         bool noCache = false;
         bool incremental = false;
         bool cacheStats = false;
+        uint32_t cliJobs = 0;
+        bool hasCliJobs = false;
         Stria::LoadOptions loadOpts;
         std::vector<std::string> runArgs;
 
@@ -2842,15 +3016,31 @@ int main(int argc, char** argv)
                     return 1;
                 }
                 loadOpts.depOverrides[parsed->first] = parsed->second;
-            } else if (arg.starts_with("-")) {
-                std::cerr << "stria " << cmd << ": unknown flag '" << arg << "'\n";
-                return 1;
-            } else if (inputPath.empty()) {
-                inputPath = std::string(arg);
             } else {
-                std::cerr << "stria " << cmd << ": unexpected extra argument '" << arg << "'\n";
-                return 1;
+                std::string jobsErr;
+                const JobsFlagStatus jst = tryParseJobsFlag(argc, argv, i, cliJobs, hasCliJobs, jobsErr);
+                if (jst == JobsFlagStatus::Matched) {
+                    continue;
+                }
+                if (jst != JobsFlagStatus::Unmatched) {
+                    std::cerr << "stria " << cmd << ": " << jobsErr << '\n';
+                    return 1;
+                }
+                if (arg.starts_with("-")) {
+                    std::cerr << "stria " << cmd << ": unknown flag '" << arg << "'\n";
+                    return 1;
+                }
+                if (inputPath.empty()) {
+                    inputPath = std::string(arg);
+                } else {
+                    std::cerr << "stria " << cmd << ": unexpected extra argument '" << arg << "'\n";
+                    return 1;
+                }
             }
+        }
+        if (const auto effJobs = resolveEffectiveJobs(hasCliJobs, cliJobs); !effJobs) {
+            std::cerr << "stria " << cmd << ": " << effJobs.error() << '\n';
+            return 1;
         }
         if (emitHeaderFlag && emitHeaderPath.empty()) {
             std::cerr << "stria " << cmd << ": '--emit-header' requires a non-empty path\n";
@@ -3210,6 +3400,8 @@ int main(int argc, char** argv)
         std::string replayArg;
         bool hasReplayCli = false;
         bool symbols = false;
+        uint32_t cliJobs = 0;
+        bool hasCliJobs = false;
         Stria::LoadOptions loadOpts;
 
         Stria::SourceManager sources;
@@ -3370,12 +3562,30 @@ int main(int argc, char** argv)
                 } else {
                     loadOpts.depOverrides[parsed->first] = parsed->second;
                 }
-            } else if (arg.starts_with("-")) {
-                diags.error("E_CLI_UNKNOWN_FLAG", Stria::Span{}, "unknown flag '" + std::string(arg) + "'");
-            } else if (inputPath.empty()) {
-                inputPath = std::string(arg);
             } else {
-                diags.error("E_CLI_EXTRA_ARG", Stria::Span{}, "unexpected extra argument '" + std::string(arg) + "'");
+                std::string jobsErr;
+                const JobsFlagStatus jst = tryParseJobsFlag(argc, argv, i, cliJobs, hasCliJobs, jobsErr);
+                if (jst == JobsFlagStatus::Matched) {
+                    continue;
+                }
+                if (jst == JobsFlagStatus::MissingValue) {
+                    diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, jobsErr);
+                } else if (jst == JobsFlagStatus::InvalidValue) {
+                    diags.error("E_CLI_INVALID_VALUE", Stria::Span{}, jobsErr);
+                } else if (arg.starts_with("-")) {
+                    diags.error("E_CLI_UNKNOWN_FLAG", Stria::Span{}, "unknown flag '" + std::string(arg) + "'");
+                } else if (inputPath.empty()) {
+                    inputPath = std::string(arg);
+                } else {
+                    diags.error("E_CLI_EXTRA_ARG", Stria::Span{},
+                                "unexpected extra argument '" + std::string(arg) + "'");
+                }
+            }
+        }
+        if (!diags.hasErrors()) {
+            const auto effJobs = resolveEffectiveJobs(hasCliJobs, cliJobs);
+            if (!effJobs) {
+                diags.error("E_CLI_INVALID_VALUE", Stria::Span{}, effJobs.error());
             }
         }
         if (hasLiteralFilterCli && hasRegexFilterCli) {

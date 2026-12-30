@@ -1872,6 +1872,258 @@ test "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
     verifyTestRegex(selfHost->native.string(), "self-hosted stria");
 }
 
+TEST(SelfHostCliWorkflowsTest, JobsFlagAndEnvParityDeterminismAndForwarding)
+{
+    const std::filesystem::path sourceRoot(STRIA_SOURCE_DIR);
+    const std::string stdDir = (sourceRoot / "std").string();
+    const StriaTest::ScopedSetEnv pinStd("STRIA_STD_DIR", stdDir);
+    const StriaTest::ScopedUnsetEnv unsetJobs("STRIA_JOBS");
+
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto root = StriaTest::makeUniqueTempDir("stria_sh_cli_jobs");
+    ASSERT_FALSE(root.empty());
+    const StriaTest::TempDirGuard guard(root);
+
+    const auto cacheDir = guard.path() / "cache";
+    const StriaTest::ScopedSetEnv pinCache("STRIA_CACHE_DIR", cacheDir.string());
+
+    // Build a multi-module package with 36 functions (above all parallel worker thresholds),
+    // a compute shader, an inline test, and CLI arg printing.
+    const auto pkgDir = guard.path() / "jobs_pkg";
+    ASSERT_TRUE(StriaTest::writeTextFile(
+        pkgDir / "stria.toml",
+        "[package]\nname = \"jobs_pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"src/main.stria\"\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "src" / "helper_a.stria", R"(module helper_a
+pub fn mix_a(v: i32) -> i32 {
+    (v *% 3) +% 7
+}
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "src" / "helper_b.stria", R"(module helper_b
+import helper_a
+pub fn mix_b(v: i32) -> i32 {
+    helper_a.mix_a(v) ^ 19
+}
+)"));
+
+    std::string mainSrc = R"(module main
+import helper_a
+import helper_b
+
+@flat @layout(std430)
+struct Push {
+    scale: f32,
+}
+
+@compute(wg = (4, 1, 1), fp = .exact)
+fn k_job(gid: u32, p: Push, src: view [f32], dst: view mut [f32]) {
+    dst[gid] = src[gid] * p.scale
+}
+)";
+    for (int i = 0; i < 36; ++i) {
+        const std::string idx = std::to_string(i);
+        mainSrc += "fn f_" + idx + "(x: i32) -> i32 {\n"
+                   "    var acc = helper_b.mix_b(x +% " + idx + ")\n"
+                   "    for k in 0i32..4i32 { acc = acc +% k }\n"
+                   "    acc +% helper_a.mix_a(" + idx + ")\n"
+                   "}\n";
+    }
+    mainSrc += "fn total_sum() -> i32 {\n    var acc: i32 = 0\n";
+    for (int i = 0; i < 36; ++i) {
+        const std::string idx = std::to_string(i);
+        mainSrc += "    acc = acc +% f_" + idx + "(" + idx + ")\n";
+    }
+    mainSrc += R"(    acc
+}
+
+fn main(args: view [Str]) -> i32 needs Alloc {
+    if Slice.len(args) >= 3usize {
+        let line = String.fmt("{}:{}", args[1usize], args[2usize])
+        io.println(String.as_str(line))
+        return 0
+    }
+    io.println(total_sum())
+    0
+}
+
+test "total sum is nonzero" {
+    assert(total_sum() != 0)
+}
+)";
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "src" / "main.stria", mainSrc));
+
+    auto verifyCli = [&](const std::string& binPath, std::string_view label, bool isSelfHost) {
+        SCOPED_TRACE(std::string(label));
+
+        // 1. Valid CLI forms and STRIA_JOBS across check, emit-spirv, build, run (with `-- -j 0`), test.
+        EXPECT_EQ(runCommand({binPath, "check", "--no-cache", "-j", "1", pkgDir.string()}).exitCode, 0);
+        EXPECT_EQ(runCommand({binPath, "check", "--no-cache", "-j2", pkgDir.string()}).exitCode, 0);
+        EXPECT_EQ(runCommand({binPath, "check", "--no-cache", "--jobs", "4", pkgDir.string()}).exitCode, 0);
+        EXPECT_EQ(runCommand({binPath, "check", "--no-cache", "--jobs=8", pkgDir.string()}).exitCode, 0);
+        EXPECT_EQ(runCommand({binPath, "check", "--no-cache", "-j", "2", "-j", "4", pkgDir.string()}).exitCode, 0);
+
+        const ProcResult envCheck = StriaTest::runCommandWithEnv({binPath, "check", "--no-cache", pkgDir.string()},
+                                                                 {{"STRIA_JOBS", std::string("2")}});
+        EXPECT_EQ(envCheck.exitCode, 0) << envCheck.stderrText;
+
+        const ProcResult envEmpty = StriaTest::runCommandWithEnv({binPath, "check", "--no-cache", pkgDir.string()},
+                                                                 {{"STRIA_JOBS", std::string("")}});
+        EXPECT_EQ(envEmpty.exitCode, 0) << envEmpty.stderrText;
+
+        const ProcResult cliOverridesEnv = StriaTest::runCommandWithEnv(
+            {binPath, "check", "--no-cache", "-j", "2", pkgDir.string()}, {{"STRIA_JOBS", std::string("0")}});
+        EXPECT_EQ(cliOverridesEnv.exitCode, 0) << cliOverridesEnv.stderrText;
+
+        const auto spvPath = guard.path() / (std::string(label) + "_k_job.spv");
+        const ProcResult spvRes =
+            runCommand({binPath, "emit-spirv", "--jobs=2", pkgDir.string(), "-o", spvPath.string()});
+        ASSERT_EQ(spvRes.exitCode, 0) << spvRes.stderrText;
+
+        const auto buildBin = guard.path() / (std::string(label) + "_build_bin");
+        const ProcResult buildRes =
+            runCommand({binPath, "build", "--no-cache", "-j", "2", pkgDir.string(), "-o", buildBin.string()});
+        ASSERT_EQ(buildRes.exitCode, 0) << buildRes.stderrText;
+
+        const ProcResult runFwd =
+            runCommand({binPath, "run", "--no-cache", "--jobs=2", pkgDir.string(), "--", "-j", "0"});
+        ASSERT_EQ(runFwd.exitCode, 0) << runFwd.stderrText;
+        EXPECT_EQ(runFwd.stdoutText, "-j:0\n");
+
+        const ProcResult testRes = runCommand({binPath, "test", "-j2", pkgDir.string()});
+        ASSERT_EQ(testRes.exitCode, 0) << testRes.stdoutText << testRes.stderrText;
+
+        // 2. Byte-for-byte identical emit-c across -j 1, -j 2, -j 3, -j 4, -j 8.
+        std::string refC;
+        for (const char* jVal : {"1", "2", "3", "4", "8"}) {
+            const auto cPath = guard.path() / (std::string(label) + "_emit_j" + jVal + ".c");
+            const ProcResult emitRes =
+                runCommand({binPath, "emit-c", "-j", jVal, pkgDir.string(), "-o", cPath.string()});
+            ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+            std::string cBytes;
+            ASSERT_TRUE(readFileBytes(cPath, cBytes));
+            ASSERT_GT(cBytes.size(), 1000U);
+            if (refC.empty()) {
+                refC = std::move(cBytes);
+            } else {
+                EXPECT_EQ(cBytes, refC) << "emit-c differed between -j 1 and -j " << jVal;
+            }
+        }
+
+        // 3. build-native -j 1, -j 3, and -j 4 under empty PATH produce identical runtime output.
+        if (isSelfHost) {
+            const std::vector<StriaTest::EnvOverride> emptyPathEnv = {
+                {"PATH", std::string("")},
+                {"STRIA_STD_DIR", stdDir},
+                {"STRIA_CACHE_DIR", cacheDir.string()},
+            };
+            const auto natJ1 = guard.path() / "nat_j1";
+            const auto natJ3 = guard.path() / "nat_j3";
+            const auto natJ4 = guard.path() / "nat_j4";
+            const ProcResult b1 = StriaTest::runCommandWithEnv(
+                {binPath, "build-native", "--no-cache", "-j", "1", pkgDir.string(), "-o", natJ1.string()},
+                emptyPathEnv);
+            const ProcResult b3 = StriaTest::runCommandWithEnv(
+                {binPath, "build-native", "--no-cache", "-j3", pkgDir.string(), "-o", natJ3.string()}, emptyPathEnv);
+            const ProcResult b4 = StriaTest::runCommandWithEnv(
+                {binPath, "build-native", "--no-cache", "--jobs=4", pkgDir.string(), "-o", natJ4.string()},
+                emptyPathEnv);
+            ASSERT_EQ(b1.exitCode, 0) << b1.stderrText;
+            ASSERT_EQ(b3.exitCode, 0) << b3.stderrText;
+            ASSERT_EQ(b4.exitCode, 0) << b4.stderrText;
+            const ProcResult r1 = runCommand({natJ1.string()});
+            const ProcResult r3 = runCommand({natJ3.string()});
+            const ProcResult r4 = runCommand({natJ4.string()});
+            ASSERT_EQ(r1.exitCode, 0) << r1.stderrText;
+            ASSERT_EQ(r3.exitCode, 0) << r3.stderrText;
+            ASSERT_EQ(r4.exitCode, 0) << r4.stderrText;
+            EXPECT_FALSE(r1.stdoutText.empty());
+            EXPECT_EQ(r1.stdoutText, r3.stdoutText);
+            EXPECT_EQ(r1.stdoutText, r4.stdoutText);
+        } else {
+            const auto bootTinySrc = guard.path() / "boot_nat_tiny.stria";
+            ASSERT_TRUE(StriaTest::writeTextFile(bootTinySrc, "module boot_nat\nfn main() -> i32 { 0 }\n"));
+            const auto natBoot = guard.path() / "nat_boot_j2";
+            const ProcResult bBoot = runCommand(
+                {binPath, "build-native", "--no-cache", "-j", "2", bootTinySrc.string(), "-o", natBoot.string()});
+            ASSERT_EQ(bBoot.exitCode, 0) << bBoot.stderrText;
+        }
+
+        // 4. Reject invalid CLI flags and STRIA_JOBS values cleanly.
+        const std::vector<std::vector<std::string>> badCalls = {
+            {binPath, "check", "-j", "0", pkgDir.string()},
+            {binPath, "check", "-j", "abc", pkgDir.string()},
+            {binPath, "check", "-j", "4294967296", pkgDir.string()},
+            {binPath, "check", "--jobs=0", pkgDir.string()},
+            {binPath, "check", pkgDir.string(), "--jobs"},
+            {binPath, "emit-c", "-j0", pkgDir.string()},
+            {binPath, "emit-spirv", "--jobs=0", pkgDir.string()},
+            {binPath, "build-native", "-j", "0", pkgDir.string(), "-o", (guard.path() / "bad_nat").string()},
+            {binPath, "build", "--jobs=abc", pkgDir.string()},
+            {binPath, "run", "-j", "0", pkgDir.string()},
+            {binPath, "test", "--jobs=0", pkgDir.string()},
+        };
+        for (const auto& cmd : badCalls) {
+            const ProcResult res = runCommand(cmd);
+            EXPECT_NE(res.exitCode, 0);
+            const std::string combined = res.stderrText + res.stdoutText;
+            EXPECT_TRUE(combined.find("positive integer") != std::string::npos
+                        || combined.find("missing value") != std::string::npos)
+                << combined;
+        }
+
+        const ProcResult badEnv0 = StriaTest::runCommandWithEnv({binPath, "check", "--no-cache", pkgDir.string()},
+                                                                {{"STRIA_JOBS", std::string("0")}});
+        EXPECT_NE(badEnv0.exitCode, 0);
+        EXPECT_NE(badEnv0.stderrText.find("STRIA_JOBS"), std::string::npos) << badEnv0.stderrText;
+
+        const ProcResult badEnvBad = StriaTest::runCommandWithEnv({binPath, "build", "--no-cache", pkgDir.string()},
+                                                                  {{"STRIA_JOBS", std::string("bad")}});
+        EXPECT_NE(badEnvBad.exitCode, 0);
+        EXPECT_NE(badEnvBad.stderrText.find("STRIA_JOBS"), std::string::npos) << badEnvBad.stderrText;
+
+        const ProcResult badCheckJson = runCommand({binPath, "check", "--json", "-j", "0", pkgDir.string()});
+        EXPECT_NE(badCheckJson.exitCode, 0);
+        EXPECT_NE(badCheckJson.stdoutText.find("\"ok\":false"), std::string::npos) << badCheckJson.stdoutText;
+        EXPECT_NE(badCheckJson.stdoutText.find("E_CLI_INVALID_VALUE"), std::string::npos) << badCheckJson.stdoutText;
+
+        const ProcResult missCheckJson = runCommand({binPath, "check", "--json", pkgDir.string(), "--jobs"});
+        EXPECT_NE(missCheckJson.exitCode, 0);
+        EXPECT_NE(missCheckJson.stdoutText.find("\"ok\":false"), std::string::npos) << missCheckJson.stdoutText;
+        EXPECT_NE(missCheckJson.stdoutText.find("E_CLI_MISSING_VALUE"), std::string::npos) << missCheckJson.stdoutText;
+
+        // `-j --json` consumes `--json` as the value of `-j` and reports human error on stderr.
+        const ProcResult checkValJson = runCommand({binPath, "check", "-j", "--json", pkgDir.string()});
+        EXPECT_NE(checkValJson.exitCode, 0);
+        EXPECT_TRUE(checkValJson.stdoutText.empty()) << checkValJson.stdoutText;
+        EXPECT_NE(checkValJson.stderrText.find("positive integer"), std::string::npos) << checkValJson.stderrText;
+
+        const ProcResult testValJson = runCommand({binPath, "test", "-j", "--json", pkgDir.string()});
+        EXPECT_NE(testValJson.exitCode, 0);
+        EXPECT_TRUE(testValJson.stdoutText.empty()) << testValJson.stdoutText;
+        EXPECT_NE(testValJson.stderrText.find("positive integer"), std::string::npos) << testValJson.stderrText;
+
+        const ProcResult badTestJson = runCommand({binPath, "test", "--json", "--jobs=0", pkgDir.string()});
+        EXPECT_NE(badTestJson.exitCode, 0);
+        EXPECT_NE(badTestJson.stdoutText.find("\"ok\":false"), std::string::npos) << badTestJson.stdoutText;
+
+        const ProcResult badEnvCheckJson = StriaTest::runCommandWithEnv(
+            {binPath, "check", "--json", "--no-cache", pkgDir.string()}, {{"STRIA_JOBS", std::string("0")}});
+        EXPECT_NE(badEnvCheckJson.exitCode, 0);
+        EXPECT_NE(badEnvCheckJson.stdoutText.find("\"ok\":false"), std::string::npos) << badEnvCheckJson.stdoutText;
+        EXPECT_NE(badEnvCheckJson.stdoutText.find("STRIA_JOBS"), std::string::npos) << badEnvCheckJson.stdoutText;
+
+        const ProcResult badEnvTestJson = StriaTest::runCommandWithEnv({binPath, "test", "--json", pkgDir.string()},
+                                                                       {{"STRIA_JOBS", std::string("0")}});
+        EXPECT_NE(badEnvTestJson.exitCode, 0);
+        EXPECT_NE(badEnvTestJson.stdoutText.find("\"ok\":false"), std::string::npos) << badEnvTestJson.stdoutText;
+        EXPECT_NE(badEnvTestJson.stdoutText.find("STRIA_JOBS"), std::string::npos) << badEnvTestJson.stdoutText;
+    };
+
+    ASSERT_NO_FATAL_FAILURE(verifyCli(STRIA_BOOTSTRAP_BIN_PATH, "bootstrap", false));
+    ASSERT_NO_FATAL_FAILURE(verifyCli(selfHost->native.string(), "selfhost", true));
+}
+
 #endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace SelfHostCliWorkflowsDetail

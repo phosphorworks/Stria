@@ -25768,10 +25768,20 @@ fn fn_weight_est(in pool: ast.AstPool, in sr: sema.SemaResult, fi: usize) -> u64
     }
 }
 
-fn pick_lightest_bucket(in load: [u64; 8]) -> usize {
+fn effective_worker_count(jobs: u32) -> usize {
+    if jobs == 0u32 {
+        8usize
+    } else if jobs > 8u32 {
+        8usize
+    } else {
+        usize.from(jobs)
+    }
+}
+
+fn pick_lightest_bucket(in load: [u64; 8], bucket_count: usize) -> usize {
     var best: usize = 0usize
     var best_w: u64 = load[0usize]
-    for k in 1usize..8usize {
+    for k in 1usize..bucket_count {
         if load[k] < best_w {
             best_w = load[k]
             best = k
@@ -25788,13 +25798,15 @@ fn emit_fn_wave_parallel(
     in strings: intern.StringInterner,
     in inline_info: rvsdg_native.InlineAnalysis,
     in wave_fns: Vec[u32],
+    jobs: u32,
     inout diags: diag.DiagBag,
 ) -> bool needs Alloc, Tasks {
     let n = Vec.len(wave_fns)
     if n == 0usize {
         return true
     }
-    if n < 16usize {
+    let w = effective_worker_count(jobs)
+    if (w <= 1usize) or (n < 16usize) {
         for i in 0usize..n {
             if !emit_function(inout em, pool, sr, rm, strings, inline_info, usize.from(wave_fns[i]), inout diags) {
                 return false
@@ -25808,15 +25820,16 @@ fn emit_fn_wave_parallel(
     let shared_rodata_base = emit_native_model.rodata_pos(em)
     let base_label_count = u32.trunc(Vec.len(em.cb.labels))
 
-    // Assign functions to 8 deterministic load-balanced buckets across three size tiers.
-    var b0 = Vec.[u32].with_capacity((n / 8usize) + 2usize)
-    var b1 = Vec.[u32].with_capacity((n / 8usize) + 2usize)
-    var b2 = Vec.[u32].with_capacity((n / 8usize) + 2usize)
-    var b3 = Vec.[u32].with_capacity((n / 8usize) + 2usize)
-    var b4 = Vec.[u32].with_capacity((n / 8usize) + 2usize)
-    var b5 = Vec.[u32].with_capacity((n / 8usize) + 2usize)
-    var b6 = Vec.[u32].with_capacity((n / 8usize) + 2usize)
-    var b7 = Vec.[u32].with_capacity((n / 8usize) + 2usize)
+    // Assign functions to deterministic load-balanced buckets across three size tiers.
+    let cap_each = (n / w) + 2usize
+    var b0 = Vec.[u32].with_capacity(cap_each)
+    var b1 = Vec.[u32].with_capacity(cap_each)
+    var b2 = Vec.[u32].with_capacity(if w >= 3usize { cap_each } else { 0usize })
+    var b3 = Vec.[u32].with_capacity(if w >= 4usize { cap_each } else { 0usize })
+    var b4 = Vec.[u32].with_capacity(if w >= 5usize { cap_each } else { 0usize })
+    var b5 = Vec.[u32].with_capacity(if w >= 6usize { cap_each } else { 0usize })
+    var b6 = Vec.[u32].with_capacity(if w >= 7usize { cap_each } else { 0usize })
+    var b7 = Vec.[u32].with_capacity(if w >= 8usize { cap_each } else { 0usize })
     var loads: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     var tiers: [u64; 3] = [4096u64, 512u64, 0u64]
     var assigned = Vec.[u8].with_capacity(n)
@@ -25827,11 +25840,11 @@ fn emit_fn_wave_parallel(
         for i in 0usize..n {
             if assigned[i] != 0u8 { continue }
             let fi_u32 = wave_fns[i]
-            let w = fn_weight_est(pool, sr, usize.from(fi_u32))
-            if w < min_w { continue }
+            let weight = fn_weight_est(pool, sr, usize.from(fi_u32))
+            if weight < min_w { continue }
             assigned[i] = 1u8
-            let k = pick_lightest_bucket(loads)
-            loads[k] = loads[k] + w
+            let k = pick_lightest_bucket(loads, w)
+            loads[k] = loads[k] + weight
             if k == 0usize {
                 Vec.push(inout b0, fi_u32)
             } else if k == 1usize {
@@ -25861,46 +25874,157 @@ fn emit_fn_wave_parallel(
     var r6 = empty_native_chunk(base_label_count)
     var r7 = empty_native_chunk(base_label_count)
 
-    scope |s| {
-        let t1 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
-            emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b1, base_label_count)
-        })
-        let t2 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
-            emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b2, base_label_count)
-        })
-        let t3 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
-            emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b3, base_label_count)
-        })
-        let t4 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
-            emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b4, base_label_count)
-        })
-        let t5 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
-            emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b5, base_label_count)
-        })
-        let t6 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
-            emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b6, base_label_count)
-        })
-        let t7 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
-            emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b7, base_label_count)
-        })
-        r0 = emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b0, base_label_count)
-        r1 = Task.join(move t1)
-        r2 = Task.join(move t2)
-        r3 = Task.join(move t3)
-        r4 = Task.join(move t4)
-        r5 = Task.join(move t5)
-        r6 = Task.join(move t6)
-        r7 = Task.join(move t7)
+    if w == 2usize {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b1, base_label_count)
+            })
+            r0 = emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b0, base_label_count)
+            r1 = Task.join(move t1)
+        }
+    } else if w == 3usize {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b1, base_label_count)
+            })
+            let t2 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b2, base_label_count)
+            })
+            r0 = emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b0, base_label_count)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+        }
+    } else if w == 4usize {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b1, base_label_count)
+            })
+            let t2 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b2, base_label_count)
+            })
+            let t3 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b3, base_label_count)
+            })
+            r0 = emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b0, base_label_count)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+            r3 = Task.join(move t3)
+        }
+    } else if w == 5usize {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b1, base_label_count)
+            })
+            let t2 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b2, base_label_count)
+            })
+            let t3 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b3, base_label_count)
+            })
+            let t4 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b4, base_label_count)
+            })
+            r0 = emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b0, base_label_count)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+            r3 = Task.join(move t3)
+            r4 = Task.join(move t4)
+        }
+    } else if w == 6usize {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b1, base_label_count)
+            })
+            let t2 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b2, base_label_count)
+            })
+            let t3 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b3, base_label_count)
+            })
+            let t4 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b4, base_label_count)
+            })
+            let t5 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b5, base_label_count)
+            })
+            r0 = emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b0, base_label_count)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+            r3 = Task.join(move t3)
+            r4 = Task.join(move t4)
+            r5 = Task.join(move t5)
+        }
+    } else if w == 7usize {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b1, base_label_count)
+            })
+            let t2 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b2, base_label_count)
+            })
+            let t3 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b3, base_label_count)
+            })
+            let t4 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b4, base_label_count)
+            })
+            let t5 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b5, base_label_count)
+            })
+            let t6 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b6, base_label_count)
+            })
+            r0 = emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b0, base_label_count)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+            r3 = Task.join(move t3)
+            r4 = Task.join(move t4)
+            r5 = Task.join(move t5)
+            r6 = Task.join(move t6)
+        }
+    } else {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b1, base_label_count)
+            })
+            let t2 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b2, base_label_count)
+            })
+            let t3 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b3, base_label_count)
+            })
+            let t4 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b4, base_label_count)
+            })
+            let t5 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b5, base_label_count)
+            })
+            let t6 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b6, base_label_count)
+            })
+            let t7 = Scope.spawn(inout s, par || -> NativeChunkResult needs Alloc {
+                emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b7, base_label_count)
+            })
+            r0 = emit_fn_wave_chunk(em, pool, sr, rm, strings, inline_info, b0, base_label_count)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+            r3 = Task.join(move t3)
+            r4 = Task.join(move t4)
+            r5 = Task.join(move t5)
+            r6 = Task.join(move t6)
+            r7 = Task.join(move t7)
+        }
     }
 
     if !merge_native_chunk(inout em, sr, move r0, shared_rodata_base, inout diags) { return false }
     if !merge_native_chunk(inout em, sr, move r1, shared_rodata_base, inout diags) { return false }
-    if !merge_native_chunk(inout em, sr, move r2, shared_rodata_base, inout diags) { return false }
-    if !merge_native_chunk(inout em, sr, move r3, shared_rodata_base, inout diags) { return false }
-    if !merge_native_chunk(inout em, sr, move r4, shared_rodata_base, inout diags) { return false }
-    if !merge_native_chunk(inout em, sr, move r5, shared_rodata_base, inout diags) { return false }
-    if !merge_native_chunk(inout em, sr, move r6, shared_rodata_base, inout diags) { return false }
-    merge_native_chunk(inout em, sr, move r7, shared_rodata_base, inout diags)
+    if (w >= 3usize) and (!merge_native_chunk(inout em, sr, move r2, shared_rodata_base, inout diags)) { return false }
+    if (w >= 4usize) and (!merge_native_chunk(inout em, sr, move r3, shared_rodata_base, inout diags)) { return false }
+    if (w >= 5usize) and (!merge_native_chunk(inout em, sr, move r4, shared_rodata_base, inout diags)) { return false }
+    if (w >= 6usize) and (!merge_native_chunk(inout em, sr, move r5, shared_rodata_base, inout diags)) { return false }
+    if (w >= 7usize) and (!merge_native_chunk(inout em, sr, move r6, shared_rodata_base, inout diags)) { return false }
+    if (w >= 8usize) and (!merge_native_chunk(inout em, sr, move r7, shared_rodata_base, inout diags)) { return false }
+    true
 }
 
 fn emit_program_native_elf64_for_os_with_dce(
@@ -25993,8 +26117,12 @@ fn emit_program_native_elf64_for_os_with_dce_parallel(
     in sm: source.SourceMap,
     target_os: u8,
     in link_opts: NativeLinkOptions,
+    jobs: u32,
     inout diags: diag.DiagBag,
 ) -> Vec[u8] needs Alloc, Tasks {
+    if jobs == 1u32 {
+        return emit_program_native_elf64_for_os_with_dce(pool, strings, sr, rm, dce, sm, target_os, link_opts, inout diags)
+    }
     let fn_count = Vec.len(sr.fns)
     var live_count: usize = 0usize
     for fi in 0usize..fn_count {
@@ -26040,7 +26168,7 @@ fn emit_program_native_elf64_for_os_with_dce_parallel(
         emitted_fns[fi] = 1u8
         Vec.push(inout wave_fns, u32.trunc(fi))
     }
-    if !emit_fn_wave_parallel(inout em, pool, sr, rm, strings, inline_info, wave_fns, inout diags) {
+    if !emit_fn_wave_parallel(inout em, pool, sr, rm, strings, inline_info, wave_fns, jobs, inout diags) {
         return Vec.[u8].new()
     }
     if !emit_post_wave0_stubs(inout em, pool, sr, rm, strings, dce, inout diags) {
@@ -26078,7 +26206,7 @@ fn emit_program_native_elf64_for_os_with_dce_parallel(
         }
         if Vec.len(wave_fns) > 0usize {
             emitted_any = true
-            if !emit_fn_wave_parallel(inout em, pool, sr, rm, strings, inline_info, wave_fns, inout diags) {
+            if !emit_fn_wave_parallel(inout em, pool, sr, rm, strings, inline_info, wave_fns, jobs, inout diags) {
                 return Vec.[u8].new()
             }
         }
@@ -26173,19 +26301,36 @@ fn emit_program_native_elf64_for_os_filtered_parallel(
     in sm: source.SourceMap,
     target_os: u8,
     in link_opts: NativeLinkOptions,
+    jobs: u32,
     inout diags: diag.DiagBag,
 ) -> Vec[u8] needs Alloc, Tasks {
+    if jobs == 1u32 {
+        return emit_program_native_elf64_for_os_filtered(pool, strings, sr, sm, target_os, link_opts, inout diags)
+    }
     if !validate_native_main_fn(sr, inout diags) {
         return Vec.[u8].new()
     }
     let dce = emit_native_dce.compute_dce_reachability(pool, sr, emit_native_dce.DCE_MODE_EXECUTABLE)
     if dce.has_spirv_kernels {
         let live_mask = emit_native_dce.build_rvsdg_live_mask(dce)
-        let rm = rvsdg.build_and_optimize_filtered_parallel(pool, strings, sr, Vec.as_slice(live_mask))
-        return emit_program_native_elf64_for_os_with_dce_parallel(pool, strings, sr, rm, dce, sm, target_os, link_opts, inout diags)
+        let rm = rvsdg.build_and_optimize_filtered_parallel_with_jobs(pool, strings, sr, Vec.as_slice(live_mask), jobs)
+        return emit_program_native_elf64_for_os_with_dce_parallel(pool, strings, sr, rm, dce, sm, target_os, link_opts, jobs, inout diags)
     }
-    let rm = rvsdg.build_and_optimize_filtered_parallel(pool, strings, sr, Vec.as_slice(dce.fns))
-    emit_program_native_elf64_for_os_with_dce_parallel(pool, strings, sr, rm, dce, sm, target_os, link_opts, inout diags)
+    let rm = rvsdg.build_and_optimize_filtered_parallel_with_jobs(pool, strings, sr, Vec.as_slice(dce.fns), jobs)
+    emit_program_native_elf64_for_os_with_dce_parallel(pool, strings, sr, rm, dce, sm, target_os, link_opts, jobs, inout diags)
+}
+
+// Emits a Linux x86-64 ELF64 executable using parallel DCE-filtered RVSDG bounded by jobs.
+pub fn emit_program_native_elf64_with_options_sm_filtered_parallel_with_jobs(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in sm: source.SourceMap,
+    in link_opts: NativeLinkOptions,
+    jobs: u32,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc, Tasks {
+    emit_program_native_elf64_for_os_filtered_parallel(pool, strings, sr, sm, emit_native_model.TARGET_OS_LINUX, link_opts, jobs, inout diags)
 }
 
 // Emits a Linux x86-64 ELF64 executable using parallel DCE-filtered RVSDG lowering.
@@ -26197,7 +26342,20 @@ pub fn emit_program_native_elf64_with_options_sm_filtered_parallel(
     in link_opts: NativeLinkOptions,
     inout diags: diag.DiagBag,
 ) -> Vec[u8] needs Alloc, Tasks {
-    emit_program_native_elf64_for_os_filtered_parallel(pool, strings, sr, sm, emit_native_model.TARGET_OS_LINUX, link_opts, inout diags)
+    emit_program_native_elf64_with_options_sm_filtered_parallel_with_jobs(pool, strings, sr, sm, link_opts, 0u32, inout diags)
+}
+
+// Emits a FreeBSD x86-64 ELF64 executable using parallel DCE-filtered RVSDG bounded by jobs.
+pub fn emit_program_native_freebsd_elf64_with_options_sm_filtered_parallel_with_jobs(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in sm: source.SourceMap,
+    in link_opts: NativeLinkOptions,
+    jobs: u32,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc, Tasks {
+    emit_program_native_elf64_for_os_filtered_parallel(pool, strings, sr, sm, emit_native_model.TARGET_OS_FREEBSD, link_opts, jobs, inout diags)
 }
 
 // Emits a FreeBSD x86-64 ELF64 executable using parallel DCE-filtered RVSDG lowering.
@@ -26209,7 +26367,7 @@ pub fn emit_program_native_freebsd_elf64_with_options_sm_filtered_parallel(
     in link_opts: NativeLinkOptions,
     inout diags: diag.DiagBag,
 ) -> Vec[u8] needs Alloc, Tasks {
-    emit_program_native_elf64_for_os_filtered_parallel(pool, strings, sr, sm, emit_native_model.TARGET_OS_FREEBSD, link_opts, inout diags)
+    emit_program_native_freebsd_elf64_with_options_sm_filtered_parallel_with_jobs(pool, strings, sr, sm, link_opts, 0u32, inout diags)
 }
 
 // Emits a Linux x86-64 ELF64 executable with custom link options and SourceMap for DWARF v5 debug info.
@@ -26498,6 +26656,27 @@ test "parallel native emitter produces deterministic ELF64 with rodata drop task
     assert(!diag.has_errors(sdiags))
     assert(Vec.len(elf_serial) >= 4096usize)
     assert((elf_serial[0usize] == 0x7Fu8) and (elf_serial[1usize] == 'E') and (elf_serial[2usize] == 'L') and (elf_serial[3usize] == 'F'))
+
+    // Verify parameterized job counts 1..8 and clamped 16 emit valid deterministic ELF64 images.
+    let job_counts: [u32; 9] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 16u32]
+    for ji in 0usize..9usize {
+        let j = job_counts[ji]
+        var jdiags = diag.new()
+        let ej1 = emit_program_native_elf64_with_options_sm_filtered_parallel_with_jobs(pool, strings, sr, sm, opts, j, inout jdiags)
+        let ej2 = emit_program_native_elf64_with_options_sm_filtered_parallel_with_jobs(pool, strings, sr, sm, opts, j, inout jdiags)
+        assert(!diag.has_errors(jdiags))
+        assert(Vec.len(ej1) >= 4096usize)
+        assert(Vec.len(ej1) == Vec.len(ej2))
+        for bi in 0usize..Vec.len(ej1) {
+            assert(ej1[bi] == ej2[bi])
+        }
+        if j == 1u32 {
+            assert(Vec.len(ej1) == Vec.len(elf_serial))
+            for bi in 0usize..Vec.len(elf_serial) {
+                assert(ej1[bi] == elf_serial[bi])
+            }
+        }
+    }
 
     // Verify dynamic ELF64 emission with @extern("C"), CFn.from_fn, and imported inlineable helpers.
     var dyn_src = String.with_capacity(16384usize)

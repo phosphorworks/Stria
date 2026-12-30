@@ -447,6 +447,30 @@ pub fn emit_native_bytes(
     emit_native_bytes_with_options(pool, strings, sr, target_triple, emit_obj, default_opts, inout diags)
 }
 
+// Emits native output using parallel DCE-filtered RVSDG bounded by jobs (0 auto, 1 serial).
+pub fn emit_native_bytes_with_options_sm_parallel_with_jobs(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in sm: source.SourceMap,
+    target_triple: Str,
+    emit_obj: bool,
+    in link_opts: emit_native.NativeLinkOptions,
+    jobs: u32,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc, Tasks {
+    if jobs == 1u32 {
+        return emit_native_bytes_with_options_sm(pool, strings, sr, sm, target_triple, emit_obj, link_opts, inout diags)
+    }
+    if (!emit_obj) and (target_triple == "x86_64-linux-elf") {
+        return emit_native.emit_program_native_elf64_with_options_sm_filtered_parallel_with_jobs(pool, strings, sr, sm, link_opts, jobs, inout diags)
+    }
+    if (!emit_obj) and (target_triple == "x86_64-freebsd-elf") {
+        return emit_native.emit_program_native_freebsd_elf64_with_options_sm_filtered_parallel_with_jobs(pool, strings, sr, sm, link_opts, jobs, inout diags)
+    }
+    emit_native_bytes_with_options_sm(pool, strings, sr, sm, target_triple, emit_obj, link_opts, inout diags)
+}
+
 // Emits native output using parallel DCE-filtered RVSDG for x86-64 ELF64 executables.
 pub fn emit_native_bytes_with_options_sm_parallel(
     in pool: ast.AstPool,
@@ -458,13 +482,7 @@ pub fn emit_native_bytes_with_options_sm_parallel(
     in link_opts: emit_native.NativeLinkOptions,
     inout diags: diag.DiagBag,
 ) -> Vec[u8] needs Alloc, Tasks {
-    if (!emit_obj) and (target_triple == "x86_64-linux-elf") {
-        return emit_native.emit_program_native_elf64_with_options_sm_filtered_parallel(pool, strings, sr, sm, link_opts, inout diags)
-    }
-    if (!emit_obj) and (target_triple == "x86_64-freebsd-elf") {
-        return emit_native.emit_program_native_freebsd_elf64_with_options_sm_filtered_parallel(pool, strings, sr, sm, link_opts, inout diags)
-    }
-    emit_native_bytes_with_options_sm(pool, strings, sr, sm, target_triple, emit_obj, link_opts, inout diags)
+    emit_native_bytes_with_options_sm_parallel_with_jobs(pool, strings, sr, sm, target_triple, emit_obj, link_opts, 0u32, inout diags)
 }
 
 pub fn emit_native_staticlib_bytes(
@@ -626,16 +644,17 @@ fn compile_c11_output(
     release_mode: bool,
     keep_c: bool,
     symbols: bool,
+    jobs: u32,
     inout diags: diag.DiagBag,
     inout err_out: String,
 ) -> bool needs Alloc, Tasks {
-    let rm = rvsdg.build_and_optimize_parallel(pool, strings, sr)
+    let rm = rvsdg.build_and_optimize_parallel_with_jobs(pool, strings, sr, jobs)
     let prefix = derive_export_prefix(prog)
     let lib_mode = emit_kind != EMIT_EXE
     let c_code = if lib_mode {
-        emit_c.emit_program_c11_lib_parallel(pool, strings, sr, rm, sm, String.as_str(prefix), inout diags)
+        emit_c.emit_program_c11_lib_parallel_with_jobs(pool, strings, sr, rm, sm, String.as_str(prefix), jobs, inout diags)
     } else {
-        emit_c.emit_program_c11_parallel(pool, strings, sr, rm, sm, inout diags)
+        emit_c.emit_program_c11_parallel_with_jobs(pool, strings, sr, rm, sm, jobs, inout diags)
     }
     var header_code = String.new()
     if has_header and (!diag.has_errors(diags)) {
@@ -1218,6 +1237,7 @@ fn build_single_artifact(
     no_cache: bool,
     incremental: bool,
     cache_stats: bool,
+    jobs: u32,
     in load_opts: modules.LoadOptions,
 ) -> i32 needs Alloc, Tasks {
     let mode_cnt: u8 = (if emit_obj { 1u8 } else { 0u8 }) + (if emit_staticlib { 1u8 } else { 0u8 }) +
@@ -1299,7 +1319,7 @@ fn build_single_artifact(
     var diags = diag.new()
     var pool = ast.new()
 
-    let prog = modules.load_program_with_options_parallel(input_path, load_opts, inout sm, inout strings, inout pool, inout diags)
+    let prog = modules.load_program_with_options_parallel_with_jobs(input_path, load_opts, jobs, inout sm, inout strings, inout pool, inout diags)
     if diag.has_errors(diags) or (prog.entry_module_id == modules.INVALID_MOD) {
         let report = diag.render_human(diags, sm)
         let _ = os.write_stderr(String.as_str(report))
@@ -1551,6 +1571,7 @@ fn build_single_artifact(
                 release_mode,
                 keep_c,
                 symbols or debug_info,
+                jobs,
                 inout diags,
                 inout c_err,
             )
@@ -1619,7 +1640,7 @@ fn build_single_artifact(
         var link_opts = emit_native.default_native_link_options()
         link_opts.emit_debug_info = debug_info
         collect_manifest_native_link_libs(prog, inout link_opts.extra_link_libs)
-        emit_native_bytes_with_options_sm_parallel(pool, strings, sr, sm, target_triple, emit_obj, link_opts, inout diags)
+        emit_native_bytes_with_options_sm_parallel_with_jobs(pool, strings, sr, sm, target_triple, emit_obj, link_opts, jobs, inout diags)
     }
     if diag.has_errors(diags) {
         let report = diag.render_human(diags, sm)
@@ -1863,6 +1884,8 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc, Tasks {
     var incremental = false
     var cache_stats = false
     var offline = false
+    var cli_jobs: u32 = 0u32
+    var has_cli_jobs = false
     var overrides = Vec.[lockfile.DepOverride].new()
 
     var i: usize = 2usize
@@ -2031,42 +2054,60 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc, Tasks {
         } else if arg == "--offline" {
             offline = true
             i = i + 1usize
-        } else if arg == "--override" {
-            if (i + 1usize) >= argc {
-                let _ = os.write_stderr("stria build: missing value for '--override'\n")
-                return 1
-            }
-            let parsed = lockfile.parse_dep_override_arg(args[i + 1usize])
-            if !parsed.ok {
-                let msg = String.fmt("stria build: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
-                let _ = os.write_stderr(String.as_str(msg))
-                return 1
-            }
-            lockfile.set_dep_override(inout overrides, parsed.item)
-            i = i + 2usize
-        } else if manifest.starts_with(arg, "--override=") {
-            let val = Slice.sub(arg, 11usize, Slice.len(arg))
-            let parsed = lockfile.parse_dep_override_arg(val)
-            if !parsed.ok {
-                let msg = String.fmt("stria build: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
-                let _ = os.write_stderr(String.as_str(msg))
-                return 1
-            }
-            lockfile.set_dep_override(inout overrides, parsed.item)
-            i = i + 1usize
-        } else if (Slice.len(arg) > 0usize) and (arg[0usize] == '-') {
-            let msg = String.fmt("stria build: unknown flag '{}'\n", arg)
-            let _ = os.write_stderr(String.as_str(msg))
-            return 1
-        } else if !has_input {
-            input_path = arg
-            has_input = true
-            i = i + 1usize
         } else {
-            let msg = String.fmt("stria build: unexpected extra argument '{}'\n", arg)
-            let _ = os.write_stderr(String.as_str(msg))
-            return 1
+            var jobs_err = String.new()
+            let jrc = cli_test.try_parse_jobs_flag(args, i, inout cli_jobs, inout has_cli_jobs, inout jobs_err)
+            if jrc < 0 {
+                let msg = String.fmt("stria build: {}\n", String.as_str(jobs_err))
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            } else if jrc > 0 {
+                i = i + usize.from(jrc)
+            } else if arg == "--override" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("stria build: missing value for '--override'\n")
+                    return 1
+                }
+                let parsed = lockfile.parse_dep_override_arg(args[i + 1usize])
+                if !parsed.ok {
+                    let msg = String.fmt("stria build: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+                lockfile.set_dep_override(inout overrides, parsed.item)
+                i = i + 2usize
+            } else if manifest.starts_with(arg, "--override=") {
+                let val = Slice.sub(arg, 11usize, Slice.len(arg))
+                let parsed = lockfile.parse_dep_override_arg(val)
+                if !parsed.ok {
+                    let msg = String.fmt("stria build: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+                lockfile.set_dep_override(inout overrides, parsed.item)
+                i = i + 1usize
+            } else if (Slice.len(arg) > 0usize) and (arg[0usize] == '-') {
+                let msg = String.fmt("stria build: unknown flag '{}'\n", arg)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            } else if !has_input {
+                input_path = arg
+                has_input = true
+                i = i + 1usize
+            } else {
+                let msg = String.fmt("stria build: unexpected extra argument '{}'\n", arg)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
         }
+    }
+
+    var env_jobs_err = String.new()
+    let (jobs_ok, eff_jobs) = cli_test.resolve_effective_jobs(has_cli_jobs, cli_jobs, inout env_jobs_err)
+    if !jobs_ok {
+        let msg = String.fmt("stria build: {}\n", String.as_str(env_jobs_err))
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
     }
 
     var build_target = target_info.host_target_info()
@@ -2118,6 +2159,7 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc, Tasks {
         no_cache,
         incremental,
         cache_stats,
+        eff_jobs,
         load_opts,
     )
 }
@@ -2135,6 +2177,8 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc, Tasks {
     var cache_dir_arg = ""
     var no_cache = false
     var offline = false
+    var cli_jobs: u32 = 0u32
+    var has_cli_jobs = false
     var overrides = Vec.[lockfile.DepOverride].new()
     var fwd_args = Vec.[String].new()
 
@@ -2215,42 +2259,60 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc, Tasks {
         } else if arg == "--offline" {
             offline = true
             i = i + 1usize
-        } else if arg == "--override" {
-            if (i + 1usize) >= argc {
-                let _ = os.write_stderr("stria run: missing value for '--override'\n")
-                return 1
-            }
-            let parsed = lockfile.parse_dep_override_arg(args[i + 1usize])
-            if !parsed.ok {
-                let msg = String.fmt("stria run: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
-                let _ = os.write_stderr(String.as_str(msg))
-                return 1
-            }
-            lockfile.set_dep_override(inout overrides, parsed.item)
-            i = i + 2usize
-        } else if manifest.starts_with(arg, "--override=") {
-            let val = Slice.sub(arg, 11usize, Slice.len(arg))
-            let parsed = lockfile.parse_dep_override_arg(val)
-            if !parsed.ok {
-                let msg = String.fmt("stria run: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
-                let _ = os.write_stderr(String.as_str(msg))
-                return 1
-            }
-            lockfile.set_dep_override(inout overrides, parsed.item)
-            i = i + 1usize
-        } else if (Slice.len(arg) > 0usize) and (arg[0usize] == '-') {
-            let msg = String.fmt("stria run: unknown flag '{}'\n", arg)
-            let _ = os.write_stderr(String.as_str(msg))
-            return 1
-        } else if !has_input {
-            input_path = arg
-            has_input = true
-            i = i + 1usize
         } else {
-            let msg = String.fmt("stria run: unexpected extra argument '{}'\n", arg)
-            let _ = os.write_stderr(String.as_str(msg))
-            return 1
+            var jobs_err = String.new()
+            let jrc = cli_test.try_parse_jobs_flag(args, i, inout cli_jobs, inout has_cli_jobs, inout jobs_err)
+            if jrc < 0 {
+                let msg = String.fmt("stria run: {}\n", String.as_str(jobs_err))
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            } else if jrc > 0 {
+                i = i + usize.from(jrc)
+            } else if arg == "--override" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("stria run: missing value for '--override'\n")
+                    return 1
+                }
+                let parsed = lockfile.parse_dep_override_arg(args[i + 1usize])
+                if !parsed.ok {
+                    let msg = String.fmt("stria run: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+                lockfile.set_dep_override(inout overrides, parsed.item)
+                i = i + 2usize
+            } else if manifest.starts_with(arg, "--override=") {
+                let val = Slice.sub(arg, 11usize, Slice.len(arg))
+                let parsed = lockfile.parse_dep_override_arg(val)
+                if !parsed.ok {
+                    let msg = String.fmt("stria run: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+                lockfile.set_dep_override(inout overrides, parsed.item)
+                i = i + 1usize
+            } else if (Slice.len(arg) > 0usize) and (arg[0usize] == '-') {
+                let msg = String.fmt("stria run: unknown flag '{}'\n", arg)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            } else if !has_input {
+                input_path = arg
+                has_input = true
+                i = i + 1usize
+            } else {
+                let msg = String.fmt("stria run: unexpected extra argument '{}'\n", arg)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
         }
+    }
+
+    var env_jobs_err = String.new()
+    let (jobs_ok, eff_jobs) = cli_test.resolve_effective_jobs(has_cli_jobs, cli_jobs, inout env_jobs_err)
+    if !jobs_ok {
+        let msg = String.fmt("stria run: {}\n", String.as_str(env_jobs_err))
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
     }
 
     let has_c_only_flags = has_cc or symbols
@@ -2270,7 +2332,7 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc, Tasks {
     var diags = diag.new()
     var pool = ast.new()
 
-    let prog = modules.load_program_with_options_parallel(input_path, load_opts, inout sm, inout strings, inout pool, inout diags)
+    let prog = modules.load_program_with_options_parallel_with_jobs(input_path, load_opts, eff_jobs, inout sm, inout strings, inout pool, inout diags)
     if diag.has_errors(diags) or (prog.entry_module_id == modules.INVALID_MOD) {
         let report = diag.render_human(diags, sm)
         let _ = os.write_stderr(String.as_str(report))
@@ -2390,6 +2452,7 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc, Tasks {
             release_mode,
             false,
             symbols or debug_info,
+            eff_jobs,
             inout diags,
             inout c_err,
         ) {
@@ -2410,7 +2473,7 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc, Tasks {
     } else {
         var link_opts = emit_native.default_native_link_options()
         link_opts.emit_debug_info = debug_info
-        let out_bytes = emit_native_bytes_with_options_sm_parallel(pool, strings, sr, sm, "x86_64-linux-elf", false, link_opts, inout diags)
+        let out_bytes = emit_native_bytes_with_options_sm_parallel_with_jobs(pool, strings, sr, sm, "x86_64-linux-elf", false, link_opts, eff_jobs, inout diags)
         if diag.has_errors(diags) {
             let _ = os.remove_dir_all(tmp_s)
             let report = diag.render_human(diags, sm)
@@ -2497,6 +2560,7 @@ fn run_single_test_target(in opts: cli_test.TestCliOptions) -> i32 needs Alloc, 
             false,
             false,
             false,
+            opts.jobs,
             inout diags,
             inout c_err,
         )
@@ -2513,7 +2577,7 @@ fn run_single_test_target(in opts: cli_test.TestCliOptions) -> i32 needs Alloc, 
         }
     } else {
         let test_link_opts = emit_native.default_native_link_options()
-        let out_bytes = emit_native_bytes_with_options_sm_parallel(pool, strings, prep.sr, sm, "x86_64-linux-elf", false, test_link_opts, inout diags)
+        let out_bytes = emit_native_bytes_with_options_sm_parallel_with_jobs(pool, strings, prep.sr, sm, "x86_64-linux-elf", false, test_link_opts, opts.jobs, inout diags)
         if diag.has_errors(diags) or (Vec.len(out_bytes) == 0usize) {
             let _ = os.remove_dir_all(tmp_s)
             if diag.has_errors(diags) {
@@ -2560,6 +2624,7 @@ fn clone_test_opts_for_input(in opts: cli_test.TestCliOptions, new_input: Str) -
         no_tests_policy: String.from_str(String.as_str(opts.no_tests_policy)),
         has_no_tests_cli: opts.has_no_tests_cli,
         offline: opts.offline,
+        jobs: opts.jobs,
         overrides: move ovs,
         target: opts.target,
     }

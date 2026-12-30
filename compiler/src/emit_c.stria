@@ -8278,10 +8278,21 @@ fn empty_emit_c_chunk() -> EmitCChunkResult needs Alloc {
     }
 }
 
-fn compute_weighted_fn_splits_8(
+fn effective_worker_count(jobs: u32) -> usize {
+    if jobs == 0u32 {
+        8usize
+    } else if jobs > 8u32 {
+        8usize
+    } else {
+        usize.from(jobs)
+    }
+}
+
+fn compute_weighted_fn_splits(
     in pool: ast.AstPool,
     in sr: sema.SemaResult,
     in work_fns: Vec[u32],
+    chunk_count: usize,
     inout bounds: Vec[usize],
 ) needs Alloc {
     let n = Vec.len(work_fns)
@@ -8302,8 +8313,9 @@ fn compute_weighted_fn_splits_8(
         Vec.push(inout prefix, total_w)
     }
     var cur: usize = 0usize
-    for k in 1usize..8usize {
-        let target = (total_w * u64.from(k)) / 8u64
+    let denom = u64.from(chunk_count)
+    for k in 1usize..chunk_count {
+        let target = (total_w * u64.from(k)) / denom
         loop {
             if (cur >= n) or (prefix[cur] >= target) {
                 break
@@ -8377,6 +8389,7 @@ fn emit_fn_bodies_parallel(
     in rm: rvsdg.RvsdgModule,
     in sm: source.SourceMap,
     in strings: intern.StringInterner,
+    jobs: u32,
     inout diags: diag.DiagBag,
 ) needs Alloc, Tasks {
     let fn_count = Vec.len(sr.fns)
@@ -8393,7 +8406,8 @@ fn emit_fn_bodies_parallel(
     }
 
     let n = Vec.len(work_fns)
-    if n < 32usize {
+    let w = effective_worker_count(jobs)
+    if (w <= 1usize) or (n < 32usize) {
         var body_code = String.with_capacity(4096usize)
         for idx in 0usize..n {
             let fi = usize.from(work_fns[idx])
@@ -8404,17 +8418,17 @@ fn emit_fn_bodies_parallel(
         return
     }
 
-    var bounds = Vec.[usize].with_capacity(9usize)
-    compute_weighted_fn_splits_8(pool, sr, work_fns, inout bounds)
+    var bounds = Vec.[usize].with_capacity(w + 1usize)
+    compute_weighted_fn_splits(pool, sr, work_fns, w, inout bounds)
     let c0 = bounds[0usize]
     let c1 = bounds[1usize]
-    let c2 = bounds[2usize]
-    let c3 = bounds[3usize]
-    let c4 = bounds[4usize]
-    let c5 = bounds[5usize]
-    let c6 = bounds[6usize]
-    let c7 = bounds[7usize]
-    let c8 = bounds[8usize]
+    let c2 = if w >= 2usize { bounds[2usize] } else { n }
+    let c3 = if w >= 3usize { bounds[3usize] } else { n }
+    let c4 = if w >= 4usize { bounds[4usize] } else { n }
+    let c5 = if w >= 5usize { bounds[5usize] } else { n }
+    let c6 = if w >= 6usize { bounds[6usize] } else { n }
+    let c7 = if w >= 7usize { bounds[7usize] } else { n }
+    let c8 = if w >= 8usize { bounds[8usize] } else { n }
 
     var r0 = empty_emit_c_chunk()
     var r1 = empty_emit_c_chunk()
@@ -8425,36 +8439,146 @@ fn emit_fn_bodies_parallel(
     var r6 = empty_emit_c_chunk()
     var r7 = empty_emit_c_chunk()
 
-    scope |s| {
-        let t1 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
-            emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c1, c2, 1000000u32)
-        })
-        let t2 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
-            emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c2, c3, 2000000u32)
-        })
-        let t3 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
-            emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c3, c4, 3000000u32)
-        })
-        let t4 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
-            emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c4, c5, 4000000u32)
-        })
-        let t5 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
-            emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c5, c6, 5000000u32)
-        })
-        let t6 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
-            emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c6, c7, 6000000u32)
-        })
-        let t7 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
-            emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c7, c8, 7000000u32)
-        })
-        r0 = emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c0, c1, 0u32)
-        r1 = Task.join(move t1)
-        r2 = Task.join(move t2)
-        r3 = Task.join(move t3)
-        r4 = Task.join(move t4)
-        r5 = Task.join(move t5)
-        r6 = Task.join(move t6)
-        r7 = Task.join(move t7)
+    if w == 2usize {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c1, c2, 1000000u32)
+            })
+            r0 = emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c0, c1, 0u32)
+            r1 = Task.join(move t1)
+        }
+    } else if w == 3usize {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c1, c2, 1000000u32)
+            })
+            let t2 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c2, c3, 2000000u32)
+            })
+            r0 = emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c0, c1, 0u32)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+        }
+    } else if w == 4usize {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c1, c2, 1000000u32)
+            })
+            let t2 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c2, c3, 2000000u32)
+            })
+            let t3 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c3, c4, 3000000u32)
+            })
+            r0 = emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c0, c1, 0u32)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+            r3 = Task.join(move t3)
+        }
+    } else if w == 5usize {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c1, c2, 1000000u32)
+            })
+            let t2 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c2, c3, 2000000u32)
+            })
+            let t3 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c3, c4, 3000000u32)
+            })
+            let t4 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c4, c5, 4000000u32)
+            })
+            r0 = emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c0, c1, 0u32)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+            r3 = Task.join(move t3)
+            r4 = Task.join(move t4)
+        }
+    } else if w == 6usize {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c1, c2, 1000000u32)
+            })
+            let t2 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c2, c3, 2000000u32)
+            })
+            let t3 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c3, c4, 3000000u32)
+            })
+            let t4 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c4, c5, 4000000u32)
+            })
+            let t5 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c5, c6, 5000000u32)
+            })
+            r0 = emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c0, c1, 0u32)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+            r3 = Task.join(move t3)
+            r4 = Task.join(move t4)
+            r5 = Task.join(move t5)
+        }
+    } else if w == 7usize {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c1, c2, 1000000u32)
+            })
+            let t2 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c2, c3, 2000000u32)
+            })
+            let t3 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c3, c4, 3000000u32)
+            })
+            let t4 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c4, c5, 4000000u32)
+            })
+            let t5 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c5, c6, 5000000u32)
+            })
+            let t6 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c6, c7, 6000000u32)
+            })
+            r0 = emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c0, c1, 0u32)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+            r3 = Task.join(move t3)
+            r4 = Task.join(move t4)
+            r5 = Task.join(move t5)
+            r6 = Task.join(move t6)
+        }
+    } else {
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c1, c2, 1000000u32)
+            })
+            let t2 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c2, c3, 2000000u32)
+            })
+            let t3 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c3, c4, 3000000u32)
+            })
+            let t4 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c4, c5, 4000000u32)
+            })
+            let t5 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c5, c6, 5000000u32)
+            })
+            let t6 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c6, c7, 6000000u32)
+            })
+            let t7 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+                emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c7, c8, 7000000u32)
+            })
+            r0 = emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c0, c1, 0u32)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+            r3 = Task.join(move t3)
+            r4 = Task.join(move t4)
+            r5 = Task.join(move t5)
+            r6 = Task.join(move t6)
+            r7 = Task.join(move t7)
+        }
     }
 
     let add_bytes = String.len(r0.out) + String.len(r1.out) + String.len(r2.out) + String.len(r3.out) +
@@ -8462,12 +8586,12 @@ fn emit_fn_bodies_parallel(
     String.reserve(inout em.out, add_bytes)
     append_emit_c_chunk(inout em, r0, inout diags)
     append_emit_c_chunk(inout em, r1, inout diags)
-    append_emit_c_chunk(inout em, r2, inout diags)
-    append_emit_c_chunk(inout em, r3, inout diags)
-    append_emit_c_chunk(inout em, r4, inout diags)
-    append_emit_c_chunk(inout em, r5, inout diags)
-    append_emit_c_chunk(inout em, r6, inout diags)
-    append_emit_c_chunk(inout em, r7, inout diags)
+    if w >= 3usize { append_emit_c_chunk(inout em, r2, inout diags) }
+    if w >= 4usize { append_emit_c_chunk(inout em, r3, inout diags) }
+    if w >= 5usize { append_emit_c_chunk(inout em, r4, inout diags) }
+    if w >= 6usize { append_emit_c_chunk(inout em, r5, inout diags) }
+    if w >= 7usize { append_emit_c_chunk(inout em, r6, inout diags) }
+    if w >= 8usize { append_emit_c_chunk(inout em, r7, inout diags) }
     em.indfor_next_id = 8000000u32
 }
 
@@ -9159,15 +9283,19 @@ pub fn emit_program_c11_lib(
     emit_c_model.into_output(move em)
 }
 
-// Emits standalone C11 code with function bodies lowered across worker tasks.
-pub fn emit_program_c11_parallel(
+// Emits standalone C11 code with function bodies lowered across worker tasks bounded by jobs.
+pub fn emit_program_c11_parallel_with_jobs(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     in sr: sema.SemaResult,
     in rm: rvsdg.RvsdgModule,
     in sm: source.SourceMap,
+    jobs: u32,
     inout diags: diag.DiagBag,
 ) -> String needs Alloc, Tasks {
+    if jobs == 1u32 {
+        return emit_program_c11(pool, strings, sr, rm, sm, inout diags)
+    }
     var em = emit_c_model.new_emitter_with_capacity(262144usize)
     emit_c_model.analyze_program_metadata(inout em, pool, sr)
     emit_c_runtime.emit_prelude(inout em, sr)
@@ -9182,23 +9310,39 @@ pub fn emit_program_c11_parallel(
     emit_c_types.emit_concurrency_helpers(inout em, sr, strings)
     emit_c_types.emit_with_alloc_trampolines(inout em, sr, strings)
     let prefix_end = String.len(em.out)
-    emit_fn_bodies_parallel(inout em, pool, sr, rm, sm, strings, inout diags)
+    emit_fn_bodies_parallel(inout em, pool, sr, rm, sm, strings, jobs, inout diags)
     emit_lambda_bodies(inout em, pool, sr, rm, sm, strings, inout diags)
     finalize_c11_sections(inout em, prefix_end)
     emit_c_types.emit_main_wrapper(inout em, sr, strings)
     emit_c_model.into_output(move em)
 }
 
-// Emits library C11 code with function bodies lowered across worker tasks.
-pub fn emit_program_c11_lib_parallel(
+// Emits standalone C11 code with function bodies lowered across worker tasks.
+pub fn emit_program_c11_parallel(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
+    inout diags: diag.DiagBag,
+) -> String needs Alloc, Tasks {
+    emit_program_c11_parallel_with_jobs(pool, strings, sr, rm, sm, 0u32, inout diags)
+}
+
+// Emits library C11 code with function bodies lowered across worker tasks bounded by jobs.
+pub fn emit_program_c11_lib_parallel_with_jobs(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     in sr: sema.SemaResult,
     in rm: rvsdg.RvsdgModule,
     in sm: source.SourceMap,
     export_prefix: Str,
+    jobs: u32,
     inout diags: diag.DiagBag,
 ) -> String needs Alloc, Tasks {
+    if jobs == 1u32 {
+        return emit_program_c11_lib(pool, strings, sr, rm, sm, export_prefix, inout diags)
+    }
     var em = emit_c_model.new_emitter_with_capacity(262144usize)
     em.library_mode = true
     em.export_prefix = String.from_str(export_prefix)
@@ -9215,11 +9359,24 @@ pub fn emit_program_c11_lib_parallel(
     emit_c_types.emit_concurrency_helpers(inout em, sr, strings)
     emit_c_types.emit_with_alloc_trampolines(inout em, sr, strings)
     let prefix_end = String.len(em.out)
-    emit_fn_bodies_parallel(inout em, pool, sr, rm, sm, strings, inout diags)
+    emit_fn_bodies_parallel(inout em, pool, sr, rm, sm, strings, jobs, inout diags)
     emit_lambda_bodies(inout em, pool, sr, rm, sm, strings, inout diags)
     finalize_c11_sections(inout em, prefix_end)
     emit_c_header.emit_c_library_exports(inout em, pool, sr, strings, inout diags)
     emit_c_model.into_output(move em)
+}
+
+// Emits library C11 code with function bodies lowered across worker tasks.
+pub fn emit_program_c11_lib_parallel(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
+    export_prefix: Str,
+    inout diags: diag.DiagBag,
+) -> String needs Alloc, Tasks {
+    emit_program_c11_lib_parallel_with_jobs(pool, strings, sr, rm, sm, export_prefix, 0u32, inout diags)
 }
 
 test "c11 string escaping protects trigraphs and uses 3-digit octal" {
@@ -9285,6 +9442,17 @@ test "parallel c11 emitter produces deterministic output across repeated runs" {
     let lib_p = emit_program_c11_lib_parallel(pool, strings, sr, rm, sm, "c_par", inout diags)
     assert(!diag.has_errors(diags))
     assert(String.as_str(lib_p) == String.as_str(lib_s))
+
+    // Verify parameterized job counts 1..8 and clamped 16 emit byte-identical C11 output.
+    let job_counts: [u32; 9] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 16u32]
+    for ji in 0usize..9usize {
+        let cj = emit_program_c11_parallel_with_jobs(pool, strings, sr, rm, sm, job_counts[ji], inout diags)
+        assert(!diag.has_errors(diags))
+        assert(String.as_str(cj) == String.as_str(c_serial))
+        let lj = emit_program_c11_lib_parallel_with_jobs(pool, strings, sr, rm, sm, "c_par", job_counts[ji], inout diags)
+        assert(!diag.has_errors(diags))
+        assert(String.as_str(lj) == String.as_str(lib_s))
+    }
 
     // Verify independent for loops across multiple chunks emit distinct worker ids deterministically.
     var ind_src = String.with_capacity(8192usize)
