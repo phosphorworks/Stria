@@ -830,9 +830,10 @@ TEST(SelfHostToolingTest, LspEndToEndSession)
         EXPECT_TRUE(defProv != nullptr && defProv->kind == JsonValue::Kind::Bool && defProv->boolVal);
         EXPECT_TRUE(symProv != nullptr && symProv->kind == JsonValue::Kind::Bool && symProv->boolVal);
         EXPECT_TRUE(fmtProv != nullptr && fmtProv->kind == JsonValue::Kind::Bool && fmtProv->boolVal);
-        EXPECT_TRUE(trig != nullptr && trig->kind == JsonValue::Kind::Array && trig->arrVal.size() == 2U
+        EXPECT_TRUE(trig != nullptr && trig->kind == JsonValue::Kind::Array && trig->arrVal.size() == 3U
                     && trig->arrVal[0].kind == JsonValue::Kind::String && trig->arrVal[0].strVal == "."
-                    && trig->arrVal[1].kind == JsonValue::Kind::String && trig->arrVal[1].strVal == "/");
+                    && trig->arrVal[1].kind == JsonValue::Kind::String && trig->arrVal[1].strVal == "/"
+                    && trig->arrVal[2].kind == JsonValue::Kind::String && trig->arrVal[2].strVal == "@");
     }
 
     // Verify that the server emits publishDiagnostics notifications and clears diagnostics on didClose.

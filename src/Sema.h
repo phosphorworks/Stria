@@ -417,12 +417,37 @@ inline constexpr CapId kCapRng = 6;
 inline constexpr CapId kCapFfi = 7;
 inline constexpr CapId kFirstUserCap = 8;
 
+enum class StorageImageFormat : uint8_t {
+    Rgba8 = 0,
+    Rgba8Snorm,
+    Rgba16f,
+    Rgba32f,
+    R32f,
+    Rg32f,
+    R32u,
+    Rgba8u,
+    Rgba16u,
+    Rgba32u,
+    R32i,
+    Rgba8i,
+    Rgba16i,
+    Rgba32i,
+};
+
+inline constexpr uint8_t kStorageImageReadOnly = 1U << 0U;
+inline constexpr uint8_t kStorageImageWriteOnly = 1U << 1U;
+
 struct FnParamInfo
 {
     SymId name = kInvalidSym;
     TypeId type = kErrorType;
     ParamMode mode = ParamMode::In;
     uint32_t localId = 0;
+    StorageImageFormat imageFormat = StorageImageFormat::Rgba8;
+    uint8_t imageAccessFlags = 0;
+    bool hasImageFormat = false;
+    bool readsStorageImage = false;
+    bool writesStorageImage = false;
 };
 
 // Returns true when a parameter passes by pointer in C11 and keeps ownership in the caller.
@@ -611,26 +636,6 @@ enum class FragmentDepthMode : uint8_t {
     Unchanged,
 };
 
-enum class StorageImageFormat : uint8_t {
-    Rgba8 = 0,
-    Rgba8Snorm,
-    Rgba16f,
-    Rgba32f,
-    R32f,
-    Rg32f,
-    R32u,
-    Rgba8u,
-    Rgba16u,
-    Rgba32u,
-    R32i,
-    Rgba8i,
-    Rgba16i,
-    Rgba32i,
-};
-
-inline constexpr uint8_t kStorageImageReadOnly = 1U << 0U;
-inline constexpr uint8_t kStorageImageWriteOnly = 1U << 1U;
-
 inline constexpr uint8_t kDescArrayNone = 0U;
 inline constexpr uint8_t kDescArrayFixed = 1U;
 inline constexpr uint8_t kDescArrayRuntime = 2U;
@@ -693,64 +698,6 @@ struct KernelParamBinding
     uint32_t descriptorArrayLen = 0;
 };
 
-struct KernelInfo
-{
-    uint32_t fnIdx = 0;
-    ShaderStage stage = ShaderStage::Compute;
-    uint32_t wgX = 64;
-    uint32_t wgY = 1;
-    uint32_t wgZ = 1;
-    KernelFpMode fpMode = KernelFpMode::Exact;
-    bool earlyFragmentTests = false;
-    FragmentDepthMode depthMode = FragmentDepthMode::None;
-    bool hasGlobalId = false;
-    bool globalIdIsVec3 = false;
-    uint32_t globalIdParamIdx = 0;
-    bool hasPushConstant = false;
-    uint32_t pushParamIdx = 0;
-    TypeId pushType = kErrorType;
-    uint64_t pushSizeBytes = 0;
-    TypeId returnType = kUnitType;
-    bool returnIsStruct = false;
-    bool usesWorkgroupOrSync = false;
-    std::vector<uint32_t> workgroupLocals;
-    std::vector<KernelParamBinding> bindings;
-    std::vector<ShaderOutputField> outputs;
-};
-
-struct FnDeclInfo
-{
-    SymId name = kInvalidSym;
-    NodeId declNode = kInvalidNode;
-    uint32_t moduleId = 0;
-    std::vector<FnParamInfo> params;
-    TypeId returnType = kUnitType;
-    std::vector<CapId> needsCaps;
-    std::vector<TypeId> failTypes;
-    TypeId errorType = kErrorType;
-    bool isPub = false;
-    bool hasBody = false;
-    bool isGenericInst = false;
-    bool isImplMethod = false;
-    TypeId implOwnerType = kErrorType;
-    bool isExternC = false;
-    bool isFromHeader = false;
-    bool isVariadic = false;
-    bool isCppBridge = false;
-    uint32_t cppBridgeIdx = 0;
-    bool isOverlayWrapper = false;
-    uint32_t overlayWrapperIdx = 0;
-    bool isKernel = false;
-    uint32_t kernelIdx = 0;
-    bool isTailCall = false;
-    std::vector<NodeId> requiresExprs;
-    std::vector<NodeId> ensuresExprs;
-    uint32_t ensuresResultLocalId = 0;
-    std::string externSymbol;
-    std::string externLinkLib;
-    uint32_t externVariadicAfter = 0;
-};
-
 struct ConstValue
 {
     enum class Kind : uint8_t {
@@ -779,6 +726,79 @@ struct ConstValue
     std::vector<ConstValue> elements;
 };
 
+struct ShaderSpecConstInfo
+{
+    SymId name = kInvalidSym;
+    uint32_t constIdx = 0;
+    uint32_t specId = 0;
+    TypeId type = kErrorType;
+    ConstValue defaultValue;
+};
+
+struct KernelInfo
+{
+    uint32_t fnIdx = 0;
+    ShaderStage stage = ShaderStage::Compute;
+    uint32_t wgX = 64;
+    uint32_t wgY = 1;
+    uint32_t wgZ = 1;
+    uint32_t wgSpecConstX = std::numeric_limits<uint32_t>::max();
+    uint32_t wgSpecConstY = std::numeric_limits<uint32_t>::max();
+    uint32_t wgSpecConstZ = std::numeric_limits<uint32_t>::max();
+    KernelFpMode fpMode = KernelFpMode::Exact;
+    bool earlyFragmentTests = false;
+    FragmentDepthMode depthMode = FragmentDepthMode::None;
+    bool hasGlobalId = false;
+    bool globalIdIsVec3 = false;
+    uint32_t globalIdParamIdx = 0;
+    bool hasPushConstant = false;
+    uint32_t pushParamIdx = 0;
+    TypeId pushType = kErrorType;
+    uint64_t pushSizeBytes = 0;
+    TypeId returnType = kUnitType;
+    bool returnIsStruct = false;
+    bool usesWorkgroupOrSync = false;
+    std::vector<uint32_t> workgroupLocals;
+    std::vector<KernelParamBinding> bindings;
+    std::vector<ShaderOutputField> outputs;
+    std::vector<ShaderSpecConstInfo> specConsts;
+};
+
+struct FnDeclInfo
+{
+    SymId name = kInvalidSym;
+    NodeId declNode = kInvalidNode;
+    uint32_t moduleId = 0;
+    std::vector<FnParamInfo> params;
+    TypeId returnType = kUnitType;
+    std::vector<CapId> needsCaps;
+    std::vector<TypeId> failTypes;
+    TypeId errorType = kErrorType;
+    bool isPub = false;
+    bool hasBody = false;
+    bool isGenericInst = false;
+    bool isImplMethod = false;
+    TypeId implOwnerType = kErrorType;
+    bool isExternC = false;
+    bool isFromHeader = false;
+    bool isVariadic = false;
+    bool isCppBridge = false;
+    uint32_t cppBridgeIdx = 0;
+    bool isOverlayWrapper = false;
+    uint32_t overlayWrapperIdx = 0;
+    bool isKernel = false;
+    uint32_t kernelIdx = 0;
+    bool isTailCall = false;
+    bool hasShaderHandleParam = false;
+    bool usesFragmentOnlyOps = false;
+    std::vector<NodeId> requiresExprs;
+    std::vector<NodeId> ensuresExprs;
+    uint32_t ensuresResultLocalId = 0;
+    std::string externSymbol;
+    std::string externLinkLib;
+    uint32_t externVariadicAfter = 0;
+};
+
 struct FmtSegment
 {
     bool isArg = false;
@@ -804,6 +824,8 @@ struct ConstDeclInfo
     ConstValue foldedValue;
     bool isSynthetic = false;
     std::string stringVal;
+    bool isSpecConst = false;
+    uint32_t specConstId = 0;
 };
 
 struct LocalInfo

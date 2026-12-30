@@ -360,8 +360,9 @@ public:
             if (!fn.hasBody) {
                 continue;
             }
-            if (fn.isKernel && fn.kernelIdx < m_sema.kernels.size()
-                && m_sema.kernels[fn.kernelIdx].stage != ShaderStage::Compute) {
+            if (fn.hasShaderHandleParam
+                || (fn.isKernel && fn.kernelIdx < m_sema.kernels.size()
+                    && m_sema.kernels[fn.kernelIdx].stage != ShaderStage::Compute)) {
                 continue;
             }
             if (fn.isGenericInst || fn.isCppBridge || fn.isOverlayWrapper) {
@@ -6596,7 +6597,9 @@ private:
             if (!fn.hasBody) {
                 continue;
             }
-            if (fn.isKernel && fn.kernelIdx < m_sema.kernels.size() && isGpuOnlyShader(m_sema.kernels[fn.kernelIdx])) {
+            if (fn.hasShaderHandleParam
+                || (fn.isKernel && fn.kernelIdx < m_sema.kernels.size()
+                    && isGpuOnlyShader(m_sema.kernels[fn.kernelIdx]))) {
                 continue;
             }
             emitFnSignature(fnIdx, m_out, /*isProto=*/true);
@@ -7768,7 +7771,8 @@ private:
         if (!fn.hasBody) {
             return;
         }
-        if (fn.isKernel && fn.kernelIdx < m_sema.kernels.size() && isGpuOnlyShader(m_sema.kernels[fn.kernelIdx])) {
+        if (fn.hasShaderHandleParam
+            || (fn.isKernel && fn.kernelIdx < m_sema.kernels.size() && isGpuOnlyShader(m_sema.kernels[fn.kernelIdx]))) {
             return;
         }
         if (fn.isCppBridge) {
@@ -8801,7 +8805,7 @@ private:
     bool isCApiFnExportCandidate(const FnDeclInfo& fn, const CApiExportPlan& plan) const
     {
         if (fn.moduleId != m_sema.entryModuleId || !fn.isPub || !fn.hasBody || fn.isGenericInst || fn.isExternC
-            || fn.isKernel) {
+            || fn.isKernel || fn.hasShaderHandleParam) {
             return false;
         }
         if (fn.isImplMethod) {

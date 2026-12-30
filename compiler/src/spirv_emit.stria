@@ -44,6 +44,10 @@ const OP_CONSTANT_FALSE: u16 = 42u16
 const OP_CONSTANT: u16 = 43u16
 const OP_CONSTANT_COMPOSITE: u16 = 44u16
 const OP_CONSTANT_NULL: u16 = 46u16
+const OP_SPEC_CONSTANT_TRUE: u16 = 48u16
+const OP_SPEC_CONSTANT_FALSE: u16 = 49u16
+const OP_SPEC_CONSTANT: u16 = 50u16
+const OP_SPEC_CONSTANT_COMPOSITE: u16 = 51u16
 const OP_FUNCTION: u16 = 54u16
 const OP_FUNCTION_PARAMETER: u16 = 55u16
 const OP_FUNCTION_END: u16 = 56u16
@@ -161,6 +165,7 @@ const OP_SELECTION_MERGE: u16 = 247u16
 const OP_LABEL: u16 = 248u16
 const OP_BRANCH: u16 = 249u16
 const OP_BRANCH_CONDITIONAL: u16 = 250u16
+const OP_SWITCH: u16 = 251u16
 const OP_KILL: u16 = 252u16
 const OP_RETURN: u16 = 253u16
 const OP_RETURN_VALUE: u16 = 254u16
@@ -207,6 +212,7 @@ const STORAGE_FUNCTION: u32 = 7u32
 const STORAGE_PUSH_CONSTANT: u32 = 9u32
 const STORAGE_BUFFER: u32 = 12u32
 
+const DEC_SPEC_ID: u32 = 1u32
 const DEC_BLOCK: u32 = 2u32
 const DEC_COL_MAJOR: u32 = 5u32
 const DEC_ARRAY_STRIDE: u32 = 6u32
@@ -239,6 +245,7 @@ const BUILTIN_SAMPLE_MASK: u32 = 20u32
 const BUILTIN_FRAG_DEPTH: u32 = 22u32
 const BUILTIN_HELPER_INVOCATION: u32 = 23u32
 const BUILTIN_NUM_WORKGROUPS: u32 = 24u32
+const BUILTIN_WORKGROUP_SIZE: u32 = 25u32
 const BUILTIN_WORKGROUP_ID: u32 = 26u32
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27u32
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28u32
@@ -384,6 +391,7 @@ struct DescriptorBinding {
     kind: u8,
     array_kind: u8,
     image_format: u8,
+    is_non_uniform: bool,
 }
 
 @flat
@@ -394,6 +402,16 @@ struct LoadedDescriptor {
     elem_spv_ty: u32,
     kind: u8,
     is_non_uniform: bool,
+    ptr_id: u32,
+    image_format: u8,
+}
+
+@flat
+struct HelperSpec {
+    callee_fn_idx: u32,
+    img_fmt_start: u32,
+    img_fmt_count: u32,
+    spv_id: u32,
 }
 
 @flat
@@ -558,8 +576,12 @@ struct SpirvState {
     cur_helper_ret_ty: u32,
     fn_type_entries: Vec[FnTypeEntry],
     fn_type_params: Vec[u32],
-    helper_fn_id: U64Map,
-    pending_helpers: Vec[u32],
+    helper_specs: Vec[HelperSpec],
+    helper_spec_fmts: Vec[u8],
+    helper_spec_nu: Vec[u8],
+    pending_helpers: Vec[usize],
+    spec_const_cache: U64Map,
+    inout_param_locals: U64Map,
     strided_arr_cache: U64Map,
     std140_struct_cache: U64Map,
     std430_struct_cache: U64Map,
@@ -577,8 +599,8 @@ struct SpirvState {
     ssbo_by_local: Vec[SsboBinding],
     ssbo_by_node: Vec[SsboBinding],
     node_spv_id: Vec[u32],
-    local_var_spv_id: Vec[u32],
-    local_var_type: Vec[u32],
+    local_var_spv_id: U64Map,
+    local_var_type: U64Map,
     loop_stack: Vec[LoopTarget],
 }
 
@@ -595,11 +617,11 @@ fn empty_ubo() -> UboBinding {
 }
 
 fn empty_desc() -> DescriptorBinding {
-    DescriptorBinding.{ valid: false, var_id: 0u32, img_ty: 0u32, elem_spv_ty: 0u32, kind: sema.KPARAM_SAMPLER2D, array_kind: sema.DESC_ARRAY_NONE, image_format: sema.IMG_FMT_RGBA8 }
+    DescriptorBinding.{ valid: false, var_id: 0u32, img_ty: 0u32, elem_spv_ty: 0u32, kind: sema.KPARAM_SAMPLER2D, array_kind: sema.DESC_ARRAY_NONE, image_format: sema.IMG_FMT_RGBA8, is_non_uniform: false }
 }
 
 fn empty_loaded_desc() -> LoadedDescriptor {
-    LoadedDescriptor.{ valid: false, loaded_id: 0u32, img_ty: 0u32, elem_spv_ty: 0u32, kind: sema.KPARAM_SAMPLER2D, is_non_uniform: false }
+    LoadedDescriptor.{ valid: false, loaded_id: 0u32, img_ty: 0u32, elem_spv_ty: 0u32, kind: sema.KPARAM_SAMPLER2D, is_non_uniform: false, ptr_id: 0u32, image_format: sema.IMG_FMT_RGBA8 }
 }
 
 fn new_state(local_count: usize, node_count: usize, param_count: usize) -> SpirvState needs Alloc {
@@ -619,10 +641,6 @@ fn new_state(local_count: usize, node_count: usize, param_count: usize) -> Spirv
     Vec.resize(inout ldesc_nod, node_count, empty_loaded_desc())
     var nspv = Vec.[u32].with_capacity(node_count)
     Vec.resize(inout nspv, node_count, 0u32)
-    var lv_spv = Vec.[u32].with_capacity(local_count)
-    Vec.resize(inout lv_spv, local_count, 0u32)
-    var lv_ty = Vec.[u32].with_capacity(local_count)
-    Vec.resize(inout lv_ty, local_count, types.TY_ERROR)
     SpirvState.{
         next_id: 1u32,
         has_error: false,
@@ -693,8 +711,12 @@ fn new_state(local_count: usize, node_count: usize, param_count: usize) -> Spirv
         cur_helper_ret_ty: types.TY_UNIT,
         fn_type_entries: Vec.[FnTypeEntry].new(),
         fn_type_params: Vec.[u32].new(),
-        helper_fn_id: new_u64_map(),
-        pending_helpers: Vec.[u32].new(),
+        helper_specs: Vec.[HelperSpec].new(),
+        helper_spec_fmts: Vec.[u8].new(),
+        helper_spec_nu: Vec.[u8].new(),
+        pending_helpers: Vec.[usize].new(),
+        spec_const_cache: new_u64_map(),
+        inout_param_locals: new_u64_map(),
         strided_arr_cache: new_u64_map(),
         std140_struct_cache: new_u64_map(),
         std430_struct_cache: new_u64_map(),
@@ -711,8 +733,8 @@ fn new_state(local_count: usize, node_count: usize, param_count: usize) -> Spirv
         ssbo_by_local: move ssbo_loc,
         ssbo_by_node: move ssbo_nod,
         node_spv_id: move nspv,
-        local_var_spv_id: move lv_spv,
-        local_var_type: move lv_ty,
+        local_var_spv_id: new_u64_map(),
+        local_var_type: new_u64_map(),
         loop_stack: Vec.[LoopTarget].new(),
     }
 }
@@ -790,6 +812,7 @@ fn spv_operand_is_id(op: u16, op_idx: u32) -> bool {
     if (op == OP_LABEL) or (op == OP_KILL) or (op == OP_RETURN) or (op == OP_UNREACHABLE) { return false }
     if (op == OP_BRANCH) or (op == OP_RETURN_VALUE) { return op_idx == 0u32 }
     if (op == OP_BRANCH_CONDITIONAL) or (op == OP_CONTROL_BARRIER) or (op == OP_IMAGE_WRITE) { return op_idx <= 2u32 }
+    if op == OP_SWITCH { return (op_idx == 0u32) or (op_idx == 1u32) or ((op_idx >= 3u32) and ((op_idx & 1u32) == 1u32)) }
     if op == OP_SELECTION_MERGE { return op_idx == 0u32 }
     if (op == OP_LOOP_MERGE) or (op == OP_MEMORY_BARRIER) { return op_idx <= 1u32 }
     if op == OP_STORE { return op_idx <= 1u32 }
@@ -1207,6 +1230,71 @@ fn get_const_bool(inout st: SpirvState, val: bool) -> u32 needs Alloc {
     st.const_false_id
 }
 
+fn get_spec_const(inout st: SpirvState, in sr: sema.SemaResult, cid: u32) -> u32 needs Alloc {
+    match map_find(st.spec_const_cache, u64.from(cid)) {
+        .Some(v) => { return v }
+        .None => {}
+    }
+    let ci_u = usize.from(cid)
+    if (ci_u >= Vec.len(sr.consts)) or (!sr.consts[ci_u].is_spec_const) {
+        fail_spv(inout st, "missing specialization constant definition")
+        return 0u32
+    }
+    let vid = usize.from(sr.consts[ci_u].val_idx)
+    if vid >= Vec.len(sr.const_vals) {
+        fail_spv(inout st, "missing specialization constant value")
+        return 0u32
+    }
+    let cv = sr.const_vals[vid]
+    let ty = unwrap_distinct(sr.types, sr.consts[ci_u].ty)
+    let spec_id = sr.consts[ci_u].spec_const_id
+    var id: u32 = 0u32
+    if ty == types.TY_BOOL {
+        let bty = get_bool_ty(inout st)
+        id = next_id(inout st)
+        emit_2(inout st.sec_types, if cv.bool_val { OP_SPEC_CONSTANT_TRUE } else { OP_SPEC_CONSTANT_FALSE }, bty, id)
+    } else if ty == types.TY_I32 {
+        let i32_ty = get_i32_ty(inout st)
+        id = next_id(inout st)
+        let bits = if cv.kind == sema.CV_SIGNED { bitcast.[u32](i32.trunc(cv.signed_val)) } else { u32.trunc(cv.unsigned_val) }
+        emit_3(inout st.sec_types, OP_SPEC_CONSTANT, i32_ty, id, bits)
+    } else if ty == types.TY_U32 {
+        let u32_ty = get_u32_ty(inout st)
+        id = next_id(inout st)
+        let bits = if cv.kind == sema.CV_UNSIGNED { u32.trunc(cv.unsigned_val) } else { bitcast.[u32](i32.trunc(cv.signed_val)) }
+        emit_3(inout st.sec_types, OP_SPEC_CONSTANT, u32_ty, id, bits)
+    } else if ty == types.TY_F32 {
+        let f32_ty = get_f32_ty(inout st)
+        id = next_id(inout st)
+        let fv = f32.trunc(cv.float_val)
+        emit_3(inout st.sec_types, OP_SPEC_CONSTANT, f32_ty, id, bitcast.[u32](fv))
+    } else {
+        fail_spv(inout st, "unsupported '@spec_const' type in shader SPIR-V emission")
+        return 0u32
+    }
+    emit_3(inout st.sec_annot, OP_DECORATE, id, DEC_SPEC_ID, spec_id)
+    map_set(inout st.spec_const_cache, u64.from(cid), id)
+    id
+}
+
+fn is_tag_only_enum(in tp: types.TypePool, raw_ty: u32) -> bool {
+    let ty = unwrap_distinct(tp, raw_ty)
+    if types.kind_of(tp, ty) != types.TK_ENUM {
+        return false
+    }
+    let p = usize.from(types.payload_of(tp, ty))
+    let nv = Vec.len(tp.enums[p].variants)
+    if tp.enums[p].is_linear or tp.enums[p].is_open_extern_c or (nv == 0usize) {
+        return false
+    }
+    for vi in 0usize..nv {
+        if Vec.len(tp.enums[p].variants[vi].payloads) > 0usize {
+            return false
+        }
+    }
+    true
+}
+
 fn get_const_null(inout st: SpirvState, spv_ty: u32) -> u32 needs Alloc {
     let key = u64.from(spv_ty)
     match map_find(st.const_null_cache, key) {
@@ -1330,6 +1418,9 @@ fn get_value_ty(inout st: SpirvState, in tp: types.TypePool, in strings: intern.
     if k == types.TK_UNIFORM {
         let inner = tp.uniforms[usize.from(types.payload_of(tp, ty))]
         return get_value_ty(inout st, tp, strings, inner)
+    }
+    if (k == types.TK_ENUM) and is_tag_only_enum(tp, ty) {
+        return get_u32_ty(inout st)
     }
     let ts = types.format_type(tp, ty, strings)
     let msg = String.fmt("unsupported SPIR-V type '{}'", String.as_str(ts))
@@ -1553,16 +1644,137 @@ fn find_helper_rvsdg_idx(rm_fns: view [rvsdg.RvsdgFunction], callee_fn_idx: u32)
     0xFFFFFFFFu32
 }
 
+@flat
+struct ResolvedDescParam {
+    ok: bool,
+    ptr_ty: u32,
+    desc: DescriptorBinding,
+}
+
+fn resolve_descriptor_param_ty(
+    inout st: SpirvState,
+    in tp: types.TypePool,
+    ty: u32,
+    fmt: u8,
+) -> ResolvedDescParam needs Alloc {
+    var arr_kind = sema.DESC_ARRAY_NONE
+    var arr_len: u64 = 0u64
+    var handle_ty = ty
+    if types.kind_of(tp, ty) == types.TK_ARRAY {
+        let ai = tp.arrays[usize.from(types.payload_of(tp, ty))]
+        arr_kind = sema.DESC_ARRAY_FIXED
+        arr_len = ai.length
+        handle_ty = ai.elem
+    }
+    let hk = types.kind_of(tp, handle_ty)
+    var bkind = sema.KPARAM_SAMPLER2D
+    var img_ty: u32 = 0u32
+    var elem_spv_ty: u32 = 0u32
+    if hk == types.TK_SAMPLER2D {
+        bkind = sema.KPARAM_SAMPLER2D
+        img_ty = get_image_2d_ty(inout st, false)
+        elem_spv_ty = get_sampled_image_ty(inout st, false)
+    } else if hk == types.TK_SAMPLER2D_ARRAY {
+        bkind = sema.KPARAM_SAMPLER2D_ARRAY
+        img_ty = get_image_2d_ty(inout st, true)
+        elem_spv_ty = get_sampled_image_ty(inout st, true)
+    } else if hk == types.TK_TEXTURE2D {
+        bkind = sema.KPARAM_TEXTURE2D
+        img_ty = get_image_2d_ty(inout st, false)
+        elem_spv_ty = img_ty
+    } else if hk == types.TK_SAMPLER {
+        bkind = sema.KPARAM_SAMPLER
+        elem_spv_ty = get_sampler_ty(inout st)
+    } else if hk == types.TK_SAMPLER3D {
+        bkind = sema.KPARAM_SAMPLER3D
+        img_ty = get_image_3d_ty(inout st)
+        elem_spv_ty = get_sampled_image_3d_ty(inout st)
+    } else if hk == types.TK_SAMPLER_CUBE {
+        bkind = sema.KPARAM_SAMPLER_CUBE
+        img_ty = get_image_cube_ty(inout st)
+        elem_spv_ty = get_sampled_image_cube_ty(inout st)
+    } else if hk == types.TK_SAMPLER2D_SHADOW {
+        bkind = sema.KPARAM_SAMPLER2D_SHADOW
+        img_ty = get_image_2d_shadow_ty(inout st)
+        elem_spv_ty = get_sampled_image_2d_shadow_ty(inout st)
+    } else if hk == types.TK_STORAGE_IMAGE2D {
+        bkind = sema.KPARAM_STORAGE_IMAGE2D
+        img_ty = get_storage_image_2d_ty(inout st, fmt)
+        elem_spv_ty = img_ty
+    } else {
+        return ResolvedDescParam.{ ok: false, ptr_ty: 0u32, desc: empty_desc() }
+    }
+    var var_spv_ty = elem_spv_ty
+    if arr_kind == sema.DESC_ARRAY_FIXED {
+        var_spv_ty = get_fixed_array_ty(inout st, elem_spv_ty, arr_len)
+    }
+    let ptr_ty = get_ptr_ty(inout st, STORAGE_UNIFORM_CONSTANT, var_spv_ty)
+    let db = DescriptorBinding.{
+        valid: true,
+        var_id: 0u32,
+        img_ty: img_ty,
+        elem_spv_ty: elem_spv_ty,
+        kind: bkind,
+        array_kind: arr_kind,
+        image_format: fmt,
+        is_non_uniform: false,
+    }
+    ResolvedDescParam.{ ok: true, ptr_ty: ptr_ty, desc: db }
+}
+
+@flat
+struct HelperParamSpv {
+    spv_ty: u32,
+    is_desc: bool,
+    desc: DescriptorBinding,
+}
+
+fn get_helper_param_spv_ty(
+    inout st: SpirvState,
+    in tp: types.TypePool,
+    in strings: intern.StringInterner,
+    p: sema.FnParamInfo,
+    fmt: u8,
+) -> HelperParamSpv needs Alloc {
+    if p.mode == types.PARAM_INOUT {
+        let vty = get_value_ty(inout st, tp, strings, p.ty)
+        let pty = get_ptr_ty(inout st, STORAGE_FUNCTION, vty)
+        return HelperParamSpv.{ spv_ty: pty, is_desc: false, desc: empty_desc() }
+    }
+    let rd = resolve_descriptor_param_ty(inout st, tp, p.ty, fmt)
+    if rd.ok {
+        return HelperParamSpv.{ spv_ty: rd.ptr_ty, is_desc: true, desc: rd.desc }
+    }
+    let vty = get_value_ty(inout st, tp, strings, p.ty)
+    HelperParamSpv.{ spv_ty: vty, is_desc: false, desc: empty_desc() }
+}
+
 fn get_or_declare_helper(
     inout st: SpirvState,
     rm_fns: view [rvsdg.RvsdgFunction],
     in sr: sema.SemaResult,
     in strings: intern.StringInterner,
     callee_fn_idx: u32,
+    img_fmts: view [u8],
+    nu_flags: view [u8],
 ) -> u32 needs Alloc {
-    match map_find(st.helper_fn_id, u64.from(callee_fn_idx)) {
-        .Some(v) => { return v }
-        .None => {}
+    let fmt_len = Slice.len(img_fmts)
+    let hn = Vec.len(st.helper_specs)
+    for hi in 0usize..hn {
+        let hs = st.helper_specs[hi]
+        if (hs.callee_fn_idx == callee_fn_idx) and (usize.from(hs.img_fmt_count) == fmt_len) {
+            var same = true
+            for fi2 in 0usize..fmt_len {
+                let sidx = usize.from(hs.img_fmt_start) + fi2
+                if (st.helper_spec_fmts[sidx] != img_fmts[fi2]) or (st.helper_spec_nu[sidx] != nu_flags[fi2]) {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                return hs.spv_id
+            }
+        }
     }
     let fi = usize.from(callee_fn_idx)
     if (fi >= Vec.len(sr.fns)) or (find_helper_rvsdg_idx(rm_fns, callee_fn_idx) == 0xFFFFFFFFu32) {
@@ -1573,13 +1785,27 @@ fn get_or_declare_helper(
     let pcount = Vec.len(sr.fns[fi].params)
     var param_spvs = Vec.[u32].with_capacity(pcount)
     for pi in 0usize..pcount {
-        Vec.push(inout param_spvs, get_value_ty(inout st, sr.types, strings, sr.fns[fi].params[pi].ty))
+        let fmt_code = if pi < fmt_len { img_fmts[pi] } else { 0u8 }
+        let hp = get_helper_param_spv_ty(inout st, sr.types, strings, sr.fns[fi].params[pi], fmt_code)
+        Vec.push(inout param_spvs, hp.spv_ty)
     }
     if st.has_error { return 0u32 }
     let _ = get_function_ty(inout st, ret_spv, Vec.as_slice(param_spvs))
     let fn_spv_id = next_id(inout st)
-    map_set(inout st.helper_fn_id, u64.from(callee_fn_idx), fn_spv_id)
-    Vec.push(inout st.pending_helpers, callee_fn_idx)
+    let fstart = u32.trunc(Vec.len(st.helper_spec_fmts))
+    Vec.extend_from_slice(inout st.helper_spec_fmts, img_fmts)
+    Vec.extend_from_slice(inout st.helper_spec_nu, nu_flags)
+    let spec_idx = Vec.len(st.helper_specs)
+    Vec.push(
+        inout st.helper_specs,
+        HelperSpec.{
+            callee_fn_idx: callee_fn_idx,
+            img_fmt_start: fstart,
+            img_fmt_count: u32.trunc(fmt_len),
+            spv_id: fn_spv_id,
+        },
+    )
+    Vec.push(inout st.pending_helpers, spec_idx)
     fn_spv_id
 }
 
@@ -1719,7 +1945,12 @@ fn load_descriptor(inout st: SpirvState, node: u32) -> LoadedDescriptor needs Al
         }
         let lid = next_id(inout st)
         emit_3(inout st.fn_body, OP_LOAD, db.elem_spv_ty, lid, db.var_id)
-        return LoadedDescriptor.{ valid: true, loaded_id: lid, img_ty: db.img_ty, elem_spv_ty: db.elem_spv_ty, kind: db.kind, is_non_uniform: false }
+        if db.is_non_uniform {
+            ensure_shader_non_uniform_cap(inout st)
+            emit_2(inout st.sec_annot, OP_DECORATE, lid, DEC_NON_UNIFORM)
+            map_set(inout st.non_uniform_spv_ids, u64.from(lid), 1u32)
+        }
+        return LoadedDescriptor.{ valid: true, loaded_id: lid, img_ty: db.img_ty, elem_spv_ty: db.elem_spv_ty, kind: db.kind, is_non_uniform: db.is_non_uniform, ptr_id: db.var_id, image_format: db.image_format }
     }
     empty_loaded_desc()
 }
@@ -2137,19 +2368,32 @@ fn emit_atomic_on_ptr(
     res_id
 }
 
+fn lookup_local_var_type(in st: SpirvState, in sr: sema.SemaResult, lid: u32) -> u32 {
+    match map_find(st.local_var_type, u64.from(lid)) {
+        .Some(v) => {
+            if v != types.TY_ERROR { return v }
+        }
+        .None => {}
+    }
+    if usize.from(lid) < sema.local_count(sr) {
+        return sema.local_at(sr, usize.from(lid)).ty
+    }
+    types.TY_ERROR
+}
+
 fn ensure_local_var(inout st: SpirvState, in tp: types.TypePool, in strings: intern.StringInterner, lid: u32, ty: u32) -> u32 needs Alloc {
-    let li = usize.from(lid)
-    if (li < Vec.len(st.local_var_spv_id)) and (st.local_var_spv_id[li] != 0u32) {
-        return st.local_var_spv_id[li]
+    match map_find(st.local_var_spv_id, u64.from(lid)) {
+        .Some(v) => {
+            if v != 0u32 { return v }
+        }
+        .None => {}
     }
     let val_ty = get_value_ty(inout st, tp, strings, ty)
     let ptr_ty = get_ptr_ty(inout st, STORAGE_FUNCTION, val_ty)
     let var_id = next_id(inout st)
     emit_3(inout st.fn_vars, OP_VARIABLE, ptr_ty, var_id, STORAGE_FUNCTION)
-    if li < Vec.len(st.local_var_spv_id) {
-        st.local_var_spv_id[li] = var_id
-        st.local_var_type[li] = ty
-    }
+    map_set(inout st.local_var_spv_id, u64.from(lid), var_id)
+    map_set(inout st.local_var_type, u64.from(lid), ty)
     var_id
 }
 
@@ -2196,7 +2440,7 @@ fn emit_equality(
         emit_4(inout st.fn_body, if is_ne { OP_F_UNORD_NOT_EQUAL } else { OP_F_ORD_EQUAL }, bool_ty, id, a, b)
         return id
     }
-    if types.is_int(tp, arg_ty) {
+    if types.is_int(tp, arg_ty) or is_tag_only_enum(tp, arg_ty) {
         let id = next_id(inout st)
         emit_4(inout st.fn_body, if is_ne { OP_I_NOT_EQUAL } else { OP_I_EQUAL }, bool_ty, id, a, b)
         return id
@@ -2321,7 +2565,7 @@ fn emit_node(
     let is_ = usize.from(g.node_input_start[ni])
     let ic = g.node_input_count[ni]
 
-    if (op == rvsdg.OP_STATE_TOKEN) or (op == rvsdg.OP_REGION_ARG) or (op == rvsdg.OP_WORKGROUP_REF) { return }
+    if (op == rvsdg.OP_STATE_TOKEN) or (op == rvsdg.OP_REGION_ARG) or (op == rvsdg.OP_WORKGROUP_REF) or (op == rvsdg.OP_LOCAL_REF) { return }
 
     if op == rvsdg.OP_LOCAL_ALLOC {
         let _ = ensure_local_var(inout st, sr.types, strings, g.node_aux[ni], ty)
@@ -2347,13 +2591,18 @@ fn emit_node(
         let lid = g.node_aux[ni]
         let fp_count = g.node_aux2[ni]
         let fp_start = u32.trunc(g.node_imm_u64[ni])
-        let var_ty = if (usize.from(lid) < Vec.len(st.local_var_type)) and (st.local_var_type[usize.from(lid)] != types.TY_ERROR) {
-            st.local_var_type[usize.from(lid)]
-        } else {
-            sema.local_at(sr, usize.from(lid)).ty
+        let rhs_node = g.input_pool[is_ + 1usize]
+        var is_inout_local = false
+        match map_find(st.inout_param_locals, u64.from(lid)) {
+            .Some(_) => { is_inout_local = true }
+            .None => {}
         }
+        if is_inout_local and (fp_count == 0u32) and (g.node_ops[usize.from(rhs_node)] == rvsdg.OP_REGION_ARG) and (g.node_aux[usize.from(rhs_node)] == lid) {
+            return
+        }
+        let var_ty = lookup_local_var_type(st, sr, lid)
         let var_id = ensure_local_var(inout st, sr.types, strings, lid, var_ty)
-        let rhs_id = get_node_val(inout st, g.input_pool[is_ + 1usize])
+        let rhs_id = get_node_val(inout st, rhs_node)
         if fp_count == 0u32 {
             emit_2(inout st.fn_body, OP_STORE, var_id, rhs_id)
             match map_find(st.non_uniform_spv_ids, u64.from(rhs_id)) {
@@ -2405,6 +2654,11 @@ fn emit_node(
         st.node_spv_id[ni] = cid
         return
     }
+    if op == rvsdg.OP_SPEC_CONST {
+        let sc_id = get_spec_const(inout st, sr, g.node_aux[ni])
+        st.node_spv_id[ni] = sc_id
+        return
+    }
     if op == rvsdg.OP_SLICE_LEN {
         let base_n = g.input_pool[is_]
         let sb = st.ssbo_by_node[usize.from(base_n)]
@@ -2449,7 +2703,16 @@ fn emit_node(
                 map_set(inout st.non_uniform_spv_ids, u64.from(loaded_id), 1u32)
             }
             if ni < Vec.len(st.loaded_desc_by_node) {
-                st.loaded_desc_by_node[ni] = LoadedDescriptor.{ valid: true, loaded_id: loaded_id, img_ty: db.img_ty, elem_spv_ty: db.elem_spv_ty, kind: db.kind, is_non_uniform: is_nu }
+                st.loaded_desc_by_node[ni] = LoadedDescriptor.{
+                    valid: true,
+                    loaded_id: loaded_id,
+                    img_ty: db.img_ty,
+                    elem_spv_ty: db.elem_spv_ty,
+                    kind: db.kind,
+                    is_non_uniform: is_nu,
+                    ptr_id: ptr_id,
+                    image_format: db.image_format,
+                }
             }
             return
         }
@@ -2497,11 +2760,7 @@ fn emit_node(
             let lid = g.node_aux[usize.from(base_node)]
             let outer_start = u32.trunc(g.node_imm_u64[usize.from(base_node)])
             let outer_count = g.node_aux2[usize.from(base_node)]
-            let var_ty = if (usize.from(lid) < Vec.len(st.local_var_type)) and (st.local_var_type[usize.from(lid)] != types.TY_ERROR) {
-                st.local_var_type[usize.from(lid)]
-            } else {
-                sema.local_at(sr, usize.from(lid)).ty
-            }
+            let var_ty = lookup_local_var_type(st, sr, lid)
             let var_id = ensure_local_var(inout st, sr.types, strings, lid, var_ty)
             let elem_spv = if types.is_matrix(sr.types, base_ty) {
                 get_vec_ty(inout st, sr.types, strings, types.TY_F32, bound_len)
@@ -2712,11 +2971,7 @@ fn emit_node(
             let lid = g.node_aux[usize.from(base_node)]
             let outer_start = u32.trunc(g.node_imm_u64[usize.from(base_node)])
             let outer_count = g.node_aux2[usize.from(base_node)]
-            let var_ty = if (usize.from(lid) < Vec.len(st.local_var_type)) and (st.local_var_type[usize.from(lid)] != types.TY_ERROR) {
-                st.local_var_type[usize.from(lid)]
-            } else {
-                sema.local_at(sr, usize.from(lid)).ty
-            }
+            let var_ty = lookup_local_var_type(st, sr, lid)
             let var_id = ensure_local_var(inout st, sr.types, strings, lid, var_ty)
 
             let bool_ty = get_bool_ty(inout st)
@@ -2774,11 +3029,7 @@ fn emit_node(
             }
             if (root_base != rvsdg.INVALID_NODE) and (g.node_ops[usize.from(root_base)] == rvsdg.OP_LOCAL_LOAD) {
                 let lid = g.node_aux[usize.from(root_base)]
-                let var_ty = if (usize.from(lid) < Vec.len(st.local_var_type)) and (st.local_var_type[usize.from(lid)] != types.TY_ERROR) {
-                    st.local_var_type[usize.from(lid)]
-                } else {
-                    sema.local_at(sr, usize.from(lid)).ty
-                }
+                let var_ty = lookup_local_var_type(st, sr, lid)
                 let var_id = ensure_local_var(inout st, sr.types, strings, lid, var_ty)
                 let bool_ty = get_bool_ty(inout st)
                 let len_c = get_const_u32(inout st, bound_len)
@@ -2872,11 +3123,7 @@ fn emit_node(
                         let outer_lid = g.node_aux[usize.from(outer_base)]
                         let outer_wg_start = u32.trunc(g.node_imm_u64[usize.from(outer_base)])
                         let outer_wg_count = g.node_aux2[usize.from(outer_base)]
-                        let outer_var_ty = if (usize.from(outer_lid) < Vec.len(st.local_var_type)) and (st.local_var_type[usize.from(outer_lid)] != types.TY_ERROR) {
-                            st.local_var_type[usize.from(outer_lid)]
-                        } else {
-                            sema.local_at(sr, usize.from(outer_lid)).ty
-                        }
+                        let outer_var_ty = lookup_local_var_type(st, sr, outer_lid)
                         let var_id = ensure_local_var(inout st, sr.types, strings, outer_lid, outer_var_ty)
 
                         let outer_idx_id = ensure_u32_index(inout st, g, sr.types, outer_idx_node)
@@ -3061,16 +3308,17 @@ fn emit_node(
     if (op == rvsdg.OP_CAST_FROM) or (op == rvsdg.OP_CAST_TRUNC) or (op == rvsdg.OP_CAST_SAT) or (op == rvsdg.OP_BITCAST) {
         let src_node = g.input_pool[is_]
         let src_ty = unwrap_distinct(sr.types, g.node_types[usize.from(src_node)])
+        let dst_ty = unwrap_distinct(sr.types, ty)
         let src_id = get_node_val(inout st, src_node)
         let src_spv = get_value_ty(inout st, sr.types, strings, src_ty)
-        let dst_spv = get_value_ty(inout st, sr.types, strings, ty)
+        let dst_spv = get_value_ty(inout st, sr.types, strings, dst_ty)
         if src_spv == dst_spv {
             st.node_spv_id[ni] = src_id
             return
         }
         if op == rvsdg.OP_CAST_SAT {
             let bool_ty = get_bool_ty(inout st)
-            if types.is_float(sr.types, src_ty) and types.is_signed_int(sr.types, ty) {
+            if types.is_float(sr.types, src_ty) and types.is_signed_int(sr.types, dst_ty) {
                 let is_nan = next_id(inout st)
                 emit_3(inout st.fn_body, OP_IS_NAN, bool_ty, is_nan, src_id)
                 let too_low = next_id(inout st)
@@ -3100,7 +3348,7 @@ fn emit_node(
                 st.node_spv_id[ni] = res
                 return
             }
-            if types.is_float(sr.types, src_ty) and types.is_unsigned_int(sr.types, ty) {
+            if types.is_float(sr.types, src_ty) and types.is_unsigned_int(sr.types, dst_ty) {
                 let is_nan = next_id(inout st)
                 emit_3(inout st.fn_body, OP_IS_NAN, bool_ty, is_nan, src_id)
                 let too_low = next_id(inout st)
@@ -3126,7 +3374,7 @@ fn emit_node(
                 st.node_spv_id[ni] = res
                 return
             }
-            if types.is_signed_int(sr.types, src_ty) and types.is_unsigned_int(sr.types, ty) {
+            if types.is_signed_int(sr.types, src_ty) and types.is_unsigned_int(sr.types, dst_ty) {
                 let is_neg = next_id(inout st)
                 let izero = get_const_i32(inout st, 0i32)
                 emit_4(inout st.fn_body, OP_S_LESS_THAN, bool_ty, is_neg, src_id, izero)
@@ -3138,7 +3386,7 @@ fn emit_node(
                 st.node_spv_id[ni] = res
                 return
             }
-            if types.is_unsigned_int(sr.types, src_ty) and types.is_signed_int(sr.types, ty) {
+            if types.is_unsigned_int(sr.types, src_ty) and types.is_signed_int(sr.types, dst_ty) {
                 let too_big = next_id(inout st)
                 let hi_u = get_const_u32(inout st, 0x7FFFFFFFu32)
                 emit_4(inout st.fn_body, OP_U_GREATER_THAN, bool_ty, too_big, src_id, hi_u)
@@ -3154,17 +3402,17 @@ fn emit_node(
         let id = next_id(inout st)
         if op == rvsdg.OP_BITCAST {
             emit_3(inout st.fn_body, OP_BITCAST, dst_spv, id, src_id)
-        } else if types.is_float(sr.types, ty) and types.is_unsigned_int(sr.types, src_ty) {
+        } else if types.is_float(sr.types, dst_ty) and types.is_unsigned_int(sr.types, src_ty) {
             emit_3(inout st.fn_body, OP_CONVERT_U_TO_F, dst_spv, id, src_id)
-        } else if types.is_float(sr.types, ty) and types.is_signed_int(sr.types, src_ty) {
+        } else if types.is_float(sr.types, dst_ty) and types.is_signed_int(sr.types, src_ty) {
             emit_3(inout st.fn_body, OP_CONVERT_S_TO_F, dst_spv, id, src_id)
-        } else if types.is_float(sr.types, src_ty) and types.is_signed_int(sr.types, ty) {
+        } else if types.is_float(sr.types, src_ty) and types.is_signed_int(sr.types, dst_ty) {
             emit_3(inout st.fn_body, OP_CONVERT_F_TO_S, dst_spv, id, src_id)
-        } else if types.is_float(sr.types, src_ty) and types.is_unsigned_int(sr.types, ty) {
+        } else if types.is_float(sr.types, src_ty) and types.is_unsigned_int(sr.types, dst_ty) {
             emit_3(inout st.fn_body, OP_CONVERT_F_TO_U, dst_spv, id, src_id)
-        } else if (src_ty == types.TY_BOOL) and types.is_int(sr.types, ty) {
-            let one = if types.is_signed_int(sr.types, ty) { get_const_i32(inout st, 1i32) } else { get_const_u32(inout st, 1u32) }
-            let zero = if types.is_signed_int(sr.types, ty) { get_const_i32(inout st, 0i32) } else { get_const_u32(inout st, 0u32) }
+        } else if (src_ty == types.TY_BOOL) and types.is_int(sr.types, dst_ty) {
+            let one = if types.is_signed_int(sr.types, dst_ty) { get_const_i32(inout st, 1i32) } else { get_const_u32(inout st, 1u32) }
+            let zero = if types.is_signed_int(sr.types, dst_ty) { get_const_i32(inout st, 0i32) } else { get_const_u32(inout st, 0u32) }
             emit_5(inout st.fn_body, OP_SELECT, dst_spv, id, src_id, one, zero)
         } else {
             emit_3(inout st.fn_body, OP_BITCAST, dst_spv, id, src_id)
@@ -4195,11 +4443,7 @@ fn emit_node(
             let lid = g.node_aux[usize.from(base_node)]
             let outer_start = u32.trunc(g.node_imm_u64[usize.from(base_node)])
             let outer_count = g.node_aux2[usize.from(base_node)]
-            let var_ty = if (usize.from(lid) < Vec.len(st.local_var_type)) and (st.local_var_type[usize.from(lid)] != types.TY_ERROR) {
-                st.local_var_type[usize.from(lid)]
-            } else {
-                sema.local_at(sr, usize.from(lid)).ty
-            }
+            let var_ty = lookup_local_var_type(st, sr, lid)
             let var_id = ensure_local_var(inout st, sr.types, strings, lid, var_ty)
             var ptr_id = var_id
             if (outer_count > 0u32) or (fp_count > 0u32) {
@@ -4262,11 +4506,7 @@ fn emit_node(
             let lid = g.node_aux[usize.from(base_node)]
             let outer_start = u32.trunc(g.node_imm_u64[usize.from(base_node)])
             let outer_count = g.node_aux2[usize.from(base_node)]
-            let var_ty = if (usize.from(lid) < Vec.len(st.local_var_type)) and (st.local_var_type[usize.from(lid)] != types.TY_ERROR) {
-                st.local_var_type[usize.from(lid)]
-            } else {
-                sema.local_at(sr, usize.from(lid)).ty
-            }
+            let var_ty = lookup_local_var_type(st, sr, lid)
             let var_id = ensure_local_var(inout st, sr.types, strings, lid, var_ty)
             Vec.push(inout ops, var_id)
             for fi in 0u32..outer_count {
@@ -4515,23 +4755,156 @@ fn emit_node(
         st.node_spv_id[ni] = res_id
         return
     }
+    if op == rvsdg.OP_SWITCH {
+        let switch_reg = g.node_aux[ni]
+        let sel_id = get_node_val(inout st, g.region_pred_node[usize.from(switch_reg)])
+        let ss = g.region_sub_start[usize.from(switch_reg)]
+        let sc = g.region_sub_count[usize.from(switch_reg)]
+        let case_start = u32.trunc(g.node_imm_u64[ni])
+        let case_count = g.node_aux2[ni]
+        if sc < 2u32 {
+            fail_spv(inout st, "invalid Switch region in shader SPIR-V emission")
+            return
+        }
+        let has_val = (ty != types.TY_UNIT) and (ty != types.TY_NEVER)
+        let merge_lbl = next_id(inout st)
+        var sub_lbls = Vec.[u32].with_capacity(usize.from(sc))
+        for _ in 0u32..sc {
+            Vec.push(inout sub_lbls, next_id(inout st))
+        }
+        let def_lbl = sub_lbls[usize.from(sc) - 1usize]
+
+        emit_2(inout st.fn_body, OP_SELECTION_MERGE, merge_lbl, 0u32)
+        var sw_ops = Vec.[u32].with_capacity(2usize + (usize.from(case_count) * 2usize))
+        Vec.push(inout sw_ops, sel_id)
+        Vec.push(inout sw_ops, def_lbl)
+        for ci in 0u32..case_count {
+            let cidx = usize.from(case_start) + usize.from(ci)
+            Vec.push(inout sw_ops, g.switch_case_val_pool[cidx])
+            Vec.push(inout sw_ops, sub_lbls[usize.from(g.switch_case_arm_pool[cidx])])
+        }
+        emit_inst(inout st.fn_body, OP_SWITCH, Vec.as_slice(sw_ops))
+
+        var live_vals = Vec.[u32].with_capacity(usize.from(sc))
+        var live_lbls = Vec.[u32].with_capacity(usize.from(sc))
+        for si in 0u32..sc {
+            let sub_reg = g.subregion_pool[usize.from(ss) + usize.from(si)]
+            let slbl = sub_lbls[usize.from(si)]
+            emit_1(inout st.fn_body, OP_LABEL, slbl)
+            st.cur_label = slbl
+            st.block_terminated = false
+            emit_region(inout st, g, rm_fns, sr, strings, sub_reg)
+            if !st.block_terminated {
+                var arm_val_id: u32 = 0u32
+                if has_val and (g.region_result_count[usize.from(sub_reg)] >= 2u32) {
+                    let rs = g.region_result_start[usize.from(sub_reg)]
+                    arm_val_id = get_node_val(inout st, g.port_pool[usize.from(rs) + 1usize])
+                }
+                Vec.push(inout live_vals, arm_val_id)
+                Vec.push(inout live_lbls, st.cur_label)
+                emit_1(inout st.fn_body, OP_BRANCH, merge_lbl)
+            }
+        }
+
+        emit_1(inout st.fn_body, OP_LABEL, merge_lbl)
+        st.cur_label = merge_lbl
+        let n_live = Vec.len(live_vals)
+        if n_live == 0usize {
+            emit_0(inout st.fn_body, OP_UNREACHABLE)
+            st.block_terminated = true
+            return
+        }
+        st.block_terminated = false
+        if has_val {
+            let res_ty = get_value_ty(inout st, sr.types, strings, ty)
+            if n_live == 1usize {
+                if live_vals[0usize] == 0u32 {
+                    fail_spv(inout st, "missing Switch arm result value")
+                    return
+                }
+                st.node_spv_id[ni] = live_vals[0usize]
+            } else {
+                let phi_id = next_id(inout st)
+                var phi_ops = Vec.[u32].with_capacity(2usize + (n_live * 2usize))
+                Vec.push(inout phi_ops, res_ty)
+                Vec.push(inout phi_ops, phi_id)
+                var any_nu = false
+                for li in 0usize..n_live {
+                    let vid = live_vals[li]
+                    if vid == 0u32 {
+                        fail_spv(inout st, "missing Switch arm result value")
+                        return
+                    }
+                    match map_find(st.non_uniform_spv_ids, u64.from(vid)) {
+                        .Some(_) => { any_nu = true }
+                        .None => {}
+                    }
+                    Vec.push(inout phi_ops, vid)
+                    Vec.push(inout phi_ops, live_lbls[li])
+                }
+                emit_inst(inout st.fn_body, OP_PHI, Vec.as_slice(phi_ops))
+                if any_nu {
+                    emit_2(inout st.sec_annot, OP_DECORATE, phi_id, DEC_NON_UNIFORM)
+                    map_set(inout st.non_uniform_spv_ids, u64.from(phi_id), 1u32)
+                }
+                st.node_spv_id[ni] = phi_id
+            }
+        }
+        return
+    }
     if op == rvsdg.OP_CALL {
         let callee_fn_idx = g.node_aux[ni]
-        let callee_spv_id = get_or_declare_helper(inout st, rm_fns, sr, strings, callee_fn_idx)
+        let cfi = usize.from(callee_fn_idx)
+        if cfi >= Vec.len(sr.fns) {
+            fail_spv(inout st, "missing shader helper function")
+            return
+        }
+        let cp_count = Vec.len(sr.fns[cfi].params)
+        var img_fmts = Vec.[u8].with_capacity(cp_count)
+        var nu_flags = Vec.[u8].with_capacity(cp_count)
+        var arg_spv_ids = Vec.[u32].with_capacity(if ic > 0u32 { usize.from(ic) - 1usize } else { 0usize })
+        var ai: u32 = 1u32
+        loop {
+            if ai >= ic { break }
+            let pi = usize.from(ai - 1u32)
+            let arg_node = g.input_pool[is_ + usize.from(ai)]
+            let ani = usize.from(arg_node)
+            if (pi < cp_count) and (sr.fns[cfi].params[pi].mode == types.PARAM_INOUT) {
+                if g.node_ops[ani] != rvsdg.OP_LOCAL_REF {
+                    fail_spv(inout st, "inout helper argument requires a function-storage local variable")
+                    return
+                }
+                let lid = g.node_aux[ani]
+                let mapped_ty = lookup_local_var_type(st, sr, lid)
+                let var_ty = if mapped_ty != types.TY_ERROR { mapped_ty } else { g.node_types[ani] }
+                Vec.push(inout arg_spv_ids, ensure_local_var(inout st, sr.types, strings, lid, var_ty))
+                Vec.push(inout img_fmts, 0u8)
+                Vec.push(inout nu_flags, 0u8)
+            } else if (ani < Vec.len(st.desc_by_node)) and st.desc_by_node[ani].valid {
+                Vec.push(inout arg_spv_ids, st.desc_by_node[ani].var_id)
+                Vec.push(inout img_fmts, st.desc_by_node[ani].image_format)
+                Vec.push(inout nu_flags, if st.desc_by_node[ani].is_non_uniform { 1u8 } else { 0u8 })
+            } else if (ani < Vec.len(st.loaded_desc_by_node)) and st.loaded_desc_by_node[ani].valid and (st.loaded_desc_by_node[ani].ptr_id != 0u32) {
+                Vec.push(inout arg_spv_ids, st.loaded_desc_by_node[ani].ptr_id)
+                Vec.push(inout img_fmts, st.loaded_desc_by_node[ani].image_format)
+                Vec.push(inout nu_flags, if st.loaded_desc_by_node[ani].is_non_uniform { 1u8 } else { 0u8 })
+            } else {
+                Vec.push(inout arg_spv_ids, get_node_val(inout st, arg_node))
+                Vec.push(inout img_fmts, 0u8)
+                Vec.push(inout nu_flags, 0u8)
+            }
+            ai = ai + 1u32
+        }
+        let callee_spv_id = get_or_declare_helper(inout st, rm_fns, sr, strings, callee_fn_idx, Vec.as_slice(img_fmts), Vec.as_slice(nu_flags))
         if st.has_error { return }
         let res_ty = get_value_ty(inout st, sr.types, strings, ty)
         if st.has_error { return }
         let res_id = next_id(inout st)
-        var ops = Vec.[u32].with_capacity(2usize + usize.from(ic))
+        var ops = Vec.[u32].with_capacity(3usize + Vec.len(arg_spv_ids))
         Vec.push(inout ops, res_ty)
         Vec.push(inout ops, res_id)
         Vec.push(inout ops, callee_spv_id)
-        var ai: u32 = 1u32
-        loop {
-            if ai >= ic { break }
-            Vec.push(inout ops, get_node_val(inout st, g.input_pool[is_ + usize.from(ai)]))
-            ai = ai + 1u32
-        }
+        Vec.extend_from_slice(inout ops, Vec.as_slice(arg_spv_ids))
         emit_inst(inout st.fn_body, OP_FUNCTION_CALL, Vec.as_slice(ops))
         st.node_spv_id[ni] = res_id
         return
@@ -4581,8 +4954,10 @@ fn emit_helper_function(
     rm_fns: view [rvsdg.RvsdgFunction],
     in sr: sema.SemaResult,
     in strings: intern.StringInterner,
-    callee_fn_idx: u32,
+    spec_idx: usize,
 ) needs Alloc {
+    let spec = st.helper_specs[spec_idx]
+    let callee_fn_idx = spec.callee_fn_idx
     let rvsdg_idx = find_helper_rvsdg_idx(rm_fns, callee_fn_idx)
     if rvsdg_idx == 0xFFFFFFFFu32 {
         fail_spv(inout st, "missing RVSDG body for shader helper function")
@@ -4590,16 +4965,23 @@ fn emit_helper_function(
     }
     let helper_rf = rm_fns[usize.from(rvsdg_idx)]
     let fi = usize.from(callee_fn_idx)
-    let helper_spv_id = match map_find(st.helper_fn_id, u64.from(callee_fn_idx)) {
-        .Some(v) => v,
-        .None => 0u32,
-    }
+    let helper_spv_id = spec.spv_id
     let ret_ty = sr.fns[fi].return_type
     let ret_spv = get_value_ty(inout st, sr.types, strings, ret_ty)
     let pcount = Vec.len(sr.fns[fi].params)
     var param_spvs = Vec.[u32].with_capacity(pcount)
+    var param_is_desc = Vec.[u8].with_capacity(pcount)
+    var param_descs = Vec.[DescriptorBinding].with_capacity(pcount)
     for pi in 0usize..pcount {
-        Vec.push(inout param_spvs, get_value_ty(inout st, sr.types, strings, sr.fns[fi].params[pi].ty))
+        let fmt_code = if pi < usize.from(spec.img_fmt_count) {
+            st.helper_spec_fmts[usize.from(spec.img_fmt_start) + pi]
+        } else {
+            0u8
+        }
+        let hp = get_helper_param_spv_ty(inout st, sr.types, strings, sr.fns[fi].params[pi], fmt_code)
+        Vec.push(inout param_spvs, hp.spv_ty)
+        Vec.push(inout param_is_desc, if hp.is_desc { 1u8 } else { 0u8 })
+        Vec.push(inout param_descs, hp.desc)
     }
     if st.has_error { return }
     let fn_ty_id = get_function_ty(inout st, ret_spv, Vec.as_slice(param_spvs))
@@ -4609,11 +4991,19 @@ fn emit_helper_function(
     Vec.clear(inout st.fn_body)
     st.array_len_cache = new_u64_map()
     Vec.clear(inout st.loop_stack)
-    for li in 0usize..Vec.len(st.local_var_spv_id) {
-        st.local_var_spv_id[li] = 0u32
-        st.local_var_type[li] = types.TY_ERROR
-    }
+    st.local_var_spv_id = new_u64_map()
+    st.local_var_type = new_u64_map()
+    st.inout_param_locals = new_u64_map()
     st.non_uniform_locals = new_u64_map()
+    for di in 0usize..Vec.len(st.desc_by_node) {
+        st.desc_by_node[di] = empty_desc()
+    }
+    for ldi in 0usize..Vec.len(st.loaded_desc_by_node) {
+        st.loaded_desc_by_node[ldi] = empty_loaded_desc()
+    }
+    for si in 0usize..Vec.len(st.ssbo_by_node) {
+        st.ssbo_by_node[si] = empty_ssbo()
+    }
     st.in_helper = true
     st.cur_helper_ret_ty = ret_ty
 
@@ -4635,7 +5025,27 @@ fn emit_helper_function(
         if g.node_ops[ani] != rvsdg.OP_REGION_ARG { continue }
         let pidx = usize.from(u32.trunc(g.node_imm_u64[ani]))
         if pidx < pcount {
-            st.node_spv_id[ani] = param_spv_ids[pidx]
+            let p = sr.fns[fi].params[pidx]
+            if p.mode == types.PARAM_INOUT {
+                map_set(inout st.local_var_spv_id, u64.from(p.local_id), param_spv_ids[pidx])
+                map_set(inout st.local_var_type, u64.from(p.local_id), p.ty)
+                map_set(inout st.inout_param_locals, u64.from(p.local_id), 1u32)
+                st.node_spv_id[ani] = param_spv_ids[pidx]
+            } else if param_is_desc[pidx] != 0u8 {
+                var db = param_descs[pidx]
+                db.var_id = param_spv_ids[pidx]
+                let param_nu = (pidx < usize.from(spec.img_fmt_count)) and (st.helper_spec_nu[usize.from(spec.img_fmt_start) + pidx] != 0u8)
+                db.is_non_uniform = param_nu
+                if param_nu {
+                    ensure_shader_non_uniform_cap(inout st)
+                    emit_2(inout st.sec_annot, OP_DECORATE, param_spv_ids[pidx], DEC_NON_UNIFORM)
+                }
+                if ani < Vec.len(st.desc_by_node) {
+                    st.desc_by_node[ani] = db
+                }
+            } else {
+                st.node_spv_id[ani] = param_spv_ids[pidx]
+            }
         }
     }
 
@@ -4891,7 +5301,7 @@ pub fn emit_kernel_spirv(
             }
             Vec.push(inout entry_iface, var_id)
             if usize.from(param_local) < Vec.len(st.desc_by_local) {
-                st.desc_by_local[usize.from(param_local)] = DescriptorBinding.{ valid: true, var_id: var_id, img_ty: img_ty, elem_spv_ty: elem_spv_ty, kind: bind.kind, array_kind: bind.descriptor_array_kind, image_format: bind.image_format }
+                st.desc_by_local[usize.from(param_local)] = DescriptorBinding.{ valid: true, var_id: var_id, img_ty: img_ty, elem_spv_ty: elem_spv_ty, kind: bind.kind, array_kind: bind.descriptor_array_kind, image_format: bind.image_format, is_non_uniform: false }
             }
         }
     }
@@ -4933,7 +5343,14 @@ pub fn emit_kernel_spirv(
     for wi in 0usize..wgc {
         let wg_lid = sr.kernels[ki_u].workgroup_locals[wi]
         let li = usize.from(wg_lid)
-        if (li >= sema.local_count(sr)) or ((li < Vec.len(st.local_var_spv_id)) and (st.local_var_spv_id[li] != 0u32)) {
+        var already_wg = false
+        match map_find(st.local_var_spv_id, u64.from(wg_lid)) {
+            .Some(v) => {
+                if v != 0u32 { already_wg = true }
+            }
+            .None => {}
+        }
+        if (li >= sema.local_count(sr)) or already_wg {
             continue
         }
         let wg_ty = sema.local_at(sr, li).ty
@@ -4945,10 +5362,8 @@ pub fn emit_kernel_spirv(
         let var_id = next_id(inout st)
         emit_3(inout st.sec_types, OP_VARIABLE, ptr_wg, var_id, STORAGE_WORKGROUP)
         Vec.push(inout entry_iface, var_id)
-        if li < Vec.len(st.local_var_spv_id) {
-            st.local_var_spv_id[li] = var_id
-            st.local_var_type[li] = wg_ty
-        }
+        map_set(inout st.local_var_spv_id, u64.from(wg_lid), var_id)
+        map_set(inout st.local_var_type, u64.from(wg_lid), wg_ty)
     }
 
     // 6. Entry point and execution modes.
@@ -4964,7 +5379,20 @@ pub fn emit_kernel_spirv(
 
     let mid = st.main_fn_id
     if stage == sema.SHADER_STAGE_COMPUTE {
-        emit_5(inout st.sec_exec_modes, OP_EXECUTION_MODE, mid, EXEC_MODE_LOCAL_SIZE, sr.kernels[ki_u].wg_x, sr.kernels[ki_u].wg_y, sr.kernels[ki_u].wg_z)
+        let wsc_x = sr.kernels[ki_u].wg_spec_const_x
+        let wsc_y = sr.kernels[ki_u].wg_spec_const_y
+        let wsc_z = sr.kernels[ki_u].wg_spec_const_z
+        if (wsc_x != sema.INVALID_INDEX) or (wsc_y != sema.INVALID_INDEX) or (wsc_z != sema.INVALID_INDEX) {
+            let x_id = if wsc_x != sema.INVALID_INDEX { get_spec_const(inout st, sr, wsc_x) } else { get_const_u32(inout st, sr.kernels[ki_u].wg_x) }
+            let y_id = if wsc_y != sema.INVALID_INDEX { get_spec_const(inout st, sr, wsc_y) } else { get_const_u32(inout st, sr.kernels[ki_u].wg_y) }
+            let z_id = if wsc_z != sema.INVALID_INDEX { get_spec_const(inout st, sr, wsc_z) } else { get_const_u32(inout st, sr.kernels[ki_u].wg_z) }
+            let v3u32_ty = get_vec_ty(inout st, sr.types, strings, types.TY_U32, 3u32)
+            let wg_id = next_id(inout st)
+            emit_5(inout st.sec_types, OP_SPEC_CONSTANT_COMPOSITE, v3u32_ty, wg_id, x_id, y_id, z_id)
+            emit_3(inout st.sec_annot, OP_DECORATE, wg_id, DEC_BUILT_IN, BUILTIN_WORKGROUP_SIZE)
+        } else {
+            emit_5(inout st.sec_exec_modes, OP_EXECUTION_MODE, mid, EXEC_MODE_LOCAL_SIZE, sr.kernels[ki_u].wg_x, sr.kernels[ki_u].wg_y, sr.kernels[ki_u].wg_z)
+        }
     } else if stage == sema.SHADER_STAGE_FRAGMENT {
         emit_2(inout st.sec_exec_modes, OP_EXECUTION_MODE, mid, EXEC_MODE_ORIGIN_UPPER_LEFT)
         if sr.kernels[ki_u].early_fragment_tests {
@@ -5084,8 +5512,8 @@ pub fn emit_kernel_spirv(
     var hi: usize = 0usize
     loop {
         if hi >= Vec.len(st.pending_helpers) { break }
-        let h_fn_idx = st.pending_helpers[hi]
-        emit_helper_function(inout st, rm.graph, rm_fns, sr, strings, h_fn_idx)
+        let spec_idx = st.pending_helpers[hi]
+        emit_helper_function(inout st, rm.graph, rm_fns, sr, strings, spec_idx)
         if st.has_error {
             return SpirvEmitResult.{ ok: false, words: Vec.[u32].new(), error: String.from_str(String.as_str(st.error)) }
         }

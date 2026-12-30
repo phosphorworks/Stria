@@ -24,6 +24,7 @@ pub const REG_INVALID: u8 = 0u8
 pub const REG_LAMBDA: u8 = 1u8
 pub const REG_GAMMA: u8 = 2u8
 pub const REG_THETA: u8 = 3u8
+pub const REG_SWITCH: u8 = 4u8
 
 // RVSDG operation codes.
 pub const OP_INVALID: u16 = 0u16
@@ -127,6 +128,9 @@ pub const OP_MAT_MUL: u16 = 97u16
 pub const OP_MAT_VEC_MUL: u16 = 98u16
 pub const OP_VEC_MAT_MUL: u16 = 99u16
 pub const OP_MAT_SCALE: u16 = 100u16
+pub const OP_SWITCH: u16 = 101u16
+pub const OP_SPEC_CONST: u16 = 102u16
+pub const OP_LOCAL_REF: u16 = 103u16
 
 // Node flags.
 pub const FLAG_PURE: u8 = 1u8
@@ -175,6 +179,8 @@ pub struct RvsdgGraph {
     port_pool: Vec[u32],
     subregion_pool: Vec[u32],
     field_path_pool: Vec[u32],
+    switch_case_val_pool: Vec[u32],
+    switch_case_arm_pool: Vec[u32],
 }
 
 @flat
@@ -241,6 +247,8 @@ pub fn new_graph() -> RvsdgGraph needs Alloc {
         port_pool: Vec.[u32].with_capacity(32usize),
         subregion_pool: Vec.[u32].with_capacity(16usize),
         field_path_pool: Vec.[u32].new(),
+        switch_case_val_pool: Vec.[u32].new(),
+        switch_case_arm_pool: Vec.[u32].new(),
     }
 
     // Index 0 reserves the invalid sentinel for nodes and regions.
@@ -377,6 +385,13 @@ fn add_field_path(inout g: RvsdgGraph, fields: view [u32]) -> u32 needs Alloc {
     start
 }
 
+fn add_switch_cases(inout g: RvsdgGraph, vals: view [u32], arms: view [u32]) -> u32 needs Alloc {
+    let start = u32.trunc(Vec.len(g.switch_case_val_pool))
+    Vec.extend_from_slice(inout g.switch_case_val_pool, vals)
+    Vec.extend_from_slice(inout g.switch_case_arm_pool, arms)
+    start
+}
+
 fn unlink_node(inout g: RvsdgGraph, node: u32) {
     let ni = usize.from(node)
     if (node == INVALID_NODE) or (ni >= Vec.len(g.node_regions)) {
@@ -509,6 +524,9 @@ pub fn op_name(op: u16) -> Str {
     if op == OP_CONTINUE { return "Continue" }
     if op == OP_OPAQUE_EXPR { return "OpaqueExpr" }
     if op == OP_OPAQUE_STMT { return "OpaqueStmt" }
+    if op == OP_SWITCH { return "Switch" }
+    if op == OP_SPEC_CONST { return "SpecConst" }
+    if op == OP_LOCAL_REF { return "LocalRef" }
     "Invalid"
 }
 
@@ -516,6 +534,7 @@ pub fn region_kind_name(kind: u8) -> Str {
     if kind == REG_LAMBDA { return "Lambda" }
     if kind == REG_GAMMA { return "Gamma" }
     if kind == REG_THETA { return "Theta" }
+    if kind == REG_SWITCH { return "Switch" }
     "Invalid"
 }
 
@@ -678,6 +697,7 @@ struct Builder {
     state: u32,
     is_kernel: bool,
     exact_fp: bool,
+    next_temp_local: u32,
     local_ssa: Vec[u32],
     mutable_locals: Vec[u8],
     local_alloc_node: Vec[u32],
@@ -700,6 +720,7 @@ fn new_builder(local_count: usize) -> Builder needs Alloc {
         state: INVALID_NODE,
         is_kernel: false,
         exact_fp: false,
+        next_temp_local: 0u32,
         local_ssa: move ssa,
         mutable_locals: move muts,
         local_alloc_node: move allocs,
@@ -731,6 +752,7 @@ fn builder_reset(inout b: Builder) {
         b.local_alloc_node[usize.from(b.touched_alloc_lids[i])] = INVALID_NODE
     }
     Vec.clear(inout b.touched_alloc_lids)
+    b.next_temp_local = 0u32
 }
 
 fn set_local_ssa(inout b: Builder, lid: u32, val: u32) needs Alloc {
@@ -1042,10 +1064,216 @@ fn add_node_4(
     add_node(inout g, region, op, ty, sp, ast_node, Slice.as_view(ins), imm_u64, aux, aux2, flags)
 }
 
+fn pattern_has_binding(in pool: ast.AstPool, in sr: sema.SemaResult, pat: u32) -> bool {
+    if (pat == ast.INVALID_NODE) or (usize.from(pat) >= Vec.len(pool.kinds)) {
+        return false
+    }
+    let pi = usize.from(pat)
+    let pk = pool.kinds[pi]
+    if pk == ast.NODE_PATTERN_PATH {
+        return (pi < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[pi] == sema.TGT_LOCAL)
+    }
+    if (pk == ast.NODE_PATTERN_OR) or (pk == ast.NODE_PATTERN_TUPLE) {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        for i in 0u32..c {
+            if pattern_has_binding(pool, sr, list_item(pool, s, i)) {
+                return true
+            }
+        }
+        return false
+    }
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        for i in 0u32..c {
+            let fp = list_item(pool, s, i)
+            if pattern_has_binding(pool, sr, pool.a[usize.from(fp)]) {
+                return true
+            }
+        }
+        return false
+    }
+    false
+}
+
+fn collect_pattern_bound_locals(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    pat: u32,
+    inout out_lids: Vec[u32],
+) needs Alloc {
+    if (pat == ast.INVALID_NODE) or (usize.from(pat) >= Vec.len(pool.kinds)) {
+        return
+    }
+    let pi = usize.from(pat)
+    let pk = pool.kinds[pi]
+    if (pk == ast.NODE_PATTERN_PATH) and (pi < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[pi] == sema.TGT_LOCAL) {
+        let lid = sr.node_targets[pi]
+        var found = false
+        for i in 0usize..Vec.len(out_lids) {
+            if out_lids[i] == lid {
+                found = true
+                break
+            }
+        }
+        if !found {
+            Vec.push(inout out_lids, lid)
+        }
+        return
+    }
+    if (pk == ast.NODE_PATTERN_OR) and (pool.b[pi] > 0u32) {
+        collect_pattern_bound_locals(pool, sr, list_item(pool, pool.a[pi], 0u32), inout out_lids)
+        return
+    }
+    if pk == ast.NODE_PATTERN_TUPLE {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        for i in 0u32..c {
+            collect_pattern_bound_locals(pool, sr, list_item(pool, s, i), inout out_lids)
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        for i in 0u32..c {
+            let fp = list_item(pool, s, i)
+            collect_pattern_bound_locals(pool, sr, pool.a[usize.from(fp)], inout out_lids)
+        }
+    }
+}
+
+fn extract_pattern_local_val(
+    inout b: Builder,
+    inout g: RvsdgGraph,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    region: u32,
+    pat: u32,
+    val: u32,
+    target_lid: u32,
+) -> u32 needs Alloc {
+    if (pat == ast.INVALID_NODE) or (usize.from(pat) >= Vec.len(pool.kinds)) {
+        return INVALID_NODE
+    }
+    let pi = usize.from(pat)
+    let pk = pool.kinds[pi]
+    if (pk == ast.NODE_PATTERN_PATH) and (pi < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[pi] == sema.TGT_LOCAL) {
+        if sr.node_targets[pi] == target_lid {
+            return val
+        }
+        return INVALID_NODE
+    }
+    if (pk == ast.NODE_PATTERN_OR) and (pool.b[pi] > 0u32) {
+        return lower_pattern_or_local_val(inout b, inout g, pool, strings, sr, region, pat, 0u32, val, target_lid)
+    }
+    if pk == ast.NODE_PATTERN_TUPLE {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        let tup_ty = g.node_types[usize.from(val)]
+        if types.kind_of(sr.types, tup_ty) == types.TK_TUPLE {
+            let tp_idx = usize.from(types.payload_of(sr.types, tup_ty))
+            let ec = Vec.len(sr.types.tuples[tp_idx].elems)
+            for i in 0u32..c {
+                if usize.from(i) >= ec { break }
+                let ep = list_item(pool, s, i)
+                let elem_ty = sr.types.tuples[tp_idx].elems[usize.from(i)]
+                let ev = add_node_1(inout g, region, OP_TUPLE_PROJ, elem_ty, ast.span_of(pool, ep), ep, val, 0u64, i, 0u32, FLAG_PURE)
+                let found = extract_pattern_local_val(inout b, inout g, pool, strings, sr, region, ep, ev, target_lid)
+                if found != INVALID_NODE {
+                    return found
+                }
+            }
+        }
+        return INVALID_NODE
+    }
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        let st_ty = g.node_types[usize.from(val)]
+        if types.kind_of(sr.types, st_ty) == types.TK_STRUCT {
+            let sp_idx = usize.from(types.payload_of(sr.types, st_ty))
+            let fc = Vec.len(sr.types.structs[sp_idx].fields)
+            for i in 0u32..c {
+                let fp = list_item(pool, s, i)
+                let fidx = sr.node_targets[usize.from(fp)]
+                if usize.from(fidx) < fc {
+                    let fty = sr.types.structs[sp_idx].fields[usize.from(fidx)].ty
+                    let fv = add_node_1(inout g, region, OP_FIELD_PROJ, fty, ast.span_of(pool, fp), fp, val, 0u64, fidx, 0u32, FLAG_PURE)
+                    let found = extract_pattern_local_val(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(fp)], fv, target_lid)
+                    if found != INVALID_NODE {
+                        return found
+                    }
+                }
+            }
+        }
+    }
+    INVALID_NODE
+}
+
+fn lower_pattern_or_local_val(
+    inout b: Builder,
+    inout g: RvsdgGraph,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    region: u32,
+    or_pat: u32,
+    alt_idx: u32,
+    val: u32,
+    target_lid: u32,
+) -> u32 needs Alloc {
+    let opi = usize.from(or_pat)
+    let s = pool.a[opi]
+    let c = pool.b[opi]
+    let alt_pat = list_item(pool, s, alt_idx)
+    if (alt_idx + 1u32) >= c {
+        return extract_pattern_local_val(inout b, inout g, pool, strings, sr, region, alt_pat, val, target_lid)
+    }
+    let val_ty = g.node_types[usize.from(val)]
+    let pc = build_pattern_cond(inout g, pool, strings, sr, region, alt_pat, val, val_ty)
+    if (!pc.ok) or (pc.cond_node == INVALID_NODE) {
+        return extract_pattern_local_val(inout b, inout g, pool, strings, sr, region, alt_pat, val, target_lid)
+    }
+    let sp = ast.span_of(pool, or_pat)
+    let lid_ty = sema.local_at(sr, usize.from(target_lid)).ty
+    let g_reg = add_region(inout g, REG_GAMMA, region, INVALID_NODE)
+    g.region_pred_node[usize.from(g_reg)] = pc.cond_node
+    let t_reg = add_region(inout g, REG_GAMMA, g_reg, INVALID_NODE)
+    let e_reg = add_region(inout g, REG_GAMMA, g_reg, INVALID_NODE)
+    var subs: [u32; 2] = [t_reg, e_reg]
+    set_region_subregions(inout g, g_reg, Slice.as_view(subs))
+    let saved_st = b.state
+
+    let t_st = add_node_0(inout g, t_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, alt_pat, 0u64, 0u32, 0u32, 0u8)
+    var ta: [u32; 1] = [t_st]
+    set_region_args(inout g, t_reg, Slice.as_view(ta))
+    b.state = t_st
+    let tv = extract_pattern_local_val(inout b, inout g, pool, strings, sr, t_reg, alt_pat, val, target_lid)
+    var tres: [u32; 2] = [b.state, tv]
+    set_region_results(inout g, t_reg, Slice.as_view(tres))
+
+    let e_st = add_node_0(inout g, e_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, or_pat, 0u64, 0u32, 0u32, 0u8)
+    var ea: [u32; 1] = [e_st]
+    set_region_args(inout g, e_reg, Slice.as_view(ea))
+    b.state = e_st
+    let ev = lower_pattern_or_local_val(inout b, inout g, pool, strings, sr, e_reg, or_pat, alt_idx + 1u32, val, target_lid)
+    var eres: [u32; 2] = [b.state, ev]
+    set_region_results(inout g, e_reg, Slice.as_view(eres))
+
+    let g_node = add_node_2(inout g, region, OP_GAMMA, lid_ty, sp, or_pat, pc.cond_node, saved_st, 0u64, g_reg, 0u32, 0u8)
+    g.region_owner_nodes[usize.from(g_reg)] = g_node
+    b.state = g_node
+    g_node
+}
+
 fn bind_pattern(
     inout b: Builder,
     inout g: RvsdgGraph,
     in pool: ast.AstPool,
+    in strings: intern.StringInterner,
     in sr: sema.SemaResult,
     region: u32,
     pat: u32,
@@ -1064,6 +1292,30 @@ fn bind_pattern(
         }
         return
     }
+    if (pk == ast.NODE_PATTERN_OR) and (pool.b[pi] > 0u32) {
+        if !pattern_has_binding(pool, sr, pat) {
+            return
+        }
+        if pool.b[pi] == 1u32 {
+            bind_pattern(inout b, inout g, pool, strings, sr, region, list_item(pool, pool.a[pi], 0u32), val)
+            return
+        }
+        var lids = Vec.[u32].new()
+        collect_pattern_bound_locals(pool, sr, list_item(pool, pool.a[pi], 0u32), inout lids)
+        for li in 0usize..Vec.len(lids) {
+            let lid = lids[li]
+            let bound_val = lower_pattern_or_local_val(inout b, inout g, pool, strings, sr, region, pat, 0u32, val, lid)
+            if bound_val != INVALID_NODE {
+                if is_mut_local(b, lid) {
+                    let _ = ensure_local_alloc(inout b, inout g, lid, sema.local_at(sr, usize.from(lid)).ty, ast.span_of(pool, pat), pat)
+                    b.state = add_node_2(inout g, region, OP_LOCAL_STORE, types.TY_UNIT, ast.span_of(pool, pat), pat, b.state, bound_val, 0u64, lid, 0u32, 0u8)
+                } else {
+                    set_local_ssa(inout b, lid, bound_val)
+                }
+            }
+        }
+        return
+    }
     if pk == ast.NODE_PATTERN_TUPLE {
         let s = pool.a[pi]
         let c = pool.b[pi]
@@ -1076,7 +1328,7 @@ fn bind_pattern(
                 let ep = list_item(pool, s, i)
                 let elem_ty = sr.types.tuples[tp_idx].elems[usize.from(i)]
                 let ev = add_node_1(inout g, region, OP_TUPLE_PROJ, elem_ty, ast.span_of(pool, ep), ep, val, 0u64, i, 0u32, FLAG_PURE)
-                bind_pattern(inout b, inout g, pool, sr, region, ep, ev)
+                bind_pattern(inout b, inout g, pool, strings, sr, region, ep, ev)
             }
         }
         return
@@ -1094,7 +1346,7 @@ fn bind_pattern(
                 if usize.from(fidx) < fc {
                     let fty = sr.types.structs[sp_idx].fields[usize.from(fidx)].ty
                     let fv = add_node_1(inout g, region, OP_FIELD_PROJ, fty, ast.span_of(pool, fp), fp, val, 0u64, fidx, 0u32, FLAG_PURE)
-                    bind_pattern(inout b, inout g, pool, sr, region, pool.a[usize.from(fp)], fv)
+                    bind_pattern(inout b, inout g, pool, strings, sr, region, pool.a[usize.from(fp)], fv)
                 }
             }
         }
@@ -1195,6 +1447,148 @@ fn try_lower_workgroup_ref(
     )
 }
 
+fn lower_assign_to_lhs(
+    inout b: Builder,
+    inout g: RvsdgGraph,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    region: u32,
+    lhs: u32,
+    rhs_ast: u32,
+    rhs_val_pre: u32,
+    sp: source.Span,
+    ast_id: u32,
+) needs Alloc {
+    var fpath_rev = Vec.[u32].new()
+    var cur = lhs
+    var path_valid = true
+    loop {
+        if cur == ast.INVALID_NODE { break }
+        let ci = usize.from(cur)
+        let ck = pool.kinds[ci]
+        if (ck != ast.NODE_FIELD_EXPR) and (ck != ast.NODE_TUPLE_INDEX_EXPR) {
+            break
+        }
+        let base = pool.a[ci]
+        let bt = sr.node_types[usize.from(base)]
+        if (ck == ast.NODE_FIELD_EXPR) and (ci < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[ci] == sema.TGT_SIMD_LANE) {
+            Vec.push(inout fpath_rev, sr.node_targets[ci])
+        } else if (ck == ast.NODE_FIELD_EXPR) and (types.kind_of(sr.types, bt) == types.TK_STRUCT) {
+            let sidx = usize.from(types.payload_of(sr.types, bt))
+            var fidx = sema.INVALID_INDEX
+            let fn_n = Vec.len(sr.types.structs[sidx].fields)
+            for fi in 0usize..fn_n {
+                if sr.types.structs[sidx].fields[fi].name == pool.names[ci] {
+                    fidx = u32.trunc(fi)
+                    break
+                }
+            }
+            if fidx == sema.INVALID_INDEX {
+                path_valid = false
+                break
+            }
+            Vec.push(inout fpath_rev, fidx)
+        } else if ck == ast.NODE_TUPLE_INDEX_EXPR {
+            match parse_int_u64(intern.get(strings, pool.names[ci])) {
+                .Some(idx) => { Vec.push(inout fpath_rev, u32.trunc(idx)) }
+                .None => {
+                    path_valid = false
+                    break
+                }
+            }
+        } else {
+            path_valid = false
+            break
+        }
+        cur = base
+    }
+
+    var fpath = Vec.[u32].with_capacity(Vec.len(fpath_rev))
+    let fpn = Vec.len(fpath_rev)
+    for fi in 0usize..fpn {
+        Vec.push(inout fpath, fpath_rev[(fpn - 1usize) - fi])
+    }
+
+    if path_valid and (cur != ast.INVALID_NODE) and (pool.kinds[usize.from(cur)] == ast.NODE_INDEX_EXPR) {
+        let base_node = pool.a[usize.from(cur)]
+        let idx_node = pool.b[usize.from(cur)]
+        var base_val = try_lower_workgroup_ref(inout g, pool, sr, region, base_node)
+        if base_val == INVALID_NODE {
+            base_val = lower_expr(inout b, inout g, pool, strings, sr, region, base_node)
+        }
+        let idx_val = lower_expr(inout b, inout g, pool, strings, sr, region, idx_node)
+        let rhs_val = if rhs_val_pre != INVALID_NODE {
+            rhs_val_pre
+        } else {
+            lower_expr(inout b, inout g, pool, strings, sr, region, rhs_ast)
+        }
+        if (base_val != INVALID_NODE) and (idx_val != INVALID_NODE) and (rhs_val != INVALID_NODE) {
+            var fp_start: u32 = 0u32
+            let fp_count = u32.trunc(Vec.len(fpath))
+            if fp_count > 0u32 {
+                fp_start = add_field_path(inout g, Vec.as_slice(fpath))
+            }
+            b.state = add_node_4(
+                inout g,
+                region,
+                OP_INDEX_STORE,
+                sr.node_types[usize.from(lhs)],
+                sp,
+                cur,
+                b.state,
+                base_val,
+                idx_val,
+                rhs_val,
+                0u64,
+                fp_start,
+                fp_count,
+                0u8,
+            )
+        }
+        return
+    }
+
+    if path_valid and (cur != ast.INVALID_NODE) and (pool.kinds[usize.from(cur)] == ast.NODE_IDENT_EXPR) and
+        (usize.from(cur) < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[usize.from(cur)] == sema.TGT_LOCAL) {
+        let lid = sr.node_targets[usize.from(cur)]
+        let rhs_val = if rhs_val_pre != INVALID_NODE {
+            rhs_val_pre
+        } else {
+            lower_expr(inout b, inout g, pool, strings, sr, region, rhs_ast)
+        }
+        if rhs_val != INVALID_NODE {
+            let _ = ensure_local_alloc(inout b, inout g, lid, sema.local_at(sr, usize.from(lid)).ty, ast.span_of(pool, cur), cur)
+            var fp_start: u32 = 0u32
+            let fp_count = u32.trunc(Vec.len(fpath))
+            if fp_count > 0u32 {
+                fp_start = add_field_path(inout g, Vec.as_slice(fpath))
+            }
+            b.state = add_node_2(
+                inout g,
+                region,
+                OP_LOCAL_STORE,
+                sr.node_types[usize.from(lhs)],
+                sp,
+                ast_id,
+                b.state,
+                rhs_val,
+                u64.from(fp_start),
+                lid,
+                fp_count,
+                0u8,
+            )
+        }
+        return
+    }
+
+    if rhs_val_pre == INVALID_NODE {
+        let _ = lower_expr(inout b, inout g, pool, strings, sr, region, lhs)
+        let _ = lower_expr(inout b, inout g, pool, strings, sr, region, rhs_ast)
+    }
+    b.state = add_node_1(inout g, region, OP_OPAQUE_STMT, types.TY_UNIT, sp, ast_id, b.state, 0u64, 0u32, 0u32, 0u8)
+}
+
 fn lower_stmt(
     inout b: Builder,
     inout g: RvsdgGraph,
@@ -1214,7 +1608,7 @@ fn lower_stmt(
         let init = pool.c[si]
         let val = lower_expr(inout b, inout g, pool, strings, sr, region, init)
         if val != INVALID_NODE {
-            bind_pattern(inout b, inout g, pool, sr, region, pat, val)
+            bind_pattern(inout b, inout g, pool, strings, sr, region, pat, val)
         }
         return INVALID_NODE
     }
@@ -1240,123 +1634,7 @@ fn lower_stmt(
     if sk == ast.NODE_ASSIGN_STMT {
         let lhs = pool.a[si]
         let rhs = pool.b[si]
-        var fpath_rev = Vec.[u32].new()
-        var cur = lhs
-        var path_valid = true
-        loop {
-            if cur == ast.INVALID_NODE { break }
-            let ci = usize.from(cur)
-            let ck = pool.kinds[ci]
-            if (ck != ast.NODE_FIELD_EXPR) and (ck != ast.NODE_TUPLE_INDEX_EXPR) {
-                break
-            }
-            let base = pool.a[ci]
-            let bt = sr.node_types[usize.from(base)]
-            if (ck == ast.NODE_FIELD_EXPR) and (ci < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[ci] == sema.TGT_SIMD_LANE) {
-                Vec.push(inout fpath_rev, sr.node_targets[ci])
-            } else if (ck == ast.NODE_FIELD_EXPR) and (types.kind_of(sr.types, bt) == types.TK_STRUCT) {
-                let sidx = usize.from(types.payload_of(sr.types, bt))
-                var fidx = sema.INVALID_INDEX
-                let fn_n = Vec.len(sr.types.structs[sidx].fields)
-                for fi in 0usize..fn_n {
-                    if sr.types.structs[sidx].fields[fi].name == pool.names[ci] {
-                        fidx = u32.trunc(fi)
-                        break
-                    }
-                }
-                if fidx == sema.INVALID_INDEX {
-                    path_valid = false
-                    break
-                }
-                Vec.push(inout fpath_rev, fidx)
-            } else if ck == ast.NODE_TUPLE_INDEX_EXPR {
-                match parse_int_u64(intern.get(strings, pool.names[ci])) {
-                    .Some(idx) => { Vec.push(inout fpath_rev, u32.trunc(idx)) }
-                    .None => {
-                        path_valid = false
-                        break
-                    }
-                }
-            } else {
-                path_valid = false
-                break
-            }
-            cur = base
-        }
-
-        var fpath = Vec.[u32].with_capacity(Vec.len(fpath_rev))
-        let fpn = Vec.len(fpath_rev)
-        for fi in 0usize..fpn {
-            Vec.push(inout fpath, fpath_rev[(fpn - 1usize) - fi])
-        }
-
-        if path_valid and (cur != ast.INVALID_NODE) and (pool.kinds[usize.from(cur)] == ast.NODE_INDEX_EXPR) {
-            let base_node = pool.a[usize.from(cur)]
-            let idx_node = pool.b[usize.from(cur)]
-            var base_val = try_lower_workgroup_ref(inout g, pool, sr, region, base_node)
-            if base_val == INVALID_NODE {
-                base_val = lower_expr(inout b, inout g, pool, strings, sr, region, base_node)
-            }
-            let idx_val = lower_expr(inout b, inout g, pool, strings, sr, region, idx_node)
-            let rhs_val = lower_expr(inout b, inout g, pool, strings, sr, region, rhs)
-            if (base_val != INVALID_NODE) and (idx_val != INVALID_NODE) and (rhs_val != INVALID_NODE) {
-                var fp_start: u32 = 0u32
-                let fp_count = u32.trunc(Vec.len(fpath))
-                if fp_count > 0u32 {
-                    fp_start = add_field_path(inout g, Vec.as_slice(fpath))
-                }
-                b.state = add_node_4(
-                    inout g,
-                    region,
-                    OP_INDEX_STORE,
-                    sr.node_types[usize.from(lhs)],
-                    sp,
-                    cur,
-                    b.state,
-                    base_val,
-                    idx_val,
-                    rhs_val,
-                    0u64,
-                    fp_start,
-                    fp_count,
-                    0u8,
-                )
-            }
-            return INVALID_NODE
-        }
-
-        if path_valid and (cur != ast.INVALID_NODE) and (pool.kinds[usize.from(cur)] == ast.NODE_IDENT_EXPR) and
-            (usize.from(cur) < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[usize.from(cur)] == sema.TGT_LOCAL) {
-            let lid = sr.node_targets[usize.from(cur)]
-            let rhs_val = lower_expr(inout b, inout g, pool, strings, sr, region, rhs)
-            if rhs_val != INVALID_NODE {
-                let _ = ensure_local_alloc(inout b, inout g, lid, sema.local_at(sr, usize.from(lid)).ty, ast.span_of(pool, cur), cur)
-                var fp_start: u32 = 0u32
-                let fp_count = u32.trunc(Vec.len(fpath))
-                if fp_count > 0u32 {
-                    fp_start = add_field_path(inout g, Vec.as_slice(fpath))
-                }
-                b.state = add_node_2(
-                    inout g,
-                    region,
-                    OP_LOCAL_STORE,
-                    sr.node_types[usize.from(lhs)],
-                    sp,
-                    st,
-                    b.state,
-                    rhs_val,
-                    u64.from(fp_start),
-                    lid,
-                    fp_count,
-                    0u8,
-                )
-            }
-            return INVALID_NODE
-        }
-
-        let _ = lower_expr(inout b, inout g, pool, strings, sr, region, lhs)
-        let _ = lower_expr(inout b, inout g, pool, strings, sr, region, rhs)
-        b.state = add_node_1(inout g, region, OP_OPAQUE_STMT, types.TY_UNIT, sp, st, b.state, 0u64, 0u32, 0u32, 0u8)
+        lower_assign_to_lhs(inout b, inout g, pool, strings, sr, region, lhs, rhs, INVALID_NODE, sp, st)
         return INVALID_NODE
     }
     if sk == ast.NODE_FOR_STMT {
@@ -1526,31 +1804,7 @@ fn lower_expr(
             return add_node_1(inout g, region, OP_LOCAL_LOAD, ty, sp, id, b.state, 0u64, lid, 0u32, 0u8)
         }
         if tk == sema.TGT_CONST {
-            let cid = usize.from(sr.node_targets[ni])
-            if cid < Vec.len(sr.consts) {
-                let vid = usize.from(sr.consts[cid].val_idx)
-                if vid < Vec.len(sr.const_vals) {
-                    let cv = sr.const_vals[vid]
-                    if cv.kind == sema.CV_BOOL {
-                        return add_node_0(inout g, region, OP_CONST_BOOL, types.TY_BOOL, sp, id, if cv.bool_val { 1u64 } else { 0u64 }, 0u32, 0u32, FLAG_PURE)
-                    }
-                    if cv.kind == sema.CV_SIGNED {
-                        let bits = int_bit_width(sr.types, ty)
-                        let raw_u = if bits > 0u32 {
-                            bitcast.[u64](cv.signed_val) & mask_for_bits(bits)
-                        } else {
-                            bitcast.[u64](cv.signed_val)
-                        }
-                        return add_node_0(inout g, region, OP_CONST_INT, ty, sp, id, raw_u, 0u32, 0u32, FLAG_PURE | FLAG_SIGNED)
-                    }
-                    if cv.kind == sema.CV_UNSIGNED {
-                        return add_node_0(inout g, region, OP_CONST_INT, ty, sp, id, cv.unsigned_val, 0u32, 0u32, FLAG_PURE)
-                    }
-                    if cv.kind == sema.CV_FLOAT {
-                        return add_node_0(inout g, region, OP_CONST_FLOAT, ty, sp, id, bitcast.[u64](cv.float_val), 0u32, 0u32, FLAG_PURE)
-                    }
-                }
-            }
+            return lower_const_target(b, inout g, sr, region, sr.node_targets[ni], ty, sp, id)
         }
         if tk == sema.TGT_CONST_PARAM {
             let cpi = usize.from(sr.node_targets[ni])
@@ -1703,9 +1957,22 @@ fn lower_expr(
         return add_node_2(inout g, region, rop, ty, sp, id, lv, rv, 0u64, 0u32, 0u32, fl)
     }
 
+    if nk == ast.NODE_DOT_VARIANT_EXPR {
+        if (ni < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[ni] == sema.TGT_ENUM_VARIANT) {
+            return add_node_0(inout g, region, OP_CONST_INT, ty, sp, id, u64.from(sr.node_targets[ni]), 0u32, 0u32, FLAG_PURE)
+        }
+        return add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+    }
+
     if nk == ast.NODE_FIELD_EXPR {
         let base = pool.a[ni]
         let tk = if ni < Vec.len(sr.node_target_kinds) { sr.node_target_kinds[ni] } else { sema.TGT_NONE }
+        if tk == sema.TGT_CONST {
+            return lower_const_target(b, inout g, sr, region, sr.node_targets[ni], ty, sp, id)
+        }
+        if tk == sema.TGT_ENUM_VARIANT {
+            return add_node_0(inout g, region, OP_CONST_INT, ty, sp, id, u64.from(sr.node_targets[ni]), 0u32, 0u32, FLAG_PURE)
+        }
         if tk == sema.TGT_SIMD_LANE {
             let bv = lower_expr(inout b, inout g, pool, strings, sr, region, base)
             if bv == INVALID_NODE { return INVALID_NODE }
@@ -1889,11 +2156,621 @@ fn lower_expr(
         return theta_node
     }
 
+    if nk == ast.NODE_MATCH_EXPR {
+        return lower_match_expr(inout b, inout g, pool, strings, sr, region, id)
+    }
+
     if nk == ast.NODE_CALL_EXPR {
         return lower_call_expr(inout b, inout g, pool, strings, sr, region, id)
     }
 
     add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+}
+
+fn lower_const_target(
+    in b: Builder,
+    inout g: RvsdgGraph,
+    in sr: sema.SemaResult,
+    region: u32,
+    cid_u32: u32,
+    ty: u32,
+    sp: source.Span,
+    id: u32,
+) -> u32 needs Alloc {
+    let cid = usize.from(cid_u32)
+    if cid >= Vec.len(sr.consts) {
+        return add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+    }
+    if sr.consts[cid].is_spec_const {
+        return add_node_0(inout g, region, OP_SPEC_CONST, ty, sp, id, 0u64, cid_u32, 0u32, FLAG_PURE)
+    }
+    let vid = usize.from(sr.consts[cid].val_idx)
+    if vid < Vec.len(sr.const_vals) {
+        let cv = sr.const_vals[vid]
+        if cv.kind == sema.CV_BOOL {
+            return add_node_0(inout g, region, OP_CONST_BOOL, types.TY_BOOL, sp, id, if cv.bool_val { 1u64 } else { 0u64 }, 0u32, 0u32, FLAG_PURE)
+        }
+        if cv.kind == sema.CV_SIGNED {
+            let bits = int_bit_width(sr.types, ty)
+            let raw_u = if bits > 0u32 {
+                bitcast.[u64](cv.signed_val) & mask_for_bits(bits)
+            } else {
+                bitcast.[u64](cv.signed_val)
+            }
+            return add_node_0(inout g, region, OP_CONST_INT, ty, sp, id, raw_u, 0u32, 0u32, FLAG_PURE | FLAG_SIGNED)
+        }
+        if cv.kind == sema.CV_UNSIGNED {
+            return add_node_0(inout g, region, OP_CONST_INT, ty, sp, id, cv.unsigned_val, 0u32, 0u32, FLAG_PURE)
+        }
+        if cv.kind == sema.CV_FLOAT {
+            return add_node_0(inout g, region, OP_CONST_FLOAT, ty, sp, id, bitcast.[u64](cv.float_val), 0u32, 0u32, FLAG_PURE)
+        }
+    }
+    add_node_1(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)
+}
+
+fn is_tag_only_enum(in tp: types.TypePool, ty: u32) -> bool {
+    let bt = types.unwrap_distinct(tp, ty)
+    if types.kind_of(tp, bt) != types.TK_ENUM {
+        return false
+    }
+    let p = usize.from(types.payload_of(tp, bt))
+    let nv = Vec.len(tp.enums[p].variants)
+    if tp.enums[p].is_linear or tp.enums[p].is_open_extern_c or (nv == 0usize) {
+        return false
+    }
+    for vi in 0usize..nv {
+        if Vec.len(tp.enums[p].variants[vi].payloads) > 0usize {
+            return false
+        }
+    }
+    true
+}
+
+fn is_switch_scrutinee_type(in tp: types.TypePool, ty: u32) -> bool {
+    let bt = types.unwrap_distinct(tp, ty)
+    (bt == types.TY_I32) or (bt == types.TY_U32) or (bt == types.TY_ISIZE) or (bt == types.TY_USIZE) or is_tag_only_enum(tp, bt)
+}
+
+fn extract_switch_pattern(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    pat: u32,
+    inout out_lits: Vec[u32],
+    inout out_is_wild: bool,
+) -> bool needs Alloc {
+    if (pat == ast.INVALID_NODE) or (usize.from(pat) >= Vec.len(pool.kinds)) {
+        return false
+    }
+    let pi = usize.from(pat)
+    let pk = pool.kinds[pi]
+    if pk == ast.NODE_PATTERN_WILD {
+        out_is_wild = true
+        return true
+    }
+    if pk == ast.NODE_PATTERN_PATH {
+        let tk = if pi < Vec.len(sr.node_target_kinds) { sr.node_target_kinds[pi] } else { sema.TGT_NONE }
+        if tk == sema.TGT_LOCAL {
+            out_is_wild = true
+            return true
+        }
+        if tk == sema.TGT_ENUM_VARIANT {
+            Vec.push(inout out_lits, sr.node_targets[pi])
+            return true
+        }
+        return false
+    }
+    if pk == ast.NODE_PATTERN_DOT_VARIANT {
+        if (pi < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[pi] == sema.TGT_ENUM_VARIANT) {
+            Vec.push(inout out_lits, sr.node_targets[pi])
+            return true
+        }
+        return false
+    }
+    if pk == ast.NODE_PATTERN_LIT {
+        let tk = u8.trunc(pool.c[pi])
+        if tk != token.TOK_INT_LIT {
+            return false
+        }
+        match parse_int_u64(intern.get(strings, pool.names[pi])) {
+            .Some(mag) => {
+                let is_neg = (pool.flags[pi] & ast.FLAG_NEG) != 0u32
+                let val = if is_neg { u32.trunc(0u64 -% mag) } else { u32.trunc(mag) }
+                Vec.push(inout out_lits, val)
+                return true
+            }
+            .None => { return false }
+        }
+    }
+    if pk == ast.NODE_PATTERN_OR {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        for i in 0u32..c {
+            if !extract_switch_pattern(pool, strings, sr, list_item(pool, s, i), inout out_lits, inout out_is_wild) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+@flat
+struct PatternCondResult {
+    ok: bool,
+    cond_node: u32,
+}
+
+fn build_pattern_cond(
+    inout g: RvsdgGraph,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    region: u32,
+    pat: u32,
+    scrut_val: u32,
+    scrut_ty: u32,
+) -> PatternCondResult needs Alloc {
+    let fail_res = PatternCondResult.{ ok: false, cond_node: INVALID_NODE }
+    let uncond = PatternCondResult.{ ok: true, cond_node: INVALID_NODE }
+    if (pat == ast.INVALID_NODE) or (usize.from(pat) >= Vec.len(pool.kinds)) {
+        return fail_res
+    }
+    let pi = usize.from(pat)
+    let sp = ast.span_of(pool, pat)
+    let pk = pool.kinds[pi]
+    if pk == ast.NODE_PATTERN_WILD {
+        return uncond
+    }
+    if pk == ast.NODE_PATTERN_PATH {
+        let tk = if pi < Vec.len(sr.node_target_kinds) { sr.node_target_kinds[pi] } else { sema.TGT_NONE }
+        if tk == sema.TGT_LOCAL {
+            return uncond
+        }
+        if tk == sema.TGT_ENUM_VARIANT {
+            let cnode = add_node_0(inout g, region, OP_CONST_INT, scrut_ty, sp, pat, u64.from(sr.node_targets[pi]), 0u32, 0u32, FLAG_PURE)
+            let eq = add_node_2(inout g, region, OP_EQ, types.TY_BOOL, sp, pat, scrut_val, cnode, 0u64, 0u32, 0u32, FLAG_PURE)
+            return PatternCondResult.{ ok: true, cond_node: eq }
+        }
+        return fail_res
+    }
+    if pk == ast.NODE_PATTERN_DOT_VARIANT {
+        if (pi < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[pi] == sema.TGT_ENUM_VARIANT) {
+            let cnode = add_node_0(inout g, region, OP_CONST_INT, scrut_ty, sp, pat, u64.from(sr.node_targets[pi]), 0u32, 0u32, FLAG_PURE)
+            let eq = add_node_2(inout g, region, OP_EQ, types.TY_BOOL, sp, pat, scrut_val, cnode, 0u64, 0u32, 0u32, FLAG_PURE)
+            return PatternCondResult.{ ok: true, cond_node: eq }
+        }
+        return fail_res
+    }
+    if pk == ast.NODE_PATTERN_LIT {
+        let tk = u8.trunc(pool.c[pi])
+        let is_neg = (pool.flags[pi] & ast.FLAG_NEG) != 0u32
+        if tk == token.TOK_KW_TRUE {
+            return PatternCondResult.{ ok: true, cond_node: scrut_val }
+        }
+        if tk == token.TOK_KW_FALSE {
+            let n = add_node_1(inout g, region, OP_NOT, types.TY_BOOL, sp, pat, scrut_val, 0u64, 0u32, 0u32, FLAG_PURE)
+            return PatternCondResult.{ ok: true, cond_node: n }
+        }
+        if tk == token.TOK_INT_LIT {
+            match parse_int_u64(intern.get(strings, pool.names[pi])) {
+                .Some(mag) => {
+                    let val = if is_neg { 0u64 -% mag } else { mag }
+                    var fl = FLAG_PURE
+                    if types.is_signed_int(sr.types, scrut_ty) {
+                        fl = fl | FLAG_SIGNED
+                    }
+                    let cnode = add_node_0(inout g, region, OP_CONST_INT, scrut_ty, sp, pat, val, 0u32, 0u32, fl)
+                    let eq = add_node_2(inout g, region, OP_EQ, types.TY_BOOL, sp, pat, scrut_val, cnode, 0u64, 0u32, 0u32, fl)
+                    return PatternCondResult.{ ok: true, cond_node: eq }
+                }
+                .None => { return fail_res }
+            }
+        }
+        if tk == token.TOK_FLOAT_LIT {
+            match parse_float_f64(intern.get(strings, pool.names[pi])) {
+                .Some(raw_f) => {
+                    let fv = if is_neg { -raw_f } else { raw_f }
+                    let cnode = add_node_0(inout g, region, OP_CONST_FLOAT, scrut_ty, sp, pat, bitcast.[u64](fv), 0u32, 0u32, FLAG_PURE)
+                    let eq = add_node_2(inout g, region, OP_EQ, types.TY_BOOL, sp, pat, scrut_val, cnode, 0u64, 0u32, 0u32, FLAG_PURE)
+                    return PatternCondResult.{ ok: true, cond_node: eq }
+                }
+                .None => { return fail_res }
+            }
+        }
+        return fail_res
+    }
+    if pk == ast.NODE_PATTERN_OR {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        var acc = INVALID_NODE
+        for i in 0u32..c {
+            let sub = build_pattern_cond(inout g, pool, strings, sr, region, list_item(pool, s, i), scrut_val, scrut_ty)
+            if !sub.ok { return fail_res }
+            if sub.cond_node == INVALID_NODE { return uncond }
+            if acc == INVALID_NODE {
+                acc = sub.cond_node
+            } else {
+                acc = add_node_2(inout g, region, OP_LOG_OR, types.TY_BOOL, sp, pat, acc, sub.cond_node, 0u64, 0u32, 0u32, FLAG_PURE)
+            }
+        }
+        return PatternCondResult.{ ok: true, cond_node: acc }
+    }
+    if (pk == ast.NODE_PATTERN_TUPLE) and (types.kind_of(sr.types, scrut_ty) == types.TK_TUPLE) {
+        let tp_idx = usize.from(types.payload_of(sr.types, scrut_ty))
+        let ec = Vec.len(sr.types.tuples[tp_idx].elems)
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        var acc = INVALID_NODE
+        for i in 0u32..c {
+            if usize.from(i) >= ec { break }
+            let ep = list_item(pool, s, i)
+            let ety = sr.types.tuples[tp_idx].elems[usize.from(i)]
+            let ev = add_node_1(inout g, region, OP_TUPLE_PROJ, ety, ast.span_of(pool, ep), ep, scrut_val, 0u64, i, 0u32, FLAG_PURE)
+            let sub = build_pattern_cond(inout g, pool, strings, sr, region, ep, ev, ety)
+            if !sub.ok { return fail_res }
+            if sub.cond_node != INVALID_NODE {
+                if acc == INVALID_NODE {
+                    acc = sub.cond_node
+                } else {
+                    acc = add_node_2(inout g, region, OP_LOG_AND, types.TY_BOOL, sp, pat, acc, sub.cond_node, 0u64, 0u32, 0u32, FLAG_PURE)
+                }
+            }
+        }
+        return PatternCondResult.{ ok: true, cond_node: acc }
+    }
+    if (pk == ast.NODE_PATTERN_STRUCT) and (types.kind_of(sr.types, scrut_ty) == types.TK_STRUCT) {
+        let sp_idx = usize.from(types.payload_of(sr.types, scrut_ty))
+        let fc = Vec.len(sr.types.structs[sp_idx].fields)
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        var acc = INVALID_NODE
+        for i in 0u32..c {
+            let fp = list_item(pool, s, i)
+            let fidx = sr.node_targets[usize.from(fp)]
+            if usize.from(fidx) >= fc { return fail_res }
+            let fty = sr.types.structs[sp_idx].fields[usize.from(fidx)].ty
+            let fv = add_node_1(inout g, region, OP_FIELD_PROJ, fty, ast.span_of(pool, fp), fp, scrut_val, 0u64, fidx, 0u32, FLAG_PURE)
+            let sub = build_pattern_cond(inout g, pool, strings, sr, region, pool.a[usize.from(fp)], fv, fty)
+            if !sub.ok { return fail_res }
+            if sub.cond_node != INVALID_NODE {
+                if acc == INVALID_NODE {
+                    acc = sub.cond_node
+                } else {
+                    acc = add_node_2(inout g, region, OP_LOG_AND, types.TY_BOOL, sp, pat, acc, sub.cond_node, 0u64, 0u32, 0u32, FLAG_PURE)
+                }
+            }
+        }
+        return PatternCondResult.{ ok: true, cond_node: acc }
+    }
+    fail_res
+}
+
+fn lower_match_arm_pat(
+    inout b: Builder,
+    inout g: RvsdgGraph,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    region: u32,
+    match_id: u32,
+    arm: u32,
+    pat: u32,
+    guard: u32,
+    body: u32,
+    scrut_val: u32,
+    scrut_ty: u32,
+    arm_idx: u32,
+    arm_count: u32,
+    or_pat: u32,
+    or_alt_idx: u32,
+) -> u32 needs Alloc {
+    let mi = usize.from(match_id)
+    let match_ty = sr.node_types[mi]
+    let sp = ast.span_of(pool, match_id)
+
+    let pc = build_pattern_cond(inout g, pool, strings, sr, region, pat, scrut_val, scrut_ty)
+    if !pc.ok {
+        return add_node_1(inout g, region, OP_OPAQUE_EXPR, match_ty, sp, match_id, b.state, 0u64, 0u32, 0u32, 0u8)
+    }
+
+    let is_last_alt = (or_pat == ast.INVALID_NODE) or ((or_alt_idx + 1u32) >= pool.b[usize.from(or_pat)])
+    if (guard == ast.INVALID_NODE) and ((pc.cond_node == INVALID_NODE) or (((arm_idx + 1u32) == arm_count) and is_last_alt)) {
+        let ssa_mark = Vec.len(b.ssa_trail_lid)
+        bind_pattern(inout b, inout g, pool, strings, sr, region, pat, scrut_val)
+        let res = lower_expr(inout b, inout g, pool, strings, sr, region, body)
+        unwind_local_ssa(inout b, ssa_mark)
+        return res
+    }
+
+    var cond_val = pc.cond_node
+    if guard != ast.INVALID_NODE {
+        if pc.cond_node == INVALID_NODE {
+            let g_mark = Vec.len(b.ssa_trail_lid)
+            bind_pattern(inout b, inout g, pool, strings, sr, region, pat, scrut_val)
+            cond_val = lower_expr(inout b, inout g, pool, strings, sr, region, guard)
+            unwind_local_ssa(inout b, g_mark)
+        } else {
+            let g_reg = add_region(inout g, REG_GAMMA, region, INVALID_NODE)
+            g.region_pred_node[usize.from(g_reg)] = pc.cond_node
+            let g_then = add_region(inout g, REG_GAMMA, g_reg, INVALID_NODE)
+            let g_else = add_region(inout g, REG_GAMMA, g_reg, INVALID_NODE)
+            var gsub: [u32; 2] = [g_then, g_else]
+            set_region_subregions(inout g, g_reg, Slice.as_view(gsub))
+
+            let saved_st = b.state
+            let ssa_mark = Vec.len(b.ssa_trail_lid)
+
+            let t_st = add_node_0(inout g, g_then, OP_STATE_TOKEN, types.TY_UNIT, sp, guard, 0u64, 0u32, 0u32, 0u8)
+            var t_a: [u32; 1] = [t_st]
+            set_region_args(inout g, g_then, Slice.as_view(t_a))
+            b.state = t_st
+            bind_pattern(inout b, inout g, pool, strings, sr, g_then, pat, scrut_val)
+            let gv = lower_expr(inout b, inout g, pool, strings, sr, g_then, guard)
+            var t_res = Vec.[u32].with_capacity(2usize)
+            Vec.push(inout t_res, b.state)
+            if gv != INVALID_NODE { Vec.push(inout t_res, gv) }
+            set_region_results(inout g, g_then, Vec.as_slice(t_res))
+
+            unwind_local_ssa(inout b, ssa_mark)
+            let e_st = add_node_0(inout g, g_else, OP_STATE_TOKEN, types.TY_UNIT, sp, guard, 0u64, 0u32, 0u32, 0u8)
+            var e_a: [u32; 1] = [e_st]
+            set_region_args(inout g, g_else, Slice.as_view(e_a))
+            b.state = e_st
+            let fv = add_node_0(inout g, g_else, OP_CONST_BOOL, types.TY_BOOL, sp, guard, 0u64, 0u32, 0u32, FLAG_PURE)
+            var e_res: [u32; 2] = [b.state, fv]
+            set_region_results(inout g, g_else, Slice.as_view(e_res))
+
+            unwind_local_ssa(inout b, ssa_mark)
+            cond_val = add_node_2(inout g, region, OP_GAMMA, types.TY_BOOL, sp, guard, pc.cond_node, saved_st, 0u64, g_reg, 0u32, 0u8)
+            g.region_owner_nodes[usize.from(g_reg)] = cond_val
+            b.state = cond_val
+        }
+    }
+    if cond_val == INVALID_NODE {
+        return add_node_1(inout g, region, OP_OPAQUE_EXPR, match_ty, sp, match_id, b.state, 0u64, 0u32, 0u32, 0u8)
+    }
+
+    let gamma_reg = add_region(inout g, REG_GAMMA, region, INVALID_NODE)
+    g.region_pred_node[usize.from(gamma_reg)] = cond_val
+    let then_reg = add_region(inout g, REG_GAMMA, gamma_reg, INVALID_NODE)
+    let else_reg = add_region(inout g, REG_GAMMA, gamma_reg, INVALID_NODE)
+    var subs: [u32; 2] = [then_reg, else_reg]
+    set_region_subregions(inout g, gamma_reg, Slice.as_view(subs))
+
+    let saved_state = b.state
+    let ssa_mark = Vec.len(b.ssa_trail_lid)
+
+    let then_st = add_node_0(inout g, then_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, arm, 0u64, 0u32, 0u32, 0u8)
+    var ta: [u32; 1] = [then_st]
+    set_region_args(inout g, then_reg, Slice.as_view(ta))
+    b.state = then_st
+    bind_pattern(inout b, inout g, pool, strings, sr, then_reg, pat, scrut_val)
+    let then_val = lower_expr(inout b, inout g, pool, strings, sr, then_reg, body)
+    var then_res = Vec.[u32].with_capacity(2usize)
+    Vec.push(inout then_res, b.state)
+    if (match_ty != types.TY_UNIT) and (match_ty != types.TY_NEVER) and (then_val != INVALID_NODE) {
+        Vec.push(inout then_res, then_val)
+    }
+    set_region_results(inout g, then_reg, Vec.as_slice(then_res))
+
+    unwind_local_ssa(inout b, ssa_mark)
+    let else_st = add_node_0(inout g, else_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, match_id, 0u64, 0u32, 0u32, 0u8)
+    var ea: [u32; 1] = [else_st]
+    set_region_args(inout g, else_reg, Slice.as_view(ea))
+    b.state = else_st
+    var else_val = INVALID_NODE
+    if !is_last_alt {
+        let next_alt = list_item(pool, pool.a[usize.from(or_pat)], or_alt_idx + 1u32)
+        else_val = lower_match_arm_pat(inout b, inout g, pool, strings, sr, else_reg, match_id, arm, next_alt, guard, body, scrut_val, scrut_ty, arm_idx, arm_count, or_pat, or_alt_idx + 1u32)
+    } else {
+        else_val = lower_match_gamma_chain(inout b, inout g, pool, strings, sr, else_reg, match_id, scrut_val, scrut_ty, arm_idx + 1u32, arm_count)
+    }
+    var else_res = Vec.[u32].with_capacity(2usize)
+    Vec.push(inout else_res, b.state)
+    if (match_ty != types.TY_UNIT) and (match_ty != types.TY_NEVER) and (else_val != INVALID_NODE) {
+        Vec.push(inout else_res, else_val)
+    }
+    set_region_results(inout g, else_reg, Vec.as_slice(else_res))
+
+    unwind_local_ssa(inout b, ssa_mark)
+    let gamma_node = add_node_2(inout g, region, OP_GAMMA, match_ty, sp, match_id, cond_val, saved_state, 0u64, gamma_reg, 0u32, 0u8)
+    g.region_owner_nodes[usize.from(gamma_reg)] = gamma_node
+    b.state = gamma_node
+    if (g.region_terminates[usize.from(then_reg)] != 0u8) and (g.region_terminates[usize.from(else_reg)] != 0u8) {
+        g.region_terminates[usize.from(region)] = 1u8
+    }
+    gamma_node
+}
+
+fn lower_match_gamma_chain(
+    inout b: Builder,
+    inout g: RvsdgGraph,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    region: u32,
+    match_id: u32,
+    scrut_val: u32,
+    scrut_ty: u32,
+    arm_idx: u32,
+    arm_count: u32,
+) -> u32 needs Alloc {
+    let mi = usize.from(match_id)
+    let match_ty = sr.node_types[mi]
+    let sp = ast.span_of(pool, match_id)
+    let s = pool.a[mi]
+    if arm_idx >= arm_count {
+        if (match_ty != types.TY_UNIT) and (match_ty != types.TY_NEVER) {
+            return add_node_0(inout g, region, OP_CONST_ZERO, match_ty, sp, match_id, 0u64, 0u32, 0u32, FLAG_PURE)
+        }
+        return INVALID_NODE
+    }
+    let arm = list_item(pool, s, arm_idx)
+    let pat = pool.a[usize.from(arm)]
+    let guard = pool.b[usize.from(arm)]
+    let body = pool.c[usize.from(arm)]
+    if (pat != ast.INVALID_NODE) and (pool.kinds[usize.from(pat)] == ast.NODE_PATTERN_OR) and (pool.b[usize.from(pat)] >= 2u32) and pattern_has_binding(pool, sr, pat) {
+        let first_alt = list_item(pool, pool.a[usize.from(pat)], 0u32)
+        return lower_match_arm_pat(inout b, inout g, pool, strings, sr, region, match_id, arm, first_alt, guard, body, scrut_val, scrut_ty, arm_idx, arm_count, pat, 0u32)
+    }
+    lower_match_arm_pat(inout b, inout g, pool, strings, sr, region, match_id, arm, pat, guard, body, scrut_val, scrut_ty, arm_idx, arm_count, ast.INVALID_NODE, 0u32)
+}
+
+struct SwitchArmPlan {
+    arm_node: u32,
+    unique_lits: Vec[u32],
+}
+
+fn lower_match_expr(
+    inout b: Builder,
+    inout g: RvsdgGraph,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    region: u32,
+    id: u32,
+) -> u32 needs Alloc {
+    let ni = usize.from(id)
+    let ty = sr.node_types[ni]
+    let sp = ast.span_of(pool, id)
+    let scrut = pool.c[ni]
+    let scrut_val = lower_expr(inout b, inout g, pool, strings, sr, region, scrut)
+    if scrut_val == INVALID_NODE { return INVALID_NODE }
+    let scrut_ty = sr.node_types[usize.from(scrut)]
+    let s = pool.a[ni]
+    let c = pool.b[ni]
+    if c == 0u32 { return INVALID_NODE }
+
+    if is_switch_scrutinee_type(sr.types, scrut_ty) {
+        var case_arms = Vec.[SwitchArmPlan].new()
+        var seen_lits = Vec.[u32].new()
+        var explicit_default_arm = ast.INVALID_NODE
+        var tail_start_idx = c
+
+        for i in 0u32..c {
+            let arm = list_item(pool, s, i)
+            if pool.b[usize.from(arm)] != ast.INVALID_NODE {
+                tail_start_idx = i
+                break
+            }
+            var lits = Vec.[u32].new()
+            var is_wild = false
+            if !extract_switch_pattern(pool, strings, sr, pool.a[usize.from(arm)], inout lits, inout is_wild) {
+                tail_start_idx = i
+                break
+            }
+            if is_wild {
+                explicit_default_arm = arm
+                tail_start_idx = c
+                break
+            }
+            var uniq = Vec.[u32].new()
+            for li in 0usize..Vec.len(lits) {
+                let v = lits[li]
+                var dup = false
+                for si in 0usize..Vec.len(seen_lits) {
+                    if seen_lits[si] == v {
+                        dup = true
+                        break
+                    }
+                }
+                if !dup {
+                    Vec.push(inout seen_lits, v)
+                    Vec.push(inout uniq, v)
+                }
+            }
+            if Vec.len(uniq) > 0usize {
+                Vec.push(inout case_arms, SwitchArmPlan.{ arm_node: arm, unique_lits: move uniq })
+            }
+        }
+
+        if (explicit_default_arm == ast.INVALID_NODE) and (tail_start_idx == c) and (Vec.len(case_arms) >= 2usize) {
+            let last_idx = Vec.len(case_arms) - 1usize
+            explicit_default_arm = case_arms[last_idx].arm_node
+            let _ = Vec.pop(inout case_arms)
+        }
+
+        let n_cases = Vec.len(case_arms)
+        if (n_cases > 0usize) and ((explicit_default_arm != ast.INVALID_NODE) or (tail_start_idx < c)) {
+            let switch_reg = add_region(inout g, REG_SWITCH, region, INVALID_NODE)
+            g.region_pred_node[usize.from(switch_reg)] = scrut_val
+
+            let saved_state = b.state
+            let ssa_mark = Vec.len(b.ssa_trail_lid)
+
+            var sub_regs = Vec.[u32].with_capacity(n_cases + 1usize)
+            var case_vals = Vec.[u32].new()
+            var case_arm_indices = Vec.[u32].new()
+            var all_terminate = true
+
+            for ai in 0usize..n_cases {
+                let arm = case_arms[ai].arm_node
+                let arm_reg = add_region(inout g, REG_SWITCH, switch_reg, INVALID_NODE)
+                Vec.push(inout sub_regs, arm_reg)
+                let ul_n = Vec.len(case_arms[ai].unique_lits)
+                for ui in 0usize..ul_n {
+                    Vec.push(inout case_vals, case_arms[ai].unique_lits[ui])
+                    Vec.push(inout case_arm_indices, u32.trunc(ai))
+                }
+
+                unwind_local_ssa(inout b, ssa_mark)
+                let arm_st = add_node_0(inout g, arm_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, arm, 0u64, 0u32, 0u32, 0u8)
+                var aa: [u32; 1] = [arm_st]
+                set_region_args(inout g, arm_reg, Slice.as_view(aa))
+                b.state = arm_st
+                bind_pattern(inout b, inout g, pool, strings, sr, arm_reg, pool.a[usize.from(arm)], scrut_val)
+                let arm_val = lower_expr(inout b, inout g, pool, strings, sr, arm_reg, pool.c[usize.from(arm)])
+                var arm_res = Vec.[u32].with_capacity(2usize)
+                Vec.push(inout arm_res, b.state)
+                if (ty != types.TY_UNIT) and (ty != types.TY_NEVER) and (arm_val != INVALID_NODE) {
+                    Vec.push(inout arm_res, arm_val)
+                }
+                set_region_results(inout g, arm_reg, Vec.as_slice(arm_res))
+                if g.region_terminates[usize.from(arm_reg)] == 0u8 {
+                    all_terminate = false
+                }
+            }
+
+            let def_reg = add_region(inout g, REG_SWITCH, switch_reg, INVALID_NODE)
+            Vec.push(inout sub_regs, def_reg)
+            unwind_local_ssa(inout b, ssa_mark)
+            let def_st = add_node_0(inout g, def_reg, OP_STATE_TOKEN, types.TY_UNIT, sp, id, 0u64, 0u32, 0u32, 0u8)
+            var da: [u32; 1] = [def_st]
+            set_region_args(inout g, def_reg, Slice.as_view(da))
+            b.state = def_st
+            var def_val = INVALID_NODE
+            if explicit_default_arm != ast.INVALID_NODE {
+                bind_pattern(inout b, inout g, pool, strings, sr, def_reg, pool.a[usize.from(explicit_default_arm)], scrut_val)
+                def_val = lower_expr(inout b, inout g, pool, strings, sr, def_reg, pool.c[usize.from(explicit_default_arm)])
+            } else {
+                def_val = lower_match_gamma_chain(inout b, inout g, pool, strings, sr, def_reg, id, scrut_val, scrut_ty, tail_start_idx, c)
+            }
+            var def_res = Vec.[u32].with_capacity(2usize)
+            Vec.push(inout def_res, b.state)
+            if (ty != types.TY_UNIT) and (ty != types.TY_NEVER) and (def_val != INVALID_NODE) {
+                Vec.push(inout def_res, def_val)
+            }
+            set_region_results(inout g, def_reg, Vec.as_slice(def_res))
+            if g.region_terminates[usize.from(def_reg)] == 0u8 {
+                all_terminate = false
+            }
+
+            unwind_local_ssa(inout b, ssa_mark)
+            set_region_subregions(inout g, switch_reg, Vec.as_slice(sub_regs))
+            let case_start = add_switch_cases(inout g, Vec.as_slice(case_vals), Vec.as_slice(case_arm_indices))
+            let switch_node = add_node_2(inout g, region, OP_SWITCH, ty, sp, id, scrut_val, saved_state, u64.from(case_start), switch_reg, u32.trunc(Vec.len(case_vals)), 0u8)
+            g.region_owner_nodes[usize.from(switch_reg)] = switch_node
+            b.state = switch_node
+            if all_terminate {
+                g.region_terminates[usize.from(region)] = 1u8
+            }
+            return switch_node
+        }
+    }
+
+    lower_match_gamma_chain(inout b, inout g, pool, strings, sr, region, id, scrut_val, scrut_ty, 0u32, c)
 }
 
 fn callee_method_name(in pool: ast.AstPool, in strings: intern.StringInterner, call_node: u32) -> Str {
@@ -2021,6 +2898,177 @@ fn lower_call_expr(
         let an = add_node(inout g, region, OP_GPU_ATOMIC, ty, sp, id, Vec.as_slice(ins), imm, fp_start, fp_count, 0u8)
         b.state = an
         return an
+    }
+
+    if tk == sema.TGT_FN {
+        let callee_fi = usize.from(target)
+        var cb_lhs = Vec.[u32].new()
+        var cb_tmp_lid = Vec.[u32].new()
+        var cb_arg_ty = Vec.[u32].new()
+        var cb_has_index = Vec.[u8].new()
+        var cb_index_node = Vec.[u32].new()
+        var cb_base_val = Vec.[u32].new()
+        var cb_idx_val = Vec.[u32].new()
+        var cb_fp_start = Vec.[u32].new()
+        var cb_fp_count = Vec.[u32].new()
+        var call_ins = Vec.[u32].with_capacity(1usize + usize.from(c))
+        Vec.push(inout call_ins, INVALID_NODE)
+        for i in 0u32..c {
+            let arg = list_item(pool, s, i)
+            let arg_expr = pool.a[usize.from(arg)]
+            let is_inout_param = (callee_fi < Vec.len(sr.fns)) and
+                (usize.from(i) < Vec.len(sr.fns[callee_fi].params)) and
+                (sr.fns[callee_fi].params[usize.from(i)].mode == types.PARAM_INOUT)
+            if is_inout_param {
+                if (arg_expr != ast.INVALID_NODE) and (pool.kinds[usize.from(arg_expr)] == ast.NODE_IDENT_EXPR) and
+                    (usize.from(arg_expr) < Vec.len(sr.node_target_kinds)) and
+                    (sr.node_target_kinds[usize.from(arg_expr)] == sema.TGT_LOCAL) {
+                    let lid = sr.node_targets[usize.from(arg_expr)]
+                    if (usize.from(lid) < sema.local_count(sr)) and (!sema.local_at(sr, usize.from(lid)).is_workgroup) {
+                        let lty = sema.local_at(sr, usize.from(lid)).ty
+                        let _ = ensure_local_alloc(inout b, inout g, lid, lty, ast.span_of(pool, arg_expr), arg_expr)
+                        let ref_n = add_node_0(inout g, region, OP_LOCAL_REF, lty, ast.span_of(pool, arg_expr), arg_expr, 0u64, lid, 0u32, FLAG_PURE)
+                        Vec.push(inout call_ins, ref_n)
+                        continue
+                    }
+                }
+                var fpath_rev = Vec.[u32].new()
+                var proj_rev = Vec.[u32].new()
+                var cur = arg_expr
+                var path_valid = true
+                loop {
+                    if cur == ast.INVALID_NODE { break }
+                    let ci = usize.from(cur)
+                    let ck = pool.kinds[ci]
+                    if (ck != ast.NODE_FIELD_EXPR) and (ck != ast.NODE_TUPLE_INDEX_EXPR) {
+                        break
+                    }
+                    let base = pool.a[ci]
+                    let bt = sr.node_types[usize.from(base)]
+                    if (ck == ast.NODE_FIELD_EXPR) and (ci < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[ci] == sema.TGT_SIMD_LANE) {
+                        Vec.push(inout fpath_rev, sr.node_targets[ci])
+                        Vec.push(inout proj_rev, cur)
+                    } else if (ck == ast.NODE_FIELD_EXPR) and (types.kind_of(sr.types, bt) == types.TK_STRUCT) {
+                        let st_idx = usize.from(types.payload_of(sr.types, bt))
+                        let fc = Vec.len(sr.types.structs[st_idx].fields)
+                        var fidx = INVALID_NODE
+                        for fi in 0usize..fc {
+                            if sr.types.structs[st_idx].fields[fi].name == pool.names[ci] {
+                                fidx = u32.trunc(fi)
+                                break
+                            }
+                        }
+                        if fidx == INVALID_NODE {
+                            path_valid = false
+                            break
+                        }
+                        Vec.push(inout fpath_rev, fidx)
+                        Vec.push(inout proj_rev, cur)
+                    } else if ck == ast.NODE_TUPLE_INDEX_EXPR {
+                        let parsed = parse_int_u64(intern.get(strings, pool.names[ci]))
+                        match parsed {
+                            .Some(idx) => {
+                                Vec.push(inout fpath_rev, u32.trunc(idx))
+                                Vec.push(inout proj_rev, cur)
+                            }
+                            .None => {
+                                path_valid = false
+                                break
+                            }
+                        }
+                    } else {
+                        path_valid = false
+                        break
+                    }
+                    cur = base
+                }
+                let fplen = Vec.len(fpath_rev)
+                var fpath = Vec.[u32].with_capacity(fplen)
+                for fi in 0usize..fplen {
+                    Vec.push(inout fpath, fpath_rev[fplen - 1usize - fi])
+                }
+
+                var init_val = INVALID_NODE
+                var has_idx: u8 = 0u8
+                var idx_node_saved = ast.INVALID_NODE
+                var base_val_saved = INVALID_NODE
+                var idx_val_saved = INVALID_NODE
+                var fp_start_saved = 0u32
+                var fp_count_saved = 0u32
+                if path_valid and (cur != ast.INVALID_NODE) and (pool.kinds[usize.from(cur)] == ast.NODE_INDEX_EXPR) {
+                    let base_ast = pool.a[usize.from(cur)]
+                    let idx_ast = pool.b[usize.from(cur)]
+                    var base_val = try_lower_workgroup_ref(inout g, pool, sr, region, base_ast)
+                    if base_val == INVALID_NODE {
+                        base_val = lower_expr(inout b, inout g, pool, strings, sr, region, base_ast)
+                    }
+                    let idx_val = lower_expr(inout b, inout g, pool, strings, sr, region, idx_ast)
+                    if (base_val == INVALID_NODE) or (idx_val == INVALID_NODE) {
+                        return INVALID_NODE
+                    }
+                    init_val = add_node_3(inout g, region, OP_INDEX_LOAD, sr.node_types[usize.from(cur)], ast.span_of(pool, cur), cur, b.state, base_val, idx_val, 0u64, 0u32, 0u32, 0u8)
+                    let plen = Vec.len(proj_rev)
+                    for pi_fwd in 0usize..plen {
+                        let pn = proj_rev[plen - 1usize - pi_fwd]
+                        let pni = usize.from(pn)
+                        let fidx = fpath[pi_fwd]
+                        let pty = sr.node_types[pni]
+                        let psp = ast.span_of(pool, pn)
+                        if (pool.kinds[pni] == ast.NODE_FIELD_EXPR) and (pni < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[pni] == sema.TGT_SIMD_LANE) {
+                            init_val = add_node_1(inout g, region, OP_SIMD_EXTRACT, pty, psp, pn, init_val, 0u64, fidx, 0u32, FLAG_PURE)
+                        } else if pool.kinds[pni] == ast.NODE_FIELD_EXPR {
+                            init_val = add_node_1(inout g, region, OP_FIELD_PROJ, pty, psp, pn, init_val, 0u64, fidx, 0u32, FLAG_PURE)
+                        } else {
+                            init_val = add_node_1(inout g, region, OP_TUPLE_PROJ, pty, psp, pn, init_val, 0u64, fidx, 0u32, FLAG_PURE)
+                        }
+                    }
+                    has_idx = 1u8
+                    idx_node_saved = cur
+                    base_val_saved = base_val
+                    idx_val_saved = idx_val
+                    fp_count_saved = u32.trunc(Vec.len(fpath))
+                    if fp_count_saved > 0u32 {
+                        fp_start_saved = add_field_path(inout g, Vec.as_slice(fpath))
+                    }
+                } else {
+                    init_val = lower_expr(inout b, inout g, pool, strings, sr, region, arg_expr)
+                }
+                if init_val == INVALID_NODE { return INVALID_NODE }
+                let arg_ty = sr.node_types[usize.from(arg_expr)]
+                let tmp_lid = 0x80000000u32 + b.next_temp_local
+                b.next_temp_local = b.next_temp_local + 1u32
+                let _ = add_node_0(inout g, b.root_region, OP_LOCAL_ALLOC, arg_ty, sp, arg_expr, 0u64, tmp_lid, 0u32, 0u8)
+                b.state = add_node_2(inout g, region, OP_LOCAL_STORE, types.TY_UNIT, sp, arg_expr, b.state, init_val, 0u64, tmp_lid, 0u32, 0u8)
+                let ref_n = add_node_0(inout g, region, OP_LOCAL_REF, arg_ty, sp, arg_expr, 0u64, tmp_lid, 0u32, FLAG_PURE)
+                Vec.push(inout call_ins, ref_n)
+                Vec.push(inout cb_lhs, arg_expr)
+                Vec.push(inout cb_tmp_lid, tmp_lid)
+                Vec.push(inout cb_arg_ty, arg_ty)
+                Vec.push(inout cb_has_index, has_idx)
+                Vec.push(inout cb_index_node, idx_node_saved)
+                Vec.push(inout cb_base_val, base_val_saved)
+                Vec.push(inout cb_idx_val, idx_val_saved)
+                Vec.push(inout cb_fp_start, fp_start_saved)
+                Vec.push(inout cb_fp_count, fp_count_saved)
+                continue
+            }
+            let v = lower_expr(inout b, inout g, pool, strings, sr, region, arg_expr)
+            if v == INVALID_NODE { return INVALID_NODE }
+            Vec.push(inout call_ins, v)
+        }
+        call_ins[0usize] = b.state
+        let cn = add_node(inout g, region, OP_CALL, ty, sp, id, Vec.as_slice(call_ins), 0u64, target, 0u32, 0u8)
+        b.state = cn
+        for cbi in 0usize..Vec.len(cb_lhs) {
+            let updated = add_node_1(inout g, region, OP_LOCAL_LOAD, cb_arg_ty[cbi], sp, cb_lhs[cbi], b.state, 0u64, cb_tmp_lid[cbi], 0u32, 0u8)
+            if cb_has_index[cbi] != 0u8 {
+                var store_ins: [u32; 4] = [b.state, cb_base_val[cbi], cb_idx_val[cbi], updated]
+                b.state = add_node(inout g, region, OP_INDEX_STORE, cb_arg_ty[cbi], sp, cb_index_node[cbi], Slice.as_view(store_ins), 0u64, cb_fp_start[cbi], cb_fp_count[cbi], 0u8)
+            } else {
+                lower_assign_to_lhs(inout b, inout g, pool, strings, sr, region, cb_lhs[cbi], ast.INVALID_NODE, updated, sp, id)
+            }
+        }
+        return cn
     }
 
     let lower_arg_count = if (tk == sema.TGT_SAMPLER_GATHER) and (c > 0u32) { c - 1u32 } else { c }
@@ -2205,14 +3253,6 @@ fn lower_call_expr(
             return arg_vals[0usize]
         }
         return INVALID_NODE
-    }
-    if tk == sema.TGT_FN {
-        var call_ins = Vec.[u32].with_capacity(1usize + Vec.len(arg_vals))
-        Vec.push(inout call_ins, b.state)
-        Vec.extend_from_slice(inout call_ins, Vec.as_slice(arg_vals))
-        let cn = add_node(inout g, region, OP_CALL, ty, sp, id, Vec.as_slice(call_ins), 0u64, target, 0u32, 0u8)
-        b.state = cn
-        return cn
     }
     var o_ins = Vec.[u32].with_capacity(1usize + Vec.len(arg_vals))
     Vec.push(inout o_ins, b.state)
@@ -3709,7 +4749,7 @@ fn gvn_visit_region(inout st: GvnState, inout g: RvsdgGraph, in tp: types.TypePo
         }
 
         let op = g.node_ops[ci]
-        if op == OP_GAMMA {
+        if (op == OP_GAMMA) or (op == OP_SWITCH) {
             let gamma_reg = g.node_aux[ci]
             gvn_rewrite_ports(st, inout g, gamma_reg)
             let ss = g.region_sub_start[usize.from(gamma_reg)]
@@ -4163,6 +5203,22 @@ fn bce_visit_region(
             continue
         }
 
+        if op == OP_SWITCH {
+            let sreg = g.node_aux[ci]
+            let ss = g.region_sub_start[usize.from(sreg)]
+            let sc = g.region_sub_count[usize.from(sreg)]
+            for si in 0u32..sc {
+                let sub = g.subregion_pool[usize.from(ss) + usize.from(si)]
+                let fmark = Vec.len(st.facts)
+                let nmark = Vec.len(st.nn_trail_rel)
+                bce_visit_region(inout g, tp, mut_locals, inout proven_ast, sub, inout st, inout bce_eliminated)
+                bce_unwind_facts(inout st, fmark)
+                bce_unwind_non_neg(inout st, nmark)
+            }
+            cur = g.node_next_in_region[ci]
+            continue
+        }
+
         if op == OP_THETA {
             let treg = g.node_aux[ci]
             let fmark = Vec.len(st.facts)
@@ -4295,7 +5351,7 @@ fn dce_collect_regions(
         if (!is_pure) or may_trap(tp, op, g.node_types[ci], g.node_flags[ci]) or (op == OP_REGION_ARG) or (op == OP_STATE_TOKEN) {
             dce_mark(g, inout st, cur)
         }
-        if op == OP_GAMMA {
+        if (op == OP_GAMMA) or (op == OP_SWITCH) {
             let greg = g.node_aux[ci]
             Vec.push(inout st.regions, greg)
             dce_mark(g, inout st, g.region_pred_node[usize.from(greg)])
@@ -4445,7 +5501,7 @@ fn collect_region_order(in g: RvsdgGraph, reg: u32, inout order: Vec[u32]) needs
         if cur == INVALID_NODE { break }
         let ci = usize.from(cur)
         let op = g.node_ops[ci]
-        if op == OP_GAMMA {
+        if (op == OP_GAMMA) or (op == OP_SWITCH) {
             let gr = g.node_aux[ci]
             Vec.push(inout order, gr)
             let ss = g.region_sub_start[usize.from(gr)]

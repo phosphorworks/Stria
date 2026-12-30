@@ -27,6 +27,7 @@ enum class RvsdgRegionKind : uint8_t {
     Lambda,
     Gamma,
     Theta,
+    Switch,
 };
 
 enum class RvsdgOp : uint16_t {
@@ -37,12 +38,14 @@ enum class RvsdgOp : uint16_t {
     RegionArg,
     Gamma,
     Theta,
+    Switch,
 
     // Pure constants and aggregates.
     ConstInt,
     ConstFloat,
     ConstBool,
     ConstZero,
+    SpecConst,
     StructConstruct,
     TupleConstruct,
     ArrayConstruct,
@@ -131,6 +134,7 @@ enum class RvsdgOp : uint16_t {
     LocalAlloc,
     LocalLoad,
     LocalStore,
+    LocalRef,
     IndexLoad,
     IndexStore,
     Call,
@@ -191,6 +195,8 @@ struct RvsdgGraph
     std::vector<RvsdgNodeId> portPool;
     std::vector<RvsdgRegionId> subregionPool;
     std::vector<uint32_t> fieldPathPool;
+    std::vector<uint32_t> switchCaseValPool;
+    std::vector<uint32_t> switchCaseArmPool;
 
     RvsdgGraph();
 
@@ -202,6 +208,7 @@ struct RvsdgGraph
     void setRegionResults(RvsdgRegionId region, const std::vector<RvsdgNodeId>& results);
     void setRegionSubregions(RvsdgRegionId region, const std::vector<RvsdgRegionId>& subs);
     uint32_t addFieldPath(const std::vector<uint32_t>& fields);
+    uint32_t addSwitchCases(const std::vector<uint32_t>& vals, const std::vector<uint32_t>& arms);
     void unlinkNode(RvsdgNodeId node);
 };
 

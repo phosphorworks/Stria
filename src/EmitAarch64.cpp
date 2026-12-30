@@ -1448,7 +1448,7 @@ private:
             }
             for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
                 const auto& fn = m_sema.fns[fi];
-                const bool isExportRoot = !fn.isKernel && fn.hasBody && !fn.isExternC
+                const bool isExportRoot = !fn.isKernel && !fn.hasShaderHandleParam && fn.hasBody && !fn.isExternC
                     && fn.moduleId == m_sema.entryModuleId && fn.isPub && !fn.isGenericInst && !fn.isImplMethod;
                 if (isExportRoot && cpuReach[fi] == 0U) {
                     cpuReach[fi] = 1U;
@@ -1500,7 +1500,7 @@ private:
             if (fn.isExternC && m_opts.allowExternCalls) {
                 continue;
             }
-            if (!fn.hasBody || fn.isKernel || skipFn[fi] != 0U) {
+            if (!fn.hasBody || fn.isKernel || fn.hasShaderHandleParam || skipFn[fi] != 0U) {
                 continue;
             }
             if (fn.isExternC || fn.isOverlayWrapper || fn.isCppBridge) {

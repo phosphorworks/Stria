@@ -476,6 +476,8 @@ TEST(LspServerTest, BuiltinTypeReceiverAndImplDotCompletions)
         {52, "boolx"},
         {53, "i32x"},
         {54, "u32x"},
+        {55, "@spec"},
+        {56, "@"},
     };
 
     int64_t ver = 2;
@@ -726,6 +728,10 @@ TEST(LspServerTest, BuiltinTypeReceiverAndImplDotCompletions)
     }
     for (std::string_view t : {"u32x2", "u32x3", "u32x4"}) {
         EXPECT_TRUE(hasCompletionLabel(msgs, 54, t)) << "top-level completion missing: " << t;
+    }
+    EXPECT_TRUE(hasCompletionLabel(msgs, 55, "spec_const"));
+    for (std::string_view a : {"spec_const", "compute", "vertex", "fragment", "binding", "location", "workgroup"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 56, a)) << "attribute completion missing: " << a;
     }
 }
 
@@ -1560,6 +1566,8 @@ TEST(LspServerTest, SelfHostShaderGpuAndSamplerCompletionParity)
         {25, "boolx"},
         {26, "i32x"},
         {27, "u32x"},
+        {28, "@spec"},
+        {29, "@"},
     };
     int64_t ver = 2;
     for (const auto& p : probes) {
@@ -1771,6 +1779,10 @@ TEST(LspServerTest, SelfHostShaderGpuAndSamplerCompletionParity)
     }
     for (std::string_view t : {"u32x2", "u32x3", "u32x4"}) {
         EXPECT_TRUE(hasCompletionLabel(msgs, 27, t)) << "selfhost top-level completion missing: " << t;
+    }
+    EXPECT_TRUE(hasCompletionLabel(msgs, 28, "spec_const"));
+    for (std::string_view a : {"spec_const", "compute", "vertex", "fragment", "binding", "location", "workgroup"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 29, a)) << "selfhost attribute completion missing: " << a;
     }
 }
 #endif

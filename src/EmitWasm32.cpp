@@ -127,7 +127,7 @@ public:
             if (!fn.hasBody) {
                 continue;
             }
-            if (fn.isExternC || fn.isOverlayWrapper || fn.isKernel || fn.isCppBridge) {
+            if (fn.isExternC || fn.isOverlayWrapper || fn.isKernel || fn.hasShaderHandleParam || fn.isCppBridge) {
                 fail(m_ast.spans[fn.declNode],
                      std::string(targetTag()) + " backend does not support extern/kernel/C++ bridge functions");
                 return std::unexpected(m_errorMsg);

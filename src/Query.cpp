@@ -3669,7 +3669,7 @@ QueryResult queryIr(const IrQueryOptions& opts)
             }
             regOrder.push_back(reg);
             for (RvsdgNodeId n = g.regionFirstNode[reg]; n != kInvalidRvsdgNode; n = g.nodeNextInRegion[n]) {
-                if (g.nodeOps[n] == RvsdgOp::Gamma) {
+                if (g.nodeOps[n] == RvsdgOp::Gamma || g.nodeOps[n] == RvsdgOp::Switch) {
                     const RvsdgRegionId gr = g.nodeAux[n];
                     regOrder.push_back(gr);
                     const uint32_t ss = g.regionSubStart[gr];

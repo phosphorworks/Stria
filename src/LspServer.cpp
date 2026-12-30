@@ -1690,6 +1690,7 @@ struct CompletionCursorContext
     uint32_t prefixStart = 0;
     bool inCommentOrString = false;
     bool hasDotReceiver = false;
+    bool hasAtAttr = false;
     std::string prefix;
     std::vector<DotSegment> dotChain;
 };
@@ -1798,6 +1799,10 @@ CompletionCursorContext extractCompletionContext(std::string_view content, uint3
     }
     ctx.prefixStart = pStart;
     ctx.prefix = std::string(content.substr(pStart, clamped - pStart));
+
+    if (pStart >= 1U && content[pStart - 1U] == '@') {
+        ctx.hasAtAttr = true;
+    }
 
     // Detect whether a receiver expression immediately precedes a member-access dot.
     if (pStart >= 2U && content[pStart - 1U] == '.' && content[pStart - 2U] != '.') {
@@ -3492,7 +3497,7 @@ public:
                               R"("hoverProvider":true,)"
                               R"("definitionProvider":true,)"
                               R"("documentSymbolProvider":true,)"
-                              R"("completionProvider":{"triggerCharacters":[".","/"]},)"
+                              R"("completionProvider":{"triggerCharacters":[".","/","@"]},)"
                               R"("documentFormattingProvider":true,)"
                               R"("codeActionProvider":{"codeActionKinds":["quickfix"]})"
                               R"(},"serverInfo":{"name":"stria-lsp","version":)";
@@ -5640,7 +5645,44 @@ private:
             }
         };
 
-        if (cursorCtx.hasDotReceiver || !cursorCtx.dotChain.empty()) {
+        if (cursorCtx.hasAtAttr) {
+            static constexpr struct
+            {
+                const char* label;
+                const char* detail;
+            } kAttrs[] = {
+                {"spec_const", "@spec_const(id = N)"},
+                {"compute", "@compute(wg = (x, y, z))"},
+                {"vertex", "@vertex"},
+                {"fragment", "@fragment"},
+                {"binding", "@binding(set = S, binding = B)"},
+                {"location", "@location(N)"},
+                {"builtin", "@builtin(name)"},
+                {"index", "@index(0 | 1)"},
+                {"format", "@format(rgba8 | rgba32f | ...)"},
+                {"readonly", "@readonly"},
+                {"writeonly", "@writeonly"},
+                {"workgroup", "@workgroup"},
+                {"early_fragment_tests", "@early_fragment_tests"},
+                {"depth", "@depth(greater | less | unchanged)"},
+                {"interp", "@interp(flat | noperspective | centroid | sample)"},
+                {"flat_interp", "@flat_interp"},
+                {"flat", "@flat"},
+                {"layout", "@layout(std140 | std430)"},
+                {"packed", "@packed"},
+                {"align", "@align(N)"},
+                {"extern", "@extern(\"C\")"},
+                {"export", "@export"},
+                {"target", "@target(...)"},
+                {"tailcall", "@tailcall"},
+                {"cold", "@cold"},
+                {"opt", "@opt(...)"},
+                {"no_drop_alloc", "@no_drop_alloc"},
+            };
+            for (const auto& a : kAttrs) {
+                addItem(a.label, 14 /* Keyword */, a.detail);
+            }
+        } else if (cursorCtx.hasDotReceiver || !cursorCtx.dotChain.empty()) {
             if (!cursorCtx.dotChain.empty()) {
                 const std::string& seg0 = cursorCtx.dotChain[0].name;
                 const uint32_t seg0Idx = cursorCtx.dotChain[0].indexCount;
