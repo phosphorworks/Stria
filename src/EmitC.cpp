@@ -1118,6 +1118,11 @@ private:
         case TypeKind::Sampler2D:
         case TypeKind::Sampler2DArray:
         case TypeKind::StorageImage2D:
+        case TypeKind::Texture2D:
+        case TypeKind::Sampler:
+        case TypeKind::Sampler3D:
+        case TypeKind::SamplerCube:
+        case TypeKind::Sampler2DShadow:
         case TypeKind::Uniform:
             return "stria_unit";
         }
@@ -5860,7 +5865,10 @@ private:
         for (const auto& b : ki.bindings) {
             if (b.kind == KernelParamBinding::Kind::UniformBuffer || b.kind == KernelParamBinding::Kind::Sampler2D
                 || b.kind == KernelParamBinding::Kind::Sampler2DArray
-                || b.kind == KernelParamBinding::Kind::StorageImage2D
+                || b.kind == KernelParamBinding::Kind::StorageImage2D || b.kind == KernelParamBinding::Kind::Texture2D
+                || b.kind == KernelParamBinding::Kind::Sampler || b.kind == KernelParamBinding::Kind::Sampler3D
+                || b.kind == KernelParamBinding::Kind::SamplerCube
+                || b.kind == KernelParamBinding::Kind::Sampler2DShadow
                 || b.kind == KernelParamBinding::Kind::BuiltInInput) {
                 return true;
             }

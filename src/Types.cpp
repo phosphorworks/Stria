@@ -231,6 +231,11 @@ bool isPlainImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::Sampler2D:
     case TypeKind::Sampler2DArray:
     case TypeKind::StorageImage2D:
+    case TypeKind::Texture2D:
+    case TypeKind::Sampler:
+    case TypeKind::Sampler3D:
+    case TypeKind::SamplerCube:
+    case TypeKind::Sampler2DShadow:
     case TypeKind::Uniform:
         return false;
     case TypeKind::ErrorUnion:
@@ -263,6 +268,11 @@ bool isViewImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::Sampler2D:
     case TypeKind::Sampler2DArray:
     case TypeKind::StorageImage2D:
+    case TypeKind::Texture2D:
+    case TypeKind::Sampler:
+    case TypeKind::Sampler3D:
+    case TypeKind::SamplerCube:
+    case TypeKind::Sampler2DShadow:
     case TypeKind::Uniform:
         return true;
     case TypeKind::FnType: {
@@ -577,6 +587,11 @@ bool isSendImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::Sampler2D:
     case TypeKind::Sampler2DArray:
     case TypeKind::StorageImage2D:
+    case TypeKind::Texture2D:
+    case TypeKind::Sampler:
+    case TypeKind::Sampler3D:
+    case TypeKind::SamplerCube:
+    case TypeKind::Sampler2DShadow:
     case TypeKind::Uniform:
         return false;
     case TypeKind::WeakLock: {
@@ -739,6 +754,11 @@ bool isShareImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::Sampler2D:
     case TypeKind::Sampler2DArray:
     case TypeKind::StorageImage2D:
+    case TypeKind::Texture2D:
+    case TypeKind::Sampler:
+    case TypeKind::Sampler3D:
+    case TypeKind::SamplerCube:
+    case TypeKind::Sampler2DShadow:
     case TypeKind::Uniform:
         return false;
     case TypeKind::Distinct:
@@ -1724,6 +1744,11 @@ TypePool::TypePool()
     pushType(TypeKind::Sampler2D); // 37
     pushType(TypeKind::Sampler2DArray); // 38
     pushType(TypeKind::StorageImage2D); // 39
+    pushType(TypeKind::Texture2D); // 40
+    pushType(TypeKind::Sampler); // 41
+    pushType(TypeKind::Sampler3D); // 42
+    pushType(TypeKind::SamplerCube); // 43
+    pushType(TypeKind::Sampler2DShadow); // 44
 }
 
 TypeId TypePool::pushType(TypeKind kind, uint32_t payloadIdx)
@@ -1996,6 +2021,11 @@ bool TypePool::isPlain(TypeId id) const
     case TypeKind::Sampler2D:
     case TypeKind::Sampler2DArray:
     case TypeKind::StorageImage2D:
+    case TypeKind::Texture2D:
+    case TypeKind::Sampler:
+    case TypeKind::Sampler3D:
+    case TypeKind::SamplerCube:
+    case TypeKind::Sampler2DShadow:
     case TypeKind::Uniform:
         return false;
     default:
@@ -2021,6 +2051,11 @@ bool TypePool::isView(TypeId id) const
     case TypeKind::Sampler2D:
     case TypeKind::Sampler2DArray:
     case TypeKind::StorageImage2D:
+    case TypeKind::Texture2D:
+    case TypeKind::Sampler:
+    case TypeKind::Sampler3D:
+    case TypeKind::SamplerCube:
+    case TypeKind::Sampler2DShadow:
     case TypeKind::Uniform:
         return true;
     case TypeKind::FnType: {
@@ -3532,6 +3567,16 @@ std::string TypePool::format(TypeId id, const StringPool& strings) const
         return "Sampler2DArray";
     case TypeKind::StorageImage2D:
         return "StorageImage2D";
+    case TypeKind::Texture2D:
+        return "Texture2D";
+    case TypeKind::Sampler:
+        return "Sampler";
+    case TypeKind::Sampler3D:
+        return "Sampler3D";
+    case TypeKind::SamplerCube:
+        return "SamplerCube";
+    case TypeKind::Sampler2DShadow:
+        return "Sampler2DShadow";
     case TypeKind::Uniform:
         return "Uniform[" + format(uniformInfo(id).inner, strings) + "]";
     }

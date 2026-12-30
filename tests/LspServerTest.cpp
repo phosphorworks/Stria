@@ -463,6 +463,12 @@ TEST(LspServerTest, BuiltinTypeReceiverAndImplDotCompletions)
         {39, "Sampler2D."},
         {40, "Sampler2DArray."},
         {41, "StorageImage2D."},
+        {42, "Texture2D."},
+        {43, "Sampler3D."},
+        {44, "SamplerCube."},
+        {45, "Sampler2DShadow."},
+        {46, "Texture"},
+        {47, "Sampler"},
     };
 
     int64_t ver = 2;
@@ -588,10 +594,12 @@ TEST(LspServerTest, BuiltinTypeReceiverAndImplDotCompletions)
     EXPECT_FALSE(hasCompletionLabel(msgs, 37, "push"));
     EXPECT_FALSE(hasCompletionLabel(msgs, 37, "len"));
 
-    // Verify gpu.*, Sampler2D.*, Sampler2DArray.*, and StorageImage2D.* completions include all shader intrinsics.
+    // Verify gpu.*, Sampler2D.*, Sampler2DArray.*, Texture2D.*, Sampler3D.*, SamplerCube.*, Sampler2DShadow.*, and
+    // StorageImage2D.* completions include all shader intrinsics.
     for (std::string_view m : {"discard",
                                "barrier",
                                "memory_barrier",
+                               "non_uniform",
                                "atomic_add",
                                "atomic_min",
                                "atomic_max",
@@ -645,12 +653,32 @@ TEST(LspServerTest, BuiltinTypeReceiverAndImplDotCompletions)
                                "face_forward"}) {
         EXPECT_TRUE(hasCompletionLabel(msgs, 38, m)) << "gpu. missing: " << m;
     }
-    for (std::string_view m : {"sample", "sample_lod", "texel_fetch", "size"}) {
+    for (std::string_view m :
+         {"sample", "sample_lod", "sample_grad", "sample_bias", "gather", "texel_fetch", "size", "query_levels"}) {
         EXPECT_TRUE(hasCompletionLabel(msgs, 39, m)) << "Sampler2D. missing: " << m;
         EXPECT_TRUE(hasCompletionLabel(msgs, 40, m)) << "Sampler2DArray. missing: " << m;
+        EXPECT_TRUE(hasCompletionLabel(msgs, 42, m)) << "Texture2D. missing: " << m;
     }
     for (std::string_view m : {"image_load", "image_store", "image_size"}) {
         EXPECT_TRUE(hasCompletionLabel(msgs, 41, m)) << "StorageImage2D. missing: " << m;
+    }
+    for (std::string_view m :
+         {"sample", "sample_lod", "sample_grad", "sample_bias", "texel_fetch", "size", "query_levels"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 43, m)) << "Sampler3D. missing: " << m;
+    }
+    EXPECT_FALSE(hasCompletionLabel(msgs, 43, "gather"));
+    for (std::string_view m :
+         {"sample", "sample_lod", "sample_grad", "sample_bias", "gather", "size", "query_levels"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 44, m)) << "SamplerCube. missing: " << m;
+    }
+    EXPECT_FALSE(hasCompletionLabel(msgs, 44, "texel_fetch"));
+    for (std::string_view m : {"sample_compare", "sample_compare_lod", "gather_compare", "size", "query_levels"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 45, m)) << "Sampler2DShadow. missing: " << m;
+    }
+    EXPECT_TRUE(hasCompletionLabel(msgs, 46, "Texture2D"));
+    for (std::string_view t :
+         {"Sampler", "Sampler2D", "Sampler2DArray", "Sampler3D", "SamplerCube", "Sampler2DShadow"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 47, t)) << "top-level completion missing: " << t;
     }
 }
 
@@ -1467,7 +1495,9 @@ TEST(LspServerTest, SelfHostShaderGpuAndSamplerCompletionParity)
         std::string line;
     };
     const std::vector<ShaderProbe> probes = {
-        {10, "Shader."}, {11, "gpu."}, {12, "Sampler2D."}, {13, "Sampler2DArray."}, {14, "StorageImage2D."},
+        {10, "Shader."},          {11, "gpu."},       {12, "Sampler2D."}, {13, "Sampler2DArray."},
+        {14, "StorageImage2D."},  {15, "Texture2D."}, {16, "Sampler3D."}, {17, "SamplerCube."},
+        {18, "Sampler2DShadow."}, {19, "Texture"},    {20, "Sampler"},
     };
     int64_t ver = 2;
     for (const auto& p : probes) {
@@ -1578,6 +1608,7 @@ TEST(LspServerTest, SelfHostShaderGpuAndSamplerCompletionParity)
     }
     for (std::string_view m : {"barrier",
                                "memory_barrier",
+                               "non_uniform",
                                "atomic_add",
                                "atomic_min",
                                "atomic_max",
@@ -1612,12 +1643,32 @@ TEST(LspServerTest, SelfHostShaderGpuAndSamplerCompletionParity)
                                "degrees"}) {
         EXPECT_TRUE(hasCompletionLabel(msgs, 11, m)) << "selfhost gpu. missing: " << m;
     }
-    for (std::string_view m : {"sample", "sample_lod", "texel_fetch", "size"}) {
+    for (std::string_view m :
+         {"sample", "sample_lod", "sample_grad", "sample_bias", "gather", "texel_fetch", "size", "query_levels"}) {
         EXPECT_TRUE(hasCompletionLabel(msgs, 12, m)) << "selfhost Sampler2D. missing: " << m;
         EXPECT_TRUE(hasCompletionLabel(msgs, 13, m)) << "selfhost Sampler2DArray. missing: " << m;
+        EXPECT_TRUE(hasCompletionLabel(msgs, 15, m)) << "selfhost Texture2D. missing: " << m;
     }
     for (std::string_view m : {"image_load", "image_store", "image_size"}) {
         EXPECT_TRUE(hasCompletionLabel(msgs, 14, m)) << "selfhost StorageImage2D. missing: " << m;
+    }
+    for (std::string_view m :
+         {"sample", "sample_lod", "sample_grad", "sample_bias", "texel_fetch", "size", "query_levels"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 16, m)) << "selfhost Sampler3D. missing: " << m;
+    }
+    EXPECT_FALSE(hasCompletionLabel(msgs, 16, "gather"));
+    for (std::string_view m :
+         {"sample", "sample_lod", "sample_grad", "sample_bias", "gather", "size", "query_levels"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 17, m)) << "selfhost SamplerCube. missing: " << m;
+    }
+    EXPECT_FALSE(hasCompletionLabel(msgs, 17, "texel_fetch"));
+    for (std::string_view m : {"sample_compare", "sample_compare_lod", "gather_compare", "size", "query_levels"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 18, m)) << "selfhost Sampler2DShadow. missing: " << m;
+    }
+    EXPECT_TRUE(hasCompletionLabel(msgs, 19, "Texture2D"));
+    for (std::string_view t :
+         {"Sampler", "Sampler2D", "Sampler2DArray", "Sampler3D", "SamplerCube", "Sampler2DShadow"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 20, t)) << "selfhost top-level completion missing: " << t;
     }
 }
 #endif

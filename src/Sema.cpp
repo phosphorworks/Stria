@@ -5227,6 +5227,21 @@ private:
         if (name == "StorageImage2D") {
             return kStorageImage2DType;
         }
+        if (name == "Texture2D") {
+            return kTexture2DType;
+        }
+        if (name == "Sampler") {
+            return kSamplerType;
+        }
+        if (name == "Sampler3D") {
+            return kSampler3DType;
+        }
+        if (name == "SamplerCube") {
+            return kSamplerCubeType;
+        }
+        if (name == "Sampler2DShadow") {
+            return kSampler2DShadowType;
+        }
         if (name == "u8x16") {
             return m_out.types.internSimdVec(kU8Type, 16);
         }
@@ -5285,6 +5300,11 @@ private:
         case TypeKind::Sampler2D:
         case TypeKind::Sampler2DArray:
         case TypeKind::StorageImage2D:
+        case TypeKind::Texture2D:
+        case TypeKind::Sampler:
+        case TypeKind::Sampler3D:
+        case TypeKind::SamplerCube:
+        case TypeKind::Sampler2DShadow:
         case TypeKind::Uniform:
             return true;
         case TypeKind::Distinct:
@@ -5374,6 +5394,81 @@ private:
         }
         std::unordered_set<TypeId> visited;
         return containsShaderOnlyHandleImpl(ty, visited);
+    }
+
+    static bool descriptorHandleKindForTypeKind(TypeKind k, KernelParamBinding::Kind& outKind)
+    {
+        switch (k) {
+        case TypeKind::Sampler2D:
+            outKind = KernelParamBinding::Kind::Sampler2D;
+            return true;
+        case TypeKind::Sampler2DArray:
+            outKind = KernelParamBinding::Kind::Sampler2DArray;
+            return true;
+        case TypeKind::StorageImage2D:
+            outKind = KernelParamBinding::Kind::StorageImage2D;
+            return true;
+        case TypeKind::Texture2D:
+            outKind = KernelParamBinding::Kind::Texture2D;
+            return true;
+        case TypeKind::Sampler:
+            outKind = KernelParamBinding::Kind::Sampler;
+            return true;
+        case TypeKind::Sampler3D:
+            outKind = KernelParamBinding::Kind::Sampler3D;
+            return true;
+        case TypeKind::SamplerCube:
+            outKind = KernelParamBinding::Kind::SamplerCube;
+            return true;
+        case TypeKind::Sampler2DShadow:
+            outKind = KernelParamBinding::Kind::Sampler2DShadow;
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    struct DescriptorParamShape
+    {
+        bool isDescriptor = false;
+        KernelParamBinding::Kind kind = KernelParamBinding::Kind::Sampler2D;
+        TypeId handleType = kErrorType;
+        uint8_t arrayKind = kDescArrayNone;
+        uint64_t arrayLen = 0;
+        bool isMutRuntime = false;
+    };
+
+    DescriptorParamShape classifyDescriptorParam(TypeId ty) const
+    {
+        DescriptorParamShape out;
+        const TypeKind k = m_out.types.kindOf(ty);
+        if (descriptorHandleKindForTypeKind(k, out.kind)) {
+            out.isDescriptor = true;
+            out.handleType = ty;
+            out.arrayKind = kDescArrayNone;
+            return out;
+        }
+        if (k == TypeKind::Array) {
+            const auto& ai = m_out.types.arrayInfo(ty);
+            if (descriptorHandleKindForTypeKind(m_out.types.kindOf(ai.elem), out.kind)) {
+                out.isDescriptor = true;
+                out.handleType = ai.elem;
+                out.arrayKind = kDescArrayFixed;
+                out.arrayLen = ai.length;
+                return out;
+            }
+        }
+        if (k == TypeKind::ViewSlice) {
+            const auto& vs = m_out.types.viewSliceInfo(ty);
+            if (descriptorHandleKindForTypeKind(m_out.types.kindOf(vs.elem), out.kind)) {
+                out.isDescriptor = true;
+                out.handleType = vs.elem;
+                out.arrayKind = kDescArrayRuntime;
+                out.isMutRuntime = vs.isMut;
+                return out;
+            }
+        }
+        return out;
     }
 
     TypeId resolveKernelParamType(NodeId typeNode)
@@ -5546,10 +5641,12 @@ private:
             const TypeId pt = p.type;
             if (pt != kErrorType) {
                 const TypeKind pk = m_out.types.kindOf(pt);
+                const DescriptorParamShape dshape = classifyDescriptorParam(pt);
                 const bool isDescriptorType =
-                    (pk == TypeKind::ViewSlice || pk == TypeKind::Uniform || pk == TypeKind::Sampler2D
-                     || pk == TypeKind::Sampler2DArray || pk == TypeKind::StorageImage2D);
-                if (pk != TypeKind::StorageImage2D && (attrs.hasFormat || attrs.imageAccessFlags != 0U)) {
+                    (pk == TypeKind::ViewSlice || pk == TypeKind::Uniform || dshape.isDescriptor);
+                const bool isStorageImgDesc =
+                    (dshape.isDescriptor && dshape.kind == KernelParamBinding::Kind::StorageImage2D);
+                if (!isStorageImgDesc && (attrs.hasFormat || attrs.imageAccessFlags != 0U)) {
                     m_diags.error("E_SEMA_SHADER_ATTR", attrs.hasFormat ? attrs.formatSpan : attrs.accessSpan,
                                   "'@format', '@readonly' and '@writeonly' are only valid on 'StorageImage2D' "
                                   "parameters");
@@ -5585,7 +5682,29 @@ private:
                                       "duplicate '@binding(set = " + std::to_string(setIdx) + ", binding = "
                                           + std::to_string(bindingIdx) + ")' in '@compute' function '" + fnName + "'");
                     }
-                    if (pk == TypeKind::ViewSlice) {
+                    if (dshape.isDescriptor) {
+                        if (dshape.arrayKind == kDescArrayRuntime && dshape.isMutRuntime) {
+                            m_diags.error("E_SEMA_SHADER_TYPE", pSpan,
+                                          "runtime descriptor array requires read-only 'view [T]', not 'view mut [T]'");
+                        } else if (dshape.arrayKind == kDescArrayFixed
+                                   && (dshape.arrayLen == 0ULL || dshape.arrayLen > UINT32_MAX)) {
+                            m_diags.error("E_SEMA_SHADER_TYPE", pSpan,
+                                          "fixed-size descriptor array requires length >= 1");
+                        }
+                        KernelParamBinding b;
+                        b.kind = dshape.kind;
+                        b.paramIdx = paramIdx;
+                        b.setIdx = setIdx;
+                        b.bindingIdx = bindingIdx;
+                        b.elemType = dshape.handleType;
+                        b.descriptorArrayKind = dshape.arrayKind;
+                        b.descriptorArrayLen = static_cast<uint32_t>(dshape.arrayLen);
+                        if (dshape.kind == KernelParamBinding::Kind::StorageImage2D) {
+                            b.imageFormat = attrs.imageFormat;
+                            b.imageAccessFlags = attrs.imageAccessFlags;
+                        }
+                        ki.bindings.push_back(b);
+                    } else if (pk == TypeKind::ViewSlice) {
                         const auto& vs = m_out.types.viewSliceInfo(pt);
                         std::string reason;
                         if (!m_out.types.isZeroValid(vs.elem)
@@ -5624,36 +5743,10 @@ private:
                         b.bindingIdx = bindingIdx;
                         b.elemType = inner;
                         ki.bindings.push_back(b);
-                    } else if (pk == TypeKind::Sampler2D) {
-                        KernelParamBinding b;
-                        b.kind = KernelParamBinding::Kind::Sampler2D;
-                        b.paramIdx = paramIdx;
-                        b.setIdx = setIdx;
-                        b.bindingIdx = bindingIdx;
-                        b.elemType = pt;
-                        ki.bindings.push_back(b);
-                    } else if (pk == TypeKind::Sampler2DArray) {
-                        KernelParamBinding b;
-                        b.kind = KernelParamBinding::Kind::Sampler2DArray;
-                        b.paramIdx = paramIdx;
-                        b.setIdx = setIdx;
-                        b.bindingIdx = bindingIdx;
-                        b.elemType = pt;
-                        ki.bindings.push_back(b);
-                    } else if (pk == TypeKind::StorageImage2D) {
-                        KernelParamBinding b;
-                        b.kind = KernelParamBinding::Kind::StorageImage2D;
-                        b.paramIdx = paramIdx;
-                        b.setIdx = setIdx;
-                        b.bindingIdx = bindingIdx;
-                        b.elemType = pt;
-                        b.imageFormat = attrs.imageFormat;
-                        b.imageAccessFlags = attrs.imageAccessFlags;
-                        ki.bindings.push_back(b);
                     } else {
                         m_diags.error("E_SEMA_SHADER_TYPE", pSpan,
-                                      "'@binding' requires 'Uniform[T]', 'Sampler2D', 'Sampler2DArray', "
-                                      "'StorageImage2D' or 'view [T]'");
+                                      "'@binding' requires 'Uniform[T]', a descriptor handle or descriptor array, or "
+                                      "'view [T]'");
                     }
                 } else if (isGidVec3 || pt == kU32Type) {
                     if (ki.hasGlobalId
@@ -5705,7 +5798,7 @@ private:
                     m_diags.error("E_SEMA_KERNEL_PARAM", pSpan,
                                   "unsupported '@compute' parameter type '" + m_out.types.format(pt, m_strings) + "'",
                                   "use 'vec[u32, 3]' or 'u32' for gid, a @flat @layout(std430) push struct, "
-                                  "'Uniform[T]', 'Sampler2D', 'Sampler2DArray', 'StorageImage2D' or 'view [T]' / "
+                                  "'Uniform[T]', a descriptor handle or descriptor array, or 'view [T]' / "
                                   "'view mut [T]' buffers");
                 }
             }
@@ -6470,7 +6563,10 @@ private:
             const TypeId pt = p.type;
             if (pt != kErrorType) {
                 const TypeKind pk = m_out.types.kindOf(pt);
-                if (pk != TypeKind::StorageImage2D && (attrs.hasFormat || attrs.imageAccessFlags != 0U)) {
+                const DescriptorParamShape dshape = classifyDescriptorParam(pt);
+                const bool isStorageImgDesc =
+                    (dshape.isDescriptor && dshape.kind == KernelParamBinding::Kind::StorageImage2D);
+                if (!isStorageImgDesc && (attrs.hasFormat || attrs.imageAccessFlags != 0U)) {
                     m_diags.error("E_SEMA_SHADER_ATTR", attrs.hasFormat ? attrs.formatSpan : attrs.accessSpan,
                                   "'@format', '@readonly' and '@writeonly' are only valid on 'StorageImage2D' "
                                   "parameters");
@@ -6541,31 +6637,27 @@ private:
                         b.bindingIdx = attrs.bindingIdx;
                         b.elemType = inner;
                         ki.bindings.push_back(b);
-                    } else if (pk == TypeKind::Sampler2D) {
+                    } else if (dshape.isDescriptor) {
+                        if (dshape.arrayKind == kDescArrayRuntime && dshape.isMutRuntime) {
+                            m_diags.error("E_SEMA_SHADER_TYPE", pSpan,
+                                          "runtime descriptor array requires read-only 'view [T]', not 'view mut [T]'");
+                        } else if (dshape.arrayKind == kDescArrayFixed
+                                   && (dshape.arrayLen == 0ULL || dshape.arrayLen > UINT32_MAX)) {
+                            m_diags.error("E_SEMA_SHADER_TYPE", pSpan,
+                                          "fixed-size descriptor array requires length >= 1");
+                        }
                         KernelParamBinding b;
-                        b.kind = KernelParamBinding::Kind::Sampler2D;
+                        b.kind = dshape.kind;
                         b.paramIdx = paramIdx;
                         b.setIdx = attrs.setIdx;
                         b.bindingIdx = attrs.bindingIdx;
-                        b.elemType = pt;
-                        ki.bindings.push_back(b);
-                    } else if (pk == TypeKind::Sampler2DArray) {
-                        KernelParamBinding b;
-                        b.kind = KernelParamBinding::Kind::Sampler2DArray;
-                        b.paramIdx = paramIdx;
-                        b.setIdx = attrs.setIdx;
-                        b.bindingIdx = attrs.bindingIdx;
-                        b.elemType = pt;
-                        ki.bindings.push_back(b);
-                    } else if (pk == TypeKind::StorageImage2D) {
-                        KernelParamBinding b;
-                        b.kind = KernelParamBinding::Kind::StorageImage2D;
-                        b.paramIdx = paramIdx;
-                        b.setIdx = attrs.setIdx;
-                        b.bindingIdx = attrs.bindingIdx;
-                        b.elemType = pt;
-                        b.imageFormat = attrs.imageFormat;
-                        b.imageAccessFlags = attrs.imageAccessFlags;
+                        b.elemType = dshape.handleType;
+                        b.descriptorArrayKind = dshape.arrayKind;
+                        b.descriptorArrayLen = static_cast<uint32_t>(dshape.arrayLen);
+                        if (dshape.kind == KernelParamBinding::Kind::StorageImage2D) {
+                            b.imageFormat = attrs.imageFormat;
+                            b.imageAccessFlags = attrs.imageAccessFlags;
+                        }
                         ki.bindings.push_back(b);
                     } else if (pk == TypeKind::ViewSlice) {
                         const auto& vs = m_out.types.viewSliceInfo(pt);
@@ -6589,8 +6681,8 @@ private:
                         ki.bindings.push_back(b);
                     } else {
                         m_diags.error("E_SEMA_SHADER_TYPE", pSpan,
-                                      "'@binding' requires 'Uniform[T]', 'Sampler2D', 'Sampler2DArray', "
-                                      "'StorageImage2D' or 'view [T]'");
+                                      "'@binding' requires 'Uniform[T]', a descriptor handle or descriptor array, or "
+                                      "'view [T]'");
                     }
                 } else if (pk == TypeKind::Struct) {
                     if (ki.hasPushConstant) {
@@ -7110,12 +7202,17 @@ private:
                 return;
             case NodeKind::CallExpr: {
                 const TargetKind tk = m_out.nodeTargetKinds[n];
-                const bool stageOnlyCall = (tk == TargetKind::GpuDiscard || tk == TargetKind::GpuBarrier
-                                            || tk == TargetKind::GpuMemoryBarrier || tk == TargetKind::GpuAtomic
-                                            || tk == TargetKind::SamplerSample || tk == TargetKind::SamplerSampleLod
-                                            || tk == TargetKind::SamplerSize || tk == TargetKind::SamplerTexelFetch
-                                            || tk == TargetKind::StorageImageLoad || tk == TargetKind::StorageImageStore
-                                            || tk == TargetKind::StorageImageSize || tk == TargetKind::UniformGet);
+                const bool stageOnlyCall =
+                    (tk == TargetKind::GpuDiscard || tk == TargetKind::GpuBarrier || tk == TargetKind::GpuMemoryBarrier
+                     || tk == TargetKind::GpuAtomic || tk == TargetKind::GpuNonUniform
+                     || tk == TargetKind::SamplerSample || tk == TargetKind::SamplerSampleLod
+                     || tk == TargetKind::SamplerSampleGrad || tk == TargetKind::SamplerSampleBias
+                     || tk == TargetKind::SamplerGather || tk == TargetKind::SamplerSize
+                     || tk == TargetKind::SamplerTexelFetch || tk == TargetKind::SamplerQueryLevels
+                     || tk == TargetKind::SamplerSampleCompare || tk == TargetKind::SamplerSampleCompareLod
+                     || tk == TargetKind::SamplerGatherCompare || tk == TargetKind::StorageImageLoad
+                     || tk == TargetKind::StorageImageStore || tk == TargetKind::StorageImageSize
+                     || tk == TargetKind::UniformGet);
                 if (!isKernelAllowedCallTarget(tk) || stageOnlyCall) {
                     m_diags.error("E_SEMA_KERNEL_UNSUPPORTED_CALL", m_ast.spans[n],
                                   "shader helper function '" + hname + "' forbids this call");
@@ -7418,15 +7515,14 @@ private:
 
     bool isKernelLocalTypeAllowed(TypeId ty) const
     {
+        if (containsShaderOnlyHandle(ty)) {
+            return false;
+        }
         if (ty == kErrorType || ty == kNeverType || ty == kUnitType || ty == kBoolType || ty == kU32Type
-            || ty == kI32Type || ty == kF32Type || ty == kUSizeType || ty == kSampler2DType
-            || ty == kSampler2DArrayType) {
+            || ty == kI32Type || ty == kF32Type || ty == kUSizeType) {
             return true;
         }
         const TypeKind k = m_out.types.kindOf(ty);
-        if (k == TypeKind::Uniform) {
-            return isKernelLocalTypeAllowed(m_out.types.uniformInfo(ty).inner);
-        }
         if (k == TypeKind::Distinct) {
             return isKernelLocalTypeAllowed(m_out.types.distinctInfo(ty).underlying);
         }
@@ -7506,10 +7602,18 @@ private:
         case TargetKind::GpuBarrier:
         case TargetKind::GpuMemoryBarrier:
         case TargetKind::GpuAtomic:
+        case TargetKind::GpuNonUniform:
         case TargetKind::SamplerSample:
         case TargetKind::SamplerSampleLod:
+        case TargetKind::SamplerSampleGrad:
+        case TargetKind::SamplerSampleBias:
+        case TargetKind::SamplerGather:
         case TargetKind::SamplerSize:
         case TargetKind::SamplerTexelFetch:
+        case TargetKind::SamplerQueryLevels:
+        case TargetKind::SamplerSampleCompare:
+        case TargetKind::SamplerSampleCompareLod:
+        case TargetKind::SamplerGatherCompare:
         case TargetKind::StorageImageLoad:
         case TargetKind::StorageImageStore:
         case TargetKind::StorageImageSize:
@@ -7580,11 +7684,14 @@ private:
         for (const auto& b : ki.bindings) {
             if (b.kind == KernelParamBinding::Kind::UniformBuffer || b.kind == KernelParamBinding::Kind::Sampler2D
                 || b.kind == KernelParamBinding::Kind::Sampler2DArray
-                || b.kind == KernelParamBinding::Kind::StorageImage2D
+                || b.kind == KernelParamBinding::Kind::StorageImage2D || b.kind == KernelParamBinding::Kind::Texture2D
+                || b.kind == KernelParamBinding::Kind::Sampler || b.kind == KernelParamBinding::Kind::Sampler3D
+                || b.kind == KernelParamBinding::Kind::SamplerCube
+                || b.kind == KernelParamBinding::Kind::Sampler2DShadow
                 || b.kind == KernelParamBinding::Kind::BuiltInInput) {
                 m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[kArg],
-                              "'Shader.dispatch_cpu' does not support '@builtin(...)', 'Uniform[T]', 'Sampler2D', "
-                              "'Sampler2DArray' or 'StorageImage2D' parameters");
+                              "'Shader.dispatch_cpu' does not support '@builtin(...)', 'Uniform[T]', sampler, "
+                              "texture or 'StorageImage2D' parameters");
                 for (uint32_t i = 2U; i < argCount; ++i) {
                     (void)checkExpr(m_ast.a[listItem(argStart, i)], kErrorType);
                 }
@@ -7680,112 +7787,422 @@ private:
         return false;
     }
 
-    TypeId checkSamplerCall(NodeId id, bool isArray, std::string_view mname, uint32_t s, uint32_t c)
+    bool findDescriptorBinding(NodeId descExpr, KernelParamBinding::Kind expectedKind,
+                               KernelParamBinding* outBind = nullptr) const
     {
-        const std::string tname = isArray ? "Sampler2DArray" : "Sampler2D";
-        const TypeId expectedTex = isArray ? kSampler2DArrayType : kSampler2DType;
+        if (!m_inKernel || m_curFnIdx >= m_out.fns.size()) {
+            return false;
+        }
+        const uint32_t kIdx = m_out.fns[m_curFnIdx].kernelIdx;
+        if (kIdx >= m_out.kernels.size() || descExpr == kInvalidNode) {
+            return false;
+        }
+        bool isIndexed = false;
+        NodeId targetNode = descExpr;
+        if (m_ast.kinds[descExpr] == NodeKind::IndexExpr) {
+            isIndexed = true;
+            targetNode = m_ast.a[descExpr];
+        }
+        if (targetNode == kInvalidNode || m_out.nodeTargetKinds[targetNode] != TargetKind::Local) {
+            return false;
+        }
+        const uint32_t lid = m_out.nodeTargets[targetNode];
+        const auto& fn = m_out.fns[m_curFnIdx];
+        for (const auto& b : m_out.kernels[kIdx].bindings) {
+            if (b.kind == expectedKind && b.paramIdx < fn.params.size() && fn.params[b.paramIdx].localId == lid) {
+                if (isIndexed && b.descriptorArrayKind == kDescArrayNone) {
+                    return false;
+                }
+                if (!isIndexed && b.descriptorArrayKind != kDescArrayNone) {
+                    return false;
+                }
+                if (outBind != nullptr) {
+                    *outBind = b;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    TypeId checkSamplerCall(NodeId id, uint32_t descKindCode, std::string_view mname, uint32_t s, uint32_t c)
+    {
+        std::string tname = "Sampler2D";
+        TypeId expectedTex = kSampler2DType;
+        KernelParamBinding::Kind expectedBindKind = KernelParamBinding::Kind::Sampler2D;
+        if (descKindCode == kDescKindSampler2DArray) {
+            tname = "Sampler2DArray";
+            expectedTex = kSampler2DArrayType;
+            expectedBindKind = KernelParamBinding::Kind::Sampler2DArray;
+        } else if (descKindCode == kDescKindTexture2D) {
+            tname = "Texture2D";
+            expectedTex = kTexture2DType;
+            expectedBindKind = KernelParamBinding::Kind::Texture2D;
+        } else if (descKindCode == kDescKindSampler3D) {
+            tname = "Sampler3D";
+            expectedTex = kSampler3DType;
+            expectedBindKind = KernelParamBinding::Kind::Sampler3D;
+        } else if (descKindCode == kDescKindSamplerCube) {
+            tname = "SamplerCube";
+            expectedTex = kSamplerCubeType;
+            expectedBindKind = KernelParamBinding::Kind::SamplerCube;
+        } else if (descKindCode == kDescKindSampler2DShadow) {
+            tname = "Sampler2DShadow";
+            expectedTex = kSampler2DShadowType;
+            expectedBindKind = KernelParamBinding::Kind::Sampler2DShadow;
+        }
+
+        const bool isArray2D = (descKindCode == kDescKindSampler2DArray);
+        const bool isTex2D = (descKindCode == kDescKindTexture2D);
+        const bool is3D = (descKindCode == kDescKindSampler3D);
+        const bool isCube = (descKindCode == kDescKindSamplerCube);
+        const bool isShadow = (descKindCode == kDescKindSampler2DShadow);
+
         const TypeId f32x2Ty = m_out.types.internSimdVec(kF32Type, 2U);
+        const TypeId f32x3Ty = m_out.types.internSimdVec(kF32Type, 3U);
         const TypeId f32x4Ty = m_out.types.internSimdVec(kF32Type, 4U);
         const TypeId i32x2Ty = m_out.types.internSimdVec(kI32Type, 2U);
+        const TypeId i32x3Ty = m_out.types.internSimdVec(kI32Type, 3U);
+        const TypeId u32x2Ty = m_out.types.internSimdVec(kU32Type, 2U);
+        const TypeId u32x3Ty = m_out.types.internSimdVec(kU32Type, 3U);
 
         auto checkAllArgsFallback = [&]() {
             for (uint32_t i = 0; i < c; ++i) {
                 (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
             }
         };
+        auto checkNoInoutArgs = [&]() {
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId argNode = listItem(s, i);
+                if ((m_ast.flags[argNode] & kFlagInout) != 0U) {
+                    m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[argNode],
+                                  "'" + tname + "." + std::string(mname) + "' argument cannot be 'inout'");
+                }
+            }
+        };
+        auto checkDescParamArg = [&](uint32_t argIdx, TypeId expTy, KernelParamBinding::Kind bkind,
+                                     const std::string& label) -> TypeId {
+            const NodeId argNode = listItem(s, argIdx);
+            const NodeId argExpr = m_ast.a[argNode];
+            const TypeId actual = checkExpr(argExpr, expTy);
+            checkAssignable(expTy, actual, m_ast.spans[argNode], label);
+            if (m_inKernel && actual == expTy && !findDescriptorBinding(argExpr, bkind)) {
+                m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[argNode],
+                              "'" + tname + "." + std::string(mname)
+                                  + "' requires a shader descriptor parameter or indexed descriptor array");
+            }
+            return actual;
+        };
 
-        if (mname == "sample") {
-            if (!m_inKernel || m_curShaderStage != ShaderStage::Fragment) {
-                m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
-                              "'" + tname
-                                  + ".sample' uses implicit LOD and requires '@fragment'. Use 'sample_lod' in "
-                                    "'@vertex' or '@compute'");
-            }
-            const uint32_t need = isArray ? 3U : 2U;
-            if (c != need) {
-                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
-                              "'" + tname + ".sample' takes " + std::to_string(need) + " arguments");
-                checkAllArgsFallback();
-                return f32x4Ty;
-            }
-            const TypeId t0 = checkExpr(m_ast.a[listItem(s, 0)], expectedTex);
-            const TypeId t1 = checkExpr(m_ast.a[listItem(s, 1)], f32x2Ty);
-            checkAssignable(expectedTex, t0, m_ast.spans[listItem(s, 0)], tname + ".sample sampler");
-            checkAssignable(f32x2Ty, t1, m_ast.spans[listItem(s, 1)], tname + ".sample uv");
-            if (isArray) {
+        if (isShadow) {
+            if (mname == "sample_compare") {
+                if (!m_inKernel || m_curShaderStage != ShaderStage::Fragment) {
+                    m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                                  "'Sampler2DShadow.sample_compare' uses implicit LOD and requires '@fragment'. Use "
+                                  "'sample_compare_lod' in '@vertex' or '@compute'");
+                }
+                checkNoInoutArgs();
+                if (c != 3U) {
+                    m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                  "'Sampler2DShadow.sample_compare' takes 3 arguments (s, uv, dref)");
+                    checkAllArgsFallback();
+                    return kF32Type;
+                }
+                (void)checkDescParamArg(0U, expectedTex, expectedBindKind, "Sampler2DShadow.sample_compare sampler");
+                const TypeId t1 = checkExpr(m_ast.a[listItem(s, 1)], f32x2Ty);
                 const TypeId t2 = checkExpr(m_ast.a[listItem(s, 2)], kF32Type);
-                checkAssignable(kF32Type, t2, m_ast.spans[listItem(s, 2)], tname + ".sample layer");
+                checkAssignable(f32x2Ty, t1, m_ast.spans[listItem(s, 1)], "Sampler2DShadow.sample_compare uv");
+                checkAssignable(kF32Type, t2, m_ast.spans[listItem(s, 2)], "Sampler2DShadow.sample_compare dref");
+                setNode(id, kF32Type, TargetKind::SamplerSampleCompare, descKindCode);
+                return kF32Type;
             }
-            setNode(id, f32x4Ty, TargetKind::SamplerSample, isArray ? 1U : 0U);
-            return f32x4Ty;
-        }
-        if (mname == "sample_lod") {
-            if (!m_inKernel) {
-                m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
-                              "'" + tname + ".sample_lod' is only allowed inside shader functions");
-            }
-            const uint32_t need = isArray ? 4U : 3U;
-            if (c != need) {
-                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
-                              "'" + tname + ".sample_lod' takes " + std::to_string(need) + " arguments");
-                checkAllArgsFallback();
-                return f32x4Ty;
-            }
-            const TypeId t0 = checkExpr(m_ast.a[listItem(s, 0)], expectedTex);
-            const TypeId t1 = checkExpr(m_ast.a[listItem(s, 1)], f32x2Ty);
-            checkAssignable(expectedTex, t0, m_ast.spans[listItem(s, 0)], tname + ".sample_lod sampler");
-            checkAssignable(f32x2Ty, t1, m_ast.spans[listItem(s, 1)], tname + ".sample_lod uv");
-            if (isArray) {
+            if (mname == "sample_compare_lod") {
+                if (!m_inKernel) {
+                    m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                                  "'Sampler2DShadow.sample_compare_lod' is only allowed inside shader functions");
+                }
+                checkNoInoutArgs();
+                if (c != 4U) {
+                    m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                  "'Sampler2DShadow.sample_compare_lod' takes 4 arguments (s, uv, dref, lod)");
+                    checkAllArgsFallback();
+                    return kF32Type;
+                }
+                (void)checkDescParamArg(0U, expectedTex, expectedBindKind,
+                                        "Sampler2DShadow.sample_compare_lod sampler");
+                const TypeId t1 = checkExpr(m_ast.a[listItem(s, 1)], f32x2Ty);
                 const TypeId t2 = checkExpr(m_ast.a[listItem(s, 2)], kF32Type);
                 const TypeId t3 = checkExpr(m_ast.a[listItem(s, 3)], kF32Type);
-                checkAssignable(kF32Type, t2, m_ast.spans[listItem(s, 2)], tname + ".sample_lod layer");
-                checkAssignable(kF32Type, t3, m_ast.spans[listItem(s, 3)], tname + ".sample_lod lod");
-            } else {
-                const TypeId t2 = checkExpr(m_ast.a[listItem(s, 2)], kF32Type);
-                checkAssignable(kF32Type, t2, m_ast.spans[listItem(s, 2)], tname + ".sample_lod lod");
+                checkAssignable(f32x2Ty, t1, m_ast.spans[listItem(s, 1)], "Sampler2DShadow.sample_compare_lod uv");
+                checkAssignable(kF32Type, t2, m_ast.spans[listItem(s, 2)], "Sampler2DShadow.sample_compare_lod dref");
+                checkAssignable(kF32Type, t3, m_ast.spans[listItem(s, 3)], "Sampler2DShadow.sample_compare_lod lod");
+                setNode(id, kF32Type, TargetKind::SamplerSampleCompareLod, descKindCode);
+                return kF32Type;
             }
-            setNode(id, f32x4Ty, TargetKind::SamplerSampleLod, isArray ? 1U : 0U);
-            return f32x4Ty;
+            if (mname == "gather_compare") {
+                if (!m_inKernel) {
+                    m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                                  "'Sampler2DShadow.gather_compare' is only allowed inside shader functions");
+                }
+                checkNoInoutArgs();
+                if (c != 3U) {
+                    m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                  "'Sampler2DShadow.gather_compare' takes 3 arguments (s, uv, dref)");
+                    checkAllArgsFallback();
+                    return f32x4Ty;
+                }
+                (void)checkDescParamArg(0U, expectedTex, expectedBindKind, "Sampler2DShadow.gather_compare sampler");
+                const TypeId t1 = checkExpr(m_ast.a[listItem(s, 1)], f32x2Ty);
+                const TypeId t2 = checkExpr(m_ast.a[listItem(s, 2)], kF32Type);
+                checkAssignable(f32x2Ty, t1, m_ast.spans[listItem(s, 1)], "Sampler2DShadow.gather_compare uv");
+                checkAssignable(kF32Type, t2, m_ast.spans[listItem(s, 2)], "Sampler2DShadow.gather_compare dref");
+                setNode(id, f32x4Ty, TargetKind::SamplerGatherCompare, descKindCode);
+                return f32x4Ty;
+            }
+        } else {
+            if (mname == "sample") {
+                if (!m_inKernel || m_curShaderStage != ShaderStage::Fragment) {
+                    m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                                  "'" + tname
+                                      + ".sample' uses implicit LOD and requires '@fragment'. Use 'sample_lod' in "
+                                        "'@vertex' or '@compute'");
+                }
+                checkNoInoutArgs();
+                const uint32_t need = (isArray2D || isTex2D) ? 3U : 2U;
+                if (c != need) {
+                    m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                  "'" + tname + ".sample' takes " + std::to_string(need) + " arguments");
+                    checkAllArgsFallback();
+                    return f32x4Ty;
+                }
+                (void)checkDescParamArg(0U, expectedTex, expectedBindKind, tname + ".sample texture");
+                if (isTex2D) {
+                    (void)checkDescParamArg(1U, kSamplerType, KernelParamBinding::Kind::Sampler,
+                                            "Texture2D.sample sampler");
+                    const TypeId t2 = checkExpr(m_ast.a[listItem(s, 2)], f32x2Ty);
+                    checkAssignable(f32x2Ty, t2, m_ast.spans[listItem(s, 2)], "Texture2D.sample uv");
+                } else {
+                    const TypeId coordTy = (is3D || isCube) ? f32x3Ty : f32x2Ty;
+                    const TypeId t1 = checkExpr(m_ast.a[listItem(s, 1)], coordTy);
+                    checkAssignable(coordTy, t1, m_ast.spans[listItem(s, 1)], tname + ".sample uv");
+                    if (isArray2D) {
+                        const TypeId t2 = checkExpr(m_ast.a[listItem(s, 2)], kF32Type);
+                        checkAssignable(kF32Type, t2, m_ast.spans[listItem(s, 2)], tname + ".sample layer");
+                    }
+                }
+                setNode(id, f32x4Ty, TargetKind::SamplerSample, descKindCode);
+                return f32x4Ty;
+            }
+            if (mname == "sample_lod") {
+                if (!m_inKernel) {
+                    m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                                  "'" + tname + ".sample_lod' is only allowed inside shader functions");
+                }
+                checkNoInoutArgs();
+                const uint32_t need = (isArray2D || isTex2D) ? 4U : 3U;
+                if (c != need) {
+                    m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                  "'" + tname + ".sample_lod' takes " + std::to_string(need) + " arguments");
+                    checkAllArgsFallback();
+                    return f32x4Ty;
+                }
+                (void)checkDescParamArg(0U, expectedTex, expectedBindKind, tname + ".sample_lod texture");
+                if (isTex2D) {
+                    (void)checkDescParamArg(1U, kSamplerType, KernelParamBinding::Kind::Sampler,
+                                            "Texture2D.sample_lod sampler");
+                    const TypeId t2 = checkExpr(m_ast.a[listItem(s, 2)], f32x2Ty);
+                    const TypeId t3 = checkExpr(m_ast.a[listItem(s, 3)], kF32Type);
+                    checkAssignable(f32x2Ty, t2, m_ast.spans[listItem(s, 2)], "Texture2D.sample_lod uv");
+                    checkAssignable(kF32Type, t3, m_ast.spans[listItem(s, 3)], "Texture2D.sample_lod lod");
+                } else {
+                    const TypeId coordTy = (is3D || isCube) ? f32x3Ty : f32x2Ty;
+                    const TypeId t1 = checkExpr(m_ast.a[listItem(s, 1)], coordTy);
+                    checkAssignable(coordTy, t1, m_ast.spans[listItem(s, 1)], tname + ".sample_lod uv");
+                    if (isArray2D) {
+                        const TypeId t2 = checkExpr(m_ast.a[listItem(s, 2)], kF32Type);
+                        const TypeId t3 = checkExpr(m_ast.a[listItem(s, 3)], kF32Type);
+                        checkAssignable(kF32Type, t2, m_ast.spans[listItem(s, 2)], tname + ".sample_lod layer");
+                        checkAssignable(kF32Type, t3, m_ast.spans[listItem(s, 3)], tname + ".sample_lod lod");
+                    } else {
+                        const TypeId t2 = checkExpr(m_ast.a[listItem(s, 2)], kF32Type);
+                        checkAssignable(kF32Type, t2, m_ast.spans[listItem(s, 2)], tname + ".sample_lod lod");
+                    }
+                }
+                setNode(id, f32x4Ty, TargetKind::SamplerSampleLod, descKindCode);
+                return f32x4Ty;
+            }
+            if (mname == "sample_grad") {
+                if (!m_inKernel) {
+                    m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                                  "'" + tname + ".sample_grad' is only allowed inside shader functions");
+                }
+                checkNoInoutArgs();
+                const uint32_t need = isTex2D ? 5U : 4U;
+                if (c != need) {
+                    m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                  "'" + tname + ".sample_grad' takes " + std::to_string(need) + " arguments");
+                    checkAllArgsFallback();
+                    return f32x4Ty;
+                }
+                (void)checkDescParamArg(0U, expectedTex, expectedBindKind, tname + ".sample_grad texture");
+                uint32_t coordIdx = 1U;
+                if (isTex2D) {
+                    (void)checkDescParamArg(1U, kSamplerType, KernelParamBinding::Kind::Sampler,
+                                            "Texture2D.sample_grad sampler");
+                    coordIdx = 2U;
+                }
+                const TypeId coordTy = (isArray2D || is3D || isCube) ? f32x3Ty : f32x2Ty;
+                const TypeId gradTy = (is3D || isCube) ? f32x3Ty : f32x2Ty;
+                const TypeId tc = checkExpr(m_ast.a[listItem(s, coordIdx)], coordTy);
+                const TypeId tdx = checkExpr(m_ast.a[listItem(s, coordIdx + 1U)], gradTy);
+                const TypeId tdy = checkExpr(m_ast.a[listItem(s, coordIdx + 2U)], gradTy);
+                checkAssignable(coordTy, tc, m_ast.spans[listItem(s, coordIdx)], tname + ".sample_grad uv");
+                checkAssignable(gradTy, tdx, m_ast.spans[listItem(s, coordIdx + 1U)], tname + ".sample_grad ddx");
+                checkAssignable(gradTy, tdy, m_ast.spans[listItem(s, coordIdx + 2U)], tname + ".sample_grad ddy");
+                setNode(id, f32x4Ty, TargetKind::SamplerSampleGrad, descKindCode);
+                return f32x4Ty;
+            }
+            if (mname == "sample_bias") {
+                if (!m_inKernel || m_curShaderStage != ShaderStage::Fragment) {
+                    m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                                  "'" + tname + ".sample_bias' uses implicit LOD and requires '@fragment'");
+                }
+                checkNoInoutArgs();
+                const uint32_t need = isTex2D ? 4U : 3U;
+                if (c != need) {
+                    m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                  "'" + tname + ".sample_bias' takes " + std::to_string(need) + " arguments");
+                    checkAllArgsFallback();
+                    return f32x4Ty;
+                }
+                (void)checkDescParamArg(0U, expectedTex, expectedBindKind, tname + ".sample_bias texture");
+                uint32_t coordIdx = 1U;
+                if (isTex2D) {
+                    (void)checkDescParamArg(1U, kSamplerType, KernelParamBinding::Kind::Sampler,
+                                            "Texture2D.sample_bias sampler");
+                    coordIdx = 2U;
+                }
+                const TypeId coordTy = (isArray2D || is3D || isCube) ? f32x3Ty : f32x2Ty;
+                const TypeId tc = checkExpr(m_ast.a[listItem(s, coordIdx)], coordTy);
+                const TypeId tb = checkExpr(m_ast.a[listItem(s, coordIdx + 1U)], kF32Type);
+                checkAssignable(coordTy, tc, m_ast.spans[listItem(s, coordIdx)], tname + ".sample_bias uv");
+                checkAssignable(kF32Type, tb, m_ast.spans[listItem(s, coordIdx + 1U)], tname + ".sample_bias bias");
+                setNode(id, f32x4Ty, TargetKind::SamplerSampleBias, descKindCode);
+                return f32x4Ty;
+            }
+            if (mname == "gather" && !is3D) {
+                if (!m_inKernel) {
+                    m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                                  "'" + tname + ".gather' is only allowed inside shader functions");
+                }
+                checkNoInoutArgs();
+                const uint32_t need = isTex2D ? 4U : 3U;
+                if (c != need) {
+                    m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                  "'" + tname + ".gather' takes " + std::to_string(need) + " arguments");
+                    checkAllArgsFallback();
+                    return f32x4Ty;
+                }
+                (void)checkDescParamArg(0U, expectedTex, expectedBindKind, tname + ".gather texture");
+                uint32_t coordIdx = 1U;
+                if (isTex2D) {
+                    (void)checkDescParamArg(1U, kSamplerType, KernelParamBinding::Kind::Sampler,
+                                            "Texture2D.gather sampler");
+                    coordIdx = 2U;
+                }
+                const TypeId coordTy = (isArray2D || isCube) ? f32x3Ty : f32x2Ty;
+                const NodeId compArg = listItem(s, coordIdx + 1U);
+                const NodeId compExpr = m_ast.a[compArg];
+                const TypeId tc = checkExpr(m_ast.a[listItem(s, coordIdx)], coordTy);
+                const TypeId tcomp = checkExpr(compExpr, kI32Type);
+                checkAssignable(coordTy, tc, m_ast.spans[listItem(s, coordIdx)], tname + ".gather uv");
+                checkAssignable(kI32Type, tcomp, m_ast.spans[compArg], tname + ".gather comp");
+                uint32_t compVal = 0U;
+                if (tcomp == kI32Type) {
+                    ConstValue cv;
+                    std::unordered_set<uint32_t> evalVisiting;
+                    bool validComp = false;
+                    if (evalConstValue(compExpr, cv, evalVisiting)) {
+                        if (cv.kind == ConstValue::Kind::Signed && cv.signedVal >= 0 && cv.signedVal <= 3) {
+                            compVal = static_cast<uint32_t>(cv.signedVal);
+                            validComp = true;
+                        } else if (cv.kind == ConstValue::Kind::Unsigned && cv.unsignedVal <= 3ULL) {
+                            compVal = static_cast<uint32_t>(cv.unsignedVal);
+                            validComp = true;
+                        }
+                    }
+                    if (!validComp) {
+                        m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[compArg],
+                                      "'" + tname + ".gather' component must be a compile-time constant in 0..=3");
+                    }
+                }
+                setNode(id, f32x4Ty, TargetKind::SamplerGather, descKindCode | (compVal << 8U));
+                return f32x4Ty;
+            }
+            if (mname == "texel_fetch" && !isCube) {
+                const TypeId coordTy = (isArray2D || is3D) ? i32x3Ty : i32x2Ty;
+                if (!m_inKernel) {
+                    m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                                  "'" + tname + ".texel_fetch' is only allowed inside shader functions");
+                }
+                checkNoInoutArgs();
+                if (c != 3U) {
+                    m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                  "'" + tname + ".texel_fetch' takes 3 arguments (tex, coord, lod)");
+                    checkAllArgsFallback();
+                    return f32x4Ty;
+                }
+                (void)checkDescParamArg(0U, expectedTex, expectedBindKind, tname + ".texel_fetch texture");
+                const TypeId t1 = checkExpr(m_ast.a[listItem(s, 1)], coordTy);
+                const TypeId t2 = checkExpr(m_ast.a[listItem(s, 2)], kI32Type);
+                checkAssignable(coordTy, t1, m_ast.spans[listItem(s, 1)], tname + ".texel_fetch coord");
+                checkAssignable(kI32Type, t2, m_ast.spans[listItem(s, 2)], tname + ".texel_fetch lod");
+                setNode(id, f32x4Ty, TargetKind::SamplerTexelFetch, descKindCode);
+                return f32x4Ty;
+            }
         }
+
         if (mname == "size") {
-            const TypeId retSizeTy = isArray ? m_out.types.internSimdVec(kI32Type, 3U) : i32x2Ty;
+            TypeId retSizeTy = i32x2Ty;
+            if (isArray2D) {
+                retSizeTy = i32x3Ty;
+            } else if (is3D) {
+                retSizeTy = u32x3Ty;
+            } else if (isTex2D || isCube || isShadow) {
+                retSizeTy = u32x2Ty;
+            }
             if (!m_inKernel) {
                 m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
                               "'" + tname + ".size' is only allowed inside shader functions");
             }
+            checkNoInoutArgs();
             if (c != 2U) {
                 m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
                               "'" + tname + ".size' takes 2 arguments (tex, lod)");
                 checkAllArgsFallback();
                 return retSizeTy;
             }
-            const TypeId t0 = checkExpr(m_ast.a[listItem(s, 0)], expectedTex);
+            (void)checkDescParamArg(0U, expectedTex, expectedBindKind, tname + ".size texture");
             const TypeId t1 = checkExpr(m_ast.a[listItem(s, 1)], kI32Type);
-            checkAssignable(expectedTex, t0, m_ast.spans[listItem(s, 0)], tname + ".size sampler");
             checkAssignable(kI32Type, t1, m_ast.spans[listItem(s, 1)], tname + ".size lod");
-            setNode(id, retSizeTy, TargetKind::SamplerSize, isArray ? 1U : 0U);
+            setNode(id, retSizeTy, TargetKind::SamplerSize, descKindCode);
             return retSizeTy;
         }
-        if (mname == "texel_fetch") {
-            const TypeId coordTy = isArray ? m_out.types.internSimdVec(kI32Type, 3U) : i32x2Ty;
+        if (mname == "query_levels") {
             if (!m_inKernel) {
                 m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
-                              "'" + tname + ".texel_fetch' is only allowed inside shader functions");
+                              "'" + tname + ".query_levels' is only allowed inside shader functions");
             }
-            if (c != 3U) {
+            checkNoInoutArgs();
+            if (c != 1U) {
                 m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
-                              "'" + tname + ".texel_fetch' takes 3 arguments (tex, coord, lod)");
+                              "'" + tname + ".query_levels' takes 1 argument (tex)");
                 checkAllArgsFallback();
-                return f32x4Ty;
+                return kU32Type;
             }
-            const TypeId t0 = checkExpr(m_ast.a[listItem(s, 0)], expectedTex);
-            const TypeId t1 = checkExpr(m_ast.a[listItem(s, 1)], coordTy);
-            const TypeId t2 = checkExpr(m_ast.a[listItem(s, 2)], kI32Type);
-            checkAssignable(expectedTex, t0, m_ast.spans[listItem(s, 0)], tname + ".texel_fetch sampler");
-            checkAssignable(coordTy, t1, m_ast.spans[listItem(s, 1)], tname + ".texel_fetch coord");
-            checkAssignable(kI32Type, t2, m_ast.spans[listItem(s, 2)], tname + ".texel_fetch lod");
-            setNode(id, f32x4Ty, TargetKind::SamplerTexelFetch, isArray ? 1U : 0U);
-            return f32x4Ty;
+            (void)checkDescParamArg(0U, expectedTex, expectedBindKind, tname + ".query_levels texture");
+            setNode(id, kU32Type, TargetKind::SamplerQueryLevels, descKindCode);
+            return kU32Type;
         }
         m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[id],
                       "unknown method '" + std::string(mname) + "' on '" + tname + "'");
@@ -7832,27 +8249,13 @@ private:
             }
         };
         auto findImageBinding = [&](NodeId imgExpr, StorageImageFormat& outFmt, uint8_t& outAccess) -> bool {
-            if (!m_inKernel || m_curFnIdx >= m_out.fns.size()) {
+            KernelParamBinding bind;
+            if (!findDescriptorBinding(imgExpr, KernelParamBinding::Kind::StorageImage2D, &bind)) {
                 return false;
             }
-            const uint32_t kIdx = m_out.fns[m_curFnIdx].kernelIdx;
-            if (kIdx >= m_out.kernels.size()) {
-                return false;
-            }
-            if (imgExpr == kInvalidNode || m_out.nodeTargetKinds[imgExpr] != TargetKind::Local) {
-                return false;
-            }
-            const uint32_t lid = m_out.nodeTargets[imgExpr];
-            const auto& fn = m_out.fns[m_curFnIdx];
-            for (const auto& b : m_out.kernels[kIdx].bindings) {
-                if (b.kind == KernelParamBinding::Kind::StorageImage2D && b.paramIdx < fn.params.size()
-                    && fn.params[b.paramIdx].localId == lid) {
-                    outFmt = b.imageFormat;
-                    outAccess = b.imageAccessFlags;
-                    return true;
-                }
-            }
-            return false;
+            outFmt = bind.imageFormat;
+            outAccess = bind.imageAccessFlags;
+            return true;
         };
 
         if (mname == "image_load") {
@@ -7998,6 +8401,37 @@ private:
             markCurrentKernelUsesWorkgroupOrSync();
             setNode(id, kUnitType, TargetKind::GpuMemoryBarrier, 0U);
             return kUnitType;
+        }
+
+        if (mname == "non_uniform") {
+            if (!m_inKernel) {
+                m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                              "'gpu.non_uniform' is only allowed inside shader functions");
+            }
+            for (uint32_t ai = 0U; ai < c; ++ai) {
+                const NodeId arg = listItem(s, ai);
+                if ((m_ast.flags[arg] & kFlagInout) != 0U) {
+                    m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[arg],
+                                  "'gpu.non_uniform' argument cannot be 'inout'");
+                }
+            }
+            if (c != 1U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'gpu.non_uniform' takes 1 argument");
+                checkAllArgsFallback();
+                return kU32Type;
+            }
+            const NodeId arg0 = listItem(s, 0);
+            const TypeId expIdx = (expected == kU32Type || expected == kI32Type) ? expected : kErrorType;
+            const TypeId at = checkExpr(m_ast.a[arg0], expIdx);
+            if (at != kErrorType && at != kNeverType && at != kU32Type && at != kI32Type) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg0],
+                              "'gpu.non_uniform' requires 'u32' or 'i32', got '" + m_out.types.format(at, m_strings)
+                                  + "'");
+                return kU32Type;
+            }
+            const TypeId resTy = (at == kNeverType) ? kNeverType : (at == kI32Type ? kI32Type : kU32Type);
+            setNode(id, resTy, TargetKind::GpuNonUniform, 0U);
+            return resTy;
         }
 
         auto matchGpuAtomicOp = [&](GpuAtomicOp& opOut) -> bool {
@@ -17747,8 +18181,9 @@ private:
                 || sv == "WeakBox" || sv == "CPtr" || sv == "CError" || sv == "CppError" || sv == "Vec"
                 || sv == "String" || sv == "BumpArena" || sv == "TempVec" || sv == "TempStr" || sv == "Id"
                 || sv == "fmt" || sv == "Shader" || sv == "gpu" || sv == "Uniform" || sv == "Sampler2D"
-                || sv == "Sampler2DArray" || sv == "StorageImage2D" || sv == "Sys" || sv == "target" || sv == "TargetOs"
-                || sv == "TargetArch" || lookupBuiltinCap(sv) != kInvalidCap
+                || sv == "Sampler2DArray" || sv == "StorageImage2D" || sv == "Texture2D" || sv == "Sampler"
+                || sv == "Sampler3D" || sv == "SamplerCube" || sv == "Sampler2DShadow" || sv == "Sys" || sv == "target"
+                || sv == "TargetOs" || sv == "TargetArch" || lookupBuiltinCap(sv) != kInvalidCap
                 || resolveBuiltinTypeName(sv) != kErrorType) {
                 m_diags.error("E_SEMA_NOT_A_VALUE", m_ast.spans[id],
                               "'" + std::string(sv) + "' is a type, module or function, not a value");
@@ -18451,10 +18886,13 @@ private:
             const NodeId idxNode = m_ast.b[id];
             const TypeId bt = checkExpr(base, kErrorType, /*forPlaceWrite=*/false, /*allowTableColAccess=*/false,
                                         /*allowTempTableCol=*/true);
+            const DescriptorParamShape baseDesc =
+                (bt != kErrorType) ? classifyDescriptorParam(bt) : DescriptorParamShape{};
+            const bool isDescArray = (m_inKernel && baseDesc.isDescriptor && baseDesc.arrayKind != kDescArrayNone);
             const uint32_t baseRoot = rootLocalOf(base);
             const bool baseWasMoved = localMoved(baseRoot);
             m_mutatedTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
-            const TypeId it = checkExpr(idxNode, kUSizeType);
+            const TypeId it = checkExpr(idxNode, isDescArray ? kU32Type : kUSizeType);
             const auto idxMutated = std::move(m_mutatedTrackers.back().locals);
             m_mutatedTrackers.pop_back();
             if (baseRoot != 0 && !baseWasMoved && localMoved(baseRoot)) {
@@ -18465,7 +18903,13 @@ private:
                               "cannot mutate '" + std::string(m_strings.view(m_out.locals[baseRoot].name))
                                   + "' while indexing it");
             }
-            if (!(m_inKernel && it == kU32Type)) {
+            if (isDescArray) {
+                if (it != kErrorType && it != kNeverType && it != kU32Type && it != kI32Type) {
+                    m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[idxNode],
+                                  "descriptor array index requires 'u32' or 'i32', got '"
+                                      + m_out.types.format(it, m_strings) + "'");
+                }
+            } else if (!(m_inKernel && it == kU32Type)) {
                 checkAssignable(kUSizeType, it, m_ast.spans[idxNode], "index expression");
             }
             if (bt == kNeverType) {
@@ -27448,10 +27892,30 @@ private:
                     }
                 }
                 if (qname == "Sampler2D") {
-                    return checkSamplerCall(id, /*isArray=*/false, mname, s, c);
+                    return checkSamplerCall(id, kDescKindSampler2D, mname, s, c);
                 }
                 if (qname == "Sampler2DArray") {
-                    return checkSamplerCall(id, /*isArray=*/true, mname, s, c);
+                    return checkSamplerCall(id, kDescKindSampler2DArray, mname, s, c);
+                }
+                if (qname == "Texture2D") {
+                    return checkSamplerCall(id, kDescKindTexture2D, mname, s, c);
+                }
+                if (qname == "Sampler3D") {
+                    return checkSamplerCall(id, kDescKindSampler3D, mname, s, c);
+                }
+                if (qname == "SamplerCube") {
+                    return checkSamplerCall(id, kDescKindSamplerCube, mname, s, c);
+                }
+                if (qname == "Sampler2DShadow") {
+                    return checkSamplerCall(id, kDescKindSampler2DShadow, mname, s, c);
+                }
+                if (qname == "Sampler") {
+                    m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[id],
+                                  "unknown method '" + std::string(mname) + "' on 'Sampler'");
+                    for (uint32_t i = 0; i < c; ++i) {
+                        (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                    }
+                    return kErrorType;
                 }
                 if (qname == "StorageImage2D") {
                     return checkStorageImageCall(id, mname, s, c);
@@ -27493,6 +27957,12 @@ private:
                             m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg],
                                           "'Slice.len' expects a slice, Str or array, got '"
                                               + m_out.types.format(st, m_strings) + "'");
+                        } else if (m_inKernel) {
+                            const DescriptorParamShape dshape = classifyDescriptorParam(st);
+                            if (dshape.isDescriptor && dshape.arrayKind != kDescArrayNone) {
+                                m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[id],
+                                              "'Slice.len' is not supported on descriptor arrays");
+                            }
                         }
                         const TypeId res = (st == kNeverType) ? kNeverType : kUSizeType;
                         setNode(id, res, TargetKind::SliceLen, st);
