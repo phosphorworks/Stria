@@ -82,8 +82,7 @@ pub fn emit_sysv_load_call_args_direct(
     inout em: emit_native_model.NativeEmitter,
     in tpool: types.TypePool,
     in gp_args: Vec[emit_native_model.CallGpArg],
-    in xmm_slots: Vec[i32],
-    in xmm_kinds: Vec[u8],
+    in xmm_args: Vec[emit_native_model.CallXmmArg],
     in stk_slots: Vec[i32],
     in stk_kinds: Vec[u8],
     in stk_offs: Vec[i32],
@@ -100,14 +99,14 @@ pub fn emit_sysv_load_call_args_direct(
                 x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, sslot)
                 x86_64.mov_mr64(inout em.cb, x86_64.RSP, soff, x86_64.RAX)
             } else if sk == 1u8 {
-                x86_64.movss_xm(inout em.cb, x86_64.XMM8, x86_64.RBP, sslot)
-                x86_64.movss_mx(inout em.cb, x86_64.RSP, soff, x86_64.XMM8)
+                x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, sslot)
+                x86_64.movss_mx(inout em.cb, x86_64.RSP, soff, x86_64.XMM0)
             } else if sk == 2u8 {
-                x86_64.movsd_xm(inout em.cb, x86_64.XMM8, x86_64.RBP, sslot)
-                x86_64.movsd_mx(inout em.cb, x86_64.RSP, soff, x86_64.XMM8)
+                x86_64.movsd_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, sslot)
+                x86_64.movsd_mx(inout em.cb, x86_64.RSP, soff, x86_64.XMM0)
             } else {
-                x86_64.movdqu_xm(inout em.cb, x86_64.XMM8, x86_64.RBP, sslot)
-                x86_64.movdqu_mx(inout em.cb, x86_64.RSP, soff, x86_64.XMM8)
+                x86_64.movdqu_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, sslot)
+                x86_64.movdqu_mx(inout em.cb, x86_64.RSP, soff, x86_64.XMM0)
             }
         }
     }
@@ -144,16 +143,93 @@ pub fn emit_sysv_load_call_args_direct(
         }
     }
 
-    let xmm_n = Vec.len(xmm_slots)
+    // Resolve register-to-register XMM argument moves in parallel before memory or constant loads.
+    let xmm_n = Vec.len(xmm_args)
+    var x_pend: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var x_src: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var pend_count: usize = 0usize
+    for xi in 0usize..xmm_n {
+        let xa = xmm_args[xi]
+        if (xa.kind == emit_native_model.CALL_XMM_LOCAL_REG) and (xa.reg != u8.trunc(xi)) {
+            x_pend[xi] = 1u8
+            x_src[xi] = xa.reg
+            pend_count = pend_count + 1usize
+        }
+    }
+    loop {
+        if pend_count == 0usize {
+            break
+        }
+        var progressed = false
+        for xi in 0usize..xmm_n {
+            if x_pend[xi] == 0u8 {
+                continue
+            }
+            let dst = u8.trunc(xi)
+            var dst_is_src = false
+            for xj in 0usize..xmm_n {
+                if (x_pend[xj] != 0u8) and (x_src[xj] == dst) {
+                    dst_is_src = true
+                    break
+                }
+            }
+            if !dst_is_src {
+                x86_64.movaps_xx(inout em.cb, dst, x_src[xi])
+                x_pend[xi] = 0u8
+                pend_count = pend_count - 1usize
+                progressed = true
+                break
+            }
+        }
+        if !progressed {
+            // Break a cycle among XMM0..XMM7 using a free register in XMM8..XMM15.
+            var scratch_x = x86_64.XMM15
+            var cand_x = x86_64.XMM15
+            loop {
+                var used_as_src = false
+                for xj in 0usize..xmm_n {
+                    if (x_pend[xj] != 0u8) and (x_src[xj] == cand_x) {
+                        used_as_src = true
+                        break
+                    }
+                }
+                if !used_as_src {
+                    scratch_x = cand_x
+                    break
+                }
+                if cand_x == x86_64.XMM8 {
+                    break
+                }
+                cand_x = cand_x - 1u8
+            }
+            for xi in 0usize..xmm_n {
+                if x_pend[xi] != 0u8 {
+                    let dst = u8.trunc(xi)
+                    x86_64.movaps_xx(inout em.cb, scratch_x, dst)
+                    for xj in 0usize..xmm_n {
+                        if (x_pend[xj] != 0u8) and (x_src[xj] == dst) {
+                            x_src[xj] = scratch_x
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+
     for xi in 0usize..xmm_n {
         let xreg = u8.trunc(xi)
-        let xk = xmm_kinds[xi]
-        if xk == 0u8 {
-            x86_64.movss_xm(inout em.cb, xreg, x86_64.RBP, xmm_slots[xi])
-        } else if xk == 1u8 {
-            x86_64.movsd_xm(inout em.cb, xreg, x86_64.RBP, xmm_slots[xi])
-        } else {
-            x86_64.movdqu_xm(inout em.cb, xreg, x86_64.RBP, xmm_slots[xi])
+        let xa = xmm_args[xi]
+        if (xa.kind == emit_native_model.CALL_XMM_SPILL_F32) or (xa.kind == emit_native_model.CALL_XMM_LOCAL_SLOT_F32) {
+            x86_64.movss_xm(inout em.cb, xreg, x86_64.RBP, xa.slot)
+        } else if (xa.kind == emit_native_model.CALL_XMM_SPILL_F64) or (xa.kind == emit_native_model.CALL_XMM_LOCAL_SLOT_F64) {
+            x86_64.movsd_xm(inout em.cb, xreg, x86_64.RBP, xa.slot)
+        } else if xa.kind == emit_native_model.CALL_XMM_SPILL_SIMD128 {
+            x86_64.movdqu_xm(inout em.cb, xreg, x86_64.RBP, xa.slot)
+        } else if xa.kind == emit_native_model.CALL_XMM_CONST_F32 {
+            emit_native_model.emit_load_const_float_xmm(inout em, true, xa.imm, xreg)
+        } else if xa.kind == emit_native_model.CALL_XMM_CONST_F64 {
+            emit_native_model.emit_load_const_float_xmm(inout em, false, xa.imm, xreg)
         }
     }
 }
@@ -174,6 +250,7 @@ pub fn emit_lambda_prologue_and_params(
     // Clear regalloc, SROA, and BCE state so all lambda locals and captures use stack slots cleanly.
     Vec.clear(inout em.cur_used_regs)
     Vec.clear(inout em.cur_unused_caller_gp)
+    Vec.clear(inout em.cur_unused_xmm)
     Vec.clear(inout em.cur_call_saved_xmm_regs)
     Vec.clear(inout em.cur_call_saved_xmm_slots)
     Vec.clear(inout em.cur_cold_call_saved_gp_regs)

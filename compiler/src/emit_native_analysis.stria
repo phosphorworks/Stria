@@ -90,8 +90,17 @@ fn is_local_inout_in_expr(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32,
     let idx = usize.from(id)
     let nk = pool.kinds[idx]
     if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or
-        (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) {
+        (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or
+        (nk == ast.NODE_FAIL_EXPR) or (nk == ast.NODE_TRY_EXPR) {
         return is_local_inout_in_expr(pool, sr, pool.a[idx], target_lid)
+    }
+    if nk == ast.NODE_ARRAY_EXPR {
+        let es = pool.a[idx]
+        let ec = pool.b[idx]
+        for ei in 0u32..ec {
+            if is_local_inout_in_expr(pool, sr, emit_native_model.list_item(pool, es, ei), target_lid) { return true }
+        }
+        return false
     }
     if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_INDEX_EXPR) {
         return is_local_inout_in_expr(pool, sr, pool.a[idx], target_lid) or
@@ -136,8 +145,7 @@ fn is_local_inout_in_expr(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32,
             let arg = emit_native_model.list_item(pool, s, ai)
             let ae = pool.a[usize.from(arg)]
             if ((pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32) and (ae != ast.INVALID_NODE) and
-                (pool.kinds[usize.from(ae)] == ast.NODE_IDENT_EXPR) and (emit_native_model.node_tk(sr, ae) == sema.TGT_LOCAL) and
-                (emit_native_model.node_tgt(sr, ae) == target_lid) {
+                (place_root_local(pool, sr, ae) == target_lid) {
                 return true
             }
             if is_local_inout_in_expr(pool, sr, ae, target_lid) { return true }
@@ -1446,11 +1454,11 @@ pub fn emit_load_flags_preserving_gp(
             x86_64.mov_rm64(inout em.cb, dst, x86_64.RBP, vslot)
             return
         }
-        let slot = emit_native_model.ensure_local_slot(inout em, sr, lid)
         if em.local_is_ptr[usize.from(lid)] != 0u8 {
-            x86_64.mov_rm64(inout em.cb, dst, x86_64.RBP, slot)
+            emit_native_model.emit_load_local_ptr(inout em, sr, lid, dst)
             emit_native_model.emit_load_scalar_gp(inout em, sr.types, ty, dst, dst, 0)
         } else {
+            let slot = emit_native_model.ensure_local_slot(inout em, sr, lid)
             emit_native_model.emit_load_scalar_gp(inout em, sr.types, ty, dst, x86_64.RBP, slot)
         }
         return
@@ -1998,6 +2006,222 @@ pub fn try_emit_gvn_hit(
     }
 }
 
+// Returns true when expr contains an RVSDG-proven index of slice_lid by ind_lid.
+fn expr_has_rm_proven_iv_index(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    id: u32,
+    slice_lid: u32,
+    ind_lid: u32,
+) -> bool {
+    if id == ast.INVALID_NODE { return false }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if nk == ast.NODE_INDEX_EXPR {
+        let base_n = pool.a[idx]
+        let idx_n = pool.b[idx]
+        if (idx < Vec.len(rm.proven_in_bounds_ast)) and (rm.proven_in_bounds_ast[idx] != 0u8) and
+            (base_n != ast.INVALID_NODE) and (pool.kinds[usize.from(base_n)] == ast.NODE_IDENT_EXPR) and
+            (emit_native_model.node_tk(sr, base_n) == sema.TGT_LOCAL) and
+            (emit_native_model.node_tgt(sr, base_n) == slice_lid) {
+            let ibo = extract_index_base_off(pool, sr, strings, idx_n)
+            if ibo.valid and (ibo.lid == ind_lid) {
+                return true
+            }
+        }
+        return expr_has_rm_proven_iv_index(pool, sr, rm, strings, base_n, slice_lid, ind_lid) or
+            expr_has_rm_proven_iv_index(pool, sr, rm, strings, idx_n, slice_lid, ind_lid)
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or
+        (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or
+        (nk == ast.NODE_FAIL_EXPR) or (nk == ast.NODE_TRY_EXPR) {
+        return expr_has_rm_proven_iv_index(pool, sr, rm, strings, pool.a[idx], slice_lid, ind_lid)
+    }
+    if nk == ast.NODE_BINARY_EXPR {
+        return expr_has_rm_proven_iv_index(pool, sr, rm, strings, pool.a[idx], slice_lid, ind_lid) or
+            expr_has_rm_proven_iv_index(pool, sr, rm, strings, pool.b[idx], slice_lid, ind_lid)
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let ae = pool.a[usize.from(emit_native_model.list_item(pool, s, ai))]
+            if expr_has_rm_proven_iv_index(pool, sr, rm, strings, ae, slice_lid, ind_lid) { return true }
+        }
+        return false
+    }
+    if nk == ast.NODE_IF_EXPR {
+        if expr_has_rm_proven_iv_index(pool, sr, rm, strings, pool.a[idx], slice_lid, ind_lid) { return true }
+        if block_has_rm_proven_iv_index(pool, sr, rm, strings, pool.b[idx], slice_lid, ind_lid) { return true }
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                return block_has_rm_proven_iv_index(pool, sr, rm, strings, en, slice_lid, ind_lid)
+            }
+            return expr_has_rm_proven_iv_index(pool, sr, rm, strings, en, slice_lid, ind_lid)
+        }
+        return false
+    }
+    if nk == ast.NODE_BLOCK {
+        return block_has_rm_proven_iv_index(pool, sr, rm, strings, id, slice_lid, ind_lid)
+    }
+    false
+}
+
+fn block_has_rm_proven_iv_index(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    blk: u32,
+    slice_lid: u32,
+    ind_lid: u32,
+) -> bool {
+    if blk == ast.INVALID_NODE { return false }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        let st = emit_native_model.list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            if expr_has_rm_proven_iv_index(pool, sr, rm, strings, pool.c[si], slice_lid, ind_lid) { return true }
+        } else if k == ast.NODE_VAR_STMT {
+            if expr_has_rm_proven_iv_index(pool, sr, rm, strings, pool.b[si], slice_lid, ind_lid) { return true }
+        } else if k == ast.NODE_ASSIGN_STMT {
+            if expr_has_rm_proven_iv_index(pool, sr, rm, strings, pool.a[si], slice_lid, ind_lid) or
+                expr_has_rm_proven_iv_index(pool, sr, rm, strings, pool.b[si], slice_lid, ind_lid) {
+                return true
+            }
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_EXPR_STMT) {
+            if expr_has_rm_proven_iv_index(pool, sr, rm, strings, pool.a[si], slice_lid, ind_lid) { return true }
+        } else if k == ast.NODE_BLOCK {
+            if block_has_rm_proven_iv_index(pool, sr, rm, strings, st, slice_lid, ind_lid) { return true }
+        }
+    }
+    false
+}
+
+// Returns true when BCE or RVSDG proves slice_lid[ind_lid] in-bounds for the current loop body.
+pub fn is_iv_cand_proven_in_block(
+    in em: emit_native_model.NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    body: u32,
+    slice_lid: u32,
+    ind_lid: u32,
+) -> bool {
+    if rvsdg_native.bce_is_window_proven(em.bce, slice_lid, ind_lid, 0u64, 1u64) {
+        return true
+    }
+    let sty = emit_native_model.unwrap_distinct(sr.types, sema.local_at(sr, usize.from(slice_lid)).ty)
+    let sbk = types.kind_of(sr.types, sty)
+    let bn = Vec.len(em.active_bounds)
+    for bi in 0usize..bn {
+        let bf = em.active_bounds[bi]
+        if bf.ind_lid != ind_lid { continue }
+        if (bf.base_lid != 0u32) and (bf.base_lid == slice_lid) {
+            return true
+        }
+        if (bf.base_lid != 0u32) and rvsdg_native.bce_is_exact_len_match(em.bce, slice_lid, bf.base_lid) {
+            return true
+        }
+        if bf.has_const_end and (sbk == types.TK_ARRAY) {
+            let alen = sr.types.arrays[usize.from(types.payload_of(sr.types, sty))].length
+            if bf.const_end <= alen {
+                return true
+            }
+        }
+    }
+    block_has_rm_proven_iv_index(pool, sr, rm, strings, body, slice_lid, ind_lid)
+}
+
+// Returns true when a GVN key is cheaper to recompute or re-read than to spill to a stack slot.
+fn gvn_is_cheaper_than_slot_spill(
+    in em: emit_native_model.NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    in key: rvsdg_native.GvnKey,
+    id: u32,
+) -> bool needs Alloc {
+    if (key.kind == rvsdg_native.GVN_KIND_FIELD) or (key.kind == rvsdg_native.GVN_KIND_LEN) {
+        if key.k1 == rvsdg_native.GVN_OP_LOCAL {
+            let blid = u32.trunc(key.v1)
+            let bli = usize.from(blid)
+            if emit_native_model.sroa_kind_of(em, blid) != rvsdg_native.SROA_NONE {
+                return true
+            }
+            if emit_native_model.local_ptr_reg_of(em, blid) != emit_native_model.REG_NONE {
+                return true
+            }
+            if (bli < Vec.len(em.local_is_ptr)) and (em.local_is_ptr[bli] == 0u8) {
+                return true
+            }
+        }
+        return false
+    }
+    if key.kind == rvsdg_native.GVN_KIND_UN {
+        if (key.op != token.TOK_TILDE) and (key.op != token.TOK_BANG) {
+            return false
+        }
+        if key.k1 == rvsdg_native.GVN_OP_LOCAL {
+            let lid = u32.trunc(key.v1)
+            let li = usize.from(lid)
+            if (li < Vec.len(em.local_reg)) and (em.local_reg[li] != emit_native_model.REG_NONE) and
+                ((li >= Vec.len(em.local_is_ptr)) or (em.local_is_ptr[li] == 0u8)) {
+                return true
+            }
+        }
+        return false
+    }
+    if key.kind == rvsdg_native.GVN_KIND_BIN {
+        let idx = usize.from(id)
+        if (id == ast.INVALID_NODE) or (pool.kinds[idx] != ast.NODE_BINARY_EXPR) {
+            return false
+        }
+        let lhs_n = pool.a[idx]
+        let rhs_n = pool.b[idx]
+        let lhs_ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, lhs_n))
+        let bits = u64.from(emit_native_model.int_bit_width(sr.types, lhs_ty))
+        let no_ovf = ((key.op == token.TOK_PLUS) or (key.op == token.TOK_MINUS)) and
+            native_bce.bce_is_binop_overflow_free(em.bce, pool, sr, strings, lhs_n, rhs_n, key.op, lhs_ty)
+        let cheap_shift = ((key.op == token.TOK_SHL) or (key.op == token.TOK_SHR)) and
+            (key.k2 == rvsdg_native.GVN_OP_CONST) and (key.v2 < bits)
+        let cheap_op = (key.op == token.TOK_PLUS_PERCENT) or (key.op == token.TOK_MINUS_PERCENT) or
+            (key.op == token.TOK_AMP) or (key.op == token.TOK_PIPE) or (key.op == token.TOK_CARET) or
+            no_ovf or cheap_shift
+        if !cheap_op {
+            return false
+        }
+        var op1_reg = false
+        var op1_imm = false
+        if key.k1 == rvsdg_native.GVN_OP_LOCAL {
+            let l1 = usize.from(u32.trunc(key.v1))
+            op1_reg = (l1 < Vec.len(em.local_reg)) and (em.local_reg[l1] != emit_native_model.REG_NONE) and
+                ((l1 >= Vec.len(em.local_is_ptr)) or (em.local_is_ptr[l1] == 0u8))
+        } else if key.k1 == rvsdg_native.GVN_OP_CONST {
+            op1_imm = match emit_native_model.try_const_alu_i32(key.v1) { .Some(_) => true, .None => false }
+        }
+        var op2_reg = false
+        var op2_imm = false
+        if key.k2 == rvsdg_native.GVN_OP_LOCAL {
+            let l2 = usize.from(u32.trunc(key.v2))
+            op2_reg = (l2 < Vec.len(em.local_reg)) and (em.local_reg[l2] != emit_native_model.REG_NONE) and
+                ((l2 >= Vec.len(em.local_is_ptr)) or (em.local_is_ptr[l2] == 0u8))
+        } else if key.k2 == rvsdg_native.GVN_OP_CONST {
+            op2_imm = match emit_native_model.try_const_alu_i32(key.v2) { .Some(_) => true, .None => false }
+        }
+        return (op1_reg and (op2_reg or op2_imm)) or (op2_reg and op1_imm)
+    }
+    false
+}
+
 // Caches RAX into a dedicated stack slot when `id` is a repeated pure/load GVN expression.
 pub fn gvn_cache_repeated_rax(
     inout em: emit_native_model.NativeEmitter,
@@ -2009,6 +2233,7 @@ pub fn gvn_cache_repeated_rax(
     if em.inline_depth != 0u32 { return }
     let (ok, key, is_mem) = rvsdg_native.gvn_build_expr_key(pool, sr, strings, em.gvn, id)
     if !ok { return }
+    if gvn_is_cheaper_than_slot_spill(em, pool, sr, strings, key, id) { return }
     if !rvsdg_native.gvn_is_repeated_key(em.gvn, key) { return }
     match rvsdg_native.gvn_lookup(em.gvn, key) {
         .Some(_) => { return }

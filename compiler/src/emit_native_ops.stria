@@ -283,6 +283,66 @@ pub fn emit_scalar_gp_binop_regs(
     false
 }
 
+// Emits exact unsigned 32-bit (or narrower) division or remainder by constant d >= 3 in RAX.
+// Uses Granlund-Montgomery reciprocal multiplication in 64-bit GP registers to avoid div.
+pub fn emit_unsigned_div_rem_const_u32_rax(
+    inout em: emit_native_model.NativeEmitter,
+    op: u8,
+    d: u64,
+) needs Alloc {
+    let is_rem = op == token.TOK_PERCENT
+    if d > 0x7FFFFFFFu64 {
+        x86_64.mov_ri32(inout em.cb, x86_64.RCX, u32.trunc(d))
+        if is_rem {
+            x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RAX)
+            x86_64.sub_rr64(inout em.cb, x86_64.RDX, x86_64.RCX)
+            x86_64.cmovcc64(inout em.cb, x86_64.CC_AE, x86_64.RAX, x86_64.RDX)
+        } else {
+            x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+            x86_64.setcc(inout em.cb, x86_64.CC_AE, x86_64.RAX)
+            x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
+        }
+        return
+    }
+
+    let nc = ((0x100000000u64 / d) * d) - 1u64
+    var p: u32 = 32u32
+    var magic: u64 = 0u64
+    loop {
+        let two_p = 1u64 << u64.from(p)
+        let rem = (two_p - 1u64) % d
+        let delta = (d - 1u64) - rem
+        if two_p > (nc * delta) {
+            magic = (two_p + delta) / d
+            break
+        }
+        p = p + 1u32
+    }
+
+    if is_rem {
+        x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
+    }
+    if magic < 0x100000000u64 {
+        x86_64.mov_ri32(inout em.cb, x86_64.RDX, u32.trunc(magic))
+        x86_64.imul_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+        x86_64.shr_ri64(inout em.cb, x86_64.RAX, u8.trunc(p))
+    } else {
+        let m_lo = u32.trunc(magic - 0x100000000u64)
+        let sh = u8.trunc(p - 32u32)
+        x86_64.mov_ri32(inout em.cb, x86_64.RDX, m_lo)
+        x86_64.imul_rr64(inout em.cb, x86_64.RDX, x86_64.RAX)
+        x86_64.shr_ri64(inout em.cb, x86_64.RDX, 32u8)
+        x86_64.add_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+        x86_64.shr_ri64(inout em.cb, x86_64.RAX, sh)
+    }
+    if is_rem {
+        x86_64.mov_ri32(inout em.cb, x86_64.RDX, u32.trunc(d))
+        x86_64.imul_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+        x86_64.sub_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
+        x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+    }
+}
+
 // Strength-reduces unsigned checked multiplication by 2 (`x * 2` or `2 * x`) for u8/u16/u32/u64/usize in RAX.
 // Emits `add rax, rax` or `add eax, eax` with an overflow branch to avoid `mul` and RDX clobbers.
 pub fn emit_unsigned_checked_mul2_rax(
@@ -335,15 +395,11 @@ pub fn emit_scalar_unary_op(
     if op == token.TOK_MINUS {
         let k = types.kind_of(sr.types, ty)
         if k == types.TK_F32 {
-            x86_64.lea_rip_rodata(inout em.cb, x86_64.RAX, rt.ro_f32_sign_off)
-            x86_64.movdqu_xm(inout em.cb, x86_64.XMM1, x86_64.RAX, 0)
-            x86_64.xorps(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            x86_64.xorps_rip_rodata(inout em.cb, x86_64.XMM0, rt.ro_f32_sign_off)
             return true
         }
         if k == types.TK_F64 {
-            x86_64.lea_rip_rodata(inout em.cb, x86_64.RAX, rt.ro_f64_sign_off)
-            x86_64.movdqu_xm(inout em.cb, x86_64.XMM1, x86_64.RAX, 0)
-            x86_64.xorpd(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+            x86_64.xorpd_rip_rodata(inout em.cb, x86_64.XMM0, rt.ro_f64_sign_off)
             return true
         }
         let bits = emit_native_model.int_bit_width(sr.types, ty)
