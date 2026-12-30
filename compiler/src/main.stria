@@ -51,8 +51,8 @@ fn print_usage() {
     let _ = os.write_stderr("  stria check-syntax <file1.stria> [file2.stria ...] [--json]\n")
     let _ = os.write_stderr("  stria check <file.stria | dir | stria.toml> [--incremental] [--cache-stats] [--target <triple>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [--json]\n")
     let _ = os.write_stderr("  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--target <triple>] [--lib] [--emit-header <out.h>] [--emit-cpp-header <out.hpp>] [--depfile <out.d>] [--offline] [--override <name>=<path>]\n")
-    let _ = os.write_stderr("  stria build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj | --emit-staticlib] [-g | --debug-info] [--link <lib>] [--rpath <dir>] [--dynamic-linker <path>] [--depfile <out.d>] [--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n")
-    let _ = os.write_stderr("  stria build [path] [-o <out>] [--backend=native|c] [--target <triple>] [--emit-obj | --emit-staticlib] [-g | --debug-info] [--release] [--emit <exe|staticlib|cdylib>] [--emit-lib] [--emit-header <out.h>] [--emit-cpp-header <out.hpp>] [--depfile <out.d>] [--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n")
+    let _ = os.write_stderr("  stria build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj | --emit-staticlib | --emit-sharedlib] [-g | --debug-info] [--link <lib>] [--rpath <dir>] [--dynamic-linker <path>] [--depfile <out.d>] [--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n")
+    let _ = os.write_stderr("  stria build [path] [-o <out>] [--backend=native|c] [--target <triple>] [--emit-obj | --emit-staticlib | --emit-sharedlib] [-g | --debug-info] [--release] [--emit <exe|staticlib|cdylib>] [--emit-lib] [--emit-header <out.h>] [--emit-cpp-header <out.hpp>] [--depfile <out.d>] [--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n")
     let _ = os.write_stderr("  stria run [path] [--backend=native|c] [-g | --debug-info] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [-- <args>...]\n")
     let _ = os.write_stderr("  stria test [path] [--filter <sub|/regex/> | --filter-regex <regex>] [--list] [--json] [--backend=native|c] [--offline] [--override <name>=<path>]\n")
     let _ = os.write_stderr("  stria lock [project_dir] [--offline]\n")
@@ -759,6 +759,7 @@ fn run_build_native(
     target_triple: Str,
     emit_obj: bool,
     emit_staticlib: bool,
+    emit_sharedlib: bool,
     debug_info: bool,
     depfile_path: Str,
     has_depfile: bool,
@@ -771,8 +772,10 @@ fn run_build_native(
     in cli_rpaths: Vec[String],
     cli_dynamic_linker: Str,
 ) -> i32 needs Alloc {
-    if emit_obj and emit_staticlib {
-        let _ = os.write_stderr("error: '--emit-obj' and '--emit-staticlib' cannot be combined\n")
+    let mode_cnt: u8 = (if emit_obj { 1u8 } else { 0u8 }) + (if emit_staticlib { 1u8 } else { 0u8 }) +
+    (if emit_sharedlib { 1u8 } else { 0u8 })
+    if mode_cnt > 1u8 {
+        let _ = os.write_stderr("error: '--emit-obj', '--emit-staticlib', and '--emit-sharedlib' cannot be combined\n")
         return 1
     }
     if !cli_workflows.is_valid_native_target(target_triple) {
@@ -794,6 +797,11 @@ fn run_build_native(
         let _ = os.write_stderr(String.as_str(msg))
         return 1
     }
+    if emit_sharedlib and (!cli_workflows.target_supports_emit_sharedlib(target_triple)) {
+        let msg = String.fmt("error: E_TARGET_UNSUPPORTED: target '{}' does not support '--emit-sharedlib'\n", target_triple)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
 
     var sm = source.new()
     var strings = intern.new()
@@ -807,7 +815,7 @@ fn run_build_native(
         return 1
     }
 
-    let req_exec = cli_workflows.target_is_executable(target_triple, emit_obj or emit_staticlib)
+    let req_exec = cli_workflows.target_is_executable(target_triple, emit_obj or emit_staticlib or emit_sharedlib)
     var has_cache_dir = false
     var cache_dir = String.new()
     match build_cache.resolve_project_cache_dir(prog, target, cache_dir_arg) {
@@ -828,7 +836,7 @@ fn run_build_native(
             command: String.from_str("build-native"),
             backend: String.from_str("native"),
             target_triple: String.from_str(target_triple),
-            emit_kind: String.from_str(if emit_staticlib { "staticlib" } else if emit_obj { "obj" } else { "exe" }),
+            emit_kind: String.from_str(if emit_sharedlib { "sharedlib" } else if emit_staticlib { "staticlib" } else if emit_obj { "obj" } else { "exe" }),
             emit_obj: emit_obj,
             release_mode: false,
             debug_symbols: false,
@@ -860,7 +868,7 @@ fn run_build_native(
         let mode_tag = String.fmt(
             "native:{}:{}:{}",
             target_triple,
-            if emit_staticlib { "staticlib" } else if emit_obj { "obj" } else { "exe" },
+            if emit_sharedlib { "sharedlib" } else if emit_staticlib { "staticlib" } else if emit_obj { "obj" } else { "exe" },
             if debug_info { "g" } else { "nog" },
         )
         match module_cache.compute_program_module_fingerprints(
@@ -944,7 +952,7 @@ fn run_build_native(
         }
     }
 
-    if has_custom_link_flags and (emit_obj or emit_staticlib or (target_triple != "x86_64-linux-elf")) {
+    if has_custom_link_flags and (emit_obj or emit_staticlib or emit_sharedlib or (target_triple != "x86_64-linux-elf")) {
         let _ = os.write_stderr("error: '--link', '--rpath', and '--dynamic-linker' require an 'x86_64-linux-elf' executable build\n")
         return 1
     }
@@ -952,12 +960,20 @@ fn run_build_native(
     var out_bytes = Vec.[u8].new()
     let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
     if !diag.has_errors(diags) {
-        if debug_info and emit_staticlib {
+        if debug_info and (emit_staticlib or emit_sharedlib) {
             diag.error(
                 inout diags,
                 "E_TARGET_UNSUPPORTED",
                 source.span_invalid(),
                 "'-g' / '--debug-info' is only supported for 'x86_64-linux-elf' and 'x86_64-freebsd-elf' native executables",
+            )
+        } else if emit_sharedlib {
+            out_bytes = cli_workflows.emit_native_sharedlib_bytes(
+                pool,
+                strings,
+                sr,
+                target_triple,
+                inout diags,
             )
         } else if emit_staticlib {
             let member_name = cli_workflows.derive_archive_member_name(prog, target)
@@ -1034,7 +1050,7 @@ fn run_build_native(
         }
     }
     if (Vec.len(diags.items) == 0usize) and want_inc and has_cache_dir and has_mod_fps {
-        let emit_mod_objs = (target_triple == "x86_64-linux-elf") and (!emit_staticlib)
+        let emit_mod_objs = (target_triple == "x86_64-linux-elf") and (!emit_staticlib) and (!emit_sharedlib)
         cli_workflows.store_dirty_native_module_caches(
             prog,
             pool,
@@ -1275,6 +1291,7 @@ fn main(args: view [Str]) -> i32 needs Alloc {
         var target_triple = "x86_64-linux-elf"
         var emit_obj = false
         var emit_staticlib = false
+        var emit_sharedlib = false
         var debug_info = false
         var depfile_path = ""
         var has_depfile = false
@@ -1314,6 +1331,9 @@ fn main(args: view [Str]) -> i32 needs Alloc {
                 i = i + 1usize
             } else if arg == "--emit-staticlib" {
                 emit_staticlib = true
+                i = i + 1usize
+            } else if arg == "--emit-sharedlib" {
+                emit_sharedlib = true
                 i = i + 1usize
             } else if (arg == "-g") or (arg == "--debug-info") {
                 debug_info = true
@@ -1473,6 +1493,7 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             target_triple,
             emit_obj,
             emit_staticlib,
+            emit_sharedlib,
             debug_info,
             depfile_path,
             has_depfile,

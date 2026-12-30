@@ -34,7 +34,10 @@ struct NativeEmitOptions
 {
     NativeTarget target = NativeTarget::X86_64LinuxElf;
     bool emitObj = false;
+    bool emitStaticLib = false;
+    bool emitSharedLib = false;
     bool emitDebugInfo = false;
+    std::string archiveMemberName;
     const SourceManager* sources = nullptr;
     std::vector<std::string> extraLinkLibs;
     std::vector<std::string> rpaths;
@@ -44,7 +47,10 @@ struct NativeEmitOptions
 std::expected<NativeTarget, std::string> parseNativeTarget(std::string_view name);
 std::string_view nativeTargetName(NativeTarget target);
 TargetInfo nativeTargetInfo(NativeTarget target);
-bool isExecutableOutput(NativeTarget target, bool emitObj);
+bool targetSupportsEmitObj(NativeTarget target);
+bool targetSupportsEmitStaticLib(NativeTarget target);
+bool targetSupportsEmitSharedLib(NativeTarget target);
+bool isExecutableOutput(NativeTarget target, bool emitObj, bool emitStaticLib = false, bool emitSharedLib = false);
 
 std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool& ast, const StringPool& strings,
                                                                    const SemaResult& sema, DiagSink& diags,

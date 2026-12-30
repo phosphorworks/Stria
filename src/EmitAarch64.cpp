@@ -14,6 +14,7 @@
 #include <limits>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Stria {
 
@@ -860,12 +861,88 @@ public:
 
     std::expected<MachineCodePayload, std::string> run()
     {
+        uint32_t entryOffset = 0U;
+        std::vector<ObjSymbol> symbols;
+        if (!runCore(entryOffset, &symbols, nullptr)) {
+            return std::unexpected(m_errorMsg);
+        }
+
+        MachineCodePayload payload;
+        payload.arch = ObjArch::AArch64;
+        payload.text = std::move(m_cb.bytes);
+        payload.rodata = std::move(m_rodata);
+        payload.entryOffset = entryOffset;
+        payload.symbols = std::move(symbols);
+        payload.arm64RodataFixups = std::move(m_cb.rodataFixups);
+        return payload;
+    }
+
+    std::expected<ObjectPayload, std::string> runObject()
+    {
+        uint32_t entryOffset = 0U;
+        std::vector<ObjectSymbol> symbols;
+        if (!runCore(entryOffset, nullptr, &symbols)) {
+            return std::unexpected(m_errorMsg);
+        }
+
+        std::vector<ObjectReloc> relocs;
+        relocs.reserve((m_cb.rodataFixups.size() * 2U) + m_externRelocs.size());
+        for (const auto& fx : m_cb.rodataFixups) {
+            relocs.push_back(ObjectReloc{fx.adrpOffset, ObjRelocKind::AArch64_ADR_PREL_PG_HI21, ObjSection::Rodata,
+                                         kObjRelocSectionSym, static_cast<int64_t>(fx.rodataOffset)});
+            relocs.push_back(ObjectReloc{fx.addOffset, ObjRelocKind::AArch64_ADD_ABS_LO12_NC, ObjSection::Rodata,
+                                         kObjRelocSectionSym, static_cast<int64_t>(fx.rodataOffset)});
+        }
+
+        std::unordered_set<std::string> definedGlobals;
+        for (const auto& sym : symbols) {
+            if (sym.isGlobal) {
+                definedGlobals.insert(sym.name);
+            }
+        }
+        std::unordered_map<std::string, uint32_t> extSymByName;
+        for (const auto& er : m_externRelocs) {
+            const auto& fn = m_sema.fns[er.fnIdx];
+            const std::string extName =
+                !fn.externSymbol.empty() ? fn.externSymbol : std::string(m_strings.view(fn.name));
+            if (definedGlobals.contains(extName)) {
+                fail(m_ast.spans[fn.declNode], "extern C symbol collides with a defined global symbol");
+                return std::unexpected(m_errorMsg);
+            }
+            uint32_t sidx = 0U;
+            if (const auto it = extSymByName.find(extName); it != extSymByName.end()) {
+                sidx = it->second;
+            } else {
+                sidx = static_cast<uint32_t>(symbols.size());
+                extSymByName.emplace(extName, sidx);
+                symbols.push_back(ObjectSymbol{extName, ObjSection::Undef, 0ULL, 0ULL, true, false});
+            }
+            relocs.push_back(ObjectReloc{er.insnOffset, ObjRelocKind::AArch64_CALL26, ObjSection::Undef, sidx, 0});
+        }
+
+        ObjectPayload payload;
+        payload.text = std::move(m_cb.bytes);
+        payload.rodata = std::move(m_rodata);
+        payload.symbols = std::move(symbols);
+        payload.relocs = std::move(relocs);
+        return payload;
+    }
+
+private:
+    struct ArmExternReloc
+    {
+        uint32_t insnOffset = 0;
+        uint32_t fnIdx = 0;
+    };
+
+    bool runCore(uint32_t& entryOffset, std::vector<ObjSymbol>* outMachSyms, std::vector<ObjectSymbol>* outObjSyms)
+    {
         m_fnLabels.resize(m_sema.fns.size(), 0U);
         for (size_t i = 0; i < m_sema.fns.size(); ++i) {
             m_fnLabels[i] = m_cb.newLabel();
         }
 
-        uint32_t entryOffset = 0U;
+        entryOffset = 0U;
         const bool isFreeBsd = (m_opts.targetOs == Aarch64TargetOs::FreeBsd);
         const bool emitElfStart = (m_opts.targetOs == Aarch64TargetOs::Linux || isFreeBsd) && !m_opts.emitObjectOnly;
         if (emitElfStart) {
@@ -883,8 +960,8 @@ public:
             m_cb.svc0();
         }
 
-        std::vector<uint8_t> skipShaderHelper(m_sema.fns.size(), 0U);
-        if (!m_sema.kernels.empty()) {
+        std::vector<uint8_t> skipFn(m_sema.fns.size(), 0U);
+        if (!m_sema.kernels.empty() || m_opts.emitObjectOnly) {
             std::vector<std::vector<uint32_t>> callEdges(m_sema.fns.size());
             auto collectCalleeEdges = [&](auto& self, NodeId nid, std::vector<uint32_t>& outEdges) -> void {
                 if (nid == kInvalidNode || nid >= m_ast.kinds.size()) {
@@ -996,7 +1073,11 @@ public:
             }
             if (m_opts.emitObjectOnly) {
                 for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
-                    if (!m_sema.fns[fi].isKernel && m_sema.fns[fi].isPub && cpuReach[fi] == 0U) {
+                    const auto& fn = m_sema.fns[fi];
+                    const bool isExportRoot = !fn.isKernel && fn.hasBody && !fn.isExternC
+                        && ((fn.moduleId == m_sema.entryModuleId && fn.isPub && !fn.isGenericInst && !fn.isImplMethod)
+                            || (!m_opts.allowExternCalls && fn.isPub));
+                    if (isExportRoot && cpuReach[fi] == 0U) {
                         cpuReach[fi] = 1U;
                         wl.push_back(static_cast<uint32_t>(fi));
                     }
@@ -1013,24 +1094,26 @@ public:
                 }
             }
             for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
-                if (kernelReach[fi] != 0U && cpuReach[fi] == 0U) {
-                    skipShaderHelper[fi] = 1U;
+                if ((m_opts.allowExternCalls && cpuReach[fi] == 0U) || (kernelReach[fi] != 0U && cpuReach[fi] == 0U)) {
+                    skipFn[fi] = 1U;
                 }
             }
         }
 
-        std::vector<ObjSymbol> symbols;
         for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
             const auto& fn = m_sema.fns[fi];
-            if (!fn.hasBody || fn.isKernel || skipShaderHelper[fi] != 0U) {
+            if (fn.isExternC && m_opts.allowExternCalls) {
+                continue;
+            }
+            if (!fn.hasBody || fn.isKernel || skipFn[fi] != 0U) {
                 continue;
             }
             if (fn.isExternC || fn.isOverlayWrapper || fn.isCppBridge) {
                 fail(m_ast.spans[fn.declNode], "AArch64 native backend does not support extern/C++ bridge functions");
-                return std::unexpected(m_errorMsg);
+                return false;
             }
-            if (!emitFunction(fi, symbols)) {
-                return std::unexpected(m_errorMsg);
+            if (!emitFunction(fi, outMachSyms, outObjSyms)) {
+                return false;
             }
             if (m_opts.targetOs == Aarch64TargetOs::MacOs && fi == m_sema.entryMainFnIdx) {
                 entryOffset = m_cb.labels[m_fnLabels[fi]];
@@ -1038,25 +1121,14 @@ public:
         }
 
         if (m_failed) {
-            return std::unexpected(m_errorMsg);
+            return false;
         }
-
         if (auto ok = m_cb.patchBranches(); !ok) {
             fail(Span{}, ok.error());
-            return std::unexpected(ok.error());
+            return false;
         }
-
-        MachineCodePayload payload;
-        payload.arch = ObjArch::AArch64;
-        payload.text = std::move(m_cb.bytes);
-        payload.rodata = std::move(m_rodata);
-        payload.entryOffset = entryOffset;
-        payload.symbols = std::move(symbols);
-        payload.arm64RodataFixups = std::move(m_cb.rodataFixups);
-        return payload;
+        return true;
     }
-
-private:
     struct LoopTarget
     {
         SymId label = kInvalidSym;
@@ -1087,6 +1159,7 @@ private:
     bool m_isEntryMain = false;
     TypeId m_curRetTy = kUnitType;
     std::vector<LoopTarget> m_loops;
+    std::vector<ArmExternReloc> m_externRelocs;
     bool m_failed = false;
     std::string m_errorMsg;
 
@@ -1320,7 +1393,9 @@ private:
             return;
         }
         if (k == NodeKind::LiteralExpr && static_cast<TokenKind>(m_ast.c[id]) == TokenKind::StringLit) {
-            m_exprSlots[id] = allocStackSlot(16U, 16U); // {ptr, len} fat pointer
+            if (m_sema.types.kindOf(unwrapDistinct(m_sema.nodeTypes[id])) != TypeKind::CStr) {
+                m_exprSlots[id] = allocStackSlot(16U, 16U); // {ptr, len} fat pointer
+            }
             return;
         }
         if (k == NodeKind::EmbedExpr) {
@@ -1570,12 +1645,13 @@ private:
         } else if (dk == TypeKind::U16) {
             m_cb.uxth(kX0, kX0);
         } else if (dk == TypeKind::Bool) {
+            m_cb.uxtb(kX0, kX0);
             m_cb.cmpImm12(kX0, 0U, false);
             m_cb.cset(kX0, kCondNe, false);
         }
     }
 
-    bool emitFunction(size_t fi, std::vector<ObjSymbol>& symbols)
+    bool emitFunction(size_t fi, std::vector<ObjSymbol>* outMachSyms, std::vector<ObjectSymbol>* outObjSyms)
     {
         const auto& fn = m_sema.fns[fi];
         m_localOffsets.clear();
@@ -1615,9 +1691,10 @@ private:
 
         // Bind function label and record symbol.
         m_cb.bindLabel(m_fnLabels[fi]);
+        const uint32_t fnStart = m_cb.labels[m_fnLabels[fi]];
         const std::string fnName(m_strings.view(fn.name));
-        if (fn.isPub || fi == m_sema.entryMainFnIdx) {
-            symbols.push_back(ObjSymbol{fnName, m_cb.labels[m_fnLabels[fi]], true});
+        if (outMachSyms != nullptr && (fn.isPub || fi == m_sema.entryMainFnIdx)) {
+            outMachSyms->push_back(ObjSymbol{fnName, fnStart, true});
         }
 
         // Prologue: save FP/LR, set FP = SP, allocate stack frame.
@@ -1683,6 +1760,17 @@ private:
         m_cb.movReg(kSp, kFp, true);
         m_cb.ldpPost(kFp, kLr, kSp, 16);
         m_cb.ret(kLr);
+
+        if (outObjSyms != nullptr) {
+            const uint32_t fnEnd = m_cb.pos();
+            const bool isMain = (m_sema.entryMainFnIdx < m_sema.fns.size()) && (fi == m_sema.entryMainFnIdx);
+            const bool isExported =
+                isMain || ((fn.moduleId == m_sema.entryModuleId) && fn.isPub && !fn.isGenericInst && !fn.isImplMethod);
+            const std::string symName = isExported
+                ? fnName
+                : ("stria_m" + std::to_string(fn.moduleId) + "_fn_" + std::to_string(fi) + "_" + fnName);
+            outObjSyms->push_back(ObjectSymbol{symName, ObjSection::Text, fnStart, fnEnd - fnStart, isExported, true});
+        }
         return !m_failed;
     }
 
@@ -2099,6 +2187,10 @@ private:
         if (tk == TokenKind::StringLit) {
             const std::string decoded = unquoteStringLit(raw);
             const uint32_t off = addRodataString(decoded);
+            if (m_sema.types.kindOf(ty) == TypeKind::CStr) {
+                m_cb.adrpAddRodata(kX0, off);
+                return true;
+            }
             const auto slotIt = m_exprSlots.find(id);
             if (slotIt == m_exprSlots.end()) {
                 fail(m_ast.spans[id], "missing preallocated stack slot for string literal");
@@ -3073,8 +3165,79 @@ private:
             }
         }
 
+        if (tk == TargetKind::CFnCall) {
+            if (argCount > 8U) {
+                fail(m_ast.spans[id], "AArch64 backend supports up to 8 call arguments");
+                return false;
+            }
+            if (isAggregate(ty)) {
+                fail(m_ast.spans[id], "CFn call returning an aggregate by value is not supported in AArch64");
+                return false;
+            }
+            if (!emitExpr(m_ast.c[id], true)) {
+                return false;
+            }
+            m_cb.pushGp(kX0);
+
+            std::vector<uint8_t> argIsFp;
+            argIsFp.reserve(argCount);
+            uint8_t gpCount = 0U;
+            uint8_t fpCount = 0U;
+            for (uint32_t i = 0; i < argCount; ++i) {
+                const NodeId argExpr = m_ast.a[m_ast.listPool[argStart + i]];
+                const TypeId argTy = unwrapDistinct(m_sema.nodeTypes[argExpr]);
+                if (isAggregate(argTy)) {
+                    fail(m_ast.spans[id], "CFn call with by-value aggregate parameter is not supported in AArch64");
+                    return false;
+                }
+                if (!emitExpr(argExpr, true)) {
+                    return false;
+                }
+                if (isFloat(argTy) || isSimd128(argTy)) {
+                    m_cb.pushQ(kV0);
+                    argIsFp.push_back(1U);
+                    ++fpCount;
+                } else {
+                    m_cb.pushGp(kX0);
+                    argIsFp.push_back(0U);
+                    ++gpCount;
+                }
+            }
+            if (gpCount > 8U || fpCount > 8U) {
+                fail(m_ast.spans[id], "AArch64 backend supports up to 8 GP and 8 FP call arguments");
+                return false;
+            }
+            for (size_t i = argIsFp.size(); i > 0U; --i) {
+                if (argIsFp[i - 1U] != 0U) {
+                    m_cb.popQ(--fpCount);
+                } else {
+                    m_cb.popGp(--gpCount);
+                }
+            }
+            m_cb.popGp(kX16);
+            const uint32_t okLbl = m_cb.newLabel();
+            m_cb.cbnzLabel(kX16, okLbl, true);
+            m_cb.emit32(0xD4200020U); // brk #1
+            m_cb.bindLabel(okLbl);
+            m_cb.emit32(0xD63F0200U); // blr x16
+            if (!isUnitOrNever(ty) && !isFloat(ty) && !isSimd128(ty)) {
+                emitNarrowScalar(ty);
+            }
+            return true;
+        }
+
         if (tk == TargetKind::Fn && target < m_sema.fns.size()) {
             const auto& callee = m_sema.fns[target];
+            const bool isExtern = callee.isExternC;
+            if (isExtern && !m_opts.allowExternCalls) {
+                fail(m_ast.spans[id], "extern C call is not supported in this AArch64 output mode");
+                return false;
+            }
+            if (isExtern && isAggregate(callee.returnType)) {
+                fail(m_ast.spans[id],
+                     "extern C call returning an aggregate by value is not supported in AArch64 ELF64 object emission");
+                return false;
+            }
             if (argCount > 8U) {
                 fail(m_ast.spans[id], "AArch64 backend supports up to 8 call arguments");
                 return false;
@@ -3091,6 +3254,13 @@ private:
             for (uint32_t i = 0; i < argCount; ++i) {
                 const NodeId argExpr = m_ast.a[m_ast.listPool[argStart + i]];
                 const bool isInout = (i < callee.params.size()) && (callee.params[i].mode == ParamMode::Inout);
+                const TypeId paramTy = (i < callee.params.size()) ? callee.params[i].type : m_sema.nodeTypes[argExpr];
+                if (isExtern && !isInout && isAggregate(paramTy)) {
+                    fail(m_ast.spans[id],
+                         "extern C call with by-value aggregate parameter is not supported in AArch64 ELF64 object "
+                         "emission");
+                    return false;
+                }
                 const bool byPtr = isInout || ((i < callee.params.size()) && isAggregate(callee.params[i].type));
                 if (byPtr) {
                     if (isInout) {
@@ -3113,8 +3283,14 @@ private:
                         m_cb.pushQ(kV0);
                         evalArgs.push_back(EvalArg{true, true, false});
                     } else if (isFloat(argTy)) {
+                        const bool isVarF32 = isExtern && (callee.externVariadicAfter > 0U)
+                            && (i >= callee.externVariadicAfter) && (m_sema.types.kindOf(argTy) == TypeKind::F32);
+                        if (isVarF32) {
+                            m_cb.emit32(0x1E22C000U); // fcvt d0, s0
+                        }
                         m_cb.pushQ(kV0);
-                        evalArgs.push_back(EvalArg{true, false, m_sema.types.kindOf(argTy) == TypeKind::F32});
+                        evalArgs.push_back(
+                            EvalArg{true, false, !isVarF32 && m_sema.types.kindOf(argTy) == TypeKind::F32});
                     } else {
                         m_cb.pushGp(kX0);
                         evalArgs.push_back(EvalArg{false, false, false});
@@ -3155,7 +3331,16 @@ private:
                 m_cb.computeFpAddr(kX8, slotIt->second);
             }
 
-            m_cb.blLabel(m_fnLabels[target]);
+            if (isExtern) {
+                const uint32_t callOff = m_cb.pos();
+                m_cb.emit32(0x94000000U); // bl #0 (relocated via R_AARCH64_CALL26)
+                m_externRelocs.push_back(ArmExternReloc{callOff, target});
+                if (!isAggregate(ty) && !isUnitOrNever(ty) && !isFloat(ty) && !isSimd128(ty)) {
+                    emitNarrowScalar(ty);
+                }
+            } else {
+                m_cb.blLabel(m_fnLabels[target]);
+            }
             return true;
         }
 
@@ -3364,6 +3549,23 @@ std::expected<MachineCodePayload, std::string> emitProgramAarch64Payload(const A
 {
     EmitAarch64Detail::Aarch64Emitter emitter(ast, strings, sema, diags, opts);
     return emitter.run();
+}
+
+std::expected<ObjectPayload, std::string> emitProgramAarch64ObjectPayload(const AstPool& ast, const StringPool& strings,
+                                                                          const SemaResult& sema,
+                                                                          Aarch64TargetOs targetOs, DiagSink& diags)
+{
+    if (targetOs != Aarch64TargetOs::Linux && targetOs != Aarch64TargetOs::FreeBsd) {
+        const std::string msg = "unsupported AArch64 ELF object target OS";
+        diags.error("E_EMIT_AARCH64", Span{}, msg);
+        return std::unexpected(msg);
+    }
+    Aarch64EmitOptions opts;
+    opts.targetOs = targetOs;
+    opts.emitObjectOnly = true;
+    opts.allowExternCalls = true;
+    EmitAarch64Detail::Aarch64Emitter emitter(ast, strings, sema, diags, opts);
+    return emitter.runObject();
 }
 
 std::expected<std::vector<uint8_t>, std::string> emitProgramAarch64Elf64(const AstPool& ast, const StringPool& strings,

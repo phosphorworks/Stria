@@ -684,11 +684,11 @@ TEST(NativeDwarfDebugTest, RejectsDebugInfoOnUnsupportedNativeTargets)
             << compiler << ": " << objRes.stderrText;
     }
 
-    // Also verify self-hosted --emit-obj and --emit-staticlib reject -g on x86_64-linux-elf.
-    {
+    // Also verify both compilers reject -g for --emit-obj, --emit-staticlib, and --emit-sharedlib on x86_64-linux-elf.
+    for (const auto& compiler : compilers) {
         ScopedSetEnv emptyPath("PATH", "");
         const auto objRes = runCommand({
-            selfHost->native.string(),
+            compiler,
             "build-native",
             "--emit-obj",
             "-g",
@@ -696,11 +696,12 @@ TEST(NativeDwarfDebugTest, RejectsDebugInfoOnUnsupportedNativeTargets)
             "-o",
             (tmpDir / "linux.o").string(),
         });
-        EXPECT_NE(objRes.exitCode, 0);
-        EXPECT_NE(objRes.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << objRes.stderrText;
+        EXPECT_NE(objRes.exitCode, 0) << compiler;
+        EXPECT_NE(objRes.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos)
+            << compiler << ": " << objRes.stderrText;
 
         const auto arRes = runCommand({
-            selfHost->native.string(),
+            compiler,
             "build-native",
             "--emit-staticlib",
             "-g",
@@ -708,8 +709,22 @@ TEST(NativeDwarfDebugTest, RejectsDebugInfoOnUnsupportedNativeTargets)
             "-o",
             (tmpDir / "liblinux.a").string(),
         });
-        EXPECT_NE(arRes.exitCode, 0);
-        EXPECT_NE(arRes.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << arRes.stderrText;
+        EXPECT_NE(arRes.exitCode, 0) << compiler;
+        EXPECT_NE(arRes.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos)
+            << compiler << ": " << arRes.stderrText;
+
+        const auto soRes = runCommand({
+            compiler,
+            "build-native",
+            "--emit-sharedlib",
+            "-g",
+            srcPath.string(),
+            "-o",
+            (tmpDir / "liblinux.so").string(),
+        });
+        EXPECT_NE(soRes.exitCode, 0) << compiler;
+        EXPECT_NE(soRes.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos)
+            << compiler << ": " << soRes.stderrText;
     }
 }
 

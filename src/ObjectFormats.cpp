@@ -6,8 +6,12 @@
 #include "NativeUtil.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <limits>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace Stria {
 
@@ -30,10 +34,176 @@ void pushU32Le(std::vector<uint8_t>& out, uint32_t v)
     out.push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
 }
 
+void pushU32Be(std::vector<uint8_t>& out, uint32_t v)
+{
+    out.push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 16U) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+    out.push_back(static_cast<uint8_t>(v & 0xFFU));
+}
+
 void pushU64Le(std::vector<uint8_t>& out, uint64_t v)
 {
     pushU32Le(out, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
     pushU32Le(out, static_cast<uint32_t>((v >> 32U) & 0xFFFFFFFFULL));
+}
+
+std::expected<uint64_t, std::string> checkedAddU64(uint64_t a, uint64_t b, std::string_view what)
+{
+    if (b > std::numeric_limits<uint64_t>::max() - a) {
+        return std::unexpected(std::string(what) + " overflow");
+    }
+    return a + b;
+}
+
+std::expected<int64_t, std::string> checkedAddI64(int64_t a, int64_t b, std::string_view what)
+{
+    if ((b > 0LL && a > std::numeric_limits<int64_t>::max() - b)
+        || (b < 0LL && a < std::numeric_limits<int64_t>::min() - b)) {
+        return std::unexpected(std::string(what) + " overflow");
+    }
+    return a + b;
+}
+
+std::expected<int64_t, std::string> checkedSubI64(int64_t a, int64_t b, std::string_view what)
+{
+    if ((b < 0LL && a > std::numeric_limits<int64_t>::max() + b)
+        || (b > 0LL && a < std::numeric_limits<int64_t>::min() + b)) {
+        return std::unexpected(std::string(what) + " overflow");
+    }
+    return a - b;
+}
+
+bool strHasNul(std::string_view s)
+{
+    return s.find('\0') != std::string_view::npos;
+}
+
+uint32_t sysvElfHash(std::string_view name)
+{
+    uint32_t h = 0U;
+    for (char ch : name) {
+        h = (h << 4U) + static_cast<uint32_t>(static_cast<uint8_t>(ch));
+        const uint32_t g = h & 0xF0000000U;
+        if (g != 0U) {
+            h ^= (g >> 24U);
+        }
+        h &= ~g;
+    }
+    return h;
+}
+
+uint32_t elf64RelocType(ObjArch arch, ObjRelocKind kind)
+{
+    if (arch == ObjArch::X86_64) {
+        switch (kind) {
+        case ObjRelocKind::X86_64_64:
+            return 1U;
+        case ObjRelocKind::X86_64_PC32:
+            return 2U;
+        case ObjRelocKind::X86_64_PLT32:
+            return 4U;
+        default:
+            return 0U;
+        }
+    }
+    if (arch == ObjArch::AArch64) {
+        switch (kind) {
+        case ObjRelocKind::AArch64_ABS64:
+            return 257U;
+        case ObjRelocKind::AArch64_ADR_PREL_PG_HI21:
+            return 275U;
+        case ObjRelocKind::AArch64_ADD_ABS_LO12_NC:
+            return 277U;
+        case ObjRelocKind::AArch64_CALL26:
+            return 283U;
+        default:
+            return 0U;
+        }
+    }
+    return 0U;
+}
+
+std::expected<uint32_t, std::string> pushElfStrtab(std::vector<uint8_t>& out, std::string_view s)
+{
+    const auto offExp = checkedU32(out.size(), "ELF string table offset");
+    if (!offExp) {
+        return std::unexpected(offExp.error());
+    }
+    for (char c : s) {
+        out.push_back(static_cast<uint8_t>(c));
+    }
+    out.push_back(0U);
+    return *offExp;
+}
+
+void pushElf64Sym(std::vector<uint8_t>& out, uint32_t stName, uint8_t bind, uint8_t type, uint16_t shndx,
+                  uint64_t value, uint64_t size)
+{
+    pushU32Le(out, stName);
+    out.push_back(static_cast<uint8_t>((bind << 4U) | (type & 0x0FU)));
+    out.push_back(0U); // STV_DEFAULT
+    pushU16Le(out, shndx);
+    pushU64Le(out, value);
+    pushU64Le(out, size);
+}
+
+void pushElf64Shdr(std::vector<uint8_t>& out, uint32_t name, uint32_t type, uint64_t flags, uint64_t addr,
+                   uint64_t offset, uint64_t size, uint32_t link, uint32_t info, uint64_t align, uint64_t entsize)
+{
+    pushU32Le(out, name);
+    pushU32Le(out, type);
+    pushU64Le(out, flags);
+    pushU64Le(out, addr);
+    pushU64Le(out, offset);
+    pushU64Le(out, size);
+    pushU32Le(out, link);
+    pushU32Le(out, info);
+    pushU64Le(out, align);
+    pushU64Le(out, entsize);
+}
+
+void pushElf64Phdr(std::vector<uint8_t>& out, uint32_t type, uint32_t flags, uint64_t offset, uint64_t vaddr,
+                   uint64_t filesz, uint64_t memsz, uint64_t align)
+{
+    pushU32Le(out, type);
+    pushU32Le(out, flags);
+    pushU64Le(out, offset);
+    pushU64Le(out, vaddr);
+    pushU64Le(out, vaddr);
+    pushU64Le(out, filesz);
+    pushU64Le(out, memsz);
+    pushU64Le(out, align);
+}
+
+void pushDynEntry(std::vector<uint8_t>& out, uint64_t tag, uint64_t val)
+{
+    pushU64Le(out, tag);
+    pushU64Le(out, val);
+}
+
+void pushArField(std::vector<uint8_t>& out, std::string_view s, size_t width)
+{
+    for (size_t i = 0; i < width; ++i) {
+        out.push_back(i < s.size() ? static_cast<uint8_t>(s[i]) : static_cast<uint8_t>(' '));
+    }
+}
+
+bool pushArHeader(std::vector<uint8_t>& out, std::string_view name, std::string_view mode, uint64_t size)
+{
+    const std::string sizeStr = std::to_string(size);
+    if (name.size() > 16U || sizeStr.size() > 10U) {
+        return false;
+    }
+    pushArField(out, name, 16U);
+    pushArField(out, "0", 12U); // mtime = 0 (deterministic)
+    pushArField(out, "0", 6U); // uid = 0
+    pushArField(out, "0", 6U); // gid = 0
+    pushArField(out, mode, 8U);
+    pushArField(out, sizeStr, 10U);
+    out.push_back(0x60U); // '`'
+    out.push_back(static_cast<uint8_t>('\n'));
+    return true;
 }
 
 void pushFixedName(std::vector<uint8_t>& out, const std::string& name, size_t width)
@@ -62,6 +232,12 @@ void patchU32Le(std::vector<uint8_t>& buf, size_t offset, uint32_t v)
     buf[offset + 1U] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
     buf[offset + 2U] = static_cast<uint8_t>((v >> 16U) & 0xFFU);
     buf[offset + 3U] = static_cast<uint8_t>((v >> 24U) & 0xFFU);
+}
+
+void patchU64Le(std::vector<uint8_t>& buf, size_t offset, uint64_t v)
+{
+    patchU32Le(buf, offset, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
+    patchU32Le(buf, offset + 4U, static_cast<uint32_t>((v >> 32U) & 0xFFFFFFFFULL));
 }
 
 std::expected<void, std::string> validateArchFixups(const MachineCodePayload& payload)
@@ -619,6 +795,1369 @@ buildElf64ExecutableWithDebug(const MachineCodePayload& payload, const ElfDebugS
 std::expected<std::vector<uint8_t>, std::string> buildElf64FreeBsdExecutable(const MachineCodePayload& payload)
 {
     return buildElf64Executable(payload, ElfOsAbi::FreeBsd);
+}
+
+std::vector<std::string> collectExportedSymbols(const ObjectPayload& payload)
+{
+    std::vector<std::string> out;
+    out.reserve(payload.symbols.size());
+    for (const auto& sym : payload.symbols) {
+        if (sym.isGlobal && sym.section != ObjSection::Undef) {
+            out.push_back(sym.name);
+        }
+    }
+    return out;
+}
+
+std::expected<std::vector<uint8_t>, std::string> buildElf64Object(const ObjectPayload& payload, ObjArch arch,
+                                                                  ElfOsAbi osAbi)
+{
+    using namespace ObjectFormatsDetail;
+
+    if (arch != ObjArch::X86_64 && arch != ObjArch::AArch64) {
+        return std::unexpected("unsupported ELF64 object architecture");
+    }
+    if (osAbi != ElfOsAbi::SysV && osAbi != ElfOsAbi::FreeBsd) {
+        return std::unexpected("unsupported ELF64 OS/ABI value");
+    }
+    const uint64_t textLen = payload.text.size();
+    if (textLen == 0ULL) {
+        return std::unexpected("cannot build ELF64 object with empty text");
+    }
+    if (arch == ObjArch::AArch64 && (textLen & 3ULL) != 0ULL) {
+        return std::unexpected("AArch64 ELF64 object text length must be a multiple of 4 bytes");
+    }
+
+    constexpr uint16_t kEtRel = 1U;
+    constexpr uint16_t kEmX86_64 = 62U;
+    constexpr uint16_t kEmAArch64 = 183U;
+    constexpr uint64_t kEhdrSize = 64ULL;
+    constexpr uint64_t kShdrSize = 64ULL;
+    constexpr uint64_t kSymSize = 24ULL;
+    constexpr uint64_t kRelaSize = 24ULL;
+
+    constexpr uint32_t kShtNull = 0U;
+    constexpr uint32_t kShtProgbits = 1U;
+    constexpr uint32_t kShtSymtab = 2U;
+    constexpr uint32_t kShtStrtab = 3U;
+    constexpr uint32_t kShtRela = 4U;
+    constexpr uint32_t kShtNobits = 8U;
+
+    constexpr uint64_t kShfWrite = 0x1ULL;
+    constexpr uint64_t kShfAlloc = 0x2ULL;
+    constexpr uint64_t kShfExecinstr = 0x4ULL;
+    constexpr uint64_t kShfInfoLink = 0x40ULL;
+
+    constexpr uint8_t kStbLocal = 0U;
+    constexpr uint8_t kStbGlobal = 1U;
+    constexpr uint8_t kSttNotype = 0U;
+    constexpr uint8_t kSttObject = 1U;
+    constexpr uint8_t kSttFunc = 2U;
+    constexpr uint8_t kSttSection = 3U;
+    constexpr uint16_t kShnUndef = 0U;
+
+    const uint64_t rodataLen = payload.rodata.size();
+    const uint64_t dataLen = payload.data.size();
+    const uint64_t bssLen = payload.bssSize;
+    const bool hasRodata = rodataLen > 0ULL;
+    const bool hasData = dataLen > 0ULL;
+    const bool hasBss = bssLen > 0ULL;
+    const bool hasRelocs = !payload.relocs.empty();
+
+    uint16_t nextSec = 1U;
+    const uint16_t secText = nextSec++;
+    const uint16_t secRodata = hasRodata ? nextSec++ : 0U;
+    const uint16_t secData = hasData ? nextSec++ : 0U;
+    const uint16_t secBss = hasBss ? nextSec++ : 0U;
+    const uint16_t secRelaText = hasRelocs ? nextSec++ : 0U;
+    const uint16_t secNoteGnuStack = nextSec++;
+    const uint16_t secSymtab = nextSec++;
+    const uint16_t secStrtab = nextSec++;
+    const uint16_t secShstrtab = nextSec++;
+    (void)secRelaText;
+    (void)secNoteGnuStack;
+    const uint16_t shnum = nextSec;
+
+    // Validate all input symbols before building tables.
+    std::unordered_set<std::string_view> seenGlobals;
+    for (const auto& sym : payload.symbols) {
+        if (sym.name.empty() || strHasNul(sym.name)) {
+            return std::unexpected("ELF64 object symbol name is empty or contains NUL");
+        }
+        if (sym.isGlobal && !seenGlobals.insert(sym.name).second) {
+            return std::unexpected("duplicate global symbol in ELF64 object: " + sym.name);
+        }
+        if (sym.section == ObjSection::Undef) {
+            if (!sym.isGlobal || sym.offset != 0ULL || sym.size != 0ULL) {
+                return std::unexpected("undefined ELF64 symbol must be global with zero offset and size");
+            }
+        } else if (sym.section == ObjSection::Text) {
+            if (sym.offset > textLen || sym.size > textLen - sym.offset) {
+                return std::unexpected("ELF64 .text symbol bounds exceed section size");
+            }
+        } else if (sym.section == ObjSection::Rodata) {
+            if (!hasRodata || sym.offset > rodataLen || sym.size > rodataLen - sym.offset) {
+                return std::unexpected("ELF64 .rodata symbol bounds exceed section size");
+            }
+        } else if (sym.section == ObjSection::Data) {
+            if (!hasData || sym.offset > dataLen || sym.size > dataLen - sym.offset) {
+                return std::unexpected("ELF64 .data symbol bounds exceed section size");
+            }
+        } else if (sym.section == ObjSection::Bss) {
+            if (!hasBss || sym.offset > bssLen || sym.size > bssLen - sym.offset) {
+                return std::unexpected("ELF64 .bss symbol bounds exceed section size");
+            }
+        } else {
+            return std::unexpected("unsupported ELF64 symbol section");
+        }
+    }
+
+    // Build .shstrtab.
+    std::vector<uint8_t> shstrtab;
+    shstrtab.reserve(128U);
+    shstrtab.push_back(0U);
+    auto addShName = [&](std::string_view name) -> std::expected<uint32_t, std::string> {
+        return pushElfStrtab(shstrtab, name);
+    };
+    const auto shnTextExp = addShName(".text");
+    const auto shnRodataExp = hasRodata ? addShName(".rodata") : std::expected<uint32_t, std::string>(0U);
+    const auto shnDataExp = hasData ? addShName(".data") : std::expected<uint32_t, std::string>(0U);
+    const auto shnBssExp = hasBss ? addShName(".bss") : std::expected<uint32_t, std::string>(0U);
+    const auto shnRelaTextExp = hasRelocs ? addShName(".rela.text") : std::expected<uint32_t, std::string>(0U);
+    const auto shnNoteExp = addShName(".note.GNU-stack");
+    const auto shnSymtabExp = addShName(".symtab");
+    const auto shnStrtabExp = addShName(".strtab");
+    const auto shnShstrtabExp = addShName(".shstrtab");
+    if (!shnTextExp || !shnRodataExp || !shnDataExp || !shnBssExp || !shnRelaTextExp || !shnNoteExp || !shnSymtabExp
+        || !shnStrtabExp || !shnShstrtabExp) {
+        return std::unexpected("ELF64 .shstrtab offset overflow");
+    }
+
+    // Build .symtab and .strtab with all STB_LOCAL entries before STB_GLOBAL entries.
+    std::vector<uint8_t> strtab;
+    strtab.reserve(128U);
+    strtab.push_back(0U);
+
+    std::vector<uint8_t> symtab;
+    symtab.reserve((payload.symbols.size() + 5U) * static_cast<size_t>(kSymSize));
+    std::vector<uint32_t> symMap(payload.symbols.size(), 0U);
+
+    pushElf64Sym(symtab, 0U, kStbLocal, kSttNotype, kShnUndef, 0ULL, 0ULL);
+    const uint32_t textSecSymIdx = 1U;
+    pushElf64Sym(symtab, 0U, kStbLocal, kSttSection, secText, 0ULL, 0ULL);
+    uint64_t nextSymIdx = 2ULL;
+    uint32_t rodataSecSymIdx = 0U;
+    if (hasRodata) {
+        rodataSecSymIdx = static_cast<uint32_t>(nextSymIdx++);
+        pushElf64Sym(symtab, 0U, kStbLocal, kSttSection, secRodata, 0ULL, 0ULL);
+    }
+    uint32_t dataSecSymIdx = 0U;
+    if (hasData) {
+        dataSecSymIdx = static_cast<uint32_t>(nextSymIdx++);
+        pushElf64Sym(symtab, 0U, kStbLocal, kSttSection, secData, 0ULL, 0ULL);
+    }
+    uint32_t bssSecSymIdx = 0U;
+    if (hasBss) {
+        bssSecSymIdx = static_cast<uint32_t>(nextSymIdx++);
+        pushElf64Sym(symtab, 0U, kStbLocal, kSttSection, secBss, 0ULL, 0ULL);
+    }
+
+    auto sectionIndexOf = [&](ObjSection sec) -> uint16_t {
+        switch (sec) {
+        case ObjSection::Undef:
+            return kShnUndef;
+        case ObjSection::Text:
+            return secText;
+        case ObjSection::Rodata:
+            return secRodata;
+        case ObjSection::Data:
+            return secData;
+        case ObjSection::Bss:
+            return secBss;
+        }
+        return kShnUndef;
+    };
+
+    for (size_t i = 0U; i < payload.symbols.size(); ++i) {
+        const auto& sym = payload.symbols[i];
+        if (sym.isGlobal) {
+            continue;
+        }
+        const auto symIdxExp = checkedU32(nextSymIdx, "ELF64 symbol index");
+        const auto stNameExp = pushElfStrtab(strtab, sym.name);
+        if (!symIdxExp || !stNameExp) {
+            return std::unexpected("ELF64 local symbol table overflow");
+        }
+        pushElf64Sym(symtab, *stNameExp, kStbLocal, sym.isFunc ? kSttFunc : kSttObject, sectionIndexOf(sym.section),
+                     sym.offset, sym.size);
+        symMap[i] = *symIdxExp;
+        ++nextSymIdx;
+    }
+
+    const auto firstGlobalExp = checkedU32(nextSymIdx, "ELF64 first global symbol index");
+    if (!firstGlobalExp) {
+        return std::unexpected(firstGlobalExp.error());
+    }
+    const uint32_t firstGlobalSymIdx = *firstGlobalExp;
+
+    for (size_t i = 0U; i < payload.symbols.size(); ++i) {
+        const auto& sym = payload.symbols[i];
+        if (!sym.isGlobal) {
+            continue;
+        }
+        const auto symIdxExp = checkedU32(nextSymIdx, "ELF64 symbol index");
+        const auto stNameExp = pushElfStrtab(strtab, sym.name);
+        if (!symIdxExp || !stNameExp) {
+            return std::unexpected("ELF64 global symbol table overflow");
+        }
+        const uint8_t stType = (sym.section == ObjSection::Undef) ? kSttNotype : (sym.isFunc ? kSttFunc : kSttObject);
+        pushElf64Sym(symtab, *stNameExp, kStbGlobal, stType, sectionIndexOf(sym.section), sym.offset, sym.size);
+        symMap[i] = *symIdxExp;
+        ++nextSymIdx;
+    }
+
+    // Validate relocations, zero/mask placeholders in .text, and build .rela.text.
+    std::vector<uint8_t> text = payload.text;
+    std::vector<uint8_t> relaBuf;
+    relaBuf.reserve(payload.relocs.size() * static_cast<size_t>(kRelaSize));
+    for (const auto& rel : payload.relocs) {
+        const uint32_t rType = elf64RelocType(arch, rel.kind);
+        if (rType == 0U) {
+            return std::unexpected("ELF64 relocation kind does not match target architecture");
+        }
+        if (rel.kind == ObjRelocKind::X86_64_64 || rel.kind == ObjRelocKind::AArch64_ABS64) {
+            if (rel.offset > textLen || textLen - rel.offset < 8ULL) {
+                return std::unexpected("64-bit ELF64 relocation offset out of bounds");
+            }
+            patchU64Le(text, static_cast<size_t>(rel.offset), 0ULL);
+        } else if (rel.kind == ObjRelocKind::X86_64_PC32 || rel.kind == ObjRelocKind::X86_64_PLT32) {
+            if (rel.offset > textLen || textLen - rel.offset < 4ULL) {
+                return std::unexpected("32-bit x86-64 ELF64 relocation offset out of bounds");
+            }
+            patchU32Le(text, static_cast<size_t>(rel.offset), 0U);
+        } else {
+            if ((rel.offset & 3ULL) != 0ULL || rel.offset > textLen || textLen - rel.offset < 4ULL) {
+                return std::unexpected("AArch64 ELF64 relocation offset is out of bounds or misaligned");
+            }
+            const size_t offU = static_cast<size_t>(rel.offset);
+            const uint32_t word = readU32Le(text, offU);
+            if (rel.kind == ObjRelocKind::AArch64_ADR_PREL_PG_HI21) {
+                patchU32Le(text, offU, word & 0x9F00001FU);
+            } else if (rel.kind == ObjRelocKind::AArch64_ADD_ABS_LO12_NC) {
+                patchU32Le(text, offU, word & 0xFFC003FFU);
+            } else {
+                patchU32Le(text, offU, word & 0xFC000000U);
+            }
+        }
+
+        uint32_t elfSymIdx = 0U;
+        if (rel.symIndex == kObjRelocSectionSym) {
+            if (rel.targetSec == ObjSection::Text) {
+                elfSymIdx = textSecSymIdx;
+            } else if (rel.targetSec == ObjSection::Rodata && hasRodata) {
+                elfSymIdx = rodataSecSymIdx;
+            } else if (rel.targetSec == ObjSection::Data && hasData) {
+                elfSymIdx = dataSecSymIdx;
+            } else if (rel.targetSec == ObjSection::Bss && hasBss) {
+                elfSymIdx = bssSecSymIdx;
+            } else {
+                return std::unexpected("ELF64 section relocation targets an absent section");
+            }
+        } else {
+            if (rel.symIndex >= payload.symbols.size()) {
+                return std::unexpected("ELF64 relocation symbol index out of bounds");
+            }
+            elfSymIdx = symMap[rel.symIndex];
+        }
+
+        const uint64_t rInfo = (static_cast<uint64_t>(elfSymIdx) << 32U) | static_cast<uint64_t>(rType);
+        pushU64Le(relaBuf, rel.offset);
+        pushU64Le(relaBuf, rInfo);
+        pushU64Le(relaBuf, std::bit_cast<uint64_t>(rel.addend));
+    }
+
+    // Compute aligned file offsets for all sections and the section header table.
+    const uint64_t textOff = kEhdrSize;
+    auto cursorExp = checkedAddU64(textOff, textLen, "ELF64 .text end");
+    if (!cursorExp) {
+        return std::unexpected(cursorExp.error());
+    }
+    uint64_t cursor = *cursorExp;
+
+    uint64_t rodataOff = 0ULL;
+    if (hasRodata) {
+        const auto offExp = checkedAlignUpU64(cursor, 8ULL);
+        if (!offExp) {
+            return std::unexpected(offExp.error());
+        }
+        rodataOff = *offExp;
+        cursorExp = checkedAddU64(rodataOff, rodataLen, "ELF64 .rodata end");
+        if (!cursorExp) {
+            return std::unexpected(cursorExp.error());
+        }
+        cursor = *cursorExp;
+    }
+
+    uint64_t dataOff = 0ULL;
+    if (hasData) {
+        const auto offExp = checkedAlignUpU64(cursor, 8ULL);
+        if (!offExp) {
+            return std::unexpected(offExp.error());
+        }
+        dataOff = *offExp;
+        cursorExp = checkedAddU64(dataOff, dataLen, "ELF64 .data end");
+        if (!cursorExp) {
+            return std::unexpected(cursorExp.error());
+        }
+        cursor = *cursorExp;
+    }
+
+    uint64_t bssOff = cursor;
+    if (hasBss) {
+        const auto offExp = checkedAlignUpU64(cursor, 8ULL);
+        if (!offExp) {
+            return std::unexpected(offExp.error());
+        }
+        bssOff = *offExp;
+        cursor = bssOff;
+    }
+
+    const uint64_t relaLen = relaBuf.size();
+    uint64_t relaOff = 0ULL;
+    if (hasRelocs) {
+        const auto offExp = checkedAlignUpU64(cursor, 8ULL);
+        if (!offExp) {
+            return std::unexpected(offExp.error());
+        }
+        relaOff = *offExp;
+        cursorExp = checkedAddU64(relaOff, relaLen, "ELF64 .rela.text end");
+        if (!cursorExp) {
+            return std::unexpected(cursorExp.error());
+        }
+        cursor = *cursorExp;
+    }
+
+    const uint64_t noteOff = cursor;
+
+    const uint64_t symtabLen = symtab.size();
+    const auto symtabOffExp = checkedAlignUpU64(cursor, 8ULL);
+    if (!symtabOffExp) {
+        return std::unexpected(symtabOffExp.error());
+    }
+    const uint64_t symtabOff = *symtabOffExp;
+    cursorExp = checkedAddU64(symtabOff, symtabLen, "ELF64 .symtab end");
+    if (!cursorExp) {
+        return std::unexpected(cursorExp.error());
+    }
+    cursor = *cursorExp;
+
+    const uint64_t strtabLen = strtab.size();
+    const uint64_t strtabOff = cursor;
+    cursorExp = checkedAddU64(strtabOff, strtabLen, "ELF64 .strtab end");
+    if (!cursorExp) {
+        return std::unexpected(cursorExp.error());
+    }
+    cursor = *cursorExp;
+
+    const uint64_t shstrtabLen = shstrtab.size();
+    const uint64_t shstrtabOff = cursor;
+    cursorExp = checkedAddU64(shstrtabOff, shstrtabLen, "ELF64 .shstrtab end");
+    if (!cursorExp) {
+        return std::unexpected(cursorExp.error());
+    }
+    cursor = *cursorExp;
+
+    const auto shoffExp = checkedAlignUpU64(cursor, 8ULL);
+    if (!shoffExp) {
+        return std::unexpected(shoffExp.error());
+    }
+    const uint64_t shoff = *shoffExp;
+    const auto totalSizeExp = checkedAddU64(shoff, static_cast<uint64_t>(shnum) * kShdrSize, "ELF64 object size");
+    if (!totalSizeExp || *totalSizeExp > std::numeric_limits<size_t>::max()) {
+        return std::unexpected("ELF64 object total size overflow");
+    }
+
+    std::vector<uint8_t> out;
+    out.reserve(static_cast<size_t>(*totalSizeExp));
+
+    // Elf64_Ehdr (64 bytes).
+    out.push_back(0x7FU);
+    out.push_back(static_cast<uint8_t>('E'));
+    out.push_back(static_cast<uint8_t>('L'));
+    out.push_back(static_cast<uint8_t>('F'));
+    out.push_back(2U); // ELFCLASS64
+    out.push_back(1U); // ELFDATA2LSB
+    out.push_back(1U); // EV_CURRENT
+    out.push_back(static_cast<uint8_t>(osAbi));
+    for (int i = 0; i < 8; ++i) {
+        out.push_back(0U);
+    }
+    pushU16Le(out, kEtRel);
+    pushU16Le(out, arch == ObjArch::AArch64 ? kEmAArch64 : kEmX86_64);
+    pushU32Le(out, 1U); // EV_CURRENT
+    pushU64Le(out, 0ULL); // e_entry
+    pushU64Le(out, 0ULL); // e_phoff
+    pushU64Le(out, shoff); // e_shoff
+    pushU32Le(out, 0U); // e_flags
+    pushU16Le(out, static_cast<uint16_t>(kEhdrSize));
+    pushU16Le(out, 0U); // e_phentsize
+    pushU16Le(out, 0U); // e_phnum
+    pushU16Le(out, static_cast<uint16_t>(kShdrSize));
+    pushU16Le(out, shnum);
+    pushU16Le(out, secShstrtab);
+
+    // Section payloads.
+    padTo(out, static_cast<size_t>(textOff));
+    out.insert(out.end(), text.begin(), text.end());
+    if (hasRodata) {
+        padTo(out, static_cast<size_t>(rodataOff));
+        out.insert(out.end(), payload.rodata.begin(), payload.rodata.end());
+    }
+    if (hasData) {
+        padTo(out, static_cast<size_t>(dataOff));
+        out.insert(out.end(), payload.data.begin(), payload.data.end());
+    }
+    if (hasRelocs) {
+        padTo(out, static_cast<size_t>(relaOff));
+        out.insert(out.end(), relaBuf.begin(), relaBuf.end());
+    }
+    padTo(out, static_cast<size_t>(symtabOff));
+    out.insert(out.end(), symtab.begin(), symtab.end());
+    out.insert(out.end(), strtab.begin(), strtab.end());
+    out.insert(out.end(), shstrtab.begin(), shstrtab.end());
+
+    // Section header table.
+    padTo(out, static_cast<size_t>(shoff));
+    pushElf64Shdr(out, 0U, kShtNull, 0ULL, 0ULL, 0ULL, 0ULL, 0U, 0U, 0ULL, 0ULL);
+    pushElf64Shdr(out, *shnTextExp, kShtProgbits, kShfAlloc | kShfExecinstr, 0ULL, textOff, textLen, 0U, 0U, 16ULL,
+                  0ULL);
+    if (hasRodata) {
+        pushElf64Shdr(out, *shnRodataExp, kShtProgbits, kShfAlloc, 0ULL, rodataOff, rodataLen, 0U, 0U, 8ULL, 0ULL);
+    }
+    if (hasData) {
+        pushElf64Shdr(out, *shnDataExp, kShtProgbits, kShfAlloc | kShfWrite, 0ULL, dataOff, dataLen, 0U, 0U, 8ULL,
+                      0ULL);
+    }
+    if (hasBss) {
+        pushElf64Shdr(out, *shnBssExp, kShtNobits, kShfAlloc | kShfWrite, 0ULL, bssOff, bssLen, 0U, 0U, 8ULL, 0ULL);
+    }
+    if (hasRelocs) {
+        pushElf64Shdr(out, *shnRelaTextExp, kShtRela, kShfInfoLink, 0ULL, relaOff, relaLen, secSymtab, secText, 8ULL,
+                      kRelaSize);
+    }
+    pushElf64Shdr(out, *shnNoteExp, kShtProgbits, 0ULL, 0ULL, noteOff, 0ULL, 0U, 0U, 1ULL, 0ULL);
+    pushElf64Shdr(out, *shnSymtabExp, kShtSymtab, 0ULL, 0ULL, symtabOff, symtabLen, secStrtab, firstGlobalSymIdx, 8ULL,
+                  kSymSize);
+    pushElf64Shdr(out, *shnStrtabExp, kShtStrtab, 0ULL, 0ULL, strtabOff, strtabLen, 0U, 0U, 1ULL, 0ULL);
+    pushElf64Shdr(out, *shnShstrtabExp, kShtStrtab, 0ULL, 0ULL, shstrtabOff, shstrtabLen, 0U, 0U, 1ULL, 0ULL);
+
+    return out;
+}
+
+std::expected<std::vector<uint8_t>, std::string> buildArArchive(std::string_view memberName,
+                                                                const std::vector<uint8_t>& objBytes,
+                                                                const std::vector<std::string>& exportedSyms)
+{
+    using namespace ObjectFormatsDetail;
+
+    constexpr uint64_t kMaxArField = 9999999999ULL;
+    const uint64_t objLen = objBytes.size();
+    if (memberName.empty() || memberName.size() > 255U || objLen == 0ULL || objLen > kMaxArField) {
+        return std::unexpected("invalid ar archive member name or empty object payload");
+    }
+    if (memberName == "." || memberName == "..") {
+        return std::unexpected("invalid ar archive member name");
+    }
+    for (char ch : memberName) {
+        const uint8_t b = static_cast<uint8_t>(ch);
+        if (b < 0x20U || b == 0x7FU || ch == '/' || ch == '\\') {
+            return std::unexpected("ar archive member name contains invalid characters");
+        }
+    }
+
+    const size_t nsyms = exportedSyms.size();
+    uint64_t symNamesBytes = 0ULL;
+    for (const auto& s : exportedSyms) {
+        if (s.empty() || strHasNul(s)) {
+            return std::unexpected("ar archive exported symbol name is empty or contains NUL");
+        }
+        auto addExp = checkedAddU64(symNamesBytes, static_cast<uint64_t>(s.size()) + 1ULL, "ar symbol names");
+        if (!addExp) {
+            return std::unexpected(addExp.error());
+        }
+        symNamesBytes = *addExp;
+    }
+    const auto nsymsU32Exp = checkedU32(nsyms, "ar symbol count");
+    if (!nsymsU32Exp) {
+        return std::unexpected(nsymsU32Exp.error());
+    }
+
+    const bool useLongNames = memberName.size() > 15U;
+    const uint64_t longBodyLen = useLongNames ? (static_cast<uint64_t>(memberName.size()) + 2ULL) : 0ULL;
+    const uint64_t longMemberTotal = useLongNames ? (60ULL + longBodyLen + (longBodyLen & 1ULL)) : 0ULL;
+
+    uint64_t symtabBodyLen = 0ULL;
+    uint64_t symtabMemberTotal = 0ULL;
+    if (nsyms > 0U) {
+        auto headerOffsExp = checkedAddU64(4ULL, static_cast<uint64_t>(nsyms) * 4ULL, "ar symtab offsets");
+        if (!headerOffsExp) {
+            return std::unexpected(headerOffsExp.error());
+        }
+        auto bodyExp = checkedAddU64(*headerOffsExp, symNamesBytes, "ar symtab body");
+        if (!bodyExp) {
+            return std::unexpected(bodyExp.error());
+        }
+        symtabBodyLen = *bodyExp;
+        auto paddedExp = checkedAddU64(symtabBodyLen, symtabBodyLen & 1ULL, "ar symtab padded");
+        if (!paddedExp) {
+            return std::unexpected(paddedExp.error());
+        }
+        auto totalExp = checkedAddU64(60ULL, *paddedExp, "ar symtab member");
+        if (!totalExp) {
+            return std::unexpected(totalExp.error());
+        }
+        symtabMemberTotal = *totalExp;
+    }
+
+    auto afterSymtabExp = checkedAddU64(8ULL, symtabMemberTotal, "ar symtab end");
+    if (!afterSymtabExp) {
+        return std::unexpected(afterSymtabExp.error());
+    }
+    auto memberOffExp = checkedAddU64(*afterSymtabExp, longMemberTotal, "ar member offset");
+    if (!memberOffExp) {
+        return std::unexpected(memberOffExp.error());
+    }
+    const uint64_t memberFileOff = *memberOffExp;
+    if (nsyms > 0U && memberFileOff > std::numeric_limits<uint32_t>::max()) {
+        return std::unexpected("ar member offset exceeds 32-bit SysV symbol table limit");
+    }
+    auto objPaddedExp = checkedAddU64(objLen, objLen & 1ULL, "ar object padded");
+    if (!objPaddedExp) {
+        return std::unexpected(objPaddedExp.error());
+    }
+    auto objMemberTotalExp = checkedAddU64(60ULL, *objPaddedExp, "ar object member");
+    if (!objMemberTotalExp) {
+        return std::unexpected(objMemberTotalExp.error());
+    }
+    auto totalSizeExp = checkedAddU64(memberFileOff, *objMemberTotalExp, "ar archive total size");
+    if (!totalSizeExp || symtabBodyLen > kMaxArField || longBodyLen > kMaxArField
+        || *totalSizeExp > std::numeric_limits<size_t>::max()) {
+        return std::unexpected("ar archive size exceeds format limits");
+    }
+
+    std::vector<uint8_t> out;
+    out.reserve(static_cast<size_t>(*totalSizeExp));
+    const std::string_view magic = "!<arch>\n";
+    out.insert(out.end(), magic.begin(), magic.end());
+
+    if (nsyms > 0U) {
+        if (!pushArHeader(out, "/", "0", symtabBodyLen)) {
+            return std::unexpected("cannot encode ar '/' symbol table header");
+        }
+        pushU32Be(out, *nsymsU32Exp);
+        const uint32_t offU32 = static_cast<uint32_t>(memberFileOff);
+        for (size_t i = 0U; i < nsyms; ++i) {
+            pushU32Be(out, offU32);
+        }
+        for (const auto& s : exportedSyms) {
+            out.insert(out.end(), s.begin(), s.end());
+            out.push_back(0U);
+        }
+        if ((symtabBodyLen & 1ULL) != 0ULL) {
+            out.push_back(static_cast<uint8_t>('\n'));
+        }
+    }
+
+    if (useLongNames) {
+        if (!pushArHeader(out, "//", "0", longBodyLen)) {
+            return std::unexpected("cannot encode ar '//' long-names header");
+        }
+        out.insert(out.end(), memberName.begin(), memberName.end());
+        out.push_back(static_cast<uint8_t>('/'));
+        out.push_back(static_cast<uint8_t>('\n'));
+        if ((longBodyLen & 1ULL) != 0ULL) {
+            out.push_back(static_cast<uint8_t>('\n'));
+        }
+    }
+
+    const std::string hdrName = useLongNames ? std::string("/0") : (std::string(memberName) + "/");
+    if (!pushArHeader(out, hdrName, "100644", objLen)) {
+        return std::unexpected("cannot encode ar object member header");
+    }
+    out.insert(out.end(), objBytes.begin(), objBytes.end());
+    if ((objLen & 1ULL) != 0ULL) {
+        out.push_back(static_cast<uint8_t>('\n'));
+    }
+
+    return out;
+}
+
+std::expected<std::vector<uint8_t>, std::string> buildElf64SharedLibrary(const ObjectPayload& payload, ObjArch arch,
+                                                                         ElfOsAbi osAbi, std::string_view soname)
+{
+    using namespace ObjectFormatsDetail;
+
+    if (arch != ObjArch::X86_64 && arch != ObjArch::AArch64) {
+        return std::unexpected("unsupported ELF64 shared library architecture");
+    }
+    if (osAbi != ElfOsAbi::SysV && osAbi != ElfOsAbi::FreeBsd) {
+        return std::unexpected("unsupported ELF64 OS/ABI value");
+    }
+    if (strHasNul(soname)) {
+        return std::unexpected("ELF64 shared library SONAME contains NUL");
+    }
+    const uint64_t textLen = payload.text.size();
+    if (textLen == 0ULL) {
+        return std::unexpected("cannot build ELF64 shared library with empty text");
+    }
+    if (arch == ObjArch::AArch64 && (textLen & 3ULL) != 0ULL) {
+        return std::unexpected("AArch64 ELF64 shared library text length must be a multiple of 4 bytes");
+    }
+    const uint64_t rodataLen = payload.rodata.size();
+    const uint64_t dataLen = payload.data.size();
+    const uint64_t bssLen = payload.bssSize;
+    if (dataLen > std::numeric_limits<uint64_t>::max() - bssLen) {
+        return std::unexpected("ELF64 shared library RW segment size overflow");
+    }
+
+    constexpr uint16_t kEtDyn = 3U;
+    constexpr uint16_t kEmX86_64 = 62U;
+    constexpr uint16_t kEmAArch64 = 183U;
+    constexpr uint64_t kEhdrSize = 64ULL;
+    constexpr uint64_t kPhdrSize = 56ULL;
+    constexpr uint64_t kShdrSize = 64ULL;
+    constexpr uint64_t kSymSize = 24ULL;
+    constexpr uint64_t kRelaSize = 24ULL;
+    constexpr uint64_t kFreeBsdAbiNoteSize = 24ULL;
+    constexpr uint32_t kNtFreeBsdAbiTag = 1U;
+    constexpr uint32_t kFreeBsdAbiVersion = 1400000U;
+
+    constexpr uint32_t kPtLoad = 1U;
+    constexpr uint32_t kPtDynamic = 2U;
+    constexpr uint32_t kPtNote = 4U;
+    constexpr uint32_t kPtGnuStack = 0x6474E551U;
+    constexpr uint32_t kPtGnuRelro = 0x6474E552U;
+    constexpr uint32_t kPfX = 1U;
+    constexpr uint32_t kPfW = 2U;
+    constexpr uint32_t kPfR = 4U;
+
+    constexpr uint32_t kShtNull = 0U;
+    constexpr uint32_t kShtProgbits = 1U;
+    constexpr uint32_t kShtStrtab = 3U;
+    constexpr uint32_t kShtRela = 4U;
+    constexpr uint32_t kShtHash = 5U;
+    constexpr uint32_t kShtDynamic = 6U;
+    constexpr uint32_t kShtNote = 7U;
+    constexpr uint32_t kShtNobits = 8U;
+    constexpr uint32_t kShtDynsym = 11U;
+
+    constexpr uint64_t kShfWrite = 0x1ULL;
+    constexpr uint64_t kShfAlloc = 0x2ULL;
+    constexpr uint64_t kShfExecinstr = 0x4ULL;
+
+    constexpr uint8_t kStbGlobal = 1U;
+    constexpr uint8_t kSttNotype = 0U;
+    constexpr uint8_t kSttObject = 1U;
+    constexpr uint8_t kSttFunc = 2U;
+    constexpr uint16_t kShnUndef = 0U;
+
+    constexpr uint64_t kDtNull = 0ULL;
+    constexpr uint64_t kDtHash = 4ULL;
+    constexpr uint64_t kDtStrtab = 5ULL;
+    constexpr uint64_t kDtSymtab = 6ULL;
+    constexpr uint64_t kDtRela = 7ULL;
+    constexpr uint64_t kDtRelasz = 8ULL;
+    constexpr uint64_t kDtRelaent = 9ULL;
+    constexpr uint64_t kDtStrsz = 10ULL;
+    constexpr uint64_t kDtSyment = 11ULL;
+    constexpr uint64_t kDtSoname = 14ULL;
+    constexpr uint64_t kDtFlags = 30ULL;
+    constexpr uint64_t kDtFlags1 = 0x6FFFFFFBULL;
+    constexpr uint64_t kDfBindNow = 8ULL;
+    constexpr uint64_t kDf1Now = 1ULL;
+
+    constexpr uint32_t kRX86_64GlobDat = 6U;
+    constexpr uint32_t kRAArch64GlobDat = 1025U;
+
+    const bool isArm64 = (arch == ObjArch::AArch64);
+    const bool isFreeBsd = (osAbi == ElfOsAbi::FreeBsd);
+    const uint64_t pageSize = isArm64 ? 0x10000ULL : 0x1000ULL;
+    const bool hasRodata = rodataLen > 0ULL;
+    const bool hasData = dataLen > 0ULL;
+    const bool hasBss = bssLen > 0ULL;
+    const bool hasSoname = !soname.empty();
+
+    // Validate symbols and collect dynamic global symbols and undefined imports.
+    std::unordered_set<std::string_view> seenGlobals;
+    std::vector<size_t> dynSymInputIdx;
+    std::vector<uint32_t> inputToImportSlot(payload.symbols.size(), std::numeric_limits<uint32_t>::max());
+    std::vector<uint32_t> importDynSymIdx;
+    for (size_t i = 0U; i < payload.symbols.size(); ++i) {
+        const auto& sym = payload.symbols[i];
+        if (sym.name.empty() || strHasNul(sym.name)) {
+            return std::unexpected("ELF64 shared library symbol name is empty or contains NUL");
+        }
+        if (sym.isGlobal && !seenGlobals.insert(sym.name).second) {
+            return std::unexpected("duplicate global symbol in ELF64 shared library: " + sym.name);
+        }
+        if (sym.section == ObjSection::Undef) {
+            if (!sym.isGlobal || sym.offset != 0ULL || sym.size != 0ULL) {
+                return std::unexpected("undefined ELF64 symbol must be global with zero offset and size");
+            }
+        } else if (sym.section == ObjSection::Text) {
+            if (sym.offset > textLen || sym.size > textLen - sym.offset) {
+                return std::unexpected("ELF64 shared library .text symbol bounds exceed section size");
+            }
+        } else if (sym.section == ObjSection::Rodata) {
+            if (!hasRodata || sym.offset > rodataLen || sym.size > rodataLen - sym.offset) {
+                return std::unexpected("ELF64 shared library .rodata symbol bounds exceed section size");
+            }
+        } else if (sym.section == ObjSection::Data) {
+            if (!hasData || sym.offset > dataLen || sym.size > dataLen - sym.offset) {
+                return std::unexpected("ELF64 shared library .data symbol bounds exceed section size");
+            }
+        } else if (sym.section == ObjSection::Bss) {
+            if (!hasBss || sym.offset > bssLen || sym.size > bssLen - sym.offset) {
+                return std::unexpected("ELF64 shared library .bss symbol bounds exceed section size");
+            }
+        } else {
+            return std::unexpected("unsupported ELF64 shared library symbol section");
+        }
+
+        if (sym.isGlobal) {
+            const auto dynIdxExp = checkedU32(dynSymInputIdx.size() + 1U, "ELF64 .dynsym index");
+            if (!dynIdxExp) {
+                return std::unexpected(dynIdxExp.error());
+            }
+            const uint32_t dynIdx = *dynIdxExp;
+            dynSymInputIdx.push_back(i);
+            if (sym.section == ObjSection::Undef) {
+                if (importDynSymIdx.size() >= std::numeric_limits<uint32_t>::max()) {
+                    return std::unexpected("ELF64 shared library import count exceeds u32 sentinel");
+                }
+                inputToImportSlot[i] = static_cast<uint32_t>(importDynSymIdx.size());
+                importDynSymIdx.push_back(dynIdx);
+            }
+        }
+    }
+
+    const size_t numDynSyms = dynSymInputIdx.size();
+    const size_t numImports = importDynSymIdx.size();
+    const bool hasImports = numImports > 0U;
+
+    // Assign section indices in canonical order.
+    uint16_t nextSec = 1U;
+    const uint16_t secNote = isFreeBsd ? nextSec++ : 0U;
+    const uint16_t secHash = nextSec++;
+    const uint16_t secDynsym = nextSec++;
+    const uint16_t secDynstr = nextSec++;
+    const uint16_t secRelaDyn = hasImports ? nextSec++ : 0U;
+    const uint16_t secRodata = hasRodata ? nextSec++ : 0U;
+    const uint16_t secText = nextSec++;
+    const uint16_t secPlt = hasImports ? nextSec++ : 0U;
+    const uint16_t secDynamic = nextSec++;
+    const uint16_t secGot = hasImports ? nextSec++ : 0U;
+    const uint16_t secData = hasData ? nextSec++ : 0U;
+    const uint16_t secBss = hasBss ? nextSec++ : 0U;
+    const uint16_t secShstrtab = nextSec++;
+    (void)secNote;
+    (void)secHash;
+    (void)secRelaDyn;
+    (void)secPlt;
+    (void)secDynamic;
+    (void)secGot;
+    const uint16_t shnum = nextSec;
+
+    // Build .dynstr.
+    std::vector<uint8_t> dynstr;
+    dynstr.reserve(128U + (numDynSyms * 16U));
+    dynstr.push_back(0U);
+    uint32_t sonameStrOff = 0U;
+    if (hasSoname) {
+        const auto offExp = pushElfStrtab(dynstr, soname);
+        if (!offExp) {
+            return std::unexpected(offExp.error());
+        }
+        sonameStrOff = *offExp;
+    }
+    std::vector<uint32_t> dynSymStrOffs;
+    dynSymStrOffs.reserve(numDynSyms);
+    for (size_t idx : dynSymInputIdx) {
+        const auto offExp = pushElfStrtab(dynstr, payload.symbols[idx].name);
+        if (!offExp) {
+            return std::unexpected(offExp.error());
+        }
+        dynSymStrOffs.push_back(*offExp);
+    }
+    const uint64_t dynstrLen = dynstr.size();
+
+    // Build SysV .hash table: nbucket = nchain = 1 + numDynSyms.
+    const size_t nchain = 1U + numDynSyms;
+    const auto nchainU32Exp = checkedU32(nchain, "ELF64 .hash chain count");
+    if (!nchainU32Exp) {
+        return std::unexpected(nchainU32Exp.error());
+    }
+    const uint32_t nchainU32 = *nchainU32Exp;
+    const uint32_t nbucketU32 = nchainU32;
+    const size_t nbucket = nchain;
+    std::vector<uint32_t> buckets(nbucket, 0U);
+    std::vector<uint32_t> chains(nchain, 0U);
+    for (size_t di = 0U; di < numDynSyms; ++di) {
+        const uint32_t symIdx = static_cast<uint32_t>(di + 1U);
+        const uint32_t h = sysvElfHash(payload.symbols[dynSymInputIdx[di]].name);
+        const size_t b = static_cast<size_t>(h % nbucketU32);
+        chains[symIdx] = buckets[b];
+        buckets[b] = symIdx;
+    }
+
+    // Build .shstrtab.
+    std::vector<uint8_t> shstrtab;
+    shstrtab.reserve(160U);
+    shstrtab.push_back(0U);
+    auto addShName = [&](std::string_view name) -> std::expected<uint32_t, std::string> {
+        return pushElfStrtab(shstrtab, name);
+    };
+    const auto shnNoteExp = isFreeBsd ? addShName(".note.ABI-tag") : std::expected<uint32_t, std::string>(0U);
+    const auto shnHashExp = addShName(".hash");
+    const auto shnDynsymExp = addShName(".dynsym");
+    const auto shnDynstrExp = addShName(".dynstr");
+    const auto shnRelaDynExp = hasImports ? addShName(".rela.dyn") : std::expected<uint32_t, std::string>(0U);
+    const auto shnRodataExp = hasRodata ? addShName(".rodata") : std::expected<uint32_t, std::string>(0U);
+    const auto shnTextExp = addShName(".text");
+    const auto shnPltExp = hasImports ? addShName(".plt") : std::expected<uint32_t, std::string>(0U);
+    const auto shnDynamicExp = addShName(".dynamic");
+    const auto shnGotExp = hasImports ? addShName(".got") : std::expected<uint32_t, std::string>(0U);
+    const auto shnDataExp = hasData ? addShName(".data") : std::expected<uint32_t, std::string>(0U);
+    const auto shnBssExp = hasBss ? addShName(".bss") : std::expected<uint32_t, std::string>(0U);
+    const auto shnShstrtabExp = addShName(".shstrtab");
+    if (!shnNoteExp || !shnHashExp || !shnDynsymExp || !shnDynstrExp || !shnRelaDynExp || !shnRodataExp || !shnTextExp
+        || !shnPltExp || !shnDynamicExp || !shnGotExp || !shnDataExp || !shnBssExp || !shnShstrtabExp) {
+        return std::unexpected("ELF64 shared library .shstrtab overflow");
+    }
+
+    // Compute segment & section layout (base vaddr = 0, so vaddr == file offset for ALLOC sections).
+    const uint16_t phnum = isFreeBsd ? 7U : 6U;
+    const uint64_t phdrsEnd = kEhdrSize + (static_cast<uint64_t>(phnum) * kPhdrSize);
+    const uint64_t noteOff = phdrsEnd;
+    const uint64_t afterNote = isFreeBsd ? (noteOff + kFreeBsdAbiNoteSize) : phdrsEnd;
+
+    const auto hashOffExp = checkedAlignUpU64(afterNote, 4ULL);
+    if (!hashOffExp) {
+        return std::unexpected(hashOffExp.error());
+    }
+    const uint64_t hashOff = *hashOffExp;
+    const uint64_t hashSize = (2ULL + static_cast<uint64_t>(nbucket) + static_cast<uint64_t>(nchain)) * 4ULL;
+    const auto afterHashExp = checkedAddU64(hashOff, hashSize, "ELF64 .hash end");
+    if (!afterHashExp) {
+        return std::unexpected(afterHashExp.error());
+    }
+
+    const auto dynsymOffExp = checkedAlignUpU64(*afterHashExp, 8ULL);
+    if (!dynsymOffExp) {
+        return std::unexpected(dynsymOffExp.error());
+    }
+    const uint64_t dynsymOff = *dynsymOffExp;
+    const uint64_t dynsymSize = static_cast<uint64_t>(nchain) * kSymSize;
+    const auto dynstrOffExp = checkedAddU64(dynsymOff, dynsymSize, "ELF64 .dynsym end");
+    if (!dynstrOffExp) {
+        return std::unexpected(dynstrOffExp.error());
+    }
+    const uint64_t dynstrOff = *dynstrOffExp;
+    const auto afterDynstrExp = checkedAddU64(dynstrOff, dynstrLen, "ELF64 .dynstr end");
+    if (!afterDynstrExp) {
+        return std::unexpected(afterDynstrExp.error());
+    }
+
+    uint64_t relaOff = 0ULL;
+    const uint64_t relaSize = static_cast<uint64_t>(numImports) * kRelaSize;
+    uint64_t afterRela = *afterDynstrExp;
+    if (hasImports) {
+        const auto offExp = checkedAlignUpU64(afterRela, 8ULL);
+        if (!offExp) {
+            return std::unexpected(offExp.error());
+        }
+        relaOff = *offExp;
+        const auto endExp = checkedAddU64(relaOff, relaSize, "ELF64 .rela.dyn end");
+        if (!endExp) {
+            return std::unexpected(endExp.error());
+        }
+        afterRela = *endExp;
+    }
+
+    uint64_t rodataOff = 0ULL;
+    uint64_t roEnd = afterRela;
+    if (hasRodata) {
+        const auto offExp = checkedAlignUpU64(afterRela, 16ULL);
+        if (!offExp) {
+            return std::unexpected(offExp.error());
+        }
+        rodataOff = *offExp;
+        const auto endExp = checkedAddU64(rodataOff, rodataLen, "ELF64 .rodata end");
+        if (!endExp) {
+            return std::unexpected(endExp.error());
+        }
+        roEnd = *endExp;
+    }
+
+    // RX segment: .text followed by optional .plt.
+    const auto rxOffExp = checkedAlignUpU64(roEnd, pageSize);
+    if (!rxOffExp) {
+        return std::unexpected(rxOffExp.error());
+    }
+    const uint64_t rxOff = *rxOffExp;
+    const uint64_t textOff = rxOff;
+    const auto textEndExp = checkedAddU64(textOff, textLen, "ELF64 .text end");
+    if (!textEndExp) {
+        return std::unexpected(textEndExp.error());
+    }
+
+    const uint64_t pltEntrySize = isArm64 ? 16ULL : 8ULL;
+    uint64_t pltOff = 0ULL;
+    const uint64_t pltSize = static_cast<uint64_t>(numImports) * pltEntrySize;
+    uint64_t rxEnd = *textEndExp;
+    if (hasImports) {
+        const auto offExp = checkedAlignUpU64(rxEnd, 16ULL);
+        if (!offExp) {
+            return std::unexpected(offExp.error());
+        }
+        pltOff = *offExp;
+        const auto endExp = checkedAddU64(pltOff, pltSize, "ELF64 .plt end");
+        if (!endExp) {
+            return std::unexpected(endExp.error());
+        }
+        rxEnd = *endExp;
+    }
+    const uint64_t rxLen = rxEnd - rxOff;
+
+    // RW segment: Full RELRO (.dynamic + optional .got, page-aligned) followed by optional .data + .bss.
+    const auto rwOffExp = checkedAlignUpU64(rxEnd, pageSize);
+    if (!rwOffExp) {
+        return std::unexpected(rwOffExp.error());
+    }
+    const uint64_t rwOff = *rwOffExp;
+    const uint64_t dynEntryCount = (hasSoname ? 1ULL : 0ULL) + 5ULL + (hasImports ? 3ULL : 0ULL) + 2ULL + 1ULL;
+    const uint64_t dynSize = dynEntryCount * 16ULL;
+    const uint64_t gotOff = rwOff + dynSize;
+    const uint64_t gotSize = static_cast<uint64_t>(numImports) * 8ULL;
+    const auto gotEndInRwExp = checkedAddU64(dynSize, gotSize, "ELF64 .got size");
+    if (!gotEndInRwExp) {
+        return std::unexpected(gotEndInRwExp.error());
+    }
+    const auto relroEndInRwExp = checkedAlignUpU64(*gotEndInRwExp, pageSize);
+    if (!relroEndInRwExp) {
+        return std::unexpected(relroEndInRwExp.error());
+    }
+    const uint64_t relroEndInRw = *relroEndInRwExp;
+    const auto dataOffExp = checkedAddU64(rwOff, relroEndInRw, "ELF64 .data offset");
+    if (!dataOffExp) {
+        return std::unexpected(dataOffExp.error());
+    }
+    const uint64_t dataOff = *dataOffExp;
+    const auto dataEndExp = checkedAddU64(dataOff, dataLen, "ELF64 .data end");
+    if (!dataEndExp) {
+        return std::unexpected(dataEndExp.error());
+    }
+    uint64_t bssOff = *dataEndExp;
+    if (hasBss) {
+        const auto bssOffExp = checkedAlignUpU64(*dataEndExp, 8ULL);
+        if (!bssOffExp) {
+            return std::unexpected(bssOffExp.error());
+        }
+        bssOff = *bssOffExp;
+    }
+    const auto rwFileszExp = hasBss ? std::expected<uint64_t, std::string>(bssOff - rwOff)
+                                    : checkedAddU64(relroEndInRw, dataLen, "ELF64 RW filesz");
+    if (!rwFileszExp) {
+        return std::unexpected(rwFileszExp.error());
+    }
+    const uint64_t rwFilesz = *rwFileszExp;
+    const auto rwMemszExp = checkedAddU64(rwFilesz, bssLen, "ELF64 RW memsz");
+    if (!rwMemszExp) {
+        return std::unexpected(rwMemszExp.error());
+    }
+    const uint64_t rwMemsz = *rwMemszExp;
+    const auto afterRwExp = checkedAddU64(rwOff, rwFilesz, "ELF64 RW end");
+    if (!afterRwExp) {
+        return std::unexpected(afterRwExp.error());
+    }
+
+    const uint64_t shstrOff = *afterRwExp;
+    const uint64_t shstrLen = shstrtab.size();
+    const auto afterShstrExp = checkedAddU64(shstrOff, shstrLen, "ELF64 .shstrtab end");
+    if (!afterShstrExp) {
+        return std::unexpected(afterShstrExp.error());
+    }
+    const auto shoffExp = checkedAlignUpU64(*afterShstrExp, 8ULL);
+    if (!shoffExp) {
+        return std::unexpected(shoffExp.error());
+    }
+    const uint64_t shoff = *shoffExp;
+    const auto totalSizeExp =
+        checkedAddU64(shoff, static_cast<uint64_t>(shnum) * kShdrSize, "ELF64 shared library total size");
+    if (!totalSizeExp || *totalSizeExp > std::numeric_limits<size_t>::max()) {
+        return std::unexpected("ELF64 shared library total size overflow");
+    }
+
+    // Build .plt stubs targeting each import's .got slot.
+    std::vector<uint8_t> pltBytes;
+    pltBytes.reserve(static_cast<size_t>(pltSize));
+    for (size_t i = 0U; i < numImports; ++i) {
+        const uint64_t stubVa = pltOff + (static_cast<uint64_t>(i) * pltEntrySize);
+        const uint64_t slotVa = gotOff + (static_cast<uint64_t>(i) * 8ULL);
+        if (isArm64) {
+            const int64_t pageDelta =
+                (static_cast<int64_t>(slotVa & ~0xFFFULL) - static_cast<int64_t>(stubVa & ~0xFFFULL)) >> 12;
+            if (pageDelta < -(1LL << 20) || pageDelta >= (1LL << 20)) {
+                return std::unexpected("AArch64 PLT ADRP page delta exceeds signed 21-bit range");
+            }
+            const uint32_t imm = static_cast<uint32_t>(pageDelta);
+            const uint32_t adrpWord = 0x90000010U | ((imm & 0x3U) << 29U) | (((imm >> 2U) & 0x7FFFFU) << 5U);
+            const uint32_t pageOff = static_cast<uint32_t>(slotVa & 0xFFFULL);
+            const uint32_t ldrWord = 0xF9400210U | ((pageOff >> 3U) << 10U);
+            pushU32Le(pltBytes, adrpWord); // adrp x16, slot@PAGE
+            pushU32Le(pltBytes, ldrWord); // ldr x16, [x16, slot@PAGEOFF]
+            pushU32Le(pltBytes, 0xD61F0200U); // br x16
+            pushU32Le(pltBytes, 0xD503201FU); // nop
+        } else {
+            const int64_t disp = static_cast<int64_t>(slotVa) - static_cast<int64_t>(stubVa + 6ULL);
+            if (disp < std::numeric_limits<int32_t>::min() || disp > std::numeric_limits<int32_t>::max()) {
+                return std::unexpected("x86-64 PLT GOT displacement exceeds 32-bit range");
+            }
+            pltBytes.push_back(0xFFU);
+            pltBytes.push_back(0x25U);
+            pushU32Le(pltBytes, static_cast<uint32_t>(static_cast<int32_t>(disp)));
+            pltBytes.push_back(0x66U);
+            pltBytes.push_back(0x90U);
+        }
+    }
+
+    // Patch PIC-safe .text relocations against section bases and .plt trampolines.
+    std::vector<uint8_t> text = payload.text;
+    auto sectionBaseVa = [&](ObjSection sec) -> std::expected<uint64_t, std::string> {
+        switch (sec) {
+        case ObjSection::Text:
+            return textOff;
+        case ObjSection::Rodata:
+            if (!hasRodata) {
+                return std::unexpected("ELF64 shared library relocation references empty .rodata");
+            }
+            return rodataOff;
+        case ObjSection::Data:
+            if (!hasData) {
+                return std::unexpected("ELF64 shared library relocation references empty .data");
+            }
+            return dataOff;
+        case ObjSection::Bss:
+            if (!hasBss) {
+                return std::unexpected("ELF64 shared library relocation references empty .bss");
+            }
+            return bssOff;
+        case ObjSection::Undef:
+            return std::unexpected("ELF64 shared library section relocation cannot target UNDEF");
+        }
+        return std::unexpected("unsupported ELF64 shared library relocation target section");
+    };
+
+    for (const auto& rel : payload.relocs) {
+        if (elf64RelocType(arch, rel.kind) == 0U) {
+            return std::unexpected("ELF64 shared library relocation kind does not match architecture");
+        }
+        if (rel.kind == ObjRelocKind::X86_64_64 || rel.kind == ObjRelocKind::AArch64_ABS64) {
+            return std::unexpected("ELF64 shared library does not allow non-PIC 64-bit relocations in .text");
+        }
+
+        uint64_t targetVa = 0ULL;
+        if (rel.symIndex == kObjRelocSectionSym) {
+            auto baseExp = sectionBaseVa(rel.targetSec);
+            if (!baseExp) {
+                return std::unexpected(baseExp.error());
+            }
+            targetVa = *baseExp;
+        } else {
+            if (rel.symIndex >= payload.symbols.size()) {
+                return std::unexpected("ELF64 shared library relocation symbol index out of bounds");
+            }
+            const auto& sym = payload.symbols[rel.symIndex];
+            if (sym.section == ObjSection::Undef) {
+                const uint32_t slot = inputToImportSlot[rel.symIndex];
+                if (slot == std::numeric_limits<uint32_t>::max()) {
+                    return std::unexpected("ELF64 shared library relocation targets unindexed import");
+                }
+                if (rel.kind != ObjRelocKind::X86_64_PLT32 && rel.kind != ObjRelocKind::AArch64_CALL26) {
+                    return std::unexpected("ELF64 shared library undefined symbol relocation must be PLT32 or CALL26");
+                }
+                targetVa = pltOff + (static_cast<uint64_t>(slot) * pltEntrySize);
+            } else {
+                auto baseExp = sectionBaseVa(sym.section);
+                if (!baseExp) {
+                    return std::unexpected(baseExp.error());
+                }
+                targetVa = *baseExp + sym.offset;
+            }
+        }
+
+        constexpr uint64_t kMaxSignedVa = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+        if (targetVa > kMaxSignedVa) {
+            return std::unexpected("ELF64 shared library relocation target VA exceeds signed 64-bit range");
+        }
+        const auto symTargetExp =
+            checkedAddI64(static_cast<int64_t>(targetVa), rel.addend, "ELF64 shared library relocation target");
+        if (!symTargetExp || *symTargetExp < 0LL) {
+            return std::unexpected("ELF64 shared library relocation target overflows or is negative");
+        }
+        const int64_t symTargetSigned = *symTargetExp;
+
+        if (rel.kind == ObjRelocKind::X86_64_PC32 || rel.kind == ObjRelocKind::X86_64_PLT32) {
+            if (rel.offset > textLen || textLen - rel.offset < 4ULL) {
+                return std::unexpected("x86-64 shared library relocation offset out of bounds");
+            }
+            const uint64_t placeVa = textOff + rel.offset;
+            if (placeVa > kMaxSignedVa) {
+                return std::unexpected("x86-64 shared library relocation place VA exceeds signed 64-bit range");
+            }
+            const auto dispExp = checkedSubI64(symTargetSigned, static_cast<int64_t>(placeVa),
+                                               "x86-64 shared library PC-relative displacement");
+            if (!dispExp || *dispExp < std::numeric_limits<int32_t>::min()
+                || *dispExp > std::numeric_limits<int32_t>::max()) {
+                return std::unexpected("x86-64 shared library PC-relative displacement exceeds 32-bit range");
+            }
+            patchU32Le(text, static_cast<size_t>(rel.offset), static_cast<uint32_t>(static_cast<int32_t>(*dispExp)));
+        } else {
+            if ((rel.offset & 3ULL) != 0ULL || rel.offset > textLen || textLen - rel.offset < 4ULL) {
+                return std::unexpected("AArch64 shared library relocation offset is out of bounds or misaligned");
+            }
+            const size_t offU = static_cast<size_t>(rel.offset);
+            const uint64_t placeVa = textOff + rel.offset;
+            if (placeVa > kMaxSignedVa) {
+                return std::unexpected("AArch64 shared library relocation place VA exceeds signed 64-bit range");
+            }
+            const uint64_t symTargetVa = static_cast<uint64_t>(symTargetSigned);
+            const uint32_t word = readU32Le(text, offU);
+            if (rel.kind == ObjRelocKind::AArch64_ADR_PREL_PG_HI21) {
+                const auto pageDiffExp =
+                    checkedSubI64(static_cast<int64_t>(symTargetVa & ~0xFFFULL),
+                                  static_cast<int64_t>(placeVa & ~0xFFFULL), "AArch64 shared library ADRP page delta");
+                if (!pageDiffExp) {
+                    return std::unexpected(pageDiffExp.error());
+                }
+                const int64_t pageDelta = *pageDiffExp >> 12;
+                if (pageDelta < -(1LL << 20) || pageDelta >= (1LL << 20)) {
+                    return std::unexpected("AArch64 shared library ADRP page delta exceeds signed 21-bit range");
+                }
+                const uint32_t imm = static_cast<uint32_t>(pageDelta);
+                patchU32Le(text, offU, (word & 0x9F00001FU) | ((imm & 0x3U) << 29U) | (((imm >> 2U) & 0x7FFFFU) << 5U));
+            } else if (rel.kind == ObjRelocKind::AArch64_ADD_ABS_LO12_NC) {
+                const uint32_t pageOff = static_cast<uint32_t>(symTargetVa & 0xFFFULL);
+                patchU32Le(text, offU, (word & 0xFFC003FFU) | (pageOff << 10U));
+            } else {
+                const auto diffBytesExp = checkedSubI64(symTargetSigned, static_cast<int64_t>(placeVa),
+                                                        "AArch64 shared library CALL26 displacement");
+                if (!diffBytesExp) {
+                    return std::unexpected(diffBytesExp.error());
+                }
+                const int64_t diffBytes = *diffBytesExp;
+                if ((diffBytes & 3LL) != 0LL) {
+                    return std::unexpected("AArch64 shared library CALL26 target is misaligned");
+                }
+                const int64_t diffInsns = diffBytes / 4LL;
+                if (diffInsns < -(1LL << 25) || diffInsns >= (1LL << 25)) {
+                    return std::unexpected("AArch64 shared library CALL26 target exceeds 26-bit range");
+                }
+                patchU32Le(text, offU, (word & 0xFC000000U) | (static_cast<uint32_t>(diffInsns) & 0x03FFFFFFU));
+            }
+        }
+    }
+
+    std::vector<uint8_t> out;
+    out.reserve(static_cast<size_t>(*totalSizeExp));
+
+    // Elf64_Ehdr (64 bytes).
+    out.push_back(0x7FU);
+    out.push_back(static_cast<uint8_t>('E'));
+    out.push_back(static_cast<uint8_t>('L'));
+    out.push_back(static_cast<uint8_t>('F'));
+    out.push_back(2U); // ELFCLASS64
+    out.push_back(1U); // ELFDATA2LSB
+    out.push_back(1U); // EV_CURRENT
+    out.push_back(static_cast<uint8_t>(osAbi));
+    for (int i = 0; i < 8; ++i) {
+        out.push_back(0U);
+    }
+    pushU16Le(out, kEtDyn);
+    pushU16Le(out, isArm64 ? kEmAArch64 : kEmX86_64);
+    pushU32Le(out, 1U); // EV_CURRENT
+    pushU64Le(out, 0ULL); // e_entry = 0 for shared library
+    pushU64Le(out, kEhdrSize); // e_phoff
+    pushU64Le(out, shoff); // e_shoff
+    pushU32Le(out, 0U); // e_flags
+    pushU16Le(out, static_cast<uint16_t>(kEhdrSize));
+    pushU16Le(out, static_cast<uint16_t>(kPhdrSize));
+    pushU16Le(out, phnum);
+    pushU16Le(out, static_cast<uint16_t>(kShdrSize));
+    pushU16Le(out, shnum);
+    pushU16Le(out, secShstrtab);
+
+    // Program Headers: RO LOAD, RX LOAD, RW LOAD, DYNAMIC, GNU_STACK, GNU_RELRO, optional FreeBSD PT_NOTE.
+    pushElf64Phdr(out, kPtLoad, kPfR, 0ULL, 0ULL, roEnd, roEnd, pageSize);
+    pushElf64Phdr(out, kPtLoad, kPfR | kPfX, rxOff, rxOff, rxLen, rxLen, pageSize);
+    pushElf64Phdr(out, kPtLoad, kPfR | kPfW, rwOff, rwOff, rwFilesz, rwMemsz, pageSize);
+    pushElf64Phdr(out, kPtDynamic, kPfR | kPfW, rwOff, rwOff, dynSize, dynSize, 8ULL);
+    pushElf64Phdr(out, kPtGnuStack, kPfR | kPfW, 0ULL, 0ULL, 0ULL, 0ULL, 16ULL);
+    pushElf64Phdr(out, kPtGnuRelro, kPfR, rwOff, rwOff, relroEndInRw, relroEndInRw, 1ULL);
+    if (isFreeBsd) {
+        pushElf64Phdr(out, kPtNote, kPfR, noteOff, noteOff, kFreeBsdAbiNoteSize, kFreeBsdAbiNoteSize, 4ULL);
+    }
+
+    if (isFreeBsd) {
+        padTo(out, static_cast<size_t>(noteOff));
+        pushU32Le(out, 8U);
+        pushU32Le(out, 4U);
+        pushU32Le(out, kNtFreeBsdAbiTag);
+        pushFixedName(out, "FreeBSD", 8U);
+        pushU32Le(out, kFreeBsdAbiVersion);
+    }
+
+    // .hash
+    padTo(out, static_cast<size_t>(hashOff));
+    pushU32Le(out, nbucketU32);
+    pushU32Le(out, nchainU32);
+    for (uint32_t b : buckets) {
+        pushU32Le(out, b);
+    }
+    for (uint32_t c : chains) {
+        pushU32Le(out, c);
+    }
+
+    // .dynsym
+    padTo(out, static_cast<size_t>(dynsymOff));
+    pushElf64Sym(out, 0U, 0U, kSttNotype, kShnUndef, 0ULL, 0ULL);
+    for (size_t di = 0U; di < numDynSyms; ++di) {
+        const auto& sym = payload.symbols[dynSymInputIdx[di]];
+        uint16_t stShndx = kShnUndef;
+        uint64_t stVal = 0ULL;
+        uint8_t stType = kSttNotype;
+        if (sym.section == ObjSection::Text) {
+            stShndx = secText;
+            stVal = textOff + sym.offset;
+            stType = sym.isFunc ? kSttFunc : kSttObject;
+        } else if (sym.section == ObjSection::Rodata) {
+            stShndx = secRodata;
+            stVal = rodataOff + sym.offset;
+            stType = sym.isFunc ? kSttFunc : kSttObject;
+        } else if (sym.section == ObjSection::Data) {
+            stShndx = secData;
+            stVal = dataOff + sym.offset;
+            stType = sym.isFunc ? kSttFunc : kSttObject;
+        } else if (sym.section == ObjSection::Bss) {
+            stShndx = secBss;
+            stVal = bssOff + sym.offset;
+            stType = sym.isFunc ? kSttFunc : kSttObject;
+        }
+        pushElf64Sym(out, dynSymStrOffs[di], kStbGlobal, stType, stShndx, stVal, sym.size);
+    }
+
+    // .dynstr
+    padTo(out, static_cast<size_t>(dynstrOff));
+    out.insert(out.end(), dynstr.begin(), dynstr.end());
+
+    // .rela.dyn
+    if (hasImports) {
+        padTo(out, static_cast<size_t>(relaOff));
+        const uint32_t globDatType = isArm64 ? kRAArch64GlobDat : kRX86_64GlobDat;
+        for (size_t i = 0U; i < numImports; ++i) {
+            const uint64_t rOffset = gotOff + (static_cast<uint64_t>(i) * 8ULL);
+            const uint64_t rInfo =
+                (static_cast<uint64_t>(importDynSymIdx[i]) << 32U) | static_cast<uint64_t>(globDatType);
+            pushU64Le(out, rOffset);
+            pushU64Le(out, rInfo);
+            pushU64Le(out, 0ULL);
+        }
+    }
+
+    // .rodata
+    if (hasRodata) {
+        padTo(out, static_cast<size_t>(rodataOff));
+        out.insert(out.end(), payload.rodata.begin(), payload.rodata.end());
+    }
+
+    // .text and optional .plt
+    padTo(out, static_cast<size_t>(textOff));
+    out.insert(out.end(), text.begin(), text.end());
+    if (hasImports) {
+        padTo(out, static_cast<size_t>(pltOff));
+        out.insert(out.end(), pltBytes.begin(), pltBytes.end());
+    }
+
+    // RW segment: .dynamic, optional .got (zeroed), RELRO padding, optional .data.
+    padTo(out, static_cast<size_t>(rwOff));
+    if (hasSoname) {
+        pushDynEntry(out, kDtSoname, sonameStrOff);
+    }
+    pushDynEntry(out, kDtHash, hashOff);
+    pushDynEntry(out, kDtStrtab, dynstrOff);
+    pushDynEntry(out, kDtSymtab, dynsymOff);
+    pushDynEntry(out, kDtStrsz, dynstrLen);
+    pushDynEntry(out, kDtSyment, kSymSize);
+    if (hasImports) {
+        pushDynEntry(out, kDtRela, relaOff);
+        pushDynEntry(out, kDtRelasz, relaSize);
+        pushDynEntry(out, kDtRelaent, kRelaSize);
+    }
+    pushDynEntry(out, kDtFlags, kDfBindNow);
+    pushDynEntry(out, kDtFlags1, kDf1Now);
+    pushDynEntry(out, kDtNull, 0ULL);
+
+    padTo(out, static_cast<size_t>(dataOff));
+    if (hasData) {
+        out.insert(out.end(), payload.data.begin(), payload.data.end());
+    }
+    if (hasBss) {
+        padTo(out, static_cast<size_t>(bssOff));
+    }
+
+    // .shstrtab and section header table.
+    padTo(out, static_cast<size_t>(shstrOff));
+    out.insert(out.end(), shstrtab.begin(), shstrtab.end());
+    padTo(out, static_cast<size_t>(shoff));
+
+    pushElf64Shdr(out, 0U, kShtNull, 0ULL, 0ULL, 0ULL, 0ULL, 0U, 0U, 0ULL, 0ULL);
+    if (isFreeBsd) {
+        pushElf64Shdr(out, *shnNoteExp, kShtNote, kShfAlloc, noteOff, noteOff, kFreeBsdAbiNoteSize, 0U, 0U, 4ULL, 0ULL);
+    }
+    pushElf64Shdr(out, *shnHashExp, kShtHash, kShfAlloc, hashOff, hashOff, hashSize, secDynsym, 0U, 4ULL, 4ULL);
+    pushElf64Shdr(out, *shnDynsymExp, kShtDynsym, kShfAlloc, dynsymOff, dynsymOff, dynsymSize, secDynstr, 1U, 8ULL,
+                  kSymSize);
+    pushElf64Shdr(out, *shnDynstrExp, kShtStrtab, kShfAlloc, dynstrOff, dynstrOff, dynstrLen, 0U, 0U, 1ULL, 0ULL);
+    if (hasImports) {
+        pushElf64Shdr(out, *shnRelaDynExp, kShtRela, kShfAlloc, relaOff, relaOff, relaSize, secDynsym, 0U, 8ULL,
+                      kRelaSize);
+    }
+    if (hasRodata) {
+        pushElf64Shdr(out, *shnRodataExp, kShtProgbits, kShfAlloc, rodataOff, rodataOff, rodataLen, 0U, 0U, 16ULL,
+                      0ULL);
+    }
+    pushElf64Shdr(out, *shnTextExp, kShtProgbits, kShfAlloc | kShfExecinstr, textOff, textOff, textLen, 0U, 0U, 16ULL,
+                  0ULL);
+    if (hasImports) {
+        pushElf64Shdr(out, *shnPltExp, kShtProgbits, kShfAlloc | kShfExecinstr, pltOff, pltOff, pltSize, 0U, 0U, 16ULL,
+                      pltEntrySize);
+    }
+    pushElf64Shdr(out, *shnDynamicExp, kShtDynamic, kShfAlloc | kShfWrite, rwOff, rwOff, dynSize, secDynstr, 0U, 8ULL,
+                  16ULL);
+    if (hasImports) {
+        pushElf64Shdr(out, *shnGotExp, kShtProgbits, kShfAlloc | kShfWrite, gotOff, gotOff, gotSize, 0U, 0U, 8ULL,
+                      8ULL);
+    }
+    if (hasData) {
+        pushElf64Shdr(out, *shnDataExp, kShtProgbits, kShfAlloc | kShfWrite, dataOff, dataOff, dataLen, 0U, 0U, 8ULL,
+                      0ULL);
+    }
+    if (hasBss) {
+        pushElf64Shdr(out, *shnBssExp, kShtNobits, kShfAlloc | kShfWrite, bssOff, bssOff, bssLen, 0U, 0U, 8ULL, 0ULL);
+    }
+    pushElf64Shdr(out, *shnShstrtabExp, kShtStrtab, 0ULL, 0ULL, shstrOff, shstrLen, 0U, 0U, 1ULL, 0ULL);
+
+    return out;
 }
 
 std::expected<std::vector<uint8_t>, std::string> buildPe32PlusExecutable(const MachineCodePayload& payload)

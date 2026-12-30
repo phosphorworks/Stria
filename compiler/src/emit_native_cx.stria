@@ -1280,6 +1280,101 @@ fn cx_emit_call(
         return false
     }
 
+    if tk == sema.TGT_CFN_CALL {
+        if cx_is_aggregate(sr.types, ty) {
+            cx.failed = true
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "CFn call returning an aggregate by value is not supported in x86-64 container emitter")
+            return false
+        }
+        let callee_expr = pool.c[idx]
+        if !cx_emit_expr(inout cx, pool, sr, strings, callee_expr, true, inout diags) { return false }
+        cx_push_aligned(inout cx, x86_64.RAX)
+
+        let max_args: usize = if cx.is_win64 { 4usize } else { 6usize }
+        var arg_kinds = Vec.[u8].with_capacity(usize.from(cnt))
+        var gp_cnt: usize = 0usize
+        var fp_cnt: usize = 0usize
+        for i in 0u32..cnt {
+            let arg = pool.lists[usize.from(st + i)]
+            let expr_id = pool.a[usize.from(arg)]
+            let pty = emit_native_model.unwrap_distinct(sr.types, sr.node_types[usize.from(expr_id)])
+            if cx_is_aggregate(sr.types, pty) {
+                cx.failed = true
+                diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, arg), "CFn call with by-value aggregate parameter is not supported in x86-64 container emitter")
+                return false
+            }
+            if !cx_emit_expr(inout cx, pool, sr, strings, expr_id, true, inout diags) { return false }
+            if cx_is_float(sr.types, pty) {
+                let is64 = types.kind_of(sr.types, pty) == types.TK_F64
+                cx_push_xmm_aligned(inout cx, x86_64.XMM0, is64)
+                Vec.push(inout arg_kinds, if is64 { 2u8 } else { 1u8 })
+                fp_cnt = fp_cnt + 1usize
+            } else {
+                cx_push_aligned(inout cx, x86_64.RAX)
+                Vec.push(inout arg_kinds, 0u8)
+                gp_cnt = gp_cnt + 1usize
+            }
+        }
+
+        if cx.is_win64 {
+            if usize.from(cnt) > 4usize {
+                cx.failed = true
+                diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "more than 4 arguments not supported in Win64 container emitter")
+                return false
+            }
+        } else if (gp_cnt > max_args) or (fp_cnt > max_args) {
+            cx.failed = true
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "more than 6 register arguments not supported in x86-64 container emitter")
+            return false
+        }
+
+        var gp_pos = gp_cnt
+        var fp_pos = fp_cnt
+        var i = usize.from(cnt)
+        loop {
+            if i == 0usize { break }
+            i = i - 1usize
+            let ak = arg_kinds[i]
+            if cx.is_win64 {
+                if ak == 0u8 {
+                    cx_pop_aligned(inout cx, cx_gp_arg_reg(true, i))
+                } else {
+                    cx_pop_xmm_aligned(inout cx, cx_fp_arg_reg(i), ak == 2u8)
+                }
+            } else {
+                if ak == 0u8 {
+                    gp_pos = gp_pos - 1usize
+                    cx_pop_aligned(inout cx, cx_gp_arg_reg(false, gp_pos))
+                } else {
+                    fp_pos = fp_pos - 1usize
+                    cx_pop_xmm_aligned(inout cx, cx_fp_arg_reg(fp_pos), ak == 2u8)
+                }
+            }
+        }
+        cx_pop_aligned(inout cx, x86_64.R10)
+        let ok_lbl = x86_64.new_label(inout cx.cb)
+        x86_64.test_rr64(inout cx.cb, x86_64.R10, x86_64.R10)
+        x86_64.jcc_label(inout cx.cb, x86_64.CC_NE, ok_lbl)
+        x86_64.ud2(inout cx.cb)
+        x86_64.bind_label(inout cx.cb, ok_lbl)
+        if cx.is_win64 {
+            x86_64.sub_ri64(inout cx.cb, x86_64.RSP, 32)
+            x86_64.call_r(inout cx.cb, x86_64.R10)
+            x86_64.add_ri64(inout cx.cb, x86_64.RSP, 32)
+        } else {
+            if fp_cnt == 0usize {
+                x86_64.xor_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+            } else {
+                x86_64.mov_ri32(inout cx.cb, x86_64.RAX, u32.trunc(fp_cnt))
+            }
+            x86_64.call_r(inout cx.cb, x86_64.R10)
+        }
+        if (!cx_is_unit_or_never(sr.types, ty)) and (!cx_is_float(sr.types, ty)) {
+            cx_emit_narrow(inout cx, sr.types, ty)
+        }
+        return true
+    }
+
     if (tk != sema.TGT_FN) or (usize.from(target) >= Vec.len(sr.fns)) {
         cx.failed = true
         diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "unsupported call target in x86-64 container emitter")
@@ -2341,6 +2436,8 @@ pub fn emit_program_x86_64_object_payload(
     Option.[obj_formats.ObjectPayload].Some(obj_formats.ObjectPayload.{
         text: move text_copy,
         rodata: move rodata_copy,
+        data: Vec.[u8].new(),
+        bss_size: 0u64,
         symbols: move symbols,
         relocs: move relocs,
     })
@@ -2636,6 +2733,8 @@ pub fn emit_module_x86_64_object_payload(
     Option.[obj_formats.ObjectPayload].Some(obj_formats.ObjectPayload.{
         text: move text_copy,
         rodata: move rodata_copy,
+        data: Vec.[u8].new(),
+        bss_size: 0u64,
         symbols: move symbols,
         relocs: move relocs,
     })

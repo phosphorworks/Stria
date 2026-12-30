@@ -2555,6 +2555,73 @@ fn emit_call(
         return false
     }
 
+    if tk == sema.TGT_CFN_CALL {
+        if c > 8u32 {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "AArch64 backend supports up to 8 call arguments")
+            return false
+        }
+        if is_aggregate(sr.types, ty) {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "CFn call returning an aggregate by value is not supported in AArch64")
+            return false
+        }
+        let callee_expr = pool.c[idx]
+        if !emit_expr(inout em, pool, sr, strings, callee_expr, true, inout diags) { return false }
+        push_gp(inout em, X0)
+
+        var arg_is_fp = Vec.[u8].with_capacity(usize.from(c))
+        var gp_cnt: u8 = 0u8
+        var fp_cnt: u8 = 0u8
+        for i in 0u32..c {
+            let arg_node = pool.lists[usize.from(s + i)]
+            let ae = pool.a[usize.from(arg_node)]
+            let aty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(ae)])
+            if is_aggregate(sr.types, aty) {
+                em.failed = true
+                diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, arg_node), "CFn call with by-value aggregate parameter is not supported in AArch64")
+                return false
+            }
+            if !emit_expr(inout em, pool, sr, strings, ae, true, inout diags) { return false }
+            if is_float(sr.types, aty) or types.is_simd_128(sr.types, aty) {
+                push_q(inout em, V0)
+                Vec.push(inout arg_is_fp, 1u8)
+                fp_cnt = fp_cnt + 1u8
+            } else {
+                push_gp(inout em, X0)
+                Vec.push(inout arg_is_fp, 0u8)
+                gp_cnt = gp_cnt + 1u8
+            }
+        }
+        if (gp_cnt > 8u8) or (fp_cnt > 8u8) {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "AArch64 backend supports up to 8 GP and 8 FP call arguments")
+            return false
+        }
+        var rev = Vec.len(arg_is_fp)
+        loop {
+            if rev == 0usize { break }
+            rev = rev - 1usize
+            if arg_is_fp[rev] != 0u8 {
+                fp_cnt = fp_cnt - 1u8
+                pop_q(inout em, fp_cnt)
+            } else {
+                gp_cnt = gp_cnt - 1u8
+                pop_gp(inout em, gp_cnt)
+            }
+        }
+        pop_gp(inout em, X16)
+        let ok_lbl = new_label(inout em)
+        a64_cbnz(inout em, X16, ok_lbl, true)
+        emit32(inout em, 0xD4200020u32) // brk #1
+        bind_label(inout em, ok_lbl)
+        emit32(inout em, 0xD63F0200u32) // blr x16
+        if (!is_unit_or_never(sr.types, ty)) and (!is_float(sr.types, ty)) and (!types.is_simd_128(sr.types, ty)) {
+            emit_narrow_scalar(inout em, sr.types, ty)
+        }
+        return true
+    }
+
     if (tk == sema.TGT_FN) and (usize.from(target) < Vec.len(sr.fns)) {
         if c > 8u32 {
             em.failed = true
@@ -2789,7 +2856,7 @@ fn emit_aarch64_core(
 
     var skip_shader_helper = Vec.[u8].with_capacity(fn_count)
     Vec.resize(inout skip_shader_helper, fn_count, 0u8)
-    if Vec.len(sr.kernels) > 0usize {
+    if (Vec.len(sr.kernels) > 0usize) or emit_obj_only {
         var edge_start = Vec.[u32].with_capacity(fn_count)
         var edge_count = Vec.[u32].with_capacity(fn_count)
         var edges = Vec.[u32].new()
@@ -2834,7 +2901,10 @@ fn emit_aarch64_core(
         }
         if emit_obj_only {
             for fi in 0usize..fn_count {
-                if (!sr.fns[fi].is_kernel) and sr.fns[fi].is_pub and (c_reach[fi] == 0u8) {
+                let is_export_root = (!sr.fns[fi].is_kernel) and sr.fns[fi].has_body and (!sr.fns[fi].is_extern_c) and
+                    (((sr.fns[fi].module_id == sr.entry_module_id) and sr.fns[fi].is_pub and (!sr.fns[fi].is_generic_inst) and
+                        (!sr.fns[fi].is_impl_method)) or ((!allow_extern_calls) and sr.fns[fi].is_pub))
+                if is_export_root and (c_reach[fi] == 0u8) {
                     c_reach[fi] = 1u8
                     Vec.push(inout wl, u32.trunc(fi))
                 }
@@ -2858,7 +2928,7 @@ fn emit_aarch64_core(
             }
         }
         for fi in 0usize..fn_count {
-            if (k_reach[fi] != 0u8) and (c_reach[fi] == 0u8) {
+            if (allow_extern_calls and (c_reach[fi] == 0u8)) or ((k_reach[fi] != 0u8) and (c_reach[fi] == 0u8)) {
                 skip_shader_helper[fi] = 1u8
             }
         }
@@ -3273,6 +3343,8 @@ pub fn emit_program_aarch64_object_payload(
     Option.[obj_formats.ObjectPayload].Some(obj_formats.ObjectPayload.{
         text: move text_copy,
         rodata: move rodata_copy,
+        data: Vec.[u8].new(),
+        bss_size: 0u64,
         symbols: move symbols,
         relocs: move relocs,
     })

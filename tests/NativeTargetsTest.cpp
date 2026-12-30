@@ -2579,14 +2579,31 @@ fn main() -> i32 {
     uint64_t armMinEnd = 0ULL;
     ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(armMinPath, 183U, armMinBytes, armMinOff, armMinEnd));
 
-    // 3. Reject --emit-obj cleanly for both FreeBSD ELF targets.
-    const auto badObj = guard.path() / "freebsd_bad.o";
-    for (const char* tgt : {"x86_64-freebsd-elf", "aarch64-freebsd-elf"}) {
-        const ProcResult rBadObj = runCommand(
-            {STRIA_BIN_PATH, "build-native", srcPath.string(), "--target", tgt, "--emit-obj", "-o", badObj.string()});
-        EXPECT_NE(rBadObj.exitCode, 0);
-        EXPECT_NE(rBadObj.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << rBadObj.stderrText;
-        EXPECT_FALSE(std::filesystem::exists(badObj));
+    // 3. Verify bootstrap --emit-obj on both FreeBSD ELF targets emits valid ET_REL objects with EI_OSABI = 9.
+    for (const std::pair<const char*, uint16_t> entry :
+         std::vector<std::pair<const char*, uint16_t>>{{"x86_64-freebsd-elf", 62U}, {"aarch64-freebsd-elf", 183U}}) {
+        const auto bootObj = guard.path() / (std::string("boot_") + entry.first + ".o");
+        ProcResult rBootObj;
+        {
+            const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+            rBootObj = runCommand({STRIA_BIN_PATH, "build-native", minSrcPath.string(), "--target", entry.first,
+                                   "--emit-obj", "-o", bootObj.string()});
+        }
+        ASSERT_EQ(rBootObj.exitCode, 0) << rBootObj.stderrText;
+        EXPECT_TRUE(rBootObj.stderrText.empty()) << rBootObj.stderrText;
+        std::string objBytes;
+        ASSERT_TRUE(readBinaryFile(bootObj, objBytes));
+        ASSERT_GE(objBytes.size(), 64U);
+        EXPECT_EQ(static_cast<uint8_t>(objBytes[0]), 0x7FU);
+        EXPECT_EQ(objBytes[1], 'E');
+        EXPECT_EQ(objBytes[2], 'L');
+        EXPECT_EQ(objBytes[3], 'F');
+        EXPECT_EQ(static_cast<uint8_t>(objBytes[7]), 9U);
+        EXPECT_EQ(readLe16(objBytes, 16U), 1U); // ET_REL
+        EXPECT_EQ(readLe16(objBytes, 18U), entry.second);
+        struct stat st{};
+        ASSERT_EQ(::stat(bootObj.c_str(), &st), 0);
+        EXPECT_EQ(st.st_mode & S_IXUSR, 0U);
     }
 
     // 3b. Direct buildElf64FreeBsdExecutable unit coverage for 4 program headers
