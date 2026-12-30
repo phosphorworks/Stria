@@ -1272,6 +1272,23 @@ pub fn invalidate_property_cache(inout pool: TypePool) {
     pool.mutation_epoch = pool.mutation_epoch + 1u64
 }
 
+// Clear cached property bits at or above min_tid and reset layout cache.
+// Callers must guarantee no type below min_tid references any mutated type at or above min_tid.
+// Use invalidate_property_cache when an earlier type may depend on the mutated type.
+pub fn invalidate_property_cache_from(inout pool: TypePool, min_tid: u32) {
+    pool.layout_cache_epoch = 0u64
+    if pool.prop_cache_epoch != pool.mutation_epoch {
+        return
+    }
+    let start = usize.from(min_tid)
+    let n = Vec.len(pool.prop_cache)
+    if start < n {
+        for i in start..n {
+            pool.prop_cache[i] = 0u32
+        }
+    }
+}
+
 fn ensure_prop_cache(inout pool: TypePool) needs Alloc {
     if pool.prop_cache_epoch != pool.mutation_epoch {
         Vec.clear(inout pool.prop_cache)
@@ -4524,8 +4541,8 @@ pub fn populate_layout_cache(inout pool: TypePool, ptr_size: u64) needs Alloc {
     }
 }
 
-// Pre-populate cached properties and layouts for all types so read-only emitters hit O(1) cache.
-pub fn populate_property_cache(inout pool: TypePool) needs Alloc {
+// Pre-populate cached type property bitfields so read-only queries hit the cache in O(1).
+pub fn populate_prop_bits(inout pool: TypePool) needs Alloc {
     ensure_prop_cache(inout pool)
     let n = Vec.len(pool.kinds)
     for idx in 0usize..n {
@@ -4543,6 +4560,11 @@ pub fn populate_property_cache(inout pool: TypePool) needs Alloc {
         let _ = contains_temp_arena_cached(inout pool, tid)
         let _ = contains_shader_only_handle_cached(inout pool, tid)
     }
+}
+
+// Pre-populate cached properties and layouts for all types so read-only emitters hit O(1) cache.
+pub fn populate_property_cache(inout pool: TypePool) needs Alloc {
+    populate_prop_bits(inout pool)
     populate_layout_cache(inout pool, u64.from(size_of.[usize]()))
 }
 
@@ -5392,4 +5414,75 @@ test "layout cache respects ptr_size invalidation and cyclic structs" {
         .Some(_) => assert(false),
         .None => {}
     }
+}
+
+test "invalidate_property_cache_from preserves earlier types and recomputes mutated tail types" {
+    var strings = intern.new()
+    var pool = new()
+
+    // Finalize an earlier plain struct before populating property bits.
+    var base_info = make_struct_info(intern.intern(inout strings, "BasePlain"), ast.INVALID_NODE, 0u32, true)
+    base_info.is_flat = true
+    let f_x = intern.intern(inout strings, "x")
+    Vec.push(inout base_info.fields, FieldInfo.{ name: f_x, ty: TY_I32, is_cold: false })
+    let base_ty = add_struct(inout pool, move base_info)
+    populate_prop_bits(inout pool)
+    let saved_base_bits = pool.prop_cache[usize.from(base_ty)]
+    assert(saved_base_bits != 0u32)
+    assert(pool.prop_cache_epoch == pool.mutation_epoch)
+
+    // Add a generic struct, a wrapper type above it, and a generic enum at ids >= min_tid.
+    var gs_info = make_struct_info(intern.intern(inout strings, "GenWrap"), ast.INVALID_NODE, 0u32, true)
+    gs_info.is_flat = true
+    gs_info.is_generic_inst = true
+    let gs_ty = add_struct(inout pool, move gs_info)
+    let gs_wrap = intern_option(inout pool, gs_ty)
+
+    var ge_info = make_enum_info(intern.intern(inout strings, "GenChoice"), ast.INVALID_NODE, 0u32, true)
+    ge_info.is_flat = true
+    ge_info.is_generic_inst = true
+    let ge_ty = add_enum(inout pool, move ge_info)
+
+    // Populate property bits while empty (plain, no drop) and warm layout cache.
+    populate_property_cache(inout pool)
+    assert(is_plain(pool, gs_ty))
+    assert(!needs_drop(pool, gs_ty))
+    assert(is_plain(pool, gs_wrap))
+    assert(!needs_drop(pool, ge_ty))
+    let empty_gs_size = layout_of(pool, gs_ty).size
+
+    // Mutate gs_ty and ge_ty to hold owned String payloads and invalidate from gs_ty upward.
+    let gsp = usize.from(payload_of(pool, gs_ty))
+    Vec.push(inout pool.structs[gsp].fields, FieldInfo.{ name: intern.intern(inout strings, "s"), ty: TY_STRING, is_cold: false })
+    let gep = usize.from(payload_of(pool, ge_ty))
+    var vpayloads = Vec.[u32].new()
+    Vec.push(inout vpayloads, TY_STRING)
+    Vec.push(
+        inout pool.enums[gep].variants,
+        VariantInfo.{
+            name: intern.intern(inout strings, "Owned"),
+            payloads: move vpayloads,
+            value: 0i64,
+            has_explicit_value: false,
+        },
+    )
+    invalidate_property_cache_from(inout pool, gs_ty)
+
+    // Earlier types keep their cached bits and epoch while tail types clear and reset layout cache.
+    assert(pool.prop_cache_epoch == pool.mutation_epoch)
+    assert(pool.layout_cache_epoch == 0u64)
+    assert(pool.prop_cache[usize.from(base_ty)] == saved_base_bits)
+    assert(pool.prop_cache[usize.from(gs_ty)] == 0u32)
+    assert(pool.prop_cache[usize.from(gs_wrap)] == 0u32)
+    assert(pool.prop_cache[usize.from(ge_ty)] == 0u32)
+
+    assert(needs_drop(pool, gs_ty))
+    assert(!is_plain(pool, gs_ty))
+    assert(!is_flat(pool, gs_ty))
+    assert(needs_drop(pool, gs_wrap))
+    assert(!is_plain(pool, gs_wrap))
+    assert(needs_drop(pool, ge_ty))
+    assert(!is_plain(pool, ge_ty))
+    assert(!is_flat(pool, ge_ty))
+    assert(layout_of(pool, gs_ty).size > empty_gs_size)
 }

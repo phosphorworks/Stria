@@ -14,9 +14,30 @@ import std/collections/stable_vec as stable_vec
 import types
 
 pub fn reset_fn_local_state(inout ck: sema_model.Checker) {
+    loop {
+        let n = Vec.len(ck.scope_names)
+        if n == 0usize { break }
+        let idx = n - 1usize
+        let sname = ck.scope_names[idx]
+        let prev_lid = ck.scope_prev_local[idx]
+        let _ = Vec.pop(inout ck.scope_names)
+        let _ = Vec.pop(inout ck.scope_locals)
+        let _ = Vec.pop(inout ck.scope_prev_local)
+        let sidx = usize.from(sname)
+        if sidx < Vec.len(ck.sym_to_local) {
+            ck.sym_to_local[sidx] = prev_lid
+        }
+    }
+    Vec.clear(inout ck.scope_starts)
     ck.fn_local_base = u32.trunc(sema_model.local_count(ck.out[0usize]))
     Vec.clear(inout ck.local_moved)
     Vec.clear(inout ck.local_linear_consumed)
+    ck.move_active_count = 0u32
+    ck.lin_active_count = 0u32
+    ck.move_epoch = ck.move_epoch + 1u64
+    ck.lin_epoch = ck.lin_epoch + 1u64
+    Vec.clear(inout ck.move_snap_pool)
+    Vec.clear(inout ck.lin_snap_pool)
     Vec.clear(inout ck.local_scope_depth)
     Vec.clear(inout ck.local_alloc_origin_depth)
     Vec.clear(inout ck.local_has_alloc_origin_depth)
@@ -65,7 +86,16 @@ pub fn set_local_moved(inout ck: sema_model.Checker, lid: u32, val: u8) {
     if (lid == 0u32) or (lid < ck.fn_local_base) { return }
     let idx = usize.from(lid - ck.fn_local_base)
     if idx < Vec.len(ck.local_moved) {
-        ck.local_moved[idx] = val
+        let old = ck.local_moved[idx]
+        if old != val {
+            ck.local_moved[idx] = val
+            if (old == 0u8) and (val != 0u8) {
+                ck.move_active_count = ck.move_active_count + 1u32
+            } else if (old != 0u8) and (val == 0u8) and (ck.move_active_count > 0u32) {
+                ck.move_active_count = ck.move_active_count - 1u32
+            }
+            ck.move_epoch = ck.move_epoch + 1u64
+        }
     }
 }
 
@@ -79,7 +109,16 @@ pub fn set_local_lin_consumed(inout ck: sema_model.Checker, lid: u32, val: u8) {
     if (lid == 0u32) or (lid < ck.fn_local_base) { return }
     let idx = usize.from(lid - ck.fn_local_base)
     if idx < Vec.len(ck.local_linear_consumed) {
-        ck.local_linear_consumed[idx] = val
+        let old = ck.local_linear_consumed[idx]
+        if old != val {
+            ck.local_linear_consumed[idx] = val
+            if (old == 0u8) and (val != 0u8) {
+                ck.lin_active_count = ck.lin_active_count + 1u32
+            } else if (old != 0u8) and (val == 0u8) and (ck.lin_active_count > 0u32) {
+                ck.lin_active_count = ck.lin_active_count - 1u32
+            }
+            ck.lin_epoch = ck.lin_epoch + 1u64
+        }
     }
 }
 
@@ -318,30 +357,6 @@ pub fn is_owned_linear_local(in ck: sema_model.Checker, lid: u32) -> bool {
     (!sema_model.local_at(ck.out[0usize], li).is_in_borrow) and types.is_linear(ck.out[0usize].types, sema_model.local_at(ck.out[0usize], li).ty)
 }
 
-pub fn check_linear_branch_agreement(
-    in ck: sema_model.Checker,
-    in state_a: Vec[u8],
-    in state_b: Vec[u8],
-    outer_limit: u32,
-    sp: source.Span,
-    msg: Str,
-    inout diags: diag.DiagBag,
-) needs Alloc {
-    let ln = Vec.len(ck.fn_linear_locals)
-    if ln == 0usize { return }
-    let an = Vec.len(state_a)
-    let bn = Vec.len(state_b)
-    for i in 0usize..ln {
-        let lid = ck.fn_linear_locals[i]
-        if lid >= outer_limit { break }
-        let idx = usize.from(lid - ck.fn_local_base)
-        if (idx >= an) or (idx >= bn) { break }
-        if state_a[idx] != state_b[idx] {
-            diag.error(inout diags, "E_SEMA_LINEAR_BRANCH_MISMATCH", sp, msg)
-        }
-    }
-}
-
 pub fn push_scope(inout ck: sema_model.Checker) needs Alloc {
     let start_idx = Vec.len(ck.scope_names)
     Vec.push(inout ck.scope_starts, start_idx)
@@ -446,36 +461,419 @@ pub fn add_local(
         Vec.push(inout ck.fn_linear_locals, lid)
     }
     if name != intern.INVALID_SYM {
+        let nidx = usize.from(name)
+        if nidx >= Vec.len(ck.sym_to_local) {
+            Vec.resize(inout ck.sym_to_local, nidx + 1usize, 0u32)
+        }
+        let prev_lid = ck.sym_to_local[nidx]
         Vec.push(inout ck.scope_names, name)
         Vec.push(inout ck.scope_locals, lid)
+        Vec.push(inout ck.scope_prev_local, prev_lid)
+        ck.sym_to_local[nidx] = lid
     }
     lid
 }
 
-pub fn restore_move_state(inout ck: sema_model.Checker, in saved_moved: Vec[u8], in saved_lin: Vec[u8], restore_lin: bool) needs Alloc {
-    let target_len = fn_local_count(ck)
-    if Vec.len(ck.local_moved) < target_len {
-        Vec.resize(inout ck.local_moved, target_len, 0u8)
+// Pooled snapshot of per-function move and linear-consumption flags.
+@flat
+pub struct MoveSnap {
+    move_start: usize,
+    move_len: usize,
+    move_all_zero: bool,
+    lin_start: usize,
+    lin_len: usize,
+    lin_all_zero: bool,
+    move_epoch: u64,
+    lin_epoch: u64,
+    has_lin: bool,
+}
+
+pub fn push_move_snap(inout ck: sema_model.Checker, capture_lin: bool) -> MoveSnap needs Alloc {
+    let mstart = Vec.len(ck.move_snap_pool)
+    let mlen = Vec.len(ck.local_moved)
+    let mall_zero = ck.move_active_count == 0u32
+    if (!mall_zero) and (mlen > 0usize) {
+        Vec.resize(inout ck.move_snap_pool, mstart + mlen, 0u8)
+        for i in 0usize..mlen {
+            ck.move_snap_pool[mstart + i] = ck.local_moved[i]
+        }
     }
-    let mn = Vec.len(saved_moved)
-    let mlim = if mn < target_len { mn } else { target_len }
-    for i in 0usize..mlim {
-        ck.local_moved[i] = saved_moved[i]
+    let lstart = Vec.len(ck.lin_snap_pool)
+    let llen = if capture_lin { Vec.len(ck.local_linear_consumed) } else { 0usize }
+    let lall_zero = (!capture_lin) or (ck.lin_active_count == 0u32)
+    if capture_lin and (!lall_zero) and (llen > 0usize) {
+        Vec.resize(inout ck.lin_snap_pool, lstart + llen, 0u8)
+        for i in 0usize..llen {
+            ck.lin_snap_pool[lstart + i] = ck.local_linear_consumed[i]
+        }
     }
-    for i in mlim..target_len {
+    MoveSnap.{
+        move_start: mstart,
+        move_len: mlen,
+        move_all_zero: mall_zero,
+        lin_start: lstart,
+        lin_len: llen,
+        lin_all_zero: lall_zero,
+        move_epoch: ck.move_epoch,
+        lin_epoch: ck.lin_epoch,
+        has_lin: capture_lin,
+    }
+}
+
+// Allocate a mutable prefix snapshot on the pool for branch merging.
+pub fn push_move_snap_mutable_prefix(inout ck: sema_model.Checker, prefix_len: usize, capture_lin: bool) -> MoveSnap needs Alloc {
+    let mstart = Vec.len(ck.move_snap_pool)
+    let cur_m = Vec.len(ck.local_moved)
+    let mlim = if prefix_len < cur_m { prefix_len } else { cur_m }
+    if prefix_len > 0usize {
+        Vec.resize(inout ck.move_snap_pool, mstart + prefix_len, 0u8)
+        for i in 0usize..mlim {
+            ck.move_snap_pool[mstart + i] = ck.local_moved[i]
+        }
+    }
+    let lstart = Vec.len(ck.lin_snap_pool)
+    var llen = 0usize
+    if capture_lin {
+        llen = prefix_len
+        let cur_l = Vec.len(ck.local_linear_consumed)
+        let llim = if prefix_len < cur_l { prefix_len } else { cur_l }
+        if prefix_len > 0usize {
+            Vec.resize(inout ck.lin_snap_pool, lstart + prefix_len, 0u8)
+            for i in 0usize..llim {
+                ck.lin_snap_pool[lstart + i] = ck.local_linear_consumed[i]
+            }
+        }
+    }
+    MoveSnap.{
+        move_start: mstart,
+        move_len: prefix_len,
+        move_all_zero: false,
+        lin_start: lstart,
+        lin_len: llen,
+        lin_all_zero: !capture_lin,
+        move_epoch: 0u64,
+        lin_epoch: 0u64,
+        has_lin: capture_lin,
+    }
+}
+
+// Copy an existing snapshot into a fresh mutable pool range for incremental branch merges.
+pub fn materialize_mutable_move_snap(inout ck: sema_model.Checker, src: MoveSnap) -> MoveSnap needs Alloc {
+    let mstart = Vec.len(ck.move_snap_pool)
+    let mlen = src.move_len
+    if mlen > 0usize {
+        Vec.resize(inout ck.move_snap_pool, mstart + mlen, 0u8)
+        if !src.move_all_zero {
+            for i in 0usize..mlen {
+                ck.move_snap_pool[mstart + i] = ck.move_snap_pool[src.move_start + i]
+            }
+        }
+    }
+    let lstart = Vec.len(ck.lin_snap_pool)
+    var llen = 0usize
+    if src.has_lin {
+        llen = src.lin_len
+        if llen > 0usize {
+            Vec.resize(inout ck.lin_snap_pool, lstart + llen, 0u8)
+            if !src.lin_all_zero {
+                for i in 0usize..llen {
+                    ck.lin_snap_pool[lstart + i] = ck.lin_snap_pool[src.lin_start + i]
+                }
+            }
+        }
+    }
+    MoveSnap.{
+        move_start: mstart,
+        move_len: mlen,
+        move_all_zero: false,
+        lin_start: lstart,
+        lin_len: llen,
+        lin_all_zero: !src.has_lin,
+        move_epoch: 0u64,
+        lin_epoch: 0u64,
+        has_lin: src.has_lin,
+    }
+}
+
+pub fn pop_move_snap(inout ck: sema_model.Checker, snap: MoveSnap) {
+    Vec.truncate(inout ck.move_snap_pool, snap.move_start)
+    Vec.truncate(inout ck.lin_snap_pool, snap.lin_start)
+}
+
+pub fn snap_move_at(in ck: sema_model.Checker, snap: MoveSnap, idx: usize) -> u8 {
+    if snap.move_all_zero or (idx >= snap.move_len) {
+        0u8
+    } else {
+        ck.move_snap_pool[snap.move_start + idx]
+    }
+}
+
+pub fn snap_lin_at(in ck: sema_model.Checker, snap: MoveSnap, idx: usize) -> u8 {
+    if snap.lin_all_zero or (idx >= snap.lin_len) {
+        0u8
+    } else {
+        ck.lin_snap_pool[snap.lin_start + idx]
+    }
+}
+
+pub fn clear_all_local_moved(inout ck: sema_model.Checker) {
+    if ck.move_active_count == 0u32 {
+        return
+    }
+    let n = Vec.len(ck.local_moved)
+    for i in 0usize..n {
         ck.local_moved[i] = 0u8
     }
-    if restore_lin or (Vec.len(ck.fn_linear_locals) > 0usize) {
+    ck.move_active_count = 0u32
+    ck.move_epoch = ck.move_epoch + 1u64
+}
+
+pub fn clear_moved_above(inout ck: sema_model.Checker, start_idx: usize) {
+    if ck.move_active_count == 0u32 {
+        return
+    }
+    let n = Vec.len(ck.local_moved)
+    if start_idx >= n {
+        return
+    }
+    var changed = false
+    for i in start_idx..n {
+        if ck.local_moved[i] != 0u8 {
+            ck.local_moved[i] = 0u8
+            if ck.move_active_count > 0u32 {
+                ck.move_active_count = ck.move_active_count - 1u32
+            }
+            changed = true
+        }
+    }
+    if changed {
+        ck.move_epoch = ck.move_epoch + 1u64
+    }
+}
+
+pub fn clear_lin_above(inout ck: sema_model.Checker, start_idx: usize) {
+    if ck.lin_active_count == 0u32 {
+        return
+    }
+    let n = Vec.len(ck.local_linear_consumed)
+    if start_idx >= n {
+        return
+    }
+    var changed = false
+    for i in start_idx..n {
+        if ck.local_linear_consumed[i] != 0u8 {
+            ck.local_linear_consumed[i] = 0u8
+            if ck.lin_active_count > 0u32 {
+                ck.lin_active_count = ck.lin_active_count - 1u32
+            }
+            changed = true
+        }
+    }
+    if changed {
+        ck.lin_epoch = ck.lin_epoch + 1u64
+    }
+}
+
+pub fn restore_move_snap(inout ck: sema_model.Checker, snap: MoveSnap) needs Alloc {
+    let target_len = fn_local_count(ck)
+    if ck.move_epoch != snap.move_epoch {
+        if Vec.len(ck.local_moved) < target_len {
+            Vec.resize(inout ck.local_moved, target_len, 0u8)
+        }
+        if snap.move_all_zero {
+            if ck.move_active_count > 0u32 {
+                for i in 0usize..target_len {
+                    ck.local_moved[i] = 0u8
+                }
+                ck.move_active_count = 0u32
+                ck.move_epoch = ck.move_epoch + 1u64
+            }
+        } else {
+            let mlim = if snap.move_len < target_len { snap.move_len } else { target_len }
+            var active: u32 = 0u32
+            for i in 0usize..mlim {
+                let v = ck.move_snap_pool[snap.move_start + i]
+                ck.local_moved[i] = v
+                if v != 0u8 {
+                    active = active + 1u32
+                }
+            }
+            for i in mlim..target_len {
+                ck.local_moved[i] = 0u8
+            }
+            ck.move_active_count = active
+            ck.move_epoch = ck.move_epoch + 1u64
+        }
+    }
+    if (snap.has_lin or (Vec.len(ck.fn_linear_locals) > 0usize)) and (ck.lin_epoch != snap.lin_epoch) {
         if Vec.len(ck.local_linear_consumed) < target_len {
             Vec.resize(inout ck.local_linear_consumed, target_len, 0u8)
         }
-        let ln = Vec.len(saved_lin)
-        let llim = if ln < target_len { ln } else { target_len }
+        if snap.lin_all_zero {
+            if ck.lin_active_count > 0u32 {
+                for i in 0usize..target_len {
+                    ck.local_linear_consumed[i] = 0u8
+                }
+                ck.lin_active_count = 0u32
+                ck.lin_epoch = ck.lin_epoch + 1u64
+            }
+        } else {
+            let llim = if snap.lin_len < target_len { snap.lin_len } else { target_len }
+            var lactive: u32 = 0u32
+            for i in 0usize..llim {
+                let v = ck.lin_snap_pool[snap.lin_start + i]
+                ck.local_linear_consumed[i] = v
+                if v != 0u8 {
+                    lactive = lactive + 1u32
+                }
+            }
+            for i in llim..target_len {
+                ck.local_linear_consumed[i] = 0u8
+            }
+            ck.lin_active_count = lactive
+            ck.lin_epoch = ck.lin_epoch + 1u64
+        }
+    }
+}
+
+// Restore only linear-consumption state from a snapshot while leaving local_moved intact.
+pub fn restore_lin_snap(inout ck: sema_model.Checker, snap: MoveSnap) needs Alloc {
+    if (!snap.has_lin) or (ck.lin_epoch == snap.lin_epoch) {
+        return
+    }
+    let target_len = fn_local_count(ck)
+    if Vec.len(ck.local_linear_consumed) < target_len {
+        Vec.resize(inout ck.local_linear_consumed, target_len, 0u8)
+    }
+    if snap.lin_all_zero {
+        if ck.lin_active_count > 0u32 {
+            for i in 0usize..target_len {
+                ck.local_linear_consumed[i] = 0u8
+            }
+            ck.lin_active_count = 0u32
+            ck.lin_epoch = ck.lin_epoch + 1u64
+        }
+    } else {
+        let llim = if snap.lin_len < target_len { snap.lin_len } else { target_len }
+        var lactive: u32 = 0u32
         for i in 0usize..llim {
-            ck.local_linear_consumed[i] = saved_lin[i]
+            let v = ck.lin_snap_pool[snap.lin_start + i]
+            ck.local_linear_consumed[i] = v
+            if v != 0u8 {
+                lactive = lactive + 1u32
+            }
         }
         for i in llim..target_len {
             ck.local_linear_consumed[i] = 0u8
+        }
+        ck.lin_active_count = lactive
+        ck.lin_epoch = ck.lin_epoch + 1u64
+    }
+}
+
+// Merge a snapshot's moved flags into ck.local_moved via bitwise OR.
+pub fn merge_move_or_from_snap(inout ck: sema_model.Checker, snap: MoveSnap) {
+    if snap.move_all_zero {
+        return
+    }
+    let cur_n = Vec.len(ck.local_moved)
+    let lim = if snap.move_len < cur_n { snap.move_len } else { cur_n }
+    var changed = false
+    for i in 0usize..lim {
+        if (ck.move_snap_pool[snap.move_start + i] != 0u8) and (ck.local_moved[i] == 0u8) {
+            ck.local_moved[i] = 1u8
+            ck.move_active_count = ck.move_active_count + 1u32
+            changed = true
+        }
+    }
+    if changed {
+        ck.move_epoch = ck.move_epoch + 1u64
+    }
+}
+
+// Intersect a snapshot's linear-consumed flags into ck.local_linear_consumed via logical AND.
+pub fn merge_lin_and_from_snap(inout ck: sema_model.Checker, snap: MoveSnap) {
+    if !snap.has_lin {
+        return
+    }
+    let cur_n = Vec.len(ck.local_linear_consumed)
+    let lim = if snap.lin_len < cur_n { snap.lin_len } else { cur_n }
+    var changed = false
+    if snap.lin_all_zero {
+        if ck.lin_active_count > 0u32 {
+            for i in 0usize..lim {
+                if ck.local_linear_consumed[i] != 0u8 {
+                    ck.local_linear_consumed[i] = 0u8
+                    if ck.lin_active_count > 0u32 {
+                        ck.lin_active_count = ck.lin_active_count - 1u32
+                    }
+                    changed = true
+                }
+            }
+        }
+    } else {
+        for i in 0usize..lim {
+            if (ck.lin_snap_pool[snap.lin_start + i] == 0u8) and (ck.local_linear_consumed[i] != 0u8) {
+                ck.local_linear_consumed[i] = 0u8
+                if ck.lin_active_count > 0u32 {
+                    ck.lin_active_count = ck.lin_active_count - 1u32
+                }
+                changed = true
+            }
+        }
+    }
+    if changed {
+        ck.lin_epoch = ck.lin_epoch + 1u64
+    }
+}
+
+// Merge current checker state into a mutable pool snapshot (OR for moves, AND for linear).
+pub fn merge_cur_into_mutable_snap(
+    inout ck: sema_model.Checker,
+    dst: MoveSnap,
+    outer_limit: u32,
+    sp: source.Span,
+    msg: Str,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let cur_m = Vec.len(ck.local_moved)
+    let mlim = if dst.move_len < cur_m { dst.move_len } else { cur_m }
+    for i in 0usize..mlim {
+        if ck.local_moved[i] != 0u8 {
+            ck.move_snap_pool[dst.move_start + i] = 1u8
+        }
+    }
+    if dst.has_lin {
+        check_linear_snap_agreement_with_cur(ck, dst, outer_limit, sp, msg, inout diags)
+        let cur_l = Vec.len(ck.local_linear_consumed)
+        let llim = if dst.lin_len < cur_l { dst.lin_len } else { cur_l }
+        for i in 0usize..llim {
+            if ck.local_linear_consumed[i] == 0u8 {
+                ck.lin_snap_pool[dst.lin_start + i] = 0u8
+            }
+        }
+    }
+}
+
+pub fn check_linear_snap_agreement_with_cur(
+    in ck: sema_model.Checker,
+    snap_a: MoveSnap,
+    outer_limit: u32,
+    sp: source.Span,
+    msg: Str,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let ln = Vec.len(ck.fn_linear_locals)
+    if ln == 0usize { return }
+    let bn = Vec.len(ck.local_linear_consumed)
+    for i in 0usize..ln {
+        let lid = ck.fn_linear_locals[i]
+        if lid >= outer_limit { break }
+        let idx = usize.from(lid - ck.fn_local_base)
+        if (idx >= snap_a.lin_len) or (idx >= bn) { break }
+        let a_val = snap_lin_at(ck, snap_a, idx)
+        if a_val != ck.local_linear_consumed[idx] {
+            diag.error(inout diags, "E_SEMA_LINEAR_BRANCH_MISMATCH", sp, msg)
         }
     }
 }
@@ -780,23 +1178,25 @@ pub fn pop_scope(
         }
     }
     loop {
-        if Vec.len(ck.scope_names) <= start { break }
+        let n = Vec.len(ck.scope_names)
+        if n <= start { break }
+        let idx = n - 1usize
+        let sname = ck.scope_names[idx]
+        let prev_lid = ck.scope_prev_local[idx]
         let _ = Vec.pop(inout ck.scope_names)
         let _ = Vec.pop(inout ck.scope_locals)
+        let _ = Vec.pop(inout ck.scope_prev_local)
+        let sidx = usize.from(sname)
+        if sidx < Vec.len(ck.sym_to_local) {
+            ck.sym_to_local[sidx] = prev_lid
+        }
     }
 }
 
 pub fn lookup_local(in ck: sema_model.Checker, name: u32) -> u32 {
     if name == intern.INVALID_SYM { return 0u32 }
-    var i = Vec.len(ck.scope_names)
-    loop {
-        if i == 0usize { break }
-        i = i - 1usize
-        if ck.scope_names[i] == name {
-            return ck.scope_locals[i]
-        }
-    }
-    0u32
+    let idx = usize.from(name)
+    if idx < Vec.len(ck.sym_to_local) { ck.sym_to_local[idx] } else { 0u32 }
 }
 
 fn is_consumed_by_active_normal_defer(in ck: sema_model.Checker, lid: u32) -> bool {
@@ -1567,4 +1967,145 @@ pub fn verify_tailcall_body(
         let msg = String.fmt("'@tailcall' function '{}' contains no recursive self-tail-call", fn_name)
         diag.error(inout diags, "E_SEMA_TAILCALL_NOT_RECURSIVE", ast.span_of(pool, ck.out[0usize].fns[fi].decl_node), String.as_str(msg))
     }
+}
+
+test "flat lexical lookup unwinds shadowed scopes and pooled move snaps preserve branch state" {
+    var strings = intern.new()
+    var diags = diag.new()
+    let sx = intern.intern(inout strings, "x")
+    let sy = intern.intern(inout strings, "y")
+    var ck = sema_model.new_checker(16usize, 1usize, 0u32, inout strings)
+    reset_fn_local_state(inout ck)
+
+    // Verify O(1) lexical shadowing and LIFO unwind across nested scopes.
+    push_scope(inout ck)
+    let x1 = add_local(inout ck, sx, types.TY_I32, source.span_invalid(), true, false, false, false)
+    let y1 = add_local(inout ck, sy, types.TY_I32, source.span_invalid(), true, false, false, false)
+    assert(lookup_local(ck, sx) == x1)
+    assert(lookup_local(ck, sy) == y1)
+
+    // Intern a symbol after new_checker so dynamic sym_to_local growth executes too.
+    let sz = intern.intern(inout strings, "late_z")
+    assert(lookup_local(ck, sz) == 0u32)
+
+    push_scope(inout ck)
+    let x2 = add_local(inout ck, sx, types.TY_I32, source.span_invalid(), true, false, false, false)
+    let z1 = add_local(inout ck, sz, types.TY_I32, source.span_invalid(), true, false, false, false)
+    assert(lookup_local(ck, sx) == x2)
+    assert(lookup_local(ck, sz) == z1)
+
+    push_scope(inout ck)
+    let x3 = add_local(inout ck, sx, types.TY_I32, source.span_invalid(), true, false, false, false)
+    assert(lookup_local(ck, sx) == x3)
+    pop_scope(inout ck, false, strings, inout diags)
+    assert(lookup_local(ck, sx) == x2)
+
+    pop_scope(inout ck, false, strings, inout diags)
+    assert(lookup_local(ck, sx) == x1)
+    assert(lookup_local(ck, sz) == 0u32)
+
+    // Verify pooled MoveSnap zero-move fast path, branch restore, and OR merge.
+    let s0 = push_move_snap(inout ck, false)
+    assert(s0.move_all_zero)
+    assert(Vec.len(ck.move_snap_pool) == 0usize)
+    set_local_moved(inout ck, x1, 1u8)
+    assert(local_moved_of(ck, x1))
+    assert(ck.move_active_count == 1u32)
+
+    let s_then = push_move_snap_mutable_prefix(inout ck, s0.move_len, false)
+    restore_move_snap(inout ck, s0)
+    assert(!local_moved_of(ck, x1))
+    assert(ck.move_active_count == 0u32)
+
+    set_local_moved(inout ck, y1, 1u8)
+    merge_move_or_from_snap(inout ck, s_then)
+    assert(local_moved_of(ck, x1))
+    assert(local_moved_of(ck, y1))
+    assert(ck.move_active_count == 2u32)
+
+    pop_move_snap(inout ck, s0)
+    assert(Vec.len(ck.move_snap_pool) == 0usize)
+
+    // Verify clear_all_local_moved clears active moves and resets move_active_count.
+    clear_all_local_moved(inout ck)
+    assert(!local_moved_of(ck, x1))
+    assert(!local_moved_of(ck, y1))
+    assert(ck.move_active_count == 0u32)
+
+    // Verify linear local snapshotting, restoration, merge, and agreement checks.
+    var lin_si = types.make_struct_info(intern.intern(inout strings, "LinTok"), ast.INVALID_NODE, 0u32, true)
+    lin_si.is_linear = true
+    let lin_ty = types.add_struct(inout ck.out[0usize].types, move lin_si)
+    let sl1 = intern.intern(inout strings, "l1")
+    let sl2 = intern.intern(inout strings, "l2")
+    let l1 = add_local(inout ck, sl1, lin_ty, source.span_invalid(), false, false, false, false)
+    let l2 = add_local(inout ck, sl2, lin_ty, source.span_invalid(), false, false, false, false)
+    let lin_outer_limit = u32.trunc(sema_model.local_count(ck.out[0usize]))
+
+    let ls0 = push_move_snap(inout ck, true)
+    assert(ls0.lin_all_zero)
+    assert(Vec.len(ck.lin_snap_pool) == 0usize)
+    set_local_lin_consumed(inout ck, l1, 1u8)
+    assert(ck.lin_active_count == 1u32)
+
+    // Non-zero linear snapshot copies bytes into lin_snap_pool.
+    let ls1 = push_move_snap(inout ck, true)
+    assert(!ls1.lin_all_zero)
+    assert(Vec.len(ck.lin_snap_pool) == ls1.lin_len)
+
+    // Agreement emits zero diagnostics, and disagreement emits E_SEMA_LINEAR_BRANCH_MISMATCH.
+    check_linear_snap_agreement_with_cur(ck, ls1, lin_outer_limit, source.span_invalid(), "agree", inout diags)
+    assert(!diag.has_errors(diags))
+
+    set_local_lin_consumed(inout ck, l2, 1u8)
+    var mis_diags = diag.new()
+    check_linear_snap_agreement_with_cur(ck, ls1, lin_outer_limit, source.span_invalid(), "mismatch", inout mis_diags)
+    assert(diag.has_code(mis_diags, "E_SEMA_LINEAR_BRANCH_MISMATCH"))
+
+    // merge_lin_and_from_snap intersects current state with ls1 (keeps l1, clears l2).
+    merge_lin_and_from_snap(inout ck, ls1)
+    assert(local_lin_consumed_of(ck, l1))
+    assert(!local_lin_consumed_of(ck, l2))
+    assert(ck.lin_active_count == 1u32)
+
+    // materialize_mutable_move_snap and merge_cur_into_mutable_snap combine branch move and linear state.
+    let mut_m = materialize_mutable_move_snap(inout ck, ls1)
+    set_local_moved(inout ck, x1, 1u8)
+    set_local_lin_consumed(inout ck, l1, 0u8)
+    var merge_diags = diag.new()
+    merge_cur_into_mutable_snap(inout ck, mut_m, lin_outer_limit, source.span_invalid(), "merge mismatch", inout merge_diags)
+    assert(diag.has_code(merge_diags, "E_SEMA_LINEAR_BRANCH_MISMATCH"))
+    restore_move_snap(inout ck, mut_m)
+    assert(local_moved_of(ck, x1))
+    assert(!local_lin_consumed_of(ck, l1))
+
+    // restore_lin_snap restores linear state without touching local_moved.
+    restore_lin_snap(inout ck, ls1)
+    assert(local_moved_of(ck, x1))
+    assert(local_lin_consumed_of(ck, l1))
+    assert(ck.lin_active_count == 1u32)
+
+    // clear_moved_above and clear_lin_above clear only dead inner-branch local slots.
+    let inner_start = Vec.len(ck.local_moved)
+    let inner_m = add_local(inout ck, intern.intern(inout strings, "inner_m"), types.TY_I32, source.span_invalid(), true, false, false, false)
+    let inner_l = add_local(inout ck, intern.intern(inout strings, "inner_l"), lin_ty, source.span_invalid(), false, false, false, false)
+    set_local_moved(inout ck, inner_m, 1u8)
+    set_local_lin_consumed(inout ck, inner_l, 1u8)
+    clear_moved_above(inout ck, inner_start)
+    clear_lin_above(inout ck, inner_start)
+    assert(local_moved_of(ck, x1))
+    assert(!local_moved_of(ck, inner_m))
+    assert(local_lin_consumed_of(ck, l1))
+    assert(!local_lin_consumed_of(ck, inner_l))
+
+    pop_move_snap(inout ck, ls0)
+    assert(Vec.len(ck.move_snap_pool) == 0usize)
+    assert(Vec.len(ck.lin_snap_pool) == 0usize)
+
+    // Verify reset_fn_local_state unwinds any remaining open scopes cleanly.
+    reset_fn_local_state(inout ck)
+    assert(lookup_local(ck, sx) == 0u32)
+    assert(lookup_local(ck, sy) == 0u32)
+    assert(ck.move_active_count == 0u32)
+    assert(ck.lin_active_count == 0u32)
 }
