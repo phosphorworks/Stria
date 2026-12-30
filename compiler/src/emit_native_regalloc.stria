@@ -93,6 +93,180 @@ fn gp_reg_can_hold(reg: u8, crosses_call: bool, crosses_r89: bool, crosses_scrat
     !crosses_scratch
 }
 
+fn svd_hoist_reg_blocked(ri: usize, in reg_used: [u8; 11], free_svd: usize, reserve_svd: usize, weight: u32, min_hot_w: u32) -> bool {
+    if (reserve_svd == 0usize) or (weight >= min_hot_w) or (free_svd > reserve_svd) {
+        return false
+    }
+    (ri >= 5usize) and (ri != 9usize) and (reg_used[ri] == 0u8)
+}
+
+fn collect_loop_struct_vec_fields_expr(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    id: u32,
+    inout nodes: u32,
+    inout root_lid: u32,
+    inout fields: Vec[u32],
+) needs Alloc {
+    if (id == ast.INVALID_NODE) or (nodes >= 180u32) { return }
+    nodes = nodes + 1u32
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if nk == ast.NODE_INDEX_EXPR {
+        let base_n = pool.a[idx]
+        if (base_n != ast.INVALID_NODE) and (pool.kinds[usize.from(base_n)] == ast.NODE_FIELD_EXPR) {
+            let bty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, base_n))
+            let btk = types.kind_of(sr.types, bty)
+            if (btk == types.TK_VEC) or (btk == types.TK_TEMP_VEC) or (btk == types.TK_VIEW_SLICE) {
+                let obj = pool.a[usize.from(base_n)]
+                if (obj != ast.INVALID_NODE) and (pool.kinds[usize.from(obj)] == ast.NODE_IDENT_EXPR) and
+                    (emit_native_model.node_tk(sr, obj) == sema.TGT_LOCAL) {
+                    let olid = emit_native_model.node_tgt(sr, obj)
+                    if root_lid == 0u32 {
+                        root_lid = olid
+                    }
+                    if olid == root_lid {
+                        let fsym = pool.names[usize.from(base_n)]
+                        var seen = false
+                        for fi in 0usize..Vec.len(fields) {
+                            if fields[fi] == fsym {
+                                seen = true
+                                break
+                            }
+                        }
+                        if (!seen) and (Vec.len(fields) < 5usize) {
+                            Vec.push(inout fields, fsym)
+                        }
+                    }
+                }
+            }
+        }
+        collect_loop_struct_vec_fields_expr(pool, sr, base_n, inout nodes, inout root_lid, inout fields)
+        collect_loop_struct_vec_fields_expr(pool, sr, pool.b[idx], inout nodes, inout root_lid, inout fields)
+        return
+    }
+    if (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) {
+        collect_loop_struct_vec_fields_expr(pool, sr, pool.a[idx], inout nodes, inout root_lid, inout fields)
+        return
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_RANGE_EXPR) {
+        collect_loop_struct_vec_fields_expr(pool, sr, pool.a[idx], inout nodes, inout root_lid, inout fields)
+        collect_loop_struct_vec_fields_expr(pool, sr, pool.b[idx], inout nodes, inout root_lid, inout fields)
+        return
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let ae = pool.a[usize.from(emit_native_model.list_item(pool, s, ai))]
+            collect_loop_struct_vec_fields_expr(pool, sr, ae, inout nodes, inout root_lid, inout fields)
+        }
+        return
+    }
+    if nk == ast.NODE_IF_EXPR {
+        collect_loop_struct_vec_fields_expr(pool, sr, pool.a[idx], inout nodes, inout root_lid, inout fields)
+        collect_loop_struct_vec_fields_block(pool, sr, pool.b[idx], inout nodes, inout root_lid, inout fields)
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                collect_loop_struct_vec_fields_block(pool, sr, en, inout nodes, inout root_lid, inout fields)
+            } else {
+                collect_loop_struct_vec_fields_expr(pool, sr, en, inout nodes, inout root_lid, inout fields)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_BLOCK {
+        collect_loop_struct_vec_fields_block(pool, sr, id, inout nodes, inout root_lid, inout fields)
+    }
+}
+
+fn collect_loop_struct_vec_fields_block(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    blk: u32,
+    inout nodes: u32,
+    inout root_lid: u32,
+    inout fields: Vec[u32],
+) needs Alloc {
+    if (blk == ast.INVALID_NODE) or (nodes >= 180u32) or (pool.kinds[usize.from(blk)] != ast.NODE_BLOCK) { return }
+    let st_s = pool.a[usize.from(blk)]
+    let st_c = pool.b[usize.from(blk)]
+    for si in 0u32..st_c {
+        let st = emit_native_model.list_item(pool, st_s, si)
+        if st == ast.INVALID_NODE { continue }
+        let sk = pool.kinds[usize.from(st)]
+        if sk == ast.NODE_LET_STMT {
+            collect_loop_struct_vec_fields_expr(pool, sr, pool.c[usize.from(st)], inout nodes, inout root_lid, inout fields)
+        } else if sk == ast.NODE_VAR_STMT {
+            collect_loop_struct_vec_fields_expr(pool, sr, pool.b[usize.from(st)], inout nodes, inout root_lid, inout fields)
+        } else if sk == ast.NODE_ASSIGN_STMT {
+            collect_loop_struct_vec_fields_expr(pool, sr, pool.a[usize.from(st)], inout nodes, inout root_lid, inout fields)
+            collect_loop_struct_vec_fields_expr(pool, sr, pool.b[usize.from(st)], inout nodes, inout root_lid, inout fields)
+        } else if sk == ast.NODE_EXPR_STMT {
+            collect_loop_struct_vec_fields_expr(pool, sr, pool.a[usize.from(st)], inout nodes, inout root_lid, inout fields)
+        } else if sk == ast.NODE_BLOCK {
+            collect_loop_struct_vec_fields_block(pool, sr, st, inout nodes, inout root_lid, inout fields)
+        }
+    }
+}
+
+fn find_nested_struct_vec_reserve_block(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    blk: u32,
+    loop_depth: u32,
+    in_for: bool,
+    inout best_reserve: usize,
+    inout best_depth: u32,
+) needs Alloc {
+    if (blk == ast.INVALID_NODE) or (loop_depth > 6u32) or (pool.kinds[usize.from(blk)] != ast.NODE_BLOCK) { return }
+    let st_s = pool.a[usize.from(blk)]
+    let st_c = pool.b[usize.from(blk)]
+    for si in 0u32..st_c {
+        let st = emit_native_model.list_item(pool, st_s, si)
+        if st == ast.INVALID_NODE { continue }
+        let sk = pool.kinds[usize.from(st)]
+        if sk == ast.NODE_FOR_STMT {
+            if (pool.flags[usize.from(st)] & ast.FLAG_PAR) == 0u32 {
+                find_nested_struct_vec_reserve_block(pool, sr, pool.c[usize.from(st)], loop_depth + 1u32, true, inout best_reserve, inout best_depth)
+            }
+        } else if sk == ast.NODE_EXPR_STMT {
+            let en = pool.a[usize.from(st)]
+            if en == ast.INVALID_NODE { continue }
+            let enk = pool.kinds[usize.from(en)]
+            if enk == ast.NODE_LOOP_EXPR {
+                let lbody = pool.a[usize.from(en)]
+                if in_for and (lbody != ast.INVALID_NODE) {
+                    var nodes: u32 = 0u32
+                    var rlid: u32 = 0u32
+                    var fields = Vec.[u32].with_capacity(5usize)
+                    collect_loop_struct_vec_fields_block(pool, sr, lbody, inout nodes, inout rlid, inout fields)
+                    let cnt = Vec.len(fields)
+                    if cnt >= 2usize {
+                        let inner_d = loop_depth + 1u32
+                        if (inner_d > best_depth) or ((inner_d == best_depth) and (cnt > best_reserve)) {
+                            best_depth = inner_d
+                            best_reserve = cnt
+                        }
+                    }
+                }
+                find_nested_struct_vec_reserve_block(pool, sr, lbody, loop_depth + 1u32, in_for, inout best_reserve, inout best_depth)
+            } else if enk == ast.NODE_IF_EXPR {
+                find_nested_struct_vec_reserve_block(pool, sr, pool.b[usize.from(en)], loop_depth, in_for, inout best_reserve, inout best_depth)
+                let el = pool.c[usize.from(en)]
+                if (el != ast.INVALID_NODE) and (pool.kinds[usize.from(el)] == ast.NODE_BLOCK) {
+                    find_nested_struct_vec_reserve_block(pool, sr, el, loop_depth, in_for, inout best_reserve, inout best_depth)
+                }
+            } else if enk == ast.NODE_BLOCK {
+                find_nested_struct_vec_reserve_block(pool, sr, en, loop_depth, in_for, inout best_reserve, inout best_depth)
+            }
+        } else if sk == ast.NODE_BLOCK {
+            find_nested_struct_vec_reserve_block(pool, sr, st, loop_depth, in_for, inout best_reserve, inout best_depth)
+        }
+    }
+}
+
 fn scan_touch_virtual_gp(inout rs: emit_native_model.RegScanScratch, vlid: u32) needs Alloc {
     let li = usize.from(vlid)
     if (vlid == 0u32) or (li >= Vec.len(rs.first_pos)) { return }
@@ -1292,6 +1466,10 @@ fn scan_stmt_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
         let is_independent = (pool.flags[si] & ast.FLAG_INDEPENDENT) != 0u32
         let is_range = (iter != ast.INVALID_NODE) and (pool.kinds[usize.from(iter)] == ast.NODE_RANGE_EXPR)
         if is_range {
+            let (will_const_unroll, u_ind_lid, _, _) = emit_native_analysis.can_small_const_unroll_for(pool, sr, strings, st)
+            if will_const_unroll and (usize.from(u_ind_lid) < Vec.len(rs.addr_taken)) {
+                rs.addr_taken[usize.from(u_ind_lid)] = 1u8
+            }
             scan_expr_regalloc(inout rs, pool, sr, strings, inline_cands, inline_plan, cur_fn, pool.a[usize.from(iter)])
             // Touch the induction variable before end_expr so its register cannot alias locals live during end_expr.
             rs.pos = rs.pos + 1u32
@@ -1990,6 +2168,18 @@ pub fn analyze_function_regalloc(
         ]
         let max_regs: usize = 11usize
         var reg_used: [u8; 11] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        var reserve_svd: usize = 0usize
+        var hot_svd_depth: u32 = 0u32
+        if (Vec.len(em.reg_scratch.call_clobbers) == 0usize) and (!em.reg_scratch.has_closures) {
+            find_nested_struct_vec_reserve_block(pool, sr, body, 0u32, false, inout reserve_svd, inout hot_svd_depth)
+        }
+        let min_hot_svd_w: u32 = if hot_svd_depth > 0u32 {
+            let sh = if (hot_svd_depth * 3u32) > 18u32 { 18u32 } else { hot_svd_depth * 3u32 }
+            1u32 << sh
+        } else {
+            0u32
+        }
+        var free_svd_regs: usize = 5usize
 
         for ii in 0usize..gp_count {
             let cur = gp_intervals[ii]
@@ -2004,7 +2194,10 @@ pub fn analyze_function_regalloc(
                     if (hreg != emit_native_model.REG_NONE) and ((!em.reg_scratch.uses_scratch) or (hreg != x86_64.R15)) and
                         gp_reg_can_hold(hreg, cur.crosses_call, cur.crosses_r89, cur.crosses_scratch) and
                         (!interval_reg_conflicts(gp_intervals, ii, hreg, cur.first_pos, cur.last_pos)) {
-                        chosen_ri = find_reg_pool_idx(reg_pool, hreg)
+                        let hri = find_reg_pool_idx(reg_pool, hreg)
+                        if (hri < max_regs) and (!svd_hoist_reg_blocked(hri, reg_used, free_svd_regs, reserve_svd, cur.weight, min_hot_svd_w)) {
+                            chosen_ri = hri
+                        }
                     }
                 }
             }
@@ -2018,8 +2211,11 @@ pub fn analyze_function_regalloc(
                         ((!em.reg_scratch.uses_scratch) or (oreg != x86_64.R15)) and
                         gp_reg_can_hold(oreg, cur.crosses_call, cur.crosses_r89, cur.crosses_scratch) and
                         (!interval_reg_conflicts(gp_intervals, ii, oreg, cur.first_pos, cur.last_pos)) {
-                        chosen_ri = find_reg_pool_idx(reg_pool, oreg)
-                        break
+                        let ori = find_reg_pool_idx(reg_pool, oreg)
+                        if (ori < max_regs) and (!svd_hoist_reg_blocked(ori, reg_used, free_svd_regs, reserve_svd, cur.weight, min_hot_svd_w)) {
+                            chosen_ri = ori
+                            break
+                        }
                     }
                 }
             }
@@ -2029,7 +2225,10 @@ pub fn analyze_function_regalloc(
                 let areg = em.reg_scratch.gp_abi_hint[cli]
                 if gp_reg_can_hold(areg, cur.crosses_call, cur.crosses_r89, cur.crosses_scratch) and
                     (!interval_reg_conflicts(gp_intervals, ii, areg, cur.first_pos, cur.last_pos)) {
-                    chosen_ri = find_reg_pool_idx(reg_pool, areg)
+                    let ari = find_reg_pool_idx(reg_pool, areg)
+                    if (ari < max_regs) and (!svd_hoist_reg_blocked(ari, reg_used, free_svd_regs, reserve_svd, cur.weight, min_hot_svd_w)) {
+                        chosen_ri = ari
+                    }
                 }
             }
 
@@ -2037,6 +2236,7 @@ pub fn analyze_function_regalloc(
             // Prefer caller-saved registers for call-free intervals when the function also has call-crossing locals.
             if (chosen_ri == max_regs) and (!cur.crosses_call) and any_gp_crosses_call {
                 for ri in 5usize..max_regs {
+                    if svd_hoist_reg_blocked(ri, reg_used, free_svd_regs, reserve_svd, cur.weight, min_hot_svd_w) { continue }
                     let cand = reg_pool[ri]
                     if gp_reg_can_hold(cand, cur.crosses_call, cur.crosses_r89, cur.crosses_scratch) and
                         (!interval_reg_conflicts(gp_intervals, ii, cand, cur.first_pos, cur.last_pos)) {
@@ -2048,6 +2248,7 @@ pub fn analyze_function_regalloc(
             if chosen_ri == max_regs {
                 for ri in 0usize..max_regs {
                     if em.reg_scratch.uses_scratch and (ri == 4usize) { continue }
+                    if svd_hoist_reg_blocked(ri, reg_used, free_svd_regs, reserve_svd, cur.weight, min_hot_svd_w) { continue }
                     let cand = reg_pool[ri]
                     if gp_reg_can_hold(cand, cur.crosses_call, cur.crosses_r89, cur.crosses_scratch) and
                         (!interval_reg_conflicts(gp_intervals, ii, cand, cur.first_pos, cur.last_pos)) {
@@ -2059,6 +2260,9 @@ pub fn analyze_function_regalloc(
 
             if chosen_ri < max_regs {
                 let assigned = reg_pool[chosen_ri]
+                if (chosen_ri >= 5usize) and (chosen_ri != 9usize) and (reg_used[chosen_ri] == 0u8) {
+                    free_svd_regs = free_svd_regs - 1usize
+                }
                 reg_used[chosen_ri] = 1u8
                 em.local_reg[cli] = assigned
                 gp_intervals[ii].reg = assigned

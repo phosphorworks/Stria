@@ -2062,3 +2062,216 @@ pub fn try_match_const_u8_slice_store(
     }
     none
 }
+
+fn is_const_cmp_of_local(in pool: ast.AstPool, in sr: sema.SemaResult, in strings: intern.StringInterner, id: u32, lid: u32) -> bool {
+    if (id == ast.INVALID_NODE) or (pool.kinds[usize.from(id)] != ast.NODE_BINARY_EXPR) { return false }
+    let idx = usize.from(id)
+    let op = u8.trunc(pool.c[idx])
+    if (op != token.TOK_EQ_EQ) and (op != token.TOK_BANG_EQ) and
+        (op != token.TOK_LT) and (op != token.TOK_LT_EQ) and
+        (op != token.TOK_GT) and (op != token.TOK_GT_EQ) {
+        return false
+    }
+    let lhs = pool.a[idx]
+    let rhs = pool.b[idx]
+    let lhs_is_lid = (lhs != ast.INVALID_NODE) and (pool.kinds[usize.from(lhs)] == ast.NODE_IDENT_EXPR) and
+        (emit_native_model.node_tk(sr, lhs) == sema.TGT_LOCAL) and (emit_native_model.node_tgt(sr, lhs) == lid)
+    let rhs_is_lid = (rhs != ast.INVALID_NODE) and (pool.kinds[usize.from(rhs)] == ast.NODE_IDENT_EXPR) and
+        (emit_native_model.node_tk(sr, rhs) == sema.TGT_LOCAL) and (emit_native_model.node_tgt(sr, rhs) == lid)
+    if lhs_is_lid {
+        return match emit_native_model.try_eval_const_gp(pool, sr, strings, rhs) { .Some(_) => true, .None => false }
+    }
+    if rhs_is_lid {
+        return match emit_native_model.try_eval_const_gp(pool, sr, strings, lhs) { .Some(_) => true, .None => false }
+    }
+    false
+}
+
+fn scan_small_unroll_expr(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    ind_lid: u32,
+    inner_loop_depth: u32,
+    inout nodes: u32,
+    inout has_cmp_if: bool,
+) -> bool {
+    if id == ast.INVALID_NODE { return true }
+    nodes = nodes + 1u32
+    if nodes > 320u32 { return false }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return true
+    }
+    if (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) {
+        return scan_small_unroll_expr(pool, sr, strings, pool.a[idx], ind_lid, inner_loop_depth, inout nodes, inout has_cmp_if)
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_RANGE_EXPR) {
+        return scan_small_unroll_expr(pool, sr, strings, pool.a[idx], ind_lid, inner_loop_depth, inout nodes, inout has_cmp_if) and
+            scan_small_unroll_expr(pool, sr, strings, pool.b[idx], ind_lid, inner_loop_depth, inout nodes, inout has_cmp_if)
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        if !scan_small_unroll_expr(pool, sr, strings, pool.c[idx], ind_lid, inner_loop_depth, inout nodes, inout has_cmp_if) {
+            return false
+        }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = emit_native_model.list_item(pool, s, ai)
+            let ae = pool.a[usize.from(arg)]
+            if ((pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32) and
+                (place_root_local(pool, sr, ae) == ind_lid) {
+                return false
+            }
+            if !scan_small_unroll_expr(pool, sr, strings, ae, ind_lid, inner_loop_depth, inout nodes, inout has_cmp_if) {
+                return false
+            }
+        }
+        return true
+    }
+    if nk == ast.NODE_IF_EXPR {
+        if is_const_cmp_of_local(pool, sr, strings, pool.a[idx], ind_lid) {
+            has_cmp_if = true
+        }
+        if !scan_small_unroll_expr(pool, sr, strings, pool.a[idx], ind_lid, inner_loop_depth, inout nodes, inout has_cmp_if) { return false }
+        if !scan_small_unroll_block(pool, sr, strings, pool.b[idx], ind_lid, inner_loop_depth, inout nodes, inout has_cmp_if) { return false }
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                return scan_small_unroll_block(pool, sr, strings, en, ind_lid, inner_loop_depth, inout nodes, inout has_cmp_if)
+            }
+            return scan_small_unroll_expr(pool, sr, strings, en, ind_lid, inner_loop_depth, inout nodes, inout has_cmp_if)
+        }
+        return true
+    }
+    if nk == ast.NODE_LOOP_EXPR {
+        return scan_small_unroll_block(pool, sr, strings, pool.a[idx], ind_lid, inner_loop_depth + 1u32, inout nodes, inout has_cmp_if)
+    }
+    if nk == ast.NODE_BLOCK {
+        return scan_small_unroll_block(pool, sr, strings, id, ind_lid, inner_loop_depth, inout nodes, inout has_cmp_if)
+    }
+    false
+}
+
+fn scan_small_unroll_block(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    blk: u32,
+    ind_lid: u32,
+    inner_loop_depth: u32,
+    inout nodes: u32,
+    inout has_cmp_if: bool,
+) -> bool {
+    if (blk == ast.INVALID_NODE) or (pool.kinds[usize.from(blk)] != ast.NODE_BLOCK) { return false }
+    let st_s = pool.a[usize.from(blk)]
+    let st_c = pool.b[usize.from(blk)]
+    for si in 0u32..st_c {
+        let st = emit_native_model.list_item(pool, st_s, si)
+        if st == ast.INVALID_NODE { continue }
+        nodes = nodes + 1u32
+        if nodes > 320u32 { return false }
+        let sk = pool.kinds[usize.from(st)]
+        if (sk == ast.NODE_BREAK_STMT) or (sk == ast.NODE_CONTINUE_STMT) {
+            if (inner_loop_depth == 0u32) or (pool.names[usize.from(st)] != intern.INVALID_SYM) {
+                return false
+            }
+            if (sk == ast.NODE_BREAK_STMT) and (pool.a[usize.from(st)] != ast.INVALID_NODE) {
+                return false
+            }
+        } else if sk == ast.NODE_LET_STMT {
+            let pat = pool.a[usize.from(st)]
+            if (pat == ast.INVALID_NODE) or
+                ((pool.kinds[usize.from(pat)] != ast.NODE_PATTERN_PATH) and (pool.kinds[usize.from(pat)] != ast.NODE_PATTERN_WILD)) {
+                return false
+            }
+            if !scan_small_unroll_expr(pool, sr, strings, pool.c[usize.from(st)], ind_lid, inner_loop_depth, inout nodes, inout has_cmp_if) {
+                return false
+            }
+        } else if sk == ast.NODE_VAR_STMT {
+            if !scan_small_unroll_expr(pool, sr, strings, pool.b[usize.from(st)], ind_lid, inner_loop_depth, inout nodes, inout has_cmp_if) {
+                return false
+            }
+        } else if sk == ast.NODE_ASSIGN_STMT {
+            if place_root_local(pool, sr, pool.a[usize.from(st)]) == ind_lid {
+                return false
+            }
+            if !scan_small_unroll_expr(pool, sr, strings, pool.a[usize.from(st)], ind_lid, inner_loop_depth, inout nodes, inout has_cmp_if) { return false }
+            if !scan_small_unroll_expr(pool, sr, strings, pool.b[usize.from(st)], ind_lid, inner_loop_depth, inout nodes, inout has_cmp_if) { return false }
+        } else if sk == ast.NODE_EXPR_STMT {
+            if !scan_small_unroll_expr(pool, sr, strings, pool.a[usize.from(st)], ind_lid, inner_loop_depth, inout nodes, inout has_cmp_if) {
+                return false
+            }
+        } else if sk == ast.NODE_BLOCK {
+            if !scan_small_unroll_block(pool, sr, strings, st, ind_lid, inner_loop_depth, inout nodes, inout has_cmp_if) {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+// Checks whether a tiny constant-bound counted `for` loop (1..=3 iters) branches on its induction variable
+// and can be fully unrolled with compile-time constant folding.
+pub fn can_small_const_unroll_for(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    st: u32,
+) -> (bool, u32, u64, u64) {
+    let si = usize.from(st)
+    if (pool.flags[si] & (ast.FLAG_INOUT | ast.FLAG_INDEPENDENT)) != 0u32 {
+        return (false, 0u32, 0u64, 0u64)
+    }
+    if pool.names[si] != intern.INVALID_SYM {
+        return (false, 0u32, 0u64, 0u64)
+    }
+    let pat = pool.a[si]
+    let iter = pool.b[si]
+    let body = pool.c[si]
+    if (pat == ast.INVALID_NODE) or (pool.kinds[usize.from(pat)] != ast.NODE_PATTERN_PATH) or
+        (emit_native_model.node_tk(sr, pat) != sema.TGT_LOCAL) {
+        return (false, 0u32, 0u64, 0u64)
+    }
+    let ind_lid = emit_native_model.node_tgt(sr, pat)
+    if (ind_lid == 0u32) or sema.local_at(sr, usize.from(ind_lid)).is_mut {
+        return (false, 0u32, 0u64, 0u64)
+    }
+    if (iter == ast.INVALID_NODE) or (pool.kinds[usize.from(iter)] != ast.NODE_RANGE_EXPR) {
+        return (false, 0u32, 0u64, 0u64)
+    }
+    let elem_ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, iter))
+    if (!emit_native_model.is_scalar_gp(sr.types, elem_ty)) or emit_native_model.is_int128(sr.types, elem_ty) {
+        return (false, 0u32, 0u64, 0u64)
+    }
+    let inclusive = (pool.flags[usize.from(iter)] & ast.FLAG_INCLUSIVE) != 0u32
+    let is_signed = types.is_signed_int(sr.types, elem_ty)
+    let sv = match emit_native_model.try_eval_const_gp(pool, sr, strings, pool.a[usize.from(iter)]) {
+        .Some(v) => v,
+        .None => { return (false, 0u32, 0u64, 0u64) }
+    }
+    let ev = match emit_native_model.try_eval_const_gp(pool, sr, strings, pool.b[usize.from(iter)]) {
+        .Some(v) => v,
+        .None => { return (false, 0u32, 0u64, 0u64) }
+    }
+    if is_signed and ((sv >= 0x8000000000000000u64) or (ev >= 0x8000000000000000u64)) {
+        return (false, 0u32, 0u64, 0u64)
+    }
+    if (ev < sv) or (ev == 0xFFFFFFFFFFFFFFFFu64) {
+        return (false, 0u32, 0u64, 0u64)
+    }
+    let tc = (ev - sv) + (if inclusive { 1u64 } else { 0u64 })
+    if (tc == 0u64) or (tc > 3u64) {
+        return (false, 0u32, 0u64, 0u64)
+    }
+    var nodes: u32 = 0u32
+    var has_cmp_if = false
+    if (!scan_small_unroll_block(pool, sr, strings, body, ind_lid, 0u32, inout nodes, inout has_cmp_if)) or (!has_cmp_if) {
+        return (false, 0u32, 0u64, 0u64)
+    }
+    (true, ind_lid, sv, tc)
+}

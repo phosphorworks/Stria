@@ -325,6 +325,10 @@ TEST(SelfHostSemaTest, RejectsSemanticOwnershipCapabilityAndQuarantineErrors)
         {"int_range.stria", "module bad\nfn f() -> u8 { 256u8 }\n", "E_SEMA_INT_RANGE"},
         {"neg_int_range.stria", "module bad\nfn f() -> i8 { -129i8 }\n", "E_SEMA_INT_RANGE"},
         {"alias_cycle.stria", "module bad\ntype A = B\ntype B = A\nfn f() {}\n", "E_SEMA_CYCLIC_TYPE"},
+        {"forward_shader_handle_struct.stria",
+         "module bad\nstruct Outer { inner: Inner }\nstruct Inner { tex: Sampler2D }\n"
+         "fn bad_cpu(in o: Outer) {}\nfn main() {}\n",
+         "E_SEMA_GPU_STAGE"},
     };
 
     for (const auto& tc : cases) {

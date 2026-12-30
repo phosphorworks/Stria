@@ -27,6 +27,8 @@ enum PropCacheBit : uint32_t {
     kShareVal = 1U << 13,
     kFlatValid = 1U << 14,
     kFlatVal = 1U << 15,
+    kShaderOnlyHandleValid = 1U << 16,
+    kShaderOnlyHandleVal = 1U << 17,
 };
 
 struct TypesSmallTypeSet
@@ -2231,6 +2233,159 @@ bool TypePool::isShare(TypeId id) const
         TypesSmallTypeSet visited;
         return isShareImpl(pool, tid, visited);
     });
+}
+
+struct TypePropEvaluator
+{
+    static bool containsShaderOnlyHandleImpl(const TypePool& pool, TypeId ty, TypesSmallTypeSet& visited)
+    {
+        if (ty == kErrorType || !visited.insert(ty)) {
+            return false;
+        }
+        if (pool.m_propCacheEpoch == pool.m_mutationEpoch && ty < pool.m_propCache.size()) {
+            const uint32_t bits = pool.m_propCache[ty];
+            if ((bits & kShaderOnlyHandleValid) != 0U) {
+                visited.pop();
+                return (bits & kShaderOnlyHandleVal) != 0U;
+            }
+        }
+        const ScopedVisit guard{visited};
+        switch (pool.kindOf(ty)) {
+        case TypeKind::Sampler2D:
+        case TypeKind::Sampler2DArray:
+        case TypeKind::StorageImage2D:
+        case TypeKind::Texture2D:
+        case TypeKind::Sampler:
+        case TypeKind::Sampler3D:
+        case TypeKind::SamplerCube:
+        case TypeKind::Sampler2DShadow:
+        case TypeKind::Uniform:
+            return true;
+        case TypeKind::Distinct:
+            return containsShaderOnlyHandleImpl(pool, pool.distinctInfo(ty).underlying, visited);
+        case TypeKind::Option:
+            return containsShaderOnlyHandleImpl(pool, pool.optionInfo(ty).inner, visited);
+        case TypeKind::Array:
+            return containsShaderOnlyHandleImpl(pool, pool.arrayInfo(ty).elem, visited);
+        case TypeKind::ViewSlice:
+            return containsShaderOnlyHandleImpl(pool, pool.viewSliceInfo(ty).elem, visited);
+        case TypeKind::Vec:
+            return containsShaderOnlyHandleImpl(pool, pool.vecInfo(ty).elem, visited);
+        case TypeKind::TempVec:
+            return containsShaderOnlyHandleImpl(pool, pool.tempVecInfo(ty).elem, visited);
+        case TypeKind::CPtr:
+            return containsShaderOnlyHandleImpl(pool, pool.cPtrInfo(ty).pointee, visited);
+        case TypeKind::CFn:
+            return containsShaderOnlyHandleImpl(pool, pool.cFnInfo(ty).fnType, visited);
+        case TypeKind::ArcBox:
+            return containsShaderOnlyHandleImpl(pool, pool.arcBoxInfo(ty).inner, visited);
+        case TypeKind::WeakBox:
+            return containsShaderOnlyHandleImpl(pool, pool.weakBoxInfo(ty).inner, visited);
+        case TypeKind::WeakLock:
+            return containsShaderOnlyHandleImpl(pool, pool.weakLockInfo(ty).inner, visited);
+        case TypeKind::Atomic:
+            return containsShaderOnlyHandleImpl(pool, pool.atomicInfo(ty).elem, visited);
+        case TypeKind::Task: {
+            const auto& ti = pool.taskInfo(ty);
+            return containsShaderOnlyHandleImpl(pool, ti.ret, visited)
+                || containsShaderOnlyHandleImpl(pool, ti.err, visited);
+        }
+        case TypeKind::JoinHandle: {
+            const auto& ji = pool.joinHandleInfo(ty);
+            return containsShaderOnlyHandleImpl(pool, ji.ret, visited)
+                || containsShaderOnlyHandleImpl(pool, ji.err, visited);
+        }
+        case TypeKind::FnType: {
+            const auto& fi = pool.fnTypeInfo(ty);
+            if (containsShaderOnlyHandleImpl(pool, fi.retType, visited)
+                || containsShaderOnlyHandleImpl(pool, fi.errorType, visited)) {
+                return true;
+            }
+            for (TypeId pt : fi.paramTypes) {
+                if (containsShaderOnlyHandleImpl(pool, pt, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case TypeKind::Tuple:
+            for (TypeId e : pool.tupleInfo(ty).elems) {
+                if (containsShaderOnlyHandleImpl(pool, e, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        case TypeKind::ErrorUnion:
+            for (TypeId e : pool.errorUnionInfo(ty).variants) {
+                if (containsShaderOnlyHandleImpl(pool, e, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        case TypeKind::Struct:
+            for (const auto& f : pool.structInfo(ty).fields) {
+                if (containsShaderOnlyHandleImpl(pool, f.type, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        case TypeKind::Enum:
+            for (const auto& v : pool.enumInfo(ty).variants) {
+                for (TypeId pt : v.payloads) {
+                    if (containsShaderOnlyHandleImpl(pool, pt, visited)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        default:
+            return false;
+        }
+    }
+};
+
+bool TypePool::containsShaderOnlyHandle(TypeId id) const
+{
+    if (id == kErrorType) {
+        return false;
+    }
+    switch (kindOf(id)) {
+    case TypeKind::Sampler2D:
+    case TypeKind::Sampler2DArray:
+    case TypeKind::StorageImage2D:
+    case TypeKind::Texture2D:
+    case TypeKind::Sampler:
+    case TypeKind::Sampler3D:
+    case TypeKind::SamplerCube:
+    case TypeKind::Sampler2DShadow:
+    case TypeKind::Uniform:
+        return true;
+    case TypeKind::Distinct:
+    case TypeKind::Option:
+    case TypeKind::Array:
+    case TypeKind::ViewSlice:
+    case TypeKind::Vec:
+    case TypeKind::TempVec:
+    case TypeKind::CPtr:
+    case TypeKind::CFn:
+    case TypeKind::ArcBox:
+    case TypeKind::WeakBox:
+    case TypeKind::WeakLock:
+    case TypeKind::Atomic:
+    case TypeKind::Task:
+    case TypeKind::JoinHandle:
+    case TypeKind::FnType:
+    case TypeKind::Tuple:
+    case TypeKind::ErrorUnion:
+    case TypeKind::Struct:
+    case TypeKind::Enum:
+        return cachedProp(id, kShaderOnlyHandleValid, kShaderOnlyHandleVal, [](const TypePool& pool, TypeId tid) {
+            TypesSmallTypeSet visited;
+            return TypePropEvaluator::containsShaderOnlyHandleImpl(pool, tid, visited);
+        });
+    default:
+        return false;
+    }
 }
 
 TypeLayout TypePool::layoutOf(TypeId id) const

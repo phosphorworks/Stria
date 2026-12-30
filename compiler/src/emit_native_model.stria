@@ -419,6 +419,7 @@ pub struct NativeEmitter {
     spirv_word_counts: Vec[u32],
     fn_labels: Vec[u32],
     const_rodata_offs: Vec[u32],
+    const_str_arr_rodata_offs: Vec[u32],
     drop_fn_labels: Vec[u32],
     drop_fn_worklist: Vec[u32],
     rt: RuntimeLabels,
@@ -981,7 +982,7 @@ pub fn struct_vec_dom_cached_regs(
     in sr: sema.SemaResult,
     base_node: u32,
 ) -> (u8, u8) {
-    if (!em.struct_vec_dom_active) or (base_node == ast.INVALID_NODE) {
+    if ((!em.struct_vec_dom_active) and (!em.struct_vec_dom_outer_guarded)) or (base_node == ast.INVALID_NODE) {
         return (REG_NONE, REG_NONE)
     }
     let bi = usize.from(base_node)
@@ -990,18 +991,34 @@ pub fn struct_vec_dom_cached_regs(
     }
     let root = pool.a[bi]
     if (root == ast.INVALID_NODE) or (pool.kinds[usize.from(root)] != ast.NODE_IDENT_EXPR) or
-        (node_tk(sr, root) != sema.TGT_LOCAL) or (node_tgt(sr, root) != em.struct_vec_dom_root_lid) {
+        (node_tk(sr, root) != sema.TGT_LOCAL) {
         return (REG_NONE, REG_NONE)
     }
+    let rlid = node_tgt(sr, root)
     let fsym = pool.names[bi]
-    if fsym == em.struct_vec_dom_field {
-        return (em.struct_vec_dom_ptr_reg, em.struct_vec_dom_len_reg)
+    if em.struct_vec_dom_active and (rlid == em.struct_vec_dom_root_lid) {
+        if fsym == em.struct_vec_dom_field {
+            return (em.struct_vec_dom_ptr_reg, em.struct_vec_dom_len_reg)
+        }
+        let n = Vec.len(em.struct_vec_dom_fields)
+        if n == Vec.len(em.struct_vec_dom_other_ptr_regs) {
+            for fi in 0usize..n {
+                if em.struct_vec_dom_fields[fi] == fsym {
+                    return (em.struct_vec_dom_other_ptr_regs[fi], REG_NONE)
+                }
+            }
+        }
     }
-    let n = Vec.len(em.struct_vec_dom_fields)
-    if n == Vec.len(em.struct_vec_dom_other_ptr_regs) {
-        for fi in 0usize..n {
-            if em.struct_vec_dom_fields[fi] == fsym {
-                return (em.struct_vec_dom_other_ptr_regs[fi], REG_NONE)
+    if em.struct_vec_dom_outer_guarded and (rlid == em.struct_vec_dom_outer_root_lid) {
+        if fsym == em.struct_vec_dom_outer_dom_field {
+            return (em.struct_vec_dom_outer_ptr_reg, em.struct_vec_dom_outer_len_reg)
+        }
+        let on = Vec.len(em.struct_vec_dom_outer_fields)
+        if on == Vec.len(em.struct_vec_dom_outer_other_ptr_regs) {
+            for fi in 0usize..on {
+                if em.struct_vec_dom_outer_fields[fi] == fsym {
+                    return (em.struct_vec_dom_outer_other_ptr_regs[fi], REG_NONE)
+                }
             }
         }
     }
@@ -1406,7 +1423,7 @@ pub fn emit_align_loop(inout em: NativeEmitter) needs Alloc {
 pub fn emit_copy_bytes(inout em: NativeEmitter, dst_reg: u8, src_reg: u8, n: u64) needs Alloc {
     let rt = em.rt
     if n == 0u64 { return }
-    if n <= 32u64 {
+    if n <= 64u64 {
         var off: i32 = 0
         var rem = n
         loop {
@@ -1450,7 +1467,7 @@ pub fn emit_copy_bytes(inout em: NativeEmitter, dst_reg: u8, src_reg: u8, n: u64
 pub fn emit_zero_bytes(inout em: NativeEmitter, dst_reg: u8, n: u64) needs Alloc {
     let rt = em.rt
     if n == 0u64 { return }
-    if n <= 32u64 {
+    if n <= 64u64 {
         x86_64.xor_rr32(inout em.cb, x86_64.R11, x86_64.R11)
         var off: i32 = 0
         var rem = n
@@ -2083,6 +2100,89 @@ pub fn try_eval_const_gp_em(
         }
     }
     try_eval_const_gp_depth(pool, sr, strings, id, 0u32)
+}
+
+fn sext_const_bits(v: u64, bits: u32) -> i64 {
+    if bits == 8u32 {
+        i64.from(i8.trunc(v))
+    } else if bits == 16u32 {
+        i64.from(i16.trunc(v))
+    } else if bits == 32u32 {
+        i64.from(i32.trunc(v))
+    } else {
+        bitcast.[i64](v)
+    }
+}
+
+fn zext_const_bits(v: u64, bits: u32) -> u64 {
+    if bits < 64u32 {
+        v & ((1u64 << u64.from(bits)) - 1u64)
+    } else {
+        v
+    }
+}
+
+pub fn try_eval_const_bool_em(
+    in em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+) -> Option[bool] {
+    if id == ast.INVALID_NODE { return Option.[bool].None }
+    match try_eval_const_gp_em(em, pool, sr, strings, id) {
+        .Some(v) => { return Option.[bool].Some(v != 0u64) }
+        .None => {}
+    }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_UNARY_EXPR) and (u8.trunc(pool.c[idx]) == token.TOK_BANG) {
+        match try_eval_const_bool_em(em, pool, sr, strings, pool.a[idx]) {
+            .Some(b) => { return Option.[bool].Some(!b) }
+            .None => { return Option.[bool].None }
+        }
+    }
+    if nk == ast.NODE_BINARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        let lhs = pool.a[idx]
+        let rhs = pool.b[idx]
+        let lty = unwrap_distinct(sr.types, node_ty(sr, lhs))
+        if (!is_scalar_gp(sr.types, lty)) or is_int128(sr.types, lty) {
+            return Option.[bool].None
+        }
+        let lv = match try_eval_const_gp_em(em, pool, sr, strings, lhs) {
+            .Some(v) => v,
+            .None => { return Option.[bool].None }
+        }
+        let rv = match try_eval_const_gp_em(em, pool, sr, strings, rhs) {
+            .Some(v) => v,
+            .None => { return Option.[bool].None }
+        }
+        let bits = int_bit_width(sr.types, lty)
+        let is_signed = types.is_signed_int(sr.types, lty)
+        if op == token.TOK_EQ_EQ {
+            return Option.[bool].Some(zext_const_bits(lv, bits) == zext_const_bits(rv, bits))
+        }
+        if op == token.TOK_BANG_EQ {
+            return Option.[bool].Some(zext_const_bits(lv, bits) != zext_const_bits(rv, bits))
+        }
+        if is_signed {
+            let ls = sext_const_bits(lv, bits)
+            let rs = sext_const_bits(rv, bits)
+            if op == token.TOK_LT { return Option.[bool].Some(ls < rs) }
+            if op == token.TOK_LT_EQ { return Option.[bool].Some(ls <= rs) }
+            if op == token.TOK_GT { return Option.[bool].Some(ls > rs) }
+            if op == token.TOK_GT_EQ { return Option.[bool].Some(ls >= rs) }
+        } else {
+            let lu = zext_const_bits(lv, bits)
+            let ru = zext_const_bits(rv, bits)
+            if op == token.TOK_LT { return Option.[bool].Some(lu < ru) }
+            if op == token.TOK_LT_EQ { return Option.[bool].Some(lu <= ru) }
+            if op == token.TOK_GT { return Option.[bool].Some(lu > ru) }
+            if op == token.TOK_GT_EQ { return Option.[bool].Some(lu >= ru) }
+        }
+    }
+    Option.[bool].None
 }
 
 pub fn is_rematerializable_const_u64(val: u64) -> bool {
@@ -2887,6 +2987,8 @@ pub fn new_native_emitter_for_os(
     let const_count = Vec.len(sr.consts)
     var const_rodata_offs = Vec.[u32].with_capacity(const_count)
     Vec.resize(inout const_rodata_offs, const_count, x86_64.INVALID_POS)
+    var const_str_arr_rodata_offs = Vec.[u32].with_capacity(const_count)
+    Vec.resize(inout const_str_arr_rodata_offs, const_count, x86_64.INVALID_POS)
     let embed_count = Vec.len(sr.embedded_assets)
     var embed_rodata_offs = Vec.[u32].with_capacity(embed_count)
     Vec.resize(inout embed_rodata_offs, embed_count, x86_64.INVALID_POS)
@@ -2913,6 +3015,7 @@ pub fn new_native_emitter_for_os(
         spirv_word_counts: move spirv_word_counts,
         fn_labels: move fn_labels,
         const_rodata_offs: move const_rodata_offs,
+        const_str_arr_rodata_offs: move const_str_arr_rodata_offs,
         drop_fn_labels: Vec.[u32].new(),
         drop_fn_worklist: Vec.[u32].new(),
         rt: rt,

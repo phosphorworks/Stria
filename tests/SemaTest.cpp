@@ -945,6 +945,7 @@ fn bad_closure_move() {
         EXPECT_TRUE(pool.isFlat(outerTy));
         EXPECT_TRUE(pool.isPlain(outerTy));
         EXPECT_FALSE(pool.needsDrop(outerTy));
+        EXPECT_FALSE(pool.containsShaderOnlyHandle(outerTy));
 
         pool.structInfo(innerTy).fields.push_back(FieldInfo{strings.intern("items"), pool.internVec(kI32Type), false});
         pool.invalidatePropertyCache();
@@ -952,6 +953,35 @@ fn bad_closure_move() {
         EXPECT_FALSE(pool.isFlat(outerTy));
         EXPECT_FALSE(pool.isPlain(outerTy));
         EXPECT_TRUE(pool.needsDrop(outerTy));
+        EXPECT_FALSE(pool.containsShaderOnlyHandle(outerTy));
+
+        pool.structInfo(innerTy).fields.push_back(FieldInfo{strings.intern("tex"), kSampler2DType, false});
+        pool.invalidatePropertyCache();
+
+        EXPECT_TRUE(pool.containsShaderOnlyHandle(outerTy));
+        EXPECT_TRUE(pool.containsShaderOnlyHandle(innerTy));
+    }
+
+    // Forward-referenced struct containing a shader-only handle invalidates cached shader-handle property.
+    {
+        auto res = checkSource(R"stria(
+module t
+struct Outer { inner: Inner }
+struct Inner { tex: Sampler2D }
+fn bad_cpu(in o: Outer) {}
+fn main() {}
+)stria");
+        ASSERT_TRUE(res.diags.hasErrors());
+        bool sawShaderHandleErr = false;
+        for (const auto& d : res.diags.diagnostics()) {
+            if (d.code == "E_SEMA_GPU_STAGE") {
+                sawShaderHandleErr = true;
+            }
+        }
+        EXPECT_TRUE(sawShaderHandleErr) << res.diags.renderHuman(res.sources);
+        const auto outerIt = res.sema.typeByName.find(res.strings.intern("Outer"));
+        ASSERT_NE(outerIt, res.sema.typeByName.end());
+        EXPECT_TRUE(res.sema.types.containsShaderOnlyHandle(outerIt->second));
     }
 
     // Forward-referenced @flat enum caches isFlat(Outer) == true before Outer/Inner fields populate.

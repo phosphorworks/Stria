@@ -178,6 +178,8 @@ const PROP_NON_ESCAPING_FN_VALID: u32 = 262144u32
 const PROP_NON_ESCAPING_FN_VAL: u32 = 524288u32
 const PROP_TEMP_ARENA_VALID: u32 = 1048576u32
 const PROP_TEMP_ARENA_VAL: u32 = 2097152u32
+const PROP_SHADER_HANDLE_VALID: u32 = 4194304u32
+const PROP_SHADER_HANDLE_VAL: u32 = 8388608u32
 
 const STRUCT_FLAG_HAS_PADDING: u8 = 1u8
 const STRUCT_FLAG_HAS_STRIDED_STD140: u8 = 2u8
@@ -4194,6 +4196,147 @@ pub fn contains_temp_arena_cached(inout pool: TypePool, id: u32) -> bool needs A
     res
 }
 
+fn contains_shader_only_handle_fast(in pool: TypePool, id: u32) -> u8 {
+    if id == TY_ERROR { return 1u8 }
+    let k = kind_of(pool, id)
+    if (k == TK_SAMPLER2D) or (k == TK_SAMPLER2D_ARRAY) or (k == TK_STORAGE_IMAGE2D) or
+        (k == TK_TEXTURE2D) or (k == TK_SAMPLER) or (k == TK_SAMPLER3D) or
+        (k == TK_SAMPLER_CUBE) or (k == TK_SAMPLER2D_SHADOW) or (k == TK_UNIFORM) {
+        return 2u8
+    }
+    if (k == TK_DISTINCT) or (k == TK_OPTION) or (k == TK_ARRAY) or (k == TK_VIEW_SLICE) or
+        (k == TK_VEC) or (k == TK_TEMP_VEC) or (k == TK_CPTR) or (k == TK_CFN) or
+        (k == TK_ARC_BOX) or (k == TK_WEAK_BOX) or (k == TK_WEAK_LOCK) or (k == TK_ATOMIC) or
+        (k == TK_TASK) or (k == TK_JOIN_HANDLE) or (k == TK_FN_TYPE) or (k == TK_TUPLE) or
+        (k == TK_ERROR_UNION) or (k == TK_STRUCT) or (k == TK_ENUM) {
+        return 0u8
+    }
+    1u8
+}
+
+fn contains_shader_only_handle_impl(in pool: TypePool, id: u32, inout active: FixedTypeSet) -> bool {
+    let fast = contains_shader_only_handle_fast(pool, id)
+    if fast != 0u8 { return fast == 2u8 }
+    let cached = read_prop_cache(pool, id, PROP_SHADER_HANDLE_VALID, PROP_SHADER_HANDLE_VAL)
+    if cached != 0u8 { return cached == 2u8 }
+    if fixed_type_set_insert(inout active, id) != FIXED_INSERT_OK {
+        return false
+    }
+    let k = kind_of(pool, id)
+    let p = usize.from(payload_of(pool, id))
+    var found = false
+    if k == TK_DISTINCT {
+        found = contains_shader_only_handle_impl(pool, pool.distincts[p].underlying, inout active)
+    } else if k == TK_OPTION {
+        found = contains_shader_only_handle_impl(pool, pool.options[p], inout active)
+    } else if k == TK_ARRAY {
+        found = contains_shader_only_handle_impl(pool, pool.arrays[p].elem, inout active)
+    } else if k == TK_VIEW_SLICE {
+        found = contains_shader_only_handle_impl(pool, pool.view_slices[p].elem, inout active)
+    } else if k == TK_VEC {
+        found = contains_shader_only_handle_impl(pool, pool.vecs[p], inout active)
+    } else if k == TK_TEMP_VEC {
+        found = contains_shader_only_handle_impl(pool, pool.temp_vecs[p], inout active)
+    } else if k == TK_CPTR {
+        found = contains_shader_only_handle_impl(pool, pool.c_ptrs[p].pointee, inout active)
+    } else if k == TK_CFN {
+        found = contains_shader_only_handle_impl(pool, pool.c_fns[p], inout active)
+    } else if k == TK_ARC_BOX {
+        found = contains_shader_only_handle_impl(pool, pool.arc_boxes[p], inout active)
+    } else if k == TK_WEAK_BOX {
+        found = contains_shader_only_handle_impl(pool, pool.weak_boxes[p], inout active)
+    } else if k == TK_WEAK_LOCK {
+        found = contains_shader_only_handle_impl(pool, pool.weak_locks[p], inout active)
+    } else if k == TK_ATOMIC {
+        found = contains_shader_only_handle_impl(pool, pool.atomics[p], inout active)
+    } else if k == TK_TASK {
+        found = contains_shader_only_handle_impl(pool, pool.tasks[p].ret, inout active) or
+            contains_shader_only_handle_impl(pool, pool.tasks[p].err_ty, inout active)
+    } else if k == TK_JOIN_HANDLE {
+        found = contains_shader_only_handle_impl(pool, pool.join_handles[p].ret, inout active) or
+            contains_shader_only_handle_impl(pool, pool.join_handles[p].err_ty, inout active)
+    } else if k == TK_FN_TYPE {
+        if contains_shader_only_handle_impl(pool, pool.fn_types[p].ret_type, inout active) or
+            contains_shader_only_handle_impl(pool, pool.fn_types[p].error_type, inout active) {
+            found = true
+        } else {
+            let pn = Vec.len(pool.fn_types[p].param_types)
+            for pi in 0usize..pn {
+                if contains_shader_only_handle_impl(pool, pool.fn_types[p].param_types[pi], inout active) {
+                    found = true
+                    break
+                }
+            }
+        }
+    } else if k == TK_TUPLE {
+        let en = Vec.len(pool.tuples[p].elems)
+        for ei in 0usize..en {
+            if contains_shader_only_handle_impl(pool, pool.tuples[p].elems[ei], inout active) {
+                found = true
+                break
+            }
+        }
+    } else if k == TK_ERROR_UNION {
+        let vn = Vec.len(pool.error_unions[p].variants)
+        for vi in 0usize..vn {
+            if contains_shader_only_handle_impl(pool, pool.error_unions[p].variants[vi], inout active) {
+                found = true
+                break
+            }
+        }
+    } else if k == TK_STRUCT {
+        let fn_cnt = Vec.len(pool.structs[p].fields)
+        for fi in 0usize..fn_cnt {
+            if contains_shader_only_handle_impl(pool, pool.structs[p].fields[fi].ty, inout active) {
+                found = true
+                break
+            }
+        }
+    } else if k == TK_ENUM {
+        let vn = Vec.len(pool.enums[p].variants)
+        for vi in 0usize..vn {
+            let pn = Vec.len(pool.enums[p].variants[vi].payloads)
+            for pj in 0usize..pn {
+                if contains_shader_only_handle_impl(pool, pool.enums[p].variants[vi].payloads[pj], inout active) {
+                    found = true
+                    break
+                }
+            }
+            if found { break }
+        }
+    }
+    fixed_type_set_pop(inout active)
+    found
+}
+
+pub fn contains_shader_only_handle(in pool: TypePool, id: u32) -> bool {
+    let fast = contains_shader_only_handle_fast(pool, id)
+    if fast != 0u8 { return fast == 2u8 }
+    let cached = read_prop_cache(pool, id, PROP_SHADER_HANDLE_VALID, PROP_SHADER_HANDLE_VAL)
+    if cached != 0u8 { return cached == 2u8 }
+    var visited = fixed_type_set_new()
+    contains_shader_only_handle_impl(pool, id, inout visited)
+}
+
+pub fn contains_shader_only_handle_cached(inout pool: TypePool, id: u32) -> bool needs Alloc {
+    let fast = contains_shader_only_handle_fast(pool, id)
+    if fast != 0u8 { return fast == 2u8 }
+    let idx = usize.from(id)
+    if idx >= Vec.len(pool.kinds) {
+        var visited = fixed_type_set_new()
+        return contains_shader_only_handle_impl(pool, id, inout visited)
+    }
+    ensure_prop_cache(inout pool)
+    let bits = pool.prop_cache[idx]
+    if (bits & PROP_SHADER_HANDLE_VALID) != 0u32 {
+        return (bits & PROP_SHADER_HANDLE_VAL) != 0u32
+    }
+    var visited = fixed_type_set_new()
+    let res = contains_shader_only_handle_impl(pool, id, inout visited)
+    pool.prop_cache[idx] = pool.prop_cache[idx] | PROP_SHADER_HANDLE_VALID | (if res { PROP_SHADER_HANDLE_VAL } else { 0u32 })
+    res
+}
+
 pub fn populate_layout_cache(inout pool: TypePool, ptr_size: u64) needs Alloc {
     let ps = effective_ptr_size(ptr_size)
     let ntypes = Vec.len(pool.kinds)
@@ -4296,6 +4439,7 @@ pub fn populate_property_cache(inout pool: TypePool) needs Alloc {
         let _ = contains_cptr_cached(inout pool, tid)
         let _ = contains_non_escaping_fn_cached(inout pool, tid)
         let _ = contains_temp_arena_cached(inout pool, tid)
+        let _ = contains_shader_only_handle_cached(inout pool, tid)
     }
     populate_layout_cache(inout pool, u64.from(size_of.[usize]()))
 }
@@ -5082,6 +5226,7 @@ test "layout cache respects ptr_size invalidation and cyclic structs" {
     assert(!contains_cptr_cached(inout pool, m_ty))
     assert(!contains_non_escaping_fn_cached(inout pool, m_ty))
     assert(!contains_temp_arena_cached(inout pool, m_ty))
+    assert(!contains_shader_only_handle_cached(inout pool, m_ty))
 
     let arr_f32 = intern_array(inout pool, TY_F32, 2u64)
     let cptr_u8 = intern_c_ptr(inout pool, TY_U8, false)
@@ -5109,6 +5254,7 @@ test "layout cache respects ptr_size invalidation and cyclic structs" {
     assert(contains_cptr_cached(inout pool, m_ty))
     assert(contains_non_escaping_fn_cached(inout pool, m_ty))
     assert(contains_temp_arena_cached(inout pool, m_ty))
+    assert(!contains_shader_only_handle_cached(inout pool, m_ty))
 
     populate_property_cache(inout pool)
     assert(struct_has_strided_std140_array(pool, m_ty))
@@ -5117,6 +5263,13 @@ test "layout cache respects ptr_size invalidation and cyclic structs" {
         .Some(off) => assert(off == 16u64),
         .None => assert(false),
     }
+
+    let f_tex = intern.intern(inout strings, "tex")
+    Vec.push(inout pool.structs[mp].fields, FieldInfo.{ name: f_tex, ty: TY_SAMPLER2D, is_cold: false })
+    invalidate_property_cache(inout pool)
+    assert(contains_shader_only_handle_cached(inout pool, m_ty))
+    populate_property_cache(inout pool)
+    assert(contains_shader_only_handle_cached(inout pool, m_ty))
 
     // (c) Cyclic struct caches as invalid and returns !valid on repeat calls.
     var cyc_info = make_struct_info(intern.intern(inout strings, "CyclicS"), ast.INVALID_NODE, 0u32, true)

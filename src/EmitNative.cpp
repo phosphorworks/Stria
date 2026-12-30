@@ -1055,6 +1055,11 @@ private:
     uint32_t m_epilogueLabel = 0;
     int32_t m_sretSlot = 0;
     bool m_hasSret = false;
+    uint8_t m_destMode = 0; // 0=none, 1=RBP+slot+off, 2=[RBP+slot]+off
+    int32_t m_destSlot = 0;
+    int32_t m_destOff = 0;
+    TypeId m_destTy = kErrorType;
+    bool m_destUsed = false;
     bool m_isEntryMain = false;
     TypeId m_curRetTy = kUnitType;
     std::vector<LoopTarget> m_loops;
@@ -1475,6 +1480,11 @@ private:
         m_curRetTy = unwrapDistinct(fn.returnType);
         m_hasSret = isAggregate(m_curRetTy);
         m_sretSlot = 0;
+        m_destMode = 0;
+        m_destSlot = 0;
+        m_destOff = 0;
+        m_destTy = kErrorType;
+        m_destUsed = false;
         m_isEntryMain = (fi == m_sema.entryMainFnIdx);
         m_epilogueLabel = m_cb.newLabel();
 
@@ -1582,11 +1592,24 @@ private:
         if (m_emitDebugInfo) {
             m_pendingPrologueEnd = true;
         }
+        const bool useBodySretDest = m_hasSret && !isUnitOrNever(m_curRetTy);
+        if (useBodySretDest) {
+            m_destMode = 2U;
+            m_destSlot = m_sretSlot;
+            m_destOff = 0;
+            m_destTy = m_curRetTy;
+            m_destUsed = false;
+        }
         if (!emitExpr(body, !isUnitOrNever(m_curRetTy))) {
+            m_destMode = 0U;
+            m_destUsed = false;
             m_curDbgFunc = nullptr;
             m_pendingPrologueEnd = false;
             return false;
         }
+        const bool bodyDestUsed = useBodySretDest && m_destUsed;
+        m_destMode = 0U;
+        m_destUsed = false;
         if (m_emitDebugInfo && m_pendingPrologueEnd && m_curDbgFunc != nullptr
             && m_curDbgFunc->declSpan.file != kInvalidFile) {
             m_curDbgFunc->lines.push_back(DwarfLineEntry{m_cb.pos(), m_curDbgFunc->declSpan, true, true});
@@ -1594,7 +1617,9 @@ private:
         }
         if (m_hasSret && m_sema.nodeTypes[body] != kNeverType) {
             m_cb.movRM64(kR10, kRbp, m_sretSlot);
-            memcpyConst(kR10, kRax, typeSize(m_curRetTy));
+            if (!bodyDestUsed) {
+                memcpyConst(kR10, kRax, typeSize(m_curRetTy));
+            }
             m_cb.movRR(kRax, kR10, true);
         } else if (m_isEntryMain && isUnitOrNever(m_curRetTy)) {
             m_cb.xorRR(kRax, kRax, false);
@@ -1784,6 +1809,12 @@ private:
 
     bool emitStmt(NodeId st, bool wantValue)
     {
+        const uint8_t stmtDestMode = m_destMode;
+        const int32_t stmtDestSlot = m_destSlot;
+        const int32_t stmtDestOff = m_destOff;
+        const TypeId stmtDestTy = m_destTy;
+        m_destMode = 0U;
+        m_destUsed = false;
         if (st == kInvalidNode) {
             return true;
         }
@@ -1828,12 +1859,27 @@ private:
         case NodeKind::ReturnStmt: {
             const NodeId val = m_ast.a[st];
             if (val != kInvalidNode) {
+                const bool useRetDest = m_hasSret && !isUnitOrNever(m_curRetTy);
+                if (useRetDest) {
+                    m_destMode = 2U;
+                    m_destSlot = m_sretSlot;
+                    m_destOff = 0;
+                    m_destTy = m_curRetTy;
+                    m_destUsed = false;
+                }
                 if (!emitExpr(val, !isUnitOrNever(m_curRetTy))) {
+                    m_destMode = 0U;
+                    m_destUsed = false;
                     return false;
                 }
+                const bool retDestUsed = useRetDest && m_destUsed;
+                m_destMode = 0U;
+                m_destUsed = false;
                 if (m_hasSret) {
                     m_cb.movRM64(kR10, kRbp, m_sretSlot);
-                    memcpyConst(kR10, kRax, typeSize(m_curRetTy));
+                    if (!retDestUsed) {
+                        memcpyConst(kR10, kRax, typeSize(m_curRetTy));
+                    }
                     m_cb.movRR(kRax, kR10, true);
                 }
             }
@@ -1888,6 +1934,13 @@ private:
         case NodeKind::ForStmt:
             return emitForStmt(st);
         case NodeKind::ExprStmt:
+            if (wantValue && stmtDestMode != 0U) {
+                m_destMode = stmtDestMode;
+                m_destSlot = stmtDestSlot;
+                m_destOff = stmtDestOff;
+                m_destTy = stmtDestTy;
+                m_destUsed = false;
+            }
             return emitExpr(m_ast.a[st], wantValue);
         default:
             fail(m_ast.spans[st], "unsupported statement in x86-64 lowering");
@@ -1895,15 +1948,109 @@ private:
         }
     }
 
+    void emitDestAddrToReg(uint8_t dstReg, uint8_t destMode, int32_t destSlot, int32_t destOff)
+    {
+        if (destMode == 1U) {
+            m_cb.leaRM(dstReg, kRbp, destSlot + destOff);
+        } else {
+            m_cb.movRM64(dstReg, kRbp, destSlot);
+            if (destOff != 0) {
+                m_cb.addRI32(dstReg, destOff);
+            }
+        }
+    }
+
+    bool exprCanNonlocalExit(NodeId id, uint32_t depth = 0U) const
+    {
+        if (id == kInvalidNode || depth > 24U) {
+            return id != kInvalidNode;
+        }
+        switch (m_ast.kinds[id]) {
+        case NodeKind::LiteralExpr:
+        case NodeKind::EmbedExpr:
+        case NodeKind::IdentExpr:
+        case NodeKind::DotVariantExpr:
+            return false;
+        case NodeKind::ReturnStmt:
+        case NodeKind::BreakStmt:
+        case NodeKind::ContinueStmt:
+        case NodeKind::LoopExpr:
+        case NodeKind::ForStmt:
+            return true;
+        case NodeKind::UnaryExpr:
+        case NodeKind::MoveExpr:
+        case NodeKind::FieldExpr:
+        case NodeKind::TupleIndexExpr:
+        case NodeKind::ExprStmt:
+            return exprCanNonlocalExit(m_ast.a[id], depth + 1U);
+        case NodeKind::BinaryExpr:
+        case NodeKind::IndexExpr:
+            return exprCanNonlocalExit(m_ast.a[id], depth + 1U) || exprCanNonlocalExit(m_ast.b[id], depth + 1U);
+        case NodeKind::IfExpr:
+            return exprCanNonlocalExit(m_ast.a[id], depth + 1U) || exprCanNonlocalExit(m_ast.b[id], depth + 1U)
+                || exprCanNonlocalExit(m_ast.c[id], depth + 1U);
+        case NodeKind::Block: {
+            const uint32_t s = m_ast.a[id];
+            const uint32_t c = m_ast.b[id];
+            for (uint32_t i = 0; i < c; ++i) {
+                if (exprCanNonlocalExit(m_ast.listPool[s + i], depth + 1U)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case NodeKind::StructLitExpr: {
+            const uint32_t s = m_ast.a[id];
+            const uint32_t c = m_ast.b[id];
+            for (uint32_t i = 0; i < c; ++i) {
+                if (exprCanNonlocalExit(m_ast.a[m_ast.listPool[s + i]], depth + 1U)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case NodeKind::CallExpr: {
+            if (exprCanNonlocalExit(m_ast.c[id], depth + 1U)) {
+                return true;
+            }
+            const uint32_t s = m_ast.a[id];
+            const uint32_t c = m_ast.b[id];
+            for (uint32_t i = 0; i < c; ++i) {
+                if (exprCanNonlocalExit(m_ast.a[m_ast.listPool[s + i]], depth + 1U)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        default:
+            return true;
+        }
+    }
+
     bool emitInitLocal(uint32_t lid, NodeId init)
     {
         const TypeId ty = unwrapDistinct(m_sema.locals[lid].type);
+        const bool useLocalDest = isAggregate(ty);
+        if (useLocalDest) {
+            m_destMode = 1U;
+            m_destSlot = m_localSlots[lid];
+            m_destOff = 0;
+            m_destTy = ty;
+            m_destUsed = false;
+        }
         if (!emitExpr(init, true)) {
+            m_destMode = 0U;
+            m_destUsed = false;
             return false;
         }
+        const bool usedDest = useLocalDest && m_destUsed;
+        m_destMode = 0U;
+        m_destUsed = false;
         if (isAggregate(ty)) {
-            m_cb.leaRM(kR10, kRbp, m_localSlots[lid]);
-            memcpyConst(kR10, kRax, typeSize(ty));
+            if (!usedDest) {
+                m_cb.leaRM(kR10, kRbp, m_localSlots[lid]);
+                memcpyConst(kR10, kRax, typeSize(ty));
+            }
         } else {
             storeTyped(kRbp, m_localSlots[lid], ty);
         }
@@ -1978,26 +2125,58 @@ private:
 
     bool emitBlock(NodeId id, bool wantValue)
     {
+        const uint8_t blkDestMode = m_destMode;
+        const int32_t blkDestSlot = m_destSlot;
+        const int32_t blkDestOff = m_destOff;
+        const TypeId blkDestTy = m_destTy;
+        m_destMode = 0U;
+        m_destUsed = false;
         const uint32_t s = m_ast.a[id];
         const uint32_t c = m_ast.b[id];
+        bool lastDestUsed = false;
         for (uint32_t i = 0; i < c; ++i) {
             const NodeId st = m_ast.listPool[s + i];
             const bool isLast = (i + 1U == c);
+            if (wantValue && isLast && blkDestMode != 0U) {
+                m_destMode = blkDestMode;
+                m_destSlot = blkDestSlot;
+                m_destOff = blkDestOff;
+                m_destTy = blkDestTy;
+                m_destUsed = false;
+            }
             if (!emitStmt(st, wantValue && isLast)) {
+                m_destMode = 0U;
+                m_destUsed = false;
                 return false;
             }
+            if (wantValue && isLast) {
+                lastDestUsed = m_destUsed;
+            }
+            m_destMode = 0U;
+            m_destUsed = false;
         }
+        m_destUsed = lastDestUsed;
         return true;
     }
 
     bool emitExpr(NodeId id, bool wantValue)
     {
+        const uint8_t hintMode = m_destMode;
+        const int32_t hintSlot = m_destSlot;
+        const int32_t hintOff = m_destOff;
+        const TypeId hintTy = m_destTy;
+        m_destMode = 0U;
+        m_destUsed = false;
         if (id == kInvalidNode) {
             return true;
         }
         const TypeId ty = unwrapDistinct(m_sema.nodeTypes[id]);
         switch (m_ast.kinds[id]) {
         case NodeKind::Block:
+            m_destMode = hintMode;
+            m_destSlot = hintSlot;
+            m_destOff = hintOff;
+            m_destTy = hintTy;
             return emitBlock(id, wantValue);
         case NodeKind::LiteralExpr:
             return emitLiteral(id, ty);
@@ -2006,6 +2185,10 @@ private:
         case NodeKind::IdentExpr:
             return emitIdent(id, ty);
         case NodeKind::MoveExpr:
+            m_destMode = hintMode;
+            m_destSlot = hintSlot;
+            m_destOff = hintOff;
+            m_destTy = hintTy;
             return emitExpr(m_ast.a[id], wantValue);
         case NodeKind::UnaryExpr:
             return emitUnary(id, ty);
@@ -2016,6 +2199,10 @@ private:
         case NodeKind::LoopExpr:
             return emitLoop(id);
         case NodeKind::CallExpr:
+            m_destMode = hintMode;
+            m_destSlot = hintSlot;
+            m_destOff = hintOff;
+            m_destTy = hintTy;
             return emitCall(id, ty);
         case NodeKind::FieldExpr:
             return emitField(id, ty);
@@ -2029,7 +2216,7 @@ private:
         case NodeKind::IndexExpr:
             return emitIndex(id, ty);
         case NodeKind::StructLitExpr:
-            return emitStructLit(id, ty);
+            return emitStructLit(id, ty, hintMode, hintSlot, hintOff, hintTy);
         case NodeKind::ArrayExpr:
             return emitArrayLit(id, ty);
         default:
@@ -2558,6 +2745,12 @@ private:
 
     bool emitCall(NodeId id, TypeId ty)
     {
+        const uint8_t hintMode = m_destMode;
+        const int32_t hintSlot = m_destSlot;
+        const int32_t hintOff = m_destOff;
+        const TypeId hintTy = m_destTy;
+        m_destMode = 0U;
+        m_destUsed = false;
         if (m_emitDebugInfo) {
             recordDebugLine(m_ast.spans[id], true);
         }
@@ -3177,13 +3370,18 @@ private:
             };
             std::vector<ArgSlot> slots;
             slots.reserve(argCount + (calleeSret ? 1U : 0U));
+            const bool useDestSret = calleeSret && (hintMode != 0U) && (hintTy == ty);
             if (calleeSret) {
-                const auto slotIt = m_exprSlots.find(id);
-                if (slotIt == m_exprSlots.end()) {
-                    fail(m_ast.spans[id], "missing preallocated sret slot for x86-64 call");
-                    return false;
+                if (useDestSret) {
+                    emitDestAddrToReg(kRax, hintMode, hintSlot, hintOff);
+                } else {
+                    const auto slotIt = m_exprSlots.find(id);
+                    if (slotIt == m_exprSlots.end()) {
+                        fail(m_ast.spans[id], "missing preallocated sret slot for x86-64 call");
+                        return false;
+                    }
+                    m_cb.leaRM(kRax, kRbp, slotIt->second);
                 }
-                m_cb.leaRM(kRax, kRbp, slotIt->second);
                 m_cb.pushAligned(kRax);
                 slots.push_back(ArgSlot{false, false});
             }
@@ -3300,6 +3498,9 @@ private:
                     m_cb.callLabel(m_fnLabels[target]);
                 }
             }
+            if (useDestSret) {
+                m_destUsed = true;
+            }
             return true;
         }
 
@@ -3340,36 +3541,141 @@ private:
         return true;
     }
 
-    bool emitStructLit(NodeId id, TypeId ty)
+    bool emitStructLit(NodeId id, TypeId ty, uint8_t hintMode, int32_t hintSlot, int32_t hintOff, TypeId hintTy)
     {
         if (m_sema.types.kindOf(ty) != TypeKind::Struct) {
             fail(m_ast.spans[id], "unsupported struct literal type in x86-64 lowering");
             return false;
         }
-        const int32_t slot = m_exprSlots[id];
-        const uint32_t sz = alignUpU32(std::max<uint32_t>(typeSize(ty), 8U), 8U);
-        m_cb.xorRR(kR11, kR11, false);
-        for (uint32_t off = 0U; off < sz; off += 8U) {
-            m_cb.movMR64(kRbp, slot + static_cast<int32_t>(off), kR11);
-        }
         const auto& si = m_sema.types.structInfo(ty);
         const auto sl = m_sema.types.structLayoutOf(ty);
         const uint32_t s = m_ast.a[id];
         const uint32_t c = m_ast.b[id];
+        const uint32_t rawSz = typeSize(ty);
+        bool allDense = !si.isUnion && (c == si.fields.size());
+        if (allDense) {
+            uint64_t covered = 0U;
+            for (const auto& f : si.fields) {
+                const TypeId ft = unwrapDistinct(f.type);
+                if (isUnitOrNever(ft)) {
+                    allDense = false;
+                    break;
+                }
+                covered += typeSize(ft);
+            }
+            if (covered != rawSz) {
+                allDense = false;
+            }
+        }
+        bool canDest = (hintMode != 0U) && (hintTy == ty) && !si.isUnion;
+        if (canDest) {
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId fi = m_ast.listPool[s + i];
+                if (exprCanNonlocalExit(m_ast.a[fi])) {
+                    canDest = false;
+                    break;
+                }
+            }
+        }
+        if (canDest) {
+            if (!allDense && rawSz > 0U) {
+                emitDestAddrToReg(kR10, hintMode, hintSlot, hintOff);
+                m_cb.xorRR(kR11, kR11, false);
+                uint32_t off = 0U;
+                while (off + 8U <= rawSz) {
+                    m_cb.movMR64(kR10, static_cast<int32_t>(off), kR11);
+                    off += 8U;
+                }
+                while (off + 4U <= rawSz) {
+                    m_cb.movMR32(kR10, static_cast<int32_t>(off), kR11);
+                    off += 4U;
+                }
+                while (off < rawSz) {
+                    m_cb.movMR8(kR10, static_cast<int32_t>(off), kR11);
+                    off += 1U;
+                }
+            }
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId fi = m_ast.listPool[s + i];
+                const SymId fname = m_ast.names[fi];
+                for (size_t k = 0; k < si.fields.size() && k < sl.fields.size(); ++k) {
+                    if (si.fields[k].name == fname) {
+                        const TypeId ft = unwrapDistinct(si.fields[k].type);
+                        const int32_t foff = static_cast<int32_t>(sl.fields[k].byteOffset);
+                        if (isAggregate(ft)) {
+                            m_destMode = hintMode;
+                            m_destSlot = (hintMode == 1U) ? (hintSlot + hintOff + foff) : hintSlot;
+                            m_destOff = (hintMode == 1U) ? 0 : (hintOff + foff);
+                            m_destTy = ft;
+                            m_destUsed = false;
+                            if (!emitExpr(m_ast.a[fi], true)) {
+                                m_destMode = 0U;
+                                m_destUsed = false;
+                                return false;
+                            }
+                            const bool fDestUsed = m_destUsed;
+                            m_destMode = 0U;
+                            m_destUsed = false;
+                            if (!fDestUsed) {
+                                emitDestAddrToReg(kR10, hintMode, hintSlot, hintOff + foff);
+                                memcpyConst(kR10, kRax, typeSize(ft));
+                            }
+                        } else {
+                            if (!emitExpr(m_ast.a[fi], true)) {
+                                return false;
+                            }
+                            if (hintMode == 1U) {
+                                storeTyped(kRbp, hintSlot + hintOff + foff, ft);
+                            } else {
+                                m_cb.movRM64(kR10, kRbp, hintSlot);
+                                storeTyped(kR10, hintOff + foff, ft);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            m_destUsed = true;
+            return true;
+        }
+        const int32_t slot = m_exprSlots[id];
+        if (!allDense) {
+            const uint32_t sz = alignUpU32(std::max<uint32_t>(rawSz, 8U), 8U);
+            m_cb.xorRR(kR11, kR11, false);
+            for (uint32_t off = 0U; off < sz; off += 8U) {
+                m_cb.movMR64(kRbp, slot + static_cast<int32_t>(off), kR11);
+            }
+        }
         for (uint32_t i = 0; i < c; ++i) {
             const NodeId fi = m_ast.listPool[s + i];
             const SymId fname = m_ast.names[fi];
             for (size_t k = 0; k < si.fields.size() && k < sl.fields.size(); ++k) {
                 if (si.fields[k].name == fname) {
-                    if (!emitExpr(m_ast.a[fi], true)) {
-                        return false;
-                    }
+                    const TypeId ft = unwrapDistinct(si.fields[k].type);
                     const int32_t foff = slot + static_cast<int32_t>(sl.fields[k].byteOffset);
-                    if (isAggregate(si.fields[k].type)) {
-                        m_cb.leaRM(kR10, kRbp, foff);
-                        memcpyConst(kR10, kRax, typeSize(si.fields[k].type));
+                    if (isAggregate(ft)) {
+                        m_destMode = 1U;
+                        m_destSlot = foff;
+                        m_destOff = 0;
+                        m_destTy = ft;
+                        m_destUsed = false;
+                        if (!emitExpr(m_ast.a[fi], true)) {
+                            m_destMode = 0U;
+                            m_destUsed = false;
+                            return false;
+                        }
+                        const bool fDestUsed = m_destUsed;
+                        m_destMode = 0U;
+                        m_destUsed = false;
+                        if (!fDestUsed) {
+                            m_cb.leaRM(kR10, kRbp, foff);
+                            memcpyConst(kR10, kRax, typeSize(ft));
+                        }
                     } else {
-                        storeTyped(kRbp, foff, si.fields[k].type);
+                        if (!emitExpr(m_ast.a[fi], true)) {
+                            return false;
+                        }
+                        storeTyped(kRbp, foff, ft);
                     }
                     break;
                 }
