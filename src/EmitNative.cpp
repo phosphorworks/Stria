@@ -2218,7 +2218,7 @@ private:
         case NodeKind::StructLitExpr:
             return emitStructLit(id, ty, hintMode, hintSlot, hintOff, hintTy);
         case NodeKind::ArrayExpr:
-            return emitArrayLit(id, ty);
+            return emitArrayLit(id, ty, hintMode, hintSlot, hintOff, hintTy);
         default:
             fail(m_ast.spans[id],
                  std::string("unsupported expression in x86-64 lowering: ") + nodeKindName(m_ast.kinds[id]));
@@ -2854,12 +2854,15 @@ private:
                     } else {
                         m_cb.movdGpXmm(kRax, 0U);
                     }
+                    emitNarrowScalar(ty);
                 } else if (!srcFp && dstFp) {
                     if (dstFp64) {
                         m_cb.movqXmmGp(0U, kRax);
                     } else {
                         m_cb.movdXmmGp(0U, kRax);
                     }
+                } else if (!srcFp && !dstFp) {
+                    emitNarrowScalar(ty);
                 }
                 return true;
             }
@@ -3685,23 +3688,84 @@ private:
         return true;
     }
 
-    bool emitArrayLit(NodeId id, TypeId ty)
+    bool emitArrayLit(NodeId id, TypeId ty, uint8_t hintMode, int32_t hintSlot, int32_t hintOff, TypeId hintTy)
     {
-        const int32_t slot = m_exprSlots[id];
         const auto& ai = m_sema.types.arrayInfo(ty);
-        const uint32_t elemSz = typeSize(ai.elem);
+        const TypeId elemTy = unwrapDistinct(ai.elem);
+        const uint32_t elemSz = typeSize(elemTy);
         const uint32_t s = m_ast.a[id];
         const uint32_t c = m_ast.b[id];
-        for (uint32_t i = 0; i < c; ++i) {
-            if (!emitExpr(m_ast.listPool[s + i], true)) {
-                return false;
+        bool canDest = (hintMode != 0U) && (hintTy == ty);
+        if (canDest) {
+            for (uint32_t i = 0; i < c; ++i) {
+                if (exprCanNonlocalExit(m_ast.listPool[s + i])) {
+                    canDest = false;
+                    break;
+                }
             }
+        }
+        if (canDest) {
+            for (uint32_t i = 0; i < c; ++i) {
+                const int32_t relOff = static_cast<int32_t>(i * elemSz);
+                if (isAggregate(elemTy)) {
+                    m_destMode = hintMode;
+                    m_destSlot = (hintMode == 1U) ? (hintSlot + hintOff + relOff) : hintSlot;
+                    m_destOff = (hintMode == 1U) ? 0 : (hintOff + relOff);
+                    m_destTy = elemTy;
+                    m_destUsed = false;
+                    if (!emitExpr(m_ast.listPool[s + i], true)) {
+                        m_destMode = 0U;
+                        m_destUsed = false;
+                        return false;
+                    }
+                    const bool eDestUsed = m_destUsed;
+                    m_destMode = 0U;
+                    m_destUsed = false;
+                    if (!eDestUsed) {
+                        emitDestAddrToReg(kR10, hintMode, hintSlot, hintOff + relOff);
+                        memcpyConst(kR10, kRax, elemSz);
+                    }
+                } else {
+                    if (!emitExpr(m_ast.listPool[s + i], true)) {
+                        return false;
+                    }
+                    if (hintMode == 1U) {
+                        storeTyped(kRbp, hintSlot + hintOff + relOff, elemTy);
+                    } else {
+                        m_cb.movRM64(kR10, kRbp, hintSlot);
+                        storeTyped(kR10, hintOff + relOff, elemTy);
+                    }
+                }
+            }
+            m_destUsed = true;
+            return true;
+        }
+        const int32_t slot = m_exprSlots[id];
+        for (uint32_t i = 0; i < c; ++i) {
             const int32_t eoff = slot + static_cast<int32_t>(i * elemSz);
-            if (isAggregate(ai.elem)) {
-                m_cb.leaRM(kR10, kRbp, eoff);
-                memcpyConst(kR10, kRax, elemSz);
+            if (isAggregate(elemTy)) {
+                m_destMode = 1U;
+                m_destSlot = eoff;
+                m_destOff = 0;
+                m_destTy = elemTy;
+                m_destUsed = false;
+                if (!emitExpr(m_ast.listPool[s + i], true)) {
+                    m_destMode = 0U;
+                    m_destUsed = false;
+                    return false;
+                }
+                const bool eDestUsed = m_destUsed;
+                m_destMode = 0U;
+                m_destUsed = false;
+                if (!eDestUsed) {
+                    m_cb.leaRM(kR10, kRbp, eoff);
+                    memcpyConst(kR10, kRax, elemSz);
+                }
             } else {
-                storeTyped(kRbp, eoff, ai.elem);
+                if (!emitExpr(m_ast.listPool[s + i], true)) {
+                    return false;
+                }
+                storeTyped(kRbp, eoff, elemTy);
             }
         }
         m_cb.leaRM(kRax, kRbp, slot);

@@ -6133,6 +6133,681 @@ fn main() -> i32 {
     EXPECT_NE(oobRun.stderrText.find("stria trap: index out of bounds"), std::string::npos) << oobRun.stderrText;
 }
 
+TEST(NativePerfParityTest, ZeroCopyInParamTryArrayBitcastAndFloatIf)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_perf_inparam_try");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    // Verify self-hosted native x86-64 parity against C11, DWARF v5 debug output, and TestingAllocator leak checks.
+    // Cover zero-copy `in` @flat aggregate parameters (24 B, 40 B, 64 B, and 640 B), indirect FnType calls, and
+    // closures. Exercise tail-call self-recursion, zero-copy try/catch, array destination forwarding, register-direct
+    // bitcast, and float if.
+    constexpr std::string_view kInParamTrySrc = R"(module native_perf_inparam_try
+
+import std/mem as mem
+
+@flat
+struct Triple24 {
+    a: i64,
+    b: i64,
+    c: i64,
+}
+
+@flat
+struct Edge40 {
+    x0: f32,
+    y0: f32,
+    cx: f32,
+    cy: f32,
+    x1: f32,
+    y1: f32,
+    min_x: f32,
+    max_x: f32,
+    tag: u32,
+    flags: u32,
+}
+
+@flat
+struct Block64 {
+    lanes: [u64; 8],
+}
+
+@flat
+struct Big640 {
+    blocks: [Block64; 10],
+}
+
+@flat
+struct EdgeHolder {
+    id: u32,
+    edge: Edge40,
+}
+
+@flat
+struct RawTok {
+    kind: u8,
+    start: u32,
+    end: u32,
+    line: u32,
+    col: u32,
+    hash: u64,
+}
+
+struct OwnedPayload {
+    data: Vec[u8],
+    tag: u32,
+}
+
+struct OwnedErr {
+    msg: String,
+    code: u32,
+}
+
+enum SmallErr {
+    Eof,
+    BadByte,
+}
+
+fn make_edge(seed: u32) -> Edge40 {
+    let f = f32.from(seed)
+    Edge40.{
+        x0: f + 1.0f32,
+        y0: f + 2.0f32,
+        cx: f + 3.0f32,
+        cy: f + 4.0f32,
+        x1: f + 5.0f32,
+        y1: f + 6.0f32,
+        min_x: f - 1.0f32,
+        max_x: f + 9.0f32,
+        tag: seed *% 17u32,
+        flags: seed ^ 0x5Au32,
+    }
+}
+
+fn score_edge_in(in e: Edge40, px: f32, py: f32, orient: f32) -> f32 {
+    let dx = (e.x1 - e.x0) * px + (e.cx - e.min_x) * orient
+    let dy = (e.y1 - e.y0) * py + (e.cy - e.max_x)
+    dx + dy + f32.from(e.tag & 0xFFu32) + f32.from(e.flags & 0xFFu32)
+}
+
+fn score_edge_val(e: Edge40, px: f32, py: f32, orient: f32) -> f32 {
+    score_edge_in(in e, px, py, orient)
+}
+
+fn score_edge_copy_val(e: Edge40, px: f32, py: f32, orient: f32) -> f32 {
+    var local_copy = e
+    local_copy.x0 = local_copy.x0 + 100.0f32
+    local_copy.tag = local_copy.tag +% 7u32
+    score_edge_in(in local_copy, px, py, orient)
+}
+
+fn forward_edge_mid(in e: Edge40, px: f32, py: f32, orient: f32) -> f32 {
+    score_edge_in(in e, px + 0.25f32, py - 0.5f32, orient)
+}
+
+fn forward_edge_top(in e: Edge40, px: f32, py: f32, orient: f32) -> f32 {
+    forward_edge_mid(in e, px, py, orient) + f32.from(e.tag & 15u32)
+}
+
+fn transform_from_in(in src: Edge40) -> Edge40 {
+    Edge40.{
+        x0: src.x1,
+        y0: src.y1,
+        cx: src.cy,
+        cy: src.cx,
+        x1: src.x0,
+        y1: src.y0,
+        min_x: src.max_x,
+        max_x: src.min_x,
+        tag: src.flags,
+        flags: src.tag,
+    }
+}
+
+fn alias_byval_and_inout(snap: Edge40, inout dst: Edge40) -> u32 {
+    dst.tag = 999999u32
+    dst.flags = 888888u32
+    dst.x0 = -123.0f32
+    // `snap` arrives as a separate `PARAM_IN` value alongside `inout dst`, so mutating `dst` leaves `snap` intact.
+    snap.tag +% snap.flags
+}
+
+fn sum_block64(in b: Block64, k: u64) -> u64 {
+    var acc: u64 = 0u64
+    for i in 0usize..8usize {
+        acc = acc +% (b.lanes[i] *% (u64.from(i) +% k))
+    }
+    acc
+}
+
+fn sum_big640(in b: Big640) -> u64 {
+    var acc: u64 = 0u64
+    for bi in 0usize..10usize {
+        acc = acc +% sum_block64(in b.blocks[bi], u64.from(bi) +% 1u64)
+    }
+    acc
+}
+
+@tailcall
+fn tco_passthrough(in e: Edge40, n: u32, acc: u64) -> u64 {
+    if n == 0u32 {
+        return acc +% u64.from(e.tag)
+    }
+    return tco_passthrough(in e, n - 1u32, acc +% u64.from(e.flags))
+}
+
+@tailcall
+fn tco_local_step(in e: Edge40, n: u32) -> u32 {
+    if n == 0u32 {
+        return e.tag ^ e.flags
+    }
+    let next = Edge40.{
+        x0: e.x1,
+        y0: e.y1,
+        cx: e.cx,
+        cy: e.cy,
+        x1: e.x0,
+        y1: e.y0,
+        min_x: e.min_x,
+        max_x: e.max_x,
+        tag: e.flags +% 3u32,
+        flags: e.tag +% 5u32,
+    }
+    return tco_local_step(in next, n - 1u32)
+}
+
+@tailcall
+fn tco_fib_big(n: u32, in prev: Block64, in cur: Block64) -> u64 {
+    if n == 0u32 {
+        return cur.lanes[0usize] +% cur.lanes[7usize]
+    }
+    let nxt = Block64.{
+        lanes: [
+            prev.lanes[0usize] +% cur.lanes[0usize],
+            prev.lanes[1usize] +% cur.lanes[1usize],
+            prev.lanes[2usize] +% cur.lanes[2usize],
+            prev.lanes[3usize] +% cur.lanes[3usize],
+            prev.lanes[4usize] +% cur.lanes[4usize],
+            prev.lanes[5usize] +% cur.lanes[5usize],
+            prev.lanes[6usize] +% cur.lanes[6usize],
+            prev.lanes[7usize] +% cur.lanes[7usize],
+        ],
+    }
+    return tco_fib_big(n - 1u32, in cur, in nxt)
+}
+
+@tailcall
+fn tco_swap_in(n: u32, in a: Edge40, in b: Edge40) -> u32 {
+    if n == 0u32 {
+        return (a.tag *% 1000u32) +% b.tag
+    }
+    return tco_swap_in(n - 1u32, in b, in a)
+}
+
+@tailcall
+fn tco_big640_with_live_scalar(in b: Big640, n: u32, acc: u64) -> u64 {
+    if n == 0u32 {
+        return acc +% b.blocks[0usize].lanes[0usize]
+    }
+    let live_s1 = (acc *% 3u64) +% u64.from(n)
+    let live_s2 = (b.blocks[9usize].lanes[7usize] ^ live_s1) +% 7u64
+    var next_b = b
+    next_b.blocks[0usize].lanes[0usize] = b.blocks[0usize].lanes[0usize] +% 1u64
+    return tco_big640_with_live_scalar(in next_b, n - 1u32, acc +% live_s1 +% live_s2)
+}
+
+fn score_triple_in(in t: Triple24, k: i64) -> i64 {
+    (t.a *% 3i64) +% (t.b *% 5i64) +% (t.c *% 7i64) +% k
+}
+
+fn test_sroa_triple_closure(seed: i64) -> i64 {
+    // Keep `t` eligible for SROA_STRUCT in this caller except for passing `in t` to a closure and FnType.
+    let t = Triple24.{ a: seed +% 1i64, b: seed +% 2i64, c: seed +% 3i64 }
+    let extra: i64 = seed *% 2i64
+    let clos = |in x: Triple24, m: i64| -> i64 {
+        (x.a *% m) +% x.b +% x.c +% extra
+    }
+    let fp: fn(in Triple24, i64) -> i64 = score_triple_in
+    let r1 = clos(in t, 4i64)
+    let r2 = fp(in t, 11i64)
+    r1 +% r2 +% t.a +% t.b +% t.c
+}
+
+fn apply_fn_in(f: fn(in Edge40, f32, f32, f32) -> f32, in e: Edge40) -> f32 {
+    f(in e, 1.5f32, 2.5f32, 0.5f32)
+}
+
+fn apply_fn_val(f: fn(Edge40, f32, f32, f32) -> f32, e: Edge40) -> f32 {
+    f(e, 1.5f32, 2.5f32, 0.5f32)
+}
+
+fn fallible_u32(x: u32) -> u32 fails SmallErr {
+    if x == 0u32 {
+        fail SmallErr.Eof
+    }
+    if x == 99u32 {
+        fail SmallErr.BadByte
+    }
+    x *% 3u32 +% 1u32
+}
+
+fn fallible_f32(x: u32) -> f32 fails SmallErr {
+    if x == 0u32 {
+        fail SmallErr.Eof
+    }
+    f32.from(x) * 0.5f32
+}
+
+fn fallible_tok(x: u32) -> RawTok fails SmallErr {
+    if x == 0u32 {
+        fail SmallErr.Eof
+    }
+    if x == 1u32 {
+        return RawTok.{
+            kind: 7u8,
+            start: 10u32,
+            end: 20u32,
+            line: 2u32,
+            col: 5u32,
+            hash: 0x12345678u64,
+        }
+    }
+    RawTok.{
+        kind: u8.trunc(x & 0x7Fu32),
+        start: x,
+        end: x +% 4u32,
+        line: x +% 1u32,
+        col: x +% 2u32,
+        hash: u64.from(x) *% 131u64,
+    }
+}
+
+fn chain_try_scalar(a: u32, b: u32) -> u32 fails SmallErr {
+    let x = fallible_u32(a)?
+    let y = fallible_u32(b)?
+    let z = fallible_f32(a)?
+    x +% y +% u32.trunc(z * 2.0f32)
+}
+
+fn chain_try_tok(x: u32) -> RawTok fails SmallErr {
+    let t = fallible_tok(x)?
+    return RawTok.{
+        kind: t.kind,
+        start: t.start +% 1u32,
+        end: t.end +% 1u32,
+        line: t.line,
+        col: t.col,
+        hash: t.hash ^ 0x55u64,
+    }
+}
+
+fn forward_try_tok(x: u32) -> RawTok fails SmallErr {
+    return fallible_tok(x)?
+}
+
+fn make_owned_result(ok: bool, tag: u32) -> OwnedPayload needs Alloc fails OwnedErr {
+    if !ok {
+        fail OwnedErr.{ msg: String.from_str("owned_err_payload"), code: tag }
+    }
+    var v = Vec.[u8].with_capacity(16usize)
+    Vec.push(inout v, u8.trunc(tag & 0xFFu32))
+    Vec.push(inout v, 42u8)
+    Vec.push(inout v, 99u8)
+    OwnedPayload.{ data: move v, tag: tag }
+}
+
+fn inspect_owned_in(in p: OwnedPayload) -> u32 {
+    p.tag +% u32.from(Vec.len(p.data)) +% u32.from(p.data[1usize])
+}
+
+fn use_owned_try(ok1: bool, ok2: bool, tag: u32) -> u32 needs Alloc fails OwnedErr {
+    let guard_s = String.from_str("guard_must_drop_on_err")
+    let p = make_owned_result(ok1, tag)?
+    let s2 = inspect_owned_in(in make_owned_result(ok2, tag +% 1u32)?)
+    u32.from(Slice.len(String.as_str(in guard_s))) +% inspect_owned_in(in p) +% s2
+}
+
+fn make_arr4(a: u32, b: u32) -> [u32; 4] {
+    [a, b, a +% b, a ^ b]
+}
+
+fn make_nested_arr(x: u32) -> [[u32; 3]; 2] {
+    [[x, x +% 1u32, x +% 2u32], [x +% 10u32, x +% 11u32, x +% 12u32]]
+}
+
+fn clobber_xmm(v: f32) -> f32 {
+    (v * 3.0f32) + 1.25f32
+}
+
+fn float_if_chain_f32(sel: i32, a: f32, b: f32) -> f32 needs Alloc {
+    let base: f32 = if sel == 0 {
+        let s = String.from_str("branch_then_drop")
+        defer {
+            let _ = Slice.len(String.as_str(in s))
+        }
+        clobber_xmm(a) + f32.from(u32.trunc(Slice.len(String.as_str(in s))))
+    } else if sel == 1 {
+        let s = String.from_str("branch_elif")
+        b * 2.0f32 + f32.from(u32.trunc(Slice.len(String.as_str(in s))))
+    } else {
+        a - b
+    }
+    if base > 0.0f32 { base + 0.5f32 } else { base - 0.5f32 }
+}
+
+fn float_if_f64(flag: bool, x: f64, y: f64) -> f64 needs Alloc {
+    if flag {
+        let s = String.from_str("f64_drop_then")
+        x * 1.5 + f64.from(u32.trunc(Slice.len(String.as_str(in s))))
+    } else {
+        y * 0.25 + 3.5
+    }
+}
+
+fn main() -> i32 needs Alloc {
+    // Pass 40 B @flat structs as `in` from locals, fields, arrays, slices, Vecs, and rvalues.
+    var e = make_edge(5u32)
+    let holder = EdgeHolder.{ id: 1u32, edge: make_edge(7u32) }
+    let earr: [Edge40; 3] = [make_edge(2u32), make_edge(3u32), make_edge(4u32)]
+    let esl = Slice.as_view(earr)
+    var evec = Vec.[Edge40].with_capacity(3usize)
+    Vec.push(inout evec, make_edge(8u32))
+    Vec.push(inout evec, make_edge(9u32))
+
+    var fsum: f32 = 0.0f32
+    fsum = fsum + score_edge_in(in e, 1.0f32, 2.0f32, 0.5f32)
+    fsum = fsum + score_edge_in(in holder.edge, 1.0f32, 2.0f32, 0.5f32)
+    fsum = fsum + score_edge_in(in earr[1usize], 1.0f32, 2.0f32, 0.5f32)
+    fsum = fsum + score_edge_in(in esl[2usize], 1.0f32, 2.0f32, 0.5f32)
+    fsum = fsum + score_edge_in(in evec[1usize], 1.0f32, 2.0f32, 0.5f32)
+    fsum = fsum + score_edge_in(in make_edge(11u32), 1.0f32, 2.0f32, 0.5f32)
+    fsum = fsum + score_edge_in(in Edge40.{
+        x0: 1.0f32, y0: 2.0f32, cx: 3.0f32, cy: 4.0f32,
+        x1: 5.0f32, y1: 6.0f32, min_x: 0.0f32, max_x: 7.0f32,
+        tag: 13u32, flags: 19u32,
+    }, 1.0f32, 2.0f32, 0.5f32)
+    fsum = fsum + forward_edge_top(in e, 1.0f32, 2.0f32, 0.5f32)
+
+    // Verify indirect FnType calls across same-mode and cross-mode In/InBorrow bindings.
+    let fp_in: fn(in Edge40, f32, f32, f32) -> f32 = score_edge_in
+    let fp_cross_val: fn(Edge40, f32, f32, f32) -> f32 = score_edge_in
+    let fp_cross_in: fn(in Edge40, f32, f32, f32) -> f32 = score_edge_val
+    let fp_cross_copy: fn(in Edge40, f32, f32, f32) -> f32 = score_edge_copy_val
+    let tag_before = e.tag
+    fsum = fsum + apply_fn_in(fp_in, in e)
+    fsum = fsum + apply_fn_val(fp_cross_val, e)
+    fsum = fsum + apply_fn_in(fp_cross_in, in e)
+    fsum = fsum + apply_fn_in(fp_cross_copy, in e)
+    assert(e.tag == tag_before)
+
+    // Call a capturing closure with an `in Edge40` parameter.
+    let bias: f32 = 4.25f32
+    let clos = |in ce: Edge40, s: f32| -> f32 {
+        (ce.x0 + ce.y1) * s + bias
+    }
+    fsum = fsum + clos(in e, 2.0f32)
+
+    // Pass an SROA_STRUCT-eligible 24 B struct as `in` to both a closure and an indirect FnType.
+    let sroa_clos = test_sroa_triple_closure(10i64)
+    assert(sroa_clos == 320i64)
+
+    // Reassign an aggregate from `in` of itself without corrupting source fields.
+    var e_alias = make_edge(6u32)
+    let orig_x0 = e_alias.x0
+    let orig_x1 = e_alias.x1
+    let orig_tag = e_alias.tag
+    let orig_flags = e_alias.flags
+    e_alias = transform_from_in(in e_alias)
+    assert(e_alias.x0 == orig_x1)
+    assert(e_alias.x1 == orig_x0)
+    assert(e_alias.tag == orig_flags)
+    assert(e_alias.flags == orig_tag)
+
+    // Pass a separate `PARAM_IN` snapshot alongside `inout` of the mutated struct.
+    var e_val_alias = make_edge(12u32)
+    let e_val_snap = e_val_alias
+    let expected_sum = e_val_alias.tag +% e_val_alias.flags
+    let got_sum = alias_byval_and_inout(e_val_snap, inout e_val_alias)
+    assert(got_sum == expected_sum)
+    assert(e_val_alias.tag == 999999u32)
+
+    // Exercise 64 B and 640 B `in` parameters and tail-call self-recursion cases.
+    let b64 = Block64.{ lanes: [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64] }
+    let b64_zero = Block64.{ lanes: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
+    var b640 = Big640.{
+        blocks: [b64, b64, b64, b64, b64, b64, b64, b64, b64, b64],
+    }
+    for bi in 0usize..10usize {
+        b640.blocks[bi].lanes[0usize] = u64.from(bi) +% 10u64
+    }
+    let big_res = sum_block64(in b64, 3u64) +% sum_big640(in b640)
+    let tco_p = tco_passthrough(in e, 200u32, 0u64)
+    let tco_l = tco_local_step(in e, 200u32)
+    let tco_fib = tco_fib_big(10u32, in b64_zero, in b64)
+    let e_swap_a = make_edge(2u32)
+    let e_swap_b = make_edge(3u32)
+    let tco_sw_odd = tco_swap_in(7u32, in e_swap_a, in e_swap_b)
+    let tco_sw_even = tco_swap_in(8u32, in e_swap_a, in e_swap_b)
+    let tco_big = tco_big640_with_live_scalar(in b640, 12u32, 5u64)
+    assert(tco_fib == 801u64)
+    assert(tco_sw_odd == 51034u32)
+    assert(tco_sw_even == 34051u32)
+
+    // Exercise zero-copy `?` and `catch` on scalar, aggregate, and Affine Results.
+    let ts_ok = chain_try_scalar(4u32, 7u32) catch |_| 0u32
+    let ts_err = chain_try_scalar(4u32, 99u32) catch |_| 777u32
+    let tok1 = chain_try_tok(1u32) catch |_| RawTok.{ kind: 0u8, start: 0u32, end: 0u32, line: 0u32, col: 0u32, hash: 0u64 }
+    let tok2 = forward_try_tok(9u32) catch |_| RawTok.{ kind: 0u8, start: 0u32, end: 0u32, line: 0u32, col: 0u32, hash: 0u64 }
+    let tok_err = forward_try_tok(0u32) catch |_| RawTok.{ kind: 99u8, start: 1u32, end: 2u32, line: 3u32, col: 4u32, hash: 5u64 }
+    assert(tok1.kind == 7u8)
+    assert(tok1.start == 11u32)
+    assert(tok2.start == 9u32)
+    assert(tok_err.kind == 99u8)
+
+    var ta = mem.TestingAllocator.new()
+    var owned_sum: u32 = 0u32
+    with Alloc = ta {
+        let r_ok = use_owned_try(true, true, 10u32) catch |oe| oe.code
+        let r_err2 = use_owned_try(true, false, 15u32) catch |oe| oe.code +% u32.trunc(Slice.len(String.as_str(in oe.msg)))
+        let r_err = use_owned_try(false, false, 20u32) catch |oe| oe.code +% u32.trunc(Slice.len(String.as_str(in oe.msg)))
+        let r_discard = use_owned_try(false, false, 30u32) catch |_| 555u32
+        owned_sum = r_ok +% r_err2 +% r_err +% r_discard
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.alloc_count == st.free_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+
+    // Verify array literal destination forwarding and self-aliasing assignment.
+    var a4 = make_arr4(10u32, 23u32)
+    a4 = [a4[3usize], a4[2usize], a4[1usize], a4[0usize]]
+    let nested = make_nested_arr(5u32)
+    assert((a4[0usize] == (10u32 ^ 23u32)) and (a4[1usize] == 33u32) and (a4[2usize] == 23u32) and (a4[3usize] == 10u32))
+    assert((nested[0usize][2usize] == 7u32) and (nested[1usize][1usize] == 16u32))
+
+    // Verify register-direct scalar bitcasts and scalar float if-expressions in XMM0.
+    let bc_f32_neg_u32 = bitcast.[u32](-1.0f32)
+    let bc_f32_neg_i32 = bitcast.[i32](-1.0f32)
+    let bc_neg0_u32 = bitcast.[u32](-0.0f32)
+    let bc_nan_f32 = bitcast.[f32](0x7FC12345u32)
+    let bc_nan_rt = bitcast.[u32](bc_nan_f32)
+    assert(bc_f32_neg_u32 == 0xBF800000u32)
+    assert(bc_f32_neg_i32 == -1082130432i32)
+    assert(bc_f32_neg_i32 < 0i32)
+    assert(i64.from(bc_f32_neg_i32) == -1082130432i64)
+    assert(bc_neg0_u32 == 0x80000000u32)
+    assert(bc_nan_rt == 0x7FC12345u32)
+    assert(bitcast.[f32](bc_f32_neg_i32) == -1.0f32)
+
+    let bc_f64_u64 = bitcast.[u64](-1.5)
+    let bc_f64_i64 = bitcast.[i64](-1.5)
+    assert(bc_f64_u64 == 0xBFF8000000000000u64)
+    assert(bc_f64_i64 < 0i64)
+    assert(bitcast.[f64](bc_f64_u64) == -1.5)
+    assert(bitcast.[f64](bc_f64_i64) == -1.5)
+
+    assert(bitcast.[i32](0xFFFFFFFFu32) == -1i32)
+    assert(bitcast.[u32](-1i32) == 0xFFFFFFFFu32)
+    assert(bitcast.[i8](0xFFu8) == -1i8)
+    assert(bitcast.[u8](-1i8) == 0xFFu8)
+    assert(bitcast.[i16](0xFFFFu16) == -1i16)
+    assert(bitcast.[u16](-1i16) == 0xFFFFu16)
+    assert(bitcast.[i64](0xFFFFFFFFFFFFFFFFu64) == -1i64)
+    assert(bitcast.[u64](-1i64) == 0xFFFFFFFFFFFFFFFFu64)
+
+    let fi0 = float_if_chain_f32(0, 2.0f32, 3.0f32)
+    let fi1 = float_if_chain_f32(1, 2.0f32, 3.0f32)
+    let fi2 = float_if_chain_f32(2, 2.0f32, 3.0f32)
+    let fd0 = float_if_f64(true, 4.0, 8.0)
+    let fd1 = float_if_f64(false, 4.0, 8.0)
+
+    io.println(bitcast.[u32](fsum))
+    io.println(sroa_clos)
+    io.println(big_res)
+    io.println(tco_p)
+    io.println(tco_l)
+    io.println(tco_fib)
+    io.println(tco_sw_odd)
+    io.println(tco_sw_even)
+    io.println(tco_big)
+    io.println(ts_ok)
+    io.println(ts_err)
+    io.println(tok1.hash)
+    io.println(tok2.hash)
+    io.println(owned_sum)
+    io.println(a4[0usize] +% nested[1usize][2usize])
+    io.println(bitcast.[u32](fi0))
+    io.println(bitcast.[u32](fi1))
+    io.println(bitcast.[u32](fi2))
+    io.println(bitcast.[u64](fd0))
+    io.println(bitcast.[u64](fd1))
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "inparam_try.stria";
+    const auto natBin = guard.path() / "inparam_try_nat";
+    const auto dbgBin = guard.path() / "inparam_try_dbg";
+    const auto cBin = guard.path() / "inparam_try_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kInParamTrySrc));
+
+    const auto hasDwarfSections = [](const std::filesystem::path& binPath) {
+        std::string raw;
+        if (!readFileBytes(binPath, raw)) {
+            return false;
+        }
+        return raw.find(".debug_info") != std::string::npos && raw.find(".debug_line") != std::string::npos;
+    };
+
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string());
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult natBuild =
+            runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+        EXPECT_TRUE(natBuild.stderrText.empty()) << natBuild.stderrText;
+
+        const ProcResult dbgBuild =
+            runCommand({selfHost->native.string(), "build-native", "-g", srcPath.string(), "-o", dbgBin.string()});
+        ASSERT_EQ(dbgBuild.exitCode, 0) << dbgBuild.stderrText;
+        EXPECT_TRUE(dbgBuild.stderrText.empty()) << dbgBuild.stderrText;
+    }
+    EXPECT_TRUE(hasDwarfSections(dbgBin)) << "expected .debug_info and .debug_line in -g binary";
+
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult dbgRun = runCommand({dbgBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(dbgRun.exitCode, 0) << dbgRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+    EXPECT_TRUE(dbgRun.stderrText.empty()) << dbgRun.stderrText;
+    EXPECT_TRUE(cRun.stderrText.empty()) << cRun.stderrText;
+    ASSERT_FALSE(cRun.stdoutText.empty());
+    EXPECT_NE(cRun.stdoutText.find("\n320\n"), std::string::npos) << cRun.stdoutText;
+    EXPECT_NE(cRun.stdoutText.find("\n801\n51034\n34051\n"), std::string::npos) << cRun.stdoutText;
+    EXPECT_NE(cRun.stdoutText.find("\n39\n777\n305419821\n1179\n"), std::string::npos) << cRun.stdoutText;
+    EXPECT_NE(cRun.stdoutText.find("\n46\n"), std::string::npos) << cRun.stdoutText;
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+    EXPECT_EQ(dbgRun.stdoutText, cRun.stdoutText);
+
+    // Verify bootstrap EmitNative.cpp parity for array literal destination forwarding and scalar bitcast narrowing.
+    constexpr std::string_view kBootArrBitcastSrc = R"(module boot_arr_bitcast
+
+@flat
+struct Pair2 {
+    a: u32,
+    b: u32,
+}
+
+fn make_arr(x: u32) -> [u32; 4] {
+    [x, x +% 1u32, x +% 2u32, x +% 3u32]
+}
+
+fn make_pairs(x: u32) -> [Pair2; 2] {
+    [Pair2.{ a: x, b: x +% 1u32 }, Pair2.{ a: x +% 2u32, b: x +% 3u32 }]
+}
+
+fn main() -> i32 {
+    var a = make_arr(10u32)
+    a = [a[3usize], a[2usize], a[1usize], a[0usize]]
+    let ps = make_pairs(4u32)
+    let neg_i32 = bitcast.[i32](-1.0f32)
+    let neg_from_u32 = bitcast.[i32](0xFFFFFFFFu32)
+    let neg_u32 = bitcast.[u32](-1i32)
+    if (a[0usize] == 13u32) and (a[3usize] == 10u32) and (ps[0usize].a == 4u32) and (ps[1usize].b == 7u32) and
+        (neg_i32 == -1082130432i32) and (neg_i32 < 0i32) and (neg_from_u32 == -1i32) and
+        (neg_u32 == 0xFFFFFFFFu32) {
+        io.println("boot_arr_bitcast_ok")
+        return 0
+    }
+    io.println("boot_arr_bitcast_mismatch")
+    1
+}
+)";
+    const auto bootSrc = guard.path() / "boot_arr_bitcast.stria";
+    const auto bootNat = guard.path() / "boot_arr_bitcast_nat";
+    const auto bootSelf = guard.path() / "boot_arr_bitcast_self";
+    const auto bootC = guard.path() / "boot_arr_bitcast_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(bootSrc, kBootArrBitcastSrc));
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult b1 =
+            runCommand({STRIA_BOOTSTRAP_BIN_PATH, "build-native", bootSrc.string(), "-o", bootNat.string()});
+        ASSERT_EQ(b1.exitCode, 0) << b1.stderrText;
+        EXPECT_TRUE(b1.stderrText.empty()) << b1.stderrText;
+        const ProcResult b2 =
+            runCommand({selfHost->native.string(), "build-native", bootSrc.string(), "-o", bootSelf.string()});
+        ASSERT_EQ(b2.exitCode, 0) << b2.stderrText;
+        EXPECT_TRUE(b2.stderrText.empty()) << b2.stderrText;
+    }
+    const ProcResult bc = runCommand({STRIA_BIN_PATH, "build", bootSrc.string(), "-o", bootC.string()});
+    ASSERT_EQ(bc.exitCode, 0) << bc.stderrText;
+    const ProcResult r1 = runCommand({bootNat.string()});
+    const ProcResult r2 = runCommand({bootSelf.string()});
+    const ProcResult rc = runCommand({bootC.string()});
+    ASSERT_EQ(r1.exitCode, 0) << r1.stderrText;
+    ASSERT_EQ(r2.exitCode, 0) << r2.stderrText;
+    ASSERT_EQ(rc.exitCode, 0) << rc.stderrText;
+    EXPECT_TRUE(r1.stderrText.empty()) << r1.stderrText;
+    EXPECT_TRUE(r2.stderrText.empty()) << r2.stderrText;
+    EXPECT_TRUE(rc.stderrText.empty()) << rc.stderrText;
+    EXPECT_EQ(rc.stdoutText, "boot_arr_bitcast_ok\n");
+    EXPECT_EQ(r1.stdoutText, rc.stdoutText);
+    EXPECT_EQ(r2.stdoutText, rc.stdoutText);
+}
+
 #endif
 
 } // namespace NativePerfParityDetail
