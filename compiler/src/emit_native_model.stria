@@ -287,6 +287,23 @@ pub struct CallGpArg {
     imm: u64,
 }
 
+pub const CALL_XMM_SPILL_F32: u8 = 0u8
+pub const CALL_XMM_SPILL_F64: u8 = 1u8
+pub const CALL_XMM_SPILL_SIMD128: u8 = 2u8
+pub const CALL_XMM_LOCAL_REG: u8 = 3u8
+pub const CALL_XMM_LOCAL_SLOT_F32: u8 = 4u8
+pub const CALL_XMM_LOCAL_SLOT_F64: u8 = 5u8
+pub const CALL_XMM_CONST_F32: u8 = 6u8
+pub const CALL_XMM_CONST_F64: u8 = 7u8
+
+@flat
+pub struct CallXmmArg {
+    kind: u8,
+    reg: u8,
+    slot: i32,
+    imm: u64,
+}
+
 @flat
 pub struct RuntimeLabels {
     start_lbl: u32,
@@ -381,6 +398,8 @@ pub struct RuntimeLabels {
     ro_false_off: u32,
     ro_f32_sign_off: u32,
     ro_f64_sign_off: u32,
+    ro_f32_abs_off: u32,
+    ro_f64_abs_off: u32,
     ro_f32_i32_min_off: u32,
     ro_f32_i32_max_off: u32,
     ro_f64_i32_min_off: u32,
@@ -459,6 +478,7 @@ pub struct NativeEmitter {
     last_emitted_tailcall: bool,
     cur_used_regs: Vec[u8],
     cur_unused_caller_gp: Vec[u8],
+    cur_unused_xmm: Vec[u8],
     cur_call_saved_xmm_regs: Vec[u8],
     cur_call_saved_xmm_slots: Vec[i32],
     cur_cold_call_saved_gp_regs: Vec[u8],
@@ -1588,6 +1608,35 @@ pub fn emit_load_const_float_xmm(inout em: NativeEmitter, is_f32: bool, bits: u6
         let off = add_rodata_f64_dedup(inout em, bits)
         x86_64.movsd_rip_rodata(inout em.cb, dst_xmm, off)
     }
+}
+
+// Returns a deduplicated 16-byte-aligned .rodata offset for the f32 absolute-value mask.
+pub fn ensure_rodata_f32_abs(inout em: NativeEmitter) -> u32 needs Alloc {
+    if em.rt.ro_f32_abs_off == x86_64.INVALID_POS {
+        let off = add_rodata_u128_pair(inout em, 0x7FFFFFFF7FFFFFFFu64, 0x7FFFFFFF7FFFFFFFu64)
+        em.rt.ro_f32_abs_off = off
+    }
+    em.rt.ro_f32_abs_off
+}
+
+// Returns a deduplicated 16-byte-aligned .rodata offset for the f64 absolute-value mask.
+pub fn ensure_rodata_f64_abs(inout em: NativeEmitter) -> u32 needs Alloc {
+    if em.rt.ro_f64_abs_off == x86_64.INVALID_POS {
+        let off = add_rodata_u128_pair(inout em, 0x7FFFFFFFFFFFFFFFu64, 0x7FFFFFFFFFFFFFFFu64)
+        em.rt.ro_f64_abs_off = off
+    }
+    em.rt.ro_f64_abs_off
+}
+
+// Returns true when the current function saves and restores reg across calls.
+pub fn xmm_reg_is_call_saved(in em: NativeEmitter, reg: u8) -> bool {
+    let n = Vec.len(em.cur_call_saved_xmm_regs)
+    for i in 0usize..n {
+        if em.cur_call_saved_xmm_regs[i] == reg {
+            return true
+        }
+    }
+    false
 }
 
 // Saves call-crossing allocated XMM registers to their frame save slots before a call.
@@ -3139,6 +3188,8 @@ pub fn new_native_emitter_for_os(
         ro_false_off: 0u32,
         ro_f32_sign_off: 0u32,
         ro_f64_sign_off: 0u32,
+        ro_f32_abs_off: x86_64.INVALID_POS,
+        ro_f64_abs_off: x86_64.INVALID_POS,
         ro_f32_i32_min_off: 0u32,
         ro_f32_i32_max_off: 0u32,
         ro_f64_i32_min_off: 0u32,
@@ -3304,6 +3355,7 @@ pub fn new_native_emitter_for_os(
         last_emitted_tailcall: false,
         cur_used_regs: Vec.[u8].with_capacity(5usize),
         cur_unused_caller_gp: Vec.[u8].with_capacity(6usize),
+        cur_unused_xmm: Vec.[u8].with_capacity(13usize),
         cur_call_saved_xmm_regs: Vec.[u8].with_capacity(8usize),
         cur_call_saved_xmm_slots: Vec.[i32].with_capacity(8usize),
         cur_cold_call_saved_gp_regs: Vec.[u8].with_capacity(4usize),

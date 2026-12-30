@@ -1813,7 +1813,7 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64Object(const ObjectPa
 
     uint64_t rodataOff = 0ULL;
     if (hasRodata) {
-        const auto offExp = checkedAlignUpU64(cursor, 8ULL);
+        const auto offExp = checkedAlignUpU64(cursor, 16ULL);
         if (!offExp) {
             return std::unexpected(offExp.error());
         }
@@ -1959,7 +1959,7 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64Object(const ObjectPa
     pushElf64Shdr(out, *shnTextExp, kShtProgbits, kShfAlloc | kShfExecinstr, 0ULL, textOff, textLen, 0U, 0U, 16ULL,
                   0ULL);
     if (hasRodata) {
-        pushElf64Shdr(out, *shnRodataExp, kShtProgbits, kShfAlloc, 0ULL, rodataOff, rodataLen, 0U, 0U, 8ULL, 0ULL);
+        pushElf64Shdr(out, *shnRodataExp, kShtProgbits, kShfAlloc, 0ULL, rodataOff, rodataLen, 0U, 0U, 16ULL, 0ULL);
     }
     if (hasData) {
         pushElf64Shdr(out, *shnDataExp, kShtProgbits, kShfAlloc | kShfWrite, 0ULL, dataOff, dataLen, 0U, 0U, 8ULL,

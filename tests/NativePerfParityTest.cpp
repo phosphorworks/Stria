@@ -8459,6 +8459,731 @@ fn main() -> i32 needs Alloc {
     }
 }
 
+TEST(NativePerfParityTest, ZeroSpillCleanupsAndInlineRegallocParity)
+{
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string());
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_inline_regalloc");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kSrc = R"(module inline_regalloc_test
+
+import std/io as io
+
+@flat @zero_pad
+struct WideItem {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+@flat @zero_pad
+struct Box2d {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+@flat @zero_pad
+struct PairState {
+    x: i64,
+    y: i64,
+}
+
+struct VecHolder {
+    out: Vec[u32],
+}
+
+fn clamp_axis(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        return lo - v
+    }
+    if v > hi {
+        return v - hi
+    }
+    0.0
+}
+
+fn box_dist_sq(px: f64, py: f64, in b: Box2d) -> f64 {
+    let dx = clamp_axis(px, b.x0, b.x1)
+    let dy = clamp_axis(py, b.y0, b.y1)
+    dx * dx + dy * dy
+}
+
+fn run_inline_float_loop(boxes: view [Box2d], px: f64, py: f64) -> f64 {
+    var acc = 0.0
+    var mark: u64 = 0x51a7a111u64
+    for i in 0usize..Slice.len(boxes) {
+        let d = box_dist_sq(px + f64.from(i) * 0.25, py - f64.from(i) * 0.125, in boxes[i])
+        acc = acc + d
+    }
+    mark = mark ^ 0x51a7a111u64
+    acc + f64.from(mark)
+}
+
+fn mut_and_read_struct(inout st: PairState, old_x: i64, k: i64) -> i64 {
+    st.x = st.x + k
+    st.y = st.y + old_x
+    old_x * 100i64 + st.x
+}
+
+fn mut_and_read_scalar(inout a: i64, old_a: i64) -> i64 {
+    a = a + 7i64
+    old_a * 10i64 + a
+}
+
+fn run_inout_alias_checks() -> i64 {
+    var st = PairState.{ x: 5i64, y: 10i64 }
+    var total: i64 = 0i64
+    for _ in 0usize..4usize {
+        let old_x = st.x
+        total = total + mut_and_read_struct(inout st, old_x, 3i64)
+    }
+    var v: i64 = 4i64
+    for _ in 0usize..3usize {
+        let old_v = v
+        total = total + mut_and_read_scalar(inout v, old_v)
+    }
+    total + st.x + st.y + v
+}
+
+fn ext_helper_const_and_float(inout st: PairState, scale: i64, bias: f64) -> f64 {
+    let prev = st.x
+    let next_v = prev * scale + 1i64
+    st.x = next_v
+    let f = f64.from(next_v) + bias
+    f * 0.5
+}
+
+fn run_ext_helper_loop() -> i64 {
+    var st = PairState.{ x: 2i64, y: 0i64 }
+    var acc = 0.0
+    for i in 0usize..5usize {
+        let b = f64.from(i) * 1.5
+        acc = acc + ext_helper_const_and_float(inout st, 3i64, b)
+    }
+    i64.trunc(acc * 10.0) + st.x
+}
+
+fn sink_slice_sum(s: view [u8]) -> u64 {
+    var acc: u64 = 0u64
+    for i in 0usize..Slice.len(s) {
+        acc = acc +% u64.from(s[i]) *% (u64.from(i) +% 1u64)
+    }
+    for _ in 0usize..1usize {
+        if Slice.len(s) > 1000usize {
+            acc = acc ^ 1u64
+        }
+    }
+    acc
+}
+
+fn sroa_slice_call_wrapper(a: view [u8], b: view [u8]) -> u64 {
+    let r0 = sink_slice_sum(a)
+    let r1 = sink_slice_sum(b)
+    var s: u64 = 0u64
+    for i in 0usize..Slice.len(a) {
+        s = s +% u64.from(a[i])
+    }
+    r0 +% r1 +% s
+}
+
+fn float_cycle_target(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64, extra: f64) -> f64 {
+    var acc = a * 1.0 + b * 2.0 + c * 3.0 + d * 4.0 + e * 5.0 + f * 6.0 + g * 7.0 + h * 8.0 + extra * 9.0
+    for _ in 0usize..2usize {
+        acc = acc + 0.125
+    }
+    acc
+}
+
+fn float_f32_target(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    var acc = a * 1.0f32 + b * 2.0f32 + c * 3.0f32 + d * 4.0f32
+    for _ in 0usize..2usize {
+        acc = acc + 0.25f32
+    }
+    acc
+}
+
+fn test_direct_xmm_marshal(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64, k: f64) -> i64 {
+    // Pass permuted register arguments, constants, and a stack-passed 9th float argument.
+    let r0 = float_cycle_target(b, a, d, c, f, e, h, g, k)
+    let r1 = float_cycle_target(h, g, f, e, d, c, b, a, 2.5)
+    let r2 = float_cycle_target(a, 0.0, c, -1.5, e, f, a + b, g, h)
+    let f0 = float_f32_target(1.5f32, -2.0f32, 0.0f32, 3.25f32)
+    i64.trunc((r0 + r1 + r2) * 8.0) + i64.trunc(f0 * 16.0f32)
+}
+
+fn high_pressure_inline_caller(seed: i64, fseed: f64) -> i64 {
+    let g0 = seed + 1i64
+    let g1 = seed + 2i64
+    let g2 = seed + 3i64
+    let g3 = seed + 4i64
+    let g4 = seed + 5i64
+    let g5 = seed + 6i64
+    let g6 = seed + 7i64
+    let g7 = seed + 8i64
+    let g8 = seed + 9i64
+    let g9 = seed + 10i64
+    let g10 = seed + 11i64
+    let g11 = seed + 12i64
+    let x0 = fseed + 1.0
+    let x1 = fseed + 2.0
+    let x2 = fseed + 3.0
+    let x3 = fseed + 4.0
+    let x4 = fseed + 5.0
+    let x5 = fseed + 6.0
+    let x6 = fseed + 7.0
+    let x7 = fseed + 8.0
+    let x8 = fseed + 9.0
+    let x9 = fseed + 10.0
+    let x10 = fseed + 11.0
+    let x11 = fseed + 12.0
+    let x12 = fseed + 13.0
+    let x13 = fseed + 14.0
+    let b = Box2d.{ x0: 1.0, y0: 2.0, x1: 5.0, y1: 6.0 }
+    let d0 = box_dist_sq(x0, x1, in b) + box_dist_sq(x12, x13, in b)
+    let gsum = g0 + g1 + g2 + g3 + g4 + g5 + g6 + g7 + g8 + g9 + g10 + g11
+    let xsum = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 + x9 + x10 + x11 + x12 + x13 + d0
+    gsum + i64.trunc(xsum * 4.0)
+}
+
+fn check_branch_stack_rhs_and_const_lhs(
+    a8: i8,
+    b8: i8,
+    u8a: u8,
+    u8b: u8,
+    a16: i16,
+    b16: i16,
+    u16a: u16,
+    u16b: u16,
+    a32: i32,
+    b32: i32,
+    u32a: u32,
+    u32b: u32,
+    a64: i64,
+    b64: i64,
+    u64a: u64,
+    u64b: u64,
+    inout io_lim: i64,
+) -> u64 {
+    var bits: u64 = 0u64
+    if a8 < b8 { bits = bits | 1u64 }
+    if u8a >= u8b { bits = bits | 2u64 }
+    if a16 <= b16 { bits = bits | 4u64 }
+    if u16a > u16b { bits = bits | 8u64 }
+    if a32 < b32 { bits = bits | 16u64 }
+    if u32a > u32b { bits = bits | 32u64 }
+    if a64 < b64 { bits = bits | 64u64 }
+    if u64a >= u64b { bits = bits | 128u64 }
+    if a64 < io_lim { bits = bits | 256u64 }
+    if io_lim >= b64 { bits = bits | 512u64 }
+
+    // Constant LHS binary expressions: commutative and non-commutative.
+    let c_add = 4096u64 +% (u64a & 255u64)
+    let c_sub = 10000u64 -% (u64b & 255u64)
+    let c_mul = 3u64 *% (u64a & 15u64)
+    let c_shl = 1u64 << (u64a & 7u64)
+    let c_shr = 0x80000000u64 >> (u64b & 7u64)
+    let c_and = 0xFF00u64 & u64a
+    let c_or = 0x0055u64 | (u64b & 0xFFu64)
+    let c_xor = 0xAAAAu64 ^ (u64a & 0xFFFFu64)
+    let c_cmp: u64 = if (-10i32 < a32) and (100u32 >= u32b) { 1u64 } else { 0u64 }
+    let c_sat = 250u8 +| u8a
+    let c_ssub = 5u8 -| u8b
+    let c_div = 1000u64 / ((u64a & 7u64) + 1u64)
+    let c_rem = 1000u64 % ((u64b & 7u64) + 1u64)
+    io_lim = io_lim + 1i64
+    bits ^ c_add ^ c_sub ^ c_mul ^ c_shl ^ c_shr ^ c_and ^ c_or ^ c_xor ^ c_cmp ^ u64.from(c_sat) ^ u64.from(c_ssub) ^ c_div ^ c_rem
+}
+
+fn simd_floor_gp_helper(a: u64, b: u64, c: u64, v: f32x4) -> u64 {
+    let fl = vec.floor(v)
+    let lane0 = bitcast.[u32](fl.x)
+    (a *% 5u64) +% (b *% 3u64) +% c +% u64.from(lane0)
+}
+
+fn simd_round_f64_gp_helper(a: u64, b: u64, v: f64x2) -> u64 {
+    let rd = vec.round(v)
+    let lane0 = bitcast.[u64](rd.x)
+    (a ^ (b *% 7u64)) +% lane0
+}
+
+fn run_simd_round_inline_loop(n: u64) -> u64 {
+    var acc: u64 = 0u64
+    var live_a: u64 = 0x123456789ABCDEF0u64
+    var live_b: u64 = 0x0FEDCBA987654321u64
+    var live_c: u64 = 0x13579BDF2468ACE0u64
+    for i in 0u64..n {
+        let vf = f32x4.new(f32.from(i) + 0.75f32, -1.25f32, 2.5f32, 3.9f32)
+        let vd = f64x2.new(f64.from(i) + 0.6, -2.4)
+        let r0 = simd_floor_gp_helper(live_a +% i, live_b ^ i, live_c +% 11u64, vf)
+        let r1 = simd_round_f64_gp_helper(live_a ^ r0, live_b +% i, vd)
+        acc = acc +% r0 +% r1 +% live_a +% live_b +% live_c
+        live_a = live_a +% 17u64
+        live_b = live_b +% 29u64
+        live_c = live_c +% 43u64
+    }
+    acc
+}
+
+fn classic_five_param_with_struct(a: i64, b: i64, c: i64, d: i64, s: PairState) -> i64 {
+    (a *% 3i64) +% (b *% 5i64) +% (c *% 7i64) +% (d *% 11i64) +% s.x +% (s.y *% 13i64)
+}
+
+fn run_five_param_struct_inline_loop(n: i64) -> i64 {
+    var acc: i64 = 0i64
+    var st = PairState.{ x: 19i64, y: -23i64 }
+    for i in 0i64..n {
+        st.x = st.x +% i
+        st.y = st.y -% 3i64
+        acc = acc +% classic_five_param_with_struct(i +% 1i64, i *% 2i64 +% 3i64, i *% 3i64 +% 5i64, i *% 4i64 +% 7i64, st)
+        acc = acc +% classic_five_param_with_struct(i +% 9i64, i +% 13i64, i +% 17i64, i +% 21i64, PairState.{ x: i +% 2i64, y: i *% 5i64 })
+    }
+    acc
+}
+
+fn vec_push_helper(x: u32) -> u32 {
+    var r = x *% 3u32 +% 7u32
+    for _ in 0usize..2usize {
+        r = r ^ 0x5Au32
+    }
+    r
+}
+
+fn test_vec_push_and_iv(sib_src: view [u32], wide_src: view [WideItem], limit: usize) -> u64 needs Alloc {
+    var out = Vec.[u32].with_capacity(16usize)
+    var holder = VecHolder.{ out: Vec.[u32].with_capacity(16usize) }
+    var acc: u64 = 0u64
+
+    // Unproven SIB loop must not allocate or update a stack-spilled IV pointer.
+    var m0: u64 = 0x51a7b222u64
+    for i in 0usize..limit {
+        acc = acc +% u64.from(sib_src[i])
+    }
+    m0 = m0 ^ 0x51a7b222u64
+
+    for i in 0usize..limit {
+        let v = sib_src[i]
+        Vec.push(inout out, v +% 1u32)
+        Vec.push(inout holder.out, vec_push_helper(v))
+        Vec.push(inout out, u32.trunc(Vec.len(holder.out)))
+    }
+
+    // Proven non-SIB 24-byte struct loop.
+    for i in 0usize..Slice.len(wide_src) {
+        acc = acc +% wide_src[i].a +% wide_src[i].b +% wide_src[i].c
+    }
+
+    // Repeated field load and reg+imm GVN expressions.
+    var st = PairState.{ x: 11i64, y: 29i64 }
+    for i in 0usize..Vec.len(out) {
+        let fsum = st.x + st.x + st.y + st.y
+        let idx_p = (i +% 1usize) ^ (i +% 1usize)
+        acc = acc +% u64.from(out[i]) +% bitcast.[u64](fsum) +% u64.from(idx_p)
+    }
+    for i in 0usize..Vec.len(holder.out) {
+        acc = acc +% u64.from(holder.out[i])
+    }
+    acc ^ m0
+}
+
+fn main() -> i32 needs Alloc {
+    var boxes: [Box2d; 4] = [
+        Box2d.{ x0: 0.0, y0: 0.0, x1: 2.0, y1: 2.0 },
+        Box2d.{ x0: -3.0, y0: 1.0, x1: -1.0, y1: 4.0 },
+        Box2d.{ x0: 5.0, y0: -2.0, x1: 8.0, y1: 1.0 },
+        Box2d.{ x0: -1.0, y0: -5.0, x1: 3.0, y1: -2.0 },
+    ]
+    io.println(i64.trunc(run_inline_float_loop(Slice.as_view(boxes), 1.5, -0.5) * 100.0))
+    io.println(run_inout_alias_checks())
+    io.println(run_ext_helper_loop())
+
+    var b0: [u8; 6] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8]
+    var b1: [u8; 4] = [7u8, 8u8, 9u8, 10u8]
+    io.println(sroa_slice_call_wrapper(Slice.as_view(b0), Slice.as_view(b1)))
+    io.println(test_direct_xmm_marshal(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.5))
+    io.println(high_pressure_inline_caller(17i64, 2.25))
+
+    var lim: i64 = -5i64
+    let r_b0 = check_branch_stack_rhs_and_const_lhs(
+        -128i8, 127i8, 250u8, 10u8,
+        -30000i16, 1234i16, 65000u16, 100u16,
+        -50i32, 40i32, 0x80000005u32, 99u32,
+        -100i64, -20i64, 0x8000000000000005u64, 0x7FFFFFFFFFFFFFFFu64,
+        inout lim,
+    )
+    io.println(r_b0)
+    io.println(lim)
+
+    var sib_arr: [u32; 5] = [3u32, 9u32, 27u32, 81u32, 243u32]
+    var wide_arr: [WideItem; 3] = [
+        WideItem.{ a: 1u64, b: 2u64, c: 3u64 },
+        WideItem.{ a: 10u64, b: 20u64, c: 30u64 },
+        WideItem.{ a: 100u64, b: 200u64, c: 300u64 },
+    ]
+    io.println(test_vec_push_and_iv(Slice.as_view(sib_arr), Slice.as_view(wide_arr), 5usize))
+    io.println(run_simd_round_inline_loop(6u64))
+    io.println(run_five_param_struct_inline_loop(6i64))
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "inline_regalloc.stria";
+    const auto natBin = guard.path() / "inline_regalloc_nat";
+    const auto dbgBin = guard.path() / "inline_regalloc_dbg";
+    const auto cBin = guard.path() / "inline_regalloc_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult natBuild =
+            runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+        EXPECT_TRUE(natBuild.stderrText.empty()) << natBuild.stderrText;
+
+        const ProcResult dbgBuild =
+            runCommand({selfHost->native.string(), "build-native", "-g", srcPath.string(), "-o", dbgBin.string()});
+        ASSERT_EQ(dbgBuild.exitCode, 0) << dbgBuild.stderrText;
+        EXPECT_TRUE(dbgBuild.stderrText.empty()) << dbgBuild.stderrText;
+    }
+
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult dbgRun = runCommand({dbgBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(dbgRun.exitCode, 0) << dbgRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    ASSERT_FALSE(cRun.stdoutText.empty());
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+    EXPECT_EQ(dbgRun.stdoutText, cRun.stdoutText);
+
+    // Verify constant-LHS checked overflow still traps identically to C11.
+    constexpr std::string_view kOvfSrc = R"(module const_lhs_ovf
+fn main() -> i32 {
+    var x: i64 = 1i64
+    x = x + 0i64
+    let y = 9223372036854775807i64 + x
+    i32.trunc(y)
+}
+)";
+    const auto ovfSrc = guard.path() / "const_lhs_ovf.stria";
+    const auto ovfBin = guard.path() / "const_lhs_ovf_nat";
+    const auto ovfCBin = guard.path() / "const_lhs_ovf_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(ovfSrc, kOvfSrc));
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult ovfBuild =
+            runCommand({selfHost->native.string(), "build-native", ovfSrc.string(), "-o", ovfBin.string()});
+        ASSERT_EQ(ovfBuild.exitCode, 0) << ovfBuild.stderrText;
+        EXPECT_TRUE(ovfBuild.stderrText.empty()) << ovfBuild.stderrText;
+    }
+    const ProcResult ovfCBuild = runCommand({STRIA_BIN_PATH, "build", ovfSrc.string(), "-o", ovfCBin.string()});
+    ASSERT_EQ(ovfCBuild.exitCode, 0) << ovfCBuild.stderrText;
+
+    const ProcResult ovfRun = runCommand({ovfBin.string()});
+    const ProcResult ovfCRun = runCommand({ovfCBin.string()});
+    EXPECT_NE(ovfRun.exitCode, 0);
+    EXPECT_NE(ovfRun.stderrText.find("overflow"), std::string::npos) << ovfRun.stderrText;
+    EXPECT_NE(ovfCRun.exitCode, 0);
+    EXPECT_NE(ovfCRun.stderrText.find("overflow"), std::string::npos) << ovfCRun.stderrText;
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", natBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+
+        // Verify nested float inline loop emits zero calls and zero float spills or reloads to [rbp-...].
+        const size_t fStart = disRes.stdoutText.find("0x51a7a111");
+        ASSERT_NE(fStart, std::string::npos);
+        const size_t fEnd = disRes.stdoutText.find("0x51a7a111", fStart + 10U);
+        ASSERT_NE(fEnd, std::string::npos);
+        const std::string_view floatLoop(disRes.stdoutText.data() + fStart, fEnd - fStart);
+        EXPECT_EQ(floatLoop.find("\tcall"), std::string_view::npos) << floatLoop;
+        EXPECT_EQ(floatLoop.find(" call "), std::string_view::npos) << floatLoop;
+        size_t linePos = 0U;
+        while (linePos < floatLoop.size()) {
+            const size_t nl = floatLoop.find('\n', linePos);
+            const std::string_view line =
+                (nl == std::string_view::npos) ? floatLoop.substr(linePos) : floatLoop.substr(linePos, nl - linePos);
+            const bool hasFloatMove =
+                (line.find("movsd") != std::string_view::npos) || (line.find("movss") != std::string_view::npos);
+            if (hasFloatMove) {
+                EXPECT_EQ(line.find("[rbp-"), std::string_view::npos) << "unexpected float spill or reload: " << line;
+            }
+            if (nl == std::string_view::npos) {
+                break;
+            }
+            linePos = nl + 1U;
+        }
+        EXPECT_NE(floatLoop.find("xmm15"), std::string_view::npos) << floatLoop;
+
+        // Verify unproven SIB loop emits no dead stack-spilled IV pointer update.
+        const size_t ivStart = disRes.stdoutText.find("0x51a7b222");
+        ASSERT_NE(ivStart, std::string::npos);
+        const size_t ivEnd = disRes.stdoutText.find("0x51a7b222", ivStart + 10U);
+        ASSERT_NE(ivEnd, std::string::npos);
+        const std::string_view ivLoop(disRes.stdoutText.data() + ivStart, ivEnd - ivStart);
+        EXPECT_EQ(ivLoop.find("add    QWORD PTR [rbp-"), std::string_view::npos) << ivLoop;
+        EXPECT_EQ(ivLoop.find(",0x4\n"), std::string_view::npos) << ivLoop;
+    }
+}
+
+TEST(NativePerfParityTest, ConstantUnsignedDivRemMagicAndFloatAbsSseParity)
+{
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string());
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_div_abs");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kSrc = R"(module div_abs_test
+
+import std/io as io
+import std/traits as traits
+
+fn check_div_u32(x: u32, d: u32, q: u32, r: u32) -> u64 {
+    let eq = x / d
+    let er = x % d
+    if (q != eq) or (r != er) {
+        return 1u64
+    }
+    0u64
+}
+
+fn magic_div_rem_u32_window(x: u32) -> u64 {
+    var m: u64 = 0x51a7d333u64
+    let q3 = x / 3u32
+    let r3 = x % 3u32
+    let q7 = x / 7u32
+    let r7 = x % 7u32
+    let qh = x / 0x80000001u32
+    let rh = x % 0x80000001u32
+    m = m ^ 0x51a7d333u64
+    (u64.from(q3) +% u64.from(r3) +% u64.from(q7) +% u64.from(r7) +% u64.from(qh) +% u64.from(rh)) ^ m
+}
+
+fn verify_u32_all_divisors(x: u32) -> u64 {
+    var bad: u64 = 0u64
+    bad = bad + check_div_u32(x, 3u32, x / 3u32, x % 3u32)
+    bad = bad + check_div_u32(x, 5u32, x / 5u32, x % 5u32)
+    bad = bad + check_div_u32(x, 7u32, x / 7u32, x % 7u32)
+    bad = bad + check_div_u32(x, 9u32, x / 9u32, x % 9u32)
+    bad = bad + check_div_u32(x, 10u32, x / 10u32, x % 10u32)
+    bad = bad + check_div_u32(x, 11u32, x / 11u32, x % 11u32)
+    bad = bad + check_div_u32(x, 13u32, x / 13u32, x % 13u32)
+    bad = bad + check_div_u32(x, 17u32, x / 17u32, x % 17u32)
+    bad = bad + check_div_u32(x, 19u32, x / 19u32, x % 19u32)
+    bad = bad + check_div_u32(x, 100u32, x / 100u32, x % 100u32)
+    bad = bad + check_div_u32(x, 255u32, x / 255u32, x % 255u32)
+    bad = bad + check_div_u32(x, 65535u32, x / 65535u32, x % 65535u32)
+    bad = bad + check_div_u32(x, 0x7FFFFFFFu32, x / 0x7FFFFFFFu32, x % 0x7FFFFFFFu32)
+    bad = bad + check_div_u32(x, 0x80000001u32, x / 0x80000001u32, x % 0x80000001u32)
+    bad = bad + check_div_u32(x, 0xFFFFFFFEu32, x / 0xFFFFFFFEu32, x % 0xFFFFFFFEu32)
+    bad = bad + check_div_u32(x, 0xFFFFFFFFu32, x / 0xFFFFFFFFu32, x % 0xFFFFFFFFu32)
+    bad
+}
+
+fn verify_narrow_div_rem() -> u64 {
+    var bad: u64 = 0u64
+    var dyn3_8: u8 = 3u8
+    var dyn7_8: u8 = 7u8
+    var dyn10_16: u16 = 10u16
+    var dyn255_16: u16 = 255u16
+    dyn3_8 = dyn3_8 +% 0u8
+    dyn7_8 = dyn7_8 +% 0u8
+    dyn10_16 = dyn10_16 +% 0u16
+    dyn255_16 = dyn255_16 +% 0u16
+    for i in 0u32..256u32 {
+        let b = u8.trunc(i)
+        if ((b / 3u8) != (b / dyn3_8)) or ((b % 3u8) != (b % dyn3_8)) { bad = bad + 1u64 }
+        if ((b / 7u8) != (b / dyn7_8)) or ((b % 7u8) != (b % dyn7_8)) { bad = bad + 1u64 }
+    }
+    var w_vals: [u16; 8] = [0u16, 1u16, 9u16, 10u16, 254u16, 255u16, 65534u16, 65535u16]
+    for i in 0usize..8usize {
+        let w = w_vals[i]
+        if ((w / 10u16) != (w / dyn10_16)) or ((w % 10u16) != (w % dyn10_16)) { bad = bad + 1u64 }
+        if ((w / 255u16) != (w / dyn255_16)) or ((w % 255u16) != (w % dyn255_16)) { bad = bad + 1u64 }
+    }
+    bad
+}
+
+fn sse_abs_f32_window(x: f32) -> f32 {
+    var m: u64 = 0x51a7e444u64
+    let a0 = bitcast.[f32](bitcast.[u32](x) & 0x7FFFFFFFu32)
+    let a1 = bitcast.[f32](0x7FFFFFFFu32 & bitcast.[u32](x))
+    let a2 = f32.from_bits(f32.to_bits(x) & 0x7FFFFFFFu32)
+    let a3 = f32.abs(x)
+    m = m ^ 0x51a7e444u64
+    a0 + a1 + a2 + a3 + f32.from(m)
+}
+
+fn sse_abs_f64_window(x: f64) -> f64 {
+    var m: u64 = 0x51a7f555u64
+    let a0 = bitcast.[f64](bitcast.[u64](x) & 0x7FFFFFFFFFFFFFFFu64)
+    let a1 = bitcast.[f64](0x7FFFFFFFFFFFFFFFu64 & bitcast.[u64](x))
+    let a2 = f64.from_bits(f64.to_bits(x) & 0x7FFFFFFFFFFFFFFFu64)
+    let a3 = f64.abs(x)
+    m = m ^ 0x51a7f555u64
+    a0 + a1 + a2 + a3 + f64.from(m)
+}
+
+fn check_f32_abs_bits(raw: u32) -> u32 {
+    let x = bitcast.[f32](raw)
+    let r0 = bitcast.[u32](bitcast.[f32](bitcast.[u32](x) & 0x7FFFFFFFu32))
+    let r1 = bitcast.[u32](bitcast.[f32](0x7FFFFFFFu32 & bitcast.[u32](x)))
+    let r2 = f32.to_bits(f32.from_bits(f32.to_bits(x) & 0x7FFFFFFFu32))
+    let r3 = f32.to_bits(f32.abs(x))
+    let rn = bitcast.[u32](bitcast.[f32](bitcast.[u32](x) ^ 0x80000000u32))
+    let ru = bitcast.[u32](-x)
+    let exp_abs = raw & 0x7FFFFFFFu32
+    let exp_neg = raw ^ 0x80000000u32
+    if (r0 != exp_abs) or (r1 != exp_abs) or (r2 != exp_abs) or (r3 != exp_abs) or (rn != exp_neg) or (ru != exp_neg) {
+        return 1u32
+    }
+    0u32
+}
+
+fn check_f64_abs_bits(raw: u64) -> u64 {
+    let x = bitcast.[f64](raw)
+    let r0 = bitcast.[u64](bitcast.[f64](bitcast.[u64](x) & 0x7FFFFFFFFFFFFFFFu64))
+    let r1 = bitcast.[u64](bitcast.[f64](0x7FFFFFFFFFFFFFFFu64 & bitcast.[u64](x)))
+    let r2 = f64.to_bits(f64.from_bits(f64.to_bits(x) & 0x7FFFFFFFFFFFFFFFu64))
+    let r3 = f64.to_bits(f64.abs(x))
+    let rn = bitcast.[u64](bitcast.[f64](bitcast.[u64](x) ^ 0x8000000000000000u64))
+    let ru = bitcast.[u64](-x)
+    let exp_abs = raw & 0x7FFFFFFFFFFFFFFFu64
+    let exp_neg = raw ^ 0x8000000000000000u64
+    if (r0 != exp_abs) or (r1 != exp_abs) or (r2 != exp_abs) or (r3 != exp_abs) or (rn != exp_neg) or (ru != exp_neg) {
+        return 1u64
+    }
+    0u64
+}
+
+fn main() -> i32 {
+    var xs: [u32; 28] = [
+        0u32, 1u32, 2u32, 3u32, 4u32, 6u32, 7u32, 8u32,
+        9u32, 10u32, 11u32, 18u32, 19u32, 20u32, 254u32, 255u32,
+        256u32, 65534u32, 65535u32, 65536u32, 0x7FFFFFFEu32, 0x7FFFFFFFu32,
+        0x80000000u32, 0x80000001u32, 0x80000002u32, 0xFFFFFFFDu32, 0xFFFFFFFEu32, 0xFFFFFFFFu32,
+    ]
+    var bad: u64 = verify_narrow_div_rem()
+    var sum: u64 = 0u64
+    for i in 0usize..28usize {
+        let x = xs[i]
+        bad = bad + verify_u32_all_divisors(x)
+        sum = sum +% magic_div_rem_u32_window(x)
+    }
+    // Check tightest remainder points near 2^32 for d=7 (4294967291 = 7*613566755 + 6) and d=3.
+    bad = bad + verify_u32_all_divisors(4294967290u32)
+    bad = bad + verify_u32_all_divisors(4294967291u32)
+    bad = bad + verify_u32_all_divisors(4294967292u32)
+
+    var f32_cases: [u32; 8] = [
+        0x00000000u32, 0x80000000u32, 0xBFC00000u32, 0x3FC00000u32,
+        0xFF800000u32, 0x7F800000u32, 0x80000001u32, 0xFFC01234u32,
+    ]
+    for i in 0usize..8usize {
+        bad = bad + u64.from(check_f32_abs_bits(f32_cases[i]))
+    }
+    var f64_cases: [u64; 8] = [
+        0x0000000000000000u64, 0x8000000000000000u64, 0xBFF8000000000000u64, 0x3FF8000000000000u64,
+        0xFFF0000000000000u64, 0x7FF0000000000000u64, 0x8000000000000001u64, 0xFFF8000012345678u64,
+    ]
+    for i in 0usize..8usize {
+        bad = bad + check_f64_abs_bits(f64_cases[i])
+    }
+
+    let w32 = sse_abs_f32_window(-1.5f32)
+    let w64 = sse_abs_f64_window(-2.25)
+    io.println(bad)
+    io.println(sum)
+    io.println(i64.trunc(w32 * 4.0f32))
+    io.println(i64.trunc(w64 * 4.0))
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "div_abs.stria";
+    const auto natBin = guard.path() / "div_abs_nat";
+    const auto dbgBin = guard.path() / "div_abs_dbg";
+    const auto cBin = guard.path() / "div_abs_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult natBuild =
+            runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+        EXPECT_TRUE(natBuild.stderrText.empty()) << natBuild.stderrText;
+
+        const ProcResult dbgBuild =
+            runCommand({selfHost->native.string(), "build-native", "-g", srcPath.string(), "-o", dbgBin.string()});
+        ASSERT_EQ(dbgBuild.exitCode, 0) << dbgBuild.stderrText;
+        EXPECT_TRUE(dbgBuild.stderrText.empty()) << dbgBuild.stderrText;
+    }
+
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult dbgRun = runCommand({dbgBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(dbgRun.exitCode, 0) << dbgRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    ASSERT_FALSE(cRun.stdoutText.empty());
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+    EXPECT_EQ(dbgRun.stdoutText, cRun.stdoutText);
+    EXPECT_EQ(natRun.stdoutText.rfind("0\n", 0U), 0U) << natRun.stdoutText;
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", natBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+
+        // Constant unsigned 32-bit div/rem must emit zero div instructions.
+        const size_t dStart = disRes.stdoutText.find("0x51a7d333");
+        ASSERT_NE(dStart, std::string::npos);
+        const size_t dEnd = disRes.stdoutText.find("0x51a7d333", dStart + 10U);
+        ASSERT_NE(dEnd, std::string::npos);
+        const std::string_view divWin(disRes.stdoutText.data() + dStart, dEnd - dStart);
+        EXPECT_EQ(divWin.find("\tdiv"), std::string_view::npos) << divWin;
+        EXPECT_EQ(divWin.find(" div "), std::string_view::npos) << divWin;
+        EXPECT_EQ(divWin.find("\tcall"), std::string_view::npos) << divWin;
+        EXPECT_EQ(divWin.find(" call "), std::string_view::npos) << divWin;
+
+        // Float abs must emit andps/andpd directly without movd/movq domain crossings.
+        const size_t a32Start = disRes.stdoutText.find("0x51a7e444");
+        ASSERT_NE(a32Start, std::string::npos);
+        const size_t a32End = disRes.stdoutText.find("0x51a7e444", a32Start + 10U);
+        ASSERT_NE(a32End, std::string::npos);
+        const std::string_view abs32Win(disRes.stdoutText.data() + a32Start, a32End - a32Start);
+        EXPECT_NE(abs32Win.find("andps"), std::string_view::npos) << abs32Win;
+        EXPECT_EQ(abs32Win.find("movd "), std::string_view::npos) << abs32Win;
+        EXPECT_EQ(abs32Win.find("\tcall"), std::string_view::npos) << abs32Win;
+        EXPECT_EQ(abs32Win.find(" call "), std::string_view::npos) << abs32Win;
+
+        const size_t a64Start = disRes.stdoutText.find("0x51a7f555");
+        ASSERT_NE(a64Start, std::string::npos);
+        const size_t a64End = disRes.stdoutText.find("0x51a7f555", a64Start + 10U);
+        ASSERT_NE(a64End, std::string::npos);
+        const std::string_view abs64Win(disRes.stdoutText.data() + a64Start, a64End - a64Start);
+        EXPECT_NE(abs64Win.find("andpd"), std::string_view::npos) << abs64Win;
+        EXPECT_EQ(abs64Win.find("movq "), std::string_view::npos) << abs64Win;
+        EXPECT_EQ(abs64Win.find("\tcall"), std::string_view::npos) << abs64Win;
+        EXPECT_EQ(abs64Win.find(" call "), std::string_view::npos) << abs64Win;
+    }
+}
+
 #endif
 
 } // namespace NativePerfParityDetail

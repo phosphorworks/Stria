@@ -4222,7 +4222,7 @@ void verifyElf64RelocatableObject(const std::filesystem::path& objPath, uint16_t
             sawRodata = true;
             EXPECT_EQ(shType, 1U);
             EXPECT_EQ(shFlags, 2ULL); // SHF_ALLOC
-            EXPECT_EQ(shAlign, 8ULL);
+            EXPECT_EQ(shAlign, 16ULL);
         } else if (name == ".note.GNU-stack") {
             sawNoteGnuStack = true;
             EXPECT_EQ(shType, 1U);
