@@ -17089,6 +17089,10 @@ fn emit_expr(
             }
         }
         let sl = types.struct_layout_of(sr.types, ty)
+        if (!sl.valid) or (Vec.len(sl.fields) != fn_count) {
+            emit_native_model.fail_native(inout em, ast.span_of(pool, id), "native backend does not support structs without concrete layout", inout diags)
+            return false
+        }
         if can_dest_s {
             if !all_dense {
                 emit_dest_addr_to_reg(inout em, x86_64.RDI, hint_mode, hint_slot, hint_off)
@@ -26553,4 +26557,36 @@ test "parallel native emitter produces deterministic ELF64 with rodata drop task
     for bi in 0usize..Vec.len(dyn1) {
         assert(dyn1[bi] == dyn2[bi])
     }
+
+    // Verify structs containing Table fields fail cleanly with E_EMIT_NATIVE in parallel waves.
+    var tbl_src = String.with_capacity(8192usize)
+    String.push_str(inout tbl_src, "module nat_par_tbl\ntable Slot { tag: u64 }\nstruct BoxedTable { slots: Table[Slot], count: i32 }\n")
+    for i in 0u32..20u32 {
+        let f = String.fmt(
+            "fn make_bt_{}(n: i32) -> BoxedTable needs Alloc {{\n    BoxedTable.{{ slots: Slot.new(4usize), count: n +% {} }}\n}}\n",
+            i,
+            i,
+        )
+        String.push_str(inout tbl_src, String.as_str(f))
+    }
+    String.push_str(inout tbl_src, "fn main() -> i32 needs Alloc {\n    var acc: i32 = 0\n")
+    for i in 0u32..20u32 {
+        let cs = String.fmt("    let b_{} = make_bt_{}({})\n    acc = acc +% b_{}.count\n", i, i, i, i)
+        String.push_str(inout tbl_src, String.as_str(cs))
+    }
+    String.push_str(inout tbl_src, "    acc\n}\n")
+
+    var tsm = source.new()
+    var tstrings = intern.new()
+    var tdiags = diag.new()
+    var tpool = ast.new()
+    let tprog = modules.program_from_single_source("nat_par_tbl.stria", String.as_str(tbl_src), false, inout tsm, inout tstrings, inout tpool, inout tdiags)
+    assert(!diag.has_errors(tdiags))
+    let tsr = sema.check_program(inout tpool, tprog, inout tstrings, inout tdiags)
+    assert(!diag.has_errors(tdiags))
+    let topts = default_native_link_options()
+    let telf = emit_program_native_elf64_with_options_sm_filtered_parallel(tpool, tstrings, tsr, tsm, topts, inout tdiags)
+    assert(Vec.len(telf) == 0usize)
+    assert(diag.has_errors(tdiags))
+    assert(diag.has_code(tdiags, "E_EMIT_NATIVE"))
 }
