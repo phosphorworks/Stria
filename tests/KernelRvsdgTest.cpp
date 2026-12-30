@@ -1235,10 +1235,10 @@ fn main() {}
 
         const auto uEnum = checkKernelRvsdgSource(R"(
 module m
-enum Tag { A, B }
+enum Tag { A(u32), B }
 @compute
 fn k(gid: u32, dst: view mut [u32]) {
-    let t = Tag.A
+    let t = Tag.A(1u32)
     let _ = t
     dst[gid] = gid
 }

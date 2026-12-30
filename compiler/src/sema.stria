@@ -616,7 +616,7 @@ fn check_stmt(
         } else {
             types.TY_ERROR
         }
-        if (!ck.in_kernel) and (annot != types.TY_ERROR) and types.contains_shader_only_handle_cached(inout ck.out[0usize].types, annot) {
+        if (!in_shader_context(ck)) and (annot != types.TY_ERROR) and types.contains_shader_only_handle_cached(inout ck.out[0usize].types, annot) {
             diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, ty_node), "shader handle or Uniform type is only allowed as a shader parameter")
         }
         let init_ty = check_expr(inout ck, pool, prog, init, annot, inout strings, inout diags)
@@ -624,7 +624,7 @@ fn check_stmt(
             sema_model.check_assignable(ck, annot, init_ty, ast.span_of(pool, init), "'let' initializer", strings, inout diags)
         }
         let final_ty = if annot != types.TY_ERROR { annot } else { init_ty }
-        if ck.in_kernel and (final_ty != types.TY_ERROR) and sema_decls.contains_shader_only_handle(ck.out[0usize].types, final_ty) {
+        if in_shader_context(ck) and (final_ty != types.TY_ERROR) and sema_decls.contains_shader_only_handle(ck.out[0usize].types, final_ty) {
             diag.error(inout diags, "E_SEMA_KERNEL_ILLEGAL_TYPE", sp, "shader functions forbid local shader handle or Uniform type")
         }
         sema_ownership.consume_value_if_affine(inout ck, pool, init, strings, inout diags)
@@ -680,6 +680,8 @@ fn check_stmt(
                     diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@workgroup' takes no arguments")
                 }
                 is_workgroup_var = true
+            } else if aname == "spec_const" {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, attr), "'@spec_const' is only valid on top-level 'const' declarations")
             } else {
                 diag.error(inout diags, "E_SEMA_UNKNOWN_ATTR", ast.span_of(pool, attr), "unsupported statement attribute")
             }
@@ -721,7 +723,7 @@ fn check_stmt(
             sema_model.set_node(inout ck, stmt, annot, sema_model.TGT_LOCAL, lid)
             return types.TY_UNIT
         }
-        if (!ck.in_kernel) and (annot != types.TY_ERROR) and types.contains_shader_only_handle_cached(inout ck.out[0usize].types, annot) {
+        if (!in_shader_context(ck)) and (annot != types.TY_ERROR) and types.contains_shader_only_handle_cached(inout ck.out[0usize].types, annot) {
             diag.error(inout diags, "E_SEMA_GPU_STAGE", ast.span_of(pool, ty_node), "shader handle or Uniform type is only allowed as a shader parameter")
         }
         let init_ty = check_expr(inout ck, pool, prog, init, annot, inout strings, inout diags)
@@ -729,7 +731,7 @@ fn check_stmt(
             sema_model.check_assignable(ck, annot, init_ty, ast.span_of(pool, init), "'var' initializer", strings, inout diags)
         }
         let final_ty = if annot != types.TY_ERROR { annot } else { init_ty }
-        if ck.in_kernel and (final_ty != types.TY_ERROR) and sema_decls.contains_shader_only_handle(ck.out[0usize].types, final_ty) {
+        if in_shader_context(ck) and (final_ty != types.TY_ERROR) and sema_decls.contains_shader_only_handle(ck.out[0usize].types, final_ty) {
             diag.error(inout diags, "E_SEMA_KERNEL_ILLEGAL_TYPE", sp, "shader functions forbid local shader handle or Uniform type")
         }
         sema_ownership.consume_value_if_affine(inout ck, pool, init, strings, inout diags)
@@ -1581,6 +1583,14 @@ fn check_ident_expr(
 
     match sema_model.find_fn_in_env(ck.envs[m], sym) {
         .Some(fidx) => {
+            if ck.out[0usize].fns[usize.from(fidx)].is_kernel {
+                diag.error(inout diags, "E_SEMA_KERNEL_DIRECT_CALL", sp, "cannot use shader function as a function value")
+                return types.TY_ERROR
+            }
+            if ck.out[0usize].fns[usize.from(fidx)].has_shader_handle_param {
+                diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "cannot use shader helper function with descriptor or 'Uniform' parameters as a function value")
+                return types.TY_ERROR
+            }
             let fty = make_fn_type_from_fn_info(inout ck, fidx)
             sema_model.set_node(inout ck, expr, fty, sema_model.TGT_FN_VALUE, fidx)
             return fty
@@ -2997,7 +3007,7 @@ fn check_expr_inner(
         } else {
             sema_decls.DescriptorParamShape.{ is_descriptor: false, kind: 0u8, handle_type: types.TY_ERROR, array_kind: sema_model.DESC_ARRAY_NONE, array_len: 0u64, is_mut_runtime: false }
         }
-        let is_desc_arr = ck.in_kernel and base_desc.is_descriptor and (base_desc.array_kind != sema_model.DESC_ARRAY_NONE)
+        let is_desc_arr = in_shader_context(ck) and base_desc.is_descriptor and (base_desc.array_kind != sema_model.DESC_ARRAY_NONE)
         let exp_idx = if is_desc_arr { types.TY_U32 } else { types.TY_USIZE }
         let it = check_expr(inout ck, pool, prog, idx_node, exp_idx, inout strings, inout diags)
         if is_desc_arr {
@@ -3218,6 +3228,14 @@ fn check_field_expr(
                 }
                 match sema_model.find_fn_in_env(ck.envs[usize.from(tmod)], fname) {
                     .Some(fidx) => {
+                        if ck.out[0usize].fns[usize.from(fidx)].is_kernel {
+                            diag.error(inout diags, "E_SEMA_KERNEL_DIRECT_CALL", sp, "cannot use shader function as a function value")
+                            return types.TY_ERROR
+                        }
+                        if ck.out[0usize].fns[usize.from(fidx)].has_shader_handle_param {
+                            diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "cannot use shader helper function with descriptor or 'Uniform' parameters as a function value")
+                            return types.TY_ERROR
+                        }
                         let is_pub = ck.out[0usize].fns[usize.from(fidx)].is_pub
                         let _ = sema_model.check_pub_visibility(ck, tmod, is_pub, "function", fstr, sp, inout diags)
                         let fty = make_fn_type_from_fn_info(inout ck, fidx)
@@ -3636,7 +3654,7 @@ fn check_lambda_expr(
         }
         Vec.push(inout ptypes, pty)
         Vec.push(inout pmodes, pm)
-        Vec.push(inout params, sema_model.FnParamInfo.{ name: pname, ty: pty, mode: pm, local_id: lid })
+        Vec.push(inout params, sema_model.make_param(pname, pty, pm, lid))
         param_idx = param_idx + 1usize
     }
 
@@ -4398,6 +4416,7 @@ fn check_call_fn_args_impl(
         extra = extra + 1usize
     }
 
+    validate_shader_helper_call(ck, pool, fn_idx, sp, in_arg_start, in_arg_count, strings, inout diags)
     sema_model.set_node(inout ck, call_expr, ret_ty, sema_model.TGT_FN, fn_idx)
     sema_model.ensure_node_slots(inout ck, call_expr)
     let fn_err_ty = ck.out[0usize].fns[fi].error_type
@@ -6491,7 +6510,7 @@ fn check_slice_builtin(
     if (mname == "len") and (arg_count == 1u32) {
         let ae = pool.a[usize.from(sema_model.list_item(pool, arg_start, 0u32))]
         let st = check_expr(inout ck, pool, prog, ae, types.TY_ERROR, inout strings, inout diags)
-        if ck.in_kernel {
+        if in_shader_context(ck) {
             let dshape = sema_decls.classify_descriptor_param(ck.out[0usize].types, st)
             if dshape.is_descriptor and (dshape.array_kind != sema_model.DESC_ARRAY_NONE) {
                 diag.error(inout diags, "E_SEMA_SHADER_TYPE", sp, "'Slice.len' is not supported on descriptor arrays")
@@ -9483,18 +9502,38 @@ fn check_weak_box_op_call(
     types.TY_ERROR
 }
 
-fn find_descriptor_binding_idx(
+fn in_shader_context(in ck: sema_model.Checker) -> bool {
+    ck.in_kernel or ck.in_shader_handle_helper
+}
+
+@flat
+struct DescriptorBindingLookup {
+    found: bool,
+    image_format: u8,
+    image_access_flags: u8,
+}
+
+fn storage_image_texel_kind(fmt: u8) -> u8 {
+    if (fmt == sema_model.IMG_FMT_R32U) or (fmt == sema_model.IMG_FMT_RGBA8U) or
+        (fmt == sema_model.IMG_FMT_RGBA16U) or (fmt == sema_model.IMG_FMT_RGBA32U) {
+        return 1u8
+    }
+    if (fmt == sema_model.IMG_FMT_R32I) or (fmt == sema_model.IMG_FMT_RGBA8I) or
+        (fmt == sema_model.IMG_FMT_RGBA16I) or (fmt == sema_model.IMG_FMT_RGBA32I) {
+        return 2u8
+    }
+    0u8
+}
+
+fn find_descriptor_binding(
     in ck: sema_model.Checker,
     in pool: ast.AstPool,
     desc_expr: u32,
     expected_kind: u8,
-) -> Option[usize] {
-    if (!ck.in_kernel) or (usize.from(ck.cur_fn_idx) >= Vec.len(ck.out[0usize].fns)) {
-        return .None
-    }
-    let kidx = usize.from(ck.out[0usize].fns[usize.from(ck.cur_fn_idx)].kernel_idx)
-    if (kidx >= Vec.len(ck.out[0usize].kernels)) or (desc_expr == ast.INVALID_NODE) {
-        return .None
+) -> DescriptorBindingLookup {
+    let not_found = DescriptorBindingLookup.{ found: false, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8 }
+    if (!in_shader_context(ck)) or (usize.from(ck.cur_fn_idx) >= Vec.len(ck.out[0usize].fns)) or (desc_expr == ast.INVALID_NODE) {
+        return not_found
     }
     var is_indexed = false
     var target_node = desc_expr
@@ -9504,25 +9543,126 @@ fn find_descriptor_binding_idx(
     }
     if (target_node == ast.INVALID_NODE) or (usize.from(target_node) >= Vec.len(ck.out[0usize].node_target_kinds)) or
         (ck.out[0usize].node_target_kinds[usize.from(target_node)] != sema_model.TGT_LOCAL) {
-        return .None
+        return not_found
     }
     let lid = ck.out[0usize].node_targets[usize.from(target_node)]
-    let bn = Vec.len(ck.out[0usize].kernels[kidx].bindings)
-    let fparams_n = Vec.len(ck.out[0usize].fns[usize.from(ck.cur_fn_idx)].params)
-    for bi in 0usize..bn {
-        let b = ck.out[0usize].kernels[kidx].bindings[bi]
-        if (b.kind == expected_kind) and (usize.from(b.param_idx) < fparams_n) and
-            (ck.out[0usize].fns[usize.from(ck.cur_fn_idx)].params[usize.from(b.param_idx)].local_id == lid) {
-            if is_indexed and (b.descriptor_array_kind == sema_model.DESC_ARRAY_NONE) {
-                return .None
+    let cfi = usize.from(ck.cur_fn_idx)
+    let fparams_n = Vec.len(ck.out[0usize].fns[cfi].params)
+    if ck.in_kernel {
+        let kidx = usize.from(ck.out[0usize].fns[cfi].kernel_idx)
+        if kidx >= Vec.len(ck.out[0usize].kernels) {
+            return not_found
+        }
+        let bn = Vec.len(ck.out[0usize].kernels[kidx].bindings)
+        for bi in 0usize..bn {
+            let b = ck.out[0usize].kernels[kidx].bindings[bi]
+            if (b.kind == expected_kind) and (usize.from(b.param_idx) < fparams_n) and
+                (ck.out[0usize].fns[cfi].params[usize.from(b.param_idx)].local_id == lid) {
+                if is_indexed and (b.descriptor_array_kind == sema_model.DESC_ARRAY_NONE) {
+                    return not_found
+                }
+                if (!is_indexed) and (b.descriptor_array_kind != sema_model.DESC_ARRAY_NONE) {
+                    return not_found
+                }
+                return DescriptorBindingLookup.{ found: true, image_format: b.image_format, image_access_flags: b.image_access_flags }
             }
-            if (!is_indexed) and (b.descriptor_array_kind != sema_model.DESC_ARRAY_NONE) {
-                return .None
+        }
+        return not_found
+    }
+    for pi in 0usize..fparams_n {
+        let p = ck.out[0usize].fns[cfi].params[pi]
+        if p.local_id == lid {
+            let dshape = sema_decls.classify_descriptor_param(ck.out[0usize].types, p.ty)
+            if (!dshape.is_descriptor) or (dshape.kind != expected_kind) {
+                return not_found
             }
-            return .Some(bi)
+            if is_indexed and (dshape.array_kind == sema_model.DESC_ARRAY_NONE) {
+                return not_found
+            }
+            if (!is_indexed) and (dshape.array_kind != sema_model.DESC_ARRAY_NONE) {
+                return not_found
+            }
+            return DescriptorBindingLookup.{ found: true, image_format: p.image_format, image_access_flags: p.image_access_flags }
         }
     }
-    .None
+    not_found
+}
+
+fn validate_shader_helper_call(
+    in ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    callee_fn_idx: u32,
+    call_sp: source.Span,
+    arg_start: u32,
+    arg_count: u32,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let fi = usize.from(callee_fn_idx)
+    if fi >= Vec.len(ck.out[0usize].fns) { return }
+    if !ck.out[0usize].fns[fi].has_shader_handle_param { return }
+    if !in_shader_context(ck) {
+        let msg = String.fmt("shader helper function '{}' with descriptor or 'Uniform' parameters can only be called from shader functions", intern.get(strings, ck.out[0usize].fns[fi].name))
+        diag.error(inout diags, "E_SEMA_GPU_STAGE", call_sp, String.as_str(msg))
+        return
+    }
+    let pc = Vec.len(ck.out[0usize].fns[fi].params)
+    let n_check = if usize.from(arg_count) < pc { usize.from(arg_count) } else { pc }
+    for pi in 0usize..n_check {
+        let cp = ck.out[0usize].fns[fi].params[pi]
+        let dshape = sema_decls.classify_descriptor_param(ck.out[0usize].types, cp.ty)
+        if !dshape.is_descriptor { continue }
+        let arg_node = sema_model.list_item(pool, arg_start, u32.trunc(pi))
+        let arg_expr = pool.a[usize.from(arg_node)]
+        if (arg_expr == ast.INVALID_NODE) or (ck.out[0usize].node_types[usize.from(arg_expr)] == types.TY_ERROR) {
+            continue
+        }
+        var lookup = DescriptorBindingLookup.{ found: false, image_format: sema_model.IMG_FMT_RGBA8, image_access_flags: 0u8 }
+        if dshape.array_kind == sema_model.DESC_ARRAY_NONE {
+            lookup = find_descriptor_binding(ck, pool, arg_expr, dshape.kind)
+        } else if (pool.kinds[usize.from(arg_expr)] == ast.NODE_IDENT_EXPR) and
+            (ck.out[0usize].node_target_kinds[usize.from(arg_expr)] == sema_model.TGT_LOCAL) {
+            let lid = ck.out[0usize].node_targets[usize.from(arg_expr)]
+            let cfi = usize.from(ck.cur_fn_idx)
+            let cf_pn = Vec.len(ck.out[0usize].fns[cfi].params)
+            if ck.in_kernel and (usize.from(ck.out[0usize].fns[cfi].kernel_idx) < Vec.len(ck.out[0usize].kernels)) {
+                let kidx = usize.from(ck.out[0usize].fns[cfi].kernel_idx)
+                let bn = Vec.len(ck.out[0usize].kernels[kidx].bindings)
+                for bi in 0usize..bn {
+                    let b = ck.out[0usize].kernels[kidx].bindings[bi]
+                    if (b.kind == dshape.kind) and (usize.from(b.param_idx) < cf_pn) and
+                        (ck.out[0usize].fns[cfi].params[usize.from(b.param_idx)].local_id == lid) and
+                        (b.descriptor_array_kind == dshape.array_kind) and (u64.from(b.descriptor_array_len) == dshape.array_len) {
+                        lookup = DescriptorBindingLookup.{ found: true, image_format: b.image_format, image_access_flags: b.image_access_flags }
+                        break
+                    }
+                }
+            } else if ck.in_shader_handle_helper {
+                for cpi in 0usize..cf_pn {
+                    let cparam = ck.out[0usize].fns[cfi].params[cpi]
+                    if (cparam.local_id == lid) and (cparam.ty == cp.ty) {
+                        lookup = DescriptorBindingLookup.{ found: true, image_format: cparam.image_format, image_access_flags: cparam.image_access_flags }
+                        break
+                    }
+                }
+            }
+        }
+        if !lookup.found {
+            diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, arg_node), "descriptor argument to shader helper must be a shader descriptor parameter or indexed descriptor array")
+            continue
+        }
+        if dshape.kind == sema_model.KPARAM_STORAGE_IMAGE2D {
+            if cp.has_image_format and (lookup.image_format != cp.image_format) {
+                diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, arg_node), "storage image format mismatch when calling shader helper")
+            } else if storage_image_texel_kind(lookup.image_format) != storage_image_texel_kind(cp.image_format) {
+                diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, arg_node), "storage image texel type mismatch when calling shader helper")
+            }
+            if (((lookup.image_access_flags & sema_model.IMG_ACCESS_READONLY) != 0u8) and ((cp.image_access_flags & sema_model.IMG_ACCESS_WRITEONLY) != 0u8)) or
+                (((lookup.image_access_flags & sema_model.IMG_ACCESS_WRITEONLY) != 0u8) and ((cp.image_access_flags & sema_model.IMG_ACCESS_READONLY) != 0u8)) {
+                diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, arg_node), "storage image access qualifier mismatch when calling shader helper")
+            }
+        }
+    }
 }
 
 fn check_descriptor_method_call(
@@ -9572,7 +9712,9 @@ fn check_descriptor_method_call(
 
     if is_shadow {
         if mname == "sample_compare" {
-            if (!ck.in_kernel) or (ck.cur_shader_stage != sema_model.SHADER_STAGE_FRAGMENT) {
+            if ck.in_shader_handle_helper {
+                ck.out[0usize].fns[usize.from(ck.cur_fn_idx)].uses_fragment_only_ops = true
+            } else if (!ck.in_kernel) or (ck.cur_shader_stage != sema_model.SHADER_STAGE_FRAGMENT) {
                 diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "'Sampler2DShadow.sample_compare' uses implicit LOD and requires '@fragment'. Use 'sample_compare_lod' in '@vertex' or '@compute'")
             }
             for ai in 0u32..arg_count {
@@ -9595,10 +9737,9 @@ fn check_descriptor_method_call(
             let e0 = pool.a[usize.from(a0)]
             let t0 = check_expr(inout ck, pool, prog, e0, exp_tex, inout strings, inout diags)
             sema_model.check_assignable(ck, exp_tex, t0, ast.span_of(pool, a0), "Sampler2DShadow.sample_compare sampler", strings, inout diags)
-            if ck.in_kernel and (t0 == exp_tex) {
-                match find_descriptor_binding_idx(ck, pool, e0, exp_bkind) {
-                    .Some(_) => {}
-                    .None => { diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array") }
+            if in_shader_context(ck) and (t0 == exp_tex) {
+                if !find_descriptor_binding(ck, pool, e0, exp_bkind).found {
+                    diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array")
                 }
             }
             let t1 = check_expr(inout ck, pool, prog, pool.a[usize.from(a1)], f32x2_ty, inout strings, inout diags)
@@ -9609,7 +9750,7 @@ fn check_descriptor_method_call(
             return types.TY_F32
         }
         if mname == "sample_compare_lod" {
-            if !ck.in_kernel {
+            if !in_shader_context(ck) {
                 diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "'Sampler2DShadow.sample_compare_lod' is only allowed inside shader functions")
             }
             for ai in 0u32..arg_count {
@@ -9633,10 +9774,9 @@ fn check_descriptor_method_call(
             let e0 = pool.a[usize.from(a0)]
             let t0 = check_expr(inout ck, pool, prog, e0, exp_tex, inout strings, inout diags)
             sema_model.check_assignable(ck, exp_tex, t0, ast.span_of(pool, a0), "Sampler2DShadow.sample_compare_lod sampler", strings, inout diags)
-            if ck.in_kernel and (t0 == exp_tex) {
-                match find_descriptor_binding_idx(ck, pool, e0, exp_bkind) {
-                    .Some(_) => {}
-                    .None => { diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array") }
+            if in_shader_context(ck) and (t0 == exp_tex) {
+                if !find_descriptor_binding(ck, pool, e0, exp_bkind).found {
+                    diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array")
                 }
             }
             let t1 = check_expr(inout ck, pool, prog, pool.a[usize.from(a1)], f32x2_ty, inout strings, inout diags)
@@ -9649,7 +9789,7 @@ fn check_descriptor_method_call(
             return types.TY_F32
         }
         if mname == "gather_compare" {
-            if !ck.in_kernel {
+            if !in_shader_context(ck) {
                 diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "'Sampler2DShadow.gather_compare' is only allowed inside shader functions")
             }
             for ai in 0u32..arg_count {
@@ -9672,10 +9812,9 @@ fn check_descriptor_method_call(
             let e0 = pool.a[usize.from(a0)]
             let t0 = check_expr(inout ck, pool, prog, e0, exp_tex, inout strings, inout diags)
             sema_model.check_assignable(ck, exp_tex, t0, ast.span_of(pool, a0), "Sampler2DShadow.gather_compare sampler", strings, inout diags)
-            if ck.in_kernel and (t0 == exp_tex) {
-                match find_descriptor_binding_idx(ck, pool, e0, exp_bkind) {
-                    .Some(_) => {}
-                    .None => { diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array") }
+            if in_shader_context(ck) and (t0 == exp_tex) {
+                if !find_descriptor_binding(ck, pool, e0, exp_bkind).found {
+                    diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array")
                 }
             }
             let t1 = check_expr(inout ck, pool, prog, pool.a[usize.from(a1)], f32x2_ty, inout strings, inout diags)
@@ -9687,7 +9826,9 @@ fn check_descriptor_method_call(
         }
     } else {
         if mname == "sample" {
-            if (!ck.in_kernel) or (ck.cur_shader_stage != sema_model.SHADER_STAGE_FRAGMENT) {
+            if ck.in_shader_handle_helper {
+                ck.out[0usize].fns[usize.from(ck.cur_fn_idx)].uses_fragment_only_ops = true
+            } else if (!ck.in_kernel) or (ck.cur_shader_stage != sema_model.SHADER_STAGE_FRAGMENT) {
                 diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "sampler 'sample' uses implicit LOD and requires '@fragment'. Use 'sample_lod' in '@vertex' or '@compute'")
             }
             for ai in 0u32..arg_count {
@@ -9709,10 +9850,9 @@ fn check_descriptor_method_call(
             let e0 = pool.a[usize.from(a0)]
             let t0 = check_expr(inout ck, pool, prog, e0, exp_tex, inout strings, inout diags)
             sema_model.check_assignable(ck, exp_tex, t0, ast.span_of(pool, a0), "sampler argument", strings, inout diags)
-            if ck.in_kernel and (t0 == exp_tex) {
-                match find_descriptor_binding_idx(ck, pool, e0, exp_bkind) {
-                    .Some(_) => {}
-                    .None => { diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array") }
+            if in_shader_context(ck) and (t0 == exp_tex) {
+                if !find_descriptor_binding(ck, pool, e0, exp_bkind).found {
+                    diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array")
                 }
             }
             if is_tex2d {
@@ -9721,10 +9861,9 @@ fn check_descriptor_method_call(
                 let e1 = pool.a[usize.from(a1)]
                 let t1 = check_expr(inout ck, pool, prog, e1, types.TY_SAMPLER, inout strings, inout diags)
                 sema_model.check_assignable(ck, types.TY_SAMPLER, t1, ast.span_of(pool, a1), "Texture2D.sample sampler", strings, inout diags)
-                if ck.in_kernel and (t1 == types.TY_SAMPLER) {
-                    match find_descriptor_binding_idx(ck, pool, e1, sema_model.KPARAM_SAMPLER) {
-                        .Some(_) => {}
-                        .None => { diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a1), "descriptor method requires a shader descriptor parameter or indexed descriptor array") }
+                if in_shader_context(ck) and (t1 == types.TY_SAMPLER) {
+                    if !find_descriptor_binding(ck, pool, e1, sema_model.KPARAM_SAMPLER).found {
+                        diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a1), "descriptor method requires a shader descriptor parameter or indexed descriptor array")
                     }
                 }
                 let t2 = check_expr(inout ck, pool, prog, pool.a[usize.from(a2)], f32x2_ty, inout strings, inout diags)
@@ -9744,7 +9883,7 @@ fn check_descriptor_method_call(
             return f32x4_ty
         }
         if mname == "sample_lod" {
-            if !ck.in_kernel {
+            if !in_shader_context(ck) {
                 diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "'sample_lod' is only allowed inside shader functions")
             }
             for ai in 0u32..arg_count {
@@ -9766,10 +9905,9 @@ fn check_descriptor_method_call(
             let e0 = pool.a[usize.from(a0)]
             let t0 = check_expr(inout ck, pool, prog, e0, exp_tex, inout strings, inout diags)
             sema_model.check_assignable(ck, exp_tex, t0, ast.span_of(pool, a0), "sampler argument", strings, inout diags)
-            if ck.in_kernel and (t0 == exp_tex) {
-                match find_descriptor_binding_idx(ck, pool, e0, exp_bkind) {
-                    .Some(_) => {}
-                    .None => { diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array") }
+            if in_shader_context(ck) and (t0 == exp_tex) {
+                if !find_descriptor_binding(ck, pool, e0, exp_bkind).found {
+                    diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array")
                 }
             }
             if is_tex2d {
@@ -9779,10 +9917,9 @@ fn check_descriptor_method_call(
                 let e1 = pool.a[usize.from(a1)]
                 let t1 = check_expr(inout ck, pool, prog, e1, types.TY_SAMPLER, inout strings, inout diags)
                 sema_model.check_assignable(ck, types.TY_SAMPLER, t1, ast.span_of(pool, a1), "Texture2D.sample_lod sampler", strings, inout diags)
-                if ck.in_kernel and (t1 == types.TY_SAMPLER) {
-                    match find_descriptor_binding_idx(ck, pool, e1, sema_model.KPARAM_SAMPLER) {
-                        .Some(_) => {}
-                        .None => { diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a1), "descriptor method requires a shader descriptor parameter or indexed descriptor array") }
+                if in_shader_context(ck) and (t1 == types.TY_SAMPLER) {
+                    if !find_descriptor_binding(ck, pool, e1, sema_model.KPARAM_SAMPLER).found {
+                        diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a1), "descriptor method requires a shader descriptor parameter or indexed descriptor array")
                     }
                 }
                 let t2 = check_expr(inout ck, pool, prog, pool.a[usize.from(a2)], f32x2_ty, inout strings, inout diags)
@@ -9811,7 +9948,7 @@ fn check_descriptor_method_call(
             return f32x4_ty
         }
         if mname == "sample_grad" {
-            if !ck.in_kernel {
+            if !in_shader_context(ck) {
                 diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "'sample_grad' is only allowed inside shader functions")
             }
             for ai in 0u32..arg_count {
@@ -9833,10 +9970,9 @@ fn check_descriptor_method_call(
             let e0 = pool.a[usize.from(a0)]
             let t0 = check_expr(inout ck, pool, prog, e0, exp_tex, inout strings, inout diags)
             sema_model.check_assignable(ck, exp_tex, t0, ast.span_of(pool, a0), "sample_grad texture", strings, inout diags)
-            if ck.in_kernel and (t0 == exp_tex) {
-                match find_descriptor_binding_idx(ck, pool, e0, exp_bkind) {
-                    .Some(_) => {}
-                    .None => { diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array") }
+            if in_shader_context(ck) and (t0 == exp_tex) {
+                if !find_descriptor_binding(ck, pool, e0, exp_bkind).found {
+                    diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array")
                 }
             }
             var coord_idx: u32 = 1u32
@@ -9845,10 +9981,9 @@ fn check_descriptor_method_call(
                 let e1 = pool.a[usize.from(a1)]
                 let t1 = check_expr(inout ck, pool, prog, e1, types.TY_SAMPLER, inout strings, inout diags)
                 sema_model.check_assignable(ck, types.TY_SAMPLER, t1, ast.span_of(pool, a1), "Texture2D.sample_grad sampler", strings, inout diags)
-                if ck.in_kernel and (t1 == types.TY_SAMPLER) {
-                    match find_descriptor_binding_idx(ck, pool, e1, sema_model.KPARAM_SAMPLER) {
-                        .Some(_) => {}
-                        .None => { diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a1), "descriptor method requires a shader descriptor parameter or indexed descriptor array") }
+                if in_shader_context(ck) and (t1 == types.TY_SAMPLER) {
+                    if !find_descriptor_binding(ck, pool, e1, sema_model.KPARAM_SAMPLER).found {
+                        diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a1), "descriptor method requires a shader descriptor parameter or indexed descriptor array")
                     }
                 }
                 coord_idx = 2u32
@@ -9868,7 +10003,9 @@ fn check_descriptor_method_call(
             return f32x4_ty
         }
         if mname == "sample_bias" {
-            if (!ck.in_kernel) or (ck.cur_shader_stage != sema_model.SHADER_STAGE_FRAGMENT) {
+            if ck.in_shader_handle_helper {
+                ck.out[0usize].fns[usize.from(ck.cur_fn_idx)].uses_fragment_only_ops = true
+            } else if (!ck.in_kernel) or (ck.cur_shader_stage != sema_model.SHADER_STAGE_FRAGMENT) {
                 diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "'sample_bias' uses implicit LOD and requires '@fragment'")
             }
             for ai in 0u32..arg_count {
@@ -9890,10 +10027,9 @@ fn check_descriptor_method_call(
             let e0 = pool.a[usize.from(a0)]
             let t0 = check_expr(inout ck, pool, prog, e0, exp_tex, inout strings, inout diags)
             sema_model.check_assignable(ck, exp_tex, t0, ast.span_of(pool, a0), "sample_bias texture", strings, inout diags)
-            if ck.in_kernel and (t0 == exp_tex) {
-                match find_descriptor_binding_idx(ck, pool, e0, exp_bkind) {
-                    .Some(_) => {}
-                    .None => { diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array") }
+            if in_shader_context(ck) and (t0 == exp_tex) {
+                if !find_descriptor_binding(ck, pool, e0, exp_bkind).found {
+                    diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array")
                 }
             }
             var coord_idx: u32 = 1u32
@@ -9902,10 +10038,9 @@ fn check_descriptor_method_call(
                 let e1 = pool.a[usize.from(a1)]
                 let t1 = check_expr(inout ck, pool, prog, e1, types.TY_SAMPLER, inout strings, inout diags)
                 sema_model.check_assignable(ck, types.TY_SAMPLER, t1, ast.span_of(pool, a1), "Texture2D.sample_bias sampler", strings, inout diags)
-                if ck.in_kernel and (t1 == types.TY_SAMPLER) {
-                    match find_descriptor_binding_idx(ck, pool, e1, sema_model.KPARAM_SAMPLER) {
-                        .Some(_) => {}
-                        .None => { diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a1), "descriptor method requires a shader descriptor parameter or indexed descriptor array") }
+                if in_shader_context(ck) and (t1 == types.TY_SAMPLER) {
+                    if !find_descriptor_binding(ck, pool, e1, sema_model.KPARAM_SAMPLER).found {
+                        diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a1), "descriptor method requires a shader descriptor parameter or indexed descriptor array")
                     }
                 }
                 coord_idx = 2u32
@@ -9921,7 +10056,7 @@ fn check_descriptor_method_call(
             return f32x4_ty
         }
         if (mname == "gather") and (!is_3d) {
-            if !ck.in_kernel {
+            if !in_shader_context(ck) {
                 diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "'gather' is only allowed inside shader functions")
             }
             for ai in 0u32..arg_count {
@@ -9943,10 +10078,9 @@ fn check_descriptor_method_call(
             let e0 = pool.a[usize.from(a0)]
             let t0 = check_expr(inout ck, pool, prog, e0, exp_tex, inout strings, inout diags)
             sema_model.check_assignable(ck, exp_tex, t0, ast.span_of(pool, a0), "gather texture", strings, inout diags)
-            if ck.in_kernel and (t0 == exp_tex) {
-                match find_descriptor_binding_idx(ck, pool, e0, exp_bkind) {
-                    .Some(_) => {}
-                    .None => { diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array") }
+            if in_shader_context(ck) and (t0 == exp_tex) {
+                if !find_descriptor_binding(ck, pool, e0, exp_bkind).found {
+                    diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array")
                 }
             }
             var coord_idx: u32 = 1u32
@@ -9955,10 +10089,9 @@ fn check_descriptor_method_call(
                 let e1 = pool.a[usize.from(a1)]
                 let t1 = check_expr(inout ck, pool, prog, e1, types.TY_SAMPLER, inout strings, inout diags)
                 sema_model.check_assignable(ck, types.TY_SAMPLER, t1, ast.span_of(pool, a1), "Texture2D.gather sampler", strings, inout diags)
-                if ck.in_kernel and (t1 == types.TY_SAMPLER) {
-                    match find_descriptor_binding_idx(ck, pool, e1, sema_model.KPARAM_SAMPLER) {
-                        .Some(_) => {}
-                        .None => { diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a1), "descriptor method requires a shader descriptor parameter or indexed descriptor array") }
+                if in_shader_context(ck) and (t1 == types.TY_SAMPLER) {
+                    if !find_descriptor_binding(ck, pool, e1, sema_model.KPARAM_SAMPLER).found {
+                        diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a1), "descriptor method requires a shader descriptor parameter or indexed descriptor array")
                     }
                 }
                 coord_idx = 2u32
@@ -9992,7 +10125,7 @@ fn check_descriptor_method_call(
         }
         if (mname == "texel_fetch") and (!is_cube) {
             let coord_ty = if is_arr2d or is_3d { i32x3_ty } else { i32x2_ty }
-            if !ck.in_kernel {
+            if !in_shader_context(ck) {
                 diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "sampler 'texel_fetch' is only allowed inside shader functions")
             }
             for ai in 0u32..arg_count {
@@ -10017,10 +10150,9 @@ fn check_descriptor_method_call(
             let t1 = check_expr(inout ck, pool, prog, pool.a[usize.from(a1)], coord_ty, inout strings, inout diags)
             let t2 = check_expr(inout ck, pool, prog, pool.a[usize.from(a2)], types.TY_I32, inout strings, inout diags)
             sema_model.check_assignable(ck, exp_tex, t0, ast.span_of(pool, a0), "sampler texel_fetch argument", strings, inout diags)
-            if ck.in_kernel and (t0 == exp_tex) {
-                match find_descriptor_binding_idx(ck, pool, e0, exp_bkind) {
-                    .Some(_) => {}
-                    .None => { diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array") }
+            if in_shader_context(ck) and (t0 == exp_tex) {
+                if !find_descriptor_binding(ck, pool, e0, exp_bkind).found {
+                    diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array")
                 }
             }
             sema_model.check_assignable(ck, coord_ty, t1, ast.span_of(pool, a1), "sampler texel_fetch coord", strings, inout diags)
@@ -10039,7 +10171,7 @@ fn check_descriptor_method_call(
         } else if is_tex2d or is_cube or is_shadow {
             ret_size_ty = u32x2_ty
         }
-        if !ck.in_kernel {
+        if !in_shader_context(ck) {
             diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "sampler 'size' is only allowed inside shader functions")
         }
         for ai in 0u32..arg_count {
@@ -10062,10 +10194,9 @@ fn check_descriptor_method_call(
         let t0 = check_expr(inout ck, pool, prog, e0, exp_tex, inout strings, inout diags)
         let t1 = check_expr(inout ck, pool, prog, pool.a[usize.from(a1)], types.TY_I32, inout strings, inout diags)
         sema_model.check_assignable(ck, exp_tex, t0, ast.span_of(pool, a0), "sampler size argument", strings, inout diags)
-        if ck.in_kernel and (t0 == exp_tex) {
-            match find_descriptor_binding_idx(ck, pool, e0, exp_bkind) {
-                .Some(_) => {}
-                .None => { diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array") }
+        if in_shader_context(ck) and (t0 == exp_tex) {
+            if !find_descriptor_binding(ck, pool, e0, exp_bkind).found {
+                diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array")
             }
         }
         sema_model.check_assignable(ck, types.TY_I32, t1, ast.span_of(pool, a1), "sampler size lod", strings, inout diags)
@@ -10073,7 +10204,7 @@ fn check_descriptor_method_call(
         return ret_size_ty
     }
     if mname == "query_levels" {
-        if !ck.in_kernel {
+        if !in_shader_context(ck) {
             diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "'query_levels' is only allowed inside shader functions")
         }
         for ai in 0u32..arg_count {
@@ -10094,10 +10225,9 @@ fn check_descriptor_method_call(
         let e0 = pool.a[usize.from(a0)]
         let t0 = check_expr(inout ck, pool, prog, e0, exp_tex, inout strings, inout diags)
         sema_model.check_assignable(ck, exp_tex, t0, ast.span_of(pool, a0), "query_levels texture", strings, inout diags)
-        if ck.in_kernel and (t0 == exp_tex) {
-            match find_descriptor_binding_idx(ck, pool, e0, exp_bkind) {
-                .Some(_) => {}
-                .None => { diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array") }
+        if in_shader_context(ck) and (t0 == exp_tex) {
+            if !find_descriptor_binding(ck, pool, e0, exp_bkind).found {
+                diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "descriptor method requires a shader descriptor parameter or indexed descriptor array")
             }
         }
         sema_model.set_node(inout ck, expr, types.TY_U32, sema_model.TGT_SAMPLER_QUERY_LEVELS, desc_kind_code)
@@ -11357,7 +11487,7 @@ fn check_runtime_ns_builtin(
         let i32x2_ty = types.intern_simd_vec(inout ck.out[0usize].types, types.TY_I32, 2u32)
         let u32x2_ty = types.intern_simd_vec(inout ck.out[0usize].types, types.TY_U32, 2u32)
         if mname == "image_load" {
-            if !ck.in_kernel {
+            if !in_shader_context(ck) {
                 diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "'StorageImage2D.image_load' is only allowed inside shader functions")
             }
             for ai in 0u32..arg_count {
@@ -11381,24 +11511,19 @@ fn check_runtime_ns_builtin(
             let t1 = check_expr(inout ck, pool, prog, pool.a[usize.from(a1)], i32x2_ty, inout strings, inout diags)
             sema_model.check_assignable(ck, types.TY_STORAGE_IMAGE2D, t0, ast.span_of(pool, a0), "StorageImage2D.image_load image", strings, inout diags)
             sema_model.check_assignable(ck, i32x2_ty, t1, ast.span_of(pool, a1), "StorageImage2D.image_load coord", strings, inout diags)
-            var found_img = false
-            var img_fmt = sema_model.IMG_FMT_RGBA8
-            var img_acc: u8 = 0u8
-            match find_descriptor_binding_idx(ck, pool, img_expr, sema_model.KPARAM_STORAGE_IMAGE2D) {
-                .Some(bi) => {
-                    let kidx = usize.from(ck.out[0usize].fns[usize.from(ck.cur_fn_idx)].kernel_idx)
-                    let b = ck.out[0usize].kernels[kidx].bindings[bi]
-                    found_img = true
-                    img_fmt = b.image_format
-                    img_acc = b.image_access_flags
-                }
-                .None => {}
-            }
-            if found_img {
-                if (img_acc & sema_model.IMG_ACCESS_WRITEONLY) != 0u8 {
+            let img_lu = find_descriptor_binding(ck, pool, img_expr, sema_model.KPARAM_STORAGE_IMAGE2D)
+            let img_fmt = img_lu.image_format
+            if img_lu.found {
+                if (img_lu.image_access_flags & sema_model.IMG_ACCESS_WRITEONLY) != 0u8 {
                     diag.error(inout diags, "E_SEMA_SHADER_ATTR", sp, "cannot call 'StorageImage2D.image_load' on a '@writeonly' storage image")
                 }
-            } else if ck.in_kernel and (t0 == types.TY_STORAGE_IMAGE2D) {
+                if ck.in_shader_handle_helper {
+                    let hpi = find_fn_param_idx_for_desc_expr(ck.out[0usize], pool, ck.cur_fn_idx, img_expr)
+                    if hpi != sema_model.INVALID_INDEX {
+                        ck.out[0usize].fns[usize.from(ck.cur_fn_idx)].params[usize.from(hpi)].reads_storage_image = true
+                    }
+                }
+            } else if in_shader_context(ck) and (t0 == types.TY_STORAGE_IMAGE2D) {
                 diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "'StorageImage2D.image_load' requires a 'StorageImage2D' shader parameter")
             }
             let texel_ty = if (img_fmt == sema_model.IMG_FMT_R32U) or (img_fmt == sema_model.IMG_FMT_RGBA8U) or
@@ -11414,7 +11539,7 @@ fn check_runtime_ns_builtin(
             return texel_ty
         }
         if mname == "image_store" {
-            if !ck.in_kernel {
+            if !in_shader_context(ck) {
                 diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "'StorageImage2D.image_store' is only allowed inside shader functions")
             }
             for ai in 0u32..arg_count {
@@ -11437,24 +11562,19 @@ fn check_runtime_ns_builtin(
             let img_expr = pool.a[usize.from(a0)]
             let t0 = check_expr(inout ck, pool, prog, img_expr, types.TY_STORAGE_IMAGE2D, inout strings, inout diags)
             sema_model.check_assignable(ck, types.TY_STORAGE_IMAGE2D, t0, ast.span_of(pool, a0), "StorageImage2D.image_store image", strings, inout diags)
-            var found_img = false
-            var img_fmt = sema_model.IMG_FMT_RGBA8
-            var img_acc: u8 = 0u8
-            match find_descriptor_binding_idx(ck, pool, img_expr, sema_model.KPARAM_STORAGE_IMAGE2D) {
-                .Some(bi) => {
-                    let kidx = usize.from(ck.out[0usize].fns[usize.from(ck.cur_fn_idx)].kernel_idx)
-                    let b = ck.out[0usize].kernels[kidx].bindings[bi]
-                    found_img = true
-                    img_fmt = b.image_format
-                    img_acc = b.image_access_flags
-                }
-                .None => {}
-            }
-            if found_img {
-                if (img_acc & sema_model.IMG_ACCESS_READONLY) != 0u8 {
+            let img_lu = find_descriptor_binding(ck, pool, img_expr, sema_model.KPARAM_STORAGE_IMAGE2D)
+            let img_fmt = img_lu.image_format
+            if img_lu.found {
+                if (img_lu.image_access_flags & sema_model.IMG_ACCESS_READONLY) != 0u8 {
                     diag.error(inout diags, "E_SEMA_SHADER_ATTR", sp, "cannot call 'StorageImage2D.image_store' on a '@readonly' storage image")
                 }
-            } else if ck.in_kernel and (t0 == types.TY_STORAGE_IMAGE2D) {
+                if ck.in_shader_handle_helper {
+                    let hpi = find_fn_param_idx_for_desc_expr(ck.out[0usize], pool, ck.cur_fn_idx, img_expr)
+                    if hpi != sema_model.INVALID_INDEX {
+                        ck.out[0usize].fns[usize.from(ck.cur_fn_idx)].params[usize.from(hpi)].writes_storage_image = true
+                    }
+                }
+            } else if in_shader_context(ck) and (t0 == types.TY_STORAGE_IMAGE2D) {
                 diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "'StorageImage2D.image_store' requires a 'StorageImage2D' shader parameter")
             }
             let texel_ty = if (img_fmt == sema_model.IMG_FMT_R32U) or (img_fmt == sema_model.IMG_FMT_RGBA8U) or
@@ -11474,7 +11594,7 @@ fn check_runtime_ns_builtin(
             return types.TY_UNIT
         }
         if mname == "image_size" {
-            if !ck.in_kernel {
+            if !in_shader_context(ck) {
                 diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "'StorageImage2D.image_size' is only allowed inside shader functions")
             }
             for ai in 0u32..arg_count {
@@ -11495,12 +11615,8 @@ fn check_runtime_ns_builtin(
             let img_expr = pool.a[usize.from(a0)]
             let t0 = check_expr(inout ck, pool, prog, img_expr, types.TY_STORAGE_IMAGE2D, inout strings, inout diags)
             sema_model.check_assignable(ck, types.TY_STORAGE_IMAGE2D, t0, ast.span_of(pool, a0), "StorageImage2D.image_size image", strings, inout diags)
-            var found_img = false
-            match find_descriptor_binding_idx(ck, pool, img_expr, sema_model.KPARAM_STORAGE_IMAGE2D) {
-                .Some(_) => { found_img = true }
-                .None => {}
-            }
-            if (!found_img) and ck.in_kernel and (t0 == types.TY_STORAGE_IMAGE2D) {
+            let img_lu = find_descriptor_binding(ck, pool, img_expr, sema_model.KPARAM_STORAGE_IMAGE2D)
+            if (!img_lu.found) and in_shader_context(ck) and (t0 == types.TY_STORAGE_IMAGE2D) {
                 diag.error(inout diags, "E_SEMA_SHADER_TYPE", ast.span_of(pool, a0), "'StorageImage2D.image_size' requires a 'StorageImage2D' shader parameter")
             }
             sema_model.set_node(inout ck, expr, u32x2_ty, sema_model.TGT_STORAGE_IMAGE_SIZE, 0u32)
@@ -11514,7 +11630,7 @@ fn check_runtime_ns_builtin(
         return types.TY_ERROR
     }
     if (bname == "Uniform") and (mname == "get") {
-        if !ck.in_kernel {
+        if !in_shader_context(ck) {
             diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "'Uniform.get' is only allowed inside GPU shader functions")
         }
         if arg_count != 1u32 {
@@ -11571,7 +11687,7 @@ fn check_runtime_ns_builtin(
             return types.TY_UNIT
         }
         if mname == "non_uniform" {
-            if !ck.in_kernel {
+            if !in_shader_context(ck) {
                 diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "'gpu.non_uniform' is only allowed inside shader functions")
             }
             for ai in 0u32..arg_count {
@@ -12433,6 +12549,9 @@ fn is_shader_helper_value_type(in tpool: types.TypePool, ty: u32) -> bool {
     if k == types.TK_DISTINCT {
         return is_shader_helper_value_type(tpool, tpool.distincts[p].underlying)
     }
+    if k == types.TK_ENUM {
+        return sema_decls.is_tag_only_shader_enum(tpool, ty)
+    }
     if k == types.TK_SIMD_VEC {
         let sv = tpool.simd_vecs[p]
         return ((sv.elem == types.TY_U32) or (sv.elem == types.TY_I32) or (sv.elem == types.TY_F32) or (sv.elem == types.TY_BOOL)) and
@@ -12456,6 +12575,19 @@ fn is_shader_helper_value_type(in tpool: types.TypePool, ty: u32) -> bool {
         return true
     }
     false
+}
+
+fn is_shader_helper_param_type(in tpool: types.TypePool, ty: u32) -> bool needs Alloc {
+    if is_shader_helper_value_type(tpool, ty) {
+        return true
+    }
+    if types.kind_of(tpool, ty) == types.TK_UNIFORM {
+        let inner = tpool.uniforms[usize.from(types.payload_of(tpool, ty))]
+        return (types.kind_of(tpool, inner) == types.TK_STRUCT) and types.is_shader_ubo_legal(tpool, inner)
+    }
+    let dshape = sema_decls.classify_descriptor_param(tpool, ty)
+    dshape.is_descriptor and
+        ((dshape.array_kind == sema_model.DESC_ARRAY_NONE) or ((dshape.array_kind == sema_model.DESC_ARRAY_FIXED) and (dshape.array_len > 0u64)))
 }
 
 fn is_workgroup_var_type_allowed_depth(in tpool: types.TypePool, ty: u32, depth: u32) -> bool {
@@ -12520,7 +12652,39 @@ fn is_shader_helper_call_target_allowed(tk: u8) -> bool {
         (tk == sema_model.TGT_DISTINCT_NEW) or (tk == sema_model.TGT_DISTINCT_RAW) or
         (tk == sema_model.TGT_GPU_MATH) or (tk == sema_model.TGT_SIMD_SWIZZLE) or
         (tk == sema_model.TGT_MATRIX_NEW) or (tk == sema_model.TGT_MATRIX_DIAG) or
-        (tk == sema_model.TGT_INT_BIT_OP)
+        (tk == sema_model.TGT_INT_BIT_OP) or (tk == sema_model.TGT_GPU_NON_UNIFORM) or
+        (tk == sema_model.TGT_SAMPLER_SAMPLE) or (tk == sema_model.TGT_SAMPLER_SAMPLE_LOD) or
+        (tk == sema_model.TGT_SAMPLER_SAMPLE_GRAD) or (tk == sema_model.TGT_SAMPLER_SAMPLE_BIAS) or
+        (tk == sema_model.TGT_SAMPLER_GATHER) or (tk == sema_model.TGT_SAMPLER_SIZE) or
+        (tk == sema_model.TGT_SAMPLER_TEXEL_FETCH) or (tk == sema_model.TGT_SAMPLER_QUERY_LEVELS) or
+        (tk == sema_model.TGT_SAMPLER_SAMPLE_COMPARE) or (tk == sema_model.TGT_SAMPLER_SAMPLE_COMPARE_LOD) or
+        (tk == sema_model.TGT_SAMPLER_GATHER_COMPARE) or (tk == sema_model.TGT_STORAGE_IMAGE_LOAD) or
+        (tk == sema_model.TGT_STORAGE_IMAGE_STORE) or (tk == sema_model.TGT_STORAGE_IMAGE_SIZE) or
+        (tk == sema_model.TGT_UNIFORM_GET)
+}
+
+fn find_fn_param_idx_for_desc_expr(in sr: sema_model.SemaResult, in pool: ast.AstPool, fn_idx: u32, expr: u32) -> u32 {
+    let fi = usize.from(fn_idx)
+    if (fi >= Vec.len(sr.fns)) or (expr == ast.INVALID_NODE) or (usize.from(expr) >= Vec.len(pool.kinds)) {
+        return sema_model.INVALID_INDEX
+    }
+    var cur = expr
+    if pool.kinds[usize.from(cur)] == ast.NODE_INDEX_EXPR {
+        cur = pool.a[usize.from(cur)]
+    }
+    let ci = usize.from(cur)
+    if (cur == ast.INVALID_NODE) or (ci >= Vec.len(pool.kinds)) or (pool.kinds[ci] != ast.NODE_IDENT_EXPR) or
+        (ci >= Vec.len(sr.node_target_kinds)) or (sr.node_target_kinds[ci] != sema_model.TGT_LOCAL) {
+        return sema_model.INVALID_INDEX
+    }
+    let lid = sr.node_targets[ci]
+    let pn = Vec.len(sr.fns[fi].params)
+    for pi in 0usize..pn {
+        if sr.fns[fi].params[pi].local_id == lid {
+            return u32.trunc(pi)
+        }
+    }
+    sema_model.INVALID_INDEX
 }
 
 fn collect_fn_direct_calls(
@@ -12530,12 +12694,15 @@ fn collect_fn_direct_calls(
     fn_count: usize,
     inout callees: Vec[u32],
     inout spans: Vec[source.Span],
+    inout call_nodes: Vec[u32],
+    inout spec_cids: Vec[u32],
 ) needs Alloc {
     if (root == ast.INVALID_NODE) or (usize.from(root) >= Vec.len(pool.kinds)) { return }
     var stack = Vec.[u32].with_capacity(64usize)
     Vec.push(inout stack, root)
     let n_nodes = Vec.len(pool.kinds)
     let n_tk = Vec.len(sr.node_target_kinds)
+    let n_consts = Vec.len(sr.consts)
     loop {
         if Vec.len(stack) == 0usize { break }
         let n = Vec.pop(inout stack) ?? ast.INVALID_NODE
@@ -12547,6 +12714,13 @@ fn collect_fn_direct_calls(
             if usize.from(cf) < fn_count {
                 Vec.push(inout callees, cf)
                 Vec.push(inout spans, ast.span_of(pool, n))
+                Vec.push(inout call_nodes, n)
+            }
+        }
+        if ((k == ast.NODE_IDENT_EXPR) or (k == ast.NODE_FIELD_EXPR)) and (ni < n_tk) and (sr.node_target_kinds[ni] == sema_model.TGT_CONST) {
+            let cid = sr.node_targets[ni]
+            if (usize.from(cid) < n_consts) and sr.consts[usize.from(cid)].is_spec_const {
+                Vec.push(inout spec_cids, cid)
             }
         }
         if (k == ast.NODE_BLOCK) or (k == ast.NODE_TUPLE_EXPR) or (k == ast.NODE_ARRAY_EXPR) or
@@ -12616,6 +12790,7 @@ fn validate_shader_helper_body(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     root: u32,
+    is_handle_helper: bool,
     inout diags: diag.DiagBag,
 ) needs Alloc {
     if (root == ast.INVALID_NODE) or (usize.from(root) >= Vec.len(pool.kinds)) { return }
@@ -12641,6 +12816,7 @@ fn validate_shader_helper_body(
             if ni < n_tk {
                 let tk = sr.node_target_kinds[ni]
                 if (!is_shader_helper_call_target_allowed(tk)) or
+                    ((tk == sema_model.TGT_GPU_NON_UNIFORM) and (!is_handle_helper)) or
                     ((tk == sema_model.TGT_INT_BIT_OP) and (!is_kernel_allowed_int_bit_op(sr, pool, strings, n))) {
                     diag.error(inout diags, "E_SEMA_KERNEL_UNSUPPORTED_CALL", ast.span_of(pool, n), "shader helper function forbids this call")
                 }
@@ -12753,10 +12929,16 @@ fn validate_shader_helper_fn(
     let pc = Vec.len(sr.fns[v].params)
     for pi in 0usize..pc {
         let pm = sr.fns[v].params[pi].mode
-        if (pm != types.PARAM_IN) and (pm != types.PARAM_IN_BORROW) {
-            diag.error(inout diags, "E_SEMA_KERNEL_PARAM", hspan, "shader helper function parameter must use 'in' mode")
+        let pty = sr.fns[v].params[pi].ty
+        let is_desc_or_ubo = (types.kind_of(sr.types, pty) == types.TK_UNIFORM) or sema_decls.classify_descriptor_param(sr.types, pty).is_descriptor
+        if is_desc_or_ubo {
+            if (pm != types.PARAM_IN) and (pm != types.PARAM_IN_BORROW) {
+                diag.error(inout diags, "E_SEMA_KERNEL_PARAM", hspan, "shader helper function descriptor parameter must use 'in' mode")
+            }
+        } else if (pm != types.PARAM_IN) and (pm != types.PARAM_IN_BORROW) and (pm != types.PARAM_INOUT) {
+            diag.error(inout diags, "E_SEMA_KERNEL_PARAM", hspan, "shader helper function parameter must use 'in' or 'inout' mode")
         }
-        if !is_shader_helper_value_type(sr.types, sr.fns[v].params[pi].ty) {
+        if !is_shader_helper_param_type(sr.types, pty) {
             diag.error(inout diags, "E_SEMA_KERNEL_ILLEGAL_TYPE", hspan, "shader helper function parameter type is not shader-legal")
         }
     }
@@ -12764,7 +12946,7 @@ fn validate_shader_helper_fn(
         diag.error(inout diags, "E_SEMA_KERNEL_ILLEGAL_TYPE", hspan, "shader helper function return type is not shader-legal")
     }
     if decl != ast.INVALID_NODE {
-        validate_shader_helper_body(sr, pool, strings, pool.extra[usize.from(decl)], inout diags)
+        validate_shader_helper_body(sr, pool, strings, pool.extra[usize.from(decl)], sr.fns[v].has_shader_handle_param, inout diags)
     }
 }
 
@@ -12776,12 +12958,17 @@ fn kernel_call_graph_dfs(
     in adj_count: Vec[usize],
     in adj_callee: Vec[u32],
     in adj_span: Vec[source.Span],
+    stage: u8,
     u: usize,
     inout color: Vec[u8],
     inout validated: Vec[u8],
+    inout reachable_from_kernel: Vec[u8],
+    inout visited_order: Vec[usize],
     inout diags: diag.DiagBag,
 ) needs Alloc {
     color[u] = 1u8
+    reachable_from_kernel[u] = 1u8
+    Vec.push(inout visited_order, u)
     let s = adj_start[u]
     let c = adj_count[u]
     for i in 0usize..c {
@@ -12791,43 +12978,240 @@ fn kernel_call_graph_dfs(
             diag.error(inout diags, "E_SEMA_KERNEL_RECURSION", sp, "GPU shader function forbids recursion")
         } else {
             validate_shader_helper_fn(sr, pool, strings, v, sp, inout validated, inout diags)
+            if (stage != sema_model.SHADER_STAGE_FRAGMENT) and sr.fns[v].uses_fragment_only_ops {
+                diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "shader helper function uses fragment-only operations and cannot be called from this stage")
+            }
             if color[v] == 0u8 {
-                kernel_call_graph_dfs(sr, pool, strings, adj_start, adj_count, adj_callee, adj_span, v, inout color, inout validated, inout diags)
+                kernel_call_graph_dfs(sr, pool, strings, adj_start, adj_count, adj_callee, adj_span, stage, v, inout color, inout validated, inout reachable_from_kernel, inout visited_order, inout diags)
             }
         }
     }
     color[u] = 2u8
 }
 
+fn record_kernel_spec_const(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    ki: usize,
+    cid: u32,
+    inout seen_cids: Vec[u32],
+    inout seen_spec_ids: Vec[u32],
+    inout seen_spec_cids: Vec[u32],
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    if (cid == sema_model.INVALID_INDEX) or (usize.from(cid) >= Vec.len(ck.out[0usize].consts)) { return }
+    if !ck.out[0usize].consts[usize.from(cid)].is_spec_const { return }
+    for si in 0usize..Vec.len(seen_cids) {
+        if seen_cids[si] == cid { return }
+    }
+    Vec.push(inout seen_cids, cid)
+    let cu = usize.from(cid)
+    let c_name = ck.out[0usize].consts[cu].name
+    let c_spec_id = ck.out[0usize].consts[cu].spec_const_id
+    let c_ty = ck.out[0usize].consts[cu].ty
+    let c_val_idx = ck.out[0usize].consts[cu].val_idx
+    var dup_spec = false
+    for di in 0usize..Vec.len(seen_spec_ids) {
+        if (seen_spec_ids[di] == c_spec_id) and (seen_spec_cids[di] != cid) {
+            dup_spec = true
+            break
+        }
+    }
+    if dup_spec {
+        let kfn = usize.from(ck.out[0usize].kernels[ki].fn_idx)
+        let sp = if (kfn < Vec.len(ck.out[0usize].fns)) and (ck.out[0usize].fns[kfn].decl_node != ast.INVALID_NODE) {
+            ast.span_of(pool, ck.out[0usize].fns[kfn].decl_node)
+        } else {
+            source.span_invalid()
+        }
+        let dmsg = String.fmt("duplicate '@spec_const' id {} used in shader", c_spec_id)
+        diag.error(inout diags, "E_SEMA_SHADER_ATTR", sp, String.as_str(dmsg))
+    } else {
+        Vec.push(inout seen_spec_ids, c_spec_id)
+        Vec.push(inout seen_spec_cids, cid)
+    }
+    Vec.push(
+        inout ck.out[0usize].kernels[ki].spec_consts,
+        sema_model.ShaderSpecConstInfo.{
+            name: c_name,
+            const_idx: cid,
+            spec_id: c_spec_id,
+            ty: c_ty,
+            val_idx: c_val_idx,
+        },
+    )
+}
+
 fn check_kernel_call_graph_and_helpers(
-    in ck: sema_model.Checker,
+    inout ck: sema_model.Checker,
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     inout diags: diag.DiagBag,
 ) needs Alloc {
     let kcount = Vec.len(ck.out[0usize].kernels)
-    if kcount == 0usize { return }
     let fn_count = Vec.len(ck.out[0usize].fns)
+    if kcount == 0usize {
+        for fi in 0usize..fn_count {
+            if ck.out[0usize].fns[fi].has_shader_handle_param and (!ck.out[0usize].fns[fi].is_kernel) {
+                let dnode = ck.out[0usize].fns[fi].decl_node
+                let sp = if dnode != ast.INVALID_NODE { ast.span_of(pool, dnode) } else { source.span_invalid() }
+                diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "shader handle or Uniform type is only allowed as a shader parameter or in a shader helper function")
+            }
+        }
+        return
+    }
     var adj_start = Vec.[usize].with_capacity(fn_count)
     var adj_count = Vec.[usize].with_capacity(fn_count)
     var adj_callee = Vec.[u32].new()
     var adj_span = Vec.[source.Span].new()
+    var adj_call_node = Vec.[u32].new()
+    var spec_start = Vec.[usize].with_capacity(fn_count)
+    var spec_count = Vec.[usize].with_capacity(fn_count)
+    var spec_cids = Vec.[u32].new()
     for fi in 0usize..fn_count {
         let st = Vec.len(adj_callee)
+        let sp_st = Vec.len(spec_cids)
         Vec.push(inout adj_start, st)
+        Vec.push(inout spec_start, sp_st)
         if ck.out[0usize].fns[fi].has_body and (ck.out[0usize].fns[fi].decl_node != ast.INVALID_NODE) {
-            collect_fn_direct_calls(ck.out[0usize], pool, pool.extra[usize.from(ck.out[0usize].fns[fi].decl_node)], fn_count, inout adj_callee, inout adj_span)
+            collect_fn_direct_calls(ck.out[0usize], pool, pool.extra[usize.from(ck.out[0usize].fns[fi].decl_node)], fn_count, inout adj_callee, inout adj_span, inout adj_call_node, inout spec_cids)
         }
         Vec.push(inout adj_count, Vec.len(adj_callee) - st)
+        Vec.push(inout spec_count, Vec.len(spec_cids) - sp_st)
+    }
+
+    // Propagate StorageImage2D read/write usage transitively across helper-to-helper calls.
+    var img_access_changed = true
+    loop {
+        if !img_access_changed { break }
+        img_access_changed = false
+        for u in 0usize..fn_count {
+            if (!ck.out[0usize].fns[u].has_shader_handle_param) or ck.out[0usize].fns[u].is_kernel {
+                continue
+            }
+            let es = adj_start[u]
+            let ec = adj_count[u]
+            for ei in 0usize..ec {
+                let v = usize.from(adj_callee[es + ei])
+                let cnode = adj_call_node[es + ei]
+                if (v >= fn_count) or (!ck.out[0usize].fns[v].has_shader_handle_param) or (cnode == ast.INVALID_NODE) {
+                    continue
+                }
+                let arg_start = pool.a[usize.from(cnode)]
+                let arg_count = usize.from(pool.b[usize.from(cnode)])
+                let vp_count = Vec.len(ck.out[0usize].fns[v].params)
+                let n_check = if arg_count < vp_count { arg_count } else { vp_count }
+                for vpi in 0usize..n_check {
+                    let c_reads = ck.out[0usize].fns[v].params[vpi].reads_storage_image
+                    let c_writes = ck.out[0usize].fns[v].params[vpi].writes_storage_image
+                    if (!c_reads) and (!c_writes) { continue }
+                    let arg_expr = pool.a[usize.from(sema_model.list_item(pool, arg_start, u32.trunc(vpi)))]
+                    let upi = find_fn_param_idx_for_desc_expr(ck.out[0usize], pool, u32.trunc(u), arg_expr)
+                    if upi != sema_model.INVALID_INDEX {
+                        let upiu = usize.from(upi)
+                        if c_reads and (!ck.out[0usize].fns[u].params[upiu].reads_storage_image) {
+                            ck.out[0usize].fns[u].params[upiu].reads_storage_image = true
+                            img_access_changed = true
+                        }
+                        if c_writes and (!ck.out[0usize].fns[u].params[upiu].writes_storage_image) {
+                            ck.out[0usize].fns[u].params[upiu].writes_storage_image = true
+                            img_access_changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Enforce @readonly/@writeonly qualifiers against inferred StorageImage2D helper accesses.
+    for u in 0usize..fn_count {
+        if (!ck.out[0usize].fns[u].is_kernel) and (!ck.out[0usize].fns[u].has_shader_handle_param) {
+            continue
+        }
+        let es = adj_start[u]
+        let ec = adj_count[u]
+        for ei in 0usize..ec {
+            let v = usize.from(adj_callee[es + ei])
+            let cnode = adj_call_node[es + ei]
+            if (v >= fn_count) or (!ck.out[0usize].fns[v].has_shader_handle_param) or (cnode == ast.INVALID_NODE) {
+                continue
+            }
+            let arg_start = pool.a[usize.from(cnode)]
+            let arg_count = usize.from(pool.b[usize.from(cnode)])
+            let vp_count = Vec.len(ck.out[0usize].fns[v].params)
+            let n_check = if arg_count < vp_count { arg_count } else { vp_count }
+            for vpi in 0usize..n_check {
+                let cp = ck.out[0usize].fns[v].params[vpi]
+                let dshape = sema_decls.classify_descriptor_param(ck.out[0usize].types, cp.ty)
+                if (!dshape.is_descriptor) or (dshape.kind != sema_model.KPARAM_STORAGE_IMAGE2D) {
+                    continue
+                }
+                let arg_node = sema_model.list_item(pool, arg_start, u32.trunc(vpi))
+                let arg_expr = pool.a[usize.from(arg_node)]
+                let upi = find_fn_param_idx_for_desc_expr(ck.out[0usize], pool, u32.trunc(u), arg_expr)
+                if upi == sema_model.INVALID_INDEX { continue }
+                var caller_access: u8 = 0u8
+                if ck.out[0usize].fns[u].is_kernel {
+                    let kidx = usize.from(ck.out[0usize].fns[u].kernel_idx)
+                    if kidx < kcount {
+                        let bn = Vec.len(ck.out[0usize].kernels[kidx].bindings)
+                        for bi in 0usize..bn {
+                            let b = ck.out[0usize].kernels[kidx].bindings[bi]
+                            if (b.kind == sema_model.KPARAM_STORAGE_IMAGE2D) and (b.param_idx == upi) {
+                                caller_access = b.image_access_flags
+                                break
+                            }
+                        }
+                    }
+                } else {
+                    caller_access = ck.out[0usize].fns[u].params[usize.from(upi)].image_access_flags
+                }
+                let caller_ro = (caller_access & sema_model.IMG_ACCESS_READONLY) != 0u8
+                let caller_wo = (caller_access & sema_model.IMG_ACCESS_WRITEONLY) != 0u8
+                let explicit_conflict = (caller_ro and ((cp.image_access_flags & sema_model.IMG_ACCESS_WRITEONLY) != 0u8)) or
+                    (caller_wo and ((cp.image_access_flags & sema_model.IMG_ACCESS_READONLY) != 0u8))
+                if (!explicit_conflict) and ((caller_ro and cp.writes_storage_image) or (caller_wo and cp.reads_storage_image)) {
+                    diag.error(inout diags, "E_SEMA_SHADER_ATTR", ast.span_of(pool, arg_node), "storage image access qualifier mismatch when calling shader helper")
+                }
+            }
+        }
     }
     var validated = Vec.[u8].new()
     Vec.resize(inout validated, fn_count, 0u8)
+    var reachable_from_kernel = Vec.[u8].new()
+    Vec.resize(inout reachable_from_kernel, fn_count, 0u8)
     for ki in 0usize..kcount {
         var color = Vec.[u8].new()
         Vec.resize(inout color, fn_count, 0u8)
+        var visited_order = Vec.[usize].new()
         let root_fn = usize.from(ck.out[0usize].kernels[ki].fn_idx)
+        let stage = ck.out[0usize].kernels[ki].stage
         if root_fn < fn_count {
-            kernel_call_graph_dfs(ck.out[0usize], pool, strings, adj_start, adj_count, adj_callee, adj_span, root_fn, inout color, inout validated, inout diags)
+            kernel_call_graph_dfs(ck.out[0usize], pool, strings, adj_start, adj_count, adj_callee, adj_span, stage, root_fn, inout color, inout validated, inout reachable_from_kernel, inout visited_order, inout diags)
+        }
+        var seen_cids = Vec.[u32].new()
+        var seen_spec_ids = Vec.[u32].new()
+        var seen_spec_cids = Vec.[u32].new()
+        let wg_x = ck.out[0usize].kernels[ki].wg_spec_const_x
+        let wg_y = ck.out[0usize].kernels[ki].wg_spec_const_y
+        let wg_z = ck.out[0usize].kernels[ki].wg_spec_const_z
+        record_kernel_spec_const(inout ck, pool, ki, wg_x, inout seen_cids, inout seen_spec_ids, inout seen_spec_cids, inout diags)
+        record_kernel_spec_const(inout ck, pool, ki, wg_y, inout seen_cids, inout seen_spec_ids, inout seen_spec_cids, inout diags)
+        record_kernel_spec_const(inout ck, pool, ki, wg_z, inout seen_cids, inout seen_spec_ids, inout seen_spec_cids, inout diags)
+        for vi in 0usize..Vec.len(visited_order) {
+            let u = visited_order[vi]
+            let ss = spec_start[u]
+            let sc = spec_count[u]
+            for si in 0usize..sc {
+                record_kernel_spec_const(inout ck, pool, ki, spec_cids[ss + si], inout seen_cids, inout seen_spec_ids, inout seen_spec_cids, inout diags)
+            }
+        }
+    }
+    for fi in 0usize..fn_count {
+        if ck.out[0usize].fns[fi].has_shader_handle_param and (!ck.out[0usize].fns[fi].is_kernel) and (reachable_from_kernel[fi] == 0u8) {
+            let dnode = ck.out[0usize].fns[fi].decl_node
+            let sp = if dnode != ast.INVALID_NODE { ast.span_of(pool, dnode) } else { source.span_invalid() }
+            diag.error(inout diags, "E_SEMA_GPU_STAGE", sp, "shader handle or Uniform type is only allowed as a shader parameter or in a shader helper function")
         }
     }
     let dn = Vec.len(ck.dispatch_cpu_kidxs)
@@ -12861,6 +13245,7 @@ fn check_fn_body(
     ck.cur_fail_types = sema_model.copy_vec_u32(ck.out[0usize].fns[fi].fail_types)
     ck.cur_error_type = ck.out[0usize].fns[fi].error_type
     ck.in_kernel = ck.out[0usize].fns[fi].is_kernel
+    ck.in_shader_handle_helper = (!ck.in_kernel) and ck.out[0usize].fns[fi].has_shader_handle_param
     ck.cur_shader_stage = if ck.in_kernel and (usize.from(ck.out[0usize].fns[fi].kernel_idx) < Vec.len(ck.out[0usize].kernels)) {
         ck.out[0usize].kernels[usize.from(ck.out[0usize].fns[fi].kernel_idx)].stage
     } else {
@@ -12998,6 +13383,7 @@ fn check_fn_body(
     ck.contract_local_limit = 0u32
     ck.cur_fn_idx = sema_model.INVALID_INDEX
     ck.in_kernel = false
+    ck.in_shader_handle_helper = false
     ck.cur_shader_stage = sema_model.SHADER_STAGE_COMPUTE
 }
 
@@ -13016,6 +13402,7 @@ fn check_test_body(
     Vec.clear(inout ck.cur_fail_types)
     ck.cur_error_type = types.TY_ERROR
     ck.in_kernel = false
+    ck.in_shader_handle_helper = false
     ck.cur_shader_stage = sema_model.SHADER_STAGE_COMPUTE
     Vec.clear(inout ck.active_caps)
     sema_model.add_active_cap(inout ck, sema_model.CAP_ALLOC)
@@ -14993,7 +15380,7 @@ pub fn check_program(
         gi = gi + 1usize
     }
 
-    check_kernel_call_graph_and_helpers(ck, pool, strings, inout diags)
+    check_kernel_call_graph_and_helpers(inout ck, pool, strings, inout diags)
 
     types.populate_property_cache(inout ck.out[0usize].types)
     ck.out[0usize].node_fallible_err = sema_model.copy_vec_u32(ck.node_fallible_err)

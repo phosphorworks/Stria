@@ -641,6 +641,10 @@ public:
                     break;
                 }
                 case NodeKind::TableDecl: {
+                    if (hasAttr(decl, "spec_const")) {
+                        m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[decl],
+                                      "'@spec_const' is only valid on top-level 'const' declarations");
+                    }
                     const SymId name = m_ast.names[decl];
                     if (!checkDuplicateType(name, m_ast.spans[decl])) {
                         TableInfo info;
@@ -655,6 +659,10 @@ public:
                     break;
                 }
                 case NodeKind::EnumDecl: {
+                    if (hasAttr(decl, "spec_const")) {
+                        m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[decl],
+                                      "'@spec_const' is only valid on top-level 'const' declarations");
+                    }
                     const SymId name = m_ast.names[decl];
                     if (!checkDuplicateType(name, m_ast.spans[decl])) {
                         if (hasGenParams(decl)) {
@@ -940,8 +948,88 @@ public:
                     }
                     const TypeId ty = resolveType(m_ast.a[decl]);
                     const bool isPub = (m_ast.flags[decl] & kFlagPub) != 0;
+                    bool isSpecConst = false;
+                    uint32_t specConstId = 0;
+                    {
+                        const uint32_t as = m_ast.c[decl];
+                        const uint32_t ac = m_ast.d[decl];
+                        for (uint32_t ai = 0; ai < ac; ++ai) {
+                            const NodeId attr = listItem(as, ai);
+                            if (attr == kInvalidNode || m_ast.kinds[attr] != NodeKind::Attr) {
+                                continue;
+                            }
+                            const std::string_view aname = m_strings.view(m_ast.names[attr]);
+                            if (aname == "target") {
+                                continue;
+                            }
+                            if (aname == "spec_const") {
+                                if (isSpecConst) {
+                                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr],
+                                                  "duplicate '@spec_const' attribute");
+                                    continue;
+                                }
+                                const uint32_t aas = m_ast.a[attr];
+                                const uint32_t aac = m_ast.b[attr];
+                                if (aac != 1U) {
+                                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr],
+                                                  "'@spec_const' requires 1 argument 'id = N' or 'N'");
+                                    continue;
+                                }
+                                const NodeId arg = listItem(aas, 0);
+                                const SymId keySym = m_ast.names[arg];
+                                if (keySym != kInvalidSym && m_strings.view(keySym) != "id") {
+                                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[arg],
+                                                  "unknown '@spec_const' argument '"
+                                                      + std::string(m_strings.view(keySym)) + "', expected 'id'");
+                                    continue;
+                                }
+                                const NodeId valNode = m_ast.a[arg];
+                                uint64_t idVal = 0;
+                                if (!evalConstGenericArg(valNode, idVal)
+                                    || idVal > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+                                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[arg],
+                                                  "'@spec_const' id must be a non-negative u32 constant");
+                                    continue;
+                                }
+                                isSpecConst = true;
+                                specConstId = static_cast<uint32_t>(idVal);
+                            } else {
+                                m_diags.error("E_SEMA_UNKNOWN_ATTR", m_ast.spans[attr],
+                                              "unknown const attribute '@" + std::string(aname) + "'");
+                            }
+                        }
+                    }
+                    if (isSpecConst) {
+                        TypeId baseTy = ty;
+                        while (m_out.types.kindOf(baseTy) == TypeKind::Distinct) {
+                            baseTy = m_out.types.distinctInfo(baseTy).underlying;
+                        }
+                        if (baseTy != kErrorType && baseTy != kBoolType && baseTy != kI32Type && baseTy != kU32Type
+                            && baseTy != kF32Type) {
+                            m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[decl],
+                                          "'@spec_const' requires scalar type 'bool', 'i32', 'u32' or 'f32', got '"
+                                              + m_out.types.format(ty, m_strings) + "'");
+                        }
+                        for (const auto& existing : m_out.consts) {
+                            if (existing.moduleId == modId && existing.isSpecConst
+                                && existing.specConstId == specConstId) {
+                                m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[decl],
+                                              "duplicate '@spec_const' id " + std::to_string(specConstId)
+                                                  + " in module");
+                                break;
+                            }
+                        }
+                    }
                     const auto cid = static_cast<uint32_t>(m_out.consts.size());
-                    m_out.consts.push_back(ConstDeclInfo{name, decl, modId, ty, isPub, ConstValue{}, false, {}});
+                    ConstDeclInfo cdi;
+                    cdi.name = name;
+                    cdi.declNode = decl;
+                    cdi.moduleId = modId;
+                    cdi.type = ty;
+                    cdi.isPub = isPub;
+                    cdi.isSpecConst = isSpecConst;
+                    cdi.specConstId = specConstId;
+                    m_out.consts.push_back(std::move(cdi));
                     curMod().constByName[name] = cid;
                     setNode(decl, ty, TargetKind::Const, cid);
                     break;
@@ -967,7 +1055,10 @@ public:
                                 continue;
                             }
                             const std::string_view aname = m_strings.view(m_ast.names[aitem]);
-                            if ((aname == "early_fragment_tests" || aname == "depth") && !hasFragment) {
+                            if (aname == "spec_const") {
+                                m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[aitem],
+                                              "'@spec_const' is only valid on top-level 'const' declarations");
+                            } else if ((aname == "early_fragment_tests" || aname == "depth") && !hasFragment) {
                                 m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[aitem],
                                               "'@" + std::string(aname) + "' is only valid on '@fragment' functions");
                             } else if (aname != "extern" && aname != "compute" && aname != "vertex"
@@ -1026,6 +1117,7 @@ public:
 
                     const uint32_t s = m_ast.a[decl];
                     const uint32_t c = m_ast.b[decl];
+                    const bool isMainFn = (modId == m_entryMod && m_strings.view(name) == "main");
                     for (uint32_t i = 0; i < c; ++i) {
                         const NodeId item = listItem(s, i);
                         if (m_ast.kinds[item] != NodeKind::Param) {
@@ -1034,11 +1126,6 @@ public:
                         FnParamInfo pi;
                         pi.name = m_ast.names[item];
                         pi.type = isShader ? resolveKernelParamType(m_ast.a[item]) : resolveType(m_ast.a[item]);
-                        if (!isShader && pi.type != kErrorType && containsShaderOnlyHandle(pi.type)) {
-                            m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[item],
-                                          "shader handle or Uniform type '" + m_out.types.format(pi.type, m_strings)
-                                              + "' is only allowed as a shader parameter");
-                        }
                         const uint32_t pf = m_ast.flags[item];
                         if ((pf & kFlagInout) != 0) {
                             pi.mode = ParamMode::Inout;
@@ -1048,6 +1135,66 @@ public:
                             pi.mode = ParamMode::InBorrow;
                         } else {
                             pi.mode = ParamMode::In;
+                        }
+                        if (!isShader && pi.type != kErrorType && containsShaderOnlyHandle(pi.type)) {
+                            const DescriptorParamShape dshape = classifyDescriptorParam(pi.type);
+                            const bool isUbo = (m_out.types.kindOf(pi.type) == TypeKind::Uniform);
+                            const bool isValidHelperHandle = !hasExtern && !isMainFn
+                                && (isUbo
+                                    || (dshape.isDescriptor
+                                        && (dshape.arrayKind == kDescArrayNone
+                                            || (dshape.arrayKind == kDescArrayFixed && dshape.arrayLen > 0U))));
+                            if (!isValidHelperHandle) {
+                                m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[item],
+                                              "shader handle or Uniform type '" + m_out.types.format(pi.type, m_strings)
+                                                  + "' is only allowed as a shader parameter");
+                            } else {
+                                fn.hasShaderHandleParam = true;
+                                if (pi.mode == ParamMode::Inout || pi.mode == ParamMode::Move) {
+                                    m_diags.error("E_SEMA_KERNEL_PARAM", m_ast.spans[item],
+                                                  "shader helper descriptor or 'Uniform' parameter '"
+                                                      + std::string(m_strings.view(pi.name)) + "' must use 'in' mode");
+                                }
+                                if (isUbo) {
+                                    const TypeId inner = m_out.types.uniformInfo(pi.type).inner;
+                                    std::string reason;
+                                    if (m_out.types.kindOf(inner) != TypeKind::Struct
+                                        || !m_out.types.isShaderUboLegalType(inner, &reason)) {
+                                        if (reason.empty()) {
+                                            reason = "Uniform[T] requires a ZeroValid @flat @layout(std140) struct";
+                                        }
+                                        m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[item],
+                                                      "invalid Uniform buffer type '"
+                                                          + m_out.types.format(inner, m_strings) + "': " + reason);
+                                    }
+                                }
+                                if (m_ast.c[item] > 0U) {
+                                    const ParsedShaderSlotAttrs hattrs = parseShaderSlotAttrs(
+                                        m_ast.b[item], m_ast.c[item], ShaderStage::Compute, /*isOutput=*/false,
+                                        /*allowBinding=*/false);
+                                    if (hattrs.hasLocation || hattrs.hasBuiltIn || hattrs.hasBinding || hattrs.hasIndex
+                                        || hattrs.interpFlags != 0U) {
+                                        m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[item],
+                                                      "shader helper parameter only supports '@format', '@readonly' "
+                                                      "and '@writeonly' on 'StorageImage2D'");
+                                    }
+                                    if (dshape.isDescriptor
+                                        && dshape.kind == KernelParamBinding::Kind::StorageImage2D) {
+                                        if (hattrs.hasFormat) {
+                                            pi.imageFormat = hattrs.imageFormat;
+                                            pi.hasImageFormat = true;
+                                        }
+                                        pi.imageAccessFlags = hattrs.imageAccessFlags;
+                                    } else if (hattrs.hasFormat || hattrs.imageAccessFlags != 0U) {
+                                        m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[item],
+                                                      "'@format', '@readonly' and '@writeonly' are only valid on "
+                                                      "'StorageImage2D' parameters");
+                                    }
+                                }
+                            }
+                        } else if (!isShader && m_ast.c[item] > 0U) {
+                            m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[item],
+                                          "shader parameter attributes are only valid on shader parameters");
                         }
                         setNode(item, pi.type);
                         fn.params.push_back(pi);
@@ -1319,7 +1466,21 @@ public:
                     m_out.consts[cid].foldedValue = cv;
                 }
             }
+            if (m_out.consts[cid].isSpecConst) {
+                if (exprUsesSpecConst(initNode)) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[initNode],
+                                  "'@spec_const' initializer cannot reference another '@spec_const'");
+                } else if (m_diags.diagnostics().size() == errsBefore
+                           && m_out.consts[cid].foldedValue.kind == ConstValue::Kind::Invalid) {
+                    m_diags.error("E_SEMA_CONST_EXPR", m_ast.spans[initNode],
+                                  "'@spec_const' initializer must be a compile-time constant");
+                }
+            } else if (exprUsesSpecConst(initNode)) {
+                m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[initNode],
+                              "'const' initializer cannot reference a '@spec_const'");
+            }
         }
+        resolveComputeWorkgroupSizes();
 
         // Check top-level `static_assert(cond)` declarations after layouts and constants are resolved.
         for (uint32_t modId = 0; modId < realModCount; ++modId) {
@@ -2110,6 +2271,13 @@ private:
     std::map<InstKey, TypeId> m_genericTypeInsts;
     std::set<InstKey> m_resolvingGenericAliases;
     std::map<InstKey, uint32_t> m_genericFnInsts;
+    struct PendingComputeWg
+    {
+        uint32_t kernelIdx = 0;
+        uint32_t moduleId = 0;
+        NodeId argNode = kInvalidNode;
+    };
+    std::vector<PendingComputeWg> m_pendingComputeWgArgs;
     std::vector<PendingGenericFn> m_pendingGenericFnBodies;
     uint32_t m_instDepth = 0;
     static constexpr uint32_t kMaxInstDepth = 64;
@@ -2248,6 +2416,7 @@ private:
     TypeId m_curErrorType = kErrorType;
     uint32_t m_curFnIdx = std::numeric_limits<uint32_t>::max();
     bool m_inKernel = false;
+    bool m_inShaderHandleHelper = false;
     bool m_inTestBody = false;
     bool m_expectBoolVec = false;
 
@@ -2936,8 +3105,14 @@ private:
     bool isCopyableView(TypeId tid) const
     {
         const TypeKind k = m_out.types.kindOf(tid);
-        if (k == TypeKind::CStr) {
+        if (k == TypeKind::CStr || k == TypeKind::Sampler2D || k == TypeKind::Sampler2DArray
+            || k == TypeKind::StorageImage2D || k == TypeKind::Texture2D || k == TypeKind::Sampler
+            || k == TypeKind::Sampler3D || k == TypeKind::SamplerCube || k == TypeKind::Sampler2DShadow
+            || k == TypeKind::Uniform) {
             return true;
+        }
+        if (k == TypeKind::Array) {
+            return isCopyableView(m_out.types.arrayInfo(tid).elem);
         }
         if (k == TypeKind::FnType) {
             const ClosureKind ck = m_out.types.fnTypeInfo(tid).kind;
@@ -5439,6 +5614,7 @@ private:
 
         bool seenWg = false;
         bool seenFp = false;
+        NodeId pendingWgArg = kInvalidNode;
         const uint32_t s = m_ast.a[decl];
         const uint32_t c = m_ast.b[decl];
         for (uint32_t i = 0; i < c; ++i) {
@@ -5474,31 +5650,7 @@ private:
                                       "'@compute' workgroup 'wg' requires a 3-tuple of positive u32 constants");
                         continue;
                     }
-                    uint64_t dims[3] = {0, 0, 0};
-                    bool dimsOk = true;
-                    const uint32_t ts = m_ast.a[valNode];
-                    for (uint32_t d = 0; d < 3U; ++d) {
-                        const NodeId dn = listItem(ts, d);
-                        if (!evalConstGenericArg(dn, dims[d]) || dims[d] == 0ULL
-                            || dims[d] > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-                            dimsOk = false;
-                            break;
-                        }
-                    }
-                    if (!dimsOk) {
-                        m_diags.error("E_SEMA_KERNEL_WORKGROUP", m_ast.spans[arg],
-                                      "'@compute' workgroup dimensions must be positive u32 constants");
-                        continue;
-                    }
-                    if (dims[0] > 1024ULL || dims[1] > 1024ULL || dims[2] > 1024ULL
-                        || (dims[0] * dims[1] * dims[2]) > 1024ULL) {
-                        m_diags.error("E_SEMA_KERNEL_WORKGROUP", m_ast.spans[arg],
-                                      "'@compute' workgroup size wx * wy * wz cannot exceed 1024");
-                        continue;
-                    }
-                    ki.wgX = static_cast<uint32_t>(dims[0]);
-                    ki.wgY = static_cast<uint32_t>(dims[1]);
-                    ki.wgZ = static_cast<uint32_t>(dims[2]);
+                    pendingWgArg = arg;
                 } else if (key == "fp") {
                     if (seenFp) {
                         m_diags.error("E_SEMA_KERNEL_ATTR", m_ast.spans[arg],
@@ -5735,6 +5887,93 @@ private:
         fn.isKernel = true;
         fn.kernelIdx = static_cast<uint32_t>(m_out.kernels.size());
         m_out.kernels.push_back(std::move(ki));
+        if (pendingWgArg != kInvalidNode) {
+            m_pendingComputeWgArgs.push_back(PendingComputeWg{fn.kernelIdx, m_curMod, pendingWgArg});
+        }
+    }
+
+    void resolveComputeWorkgroupSizes()
+    {
+        for (const auto& item : m_pendingComputeWgArgs) {
+            if (item.kernelIdx >= m_out.kernels.size() || item.argNode == kInvalidNode) {
+                continue;
+            }
+            m_curMod = item.moduleId;
+            const NodeId arg = item.argNode;
+            const NodeId valNode = m_ast.a[arg];
+            uint64_t dims[3] = {0, 0, 0};
+            uint32_t wgSpecCids[3] = {std::numeric_limits<uint32_t>::max(), std::numeric_limits<uint32_t>::max(),
+                                      std::numeric_limits<uint32_t>::max()};
+            bool dimsOk = true;
+            const uint32_t ts = m_ast.a[valNode];
+            for (uint32_t d = 0; d < 3U; ++d) {
+                const NodeId dn = listItem(ts, d);
+                constexpr uint32_t kNoSpec = std::numeric_limits<uint32_t>::max();
+                uint32_t specCid = kNoSpec;
+                if (lookupSpecConstNode(dn, specCid)) {
+                    TypeId sTy = m_out.consts[specCid].type;
+                    while (m_out.types.kindOf(sTy) == TypeKind::Distinct) {
+                        sTy = m_out.types.distinctInfo(sTy).underlying;
+                    }
+                    if (sTy != kU32Type) {
+                        dimsOk = false;
+                        break;
+                    }
+                    wgSpecCids[d] = specCid;
+                }
+                bool gotDim = evalConstGenericArg(dn, dims[d]);
+                if (!gotDim && wgSpecCids[d] == kNoSpec) {
+                    resetFnLocalState();
+                    ensureNodeCapacity();
+                    const size_t errsBefore = m_diags.diagnostics().size();
+                    (void)checkExpr(dn, kU32Type);
+                    if (exprUsesSpecConst(dn)) {
+                        dimsOk = false;
+                        break;
+                    }
+                    if (m_diags.diagnostics().size() == errsBefore) {
+                        std::unordered_set<uint32_t> evalVisiting;
+                        ConstValue cv;
+                        if (evalConstValue(dn, cv, evalVisiting)) {
+                            const ConstValue* ucv = &cv;
+                            while (ucv->kind == ConstValue::Kind::Distinct && !ucv->elements.empty()) {
+                                ucv = &ucv->elements[0];
+                            }
+                            if (ucv->kind == ConstValue::Kind::Unsigned) {
+                                dims[d] = ucv->unsignedVal;
+                                gotDim = true;
+                            } else if (ucv->kind == ConstValue::Kind::Signed && ucv->signedVal >= 0) {
+                                dims[d] = static_cast<uint64_t>(ucv->signedVal);
+                                gotDim = true;
+                            }
+                        }
+                    }
+                }
+                if (!gotDim || dims[d] == 0ULL
+                    || dims[d] > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+                    dimsOk = false;
+                    break;
+                }
+            }
+            if (!dimsOk) {
+                m_diags.error("E_SEMA_KERNEL_WORKGROUP", m_ast.spans[arg],
+                              "'@compute' workgroup dimensions must be positive u32 constants");
+                continue;
+            }
+            if (dims[0] > 1024ULL || dims[1] > 1024ULL || dims[2] > 1024ULL
+                || (dims[0] * dims[1] * dims[2]) > 1024ULL) {
+                m_diags.error("E_SEMA_KERNEL_WORKGROUP", m_ast.spans[arg],
+                              "'@compute' workgroup size wx * wy * wz cannot exceed 1024");
+                continue;
+            }
+            auto& ki = m_out.kernels[item.kernelIdx];
+            ki.wgX = static_cast<uint32_t>(dims[0]);
+            ki.wgY = static_cast<uint32_t>(dims[1]);
+            ki.wgZ = static_cast<uint32_t>(dims[2]);
+            ki.wgSpecConstX = wgSpecCids[0];
+            ki.wgSpecConstY = wgSpecCids[1];
+            ki.wgSpecConstZ = wgSpecCids[2];
+        }
     }
 
     struct ParsedShaderSlotAttrs
@@ -6967,6 +7206,123 @@ private:
         return kErrorType;
     }
 
+    bool lookupSpecConstNode(NodeId n, uint32_t& outCid) const
+    {
+        if (n == kInvalidNode || n >= m_ast.kinds.size()) {
+            return false;
+        }
+        const NodeKind nk = m_ast.kinds[n];
+        if (nk == NodeKind::IdentExpr) {
+            if (const auto cit = curMod().constByName.find(m_ast.names[n]); cit != curMod().constByName.end()) {
+                if (cit->second < m_out.consts.size() && m_out.consts[cit->second].isSpecConst) {
+                    outCid = cit->second;
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (nk == NodeKind::FieldExpr) {
+            const NodeId base = m_ast.a[n];
+            if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::IdentExpr) {
+                if (const auto ait = curMod().importAliasToModId.find(m_ast.names[base]);
+                    ait != curMod().importAliasToModId.end()) {
+                    const uint32_t tmod = ait->second;
+                    if (const auto cit = m_modules[tmod].constByName.find(m_ast.names[n]);
+                        cit != m_modules[tmod].constByName.end()) {
+                        if (cit->second < m_out.consts.size() && m_out.consts[cit->second].isSpecConst) {
+                            outCid = cit->second;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    bool exprUsesSpecConstImpl(NodeId id, std::unordered_set<uint32_t>& visitedConsts) const
+    {
+        if (id == kInvalidNode || id >= m_ast.kinds.size()) {
+            return false;
+        }
+        if ((m_ast.kinds[id] == NodeKind::IdentExpr || m_ast.kinds[id] == NodeKind::FieldExpr)
+            && m_out.nodeTargetKinds[id] == TargetKind::Const) {
+            const uint32_t cid = m_out.nodeTargets[id];
+            if (cid < m_out.consts.size()) {
+                if (m_out.consts[cid].isSpecConst) {
+                    return true;
+                }
+                if (!m_out.consts[cid].isSynthetic && m_out.consts[cid].declNode != kInvalidNode
+                    && visitedConsts.insert(cid).second) {
+                    return exprUsesSpecConstImpl(m_ast.b[m_out.consts[cid].declNode], visitedConsts);
+                }
+            }
+            return false;
+        }
+        switch (m_ast.kinds[id]) {
+        case NodeKind::UnaryExpr:
+        case NodeKind::MoveExpr:
+        case NodeKind::FieldExpr:
+        case NodeKind::TupleIndexExpr:
+        case NodeKind::CallArg:
+        case NodeKind::FieldInit:
+            return exprUsesSpecConstImpl(m_ast.a[id], visitedConsts);
+        case NodeKind::BinaryExpr:
+        case NodeKind::IndexExpr:
+            return exprUsesSpecConstImpl(m_ast.a[id], visitedConsts)
+                || exprUsesSpecConstImpl(m_ast.b[id], visitedConsts);
+        case NodeKind::IfExpr:
+            return exprUsesSpecConstImpl(m_ast.a[id], visitedConsts)
+                || exprUsesSpecConstImpl(m_ast.b[id], visitedConsts)
+                || exprUsesSpecConstImpl(m_ast.c[id], visitedConsts);
+        case NodeKind::CallExpr:
+        case NodeKind::TupleExpr:
+        case NodeKind::ArrayExpr:
+        case NodeKind::Block:
+        case NodeKind::StructLitExpr: {
+            if (m_ast.kinds[id] == NodeKind::CallExpr && exprUsesSpecConstImpl(m_ast.c[id], visitedConsts)) {
+                return true;
+            }
+            const uint32_t s = m_ast.a[id];
+            const uint32_t c = m_ast.b[id];
+            for (uint32_t i = 0; i < c; ++i) {
+                if (exprUsesSpecConstImpl(listItem(s, i), visitedConsts)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        default:
+            return false;
+        }
+    }
+
+    bool exprUsesSpecConst(NodeId id) const
+    {
+        std::unordered_set<uint32_t> visitedConsts;
+        return exprUsesSpecConstImpl(id, visitedConsts);
+    }
+
+    bool isTagOnlyShaderEnum(TypeId ty) const
+    {
+        while (m_out.types.kindOf(ty) == TypeKind::Distinct) {
+            ty = m_out.types.distinctInfo(ty).underlying;
+        }
+        if (m_out.types.kindOf(ty) != TypeKind::Enum) {
+            return false;
+        }
+        const auto& ei = m_out.types.enumInfo(ty);
+        if (ei.isLinear || ei.isOpenExternC || ei.variants.empty()) {
+            return false;
+        }
+        for (const auto& v : ei.variants) {
+            if (!v.payloads.empty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool isShaderHelperValueType(TypeId ty) const
     {
         if (ty == kErrorType || ty == kBoolType || ty == kU32Type || ty == kI32Type || ty == kF32Type || ty == kMat2Type
@@ -6976,6 +7332,9 @@ private:
         const TypeKind k = m_out.types.kindOf(ty);
         if (k == TypeKind::Distinct) {
             return isShaderHelperValueType(m_out.types.distinctInfo(ty).underlying);
+        }
+        if (k == TypeKind::Enum) {
+            return isTagOnlyShaderEnum(ty);
         }
         if (k == TypeKind::SimdVec) {
             const auto& sv = m_out.types.simdVecInfo(ty);
@@ -7001,21 +7360,82 @@ private:
         return false;
     }
 
+    bool isShaderHelperParamType(TypeId ty) const
+    {
+        if (isShaderHelperValueType(ty)) {
+            return true;
+        }
+        if (m_out.types.kindOf(ty) == TypeKind::Uniform) {
+            const TypeId inner = m_out.types.uniformInfo(ty).inner;
+            return m_out.types.kindOf(inner) == TypeKind::Struct && m_out.types.isShaderUboLegalType(inner);
+        }
+        const DescriptorParamShape dshape = classifyDescriptorParam(ty);
+        return dshape.isDescriptor
+            && (dshape.arrayKind == kDescArrayNone || (dshape.arrayKind == kDescArrayFixed && dshape.arrayLen > 0U));
+    }
+
+    uint32_t findFnParamIdxForDescExpr(uint32_t fnIdx, NodeId expr) const
+    {
+        if (fnIdx >= m_out.fns.size() || expr == kInvalidNode || expr >= m_ast.kinds.size()) {
+            return std::numeric_limits<uint32_t>::max();
+        }
+        NodeId cur = expr;
+        if (m_ast.kinds[cur] == NodeKind::IndexExpr) {
+            cur = m_ast.a[cur];
+        }
+        if (cur == kInvalidNode || m_ast.kinds[cur] != NodeKind::IdentExpr
+            || m_out.nodeTargetKinds[cur] != TargetKind::Local) {
+            return std::numeric_limits<uint32_t>::max();
+        }
+        const uint32_t lid = m_out.nodeTargets[cur];
+        const auto& params = m_out.fns[fnIdx].params;
+        for (uint32_t pi = 0; pi < params.size(); ++pi) {
+            if (params[pi].localId == lid) {
+                return pi;
+            }
+        }
+        return std::numeric_limits<uint32_t>::max();
+    }
+
     void checkKernelCallGraphRecursion()
     {
+        const size_t fnCount = m_out.fns.size();
         if (m_out.kernels.empty()) {
+            for (uint32_t fi = 0; fi < fnCount; ++fi) {
+                if (m_out.fns[fi].hasShaderHandleParam && !m_out.fns[fi].isKernel) {
+                    const Span sp =
+                        (m_out.fns[fi].declNode != kInvalidNode) ? m_ast.spans[m_out.fns[fi].declNode] : Span{};
+                    m_diags.error("E_SEMA_GPU_STAGE", sp,
+                                  "shader handle or Uniform helper function '"
+                                      + std::string(m_strings.view(m_out.fns[fi].name))
+                                      + "' is only allowed when called from a shader");
+                }
+            }
             return;
         }
-        const size_t fnCount = m_out.fns.size();
-        std::vector<std::vector<std::pair<uint32_t, Span>>> adj(fnCount);
+        struct CallEdge
+        {
+            uint32_t calleeFn = 0;
+            Span span{};
+            NodeId callNode = kInvalidNode;
+        };
+        std::vector<std::vector<CallEdge>> adj(fnCount);
+        std::vector<std::vector<uint32_t>> fnSpecConsts(fnCount);
         auto collectCalls = [&](auto&& self, uint32_t ownerFn, NodeId n) -> void {
             if (n == kInvalidNode || n >= m_ast.kinds.size()) {
                 return;
             }
+            if ((m_ast.kinds[n] == NodeKind::IdentExpr || m_ast.kinds[n] == NodeKind::FieldExpr)
+                && m_out.nodeTargetKinds[n] == TargetKind::Const) {
+                const uint32_t cid = m_out.nodeTargets[n];
+                if (cid < m_out.consts.size() && m_out.consts[cid].isSpecConst) {
+                    fnSpecConsts[ownerFn].push_back(cid);
+                }
+            }
             if (m_ast.kinds[n] == NodeKind::CallExpr && m_out.nodeTargetKinds[n] == TargetKind::Fn) {
                 const uint32_t calleeFn = m_out.nodeTargets[n];
                 if (calleeFn < fnCount) {
-                    adj[ownerFn].emplace_back(calleeFn, m_ast.spans[n]);
+                    adj[ownerFn].push_back(CallEdge{calleeFn, m_ast.spans[n], n});
                 }
             }
             const NodeKind k = m_ast.kinds[n];
@@ -7100,7 +7520,98 @@ private:
             }
         }
 
+        // Propagate StorageImage2D read/write usage transitively across helper-to-helper calls.
+        bool imgAccessChanged = true;
+        while (imgAccessChanged) {
+            imgAccessChanged = false;
+            for (uint32_t u = 0; u < fnCount; ++u) {
+                if (!m_out.fns[u].hasShaderHandleParam || m_out.fns[u].isKernel) {
+                    continue;
+                }
+                for (const auto& edge : adj[u]) {
+                    const uint32_t v = edge.calleeFn;
+                    if (v >= fnCount || !m_out.fns[v].hasShaderHandleParam || edge.callNode == kInvalidNode) {
+                        continue;
+                    }
+                    const uint32_t argStart = m_ast.a[edge.callNode];
+                    const uint32_t argCount = m_ast.b[edge.callNode];
+                    const uint32_t nCheck =
+                        std::min<uint32_t>(argCount, static_cast<uint32_t>(m_out.fns[v].params.size()));
+                    for (uint32_t vpi = 0; vpi < nCheck; ++vpi) {
+                        const bool cReads = m_out.fns[v].params[vpi].readsStorageImage;
+                        const bool cWrites = m_out.fns[v].params[vpi].writesStorageImage;
+                        if (!cReads && !cWrites) {
+                            continue;
+                        }
+                        const NodeId argExpr = m_ast.a[listItem(argStart, vpi)];
+                        const uint32_t upi = findFnParamIdxForDescExpr(u, argExpr);
+                        if (upi != std::numeric_limits<uint32_t>::max()) {
+                            if (cReads && !m_out.fns[u].params[upi].readsStorageImage) {
+                                m_out.fns[u].params[upi].readsStorageImage = true;
+                                imgAccessChanged = true;
+                            }
+                            if (cWrites && !m_out.fns[u].params[upi].writesStorageImage) {
+                                m_out.fns[u].params[upi].writesStorageImage = true;
+                                imgAccessChanged = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Enforce @readonly/@writeonly qualifiers against inferred StorageImage2D helper accesses.
+        for (uint32_t u = 0; u < fnCount; ++u) {
+            if (!m_out.fns[u].isKernel && !m_out.fns[u].hasShaderHandleParam) {
+                continue;
+            }
+            for (const auto& edge : adj[u]) {
+                const uint32_t v = edge.calleeFn;
+                if (v >= fnCount || !m_out.fns[v].hasShaderHandleParam || edge.callNode == kInvalidNode) {
+                    continue;
+                }
+                const uint32_t argStart = m_ast.a[edge.callNode];
+                const uint32_t argCount = m_ast.b[edge.callNode];
+                const uint32_t nCheck = std::min<uint32_t>(argCount, static_cast<uint32_t>(m_out.fns[v].params.size()));
+                for (uint32_t vpi = 0; vpi < nCheck; ++vpi) {
+                    const auto& cp = m_out.fns[v].params[vpi];
+                    const DescriptorParamShape dshape = classifyDescriptorParam(cp.type);
+                    if (!dshape.isDescriptor || dshape.kind != KernelParamBinding::Kind::StorageImage2D) {
+                        continue;
+                    }
+                    const NodeId argNode = listItem(argStart, vpi);
+                    const NodeId argExpr = m_ast.a[argNode];
+                    const uint32_t upi = findFnParamIdxForDescExpr(u, argExpr);
+                    if (upi == std::numeric_limits<uint32_t>::max()) {
+                        continue;
+                    }
+                    uint8_t callerAccess = 0U;
+                    if (m_out.fns[u].isKernel && m_out.fns[u].kernelIdx < m_out.kernels.size()) {
+                        for (const auto& b : m_out.kernels[m_out.fns[u].kernelIdx].bindings) {
+                            if (b.kind == KernelParamBinding::Kind::StorageImage2D && b.paramIdx == upi) {
+                                callerAccess = b.imageAccessFlags;
+                                break;
+                            }
+                        }
+                    } else {
+                        callerAccess = m_out.fns[u].params[upi].imageAccessFlags;
+                    }
+                    const bool callerRO = (callerAccess & kStorageImageReadOnly) != 0U;
+                    const bool callerWO = (callerAccess & kStorageImageWriteOnly) != 0U;
+                    const bool explicitConflict = (callerRO && (cp.imageAccessFlags & kStorageImageWriteOnly) != 0U)
+                        || (callerWO && (cp.imageAccessFlags & kStorageImageReadOnly) != 0U);
+                    if (!explicitConflict
+                        && ((callerRO && cp.writesStorageImage) || (callerWO && cp.readsStorageImage))) {
+                        m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[argNode],
+                                      "storage image access qualifier mismatch when calling shader helper '"
+                                          + std::string(m_strings.view(m_out.fns[v].name)) + "'");
+                    }
+                }
+            }
+        }
+
         std::vector<uint8_t> helperValidated(fnCount, 0U);
+        bool curHelperHasHandle = false;
         auto validateHelperBody = [&](auto&& self, NodeId n, const std::string& hname) -> void {
             if (n == kInvalidNode || n >= m_ast.kinds.size()) {
                 return;
@@ -7126,15 +7637,7 @@ private:
                 const TargetKind tk = m_out.nodeTargetKinds[n];
                 const bool stageOnlyCall =
                     (tk == TargetKind::GpuDiscard || tk == TargetKind::GpuBarrier || tk == TargetKind::GpuMemoryBarrier
-                     || tk == TargetKind::GpuAtomic || tk == TargetKind::GpuNonUniform
-                     || tk == TargetKind::SamplerSample || tk == TargetKind::SamplerSampleLod
-                     || tk == TargetKind::SamplerSampleGrad || tk == TargetKind::SamplerSampleBias
-                     || tk == TargetKind::SamplerGather || tk == TargetKind::SamplerSize
-                     || tk == TargetKind::SamplerTexelFetch || tk == TargetKind::SamplerQueryLevels
-                     || tk == TargetKind::SamplerSampleCompare || tk == TargetKind::SamplerSampleCompareLod
-                     || tk == TargetKind::SamplerGatherCompare || tk == TargetKind::StorageImageLoad
-                     || tk == TargetKind::StorageImageStore || tk == TargetKind::StorageImageSize
-                     || tk == TargetKind::UniformGet);
+                     || tk == TargetKind::GpuAtomic || (tk == TargetKind::GpuNonUniform && !curHelperHasHandle));
                 if (!isKernelAllowedCallTarget(tk) || stageOnlyCall
                     || (tk == TargetKind::IntBitOp && !isKernelAllowedIntBitOp(n))) {
                     m_diags.error("E_SEMA_KERNEL_UNSUPPORTED_CALL", m_ast.spans[n],
@@ -7274,12 +7777,19 @@ private:
                               "shader helper function '" + hname + "' forbids 'fails' clauses");
             }
             for (const auto& p : hf.params) {
-                if (p.mode != ParamMode::In && p.mode != ParamMode::InBorrow) {
+                const bool isHandleOrUbo = containsShaderOnlyHandle(p.type);
+                if (isHandleOrUbo) {
+                    if (p.mode != ParamMode::In && p.mode != ParamMode::InBorrow) {
+                        m_diags.error("E_SEMA_KERNEL_PARAM", hspan,
+                                      "shader helper function '" + hname + "' parameter '"
+                                          + std::string(m_strings.view(p.name)) + "' must use 'in' mode");
+                    }
+                } else if (p.mode != ParamMode::In && p.mode != ParamMode::InBorrow && p.mode != ParamMode::Inout) {
                     m_diags.error("E_SEMA_KERNEL_PARAM", hspan,
                                   "shader helper function '" + hname + "' parameter '"
-                                      + std::string(m_strings.view(p.name)) + "' must use 'in' mode");
+                                      + std::string(m_strings.view(p.name)) + "' must use 'in' or 'inout' mode");
                 }
-                if (!isShaderHelperValueType(p.type)) {
+                if (!isShaderHelperParamType(p.type)) {
                     m_diags.error("E_SEMA_KERNEL_ILLEGAL_TYPE", hspan,
                                   "shader helper function '" + hname + "' parameter type '"
                                       + m_out.types.format(p.type, m_strings) + "' is not shader-legal");
@@ -7291,21 +7801,33 @@ private:
                                   + m_out.types.format(hf.returnType, m_strings) + "' is not shader-legal");
             }
             if (hf.declNode != kInvalidNode) {
+                curHelperHasHandle = hf.hasShaderHandleParam;
                 validateHelperBody(validateHelperBody, m_ast.d[hf.declNode], hname);
             }
         };
 
-        for (const auto& ki : m_out.kernels) {
+        std::vector<uint8_t> reachableFromKernel(fnCount, 0U);
+        for (auto& ki : m_out.kernels) {
             std::vector<uint8_t> color(fnCount, 0);
+            std::vector<uint32_t> visitedOrder;
             auto dfs = [&](auto&& self, uint32_t u) -> void {
                 color[u] = 1;
-                for (const auto& [v, sp] : adj[u]) {
+                reachableFromKernel[u] = 1U;
+                visitedOrder.push_back(u);
+                for (const auto& edge : adj[u]) {
+                    const uint32_t v = edge.calleeFn;
+                    const Span sp = edge.span;
                     if (color[v] == 1) {
                         m_diags.error("E_SEMA_KERNEL_RECURSION", sp,
                                       "shader function '" + std::string(m_strings.view(m_out.fns[ki.fnIdx].name))
                                           + "' forbids recursion");
                     } else {
                         validateHelperFn(v, sp);
+                        if (ki.stage != ShaderStage::Fragment && m_out.fns[v].usesFragmentOnlyOps) {
+                            m_diags.error("E_SEMA_GPU_STAGE", sp,
+                                          "shader helper function '" + std::string(m_strings.view(m_out.fns[v].name))
+                                              + "' uses fragment-only operations and cannot be called from this stage");
+                        }
                         if (color[v] == 0) {
                             self(self, v);
                         }
@@ -7314,6 +7836,47 @@ private:
                 color[u] = 2;
             };
             dfs(dfs, ki.fnIdx);
+
+            // Collect all reachable specialization constants and verify unique SpecId per shader.
+            std::unordered_set<uint32_t> seenCids;
+            std::unordered_map<uint32_t, uint32_t> seenSpecIds;
+            auto recordSpecConst = [&](uint32_t cid) {
+                if (cid >= m_out.consts.size() || !m_out.consts[cid].isSpecConst || !seenCids.insert(cid).second) {
+                    return;
+                }
+                const auto& ci = m_out.consts[cid];
+                if (const auto it = seenSpecIds.find(ci.specConstId); it != seenSpecIds.end() && it->second != cid) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[m_out.fns[ki.fnIdx].declNode],
+                                  "duplicate '@spec_const' id " + std::to_string(ci.specConstId) + " used in shader '"
+                                      + std::string(m_strings.view(m_out.fns[ki.fnIdx].name)) + "'");
+                } else {
+                    seenSpecIds[ci.specConstId] = cid;
+                }
+                ki.specConsts.push_back(ShaderSpecConstInfo{ci.name, cid, ci.specConstId, ci.type, ci.foldedValue});
+            };
+            if (ki.wgSpecConstX != std::numeric_limits<uint32_t>::max()) {
+                recordSpecConst(ki.wgSpecConstX);
+            }
+            if (ki.wgSpecConstY != std::numeric_limits<uint32_t>::max()) {
+                recordSpecConst(ki.wgSpecConstY);
+            }
+            if (ki.wgSpecConstZ != std::numeric_limits<uint32_t>::max()) {
+                recordSpecConst(ki.wgSpecConstZ);
+            }
+            for (uint32_t u : visitedOrder) {
+                for (uint32_t cid : fnSpecConsts[u]) {
+                    recordSpecConst(cid);
+                }
+            }
+        }
+        for (uint32_t fi = 0; fi < fnCount; ++fi) {
+            if (m_out.fns[fi].hasShaderHandleParam && !m_out.fns[fi].isKernel && reachableFromKernel[fi] == 0U) {
+                const Span sp = (m_out.fns[fi].declNode != kInvalidNode) ? m_ast.spans[m_out.fns[fi].declNode] : Span{};
+                m_diags.error("E_SEMA_GPU_STAGE", sp,
+                              "shader handle or Uniform helper function '"
+                                  + std::string(m_strings.view(m_out.fns[fi].name))
+                                  + "' is only allowed when called from a shader");
+            }
         }
         for (const auto& [callSpan, kIdx] : m_dispatchCpuCalls) {
             if (kIdx < m_out.kernels.size() && m_out.kernels[kIdx].usesWorkgroupOrSync) {
@@ -7450,6 +8013,9 @@ private:
         const TypeKind k = m_out.types.kindOf(ty);
         if (k == TypeKind::Distinct) {
             return isKernelLocalTypeAllowed(m_out.types.distinctInfo(ty).underlying);
+        }
+        if (k == TypeKind::Enum) {
+            return isTagOnlyShaderEnum(ty);
         }
         if (k == TypeKind::SimdVec) {
             const auto& sv = m_out.types.simdVecInfo(ty);
@@ -7730,13 +8296,10 @@ private:
     }
 
     bool findDescriptorBinding(NodeId descExpr, KernelParamBinding::Kind expectedKind,
-                               KernelParamBinding* outBind = nullptr) const
+                               KernelParamBinding* outBind = nullptr, bool* outFromHelperParam = nullptr,
+                               uint32_t* outHelperParamIdx = nullptr) const
     {
-        if (!m_inKernel || m_curFnIdx >= m_out.fns.size()) {
-            return false;
-        }
-        const uint32_t kIdx = m_out.fns[m_curFnIdx].kernelIdx;
-        if (kIdx >= m_out.kernels.size() || descExpr == kInvalidNode) {
+        if ((!m_inKernel && !m_inShaderHandleHelper) || m_curFnIdx >= m_out.fns.size() || descExpr == kInvalidNode) {
             return false;
         }
         bool isIndexed = false;
@@ -7750,21 +8313,159 @@ private:
         }
         const uint32_t lid = m_out.nodeTargets[targetNode];
         const auto& fn = m_out.fns[m_curFnIdx];
-        for (const auto& b : m_out.kernels[kIdx].bindings) {
-            if (b.kind == expectedKind && b.paramIdx < fn.params.size() && fn.params[b.paramIdx].localId == lid) {
-                if (isIndexed && b.descriptorArrayKind == kDescArrayNone) {
-                    return false;
-                }
-                if (!isIndexed && b.descriptorArrayKind != kDescArrayNone) {
-                    return false;
-                }
-                if (outBind != nullptr) {
-                    *outBind = b;
-                }
-                return true;
+        if (m_inKernel) {
+            const uint32_t kIdx = fn.kernelIdx;
+            if (kIdx >= m_out.kernels.size()) {
+                return false;
             }
+            for (const auto& b : m_out.kernels[kIdx].bindings) {
+                if (b.kind == expectedKind && b.paramIdx < fn.params.size() && fn.params[b.paramIdx].localId == lid) {
+                    if (isIndexed && b.descriptorArrayKind == kDescArrayNone) {
+                        return false;
+                    }
+                    if (!isIndexed && b.descriptorArrayKind != kDescArrayNone) {
+                        return false;
+                    }
+                    if (outBind != nullptr) {
+                        *outBind = b;
+                    }
+                    if (outFromHelperParam != nullptr) {
+                        *outFromHelperParam = false;
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+        for (uint32_t pi = 0; pi < fn.params.size(); ++pi) {
+            const auto& p = fn.params[pi];
+            if (p.localId != lid) {
+                continue;
+            }
+            const DescriptorParamShape dshape = classifyDescriptorParam(p.type);
+            if (!dshape.isDescriptor || dshape.kind != expectedKind) {
+                return false;
+            }
+            if (isIndexed && dshape.arrayKind == kDescArrayNone) {
+                return false;
+            }
+            if (!isIndexed && dshape.arrayKind != kDescArrayNone) {
+                return false;
+            }
+            if (outBind != nullptr) {
+                KernelParamBinding b;
+                b.kind = dshape.kind;
+                b.paramIdx = pi;
+                b.imageFormat = p.imageFormat;
+                b.imageAccessFlags = p.imageAccessFlags;
+                b.descriptorArrayKind = dshape.arrayKind;
+                b.descriptorArrayLen = static_cast<uint32_t>(dshape.arrayLen);
+                *outBind = b;
+            }
+            if (outFromHelperParam != nullptr) {
+                *outFromHelperParam = true;
+            }
+            if (outHelperParamIdx != nullptr) {
+                *outHelperParamIdx = pi;
+            }
+            return true;
         }
         return false;
+    }
+
+    bool inShaderContext() const
+    {
+        return m_inKernel || m_inShaderHandleHelper;
+    }
+
+    void validateShaderHelperCall(uint32_t calleeFnIdx, Span callSpan, uint32_t argStart, uint32_t argCount)
+    {
+        if (calleeFnIdx >= m_out.fns.size()) {
+            return;
+        }
+        const auto& callee = m_out.fns[calleeFnIdx];
+        if (!callee.hasShaderHandleParam) {
+            return;
+        }
+        if (!inShaderContext()) {
+            m_diags.error("E_SEMA_GPU_STAGE", callSpan,
+                          "shader helper function '" + std::string(m_strings.view(callee.name))
+                              + "' with descriptor or 'Uniform' parameters can only be called from shader functions");
+            return;
+        }
+        const uint32_t nCheck = std::min<uint32_t>(argCount, static_cast<uint32_t>(callee.params.size()));
+        for (uint32_t pi = 0; pi < nCheck; ++pi) {
+            const auto& cp = callee.params[pi];
+            const DescriptorParamShape dshape = classifyDescriptorParam(cp.type);
+            if (!dshape.isDescriptor) {
+                continue;
+            }
+            const NodeId argNode = listItem(argStart, pi);
+            const NodeId argExpr = m_ast.a[argNode];
+            if (argExpr == kInvalidNode || m_out.nodeTypes[argExpr] == kErrorType) {
+                continue;
+            }
+            KernelParamBinding callerBind;
+            bool okBind = false;
+            if (dshape.arrayKind == kDescArrayNone) {
+                okBind = findDescriptorBinding(argExpr, dshape.kind, &callerBind);
+            } else {
+                // Fixed descriptor array passed as a whole parameter.
+                if (m_ast.kinds[argExpr] == NodeKind::IdentExpr
+                    && m_out.nodeTargetKinds[argExpr] == TargetKind::Local) {
+                    const uint32_t lid = m_out.nodeTargets[argExpr];
+                    const auto& curFn = m_out.fns[m_curFnIdx];
+                    if (m_inKernel && curFn.kernelIdx < m_out.kernels.size()) {
+                        for (const auto& b : m_out.kernels[curFn.kernelIdx].bindings) {
+                            if (b.kind == dshape.kind && b.paramIdx < curFn.params.size()
+                                && curFn.params[b.paramIdx].localId == lid && b.descriptorArrayKind == dshape.arrayKind
+                                && b.descriptorArrayLen == dshape.arrayLen) {
+                                callerBind = b;
+                                okBind = true;
+                                break;
+                            }
+                        }
+                    } else if (m_inShaderHandleHelper) {
+                        for (uint32_t cpi = 0; cpi < curFn.params.size(); ++cpi) {
+                            if (curFn.params[cpi].localId == lid && curFn.params[cpi].type == cp.type) {
+                                callerBind.kind = dshape.kind;
+                                callerBind.imageFormat = curFn.params[cpi].imageFormat;
+                                callerBind.imageAccessFlags = curFn.params[cpi].imageAccessFlags;
+                                callerBind.descriptorArrayKind = dshape.arrayKind;
+                                callerBind.descriptorArrayLen = static_cast<uint32_t>(dshape.arrayLen);
+                                okBind = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!okBind) {
+                m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[argNode],
+                              "descriptor argument to shader helper '" + std::string(m_strings.view(callee.name))
+                                  + "' must be a shader descriptor parameter or indexed descriptor array");
+                continue;
+            }
+            if (dshape.kind == KernelParamBinding::Kind::StorageImage2D) {
+                if (cp.hasImageFormat && callerBind.imageFormat != cp.imageFormat) {
+                    m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[argNode],
+                                  "storage image format mismatch when calling shader helper '"
+                                      + std::string(m_strings.view(callee.name)) + "'");
+                } else if (storageImageTexelType(callerBind.imageFormat) != storageImageTexelType(cp.imageFormat)) {
+                    m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[argNode],
+                                  "storage image texel type mismatch when calling shader helper '"
+                                      + std::string(m_strings.view(callee.name)) + "'");
+                }
+                if (((callerBind.imageAccessFlags & kStorageImageReadOnly) != 0U
+                     && (cp.imageAccessFlags & kStorageImageWriteOnly) != 0U)
+                    || ((callerBind.imageAccessFlags & kStorageImageWriteOnly) != 0U
+                        && (cp.imageAccessFlags & kStorageImageReadOnly) != 0U)) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[argNode],
+                                  "storage image access qualifier mismatch when calling shader helper '"
+                                      + std::string(m_strings.view(callee.name)) + "'");
+                }
+            }
+        }
     }
 
     TypeId checkSamplerCall(NodeId id, uint32_t descKindCode, std::string_view mname, uint32_t s, uint32_t c)
@@ -7828,7 +8529,7 @@ private:
             const NodeId argExpr = m_ast.a[argNode];
             const TypeId actual = checkExpr(argExpr, expTy);
             checkAssignable(expTy, actual, m_ast.spans[argNode], label);
-            if (m_inKernel && actual == expTy && !findDescriptorBinding(argExpr, bkind)) {
+            if (inShaderContext() && actual == expTy && !findDescriptorBinding(argExpr, bkind)) {
                 m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[argNode],
                               "'" + tname + "." + std::string(mname)
                                   + "' requires a shader descriptor parameter or indexed descriptor array");
@@ -7838,7 +8539,9 @@ private:
 
         if (isShadow) {
             if (mname == "sample_compare") {
-                if (!m_inKernel || m_curShaderStage != ShaderStage::Fragment) {
+                if (m_inShaderHandleHelper) {
+                    m_out.fns[m_curFnIdx].usesFragmentOnlyOps = true;
+                } else if (!m_inKernel || m_curShaderStage != ShaderStage::Fragment) {
                     m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
                                   "'Sampler2DShadow.sample_compare' uses implicit LOD and requires '@fragment'. Use "
                                   "'sample_compare_lod' in '@vertex' or '@compute'");
@@ -7859,7 +8562,7 @@ private:
                 return kF32Type;
             }
             if (mname == "sample_compare_lod") {
-                if (!m_inKernel) {
+                if (!inShaderContext()) {
                     m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
                                   "'Sampler2DShadow.sample_compare_lod' is only allowed inside shader functions");
                 }
@@ -7882,7 +8585,7 @@ private:
                 return kF32Type;
             }
             if (mname == "gather_compare") {
-                if (!m_inKernel) {
+                if (!inShaderContext()) {
                     m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
                                   "'Sampler2DShadow.gather_compare' is only allowed inside shader functions");
                 }
@@ -7903,7 +8606,9 @@ private:
             }
         } else {
             if (mname == "sample") {
-                if (!m_inKernel || m_curShaderStage != ShaderStage::Fragment) {
+                if (m_inShaderHandleHelper) {
+                    m_out.fns[m_curFnIdx].usesFragmentOnlyOps = true;
+                } else if (!m_inKernel || m_curShaderStage != ShaderStage::Fragment) {
                     m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
                                   "'" + tname
                                       + ".sample' uses implicit LOD and requires '@fragment'. Use 'sample_lod' in "
@@ -7936,7 +8641,7 @@ private:
                 return f32x4Ty;
             }
             if (mname == "sample_lod") {
-                if (!m_inKernel) {
+                if (!inShaderContext()) {
                     m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
                                   "'" + tname + ".sample_lod' is only allowed inside shader functions");
                 }
@@ -7974,7 +8679,7 @@ private:
                 return f32x4Ty;
             }
             if (mname == "sample_grad") {
-                if (!m_inKernel) {
+                if (!inShaderContext()) {
                     m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
                                   "'" + tname + ".sample_grad' is only allowed inside shader functions");
                 }
@@ -8005,7 +8710,9 @@ private:
                 return f32x4Ty;
             }
             if (mname == "sample_bias") {
-                if (!m_inKernel || m_curShaderStage != ShaderStage::Fragment) {
+                if (m_inShaderHandleHelper) {
+                    m_out.fns[m_curFnIdx].usesFragmentOnlyOps = true;
+                } else if (!m_inKernel || m_curShaderStage != ShaderStage::Fragment) {
                     m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
                                   "'" + tname + ".sample_bias' uses implicit LOD and requires '@fragment'");
                 }
@@ -8033,7 +8740,7 @@ private:
                 return f32x4Ty;
             }
             if (mname == "gather" && !is3D) {
-                if (!m_inKernel) {
+                if (!inShaderContext()) {
                     m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
                                   "'" + tname + ".gather' is only allowed inside shader functions");
                 }
@@ -8083,7 +8790,7 @@ private:
             }
             if (mname == "texel_fetch" && !isCube) {
                 const TypeId coordTy = (isArray2D || is3D) ? i32x3Ty : i32x2Ty;
-                if (!m_inKernel) {
+                if (!inShaderContext()) {
                     m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
                                   "'" + tname + ".texel_fetch' is only allowed inside shader functions");
                 }
@@ -8113,7 +8820,7 @@ private:
             } else if (isTex2D || isCube || isShadow) {
                 retSizeTy = u32x2Ty;
             }
-            if (!m_inKernel) {
+            if (!inShaderContext()) {
                 m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
                               "'" + tname + ".size' is only allowed inside shader functions");
             }
@@ -8131,7 +8838,7 @@ private:
             return retSizeTy;
         }
         if (mname == "query_levels") {
-            if (!m_inKernel) {
+            if (!inShaderContext()) {
                 m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
                               "'" + tname + ".query_levels' is only allowed inside shader functions");
             }
@@ -8201,7 +8908,7 @@ private:
         };
 
         if (mname == "image_load") {
-            if (!m_inKernel) {
+            if (!inShaderContext()) {
                 m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
                               "'StorageImage2D.image_load' is only allowed inside shader functions");
             }
@@ -8224,7 +8931,13 @@ private:
                     m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[id],
                                   "cannot call 'StorageImage2D.image_load' on a '@writeonly' storage image");
                 }
-            } else if (m_inKernel && t0 == kStorageImage2DType) {
+                if (m_inShaderHandleHelper) {
+                    const uint32_t hpi = findFnParamIdxForDescExpr(m_curFnIdx, imgExpr);
+                    if (hpi != std::numeric_limits<uint32_t>::max()) {
+                        m_out.fns[m_curFnIdx].params[hpi].readsStorageImage = true;
+                    }
+                }
+            } else if (inShaderContext() && t0 == kStorageImage2DType) {
                 m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[listItem(s, 0)],
                               "'StorageImage2D.image_load' requires a 'StorageImage2D' shader parameter");
             }
@@ -8233,7 +8946,7 @@ private:
             return texelTy;
         }
         if (mname == "image_store") {
-            if (!m_inKernel) {
+            if (!inShaderContext()) {
                 m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
                               "'StorageImage2D.image_store' is only allowed inside shader functions");
             }
@@ -8254,7 +8967,13 @@ private:
                     m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[id],
                                   "cannot call 'StorageImage2D.image_store' on a '@readonly' storage image");
                 }
-            } else if (m_inKernel && t0 == kStorageImage2DType) {
+                if (m_inShaderHandleHelper) {
+                    const uint32_t hpi = findFnParamIdxForDescExpr(m_curFnIdx, imgExpr);
+                    if (hpi != std::numeric_limits<uint32_t>::max()) {
+                        m_out.fns[m_curFnIdx].params[hpi].writesStorageImage = true;
+                    }
+                }
+            } else if (inShaderContext() && t0 == kStorageImage2DType) {
                 m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[listItem(s, 0)],
                               "'StorageImage2D.image_store' requires a 'StorageImage2D' shader parameter");
             }
@@ -8267,7 +8986,7 @@ private:
             return kUnitType;
         }
         if (mname == "image_size") {
-            if (!m_inKernel) {
+            if (!inShaderContext()) {
                 m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
                               "'StorageImage2D.image_size' is only allowed inside shader functions");
             }
@@ -8283,7 +9002,7 @@ private:
             checkAssignable(kStorageImage2DType, t0, m_ast.spans[listItem(s, 0)], "StorageImage2D.image_size image");
             StorageImageFormat fmt = StorageImageFormat::Rgba8;
             uint8_t access = 0U;
-            if (!findImageBinding(imgExpr, fmt, access) && m_inKernel && t0 == kStorageImage2DType) {
+            if (!findImageBinding(imgExpr, fmt, access) && inShaderContext() && t0 == kStorageImage2DType) {
                 m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[listItem(s, 0)],
                               "'StorageImage2D.image_size' requires a 'StorageImage2D' shader parameter");
             }
@@ -8346,7 +9065,7 @@ private:
         }
 
         if (mname == "non_uniform") {
-            if (!m_inKernel) {
+            if (!inShaderContext()) {
                 m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
                               "'gpu.non_uniform' is only allowed inside shader functions");
             }
@@ -9230,7 +9949,12 @@ private:
                     m_diags.error("E_SEMA_LAYOUT_INVALID", sp, msg);
                 }
             };
-            if (aname == "flat") {
+            if (aname == "spec_const") {
+                if (reportErrors) {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[item],
+                                  "'@spec_const' is only valid on top-level 'const' declarations");
+                }
+            } else if (aname == "flat") {
                 if (ac != 0) {
                     err(m_ast.spans[item], "'@flat' takes no arguments");
                 }
@@ -9642,12 +10366,16 @@ private:
         }
         auto evalConstIdU64 = [&](uint32_t cid) -> bool {
             const auto& ci = m_out.consts[cid];
-            if (ci.foldedValue.kind == ConstValue::Kind::Unsigned) {
-                valOut = ci.foldedValue.unsignedVal;
+            const ConstValue* cv = &ci.foldedValue;
+            while (cv->kind == ConstValue::Kind::Distinct && !cv->elements.empty()) {
+                cv = &cv->elements[0];
+            }
+            if (cv->kind == ConstValue::Kind::Unsigned) {
+                valOut = cv->unsignedVal;
                 return true;
             }
-            if (ci.foldedValue.kind == ConstValue::Kind::Signed && ci.foldedValue.signedVal >= 0) {
-                valOut = static_cast<uint64_t>(ci.foldedValue.signedVal);
+            if (cv->kind == ConstValue::Kind::Signed && cv->signedVal >= 0) {
+                valOut = static_cast<uint64_t>(cv->signedVal);
                 return true;
             }
             if (ci.isSynthetic || ci.declNode == kInvalidNode || !visitingConsts.insert(cid).second) {
@@ -15976,6 +16704,7 @@ private:
         resetFnLocalState();
         m_curFnIdx = fnIdx;
         m_inKernel = m_out.fns[fnIdx].isKernel;
+        m_inShaderHandleHelper = !m_inKernel && m_out.fns[fnIdx].hasShaderHandleParam;
         m_curShaderStage = (m_inKernel && m_out.fns[fnIdx].kernelIdx < m_out.kernels.size())
             ? m_out.kernels[m_out.fns[fnIdx].kernelIdx].stage
             : ShaderStage::Compute;
@@ -16118,6 +16847,7 @@ private:
         m_contractLocalLimit = 0;
         m_curFnIdx = std::numeric_limits<uint32_t>::max();
         m_inKernel = false;
+        m_inShaderHandleHelper = false;
         m_curShaderStage = ShaderStage::Compute;
         m_curFailTypes.clear();
         m_curErrorType = kErrorType;
@@ -16498,7 +17228,7 @@ private:
             const NodeId tyNode = m_ast.b[st];
             const NodeId init = m_ast.c[st];
             const TypeId annot = (tyNode != kInvalidNode) ? resolveType(tyNode) : kErrorType;
-            if (!m_inKernel && annot != kErrorType && containsShaderOnlyHandle(annot)) {
+            if (!inShaderContext() && annot != kErrorType && containsShaderOnlyHandle(annot)) {
                 m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[tyNode],
                               "shader handle or Uniform type '" + m_out.types.format(annot, m_strings)
                                   + "' is only allowed as a shader parameter");
@@ -16573,6 +17303,9 @@ private:
                         m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr], "'@workgroup' takes no arguments");
                     }
                     isWorkgroupVar = true;
+                } else if (aname == "spec_const") {
+                    m_diags.error("E_SEMA_SHADER_ATTR", m_ast.spans[attr],
+                                  "'@spec_const' is only valid on top-level 'const' declarations");
                 } else {
                     m_diags.error("E_SEMA_UNKNOWN_ATTR", m_ast.spans[attr],
                                   "unsupported statement attribute '@" + std::string(aname) + "'");
@@ -16615,7 +17348,7 @@ private:
                 setNode(st, annot, TargetKind::Local, lid);
                 return kUnitType;
             }
-            if (!m_inKernel && annot != kErrorType && containsShaderOnlyHandle(annot)) {
+            if (!inShaderContext() && annot != kErrorType && containsShaderOnlyHandle(annot)) {
                 m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[tyNode],
                               "shader handle or Uniform type '" + m_out.types.format(annot, m_strings)
                                   + "' is only allowed as a shader parameter");
@@ -18481,6 +19214,12 @@ private:
                                   "Shader.spirv");
                     return kErrorType;
                 }
+                if (m_out.fns[fnIdx].hasShaderHandleParam) {
+                    m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                                  "cannot use shader helper function '" + std::string(m_strings.view(name))
+                                      + "' with descriptor or 'Uniform' parameters as a function value");
+                    return kErrorType;
+                }
                 if (!m_out.fns[fnIdx].hasBody && !m_out.fns[fnIdx].isExternC) {
                     m_diags.error("E_SEMA_EXTERN_FN_UNSUPPORTED", m_ast.spans[id],
                                   "function '" + std::string(m_strings.view(name)) + "' has no body");
@@ -19219,7 +19958,8 @@ private:
                                         /*allowTempTableCol=*/true);
             const DescriptorParamShape baseDesc =
                 (bt != kErrorType) ? classifyDescriptorParam(bt) : DescriptorParamShape{};
-            const bool isDescArray = (m_inKernel && baseDesc.isDescriptor && baseDesc.arrayKind != kDescArrayNone);
+            const bool isDescArray =
+                (inShaderContext() && baseDesc.isDescriptor && baseDesc.arrayKind != kDescArrayNone);
             const uint32_t baseRoot = rootLocalOf(base);
             const bool baseWasMoved = localMoved(baseRoot);
             m_mutatedTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
@@ -21098,6 +21838,12 @@ private:
                                       "cannot use shader function '" + std::string(fname) + "' as a function value",
                                       "invoke compute shaders through Shader.dispatch_cpu or inspect SPIR-V via "
                                       "Shader.spirv");
+                        return kErrorType;
+                    }
+                    if (m_out.fns[fnIdx].hasShaderHandleParam) {
+                        m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
+                                      "cannot use shader helper function '" + std::string(fname)
+                                          + "' with descriptor or 'Uniform' parameters as a function value");
                         return kErrorType;
                     }
                     if (targetModId != m_curMod && !m_out.fns[fnIdx].isPub) {
@@ -28030,6 +28776,7 @@ private:
                     std::find(needsCaps.begin(), needsCaps.end(), kCapScratch) != needsCaps.end();
                 const bool argDiverged = checkCallArguments(id, params, s, c, nullptr, nullptr, calleeNeedsScratch,
                                                             /*returnsView=*/containsAnyView(retTy));
+                validateShaderHelperCall(fnIdx, m_ast.spans[id], s, c);
                 const TypeId res = argDiverged ? kNeverType : retTy;
                 setNode(id, res, TargetKind::Fn, fnIdx);
                 propagateCallResultBorrowsAndScratch(id, res, s, c, calleeNeedsScratch);
@@ -28424,7 +29171,7 @@ private:
                     return checkStorageImageCall(id, mname, s, c);
                 }
                 if (qname == "Uniform" && mname == "get") {
-                    if (!m_inKernel) {
+                    if (!inShaderContext()) {
                         m_diags.error("E_SEMA_GPU_STAGE", m_ast.spans[id],
                                       "'Uniform.get' is only allowed inside GPU shader functions");
                     }
@@ -28460,7 +29207,7 @@ private:
                             m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg],
                                           "'Slice.len' expects a slice, Str or array, got '"
                                               + m_out.types.format(st, m_strings) + "'");
-                        } else if (m_inKernel) {
+                        } else if (inShaderContext()) {
                             const DescriptorParamShape dshape = classifyDescriptorParam(st);
                             if (dshape.isDescriptor && dshape.arrayKind != kDescArrayNone) {
                                 m_diags.error("E_SEMA_SHADER_TYPE", m_ast.spans[id],
@@ -30157,6 +30904,7 @@ private:
                         const bool argDiverged =
                             checkCallArguments(id, params, s, c, nullptr, nullptr, calleeNeedsScratch,
                                                /*returnsView=*/containsAnyView(retTy));
+                        validateShaderHelperCall(fnIdx, m_ast.spans[id], s, c);
                         const TypeId res = argDiverged ? kNeverType : retTy;
                         setNode(id, res, TargetKind::Fn, fnIdx);
                         propagateCallResultBorrowsAndScratch(id, res, s, c, calleeNeedsScratch);

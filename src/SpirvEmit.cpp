@@ -44,6 +44,10 @@ inline constexpr uint16_t kOpConstantFalse = 42U;
 inline constexpr uint16_t kOpConstant = 43U;
 inline constexpr uint16_t kOpConstantComposite = 44U;
 inline constexpr uint16_t kOpConstantNull = 46U;
+inline constexpr uint16_t kOpSpecConstantTrue = 48U;
+inline constexpr uint16_t kOpSpecConstantFalse = 49U;
+inline constexpr uint16_t kOpSpecConstant = 50U;
+inline constexpr uint16_t kOpSpecConstantComposite = 51U;
 inline constexpr uint16_t kOpFunction = 54U;
 inline constexpr uint16_t kOpFunctionParameter = 55U;
 inline constexpr uint16_t kOpFunctionEnd = 56U;
@@ -161,6 +165,7 @@ inline constexpr uint16_t kOpSelectionMerge = 247U;
 inline constexpr uint16_t kOpLabel = 248U;
 inline constexpr uint16_t kOpBranch = 249U;
 inline constexpr uint16_t kOpBranchConditional = 250U;
+inline constexpr uint16_t kOpSwitch = 251U;
 inline constexpr uint16_t kOpKill = 252U;
 inline constexpr uint16_t kOpReturn = 253U;
 inline constexpr uint16_t kOpReturnValue = 254U;
@@ -207,6 +212,7 @@ inline constexpr uint32_t kStorageFunction = 7U;
 inline constexpr uint32_t kStoragePushConstant = 9U;
 inline constexpr uint32_t kStorageBuffer = 12U;
 
+inline constexpr uint32_t kDecSpecId = 1U;
 inline constexpr uint32_t kDecBlock = 2U;
 inline constexpr uint32_t kDecColMajor = 5U;
 inline constexpr uint32_t kDecArrayStride = 6U;
@@ -239,6 +245,7 @@ inline constexpr uint32_t kBuiltInSampleMask = 20U;
 inline constexpr uint32_t kBuiltInFragDepth = 22U;
 inline constexpr uint32_t kBuiltInHelperInvocation = 23U;
 inline constexpr uint32_t kBuiltInNumWorkgroups = 24U;
+inline constexpr uint32_t kBuiltInWorkgroupSize = 25U;
 inline constexpr uint32_t kBuiltInWorkgroupId = 26U;
 inline constexpr uint32_t kBuiltInLocalInvocationId = 27U;
 inline constexpr uint32_t kBuiltInGlobalInvocationId = 28U;
@@ -642,7 +649,22 @@ public:
             emitInst(m_secEntryPoints, kOpEntryPoint, epOps);
         }
         if (m_ki.stage == ShaderStage::Compute) {
-            emitInst(m_secExecModes, kOpExecutionMode, {m_mainFnId, kExecModeLocalSize, m_ki.wgX, m_ki.wgY, m_ki.wgZ});
+            constexpr uint32_t kNoSpec = std::numeric_limits<uint32_t>::max();
+            if (m_ki.wgSpecConstX != kNoSpec || m_ki.wgSpecConstY != kNoSpec || m_ki.wgSpecConstZ != kNoSpec) {
+                const uint32_t xId =
+                    (m_ki.wgSpecConstX != kNoSpec) ? getSpecConst(m_ki.wgSpecConstX) : getConstU32(m_ki.wgX);
+                const uint32_t yId =
+                    (m_ki.wgSpecConstY != kNoSpec) ? getSpecConst(m_ki.wgSpecConstY) : getConstU32(m_ki.wgY);
+                const uint32_t zId =
+                    (m_ki.wgSpecConstZ != kNoSpec) ? getSpecConst(m_ki.wgSpecConstZ) : getConstU32(m_ki.wgZ);
+                const uint32_t v3u32Ty = getVecType(kU32Type, 3U);
+                const uint32_t wgId = nextId();
+                emitInst(m_secTypes, kOpSpecConstantComposite, {v3u32Ty, wgId, xId, yId, zId});
+                emitInst(m_secAnnot, kOpDecorate, {wgId, kDecBuiltIn, kBuiltInWorkgroupSize});
+            } else {
+                emitInst(m_secExecModes, kOpExecutionMode,
+                         {m_mainFnId, kExecModeLocalSize, m_ki.wgX, m_ki.wgY, m_ki.wgZ});
+            }
         } else if (m_ki.stage == ShaderStage::Fragment) {
             emitInst(m_secExecModes, kOpExecutionMode, {m_mainFnId, kExecModeOriginUpperLeft});
             if (m_ki.earlyFragmentTests) {
@@ -746,7 +768,8 @@ public:
 
         // Emit called pure shader helper functions in FIFO discovery order.
         for (size_t hi = 0; hi < m_pendingHelpers.size(); ++hi) {
-            emitHelperFunction(m_pendingHelpers[hi]);
+            const HelperSpec spec = m_pendingHelpers[hi];
+            emitHelperFunction(spec);
             if (!m_error.empty()) {
                 res.error = m_error;
                 return res;
@@ -811,6 +834,7 @@ private:
         KernelParamBinding::Kind kind = KernelParamBinding::Kind::Sampler2D;
         uint8_t arrayKind = kDescArrayNone;
         StorageImageFormat format = StorageImageFormat::Rgba8;
+        bool isNonUniform = false;
     };
 
     struct LoadedDescriptor
@@ -820,6 +844,16 @@ private:
         uint32_t elemSpvTy = 0;
         KernelParamBinding::Kind kind = KernelParamBinding::Kind::Sampler2D;
         bool isNonUniform = false;
+        uint32_t ptrId = 0;
+        StorageImageFormat format = StorageImageFormat::Rgba8;
+    };
+
+    struct HelperSpec
+    {
+        uint32_t calleeFnIdx = 0;
+        std::vector<uint8_t> imgFormats;
+        std::vector<uint8_t> nonUniformParams;
+        bool operator==(const HelperSpec& o) const = default;
     };
 
     struct LoopTarget
@@ -909,8 +943,10 @@ private:
     bool m_hasCapStorageImgNonUniform = false;
 
     std::vector<std::pair<std::vector<uint32_t>, uint32_t>> m_fnTypeCache;
-    std::unordered_map<uint32_t, uint32_t> m_helperFnId;
-    std::vector<uint32_t> m_pendingHelpers;
+    std::vector<std::pair<HelperSpec, uint32_t>> m_helperSpecs;
+    std::vector<HelperSpec> m_pendingHelpers;
+    std::unordered_map<uint32_t, uint32_t> m_specConstCache;
+    std::unordered_set<uint32_t> m_inoutParamLocals;
 
     std::unordered_map<uint64_t, uint32_t> m_stridedArrTypeCache;
     std::unordered_map<TypeId, uint32_t> m_std140StructCache;
@@ -1075,6 +1111,8 @@ private:
         case kOpControlBarrier:
         case kOpImageWrite:
             return opIdx <= 2U;
+        case kOpSwitch:
+            return opIdx == 0U || opIdx == 1U || ((opIdx >= 3U) && ((opIdx & 1U) == 1U));
         case kOpSelectionMerge:
             return opIdx == 0U;
         case kOpLoopMerge:
@@ -1531,6 +1569,75 @@ private:
         return m_constFalseId;
     }
 
+    uint32_t getSpecConst(uint32_t cid)
+    {
+        if (const auto it = m_specConstCache.find(cid); it != m_specConstCache.end()) {
+            return it->second;
+        }
+        if (cid >= m_sema.consts.size() || !m_sema.consts[cid].isSpecConst) {
+            fail("missing specialization constant metadata");
+            return 0U;
+        }
+        const auto& ci = m_sema.consts[cid];
+        const ConstValue* cv = &ci.foldedValue;
+        while (cv->kind == ConstValue::Kind::Distinct && !cv->elements.empty()) {
+            cv = &cv->elements[0];
+        }
+        TypeId ty = ci.type;
+        while (m_sema.types.kindOf(ty) == TypeKind::Distinct) {
+            ty = m_sema.types.distinctInfo(ty).underlying;
+        }
+        uint32_t id = 0U;
+        if (ty == kBoolType) {
+            const uint32_t boolTy = getBoolType();
+            id = nextId();
+            emitInst(m_secTypes, cv->boolVal ? kOpSpecConstantTrue : kOpSpecConstantFalse, {boolTy, id});
+        } else if (ty == kI32Type) {
+            const uint32_t i32Ty = getI32Type();
+            id = nextId();
+            const int32_t v = (cv->kind == ConstValue::Kind::Signed) ? static_cast<int32_t>(cv->signedVal)
+                                                                     : static_cast<int32_t>(cv->unsignedVal);
+            emitInst(m_secTypes, kOpSpecConstant, {i32Ty, id, static_cast<uint32_t>(v)});
+        } else if (ty == kU32Type) {
+            const uint32_t u32Ty = getU32Type();
+            id = nextId();
+            const uint32_t v = (cv->kind == ConstValue::Kind::Unsigned) ? static_cast<uint32_t>(cv->unsignedVal)
+                                                                        : static_cast<uint32_t>(cv->signedVal);
+            emitInst(m_secTypes, kOpSpecConstant, {u32Ty, id, v});
+        } else if (ty == kF32Type) {
+            const uint32_t f32Ty = getF32Type();
+            id = nextId();
+            const float fv = static_cast<float>(cv->floatVal);
+            emitInst(m_secTypes, kOpSpecConstant, {f32Ty, id, std::bit_cast<uint32_t>(fv)});
+        } else {
+            fail("unsupported '@spec_const' type in shader SPIR-V emission");
+            return 0U;
+        }
+        emitInst(m_secAnnot, kOpDecorate, {id, kDecSpecId, ci.specConstId});
+        m_specConstCache[cid] = id;
+        return id;
+    }
+
+    bool isTagOnlyEnum(TypeId ty) const
+    {
+        while (m_sema.types.kindOf(ty) == TypeKind::Distinct) {
+            ty = m_sema.types.distinctInfo(ty).underlying;
+        }
+        if (m_sema.types.kindOf(ty) != TypeKind::Enum) {
+            return false;
+        }
+        const auto& ei = m_sema.types.enumInfo(ty);
+        if (ei.isLinear || ei.isOpenExternC || ei.variants.empty()) {
+            return false;
+        }
+        for (const auto& v : ei.variants) {
+            if (!v.payloads.empty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     uint32_t getConstNull(uint32_t spvTy)
     {
         if (const auto it = m_constNullCache.find(spvTy); it != m_constNullCache.end()) {
@@ -1609,7 +1716,7 @@ private:
             emitInst(m_fnBody, isNe ? kOpFUnordNotEqual : kOpFOrdEqual, {boolTy, id, a, b});
             return id;
         }
-        if (m_sema.types.isInt(argTy)) {
+        if (m_sema.types.isInt(argTy) || isTagOnlyEnum(argTy)) {
             const uint32_t id = nextId();
             emitInst(m_fnBody, isNe ? kOpINotEqual : kOpIEqual, {boolTy, id, a, b});
             return id;
@@ -1760,6 +1867,12 @@ private:
         }
         case TypeKind::Uniform:
             return getValueType(m_sema.types.uniformInfo(ty).inner);
+        case TypeKind::Enum:
+            if (isTagOnlyEnum(ty)) {
+                return getU32Type();
+            }
+            fail("unsupported SPIR-V type '" + m_sema.types.format(ty, m_strings) + "'");
+            return 0;
         default:
             fail("unsupported SPIR-V type '" + m_sema.types.format(ty, m_strings) + "'");
             return 0;
@@ -1992,48 +2105,150 @@ private:
         return std::numeric_limits<uint32_t>::max();
     }
 
-    uint32_t getOrDeclareHelper(uint32_t calleeFnIdx)
+    bool resolveDescriptorParamType(TypeId ty, StorageImageFormat fmt, DescriptorBinding& outDesc, uint32_t& outPtrTy)
     {
-        if (const auto it = m_helperFnId.find(calleeFnIdx); it != m_helperFnId.end()) {
-            return it->second;
+        uint8_t arrKind = kDescArrayNone;
+        uint64_t arrLen = 0;
+        TypeId handleTy = ty;
+        if (m_sema.types.kindOf(ty) == TypeKind::Array) {
+            const auto& ai = m_sema.types.arrayInfo(ty);
+            arrKind = kDescArrayFixed;
+            arrLen = ai.length;
+            handleTy = ai.elem;
         }
-        if (calleeFnIdx >= m_sema.fns.size()
-            || findHelperRvsdgIdx(calleeFnIdx) == std::numeric_limits<uint32_t>::max()) {
+        KernelParamBinding::Kind bkind = KernelParamBinding::Kind::Sampler2D;
+        uint32_t imgTy = 0U;
+        uint32_t elemSpvTy = 0U;
+        switch (m_sema.types.kindOf(handleTy)) {
+        case TypeKind::Sampler2D:
+            bkind = KernelParamBinding::Kind::Sampler2D;
+            imgTy = getImage2DType(false);
+            elemSpvTy = getSampledImageType(false);
+            break;
+        case TypeKind::Sampler2DArray:
+            bkind = KernelParamBinding::Kind::Sampler2DArray;
+            imgTy = getImage2DType(true);
+            elemSpvTy = getSampledImageType(true);
+            break;
+        case TypeKind::Texture2D:
+            bkind = KernelParamBinding::Kind::Texture2D;
+            imgTy = getImage2DType(false);
+            elemSpvTy = imgTy;
+            break;
+        case TypeKind::Sampler:
+            bkind = KernelParamBinding::Kind::Sampler;
+            elemSpvTy = getSamplerType();
+            break;
+        case TypeKind::Sampler3D:
+            bkind = KernelParamBinding::Kind::Sampler3D;
+            imgTy = getImage3DType();
+            elemSpvTy = getSampledImage3DType();
+            break;
+        case TypeKind::SamplerCube:
+            bkind = KernelParamBinding::Kind::SamplerCube;
+            imgTy = getImageCubeType();
+            elemSpvTy = getSampledImageCubeType();
+            break;
+        case TypeKind::Sampler2DShadow:
+            bkind = KernelParamBinding::Kind::Sampler2DShadow;
+            imgTy = getImage2DShadowType();
+            elemSpvTy = getSampledImage2DShadowType();
+            break;
+        case TypeKind::StorageImage2D:
+            bkind = KernelParamBinding::Kind::StorageImage2D;
+            imgTy = getStorageImage2DType(fmt);
+            elemSpvTy = imgTy;
+            break;
+        default:
+            return false;
+        }
+        uint32_t varSpvTy = elemSpvTy;
+        if (arrKind == kDescArrayFixed) {
+            varSpvTy = getFixedArrayType(elemSpvTy, arrLen);
+        }
+        outPtrTy = getPointerType(kStorageUniformConstant, varSpvTy);
+        outDesc = DescriptorBinding{0U, imgTy, elemSpvTy, bkind, arrKind, fmt};
+        return true;
+    }
+
+    uint32_t getHelperParamSpvType(const FnParamInfo& p, uint8_t imgFmtCode, bool& outIsDesc,
+                                   DescriptorBinding& outDesc)
+    {
+        outIsDesc = false;
+        if (p.mode == ParamMode::Inout) {
+            return getPointerType(kStorageFunction, getValueType(p.type));
+        }
+        uint32_t ptrTy = 0U;
+        if (resolveDescriptorParamType(p.type, static_cast<StorageImageFormat>(imgFmtCode), outDesc, ptrTy)) {
+            outIsDesc = true;
+            return ptrTy;
+        }
+        return getValueType(p.type);
+    }
+
+    uint32_t getOrDeclareHelper(const HelperSpec& spec)
+    {
+        for (const auto& entry : m_helperSpecs) {
+            if (entry.first == spec) {
+                return entry.second;
+            }
+        }
+        if (spec.calleeFnIdx >= m_sema.fns.size()
+            || findHelperRvsdgIdx(spec.calleeFnIdx) == std::numeric_limits<uint32_t>::max()) {
             fail("missing RVSDG body for shader helper function");
             return 0U;
         }
-        const auto& fnInfo = m_sema.fns[calleeFnIdx];
+        const auto& fnInfo = m_sema.fns[spec.calleeFnIdx];
         const uint32_t retSpvTy = getValueType(fnInfo.returnType);
         std::vector<uint32_t> paramSpvTys;
         paramSpvTys.reserve(fnInfo.params.size());
-        for (const auto& p : fnInfo.params) {
-            paramSpvTys.push_back(getValueType(p.type));
+        for (size_t pi = 0; pi < fnInfo.params.size(); ++pi) {
+            const uint8_t fmtCode = (pi < spec.imgFormats.size()) ? spec.imgFormats[pi] : 0U;
+            bool isDesc = false;
+            DescriptorBinding tmpDesc;
+            paramSpvTys.push_back(getHelperParamSpvType(fnInfo.params[pi], fmtCode, isDesc, tmpDesc));
         }
         if (!m_error.empty()) {
             return 0U;
         }
         (void)getFunctionType(retSpvTy, paramSpvTys);
         const uint32_t fnSpvId = nextId();
-        m_helperFnId[calleeFnIdx] = fnSpvId;
-        m_pendingHelpers.push_back(calleeFnIdx);
+        m_helperSpecs.emplace_back(spec, fnSpvId);
+        m_pendingHelpers.push_back(spec);
         return fnSpvId;
     }
 
-    void emitHelperFunction(uint32_t calleeFnIdx)
+    void emitHelperFunction(const HelperSpec& spec)
     {
+        const uint32_t calleeFnIdx = spec.calleeFnIdx;
         const uint32_t rvsdgIdx = findHelperRvsdgIdx(calleeFnIdx);
         if (rvsdgIdx == std::numeric_limits<uint32_t>::max()) {
             fail("missing RVSDG body for shader helper function");
             return;
         }
+        uint32_t helperSpvId = 0U;
+        for (const auto& entry : m_helperSpecs) {
+            if (entry.first == spec) {
+                helperSpvId = entry.second;
+                break;
+            }
+        }
         const auto& helperRf = m_mod.functions[rvsdgIdx];
         const auto& fnInfo = m_sema.fns[calleeFnIdx];
-        const uint32_t helperSpvId = m_helperFnId[calleeFnIdx];
         const uint32_t retSpvTy = getValueType(fnInfo.returnType);
         std::vector<uint32_t> paramSpvTys;
+        std::vector<bool> paramIsDesc;
+        std::vector<DescriptorBinding> paramDescs;
         paramSpvTys.reserve(fnInfo.params.size());
-        for (const auto& p : fnInfo.params) {
-            paramSpvTys.push_back(getValueType(p.type));
+        paramIsDesc.reserve(fnInfo.params.size());
+        paramDescs.reserve(fnInfo.params.size());
+        for (size_t pi = 0; pi < fnInfo.params.size(); ++pi) {
+            const uint8_t fmtCode = (pi < spec.imgFormats.size()) ? spec.imgFormats[pi] : 0U;
+            bool isDesc = false;
+            DescriptorBinding tmpDesc;
+            paramSpvTys.push_back(getHelperParamSpvType(fnInfo.params[pi], fmtCode, isDesc, tmpDesc));
+            paramIsDesc.push_back(isDesc);
+            paramDescs.push_back(tmpDesc);
         }
         if (!m_error.empty()) {
             return;
@@ -2047,7 +2262,11 @@ private:
         m_loopStack.clear();
         m_localVarSpvId.clear();
         m_localVarType.clear();
+        m_inoutParamLocals.clear();
         m_nonUniformLocals.clear();
+        m_descByNode.clear();
+        m_loadedDescByNode.clear();
+        m_ssboByNode.clear();
         m_inHelper = true;
         m_curHelperRetTy = fnInfo.returnType;
 
@@ -2070,7 +2289,26 @@ private:
                 continue;
             }
             const uint32_t paramIdx = static_cast<uint32_t>(m_graph.nodeImmU64[argNode]);
-            if (paramIdx < paramSpvIds.size()) {
+            if (paramIdx >= paramSpvIds.size()) {
+                continue;
+            }
+            const auto& p = fnInfo.params[paramIdx];
+            if (p.mode == ParamMode::Inout) {
+                m_localVarSpvId[p.localId] = paramSpvIds[paramIdx];
+                m_localVarType[p.localId] = p.type;
+                m_inoutParamLocals.insert(p.localId);
+                m_nodeSpvId[argNode] = paramSpvIds[paramIdx];
+            } else if (paramIsDesc[paramIdx]) {
+                DescriptorBinding db = paramDescs[paramIdx];
+                db.varId = paramSpvIds[paramIdx];
+                const bool paramNu = (paramIdx < spec.nonUniformParams.size() && spec.nonUniformParams[paramIdx] != 0U);
+                db.isNonUniform = paramNu;
+                if (paramNu) {
+                    ensureShaderNonUniformCap();
+                    emitInst(m_secAnnot, kOpDecorate, {paramSpvIds[paramIdx], kDecNonUniform});
+                }
+                m_descByNode[argNode] = db;
+            } else {
                 m_nodeSpvId[argNode] = paramSpvIds[paramIdx];
             }
         }
@@ -2569,7 +2807,12 @@ private:
             }
             const uint32_t loadedId = nextId();
             emitInst(m_fnBody, kOpLoad, {db.elemSpvTy, loadedId, db.varId});
-            out = LoadedDescriptor{loadedId, db.imgTy, db.elemSpvTy, db.kind, false};
+            if (db.isNonUniform) {
+                ensureShaderNonUniformCap();
+                emitInst(m_secAnnot, kOpDecorate, {loadedId, kDecNonUniform});
+                m_nonUniformSpvIds.insert(loadedId);
+            }
+            out = LoadedDescriptor{loadedId, db.imgTy, db.elemSpvTy, db.kind, db.isNonUniform, db.varId, db.format};
             return true;
         }
         return false;
@@ -2691,6 +2934,7 @@ private:
         case RvsdgOp::StateToken:
         case RvsdgOp::RegionArg:
         case RvsdgOp::WorkgroupRef:
+        case RvsdgOp::LocalRef:
             return;
         case RvsdgOp::LocalAlloc:
             (void)ensureLocalVar(m_graph.nodeAux[n], ty);
@@ -2712,9 +2956,14 @@ private:
             const uint32_t lid = m_graph.nodeAux[n];
             const uint32_t fpCount = m_graph.nodeAux2[n];
             const uint32_t fpStart = static_cast<uint32_t>(m_graph.nodeImmU64[n]);
+            const RvsdgNodeId rhsNode = m_graph.inputPool[is + 1U];
+            if (m_inoutParamLocals.contains(lid) && fpCount == 0U && m_graph.nodeOps[rhsNode] == RvsdgOp::RegionArg
+                && m_graph.nodeAux[rhsNode] == lid) {
+                return;
+            }
             const TypeId varTy = m_localVarType.contains(lid) ? m_localVarType[lid] : m_sema.locals[lid].type;
             const uint32_t varId = ensureLocalVar(lid, varTy);
-            const uint32_t rhsId = getNodeVal(m_graph.inputPool[is + 1U]);
+            const uint32_t rhsId = getNodeVal(rhsNode);
             if (fpCount == 0U) {
                 emitInst(m_fnBody, kOpStore, {varId, rhsId});
                 if (m_nonUniformSpvIds.contains(rhsId)) {
@@ -2755,6 +3004,9 @@ private:
             m_nodeSpvId[n] = getConstNull(spvTy);
             return;
         }
+        case RvsdgOp::SpecConst:
+            m_nodeSpvId[n] = getSpecConst(m_graph.nodeAux[n]);
+            return;
         case RvsdgOp::SliceLen: {
             SsboBinding sb;
             if (!findSsbo(m_graph.inputPool[is], sb)) {
@@ -2791,7 +3043,8 @@ private:
                     emitInst(m_secAnnot, kOpDecorate, {loadedId, kDecNonUniform});
                     m_nonUniformSpvIds.insert(loadedId);
                 }
-                m_loadedDescByNode[n] = LoadedDescriptor{loadedId, db.imgTy, db.elemSpvTy, db.kind, isNu};
+                m_loadedDescByNode[n] =
+                    LoadedDescriptor{loadedId, db.imgTy, db.elemSpvTy, db.kind, isNu, ptrId, db.format};
                 return;
             }
             const uint32_t idxId = ensureU32Index(idxNode);
@@ -3345,17 +3598,24 @@ private:
         case RvsdgOp::CastSat:
         case RvsdgOp::Bitcast: {
             const RvsdgNodeId srcNode = m_graph.inputPool[is];
-            const TypeId srcTy = m_graph.nodeTypes[srcNode];
+            TypeId srcTy = m_graph.nodeTypes[srcNode];
+            while (m_sema.types.kindOf(srcTy) == TypeKind::Distinct) {
+                srcTy = m_sema.types.distinctInfo(srcTy).underlying;
+            }
+            TypeId dstTy = ty;
+            while (m_sema.types.kindOf(dstTy) == TypeKind::Distinct) {
+                dstTy = m_sema.types.distinctInfo(dstTy).underlying;
+            }
             const uint32_t srcId = getNodeVal(srcNode);
             const uint32_t srcSpvTy = getValueType(srcTy);
-            const uint32_t dstSpvTy = getValueType(ty);
+            const uint32_t dstSpvTy = getValueType(dstTy);
             if (srcSpvTy == dstSpvTy) {
                 m_nodeSpvId[n] = srcId;
                 return;
             }
             if (op == RvsdgOp::CastSat) {
                 const uint32_t boolTy = getBoolType();
-                if (m_sema.types.isFloat(srcTy) && m_sema.types.isSignedInt(ty)) {
+                if (m_sema.types.isFloat(srcTy) && m_sema.types.isSignedInt(dstTy)) {
                     const uint32_t isNan = nextId();
                     emitInst(m_fnBody, kOpIsNan, {boolTy, isNan, srcId});
                     const uint32_t tooLow = nextId();
@@ -3381,7 +3641,7 @@ private:
                     m_nodeSpvId[n] = res;
                     return;
                 }
-                if (m_sema.types.isFloat(srcTy) && m_sema.types.isUnsignedInt(ty)) {
+                if (m_sema.types.isFloat(srcTy) && m_sema.types.isUnsignedInt(dstTy)) {
                     const uint32_t isNan = nextId();
                     emitInst(m_fnBody, kOpIsNan, {boolTy, isNan, srcId});
                     const uint32_t tooLow = nextId();
@@ -3403,7 +3663,7 @@ private:
                     m_nodeSpvId[n] = res;
                     return;
                 }
-                if (m_sema.types.isSignedInt(srcTy) && m_sema.types.isUnsignedInt(ty)) {
+                if (m_sema.types.isSignedInt(srcTy) && m_sema.types.isUnsignedInt(dstTy)) {
                     const uint32_t isNeg = nextId();
                     emitInst(m_fnBody, kOpSLessThan, {boolTy, isNeg, srcId, getConstI32(0)});
                     const uint32_t casted = nextId();
@@ -3413,7 +3673,7 @@ private:
                     m_nodeSpvId[n] = res;
                     return;
                 }
-                if (m_sema.types.isUnsignedInt(srcTy) && m_sema.types.isSignedInt(ty)) {
+                if (m_sema.types.isUnsignedInt(srcTy) && m_sema.types.isSignedInt(dstTy)) {
                     const uint32_t tooBig = nextId();
                     emitInst(m_fnBody, kOpUGreaterThan, {boolTy, tooBig, srcId, getConstU32(0x7FFFFFFFU)});
                     const uint32_t casted = nextId();
@@ -3428,17 +3688,17 @@ private:
             const uint32_t id = nextId();
             if (op == RvsdgOp::Bitcast) {
                 emitInst(m_fnBody, kOpBitcast, {dstSpvTy, id, srcId});
-            } else if (m_sema.types.isFloat(ty) && m_sema.types.isUnsignedInt(srcTy)) {
+            } else if (m_sema.types.isFloat(dstTy) && m_sema.types.isUnsignedInt(srcTy)) {
                 emitInst(m_fnBody, kOpConvertUToF, {dstSpvTy, id, srcId});
-            } else if (m_sema.types.isFloat(ty) && m_sema.types.isSignedInt(srcTy)) {
+            } else if (m_sema.types.isFloat(dstTy) && m_sema.types.isSignedInt(srcTy)) {
                 emitInst(m_fnBody, kOpConvertSToF, {dstSpvTy, id, srcId});
-            } else if (m_sema.types.isFloat(srcTy) && m_sema.types.isSignedInt(ty)) {
+            } else if (m_sema.types.isFloat(srcTy) && m_sema.types.isSignedInt(dstTy)) {
                 emitInst(m_fnBody, kOpConvertFToS, {dstSpvTy, id, srcId});
-            } else if (m_sema.types.isFloat(srcTy) && m_sema.types.isUnsignedInt(ty)) {
+            } else if (m_sema.types.isFloat(srcTy) && m_sema.types.isUnsignedInt(dstTy)) {
                 emitInst(m_fnBody, kOpConvertFToU, {dstSpvTy, id, srcId});
-            } else if (srcTy == kBoolType && m_sema.types.isInt(ty)) {
-                const uint32_t one = m_sema.types.isSignedInt(ty) ? getConstI32(1) : getConstU32(1U);
-                const uint32_t zero = m_sema.types.isSignedInt(ty) ? getConstI32(0) : getConstU32(0U);
+            } else if (srcTy == kBoolType && m_sema.types.isInt(dstTy)) {
+                const uint32_t one = m_sema.types.isSignedInt(dstTy) ? getConstI32(1) : getConstU32(1U);
+                const uint32_t zero = m_sema.types.isSignedInt(dstTy) ? getConstI32(0) : getConstU32(0U);
                 emitInst(m_fnBody, kOpSelect, {dstSpvTy, id, srcId, one, zero});
             } else {
                 emitInst(m_fnBody, kOpBitcast, {dstSpvTy, id, srcId});
@@ -4650,7 +4910,47 @@ private:
         }
         case RvsdgOp::Call: {
             const uint32_t calleeFnIdx = m_graph.nodeAux[n];
-            const uint32_t calleeSpvId = getOrDeclareHelper(calleeFnIdx);
+            if (calleeFnIdx >= m_sema.fns.size()) {
+                fail("missing shader helper function");
+                return;
+            }
+            const auto& calleeInfo = m_sema.fns[calleeFnIdx];
+            HelperSpec spec;
+            spec.calleeFnIdx = calleeFnIdx;
+            spec.imgFormats.reserve(calleeInfo.params.size());
+            spec.nonUniformParams.reserve(calleeInfo.params.size());
+            std::vector<uint32_t> argSpvIds;
+            argSpvIds.reserve(ic > 0U ? (ic - 1U) : 0U);
+            for (uint32_t i = 1U; i < ic; ++i) {
+                const uint32_t pi = i - 1U;
+                const RvsdgNodeId argNode = m_graph.inputPool[is + i];
+                if (pi < calleeInfo.params.size() && calleeInfo.params[pi].mode == ParamMode::Inout) {
+                    if (m_graph.nodeOps[argNode] != RvsdgOp::LocalRef) {
+                        fail("inout helper argument requires a function-storage local variable");
+                        return;
+                    }
+                    const uint32_t lid = m_graph.nodeAux[argNode];
+                    const TypeId varTy =
+                        m_localVarType.contains(lid) ? m_localVarType[lid] : m_graph.nodeTypes[argNode];
+                    argSpvIds.push_back(ensureLocalVar(lid, varTy));
+                    spec.imgFormats.push_back(0U);
+                    spec.nonUniformParams.push_back(0U);
+                } else if (const auto dit = m_descByNode.find(argNode); dit != m_descByNode.end()) {
+                    argSpvIds.push_back(dit->second.varId);
+                    spec.imgFormats.push_back(static_cast<uint8_t>(dit->second.format));
+                    spec.nonUniformParams.push_back(dit->second.isNonUniform ? 1U : 0U);
+                } else if (const auto ldit = m_loadedDescByNode.find(argNode);
+                           ldit != m_loadedDescByNode.end() && ldit->second.ptrId != 0U) {
+                    argSpvIds.push_back(ldit->second.ptrId);
+                    spec.imgFormats.push_back(static_cast<uint8_t>(ldit->second.format));
+                    spec.nonUniformParams.push_back(ldit->second.isNonUniform ? 1U : 0U);
+                } else {
+                    argSpvIds.push_back(getNodeVal(argNode));
+                    spec.imgFormats.push_back(0U);
+                    spec.nonUniformParams.push_back(0U);
+                }
+            }
+            const uint32_t calleeSpvId = getOrDeclareHelper(spec);
             if (!m_error.empty()) {
                 return;
             }
@@ -4660,15 +4960,105 @@ private:
             }
             const uint32_t resId = nextId();
             std::vector<uint32_t> ops;
-            ops.reserve(2U + ic);
+            ops.reserve(3U + argSpvIds.size());
             ops.push_back(resTy);
             ops.push_back(resId);
             ops.push_back(calleeSpvId);
-            for (uint32_t i = 1U; i < ic; ++i) {
-                ops.push_back(getNodeVal(m_graph.inputPool[is + i]));
-            }
+            ops.insert(ops.end(), argSpvIds.begin(), argSpvIds.end());
             emitInst(m_fnBody, kOpFunctionCall, ops);
             m_nodeSpvId[n] = resId;
+            return;
+        }
+        case RvsdgOp::Switch: {
+            const RvsdgRegionId switchReg = m_graph.nodeAux[n];
+            const uint32_t selId = getNodeVal(m_graph.regionPredNode[switchReg]);
+            const uint32_t ss = m_graph.regionSubStart[switchReg];
+            const uint32_t sc = m_graph.regionSubCount[switchReg];
+            const uint32_t caseStart = static_cast<uint32_t>(m_graph.nodeImmU64[n]);
+            const uint32_t caseCount = m_graph.nodeAux2[n];
+            if (sc < 2U) {
+                fail("invalid Switch region in shader SPIR-V emission");
+                return;
+            }
+            const bool hasVal = (ty != kUnitType && ty != kNeverType);
+            const uint32_t mergeLbl = nextId();
+            std::vector<uint32_t> subLbls(sc, 0U);
+            for (uint32_t si = 0U; si < sc; ++si) {
+                subLbls[si] = nextId();
+            }
+            const uint32_t defLbl = subLbls[sc - 1U];
+
+            emitInst(m_fnBody, kOpSelectionMerge, {mergeLbl, 0U});
+            std::vector<uint32_t> swOps;
+            swOps.reserve(2U + static_cast<size_t>(caseCount) * 2U);
+            swOps.push_back(selId);
+            swOps.push_back(defLbl);
+            for (uint32_t ci = 0U; ci < caseCount; ++ci) {
+                swOps.push_back(m_graph.switchCaseValPool[caseStart + ci]);
+                swOps.push_back(subLbls[m_graph.switchCaseArmPool[caseStart + ci]]);
+            }
+            emitInst(m_fnBody, kOpSwitch, swOps);
+
+            std::vector<std::pair<uint32_t, uint32_t>> liveArms;
+            liveArms.reserve(sc);
+            for (uint32_t si = 0U; si < sc; ++si) {
+                const RvsdgRegionId subReg = m_graph.subregionPool[ss + si];
+                emitInst(m_fnBody, kOpLabel, {subLbls[si]});
+                m_curLabel = subLbls[si];
+                m_blockTerminated = false;
+                emitRegion(subReg);
+                if (!m_blockTerminated) {
+                    uint32_t armValId = 0U;
+                    if (hasVal && m_graph.regionResultCount[subReg] >= 2U) {
+                        armValId = getNodeVal(m_graph.portPool[m_graph.regionResultStart[subReg] + 1U]);
+                    }
+                    liveArms.emplace_back(armValId, m_curLabel);
+                    emitInst(m_fnBody, kOpBranch, {mergeLbl});
+                }
+            }
+
+            emitInst(m_fnBody, kOpLabel, {mergeLbl});
+            m_curLabel = mergeLbl;
+            if (liveArms.empty()) {
+                emitInst(m_fnBody, kOpUnreachable, {});
+                m_blockTerminated = true;
+                return;
+            }
+            m_blockTerminated = false;
+            if (hasVal) {
+                const uint32_t resTy = getValueType(ty);
+                if (liveArms.size() == 1U) {
+                    if (liveArms[0].first == 0U) {
+                        fail("missing Switch arm result value");
+                        return;
+                    }
+                    m_nodeSpvId[n] = liveArms[0].first;
+                } else {
+                    const uint32_t phiId = nextId();
+                    std::vector<uint32_t> phiOps;
+                    phiOps.reserve(2U + liveArms.size() * 2U);
+                    phiOps.push_back(resTy);
+                    phiOps.push_back(phiId);
+                    bool anyNu = false;
+                    for (const auto& [valId, endLbl] : liveArms) {
+                        if (valId == 0U) {
+                            fail("missing Switch arm result value");
+                            return;
+                        }
+                        if (m_nonUniformSpvIds.contains(valId)) {
+                            anyNu = true;
+                        }
+                        phiOps.push_back(valId);
+                        phiOps.push_back(endLbl);
+                    }
+                    emitInst(m_fnBody, kOpPhi, phiOps);
+                    if (anyNu) {
+                        emitInst(m_secAnnot, kOpDecorate, {phiId, kDecNonUniform});
+                        m_nonUniformSpvIds.insert(phiId);
+                    }
+                    m_nodeSpvId[n] = phiId;
+                }
+            }
             return;
         }
         case RvsdgOp::Gamma: {
@@ -4786,10 +5176,11 @@ private:
                 emitInst(m_fnBody, kOpLabel, {hdrLbl});
                 const uint32_t curIdx = nextId();
                 emitInst(m_fnBody, kOpLoad, {idxSpvTy, curIdx, indVarPtr});
+                const uint32_t boolTy = getBoolType();
                 const uint32_t condId = nextId();
                 const uint16_t cmpOp = isSigned ? (inclusive ? kOpSLessThanEqual : kOpSLessThan)
                                                 : (inclusive ? kOpULessThanEqual : kOpULessThan);
-                emitInst(m_fnBody, cmpOp, {getBoolType(), condId, curIdx, endId});
+                emitInst(m_fnBody, cmpOp, {boolTy, condId, curIdx, endId});
                 emitInst(m_fnBody, kOpLoopMerge, {mergeLbl, contLbl, 0U});
                 emitInst(m_fnBody, kOpBranchConditional, {condId, bodyLbl, mergeLbl});
 
