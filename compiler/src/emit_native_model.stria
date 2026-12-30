@@ -44,11 +44,20 @@ pub const CLEANUP_USER_CAP: u8 = 6u8
 
 pub const CLEANUP_SCOPE_CANCEL: u8 = 7u8
 
+pub const CLEANUP_ERRDEFER: u8 = 8u8
+
+// Internal direct-call x86-64 return ABI classifications.
+pub const RET_ABI_DEFAULT: u8 = 0u8
+pub const RET_ABI_GP2: u8 = 1u8
+pub const RET_ABI_XMM2: u8 = 2u8
+pub const RET_ABI_RES_GP: u8 = 3u8
+pub const RET_ABI_RES_XMM: u8 = 4u8
+
 // Sentinel indicating a local lives on the stack rather than in a GP register.
 pub const REG_NONE: u8 = 0xFFu8
 
 // Maximum total inlined AST nodes allowed in a single caller function.
-pub const MAX_CALLER_INLINE_NODES: u32 = 384u32
+pub const MAX_CALLER_INLINE_NODES: u32 = 512u32
 
 @flat
 pub struct CleanupItem {
@@ -421,6 +430,7 @@ pub struct NativeEmitter {
     spirv_rodata_offs: Vec[u32],
     spirv_word_counts: Vec[u32],
     fn_labels: Vec[u32],
+    fn_ret_abi: Vec[u8],
     const_rodata_offs: Vec[u32],
     const_str_arr_rodata_offs: Vec[u32],
     drop_fn_labels: Vec[u32],
@@ -459,11 +469,18 @@ pub struct NativeEmitter {
     inline_depth: u32,
     cur_frame_bytes: u32,
     cur_ret_ty: u32,
+    cur_ret_abi: u8,
     cur_sret_slot: i32,
     cur_epilogue_lbl: u32,
     cur_tco_lbl: u32,
     cur_err_ty: u32,
     cur_return_cleanup_floor: u32,
+    cur_fail_epilogue_lbl: u32,
+    cur_fail_cleanup_floor: u32,
+    cur_fail_sret_slot: i32,
+    cur_fail_err_ty: u32,
+    cur_fail_ret_ty: u32,
+    cur_fail_ret_abi: u8,
     lam_labels: Vec[u32],
     thread_thunk_labels: Vec[u32],
     scope_spawn_thunk_labels: Vec[u32],
@@ -631,6 +648,177 @@ pub fn is_aggregate(in pool: types.TypePool, ty: u32) -> bool {
         return false
     }
     true
+}
+
+// Classifies an internal non-address-taken function for register-return ABI.
+pub fn classify_fn_ret_abi(in sr: sema.SemaResult, fidx: usize, addr_taken: bool) -> u8 {
+    if addr_taken or (fidx >= Vec.len(sr.fns)) or (fidx == usize.from(sr.entry_main_fn_idx)) {
+        return RET_ABI_DEFAULT
+    }
+    if (!sr.fns[fidx].has_body) or sr.fns[fidx].is_extern_c or sr.fns[fidx].is_overlay_wrapper or sr.fns[fidx].is_kernel {
+        return RET_ABI_DEFAULT
+    }
+    if Vec.len(sr.fns[fidx].ensures_exprs) > 0usize {
+        return RET_ABI_DEFAULT
+    }
+    let ret_ty = unwrap_distinct(sr.types, sr.fns[fidx].return_type)
+    let err_ty = sr.fns[fidx].error_type
+    if err_ty != types.TY_ERROR {
+        let eu = unwrap_distinct(sr.types, err_ty)
+        if (!is_scalar_gp(sr.types, eu)) or types.needs_drop(sr.types, eu) {
+            return RET_ABI_DEFAULT
+        }
+        if is_unit_or_never(sr.types, ret_ty) or (is_scalar_gp(sr.types, ret_ty) and (!types.needs_drop(sr.types, ret_ty))) {
+            return RET_ABI_RES_GP
+        }
+        if is_scalar_float(sr.types, ret_ty) {
+            return RET_ABI_RES_XMM
+        }
+        return RET_ABI_DEFAULT
+    }
+    if types.needs_drop(sr.types, ret_ty) or (!is_aggregate(sr.types, ret_ty)) {
+        return RET_ABI_DEFAULT
+    }
+    let k = types.kind_of(sr.types, ret_ty)
+    if (k == types.TK_STR) or (k == types.TK_VIEW_SLICE) {
+        return RET_ABI_GP2
+    }
+    if k == types.TK_TUPLE {
+        let tp = usize.from(types.payload_of(sr.types, ret_ty))
+        if Vec.len(sr.types.tuples[tp].elems) == 2usize {
+            let t0 = unwrap_distinct(sr.types, sr.types.tuples[tp].elems[0usize])
+            let t1 = unwrap_distinct(sr.types, sr.types.tuples[tp].elems[1usize])
+            if is_scalar_gp(sr.types, t0) and is_scalar_gp(sr.types, t1) {
+                return RET_ABI_GP2
+            }
+            if is_scalar_float(sr.types, t0) and is_scalar_float(sr.types, t1) {
+                return RET_ABI_XMM2
+            }
+        }
+        return RET_ABI_DEFAULT
+    }
+    if k == types.TK_STRUCT {
+        let sp = usize.from(types.payload_of(sr.types, ret_ty))
+        if (!sr.types.structs[sp].is_union) and (!sr.types.structs[sp].is_opaque) and
+            (sr.types.structs[sp].layout_kind != types.LAYOUT_PACKED) and
+            (sr.types.structs[sp].explicit_align <= 16u64) and (Vec.len(sr.types.structs[sp].fields) == 2usize) {
+            let t0 = unwrap_distinct(sr.types, sr.types.structs[sp].fields[0usize].ty)
+            let t1 = unwrap_distinct(sr.types, sr.types.structs[sp].fields[1usize].ty)
+            if is_scalar_gp(sr.types, t0) and is_scalar_gp(sr.types, t1) {
+                return RET_ABI_GP2
+            }
+            if is_scalar_float(sr.types, t0) and is_scalar_float(sr.types, t1) {
+                return RET_ABI_XMM2
+            }
+        }
+    }
+    RET_ABI_DEFAULT
+}
+
+pub fn fn_ret_abi_of(in em: NativeEmitter, fidx: usize) -> u8 {
+    if fidx < Vec.len(em.fn_ret_abi) {
+        return em.fn_ret_abi[fidx]
+    }
+    RET_ABI_DEFAULT
+}
+
+// Returns field types and byte offsets for a 2-scalar register-returned aggregate.
+pub fn ret_pair_field_info(in tpool: types.TypePool, ty: u32) -> (u32, i32, u32, i32) needs Alloc {
+    let u = unwrap_distinct(tpool, ty)
+    let k = types.kind_of(tpool, u)
+    if (k == types.TK_STR) or (k == types.TK_VIEW_SLICE) {
+        return (types.TY_U64, 0, types.TY_U64, 8)
+    }
+    if k == types.TK_TUPLE {
+        let tp = usize.from(types.payload_of(tpool, u))
+        let t0 = unwrap_distinct(tpool, tpool.tuples[tp].elems[0usize])
+        let t1 = unwrap_distinct(tpool, tpool.tuples[tp].elems[1usize])
+        let o0 = i32.trunc(tuple_elem_offset(tpool, u, 0usize))
+        let o1 = i32.trunc(tuple_elem_offset(tpool, u, 1usize))
+        return (t0, o0, t1, o1)
+    }
+    let sp = usize.from(types.payload_of(tpool, u))
+    let sl = types.struct_layout_of(tpool, u)
+    let t0 = unwrap_distinct(tpool, tpool.structs[sp].fields[0usize].ty)
+    let t1 = unwrap_distinct(tpool, tpool.structs[sp].fields[1usize].ty)
+    let o0 = i32.trunc(sl.fields[0usize].byte_offset)
+    let o1 = i32.trunc(sl.fields[1usize].byte_offset)
+    (t0, o0, t1, o1)
+}
+
+// Loads a 2-scalar return pair from addr_reg into (RAX, RDX) or (XMM0, XMM1).
+pub fn emit_load_ret_pair_from_addr(
+    inout em: NativeEmitter,
+    in tpool: types.TypePool,
+    ty: u32,
+    ret_abi: u8,
+    addr_reg: u8,
+) needs Alloc {
+    let (t0, o0, t1, o1) = ret_pair_field_info(tpool, ty)
+    if ret_abi == RET_ABI_GP2 {
+        // Load field 1 first so reading field 0 into RAX does not clobber addr_reg when addr_reg is RAX.
+        emit_load_scalar_gp(inout em, tpool, t1, x86_64.RDX, addr_reg, o1)
+        emit_load_scalar_gp(inout em, tpool, t0, x86_64.RAX, addr_reg, o0)
+        return
+    }
+    if types.kind_of(tpool, t0) == types.TK_F32 {
+        x86_64.movss_xm(inout em.cb, x86_64.XMM0, addr_reg, o0)
+    } else {
+        x86_64.movsd_xm(inout em.cb, x86_64.XMM0, addr_reg, o0)
+    }
+    if types.kind_of(tpool, t1) == types.TK_F32 {
+        x86_64.movss_xm(inout em.cb, x86_64.XMM1, addr_reg, o1)
+    } else {
+        x86_64.movsd_xm(inout em.cb, x86_64.XMM1, addr_reg, o1)
+    }
+}
+
+// Stores a 2-scalar return pair from (RAX, RDX) or (XMM0, XMM1) into dst_reg.
+pub fn emit_store_ret_pair_to_addr(
+    inout em: NativeEmitter,
+    in tpool: types.TypePool,
+    ty: u32,
+    ret_abi: u8,
+    dst_reg: u8,
+) needs Alloc {
+    let (t0, o0, t1, o1) = ret_pair_field_info(tpool, ty)
+    let total_sz = type_size(tpool, ty)
+    let dense_sz = type_size(tpool, t0) + type_size(tpool, t1)
+    if total_sz > dense_sz {
+        x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX)
+        var zoff: u64 = 0u64
+        loop {
+            if (zoff + 8u64) > total_sz { break }
+            x86_64.mov_mr64(inout em.cb, dst_reg, i32.trunc(zoff), x86_64.RCX)
+            zoff = zoff + 8u64
+        }
+        if (zoff + 4u64) <= total_sz {
+            x86_64.mov_mr32(inout em.cb, dst_reg, i32.trunc(zoff), x86_64.RCX)
+            zoff = zoff + 4u64
+        }
+        if (zoff + 2u64) <= total_sz {
+            x86_64.mov_mr16(inout em.cb, dst_reg, i32.trunc(zoff), x86_64.RCX)
+            zoff = zoff + 2u64
+        }
+        if zoff < total_sz {
+            x86_64.mov_mr8(inout em.cb, dst_reg, i32.trunc(zoff), x86_64.RCX)
+        }
+    }
+    if ret_abi == RET_ABI_GP2 {
+        emit_store_scalar_gp(inout em, tpool, t0, dst_reg, o0, x86_64.RAX)
+        emit_store_scalar_gp(inout em, tpool, t1, dst_reg, o1, x86_64.RDX)
+        return
+    }
+    if types.kind_of(tpool, t0) == types.TK_F32 {
+        x86_64.movss_mx(inout em.cb, dst_reg, o0, x86_64.XMM0)
+    } else {
+        x86_64.movsd_mx(inout em.cb, dst_reg, o0, x86_64.XMM0)
+    }
+    if types.kind_of(tpool, t1) == types.TK_F32 {
+        x86_64.movss_mx(inout em.cb, dst_reg, o1, x86_64.XMM1)
+    } else {
+        x86_64.movsd_mx(inout em.cb, dst_reg, o1, x86_64.XMM1)
+    }
 }
 
 // Returns true when the native x86-64 internal ABI passes this parameter by pointer
@@ -3088,6 +3276,7 @@ pub fn new_native_emitter_for_os(
         spirv_rodata_offs: move spirv_rodata_offs,
         spirv_word_counts: move spirv_word_counts,
         fn_labels: move fn_labels,
+        fn_ret_abi: Vec.[u8].new(),
         const_rodata_offs: move const_rodata_offs,
         const_str_arr_rodata_offs: move const_str_arr_rodata_offs,
         drop_fn_labels: Vec.[u32].new(),
@@ -3124,11 +3313,18 @@ pub fn new_native_emitter_for_os(
         inline_depth: 0u32,
         cur_frame_bytes: 0u32,
         cur_ret_ty: types.TY_UNIT,
+        cur_ret_abi: RET_ABI_DEFAULT,
         cur_sret_slot: 0,
         cur_epilogue_lbl: 0u32,
         cur_tco_lbl: 0u32,
         cur_err_ty: types.TY_ERROR,
         cur_return_cleanup_floor: 0u32,
+        cur_fail_epilogue_lbl: 0u32,
+        cur_fail_cleanup_floor: 0u32,
+        cur_fail_sret_slot: 0,
+        cur_fail_err_ty: types.TY_ERROR,
+        cur_fail_ret_ty: types.TY_UNIT,
+        cur_fail_ret_abi: RET_ABI_DEFAULT,
         lam_labels: move lam_labels,
         thread_thunk_labels: move thread_thunk_labels,
         scope_spawn_thunk_labels: move scope_spawn_thunk_labels,
@@ -3241,6 +3437,7 @@ pub fn new_native_emitter_for_os(
     em.rt.ro_f64_i64_min_off = ro_f64_i64_min
     em.rt.ro_f64_i64_max_off = ro_f64_i64_max
     Vec.resize(inout em.cfn_cb_labels, Vec.len(sr.fns), 0u32)
+    Vec.resize(inout em.fn_ret_abi, Vec.len(sr.fns), RET_ABI_DEFAULT)
     em
 }
 

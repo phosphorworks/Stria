@@ -7384,6 +7384,1081 @@ fn main() -> i32 {
     }
 }
 
+TEST(NativePerfParityTest, RegisterReturnAbiPairAndFallibleParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_perf_regret_abi");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kSrc = R"(module regret_abi_parity
+
+@flat
+enum SmallErr {
+    Eof,
+    BadTag,
+    Overflow,
+}
+
+@flat
+enum ExtraErr {
+    Denied,
+}
+
+@flat
+struct Vec2F32 {
+    x: f32,
+    y: f32,
+}
+
+@flat
+struct Vec2F64 {
+    x: f64,
+    y: f64,
+}
+
+@flat
+struct PairU64 {
+    lo: u64,
+    hi: u64,
+}
+
+@flat @zero_pad
+struct PaddedPair {
+    tag: u8,
+    val: u64,
+}
+
+table ItemRow {
+    val: u64,
+}
+
+cap Marker {}
+
+// Large enough to stay non-inlined so direct register-return ABI paths run.
+fn make_f32_pair(a: f32, b: f32, mode: i32, inout log: i64) -> (f32, f32) {
+    defer { log = log +% 1i64 }
+    var x = a * 1.5f32 + b * 0.25f32
+    var y = b * 2.5f32 - a * 0.5f32
+    for i in 0i32..6i32 {
+        let fi = f32.from(i) * 0.125f32
+        x = x + fi
+        y = y - fi * 0.5f32
+    }
+    if mode == 1i32 {
+        return (x + 1.0f32, y - 1.0f32)
+    }
+    if mode == 2i32 {
+        (y, x)
+    } else {
+        (x, y)
+    }
+}
+
+fn make_f64_pair(a: f64, b: f64, flag: bool) -> (f64, f64) {
+    var x = a * 1.25 + b * 0.5
+    var y = b * 1.75 - a * 0.25
+    for i in 0i32..5i32 {
+        x = x + f64.from(i) * 0.1
+        y = y + f64.from(i) * 0.2
+    }
+    if flag {
+        return (x * 2.0, y * 3.0)
+    }
+    (x, y)
+}
+
+fn make_mixed_f32_f64(a: f32, b: f64) -> (f32, f64) {
+    var x = a + 1.5f32
+    var y = b * 2.25
+    for i in 0i32..5i32 {
+        x = x + f32.from(i) * 0.25f32
+        y = y + f64.from(i) * 0.5
+    }
+    (x, y)
+}
+
+fn make_padded_pair(tag: u8, val: u64) -> PaddedPair {
+    var v = val
+    for i in 0u64..5u64 {
+        v = (v *% 3u64) +% i
+    }
+    PaddedPair.{ tag: tag, val: v }
+}
+
+fn consume_padded_pair(p: PaddedPair) -> u64 {
+    let raw = bitcast.[[u8; 16]](p)
+    var pad_or: u64 = 0u64
+    for i in 9usize..16usize {
+        pad_or = pad_or | u64.from(raw[i])
+    }
+    assert(pad_or == 0u64)
+    u64.from(p.tag) *% 1000u64 +% p.val
+}
+
+// Exercises RET_ABI_GP2 and RET_ABI_XMM2 functions whose tail is a with block with defer cleanup.
+fn defer_scope_gp2(a: u64, b: u64, inout log: i64) -> (u64, u64) {
+    defer { log = log +% 5i64 }
+    with Marker = Marker.{} {
+        var x = a +% 10u64
+        var y = b +% 20u64
+        for i in 0u64..4u64 {
+            x = x +% i
+            y = y ^ (x +% 1u64)
+        }
+        (x, y)
+    }
+}
+
+fn defer_scope_xmm2(a: f32, b: f32, inout log: i64) -> (f32, f32) {
+    defer { log = log +% 6i64 }
+    with Marker = Marker.{} {
+        var x = a * 2.0f32
+        var y = b * 3.0f32
+        for i in 0i32..4i32 {
+            x = x + f32.from(i) * 0.5f32
+            y = y - f32.from(i) * 0.25f32
+        }
+        (x, y)
+    }
+}
+
+fn bump_gp(inout log: i64, x: u64) -> u64 {
+    for i in 0u64..4u64 {
+        log = log *% 3i64 +% i64.trunc(i +% 1u64)
+    }
+    x +% u64.trunc(log & 255i64)
+}
+
+fn bump_f32(inout log: i64, x: f32) -> f32 {
+    for i in 0i32..4i32 {
+        log = log *% 5i64 +% i64.from(i + 2i32)
+    }
+    x + f32.from(log & 63i64) * 0.25f32
+}
+
+// Exercises out-of-order struct literal source evaluation order and live register preservation.
+fn make_swapped_pair_a(x: u64, y: u64, inout log: i64) -> PairU64 {
+    let keep_y = y +% 7u64
+    let keep_x = x +% 3u64
+    PairU64.{ hi: keep_y, lo: bump_gp(inout log, keep_x) }
+}
+
+fn make_swapped_pair_b(x: u64, y: u64, inout log: i64) -> PairU64 {
+    let keep_y = y +% 11u64
+    let keep_x = x +% 5u64
+    PairU64.{ hi: bump_gp(inout log, keep_x), lo: keep_y }
+}
+
+fn make_swapped_vec_a(x: f32, y: f32, inout log: i64) -> Vec2F32 {
+    let keep_y = y + 2.5f32
+    let keep_x = x + 1.5f32
+    Vec2F32.{ y: keep_y, x: bump_f32(inout log, keep_x) }
+}
+
+fn make_swapped_vec_b(x: f32, y: f32, inout log: i64) -> Vec2F32 {
+    let keep_y = y + 3.5f32
+    let keep_x = x + 4.5f32
+    Vec2F32.{ y: bump_f32(inout log, keep_x), x: keep_y }
+}
+
+// Exercises errdefer GVN isolation so expressions cached on the untaken error path do not leak.
+fn errdefer_gvn_probe(s: view [u64], idx: usize, ok_arg: u64, inout log: i64) -> u64 fails SmallErr {
+    errdefer {
+        let e_val = s[idx] +% 13u64
+        log = log +% i64.trunc(e_val)
+    }
+    let ok_v = fallible_u64(ok_arg, inout log)?
+    let after_v = s[idx] +% 13u64
+    ok_v +% after_v
+}
+
+// Exercises early return inside Table.each within a fallible function.
+fn table_each_in_fallible(fail_after: bool, inout log: i64) -> u64 needs Alloc fails SmallErr {
+    var tbl = Table.[ItemRow].new(4usize)
+    let _ = Table.insert(inout tbl, ItemRow.{ val: 10u64 })
+    let _ = Table.insert(inout tbl, ItemRow.{ val: 20u64 })
+    let _ = Table.insert(inout tbl, ItemRow.{ val: 30u64 })
+    var sum: u64 = 0u64
+    Table.each(in tbl.col.val, |_, v| {
+        if v == 20u64 {
+            return
+        }
+        sum = sum +% v
+    })
+    let extra = fallible_u64(if fail_after { 0u64 } else { 5u64 }, inout log)?
+    sum +% extra
+}
+
+// Dedicated non-inlined register-return probes with distinct sentinels for disassembly verification.
+fn ret_xmm2_probe(a: f32, b: f32) -> (f32, f32) {
+    var acc_a = a
+    var acc_b = b
+    var tag: u32 = 0x5a5a1111u32
+    for i in 0u32..5u32 {
+        acc_a = acc_a + f32.from(i) * 0.5f32
+        acc_b = acc_b + f32.from(i) * 0.25f32
+        tag = tag ^ i
+    }
+    (acc_a + f32.from(tag & 3u32), acc_b + 1.0f32)
+}
+
+fn ret_gp2_probe(a: u64, b: u64) -> (u64, u64) {
+    var x = a ^ 0x5a5a2222u64
+    var y = b +% 0x1357u64
+    for i in 0u64..5u64 {
+        x = (x *% 3u64) +% i
+        y = y ^ (x >> 1u64)
+    }
+    (x, y)
+}
+
+fn make_vec2_f32(a: f32, b: f32, inout log: i64) -> Vec2F32 {
+    defer { log = log +% 2i64 }
+    var x = a + 0.5f32
+    var y = b - 0.5f32
+    for i in 0i32..5i32 {
+        x = x + f32.from(i) * 0.25f32
+        y = y + f32.from(i) * 0.75f32
+    }
+    Vec2F32.{ x: x, y: y }
+}
+
+fn make_vec2_f64(a: f64, b: f64) -> Vec2F64 {
+    var x = a * 2.0
+    var y = b * 3.0
+    for i in 0i32..5i32 {
+        x = x + f64.from(i)
+        y = y - f64.from(i) * 0.5
+    }
+    Vec2F64.{ x: x, y: y }
+}
+
+fn consume_vec2_f32(v: Vec2F32) -> i64 {
+    i64.trunc((v.x * 100.0f32) + (v.y * 10.0f32))
+}
+
+fn make_gp_pair(a: u64, b: u64, inout log: i64) -> (u64, u64) {
+    defer { log = log +% 3i64 }
+    var x = a ^ 0x1234u64
+    var y = b +% 0x5678u64
+    for i in 0u64..6u64 {
+        x = (x *% 3u64) ^ (i +% y)
+        y = y +% (x >> 2u64)
+    }
+    (x, y)
+}
+
+fn make_narrow_pair(a: i32, b: u8) -> (i32, u8) {
+    var x = a
+    var y = b
+    for i in 0i32..4i32 {
+        x = x - i - 10i32
+        y = y +% u8.trunc(i + 50i32)
+    }
+    (x, y)
+}
+
+fn make_pair_struct(a: u64, b: u64) -> PairU64 {
+    var lo = a
+    var hi = b
+    for i in 0u64..5u64 {
+        lo = lo +% (i *% 7u64)
+        hi = hi ^ (lo +% 11u64)
+    }
+    PairU64.{ lo: lo, hi: hi }
+}
+
+fn pick_str(flag: bool) -> Str {
+    for _ in 0i32..3i32 {
+    }
+    if flag {
+        return "alpha_pair"
+    }
+    "beta_slice_val"
+}
+
+fn sub_view(s: view [u8], off: usize, len: usize) -> view [u8] {
+    for _ in 0i32..3i32 {
+    }
+    Slice.sub(s, off, off + len)
+}
+
+fn make_temp_vec(n: usize) -> Vec[u8] needs Alloc {
+    var v = Vec.[u8].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout v, u8.trunc(i + 1usize))
+    }
+    move v
+}
+
+// Takes an owned temporary by pointer so post-call drops must preserve return registers.
+fn pair_with_temp_drop(in v: Vec[u8], scale: f32) -> (f32, f32) {
+    var sum: u64 = 0u64
+    for i in 0usize..Vec.len(v) {
+        sum = sum +% u64.from(v[i])
+    }
+    let f = f32.from(sum)
+    (f * scale, f * (scale + 1.0f32))
+}
+
+fn gp2_with_temp_drop(in v: Vec[u8], salt: u64) -> (u64, u64) {
+    var sum: u64 = 0u64
+    for i in 0usize..Vec.len(v) {
+        sum = sum +% u64.from(v[i])
+    }
+    (sum +% salt, (sum ^ salt) +% 17u64)
+}
+
+fn res_gp_with_temp_drop(in v: Vec[u8], fail_flag: bool) -> u64 fails SmallErr {
+    var sum: u64 = 0u64
+    for i in 0usize..Vec.len(v) {
+        sum = sum +% u64.from(v[i])
+    }
+    if fail_flag {
+        fail SmallErr.BadTag
+    }
+    sum +% 100u64
+}
+
+fn res_f32_with_temp_drop(in v: Vec[u8], fail_flag: bool) -> f32 fails SmallErr {
+    var sum: u64 = 0u64
+    for i in 0usize..Vec.len(v) {
+        sum = sum +% u64.from(v[i])
+    }
+    if fail_flag {
+        fail SmallErr.Overflow
+    }
+    f32.from(sum) * 0.5f32
+}
+
+fn fallible_u64(x: u64, inout log: i64) -> u64 fails SmallErr {
+    defer { log = log +% 10i64 }
+    errdefer { log = log +% 100i64 }
+    var acc = x
+    for i in 0u64..4u64 {
+        acc = acc +% i
+    }
+    if x == 0u64 {
+        fail SmallErr.Eof
+    }
+    if x == 99u64 {
+        return acc +% 500u64
+    }
+    acc
+}
+
+fn fallible_f64(x: f64, do_fail: bool, inout log: i64) -> f64 fails SmallErr {
+    defer { log = log +% 20i64 }
+    errdefer { log = log +% 200i64 }
+    var acc = x * 2.0
+    for i in 0i32..4i32 {
+        acc = acc + f64.from(i) * 0.5
+    }
+    if do_fail {
+        fail SmallErr.Overflow
+    }
+    acc
+}
+
+fn fallible_unit(ok: bool, inout log: i64) fails SmallErr {
+    defer { log = log +% 30i64 }
+    errdefer { log = log +% 300i64 }
+    for _ in 0i32..3i32 {
+    }
+    if !ok {
+        fail SmallErr.BadTag
+    }
+}
+
+fn nested_try_caller(a: u64, b: f64, fail_unit: bool, fail_f64: bool, inout log: i64) -> i64 fails SmallErr | ExtraErr {
+    defer { log = log +% 1000i64 }
+    errdefer { log = log +% 10000i64 }
+    let v1 = fallible_u64(a, inout log)?
+    fallible_unit(!fail_unit, inout log)?
+    let v2 = fallible_f64(b, fail_f64, inout log)?
+    if a == 77u64 {
+        fail ExtraErr.Denied
+    }
+    i64.trunc(v1) + i64.trunc(v2 * 10.0)
+}
+
+// Address-taken functions must keep standard ABI for both direct and indirect calls.
+fn addr_pair_f32(a: f32, b: f32) -> (f32, f32) {
+    var x = a + 1.0f32
+    var y = b + 2.0f32
+    for i in 0i32..4i32 {
+        x = x + f32.from(i) * 0.5f32
+        y = y - f32.from(i) * 0.25f32
+    }
+    (x, y)
+}
+
+fn addr_pair_u64(a: u64, b: u64) -> (u64, u64) {
+    var x = a
+    var y = b
+    for i in 0u64..4u64 {
+        x = x +% i +% 3u64
+        y = y ^ (x +% 1u64)
+    }
+    (x, y)
+}
+
+fn addr_fallible_i32(x: i32) -> i32 fails SmallErr {
+    for _ in 0i32..3i32 {
+    }
+    if x < 0i32 {
+        fail SmallErr.BadTag
+    }
+    x * 7i32 + 3i32
+}
+
+fn addr_fallible_f64(x: f64) -> f64 fails SmallErr {
+    for _ in 0i32..3i32 {
+    }
+    if x < 0.0 {
+        fail SmallErr.Eof
+    }
+    x * 4.0 + 1.5
+}
+
+@tailcall
+fn tco_pair_u64(n: u64, a: u64, b: u64) -> (u64, u64) {
+    if n == 0u64 {
+        return (a, b)
+    }
+    tco_pair_u64(n - 1u64, a +% n, b ^ (a +% n))
+}
+
+@tailcall
+fn tco_pair_f32(n: u32, a: f32, b: f32) -> (f32, f32) {
+    if n == 0u32 {
+        return (a, b)
+    }
+    tco_pair_f32(n - 1u32, a + 0.5f32, b - 0.25f32)
+}
+
+fn rec_fallible_u64(n: u64, acc: u64, bad_at: u64) -> u64 fails SmallErr {
+    if n == bad_at {
+        fail SmallErr.Overflow
+    }
+    if n == 0u64 {
+        return acc
+    }
+    rec_fallible_u64(n - 1u64, acc +% n, bad_at)?
+}
+
+// High register pressure keeps 10 GP and 8 XMM locals live across register-returned calls.
+fn high_pressure_check(seed: u64, fseed: f32, inout log: i64) -> i64 {
+    let g0 = seed +% 1u64
+    let g1 = seed +% 2u64
+    let g2 = seed +% 3u64
+    let g3 = seed +% 4u64
+    let g4 = seed +% 5u64
+    let g5 = seed +% 6u64
+    let g6 = seed +% 7u64
+    let g7 = seed +% 8u64
+    let g8 = seed +% 9u64
+    let g9 = seed +% 10u64
+    let x0 = fseed + 0.5f32
+    let x1 = fseed + 1.0f32
+    let x2 = fseed + 1.5f32
+    let x3 = fseed + 2.0f32
+    let x4 = fseed + 2.5f32
+    let x5 = fseed + 3.0f32
+    let x6 = fseed + 3.5f32
+    let x7 = fseed + 4.0f32
+
+    let (fl, fr) = make_f32_pair(x0, x7, 0i32, inout log)
+    let (gl, gh) = make_gp_pair(g0, g9, inout log)
+    let ok_u = fallible_u64(g5, inout log) catch |_| 999u64
+    let fsum = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7 + fl + fr
+    let gsum = g0 +% g1 +% g2 +% g3 +% g4 +% g5 +% g6 +% g7 +% g8 +% g9 +% gl +% gh +% ok_u
+    i64.trunc(gsum & 0xFFFFu64) + i64.trunc(fsum * 10.0f32)
+}
+
+fn main() -> i32 needs Alloc {
+    var log: i64 = 0i64
+    let (f0, f1) = make_f32_pair(1.5f32, 2.5f32, 0i32, inout log)
+    let (_, f1_m1) = make_f32_pair(1.5f32, 2.5f32, 1i32, inout log)
+    let f_m2_0 = make_f32_pair(1.5f32, 2.5f32, 2i32, inout log).0
+    let f_m2_1 = make_f32_pair(1.5f32, 2.5f32, 2i32, inout log).1
+    io.println(i64.trunc((f0 + f1 + f1_m1 + f_m2_0 + f_m2_1) * 100.0f32))
+
+    let (d0, d1) = make_f64_pair(2.0, 3.0, false)
+    let (d2, d3) = make_f64_pair(2.0, 3.0, true)
+    io.println(i64.trunc((d0 + d1 + d2 + d3) * 100.0))
+
+    let v2 = make_vec2_f32(3.0f32, 4.0f32, inout log)
+    let v2x = make_vec2_f32(1.0f32, 2.0f32, inout log).x
+    let v2y = make_vec2_f32(1.0f32, 2.0f32, inout log).y
+    io.println(consume_vec2_f32(v2) + consume_vec2_f32(make_vec2_f32(2.0f32, 5.0f32, inout log)) + i64.trunc((v2x + v2y) * 10.0f32))
+
+    let v2d = make_vec2_f64(4.0, 5.0)
+    io.println(i64.trunc((v2d.x + v2d.y) * 10.0))
+
+    let (g0, g1) = make_gp_pair(10u64, 20u64, inout log)
+    let g_idx1 = make_gp_pair(10u64, 20u64, inout log).1
+    io.println(g0 ^ g1 ^ g_idx1)
+
+    let (ni, nb) = make_narrow_pair(-5i32, 220u8)
+    io.println(i64.from(ni) * 1000i64 + i64.from(nb))
+
+    var ps = make_pair_struct(13u64, 29u64)
+    let ps_hi = make_pair_struct(13u64, 29u64).hi
+    io.println(ps.lo ^ ps.hi ^ ps_hi)
+
+    let s1 = pick_str(true)
+    let s2 = pick_str(false)
+    io.println(Slice.len(s1) * 100usize + Slice.len(s2) + usize.from(s1[0usize]) + usize.from(s2[1usize]))
+
+    var raw: [u8; 8] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8]
+    let sv = sub_view(Slice.as_view(raw), 2usize, 4usize)
+    io.println(Slice.len(sv) * 1000usize + usize.from(sv[0usize]) + usize.from(sv[3usize]))
+
+    let (td0, td1) = pair_with_temp_drop(in make_temp_vec(5usize), 2.0f32)
+    let (tdg0, tdg1) = gp2_with_temp_drop(in make_temp_vec(7usize), 31u64)
+    let td_gp_ok = res_gp_with_temp_drop(in make_temp_vec(6usize), false) catch |_| 0u64
+    let td_gp_err = res_gp_with_temp_drop(in make_temp_vec(6usize), true) catch |e| {
+        if e == SmallErr.BadTag { 777u64 } else { 1u64 }
+    }
+    let td_f_ok = res_f32_with_temp_drop(in make_temp_vec(4usize), false) catch |_| -1.0f32
+    let td_f_err = res_f32_with_temp_drop(in make_temp_vec(4usize), true) catch |e| {
+        if e == SmallErr.Overflow { 99.0f32 } else { 0.0f32 }
+    }
+    io.println(i64.trunc((td0 + td1 + td_f_ok + td_f_err) * 10.0f32) + i64.trunc(td_gp_ok + td_gp_err + tdg0 + tdg1))
+
+    let (mx0, mx1) = make_mixed_f32_f64(2.25f32, 3.5)
+    let pp = make_padded_pair(7u8, 41u64)
+    io.println(i64.trunc(f64.from(mx0) * 100.0 + mx1 * 100.0) + i64.trunc(consume_padded_pair(pp)))
+
+    let (dsg0, dsg1) = defer_scope_gp2(9u64, 15u64, inout log)
+    let (dsx0, dsx1) = defer_scope_xmm2(1.5f32, 2.5f32, inout log)
+    let swa = make_swapped_pair_a(11u64, 22u64, inout log)
+    let swb = make_swapped_pair_b(13u64, 24u64, inout log)
+    let swva = make_swapped_vec_a(1.0f32, 2.0f32, inout log)
+    let swvb = make_swapped_vec_b(3.0f32, 4.0f32, inout log)
+    io.println((dsg0 ^ dsg1 ^ swa.lo ^ swa.hi ^ swb.lo ^ swb.hi) +% u64.trunc((dsx0 + dsx1 + swva.x + swva.y + swvb.x + swvb.y) * 10.0f32))
+
+    var gvn_arr: [u64; 4] = [101u64, 202u64, 303u64, 404u64]
+    let gvn_ok = errdefer_gvn_probe(Slice.as_view(gvn_arr), 2usize, 8u64, inout log) catch |_| 0u64
+    let gvn_err = errdefer_gvn_probe(Slice.as_view(gvn_arr), 1usize, 0u64, inout log) catch |_| 555u64
+    let te_ok = table_each_in_fallible(false, inout log) catch |_| 0u64
+    let te_err = table_each_in_fallible(true, inout log) catch |_| 777u64
+    io.println(gvn_ok +% gvn_err +% te_ok +% te_err)
+
+    let (px0, px1) = ret_xmm2_probe(1.25f32, 2.75f32)
+    let (pg0, pg1) = ret_gp2_probe(17u64, 23u64)
+    io.println(i64.trunc((px0 + px1) * 100.0f32) + i64.trunc(pg0 ^ pg1))
+
+    let r_ok = nested_try_caller(12u64, 3.0, false, false, inout log) catch |_| -1i64
+    let r_e1 = nested_try_caller(0u64, 3.0, false, false, inout log) catch |_| -2i64
+    let r_e2 = nested_try_caller(12u64, 3.0, true, false, inout log) catch |_| -3i64
+    let r_e3 = nested_try_caller(12u64, 3.0, false, true, inout log) catch |_| -4i64
+    let r_e4 = nested_try_caller(77u64, 3.0, false, false, inout log) catch |_| -5i64
+    let r_ret = fallible_u64(99u64, inout log) catch |_| 0u64
+    io.println(r_ok + r_e1 + r_e2 + r_e3 + r_e4 + i64.trunc(r_ret))
+
+    // Compare direct and indirect FnValue calls of the exact same address-taken functions.
+    let fp_f32: fn(f32, f32) -> (f32, f32) = addr_pair_f32
+    let fp_u64: fn(u64, u64) -> (u64, u64) = addr_pair_u64
+    let fp_i32: fn(i32) -> i32 fails SmallErr = addr_fallible_i32
+    let fp_f64: fn(f64) -> f64 fails SmallErr = addr_fallible_f64
+    let (df0, df1) = addr_pair_f32(2.0f32, 3.0f32)
+    let (if0, if1) = fp_f32(2.0f32, 3.0f32)
+    let (du0, du1) = addr_pair_u64(7u64, 11u64)
+    let (iu0, iu1) = fp_u64(7u64, 11u64)
+    let di_ok = addr_fallible_i32(5i32) catch |_| -99i32
+    let ii_ok = fp_i32(5i32) catch |_| -99i32
+    let di_err = addr_fallible_i32(-2i32) catch |e| if e == SmallErr.BadTag { 42i32 } else { 0i32 }
+    let ii_err = fp_i32(-2i32) catch |e| if e == SmallErr.BadTag { 42i32 } else { 0i32 }
+    let dd_ok = addr_fallible_f64(2.5) catch |_| -1.0
+    let id_ok = fp_f64(2.5) catch |_| -1.0
+    let dd_err = addr_fallible_f64(-1.0) catch |e| if e == SmallErr.Eof { 8.0 } else { 0.0 }
+    let id_err = fp_f64(-1.0) catch |e| if e == SmallErr.Eof { 8.0 } else { 0.0 }
+    assert((df0 == if0) and (df1 == if1))
+    assert((du0 == iu0) and (du1 == iu1))
+    assert((di_ok == ii_ok) and (di_err == ii_err))
+    assert((dd_ok == id_ok) and (dd_err == id_err))
+    io.println(i64.trunc((if0 + if1) * 100.0f32) + i64.trunc(iu0 ^ iu1) + i64.from(ii_ok + ii_err) + i64.trunc((id_ok + id_err) * 10.0))
+
+    let (tp0, tp1) = tco_pair_u64(50u64, 1u64, 2u64)
+    let (tf0, tf1) = tco_pair_f32(20u32, 1.0f32, 10.0f32)
+    let tf_ok = rec_fallible_u64(40u64, 0u64, 999u64) catch |_| 0u64
+    let tf_err = rec_fallible_u64(40u64, 0u64, 17u64) catch |e| if e == SmallErr.Overflow { 555u64 } else { 0u64 }
+    io.println((tp0 ^ tp1) +% tf_ok +% tf_err +% u64.trunc((tf0 + tf1) * 100.0f32))
+
+    io.println(high_pressure_check(19u64, 1.25f32, inout log))
+    io.println(log)
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "regret_abi.stria";
+    const auto natBin = guard.path() / "regret_abi_nat";
+    const auto dbgBin = guard.path() / "regret_abi_dbg";
+    const auto cBin = guard.path() / "regret_abi_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult natBuild =
+            runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+        EXPECT_TRUE(natBuild.stderrText.empty()) << natBuild.stderrText;
+
+        const ProcResult dbgBuild =
+            runCommand({selfHost->native.string(), "build-native", "-g", srcPath.string(), "-o", dbgBin.string()});
+        ASSERT_EQ(dbgBuild.exitCode, 0) << dbgBuild.stderrText;
+        EXPECT_TRUE(dbgBuild.stderrText.empty()) << dbgBuild.stderrText;
+    }
+
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult dbgRun = runCommand({dbgBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(dbgRun.exitCode, 0) << dbgRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+    EXPECT_TRUE(dbgRun.stderrText.empty()) << dbgRun.stderrText;
+    EXPECT_TRUE(cRun.stderrText.empty()) << cRun.stderrText;
+    ASSERT_FALSE(cRun.stdoutText.empty());
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+    EXPECT_EQ(dbgRun.stdoutText, cRun.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", natBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+
+        // Verify ret_xmm2_probe returns in xmm0 and xmm1 without a hidden sret store through rdi.
+        const size_t xmmMark = disRes.stdoutText.find("0x5a5a1111");
+        ASSERT_NE(xmmMark, std::string::npos) << "expected sentinel 0x5a5a1111 in ret_xmm2_probe";
+        const size_t xmmRet = disRes.stdoutText.find("\tret", xmmMark);
+        ASSERT_NE(xmmRet, std::string::npos);
+        const std::string_view xmmWindow(disRes.stdoutText.data() + xmmMark, xmmRet - xmmMark);
+        EXPECT_NE(xmmWindow.find("xmm0"), std::string_view::npos) << "ret_xmm2_probe window:\n" << xmmWindow;
+        EXPECT_NE(xmmWindow.find("xmm1"), std::string_view::npos) << "ret_xmm2_probe window:\n" << xmmWindow;
+        EXPECT_EQ(xmmWindow.find("[rdi"), std::string_view::npos) << "unexpected sret store:\n" << xmmWindow;
+
+        // Verify ret_gp2_probe returns in rax and rdx without a hidden sret store through rdi.
+        const size_t gpMark = disRes.stdoutText.find("0x5a5a2222");
+        ASSERT_NE(gpMark, std::string::npos) << "expected sentinel 0x5a5a2222 in ret_gp2_probe";
+        const size_t gpRet = disRes.stdoutText.find("\tret", gpMark);
+        ASSERT_NE(gpRet, std::string::npos);
+        const std::string_view gpWindow(disRes.stdoutText.data() + gpMark, gpRet - gpMark);
+        EXPECT_NE(gpWindow.find("rax"), std::string_view::npos) << "ret_gp2_probe window:\n" << gpWindow;
+        EXPECT_NE(gpWindow.find("rdx"), std::string_view::npos) << "ret_gp2_probe window:\n" << gpWindow;
+        EXPECT_EQ(gpWindow.find("[rdi"), std::string_view::npos) << "unexpected sret store:\n" << gpWindow;
+    }
+}
+
+TEST(NativePerfParityTest, HotLoopInliningAtomicLoadTryAndInoutStructParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_perf_hot_inline");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kSrc = R"(module hot_inline_parity
+
+@flat
+enum StreamErr {
+    Eof,
+    BadBit,
+}
+
+@flat
+enum OuterErr {
+    Extra,
+}
+
+struct SampleSlab {
+    samples: Vec[Atomic[u32]],
+}
+
+impl SampleSlab {
+    pub fn load_sample(in self: SampleSlab, idx: usize) -> f32 {
+        bitcast.[f32](Atomic.load(self.samples[idx], .relaxed))
+    }
+
+    pub fn load_acquire(in self: SampleSlab, idx: usize) -> u32 {
+        Atomic.load(self.samples[idx], .acquire)
+    }
+}
+
+view struct BitReader {
+    data: view [u8],
+    pos: usize,
+    buf: u64,
+    bits: u32,
+}
+
+impl BitReader {
+    pub fn read_u8(inout self: BitReader) -> u8 fails StreamErr {
+        if self.pos >= Slice.len(self.data) {
+            fail StreamErr.Eof
+        }
+        let b = self.data[self.pos]
+        self.pos = self.pos + 1usize
+        b
+    }
+
+    pub fn read_bit(inout self: BitReader) -> u32 fails StreamErr {
+        if self.bits == 0u32 {
+            let b = BitReader.read_u8(inout self)?
+            self.buf = u64.from(b)
+            self.bits = 8u32
+        }
+        let out = u32.trunc(self.buf & 1u64)
+        self.buf = self.buf >> 1u64
+        self.bits = self.bits - 1u32
+        out
+    }
+
+    pub fn read_2bits(inout self: BitReader) -> u32 fails StreamErr {
+        let b0 = BitReader.read_bit(inout self)?
+        let b1 = BitReader.read_bit(inout self)?
+        b0 | (b1 << 1u32)
+    }
+
+    // Contains defer/errdefer so it must stay non-inlined and still run its own cleanups.
+    pub fn read_checked_with_defer(inout self: BitReader, inout trace: i64) -> u8 fails StreamErr {
+        defer { trace = trace +% 1i64 }
+        errdefer { trace = trace +% 10i64 }
+        if self.pos >= Slice.len(self.data) {
+            fail StreamErr.Eof
+        }
+        let b = self.data[self.pos]
+        self.pos = self.pos + 1usize
+        b
+    }
+}
+
+@flat
+struct Bit128 {
+    lo: u64,
+    hi: u64,
+    pos: u32,
+}
+
+impl Bit128 {
+    // Larger inout flat-struct reader (~90 AST nodes) that inlines inside hot loops.
+    pub fn read(inout self: Bit128, n: u32) -> u32 {
+        if n == 0u32 {
+            return 0u32
+        }
+        let p = self.pos
+        self.pos = p + n
+        let mask = (1u64 << u64.from(n)) - 1u64
+        if p < 64u32 {
+            let rem = 64u32 - p
+            if n <= rem {
+                return u32.trunc((self.lo >> u64.from(p)) & mask)
+            }
+            let lo_part = self.lo >> u64.from(p)
+            let hi_part = self.hi << u64.from(rem)
+            return u32.trunc((lo_part | hi_part) & mask)
+        }
+        let hp = p - 64u32
+        u32.trunc((self.hi >> u64.from(hp)) & mask)
+    }
+}
+
+view struct RangeDec {
+    data: view [u8],
+    pos: usize,
+    range: u32,
+    code: u32,
+}
+
+impl RangeDec {
+    // Multi-inout hot-loop mutator (~115 AST nodes) matching range decoder shape.
+    pub fn decode_bit(inout self: RangeDec, inout probs: view mut [u16], idx: usize) -> u32 {
+        let prob = u32.from(probs[idx])
+        let bound = (self.range >> 11u32) * prob
+        if self.code < bound {
+            self.range = bound
+            probs[idx] = u16.trunc(prob + ((2048u32 - prob) >> 5u32))
+            if self.range < 0x0100_0000u32 {
+                self.range = self.range << 8u32
+                self.code = (self.code << 8u32) | u32.from(self.data[self.pos])
+                self.pos = self.pos + 1usize
+            }
+            return 0u32
+        }
+        self.range = self.range - bound
+        self.code = self.code - bound
+        probs[idx] = u16.trunc(prob - (prob >> 5u32))
+        if self.range < 0x0100_0000u32 {
+            self.range = self.range << 8u32
+            self.code = (self.code << 8u32) | u32.from(self.data[self.pos])
+            self.pos = self.pos + 1usize
+        }
+        1u32
+    }
+}
+
+@flat
+struct RangeEnc {
+    low: u64,
+    range: u32,
+    cache: u8,
+}
+
+impl RangeEnc {
+    pub fn flush_byte(inout self: RangeEnc, inout out: Vec[u8]) needs Alloc {
+        Vec.push(inout out, u8.trunc((self.low >> 24u64) & 0xFFu64) ^ self.cache)
+        self.cache = u8.trunc(self.low & 0xFFu64)
+        self.low = (self.low & 0x00FF_FFFFu64) << 8u64
+    }
+
+    // Inout flat-struct mutator that calls a cold non-inlined flush helper.
+    pub fn encode_bit(inout self: RangeEnc, inout out: Vec[u8], inout probs: view mut [u16], idx: usize, bit: u32) needs Alloc {
+        let prob = u32.from(probs[idx])
+        let bound = (self.range >> 11u32) * prob
+        if bit == 0u32 {
+            self.range = bound
+            probs[idx] = u16.trunc(prob + ((2048u32 - prob) >> 5u32))
+        } else {
+            self.low = self.low + u64.from(bound)
+            self.range = self.range - bound
+            probs[idx] = u16.trunc(prob - (prob >> 5u32))
+        }
+        if self.range < 0x0100_0000u32 {
+            self.range = self.range << 8u32
+            RangeEnc.flush_byte(inout self, inout out)
+        }
+    }
+}
+
+fn swap_two_inout(inout a: u32, inout b: u32) {
+    let t = a + 3u32
+    a = b + 5u32
+    b = t
+}
+
+fn decode_try_loop(data: view [u8], count: usize, inout trace: i64) -> u64 fails StreamErr | OuterErr {
+    defer { trace = trace +% 100i64 }
+    errdefer { trace = trace +% 1000i64 }
+    var br = BitReader.{ data: data, pos: 0usize, buf: 0u64, bits: 0u32 }
+    var acc: u64 = 0x51a72222u64
+    for i in 0usize..count {
+        let b2 = BitReader.read_2bits(inout br)?
+        acc = (acc *% 5u64) +% u64.from(b2) +% u64.from(i)
+        if i == 999usize {
+            fail OuterErr.Extra
+        }
+    }
+    acc ^ 0x51a72222u64
+}
+
+fn make_small_vec(n: usize) -> Vec[u8] needs Alloc {
+    var v = Vec.[u8].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout v, u8.trunc(i *% 3usize +% 7usize))
+    }
+    move v
+}
+
+// Small fallible helper taking an in-borrowed Vec[u8] so temporary arguments register cleanup drops.
+fn check_temp_vec_byte(in v: Vec[u8], idx: usize) -> u8 fails StreamErr {
+    if idx >= Vec.len(v) {
+        fail StreamErr.Eof
+    }
+    v[idx]
+}
+
+fn try_temp_drop_loop(rounds: usize, fail_at: usize, inout trace: i64) -> u64 needs Alloc fails StreamErr {
+    defer { trace = trace +% 10000i64 }
+    errdefer { trace = trace +% 100000i64 }
+    var acc: u64 = 0u64
+    for i in 0usize..rounds {
+        let idx = if i == fail_at { 10usize } else { i & 3usize }
+        let b = check_temp_vec_byte(in make_small_vec(4usize), idx)?
+        acc = acc *% 17u64 +% u64.from(b)
+    }
+    acc
+}
+
+fn run_atomic_slab_loop(in slab: SampleSlab) -> (f32, u64) {
+    var sum_f: f32 = 0.0f32
+    var sum_u: u64 = 0x51a71111u64
+    for i in 0usize..8usize {
+        sum_f = sum_f + SampleSlab.load_sample(in slab, i)
+        sum_u = sum_u +% u64.from(SampleSlab.load_acquire(in slab, i) & 0xFFFFu32)
+    }
+    (sum_f, sum_u ^ 0x51a71111u64)
+}
+
+fn run_bit128_loop(lo: u64, hi: u64) -> u64 {
+    var b128 = Bit128.{ lo: lo, hi: hi, pos: 0u32 }
+    var b_acc: u64 = 0x51a73333u64
+    for i in 0u32..16u32 {
+        let width = (i & 3u32) + 4u32
+        let v = Bit128.read(inout b128, width)
+        b_acc = (b_acc *% 31u64) ^ u64.from(v)
+    }
+    (b_acc ^ 0x51a73333u64) ^ u64.from(b128.pos)
+}
+
+fn run_rangedec_loop(stream: view [u8], inout psl: view mut [u16]) -> (u64, u64) {
+    var dec = RangeDec.{ data: stream, pos: 0usize, range: 0xFFFF_FFFFu32, code: 0x1234_5678u32 }
+    var d_bits: u64 = 0x51a74444u64
+    for i in 0usize..24usize {
+        let bit = RangeDec.decode_bit(inout dec, inout psl, i & 15usize)
+        d_bits = (d_bits << 1u64) | u64.from(bit)
+    }
+    (d_bits ^ 0x51a74444u64, u64.from(dec.pos) ^ u64.from(dec.range))
+}
+
+fn run_rangeenc_loop(d_bits: u64, inout psl: view mut [u16]) -> u64 needs Alloc {
+    var enc = RangeEnc.{ low: 0u64, range: 0xFFFF_FFFFu32, cache: 0u8 }
+    var out = Vec.[u8].with_capacity(32usize)
+    for i in 0usize..24usize {
+        let bit = u32.trunc((d_bits >> u64.from(23usize - i)) & 1u64)
+        RangeEnc.encode_bit(inout enc, inout out, inout psl, i & 15usize, bit)
+    }
+    var h: u64 = enc.low ^ u64.from(Vec.len(out))
+    for i in 0usize..Vec.len(out) {
+        h = (h *% 131u64) ^ u64.from(out[i])
+    }
+    h
+}
+
+fn main() -> i32 needs Alloc {
+    // 1. Atomic.load inline helper inside loop with intervening mutations.
+    var slab = SampleSlab.{ samples: Vec.[Atomic[u32]].with_capacity(8usize) }
+    for i in 0usize..8usize {
+        Vec.push(inout slab.samples, Atomic.new(bitcast.[u32](f32.from(i) * 1.5f32 + 0.25f32)))
+    }
+    var sum_f: f32 = 0.0f32
+    var sum_u: u64 = 0u64
+    for round in 0usize..4usize {
+        let (rf, ru) = run_atomic_slab_loop(in slab)
+        sum_f = sum_f + rf
+        sum_u = sum_u +% ru
+        Atomic.store(slab.samples[round], bitcast.[u32](f32.from(round + 10usize) * 0.5f32), .relaxed)
+    }
+    io.println(i64.trunc(sum_f * 100.0f32))
+    io.println(sum_u)
+
+    // 2. Inlined try (?) helpers on Ok, Err, temp-drop, defer/errdefer, catch, and callee-defer cases.
+    var bytes: [u8; 4] = [0xA5u8, 0x3Cu8, 0xF0u8, 0x19u8]
+    var trace: i64 = 0i64
+    let ok_val = decode_try_loop(Slice.as_view(bytes), 16usize, inout trace) catch |_| 99999u64
+    let err_val = decode_try_loop(Slice.as_view(bytes), 17usize, inout trace) catch |_| 88888u64
+    let td_ok = try_temp_drop_loop(6usize, 99usize, inout trace) catch |_| 77777u64
+    let td_err = try_temp_drop_loop(6usize, 3usize, inout trace) catch |_| 66666u64
+    var br_catch = BitReader.{ data: Slice.as_view(bytes), pos: 4usize, buf: 0u64, bits: 0u32 }
+    let c_val = BitReader.read_bit(inout br_catch) catch |e| if e == StreamErr.Eof { 77u32 } else { 0u32 }
+    var br_def = BitReader.{ data: Slice.as_view(bytes), pos: 3usize, buf: 0u64, bits: 0u32 }
+    let d_ok = BitReader.read_checked_with_defer(inout br_def, inout trace) catch |_| 0u8
+    let d_err = BitReader.read_checked_with_defer(inout br_def, inout trace) catch |_| 255u8
+    io.println(ok_val ^ td_ok)
+    io.println(err_val ^ td_err)
+    io.println(u64.from(c_val) * 1000u64 + u64.from(d_ok) * 10u64 + u64.from(d_err))
+    io.println(trace)
+
+    // 3. Hot-loop Bit128 inout flat-struct reader.
+    io.println(run_bit128_loop(0xF1E2_D3C4_B5A6_9788u64, 0x1234_5678_9ABC_DEF0u64))
+
+    // 4. Hot-loop RangeDec and RangeEnc multi-inout helpers + two-inout scalar mutator.
+    var stream: [u8; 32] = [
+        0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9Au8, 0xBCu8, 0xDEu8, 0xF1u8,
+        0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8, 0x01u8,
+        0x55u8, 0xAAu8, 0x33u8, 0xCCu8, 0x0Fu8, 0xF0u8, 0x11u8, 0x22u8,
+        0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8,
+    ]
+    var probs: [u16; 16] = [
+        1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16,
+        1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16,
+    ]
+    var psl = Slice.as_mut(inout probs)
+    let (d_bits, dec_state) = run_rangedec_loop(Slice.as_view(stream), inout psl)
+    let enc_hash = run_rangeenc_loop(d_bits, inout psl)
+    var x: u32 = 10u32
+    var y: u32 = 20u32
+    for _ in 0u32..5u32 {
+        swap_two_inout(inout x, inout y)
+    }
+    io.println(d_bits)
+    io.println((dec_state ^ enc_hash) ^ u64.from(x * 100u32 + y))
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "hot_inline.stria";
+    const auto natBin = guard.path() / "hot_inline_nat";
+    const auto dbgBin = guard.path() / "hot_inline_dbg";
+    const auto cBin = guard.path() / "hot_inline_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSrc));
+
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult natBuild =
+            runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+        EXPECT_TRUE(natBuild.stderrText.empty()) << natBuild.stderrText;
+
+        const ProcResult dbgBuild =
+            runCommand({selfHost->native.string(), "build-native", "-g", srcPath.string(), "-o", dbgBin.string()});
+        ASSERT_EQ(dbgBuild.exitCode, 0) << dbgBuild.stderrText;
+        EXPECT_TRUE(dbgBuild.stderrText.empty()) << dbgBuild.stderrText;
+    }
+
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult dbgRun = runCommand({dbgBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(dbgRun.exitCode, 0) << dbgRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+    EXPECT_TRUE(dbgRun.stderrText.empty()) << dbgRun.stderrText;
+    EXPECT_TRUE(cRun.stderrText.empty()) << cRun.stderrText;
+    ASSERT_FALSE(cRun.stdoutText.empty());
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+    EXPECT_EQ(dbgRun.stdoutText, cRun.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", natBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+
+        const std::pair<const char*, const char*> loopSentinels[] = {
+            {"run_atomic_slab_loop", "0x51a71111"},
+            {"decode_try_loop", "0x51a72222"},
+            {"run_bit128_loop", "0x51a73333"},
+            {"run_rangedec_loop", "0x51a74444"},
+        };
+        for (const auto& [fnName, marker] : loopSentinels) {
+            const size_t firstMark = disRes.stdoutText.find(marker);
+            ASSERT_NE(firstMark, std::string::npos) << "expected sentinel " << marker << " in " << fnName;
+            const size_t secondMark = disRes.stdoutText.find(marker, firstMark + 10U);
+            ASSERT_NE(secondMark, std::string::npos) << "expected closing sentinel " << marker << " in " << fnName;
+            const std::string_view loopWindow(disRes.stdoutText.data() + firstMark, secondMark - firstMark);
+            EXPECT_EQ(loopWindow.find("\tcall"), std::string_view::npos)
+                << "expected zero calls inside inlined " << fnName << ":\n"
+                << loopWindow;
+            EXPECT_EQ(loopWindow.find(" call "), std::string_view::npos)
+                << "expected zero calls inside inlined " << fnName << ":\n"
+                << loopWindow;
+        }
+    }
+}
+
 #endif
 
 } // namespace NativePerfParityDetail

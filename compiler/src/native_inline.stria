@@ -53,6 +53,7 @@ struct CallScanEdge {
     node: u32,
     target: u32,
     loop_depth: u32,
+    is_try_callee: bool,
 }
 
 fn walk_call_edges_node(
@@ -86,19 +87,46 @@ fn walk_call_edges_expr(
     let tgt = native_common.node_tgt(sr, id)
 
     if tk == sema.TGT_FN_VALUE {
-        Vec.push(inout edges, CallScanEdge.{ kind: EDGE_FN_VALUE, node: id, target: tgt, loop_depth: loop_depth })
+        Vec.push(inout edges, CallScanEdge.{ kind: EDGE_FN_VALUE, node: id, target: tgt, loop_depth: loop_depth, is_try_callee: false })
     } else if tk == sema.TGT_FN {
         let ek = if nk == ast.NODE_CALL_EXPR { EDGE_DIRECT_CALL } else { EDGE_FN_REF }
-        Vec.push(inout edges, CallScanEdge.{ kind: ek, node: id, target: tgt, loop_depth: loop_depth })
+        Vec.push(inout edges, CallScanEdge.{ kind: ek, node: id, target: tgt, loop_depth: loop_depth, is_try_callee: false })
     } else if tk == sema.TGT_LAMBDA {
-        Vec.push(inout edges, CallScanEdge.{ kind: EDGE_LAMBDA_REF, node: id, target: tgt, loop_depth: loop_depth })
+        Vec.push(inout edges, CallScanEdge.{ kind: EDGE_LAMBDA_REF, node: id, target: tgt, loop_depth: loop_depth, is_try_callee: false })
     }
 
     if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_EMBED_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
         return
     }
+    if nk == ast.NODE_TRY_EXPR {
+        let inner = pool.a[idx]
+        if (inner != ast.INVALID_NODE) and (pool.kinds[usize.from(inner)] == ast.NODE_CALL_EXPR) and
+            (native_common.node_tk(sr, inner) == sema.TGT_FN) {
+            let iidx = usize.from(inner)
+            Vec.push(
+                inout edges,
+                CallScanEdge.{
+                    kind: EDGE_DIRECT_CALL,
+                    node: inner,
+                    target: native_common.node_tgt(sr, inner),
+                    loop_depth: loop_depth,
+                    is_try_callee: true,
+                },
+            )
+            walk_call_edges_expr(pool, sr, pool.c[iidx], loop_depth, mode, inout edges)
+            let is_ = pool.a[iidx]
+            let ic = pool.b[iidx]
+            for ai in 0u32..ic {
+                let arg = native_common.list_item(pool, is_, ai)
+                walk_call_edges_expr(pool, sr, pool.a[usize.from(arg)], loop_depth, mode, inout edges)
+            }
+            return
+        }
+        walk_call_edges_expr(pool, sr, inner, loop_depth, mode, inout edges)
+        return
+    }
     if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
-        (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
+        (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
         walk_call_edges_expr(pool, sr, pool.a[idx], loop_depth, mode, inout edges)
         return
     }
@@ -228,9 +256,9 @@ fn walk_call_edges_block(
                     let bidx = usize.from(native_common.node_tgt(sr, bind))
                     if bidx < Vec.len(sr.with_alloc_binds) {
                         let wb = sr.with_alloc_binds[bidx]
-                        Vec.push(inout edges, CallScanEdge.{ kind: EDGE_FN_REF, node: bind, target: wb.alloc_fn_idx, loop_depth: loop_depth })
-                        Vec.push(inout edges, CallScanEdge.{ kind: EDGE_FN_REF, node: bind, target: wb.realloc_fn_idx, loop_depth: loop_depth })
-                        Vec.push(inout edges, CallScanEdge.{ kind: EDGE_FN_REF, node: bind, target: wb.free_fn_idx, loop_depth: loop_depth })
+                        Vec.push(inout edges, CallScanEdge.{ kind: EDGE_FN_REF, node: bind, target: wb.alloc_fn_idx, loop_depth: loop_depth, is_try_callee: false })
+                        Vec.push(inout edges, CallScanEdge.{ kind: EDGE_FN_REF, node: bind, target: wb.realloc_fn_idx, loop_depth: loop_depth, is_try_callee: false })
+                        Vec.push(inout edges, CallScanEdge.{ kind: EDGE_FN_REF, node: bind, target: wb.free_fn_idx, loop_depth: loop_depth, is_try_callee: false })
                     }
                 }
                 walk_call_edges_expr(pool, sr, pool.a[usize.from(bind)], loop_depth, mode, inout edges)
@@ -332,8 +360,10 @@ pub fn compute_reachability(
 pub const MAX_INLINE_DEPTH: u8 = 3u8
 pub const MAX_INLINE_RAW_NODES: u32 = 44u32
 pub const MAX_INLINE_SINGLE_CALLER_NODES: u32 = 64u32
+pub const MAX_INLINE_INOUT_STRUCT_RAW_NODES: u32 = 112u32
 pub const MAX_INLINE_EXPANDED_NODES: u32 = 96u32
 pub const MAX_INLINE_SINGLE_CALLER_EXPANDED: u32 = 128u32
+pub const MAX_INLINE_INOUT_STRUCT_EXPANDED: u32 = 144u32
 
 pub struct InlineAnalysis {
     cands: Vec[u8],       // 0 = not inlineable, 1..3 = max inline expansion depth
@@ -715,6 +745,7 @@ pub fn compute_inline_analysis_with_counts(
             if pcount > 6usize { continue }
 
             var params_ok = true
+            var has_inout_sroa_struct = false
             for pi in 0usize..pcount {
                 let param = sr.fns[fi].params[pi]
                 let pty = native_common.unwrap_distinct(sr.types, param.ty)
@@ -728,6 +759,9 @@ pub fn compute_inline_analysis_with_counts(
                         params_ok = false
                         break
                     }
+                    if (param.mode == types.PARAM_INOUT) and native_common.is_struct_sroa_type(sr.types, pty) {
+                        has_inout_sroa_struct = true
+                    }
                 } else if native_common.is_aggregate_ty(sr.types, pty) {
                     params_ok = false
                     break
@@ -736,8 +770,20 @@ pub fn compute_inline_analysis_with_counts(
             if !params_ok { continue }
 
             let single_caller = (fi < Vec.len(call_counts)) and (call_counts[fi] == 1u32)
-            let max_raw = if single_caller { MAX_INLINE_SINGLE_CALLER_NODES } else { MAX_INLINE_RAW_NODES }
-            let max_exp = if single_caller { MAX_INLINE_SINGLE_CALLER_EXPANDED } else { MAX_INLINE_EXPANDED_NODES }
+            let max_raw = if has_inout_sroa_struct {
+                MAX_INLINE_INOUT_STRUCT_RAW_NODES
+            } else if single_caller {
+                MAX_INLINE_SINGLE_CALLER_NODES
+            } else {
+                MAX_INLINE_RAW_NODES
+            }
+            let max_exp = if has_inout_sroa_struct {
+                MAX_INLINE_INOUT_STRUCT_EXPANDED
+            } else if single_caller {
+                MAX_INLINE_SINGLE_CALLER_EXPANDED
+            } else {
+                MAX_INLINE_EXPANDED_NODES
+            }
             let body = pool.extra[usize.from(sr.fns[fi].decl_node)]
             var raw_nodes: u32 = 0u32
             var exp_nodes: u32 = 0u32
@@ -822,18 +868,34 @@ pub fn compute_caller_inline_plan(
     walk_call_edges_block(pool, sr, body, 0u32, CALL_SCAN_INLINE_SITES, inout edges)
     var sites = Vec.[CallerInlineSite].new()
     var skipped_cold_site = false
+    let caller_is_fallible = sr.fns[caller_fi].error_type != types.TY_ERROR
     for ei in 0usize..Vec.len(edges) {
         let e = edges[ei]
         if e.kind == EDGE_DIRECT_CALL {
             let fi = usize.from(e.target)
             if (fi != caller_fi) and (fi < Vec.len(info.cands)) and (info.cands[fi] != 0u8) {
                 let tag = info.cands[fi]
-                let is_hot_only = ((tag > 3u8) and (tag <= 6u8)) or (tag > 30u8)
+                if tag > 50u8 {
+                    skipped_cold_site = true
+                    if (!e.is_try_callee) or (!caller_is_fallible) {
+                        continue
+                    }
+                    if (tag > 60u8) and (e.loop_depth == 0u32) {
+                        continue
+                    }
+                    let is_hot = tag > 60u8
+                    Vec.push(
+                        inout sites,
+                        CallerInlineSite.{ call_node: e.node, cost: info.node_costs[fi], loop_depth: e.loop_depth, is_hot_ext: is_hot },
+                    )
+                    continue
+                }
+                let is_hot_only = ((tag > 3u8) and (tag <= 6u8)) or ((tag > 30u8) and (tag <= 50u8))
                 if is_hot_only and (e.loop_depth == 0u32) {
                     skipped_cold_site = true
                     continue
                 }
-                let is_hot = tag > 30u8
+                let is_hot = (tag > 30u8) and (tag <= 50u8)
                 Vec.push(
                     inout sites,
                     CallerInlineSite.{ call_node: e.node, cost: info.node_costs[fi], loop_depth: e.loop_depth, is_hot_ext: is_hot },
@@ -850,7 +912,7 @@ pub fn compute_caller_inline_plan(
             total_hot_ext_cost = total_hot_ext_cost +| sites[i].cost
         }
     }
-    let max_hot_ext_nodes: u32 = 32u32
+    let max_hot_ext_nodes: u32 = 320u32
     if (!skipped_cold_site) and (total_cost <= max_inlined_nodes) and (total_hot_ext_cost <= max_hot_ext_nodes) {
         return CallerInlinePlan.{ all_approved: true, approved_call_nodes: Vec.[u32].new() }
     }
