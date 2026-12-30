@@ -147,6 +147,28 @@ pub fn new_buf() -> CodeBuf needs Alloc {
     }
 }
 
+pub fn new_worker_buf(base_label_count: usize, est_bytes: usize, peephole_enabled: bool) -> CodeBuf needs Alloc {
+    var labels = Vec.[u32].with_capacity(base_label_count + 256usize)
+    Vec.resize(inout labels, base_label_count, INVALID_POS)
+    CodeBuf.{
+        bytes: Vec.[u8].with_capacity(est_bytes),
+        labels: move labels,
+        fixups: stable_vec.StableVec.[LabelFixup].with_capacity(256usize),
+        rodata_fixups: stable_vec.StableVec.[RodataFixup].with_capacity(128usize),
+        rw_fixups: stable_vec.StableVec.[RwFixup].new(),
+        got_fixups: stable_vec.StableVec.[GotFixup].new(),
+        has_error: false,
+        peephole_enabled: peephole_enabled,
+        last_rbp_store_valid: false,
+        last_rbp_store_disp: 0,
+        last_rbp_store_reg: 0u8,
+        last_rbp_store_width: 0u8,
+        last_rbp_store_zext: false,
+        last_zext8_valid: false,
+        last_zext8_reg: 0u8,
+    }
+}
+
 pub fn pos(in cb: CodeBuf) -> u32 {
     u32.trunc(Vec.len(cb.bytes))
 }
@@ -164,6 +186,26 @@ pub fn bind_label(inout cb: CodeBuf, lbl: u32) {
     if idx < Vec.len(cb.labels) {
         cb.labels[idx] = pos(cb)
     }
+}
+
+pub fn bind_label_at(inout cb: CodeBuf, lbl: u32, offset: u32) {
+    cb.last_rbp_store_valid = false
+    cb.last_zext8_valid = false
+    let idx = usize.from(lbl)
+    if idx < Vec.len(cb.labels) {
+        cb.labels[idx] = offset
+    }
+}
+
+pub fn append_code_bytes(inout cb: CodeBuf, src: view [u8]) needs Alloc {
+    cb.last_rbp_store_valid = false
+    cb.last_zext8_valid = false
+    Vec.extend_from_slice(inout cb.bytes, src)
+}
+
+pub fn into_code_bytes(move cb: CodeBuf) -> Vec[u8] {
+    let CodeBuf { bytes, .. } = move cb
+    bytes
 }
 
 pub fn emit_u8(inout cb: CodeBuf, b: u8) needs Alloc {
@@ -209,6 +251,35 @@ pub fn patch_u32_le(inout cb: CodeBuf, off: u32, v: u32) {
 
 pub fn patch_i32_le(inout cb: CodeBuf, off: u32, v: i32) {
     patch_u32_le(inout cb, off, bitcast.[u32](v))
+}
+
+// Resolves fixups targeting worker-local bound labels (>= base_label_count) in place
+// and returns all remaining fixups (global labels or unbound lazy global placeholders).
+pub fn patch_bound_local_labels(inout cb: CodeBuf, base_label_count: u32) -> (bool, Vec[LabelFixup]) needs Alloc {
+    var unresolved = Vec.[LabelFixup].with_capacity(64usize)
+    if cb.has_error {
+        return (false, move unresolved)
+    }
+    let lcount = Vec.len(cb.labels)
+    let nc = stable_vec.StableVec.chunk_count(cb.fixups)
+    for ci in 0usize..nc {
+        let clen = stable_vec.StableVec.chunk_len(cb.fixups, ci)
+        for i in 0usize..clen {
+            let fx = stable_vec.StableVec.chunk_slice(cb.fixups, ci)[i]
+            let li = usize.from(fx.label_id)
+            if (fx.label_id >= base_label_count) and (li < lcount) and (cb.labels[li] != INVALID_POS) {
+                let target = cb.labels[li]
+                let rel = i64.from(target) - i64.from(fx.next_ip_offset)
+                if (rel < -2147483648i64) or (rel > 2147483647i64) {
+                    return (false, move unresolved)
+                }
+                patch_i32_le(inout cb, fx.patch_offset, i32.trunc(rel))
+            } else {
+                Vec.push(inout unresolved, fx)
+            }
+        }
+    }
+    (true, move unresolved)
 }
 
 // Resolves all relative jump and call fixups. Returns false if any label is unbound or out of rel32 range.

@@ -107,6 +107,7 @@ TEST(SelfHostBootstrapTest, InlineUnitTestsPassCleanly)
     EXPECT_NE(res.stdoutText.find("PASS lir_regalloc::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS rvsdg_native::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS emit_native_dce::"), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find("PASS emit_native_regalloc::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS emit_native::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS obj_formats::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS emit_aarch64::"), std::string::npos) << res.stdoutText;
@@ -1171,6 +1172,272 @@ fn main() -> i32 {
     EXPECT_TRUE(chkB.stderrText.empty()) << chkB.stderrText;
     EXPECT_NE(chkA.stdoutText.find("\"ok\":true"), std::string::npos) << chkA.stdoutText;
     EXPECT_EQ(chkA.stdoutText, chkB.stdoutText);
+}
+
+TEST(SelfHostBootstrapTest, ParallelNativeEmissionRuntimeAndC11Parity)
+{
+    const std::filesystem::path sourceRoot(STRIA_SOURCE_DIR);
+    const std::string stdDir = (sourceRoot / "std").string();
+    const StriaTest::ScopedSetEnv pinStdDir("STRIA_STD_DIR", stdDir);
+    const StriaTest::ScopedSetEnv noCache("STRIA_NO_CACHE", "1");
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+
+    const auto selfHostNative = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHostNative.has_value()) << selfHostNative.error();
+    const std::filesystem::path& striaBin = selfHostNative->native;
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_parallel_native_parity");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kHelperSrc = R"(module helper
+
+pub fn scale_inline(v: i32) -> i32 {
+    (v *% 3) +% 1
+}
+
+pub fn mix_deferred(a: i32, b: i32) -> i32 {
+    var acc = a
+    for i in 0i32..6i32 {
+        acc = (acc *% 5) ^ (b +% i)
+    }
+    acc
+}
+)";
+
+    // Build a static multi-module package with 24 worker functions covering 16-byte aligned
+    // andps/andpd/f32x4 rodata, rodata strings, owned drops, independent for, Scope.spawn,
+    // CFn.from_fn, and deferred imported inlineable helpers.
+    const auto staticPkg = guard.path() / "static_par_pkg";
+    ASSERT_TRUE(StriaTest::writeTextFile(
+        staticPkg / "stria.toml",
+        "[package]\nname = \"static_par_pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"src/main.stria\"\n"
+        "ffi_modules = [\"main\"]\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(staticPkg / "src" / "helper.stria", kHelperSrc));
+
+    std::string staticMain =
+        "module main\nimport helper\n"
+        "struct OwnedBox { s: String, tag: i32 }\n"
+        "fn cb_add(a: i32, b: i32) -> i32 { a +% b }\n";
+    for (int i = 0; i < 24; ++i) {
+        const std::string idx = std::to_string(i);
+        staticMain += "fn work_" + idx + "(x: i32) -> i32 needs Alloc {\n"
+                      "    let s = String.from_str(\"item_" + idx + "\")\n"
+                      "    let ob = OwnedBox.{ s: move s, tag: helper.scale_inline(x +% " + idx + ") }\n"
+                      "    let v4 = f32x4.splat(-1.5f32) + f32x4.splat(f32.from(x))\n"
+                      "    let raw = -v4.x + 2.25f32\n"
+                      "    let abs32 = f32.from_bits(f32.to_bits(raw) & 0x7FFFFFFFu32)\n"
+                      "    let abs64 = f64.from_bits(f64.to_bits(f64.from(raw)) & 0x7FFFFFFFFFFFFFFFu64)\n"
+                      "    var acc: i32 = ob.tag +% i32.trunc(f32.to_bits(abs32)) +% i32.trunc(f64.to_bits(abs64))\n"
+                      "    for k in 0i32..4i32 { acc = acc +% k }\n"
+                      "    acc +% helper.mix_deferred(i32.trunc(String.len(ob.s)), x)\n"
+                      "}\n";
+    }
+    staticMain +=
+        "fn par_fill(inout row: Vec[i32]) {\n"
+        "    var sl = Vec.as_mut_slice(inout row)\n"
+        "    independent for inout cell in sl {\n"
+        "        cell = cell +% 1\n"
+        "    }\n"
+        "}\n"
+        "fn main() -> i32 needs Alloc, Tasks {\n"
+        "    var sum: i32 = 0\n";
+    for (int i = 0; i < 24; ++i) {
+        const std::string idx = std::to_string(i);
+        staticMain += "    sum = sum +% work_" + idx + "(" + idx + ")\n";
+    }
+    staticMain +=
+        "    let cb = CFn.from_fn(cb_add)\n"
+        "    assert(!CFn.is_null(cb))\n"
+        "    var v = Vec.[i32].new()\n"
+        "    Vec.push(inout v, sum)\n"
+        "    Vec.push(inout v, sum +% 7)\n"
+        "    par_fill(inout v)\n"
+        "    var spawned: i32 = 0\n"
+        "    scope |s| {\n"
+        "        let t = Scope.spawn(inout s, par || -> i32 needs Alloc { work_0(5) +% work_23(9) })\n"
+        "        spawned = Task.join(move t)\n"
+        "    }\n"
+        "    let out = String.fmt(\"static={} {} {}\", v[0usize], v[1usize], spawned)\n"
+        "    io.println(String.as_str(out))\n"
+        "    0\n"
+        "}\n";
+    ASSERT_TRUE(StriaTest::writeTextFile(staticPkg / "src" / "main.stria", staticMain));
+
+    const std::vector<StriaTest::EnvOverride> emptyPathEnv = {
+        {"PATH", std::string("")},
+        {"STRIA_STD_DIR", stdDir},
+        {"STRIA_NO_CACHE", std::string("1")},
+    };
+
+    const auto natA = guard.path() / "static_par_a";
+    const auto natB = guard.path() / "static_par_b";
+    const auto natDbg = guard.path() / "static_par_dbg";
+    const ProcResult buildA = StriaTest::runCommandWithEnv(
+        {striaBin.string(), "build-native", "--no-cache", staticPkg.string(), "-o", natA.string()}, emptyPathEnv);
+    const ProcResult buildB = StriaTest::runCommandWithEnv(
+        {striaBin.string(), "build-native", "--no-cache", staticPkg.string(), "-o", natB.string()}, emptyPathEnv);
+    const ProcResult buildDbg = StriaTest::runCommandWithEnv(
+        {striaBin.string(), "build-native", "--no-cache", "-g", staticPkg.string(), "-o", natDbg.string()},
+        emptyPathEnv);
+    ASSERT_EQ(buildA.exitCode, 0) << buildA.stderrText;
+    ASSERT_EQ(buildB.exitCode, 0) << buildB.stderrText;
+    ASSERT_EQ(buildDbg.exitCode, 0) << buildDbg.stderrText;
+    EXPECT_TRUE(buildA.stderrText.empty()) << buildA.stderrText;
+    EXPECT_TRUE(buildB.stderrText.empty()) << buildB.stderrText;
+    EXPECT_TRUE(buildDbg.stderrText.empty()) << buildDbg.stderrText;
+
+    std::string natBytesA;
+    std::string natBytesB;
+    std::string natDbgBytes;
+    ASSERT_TRUE(readFileBytes(natA, natBytesA));
+    ASSERT_TRUE(readFileBytes(natB, natBytesB));
+    ASSERT_TRUE(readFileBytes(natDbg, natDbgBytes));
+    EXPECT_EQ(natBytesA, natBytesB) << "parallel build-native output varied across runs";
+    EXPECT_NE(natDbgBytes.find(".debug_info"), std::string::npos);
+    EXPECT_NE(natDbgBytes.find(".debug_line"), std::string::npos);
+    EXPECT_NE(natDbgBytes.find("work_0"), std::string::npos);
+    EXPECT_NE(natDbgBytes.find("work_23"), std::string::npos);
+
+    const ProcResult runNat = runCommand({natA.string()});
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    EXPECT_FALSE(runNat.stdoutText.empty());
+
+    const ProcResult runDbg = runCommand({natDbg.string()});
+    ASSERT_EQ(runDbg.exitCode, 0) << runDbg.stderrText;
+    EXPECT_TRUE(runDbg.stderrText.empty()) << runDbg.stderrText;
+    EXPECT_EQ(runDbg.stdoutText, runNat.stdoutText);
+
+    const auto staticC = guard.path() / "static_par.c";
+    const ProcResult emitStaticC =
+        runCommand({striaBin.string(), "emit-c", staticPkg.string(), "-o", staticC.string()});
+    ASSERT_EQ(emitStaticC.exitCode, 0) << emitStaticC.stderrText;
+    EXPECT_TRUE(emitStaticC.stderrText.empty()) << emitStaticC.stderrText;
+    std::string buildErr;
+    for (size_t ci = 0; ci < compilers.size(); ++ci) {
+        const auto cBin = guard.path() / ("static_par_c_" + std::to_string(ci));
+        ASSERT_TRUE(
+            StriaSelfHost::buildStandaloneProgramWithFlags(staticC, compilers[ci], cBin, {}, buildErr, {"-pthread"}))
+            << compilers[ci] << " build failed:\n"
+            << buildErr;
+        const ProcResult runC = runCommand({cBin.string()});
+        EXPECT_EQ(runC.exitCode, runNat.exitCode) << compilers[ci] << " stderr:\n" << runC.stderrText;
+        EXPECT_TRUE(runC.stderrText.empty()) << compilers[ci] << " stderr:\n" << runC.stderrText;
+        EXPECT_EQ(runC.stdoutText, runNat.stdoutText) << compilers[ci];
+    }
+
+    // Build a dynamic package exercising --link c, @extern("C"), glibc qsort with CFn.from_fn,
+    // 16-byte aligned andps/andpd rodata masks, and deferred imported inlineable helpers.
+    const auto dynPkg = guard.path() / "dyn_par_pkg";
+    ASSERT_TRUE(StriaTest::writeTextFile(
+        dynPkg / "stria.toml",
+        "[package]\nname = \"dyn_par_pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"src/main.stria\"\n"
+        "ffi_modules = [\"main\"]\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(dynPkg / "src" / "helper.stria", kHelperSrc));
+
+    std::string dynMain = R"(module main
+import helper
+
+@extern("C", symbol = "abs")
+fn c_abs(x: i32) -> i32 needs Ffi
+
+@extern("C", symbol = "calloc")
+fn c_calloc(n: usize, sz: usize) -> CPtr[mut ()] needs Ffi
+
+@extern("C", symbol = "free")
+fn c_free(p: CPtr[mut ()]) needs Ffi
+
+@extern("C", symbol = "qsort")
+fn c_qsort(base: CPtr[mut ()], nmemb: usize, size: usize, compar: CFn[fn(CPtr[()], CPtr[()]) -> i32]) needs Ffi
+
+fn cmp_i32(a: CPtr[()], b: CPtr[()]) -> i32 needs Ffi {
+    let va = CPtr.read(CPtr.cast.[i32](a))
+    let vb = CPtr.read(CPtr.cast.[i32](b))
+    if va < vb { return -1 }
+    if va > vb { return 1 }
+    0
+}
+)";
+    for (int i = 0; i < 24; ++i) {
+        const std::string idx = std::to_string(i);
+        dynMain += "fn dwork_" + idx + "(x: i32) -> i32 needs Ffi {\n"
+                   "    let v = helper.scale_inline(x +% " + idx + ")\n"
+                   "    let a = trust(\"c_abs\") { c_abs(-v) }\n"
+                   "    let raw32 = -f32.from(a) - 0.5f32\n"
+                   "    let abs32 = f32.from_bits(f32.to_bits(raw32) & 0x7FFFFFFFu32)\n"
+                   "    let abs64 = f64.from_bits(f64.to_bits(f64.from(raw32)) & 0x7FFFFFFFFFFFFFFFu64)\n"
+                   "    a +% i32.trunc(f32.to_bits(abs32)) +% i32.trunc(f64.to_bits(abs64))\n"
+                   "}\n";
+    }
+    dynMain +=
+        "fn main() -> i32 needs Alloc, Ffi {\n"
+        "    var acc: i32 = 0\n";
+    for (int i = 0; i < 24; ++i) {
+        const std::string idx = std::to_string(i);
+        dynMain += "    acc = acc +% dwork_" + idx + "(" + idx + ")\n";
+    }
+    dynMain += R"(    let vals = [19, -5, 42, 0, -11, 7]
+    let cmp = CFn.from_fn(cmp_i32)
+    var first: i32 = 0
+    var last: i32 = 0
+    trust("glibc qsort with CFn.from_fn") {
+        let raw = c_calloc(6usize, size_of.[i32]())
+        let ip = CPtr.cast_mut.[i32](raw)
+        for i in 0usize..6usize {
+            CPtr.write(CPtr.add(ip, i), vals[i])
+        }
+        c_qsort(raw, 6usize, size_of.[i32](), cmp)
+        first = CPtr.read(CPtr.add(ip, 0usize))
+        last = CPtr.read(CPtr.add(ip, 5usize))
+        c_free(raw)
+    }
+    let out = String.fmt("dyn={} {} {}", acc, first, last)
+    io.println(String.as_str(out))
+    0
+}
+)";
+    ASSERT_TRUE(StriaTest::writeTextFile(dynPkg / "src" / "main.stria", dynMain));
+
+    const auto dynA = guard.path() / "dyn_par_a";
+    const auto dynB = guard.path() / "dyn_par_b";
+    const ProcResult dynBuildA = runCommand(
+        {striaBin.string(), "build-native", "--no-cache", "--link", "c", dynPkg.string(), "-o", dynA.string()});
+    const ProcResult dynBuildB = runCommand(
+        {striaBin.string(), "build-native", "--no-cache", "--link", "c", dynPkg.string(), "-o", dynB.string()});
+    ASSERT_EQ(dynBuildA.exitCode, 0) << dynBuildA.stderrText;
+    ASSERT_EQ(dynBuildB.exitCode, 0) << dynBuildB.stderrText;
+    EXPECT_TRUE(dynBuildA.stderrText.empty()) << dynBuildA.stderrText;
+    EXPECT_TRUE(dynBuildB.stderrText.empty()) << dynBuildB.stderrText;
+
+    std::string dynBytesA;
+    std::string dynBytesB;
+    ASSERT_TRUE(readFileBytes(dynA, dynBytesA));
+    ASSERT_TRUE(readFileBytes(dynB, dynBytesB));
+    EXPECT_EQ(dynBytesA, dynBytesB) << "parallel dynamic build-native output varied across runs";
+
+    const ProcResult runDyn = runCommand({dynA.string()});
+    ASSERT_EQ(runDyn.exitCode, 0) << runDyn.stderrText;
+    EXPECT_TRUE(runDyn.stderrText.empty()) << runDyn.stderrText;
+    EXPECT_NE(runDyn.stdoutText.find(" -11 42\n"), std::string::npos) << runDyn.stdoutText;
+
+    const auto dynC = guard.path() / "dyn_par.c";
+    const ProcResult emitDynC = runCommand({striaBin.string(), "emit-c", dynPkg.string(), "-o", dynC.string()});
+    ASSERT_EQ(emitDynC.exitCode, 0) << emitDynC.stderrText;
+    EXPECT_TRUE(emitDynC.stderrText.empty()) << emitDynC.stderrText;
+    for (size_t ci = 0; ci < compilers.size(); ++ci) {
+        const auto cBin = guard.path() / ("dyn_par_c_" + std::to_string(ci));
+        ASSERT_TRUE(
+            StriaSelfHost::buildStandaloneProgramWithFlags(dynC, compilers[ci], cBin, {}, buildErr, {"-pthread"}))
+            << compilers[ci] << " build failed:\n"
+            << buildErr;
+        const ProcResult runC = runCommand({cBin.string()});
+        EXPECT_EQ(runC.exitCode, runDyn.exitCode) << compilers[ci] << " stderr:\n" << runC.stderrText;
+        EXPECT_TRUE(runC.stderrText.empty()) << compilers[ci] << " stderr:\n" << runC.stderrText;
+        EXPECT_EQ(runC.stdoutText, runDyn.stdoutText) << compilers[ci];
+    }
 }
 
 #endif

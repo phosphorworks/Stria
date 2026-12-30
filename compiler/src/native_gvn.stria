@@ -67,6 +67,7 @@ pub struct GvnState {
     next_vid: u32,
     mem_epoch: u32,
     repeated_keys: Vec[GvnKey],
+    prescan_seen: Vec[GvnKey],
 }
 
 pub fn new_gvn_state() -> GvnState needs Alloc {
@@ -75,6 +76,7 @@ pub fn new_gvn_state() -> GvnState needs Alloc {
         next_vid: 1u32,
         mem_epoch: 1u32,
         repeated_keys: Vec.[GvnKey].with_capacity(16usize),
+        prescan_seen: Vec.[GvnKey].new(),
     }
 }
 
@@ -325,7 +327,7 @@ pub fn gvn_build_expr_key(
         let (k1_init, v1_init) = gvn_operand_from_leaf(pool, sr, strings, pool.a[idx])
         var k1 = k1_init
         var v1 = v1_init
-        if k1 == GVN_OP_NONE {
+        if (k1 == GVN_OP_NONE) and (Vec.len(st.entries) > 0usize) {
             let (ok1, sk1, _) = gvn_build_expr_key(pool, sr, strings, st, pool.a[idx])
             if ok1 {
                 match gvn_lookup(st, sk1) {
@@ -341,7 +343,7 @@ pub fn gvn_build_expr_key(
         let (k2_init, v2_init) = gvn_operand_from_leaf(pool, sr, strings, pool.b[idx])
         var k2 = k2_init
         var v2 = v2_init
-        if k2 == GVN_OP_NONE {
+        if (k2 == GVN_OP_NONE) and (Vec.len(st.entries) > 0usize) {
             let (ok2, sk2, _) = gvn_build_expr_key(pool, sr, strings, st, pool.b[idx])
             if ok2 {
                 match gvn_lookup(st, sk2) {
@@ -442,22 +444,48 @@ pub fn gvn_build_expr_key(
     (false, empty_k, false)
 }
 
-fn gvn_prescan_record(inout seen: Vec[GvnKey], inout repeated: Vec[GvnKey], key: GvnKey) needs Alloc {
-    let rn = Vec.len(repeated)
-    for i in 0usize..rn {
-        if gvn_keys_equal(repeated[i], key) { return }
+@flat
+struct GvnPrescanTable {
+    slots: [u8; 256],
+    seen_rep: [u8; 128],
+}
+
+fn gvn_key_hash_slot(key: GvnKey) -> usize {
+    var h: u64 = u64.from(key.kind) ^ (u64.from(key.op) << 8u64) ^ (u64.from(key.k1) << 16u64) ^ (u64.from(key.k2) << 24u64)
+    h = (h ^ u64.from(key.ty)) *% 11400714819323198485u64
+    h = (h ^ key.v1) *% 11400714819323198485u64
+    h = (h ^ key.v2) *% 11400714819323198485u64
+    usize.trunc((h ^ (h >> 32u64)) & 255u64)
+}
+
+fn gvn_prescan_record(
+    inout st: GvnState,
+    inout tbl: GvnPrescanTable,
+    key: GvnKey,
+) needs Alloc {
+    if Vec.len(st.repeated_keys) >= 48usize {
+        return
     }
-    let sn = Vec.len(seen)
-    for i in 0usize..sn {
-        if gvn_keys_equal(seen[i], key) {
-            if Vec.len(repeated) < 48usize {
-                Vec.push(inout repeated, key)
+    var slot = gvn_key_hash_slot(key)
+    loop {
+        let entry = tbl.slots[slot]
+        if entry == 0u8 {
+            let sn = Vec.len(st.prescan_seen)
+            if sn < 128usize {
+                Vec.push(inout st.prescan_seen, key)
+                tbl.slots[slot] = u8.trunc(sn + 1usize)
             }
             return
         }
-    }
-    if Vec.len(seen) < 128usize {
-        Vec.push(inout seen, key)
+        let idx = usize.from(entry) - 1usize
+        if gvn_keys_equal(st.prescan_seen[idx], key) {
+            if tbl.seen_rep[idx] == 0u8 {
+                tbl.seen_rep[idx] = 1u8
+                Vec.push(inout st.repeated_keys, key)
+            }
+            return
+        }
+        slot = (slot + 1usize) & 255usize
     }
 }
 
@@ -465,50 +493,53 @@ fn gvn_prescan_expr(
     in pool: ast.AstPool,
     in sr: sema.SemaResult,
     in strings: intern.StringInterner,
-    in empty_st: GvnState,
+    inout st: GvnState,
     id: u32,
-    inout seen: Vec[GvnKey],
-    inout repeated: Vec[GvnKey],
+    inout tbl: GvnPrescanTable,
 ) needs Alloc {
-    if id == ast.INVALID_NODE { return }
-    let (ok, key, _) = gvn_build_expr_key(pool, sr, strings, empty_st, id)
-    if ok {
-        gvn_prescan_record(inout seen, inout repeated, key)
-    }
+    if (id == ast.INVALID_NODE) or (Vec.len(st.repeated_keys) >= 48usize) { return }
     let idx = usize.from(id)
     let nk = pool.kinds[idx]
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_CALL_EXPR) or (nk == ast.NODE_INDEX_EXPR) {
+        let (ok, key, _) = gvn_build_expr_key(pool, sr, strings, st, id)
+        if ok {
+            gvn_prescan_record(inout st, inout tbl, key)
+            if Vec.len(st.repeated_keys) >= 48usize { return }
+        }
+    }
     if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_EMBED_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) or
         (nk == ast.NODE_LAMBDA_EXPR) {
         return
     }
     if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
         (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
-        gvn_prescan_expr(pool, sr, strings, empty_st, pool.a[idx], inout seen, inout repeated)
+        gvn_prescan_expr(pool, sr, strings, inout st, pool.a[idx], inout tbl)
         return
     }
     if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or (nk == ast.NODE_RANGE_EXPR) or
         (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_CATCH_EXPR) {
-        gvn_prescan_expr(pool, sr, strings, empty_st, pool.a[idx], inout seen, inout repeated)
-        gvn_prescan_expr(pool, sr, strings, empty_st, pool.b[idx], inout seen, inout repeated)
+        gvn_prescan_expr(pool, sr, strings, inout st, pool.a[idx], inout tbl)
+        gvn_prescan_expr(pool, sr, strings, inout st, pool.b[idx], inout tbl)
         return
     }
     if (nk == ast.NODE_TRUST_EXPR) or (nk == ast.NODE_LOOP_EXPR) {
-        gvn_prescan_block(pool, sr, strings, empty_st, pool.a[idx], inout seen, inout repeated)
+        gvn_prescan_block(pool, sr, strings, inout st, pool.a[idx], inout tbl)
         return
     }
     if nk == ast.NODE_BLOCK {
-        gvn_prescan_block(pool, sr, strings, empty_st, id, inout seen, inout repeated)
+        gvn_prescan_block(pool, sr, strings, inout st, id, inout tbl)
         return
     }
     if nk == ast.NODE_IF_EXPR {
-        gvn_prescan_expr(pool, sr, strings, empty_st, pool.a[idx], inout seen, inout repeated)
-        gvn_prescan_block(pool, sr, strings, empty_st, pool.b[idx], inout seen, inout repeated)
+        gvn_prescan_expr(pool, sr, strings, inout st, pool.a[idx], inout tbl)
+        gvn_prescan_block(pool, sr, strings, inout st, pool.b[idx], inout tbl)
         let en = pool.c[idx]
         if en != ast.INVALID_NODE {
             if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
-                gvn_prescan_block(pool, sr, strings, empty_st, en, inout seen, inout repeated)
+                gvn_prescan_block(pool, sr, strings, inout st, en, inout tbl)
             } else {
-                gvn_prescan_expr(pool, sr, strings, empty_st, en, inout seen, inout repeated)
+                gvn_prescan_expr(pool, sr, strings, inout st, en, inout tbl)
             }
         }
         return
@@ -517,8 +548,9 @@ fn gvn_prescan_expr(
         let s = pool.a[idx]
         let c = pool.b[idx]
         for ai in 0u32..c {
+            if Vec.len(st.repeated_keys) >= 48usize { return }
             let arg = native_common.list_item(pool, s, ai)
-            gvn_prescan_expr(pool, sr, strings, empty_st, pool.a[usize.from(arg)], inout seen, inout repeated)
+            gvn_prescan_expr(pool, sr, strings, inout st, pool.a[usize.from(arg)], inout tbl)
         }
     }
 }
@@ -527,33 +559,33 @@ fn gvn_prescan_block(
     in pool: ast.AstPool,
     in sr: sema.SemaResult,
     in strings: intern.StringInterner,
-    in empty_st: GvnState,
+    inout st: GvnState,
     blk: u32,
-    inout seen: Vec[GvnKey],
-    inout repeated: Vec[GvnKey],
+    inout tbl: GvnPrescanTable,
 ) needs Alloc {
-    if blk == ast.INVALID_NODE { return }
+    if (blk == ast.INVALID_NODE) or (Vec.len(st.repeated_keys) >= 48usize) { return }
     let bi = usize.from(blk)
     let st_s = pool.a[bi]
     let st_c = pool.b[bi]
     for i in 0u32..st_c {
-        let st = native_common.list_item(pool, st_s, i)
-        let si = usize.from(st)
+        if Vec.len(st.repeated_keys) >= 48usize { return }
+        let stmt = native_common.list_item(pool, st_s, i)
+        let si = usize.from(stmt)
         let k = pool.kinds[si]
         if k == ast.NODE_LET_STMT {
-            gvn_prescan_expr(pool, sr, strings, empty_st, pool.c[si], inout seen, inout repeated)
+            gvn_prescan_expr(pool, sr, strings, inout st, pool.c[si], inout tbl)
         } else if k == ast.NODE_VAR_STMT {
-            gvn_prescan_expr(pool, sr, strings, empty_st, pool.b[si], inout seen, inout repeated)
+            gvn_prescan_expr(pool, sr, strings, inout st, pool.b[si], inout tbl)
         } else if k == ast.NODE_ASSIGN_STMT {
-            gvn_prescan_expr(pool, sr, strings, empty_st, pool.a[si], inout seen, inout repeated)
-            gvn_prescan_expr(pool, sr, strings, empty_st, pool.b[si], inout seen, inout repeated)
+            gvn_prescan_expr(pool, sr, strings, inout st, pool.a[si], inout tbl)
+            gvn_prescan_expr(pool, sr, strings, inout st, pool.b[si], inout tbl)
         } else if k == ast.NODE_FOR_STMT {
-            gvn_prescan_expr(pool, sr, strings, empty_st, pool.b[si], inout seen, inout repeated)
-            gvn_prescan_block(pool, sr, strings, empty_st, pool.c[si], inout seen, inout repeated)
+            gvn_prescan_expr(pool, sr, strings, inout st, pool.b[si], inout tbl)
+            gvn_prescan_block(pool, sr, strings, inout st, pool.c[si], inout tbl)
         } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) {
-            gvn_prescan_expr(pool, sr, strings, empty_st, pool.a[si], inout seen, inout repeated)
+            gvn_prescan_expr(pool, sr, strings, inout st, pool.a[si], inout tbl)
         } else if k == ast.NODE_BLOCK {
-            gvn_prescan_block(pool, sr, strings, empty_st, st, inout seen, inout repeated)
+            gvn_prescan_block(pool, sr, strings, inout st, stmt, inout tbl)
         }
     }
 }
@@ -566,11 +598,12 @@ pub fn gvn_prepare_function(
     body: u32,
 ) needs Alloc {
     gvn_clear(inout st)
-    var empty_st = new_gvn_state()
-    var seen = Vec.[GvnKey].with_capacity(32usize)
-    var repeated = Vec.[GvnKey].with_capacity(16usize)
-    gvn_prescan_block(pool, sr, strings, empty_st, body, inout seen, inout repeated)
-    Vec.extend_from_slice(inout st.repeated_keys, Vec.as_slice(repeated))
+    if (body == ast.INVALID_NODE) or (pool.b[usize.from(body)] == 0u32) {
+        return
+    }
+    Vec.clear(inout st.prescan_seen)
+    var tbl = GvnPrescanTable.{ ..zeroed }
+    gvn_prescan_block(pool, sr, strings, inout st, body, inout tbl)
 }
 
 // ============================================================================
