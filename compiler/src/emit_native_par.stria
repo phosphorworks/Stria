@@ -32,6 +32,7 @@ const LINUX_PROT_RW: u32 = 3u32
 const LINUX_MAP_PRIVATE_ANON: u32 = 34u32
 // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM
 const LINUX_CLONE_THREAD_FLAGS: u32 = 0x00050F00u32
+const LINUX_CLONE_SETTLS: u32 = 0x00080000u32
 const LINUX_FUTEX_WAIT_PRIVATE: u32 = 128u32
 const LINUX_FUTEX_WAKE_PRIVATE: u32 = 129u32
 const LINUX_SIG_SETMASK: u32 = 2u32
@@ -1350,6 +1351,8 @@ pub fn emit_par_runtime_stubs(inout em: emit_native_model.NativeEmitter) needs A
     let rt_alloc_find = em.rt.alloc_hook_find
     let rt_alloc_acq = em.rt.alloc_hook_acquire
     let rt_free = em.rt.free
+    let rt_tcache_init = em.rt.tcache_init_main
+    let rt_tcache_claim = em.rt.tcache_claim_slot
     let par_init_lbl = x86_64.new_label(inout em.cb)
     let par_steal_lbl = x86_64.new_label(inout em.cb)
     let par_helper_run_lbl = x86_64.new_label(inout em.cb)
@@ -1721,8 +1724,8 @@ pub fn emit_par_runtime_stubs(inout em: emit_native_model.NativeEmitter) needs A
 
     let par_init_frame: i32 = if em.is_dynamic_elf { 256 } else { 160 }
     // Frame: rbp + 4 callee-saved pushes (32 bytes) + locals = 16-byte aligned.
-    // [-168]=sigmask_saved, [-176]=old_sigmask, [-184]=block_sigmask.
-    // Dynamic ELF adds [-192]=pthread_t tid, [-256..-193]=pthread_attr_t attr.
+    // [-168]=sigmask_saved, [-176]=old_sigmask, [-184]=block_sigmask, [-192]=claimed_tcache_tls.
+    // Dynamic ELF uses [-192]=pthread_t tid, [-256..-193]=pthread_attr_t attr.
     x86_64.push_r(inout em.cb, x86_64.RBP)
     x86_64.mov_rr64(inout em.cb, x86_64.RBP, x86_64.RSP)
     x86_64.push_r(inout em.cb, x86_64.RBX)
@@ -1889,6 +1892,10 @@ pub fn emit_par_runtime_stubs(inout em: emit_native_model.NativeEmitter) needs A
         x86_64.bind_label(inout em.cb, spawn_loop)
         x86_64.cmp_rr64(inout em.cb, x86_64.R14, x86_64.R13)
         x86_64.jcc_label(inout em.cb, x86_64.CC_AE, spawn_done)
+        if em.need_heap_lock {
+            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, -192, x86_64.RAX)
+        }
 
         x86_64.xor_rr32(inout em.cb, x86_64.RDI, x86_64.RDI)
         x86_64.mov_ri32(inout em.cb, x86_64.RSI, WORKER_STACK_BYTES)
@@ -1910,17 +1917,28 @@ pub fn emit_par_runtime_stubs(inout em: emit_native_model.NativeEmitter) needs A
         x86_64.cmp_ri64(inout em.cb, x86_64.RAX, 0)
         x86_64.jcc_label(inout em.cb, x86_64.CC_L, clone_failed)
 
+        // Initialize main thread slab cache TLS before enabling multi-threaded allocator paths.
+        if em.need_heap_lock {
+            x86_64.call_label(inout em.cb, rt_tcache_init)
+        }
         // Enable heap spinlock and multi-threaded TLS lookup before cloning worker threads.
         x86_64.lea_rip_rw(inout em.cb, x86_64.R11, rvsdg_native.BSS_THREADS_ACTIVE_OFF)
         x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
         x86_64.mov_mr32(inout em.cb, x86_64.R11, 0, x86_64.RAX)
         x86_64.mfence(inout em.cb)
 
-        x86_64.mov_ri32(inout em.cb, x86_64.RDI, LINUX_CLONE_THREAD_FLAGS)
+        if em.need_heap_lock {
+            x86_64.call_label(inout em.cb, rt_tcache_claim)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, -192, x86_64.RAX)
+            x86_64.mov_rr64(inout em.cb, x86_64.R8, x86_64.RAX)
+            x86_64.mov_ri32(inout em.cb, x86_64.RDI, LINUX_CLONE_THREAD_FLAGS | LINUX_CLONE_SETTLS)
+        } else {
+            x86_64.xor_rr32(inout em.cb, x86_64.R8, x86_64.R8)
+            x86_64.mov_ri32(inout em.cb, x86_64.RDI, LINUX_CLONE_THREAD_FLAGS)
+        }
         x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBX, i32.trunc(WORKER_STACK_BYTES))
         x86_64.xor_rr32(inout em.cb, x86_64.RDX, x86_64.RDX)
         x86_64.xor_rr32(inout em.cb, x86_64.R10, x86_64.R10)
-        x86_64.xor_rr32(inout em.cb, x86_64.R8, x86_64.R8)
         x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_CLONE)
         x86_64.syscall(inout em.cb)
         x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
@@ -1931,6 +1949,19 @@ pub fn emit_par_runtime_stubs(inout em: emit_native_model.NativeEmitter) needs A
         x86_64.jmp_label(inout em.cb, spawn_loop)
 
         x86_64.bind_label(inout em.cb, clone_failed)
+        if em.need_heap_lock {
+            let cf_skip_rel = x86_64.new_label(inout em.cb)
+            x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, -192)
+            x86_64.test_rr64(inout em.cb, x86_64.R10, x86_64.R10)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, cf_skip_rel)
+            x86_64.lea_rip_rw(inout em.cb, x86_64.R11, rvsdg_native.BSS_TCACHE_FALLBACK_TLS_OFF)
+            x86_64.cmp_rr64(inout em.cb, x86_64.R10, x86_64.R11)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, cf_skip_rel)
+            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.R10, rvsdg_native.TCACHE_OFF_SELF, x86_64.RAX)
+            x86_64.xchg_rm64(inout em.cb, x86_64.RAX, x86_64.R10, rvsdg_native.TCACHE_OFF_STATE)
+            x86_64.bind_label(inout em.cb, cf_skip_rel)
+        }
         x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RBX)
         x86_64.mov_ri32(inout em.cb, x86_64.RSI, WORKER_STACK_BYTES)
         x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_MUNMAP)

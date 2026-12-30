@@ -29,11 +29,16 @@ const LINUX_SYS_CLONE: u32 = 56u32
 
 const LINUX_SYS_EXIT: u32 = 60u32
 
+const LINUX_SYS_ARCH_PRCTL: u32 = 158u32
+
 const LINUX_SYS_GETTID: u32 = 186u32
 
 const LINUX_SYS_FUTEX: u32 = 202u32
 
 const LINUX_SYS_EXIT_GROUP: u32 = 231u32
+
+const LINUX_ARCH_SET_FS: u32 = 0x1002u32
+const LINUX_CLONE_SETTLS: u32 = 0x00080000u32
 
 // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID
 const LINUX_CLONE_JOINABLE_FLAGS: u32 = 0x01250F00u32
@@ -44,6 +49,18 @@ const THREAD_GUARD_BYTES: u32 = 4096u32
 const FUTEX_WAIT_SHARED: u32 = 0u32
 const FUTEX_WAIT_PRIVATE: u32 = 128u32
 const FUTEX_WAKE_PRIVATE: u32 = 129u32
+
+// Per-thread 128-byte slab cache slot offsets (64 slots at BSS_TCACHE_TABLE_OFF).
+const TCACHE_SLOTS: u32 = 64u32
+const TCACHE_SLOT_STRIDE: i32 = 128
+const TCACHE_OFF_SELF: i32 = rvsdg_native.TCACHE_OFF_SELF
+const TCACHE_OFF_HEADS: i32 = 8
+const TCACHE_OFF_SLAB_CUR: i32 = 64
+const TCACHE_OFF_SLAB_END: i32 = 72
+const TCACHE_OFF_COUNTS: i32 = 80
+const TCACHE_OFF_STATE: i32 = rvsdg_native.TCACHE_OFF_STATE
+const TCACHE_LOCAL_CARVE_BYTES: i32 = 65536
+const TCACHE_MMAP_BYTES: u32 = 262144u32
 
 const LARGE_MAX_CLASS_BYTES: i32 = 16777216
 
@@ -71,26 +88,6 @@ const FREEBSD_MAP_PRIVATE_ANON: u32 = 4098u32
 
 const FREEBSD_SIGSTOP: i32 = 17
 
-fn program_uses_tasks_or_threads(in sr: sema.SemaResult) -> bool {
-    for fi in 0usize..Vec.len(sr.fns) {
-        for ci in 0usize..Vec.len(sr.fns[fi].needs_caps) {
-            let cid = sr.fns[fi].needs_caps[ci]
-            if (cid == sema.CAP_TASKS) or (cid == sema.CAP_THREADS) {
-                return true
-            }
-        }
-    }
-    for li in 0usize..Vec.len(sr.lambdas) {
-        for ci in 0usize..Vec.len(sr.lambdas[li].needs_caps) {
-            let cid = sr.lambdas[li].needs_caps[ci]
-            if (cid == sema.CAP_TASKS) or (cid == sema.CAP_THREADS) {
-                return true
-            }
-        }
-    }
-    false
-}
-
 fn program_uses_try_push(in sr: sema.SemaResult) -> bool {
     for i in 0usize..Vec.len(sr.node_target_kinds) {
         if sr.node_target_kinds[i] == sema.TGT_VEC_TRY_PUSH {
@@ -100,32 +97,245 @@ fn program_uses_try_push(in sr: sema.SemaResult) -> bool {
     false
 }
 
-fn emit_heap_lock(inout cb: x86_64.CodeBuf) needs Alloc {
+// Acquires BSS_HEAP_LOCK_OFF with a TTAS spinlock. Clobbers RAX, RDX, and R11.
+fn emit_heap_lock_raw(inout cb: x86_64.CodeBuf) needs Alloc {
     let lock_done = x86_64.new_label(inout cb)
     let lock_spin = x86_64.new_label(inout cb)
+    let lock_wait = x86_64.new_label(inout cb)
     x86_64.lea_rip_rw(inout cb, x86_64.R11, rvsdg_native.BSS_HEAP_LOCK_OFF)
-    x86_64.mov_rm32(inout cb, x86_64.RAX, x86_64.R11, 4) // BSS_THREADS_ACTIVE_OFF
-    x86_64.test_rr32(inout cb, x86_64.RAX, x86_64.RAX)
-    x86_64.jcc_label(inout cb, x86_64.CC_E, lock_done)
     x86_64.mov_ri32(inout cb, x86_64.RDX, 1u32)
     x86_64.bind_label(inout cb, lock_spin)
     x86_64.xor_rr32(inout cb, x86_64.RAX, x86_64.RAX)
     x86_64.lock_cmpxchg_mr32(inout cb, x86_64.R11, 0, x86_64.RDX)
     x86_64.jcc_label(inout cb, x86_64.CC_E, lock_done)
+    x86_64.bind_label(inout cb, lock_wait)
     x86_64.pause(inout cb)
+    x86_64.mov_rm32(inout cb, x86_64.RAX, x86_64.R11, 0)
+    x86_64.test_rr32(inout cb, x86_64.RAX, x86_64.RAX)
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, lock_wait)
     x86_64.jmp_label(inout cb, lock_spin)
     x86_64.bind_label(inout cb, lock_done)
 }
 
-fn emit_heap_unlock(inout cb: x86_64.CodeBuf) needs Alloc {
-    let unlock_done = x86_64.new_label(inout cb)
+// Releases BSS_HEAP_LOCK_OFF. Clobbers RDX and R11.
+fn emit_heap_unlock_raw(inout cb: x86_64.CodeBuf) needs Alloc {
     x86_64.lea_rip_rw(inout cb, x86_64.R11, rvsdg_native.BSS_HEAP_LOCK_OFF)
-    x86_64.mov_rm32(inout cb, x86_64.R10, x86_64.R11, 4) // BSS_THREADS_ACTIVE_OFF
-    x86_64.test_rr32(inout cb, x86_64.R10, x86_64.R10)
-    x86_64.jcc_label(inout cb, x86_64.CC_E, unlock_done)
-    x86_64.xor_rr32(inout cb, x86_64.R10, x86_64.R10)
-    x86_64.mov_mr32(inout cb, x86_64.R11, 0, x86_64.R10)
-    x86_64.bind_label(inout cb, unlock_done)
+    x86_64.xor_rr32(inout cb, x86_64.RDX, x86_64.RDX)
+    x86_64.mov_mr32(inout cb, x86_64.R11, 0, x86_64.RDX)
+}
+
+// Emits per-thread slab cache TLS helpers for multi-threaded Linux x86-64 binaries.
+fn emit_tcache_stubs(inout em: emit_native_model.NativeEmitter) needs Alloc {
+    let rt = em.rt
+    if !em.is_dynamic_elf {
+        // rt.tcache_init_main(): idempotently claims slot[0] and sets main thread %fs base via arch_prctl.
+        // Preserves all callee-saved registers.
+        x86_64.bind_label(inout em.cb, rt.tcache_init_main)
+        let tim_loop = x86_64.new_label(inout em.cb)
+        let tim_wait = x86_64.new_label(inout em.cb)
+        let tim_do = x86_64.new_label(inout em.cb)
+        let tim_fail = x86_64.new_label(inout em.cb)
+        let tim_ret = x86_64.new_label(inout em.cb)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R9, rvsdg_native.BSS_TCACHE_ENABLED_OFF)
+        x86_64.bind_label(inout em.cb, tim_loop)
+        x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.R9, 0)
+        x86_64.cmp_ri32(inout em.cb, x86_64.RAX, 1)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tim_ret)
+        x86_64.cmp_ri32(inout em.cb, x86_64.RAX, 3)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tim_ret)
+        x86_64.cmp_ri32(inout em.cb, x86_64.RAX, 2)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tim_wait)
+        x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.mov_ri32(inout em.cb, x86_64.RCX, 2u32)
+        x86_64.lock_cmpxchg_mr32(inout em.cb, x86_64.R9, 0, x86_64.RCX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tim_do)
+        x86_64.jmp_label(inout em.cb, tim_loop)
+        x86_64.bind_label(inout em.cb, tim_wait)
+        x86_64.pause(inout em.cb)
+        x86_64.jmp_label(inout em.cb, tim_loop)
+        x86_64.bind_label(inout em.cb, tim_do)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R10, rvsdg_native.BSS_TCACHE_TABLE_OFF)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
+        x86_64.mov_mr64(inout em.cb, x86_64.R10, TCACHE_OFF_STATE, x86_64.RAX)
+        x86_64.mov_mr64(inout em.cb, x86_64.R10, TCACHE_OFF_SELF, x86_64.R10)
+        x86_64.mov_ri32(inout em.cb, x86_64.RDI, LINUX_ARCH_SET_FS)
+        x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.R10)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_ARCH_PRCTL)
+        x86_64.syscall(inout em.cb)
+        x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tim_fail)
+        x86_64.mfence(inout em.cb)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
+        x86_64.xchg_rm32(inout em.cb, x86_64.RAX, x86_64.R9, 0)
+        x86_64.ret(inout em.cb)
+        x86_64.bind_label(inout em.cb, tim_fail)
+        x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.mov_mr64(inout em.cb, x86_64.R10, TCACHE_OFF_SELF, x86_64.RAX)
+        x86_64.mov_mr64(inout em.cb, x86_64.R10, TCACHE_OFF_STATE, x86_64.RAX)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, 3u32)
+        x86_64.xchg_rm32(inout em.cb, x86_64.RAX, x86_64.R9, 0)
+        x86_64.bind_label(inout em.cb, tim_ret)
+        x86_64.ret(inout em.cb)
+
+        // rt.tcache_claim_slot() -> rax = &slot[k] or &BSS_TCACHE_FALLBACK_TLS_OFF.
+        // Preserves all callee-saved registers.
+        x86_64.bind_label(inout em.cb, rt.tcache_claim_slot)
+        let tcs_scan = x86_64.new_label(inout em.cb)
+        let tcs_claimed = x86_64.new_label(inout em.cb)
+        let tcs_fallback = x86_64.new_label(inout em.cb)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R10, rvsdg_native.BSS_TCACHE_ENABLED_OFF)
+        x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.R10, 0)
+        x86_64.cmp_ri32(inout em.cb, x86_64.RAX, 1)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tcs_fallback)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R10, rvsdg_native.BSS_TCACHE_TABLE_OFF + u32.trunc(TCACHE_SLOT_STRIDE))
+        x86_64.mov_ri32(inout em.cb, x86_64.RCX, TCACHE_SLOTS - 1u32)
+        x86_64.mov_ri32(inout em.cb, x86_64.RDX, 1u32)
+        x86_64.bind_label(inout em.cb, tcs_scan)
+        x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.lock_cmpxchg_mr64(inout em.cb, x86_64.R10, TCACHE_OFF_STATE, x86_64.RDX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tcs_claimed)
+        x86_64.add_ri64(inout em.cb, x86_64.R10, TCACHE_SLOT_STRIDE)
+        x86_64.dec_r64(inout em.cb, x86_64.RCX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tcs_scan)
+        x86_64.bind_label(inout em.cb, tcs_fallback)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.RAX, rvsdg_native.BSS_TCACHE_FALLBACK_TLS_OFF)
+        x86_64.ret(inout em.cb)
+        x86_64.bind_label(inout em.cb, tcs_claimed)
+        x86_64.mov_mr64(inout em.cb, x86_64.R10, TCACHE_OFF_SELF, x86_64.R10)
+        x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.R10)
+        x86_64.ret(inout em.cb)
+    } else {
+        // rt.tcache_get_dyn() -> rax = slot_ptr or 0.
+        // Preserves RDI, RSI, RCX, R8, and all callee-saved registers.
+        x86_64.bind_label(inout em.cb, rt.tcache_get_dyn)
+        let tgd_null = x86_64.new_label(inout em.cb)
+        let tgd_ret = x86_64.new_label(inout em.cb)
+        let tgd_scan_exist = x86_64.new_label(inout em.cb)
+        let tgd_scan_free = x86_64.new_label(inout em.cb)
+        let tgd_claimed = x86_64.new_label(inout em.cb)
+        let tgd_pop_ret = x86_64.new_label(inout em.cb)
+        x86_64.mov_r64_fs_zero(inout em.cb, x86_64.R11)
+        x86_64.test_rr64(inout em.cb, x86_64.R11, x86_64.R11)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tgd_null)
+        // Mix page and superpage bits so page-aligned glibc pthread TCBs spread across slots.
+        x86_64.mov_rr64(inout em.cb, x86_64.R9, x86_64.R11)
+        x86_64.shr_ri64(inout em.cb, x86_64.R9, 12u8)
+        x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.R11)
+        x86_64.shr_ri64(inout em.cb, x86_64.RAX, 21u8)
+        x86_64.xor_rr64(inout em.cb, x86_64.R9, x86_64.RAX)
+        x86_64.and_ri64(inout em.cb, x86_64.R9, 63)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R10, rvsdg_native.BSS_TCACHE_TABLE_OFF)
+        x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.R9)
+        x86_64.shl_ri64(inout em.cb, x86_64.RAX, 7u8)
+        x86_64.add_rr64(inout em.cb, x86_64.RAX, x86_64.R10)
+        x86_64.cmp_rm64(inout em.cb, x86_64.R11, x86_64.RAX, TCACHE_OFF_SELF)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tgd_ret)
+        // Miss: probe remaining 63 slots, then claim a free slot via CAS 0 -> TCB.
+        x86_64.push_r(inout em.cb, x86_64.RCX)
+        x86_64.mov_ri32(inout em.cb, x86_64.RDX, TCACHE_SLOTS - 1u32)
+        x86_64.bind_label(inout em.cb, tgd_scan_exist)
+        x86_64.add_ri64(inout em.cb, x86_64.R9, 1)
+        x86_64.and_ri64(inout em.cb, x86_64.R9, 63)
+        x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.R9)
+        x86_64.shl_ri64(inout em.cb, x86_64.RAX, 7u8)
+        x86_64.add_rr64(inout em.cb, x86_64.RAX, x86_64.R10)
+        x86_64.cmp_rm64(inout em.cb, x86_64.R11, x86_64.RAX, TCACHE_OFF_SELF)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tgd_pop_ret)
+        x86_64.dec_r64(inout em.cb, x86_64.RDX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tgd_scan_exist)
+        x86_64.mov_ri32(inout em.cb, x86_64.RDX, TCACHE_SLOTS)
+        x86_64.bind_label(inout em.cb, tgd_scan_free)
+        x86_64.add_ri64(inout em.cb, x86_64.R9, 1)
+        x86_64.and_ri64(inout em.cb, x86_64.R9, 63)
+        x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.R9)
+        x86_64.shl_ri64(inout em.cb, x86_64.RCX, 7u8)
+        x86_64.add_rr64(inout em.cb, x86_64.RCX, x86_64.R10)
+        x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.lock_cmpxchg_mr64(inout em.cb, x86_64.RCX, TCACHE_OFF_SELF, x86_64.R11)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tgd_claimed)
+        x86_64.dec_r64(inout em.cb, x86_64.RDX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tgd_scan_free)
+        x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jmp_label(inout em.cb, tgd_pop_ret)
+        x86_64.bind_label(inout em.cb, tgd_claimed)
+        x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+        x86_64.bind_label(inout em.cb, tgd_pop_ret)
+        x86_64.pop_r(inout em.cb, x86_64.RCX)
+        x86_64.ret(inout em.cb)
+        x86_64.bind_label(inout em.cb, tgd_null)
+        x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.bind_label(inout em.cb, tgd_ret)
+        x86_64.ret(inout em.cb)
+    }
+
+    // rt.tcache_flush_and_release(): flushes non-empty free lists to global heap and releases slot.
+    // Preserves [slab_cur, slab_end) in the slot for reuse and preserves all callee-saved registers.
+    x86_64.bind_label(inout em.cb, rt.tcache_flush_and_release)
+    let tfr_ret = x86_64.new_label(inout em.cb)
+    let tfr_cls_loop = x86_64.new_label(inout em.cb)
+    let tfr_tail_loop = x86_64.new_label(inout em.cb)
+    let tfr_tail_done = x86_64.new_label(inout em.cb)
+    let tfr_cls_next = x86_64.new_label(inout em.cb)
+    if !em.is_dynamic_elf {
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R11, rvsdg_native.BSS_TCACHE_ENABLED_OFF)
+        x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.R11, 0)
+        x86_64.cmp_ri32(inout em.cb, x86_64.RAX, 1)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tfr_ret)
+        x86_64.mov_r64_fs_zero(inout em.cb, x86_64.R10)
+        x86_64.test_rr64(inout em.cb, x86_64.R10, x86_64.R10)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tfr_ret)
+    } else {
+        let tfr_dyn_scan = x86_64.new_label(inout em.cb)
+        let tfr_dyn_found = x86_64.new_label(inout em.cb)
+        x86_64.mov_r64_fs_zero(inout em.cb, x86_64.R11)
+        x86_64.test_rr64(inout em.cb, x86_64.R11, x86_64.R11)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tfr_ret)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R10, rvsdg_native.BSS_TCACHE_TABLE_OFF)
+        x86_64.mov_ri32(inout em.cb, x86_64.RCX, TCACHE_SLOTS)
+        x86_64.bind_label(inout em.cb, tfr_dyn_scan)
+        x86_64.cmp_rm64(inout em.cb, x86_64.R11, x86_64.R10, TCACHE_OFF_SELF)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tfr_dyn_found)
+        x86_64.add_ri64(inout em.cb, x86_64.R10, TCACHE_SLOT_STRIDE)
+        x86_64.dec_r64(inout em.cb, x86_64.RCX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tfr_dyn_scan)
+        x86_64.ret(inout em.cb)
+        x86_64.bind_label(inout em.cb, tfr_dyn_found)
+    }
+    x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX)
+    x86_64.bind_label(inout em.cb, tfr_cls_loop)
+    x86_64.mov_rm64_sib(inout em.cb, x86_64.RSI, x86_64.R10, x86_64.RCX, 8u8, TCACHE_OFF_HEADS)
+    x86_64.test_rr64(inout em.cb, x86_64.RSI, x86_64.RSI)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, tfr_cls_next)
+    x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RSI)
+    x86_64.bind_label(inout em.cb, tfr_tail_loop)
+    x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RDI, 8)
+    x86_64.test_rr64(inout em.cb, x86_64.R8, x86_64.R8)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, tfr_tail_done)
+    x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.R8)
+    x86_64.jmp_label(inout em.cb, tfr_tail_loop)
+    x86_64.bind_label(inout em.cb, tfr_tail_done)
+    x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.mov_mr64_sib(inout em.cb, x86_64.R10, x86_64.RCX, 8u8, TCACHE_OFF_HEADS, x86_64.RAX)
+    x86_64.mov_mr8_sib(inout em.cb, x86_64.R10, x86_64.RCX, 1u8, TCACHE_OFF_COUNTS, x86_64.RAX)
+    emit_heap_lock_raw(inout em.cb)
+    x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
+    x86_64.mov_rm64_sib(inout em.cb, x86_64.RAX, x86_64.R9, x86_64.RCX, 8u8, 0)
+    x86_64.mov_mr64(inout em.cb, x86_64.RDI, 8, x86_64.RAX)
+    x86_64.mov_mr64_sib(inout em.cb, x86_64.R9, x86_64.RCX, 8u8, 0, x86_64.RSI)
+    emit_heap_unlock_raw(inout em.cb)
+    x86_64.bind_label(inout em.cb, tfr_cls_next)
+    x86_64.inc_r64(inout em.cb, x86_64.RCX)
+    x86_64.cmp_ri64(inout em.cb, x86_64.RCX, 7)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_B, tfr_cls_loop)
+    x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    if !em.is_dynamic_elf {
+        x86_64.mov_mr64(inout em.cb, x86_64.R10, TCACHE_OFF_SELF, x86_64.RAX)
+        x86_64.xchg_rm64(inout em.cb, x86_64.RAX, x86_64.R10, TCACHE_OFF_STATE)
+    } else {
+        x86_64.xchg_rm64(inout em.cb, x86_64.RAX, x86_64.R10, TCACHE_OFF_SELF)
+    }
+    x86_64.bind_label(inout em.cb, tfr_ret)
+    x86_64.ret(inout em.cb)
 }
 
 fn emit_trap_stub(inout em: emit_native_model.NativeEmitter, lbl: u32, msg: Str) needs Alloc {
@@ -758,11 +968,12 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
     emit_sys_runtime_stubs(inout em)
 
     let has_with_alloc = Vec.len(sr.with_alloc_binds) > 0usize
-    let need_heap_lock = (!is_freebsd) and
-        (sr.uses_threads or (Vec.len(sr.thread_spawns) > 0usize) or (Vec.len(sr.scope_spawns) > 0usize) or
-            (Vec.len(sr.types.join_handle_types) > 0usize) or (Vec.len(sr.table_eaches) > 0usize) or
-            program_uses_tasks_or_threads(sr))
+    let need_heap_lock = em.need_heap_lock
     let need_try_alloc = program_uses_try_push(sr)
+
+    if need_heap_lock {
+        emit_tcache_stubs(inout em)
+    }
 
     // 3a. Per-thread TLS slot lookup for multi-threaded scope_cancel and Clock handlers.
     // Slot layout (32 bytes): [0..3]=tid (u32), [4..7]=pad, [8..15]=scope_cancel, [16..23]=clock_handler, [24..31]=rsv.
@@ -905,8 +1116,9 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
     let free_large = x86_64.new_label(inout em.cb)
     let free_cls_loop = x86_64.new_label(inout em.cb)
     let free_cls_done = x86_64.new_label(inout em.cb)
-    let free_unlock_ret = x86_64.new_label(inout em.cb)
     let free_default = x86_64.new_label(inout em.cb)
+    let free_munmap = x86_64.new_label(inout em.cb)
+    let free_cap_ok = x86_64.new_label(inout em.cb)
     x86_64.test_rr64(inout em.cb, x86_64.RDI, x86_64.RDI)
     x86_64.jcc_label(inout em.cb, x86_64.CC_E, free_done)
     if has_with_alloc {
@@ -923,34 +1135,171 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
         x86_64.jcc_label(inout em.cb, x86_64.CC_NE, free_custom)
         x86_64.bind_label(inout em.cb, free_default)
     }
-    if need_heap_lock {
-        emit_heap_lock(inout em.cb)
-    }
     x86_64.sub_ri64(inout em.cb, x86_64.RDI, 16)
     x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RDI, 0)
-    x86_64.cmp_ri64(inout em.cb, x86_64.RSI, 4096)
-    x86_64.jcc_label(inout em.cb, x86_64.CC_AE, free_large)
-    x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX)
-    x86_64.mov_ri32(inout em.cb, x86_64.R8, 32u32)
-    x86_64.bind_label(inout em.cb, free_cls_loop)
-    x86_64.cmp_rr64(inout em.cb, x86_64.R8, x86_64.RSI)
-    x86_64.jcc_label(inout em.cb, x86_64.CC_AE, free_cls_done)
-    x86_64.shl_ri64(inout em.cb, x86_64.R8, 1u8)
-    x86_64.add_ri64(inout em.cb, x86_64.RCX, 1)
-    x86_64.jmp_label(inout em.cb, free_cls_loop)
-    x86_64.bind_label(inout em.cb, free_cls_done)
-    x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
-    x86_64.mov_rm64_sib(inout em.cb, x86_64.RDX, x86_64.R9, x86_64.RCX, 8u8, 0)
-    x86_64.mov_mr64(inout em.cb, x86_64.RDI, 8, x86_64.RDX)
-    x86_64.mov_mr64_sib(inout em.cb, x86_64.R9, x86_64.RCX, 8u8, 0, x86_64.RDI)
     if need_heap_lock {
-        x86_64.jmp_label(inout em.cb, free_unlock_ret)
+        let free_mt = x86_64.new_label(inout em.cb)
+        let free_mt_large = x86_64.new_label(inout em.cb)
+        let free_mt_cls_loop = x86_64.new_label(inout em.cb)
+        let free_mt_cls_done = x86_64.new_label(inout em.cb)
+        let free_mt_global_small = x86_64.new_label(inout em.cb)
+        let free_tc_cap_ok = x86_64.new_label(inout em.cb)
+        let free_tc_walk = x86_64.new_label(inout em.cb)
+        let free_mt_cap_ok = x86_64.new_label(inout em.cb)
+        let free_mt_munmap_unlock = x86_64.new_label(inout em.cb)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R11, rvsdg_native.BSS_THREADS_ACTIVE_OFF)
+        x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.R11, 0)
+        x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, free_mt)
+
+        // Single-threaded fast path (BSS_THREADS_ACTIVE_OFF == 0).
+        x86_64.cmp_ri64(inout em.cb, x86_64.RSI, 4096)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, free_large)
+        x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX)
+        x86_64.mov_ri32(inout em.cb, x86_64.R8, 32u32)
+        x86_64.bind_label(inout em.cb, free_cls_loop)
+        x86_64.cmp_rr64(inout em.cb, x86_64.R8, x86_64.RSI)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, free_cls_done)
+        x86_64.shl_ri64(inout em.cb, x86_64.R8, 1u8)
+        x86_64.add_ri64(inout em.cb, x86_64.RCX, 1)
+        x86_64.jmp_label(inout em.cb, free_cls_loop)
+        x86_64.bind_label(inout em.cb, free_cls_done)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
+        x86_64.mov_rm64_sib(inout em.cb, x86_64.RDX, x86_64.R9, x86_64.RCX, 8u8, 0)
+        x86_64.mov_mr64(inout em.cb, x86_64.RDI, 8, x86_64.RDX)
+        x86_64.mov_mr64_sib(inout em.cb, x86_64.R9, x86_64.RCX, 8u8, 0, x86_64.RDI)
+        x86_64.ret(inout em.cb)
+
+        // Multi-threaded path (BSS_THREADS_ACTIVE_OFF != 0).
+        x86_64.bind_label(inout em.cb, free_mt)
+        x86_64.cmp_ri64(inout em.cb, x86_64.RSI, 4096)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, free_mt_large)
+        x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX)
+        x86_64.mov_ri32(inout em.cb, x86_64.R8, 32u32)
+        x86_64.bind_label(inout em.cb, free_mt_cls_loop)
+        x86_64.cmp_rr64(inout em.cb, x86_64.R8, x86_64.RSI)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, free_mt_cls_done)
+        x86_64.shl_ri64(inout em.cb, x86_64.R8, 1u8)
+        x86_64.add_ri64(inout em.cb, x86_64.RCX, 1)
+        x86_64.jmp_label(inout em.cb, free_mt_cls_loop)
+        x86_64.bind_label(inout em.cb, free_mt_cls_done)
+        if !em.is_dynamic_elf {
+            x86_64.lea_rip_rw(inout em.cb, x86_64.R11, rvsdg_native.BSS_TCACHE_ENABLED_OFF)
+            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.R11, 0)
+            x86_64.cmp_ri32(inout em.cb, x86_64.RAX, 1)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_NE, free_mt_global_small)
+            x86_64.mov_r64_fs_zero(inout em.cb, x86_64.R10)
+            x86_64.test_rr64(inout em.cb, x86_64.R10, x86_64.R10)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, free_mt_global_small)
+        } else {
+            x86_64.call_label(inout em.cb, rt.tcache_get_dyn)
+            x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, free_mt_global_small)
+            x86_64.mov_rr64(inout em.cb, x86_64.R10, x86_64.RAX)
+        }
+        // Push block onto tcache.free_heads[cls] and increment free_counts[cls].
+        x86_64.mov_rm64_sib(inout em.cb, x86_64.RDX, x86_64.R10, x86_64.RCX, 8u8, TCACHE_OFF_HEADS)
+        x86_64.mov_mr64(inout em.cb, x86_64.RDI, 8, x86_64.RDX)
+        x86_64.mov_mr64_sib(inout em.cb, x86_64.R10, x86_64.RCX, 8u8, TCACHE_OFF_HEADS, x86_64.RDI)
+        x86_64.movzx_r64_m8_sib(inout em.cb, x86_64.RAX, x86_64.R10, x86_64.RCX, 1u8, TCACHE_OFF_COUNTS)
+        x86_64.inc_r32(inout em.cb, x86_64.RAX)
+        x86_64.mov_mr8_sib(inout em.cb, x86_64.R10, x86_64.RCX, 1u8, TCACHE_OFF_COUNTS, x86_64.RAX)
+        // Per-class cap: 64 for classes 0..3, 32 for 4, 16 for 5, 8 for 6.
+        x86_64.mov_ri32(inout em.cb, x86_64.R8, 64u32)
+        x86_64.cmp_ri64(inout em.cb, x86_64.RCX, 3)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_BE, free_tc_cap_ok)
+        x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RCX)
+        x86_64.sub_ri64(inout em.cb, x86_64.RCX, 3)
+        x86_64.shr_cl64(inout em.cb, x86_64.R8)
+        x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.RDX)
+        x86_64.bind_label(inout em.cb, free_tc_cap_ok)
+        x86_64.cmp_rr32(inout em.cb, x86_64.RAX, x86_64.R8)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_B, free_done)
+        // Flush half = cap >> 1 blocks to global free_heads[cls] in one O(1) splice.
+        x86_64.shr_ri64(inout em.cb, x86_64.R8, 1u8)
+        x86_64.sub_rr32(inout em.cb, x86_64.RAX, x86_64.R8)
+        x86_64.mov_mr8_sib(inout em.cb, x86_64.R10, x86_64.RCX, 1u8, TCACHE_OFF_COUNTS, x86_64.RAX)
+        x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.RDI)
+        x86_64.lea_rm64(inout em.cb, x86_64.RDX, x86_64.R8, -1)
+        x86_64.bind_label(inout em.cb, free_tc_walk)
+        x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RSI, 8)
+        x86_64.dec_r64(inout em.cb, x86_64.RDX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, free_tc_walk)
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RSI, 8)
+        x86_64.mov_mr64_sib(inout em.cb, x86_64.R10, x86_64.RCX, 8u8, TCACHE_OFF_HEADS, x86_64.RAX)
+        emit_heap_lock_raw(inout em.cb)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
+        x86_64.mov_rm64_sib(inout em.cb, x86_64.RAX, x86_64.R9, x86_64.RCX, 8u8, 0)
+        x86_64.mov_mr64(inout em.cb, x86_64.RSI, 8, x86_64.RAX)
+        x86_64.mov_mr64_sib(inout em.cb, x86_64.R9, x86_64.RCX, 8u8, 0, x86_64.RDI)
+        emit_heap_unlock_raw(inout em.cb)
+        x86_64.ret(inout em.cb)
+
+        // Fallback global small free when thread has no tcache slot.
+        x86_64.bind_label(inout em.cb, free_mt_global_small)
+        emit_heap_lock_raw(inout em.cb)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
+        x86_64.mov_rm64_sib(inout em.cb, x86_64.RDX, x86_64.R9, x86_64.RCX, 8u8, 0)
+        x86_64.mov_mr64(inout em.cb, x86_64.RDI, 8, x86_64.RDX)
+        x86_64.mov_mr64_sib(inout em.cb, x86_64.R9, x86_64.RCX, 8u8, 0, x86_64.RDI)
+        emit_heap_unlock_raw(inout em.cb)
+        x86_64.ret(inout em.cb)
+
+        // Multi-threaded large free (4 KiB..16 MiB cached under lock, others direct munmap).
+        x86_64.bind_label(inout em.cb, free_mt_large)
+        x86_64.cmp_ri64(inout em.cb, x86_64.RSI, LARGE_MAX_CLASS_BYTES)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_A, free_munmap)
+        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RSI, -1)
+        x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RSI)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, free_munmap)
+        x86_64.bsr_rr64(inout em.cb, x86_64.RCX, x86_64.RSI)
+        x86_64.sub_ri64(inout em.cb, x86_64.RCX, 12)
+        x86_64.mov_ri32(inout em.cb, x86_64.R8, 32u32)
+        x86_64.cmp_ri64(inout em.cb, x86_64.RCX, 7)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_BE, free_mt_cap_ok)
+        x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RCX)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, 12u32)
+        x86_64.sub_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+        x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
+        x86_64.mov_ri32(inout em.cb, x86_64.R8, 1u32)
+        x86_64.shl_cl64(inout em.cb, x86_64.R8)
+        x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.RDX)
+        x86_64.bind_label(inout em.cb, free_mt_cap_ok)
+        emit_heap_lock_raw(inout em.cb)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R10, rvsdg_native.BSS_LARGE_CLASS_COUNTS_OFF)
+        x86_64.movzx_r64_m8_sib(inout em.cb, x86_64.RAX, x86_64.R10, x86_64.RCX, 1u8, 0)
+        x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.R8)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, free_mt_munmap_unlock)
+        x86_64.add_ri64(inout em.cb, x86_64.RAX, 1)
+        x86_64.mov_mr8_sib(inout em.cb, x86_64.R10, x86_64.RCX, 1u8, 0, x86_64.RAX)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R9, rvsdg_native.BSS_LARGE_FREE_OFF)
+        x86_64.mov_rm64_sib(inout em.cb, x86_64.RDX, x86_64.R9, x86_64.RCX, 8u8, 0)
+        x86_64.mov_mr64(inout em.cb, x86_64.RDI, 8, x86_64.RDX)
+        x86_64.mov_mr64_sib(inout em.cb, x86_64.R9, x86_64.RCX, 8u8, 0, x86_64.RDI)
+        emit_heap_unlock_raw(inout em.cb)
+        x86_64.ret(inout em.cb)
+        x86_64.bind_label(inout em.cb, free_mt_munmap_unlock)
+        emit_heap_unlock_raw(inout em.cb)
+        x86_64.jmp_label(inout em.cb, free_munmap)
     } else {
+        x86_64.cmp_ri64(inout em.cb, x86_64.RSI, 4096)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, free_large)
+        x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX)
+        x86_64.mov_ri32(inout em.cb, x86_64.R8, 32u32)
+        x86_64.bind_label(inout em.cb, free_cls_loop)
+        x86_64.cmp_rr64(inout em.cb, x86_64.R8, x86_64.RSI)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, free_cls_done)
+        x86_64.shl_ri64(inout em.cb, x86_64.R8, 1u8)
+        x86_64.add_ri64(inout em.cb, x86_64.RCX, 1)
+        x86_64.jmp_label(inout em.cb, free_cls_loop)
+        x86_64.bind_label(inout em.cb, free_cls_done)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
+        x86_64.mov_rm64_sib(inout em.cb, x86_64.RDX, x86_64.R9, x86_64.RCX, 8u8, 0)
+        x86_64.mov_mr64(inout em.cb, x86_64.RDI, 8, x86_64.RDX)
+        x86_64.mov_mr64_sib(inout em.cb, x86_64.R9, x86_64.RCX, 8u8, 0, x86_64.RDI)
         x86_64.ret(inout em.cb)
     }
     x86_64.bind_label(inout em.cb, free_large)
-    let free_munmap = x86_64.new_label(inout em.cb)
-    let free_cap_ok = x86_64.new_label(inout em.cb)
     x86_64.cmp_ri64(inout em.cb, x86_64.RSI, LARGE_MAX_CLASS_BYTES)
     x86_64.jcc_label(inout em.cb, x86_64.CC_A, free_munmap)
     x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RSI, -1)
@@ -980,15 +1329,8 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
     x86_64.mov_rm64_sib(inout em.cb, x86_64.RDX, x86_64.R9, x86_64.RCX, 8u8, 0)
     x86_64.mov_mr64(inout em.cb, x86_64.RDI, 8, x86_64.RDX)
     x86_64.mov_mr64_sib(inout em.cb, x86_64.R9, x86_64.RCX, 8u8, 0, x86_64.RDI)
-    if need_heap_lock {
-        x86_64.bind_label(inout em.cb, free_unlock_ret)
-        emit_heap_unlock(inout em.cb)
-    }
     x86_64.ret(inout em.cb)
     x86_64.bind_label(inout em.cb, free_munmap)
-    if need_heap_lock {
-        emit_heap_unlock(inout em.cb)
-    }
     x86_64.mov_ri32(inout em.cb, x86_64.RAX, sys_munmap)
     x86_64.syscall(inout em.cb)
     x86_64.ret(inout em.cb)
@@ -2898,6 +3240,7 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
                 x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tsc_scan)
                 x86_64.bind_label(inout em.cb, tsc_done)
             }
+            x86_64.call_label(inout em.cb, rt.tcache_flush_and_release)
             x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
             x86_64.mov_mr32(inout em.cb, x86_64.RBX, 4, x86_64.RAX)
             x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
@@ -2945,8 +3288,10 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
             let ts_stk_ready = x86_64.new_label(inout em.cb)
             x86_64.push_r(inout em.cb, x86_64.RBX)
             x86_64.push_r(inout em.cb, x86_64.R12)
+            x86_64.push_r(inout em.cb, x86_64.R13)
             x86_64.mov_rr64(inout em.cb, x86_64.RBX, x86_64.RDI)
             x86_64.mov_rr64(inout em.cb, x86_64.R12, x86_64.RSI)
+            x86_64.xor_rr32(inout em.cb, x86_64.R13, x86_64.R13)
             // Compute total_mmap = align_up(max(requested, 64 KiB) or default 2 MiB, 4 KiB) + 4 KiB guard page.
             x86_64.test_rr64(inout em.cb, x86_64.R12, x86_64.R12)
             x86_64.jcc_label(inout em.cb, x86_64.CC_E, ts_default_stk)
@@ -2975,6 +3320,8 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
                 x86_64.mov_mr32(inout em.cb, x86_64.R10, 0, x86_64.RAX)
                 x86_64.bind_label(inout em.cb, ts_tid_ok)
             }
+            // Initialize main thread slab cache TLS before enabling multi-threaded allocator paths.
+            x86_64.call_label(inout em.cb, rt.tcache_init_main)
             // Mark heap spinlock active before creating a second thread.
             x86_64.lea_rip_rw(inout em.cb, x86_64.R11, rvsdg_native.BSS_THREADS_ACTIVE_OFF)
             x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
@@ -3005,14 +3352,17 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
             x86_64.mov_mr32(inout em.cb, x86_64.RBX, 0, x86_64.RAX)
             x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
             x86_64.mov_mr32(inout em.cb, x86_64.RBX, 4, x86_64.RAX)
-            // SYS_clone(flags, child_stack, ptid=0, ctid=&node->futex_tid, tls=0)
+            // Claim per-thread slab cache slot for child TLS (%fs:0).
+            x86_64.call_label(inout em.cb, rt.tcache_claim_slot)
+            x86_64.mov_rr64(inout em.cb, x86_64.R13, x86_64.RAX)
+            // SYS_clone(flags | CLONE_SETTLS, child_stack, ptid=0, ctid=&node->futex_tid, tls=r13)
             x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBX, 8)
             x86_64.add_rr64(inout em.cb, x86_64.RSI, x86_64.R12)
             x86_64.sub_ri64(inout em.cb, x86_64.RSI, 16)
-            x86_64.mov_ri32(inout em.cb, x86_64.RDI, LINUX_CLONE_JOINABLE_FLAGS)
+            x86_64.mov_ri32(inout em.cb, x86_64.RDI, LINUX_CLONE_JOINABLE_FLAGS | LINUX_CLONE_SETTLS)
             x86_64.xor_rr32(inout em.cb, x86_64.RDX, x86_64.RDX)
             x86_64.mov_rr64(inout em.cb, x86_64.R10, x86_64.RBX)
-            x86_64.xor_rr32(inout em.cb, x86_64.R8, x86_64.R8)
+            x86_64.mov_rr64(inout em.cb, x86_64.R8, x86_64.R13)
             x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_CLONE)
             x86_64.syscall(inout em.cb)
             let ts_child = x86_64.new_label(inout em.cb)
@@ -3020,10 +3370,21 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
             x86_64.jcc_label(inout em.cb, x86_64.CC_E, ts_child)
             x86_64.jcc_label(inout em.cb, x86_64.CC_S, ts_fail_unmap)
             x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.RBX)
+            x86_64.pop_r(inout em.cb, x86_64.R13)
             x86_64.pop_r(inout em.cb, x86_64.R12)
             x86_64.pop_r(inout em.cb, x86_64.RBX)
             x86_64.ret(inout em.cb)
             x86_64.bind_label(inout em.cb, ts_fail_unmap)
+            let ts_skip_rel = x86_64.new_label(inout em.cb)
+            x86_64.test_rr64(inout em.cb, x86_64.R13, x86_64.R13)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, ts_skip_rel)
+            x86_64.lea_rip_rw(inout em.cb, x86_64.R11, rvsdg_native.BSS_TCACHE_FALLBACK_TLS_OFF)
+            x86_64.cmp_rr64(inout em.cb, x86_64.R13, x86_64.R11)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, ts_skip_rel)
+            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.R13, TCACHE_OFF_SELF, x86_64.RAX)
+            x86_64.xchg_rm64(inout em.cb, x86_64.RAX, x86_64.R13, TCACHE_OFF_STATE)
+            x86_64.bind_label(inout em.cb, ts_skip_rel)
             x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBX, 8)
             x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBX, 16)
             x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_MUNMAP)
@@ -3060,6 +3421,7 @@ pub fn emit_runtime_stubs(inout em: emit_native_model.NativeEmitter, in sr: sema
                 x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tsc_scan)
                 x86_64.bind_label(inout em.cb, tsc_done)
             }
+            x86_64.call_label(inout em.cb, rt.tcache_flush_and_release)
             x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
             x86_64.mov_mr32(inout em.cb, x86_64.RBX, 4, x86_64.RAX)
             x86_64.xor_rr32(inout em.cb, x86_64.RDI, x86_64.RDI)
@@ -3398,15 +3760,9 @@ fn emit_alloc_stub_body(
     let alloc_cls_done = x86_64.new_label(inout em.cb)
     let alloc_carve = x86_64.new_label(inout em.cb)
     let alloc_refill = x86_64.new_label(inout em.cb)
-    let alloc_unlock_ret = x86_64.new_label(inout em.cb)
-    let alloc_unlock_fail = x86_64.new_label(inout em.cb)
-    let locked_fail_lbl = if trap_on_oom {
-        rt.trap_alloc
-    } else if need_heap_lock {
-        alloc_unlock_fail
-    } else {
-        alloc_zero
-    }
+    let alloc_huge = x86_64.new_label(inout em.cb)
+    let alloc_large_miss = x86_64.new_label(inout em.cb)
+    let alloc_mmap_common = x86_64.new_label(inout em.cb)
     let alloc_default = x86_64.new_label(inout em.cb)
     x86_64.test_rr64(inout em.cb, x86_64.RDI, x86_64.RDI)
     x86_64.jcc_label(inout em.cb, x86_64.CC_E, alloc_zero)
@@ -3424,104 +3780,428 @@ fn emit_alloc_stub_body(
         x86_64.jcc_label(inout em.cb, x86_64.CC_NE, alloc_custom)
         x86_64.bind_label(inout em.cb, alloc_default)
     }
-    if need_heap_lock {
-        emit_heap_lock(inout em.cb)
-    }
     x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.RDI)
     x86_64.add_ri64(inout em.cb, x86_64.RSI, 16)
-    x86_64.jcc_label(inout em.cb, x86_64.CC_B, locked_fail_lbl)
-    x86_64.cmp_ri64(inout em.cb, x86_64.RSI, 2048)
-    x86_64.jcc_label(inout em.cb, x86_64.CC_A, alloc_large)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_B, fail_lbl)
 
-    // Small class lookup: rcx = class index (0..6), r8 = class size (32..2048).
-    x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX)
-    x86_64.mov_ri32(inout em.cb, x86_64.R8, 32u32)
-    x86_64.bind_label(inout em.cb, alloc_cls_loop)
-    x86_64.cmp_rr64(inout em.cb, x86_64.R8, x86_64.RSI)
-    x86_64.jcc_label(inout em.cb, x86_64.CC_AE, alloc_cls_done)
-    x86_64.shl_ri64(inout em.cb, x86_64.R8, 1u8)
-    x86_64.add_ri64(inout em.cb, x86_64.RCX, 1)
-    x86_64.jmp_label(inout em.cb, alloc_cls_loop)
-
-    x86_64.bind_label(inout em.cb, alloc_cls_done)
-    x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
-    x86_64.mov_rm64_sib(inout em.cb, x86_64.RAX, x86_64.R9, x86_64.RCX, 8u8, 0)
-    x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
-    x86_64.jcc_label(inout em.cb, x86_64.CC_E, alloc_carve)
-    x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RAX, 8)
-    x86_64.mov_mr64_sib(inout em.cb, x86_64.R9, x86_64.RCX, 8u8, 0, x86_64.RDX)
-    x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
-    x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
-    x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
     if need_heap_lock {
-        x86_64.jmp_label(inout em.cb, alloc_unlock_ret)
-    } else {
-        x86_64.ret(inout em.cb)
-    }
+        let alloc_mt = x86_64.new_label(inout em.cb)
+        let alloc_mt_large = x86_64.new_label(inout em.cb)
+        let alloc_mt_large_miss = x86_64.new_label(inout em.cb)
+        let alloc_mt_cls_loop = x86_64.new_label(inout em.cb)
+        let alloc_mt_cls_done = x86_64.new_label(inout em.cb)
+        let alloc_mt_global_small = x86_64.new_label(inout em.cb)
+        let alloc_mt_global_carve = x86_64.new_label(inout em.cb)
+        let alloc_mt_global_refill = x86_64.new_label(inout em.cb)
+        let alloc_mt_install_slab = x86_64.new_label(inout em.cb)
+        let tc_try_carve = x86_64.new_label(inout em.cb)
+        let tc_refill = x86_64.new_label(inout em.cb)
+        let tc_refill_single = x86_64.new_label(inout em.cb)
+        let tc_bulk_loop = x86_64.new_label(inout em.cb)
+        let tc_bulk_step = x86_64.new_label(inout em.cb)
+        let tc_bulk_limit = x86_64.new_label(inout em.cb)
+        let tc_bulk_end = x86_64.new_label(inout em.cb)
+        let tc_bulk_install = x86_64.new_label(inout em.cb)
+        let tc_refill_gslab = x86_64.new_label(inout em.cb)
+        let tc_refill_mmap = x86_64.new_label(inout em.cb)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R11, rvsdg_native.BSS_THREADS_ACTIVE_OFF)
+        x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.R11, 0)
+        x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, alloc_mt)
 
-    x86_64.bind_label(inout em.cb, alloc_carve)
-    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.R9, 56) // slab_cur
-    x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.R9, 64) // slab_end
-    x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RAX)
-    x86_64.add_rr64(inout em.cb, x86_64.RDX, x86_64.R8)
-    x86_64.cmp_rr64(inout em.cb, x86_64.RDX, x86_64.R10)
-    x86_64.jcc_label(inout em.cb, x86_64.CC_A, alloc_refill)
-    x86_64.mov_mr64(inout em.cb, x86_64.R9, 56, x86_64.RDX)
-    x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
-    x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
-    x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
-    if need_heap_lock {
-        x86_64.jmp_label(inout em.cb, alloc_unlock_ret)
-    } else {
+        // Single-threaded fast path (BSS_THREADS_ACTIVE_OFF == 0).
+        x86_64.cmp_ri64(inout em.cb, x86_64.RSI, 2048)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_A, alloc_large)
+        x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX)
+        x86_64.mov_ri32(inout em.cb, x86_64.R8, 32u32)
+        x86_64.bind_label(inout em.cb, alloc_cls_loop)
+        x86_64.cmp_rr64(inout em.cb, x86_64.R8, x86_64.RSI)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, alloc_cls_done)
+        x86_64.shl_ri64(inout em.cb, x86_64.R8, 1u8)
+        x86_64.add_ri64(inout em.cb, x86_64.RCX, 1)
+        x86_64.jmp_label(inout em.cb, alloc_cls_loop)
+        x86_64.bind_label(inout em.cb, alloc_cls_done)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
+        x86_64.mov_rm64_sib(inout em.cb, x86_64.RAX, x86_64.R9, x86_64.RCX, 8u8, 0)
+        x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, alloc_carve)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RAX, 8)
+        x86_64.mov_mr64_sib(inout em.cb, x86_64.R9, x86_64.RCX, 8u8, 0, x86_64.RDX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
+        x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
         x86_64.ret(inout em.cb)
-    }
-
-    x86_64.bind_label(inout em.cb, alloc_refill)
-    x86_64.push_r(inout em.cb, x86_64.RDI) // requested size
-    x86_64.push_r(inout em.cb, x86_64.R8) // class size
-    x86_64.xor_rr32(inout em.cb, x86_64.RDI, x86_64.RDI)
-    x86_64.mov_ri32(inout em.cb, x86_64.RSI, 2097152u32) // 2 MiB slab
-    x86_64.mov_ri32(inout em.cb, x86_64.RDX, 3u32) // PROT_READ | PROT_WRITE
-    x86_64.mov_ri32(inout em.cb, x86_64.R10, map_flags) // MAP_PRIVATE | MAP_ANON
-    x86_64.mov_ri64(inout em.cb, x86_64.R8, 0xFFFFFFFFFFFFFFFFu64)
-    x86_64.xor_rr32(inout em.cb, x86_64.R9, x86_64.R9)
-    x86_64.mov_ri32(inout em.cb, x86_64.RAX, sys_mmap)
-    x86_64.syscall(inout em.cb)
-    x86_64.pop_r(inout em.cb, x86_64.R8)
-    x86_64.pop_r(inout em.cb, x86_64.RDI)
-    if is_freebsd {
-        x86_64.jcc_label(inout em.cb, x86_64.CC_B, locked_fail_lbl)
-    } else {
+        x86_64.bind_label(inout em.cb, alloc_carve)
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.R9, 56)
+        x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.R9, 64)
+        x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RAX)
+        x86_64.add_rr64(inout em.cb, x86_64.RDX, x86_64.R8)
+        x86_64.cmp_rr64(inout em.cb, x86_64.RDX, x86_64.R10)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_A, alloc_refill)
+        x86_64.mov_mr64(inout em.cb, x86_64.R9, 56, x86_64.RDX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
+        x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
+        x86_64.ret(inout em.cb)
+        x86_64.bind_label(inout em.cb, alloc_refill)
+        x86_64.push_r(inout em.cb, x86_64.RDI)
+        x86_64.push_r(inout em.cb, x86_64.R8)
+        x86_64.xor_rr32(inout em.cb, x86_64.RDI, x86_64.RDI)
+        x86_64.mov_ri32(inout em.cb, x86_64.RSI, 2097152u32)
+        x86_64.mov_ri32(inout em.cb, x86_64.RDX, 3u32)
+        x86_64.mov_ri32(inout em.cb, x86_64.R10, map_flags)
+        x86_64.mov_ri64(inout em.cb, x86_64.R8, 0xFFFFFFFFFFFFFFFFu64)
+        x86_64.xor_rr32(inout em.cb, x86_64.R9, x86_64.R9)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, sys_mmap)
+        x86_64.syscall(inout em.cb)
+        x86_64.pop_r(inout em.cb, x86_64.R8)
+        x86_64.pop_r(inout em.cb, x86_64.RDI)
         x86_64.cmp_ri64(inout em.cb, x86_64.RAX, -4095)
-        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, locked_fail_lbl)
-    }
-    x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
-    x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RAX)
-    x86_64.add_ri64(inout em.cb, x86_64.RDX, 2097152)
-    x86_64.mov_mr64(inout em.cb, x86_64.R9, 64, x86_64.RDX)
-    x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
-    x86_64.add_rr64(inout em.cb, x86_64.RCX, x86_64.R8)
-    x86_64.mov_mr64(inout em.cb, x86_64.R9, 56, x86_64.RCX)
-    x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
-    x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
-    x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
-    if need_heap_lock {
-        x86_64.bind_label(inout em.cb, alloc_unlock_ret)
-        emit_heap_unlock(inout em.cb)
-    }
-    x86_64.ret(inout em.cb)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, fail_lbl)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
+        x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RAX)
+        x86_64.add_ri64(inout em.cb, x86_64.RDX, 2097152)
+        x86_64.mov_mr64(inout em.cb, x86_64.R9, 64, x86_64.RDX)
+        x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
+        x86_64.add_rr64(inout em.cb, x86_64.RCX, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.R9, 56, x86_64.RCX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
+        x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
+        x86_64.ret(inout em.cb)
 
-    if need_heap_lock and (!trap_on_oom) {
-        x86_64.bind_label(inout em.cb, alloc_unlock_fail)
-        emit_heap_unlock(inout em.cb)
+        // Multi-threaded path (BSS_THREADS_ACTIVE_OFF != 0).
+        x86_64.bind_label(inout em.cb, alloc_mt)
+        x86_64.cmp_ri64(inout em.cb, x86_64.RSI, 2048)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_A, alloc_mt_large)
+        x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX)
+        x86_64.mov_ri32(inout em.cb, x86_64.R8, 32u32)
+        x86_64.bind_label(inout em.cb, alloc_mt_cls_loop)
+        x86_64.cmp_rr64(inout em.cb, x86_64.R8, x86_64.RSI)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, alloc_mt_cls_done)
+        x86_64.shl_ri64(inout em.cb, x86_64.R8, 1u8)
+        x86_64.add_ri64(inout em.cb, x86_64.RCX, 1)
+        x86_64.jmp_label(inout em.cb, alloc_mt_cls_loop)
+        x86_64.bind_label(inout em.cb, alloc_mt_cls_done)
+        if !em.is_dynamic_elf {
+            x86_64.lea_rip_rw(inout em.cb, x86_64.R11, rvsdg_native.BSS_TCACHE_ENABLED_OFF)
+            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.R11, 0)
+            x86_64.cmp_ri32(inout em.cb, x86_64.RAX, 1)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_NE, alloc_mt_global_small)
+            x86_64.mov_r64_fs_zero(inout em.cb, x86_64.R10)
+            x86_64.test_rr64(inout em.cb, x86_64.R10, x86_64.R10)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, alloc_mt_global_small)
+        } else {
+            x86_64.call_label(inout em.cb, rt.tcache_get_dyn)
+            x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, alloc_mt_global_small)
+            x86_64.mov_rr64(inout em.cb, x86_64.R10, x86_64.RAX)
+        }
+        // Lock-free pop from tcache.free_heads[cls].
+        x86_64.mov_rm64_sib(inout em.cb, x86_64.RAX, x86_64.R10, x86_64.RCX, 8u8, TCACHE_OFF_HEADS)
+        x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tc_try_carve)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RAX, 8)
+        x86_64.mov_mr64_sib(inout em.cb, x86_64.R10, x86_64.RCX, 8u8, TCACHE_OFF_HEADS, x86_64.RDX)
+        x86_64.movzx_r64_m8_sib(inout em.cb, x86_64.RDX, x86_64.R10, x86_64.RCX, 1u8, TCACHE_OFF_COUNTS)
+        x86_64.dec_r32(inout em.cb, x86_64.RDX)
+        x86_64.mov_mr8_sib(inout em.cb, x86_64.R10, x86_64.RCX, 1u8, TCACHE_OFF_COUNTS, x86_64.RDX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
+        x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
+        x86_64.ret(inout em.cb)
+
+        // Lock-free bump-carve from thread-local [slab_cur, slab_end).
+        x86_64.bind_label(inout em.cb, tc_try_carve)
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.R10, TCACHE_OFF_SLAB_CUR)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.R10, TCACHE_OFF_SLAB_END)
+        x86_64.lea_rm64_sib(inout em.cb, x86_64.R9, x86_64.RAX, x86_64.R8, 1u8, 0)
+        x86_64.cmp_rr64(inout em.cb, x86_64.R9, x86_64.RDX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_A, tc_refill)
+        x86_64.mov_mr64(inout em.cb, x86_64.R10, TCACHE_OFF_SLAB_CUR, x86_64.R9)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
+        x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
+        x86_64.ret(inout em.cb)
+
+        // Refill thread-local cache from global free list, global slab, or unlocked 256 KiB mmap.
+        x86_64.bind_label(inout em.cb, tc_refill)
+        emit_heap_lock_raw(inout em.cb)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
+        x86_64.mov_rm64_sib(inout em.cb, x86_64.RAX, x86_64.R9, x86_64.RCX, 8u8, 0)
+        x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tc_refill_gslab)
+        // Pop caller block plus up to 16 (classes 0..4) or 4 (classes 5..6) blocks into tcache.
+        x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RAX, 8)
+        x86_64.test_rr64(inout em.cb, x86_64.RSI, x86_64.RSI)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tc_refill_single)
+        x86_64.push_r(inout em.cb, x86_64.RAX)
+        x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RSI)
+        x86_64.mov_ri32(inout em.cb, x86_64.R11, 1u32)
+        x86_64.bind_label(inout em.cb, tc_bulk_loop)
+        x86_64.cmp_ri64(inout em.cb, x86_64.R11, 4)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_B, tc_bulk_step)
+        x86_64.cmp_ri64(inout em.cb, x86_64.RCX, 4)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_A, tc_bulk_limit)
+        x86_64.cmp_ri64(inout em.cb, x86_64.R11, 16)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, tc_bulk_limit)
+        x86_64.bind_label(inout em.cb, tc_bulk_step)
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RDX, 8)
+        x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tc_bulk_end)
+        x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RAX)
+        x86_64.inc_r64(inout em.cb, x86_64.R11)
+        x86_64.jmp_label(inout em.cb, tc_bulk_loop)
+        x86_64.bind_label(inout em.cb, tc_bulk_limit)
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RDX, 8)
+        x86_64.mov_mr64_sib(inout em.cb, x86_64.R9, x86_64.RCX, 8u8, 0, x86_64.RAX)
         x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RDX, 8, x86_64.RAX)
+        x86_64.jmp_label(inout em.cb, tc_bulk_install)
+        x86_64.bind_label(inout em.cb, tc_bulk_end)
+        x86_64.mov_mr64_sib(inout em.cb, x86_64.R9, x86_64.RCX, 8u8, 0, x86_64.RAX)
+        x86_64.bind_label(inout em.cb, tc_bulk_install)
+        x86_64.mov_mr64_sib(inout em.cb, x86_64.R10, x86_64.RCX, 8u8, TCACHE_OFF_HEADS, x86_64.RSI)
+        x86_64.mov_mr8_sib(inout em.cb, x86_64.R10, x86_64.RCX, 1u8, TCACHE_OFF_COUNTS, x86_64.R11)
+        x86_64.pop_r(inout em.cb, x86_64.RAX)
+        emit_heap_unlock_raw(inout em.cb)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
+        x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
+        x86_64.ret(inout em.cb)
+        x86_64.bind_label(inout em.cb, tc_refill_single)
+        x86_64.mov_mr64_sib(inout em.cb, x86_64.R9, x86_64.RCX, 8u8, 0, x86_64.RSI)
+        emit_heap_unlock_raw(inout em.cb)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
+        x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
+        x86_64.ret(inout em.cb)
+
+        // Carve 64 KiB from global slab into tcache if available, else unlock and mmap 256 KiB.
+        x86_64.bind_label(inout em.cb, tc_refill_gslab)
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.R9, 56)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.R9, 64)
+        x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.RDX)
+        x86_64.sub_rr64(inout em.cb, x86_64.RSI, x86_64.RAX)
+        x86_64.cmp_ri64(inout em.cb, x86_64.RSI, TCACHE_LOCAL_CARVE_BYTES)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_B, tc_refill_mmap)
+        x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RAX, TCACHE_LOCAL_CARVE_BYTES)
+        x86_64.mov_mr64(inout em.cb, x86_64.R9, 56, x86_64.RSI)
+        emit_heap_unlock_raw(inout em.cb)
+        x86_64.lea_rm64_sib(inout em.cb, x86_64.RDX, x86_64.RAX, x86_64.R8, 1u8, 0)
+        x86_64.mov_mr64(inout em.cb, x86_64.R10, TCACHE_OFF_SLAB_CUR, x86_64.RDX)
+        x86_64.mov_mr64(inout em.cb, x86_64.R10, TCACHE_OFF_SLAB_END, x86_64.RSI)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
+        x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
+        x86_64.ret(inout em.cb)
+
+        x86_64.bind_label(inout em.cb, tc_refill_mmap)
+        emit_heap_unlock_raw(inout em.cb)
+        x86_64.push_r(inout em.cb, x86_64.RDI)
+        x86_64.push_r(inout em.cb, x86_64.R8)
+        x86_64.push_r(inout em.cb, x86_64.R10)
+        x86_64.xor_rr32(inout em.cb, x86_64.RDI, x86_64.RDI)
+        x86_64.mov_ri32(inout em.cb, x86_64.RSI, TCACHE_MMAP_BYTES)
+        x86_64.mov_ri32(inout em.cb, x86_64.RDX, 3u32)
+        x86_64.mov_ri32(inout em.cb, x86_64.R10, map_flags)
+        x86_64.mov_ri64(inout em.cb, x86_64.R8, 0xFFFFFFFFFFFFFFFFu64)
+        x86_64.xor_rr32(inout em.cb, x86_64.R9, x86_64.R9)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, sys_mmap)
+        x86_64.syscall(inout em.cb)
+        x86_64.pop_r(inout em.cb, x86_64.R10)
+        x86_64.pop_r(inout em.cb, x86_64.R8)
+        x86_64.pop_r(inout em.cb, x86_64.RDI)
+        x86_64.cmp_ri64(inout em.cb, x86_64.RAX, -4095)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, fail_lbl)
+        x86_64.lea_rm64(inout em.cb, x86_64.RDX, x86_64.RAX, i32.trunc(TCACHE_MMAP_BYTES))
+        x86_64.mov_mr64(inout em.cb, x86_64.R10, TCACHE_OFF_SLAB_END, x86_64.RDX)
+        x86_64.lea_rm64_sib(inout em.cb, x86_64.RCX, x86_64.RAX, x86_64.R8, 1u8, 0)
+        x86_64.mov_mr64(inout em.cb, x86_64.R10, TCACHE_OFF_SLAB_CUR, x86_64.RCX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
+        x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
+        x86_64.ret(inout em.cb)
+
+        // Fallback global small allocation when thread has no tcache slot.
+        // Unlocks BSS_HEAP_LOCK_OFF around 2 MiB mmap refill and unmaps redundant slabs on concurrent race.
+        x86_64.bind_label(inout em.cb, alloc_mt_global_small)
+        emit_heap_lock_raw(inout em.cb)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
+        x86_64.mov_rm64_sib(inout em.cb, x86_64.RAX, x86_64.R9, x86_64.RCX, 8u8, 0)
+        x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, alloc_mt_global_carve)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RAX, 8)
+        x86_64.mov_mr64_sib(inout em.cb, x86_64.R9, x86_64.RCX, 8u8, 0, x86_64.RDX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
+        x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
+        emit_heap_unlock_raw(inout em.cb)
+        x86_64.ret(inout em.cb)
+
+        x86_64.bind_label(inout em.cb, alloc_mt_global_carve)
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.R9, 56)
+        x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.R9, 64)
+        x86_64.lea_rm64_sib(inout em.cb, x86_64.RDX, x86_64.RAX, x86_64.R8, 1u8, 0)
+        x86_64.cmp_rr64(inout em.cb, x86_64.RDX, x86_64.R10)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_A, alloc_mt_global_refill)
+        x86_64.mov_mr64(inout em.cb, x86_64.R9, 56, x86_64.RDX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
+        x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
+        emit_heap_unlock_raw(inout em.cb)
+        x86_64.ret(inout em.cb)
+
+        x86_64.bind_label(inout em.cb, alloc_mt_global_refill)
+        emit_heap_unlock_raw(inout em.cb)
+        x86_64.push_r(inout em.cb, x86_64.RDI)
+        x86_64.push_r(inout em.cb, x86_64.R8)
+        x86_64.xor_rr32(inout em.cb, x86_64.RDI, x86_64.RDI)
+        x86_64.mov_ri32(inout em.cb, x86_64.RSI, 2097152u32)
+        x86_64.mov_ri32(inout em.cb, x86_64.RDX, 3u32)
+        x86_64.mov_ri32(inout em.cb, x86_64.R10, map_flags)
+        x86_64.mov_ri64(inout em.cb, x86_64.R8, 0xFFFFFFFFFFFFFFFFu64)
+        x86_64.xor_rr32(inout em.cb, x86_64.R9, x86_64.R9)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, sys_mmap)
+        x86_64.syscall(inout em.cb)
+        x86_64.pop_r(inout em.cb, x86_64.R8)
+        x86_64.pop_r(inout em.cb, x86_64.RDI)
+        x86_64.cmp_ri64(inout em.cb, x86_64.RAX, -4095)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, fail_lbl)
+        x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.RAX)
+        emit_heap_lock_raw(inout em.cb)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.R9, 56)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.R9, 64)
+        x86_64.lea_rm64_sib(inout em.cb, x86_64.RCX, x86_64.RAX, x86_64.R8, 1u8, 0)
+        x86_64.cmp_rr64(inout em.cb, x86_64.RCX, x86_64.RDX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_A, alloc_mt_install_slab)
+        // Another thread refilled the global slab concurrently. Carve from it and unmap the redundant 2 MiB slab.
+        x86_64.mov_mr64(inout em.cb, x86_64.R9, 56, x86_64.RCX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
+        x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
+        emit_heap_unlock_raw(inout em.cb)
+        x86_64.push_r(inout em.cb, x86_64.RAX)
+        x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RSI)
+        x86_64.mov_ri32(inout em.cb, x86_64.RSI, 2097152u32)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, LINUX_SYS_MUNMAP)
+        x86_64.syscall(inout em.cb)
+        x86_64.pop_r(inout em.cb, x86_64.RAX)
+        x86_64.ret(inout em.cb)
+        x86_64.bind_label(inout em.cb, alloc_mt_install_slab)
+        x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.RSI)
+        x86_64.lea_rm64(inout em.cb, x86_64.RDX, x86_64.RAX, 2097152)
+        x86_64.mov_mr64(inout em.cb, x86_64.R9, 64, x86_64.RDX)
+        x86_64.lea_rm64_sib(inout em.cb, x86_64.RCX, x86_64.RAX, x86_64.R8, 1u8, 0)
+        x86_64.mov_mr64(inout em.cb, x86_64.R9, 56, x86_64.RCX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
+        x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
+        emit_heap_unlock_raw(inout em.cb)
+        x86_64.ret(inout em.cb)
+
+        // Multi-threaded large allocation (4 KiB..16 MiB cached under lock, huge direct mmap).
+        x86_64.bind_label(inout em.cb, alloc_mt_large)
+        x86_64.cmp_ri64(inout em.cb, x86_64.RSI, LARGE_MAX_CLASS_BYTES)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_A, alloc_huge)
+        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RSI, -1)
+        x86_64.bsr_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
+        x86_64.sub_ri64(inout em.cb, x86_64.RCX, 11)
+        x86_64.mov_ri32(inout em.cb, x86_64.R8, 4096u32)
+        x86_64.shl_cl64(inout em.cb, x86_64.R8)
+        emit_heap_lock_raw(inout em.cb)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R9, rvsdg_native.BSS_LARGE_FREE_OFF)
+        x86_64.mov_rm64_sib(inout em.cb, x86_64.RAX, x86_64.R9, x86_64.RCX, 8u8, 0)
+        x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, alloc_mt_large_miss)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RAX, 8)
+        x86_64.mov_mr64_sib(inout em.cb, x86_64.R9, x86_64.RCX, 8u8, 0, x86_64.RDX)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R10, rvsdg_native.BSS_LARGE_CLASS_COUNTS_OFF)
+        x86_64.movzx_r64_m8_sib(inout em.cb, x86_64.RDX, x86_64.R10, x86_64.RCX, 1u8, 0)
+        x86_64.sub_ri64(inout em.cb, x86_64.RDX, 1)
+        x86_64.mov_mr8_sib(inout em.cb, x86_64.R10, x86_64.RCX, 1u8, 0, x86_64.RDX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
+        x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
+        emit_heap_unlock_raw(inout em.cb)
+        x86_64.ret(inout em.cb)
+        x86_64.bind_label(inout em.cb, alloc_mt_large_miss)
+        emit_heap_unlock_raw(inout em.cb)
+        x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.R8)
+        x86_64.jmp_label(inout em.cb, alloc_mmap_common)
+    } else {
+        x86_64.cmp_ri64(inout em.cb, x86_64.RSI, 2048)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_A, alloc_large)
+
+        // Small class lookup: rcx = class index (0..6), r8 = class size (32..2048).
+        x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX)
+        x86_64.mov_ri32(inout em.cb, x86_64.R8, 32u32)
+        x86_64.bind_label(inout em.cb, alloc_cls_loop)
+        x86_64.cmp_rr64(inout em.cb, x86_64.R8, x86_64.RSI)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_AE, alloc_cls_done)
+        x86_64.shl_ri64(inout em.cb, x86_64.R8, 1u8)
+        x86_64.add_ri64(inout em.cb, x86_64.RCX, 1)
+        x86_64.jmp_label(inout em.cb, alloc_cls_loop)
+
+        x86_64.bind_label(inout em.cb, alloc_cls_done)
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
+        x86_64.mov_rm64_sib(inout em.cb, x86_64.RAX, x86_64.R9, x86_64.RCX, 8u8, 0)
+        x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, alloc_carve)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RAX, 8)
+        x86_64.mov_mr64_sib(inout em.cb, x86_64.R9, x86_64.RCX, 8u8, 0, x86_64.RDX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
+        x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
+        x86_64.ret(inout em.cb)
+
+        x86_64.bind_label(inout em.cb, alloc_carve)
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.R9, 56) // slab_cur
+        x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.R9, 64) // slab_end
+        x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RAX)
+        x86_64.add_rr64(inout em.cb, x86_64.RDX, x86_64.R8)
+        x86_64.cmp_rr64(inout em.cb, x86_64.RDX, x86_64.R10)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_A, alloc_refill)
+        x86_64.mov_mr64(inout em.cb, x86_64.R9, 56, x86_64.RDX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
+        x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
+        x86_64.ret(inout em.cb)
+
+        x86_64.bind_label(inout em.cb, alloc_refill)
+        x86_64.push_r(inout em.cb, x86_64.RDI) // requested size
+        x86_64.push_r(inout em.cb, x86_64.R8) // class size
+        x86_64.xor_rr32(inout em.cb, x86_64.RDI, x86_64.RDI)
+        x86_64.mov_ri32(inout em.cb, x86_64.RSI, 2097152u32) // 2 MiB slab
+        x86_64.mov_ri32(inout em.cb, x86_64.RDX, 3u32) // PROT_READ | PROT_WRITE
+        x86_64.mov_ri32(inout em.cb, x86_64.R10, map_flags) // MAP_PRIVATE | MAP_ANON
+        x86_64.mov_ri64(inout em.cb, x86_64.R8, 0xFFFFFFFFFFFFFFFFu64)
+        x86_64.xor_rr32(inout em.cb, x86_64.R9, x86_64.R9)
+        x86_64.mov_ri32(inout em.cb, x86_64.RAX, sys_mmap)
+        x86_64.syscall(inout em.cb)
+        x86_64.pop_r(inout em.cb, x86_64.R8)
+        x86_64.pop_r(inout em.cb, x86_64.RDI)
+        if is_freebsd {
+            x86_64.jcc_label(inout em.cb, x86_64.CC_B, fail_lbl)
+        } else {
+            x86_64.cmp_ri64(inout em.cb, x86_64.RAX, -4095)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_AE, fail_lbl)
+        }
+        x86_64.lea_rip_rw(inout em.cb, x86_64.R9, 0u32)
+        x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RAX)
+        x86_64.add_ri64(inout em.cb, x86_64.RDX, 2097152)
+        x86_64.mov_mr64(inout em.cb, x86_64.R9, 64, x86_64.RDX)
+        x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
+        x86_64.add_rr64(inout em.cb, x86_64.RCX, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.R9, 56, x86_64.RCX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
+        x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
+        x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
         x86_64.ret(inout em.cb)
     }
 
     x86_64.bind_label(inout em.cb, alloc_large)
-    let alloc_huge = x86_64.new_label(inout em.cb)
-    let alloc_large_miss = x86_64.new_label(inout em.cb)
-    let alloc_mmap_common = x86_64.new_label(inout em.cb)
     x86_64.cmp_ri64(inout em.cb, x86_64.RSI, LARGE_MAX_CLASS_BYTES)
     x86_64.jcc_label(inout em.cb, x86_64.CC_A, alloc_huge)
     // Power-of-two cached class lookup for 4 KiB..16 MiB (classes 0..12).
@@ -3543,11 +4223,7 @@ fn emit_alloc_stub_body(
     x86_64.mov_mr64(inout em.cb, x86_64.RAX, 0, x86_64.R8)
     x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RDI)
     x86_64.add_ri64(inout em.cb, x86_64.RAX, 16)
-    if need_heap_lock {
-        x86_64.jmp_label(inout em.cb, alloc_unlock_ret)
-    } else {
-        x86_64.ret(inout em.cb)
-    }
+    x86_64.ret(inout em.cb)
 
     x86_64.bind_label(inout em.cb, alloc_large_miss)
     x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.R8)
@@ -3556,13 +4232,10 @@ fn emit_alloc_stub_body(
     x86_64.bind_label(inout em.cb, alloc_huge)
     // total = (size + 16 + 4095) & ~4095 (rsi already holds size + 16).
     x86_64.add_ri64(inout em.cb, x86_64.RSI, 4095)
-    x86_64.jcc_label(inout em.cb, x86_64.CC_B, locked_fail_lbl)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_B, fail_lbl)
     x86_64.and_ri64(inout em.cb, x86_64.RSI, -4096)
 
     x86_64.bind_label(inout em.cb, alloc_mmap_common)
-    if need_heap_lock {
-        emit_heap_unlock(inout em.cb)
-    }
     x86_64.push_r(inout em.cb, x86_64.RDI) // save requested size
     x86_64.push_r(inout em.cb, x86_64.RSI) // save total mapped bytes
     x86_64.xor_rr32(inout em.cb, x86_64.RDI, x86_64.RDI) // addr = NULL

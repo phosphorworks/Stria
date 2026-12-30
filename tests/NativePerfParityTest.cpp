@@ -4199,14 +4199,16 @@ fn main() -> i32 {
         ASSERT_EQ(parDis.exitCode, 0) << parDis.stderrText;
         EXPECT_NE(parDis.stdoutText.find("lock xadd QWORD PTR"), std::string::npos)
             << "expected 64-bit lock xadd work-stealing in parallel native binary";
-        EXPECT_NE(parDis.stdoutText.find("0x50f00"), std::string::npos)
-            << "expected Linux clone thread flags in parallel native binary";
+        EXPECT_NE(parDis.stdoutText.find("0xd0f00"), std::string::npos)
+            << "expected Linux clone thread flags with CLONE_SETTLS in parallel native binary";
 
         const ProcResult plainDis = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
                                                 "--adjust-vma=0x400000", plainBin.string()});
         ASSERT_EQ(plainDis.exitCode, 0) << plainDis.stderrText;
         EXPECT_EQ(plainDis.stdoutText.find("0x50f00"), std::string::npos)
             << "non-parallel binary must not emit Linux worker pool runtime";
+        EXPECT_EQ(plainDis.stdoutText.find("0xd0f00"), std::string::npos)
+            << "non-parallel binary must not emit Linux worker pool runtime with CLONE_SETTLS";
         EXPECT_EQ(plainDis.stdoutText.find("lock xadd QWORD PTR"), std::string::npos)
             << "non-parallel binary must not emit work-stealing lock xadd";
     }
@@ -4280,6 +4282,8 @@ fn main() -> i32 needs Alloc, Tasks {
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         EXPECT_EQ(disRes.stdoutText.find("0x50f00"), std::string::npos)
             << "FreeBSD ELF must never emit Linux CLONE_THREAD flags";
+        EXPECT_EQ(disRes.stdoutText.find("0xd0f00"), std::string::npos)
+            << "FreeBSD ELF must never emit Linux CLONE_THREAD | CLONE_SETTLS flags";
         EXPECT_EQ(disRes.stdoutText.find("lock xadd QWORD PTR"), std::string::npos)
             << "FreeBSD ELF must fall back serially without Linux work-stealing runtime";
     }
@@ -4394,6 +4398,8 @@ fn main() -> i32 needs Alloc {
         ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
         EXPECT_EQ(disRes.stdoutText.find("0x50f00"), std::string::npos)
             << "unsafe callees must fall back serially and omit the worker pool";
+        EXPECT_EQ(disRes.stdoutText.find("0xd0f00"), std::string::npos)
+            << "unsafe callees must fall back serially and omit the worker pool with CLONE_SETTLS";
         EXPECT_EQ(disRes.stdoutText.find("lock xadd QWORD PTR"), std::string::npos)
             << "unsafe callees must fall back serially and omit work-stealing";
     }
