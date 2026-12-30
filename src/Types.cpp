@@ -154,6 +154,9 @@ bool isPlainImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::I64Be:
     case TypeKind::BitUInt:
     case TypeKind::SimdVec:
+    case TypeKind::Mat2:
+    case TypeKind::Mat3:
+    case TypeKind::Mat4:
     case TypeKind::CPtr:
     case TypeKind::CFn:
     case TypeKind::Id:
@@ -567,6 +570,9 @@ bool isSendImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::I64Be:
     case TypeKind::BitUInt:
     case TypeKind::SimdVec:
+    case TypeKind::Mat2:
+    case TypeKind::Mat3:
+    case TypeKind::Mat4:
     case TypeKind::Atomic:
     case TypeKind::String:
     case TypeKind::BumpArena:
@@ -716,6 +722,9 @@ bool isShareImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::I64Be:
     case TypeKind::BitUInt:
     case TypeKind::SimdVec:
+    case TypeKind::Mat2:
+    case TypeKind::Mat3:
+    case TypeKind::Mat4:
     case TypeKind::Atomic:
     case TypeKind::String:
     case TypeKind::Id:
@@ -1047,6 +1056,7 @@ StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeS
             uint64_t fAlign = 1;
             uint64_t arrStride = 0;
             bool isStridedArr = false;
+            bool isStridedMat = false;
             bool fieldHasPad = false;
 
             const TypeKind fk = pool.kindOf(ft);
@@ -1059,37 +1069,64 @@ StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeS
                 while (pool.kindOf(et) == TypeKind::Distinct) {
                     et = pool.distinctInfo(et).underlying;
                 }
-                const TypeLayout el = layoutOfImpl(pool, et, active);
-                if (!el.valid) {
-                    return StructLayout{};
-                }
-                uint64_t elemAlign = el.align;
-                if (pool.kindOf(et) == TypeKind::SimdVec && pool.simdVecInfo(et).lanes == 3U) {
-                    const uint64_t es = simdElemSize(pool.kindOf(pool.simdVecInfo(et).elem));
-                    if (es > 0U && (es * 4ULL) > elemAlign) {
-                        elemAlign = es * 4ULL;
-                    }
-                }
-                if (is140) {
-                    if (!alignUpChecked(elemAlign, 16ULL, fAlign)) {
-                        return StructLayout{};
-                    }
-                    if (!alignUpChecked(el.size, 16ULL, arrStride)) {
-                        return StructLayout{};
-                    }
-                    isStridedArr = (arrStride > el.size);
-                    fieldHasPad = isStridedArr || el.hasPadding;
+                if (is140 && pool.kindOf(et) == TypeKind::Mat2) {
+                    fAlign = 16ULL;
+                    arrStride = 32ULL;
+                    isStridedArr = true;
+                    fieldHasPad = true;
                 } else {
-                    fAlign = elemAlign;
-                    if (!alignUpChecked(el.size, elemAlign, arrStride)) {
+                    const TypeLayout el = layoutOfImpl(pool, et, active);
+                    if (!el.valid) {
                         return StructLayout{};
                     }
-                    isStridedArr = (arrStride > el.size);
-                    fieldHasPad = isStridedArr || el.hasPadding;
+                    uint64_t elemAlign = el.align;
+                    if (pool.kindOf(et) == TypeKind::SimdVec && pool.simdVecInfo(et).lanes == 3U) {
+                        const uint64_t es = simdElemSize(pool.kindOf(pool.simdVecInfo(et).elem));
+                        if (es > 0U && (es * 4ULL) > elemAlign) {
+                            elemAlign = es * 4ULL;
+                        }
+                    }
+                    if (is140) {
+                        if (!alignUpChecked(elemAlign, 16ULL, fAlign)) {
+                            return StructLayout{};
+                        }
+                        if (!alignUpChecked(el.size, 16ULL, arrStride)) {
+                            return StructLayout{};
+                        }
+                        isStridedArr = (arrStride > el.size);
+                        fieldHasPad = isStridedArr || el.hasPadding;
+                    } else {
+                        fAlign = elemAlign;
+                        if (!alignUpChecked(el.size, elemAlign, arrStride)) {
+                            return StructLayout{};
+                        }
+                        isStridedArr = (arrStride > el.size);
+                        fieldHasPad = isStridedArr || el.hasPadding;
+                    }
                 }
                 if (!mulCheckedU64(arrStride, ai.length, fSize)) {
                     return StructLayout{};
                 }
+            } else if (fk == TypeKind::Mat2) {
+                if (is140) {
+                    fAlign = 16ULL;
+                    fSize = 32ULL;
+                    arrStride = 16ULL;
+                    isStridedMat = true;
+                    fieldHasPad = true;
+                } else {
+                    fAlign = 8ULL;
+                    fSize = 16ULL;
+                    fieldHasPad = false;
+                }
+            } else if (fk == TypeKind::Mat3) {
+                fAlign = 16ULL;
+                fSize = 48ULL;
+                fieldHasPad = true;
+            } else if (fk == TypeKind::Mat4) {
+                fAlign = 16ULL;
+                fSize = 64ULL;
+                fieldHasPad = false;
             } else if (fk == TypeKind::Struct) {
                 const StructLayout nsl = structLayoutOfImpl(pool, ft, active);
                 if (!nsl.valid) {
@@ -1137,6 +1174,7 @@ StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeS
             flOut.align = fAlign;
             flOut.arrayStride = arrStride;
             flOut.isStridedStd140Array = isStridedArr;
+            flOut.isStridedStd140Matrix = isStridedMat;
             res.fields.push_back(flOut);
             res.physicalOrder.push_back(static_cast<uint32_t>(i));
             if (!addCheckedU64(aligned, fSize, offset)) {
@@ -1270,7 +1308,8 @@ TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& acti
     }
     case TypeKind::SimdVec: {
         const auto& sv = pool.simdVecInfo(id);
-        const uint64_t es = simdElemSize(pool.kindOf(sv.elem));
+        const TypeKind ek = pool.kindOf(sv.elem);
+        const uint64_t es = (ek == TypeKind::Bool) ? 1ULL : simdElemSize(ek);
         if (es == 0 || sv.lanes == 0) {
             return TypeLayout{};
         }
@@ -1278,6 +1317,12 @@ TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& acti
         const uint64_t al = (sv.lanes == 3U) ? es : std::min<uint64_t>(sz, 64ULL);
         return TypeLayout{sz, al, false, true};
     }
+    case TypeKind::Mat2:
+        return TypeLayout{16, 8, false, true};
+    case TypeKind::Mat3:
+        return TypeLayout{48, 16, true, true};
+    case TypeKind::Mat4:
+        return TypeLayout{64, 16, false, true};
     case TypeKind::I16:
     case TypeKind::U16:
         return TypeLayout{2, 2, false, true};
@@ -1490,8 +1535,11 @@ bool isBitValidImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::I16Be:
     case TypeKind::I32Be:
     case TypeKind::I64Be:
-    case TypeKind::SimdVec:
+    case TypeKind::Mat2:
+    case TypeKind::Mat4:
         return true;
+    case TypeKind::SimdVec:
+        return pool.kindOf(pool.simdVecInfo(id).elem) != TypeKind::Bool;
     case TypeKind::Distinct:
         return isBitValidImpl(pool, pool.distinctInfo(id).underlying, active);
     case TypeKind::Array:
@@ -1564,6 +1612,9 @@ bool isZeroValidImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
     case TypeKind::I64Be:
     case TypeKind::BitUInt:
     case TypeKind::SimdVec:
+    case TypeKind::Mat2:
+    case TypeKind::Mat3:
+    case TypeKind::Mat4:
     case TypeKind::CPtr:
     case TypeKind::CFn:
     case TypeKind::Id:
@@ -1754,6 +1805,9 @@ TypePool::TypePool()
     pushType(TypeKind::Sampler3D); // 42
     pushType(TypeKind::SamplerCube); // 43
     pushType(TypeKind::Sampler2DShadow); // 44
+    pushType(TypeKind::Mat2); // 45
+    pushType(TypeKind::Mat3); // 46
+    pushType(TypeKind::Mat4); // 47
 }
 
 TypeId TypePool::pushType(TypeKind kind, uint32_t payloadIdx)
@@ -1847,6 +1901,31 @@ uint8_t TypePool::bitUIntBits(TypeId id) const
 bool TypePool::isSimdVec(TypeId id) const
 {
     return kindOf(id) == TypeKind::SimdVec;
+}
+
+bool TypePool::isBoolVec(TypeId id) const
+{
+    return kindOf(id) == TypeKind::SimdVec && kindOf(simdVecInfo(id).elem) == TypeKind::Bool;
+}
+
+bool TypePool::isMatrix(TypeId id) const
+{
+    const TypeKind k = kindOf(id);
+    return k == TypeKind::Mat2 || k == TypeKind::Mat3 || k == TypeKind::Mat4;
+}
+
+uint32_t TypePool::matrixDim(TypeId id) const
+{
+    switch (kindOf(id)) {
+    case TypeKind::Mat2:
+        return 2U;
+    case TypeKind::Mat3:
+        return 3U;
+    case TypeKind::Mat4:
+        return 4U;
+    default:
+        return 0U;
+    }
 }
 
 bool TypePool::isValidSimdElem(TypeKind k)
@@ -2000,6 +2079,9 @@ bool TypePool::isPlain(TypeId id) const
     case TypeKind::I64Be:
     case TypeKind::BitUInt:
     case TypeKind::SimdVec:
+    case TypeKind::Mat2:
+    case TypeKind::Mat3:
+    case TypeKind::Mat4:
     case TypeKind::CPtr:
     case TypeKind::CFn:
     case TypeKind::Id:
@@ -2422,6 +2504,9 @@ bool TypePool::isGpuLegalType(TypeId id, StructLayoutKind layoutKind, std::strin
         case TypeKind::U32:
         case TypeKind::F32:
         case TypeKind::F64:
+        case TypeKind::Mat2:
+        case TypeKind::Mat3:
+        case TypeKind::Mat4:
             return true;
         case TypeKind::SimdVec: {
             const auto& sv = simdVecInfo(cur);
@@ -2448,10 +2533,22 @@ bool TypePool::isGpuLegalType(TypeId id, StructLayoutKind layoutKind, std::strin
                 return false;
             }
             if (insideArray && layoutKind == StructLayoutKind::Std140) {
+                auto isMat2Elem = [&](auto&& selfM, TypeId et) -> bool {
+                    while (kindOf(et) == TypeKind::Distinct) {
+                        et = distinctInfo(et).underlying;
+                    }
+                    if (kindOf(et) == TypeKind::Mat2) {
+                        return true;
+                    }
+                    if (kindOf(et) == TypeKind::Array) {
+                        return selfM(selfM, arrayInfo(et).elem);
+                    }
+                    return false;
+                };
                 const TypeLayout el = layoutOf(ai.elem);
-                if (!el.valid || (el.size % 16ULL) != 0) {
+                if (!el.valid || (el.size % 16ULL) != 0 || isMat2Elem(isMat2Elem, ai.elem)) {
                     if (reasonOut) {
-                        *reasonOut = "nested arrays with sub-16-byte stride are unsupported in @layout(std140)";
+                        *reasonOut = "nested arrays with sub-16-byte or mat2 stride are unsupported in @layout(std140)";
                     }
                     return false;
                 }
@@ -2494,9 +2591,10 @@ bool TypePool::isGpuLegalType(TypeId id, StructLayoutKind layoutKind, std::strin
                     while (kindOf(ft) == TypeKind::Distinct) {
                         ft = distinctInfo(ft).underlying;
                     }
-                    if (kindOf(ft) == TypeKind::Array || kindOf(ft) == TypeKind::Struct) {
+                    if (kindOf(ft) == TypeKind::Array || kindOf(ft) == TypeKind::Struct
+                        || kindOf(ft) == TypeKind::Mat2) {
                         if (reasonOut) {
-                            *reasonOut = "nested struct containing an array or struct requires @layout(std140)";
+                            *reasonOut = "nested struct containing an array, mat2 or struct requires @layout(std140)";
                         }
                         return false;
                     }
@@ -2552,6 +2650,9 @@ bool TypePool::isKernelGpuLegalType(TypeId id, std::string* reasonOut, bool insi
         case TypeKind::I32:
         case TypeKind::U32:
         case TypeKind::F32:
+        case TypeKind::Mat2:
+        case TypeKind::Mat3:
+        case TypeKind::Mat4:
             return true;
         case TypeKind::SimdVec: {
             const auto& sv = simdVecInfo(cur);
@@ -2647,6 +2748,9 @@ bool TypePool::isShaderUboLegalType(TypeId id, std::string* reasonOut) const
         case TypeKind::I32:
         case TypeKind::U32:
         case TypeKind::F32:
+        case TypeKind::Mat2:
+        case TypeKind::Mat3:
+        case TypeKind::Mat4:
             return true;
         case TypeKind::SimdVec: {
             const auto& sv = simdVecInfo(cur);
@@ -2672,10 +2776,22 @@ bool TypePool::isShaderUboLegalType(TypeId id, std::string* reasonOut) const
                 return false;
             }
             if (insideArray) {
+                auto isMat2Elem = [&](auto&& selfM, TypeId et) -> bool {
+                    while (kindOf(et) == TypeKind::Distinct) {
+                        et = distinctInfo(et).underlying;
+                    }
+                    if (kindOf(et) == TypeKind::Mat2) {
+                        return true;
+                    }
+                    if (kindOf(et) == TypeKind::Array) {
+                        return selfM(selfM, arrayInfo(et).elem);
+                    }
+                    return false;
+                };
                 const TypeLayout el = layoutOf(ai.elem);
-                if (!el.valid || (el.size % 16ULL) != 0) {
+                if (!el.valid || (el.size % 16ULL) != 0 || isMat2Elem(isMat2Elem, ai.elem)) {
                     if (reasonOut) {
-                        *reasonOut = "nested arrays with sub-16-byte stride are unsupported in @layout(std140)";
+                        *reasonOut = "nested arrays with sub-16-byte or mat2 stride are unsupported in @layout(std140)";
                     }
                     return false;
                 }
@@ -3735,6 +3851,12 @@ std::string TypePool::format(TypeId id, const StringPool& strings) const
         return "SamplerCube";
     case TypeKind::Sampler2DShadow:
         return "Sampler2DShadow";
+    case TypeKind::Mat2:
+        return "mat2";
+    case TypeKind::Mat3:
+        return "mat3";
+    case TypeKind::Mat4:
+        return "mat4";
     case TypeKind::Uniform:
         return "Uniform[" + format(uniformInfo(id).inner, strings) + "]";
     }

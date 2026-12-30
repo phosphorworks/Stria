@@ -271,6 +271,8 @@ pub const TGT_SAMPLER_GATHER_COMPARE: u8 = sema_model.TGT_SAMPLER_GATHER_COMPARE
 pub const TGT_BUILTIN_STATIC_ASSERT: u8 = sema_model.TGT_BUILTIN_STATIC_ASSERT
 pub const TGT_UNIFORM_GET: u8 = sema_model.TGT_UNIFORM_GET
 pub const TGT_SIMD_SWIZZLE: u8 = sema_model.TGT_SIMD_SWIZZLE
+pub const TGT_MATRIX_NEW: u8 = sema_model.TGT_MATRIX_NEW
+pub const TGT_MATRIX_DIAG: u8 = sema_model.TGT_MATRIX_DIAG
 pub const GPU_MATH_ABS: u32 = sema_model.GPU_MATH_ABS
 pub const GPU_MATH_FLOOR: u32 = sema_model.GPU_MATH_FLOOR
 pub const GPU_MATH_CEIL: u32 = sema_model.GPU_MATH_CEIL
@@ -312,6 +314,30 @@ pub const GPU_MATH_FACE_FORWARD: u32 = sema_model.GPU_MATH_FACE_FORWARD
 pub const GPU_MATH_DPDX: u32 = sema_model.GPU_MATH_DPDX
 pub const GPU_MATH_DPDY: u32 = sema_model.GPU_MATH_DPDY
 pub const GPU_MATH_FWIDTH: u32 = sema_model.GPU_MATH_FWIDTH
+pub const GPU_MATH_TRANSPOSE: u32 = sema_model.GPU_MATH_TRANSPOSE
+pub const GPU_MATH_DETERMINANT: u32 = sema_model.GPU_MATH_DETERMINANT
+pub const GPU_MATH_INVERSE: u32 = sema_model.GPU_MATH_INVERSE
+pub const GPU_MATH_CLZ: u32 = sema_model.GPU_MATH_CLZ
+pub const GPU_MATH_CTZ: u32 = sema_model.GPU_MATH_CTZ
+pub const GPU_MATH_POPCNT: u32 = sema_model.GPU_MATH_POPCNT
+pub const GPU_MATH_REVERSE_BITS: u32 = sema_model.GPU_MATH_REVERSE_BITS
+pub const GPU_MATH_BITFIELD_EXTRACT: u32 = sema_model.GPU_MATH_BITFIELD_EXTRACT
+pub const GPU_MATH_BITFIELD_INSERT: u32 = sema_model.GPU_MATH_BITFIELD_INSERT
+pub const GPU_MATH_PACK_UNORM4X8: u32 = sema_model.GPU_MATH_PACK_UNORM4X8
+pub const GPU_MATH_UNPACK_UNORM4X8: u32 = sema_model.GPU_MATH_UNPACK_UNORM4X8
+pub const GPU_MATH_PACK_SNORM4X8: u32 = sema_model.GPU_MATH_PACK_SNORM4X8
+pub const GPU_MATH_UNPACK_SNORM4X8: u32 = sema_model.GPU_MATH_UNPACK_SNORM4X8
+pub const GPU_MATH_PACK_UNORM2X16: u32 = sema_model.GPU_MATH_PACK_UNORM2X16
+pub const GPU_MATH_UNPACK_UNORM2X16: u32 = sema_model.GPU_MATH_UNPACK_UNORM2X16
+pub const GPU_MATH_PACK_SNORM2X16: u32 = sema_model.GPU_MATH_PACK_SNORM2X16
+pub const GPU_MATH_UNPACK_SNORM2X16: u32 = sema_model.GPU_MATH_UNPACK_SNORM2X16
+pub const GPU_MATH_PACK_HALF2X16: u32 = sema_model.GPU_MATH_PACK_HALF2X16
+pub const GPU_MATH_UNPACK_HALF2X16: u32 = sema_model.GPU_MATH_UNPACK_HALF2X16
+pub const GPU_MATH_SELECT: u32 = sema_model.GPU_MATH_SELECT
+pub const GPU_MATH_ANY: u32 = sema_model.GPU_MATH_ANY
+pub const GPU_MATH_ALL: u32 = sema_model.GPU_MATH_ALL
+pub const GPU_MATH_ISNAN: u32 = sema_model.GPU_MATH_ISNAN
+pub const GPU_MATH_ISINF: u32 = sema_model.GPU_MATH_ISINF
 pub const SHADER_INTERP_FLAT: u8 = sema_model.SHADER_INTERP_FLAT
 pub const SHADER_INTERP_NOPERSPECTIVE: u8 = sema_model.SHADER_INTERP_NOPERSPECTIVE
 pub const SHADER_INTERP_CENTROID: u8 = sema_model.SHADER_INTERP_CENTROID
@@ -1215,6 +1241,9 @@ fn check_stmt(
         } else if types.kind_of(ck.out[0usize].types, iter_ty) == types.TK_ARRAY {
             elem_ty = ck.out[0usize].types.arrays[usize.from(types.payload_of(ck.out[0usize].types, iter_ty))].elem
             if is_inout {
+                if is_non_addressable_std140_or_matrix_col(ck, pool, iter) {
+                    diag.error(inout diags, "E_SEMA_LAYOUT_INVALID", ast.span_of(pool, iter), "cannot take contiguous 'inout' borrow of strided '@layout(std140)' array")
+                }
                 let _ = sema_ownership.check_mutable_place(ck, pool, iter, strings, inout diags)
             }
         } else if types.kind_of(ck.out[0usize].types, iter_ty) == types.TK_VIEW_SLICE {
@@ -1798,6 +1827,32 @@ fn check_expr(
     if expr == ast.INVALID_NODE {
         return types.TY_ERROR
     }
+    let prev_ebv = ck.expect_bool_vec
+    let nk = pool.kinds[usize.from(expr)]
+    let op_code = u8.trunc(pool.c[usize.from(expr)])
+    let keep_ebv =
+    ((nk == ast.NODE_UNARY_EXPR) and (op_code == token.TOK_BANG)) or
+        ((nk == ast.NODE_BINARY_EXPR) and
+            ((op_code == token.TOK_KW_AND) or (op_code == token.TOK_KW_OR) or
+                (op_code == token.TOK_AMP) or (op_code == token.TOK_PIPE) or
+                (op_code == token.TOK_EQ_EQ) or (op_code == token.TOK_BANG_EQ)))
+    if !keep_ebv {
+        ck.expect_bool_vec = false
+    }
+    let res = check_expr_inner(inout ck, pool, prog, expr, hint, inout strings, inout diags)
+    ck.expect_bool_vec = prev_ebv
+    res
+}
+
+fn check_expr_inner(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    expr: u32,
+    hint: u32,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
     let allow_fall = ck.allow_fallible_call
     ck.allow_fallible_call = false
     let nk = pool.kinds[usize.from(expr)]
@@ -2022,7 +2077,16 @@ fn check_expr(
         let op = u8.trunc(pool.c[usize.from(expr)])
         let operand = pool.a[usize.from(expr)]
         if op == token.TOK_BANG {
-            let ot = check_expr(inout ck, pool, prog, operand, types.TY_BOOL, inout strings, inout diags)
+            let bang_hint = if types.is_bool_vec(ck.out[0usize].types, hint) or ((hint == types.TY_ERROR) and ck.expect_bool_vec) {
+                hint
+            } else {
+                types.TY_BOOL
+            }
+            let ot = check_expr(inout ck, pool, prog, operand, bang_hint, inout strings, inout diags)
+            if types.is_bool_vec(ck.out[0usize].types, ot) {
+                sema_model.set_node_ty(inout ck, expr, ot)
+                return ot
+            }
             sema_model.check_assignable(ck, types.TY_BOOL, ot, ast.span_of(pool, operand), "unary '!'", strings, inout diags)
             sema_model.set_node_ty(inout ck, expr, types.TY_BOOL)
             return types.TY_BOOL
@@ -2065,6 +2129,10 @@ fn check_expr(
             return types.TY_ERROR
         }
         if op == token.TOK_MINUS {
+            if types.is_matrix(ck.out[0usize].types, ot) {
+                sema_model.set_node_ty(inout ck, expr, ot)
+                return ot
+            }
             if (!types.is_signed_int(ck.out[0usize].types, ot)) and (!types.is_float(ck.out[0usize].types, ot)) and
                 (!(types.is_simd_vec(ck.out[0usize].types, ot) and types.is_float(ck.out[0usize].types, ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, ot))].elem))) {
                 diag.error(inout diags, "E_SEMA_UNARY_OP", sp, "unary '-' requires a signed integer or floating-point type")
@@ -2096,8 +2164,21 @@ fn check_expr(
         let rhs = pool.b[usize.from(expr)]
 
         if (op == token.TOK_KW_AND) or (op == token.TOK_KW_OR) {
-            let lt = check_expr(inout ck, pool, prog, lhs, types.TY_BOOL, inout strings, inout diags)
-            let rt = check_expr(inout ck, pool, prog, rhs, types.TY_BOOL, inout strings, inout diags)
+            let logic_hint = if types.is_bool_vec(ck.out[0usize].types, hint) or ((hint == types.TY_ERROR) and ck.expect_bool_vec) {
+                hint
+            } else {
+                types.TY_BOOL
+            }
+            let lt = check_expr(inout ck, pool, prog, lhs, logic_hint, inout strings, inout diags)
+            let rhs_hint = if types.is_bool_vec(ck.out[0usize].types, lt) { lt } else { logic_hint }
+            let rt = check_expr(inout ck, pool, prog, rhs, rhs_hint, inout strings, inout diags)
+            if types.is_bool_vec(ck.out[0usize].types, lt) or types.is_bool_vec(ck.out[0usize].types, rt) {
+                let vb = if types.is_bool_vec(ck.out[0usize].types, lt) { lt } else { rt }
+                sema_model.check_assignable(ck, vb, lt, ast.span_of(pool, lhs), "logical operand", strings, inout diags)
+                sema_model.check_assignable(ck, vb, rt, ast.span_of(pool, rhs), "logical operand", strings, inout diags)
+                sema_model.set_node_ty(inout ck, expr, vb)
+                return vb
+            }
             sema_model.check_assignable(ck, types.TY_BOOL, lt, ast.span_of(pool, lhs), "logical operand", strings, inout diags)
             sema_model.check_assignable(ck, types.TY_BOOL, rt, ast.span_of(pool, rhs), "logical operand", strings, inout diags)
             sema_model.set_node_ty(inout ck, expr, types.TY_BOOL)
@@ -2107,45 +2188,140 @@ fn check_expr(
         // Determine operand hint cleanly when one side is an untyped literal.
         let is_cmp_op = (op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ) or (op == token.TOK_LT) or
             (op == token.TOK_LT_EQ) or (op == token.TOK_GT) or (op == token.TOK_GT_EQ)
+        let bit_logic_bool_vec_hint = ((op == token.TOK_AMP) or (op == token.TOK_PIPE)) and
+            (((lhs != ast.INVALID_NODE) and (pool.kinds[usize.from(lhs)] == ast.NODE_BINARY_EXPR) and
+                ((u8.trunc(pool.c[usize.from(lhs)]) == token.TOK_EQ_EQ) or (u8.trunc(pool.c[usize.from(lhs)]) == token.TOK_BANG_EQ))) or
+                ((rhs != ast.INVALID_NODE) and (pool.kinds[usize.from(rhs)] == ast.NODE_BINARY_EXPR) and
+                    ((u8.trunc(pool.c[usize.from(rhs)]) == token.TOK_EQ_EQ) or (u8.trunc(pool.c[usize.from(rhs)]) == token.TOK_BANG_EQ))))
         let op_hint = if is_cmp_op { types.TY_ERROR } else { hint }
         let lhs_lit = (lhs != ast.INVALID_NODE) and
             ((pool.kinds[usize.from(lhs)] == ast.NODE_LITERAL_EXPR) or (pool.kinds[usize.from(lhs)] == ast.NODE_DOT_VARIANT_EXPR))
         let rhs_lit = (rhs != ast.INVALID_NODE) and (pool.kinds[usize.from(rhs)] == ast.NODE_LITERAL_EXPR)
+        let prev_expect_bool_vec = ck.expect_bool_vec
+        if is_cmp_op {
+            ck.expect_bool_vec = false
+        } else if bit_logic_bool_vec_hint {
+            ck.expect_bool_vec = true
+        }
         var lt = types.TY_ERROR
         var rt = types.TY_ERROR
         if lhs_lit and (!rhs_lit) {
             rt = check_expr(inout ck, pool, prog, rhs, op_hint, inout strings, inout diags)
-            lt = check_expr(inout ck, pool, prog, lhs, rt, inout strings, inout diags)
+            let l_hint = if (op == token.TOK_STAR) and types.is_matrix(ck.out[0usize].types, rt) {
+                types.TY_F32
+            } else if (op == token.TOK_STAR) and types.is_simd_vec(ck.out[0usize].types, rt) and
+                types.is_float(ck.out[0usize].types, ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, rt))].elem) {
+                ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, rt))].elem
+            } else {
+                rt
+            }
+            lt = check_expr(inout ck, pool, prog, lhs, l_hint, inout strings, inout diags)
         } else {
             lt = check_expr(inout ck, pool, prog, lhs, op_hint, inout strings, inout diags)
             let r_hint = if (op == token.TOK_SHL) or (op == token.TOK_SHR) {
                 types.TY_U32
+            } else if (op == token.TOK_STAR) and types.is_matrix(ck.out[0usize].types, lt) {
+                if rhs_lit { types.TY_F32 } else { types.TY_ERROR }
             } else if types.is_simd_vec(ck.out[0usize].types, lt) and (op == token.TOK_STAR) {
-                types.TY_ERROR
+                if rhs_lit and types.is_float(ck.out[0usize].types, ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, lt))].elem) {
+                    ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, lt))].elem
+                } else {
+                    types.TY_ERROR
+                }
             } else {
                 lt
             }
             rt = check_expr(inout ck, pool, prog, rhs, r_hint, inout strings, inout diags)
         }
+        ck.expect_bool_vec = prev_expect_bool_vec
 
         if (lt == types.TY_ERROR) or (rt == types.TY_ERROR) {
-            let err_res = if (op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ) or (op == token.TOK_LT) or
-                (op == token.TOK_LT_EQ) or (op == token.TOK_GT) or (op == token.TOK_GT_EQ) {
-                types.TY_BOOL
-            } else {
-                types.TY_ERROR
-            }
+            let err_res = if is_cmp_op { types.TY_BOOL } else { types.TY_ERROR }
             sema_model.set_node_ty(inout ck, expr, err_res)
             return err_res
         }
 
+        // Matrix multiplication: matN * matN, matN * f32xN, f32xN * matN, matN * f32, f32 * matN.
+        if (op == token.TOK_STAR) and (types.is_matrix(ck.out[0usize].types, lt) or types.is_matrix(ck.out[0usize].types, rt)) {
+            if types.is_matrix(ck.out[0usize].types, lt) and types.is_matrix(ck.out[0usize].types, rt) {
+                if lt != rt {
+                    diag.error(inout diags, "E_SEMA_BINARY_OP", sp, "matrix multiplication dimension mismatch")
+                    return types.TY_ERROR
+                }
+                sema_model.set_node_ty(inout ck, expr, lt)
+                return lt
+            }
+            if types.is_matrix(ck.out[0usize].types, lt) and types.is_simd_vec(ck.out[0usize].types, rt) {
+                let dim = types.matrix_dim(ck.out[0usize].types, lt)
+                let sv = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, rt))]
+                if (sv.elem != types.TY_F32) or (sv.lanes != dim) {
+                    diag.error(inout diags, "E_SEMA_BINARY_OP", sp, "matrix-vector multiplication dimension mismatch")
+                    return types.TY_ERROR
+                }
+                sema_model.set_node_ty(inout ck, expr, rt)
+                return rt
+            }
+            if types.is_simd_vec(ck.out[0usize].types, lt) and types.is_matrix(ck.out[0usize].types, rt) {
+                let dim = types.matrix_dim(ck.out[0usize].types, rt)
+                let sv = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, lt))]
+                if (sv.elem != types.TY_F32) or (sv.lanes != dim) {
+                    diag.error(inout diags, "E_SEMA_BINARY_OP", sp, "vector-matrix multiplication dimension mismatch")
+                    return types.TY_ERROR
+                }
+                sema_model.set_node_ty(inout ck, expr, lt)
+                return lt
+            }
+            if types.is_matrix(ck.out[0usize].types, lt) and (rt == types.TY_F32) {
+                sema_model.set_node_ty(inout ck, expr, lt)
+                return lt
+            }
+            if (lt == types.TY_F32) and types.is_matrix(ck.out[0usize].types, rt) {
+                sema_model.set_node_ty(inout ck, expr, rt)
+                return rt
+            }
+            diag.error(inout diags, "E_SEMA_BINARY_OP", sp, "incompatible operands for matrix multiplication")
+            return types.TY_ERROR
+        }
+
         if (op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ) {
             sema_model.check_assignable(ck, lt, rt, sp, "equality comparison", strings, inout diags)
+            if types.is_bool_vec(ck.out[0usize].types, lt) {
+                if hint == types.TY_BOOL {
+                    sema_model.set_node_ty(inout ck, expr, types.TY_BOOL)
+                    return types.TY_BOOL
+                }
+                sema_model.set_node_ty(inout ck, expr, lt)
+                return lt
+            }
+            if types.is_simd_vec(ck.out[0usize].types, lt) {
+                let sv = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, lt))]
+                let is_gpu_vc = (sv.lanes >= 2u32) and (sv.lanes <= 4u32) and
+                    ((sv.elem == types.TY_F32) or (sv.elem == types.TY_I32) or (sv.elem == types.TY_U32))
+                if is_gpu_vc and
+                    ((types.is_bool_vec(ck.out[0usize].types, hint) and
+                        (ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, hint))].lanes == sv.lanes)) or
+                        ((hint == types.TY_ERROR) and ck.expect_bool_vec)) {
+                    let bvt = types.intern_simd_vec(inout ck.out[0usize].types, types.TY_BOOL, sv.lanes)
+                    sema_model.set_node_ty(inout ck, expr, bvt)
+                    return bvt
+                }
+            }
             sema_model.set_node_ty(inout ck, expr, types.TY_BOOL)
             return types.TY_BOOL
         }
         if (op == token.TOK_LT) or (op == token.TOK_LT_EQ) or (op == token.TOK_GT) or (op == token.TOK_GT_EQ) {
             sema_model.check_assignable(ck, lt, rt, sp, "ordering comparison", strings, inout diags)
+            if types.is_simd_vec(ck.out[0usize].types, lt) {
+                let sv = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, lt))]
+                if (sv.lanes >= 2u32) and (sv.lanes <= 4u32) and
+                    ((sv.elem == types.TY_F32) or (sv.elem == types.TY_I32) or (sv.elem == types.TY_U32)) {
+                    let bvt = types.intern_simd_vec(inout ck.out[0usize].types, types.TY_BOOL, sv.lanes)
+                    sema_model.set_node_ty(inout ck, expr, bvt)
+                    return bvt
+                }
+                diag.error(inout diags, "E_SEMA_BINARY_OP", sp, "ordering comparison is not supported on this SIMD vector type")
+                return types.TY_ERROR
+            }
             if (!types.is_numeric(ck.out[0usize].types, lt)) and (!types.is_bit_uint(ck.out[0usize].types, lt)) {
                 diag.error(inout diags, "E_SEMA_BINARY_OP", sp, "ordering comparison requires a numeric type")
             }
@@ -2162,9 +2338,28 @@ fn check_expr(
             sema_model.set_node_ty(inout ck, expr, lt)
             return lt
         }
-        // SIMD vec * scalar support.
+        // Matrix + / - support.
+        if types.is_matrix(ck.out[0usize].types, lt) {
+            sema_model.check_assignable(ck, lt, rt, sp, "matrix binary operator", strings, inout diags)
+            if (op != token.TOK_PLUS) and (op != token.TOK_MINUS) {
+                diag.error(inout diags, "E_SEMA_BINARY_OP", sp, "operator is not supported on matrix type")
+                return types.TY_ERROR
+            }
+            sema_model.set_node_ty(inout ck, expr, lt)
+            return lt
+        }
+        // SIMD vec * scalar support and bool vector & / | support.
         if types.is_simd_vec(ck.out[0usize].types, lt) {
             let elem = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, lt))].elem
+            if elem == types.TY_BOOL {
+                sema_model.check_assignable(ck, lt, rt, sp, "bool vector operator", strings, inout diags)
+                if (op != token.TOK_AMP) and (op != token.TOK_PIPE) {
+                    diag.error(inout diags, "E_SEMA_BINARY_OP", sp, "operator is not supported on bool vector type")
+                    return types.TY_ERROR
+                }
+                sema_model.set_node_ty(inout ck, expr, lt)
+                return lt
+            }
             if (op == token.TOK_STAR) and (rt == elem) and types.is_float(ck.out[0usize].types, elem) {
                 sema_model.set_node_ty(inout ck, expr, lt)
                 return lt
@@ -2809,13 +3004,20 @@ fn check_expr(
             if (it != types.TY_ERROR) and (it != types.TY_NEVER) and (it != types.TY_U32) and (it != types.TY_I32) {
                 diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, idx_node), "descriptor array index requires 'u32' or 'i32'")
             }
-        } else if (it != types.TY_ERROR) and (!types.is_int(ck.out[0usize].types, it)) {
-            diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, idx_node), "index expression must have an integer type")
+        } else if (it != types.TY_ERROR) and (it != types.TY_NEVER) {
+            let allow_u32_idx = (ck.in_kernel or types.is_matrix(ck.out[0usize].types, bt)) and (it == types.TY_U32)
+            if !allow_u32_idx {
+                sema_model.check_assignable(ck, types.TY_USIZE, it, ast.span_of(pool, idx_node), "index expression", strings, inout diags)
+            }
         }
         var elem = types.TY_ERROR
         let bk = types.kind_of(ck.out[0usize].types, bt)
         if bk == types.TK_ARRAY { elem = ck.out[0usize].types.arrays[usize.from(types.payload_of(ck.out[0usize].types, bt))].elem }
         else if bk == types.TK_SIMD_VEC { elem = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, bt))].elem }
+        else if types.is_matrix(ck.out[0usize].types, bt) {
+            let mdim = types.matrix_dim(ck.out[0usize].types, bt)
+            elem = types.intern_simd_vec(inout ck.out[0usize].types, types.TY_F32, mdim)
+        }
         else if bk == types.TK_VIEW_SLICE { elem = ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, bt))].elem }
         else if bk == types.TK_STR { elem = types.TY_U8 }
         else if bk == types.TK_VEC { elem = ck.out[0usize].types.vecs[usize.from(types.payload_of(ck.out[0usize].types, bt))] }
@@ -3334,7 +3536,7 @@ fn check_field_expr(
                 }
                 if ok and (flen == 3usize) {
                     let ek = types.kind_of(ck.out[0usize].types, types.unwrap_distinct(ck.out[0usize].types, sv.elem))
-                    if (ek != types.TK_F32) and (ek != types.TK_I32) and (ek != types.TK_U32) {
+                    if (ek != types.TK_F32) and (ek != types.TK_I32) and (ek != types.TK_U32) and (ek != types.TK_BOOL) {
                         ok = false
                     }
                 }
@@ -3967,6 +4169,69 @@ fn check_inout_arg_view_escapes(
     }
 }
 
+fn is_direct_strided_std140_field(in ck: sema_model.Checker, in pool: ast.AstPool, field_expr: u32) -> bool needs Alloc {
+    if (field_expr == ast.INVALID_NODE) or (pool.kinds[usize.from(field_expr)] != ast.NODE_FIELD_EXPR) {
+        return false
+    }
+    let base = pool.a[usize.from(field_expr)]
+    if base == ast.INVALID_NODE { return false }
+    let bt = ck.out[0usize].node_types[usize.from(base)]
+    if types.kind_of(ck.out[0usize].types, bt) == types.TK_STRUCT {
+        let p = usize.from(types.payload_of(ck.out[0usize].types, bt))
+        let lk = ck.out[0usize].types.structs[p].layout_kind
+        if (lk == types.LAYOUT_STD140) or (lk == types.LAYOUT_STD430) {
+            return types.is_struct_field_strided_std140(ck.out[0usize].types, bt, pool.names[usize.from(field_expr)])
+        }
+    }
+    false
+}
+
+fn is_non_addressable_std140_or_matrix_col(in ck: sema_model.Checker, in pool: ast.AstPool, expr: u32) -> bool needs Alloc {
+    var cur = expr
+    loop {
+        if cur == ast.INVALID_NODE { return false }
+        let ek = pool.kinds[usize.from(cur)]
+        if ek == ast.NODE_INDEX_EXPR {
+            let base = pool.a[usize.from(cur)]
+            if base == ast.INVALID_NODE { return false }
+            var bt = ck.out[0usize].node_types[usize.from(base)]
+            loop {
+                if types.kind_of(ck.out[0usize].types, bt) != types.TK_DISTINCT { break }
+                bt = ck.out[0usize].types.distincts[usize.from(types.payload_of(ck.out[0usize].types, bt))].underlying
+            }
+            if (types.kind_of(ck.out[0usize].types, bt) == types.TK_ARRAY) and is_direct_strided_std140_field(ck, pool, base) {
+                var elem = ck.out[0usize].types.arrays[usize.from(types.payload_of(ck.out[0usize].types, bt))].elem
+                loop {
+                    if types.kind_of(ck.out[0usize].types, elem) != types.TK_DISTINCT { break }
+                    elem = ck.out[0usize].types.distincts[usize.from(types.payload_of(ck.out[0usize].types, elem))].underlying
+                }
+                if types.kind_of(ck.out[0usize].types, elem) == types.TK_MAT2 {
+                    return true
+                }
+                cur = pool.a[usize.from(base)]
+                continue
+            }
+            if types.is_matrix(ck.out[0usize].types, bt) {
+                return true
+            }
+            cur = base
+            continue
+        }
+        if ek == ast.NODE_FIELD_EXPR {
+            if is_direct_strided_std140_field(ck, pool, cur) {
+                return true
+            }
+            cur = pool.a[usize.from(cur)]
+            continue
+        }
+        if ek == ast.NODE_TUPLE_INDEX_EXPR {
+            cur = pool.a[usize.from(cur)]
+            continue
+        }
+        return false
+    }
+}
+
 fn check_call_fn_args_impl(
     inout ck: sema_model.Checker,
     in pool: ast.AstPool,
@@ -4031,6 +4296,9 @@ fn check_call_fn_args_impl(
                 prechecked_types[ai]
             } else {
                 check_expr(inout ck, pool, prog, arg_expr, p_ty, inout strings, inout diags)
+            }
+            if is_non_addressable_std140_or_matrix_col(ck, pool, arg_expr) {
+                diag.error(inout diags, "E_SEMA_LAYOUT_INVALID", ast.span_of(pool, arg_node), "cannot take contiguous 'inout' borrow of strided '@layout(std140)' field or matrix column")
             }
             let lid = sema_ownership.check_mutable_place(ck, pool, arg_expr, strings, inout diags)
             if lid > 0u32 {
@@ -4996,6 +5264,10 @@ fn check_call_expr(
             sema_model.set_node(inout ck, expr, a0, if name == "div_or" { sema_model.TGT_BUILTIN_DIV_OR } else { sema_model.TGT_BUILTIN_REM_OR }, a0)
             return a0
         }
+        if (name == "mat2") or (name == "mat3") or (name == "mat4") {
+            let mat_ty = if name == "mat2" { types.TY_MAT2 } else if name == "mat3" { types.TY_MAT3 } else { types.TY_MAT4 }
+            return check_matrix_ctor_call(inout ck, pool, prog, expr, mat_ty, name, "", arg_start, arg_count, sp, inout strings, inout diags)
+        }
         if name == "mem_swap" {
             if arg_count != 2u32 {
                 diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'mem_swap' expects 2 arguments: `mem_swap(inout a, inout b)`")
@@ -5917,6 +6189,9 @@ fn check_call_expr(
                 if arg_inouts[ai] == 0u8 {
                     diag.error(inout diags, "E_SEMA_INOUT_REQUIRED", ast.span_of(pool, an), "argument for 'inout' closure parameter must be prefixed with 'inout'")
                 }
+                if is_non_addressable_std140_or_matrix_col(ck, pool, ae) {
+                    diag.error(inout diags, "E_SEMA_LAYOUT_INVALID", ast.span_of(pool, an), "cannot take contiguous 'inout' borrow of strided '@layout(std140)' field or matrix column")
+                }
                 let _ = sema_ownership.check_mutable_place(ck, pool, ae, strings, inout diags)
                 sema_model.check_inout_assignable(ck, pt, at, ast.span_of(pool, ae), "closure argument", strings, inout diags)
                 check_with_alloc_call_arg(ck, pool, ae, at, pt, strings, inout diags)
@@ -6029,6 +6304,9 @@ fn check_closure_call(
         if pm == types.PARAM_INOUT {
             if !arg_io {
                 diag.error(inout diags, "E_SEMA_INOUT_REQUIRED", ast.span_of(pool, an), "argument for 'inout' closure parameter must be prefixed with 'inout'")
+            }
+            if is_non_addressable_std140_or_matrix_col(ck, pool, ae) {
+                diag.error(inout diags, "E_SEMA_LAYOUT_INVALID", ast.span_of(pool, an), "cannot take contiguous 'inout' borrow of strided '@layout(std140)' field or matrix column")
             }
             let _ = sema_ownership.check_mutable_place(ck, pool, ae, strings, inout diags)
             sema_model.check_inout_assignable(ck, pt, at, ast.span_of(pool, ae), "closure argument", strings, inout diags)
@@ -6228,6 +6506,9 @@ fn check_slice_builtin(
         var dst = st
         let sk = types.kind_of(ck.out[0usize].types, st)
         if sk == types.TK_ARRAY {
+            if is_non_addressable_std140_or_matrix_col(ck, pool, ae) {
+                diag.error(inout diags, "E_SEMA_LAYOUT_INVALID", ast.span_of(pool, ae), "cannot take contiguous 'view' slice of strided '@layout(std140)' array")
+            }
             let elem = ck.out[0usize].types.arrays[usize.from(types.payload_of(ck.out[0usize].types, st))].elem
             dst = if elem == types.TY_U8 { types.TY_STR } else { types.intern_view_slice(inout ck.out[0usize].types, elem, false) }
         } else if sk == types.TK_VIEW_SLICE {
@@ -6249,6 +6530,9 @@ fn check_slice_builtin(
         let lid = sema_ownership.check_mutable_place(ck, pool, ae, strings, inout diags)
         var dst = st
         if types.kind_of(ck.out[0usize].types, st) == types.TK_ARRAY {
+            if is_non_addressable_std140_or_matrix_col(ck, pool, ae) {
+                diag.error(inout diags, "E_SEMA_LAYOUT_INVALID", ast.span_of(pool, ae), "cannot take contiguous 'view mut' slice of strided '@layout(std140)' array")
+            }
             let elem = ck.out[0usize].types.arrays[usize.from(types.payload_of(ck.out[0usize].types, st))].elem
             dst = types.intern_view_slice(inout ck.out[0usize].types, elem, true)
         }
@@ -7930,6 +8214,65 @@ fn check_table_builtin(
     types.TY_ERROR
 }
 
+fn check_matrix_ctor_call(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    expr: u32,
+    mat_ty: u32,
+    type_label: Str,
+    mname: Str,
+    arg_start: u32,
+    arg_count: u32,
+    sp: source.Span,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    let dim = types.matrix_dim(ck.out[0usize].types, mat_ty)
+    let col_ty = types.intern_simd_vec(inout ck.out[0usize].types, types.TY_F32, dim)
+    if mname == "diag" {
+        if arg_count != 1u32 {
+            let msg = String.fmt("'{}.diag' takes 1 f32 argument", type_label)
+            diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, String.as_str(msg))
+            return mat_ty
+        }
+        let ae = pool.a[usize.from(sema_model.list_item(pool, arg_start, 0u32))]
+        let at = check_expr(inout ck, pool, prog, ae, types.TY_F32, inout strings, inout diags)
+        sema_model.check_assignable(ck, types.TY_F32, at, ast.span_of(pool, ae), "matrix diagonal", strings, inout diags)
+        let res = if at == types.TY_NEVER { types.TY_NEVER } else { mat_ty }
+        sema_model.set_node(inout ck, expr, res, sema_model.TGT_MATRIX_DIAG, mat_ty)
+        return res
+    }
+    if arg_count == 1u32 {
+        let ae = pool.a[usize.from(sema_model.list_item(pool, arg_start, 0u32))]
+        let at = check_expr(inout ck, pool, prog, ae, types.TY_F32, inout strings, inout diags)
+        sema_model.check_assignable(ck, types.TY_F32, at, ast.span_of(pool, ae), "matrix diagonal", strings, inout diags)
+        let res = if at == types.TY_NEVER { types.TY_NEVER } else { mat_ty }
+        sema_model.set_node(inout ck, expr, res, sema_model.TGT_MATRIX_DIAG, mat_ty)
+        return res
+    }
+    if arg_count != dim {
+        let msg = String.fmt("'{}' expects 1 scalar or {} column arguments", type_label, dim)
+        diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, String.as_str(msg))
+        for ai in 0u32..arg_count {
+            let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(sema_model.list_item(pool, arg_start, ai))], types.TY_ERROR, inout strings, inout diags)
+        }
+        return mat_ty
+    }
+    var diverged = false
+    for ai in 0u32..arg_count {
+        let ae = pool.a[usize.from(sema_model.list_item(pool, arg_start, ai))]
+        let at = check_expr(inout ck, pool, prog, ae, col_ty, inout strings, inout diags)
+        if at == types.TY_NEVER {
+            diverged = true
+        }
+        sema_model.check_assignable(ck, col_ty, at, ast.span_of(pool, ae), "matrix column", strings, inout diags)
+    }
+    let res = if diverged { types.TY_NEVER } else { mat_ty }
+    sema_model.set_node(inout ck, expr, res, sema_model.TGT_MATRIX_NEW, mat_ty)
+    res
+}
+
 fn check_builtin_type_op(
     inout ck: sema_model.Checker,
     in pool: ast.AstPool,
@@ -7943,6 +8286,10 @@ fn check_builtin_type_op(
     inout strings: intern.StringInterner,
     inout diags: diag.DiagBag,
 ) -> u32 needs Alloc {
+    if types.is_matrix(ck.out[0usize].types, bty) {
+        let lbl = if bty == types.TY_MAT2 { "mat2" } else if bty == types.TY_MAT3 { "mat3" } else { "mat4" }
+        return check_matrix_ctor_call(inout ck, pool, prog, expr, bty, lbl, mname, arg_start, arg_count, sp, inout strings, inout diags)
+    }
     if types.is_simd_vec(ck.out[0usize].types, bty) {
         let sv = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, bty))]
         for ai in 0u32..arg_count {
@@ -8003,6 +8350,9 @@ fn check_builtin_type_op(
     }
     if types.is_int(ck.out[0usize].types, bty) {
         if (mname == "clz") or (mname == "ctz") or (mname == "popcnt") or (mname == "ilog2") {
+            if ck.in_kernel and (((bty != types.TY_I32) and (bty != types.TY_U32)) or (mname == "ilog2")) {
+                diag.error(inout diags, "E_SEMA_KERNEL_UNSUPPORTED_CALL", sp, "shader functions forbid this integer bit operation")
+            }
             if arg_count != 1u32 {
                 diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "integer bit op expects 1 argument")
             } else {
@@ -8014,6 +8364,9 @@ fn check_builtin_type_op(
             return types.TY_U32
         }
         if (mname == "bswap") or (mname == "reverse_bits") or ((mname == "next_power_of_two") and types.is_unsigned_int(ck.out[0usize].types, bty)) {
+            if ck.in_kernel and (((bty != types.TY_I32) and (bty != types.TY_U32)) or (mname != "reverse_bits")) {
+                diag.error(inout diags, "E_SEMA_KERNEL_UNSUPPORTED_CALL", sp, "shader functions forbid this integer bit operation")
+            }
             if arg_count != 1u32 {
                 diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "integer bit op expects 1 argument")
             } else {
@@ -8025,6 +8378,9 @@ fn check_builtin_type_op(
             return bty
         }
         if (mname == "rotl") or (mname == "rotr") {
+            if ck.in_kernel {
+                diag.error(inout diags, "E_SEMA_KERNEL_UNSUPPORTED_CALL", sp, "shader functions forbid this integer bit operation")
+            }
             if arg_count != 2u32 {
                 diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'rotl'/'rotr' expects 2 arguments")
             } else {
@@ -11716,10 +12072,326 @@ fn check_runtime_ns_builtin(
             sema_model.set_node(inout ck, expr, res_ty, sema_model.TGT_GPU_MATH, mop)
             return res_ty
         }
+        if (mname == "transpose") or (mname == "determinant") or (mname == "inverse") {
+            let err_ret = if mname == "determinant" { types.TY_F32 } else { types.TY_ERROR }
+            if arg_count != 1u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'gpu' matrix intrinsic takes 1 matrix argument")
+                return err_ret
+            }
+            let a0 = sema_model.list_item(pool, arg_start, 0u32)
+            let m_hint = if (mname != "determinant") and types.is_matrix(ck.out[0usize].types, hint) { hint } else { types.TY_ERROR }
+            let at = check_expr(inout ck, pool, prog, pool.a[usize.from(a0)], m_hint, inout strings, inout diags)
+            if at == types.TY_NEVER {
+                sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+                return types.TY_NEVER
+            }
+            if (at != types.TY_ERROR) and (!types.is_matrix(ck.out[0usize].types, at)) {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a0), "'gpu' matrix intrinsic requires mat2, mat3 or mat4")
+                return err_ret
+            }
+            let mop = if mname == "transpose" {
+                sema_model.GPU_MATH_TRANSPOSE
+            } else if mname == "determinant" {
+                sema_model.GPU_MATH_DETERMINANT
+            } else {
+                sema_model.GPU_MATH_INVERSE
+            }
+            let res_ty = if mname == "determinant" { types.TY_F32 } else { at }
+            sema_model.set_node(inout ck, expr, res_ty, sema_model.TGT_GPU_MATH, mop)
+            return res_ty
+        }
+        if (mname == "clz") or (mname == "ctz") or (mname == "popcnt") or (mname == "reverse_bits") {
+            if arg_count != 1u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'gpu' bit intrinsic takes 1 integer argument")
+                return types.TY_ERROR
+            }
+            let a0 = sema_model.list_item(pool, arg_start, 0u32)
+            let i_hint = if is_gpu_int_or_vec(ck.out[0usize].types, hint) { hint } else { types.TY_U32 }
+            let at = check_expr(inout ck, pool, prog, pool.a[usize.from(a0)], i_hint, inout strings, inout diags)
+            if at == types.TY_NEVER {
+                sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+                return types.TY_NEVER
+            }
+            if (at != types.TY_ERROR) and (!is_gpu_int_or_vec(ck.out[0usize].types, at)) {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a0), "'gpu' bit intrinsic requires i32, u32 or 2..4-lane integer vector")
+                return types.TY_ERROR
+            }
+            let mop = if mname == "clz" {
+                sema_model.GPU_MATH_CLZ
+            } else if mname == "ctz" {
+                sema_model.GPU_MATH_CTZ
+            } else if mname == "popcnt" {
+                sema_model.GPU_MATH_POPCNT
+            } else {
+                sema_model.GPU_MATH_REVERSE_BITS
+            }
+            sema_model.set_node(inout ck, expr, at, sema_model.TGT_GPU_MATH, mop)
+            return at
+        }
+        if mname == "bitfield_extract" {
+            if arg_count != 3u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'gpu.bitfield_extract' takes 3 arguments (val, offset, count)")
+                return types.TY_ERROR
+            }
+            let a0 = sema_model.list_item(pool, arg_start, 0u32)
+            let a1 = sema_model.list_item(pool, arg_start, 1u32)
+            let a2 = sema_model.list_item(pool, arg_start, 2u32)
+            let i_hint = if is_gpu_int_or_vec(ck.out[0usize].types, hint) { hint } else { types.TY_U32 }
+            let vt = check_expr(inout ck, pool, prog, pool.a[usize.from(a0)], i_hint, inout strings, inout diags)
+            let ot = check_expr(inout ck, pool, prog, pool.a[usize.from(a1)], types.TY_U32, inout strings, inout diags)
+            let ct = check_expr(inout ck, pool, prog, pool.a[usize.from(a2)], types.TY_U32, inout strings, inout diags)
+            if (vt == types.TY_NEVER) or (ot == types.TY_NEVER) or (ct == types.TY_NEVER) {
+                sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+                return types.TY_NEVER
+            }
+            if (vt != types.TY_ERROR) and (!is_gpu_int_or_vec(ck.out[0usize].types, vt)) {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a0), "'gpu.bitfield_extract' value requires i32, u32 or 2..4-lane integer vector")
+                return types.TY_ERROR
+            }
+            if (ot != types.TY_ERROR) and (ot != types.TY_I32) and (ot != types.TY_U32) {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a1), "'gpu.bitfield_extract' offset requires i32 or u32")
+            }
+            if (ct != types.TY_ERROR) and (ct != types.TY_I32) and (ct != types.TY_U32) {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a2), "'gpu.bitfield_extract' count requires i32 or u32")
+            }
+            sema_model.set_node(inout ck, expr, vt, sema_model.TGT_GPU_MATH, sema_model.GPU_MATH_BITFIELD_EXTRACT)
+            return vt
+        }
+        if mname == "bitfield_insert" {
+            if arg_count != 4u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'gpu.bitfield_insert' takes 4 arguments (base, insert, offset, count)")
+                return types.TY_ERROR
+            }
+            let a0 = sema_model.list_item(pool, arg_start, 0u32)
+            let a1 = sema_model.list_item(pool, arg_start, 1u32)
+            let a2 = sema_model.list_item(pool, arg_start, 2u32)
+            let a3 = sema_model.list_item(pool, arg_start, 3u32)
+            let i_hint = if is_gpu_int_or_vec(ck.out[0usize].types, hint) { hint } else { types.TY_U32 }
+            let bt = check_expr(inout ck, pool, prog, pool.a[usize.from(a0)], i_hint, inout strings, inout diags)
+            let it = check_expr(inout ck, pool, prog, pool.a[usize.from(a1)], if bt != types.TY_ERROR { bt } else { i_hint }, inout strings, inout diags)
+            let ot = check_expr(inout ck, pool, prog, pool.a[usize.from(a2)], types.TY_U32, inout strings, inout diags)
+            let ct = check_expr(inout ck, pool, prog, pool.a[usize.from(a3)], types.TY_U32, inout strings, inout diags)
+            if (bt == types.TY_NEVER) or (it == types.TY_NEVER) or (ot == types.TY_NEVER) or (ct == types.TY_NEVER) {
+                sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+                return types.TY_NEVER
+            }
+            if (bt != types.TY_ERROR) and (!is_gpu_int_or_vec(ck.out[0usize].types, bt)) {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a0), "'gpu.bitfield_insert' base requires i32, u32 or 2..4-lane integer vector")
+                return types.TY_ERROR
+            }
+            if bt != types.TY_ERROR {
+                sema_model.check_assignable(ck, bt, it, ast.span_of(pool, a1), "'gpu.bitfield_insert' insert", strings, inout diags)
+            }
+            if (ot != types.TY_ERROR) and (ot != types.TY_I32) and (ot != types.TY_U32) {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a2), "'gpu.bitfield_insert' offset requires i32 or u32")
+            }
+            if (ct != types.TY_ERROR) and (ct != types.TY_I32) and (ct != types.TY_U32) {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a3), "'gpu.bitfield_insert' count requires i32 or u32")
+            }
+            sema_model.set_node(inout ck, expr, bt, sema_model.TGT_GPU_MATH, sema_model.GPU_MATH_BITFIELD_INSERT)
+            return bt
+        }
+        if (mname == "pack_unorm4x8") or (mname == "pack_snorm4x8") or (mname == "pack_unorm2x16") or
+            (mname == "pack_snorm2x16") or (mname == "pack_half2x16") {
+            let lanes = if (mname == "pack_unorm4x8") or (mname == "pack_snorm4x8") { 4u32 } else { 2u32 }
+            let arg_exp = types.intern_simd_vec(inout ck.out[0usize].types, types.TY_F32, lanes)
+            if arg_count != 1u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'gpu' pack intrinsic takes 1 argument")
+                return types.TY_U32
+            }
+            let a0 = sema_model.list_item(pool, arg_start, 0u32)
+            let at = check_expr(inout ck, pool, prog, pool.a[usize.from(a0)], arg_exp, inout strings, inout diags)
+            if at == types.TY_NEVER {
+                sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+                return types.TY_NEVER
+            }
+            if (at != types.TY_ERROR) and (at != arg_exp) {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a0), "'gpu' pack intrinsic argument type mismatch")
+            }
+            let mop = if mname == "pack_unorm4x8" {
+                sema_model.GPU_MATH_PACK_UNORM4X8
+            } else if mname == "pack_snorm4x8" {
+                sema_model.GPU_MATH_PACK_SNORM4X8
+            } else if mname == "pack_unorm2x16" {
+                sema_model.GPU_MATH_PACK_UNORM2X16
+            } else if mname == "pack_snorm2x16" {
+                sema_model.GPU_MATH_PACK_SNORM2X16
+            } else {
+                sema_model.GPU_MATH_PACK_HALF2X16
+            }
+            sema_model.set_node(inout ck, expr, types.TY_U32, sema_model.TGT_GPU_MATH, mop)
+            return types.TY_U32
+        }
+        if (mname == "unpack_unorm4x8") or (mname == "unpack_snorm4x8") or (mname == "unpack_unorm2x16") or
+            (mname == "unpack_snorm2x16") or (mname == "unpack_half2x16") {
+            let lanes = if (mname == "unpack_unorm4x8") or (mname == "unpack_snorm4x8") { 4u32 } else { 2u32 }
+            let ret_ty = types.intern_simd_vec(inout ck.out[0usize].types, types.TY_F32, lanes)
+            if arg_count != 1u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'gpu' unpack intrinsic takes 1 u32 argument")
+                return ret_ty
+            }
+            let a0 = sema_model.list_item(pool, arg_start, 0u32)
+            let at = check_expr(inout ck, pool, prog, pool.a[usize.from(a0)], types.TY_U32, inout strings, inout diags)
+            if at == types.TY_NEVER {
+                sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+                return types.TY_NEVER
+            }
+            if (at != types.TY_ERROR) and (at != types.TY_U32) {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a0), "'gpu' unpack intrinsic requires 'u32'")
+            }
+            let mop = if mname == "unpack_unorm4x8" {
+                sema_model.GPU_MATH_UNPACK_UNORM4X8
+            } else if mname == "unpack_snorm4x8" {
+                sema_model.GPU_MATH_UNPACK_SNORM4X8
+            } else if mname == "unpack_unorm2x16" {
+                sema_model.GPU_MATH_UNPACK_UNORM2X16
+            } else if mname == "unpack_snorm2x16" {
+                sema_model.GPU_MATH_UNPACK_SNORM2X16
+            } else {
+                sema_model.GPU_MATH_UNPACK_HALF2X16
+            }
+            sema_model.set_node(inout ck, expr, ret_ty, sema_model.TGT_GPU_MATH, mop)
+            return ret_ty
+        }
+        if mname == "select" {
+            if arg_count != 3u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'gpu.select' takes 3 arguments (cond, a, b)")
+                return types.TY_ERROR
+            }
+            let a0 = sema_model.list_item(pool, arg_start, 0u32)
+            let a1 = sema_model.list_item(pool, arg_start, 1u32)
+            let a2 = sema_model.list_item(pool, arg_start, 2u32)
+            var exp_is_vec = false
+            var exp_lanes = 0u32
+            if (hint != types.TY_ERROR) and (hint != types.TY_NEVER) and types.is_simd_vec(ck.out[0usize].types, hint) {
+                let sv = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, hint))]
+                if (sv.lanes >= 2u32) and (sv.lanes <= 4u32) {
+                    exp_is_vec = true
+                    exp_lanes = sv.lanes
+                }
+            }
+            let cond_hint = if exp_is_vec {
+                types.intern_simd_vec(inout ck.out[0usize].types, types.TY_BOOL, exp_lanes)
+            } else if hint == types.TY_ERROR {
+                types.TY_ERROR
+            } else {
+                types.TY_BOOL
+            }
+            let prev_sel_ebv = ck.expect_bool_vec
+            ck.expect_bool_vec = (hint == types.TY_ERROR) or exp_is_vec
+            let ct = check_expr(inout ck, pool, prog, pool.a[usize.from(a0)], cond_hint, inout strings, inout diags)
+            ck.expect_bool_vec = prev_sel_ebv
+            let at = check_expr(inout ck, pool, prog, pool.a[usize.from(a1)], hint, inout strings, inout diags)
+            let bt = check_expr(inout ck, pool, prog, pool.a[usize.from(a2)], if at != types.TY_ERROR { at } else { hint }, inout strings, inout diags)
+            var a_is_vec = false
+            var a_lanes = 0u32
+            if (at != types.TY_ERROR) and (at != types.TY_NEVER) and types.is_simd_vec(ck.out[0usize].types, at) {
+                let sv = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, at))]
+                if (sv.lanes >= 2u32) and (sv.lanes <= 4u32) {
+                    a_is_vec = true
+                    a_lanes = sv.lanes
+                }
+            }
+            if (ct == types.TY_NEVER) or (at == types.TY_NEVER) or (bt == types.TY_NEVER) {
+                sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+                return types.TY_NEVER
+            }
+            if (at != types.TY_ERROR) and (!is_gpu_select_val_type(ck.out[0usize].types, at)) {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a1), "'gpu.select' requires shader scalar, vector or matrix operands")
+                return types.TY_ERROR
+            }
+            if at != types.TY_ERROR {
+                sema_model.check_assignable(ck, at, bt, ast.span_of(pool, a2), "'gpu.select' second value", strings, inout diags)
+            }
+            if ct != types.TY_ERROR {
+                if a_is_vec {
+                    let ok_cond = (ct == types.TY_BOOL) or
+                        (types.is_bool_vec(ck.out[0usize].types, ct) and
+                            (ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, ct))].lanes == a_lanes))
+                    if !ok_cond {
+                        diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a0), "'gpu.select' condition requires matching bool or bool vector")
+                    }
+                } else if ct != types.TY_BOOL {
+                    diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a0), "'gpu.select' condition requires 'bool' for scalar/matrix values")
+                }
+            }
+            sema_model.set_node(inout ck, expr, at, sema_model.TGT_GPU_MATH, sema_model.GPU_MATH_SELECT)
+            return at
+        }
+        if (mname == "any") or (mname == "all") {
+            if arg_count != 1u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'gpu.any'/'gpu.all' takes 1 bool vector argument")
+                return types.TY_BOOL
+            }
+            let a0 = sema_model.list_item(pool, arg_start, 0u32)
+            let prev_ebv = ck.expect_bool_vec
+            ck.expect_bool_vec = true
+            let at = check_expr(inout ck, pool, prog, pool.a[usize.from(a0)], types.TY_ERROR, inout strings, inout diags)
+            ck.expect_bool_vec = prev_ebv
+            if at == types.TY_NEVER {
+                sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+                return types.TY_NEVER
+            }
+            var bv_ok = false
+            if types.is_bool_vec(ck.out[0usize].types, at) {
+                let lanes = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, at))].lanes
+                bv_ok = (lanes >= 2u32) and (lanes <= 4u32)
+            }
+            if (at != types.TY_ERROR) and (!bv_ok) {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a0), "'gpu.any'/'gpu.all' requires boolx2, boolx3 or boolx4")
+            }
+            let mop = if mname == "any" { sema_model.GPU_MATH_ANY } else { sema_model.GPU_MATH_ALL }
+            sema_model.set_node(inout ck, expr, types.TY_BOOL, sema_model.TGT_GPU_MATH, mop)
+            return types.TY_BOOL
+        }
+        if (mname == "isnan") or (mname == "isinf") {
+            if arg_count != 1u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'gpu.isnan'/'gpu.isinf' takes 1 argument")
+                return types.TY_BOOL
+            }
+            let a0 = sema_model.list_item(pool, arg_start, 0u32)
+            var flt_hint = types.TY_F32
+            if types.is_bool_vec(ck.out[0usize].types, hint) {
+                let hl = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, hint))].lanes
+                if (hl >= 2u32) and (hl <= 4u32) {
+                    flt_hint = types.intern_simd_vec(inout ck.out[0usize].types, types.TY_F32, hl)
+                }
+            }
+            let at = check_expr(inout ck, pool, prog, pool.a[usize.from(a0)], flt_hint, inout strings, inout diags)
+            if at == types.TY_NEVER {
+                sema_model.set_node_ty(inout ck, expr, types.TY_NEVER)
+                return types.TY_NEVER
+            }
+            if (at != types.TY_ERROR) and (!is_gpu_float_or_vec(ck.out[0usize].types, at)) {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a0), "'gpu.isnan'/'gpu.isinf' requires f32 or f32 vector")
+                return types.TY_BOOL
+            }
+            let res_ty = if (at != types.TY_ERROR) and types.is_simd_vec(ck.out[0usize].types, at) {
+                let lanes = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, at))].lanes
+                types.intern_simd_vec(inout ck.out[0usize].types, types.TY_BOOL, lanes)
+            } else {
+                types.TY_BOOL
+            }
+            let mop = if mname == "isnan" { sema_model.GPU_MATH_ISNAN } else { sema_model.GPU_MATH_ISINF }
+            sema_model.set_node(inout ck, expr, res_ty, sema_model.TGT_GPU_MATH, mop)
+            return res_ty
+        }
         diag.error(inout diags, "E_SEMA_UNKNOWN_METHOD", sp, "unknown 'gpu' intrinsic")
         return types.TY_ERROR
     }
     types.TY_ERROR
+}
+
+fn is_gpu_select_val_type(in tpool: types.TypePool, ty: u32) -> bool {
+    if (ty == types.TY_F32) or (ty == types.TY_I32) or (ty == types.TY_U32) or (ty == types.TY_BOOL) or types.is_matrix(tpool, ty) {
+        return true
+    }
+    if types.kind_of(tpool, ty) == types.TK_SIMD_VEC {
+        let sv = tpool.simd_vecs[usize.from(types.payload_of(tpool, ty))]
+        return ((sv.elem == types.TY_F32) or (sv.elem == types.TY_I32) or (sv.elem == types.TY_U32) or (sv.elem == types.TY_BOOL)) and
+            (sv.lanes >= 2u32) and (sv.lanes <= 4u32)
+    }
+    false
 }
 
 fn is_gpu_float_or_vec(in tpool: types.TypePool, ty: u32) -> bool {
@@ -11752,7 +12424,8 @@ fn is_gpu_int_or_vec(in tpool: types.TypePool, ty: u32) -> bool {
 
 fn is_shader_helper_value_type(in tpool: types.TypePool, ty: u32) -> bool {
     if (ty == types.TY_ERROR) or (ty == types.TY_BOOL) or
-        (ty == types.TY_U32) or (ty == types.TY_I32) or (ty == types.TY_F32) {
+        (ty == types.TY_U32) or (ty == types.TY_I32) or (ty == types.TY_F32) or
+        (ty == types.TY_MAT2) or (ty == types.TY_MAT3) or (ty == types.TY_MAT4) {
         return true
     }
     let k = types.kind_of(tpool, ty)
@@ -11762,7 +12435,7 @@ fn is_shader_helper_value_type(in tpool: types.TypePool, ty: u32) -> bool {
     }
     if k == types.TK_SIMD_VEC {
         let sv = tpool.simd_vecs[p]
-        return ((sv.elem == types.TY_U32) or (sv.elem == types.TY_I32) or (sv.elem == types.TY_F32)) and
+        return ((sv.elem == types.TY_U32) or (sv.elem == types.TY_I32) or (sv.elem == types.TY_F32) or (sv.elem == types.TY_BOOL)) and
             ((sv.lanes == 2u32) or (sv.lanes == 3u32) or (sv.lanes == 4u32))
     }
     if k == types.TK_ARRAY {
@@ -11789,7 +12462,8 @@ fn is_workgroup_var_type_allowed_depth(in tpool: types.TypePool, ty: u32, depth:
     if depth > 64u32 {
         return false
     }
-    if (ty == types.TY_ERROR) or (ty == types.TY_U32) or (ty == types.TY_I32) or (ty == types.TY_F32) {
+    if (ty == types.TY_ERROR) or (ty == types.TY_U32) or (ty == types.TY_I32) or (ty == types.TY_F32) or
+        (ty == types.TY_MAT2) or (ty == types.TY_MAT3) or (ty == types.TY_MAT4) {
         return true
     }
     let k = types.kind_of(tpool, ty)
@@ -11844,7 +12518,9 @@ fn is_shader_helper_call_target_allowed(tk: u8) -> bool {
         (tk == sema_model.TGT_BUILTIN_SIZE_OF) or (tk == sema_model.TGT_BUILTIN_ALIGN_OF) or
         (tk == sema_model.TGT_BUILTIN_OFFSET_OF) or (tk == sema_model.TGT_BUILTIN_STATIC_ASSERT) or
         (tk == sema_model.TGT_DISTINCT_NEW) or (tk == sema_model.TGT_DISTINCT_RAW) or
-        (tk == sema_model.TGT_GPU_MATH) or (tk == sema_model.TGT_SIMD_SWIZZLE)
+        (tk == sema_model.TGT_GPU_MATH) or (tk == sema_model.TGT_SIMD_SWIZZLE) or
+        (tk == sema_model.TGT_MATRIX_NEW) or (tk == sema_model.TGT_MATRIX_DIAG) or
+        (tk == sema_model.TGT_INT_BIT_OP)
 }
 
 fn collect_fn_direct_calls(
@@ -11924,9 +12600,21 @@ fn collect_fn_direct_calls(
     }
 }
 
+fn is_kernel_allowed_int_bit_op(in sr: sema_model.SemaResult, in pool: ast.AstPool, in strings: intern.StringInterner, call_id: u32) -> bool {
+    let ci = usize.from(call_id)
+    if ci >= Vec.len(sr.node_targets) { return false }
+    let prim = sr.node_targets[ci]
+    if (prim != types.TY_I32) and (prim != types.TY_U32) { return false }
+    let callee = pool.c[ci]
+    if (callee == ast.INVALID_NODE) or (pool.kinds[usize.from(callee)] != ast.NODE_FIELD_EXPR) { return false }
+    let mname = intern.get(strings, pool.names[usize.from(callee)])
+    (mname == "clz") or (mname == "ctz") or (mname == "popcnt") or (mname == "reverse_bits")
+}
+
 fn validate_shader_helper_body(
     in sr: sema_model.SemaResult,
     in pool: ast.AstPool,
+    in strings: intern.StringInterner,
     root: u32,
     inout diags: diag.DiagBag,
 ) needs Alloc {
@@ -11952,7 +12640,8 @@ fn validate_shader_helper_body(
         if k == ast.NODE_CALL_EXPR {
             if ni < n_tk {
                 let tk = sr.node_target_kinds[ni]
-                if !is_shader_helper_call_target_allowed(tk) {
+                if (!is_shader_helper_call_target_allowed(tk)) or
+                    ((tk == sema_model.TGT_INT_BIT_OP) and (!is_kernel_allowed_int_bit_op(sr, pool, strings, n))) {
                     diag.error(inout diags, "E_SEMA_KERNEL_UNSUPPORTED_CALL", ast.span_of(pool, n), "shader helper function forbids this call")
                 }
                 if (tk != sema_model.TGT_NONE) and (ni < n_ty) and
@@ -12040,6 +12729,7 @@ fn validate_shader_helper_body(
 fn validate_shader_helper_fn(
     in sr: sema_model.SemaResult,
     in pool: ast.AstPool,
+    in strings: intern.StringInterner,
     v: usize,
     call_sp: source.Span,
     inout validated: Vec[u8],
@@ -12074,13 +12764,14 @@ fn validate_shader_helper_fn(
         diag.error(inout diags, "E_SEMA_KERNEL_ILLEGAL_TYPE", hspan, "shader helper function return type is not shader-legal")
     }
     if decl != ast.INVALID_NODE {
-        validate_shader_helper_body(sr, pool, pool.extra[usize.from(decl)], inout diags)
+        validate_shader_helper_body(sr, pool, strings, pool.extra[usize.from(decl)], inout diags)
     }
 }
 
 fn kernel_call_graph_dfs(
     in sr: sema_model.SemaResult,
     in pool: ast.AstPool,
+    in strings: intern.StringInterner,
     in adj_start: Vec[usize],
     in adj_count: Vec[usize],
     in adj_callee: Vec[u32],
@@ -12099,9 +12790,9 @@ fn kernel_call_graph_dfs(
         if color[v] == 1u8 {
             diag.error(inout diags, "E_SEMA_KERNEL_RECURSION", sp, "GPU shader function forbids recursion")
         } else {
-            validate_shader_helper_fn(sr, pool, v, sp, inout validated, inout diags)
+            validate_shader_helper_fn(sr, pool, strings, v, sp, inout validated, inout diags)
             if color[v] == 0u8 {
-                kernel_call_graph_dfs(sr, pool, adj_start, adj_count, adj_callee, adj_span, v, inout color, inout validated, inout diags)
+                kernel_call_graph_dfs(sr, pool, strings, adj_start, adj_count, adj_callee, adj_span, v, inout color, inout validated, inout diags)
             }
         }
     }
@@ -12111,7 +12802,7 @@ fn kernel_call_graph_dfs(
 fn check_kernel_call_graph_and_helpers(
     in ck: sema_model.Checker,
     in pool: ast.AstPool,
-    in _strings: intern.StringInterner,
+    in strings: intern.StringInterner,
     inout diags: diag.DiagBag,
 ) needs Alloc {
     let kcount = Vec.len(ck.out[0usize].kernels)
@@ -12136,7 +12827,7 @@ fn check_kernel_call_graph_and_helpers(
         Vec.resize(inout color, fn_count, 0u8)
         let root_fn = usize.from(ck.out[0usize].kernels[ki].fn_idx)
         if root_fn < fn_count {
-            kernel_call_graph_dfs(ck.out[0usize], pool, adj_start, adj_count, adj_callee, adj_span, root_fn, inout color, inout validated, inout diags)
+            kernel_call_graph_dfs(ck.out[0usize], pool, strings, adj_start, adj_count, adj_callee, adj_span, root_fn, inout color, inout validated, inout diags)
         }
     }
     let dn = Vec.len(ck.dispatch_cpu_kidxs)
@@ -12383,6 +13074,9 @@ fn is_builtin_temp_str_method(m: Str) -> bool {
 }
 
 fn is_builtin_type_op(in tp: types.TypePool, bty: u32, mname: Str) -> bool {
+    if types.is_matrix(tp, bty) {
+        return (mname == "new") or (mname == "diag")
+    }
     if types.is_simd_vec(tp, bty) {
         return (mname == "new") or (mname == "splat") or (mname == "load") or (mname == "store")
     }

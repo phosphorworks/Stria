@@ -1004,6 +1004,9 @@ pub fn c_type(in tp: types.TypePool, in strings: intern.StringInterner, tid: u32
         append_u64_dec(inout s, u64.from(tid))
         return s
     }
+    if k == types.TK_MAT2 { return String.from_str("stria_mat2") }
+    if k == types.TK_MAT3 { return String.from_str("stria_mat3") }
+    if k == types.TK_MAT4 { return String.from_str("stria_mat4") }
     if k == types.TK_ATOMIC {
         var s = String.with_capacity(16usize)
         String.push_str(inout s, "stria_atomic_")
@@ -1159,6 +1162,25 @@ pub fn local_ref(in em: Emitter, in sr: sema.SemaResult, in strings: intern.Stri
         return s
     }
     local_c_name(sr, strings, lid)
+}
+
+pub fn is_strided_std140_field_kind(in tp: types.TypePool, struct_ty: u32, field_sym: u32) -> u8 needs Alloc {
+    if types.kind_of(tp, struct_ty) != types.TK_STRUCT { return 0u8 }
+    let p = usize.from(types.payload_of(tp, struct_ty))
+    if (tp.structs[p].layout_kind != types.LAYOUT_STD140) and (tp.structs[p].layout_kind != types.LAYOUT_STD430) { return 0u8 }
+    let sl = types.struct_layout_of(tp, struct_ty)
+    if !sl.valid { return 0u8 }
+    let fn_len = Vec.len(tp.structs[p].fields)
+    for i in 0usize..fn_len {
+        if tp.structs[p].fields[i].name == field_sym {
+            if i < Vec.len(sl.fields) {
+                if sl.fields[i].is_strided_std140_matrix { return 2u8 }
+                if sl.fields[i].is_strided_std140_array { return 1u8 }
+            }
+            return 0u8
+        }
+    }
+    0u8
 }
 
 pub fn is_strided_std140_field(in tp: types.TypePool, struct_ty: u32, field_sym: u32) -> bool needs Alloc {
@@ -1344,6 +1366,9 @@ fn format_folded_const(in sr: sema.SemaResult, in strings: intern.StringInterner
             let ct = c_type(sr.types, strings, ty)
             return String.fmt("(({})0)", String.as_str(ct))
         }
+        if types.is_matrix(sr.types, ty) {
+            return String.from_str("{ .c = { { 0 } } }")
+        }
         return String.from_str("{ 0 }")
     }
     if cv.kind == sema.CV_ENUM {
@@ -1418,8 +1443,50 @@ fn format_folded_const(in sr: sema.SemaResult, in strings: intern.StringInterner
             let fnm = intern.get(strings, sr.types.structs[p].fields[ju].name)
             let fty = sr.types.structs[p].fields[ju].ty
             let e_vid = sr.const_elems[usize.from(cv.elem_start) + ju]
-            let ef = format_folded_const(sr, strings, e_vid, fty)
-            push_owned(inout out, String.fmt(".{}{} = {}", pfx, fnm, String.as_str(ef)))
+            if sl.valid and (ju < Vec.len(sl.fields)) and sl.fields[ju].is_strided_std140_matrix {
+                push_owned(inout out, String.fmt(".{}{} = {{ .c = {{ {{ 0 }} }} }}", pfx, fnm))
+            } else if sl.valid and (ju < Vec.len(sl.fields)) and sl.fields[ju].is_strided_std140_array {
+                var arr_ty = fty
+                loop {
+                    if types.kind_of(sr.types, arr_ty) != types.TK_DISTINCT { break }
+                    arr_ty = sr.types.distincts[usize.from(types.payload_of(sr.types, arr_ty))].underlying
+                }
+                let elem_ty = sr.types.arrays[usize.from(types.payload_of(sr.types, arr_ty))].elem
+                var elem_base = elem_ty
+                loop {
+                    if types.kind_of(sr.types, elem_base) != types.TK_DISTINCT { break }
+                    elem_base = sr.types.distincts[usize.from(types.payload_of(sr.types, elem_base))].underlying
+                }
+                let acv = sr.const_vals[usize.from(e_vid)]
+                if types.kind_of(sr.types, elem_base) == types.TK_MAT2 {
+                    if (acv.kind == sema.CV_ZEROED) or (acv.elem_count == 0u32) {
+                        push_owned(inout out, String.fmt(".{}{} = {{ {{ .c = {{ {{ 0 }} }} }} }}", pfx, fnm))
+                    } else {
+                        var arr_s = String.from_str("{ ")
+                        for aj in 0usize..usize.from(acv.elem_count) {
+                            if aj > 0usize { String.push_str(inout arr_s, ", ") }
+                            String.push_str(inout arr_s, "{ .c = { { 0 } } }")
+                        }
+                        String.push_str(inout arr_s, " }")
+                        push_owned(inout out, String.fmt(".{}{} = {}", pfx, fnm, String.as_str(arr_s)))
+                    }
+                } else if (acv.kind == sema.CV_ZEROED) or (acv.elem_count == 0u32) {
+                    push_owned(inout out, String.fmt(".{}{} = {{ {{ 0 }} }}", pfx, fnm))
+                } else {
+                    var arr_s = String.from_str("{ ")
+                    for aj in 0usize..usize.from(acv.elem_count) {
+                        if aj > 0usize { String.push_str(inout arr_s, ", ") }
+                        let el_vid = sr.const_elems[usize.from(acv.elem_start) + aj]
+                        let elf = format_folded_const(sr, strings, el_vid, elem_ty)
+                        push_owned(inout arr_s, String.fmt("{{ .v = {} }}", String.as_str(elf)))
+                    }
+                    String.push_str(inout arr_s, " }")
+                    push_owned(inout out, String.fmt(".{}{} = {}", pfx, fnm, String.as_str(arr_s)))
+                }
+            } else {
+                let ef = format_folded_const(sr, strings, e_vid, fty)
+                push_owned(inout out, String.fmt(".{}{} = {}", pfx, fnm, String.as_str(ef)))
+            }
         }
         if !wrote_any { return String.from_str("{ 0 }") }
         String.push_str(inout out, " }")
@@ -1976,7 +2043,7 @@ pub fn emit_widen_error(
     dst_tmp
 }
 
-pub fn is_place_expr(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, allow_const: bool) -> bool {
+pub fn is_place_expr(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, allow_const: bool) -> bool needs Alloc {
     var cur = id
     loop {
         if cur == ast.INVALID_NODE { return false }
@@ -1990,6 +2057,9 @@ pub fn is_place_expr(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, allo
             if (tk == sema.TGT_OPTION_NONE) or (tk == sema.TGT_ENUM_VARIANT) or (tk == sema.TGT_TABLE_COL_FIELD) or (tk == sema.TGT_ID_NULL) or (tk == sema.TGT_FN_VALUE) or (tk == sema.TGT_NUMERIC_CONST) {
                 return false
             }
+            if is_strided_std140_field(sr.types, node_ty(sr, pool.a[usize.from(cur)]), pool.names[usize.from(cur)]) {
+                return false
+            }
             cur = pool.a[usize.from(cur)]
         } else if k == ast.NODE_TUPLE_INDEX_EXPR {
             cur = pool.a[usize.from(cur)]
@@ -1997,6 +2067,20 @@ pub fn is_place_expr(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, allo
             let base = pool.a[usize.from(cur)]
             if node_tk(sr, base) == sema.TGT_TABLE_COL_FIELD {
                 cur = pool.a[usize.from(pool.a[usize.from(base)])]
+            } else if (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_FIELD_EXPR) and
+                (types.kind_of(sr.types, node_ty(sr, base)) == types.TK_ARRAY) and
+                is_strided_std140_field(sr.types, node_ty(sr, pool.a[usize.from(base)]), pool.names[usize.from(base)]) {
+                var elem_base = sr.types.arrays[usize.from(types.payload_of(sr.types, node_ty(sr, base)))].elem
+                loop {
+                    if types.kind_of(sr.types, elem_base) != types.TK_DISTINCT { break }
+                    elem_base = sr.types.distincts[usize.from(types.payload_of(sr.types, elem_base))].underlying
+                }
+                if types.kind_of(sr.types, elem_base) == types.TK_MAT2 {
+                    return false
+                }
+                cur = pool.a[usize.from(base)]
+            } else if types.is_matrix(sr.types, node_ty(sr, base)) {
+                return false
             } else if types.kind_of(sr.types, node_ty(sr, base)) == types.TK_VIEW_SLICE {
                 return true
             } else {

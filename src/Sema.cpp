@@ -2249,6 +2249,7 @@ private:
     uint32_t m_curFnIdx = std::numeric_limits<uint32_t>::max();
     bool m_inKernel = false;
     bool m_inTestBody = false;
+    bool m_expectBoolVec = false;
 
     void markUsesTasksPool()
     {
@@ -5220,6 +5221,24 @@ private:
         if (name == "u32x4") {
             return m_out.types.internSimdVec(kU32Type, 4);
         }
+        if (name == "boolx2") {
+            return m_out.types.internSimdVec(kBoolType, 2);
+        }
+        if (name == "boolx3") {
+            return m_out.types.internSimdVec(kBoolType, 3);
+        }
+        if (name == "boolx4") {
+            return m_out.types.internSimdVec(kBoolType, 4);
+        }
+        if (name == "mat2") {
+            return kMat2Type;
+        }
+        if (name == "mat3") {
+            return kMat3Type;
+        }
+        if (name == "mat4") {
+            return kMat4Type;
+        }
         if (name == "Sampler2D") {
             return kSampler2DType;
         }
@@ -6950,7 +6969,8 @@ private:
 
     bool isShaderHelperValueType(TypeId ty) const
     {
-        if (ty == kErrorType || ty == kBoolType || ty == kU32Type || ty == kI32Type || ty == kF32Type) {
+        if (ty == kErrorType || ty == kBoolType || ty == kU32Type || ty == kI32Type || ty == kF32Type || ty == kMat2Type
+            || ty == kMat3Type || ty == kMat4Type) {
             return true;
         }
         const TypeKind k = m_out.types.kindOf(ty);
@@ -6959,7 +6979,7 @@ private:
         }
         if (k == TypeKind::SimdVec) {
             const auto& sv = m_out.types.simdVecInfo(ty);
-            return (sv.elem == kU32Type || sv.elem == kI32Type || sv.elem == kF32Type)
+            return (sv.elem == kU32Type || sv.elem == kI32Type || sv.elem == kF32Type || sv.elem == kBoolType)
                 && (sv.lanes == 2U || sv.lanes == 3U || sv.lanes == 4U);
         }
         if (k == TypeKind::Array) {
@@ -7115,7 +7135,8 @@ private:
                      || tk == TargetKind::SamplerGatherCompare || tk == TargetKind::StorageImageLoad
                      || tk == TargetKind::StorageImageStore || tk == TargetKind::StorageImageSize
                      || tk == TargetKind::UniformGet);
-                if (!isKernelAllowedCallTarget(tk) || stageOnlyCall) {
+                if (!isKernelAllowedCallTarget(tk) || stageOnlyCall
+                    || (tk == TargetKind::IntBitOp && !isKernelAllowedIntBitOp(n))) {
                     m_diags.error("E_SEMA_KERNEL_UNSUPPORTED_CALL", m_ast.spans[n],
                                   "shader helper function '" + hname + "' forbids this call");
                 }
@@ -7373,7 +7394,8 @@ private:
         if (depth > 64U) {
             return false;
         }
-        if (ty == kErrorType || ty == kU32Type || ty == kI32Type || ty == kF32Type) {
+        if (ty == kErrorType || ty == kU32Type || ty == kI32Type || ty == kF32Type || ty == kMat2Type || ty == kMat3Type
+            || ty == kMat4Type) {
             return true;
         }
         const TypeKind k = m_out.types.kindOf(ty);
@@ -7421,7 +7443,8 @@ private:
             return false;
         }
         if (ty == kErrorType || ty == kNeverType || ty == kUnitType || ty == kBoolType || ty == kU32Type
-            || ty == kI32Type || ty == kF32Type || ty == kUSizeType) {
+            || ty == kI32Type || ty == kF32Type || ty == kUSizeType || ty == kMat2Type || ty == kMat3Type
+            || ty == kMat4Type) {
             return true;
         }
         const TypeKind k = m_out.types.kindOf(ty);
@@ -7430,7 +7453,7 @@ private:
         }
         if (k == TypeKind::SimdVec) {
             const auto& sv = m_out.types.simdVecInfo(ty);
-            if ((sv.elem == kU32Type || sv.elem == kI32Type || sv.elem == kF32Type)
+            if ((sv.elem == kU32Type || sv.elem == kI32Type || sv.elem == kF32Type || sv.elem == kBoolType)
                 && (sv.lanes == 2U || sv.lanes == 3U || sv.lanes == 4U)) {
                 return true;
             }
@@ -7526,16 +7549,33 @@ private:
         case TargetKind::SimdFloor:
         case TargetKind::SimdCeil:
         case TargetKind::SimdSwizzle:
+        case TargetKind::MatrixNew:
+        case TargetKind::MatrixDiag:
+        case TargetKind::IntBitOp:
             return true;
         default:
             return false;
         }
     }
 
+    bool isKernelAllowedIntBitOp(NodeId callId) const
+    {
+        const TypeId primTarget = m_out.nodeTargets[callId];
+        if (primTarget != kI32Type && primTarget != kU32Type) {
+            return false;
+        }
+        const NodeId callee = m_ast.c[callId];
+        if (callee == kInvalidNode || m_ast.kinds[callee] != NodeKind::FieldExpr) {
+            return false;
+        }
+        const std::string_view mname = m_strings.view(m_ast.names[callee]);
+        return mname == "clz" || mname == "ctz" || mname == "popcnt" || mname == "reverse_bits";
+    }
+
     void validateKernelCallResult(NodeId id, TypeId resTy)
     {
         const TargetKind tk = m_out.nodeTargetKinds[id];
-        if (!isKernelAllowedCallTarget(tk)) {
+        if (!isKernelAllowedCallTarget(tk) || (tk == TargetKind::IntBitOp && !isKernelAllowedIntBitOp(id))) {
             m_diags.error("E_SEMA_KERNEL_UNSUPPORTED_CALL", m_ast.spans[id],
                           "shader functions forbid this function or builtin call");
             return;
@@ -8857,6 +8897,313 @@ private:
             return resTy;
         }
 
+        if (mname == "transpose" || mname == "determinant" || mname == "inverse") {
+            if (c != 1U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'gpu." + std::string(mname) + "' takes 1 matrix argument");
+                checkAllArgsFallback();
+                return (mname == "determinant") ? kF32Type : kErrorType;
+            }
+            const TypeId hint = (mname != "determinant" && m_out.types.isMatrix(expected)) ? expected : kErrorType;
+            const TypeId at = checkExpr(m_ast.a[listItem(s, 0)], hint);
+            if (at == kNeverType) {
+                setNode(id, kNeverType);
+                return kNeverType;
+            }
+            if (at != kErrorType && !m_out.types.isMatrix(at)) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 0)],
+                              "'gpu." + std::string(mname) + "' requires mat2, mat3 or mat4, got '"
+                                  + m_out.types.format(at, m_strings) + "'");
+                return (mname == "determinant") ? kF32Type : kErrorType;
+            }
+            const GpuMathOp op = (mname == "transpose") ? GpuMathOp::Transpose
+                : (mname == "determinant")              ? GpuMathOp::Determinant
+                                                        : GpuMathOp::Inverse;
+            const TypeId resTy = (mname == "determinant") ? kF32Type : at;
+            setNode(id, resTy, TargetKind::GpuMath, static_cast<uint32_t>(op));
+            return resTy;
+        }
+
+        if (mname == "clz" || mname == "ctz" || mname == "popcnt" || mname == "reverse_bits") {
+            if (c != 1U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'gpu." + std::string(mname) + "' takes 1 integer argument");
+                checkAllArgsFallback();
+                return kErrorType;
+            }
+            const TypeId hint = isGpuIntOrVec(expected) ? expected : kU32Type;
+            const TypeId at = checkExpr(m_ast.a[listItem(s, 0)], hint);
+            if (at == kNeverType) {
+                setNode(id, kNeverType);
+                return kNeverType;
+            }
+            if (at != kErrorType && !isGpuIntOrVec(at)) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 0)],
+                              "'gpu." + std::string(mname) + "' requires i32, u32 or 2..4-lane integer vector, got '"
+                                  + m_out.types.format(at, m_strings) + "'");
+                return kErrorType;
+            }
+            const GpuMathOp op = (mname == "clz") ? GpuMathOp::Clz
+                : (mname == "ctz")                ? GpuMathOp::Ctz
+                : (mname == "popcnt")             ? GpuMathOp::Popcnt
+                                                  : GpuMathOp::ReverseBits;
+            setNode(id, at, TargetKind::GpuMath, static_cast<uint32_t>(op));
+            return at;
+        }
+
+        if (mname == "bitfield_extract") {
+            if (c != 3U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'gpu.bitfield_extract' takes 3 arguments (val, offset, count)");
+                checkAllArgsFallback();
+                return kErrorType;
+            }
+            const TypeId hint = isGpuIntOrVec(expected) ? expected : kU32Type;
+            const TypeId vt = checkExpr(m_ast.a[listItem(s, 0)], hint);
+            const TypeId ot = checkExpr(m_ast.a[listItem(s, 1)], kU32Type);
+            const TypeId ct = checkExpr(m_ast.a[listItem(s, 2)], kU32Type);
+            if (vt == kNeverType || ot == kNeverType || ct == kNeverType) {
+                setNode(id, kNeverType);
+                return kNeverType;
+            }
+            if (vt != kErrorType && !isGpuIntOrVec(vt)) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 0)],
+                              "'gpu.bitfield_extract' value requires i32, u32 or 2..4-lane integer vector, got '"
+                                  + m_out.types.format(vt, m_strings) + "'");
+                return kErrorType;
+            }
+            if (ot != kErrorType && ot != kI32Type && ot != kU32Type) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 1)],
+                              "'gpu.bitfield_extract' offset requires i32 or u32, got '"
+                                  + m_out.types.format(ot, m_strings) + "'");
+            }
+            if (ct != kErrorType && ct != kI32Type && ct != kU32Type) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 2)],
+                              "'gpu.bitfield_extract' count requires i32 or u32, got '"
+                                  + m_out.types.format(ct, m_strings) + "'");
+            }
+            setNode(id, vt, TargetKind::GpuMath, static_cast<uint32_t>(GpuMathOp::BitfieldExtract));
+            return vt;
+        }
+
+        if (mname == "bitfield_insert") {
+            if (c != 4U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'gpu.bitfield_insert' takes 4 arguments (base, insert, offset, count)");
+                checkAllArgsFallback();
+                return kErrorType;
+            }
+            const TypeId hint = isGpuIntOrVec(expected) ? expected : kU32Type;
+            const TypeId bt = checkExpr(m_ast.a[listItem(s, 0)], hint);
+            const TypeId it = checkExpr(m_ast.a[listItem(s, 1)], (bt != kErrorType) ? bt : hint);
+            const TypeId ot = checkExpr(m_ast.a[listItem(s, 2)], kU32Type);
+            const TypeId ct = checkExpr(m_ast.a[listItem(s, 3)], kU32Type);
+            if (bt == kNeverType || it == kNeverType || ot == kNeverType || ct == kNeverType) {
+                setNode(id, kNeverType);
+                return kNeverType;
+            }
+            if (bt != kErrorType && !isGpuIntOrVec(bt)) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 0)],
+                              "'gpu.bitfield_insert' base requires i32, u32 or 2..4-lane integer vector, got '"
+                                  + m_out.types.format(bt, m_strings) + "'");
+                return kErrorType;
+            }
+            if (bt != kErrorType) {
+                checkAssignable(bt, it, m_ast.spans[listItem(s, 1)], "'gpu.bitfield_insert' insert");
+            }
+            if (ot != kErrorType && ot != kI32Type && ot != kU32Type) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 2)],
+                              "'gpu.bitfield_insert' offset requires i32 or u32, got '"
+                                  + m_out.types.format(ot, m_strings) + "'");
+            }
+            if (ct != kErrorType && ct != kI32Type && ct != kU32Type) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 3)],
+                              "'gpu.bitfield_insert' count requires i32 or u32, got '"
+                                  + m_out.types.format(ct, m_strings) + "'");
+            }
+            setNode(id, bt, TargetKind::GpuMath, static_cast<uint32_t>(GpuMathOp::BitfieldInsert));
+            return bt;
+        }
+
+        if (mname == "pack_unorm4x8" || mname == "pack_snorm4x8" || mname == "pack_unorm2x16"
+            || mname == "pack_snorm2x16" || mname == "pack_half2x16") {
+            const uint32_t lanes = (mname == "pack_unorm4x8" || mname == "pack_snorm4x8") ? 4U : 2U;
+            const TypeId argExp = m_out.types.internSimdVec(kF32Type, lanes);
+            if (c != 1U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'gpu." + std::string(mname) + "' takes 1 argument");
+                checkAllArgsFallback();
+                return kU32Type;
+            }
+            const TypeId at = checkExpr(m_ast.a[listItem(s, 0)], argExp);
+            if (at == kNeverType) {
+                setNode(id, kNeverType);
+                return kNeverType;
+            }
+            if (at != kErrorType && at != argExp) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 0)],
+                              "'gpu." + std::string(mname) + "' requires '" + m_out.types.format(argExp, m_strings)
+                                  + "', got '" + m_out.types.format(at, m_strings) + "'");
+            }
+            const GpuMathOp op = (mname == "pack_unorm4x8") ? GpuMathOp::PackUnorm4x8
+                : (mname == "pack_snorm4x8")                ? GpuMathOp::PackSnorm4x8
+                : (mname == "pack_unorm2x16")               ? GpuMathOp::PackUnorm2x16
+                : (mname == "pack_snorm2x16")               ? GpuMathOp::PackSnorm2x16
+                                                            : GpuMathOp::PackHalf2x16;
+            setNode(id, kU32Type, TargetKind::GpuMath, static_cast<uint32_t>(op));
+            return kU32Type;
+        }
+
+        if (mname == "unpack_unorm4x8" || mname == "unpack_snorm4x8" || mname == "unpack_unorm2x16"
+            || mname == "unpack_snorm2x16" || mname == "unpack_half2x16") {
+            const uint32_t lanes = (mname == "unpack_unorm4x8" || mname == "unpack_snorm4x8") ? 4U : 2U;
+            const TypeId retTy = m_out.types.internSimdVec(kF32Type, lanes);
+            if (c != 1U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'gpu." + std::string(mname) + "' takes 1 u32 argument");
+                checkAllArgsFallback();
+                return retTy;
+            }
+            const TypeId at = checkExpr(m_ast.a[listItem(s, 0)], kU32Type);
+            if (at == kNeverType) {
+                setNode(id, kNeverType);
+                return kNeverType;
+            }
+            if (at != kErrorType && at != kU32Type) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 0)],
+                              "'gpu." + std::string(mname) + "' requires 'u32', got '"
+                                  + m_out.types.format(at, m_strings) + "'");
+            }
+            const GpuMathOp op = (mname == "unpack_unorm4x8") ? GpuMathOp::UnpackUnorm4x8
+                : (mname == "unpack_snorm4x8")                ? GpuMathOp::UnpackSnorm4x8
+                : (mname == "unpack_unorm2x16")               ? GpuMathOp::UnpackUnorm2x16
+                : (mname == "unpack_snorm2x16")               ? GpuMathOp::UnpackSnorm2x16
+                                                              : GpuMathOp::UnpackHalf2x16;
+            setNode(id, retTy, TargetKind::GpuMath, static_cast<uint32_t>(op));
+            return retTy;
+        }
+
+        if (mname == "select") {
+            if (c != 3U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'gpu.select' takes 3 arguments (cond, a, b)");
+                checkAllArgsFallback();
+                return kErrorType;
+            }
+            const bool expIsVec =
+                (expected != kErrorType && expected != kNeverType && m_out.types.isSimdVec(expected)
+                 && m_out.types.simdVecInfo(expected).lanes >= 2U && m_out.types.simdVecInfo(expected).lanes <= 4U);
+            const TypeId condHint = expIsVec
+                ? m_out.types.internSimdVec(kBoolType, m_out.types.simdVecInfo(expected).lanes)
+                : ((expected == kErrorType) ? kErrorType : kBoolType);
+            const bool prevExpect = m_expectBoolVec;
+            m_expectBoolVec = (expected == kErrorType || expIsVec);
+            const TypeId ct = checkExpr(m_ast.a[listItem(s, 0)], condHint);
+            m_expectBoolVec = prevExpect;
+            const TypeId at = checkExpr(m_ast.a[listItem(s, 1)], expected);
+            const TypeId bt = checkExpr(m_ast.a[listItem(s, 2)], (at != kErrorType) ? at : expected);
+            const bool aIsVec = (at != kErrorType && at != kNeverType && m_out.types.isSimdVec(at)
+                                 && m_out.types.simdVecInfo(at).lanes >= 2U && m_out.types.simdVecInfo(at).lanes <= 4U);
+            if (ct == kNeverType || at == kNeverType || bt == kNeverType) {
+                setNode(id, kNeverType);
+                return kNeverType;
+            }
+            auto isGpuSelectValTy = [&](TypeId t) -> bool {
+                if (t == kF32Type || t == kI32Type || t == kU32Type || t == kBoolType || m_out.types.isMatrix(t)) {
+                    return true;
+                }
+                if (m_out.types.isSimdVec(t)) {
+                    const auto& sv = m_out.types.simdVecInfo(t);
+                    return (sv.elem == kF32Type || sv.elem == kI32Type || sv.elem == kU32Type || sv.elem == kBoolType)
+                        && (sv.lanes >= 2U && sv.lanes <= 4U);
+                }
+                return false;
+            };
+            if (at != kErrorType && !isGpuSelectValTy(at)) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 1)],
+                              "'gpu.select' requires shader scalar, vector or matrix operands, got '"
+                                  + m_out.types.format(at, m_strings) + "'");
+                return kErrorType;
+            }
+            if (at != kErrorType) {
+                checkAssignable(at, bt, m_ast.spans[listItem(s, 2)], "'gpu.select' second value");
+            }
+            if (ct != kErrorType) {
+                if (aIsVec) {
+                    const uint32_t lanes = m_out.types.simdVecInfo(at).lanes;
+                    const bool okCond =
+                        (ct == kBoolType) || (m_out.types.isBoolVec(ct) && m_out.types.simdVecInfo(ct).lanes == lanes);
+                    if (!okCond) {
+                        m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 0)],
+                                      "'gpu.select' condition requires 'bool' or 'vec[bool, " + std::to_string(lanes)
+                                          + "]', got '" + m_out.types.format(ct, m_strings) + "'");
+                    }
+                } else if (ct != kBoolType) {
+                    m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 0)],
+                                  "'gpu.select' condition requires 'bool' for scalar/matrix values, got '"
+                                      + m_out.types.format(ct, m_strings) + "'");
+                }
+            }
+            setNode(id, at, TargetKind::GpuMath, static_cast<uint32_t>(GpuMathOp::Select));
+            return at;
+        }
+
+        if (mname == "any" || mname == "all") {
+            if (c != 1U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'gpu." + std::string(mname) + "' takes 1 bool vector argument");
+                checkAllArgsFallback();
+                return kBoolType;
+            }
+            const bool prevExpect = m_expectBoolVec;
+            m_expectBoolVec = true;
+            const TypeId at = checkExpr(m_ast.a[listItem(s, 0)], kErrorType);
+            m_expectBoolVec = prevExpect;
+            if (at == kNeverType) {
+                setNode(id, kNeverType);
+                return kNeverType;
+            }
+            if (at != kErrorType
+                && !(m_out.types.isBoolVec(at) && m_out.types.simdVecInfo(at).lanes >= 2U
+                     && m_out.types.simdVecInfo(at).lanes <= 4U)) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 0)],
+                              "'gpu." + std::string(mname) + "' requires boolx2, boolx3 or boolx4, got '"
+                                  + m_out.types.format(at, m_strings) + "'");
+            }
+            const GpuMathOp op = (mname == "any") ? GpuMathOp::Any : GpuMathOp::All;
+            setNode(id, kBoolType, TargetKind::GpuMath, static_cast<uint32_t>(op));
+            return kBoolType;
+        }
+
+        if (mname == "isnan" || mname == "isinf") {
+            if (c != 1U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                              "'gpu." + std::string(mname) + "' takes 1 argument");
+                checkAllArgsFallback();
+                return kBoolType;
+            }
+            const TypeId hint = (m_out.types.isBoolVec(expected) && m_out.types.simdVecInfo(expected).lanes >= 2U
+                                 && m_out.types.simdVecInfo(expected).lanes <= 4U)
+                ? m_out.types.internSimdVec(kF32Type, m_out.types.simdVecInfo(expected).lanes)
+                : kF32Type;
+            const TypeId at = checkExpr(m_ast.a[listItem(s, 0)], hint);
+            if (at == kNeverType) {
+                setNode(id, kNeverType);
+                return kNeverType;
+            }
+            if (at != kErrorType && !isGpuFloatOrVec(at)) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[listItem(s, 0)],
+                              "'gpu." + std::string(mname) + "' requires f32 or f32 vector, got '"
+                                  + m_out.types.format(at, m_strings) + "'");
+                return kBoolType;
+            }
+            const TypeId resTy = (at != kErrorType && m_out.types.isSimdVec(at))
+                ? m_out.types.internSimdVec(kBoolType, m_out.types.simdVecInfo(at).lanes)
+                : kBoolType;
+            const GpuMathOp op = (mname == "isnan") ? GpuMathOp::IsNan : GpuMathOp::IsInf;
+            setNode(id, resTy, TargetKind::GpuMath, static_cast<uint32_t>(op));
+            return resTy;
+        }
+
         m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[id], "unknown 'gpu' intrinsic '" + std::string(mname) + "'");
         checkAllArgsFallback();
         return kErrorType;
@@ -9141,12 +9488,12 @@ private:
         return false;
     }
 
-    bool isStridedStd140ArrayField(NodeId expr) const
+    bool isDirectStridedStd140Field(NodeId fieldExpr) const
     {
-        if (expr == kInvalidNode || m_ast.kinds[expr] != NodeKind::FieldExpr) {
+        if (fieldExpr == kInvalidNode || m_ast.kinds[fieldExpr] != NodeKind::FieldExpr) {
             return false;
         }
-        const NodeId base = m_ast.a[expr];
+        const NodeId base = m_ast.a[fieldExpr];
         if (base == kInvalidNode || base >= m_out.nodeTypes.size()) {
             return false;
         }
@@ -9161,11 +9508,58 @@ private:
         if (!sl.valid) {
             return false;
         }
-        const SymId fname = m_ast.names[expr];
+        const SymId fname = m_ast.names[fieldExpr];
         for (size_t i = 0; i < si.fields.size() && i < sl.fields.size(); ++i) {
             if (si.fields[i].name == fname) {
-                return sl.fields[i].isStridedStd140Array;
+                return sl.fields[i].isStridedStd140Array || sl.fields[i].isStridedStd140Matrix;
             }
+        }
+        return false;
+    }
+
+    bool isStridedStd140ArrayField(NodeId expr) const
+    {
+        NodeId cur = expr;
+        while (cur != kInvalidNode) {
+            const NodeKind nk = m_ast.kinds[cur];
+            if (nk == NodeKind::IndexExpr) {
+                const NodeId base = m_ast.a[cur];
+                if (base == kInvalidNode || base >= m_out.nodeTypes.size()) {
+                    return false;
+                }
+                TypeId bt = m_out.nodeTypes[base];
+                while (m_out.types.kindOf(bt) == TypeKind::Distinct) {
+                    bt = m_out.types.distinctInfo(bt).underlying;
+                }
+                if (m_out.types.kindOf(bt) == TypeKind::Array && isDirectStridedStd140Field(base)) {
+                    TypeId elem = m_out.types.arrayInfo(bt).elem;
+                    while (m_out.types.kindOf(elem) == TypeKind::Distinct) {
+                        elem = m_out.types.distinctInfo(elem).underlying;
+                    }
+                    if (m_out.types.kindOf(elem) == TypeKind::Mat2) {
+                        return true;
+                    }
+                    cur = m_ast.a[base];
+                    continue;
+                }
+                if (m_out.types.isMatrix(bt)) {
+                    return true;
+                }
+                cur = base;
+                continue;
+            }
+            if (nk == NodeKind::FieldExpr) {
+                if (isDirectStridedStd140Field(cur)) {
+                    return true;
+                }
+                cur = m_ast.a[cur];
+                continue;
+            }
+            if (nk == NodeKind::TupleIndexExpr) {
+                cur = m_ast.a[cur];
+                continue;
+            }
+            return false;
         }
         return false;
     }
@@ -17930,7 +18324,30 @@ private:
         if (id == kInvalidNode) {
             return kErrorType;
         }
-        switch (m_ast.kinds[id]) {
+        struct ExpectBoolVecScope
+        {
+            bool& flag;
+            bool prev;
+            ~ExpectBoolVecScope()
+            {
+                flag = prev;
+            }
+        };
+        const ExpectBoolVecScope boolVecScope{m_expectBoolVec, m_expectBoolVec};
+        const NodeKind exprKind = m_ast.kinds[id];
+        const bool keepBoolVec =
+            (exprKind == NodeKind::UnaryExpr && static_cast<TokenKind>(m_ast.c[id]) == TokenKind::Bang)
+            || (exprKind == NodeKind::BinaryExpr
+                && (static_cast<TokenKind>(m_ast.c[id]) == TokenKind::KwAnd
+                    || static_cast<TokenKind>(m_ast.c[id]) == TokenKind::KwOr
+                    || static_cast<TokenKind>(m_ast.c[id]) == TokenKind::Amp
+                    || static_cast<TokenKind>(m_ast.c[id]) == TokenKind::Pipe
+                    || static_cast<TokenKind>(m_ast.c[id]) == TokenKind::EqEq
+                    || static_cast<TokenKind>(m_ast.c[id]) == TokenKind::BangEq));
+        if (!keepBoolVec) {
+            m_expectBoolVec = false;
+        }
+        switch (exprKind) {
         case NodeKind::LiteralExpr: {
             const auto tk = static_cast<TokenKind>(m_ast.c[id]);
             const std::string_view text = m_strings.view(m_ast.names[id]);
@@ -18131,7 +18548,11 @@ private:
         case NodeKind::UnaryExpr: {
             const auto op = static_cast<TokenKind>(m_ast.c[id]);
             const NodeId operand = m_ast.a[id];
-            const TypeId ot = checkExpr(operand, (op == TokenKind::Bang) ? kBoolType : expected);
+            const TypeId unaryHint = (op == TokenKind::Bang)
+                ? ((m_out.types.isBoolVec(expected) || (expected == kErrorType && m_expectBoolVec)) ? expected
+                                                                                                    : kBoolType)
+                : expected;
+            const TypeId ot = checkExpr(operand, unaryHint);
             if (ot == kErrorType) {
                 return kErrorType;
             }
@@ -18140,11 +18561,19 @@ private:
                 return kNeverType;
             }
             if (op == TokenKind::Bang) {
+                if (m_out.types.isBoolVec(ot)) {
+                    setNode(id, ot);
+                    return ot;
+                }
                 checkAssignable(kBoolType, ot, m_ast.spans[operand], "logical negation");
                 setNode(id, kBoolType);
                 return kBoolType;
             }
             if (op == TokenKind::Minus) {
+                if (m_out.types.isMatrix(ot)) {
+                    setNode(id, ot);
+                    return ot;
+                }
                 if (m_out.types.isSimdVec(ot)) {
                     const TypeId elem = m_out.types.simdVecInfo(ot).elem;
                     if (m_out.types.isFloat(elem)) {
@@ -18811,7 +19240,7 @@ private:
                                   "descriptor array index requires 'u32' or 'i32', got '"
                                       + m_out.types.format(it, m_strings) + "'");
                 }
-            } else if (!(m_inKernel && it == kU32Type)) {
+            } else if (!(m_inKernel && it == kU32Type) && !(m_out.types.isMatrix(bt) && it == kU32Type)) {
                 checkAssignable(kUSizeType, it, m_ast.spans[idxNode], "index expression");
             }
             if (bt == kNeverType) {
@@ -18824,6 +19253,8 @@ private:
                     elemTy = m_out.types.arrayInfo(bt).elem;
                 } else if (m_out.types.kindOf(bt) == TypeKind::SimdVec) {
                     elemTy = m_out.types.simdVecInfo(bt).elem;
+                } else if (m_out.types.isMatrix(bt)) {
+                    elemTy = m_out.types.internSimdVec(kF32Type, m_out.types.matrixDim(bt));
                 } else if (m_out.types.kindOf(bt) == TypeKind::ViewSlice) {
                     elemTy = m_out.types.viewSliceInfo(bt).elem;
                 } else if (m_out.types.kindOf(bt) == TypeKind::Vec) {
@@ -18948,10 +19379,13 @@ private:
              || op == TokenKind::PlusPipe || op == TokenKind::MinusPipe);
 
         if (isLogic) {
-            const TypeId lt = checkExpr(lhs, kBoolType);
+            const TypeId logicHint =
+                (m_out.types.isBoolVec(expected) || (expected == kErrorType && m_expectBoolVec)) ? expected : kBoolType;
+            const TypeId lt = checkExpr(lhs, logicHint);
             const std::vector<uint8_t> beforeRhs = m_moved;
             const size_t outerLimit = m_out.locals.size();
-            const TypeId rt = checkExpr(rhs, kBoolType);
+            const TypeId rhsHint = m_out.types.isBoolVec(lt) ? lt : logicHint;
+            const TypeId rt = checkExpr(rhs, rhsHint);
             if (rt != kNeverType) {
                 checkLinearBranchAgreement(beforeRhs, m_moved, outerLimit, m_ast.spans[id], "logical operator");
                 std::vector<uint8_t> merged = beforeRhs;
@@ -18960,34 +19394,109 @@ private:
             } else {
                 restoreMovedPrefix(beforeRhs);
             }
+            if (m_out.types.isBoolVec(lt) || m_out.types.isBoolVec(rt)) {
+                const TypeId vecBoolTy = m_out.types.isBoolVec(lt) ? lt : rt;
+                checkAssignable(vecBoolTy, lt, m_ast.spans[lhs], "logical operator");
+                checkAssignable(vecBoolTy, rt, m_ast.spans[rhs], "logical operator");
+                setNode(id, (lt == kNeverType || rt == kNeverType) ? kNeverType : vecBoolTy);
+                return m_out.nodeTypes[id];
+            }
             checkAssignable(kBoolType, lt, m_ast.spans[lhs], "logical operator");
             checkAssignable(kBoolType, rt, m_ast.spans[rhs], "logical operator");
             setNode(id, (lt == kNeverType) ? kNeverType : kBoolType);
             return m_out.nodeTypes[id];
         }
 
+        const bool bitLogicBoolVecHint = (op == TokenKind::Amp || op == TokenKind::Pipe)
+            && ((lhs != kInvalidNode && m_ast.kinds[lhs] == NodeKind::BinaryExpr
+                 && (static_cast<TokenKind>(m_ast.c[lhs]) == TokenKind::EqEq
+                     || static_cast<TokenKind>(m_ast.c[lhs]) == TokenKind::BangEq))
+                || (rhs != kInvalidNode && m_ast.kinds[rhs] == NodeKind::BinaryExpr
+                    && (static_cast<TokenKind>(m_ast.c[rhs]) == TokenKind::EqEq
+                        || static_cast<TokenKind>(m_ast.c[rhs]) == TokenKind::BangEq)));
         const TypeId opHint = isCmp ? kErrorType : expected;
         const bool lhsUntyped = isUnsuffixedIntLit(lhs) || isUnsuffixedFloatLit(lhs)
             || (lhs != kInvalidNode && m_ast.kinds[lhs] == NodeKind::DotVariantExpr);
         const bool rhsUntyped = isUnsuffixedIntLit(rhs) || isUnsuffixedFloatLit(rhs);
         TypeId lt = kErrorType;
         TypeId rt = kErrorType;
+        const bool prevExpectBoolVec = m_expectBoolVec;
+        if (isCmp) {
+            m_expectBoolVec = false;
+        } else if (bitLogicBoolVecHint) {
+            m_expectBoolVec = true;
+        }
         if (lhsUntyped && !rhsUntyped) {
             rt = checkExpr(rhs, opHint);
             TypeId lhsHint = (rt == kNeverType) ? opHint : rt;
-            if (op == TokenKind::Star && m_out.types.isSimdVec(rt)
-                && m_out.types.isFloat(m_out.types.simdVecInfo(rt).elem)) {
-                lhsHint = m_out.types.simdVecInfo(rt).elem;
+            if (op == TokenKind::Star
+                && ((m_out.types.isSimdVec(rt) && m_out.types.isFloat(m_out.types.simdVecInfo(rt).elem))
+                    || m_out.types.isMatrix(rt))) {
+                lhsHint = m_out.types.isMatrix(rt) ? kF32Type : m_out.types.simdVecInfo(rt).elem;
             }
             lt = checkExpr(lhs, lhsHint);
         } else {
             lt = checkExpr(lhs, opHint);
             TypeId rhsHint = isShift ? kU32Type : ((lt == kNeverType) ? opHint : lt);
-            if (op == TokenKind::Star && m_out.types.isSimdVec(lt)
-                && m_out.types.isFloat(m_out.types.simdVecInfo(lt).elem) && rhsUntyped) {
-                rhsHint = m_out.types.simdVecInfo(lt).elem;
+            if (op == TokenKind::Star && rhsUntyped
+                && ((m_out.types.isSimdVec(lt) && m_out.types.isFloat(m_out.types.simdVecInfo(lt).elem))
+                    || m_out.types.isMatrix(lt))) {
+                rhsHint = m_out.types.isMatrix(lt) ? kF32Type : m_out.types.simdVecInfo(lt).elem;
             }
             rt = checkExpr(rhs, rhsHint);
+        }
+        m_expectBoolVec = prevExpectBoolVec;
+
+        // Matrix multiplication: matN * matN, matN * f32xN, f32xN * matN, matN * f32, f32 * matN.
+        if (op == TokenKind::Star && lt != kErrorType && rt != kErrorType && lt != kNeverType && rt != kNeverType
+            && (m_out.types.isMatrix(lt) || m_out.types.isMatrix(rt))) {
+            if (m_out.types.isMatrix(lt) && m_out.types.isMatrix(rt)) {
+                if (lt != rt) {
+                    m_diags.error("E_SEMA_BINARY_OP", m_ast.spans[id],
+                                  "matrix multiplication dimension mismatch: cannot multiply '"
+                                      + m_out.types.format(lt, m_strings) + "' by '" + m_out.types.format(rt, m_strings)
+                                      + "'");
+                    return kErrorType;
+                }
+                setNode(id, lt);
+                return lt;
+            }
+            if (m_out.types.isMatrix(lt) && m_out.types.isSimdVec(rt)) {
+                const uint32_t dim = m_out.types.matrixDim(lt);
+                const auto& sv = m_out.types.simdVecInfo(rt);
+                if (sv.elem != kF32Type || sv.lanes != dim) {
+                    m_diags.error("E_SEMA_BINARY_OP", m_ast.spans[id],
+                                  "matrix-vector multiplication requires 'f32x" + std::to_string(dim) + "', got '"
+                                      + m_out.types.format(rt, m_strings) + "'");
+                    return kErrorType;
+                }
+                setNode(id, rt);
+                return rt;
+            }
+            if (m_out.types.isSimdVec(lt) && m_out.types.isMatrix(rt)) {
+                const uint32_t dim = m_out.types.matrixDim(rt);
+                const auto& sv = m_out.types.simdVecInfo(lt);
+                if (sv.elem != kF32Type || sv.lanes != dim) {
+                    m_diags.error("E_SEMA_BINARY_OP", m_ast.spans[id],
+                                  "vector-matrix multiplication requires 'f32x" + std::to_string(dim) + "', got '"
+                                      + m_out.types.format(lt, m_strings) + "'");
+                    return kErrorType;
+                }
+                setNode(id, lt);
+                return lt;
+            }
+            if (m_out.types.isMatrix(lt) && rt == kF32Type) {
+                setNode(id, lt);
+                return lt;
+            }
+            if (lt == kF32Type && m_out.types.isMatrix(rt)) {
+                setNode(id, rt);
+                return rt;
+            }
+            m_diags.error("E_SEMA_BINARY_OP", m_ast.spans[id],
+                          "cannot multiply '" + m_out.types.format(lt, m_strings) + "' by '"
+                              + m_out.types.format(rt, m_strings) + "'");
+            return kErrorType;
         }
 
         // Float SIMD vector * scalar and scalar * vector.
@@ -19043,17 +19552,50 @@ private:
         }
 
         const TypeId checkTy = (lt != kNeverType && lt != kErrorType) ? lt : rt;
+        TypeId vecCmpResTy = kErrorType;
         if (checkTy != kNeverType && checkTy != kErrorType) {
-            if (m_out.types.isSimdVec(checkTy)) {
-                const TypeId elem = m_out.types.simdVecInfo(checkTy).elem;
-                const bool isFloatVec = m_out.types.isFloat(elem);
-                if (op == TokenKind::EqEq || op == TokenKind::BangEq) {
-                    // Valid for all SIMD vectors.
-                } else if (isCmp) {
+            if (m_out.types.isMatrix(checkTy)) {
+                if (op != TokenKind::Plus && op != TokenKind::Minus && op != TokenKind::EqEq
+                    && op != TokenKind::BangEq) {
                     m_diags.error("E_SEMA_BINARY_OP", m_ast.spans[id],
-                                  "ordered comparison is not supported on SIMD vector '"
+                                  "operator '" + std::string(tokenKindName(op)) + "' is not supported on matrix '"
                                       + m_out.types.format(checkTy, m_strings) + "'");
-                    return kBoolType;
+                    return kErrorType;
+                }
+            } else if (m_out.types.isSimdVec(checkTy)) {
+                const SimdVecInfo sv = m_out.types.simdVecInfo(checkTy);
+                const TypeId elem = sv.elem;
+                const bool isBoolV = (elem == kBoolType);
+                const bool isFloatVec = m_out.types.isFloat(elem);
+                const bool isGpuVecCmp =
+                    (sv.lanes >= 2U && sv.lanes <= 4U) && (elem == kF32Type || elem == kI32Type || elem == kU32Type);
+                if (isBoolV) {
+                    if (op == TokenKind::EqEq || op == TokenKind::BangEq) {
+                        if (expected != kBoolType) {
+                            vecCmpResTy = checkTy;
+                        }
+                    } else if (op != TokenKind::Amp && op != TokenKind::Pipe) {
+                        m_diags.error("E_SEMA_BINARY_OP", m_ast.spans[id],
+                                      "operator '" + std::string(tokenKindName(op))
+                                          + "' is not supported on bool vector '"
+                                          + m_out.types.format(checkTy, m_strings) + "'");
+                        return kErrorType;
+                    }
+                } else if (op == TokenKind::EqEq || op == TokenKind::BangEq) {
+                    if (isGpuVecCmp
+                        && ((m_out.types.isBoolVec(expected) && m_out.types.simdVecInfo(expected).lanes == sv.lanes)
+                            || (expected == kErrorType && m_expectBoolVec))) {
+                        vecCmpResTy = m_out.types.internSimdVec(kBoolType, sv.lanes);
+                    }
+                } else if (isCmp) {
+                    if (isGpuVecCmp) {
+                        vecCmpResTy = m_out.types.internSimdVec(kBoolType, sv.lanes);
+                    } else {
+                        m_diags.error("E_SEMA_BINARY_OP", m_ast.spans[id],
+                                      "ordered comparison is not supported on SIMD vector '"
+                                          + m_out.types.format(checkTy, m_strings) + "'");
+                        return kBoolType;
+                    }
                 } else if (isFloatVec) {
                     if (op != TokenKind::Plus && op != TokenKind::Minus && op != TokenKind::Star
                         && op != TokenKind::Slash) {
@@ -19144,7 +19686,7 @@ private:
             setNode(id, kNeverType);
             return kNeverType;
         }
-        const TypeId resTy = isCmp ? kBoolType : lt;
+        const TypeId resTy = (vecCmpResTy != kErrorType) ? vecCmpResTy : (isCmp ? kBoolType : lt);
         setNode(id, resTy);
         return resTy;
     }
@@ -20817,7 +21359,7 @@ private:
                             elemU = m_out.types.distinctInfo(elemU).underlying;
                         }
                         const TypeKind ek = m_out.types.kindOf(elemU);
-                        if (ek != TypeKind::F32 && ek != TypeKind::I32 && ek != TypeKind::U32) {
+                        if (ek != TypeKind::F32 && ek != TypeKind::I32 && ek != TypeKind::U32 && ek != TypeKind::Bool) {
                             ok = false;
                         }
                     }
@@ -21235,6 +21777,58 @@ private:
         }
         const TypeId res = diverged ? kNeverType : vecTy;
         setNode(callId, res, TargetKind::SimdNew, vecTy);
+        return res;
+    }
+
+    TypeId checkMatrixCtorCall(NodeId callId, TypeId matTy, std::string_view typeLabel, std::string_view methodName,
+                               uint32_t s, uint32_t c)
+    {
+        const uint32_t dim = m_out.types.matrixDim(matTy);
+        const TypeId colTy = m_out.types.internSimdVec(kF32Type, dim);
+        if (methodName == "diag") {
+            if (c != 1U) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[callId],
+                              "'" + std::string(typeLabel) + ".diag' takes 1 f32 argument");
+                return matTy;
+            }
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const TypeId at = checkExpr(argExpr, kF32Type);
+            checkAssignable(kF32Type, at, m_ast.spans[argExpr], "matrix diagonal");
+            const TypeId res = (at == kNeverType) ? kNeverType : matTy;
+            setNode(callId, res, TargetKind::MatrixDiag, matTy);
+            return res;
+        }
+        const std::string label = methodName.empty()
+            ? ("'" + std::string(typeLabel) + "' constructor")
+            : ("'" + std::string(typeLabel) + "." + std::string(methodName) + "'");
+        if (c == 1U) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const TypeId at = checkExpr(argExpr, kF32Type);
+            checkAssignable(kF32Type, at, m_ast.spans[argExpr], "matrix diagonal");
+            const TypeId res = (at == kNeverType) ? kNeverType : matTy;
+            setNode(callId, res, TargetKind::MatrixDiag, matTy);
+            return res;
+        }
+        if (c != dim) {
+            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[callId],
+                          label + " expects 1 scalar or " + std::to_string(dim) + " column arguments, got "
+                              + std::to_string(c));
+            for (uint32_t i = 0; i < c; ++i) {
+                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+            }
+            return matTy;
+        }
+        bool diverged = false;
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId argExpr = m_ast.a[listItem(s, i)];
+            const TypeId at = checkExpr(argExpr, colTy);
+            if (at == kNeverType) {
+                diverged = true;
+            }
+            checkAssignable(colTy, at, m_ast.spans[argExpr], "matrix column");
+        }
+        const TypeId res = diverged ? kNeverType : matTy;
+        setNode(callId, res, TargetKind::MatrixNew, matTy);
         return res;
     }
 
@@ -26716,6 +27310,9 @@ private:
             if (bk == TypeKind::Vec) {
                 return m_out.types.vecInfo(baseTy).elem;
             }
+            if (m_out.types.isMatrix(baseTy)) {
+                return m_out.types.internSimdVec(kF32Type, m_out.types.matrixDim(baseTy));
+            }
             return kErrorType;
         }
         default:
@@ -27346,6 +27943,10 @@ private:
             const std::string_view sv = m_strings.view(name);
             if (sv == "div_or" || sv == "rem_or") {
                 return checkDivOrRemOrCall(id, sv == "rem_or", s, c, expected);
+            }
+            if (sv == "mat2" || sv == "mat3" || sv == "mat4") {
+                const TypeId matTy = (sv == "mat2") ? kMat2Type : ((sv == "mat3") ? kMat3Type : kMat4Type);
+                return checkMatrixCtorCall(id, matTy, sv, "", s, c);
             }
             if (sv == "mem_swap" || sv == "mem_replace") {
                 return checkMemIntrinsicCall(id, sv == "mem_swap", s, c);
@@ -28678,6 +29279,11 @@ private:
                 }
 
                 const TypeId primTarget = resolveBuiltinTypeName(qname);
+                if (primTarget != kErrorType && m_out.types.isMatrix(primTarget)) {
+                    if (mname == "new" || mname == "diag") {
+                        return checkMatrixCtorCall(id, primTarget, qname, mname, s, c);
+                    }
+                }
                 if (primTarget != kErrorType && m_out.types.isSimdVec(primTarget)) {
                     if (mname == "new" || mname == "splat") {
                         return checkSimdCtorCall(id, primTarget, qname, mname, s, c);

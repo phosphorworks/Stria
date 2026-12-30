@@ -2384,6 +2384,14 @@ fn emit_stmt(
                 return String.from_str("((stria_unit){0})")
             }
         }
+        if try_emit_matrix_or_strided_assign(inout em, pool, sr, rm, sm, strings, lhs, rhs, inout dst, ind, inout diags) {
+            if root_mut != 0u32 {
+                native_bce.bce_invalidate_local(inout em.bce, root_mut)
+            } else if !native_bce.bce_is_indexed_place(pool, lhs) {
+                native_bce.bce_clear(inout em.bce)
+            }
+            return String.from_str("((stria_unit){0})")
+        }
         let lval = emit_place(inout em, pool, sr, rm, sm, strings, lhs, inout dst, ind, false, inout diags)
         if (lhs_ty == types.TY_NEVER) or String.is_empty(lval) { return String.new() }
         let p_tmp = emit_c_model.fresh_tmp(inout em)
@@ -2803,6 +2811,262 @@ fn emit_stmt(
     String.from_str("((stria_unit){0})")
 }
 
+fn is_strided_std140_mat2_array_field(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    field_node: u32,
+) -> (bool, u64, String) needs Alloc {
+    if (field_node == ast.INVALID_NODE) or (pool.kinds[usize.from(field_node)] != ast.NODE_FIELD_EXPR) {
+        return (false, 0u64, String.new())
+    }
+    let fty = emit_c_model.node_ty(sr, field_node)
+    if types.kind_of(sr.types, fty) != types.TK_ARRAY {
+        return (false, 0u64, String.new())
+    }
+    if emit_c_model.is_strided_std140_field_kind(sr.types, emit_c_model.node_ty(sr, pool.a[usize.from(field_node)]), pool.names[usize.from(field_node)]) != 1u8 {
+        return (false, 0u64, String.new())
+    }
+    let ai = sr.types.arrays[usize.from(types.payload_of(sr.types, fty))]
+    var elem_base = ai.elem
+    var elem_unwrap = String.new()
+    loop {
+        if types.kind_of(sr.types, elem_base) != types.TK_DISTINCT { break }
+        String.push_str(inout elem_unwrap, ".v")
+        elem_base = sr.types.distincts[usize.from(types.payload_of(sr.types, elem_base))].underlying
+    }
+    if types.kind_of(sr.types, elem_base) != types.TK_MAT2 {
+        return (false, 0u64, String.new())
+    }
+    (true, ai.length, elem_unwrap)
+}
+
+fn emit_matrix_c_base_for_assign(
+    inout em: emit_c_model.Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
+    in strings: intern.StringInterner,
+    mat_node: u32,
+    inout dst: String,
+    ind: u32,
+    inout diags: diag.DiagBag,
+) -> (String, String, bool) needs Alloc {
+    if (mat_node != ast.INVALID_NODE) and (pool.kinds[usize.from(mat_node)] == ast.NODE_FIELD_EXPR) {
+        let st_node = pool.a[usize.from(mat_node)]
+        let st_ty = emit_c_model.node_ty(sr, st_node)
+        if emit_c_model.is_strided_std140_field_kind(sr.types, st_ty, pool.names[usize.from(mat_node)]) == 2u8 {
+            let sb = emit_place(inout em, pool, sr, rm, sm, strings, st_node, inout dst, ind, false, inout diags)
+            if (st_ty == types.TY_NEVER) or String.is_empty(sb) {
+                return (String.new(), String.new(), true)
+            }
+            let s_ptr = emit_c_model.fresh_tmp(inout em)
+            let sct = emit_c_model.c_type(sr.types, strings, st_ty)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{}* {} = &({});\n", String.as_str(sct), String.as_str(s_ptr), String.as_str(sb)))
+            let fnm = intern.get(strings, pool.names[usize.from(mat_node)])
+            let sil = String.fmt("(void){};", String.as_str(s_ptr))
+            return (String.fmt("{}->f_{}.c", String.as_str(s_ptr), fnm), sil, false)
+        }
+    }
+    if (mat_node != ast.INVALID_NODE) and (pool.kinds[usize.from(mat_node)] == ast.NODE_INDEX_EXPR) {
+        let arr_field = pool.a[usize.from(mat_node)]
+        let info = is_strided_std140_mat2_array_field(pool, sr, arr_field)
+        if info.0 {
+            let st_node = pool.a[usize.from(arr_field)]
+            let st_ty = emit_c_model.node_ty(sr, st_node)
+            let sb = emit_place(inout em, pool, sr, rm, sm, strings, st_node, inout dst, ind, false, inout diags)
+            if (st_ty == types.TY_NEVER) or String.is_empty(sb) {
+                return (String.new(), String.new(), true)
+            }
+            let s_ptr = emit_c_model.fresh_tmp(inout em)
+            let sct = emit_c_model.c_type(sr.types, strings, st_ty)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{}* {} = &({});\n", String.as_str(sct), String.as_str(s_ptr), String.as_str(sb)))
+            let a_idx_node = pool.b[usize.from(mat_node)]
+            let a_idx = emit_expr(inout em, pool, sr, rm, sm, strings, a_idx_node, inout dst, ind, inout diags)
+            if (emit_c_model.node_ty(sr, a_idx_node) == types.TY_NEVER) or String.is_empty(a_idx) {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(s_ptr)))
+                return (String.new(), String.new(), true)
+            }
+            let ai_tmp = emit_c_model.fresh_tmp(inout em)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("size_t {} = stria_bounds_check({}, {}u);\n", String.as_str(ai_tmp), String.as_str(a_idx), info.1))
+            let fnm = intern.get(strings, pool.names[usize.from(arr_field)])
+            let sil = String.fmt("(void){}; (void){};", String.as_str(s_ptr), String.as_str(ai_tmp))
+            return (String.fmt("{}->f_{}[{}].c", String.as_str(s_ptr), fnm, String.as_str(ai_tmp)), sil, false)
+        }
+    }
+    let mt = emit_c_model.node_ty(sr, mat_node)
+    let mb = emit_place(inout em, pool, sr, rm, sm, strings, mat_node, inout dst, ind, false, inout diags)
+    if (mt == types.TY_NEVER) or String.is_empty(mb) {
+        return (String.new(), String.new(), true)
+    }
+    let m_ptr = emit_c_model.fresh_tmp(inout em)
+    let mct = emit_c_model.c_type(sr.types, strings, mt)
+    emit_c_model.push_indent(inout dst, ind)
+    emit_c_model.push_owned(inout dst, String.fmt("{}* {} = &({});\n", String.as_str(mct), String.as_str(m_ptr), String.as_str(mb)))
+    let sil = String.fmt("(void){};", String.as_str(m_ptr))
+    (String.fmt("{}->c", String.as_str(m_ptr)), sil, false)
+}
+
+fn try_emit_matrix_or_strided_assign(
+    inout em: emit_c_model.Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
+    in strings: intern.StringInterner,
+    lhs: u32,
+    rhs: u32,
+    inout dst: String,
+    ind: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    if lhs == ast.INVALID_NODE { return false }
+    let rhs_ty = emit_c_model.node_ty(sr, rhs)
+    let lk = pool.kinds[usize.from(lhs)]
+    if lk == ast.NODE_INDEX_EXPR {
+        let base = pool.a[usize.from(lhs)]
+        let info = is_strided_std140_mat2_array_field(pool, sr, base)
+        if info.0 {
+            let st_node = pool.a[usize.from(base)]
+            let st_ty = emit_c_model.node_ty(sr, st_node)
+            let sb = emit_place(inout em, pool, sr, rm, sm, strings, st_node, inout dst, ind, false, inout diags)
+            if (st_ty == types.TY_NEVER) or String.is_empty(sb) { return true }
+            let s_ptr = emit_c_model.fresh_tmp(inout em)
+            let sct = emit_c_model.c_type(sr.types, strings, st_ty)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{}* {} = &({});\n", String.as_str(sct), String.as_str(s_ptr), String.as_str(sb)))
+            let idx_node = pool.b[usize.from(lhs)]
+            let iv = emit_expr(inout em, pool, sr, rm, sm, strings, idx_node, inout dst, ind, inout diags)
+            if (emit_c_model.node_ty(sr, idx_node) == types.TY_NEVER) or String.is_empty(iv) {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(s_ptr)))
+                return true
+            }
+            let i_tmp = emit_c_model.fresh_tmp(inout em)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("size_t {} = stria_bounds_check({}, {}u);\n", String.as_str(i_tmp), String.as_str(iv), info.1))
+            let rval = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, rhs, inout dst, ind, inout diags)
+            if (rhs_ty == types.TY_NEVER) or String.is_empty(rval) {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("(void){}; (void){};\n", String.as_str(s_ptr), String.as_str(i_tmp)))
+                return true
+            }
+            let r_tmp = emit_c_model.fresh_tmp(inout em)
+            let lct = emit_c_model.c_type(sr.types, strings, emit_c_model.node_ty(sr, lhs))
+            let fnm = intern.get(strings, pool.names[usize.from(base)])
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(lct), String.as_str(r_tmp), String.as_str(rval)))
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("memset(&{}->f_{}[{}], 0, sizeof({}->f_{}[{}]));\n", String.as_str(s_ptr), fnm, String.as_str(i_tmp), String.as_str(s_ptr), fnm, String.as_str(i_tmp)))
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("for (size_t _c = 0u; _c < 2u; ++_c) for (size_t _r = 0u; _r < 2u; ++_r) {{ {}->f_{}[{}].c[_c][_r] = {}{}.c[_c][_r]; }}\n", String.as_str(s_ptr), fnm, String.as_str(i_tmp), String.as_str(r_tmp), String.as_str(info.2)))
+            return true
+        }
+        let bt = emit_c_model.node_ty(sr, base)
+        if types.is_matrix(sr.types, bt) {
+            let dim = types.matrix_dim(sr.types, bt)
+            let mb = emit_matrix_c_base_for_assign(inout em, pool, sr, rm, sm, strings, base, inout dst, ind, inout diags)
+            if mb.2 { return true }
+            let idx_node = pool.b[usize.from(lhs)]
+            let iv = emit_expr(inout em, pool, sr, rm, sm, strings, idx_node, inout dst, ind, inout diags)
+            if (emit_c_model.node_ty(sr, idx_node) == types.TY_NEVER) or String.is_empty(iv) {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("{}\n", String.as_str(mb.1)))
+                return true
+            }
+            let ci_tmp = emit_c_model.fresh_tmp(inout em)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("size_t {} = stria_bounds_check({}, {}u);\n", String.as_str(ci_tmp), String.as_str(iv), dim))
+            let rval = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, rhs, inout dst, ind, inout diags)
+            if (rhs_ty == types.TY_NEVER) or String.is_empty(rval) {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("{} (void){};\n", String.as_str(mb.1), String.as_str(ci_tmp)))
+                return true
+            }
+            let r_tmp = emit_c_model.fresh_tmp(inout em)
+            let lct = emit_c_model.c_type(sr.types, strings, emit_c_model.node_ty(sr, lhs))
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(lct), String.as_str(r_tmp), String.as_str(rval)))
+            for r in 0u32..dim {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("{}[{}][{}] = {}.v[{}];\n", String.as_str(mb.0), String.as_str(ci_tmp), r, String.as_str(r_tmp), r))
+            }
+            return true
+        }
+        if (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_INDEX_EXPR) and
+            types.is_matrix(sr.types, emit_c_model.node_ty(sr, pool.a[usize.from(base)])) {
+            let mat_node = pool.a[usize.from(base)]
+            let dim = types.matrix_dim(sr.types, emit_c_model.node_ty(sr, mat_node))
+            let mb = emit_matrix_c_base_for_assign(inout em, pool, sr, rm, sm, strings, mat_node, inout dst, ind, inout diags)
+            if mb.2 { return true }
+            let col_idx_node = pool.b[usize.from(base)]
+            let col_idx = emit_expr(inout em, pool, sr, rm, sm, strings, col_idx_node, inout dst, ind, inout diags)
+            if (emit_c_model.node_ty(sr, col_idx_node) == types.TY_NEVER) or String.is_empty(col_idx) {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("{}\n", String.as_str(mb.1)))
+                return true
+            }
+            let ci_tmp = emit_c_model.fresh_tmp(inout em)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("size_t {} = stria_bounds_check({}, {}u);\n", String.as_str(ci_tmp), String.as_str(col_idx), dim))
+            let row_idx_node = pool.b[usize.from(lhs)]
+            let row_idx = emit_expr(inout em, pool, sr, rm, sm, strings, row_idx_node, inout dst, ind, inout diags)
+            if (emit_c_model.node_ty(sr, row_idx_node) == types.TY_NEVER) or String.is_empty(row_idx) {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("{} (void){};\n", String.as_str(mb.1), String.as_str(ci_tmp)))
+                return true
+            }
+            let ri_tmp = emit_c_model.fresh_tmp(inout em)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("size_t {} = stria_bounds_check({}, {}u);\n", String.as_str(ri_tmp), String.as_str(row_idx), dim))
+            let rval = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, rhs, inout dst, ind, inout diags)
+            if (rhs_ty == types.TY_NEVER) or String.is_empty(rval) {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("{} (void){}; (void){};\n", String.as_str(mb.1), String.as_str(ci_tmp), String.as_str(ri_tmp)))
+                return true
+            }
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{}[{}][{}] = {};\n", String.as_str(mb.0), String.as_str(ci_tmp), String.as_str(ri_tmp), String.as_str(rval)))
+            return true
+        }
+    }
+    if (lk == ast.NODE_FIELD_EXPR) and (emit_c_model.node_tk(sr, lhs) == sema.TGT_SIMD_LANE) {
+        let base = pool.a[usize.from(lhs)]
+        if (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_INDEX_EXPR) and
+            types.is_matrix(sr.types, emit_c_model.node_ty(sr, pool.a[usize.from(base)])) {
+            let mat_node = pool.a[usize.from(base)]
+            let dim = types.matrix_dim(sr.types, emit_c_model.node_ty(sr, mat_node))
+            let mb = emit_matrix_c_base_for_assign(inout em, pool, sr, rm, sm, strings, mat_node, inout dst, ind, inout diags)
+            if mb.2 { return true }
+            let col_idx_node = pool.b[usize.from(base)]
+            let col_idx = emit_expr(inout em, pool, sr, rm, sm, strings, col_idx_node, inout dst, ind, inout diags)
+            if (emit_c_model.node_ty(sr, col_idx_node) == types.TY_NEVER) or String.is_empty(col_idx) {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("{}\n", String.as_str(mb.1)))
+                return true
+            }
+            let ci_tmp = emit_c_model.fresh_tmp(inout em)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("size_t {} = stria_bounds_check({}, {}u);\n", String.as_str(ci_tmp), String.as_str(col_idx), dim))
+            let rval = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, rhs, inout dst, ind, inout diags)
+            if (rhs_ty == types.TY_NEVER) or String.is_empty(rval) {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("{} (void){};\n", String.as_str(mb.1), String.as_str(ci_tmp)))
+                return true
+            }
+            let lane = emit_c_model.node_tgt(sr, lhs)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{}[{}][{}] = {};\n", String.as_str(mb.0), String.as_str(ci_tmp), lane, String.as_str(rval)))
+            return true
+        }
+    }
+    false
+}
+
 fn emit_place(
     inout em: emit_c_model.Emitter,
     in pool: ast.AstPool,
@@ -2873,27 +3137,36 @@ fn emit_place(
             let col_nm = intern.get(strings, pool.names[usize.from(base)])
             return String.fmt("{}->c_{}[{}]", String.as_str(t_ptr), col_nm, String.as_str(i_tmp))
         }
-        if (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_FIELD_EXPR) and emit_c_model.is_strided_std140_field(sr.types, emit_c_model.node_ty(sr, pool.a[usize.from(base)]), pool.names[usize.from(base)]) {
-            let st_node = pool.a[usize.from(base)]
-            let st_ty = emit_c_model.node_ty(sr, st_node)
-            let sb = emit_place(inout em, pool, sr, rm, sm, strings, st_node, inout dst, ind, is_read_only, inout diags)
-            if (st_ty == types.TY_NEVER) or String.is_empty(sb) { return String.new() }
-            let s_ptr = emit_c_model.fresh_tmp(inout em)
-            let sct = emit_c_model.c_type(sr.types, strings, st_ty)
-            emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("{}{}* {} = &({});\n", if is_read_only { "const " } else { "" }, String.as_str(sct), String.as_str(s_ptr), String.as_str(sb)))
-            let iv = emit_expr(inout em, pool, sr, rm, sm, strings, idx_node, inout dst, ind, inout diags)
-            if (emit_c_model.node_ty(sr, idx_node) == types.TY_NEVER) or String.is_empty(iv) {
-                emit_c_model.push_indent(inout dst, ind)
-                emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(s_ptr)))
-                return String.new()
+        if (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_FIELD_EXPR) and
+            (types.kind_of(sr.types, emit_c_model.node_ty(sr, base)) == types.TK_ARRAY) and
+            emit_c_model.is_strided_std140_field(sr.types, emit_c_model.node_ty(sr, pool.a[usize.from(base)]), pool.names[usize.from(base)]) {
+            var elem_base = sr.types.arrays[usize.from(types.payload_of(sr.types, emit_c_model.node_ty(sr, base)))].elem
+            loop {
+                if types.kind_of(sr.types, elem_base) != types.TK_DISTINCT { break }
+                elem_base = sr.types.distincts[usize.from(types.payload_of(sr.types, elem_base))].underlying
             }
-            let alen = sr.types.arrays[usize.from(types.payload_of(sr.types, emit_c_model.node_ty(sr, base)))].length
-            let i_tmp = emit_c_model.fresh_tmp(inout em)
-            emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("size_t {} = stria_bounds_check({}, {}u);\n", String.as_str(i_tmp), String.as_str(iv), alen))
-            let fnm = intern.get(strings, pool.names[usize.from(base)])
-            return String.fmt("{}->f_{}[{}].v", String.as_str(s_ptr), fnm, String.as_str(i_tmp))
+            if types.kind_of(sr.types, elem_base) != types.TK_MAT2 {
+                let st_node = pool.a[usize.from(base)]
+                let st_ty = emit_c_model.node_ty(sr, st_node)
+                let sb = emit_place(inout em, pool, sr, rm, sm, strings, st_node, inout dst, ind, is_read_only, inout diags)
+                if (st_ty == types.TY_NEVER) or String.is_empty(sb) { return String.new() }
+                let s_ptr = emit_c_model.fresh_tmp(inout em)
+                let sct = emit_c_model.c_type(sr.types, strings, st_ty)
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("{}{}* {} = &({});\n", if is_read_only { "const " } else { "" }, String.as_str(sct), String.as_str(s_ptr), String.as_str(sb)))
+                let iv = emit_expr(inout em, pool, sr, rm, sm, strings, idx_node, inout dst, ind, inout diags)
+                if (emit_c_model.node_ty(sr, idx_node) == types.TY_NEVER) or String.is_empty(iv) {
+                    emit_c_model.push_indent(inout dst, ind)
+                    emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(s_ptr)))
+                    return String.new()
+                }
+                let alen = sr.types.arrays[usize.from(types.payload_of(sr.types, emit_c_model.node_ty(sr, base)))].length
+                let i_tmp = emit_c_model.fresh_tmp(inout em)
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("size_t {} = stria_bounds_check({}, {}u);\n", String.as_str(i_tmp), String.as_str(iv), alen))
+                let fnm = intern.get(strings, pool.names[usize.from(base)])
+                return String.fmt("{}->f_{}[{}].v", String.as_str(s_ptr), fnm, String.as_str(i_tmp))
+            }
         }
         let bt = emit_c_model.node_ty(sr, base)
         let bk = types.kind_of(sr.types, bt)
@@ -3205,7 +3478,7 @@ fn emit_binary_expr(
     let rt = emit_c_model.node_ty(sr, rhs)
     let ty = emit_c_model.node_ty(sr, id)
 
-    if (op == token.TOK_KW_AND) or (op == token.TOK_KW_OR) {
+    if ((op == token.TOK_KW_AND) or (op == token.TOK_KW_OR)) and (ty == types.TY_BOOL) {
         let has_closures = Vec.len(sr.lambdas) > 0usize
         let lv = emit_expr(inout em, pool, sr, rm, sm, strings, lhs, inout dst, ind, inout diags)
         if lt == types.TY_NEVER { return String.new() }
@@ -3883,24 +4156,33 @@ fn emit_expr(
             emit_c_model.push_owned(inout dst, String.fmt("if (STRIA_UNLIKELY(!{}->_alive[{}])) {{ stria_trap(\"table slot is not alive\"); }}\n", String.as_str(t_ptr), String.as_str(i_tmp)))
             return String.fmt("({}->c_{}[{}])", String.as_str(t_ptr), col_nm, String.as_str(i_tmp))
         }
-        if (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_FIELD_EXPR) and emit_c_model.is_strided_std140_field(sr.types, emit_c_model.node_ty(sr, pool.a[usize.from(base)]), pool.names[usize.from(base)]) {
-            let st_node = pool.a[usize.from(base)]
-            let st_ty = emit_c_model.node_ty(sr, st_node)
-            let alen = sr.types.arrays[usize.from(types.payload_of(sr.types, emit_c_model.node_ty(sr, base)))].length
-            let fnm = intern.get(strings, pool.names[usize.from(base)])
-            let sb = emit_place(inout em, pool, sr, rm, sm, strings, st_node, inout dst, ind, true, inout diags)
-            if (st_ty == types.TY_NEVER) or String.is_empty(sb) { return String.new() }
-            let s_ptr = emit_c_model.fresh_tmp(inout em)
-            let sct = emit_c_model.c_type(sr.types, strings, st_ty)
-            emit_c_model.push_indent(inout dst, ind)
-            emit_c_model.push_owned(inout dst, String.fmt("const {}* {} = &({});\n", String.as_str(sct), String.as_str(s_ptr), String.as_str(sb)))
-            let iv = emit_expr(inout em, pool, sr, rm, sm, strings, idx_node, inout dst, ind, inout diags)
-            if (emit_c_model.node_ty(sr, idx_node) == types.TY_NEVER) or String.is_empty(iv) {
-                emit_c_model.push_indent(inout dst, ind)
-                emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(s_ptr)))
-                return String.new()
+        if (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_FIELD_EXPR) and
+            (types.kind_of(sr.types, emit_c_model.node_ty(sr, base)) == types.TK_ARRAY) and
+            emit_c_model.is_strided_std140_field(sr.types, emit_c_model.node_ty(sr, pool.a[usize.from(base)]), pool.names[usize.from(base)]) {
+            var elem_base = sr.types.arrays[usize.from(types.payload_of(sr.types, emit_c_model.node_ty(sr, base)))].elem
+            loop {
+                if types.kind_of(sr.types, elem_base) != types.TK_DISTINCT { break }
+                elem_base = sr.types.distincts[usize.from(types.payload_of(sr.types, elem_base))].underlying
             }
-            return String.fmt("({}->f_{}[stria_bounds_check({}, {}u)].v)", String.as_str(s_ptr), fnm, String.as_str(iv), alen)
+            if types.kind_of(sr.types, elem_base) != types.TK_MAT2 {
+                let st_node = pool.a[usize.from(base)]
+                let st_ty = emit_c_model.node_ty(sr, st_node)
+                let alen = sr.types.arrays[usize.from(types.payload_of(sr.types, emit_c_model.node_ty(sr, base)))].length
+                let fnm = intern.get(strings, pool.names[usize.from(base)])
+                let sb = emit_place(inout em, pool, sr, rm, sm, strings, st_node, inout dst, ind, true, inout diags)
+                if (st_ty == types.TY_NEVER) or String.is_empty(sb) { return String.new() }
+                let s_ptr = emit_c_model.fresh_tmp(inout em)
+                let sct = emit_c_model.c_type(sr.types, strings, st_ty)
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("const {}* {} = &({});\n", String.as_str(sct), String.as_str(s_ptr), String.as_str(sb)))
+                let iv = emit_expr(inout em, pool, sr, rm, sm, strings, idx_node, inout dst, ind, inout diags)
+                if (emit_c_model.node_ty(sr, idx_node) == types.TY_NEVER) or String.is_empty(iv) {
+                    emit_c_model.push_indent(inout dst, ind)
+                    emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(s_ptr)))
+                    return String.new()
+                }
+                return String.fmt("({}->f_{}[stria_bounds_check({}, {}u)].v)", String.as_str(s_ptr), fnm, String.as_str(iv), alen)
+            }
         }
         let bt = emit_c_model.node_ty(sr, base)
         if bt == types.TY_NEVER {
@@ -4002,6 +4284,33 @@ fn emit_expr(
                 return String.new()
             }
             return String.fmt("({}.v[stria_bounds_check({}, {}u)])", String.as_str(v_tmp), String.as_str(iv), lanes)
+        }
+        if types.is_matrix(sr.types, bt) {
+            let dim = types.matrix_dim(sr.types, bt)
+            let bct = emit_c_model.c_type(sr.types, strings, bt)
+            let col_ct = emit_c_model.c_type(sr.types, strings, ty)
+            let b = emit_expr(inout em, pool, sr, rm, sm, strings, base, inout dst, ind, inout diags)
+            if String.is_empty(b) { return String.new() }
+            let m_tmp = emit_c_model.fresh_tmp(inout em)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(bct), String.as_str(m_tmp), String.as_str(b)))
+            let iv = emit_expr(inout em, pool, sr, rm, sm, strings, idx_node, inout dst, ind, inout diags)
+            if (emit_c_model.node_ty(sr, idx_node) == types.TY_NEVER) or String.is_empty(iv) {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(m_tmp)))
+                return String.new()
+            }
+            let c_tmp = emit_c_model.fresh_tmp(inout em)
+            let r_tmp = emit_c_model.fresh_tmp(inout em)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("size_t {} = stria_bounds_check({}, {}u);\n", String.as_str(c_tmp), String.as_str(iv), dim))
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {{0}};\n", String.as_str(col_ct), String.as_str(r_tmp)))
+            for r in 0u32..dim {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("{}.v[{}] = {}.c[{}][{}];\n", String.as_str(r_tmp), r, String.as_str(m_tmp), String.as_str(c_tmp), r))
+            }
+            return r_tmp
         }
         if bk == types.TK_ARRAY {
             let alen = sr.types.arrays[usize.from(types.payload_of(sr.types, bt))].length
@@ -4755,6 +5064,45 @@ fn emit_call_expr(
             Vec.push(inout arg_tys, at)
         }
         return emit_c_builtins.emit_gpu_math_body(inout em, sr, strings, target, ty, arg_tmps, arg_tys, inout dst, ind)
+    }
+    if tk == sema.TGT_MATRIX_DIAG {
+        let arg_expr = pool.a[usize.from(emit_c_model.list_item(pool, s, 0u32))]
+        let av = emit_expr(inout em, pool, sr, rm, sm, strings, arg_expr, inout dst, ind, inout diags)
+        if (emit_c_model.node_ty(sr, arg_expr) == types.TY_NEVER) or String.is_empty(av) { return String.new() }
+        let mct = emit_c_model.c_type(sr.types, strings, target)
+        return String.fmt("{}_diag({})", String.as_str(mct), String.as_str(av))
+    }
+    if tk == sema.TGT_MATRIX_NEW {
+        let dim = types.matrix_dim(sr.types, target)
+        let mct = emit_c_model.c_type(sr.types, strings, target)
+        var col_tmps = Vec.[String].with_capacity(usize.from(dim))
+        for ci in 0u32..c {
+            let arg_expr = pool.a[usize.from(emit_c_model.list_item(pool, s, ci))]
+            let at = emit_c_model.node_ty(sr, arg_expr)
+            let av = emit_expr(inout em, pool, sr, rm, sm, strings, arg_expr, inout dst, ind, inout diags)
+            if (at == types.TY_NEVER) or String.is_empty(av) {
+                for di in 0usize..Vec.len(col_tmps) {
+                    emit_c_model.push_indent(inout dst, ind)
+                    emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(col_tmps[di])))
+                }
+                return String.new()
+            }
+            let ct_var = emit_c_model.fresh_tmp(inout em)
+            let act = emit_c_model.c_type(sr.types, strings, at)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(act), String.as_str(ct_var), String.as_str(av)))
+            Vec.push(inout col_tmps, move ct_var)
+        }
+        let m_tmp = emit_c_model.fresh_tmp(inout em)
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("{} {} = {{{{{{0}}}}}};\n", String.as_str(mct), String.as_str(m_tmp)))
+        for ci in 0u32..dim {
+            for r in 0u32..dim {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("{}.c[{}][{}] = {}.v[{}];\n", String.as_str(m_tmp), ci, r, String.as_str(col_tmps[usize.from(ci)]), r))
+            }
+        }
+        return m_tmp
     }
     if tk == sema.TGT_BUILTIN_BITCAST {
         let arg_expr = pool.a[usize.from(emit_c_model.list_item(pool, s, 0u32))]

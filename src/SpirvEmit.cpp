@@ -30,6 +30,7 @@ inline constexpr uint16_t kOpTypeBool = 20U;
 inline constexpr uint16_t kOpTypeInt = 21U;
 inline constexpr uint16_t kOpTypeFloat = 22U;
 inline constexpr uint16_t kOpTypeVector = 23U;
+inline constexpr uint16_t kOpTypeMatrix = 24U;
 inline constexpr uint16_t kOpTypeImage = 25U;
 inline constexpr uint16_t kOpTypeSampler = 26U;
 inline constexpr uint16_t kOpTypeSampledImage = 27U;
@@ -60,6 +61,7 @@ inline constexpr uint16_t kOpVectorShuffle = 79U;
 inline constexpr uint16_t kOpCompositeConstruct = 80U;
 inline constexpr uint16_t kOpCompositeExtract = 81U;
 inline constexpr uint16_t kOpCopyObject = 83U;
+inline constexpr uint16_t kOpTranspose = 84U;
 inline constexpr uint16_t kOpSampledImage = 86U;
 inline constexpr uint16_t kOpImageSampleImplicitLod = 87U;
 inline constexpr uint16_t kOpImageSampleExplicitLod = 88U;
@@ -93,10 +95,15 @@ inline constexpr uint16_t kOpFDiv = 136U;
 inline constexpr uint16_t kOpUMod = 137U;
 inline constexpr uint16_t kOpSRem = 138U;
 inline constexpr uint16_t kOpVectorTimesScalar = 142U;
+inline constexpr uint16_t kOpMatrixTimesScalar = 143U;
+inline constexpr uint16_t kOpVectorTimesMatrix = 144U;
+inline constexpr uint16_t kOpMatrixTimesVector = 145U;
+inline constexpr uint16_t kOpMatrixTimesMatrix = 146U;
 inline constexpr uint16_t kOpDot = 148U;
 inline constexpr uint16_t kOpAny = 154U;
 inline constexpr uint16_t kOpAll = 155U;
 inline constexpr uint16_t kOpIsNan = 156U;
+inline constexpr uint16_t kOpIsInf = 157U;
 inline constexpr uint16_t kOpLogicalEqual = 164U;
 inline constexpr uint16_t kOpLogicalNotEqual = 165U;
 inline constexpr uint16_t kOpLogicalOr = 166U;
@@ -126,6 +133,11 @@ inline constexpr uint16_t kOpBitwiseOr = 197U;
 inline constexpr uint16_t kOpBitwiseXor = 198U;
 inline constexpr uint16_t kOpBitwiseAnd = 199U;
 inline constexpr uint16_t kOpNot = 200U;
+inline constexpr uint16_t kOpBitFieldInsert = 201U;
+inline constexpr uint16_t kOpBitFieldSExtract = 202U;
+inline constexpr uint16_t kOpBitFieldUExtract = 203U;
+inline constexpr uint16_t kOpBitReverse = 204U;
+inline constexpr uint16_t kOpBitCount = 205U;
 inline constexpr uint16_t kOpDPdx = 207U;
 inline constexpr uint16_t kOpDPdy = 208U;
 inline constexpr uint16_t kOpFwidth = 209U;
@@ -196,7 +208,9 @@ inline constexpr uint32_t kStoragePushConstant = 9U;
 inline constexpr uint32_t kStorageBuffer = 12U;
 
 inline constexpr uint32_t kDecBlock = 2U;
+inline constexpr uint32_t kDecColMajor = 5U;
 inline constexpr uint32_t kDecArrayStride = 6U;
+inline constexpr uint32_t kDecMatrixStride = 7U;
 inline constexpr uint32_t kDecBuiltIn = 11U;
 inline constexpr uint32_t kDecNoPerspective = 13U;
 inline constexpr uint32_t kDecFlat = 14U;
@@ -293,6 +307,8 @@ inline constexpr uint32_t kGlslExp2 = 29U;
 inline constexpr uint32_t kGlslLog2 = 30U;
 inline constexpr uint32_t kGlslSqrt = 31U;
 inline constexpr uint32_t kGlslInverseSqrt = 32U;
+inline constexpr uint32_t kGlslDeterminant = 33U;
+inline constexpr uint32_t kGlslMatrixInverse = 34U;
 inline constexpr uint32_t kGlslUMin = 38U;
 inline constexpr uint32_t kGlslSMin = 39U;
 inline constexpr uint32_t kGlslUMax = 41U;
@@ -304,6 +320,16 @@ inline constexpr uint32_t kGlslFMix = 46U;
 inline constexpr uint32_t kGlslStep = 48U;
 inline constexpr uint32_t kGlslSmoothStep = 49U;
 inline constexpr uint32_t kGlslFma = 50U;
+inline constexpr uint32_t kGlslPackSnorm4x8 = 54U;
+inline constexpr uint32_t kGlslPackUnorm4x8 = 55U;
+inline constexpr uint32_t kGlslPackSnorm2x16 = 56U;
+inline constexpr uint32_t kGlslPackUnorm2x16 = 57U;
+inline constexpr uint32_t kGlslPackHalf2x16 = 58U;
+inline constexpr uint32_t kGlslUnpackSnorm2x16 = 60U;
+inline constexpr uint32_t kGlslUnpackUnorm2x16 = 61U;
+inline constexpr uint32_t kGlslUnpackHalf2x16 = 62U;
+inline constexpr uint32_t kGlslUnpackSnorm4x8 = 63U;
+inline constexpr uint32_t kGlslUnpackUnorm4x8 = 64U;
 inline constexpr uint32_t kGlslLength = 66U;
 inline constexpr uint32_t kGlslDistance = 67U;
 inline constexpr uint32_t kGlslCross = 68U;
@@ -311,6 +337,8 @@ inline constexpr uint32_t kGlslNormalize = 69U;
 inline constexpr uint32_t kGlslFaceForward = 70U;
 inline constexpr uint32_t kGlslReflect = 71U;
 inline constexpr uint32_t kGlslRefract = 72U;
+inline constexpr uint32_t kGlslFindILsb = 73U;
+inline constexpr uint32_t kGlslFindUMsb = 75U;
 inline constexpr uint32_t kGlslNMin = 79U;
 inline constexpr uint32_t kGlslNMax = 80U;
 
@@ -431,6 +459,10 @@ public:
                 emitInst(m_secTypes, kOpTypeStruct, {blkTy, rtaTy});
                 emitInst(m_secAnnot, kOpDecorate, {blkTy, kDecBlock});
                 emitInst(m_secAnnot, kOpMemberDecorate, {blkTy, 0U, kDecOffset, 0U});
+                if (const uint32_t ms = matrixMemberStride(bind.elemType, /*isStd140=*/false); ms != 0U) {
+                    emitInst(m_secAnnot, kOpMemberDecorate, {blkTy, 0U, kDecColMajor});
+                    emitInst(m_secAnnot, kOpMemberDecorate, {blkTy, 0U, kDecMatrixStride, ms});
+                }
                 if (bind.kind == KernelParamBinding::Kind::StorageRead) {
                     emitInst(m_secAnnot, kOpMemberDecorate, {blkTy, 0U, kDecNonWritable});
                 }
@@ -829,6 +861,9 @@ private:
     uint32_t m_u32Ty = 0;
     uint32_t m_i32Ty = 0;
     uint32_t m_f32Ty = 0;
+    uint32_t m_mat2Ty = 0;
+    uint32_t m_mat3Ty = 0;
+    uint32_t m_mat4Ty = 0;
     uint32_t m_mainFnId = 0;
     uint32_t m_gidVarId = 0;
     uint32_t m_pushVarId = 0;
@@ -919,6 +954,7 @@ private:
         case kOpVectorShuffle:
         case kOpCompositeConstruct:
         case kOpCompositeExtract:
+        case kOpTranspose:
         case kOpConvertFToU:
         case kOpConvertFToS:
         case kOpConvertSToF:
@@ -938,10 +974,15 @@ private:
         case kOpUMod:
         case kOpSRem:
         case kOpVectorTimesScalar:
+        case kOpMatrixTimesScalar:
+        case kOpVectorTimesMatrix:
+        case kOpMatrixTimesVector:
+        case kOpMatrixTimesMatrix:
         case kOpDot:
         case kOpAny:
         case kOpAll:
         case kOpIsNan:
+        case kOpIsInf:
         case kOpLogicalEqual:
         case kOpLogicalNotEqual:
         case kOpLogicalOr:
@@ -971,6 +1012,11 @@ private:
         case kOpBitwiseXor:
         case kOpBitwiseAnd:
         case kOpNot:
+        case kOpBitFieldInsert:
+        case kOpBitFieldSExtract:
+        case kOpBitFieldUExtract:
+        case kOpBitReverse:
+        case kOpBitCount:
             return true;
         default:
             return false;
@@ -1383,6 +1429,41 @@ private:
         return id;
     }
 
+    uint32_t getMatrixType(uint32_t dim)
+    {
+        uint32_t& slot = (dim == 2U) ? m_mat2Ty : ((dim == 3U) ? m_mat3Ty : m_mat4Ty);
+        if (slot == 0U) {
+            const uint32_t colTy = getVecType(kF32Type, dim);
+            slot = nextId();
+            emitInst(m_secTypes, kOpTypeMatrix, {slot, colTy, dim});
+        }
+        return slot;
+    }
+
+    uint32_t matrixMemberStride(TypeId ty, bool isStd140) const
+    {
+        while (true) {
+            const TypeKind k = m_sema.types.kindOf(ty);
+            if (k == TypeKind::Distinct) {
+                ty = m_sema.types.distinctInfo(ty).underlying;
+                continue;
+            }
+            if (k == TypeKind::Array) {
+                ty = m_sema.types.arrayInfo(ty).elem;
+                continue;
+            }
+            break;
+        }
+        const TypeKind k = m_sema.types.kindOf(ty);
+        if (k == TypeKind::Mat2) {
+            return isStd140 ? 16U : 8U;
+        }
+        if (k == TypeKind::Mat3 || k == TypeKind::Mat4) {
+            return 16U;
+        }
+        return 0U;
+    }
+
     uint32_t getPointerType(uint32_t storageClass, uint32_t pointeeSpvTy)
     {
         const uint64_t key = (static_cast<uint64_t>(storageClass) << 32U) | static_cast<uint64_t>(pointeeSpvTy);
@@ -1536,13 +1617,40 @@ private:
         if (k == TypeKind::SimdVec) {
             const auto& sv = m_sema.types.simdVecInfo(argTy);
             const uint32_t vecBoolTy = getVecType(kBoolType, sv.lanes);
-            const uint16_t cmpOp = m_sema.types.isFloat(sv.elem) ? (isNe ? kOpFUnordNotEqual : kOpFOrdEqual)
-                                                                 : (isNe ? kOpINotEqual : kOpIEqual);
+            const uint16_t cmpOp = (sv.elem == kBoolType)
+                ? (isNe ? kOpLogicalNotEqual : kOpLogicalEqual)
+                : (m_sema.types.isFloat(sv.elem) ? (isNe ? kOpFUnordNotEqual : kOpFOrdEqual)
+                                                 : (isNe ? kOpINotEqual : kOpIEqual));
             const uint32_t vecCmp = nextId();
             emitInst(m_fnBody, cmpOp, {vecBoolTy, vecCmp, a, b});
             const uint32_t id = nextId();
             emitInst(m_fnBody, isNe ? kOpAny : kOpAll, {boolTy, id, vecCmp});
             return id;
+        }
+        if (m_sema.types.isMatrix(argTy)) {
+            const uint32_t dim = m_sema.types.matrixDim(argTy);
+            const uint32_t colSpvTy = getVecType(kF32Type, dim);
+            const uint32_t vecBoolTy = getVecType(kBoolType, dim);
+            const uint16_t cmpOp = isNe ? kOpFUnordNotEqual : kOpFOrdEqual;
+            uint32_t acc = 0U;
+            for (uint32_t c = 0U; c < dim; ++c) {
+                const uint32_t ca = nextId();
+                emitInst(m_fnBody, kOpCompositeExtract, {colSpvTy, ca, a, c});
+                const uint32_t cb = nextId();
+                emitInst(m_fnBody, kOpCompositeExtract, {colSpvTy, cb, b, c});
+                const uint32_t vecCmp = nextId();
+                emitInst(m_fnBody, cmpOp, {vecBoolTy, vecCmp, ca, cb});
+                const uint32_t colEq = nextId();
+                emitInst(m_fnBody, isNe ? kOpAny : kOpAll, {boolTy, colEq, vecCmp});
+                if (acc == 0U) {
+                    acc = colEq;
+                } else {
+                    const uint32_t nextAcc = nextId();
+                    emitInst(m_fnBody, isNe ? kOpLogicalOr : kOpLogicalAnd, {boolTy, nextAcc, acc, colEq});
+                    acc = nextAcc;
+                }
+            }
+            return acc;
         }
         if (k == TypeKind::Array) {
             const auto& ai = m_sema.types.arrayInfo(argTy);
@@ -1616,6 +1724,12 @@ private:
             const auto& sv = m_sema.types.simdVecInfo(ty);
             return getVecType(sv.elem, sv.lanes);
         }
+        case TypeKind::Mat2:
+            return getMatrixType(2U);
+        case TypeKind::Mat3:
+            return getMatrixType(3U);
+        case TypeKind::Mat4:
+            return getMatrixType(4U);
         case TypeKind::Array: {
             const auto& ai = m_sema.types.arrayInfo(ty);
             const uint32_t elemSpv = getValueType(ai.elem);
@@ -2166,6 +2280,20 @@ private:
         while (m_sema.types.kindOf(elemTy) == TypeKind::Distinct) {
             elemTy = m_sema.types.distinctInfo(elemTy).underlying;
         }
+        const TypeKind ek = m_sema.types.kindOf(elemTy);
+        if (ek == TypeKind::Mat2) {
+            return isStd140 ? 32U : 16U;
+        }
+        if (ek == TypeKind::Mat3) {
+            return 48U;
+        }
+        if (ek == TypeKind::Mat4) {
+            return 64U;
+        }
+        if (ek == TypeKind::Array) {
+            const auto& ai = m_sema.types.arrayInfo(elemTy);
+            return gpuElemStride(ai.elem, isStd140) * static_cast<uint32_t>(ai.length);
+        }
         const TypeLayout el = m_sema.types.layoutOf(elemTy);
         uint64_t size = el.valid ? el.size : 4ULL;
         uint64_t align = el.valid ? el.align : 4ULL;
@@ -2219,6 +2347,10 @@ private:
                 for (uint32_t i = 0; i < si.fields.size(); ++i) {
                     emitInst(m_secAnnot, kOpMemberDecorate,
                              {id, i, kDecOffset, static_cast<uint32_t>(sl.fields[i].byteOffset)});
+                    if (const uint32_t ms = matrixMemberStride(si.fields[i].type, isStd140); ms != 0U) {
+                        emitInst(m_secAnnot, kOpMemberDecorate, {id, i, kDecColMajor});
+                        emitInst(m_secAnnot, kOpMemberDecorate, {id, i, kDecMatrixStride, ms});
+                    }
                 }
             }
             cache[ty] = id;
@@ -2269,6 +2401,10 @@ private:
             for (uint32_t i = 0; i < si.fields.size(); ++i) {
                 emitInst(m_secAnnot, kOpMemberDecorate,
                          {blkId, i, kDecOffset, static_cast<uint32_t>(sl.fields[i].byteOffset)});
+                if (const uint32_t ms = matrixMemberStride(si.fields[i].type, isStd140); ms != 0U) {
+                    emitInst(m_secAnnot, kOpMemberDecorate, {blkId, i, kDecColMajor});
+                    emitInst(m_secAnnot, kOpMemberDecorate, {blkId, i, kDecMatrixStride, ms});
+                }
             }
         }
         return blkId;
@@ -2695,18 +2831,23 @@ private:
             while (m_sema.types.kindOf(baseTy) == TypeKind::Distinct) {
                 baseTy = m_sema.types.distinctInfo(baseTy).underlying;
             }
-            if (m_graph.nodeOps[baseNode] == RvsdgOp::WorkgroupRef && m_sema.types.kindOf(baseTy) == TypeKind::Array) {
-                const auto& ai = m_sema.types.arrayInfo(baseTy);
+            if (m_graph.nodeOps[baseNode] == RvsdgOp::WorkgroupRef
+                && (m_sema.types.kindOf(baseTy) == TypeKind::Array || m_sema.types.isMatrix(baseTy))) {
+                const uint32_t boundLen = m_sema.types.isMatrix(baseTy)
+                    ? m_sema.types.matrixDim(baseTy)
+                    : static_cast<uint32_t>(m_sema.types.arrayInfo(baseTy).length);
                 const uint32_t lid = m_graph.nodeAux[baseNode];
                 const uint32_t outerStart = static_cast<uint32_t>(m_graph.nodeImmU64[baseNode]);
                 const uint32_t outerCount = m_graph.nodeAux2[baseNode];
                 const TypeId varTy = m_localVarType.contains(lid) ? m_localVarType[lid] : m_sema.locals[lid].type;
                 const uint32_t varId = ensureLocalVar(lid, varTy);
-                const uint32_t elemSpvTy = getValueType(ai.elem);
+                const uint32_t elemSpvTy = m_sema.types.isMatrix(baseTy)
+                    ? getVecType(kF32Type, boundLen)
+                    : getValueType(m_sema.types.arrayInfo(baseTy).elem);
 
                 const uint32_t boolTy = getBoolType();
                 const uint32_t inbId = nextId();
-                emitInst(m_fnBody, kOpULessThan, {boolTy, inbId, idxId, getConstU32(static_cast<uint32_t>(ai.length))});
+                emitInst(m_fnBody, kOpULessThan, {boolTy, inbId, idxId, getConstU32(boundLen)});
 
                 const uint32_t thenLbl = nextId();
                 const uint32_t elseLbl = nextId();
@@ -2778,6 +2919,70 @@ private:
                 m_nodeSpvId[n] = phiId;
                 return;
             }
+            if (m_sema.types.isMatrix(baseTy)) {
+                const uint32_t dim = m_sema.types.matrixDim(baseTy);
+                const uint32_t matSpvTy = getValueType(baseTy);
+                const uint32_t colSpvTy = getVecType(kF32Type, dim);
+                const uint32_t baseValId = getNodeVal(baseNode);
+                if (m_graph.nodeOps[idxNode] == RvsdgOp::ConstInt) {
+                    const uint64_t ci = m_graph.nodeImmU64[idxNode];
+                    if (ci < dim) {
+                        const uint32_t id = nextId();
+                        emitInst(m_fnBody, kOpCompositeExtract, {colSpvTy, id, baseValId, static_cast<uint32_t>(ci)});
+                        m_nodeSpvId[n] = id;
+                        return;
+                    }
+                    m_nodeSpvId[n] = getConstNull(colSpvTy);
+                    return;
+                }
+                const uint32_t ptrMat = getPointerType(kStorageFunction, matSpvTy);
+                const uint32_t tmpVar = nextId();
+                emitInst(m_fnVars, kOpVariable, {ptrMat, tmpVar, kStorageFunction});
+                emitInst(m_fnBody, kOpStore, {tmpVar, baseValId});
+
+                const uint32_t boolTy = getBoolType();
+                const uint32_t inbId = nextId();
+                emitInst(m_fnBody, kOpULessThan, {boolTy, inbId, idxId, getConstU32(dim)});
+
+                const uint32_t thenLbl = nextId();
+                const uint32_t elseLbl = nextId();
+                const uint32_t mergeLbl = nextId();
+                emitInst(m_fnBody, kOpSelectionMerge, {mergeLbl, 0U});
+                emitInst(m_fnBody, kOpBranchConditional, {inbId, thenLbl, elseLbl});
+
+                emitInst(m_fnBody, kOpLabel, {thenLbl});
+                const uint32_t ptrCol = getPointerType(kStorageFunction, colSpvTy);
+                const uint32_t ptrId = nextId();
+                emitInst(m_fnBody, kOpAccessChain, {ptrCol, ptrId, tmpVar, idxId});
+                const uint32_t loadedId = nextId();
+                emitInst(m_fnBody, kOpLoad, {colSpvTy, loadedId, ptrId});
+                emitInst(m_fnBody, kOpBranch, {mergeLbl});
+
+                emitInst(m_fnBody, kOpLabel, {elseLbl});
+                const uint32_t nullId = getConstNull(colSpvTy);
+                emitInst(m_fnBody, kOpBranch, {mergeLbl});
+
+                emitInst(m_fnBody, kOpLabel, {mergeLbl});
+                const uint32_t phiId = nextId();
+                emitInst(m_fnBody, kOpPhi, {colSpvTy, phiId, loadedId, thenLbl, nullId, elseLbl});
+                m_curLabel = mergeLbl;
+                m_nodeSpvId[n] = phiId;
+                return;
+            }
+            if (m_sema.types.isSimdVec(baseTy)) {
+                const auto& sv = m_sema.types.simdVecInfo(baseTy);
+                const uint32_t elemSpvTy = getValueType(sv.elem);
+                const uint32_t baseValId = getNodeVal(baseNode);
+                const uint32_t id = nextId();
+                if (m_graph.nodeOps[idxNode] == RvsdgOp::ConstInt && m_graph.nodeImmU64[idxNode] < sv.lanes) {
+                    emitInst(m_fnBody, kOpCompositeExtract,
+                             {elemSpvTy, id, baseValId, static_cast<uint32_t>(m_graph.nodeImmU64[idxNode])});
+                } else {
+                    emitInst(m_fnBody, kOpVectorExtractDynamic, {elemSpvTy, id, baseValId, idxId});
+                }
+                m_nodeSpvId[n] = id;
+                return;
+            }
             fail("unsupported index base inside shader SPIR-V emitter");
             return;
         }
@@ -2823,8 +3028,11 @@ private:
             while (m_sema.types.kindOf(baseTy) == TypeKind::Distinct) {
                 baseTy = m_sema.types.distinctInfo(baseTy).underlying;
             }
-            if (m_graph.nodeOps[baseNode] == RvsdgOp::WorkgroupRef && m_sema.types.kindOf(baseTy) == TypeKind::Array) {
-                const auto& ai = m_sema.types.arrayInfo(baseTy);
+            if (m_graph.nodeOps[baseNode] == RvsdgOp::WorkgroupRef
+                && (m_sema.types.kindOf(baseTy) == TypeKind::Array || m_sema.types.isMatrix(baseTy))) {
+                const uint32_t boundLen = m_sema.types.isMatrix(baseTy)
+                    ? m_sema.types.matrixDim(baseTy)
+                    : static_cast<uint32_t>(m_sema.types.arrayInfo(baseTy).length);
                 const uint32_t lid = m_graph.nodeAux[baseNode];
                 const uint32_t outerStart = static_cast<uint32_t>(m_graph.nodeImmU64[baseNode]);
                 const uint32_t outerCount = m_graph.nodeAux2[baseNode];
@@ -2833,7 +3041,7 @@ private:
 
                 const uint32_t boolTy = getBoolType();
                 const uint32_t inbId = nextId();
-                emitInst(m_fnBody, kOpULessThan, {boolTy, inbId, idxId, getConstU32(static_cast<uint32_t>(ai.length))});
+                emitInst(m_fnBody, kOpULessThan, {boolTy, inbId, idxId, getConstU32(boundLen)});
 
                 const uint32_t thenLbl = nextId();
                 const uint32_t mergeLbl = nextId();
@@ -2860,8 +3068,10 @@ private:
                 m_curLabel = mergeLbl;
                 return;
             }
-            if (m_sema.types.kindOf(baseTy) == TypeKind::Array) {
-                const auto& ai = m_sema.types.arrayInfo(baseTy);
+            if (m_sema.types.kindOf(baseTy) == TypeKind::Array || m_sema.types.isMatrix(baseTy)) {
+                const uint32_t boundLen = m_sema.types.isMatrix(baseTy)
+                    ? m_sema.types.matrixDim(baseTy)
+                    : static_cast<uint32_t>(m_sema.types.arrayInfo(baseTy).length);
                 std::vector<uint32_t> outerFieldsRev;
                 RvsdgNodeId rootBase = baseNode;
                 while (rootBase != kInvalidRvsdgNode && m_graph.nodeOps[rootBase] == RvsdgOp::FieldProj) {
@@ -2877,8 +3087,7 @@ private:
 
                     const uint32_t boolTy = getBoolType();
                     const uint32_t inbId = nextId();
-                    emitInst(m_fnBody, kOpULessThan,
-                             {boolTy, inbId, idxId, getConstU32(static_cast<uint32_t>(ai.length))});
+                    emitInst(m_fnBody, kOpULessThan, {boolTy, inbId, idxId, getConstU32(boundLen)});
 
                     const uint32_t thenLbl = nextId();
                     const uint32_t mergeLbl = nextId();
@@ -2917,8 +3126,7 @@ private:
                         const uint32_t inbOuter = nextId();
                         emitInst(m_fnBody, kOpULessThan, {boolTy, inbOuter, outerIdxId, lenId});
                         const uint32_t inbInner = nextId();
-                        emitInst(m_fnBody, kOpULessThan,
-                                 {boolTy, inbInner, idxId, getConstU32(static_cast<uint32_t>(ai.length))});
+                        emitInst(m_fnBody, kOpULessThan, {boolTy, inbInner, idxId, getConstU32(boundLen)});
                         const uint32_t inbId = nextId();
                         emitInst(m_fnBody, kOpLogicalAnd, {boolTy, inbId, inbOuter, inbInner});
 
@@ -2966,7 +3174,7 @@ private:
                             const uint32_t outerLenC = getConstU32(static_cast<uint32_t>(outerAi.length));
                             const uint32_t inbOuter = nextId();
                             emitInst(m_fnBody, kOpULessThan, {boolTy, inbOuter, outerIdxId, outerLenC});
-                            const uint32_t innerLenC = getConstU32(static_cast<uint32_t>(ai.length));
+                            const uint32_t innerLenC = getConstU32(boundLen);
                             const uint32_t inbInner = nextId();
                             emitInst(m_fnBody, kOpULessThan, {boolTy, inbInner, idxId, innerLenC});
                             const uint32_t inbId = nextId();
@@ -3019,7 +3227,8 @@ private:
         }
         case RvsdgOp::StructConstruct:
         case RvsdgOp::ArrayConstruct:
-        case RvsdgOp::SimdConstruct: {
+        case RvsdgOp::SimdConstruct:
+        case RvsdgOp::MatConstruct: {
             const uint32_t resTy = getValueType(ty);
             const uint32_t id = nextId();
             std::vector<uint32_t> ops = {resTy, id};
@@ -3027,6 +3236,47 @@ private:
                 ops.push_back(getNodeVal(m_graph.inputPool[is + i]));
             }
             emitInst(m_fnBody, kOpCompositeConstruct, ops);
+            m_nodeSpvId[n] = id;
+            return;
+        }
+        case RvsdgOp::MatDiag: {
+            const uint32_t dim = m_sema.types.matrixDim(ty);
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t colTy = getVecType(kF32Type, dim);
+            const uint32_t scalarId = getNodeVal(m_graph.inputPool[is]);
+            const uint32_t zeroId = getConstF32(0.0F);
+            std::vector<uint32_t> matOps = {resTy, 0U};
+            matOps.reserve(dim + 2U);
+            for (uint32_t c = 0U; c < dim; ++c) {
+                const uint32_t colId = nextId();
+                std::vector<uint32_t> colOps = {colTy, colId};
+                colOps.reserve(dim + 2U);
+                for (uint32_t r = 0U; r < dim; ++r) {
+                    colOps.push_back((r == c) ? scalarId : zeroId);
+                }
+                emitInst(m_fnBody, kOpCompositeConstruct, colOps);
+                matOps.push_back(colId);
+            }
+            const uint32_t id = nextId();
+            matOps[1] = id;
+            emitInst(m_fnBody, kOpCompositeConstruct, matOps);
+            m_nodeSpvId[n] = id;
+            return;
+        }
+        case RvsdgOp::MatMul:
+        case RvsdgOp::MatVecMul:
+        case RvsdgOp::VecMatMul:
+        case RvsdgOp::MatScale: {
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t a = getNodeVal(m_graph.inputPool[is]);
+            const uint32_t b = getNodeVal(m_graph.inputPool[is + 1U]);
+            const uint32_t id = nextId();
+            const uint16_t spvOp = (op == RvsdgOp::MatMul) ? kOpMatrixTimesMatrix
+                : (op == RvsdgOp::MatVecMul)               ? kOpMatrixTimesVector
+                : (op == RvsdgOp::VecMatMul)               ? kOpVectorTimesMatrix
+                                                           : kOpMatrixTimesScalar;
+            emitInst(m_fnBody, spvOp, {resTy, id, a, b});
+            maybeDecorateNoContraction(id, flags);
             m_nodeSpvId[n] = id;
             return;
         }
@@ -3046,6 +3296,25 @@ private:
         case RvsdgOp::Neg: {
             const uint32_t resTy = getValueType(ty);
             const uint32_t a = getNodeVal(m_graph.inputPool[is]);
+            if (m_sema.types.isMatrix(ty)) {
+                const uint32_t dim = m_sema.types.matrixDim(ty);
+                const uint32_t colTy = getVecType(kF32Type, dim);
+                std::vector<uint32_t> ops = {resTy, 0U};
+                ops.reserve(dim + 2U);
+                for (uint32_t c = 0U; c < dim; ++c) {
+                    const uint32_t ac = nextId();
+                    emitInst(m_fnBody, kOpCompositeExtract, {colTy, ac, a, c});
+                    const uint32_t nc = nextId();
+                    emitInst(m_fnBody, kOpFNegate, {colTy, nc, ac});
+                    maybeDecorateNoContraction(nc, flags);
+                    ops.push_back(nc);
+                }
+                const uint32_t id = nextId();
+                ops[1] = id;
+                emitInst(m_fnBody, kOpCompositeConstruct, ops);
+                m_nodeSpvId[n] = id;
+                return;
+            }
             const uint32_t id = nextId();
             const bool isFlt = m_sema.types.isFloat(ty)
                 || (m_sema.types.isSimdVec(ty) && m_sema.types.isFloat(m_sema.types.simdVecInfo(ty).elem));
@@ -3057,8 +3326,10 @@ private:
             return;
         }
         case RvsdgOp::Not: {
+            const uint32_t resTy = getValueType(ty);
+            const uint32_t a = getNodeVal(m_graph.inputPool[is]);
             const uint32_t id = nextId();
-            emitInst(m_fnBody, kOpLogicalNot, {getBoolType(), id, getNodeVal(m_graph.inputPool[is])});
+            emitInst(m_fnBody, kOpLogicalNot, {resTy, id, a});
             m_nodeSpvId[n] = id;
             return;
         }
@@ -3179,6 +3450,31 @@ private:
         case RvsdgOp::Sub:
         case RvsdgOp::Mul:
         case RvsdgOp::Div: {
+            if (m_sema.types.isMatrix(ty) && (op == RvsdgOp::Add || op == RvsdgOp::Sub)) {
+                const uint32_t dim = m_sema.types.matrixDim(ty);
+                const uint32_t resTy = getValueType(ty);
+                const uint32_t colTy = getVecType(kF32Type, dim);
+                const uint32_t a = getNodeVal(m_graph.inputPool[is]);
+                const uint32_t b = getNodeVal(m_graph.inputPool[is + 1U]);
+                const uint16_t spvOp = (op == RvsdgOp::Add) ? kOpFAdd : kOpFSub;
+                std::vector<uint32_t> ops = {resTy, 0U};
+                ops.reserve(dim + 2U);
+                for (uint32_t c = 0U; c < dim; ++c) {
+                    const uint32_t ac = nextId();
+                    emitInst(m_fnBody, kOpCompositeExtract, {colTy, ac, a, c});
+                    const uint32_t bc = nextId();
+                    emitInst(m_fnBody, kOpCompositeExtract, {colTy, bc, b, c});
+                    const uint32_t rc = nextId();
+                    emitInst(m_fnBody, spvOp, {colTy, rc, ac, bc});
+                    maybeDecorateNoContraction(rc, flags);
+                    ops.push_back(rc);
+                }
+                const uint32_t id = nextId();
+                ops[1] = id;
+                emitInst(m_fnBody, kOpCompositeConstruct, ops);
+                m_nodeSpvId[n] = id;
+                return;
+            }
             const TypeId elemTy = m_sema.types.isSimdVec(ty) ? m_sema.types.simdVecInfo(ty).elem : ty;
             const bool isFlt = m_sema.types.isFloat(elemTy);
             if (!isFlt && (op == RvsdgOp::Div || !m_sema.types.isInt(elemTy))) {
@@ -3352,9 +3648,25 @@ private:
         case RvsdgOp::Ne: {
             const RvsdgNodeId ln = m_graph.inputPool[is];
             const RvsdgNodeId rn = m_graph.inputPool[is + 1U];
-            const TypeId argTy = m_graph.nodeTypes[ln];
+            TypeId argTy = m_graph.nodeTypes[ln];
+            while (m_sema.types.kindOf(argTy) == TypeKind::Distinct) {
+                argTy = m_sema.types.distinctInfo(argTy).underlying;
+            }
             const uint32_t a = getNodeVal(ln);
             const uint32_t b = getNodeVal(rn);
+            if (m_sema.types.isBoolVec(ty)) {
+                const bool isNe = (op == RvsdgOp::Ne);
+                const TypeId elemTy = m_sema.types.isSimdVec(argTy) ? m_sema.types.simdVecInfo(argTy).elem : argTy;
+                const uint16_t cmpOp = (elemTy == kBoolType)
+                    ? (isNe ? kOpLogicalNotEqual : kOpLogicalEqual)
+                    : (m_sema.types.isFloat(elemTy) ? (isNe ? kOpFUnordNotEqual : kOpFOrdEqual)
+                                                    : (isNe ? kOpINotEqual : kOpIEqual));
+                const uint32_t resTy = getValueType(ty);
+                const uint32_t id = nextId();
+                emitInst(m_fnBody, cmpOp, {resTy, id, a, b});
+                m_nodeSpvId[n] = id;
+                return;
+            }
             m_nodeSpvId[n] = emitEquality(argTy, a, b, op == RvsdgOp::Ne);
             return;
         }
@@ -3364,12 +3676,17 @@ private:
         case RvsdgOp::Ge: {
             const RvsdgNodeId ln = m_graph.inputPool[is];
             const RvsdgNodeId rn = m_graph.inputPool[is + 1U];
-            const TypeId argTy = m_graph.nodeTypes[ln];
+            TypeId argTy = m_graph.nodeTypes[ln];
+            while (m_sema.types.kindOf(argTy) == TypeKind::Distinct) {
+                argTy = m_sema.types.distinctInfo(argTy).underlying;
+            }
+            const TypeId elemTy = m_sema.types.isSimdVec(argTy) ? m_sema.types.simdVecInfo(argTy).elem : argTy;
             const uint32_t a = getNodeVal(ln);
             const uint32_t b = getNodeVal(rn);
+            const uint32_t resTy = getValueType(ty);
             const uint32_t id = nextId();
             uint16_t spvOp = kOpULessThan;
-            if (m_sema.types.isFloat(argTy)) {
+            if (m_sema.types.isFloat(elemTy)) {
                 switch (op) {
                 case RvsdgOp::Lt:
                     spvOp = kOpFOrdLessThan;
@@ -3386,7 +3703,7 @@ private:
                 default:
                     break;
                 }
-            } else if (m_sema.types.isSignedInt(argTy)) {
+            } else if (m_sema.types.isSignedInt(elemTy)) {
                 switch (op) {
                 case RvsdgOp::Lt:
                     spvOp = kOpSLessThan;
@@ -3421,16 +3738,17 @@ private:
                     break;
                 }
             }
-            emitInst(m_fnBody, spvOp, {getBoolType(), id, a, b});
+            emitInst(m_fnBody, spvOp, {resTy, id, a, b});
             m_nodeSpvId[n] = id;
             return;
         }
         case RvsdgOp::LogAnd:
         case RvsdgOp::LogOr: {
+            const uint32_t resTy = getValueType(ty);
             const uint32_t a = getNodeVal(m_graph.inputPool[is]);
             const uint32_t b = getNodeVal(m_graph.inputPool[is + 1U]);
             const uint32_t id = nextId();
-            emitInst(m_fnBody, (op == RvsdgOp::LogAnd) ? kOpLogicalAnd : kOpLogicalOr, {getBoolType(), id, a, b});
+            emitInst(m_fnBody, (op == RvsdgOp::LogAnd) ? kOpLogicalAnd : kOpLogicalOr, {resTy, id, a, b});
             m_nodeSpvId[n] = id;
             return;
         }
@@ -3589,12 +3907,98 @@ private:
                 m_nodeSpvId[n] = sat;
                 return;
             }
+            if (mop == GpuMathOp::Clz || mop == GpuMathOp::Ctz) {
+                const RvsdgNodeId n0 = m_graph.inputPool[is];
+                uint32_t x = getNodeVal(n0);
+                const uint32_t argSpvTy = getValueType(m_graph.nodeTypes[n0]);
+                if (argSpvTy != resTy) {
+                    const uint32_t bc = nextId();
+                    emitInst(m_fnBody, kOpBitcast, {resTy, bc, x});
+                    x = bc;
+                }
+                const bool isSigned = m_sema.types.isSignedInt(elemTy);
+                const uint32_t condTy = getBoolOrVecBoolType(ty);
+                const uint32_t zeroC = getSplatConst(ty, isSigned ? getConstI32(0) : getConstU32(0U));
+                const uint32_t c32 = getSplatConst(ty, isSigned ? getConstI32(32) : getConstU32(32U));
+                const uint32_t isZero = nextId();
+                emitInst(m_fnBody, kOpIEqual, {condTy, isZero, x, zeroC});
+                if (mop == GpuMathOp::Clz) {
+                    const uint32_t msb = nextId();
+                    emitInst(m_fnBody, kOpExtInst, {resTy, msb, m_glslExtId, kGlslFindUMsb, x});
+                    const uint32_t c31 = getSplatConst(ty, isSigned ? getConstI32(31) : getConstU32(31U));
+                    const uint32_t sub = nextId();
+                    emitInst(m_fnBody, kOpISub, {resTy, sub, c31, msb});
+                    const uint32_t res = nextId();
+                    emitInst(m_fnBody, kOpSelect, {resTy, res, isZero, c32, sub});
+                    m_nodeSpvId[n] = res;
+                } else {
+                    const uint32_t lsb = nextId();
+                    emitInst(m_fnBody, kOpExtInst, {resTy, lsb, m_glslExtId, kGlslFindILsb, x});
+                    const uint32_t res = nextId();
+                    emitInst(m_fnBody, kOpSelect, {resTy, res, isZero, c32, lsb});
+                    m_nodeSpvId[n] = res;
+                }
+                return;
+            }
             const uint32_t id = nextId();
             if (mop == GpuMathOp::Dot) {
                 const uint32_t a = getNodeVal(m_graph.inputPool[is]);
                 const uint32_t b = getNodeVal(m_graph.inputPool[is + 1U]);
                 emitInst(m_fnBody, kOpDot, {resTy, id, a, b});
                 maybeDecorateNoContraction(id, flags);
+                m_nodeSpvId[n] = id;
+                return;
+            }
+            if (mop == GpuMathOp::Transpose) {
+                emitInst(m_fnBody, kOpTranspose, {resTy, id, getNodeVal(m_graph.inputPool[is])});
+                m_nodeSpvId[n] = id;
+                return;
+            }
+            if (mop == GpuMathOp::Popcnt) {
+                emitInst(m_fnBody, kOpBitCount, {resTy, id, getNodeVal(m_graph.inputPool[is])});
+                m_nodeSpvId[n] = id;
+                return;
+            }
+            if (mop == GpuMathOp::ReverseBits) {
+                emitInst(m_fnBody, kOpBitReverse, {resTy, id, getNodeVal(m_graph.inputPool[is])});
+                m_nodeSpvId[n] = id;
+                return;
+            }
+            if (mop == GpuMathOp::BitfieldExtract) {
+                const uint32_t val = getNodeVal(m_graph.inputPool[is]);
+                const uint32_t off = getNodeVal(m_graph.inputPool[is + 1U]);
+                const uint32_t cnt = getNodeVal(m_graph.inputPool[is + 2U]);
+                const uint16_t spvOp = m_sema.types.isSignedInt(elemTy) ? kOpBitFieldSExtract : kOpBitFieldUExtract;
+                emitInst(m_fnBody, spvOp, {resTy, id, val, off, cnt});
+                m_nodeSpvId[n] = id;
+                return;
+            }
+            if (mop == GpuMathOp::BitfieldInsert) {
+                const uint32_t base = getNodeVal(m_graph.inputPool[is]);
+                const uint32_t ins = getNodeVal(m_graph.inputPool[is + 1U]);
+                const uint32_t off = getNodeVal(m_graph.inputPool[is + 2U]);
+                const uint32_t cnt = getNodeVal(m_graph.inputPool[is + 3U]);
+                emitInst(m_fnBody, kOpBitFieldInsert, {resTy, id, base, ins, off, cnt});
+                m_nodeSpvId[n] = id;
+                return;
+            }
+            if (mop == GpuMathOp::Select) {
+                const uint32_t cond = getNodeVal(m_graph.inputPool[is]);
+                const uint32_t a = getNodeVal(m_graph.inputPool[is + 1U]);
+                const uint32_t b = getNodeVal(m_graph.inputPool[is + 2U]);
+                emitInst(m_fnBody, kOpSelect, {resTy, id, cond, a, b});
+                m_nodeSpvId[n] = id;
+                return;
+            }
+            if (mop == GpuMathOp::Any || mop == GpuMathOp::All) {
+                emitInst(m_fnBody, (mop == GpuMathOp::Any) ? kOpAny : kOpAll,
+                         {resTy, id, getNodeVal(m_graph.inputPool[is])});
+                m_nodeSpvId[n] = id;
+                return;
+            }
+            if (mop == GpuMathOp::IsNan || mop == GpuMathOp::IsInf) {
+                emitInst(m_fnBody, (mop == GpuMathOp::IsNan) ? kOpIsNan : kOpIsInf,
+                         {resTy, id, getNodeVal(m_graph.inputPool[is])});
                 m_nodeSpvId[n] = id;
                 return;
             }
@@ -3774,10 +4178,58 @@ private:
                 emitInst(m_fnBody, kOpExtInst, {resTy, id, m_glslExtId, kGlslFaceForward, a, b, c});
                 break;
             }
+            case GpuMathOp::Determinant:
+                emitUnaryGlsl(kGlslDeterminant);
+                break;
+            case GpuMathOp::Inverse:
+                emitUnaryGlsl(kGlslMatrixInverse);
+                break;
+            case GpuMathOp::PackUnorm4x8:
+                emitUnaryGlsl(kGlslPackUnorm4x8);
+                break;
+            case GpuMathOp::UnpackUnorm4x8:
+                emitUnaryGlsl(kGlslUnpackUnorm4x8);
+                break;
+            case GpuMathOp::PackSnorm4x8:
+                emitUnaryGlsl(kGlslPackSnorm4x8);
+                break;
+            case GpuMathOp::UnpackSnorm4x8:
+                emitUnaryGlsl(kGlslUnpackSnorm4x8);
+                break;
+            case GpuMathOp::PackUnorm2x16:
+                emitUnaryGlsl(kGlslPackUnorm2x16);
+                break;
+            case GpuMathOp::UnpackUnorm2x16:
+                emitUnaryGlsl(kGlslUnpackUnorm2x16);
+                break;
+            case GpuMathOp::PackSnorm2x16:
+                emitUnaryGlsl(kGlslPackSnorm2x16);
+                break;
+            case GpuMathOp::UnpackSnorm2x16:
+                emitUnaryGlsl(kGlslUnpackSnorm2x16);
+                break;
+            case GpuMathOp::PackHalf2x16:
+                emitUnaryGlsl(kGlslPackHalf2x16);
+                break;
+            case GpuMathOp::UnpackHalf2x16:
+                emitUnaryGlsl(kGlslUnpackHalf2x16);
+                break;
             case GpuMathOp::Dot:
             case GpuMathOp::Dpdx:
             case GpuMathOp::Dpdy:
             case GpuMathOp::Fwidth:
+            case GpuMathOp::Transpose:
+            case GpuMathOp::Clz:
+            case GpuMathOp::Ctz:
+            case GpuMathOp::Popcnt:
+            case GpuMathOp::ReverseBits:
+            case GpuMathOp::BitfieldExtract:
+            case GpuMathOp::BitfieldInsert:
+            case GpuMathOp::Select:
+            case GpuMathOp::Any:
+            case GpuMathOp::All:
+            case GpuMathOp::IsNan:
+            case GpuMathOp::IsInf:
                 break;
             }
             m_nodeSpvId[n] = id;

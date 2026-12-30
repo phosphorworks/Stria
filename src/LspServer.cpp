@@ -1248,7 +1248,7 @@ constexpr std::array<BuiltinMember, 1> kUniformMethods = {{
     {"get", 3, "fn get(ubo: Uniform[T]) -> T"},
 }};
 
-constexpr std::array<BuiltinMember, 55> kGpuMethods = {{
+constexpr std::array<BuiltinMember, 79> kGpuMethods = {{
     {"discard", 3, "fn discard()"},
     {"barrier", 3, "fn barrier()"},
     {"memory_barrier", 3, "fn memory_barrier()"},
@@ -1304,6 +1304,45 @@ constexpr std::array<BuiltinMember, 55> kGpuMethods = {{
     {"reflect", 3, "fn reflect(i, n)"},
     {"refract", 3, "fn refract(i, n, eta)"},
     {"face_forward", 3, "fn face_forward(n, i, nref)"},
+    {"transpose", 3, "fn transpose(m: matN) -> matN"},
+    {"determinant", 3, "fn determinant(m: matN) -> f32"},
+    {"inverse", 3, "fn inverse(m: matN) -> matN"},
+    {"clz", 3, "fn clz(x: i32 | u32 | i32xN | u32xN) -> T"},
+    {"ctz", 3, "fn ctz(x: i32 | u32 | i32xN | u32xN) -> T"},
+    {"popcnt", 3, "fn popcnt(x: i32 | u32 | i32xN | u32xN) -> T"},
+    {"reverse_bits", 3, "fn reverse_bits(x: i32 | u32 | i32xN | u32xN) -> T"},
+    {"bitfield_extract", 3, "fn bitfield_extract(val: T, offset: u32 | i32, count: u32 | i32) -> T"},
+    {"bitfield_insert", 3, "fn bitfield_insert(base: T, insert: T, offset: u32 | i32, count: u32 | i32) -> T"},
+    {"pack_unorm4x8", 3, "fn pack_unorm4x8(v: f32x4) -> u32"},
+    {"unpack_unorm4x8", 3, "fn unpack_unorm4x8(p: u32) -> f32x4"},
+    {"pack_snorm4x8", 3, "fn pack_snorm4x8(v: f32x4) -> u32"},
+    {"unpack_snorm4x8", 3, "fn unpack_snorm4x8(p: u32) -> f32x4"},
+    {"pack_unorm2x16", 3, "fn pack_unorm2x16(v: f32x2) -> u32"},
+    {"unpack_unorm2x16", 3, "fn unpack_unorm2x16(p: u32) -> f32x2"},
+    {"pack_snorm2x16", 3, "fn pack_snorm2x16(v: f32x2) -> u32"},
+    {"unpack_snorm2x16", 3, "fn unpack_snorm2x16(p: u32) -> f32x2"},
+    {"pack_half2x16", 3, "fn pack_half2x16(v: f32x2) -> u32"},
+    {"unpack_half2x16", 3, "fn unpack_half2x16(p: u32) -> f32x2"},
+    {"select", 3, "fn select(cond: bool | boolxN, a: T, b: T) -> T"},
+    {"any", 3, "fn any(b: boolxN) -> bool"},
+    {"all", 3, "fn all(b: boolxN) -> bool"},
+    {"isnan", 3, "fn isnan(x: f32 | f32xN) -> bool | boolxN"},
+    {"isinf", 3, "fn isinf(x: f32 | f32xN) -> bool | boolxN"},
+}};
+
+constexpr std::array<BuiltinMember, 2> kMat2Methods = {{
+    {"new", 2, "fn new(c0: f32x2, c1: f32x2) -> mat2"},
+    {"diag", 2, "fn diag(s: f32) -> mat2"},
+}};
+
+constexpr std::array<BuiltinMember, 2> kMat3Methods = {{
+    {"new", 2, "fn new(c0: f32x3, c1: f32x3, c2: f32x3) -> mat3"},
+    {"diag", 2, "fn diag(s: f32) -> mat3"},
+}};
+
+constexpr std::array<BuiltinMember, 2> kMat4Methods = {{
+    {"new", 2, "fn new(c0: f32x4, c1: f32x4, c2: f32x4, c3: f32x4) -> mat4"},
+    {"diag", 2, "fn diag(s: f32) -> mat4"},
 }};
 
 constexpr std::array<BuiltinMember, 3> kCPtrAllMethods = {{
@@ -1396,8 +1435,10 @@ bool isBuiltinEndianName(std::string_view name)
 
 bool isBuiltinSimdTypeName(std::string_view name)
 {
-    return name == "f32x2" || name == "f32x4" || name == "f64x2" || name == "i32x4" || name == "u32x4"
-        || name == "u8x16" || name == "i8x16" || name == "i16x8" || name == "u16x8";
+    return name == "f32x2" || name == "f32x3" || name == "f32x4" || name == "f64x2" || name == "i32x2"
+        || name == "i32x3" || name == "i32x4" || name == "u32x2" || name == "u32x3" || name == "u32x4"
+        || name == "boolx2" || name == "boolx3" || name == "boolx4" || name == "u8x16" || name == "i8x16"
+        || name == "i16x8" || name == "u16x8";
 }
 
 uint32_t simdLaneCountForName(std::string_view name, std::string_view& elemOut)
@@ -1405,6 +1446,10 @@ uint32_t simdLaneCountForName(std::string_view name, std::string_view& elemOut)
     if (name == "f32x2") {
         elemOut = "f32";
         return 2U;
+    }
+    if (name == "f32x3") {
+        elemOut = "f32";
+        return 3U;
     }
     if (name == "f32x4") {
         elemOut = "f32";
@@ -1414,12 +1459,40 @@ uint32_t simdLaneCountForName(std::string_view name, std::string_view& elemOut)
         elemOut = "f64";
         return 2U;
     }
+    if (name == "i32x2") {
+        elemOut = "i32";
+        return 2U;
+    }
+    if (name == "i32x3") {
+        elemOut = "i32";
+        return 3U;
+    }
     if (name == "i32x4") {
         elemOut = "i32";
         return 4U;
     }
+    if (name == "u32x2") {
+        elemOut = "u32";
+        return 2U;
+    }
+    if (name == "u32x3") {
+        elemOut = "u32";
+        return 3U;
+    }
     if (name == "u32x4") {
         elemOut = "u32";
+        return 4U;
+    }
+    if (name == "boolx2") {
+        elemOut = "bool";
+        return 2U;
+    }
+    if (name == "boolx3") {
+        elemOut = "bool";
+        return 3U;
+    }
+    if (name == "boolx4") {
+        elemOut = "bool";
         return 4U;
     }
     return 0U;
@@ -1513,6 +1586,15 @@ std::span<const BuiltinMember> builtinNamespaceMembers(std::string_view name)
     }
     if (name == "gpu") {
         return kGpuMethods;
+    }
+    if (name == "mat2") {
+        return kMat2Methods;
+    }
+    if (name == "mat3") {
+        return kMat3Methods;
+    }
+    if (name == "mat4") {
+        return kMat4Methods;
     }
     if (name == "CPtr") {
         return kCPtrAllMethods;
@@ -5397,17 +5479,29 @@ private:
             if (t == "Str" || t == "str") {
                 return "u8";
             }
-            if (t == "f32x2" || t == "f32x4") {
+            if (t == "f32x2" || t == "f32x3" || t == "f32x4") {
                 return "f32";
             }
             if (t == "f64x2") {
                 return "f64";
             }
-            if (t == "i32x4") {
+            if (t == "i32x2" || t == "i32x3" || t == "i32x4") {
                 return "i32";
             }
-            if (t == "u32x4") {
+            if (t == "u32x2" || t == "u32x3" || t == "u32x4") {
                 return "u32";
+            }
+            if (t == "boolx2" || t == "boolx3" || t == "boolx4") {
+                return "bool";
+            }
+            if (t == "mat2") {
+                return "f32x2";
+            }
+            if (t == "mat3") {
+                return "f32x3";
+            }
+            if (t == "mat4") {
+                return "f32x4";
             }
             if (t == "u8x16") {
                 return "u8";
@@ -6063,7 +6157,15 @@ private:
                 "gpu",
                 "f32x3",
                 "i32x2",
+                "i32x3",
                 "u32x2",
+                "u32x3",
+                "boolx2",
+                "boolx3",
+                "boolx4",
+                "mat2",
+                "mat3",
+                "mat4",
                 "target",
                 "TargetOs",
                 "TargetArch",

@@ -1728,6 +1728,10 @@ private:
             const auto sl = m_sema.types.structLayoutOf(baseTy);
             for (size_t i = 0; i < si.fields.size() && i < sl.fields.size(); ++i) {
                 if (si.fields[i].name == m_ast.names[id]) {
+                    if (sl.fields[i].isStridedStd140Array || sl.fields[i].isStridedStd140Matrix) {
+                        fail(m_ast.spans[id], "strided std140 field is not supported in x86-64 lowering");
+                        return false;
+                    }
                     if (sl.fields[i].byteOffset > 0U) {
                         m_cb.addRI32(dstReg, static_cast<int32_t>(sl.fields[i].byteOffset));
                     }
@@ -2367,6 +2371,11 @@ private:
 
     bool emitUnary(NodeId id, TypeId ty)
     {
+        const TypeId rawTy = unwrapDistinct(ty);
+        if (m_sema.types.isMatrix(rawTy) || m_sema.types.isBoolVec(rawTy)) {
+            fail(m_ast.spans[id], "matrix and boolean vector unary operators are not supported in x86-64 lowering");
+            return false;
+        }
         const auto op = static_cast<TokenKind>(m_ast.c[id]);
         const NodeId inner = m_ast.a[id];
         if (op == TokenKind::Minus && inner != kInvalidNode && m_ast.kinds[inner] == NodeKind::LiteralExpr
@@ -2458,6 +2467,13 @@ private:
         const NodeId lhs = m_ast.a[id];
         const NodeId rhs = m_ast.b[id];
         const TypeId lt = unwrapDistinct(m_sema.nodeTypes[lhs]);
+        const TypeId rt = unwrapDistinct(m_sema.nodeTypes[rhs]);
+        const TypeId resTy = unwrapDistinct(ty);
+        if (m_sema.types.isMatrix(lt) || m_sema.types.isMatrix(rt) || m_sema.types.isMatrix(resTy)
+            || m_sema.types.isBoolVec(lt) || m_sema.types.isBoolVec(rt) || m_sema.types.isBoolVec(resTy)) {
+            fail(m_ast.spans[id], "matrix and boolean vector binary operators are not supported in x86-64 lowering");
+            return false;
+        }
 
         if (op == TokenKind::KwAnd || op == TokenKind::KwOr) {
             if (!emitExpr(lhs, true)) {
@@ -3651,6 +3667,10 @@ private:
             const SymId fname = m_ast.names[fi];
             for (size_t k = 0; k < si.fields.size() && k < sl.fields.size(); ++k) {
                 if (si.fields[k].name == fname) {
+                    if (sl.fields[k].isStridedStd140Array || sl.fields[k].isStridedStd140Matrix) {
+                        fail(m_ast.spans[id], "strided std140 field is not supported in x86-64 lowering");
+                        return false;
+                    }
                     const TypeId ft = unwrapDistinct(si.fields[k].type);
                     const int32_t foff = slot + static_cast<int32_t>(sl.fields[k].byteOffset);
                     if (isAggregate(ft)) {

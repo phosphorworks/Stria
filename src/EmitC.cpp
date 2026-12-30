@@ -1125,6 +1125,12 @@ private:
         case TypeKind::Sampler2DShadow:
         case TypeKind::Uniform:
             return "stria_unit";
+        case TypeKind::Mat2:
+            return "stria_mat2";
+        case TypeKind::Mat3:
+            return "stria_mat3";
+        case TypeKind::Mat4:
+            return "stria_mat4";
         }
         return "stria_unit";
     }
@@ -3177,7 +3183,51 @@ private:
               << "STRIA_MAYBE_UNUSED static inline void stria_eprint_u64(uint64_t v, bool nl) { "
               << "fprintf(stderr, \"%\" PRIu64 \"%s\", v, nl ? \"\\n\" : \"\"); }\n"
               << "STRIA_MAYBE_UNUSED static inline void stria_eprint_f64(double v, bool nl) { "
-              << "fprintf(stderr, \"%.6g%s\", v, nl ? \"\\n\" : \"\"); }\n\n";
+              << "fprintf(stderr, \"%.6g%s\", v, nl ? \"\\n\" : \"\"); }\n"
+              << "STRIA_MAYBE_UNUSED static inline uint32_t stria_bitfield_uextract_u32(uint32_t v, uint32_t off, "
+                 "uint32_t cnt) { "
+              << "if (cnt == 0u || off >= 32u) return 0u; "
+              << "uint32_t rem = 32u - off; uint32_t eff = (cnt > rem) ? rem : cnt; "
+              << "if (eff >= 32u) return v; "
+              << "return (v >> off) & ((1u << eff) - 1u); }\n"
+              << "STRIA_MAYBE_UNUSED static inline int32_t stria_bitfield_sextract_i32(int32_t v, uint32_t off, "
+                 "uint32_t cnt) { "
+              << "if (cnt == 0u || off >= 32u) return 0; "
+              << "uint32_t u = (uint32_t)v; uint32_t rem = 32u - off; uint32_t eff = (cnt > rem) ? rem : cnt; "
+              << "uint32_t bits = (eff >= 32u) ? u : ((u >> off) & ((1u << eff) - 1u)); "
+              << "if (eff < 32u && (bits & (1u << (eff - 1u))) != 0u) { bits |= ~((1u << eff) - 1u); } "
+              << "int32_t out = 0; memcpy(&out, &bits, 4u); return out; }\n"
+              << "STRIA_MAYBE_UNUSED static inline uint32_t stria_bitfield_insert_u32(uint32_t base, uint32_t ins, "
+                 "uint32_t off, uint32_t cnt) { "
+              << "if (cnt == 0u || off >= 32u) return base; "
+              << "uint32_t rem = 32u - off; uint32_t eff = (cnt > rem) ? rem : cnt; "
+              << "if (eff >= 32u) return ins; "
+              << "uint32_t mask = ((1u << eff) - 1u) << off; "
+              << "return (base & ~mask) | ((ins << off) & mask); }\n"
+              << "STRIA_MAYBE_UNUSED static inline uint16_t stria_f32_to_f16(float f) { "
+              << "uint32_t x = 0u; memcpy(&x, &f, 4u); "
+              << "uint32_t sign = (x >> 16u) & 0x8000u; uint32_t raw_exp = (x >> 23u) & 0xFFu; uint32_t mant = x & "
+                 "0x7FFFFFu; "
+              << "if (raw_exp == 255u) { if (mant == 0u) return (uint16_t)(sign | 0x7C00u); uint32_t qnan = (mant >> "
+                 "13u) | 0x0200u; return (uint16_t)(sign | 0x7C00u | (qnan ? qnan : 1u)); } "
+              << "int32_t exp = (int32_t)raw_exp - 112; "
+              << "if (exp <= 0) { if (exp < -10) return (uint16_t)sign; uint32_t sig = mant | 0x800000u; uint32_t "
+                 "shift = (uint32_t)(14 - exp); uint32_t half_bit = 1u << (shift - 1u); uint32_t rem_mask = (1u << "
+                 "shift) - 1u; uint32_t rem = sig & rem_mask; uint32_t res = sig >> shift; if (rem > half_bit || (rem "
+                 "== half_bit && (res & 1u) != 0u)) { res += 1u; } return (uint16_t)(sign | res); } "
+              << "if (exp >= 31) return (uint16_t)(sign | 0x7C00u); "
+              << "uint32_t res = ((uint32_t)exp << 10u) + (mant >> 13u); uint32_t rem = mant & 0x1FFFu; "
+              << "if (rem > 0x1000u || (rem == 0x1000u && (res & 1u) != 0u)) { res += 1u; } "
+              << "if (res >= 0x7C00u) return (uint16_t)(sign | 0x7C00u); "
+              << "return (uint16_t)(sign | res); }\n"
+              << "STRIA_MAYBE_UNUSED static inline float stria_f16_to_f32(uint16_t h) { "
+              << "uint32_t sign = ((uint32_t)h & 0x8000u) << 16u; uint32_t exp = (uint32_t)((h >> 10u) & 0x1Fu); "
+                 "uint32_t mant = (uint32_t)(h & 0x3FFu); uint32_t f = 0u; "
+              << "if (exp == 0u) { if (mant == 0u) { f = sign; } else { exp = 113u; while ((mant & 0x400u) == 0u) { "
+                 "mant <<= 1u; exp -= 1u; } mant &= 0x3FFu; f = sign | (exp << 23u) | (mant << 13u); } } "
+              << "else if (exp == 31u) { f = sign | 0x7F800000u | (mant << 13u); } "
+              << "else { f = sign | ((exp + 112u) << 23u) | (mant << 13u); } "
+              << "float out = 0.0f; memcpy(&out, &f, 4u); return out; }\n\n";
     }
 
     static const char* unsignedCTypeForIntKind(TypeKind k)
@@ -3272,7 +3322,7 @@ private:
                 if (outFl != nullptr) {
                     *outFl = sl.fields[i];
                 }
-                return sl.fields[i].isStridedStd140Array;
+                return sl.fields[i].isStridedStd140Array || sl.fields[i].isStridedStd140Matrix;
             }
         }
         return false;
@@ -3291,6 +3341,11 @@ private:
             return;
         }
         if (k == TypeKind::SimdVec) {
+            indent(m_out, ind);
+            m_out << "if (!" << cType(tid) << "_eq(" << aExpr << ", " << bExpr << ")) return false;\n";
+            return;
+        }
+        if (m_sema.types.isMatrix(tid)) {
             indent(m_out, ind);
             m_out << "if (!" << cType(tid) << "_eq(" << aExpr << ", " << bExpr << ")) return false;\n";
             return;
@@ -3410,19 +3465,32 @@ private:
             const StructLayout sl = m_sema.types.structLayoutOf(tid);
             for (size_t i = 0; i < si.fields.size(); ++i) {
                 const std::string fn(m_strings.view(si.fields[i].name));
-                if (sl.valid && i < sl.fields.size() && sl.fields[i].isStridedStd140Array) {
+                if (sl.valid && i < sl.fields.size() && sl.fields[i].isStridedStd140Matrix) {
+                    emitValueEqCheck(ct + "_get_" + fn + "(" + aExpr + ")", ct + "_get_" + fn + "(" + bExpr + ")",
+                                     si.fields[i].type, ind, depth + 1);
+                } else if (sl.valid && i < sl.fields.size() && sl.fields[i].isStridedStd140Array) {
                     TypeId ft = si.fields[i].type;
                     while (m_sema.types.kindOf(ft) == TypeKind::Distinct) {
                         ft = m_sema.types.distinctInfo(ft).underlying;
                     }
                     const auto& ai = m_sema.types.arrayInfo(ft);
-                    const std::string iv = "_i" + std::to_string(depth);
-                    indent(m_out, ind);
-                    m_out << "for (size_t " << iv << " = 0; " << iv << " < " << ai.length << "u; ++" << iv << ") {\n";
-                    emitValueEqCheck("(" + aExpr + ").f_" + fn + "[" + iv + "].v",
-                                     "(" + bExpr + ").f_" + fn + "[" + iv + "].v", ai.elem, ind + 1, depth + 1);
-                    indent(m_out, ind);
-                    m_out << "}\n";
+                    TypeId elemBase = ai.elem;
+                    while (m_sema.types.kindOf(elemBase) == TypeKind::Distinct) {
+                        elemBase = m_sema.types.distinctInfo(elemBase).underlying;
+                    }
+                    if (m_sema.types.kindOf(elemBase) == TypeKind::Mat2) {
+                        emitValueEqCheck(ct + "_get_" + fn + "(" + aExpr + ")", ct + "_get_" + fn + "(" + bExpr + ")",
+                                         si.fields[i].type, ind, depth + 1);
+                    } else {
+                        const std::string iv = "_i" + std::to_string(depth);
+                        indent(m_out, ind);
+                        m_out << "for (size_t " << iv << " = 0; " << iv << " < " << ai.length << "u; ++" << iv
+                              << ") {\n";
+                        emitValueEqCheck("(" + aExpr + ").f_" + fn + "[" + iv + "].v",
+                                         "(" + bExpr + ").f_" + fn + "[" + iv + "].v", ai.elem, ind + 1, depth + 1);
+                        indent(m_out, ind);
+                        m_out << "}\n";
+                    }
                 } else {
                     emitValueEqCheck("(" + aExpr + ").f_" + fn, "(" + bExpr + ").f_" + fn, si.fields[i].type, ind,
                                      depth + 1);
@@ -3535,6 +3603,23 @@ private:
               << "    for (size_t i = 0; i < " << n << "u; ++i) { if (a.v[i] != b.v[i]) return false; }\n"
               << "    return true;\n"
               << "}\n";
+        if (ek == TypeKind::Bool) {
+            m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_not(" << vt << " a) { " << vt
+                  << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = !a.v[i]; return r; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_and(" << vt << " a, " << vt << " b) { "
+                  << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = (a.v[i] && b.v[i]); return r; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_or(" << vt << " a, " << vt << " b) { "
+                  << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = (a.v[i] || b.v[i]); return r; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_veq(" << vt << " a, " << vt << " b) { "
+                  << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = (a.v[i] == b.v[i]); return r; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_vne(" << vt << " a, " << vt << " b) { "
+                  << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = (a.v[i] != b.v[i]); return r; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline bool " << vt << "_any(" << vt << " a) { for (size_t i = 0; i < "
+                  << n << "u; ++i) { if (a.v[i]) return true; } return false; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline bool " << vt << "_all(" << vt << " a) { for (size_t i = 0; i < "
+                  << n << "u; ++i) { if (!a.v[i]) return false; } return true; }\n\n";
+            return;
+        }
         if (isFlt) {
             const char* fminFn = isF32 ? "fminf" : "fmin";
             const char* fmaxFn = isF32 ? "fmaxf" : "fmax";
@@ -3765,6 +3850,118 @@ private:
                   << "_Static_assert(sizeof(" << vt << ") == " << lay.size << "u, \"simd size mismatch\");\n"
                   << "_Static_assert(_Alignof(" << vt << ") == " << lay.align << "u, \"simd align mismatch\");\n\n";
             emitSimdHelpers(tid);
+        } else if (k == TypeKind::Mat2 || k == TypeKind::Mat3 || k == TypeKind::Mat4) {
+            emitted.insert(tid);
+            const uint32_t dim = (k == TypeKind::Mat2) ? 2U : ((k == TypeKind::Mat3) ? 3U : 4U);
+            const uint32_t colStrideFloats = (dim == 2U) ? 2U : 4U;
+            const TypeLayout lay = m_sema.types.layoutOf(tid);
+            const std::string mt = cType(tid);
+            m_out << "struct " << mt << " {\n"
+                  << "    _Alignas(" << lay.align << ") float c[" << dim << "][" << colStrideFloats << "];\n"
+                  << "};\n"
+                  << "_Static_assert(sizeof(" << mt << ") == " << lay.size << "u, \"mat size mismatch\");\n"
+                  << "_Static_assert(_Alignof(" << mt << ") == " << lay.align << "u, \"mat align mismatch\");\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << mt << " " << mt << "_diag(float s) { " << mt
+                  << " r = {0}; for (size_t i = 0; i < " << dim << "u; ++i) r.c[i][i] = s; return r; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << mt << " " << mt << "_add(" << mt << " a, " << mt << " b) { "
+                  << mt << " r = {0}; for (size_t c = 0; c < " << dim << "u; ++c) for (size_t k = 0; k < " << dim
+                  << "u; ++k) r.c[c][k] = a.c[c][k] + b.c[c][k]; return r; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << mt << " " << mt << "_sub(" << mt << " a, " << mt << " b) { "
+                  << mt << " r = {0}; for (size_t c = 0; c < " << dim << "u; ++c) for (size_t k = 0; k < " << dim
+                  << "u; ++k) r.c[c][k] = a.c[c][k] - b.c[c][k]; return r; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << mt << " " << mt << "_neg(" << mt << " a) { " << mt
+                  << " r = {0}; for (size_t c = 0; c < " << dim << "u; ++c) for (size_t k = 0; k < " << dim
+                  << "u; ++k) r.c[c][k] = -a.c[c][k]; return r; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << mt << " " << mt << "_scale(" << mt << " a, float s) { "
+                  << mt << " r = {0}; for (size_t c = 0; c < " << dim << "u; ++c) for (size_t k = 0; k < " << dim
+                  << "u; ++k) r.c[c][k] = a.c[c][k] * s; return r; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << mt << " " << mt << "_mul(" << mt << " a, " << mt << " b) { "
+                  << mt << " r = {0}; for (size_t c = 0; c < " << dim << "u; ++c) for (size_t k = 0; k < " << dim
+                  << "u; ++k) { float acc = 0.0f; for (size_t j = 0; j < " << dim
+                  << "u; ++j) acc += a.c[j][k] * b.c[c][j]; r.c[c][k] = acc; } return r; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline bool " << mt << "_eq(" << mt << " a, " << mt
+                  << " b) { for (size_t c = 0; c < " << dim << "u; ++c) for (size_t k = 0; k < " << dim
+                  << "u; ++k) { if (a.c[c][k] != b.c[c][k]) return false; } return true; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << mt << " " << mt << "_transpose(" << mt << " a) { " << mt
+                  << " r = {0}; for (size_t c = 0; c < " << dim << "u; ++c) for (size_t k = 0; k < " << dim
+                  << "u; ++k) r.c[c][k] = a.c[k][c]; return r; }\n";
+            if (dim == 2U) {
+                m_out << "STRIA_MAYBE_UNUSED static inline float stria_mat2_det(stria_mat2 a) { return a.c[0][0] * "
+                         "a.c[1][1] - a.c[1][0] * a.c[0][1]; }\n"
+                      << "STRIA_MAYBE_UNUSED static inline stria_mat2 stria_mat2_inv(stria_mat2 a) { float d = "
+                         "stria_mat2_det(a); float inv = 1.0f / d; stria_mat2 r = {0}; r.c[0][0] = a.c[1][1] * inv; "
+                         "r.c[0][1] = -a.c[0][1] * inv; r.c[1][0] = -a.c[1][0] * inv; r.c[1][1] = a.c[0][0] * inv; "
+                         "return r; }\n\n";
+            } else if (dim == 3U) {
+                m_out << "STRIA_MAYBE_UNUSED static inline float stria_mat3_det(stria_mat3 a) {\n"
+                      << "    float c00 = a.c[1][1] * a.c[2][2] - a.c[2][1] * a.c[1][2];\n"
+                      << "    float c01 = a.c[2][1] * a.c[0][2] - a.c[0][1] * a.c[2][2];\n"
+                      << "    float c02 = a.c[0][1] * a.c[1][2] - a.c[1][1] * a.c[0][2];\n"
+                      << "    return a.c[0][0] * c00 + a.c[1][0] * c01 + a.c[2][0] * c02;\n"
+                      << "}\n"
+                      << "STRIA_MAYBE_UNUSED static inline stria_mat3 stria_mat3_inv(stria_mat3 a) {\n"
+                      << "    float d = stria_mat3_det(a); float inv = 1.0f / d; stria_mat3 r = {0};\n"
+                      << "    r.c[0][0] = (a.c[1][1] * a.c[2][2] - a.c[2][1] * a.c[1][2]) * inv;\n"
+                      << "    r.c[0][1] = (a.c[2][1] * a.c[0][2] - a.c[0][1] * a.c[2][2]) * inv;\n"
+                      << "    r.c[0][2] = (a.c[0][1] * a.c[1][2] - a.c[1][1] * a.c[0][2]) * inv;\n"
+                      << "    r.c[1][0] = (a.c[2][0] * a.c[1][2] - a.c[1][0] * a.c[2][2]) * inv;\n"
+                      << "    r.c[1][1] = (a.c[0][0] * a.c[2][2] - a.c[2][0] * a.c[0][2]) * inv;\n"
+                      << "    r.c[1][2] = (a.c[1][0] * a.c[0][2] - a.c[0][0] * a.c[1][2]) * inv;\n"
+                      << "    r.c[2][0] = (a.c[1][0] * a.c[2][1] - a.c[2][0] * a.c[1][1]) * inv;\n"
+                      << "    r.c[2][1] = (a.c[2][0] * a.c[0][1] - a.c[0][0] * a.c[2][1]) * inv;\n"
+                      << "    r.c[2][2] = (a.c[0][0] * a.c[1][1] - a.c[1][0] * a.c[0][1]) * inv;\n"
+                      << "    return r;\n"
+                      << "}\n\n";
+            } else {
+                m_out << "STRIA_MAYBE_UNUSED static inline float stria_mat4_det(stria_mat4 a) {\n"
+                      << "    float s0 = a.c[0][0] * a.c[1][1] - a.c[1][0] * a.c[0][1];\n"
+                      << "    float s1 = a.c[0][0] * a.c[2][1] - a.c[2][0] * a.c[0][1];\n"
+                      << "    float s2 = a.c[0][0] * a.c[3][1] - a.c[3][0] * a.c[0][1];\n"
+                      << "    float s3 = a.c[1][0] * a.c[2][1] - a.c[2][0] * a.c[1][1];\n"
+                      << "    float s4 = a.c[1][0] * a.c[3][1] - a.c[3][0] * a.c[1][1];\n"
+                      << "    float s5 = a.c[2][0] * a.c[3][1] - a.c[3][0] * a.c[2][1];\n"
+                      << "    float c5 = a.c[2][2] * a.c[3][3] - a.c[3][2] * a.c[2][3];\n"
+                      << "    float c4 = a.c[1][2] * a.c[3][3] - a.c[3][2] * a.c[1][3];\n"
+                      << "    float c3 = a.c[1][2] * a.c[2][3] - a.c[2][2] * a.c[1][3];\n"
+                      << "    float c2 = a.c[0][2] * a.c[3][3] - a.c[3][2] * a.c[0][3];\n"
+                      << "    float c1 = a.c[0][2] * a.c[2][3] - a.c[2][2] * a.c[0][3];\n"
+                      << "    float c0 = a.c[0][2] * a.c[1][3] - a.c[1][2] * a.c[0][3];\n"
+                      << "    return s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;\n"
+                      << "}\n"
+                      << "STRIA_MAYBE_UNUSED static inline stria_mat4 stria_mat4_inv(stria_mat4 a) {\n"
+                      << "    float s0 = a.c[0][0] * a.c[1][1] - a.c[1][0] * a.c[0][1];\n"
+                      << "    float s1 = a.c[0][0] * a.c[2][1] - a.c[2][0] * a.c[0][1];\n"
+                      << "    float s2 = a.c[0][0] * a.c[3][1] - a.c[3][0] * a.c[0][1];\n"
+                      << "    float s3 = a.c[1][0] * a.c[2][1] - a.c[2][0] * a.c[1][1];\n"
+                      << "    float s4 = a.c[1][0] * a.c[3][1] - a.c[3][0] * a.c[1][1];\n"
+                      << "    float s5 = a.c[2][0] * a.c[3][1] - a.c[3][0] * a.c[2][1];\n"
+                      << "    float c5 = a.c[2][2] * a.c[3][3] - a.c[3][2] * a.c[2][3];\n"
+                      << "    float c4 = a.c[1][2] * a.c[3][3] - a.c[3][2] * a.c[1][3];\n"
+                      << "    float c3 = a.c[1][2] * a.c[2][3] - a.c[2][2] * a.c[1][3];\n"
+                      << "    float c2 = a.c[0][2] * a.c[3][3] - a.c[3][2] * a.c[0][3];\n"
+                      << "    float c1 = a.c[0][2] * a.c[2][3] - a.c[2][2] * a.c[0][3];\n"
+                      << "    float c0 = a.c[0][2] * a.c[1][3] - a.c[1][2] * a.c[0][3];\n"
+                      << "    float inv = 1.0f / (s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0);\n"
+                      << "    stria_mat4 r = {0};\n"
+                      << "    r.c[0][0] = (a.c[1][1] * c5 - a.c[2][1] * c4 + a.c[3][1] * c3) * inv;\n"
+                      << "    r.c[1][0] = (-a.c[1][0] * c5 + a.c[2][0] * c4 - a.c[3][0] * c3) * inv;\n"
+                      << "    r.c[2][0] = (a.c[1][3] * s5 - a.c[2][3] * s4 + a.c[3][3] * s3) * inv;\n"
+                      << "    r.c[3][0] = (-a.c[1][2] * s5 + a.c[2][2] * s4 - a.c[3][2] * s3) * inv;\n"
+                      << "    r.c[0][1] = (-a.c[0][1] * c5 + a.c[2][1] * c2 - a.c[3][1] * c1) * inv;\n"
+                      << "    r.c[1][1] = (a.c[0][0] * c5 - a.c[2][0] * c2 + a.c[3][0] * c1) * inv;\n"
+                      << "    r.c[2][1] = (-a.c[0][3] * s5 + a.c[2][3] * s2 - a.c[3][3] * s1) * inv;\n"
+                      << "    r.c[3][1] = (a.c[0][2] * s5 - a.c[2][2] * s2 + a.c[3][2] * s1) * inv;\n"
+                      << "    r.c[0][2] = (a.c[0][1] * c4 - a.c[1][1] * c2 + a.c[3][1] * c0) * inv;\n"
+                      << "    r.c[1][2] = (-a.c[0][0] * c4 + a.c[1][0] * c2 - a.c[3][0] * c0) * inv;\n"
+                      << "    r.c[2][2] = (a.c[0][3] * s4 - a.c[1][3] * s2 + a.c[3][3] * s0) * inv;\n"
+                      << "    r.c[3][2] = (-a.c[0][2] * s4 + a.c[1][2] * s2 - a.c[3][2] * s0) * inv;\n"
+                      << "    r.c[0][3] = (-a.c[0][1] * c3 + a.c[1][1] * c1 - a.c[2][1] * c0) * inv;\n"
+                      << "    r.c[1][3] = (a.c[0][0] * c3 - a.c[1][0] * c1 + a.c[2][0] * c0) * inv;\n"
+                      << "    r.c[2][3] = (-a.c[0][3] * s3 + a.c[1][3] * s1 - a.c[2][3] * s0) * inv;\n"
+                      << "    r.c[3][3] = (a.c[0][2] * s3 - a.c[1][2] * s1 + a.c[2][2] * s0) * inv;\n"
+                      << "    return r;\n"
+                      << "}\n\n";
+            }
         } else if (k == TypeKind::Struct) {
             emitted.insert(tid);
             const auto& s = m_sema.types.structInfo(tid);
@@ -3817,16 +4014,29 @@ private:
                         }
                         const std::string alignPrefix =
                             (pi == 0 && sl.align > 1ULL) ? ("_Alignas(" + std::to_string(sl.align) + ") ") : "";
-                        if (fl.isStridedStd140Array) {
+                        if (fl.isStridedStd140Matrix) {
+                            m_out << "    " << alignPrefix << "struct { _Alignas(16) float c[2][4]; } f_"
+                                  << m_strings.view(f.name) << ";\n";
+                            cursor += fl.byteSize;
+                        } else if (fl.isStridedStd140Array) {
                             TypeId ft = f.type;
                             while (m_sema.types.kindOf(ft) == TypeKind::Distinct) {
                                 ft = m_sema.types.distinctInfo(ft).underlying;
                             }
                             const auto& ai = m_sema.types.arrayInfo(ft);
-                            const uint64_t elemSz = m_sema.types.layoutOf(ai.elem).size;
-                            m_out << "    " << alignPrefix << "struct { _Alignas(" << fl.align << ") " << cType(ai.elem)
-                                  << " v; uint8_t _pad[" << (fl.arrayStride - elemSz) << "]; } f_"
-                                  << m_strings.view(f.name) << "[" << ai.length << "];\n";
+                            TypeId elemBase = ai.elem;
+                            while (m_sema.types.kindOf(elemBase) == TypeKind::Distinct) {
+                                elemBase = m_sema.types.distinctInfo(elemBase).underlying;
+                            }
+                            if (m_sema.types.kindOf(elemBase) == TypeKind::Mat2) {
+                                m_out << "    " << alignPrefix << "struct { _Alignas(16) float c[2][4]; } f_"
+                                      << m_strings.view(f.name) << "[" << ai.length << "];\n";
+                            } else {
+                                const uint64_t elemSz = m_sema.types.layoutOf(ai.elem).size;
+                                m_out << "    " << alignPrefix << "struct { _Alignas(" << fl.align << ") "
+                                      << cType(ai.elem) << " v; uint8_t _pad[" << (fl.arrayStride - elemSz) << "]; } f_"
+                                      << m_strings.view(f.name) << "[" << ai.length << "];\n";
+                            }
                             cursor += fl.byteSize;
                         } else {
                             m_out << "    " << alignPrefix << cType(f.type) << " f_" << m_strings.view(f.name) << ";\n";
@@ -3861,7 +4071,7 @@ private:
                 if ((s.layoutKind == StructLayoutKind::Std140 || s.layoutKind == StructLayoutKind::Std430)
                     && sl.valid) {
                     for (size_t i = 0; i < s.fields.size() && i < sl.fields.size(); ++i) {
-                        if (!sl.fields[i].isStridedStd140Array) {
+                        if (!sl.fields[i].isStridedStd140Array && !sl.fields[i].isStridedStd140Matrix) {
                             continue;
                         }
                         const auto& f = s.fields[i];
@@ -3872,8 +4082,51 @@ private:
                             unwrapSuffix += ".v";
                             ft = m_sema.types.distinctInfo(ft).underlying;
                         }
-                        const auto& ai = m_sema.types.arrayInfo(ft);
                         const std::string fieldCt = cType(f.type);
+                        if (sl.fields[i].isStridedStd140Matrix) {
+                            m_out << "STRIA_MAYBE_UNUSED static inline " << fieldCt << " " << ct << "_get_" << fn << "("
+                                  << ct << " s) {\n"
+                                  << "    " << fieldCt << " out = {0};\n"
+                                  << "    for (size_t c = 0; c < 2u; ++c) for (size_t r = 0; r < 2u; ++r) { out"
+                                  << unwrapSuffix << ".c[c][r] = s.f_" << fn << ".c[c][r]; }\n"
+                                  << "    return out;\n"
+                                  << "}\n"
+                                  << "STRIA_MAYBE_UNUSED static inline void " << ct << "_set_" << fn << "(" << ct
+                                  << "* s, " << fieldCt << " val) {\n"
+                                  << "    memset(&s->f_" << fn << ", 0, sizeof(s->f_" << fn << "));\n"
+                                  << "    for (size_t c = 0; c < 2u; ++c) for (size_t r = 0; r < 2u; ++r) { s->f_" << fn
+                                  << ".c[c][r] = val" << unwrapSuffix << ".c[c][r]; }\n"
+                                  << "}\n\n";
+                            continue;
+                        }
+                        const auto& ai = m_sema.types.arrayInfo(ft);
+                        TypeId elemBase = ai.elem;
+                        std::string elemUnwrap;
+                        while (m_sema.types.kindOf(elemBase) == TypeKind::Distinct) {
+                            elemUnwrap += ".v";
+                            elemBase = m_sema.types.distinctInfo(elemBase).underlying;
+                        }
+                        if (m_sema.types.kindOf(elemBase) == TypeKind::Mat2) {
+                            m_out << "STRIA_MAYBE_UNUSED static inline " << fieldCt << " " << ct << "_get_" << fn << "("
+                                  << ct << " s) {\n"
+                                  << "    " << fieldCt << " out = {0};\n"
+                                  << "    for (size_t i = 0; i < " << ai.length
+                                  << "u; ++i) for (size_t c = 0; c < 2u; ++c) for (size_t r = 0; r < 2u; ++r) { out"
+                                  << unwrapSuffix << ".data[i]" << elemUnwrap << ".c[c][r] = s.f_" << fn
+                                  << "[i].c[c][r]; }\n"
+                                  << "    return out;\n"
+                                  << "}\n"
+                                  << "STRIA_MAYBE_UNUSED static inline void " << ct << "_set_" << fn << "(" << ct
+                                  << "* s, " << fieldCt << " val) {\n"
+                                  << "    for (size_t i = 0; i < " << ai.length << "u; ++i) {\n"
+                                  << "        memset(&s->f_" << fn << "[i], 0, sizeof(s->f_" << fn << "[i]));\n"
+                                  << "        for (size_t c = 0; c < 2u; ++c) for (size_t r = 0; r < 2u; ++r) { s->f_"
+                                  << fn << "[i].c[c][r] = val" << unwrapSuffix << ".data[i]" << elemUnwrap
+                                  << ".c[c][r]; }\n"
+                                  << "    }\n"
+                                  << "}\n\n";
+                            continue;
+                        }
                         m_out << "STRIA_MAYBE_UNUSED static inline " << fieldCt << " " << ct << "_get_" << fn << "("
                               << ct << " s) {\n"
                               << "    " << fieldCt << " out = {0};\n"
@@ -4219,7 +4472,8 @@ private:
                 }
             } else if (k == TypeKind::Distinct || k == TypeKind::Tuple || k == TypeKind::Option || k == TypeKind::Array
                        || k == TypeKind::ViewSlice || k == TypeKind::ErrorUnion || k == TypeKind::SimdVec
-                       || k == TypeKind::Atomic || k == TypeKind::Vec || k == TypeKind::TempVec) {
+                       || k == TypeKind::Mat2 || k == TypeKind::Mat3 || k == TypeKind::Mat4 || k == TypeKind::Atomic
+                       || k == TypeKind::Vec || k == TypeKind::TempVec) {
                 m_out << "typedef struct " << cType(tid) << " " << cType(tid) << ";\n";
                 anyFwd = true;
             } else if (k == TypeKind::WeakLock) {
@@ -5329,6 +5583,9 @@ private:
             if (m_sema.types.kindOf(ty) == TypeKind::Enum && m_sema.types.enumInfo(ty).isOpenExternC) {
                 return "((" + cType(ty) + ")0)";
             }
+            if (m_sema.types.isMatrix(ty)) {
+                return "{ .c = { { 0 } } }";
+            }
             return "{ 0 }";
         }
         case ConstValue::Kind::Distinct: {
@@ -5420,27 +5677,49 @@ private:
                 }
                 wroteAny = true;
                 out += "." + pfx + std::string(m_strings.view(si.fields[i].name)) + " = ";
-                if (isStridedStd140Field(ty, si.fields[i].name)) {
-                    TypeId arrTy = si.fields[i].type;
-                    const ConstValue* arrCv = &cv.elements[i];
-                    while (m_sema.types.kindOf(arrTy) == TypeKind::Distinct) {
-                        arrTy = m_sema.types.distinctInfo(arrTy).underlying;
-                        if (arrCv->kind == ConstValue::Kind::Distinct && !arrCv->elements.empty()) {
-                            arrCv = &arrCv->elements[0];
-                        }
-                    }
-                    const TypeId elemTy = m_sema.types.arrayInfo(arrTy).elem;
-                    if (arrCv->kind == ConstValue::Kind::Zeroed || arrCv->elements.empty()) {
-                        out += "{ { 0 } }";
+                FieldLayout stridedFl{};
+                if (isStridedStd140Field(ty, si.fields[i].name, &stridedFl)) {
+                    if (stridedFl.isStridedStd140Matrix) {
+                        out += "{ .c = { { 0 } } }";
                     } else {
-                        out += "{ ";
-                        for (size_t j = 0; j < arrCv->elements.size(); ++j) {
-                            if (j > 0) {
-                                out += ", ";
+                        TypeId arrTy = si.fields[i].type;
+                        const ConstValue* arrCv = &cv.elements[i];
+                        while (m_sema.types.kindOf(arrTy) == TypeKind::Distinct) {
+                            arrTy = m_sema.types.distinctInfo(arrTy).underlying;
+                            if (arrCv->kind == ConstValue::Kind::Distinct && !arrCv->elements.empty()) {
+                                arrCv = &arrCv->elements[0];
                             }
-                            out += "{ .v = " + formatFoldedConst(arrCv->elements[j], elemTy) + " }";
                         }
-                        out += " }";
+                        const TypeId elemTy = m_sema.types.arrayInfo(arrTy).elem;
+                        TypeId elemBase = elemTy;
+                        while (m_sema.types.kindOf(elemBase) == TypeKind::Distinct) {
+                            elemBase = m_sema.types.distinctInfo(elemBase).underlying;
+                        }
+                        if (m_sema.types.kindOf(elemBase) == TypeKind::Mat2) {
+                            if (arrCv->kind == ConstValue::Kind::Zeroed || arrCv->elements.empty()) {
+                                out += "{ { .c = { { 0 } } } }";
+                            } else {
+                                out += "{ ";
+                                for (size_t j = 0; j < arrCv->elements.size(); ++j) {
+                                    if (j > 0) {
+                                        out += ", ";
+                                    }
+                                    out += "{ .c = { { 0 } } }";
+                                }
+                                out += " }";
+                            }
+                        } else if (arrCv->kind == ConstValue::Kind::Zeroed || arrCv->elements.empty()) {
+                            out += "{ { 0 } }";
+                        } else {
+                            out += "{ ";
+                            for (size_t j = 0; j < arrCv->elements.size(); ++j) {
+                                if (j > 0) {
+                                    out += ", ";
+                                }
+                                out += "{ .v = " + formatFoldedConst(arrCv->elements[j], elemTy) + " }";
+                            }
+                            out += " }";
+                        }
                     }
                 } else {
                     out += formatFoldedConst(cv.elements[i], si.fields[i].type);
@@ -10356,6 +10635,10 @@ private:
                     return "((stria_unit){0})";
                 }
             }
+            if (tryEmitMatrixOrStridedAssign(lhs, rhs, out, ind)) {
+                applyAssignRangeUpdate();
+                return "((stria_unit){0})";
+            }
             const std::string lval = emitPlace(lhs, out, ind);
             if (lhsTy == kNeverType || lval.empty()) {
                 return {};
@@ -12438,6 +12721,9 @@ private:
                     || m_sema.nodeTargetKinds[cur] == TargetKind::NumericConst) {
                     return false;
                 }
+                if (isStridedStd140Field(m_sema.nodeTypes[m_ast.a[cur]], m_ast.names[cur])) {
+                    return false;
+                }
                 cur = m_ast.a[cur];
                 break;
             case NodeKind::TupleIndexExpr:
@@ -12449,6 +12735,22 @@ private:
                     // Column element is a place iff its owning table is a place.
                     cur = m_ast.a[m_ast.a[base]];
                     break;
+                }
+                if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::FieldExpr
+                    && m_sema.types.kindOf(m_sema.nodeTypes[base]) == TypeKind::Array
+                    && isStridedStd140Field(m_sema.nodeTypes[m_ast.a[base]], m_ast.names[base])) {
+                    TypeId elemBase = m_sema.types.arrayInfo(m_sema.nodeTypes[base]).elem;
+                    while (m_sema.types.kindOf(elemBase) == TypeKind::Distinct) {
+                        elemBase = m_sema.types.distinctInfo(elemBase).underlying;
+                    }
+                    if (m_sema.types.kindOf(elemBase) == TypeKind::Mat2) {
+                        return false;
+                    }
+                    cur = m_ast.a[base];
+                    break;
+                }
+                if (m_sema.types.isMatrix(m_sema.nodeTypes[base])) {
+                    return false;
                 }
                 if (m_sema.types.kindOf(m_sema.nodeTypes[base]) == TypeKind::ViewSlice) {
                     // A view slice never owns its elements; indexing it always borrows a live place.
@@ -12538,6 +12840,262 @@ private:
         }
     }
 
+    bool isStridedStd140Mat2ArrayField(NodeId fieldNode, uint64_t& outLen, std::string& outElemUnwrap) const
+    {
+        if (fieldNode == kInvalidNode || m_ast.kinds[fieldNode] != NodeKind::FieldExpr) {
+            return false;
+        }
+        const TypeId fty = m_sema.nodeTypes[fieldNode];
+        if (m_sema.types.kindOf(fty) != TypeKind::Array) {
+            return false;
+        }
+        FieldLayout fl{};
+        if (!isStridedStd140Field(m_sema.nodeTypes[m_ast.a[fieldNode]], m_ast.names[fieldNode], &fl)
+            || !fl.isStridedStd140Array) {
+            return false;
+        }
+        const auto& ai = m_sema.types.arrayInfo(fty);
+        TypeId elemBase = ai.elem;
+        outElemUnwrap.clear();
+        while (m_sema.types.kindOf(elemBase) == TypeKind::Distinct) {
+            outElemUnwrap += ".v";
+            elemBase = m_sema.types.distinctInfo(elemBase).underlying;
+        }
+        if (m_sema.types.kindOf(elemBase) != TypeKind::Mat2) {
+            return false;
+        }
+        outLen = ai.length;
+        return true;
+    }
+
+    std::string emitMatrixCBaseForAssign(NodeId matNode, std::ostringstream& out, uint32_t ind, bool& outDiverged,
+                                         std::string& outSilence)
+    {
+        outDiverged = false;
+        outSilence.clear();
+        if (matNode != kInvalidNode && m_ast.kinds[matNode] == NodeKind::FieldExpr) {
+            FieldLayout fl{};
+            const NodeId stNode = m_ast.a[matNode];
+            const TypeId stTy = m_sema.nodeTypes[stNode];
+            if (isStridedStd140Field(stTy, m_ast.names[matNode], &fl) && fl.isStridedStd140Matrix) {
+                const std::string sb = emitPlace(stNode, out, ind);
+                if (stTy == kNeverType || sb.empty()) {
+                    outDiverged = true;
+                    return {};
+                }
+                const std::string sPtr = freshTmp();
+                indent(out, ind);
+                out << cType(stTy) << "* " << sPtr << " = &(" << sb << ");\n";
+                outSilence = "(void)" + sPtr + ";";
+                return sPtr + "->f_" + std::string(m_strings.view(m_ast.names[matNode])) + ".c";
+            }
+        }
+        if (matNode != kInvalidNode && m_ast.kinds[matNode] == NodeKind::IndexExpr) {
+            const NodeId arrField = m_ast.a[matNode];
+            uint64_t arrLen = 0;
+            std::string elemUnwrap;
+            if (isStridedStd140Mat2ArrayField(arrField, arrLen, elemUnwrap)) {
+                const NodeId stNode = m_ast.a[arrField];
+                const TypeId stTy = m_sema.nodeTypes[stNode];
+                const std::string sb = emitPlace(stNode, out, ind);
+                if (stTy == kNeverType || sb.empty()) {
+                    outDiverged = true;
+                    return {};
+                }
+                const std::string sPtr = freshTmp();
+                indent(out, ind);
+                out << cType(stTy) << "* " << sPtr << " = &(" << sb << ");\n";
+                const NodeId aIdxNode = m_ast.b[matNode];
+                const std::string aIdx = emitExpr(aIdxNode, out, ind);
+                if (m_sema.nodeTypes[aIdxNode] == kNeverType || aIdx.empty()) {
+                    indent(out, ind);
+                    out << "(void)" << sPtr << ";\n";
+                    outDiverged = true;
+                    return {};
+                }
+                const std::string aiTmp = freshTmp();
+                indent(out, ind);
+                out << "size_t " << aiTmp << " = stria_bounds_check(" << aIdx << ", " << arrLen << "u);\n";
+                outSilence = "(void)" + sPtr + "; (void)" + aiTmp + ";";
+                return sPtr + "->f_" + std::string(m_strings.view(m_ast.names[arrField])) + "[" + aiTmp + "].c";
+            }
+        }
+        const TypeId mt = m_sema.nodeTypes[matNode];
+        const std::string mb = emitPlace(matNode, out, ind);
+        if (mt == kNeverType || mb.empty()) {
+            outDiverged = true;
+            return {};
+        }
+        const std::string mPtr = freshTmp();
+        indent(out, ind);
+        out << cType(mt) << "* " << mPtr << " = &(" << mb << ");\n";
+        outSilence = "(void)" + mPtr + ";";
+        return mPtr + "->c";
+    }
+
+    bool tryEmitMatrixOrStridedAssign(NodeId lhs, NodeId rhs, std::ostringstream& out, uint32_t ind)
+    {
+        if (lhs == kInvalidNode) {
+            return false;
+        }
+        const TypeId rhsTy = m_sema.nodeTypes[rhs];
+        // Case 1: ubo.mats[i] = m2 (strided std140 [mat2; N] or [DistinctMat2; N] element write).
+        if (m_ast.kinds[lhs] == NodeKind::IndexExpr) {
+            const NodeId base = m_ast.a[lhs];
+            uint64_t arrLen = 0;
+            std::string elemUnwrap;
+            if (isStridedStd140Mat2ArrayField(base, arrLen, elemUnwrap)) {
+                const NodeId stNode = m_ast.a[base];
+                const TypeId stTy = m_sema.nodeTypes[stNode];
+                const std::string sb = emitPlace(stNode, out, ind);
+                if (stTy == kNeverType || sb.empty()) {
+                    return true;
+                }
+                const std::string sPtr = freshTmp();
+                indent(out, ind);
+                out << cType(stTy) << "* " << sPtr << " = &(" << sb << ");\n";
+                const NodeId idxNode = m_ast.b[lhs];
+                const std::string idx = emitExpr(idxNode, out, ind);
+                if (m_sema.nodeTypes[idxNode] == kNeverType || idx.empty()) {
+                    indent(out, ind);
+                    out << "(void)" << sPtr << ";\n";
+                    return true;
+                }
+                const std::string iTmp = freshTmp();
+                indent(out, ind);
+                out << "size_t " << iTmp << " = stria_bounds_check(" << idx << ", " << arrLen << "u);\n";
+                const std::string rval = emitMoveOrExpr(rhs, out, ind);
+                if (rhsTy == kNeverType || rval.empty()) {
+                    indent(out, ind);
+                    out << "(void)" << sPtr << "; (void)" << iTmp << ";\n";
+                    return true;
+                }
+                const std::string rTmp = freshTmp();
+                const std::string fn(m_strings.view(m_ast.names[base]));
+                indent(out, ind);
+                out << cType(m_sema.nodeTypes[lhs]) << " " << rTmp << " = " << rval << ";\n";
+                indent(out, ind);
+                out << "memset(&" << sPtr << "->f_" << fn << "[" << iTmp << "], 0, sizeof(" << sPtr << "->f_" << fn
+                    << "[" << iTmp << "]));\n";
+                indent(out, ind);
+                out << "for (size_t _c = 0u; _c < 2u; ++_c) for (size_t _r = 0u; _r < 2u; ++_r) { " << sPtr << "->f_"
+                    << fn << "[" << iTmp << "].c[_c][_r] = " << rTmp << elemUnwrap << ".c[_c][_r]; }\n";
+                return true;
+            }
+            // Case 2: m[i] = col (matrix column write).
+            const TypeId bt = m_sema.nodeTypes[base];
+            if (m_sema.types.isMatrix(bt)) {
+                const uint32_t dim = m_sema.types.matrixDim(bt);
+                bool diverged = false;
+                std::string baseSilence;
+                const std::string cBase = emitMatrixCBaseForAssign(base, out, ind, diverged, baseSilence);
+                if (diverged) {
+                    return true;
+                }
+                const NodeId idxNode = m_ast.b[lhs];
+                const std::string idx = emitExpr(idxNode, out, ind);
+                if (m_sema.nodeTypes[idxNode] == kNeverType || idx.empty()) {
+                    indent(out, ind);
+                    out << baseSilence << "\n";
+                    return true;
+                }
+                const std::string ciTmp = freshTmp();
+                indent(out, ind);
+                out << "size_t " << ciTmp << " = stria_bounds_check(" << idx << ", " << dim << "u);\n";
+                const std::string rval = emitMoveOrExpr(rhs, out, ind);
+                if (rhsTy == kNeverType || rval.empty()) {
+                    indent(out, ind);
+                    out << baseSilence << " (void)" << ciTmp << ";\n";
+                    return true;
+                }
+                const std::string rTmp = freshTmp();
+                indent(out, ind);
+                out << cType(m_sema.nodeTypes[lhs]) << " " << rTmp << " = " << rval << ";\n";
+                for (uint32_t r = 0U; r < dim; ++r) {
+                    indent(out, ind);
+                    out << cBase << "[" << ciTmp << "][" << r << "] = " << rTmp << ".v[" << r << "];\n";
+                }
+                return true;
+            }
+            // Case 3: m[i][j] = f (matrix element write).
+            if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::IndexExpr
+                && m_sema.types.isMatrix(m_sema.nodeTypes[m_ast.a[base]])) {
+                const NodeId matNode = m_ast.a[base];
+                const uint32_t dim = m_sema.types.matrixDim(m_sema.nodeTypes[matNode]);
+                bool diverged = false;
+                std::string baseSilence;
+                const std::string cBase = emitMatrixCBaseForAssign(matNode, out, ind, diverged, baseSilence);
+                if (diverged) {
+                    return true;
+                }
+                const NodeId colIdxNode = m_ast.b[base];
+                const std::string colIdx = emitExpr(colIdxNode, out, ind);
+                if (m_sema.nodeTypes[colIdxNode] == kNeverType || colIdx.empty()) {
+                    indent(out, ind);
+                    out << baseSilence << "\n";
+                    return true;
+                }
+                const std::string ciTmp = freshTmp();
+                indent(out, ind);
+                out << "size_t " << ciTmp << " = stria_bounds_check(" << colIdx << ", " << dim << "u);\n";
+                const NodeId rowIdxNode = m_ast.b[lhs];
+                const std::string rowIdx = emitExpr(rowIdxNode, out, ind);
+                if (m_sema.nodeTypes[rowIdxNode] == kNeverType || rowIdx.empty()) {
+                    indent(out, ind);
+                    out << baseSilence << " (void)" << ciTmp << ";\n";
+                    return true;
+                }
+                const std::string riTmp = freshTmp();
+                indent(out, ind);
+                out << "size_t " << riTmp << " = stria_bounds_check(" << rowIdx << ", " << dim << "u);\n";
+                const std::string rval = emitMoveOrExpr(rhs, out, ind);
+                if (rhsTy == kNeverType || rval.empty()) {
+                    indent(out, ind);
+                    out << baseSilence << " (void)" << ciTmp << "; (void)" << riTmp << ";\n";
+                    return true;
+                }
+                indent(out, ind);
+                out << cBase << "[" << ciTmp << "][" << riTmp << "] = " << rval << ";\n";
+                return true;
+            }
+        }
+        // Case 4: m[i].x = f (matrix column SIMD lane write).
+        if (m_ast.kinds[lhs] == NodeKind::FieldExpr && m_sema.nodeTargetKinds[lhs] == TargetKind::SimdLane) {
+            const NodeId base = m_ast.a[lhs];
+            if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::IndexExpr
+                && m_sema.types.isMatrix(m_sema.nodeTypes[m_ast.a[base]])) {
+                const NodeId matNode = m_ast.a[base];
+                const uint32_t dim = m_sema.types.matrixDim(m_sema.nodeTypes[matNode]);
+                bool diverged = false;
+                std::string baseSilence;
+                const std::string cBase = emitMatrixCBaseForAssign(matNode, out, ind, diverged, baseSilence);
+                if (diverged) {
+                    return true;
+                }
+                const NodeId colIdxNode = m_ast.b[base];
+                const std::string colIdx = emitExpr(colIdxNode, out, ind);
+                if (m_sema.nodeTypes[colIdxNode] == kNeverType || colIdx.empty()) {
+                    indent(out, ind);
+                    out << baseSilence << "\n";
+                    return true;
+                }
+                const std::string ciTmp = freshTmp();
+                indent(out, ind);
+                out << "size_t " << ciTmp << " = stria_bounds_check(" << colIdx << ", " << dim << "u);\n";
+                const std::string rval = emitMoveOrExpr(rhs, out, ind);
+                if (rhsTy == kNeverType || rval.empty()) {
+                    indent(out, ind);
+                    out << baseSilence << " (void)" << ciTmp << ";\n";
+                    return true;
+                }
+                indent(out, ind);
+                out << cBase << "[" << ciTmp << "][" << m_sema.nodeTargets[lhs] << "] = " << rval << ";\n";
+                return true;
+            }
+        }
+        return false;
+    }
+
     std::string emitPlace(NodeId id, std::ostringstream& out, uint32_t ind, bool isReadOnly = false)
     {
         switch (m_ast.kinds[id]) {
@@ -12601,27 +13159,34 @@ private:
                 return tPtr + "->" + colName + "[" + iTmp + "]";
             }
             if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::FieldExpr
+                && m_sema.types.kindOf(m_sema.nodeTypes[base]) == TypeKind::Array
                 && isStridedStd140Field(m_sema.nodeTypes[m_ast.a[base]], m_ast.names[base])) {
-                const NodeId structNode = m_ast.a[base];
-                const TypeId stTy = m_sema.nodeTypes[structNode];
-                const std::string sb = emitPlace(structNode, out, ind, isReadOnly);
-                if (stTy == kNeverType || sb.empty()) {
-                    return {};
+                TypeId elemBase = m_sema.types.arrayInfo(m_sema.nodeTypes[base]).elem;
+                while (m_sema.types.kindOf(elemBase) == TypeKind::Distinct) {
+                    elemBase = m_sema.types.distinctInfo(elemBase).underlying;
                 }
-                const std::string sPtr = freshTmp();
-                indent(out, ind);
-                out << (isReadOnly ? "const " : "") << cType(stTy) << "* " << sPtr << " = &(" << sb << ");\n";
-                const std::string idx = emitExpr(idxNode, out, ind);
-                if (m_sema.nodeTypes[idxNode] == kNeverType || idx.empty()) {
+                if (m_sema.types.kindOf(elemBase) != TypeKind::Mat2) {
+                    const NodeId structNode = m_ast.a[base];
+                    const TypeId stTy = m_sema.nodeTypes[structNode];
+                    const std::string sb = emitPlace(structNode, out, ind, isReadOnly);
+                    if (stTy == kNeverType || sb.empty()) {
+                        return {};
+                    }
+                    const std::string sPtr = freshTmp();
                     indent(out, ind);
-                    out << "(void)" << sPtr << ";\n";
-                    return {};
+                    out << (isReadOnly ? "const " : "") << cType(stTy) << "* " << sPtr << " = &(" << sb << ");\n";
+                    const std::string idx = emitExpr(idxNode, out, ind);
+                    if (m_sema.nodeTypes[idxNode] == kNeverType || idx.empty()) {
+                        indent(out, ind);
+                        out << "(void)" << sPtr << ";\n";
+                        return {};
+                    }
+                    const uint64_t len = m_sema.types.arrayInfo(m_sema.nodeTypes[base]).length;
+                    const std::string iTmp = freshTmp();
+                    indent(out, ind);
+                    out << "size_t " << iTmp << " = stria_bounds_check(" << idx << ", " << len << "u);\n";
+                    return sPtr + "->f_" + std::string(m_strings.view(m_ast.names[base])) + "[" + iTmp + "].v";
                 }
-                const uint64_t len = m_sema.types.arrayInfo(m_sema.nodeTypes[base]).length;
-                const std::string iTmp = freshTmp();
-                indent(out, ind);
-                out << "size_t " << iTmp << " = stria_bounds_check(" << idx << ", " << len << "u);\n";
-                return sPtr + "->f_" + std::string(m_strings.view(m_ast.names[base])) + "[" + iTmp + "].v";
             }
             const TypeId bt = m_sema.nodeTypes[base];
             if (!m_inKernel) {
@@ -13031,6 +13596,9 @@ private:
                 return {};
             }
             if (op == TokenKind::Bang) {
+                if (m_sema.types.isBoolVec(ty)) {
+                    return cType(ty) + "_not(" + v + ")";
+                }
                 return "(!" + v + ")";
             }
             if (op == TokenKind::Tilde) {
@@ -13043,6 +13611,9 @@ private:
                 return "((" + cType(ty) + ")(~" + v + "))";
             }
             if (op == TokenKind::Minus) {
+                if (m_sema.types.isMatrix(ty)) {
+                    return cType(ty) + "_neg(" + v + ")";
+                }
                 if (m_sema.types.isSimdVec(ty)) {
                     return cType(ty) + "_neg(" + v + ")";
                 }
@@ -13719,42 +14290,50 @@ private:
                 return "(" + tPtr + "->" + colName + "[" + iTmp + "])";
             }
             if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::FieldExpr
+                && m_sema.types.kindOf(m_sema.nodeTypes[base]) == TypeKind::Array
                 && isStridedStd140Field(m_sema.nodeTypes[m_ast.a[base]], m_ast.names[base])) {
-                const NodeId structNode = m_ast.a[base];
-                const TypeId stTy = m_sema.nodeTypes[structNode];
-                const uint64_t len = m_sema.types.arrayInfo(m_sema.nodeTypes[base]).length;
-                const std::string fn(m_strings.view(m_ast.names[base]));
-                if (isPlaceExpr(structNode)) {
-                    const std::string sb = emitPlace(structNode, out, ind, /*isReadOnly=*/true);
+                TypeId elemBase = m_sema.types.arrayInfo(m_sema.nodeTypes[base]).elem;
+                while (m_sema.types.kindOf(elemBase) == TypeKind::Distinct) {
+                    elemBase = m_sema.types.distinctInfo(elemBase).underlying;
+                }
+                if (m_sema.types.kindOf(elemBase) != TypeKind::Mat2) {
+                    const NodeId structNode = m_ast.a[base];
+                    const TypeId stTy = m_sema.nodeTypes[structNode];
+                    const uint64_t len = m_sema.types.arrayInfo(m_sema.nodeTypes[base]).length;
+                    const std::string fn(m_strings.view(m_ast.names[base]));
+                    if (isPlaceExpr(structNode)) {
+                        const std::string sb = emitPlace(structNode, out, ind, /*isReadOnly=*/true);
+                        if (stTy == kNeverType || sb.empty()) {
+                            return {};
+                        }
+                        const std::string sPtr = freshTmp();
+                        indent(out, ind);
+                        out << "const " << cType(stTy) << "* " << sPtr << " = &(" << sb << ");\n";
+                        const std::string idx = emitExpr(idxNode, out, ind);
+                        if (m_sema.nodeTypes[idxNode] == kNeverType || idx.empty()) {
+                            indent(out, ind);
+                            out << "(void)" << sPtr << ";\n";
+                            return {};
+                        }
+                        return "(" + sPtr + "->f_" + fn + "[stria_bounds_check(" + idx + ", " + std::to_string(len)
+                            + "u)].v)";
+                    }
+                    const std::string sb = emitExpr(structNode, out, ind);
                     if (stTy == kNeverType || sb.empty()) {
                         return {};
                     }
-                    const std::string sPtr = freshTmp();
+                    const std::string sTmp = freshTmp();
                     indent(out, ind);
-                    out << "const " << cType(stTy) << "* " << sPtr << " = &(" << sb << ");\n";
+                    out << cType(stTy) << " " << sTmp << " = " << sb << ";\n";
                     const std::string idx = emitExpr(idxNode, out, ind);
                     if (m_sema.nodeTypes[idxNode] == kNeverType || idx.empty()) {
                         indent(out, ind);
-                        out << "(void)" << sPtr << ";\n";
+                        out << "(void)" << sTmp << ";\n";
                         return {};
                     }
-                    return "(" + sPtr + "->f_" + fn + "[stria_bounds_check(" + idx + ", " + std::to_string(len)
+                    return "(" + sTmp + ".f_" + fn + "[stria_bounds_check(" + idx + ", " + std::to_string(len)
                         + "u)].v)";
                 }
-                const std::string sb = emitExpr(structNode, out, ind);
-                if (stTy == kNeverType || sb.empty()) {
-                    return {};
-                }
-                const std::string sTmp = freshTmp();
-                indent(out, ind);
-                out << cType(stTy) << " " << sTmp << " = " << sb << ";\n";
-                const std::string idx = emitExpr(idxNode, out, ind);
-                if (m_sema.nodeTypes[idxNode] == kNeverType || idx.empty()) {
-                    indent(out, ind);
-                    out << "(void)" << sTmp << ";\n";
-                    return {};
-                }
-                return "(" + sTmp + ".f_" + fn + "[stria_bounds_check(" + idx + ", " + std::to_string(len) + "u)].v)";
             }
             const TypeId bt = m_sema.nodeTypes[base];
             if (bt == kNeverType) {
@@ -13870,6 +14449,33 @@ private:
                     return {};
                 }
                 return "(" + vTmp + ".v[stria_bounds_check(" + idx + ", " + std::to_string(lanes) + "u)])";
+            }
+            if (m_sema.types.isMatrix(bt)) {
+                const uint32_t dim = m_sema.types.matrixDim(bt);
+                const std::string b = emitExpr(base, out, ind);
+                if (b.empty()) {
+                    return {};
+                }
+                const std::string mTmp = freshTmp();
+                indent(out, ind);
+                out << cType(bt) << " " << mTmp << " = " << b << ";\n";
+                const std::string idx = emitExpr(idxNode, out, ind);
+                if (m_sema.nodeTypes[idxNode] == kNeverType || idx.empty()) {
+                    indent(out, ind);
+                    out << "(void)" << mTmp << ";\n";
+                    return {};
+                }
+                const std::string ciTmp = freshTmp();
+                const std::string resTmp = freshTmp();
+                indent(out, ind);
+                out << "size_t " << ciTmp << " = stria_bounds_check(" << idx << ", " << dim << "u);\n";
+                indent(out, ind);
+                out << cType(ty) << " " << resTmp << " = {0};\n";
+                for (uint32_t r = 0U; r < dim; ++r) {
+                    indent(out, ind);
+                    out << resTmp << ".v[" << r << "] = " << mTmp << ".c[" << ciTmp << "][" << r << "];\n";
+                }
+                return resTmp;
             }
             if (m_sema.types.kindOf(bt) == TypeKind::Array) {
                 const uint64_t len = m_sema.types.arrayInfo(bt).length;
@@ -14201,6 +14807,17 @@ private:
         const TypeId ty = m_sema.nodeTypes[id];
 
         if (op == TokenKind::KwAnd || op == TokenKind::KwOr) {
+            if (m_sema.types.isBoolVec(ty)) {
+                const std::string lv = emitExpr(lhs, out, ind);
+                if (lt == kNeverType) {
+                    return {};
+                }
+                const std::string rv = emitExpr(rhs, out, ind);
+                if (rt == kNeverType) {
+                    return {};
+                }
+                return cType(ty) + (op == TokenKind::KwAnd ? "_and(" : "_or(") + lv + ", " + rv + ")";
+            }
             const bool hasClosures = !m_sema.lambdas.empty();
             const std::string lv = emitExpr(lhs, out, ind);
             if (lt == kNeverType) {
@@ -14260,6 +14877,79 @@ private:
             rv = rhsDropTmp;
         }
 
+        // Matrix operations: mat*mat, mat*vec, vec*mat, mat*f32, f32*mat, mat+/-mat, mat==/!=mat.
+        if (m_sema.types.isMatrix(lt) || m_sema.types.isMatrix(rt)) {
+            if (op == TokenKind::Star) {
+                if (m_sema.types.isMatrix(lt) && m_sema.types.isMatrix(rt)) {
+                    return cType(lt) + "_mul(" + lv + ", " + rv + ")";
+                }
+                if (m_sema.types.isMatrix(lt) && m_sema.types.isSimdVec(rt)) {
+                    const uint32_t dim = m_sema.types.matrixDim(lt);
+                    const std::string mTmp = freshTmp();
+                    const std::string vTmp = freshTmp();
+                    const std::string rTmp = freshTmp();
+                    indent(out, ind);
+                    out << cType(lt) << " " << mTmp << " = " << lv << ";\n";
+                    indent(out, ind);
+                    out << cType(rt) << " " << vTmp << " = " << rv << ";\n";
+                    indent(out, ind);
+                    out << cType(ty) << " " << rTmp << " = {0};\n";
+                    for (uint32_t r = 0U; r < dim; ++r) {
+                        indent(out, ind);
+                        out << rTmp << ".v[" << r << "] = ";
+                        for (uint32_t cIdx = 0U; cIdx < dim; ++cIdx) {
+                            if (cIdx > 0U) {
+                                out << " + ";
+                            }
+                            out << mTmp << ".c[" << cIdx << "][" << r << "] * " << vTmp << ".v[" << cIdx << "]";
+                        }
+                        out << ";\n";
+                    }
+                    return rTmp;
+                }
+                if (m_sema.types.isSimdVec(lt) && m_sema.types.isMatrix(rt)) {
+                    const uint32_t dim = m_sema.types.matrixDim(rt);
+                    const std::string vTmp = freshTmp();
+                    const std::string mTmp = freshTmp();
+                    const std::string rTmp = freshTmp();
+                    indent(out, ind);
+                    out << cType(lt) << " " << vTmp << " = " << lv << ";\n";
+                    indent(out, ind);
+                    out << cType(rt) << " " << mTmp << " = " << rv << ";\n";
+                    indent(out, ind);
+                    out << cType(ty) << " " << rTmp << " = {0};\n";
+                    for (uint32_t cIdx = 0U; cIdx < dim; ++cIdx) {
+                        indent(out, ind);
+                        out << rTmp << ".v[" << cIdx << "] = ";
+                        for (uint32_t r = 0U; r < dim; ++r) {
+                            if (r > 0U) {
+                                out << " + ";
+                            }
+                            out << vTmp << ".v[" << r << "] * " << mTmp << ".c[" << cIdx << "][" << r << "]";
+                        }
+                        out << ";\n";
+                    }
+                    return rTmp;
+                }
+                if (m_sema.types.isMatrix(lt)) {
+                    return cType(lt) + "_scale(" + lv + ", " + rv + ")";
+                }
+                return cType(rt) + "_scale(" + rv + ", " + lv + ")";
+            }
+            if (op == TokenKind::Plus) {
+                return cType(lt) + "_add(" + lv + ", " + rv + ")";
+            }
+            if (op == TokenKind::Minus) {
+                return cType(lt) + "_sub(" + lv + ", " + rv + ")";
+            }
+            if (op == TokenKind::EqEq) {
+                return cType(lt) + "_eq(" + lv + ", " + rv + ")";
+            }
+            if (op == TokenKind::BangEq) {
+                return "(!" + cType(lt) + "_eq(" + lv + ", " + rv + "))";
+            }
+        }
+
         // SIMD vector-scalar and vector-vector operations.
         if (op == TokenKind::Star && m_sema.types.isSimdVec(lt) && !m_sema.types.isSimdVec(rt)) {
             return cType(lt) + "_scale(" + lv + ", " + rv + ")";
@@ -14269,6 +14959,46 @@ private:
         }
         if (m_sema.types.isSimdVec(lt)) {
             const std::string vt = cType(lt);
+            if (m_sema.types.isBoolVec(lt)) {
+                if (op == TokenKind::Amp) {
+                    return vt + "_and(" + lv + ", " + rv + ")";
+                }
+                if (op == TokenKind::Pipe) {
+                    return vt + "_or(" + lv + ", " + rv + ")";
+                }
+                if (op == TokenKind::EqEq && m_sema.types.isBoolVec(ty)) {
+                    return vt + "_veq(" + lv + ", " + rv + ")";
+                }
+                if (op == TokenKind::BangEq && m_sema.types.isBoolVec(ty)) {
+                    return vt + "_vne(" + lv + ", " + rv + ")";
+                }
+            }
+            if (m_sema.types.isBoolVec(ty)
+                && (op == TokenKind::EqEq || op == TokenKind::BangEq || op == TokenKind::Lt || op == TokenKind::LtEq
+                    || op == TokenKind::Gt || op == TokenKind::GtEq)) {
+                const uint32_t lanes = m_sema.types.simdVecInfo(lt).lanes;
+                const char* cop = (op == TokenKind::EqEq) ? "=="
+                    : (op == TokenKind::BangEq)           ? "!="
+                    : (op == TokenKind::Lt)               ? "<"
+                    : (op == TokenKind::LtEq)             ? "<="
+                    : (op == TokenKind::Gt)               ? ">"
+                                                          : ">=";
+                const std::string lTmp = freshTmp();
+                const std::string rTmp = freshTmp();
+                const std::string resTmp = freshTmp();
+                indent(out, ind);
+                out << vt << " " << lTmp << " = " << lv << ";\n";
+                indent(out, ind);
+                out << vt << " " << rTmp << " = " << rv << ";\n";
+                indent(out, ind);
+                out << cType(ty) << " " << resTmp << " = {0};\n";
+                for (uint32_t l = 0U; l < lanes; ++l) {
+                    indent(out, ind);
+                    out << resTmp << ".v[" << l << "] = (" << lTmp << ".v[" << l << "] " << cop << " " << rTmp << ".v["
+                        << l << "]);\n";
+                }
+                return resTmp;
+            }
             switch (op) {
             case TokenKind::EqEq:
                 return vt + "_eq(" + lv + ", " + rv + ")";
@@ -14881,6 +15611,40 @@ private:
             out << " }};\n";
             return tmp;
         }
+        if (tk == TargetKind::MatrixNew) {
+            const uint32_t dim = m_sema.types.matrixDim(ty);
+            std::vector<std::string> colTmps;
+            colTmps.reserve(c);
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId argExpr = m_ast.a[listItem(s, i)];
+                const std::string av = emitExpr(argExpr, out, ind);
+                if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                    return {};
+                }
+                const std::string ctTmp = freshTmp();
+                indent(out, ind);
+                out << cType(m_sema.nodeTypes[argExpr]) << " " << ctTmp << " = " << av << ";\n";
+                colTmps.push_back(ctTmp);
+            }
+            const std::string tmp = freshTmp();
+            indent(out, ind);
+            out << cType(ty) << " " << tmp << " = {0};\n";
+            for (uint32_t ci = 0U; ci < dim && ci < colTmps.size(); ++ci) {
+                for (uint32_t r = 0U; r < dim; ++r) {
+                    indent(out, ind);
+                    out << tmp << ".c[" << ci << "][" << r << "] = " << colTmps[ci] << ".v[" << r << "];\n";
+                }
+            }
+            return tmp;
+        }
+        if (tk == TargetKind::MatrixDiag) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            return cType(ty) + "_diag(" + av + ")";
+        }
         if (tk == TargetKind::SimdSplat) {
             const NodeId argExpr = m_ast.a[listItem(s, 0)];
             const std::string av = emitExpr(argExpr, out, ind);
@@ -15317,6 +16081,99 @@ private:
                 }
                 return resTmp;
             }
+            if (mop == GpuMathOp::Transpose) {
+                indent(out, ind);
+                out << resTmp << " = " << cType(ty) << "_transpose(" << argTmps[0] << ");\n";
+                return resTmp;
+            }
+            if (mop == GpuMathOp::Determinant) {
+                indent(out, ind);
+                out << resTmp << " = " << cType(argTys[0]) << "_det(" << argTmps[0] << ");\n";
+                return resTmp;
+            }
+            if (mop == GpuMathOp::Inverse) {
+                indent(out, ind);
+                out << resTmp << " = " << cType(ty) << "_inv(" << argTmps[0] << ");\n";
+                return resTmp;
+            }
+            if (mop == GpuMathOp::Any || mop == GpuMathOp::All) {
+                indent(out, ind);
+                out << resTmp << " = " << cType(argTys[0]) << ((mop == GpuMathOp::Any) ? "_any(" : "_all(")
+                    << argTmps[0] << ");\n";
+                return resTmp;
+            }
+            if (mop == GpuMathOp::Select) {
+                if (m_sema.types.isBoolVec(argTys[0])) {
+                    for (uint32_t l = 0; l < resLanes; ++l) {
+                        indent(out, ind);
+                        out << dstRef(l) << " = (" << argTmps[0] << ".v[" << l << "]) ? (" << laneRef(1U, l) << ") : ("
+                            << laneRef(2U, l) << ");\n";
+                    }
+                } else {
+                    indent(out, ind);
+                    out << resTmp << " = (" << argTmps[0] << ") ? (" << argTmps[1] << ") : (" << argTmps[2] << ");\n";
+                }
+                return resTmp;
+            }
+            if (mop == GpuMathOp::PackUnorm4x8 || mop == GpuMathOp::PackSnorm4x8 || mop == GpuMathOp::PackUnorm2x16
+                || mop == GpuMathOp::PackSnorm2x16 || mop == GpuMathOp::PackHalf2x16) {
+                const bool is4x8 = (mop == GpuMathOp::PackUnorm4x8 || mop == GpuMathOp::PackSnorm4x8);
+                const bool isSignedNorm = (mop == GpuMathOp::PackSnorm4x8 || mop == GpuMathOp::PackSnorm2x16);
+                indent(out, ind);
+                out << resTmp << " = 0u;\n";
+                if (mop == GpuMathOp::PackHalf2x16) {
+                    indent(out, ind);
+                    out << resTmp << " = (uint32_t)stria_f32_to_f16(" << argTmps[0]
+                        << ".v[0]) | ((uint32_t)stria_f32_to_f16(" << argTmps[0] << ".v[1]) << 16u);\n";
+                } else {
+                    const uint32_t cnt = is4x8 ? 4U : 2U;
+                    const uint32_t shift = is4x8 ? 8U : 16U;
+                    const char* scale =
+                        is4x8 ? (isSignedNorm ? "127.0f" : "255.0f") : (isSignedNorm ? "32767.0f" : "65535.0f");
+                    const char* lo = isSignedNorm ? "-1.0f" : "0.0f";
+                    const char* mask = is4x8 ? "0xFFu" : "0xFFFFu";
+                    for (uint32_t l = 0U; l < cnt; ++l) {
+                        const std::string cl = freshTmp();
+                        indent(out, ind);
+                        out << "float " << cl << " = fminf(fmaxf(" << argTmps[0] << ".v[" << l << "], " << lo
+                            << "), 1.0f);\n";
+                        indent(out, ind);
+                        out << resTmp << " |= (((uint32_t)(int32_t)roundf(" << cl << " * " << scale << ") & " << mask
+                            << ") << " << (l * shift) << "u);\n";
+                    }
+                }
+                return resTmp;
+            }
+            if (mop == GpuMathOp::UnpackUnorm4x8 || mop == GpuMathOp::UnpackSnorm4x8
+                || mop == GpuMathOp::UnpackUnorm2x16 || mop == GpuMathOp::UnpackSnorm2x16
+                || mop == GpuMathOp::UnpackHalf2x16) {
+                const bool is4x8 = (mop == GpuMathOp::UnpackUnorm4x8 || mop == GpuMathOp::UnpackSnorm4x8);
+                const bool isSignedNorm = (mop == GpuMathOp::UnpackSnorm4x8 || mop == GpuMathOp::UnpackSnorm2x16);
+                if (mop == GpuMathOp::UnpackHalf2x16) {
+                    indent(out, ind);
+                    out << resTmp << ".v[0] = stria_f16_to_f32((uint16_t)(" << argTmps[0] << " & 0xFFFFu));\n";
+                    indent(out, ind);
+                    out << resTmp << ".v[1] = stria_f16_to_f32((uint16_t)((" << argTmps[0] << " >> 16u) & 0xFFFFu));\n";
+                } else {
+                    const uint32_t cnt = is4x8 ? 4U : 2U;
+                    const uint32_t shift = is4x8 ? 8U : 16U;
+                    const char* div =
+                        is4x8 ? (isSignedNorm ? "127.0f" : "255.0f") : (isSignedNorm ? "32767.0f" : "65535.0f");
+                    for (uint32_t l = 0U; l < cnt; ++l) {
+                        indent(out, ind);
+                        if (isSignedNorm) {
+                            const char* sCast = is4x8 ? "(int8_t)" : "(int16_t)";
+                            out << resTmp << ".v[" << l << "] = fmaxf((float)(" << sCast << "((" << argTmps[0] << " >> "
+                                << (l * shift) << "u) & " << (is4x8 ? "0xFFu" : "0xFFFFu") << ")) / " << div
+                                << ", -1.0f);\n";
+                        } else {
+                            out << resTmp << ".v[" << l << "] = (float)((" << argTmps[0] << " >> " << (l * shift)
+                                << "u) & " << (is4x8 ? "0xFFu" : "0xFFFFu") << ") / " << div << ";\n";
+                        }
+                    }
+                }
+                return resTmp;
+            }
             for (uint32_t l = 0; l < resLanes; ++l) {
                 const std::string dstL = dstRef(l);
                 const std::string x = laneRef(0U, l);
@@ -15456,6 +16313,44 @@ private:
                 }
                 case GpuMathOp::Fma:
                     out << "fmaf(" << x << ", " << laneRef(1U, l) << ", " << laneRef(2U, l) << ")";
+                    break;
+                case GpuMathOp::Clz:
+                    out << "(" << cType(resElemTy) << ")stria_clz_u32((uint32_t)(" << x << "))";
+                    break;
+                case GpuMathOp::Ctz:
+                    out << "(" << cType(resElemTy) << ")stria_ctz_u32((uint32_t)(" << x << "))";
+                    break;
+                case GpuMathOp::Popcnt:
+                    out << "(" << cType(resElemTy) << ")stria_popcnt_u32((uint32_t)(" << x << "))";
+                    break;
+                case GpuMathOp::ReverseBits:
+                    out << "(" << cType(resElemTy) << ")stria_revbits_u32((uint32_t)(" << x << "))";
+                    break;
+                case GpuMathOp::BitfieldExtract: {
+                    const std::string off = argTmps[1];
+                    const std::string cnt = argTmps[2];
+                    if (resIsSigned) {
+                        out << "stria_bitfield_sextract_i32((int32_t)(" << x << "), (uint32_t)(" << off
+                            << "), (uint32_t)(" << cnt << "))";
+                    } else {
+                        out << "stria_bitfield_uextract_u32((uint32_t)(" << x << "), (uint32_t)(" << off
+                            << "), (uint32_t)(" << cnt << "))";
+                    }
+                    break;
+                }
+                case GpuMathOp::BitfieldInsert: {
+                    const std::string ins = laneRef(1U, l);
+                    const std::string off = argTmps[2];
+                    const std::string cnt = argTmps[3];
+                    out << "(" << cType(resElemTy) << ")stria_bitfield_insert_u32((uint32_t)(" << x << "), (uint32_t)("
+                        << ins << "), (uint32_t)(" << off << "), (uint32_t)(" << cnt << "))";
+                    break;
+                }
+                case GpuMathOp::IsNan:
+                    out << "isnan(" << x << ")";
+                    break;
+                case GpuMathOp::IsInf:
+                    out << "isinf(" << x << ")";
                     break;
                 default:
                     out << "0";
