@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <expected>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Stria {
@@ -18,6 +19,55 @@ enum class ObjArch : uint8_t {
 enum class ElfOsAbi : uint8_t {
     SysV = 0,
     FreeBsd = 9,
+};
+
+enum class ObjSection : uint8_t {
+    Undef = 0,
+    Text = 1,
+    Rodata = 2,
+    Data = 3,
+    Bss = 4,
+};
+
+enum class ObjRelocKind : uint8_t {
+    X86_64_64 = 1,
+    X86_64_PC32 = 2,
+    X86_64_PLT32 = 3,
+    AArch64_ABS64 = 4,
+    AArch64_ADR_PREL_PG_HI21 = 5,
+    AArch64_ADD_ABS_LO12_NC = 6,
+    AArch64_CALL26 = 7,
+};
+
+constexpr uint32_t kObjRelocSectionSym = 0xFFFFFFFFU;
+
+struct ObjectSymbol
+{
+    std::string name;
+    ObjSection section = ObjSection::Text;
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    bool isGlobal = true;
+    bool isFunc = true;
+};
+
+struct ObjectReloc
+{
+    uint64_t offset = 0;
+    ObjRelocKind kind = ObjRelocKind::X86_64_PC32;
+    ObjSection targetSec = ObjSection::Rodata;
+    uint32_t symIndex = kObjRelocSectionSym;
+    int64_t addend = 0;
+};
+
+struct ObjectPayload
+{
+    std::vector<uint8_t> text;
+    std::vector<uint8_t> rodata;
+    std::vector<uint8_t> data;
+    uint64_t bssSize = 0;
+    std::vector<ObjectSymbol> symbols;
+    std::vector<ObjectReloc> relocs;
 };
 
 struct ObjSymbol
@@ -79,6 +129,15 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64ExecutableWithDebug(c
                                                                                const ElfDebugSections& debugSecs,
                                                                                ElfOsAbi osAbi = ElfOsAbi::SysV);
 std::expected<std::vector<uint8_t>, std::string> buildElf64FreeBsdExecutable(const MachineCodePayload& payload);
+std::vector<std::string> collectExportedSymbols(const ObjectPayload& payload);
+std::expected<std::vector<uint8_t>, std::string> buildElf64Object(const ObjectPayload& payload, ObjArch arch,
+                                                                  ElfOsAbi osAbi = ElfOsAbi::SysV);
+std::expected<std::vector<uint8_t>, std::string> buildArArchive(std::string_view memberName,
+                                                                const std::vector<uint8_t>& objBytes,
+                                                                const std::vector<std::string>& exportedSyms);
+std::expected<std::vector<uint8_t>, std::string> buildElf64SharedLibrary(const ObjectPayload& payload, ObjArch arch,
+                                                                         ElfOsAbi osAbi = ElfOsAbi::SysV,
+                                                                         std::string_view soname = {});
 std::expected<std::vector<uint8_t>, std::string> buildPe32PlusExecutable(const MachineCodePayload& payload);
 std::expected<std::vector<uint8_t>, std::string> buildCoffObject(const MachineCodePayload& payload);
 std::expected<std::vector<uint8_t>, std::string> buildMachO64Executable(const MachineCodePayload& payload);

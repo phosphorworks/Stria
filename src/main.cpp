@@ -747,12 +747,14 @@ void printUsage()
            "[--cache-dir <dir>] [--json] <file.stria | dir | stria.toml>...\n"
         << "  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>] "
            "[--emit-cpp-header <out.hpp>] [--depfile <out.d>] [--symbols] [--offline] [--override <name>=<path>]\n"
-        << "  stria build <file.stria | dir | stria.toml> [-o <output>] [--target <target>] [--emit-obj] "
+        << "  stria build <file.stria | dir | stria.toml> [-o <output>] [--target <target>] "
+           "[--emit-obj | --emit-staticlib | --emit-sharedlib] "
            "[--emit <exe|staticlib|cdylib>] [--emit-header <out.h>] [--emit-cpp-header <out.hpp>] [--depfile <out.d>] "
            "[--cc <compiler>] [--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--keep-c] [--symbols] "
            "[-g | --debug-info] "
            "[--offline] [--override <name>=<path>]\n"
-        << "  stria build-native <file.stria | dir | stria.toml> -o <output> [--target <target>] [--emit-obj] "
+        << "  stria build-native <file.stria | dir | stria.toml> -o <output> [--target <target>] "
+           "[--emit-obj | --emit-staticlib | --emit-sharedlib] "
            "[-g | --debug-info] [--link <lib>] [--rpath <dir>] [--dynamic-linker <path>] [--depfile <out.d>] "
            "[--cache-dir <dir>] [--incremental] [--cache-stats] [--no-cache] [--offline] [--override <name>=<path>]\n"
         << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>] [--cache-dir <dir>] [--no-cache] "
@@ -1444,13 +1446,67 @@ bool writeBinaryOutputFile(const std::filesystem::path& outPath, const std::vect
     return true;
 }
 
-int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, const std::string& outputPath,
-                       Stria::NativeTarget target, bool emitObj, const Stria::LoadOptions& loadOpts,
-                       const std::filesystem::path& cacheDir, bool noCache, const std::string& depfilePath = {},
-                       const std::vector<std::string>& extraLinkLibs = {}, const std::vector<std::string>& rpaths = {},
-                       const std::string& dynamicLinker = {}, bool incremental = false, bool cacheStats = false,
-                       bool debugInfo = false)
+std::string deriveDefaultOutStem(const Stria::Program& program, const std::string& inputPath)
 {
+    if (program.manifest && isSafeOutputStem(program.manifest->packageName)) {
+        return program.manifest->packageName;
+    }
+    if (program.entryModuleId < program.modules.size()) {
+        const std::string estem = program.modules[program.entryModuleId].filePath.stem().string();
+        if (isSafeOutputStem(estem)) {
+            return estem;
+        }
+    }
+    const std::string istem = std::filesystem::path(inputPath).stem().string();
+    if (isSafeOutputStem(istem)) {
+        return istem;
+    }
+    return "a.out";
+}
+
+std::string deriveArchiveMemberName(const Stria::Program& program, const std::string& inputPath)
+{
+    const std::string stem = deriveDefaultOutStem(program, inputPath);
+    if (stem.empty() || stem.size() > 253U || stem == "a.out") {
+        return "stria_lib.o";
+    }
+    for (char ch : stem) {
+        const uint8_t b = static_cast<uint8_t>(ch);
+        if (b < 0x20U || b == 0x7FU) {
+            return "stria_lib.o";
+        }
+    }
+    return stem + ".o";
+}
+
+int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, const std::string& outputPath,
+                       Stria::NativeTarget target, bool emitObj, bool emitStaticLib, bool emitSharedLib,
+                       const Stria::LoadOptions& loadOpts, const std::filesystem::path& cacheDir, bool noCache,
+                       const std::string& depfilePath = {}, const std::vector<std::string>& extraLinkLibs = {},
+                       const std::vector<std::string>& rpaths = {}, const std::string& dynamicLinker = {},
+                       bool incremental = false, bool cacheStats = false, bool debugInfo = false)
+{
+    const int modeCount = (emitObj ? 1 : 0) + (emitStaticLib ? 1 : 0) + (emitSharedLib ? 1 : 0);
+    if (modeCount > 1) {
+        std::cerr << "stria " << cmdLabel
+                  << ": '--emit-obj', '--emit-staticlib', and '--emit-sharedlib' cannot be combined\n";
+        return 1;
+    }
+    if (emitObj && !Stria::targetSupportsEmitObj(target)) {
+        std::cerr << "stria " << cmdLabel << ": E_TARGET_UNSUPPORTED: target '" << Stria::nativeTargetName(target)
+                  << "' does not support '--emit-obj'\n";
+        return 1;
+    }
+    if (emitStaticLib && !Stria::targetSupportsEmitStaticLib(target)) {
+        std::cerr << "stria " << cmdLabel << ": E_TARGET_UNSUPPORTED: target '" << Stria::nativeTargetName(target)
+                  << "' does not support '--emit-staticlib'\n";
+        return 1;
+    }
+    if (emitSharedLib && !Stria::targetSupportsEmitSharedLib(target)) {
+        std::cerr << "stria " << cmdLabel << ": E_TARGET_UNSUPPORTED: target '" << Stria::nativeTargetName(target)
+                  << "' does not support '--emit-sharedlib'\n";
+        return 1;
+    }
     Stria::SourceManager sources;
     Stria::StringPool strings;
     Stria::DiagSink diags;
@@ -1465,16 +1521,12 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
 
     std::filesystem::path binPath = outputPath;
     if (binPath.empty()) {
-        std::string stem;
-        if (program.manifest && !program.manifest->packageName.empty()) {
-            stem = program.manifest->packageName;
-        } else {
-            stem = std::filesystem::path(inputPath).stem().string();
-        }
-        if (!isSafeOutputStem(stem)) {
-            stem = "a.out";
-        }
-        if (target == Stria::NativeTarget::Wasm32 || target == Stria::NativeTarget::Wasm64) {
+        const std::string stem = deriveDefaultOutStem(program, inputPath);
+        if (emitStaticLib) {
+            binPath = "lib" + stem + ".a";
+        } else if (emitSharedLib) {
+            binPath = "lib" + stem + ".so";
+        } else if (target == Stria::NativeTarget::Wasm32 || target == Stria::NativeTarget::Wasm64) {
             binPath = stem + ".wasm";
         } else if (target == Stria::NativeTarget::X86_64WindowsCoff
                    || (target == Stria::NativeTarget::X86_64WindowsPe && emitObj)) {
@@ -1488,12 +1540,12 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
         }
     }
 
-    const bool requireExec = Stria::isExecutableOutput(target, emitObj);
+    const bool requireExec = Stria::isExecutableOutput(target, emitObj, emitStaticLib, emitSharedLib);
     Stria::BuildCacheRequest cacheReq;
     cacheReq.command = std::string(cmdLabel);
     cacheReq.backend = "native";
     cacheReq.targetTriple = std::string(Stria::nativeTargetName(target));
-    cacheReq.emitKind = emitObj ? "obj" : "exe";
+    cacheReq.emitKind = emitSharedLib ? "sharedlib" : (emitStaticLib ? "staticlib" : (emitObj ? "obj" : "exe"));
     cacheReq.emitObj = emitObj;
     cacheReq.debugInfo = debugInfo;
     cacheReq.offline = loadOpts.offline;
@@ -1574,7 +1626,12 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
     Stria::NativeEmitOptions opts;
     opts.target = target;
     opts.emitObj = emitObj;
+    opts.emitStaticLib = emitStaticLib;
+    opts.emitSharedLib = emitSharedLib;
     opts.emitDebugInfo = debugInfo;
+    if (emitStaticLib) {
+        opts.archiveMemberName = deriveArchiveMemberName(program, inputPath);
+    }
     opts.sources = &sources;
     opts.extraLinkLibs = extraLinkLibs;
     opts.rpaths = rpaths;
@@ -2177,6 +2234,8 @@ int main(int argc, char** argv)
         std::string depfilePath;
         bool depfileFlag = false;
         bool emitObj = false;
+        bool emitStaticLib = false;
+        bool emitSharedLib = false;
         bool debugInfo = false;
         bool noCache = false;
         bool incremental = false;
@@ -2204,6 +2263,10 @@ int main(int argc, char** argv)
                 targetArg = std::string(arg.substr(9));
             } else if (arg == "--emit-obj") {
                 emitObj = true;
+            } else if (arg == "--emit-staticlib") {
+                emitStaticLib = true;
+            } else if (arg == "--emit-sharedlib") {
+                emitSharedLib = true;
             } else if (arg == "-g" || arg == "--debug-info") {
                 debugInfo = true;
             } else if (arg == "--link") {
@@ -2332,9 +2395,9 @@ int main(int argc, char** argv)
         const auto projRoot = Stria::resolveProjectRoot(inputPath);
         const auto cacheDir = Stria::resolveProjectCacheDir(projRoot, cacheDirArg);
         const Stria::ScopedCacheDirOverride cacheScope(cacheDir);
-        return runNativeEmitBuild("build-native", inputPath, outputPath, *parsedTarget, emitObj, loadOpts, cacheDir,
-                                  noCache, depfilePath, extraLinkLibs, rpaths, dynamicLinker, incremental, cacheStats,
-                                  debugInfo);
+        return runNativeEmitBuild("build-native", inputPath, outputPath, *parsedTarget, emitObj, emitStaticLib,
+                                  emitSharedLib, loadOpts, cacheDir, noCache, depfilePath, extraLinkLibs, rpaths,
+                                  dynamicLinker, incremental, cacheStats, debugInfo);
     }
 
     if (cmd == "build" || cmd == "run") {
@@ -2344,6 +2407,8 @@ int main(int argc, char** argv)
         std::string targetArg;
         bool hasTargetFlag = false;
         bool emitObj = false;
+        bool emitStaticLib = false;
+        bool emitSharedLib = false;
         std::string emitHeaderPath;
         bool emitHeaderFlag = false;
         std::string emitCppHeaderPath;
@@ -2409,6 +2474,10 @@ int main(int argc, char** argv)
                 targetArg = std::string(arg.substr(9));
             } else if (!isRun && arg == "--emit-obj") {
                 emitObj = true;
+            } else if (!isRun && arg == "--emit-staticlib") {
+                emitStaticLib = true;
+            } else if (!isRun && arg == "--emit-sharedlib") {
+                emitSharedLib = true;
             } else if (!isRun && arg == "--emit") {
                 if (i + 1 >= argc) {
                     std::cerr << "stria " << cmd << ": missing value for '--emit'\n";
@@ -2557,15 +2626,18 @@ int main(int argc, char** argv)
         const auto cacheDir = Stria::resolveProjectCacheDir(projRoot, cacheDirArg);
         const Stria::ScopedCacheDirOverride cacheScope(cacheDir);
 
-        if (!isRun && (backendArg == "native" || hasTargetFlag || emitObj)) {
-            if (backendArg == "c" && (hasTargetFlag || emitObj)) {
-                std::cerr << "stria " << cmd << ": '--backend=c' cannot be combined with '--target' or '--emit-obj'\n";
+        if (!isRun && (backendArg == "native" || hasTargetFlag || emitObj || emitStaticLib || emitSharedLib)) {
+            if (backendArg == "c" && (hasTargetFlag || emitObj || emitStaticLib || emitSharedLib)) {
+                std::cerr << "stria " << cmd
+                          << ": '--backend=c' cannot be combined with '--target', '--emit-obj', '--emit-staticlib', or "
+                             "'--emit-sharedlib'\n";
                 return 1;
             }
             if (emitKind != EmitKind::Exe || emitHeaderFlag || emitCppHeaderFlag || ccFlag || keepC || symbols) {
                 std::cerr << "stria " << cmd
                           << ": C-backend flags (--emit staticlib/cdylib, --emit-header, --emit-cpp-header, --cc, "
-                             "--keep-c, --symbols) cannot be combined with --target, --emit-obj, or --backend=native\n";
+                             "--keep-c, --symbols) cannot be combined with --target, --emit-obj, --emit-staticlib, "
+                             "--emit-sharedlib, or --backend=native\n";
                 return 1;
             }
             const std::string useTarget = hasTargetFlag ? targetArg : std::string("x86_64-linux-elf");
@@ -2574,8 +2646,9 @@ int main(int argc, char** argv)
                 std::cerr << "stria " << cmd << ": " << parsedTarget.error() << '\n';
                 return 1;
             }
-            return runNativeEmitBuild(cmd, inputPath, outputPath, *parsedTarget, emitObj, loadOpts, cacheDir, noCache,
-                                      depfilePath, {}, {}, {}, incremental, cacheStats, debugInfo);
+            return runNativeEmitBuild(cmd, inputPath, outputPath, *parsedTarget, emitObj, emitStaticLib, emitSharedLib,
+                                      loadOpts, cacheDir, noCache, depfilePath, {}, {}, {}, incremental, cacheStats,
+                                      debugInfo);
         }
 
         const bool libraryMode = (emitKind != EmitKind::Exe);

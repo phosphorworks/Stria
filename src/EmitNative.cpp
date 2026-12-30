@@ -17,6 +17,7 @@
 #include <limits>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Stria {
 
@@ -661,6 +662,15 @@ public:
         fixups.push_back(X64LabelFixup{p, pos(), lbl});
     }
 
+    void callReg(uint8_t r)
+    {
+        if (r >= 8U) {
+            u8(0x41U);
+        }
+        u8(0xFFU);
+        modrm(3U, 2U, r);
+    }
+
     void ret()
     {
         u8(0xC3U);
@@ -702,7 +712,7 @@ class X64Emitter
 {
 public:
     X64Emitter(const AstPool& ast, const StringPool& strings, const SemaResult& sema, DiagSink& diags, X64Abi abi,
-               bool emitObj, bool emitDebugInfo = false)
+               bool emitObj, bool emitDebugInfo = false, bool allowExternCalls = false)
         : m_ast(ast)
         , m_strings(strings)
         , m_sema(sema)
@@ -710,6 +720,7 @@ public:
         , m_abi(abi)
         , m_emitObj(emitObj)
         , m_emitDebugInfo(emitDebugInfo)
+        , m_allowExternCalls(allowExternCalls)
     {
     }
 
@@ -720,12 +731,88 @@ public:
 
     std::expected<MachineCodePayload, std::string> run()
     {
+        uint32_t entryOffset = 0U;
+        std::vector<ObjSymbol> symbols;
+        if (!runCore(entryOffset, &symbols, nullptr)) {
+            return std::unexpected(m_errorMsg);
+        }
+
+        MachineCodePayload payload;
+        payload.arch = ObjArch::X86_64;
+        payload.text = std::move(m_cb.bytes);
+        payload.rodata = std::move(m_rodata);
+        payload.entryOffset = entryOffset;
+        payload.symbols = std::move(symbols);
+        payload.x86RodataFixups = std::move(m_cb.rodataFixups);
+        return payload;
+    }
+
+    std::expected<ObjectPayload, std::string> runObject()
+    {
+        uint32_t entryOffset = 0U;
+        std::vector<ObjectSymbol> symbols;
+        if (!runCore(entryOffset, nullptr, &symbols)) {
+            return std::unexpected(m_errorMsg);
+        }
+
+        std::vector<ObjectReloc> relocs;
+        relocs.reserve(m_cb.rodataFixups.size() + m_externRelocs.size());
+        for (const auto& fx : m_cb.rodataFixups) {
+            const int64_t dispToNext = static_cast<int64_t>(fx.nextIpOffset) - static_cast<int64_t>(fx.patchOffset);
+            const int64_t addend = static_cast<int64_t>(fx.rodataOffset) - dispToNext;
+            relocs.push_back(ObjectReloc{fx.patchOffset, ObjRelocKind::X86_64_PC32, ObjSection::Rodata,
+                                         kObjRelocSectionSym, addend});
+        }
+
+        std::unordered_set<std::string> definedGlobals;
+        for (const auto& sym : symbols) {
+            if (sym.isGlobal) {
+                definedGlobals.insert(sym.name);
+            }
+        }
+        std::unordered_map<std::string, uint32_t> extSymByName;
+        for (const auto& er : m_externRelocs) {
+            const auto& fn = m_sema.fns[er.fnIdx];
+            const std::string extName =
+                !fn.externSymbol.empty() ? fn.externSymbol : std::string(m_strings.view(fn.name));
+            if (definedGlobals.contains(extName)) {
+                fail(m_ast.spans[fn.declNode], "extern C symbol collides with a defined global symbol");
+                return std::unexpected(m_errorMsg);
+            }
+            uint32_t sidx = 0U;
+            if (const auto it = extSymByName.find(extName); it != extSymByName.end()) {
+                sidx = it->second;
+            } else {
+                sidx = static_cast<uint32_t>(symbols.size());
+                extSymByName.emplace(extName, sidx);
+                symbols.push_back(ObjectSymbol{extName, ObjSection::Undef, 0ULL, 0ULL, true, false});
+            }
+            relocs.push_back(ObjectReloc{er.patchOffset, ObjRelocKind::X86_64_PLT32, ObjSection::Undef, sidx, -4});
+        }
+
+        ObjectPayload payload;
+        payload.text = std::move(m_cb.bytes);
+        payload.rodata = std::move(m_rodata);
+        payload.symbols = std::move(symbols);
+        payload.relocs = std::move(relocs);
+        return payload;
+    }
+
+private:
+    struct X64ExternReloc
+    {
+        uint32_t patchOffset = 0;
+        uint32_t fnIdx = 0;
+    };
+
+    bool runCore(uint32_t& entryOffset, std::vector<ObjSymbol>* outMachSyms, std::vector<ObjectSymbol>* outObjSyms)
+    {
         m_fnLabels.resize(m_sema.fns.size(), 0U);
         for (size_t i = 0; i < m_sema.fns.size(); ++i) {
             m_fnLabels[i] = m_cb.newLabel();
         }
 
-        uint32_t entryOffset = 0U;
+        entryOffset = 0U;
         if (!m_emitObj && (m_abi == X64Abi::SysVLinux || m_abi == X64Abi::SysVFreeBsd)) {
             if (m_sema.entryMainFnIdx < m_sema.fns.size()) {
                 m_cb.callLabel(m_fnLabels[m_sema.entryMainFnIdx]);
@@ -766,8 +853,8 @@ public:
             }
         }
 
-        std::vector<uint8_t> skipShaderHelper(m_sema.fns.size(), 0U);
-        if (!m_sema.kernels.empty()) {
+        std::vector<uint8_t> skipFn(m_sema.fns.size(), 0U);
+        if (!m_sema.kernels.empty() || m_emitObj) {
             std::vector<std::vector<uint32_t>> callEdges(m_sema.fns.size());
             auto collectCalleeEdges = [&](auto& self, NodeId nid, std::vector<uint32_t>& outEdges) -> void {
                 if (nid == kInvalidNode || nid >= m_ast.kinds.size()) {
@@ -879,7 +966,11 @@ public:
             }
             if (m_emitObj) {
                 for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
-                    if (!m_sema.fns[fi].isKernel && m_sema.fns[fi].isPub && cpuReach[fi] == 0U) {
+                    const auto& fn = m_sema.fns[fi];
+                    const bool isExportRoot = !fn.isKernel && fn.hasBody && !fn.isExternC
+                        && ((fn.moduleId == m_sema.entryModuleId && fn.isPub && !fn.isGenericInst && !fn.isImplMethod)
+                            || (!m_allowExternCalls && fn.isPub));
+                    if (isExportRoot && cpuReach[fi] == 0U) {
                         cpuReach[fi] = 1U;
                         wl.push_back(static_cast<uint32_t>(fi));
                     }
@@ -896,24 +987,26 @@ public:
                 }
             }
             for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
-                if (kernelReach[fi] != 0U && cpuReach[fi] == 0U) {
-                    skipShaderHelper[fi] = 1U;
+                if ((m_allowExternCalls && cpuReach[fi] == 0U) || (kernelReach[fi] != 0U && cpuReach[fi] == 0U)) {
+                    skipFn[fi] = 1U;
                 }
             }
         }
 
-        std::vector<ObjSymbol> symbols;
         for (size_t fi = 0; fi < m_sema.fns.size(); ++fi) {
             const auto& fn = m_sema.fns[fi];
-            if (!fn.hasBody || fn.isKernel || skipShaderHelper[fi] != 0U) {
+            if (fn.isExternC && m_allowExternCalls) {
+                continue;
+            }
+            if (!fn.hasBody || fn.isKernel || skipFn[fi] != 0U) {
                 continue;
             }
             if (fn.isExternC || fn.isOverlayWrapper || fn.isCppBridge) {
                 fail(m_ast.spans[fn.declNode], "x86-64 native backend does not support extern/C++ bridge functions");
-                return std::unexpected(m_errorMsg);
+                return false;
             }
-            if (!emitFunction(fi, symbols)) {
-                return std::unexpected(m_errorMsg);
+            if (!emitFunction(fi, outMachSyms, outObjSyms)) {
+                return false;
             }
             if (m_abi == X64Abi::SysVMacos && fi == m_sema.entryMainFnIdx) {
                 entryOffset = m_cb.labels[m_fnLabels[fi]];
@@ -921,24 +1014,14 @@ public:
         }
 
         if (m_failed) {
-            return std::unexpected(m_errorMsg);
+            return false;
         }
         if (auto ok = m_cb.patchLabels(); !ok) {
             fail(Span{}, ok.error());
-            return std::unexpected(ok.error());
+            return false;
         }
-
-        MachineCodePayload payload;
-        payload.arch = ObjArch::X86_64;
-        payload.text = std::move(m_cb.bytes);
-        payload.rodata = std::move(m_rodata);
-        payload.entryOffset = entryOffset;
-        payload.symbols = std::move(symbols);
-        payload.x86RodataFixups = std::move(m_cb.rodataFixups);
-        return payload;
+        return true;
     }
-
-private:
     struct LoopTarget
     {
         SymId label = kInvalidSym;
@@ -954,6 +1037,7 @@ private:
     X64Abi m_abi;
     bool m_emitObj = false;
     bool m_emitDebugInfo = false;
+    bool m_allowExternCalls = false;
     DwarfProgramInfo m_dwarfInfo;
     DwarfFuncInfo* m_curDbgFunc = nullptr;
     bool m_pendingPrologueEnd = false;
@@ -974,6 +1058,7 @@ private:
     bool m_isEntryMain = false;
     TypeId m_curRetTy = kUnitType;
     std::vector<LoopTarget> m_loops;
+    std::vector<X64ExternReloc> m_externRelocs;
     bool m_failed = false;
     std::string m_errorMsg;
 
@@ -1190,7 +1275,9 @@ private:
             return;
         }
         if (k == NodeKind::LiteralExpr && static_cast<TokenKind>(m_ast.c[id]) == TokenKind::StringLit) {
-            m_exprSlots[id] = allocSlot(16U); // {ptr, len} fat pointer
+            if (m_sema.types.kindOf(unwrapDistinct(m_sema.nodeTypes[id])) != TypeKind::CStr) {
+                m_exprSlots[id] = allocSlot(16U); // {ptr, len} fat pointer
+            }
             return;
         }
         if (k == NodeKind::EmbedExpr) {
@@ -1365,18 +1452,19 @@ private:
             m_cb.movzxR64R8(kRax, kRax);
         } else if (dk == TypeKind::U16) {
             m_cb.movzxR64R16(kRax, kRax);
-        } else if (dk == TypeKind::U32) {
+        } else if (dk == TypeKind::U32 || dk == TypeKind::Enum) {
             m_cb.movRR(kRax, kRax, false);
         } else if (dk == TypeKind::I32) {
             m_cb.movsxdRR(kRax, kRax);
         } else if (dk == TypeKind::Bool) {
+            m_cb.movzxR64R8(kRax, kRax);
             m_cb.testRR(kRax, kRax, false);
             m_cb.setcc(kCcNe, kRax);
             m_cb.movzxR64R8(kRax, kRax);
         }
     }
 
-    bool emitFunction(size_t fi, std::vector<ObjSymbol>& symbols)
+    bool emitFunction(size_t fi, std::vector<ObjSymbol>* outMachSyms, std::vector<ObjectSymbol>* outObjSyms)
     {
         const auto& fn = m_sema.fns[fi];
         m_localSlots.clear();
@@ -1412,9 +1500,10 @@ private:
         m_frameBytes = alignUpU32(m_frameBytes, 16U);
 
         m_cb.bindLabel(m_fnLabels[fi]);
+        const uint32_t fnStart = m_cb.labels[m_fnLabels[fi]];
         const std::string fnName(m_strings.view(fn.name));
-        if (fn.isPub || fi == m_sema.entryMainFnIdx) {
-            symbols.push_back(ObjSymbol{fnName, m_cb.labels[m_fnLabels[fi]], true});
+        if (outMachSyms != nullptr && (fn.isPub || fi == m_sema.entryMainFnIdx)) {
+            outMachSyms->push_back(ObjSymbol{fnName, fnStart, true});
         }
 
         if (m_emitDebugInfo) {
@@ -1515,6 +1604,17 @@ private:
         m_cb.movRR(kRsp, kRbp, true);
         m_cb.popReg(kRbp);
         m_cb.ret();
+
+        if (outObjSyms != nullptr) {
+            const uint32_t fnEnd = m_cb.pos();
+            const bool isMain = (m_sema.entryMainFnIdx < m_sema.fns.size()) && (fi == m_sema.entryMainFnIdx);
+            const bool isExported =
+                isMain || ((fn.moduleId == m_sema.entryModuleId) && fn.isPub && !fn.isGenericInst && !fn.isImplMethod);
+            const std::string symName = isExported
+                ? fnName
+                : ("stria_m" + std::to_string(fn.moduleId) + "_fn_" + std::to_string(fi) + "_" + fnName);
+            outObjSyms->push_back(ObjectSymbol{symName, ObjSection::Text, fnStart, fnEnd - fnStart, isExported, true});
+        }
 
         if (m_emitDebugInfo && m_curDbgFunc != nullptr) {
             m_curDbgFunc->codeEnd = m_cb.pos();
@@ -1969,6 +2069,10 @@ private:
         if (tk == TokenKind::StringLit) {
             const std::string decoded = unquoteStringLit(raw);
             const uint32_t off = addRodataString(decoded);
+            if (m_sema.types.kindOf(ty) == TypeKind::CStr) {
+                m_cb.leaRipRodata(kRax, off);
+                return true;
+            }
             const auto slotIt = m_exprSlots.find(id);
             if (slotIt == m_exprSlots.end()) {
                 fail(m_ast.spans[id], "missing preallocated stack slot for string literal");
@@ -2938,11 +3042,131 @@ private:
             }
         }
 
+        if (tk == TargetKind::CFnCall) {
+            if (isAggregate(ty)) {
+                fail(m_ast.spans[id], "CFn call returning an aggregate by value is not supported in x86-64 lowering");
+                return false;
+            }
+            if (!emitExpr(m_ast.c[id], true)) {
+                return false;
+            }
+            m_cb.pushAligned(kRax);
+
+            const size_t maxParams = (m_abi == X64Abi::Win64) ? 4U : 6U;
+            struct ArgSlot
+            {
+                bool isFp = false;
+                bool isF32 = false;
+            };
+            std::vector<ArgSlot> slots;
+            slots.reserve(argCount);
+            size_t gpCount = 0U;
+            size_t fpCount = 0U;
+            for (uint32_t i = 0; i < argCount; ++i) {
+                const NodeId argExpr = m_ast.a[m_ast.listPool[argStart + i]];
+                const TypeId argTy = unwrapDistinct(m_sema.nodeTypes[argExpr]);
+                if (isAggregate(argTy)) {
+                    fail(m_ast.spans[id],
+                         "CFn call with by-value aggregate parameter is not supported in x86-64 lowering");
+                    return false;
+                }
+                if (!emitExpr(argExpr, true)) {
+                    return false;
+                }
+                if (isFloat(argTy)) {
+                    const bool f32 = (m_sema.types.kindOf(argTy) == TypeKind::F32);
+                    if (f32) {
+                        m_cb.movdGpXmm(kRax, 0U);
+                    } else {
+                        m_cb.movqGpXmm(kRax, 0U);
+                    }
+                    m_cb.pushAligned(kRax);
+                    slots.push_back(ArgSlot{true, f32});
+                    ++fpCount;
+                } else {
+                    m_cb.pushAligned(kRax);
+                    slots.push_back(ArgSlot{false, false});
+                    ++gpCount;
+                }
+            }
+            if ((m_abi == X64Abi::Win64 && slots.size() > 4U)
+                || (m_abi != X64Abi::Win64 && (gpCount > maxParams || fpCount > maxParams))) {
+                fail(m_ast.spans[id], "x86-64 CFn call exceeded register argument limit");
+                return false;
+            }
+            constexpr std::array<uint8_t, 6> kSysVGpRegs = {kRdi, kRsi, kRdx, kRcx, kR8, kR9};
+            constexpr std::array<uint8_t, 4> kWin64GpRegs = {kRcx, kRdx, kR8, kR9};
+            if (m_abi == X64Abi::Win64) {
+                for (size_t i = slots.size(); i > 0U; --i) {
+                    const size_t idx = i - 1U;
+                    m_cb.popAligned(kRax);
+                    if (slots[idx].isFp) {
+                        if (slots[idx].isF32) {
+                            m_cb.movdXmmGp(static_cast<uint8_t>(idx), kRax);
+                        } else {
+                            m_cb.movqXmmGp(static_cast<uint8_t>(idx), kRax);
+                        }
+                    } else {
+                        m_cb.movRR(kWin64GpRegs[idx], kRax, true);
+                    }
+                }
+            } else {
+                size_t gpPos = gpCount;
+                size_t fpPos = fpCount;
+                for (size_t i = slots.size(); i > 0U; --i) {
+                    const auto& s = slots[i - 1U];
+                    m_cb.popAligned(kRax);
+                    if (s.isFp) {
+                        const uint8_t xmm = static_cast<uint8_t>(--fpPos);
+                        if (s.isF32) {
+                            m_cb.movdXmmGp(xmm, kRax);
+                        } else {
+                            m_cb.movqXmmGp(xmm, kRax);
+                        }
+                    } else {
+                        m_cb.movRR(kSysVGpRegs[--gpPos], kRax, true);
+                    }
+                }
+            }
+            m_cb.popAligned(kR10);
+            const uint32_t okLbl = m_cb.newLabel();
+            m_cb.testRR(kR10, kR10, true);
+            m_cb.jccLabel(kCcNe, okLbl);
+            m_cb.ud2();
+            m_cb.bindLabel(okLbl);
+            if (m_abi == X64Abi::Win64) {
+                m_cb.subRI32(kRsp, 32);
+                m_cb.callReg(kR10);
+                m_cb.addRI32(kRsp, 32);
+            } else {
+                if (fpCount == 0U) {
+                    m_cb.xorRR(kRax, kRax, false);
+                } else {
+                    m_cb.movRI32(kRax, static_cast<uint32_t>(fpCount));
+                }
+                m_cb.callReg(kR10);
+            }
+            if (!isUnitOrNever(ty) && !isFloat(ty)) {
+                emitNarrowScalar(ty);
+            }
+            return true;
+        }
+
         if (tk == TargetKind::Fn && target < m_sema.fns.size()) {
             const auto& callee = m_sema.fns[target];
+            const bool isExtern = callee.isExternC;
+            if (isExtern && !m_allowExternCalls) {
+                fail(m_ast.spans[id], "extern C call is not supported on this x86-64 target");
+                return false;
+            }
             const bool calleeSret = isAggregate(callee.returnType);
+            if (isExtern && calleeSret) {
+                fail(m_ast.spans[id],
+                     "extern C call returning an aggregate by value is not supported in ELF64 object emission");
+                return false;
+            }
             const size_t maxParams = (m_abi == X64Abi::Win64) ? 4U : 6U;
-            if (argCount + (calleeSret ? 1U : 0U) > maxParams) {
+            if (m_abi == X64Abi::Win64 && argCount + (calleeSret ? 1U : 0U) > maxParams) {
                 fail(m_ast.spans[id], "x86-64 call exceeded register argument limit");
                 return false;
             }
@@ -2966,6 +3190,12 @@ private:
             for (uint32_t i = 0; i < argCount; ++i) {
                 const NodeId argExpr = m_ast.a[m_ast.listPool[argStart + i]];
                 const bool isInout = (i < callee.params.size()) && (callee.params[i].mode == ParamMode::Inout);
+                const TypeId paramTy = (i < callee.params.size()) ? callee.params[i].type : m_sema.nodeTypes[argExpr];
+                if (isExtern && !isInout && isAggregate(paramTy)) {
+                    fail(m_ast.spans[id],
+                         "extern C call with by-value aggregate parameter is not supported in ELF64 object emission");
+                    return false;
+                }
                 const bool byPtr = isInout || ((i < callee.params.size()) && isAggregate(callee.params[i].type));
                 if (byPtr) {
                     if (isInout) {
@@ -2985,7 +3215,12 @@ private:
                         return false;
                     }
                     if (isFloat(argTy)) {
-                        const bool f32 = (m_sema.types.kindOf(argTy) == TypeKind::F32);
+                        const bool isVarF32 = isExtern && (callee.externVariadicAfter > 0U)
+                            && (i >= callee.externVariadicAfter) && (m_sema.types.kindOf(argTy) == TypeKind::F32);
+                        if (isVarF32) {
+                            m_cb.cvtss2sd(0U, 0U);
+                        }
+                        const bool f32 = !isVarF32 && (m_sema.types.kindOf(argTy) == TypeKind::F32);
                         if (f32) {
                             m_cb.movdGpXmm(kRax, 0U);
                         } else {
@@ -3029,6 +3264,11 @@ private:
                         ++gpCount;
                     }
                 }
+                if (gpCount > maxParams || fpCount > maxParams) {
+                    fail(m_ast.spans[id], "x86-64 call exceeded register argument limit");
+                    return false;
+                }
+                const size_t savedFpCount = fpCount;
                 for (size_t i = slots.size(); i > 0U; --i) {
                     const auto& s = slots[i - 1U];
                     m_cb.popAligned(kRax);
@@ -3043,7 +3283,22 @@ private:
                         m_cb.movRR(kSysVGpRegs[--gpCount], kRax, true);
                     }
                 }
-                m_cb.callLabel(m_fnLabels[target]);
+                if (isExtern) {
+                    if (savedFpCount == 0U) {
+                        m_cb.xorRR(kRax, kRax, false);
+                    } else {
+                        m_cb.movRI32(kRax, static_cast<uint32_t>(savedFpCount));
+                    }
+                    m_cb.u8(0xE8U);
+                    const uint32_t patchOff = m_cb.pos();
+                    m_cb.i32(0);
+                    m_externRelocs.push_back(X64ExternReloc{patchOff, target});
+                    if (!calleeSret && !isUnitOrNever(ty) && !isFloat(ty)) {
+                        emitNarrowScalar(ty);
+                    }
+                } else {
+                    m_cb.callLabel(m_fnLabels[target]);
+                }
             }
             return true;
         }
@@ -3242,9 +3497,54 @@ TargetInfo nativeTargetInfo(NativeTarget target)
     return hostTargetInfo();
 }
 
-bool isExecutableOutput(NativeTarget target, bool emitObj)
+bool targetSupportsEmitObj(NativeTarget target)
 {
-    if (emitObj) {
+    switch (target) {
+    case NativeTarget::X86_64LinuxElf:
+    case NativeTarget::Aarch64LinuxElf:
+    case NativeTarget::X86_64FreeBsdElf:
+    case NativeTarget::Aarch64FreeBsdElf:
+    case NativeTarget::X86_64WindowsPe:
+    case NativeTarget::X86_64WindowsCoff:
+    case NativeTarget::Aarch64MacosMacho:
+    case NativeTarget::X86_64MacosMacho:
+        return true;
+    case NativeTarget::Wasm32:
+    case NativeTarget::Wasm64:
+        return false;
+    }
+    return false;
+}
+
+bool targetSupportsEmitStaticLib(NativeTarget target)
+{
+    switch (target) {
+    case NativeTarget::X86_64LinuxElf:
+    case NativeTarget::Aarch64LinuxElf:
+    case NativeTarget::X86_64FreeBsdElf:
+    case NativeTarget::Aarch64FreeBsdElf:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool targetSupportsEmitSharedLib(NativeTarget target)
+{
+    switch (target) {
+    case NativeTarget::X86_64LinuxElf:
+    case NativeTarget::Aarch64LinuxElf:
+    case NativeTarget::X86_64FreeBsdElf:
+    case NativeTarget::Aarch64FreeBsdElf:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool isExecutableOutput(NativeTarget target, bool emitObj, bool emitStaticLib, bool emitSharedLib)
+{
+    if (emitObj || emitStaticLib || emitSharedLib) {
         return false;
     }
     switch (target) {
@@ -3268,14 +3568,38 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
                                                                    const SemaResult& sema, DiagSink& diags,
                                                                    const NativeEmitOptions& opts)
 {
+    const int modeCount = (opts.emitObj ? 1 : 0) + (opts.emitStaticLib ? 1 : 0) + (opts.emitSharedLib ? 1 : 0);
+    if (modeCount > 1) {
+        const std::string msg = "'--emit-obj', '--emit-staticlib', and '--emit-sharedlib' cannot be combined";
+        diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
+        return std::unexpected(msg);
+    }
     if (!opts.extraLinkLibs.empty() || !opts.rpaths.empty() || !opts.dynamicLinker.empty()) {
         const std::string msg =
             "bootstrap 'build-native' does not support '--link', '--rpath', or '--dynamic-linker'. Use 'stria' instead";
         diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
         return std::unexpected(msg);
     }
+    if (opts.emitObj && !targetSupportsEmitObj(opts.target)) {
+        const std::string msg =
+            "target '" + std::string(nativeTargetName(opts.target)) + "' does not support '--emit-obj'";
+        diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
+        return std::unexpected(msg);
+    }
+    if (opts.emitStaticLib && !targetSupportsEmitStaticLib(opts.target)) {
+        const std::string msg =
+            "target '" + std::string(nativeTargetName(opts.target)) + "' does not support '--emit-staticlib'";
+        diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
+        return std::unexpected(msg);
+    }
+    if (opts.emitSharedLib && !targetSupportsEmitSharedLib(opts.target)) {
+        const std::string msg =
+            "target '" + std::string(nativeTargetName(opts.target)) + "' does not support '--emit-sharedlib'";
+        diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
+        return std::unexpected(msg);
+    }
     if (opts.emitDebugInfo
-        && (opts.emitObj
+        && (opts.emitObj || opts.emitStaticLib || opts.emitSharedLib
             || (opts.target != NativeTarget::X86_64LinuxElf && opts.target != NativeTarget::X86_64FreeBsdElf))) {
         const std::string msg =
             "'-g' / '--debug-info' is only supported for 'x86_64-linux-elf' and 'x86_64-freebsd-elf' native "
@@ -3283,14 +3607,46 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
         diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
         return std::unexpected(msg);
     }
+
     using EmitNativeDetail::X64Abi;
     using EmitNativeDetail::X64Emitter;
+
+    auto emitElfArtifact = [&](ObjArch arch, ElfOsAbi osAbi) -> std::expected<std::vector<uint8_t>, std::string> {
+        std::expected<ObjectPayload, std::string> payload =
+            std::unexpected(std::string("uninitialized ELF64 object payload"));
+        if (arch == ObjArch::AArch64) {
+            const Aarch64TargetOs armOs =
+                (osAbi == ElfOsAbi::FreeBsd) ? Aarch64TargetOs::FreeBsd : Aarch64TargetOs::Linux;
+            payload = emitProgramAarch64ObjectPayload(ast, strings, sema, armOs, diags);
+        } else {
+            const X64Abi abi = (osAbi == ElfOsAbi::FreeBsd) ? X64Abi::SysVFreeBsd : X64Abi::SysVLinux;
+            X64Emitter emitter(ast, strings, sema, diags, abi, /*emitObj=*/true, /*emitDebugInfo=*/false,
+                               /*allowExternCalls=*/true);
+            payload = emitter.runObject();
+        }
+        if (!payload) {
+            return std::unexpected(payload.error());
+        }
+        if (opts.emitSharedLib) {
+            return buildElf64SharedLibrary(*payload, arch, osAbi);
+        }
+        auto objBytes = buildElf64Object(*payload, arch, osAbi);
+        if (!objBytes) {
+            return std::unexpected(objBytes.error());
+        }
+        if (opts.emitStaticLib) {
+            const std::string member =
+                opts.archiveMemberName.empty() ? std::string("stria_lib.o") : opts.archiveMemberName;
+            const auto exported = collectExportedSymbols(*payload);
+            return buildArArchive(member, *objBytes, exported);
+        }
+        return objBytes;
+    };
+
     switch (opts.target) {
     case NativeTarget::X86_64LinuxElf: {
-        if (opts.emitObj) {
-            const std::string msg = "target 'x86_64-linux-elf' does not support '--emit-obj'";
-            diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
-            return std::unexpected(msg);
+        if (opts.emitObj || opts.emitStaticLib || opts.emitSharedLib) {
+            return emitElfArtifact(ObjArch::X86_64, ElfOsAbi::SysV);
         }
         const bool wantDebug = opts.emitDebugInfo && (opts.sources != nullptr);
         X64Emitter emitter(ast, strings, sema, diags, X64Abi::SysVLinux, false, wantDebug);
@@ -3313,18 +3669,14 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
         return buildElf64Executable(*payload);
     }
     case NativeTarget::Aarch64LinuxElf: {
-        if (opts.emitObj) {
-            const std::string msg = "target 'aarch64-linux-elf' does not support '--emit-obj'";
-            diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
-            return std::unexpected(msg);
+        if (opts.emitObj || opts.emitStaticLib || opts.emitSharedLib) {
+            return emitElfArtifact(ObjArch::AArch64, ElfOsAbi::SysV);
         }
         return emitProgramAarch64Elf64(ast, strings, sema, diags);
     }
     case NativeTarget::X86_64FreeBsdElf: {
-        if (opts.emitObj) {
-            const std::string msg = "target 'x86_64-freebsd-elf' does not support '--emit-obj'";
-            diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
-            return std::unexpected(msg);
+        if (opts.emitObj || opts.emitStaticLib || opts.emitSharedLib) {
+            return emitElfArtifact(ObjArch::X86_64, ElfOsAbi::FreeBsd);
         }
         const bool wantDebug = opts.emitDebugInfo && (opts.sources != nullptr);
         X64Emitter emitter(ast, strings, sema, diags, X64Abi::SysVFreeBsd, false, wantDebug);
@@ -3347,27 +3699,15 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
         return buildElf64FreeBsdExecutable(*payload);
     }
     case NativeTarget::Aarch64FreeBsdElf: {
-        if (opts.emitObj) {
-            const std::string msg = "target 'aarch64-freebsd-elf' does not support '--emit-obj'";
-            diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
-            return std::unexpected(msg);
+        if (opts.emitObj || opts.emitStaticLib || opts.emitSharedLib) {
+            return emitElfArtifact(ObjArch::AArch64, ElfOsAbi::FreeBsd);
         }
         return emitProgramAarch64FreeBsdElf64(ast, strings, sema, diags);
     }
     case NativeTarget::Wasm32: {
-        if (opts.emitObj) {
-            const std::string msg = "target 'wasm32' does not support '--emit-obj'";
-            diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
-            return std::unexpected(msg);
-        }
         return emitProgramWasm32(ast, strings, sema, diags, false);
     }
     case NativeTarget::Wasm64: {
-        if (opts.emitObj) {
-            const std::string msg = "target 'wasm64' does not support '--emit-obj'";
-            diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
-            return std::unexpected(msg);
-        }
         return emitProgramWasm32(ast, strings, sema, diags, true);
     }
     case NativeTarget::X86_64WindowsPe: {
