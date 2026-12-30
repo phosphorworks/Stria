@@ -5151,7 +5151,7 @@ fn bce_visit_region(
     inout g: RvsdgGraph,
     in tp: types.TypePool,
     in mut_locals: Vec[u8],
-    inout proven_ast: Vec[u8],
+    inout proven_ids: Vec[u32],
     reg: u32,
     inout st: BceScratch,
     inout bce_eliminated: u32,
@@ -5172,8 +5172,8 @@ fn bce_visit_region(
                 if bce_check_access_safe(g, tp, mut_locals, base, idx, st) {
                     g.node_flags[ci] = g.node_flags[ci] | FLAG_PROVEN_IN_BOUNDS
                     let ast_id = g.node_ast_ids[ci]
-                    if (ast_id != ast.INVALID_NODE) and (usize.from(ast_id) < Vec.len(proven_ast)) {
-                        proven_ast[usize.from(ast_id)] = 1u8
+                    if ast_id != ast.INVALID_NODE {
+                        Vec.push(inout proven_ids, ast_id)
                     }
                     bce_eliminated = bce_eliminated + 1u32
                 }
@@ -5194,12 +5194,12 @@ fn bce_visit_region(
                 let nmark = Vec.len(st.nn_trail_rel)
 
                 bce_extract_cond_facts(g, tp, mut_locals, cond, true, inout st.facts)
-                bce_visit_region(inout g, tp, mut_locals, inout proven_ast, then_reg, inout st, inout bce_eliminated)
+                bce_visit_region(inout g, tp, mut_locals, inout proven_ids, then_reg, inout st, inout bce_eliminated)
                 bce_unwind_facts(inout st, fmark)
                 bce_unwind_non_neg(inout st, nmark)
 
                 bce_extract_cond_facts(g, tp, mut_locals, cond, false, inout st.facts)
-                bce_visit_region(inout g, tp, mut_locals, inout proven_ast, else_reg, inout st, inout bce_eliminated)
+                bce_visit_region(inout g, tp, mut_locals, inout proven_ids, else_reg, inout st, inout bce_eliminated)
                 bce_unwind_facts(inout st, fmark)
                 bce_unwind_non_neg(inout st, nmark)
 
@@ -5221,7 +5221,7 @@ fn bce_visit_region(
                 let sub = g.subregion_pool[usize.from(ss) + usize.from(si)]
                 let fmark = Vec.len(st.facts)
                 let nmark = Vec.len(st.nn_trail_rel)
-                bce_visit_region(inout g, tp, mut_locals, inout proven_ast, sub, inout st, inout bce_eliminated)
+                bce_visit_region(inout g, tp, mut_locals, inout proven_ids, sub, inout st, inout bce_eliminated)
                 bce_unwind_facts(inout st, fmark)
                 bce_unwind_non_neg(inout st, nmark)
             }
@@ -5284,7 +5284,7 @@ fn bce_visit_region(
                     }
                 }
             }
-            bce_visit_region(inout g, tp, mut_locals, inout proven_ast, treg, inout st, inout bce_eliminated)
+            bce_visit_region(inout g, tp, mut_locals, inout proven_ids, treg, inout st, inout bce_eliminated)
             bce_unwind_facts(inout st, fmark)
             bce_unwind_non_neg(inout st, nmark)
             cur = g.node_next_in_region[ci]
@@ -5433,18 +5433,40 @@ fn run_dce(
     }
 }
 
-// Builds and optimizes RVSDG for body-bearing functions matching live_fns.
-// An empty live_fns slice selects all body-bearing functions.
-pub fn build_and_optimize_filtered(
+struct RvsdgChunk {
+    graph: RvsdgGraph,
+    functions: Vec[RvsdgFunction],
+    proven_ids: Vec[u32],
+    total_cse_eliminated: u32,
+    total_const_folded: u32,
+    total_bce_eliminated: u32,
+    total_dce_eliminated: u32,
+}
+
+fn empty_rvsdg_chunk() -> RvsdgChunk needs Alloc {
+    RvsdgChunk.{
+        graph: new_graph(),
+        functions: Vec.[RvsdgFunction].new(),
+        proven_ids: Vec.[u32].new(),
+        total_cse_eliminated: 0u32,
+        total_const_folded: 0u32,
+        total_bce_eliminated: 0u32,
+        total_dce_eliminated: 0u32,
+    }
+}
+
+fn build_rvsdg_chunk(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     in sr: sema.SemaResult,
-    live_fns: view [u8],
-) -> RvsdgModule needs Alloc {
+    in work_fns: Vec[u32],
+    start: usize,
+    end: usize,
+) -> RvsdgChunk needs Alloc {
     var g = new_graph()
-    var fns = Vec.[RvsdgFunction].new()
-    var proven = Vec.[u8].with_capacity(Vec.len(pool.kinds))
-    Vec.resize(inout proven, Vec.len(pool.kinds), 0u8)
+    let chunk_n = if end > start { end - start } else { 0usize }
+    var fns = Vec.[RvsdgFunction].with_capacity(chunk_n)
+    var proven_ids = Vec.[u32].with_capacity(64usize)
     var b = new_builder(sema.local_count(sr))
     var gvn = new_gvn_state()
     var bce = new_bce_scratch()
@@ -5455,19 +5477,11 @@ pub fn build_and_optimize_filtered(
     var total_bce: u32 = 0u32
     var total_dce: u32 = 0u32
 
-    let live_len = Slice.len(live_fns)
-    let filter_active = live_len > 0usize
-    let fn_count = Vec.len(sr.fns)
-    for fi in 0usize..fn_count {
-        if filter_active and ((fi >= live_len) or (live_fns[fi] == 0u8)) {
-            continue
-        }
-        if (!sr.fns[fi].has_body) or (sr.fns[fi].decl_node == ast.INVALID_NODE) or
-            sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper {
-            continue
-        }
+    for wi in start..end {
+        let fi_u32 = work_fns[wi]
+        let fi = usize.from(fi_u32)
         let fn_node_base = Vec.len(g.node_ops)
-        var rf = lower_function(inout b, inout g, pool, strings, sr, u32.trunc(fi))
+        var rf = lower_function(inout b, inout g, pool, strings, sr, fi_u32)
 
         let exact_fp = sr.fns[fi].is_kernel and (!sr.kernels[usize.from(sr.fns[fi].kernel_idx)].is_fast_gpu)
         gvn_reset(inout gvn, exact_fp, fn_node_base, Vec.len(g.node_ops) - fn_node_base)
@@ -5477,7 +5491,7 @@ pub fn build_and_optimize_filtered(
 
         bce_reset(inout bce, fn_node_base, Vec.len(g.node_ops) - fn_node_base)
         var bce_count: u32 = 0u32
-        bce_visit_region(inout g, sr.types, b.mutable_locals, inout proven, rf.root_region, inout bce, inout bce_count)
+        bce_visit_region(inout g, sr.types, b.mutable_locals, inout proven_ids, rf.root_region, inout bce, inout bce_count)
         rf.bce_eliminated = bce_count
 
         var dce_count: u32 = 0u32
@@ -5495,9 +5509,416 @@ pub fn build_and_optimize_filtered(
         Vec.push(inout fns, rf)
     }
 
-    RvsdgModule.{
+    RvsdgChunk.{
         graph: move g,
         functions: move fns,
+        proven_ids: move proven_ids,
+        total_cse_eliminated: total_cse,
+        total_const_folded: total_const,
+        total_bce_eliminated: total_bce,
+        total_dce_eliminated: total_dce,
+    }
+}
+
+fn remap_rv_id(id: u32, off: u32) -> u32 {
+    if id == 0u32 { 0u32 } else { id + off }
+}
+
+fn graph_node_count(in g: RvsdgGraph) -> usize {
+    if Vec.len(g.node_ops) > 1usize { Vec.len(g.node_ops) - 1usize } else { 0usize }
+}
+
+fn graph_region_count(in g: RvsdgGraph) -> usize {
+    if Vec.len(g.region_kinds) > 1usize { Vec.len(g.region_kinds) - 1usize } else { 0usize }
+}
+
+fn reserve_graph_additional(
+    inout dst: RvsdgGraph,
+    total_nodes: usize,
+    total_regs: usize,
+    total_inputs: usize,
+    total_ports: usize,
+    total_subs: usize,
+    total_fps: usize,
+    total_scs: usize,
+) needs Alloc {
+    if total_nodes > 0usize {
+        Vec.reserve(inout dst.node_ops, total_nodes)
+        Vec.reserve(inout dst.node_types, total_nodes)
+        stable_vec.StableVec.reserve(inout dst.node_spans, total_nodes)
+        Vec.reserve(inout dst.node_ast_ids, total_nodes)
+        Vec.reserve(inout dst.node_regions, total_nodes)
+        Vec.reserve(inout dst.node_input_start, total_nodes)
+        Vec.reserve(inout dst.node_input_count, total_nodes)
+        Vec.reserve(inout dst.node_imm_u64, total_nodes)
+        Vec.reserve(inout dst.node_aux, total_nodes)
+        Vec.reserve(inout dst.node_aux2, total_nodes)
+        Vec.reserve(inout dst.node_flags, total_nodes)
+        Vec.reserve(inout dst.node_next_in_region, total_nodes)
+        Vec.reserve(inout dst.node_prev_in_region, total_nodes)
+    }
+    if total_regs > 0usize {
+        Vec.reserve(inout dst.region_kinds, total_regs)
+        Vec.reserve(inout dst.region_parents, total_regs)
+        Vec.reserve(inout dst.region_owner_nodes, total_regs)
+        Vec.reserve(inout dst.region_first_node, total_regs)
+        Vec.reserve(inout dst.region_last_node, total_regs)
+        Vec.reserve(inout dst.region_arg_start, total_regs)
+        Vec.reserve(inout dst.region_arg_count, total_regs)
+        Vec.reserve(inout dst.region_result_start, total_regs)
+        Vec.reserve(inout dst.region_result_count, total_regs)
+        Vec.reserve(inout dst.region_sub_start, total_regs)
+        Vec.reserve(inout dst.region_sub_count, total_regs)
+        Vec.reserve(inout dst.region_pred_node, total_regs)
+        Vec.reserve(inout dst.region_loop_start, total_regs)
+        Vec.reserve(inout dst.region_loop_end, total_regs)
+        Vec.reserve(inout dst.region_loop_var_node, total_regs)
+        Vec.reserve(inout dst.region_loop_local_id, total_regs)
+        Vec.reserve(inout dst.region_loop_inclusive, total_regs)
+        Vec.reserve(inout dst.region_loop_is_counted, total_regs)
+        Vec.reserve(inout dst.region_terminates, total_regs)
+    }
+    if total_inputs > 0usize {
+        Vec.reserve(inout dst.input_pool, total_inputs)
+    }
+    if total_ports > 0usize {
+        Vec.reserve(inout dst.port_pool, total_ports)
+    }
+    if total_subs > 0usize {
+        Vec.reserve(inout dst.subregion_pool, total_subs)
+    }
+    if total_fps > 0usize {
+        Vec.reserve(inout dst.field_path_pool, total_fps)
+    }
+    if total_scs > 0usize {
+        Vec.reserve(inout dst.switch_case_val_pool, total_scs)
+        Vec.reserve(inout dst.switch_case_arm_pool, total_scs)
+    }
+}
+
+fn merge_rvsdg_chunk(
+    inout dst_g: RvsdgGraph,
+    inout dst_fns: Vec[RvsdgFunction],
+    inout dst_proven: Vec[u8],
+    in chunk: RvsdgChunk,
+    inout total_cse: u32,
+    inout total_const: u32,
+    inout total_bce: u32,
+    inout total_dce: u32,
+) needs Alloc {
+    let fn_n = Vec.len(chunk.functions)
+    if fn_n == 0usize {
+        return
+    }
+    let node_off = u32.trunc(Vec.len(dst_g.node_ops) - 1usize)
+    let reg_off = u32.trunc(Vec.len(dst_g.region_kinds) - 1usize)
+    let inp_off = u32.trunc(Vec.len(dst_g.input_pool))
+    let port_off = u32.trunc(Vec.len(dst_g.port_pool))
+    let sub_off = u32.trunc(Vec.len(dst_g.subregion_pool))
+    let fp_off = u32.trunc(Vec.len(dst_g.field_path_pool))
+    let sc_off = u32.trunc(Vec.len(dst_g.switch_case_val_pool))
+
+    let src_nodes = Vec.len(chunk.graph.node_ops)
+    for i in 1usize..src_nodes {
+        let op = chunk.graph.node_ops[i]
+        let ic = chunk.graph.node_input_count[i]
+        let istart = if ic > 0u32 { chunk.graph.node_input_start[i] + inp_off } else { 0u32 }
+        var imm = chunk.graph.node_imm_u64[i]
+        var aux = chunk.graph.node_aux[i]
+        let aux2 = chunk.graph.node_aux2[i]
+
+        if (op == OP_GAMMA) or (op == OP_THETA) {
+            aux = remap_rv_id(aux, reg_off)
+        } else if op == OP_SWITCH {
+            aux = remap_rv_id(aux, reg_off)
+            if aux2 > 0u32 {
+                imm = imm + u64.from(sc_off)
+            }
+        } else if (op == OP_WORKGROUP_REF) or (op == OP_LOCAL_STORE) {
+            if aux2 > 0u32 {
+                imm = imm + u64.from(fp_off)
+            }
+        } else if (op == OP_INDEX_STORE) or (op == OP_GPU_ATOMIC) {
+            if aux2 > 0u32 {
+                aux = aux + fp_off
+            }
+        }
+
+        Vec.push(inout dst_g.node_ops, op)
+        Vec.push(inout dst_g.node_types, chunk.graph.node_types[i])
+        let _ = stable_vec.StableVec.push(inout dst_g.node_spans, stable_vec.StableVec.elem_slice(chunk.graph.node_spans, i)[0usize])
+        Vec.push(inout dst_g.node_ast_ids, chunk.graph.node_ast_ids[i])
+        Vec.push(inout dst_g.node_regions, remap_rv_id(chunk.graph.node_regions[i], reg_off))
+        Vec.push(inout dst_g.node_input_start, istart)
+        Vec.push(inout dst_g.node_input_count, ic)
+        Vec.push(inout dst_g.node_imm_u64, imm)
+        Vec.push(inout dst_g.node_aux, aux)
+        Vec.push(inout dst_g.node_aux2, aux2)
+        Vec.push(inout dst_g.node_flags, chunk.graph.node_flags[i])
+        Vec.push(inout dst_g.node_next_in_region, remap_rv_id(chunk.graph.node_next_in_region[i], node_off))
+        Vec.push(inout dst_g.node_prev_in_region, remap_rv_id(chunk.graph.node_prev_in_region[i], node_off))
+    }
+
+    let src_regs = Vec.len(chunk.graph.region_kinds)
+    for r in 1usize..src_regs {
+        let ac = chunk.graph.region_arg_count[r]
+        let rc = chunk.graph.region_result_count[r]
+        let sc = chunk.graph.region_sub_count[r]
+        Vec.push(inout dst_g.region_kinds, chunk.graph.region_kinds[r])
+        Vec.push(inout dst_g.region_parents, remap_rv_id(chunk.graph.region_parents[r], reg_off))
+        Vec.push(inout dst_g.region_owner_nodes, remap_rv_id(chunk.graph.region_owner_nodes[r], node_off))
+        Vec.push(inout dst_g.region_first_node, remap_rv_id(chunk.graph.region_first_node[r], node_off))
+        Vec.push(inout dst_g.region_last_node, remap_rv_id(chunk.graph.region_last_node[r], node_off))
+        Vec.push(inout dst_g.region_arg_start, if ac > 0u32 { chunk.graph.region_arg_start[r] + port_off } else { 0u32 })
+        Vec.push(inout dst_g.region_arg_count, ac)
+        Vec.push(inout dst_g.region_result_start, if rc > 0u32 { chunk.graph.region_result_start[r] + port_off } else { 0u32 })
+        Vec.push(inout dst_g.region_result_count, rc)
+        Vec.push(inout dst_g.region_sub_start, if sc > 0u32 { chunk.graph.region_sub_start[r] + sub_off } else { 0u32 })
+        Vec.push(inout dst_g.region_sub_count, sc)
+        Vec.push(inout dst_g.region_pred_node, remap_rv_id(chunk.graph.region_pred_node[r], node_off))
+        Vec.push(inout dst_g.region_loop_start, remap_rv_id(chunk.graph.region_loop_start[r], node_off))
+        Vec.push(inout dst_g.region_loop_end, remap_rv_id(chunk.graph.region_loop_end[r], node_off))
+        Vec.push(inout dst_g.region_loop_var_node, remap_rv_id(chunk.graph.region_loop_var_node[r], node_off))
+        Vec.push(inout dst_g.region_loop_local_id, chunk.graph.region_loop_local_id[r])
+        Vec.push(inout dst_g.region_loop_inclusive, chunk.graph.region_loop_inclusive[r])
+        Vec.push(inout dst_g.region_loop_is_counted, chunk.graph.region_loop_is_counted[r])
+        Vec.push(inout dst_g.region_terminates, chunk.graph.region_terminates[r])
+    }
+
+    for i in 0usize..Vec.len(chunk.graph.input_pool) {
+        Vec.push(inout dst_g.input_pool, remap_rv_id(chunk.graph.input_pool[i], node_off))
+    }
+    for i in 0usize..Vec.len(chunk.graph.port_pool) {
+        Vec.push(inout dst_g.port_pool, remap_rv_id(chunk.graph.port_pool[i], node_off))
+    }
+    for i in 0usize..Vec.len(chunk.graph.subregion_pool) {
+        Vec.push(inout dst_g.subregion_pool, remap_rv_id(chunk.graph.subregion_pool[i], reg_off))
+    }
+    Vec.extend_from_slice(inout dst_g.field_path_pool, Vec.as_slice(chunk.graph.field_path_pool))
+    Vec.extend_from_slice(inout dst_g.switch_case_val_pool, Vec.as_slice(chunk.graph.switch_case_val_pool))
+    Vec.extend_from_slice(inout dst_g.switch_case_arm_pool, Vec.as_slice(chunk.graph.switch_case_arm_pool))
+
+    for i in 0usize..fn_n {
+        var rf = chunk.functions[i]
+        rf.root_region = remap_rv_id(rf.root_region, reg_off)
+        Vec.push(inout dst_fns, rf)
+    }
+
+    let plen = Vec.len(dst_proven)
+    for i in 0usize..Vec.len(chunk.proven_ids) {
+        let aid = usize.from(chunk.proven_ids[i])
+        if aid < plen {
+            dst_proven[aid] = 1u8
+        }
+    }
+
+    total_cse = total_cse + chunk.total_cse_eliminated
+    total_const = total_const + chunk.total_const_folded
+    total_bce = total_bce + chunk.total_bce_eliminated
+    total_dce = total_dce + chunk.total_dce_eliminated
+}
+
+// Finds contiguous chunk boundaries balanced by AST declaration span length.
+fn compute_weighted_splits_8(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in work_fns: Vec[u32],
+    inout bounds: Vec[usize],
+) needs Alloc {
+    let n = Vec.len(work_fns)
+    Vec.clear(inout bounds)
+    Vec.push(inout bounds, 0usize)
+    var total_w: u64 = 0u64
+    var prefix = Vec.[u64].with_capacity(n)
+    let span_n = Vec.len(pool.span_len)
+    for i in 0usize..n {
+        let decl = sr.fns[usize.from(work_fns[i])].decl_node
+        let di = usize.from(decl)
+        let w = if (decl != ast.INVALID_NODE) and (di < span_n) {
+            u64.from(pool.span_len[di]) + 64u64
+        } else {
+            128u64
+        }
+        total_w = total_w + w
+        Vec.push(inout prefix, total_w)
+    }
+    var cur: usize = 0usize
+    for k in 1usize..8usize {
+        let target = (total_w * u64.from(k)) / 8u64
+        loop {
+            if (cur >= n) or (prefix[cur] >= target) {
+                break
+            }
+            cur = cur + 1usize
+        }
+        Vec.push(inout bounds, cur)
+    }
+    Vec.push(inout bounds, n)
+}
+
+// Builds and optimizes RVSDG for body-bearing functions matching live_fns.
+// An empty live_fns slice selects all body-bearing functions.
+pub fn build_and_optimize_filtered(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    live_fns: view [u8],
+) -> RvsdgModule needs Alloc {
+    let live_len = Slice.len(live_fns)
+    let filter_active = live_len > 0usize
+    let fn_count = Vec.len(sr.fns)
+    var work_fns = Vec.[u32].with_capacity(fn_count)
+    for fi in 0usize..fn_count {
+        if filter_active and ((fi >= live_len) or (live_fns[fi] == 0u8)) {
+            continue
+        }
+        if (!sr.fns[fi].has_body) or (sr.fns[fi].decl_node == ast.INVALID_NODE) or
+            sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper {
+            continue
+        }
+        Vec.push(inout work_fns, u32.trunc(fi))
+    }
+
+    let chunk = build_rvsdg_chunk(pool, strings, sr, work_fns, 0usize, Vec.len(work_fns))
+    let RvsdgChunk { graph, functions, proven_ids, total_cse_eliminated, total_const_folded, total_bce_eliminated, total_dce_eliminated } = move chunk
+    var proven = Vec.[u8].with_capacity(Vec.len(pool.kinds))
+    Vec.resize(inout proven, Vec.len(pool.kinds), 0u8)
+    let plen = Vec.len(proven)
+    for i in 0usize..Vec.len(proven_ids) {
+        let aid = usize.from(proven_ids[i])
+        if aid < plen {
+            proven[aid] = 1u8
+        }
+    }
+
+    RvsdgModule.{
+        graph: move graph,
+        functions: move functions,
+        proven_in_bounds_ast: move proven,
+        total_cse_eliminated: total_cse_eliminated,
+        total_const_folded: total_const_folded,
+        total_bce_eliminated: total_bce_eliminated,
+        total_dce_eliminated: total_dce_eliminated,
+    }
+}
+
+// Builds and optimizes RVSDG across worker tasks while preserving exact serial graph layout.
+pub fn build_and_optimize_filtered_parallel(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    live_fns: view [u8],
+) -> RvsdgModule needs Alloc, Tasks {
+    let live_len = Slice.len(live_fns)
+    let filter_active = live_len > 0usize
+    let fn_count = Vec.len(sr.fns)
+    var work_fns = Vec.[u32].with_capacity(fn_count)
+    for fi in 0usize..fn_count {
+        if filter_active and ((fi >= live_len) or (live_fns[fi] == 0u8)) {
+            continue
+        }
+        if (!sr.fns[fi].has_body) or (sr.fns[fi].decl_node == ast.INVALID_NODE) or
+            sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper {
+            continue
+        }
+        Vec.push(inout work_fns, u32.trunc(fi))
+    }
+
+    let n = Vec.len(work_fns)
+    if n < 32usize {
+        return build_and_optimize_filtered(pool, strings, sr, live_fns)
+    }
+
+    var bounds = Vec.[usize].with_capacity(9usize)
+    compute_weighted_splits_8(pool, sr, work_fns, inout bounds)
+    let c0 = bounds[0usize]
+    let c1 = bounds[1usize]
+    let c2 = bounds[2usize]
+    let c3 = bounds[3usize]
+    let c4 = bounds[4usize]
+    let c5 = bounds[5usize]
+    let c6 = bounds[6usize]
+    let c7 = bounds[7usize]
+    let c8 = bounds[8usize]
+
+    var r0 = empty_rvsdg_chunk()
+    var r1 = empty_rvsdg_chunk()
+    var r2 = empty_rvsdg_chunk()
+    var r3 = empty_rvsdg_chunk()
+    var r4 = empty_rvsdg_chunk()
+    var r5 = empty_rvsdg_chunk()
+    var r6 = empty_rvsdg_chunk()
+    var r7 = empty_rvsdg_chunk()
+
+    scope |s| {
+        let t1 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+            build_rvsdg_chunk(pool, strings, sr, work_fns, c1, c2)
+        })
+        let t2 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+            build_rvsdg_chunk(pool, strings, sr, work_fns, c2, c3)
+        })
+        let t3 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+            build_rvsdg_chunk(pool, strings, sr, work_fns, c3, c4)
+        })
+        let t4 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+            build_rvsdg_chunk(pool, strings, sr, work_fns, c4, c5)
+        })
+        let t5 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+            build_rvsdg_chunk(pool, strings, sr, work_fns, c5, c6)
+        })
+        let t6 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+            build_rvsdg_chunk(pool, strings, sr, work_fns, c6, c7)
+        })
+        let t7 = Scope.spawn(inout s, par || -> RvsdgChunk needs Alloc {
+            build_rvsdg_chunk(pool, strings, sr, work_fns, c7, c8)
+        })
+        r0 = build_rvsdg_chunk(pool, strings, sr, work_fns, c0, c1)
+        r1 = Task.join(move t1)
+        r2 = Task.join(move t2)
+        r3 = Task.join(move t3)
+        r4 = Task.join(move t4)
+        r5 = Task.join(move t5)
+        r6 = Task.join(move t6)
+        r7 = Task.join(move t7)
+    }
+
+    var dst_g = new_graph()
+    let total_nodes = graph_node_count(r0.graph) + graph_node_count(r1.graph) + graph_node_count(r2.graph) + graph_node_count(r3.graph) +
+    graph_node_count(r4.graph) + graph_node_count(r5.graph) + graph_node_count(r6.graph) + graph_node_count(r7.graph)
+    let total_regs = graph_region_count(r0.graph) + graph_region_count(r1.graph) + graph_region_count(r2.graph) + graph_region_count(r3.graph) +
+    graph_region_count(r4.graph) + graph_region_count(r5.graph) + graph_region_count(r6.graph) + graph_region_count(r7.graph)
+    let total_inputs = Vec.len(r0.graph.input_pool) + Vec.len(r1.graph.input_pool) + Vec.len(r2.graph.input_pool) + Vec.len(r3.graph.input_pool) +
+    Vec.len(r4.graph.input_pool) + Vec.len(r5.graph.input_pool) + Vec.len(r6.graph.input_pool) + Vec.len(r7.graph.input_pool)
+    let total_ports = Vec.len(r0.graph.port_pool) + Vec.len(r1.graph.port_pool) + Vec.len(r2.graph.port_pool) + Vec.len(r3.graph.port_pool) +
+    Vec.len(r4.graph.port_pool) + Vec.len(r5.graph.port_pool) + Vec.len(r6.graph.port_pool) + Vec.len(r7.graph.port_pool)
+    let total_subs = Vec.len(r0.graph.subregion_pool) + Vec.len(r1.graph.subregion_pool) + Vec.len(r2.graph.subregion_pool) + Vec.len(r3.graph.subregion_pool) +
+    Vec.len(r4.graph.subregion_pool) + Vec.len(r5.graph.subregion_pool) + Vec.len(r6.graph.subregion_pool) + Vec.len(r7.graph.subregion_pool)
+    let total_fps = Vec.len(r0.graph.field_path_pool) + Vec.len(r1.graph.field_path_pool) + Vec.len(r2.graph.field_path_pool) + Vec.len(r3.graph.field_path_pool) +
+    Vec.len(r4.graph.field_path_pool) + Vec.len(r5.graph.field_path_pool) + Vec.len(r6.graph.field_path_pool) + Vec.len(r7.graph.field_path_pool)
+    let total_scs = Vec.len(r0.graph.switch_case_val_pool) + Vec.len(r1.graph.switch_case_val_pool) + Vec.len(r2.graph.switch_case_val_pool) + Vec.len(r3.graph.switch_case_val_pool) +
+    Vec.len(r4.graph.switch_case_val_pool) + Vec.len(r5.graph.switch_case_val_pool) + Vec.len(r6.graph.switch_case_val_pool) + Vec.len(r7.graph.switch_case_val_pool)
+    reserve_graph_additional(inout dst_g, total_nodes, total_regs, total_inputs, total_ports, total_subs, total_fps, total_scs)
+
+    var dst_fns = Vec.[RvsdgFunction].with_capacity(n)
+    var proven = Vec.[u8].with_capacity(Vec.len(pool.kinds))
+    Vec.resize(inout proven, Vec.len(pool.kinds), 0u8)
+    var total_cse: u32 = 0u32
+    var total_const: u32 = 0u32
+    var total_bce: u32 = 0u32
+    var total_dce: u32 = 0u32
+
+    merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r0, inout total_cse, inout total_const, inout total_bce, inout total_dce)
+    merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r1, inout total_cse, inout total_const, inout total_bce, inout total_dce)
+    merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r2, inout total_cse, inout total_const, inout total_bce, inout total_dce)
+    merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r3, inout total_cse, inout total_const, inout total_bce, inout total_dce)
+    merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r4, inout total_cse, inout total_const, inout total_bce, inout total_dce)
+    merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r5, inout total_cse, inout total_const, inout total_bce, inout total_dce)
+    merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r6, inout total_cse, inout total_const, inout total_bce, inout total_dce)
+    merge_rvsdg_chunk(inout dst_g, inout dst_fns, inout proven, r7, inout total_cse, inout total_const, inout total_bce, inout total_dce)
+
+    RvsdgModule.{
+        graph: move dst_g,
+        functions: move dst_fns,
         proven_in_bounds_ast: move proven,
         total_cse_eliminated: total_cse,
         total_const_folded: total_const,
@@ -5514,6 +5935,16 @@ pub fn build_and_optimize(
 ) -> RvsdgModule needs Alloc {
     let empty = Vec.[u8].new()
     build_and_optimize_filtered(pool, strings, sr, Vec.as_slice(empty))
+}
+
+// Builds and optimizes RVSDG for all body-bearing functions across worker tasks.
+pub fn build_and_optimize_parallel(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+) -> RvsdgModule needs Alloc, Tasks {
+    let empty = Vec.[u8].new()
+    build_and_optimize_filtered_parallel(pool, strings, sr, Vec.as_slice(empty))
 }
 
 // ============================================================================
@@ -5914,4 +6345,85 @@ test "rvsdg build_and_optimize_filtered skips dead functions and preserves live 
     assert(saw_live)
     assert(!saw_dead)
     assert(rm.total_bce_eliminated == 1u32)
+}
+
+test "rvsdg build_and_optimize_filtered_parallel matches serial graph identically" {
+    var src = String.with_capacity(8192usize)
+    String.push_str(inout src, "module rv_par\n@flat struct Acc { total: i32, tag: i32 }\n")
+    for i in 0u32..40u32 {
+        let f = String.fmt(
+            "fn f_{}(xs: view [i32], k: i32) -> i32 {{\n    var st = Acc.{{ total: {}, tag: 0 }}\n    for j in 0usize..Slice.len(xs) {{\n        st.total = st.total +% xs[j]\n    }}\n    st.tag = match k {{\n        0 => 1,\n        1 => 2,\n        2 => 3,\n        _ => 4,\n    }}\n    st.total +% st.tag\n}}\n",
+            i,
+            i,
+        )
+        String.push_str(inout src, String.as_str(f))
+    }
+    String.push_str(inout src, "fn main() -> i32 {\n    let a = [1, 2, 3]\n    f_0(Slice.as_view(a), 1) +% f_39(Slice.as_view(a), 2)\n}\n")
+
+    var sm = source.new()
+    var strings = intern.new()
+    var pool = ast.new()
+    var diags = diag.new()
+    let prog = modules.program_from_single_source("rv_par.stria", String.as_str(src), false, inout sm, inout strings, inout pool, inout diags)
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+
+    let empty = Vec.[u8].new()
+    let rm_s = build_and_optimize_filtered(pool, strings, sr, Vec.as_slice(empty))
+    let rm_p = build_and_optimize_filtered_parallel(pool, strings, sr, Vec.as_slice(empty))
+
+    assert(Vec.len(rm_s.functions) == 41usize)
+    assert(Vec.len(rm_p.functions) == Vec.len(rm_s.functions))
+    assert(Vec.len(rm_p.graph.node_ops) == Vec.len(rm_s.graph.node_ops))
+    assert(Vec.len(rm_p.graph.region_kinds) == Vec.len(rm_s.graph.region_kinds))
+    assert(Vec.len(rm_p.graph.field_path_pool) > 0usize)
+    assert(Vec.len(rm_p.graph.field_path_pool) == Vec.len(rm_s.graph.field_path_pool))
+    assert(Vec.len(rm_p.graph.switch_case_val_pool) > 0usize)
+    assert(Vec.len(rm_p.graph.switch_case_val_pool) == Vec.len(rm_s.graph.switch_case_val_pool))
+    assert(rm_p.total_cse_eliminated == rm_s.total_cse_eliminated)
+    assert(rm_p.total_const_folded == rm_s.total_const_folded)
+    assert(rm_p.total_bce_eliminated >= 40u32)
+    assert(rm_p.total_bce_eliminated == rm_s.total_bce_eliminated)
+    assert(rm_p.total_dce_eliminated == rm_s.total_dce_eliminated)
+    assert(Vec.len(rm_p.proven_in_bounds_ast) == Vec.len(rm_s.proven_in_bounds_ast))
+    for pi in 0usize..Vec.len(rm_s.proven_in_bounds_ast) {
+        assert(rm_p.proven_in_bounds_ast[pi] == rm_s.proven_in_bounds_ast[pi])
+    }
+    let j_s = match format_ir_json(rm_s, prog, sr, strings, "") {
+        .Some(v) => move v,
+        .None => String.new(),
+    }
+    let j_p = match format_ir_json(rm_p, prog, sr, strings, "") {
+        .Some(v) => move v,
+        .None => String.new(),
+    }
+    assert(!String.is_empty(j_s))
+    assert(String.as_str(j_s) == String.as_str(j_p))
+
+    // Verify non-empty live_fns filtering above the parallel threshold matches serial identically.
+    var mask = Vec.[u8].with_capacity(Vec.len(sr.fns))
+    Vec.resize(inout mask, Vec.len(sr.fns), 1u8)
+    for fi in 0usize..Vec.len(sr.fns) {
+        let nm = intern.get(strings, sr.fns[fi].name)
+        if (nm == "f_1") or (nm == "f_10") or (nm == "f_20") or (nm == "f_30") or (nm == "f_38") {
+            mask[fi] = 0u8
+        }
+    }
+    let rm_fs = build_and_optimize_filtered(pool, strings, sr, Vec.as_slice(mask))
+    let rm_fp = build_and_optimize_filtered_parallel(pool, strings, sr, Vec.as_slice(mask))
+    assert(Vec.len(rm_fs.functions) == 36usize)
+    assert(Vec.len(rm_fp.functions) == 36usize)
+    assert(rm_fp.total_bce_eliminated == rm_fs.total_bce_eliminated)
+    for pi in 0usize..Vec.len(rm_fs.proven_in_bounds_ast) {
+        assert(rm_fp.proven_in_bounds_ast[pi] == rm_fs.proven_in_bounds_ast[pi])
+    }
+    let jf_s = match format_ir_json(rm_fs, prog, sr, strings, "") {
+        .Some(v) => move v,
+        .None => String.new(),
+    }
+    let jf_p = match format_ir_json(rm_fp, prog, sr, strings, "") {
+        .Some(v) => move v,
+        .None => String.new(),
+    }
+    assert(String.as_str(jf_s) == String.as_str(jf_p))
 }

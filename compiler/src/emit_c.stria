@@ -8256,8 +8256,219 @@ fn emit_fn_bodies(
 ) needs Alloc {
     var body_code = String.with_capacity(4096usize)
     for fi in 0usize..Vec.len(sr.fns) {
+        em.tmp_counter = 0u32
+        em.label_counter = 0u32
         emit_fn_body_one(inout em, pool, sr, rm, sm, strings, fi, inout body_code, inout diags)
     }
+}
+
+struct EmitCChunkResult {
+    out: String,
+    par_for_protos: String,
+    par_for_defs: String,
+    diags: diag.DiagBag,
+}
+
+fn empty_emit_c_chunk() -> EmitCChunkResult needs Alloc {
+    EmitCChunkResult.{
+        out: String.new(),
+        par_for_protos: String.new(),
+        par_for_defs: String.new(),
+        diags: diag.new(),
+    }
+}
+
+fn compute_weighted_fn_splits_8(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in work_fns: Vec[u32],
+    inout bounds: Vec[usize],
+) needs Alloc {
+    let n = Vec.len(work_fns)
+    Vec.clear(inout bounds)
+    Vec.push(inout bounds, 0usize)
+    var total_w: u64 = 0u64
+    var prefix = Vec.[u64].with_capacity(n)
+    let span_n = Vec.len(pool.span_len)
+    for i in 0usize..n {
+        let decl = sr.fns[usize.from(work_fns[i])].decl_node
+        let di = usize.from(decl)
+        let w = if (decl != ast.INVALID_NODE) and (di < span_n) {
+            u64.from(pool.span_len[di]) + 64u64
+        } else {
+            128u64
+        }
+        total_w = total_w + w
+        Vec.push(inout prefix, total_w)
+    }
+    var cur: usize = 0usize
+    for k in 1usize..8usize {
+        let target = (total_w * u64.from(k)) / 8u64
+        loop {
+            if (cur >= n) or (prefix[cur] >= target) {
+                break
+            }
+            cur = cur + 1usize
+        }
+        Vec.push(inout bounds, cur)
+    }
+    Vec.push(inout bounds, n)
+}
+
+fn emit_fn_bodies_chunk(
+    in base_em: emit_c_model.Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
+    in strings: intern.StringInterner,
+    in work_fns: Vec[u32],
+    start: usize,
+    end: usize,
+    indfor_base: u32,
+) -> EmitCChunkResult needs Alloc {
+    if start >= end {
+        return empty_emit_c_chunk()
+    }
+    let est_cap = 65536usize + ((end - start) * 6600usize)
+    var wem = emit_c_model.new_worker_emitter(base_em, est_cap, indfor_base)
+    var wdiags = diag.new()
+    var body_code = String.with_capacity(4096usize)
+    for idx in start..end {
+        let fi = usize.from(work_fns[idx])
+        wem.tmp_counter = 0u32
+        wem.label_counter = 0u32
+        emit_fn_body_one(inout wem, pool, sr, rm, sm, strings, fi, inout body_code, inout wdiags)
+    }
+    if (wem.indfor_next_id - indfor_base) >= 1000000u32 {
+        diag.error(inout wdiags, "E_EMIT_C", source.span_invalid(), "independent loop worker count exceeds per-chunk identifier range")
+    }
+    let wout = emit_c_model.into_worker_outputs(move wem)
+    let emit_c_model.WorkerEmitterOutputs { out, par_for_protos, par_for_defs } = move wout
+    EmitCChunkResult.{
+        out: move out,
+        par_for_protos: move par_for_protos,
+        par_for_defs: move par_for_defs,
+        diags: move wdiags,
+    }
+}
+
+fn append_emit_c_chunk(
+    inout em: emit_c_model.Emitter,
+    in chunk: EmitCChunkResult,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    if !String.is_empty(chunk.out) {
+        String.push_str(inout em.out, String.as_str(chunk.out))
+    }
+    if !String.is_empty(chunk.par_for_protos) {
+        String.push_str(inout em.par_for_protos, String.as_str(chunk.par_for_protos))
+    }
+    if !String.is_empty(chunk.par_for_defs) {
+        String.push_str(inout em.par_for_defs, String.as_str(chunk.par_for_defs))
+    }
+    diag.append_from(inout diags, chunk.diags)
+}
+
+fn emit_fn_bodies_parallel(
+    inout em: emit_c_model.Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc, Tasks {
+    let fn_count = Vec.len(sr.fns)
+    var work_fns = Vec.[u32].with_capacity(fn_count)
+    for fi in 0usize..fn_count {
+        if (!sr.fns[fi].has_body) or sr.fns[fi].has_shader_handle_param {
+            continue
+        }
+        if sr.fns[fi].is_kernel and (usize.from(sr.fns[fi].kernel_idx) < Vec.len(sr.kernels)) and
+            emit_c_types.is_gpu_only_shader(sr.kernels[usize.from(sr.fns[fi].kernel_idx)]) {
+            continue
+        }
+        Vec.push(inout work_fns, u32.trunc(fi))
+    }
+
+    let n = Vec.len(work_fns)
+    if n < 32usize {
+        var body_code = String.with_capacity(4096usize)
+        for idx in 0usize..n {
+            let fi = usize.from(work_fns[idx])
+            em.tmp_counter = 0u32
+            em.label_counter = 0u32
+            emit_fn_body_one(inout em, pool, sr, rm, sm, strings, fi, inout body_code, inout diags)
+        }
+        return
+    }
+
+    var bounds = Vec.[usize].with_capacity(9usize)
+    compute_weighted_fn_splits_8(pool, sr, work_fns, inout bounds)
+    let c0 = bounds[0usize]
+    let c1 = bounds[1usize]
+    let c2 = bounds[2usize]
+    let c3 = bounds[3usize]
+    let c4 = bounds[4usize]
+    let c5 = bounds[5usize]
+    let c6 = bounds[6usize]
+    let c7 = bounds[7usize]
+    let c8 = bounds[8usize]
+
+    var r0 = empty_emit_c_chunk()
+    var r1 = empty_emit_c_chunk()
+    var r2 = empty_emit_c_chunk()
+    var r3 = empty_emit_c_chunk()
+    var r4 = empty_emit_c_chunk()
+    var r5 = empty_emit_c_chunk()
+    var r6 = empty_emit_c_chunk()
+    var r7 = empty_emit_c_chunk()
+
+    scope |s| {
+        let t1 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+            emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c1, c2, 1000000u32)
+        })
+        let t2 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+            emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c2, c3, 2000000u32)
+        })
+        let t3 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+            emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c3, c4, 3000000u32)
+        })
+        let t4 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+            emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c4, c5, 4000000u32)
+        })
+        let t5 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+            emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c5, c6, 5000000u32)
+        })
+        let t6 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+            emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c6, c7, 6000000u32)
+        })
+        let t7 = Scope.spawn(inout s, par || -> EmitCChunkResult needs Alloc {
+            emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c7, c8, 7000000u32)
+        })
+        r0 = emit_fn_bodies_chunk(em, pool, sr, rm, sm, strings, work_fns, c0, c1, 0u32)
+        r1 = Task.join(move t1)
+        r2 = Task.join(move t2)
+        r3 = Task.join(move t3)
+        r4 = Task.join(move t4)
+        r5 = Task.join(move t5)
+        r6 = Task.join(move t6)
+        r7 = Task.join(move t7)
+    }
+
+    let add_bytes = String.len(r0.out) + String.len(r1.out) + String.len(r2.out) + String.len(r3.out) +
+    String.len(r4.out) + String.len(r5.out) + String.len(r6.out) + String.len(r7.out) + 4096usize
+    String.reserve(inout em.out, add_bytes)
+    append_emit_c_chunk(inout em, r0, inout diags)
+    append_emit_c_chunk(inout em, r1, inout diags)
+    append_emit_c_chunk(inout em, r2, inout diags)
+    append_emit_c_chunk(inout em, r3, inout diags)
+    append_emit_c_chunk(inout em, r4, inout diags)
+    append_emit_c_chunk(inout em, r5, inout diags)
+    append_emit_c_chunk(inout em, r6, inout diags)
+    append_emit_c_chunk(inout em, r7, inout diags)
+    em.indfor_next_id = 8000000u32
 }
 
 fn emit_lambda_body_one(
@@ -8948,6 +9159,69 @@ pub fn emit_program_c11_lib(
     emit_c_model.into_output(move em)
 }
 
+// Emits standalone C11 code with function bodies lowered across worker tasks.
+pub fn emit_program_c11_parallel(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
+    inout diags: diag.DiagBag,
+) -> String needs Alloc, Tasks {
+    var em = emit_c_model.new_emitter_with_capacity(262144usize)
+    emit_c_model.analyze_program_metadata(inout em, pool, sr)
+    emit_c_runtime.emit_prelude(inout em, sr)
+    emit_c_types.emit_type_defs(inout em, sr, strings)
+    emit_c_types.emit_drop_helpers(inout em, sr, strings)
+    emit_c_types.emit_arc_helpers(inout em, sr, strings)
+    emit_c_types.emit_table_helpers(inout em, sr, strings)
+    emit_c_types.emit_container_helpers(inout em, sr, strings)
+    emit_c_model.emit_consts(inout em, pool, sr, strings)
+    emit_c_types.emit_kernel_spirv_data(inout em, pool, sr, rm, strings, inout diags)
+    emit_c_types.emit_fn_prototypes(inout em, pool, sr, strings)
+    emit_c_types.emit_concurrency_helpers(inout em, sr, strings)
+    emit_c_types.emit_with_alloc_trampolines(inout em, sr, strings)
+    let prefix_end = String.len(em.out)
+    emit_fn_bodies_parallel(inout em, pool, sr, rm, sm, strings, inout diags)
+    emit_lambda_bodies(inout em, pool, sr, rm, sm, strings, inout diags)
+    finalize_c11_sections(inout em, prefix_end)
+    emit_c_types.emit_main_wrapper(inout em, sr, strings)
+    emit_c_model.into_output(move em)
+}
+
+// Emits library C11 code with function bodies lowered across worker tasks.
+pub fn emit_program_c11_lib_parallel(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
+    export_prefix: Str,
+    inout diags: diag.DiagBag,
+) -> String needs Alloc, Tasks {
+    var em = emit_c_model.new_emitter_with_capacity(262144usize)
+    em.library_mode = true
+    em.export_prefix = String.from_str(export_prefix)
+    emit_c_model.analyze_program_metadata(inout em, pool, sr)
+    emit_c_runtime.emit_prelude(inout em, sr)
+    emit_c_types.emit_type_defs(inout em, sr, strings)
+    emit_c_types.emit_drop_helpers(inout em, sr, strings)
+    emit_c_types.emit_arc_helpers(inout em, sr, strings)
+    emit_c_types.emit_table_helpers(inout em, sr, strings)
+    emit_c_types.emit_container_helpers(inout em, sr, strings)
+    emit_c_model.emit_consts(inout em, pool, sr, strings)
+    emit_c_types.emit_kernel_spirv_data(inout em, pool, sr, rm, strings, inout diags)
+    emit_c_types.emit_fn_prototypes(inout em, pool, sr, strings)
+    emit_c_types.emit_concurrency_helpers(inout em, sr, strings)
+    emit_c_types.emit_with_alloc_trampolines(inout em, sr, strings)
+    let prefix_end = String.len(em.out)
+    emit_fn_bodies_parallel(inout em, pool, sr, rm, sm, strings, inout diags)
+    emit_lambda_bodies(inout em, pool, sr, rm, sm, strings, inout diags)
+    finalize_c11_sections(inout em, prefix_end)
+    emit_c_header.emit_c_library_exports(inout em, pool, sr, strings, inout diags)
+    emit_c_model.into_output(move em)
+}
+
 test "c11 string escaping protects trigraphs and uses 3-digit octal" {
     let esc_q = c_string_literal("??=")
     assert(String.as_str(esc_q) == "\"\\?\\?=\"")
@@ -8976,4 +9250,68 @@ test "c11 emitter is deterministic and lowers bce and kernel spirv" {
     assert(tstr.contains(String.as_str(c1), "stria_kernel_spirv_0["))
     assert(tstr.contains(String.as_str(c1), "0x07230203u"))
     assert(tstr.contains(String.as_str(c1), "int main(void)"))
+}
+
+test "parallel c11 emitter produces deterministic output across repeated runs" {
+    var src = String.with_capacity(4096usize)
+    String.push_str(inout src, "module c_par\n")
+    for i in 0u32..40u32 {
+        let f = String.fmt("pub fn f_{}(x: i32) -> i32 {{\n    let y = x +% {}\n    if y > 10 {{ y -% 1 }} else {{ y +% 2 }}\n}}\n", i, i)
+        String.push_str(inout src, String.as_str(f))
+    }
+    String.push_str(inout src, "fn main() -> i32 {\n    f_0(1) +% f_39(2)\n}\n")
+
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+    let prog = modules.program_from_single_source("c_par.stria", String.as_str(src), false, inout sm, inout strings, inout pool, inout diags)
+    assert(!diag.has_errors(diags))
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+    let rm = rvsdg.build_and_optimize_parallel(pool, strings, sr)
+
+    let c_serial = emit_program_c11(pool, strings, sr, rm, sm, inout diags)
+    let c1 = emit_program_c11_parallel(pool, strings, sr, rm, sm, inout diags)
+    let c2 = emit_program_c11_parallel(pool, strings, sr, rm, sm, inout diags)
+    assert(!diag.has_errors(diags))
+    assert(String.as_str(c1) == String.as_str(c_serial))
+    assert(String.as_str(c1) == String.as_str(c2))
+    assert(tstr.contains(String.as_str(c1), "f_0"))
+    assert(tstr.contains(String.as_str(c1), "f_39"))
+    assert(tstr.contains(String.as_str(c1), "int main(void)"))
+
+    let lib_s = emit_program_c11_lib(pool, strings, sr, rm, sm, "c_par", inout diags)
+    let lib_p = emit_program_c11_lib_parallel(pool, strings, sr, rm, sm, "c_par", inout diags)
+    assert(!diag.has_errors(diags))
+    assert(String.as_str(lib_p) == String.as_str(lib_s))
+
+    // Verify independent for loops across multiple chunks emit distinct worker ids deterministically.
+    var ind_src = String.with_capacity(8192usize)
+    String.push_str(inout ind_src, "module c_par_ind\n")
+    for i in 0u32..40u32 {
+        let f = String.fmt(
+            "fn fill_{}(inout row: Vec[i32]) {{\n    var sl = Vec.as_mut_slice(inout row)\n    independent for inout cell in sl {{\n        cell = cell +% {}\n    }}\n}}\n",
+            i,
+            i,
+        )
+        String.push_str(inout ind_src, String.as_str(f))
+    }
+    String.push_str(inout ind_src, "fn main() -> i32 needs Alloc {\n    var v = Vec.[i32].new()\n    Vec.push(inout v, 1)\n    fill_0(inout v)\n    fill_39(inout v)\n    v[0usize]\n}\n")
+    var ism = source.new()
+    var istr = intern.new()
+    var idiags = diag.new()
+    var ipool = ast.new()
+    let iprog = modules.program_from_single_source("c_par_ind.stria", String.as_str(ind_src), false, inout ism, inout istr, inout ipool, inout idiags)
+    assert(!diag.has_errors(idiags))
+    let isr = sema.check_program(inout ipool, iprog, inout istr, inout idiags)
+    assert(!diag.has_errors(idiags))
+    let irm = rvsdg.build_and_optimize_parallel(ipool, istr, isr)
+    let ic1 = emit_program_c11_parallel(ipool, istr, isr, irm, ism, inout idiags)
+    let ic2 = emit_program_c11_parallel(ipool, istr, isr, irm, ism, inout idiags)
+    assert(!diag.has_errors(idiags))
+    assert(String.as_str(ic1) == String.as_str(ic2))
+    assert(tstr.contains(String.as_str(ic1), "stria_indfor_worker_0("))
+    assert(tstr.contains(String.as_str(ic1), "stria_indfor_worker_1000000("))
+    assert(tstr.contains(String.as_str(ic1), "stria_indfor_worker_7000000("))
 }
