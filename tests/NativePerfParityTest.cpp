@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <csignal>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -6806,6 +6807,581 @@ fn main() -> i32 {
     EXPECT_EQ(rc.stdoutText, "boot_arr_bitcast_ok\n");
     EXPECT_EQ(r1.stdoutText, rc.stdoutText);
     EXPECT_EQ(r2.stdoutText, rc.stdoutText);
+}
+
+TEST(NativePerfParityTest, InoutSliceSroaZeroSpillIndexAssignColdVecPushAndMul2)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_sroa_index_regalloc");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kMainSrc = R"(module sroa_index_regalloc
+
+@flat
+enum PushErr {
+    Limit,
+}
+
+@flat
+struct GridBox {
+    arr: [u32; 16],
+    stride: usize,
+}
+
+@flat
+struct PairU16 {
+    lo: u16,
+    hi: u16,
+}
+
+const ZERO_U8_64: [u8; 64] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+const ZERO_U8_16: [u8; 16] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+const ZERO_U32_16: [u32; 16] = [
+    0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+]
+
+const LUT_U8: [u8; 16] = [
+    3u8, 7u8, 11u8, 13u8, 17u8, 19u8, 23u8, 29u8,
+    31u8, 37u8, 41u8, 43u8, 47u8, 53u8, 59u8, 61u8,
+]
+
+fn side_effect_val(x: usize) -> u32 {
+    u32.trunc((x *% 17usize) +% 5usize)
+}
+
+fn float_call_clobber(x: f64) -> f64 {
+    var acc: f64 = x
+    for i in 0usize..4usize {
+        acc = acc + (f64.from(i) * 0.25)
+    }
+    acc
+}
+
+const FOLDED_U32: u32 = (17u32 * 9u32) + 5u32
+const FOLDED_F64: f64 = 2.5 + 1.5
+const EPS_F64: f64 = f64.EPSILON
+
+// 1. Positive inout view mut [f32] SROA + float assign + unsigned checked * 2.
+fn butterfly_inout(spec: view [f32], inout buf: view mut [f32], inout out: view mut [f32], n4: usize) {
+    let n2 = n4 * 2usize
+    for k in 0usize..n4 {
+        let re = spec[k * 2usize]
+        let im = spec[n2 - 1usize - (k * 2usize)]
+        let dst = 2usize * k
+        buf[dst] = re + im
+        buf[dst + 1usize] = re - im
+    }
+    for k in 0usize..n4 {
+        let idx = k * 2usize
+        let ur = buf[idx]
+        let ui = buf[idx + 1usize]
+        let tr = ur * 0.5f32
+        let ti = ui * 0.25f32
+        buf[idx] = ur + tr
+        buf[idx + 1usize] = ui + ti
+        out[idx] = buf[idx]
+        out[idx + 1usize] = -buf[idx + 1usize]
+    }
+}
+
+// 2. Positive inout view mut [u8] SROA with Slice.sub / fill / copy and TK_ARRAY arithmetic index.
+fn copy_blocks_inout(inout dst: view mut [u8], inout aux: view mut [u8]) -> u64 {
+    var blk: [u8; 64] = ZERO_U8_64
+    for y in 0usize..4usize {
+        let row = y * 16usize
+        for k in 0usize..16usize {
+            blk[row + k] = u8.trunc((row + k) ^ usize.from(LUT_U8[(k + y) & 15usize]))
+        }
+    }
+    for y in 0usize..4usize {
+        let s_off = y * 16usize
+        let d_off = y * 16usize
+        for k in 0usize..16usize {
+            dst[d_off + k] = blk[s_off + k]
+        }
+    }
+    Slice.fill(inout aux, 0x5Au8)
+    let sub = Slice.sub(Slice.as_view(dst), 8usize, 24usize)
+    Slice.copy(inout aux, sub)
+    var acc: u64 = 0u64
+    for i in 0usize..Slice.len(aux) {
+        acc = (acc *% 131u64) +% u64.from(aux[i])
+    }
+    acc
+}
+
+// 3. Negative SROA: direct reassignment of inout slice parameter must update caller descriptor.
+fn advance_view_direct(inout s: view [u32]) {
+    s = Slice.sub(s, 1usize, Slice.len(s))
+}
+
+// 4. Negative SROA: re-borrowing inout slice parameter to a helper that reassigns its descriptor,
+//    plus re-borrowing inout view mut [T] to a helper that mutates elements.
+fn rebind_via_helper(inout s: view [u32]) -> u32 {
+    let before = s[0usize]
+    advance_view_direct(inout s)
+    before +% s[0usize] +% u32.trunc(Slice.len(s))
+}
+
+fn mutate_mut_slice_direct(inout s: view mut [u32]) {
+    s[0usize] = s[0usize] +% 10u32
+    s[1usize] = s[1usize] +% 20u32
+}
+
+fn reborrow_mut_via_helper(inout s: view mut [u32]) -> u32 {
+    mutate_mut_slice_direct(inout s)
+    s[0usize] +% s[1usize]
+}
+
+// 5. Negative SROA: closure capturing inout view mut [T].
+fn capture_inout_slice(inout s: view mut [u32]) -> u32 {
+    var bump = |idx: usize, add: u32| -> u32 {
+        s[idx] = s[idx] +% add
+        s[idx]
+    }
+    bump(0usize, 7u32) +% bump(1usize, 9u32)
+}
+
+// 6. Zero-spill index & assign: self-aliasing, nested index, struct field array, narrow types, and call RHS.
+fn index_assign_mix(inout box: GridBox, inout v: Vec[u32], inout pairs: view mut [PairU16]) -> u64 {
+    for r in 0usize..4usize {
+        for c in 0usize..4usize {
+            box.arr[(r * box.stride) + c] = u32.trunc(((r * 4usize) + c) +% 1usize)
+        }
+    }
+    var idx_map: [usize; 8] = [3usize, 1usize, 4usize, 0usize, 7usize, 2usize, 6usize, 5usize]
+    for i in 0usize..8usize {
+        let j = idx_map[i]
+        v[i] = box.arr[j + 1usize] +% u32.from(LUT_U8[i + 2usize])
+        v[i] = v[i] +% v[j]
+        v[i] = v[i] +% side_effect_val(i)
+    }
+    for i in 0usize..Slice.len(pairs) {
+        pairs[i] = PairU16.{ lo: u16.trunc(v[i] & 0xFFFFu32), hi: u16.trunc((v[i] >> 1u32) & 0xFFFFu32) }
+    }
+    var sum: u64 = 0u64
+    for i in 0usize..8usize {
+        sum = (sum *% 31u64) +% u64.from(v[idx_map[i]]) +% u64.from(pairs[i].lo) +% u64.from(pairs[i].hi)
+    }
+    sum
+}
+
+// 7. Cold Vec.push grow regalloc separation under high register pressure, wildcard countdown, floats, and fallible error path.
+fn push_grow_pressure(src: view [u8], rounds: usize, fail_at: usize) -> (u64, u32) needs Alloc fails PushErr {
+    var out = Vec.[u8].new()
+    let slen = Slice.len(src)
+    var s0: u64 = 11u64
+    var s1: u64 = 23u64
+    var s2: u64 = 37u64
+    var s3: u64 = 53u64
+    var s4: u64 = 71u64
+    var f_acc: f32 = 1.25f32
+    var ip: usize = 0usize
+
+    for r in 0usize..rounds {
+        if r == fail_at {
+            fail PushErr.Limit
+        }
+        // A real call in the outer loop forces outer locals into callee-saved registers. The inner loop calls only Vec.push.
+        let mix = side_effect_val(r)
+        s0 = s0 ^ u64.from(mix)
+        var ref_pos: usize = 0usize
+        let burst: usize = 32usize + (r & 15usize)
+        for _ in 0usize..burst {
+            let b = if ref_pos < slen {
+                src[ref_pos]
+            } else {
+                out[ref_pos - slen]
+            }
+            let out_b = u8.trunc((usize.from(b) +% ref_pos +% usize.from(mix & 7u32)) & 255usize)
+            Vec.push(inout out, out_b)
+            ref_pos = ref_pos + 1usize
+            s1 = s1 +% u64.from(out_b)
+            s2 = s2 ^ (s1 << 1u64)
+            s3 = s3 +% (u64.from(out_b) *% 3u64)
+            s4 = s4 ^ (s3 >> 1u64)
+        }
+        f_acc = f_acc + f32.from(out[Vec.len(out) - 1usize]) * 0.0625f32
+        ip = ip + burst
+    }
+    var h: u64 = s0 ^ s1 ^ s2 ^ s3 ^ s4 ^ u64.from(ip) ^ u64.from(Vec.len(out))
+    for i in 0usize..Vec.len(out) {
+        h = (h *% 1099511628211u64) ^ u64.from(out[i])
+    }
+    (h, bitcast.[u32](f_acc))
+}
+
+// 8. Cold Vec.push grow on an inout Vec parameter (inline fast path) and stack-promoted local Vec.
+fn push_grow_inout_u64(inout out: Vec[u64], count: usize) -> u64 needs Alloc {
+    var a0: u64 = 17u64
+    var a1: u64 = 31u64
+    var a2: u64 = 61u64
+    var a3: u64 = 127u64
+    for i in 0usize..count {
+        let v = (u64.from(i) *% 13u64) ^ a0 ^ a1
+        Vec.push(inout out, v)
+        a0 = a0 +% (v & 255u64) +% 1u64
+        a1 = (a1 *% 3u64) ^ (v >> 2u64)
+        a2 = a2 +% (a0 ^ a1)
+        a3 = a3 ^ (a2 >> 1u64)
+    }
+    a0 ^ a1 ^ a2 ^ a3 ^ u64.from(Vec.len(out))
+}
+
+fn push_grow_stack_promo(count: usize) -> u64 needs Alloc {
+    var pv = Vec.[u32].new()
+    var s0: u64 = 5u64
+    var s1: u64 = 9u64
+    var s2: u64 = 15u64
+    for i in 0usize..count {
+        let e = u32.trunc((i *% 7usize) +% 3usize)
+        Vec.push(inout pv, e)
+        s0 = s0 +% u64.from(e)
+        s1 = s1 ^ (s0 << 1u64)
+        s2 = s2 +% (s1 & 1023u64)
+    }
+    var h: u64 = s0 ^ s1 ^ s2 ^ u64.from(Vec.len(pv))
+    for i in 0usize..Vec.len(pv) {
+        h = (h *% 131u64) +% u64.from(pv[i])
+    }
+    h
+}
+
+// 9. Borrowed in-slice parameters use slice SROA for element reads and Slice.len.
+fn sum_in_borrow_slice(in s: view [f32]) -> u64 {
+    let n = Slice.len(s)
+    var acc: u64 = 0u64
+    for i in 0usize..n {
+        let v = s[i] + s[n - 1usize - i]
+        acc = (acc *% 131u64) +% u64.from(bitcast.[u32](v))
+    }
+    acc
+}
+
+// 10. Folded constants and clobbering call expressions assigned into indexed slices and fixed arrays.
+fn assign_consts_and_calls(inout dst_u: view mut [u32], inout dst_f: view mut [f64]) -> u64 {
+    var arr_u: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    var arr_f: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0usize..3usize {
+        dst_u[i + 1usize] = FOLDED_U32 +% u32.trunc(i)
+        dst_f[i + 1usize] = FOLDED_F64 + EPS_F64
+        arr_u[i + 1usize] = side_effect_val(i + 2usize)
+        arr_f[i + 1usize] = float_call_clobber(f64.from(i) + 1.5)
+    }
+    for i in 0usize..3usize {
+        dst_u[i + 1usize] = dst_u[i + 1usize] +% side_effect_val(i + 5usize)
+        dst_f[i + 1usize] = dst_f[i + 1usize] + float_call_clobber(f64.from(i) + 0.5)
+    }
+    var h: u64 = 0u64
+    for i in 0usize..4usize {
+        h = (h *% 131u64) +% u64.from(dst_u[i]) +% u64.from(arr_u[i]) +%
+            bitcast.[u64](dst_f[i]) +% bitcast.[u64](arr_f[i])
+    }
+    h
+}
+
+fn mul2_all_unsigned(a8: u8, a16: u16, a32: u32, a64: u64, aus: usize) -> u64 {
+    let r8a = a8 * 2u8
+    let r8b = 2u8 * a8
+    let r16a = a16 * 2u16
+    let r16b = 2u16 * a16
+    let r32a = a32 * 2u32
+    let r32b = 2u32 * a32
+    let r64a = a64 * 2u64
+    let r64b = 2u64 * a64
+    let rusa = aus * 2usize
+    let rusb = 2usize * aus
+    u64.from(r8a) +% u64.from(r8b) +% u64.from(r16a) +% u64.from(r16b) +%
+        u64.from(r32a) +% u64.from(r32b) +% r64a +% r64b +% u64.from(rusa) +% u64.from(rusb)
+}
+
+fn main() -> i32 needs Alloc {
+    var spec_arr: [f32; 8] = [1.0f32, -2.0f32, 3.5f32, 0.25f32, -1.5f32, 4.0f32, 2.25f32, -0.75f32]
+    var buf_arr: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    var out_arr: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    var buf_sl = Slice.as_mut(inout buf_arr)
+    var out_sl = Slice.as_mut(inout out_arr)
+    butterfly_inout(Slice.as_view(spec_arr), inout buf_sl, inout out_sl, 4usize)
+    var fhash: u64 = 0u64
+    for i in 0usize..8usize {
+        fhash = (fhash *% 131u64) +% u64.from(bitcast.[u32](out_arr[i]))
+    }
+
+    var dst64: [u8; 64] = ZERO_U8_64
+    var aux16: [u8; 16] = ZERO_U8_16
+    var dst_sl = Slice.as_mut(inout dst64)
+    var aux_sl = Slice.as_mut(inout aux16)
+    let copy_h = copy_blocks_inout(inout dst_sl, inout aux_sl)
+
+    var s_a: [u32; 4] = [100u32, 200u32, 300u32, 400u32]
+    var sl_view = Slice.as_view(s_a)
+    let rebind_v = rebind_via_helper(inout sl_view)
+    let view_len_after = u64.from(Slice.len(sl_view))
+    let view_head_after = sl_view[0usize]
+    var sl_mut = Slice.as_mut(inout s_a)
+    let reborrow_v = reborrow_mut_via_helper(inout sl_mut)
+    let cap_v = capture_inout_slice(inout sl_mut)
+
+    var gbox = GridBox.{ arr: ZERO_U32_16, stride: 4usize }
+    var gv = Vec.[u32].new()
+    Vec.resize(inout gv, 8usize, 1u32)
+    let zp = PairU16.{ lo: 0u16, hi: 0u16 }
+    var pairs_arr: [PairU16; 8] = [zp, zp, zp, zp, zp, zp, zp, zp]
+    var pairs_sl = Slice.as_mut(inout pairs_arr)
+    let idx_sum = index_assign_mix(inout gbox, inout gv, inout pairs_sl)
+
+    var seed: [u8; 16] = [1u8, 3u8, 5u8, 7u8, 9u8, 11u8, 13u8, 15u8, 2u8, 4u8, 6u8, 8u8, 10u8, 12u8, 14u8, 16u8]
+    let (push_h, push_fbits) = push_grow_pressure(Slice.as_view(seed), 64usize, 999usize) catch |_| {
+        return 11
+    }
+    var push_err_seen: u32 = 0u32
+    let _ = push_grow_pressure(Slice.as_view(seed), 64usize, 12usize) catch |_| {
+        push_err_seen = 1u32
+        (0u64, 0u32)
+    }
+
+    let m0 = mul2_all_unsigned(0u8, 0u16, 0u32, 0u64, 0usize)
+    let m_max = mul2_all_unsigned(127u8, 32767u16, 0x7FFFFFFFu32, 0x7FFFFFFFFFFFFFFFu64, 0x7FFFFFFFFFFFFFFFusize)
+
+    var inout_v = Vec.[u64].new()
+    let inout_push_h = push_grow_inout_u64(inout inout_v, 192usize)
+    let promo_push_h = push_grow_stack_promo(128usize)
+    let out_view = Slice.as_view(out_arr)
+    let in_borrow_h = sum_in_borrow_slice(out_view)
+    var uf_u: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
+    var uf_f: [f64; 4] = [0.5, 1.5, 2.5, 3.5]
+    var uf_u_sl = Slice.as_mut(inout uf_u)
+    var uf_f_sl = Slice.as_mut(inout uf_f)
+    let const_call_h = assign_consts_and_calls(inout uf_u_sl, inout uf_f_sl)
+
+    io.println(fhash)
+    io.println(copy_h)
+    io.println(rebind_v)
+    io.println(view_len_after)
+    io.println(view_head_after)
+    io.println(reborrow_v)
+    io.println(s_a[0usize])
+    io.println(s_a[1usize])
+    io.println(cap_v)
+    io.println(idx_sum)
+    io.println(push_h)
+    io.println(push_fbits)
+    io.println(push_err_seen)
+    io.println(m0)
+    io.println(m_max)
+    io.println(inout_push_h)
+    io.println(promo_push_h)
+    io.println(in_borrow_h)
+    io.println(const_call_h)
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "sroa_index_regalloc.stria";
+    const auto natBin = guard.path() / "sroa_index_regalloc_nat";
+    const auto dbgBin = guard.path() / "sroa_index_regalloc_dbg";
+    const auto cBin = guard.path() / "sroa_index_regalloc_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kMainSrc));
+
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string());
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult natBuild =
+            runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+        EXPECT_TRUE(natBuild.stderrText.empty()) << natBuild.stderrText;
+
+        const ProcResult dbgBuild =
+            runCommand({selfHost->native.string(), "build-native", "-g", srcPath.string(), "-o", dbgBin.string()});
+        ASSERT_EQ(dbgBuild.exitCode, 0) << dbgBuild.stderrText;
+        EXPECT_TRUE(dbgBuild.stderrText.empty()) << dbgBuild.stderrText;
+    }
+
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult dbgRun = runCommand({dbgBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(dbgRun.exitCode, 0) << dbgRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+    EXPECT_TRUE(dbgRun.stderrText.empty()) << dbgRun.stderrText;
+    EXPECT_TRUE(cRun.stderrText.empty()) << cRun.stderrText;
+    ASSERT_FALSE(cRun.stdoutText.empty());
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+    EXPECT_EQ(dbgRun.stdoutText, cRun.stdoutText);
+    // Verify that negative SROA tests observe descriptor rebinding, re-borrowed mut helpers, and closure capture.
+    EXPECT_NE(cRun.stdoutText.find("\n303\n3\n200\n330\n117\n229\n346\n"), std::string::npos) << cRun.stdoutText;
+
+    // Verify dual-compiler parity on bootstrap and self-host for unsigned and signed checked * 2.
+    constexpr std::string_view kMul2SafeSrc = R"(module mul2_safe
+
+fn check_mul2(a8: u8, a16: u16, a32: u32, a64: u64, aus: usize) -> i32 {
+    if ((a8 * 2u8) != 254u8) or ((2u8 * a8) != 254u8) { return 1 }
+    if ((a16 * 2u16) != 65534u16) or ((2u16 * a16) != 65534u16) { return 2 }
+    if ((a32 * 2u32) != 0xFFFFFFFEu32) or ((2u32 * a32) != 0xFFFFFFFEu32) { return 3 }
+    if ((a64 * 2u64) != 0xFFFFFFFFFFFFFFFEu64) or ((2u64 * a64) != 0xFFFFFFFFFFFFFFFEu64) { return 4 }
+    if ((aus * 2usize) != 0xFFFFFFFFFFFFFFFEusize) or ((2usize * aus) != 0xFFFFFFFFFFFFFFFEusize) { return 5 }
+    if ((0u8 * 2u8) != 0u8) or ((2u16 * 0u16) != 0u16) or ((0u32 * 2u32) != 0u32) or ((2u64 * 0u64) != 0u64) { return 6 }
+    0
+}
+
+fn check_signed_mul2_pos(p8: i8, p16: i16, p32: i32, p64: i64) -> i32 {
+    if ((p8 * 2i8) != 126i8) or ((2i8 * p8) != 126i8) { return 11 }
+    if ((p16 * 2i16) != 32766i16) or ((2i16 * p16) != 32766i16) { return 13 }
+    if ((p32 * 2i32) != 2147483646i32) or ((2i32 * p32) != 2147483646i32) { return 15 }
+    if ((p64 * 2i64) != 9223372036854775806i64) or ((2i64 * p64) != 9223372036854775806i64) { return 17 }
+    0
+}
+
+fn check_signed_mul2_neg(n8: i8, n16: i16, n32: i32, n64: i64) -> i32 {
+    if ((n8 * 2i8) != -128i8) or ((2i8 * n8) != -128i8) { return 12 }
+    if ((n16 * 2i16) != -32768i16) or ((2i16 * n16) != -32768i16) { return 14 }
+    if ((n32 * 2i32) != -2147483648i32) or ((2i32 * n32) != -2147483648i32) { return 16 }
+    if ((n64 * 2i64) != (-4611686018427387904i64 - 4611686018427387904i64)) or
+        ((2i64 * n64) != (-4611686018427387904i64 - 4611686018427387904i64)) {
+        return 18
+    }
+    0
+}
+
+fn main() -> i32 {
+    let rc1 = check_mul2(127u8, 32767u16, 0x7FFFFFFFu32, 0x7FFFFFFFFFFFFFFFu64, 0x7FFFFFFFFFFFFFFFusize)
+    if rc1 != 0 { return rc1 }
+    let rc2 = check_signed_mul2_pos(63i8, 16383i16, 1073741823i32, 4611686018427387903i64)
+    if rc2 != 0 { return rc2 }
+    let rc3 = check_signed_mul2_neg(-64i8, -16384i16, -1073741824i32, -4611686018427387904i64)
+    if rc3 == 0 {
+        io.println("mul2_safe_ok")
+    }
+    rc3
+}
+)";
+    const auto mSafeSrc = guard.path() / "mul2_safe.stria";
+    const auto mSafeBoot = guard.path() / "mul2_safe_boot";
+    const auto mSafeSelf = guard.path() / "mul2_safe_self";
+    ASSERT_TRUE(StriaTest::writeTextFile(mSafeSrc, kMul2SafeSrc));
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult bSafeBoot =
+            runCommand({STRIA_BOOTSTRAP_BIN_PATH, "build-native", mSafeSrc.string(), "-o", mSafeBoot.string()});
+        ASSERT_EQ(bSafeBoot.exitCode, 0) << bSafeBoot.stderrText;
+        EXPECT_TRUE(bSafeBoot.stderrText.empty()) << bSafeBoot.stderrText;
+        const ProcResult bSafeSelf =
+            runCommand({selfHost->native.string(), "build-native", mSafeSrc.string(), "-o", mSafeSelf.string()});
+        ASSERT_EQ(bSafeSelf.exitCode, 0) << bSafeSelf.stderrText;
+        EXPECT_TRUE(bSafeSelf.stderrText.empty()) << bSafeSelf.stderrText;
+    }
+    const ProcResult rBoot = runCommand({mSafeBoot.string()});
+    const ProcResult rSelf = runCommand({mSafeSelf.string()});
+    ASSERT_EQ(rBoot.exitCode, 0) << rBoot.stderrText;
+    ASSERT_EQ(rSelf.exitCode, 0) << rSelf.stderrText;
+    EXPECT_EQ(rBoot.stdoutText, "mul2_safe_ok\n");
+    EXPECT_EQ(rSelf.stdoutText, "mul2_safe_ok\n");
+
+    // Verify overflow traps trigger for every unsigned and signed width in both operand orders.
+    // Also verify bounds traps trigger on TK_ARRAY and inout view mut slices with arithmetic indices.
+    struct TrapCase
+    {
+        const char* name;
+        const char* body;
+        bool checkBootstrap;
+        const char* expectedErrSubstr;
+    };
+    const TrapCase trapCases[] = {
+        {"u8_rhs_ovf", "fn f(x: u8) -> u8 { x * 2u8 }\nfn main() -> i32 { let _ = f(128u8)\n 0 }\n", true, "overflow"},
+        {"u8_lhs_ovf", "fn f(x: u8) -> u8 { 2u8 * x }\nfn main() -> i32 { let _ = f(255u8)\n 0 }\n", true, "overflow"},
+        {"u16_rhs_ovf", "fn f(x: u16) -> u16 { x * 2u16 }\nfn main() -> i32 { let _ = f(32768u16)\n 0 }\n", true,
+         "overflow"},
+        {"u16_lhs_ovf", "fn f(x: u16) -> u16 { 2u16 * x }\nfn main() -> i32 { let _ = f(65535u16)\n 0 }\n", true,
+         "overflow"},
+        {"u32_rhs_ovf", "fn f(x: u32) -> u32 { x * 2u32 }\nfn main() -> i32 { let _ = f(0x80000000u32)\n 0 }\n", true,
+         "overflow"},
+        {"u32_lhs_ovf", "fn f(x: u32) -> u32 { 2u32 * x }\nfn main() -> i32 { let _ = f(0xFFFFFFFFu32)\n 0 }\n", true,
+         "overflow"},
+        {"u64_rhs_ovf", "fn f(x: u64) -> u64 { x * 2u64 }\nfn main() -> i32 { let _ = f(0x8000000000000000u64)\n 0 }\n",
+         true, "overflow"},
+        {"u64_lhs_ovf", "fn f(x: u64) -> u64 { 2u64 * x }\nfn main() -> i32 { let _ = f(0xFFFFFFFFFFFFFFFFu64)\n 0 }\n",
+         true, "overflow"},
+        {"usize_rhs_ovf",
+         "fn f(x: usize) -> usize { x * 2usize }\nfn main() -> i32 { let _ = f(0x8000000000000000usize)\n 0 }\n", true,
+         "overflow"},
+        {"usize_lhs_ovf",
+         "fn f(x: usize) -> usize { 2usize * x }\nfn main() -> i32 { let _ = f(0xFFFFFFFFFFFFFFFFusize)\n 0 }\n", true,
+         "overflow"},
+        {"i8_pos_ovf", "fn f(x: i8) -> i8 { x * 2i8 }\nfn main() -> i32 { let _ = f(64i8)\n 0 }\n", true, "overflow"},
+        {"i8_neg_ovf", "fn f(x: i8) -> i8 { 2i8 * x }\nfn main() -> i32 { let _ = f(-65i8)\n 0 }\n", true, "overflow"},
+        {"i16_pos_ovf", "fn f(x: i16) -> i16 { x * 2i16 }\nfn main() -> i32 { let _ = f(16384i16)\n 0 }\n", true,
+         "overflow"},
+        {"i16_neg_ovf", "fn f(x: i16) -> i16 { 2i16 * x }\nfn main() -> i32 { let _ = f(-16385i16)\n 0 }\n", true,
+         "overflow"},
+        {"i32_pos_ovf", "fn f(x: i32) -> i32 { x * 2i32 }\nfn main() -> i32 { let _ = f(1073741824i32)\n 0 }\n", true,
+         "overflow"},
+        {"i32_neg_ovf", "fn f(x: i32) -> i32 { 2i32 * x }\nfn main() -> i32 { let _ = f(-1073741825i32)\n 0 }\n", true,
+         "overflow"},
+        {"i64_pos_ovf",
+         "fn f(x: i64) -> i64 { x * 2i64 }\nfn main() -> i32 { let _ = f(4611686018427387904i64)\n 0 }\n", true,
+         "overflow"},
+        {"i64_neg_ovf",
+         "fn f(x: i64) -> i64 { 2i64 * x }\nfn main() -> i32 { let _ = f(-4611686018427387905i64)\n 0 }\n", true,
+         "overflow"},
+        {"arr_arith_oob",
+         "fn read_arr(i: usize) -> u8 {\n    var a: [u8; 4] = [1u8, 2u8, 3u8, 4u8]\n    a[i + 1usize]\n}\n"
+         "fn main() -> i32 { let _ = read_arr(3usize)\n 0 }\n",
+         false, "bounds"},
+        {"inout_slice_arith_oob",
+         "fn write_sl(inout s: view mut [u8], i: usize) {\n    s[i + 1usize] = 9u8\n}\n"
+         "fn main() -> i32 {\n    var a: [u8; 4] = [0u8, 0u8, 0u8, 0u8]\n    var sl = Slice.as_mut(inout a)\n"
+         "    write_sl(inout sl, 3usize)\n    0\n}\n",
+         false, "bounds"},
+    };
+    for (const auto& tc : trapCases) {
+        const auto tSrc = guard.path() / (std::string(tc.name) + ".stria");
+        const auto tSelf = guard.path() / (std::string(tc.name) + "_self");
+        if (!StriaTest::writeTextFile(tSrc, std::string("module ") + tc.name + "\n\n" + tc.body)) {
+            ADD_FAILURE() << "failed to write " << tc.name;
+            continue;
+        }
+        bool selfBuilt = false;
+        {
+            const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+            const ProcResult bSelf =
+                runCommand({selfHost->native.string(), "build-native", tSrc.string(), "-o", tSelf.string()});
+            EXPECT_EQ(bSelf.exitCode, 0) << tc.name << ": " << bSelf.stderrText;
+            selfBuilt = (bSelf.exitCode == 0);
+            if (tc.checkBootstrap) {
+                const auto tBoot = guard.path() / (std::string(tc.name) + "_boot");
+                const ProcResult bBoot =
+                    runCommand({STRIA_BOOTSTRAP_BIN_PATH, "build-native", tSrc.string(), "-o", tBoot.string()});
+                EXPECT_EQ(bBoot.exitCode, 0) << tc.name << ": " << bBoot.stderrText;
+                if (bBoot.exitCode == 0) {
+                    const ProcResult rB = runCommand({tBoot.string()});
+                    EXPECT_EQ(rB.exitCode, 128 + SIGILL) << "bootstrap did not trap with SIGILL on " << tc.name;
+                }
+            }
+        }
+        if (selfBuilt) {
+            const ProcResult rS = runCommand({tSelf.string()});
+            EXPECT_NE(rS.exitCode, 0) << "self-host did not trap on " << tc.name;
+            EXPECT_NE(rS.stderrText.find(tc.expectedErrSubstr), std::string::npos)
+                << tc.name << " stderr: " << rS.stderrText;
+        }
+    }
 }
 
 #endif

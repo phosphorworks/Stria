@@ -25,6 +25,7 @@ struct LiveInterval {
     weight: u32,
     reg: u8,
     crosses_call: bool,
+    crosses_cold_call: bool,
     crosses_r89: bool,
     crosses_scratch: bool,
     crosses_xmm2: bool,
@@ -55,6 +56,12 @@ fn scan_record_call(inout rs: emit_native_model.RegScanScratch) needs Alloc {
     let eff = if lsh > bpen { lsh - bpen } else { 0u32 }
     let sh = if eff > 18u32 { 18u32 } else { eff }
     Vec.push(inout rs.call_weights, 1u32 << sh)
+}
+
+fn scan_record_cold_call(inout rs: emit_native_model.RegScanScratch) needs Alloc {
+    let p = rs.pos + 1u32
+    rs.pos = p
+    Vec.push(inout rs.cold_call_clobbers, p)
 }
 
 fn scan_record_r89(inout rs: emit_native_model.RegScanScratch) needs Alloc {
@@ -1238,6 +1245,20 @@ fn scan_expr_regalloc(inout rs: emit_native_model.RegScanScratch, in pool: ast.A
             scan_record_scratch_gp(inout rs)
             return
         }
+        if (tk == sema.TGT_VEC_PUSH) and (c == 2u32) {
+            let v_arg = pool.a[usize.from(emit_native_model.list_item(pool, s, 0u32))]
+            let v_ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, v_arg))
+            if types.kind_of(sr.types, v_ty) == types.TK_VEC {
+                let et = sr.types.vecs[usize.from(types.payload_of(sr.types, v_ty))]
+                let esz = emit_native_model.type_size(sr.types, et)
+                if emit_native_model.is_scalar_gp(sr.types, et) and
+                    ((esz == 1u64) or (esz == 2u64) or (esz == 4u64) or (esz == 8u64)) {
+                    scan_record_scratch_gp(inout rs)
+                    scan_record_cold_call(inout rs)
+                    return
+                }
+            }
+        }
         scan_record_call(inout rs)
         return
     }
@@ -1785,6 +1806,8 @@ pub fn analyze_function_regalloc(
     Vec.clear(inout em.cur_unused_caller_gp)
     Vec.clear(inout em.cur_call_saved_xmm_regs)
     Vec.clear(inout em.cur_call_saved_xmm_slots)
+    Vec.clear(inout em.cur_cold_call_saved_gp_regs)
+    Vec.clear(inout em.cur_cold_call_saved_gp_slots)
     Vec.clear(inout em.wild_for_nodes)
     Vec.clear(inout em.wild_for_vlids)
     em.reg_scratch.allow_par_dispatch = em.target_os == emit_native_model.TARGET_OS_LINUX
@@ -1839,6 +1862,7 @@ pub fn analyze_function_regalloc(
     Vec.clear(inout em.reg_scratch.wild_for_nodes)
     Vec.clear(inout em.reg_scratch.wild_for_vlids)
     Vec.clear(inout em.reg_scratch.call_clobbers)
+    Vec.clear(inout em.reg_scratch.cold_call_clobbers)
     Vec.clear(inout em.reg_scratch.call_weights)
     Vec.clear(inout em.reg_scratch.r89_clobbers)
     Vec.clear(inout em.reg_scratch.scratch_gp_clobbers)
@@ -2119,6 +2143,7 @@ pub fn analyze_function_regalloc(
             let fp = em.reg_scratch.first_pos[li]
             let lp = em.reg_scratch.last_pos[li]
             let x_call = has_pos_in_range(em.reg_scratch.call_clobbers, fp, lp)
+            let x_cold_call = has_pos_in_range(em.reg_scratch.cold_call_clobbers, fp, lp)
             if em.reg_scratch.local_class[li] == 1u8 {
                 if x_call { any_gp_crosses_call = true }
                 let x_r89 = x_call or has_pos_in_range(em.reg_scratch.r89_clobbers, fp, lp)
@@ -2132,17 +2157,19 @@ pub fn analyze_function_regalloc(
                         weight: em.reg_scratch.weight[li],
                         reg: emit_native_model.REG_NONE,
                         crosses_call: x_call,
+                        crosses_cold_call: x_cold_call,
                         crosses_r89: x_r89,
                         crosses_scratch: x_scr,
                         crosses_xmm2: false,
                     },
                 )
             } else if em.reg_scratch.local_class[li] == 2u8 {
-                let xmm_profitable = (!x_call) or
+                let x_xmm_call = x_call or x_cold_call
+                let xmm_profitable = (!x_xmm_call) or
                     (em.reg_scratch.weight[li] > (total_call_w +| total_call_w)) or
                     ((em.reg_scratch.weight[li] > em.reg_scratch.touch_count[li]) and (em.reg_scratch.weight[li] >= total_call_w))
                 if xmm_profitable {
-                    let x_xmm2 = x_call or has_pos_in_range(em.reg_scratch.xmm2_clobbers, fp, lp)
+                    let x_xmm2 = x_xmm_call or has_pos_in_range(em.reg_scratch.xmm2_clobbers, fp, lp)
                     Vec.push(
                         inout xmm_intervals,
                         LiveInterval.{
@@ -2151,7 +2178,8 @@ pub fn analyze_function_regalloc(
                             last_pos: lp,
                             weight: em.reg_scratch.weight[li],
                             reg: emit_native_model.REG_NONE,
-                            crosses_call: x_call,
+                            crosses_call: x_xmm_call,
+                            crosses_cold_call: false,
                             crosses_r89: false,
                             crosses_scratch: false,
                             crosses_xmm2: x_xmm2,
@@ -2199,9 +2227,11 @@ pub fn analyze_function_regalloc(
         ]
         let max_regs: usize = 11usize
         var reg_used: [u8; 11] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        var cold_gp_saved: [u8; 11] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
         var reserve_svd: usize = 0usize
         var hot_svd_depth: u32 = 0u32
-        if (Vec.len(em.reg_scratch.call_clobbers) == 0usize) and (!em.reg_scratch.has_closures) {
+        if (Vec.len(em.reg_scratch.call_clobbers) == 0usize) and
+            (Vec.len(em.reg_scratch.cold_call_clobbers) == 0usize) and (!em.reg_scratch.has_closures) {
             find_nested_struct_vec_reserve_block(pool, sr, body, 0u32, false, inout reserve_svd, inout hot_svd_depth)
         }
         let min_hot_svd_w: u32 = if hot_svd_depth > 0u32 {
@@ -2294,6 +2324,9 @@ pub fn analyze_function_regalloc(
                 if (chosen_ri >= 5usize) and (chosen_ri != 9usize) and (reg_used[chosen_ri] == 0u8) {
                     free_svd_regs = free_svd_regs - 1usize
                 }
+                if cur.crosses_cold_call and (!emit_native_model.is_callee_saved_gp(assigned)) {
+                    cold_gp_saved[chosen_ri] = 1u8
+                }
                 reg_used[chosen_ri] = 1u8
                 em.local_reg[cli] = assigned
                 gp_intervals[ii].reg = assigned
@@ -2304,6 +2337,12 @@ pub fn analyze_function_regalloc(
         for ri in 0usize..5usize {
             if reg_used[ri] != 0u8 {
                 Vec.push(inout em.cur_used_regs, reg_pool[ri])
+            }
+        }
+        // Record caller-saved GP registers that must be saved on cold Vec.push grow paths.
+        for ri in 5usize..max_regs {
+            if cold_gp_saved[ri] != 0u8 {
+                Vec.push(inout em.cur_cold_call_saved_gp_regs, reg_pool[ri])
             }
         }
         // Record unused caller-saved GP registers available to inline callees.

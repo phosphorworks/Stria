@@ -2570,6 +2570,29 @@ private:
         const bool is64 = isInt64(lt);
         const bool sgn = isSigned(lt);
         const TypeKind ltk = m_sema.types.kindOf(lt);
+        if (op == TokenKind::Star && !sgn
+            && (ltk == TypeKind::U8 || ltk == TypeKind::U16 || ltk == TypeKind::U32 || ltk == TypeKind::U64
+                || ltk == TypeKind::USize)) {
+            const auto isLitTwo = [&](NodeId n) {
+                return n != kInvalidNode && m_ast.kinds[n] == NodeKind::LiteralExpr
+                    && static_cast<TokenKind>(m_ast.c[n]) == TokenKind::IntLit
+                    && parseU64Literal(m_strings.view(m_ast.names[n])) == 2ULL;
+            };
+            const bool rhsTwo = isLitTwo(rhs);
+            const bool lhsTwo = !rhsTwo && isLitTwo(lhs);
+            if (rhsTwo || lhsTwo) {
+                if (!emitExpr(rhsTwo ? lhs : rhs, true)) {
+                    return false;
+                }
+                m_cb.addRR(kRax, kRax, is64);
+                const uint32_t okLbl = m_cb.newLabel();
+                m_cb.jccLabel(kCcAe, okLbl);
+                m_cb.ud2();
+                m_cb.bindLabel(okLbl);
+                emitNarrowRangeCheck(ltk);
+                return true;
+            }
+        }
         if (!emitExpr(lhs, true)) {
             return false;
         }

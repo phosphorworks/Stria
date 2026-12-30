@@ -874,7 +874,17 @@ fn can_emit_header_ptr_len(
 ) -> bool needs Alloc {
     if base_node == ast.INVALID_NODE { return false }
     let bidx = usize.from(base_node)
-    if (pool.kinds[bidx] != ast.NODE_FIELD_EXPR) or (emit_native_model.node_tk(sr, base_node) == sema.TGT_CONST) {
+    let bnk = pool.kinds[bidx]
+    if bnk == ast.NODE_IDENT_EXPR {
+        if emit_native_model.node_tk(sr, base_node) != sema.TGT_LOCAL { return false }
+        let lid = emit_native_model.node_tgt(sr, base_node)
+        let li = usize.from(lid)
+        if (li >= Vec.len(em.local_slots)) or (emit_native_model.sroa_kind_of(em, lid) != rvsdg_native.SROA_NONE) {
+            return false
+        }
+        return (em.local_slots[li] != 0) or (emit_native_model.local_ptr_reg_of(em, lid) != emit_native_model.REG_NONE)
+    }
+    if (bnk != ast.NODE_FIELD_EXPR) or (emit_native_model.node_tk(sr, base_node) == sema.TGT_CONST) {
         return false
     }
     let root = pool.a[bidx]
@@ -909,6 +919,32 @@ fn try_emit_header_ptr_len(
 ) -> bool needs Alloc {
     if !can_emit_header_ptr_len(em, pool, sr, base_node) { return false }
     let bidx = usize.from(base_node)
+    if pool.kinds[bidx] == ast.NODE_IDENT_EXPR {
+        let lid = emit_native_model.node_tgt(sr, base_node)
+        let li = usize.from(lid)
+        let lslot = em.local_slots[li]
+        let preg = emit_native_model.local_ptr_reg_of(em, lid)
+        if em.local_is_ptr[li] != 0u8 {
+            if preg != emit_native_model.REG_NONE {
+                x86_64.mov_rm64(inout em.cb, ptr_reg, preg, 0)
+                if load_len {
+                    x86_64.mov_rm64(inout em.cb, len_reg, preg, 8)
+                }
+            } else {
+                x86_64.mov_rm64(inout em.cb, ptr_reg, x86_64.RBP, lslot)
+                if load_len {
+                    x86_64.mov_rm64(inout em.cb, len_reg, ptr_reg, 8)
+                }
+                x86_64.mov_rm64(inout em.cb, ptr_reg, ptr_reg, 0)
+            }
+        } else {
+            x86_64.mov_rm64(inout em.cb, ptr_reg, x86_64.RBP, lslot)
+            if load_len {
+                x86_64.mov_rm64(inout em.cb, len_reg, x86_64.RBP, lslot + 8)
+            }
+        }
+        return true
+    }
     let root = pool.a[bidx]
     let rty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, root))
     let rlid = emit_native_model.node_tgt(sr, root)
@@ -941,6 +977,125 @@ fn try_emit_header_ptr_len(
             true
         }
         .None => false,
+    }
+}
+
+// Returns true when a fixed-size TK_ARRAY base address can be loaded into a scratch register without touching RAX.
+fn can_emit_array_base_to_reg(
+    in em: emit_native_model.NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    base_node: u32,
+) -> bool needs Alloc {
+    if base_node == ast.INVALID_NODE { return false }
+    let bidx = usize.from(base_node)
+    let bnk = pool.kinds[bidx]
+    let btk = emit_native_model.node_tk(sr, base_node)
+    if (bnk == ast.NODE_IDENT_EXPR) or (bnk == ast.NODE_FIELD_EXPR) {
+        if btk == sema.TGT_CONST {
+            let ci = usize.from(emit_native_model.node_tgt(sr, base_node))
+            return (ci < Vec.len(em.const_rodata_offs)) and (em.const_rodata_offs[ci] != x86_64.INVALID_POS)
+        }
+    }
+    if bnk == ast.NODE_IDENT_EXPR {
+        if btk != sema.TGT_LOCAL { return false }
+        let lid = emit_native_model.node_tgt(sr, base_node)
+        let li = usize.from(lid)
+        if (li >= Vec.len(em.local_slots)) or (emit_native_model.sroa_kind_of(em, lid) != rvsdg_native.SROA_NONE) {
+            return false
+        }
+        return (em.local_slots[li] != 0) or (emit_native_model.local_ptr_reg_of(em, lid) != emit_native_model.REG_NONE)
+    }
+    if bnk == ast.NODE_FIELD_EXPR {
+        if (btk == sema.TGT_TABLE_COL_FIELD) or (btk == sema.TGT_SIMD_SWIZZLE) or (btk == sema.TGT_SIMD_LANE) {
+            return false
+        }
+        let root = pool.a[bidx]
+        if (root == ast.INVALID_NODE) or (pool.kinds[usize.from(root)] != ast.NODE_IDENT_EXPR) or
+            (emit_native_model.node_tk(sr, root) != sema.TGT_LOCAL) {
+            return false
+        }
+        let rty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, root))
+        if types.kind_of(sr.types, rty) != types.TK_STRUCT { return false }
+        let rlid = emit_native_model.node_tgt(sr, root)
+        let rli = usize.from(rlid)
+        if (rli >= Vec.len(em.local_slots)) or (emit_native_model.sroa_kind_of(em, rlid) != rvsdg_native.SROA_NONE) {
+            return false
+        }
+        if (em.local_slots[rli] == 0) and (emit_native_model.local_ptr_reg_of(em, rlid) == emit_native_model.REG_NONE) {
+            return false
+        }
+        match types.offset_of_field(sr.types, rty, pool.names[bidx]) {
+            .Some(off) => off <= 2147483647u64,
+            .None => false,
+        }
+    } else {
+        false
+    }
+}
+
+// Emits a fixed-size TK_ARRAY base address into fallback_reg (or returns a live pointer reg directly) without touching RAX.
+fn try_emit_array_base_to_reg(
+    inout em: emit_native_model.NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    base_node: u32,
+    fallback_reg: u8,
+) -> (bool, u8) needs Alloc {
+    if !can_emit_array_base_to_reg(em, pool, sr, base_node) {
+        return (false, fallback_reg)
+    }
+    let bidx = usize.from(base_node)
+    let bnk = pool.kinds[bidx]
+    let btk = emit_native_model.node_tk(sr, base_node)
+    if ((bnk == ast.NODE_IDENT_EXPR) or (bnk == ast.NODE_FIELD_EXPR)) and (btk == sema.TGT_CONST) {
+        let ci = usize.from(emit_native_model.node_tgt(sr, base_node))
+        let ro_off = em.const_rodata_offs[ci]
+        x86_64.lea_rip_rodata(inout em.cb, fallback_reg, ro_off)
+        return (true, fallback_reg)
+    }
+    if bnk == ast.NODE_IDENT_EXPR {
+        let lid = emit_native_model.node_tgt(sr, base_node)
+        let li = usize.from(lid)
+        let lslot = em.local_slots[li]
+        let preg = emit_native_model.local_ptr_reg_of(em, lid)
+        if em.local_is_ptr[li] != 0u8 {
+            if preg != emit_native_model.REG_NONE {
+                return (true, preg)
+            }
+            x86_64.mov_rm64(inout em.cb, fallback_reg, x86_64.RBP, lslot)
+            return (true, fallback_reg)
+        }
+        x86_64.lea_rm64(inout em.cb, fallback_reg, x86_64.RBP, lslot)
+        return (true, fallback_reg)
+    }
+    let root = pool.a[bidx]
+    let rty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, root))
+    let rlid = emit_native_model.node_tgt(sr, root)
+    let rli = usize.from(rlid)
+    let rslot = em.local_slots[rli]
+    let preg = emit_native_model.local_ptr_reg_of(em, rlid)
+    match types.offset_of_field(sr.types, rty, pool.names[bidx]) {
+        .Some(off) => {
+            let disp = i32.trunc(off)
+            if em.local_is_ptr[rli] != 0u8 {
+                if preg != emit_native_model.REG_NONE {
+                    if disp == 0 {
+                        return (true, preg)
+                    }
+                    x86_64.lea_rm64(inout em.cb, fallback_reg, preg, disp)
+                    return (true, fallback_reg)
+                }
+                x86_64.mov_rm64(inout em.cb, fallback_reg, x86_64.RBP, rslot)
+                if disp != 0 {
+                    x86_64.lea_rm64(inout em.cb, fallback_reg, fallback_reg, disp)
+                }
+                return (true, fallback_reg)
+            }
+            x86_64.lea_rm64(inout em.cb, fallback_reg, x86_64.RBP, rslot + disp)
+            (true, fallback_reg)
+        }
+        .None => (false, fallback_reg),
     }
 }
 
@@ -1121,10 +1276,21 @@ fn emit_index_addr(
         var hp_fast = x86_64.RCX
         var hl_fast = x86_64.RDX
         if bk == types.TK_ARRAY {
-            if !emit_place_addr(inout em, pool, sr, rm, strings, base_node, inout diags) { return false }
-            x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.RAX) // base_ptr
+            let (ab_ok, ab_reg) = try_emit_array_base_to_reg(inout em, pool, sr, base_node, x86_64.RCX)
+            if ab_ok {
+                hp_fast = ab_reg
+            } else {
+                if !emit_place_addr(inout em, pool, sr, rm, strings, base_node, inout diags) { return false }
+                x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.RAX) // base_ptr
+            }
             if !proven {
                 let alen = sr.types.arrays[usize.from(types.payload_of(sr.types, base_ty))].length
+                if (idx_reg != emit_native_model.REG_NONE) and (alen <= 0x7FFFFFFFu64) {
+                    x86_64.cmp_ri64(inout em.cb, idx_reg, i32.trunc(alen))
+                    emit_native_model.emit_jcc_cold_oob(inout em, x86_64.CC_AE)
+                    rvsdg_native.emit_scaled_index_lea(inout em.cb, x86_64.RAX, hp_fast, idx_reg, esz, 0)
+                    return true
+                }
                 x86_64.mov_ri64(inout em.cb, x86_64.RDX, alen)
             }
         } else {
@@ -1182,6 +1348,27 @@ fn emit_index_addr(
             }
             .None => {}
         }
+    }
+
+    if (bk == types.TK_ARRAY) and can_emit_array_base_to_reg(em, pool, sr, base_node) and
+        emit_native_analysis.is_pure_gp_no_clobber(pool, sr, index_node) {
+        if !emit_expr(inout em, pool, sr, rm, strings, index_node, inout diags) { return false }
+        if types.is_signed_int(sr.types, idx_ty) {
+            emit_native_model.emit_normalize_int_rax(inout em, sr.types, idx_ty)
+        }
+        if !proven {
+            let alen = sr.types.arrays[usize.from(types.payload_of(sr.types, base_ty))].length
+            if alen <= 0x7FFFFFFFu64 {
+                x86_64.cmp_ri64(inout em.cb, x86_64.RAX, i32.trunc(alen))
+            } else {
+                x86_64.mov_ri64(inout em.cb, x86_64.RDX, alen)
+                x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+            }
+            emit_native_model.emit_jcc_cold_oob(inout em, x86_64.CC_AE)
+        }
+        let (_, ab_reg) = try_emit_array_base_to_reg(inout em, pool, sr, base_node, x86_64.RCX)
+        rvsdg_native.emit_scaled_index_lea(inout em.cb, x86_64.RAX, ab_reg, x86_64.RAX, esz, 0)
+        return true
     }
 
     if ((bk == types.TK_STR) or (bk == types.TK_VIEW_SLICE) or (bk == types.TK_VEC) or
@@ -2312,6 +2499,52 @@ fn try_emit_float_index_load_to_xmm(
         }
         return 1
     }
+    if (bk == types.TK_ARRAY) and can_emit_array_base_to_reg(em, pool, sr, base_node) and
+        emit_native_analysis.is_pure_gp_no_clobber(pool, sr, index_node) {
+        if !emit_expr(inout em, pool, sr, rm, strings, index_node, inout diags) { return -1 }
+        let idx_ty_fa = emit_native_model.node_ty(sr, index_node)
+        if types.is_signed_int(sr.types, idx_ty_fa) {
+            emit_native_model.emit_normalize_int_rax(inout em, sr.types, idx_ty_fa)
+        }
+        if !proven {
+            let alen = sr.types.arrays[usize.from(types.payload_of(sr.types, base_ty))].length
+            if alen <= 0x7FFFFFFFu64 {
+                x86_64.cmp_ri64(inout em.cb, x86_64.RAX, i32.trunc(alen))
+            } else {
+                x86_64.mov_ri64(inout em.cb, x86_64.RDX, alen)
+                x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+            }
+            emit_native_model.emit_jcc_cold_oob(inout em, x86_64.CC_AE)
+        }
+        let (_, ab_reg) = try_emit_array_base_to_reg(inout em, pool, sr, base_node, x86_64.RCX)
+        if is_f32 {
+            x86_64.movss_xm_sib(inout em.cb, dst_xmm, ab_reg, x86_64.RAX, scale, 0)
+        } else {
+            x86_64.movsd_xm_sib(inout em.cb, dst_xmm, ab_reg, x86_64.RAX, scale, 0)
+        }
+        return 1
+    }
+    if ((bk == types.TK_VIEW_SLICE) or (bk == types.TK_VEC) or (bk == types.TK_TEMP_VEC)) and
+        can_emit_header_ptr_len(em, pool, sr, base_node) and
+        emit_native_analysis.is_pure_gp_no_clobber(pool, sr, index_node) {
+        if !emit_expr(inout em, pool, sr, rm, strings, index_node, inout diags) { return -1 }
+        let idx_ty_fh = emit_native_model.node_ty(sr, index_node)
+        if types.is_signed_int(sr.types, idx_ty_fh) {
+            emit_native_model.emit_normalize_int_rax(inout em, sr.types, idx_ty_fh)
+        }
+        let (_, hp_f, hl_f) = try_emit_header_ptr_len_or_reg(inout em, pool, sr, base_node, x86_64.RCX, x86_64.RDX, !proven)
+        if !proven {
+            x86_64.cmp_rr64(inout em.cb, x86_64.RAX, hl_f)
+            emit_native_model.emit_jcc_cold_oob(inout em, x86_64.CC_AE)
+        }
+        emit_native_model.record_struct_vec_dom_check(inout em, pool, sr, base_node, index_node)
+        if is_f32 {
+            x86_64.movss_xm_sib(inout em.cb, dst_xmm, hp_f, x86_64.RAX, scale, 0)
+        } else {
+            x86_64.movsd_xm_sib(inout em.cb, dst_xmm, hp_f, x86_64.RAX, scale, 0)
+        }
+        return 1
+    }
     0
 }
 
@@ -2967,7 +3200,14 @@ fn emit_binary_expr(
                 x86_64.mov_ri64(inout em.cb, x86_64.RAX, mask)
                 return true
             }
-            if (op == token.TOK_STAR_PERCENT) and emit_native_model.is_power_of_two_gt1_u64(cval_m) {
+            if (!is_signed) and (op == token.TOK_STAR) and (cval_m == 2u64) and
+                ((bits == 8u32) or (bits == 16u32) or (bits == 32u32) or (bits == 64u32)) {
+                if !emit_expr(inout em, pool, sr, rm, strings, lhs_node, inout diags) { return false }
+                emit_native_ops.emit_unsigned_checked_mul2_rax(inout em, bits, mask, no_ovf)
+                return true
+            }
+            if ((op == token.TOK_STAR_PERCENT) or ((op == token.TOK_STAR) and no_ovf)) and
+                emit_native_model.is_power_of_two_gt1_u64(cval_m) {
                 if !emit_expr(inout em, pool, sr, rm, strings, lhs_node, inout diags) { return false }
                 let sh = emit_native_model.ctz_u64_native(cval_m)
                 if bits == 64u32 {
@@ -3130,6 +3370,19 @@ fn emit_binary_expr(
             x86_64.mov_ri64_fast(inout em.cb, x86_64.RCX, cval)
         }
         .None => {
+            if (!is_signed) and (op == token.TOK_STAR) and
+                ((bits == 8u32) or (bits == 16u32) or (bits == 32u32) or (bits == 64u32)) {
+                match emit_native_model.try_eval_const_gp_em(em, pool, sr, strings, lhs_node) {
+                    .Some(lcv) => {
+                        if (lcv & mask) == 2u64 {
+                            if !emit_expr(inout em, pool, sr, rm, strings, rhs_node, inout diags) { return false }
+                            emit_native_ops.emit_unsigned_checked_mul2_rax(inout em, bits, mask, no_ovf)
+                            return true
+                        }
+                    }
+                    .None => {}
+                }
+            }
             let rreg = emit_native_model.local_reg_of(em, pool, sr, rhs_node)
             let lreg = emit_native_model.local_reg_of(em, pool, sr, lhs_node)
             if is_cmp and (lreg != emit_native_model.REG_NONE) and (rreg != emit_native_model.REG_NONE) {
@@ -8246,7 +8499,14 @@ fn emit_call_expr_inner(
             var direct_val = false
             var direct_const = false
             var direct_cv: u64 = 0u64
-            if (rreg_val != emit_native_model.REG_NONE) and emit_native_model.is_callee_saved_gp(rreg_val) {
+            let v_arg_is_simple = (v_arg != ast.INVALID_NODE) and
+                (((pool.kinds[usize.from(v_arg)] == ast.NODE_IDENT_EXPR) and (emit_native_model.node_tk(sr, v_arg) == sema.TGT_LOCAL)) or
+                    ((pool.kinds[usize.from(v_arg)] == ast.NODE_FIELD_EXPR) and (pool.a[usize.from(v_arg)] != ast.INVALID_NODE) and
+                        (pool.kinds[usize.from(pool.a[usize.from(v_arg)])] == ast.NODE_IDENT_EXPR) and
+                        (emit_native_model.node_tk(sr, pool.a[usize.from(v_arg)]) == sema.TGT_LOCAL)))
+            if (rreg_val != emit_native_model.REG_NONE) and
+                (emit_native_model.is_callee_saved_gp(rreg_val) or
+                    (v_arg_is_simple and ((rreg_val == x86_64.R10) or (rreg_val == x86_64.R8) or (rreg_val == x86_64.R9)))) {
                 direct_val = true
             } else {
                 match emit_native_model.try_eval_const_gp_em(em, pool, sr, strings, val_arg) {
@@ -8296,7 +8556,7 @@ fn emit_call_expr_inner(
             let val_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)
             x86_64.mov_mr64(inout em.cb, x86_64.RBP, val_slot, x86_64.RDX)
             x86_64.mov_ri32(inout em.cb, x86_64.RSI, u32.trunc(esz))
-            emit_native_model.call_label_preserving_xmm(inout em, rt.vec_push_slot)
+            emit_native_model.call_label_preserving_cold_gp_and_xmm(inout em, rt.vec_push_slot)
             x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, val_slot)
             emit_native_model.emit_store_scalar_gp(inout em, sr.types, et, x86_64.RAX, 0, x86_64.RDX)
             x86_64.bind_label(inout em.cb, done_lbl)
@@ -8313,9 +8573,9 @@ fn emit_call_expr_inner(
         x86_64.mov_ri64(inout em.cb, x86_64.RSI, esz)
         if pbuf_push != 0 {
             x86_64.lea_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, pbuf_push)
-            emit_native_model.call_label_preserving_xmm(inout em, rt.vec_push_slot_stack)
+            emit_native_model.call_label_preserving_cold_gp_and_xmm(inout em, rt.vec_push_slot_stack)
         } else {
-            emit_native_model.call_label_preserving_xmm(inout em, rt.vec_push_slot)
+            emit_native_model.call_label_preserving_cold_gp_and_xmm(inout em, rt.vec_push_slot)
         }
         x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RAX)
         x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, val_slot)
@@ -11086,7 +11346,8 @@ fn try_extract_struct_vec_index(
     }
     let base_n = pool.a[usize.from(id)]
     let idx_n = pool.b[usize.from(id)]
-    if !can_emit_header_ptr_len(em, pool, sr, base_n) {
+    if (base_n == ast.INVALID_NODE) or (pool.kinds[usize.from(base_n)] != ast.NODE_FIELD_EXPR) or
+        (!can_emit_header_ptr_len(em, pool, sr, base_n)) {
         return (false, 0u32, 0u32, 0, 0u32)
     }
     let bty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, base_n))
@@ -12439,6 +12700,20 @@ fn try_emit_direct_sib_index_store(
             emit_native_model.emit_sroa_load_field(inout em, blid, 0usize, x86_64.RCX)
             hp = x86_64.RCX
         }
+    } else if (bk == types.TK_ARRAY) and can_emit_array_base_to_reg(em, pool, sr, base_n) {
+        let (ok_a, ab_r) = try_emit_array_base_to_reg(inout em, pool, sr, base_n, x86_64.RCX)
+        if !ok_a { return false }
+        if !proven {
+            let alen = sr.types.arrays[usize.from(types.payload_of(sr.types, base_ty))].length
+            if alen <= 0x7FFFFFFFu64 {
+                x86_64.cmp_ri64(inout em.cb, idx_reg, i32.trunc(alen))
+            } else {
+                x86_64.mov_ri64(inout em.cb, x86_64.RDX, alen)
+                x86_64.cmp_rr64(inout em.cb, idx_reg, x86_64.RDX)
+            }
+            emit_native_model.emit_jcc_cold_oob(inout em, x86_64.CC_AE)
+        }
+        hp = ab_r
     } else if ((bk == types.TK_VEC) or (bk == types.TK_TEMP_VEC) or (bk == types.TK_VIEW_SLICE) or
         (bk == types.TK_STR) or (bk == types.TK_STRING) or (bk == types.TK_TEMP_STR)) and
         can_emit_header_ptr_len(em, pool, sr, base_n) {
@@ -13160,11 +13435,40 @@ fn emit_expr(
                 return true
             }
         }
-        // Direct SIB scalar GP load from non-SROA Vec/Slice/String without intermediate LEA.
+        // Direct SIB scalar GP load from non-SROA Array/Vec/Slice/String without intermediate LEA.
         if emit_native_model.is_scalar_gp(sr.types, ty) and (base_node != ast.INVALID_NODE) and
             (emit_native_model.node_tk(sr, base_node) != sema.TGT_TABLE_COL_FIELD) {
             let esz_ns = emit_native_model.type_size(sr.types, ty)
             let bk_ns = types.kind_of(sr.types, base_ty)
+            if ((esz_ns == 1u64) or (esz_ns == 2u64) or (esz_ns == 4u64) or (esz_ns == 8u64)) and
+                (bk_ns == types.TK_ARRAY) and can_emit_array_base_to_reg(em, pool, sr, base_node) {
+                let proven_a = emit_native_analysis.is_index_proven_in_bounds(em, pool, sr, rm, strings, id, base_node, index_node, base_ty)
+                let idx_reg_a = emit_native_model.local_reg_of(em, pool, sr, index_node)
+                if (idx_reg_a != emit_native_model.REG_NONE) or emit_native_analysis.is_pure_gp_no_clobber(pool, sr, index_node) {
+                    var use_idx_a = idx_reg_a
+                    if use_idx_a == emit_native_model.REG_NONE {
+                        if !emit_expr(inout em, pool, sr, rm, strings, index_node, inout diags) { return false }
+                        let idx_ty_a = emit_native_model.node_ty(sr, index_node)
+                        if types.is_signed_int(sr.types, idx_ty_a) {
+                            emit_native_model.emit_normalize_int_rax(inout em, sr.types, idx_ty_a)
+                        }
+                        use_idx_a = x86_64.RAX
+                    }
+                    if !proven_a {
+                        let alen = sr.types.arrays[usize.from(types.payload_of(sr.types, base_ty))].length
+                        if alen <= 0x7FFFFFFFu64 {
+                            x86_64.cmp_ri64(inout em.cb, use_idx_a, i32.trunc(alen))
+                        } else {
+                            x86_64.mov_ri64(inout em.cb, x86_64.RDX, alen)
+                            x86_64.cmp_rr64(inout em.cb, use_idx_a, x86_64.RDX)
+                        }
+                        emit_native_model.emit_jcc_cold_oob(inout em, x86_64.CC_AE)
+                    }
+                    let (_, ab_reg) = try_emit_array_base_to_reg(inout em, pool, sr, base_node, x86_64.RCX)
+                    emit_native_model.emit_load_scalar_gp_sib(inout em, sr.types, ty, x86_64.RAX, ab_reg, use_idx_a, u8.trunc(esz_ns), 0)
+                    return true
+                }
+            }
             if ((esz_ns == 1u64) or (esz_ns == 2u64) or (esz_ns == 4u64) or (esz_ns == 8u64)) and
                 ((bk_ns == types.TK_VEC) or (bk_ns == types.TK_TEMP_VEC) or (bk_ns == types.TK_VIEW_SLICE) or
                     (bk_ns == types.TK_STR) or (bk_ns == types.TK_STRING) or (bk_ns == types.TK_TEMP_STR)) and
@@ -18403,6 +18707,38 @@ fn emit_stmt_inner(
                     }
                     return true
                 }
+                // Direct SIB float store into SROA_SLICE: `buf[idx_reg] = pure_float_expr` with no LEA or spill.
+                if (pool.kinds[usize.from(lhs)] == ast.NODE_INDEX_EXPR) and
+                    (pool.a[usize.from(lhs)] != ast.INVALID_NODE) and
+                    (pool.kinds[usize.from(pool.a[usize.from(lhs)])] == ast.NODE_IDENT_EXPR) and
+                    (emit_native_model.node_tk(sr, pool.a[usize.from(lhs)]) == sema.TGT_LOCAL) and
+                    (emit_native_model.sroa_kind_of(em, emit_native_model.node_tgt(sr, pool.a[usize.from(lhs)])) == rvsdg_native.SROA_SLICE) and
+                    emit_native_analysis.is_pure_float_no_clobber(pool, sr, strings, rhs) {
+                    let base_n = pool.a[usize.from(lhs)]
+                    let idx_n = pool.b[usize.from(lhs)]
+                    let idx_reg_f = emit_native_model.local_reg_of(em, pool, sr, idx_n)
+                    if idx_reg_f != emit_native_model.REG_NONE {
+                        let blid = emit_native_model.node_tgt(sr, base_n)
+                        let base_ty_f = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, base_n))
+                        let proven_f = emit_native_analysis.is_index_proven_in_bounds(em, pool, sr, rm, strings, lhs, base_n, idx_n, base_ty_f)
+                        if !proven_f {
+                            emit_native_model.emit_sroa_cmp_len(inout em, blid, idx_reg_f)
+                            emit_native_model.emit_jcc_cold_oob(inout em, x86_64.CC_AE)
+                        }
+                        if !emit_expr(inout em, pool, sr, rm, strings, rhs, inout diags) { return false }
+                        var breg = emit_native_model.sroa_reg_of(em, blid, 0usize)
+                        if breg == emit_native_model.REG_NONE {
+                            emit_native_model.emit_sroa_load_field(inout em, blid, 0usize, x86_64.RCX)
+                            breg = x86_64.RCX
+                        }
+                        if types.kind_of(sr.types, lty) == types.TK_F32 {
+                            x86_64.movss_mx_sib(inout em.cb, breg, idx_reg_f, 4u8, 0, x86_64.XMM0)
+                        } else {
+                            x86_64.movsd_mx_sib(inout em.cb, breg, idx_reg_f, 8u8, 0, x86_64.XMM0)
+                        }
+                        return true
+                    }
+                }
             }
         }
         if emit_native_model.is_scalar_gp(sr.types, lty) {
@@ -18446,6 +18782,45 @@ fn emit_stmt_inner(
                     emit_native_model.emit_store_scalar_gp(inout em, sr.types, lty, x86_64.RAX, 0, x86_64.RDX)
                     return true
                 }
+            }
+        }
+        // Zero-spill LHS address paths for non-drop scalar stores with pure, non-clobbering RHS.
+        if !types.needs_drop(sr.types, lty) {
+            if emit_native_model.is_scalar_float(sr.types, lty) and
+                emit_native_analysis.is_gp_free_float_expr(em, pool, sr, rhs) {
+                if !emit_place_addr(inout em, pool, sr, rm, strings, lhs, inout diags) { return false }
+                if !emit_expr(inout em, pool, sr, rm, strings, rhs, inout diags) { return false }
+                if types.kind_of(sr.types, lty) == types.TK_F32 {
+                    x86_64.movss_mx(inout em.cb, x86_64.RAX, 0, x86_64.XMM0)
+                } else {
+                    x86_64.movsd_mx(inout em.cb, x86_64.RAX, 0, x86_64.XMM0)
+                }
+                return true
+            }
+            let pure_rhs_reg_safe = (emit_native_model.is_scalar_gp(sr.types, lty) and
+                emit_native_analysis.is_pure_gp_no_clobber(pool, sr, rhs)) or
+                (emit_native_model.is_scalar_float(sr.types, lty) and
+                    emit_native_analysis.is_pure_float_no_clobber(pool, sr, strings, rhs))
+            if pure_rhs_reg_safe and (Vec.len(em.cur_unused_caller_gp) > 0usize) {
+                if !emit_place_addr(inout em, pool, sr, rm, strings, lhs, inout diags) { return false }
+                let un_n = Vec.len(em.cur_unused_caller_gp)
+                var pick_i = un_n - 1usize
+                for ui in 0usize..un_n {
+                    if em.cur_unused_caller_gp[ui] == x86_64.R11 {
+                        pick_i = ui
+                        break
+                    }
+                }
+                let addr_reg = em.cur_unused_caller_gp[pick_i]
+                em.cur_unused_caller_gp[pick_i] = em.cur_unused_caller_gp[un_n - 1usize]
+                let _ = Vec.pop(inout em.cur_unused_caller_gp)
+                x86_64.mov_rr64(inout em.cb, addr_reg, x86_64.RAX)
+                let rhs_ok = emit_move_or_expr(inout em, pool, sr, rm, strings, rhs, inout diags)
+                Vec.push(inout em.cur_unused_caller_gp, addr_reg)
+                if !rhs_ok { return false }
+                if emit_native_model.node_ty(sr, rhs) == types.TY_NEVER { return true }
+                emit_native_model.emit_store_result_to_addr(inout em, sr.types, lty, addr_reg)
+                return true
             }
         }
         let dst_ptr_slot = emit_native_model.alloc_slot(inout em, 8u64, 8u64)

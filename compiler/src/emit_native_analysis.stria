@@ -1490,6 +1490,38 @@ pub fn is_trap_free_pure_gp(in pool: ast.AstPool, in sr: sema.SemaResult, id: u3
     false
 }
 
+fn is_simple_index_base_no_clobber(in pool: ast.AstPool, in sr: sema.SemaResult, base_n: u32) -> bool {
+    if base_n == ast.INVALID_NODE { return false }
+    let bi = usize.from(base_n)
+    let bnk = pool.kinds[bi]
+    let bty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, base_n))
+    let bk = types.kind_of(sr.types, bty)
+    if (bk != types.TK_ARRAY) and (bk != types.TK_VIEW_SLICE) and (bk != types.TK_STR) and
+        (bk != types.TK_VEC) and (bk != types.TK_TEMP_VEC) and (bk != types.TK_STRING) and (bk != types.TK_TEMP_STR) {
+        return false
+    }
+    if bnk == ast.NODE_IDENT_EXPR {
+        return emit_native_model.node_tk(sr, base_n) == sema.TGT_LOCAL
+    }
+    if bnk == ast.NODE_FIELD_EXPR {
+        let btk = emit_native_model.node_tk(sr, base_n)
+        if (btk == sema.TGT_CONST) or (btk == sema.TGT_TABLE_COL_FIELD) or (btk == sema.TGT_SIMD_SWIZZLE) or (btk == sema.TGT_SIMD_LANE) {
+            return false
+        }
+        let root = pool.a[bi]
+        return (root != ast.INVALID_NODE) and (pool.kinds[usize.from(root)] == ast.NODE_IDENT_EXPR) and
+            (emit_native_model.node_tk(sr, root) == sema.TGT_LOCAL)
+    }
+    false
+}
+
+fn is_folded_const_node(in sr: sema.SemaResult, id: u32) -> bool {
+    let cid = usize.from(emit_native_model.node_tgt(sr, id))
+    if cid >= Vec.len(sr.consts) { return false }
+    let vid = usize.from(sr.consts[cid].val_idx)
+    (vid < Vec.len(sr.const_vals)) and (sr.const_vals[vid].kind != sema.CV_INVALID)
+}
+
 // Returns true when id is a call-free, non-mutating scalar GP expression that defines no locals
 // and never clobbers caller-saved GP registers outside RAX/RCX/RDX.
 pub fn is_pure_gp_no_clobber(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) -> bool {
@@ -1501,19 +1533,32 @@ pub fn is_pure_gp_no_clobber(in pool: ast.AstPool, in sr: sema.SemaResult, id: u
     if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_EMBED_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) { return true }
     if nk == ast.NODE_IDENT_EXPR {
         let tk = emit_native_model.node_tk(sr, id)
-        return (tk == sema.TGT_LOCAL) or (tk == sema.TGT_CONST) or (tk == sema.TGT_CONST_PARAM)
+        if tk == sema.TGT_CONST { return is_folded_const_node(sr, id) }
+        return (tk == sema.TGT_LOCAL) or (tk == sema.TGT_CONST_PARAM)
     }
     if nk == ast.NODE_UNARY_EXPR {
         return is_pure_gp_no_clobber(pool, sr, pool.a[idx])
     }
     if nk == ast.NODE_FIELD_EXPR {
+        let ftk = emit_native_model.node_tk(sr, id)
+        if ftk == sema.TGT_CONST { return is_folded_const_node(sr, id) }
+        if (ftk == sema.TGT_NUMERIC_CONST) or (ftk == sema.TGT_ENUM_VARIANT) {
+            return true
+        }
+        if (ftk == sema.TGT_TABLE_COL_FIELD) or (ftk == sema.TGT_SIMD_SWIZZLE) or (ftk == sema.TGT_SIMD_LANE) {
+            return false
+        }
         let base = pool.a[idx]
         return (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_IDENT_EXPR) and
             (emit_native_model.node_tk(sr, base) == sema.TGT_LOCAL)
     }
+    if nk == ast.NODE_INDEX_EXPR {
+        return is_simple_index_base_no_clobber(pool, sr, pool.a[idx]) and
+            is_pure_gp_no_clobber(pool, sr, pool.b[idx])
+    }
     if nk == ast.NODE_BINARY_EXPR {
         let op = u8.trunc(pool.c[idx])
-        let ok_op = (op == token.TOK_PLUS) or (op == token.TOK_MINUS) or
+        let ok_op = (op == token.TOK_PLUS) or (op == token.TOK_MINUS) or (op == token.TOK_STAR) or
             (op == token.TOK_PLUS_PERCENT) or (op == token.TOK_MINUS_PERCENT) or (op == token.TOK_STAR_PERCENT) or
             (op == token.TOK_PLUS_PIPE) or (op == token.TOK_MINUS_PIPE) or
             (op == token.TOK_AMP) or (op == token.TOK_PIPE) or (op == token.TOK_CARET) or
@@ -1534,6 +1579,88 @@ pub fn is_pure_gp_no_clobber(in pool: ast.AstPool, in sr: sema.SemaResult, id: u
                 return (ae != ast.INVALID_NODE) and (pool.kinds[usize.from(ae)] == ast.NODE_IDENT_EXPR) and
                     (emit_native_model.node_tk(sr, ae) == sema.TGT_LOCAL)
             }
+        }
+    }
+    false
+}
+
+// Returns true when id is a pure scalar float expression whose evaluation touches zero GP registers.
+pub fn is_gp_free_float_expr(in em: emit_native_model.NativeEmitter, in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) -> bool {
+    if id == ast.INVALID_NODE { return false }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    let ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, id))
+    if !emit_native_model.is_scalar_float(sr.types, ty) { return false }
+    if nk == ast.NODE_LITERAL_EXPR { return true }
+    if nk == ast.NODE_IDENT_EXPR {
+        if emit_native_model.node_tk(sr, id) == sema.TGT_LOCAL {
+            let lid = emit_native_model.node_tgt(sr, id)
+            let li = usize.from(lid)
+            return (li < Vec.len(em.local_is_ptr)) and (em.local_is_ptr[li] == 0u8)
+        }
+        return false
+    }
+    if nk == ast.NODE_BINARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        let ok_op = (op == token.TOK_PLUS) or (op == token.TOK_MINUS) or (op == token.TOK_STAR) or (op == token.TOK_SLASH)
+        return ok_op and is_gp_free_float_expr(em, pool, sr, pool.a[idx]) and is_gp_free_float_expr(em, pool, sr, pool.b[idx])
+    }
+    false
+}
+
+// Returns true when id is a call-free, non-mutating scalar float expression that defines no locals
+// and never clobbers caller-saved GP registers outside RAX/RCX/RDX.
+pub fn is_pure_float_no_clobber(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+) -> bool {
+    if id == ast.INVALID_NODE { return false }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    let ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, id))
+    if !emit_native_model.is_scalar_float(sr.types, ty) { return false }
+    if nk == ast.NODE_LITERAL_EXPR { return true }
+    if nk == ast.NODE_IDENT_EXPR {
+        let tk = emit_native_model.node_tk(sr, id)
+        if tk == sema.TGT_CONST { return is_folded_const_node(sr, id) }
+        return tk == sema.TGT_LOCAL
+    }
+    if nk == ast.NODE_UNARY_EXPR {
+        return (u8.trunc(pool.c[idx]) == token.TOK_MINUS) and is_pure_float_no_clobber(pool, sr, strings, pool.a[idx])
+    }
+    if nk == ast.NODE_FIELD_EXPR {
+        let ftk = emit_native_model.node_tk(sr, id)
+        if ftk == sema.TGT_CONST { return is_folded_const_node(sr, id) }
+        if (ftk == sema.TGT_TABLE_COL_FIELD) or (ftk == sema.TGT_SIMD_SWIZZLE) or (ftk == sema.TGT_SIMD_LANE) {
+            return false
+        }
+        let base = pool.a[idx]
+        return (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_IDENT_EXPR) and
+            (emit_native_model.node_tk(sr, base) == sema.TGT_LOCAL)
+    }
+    if nk == ast.NODE_INDEX_EXPR {
+        return is_simple_index_base_no_clobber(pool, sr, pool.a[idx]) and
+            is_pure_gp_no_clobber(pool, sr, pool.b[idx])
+    }
+    if nk == ast.NODE_BINARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        let ok_op = (op == token.TOK_PLUS) or (op == token.TOK_MINUS) or (op == token.TOK_STAR) or (op == token.TOK_SLASH)
+        return ok_op and is_pure_float_no_clobber(pool, sr, strings, pool.a[idx]) and
+            is_pure_float_no_clobber(pool, sr, strings, pool.b[idx])
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = emit_native_model.node_tk(sr, id)
+        if (tk == sema.TGT_BUILTIN_CAST_FROM) or (tk == sema.TGT_BUILTIN_CAST_TRUNC) {
+            if pool.b[idx] == 1u32 {
+                let ae = pool.a[usize.from(emit_native_model.list_item(pool, pool.a[idx], 0u32))]
+                return is_pure_gp_no_clobber(pool, sr, ae) or is_pure_float_no_clobber(pool, sr, strings, ae)
+            }
+        }
+        if (tk == sema.TGT_FLOAT_OP) and (pool.b[idx] == 1u32) and (captures.callee_method_name(pool, strings, id) == "sqrt") {
+            let ae = pool.a[usize.from(emit_native_model.list_item(pool, pool.a[idx], 0u32))]
+            return is_pure_float_no_clobber(pool, sr, strings, ae)
         }
     }
     false
