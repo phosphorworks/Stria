@@ -1251,6 +1251,9 @@ pub fn mix_deferred(a: i32, b: i32) -> i32 {
     staticMain +=
         "    let cb = CFn.from_fn(cb_add)\n"
         "    assert(!CFn.is_null(cb))\n"
+        "    let factor: i32 = 3\n"
+        "    let cl = |v: i32| -> i32 { (v *% factor) +% sum }\n"
+        "    let cl_val = cl(7)\n"
         "    var v = Vec.[i32].new()\n"
         "    Vec.push(inout v, sum)\n"
         "    Vec.push(inout v, sum +% 7)\n"
@@ -1260,7 +1263,7 @@ pub fn mix_deferred(a: i32, b: i32) -> i32 {
         "        let t = Scope.spawn(inout s, par || -> i32 needs Alloc { work_0(5) +% work_23(9) })\n"
         "        spawned = Task.join(move t)\n"
         "    }\n"
-        "    let out = String.fmt(\"static={} {} {}\", v[0usize], v[1usize], spawned)\n"
+        "    let out = String.fmt(\"static={} {} {} {}\", v[0usize], v[1usize], spawned, cl_val)\n"
         "    io.println(String.as_str(out))\n"
         "    0\n"
         "}\n";
