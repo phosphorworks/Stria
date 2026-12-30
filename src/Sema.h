@@ -319,6 +319,8 @@ enum class TargetKind : uint16_t {
     CFnFromAddr,
     CFnFromFn,
     CFnCall,
+    MatrixNew,
+    MatrixDiag,
 };
 
 enum class GpuMathOp : uint8_t {
@@ -363,6 +365,30 @@ enum class GpuMathOp : uint8_t {
     Dpdx,
     Dpdy,
     Fwidth,
+    Transpose,
+    Determinant,
+    Inverse,
+    Clz,
+    Ctz,
+    Popcnt,
+    ReverseBits,
+    BitfieldExtract,
+    BitfieldInsert,
+    PackUnorm4x8,
+    UnpackUnorm4x8,
+    PackSnorm4x8,
+    UnpackSnorm4x8,
+    PackUnorm2x16,
+    UnpackUnorm2x16,
+    PackSnorm2x16,
+    UnpackSnorm2x16,
+    PackHalf2x16,
+    UnpackHalf2x16,
+    Select,
+    Any,
+    All,
+    IsNan,
+    IsInf,
 };
 
 enum class GpuAtomicOp : uint8_t {

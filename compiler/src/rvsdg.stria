@@ -121,6 +121,12 @@ pub const OP_SAMPLER_QUERY_LEVELS: u16 = 91u16
 pub const OP_SAMPLER_SAMPLE_COMPARE: u16 = 92u16
 pub const OP_SAMPLER_SAMPLE_COMPARE_LOD: u16 = 93u16
 pub const OP_SAMPLER_GATHER_COMPARE: u16 = 94u16
+pub const OP_MAT_CONSTRUCT: u16 = 95u16
+pub const OP_MAT_DIAG: u16 = 96u16
+pub const OP_MAT_MUL: u16 = 97u16
+pub const OP_MAT_VEC_MUL: u16 = 98u16
+pub const OP_VEC_MAT_MUL: u16 = 99u16
+pub const OP_MAT_SCALE: u16 = 100u16
 
 // Node flags.
 pub const FLAG_PURE: u8 = 1u8
@@ -416,6 +422,12 @@ pub fn op_name(op: u16) -> Str {
     if op == OP_ARRAY_CONSTRUCT { return "ArrayConstruct" }
     if op == OP_SIMD_CONSTRUCT { return "SimdConstruct" }
     if op == OP_SIMD_SPLAT { return "SimdSplat" }
+    if op == OP_MAT_CONSTRUCT { return "MatConstruct" }
+    if op == OP_MAT_DIAG { return "MatDiag" }
+    if op == OP_MAT_MUL { return "MatMul" }
+    if op == OP_MAT_VEC_MUL { return "MatVecMul" }
+    if op == OP_VEC_MAT_MUL { return "VecMatMul" }
+    if op == OP_MAT_SCALE { return "MatScale" }
     if op == OP_FIELD_PROJ { return "FieldProj" }
     if op == OP_TUPLE_PROJ { return "TupleProj" }
     if op == OP_SIMD_LANE { return "SimdLane" }
@@ -752,7 +764,7 @@ fn unwind_local_ssa(inout b: Builder, mark: usize) {
 fn builder_fp_flags(in b: Builder, in tp: types.TypePool, ty: u32) -> u8 {
     var f = FLAG_PURE
     if b.exact_fp {
-        if types.is_float(tp, ty) {
+        if types.is_float(tp, ty) or types.is_matrix(tp, ty) {
             f = f | FLAG_NO_CONTRACTION
         } else if types.is_simd_vec(tp, ty) {
             let elem = tp.simd_vecs[usize.from(types.payload_of(tp, ty))].elem
@@ -1574,7 +1586,7 @@ fn lower_expr(
         let op = u8.trunc(pool.c[ni])
         let lhs_node = pool.a[ni]
         let rhs_node = pool.b[ni]
-        if (op == token.TOK_KW_AND) or (op == token.TOK_KW_OR) {
+        if ((op == token.TOK_KW_AND) or (op == token.TOK_KW_OR)) and (ty == types.TY_BOOL) {
             let lv = lower_expr(inout b, inout g, pool, strings, sr, region, lhs_node)
             if lv == INVALID_NODE { return INVALID_NODE }
             let gamma_reg = add_region(inout g, REG_GAMMA, region, INVALID_NODE)
@@ -1628,11 +1640,30 @@ fn lower_expr(
         if (lv == INVALID_NODE) or (rv == INVALID_NODE) { return INVALID_NODE }
         let lt = sr.node_types[usize.from(lhs_node)]
         let rt = sr.node_types[usize.from(rhs_node)]
+        if (op == token.TOK_STAR) and (types.is_matrix(sr.types, lt) or types.is_matrix(sr.types, rt)) {
+            if types.is_matrix(sr.types, lt) and types.is_matrix(sr.types, rt) {
+                return add_node_2(inout g, region, OP_MAT_MUL, ty, sp, id, lv, rv, 0u64, 0u32, 0u32, builder_fp_flags(b, sr.types, ty))
+            }
+            if types.is_matrix(sr.types, lt) and types.is_simd_vec(sr.types, rt) {
+                return add_node_2(inout g, region, OP_MAT_VEC_MUL, ty, sp, id, lv, rv, 0u64, 0u32, 0u32, builder_fp_flags(b, sr.types, ty))
+            }
+            if types.is_simd_vec(sr.types, lt) and types.is_matrix(sr.types, rt) {
+                return add_node_2(inout g, region, OP_VEC_MAT_MUL, ty, sp, id, lv, rv, 0u64, 0u32, 0u32, builder_fp_flags(b, sr.types, ty))
+            }
+            if types.is_matrix(sr.types, lt) {
+                return add_node_2(inout g, region, OP_MAT_SCALE, ty, sp, id, lv, rv, 0u64, 0u32, 0u32, builder_fp_flags(b, sr.types, ty))
+            }
+            return add_node_2(inout g, region, OP_MAT_SCALE, ty, sp, id, rv, lv, 0u64, 0u32, 0u32, builder_fp_flags(b, sr.types, ty))
+        }
         if (op == token.TOK_STAR) and types.is_simd_vec(sr.types, lt) and (!types.is_simd_vec(sr.types, rt)) {
             return add_node_2(inout g, region, OP_SIMD_SCALE, ty, sp, id, lv, rv, 0u64, 0u32, 0u32, builder_fp_flags(b, sr.types, ty))
         }
         if (op == token.TOK_STAR) and (!types.is_simd_vec(sr.types, lt)) and types.is_simd_vec(sr.types, rt) {
             return add_node_2(inout g, region, OP_SIMD_SCALE, ty, sp, id, rv, lv, 0u64, 0u32, 0u32, builder_fp_flags(b, sr.types, ty))
+        }
+        if types.is_bool_vec(sr.types, ty) and ((op == token.TOK_AMP) or (op == token.TOK_PIPE)) {
+            let bro = if op == token.TOK_AMP { OP_LOG_AND } else { OP_LOG_OR }
+            return add_node_2(inout g, region, bro, ty, sp, id, lv, rv, 0u64, 0u32, 0u32, FLAG_PURE)
         }
         var rop = OP_INVALID
         if op == token.TOK_PLUS { rop = OP_ADD }
@@ -1656,6 +1687,8 @@ fn lower_expr(
         else if op == token.TOK_LT_EQ { rop = OP_LE }
         else if op == token.TOK_GT { rop = OP_GT }
         else if op == token.TOK_GT_EQ { rop = OP_GE }
+        else if op == token.TOK_KW_AND { rop = OP_LOG_AND }
+        else if op == token.TOK_KW_OR { rop = OP_LOG_OR }
         else {
             return add_node_3(inout g, region, OP_OPAQUE_EXPR, ty, sp, id, b.state, lv, rv, 0u64, 0u32, 0u32, 0u8)
         }
@@ -2068,6 +2101,27 @@ fn lower_call_expr(
         let is_deriv = (target == sema.GPU_MATH_DPDX) or (target == sema.GPU_MATH_DPDY) or (target == sema.GPU_MATH_FWIDTH)
         let gflags = if is_deriv { 0u8 } else { builder_fp_flags(b, sr.types, ty) }
         return add_node(inout g, region, OP_GPU_MATH, ty, sp, id, Vec.as_slice(arg_vals), 0u64, target, 0u32, gflags)
+    }
+    if tk == sema.TGT_MATRIX_NEW {
+        return add_node(inout g, region, OP_MAT_CONSTRUCT, ty, sp, id, Vec.as_slice(arg_vals), 0u64, 0u32, 0u32, FLAG_PURE)
+    }
+    if tk == sema.TGT_MATRIX_DIAG {
+        return add_node(inout g, region, OP_MAT_DIAG, ty, sp, id, Vec.as_slice(arg_vals), 0u64, 0u32, 0u32, FLAG_PURE)
+    }
+    if tk == sema.TGT_INT_BIT_OP {
+        let mn = callee_method_name(pool, strings, id)
+        if mn == "clz" {
+            return add_node(inout g, region, OP_GPU_MATH, ty, sp, id, Vec.as_slice(arg_vals), 0u64, sema.GPU_MATH_CLZ, 0u32, FLAG_PURE)
+        }
+        if mn == "ctz" {
+            return add_node(inout g, region, OP_GPU_MATH, ty, sp, id, Vec.as_slice(arg_vals), 0u64, sema.GPU_MATH_CTZ, 0u32, FLAG_PURE)
+        }
+        if mn == "popcnt" {
+            return add_node(inout g, region, OP_GPU_MATH, ty, sp, id, Vec.as_slice(arg_vals), 0u64, sema.GPU_MATH_POPCNT, 0u32, FLAG_PURE)
+        }
+        if mn == "reverse_bits" {
+            return add_node(inout g, region, OP_GPU_MATH, ty, sp, id, Vec.as_slice(arg_vals), 0u64, sema.GPU_MATH_REVERSE_BITS, 0u32, FLAG_PURE)
+        }
     }
     if tk == sema.TGT_GPU_DISCARD {
         let dn = add_node_1(inout g, region, OP_GPU_DISCARD, types.TY_UNIT, sp, id, b.state, 0u64, 0u32, 0u32, 0u8)

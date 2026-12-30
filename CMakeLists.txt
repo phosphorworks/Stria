@@ -296,6 +296,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/SpirvComputeSyncTest.cpp
         tests/SpirvImagesModesBuiltinsTest.cpp
         tests/SpirvTexturesArraysTest.cpp
+        tests/SpirvMatricesOpsTest.cpp
         tests/SelfHostFrontendTest.cpp
         tests/SelfHostSemaTest.cpp
         tests/SelfHostBootstrapTest.cpp

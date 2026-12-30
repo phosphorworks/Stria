@@ -469,6 +469,13 @@ TEST(LspServerTest, BuiltinTypeReceiverAndImplDotCompletions)
         {45, "Sampler2DShadow."},
         {46, "Texture"},
         {47, "Sampler"},
+        {48, "mat2."},
+        {49, "mat3."},
+        {50, "mat4."},
+        {51, "mat"},
+        {52, "boolx"},
+        {53, "i32x"},
+        {54, "u32x"},
     };
 
     int64_t ver = 2;
@@ -650,7 +657,31 @@ TEST(LspServerTest, BuiltinTypeReceiverAndImplDotCompletions)
                                "cross",
                                "reflect",
                                "refract",
-                               "face_forward"}) {
+                               "face_forward",
+                               "transpose",
+                               "determinant",
+                               "inverse",
+                               "clz",
+                               "ctz",
+                               "popcnt",
+                               "reverse_bits",
+                               "bitfield_extract",
+                               "bitfield_insert",
+                               "pack_unorm4x8",
+                               "unpack_unorm4x8",
+                               "pack_snorm4x8",
+                               "unpack_snorm4x8",
+                               "pack_unorm2x16",
+                               "unpack_unorm2x16",
+                               "pack_snorm2x16",
+                               "unpack_snorm2x16",
+                               "pack_half2x16",
+                               "unpack_half2x16",
+                               "select",
+                               "any",
+                               "all",
+                               "isnan",
+                               "isinf"}) {
         EXPECT_TRUE(hasCompletionLabel(msgs, 38, m)) << "gpu. missing: " << m;
     }
     for (std::string_view m :
@@ -679,6 +710,22 @@ TEST(LspServerTest, BuiltinTypeReceiverAndImplDotCompletions)
     for (std::string_view t :
          {"Sampler", "Sampler2D", "Sampler2DArray", "Sampler3D", "SamplerCube", "Sampler2DShadow"}) {
         EXPECT_TRUE(hasCompletionLabel(msgs, 47, t)) << "top-level completion missing: " << t;
+    }
+    for (int64_t mid : {48, 49, 50}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, mid, "new")) << "matN. missing new for id " << mid;
+        EXPECT_TRUE(hasCompletionLabel(msgs, mid, "diag")) << "matN. missing diag for id " << mid;
+    }
+    for (std::string_view t : {"mat2", "mat3", "mat4"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 51, t)) << "top-level completion missing: " << t;
+    }
+    for (std::string_view t : {"boolx2", "boolx3", "boolx4"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 52, t)) << "top-level completion missing: " << t;
+    }
+    for (std::string_view t : {"i32x2", "i32x3", "i32x4"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 53, t)) << "top-level completion missing: " << t;
+    }
+    for (std::string_view t : {"u32x2", "u32x3", "u32x4"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 54, t)) << "top-level completion missing: " << t;
     }
 }
 
@@ -1495,9 +1542,24 @@ TEST(LspServerTest, SelfHostShaderGpuAndSamplerCompletionParity)
         std::string line;
     };
     const std::vector<ShaderProbe> probes = {
-        {10, "Shader."},          {11, "gpu."},       {12, "Sampler2D."}, {13, "Sampler2DArray."},
-        {14, "StorageImage2D."},  {15, "Texture2D."}, {16, "Sampler3D."}, {17, "SamplerCube."},
-        {18, "Sampler2DShadow."}, {19, "Texture"},    {20, "Sampler"},
+        {10, "Shader."},
+        {11, "gpu."},
+        {12, "Sampler2D."},
+        {13, "Sampler2DArray."},
+        {14, "StorageImage2D."},
+        {15, "Texture2D."},
+        {16, "Sampler3D."},
+        {17, "SamplerCube."},
+        {18, "Sampler2DShadow."},
+        {19, "Texture"},
+        {20, "Sampler"},
+        {21, "mat2."},
+        {22, "mat3."},
+        {23, "mat4."},
+        {24, "mat"},
+        {25, "boolx"},
+        {26, "i32x"},
+        {27, "u32x"},
     };
     int64_t ver = 2;
     for (const auto& p : probes) {
@@ -1640,7 +1702,31 @@ TEST(LspServerTest, SelfHostShaderGpuAndSamplerCompletionParity)
                                "log2",
                                "inverse_sqrt",
                                "radians",
-                               "degrees"}) {
+                               "degrees",
+                               "transpose",
+                               "determinant",
+                               "inverse",
+                               "clz",
+                               "ctz",
+                               "popcnt",
+                               "reverse_bits",
+                               "bitfield_extract",
+                               "bitfield_insert",
+                               "pack_unorm4x8",
+                               "unpack_unorm4x8",
+                               "pack_snorm4x8",
+                               "unpack_snorm4x8",
+                               "pack_unorm2x16",
+                               "unpack_unorm2x16",
+                               "pack_snorm2x16",
+                               "unpack_snorm2x16",
+                               "pack_half2x16",
+                               "unpack_half2x16",
+                               "select",
+                               "any",
+                               "all",
+                               "isnan",
+                               "isinf"}) {
         EXPECT_TRUE(hasCompletionLabel(msgs, 11, m)) << "selfhost gpu. missing: " << m;
     }
     for (std::string_view m :
@@ -1669,6 +1755,22 @@ TEST(LspServerTest, SelfHostShaderGpuAndSamplerCompletionParity)
     for (std::string_view t :
          {"Sampler", "Sampler2D", "Sampler2DArray", "Sampler3D", "SamplerCube", "Sampler2DShadow"}) {
         EXPECT_TRUE(hasCompletionLabel(msgs, 20, t)) << "selfhost top-level completion missing: " << t;
+    }
+    for (int64_t mid : {21, 22, 23}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, mid, "new")) << "selfhost matN. missing new for id " << mid;
+        EXPECT_TRUE(hasCompletionLabel(msgs, mid, "diag")) << "selfhost matN. missing diag for id " << mid;
+    }
+    for (std::string_view t : {"mat2", "mat3", "mat4"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 24, t)) << "selfhost top-level completion missing: " << t;
+    }
+    for (std::string_view t : {"boolx2", "boolx3", "boolx4"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 25, t)) << "selfhost top-level completion missing: " << t;
+    }
+    for (std::string_view t : {"i32x2", "i32x3", "i32x4"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 26, t)) << "selfhost top-level completion missing: " << t;
+    }
+    for (std::string_view t : {"u32x2", "u32x3", "u32x4"}) {
+        EXPECT_TRUE(hasCompletionLabel(msgs, 27, t)) << "selfhost top-level completion missing: " << t;
     }
 }
 #endif

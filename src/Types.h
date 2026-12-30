@@ -61,6 +61,9 @@ inline constexpr TypeId kSamplerType = 41;
 inline constexpr TypeId kSampler3DType = 42;
 inline constexpr TypeId kSamplerCubeType = 43;
 inline constexpr TypeId kSampler2DShadowType = 44;
+inline constexpr TypeId kMat2Type = 45;
+inline constexpr TypeId kMat3Type = 46;
+inline constexpr TypeId kMat4Type = 47;
 
 enum class TypeKind : uint8_t {
     Error = 0,
@@ -132,6 +135,9 @@ enum class TypeKind : uint8_t {
     Sampler3D,
     SamplerCube,
     Sampler2DShadow,
+    Mat2,
+    Mat3,
+    Mat4,
     Uniform,
     CFn,
 };
@@ -381,6 +387,7 @@ struct FieldLayout
     uint64_t align = 1;
     uint64_t arrayStride = 0;
     bool isStridedStd140Array = false;
+    bool isStridedStd140Matrix = false;
 };
 
 struct StructLayout
@@ -413,6 +420,9 @@ public:
     bool isBitUInt(TypeId id) const;
     uint8_t bitUIntBits(TypeId id) const;
     bool isSimdVec(TypeId id) const;
+    bool isBoolVec(TypeId id) const;
+    bool isMatrix(TypeId id) const;
+    uint32_t matrixDim(TypeId id) const;
     static bool isValidSimdElem(TypeKind k);
     static bool isValidSimdLanes(uint32_t lanes);
     bool isValidSimd(TypeId elem, uint32_t lanes) const;

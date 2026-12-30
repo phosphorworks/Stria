@@ -197,6 +197,18 @@ const char* rvsdgOpName(RvsdgOp op)
         return "SimdConstruct";
     case RvsdgOp::SimdSplat:
         return "SimdSplat";
+    case RvsdgOp::MatConstruct:
+        return "MatConstruct";
+    case RvsdgOp::MatDiag:
+        return "MatDiag";
+    case RvsdgOp::MatMul:
+        return "MatMul";
+    case RvsdgOp::MatVecMul:
+        return "MatVecMul";
+    case RvsdgOp::VecMatMul:
+        return "VecMatMul";
+    case RvsdgOp::MatScale:
+        return "MatScale";
     case RvsdgOp::FieldProj:
         return "FieldProj";
     case RvsdgOp::TupleProj:
@@ -713,7 +725,7 @@ private:
     {
         uint8_t f = kRvsdgFlagPure;
         if (m_exactFp
-            && (m_sema.types.isFloat(ty)
+            && (m_sema.types.isFloat(ty) || m_sema.types.isMatrix(ty)
                 || (m_sema.types.isSimdVec(ty) && m_sema.types.isFloat(m_sema.types.simdVecInfo(ty).elem)))) {
             f |= kRvsdgFlagNoContraction;
         }
@@ -1335,7 +1347,7 @@ private:
             const auto op = static_cast<TokenKind>(m_ast.c[id]);
             const NodeId lhsNode = m_ast.a[id];
             const NodeId rhsNode = m_ast.b[id];
-            if (op == TokenKind::KwAnd || op == TokenKind::KwOr) {
+            if ((op == TokenKind::KwAnd || op == TokenKind::KwOr) && ty == kBoolType) {
                 const RvsdgNodeId lv = lowerExpr(region, lhsNode);
                 if (lv == kInvalidRvsdgNode) {
                     return kInvalidRvsdgNode;
@@ -1396,11 +1408,30 @@ private:
             }
             const TypeId lt = m_sema.nodeTypes[lhsNode];
             const TypeId rt = m_sema.nodeTypes[rhsNode];
+            if (op == TokenKind::Star && (m_sema.types.isMatrix(lt) || m_sema.types.isMatrix(rt))) {
+                if (m_sema.types.isMatrix(lt) && m_sema.types.isMatrix(rt)) {
+                    return m_graph.addNode(region, RvsdgOp::MatMul, ty, sp, id, {lv, rv}, 0, 0, 0, fpFlags(ty));
+                }
+                if (m_sema.types.isMatrix(lt) && m_sema.types.isSimdVec(rt)) {
+                    return m_graph.addNode(region, RvsdgOp::MatVecMul, ty, sp, id, {lv, rv}, 0, 0, 0, fpFlags(ty));
+                }
+                if (m_sema.types.isSimdVec(lt) && m_sema.types.isMatrix(rt)) {
+                    return m_graph.addNode(region, RvsdgOp::VecMatMul, ty, sp, id, {lv, rv}, 0, 0, 0, fpFlags(ty));
+                }
+                if (m_sema.types.isMatrix(lt)) {
+                    return m_graph.addNode(region, RvsdgOp::MatScale, ty, sp, id, {lv, rv}, 0, 0, 0, fpFlags(ty));
+                }
+                return m_graph.addNode(region, RvsdgOp::MatScale, ty, sp, id, {rv, lv}, 0, 0, 0, fpFlags(ty));
+            }
             if (op == TokenKind::Star && m_sema.types.isSimdVec(lt) && !m_sema.types.isSimdVec(rt)) {
                 return m_graph.addNode(region, RvsdgOp::SimdScale, ty, sp, id, {lv, rv}, 0, 0, 0, fpFlags(ty));
             }
             if (op == TokenKind::Star && !m_sema.types.isSimdVec(lt) && m_sema.types.isSimdVec(rt)) {
                 return m_graph.addNode(region, RvsdgOp::SimdScale, ty, sp, id, {rv, lv}, 0, 0, 0, fpFlags(ty));
+            }
+            if (m_sema.types.isBoolVec(ty) && (op == TokenKind::Amp || op == TokenKind::Pipe)) {
+                const RvsdgOp rop = (op == TokenKind::Amp) ? RvsdgOp::LogAnd : RvsdgOp::LogOr;
+                return m_graph.addNode(region, rop, ty, sp, id, {lv, rv}, 0, 0, 0, kRvsdgFlagPure);
             }
             RvsdgOp rop = RvsdgOp::Add;
             switch (op) {
@@ -1904,6 +1935,39 @@ private:
             return m_graph.addNode(region, RvsdgOp::SimdConstruct, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
         case TargetKind::SimdSplat:
             return m_graph.addNode(region, RvsdgOp::SimdSplat, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
+        case TargetKind::MatrixNew:
+            return m_graph.addNode(region, RvsdgOp::MatConstruct, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
+        case TargetKind::MatrixDiag:
+            return m_graph.addNode(region, RvsdgOp::MatDiag, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
+        case TargetKind::IntBitOp: {
+            const NodeId calleeNode = m_ast.c[id];
+            if (calleeNode != kInvalidNode && m_ast.kinds[calleeNode] == NodeKind::FieldExpr) {
+                const std::string_view mname = m_strings.view(m_ast.names[calleeNode]);
+                if (mname == "clz") {
+                    return m_graph.addNode(region, RvsdgOp::GpuMath, ty, sp, id, argVals, 0,
+                                           static_cast<uint32_t>(GpuMathOp::Clz), 0, kRvsdgFlagPure);
+                }
+                if (mname == "ctz") {
+                    return m_graph.addNode(region, RvsdgOp::GpuMath, ty, sp, id, argVals, 0,
+                                           static_cast<uint32_t>(GpuMathOp::Ctz), 0, kRvsdgFlagPure);
+                }
+                if (mname == "popcnt") {
+                    return m_graph.addNode(region, RvsdgOp::GpuMath, ty, sp, id, argVals, 0,
+                                           static_cast<uint32_t>(GpuMathOp::Popcnt), 0, kRvsdgFlagPure);
+                }
+                if (mname == "reverse_bits") {
+                    return m_graph.addNode(region, RvsdgOp::GpuMath, ty, sp, id, argVals, 0,
+                                           static_cast<uint32_t>(GpuMathOp::ReverseBits), 0, kRvsdgFlagPure);
+                }
+            }
+            std::vector<RvsdgNodeId> ins;
+            ins.reserve(1 + argVals.size());
+            ins.push_back(m_state);
+            ins.insert(ins.end(), argVals.begin(), argVals.end());
+            const RvsdgNodeId on = m_graph.addNode(region, RvsdgOp::OpaqueExpr, ty, sp, id, ins);
+            m_state = on;
+            return on;
+        }
         case TargetKind::BuiltinCastFrom:
             return m_graph.addNode(region, RvsdgOp::CastFrom, ty, sp, id, argVals, 0, 0, 0, kRvsdgFlagPure);
         case TargetKind::BuiltinCastTrunc:
