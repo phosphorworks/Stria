@@ -443,6 +443,7 @@ pub struct RuntimeLabels {
 pub struct NativeEmitter {
     target_os: u8,
     cb: x86_64.CodeBuf,
+    rodata_base_off: u32,
     rodata: Vec[u8],
     ro_strs: str_map.StrMap[RodataStrEntry],
     ro_f32_bits: Vec[u32],
@@ -1506,9 +1507,13 @@ pub fn check_native_type(
     ok
 }
 
+pub fn rodata_pos(in em: NativeEmitter) -> u32 {
+    em.rodata_base_off + u32.trunc(Vec.len(em.rodata))
+}
+
 pub fn align_rodata(inout em: NativeEmitter, al: usize) needs Alloc {
     if al <= 1usize { return }
-    let rem = Vec.len(em.rodata) % al
+    let rem = usize.from(rodata_pos(em)) % al
     if rem != 0usize {
         let pad = al - rem
         for _ in 0usize..pad {
@@ -1522,7 +1527,7 @@ pub fn add_rodata_cstr(inout em: NativeEmitter, s: Str) -> RodataStrEntry needs 
         .Some(entry) => { return entry }
         .None => {}
     }
-    let off = u32.trunc(Vec.len(em.rodata))
+    let off = rodata_pos(em)
     Vec.extend_from_slice(inout em.rodata, s)
     Vec.push(inout em.rodata, 0u8)
     let entry = RodataStrEntry.{ off: off, len: u32.trunc(Slice.len(s)) }
@@ -1542,7 +1547,7 @@ pub fn add_rodata_embed(inout em: NativeEmitter, in sr: sema.SemaResult, embed_i
     if blen >= 8usize {
         align_rodata(inout em, 8usize)
     }
-    let off = u32.trunc(Vec.len(em.rodata))
+    let off = rodata_pos(em)
     Vec.extend_from_slice(inout em.rodata, Vec.as_slice(sr.embedded_assets[eid].bytes))
     Vec.push(inout em.rodata, 0u8)
     if eid < Vec.len(em.embed_rodata_offs) {
@@ -1553,7 +1558,7 @@ pub fn add_rodata_embed(inout em: NativeEmitter, in sr: sema.SemaResult, embed_i
 
 pub fn add_rodata_u32(inout em: NativeEmitter, v: u32) -> u32 needs Alloc {
     align_rodata(inout em, 4usize)
-    let off = u32.trunc(Vec.len(em.rodata))
+    let off = rodata_pos(em)
     Vec.push(inout em.rodata, u8.trunc(v & 0xFFu32))
     Vec.push(inout em.rodata, u8.trunc((v >> 8u32) & 0xFFu32))
     Vec.push(inout em.rodata, u8.trunc((v >> 16u32) & 0xFFu32))
@@ -1563,7 +1568,7 @@ pub fn add_rodata_u32(inout em: NativeEmitter, v: u32) -> u32 needs Alloc {
 
 pub fn add_rodata_u64(inout em: NativeEmitter, v: u64) -> u32 needs Alloc {
     align_rodata(inout em, 8usize)
-    let off = u32.trunc(Vec.len(em.rodata))
+    let off = rodata_pos(em)
     for i in 0u32..8u32 {
         Vec.push(inout em.rodata, u8.trunc((v >> u64.from(i * 8u32)) & 0xFFu64))
     }
@@ -1702,7 +1707,7 @@ pub fn call_label_preserving_cold_gp_and_xmm(inout em: NativeEmitter, lbl: u32) 
 
 fn add_rodata_u128_pair(inout em: NativeEmitter, lo: u64, hi: u64) -> u32 needs Alloc {
     align_rodata(inout em, 16usize)
-    let off = u32.trunc(Vec.len(em.rodata))
+    let off = rodata_pos(em)
     for i in 0u32..8u32 {
         Vec.push(inout em.rodata, u8.trunc((lo >> u64.from(i * 8u32)) & 0xFFu64))
     }
@@ -3352,6 +3357,7 @@ pub fn new_native_emitter_for_os(
     var em = NativeEmitter.{
         target_os: target_os,
         cb: move cb,
+        rodata_base_off: 0u32,
         rodata: Vec.[u8].with_capacity(512usize),
         ro_strs: str_map.StrMap.[RodataStrEntry].with_seed(0u64),
         ro_f32_bits: Vec.[u32].with_capacity(16usize),
@@ -3557,6 +3563,220 @@ pub fn get_or_queue_cfn_cb(inout em: NativeEmitter, fi: u32) -> u32 needs Alloc 
         em.cfn_cb_labels[idx] = lbl
     }
     em.cfn_cb_labels[idx]
+}
+
+fn clone_u8_vec(in src: Vec[u8]) -> Vec[u8] needs Alloc {
+    var out = Vec.[u8].with_capacity(Vec.len(src))
+    Vec.extend_from_slice(inout out, Vec.as_slice(src))
+    out
+}
+
+fn clone_u32_vec(in src: Vec[u32]) -> Vec[u32] needs Alloc {
+    var out = Vec.[u32].with_capacity(Vec.len(src))
+    Vec.extend_from_slice(inout out, Vec.as_slice(src))
+    out
+}
+
+// Allocates an isolated worker emitter seeded with read-only tables from base_em.
+pub fn new_worker_emitter(
+    in base_em: NativeEmitter,
+    in sr: sema.SemaResult,
+    base_label_count: usize,
+    est_code_bytes: usize,
+) -> NativeEmitter needs Alloc {
+    let local_count = sema.local_count(sr)
+    var local_slots = Vec.[i32].with_capacity(local_count)
+    Vec.resize(inout local_slots, local_count, 0)
+    var local_is_ptr = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout local_is_ptr, local_count, 0u8)
+    var local_reg = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout local_reg, local_count, REG_NONE)
+    var local_xmm_reg = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout local_xmm_reg, local_count, REG_NONE)
+    var sroa_kind = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout sroa_kind, local_count, 0u8)
+    var sroa_fcount = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout sroa_fcount, local_count, 0u8)
+    var sroa_vbase = Vec.[u32].with_capacity(local_count)
+    Vec.resize(inout sroa_vbase, local_count, 0u32)
+    var sroa_alias_lid = Vec.[u32].with_capacity(local_count)
+    Vec.resize(inout sroa_alias_lid, local_count, 0u32)
+    var len_alias_virtual = Vec.[u32].with_capacity(local_count)
+    Vec.resize(inout len_alias_virtual, local_count, 0u32)
+    var local_const_valid = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout local_const_valid, local_count, 0u8)
+    var local_const_val = Vec.[u64].with_capacity(local_count)
+    Vec.resize(inout local_const_val, local_count, 0u64)
+    var local_captured = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout local_captured, local_count, 0u8)
+    var promo_buf_slots = Vec.[i32].with_capacity(local_count)
+    Vec.resize(inout promo_buf_slots, local_count, 0)
+    var promo_init_caps = Vec.[u64].with_capacity(local_count)
+    Vec.resize(inout promo_init_caps, local_count, 0u64)
+
+    NativeEmitter.{
+        target_os: base_em.target_os,
+        cb: x86_64.new_worker_buf(base_label_count, est_code_bytes, base_em.cb.peephole_enabled),
+        rodata_base_off: rodata_pos(base_em),
+        rodata: Vec.[u8].with_capacity(4096usize),
+        ro_strs: str_map.StrMap.[RodataStrEntry].with_seed(0u64),
+        ro_f32_bits: Vec.[u32].with_capacity(16usize),
+        ro_f32_offs: Vec.[u32].with_capacity(16usize),
+        ro_f64_bits: Vec.[u64].with_capacity(16usize),
+        ro_f64_offs: Vec.[u32].with_capacity(16usize),
+        embed_rodata_offs: clone_u32_vec(base_em.embed_rodata_offs),
+        spirv_rodata_offs: clone_u32_vec(base_em.spirv_rodata_offs),
+        spirv_word_counts: clone_u32_vec(base_em.spirv_word_counts),
+        fn_labels: clone_u32_vec(base_em.fn_labels),
+        fn_ret_abi: clone_u8_vec(base_em.fn_ret_abi),
+        fn_to_rvsdg_idx: clone_u32_vec(base_em.fn_to_rvsdg_idx),
+        lir_lowered_count: 0u32,
+        const_rodata_offs: clone_u32_vec(base_em.const_rodata_offs),
+        const_str_arr_rodata_offs: clone_u32_vec(base_em.const_str_arr_rodata_offs),
+        drop_fn_labels: clone_u32_vec(base_em.drop_fn_labels),
+        drop_fn_worklist: Vec.[u32].new(),
+        rt: base_em.rt,
+        local_slots: move local_slots,
+        local_is_ptr: move local_is_ptr,
+        local_reg: move local_reg,
+        local_xmm_reg: move local_xmm_reg,
+        sroa_kind: move sroa_kind,
+        sroa_fcount: move sroa_fcount,
+        sroa_vbase: move sroa_vbase,
+        sroa_alias_lid: move sroa_alias_lid,
+        len_alias_virtual: move len_alias_virtual,
+        diff_alias_dst: Vec.[u32].new(),
+        diff_alias_base: Vec.[u32].new(),
+        diff_alias_delta: Vec.[u32].new(),
+        inline_candidates: clone_u8_vec(base_em.inline_candidates),
+        cur_inline_plan: rvsdg_native.empty_caller_inline_plan(),
+        inline_stack: Vec.[usize].with_capacity(8usize),
+        local_const_valid: move local_const_valid,
+        local_const_val: move local_const_val,
+        cur_tail_pos: false,
+        last_emitted_tailcall: false,
+        cur_used_regs: Vec.[u8].with_capacity(5usize),
+        cur_unused_caller_gp: Vec.[u8].with_capacity(6usize),
+        cur_unused_xmm: Vec.[u8].with_capacity(13usize),
+        cur_call_saved_xmm_regs: Vec.[u8].with_capacity(8usize),
+        cur_call_saved_xmm_slots: Vec.[i32].with_capacity(8usize),
+        cur_cold_call_saved_gp_regs: Vec.[u8].with_capacity(4usize),
+        cur_cold_call_saved_gp_slots: Vec.[i32].with_capacity(4usize),
+        wild_for_nodes: Vec.[u32].new(),
+        wild_for_vlids: Vec.[u32].new(),
+        cur_fn_idx: 0usize,
+        inline_depth: 0u32,
+        cur_frame_bytes: 0u32,
+        cur_ret_ty: types.TY_UNIT,
+        cur_ret_abi: RET_ABI_DEFAULT,
+        cur_sret_slot: 0,
+        cur_epilogue_lbl: 0u32,
+        cur_tco_lbl: 0u32,
+        cur_err_ty: types.TY_ERROR,
+        cur_return_cleanup_floor: 0u32,
+        cur_fail_epilogue_lbl: 0u32,
+        cur_fail_cleanup_floor: 0u32,
+        cur_fail_sret_slot: 0,
+        cur_fail_err_ty: types.TY_ERROR,
+        cur_fail_ret_ty: types.TY_UNIT,
+        cur_fail_ret_abi: RET_ABI_DEFAULT,
+        lam_labels: clone_u32_vec(base_em.lam_labels),
+        thread_thunk_labels: clone_u32_vec(base_em.thread_thunk_labels),
+        scope_spawn_thunk_labels: clone_u32_vec(base_em.scope_spawn_thunk_labels),
+        scope_spawn_env_drop_labels: clone_u32_vec(base_em.scope_spawn_env_drop_labels),
+        task_res_drop_labels: clone_u32_vec(base_em.task_res_drop_labels),
+        with_alloc_tramp_alloc: clone_u32_vec(base_em.with_alloc_tramp_alloc),
+        with_alloc_tramp_realloc: clone_u32_vec(base_em.with_alloc_tramp_realloc),
+        with_alloc_tramp_free: clone_u32_vec(base_em.with_alloc_tramp_free),
+        cleanups: Vec.[CleanupItem].new(),
+        scope_floors: Vec.[u32].new(),
+        loops: Vec.[LoopInfo].new(),
+        active_bounds: Vec.[LoopBoundInfo].new(),
+        active_iv_ptrs: Vec.[ActiveIvPtr].new(),
+        bce: rvsdg_native.new_bce_state(),
+        gvn: rvsdg_native.new_gvn_state(),
+        has_closures: false,
+        local_captured: move local_captured,
+        local_known_lambda: Vec.[u32].new(),
+        hot_slot_lids: Vec.[u32].new(),
+        hot_slot_sizes: Vec.[u64].new(),
+        hot_slot_aligns: Vec.[u64].new(),
+        promo_buf_slots: move promo_buf_slots,
+        promo_init_caps: move promo_init_caps,
+        cur_promo_lids: Vec.[u32].with_capacity(4usize),
+        param_unused: Vec.[u8].new(),
+        reg_scratch: new_reg_scan_scratch(local_count),
+        prev_sroa_lids: Vec.[u32].with_capacity(32usize),
+        prev_const_lids: Vec.[u32].with_capacity(16usize),
+        prev_captured_lids: Vec.[u32].with_capacity(8usize),
+        prev_len_alias_lids: Vec.[u32].with_capacity(8usize),
+        par_for_lbl: base_em.par_for_lbl,
+        par_task_submit_lbl: base_em.par_task_submit_lbl,
+        par_task_wait_lbl: base_em.par_task_wait_lbl,
+        par_scope_finish_lbl: base_em.par_scope_finish_lbl,
+        used_par_runtime: base_em.used_par_runtime,
+        used_task_runtime: base_em.used_task_runtime,
+        need_heap_lock: base_em.need_heap_lock,
+        need_mt_tls: base_em.need_mt_tls,
+        has_with_alloc: base_em.has_with_alloc,
+        used_trap_requires: false,
+        used_trap_ensures: false,
+        used_trap_null_cfn: false,
+        used_user_caps: false,
+        is_dynamic_elf: base_em.is_dynamic_elf,
+        dyn_needed_libs: Vec.[String].new(),
+        dyn_import_syms: Vec.[String].new(),
+        extern_got_index: clone_u32_vec(base_em.extern_got_index),
+        cfn_cb_labels: clone_u32_vec(base_em.cfn_cb_labels),
+        par_thunks: Vec.[ParThunkJob].new(),
+        struct_vec_dom_active: false,
+        struct_vec_dom_checked: false,
+        struct_vec_dom_root_lid: 0u32,
+        struct_vec_dom_field: 0u32,
+        struct_vec_dom_idx_lid: 0u32,
+        struct_vec_dom_len_reg: REG_NONE,
+        struct_vec_dom_ptr_reg: REG_NONE,
+        struct_vec_dom_fields: Vec.[u32].with_capacity(8usize),
+        struct_vec_dom_other_ptr_regs: Vec.[u8].with_capacity(8usize),
+        struct_vec_dom_outer_guarded: false,
+        struct_vec_dom_outer_root_lid: 0u32,
+        struct_vec_dom_outer_dom_field: 0u32,
+        struct_vec_dom_outer_fields: Vec.[u32].with_capacity(8usize),
+        struct_vec_dom_outer_len_reg: REG_NONE,
+        struct_vec_dom_outer_ptr_reg: REG_NONE,
+        struct_vec_dom_outer_other_ptr_regs: Vec.[u8].with_capacity(8usize),
+        dest_mode: 0u8,
+        dest_slot: 0,
+        dest_off: 0,
+        dest_ty: types.TY_ERROR,
+        dest_used: false,
+        xmm2_allocated: false,
+        emit_debug_info: base_em.emit_debug_info,
+        dbg_funcs: Vec.[dwarf5.DwarfFuncInfo].new(),
+        cur_dbg_lines: Vec.[dwarf5.DwarfLineEntry].new(),
+        cur_dbg_local_ids: Vec.[u32].new(),
+        cur_dbg_pending_prologue_end: false,
+        native_type_ok: clone_u8_vec(base_em.native_type_ok),
+        in_kernel: false,
+        failed: false,
+    }
+}
+
+pub struct WorkerNativeOutputs {
+    cb: x86_64.CodeBuf,
+    rodata: Vec[u8],
+    par_thunks: Vec[ParThunkJob],
+    dbg_funcs: Vec[dwarf5.DwarfFuncInfo],
+}
+
+pub fn into_worker_outputs(move em: NativeEmitter) -> WorkerNativeOutputs {
+    let NativeEmitter { cb, rodata, par_thunks, dbg_funcs, .. } = move em
+    WorkerNativeOutputs.{
+        cb: move cb,
+        rodata: move rodata,
+        par_thunks: move par_thunks,
+        dbg_funcs: move dbg_funcs,
+    }
 }
 
 // Allocates emitter state targeting Linux x86-64.
