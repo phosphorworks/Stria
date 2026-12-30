@@ -686,8 +686,434 @@ fn matches_expected_mod_with_pkg(
     declared == String.as_str(qual)
 }
 
+struct WaveFileJob {
+    file_path: String,
+    owner_src_root: String,
+    owner_pkg_root: String,
+    owner_dep_alias: String,
+    is_std: bool,
+    has_overlay: bool,
+    overlay_text: String,
+}
+
+struct PreParsedFile {
+    file_path: String,
+    read_ok: bool,
+    parse_ok: bool,
+    local_sm: source.SourceMap,
+    local_strings: intern.StringInterner,
+    local_pool: ast.AstPool,
+    local_diags: diag.DiagBag,
+    file_root: u32,
+}
+
+struct PreParsedCache {
+    files: Vec[PreParsedFile],
+}
+
+fn empty_preparsed_cache() -> PreParsedCache needs Alloc {
+    PreParsedCache.{ files: Vec.[PreParsedFile].new() }
+}
+
+fn find_preparsed_idx(in cache: PreParsedCache, file_path: Str) -> Option[usize] {
+    let n = Vec.len(cache.files)
+    for i in 0usize..n {
+        if String.as_str(cache.files[i].file_path) == file_path {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+fn parse_single_file_isolated(in job: WaveFileJob) -> PreParsedFile needs Alloc {
+    var local_sm = source.new()
+    var local_strings = intern.new()
+    var local_pool = ast.new()
+    var local_diags = diag.new()
+    let fp = String.as_str(job.file_path)
+
+    var fid = source.INVALID_FILE
+    if job.has_overlay {
+        fid = source.add_file_str(inout local_sm, fp, String.as_str(job.overlay_text))
+    } else {
+        let maybe_bytes = os.read_file(fp)
+        match move maybe_bytes {
+            .Some(bytes) => {
+                fid = source.add_file(inout local_sm, fp, move bytes)
+            }
+            .None => {
+                return PreParsedFile.{
+                    file_path: String.from_str(fp),
+                    read_ok: false,
+                    parse_ok: false,
+                    local_sm: move local_sm,
+                    local_strings: move local_strings,
+                    local_pool: move local_pool,
+                    local_diags: move local_diags,
+                    file_root: ast.INVALID_NODE,
+                }
+            }
+        }
+    }
+
+    let toks = lexer.lex_file(fid, local_sm, inout local_strings, inout local_diags)
+    let root = parser.parse_file(toks, local_sm, inout local_strings, inout local_pool, inout local_diags)
+    let ok = (!diag.has_errors(local_diags)) and (root != ast.INVALID_NODE) and
+        (usize.from(root) < Vec.len(local_pool.kinds)) and (local_pool.kinds[usize.from(root)] == ast.NODE_FILE)
+    PreParsedFile.{
+        file_path: String.from_str(fp),
+        read_ok: true,
+        parse_ok: ok,
+        local_sm: move local_sm,
+        local_strings: move local_strings,
+        local_pool: move local_pool,
+        local_diags: move local_diags,
+        file_root: root,
+    }
+}
+
+// Parses strided indices in reverse so Vec.pop yields them in ascending wave order.
+fn parse_wave_strided_rev(
+    in wave: Vec[WaveFileJob],
+    worker_id: usize,
+    worker_count: usize,
+) -> Vec[PreParsedFile] needs Alloc {
+    let n = Vec.len(wave)
+    var out = Vec.[PreParsedFile].new()
+    if worker_id >= n {
+        return move out
+    }
+    let last_k = (n - 1usize - worker_id) / worker_count
+    var idx = worker_id + (last_k * worker_count)
+    loop {
+        Vec.push(inout out, parse_single_file_isolated(wave[idx]))
+        if idx < worker_count {
+            break
+        }
+        idx = idx - worker_count
+    }
+    move out
+}
+
+fn parse_wave_parallel(in wave: Vec[WaveFileJob]) -> Vec[PreParsedFile] needs Alloc, Tasks {
+    let n = Vec.len(wave)
+    var ordered = Vec.[PreParsedFile].with_capacity(n)
+    if n == 0usize {
+        return move ordered
+    }
+    if n == 1usize {
+        Vec.push(inout ordered, parse_single_file_isolated(wave[0usize]))
+        return move ordered
+    }
+    if n <= 3usize {
+        var r0 = Vec.[PreParsedFile].new()
+        var r1 = Vec.[PreParsedFile].new()
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> Vec[PreParsedFile] needs Alloc {
+                parse_wave_strided_rev(wave, 1usize, 2usize)
+            })
+            r0 = parse_wave_strided_rev(wave, 0usize, 2usize)
+            r1 = Task.join(move t1)
+        }
+        for i in 0usize..n {
+            let slot = i % 2usize
+            if slot == 0usize {
+                match Vec.pop(inout r0) {
+                    .Some(pf) => Vec.push(inout ordered, move pf),
+                    .None => {}
+                }
+            } else {
+                match Vec.pop(inout r1) {
+                    .Some(pf) => Vec.push(inout ordered, move pf),
+                    .None => {}
+                }
+            }
+        }
+        return move ordered
+    }
+    if n <= 7usize {
+        var r0 = Vec.[PreParsedFile].new()
+        var r1 = Vec.[PreParsedFile].new()
+        var r2 = Vec.[PreParsedFile].new()
+        var r3 = Vec.[PreParsedFile].new()
+        scope |s| {
+            let t1 = Scope.spawn(inout s, par || -> Vec[PreParsedFile] needs Alloc {
+                parse_wave_strided_rev(wave, 1usize, 4usize)
+            })
+            let t2 = Scope.spawn(inout s, par || -> Vec[PreParsedFile] needs Alloc {
+                parse_wave_strided_rev(wave, 2usize, 4usize)
+            })
+            let t3 = Scope.spawn(inout s, par || -> Vec[PreParsedFile] needs Alloc {
+                parse_wave_strided_rev(wave, 3usize, 4usize)
+            })
+            r0 = parse_wave_strided_rev(wave, 0usize, 4usize)
+            r1 = Task.join(move t1)
+            r2 = Task.join(move t2)
+            r3 = Task.join(move t3)
+        }
+        for i in 0usize..n {
+            let slot = i % 4usize
+            if slot == 0usize {
+                match Vec.pop(inout r0) {
+                    .Some(pf) => Vec.push(inout ordered, move pf),
+                    .None => {}
+                }
+            } else if slot == 1usize {
+                match Vec.pop(inout r1) {
+                    .Some(pf) => Vec.push(inout ordered, move pf),
+                    .None => {}
+                }
+            } else if slot == 2usize {
+                match Vec.pop(inout r2) {
+                    .Some(pf) => Vec.push(inout ordered, move pf),
+                    .None => {}
+                }
+            } else {
+                match Vec.pop(inout r3) {
+                    .Some(pf) => Vec.push(inout ordered, move pf),
+                    .None => {}
+                }
+            }
+        }
+        return move ordered
+    }
+
+    var r0 = Vec.[PreParsedFile].new()
+    var r1 = Vec.[PreParsedFile].new()
+    var r2 = Vec.[PreParsedFile].new()
+    var r3 = Vec.[PreParsedFile].new()
+    var r4 = Vec.[PreParsedFile].new()
+    var r5 = Vec.[PreParsedFile].new()
+    var r6 = Vec.[PreParsedFile].new()
+    var r7 = Vec.[PreParsedFile].new()
+    scope |s| {
+        let t1 = Scope.spawn(inout s, par || -> Vec[PreParsedFile] needs Alloc {
+            parse_wave_strided_rev(wave, 1usize, 8usize)
+        })
+        let t2 = Scope.spawn(inout s, par || -> Vec[PreParsedFile] needs Alloc {
+            parse_wave_strided_rev(wave, 2usize, 8usize)
+        })
+        let t3 = Scope.spawn(inout s, par || -> Vec[PreParsedFile] needs Alloc {
+            parse_wave_strided_rev(wave, 3usize, 8usize)
+        })
+        let t4 = Scope.spawn(inout s, par || -> Vec[PreParsedFile] needs Alloc {
+            parse_wave_strided_rev(wave, 4usize, 8usize)
+        })
+        let t5 = Scope.spawn(inout s, par || -> Vec[PreParsedFile] needs Alloc {
+            parse_wave_strided_rev(wave, 5usize, 8usize)
+        })
+        let t6 = Scope.spawn(inout s, par || -> Vec[PreParsedFile] needs Alloc {
+            parse_wave_strided_rev(wave, 6usize, 8usize)
+        })
+        let t7 = Scope.spawn(inout s, par || -> Vec[PreParsedFile] needs Alloc {
+            parse_wave_strided_rev(wave, 7usize, 8usize)
+        })
+        r0 = parse_wave_strided_rev(wave, 0usize, 8usize)
+        r1 = Task.join(move t1)
+        r2 = Task.join(move t2)
+        r3 = Task.join(move t3)
+        r4 = Task.join(move t4)
+        r5 = Task.join(move t5)
+        r6 = Task.join(move t6)
+        r7 = Task.join(move t7)
+    }
+    for i in 0usize..n {
+        let slot = i % 8usize
+        if slot == 0usize {
+            match Vec.pop(inout r0) {
+                .Some(pf) => Vec.push(inout ordered, move pf),
+                .None => {}
+            }
+        } else if slot == 1usize {
+            match Vec.pop(inout r1) {
+                .Some(pf) => Vec.push(inout ordered, move pf),
+                .None => {}
+            }
+        } else if slot == 2usize {
+            match Vec.pop(inout r2) {
+                .Some(pf) => Vec.push(inout ordered, move pf),
+                .None => {}
+            }
+        } else if slot == 3usize {
+            match Vec.pop(inout r3) {
+                .Some(pf) => Vec.push(inout ordered, move pf),
+                .None => {}
+            }
+        } else if slot == 4usize {
+            match Vec.pop(inout r4) {
+                .Some(pf) => Vec.push(inout ordered, move pf),
+                .None => {}
+            }
+        } else if slot == 5usize {
+            match Vec.pop(inout r5) {
+                .Some(pf) => Vec.push(inout ordered, move pf),
+                .None => {}
+            }
+        } else if slot == 6usize {
+            match Vec.pop(inout r6) {
+                .Some(pf) => Vec.push(inout ordered, move pf),
+                .None => {}
+            }
+        } else {
+            match Vec.pop(inout r7) {
+                .Some(pf) => Vec.push(inout ordered, move pf),
+                .None => {}
+            }
+        }
+    }
+    move ordered
+}
+
+fn seen_paths_contains(in seen: Vec[String], path: Str) -> bool {
+    let n = Vec.len(seen)
+    for i in 0usize..n {
+        if String.as_str(seen[i]) == path {
+            return true
+        }
+    }
+    false
+}
+
+fn make_wave_job(
+    in st: LoaderState,
+    overlay_texts: view [String],
+    file_path: Str,
+    owner_src_root: Str,
+    owner_pkg_root: Str,
+    owner_dep_alias: Str,
+    is_std: bool,
+) -> WaveFileJob needs Alloc {
+    var has_ov = false
+    var ov_text = String.new()
+    match find_overlay_idx(st, file_path) {
+        .Some(ov_idx) => {
+            has_ov = true
+            ov_text = String.from_str(String.as_str(overlay_texts[ov_idx]))
+        }
+        .None => {}
+    }
+    WaveFileJob.{
+        file_path: String.from_str(file_path),
+        owner_src_root: String.from_str(owner_src_root),
+        owner_pkg_root: String.from_str(owner_pkg_root),
+        owner_dep_alias: String.from_str(owner_dep_alias),
+        is_std: is_std,
+        has_overlay: has_ov,
+        overlay_text: move ov_text,
+    }
+}
+
+// Discovers and parses reachable files wave-by-wave across worker tasks before DFS assembly.
+fn preparse_all_waves(
+    inout st: LoaderState,
+    in prog: Program,
+    overlay_texts: view [String],
+    entry_file: Str,
+    root_src_dir: Str,
+    root_pkg_dir: Str,
+    entry_is_std: bool,
+) -> PreParsedCache needs Alloc, Tasks {
+    var cache = empty_preparsed_cache()
+    var seen_paths = Vec.[String].with_capacity(64usize)
+    var wave = Vec.[WaveFileJob].with_capacity(16usize)
+    Vec.push(inout seen_paths, String.from_str(entry_file))
+    Vec.push(
+        inout wave,
+        make_wave_job(st, overlay_texts, entry_file, root_src_dir, root_pkg_dir, "", entry_is_std),
+    )
+    var scratch_diags = diag.new()
+
+    loop {
+        let wn = Vec.len(wave)
+        if wn == 0usize {
+            break
+        }
+        var parsed = parse_wave_parallel(wave)
+        var next_wave = Vec.[WaveFileJob].new()
+
+        for wi in 0usize..wn {
+            if !parsed[wi].parse_ok {
+                continue
+            }
+            let froot = parsed[wi].file_root
+            let list_start = parsed[wi].local_pool.a[usize.from(froot)]
+            let list_count = parsed[wi].local_pool.b[usize.from(froot)]
+            let fp = String.as_str(wave[wi].file_path)
+            let imp_dir = manifest.path_parent(fp)
+            let owner_src = String.as_str(wave[wi].owner_src_root)
+            let owner_pkg = String.as_str(wave[wi].owner_pkg_root)
+            let owner_dep = String.as_str(wave[wi].owner_dep_alias)
+
+            var idx: u32 = 0u32
+            loop {
+                if idx >= list_count {
+                    break
+                }
+                let decl = parsed[wi].local_pool.lists[usize.from(list_start + idx)]
+                idx = idx + 1u32
+                if parsed[wi].local_pool.kinds[usize.from(decl)] != ast.NODE_IMPORT_DECL {
+                    continue
+                }
+                if !target_info.eval_decl_target_attrs(
+                    parsed[wi].local_pool,
+                    parsed[wi].local_strings,
+                    decl,
+                    st.target,
+                    false,
+                    inout scratch_diags,
+                ) {
+                    continue
+                }
+                let target_sym = parsed[wi].local_pool.names[usize.from(decl)]
+                if target_sym == intern.INVALID_SYM {
+                    continue
+                }
+                let target_str = intern.get(parsed[wi].local_strings, target_sym)
+                let res = resolve_import_file(
+                    inout st,
+                    prog,
+                    target_str,
+                    imp_dir,
+                    owner_src,
+                    owner_pkg,
+                    owner_dep,
+                    inout scratch_diags,
+                )
+                if res.found {
+                    let rpath = String.as_str(res.path)
+                    if !seen_paths_contains(seen_paths, rpath) {
+                        Vec.push(inout seen_paths, String.from_str(rpath))
+                        Vec.push(
+                            inout next_wave,
+                            make_wave_job(
+                                st,
+                                overlay_texts,
+                                rpath,
+                                String.as_str(res.src_root),
+                                String.as_str(res.pkg_root),
+                                String.as_str(res.dep_alias),
+                                res.is_std,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+
+        loop {
+            match Vec.pop(inout parsed) {
+                .Some(pf) => Vec.push(inout cache.files, move pf),
+                .None => { break }
+            }
+        }
+        wave = move next_wave
+    }
+    move cache
+}
+
 fn load_recursive(
     inout st: LoaderState,
+    in cache: PreParsedCache,
     overlay_texts: view [String],
     inout sm: source.SourceMap,
     inout strings: intern.StringInterner,
@@ -744,28 +1170,57 @@ fn load_recursive(
     }
 
     var fid: u32 = source.INVALID_FILE
-    match find_overlay_idx(st, file_path) {
-        .Some(ov_idx) => {
-            fid = source.add_file_str(inout sm, file_path, String.as_str(overlay_texts[ov_idx]))
+    let errs_before = diag.error_count(diags)
+    var file_root: u32 = ast.INVALID_NODE
+
+    match find_preparsed_idx(cache, file_path) {
+        .Some(ci) => {
+            if !cache.files[ci].read_ok {
+                let msg = String.fmt("cannot open source file '{}'", file_path)
+                diag.error(inout diags, "E_IO_OPEN", import_span, String.as_str(msg))
+                return Option.[u32].None
+            }
+            fid = source.copy_file_into(inout sm, cache.files[ci].local_sm, 1u32)
+            let sc = intern.count(cache.files[ci].local_strings)
+            var sym_map = Vec.[u32].with_capacity(usize.from(sc) + 1usize)
+            Vec.push(inout sym_map, intern.INVALID_SYM)
+            var si: u32 = 1u32
+            loop {
+                if si > sc {
+                    break
+                }
+                let s = intern.get(cache.files[ci].local_strings, si)
+                Vec.push(inout sym_map, intern.intern(inout strings, s))
+                si = si + 1u32
+            }
+            let node_base = ast.merge_pool_remapped(inout pool, cache.files[ci].local_pool, sym_map, 1u32, fid)
+            let local_root = cache.files[ci].file_root
+            file_root = if local_root == ast.INVALID_NODE { ast.INVALID_NODE } else { local_root + node_base }
+            diag.append_from_remapped_file(inout diags, cache.files[ci].local_diags, 1u32, fid)
         }
         .None => {
-            let maybe_bytes = os.read_file(file_path)
-            match move maybe_bytes {
-                .Some(bytes) => {
-                    fid = source.add_file(inout sm, file_path, move bytes)
+            match find_overlay_idx(st, file_path) {
+                .Some(ov_idx) => {
+                    fid = source.add_file_str(inout sm, file_path, String.as_str(overlay_texts[ov_idx]))
                 }
                 .None => {
-                    let msg = String.fmt("cannot open source file '{}'", file_path)
-                    diag.error(inout diags, "E_IO_OPEN", import_span, String.as_str(msg))
-                    return Option.[u32].None
+                    let maybe_bytes = os.read_file(file_path)
+                    match move maybe_bytes {
+                        .Some(bytes) => {
+                            fid = source.add_file(inout sm, file_path, move bytes)
+                        }
+                        .None => {
+                            let msg = String.fmt("cannot open source file '{}'", file_path)
+                            diag.error(inout diags, "E_IO_OPEN", import_span, String.as_str(msg))
+                            return Option.[u32].None
+                        }
+                    }
                 }
             }
+            let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
+            file_root = parser.parse_file(toks, sm, inout strings, inout pool, inout diags)
         }
     }
-
-    let errs_before = diag.error_count(diags)
-    let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
-    let file_root = parser.parse_file(toks, sm, inout strings, inout pool, inout diags)
     if (diag.error_count(diags) > errs_before) or (file_root == ast.INVALID_NODE) or
         (pool.kinds[usize.from(file_root)] != ast.NODE_FILE) {
         return Option.[u32].None
@@ -852,6 +1307,7 @@ fn load_recursive(
         let import_span = ast.span_of(pool, decl)
         let target_mod_opt = load_recursive(
             inout st,
+            cache,
             overlay_texts,
             inout sm,
             inout strings,
@@ -1032,19 +1488,44 @@ fn resolve_default_entry(in m: manifest.Manifest, in overlay_paths: Vec[String])
     main_cand
 }
 
-pub fn load_program_with_overlays_and_options(
+struct LoaderSetup {
+    ok: bool,
+    prog: Program,
+    st: LoaderState,
+    norm_entry: String,
+    root_src_dir: String,
+    root_pkg_dir: String,
+    entry_is_std: bool,
+}
+
+fn empty_loader_state(in target: target_info.TargetInfo) -> LoaderState needs Alloc {
+    LoaderState.{
+        entry_base_dir: String.new(),
+        std_dir: String.new(),
+        overlay_paths: Vec.[String].new(),
+        offline: false,
+        overrides: Vec.[lockfile.DepOverride].new(),
+        target: target,
+        dep_manifest_dirs: Vec.[String].new(),
+        dep_manifest_states: Vec.[u8].new(),
+        dep_manifests: Vec.[manifest.Manifest].new(),
+        loaded_keys: Vec.[String].new(),
+        loaded_ids: Vec.[u32].new(),
+        loaded_declared: Vec.[String].new(),
+        active_keys: Vec.[String].new(),
+        active_names: Vec.[String].new(),
+    }
+}
+
+fn prepare_loader_setup(
     entry_input: Str,
     overlay_paths: view [String],
     overlay_texts: view [String],
     in opts: LoadOptions,
-    inout sm: source.SourceMap,
-    inout strings: intern.StringInterner,
-    inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
-) -> Program needs Alloc {
+) -> LoaderSetup needs Alloc {
     var prog = empty_program()
     prog.target = opts.target
-    let errs_before = diag.error_count(diags)
     let ov_count = if Slice.len(overlay_paths) < Slice.len(overlay_texts) {
         Slice.len(overlay_paths)
     } else {
@@ -1063,11 +1544,27 @@ pub fn load_program_with_overlays_and_options(
         if !os.file_exists(String.as_str(mf)) {
             let msg = String.fmt("directory '{}' does not contain stria.toml", entry_input)
             diag.error(inout diags, "E_IO_OPEN", source.span_invalid(), String.as_str(msg))
-            return prog
+            return LoaderSetup.{
+                ok: false,
+                prog: move prog,
+                st: empty_loader_state(opts.target),
+                norm_entry: String.new(),
+                root_src_dir: String.new(),
+                root_pkg_dir: String.new(),
+                entry_is_std: false,
+            }
         }
         let m = manifest.load_manifest(String.as_str(mf), inout diags)
         if !m.valid {
-            return prog
+            return LoaderSetup.{
+                ok: false,
+                prog: move prog,
+                st: empty_loader_state(opts.target),
+                norm_entry: String.new(),
+                root_src_dir: String.new(),
+                root_pkg_dir: String.new(),
+                entry_is_std: false,
+            }
         }
         entry_file = resolve_default_entry(m, norm_ov_paths)
         prog.has_manifest = true
@@ -1075,7 +1572,15 @@ pub fn load_program_with_overlays_and_options(
     } else if manifest.path_filename(String.as_str(abs_input)) == "stria.toml" {
         let m = manifest.load_manifest(String.as_str(abs_input), inout diags)
         if !m.valid {
-            return prog
+            return LoaderSetup.{
+                ok: false,
+                prog: move prog,
+                st: empty_loader_state(opts.target),
+                norm_entry: String.new(),
+                root_src_dir: String.new(),
+                root_pkg_dir: String.new(),
+                entry_is_std: false,
+            }
         }
         entry_file = resolve_default_entry(m, norm_ov_paths)
         prog.has_manifest = true
@@ -1086,7 +1591,15 @@ pub fn load_program_with_overlays_and_options(
             .Some(mf) => {
                 let m = manifest.load_manifest(String.as_str(mf), inout diags)
                 if !m.valid {
-                    return prog
+                    return LoaderSetup.{
+                        ok: false,
+                        prog: move prog,
+                        st: empty_loader_state(opts.target),
+                        norm_entry: String.new(),
+                        root_src_dir: String.new(),
+                        root_pkg_dir: String.new(),
+                        entry_is_std: false,
+                    }
                 }
                 prog.has_manifest = true
                 prog.manifest_data = move m
@@ -1097,7 +1610,15 @@ pub fn load_program_with_overlays_and_options(
 
     if prog.has_manifest {
         if !lockfile.resolve_manifest_deps_for_load(inout prog.manifest_data, opts.overrides, opts.offline, inout diags) {
-            return prog
+            return LoaderSetup.{
+                ok: false,
+                prog: move prog,
+                st: empty_loader_state(opts.target),
+                norm_entry: String.new(),
+                root_src_dir: String.new(),
+                root_pkg_dir: String.new(),
+                entry_is_std: false,
+            }
         }
     }
 
@@ -1116,7 +1637,8 @@ pub fn load_program_with_overlays_and_options(
         )
     }
 
-    var st = LoaderState.{
+    let entry_is_std = is_path_under_dir(String.as_str(norm_entry), String.as_str(std_dir))
+    let st = LoaderState.{
         entry_base_dir: String.from_str(String.as_str(entry_base)),
         std_dir: move std_dir,
         overlay_paths: move norm_ov_paths,
@@ -1143,16 +1665,45 @@ pub fn load_program_with_overlays_and_options(
     } else {
         String.from_str(String.as_str(entry_base))
     }
-    let entry_is_std = is_path_under_dir(String.as_str(norm_entry), String.as_str(st.std_dir))
 
+    LoaderSetup.{
+        ok: true,
+        prog: move prog,
+        st: move st,
+        norm_entry: move norm_entry,
+        root_src_dir: move root_src_dir,
+        root_pkg_dir: move root_pkg_dir,
+        entry_is_std: entry_is_std,
+    }
+}
+
+pub fn load_program_with_overlays_and_options(
+    entry_input: Str,
+    overlay_paths: view [String],
+    overlay_texts: view [String],
+    in opts: LoadOptions,
+    inout sm: source.SourceMap,
+    inout strings: intern.StringInterner,
+    inout pool: ast.AstPool,
+    inout diags: diag.DiagBag,
+) -> Program needs Alloc {
+    let setup = prepare_loader_setup(entry_input, overlay_paths, overlay_texts, opts, inout diags)
+    let LoaderSetup { ok, prog, st, norm_entry, root_src_dir, root_pkg_dir, entry_is_std } = move setup
+    var out_prog = move prog
+    if !ok {
+        return move out_prog
+    }
+    var cur_st = move st
+    let empty_cache = empty_preparsed_cache()
     let entry_opt = load_recursive(
-        inout st,
+        inout cur_st,
+        empty_cache,
         overlay_texts,
         inout sm,
         inout strings,
         inout pool,
         inout diags,
-        inout prog,
+        inout out_prog,
         String.as_str(norm_entry),
         "",
         String.as_str(root_src_dir),
@@ -1163,14 +1714,105 @@ pub fn load_program_with_overlays_and_options(
     )
     match entry_opt {
         .Some(eid) => {
-            prog.entry_module_id = eid
-            check_dep_rules(prog, inout diags)
+            out_prog.entry_module_id = eid
+            check_dep_rules(out_prog, inout diags)
         }
         .None => {}
     }
 
-    let _ = errs_before
-    prog
+    move out_prog
+}
+
+// Loads a program with wave-parallel file reading, lexing, and parsing across worker tasks.
+pub fn load_program_with_overlays_and_options_parallel(
+    entry_input: Str,
+    overlay_paths: view [String],
+    overlay_texts: view [String],
+    in opts: LoadOptions,
+    inout sm: source.SourceMap,
+    inout strings: intern.StringInterner,
+    inout pool: ast.AstPool,
+    inout diags: diag.DiagBag,
+) -> Program needs Alloc, Tasks {
+    let setup = prepare_loader_setup(entry_input, overlay_paths, overlay_texts, opts, inout diags)
+    let LoaderSetup { ok, prog, st, norm_entry, root_src_dir, root_pkg_dir, entry_is_std } = move setup
+    var out_prog = move prog
+    if !ok {
+        return move out_prog
+    }
+    var cur_st = move st
+    let cache = preparse_all_waves(
+        inout cur_st,
+        out_prog,
+        overlay_texts,
+        String.as_str(norm_entry),
+        String.as_str(root_src_dir),
+        String.as_str(root_pkg_dir),
+        entry_is_std,
+    )
+    // Reset dependency manifest cache so load_recursive emits diagnostics into diags in DFS order.
+    Vec.clear(inout cur_st.dep_manifest_dirs)
+    Vec.clear(inout cur_st.dep_manifest_states)
+    Vec.clear(inout cur_st.dep_manifests)
+    let entry_opt = load_recursive(
+        inout cur_st,
+        cache,
+        overlay_texts,
+        inout sm,
+        inout strings,
+        inout pool,
+        inout diags,
+        inout out_prog,
+        String.as_str(norm_entry),
+        "",
+        String.as_str(root_src_dir),
+        String.as_str(root_pkg_dir),
+        "",
+        entry_is_std,
+        source.span_invalid(),
+    )
+    match entry_opt {
+        .Some(eid) => {
+            out_prog.entry_module_id = eid
+            check_dep_rules(out_prog, inout diags)
+        }
+        .None => {}
+    }
+
+    move out_prog
+}
+
+pub fn load_program_with_options_parallel(
+    entry_input: Str,
+    in opts: LoadOptions,
+    inout sm: source.SourceMap,
+    inout strings: intern.StringInterner,
+    inout pool: ast.AstPool,
+    inout diags: diag.DiagBag,
+) -> Program needs Alloc, Tasks {
+    let empty_paths = Vec.[String].new()
+    let empty_texts = Vec.[String].new()
+    load_program_with_overlays_and_options_parallel(
+        entry_input,
+        Vec.as_slice(empty_paths),
+        Vec.as_slice(empty_texts),
+        opts,
+        inout sm,
+        inout strings,
+        inout pool,
+        inout diags,
+    )
+}
+
+pub fn load_program_parallel(
+    entry_input: Str,
+    inout sm: source.SourceMap,
+    inout strings: intern.StringInterner,
+    inout pool: ast.AstPool,
+    inout diags: diag.DiagBag,
+) -> Program needs Alloc, Tasks {
+    let opts = default_load_options()
+    load_program_with_options_parallel(entry_input, opts, inout sm, inout strings, inout pool, inout diags)
 }
 
 pub fn load_program_with_overlays(
@@ -1429,4 +2071,173 @@ test "overlay loader resolves sibling imports cycles and missing modules" {
         inout diag_m,
     )
     assert(diag.has_code(diag_m, "E_MOD_NOT_FOUND"))
+}
+
+test "wave-parallel module loader matches serial loader identically" {
+    // Build a 10-module DAG (8 siblings in wave 1) to exercise the 8-worker fan-out arm.
+    var paths = Vec.[String].new()
+    var texts = Vec.[String].new()
+    Vec.push(inout paths, String.from_str("/__stria_virtual_par_load/main.stria"))
+    Vec.push(
+        inout texts,
+        String.from_str(
+            "module main\nimport m0\nimport m1\nimport m2\nimport m3\nimport m4\nimport m5\nimport m6\nimport m7\nfn main() -> i32 { m0.f0() + m1.f1() + m2.f2() + m3.f3() + m4.f4() + m5.f5() + m6.f6() + m7.f7() }\n",
+        ),
+    )
+    for k in 0u32..8u32 {
+        Vec.push(inout paths, String.fmt("/__stria_virtual_par_load/m{}.stria", k))
+        Vec.push(inout texts, String.fmt("module m{}\nimport leaf\npub fn f{}() -> i32 {{ leaf.v() + {} }}\n", k, k, k))
+    }
+    Vec.push(inout paths, String.from_str("/__stria_virtual_par_load/leaf.stria"))
+    Vec.push(inout texts, String.from_str("module leaf\npub fn v() -> i32 { 10 }\n"))
+
+    let opts = default_load_options()
+    var sm_s = source.new()
+    var str_s = intern.new()
+    var pool_s = ast.new()
+    var diag_s = diag.new()
+    let prog_s = load_program_with_overlays_and_options(
+        "/__stria_virtual_par_load/main.stria",
+        Vec.as_slice(paths),
+        Vec.as_slice(texts),
+        opts,
+        inout sm_s,
+        inout str_s,
+        inout pool_s,
+        inout diag_s,
+    )
+
+    var sm_p = source.new()
+    var str_p = intern.new()
+    var pool_p = ast.new()
+    var diag_p = diag.new()
+    let prog_p = load_program_with_overlays_and_options_parallel(
+        "/__stria_virtual_par_load/main.stria",
+        Vec.as_slice(paths),
+        Vec.as_slice(texts),
+        opts,
+        inout sm_p,
+        inout str_p,
+        inout pool_p,
+        inout diag_p,
+    )
+
+    assert(!diag.has_errors(diag_s))
+    assert(!diag.has_errors(diag_p))
+    assert(Vec.len(prog_s.modules) == 10usize)
+    assert(Vec.len(prog_p.modules) == Vec.len(prog_s.modules))
+    assert(prog_p.entry_module_id == prog_s.entry_module_id)
+    assert(ast.node_count(pool_p) == ast.node_count(pool_s))
+    assert(Vec.len(pool_p.lists) == Vec.len(pool_s.lists))
+    assert(intern.count(str_p) == intern.count(str_s))
+    for mi in 0usize..Vec.len(prog_s.modules) {
+        assert(String.as_str(prog_p.modules[mi].path_str) == String.as_str(prog_s.modules[mi].path_str))
+        assert(prog_p.modules[mi].file_id == prog_s.modules[mi].file_id)
+        assert(prog_p.modules[mi].file_root == prog_s.modules[mi].file_root)
+    }
+    for ni in 1usize..Vec.len(pool_s.kinds) {
+        assert(pool_p.kinds[ni] == pool_s.kinds[ni])
+        assert(intern.get(str_p, pool_p.names[ni]) == intern.get(str_s, pool_s.names[ni]))
+        assert(pool_p.a[ni] == pool_s.a[ni])
+        assert(pool_p.b[ni] == pool_s.b[ni])
+        assert(pool_p.c[ni] == pool_s.c[ni])
+        assert(pool_p.flags[ni] == pool_s.flags[ni])
+        assert(pool_p.extra[ni] == pool_s.extra[ni])
+        assert(pool_p.span_file[ni] == pool_s.span_file[ni])
+    }
+    for li in 0usize..Vec.len(pool_s.lists) {
+        assert(pool_p.lists[li] == pool_s.lists[li])
+    }
+
+    // Verify parse-error files produce identical remapped diagnostics.
+    var err_paths = Vec.[String].new()
+    var err_texts = Vec.[String].new()
+    Vec.push(inout err_paths, String.from_str("/__stria_virtual_par_err/main.stria"))
+    Vec.push(inout err_texts, String.from_str("module main\nimport good\nimport broken\n"))
+    Vec.push(inout err_paths, String.from_str("/__stria_virtual_par_err/good.stria"))
+    Vec.push(inout err_texts, String.from_str("module good\npub fn ok() -> i32 { 1 }\n"))
+    Vec.push(inout err_paths, String.from_str("/__stria_virtual_par_err/broken.stria"))
+    Vec.push(inout err_texts, String.from_str("module broken\nfn bad( -> i32 { 1 }\n"))
+
+    var sm_es = source.new()
+    var str_es = intern.new()
+    var pool_es = ast.new()
+    var diag_es = diag.new()
+    let _ = load_program_with_overlays_and_options(
+        "/__stria_virtual_par_err/main.stria",
+        Vec.as_slice(err_paths),
+        Vec.as_slice(err_texts),
+        opts,
+        inout sm_es,
+        inout str_es,
+        inout pool_es,
+        inout diag_es,
+    )
+
+    var sm_ep = source.new()
+    var str_ep = intern.new()
+    var pool_ep = ast.new()
+    var diag_ep = diag.new()
+    let _ = load_program_with_overlays_and_options_parallel(
+        "/__stria_virtual_par_err/main.stria",
+        Vec.as_slice(err_paths),
+        Vec.as_slice(err_texts),
+        opts,
+        inout sm_ep,
+        inout str_ep,
+        inout pool_ep,
+        inout diag_ep,
+    )
+
+    assert(diag.error_count(diag_es) > 0u32)
+    assert(diag.error_count(diag_ep) == diag.error_count(diag_es))
+    assert(Vec.len(diag_ep.items) == Vec.len(diag_es.items))
+    for di in 0usize..Vec.len(diag_es.items) {
+        assert(String.as_str(diag_ep.items[di].code) == String.as_str(diag_es.items[di].code))
+        assert(diag_ep.items[di].span.file_id == diag_es.items[di].span.file_id)
+        assert(diag_ep.items[di].span.off == diag_es.items[di].span.off)
+        assert(String.as_str(diag_ep.items[di].message) == String.as_str(diag_es.items[di].message))
+    }
+
+    // Verify failing dependency stria.toml diagnostics match serial after wave pre-parsing.
+    let tmp_dir = match os.make_temp_dir("stria_par_dep_err") {
+        .Some(d) => move d,
+        .None => String.new(),
+    }
+    assert(!String.is_empty(tmp_dir))
+    let root_s = String.as_str(tmp_dir)
+    let root_src = manifest.path_join(root_s, "src")
+    let dep_dir = manifest.path_join(root_s, "baddep")
+    let dep_src = manifest.path_join(String.as_str(dep_dir), "src")
+    assert(os.mkdir_all(String.as_str(root_src)))
+    assert(os.mkdir_all(String.as_str(dep_src)))
+    let root_toml = manifest.path_join(root_s, "stria.toml")
+    let root_main = manifest.path_join(String.as_str(root_src), "main.stria")
+    let dep_toml = manifest.path_join(String.as_str(dep_dir), "stria.toml")
+    let dep_lib = manifest.path_join(String.as_str(dep_src), "lib.stria")
+    assert(os.write_file(String.as_str(root_toml), "[package]\nname = \"root_pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nbaddep = { path = \"baddep\" }\n"))
+    assert(os.write_file(String.as_str(root_main), "module main\nimport baddep\nfn main() -> i32 { 0 }\n"))
+    assert(os.write_file(String.as_str(dep_toml), "[package\nname = \"broken\"\n"))
+    assert(os.write_file(String.as_str(dep_lib), "module lib\npub fn x() -> i32 { 1 }\n"))
+
+    var sm_ds = source.new()
+    var str_ds = intern.new()
+    var pool_ds = ast.new()
+    var diag_ds = diag.new()
+    let _ = load_program_with_options(root_s, opts, inout sm_ds, inout str_ds, inout pool_ds, inout diag_ds)
+
+    var sm_dp = source.new()
+    var str_dp = intern.new()
+    var pool_dp = ast.new()
+    var diag_dp = diag.new()
+    let _ = load_program_with_options_parallel(root_s, opts, inout sm_dp, inout str_dp, inout pool_dp, inout diag_dp)
+
+    let _ = os.remove_dir_all(root_s)
+    assert(diag.error_count(diag_ds) > 0u32)
+    assert(diag.error_count(diag_dp) == diag.error_count(diag_ds))
+    assert(Vec.len(diag_dp.items) == Vec.len(diag_ds.items))
+    for di in 0usize..Vec.len(diag_ds.items) {
+        assert(String.as_str(diag_dp.items[di].code) == String.as_str(diag_ds.items[di].code))
+        assert(String.as_str(diag_dp.items[di].message) == String.as_str(diag_ds.items[di].message))
+    }
 }
