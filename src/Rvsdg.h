@@ -137,6 +137,8 @@ enum class RvsdgOp : uint16_t {
     LocalRef,
     IndexLoad,
     IndexStore,
+    VecAsSlice,
+    VecLen,
     Call,
     Return,
     Break,

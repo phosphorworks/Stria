@@ -2702,10 +2702,10 @@ fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 { if x < lo { lo } else if x > hi 
 fn clamp_u32(x: u32, lo: u32, hi: u32) -> u32 { if x < lo { lo } else if x > hi { hi } else { x } }
 
 fn clamp_i64_marked(x: i64, lo: i64, hi: i64) -> i64 {
-    var mark: u64 = 0x51a7c3u64
+    if x == 0x51a7c3i64 { return 0i64 }
     let r = if x < lo { lo } else if x > hi { hi } else { x }
-    mark = mark ^ 0x51a7c3u64
-    r +% bitcast.[i64](mark)
+    if hi == 0x51a7c3i64 { return 1i64 }
+    r
 }
 
 fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 {
@@ -2903,7 +2903,7 @@ fn rflags_zero_safety(a: i64, b: i64, u: u64) -> u64 {
 }
 
 fn lea_affine_marked(x: u64, y: u64) -> u64 {
-    var mark: u64 = 0x62c4e1u64
+    if x == 0x62c4e1u64 { return 0u64 }
     let t2 = (x *% 2u64) +% 7u64
     let t3 = (x *% 3u64) +% 11u64
     let t4 = (x *% 4u64) -% 5u64
@@ -2916,8 +2916,8 @@ fn lea_affine_marked(x: u64, y: u64) -> u64 {
     let s1 = (x +% y) +% 23u64
     let s2 = (x *% 4u64) +% y
     let s3 = y +% (x *% 8u64)
-    mark = mark ^ 0x62c4e1u64
-    t2 ^ t3 ^ t4 ^ t5 ^ t8 ^ t9 ^ sh1 ^ sh2 ^ sh3 ^ s1 ^ s2 ^ s3 ^ mark
+    if y == 0x62c4e1u64 { return 1u64 }
+    t2 ^ t3 ^ t4 ^ t5 ^ t8 ^ t9 ^ sh1 ^ sh2 ^ sh3 ^ s1 ^ s2 ^ s3
 }
 
 fn lea_signed_edge_cases(x: i64, y: i64) -> i64 {

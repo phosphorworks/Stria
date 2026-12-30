@@ -27,6 +27,7 @@ import native_bce
 import obj_formats
 import rvsdg
 import rvsdg_native
+import rvsdg_to_lir
 import sema
 import source
 import spirv_emit
@@ -24025,6 +24026,9 @@ fn emit_function(
     fidx: usize,
     inout diags: diag.DiagBag,
 ) -> bool needs Alloc {
+    if rvsdg_to_lir.try_emit_function_via_lir(inout em, pool, sr, rm, strings, fidx) {
+        return true
+    }
     let decl = sr.fns[fidx].decl_node
     let body = pool.extra[usize.from(decl)]
     let ret_ty = emit_native_model.unwrap_distinct(sr.types, sr.fns[fidx].return_type)
@@ -24780,6 +24784,13 @@ fn emit_program_native_elf64_for_os(
         let is_at = (fi < Vec.len(dce.addr_taken)) and (dce.addr_taken[fi] != 0u8)
         em.fn_ret_abi[fi] = emit_native_model.classify_fn_ret_abi(sr, fi, is_at)
     }
+    let rfn_count = Vec.len(rm.functions)
+    for ri in 0usize..rfn_count {
+        let rfi = usize.from(rm.functions[ri].fn_idx)
+        if rfi < fn_count {
+            em.fn_to_rvsdg_idx[rfi] = u32.trunc(ri)
+        }
+    }
     let const_count = Vec.len(sr.consts)
 
     // Enable Linux dynamic ELF64 mode strictly when >= 1 @extern("C") function is reachable
@@ -25306,4 +25317,51 @@ test "emit_native compiles minimal program to valid ELF64 bytes" {
     assert(Vec.len(fbsd) >= 4096usize)
     assert((fbsd[0usize] == 0x7Fu8) and (fbsd[1usize] == 'E') and (fbsd[2usize] == 'L') and (fbsd[3usize] == 'F'))
     assert((fbsd[7usize] == 9u8) and (fbsd[16usize] == 2u8) and (fbsd[18usize] == 62u8))
+}
+
+test "emit_native lowers eligible function through SSA LIR and tracks lir_lowered_count" {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let src = "module lir_cnt\nstruct Owned { data: Vec[u64], tag: u64 }\nfn hot_loop(n: u64) -> u64 {\n    var acc: u64 = 0u64\n    for i in 0u64..n { acc = acc +% i }\n    acc\n}\nfn take_vec(v: Vec[u64]) -> usize { Vec.len(v) }\nfn take_owned(b: Owned) -> u64 { b.tag }\nfn borrow_vec(in v: Vec[u64]) -> usize { Vec.len(v) }\nfn main() -> i32 needs Alloc {\n    var v1 = Vec.[u64].new()\n    var v2 = Vec.[u64].new()\n    var v3 = Vec.[u64].new()\n    let a = hot_loop(10u64)\n    let b = take_vec(move v1)\n    let c = take_owned(Owned.{ data: move v2, tag: 7u64 })\n    let d = borrow_vec(v3)\n    i32.trunc(a +% u64.from(b) +% c +% u64.from(d))\n}\n"
+    let prog = modules.program_from_single_source("lir_cnt.stria", src, false, inout sm, inout strings, inout pool, inout diags)
+    assert(!diag.has_errors(diags))
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+    let rm = rvsdg.build_and_optimize(pool, strings, sr)
+    let dce = emit_native_dce.compute_dce_reachability(pool, sr, emit_native_dce.DCE_MODE_EXECUTABLE)
+    let inline_info = emit_native_inline.compute_combined_inline_analysis(pool, sr, strings, dce)
+    var em = emit_native_model.new_native_emitter_for_os(sr, inline_info, emit_native_model.TARGET_OS_LINUX)
+    let fn_count = Vec.len(sr.fns)
+    for fi in 0usize..fn_count {
+        em.fn_ret_abi[fi] = emit_native_model.classify_fn_ret_abi(sr, fi, false)
+    }
+    for ri in 0usize..Vec.len(rm.functions) {
+        let rfi = usize.from(rm.functions[ri].fn_idx)
+        if rfi < fn_count {
+            em.fn_to_rvsdg_idx[rfi] = u32.trunc(ri)
+        }
+    }
+    var saw_take_vec = false
+    var saw_take_owned = false
+    var saw_borrow_vec = false
+    for fi in 0usize..fn_count {
+        if !sr.fns[fi].has_body { continue }
+        let nm = intern.get(strings, sr.fns[fi].name)
+        let ok = rvsdg_to_lir.try_emit_function_via_lir(inout em, pool, sr, rm, strings, fi)
+        if nm == "take_vec" {
+            assert(!ok)
+            saw_take_vec = true
+        } else if nm == "take_owned" {
+            assert(!ok)
+            saw_take_owned = true
+        } else if nm == "borrow_vec" {
+            assert(ok)
+            saw_borrow_vec = true
+        }
+    }
+    assert(saw_take_vec and saw_take_owned and saw_borrow_vec)
+    assert(em.lir_lowered_count >= 2u32)
 }

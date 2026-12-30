@@ -306,6 +306,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/SelfHostInstallTest.cpp
         tests/SelfHostToolingTest.cpp
         tests/NativeX86BackendTest.cpp
+        tests/NativeLirBackendTest.cpp
         tests/NativeDwarfDebugTest.cpp
         tests/NativeElfObjectLibTest.cpp
         tests/NativeTargetsTest.cpp
