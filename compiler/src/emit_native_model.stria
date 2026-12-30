@@ -166,6 +166,7 @@ pub struct RegScanScratch {
     wild_for_nodes: Vec[u32],
     wild_for_vlids: Vec[u32],
     call_clobbers: Vec[u32],
+    cold_call_clobbers: Vec[u32],
     call_weights: Vec[u32],
     r89_clobbers: Vec[u32],
     scratch_gp_clobbers: Vec[u32],
@@ -243,6 +244,7 @@ pub fn new_reg_scan_scratch(local_count: usize) -> RegScanScratch needs Alloc {
         wild_for_nodes: Vec.[u32].new(),
         wild_for_vlids: Vec.[u32].new(),
         call_clobbers: Vec.[u32].with_capacity(32usize),
+        cold_call_clobbers: Vec.[u32].with_capacity(16usize),
         call_weights: Vec.[u32].with_capacity(32usize),
         r89_clobbers: Vec.[u32].with_capacity(16usize),
         scratch_gp_clobbers: Vec.[u32].with_capacity(32usize),
@@ -449,6 +451,8 @@ pub struct NativeEmitter {
     cur_unused_caller_gp: Vec[u8],
     cur_call_saved_xmm_regs: Vec[u8],
     cur_call_saved_xmm_slots: Vec[i32],
+    cur_cold_call_saved_gp_regs: Vec[u8],
+    cur_cold_call_saved_gp_slots: Vec[i32],
     wild_for_nodes: Vec[u32],
     wild_for_vlids: Vec[u32],
     cur_fn_idx: usize,
@@ -645,10 +649,13 @@ pub fn is_callee_readonly_agg_ptr_param(
     p_sroa: u8,
     is_tailcall: bool,
 ) -> bool needs Alloc {
+    if p_sroa != rvsdg_native.SROA_NONE {
+        return false
+    }
     if is_native_param_by_ptr(sr.types, pty, mode) {
         return true
     }
-    if is_tailcall or (lid == 0u32) or (p_sroa != rvsdg_native.SROA_NONE) {
+    if is_tailcall or (lid == 0u32) {
         return false
     }
     let li = usize.from(lid)
@@ -1419,6 +1426,33 @@ pub fn call_label_preserving_xmm(inout em: NativeEmitter, lbl: u32) needs Alloc 
     emit_save_call_xmm(inout em)
     x86_64.call_label(inout em.cb, lbl)
     emit_restore_call_xmm(inout em)
+}
+
+// Saves caller-saved GP registers that are live across a cold slow-path call (such as Vec.push grow).
+pub fn emit_save_cold_call_gp(inout em: NativeEmitter) needs Alloc {
+    let n = Vec.len(em.cur_cold_call_saved_gp_regs)
+    for i in 0usize..n {
+        let slot = em.cur_cold_call_saved_gp_slots[i]
+        let reg = em.cur_cold_call_saved_gp_regs[i]
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot, reg)
+    }
+}
+
+// Restores caller-saved GP registers saved around a cold slow-path call.
+pub fn emit_restore_cold_call_gp(inout em: NativeEmitter) needs Alloc {
+    let n = Vec.len(em.cur_cold_call_saved_gp_regs)
+    for i in 0usize..n {
+        let slot = em.cur_cold_call_saved_gp_slots[i]
+        let reg = em.cur_cold_call_saved_gp_regs[i]
+        x86_64.mov_rm64(inout em.cb, reg, x86_64.RBP, slot)
+    }
+}
+
+// Calls lbl on a cold slow path while preserving both cold-call-crossing GP and XMM registers.
+pub fn call_label_preserving_cold_gp_and_xmm(inout em: NativeEmitter, lbl: u32) needs Alloc {
+    emit_save_cold_call_gp(inout em)
+    call_label_preserving_xmm(inout em, lbl)
+    emit_restore_cold_call_gp(inout em)
 }
 
 fn add_rodata_u128_pair(inout em: NativeEmitter, lo: u64, hi: u64) -> u32 needs Alloc {
@@ -3075,6 +3109,8 @@ pub fn new_native_emitter_for_os(
         cur_unused_caller_gp: Vec.[u8].with_capacity(6usize),
         cur_call_saved_xmm_regs: Vec.[u8].with_capacity(8usize),
         cur_call_saved_xmm_slots: Vec.[i32].with_capacity(8usize),
+        cur_cold_call_saved_gp_regs: Vec.[u8].with_capacity(4usize),
+        cur_cold_call_saved_gp_slots: Vec.[i32].with_capacity(4usize),
         wild_for_nodes: Vec.[u32].new(),
         wild_for_vlids: Vec.[u32].new(),
         cur_fn_idx: 0usize,

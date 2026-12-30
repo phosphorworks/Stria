@@ -85,16 +85,6 @@ fn sroa_disqualify(inout sc: SroaScratch, lid: u32) {
     }
 }
 
-fn sroa_disqualify_structs_and_views(inout sc: SroaScratch) {
-    let n = Vec.len(sc.cand_lids)
-    for i in 0usize..n {
-        let li = usize.from(sc.cand_lids[i])
-        if (sc.local_kind[li] == native_common.SROA_STRUCT) or (sc.local_kind[li] == native_common.SROA_REF_VIEW) {
-            sc.local_kind[li] = native_common.SROA_NONE
-        }
-    }
-}
-
 fn sroa_disqualify_all(inout sc: SroaScratch) {
     let n = Vec.len(sc.cand_lids)
     for i in 0usize..n {
@@ -494,7 +484,7 @@ fn sroa_scan_expr(
         return
     }
     // Fail closed on any unhandled expression node kind.
-    sroa_disqualify_structs_and_views(inout sc)
+    sroa_disqualify_all(inout sc)
 }
 
 fn sroa_scan_block(
@@ -579,8 +569,16 @@ fn sroa_scan_block(
             let lhs = pool.a[si]
             let rhs = pool.b[si]
             let lk = pool.kinds[usize.from(lhs)]
+            // Direct reassignment of an inout slice parameter mutates the caller's descriptor.
+            if (lk == ast.NODE_IDENT_EXPR) and (native_common.node_tk(sr, lhs) == sema.TGT_LOCAL) {
+                let llid = native_common.node_tgt(sr, lhs)
+                let lli = usize.from(llid)
+                if (llid != 0u32) and (lli < sema.local_count(sr)) and sema.local_at(sr, lli).is_inout_param {
+                    sroa_disqualify(inout sc, llid)
+                }
+            }
             // Allow:
-            //   sroa_slice = expr
+            //   sroa_slice = expr (non-inout only, because the check above disqualifies inout slice reassignment)
             //   sroa_struct = expr (or dst = sroa_struct)
             //   sroa_struct.field = expr
             //   sroa_slice[idx] = expr
@@ -639,7 +637,7 @@ fn sroa_scan_block(
         } else if k == ast.NODE_BLOCK {
             sroa_scan_block(pool, sr, inline_cands, inline_plan, cur_fn, st, inout sc)
         } else {
-            sroa_disqualify_structs_and_views(inout sc)
+            sroa_disqualify_all(inout sc)
         }
     }
 }
@@ -696,6 +694,9 @@ pub fn analyze_function_sroa_into(
                 } else if native_common.is_struct_sroa_type(sr.types, pty) {
                     sroa_mark_cand(inout sc, lid, native_common.SROA_STRUCT)
                 }
+            } else if native_common.is_slice_sroa_type(sr.types, pty) and
+                ((param.mode == types.PARAM_INOUT) or (param.mode == types.PARAM_IN_BORROW)) {
+                sroa_mark_cand(inout sc, lid, native_common.SROA_SLICE)
             }
         }
     }
